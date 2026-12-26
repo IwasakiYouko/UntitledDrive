@@ -4,7 +4,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | **草案，未评审签字** |
+| 状态 | **草案，未评审签字**（第 4 稿） |
 | 核对日期 | 2026-12-26（UTC） |
 | 起草 | Claude Opus 5.6（文档与主审） |
 | 依据 | 《开发规划》v0.27 §6 P0 第 1、2、4 步，§2；《需求基线》B1.19 的 SEC-10、LEG-06、X-28、X-37 |
@@ -13,7 +13,7 @@
 本文给出依赖许可的判定规则，并核查规划第 2、4 步已点名的候选。
 
 - **候选不等于选型。** 选哪个组件由第 2 步的 ADR 决定。表中版本是核对当天的快照，不是锁定版本。
-- **只核对了组件自身的许可文本**，没有逐个核对间接依赖，也没有检查任何实际构建出来的镜像。
+- 除 §2.10 另有说明外，**只核对了组件自身的许可文本**，没有逐个核对间接依赖。没有检查任何实际构建出来的产品镜像；第三方成品只查过 §3.4 的两个文件。
 - 这是工程核查，**不是法律意见**，也不代表已经通过合规审查。
 
 ## 1. 判定规则
@@ -110,6 +110,7 @@ SEC-10 要求分为“可用、须人工核对、不可用”。下表的“允�
 | `golang.org/x/crypto`（argon2id，规划未点名具体库） | v0.62.0 | [BSD-3-Clause](https://raw.githubusercontent.com/golang/crypto/v0.62.0/LICENSE) | 链接，随包 | 声明 | **允许** |
 | `golang.org/x/oauth2` | v0.38.0 | [BSD-3-Clause](https://raw.githubusercontent.com/golang/oauth2/v0.38.0/LICENSE) | 链接，随包 | 声明 | **允许** |
 | `coreos/go-oidc` | v3.22.0 | [Apache-2.0](https://raw.githubusercontent.com/coreos/go-oidc/v3.22.0/LICENSE) | 链接，随包 | 声明和 `NOTICE` | **允许** |
+| `golang.org/x/sys` | v0.51.0 | [BSD-3-Clause](https://raw.githubusercontent.com/golang/sys/v0.51.0/LICENSE)，另附[专利授权](https://raw.githubusercontent.com/golang/sys/v0.51.0/PATENTS) | 链接，随包。直接和间接都会用到，见 §2.10 | 声明 | **允许** |
 
 tusd 的 `handler`、`filestore`、`filelocker`、`memorylocker` 四个包，除 tusd 自身外只引用 `golang.org/x/exp/slog` 和 [`tus/lockfile`（MIT）](https://raw.githubusercontent.com/tus/lockfile/v1.2.0/LICENSE)。云存储和插件依赖来自 tusd 的其他部分，不引用就不会编译进来。选用后以实际构建的依赖清单为准。
 
@@ -125,7 +126,7 @@ tusd 的 `handler`、`filestore`、`filelocker`、`memorylocker` 四个包，除
 | Redis 7.4 系列 | 读的是 7.4.0 | [RSALv2 或 SSPLv1](https://raw.githubusercontent.com/redis/redis/7.4.0/LICENSE.txt) | 同上 | — | **不可用** |
 | Redis 8 起 | 8.12.2 | [RSALv2、SSPLv1 或 AGPLv3 任选](https://raw.githubusercontent.com/redis/redis/8.12.2/LICENSE.txt) | 同上 | 选 AGPLv3 时提供源码 | **须人工核对**：须书面选定 AGPLv3，并核对镜像自带模块 |
 | pgBackRest | 2.60.2 | [MIT](https://raw.githubusercontent.com/pgbackrest/pgbackrest/release/2.60.2/LICENSE) | 随包 | 声明 | **允许**，所链接的系统库另查 |
-| WAL-G | v3.0.10 | [Apache-2.0](https://raw.githubusercontent.com/wal-g/wal-g/v3.0.10/LICENSE.md) | 随包 | 声明 | **允许不含 LZO 的构建**，见 §3.4 |
+| WAL-G | v3.0.10 | [Apache-2.0](https://raw.githubusercontent.com/wal-g/wal-g/v3.0.10/LICENSE.md) | 随包 | 声明 | **允许**自行编译、不含 LZO 的构建；官方预编译文件**须人工核对**，见 §3.4 |
 
 ### 2.4 媒体和文档
 
@@ -199,12 +200,90 @@ tusd 的 `handler`、`filestore`、`filelocker`、`memorylocker` 四个包，除
 
 下列类别没有指定产品，**不猜测、不给结论**，选型时按 §1 核对：
 
-- 数据库迁移工具、TOTP 库、Markdown 解析与过滤库、图形验证码库。
-- 图标库、多语言库、图表库，以及 axe 等前端检查工具。
+- 数据库迁移工具、TOTP 库、Markdown 解析与过滤库。
+- 多语言库、图表库，以及 axe 等前端检查工具。
 - 容器基础镜像及其中的系统包。须按实际镜像逐包核对，核清前不入选。已确认的一例：[BusyBox 1.38.0](https://busybox.net/downloads/busybox-1.38.0.tar.bz2) 的 LICENSE 写明只能按 GPL 第 2 版分发，按 §1.2 **不可用**，含有它的镜像也不能选。
-- 第三方人机验证（Turnstile、hCaptcha 等）和快捷登录厂商的 SDK。除许可证外还涉及服务条款，由第 3 步核对。
+- 第三方人机验证（Turnstile、hCaptcha 等，Friendly Captcha 见 §2.10）和快捷登录厂商的 SDK。除许可证外还涉及服务条款，由第 3 步核对。
 
 Nginx、Apache、Caddy 和 Docker 由使用者自备，不随项目分发，不在核查范围内。
+
+### 2.10 ADR 涉及的补核
+
+2026-12-26 补核 ADR 0004、0008、0011、0012 提到、而上表没有的组件。**判定规则没有改变。** 结论只就许可而言，不是选型，也不代替 ADR 的决定。
+
+- “直接”指自有程序会引用；“间接”指由直接依赖带入。
+- 间接依赖按 2026-12-26 的版本范围取最新版得出，**没有安装，也没有锁定文件**。实际安装的版本可能不同。
+- 数量**不包括**同级依赖（peer）和可选依赖。例如 `lightningcss` 和 `@tailwindcss/oxide` 会按系统另外下载平台专用的程序文件，这些都没有核对。
+
+证据分四种，**互相不能代替**：
+
+| 证据 | 含义 |
+|---|---|
+| 原文 | 读过该版本的许可证文件。标“主分支”的除外 |
+| 登记 | 只看了 npm 登记信息中的许可字段，没有读原文 |
+| 服务条款 | 使用在线服务的条件，与代码许可证是两回事 |
+| 实物 | 查过发布包或成品里实际有什么 |
+
+只有“登记”的间接依赖，结论一律写**须人工核对**。能读到原文的 MIT、BSD、ISC、Apache-2.0 组件，随包时都要附版权和许可文本。
+
+**界面组件和样式（ADR 0012）**
+
+| 组件 | 快照 | 直接或间接 | 许可证 | 核对到哪一步 | 成品中是否存在 | 结论 |
+|---|---|---|---|---|---|---|
+| `@base-ui/react` | 1.10.0 | 直接 | [MIT](https://raw.githubusercontent.com/mui/base-ui/v1.10.0/LICENSE) | 原文 | 打包进页面 | **允许** |
+| `@base-ui/utils` 0.6.0、`@babel/runtime` 8.1.8、`@floating-ui/react-dom` 2.1.10、`@floating-ui/dom` 1.8.1、`@floating-ui/core` 1.8.1、`@floating-ui/utils` 0.2.13、`reselect` 5.4.0、`use-sync-external-store` 1.7.0 | 见左 | 间接（Base UI 的全部 8 个运行依赖） | MIT | 原文 | 用到的部分打包进页面 | **允许** |
+| `radix-ui` 的间接依赖：`@radix-ui` 各包、`react-remove-scroll` 等 | 1.10.0 对应，共 69 个 | 间接 | MIT 68 个，`tslib` 为 0BSD | 登记；`get-nonce`、`detect-node-es` 和 `@floating-ui` 读过原文 | 用到的部分打包进页面 | **须人工核对**：大部分只有登记信息，`tslib` 的许可不在 §1.1 |
+| `react-aria-components` | 1.23.0 | 直接，只在文件列表备选时使用 | [Apache-2.0](https://raw.githubusercontent.com/adobe/react-spectrum/main/LICENSE)（主分支文本） | 登记和主分支原文 | 打包进页面 | 本体**允许** |
+| 它的 12 个间接依赖 | 1.23.0 对应 | 间接 | Apache-2.0 7 个、MIT 4 个、0BSD 1 个（`tslib`） | 登记 | 用到的部分打包进页面 | **须人工核对** |
+| Tailwind CSS 3 | 3.4.19 | 直接 | [MIT](https://raw.githubusercontent.com/tailwindlabs/tailwindcss/v3.4.19/LICENSE) | 原文 | 只有生成的样式，其中含基础重置样式 | **允许** |
+| 它的 69 个间接依赖 | 3.4.19 对应 | 间接 | MIT 61 个、ISC 5 个、Apache-2.0 2 个、BSD-3-Clause 1 个 | 登记 | 只在构建时使用，预计不进成品 | **须人工核对** |
+| `@tailwindcss/vite`（Tailwind 4 的构建插件） | 4.3.5，含本身共 17 个包 | 直接及间接 | MIT 13 个；`lightningcss` 为 MPL-2.0，`detect-libc` 为 Apache-2.0，`source-map-js` 为 BSD-3-Clause，`graceful-fs` 为 BlueOak-1.0.0 | 登记 | 只在构建时使用，预计不进成品 | **须人工核对** |
+| `lucide-react` | 1.96.0 | 直接，没有间接依赖 | [ISC，部分图标为 MIT](https://raw.githubusercontent.com/lucide-icons/lucide/main/LICENSE) | 原文 | 用到的图标打包进页面 | **允许** |
+
+- Base UI 还要求同级安装 `react` 和 `react-dom`（§2.5 已列）。`date-fns`、`@date-fns/tz` 和 `@types/react` 是可选的，没有核对；用到日期组件时要先补。
+- Tailwind 的基础重置样式会写进成品。3.4.19 包内为它单独附了一份 [MIT 许可](https://unpkg.com/tailwindcss@3.4.19/lib/css/LICENSE)，随包时要一并附上。
+- **0BSD 和 BlueOak-1.0.0 仍未决。** 它们不在 §1.1 的依据里，补核时也没能打开 GNU 清单，所以没有凭印象归类，按“须人工核对”处理。
+- “只在构建时使用”也要以实际产物为准。选用后从锁定文件重新导出，再逐个读原文。
+
+**`golang.org/x/sys` 的来源**
+
+| 路径 | 要求的版本 | 直接或间接 |
+|---|---|---|
+| 存储驱动（ADR 0004） | v0.51.0 为核对快照 | 直接 |
+| `golang.org/x/crypto` v0.62.0 | v0.51.0 | 间接 |
+| tusd v2.10.4 | v0.49.0 | 间接 |
+
+Go 会在这些要求中取较高的一个，所以成品里只有一份。以实际构建的模块清单为准。
+
+**人机验证（ADR 0011）**
+
+| 组件 | 快照 | 许可证 | 已核实 | 没有核实 | 结论 |
+|---|---|---|---|---|---|
+| `@friendlycaptcha/sdk`（网页组件） | 1.1.5 | [MPL-2.0](https://raw.githubusercontent.com/FriendlyCaptcha/friendly-captcha-sdk/main/LICENSE) | 发布包内的许可证与仓库主分支逐字相同；包内其他文件没有“不兼容次级许可”的标记；登记信息中没有依赖，但 `polyfills.min.js` 等文件内含 `promis` 1.1.4（登记为 BSD，原文为 BSD 类），包内**没有附它的许可文本** | 服务条款对本产品是否合适（见下）；数据处理协议 | **须人工核对**：代码许可可用，服务条款没有核清 |
+| `friendly-challenge`（旧版 v1 组件） | 0.9.20 | MIT | 间接依赖 `friendly-pow` 0.2.2 **没有登记许可，包内也没有许可证文件** | `friendly-pow` 的许可 | **不可用**，除非查明 `friendly-pow` 的许可。ADR 0011 用的是 v2，不需要它 |
+
+自托管 Friendly Captcha 的网页组件属于随包分发，要按 MPL-2.0 提供该部分源码。服务端直接调用核对接口，不需要另外的 SDK。带 `promis` 的文件要另外附上它的许可文本。
+
+[服务条款](https://friendlycaptcha.com/legal/terms/)（2024-04-24 生效，2026-12-26 查阅）中与本项目有关的几条，**只是摘录，没有作法律判断**：
+
+- 授权只针对它发给客户的站点密钥，以及客户**自己拥有**的网站。用在第三方网站上，要先取得它的同意。因此每个部署者要用自己的账号和密钥，本项目不能提供共用的密钥。
+- 客户要按要求写明它的名称并附链接。
+- 不得用于关键基础设施。
+- 各语言版本不一致时，以德文版为准。
+
+**图形验证码生成库（ADR 0011 没有选定）**
+
+规划和 ADR 都没有点名具体的库，下面四个只是常见的 Go 实现，**不构成推荐**。
+
+| 组件 | 快照 | 代码许可 | 随包素材 | 间接依赖 | 结论 |
+|---|---|---|---|---|---|
+| `dchest/captcha` | v1.1.0 | [MIT](https://raw.githubusercontent.com/dchest/captcha/v1.1.0/LICENSE) | 不用字体文件；自带数字读音，**没有单独写来源** | 无 | 代码**允许**；读音**须人工核对** |
+| `mojocn/base64Captcha` | v1.3.8 | [Apache-2.0](https://raw.githubusercontent.com/mojocn/base64Captcha/v1.3.8/LICENSE) | **默认把 10 个字体编入程序**，包内没有字体许可证。读了其中 9 个 TTF 自带的说明，有的写“保留所有权利”，有的写“免费但不得转售” | `golang/freetype`、`golang.org/x/image` | 照原样**不可用**：字体许可不明或限制商用 |
+| `steambap/captcha` | v1.4.1 | [MIT](https://raw.githubusercontent.com/steambap/captcha/v1.4.1/LICENSE) | 编入 1 个字体，说明只写“free”，没有许可条款 | 同上 | 照原样**不可用**：字体许可不明 |
+| `wenlng/go-captcha` | v2.0.5 | [Apache-2.0](https://raw.githubusercontent.com/wenlng/go-captcha/v2.0.5/LICENSE) | **本身不带字体文件**，字体和图片由使用者提供。作者另有素材包 `go-captcha-assets`，是单独的模块，没有核对 | 同上 | 代码**允许**；另选的素材和间接依赖**须人工核对** |
+
+- `golang/freetype` 可以任选 [FreeType 许可或 GPL-2.0 以上](https://raw.githubusercontent.com/golang/freetype/e2365dfdc4a0/LICENSE)。属于“多许可任选”，要写明选哪一项，所以是**须人工核对**。
+- 要用 `base64Captcha` 或 `steambap/captcha`，须换成许可明确的字体，并确认原来的字体**没有编入成品**。只在运行时改用别的字体不够，默认字体仍会留在程序里。
 
 ## 3. 需要特别注意的组件
 
@@ -249,7 +328,26 @@ libvips 会按构建环境自动启用可选库。其中几项是 GPL：
 
 ### 3.4 WAL-G 的 LZO 选项
 
-默认构建不含 LZO。设置 `USE_LZO` 后会静态链接 [liblzo2（GPL-2.0 或更新版本）](https://www.oberhumer.com/opensource/lzo/)。与 Apache-2.0 代码组合时只能按 GPLv3 分发。本项目用不到 LZO，**建议不启用**。官方预编译文件是否包含它，本次没有核对。
+默认构建不含 LZO。设置 `USE_LZO` 后会静态链接 [liblzo2（GPL-2.0 或更新版本）](https://www.oberhumer.com/opensource/lzo/)。与 Apache-2.0 代码组合时只能按 GPLv3 分发。本项目用不到 LZO，**建议不启用**。
+
+**官方预编译文件**：2026-12-26 从 [v3.0.10 官方发布页](https://github.com/wal-g/wal-g/releases/tag/v3.0.10)下载了**两个**文件，只读取内容，**没有运行**。以下结论只适用于这两个文件。
+
+| 证据 | PostgreSQL 版，Ubuntu 24.04，amd64 | PostgreSQL 版，Ubuntu 24.04，aarch64 |
+|---|---|---|
+| 压缩包 | `wal-g-pg-24.04-amd64.tar.gz` | `wal-g-pg-24.04-aarch64.tar.gz` |
+| SHA-256 | `03ead332e08282be8e57dc10762fd2c418ba6a38262f6e3d096252ef45339fd5` | `b472c96cf4b34377bf45a7c2cc3bc7a60e8eef369c7e956786143bebd378ed0c` |
+| 校验依据 | 与同一发布页的 `.sha256` 文件、GitHub 登记的文件摘要都一致 | 相同 |
+| 程序内记录的源码提交 | `c4f30d45e0ff…`，就是 v3.0.10 标签所指的提交；另记有“源码有改动” | 相同 |
+| 程序内记录的构建标签 | 含 `lzo`、`brotli`、`libsodium` | 相同 |
+| 程序内记录的模块 | 含 `cyberdelia/lzo` v1.0.0，并有它的解压函数 | 相同 |
+| 动态链接的库 | 只有 `libc` 和 `libm`，没有 `liblzo2` | `libc`、`libm` 和系统加载器，没有 `liblzo2` |
+
+- 构建标签、模块记录和解压函数说明，**这两个文件含有 LZO 代码**。[发布流程](https://github.com/wal-g/wal-g/blob/v3.0.10/.github/workflows/release.yml)也设置了 `USE_LZO: 1`。
+- 两个文件都没有动态链接 `liblzo2`，结合[编译脚本](https://github.com/wal-g/wal-g/blob/v3.0.10/Makefile)可以**推断**它是静态链接的。程序里没有找到 `liblzo2` 的版本号。
+- 摘要一致只说明下载的就是官方发布的文件，不能证明它由哪份源码构建。校验文件和程序在同一个发布页，没有核对独立的签名。
+- **没有核对**：20.04 和 22.04 的文件、其他数据库的版本、其他 WAL-G 版本，以及 `liblzo2` 的确切版本和对应源码。
+- 按 §1.3，GPL 组件作为独立进程可以使用，但要提供完整的对应源码。两个文件分别记录了 141 和 140 个依赖模块，都没有逐个核对。所以这两个文件列为**须人工核对**，其他官方文件没有查过，同样不能入选。这与 ADR 0008“不选官方预编译文件”一致。
+- 自行编译时，成品的构建标签里不能有 `lzo`，模块记录里不能有 `cyberdelia/lzo`。
 
 ## 4. 未决事项
 
@@ -258,7 +356,8 @@ libvips 会按构建环境自动启用可选库。其中几项是 GPL：
 3. **图片库**未定：Go 图像库还是 libvips，以及是否支持 HEIC。
 4. **缓存**未定。只看许可，Valkey 最简单，Redis 8 须选定 AGPLv3，Redis 7.4 系列不可用。
 5. **LibreOffice** 官方要求以安装目录内的 LICENSE 文件为准，内容随版本变化。本次没有安装包，未核对这份文件。
-6. **间接依赖**没有核对。选型后须从实际构建生成完整清单。
+6. **间接依赖**只核对了 §2.10 写明的部分。选型后须从实际构建生成完整清单。
+7. **仍未补核**：ADR 已使用 pgx v5.14.0，本表仍是 v5.11.0；数据库迁移工具和 Svelte 运行时（ALTCHA 网页组件内含）没有列入。
 
 ## 5. 与后续工作的界限
 
@@ -275,6 +374,13 @@ libvips 会按构建环境自动启用可选库。其中几项是 GPL：
 
 - 许可文本直接取自各项目的官方仓库或官网，尽量固定到版本标签。标“主分支”的没有对应到发布版本，选型时须重新核对。
 - “或更新版本”以源文件头或官方说明为准，没有只看仓库平台识别的标签。
-- GNU 的许可清单页（更新于 2026-04-22）、FAQ（更新于 2026-01-13）和 AGPLv3 全文都在 2026-12-26 正常取回并核对。修订本文时再次访问超时，沿用当天取回的内容。
+- GNU 的许可清单页（更新于 2026-04-22）、FAQ（更新于 2026-01-13）和 AGPLv3 全文都在 2026-12-26 正常取回并核对。写第 3、4 稿时，GNU 网站多次超时，**§1.1 和 §1.2 的 GNU 链接没有再次复查**，沿用当天较早取回的内容。
 - 官方仓库的 `LICENSE` 与 GNU 的 AGPLv3 文本只有末尾“如何应用”一段的换行位置不同，条款一致。
 - 表中 npm 包的版本来自 npm 官方登记信息，lightningcss 的许可也只看了登记信息，没有读原文。
+- §2.10 中只有“登记”的包，没有下载。标“实物”或“原文”的，以及 §3.4 的两个文件，只解包读取，没有安装、编译或运行。
+
+## 7. 修订记录
+
+- 2026-12-26 第 1、2 稿：判定规则和已点名候选的核查。
+- 2026-12-26 第 3 稿：新增 §2.10，补核 Base UI 及备选、`golang.org/x/sys`、Friendly Captcha 网页组件和图形验证码生成库；§3.4 补上 WAL-G 官方预编译文件含 LZO 的证据。
+- 2026-12-26 第 4 稿：分开写许可证原文、登记信息、服务条款和实物四种证据；写明同级依赖和可选依赖没有计入；补 Friendly Captcha 服务条款摘录；写明 `go-captcha` 本身不带字体；§3.4 补上两个文件的来源、完整摘要和源码提交，并限定结论范围。各稿都没有改变判定规则。
