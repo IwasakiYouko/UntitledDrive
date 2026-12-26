@@ -30,8 +30,7 @@ func localDisk() diskOps {
 	return diskOps{syscall.Fallocate, (*os.File).Sync}
 }
 
-// The directory is private and stable. Keep the original open file description
-// pinned and locked throughout this process-local experiment, including retries.
+// The directory is private and stable. Each process holds an exclusive lock.
 type sample struct {
 	diskOps
 	dir, file *os.File
@@ -46,6 +45,10 @@ func (s *sample) close() error {
 }
 
 func (ops diskOps) start(dir string, prefix []byte, total int64) (*sample, checkpoint, error) {
+	return ops.startNamed(dir, staging, prefix, total)
+}
+
+func (ops diskOps) startNamed(dir, name string, prefix []byte, total int64) (*sample, checkpoint, error) {
 	if total < int64(len(prefix)) || total > maxSample {
 		return nil, checkpoint{}, errors.New("invalid sample length")
 	}
@@ -53,7 +56,7 @@ func (ops diskOps) start(dir string, prefix []byte, total int64) (*sample, check
 	if err != nil {
 		return nil, checkpoint{}, err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, staging), os.O_CREATE|os.O_EXCL|os.O_RDWR|os.O_APPEND, 0600)
+	f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_EXCL|os.O_RDWR|os.O_APPEND|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		d.Close()
 		return nil, checkpoint{}, err
@@ -133,7 +136,13 @@ func (s *sample) verifyBytes(n int64, want []byte) error {
 }
 
 func (s *sample) finish(c checkpoint, suffix []byte, want [sha256.Size]byte) error {
-	if c.check != s.confirmed || c.offset != s.total-int64(len(suffix)) {
+	if c.check != s.confirmed || c.offset < 0 || c.offset > s.total {
+		return errors.New("unexpected checkpoint")
+	}
+	// Once renamed, a retry can validate the actual target without a client
+	// retransmitting the suffix. A supplied suffix must still agree.
+	checkSuffix := !s.renamed || len(suffix) != 0
+	if checkSuffix && c.offset != s.total-int64(len(suffix)) {
 		return errors.New("unexpected checkpoint or suffix length")
 	}
 	h, err := c.restore(c.offset)
@@ -141,9 +150,11 @@ func (s *sample) finish(c checkpoint, suffix []byte, want [sha256.Size]byte) err
 		return err
 	}
 	prefix := h.Sum(nil)
-	h.Write(suffix)
-	if !bytes.Equal(h.Sum(nil), want[:]) {
-		return errors.New("whole-file SHA-256 mismatch")
+	if checkSuffix {
+		h.Write(suffix)
+		if !bytes.Equal(h.Sum(nil), want[:]) {
+			return errors.New("whole-file SHA-256 mismatch")
+		}
 	}
 
 	if s.renamed {
@@ -210,6 +221,13 @@ func (s *sample) resume(offset int64, prefix, suffix []byte, want [sha256.Size]b
 	if err := appendSynced(s.file, suffix); err != nil {
 		return err
 	}
+	size, err = s.ownedSize(staging)
+	if err != nil {
+		return err
+	}
+	if size != s.total {
+		return errors.New("unexpected length after append")
+	}
 	return s.verifyBytes(s.total, want[:])
 }
 
@@ -223,16 +241,23 @@ func appendSynced(f *os.File, data []byte) error {
 // Linux/amd64 UAPI: asm/unistd_64.h and linux/fs.h. os.Rename could
 // replace a racing destination. Fail closed if renameat2 is unavailable.
 func renameNew(d *os.File) error {
+	return renameNoReplace(d, staging, final)
+}
+
+func renameNoReplace(d *os.File, from, to string) error {
+	return renameBetween(d, from, d, to)
+}
+
+func renameBetween(src *os.File, from string, dst *os.File, to string) error {
 	const (
 		sysRenameat2    = 316
 		renameNoReplace = 1
 	)
-	oldName := []byte(staging + "\x00")
-	newName := []byte(final + "\x00")
-	fd := d.Fd()
+	oldName := []byte(from + "\x00")
+	newName := []byte(to + "\x00")
 	_, _, errno := syscall.Syscall6(sysRenameat2,
-		fd, uintptr(unsafe.Pointer(&oldName[0])),
-		fd, uintptr(unsafe.Pointer(&newName[0])),
+		src.Fd(), uintptr(unsafe.Pointer(&oldName[0])),
+		dst.Fd(), uintptr(unsafe.Pointer(&newName[0])),
 		renameNoReplace, 0)
 	if errno != 0 {
 		return errno
