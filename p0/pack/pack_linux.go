@@ -110,6 +110,8 @@ func (m index) validate() error {
 var (
 	errRecord = errors.New("bad record header, CRC32C or SHA-256")
 	errInput  = errors.New("duplicate request, wrong path or digest")
+
+	errConflict = errors.New("ID conflict")
 )
 
 // Read one whole record, reusing buf when it is large enough.
@@ -339,7 +341,7 @@ func (s *store) commit(items []item) (_ []entry, err error) {
 		seen[it.ID] = true
 		if old, ok := m.find(it.ID); ok {
 			if old.Hash != sum || int(old.Size) != len(it.Data) {
-				return nil, errors.New("ID conflict")
+				return nil, errConflict
 			}
 			old.Deleted = false // Replay the original receipt without changing the tombstone.
 			results = append(results, old)

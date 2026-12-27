@@ -20,8 +20,8 @@ import (
 
 // Local measurement of the existing commit path (NFR-PERF-02, UPL-03).
 // It is NOT the acceptance run: that needs 2000 files of 1 MiB, the target
-// HDD and PostgreSQL. One pack holds at most 1023 such files, and switching
-// packs is not implemented. Rates are therefore reported, never asserted.
+// HDD and PostgreSQL. This test stays within one pack; the full sample is in
+// TestPackRotateRate and TestPackBatchRate. Rates are reported, never asserted.
 //
 //	env -u GOTMPDIR P0_PACK_RATE=256 TMPDIR=<directory on a real disk> \
 //	  go test -v -count=1 -run '^TestPackRate' ./p0/pack
@@ -44,8 +44,9 @@ func rateItem(id uint64) item {
 	return item{id, body, &sum}
 }
 
-// Test-side batching only: the product has no receiver yet. A group closes
-// 50 ms after its first file, or once 8 MiB of content is collected.
+// The original baseline: batching in the test, without a buffer limit. The
+// 50 ms start when the first file is taken from the channel, not when it was
+// accepted. Kept unchanged for comparison; batcher is the reusable entry.
 func rateGroup(in <-chan item) []item {
 	it, ok := <-in
 	if !ok {

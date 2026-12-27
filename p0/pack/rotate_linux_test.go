@@ -448,6 +448,23 @@ func TestPackRotateRate(t *testing.T) {
 	diskErr = errors.Join(diskErr, err)
 	must(t, s.close())
 
+	checked := rateSetCheck(t, root, receipts, total)
+	sec := elapsed.Seconds()
+	t.Logf("files=%d batches=%d elapsed=%.3fs rate=%.1f files/s slowest group=%v (goal 50, local only)", total, batches, sec, float64(total)/sec, slowest)
+	t.Logf("reread by commits=%.1f MiB, from device=%.1f MiB; reopen check outside the rate %.3fs",
+		float64(asked1-asked0)/(1<<20), float64(device1-device0)/(1<<20), checked.Seconds())
+	if diskErr != nil {
+		t.Logf("disk IOPS: not available: %v", diskErr)
+		return
+	}
+	t.Logf("whole device, both directories: reads=%d writes=%d IOPS=%.1f, idle before=%.1f (limit 85 applies to the target HDD)",
+		r2-r1, w2-w1, float64(r2-r1+w2-w1)/sec, float64(r1-r0+w1-w0)/2)
+}
+
+// Reopen after the writer is closed: every receipt once, content identical,
+// and pack sizes and rows as registered.
+func rateSetCheck(t *testing.T, root string, receipts []placed, total int) time.Duration {
+	t.Helper()
 	reopened := time.Now()
 	r, err := openSetReader(root, false)
 	must(t, err)
@@ -480,14 +497,5 @@ func TestPackRotateRate(t *testing.T) {
 			t.Fatalf("file %d not confirmed: %s %v", id, got.State, err)
 		}
 	}
-	sec := elapsed.Seconds()
-	t.Logf("files=%d batches=%d elapsed=%.3fs rate=%.1f files/s slowest group=%v (goal 50, local only)", total, batches, sec, float64(total)/sec, slowest)
-	t.Logf("reread by commits=%.1f MiB, from device=%.1f MiB; reopen check outside the rate %.3fs",
-		float64(asked1-asked0)/(1<<20), float64(device1-device0)/(1<<20), time.Since(reopened).Seconds())
-	if diskErr != nil {
-		t.Logf("disk IOPS: not available: %v", diskErr)
-		return
-	}
-	t.Logf("whole device, both directories: reads=%d writes=%d IOPS=%.1f, idle before=%.1f (limit 85 applies to the target HDD)",
-		r2-r1, w2-w1, float64(r2-r1+w2-w1)/sec, float64(r1-r0+w1-w0)/2)
+	return time.Since(reopened)
 }
