@@ -92,21 +92,34 @@ func readIndex(path string) (index, error) {
 	return env.Meta, env.Meta.validate()
 }
 
+// The two directories owned by one pack: its index, and its content + guard.
+type place struct{ ssd, packs string }
+
+func single(root string) place {
+	return place{filepath.Join(root, "ssd"), filepath.Join(root, "hdd/packs")}
+}
+
+func privateDirs(dirs ...string) error {
+	for _, dir := range dirs {
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() || !private(info) {
+			return errors.New("unsafe fixture directory")
+		}
+	}
+	return nil
+}
+
 // Only pre-provisioned fixture paths, no directory creation or pack
 // discovery. The tree is private and stable with no non-cooperating writers.
-func openFiles(root string, lock int, write bool) (*packFiles, error) {
+func openFiles(at place, lock int, write bool) (*packFiles, error) {
 	flags := os.O_RDONLY
 	if write {
 		flags = os.O_RDWR | os.O_APPEND
 	}
-	ssd := filepath.Join(root, "ssd")
-	for _, name := range []string{"ssd", "hdd", "hdd/packs"} {
-		info, err := os.Lstat(filepath.Join(root, name))
-		if err != nil || !info.IsDir() || !private(info) {
-			return nil, errors.New("unsafe fixture directory")
-		}
+	if err := privateDirs(at.ssd, filepath.Dir(at.packs), at.packs); err != nil {
+		return nil, err
 	}
-	d, err := os.OpenFile(ssd, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	d, err := os.OpenFile(at.ssd, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +139,7 @@ func openFiles(root string, lock int, write bool) (*packFiles, error) {
 	if err = syscall.Flock(int(d.Fd()), lock|syscall.LOCK_NB); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(root, "hdd/packs", packName)
+	path := filepath.Join(at.packs, packName)
 	f, err = os.OpenFile(path, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -152,8 +165,10 @@ func (s *packFiles) loadIndex() error {
 	return err
 }
 
-func openStore(root string) (*store, error) {
-	files, err := openFiles(root, syscall.LOCK_EX, true)
+func openStore(root string) (*store, error) { return openStoreAt(single(root)) }
+
+func openStoreAt(at place) (*store, error) {
+	files, err := openFiles(at, syscall.LOCK_EX, true)
 	if err != nil {
 		return nil, err
 	}
@@ -247,11 +262,15 @@ func (s *store) replace(d *os.File, name string, raw []byte, stage string, next 
 // content write is available through this descriptor. A visible index
 // replacement alone is insufficient to return a receipt.
 func confirm(root string, id uint64, restored bool, point func(string) error) (outcome, error) {
+	return confirmAt(single(root), id, restored, point)
+}
+
+func confirmAt(at place, id uint64, restored bool, point func(string) error) (outcome, error) {
 	unknown := outcome{State: "unknown"}
 	if restored {
 		return unknown, errRestored
 	}
-	files, err := openFiles(root, syscall.LOCK_EX, false)
+	files, err := openFiles(at, syscall.LOCK_EX, false)
 	if err != nil {
 		return unknown, err
 	}

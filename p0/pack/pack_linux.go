@@ -107,7 +107,10 @@ func (m index) validate() error {
 	return m.validateBatches()
 }
 
-var errRecord = errors.New("bad record header, CRC32C or SHA-256")
+var (
+	errRecord = errors.New("bad record header, CRC32C or SHA-256")
+	errInput  = errors.New("duplicate request, wrong path or digest")
+)
 
 // Read one whole record, reusing buf when it is large enough.
 func (s *packFiles) load(e entry, buf []byte) ([]byte, error) {
@@ -331,7 +334,7 @@ func (s *store) commit(items []item) (_ []entry, err error) {
 	for _, it := range items {
 		sum := sha256.Sum256(it.Data)
 		if seen[it.ID] || len(it.Data) > smallDefault || it.Expected != nil && *it.Expected != sum {
-			return nil, errors.New("duplicate request, wrong path or digest")
+			return nil, errInput
 		}
 		seen[it.ID] = true
 		if old, ok := m.find(it.ID); ok {

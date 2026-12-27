@@ -24,10 +24,14 @@ type response struct {
 }
 
 func openReader(root string, restored bool) (*reader, error) {
+	return openReaderAt(single(root), restored)
+}
+
+func openReaderAt(at place, restored bool) (*reader, error) {
 	if restored {
 		return nil, errRestored
 	}
-	files, err := openFiles(root, syscall.LOCK_SH, false)
+	files, err := openFiles(at, syscall.LOCK_SH, false)
 	if err != nil {
 		return nil, err
 	}

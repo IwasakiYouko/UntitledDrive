@@ -24,6 +24,7 @@ type request struct {
 	Recover, Restored, Capture bool
 	Query, Confirm             *uint64
 	Pipe                       string
+	Limit                      int64 // Nonzero selects the pack set.
 }
 
 type result struct {
@@ -44,6 +45,9 @@ type message struct {
 }
 
 func worker(req request, out *result) error {
+	if req.Limit != 0 {
+		return setWorker(req, out)
+	}
 	if req.Query != nil || len(req.Read) > 0 {
 		if req.Query != nil {
 			out.Query = "unknown"
