@@ -5,6 +5,7 @@ package pack
 import (
 	"errors"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -666,6 +667,141 @@ func TestPackBatchArrivals(t *testing.T) {
 	t.Logf("unique files=%d attempts=%d refused=%d (one file) groups=%d packs=%d peak=%d of %d", len(all), attempts, attempts-len(all), len(groups), len(b.set.stores), b.peak, limits.buffer)
 	must(t, b.set.close())
 	storedOnce(t, root, items)
+}
+
+// Live heap after a collection, and the peak resident size of this process,
+// which also contains garbage, the test itself and earlier tests.
+func liveHeap() int64 {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int64(m.HeapAlloc)
+}
+
+func peakResident(t *testing.T) string {
+	t.Helper()
+	for line := range strings.Lines(string(read(t, "/proc/self/status"))) {
+		if value, ok := strings.CutPrefix(line, "VmHWM:"); ok {
+			return strings.TrimSpace(value)
+		}
+	}
+	return "unknown"
+}
+
+// The real defaults and pack size around the file limit of one group. The
+// virtual clock stands still while files are submitted, so only the count can
+// close a full group. Every case has its own set: no old rows to scan again.
+// Memory is reported, not asserted; the charge is not a heap measurement.
+func TestPackBatchDefaultCount(t *testing.T) {
+	limit := defaultLimits.files
+	if limit != 16384 {
+		t.Fatalf("default is %d files", limit)
+	}
+	for _, total := range []int{limit - 1, limit, limit + 1} {
+		t.Run(strconv.Itoa(total), func(t *testing.T) {
+			root := setFixture(t)
+			items := make([]item, total)
+			var content int64
+			for i := range items { // 0 and 1 byte.
+				items[i] = setItems((i+1)%2, uint64(i+1))[0]
+				content += int64(len(items[i].Data))
+			}
+			answers := make([]answer, total)
+			synctest.Test(t, func(t *testing.T) {
+				b := openBatcher(t, root, defaultLimits, packSize)
+				replies := make([]<-chan answer, total)
+				base := liveHeap()
+				var most int64
+				var at string
+				b.set.point = func(step string) error {
+					if b.groups == 1 && step != "record" { // Not once per file.
+						if live := liveHeap() - base; live > most {
+							most, at = live, step
+						}
+					}
+					return nil
+				}
+				start := time.Now()
+				for i, it := range items {
+					reply, err := b.submit(it)
+					must(t, err)
+					replies[i] = reply
+				}
+				synctest.Wait()
+				full, tail := total/limit*limit, total%limit
+				b.mu.Lock()
+				queued, used, peak := len(b.queue), b.used, b.peak
+				b.mu.Unlock()
+				if time.Since(start) != 0 || queued != tail || peak > content+int64(total)*fileOverhead {
+					t.Fatalf("queued=%d want %d, clock moved %v, peak=%d", queued, tail, time.Since(start), peak)
+				}
+				if full == 0 {
+					t.Logf("queued only: charged=%d live=%d", used, liveHeap()-base)
+				}
+				time.Sleep(defaultLimits.window - 1)
+				synctest.Wait()
+				for i, reply := range replies {
+					if (len(reply) != 0) != (i < full) {
+						t.Fatalf("file %d answered=%t before the window ended", i+1, len(reply) != 0)
+					}
+				}
+				time.Sleep(1)
+				synctest.Wait()
+				unread := liveHeap() - base
+				for i, reply := range replies {
+					got := <-reply
+					group, why, waited := 1, "count", time.Duration(0)
+					if i >= full {
+						group, why, waited = total/limit+1, "window", defaultLimits.window
+					}
+					if got.Err != nil || got.ID != items[i].ID || got.Group != group || got.Why != why || got.Triggered.Sub(got.Accepted) != waited {
+						t.Fatalf("file %d: %+v", i+1, got)
+					}
+					answers[i] = got
+				}
+				must(t, b.close())
+				if b.used != 0 || len(b.active) != 0 || len(b.set.stores) != 1 {
+					t.Fatal("space not returned or pack rotated")
+				}
+				clear(replies)
+				t.Logf("content=%d charged peak=%d (limit %d)", content, peak, defaultLimits.buffer)
+				t.Logf("live in first commit=%d at %s; all answers uncollected=%d; collected, rows in the open set=%d",
+					most, at, unread, liveHeap()-base)
+				runtime.KeepAlive(items)
+				must(t, b.set.close())
+			})
+
+			r, err := openSetReader(root, false)
+			must(t, err)
+			defer r.close()
+			rows := r.readers[0].meta.Rows
+			if len(r.readers) != 1 || len(rows) != total || r.readers[0].meta.end() != content+int64(total)*headerSize {
+				t.Fatalf("packs=%d rows=%d", len(r.readers), len(rows))
+			}
+			for i, e := range rows { // Position, not search: one record read each.
+				body, err := r.readers[0].checked(e)
+				must(t, err)
+				if e != answers[i].entry || answers[i].Pack != r.reg.Packs[0].ID || e.ID != items[i].ID || string(body) != string(items[i].Data) {
+					t.Fatalf("file %d differs from its receipt", i+1)
+				}
+			}
+			var size [3]int64
+			for i, name := range []string{packName, metaName, guardName} {
+				info, err := os.Stat(setFile(root, r.reg, 0, name))
+				must(t, err)
+				size[i] = info.Size()
+			}
+			must(t, r.close())
+			for _, id := range []uint64{1, uint64(min(total, limit)), uint64(total)} {
+				got, err := confirmSet(root, id, false, func(string) error { return nil })
+				if err != nil || got.State != "committed" || *got.Receipt != answers[id-1].entry {
+					t.Fatalf("file %d not confirmed: %s %v", id, got.State, err)
+				}
+			}
+			t.Logf("files=%d groups=%d pack=%d index=%d guard=%d bytes; process peak resident=%s",
+				total, answers[total-1].Group, size[0], size[1], size[2], peakResident(t))
+		})
+	}
 }
 
 // The load of TestPackRotateRate through the batcher with its real limits.
