@@ -107,18 +107,35 @@ func (m index) validate() error {
 	return m.validateBatches()
 }
 
+var errRecord = errors.New("bad record header, CRC32C or SHA-256")
+
+// Read one whole record, reusing buf when it is large enough.
+func (s *packFiles) load(e entry, buf []byte) ([]byte, error) {
+	n := headerSize + int(e.Size)
+	if cap(buf) < n {
+		buf = make([]byte, n)
+	}
+	buf = buf[:n]
+	_, err := s.file.ReadAt(buf, e.Offset)
+	return buf, err
+}
+
+func (e entry) matches(record []byte) bool {
+	body := record[headerSize:]
+	return bytes.Equal(record[:headerSize], e.header()) && crc32.Checksum(body, castagnoli) == e.CRC && sha256.Sum256(body) == e.Hash
+}
+
 // Validate each requested record independently. Reads never expose a
 // partially verified payload. The caller maps a corrupt read to 500 + alarm.
 func (s *packFiles) checked(e entry) ([]byte, error) {
-	b := make([]byte, headerSize+int(e.Size))
-	if _, err := s.file.ReadAt(b, e.Offset); err != nil {
+	b, err := s.load(e, nil)
+	if err != nil {
 		return nil, err
 	}
-	body := b[headerSize:]
-	if !bytes.Equal(b[:headerSize], e.header()) || crc32.Checksum(body, castagnoli) != e.CRC || sha256.Sum256(body) != e.Hash {
-		return nil, errors.New("bad record header, CRC32C or SHA-256")
+	if !e.matches(b) {
+		return nil, errRecord
 	}
-	return body, nil
+	return b[headerSize:], nil
 }
 
 // Caller has found an existing live row. Never mutate the old view.

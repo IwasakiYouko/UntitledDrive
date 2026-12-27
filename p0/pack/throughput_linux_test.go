@@ -114,6 +114,50 @@ func rateVisible(t *testing.T, root string, receipts []entry) int {
 	return n
 }
 
+// Bytes this process asked the kernel to read (page cache included), and
+// bytes that actually came from a block device.
+func rateIO(t *testing.T) (asked, device int64) {
+	t.Helper()
+	raw, err := os.ReadFile("/proc/self/io")
+	must(t, err)
+	for line := range strings.Lines(string(raw)) {
+		key, value, _ := strings.Cut(strings.TrimSpace(line), ": ")
+		n, err := strconv.ParseInt(value, 10, 64)
+		must(t, err)
+		switch key {
+		case "rchar":
+			asked = n
+		case "read_bytes":
+			device = n
+		}
+	}
+	return asked, device
+}
+
+// Each existing step hook ends one phase of commit. The first reread also
+// covers hashing the new files, the second also rereads the new batch.
+type ratePhase struct {
+	spent         time.Duration
+	asked, device int64
+}
+
+var ratePhases = []string{"reread-1", "append", "fdatasync", "other-sync", "reread-2"}
+
+func rateLabel(step string) string {
+	switch step {
+	case "verified":
+		return "reread-1"
+	case "record":
+		return "append"
+	case "batch-synced":
+		return "fdatasync"
+	case "guard-replaced":
+		return "reread-2"
+	default: // Index and guard writes, file and directory syncs.
+		return "other-sync"
+	}
+}
+
 func TestPackRate(t *testing.T) {
 	total, err := strconv.Atoi(os.Getenv("P0_PACK_RATE"))
 	if err != nil {
@@ -139,6 +183,22 @@ func TestPackRate(t *testing.T) {
 			s, err := openStore(f.root)
 			must(t, err)
 			defer s.close()
+			phases := map[string]*ratePhase{}
+			for _, name := range ratePhases {
+				phases[name] = &ratePhase{}
+			}
+			var mark time.Time
+			var asked, device int64
+			s.point = func(step string) error {
+				a, d := rateIO(t)
+				now := time.Now()
+				p := phases[rateLabel(step)]
+				p.spent += now.Sub(mark)
+				p.asked += a - asked
+				p.device += d - device
+				mark, asked, device = now, a, d
+				return nil
+			}
 
 			in := make(chan item, total)
 			start := time.Now()
@@ -157,6 +217,8 @@ func TestPackRate(t *testing.T) {
 					t.Fatalf("time limit after %d files", len(receipts))
 				}
 				began := time.Now()
+				mark = began
+				asked, device = rateIO(t)
 				got, err := s.commit(group)
 				must(t, err) // A failed group never adds receipts.
 				receipts = append(receipts, got...)
@@ -168,6 +230,9 @@ func TestPackRate(t *testing.T) {
 			diskErr = errors.Join(diskErr, err)
 			must(t, s.close())
 
+			// Everything below is the test's own check, outside elapsed.
+			reopened := time.Now()
+			before, _ := rateIO(t)
 			visible := rateVisible(t, f.root, receipts)
 			if visible != total {
 				t.Fatalf("visible %d of %d", visible, total)
@@ -178,9 +243,18 @@ func TestPackRate(t *testing.T) {
 			if out.State != "committed" || out.Receipt.ID != last {
 				t.Fatalf("last receipt not confirmed: %s", out.State)
 			}
+			after, _ := rateIO(t)
+			checked := time.Since(reopened)
 			t.Logf("files=%d batches=%d files/batch=%d..%d elapsed=%.3fs rate=%.1f files/s (goal 50, local only)",
 				visible, len(sizes), slices.Min(sizes), slices.Max(sizes), elapsed.Seconds(), float64(visible)/elapsed.Seconds())
 			t.Logf("commit time: first=%v last=%v max=%v", spent[0], spent[len(spent)-1], slices.Max(spent))
+			for _, name := range ratePhases {
+				p := phases[name]
+				t.Logf("  %-10s %6.3fs  read=%7.1f MiB  from device=%.1f MiB", name, p.spent.Seconds(),
+					float64(p.asked)/(1<<20), float64(p.device)/(1<<20))
+			}
+			t.Logf("  outside the rate: reopen, compare and confirm %.3fs  read=%.1f MiB",
+				checked.Seconds(), float64(after-before)/(1<<20))
 			if diskErr != nil {
 				t.Logf("disk IOPS: not available: %v", diskErr)
 				return

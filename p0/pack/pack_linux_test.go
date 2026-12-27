@@ -4,12 +4,15 @@ package pack
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/rand"
 	"crypto/sha256"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -371,6 +374,76 @@ func TestPackCorrupt(t *testing.T) {
 			refuse(t, f.root, request{Recover: true})
 			unchanged(t, f, pack, meta)
 		})
+	}
+}
+
+// Both full rereads of the committed area must stay: one before anything is
+// reserved, one after the batch sync and before the guard moves. Damage keeps
+// the length and mtime, so neither may stand in for reading the content.
+func TestPackCorruptDuringCommit(t *testing.T) {
+	const rows = 9
+	for _, step := range []string{"", "verified", "record", "batch-synced", "guard-temp"} {
+		for _, row := range []int{0, rows / 2, rows - 1} {
+			for _, part := range []string{"header", "body"} {
+				t.Run(cmp.Or(step, "before")+"/"+strconv.Itoa(row)+"/"+part, func(t *testing.T) {
+					f := fixture(t)
+					s, err := openStore(f.root)
+					must(t, err)
+					defer s.close()
+					var old []item
+					for i := range rows {
+						// Mixed sizes, including empty files at rows 3 and 7.
+						old = append(old, data(uint64(i+1), strings.Repeat("x", (i+1)%4*5000)))
+					}
+					_, err = s.commit(old)
+					must(t, err)
+					e := s.meta.Rows[row]
+					pos := e.Offset
+					if part == "body" {
+						pos = e.end() - 1
+					}
+					damage := func() {
+						st, err := os.Stat(f.pack)
+						must(t, err)
+						flip(t, f.pack, pos)
+						must(t, os.Chtimes(f.pack, st.ModTime(), st.ModTime()))
+						now, err := os.Stat(f.pack)
+						must(t, err)
+						if now.Size() != st.Size() || !now.ModTime().Equal(st.ModTime()) {
+							t.Fatal("damage is visible in size or mtime")
+						}
+					}
+					meta, protection := read(t, f.meta), read(t, f.guard())
+					var steps []string
+					done := false
+					s.point = func(now string) error {
+						steps = append(steps, now)
+						if now == step && !done {
+							done = true
+							damage()
+						}
+						return nil
+					}
+					if step == "" {
+						damage()
+					}
+					pack := read(t, f.pack)
+					got, err := s.commit([]item{data(100, "new"), data(101, "new too")})
+					if err == nil || err.Error() != "bad record header, CRC32C or SHA-256" || len(got) != 0 {
+						t.Fatalf("damage not detected: %v, receipts=%d", err, len(got))
+					}
+					if !s.stopped || slices.Contains(steps, "guard-replaced") || !bytes.Equal(protection, read(t, f.guard())) {
+						t.Fatal("store still running or guard moved")
+					}
+					if step == "" && (len(steps) != 0 || !bytes.Equal(meta, read(t, f.meta)) || !bytes.Equal(pack, read(t, f.pack))) {
+						t.Fatalf("wrote after earlier damage: %v", steps)
+					}
+					if m := f.index(t); len(m.Rows) != rows || len(m.Tasks) != rows {
+						t.Fatal("failed batch became visible")
+					}
+				})
+			}
+		}
 	}
 }
 
