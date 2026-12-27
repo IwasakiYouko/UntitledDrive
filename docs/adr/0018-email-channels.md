@@ -5,9 +5,9 @@
 | 项目 | 内容 |
 |---|---|
 | 状态 | **提议，未评审签字** |
-| 日期 | 2026-12-27（第 3 稿） |
+| 日期 | 2026-12-27（第 4 稿） |
 | 起草 | Claude Opus 5.6（主审） |
-| 依据 | 《开发规划》v0.28 §1.1.1、§3.2、§4.6.4、§4.8.3、§4.14.3、§4.14.6、§6 P0 第 2、3、8 步和 P7，R15、R33、R34、R35；《需求基线》B1.20 的 GLB-01、02、08，CR-02、08、09、12、13、15、18，ACC-01 至 04、06、12，AUTH-07 至 09，OTP-01 至 06，JOB-01 至 05，DR-04，ADM-13，LANG-04、LEG-03、OBS-04、UI-09、THM-07、SEC-05、10、13，BD-05、12、15，X-01、05、36，L13-03，D30 至 D32、D62、D63、D66 至 D68；《UI/UX 设计》01 的 U6.4、U6.5、U6.9，03 的 2.12 |
+| 依据 | 《开发规划》v0.28 §1.1.1、§3.2、§4.6.4、§4.8.3、§4.14.3、§4.14.6、§6 P0 第 2、3、8 步和 P7，R15、R33、R34、R35；《需求基线》B1.20 的 GLB-01、02、08，CR-02、08、09、12、13、15、18，ACC-01 至 04、06、12，AUTH-07 至 09，OTP-01 至 06，JOB-01 至 05，DR-04，ADM-13，LANG-04、LEG-03、OBS-04、UI-09、THM-07、SEC-05、10、13，BD-05、12、15，X-01、05、18、36，L13-03，D30 至 D32、D62、D63、D66 至 D68；《UI/UX 设计》01 的 U6.4、U6.5、U6.9，03 的 2.12 |
 | 承接 | ADR 0011 的检查次序；ADR 0013 的登录第二步；ADR 0014 的保存、密钥和旧设置；ADR 0015 的等级和通知；ADR 0016 的账号归属；ADR 0017 的第三方邮箱 |
 | 适用 | 首版通过 SMTP 发出的全部邮件：给谁发、怎样发、发失败怎么办、多久有效、记录什么 |
 | 不适用 | 人机验证的渠道选择（下一份 ADR）；分享到期等普通通知邮件（L13-03，v1.3）；营销邮件；收信功能 |
@@ -68,8 +68,8 @@
 | 渠道 | 【官方】 | 对我们的影响 |
 |---|---|---|
 | 阿里云 DirectMail | `smtpdm.aliyun.com`；端口 465，或 25、80 加 STARTTLS，云服务器禁用 25。用户名就是发信地址。新账户起初每天最多 2,000 封，其中免费的共 2,000 封、每天最多 200 封；最多 5 个发信域名 | 用 465。发信地址和用户名必须相同 |
-| Amazon SES | STARTTLS 用 25、587、2587；直接加密用 465、2465。SMTP 密码按区域生成，与访问密钥不同。**新账号在沙箱里**：只能发给已验证的地址，每天 200 封 | 沙箱里测试会通过，真实用户却收不到。说明文档里写明 |
-| SendGrid | `smtp.sendgrid.net`，587；用户名固定为 `apikey`。要先验证发件身份。点击跟踪可以用 `X-SMTPAPI` 邮件头关闭 | 密码填 API Key |
+| Amazon SES | 所有连接都必须用 TLS：STARTTLS 用 25、587、2587；直接加密用 465、2465。SMTP 凭据每个区域各要一套；它与 AWS 访问密钥不同，但**不一定是独立生成的**（见表后）。**新账号在沙箱里**：只能发给已验证的地址，每天 200 封 | 沙箱里测试会通过，真实用户却收不到。说明文档里写明 |
+| SendGrid | `smtp.sendgrid.net`；25、2525、587 **可以不加密，也可以用 TLS**，465 用 SSL；拿不准时，官方一般推荐在 587 上用 TLS。用户名固定为 `apikey`。要先验证发件身份。点击跟踪可以用 `X-SMTPAPI` 邮件头关闭 | 密码填 API Key。填了 587 不等于已经加密，按 5.2 处理 |
 | 腾讯云邮件推送 | 465 直接加密，587、25 用 STARTTLS。**2026-03-02 零点后开通服务的个人认证用户不支持 SMTP**，只能用 API 或控制台，或升级为企业认证。同一发信人对同一收信人每小时 10 封 | 之后新开通的个人部署者，首版用不了。用 SMTP 时是否也要先审核模板，待核 |
 | SendCloud | 正式接入前要完成认证，目前只提供企业认证：营业执照与网站 ICP 备案的公司一致。SMTP 和 API 都是这个要求。`smtp.sendcloud.net`，端口 25、587、2525 | 没有写是否加密。核清之前不能启用，因为 OTP-01 不允许明文 |
 | 腾讯企业邮 | `smtp.exmail.qq.com`，465，要管理员开通 | — |
@@ -80,6 +80,20 @@
 | SparkPost | `smtp.sparkpostmail.com`，587、2525，用 STARTTLS。跟踪默认关闭，企业账号默认开启 | 企业账号要手动关闭跟踪 |
 | Brevo | 官方把 587、2525 写成“不加密”，465 写成“加密” | 用 465。587 能否用 STARTTLS 待核 |
 | Azure | `smtp.azurecomm.net`，587 或 25，TLS 1.2 以上，用 Entra 应用密钥。页面警告：2026-10-23 起，新客户不能开通“正在停用”的服务 | 没有写邮件服务算不算在内，**待核**。渠道保留 |
+
+**Amazon SES 的两种凭据**：【官方】两者不同：SES 的 API 用 AWS 访问密钥，SMTP 接口用 SMTP 凭据。但 SMTP 凭据也是 IAM 凭据的一种，可以在控制台新建，也可以由已有 IAM 用户的访问密钥得出。所以“不同”不等于“一定分开生成”。
+
+**SendGrid 的依据分三页**，各页能证明的内容不同：
+
+| 页面 | 【官方】写了什么 | 没有写什么 |
+|---|---|---|
+| 产品页 | 提供 SMTP 中继服务，安全功能里提到 TLS 加密 | SMTP 地址、端口、用户名 |
+| 开发文档（用 SMTP 发信） | 地址、587、用户名 `apikey`、用 API Key 当密码 | 587 上怎样加密。它的示例直接登录，没有加密步骤 |
+| SMTP 接入页 | 地址、用户名、API Key 当密码、各个端口，以及每个端口是否加密 | STARTTLS 这个词。587 上是否用它，要实测 |
+
+**端口号不能证明已经加密。** SendGrid 的 587 就是例子：官方写明，同一个端口可以加密，也可以不加密。是否加密，只看这次连接的 TLS 有没有协商成功（5.2）。
+
+以上都是读文档得到的，**没有实测**。规划的 V10 至 V12 仍未实测，X-18 仍未通过。
 
 企业邮箱（腾讯企业邮、网易、阿里邮箱）是给人写信用的，不是给系统大量发信用的。发送上限没有核到，适合人数少的站点。
 
@@ -149,7 +163,8 @@ BD-12 和 CR-12 写首版只发“验证码和安全类通知”。但是别的�
 | 项目 | 规则 |
 |---|---|
 | 加密 | 【已定】STARTTLS 或直接加密，不允许明文。【提议】优先直接加密，这也是 RFC 8314 的建议 |
-| STARTTLS | 【提议】对方不提供就**停止**，不能退回明文。否则中间人删掉这一项，密码就会明文送出 |
+| 端口 | 【已定】端口和加密方式分开填写（OTP-01）。端口号不能当作已经加密的依据（3.3）。【提议】TLS 协商成功之前，不登录，也不发邮件 |
+| STARTTLS | 【提议】对方不提供，或者协商失败，就**停止**，不能退回明文。否则中间人删掉这一项，密码就会明文送出 |
 | 证书 | 【提议】必须核对，不提供“跳过证书检查”。内网自签证书可以上传 CA 证书 |
 | 地址 | 【提议】默认拒绝内网和本机；确实用自己的邮件服务器时，由超级管理员在同一表单里声明。云平台元数据地址始终拒绝（MQ-10） |
 | 发件地址和名称 | 每个渠道各填各的。去掉换行等控制字符，防止往邮件头里塞内容 |
@@ -583,10 +598,12 @@ MQ-01 已由用户决定，其余 15 项都没有批准。本文没有修改规�
 
 2026-12-26 读取。只列本文用到的官方页面和标准。
 
+2026-12-27 为第 4 稿重读了这几页：阿里云的 SMTP 地址、用 SMTP 发信；Amazon SES 的 SMTP 凭据、凭据种类、沙箱；SendGrid 的产品页、开发文档、SMTP 接入页、SMTP 错误页。其余页面没有重读，包括阿里云的“限制”页。
+
 | 读取情况 | 页面 |
 |---|---|
 | 读到正文 | 下表的全部网页和标准 |
-| 能打开，没有读到需要的内容 | Mailjet 的 SMTP 说明（没有读到主机和端口）；阿里云“设置发信域名”（没有读到资质要求）和 SMTP 错误码页（没有读到内容）；腾讯云的公告（只有空页面）；SendGrid 的 API 说明（没有读到受理的含义），它的 SMTP 错误页没有区分答复来自谁 |
+| 能打开，没有读到需要的内容 | Mailjet 的 SMTP 说明（没有读到主机和端口）；阿里云“设置发信域名”（没有读到资质要求）和 SMTP 错误码页（没有读到内容）；腾讯云的公告（只有空页面）；SendGrid 的 API 说明（没有读到受理的含义），它的 SMTP 错误页没有区分答复来自谁；Amazon SES 的[连接设置页](https://docs.aws.amazon.com/ses/latest/dg/smtp-connect.html)（现在只指向其他页面，没有端口，不能作为端口的依据） |
 | 没有读到 | 网易企业邮箱帮助站（对方拒绝访问） |
 | 没有查 | 各家价格；各家的服务条款全文；没有列在 3.3 末尾的各家主体要求 |
 
@@ -596,8 +613,8 @@ MQ-01 已由用户决定，其余 15 项都没有批准。本文没有修改规�
 | 腾讯云邮件推送 | [SMTP 说明](https://cloud.tencent.com/document/product/1288/65749)、[SMTP 地址](https://cloud.tencent.com/document/product/1288/65750)、[发信域名](https://cloud.tencent.com/document/product/1288/55191)、[事件回调](https://cloud.tencent.com/document/product/1288/52368)、[发信 API](https://cloud.tencent.com/document/product/1288/51034) |
 | SendCloud | [基础说明](https://www.sendcloud.net/doc/guide/base/)、[进阶说明](https://www.sendcloud.net/doc/guide/advance/)、[发信 API](https://www.sendcloud.net/doc/email_v2/send_email/) |
 | 企业邮箱 | [腾讯企业邮](https://open.work.weixin.qq.com/help2/pc/19886)、[阿里邮箱](https://help.aliyun.com/zh/document_detail/36576.html) |
-| Amazon SES | [连接](https://docs.aws.amazon.com/ses/latest/dg/smtp-connect.html)、[SMTP 密码](https://docs.aws.amazon.com/ses/latest/dg/smtp-credentials.html)、[沙箱](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html)、[事件](https://docs.aws.amazon.com/ses/latest/dg/monitor-using-event-publishing.html)、[抑制名单](https://docs.aws.amazon.com/ses/latest/dg/sending-email-suppression-list.html)、[SMTP 答复代码](https://docs.aws.amazon.com/ses/latest/dg/troubleshoot-smtp.html)、[发信 API](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendEmail.html) |
-| SendGrid | [SMTP](https://www.twilio.com/docs/sendgrid/for-developers/sending-email/getting-started-smtp)、[发件身份](https://www.twilio.com/docs/sendgrid/for-developers/sending-email/sender-identity)、[SMTP 错误](https://www.twilio.com/docs/sendgrid/for-developers/sending-email/smtp-errors-and-troubleshooting)、[跟踪](https://www.twilio.com/docs/sendgrid/ui/account-and-settings/tracking) |
+| Amazon SES | [SMTP 凭据、端口和加密](https://docs.aws.amazon.com/ses/latest/dg/smtp-credentials.html)、[凭据种类](https://docs.aws.amazon.com/ses/latest/dg/send-email-concepts-credentials.html)、[沙箱](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html)、[事件](https://docs.aws.amazon.com/ses/latest/dg/monitor-using-event-publishing.html)、[抑制名单](https://docs.aws.amazon.com/ses/latest/dg/sending-email-suppression-list.html)、[SMTP 答复代码](https://docs.aws.amazon.com/ses/latest/dg/troubleshoot-smtp.html)、[发信 API](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendEmail.html) |
+| SendGrid | [产品页](https://www.twilio.com/en-us/products/email-api/smtp-service)、[开发文档（用 SMTP 发信）](https://www.twilio.com/docs/sendgrid/for-developers/sending-email/getting-started-smtp)、[SMTP 接入和端口](https://www.twilio.com/docs/sendgrid/for-developers/sending-email/integrating-with-the-smtp-api)、[发件身份](https://www.twilio.com/docs/sendgrid/for-developers/sending-email/sender-identity)、[SMTP 错误](https://www.twilio.com/docs/sendgrid/for-developers/sending-email/smtp-errors-and-troubleshooting)、[跟踪](https://www.twilio.com/docs/sendgrid/ui/account-and-settings/tracking) |
 | Azure | [SMTP 登录](https://learn.microsoft.com/en-us/azure/communication-services/quickstarts/email/send-email-smtp/smtp-authentication)、[发信 API](https://learn.microsoft.com/en-us/rest/api/communication/email/email/send) |
 | 其他境外 | [Mailgun](https://documentation.mailgun.com/docs/mailgun/user-manual/sending-messages/send-smtp)、[Mailgun API](https://documentation.mailgun.com/docs/mailgun/api-reference/send/mailgun/messages)、[Postmark](https://postmarkapp.com/developer/user-guide/send-email-with-smtp)、[Postmark 审批](https://postmarkapp.com/support/article/1084-how-does-the-account-approval-process-work)、[Postmark 错误码](https://postmarkapp.com/developer/api/overview)、[Resend](https://resend.com/docs/send-with-smtp)、[Resend 防重复](https://resend.com/docs/dashboard/emails/idempotency-keys)、[Brevo](https://developers.brevo.com/docs/smtp-integration)、[SparkPost](https://developers.sparkpost.com/api/smtp/) |
 | 发信和状态码 | [RFC 5321](https://www.rfc-editor.org/rfc/rfc5321.txt)、[RFC 3463](https://www.rfc-editor.org/rfc/rfc3463.txt)、[RFC 3464](https://www.rfc-editor.org/rfc/rfc3464.txt)、[RFC 3834](https://www.rfc-editor.org/rfc/rfc3834.txt) |
@@ -620,7 +637,7 @@ MQ-01 已由用户决定，其余 15 项都没有批准。本文没有修改规�
 
 | 角色 | 结论 | 日期 |
 |---|---|---|
-| 起草（Claude Opus 5.6） | 提议（第 3 稿） | 2026-12-27 |
+| 起草（Claude Opus 5.6） | 提议（第 4 稿） | 2026-12-27 |
 | 编码方（GPT-6.3-Astra） | 待填 | |
 | 用户 | 待填（MQ-01 已由 D68 决定，MQ-02 至 MQ-16 **均未决定**） | |
 
@@ -629,3 +646,4 @@ MQ-01 已由用户决定，其余 15 项都没有批准。本文没有修改规�
 - 2026-12-26 第 1 稿：初稿。只查阅规划、基线、《UI/UX 设计》、原型、已有 ADR 和公开文档。没有发送邮件，没有连接邮件服务器，没有申请账号，没有写代码，没有运行测试。
 - 2026-12-26 第 2 稿：主审复核。测试邮件与验证邮箱分开，测试成功不改变验证状态（5.3、MQ-02）；写明生成、保存、发送、验码的时序，以及进程中断、重复领取和新旧码交替（6.2 至 6.4、MQ-03）；失败改为四种结果，用官方答复说明不能只看 5xx，补 API 的含义（7.1 至 7.3、MQ-05）；按邮件种类分别处理，重试和迟到的回执不能绕过限制（7.4、7.5、MQ-04）；资质按 SMTP 和 API 分开写（3.3、MQ-16）；补“别人可以让你的码作废”（MQ-09）。渠道仍为 16 个，MQ 仍为 16 项，MV 仍为 10 项，都没有批准或执行。
 - 2026-12-27 第 3 稿：按用户决定 D68 同步邮件范围。首版邮件只做通用 SMTP；DirectMail、SES、SendGrid 由首批改为兼容性参考，去掉为各家做预设的写法（第 2 节、3.2、5.2、7.2、7.3、10.2）；MV-10 改为至少一家可用的 SMTP 服务，不指定服务商，加密要求不变，并写明要实际收到；MQ-01 改为已定，其余 15 项仍未决定。渠道资料仍为 16 个，没有重读官方页面，没有申请账号、发送邮件或测试。
+- 2026-12-27 第 4 稿：重读官方页面，只更正出处和兼容性说明。Amazon SES 的端口改引实际写有端口的页面，写明 SMTP 凭据与访问密钥不同、但不一定独立生成；SendGrid 的产品页、开发文档和 SMTP 接入页分开写依据，补全端口，写明 25、2525、587 也允许不加密的连接（3.3、第 13 节）；5.2 写明端口号不能证明已经加密，协商失败同样停止、不退回明文。阿里云的 SMTP 地址、端口和用户名要求核对无误，没有改。首版仍只做通用 SMTP（D68），没有增加厂商适配、默认值或必备账号；渠道、MQ、MV 的数量和待决状态不变。没有使用账号、发送邮件或测试，V10 至 V12 仍未实测，X-18 仍未通过。
