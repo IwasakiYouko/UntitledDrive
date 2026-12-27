@@ -4,16 +4,16 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | **草案，未评审签字**（第 4 稿） |
-| 核对日期 | 2026-12-26（UTC） |
+| 状态 | **草案，未评审签字**（第 5 稿） |
+| 核对日期 | 第 5 稿新增和改动的内容是 2026-12-27（UTC），其余是 2026-12-26 |
 | 起草 | Claude Opus 5.6（文档与主审） |
 | 依据 | 《开发规划》v0.27 §6 P0 第 1、2、4 步，§2；《需求基线》B1.19 的 SEC-10、LEG-06、X-28、X-37 |
 | 自有软件 | `AGPL-3.0-only`（D57） |
 
-本文给出依赖许可的判定规则，并核查规划第 2、4 步已点名的候选。
+本文给出依赖许可的判定规则，并核查规划第 2、4 步点名的候选，以及 ADR 和版本矩阵提到的组件。
 
 - **候选不等于选型。** 选哪个组件由第 2 步的 ADR 决定。表中版本是核对当天的快照，不是锁定版本。
-- 除 §2.10 另有说明外，**只核对了组件自身的许可文本**，没有逐个核对间接依赖。没有检查任何实际构建出来的产品镜像；第三方成品只查过 §3.4 的两个文件。
+- 除 §2.10、§2.11 另有说明外，**只核对了组件自身的许可文本**，没有逐个核对间接依赖。没有检查任何实际构建出来的产品镜像；第三方成品只查过 §2.10、§2.11 标了“实物”的几项和 §3.4 的两个文件。
 - 这是工程核查，**不是法律意见**，也不代表已经通过合规审查。
 
 ## 1. 判定规则
@@ -26,14 +26,16 @@
 | 仅 GPLv2 | 与 AGPLv3 不兼容，与 GPLv3 也不兼容 | [AGPLv3 条目](https://www.gnu.org/licenses/license-list.html#AGPLv3.0)、[FAQ](https://www.gnu.org/licenses/gpl-faq.html#v2v3Compatibility) |
 | GPLv2 或更新版本 | 可以选用 GPLv3，因此可以组合 | [FAQ](https://www.gnu.org/licenses/gpl-faq.html#v2v3Compatibility) |
 | LGPLv2.1、LGPLv3 | 都与 GPLv3 兼容 | [LGPLv2.1](https://www.gnu.org/licenses/license-list.html#LGPLv2.1)、[LGPLv3](https://www.gnu.org/licenses/license-list.html#LGPLv3)、[兼容表](https://www.gnu.org/licenses/gpl-faq.html#AllCompatibility) |
-| Apache-2.0 | 与 GPLv3 兼容，与 GPLv2 不兼容 | [条目](https://www.gnu.org/licenses/license-list.html#apache2) |
-| MPL-2.0 | 第 3.3 条明确兼容 AGPLv3。标有“Incompatible With Secondary Licenses”的除外 | [条目](https://www.gnu.org/licenses/license-list.html#MPL-2.0) |
+| Apache-2.0 | 与 GPLv3 兼容，与 GPLv2 不兼容 | [条目](https://www.gnu.org/licenses/license-list.html#apache2)；与 GPLv3 单向兼容另见 [Apache 官方说明](https://www.apache.org/licenses/GPL-compatibility.html) |
+| MPL-2.0 | 第 3.3 条明确兼容 AGPLv3。标有“Incompatible With Secondary Licenses”的除外 | [条目](https://www.gnu.org/licenses/license-list.html#MPL-2.0)、[MPL 原文第 1.5、1.12、3.3 条](https://www.mozilla.org/media/MPL/2.0/index.txt) |
 | MIT（GNU 称 Expat）、BSD-2、BSD-3、ISC、zlib | 与 GPL 兼容 | [Expat](https://www.gnu.org/licenses/license-list.html#Expat)、[BSD-2](https://www.gnu.org/licenses/license-list.html#FreeBSD)、[BSD-3](https://www.gnu.org/licenses/license-list.html#ModifiedBSD)、[ISC](https://www.gnu.org/licenses/license-list.html#ISC)、[zlib](https://www.gnu.org/licenses/license-list.html#ZLib) |
 | BSD-4、旧版 OpenSSL 许可、CDDL | 与 GPL 不兼容。OpenSSL 3.0 起改用 Apache-2.0 | [BSD-4](https://www.gnu.org/licenses/license-list.html#OriginalBSD)、[OpenSSL](https://www.gnu.org/licenses/license-list.html#OpenSSL)、[CDDL](https://www.gnu.org/licenses/license-list.html#CDDL) |
 | EPL-2.0 | 没有指定 GPL 为第二许可时不兼容 | [条目](https://www.gnu.org/licenses/license-list.html#EPL2) |
 | 没有许可证 | 不等于公有领域，默认没有使用权 | [条目](https://www.gnu.org/licenses/license-list.html#NoLicense) |
 
 GNU 对宽松许可和 Apache-2.0 写的是“与 GPL（GPLv3）兼容”，没有逐项写 AGPLv3。本文据此推到 AGPLv3，理由是 GNU 说明 AGPLv3 的条款实际上就是 GPLv3 加第 13 条的一段。这一步是**推断**。
+
+上表和 §1.2、§1.4 的 GNU 链接核对到哪一步，见 §6。
 
 ### 1.2 GNU 的说明与本项目门槛分开看
 
@@ -105,7 +107,8 @@ SEC-10 要求分为“可用、须人工核对、不可用”。下表的“允�
 |---|---|---|---|---|---|
 | tusd（作为 Go 库） | v2.10.4 | [MIT](https://raw.githubusercontent.com/tus/tusd/v2.10.4/LICENSE.txt) | 链接，随包 | 声明 | **允许** |
 | chi | v5.5.0 | [MIT](https://raw.githubusercontent.com/go-chi/chi/v5.5.0/LICENSE) | 链接，随包 | 声明 | **允许** |
-| pgx | v5.11.0 | [MIT](https://raw.githubusercontent.com/jackc/pgx/v5.11.0/LICENSE) | 链接，随包 | 声明 | **允许** |
+| pgx（ADR 0003 现在的建议下限） | v5.14.1 | [MIT](https://raw.githubusercontent.com/jackc/pgx/v5.14.1/LICENSE) | 链接，随包 | 声明 | **允许**。间接依赖见 §2.11 |
+| pgx（历史快照，不建议使用） | v5.11.0 | [MIT](https://raw.githubusercontent.com/jackc/pgx/v5.11.0/LICENSE) | 链接，随包 | 声明 | 许可**允许**。有已公布的安全公告，见 ADR 0003 |
 | sqlc | v1.32.0 | [MIT](https://raw.githubusercontent.com/sqlc-dev/sqlc/v1.32.0/LICENSE) | 开发时生成代码，不随包 | 生成代码是否带入模板文本，选用时确认 | **允许** |
 | `golang.org/x/crypto`（argon2id，规划未点名具体库） | v0.62.0 | [BSD-3-Clause](https://raw.githubusercontent.com/golang/crypto/v0.62.0/LICENSE) | 链接，随包 | 声明 | **允许** |
 | `golang.org/x/oauth2` | v0.38.0 | [BSD-3-Clause](https://raw.githubusercontent.com/golang/oauth2/v0.38.0/LICENSE) | 链接，随包 | 声明 | **允许** |
@@ -164,10 +167,11 @@ tusd 的 `handler`、`filestore`、`filelocker`、`memorylocker` 四个包，除
 | 组件 | 快照 | 许可证 | 结合与分发 | 义务 | 结论 |
 |---|---|---|---|---|---|
 | ALTCHA 网页组件 | 3.9.2 | [MIT](https://raw.githubusercontent.com/altcha-org/altcha/v3.9.2/LICENSE.txt) | 打包进页面，随包 | 声明 | **允许** |
-| hash-wasm（ALTCHA 网页组件的依赖） | 主分支 | [MIT](https://raw.githubusercontent.com/Daninet/hash-wasm/master/LICENSE) | 同上 | 声明 | **允许** |
+| hash-wasm（ALTCHA 网页组件的依赖） | 4.13.0 | [MIT](https://raw.githubusercontent.com/Daninet/hash-wasm/v4.13.0/LICENSE) | 同上 | 声明 | **允许** |
 | ALTCHA Go 库 | v2.5.0 | [MIT](https://raw.githubusercontent.com/altcha-org/altcha-lib-go/v2.5.0/LICENSE.txt) | 链接，随包 | 声明 | **允许** |
 | 资源圆体 CN | v0.990 | [SIL OFL 1.1](https://raw.githubusercontent.com/CyanoHao/Resource-Han-Rounded/v0.990/LICENSE.txt) | 切片后由网站提供，随包 | 附许可和版权声明 | **允许**，仅作字体 |
 
+- ALTCHA 网页组件里还编入了 Svelte 运行时，要另外附许可，见 §2.11。
 - ALTCHA 的 MIT 许可只覆盖上面的开源部分。官网另列 Cloud 和 Sentinel，本次没有核对其条款，不在候选内。
 - 资源圆体的许可保留了字体名“Source”。切片属于修改后的版本，对外的字体名不能含有这个词。规划建议的 `YZ Round UI` 没有这个问题。
 
@@ -200,9 +204,9 @@ tusd 的 `handler`、`filestore`、`filelocker`、`memorylocker` 四个包，除
 
 下列类别没有指定产品，**不猜测、不给结论**，选型时按 §1 核对：
 
-- 数据库迁移工具、TOTP 库、Markdown 解析与过滤库。
-- 多语言库、图表库，以及 axe 等前端检查工具。
-- 容器基础镜像及其中的系统包。须按实际镜像逐包核对，核清前不入选。已确认的一例：[BusyBox 1.38.0](https://busybox.net/downloads/busybox-1.38.0.tar.bz2) 的 LICENSE 写明只能按 GPL 第 2 版分发，按 §1.2 **不可用**，含有它的镜像也不能选。
+- TOTP 库、二维码库、图表库、离线 IP 库、弱密码表。ADR 0013 提到过 `pquerna/otp`，但写明不算准入。
+- 更新包的离线签名工具，以及设备访问的服务端组件（SFTP、FTPS、SMB、NFS）。
+- 容器基础镜像及其中的系统包。须按实际镜像逐包核对，核清前不入选。已确认的一例：[BusyBox 1.38.0](https://busybox.net/downloads/busybox-1.38.0.tar.bz2) 的 LICENSE 写明只能按 GPL 第 2 版分发，按 §1.2 **不可用**，含有它的镜像也不能选。Alpine 3.25.0 的官方底层文件就含这个版本，见 2.11.4。
 - 第三方人机验证（Turnstile、hCaptcha 等，Friendly Captcha 见 §2.10）和快捷登录厂商的 SDK。除许可证外还涉及服务条款，由第 3 步核对。
 
 Nginx、Apache、Caddy 和 Docker 由使用者自备，不随项目分发，不在核查范围内。
@@ -242,7 +246,7 @@ Nginx、Apache、Caddy 和 Docker 由使用者自备，不随项目分发，不�
 
 - Base UI 还要求同级安装 `react` 和 `react-dom`（§2.5 已列）。`date-fns`、`@date-fns/tz` 和 `@types/react` 是可选的，没有核对；用到日期组件时要先补。
 - Tailwind 的基础重置样式会写进成品。3.4.19 包内为它单独附了一份 [MIT 许可](https://unpkg.com/tailwindcss@3.4.19/lib/css/LICENSE)，随包时要一并附上。
-- **0BSD 和 BlueOak-1.0.0 仍未决。** 它们不在 §1.1 的依据里，补核时也没能打开 GNU 清单，所以没有凭印象归类，按“须人工核对”处理。
+- **0BSD 和 BlueOak-1.0.0 仍未决。** 它们不在 §1.1 的依据里，补核时也没能打开 GNU 清单，所以没有凭印象归类，按“须人工核对”处理。第 5 稿补了资料，仍没有归类，见 §4.1。
 - “只在构建时使用”也要以实际产物为准。选用后从锁定文件重新导出，再逐个读原文。
 
 **`golang.org/x/sys` 的来源**
@@ -284,6 +288,113 @@ Go 会在这些要求中取较高的一个，所以成品里只有一份。以�
 
 - `golang/freetype` 可以任选 [FreeType 许可或 GPL-2.0 以上](https://raw.githubusercontent.com/golang/freetype/e2365dfdc4a0/LICENSE)。属于“多许可任选”，要写明选哪一项，所以是**须人工核对**。
 - 要用 `base64Captcha` 或 `steambap/captcha`，须换成许可明确的字体，并确认原来的字体**没有编入成品**。只在运行时改用别的字体不够，默认字体仍会留在程序里。
+
+### 2.11 按版本矩阵补核
+
+2026-12-27 补核版本矩阵 3.4 指出的缺项，以及 ADR 0006 点名、本表一直没有列的预览库。**判定规则没有改变，也没有选定任何组件。**
+
+**地位**一栏分四种：“建议”是 ADR 提议采用，还没有签字；“备选”是 ADR 列出的第二选择；“例子”是规划只写了类别，这里举一个常见的；“点名”是规划写了名称。四种都**没有安装，也没有进入任何构建**。
+
+#### 2.11.1 组件本身
+
+许可证都取自该版本的原文。
+
+| 组件 | 快照 | 地位 | 许可证 | 结合与分发 | 义务 | 结论 |
+|---|---|---|---|---|---|---|
+| go-mail（发邮件） | v0.8.2 | 建议（ADR 0018） | [MIT](https://raw.githubusercontent.com/wneessen/go-mail/v0.8.2/LICENSE)；`smtp` 目录是 [BSD-3-Clause](https://raw.githubusercontent.com/wneessen/go-mail/v0.8.2/smtp/LICENSE) | 链接，随包 | 两份声明都要附 | **允许** |
+| client_golang（指标） | v1.25.0 | 例子 | [Apache-2.0](https://raw.githubusercontent.com/prometheus/client_golang/v1.25.0/LICENSE)；内含一份 BSD-3-Clause 代码 | 链接，随包 | 声明和 [`NOTICE`](https://raw.githubusercontent.com/prometheus/client_golang/v1.25.0/NOTICE) | **允许** |
+| tern（数据库迁移） | v2.4.3 | 建议，只用 `migrate` 包（ADR 0003） | [MIT](https://raw.githubusercontent.com/jackc/tern/v2.4.3/LICENSE) | 链接，随包 | 声明 | **允许** |
+| goose（数据库迁移） | v3.30.2 | 备选（ADR 0003） | [MIT](https://raw.githubusercontent.com/pressly/goose/v3.30.2/LICENSE) | 只当库链接，随包 | 声明 | 作库**允许**；命令行程序**须人工核对**，见 2.11.2 |
+| Azure Blob 的 Go 库 | v1.8.4 | 例子，v1.1 用 | [MIT](https://raw.githubusercontent.com/Azure/azure-sdk-for-go/sdk/storage/azblob/v1.8.4/sdk/storage/azblob/LICENSE.txt) | 链接，随包 | 声明；`arrow-go` 另有 `NOTICE` | **允许** |
+| Google Cloud Storage 的 Go 库 | v1.72.0 | 例子，v1.2 用 | [Apache-2.0](https://raw.githubusercontent.com/googleapis/google-cloud-go/storage/v1.72.0/LICENSE) | 链接，随包 | 声明；`grpc` 另有 `NOTICE` | **允许** |
+| rclone | v1.76.1 | 点名，v1.1 用独立容器（ADR 0027） | [MIT](https://raw.githubusercontent.com/rclone/rclone/v1.76.1/COPYING) | 独立进程 | 见 2.11.4 | 本身**允许**；整包**须人工核对**；1.76.1 官方镜像**不可用** |
+| i18next | 27.2.17 | 例子 | [MIT](https://raw.githubusercontent.com/i18next/i18next/v27.2.17/LICENSE)，没有依赖 | 打包进页面 | 声明 | **允许** |
+| react-i18next | 18.0.5 | 例子 | [MIT](https://raw.githubusercontent.com/i18next/react-i18next/v18.0.5/LICENSE)；唯一的依赖 `html-parse-stringify` 4.0.1 也是 MIT，读过原文 | 打包进页面 | 声明 | **允许** |
+| axe-core | 4.14.1 | 点名，只测试用 | [MPL-2.0](https://raw.githubusercontent.com/dequelabs/axe-core/v4.14.1/LICENSE)，没有不兼容标记；内含的 [MIT 和 ISC 代码](https://raw.githubusercontent.com/dequelabs/axe-core/v4.14.1/LICENSE-3RD-PARTY.txt)另有名单 | 不随包 | 随包时才有 | **允许** |
+| Lighthouse | 13.9.1 | 点名，只测试用 | [Apache-2.0](https://raw.githubusercontent.com/GoogleChrome/lighthouse/v13.9.1/LICENSE) | 不随包 | 随包时才有 | 本身**允许**；间接依赖**须人工核对**，见 2.11.3 |
+| OpenList、AList（WebDAV 测试对象，X-20） | v4.2.10、v3.70.0 | 例子，只测试用 | 都附 AGPL 第 3 版全文（[OpenList](https://raw.githubusercontent.com/OpenListTeam/OpenList/v4.2.10/LICENSE)、[AList](https://raw.githubusercontent.com/AlistGo/alist/v3.70.0/LICENSE)）；是否“或更新版本”没有核 | 测试机上单独运行 | 不随包 | 只记录，不归类 |
+
+`axe-core` 和 Lighthouse 虽然不随包，但如果写进前端的锁定文件，P1 的构建检查就会查到它们和它们的依赖。放在哪里由编码方决定。
+
+#### 2.11.2 Go 库会带入哪些模块
+
+做法：按每个库自己的 `go.mod` 所写的版本，从源码的引用关系逐层推出会编入的模块，再取每个模块的许可原文，用程序与 SPDX 的标准正文比对。条件是 Linux x86-64、不用 cgo。**模块范围是推算的，没有编译过。**
+
+| 库 | 按哪些包推算 | 带入的模块 | 许可 |
+|---|---|---|---|
+| pgx v5.14.1 | 根包、`pgxpool`、`pgconn`、`pgtype` | 5 | MIT 3、BSD-3 2 |
+| go-mail | 根包 | 2 | BSD-3 2（`x/crypto`、`x/text`） |
+| client_golang | `prometheus`、`promhttp` | 8 | Apache-2.0 3（都有 `NOTICE`）、BSD-3 3、MIT 2 |
+| tern | `migrate` | 15 | MIT 10、BSD-3 4、Apache-2.0 1（`goutils`） |
+| tern 命令行程序 | 根包 | 18 | MIT 11、BSD-3 5、Apache-2.0 2 |
+| goose | 根包 | 3 | MIT 2、BSD-3 1 |
+| Azure Blob | 根包 | 14 | MIT 5、BSD-3 5、Apache-2.0 2、BSD-2 1；`klauspost/compress` 含 Apache-2.0、MIT 和 BSD-3 三部分。`arrow-go` 的许可文件里另附 BSD-3 和 MIT 的部分 |
+| Google Cloud Storage | 根包 | 45 | Apache-2.0 23、BSD-3 11、MIT 2；OpenTelemetry 的 9 个模块含 Apache-2.0 和 BSD-3 两部分 |
+
+- 上表的模块全部属于 §1.3 的“允许”，没有 GPL、LGPL，也没有缺许可证的。**只在推算的范围内成立。**
+- 几个库一起用时，同一模块取较高的版本。例如 tern 自己要求 pgx v5.10.0，项目用 v5.14.1 时成品里只有 v5.14.1。版本变了要重新核对。
+- `go.mod` 里声明的比实际编入的多。例如 goose 声明了 89 个，包括多种数据库的驱动，只用根包时编入 3 个。反过来，多引用一个包就可能多带入模块，例如 Azure 改用微软账号认证时要另加 `azidentity`，没有核。
+- goose 的命令行程序没有推算。【原文】它的源码默认引入 ClickHouse、SQL Server、MySQL、PostgreSQL、SQLite、Turso、Vertica、YDB 等驱动，可以用构建标签逐个去掉。这些驱动和它们的依赖都没有核，所以作库的结论不能用到命令行程序上。
+- 比对结果：每份许可文件都含有完整的标准正文。多出来的只有版权行、Apache-2.0 的附录，以及 `arrow-go` 和 `klauspost/compress` 的分段说明；`arrow-go` 有一部分是带 LLVM 例外的 Apache-2.0。
+- 只看了模块根目录和所用目录里的许可文件，没有逐个读源文件头。
+
+#### 2.11.3 前端和测试工具
+
+**ALTCHA 里的 Svelte**
+
+| 问题 | 查到的 |
+|---|---|
+| 有没有编入 | 有。【实物】3.9.2 发布包的 `dist/main` 和 `dist/external` 里有 12 个脚本带 Svelte 运行时的代码 |
+| 版本 | 脚本里只写了大版本 5。ALTCHA 仓库 3.9.2 标签的[锁定文件](https://raw.githubusercontent.com/altcha-org/altcha/v3.9.2/package-lock.json)是 5.60.2，【推断】发布包用的就是它 |
+| 许可 | 【原文】[MIT](https://raw.githubusercontent.com/sveltejs/svelte/svelte@5.60.2/LICENSE.md) |
+| 发布包有没有附 | **没有。** 包里只有 ALTCHA 自己的许可证，脚本里也没有 Svelte 的许可文本 |
+| 结论 | **允许**。随包时要由我们自己补上 Svelte 的版权和许可文本 |
+
+Svelte 自己还有 15 个直接依赖，其中有没有一起编入发布包，没有核。
+
+**Lighthouse 的间接依赖**：按 2026-12-27 的版本范围，登记信息中查到 66 个：MIT 43、Apache-2.0 9、ISC 5、BSD-3 5、BSD-2 1、MPL-2.0 1（就是 `axe-core`）、BlueOak-1.0.0 1（`graceful-fs`）、“MIT 或 CC0-1.0”1（`type-fest`）。其中 `chromium-bidi` 再带入的 `mitt` 和 `zod`，按它写的版本范围会取到 3.0.1 和 4.6.7，读过原文，都是 MIT。除这两个和 `axe-core`、`graceful-fs` 外没有读原文，所以是**须人工核对**。
+
+**文档预览用的库（ADR 0006）**：都是建议，都会打包进页面。
+
+| 组件 | 快照 | 许可证（原文） | 结论 |
+|---|---|---|---|
+| markdown-it | 15.2.1 | [MIT](https://raw.githubusercontent.com/markdown-it/markdown-it/15.2.1/LICENSE) | 本身**允许** |
+| 它的 6 个依赖：`argparse` 3.0.5、`entities` 8.1.0、`linkify-it` 6.1.2、`mdurl` 2.1.0、`punycode.js` 2.3.1、`uc.micro` 3.0.0 | 见左 | `argparse` 是 [PSF-2.0](https://raw.githubusercontent.com/nodeca/argparse/3.0.5/LICENSE)；`entities` 是 BSD-2；其余 4 个是 MIT | `argparse` **须人工核对**，见 §4.1；其余**允许** |
+| DOMPurify | 3.5.2 | [Apache-2.0](https://raw.githubusercontent.com/cure53/DOMPurify/3.5.2/LICENSE) 或 [MPL-2.0](https://raw.githubusercontent.com/cure53/DOMPurify/3.5.2/LICENSE-MPL) 任选。另有一个可选依赖 `@types/trusted-types`，查到的 2.0.7 是 MIT，只有类型声明 | **须人工核对**：两种都在“允许”里，但按 §1.3 要写明选哪一种 |
+| highlight.js | 11.13.0 | [BSD-3-Clause](https://raw.githubusercontent.com/highlightjs/highlight.js/11.13.0/LICENSE)，没有依赖 | **允许** |
+| Papa Parse | 5.7.2 | [MIT](https://raw.githubusercontent.com/mholt/PapaParse/5.7.2/LICENSE)，没有依赖 | **允许** |
+
+【实物】markdown-it 的发布包里，只有命令行程序引用了 `argparse`。【推断】只在页面里用时不会打包进去，仍要看实际产物。
+
+#### 2.11.4 rclone：源码、程序和镜像分开看
+
+| 形式 | 核对到哪一步 | 结论 |
+|---|---|---|
+| rclone 自己的源码 | 原文 MIT，另有几处内含代码是 MIT 或 BSD 类 | **允许** |
+| 整个程序（官方预编译文件，或照原样自行编译） | `go.mod` 声明了 269 个模块，都取到了许可文件，但只按关键语句自动归类，特殊的几个才看过正文。**没有查预编译文件** | **须人工核对** |
+| 1.76.1 官方容器镜像 | 查了公开的镜像信息和底层文件，**没有下载或解开镜像本身**，见下表 | **不可用**：底层含仅 GPL-2.0 的 BusyBox 等软件包 |
+
+**官方镜像的依据**
+
+| 步骤 | 查到的 |
+|---|---|
+| 构建文件 | [1.76.1 的 Dockerfile](https://raw.githubusercontent.com/rclone/rclone/v1.76.1/Dockerfile) 以 `alpine:latest` 为底，另装 `ca-certificates`、`fuse3`、`mailcap`、`tzdata`。`latest` 会变，只看这个文件不知道是哪一版 |
+| 镜像信息 | [Docker Hub 上 1.76.1 的分层记录](https://hub.docker.com/v2/repositories/rclone/rclone/tags/1.76.1/images)写明，x86-64 镜像的第一层是 `alpine-minirootfs-3.25.0-x86_64.tar.gz` |
+| 底层文件 | 【实物】[Alpine 官方的同名文件](https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-minirootfs-3.25.0-x86_64.tar.gz)与官方 SHA-256 一致。它的软件包记录里有 `busybox` 1.38.0-r9，登记为仅 GPL-2.0；`apk-tools`、`alpine-baselayout`、`scanelf` 也登记为仅 GPL-2.0 |
+| 适用范围 | 只到 1.76.1 的 x86-64 镜像。【推断】镜像里仍保留这些包。其他架构、其他版本和另装的四个包都没有查 |
+
+269 个模块的归类：
+
+| 许可 | 个数 | 说明 |
+|---|---|---|
+| MIT、BSD、ISC、Apache-2.0，以及它们的组合 | 262 | 允许的类别。其中 18 个有 `NOTICE` |
+| MPL-2.0 | 4 | `hashicorp` 的 4 个模块，没有不兼容标记 |
+| LGPL-3.0 | 1 | `cloudsoda/sddl`。连接 SMB 用的库引用了它，会静态编入，随包时要提供源码，并让使用者能替换后重新编译 |
+| CC0-1.0 | 1 | `zeebo/blake3`，见 §4.1 |
+| 0BSD | 1 | `mikelolasagasti/xz`，见 §4.1 |
+
+- 269 是**声明的数量**，包括测试和其他系统才用的，实际编入的会少一些。没有发现 GPL、AGPL 或缺许可证的模块，但这只是模块根目录的归类，不能代替对成品的核对。
+- 如果 rclone 由使用者自备、不随项目分发，就与 Nginx 一样不在核查范围内。用哪种方式由 v1.1 的 ADR 决定，本文不代选。
 
 ## 3. 需要特别注意的组件
 
@@ -356,8 +467,37 @@ libvips 会按构建环境自动启用可选库。其中几项是 GPL：
 3. **图片库**未定：Go 图像库还是 libvips，以及是否支持 HEIC。
 4. **缓存**未定。只看许可，Valkey 最简单，Redis 8 须选定 AGPLv3，Redis 7.4 系列不可用。
 5. **LibreOffice** 官方要求以安装目录内的 LICENSE 文件为准，内容随版本变化。本次没有安装包，未核对这份文件。
-6. **间接依赖**只核对了 §2.10 写明的部分。选型后须从实际构建生成完整清单。
-7. **仍未补核**：ADR 已使用 pgx v5.14.0，本表仍是 v5.11.0；数据库迁移工具和 Svelte 运行时（ALTCHA 网页组件内含）没有列入。
+6. **间接依赖**只核对了 §2.10、§2.11 写明的部分。选型后须从实际构建生成完整清单。
+7. **四种不在 §1.1 里的许可**怎样归类，见 §4.1。
+8. **DOMPurify** 选 Apache-2.0 还是 MPL-2.0。
+9. **rclone** 怎样提供：使用者自备，还是随项目分发。随项目分发时不能用官方镜像，整包也要先核清。
+10. **仍未补核**：goose 的命令行程序、Svelte 自己的依赖、rclone 的预编译文件和镜像另装的包、Friendly Captcha 的数据处理协议，以及 §2.9 各类。
+
+### 4.1 四种还没有归类的许可
+
+都读了许可原文，并与 SPDX 的标准正文比对过。**现在仍按“须人工核对”处理。**
+
+| 许可 | 出现在 | 与标准正文比对 | 原文的主要条件 |
+|---|---|---|---|
+| 0BSD | `tslib` 2.9.1（Radix、React Aria 的间接依赖）、rclone 的 `mikelolasagasti/xz` v1.0.1 | 只有版权行不同 | 可以随意使用、修改和分发，**没有要求附声明**；不提供担保 |
+| BlueOak-1.0.0 | `graceful-fs` 4.2.12（Tailwind 4 插件和 Lighthouse 的间接依赖） | 相同 | 分发时要附许可文本或它的链接；接到违反这一条的书面通知后，30 天内改正可以保留许可；含专利授权 |
+| PSF-2.0 | `argparse` 3.0.5（markdown-it 的依赖） | 相同 | 保留许可和版权声明；分发修改版时要简要说明改动；重大违约时许可自动终止 |
+| CC0-1.0 | rclone 的 `zeebo/blake3` v0.2.4 | 只多开头一行说明 | 放弃版权；放弃无效时，改为无条件授权。**不授予专利权** |
+
+官方怎么说：
+
+| 许可 | OSI | GNU 或自由软件基金会 |
+|---|---|---|
+| 0BSD | [2015-10-14 批准](https://opensource.org/license/0bsd) | GNU 清单提到过它，但正文没有存下来，**未核** |
+| BlueOak-1.0.0 | [2024-01-19 批准](https://opensource.org/license/blue-oak-model-license) | **未核** |
+| PSF-2.0 | SPDX 登记为未经批准。OSI 批准的是包含它在内的整套 [Python-2.0](https://opensource.org/license/python-2-0)，那是另一个许可编号 | **未核** |
+| CC0-1.0 | SPDX 登记为未经批准；[OSI 的问答](https://opensource.org/faq)写明目前不建议用它发布软件 | [GNU 清单](https://www.gnu.org/licenses/license-list.html#CC0)写明与 GPL 兼容，但因为不授予专利权，不建议用于软件 |
+
+- **OSI 批准只说明它是开源许可，不说明与 AGPLv3 兼容。** SPDX 只登记了自由软件基金会对 CC0-1.0 的意见（属于自由许可），另外三种没有登记。没有登记不等于不兼容。
+- “未核”是没有读到 GNU 的正文，不能写成“GNU 没有列出”。
+- 官方意见和本项目的门槛是两件事。即使 GNU 说 CC0-1.0 兼容，它也不在 §1.3 的“允许”里，仍要由用户决定。
+- 【推断】0BSD 的条件比 MIT 还少，BlueOak 的声明义务与 MIT 相近，看不出与 AGPLv3 冲突的条款。这是起草者读原文的看法，没有官方依据。
+- 【提议】先读到 GNU 清单对 0BSD 的说明，再由用户决定是否把 0BSD 和 BlueOak-1.0.0 列入“允许”，条件是随包附许可文本。另外两种等确定会进入成品时再定。**这会改变 §1.3 的规则，本文没有改，也不代为决定。**
 
 ## 5. 与后续工作的界限
 
@@ -374,13 +514,24 @@ libvips 会按构建环境自动启用可选库。其中几项是 GPL：
 
 - 许可文本直接取自各项目的官方仓库或官网，尽量固定到版本标签。标“主分支”的没有对应到发布版本，选型时须重新核对。
 - “或更新版本”以源文件头或官方说明为准，没有只看仓库平台识别的标签。
-- GNU 的许可清单页（更新于 2026-04-22）、FAQ（更新于 2026-01-13）和 AGPLv3 全文都在 2026-12-26 正常取回并核对。写第 3、4 稿时，GNU 网站多次超时，**§1.1 和 §1.2 的 GNU 链接没有再次复查**，沿用当天较早取回的内容。
+- **GNU 的 21 个链接**（不算 §4.1 的 CC0 条目）去掉重复后是 3 个页面，各核对到哪一步见本节末尾的表。
+- MPL-2.0 和 Apache-2.0 另外读了 Mozilla 和 Apache 的官方页面，与 GNU 的说法一致。其他条目没有找到能代替 GNU 说明的官方页面。
 - 官方仓库的 `LICENSE` 与 GNU 的 AGPLv3 文本只有末尾“如何应用”一段的换行位置不同，条款一致。
 - 表中 npm 包的版本来自 npm 官方登记信息，lightningcss 的许可也只看了登记信息，没有读原文。
+- §2.11 的 Go 模块取自 Go 官方模块代理，前端包取自 npm 官方登记处，都只在内存中解包读取。组件本身的许可文件与仓库对应标签里的逐字相同。
 - §2.10 中只有“登记”的包，没有下载。标“实物”或“原文”的，以及 §3.4 的两个文件，只解包读取，没有安装、编译或运行。
+
+GNU 页面的核对范围：
+
+| 页面 | 锚点 | 正文 | 2026-12-27 复查 |
+|---|---|---|---|
+| 许可清单（更新于 2026-04-22） | 15 个，2026-12-26 取回时都在 | 当天读过各条目的开头部分，支持 §1.1 的说法 | 有一次打得开，但没有保存正文，之后都超时。**没有重新核对** |
+| FAQ（更新于 2026-01-13） | 5 个，2026-12-26 取回时都在 | 当天读过各条目的开头部分，以及兼容表中 GPL 和 LGPL 的各行，支持 §1 的说法 | 超时，**没有重新核对** |
+| AGPLv3 全文 | 没有用锚点 | 第 5 条末段和第 13 条 | 原链接超时；从 GNU 的[下载站](https://ftp.gnu.org/gnu/Licenses/agpl-3.0.txt)重新读到，与 2026-12-26 取回的完全相同 |
 
 ## 7. 修订记录
 
 - 2026-12-26 第 1、2 稿：判定规则和已点名候选的核查。
 - 2026-12-26 第 3 稿：新增 §2.10，补核 Base UI 及备选、`golang.org/x/sys`、Friendly Captcha 网页组件和图形验证码生成库；§3.4 补上 WAL-G 官方预编译文件含 LZO 的证据。
 - 2026-12-26 第 4 稿：分开写许可证原文、登记信息、服务条款和实物四种证据；写明同级依赖和可选依赖没有计入；补 Friendly Captcha 服务条款摘录；写明 `go-captcha` 本身不带字体；§3.4 补上两个文件的来源、完整摘要和源码提交，并限定结论范围。各稿都没有改变判定规则。
+- 2026-12-27 第 5 稿：新增 §2.11，补核版本矩阵 3.4 的缺项（go-mail、client_golang、tern、goose、i18next、react-i18next、axe-core、Lighthouse、Svelte、rclone、Azure 和 Google 的存储库）和 ADR 0006 的预览库；pgx 加上 v5.14.1，v5.11.0 保留作历史快照；hash-wasm 改为按版本核对；新增 §4.1，列出 0BSD、BlueOak-1.0.0、PSF-2.0、CC0-1.0 的原文条件，仍不归类；复核时补上 GNU 各链接的核对范围、四种许可的官方意见，以及 rclone 1.76.1 官方镜像的底层版本；更新 §2.9 和 §4。没有改变判定规则，没有选定组件，没有安装、编译或运行。
