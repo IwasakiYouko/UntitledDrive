@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -16,7 +17,7 @@ import (
 )
 
 // Content of at most 100 bytes per group, three files of 50 bytes buffered.
-var tinyLimits = batchLimits{50 * time.Millisecond, 100, 3 * (50 + fileOverhead)}
+var tinyLimits = batchLimits{50 * time.Millisecond, 100, 3 * (50 + fileOverhead), 100}
 
 // The set and all file operations are real. Inside synctest only the clock
 // is virtual, and it stands still while a commit is running.
@@ -98,7 +99,7 @@ func TestPackBatchWindow(t *testing.T) {
 
 func TestPackBatchSize(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		b := openBatcher(t, setFixture(t), batchLimits{50 * time.Millisecond, 100, 1 << 20}, packSize)
+		b := openBatcher(t, setFixture(t), batchLimits{50 * time.Millisecond, 100, 1 << 20, 100}, packSize)
 		exact := slices.Concat(setItems(60, 1), setItems(40, 2))
 		r := send(t, b, exact...)
 		received(t, exact[0], r[0], 1, "size", 0)
@@ -292,7 +293,7 @@ func TestPackBatchFailure(t *testing.T) {
 // when they share a group with a file that goes to another one.
 func TestPackBatchReceipts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		b := openBatcher(t, setFixture(t), batchLimits{50 * time.Millisecond, 100, 1 << 20}, 132)
+		b := openBatcher(t, setFixture(t), batchLimits{50 * time.Millisecond, 100, 1 << 20, 100}, 132)
 		old := setItems(50, 1, 2)
 		r := send(t, b, old...)
 		first := []answer{received(t, old[0], r[0], 1, "size", 0), received(t, old[1], r[1], 1, "size", 0)}
@@ -318,7 +319,7 @@ func TestPackBatchReceipts(t *testing.T) {
 // Real clock and scheduler: many callers, small buffer, several packs.
 func TestPackBatchConcurrent(t *testing.T) {
 	root := setFixture(t)
-	limits := batchLimits{2 * time.Millisecond, 400, 8 * (100 + fileOverhead)}
+	limits := batchLimits{2 * time.Millisecond, 400, 8 * (100 + fileOverhead), 100}
 	b := openBatcher(t, root, limits, 3000)
 	const callers, each = 16, 10
 	var mu sync.Mutex
@@ -382,6 +383,289 @@ func TestPackBatchConcurrent(t *testing.T) {
 	t.Logf("files=%d groups=%d packs=%d peak=%d of %d busy=%d", len(all), b.groups, len(b.set.stores), b.peak, limits.buffer, busy)
 	must(t, b.set.close())
 	rateSetRead(t, root, all)
+}
+
+// Every ID is stored in exactly one row of one pack, with its content.
+func storedOnce(t *testing.T, root string, items []item) {
+	t.Helper()
+	r, err := openSetReader(root, false)
+	must(t, err)
+	rows := map[uint64]int{}
+	for _, p := range r.readers {
+		if p == nil {
+			t.Fatal("pack refused")
+		}
+		for _, e := range p.meta.Rows {
+			rows[e.ID]++
+		}
+	}
+	must(t, r.close())
+	for _, it := range items {
+		if rows[it.ID] != 1 {
+			t.Fatalf("file %d stored %d times", it.ID, rows[it.ID])
+		}
+	}
+	if len(rows) != len(items) {
+		t.Fatalf("stored %d files, want %d", len(rows), len(items))
+	}
+	rateSetRead(t, root, items)
+}
+
+// Files of 0 and 1 byte: count entries and charged bytes while they are
+// queued, grouped, committing, and answered but not yet collected.
+func TestPackBatchSmallFiles(t *testing.T) {
+	limits := batchLimits{50 * time.Millisecond, 4 * fileOverhead, 12*fileOverhead + 6, 4}
+	for _, mode := range []string{"commit", "fail"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				root := setFixture(t)
+				b := openBatcher(t, root, limits, packSize)
+				hold := make(chan error)
+				b.set.point = func(step string) error {
+					if step == "batch-sync" {
+						return <-hold
+					}
+					return nil
+				}
+				var items []item
+				var replies []<-chan answer
+				add := func() error {
+					id := uint64(len(items) + 1)
+					it := setItems(int(id%2), id)[0]
+					reply, err := b.submit(it)
+					if err == nil {
+						items, replies = append(items, it), append(replies, reply)
+					}
+					return err
+				}
+				stage := func(name string, answered, queued int) {
+					t.Helper()
+					synctest.Wait()
+					var used int64
+					for i, it := range items {
+						if got := len(replies[i]); got != 0 != (i < answered) {
+							t.Fatalf("%s: file %d has %d answers", name, it.ID, got)
+						}
+						if i >= answered {
+							used += int64(len(it.Data)) + fileOverhead
+						}
+					}
+					b.mu.Lock()
+					defer b.mu.Unlock()
+					if len(b.queue) != queued || len(b.active) != len(items)-answered || b.used != used || b.peak > limits.buffer {
+						t.Fatalf("%s: queue=%d (want %d) active=%d used=%d (want %d) peak=%d", name, len(b.queue), queued, len(b.active), b.used, used, b.peak)
+					}
+				}
+				must(t, add())
+				stage("queued", 0, 1)
+				time.Sleep(limits.window)
+				stage("committing", 0, 0)
+				for range 11 {
+					must(t, add())
+				}
+				for range 3 { // Attempts, not files.
+					if err := add(); err != errBusy {
+						t.Fatalf("want busy, got %v", err)
+					}
+				}
+				stage("full", 0, 11)
+				hold <- nil
+				stage("first answer not collected", 1, 7) // At most 4 left the queue.
+				must(t, add())
+				if err := add(); err != errBusy {
+					t.Fatalf("space returned twice: %v", err)
+				}
+				stage("refilled", 1, 8)
+				if mode == "fail" {
+					hold <- syscall.EIO
+					stage("failed", 13, 0)
+					for i, reply := range replies[1:] {
+						got := <-reply
+						if tried := i < 4; got.Pack != "" || errors.Is(got.Err, errUnconfirmed) != tried || errors.Is(got.Err, errStopped) == tried {
+							t.Fatalf("file %d: wrong failure %+v", i+2, got)
+						}
+					}
+					if err := b.close(); !errors.Is(err, syscall.EIO) {
+						t.Fatal(err)
+					}
+					must(t, b.set.close())
+					rateSetRead(t, root, items[:1])
+					return
+				}
+				closed := make(chan error, 3)
+				for range 3 {
+					go func() { closed <- b.close() }()
+				}
+				synctest.Wait()
+				if err := add(); err != errClosed {
+					t.Fatalf("want closed, got %v", err)
+				}
+				hold <- nil
+				stage("second group", 5, 4)
+				hold <- nil
+				stage("third group", 9, 0)
+				hold <- nil
+				stage("closed", 13, 0)
+				for range 3 {
+					must(t, <-closed)
+				}
+				count := map[int]int{}
+				for i, reply := range replies {
+					got := <-reply
+					want := "count"
+					if got.Group == 1 {
+						want = "window"
+					}
+					if got.Err != nil || got.ID != items[i].ID || got.Why != want {
+						t.Fatalf("file %d: %+v", items[i].ID, got)
+					}
+					count[got.Group]++
+				}
+				if len(count) != 4 || count[1] != 1 || count[2] != 4 || count[3] != 4 || count[4] != 4 {
+					t.Fatalf("files per group: %v", count)
+				}
+				must(t, b.set.close())
+				storedOnce(t, root, items)
+			})
+		})
+	}
+}
+
+// A small sample on the real clock, through several packs: files that arrive
+// one at a time, arrivals during a blocked commit, refusal and recovery, and
+// closing with a tail. Order is forced by events. Delays are only reported;
+// the single bound checked is that a window never ends early.
+func TestPackBatchArrivals(t *testing.T) {
+	limits := batchLimits{defaultLimits.window, 2048, 8 * (100 + fileOverhead), 4}
+	root := setFixture(t)
+	b := openBatcher(t, root, limits, 500) // Above one full group, 4 × (16 + 100).
+	var block atomic.Bool
+	entered, hold := make(chan struct{}), make(chan struct{})
+	verified := map[int]time.Time{} // By group, written by the commit goroutine.
+	b.set.point = func(step string) error {
+		if step == "verified" {
+			verified[b.groups] = time.Now()
+		}
+		if step == "batch-sync" && block.CompareAndSwap(true, false) {
+			entered <- struct{}{}
+			<-hold
+		}
+		return nil
+	}
+	type arrival struct {
+		it              item
+		first, received time.Time
+		attempts        int
+		reply           <-chan answer
+		got             answer
+	}
+	var all []*arrival
+	arrive := func(size int) *arrival {
+		a := &arrival{it: setItems(size, uint64(len(all)+1))[0], first: time.Now()}
+		all = append(all, a)
+		return a
+	}
+	try := func(a *arrival) (err error) {
+		a.attempts++
+		a.reply, err = b.submit(a.it)
+		return err
+	}
+	take := func(a *arrival) {
+		a.got = <-a.reply
+		a.received = time.Now()
+		must(t, a.got.Err)
+	}
+	for i := range 6 { // Sparse: the next file arrives after the last answer.
+		a := arrive(i * 20 % 101)
+		must(t, try(a))
+		take(a)
+		if a.got.Why != "window" {
+			t.Fatalf("sparse file sent by %s", a.got.Why)
+		}
+	}
+	block.Store(true)
+	stuck := arrive(100)
+	must(t, try(stuck))
+	<-entered
+	var waiting []*arrival
+	var late *arrival
+	for late == nil {
+		a := arrive(100)
+		if err := try(a); err == errBusy {
+			late = a
+		} else {
+			must(t, err)
+			waiting = append(waiting, a)
+		}
+	}
+	for range 4 {
+		if err := try(late); err != errBusy {
+			t.Fatalf("want busy, got %v", err)
+		}
+	}
+	if len(waiting) != 7 || len(stuck.reply) != 0 {
+		t.Fatalf("accepted %d files during the commit", len(waiting))
+	}
+	hold <- struct{}{}
+	take(stuck)
+	must(t, try(late)) // One answer has returned exactly enough space.
+	for _, a := range waiting {
+		take(a)
+	}
+	take(late)
+	var tail []*arrival
+	for _, size := range []int{0, 1, 0} {
+		a := arrive(size)
+		must(t, try(a))
+		tail = append(tail, a)
+	}
+	closed := make(chan error, 2)
+	for range 2 {
+		go func() { closed <- b.close() }()
+	}
+	must(t, <-closed)
+	must(t, <-closed)
+	for _, a := range tail {
+		take(a)
+	}
+
+	groups := map[int][]*arrival{}
+	attempts := 0
+	var items []item
+	for _, a := range all {
+		g := a.got
+		if g.ID != a.it.ID || g.Hash != *a.it.Expected || a.first.After(g.Accepted) || g.Accepted.After(g.Triggered) ||
+			g.Triggered.After(verified[g.Group]) || verified[g.Group].After(g.Returned) || g.Returned.After(a.received) {
+			t.Fatalf("file %d: wrong receipt or order of times: %+v", a.it.ID, g)
+		}
+		groups[g.Group] = append(groups[g.Group], a)
+		attempts += a.attempts
+		items = append(items, a.it)
+	}
+	for n := 1; n <= len(groups); n++ {
+		g := groups[n]
+		oldest, newest := g[0].got.Accepted, g[len(g)-1].got.Accepted
+		due := newest // Complete by count, or cut short by close.
+		if g[0].got.Why == "window" {
+			due = oldest.Add(limits.window)
+			if g[0].got.Triggered.Before(due) {
+				t.Fatalf("group %d: window ended early", n)
+			}
+		}
+		if len(g) > limits.files {
+			t.Fatalf("group %d has %d files", n, len(g))
+		}
+		ms := func(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+		t.Logf("group %2d %-6s files=%d arrival→accepted=%.2f accepted→triggered=%.2f (after due %.2f) triggered→verified=%.2f triggered→returned=%.2f returned→received=%.2f arrival→received=%.2f ms",
+			n, g[0].got.Why, len(g), ms(g[0].got.Accepted.Sub(g[0].first)), ms(g[0].got.Triggered.Sub(oldest)), ms(g[0].got.Triggered.Sub(due)),
+			ms(verified[n].Sub(g[0].got.Triggered)), ms(g[0].got.Returned.Sub(g[0].got.Triggered)), ms(g[0].received.Sub(g[0].got.Returned)), ms(g[0].received.Sub(g[0].first)))
+	}
+	if attempts-len(all) != 5 || late.attempts != 6 || b.used != 0 || b.peak != limits.buffer || len(b.set.stores) < 2 {
+		t.Fatalf("attempts=%d files=%d used=%d peak=%d packs=%d", attempts, len(all), b.used, b.peak, len(b.set.stores))
+	}
+	t.Logf("unique files=%d attempts=%d refused=%d (one file) groups=%d packs=%d peak=%d of %d", len(all), attempts, attempts-len(all), len(groups), len(b.set.stores), b.peak, limits.buffer)
+	must(t, b.set.close())
+	storedOnce(t, root, items)
 }
 
 // The load of TestPackRotateRate through the batcher with its real limits.

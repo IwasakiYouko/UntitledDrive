@@ -18,12 +18,16 @@ type batchLimits struct {
 	window time.Duration
 	bytes  int64 // Content of one group.
 	buffer int64 // Every accepted file until its answer, plus fileOverhead.
+	files  int   // Files of one group, see defaultLimits.
 }
-
-var defaultLimits = batchLimits{50 * time.Millisecond, 8 << 20, 128_000_000}
 
 // Charged per file so that a flood of empty files is bounded as well.
 const fileOverhead = 512
+
+// Empty files never add up to 8 MiB, and committing one takes more memory
+// than queueing it. So the same 8 MiB also bound the overhead of a group.
+// Only groups averaging less than 512 bytes per file ever reach this.
+var defaultLimits = batchLimits{50 * time.Millisecond, 8 << 20, 128_000_000, 8 << 20 / fileOverhead}
 
 var (
 	errBusy     = errors.New("buffer full, retry later") // The 503 of UPL-03.
@@ -41,7 +45,7 @@ type answer struct {
 	placed
 	Err                           error
 	Group                         int
-	Why                           string // "size", "window" or "close"
+	Why                           string // "size", "count", "window" or "close"
 	Accepted, Triggered, Returned time.Time
 }
 
@@ -72,7 +76,7 @@ type batcher struct {
 }
 
 func newBatcher(set *packSet, limits batchLimits) (*batcher, error) {
-	if limits.window <= 0 || limits.bytes <= 0 || limits.buffer < limits.bytes {
+	if limits.window <= 0 || limits.bytes <= 0 || limits.buffer < limits.bytes || limits.files <= 0 {
 		return nil, errors.New("invalid batch limits")
 	}
 	b := &batcher{set: set, limits: limits, wake: make(chan struct{}, 1), done: make(chan struct{}), active: map[uint64]bool{}}
@@ -172,13 +176,16 @@ func (b *batcher) run() {
 	}
 }
 
-// Files keep their order. A group ends at exactly limits.bytes, or before
-// the first file that would exceed it.
+// Files keep their order. A group ends at exactly limits.bytes, before the
+// first file that would exceed it, or at limits.files.
 func (b *batcher) next() ([]*waiting, string) {
 	for {
 		b.mu.Lock()
 		n, size, full := 0, int64(0), false
 		for _, w := range b.queue {
+			if n == b.limits.files {
+				break
+			}
 			if size+int64(len(w.Data)) > b.limits.bytes {
 				full = true
 				break
@@ -190,6 +197,8 @@ func (b *batcher) next() ([]*waiting, string) {
 		switch {
 		case full || size == b.limits.bytes:
 			why = "size"
+		case n == b.limits.files:
+			why = "count"
 		case b.closed:
 			why = "close"
 		case n > 0:
