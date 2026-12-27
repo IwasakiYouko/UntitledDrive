@@ -4,7 +4,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | **草案第 1 稿，待审。** 用户没有签字，P0 没有通过 |
+| 状态 | **草案第 2 稿，待审。** 用户没有签字，P0 没有通过 |
 | 整理日期 | 2026-12-27（UTC） |
 | 起草 | Claude Opus 5.6（文档与主审） |
 | 依据 | 《开发规划》v0.27 §4.6.3、§6 的 P0 第 3 步；《需求基线》B1.19 的 BD-14、IDP-04、IDP-09、IDP-12、THM-02、X-03、X-04；《UI/UX 设计》01 的 U6.1a 和 U6.9-1、04 的 §1.3a 和 §3.2、05 的登录文案、06 的 P0-12；[ADR 0017](adr/0017-quick-login.md)、[0012](adr/0012-ui-components-and-tokens.md)；[资质与账号清单](qualifications-and-accounts.md) |
@@ -18,8 +18,9 @@
 2. **按钮只写“Google”不行。**官方明确反对。Apple 只允许三种固定标题。Microsoft 和 QQ 也有官方文字。这四家不能用默认的“图标 + 名称”（第 7 节）。
 3. 现有设计有 6 处与官方规则冲突，最重要的是：**临时故障时把图标变灰、奇数时最后一个按钮占满一行、纯黑模式下的 Apple 白色按钮**（第 6 节）。
 4. **能不能把品牌图片放进开源仓库，没有一家明确同意。** QQ 的版权声明还写着不得与其它产品捆绑。设计要求图标随程序打包，这一点要用户决定（SB-06）。
-5. **Apple（X-03）有新的官方原文**：使用网页登录的 JS 接口，必须有一个已上架 App Store 的 App。本项目现在没有上架的 App，打算用的又是服务器跳转方式，官方没有写这种方式是否例外。所以仍然**不启用**（第 8 节）。
-6. 没有读到规则，不等于没有规则，也不等于可以随便用。
+5. **Apple（X-03）**：官方环境配置页写明，用户要在网站上用这种登录，必须**已有一个在 App Store 上架、并使用此功能的 App**。这一条针对整个网络服务，不只限 JS。所以只有网站、没有 App 的部署者，按官方原文不符合条件。服务器跳转方式同样适用，是本文的推断，官方没有点名写。X-03 仍待用户确认，**不启用**（第 8 节）。
+6. QQ 的页面规范也管登录以后的页面：显示用户名处“应该同时显示”昵称和头像，首次登录“需提供欢迎页面”。现方案不使用 QQ 头像，也没有查到欢迎页（第 11 节）。
+7. 没有读到规则，不等于没有规则，也不等于可以随便用。
 
 ## 2. 原文要求
 
@@ -65,7 +66,7 @@
 | 5 | GitHub | 没有读到专门的登录按钮规则 | 有标志规则，写明要书面许可 | 没有读到 | 4.6 |
 | 6 | 微信网站扫码 | **没有读到** | 协议正文没有读到 | 审核规范没有提到登录按钮 | 4.7 |
 | 7 | 微信内 | **没有读到** | 同上 | 没有读到 | 4.7 |
-| 8 | QQ | **已读到** | 有版权声明，限制很严 | 会。写在审核规范里 | 4.8 |
+| 8 | QQ | **已读到** | 有版权声明，限制很严 | 会。审核规范第 2 节、第 6 节第 3 项 | 4.8 |
 | 9 | 支付宝 | 只有收银台的素材说明，**没有读到网页登录的** | 同左 | 没有读到 | 4.9 |
 
 ### 4.2 通用 OIDC
@@ -109,6 +110,8 @@
 | 与其他按钮 | **不能比其他登录按钮小**，避免让人滚动才能看到 | **硬**；避免滚动是建议 |
 | 官方组件 | 可以自制，例如为了让多个登录按钮的标志对齐 | **不强制** |
 | 适用网站 | “Your website or app must follow the design guidelines” | **硬** |
+
+这里只讲按钮。部署者能不能开通 Apple 登录，先看第 8 节。
 
 设计指南的变更记录停在 2022-09-14。英文版全文已读，中文版和日文版只核对了标题。写明会逐个检查自制按钮的是 App Review，没有写网站怎样检查。
 
@@ -158,16 +161,19 @@
 
 ### 4.8 QQ
 
-| 项目 | 官方内容 | 性质 |
-|---|---|---|
-| 标志 | 用腾讯提供的标准“QQ登录”标识，不允许做任何修改 | **硬** |
-| 文字 | 小图标加文字时，文字可以稍作调整，但必须标有“QQ登录”“QQ”“登录”相关文字 | **硬** |
-| 规格 | 长图标 230×48、170×32、120×24、105×16；中图标 63×24、50×16；小图标 16×16 加文字。素材页另有 24×24 和 76×24，各有蓝色和**灰色** | 可选 |
-| 位置 | 必须容易找到。建议放在首页、登录页和注册页 | **硬**；具体页面是建议 |
-| 审核 | 必须按规范放置按钮，否则腾讯有权单方面停止服务。主要页面没有入口会被驳回 | **硬** |
-| 版权 | 素材“仅供开发应用使用”。未经书面许可，不得复制、修改、传播，或“与其它产品捆绑使用” | **硬** |
-| 服务停止后 | 必须立即删除按钮和图标 | **硬** |
-| 官方组件 | 有 JS 组件，不强制 | — |
+“审核规范”指[应用审核规范](https://wiki.connect.qq.com/%E7%BD%91%E7%AB%99%E5%AE%A1%E6%A0%B8%E8%A7%84%E8%8C%83/)，“页面规范”指[网站前端页面规范](https://wiki.connect.qq.com/%E7%BD%91%E7%AB%99%E5%89%8D%E7%AB%AF%E9%A1%B5%E9%9D%A2%E8%A7%84%E8%8C%83/)。
+
+| 项目 | 官方内容 | 性质 | 出处 |
+|---|---|---|---|
+| 标志 | 用腾讯提供的标准“QQ登录”标识，不允许做任何修改 | **硬** | 审核规范第 2 节；页面规范第 1 节 |
+| 文字 | 小图标加文字时，文字可以稍作调整，但必须标有“QQ登录”“QQ”“登录”相关文字 | **硬** | 审核规范第 2 节第 2 项 |
+| 旁边的说明 | 中、小图标旁“建议增加说明文字”，例如“QQ登录”“QQ账号登录” | 建议 | 页面规范 2.3 |
+| 规格 | 长图标 230×48、170×32、120×24、105×16；中图标 63×24、50×16；小图标 16×16 加文字。素材页另有 24×24 和 76×24，各有蓝色和**灰色** | 可选 | 页面规范 1.1 至 1.3；视觉素材页 |
+| 位置 | 必须容易找到。建议放在首页、登录页和注册页 | **硬**；具体页面是建议 | 页面规范 2.1、2.2 |
+| 审核 | 必须按规范放置按钮，否则腾讯有权单方面中止服务。首页、注册页、登录页等页面的主要位置没有入口，是常见的驳回原因 | **硬** | 审核规范第 2 节、第 6 节第 3 项 |
+| 版权 | 素材“仅供开发应用使用”。未经书面许可，不得复制、修改、传播，或“与其它产品捆绑使用” | **硬** | 视觉素材页 |
+| 服务停止后 | 必须立即删除按钮和图标 | **硬** | 开发者协议 2.5.6 |
+| 官方组件 | 有 JS 组件，不强制 | — | 放置按钮页 |
 
 四个页面全文已读；开发者协议只查了标识条款。没有读到深色背景、净空和英文、日文文字的规则。灰色图标是什么用途，官方没有说明。
 
@@ -274,18 +280,34 @@
 
 ### 8.1 Apple：没有 App 的网站
 
-| 官方原文 | 适用范围 |
-|---|---|
-| “An app on the App Store is required in order to use this API.” | Sign in with Apple JS，也就是网页登录的 JS 接口 |
-| “If Sign in with Apple is enabled in your app on the App Store, we recommend offering Sign in with Apple on any associated websites” | 已有 App 的配套网站 |
-| 可以在每个版本的 App 或网站提供，包括非 Apple 平台 | 设计指南的总说明，没有谈资格 |
-| 不能使用 JS 框架的应用，可以手动发起登录请求 | 写给其他平台的**应用**，没有写只有网站的情形 |
+完整的条件、缺口和启用前清单在[资质与账号清单](qualifications-and-accounts.md)第 2 稿的第 6 节，以那里为准。这里只列与本文有关的原文。
 
-- **直接支持的**：使用 JS 接口，必须有已上架的 App。
-- **没有写的**：服务器跳转方式是否也要。从整页看，网站登录是给已有 App 的人用的，**很可能也要，但这是推断**。
-- 所以 X-03 保持待定，**不启用 Apple 登录**，适配器照常开发。
-- 资质与账号清单 6.3 的第 1 项写“没有读到明确说法”，现在有了上面这段。本文没有改那份清单，建议下次修订时补上。QL-06 也应考虑这一点：**付年费之前先问清楚**。
-- 同一页还列出禁止使用的网站类型，并写明 Apple 可以随时停用。是否符合由部署者确认。
+| 官方页面 | 【官方】写法 | 适用范围 | 是不是强制 |
+|---|---|---|---|
+| [Configuring your environment for Sign in with Apple](https://developer.apple.com/documentation/signinwithapple/configuring-your-environment-for-sign-in-with-apple)（环境配置），“Enable an App ID”一节 | “For users to authenticate with your web service, you must have an existing app in the App Store that uses Sign in with Apple.” | 网站，以及其他平台上的 App。按“网络服务”写，没有只限 JS | **是** |
+| [Apple Developer Program License Agreement](https://developer.apple.com/support/terms/apple-developer-program-license-agreement/)（会员协议）3.3.5(C) | “Your Corresponding Products must have the same title and substantially equivalent features and functionality as Your Licensed Application.” | 使用此功能的网站。协议把此功能定义为 API 和 JavaScript 库 | **是** |
+| [Configure Sign in with Apple for the web](https://developer.apple.com/help/account/capabilities/configure-sign-in-with-apple-for-the-web/)（网页配置） | “you must create a Services ID and associate your website to an existing primary iOS, macOS, tvOS, or watchOS App ID enabled for Sign in with Apple.” | 网页登录的后台设置。这一页没有写上架 | **是** |
+| [Sign in with Apple usage guidelines for websites and other platforms](https://developer.apple.com/sign-in-with-apple/usage-guidelines-for-websites-and-other-platforms/)（网站使用指南），“Sign in with Apple JS”一节 | “An app on the App Store is required in order to use this API.” | 只说 Sign in with Apple **JS** | **是**，限 JS |
+| 同上 | “If Sign in with Apple is enabled in your app on the App Store, we recommend offering Sign in with Apple on any associated websites” | 已有 App 的配套网站 | 建议 |
+| [Incorporating Sign in with Apple into other platforms](https://developer.apple.com/documentation/signinwithapple/incorporating-sign-in-with-apple-into-other-platforms)（接入其他平台） | 不能使用 JS 框架的 App，可以自己发起跳转。`redirect_uri` 的说明指向环境配置页 | 写给其他平台的 **App**。没有提到只有网站的情形，也没有写可以免去 App 条件 | — |
+| [设计指南](https://developer.apple.com/design/human-interface-guidelines/sign-in-with-apple) | 可以在每个版本的 App 或网站提供，包括非 Apple 平台 | 设计上的总说明，没有谈资格 | — |
+
+五件事分开看，后面四件都不能代替第一件：
+
+| 事情 | 官方依据 |
+|---|---|
+| 有自己的 App，已在 App Store 上架并使用此功能 | 环境配置页 |
+| 网站与已获 Apple 签名分发的 App 同名、功能相当 | 会员协议 3.3.5(C) |
+| Services ID 关联到已启用此能力的主 App ID | 网页配置页 |
+| 开发者计划会员 | 能力表等，见资质清单 6.1、6.2。“网页登录需要会员”是推断 |
+| 年费，或获批免年费 | 资质清单 6.1。只涉及费用，没有写可以免去 App 条件 |
+
+- **官方明示**：网站要用这种登录，必须已有上架并使用此功能的 App。只有网站、没有 App 的，按原文不符合条件。
+- **推断**：服务器跳转方式也在这一条之内。理由是环境配置页针对整个网络服务，跳转方式的官方页面也指向它。**没有一页点名写“服务器跳转”。**
+- **没有读到**：给纯网站的例外。也没有向 Apple 确认过。
+- X-03 保持待确认，**不启用 Apple 登录**，适配器照常开发。Apple 怎样填，见资质清单的 QL-06，还没有决定。
+- 本文关于 Apple 按钮的内容（SB-02、SB-04、SB-05 等），只有部署者符合条件、准备启用时才用得上。三项仍待决定。
+- 网站使用指南还列出禁止使用的网站类型，并写明 Apple 可以随时停用。是否符合由部署者确认。
 
 ### 8.2 Google：公开网站的品牌核实
 
@@ -306,7 +328,7 @@
 | BN-05 | 临时故障时标志没有变色，读屏能读出“暂时不可用” | SB-03 |
 | BN-06 | 可见文字与读屏名称一致；键盘焦点环完整 | SB-01 |
 | BN-07 | 点按钮之前，浏览器不连接任何提供方 | 正式登录页 |
-| BN-08 | Google、QQ 的实际审核结果 | 用户的平台账号，P7 |
+| BN-08 | Google、QQ 的实际审核结果 | 用户的平台账号，P7。QQ 的上线审核要等登录功能做好，P0 时怎样填见资质清单的 QL-11，还没有决定 |
 
 ## 10. 需要用户决定
 
@@ -326,10 +348,40 @@
 
 ## 11. 顺带看到的，不在本文处理
 
-下面是登录流程的要求，不是按钮样式。留给 ADR 0017 复核。
+下面是登录流程的要求，不是按钮样式。本文只列出原文和差异，**没有改变账号、头像或安全规则**，留给 ADR 0017 复核。
 
-- QQ 审核规范写明，禁止要求用户另外填写密码，不能强制填写 QQ 邮箱；登录后应显示 QQ 空间的昵称和头像。本项目不保存头像。
-- Apple 设计指南要求，不要让用户另外设置密码，也不要在对方给出中转邮箱时再要个人邮箱。
+### 11.1 QQ 原文
+
+| 官方原文 | 出处 | 性质 |
+|---|---|---|
+| “网站需提供欢迎页面对用户进行引导”（第一次用 QQ 登录并完成授权以后） | [网站前端页面规范](https://wiki.connect.qq.com/%E7%BD%91%E7%AB%99%E5%89%8D%E7%AB%AF%E9%A1%B5%E9%9D%A2%E8%A7%84%E8%8C%83/) 3.1 | 写作“需”，是要求 |
+| “建议在欢迎页上显示用户QQ空间的昵称和头像以及登录途径” | 同上，3.1 | 建议 |
+| “在网站的显示用户名处，应该同时显示用户QQ空间的昵称和头像” | 同上，第 4 节 | 写作“应该”。没有写不照做的后果 |
+| “保证用户在输入QQ账号并登录后，享有与应用注册用户同等权限（如浏览、发表、评论等）” | [应用审核规范](https://wiki.connect.qq.com/%E7%BD%91%E7%AB%99%E5%AE%A1%E6%A0%B8%E8%A7%84%E8%8C%83/)第 5 节第 2 项 | 审核上线规范 |
+| “不能强制用户填写QQ邮箱” | 同上，第 5 节第 3 项 | 审核上线规范 |
+| “禁止应用要求用户填写单独的密码” | 同上，第 5 节第 4 项 | 审核上线规范 |
+
+审核规范第 6 节列出的常见驳回原因里，没有提到头像、欢迎页或密码。审核时会不会看，没有读到。
+
+### 11.2 与现方案的差异
+
+| 事项 | 现方案 | 判断 |
+|---|---|---|
+| 头像 | 不向 QQ 申请头像，对方返回的当场丢弃（GLB-01，ADR 0017 的 10.2）。昵称只作新账号的默认显示名称，用户可以改 | **与页面规范第 4 节不一致** |
+| 欢迎页 | ADR 0017、基线和《UI/UX 设计》里，按关键字没有查到第三方首次登录后的欢迎页 | **缺口**，对应页面规范 3.1 |
+
+下面几项，原文的适用范围不清楚，**保持待核，不算已经违规**：
+
+| 事项 | 现方案 | 不清楚的地方 |
+|---|---|---|
+| 单独的密码 | 受邀用 QQ 建立的账号不设密码。以后要解绑 QQ，须先有邮箱和密码，或另一个第三方身份（IDP-08）。没有密码的人要关闭二次验证或换邮箱，提议先设密码（OQ-10，没有批准） | “禁止应用要求用户填写单独的密码”只管登录和注册，还是也管这些后续操作 |
+| 同等权限 | 没有绑定、也没有邀请的人不能进入（IDP-06）。管理员默认不能用 QQ 登录（IDP-11） | “同等权限”是只比较已经登录的用户，还是也管这两种情形。审核人员怎样登录，也没有读到 |
+
+不要求填写 QQ 邮箱，与审核规范一致。
+
+### 11.3 Apple 和 X
+
+- Apple [设计指南](https://developer.apple.com/design/human-interface-guidelines/sign-in-with-apple)写明，不要让用户另外提供密码，除非用户已不再用 Apple 登录；用户给出中转邮箱时，**避免**再要个人邮箱。
 - X 要求登录后显示对方的账号和头像。
 - X 的 OAuth 1.0a 对新应用已停用，计划 2027-03-31 退役。以后做 X 要用 OAuth 2.0。
 
@@ -340,6 +392,8 @@
 - 没有做商标或版权的法律判断。
 - 没有在浏览器里渲染，没有量过文字宽度。
 - 没有核对各家后台里才能看到的规则。
+- 没有向 Apple 或腾讯询问过，第 8 节和第 11 节不清楚的地方仍待核。
+- Apple 的会员协议只读了资质清单 6.3 所列的部分。
 
 ## 13. 来源
 
@@ -353,7 +407,9 @@
 | Google | [网页按钮参数](https://developers.google.com/identity/gsi/web/reference/js-reference?hl=en) | 按钮参数一节 |
 | Apple | [设计指南](https://developer.apple.com/design/human-interface-guidelines/sign-in-with-apple)，另有[中文版](https://developer.apple.com/cn/design/human-interface-guidelines/sign-in-with-apple)、[日文版](https://developer.apple.com/jp/design/human-interface-guidelines/sign-in-with-apple) | 英文全文；中日文只核对标题 |
 | Apple | [网站和其他平台使用指南](https://developer.apple.com/sign-in-with-apple/usage-guidelines-for-websites-and-other-platforms/) | 全文 |
-| Apple | [网页按钮](https://developer.apple.com/documentation/signinwithapple/displaying-sign-in-with-apple-buttons-on-the-web)、[接入其他平台](https://developer.apple.com/documentation/signinwithapple/incorporating-sign-in-with-apple-into-other-platforms) | 正文已读，参数表没有取到 |
+| Apple | [网页按钮](https://developer.apple.com/documentation/signinwithapple/displaying-sign-in-with-apple-buttons-on-the-web)、[接入其他平台](https://developer.apple.com/documentation/signinwithapple/incorporating-sign-in-with-apple-into-other-platforms) | 正文已读。接入其他平台一页另读了 `client_id`、`redirect_uri`、`response_mode` 三个参数，其余参数表没有取到 |
+| Apple | [环境配置](https://developer.apple.com/documentation/signinwithapple/configuring-your-environment-for-sign-in-with-apple)、[网页配置](https://developer.apple.com/help/account/capabilities/configure-sign-in-with-apple-for-the-web/) | 全文（第 2 稿新增） |
+| Apple | [会员协议](https://developer.apple.com/support/terms/apple-developer-program-license-agreement/) | 相关定义、3.3.5(C)、第 8 节、第 11 节（第 2 稿新增） |
 | Microsoft | [登录按钮品牌指引](https://learn.microsoft.com/en-us/entra/identity-platform/howto-add-branding-in-apps) | 英文全文，图片除外；中日文只核对按钮文字 |
 | GitHub | [标志](https://brand.github.com/foundations/logo)、[标志政策](https://docs.github.com/en/site-policy/other-site-policies/github-logo-policy) | 全文 |
 | GitHub | [登录按钮教程](https://docs.github.com/en/apps/creating-github-apps/writing-code-for-a-github-app/building-a-login-with-github-button-with-a-github-app) | 只查了示例文字 |
@@ -386,10 +442,11 @@
 
 | 角色 | 结论 | 日期 |
 |---|---|---|
-| 起草和主审（Claude Opus 5.6） | 草案第 1 稿。同一方起草和复核，不能代替独立评审 | 2026-12-27 |
+| 起草和主审（Claude Opus 5.6） | 草案第 2 稿。同一方起草和复核，不能代替独立评审 | 2026-12-27 |
 | 编码方（GPT-6.3-Astra） | 待填 | |
 | 用户 | 待填（SB-01 至 SB-09，**均未决定**） | |
 
 ## 15. 修订记录
 
 - 2026-12-27 第 1 稿：初稿。24 个入口逐个核对，首批写到条目，其余保留阶段和缺口。没有修改规划、基线、《UI/UX 设计》、ADR、资质与账号清单或其他文件。
+- 2026-12-27 第 2 稿：更正两处。一是 Apple 的条件：第 1 稿没有读到环境配置页，只写了 JS 接口要有已上架的 App；现改为网站都要有，并补会员协议、Services ID 和会员的区别（第 1 节、8.1），与资质与账号清单第 2 稿一致。二是 QQ 的出处：显示昵称和头像出自网站前端页面规范第 4 节，不是审核规范；补欢迎页要求和现方案的差异（第 11 节），并给 4.8 逐项加上出处。SB-01 至 SB-09、BN-01 至 BN-08 仍未决定或未做。没有修改其他文件。
