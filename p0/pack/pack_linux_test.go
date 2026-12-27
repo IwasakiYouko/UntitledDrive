@@ -447,6 +447,69 @@ func TestPackCorruptDuringCommit(t *testing.T) {
 	}
 }
 
+// The shared check must give the answer of a plain loop over all rows: for
+// damage in any row, a short pack, and damage before the missing part.
+func TestPackCheckCommitted(t *testing.T) {
+	serial := func(s *packFiles) error {
+		for _, e := range s.meta.Rows {
+			if _, err := s.checked(e); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, rows := range []int{0, 1, maxCheckers - 1, maxCheckers, maxCheckers + 1, 3*maxCheckers + 1} {
+		t.Run(strconv.Itoa(rows), func(t *testing.T) {
+			f := fixture(t)
+			s, err := openStore(f.root)
+			must(t, err)
+			defer s.close()
+			var items []item
+			for i := range rows { // Growing, shrinking and empty records.
+				items = append(items, data(uint64(i+1), strings.Repeat("x", i*7%4*3000)))
+			}
+			if rows > 0 {
+				_, err = s.commit(items)
+				must(t, err)
+			}
+			whole := read(t, f.pack)
+			same := func(want error) {
+				t.Helper()
+				if reference := serial(s.packFiles); reference != want {
+					t.Fatalf("reference: want %v, got %v", want, reference)
+				}
+				for range 5 {
+					if got := s.checkCommitted(); got != want {
+						t.Fatalf("want %v, got %v", want, got)
+					}
+				}
+			}
+			before, _ := rateIO(t)
+			must(t, s.checkCommitted())
+			after, _ := rateIO(t)
+			// Reading the counters themselves costs less than 1 KiB.
+			if extra := after - before - int64(len(whole)); extra < 0 || extra > 1024 {
+				t.Fatalf("read %d bytes of a pack of %d", after-before, len(whole))
+			}
+			for i, e := range s.meta.Rows {
+				flip(t, f.pack, e.end()-1)
+				same(errRecord)
+				must(t, os.Truncate(f.pack, s.meta.end()-1))
+				if i < rows-1 {
+					same(errRecord) // The first problem in pack order wins.
+				} else {
+					same(io.EOF)
+				}
+				must(t, os.WriteFile(f.pack, whole, 0600))
+				must(t, os.Truncate(f.pack, e.end()-1))
+				same(io.EOF)
+				must(t, os.WriteFile(f.pack, whole, 0600))
+				same(nil)
+			}
+		})
+	}
+}
+
 func TestPackProtect(t *testing.T) {
 	for _, name := range []string{"short", "unknown-tail", "tail-header", "tail-data", "partial-data", "beyond-reservation", "metadata", "gap", "replacement", "symlink", "hardlink", "locked"} {
 		t.Run(name, func(t *testing.T) {

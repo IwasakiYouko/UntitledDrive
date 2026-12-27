@@ -211,49 +211,49 @@ func (s *store) inspectDeletion(full bool) (int64, *uint64, error) {
 	return size, ahead, nil
 }
 
-// Bounds memory to maxCheckers+1 records of at most smallDefault each.
+// Bounds memory to maxCheckers records of at most smallDefault each.
 const maxCheckers = 4
 
-// Reread and verify every committed record. Reads stay sequential, one at a
-// time in pack order. Only hashing is shared out, and nothing is reported
-// until every record read has been verified. Never skip a record here.
+// Reread and verify every committed record. Reads stay sequential: the lock
+// admits one at a time, in pack order. Each checker then hashes the record it
+// has just read, while it is still in the cache of that CPU. Nothing is
+// reported until all of them are done. Never skip a record here.
 func (s *packFiles) checkCommitted() error {
-	type job struct {
-		entry  entry
-		record []byte
+	rows := s.meta.Rows
+	var (
+		mu      sync.Mutex // Guards next, readErr and the reads.
+		next    int
+		readErr error
+		bad     atomic.Bool
+		wg      sync.WaitGroup
+	)
+	load := func(buf []byte) (e entry, record []byte, ok bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if next == len(rows) || readErr != nil || bad.Load() {
+			return e, nil, false
+		}
+		e = rows[next]
+		next++
+		record, readErr = s.load(e, buf)
+		return e, record, readErr == nil
 	}
-	workers := min(runtime.GOMAXPROCS(0), maxCheckers, len(s.meta.Rows))
-	jobs, free := make(chan job), make(chan []byte, workers+1)
-	for range workers + 1 {
-		free <- nil
-	}
-	var bad atomic.Bool
-	var wg sync.WaitGroup
-	for range workers {
+	for range min(runtime.GOMAXPROCS(0), maxCheckers, len(rows)) {
 		wg.Go(func() {
-			for j := range jobs {
-				if !j.entry.matches(j.record) {
+			e, record, ok := load(nil)
+			for ; ok; e, record, ok = load(record) {
+				if !e.matches(record) {
 					bad.Store(true)
 				}
-				free <- j.record
 			}
 		})
 	}
-	var err error
-	for _, e := range s.meta.Rows {
-		var record []byte
-		if record, err = s.load(e, <-free); err != nil || bad.Load() {
-			break
-		}
-		jobs <- job{e, record}
-	}
-	close(jobs)
 	wg.Wait()
 	// A bad record always precedes the record whose read failed.
 	if bad.Load() {
 		return errRecord
 	}
-	return err
+	return readErr
 }
 
 // Lock the same two objects in the same order for both paths. Identity
