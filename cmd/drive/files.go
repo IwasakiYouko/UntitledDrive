@@ -124,17 +124,21 @@ func (c *request) change(owner, file, action string, extraRecipients ...string) 
 	case "share", "share-update":
 		reason = "share"
 	}
-	if owner != "" {
-		c.db.queueFileChange(owner, cid, reason, resync)
-	}
-	for _, uid := range extraRecipients {
-		if uid != "" {
-			c.db.queueFileChange(uid, cid, reason, resync)
+	seenRecipients := map[string]bool{}
+	queueRecipient := func(uid string) {
+		if uid == "" || seenRecipients[uid] {
+			return
 		}
+		seenRecipients[uid] = true
+		c.db.queueFileChange(uid, cid, reason, resync)
+	}
+	queueRecipient(owner)
+	for _, uid := range extraRecipients {
+		queueRecipient(uid)
 	}
 	if file != "" && action != "share-revoke" && action != "share-revoked" {
 		for _, uid := range c.shareesCovering(file) {
-			c.db.queueFileChange(uid, cid, reason, resync)
+			queueRecipient(uid)
 		}
 	}
 	return cid

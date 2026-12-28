@@ -27,7 +27,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -6111,6 +6113,371 @@ func TestFileTreeRealtimeSyncAndCursorIsolation(t *testing.T) {
 	evictA, ok := readSSEFrame(t, chA3, 3*time.Second)
 	if !ok || evictA.event != "auth_invalid" {
 		t.Fatalf("logout must evict ?files=1 SSE with auth_invalid, got ok=%v frame=%+v", ok, evictA)
+	}
+}
+
+func TestFileTreeWritePeakCoalescingAndIsolation(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	srv := httptest.NewServer(http.HandlerFunc(serve))
+	defer srv.Close()
+	t.Setenv("DRIVE_ORIGIN", srv.URL)
+
+	setWriteHook := func(fn func(sub *notifSubscriber, ev notifEvent)) {
+		notifStreamWriteHookMu.Lock()
+		notifStreamWriteHook = fn
+		notifStreamWriteHookMu.Unlock()
+	}
+	defer setWriteHook(nil)
+
+	cookieA := seedUserSession(d, "wp-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "wp-b", "user", 64<<20)
+	cookieC := seedUserSession(d, "wp-c", "user", 64<<20)
+	d.rows("update users set email='wp-a@example.test',verified=true where id='wp-a'")
+	d.rows("update users set email='wp-b@example.test',verified=true where id='wp-b'")
+	d.rows("update users set email='wp-c@example.test',verified=true where id='wp-c'")
+	d.rows("delete from changes")
+
+	mkFolder := func(cookie, parentID, name string) string {
+		rec := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parentID, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("create folder %q expected 200, got %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+
+	// Pre-seed shared folder (A -> B) and B's own folders before opening SSE streams.
+	sharedID := mkFolder(cookieA, "", "wp-shared")
+	shareRec := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"wp-b@example.test","permission":"write"}`, sharedID)), jsonHdr)
+	if shareRec.Code != 200 {
+		t.Fatalf("seed share A->B expected 200, got %d %s", shareRec.Code, shareRec.Body.String())
+	}
+	shareID := decodeJSON(t, shareRec).s("id")
+	bOwnID := mkFolder(cookieB, "", "wp-b-own")
+	bShareToAID := mkFolder(cookieB, "", "wp-b-to-a")
+
+	chA, _, cancelA := startSSEClient(t, srv.URL, "/api/v1/notifications/stream?files=1", cookieA, "")
+	defer cancelA()
+	if f, ok := readSSEFrame(t, chA, 3*time.Second); !ok || f.event != "ready" {
+		t.Fatalf("expected ready for A, got ok=%v frame=%+v", ok, f)
+	}
+	chB, _, cancelB := startSSEClient(t, srv.URL, "/api/v1/notifications/stream?files=1", cookieB, "")
+	defer cancelB()
+	if f, ok := readSSEFrame(t, chB, 3*time.Second); !ok || f.event != "ready" {
+		t.Fatalf("expected ready for B, got ok=%v frame=%+v", ok, f)
+	}
+	chC, _, cancelC := startSSEClient(t, srv.URL, "/api/v1/notifications/stream?files=1", cookieC, "")
+	defer cancelC()
+	if f, ok := readSSEFrame(t, chC, 3*time.Second); !ok || f.event != "ready" {
+		t.Fatalf("expected ready for C, got ok=%v frame=%+v", ok, f)
+	}
+
+	// 1. Low-frequency single write delivers immediately without artificial delay or coalesced tag.
+	tLow := time.Now()
+	lowID := mkFolder(cookieA, "", "wp-low-freq")
+	lowEv, ok := readSSEFrame(t, chA, 2*time.Second)
+	if !ok || lowEv.event != "files" || lowEv.id != "" {
+		t.Fatalf("low-frequency write expected immediate event: files, got ok=%v frame=%+v", ok, lowEv)
+	}
+	if time.Since(tLow) >= 2*time.Second {
+		t.Fatalf("low-frequency write exceeded FILE-13.2 2s latency: %v", time.Since(tLow))
+	}
+	lowMap := M(decode([]byte(lowEv.data)).(map[string]any))
+	if lowMap.s("reason") != "change" || lowMap.has("coalesced") || strings.Contains(lowEv.data, "wp-low-freq") || strings.Contains(lowEv.data, lowID) {
+		t.Fatalf("unexpected low-frequency files payload: %v", lowMap)
+	}
+	if leak, got := readSSEFrame(t, chB, 120*time.Millisecond); got {
+		t.Fatalf("private write by A must not push SSE to B: %+v", leak)
+	}
+
+	// 2. Single-transaction batch mutation coalesces 6 deletes into 1 event: files while keeping all 6 ordered changes.
+	batchIDs := make([]string, 0, 6)
+	for i := 1; i <= 6; i++ {
+		batchIDs = append(batchIDs, mkFolder(cookieA, "", fmt.Sprintf("wp-batch-%d", i)))
+		if ev, ok := readSSEFrame(t, chA, 2*time.Second); !ok || ev.event != "files" {
+			t.Fatalf("expected files event for batch seed %d, got ok=%v frame=%+v", i, ok, ev)
+		}
+	}
+	aBeforeBatch := decodeJSON(t, callDrive("GET", "/api/v1/changes?after=0", cookieA, nil, nil)).s("latest")
+	quotedIDs := make([]string, len(batchIDs))
+	for i, fid := range batchIDs {
+		quotedIDs[i] = fmt.Sprintf("%q", fid)
+	}
+	batchRec := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(`{"action":"delete","ids":[`+strings.Join(quotedIDs, ",")+`]}`), jsonHdr)
+	if batchRec.Code != 204 {
+		t.Fatalf("batch delete expected 204, got %d %s", batchRec.Code, batchRec.Body.String())
+	}
+	batchEv, ok := readSSEFrame(t, chA, 2*time.Second)
+	if !ok || batchEv.event != "files" {
+		t.Fatalf("expected 1 coalesced event: files for batch delete, got ok=%v frame=%+v", ok, batchEv)
+	}
+	batchMap := M(decode([]byte(batchEv.data)).(map[string]any))
+	if batchMap.n("coalesced") != 6 {
+		t.Fatalf("expected coalesced=6 for 6-item batch delete, got %v", batchMap)
+	}
+	if extra, got := readSSEFrame(t, chA, 150*time.Millisecond); got {
+		t.Fatalf("6-item batch delete emitted redundant extra SSE frame: %+v", extra)
+	}
+	batchChanges := decodeJSON(t, callDrive("GET", "/api/v1/changes?after="+url.QueryEscape(aBeforeBatch), cookieA, nil, nil))
+	batchItems := batchChanges["items"].([]any)
+	if len(batchItems) != 6 || batchChanges.s("cursor") != batchMap.s("latestChangeId") {
+		t.Fatalf("expected 6 ordered change rows matching cursor %s, got %v", batchMap.s("latestChangeId"), batchChanges)
+	}
+
+	// 3. Cross-transaction write-peak backpressure coalescing + priority preservation + notification isolation + permission filtering.
+	aBeforeBurst := decodeJSON(t, callDrive("GET", "/api/v1/changes?after=0", cookieA, nil, nil)).s("latest")
+	bBeforeBurst := decodeJSON(t, callDrive("GET", "/api/v1/changes?after=0", cookieB, nil, nil)).s("latest")
+
+	releaseBurst := make(chan struct{})
+	var closeBurstOnce sync.Once
+	closeBurst := func() { closeBurstOnce.Do(func() { close(releaseBurst) }) }
+	defer closeBurst()
+
+	aEntered := make(chan struct{})
+	bEntered := make(chan struct{})
+	var aEnterOnce, bEnterOnce sync.Once
+	setWriteHook(func(sub *notifSubscriber, ev notifEvent) {
+		if ev.event != "files" {
+			return
+		}
+		if sub.uid == "wp-a" {
+			entered := false
+			aEnterOnce.Do(func() {
+				entered = true
+				close(aEntered)
+			})
+			if entered {
+				<-releaseBurst
+			}
+		} else if sub.uid == "wp-b" {
+			entered := false
+			bEnterOnce.Do(func() {
+				entered = true
+				close(bEntered)
+			})
+			if entered {
+				<-releaseBurst
+			}
+		}
+	})
+
+	// Trigger write puts both A and B writers deterministically mid-flush.
+	triggerID := mkFolder(cookieA, sharedID, "wp-peak-trigger")
+	select {
+	case <-aEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for A SSE writer to enter backpressure hook")
+	}
+	select {
+	case <-bEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for B SSE writer to enter backpressure hook")
+	}
+
+	// Commit 9 sequential transactions while both writers are busy:
+	// - 5 folder creates in sharedID (A & B visible)
+	// - B shares bShareToAID with A (real notification + share file event for A; share file event for B)
+	// - A revokes B's share on sharedID (revoke/resync for B & A)
+	// - B favorites bOwnID (low-priority favorite for B after revoke — must NEVER downgrade revoke/resync!)
+	// - A creates post-revoke folder in sharedID (A only — FILE-13.3: B must NEVER receive it)
+	peakNames := []string{"wp-peak-trigger"}
+	for i := 1; i <= 5; i++ {
+		nm := fmt.Sprintf("wp-peak-%d", i)
+		peakNames = append(peakNames, nm)
+		mkFolder(cookieA, sharedID, nm)
+	}
+	if r := callDrive("POST", "/api/v1/shares", cookieB, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"wp-a@example.test","permission":"read"}`, bShareToAID)), jsonHdr); r.Code != 200 {
+		t.Fatalf("share B->A expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("DELETE", "/api/v1/shares/"+shareID, cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("revoke share A->B expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PATCH", "/api/v1/files/"+bOwnID, cookieB, strings.NewReader(`{"favorite":true}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("favorite by B expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	postRevID := mkFolder(cookieA, sharedID, "wp-post-revoke-secret")
+	peakNames = append(peakNames, "wp-post-revoke-secret")
+
+	setWriteHook(nil)
+	closeBurst()
+
+	// Drain A's SSE output: expect 1 trigger files frame + 1 isolated notification frame + 1 coalesced files frame (total 2 files frames for 9 writes).
+	aFilesFrames := 0
+	aNotifFrames := 0
+	var aCoalescedMap M
+	for i := 0; i < 3; i++ {
+		f, ok := readSSEFrame(t, chA, 3*time.Second)
+		if !ok {
+			t.Fatalf("A expected frame %d/3, got EOF/timeout (files=%d notif=%d)", i+1, aFilesFrames, aNotifFrames)
+		}
+		switch f.event {
+		case "notification":
+			aNotifFrames++
+		case "files":
+			aFilesFrames++
+			m := M(decode([]byte(f.data)).(map[string]any))
+			if aFilesFrames == 2 {
+				aCoalescedMap = m
+			}
+		default:
+			t.Fatalf("unexpected SSE event for A: %+v", f)
+		}
+	}
+	if aNotifFrames != 1 || aFilesFrames != 2 {
+		t.Fatalf("A expected 1 preserved notification + 2 files frames (1 trigger + 1 coalesced), got notif=%d files=%d", aNotifFrames, aFilesFrames)
+	}
+	if extra, got := readSSEFrame(t, chA, 150*time.Millisecond); got {
+		t.Fatalf("A received uncoalesced extra frame after burst: %+v", extra)
+	}
+	if aCoalescedMap.n("coalesced") != 8 || aCoalescedMap.s("reason") != "revoke" || !aCoalescedMap.b("resync") {
+		t.Fatalf("A coalesced files frame expected coalesced=8 reason=revoke resync=true, got %v", aCoalescedMap)
+	}
+
+	// Drain B's SSE output: expect 1 trigger files frame + 1 coalesced files frame preserving reason=revoke & resync=true despite later favorite.
+	bTrig, ok := readSSEFrame(t, chB, 3*time.Second)
+	if !ok || bTrig.event != "files" {
+		t.Fatalf("B expected trigger files frame, got ok=%v frame=%+v", ok, bTrig)
+	}
+	bCoal, ok := readSSEFrame(t, chB, 3*time.Second)
+	if !ok || bCoal.event != "files" {
+		t.Fatalf("B expected 1 coalesced files frame, got ok=%v frame=%+v", ok, bCoal)
+	}
+	if extra, got := readSSEFrame(t, chB, 150*time.Millisecond); got {
+		t.Fatalf("B received extra uncoalesced or post-revoke frame: %+v", extra)
+	}
+	if strings.Contains(bCoal.data, "wp-post-revoke-secret") || strings.Contains(bCoal.data, postRevID) || strings.Contains(bCoal.data, sharedID) {
+		t.Fatalf("B coalesced payload leaked folder metadata: %s", bCoal.data)
+	}
+	bCoalMap := M(decode([]byte(bCoal.data)).(map[string]any))
+	if bCoalMap.s("reason") != "revoke" || !bCoalMap.b("resync") || bCoalMap.n("coalesced") < 8 {
+		t.Fatalf("B coalesced frame must preserve revoke+resync across later favorite and coalesce burst, got %v", bCoalMap)
+	}
+
+	// Unrelated user C receives ZERO frames and ZERO changes.
+	if leak, got := readSSEFrame(t, chC, 150*time.Millisecond); got {
+		t.Fatalf("unrelated user C received SSE event during burst: %+v", leak)
+	}
+	cChanges := decodeJSON(t, callDrive("GET", "/api/v1/changes?after=0", cookieC, nil, nil))
+	if len(cChanges["items"].([]any)) != 0 {
+		t.Fatalf("unrelated user C must see 0 changes, got %v", cChanges)
+	}
+
+	// Verify ordered cursor catch-up and final file-tree consistency for A and B.
+	aDelta := decodeJSON(t, callDrive("GET", "/api/v1/changes?after="+url.QueryEscape(aBeforeBurst), cookieA, nil, nil))
+	if aDelta.b("resync") || aDelta.s("cursor") != aCoalescedMap.s("latestChangeId") {
+		t.Fatalf("A delta cursor mismatch: coalesced=%s delta=%v", aCoalescedMap.s("latestChangeId"), aDelta)
+	}
+	aItems := aDelta["items"].([]any)
+	var prevID int64
+	seenCreated := map[string]bool{}
+	for _, raw := range aItems {
+		it := M(raw.(map[string]any))
+		cid, err := strconv.ParseInt(it.s("id"), 10, 64)
+		if err != nil || cid <= prevID {
+			t.Fatalf("A changes must be strictly ascending: prev=%d cur=%v", prevID, it)
+		}
+		prevID = cid
+		if it.s("action") == "create" {
+			seenCreated[it.s("fileId")] = true
+		}
+	}
+	if !seenCreated[triggerID] || !seenCreated[postRevID] || len(seenCreated) != 7 {
+		t.Fatalf("A missed committed creates in ordered catch-up: len=%d map=%v", len(seenCreated), seenCreated)
+	}
+	aTree := decodeJSON(t, callDrive("GET", "/api/v1/files?parentId="+url.QueryEscape(sharedID), cookieA, nil, nil))
+	aTreeNames := map[string]bool{}
+	for _, raw := range aTree["items"].([]any) {
+		aTreeNames[M(raw.(map[string]any)).s("name")] = true
+	}
+	if len(aTreeNames) != len(peakNames) {
+		t.Fatalf("A final shared folder tree mismatch: want %d got %v", len(peakNames), aTreeNames)
+	}
+	for _, nm := range peakNames {
+		if !aTreeNames[nm] {
+			t.Fatalf("A final tree missing %q: %v", nm, aTreeNames)
+		}
+	}
+
+	bDelta := decodeJSON(t, callDrive("GET", "/api/v1/changes?after="+url.QueryEscape(bBeforeBurst), cookieB, nil, nil))
+	if bDelta.b("resync") || bDelta.s("cursor") != bCoalMap.s("latestChangeId") {
+		t.Fatalf("B delta cursor mismatch: coalesced=%s delta=%v", bCoalMap.s("latestChangeId"), bDelta)
+	}
+	var bPrevID int64
+	foundBRevoke, foundBFav := false, false
+	for _, raw := range bDelta["items"].([]any) {
+		it := M(raw.(map[string]any))
+		cid, err := strconv.ParseInt(it.s("id"), 10, 64)
+		if err != nil || cid <= bPrevID {
+			t.Fatalf("B changes must be strictly ascending: prev=%d cur=%v", bPrevID, it)
+		}
+		bPrevID = cid
+		if it.s("fileId") == postRevID || it.s("fileId") == sharedID {
+			t.Fatalf("FILE-13.3 violation: revoked sharee B saw revoked/post-revoke fileId: %v", it)
+		}
+		if it.s("action") == "share-revoked" && it.s("fileId") == "" {
+			foundBRevoke = true
+		}
+		if it.s("action") == "favorite" {
+			foundBFav = true
+		}
+	}
+	if !foundBRevoke || !foundBFav {
+		t.Fatalf("B ordered catch-up missing share-revoked or favorite: %v", bDelta)
+	}
+	if r := callDrive("GET", "/api/v1/files?parentId="+url.QueryEscape(sharedID), cookieB, nil, nil); r.Code != 404 {
+		t.Fatalf("revoked sharee B browsing sharedID expected 404, got %d", r.Code)
+	}
+
+	// 4. Auth eviction under write burst preempts queued files frames and closes stream immediately.
+	releaseEvict := make(chan struct{})
+	var closeEvictOnce sync.Once
+	closeEvict := func() { closeEvictOnce.Do(func() { close(releaseEvict) }) }
+	defer closeEvict()
+
+	aEvictEntered := make(chan struct{})
+	var aEvictOnce sync.Once
+	setWriteHook(func(sub *notifSubscriber, ev notifEvent) {
+		if sub.uid == "wp-a" && ev.event == "files" {
+			entered := false
+			aEvictOnce.Do(func() {
+				entered = true
+				close(aEvictEntered)
+			})
+			if entered {
+				<-releaseEvict
+			}
+		}
+	})
+	mkFolder(cookieA, "", "wp-evict-trigger")
+	select {
+	case <-aEvictEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for A writer to enter eviction hook")
+	}
+	for i := 1; i <= 4; i++ {
+		mkFolder(cookieA, "", fmt.Sprintf("wp-evict-burst-%d", i))
+	}
+	if r := callDrive("POST", "/api/v1/logout", cookieA, strings.NewReader(`{}`), jsonHdr); r.Code != 204 {
+		t.Fatalf("logout A expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	setWriteHook(nil)
+	closeEvict()
+
+	// Expect trigger files frame from before logout, then IMMEDIATELY auth_invalid and stream EOF (no queued burst files frame).
+	evTrig, ok := readSSEFrame(t, chA, 3*time.Second)
+	if !ok || evTrig.event != "files" {
+		t.Fatalf("expected pre-logout trigger files frame, got ok=%v frame=%+v", ok, evTrig)
+	}
+	evAuth, ok := readSSEFrame(t, chA, 3*time.Second)
+	if !ok || evAuth.event != "auth_invalid" {
+		t.Fatalf("auth_invalid must preempt queued burst files frames, got ok=%v frame=%+v", ok, evAuth)
+	}
+	if extra, got := readSSEFrame(t, chA, 300*time.Millisecond); got {
+		t.Fatalf("evicted stream must close immediately without extra frames, got %+v", extra)
 	}
 }
 

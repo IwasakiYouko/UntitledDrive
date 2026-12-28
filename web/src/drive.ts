@@ -447,7 +447,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   tools.replaceChildren(exitBtn,allBtn,...actions([...selected]))
  }else{
   tools.removeAttribute('role');tools.removeAttribute('aria-label')
-  tools.replaceChildren(filter)
+  if(!(tools.childElementCount===1&&tools.firstElementChild===filter))tools.replaceChildren(filter)
  }
  const all=input('all','checkbox');all.checked=!!visible.length&&selected.size===visible.length;all.indeterminate=!!selected.size&&!all.checked
  all.setAttribute('aria-label',t('全选|Select all|すべて選択'))
@@ -597,7 +597,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  let mountedOnce=false,initialLoading=false
  let refreshInFlight=false,queuedRefresh=false,queuedReason='',refreshCtrl:AbortController|null=null
- signal.addEventListener('abort',()=>{queuedRefresh=false;refreshCtrl?.abort();refreshCtrl=null})
+ let queuedAcks:Array<(ok:boolean)=>void>=[]
+ const flushAcks=(list:Array<(ok:boolean)=>void>,ok:boolean)=>{for(const fn of list){try{fn(ok)}catch{}}}
+ signal.addEventListener('abort',()=>{queuedRefresh=false;const dropped=queuedAcks;queuedAcks=[];flushAcks(dropped,false);refreshCtrl?.abort();refreshCtrl=null})
  const fetchFiles=()=>load(area,async()=>{
  initialLoading=true
  try{
@@ -625,27 +627,34 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   initialLoading=false
   if(queuedRefresh&&mountedOnce&&!signal.aborted){
    const nextReason=queuedReason
-   queuedRefresh=false;queuedReason=''
-   queueMicrotask(()=>{void silentRefresh(nextReason)})
+   const nextAcks=queuedAcks
+   queuedRefresh=false;queuedReason='';queuedAcks=[]
+   queueMicrotask(()=>{void silentRefresh(nextReason,nextAcks)})
   }
  }
  })
- const silentRefresh=async(reason='')=>{
-  if(signal.aborted)return
+ const silentRefresh=async(reason='',acks:Array<(ok:boolean)=>void>=[])=>{
+  if(signal.aborted){flushAcks(acks,false);return}
   if(initialLoading){
    queuedRefresh=true
    if(reason==='revoke'||!queuedReason)queuedReason=reason
+   if(acks.length)queuedAcks.push(...acks)
    return
   }
-  if(!mountedOnce||!table.isConnected){void fetchFiles();return}
+  if(!mountedOnce||!table.isConnected){
+   void fetchFiles().then(()=>flushAcks(acks,mountedOnce&&!signal.aborted),()=>flushAcks(acks,false))
+   return
+  }
   if(refreshInFlight){
    queuedRefresh=true
    if(reason==='revoke'||!queuedReason)queuedReason=reason
+   if(acks.length)queuedAcks.push(...acks)
    return
   }
   refreshInFlight=true
   const ctrl=new AbortController()
   refreshCtrl=ctrl
+  let succeeded=false
   try{
    const r=await files(parent,filters,ctrl.signal)
    if(signal.aborted||ctrl.signal.aborted||!table.isConnected)return
@@ -657,33 +666,80 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const activeRowIdx=activeEntryId?visible.findIndex(y=>y.id===activeEntryId):-1
    const activeFocusKind:'name'|'check'|'more'=activeEl?.matches('input[name="selected"]')?'check':activeEl?.closest('[data-row-action]')?'more':'name'
    const focusOnFilter=activeEl===filter
+   const focusOnSelectAll=Boolean(activeEl?.matches('input[name="all"]'))
+   const focusInTools=Boolean(!focusOnFilter&&activeEl&&tools.contains(activeEl))
+   const toolKind=focusInTools?(activeEl?.classList.contains('exitSelect')?'exit':activeEl?.classList.contains('selectAll')?'all':'btn'):''
+   const toolLabel=focusInTools?(activeEl?.textContent||''):''
+   const focusInPane=Boolean(activeEl&&pane.contains(activeEl))
+   const paneClose=focusInPane&&Boolean(activeEl?.classList.contains('icon'))
+   const paneLabel=focusInPane?(activeEl?.textContent||''):''
+   const focusInCrumb=Boolean(activeEl&&crumb.contains(activeEl))
+   const crumbHref=focusInCrumb?(activeEl?.getAttribute('href')||''):''
    await applyListing(r,true,ctrl.signal)
    if(signal.aborted||ctrl.signal.aborted||!table.isConnected)return
    area.scrollTop=scrollTop
    area.scrollLeft=scrollLeft
    pane.scrollTop=paneScroll
-   if(!hasModal&&!focusOnFilter&&activeEntryId){
-    if(entryRow(activeEntryId))focusEntry(activeEntryId,activeFocusKind,true)
-    else if(visible.length){
-     const neighbor=visible[Math.max(0,Math.min(visible.length-1,activeRowIdx))]
-     if(neighbor)focusEntry(neighbor.id,'name',true)
+   if(!hasModal){
+    if(focusOnFilter){
+     if(filter.isConnected&&document.activeElement!==filter)filter.focus({preventScroll:true})
+    }else if(focusOnSelectAll){
+     const nextAll=table.querySelector<HTMLElement>('input[name="all"]')
+     if(nextAll)nextAll.focus({preventScroll:true})
+     else if(filter.isConnected)filter.focus({preventScroll:true})
+    }else if(focusInTools){
+     if(selected.size>0){
+      const match=toolKind==='exit'?tools.querySelector<HTMLElement>('.exitSelect'):toolKind==='all'?tools.querySelector<HTMLElement>('.selectAll'):Array.from(tools.querySelectorAll<HTMLElement>('button')).find(b=>b.textContent===toolLabel)
+      const nextTool=match||tools.querySelector<HTMLElement>('.exitSelect')||filter
+      nextTool?.focus({preventScroll:true})
+     }else if(focus&&entryRow(focus.id)){
+      focusEntry(focus.id,'name',true)
+     }else if(visible.length){
+      focusEntry(visible[0].id,'name',true)
+     }else if(filter.isConnected){
+      filter.focus({preventScroll:true})
+     }
+    }else if(focusInPane){
+     if(!pane.hidden){
+      const match=paneClose?pane.querySelector<HTMLElement>('.end.icon'):Array.from(pane.querySelectorAll<HTMLElement>('button,a')).find(b=>b.textContent===paneLabel)
+      const nextPane=match||pane.querySelector<HTMLElement>('.end.icon')||filter
+      nextPane?.focus({preventScroll:true})
+     }else if(focus&&entryRow(focus.id)){
+      focusEntry(focus.id,'name',true)
+     }
+    }else if(focusInCrumb){
+     const match=crumbHref?Array.from(crumb.querySelectorAll<HTMLElement>('a')).find(a=>a.getAttribute('href')===crumbHref):null
+     const nextCrumb=match||crumb.querySelector<HTMLElement>('a')
+     nextCrumb?.focus({preventScroll:true})
+    }else if(activeEntryId){
+     if(entryRow(activeEntryId))focusEntry(activeEntryId,activeFocusKind,true)
+     else if(visible.length){
+      const neighbor=visible[Math.max(0,Math.min(visible.length-1,activeRowIdx))]
+      if(neighbor)focusEntry(neighbor.id,'name',true)
+     }else if(filter.isConnected){
+      filter.focus({preventScroll:true})
+     }
     }
    }
+   succeeded=true
   }catch(e){
    if(signal.aborted||ctrl.signal.aborted)return
    if(e instanceof DOMException&&e.name==='AbortError')return
    if(e instanceof ApiError&&(e.status===403||e.status===404)&&home&&parent){
+    succeeded=true
     const wasShared=Boolean(currentFolder?.shareRootId)||reason==='revoke'
     toast(t(wasShared?'此共享文件夹的访问权限已被取消或已不可访问|Access to this shared folder was revoked or it is no longer available|この共有フォルダへのアクセス権が取り消されたか、利用できなくなりました':'当前文件夹已不存在或已不可访问|This folder is no longer available|このフォルダは存在しないか、利用できなくなりました'),true)
     go(wasShared?'shared':'files')
    }
   }finally{
+   flushAcks(acks,succeeded)
    if(refreshCtrl===ctrl)refreshCtrl=null
    refreshInFlight=false
    if(queuedRefresh&&!signal.aborted){
     const nextReason=queuedReason
-    queuedRefresh=false;queuedReason=''
-    void silentRefresh(nextReason)
+    const nextAcks=queuedAcks
+    queuedRefresh=false;queuedReason='';queuedAcks=[]
+    void silentRefresh(nextReason,nextAcks)
    }
   }
  }
@@ -727,10 +783,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  observer.observe(area);signal.addEventListener('abort',()=>observer.disconnect())
  }
  window.addEventListener('fileschanged',ev=>{
-  const d=(ev as CustomEvent<{uid?:string;remote?:boolean;reason?:string}>).detail
+  const d=(ev as CustomEvent<{uid?:string;remote?:boolean;reason?:string;handled?:boolean;ack?:(ok:boolean)=>void}>).detail
   if(d?.uid&&d.uid!==state.user?.id)return
+  if(d)d.handled=true
   if(!d?.remote&&state.user?.id)notifSync.broadcastFilesChanged(state.user.id)
-  void silentRefresh(d?.reason||'')
+  void silentRefresh(d?.reason||'',d?.ack?[d.ack]:[])
  },{signal})
  if(home){
  area.ondragover=e=>{

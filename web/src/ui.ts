@@ -551,7 +551,7 @@ function createNotificationSync(){
  let syncingChanges=false
  let pendingChangeSync=false
  let pendingChangeForce=false
- let pendingFileSync:{reason:string;resync:boolean;source:'sse'|'tab'|'poll'}|null=null
+ let pendingFileSync:{reason:string;resync:boolean;source:'sse'|'tab'|'poll';targetCursor:string}|null=null
  let listenersBound=false
 
  const setMode=(next:NotifSyncMode)=>{
@@ -577,16 +577,38 @@ function createNotificationSync(){
    window.dispatchEvent(new CustomEvent('notificationschanged',{detail:{uid,sync:true,refreshList:true,source}}))
   }
  }
- const dispatchFilesChanged=(uid:string,detail:{remote:boolean;resync:boolean;reason:string;source:'sse'|'tab'|'poll'})=>{
+ const dispatchFilesChanged=(uid:string,detail:{remote:boolean;resync:boolean;reason:string;source:'sse'|'tab'|'poll';targetCursor?:string})=>{
   if(!uid||uid!==activeUid||state.user?.id!==uid)return
-  window.dispatchEvent(new CustomEvent('fileschanged',{detail:{uid,...detail}}))
+  const targetCursor=detail.targetCursor||''
+  let settled=false
+  const ack=(ok:boolean)=>{
+   if(settled)return
+   settled=true
+   if(!ok||uid!==activeUid||state.user?.id!==uid)return
+   if(targetCursor){
+    if(detail.resync){changeCursorReady=true;lastChangeId=targetCursor}
+    else advanceChangeCursor(targetCursor)
+   }else if(detail.resync){
+    changeCursorReady=true;lastChangeId=''
+   }
+  }
+  const payload={uid,remote:detail.remote,resync:detail.resync,reason:detail.reason,source:detail.source,handled:false,ack}
+  window.dispatchEvent(new CustomEvent('fileschanged',{detail:payload}))
+  if(!payload.handled)ack(true)
  }
- const scheduleFileSync=(uid:string,reason:string,resync:boolean,source:'sse'|'tab'|'poll')=>{
+ const scheduleFileSync=(uid:string,reason:string,resync:boolean,source:'sse'|'tab'|'poll',targetCursor='')=>{
   if(!uid||uid!==activeUid||state.user?.id!==uid)return
+  const cleanCursor=isCursorId(targetCursor)?targetCursor:''
   if(!pendingFileSync){
-   pendingFileSync={reason:reason||'change',resync,source}
+   pendingFileSync={reason:reason||'change',resync,source,targetCursor:cleanCursor}
   }else{
-   if(resync)pendingFileSync.resync=true
+   if(resync&&!pendingFileSync.resync){
+    pendingFileSync.resync=true
+    if(cleanCursor)pendingFileSync.targetCursor=cleanCursor
+   }else{
+    if(resync)pendingFileSync.resync=true
+    if(cleanCursor&&cursorGreater(cleanCursor,pendingFileSync.targetCursor))pendingFileSync.targetCursor=cleanCursor
+   }
    if(fileReasonPriority(reason)>fileReasonPriority(pendingFileSync.reason))pendingFileSync.reason=reason
    pendingFileSync.source=source
   }
@@ -596,7 +618,7 @@ function createNotificationSync(){
    const next=pendingFileSync
    pendingFileSync=null
    if(!next)return
-   dispatchFilesChanged(uid,{remote:true,resync:next.resync,reason:next.reason,source:next.source})
+   dispatchFilesChanged(uid,{remote:true,resync:next.resync,reason:next.reason,source:next.source,targetCursor:next.targetCursor})
   },200)
  }
  const advanceChangeCursor=(raw:unknown):boolean=>{
@@ -671,6 +693,8 @@ function createNotificationSync(){
   try{
    const hadBaseline=changeCursorReady
    let cursor=lastChangeId||'0'
+   let readCursor=''
+   let resyncTarget=''
    let gotDelta=false
    let needResync=false
    let bestReason='change'
@@ -680,14 +704,14 @@ function createNotificationSync(){
     if(!hadBaseline&&page===0){
      changeCursorReady=true
      const latest=isCursorId(r.latest)?r.latest:isCursorId(r.cursor)?r.cursor:''
-     lastChangeId=latest
-     if(forceRefresh)scheduleFileSync(expectedUid,'change',Boolean(r.resync),source)
+     if(forceRefresh)scheduleFileSync(expectedUid,'change',Boolean(r.resync),source,latest)
+     else if(latest)advanceChangeCursor(latest)
      return true
     }
     if(r.resync===true){
      changeCursorReady=true
-     lastChangeId=isCursorId(r.cursor)?r.cursor:isCursorId(r.latest)?r.latest:''
-     scheduleFileSync(expectedUid,'change',true,source)
+     const nextTarget=isCursorId(r.cursor)?r.cursor:isCursorId(r.latest)?r.latest:''
+     scheduleFileSync(expectedUid,'change',true,source,nextTarget)
      return true
     }
     const items:Data[]=Array.isArray(r.items)?r.items:[]
@@ -707,19 +731,21 @@ function createNotificationSync(){
     }
     const nextCursor=isCursorId(r.cursor)?r.cursor:''
     if(nextCursor){
-     advanceChangeCursor(nextCursor)
+     readCursor=nextCursor
      cursor=nextCursor
     }
     if(r.hasMore!==true)break
     if(page===4||!nextCursor){
-     const latest=isCursorId(r.latest)?r.latest:''
-     if(latest)advanceChangeCursor(latest)
+     resyncTarget=isCursorId(r.latest)?r.latest:readCursor
      needResync=true
      break
     }
    }
+   const commitCursor=needResync?(resyncTarget||readCursor):readCursor
    if(gotDelta||needResync||forceRefresh){
-    scheduleFileSync(expectedUid,bestReason,needResync,source)
+    scheduleFileSync(expectedUid,bestReason,needResync,source,commitCursor)
+   }else if(commitCursor){
+    advanceChangeCursor(commitCursor)
    }
    return true
   }catch(e){
@@ -815,14 +841,13 @@ function createNotificationSync(){
    }
    if(changesResync){
     changeCursorReady=true
-    lastChangeId=nextChangeId
-    scheduleFileSync(myUid,'change',true,'sse')
+    scheduleFileSync(myUid,'change',true,'sse',nextChangeId)
    }else if(needChangeCatchUp){
     changeCursorReady=true
     void syncChangesOnce(myUid,'sse',true)
    }else{
     changeCursorReady=true
-    if(nextChangeId)lastChangeId=nextChangeId
+    if(nextChangeId)advanceChangeCursor(nextChangeId)
    }
   })
   stream.addEventListener('notification',ev=>{
@@ -844,12 +869,15 @@ function createNotificationSync(){
    let d:Data={}
    try{d=JSON.parse((ev as MessageEvent).data||'{}')}catch{return}
    if(d.uid&&String(d.uid)!==myUid)return
-   const hasCursor=isCursorId(d.latestChangeId)
-   const advanced=hasCursor?advanceChangeCursor(d.latestChangeId):false
+   const latestCursor=isCursorId(d.latestChangeId)?d.latestChangeId:''
+   const queuedCursor=pendingFileSync?.targetCursor||''
+   const newerThanConfirmed=!latestCursor||cursorGreater(latestCursor,lastChangeId)
+   const newerThanQueued=!latestCursor||!queuedCursor||cursorGreater(latestCursor,queuedCursor)
    const resync=d.resync===true
    const reason=typeof d.reason==='string'&&d.reason?d.reason:'change'
-   if(!hasCursor||advanced||resync||reason==='revoke'){
-    scheduleFileSync(myUid,reason,resync,'sse')
+   const higherReason=Boolean(pendingFileSync&&fileReasonPriority(reason)>fileReasonPriority(pendingFileSync.reason))
+   if(resync||reason==='revoke'||higherReason||(newerThanConfirmed&&newerThanQueued)){
+    scheduleFileSync(myUid,reason,resync,'sse',latestCursor)
    }
   })
   stream.addEventListener('auth_invalid',()=>{

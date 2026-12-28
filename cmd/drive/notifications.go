@@ -44,10 +44,11 @@ type evictSignal struct {
 }
 
 type changeSignal struct {
-	uid      string
-	reason   string // "change", "share", "revoke", "favorite"
-	changeID int64
-	resync   bool
+	uid       string
+	reason    string // "change", "share", "revoke", "favorite"
+	changeID  int64
+	resync    bool
+	coalesced int
 }
 
 type notifEvent struct {
@@ -63,13 +64,166 @@ type notifSubscriber struct {
 	method    string
 	wantFiles bool
 	createdAt time.Time
-	ch        chan notifEvent
+
+	mu           sync.Mutex
+	evicted      bool
+	authPending  *notifEvent
+	notifPending *notifSignal
+	filesPending *changeSignal
+
+	wake      chan struct{}
 	done      chan struct{}
 	closeOnce sync.Once
 }
 
 func (s *notifSubscriber) close() {
 	s.closeOnce.Do(func() { close(s.done) })
+}
+
+func (s *notifSubscriber) signalWake() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func changeSignalCount(sig changeSignal) int {
+	if sig.coalesced > 0 {
+		return sig.coalesced
+	}
+	return 1
+}
+
+func mergeChangeSignal(cur, next changeSignal) changeSignal {
+	if next.changeID > cur.changeID {
+		cur.changeID = next.changeID
+	}
+	if next.resync {
+		cur.resync = true
+	}
+	if changeReasonPriority(next.reason) > changeReasonPriority(cur.reason) {
+		cur.reason = next.reason
+	}
+	cur.coalesced = changeSignalCount(cur) + changeSignalCount(next)
+	return cur
+}
+
+func mergeNotifSignal(cur, next notifSignal) notifSignal {
+	if next.latestID > cur.latestID {
+		cur.latestID = next.latestID
+	}
+	if cur.reason == "read" && next.reason == "read" {
+		if next.hasUnread {
+			cur.hasUnread = true
+			cur.unread = next.unread
+		}
+		return cur
+	}
+	// Once any non-"read" ("new"/"refresh") signal enters the coalesced slot, clear any
+	// earlier read unread count so the client fetches the authoritative total from /notifications.
+	cur.reason = "new"
+	cur.hasUnread = false
+	cur.unread = 0
+	return cur
+}
+
+func (s *notifSubscriber) enqueueNotif(sig notifSignal) {
+	select {
+	case <-s.done:
+		return
+	default:
+	}
+	s.mu.Lock()
+	if s.evicted {
+		s.mu.Unlock()
+		return
+	}
+	if s.notifPending == nil {
+		cp := sig
+		s.notifPending = &cp
+	} else {
+		merged := mergeNotifSignal(*s.notifPending, sig)
+		s.notifPending = &merged
+	}
+	s.mu.Unlock()
+	s.signalWake()
+}
+
+func (s *notifSubscriber) enqueueFileChange(sig changeSignal) {
+	select {
+	case <-s.done:
+		return
+	default:
+	}
+	s.mu.Lock()
+	if s.evicted {
+		s.mu.Unlock()
+		return
+	}
+	if s.filesPending == nil {
+		cp := sig
+		cp.coalesced = changeSignalCount(cp)
+		s.filesPending = &cp
+	} else {
+		merged := mergeChangeSignal(*s.filesPending, sig)
+		s.filesPending = &merged
+	}
+	s.mu.Unlock()
+	s.signalWake()
+}
+
+func (s *notifSubscriber) enqueueAuthInvalid(ev notifEvent) {
+	s.mu.Lock()
+	if s.authPending == nil {
+		cp := ev
+		s.authPending = &cp
+	}
+	s.evicted = true
+	// Drop any queued non-auth frames once auth is revoked so invalidated sessions never
+	// receive post-eviction notification or file signals before disconnecting.
+	s.notifPending = nil
+	s.filesPending = nil
+	s.mu.Unlock()
+	s.signalWake()
+	s.close()
+}
+
+func (s *notifSubscriber) nextEvent() (ev notifEvent, isAuth bool, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.authPending != nil {
+		ev = *s.authPending
+		s.authPending = nil
+		return ev, true, true
+	}
+	if s.evicted {
+		return notifEvent{}, false, false
+	}
+	if s.notifPending != nil {
+		sig := *s.notifPending
+		s.notifPending = nil
+		return buildNotifSyncEvent(s.uid, sig), false, true
+	}
+	if s.filesPending != nil {
+		sig := *s.filesPending
+		s.filesPending = nil
+		return buildFileSyncEvent(s.uid, sig), false, true
+	}
+	return notifEvent{}, false, false
+}
+
+var (
+	notifStreamWriteHookMu sync.RWMutex
+	notifStreamWriteHook   func(sub *notifSubscriber, ev notifEvent)
+)
+
+func runNotifStreamWriteHook(sub *notifSubscriber, ev notifEvent) {
+	notifStreamWriteHookMu.RLock()
+	fn := notifStreamWriteHook
+	notifStreamWriteHookMu.RUnlock()
+	if fn != nil {
+		fn(sub, ev)
+	}
 }
 
 type notificationHub struct {
@@ -102,7 +256,7 @@ func (h *notificationHub) subscribe(uid, sid, role, method string, wantFiles boo
 		method:    method,
 		wantFiles: wantFiles,
 		createdAt: time.Now(),
-		ch:        make(chan notifEvent, 16),
+		wake:      make(chan struct{}, 1),
 		done:      make(chan struct{}),
 	}
 	h.byUser[uid] = append(list, sub)
@@ -130,28 +284,6 @@ func (h *notificationHub) unsubscribe(sub *notifSubscriber) {
 	}
 	h.mu.Unlock()
 	sub.close()
-}
-
-func enqueueNotifEvent(sub *notifSubscriber, ev notifEvent) {
-	select {
-	case <-sub.done:
-		return
-	default:
-	}
-	select {
-	case sub.ch <- ev:
-		return
-	default:
-	}
-	// Channel full under burst: drop oldest stale signal and push latest non-sensitive sync trigger.
-	select {
-	case <-sub.ch:
-	default:
-	}
-	select {
-	case sub.ch <- ev:
-	default:
-	}
 }
 
 func buildNotifSyncEvent(uid string, sig notifSignal) notifEvent {
@@ -188,6 +320,9 @@ func buildFileSyncEvent(uid string, sig changeSignal) notifEvent {
 	if sig.resync {
 		payload["resync"] = true
 	}
+	if sig.coalesced > 1 {
+		payload["coalesced"] = sig.coalesced
+	}
 	b, _ := json.Marshal(payload)
 	return notifEvent{
 		event: "files",
@@ -210,8 +345,9 @@ func (h *notificationHub) publishChange(sig changeSignal) {
 	}
 	h.mu.Unlock()
 	for _, sub := range targets {
-		// Never leak filenames, paths, or another user's identity over SSE.
-		enqueueNotifEvent(sub, buildFileSyncEvent(sub.uid, sig))
+		// Never leak filenames, paths, or another user's identity over SSE; coalesce per-subscriber
+		// in an isolated files lane so bursts never evict notification or auth_invalid signals.
+		sub.enqueueFileChange(sig)
 	}
 }
 
@@ -245,7 +381,7 @@ func (h *notificationHub) publish(sig notifSignal) {
 	h.mu.Unlock()
 	for _, sub := range targets {
 		// Never leak another account's ID or message body: each subscriber receives only its own uid metadata.
-		enqueueNotifEvent(sub, buildNotifSyncEvent(sub.uid, sig))
+		sub.enqueueNotif(sig)
 	}
 }
 
@@ -299,8 +435,7 @@ func (h *notificationHub) evict(sig evictSignal) {
 	b, _ := json.Marshal(M{"reason": fallback(sig.reason, "session_revoked")})
 	ev := notifEvent{event: "auth_invalid", data: string(b)}
 	for _, sub := range victims {
-		enqueueNotifEvent(sub, ev)
-		sub.close()
+		sub.enqueueAuthInvalid(ev)
 	}
 }
 
@@ -428,8 +563,32 @@ func (d *db) flushNotifications() {
 	for _, ev := range evicts {
 		notifHub.evict(ev)
 	}
-	for _, sig := range notifs {
-		notifHub.publish(sig)
+	if len(notifs) > 0 {
+		mergedNotifs := map[string]notifSignal{}
+		notifOrder := make([]string, 0, len(notifs))
+		for _, sig := range notifs {
+			key := ""
+			switch {
+			case sig.all:
+				key = "all"
+			case sig.role != "":
+				key = "role:" + sig.role
+			case sig.uid != "":
+				key = "uid:" + sig.uid
+			default:
+				continue
+			}
+			cur, ok := mergedNotifs[key]
+			if !ok {
+				mergedNotifs[key] = sig
+				notifOrder = append(notifOrder, key)
+				continue
+			}
+			mergedNotifs[key] = mergeNotifSignal(cur, sig)
+		}
+		for _, key := range notifOrder {
+			notifHub.publish(mergedNotifs[key])
+		}
 	}
 	if len(changes) > 0 {
 		merged := map[string]changeSignal{}
@@ -440,20 +599,12 @@ func (d *db) flushNotifications() {
 			}
 			cur, ok := merged[sig.uid]
 			if !ok {
+				sig.coalesced = changeSignalCount(sig)
 				merged[sig.uid] = sig
 				order = append(order, sig.uid)
 				continue
 			}
-			if sig.changeID > cur.changeID {
-				cur.changeID = sig.changeID
-			}
-			if sig.resync {
-				cur.resync = true
-			}
-			if changeReasonPriority(sig.reason) > changeReasonPriority(cur.reason) {
-				cur.reason = sig.reason
-			}
-			merged[sig.uid] = cur
+			merged[sig.uid] = mergeChangeSignal(cur, sig)
 		}
 		for _, uid := range order {
 			notifHub.publishChange(merged[uid])
@@ -682,23 +833,38 @@ func (c *request) serveNotificationStream() {
 	defer life.Stop()
 
 	ctx := c.r.Context()
+	drainPending := func() bool {
+		for {
+			select {
+			case <-ctx.Done():
+				return false
+			default:
+			}
+			ev, isAuth, ok := sub.nextEvent()
+			if !ok {
+				return true
+			}
+			runNotifStreamWriteHook(sub, ev)
+			if !writeSSEEvent(c.w, flusher, ev) {
+				return false
+			}
+			if isAuth {
+				return false
+			}
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-sub.done:
-			for {
-				select {
-				case ev := <-sub.ch:
-					if !writeSSEEvent(c.w, flusher, ev) {
-						return
-					}
-				default:
-					return
-				}
+			if ev, isAuth, ok := sub.nextEvent(); ok && isAuth {
+				runNotifStreamWriteHook(sub, ev)
+				writeSSEEvent(c.w, flusher, ev)
 			}
-		case ev := <-sub.ch:
-			if !writeSSEEvent(c.w, flusher, ev) {
+			return
+		case <-sub.wake:
+			if !drainPending() {
 				return
 			}
 		case <-hb.C:
