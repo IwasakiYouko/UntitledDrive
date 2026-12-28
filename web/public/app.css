@@ -236,7 +236,10 @@ footer button{font-size:12px;color:var(--text-2)}
 .taskItem{padding:10px;border:var(--line);border-radius:var(--r-ctl);background:var(--surface-sunken);gap:8px}
 .taskError{color:var(--danger)}
 .mini>div:not(:first-child){display:none}
-.player{left:10%;right:10%;justify-content:center;padding:10px;flex-wrap:nowrap}
+.player{left:10%;right:10%;align-items:center;gap:10px;padding:8px 12px;flex-wrap:nowrap}
+.playerHead{flex:0 1 240px;min-width:0;flex-wrap:nowrap;gap:6px}
+.playerTitle{flex:1;min-width:0}
+.player audio{flex:1 1 260px;min-width:240px;max-width:100%}
 .toast{left:50%;right:auto;transform:translateX(-50%);border:var(--line);background:var(--overlay);padding:14px 22px;box-shadow:var(--shadow-2);border-radius:12px;width:max-content;max-width:min(560px,calc(100vw - 16px));overflow-wrap:anywhere;z-index:12}
 .toast.toastAction{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 14px}
 .toast.toastAction .wrap{flex:1 1 180px}
@@ -273,7 +276,7 @@ dialog.viewer>.viewerNotice{flex-shrink:0}
 .stage>*{flex-shrink:0}
 .stage>.reading{margin-block:0}
 .stage img,.stage video{max-width:100%;max-height:68dvh;object-fit:contain}
-.stage audio{max-width:100%}
+.stage audio{width:min(520px,100%);max-width:100%}
 .stage iframe{flex:1 1 200px;min-height:200px;height:100%;width:100%;border:0}
 .viewer>.row:last-child{justify-content:center;flex-shrink:0}
 @media(max-width:1279px){
@@ -333,6 +336,9 @@ input[type=checkbox]{min-height:18px}
 .scroll,.card,dialog,.center{padding:16px}
 .tasks,.toast,.player{bottom:calc(68px + env(safe-area-inset-bottom))}
 .tasks,.player{left:8px;right:8px;max-width:calc(100vw - 16px)}
+.player{flex-direction:column;align-items:stretch;gap:6px;padding:8px 10px}
+.playerHead{flex:none;width:100%}
+.player audio{flex:none;width:100%;min-width:0}
 .tasks{width:auto;max-height:min(60dvh,calc(100dvh - 136px - env(safe-area-inset-bottom)))}
 .stage img,.stage video{max-height:52dvh}
 }
@@ -568,9 +574,17 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
  .viewer>.row:last-child select{max-width:min(220px,60vw)}
  .cropDialog{padding:10px 14px;gap:8px}
  .cropFrame{width:min(160px,44dvh,100%)}
+ .player{padding:6px 10px;gap:6px}
+ .player button{min-height:44px;width:44px}
 }
 @media(max-height:500px) and (min-width:480px){
  .cropDialog{width:min(640px,96vw)}
  .cropBody{display:grid;grid-template-columns:min(180px,46dvh) minmax(0,1fr);gap:12px;align-items:start}
  .cropBody .cropFrame{width:100%;margin-inline:0}
+ .player{flex-direction:row;align-items:center}
+ .playerHead{flex:0 1 190px;width:auto}
+ .player audio{flex:1 1 240px;width:auto;min-width:220px}
+}
+@media(max-height:500px) and (min-width:640px){
+ .player{bottom:calc(8px + env(safe-area-inset-bottom))}
 }

@@ -651,6 +651,9 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   if(document.pictureInPictureElement===player){
    void document.exitPictureInPicture?.().catch(()=>{})
   }
+  if(document.fullscreenElement===player){
+   void document.exitFullscreen?.().catch(()=>{})
+  }
   expires=0;nextRenewAt=0;renewFailures=0;currentUrl=''
   detachPlayerListeners()
   player.onerror=null
@@ -666,6 +669,17 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    stopMsg=t(opts?.isPinnedVersion
     ?'所选文件版本已移除或原文件已移入回收站，已停止预览。|The selected file version was removed or the file was moved to Trash. Preview stopped.|選択したファイルバージョンは削除されたか、ファイルがゴミ箱へ移動されたためプレビューを停止しました。'
     :'原文件已不存在、已移入回收站或无权访问，已停止预览。|This file no longer exists, was moved to Trash, or access was revoked. Preview stopped.|ファイルが存在しないか、ゴミ箱へ移動またはアクセス権が取り消されたためプレビューを停止しました。')
+  }
+  if(!body.contains(player)){
+   const miniBar=player.closest('.player')
+   if(miniBar){
+    toast(stopMsg,true)
+    const closeBtn=miniBar.querySelector<HTMLButtonElement>('.miniClose')
+    if(closeBtn)closeBtn.click()
+    else{dispose();miniBar.remove()}
+    if(needsUnlock)onAuthLost?.()
+    return
+   }
   }
   status.replaceChildren(h('p','wrap',stopMsg),...(extra.length?[h('div','row mediaActions',...extra)]:[]))
  }
@@ -1120,7 +1134,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    void document.exitPictureInPicture().then(()=>announce(t('已退出画中画|Exited Picture-in-Picture|ピクチャインピクチャを終了しました'))).catch(()=>{})
   }else{
    void player.requestPictureInPicture().then(()=>announce(t('已开启画中画|Entered Picture-in-Picture|ピクチャインピクチャを開始しました'))).catch(()=>{
-    toast(t('当前浏览器暂无法开启画中画|Picture-in-Picture is unavailable in this browser|このブラウザではピクチャインピクチャを利用できません'),true)
+    if(!disposed)toast(t('当前浏览器暂无法开启画中画|Picture-in-Picture is unavailable in this browser|このブラウザではピクチャインピクチャを利用できません'),true)
    })
   }
  }
@@ -1141,7 +1155,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    ['?','打开本快捷键说明|Show this shortcuts guide|このショートカット一覧を表示']
   ]
   const helpDlg=modal('播放器快捷键|Player keyboard shortcuts|プレーヤーショートカット',
-   hint('快捷键仅在播放器弹窗内生效，不会干扰输入框、下拉菜单、中文/日文输入法选字或全局快捷键。|Shortcuts work only inside the active player dialog and never interfere with form inputs, IME composition, or global shortcuts.|ショートカットはプレーヤーダイアログ内でのみ有効で、入力欄・日本語/中国語変換・グローバル操作を妨げません。'),
+   hint('快捷键仅在播放器弹窗内生效，不会干扰输入框、下拉菜单、中文/日文输入法选字或全局快捷键；焦点位于原生音视频控件内时，空格与方向键由浏览器原生控件直接响应。|Shortcuts work only inside the active player dialog and never interfere with form inputs, IME composition, or global shortcuts. When focus is inside native audio/video controls, Space and arrow keys are handled directly by the browser controls.|ショートカットはプレーヤーダイアログ内でのみ有効で、入力欄・日本語/中国語変換・グローバル操作を妨げません。ネイティブの音声・動画コントロールにフォーカスがある間は、スペースと矢印キーはブラウザ標準コントロールで直接操作されます。'),
    div(...rows.map(([k,desc])=>row(h('kbd','',k),h('span','wrap',t(desc)))))
   )
   helpDlg.append(row(btn(closeText,()=>helpDlg.close(),'end outline')))
@@ -1173,6 +1187,8 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   if(el?.closest('input,textarea,select,[contenteditable="true"]'))return
   const onControl=Boolean(el?.closest('button,a,summary'))
   if(onControl&&(e.key===' '||e.key==='Enter'))return
+  const onMedia=Boolean(el?.closest('audio,video'))
+  if(onMedia&&!e.shiftKey&&(e.key===' '||e.key==='Enter'||e.key==='ArrowLeft'||e.key==='ArrowRight'||e.key==='ArrowUp'||e.key==='ArrowDown'))return
   if(e.shiftKey&&(e.key==='ArrowLeft'||e.key==='ArrowRight'))return
   const lower=e.key.toLowerCase()
   if(!e.shiftKey&&(e.key===' '||lower==='k')){
@@ -1251,6 +1267,9 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   }
   if(document.pictureInPictureElement===player){
    void document.exitPictureInPicture?.().catch(()=>{})
+  }
+  if(document.fullscreenElement===player){
+   void document.exitFullscreen?.().catch(()=>{})
   }
   expires=0;nextRenewAt=0;renewFailures=0;currentUrl=''
   detachPlayerListeners()

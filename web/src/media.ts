@@ -286,7 +286,10 @@ function describeRuleSummary(opts:{hasPassword:boolean;previewOnly:boolean;direc
  return l==='en'?`${access} ${mode}${capPart}; ${opts.expiryText}.`:l==='ja'?`${access}${mode}${capPart}（${opts.expiryText}）`:`${access}${mode}${capPart}，${opts.expiryText}。`
 }
 
+const stopMiniPlayer=()=>document.querySelectorAll<HTMLButtonElement>('.player .miniClose').forEach(b=>b.click())
+
 export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void,officePreview?:{enabled?:boolean;state?:string;maxBytes?:number},navOpts?:{onExit?:(lastEntry:Entry)=>void;initialFocus?:'prev'|'next'|'key'}){
+ document.querySelectorAll<HTMLDialogElement>('dialog.viewer[open]').forEach(old=>old.close())
  const offInfo=officePreview||(!publicPath&&state.site?.officePreview&&typeof state.site.officePreview==='object'?state.site.officePreview:undefined)
  const kind=category(x),src=(action:string)=>publicPath?base+publicPath+'/'+action+query({fileId:x.id}):content(x,action)+(x.previewVersion?query({versionId:x.previewVersion}):'')
  const isSVG=x.kind==='file'&&/\.svg$/i.test(x.name)
@@ -409,6 +412,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
     }
     const openVideo=()=>{
      cleanup?.();cleanup=null
+     stopMiniPlayer()
      tsMode='video'
      switchBtn.textContent=t('切换为纯文本 (TypeScript)|Switch to TypeScript text|テキスト (TypeScript) に切替')
      modeTools.replaceChildren();body.replaceChildren()
@@ -427,6 +431,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
     d.addEventListener('close',()=>{cleanup?.();cleanup=null},{once:true})
     openText(false)
    }else if(kind==='video'||kind==='audio'){
+    stopMiniPlayer()
     const player=h(kind);player.controls=true;player.autoplay=true;player.setAttribute('aria-label',x.name)
     if(player instanceof HTMLVideoElement)player.playsInline=true
     body.append(player)
@@ -444,16 +449,40 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
     if(kind==='audio'){
      const songs=all.filter(y=>category(y)==='audio')
      const mini=()=>{
-      document.querySelector<HTMLButtonElement>('.player .miniClose')?.click()
-      const closeMini=btn('×',()=>{cleanupMedia();bar.remove()},'miniClose',closeText)
-      const bar=h('div','row player',h('span','ellipsis',x.name),player,btn('↗',()=>{stepping=false;body.append(player);bar.remove();document.body.append(d);d.showModal()},'icon','展开播放器|Expand player|プレーヤーを拡大'),closeMini)
+      stopMiniPlayer()
+      let onPublicLeave:(()=>void)|null=null
+      const detachPublicLeave=()=>{if(onPublicLeave){window.removeEventListener('hashchange',onPublicLeave);onPublicLeave=null}}
+      const closeMini=btn('×',()=>{detachPublicLeave();cleanupMedia();bar.remove()},'icon miniClose','关闭播放器|Close player|プレーヤーを閉じる')
+      const expandBtn=btn('↗',()=>{
+       detachPublicLeave()
+       stepping=false
+       body.append(player)
+       bar.remove()
+       document.body.append(d)
+       d.showModal()
+       const closeDlgBtn=d.querySelector<HTMLButtonElement>('.row:first-child button')
+       ;(closeDlgBtn||player).focus({preventScroll:true})
+      },'icon','展开播放器|Expand player|プレーヤーを拡大')
+      const head=h('div','row playerHead',h('span','ellipsis playerTitle',x.name),expandBtn,closeMini)
+      const bar=h('div','row player',head,player)
+      bar.setAttribute('role','region')
+      bar.setAttribute('aria-label',`${t('迷你音频播放器|Mini audio player|ミニオーディオプレーヤー')} · ${x.name}`)
+      if(publicPath){
+       onPublicLeave=()=>{detachPublicLeave();cleanupMedia();bar.remove()}
+       window.addEventListener('hashchange',onPublicLeave,{once:true})
+      }
       document.body.append(bar);d.close()
      }
      tools.append(btn('最小化|Minimize|最小化',mini,'outline'),btn('播放列表|Queue|再生リスト',()=>{
       const q=modal('播放列表|Queue|再生リスト')
-      for(const y of songs)q.append(btn(y.name,()=>{q.close();cleanupMedia();player.closest('.player')?.remove();stepping=true;d.dataset.customFocus='1';d.close();preview(y,songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit})},'outline'))
+      for(const y of songs)q.append(btn(y.name,()=>{q.close();cleanupMedia();player.closest('.player')?.remove();stepping=true;d.dataset.customFocus='1';d.close();preview(y,songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key'})},'outline'))
      },'outline'))
-     player.onended=()=>{if(mediaCleaned)return;if(songs.length>1){cleanupMedia();player.closest('.player')?.remove();stepping=true;d.dataset.customFocus='1';d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit})}}
+     player.onended=()=>{
+      if(mediaCleaned||!d.open||!body.contains(player))return
+      const openDialogs=document.querySelectorAll('dialog[open]')
+      if(openDialogs[openDialogs.length-1]!==d)return
+      if(songs.length>1){cleanupMedia();stepping=true;d.dataset.customFocus='1';d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key'})}
+     }
     }
     d.addEventListener('close',()=>{if(body.contains(player)){cleanupMedia();player.pause()}})
    }else if(kind==='pdf'||kind==='office')documentView(body,d,x,src('preview'),{isOffice:kind==='office',isPublic:!!publicPath,previewOnly,officePreview:offInfo,onDownload:previewOnly?undefined:()=>download(src('download'),x.name),onAuthLost})
