@@ -456,14 +456,17 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       const expandBtn=btn('↗',()=>{
        detachPublicLeave()
        stepping=false
+       const wasPlaying=!player.paused&&!player.ended
        body.append(player)
        bar.remove()
        document.body.append(d)
        d.showModal()
+       if(wasPlaying&&player.paused)void player.play().catch(()=>{})
        const closeDlgBtn=d.querySelector<HTMLButtonElement>('.row:first-child button')
        ;(closeDlgBtn||player).focus({preventScroll:true})
       },'icon','展开播放器|Expand player|プレーヤーを拡大')
       const head=h('div','row playerHead',h('span','ellipsis playerTitle',x.name),expandBtn,closeMini)
+      const wasPlaying=!player.paused&&!player.ended
       const bar=h('div','row player',head,player)
       bar.setAttribute('role','region')
       bar.setAttribute('aria-label',`${t('迷你音频播放器|Mini audio player|ミニオーディオプレーヤー')} · ${x.name}`)
@@ -472,6 +475,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        window.addEventListener('hashchange',onPublicLeave,{once:true})
       }
       document.body.append(bar);d.close()
+      if(wasPlaying&&player.paused)void player.play().catch(()=>{})
      }
      tools.append(btn('最小化|Minimize|最小化',mini,'outline'),btn('播放列表|Queue|再生リスト',()=>{
       const q=modal('播放列表|Queue|再生リスト')
