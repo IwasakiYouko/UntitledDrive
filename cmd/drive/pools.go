@@ -4,9 +4,11 @@ package main
 import (
 	"crypto/sha256"
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"syscall"
 )
 
 //go:embed migrations/jobs_001.sql
@@ -669,6 +671,53 @@ func failPoolUnavailableReason(ev *poolEval) {
 	}
 }
 
+// inspectLocalPoolBlob inspects bulk/<pid>/<blob> without following symlinks.
+// Returns exists=false when absent; otherwise reports whether it is a regular file
+// and whether its exact byte size and full SHA-256 match (expectedSize, expectedHash).
+func inspectLocalPoolBlob(pid, blob, expectedHash string, expectedSize int64) (exists, regular, match bool) {
+	rel := pid + "/" + blob
+	st, err := bulk.Lstat(rel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false, false
+		}
+		must(err)
+	}
+	if !st.Mode().IsRegular() {
+		return true, false, false
+	}
+	f, err := bulk.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false, false
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			return true, false, false
+		}
+		must(err)
+	}
+	defer f.Close()
+	fst, err := f.Stat()
+	if err != nil {
+		must(err)
+	}
+	if !fst.Mode().IsRegular() {
+		return true, false, false
+	}
+	if expectedSize < 0 || fst.Size() != expectedSize || expectedHash == "" {
+		return true, true, false
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, expectedSize+1))
+	if err != nil {
+		must(err)
+	}
+	if n != expectedSize || fmt.Sprintf("%x", h.Sum(nil)) != expectedHash {
+		return true, true, false
+	}
+	return true, true, true
+}
+
 // A transaction processes one immutable object. The source survives a migration.
 func (d *db) runJob() {
 	j := d.one("select * from jobs where status='queued' and kind in ('replicate','migrate') order by updated limit 1 for update")
@@ -756,6 +805,28 @@ func (d *db) runJob() {
 		}
 	}
 	if !verifiedOnDest {
+		destExists, destRegular, destMatch := inspectLocalPoolBlob(dest, blob, b.s("hash"), b.n("size"))
+		if destExists {
+			if !destRegular {
+				fail(503, "integrity", "目标存储池路径已存在非普通文件，已保留原路径并拒绝覆盖")
+			}
+			if !hasReplica {
+				if !destMatch {
+					fail(503, "integrity", "目标存储池已存在校验不符的同名文件，已保留原文件并拒绝覆盖")
+				}
+				if ev.driver == "local" {
+					if ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < b.n("size") {
+						fail(507, "capacity", "目标存储池可用空间或预算不足")
+					}
+				} else if !ev.canFit(b.n("size")) {
+					fail(507, "capacity", "目标存储池可用空间或预算不足")
+				}
+				syncPool(dest)
+				verifiedOnDest = true
+			}
+		}
+	}
+	if !verifiedOnDest {
 		if !hasReplica {
 			if !ev.canFit(b.n("size")) {
 				fail(507, "capacity", "目标存储池可用空间或预算不足")
@@ -784,10 +855,26 @@ func (d *db) runJob() {
 		if hashed != b.n("size") || fmt.Sprintf("%x", h.Sum(nil)) != b.s("hash") {
 			fail(500, "corrupt", "目标副本校验失败")
 		}
-		_, statErr := bulk.Stat(dest + "/" + blob)
-		existedBefore := statErr == nil
-		must(bulk.Rename(tmp, dest+"/"+blob))
-		installedNew = !existedBefore
+		if hasReplica {
+			st, statErr := bulk.Lstat(dest + "/" + blob)
+			if statErr == nil && !st.Mode().IsRegular() {
+				fail(503, "integrity", "目标存储池路径已存在非普通文件，已保留原路径并拒绝覆盖")
+			}
+			existedBefore := statErr == nil
+			must(bulk.Rename(tmp, dest+"/"+blob))
+			installedNew = !existedBefore
+		} else {
+			if linkErr := bulk.Link(tmp, dest+"/"+blob); linkErr == nil {
+				installedNew = true
+			} else if errors.Is(linkErr, os.ErrExist) {
+				ex2, reg2, match2 := inspectLocalPoolBlob(dest, blob, b.s("hash"), b.n("size"))
+				if !ex2 || !reg2 || !match2 {
+					fail(503, "integrity", "目标存储池已存在校验不符的同名文件，已保留原文件并拒绝覆盖")
+				}
+			} else {
+				must(linkErr)
+			}
+		}
 		syncPool(dest)
 	}
 	if j.s("kind") == "migrate" {

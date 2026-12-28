@@ -1899,3 +1899,230 @@ func TestSamePairLegacyAndTrackedJobsRestartRecovery(t *testing.T) {
 		t.Fatalf("completed legacy LR1 polluted by R2: %v", lr1Frozen)
 	}
 }
+
+func TestLocalCrossPoolMigratePreCommitInterruptAndRetry(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "lmi-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "lmi-u", "user", 64<<20)
+	bulkRoot := filepath.Join(root, "postgres", "bulk")
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	mkLocal := func(name string, budget int64) string {
+		t.Helper()
+		rec := callDrive("POST", "/api/v1/admin/pools", superCookie,
+			strings.NewReader(fmt.Sprintf(`{"name":%q,"driver":"local","budget":%d,"weight":1}`, name, budget)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("create local pool %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	srcPool := mkLocal("Interrupt Src", 0)
+	dstPool := mkLocal("Interrupt Dst", 4096)
+
+	if pin := callDrive("PATCH", "/api/v1/admin/users/lmi-u", superCookie,
+		strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, srcPool)), jsonHdr); pin.Code != 200 {
+		t.Fatalf("pin lmi-u: %d %s", pin.Code, pin.Body.String())
+	}
+	upload := func(fname string, payload []byte) (string, string, string) {
+		t.Helper()
+		body, ct := multipartBody(t, "", fname, payload)
+		up := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+		if up.Code != 200 {
+			t.Fatalf("upload %s: %d %s", fname, up.Code, up.Body.String())
+		}
+		fid := decodeJSON(t, up).s("id")
+		row := d.one("select blob,hash from tree where id=$1", fid)
+		return fid, row.s("blob"), row.s("hash")
+	}
+	payload1 := bytes.Repeat([]byte("A1"), 1024)
+	payload2 := bytes.Repeat([]byte("B2"), 1024)
+	file1, blob1, hash1 := upload("m1.bin", payload1)
+	file2, blob2, hash2 := upload("m2.bin", payload2)
+	if blob2 < blob1 {
+		file1, file2 = file2, file1
+		blob1, blob2 = blob2, blob1
+		hash1, hash2 = hash2, hash1
+		payload1, payload2 = payload2, payload1
+	}
+
+	mig := callDrive("POST", "/api/v1/admin/pools/"+srcPool+"/migrate", superCookie,
+		strings.NewReader(fmt.Sprintf(`{"targetId":%q}`, dstPool)), jsonHdr)
+	if mig.Code != 200 {
+		t.Fatalf("queue migrate: %d %s", mig.Code, mig.Body.String())
+	}
+	jobID := decodeJSON(t, mig).s("id")
+
+	findJob := func() M {
+		t.Helper()
+		rec := callDrive("GET", "/api/v1/admin/jobs", superCookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("list jobs: %d %s", rec.Code, rec.Body.String())
+		}
+		for _, raw := range decodeJSON(t, rec)["items"].([]any) {
+			m := M(raw.(map[string]any))
+			if m.s("id") == jobID {
+				return m
+			}
+		}
+		t.Fatalf("job %s not found", jobID)
+		return nil
+	}
+
+	// 1. Interruption window: runJob writes verified blob1 onto local dstPool, then DB rolls back BEFORE COMMIT.
+	d.rows("begin")
+	d.runJob()
+	d.rows("rollback")
+
+	dstPath1 := filepath.Join(bulkRoot, dstPool, blob1)
+	origDstInfo1, err := os.Stat(dstPath1)
+	if err != nil {
+		t.Fatalf("expected blob1 landed on dstPool before pre-commit interrupt: %v", err)
+	}
+	if got, err := os.ReadFile(dstPath1); err != nil || !bytes.Equal(got, payload1) {
+		t.Fatalf("landed dstPath1 payload mismatch: err=%v len=%d", err, len(got))
+	}
+	// Source blob1 must remain primary & readable before migration confirmation, with zero DB accounting on dstPool.
+	if p := d.one("select pool from blobs where id=$1", blob1).s("pool"); p != srcPool {
+		t.Fatalf("pre-commit interrupt must keep blob1 on srcPool, got %s", p)
+	}
+	if !d.verifyBlob(srcPool, blob1, hash1, int64(len(payload1))) {
+		t.Fatal("source blob1 must remain intact before migration confirmation")
+	}
+	if n := d.one("select count(*) n from replicas where blob=$1", blob1).n("n"); n != 0 {
+		t.Fatalf("pre-commit interrupt must leave 0 replicas, got %d", n)
+	}
+	if n := d.one("select count(*) n from job_objects where job=$1", jobID).n("n"); n != 0 {
+		t.Fatalf("pre-commit interrupt must leave 0 job_objects, got %d", n)
+	}
+	if dstUsed := d.one(poolSQL+" where id=$1", dstPool).n("used"); dstUsed != 0 {
+		t.Fatalf("pre-commit interrupt must bill 0 on dstPool, got %d", dstUsed)
+	}
+
+	// 2. Retry same job even when physical free space on dstPool is now < blob1 size (because dstPath1 already occupies it):
+	// must verify & reuse dstPath1 in-place (same inode), keep source 7-day replica, and avoid double-counting/double-billing.
+	savedStat := statPoolFS
+	defer func() { statPoolFS = savedStat }()
+	statPoolFS = func(p string) (fsStats, error) {
+		st, err := savedStat(p)
+		if err == nil {
+			st.free = 512
+			st.rawWritable = 512
+		}
+		return st, err
+	}
+	if _, _, evals := d.snapshotPools(); evals[dstPool].canFit(int64(len(payload1))) {
+		t.Fatal("expected simulated physical free space < payload1 so retry proves in-place reuse")
+	}
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+	statPoolFS = savedStat
+
+	afterDstInfo1, err := os.Stat(dstPath1)
+	if err != nil {
+		t.Fatalf("reused dstPath1 missing after retry: %v", err)
+	}
+	if !os.SameFile(origDstInfo1, afterDstInfo1) {
+		t.Fatal("retry must reuse verified pre-existing dstPath1 in-place without overwriting")
+	}
+	if p := d.one("select pool from blobs where id=$1", blob1).s("pool"); p != dstPool {
+		t.Fatalf("blob1 must move to dstPool after retry commit, got %s", p)
+	}
+	if r := d.one("select keep_until from replicas where blob=$1 and pool=$2", blob1, srcPool); r == nil || r["keep_until"] == nil {
+		t.Fatalf("source pool must retain timed 7-day replica after migration commit, got %v", r)
+	}
+	if !d.verifyBlob(srcPool, blob1, hash1, int64(len(payload1))) {
+		t.Fatal("source replica for blob1 must remain readable after migration commit")
+	}
+	if j1 := findJob(); j1.s("status") != "queued" || j1.n("done") != 1 || j1.n("trackedObjects") != 1 || j1.n("remaining") != 1 {
+		t.Fatalf("retry of landed blob1 must count once (done=1, tracked=1), got %v", j1)
+	}
+	if dstUsed := d.one(poolSQL+" where id=$1", dstPool).n("used"); dstUsed != 2048 {
+		t.Fatalf("expected exact 2048 billed on dstPool after blob1 retry, got %d", dstUsed)
+	}
+
+	// 3. Unrelated regular file at dstPool/<blob2> (no replica row) MUST NOT be overwritten; source & unrelated file survive.
+	dstPath2 := filepath.Join(bulkRoot, dstPool, blob2)
+	unrelated := []byte("unrelated-existing-file-must-survive")
+	if err := os.WriteFile(dstPath2, unrelated, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+
+	if jFail := findJob(); jFail.s("status") != "failed" || jFail.n("done") != 1 || jFail.n("trackedObjects") != 1 || jFail.s("error") == "" {
+		t.Fatalf("mismatched untracked dst file must fail job cleanly without incrementing done: %v", jFail)
+	}
+	if got, err := os.ReadFile(dstPath2); err != nil || !bytes.Equal(got, unrelated) {
+		t.Fatalf("unrelated regular file at dstPath2 must never be overwritten: err=%v got=%q", err, string(got))
+	}
+	if p := d.one("select pool from blobs where id=$1", blob2).s("pool"); p != srcPool || !d.verifyBlob(srcPool, blob2, hash2, int64(len(payload2))) {
+		t.Fatalf("source blob2 must remain intact on srcPool when dstPath2 conflicts, pool=%s", p)
+	}
+	if dstUsed := d.one(poolSQL+" where id=$1", dstPool).n("used"); dstUsed != 2048 {
+		t.Fatalf("failed conflict step must keep dstPool used=2048, got %d", dstUsed)
+	}
+
+	// 4. Symlink at dstPool/<blob2> MUST NOT be followed or overwritten.
+	if err := os.Remove(dstPath2); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(root, "symlink-victim.txt")
+	victimData := []byte("symlink-target-must-stay-untouched")
+	if err := os.WriteFile(victim, victimData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, dstPath2); err != nil {
+		t.Fatal(err)
+	}
+	if ret := callDrive("POST", "/api/v1/admin/jobs/"+jobID+"/retry", superCookie, strings.NewReader("{}"), jsonHdr); ret.Code != 200 {
+		t.Fatalf("retry before symlink check: %d %s", ret.Code, ret.Body.String())
+	}
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+
+	if jSym := findJob(); jSym.s("status") != "failed" || jSym.n("done") != 1 {
+		t.Fatalf("symlink at dstPath2 must fail job without advancing done: %v", jSym)
+	}
+	if lst, err := os.Lstat(dstPath2); err != nil || lst.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink at dstPath2 must remain intact, err=%v mode=%v", err, lst)
+	}
+	if got, err := os.ReadFile(victim); err != nil || !bytes.Equal(got, victimData) {
+		t.Fatalf("symlink target must remain untouched: err=%v got=%q", err, string(got))
+	}
+
+	// 5. Clear obstructing symlink and retry same job -> completes cleanly with exact 4096 B billing and intact downloads.
+	if err := os.Remove(dstPath2); err != nil {
+		t.Fatal(err)
+	}
+	if ret := callDrive("POST", "/api/v1/admin/jobs/"+jobID+"/retry", superCookie, strings.NewReader("{}"), jsonHdr); ret.Code != 200 {
+		t.Fatalf("final retry: %d %s", ret.Code, ret.Body.String())
+	}
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+
+	if jDone := findJob(); jDone.s("status") != "done" || jDone.n("done") != 2 || jDone.n("trackedObjects") != 2 || jDone.n("remaining") != 0 {
+		t.Fatalf("expected completed migration without double-counting: %v", jDone)
+	}
+	if dstUsed := d.one(poolSQL+" where id=$1", dstPool).n("used"); dstUsed != 4096 {
+		t.Fatalf("expected exact 4096 billed on dstPool, got %d", dstUsed)
+	}
+	if sp := decodeJSON(t, callDrive("GET", "/api/v1/space", userCookie, nil, nil)); sp.n("used") != 4096 {
+		t.Fatalf("expected exact 4096 user quota used, got %v", sp)
+	}
+	if dl1 := callDrive("GET", "/api/v1/files/"+file1+"/download", userCookie, nil, nil); dl1.Code != 200 || !bytes.Equal(dl1.Body.Bytes(), payload1) {
+		t.Fatalf("file1 download mismatch after retry: code=%d", dl1.Code)
+	}
+	if dl2 := callDrive("GET", "/api/v1/files/"+file2+"/download", userCookie, nil, nil); dl2.Code != 200 || !bytes.Equal(dl2.Body.Bytes(), payload2) {
+		t.Fatalf("file2 download mismatch after retry: code=%d", dl2.Code)
+	}
+	if !d.verifyBlob(dstPool, blob1, hash1, int64(len(payload1))) || !d.verifyBlob(dstPool, blob2, hash2, int64(len(payload2))) {
+		t.Fatal("migrated blobs failed verifyBlob on dstPool")
+	}
+}
