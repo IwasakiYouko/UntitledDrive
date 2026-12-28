@@ -125,6 +125,8 @@ const errors:Data={
  scheduled_exists:'当前已有待生效的计划版本，请先取消后再发布或重新安排|A scheduled version is already pending; cancel it before publishing or rescheduling.|発効予定の版がすでにあります。取り消してから公開または再設定してください。',
  invalid_effective_at:'定时生效时间必须晚于当前时间（立即发布请留空生效时间）|Scheduled effective time must be in the future (leave blank to publish immediately).|予約発効日時は現在時刻より後を指定してください（即時公開は空欄のままにしてください）。',
  terms_updated:'服务条款已更新，请先查看新版《服务条款》后再重新提交注册|The Terms of Service have been updated. Please review the new Terms before submitting again.|利用規約が更新されました。新しい利用規約をご確認のうえ、再度登録を送信してください。',
+ repo_mismatch:'官方仓库身份核对不通过，已停用关于同步与更新检查；请先点击「重新核对」确认仓库身份。|The official repository failed its identity check, so About sync and update checks are disabled until re-verification succeeds.|公式リポジトリの確認に失敗したため、概要同期と更新確認を停止しています。先に「再確認」を実行してください。',
+ rate_limited:'GitHub 限制了请求次数，请稍后再试。|GitHub rate-limited requests. Try again after the cooldown window.|GitHub のリクエスト制限に達しました。時間をおいて再試行してください。',
  storage:'存储暂不可用|Storage unavailable|ストレージを利用できません',
  server:'服务器错误|Server error|サーバーエラー'
 }

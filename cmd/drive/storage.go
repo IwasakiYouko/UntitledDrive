@@ -764,6 +764,7 @@ func worker() {
 			d.flushNotifications()
 
 			d.collectGarbage()
+			d.runScheduledRepoChecks()
 		}()
 	}
 }

@@ -17,9 +17,23 @@ function applyPlainVars(text:string,vars?:Record<string,string>):string{
 }
 
 // Construct a safe Markdown subset strictly from text nodes. No raw HTML, scripts, images, or unsafe links (LEG-07).
-function inline(line:string,el:HTMLElement,stats:{ignored:number},vars?:Record<string,string>){
+function resolveSafeRelativeRepoHref(href:string,repoBase?:string):string{
+ if(!repoBase)return ''
+ const trimmed=href.trim()
+ if(!trimmed||trimmed.startsWith('/')||trimmed.startsWith('//')||trimmed.startsWith('#'))return ''
+ if(/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed))return ''
+ const clean=trimmed.replace(/^\.\//,'')
+ const parts=clean.split(/[?#]/)[0].split('/')
+ if(parts.some(seg=>seg==='..'))return ''
+ try{
+  const u=new URL(clean,repoBase)
+  if(u.protocol==='https:'&&u.hostname==='github.com'&&u.pathname.startsWith('/IwasakiYouko/UntitledDrive/'))return u.href
+ }catch{}
+ return ''
+}
+function inline(line:string,el:HTMLElement,stats:{ignored:number},vars?:Record<string,string>,opts?:{relativeRepoBase?:string}){
  if(/<\/?[a-z][^>]*>/i.test(line))stats.ignored++
- for(const part of line.split(/(!\[[^\]]*\]\([^)]+\)|\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|`[^`]+`)/g)){
+ for(const part of line.split(/(!\[[^\]]*\]\([^)]+\)|\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|\*[^*\s][^*]*\*|`[^`]+`)/g)){
   if(!part)continue
   const imgMatch=/^!\[([^\]]*)\]\(([^)]+)\)$/.exec(part)
   if(imgMatch){
@@ -39,22 +53,42 @@ function inline(line:string,el:HTMLElement,stats:{ignored:number},vars?:Record<s
    }else if(safeInternalPages.has(href)){
     const a=h('a','',label);a.href='#/'+href.slice(1);el.append(a)
    }else{
-    stats.ignored++
-    el.append(label)
+    const relHref=resolveSafeRelativeRepoHref(href,opts?.relativeRepoBase)
+    if(relHref){
+     const a=h('a','',label+' ↗')
+     a.href=relHref;a.rel='noopener noreferrer nofollow';a.target='_blank'
+     el.append(a)
+    }else{
+     stats.ignored++
+     el.append(label)
+    }
    }
    continue
   }
   if(part.startsWith('**')&&part.endsWith('**')&&part.length>4)el.append(h('strong','',applyPlainVars(part.slice(2,-2),vars)))
+  else if(part.startsWith('*')&&part.endsWith('*')&&part.length>2&&!part.startsWith('**'))el.append(h('em','',applyPlainVars(part.slice(1,-1),vars)))
   else if(part.startsWith('`')&&part.endsWith('`')&&part.length>2)el.append(h('code','',applyPlainVars(part.slice(1,-1),vars)))
   else el.append(applyPlainVars(part,vars))
  }
 }
-export function markdownWithStats(source:string,contentLang?:PageLang,vars?:Record<string,string>):{el:HTMLElement;ignoredCount:number}{
+function splitTableRow(line:string):string[]{
+ const s=line.trim().replace(/^\|/,'').replace(/\|$/,'')
+ return s.split('|').map(c=>c.trim())
+}
+function isTableSepLine(line:string):boolean{
+ const tLine=line.trim()
+ if(!tLine.includes('|')||!tLine.includes('-'))return false
+ const cells=splitTableRow(tLine)
+ return cells.length>0&&cells.every(c=>/^:?-{3,}:?$/.test(c))
+}
+export function markdownWithStats(source:string,contentLang?:PageLang,vars?:Record<string,string>,opts?:{relativeRepoBase?:string}):{el:HTMLElement;ignoredCount:number}{
  const article=h('article','wrap stack')
  if(contentLang)article.lang=contentLang==='zh'?'zh-CN':contentLang
  const stats={ignored:0}
+ const lines=source.split(/\r?\n/)
  let code:HTMLElement|undefined,ul:HTMLElement|undefined,ol:HTMLElement|undefined
- for(const line of source.split(/\r?\n/)){
+ for(let i=0;i<lines.length;i++){
+  const line=lines[i]
   if(line.startsWith('```')){
    ul=undefined;ol=undefined
    if(code)code=undefined
@@ -62,26 +96,49 @@ export function markdownWithStats(source:string,contentLang?:PageLang,vars?:Reco
    continue
   }
   if(code){code.append(applyPlainVars(line,vars)+'\n');continue}
+  if(line.trim().startsWith('|')&&i+1<lines.length&&isTableSepLine(lines[i+1])){
+   ul=undefined;ol=undefined
+   const headers=splitTableRow(line)
+   const tbl=h('table','mdTable')
+   const thead=h('thead'),trHead=h('tr')
+   for(const cell of headers){const th=h('th');inline(cell,th,stats,vars,opts);trHead.append(th)}
+   thead.append(trHead)
+   const tbody=h('tbody')
+   i+=2
+   while(i<lines.length&&lines[i].trim().startsWith('|')&&lines[i].includes('|')){
+    const cells=splitTableRow(lines[i])
+    const tr=h('tr')
+    for(let c=0;c<headers.length;c++){const td=h('td');inline(cells[c]||'',td,stats,vars,opts);tr.append(td)}
+    tbody.append(tr)
+    i++
+   }
+   i--
+   tbl.append(thead,tbody)
+   const wrap=h('div','tableScroll',tbl)
+   wrap.tabIndex=0
+   article.append(wrap)
+   continue
+  }
   if(/^[-*] /.test(line)){
    ol=undefined
    if(!ul){ul=h('ul');article.append(ul)}
-   const li=h('li');inline(line.slice(2),li,stats,vars);ul.append(li);continue
+   const li=h('li');inline(line.slice(2),li,stats,vars,opts);ul.append(li);continue
   }
   if(/^\d+\. /.test(line)){
    ul=undefined
    if(!ol){ol=h('ol');article.append(ol)}
-   const li=h('li');inline(line.replace(/^\d+\. /,''),li,stats,vars);ol.append(li);continue
+   const li=h('li');inline(line.replace(/^\d+\. /,''),li,stats,vars,opts);ol.append(li);continue
   }
   ul=undefined;ol=undefined
   if(!line.trim())continue
   if(/^---+$/.test(line.trim())){article.append(h('hr'));continue}
   if(/^> ?/.test(line)){
-   const bq=h('blockquote');inline(line.replace(/^> ?/,''),bq,stats,vars);article.append(bq);continue
+   const bq=h('blockquote');inline(line.replace(/^> ?/,''),bq,stats,vars,opts);article.append(bq);continue
   }
   const heading=/^(#{1,4}) /.exec(line)
   const level=heading?Math.min(4,heading[1].length+1):0
   const el=level?h(level===2?'h2':level===3?'h3':'h4'):h('p')
-  inline(line.slice(heading?.[0].length||0),el,stats,vars);article.append(el)
+  inline(line.slice(heading?.[0].length||0),el,stats,vars,opts);article.append(el)
  }
  return {el:article,ignoredCount:stats.ignored}
 }
@@ -219,15 +276,16 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
   container.append(h('p','envNotice wrap',L('运营者信息不完整：站点运营者尚未填写运营主体与联系邮箱（如需联系运营者，请待其完善「运营者」页面）。|Operator details incomplete: the site operator has not provided an operator name or contact email yet.|運営者情報が未設定です：サイト運営者名・連絡先メールはまだ記入されていません。')))
  }
 
- const appendMarkdownBlock=(sectionTitle:string,rawBody:string,bodyLang:PageLang|'',isFallback:boolean,isLegacy:boolean,vars?:Record<string,string>)=>{
+ const appendMarkdownBlock=(sectionTitle:string,rawBody:string,bodyLang:PageLang|'',isFallback:boolean,isLegacy:boolean,vars?:Record<string,string>,mdOpts?:{relativeRepoBase?:string;attribution?:string})=>{
   const kids:Child[]=[]
   if(sectionTitle)kids.push(h('h2','',sectionTitle))
+  if(mdOpts?.attribution)kids.push(h('p','muted wrap',mdOpts.attribution))
   if(isFallback&&bodyLang){
    kids.push(h('p','envNotice wrap',L(`当前所选语言暂无对应正文，以下按回退顺序显示 ${pageLangNames[bodyLang]} 原文（未自动翻译）。|Not yet available in the selected language; showing the original ${pageLangNames[bodyLang]} text without machine translation.|選択した言語の本文が未設定のため、${pageLangNames[bodyLang]} の原文を表示しています（自動翻訳なし）。`)))
   }else if(isLegacy){
    kids.push(h('p','envNotice wrap',L('以下为单语言历史已发布正文，原文已保留。|Showing preserved legacy single-language published text.|従来の単一言語で公開された原文をそのまま表示しています。')))
   }
-  const rendered=markdownWithStats(rawBody,bodyLang||undefined,vars)
+  const rendered=markdownWithStats(rawBody,bodyLang||undefined,vars,mdOpts?.relativeRepoBase?{relativeRepoBase:mdOpts.relativeRepoBase}:undefined)
   ignoredCount+=rendered.ignoredCount
   kids.push(rendered.el)
   container.append(h('section','stack legalBox',...kids))
@@ -246,10 +304,23 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
   const aboutVars={site:sName,contact:contactText}
   const bodiesMap=(data.bodies&&typeof data.bodies==='object'?data.bodies:{}) as Data
   const exactLangBody=typeof bodiesMap[readLang]==='string'&&bodiesMap[readLang].trim()?bodiesMap[readLang]:''
+  const aboutSources=(fixed.aboutSources&&typeof fixed.aboutSources==='object'?fixed.aboutSources:{}) as Data
+  const langSrc=(aboutSources[readLang]&&typeof aboutSources[readLang]==='object'?aboutSources[readLang]:null) as Data|null
+  const isRepoSource=langSrc?.source==='repo'
+  const repoCommit=String(langSrc?.commit||'')
+  const repoUpdated=langSrc?.updatedAt?formatLocalTime(langSrc.updatedAt,readLang):''
+  const repoAttr=isRepoSource
+   ?(readLang==='en'
+    ?`Maintained by the official UntitledDrive project${repoUpdated?', updated '+repoUpdated:''}${repoCommit?' (commit '+repoCommit.slice(0,8)+')':''}.`
+    :readLang==='ja'
+    ?`内容は UntitledDrive 公式プロジェクトによって管理されています${repoUpdated?'（更新：'+repoUpdated+'）':''}${repoCommit?' · '+repoCommit.slice(0,8):''}。`
+    :`内容由 UntitledDrive 官方项目维护${repoUpdated?'，更新于 '+repoUpdated:''}${repoCommit?'（提交 '+repoCommit.slice(0,8)+'）':''}。`)
+   :''
+  const repoRelBase=isRepoSource?`${pUrl}/blob/${repoCommit||'main'}/`:undefined
   // Per UPD-03 (B1.14): use published About body for readLang when present (or preserved legacy text);
   // never substitute another language when built-in copy for readLang is available.
   if(published&&exactLangBody){
-   appendMarkdownBlock(L('关于本站|About this site|このサイトについて'),exactLangBody,readLang,false,false,aboutVars)
+   appendMarkdownBlock(L('关于本站|About this site|このサイトについて'),exactLangBody,readLang,false,false,aboutVars,{relativeRepoBase:repoRelBase,attribution:repoAttr})
   }else if(published&&resolved.isLegacy&&resolved.body){
    appendMarkdownBlock(L('关于本站|About this site|このサイトについて'),resolved.body,'',false,true,aboutVars)
   }else{
@@ -295,19 +366,44 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
    :readLang==='ja'
    ?`${licFull}（${lic}）`
    :`${licFull} (${lic})`
+
+  // LEG-06: Version/build is shown ONLY to authenticated users (backend omits it for visitors);
+  // cached update status is shown ONLY to superadmins (never triggers outbound network when viewing /about).
+  const hasVersion=typeof fixed.version==='string'&&fixed.version.trim()!==''
+  const versionText=hasVersion
+   ?`${String(fixed.version)}${fixed.build?` (${String(fixed.build)})`:''}${fixed.buildDate?` · ${formatLocalTime(fixed.buildDate,readLang)}`:''}`
+   :''
+  const updSummary=(fixed.updateSummary&&typeof fixed.updateSummary==='object'?fixed.updateSummary:null) as Data|null
+  const formatUpdateSummary=(u:Data):string=>{
+   if(u.identityStatus==='mismatch')return L('官方仓库身份核对不通过，已停用同步与更新检查|Official repository identity check failed; sync and update checks paused|公式リポジトリの確認に失敗したため同期・更新確認を停止中')
+   const st=String(u.status||'never')
+   const checked=u.checkedAt?formatLocalTime(u.checkedAt,readLang):''
+   const tag=String(u.latestTag||'')
+   if(st==='available'&&tag)return L(`检测到新版本 ${tag}（仅查看发行说明，不自动安装）|New version ${tag} available (release notes only; no automatic install)|新バージョン ${tag} があります（リリースノート閲覧のみ・自動インストールなし）`)+(checked?` · ${checked}`:'')
+   if(st==='latest')return L('当前已是已检查到的最新正式版本|Up to date with latest stable release|最新の正式版です')+(checked?` · ${checked}`:'')
+   if(st==='no_release')return L('官方项目尚未发布正式版本|No stable release published yet|公式プロジェクトに正式版はまだありません')+(checked?` · ${checked}`:'')
+   if(st==='rate_limited')return L('上次检查触发 GitHub 限流|Last check was rate-limited by GitHub|前回の確認は GitHub により制限されました')+(checked?` · ${checked}`:'')
+   if(st==='offline'||st==='error')return L('上次检查未能连接 GitHub，站点不受影响|Last check could not reach GitHub; site unaffected|前回の確認で GitHub に接続できませんでした（サイト影響なし）')+(checked?` · ${checked}`:'')
+   return L('尚未检查更新（默认不自动联网）|Updates not checked yet (offline by default)|更新はまだ確認していません（既定で自動接続しません）')
+  }
+
+  const infoItems:Child[]=[
+   h('li','',L('站点名称：|Site name: |サイト名：'),h('strong','',sName)),
+   h('li','',L('所用软件：|Software: |使用ソフトウェア：'),h('strong','',pName)),
+   hasVersion?h('li','',L('当前版本：|Running version: |現在のバージョン：'),h('strong','',versionText)):null,
+   updSummary?h('li','',L('更新提示状态（仅超级管理员可见，基于本地缓存，浏览本页不联网）：|Update notice status (superadmin only, cached locally; viewing never connects): |更新状態（最高管理者のみ・ローカルキャッシュ表示）：'),h('span','wrap',formatUpdateSummary(updSummary)),' ',link(L('前往站点与代理查看|Manage in Site & Proxy|サイトとプロキシで確認'),'admin/site','outline')):null,
+   h('li','',L('官方项目（GitHub，仅在点击时打开，本页不主动联网）：|Official project (GitHub; opened only on click, never fetched automatically): |公式プロジェクト（GitHub・クリック時のみ開き自動接続しません）：'),repoLink),
+   h('li','',L('软件许可证：|Software license: |ソフトウェアライセンス：'),h('strong','',licDisplay)),
+   h('li','',L('内置字体许可（本地离线可读）：|Bundled font notice (offline local files): |同梱フォントのライセンス（オフライン閲覧可）：'),fontNoticeLink,' · ',fontOflLink),
+   h('li','',L('前端随包运行时许可（本地离线原文）：|Bundled frontend runtime licenses (offline original text): |同梱フロントエンドランタイムのライセンス（オフライン原文）：'),runtimeDetails),
+   h('li','',L('运营主体状态：|Site operator status: |サイト運営者情報：'),data.operatorConfigured?link(L(pages.operator),'operator','outline'):h('span','muted',L('站点运营者尚未填写|Not yet provided by the site operator|サイト運営者による記載がありません')))
+  ]
+
   container.append(h('hr'),h('section','stack legalBox',
    h('h2','',L('软件信息|Software information|ソフトウェア情報')),
-   h('p','muted wrap',L('由 UntitledDrive 提供支持（本固定信息区由运行程序提供，不会被自定义正文覆盖）。|Powered by UntitledDrive (this fixed section is provided by the running software and cannot be overwritten by custom text).|UntitledDrive を使用しています（この固定セクションはプログラムにより提供され、カスタム本文で上書きされません）。')),
-   h('ul','stack',
-    h('li','',L('站点名称：|Site name: |サイト名：'),h('strong','',sName)),
-    h('li','',L('所用软件：|Software: |使用ソフトウェア：'),h('strong','',pName)),
-    h('li','',L('官方项目（GitHub，仅在点击时打开，本页不主动联网）：|Official project (GitHub; opened only on click, never fetched automatically): |公式プロジェクト（GitHub・クリック時のみ開き自動接続しません）：'),repoLink),
-    h('li','',L('软件许可证：|Software license: |ソフトウェアライセンス：'),h('strong','',licDisplay)),
-    h('li','',L('内置字体许可（本地离线可读）：|Bundled font notice (offline local files): |同梱フォントのライセンス（オフライン閲覧可）：'),fontNoticeLink,' · ',fontOflLink),
-    h('li','',L('前端随包运行时许可（本地离线原文）：|Bundled frontend runtime licenses (offline original text): |同梱フロントエンドランタイムのライセンス（オフライン原文）：'),runtimeDetails),
-    h('li','',L('运营主体状态：|Site operator status: |サイト運営者情報：'),data.operatorConfigured?link(L(pages.operator),'operator','outline'):h('span','muted',L('站点运营者尚未填写|Not yet provided by the site operator|サイト運営者による記載がありません')))
-   ),
-   h('p','muted wrap',L('当前版本默认不主动连接 GitHub 执行内容刷新或在线更新，亦不展示未经正式发布核验的版本号；前端已离线附带随包运行时组件与内置字体声明，后端及容器镜像的完整依赖清单待正式发布阶段补齐，软件升级由站点运维按部署文档在服务器手动完成。|This build does not automatically connect to GitHub for content refresh or online updates, and does not fabricate release version metadata. Bundled frontend runtime notices and font notices are provided offline above; backend and container-image dependency notices remain pending formal release packaging. Upgrades are performed manually on the server per the deployment guide.|本ビルドは GitHub へ自動接続せず、未確定のリリース番号を表示しません。同梱フロントエンドランタイムとフォントのライセンス表示は上記にてオフライン提供しており、バックエンドおよびコンテナイメージの完全な依存一覧は正式リリース時に整備されます。アップグレードは運用者がサーバー上で手動実行します。')),
+   h('p','muted wrap',L('由 UntitledDrive 提供支持（本固定信息区由运行程序提供，不会被自定义或仓库正文覆盖）。|Powered by UntitledDrive (this fixed section is provided by the running software and cannot be overwritten by custom or repository text).|UntitledDrive を使用しています（この固定セクションはプログラムにより提供され、カスタム本文やリポジトリ内容で上書きされません）。')),
+   h('ul','stack',...infoItems),
+   h('p','muted wrap',L('关于页与软件更新均默认不主动联网，且绝不向 GitHub 发送用户数据；任何升级均由站点运维在服务器手动完成，本系统不自动执行更新或部署。|About sync and update checks are offline by default and never transmit user data to GitHub; upgrades are always performed manually on the server.|概要同期および更新確認は既定でオフラインであり、ユーザーデータを GitHub へ送信しません。アップグレードは常に運用者がサーバー上で手動実行します。')),
    row(link(L(pages.privacy),'privacy','outline'),link(L(pages.terms),'terms','outline'),link(L(pages.operator),'operator','outline'))
   ))
   return {el:container,ignoredCount}

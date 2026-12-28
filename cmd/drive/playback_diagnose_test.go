@@ -10,6 +10,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base32"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/csv"
 	"errors"
@@ -6702,5 +6703,308 @@ func TestSubtitlesDiscoveryConversionAndScopeIsolation(t *testing.T) {
 	}
 	if d.one("select downloads from links where id=$1", folderLinkID).n("downloads") != 0 {
 		t.Fatal("public subtitle listing/fetch must not consume maxDownloads")
+	}
+}
+
+func TestOfficialRepoAboutSyncAndVersionNotice(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieSuper := seedUserSession(d, "repo-super", "superadmin", 64<<20)
+	cookieAdmin := seedUserSession(d, "repo-admin", "admin", 64<<20)
+	cookieUser := seedUserSession(d, "repo-user", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	// 1. Verify storage_revision=16 migration is registered and idempotent, and default state is offline.
+	if d.one("select v from storage_revision where v=16") == nil {
+		t.Fatal("expected storage_revision=16 for repo_sync_001.sql")
+	}
+	d.repoSyncSchema()
+
+	// Outbound allowlist & SSRF guard checks (UPD-02).
+	for _, badURL := range []string{
+		"http://api.github.com/repos/IwasakiYouko/UntitledDrive",
+		"https://evil.example/repos/IwasakiYouko/UntitledDrive",
+		"https://127.0.0.1/repos/IwasakiYouko/UntitledDrive",
+		"https://user:pass@api.github.com/repos/IwasakiYouko/UntitledDrive",
+		"https://api.github.com:8443/repos/IwasakiYouko/UntitledDrive",
+	} {
+		if _, err := validateGitHubAPIURL(badURL); err == nil {
+			t.Fatalf("expected outbound URL %q to be rejected", badURL)
+		}
+	}
+	for _, badIP := range []string{"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "::1", "fc00::1"} {
+		if isPublicGlobalIP(net.ParseIP(badIP)) {
+			t.Fatalf("expected non-public IP %s to be blocked", badIP)
+		}
+	}
+
+	// Deterministic clock & synthetic GitHub API stub (zero real outbound traffic).
+	origFetch, origClock := repoHTTPFetch, repoClock
+	origVer, origBuild := appVersion, appBuild
+	defer func() {
+		repoHTTPFetch = origFetch
+		repoClock = origClock
+		appVersion = origVer
+		appBuild = origBuild
+	}()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	repoClock = func() time.Time { return now }
+	appVersion = "v1.0.0"
+	appBuild = "build-100"
+
+	var fetchedPaths []string
+	var repoResp repoHTTPResponse
+	var branchResp repoHTTPResponse
+	var aboutResp repoHTTPResponse
+	var relResp repoHTTPResponse
+
+	makeRepoOK := func() repoHTTPResponse {
+		return repoHTTPResponse{
+			StatusCode: 200,
+			ETag:       `"etag-repo-1"`,
+			Body: []byte(jsonStr(M{
+				"id":             officialRepoID,
+				"full_name":      officialRepoFullName,
+				"private":        false,
+				"visibility":     "public",
+				"default_branch": "main",
+				"owner":          M{"id": officialOwnerID, "login": "IwasakiYouko"},
+			})),
+		}
+	}
+	makeAboutResp := func(md string, etag string) repoHTTPResponse {
+		return repoHTTPResponse{
+			StatusCode: 200,
+			ETag:       etag,
+			Body: []byte(jsonStr(M{
+				"type":     "file",
+				"name":     "ABOUT.md",
+				"path":     "ABOUT.md",
+				"size":     len(md),
+				"encoding": "base64",
+				"content":  base64.StdEncoding.EncodeToString([]byte(md)),
+			})),
+		}
+	}
+	repoResp = makeRepoOK()
+	branchResp = repoHTTPResponse{StatusCode: 200, Body: []byte(`{"commit":{"sha":"1111111111111111111111111111111111111111"}}`)}
+	aboutResp = makeAboutResp("# 关于 {site}\n\n纯中文仓库说明，请联系{contact}。\n\n```md\n<!-- lang:ko -->\n```\n", `"etag-about-1"`)
+	relResp = repoHTTPResponse{
+		StatusCode: 200,
+		ETag:       `"etag-rel-1"`,
+		Body: []byte(jsonStr([]M{
+			{"tag_name": "v2.0.0", "name": "Draft", "draft": true, "prerelease": false, "published_at": "2026-12-27T00:00:00Z", "body": "draft"},
+			{"tag_name": "v1.9.0", "name": "Pre", "draft": false, "prerelease": true, "published_at": "2026-12-27T00:00:00Z", "body": "pre"},
+			{"tag_name": "release-999", "name": "BadTag", "draft": false, "prerelease": false, "published_at": "2026-12-27T00:00:00Z", "body": "bad"},
+			{"tag_name": "v1.1.9", "name": "Old Patch Published Later", "draft": false, "prerelease": false, "published_at": "2026-12-28T00:00:00Z", "body": "old"},
+			{"tag_name": "v1.2.0", "name": "Stable 1.2.0", "draft": false, "prerelease": false, "published_at": "2026-12-26T00:00:00Z", "body": "## Highlights\n- Safe release notes\n<script>alert(1)</script>"},
+		})),
+	}
+
+	repoHTTPFetch = func(_ context.Context, apiPath, etag string, _ int64) (repoHTTPResponse, error) {
+		fetchedPaths = append(fetchedPaths, apiPath)
+		switch {
+		case apiPath == "/repos/"+officialRepoFullName:
+			if etag != "" && etag == repoResp.ETag {
+				return repoHTTPResponse{StatusCode: 304, NotModified: true, ETag: etag}, nil
+			}
+			return repoResp, nil
+		case strings.HasPrefix(apiPath, "/repos/"+officialRepoFullName+"/branches/"):
+			return branchResp, nil
+		case strings.HasPrefix(apiPath, "/repos/"+officialRepoFullName+"/contents/ABOUT.md"):
+			if etag != "" && etag == aboutResp.ETag {
+				return repoHTTPResponse{StatusCode: 304, NotModified: true, ETag: etag}, nil
+			}
+			return aboutResp, nil
+		case strings.HasPrefix(apiPath, "/repos/"+officialRepoFullName+"/releases"):
+			if etag != "" && etag == relResp.ETag {
+				return repoHTTPResponse{StatusCode: 304, NotModified: true, ETag: etag}, nil
+			}
+			return relResp, nil
+		default:
+			t.Fatalf("unexpected outbound GitHub API path: %s", apiPath)
+			return repoHTTPResponse{}, nil
+		}
+	}
+
+	// 2. Default state is offline (privacy.services.githubConnection == false), viewing /about & /admin/repo makes zero outbound calls.
+	privDef := decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy", "", nil, nil))
+	if M(privDef["services"].(map[string]any)).b("githubConnection") {
+		t.Fatal("default privacy githubConnection should be false while schedules are off")
+	}
+	adminRead := callDrive("GET", "/api/v1/admin/repo", cookieAdmin, nil, nil)
+	if adminRead.Code != 200 || !decodeJSON(t, adminRead).b("readOnly") {
+		t.Fatalf("regular admin GET /admin/repo expected 200 readOnly=true, got %d %s", adminRead.Code, adminRead.Body.String())
+	}
+	if len(fetchedPaths) != 0 {
+		t.Fatalf("read-only page/admin views must not contact GitHub, saw %v", fetchedPaths)
+	}
+
+	// 3. Regular admin mutations -> 403; source-override parameters -> 400 with zero outbound traffic (UPD-01.1 / UPD-01.3).
+	for _, ep := range []string{"/api/v1/admin/repo/verify", "/api/v1/admin/repo/about/refresh", "/api/v1/admin/repo/updates/check"} {
+		if r := callDrive("POST", ep, cookieAdmin, strings.NewReader(`{}`), jsonHdr); r.Code != 403 {
+			t.Fatalf("regular admin POST %s expected 403, got %d", ep, r.Code)
+		}
+	}
+	if r := callDrive("POST", "/api/v1/admin/repo/about/refresh?repoUrl=https://evil.example/x", cookieSuper, strings.NewReader(`{}`), jsonHdr); r.Code != 400 {
+		t.Fatalf("query repoUrl override expected 400, got %d", r.Code)
+	}
+	if r := callDrive("POST", "/api/v1/admin/repo/updates/check", cookieSuper, strings.NewReader(`{"branch":"evil","ignoreSignature":true}`), jsonHdr); r.Code != 400 {
+		t.Fatalf("body override expected 400, got %d", r.Code)
+	}
+	if len(fetchedPaths) != 0 {
+		t.Fatalf("rejected requests must not hit GitHub, saw %v", fetchedPaths)
+	}
+
+	// 4. Parse validation: duplicate marker & unsupported lang:ko block file with line numbers; unknown {var} blocks only that language.
+	dupParse := parseAboutMarkdown([]byte("# 中文\n\n<!-- lang:en -->\n\nEn\n\n<!-- lang:en -->\n\nDup\n"))
+	if dupParse.FileError == "" || dupParse.FileErrorLine != 7 {
+		t.Fatalf("expected duplicate lang:en error at line 7, got %+v", dupParse)
+	}
+	koParse := parseAboutMarkdown([]byte("# 中文\n\n<!-- lang:ko -->\n\nKorean\n"))
+	if koParse.FileError == "" || koParse.FileErrorLine != 3 {
+		t.Fatalf("expected unsupported lang:ko error at line 3, got %+v", koParse)
+	}
+	varParse := parseAboutMarkdown([]byte("# 中文\n\n正常 {site}\n\n<!-- lang:ja -->\n\nこんにちは {site}\n\n<!-- lang:en -->\n\nBad {secret_token}\n"))
+	if varParse.FileError != "" || varParse.Languages["zh"].Status != "ready" || varParse.Languages["ja"].Status != "ready" || varParse.Languages["en"].Status != "error" || varParse.Languages["en"].ErrorLine != 11 {
+		t.Fatalf("expected en-only error at line 11 while zh/ja stay ready, got %+v", varParse)
+	}
+
+	// 5. Refresh pure-zh ABOUT.md (with fenced <!-- lang:ko --> ignored), verify live /about unchanged until published, then publish zh only.
+	ref1 := callDrive("POST", "/api/v1/admin/repo/about/refresh", cookieSuper, strings.NewReader(`{}`), jsonHdr)
+	if ref1.Code != 200 {
+		t.Fatalf("about refresh expected 200, got %d %s", ref1.Code, ref1.Body.String())
+	}
+	if decodeJSON(t, callDrive("GET", "/api/v1/pages/about?lang=zh", "", nil, nil)).b("published") {
+		t.Fatal("pending ABOUT.md refresh must not publish automatically")
+	}
+	// Dedupe within 60s: second click makes no extra outbound fetch.
+	beforeDedupe := len(fetchedPaths)
+	ref1Dup := decodeJSON(t, callDrive("POST", "/api/v1/admin/repo/about/refresh", cookieSuper, strings.NewReader(`{}`), jsonHdr))
+	if !M(ref1Dup["actionResult"].(map[string]any)).b("deduped") || len(fetchedPaths) != beforeDedupe {
+		t.Fatalf("expected 60s dedupe on repeat refresh, actionResult=%v", ref1Dup["actionResult"])
+	}
+	// Publish zh (en/ja missing in file -> rejected if requested).
+	if badPub := callDrive("POST", "/api/v1/admin/repo/about/publish", cookieSuper, strings.NewReader(`{"languages":["en"]}`), jsonHdr); badPub.Code != 400 {
+		t.Fatalf("publishing missing en language expected 400, got %d", badPub.Code)
+	}
+	pub1 := callDrive("POST", "/api/v1/admin/repo/about/publish", cookieSuper, strings.NewReader(`{"languages":["zh"],"commit":"1111111111111111111111111111111111111111"}`), jsonHdr)
+	if pub1.Code != 200 {
+		t.Fatalf("publish zh expected 200, got %d %s", pub1.Code, pub1.Body.String())
+	}
+
+	// 6. Role-scoped /pages/about visibility (LEG-06): visitor sees NO version/build/updateSummary; user sees version; superadmin sees cached updateSummary.
+	visAbout := decodeJSON(t, callDrive("GET", "/api/v1/pages/about?lang=zh", "", nil, nil))
+	visFixed := M(visAbout["fixed"].(map[string]any))
+	if visFixed.has("version") || visFixed.has("build") || visFixed.has("updateSummary") {
+		t.Fatalf("visitor /pages/about must not expose version/build/updateSummary: %v", visFixed)
+	}
+	if !strings.Contains(visAbout.s("body"), "纯中文仓库说明") {
+		t.Fatalf("expected published zh ABOUT.md body, got %q", visAbout.s("body"))
+	}
+	visEn := decodeJSON(t, callDrive("GET", "/api/v1/pages/about?lang=en", "", nil, nil))
+	if visEn.s("body") != "" {
+		t.Fatalf("unpublished en About must not substitute zh text, got %q", visEn.s("body"))
+	}
+	usrFixed := M(decodeJSON(t, callDrive("GET", "/api/v1/pages/about", cookieUser, nil, nil))["fixed"].(map[string]any))
+	if usrFixed.s("version") != "v1.0.0" || usrFixed.has("updateSummary") {
+		t.Fatalf("authenticated user should see version only without updateSummary: %v", usrFixed)
+	}
+
+	// 7. Update check picks highest stable SemVer v1.2.0 (ignoring drafts/prereleases/v1.1.9), blocks download pending X-27, notifies superadmin once.
+	updRec := callDrive("POST", "/api/v1/admin/repo/updates/check", cookieSuper, strings.NewReader(`{}`), jsonHdr)
+	if updRec.Code != 200 {
+		t.Fatalf("updates check expected 200, got %d %s", updRec.Code, updRec.Body.String())
+	}
+	updView := M(decodeJSON(t, updRec)["updates"].(map[string]any))
+	latestRel := M(updView["latest"].(map[string]any))
+	if updView.s("status") != "available" || latestRel.s("tag") != "v1.2.0" || latestRel.b("canDownload") || latestRel.s("downloadBlockedCode") != "signing_key_pending_x27" {
+		t.Fatalf("unexpected update check result: status=%s latest=%v", updView.s("status"), latestRel)
+	}
+	supFixed := M(decodeJSON(t, callDrive("GET", "/api/v1/pages/about", cookieSuper, nil, nil))["fixed"].(map[string]any))
+	supUpd := M(supFixed["updateSummary"].(map[string]any))
+	if supUpd.s("status") != "available" || supUpd.s("latestTag") != "v1.2.0" {
+		t.Fatalf("superadmin /pages/about should see cached updateSummary: %v", supUpd)
+	}
+
+	// 8. Enabling schedule updates privacy.services.githubConnection to true.
+	if r := callDrive("PATCH", "/api/v1/admin/repo/schedules", cookieSuper, strings.NewReader(`{"aboutCheckSchedule":"daily","updateCheckSchedule":"weekly"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("enable schedules expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	privOn := decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy", "", nil, nil))
+	if !M(privOn["services"].(map[string]any)).b("githubConnection") {
+		t.Fatal("privacy githubConnection should be true when scheduled check is enabled")
+	}
+
+	// 9. Identity mismatch (changed repo ID) locks down BOTH refresh & update check, disables schedules, preserves live /about, allows offline restore-builtin, and recovers only after re-verify.
+	now = now.Add(2 * time.Minute)
+	repoResp = repoHTTPResponse{
+		StatusCode: 200,
+		ETag:       `"etag-repo-evil"`,
+		Body: []byte(jsonStr(M{
+			"id":             int64(999999999),
+			"full_name":      officialRepoFullName,
+			"private":        false,
+			"visibility":     "public",
+			"default_branch": "main",
+			"owner":          M{"id": officialOwnerID, "login": "IwasakiYouko"},
+		})),
+	}
+	misRec := decodeJSON(t, callDrive("POST", "/api/v1/admin/repo/about/refresh", cookieSuper, strings.NewReader(`{}`), jsonHdr))
+	if M(misRec["identity"].(map[string]any)).s("status") != "mismatch" {
+		t.Fatalf("expected identity mismatch, got %v", misRec["identity"])
+	}
+	if M(misRec["about"].(map[string]any)).s("schedule") != "off" || M(misRec["updates"].(map[string]any)).s("schedule") != "off" {
+		t.Fatalf("identity mismatch must force both schedules off: %v %v", misRec["about"], misRec["updates"])
+	}
+	// Live published zh About stays intact during mismatch.
+	if !strings.Contains(decodeJSON(t, callDrive("GET", "/api/v1/pages/about?lang=zh", "", nil, nil)).s("body"), "纯中文仓库说明") {
+		t.Fatal("identity mismatch must preserve already-published About content")
+	}
+	// Subsequent refresh & update check blocked with 409 repo_mismatch.
+	if r := callDrive("POST", "/api/v1/admin/repo/about/refresh", cookieSuper, strings.NewReader(`{}`), jsonHdr); r.Code != 409 {
+		t.Fatalf("refresh during mismatch expected 409, got %d", r.Code)
+	}
+	if r := callDrive("POST", "/api/v1/admin/repo/updates/check", cookieSuper, strings.NewReader(`{}`), jsonHdr); r.Code != 409 {
+		t.Fatalf("update check during mismatch expected 409, got %d", r.Code)
+	}
+	// Offline restore-builtin works even during mismatch (UPD-08) and is reversible via rollback.
+	beforeOffline := len(fetchedPaths)
+	if r := callDrive("POST", "/api/v1/admin/repo/about/restore-builtin", cookieSuper, strings.NewReader(`{"lang":"zh"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("offline restore-builtin expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if len(fetchedPaths) != beforeOffline || decodeJSON(t, callDrive("GET", "/api/v1/pages/about?lang=zh", "", nil, nil)).b("published") {
+		t.Fatal("restore-builtin must run offline and revert live zh About to built-in")
+	}
+	if r := callDrive("POST", "/api/v1/admin/repo/about/rollback", cookieSuper, strings.NewReader(`{"lang":"zh"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("offline rollback expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if !strings.Contains(decodeJSON(t, callDrive("GET", "/api/v1/pages/about?lang=zh", "", nil, nil)).s("body"), "纯中文仓库说明") {
+		t.Fatal("rollback after restore-builtin must restore previous published zh About content")
+	}
+	// Recover after repo identity returns to official values and superadmin clicks re-verify.
+	now = now.Add(2 * time.Minute)
+	repoResp = makeRepoOK()
+	verRec := decodeJSON(t, callDrive("POST", "/api/v1/admin/repo/verify", cookieSuper, strings.NewReader(`{}`), jsonHdr))
+	if M(verRec["identity"].(map[string]any)).s("status") != "verified" {
+		t.Fatalf("re-verify after restoration expected verified, got %v", verRec["identity"])
+	}
+
+	// 10. Rate limit (429 Retry-After) sets cooldown window and blocks repeat requests with 429 without hitting upstream.
+	now = now.Add(2 * time.Minute)
+	relResp = repoHTTPResponse{StatusCode: 429, RetryAfter: "180", Body: []byte(`{"message":"API rate limit exceeded"}`)}
+	rl1 := decodeJSON(t, callDrive("POST", "/api/v1/admin/repo/updates/check", cookieSuper, strings.NewReader(`{}`), jsonHdr))
+	if M(rl1["updates"].(map[string]any)).s("status") != "rate_limited" {
+		t.Fatalf("expected rate_limited status, got %v", rl1["updates"])
+	}
+	beforeRL := len(fetchedPaths)
+	rl2 := callDrive("POST", "/api/v1/admin/repo/updates/check", cookieSuper, strings.NewReader(`{}`), jsonHdr)
+	if rl2.Code != 429 || len(fetchedPaths) != beforeRL {
+		t.Fatalf("cooldown repeat check expected 429 with zero upstream call, got %d (calls delta %d)", rl2.Code, len(fetchedPaths)-beforeRL)
+	}
+	// Ensure README.md / about.md were never fetched at any point.
+	for _, p := range fetchedPaths {
+		if strings.Contains(strings.ToLower(p), "readme") || strings.Contains(p, "/about.md") || strings.Contains(p, "/About.md") {
+			t.Fatalf("forbidden repository path fetched: %s", p)
+		}
 	}
 }

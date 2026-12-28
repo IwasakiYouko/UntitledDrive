@@ -401,7 +401,8 @@ func serve(w http.ResponseWriter, r *http.Request) {
 	c.db = connect()
 	defer c.close()
 	c.rows("BEGIN")
-	if write && c.path != "/setup/diagnose" && c.path != "/admin/diagnose" && c.path != "/setup/benchmark" && c.path != "/admin/hardware/benchmark" {
+	if write && c.path != "/setup/diagnose" && c.path != "/admin/diagnose" && c.path != "/setup/benchmark" && c.path != "/admin/hardware/benchmark" &&
+		c.path != "/admin/repo/verify" && c.path != "/admin/repo/about/refresh" && c.path != "/admin/repo/updates/check" {
 		c.rows("select pg_advisory_xact_lock(915277)")
 	}
 	c.session()

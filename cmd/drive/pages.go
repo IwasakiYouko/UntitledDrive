@@ -643,7 +643,7 @@ func (c *request) privacyServices() M {
 		"captchaChannels":    captchaChannels,
 		"emailEnabled":       c.settings("smtp").b("enabled"),
 		"remoteStorageTypes": remoteTypes,
-		"githubConnection":   false,
+		"githubConnection":   c.repoGitHubDisclosureEnabled(),
 	}
 }
 
@@ -651,16 +651,53 @@ func (c *request) operatorConfigured() bool {
 	return c.one("select 1 x from pages where slug='operator' and published and (title<>'' or body<>'' or titles<>'{}'::jsonb or bodies<>'{}'::jsonb)") != nil
 }
 
-func aboutFixedInfo(siteName string) M {
-	return M{
-		"siteName":          siteName,
-		"projectName":       officialProjectName,
-		"projectUrl":        officialProjectURL,
-		"license":           officialLicenseID,
-		"licenseFull":       officialLicenseFull,
-		"repoSyncEnabled":   false,
-		"autoUpdateEnabled": false,
+func (c *request) aboutFixedInfo(siteName string) M {
+	st := c.readRepoSyncState()
+	pubMeta := decodeJSONMap(st["about_published_meta"])
+	aboutSources := M{}
+	for _, l := range pageLangOrder {
+		lm := decodeJSONMap(pubMeta[l])
+		if lm.s("source") != "" {
+			aboutSources[l] = M{
+				"source":    lm.s("source"),
+				"commit":    lm.s("commit"),
+				"updatedAt": lm.s("updatedAt"),
+			}
+		}
 	}
+	info := M{
+		"siteName":           siteName,
+		"projectName":        officialProjectName,
+		"projectUrl":         officialProjectURL,
+		"license":            officialLicenseID,
+		"licenseFull":        officialLicenseFull,
+		"repoSyncEnabled":    st.s("about_schedule") != "off",
+		"updateCheckEnabled": st.s("update_schedule") != "off",
+		"autoUpdateEnabled":  false,
+		"aboutSources":       aboutSources,
+	}
+	// LEG-06: Visitors do NOT see version/build/update status; logged-in users see version/build;
+	// superadmins additionally see cached update status (never triggers outbound network on view).
+	if c.uid != "" {
+		_, isRel := currentAppSemVer()
+		info["version"] = appVersion
+		info["build"] = appBuild
+		info["buildDate"] = appBuildDate
+		info["isReleasedBuild"] = isRel
+	}
+	if c.role == "superadmin" {
+		latest := decodeJSONMap(st["update_latest"])
+		info["updateSummary"] = M{
+			"status":              st.s("update_status"),
+			"checkedAt":           st.s("update_checked_at"),
+			"latestTag":           latest.s("tag"),
+			"latestPublishedAt":   latest.s("publishedAt"),
+			"identityStatus":      st.s("identity_status"),
+			"signatureConfigured": false,
+			"canDownload":         false,
+		}
+	}
+	return info
 }
 
 func (c *request) publicPage(slug string) M {
@@ -748,7 +785,7 @@ func (c *request) publicPage(slug string) M {
 		res["services"] = c.privacyServices()
 	}
 	if slug == "about" {
-		res["fixed"] = aboutFixedInfo(siteName)
+		res["fixed"] = c.aboutFixedInfo(siteName)
 	}
 	return res
 }
@@ -1023,7 +1060,7 @@ func (c *request) adminPage(slug, op string) any {
 			res["services"] = c.privacyServices()
 		}
 		if slug == "about" {
-			res["fixed"] = aboutFixedInfo(siteName)
+			res["fixed"] = c.aboutFixedInfo(siteName)
 		}
 		return res
 	}
@@ -1232,6 +1269,9 @@ func (c *request) adminPage(slug, op string) any {
 			slug, primaryTitle, primaryBody, nextVer, jsonStr(titles), jsonStr(bodies), now.Format(time.RFC3339Nano), targetBuiltinRev, jsonStr(targetBuiltinBodies))
 		if supportsSchedule && adoptedCurrentBuiltin && targetBuiltinRev != "" {
 			c.rows("update page_builtin_state set acked_rev=$2,acked_at=now(),acked_by=$3,updated=now() where slug=$1 and current_rev=$2", slug, targetBuiltinRev, c.uid)
+		}
+		if slug == "about" {
+			c.recordManualAboutSnapshot(titles, bodies, c.uid)
 		}
 		c.auditWith("page-publish", slug, "success", M{
 			"version":              nextVer,

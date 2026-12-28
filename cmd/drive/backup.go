@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-var tables = []string{"settings", "site_assets", "users", "identities", "pages", "page_versions", "page_builtin_state", "history", "audit", "mail_logs", "notifications", "files", "blobs", "versions", "favorites", "recent", "shares", "links", "visits", "changes", "protocol_rules", "traffic"}
+var tables = []string{"settings", "site_assets", "users", "identities", "pages", "page_versions", "page_builtin_state", "repo_sync_state", "about_snapshots", "history", "audit", "mail_logs", "notifications", "files", "blobs", "versions", "favorites", "recent", "shares", "links", "visits", "changes", "protocol_rules", "traffic"}
 
 type snapshotRow struct {
 	Table string
@@ -448,6 +448,41 @@ func inspectSnapshotAssets(key string, insert func(snapshotRow), out string) (in
 					m[col] = M{}
 				}
 			}
+		case "repo_sync_state":
+			// Restored instances always start offline (scheduled checks off, pending draft cleared).
+			m["singleton"] = true
+			m["about_schedule"] = "off"
+			m["update_schedule"] = "off"
+			m["about_pending"] = M{}
+			for _, col := range []string{"identity_error", "default_branch", "repo_etag", "about_etag", "releases_etag", "about_error", "about_commit", "about_notified_commit", "update_error", "highest_seen_tag", "update_notified_tag"} {
+				if !m.has(col) || m[col] == nil {
+					m[col] = ""
+				}
+			}
+			for _, col := range []string{"observed_repo", "about_published_meta", "update_latest"} {
+				if !m.has(col) || m[col] == nil {
+					m[col] = M{}
+				}
+			}
+			if !m.has("identity_status") || m["identity_status"] == nil || m.s("identity_status") == "" {
+				m["identity_status"] = "unverified"
+			}
+			if !m.has("about_status") || m["about_status"] == nil || m.s("about_status") == "" {
+				m["about_status"] = "never"
+			}
+			if !m.has("update_status") || m["update_status"] == nil || m.s("update_status") == "" {
+				m["update_status"] = "never"
+			}
+			if !m.has("updated") || m["updated"] == nil || m.s("updated") == "" {
+				m["updated"] = time.Now().UTC().Format(time.RFC3339)
+			}
+		case "about_snapshots":
+			if !m.has("commit_sha") || m["commit_sha"] == nil {
+				m["commit_sha"] = ""
+			}
+			if !m.has("published_by") || m["published_by"] == nil {
+				m["published_by"] = ""
+			}
 		case "settings":
 			switch m.s("section") {
 			case "smtp", "providers", "backup", "auth":
@@ -506,6 +541,7 @@ func (d *db) restoreSnapshot(key string) {
 		union all select id::text from visits
 		union all select id::text from mail_logs
 		union all select id::text from page_versions
+		union all select id::text from about_snapshots
 		union all select link from traffic
 		limit 1`) != nil {
 		fail(409, "nonempty", "恢复只允许使用全新的空实例")
@@ -517,15 +553,17 @@ func (d *db) restoreSnapshot(key string) {
 	defer os.RemoveAll(dir)
 	d.rows("delete from settings")
 	d.rows("delete from page_builtin_state")
+	d.rows("delete from repo_sync_state")
 	_, assets := inspectSnapshotAssets(key, func(r snapshotRow) {
 		d.rows("insert into "+r.Table+" select * from json_populate_record(null::"+r.Table+",$1::json)", string(r.Row))
 	}, dir)
 	d.rows(`insert into settings(section,vals) values('audit','{"retentionDays":365,"truncateIp":false}'::jsonb) on conflict(section) do nothing`)
+	d.rows("insert into repo_sync_state(singleton) values(true) on conflict do nothing")
 	d.syncBuiltinLegalPages(false)
 	if d.one("select id from users where role='superadmin' and status='active'") == nil {
 		bad()
 	}
-	for _, name := range []string{"history", "audit", "mail_logs", "notifications", "versions", "visits", "changes", "page_versions"} {
+	for _, name := range []string{"history", "audit", "mail_logs", "notifications", "versions", "visits", "changes", "page_versions", "about_snapshots"} {
 		col := "id"
 		if name == "versions" {
 			col = "seq"

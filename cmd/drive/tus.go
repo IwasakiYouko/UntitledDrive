@@ -38,6 +38,7 @@ func (d *db) storageSchema() {
 	d.spaceSchema()
 	d.auditSchema()
 	d.mailSchema()
+	d.repoSyncSchema()
 }
 
 func checkConflictMode(mode string) {

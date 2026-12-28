@@ -73,12 +73,14 @@ func (c *request) super() {
 }
 func (c *request) admin(p []string) any {
 	key, op, m := p[1], p[2], c.data
-	if c.method != "GET" && p[0] != "diagnose" {
+	if c.method != "GET" && p[0] != "diagnose" && p[0] != "repo" {
 		c.audit(c.method, c.path)
 	}
 	switch p[0] {
 	case "diagnose":
 		return c.diagnose("/admin/diagnose")
+	case "repo":
+		return c.adminRepo(p[1:])
 	case "nodes":
 		return c.nodes(p)
 	case "transfers":
@@ -454,6 +456,9 @@ func (c *request) admin(p []string) any {
 			x["traffic"] = c.one("select coalesce(sum(bytes),0) bytes from traffic where month=date_trunc('month',now())::date")
 			if c.role == "superadmin" {
 				x["legalBuiltinUpdates"] = c.pendingLegalBuiltinSlugs()
+				if rn := c.repoDashboardNotice(); rn != nil {
+					x["repoSyncNotice"] = rn
+				}
 			}
 			return x
 		}
