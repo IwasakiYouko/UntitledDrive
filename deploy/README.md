@@ -47,34 +47,39 @@
 | 独立备份目录 | `HDD_BACKUP` | 示例 `/mnt/hdd/untitleddrive/backup`（建议独立备份卷如 `/mnt/backup/untitleddrive/backup`） | `drive:/var/lib/drive/backup`（`DRIVE_BACKUP=/var/lib/drive/backup`） | `0700`、`999:999`，与 `DRIVE_STATE`、`BULK_DIR` 互不重叠；若与任一本地池（`default` 或 `<pool-id>`）同文件系统，向导与后台会触发同盘告警（仅防误删、不防整盘故障） |
 | Nginx 临时缓冲 | `HDD_PROXY_TMP` | `/mnt/hdd/untitleddrive/proxy-tmp` | `proxy:/var/cache/nginx` | 放 HDD 且须位于 `BULK_DIR` 之外 |
 
-在启动前于宿主机分别在 SSD 卷与 HDD 卷创建彼此不重叠的目录，并按 `DRIVE_UID:DRIVE_GID`（默认 `999:999`，与 `postgres:16` 的 `peer` 认证一致）收紧权限。**切勿在 HDD 未挂载时向 `/mnt/hdd` 建子目录**（[compose.yml](compose.yml) 对 `HDD_BULK`/`HDD_BACKUP` 沿用常规绑定语法，若未挂载且父挂载点可写，Docker 默认会新建空目录并导致首次安装误写至 SSD 根分区）：
+在启动前于宿主机分别在 SSD 卷与 HDD 卷创建彼此不重叠的目录，并按 `DRIVE_UID:DRIVE_GID`（默认 `999:999`，与 `postgres:16` 的 `peer` 认证一致）收紧权限。**只读核对与权限边界**：
+- **严禁对已挂载、非空或路径未确认的目录执行 `chmod 0000` 或其他权限变更**（否则会直接改写已挂载硬盘根目录权限，影响现有数据访问）；
+- **即使对未挂载空目录设 `chmod 0000`，也仅限制普通非 root 进程，不能阻止拥有特权（`CAP_DAC_OVERRIDE`）的 root/Docker 守护进程在常规绑定挂载下自动建目录**；[compose.yml](compose.yml) 对 `HDD_BULK`/`HDD_BACKUP` 沿用常规绑定语法，因此在创建目录及每次 `docker compose up -d`（首装、重启、升级）前，必须先做**只读挂载核对并在任一项失败时立即停止**。
 
 ```bash
-# 0) 宿主机防回退保护：在未挂载状态下先锁死 HDD 挂载点，挂载后再核实真实挂载且与 SSD 异设备
-sudo mkdir -p /mnt/hdd
-sudo chmod 0000 /mnt/hdd
-# 按宿主机 /etc/fstab 挂载 HDD（若使用独立备份盘 /mnt/backup，按同样步骤先锁空挂载点再挂载）
-mountpoint -q /mnt/hdd
+# 1) 只读前置核对（不改任何挂载点权限；逐条核对通过后再进入后续步骤，失败即停止）
+# 请先按宿主机 /etc/fstab 完成 HDD（及可选独立备份卷）挂载，并用 findmnt / lsblk 人工确认物理盘归属
+findmnt -no SOURCE,FSTYPE,TARGET,OPTIONS /mnt/hdd
+mountpoint -q /mnt/hdd && echo "OK: /mnt/hdd 已挂载" || echo "STOP: /mnt/hdd 未挂载，禁止继续"
+lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINTS   # 人工核实独立物理盘（下文 stat 设备号仅区分文件系统，不能证明物理盘独立）
 
-# SSD 侧：数据库集群、状态目录（含 master.key）、解压后的二进制与静态页面
+# 2) 确认步骤 1 全部通过后，创建 SSD 侧目录与 PG 初始化机密文件
 sudo install -d -m 0700 -o 999 -g 999 /mnt/ssd/untitleddrive/pgdata /mnt/ssd/untitleddrive/state
 sudo install -d -m 0755 /mnt/ssd/untitleddrive/bin /mnt/ssd/untitleddrive/web
-
-# 核实 /mnt/hdd 与 SSD_STATE 不在同一文件系统后再在已挂载 HDD 内建目录
-test "$(stat -c '%d' /mnt/hdd)" != "$(stat -c '%d' /mnt/ssd/untitleddrive/state)"
 
 # PostgreSQL 首次初始化机密文件（仓库外，先以 0600 与属主 999:999 创建空文件再写入，32-64 位随机字符，须 < 100 字节）
 # 仅用于满足 postgres:16 入口脚本在 host reject 且非 trust 时的初始化检查；运行时仅走 Unix 套接字 peer 认证
 sudo install -m 0600 -o 999 -g 999 /dev/null /mnt/ssd/untitleddrive/pg_init_password
 openssl rand -hex 24 | sudo tee /mnt/ssd/untitleddrive/pg_init_password >/dev/null
 
-# HDD 侧：对象数据目录、独立备份目录、Nginx 临时目录（三者互不重叠）
-# 注：下方将 backup 放在 /mnt/hdd 仅作单 HDD 占位示例（同盘会触发同盘告警，仅防误操作、不防整盘故障）；
-# 如需防单块 HDD 故障，请将 HDD_BACKUP 指向已单独挂载的独立备份卷（如 /mnt/backup/untitleddrive/backup）
-sudo install -d -m 0700 -o 999 -g 999 /mnt/hdd/untitleddrive/bulk /mnt/hdd/untitleddrive/backup
-sudo install -d -m 0755 /mnt/hdd/untitleddrive/proxy-tmp
+# 3) 在子 shell 中以 set -euo pipefail 串联只读核对与 HDD 目录创建：任一项失败立即中止且不会继续建目录
+#    注意：stat 设备号不同仅说明跨文件系统挂载点，不能单独证明独立物理盘，物理隔离以步骤 1 lsblk/findmnt 为准；
+#    下方将 backup 放在 /mnt/hdd 仅作单 HDD 占位示例（同盘会触发同盘告警，仅防误操作、不防整盘故障）；
+#    如需防单块 HDD 故障，请先对独立备份卷（如 /mnt/backup）执行同样只读核对，再将 HDD_BACKUP 指向该独立备份卷内目录
+(
+  set -euo pipefail
+  mountpoint -q /mnt/hdd
+  test "$(stat -c '%d' /mnt/hdd)" != "$(stat -c '%d' /mnt/ssd/untitleddrive/state)"
+  sudo install -d -m 0700 -o 999 -g 999 /mnt/hdd/untitleddrive/bulk /mnt/hdd/untitleddrive/backup
+  sudo install -d -m 0755 /mnt/hdd/untitleddrive/proxy-tmp
+)
 
-# 校验后分别解压 Actions 产物（替换路径为实际下载文件）
+# 4) 校验后分别解压 Actions 产物（替换路径为实际下载文件）
 sudo tar -xzf drive.tar.gz -C /mnt/ssd/untitleddrive/bin
 sudo tar -xzf web.tar.gz   -C /mnt/ssd/untitleddrive/web
 ```
@@ -86,38 +91,40 @@ sudo tar -xzf web.tar.gz   -C /mnt/ssd/untitleddrive/web
   - 所有由 `drive` 读取的私有配置文件（`DRIVE_POOLS`、`DRIVE_VENDORS`、`DRIVE_CAPTCHA`、节点/远端 CA 及客户端证书私钥等）必须为普通文件（非符号链接）、权限 `0600`（`configFile()` 拒绝组/其他权限位）且属主与容器一致（`999:999`）；存放证书的仓库外目录建议设为 `0700`、属主 `999:999`，并按需以只读方式挂载至 `/etc/drive/certs`（对应 [remote.go](../cmd/drive/remote.go) 实际读取的 `CA`/`Cert`/`Key` 路径及 [pools.example.json](pools.example.json)）。本地私有覆盖配置应放入已被根 `.gitignore` 忽略的 `deploy/compose.override.yml` 或 `deploy/compose.override.yaml`，切勿向正式模板提交真实凭据、默认启用节点或开放公网端口。
   - `${SSD_PG_PASSWORD_FILE}` 同样必须属主 `999:999`、权限 `0600`（`postgres:16` 入口脚本在初始化与重启时均会读取 `POSTGRES_PASSWORD_FILE`，`999:999` + `0600` 既保证最小暴露也兼容直接以 UID `999` 启动）。**首次启动与已有卷重启契约**：只要 `compose.yml` 保留 `POSTGRES_PASSWORD_FILE`，重启已有 `PGDATA` 卷时该文件必须继续以只读存在（不会重跑 `initdb`）；若初始化完成后选择移除该文件，必须同步移除 `compose.yml` 中的 `POSTGRES_PASSWORD_FILE` 与对应挂载。
   - **初始化临时实例就绪隔离**：`postgres` 服务有意不设置 `PGPORT` 环境变量，使官方入口脚本的 `docker_temp_server_start` 仅监听临时端口 `5432`，而正式稳态命令与健康检查监听 `5433`（`test -S /var/run/postgresql/.s.PGSQL.5433 && pg_isready -h /var/run/postgresql -p 5433 ...`），从而避免临时初始化实例过早通过健康检查导致 `drive` 抢跑连接。
-- 宿主机应持续保持 HDD/备份挂载点防回退保护（未挂载时拒绝静默落盘 SSD 根分区；缺盘时整站停服或降级策略保持待定、不代定），并确保 `HDD_PROXY_TMP` 位于 `BULK_DIR` 之外。
+- 每次建目录、启动、重启与升级前均应执行只读挂载核对并在任一盘未挂载时立即停止（切勿对已挂载、非空或路径未确认的目录改权限，也不要以为 `chmod 0000` 能阻断特权 Docker 服务建目录；缺盘时整站停服或降级策略保持待定、不代定），并确保 `HDD_PROXY_TMP` 位于 `BULK_DIR` 之外。
 
 ### 2.1 接入第二块本地 HDD 与挂载核验（多盘部署示例）
 
 系统保持**仅由服务端分配池编号**（`BULK_DIR/<pool-id>`）且**不接受宿主机路径、不自动执行挂载/格式化、不开放 Docker 控制权**。在已有单 HDD 实例上接入第二块本地 HDD 时，按以下保守步骤操作（保留回环隔离、默认单盘部署与现有数据；原有合法同盘多池仍可照常使用）：
 
-1. **宿主机准备与防父盘回退保护（部署者配置）**：
-   - 先在**未挂载**状态下锁定宿主机挂载点权限，防止第二块盘掉线或未挂时误写入根分区/父盘：
+1. **宿主机只读核验与目录隔离准备（不盲改挂载点权限）**：
+   - 先按宿主机 `/etc/fstab`（推荐按 UUID）挂载第二块 HDD 至 `/mnt/hdd2`，再执行只读核对；**任一项失败立即停止，切勿继续创建目录或启动容器**（**严禁对已挂载、非空或路径未确认的挂载点执行 `chmod 0000`**；且 `chmod 0000` 无法阻止特权 root/Docker 守护进程在父分区建目录）：
      ```bash
-     sudo mkdir -p /mnt/hdd2
-     sudo chmod 0000 /mnt/hdd2
-     # 随后按宿主机 /etc/fstab（推荐按 UUID 挂载，勿在未挂载时预先创建下级目录）挂载第二块 HDD 至 /mnt/hdd2
-     # 运维用 findmnt /mnt/hdd2 与 lsblk 独立核实真实块设备与挂载点
+     findmnt -no SOURCE,FSTYPE,TARGET,OPTIONS /mnt/hdd2
+     mountpoint -q /mnt/hdd2 && echo "OK: /mnt/hdd2 已挂载" || echo "STOP: /mnt/hdd2 未挂载，禁止继续"
+     lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINTS   # 运维人工核实第二块盘与主盘物理隔离（不凭设备号推断物理盘）
      ```
-   - 确认 `/mnt/hdd2` 已挂载后，再在盘内创建池数据父目录（如 `/mnt/hdd2/untitleddrive`），确保**盘未挂载时该次级目录根本不存在于父分区**。
+   - 仅在上面只读核对通过后，才在已挂载的第二块 HDD 内创建池数据父目录（如 `/mnt/hdd2/untitleddrive`），**绝不在未挂载时的父分区预先创建该下级目录**；配合第 3 步的 `create_host_path: false`，缺盘时该次级路径不存在，Docker 会直接拒绝启动容器而不会自动建空目录。
 2. **后台创建只读本地池并先核实目标挂载再移哨兵（保持池只读、避免覆盖已有数据）**：
    - 超级管理员登录 `#/admin/pools`，点击「添加」选择 `local`，将**初始状态选为「只读（`readonly`）」**（预算可先填 `0` 不限，接入后再按需调整）并提交；**在完成后续全部挂载与核验前始终保持该池为 `readonly`**。
    - 在存储池卡片记下服务端分配的池编号 `<pool-id>`。程序内仅暴露相对路径 `BULK_DIR/<pool-id>`（对应容器内 `/var/lib/drive/bulk/<pool-id>`），绝不暴露宿主机绝对路径。
-   - 因初始为 `readonly`，此时不会有任何新上传落入该池。**切勿将新硬盘直接子挂载到已经存有用户数据的 `BULK_DIR/default` 或已有池目录**（子挂载会直接遮蔽原目录中的既有对象，使已存数据不可见；已有数据须按后台存储池迁移流程搬迁）。先确认该池 `used = 0`、无在途上传，**在移动 `.drive` 前必须先核实目标磁盘已真实挂载、设备号与 `${HDD_BULK}` 不同且目标池目录尚不存在（避免覆盖已有数据或其他池的 `.drive` 哨兵）**，再使用**防覆写移动（`mv -n`，切勿复制 `cp`）**迁移哨兵文件：
+   - 因初始为 `readonly`，此时不会有任何新上传落入该池。**切勿将新硬盘直接子挂载到已经存有用户数据的 `BULK_DIR/default` 或已有池目录**（子挂载会直接遮蔽原目录中的既有对象，使已存数据不可见；已有数据须按后台存储池迁移流程搬迁）。先确认该池 `used = 0`、无在途上传，**在移动 `.drive` 前必须先执行只读核对（任一项失败立即停止）：目标磁盘已真实挂载、与 `${HDD_BULK}` 位于不同文件系统挂载点（设备号不同仅确认文件系统边界，物理独立盘仍以步骤 1 `lsblk`/`findmnt` 为准）、目标池目录尚不存在且源 `.drive` 存在**，全部通过后再使用**防覆写移动（`mv -n`，切勿复制 `cp`）**迁移哨兵文件：
      ```bash
-     # 替换 <pool-id> 为后台实际分配的池编号
-     # 1) 先核实 /mnt/hdd2 已真实挂载且与主盘 BULK_DIR 位于不同设备
-     mountpoint -q /mnt/hdd2
-     test "$(stat -c '%d' /mnt/hdd2)" != "$(stat -c '%d' /mnt/hdd/untitleddrive/bulk)"
-     # 2) 核实目标池目录尚不存在，避免覆盖已有数据或其它池的 .drive
-     test ! -e "/mnt/hdd2/untitleddrive/<pool-id>"
-     # 3) 创建空目标目录并以 mv -n 移动哨兵（绝不复制，也不覆写已有文件）
-     sudo install -d -m 0700 -o 999 -g 999 "/mnt/hdd2/untitleddrive/<pool-id>"
-     sudo mv -n "/mnt/hdd/untitleddrive/bulk/<pool-id>/.drive" "/mnt/hdd2/untitleddrive/<pool-id>/.drive"
-     test ! -e "/mnt/hdd/untitleddrive/bulk/<pool-id>/.drive"
-     sudo chown 999:999 "/mnt/hdd2/untitleddrive/<pool-id>/.drive"
-     sudo chmod 0600 "/mnt/hdd2/untitleddrive/<pool-id>/.drive"
+     # 替换 <pool-id> 为后台实际分配的池编号；在子 shell 中执行，任一前置只读核对失败即中止，绝不继续建目录或移动哨兵
+     (
+       set -euo pipefail
+       mountpoint -q /mnt/hdd2
+       test -d /mnt/hdd2/untitleddrive
+       test "$(stat -c '%d' /mnt/hdd2)" != "$(stat -c '%d' /mnt/hdd/untitleddrive/bulk)"
+       test ! -e "/mnt/hdd2/untitleddrive/<pool-id>"
+       test -f "/mnt/hdd/untitleddrive/bulk/<pool-id>/.drive"
+       # 以上只读核对全部通过后，创建空目标目录并以 mv -n 移动哨兵（绝不复制，也不覆写已有文件）
+       sudo install -d -m 0700 -o 999 -g 999 "/mnt/hdd2/untitleddrive/<pool-id>"
+       sudo mv -n "/mnt/hdd/untitleddrive/bulk/<pool-id>/.drive" "/mnt/hdd2/untitleddrive/<pool-id>/.drive"
+       test ! -e "/mnt/hdd/untitleddrive/bulk/<pool-id>/.drive"
+       sudo chown 999:999 "/mnt/hdd2/untitleddrive/<pool-id>/.drive"
+       sudo chmod 0600 "/mnt/hdd2/untitleddrive/<pool-id>/.drive"
+     )
      # 确认原父盘 /mnt/hdd/untitleddrive/bulk/<pool-id> 已为空目录且不含 .drive（保留空目录作为容器挂载目标点）
      ```
    - **关键防回退点**：原父盘目录中绝不可残留 `.drive` 副本。即使后续遗漏了容器绑定挂载或重启时缺盘，容器内看到的是无 `.drive` 的空占位目录，服务端将直接判定 `sentinelOk: false` / `503 offline` 拒写，并拒绝 `readonly -> active` 启用，**绝不自动创建空目录或重造哨兵**。
@@ -219,10 +226,15 @@ sudo tar -xzf web.tar.gz   -C /mnt/ssd/untitleddrive/web
      **禁止将真实密钥、证书私钥或口令写入仓库，不默认启用节点或开放额外端口。**
    - **容器内回环前提**：`drive` 使用 `network_mode: "service:proxy"`，因此 `DRIVE_POOLS`（`webdav`/`sftp`/`s3`/`node`）、`DRIVE_SMTP`、`DRIVE_VENDORS`、`DRIVE_CAPTCHA`、`DRIVE_OAUTH_BASE` 中允许的 `127.0.0.1:<端口>` 均指向 **`proxy`/`drive` 共享容器网络命名空间的回环地址**，而非宿主机 `127.0.0.1`；配套本机 `drive-node` 或测试中继须加入同一网络命名空间或显式桥接至该回环。
    - **SMB/NFS 远端挂载前提**：`cmd/drive/remote.go` 通过 `syscall.Statfs` 校验挂载点文件系统类型（SMB/NFS 魔数），须先在宿主机挂载好 SMB/NFS 目录，再将该挂载路径绑定挂载到 `drive` 容器内的相同绝对路径（位于 `DRIVE_STATE`/`BULK_DIR`/`DRIVE_BACKUP` 之外，且对 UID `999:999` 可读写）。
-3. 启动服务：
+3. 启动服务（**启动前先做只读挂载核对，任一盘未挂载即中止，禁止启动**；常规绑定挂载下特权 Docker 服务可绕过目录权限在未挂载点新建空目录）：
    ```bash
-   cd deploy
-   docker compose up -d --build
+   (
+     set -euo pipefail
+     mountpoint -q /mnt/hdd
+     # 若已配置独立备份卷或额外本地盘，请在此一并加入对应的 mountpoint -q 核对
+     cd deploy
+     docker compose up -d --build
+   )
    ```
    - **代理重建与 502 共享网络恢复约束**：因 `drive` 通过 `network_mode: "service:proxy"` 依附于 `proxy` 网络命名空间，凡更新 `nginx.conf`、升级代理镜像或重建 `proxy` 时，**必须同时重建 `drive`**：
      ```bash
@@ -259,7 +271,7 @@ sudo tar -xzf web.tar.gz   -C /mnt/ssd/untitleddrive/web
    ```
    若后续需要回退旧版本，不能直接降级数据库结构，必须按本节下方「逻辑快照恢复」用升级前通过校验的快照在全新空实例恢复。
 2. **停止应用、保留覆盖挂载并原子替换构建产物**：停止 `drive` 后分别以新版本的 GitHub Actions 产物原子替换 `${SSD_BIN}`（`drive.tar.gz`）与 `${SSD_WEB}`（`web.tar.gz`）。**升级或重建容器前务必确认**：
-   - `deploy/.env` 中的 `SSD_PGDATA`、`SSD_STATE`、`HDD_BULK`、`HDD_BACKUP` 路径与升级前完全一致，且宿主机所有已配置的 HDD / 独立备份盘 / 额外本地池均处于已挂载状态（`mountpoint -q`），防止缺盘启动时误在未锁定挂载点落入 SSD；
+   - `deploy/.env` 中的 `SSD_PGDATA`、`SSD_STATE`、`HDD_BULK`、`HDD_BACKUP` 路径与升级前完全一致；先以只读 `mountpoint -q` 与 `findmnt` 核对宿主机所有已配置的 HDD / 独立备份盘 / 额外本地池均已挂载，**任一项核对失败立即停止、禁止执行 `docker compose up -d`**（常规绑定挂载下特权 Docker 服务可绕过目录权限新建空目录，不得指望 `chmod 0000` 阻断启动，也切勿改写已挂载目录权限）；
    - 若使用了 `deploy/compose.override.yml`（额外本地池 `/var/lib/drive/bulk/<pool-id>`、`default` 独立子挂载、`FAST_DIR` 或 `DRIVE_POOLS`），升级替换模板时必须保留该覆盖文件；在 `deploy/` 目录执行 `docker compose up -d`（若显式传入 `-f`，必须同时写 `-f compose.yml -f compose.override.yml`，切勿遗漏覆盖文件导致子池挂载脱落、已存数据不可见；若同步更新了 `proxy` 配置或镜像，须执行 `docker compose up -d --force-recreate proxy drive`）。
    - 启动时 `drive` 会先核对 `${SSD_STATE}/master.key` 与数据库 `installation` 匹配，再在同一事务内按序执行幂等迁移（`001`–`004` 即 `schema_version` v1–v4，以及 `storage_001`、`rls_001`、`assets_001`、`jobs_001`、`install_001`、`links_001`–`006`、`pages_001`–`003`、`space_001`、`audit_001`、`mail_001`、`repo_sync_001` 即 `storage_revision` v1–v18）；重复重启不二次迁移，任一步失败整体回滚。
    - **存量数据与页面保护**：原地升级自动将旧明文分享链接迁移为哈希与加密密文以保持原有有效链接可用；**已发布的隐私政策、服务条款、关于与运营者正文原样保留**，不会被软件内置文案自动覆盖（若后续版本真正更新了 `privacy`/`terms` 内置默认正文，后台 A1/A8 将仅向超级管理员展示离线差异并由其显式选择「使用新正文」或「保持现有正文」，首次安装与未发布页面不误报）；历史存量用户的 `accepted_terms_version` 保持 `NULL`，不会推定同意、不会强制老用户重新同意或锁定账号。
