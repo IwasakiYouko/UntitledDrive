@@ -8,7 +8,7 @@ import {
   field, img, title, hint, t, lang, state, toast, actionToast, fail, message, load, modal,
   ask, facts, date, size, footer, pref, prefs, labels,
   save, remove, retry, closeText, empty, refresh,
-  views, category, downloadText, lazyChunk, notifSync, imeEvent, trackIme, entryLocation, copyStrict, statusName, type Action
+  views, category, downloadText, lazyChunk, notifSync, imeEvent, trackIme, entryLocation, copyStrict, statusName, type Action, type Child
 } from './ui'
 
 export {views}
@@ -337,7 +337,7 @@ function describeEntries(xs:Entry[]){
 function destination(items:Entry[],action:string,label:string){
  const shareRoot=items[0]?.shareRootId||''
  const isSharedMove=action==='move'&&!!shareRoot
- const canCopyToShare=action==='copy'&&!!shareRoot&&items[0]?.permission!=='read'
+ const canCopyToShare=action==='copy'&&!!shareRoot&&items.every(y=>y.shareRootId===shareRoot&&y.permission!=='read')
  const conflictSelect=select('conflict',{
   rename:'自动改名（保留原项目）|Auto-rename (keep existing)|自動改名（既存を保持）',
   skip:'跳过同名项目|Skip same-name items|同名項目をスキップ',
@@ -523,9 +523,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  type DetailBundle={detail?:Entry;versions?:Data[];versionsErr?:boolean;activities?:Data[];activitiesMore?:boolean;activitiesErr?:boolean}
  const detailCache=new Map<string,DetailBundle>()
  let detailGen=0,detailCtrl:AbortController|null=null,detailLoadingKey=''
- const detailKey=(x:Entry)=>`${x.id}:${x.versionId||''}:${x.updatedAt||''}:${x.parentId||''}:${x.name}:${x.shareRootId||''}:${x.shareCount||0}:${x.shareNote||''}:${x.deletedAt||''}:${x.deletedByName||''}:${x.deletedByOther?1:x.deletedBySelf?2:0}`
+ const detailKey=(x:Entry)=>`${x.id}:${x.versionId||''}:${x.updatedAt||''}:${x.parentId||''}:${x.name}:${x.permission||''}:${x.shareRootId||''}:${x.shareCount||0}:${x.shareNote||''}:${x.deletedAt||''}:${x.deletedByName||''}:${x.deletedByOther?1:x.deletedBySelf?2:0}`
  const clearDetails=()=>{detailGen++;detailCtrl?.abort();detailCtrl=null;detailLoadingKey='';detailCache.clear()}
  const isReadOnlyDir=()=>home&&currentFolder?.permission==='read'
+ const isSharedEntry=(y:Entry)=>Boolean((y.permission&&y.permission!=='owner')||y.shareRootId)
+ const isSharedRoot=(y:Entry)=>Boolean(isSharedEntry(y)&&y.shareRootId&&y.id===y.shareRootId)
  const canModify=(y:Entry)=>y.permission!=='read'&&!(y.shareRootId&&y.id===y.shareRootId)
  const readonlyBanner=h('div','readonlyBar');readonlyBanner.hidden=true
  const sharedTrashLabel='回收站（我删除的）|Trash (deleted by me)|ゴミ箱（自分が削除）'
@@ -648,7 +650,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(filter.isConnected)filter.focus({preventScroll:true})
   })
  }
- function actions(xs:Entry[],more=false){
+ function actions(xs:Entry[],more=false,onInspect?:()=>void){
  const x=xs[0],one=xs.length===1,path=filePath(x.id),source=describeEntries(xs)
  const act=async(action:string)=>{
  if(!one)await post('/files/batch',{action,ids:xs.map(y=>y.id)})
@@ -672,19 +674,26 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    })()
   }
  })]
- if(page==='shared'&&one){
+ if(one&&isSharedRoot(x)){
  if(x.permission==='write')out.push(btn(sharedTrashLabel,()=>go('trash/'+id(x.id))))
  out.push(btn(leaveShareLabel,()=>ask(leaveShareLabel,leaveShareConfirm(x.name),async()=>{
- await leaveShare(x.id,x.shareId);await refresh()
+ const sid=detailCache.get(detailKey(x))?.detail?.shareId||x.shareId
+ await leaveShare(x.id,sid)
+ if(home&&parent===x.id)go('shared')
+ else await refresh()
  }),'danger'))
  }
  if(one&&more)out.unshift(btn('打开|Open|開く',()=>open(x)))
- if(one&&(!x.permission||x.permission==='owner'))out.push(btn(shareText,()=>openShare(x,()=>void silentRefresh('share'))))
+ if(one&&(!x.permission||x.permission==='owner')&&!x.shareRootId)out.push(btn(shareText,()=>openShare(x,()=>void silentRefresh('share'))))
  if(one&&writable)out.push(btn(rename,()=>renameItem(x)))
  if(writable&&sameScope)out.push(btn(move,()=>destination(xs,'move',move)))
  out.push(btn(duplicate,()=>destination(xs,'copy',duplicate)),btn(fav?'取消收藏|Unfavorite|解除':views.favorites,()=>act(fav?'unfavorite':'favorite')))
  if(more&&one){
- out.push(btn(detail,()=>{focus=x;inspect=true;draw()}))
+ out.push(btn(detail,()=>{
+  onInspect?.()
+  focus=x;inspect=true;draw()
+  queueMicrotask(()=>{if(!pane.hidden)pane.querySelector<HTMLElement>('.end.icon')?.focus({preventScroll:true})})
+ }))
  if(!home&&page!=='shared')out.push(btn('打开所在文件夹|Show folder|場所を開く',()=>x.shareRootId&&!x.parentId?go('shared'):openFolder(x.parentId)))
  if(x.kind==='file')out.push(btn(labels.versions,()=>versions(x)))
  out.push(btn(activityLabel,()=>openActivity(x)))
@@ -709,10 +718,22 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  function menu(x:Entry,opener?:HTMLElement|null){
  let focusAfterClose:'check'|'name'|null=null
+ let openedInspector=false
  const delNote=trashDeleterPhrase(x)||(trash&&x.deletedBySelf&&x.deletedByName?t('由您本人移入回收站|Moved to trash by you|ご自身でゴミ箱へ移動'):'')
  const locNote=trash&&(x.shareRootId||x.path)?entryLocation(x):''
- const d=modal(detail,h('strong','wrap',x.name),...(locNote?[h('p','muted wrap',t('位置：|Location: |場所：')+locNote)]:[]),...(delNote?[h('p','muted wrap',delNote)]:[]))
+ const sameCur=Boolean(currentFolder?.shareRootId&&x.shareRootId&&currentFolder.shareRootId===x.shareRootId)
+ const shOwn=!trash&&isSharedEntry(x)?(x.ownerName||(sameCur?currentFolder?.ownerName:'')):''
+ const shPerm=!trash&&isSharedEntry(x)?permLabel(x.permission||'read'):''
+ const shMenuLine=!trash&&isSharedEntry(x)
+  ?(shOwn
+    ?(lang()==='en'?`Shared by ${shOwn} · ${shPerm}`:lang()==='ja'?`${shOwn} から共有 · ${shPerm}`:`由「${shOwn}」共享 · ${shPerm}`)
+    :(lang()==='en'?`Shared with me · ${shPerm}`:lang()==='ja'?`共有された項目 · ${shPerm}`:`他人与我共享 · ${shPerm}`))
+  :''
+ const shMenuNote=!trash&&isSharedEntry(x)&&typeof x.shareNote==='string'&&x.shareNote.trim()?x.shareNote.trim():''
+ const shMenuNoteEl=shMenuNote?(()=>{const p=h('p','shareNoteBox wrap');p.append(h('strong','',t('附言：|Note: |メモ：')),document.createTextNode(shMenuNote));return p})():null
+ const d=modal(detail,h('strong','wrap',x.name),...(shMenuLine?[h('p','muted wrap',shMenuLine)]:[]),...(shMenuNoteEl?[shMenuNoteEl]:[]),...(locNote?[h('p','muted wrap',t('位置：|Location: |場所：')+locNote)]:[]),...(delNote?[h('p','muted wrap',delNote)]:[]))
  d.addEventListener('close',()=>{
+  if(openedInspector)return
   if(focusAfterClose){focusEntry(x.id,focusAfterClose,true);return}
   if(opener?.isConnected)opener.focus({preventScroll:true})
   else if(document.activeElement===document.body)focusEntry(x.id,'name',true)
@@ -730,7 +751,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   focusAfterClose=(!nowPicked||selectMode||selected.size>1)?'check':'name'
   toggleSelection(liveItem,liveIdx,focusAfterClose)
  },'outline')
- const listBtns=actions([x],true)
+ const listBtns=actions([x],true,()=>{openedInspector=true})
  const insertAt=!trash&&listBtns.length?1:0
  listBtns.splice(insertAt,0,selectItemBtn)
  for(const b of listBtns){b.addEventListener('click',()=>d.close(),{capture:true});d.append(b)}
@@ -832,11 +853,69 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(inspect&&focus&&detailKey(focus)===key)renderPane()
   })
  }
+ const shareScopeText=(scope:'root'|'inherited')=>t(scope==='root'
+  ?'直接共享给我的文件夹|Directly shared with me|自分に直接共有されたフォルダ'
+  :'继承自上级共享文件夹|Inherited from shared folder|親の共有フォルダから継承')
+ const shareAccessNotice=(perm:string)=>perm==='read'
+  ?'只读权限：仅可查看、预览、下载或复制到个人空间，不能修改、删除、分享或管理成员；不占您的个人配额，归属文件夹所有者。|Read-only: you can view, preview, download, or copy to your own space; editing, deleting, sharing, and managing members are disabled. Does not use your personal quota (counted toward the folder owner).|読み取り専用：閲覧・プレビュー・ダウンロード・自分の領域へのコピーのみ可能で、変更・削除・共有・メンバー管理はできません。ご自身の容量は消費せず、フォルダ所有者に計上されます。'
+  :'读写权限：可在当前共享目录内新建、上传、编辑并还原本人删除项，不能移出共享根、分享或创建链接；在此上传计入文件夹所有者配额。|Read & write: you can create, upload, edit, and restore items you deleted within this shared folder, but cannot move items out, share, or create links. Uploads count toward the folder owner’s quota.|読み書き可能：この共有フォルダ内で作成・アップロード・編集および自分が削除した項目の復元が可能ですが、共有外への移動・共有・リンク作成はできません。アップロードはフォルダ所有者の容量に計上されます。'
+ const buildShareInfoSection=(opts:{ownerName?:string;permission:string;scope:'root'|'inherited';sharedAt?:string;shareNote?:string;loading?:boolean;onLeave?:()=>void})=>{
+  const infoFacts:Data={
+   ownerName:opts.ownerName||null,
+   permission:permLabel(opts.permission||'read'),
+   shareScope:shareScopeText(opts.scope),
+   sharedAt:opts.sharedAt||null
+  }
+  const kids:Child[]=[
+   row(h('strong','',t('共享信息|Share info|共有情報')),h('span','detailBadge end',permLabel(opts.permission||'read'))),
+   facts(infoFacts)
+  ]
+  if(opts.loading&&!opts.ownerName&&!opts.sharedAt){
+   kids.push(hint('正在加载共享信息…|Loading share details…|共有情報を読み込み中…'))
+  }
+  const cleanNote=String(opts.shareNote||'').trim()
+  if(cleanNote){
+   const noteEl=h('p','shareNoteBox wrap')
+   noteEl.append(h('strong','',t('附言：|Note: |メモ：')),document.createTextNode(cleanNote))
+   kids.push(noteEl)
+  }
+  kids.push(hint(shareAccessNotice(opts.permission||'read')))
+  if(opts.onLeave){
+   kids.push(row(btn(leaveShareLabel,opts.onLeave,'danger')))
+  }
+  return h('section','stack detailSection',...kids)
+ }
  function renderPane(){
   const target=focus
   pane.hidden=!inspect
-  if(!inspect||!target){
-   pane.replaceChildren(row(title(detail),btn('×',()=>{inspect=false;draw();if(focus)focusEntry(focus.id)},'end icon',closeText)),hint('选择一个项目查看详情|Select an item to see details|項目を選択してください'))
+  if(!inspect)return
+  if(!target){
+   const closeBtn=btn('×',()=>{inspect=false;draw();if(focus)focusEntry(focus.id)},'end icon',closeText)
+   if(home&&currentFolder?.shareRootId){
+    const cf=currentFolder
+    const isRootDir=cf.id===cf.shareRootId
+    const folderEntry:Entry={id:cf.id,name:cf.name,kind:'folder',size:0,updatedAt:'',permission:cf.permission,shareRootId:cf.shareRootId}
+    const shareSec=buildShareInfoSection({
+     ownerName:cf.ownerName,
+     permission:cf.permission||'read',
+     scope:isRootDir?'root':'inherited',
+     sharedAt:cf.sharedAt,
+     shareNote:cf.shareNote,
+     onLeave:isRootDir&&cf.shareId?()=>ask(leaveShareLabel,leaveShareConfirm(cf.name),async()=>{
+      await leaveShare(cf.id,cf.shareId)
+      go('shared')
+     }):undefined
+    })
+    pane.replaceChildren(
+     row(title(detail),closeBtn),
+     h('div','sample',icon(folderEntry)),
+     h('h3','wrap',cf.name),
+     shareSec,
+     hint('当前显示所打开共享文件夹的共享信息；选择列表中任意项目可查看该项目详情。|Showing share info for the current shared folder. Select any item in the list to view its details.|現在開いている共有フォルダの共有情報を表示しています。一覧の項目を選択すると詳細を表示します。')
+    )
+    return
+   }
+   pane.replaceChildren(row(title(detail),closeBtn),hint('选择一个项目查看详情|Select an item to see details|項目を選択してください'))
    return
   }
   const prevScroll=pane.scrollTop
@@ -849,21 +928,23 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const shareTxt=shareStatusText(target,enriched)
   const linkTxt=linkStatusText(target,enriched)
   const hashVal=target.kind==='file'?String((enriched?.hash??target.hash)||'').trim():''
-  const isSharedTarget=Boolean(enriched?.sharedWithMe||(target.permission&&target.permission!=='owner')||target.shareRootId)
+  const isSharedTarget=Boolean(enriched?.sharedWithMe||isSharedEntry(target))
+  const sameCurrentShare=Boolean(currentFolder?.shareRootId&&target.shareRootId&&currentFolder.shareRootId===target.shareRootId)
+  const shOwner=isSharedTarget?(enriched?(enriched.ownerName||''):(target.ownerName||(sameCurrentShare?currentFolder?.ownerName:''))):''
+  const shAt=isSharedTarget?(enriched?(enriched.sharedAt||''):(target.sharedAt||(sameCurrentShare?currentFolder?.sharedAt:''))):''
+  const shNote=isSharedTarget?(enriched?(enriched.shareNote||''):(target.shareNote||(sameCurrentShare?currentFolder?.shareNote:''))):''
+  const shScope:'root'|'inherited'=enriched?.shareScope==='root'||enriched?.shareScope==='inherited'?enriched.shareScope:(isSharedRoot(target)?'root':'inherited')
   const paneFacts:Data={
    itemType:t(kindLabels[category(target)]||category(target)),
    size:target.kind==='file'?target.size:null,
    location:loc||null,
-   ownerName:isSharedTarget?(enriched?.ownerName||target.ownerName||currentFolder?.ownerName||null):null,
-   sharedAt:isSharedTarget?(enriched?.sharedAt||target.sharedAt||currentFolder?.sharedAt||null):null,
-   shareNote:isSharedTarget?(enriched?.shareNote||target.shareNote||currentFolder?.shareNote||null):null,
    createdAt:target.createdAt||null,
    createdByName:enriched?.createdByName||null,
    updatedAt:target.updatedAt||null,
    updatedByName:enriched?.updatedByName||null,
    deletedAt:trash&&target.deletedAt?target.deletedAt:null,
    deletedByName:trash?trashDeleterDetail(target):null,
-   permission:permLabel(target.permission),
+   permission:permLabel(enriched?.permission||target.permission),
    shareStatus:shareTxt||null,
    linkStatus:linkTxt||null
   }
@@ -873,6 +954,16 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   ):null
   const reloadPane=()=>{detailCache.delete(key);detailLoadingKey='';loadDetail(target);renderPane()}
   const extraSections:HTMLElement[]=[]
+  if(!trash&&isSharedTarget){
+   extraSections.push(buildShareInfoSection({
+    ownerName:shOwner,
+    permission:String(enriched?.permission||target.permission||'read'),
+    scope:shScope,
+    sharedAt:shAt,
+    shareNote:shNote,
+    loading:isLoading
+   }))
+  }
   if(!trash&&target.kind==='file'){
    const mFacts=mediaInfoFacts(enriched?.mediaInfo)
    if(mFacts){

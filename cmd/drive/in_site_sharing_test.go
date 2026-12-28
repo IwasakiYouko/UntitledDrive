@@ -915,3 +915,152 @@ func TestInSiteShareCreateIdempotencyKeyDedupConflictAndIntentionalUpdate(t *tes
 		t.Fatalf("legacy client without Idempotency-Key expected 200, got %d %s", rLegacy.Code, rLegacy.Body.String())
 	}
 }
+
+func TestReadOnlyShareeShareInfoDetailAndForbiddenManageActions(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieA := seedUserSession(d, "ro-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "ro-b", "user", 64<<20)
+	_ = seedUserSession(d, "ro-d", "user", 64<<20)
+	d.rows("update users set display_name='所有者甲',email='ro-a@example.test',verified=true where id='ro-a'")
+	d.rows("update users set display_name='只读乙',email='ro-b@example.test',verified=true where id='ro-b'")
+	d.rows("update users set display_name='协作者丁',email='ro-d@example.test',verified=true where id='ro-d'")
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	mkdir := func(cookie, parentID, name string) string {
+		t.Helper()
+		rec := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parentID, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("mkdir %s failed: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+
+	secretParent := mkdir(cookieA, "", "OwnerHiddenAncestor")
+	teamDocs := mkdir(cookieA, secretParent, "ReadOnlyTeam")
+	subDir := mkdir(cookieA, teamDocs, "DocsSub")
+	fBuf, fCT := multipartBody(t, subDir, "spec.txt", []byte("readonly-spec-v1"))
+	fRec := callDrive("POST", "/api/v1/files", cookieA, fBuf, map[string]string{"Content-Type": fCT})
+	if fRec.Code != 200 {
+		t.Fatalf("upload spec.txt failed: %d %s", fRec.Code, fRec.Body.String())
+	}
+	specID := decodeJSON(t, fRec).s("id")
+
+	// Owner shares ReadOnlyTeam to B (read, with B's note), to D (write, with D's private note), and creates a public link.
+	shB := decodeJSON(t, callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"ro-b@example.test","permission":"read","note":"请仅查阅规范文档"}`, teamDocs)), jsonHdr))
+	shD := decodeJSON(t, callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"ro-d@example.test","permission":"write","note":"仅限小丁的内部附言SECRET"}`, teamDocs)), jsonHdr))
+	shareBID, shareDID := shB.s("id"), shD.s("id")
+	if shareBID == "" || shareDID == "" {
+		t.Fatalf("failed seeding shares: B=%v D=%v", shB, shD)
+	}
+	pubLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, teamDocs)), jsonHdr))
+	pubTok := pubLink.s("token")
+	if pubTok == "" {
+		t.Fatalf("expected public link token: %v", pubLink)
+	}
+
+	checkNoLeaks := func(label, body string) {
+		t.Helper()
+		for _, bad := range []string{"OwnerHiddenAncestor", secretParent, "ro-a@example.test", "ro-d@example.test", "协作者丁", "仅限小丁的内部附言SECRET", pubTok, "shareCount", "activeLinkCount", "inheritedShare"} {
+			if strings.Contains(body, bad) {
+				t.Fatalf("%s leaked forbidden data %q: %s", label, bad, body)
+			}
+		}
+	}
+
+	// 1. Read-only sharee B inspects shared root detail (FILE-15 / UI-04).
+	rootDetailRec := callDrive("GET", "/api/v1/files/"+teamDocs, cookieB, nil, nil)
+	if rootDetailRec.Code != 200 {
+		t.Fatalf("B GET /files/{root} failed: %d %s", rootDetailRec.Code, rootDetailRec.Body.String())
+	}
+	checkNoLeaks("rootDetail", rootDetailRec.Body.String())
+	rootDetail := decodeJSON(t, rootDetailRec)
+	if !rootDetail.b("sharedWithMe") || rootDetail.s("shareScope") != "root" || rootDetail.s("permission") != "read" ||
+		rootDetail.s("ownerName") != "所有者甲" || rootDetail.s("sharedAt") == "" || rootDetail.s("shareId") != shareBID ||
+		rootDetail.s("shareNote") != "请仅查阅规范文档" || rootDetail.s("parentId") != "" || rootDetail.s("path") != "" {
+		t.Fatalf("read-only root detail mismatch: %v", rootDetail)
+	}
+
+	// 2. Read-only sharee B inspects inherited nested file detail: sees own share info & relative path from share root, no shareId/ancestors/other members.
+	childDetailRec := callDrive("GET", "/api/v1/files/"+specID, cookieB, nil, nil)
+	if childDetailRec.Code != 200 {
+		t.Fatalf("B GET /files/{spec} failed: %d %s", childDetailRec.Code, childDetailRec.Body.String())
+	}
+	checkNoLeaks("childDetail", childDetailRec.Body.String())
+	childDetail := decodeJSON(t, childDetailRec)
+	if !childDetail.b("sharedWithMe") || childDetail.s("shareScope") != "inherited" || childDetail.s("permission") != "read" ||
+		childDetail.s("ownerName") != "所有者甲" || childDetail.s("sharedAt") == "" || childDetail.s("shareNote") != "请仅查阅规范文档" ||
+		childDetail.s("path") != "ReadOnlyTeam/DocsSub" || childDetail.has("shareId") {
+		t.Fatalf("read-only inherited child detail mismatch: %v", childDetail)
+	}
+
+	// 3. Browsing inside subfolder returns current read-only share info and scoped breadcrumbs (no ancestor above share root).
+	subBrowseRec := callDrive("GET", "/api/v1/files?parentId="+subDir, cookieB, nil, nil)
+	if subBrowseRec.Code != 200 {
+		t.Fatalf("B browse DocsSub failed: %d %s", subBrowseRec.Code, subBrowseRec.Body.String())
+	}
+	checkNoLeaks("subBrowse", subBrowseRec.Body.String())
+	subBrowse := decodeJSON(t, subBrowseRec)
+	cur := M(subBrowse["current"].(map[string]any))
+	if cur.s("ownerName") != "所有者甲" || cur.s("permission") != "read" || cur.s("shareRootId") != teamDocs || cur.s("shareId") != shareBID || cur.s("sharedAt") == "" || cur.s("shareNote") != "请仅查阅规范文档" {
+		t.Fatalf("read-only subBrowse current mismatch: %v", cur)
+	}
+
+	// 4. GET /shares returns ONLY B's own row; GET /changes?fileId=... hides owner share-management events.
+	sharesRec := callDrive("GET", "/api/v1/shares", cookieB, nil, nil)
+	if sharesRec.Code != 200 {
+		t.Fatalf("B GET /shares failed: %d %s", sharesRec.Code, sharesRec.Body.String())
+	}
+	checkNoLeaks("GET /shares", sharesRec.Body.String())
+	if items := decodeJSON(t, sharesRec)["items"].([]any); len(items) != 1 || M(items[0].(map[string]any)).s("id") != shareBID {
+		t.Fatalf("B GET /shares expected only own share row, got %v", items)
+	}
+	chgRec := callDrive("GET", "/api/v1/changes?fileId="+teamDocs, cookieB, nil, nil)
+	if chgRec.Code != 200 {
+		t.Fatalf("B GET /changes?fileId failed: %d %s", chgRec.Code, chgRec.Body.String())
+	}
+	for _, raw := range decodeJSON(t, chgRec)["items"].([]any) {
+		act := M(raw.(map[string]any)).s("action")
+		if act == "share" || act == "share-update" || act == "share-revoke" || act == "share-revoked" {
+			t.Fatalf("B activity leaked owner share-management event %q", act)
+		}
+	}
+
+	// 5. All share, link, manage, and write operations are rejected for read-only sharee B (FILE-15.1 / SHR-01 / UI-01.2).
+	if r := callDrive("POST", "/api/v1/shares", cookieB, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"ro-d@example.test","permission":"read"}`, teamDocs)), jsonHdr); r.Code != 403 {
+		t.Fatalf("read-only B POST /shares expected 403, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/links", cookieB, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, specID)), jsonHdr); r.Code != 403 {
+		t.Fatalf("read-only B POST /links expected 403, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("GET", "/api/v1/links?fileId="+teamDocs, cookieB, nil, nil); r.Code != 200 || len(decodeJSON(t, r)["items"].([]any)) != 0 {
+		t.Fatalf("read-only B GET /links must return empty list without leaking owner links: %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PATCH", "/api/v1/shares/"+shareBID, cookieB, strings.NewReader(`{"permission":"write"}`), jsonHdr); r.Code != 404 {
+		t.Fatalf("read-only B PATCH own share expected 404, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("DELETE", "/api/v1/shares/"+shareDID, cookieB, nil, nil); r.Code != 404 {
+		t.Fatalf("read-only B DELETE other member share expected 404, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/folders", cookieB, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":"ForbiddenDir"}`, teamDocs)), jsonHdr); r.Code != 403 {
+		t.Fatalf("read-only B mkdir expected 403, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PATCH", "/api/v1/files/"+specID, cookieB, strings.NewReader(`{"name":"renamed.txt"}`), jsonHdr); r.Code != 403 {
+		t.Fatalf("read-only B rename expected 403, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("DELETE", "/api/v1/files/"+specID, cookieB, nil, nil); r.Code != 403 {
+		t.Fatalf("read-only B delete expected 403, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 6. Owner A retains full owner metadata & controls; revoking B immediately cuts off detail and browse access.
+	ownerDetail := decodeJSON(t, callDrive("GET", "/api/v1/files/"+teamDocs, cookieA, nil, nil))
+	if ownerDetail.b("sharedWithMe") || ownerDetail.n("shareCount") != 2 || ownerDetail.n("activeLinkCount") != 1 {
+		t.Fatalf("owner detail metadata mismatch: %v", ownerDetail)
+	}
+	if r := callDrive("DELETE", "/api/v1/shares/"+shareBID, cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("owner revoke B failed: %d %s", r.Code, r.Body.String())
+	}
+	for _, ep := range []string{"/api/v1/files/" + teamDocs, "/api/v1/files/" + specID, "/api/v1/files?parentId=" + teamDocs} {
+		if r := callDrive("GET", ep, cookieB, nil, nil); r.Code != 404 {
+			t.Fatalf("revoked B %s expected 404, got %d %s", ep, r.Code, r.Body.String())
+		}
+	}
+}

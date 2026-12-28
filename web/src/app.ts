@@ -182,6 +182,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   window.addEventListener('drivefolderstate',ev=>{
    const writable=(ev as CustomEvent<{writable?:boolean}>).detail?.writable!==false
    folderReadOnly=!writable
+   uploadBtn.hidden=folderReadOnly
    uploadBtn.disabled=folderReadOnly
    uploadBtn.setAttribute('aria-disabled',String(folderReadOnly))
    const tip=t(folderReadOnly?uploadReadOnlyTitle:uploadTitle)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {
   localURL, api, post, patch, del, list, query, response, idempotencyKey,
-  id, base, content, download, ApiError, type Entry, type Data, type LinkPolicy
+  id, base, filePath, content, download, ApiError, type Entry, type Data, type LinkPolicy
 } from './api'
 import {
   h, div, row, card, btn, go, form, input, select,
@@ -355,7 +355,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   else if(e.key==='ArrowLeft')step(-1,'key')
  }
  if(!previewOnly)tools.append(btn(downloadText,()=>download(src('download'),x.name),'outline'))
- if(!publicPath&&(!x.permission||x.permission==='owner'))tools.append(btn('分享|Share|共有',()=>share(x),'outline'))
+ if(!publicPath&&(!x.permission||x.permission==='owner')&&!x.shareRootId)tools.append(btn('分享|Share|共有',()=>share(x),'outline'))
  const error=(extra?:string)=>{
   const meta=x.kind==='file'&&Number.isFinite(Number(x.size))?size(x.size):''
   body.replaceChildren(h('div','stack mediaStatus',
@@ -787,6 +787,45 @@ function linkCopyButtons(r:Data,onInvalidated:()=>void){
 }
 
 export function share(x:Entry,onChanged?:()=>void){
+ if((x.permission&&x.permission!=='owner')||Boolean(x.shareRootId)){
+  const box=div(),d=modal('共享信息|Share info|共有情報',h('strong','wrap',x.name),box)
+  void load(box,async()=>{
+   const info=await api<Entry>(filePath(x.id))
+   const perm=String(info.permission||x.permission||'read')
+   const permText=t(perm==='write'?permission.write:permission.read)
+   const scopeText=t(info.shareScope==='root'
+    ?'直接共享给我的文件夹|Directly shared with me|自分に直接共有されたフォルダ'
+    :'继承自上级共享文件夹|Inherited from shared folder|親の共有フォルダから継承')
+   const boundary=perm==='read'
+    ?'只读权限：仅可查看、预览、下载或复制到个人空间，不能修改、删除、分享或管理成员；不占您的个人配额，归属文件夹所有者。|Read-only: you can view, preview, download, or copy to your own space; editing, deleting, sharing, and managing members are disabled. Does not use your personal quota (counted toward the folder owner).|読み取り専用：閲覧・プレビュー・ダウンロード・自分の領域へのコピーのみ可能で、変更・削除・共有・メンバー管理はできません。ご自身の容量は消費せず、フォルダ所有者に計上されます。'
+    :'读写权限：可在当前共享目录内新建、上传、编辑并还原本人删除项，不能移出共享根、分享或创建链接；在此上传计入文件夹所有者配额。|Read & write: you can create, upload, edit, and restore items you deleted within this shared folder, but cannot move items out, share, or create links. Uploads count toward the folder owner’s quota.|読み書き可能：この共有フォルダ内で作成・アップロード・編集および自分が削除した項目の復元が可能ですが、共有外への移動・共有・リンク作成はできません。アップロードはフォルダ所有者の容量に計上されます。'
+   const kids:Node[]=[
+    facts({ownerName:info.ownerName||x.ownerName||null,permission:permText,shareScope:scopeText,sharedAt:info.sharedAt||x.sharedAt||null}),
+    ...(typeof info.shareNote==='string'&&info.shareNote.trim()?[renderPlainShareNote(info.shareNote)]:[]),
+    hint(boundary)
+   ]
+   if(info.shareScope==='root'&&info.shareId){
+    const sid=String(info.shareId)
+    const leaveLabel='退出共享|Leave share|共有から退出'
+    const leaveConfirm=lang()==='en'
+     ?`Leave shared folder "${x.name}"? You will lose access to it; the original folder remains unaffected and the owner will be notified.`
+     :lang()==='ja'
+      ?`共有フォルダ「${x.name}」から退出しますか？アクセス権は失われますが、元のフォルダには影響せず、所有者に通知されます。`
+      :`确定退出共享文件夹「${x.name}」？退出后将无法再访问该文件夹，不影响原文件夹内容，所有者将收到通知。`
+    kids.push(row(btn(leaveLabel,()=>ask(leaveLabel,leaveConfirm,async()=>{
+     await del('/shares/'+id(sid))
+     toast(t(done))
+     onChanged?.()
+     window.dispatchEvent(new Event('fileschanged'))
+     d.close()
+    }),'danger'),btn(closeText,()=>d.close(),'outline')))
+   }else{
+    kids.push(row(btn(closeText,()=>d.close(),'primary')))
+   }
+   return kids
+  })
+  return
+ }
  const box=div(),d=modal('分享|Share|共有',h('strong','wrap',x.name),box)
  let clearCreated:(()=>void)|null=null
  let linksTabBtn:HTMLButtonElement|null=null
