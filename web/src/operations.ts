@@ -60,8 +60,24 @@ export const settingLabels={
   if(section==='media'&&typeof v.officeMaxBytes==='number'&&(v.officeMaxBytes<1048576||v.officeMaxBytes>268435456))throw Error(t('Office 在线预览上限须在 1 MiB 至 256 MiB 之间。|Office preview size limit must be between 1 MiB and 256 MiB.|Office プレビュー上限は 1 MiB ～ 256 MiB の範囲で指定してください。'))
   for(const n of Object.values(v))if(typeof n==='number'&&!Number.isSafeInteger(n))throw Error(t('请使用有效整数。|Enter a valid integer.|有効な整数を入力してください。'))
  }
+export function backupDirHint(code:string):string{
+ switch(code){
+  case 'not_configured':
+   return t('未配置独立的服务器备份目录（DRIVE_BACKUP）。请在宿主机挂载独立 0700 目录并配置 DRIVE_BACKUP 后重启服务。|No separate server backup directory (DRIVE_BACKUP) is configured. Mount an isolated 0700 directory, configure DRIVE_BACKUP, and restart the service.|独立したバックアップ先（DRIVE_BACKUP）が未設定です。0700の別ディレクトリをマウントして DRIVE_BACKUP を設定・再起動してください。')
+  case 'permissions':
+   return t('备份目录权限过宽，必须为服务运行用户独享的 0700 权限，请修正后重试。|Backup directory permissions are too permissive; it must be 0700 owned by the service user.|バックアップ先の権限が広すぎます。サービス実行ユーザー所有の0700に修正してください。')
+  case 'overlap':
+   return t('备份目录与状态目录或默认数据目录重叠，请改为互不嵌套的独立目录并重启服务。|Backup directory overlaps with DRIVE_STATE or BULK_DIR; configure a non-overlapping directory and restart.|バックアップ先が状態領域またはデータ領域と重複しています。独立した別ディレクトリへ変更して再起動してください。')
+  case 'invalid_path':
+  case 'not_dir':
+  case 'unreadable':
+   return t('DRIVE_BACKUP 路径无效、只读或不可读写，请核查挂载点、只读状态与 0700 属主权限。|DRIVE_BACKUP path is invalid, read-only, or not writable; verify the mount, read-only state, and 0700 ownership.|DRIVE_BACKUP が無効・読み取り専用・または読み書きできません。マウント、読み取り専用状態、0700所有権を確認してください。')
+  default:
+   return t('独立备份目录状态暂不可用，请检查服务器挂载与权限。|Backup directory is currently unavailable; verify server mount and permissions.|独立バックアップ先が現在利用できません。マウントと権限を確認してください。')
+ }
+}
 export function backups(signal?:AbortSignal){
- const area=div(),listBox=div(),guide=card(),autoBar=row(),pollStatus=hint(''),syncInfo=hint('')
+ const area=div(),dirAlertHost=div(),listBox=div(),guide=card(),autoBar=row(),pollStatus=hint(''),syncInfo=hint('')
  const srLive=h('span','srOnly')
  srLive.setAttribute('aria-live','polite')
  srLive.setAttribute('aria-atomic','true')
@@ -77,7 +93,19 @@ export function backups(signal?:AbortSignal){
  let fetchCtrl:AbortController|null=null,fetchIsAuto=false
  let lastSyncedAt:number|null=null,syncFailed=false,syncError=''
  let syncOpenModal:(()=>void)|null=null
- let selectedId='',snapshots:Data[]=[],lastGuideKey='',lastListKey=''
+ let selectedId='',snapshots:Data[]=[],lastGuideKey='',lastListKey='',lastDirAlertKey=''
+ const renderDirAlert=(bs:Data|null)=>{
+  const nextKey=bs&&bs.dirReady===false?`${bs.enabled===true?'1':'0'}:${String(bs.dirCode||'')}`:''
+  if(nextKey===lastDirAlertKey)return
+  lastDirAlertKey=nextKey
+  if(!bs||bs.dirReady!==false){dirAlertHost.replaceChildren();return}
+  const msg=bs.enabled===true
+   ?t('! 定期备份已开启，但独立备份目录当前不可用，新建备份将失败：|! Scheduled backups are enabled, but the backup directory is currently unavailable and new snapshots will fail: |! 定期バックアップは有効ですがバックアップ先が利用できず、新規バックアップは失敗します：')+backupDirHint(String(bs.dirCode||''))+t('（已有的「可用」快照记录仍保留，恢复请以实际备份介质与服务器命令校验为准。）| (Existing Ready snapshot records are preserved; verify actual backup media via server CLI before restoring.)|（既存の「利用可能」記録は保持されます。復元時は実メディアとサーバーコマンドで検証してください。）')
+   :t('! 独立备份目录当前不可用：|! Backup directory is currently unavailable: |! 独立バックアップ先が現在利用できません：')+backupDirHint(String(bs.dirCode||''))
+  const alertEl=h('p','error snapAlert wrap',msg)
+  alertEl.setAttribute('role','alert')
+  dirAlertHost.replaceChildren(alertEl)
+ }
  const states:Data={queued:'已排队|Queued|待機中',ready:'可用|Ready|利用可能',failed:'失败|Failed|失敗',running:'备份中|Running|実行中'}
  const announce=(text:string)=>{
   if(!text)return
@@ -353,12 +381,17 @@ export function backups(signal?:AbortSignal){
     picks[next]?.focus()
    })
    const verify=btn('校验|Verify|検証',async()=>{
-    const result=await post(backupPath+'/'+id(sid)+'/verify')
-    if(!result.verified)throw Error(t('校验未通过|Verification failed|検証失敗'))
-    toast(t('校验通过|Verified|検証済み')+' · '+size(result.size))
-    await update(false)
-    if(!document.querySelector('dialog[open]')&&(document.activeElement===document.body||document.activeElement===null||document.activeElement===verify)){
-     focusSnapshot(sid,'verify',true)
+    try{
+     const result=await post(backupPath+'/'+id(sid)+'/verify')
+     if(!result.verified)throw Error(t('校验未通过|Verification failed|検証失敗'))
+     toast(t('校验通过|Verified|検証済み')+' · '+size(result.size))
+     await update(false)
+     if(!document.querySelector('dialog[open]')&&(document.activeElement===document.body||document.activeElement===null||document.activeElement===verify)){
+      focusSnapshot(sid,'verify',true)
+     }
+    }catch(e){
+     void update(false)
+     throw e
     }
    },'outline')
    verify.dataset.snapRole='verify'
@@ -507,8 +540,9 @@ export function backups(signal?:AbortSignal){
    listBox.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   }
   try{
-   const res=await api<{items?:Data[]}>(backupPath,'GET',undefined,ctrl.signal)
+   const res=await api<{items?:Data[];backupStatus?:Data}>(backupPath,'GET',undefined,ctrl.signal)
    const items=Array.isArray(res?.items)?res.items:[]
+   const liveBs=(res?.backupStatus&&typeof res.backupStatus==='object'?res.backupStatus:null) as Data|null
    if(disposed||!area.isConnected||ctrl.signal.aborted)return
    if(seq!==requestSeq)return
    if(isAuto&&autoPaused)return
@@ -521,6 +555,7 @@ export function backups(signal?:AbortSignal){
    lastSyncedAt=reqStartedAt
    syncFailed=false
    syncError=''
+   renderDirAlert(liveBs)
    renderAutoBar()
    renderGuide()
    renderList()
@@ -577,16 +612,21 @@ export function backups(signal?:AbortSignal){
   }
  }
  const start=btn('立即备份|Back up now|今すぐバックアップ',async()=>{
-  const result=await post(backupPath)
-  if(!result.id||!result.status)throw Error(t('无法确认备份状态|Unknown backup status|状態不明'))
-  toast(result.status==='queued'||result.status==='running'
-   ?t('备份任务已加入后台队列（尚未完成校验），请在下方列表等待状态变为「可用」。|Backup job queued (not completed or verified yet). Watch the list below until status becomes Ready.|バックアップをキューに追加しました（未完了・未検証）。下の一覧で「利用可能」になるまでお待ちください。')
-   :t(states[result.status]||result.status))
-  await update(false)
+  try{
+   const result=await post(backupPath)
+   if(!result.id||!result.status)throw Error(t('无法确认备份状态|Unknown backup status|状態不明'))
+   toast(result.status==='queued'||result.status==='running'
+    ?t('备份任务已加入后台队列（尚未完成校验），请在下方列表等待状态变为「可用」。|Backup job queued (not completed or verified yet). Watch the list below until status becomes Ready.|バックアップをキューに追加しました（未完了・未検証）。下の一覧で「利用可能」になるまでお待ちください。')
+    :t(states[result.status]||result.status))
+   await update(false)
+  }catch(e){
+   void update(false)
+   throw e
+  }
  },'primary')
  const refreshBtn=btn('刷新|Refresh|更新',()=>update(false,true),'outline')
  signal?.addEventListener('abort',()=>{disposed=true;syncOpenModal=null;clearTimer();requestSeq++;fetchCtrl?.abort();fetchCtrl=null})
- area.append(autoBar,syncInfo,srLive,listBox,guide)
+ area.append(dirAlertHost,autoBar,syncInfo,srLive,listBox,guide)
  renderGuide(true)
  void update(false)
  return card(title('备份记录|Snapshots|バックアップ履歴'),row(start,refreshBtn),area)

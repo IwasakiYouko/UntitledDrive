@@ -535,6 +535,9 @@ func checkBackupDirEnv(hasPoolFS bool, poolDev uint64) (bool, bool, string, stri
 	if st.Mode().Perm()&0077 != 0 {
 		return false, false, "warn", "permissions", M{"mode": fmt.Sprintf("%04o", st.Mode().Perm())}
 	}
+	if st.Mode().Perm()&0700 != 0700 || checkDirAccess(bdir, backupAccessRW) != nil {
+		return false, false, "warn", "unreadable", M{}
+	}
 	for _, other := range []string{bulk.Name(), resolvedStateDir()} {
 		if other == "" {
 			continue

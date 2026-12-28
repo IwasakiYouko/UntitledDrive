@@ -952,7 +952,7 @@ func policyCheck(section string, v M) {
 			bad()
 		}
 		if v.b("enabled") {
-			backupRoot()
+			backupRootWritable()
 		}
 	case "access":
 		for k, raw := range v {

@@ -3498,3 +3498,230 @@ func TestNonDefaultActivePoolRestartResidualSentinelGuard(t *testing.T) {
 		t.Fatalf("healthy retired pool directory expected removed, err=%v", err)
 	}
 }
+
+func TestBackupDirUnavailableManualScheduledAndPrevReadyProtection(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "bk-unavail-sup", "superadmin", 64<<20)
+	stateDir := filepath.Join(root, "postgres", "state")
+	backupDir := filepath.Join(root, "backup-vol")
+	movedDir := filepath.Join(root, "backup-vol-detached")
+	if err := os.MkdirAll(backupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(backupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRIVE_STATE", stateDir)
+	t.Setenv("DRIVE_BACKUP", backupDir)
+
+	prevAccess := checkDirAccess
+	t.Cleanup(func() {
+		checkDirAccess = prevAccess
+		_ = os.Chmod(backupDir, 0700)
+		_ = os.Chmod(movedDir, 0700)
+	})
+
+	// Seed a synthetic file so snapshots include real sealed blob data.
+	fb, fct := multipartBody(t, "", "bk-note.txt", []byte("backup-unavail-payload"))
+	if up := callDrive("POST", "/api/v1/files", superCookie, fb, map[string]string{"Content-Type": fct}); up.Code != 200 {
+		t.Fatalf("upload seed file: %d %s", up.Code, up.Body.String())
+	}
+
+	// Enable scheduled backups while DRIVE_BACKUP is healthy 0700.
+	cfg0 := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/backup", superCookie, nil, nil))
+	enRec := callDrive("PATCH", "/api/v1/admin/settings/backup", superCookie,
+		strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"enabled":true,"intervalHours":1,"retainDays":7}}`, cfg0.n("version"))), jsonHdr)
+	if enRec.Code != 200 {
+		t.Fatalf("enable backup settings: %d %s", enRec.Code, enRec.Body.String())
+	}
+
+	// Create two valid ready snapshots via the real HTTP queue + worker step: snapOld (expired) and snapPrev (latest ready).
+	qOld := callDrive("POST", "/api/v1/admin/backup", superCookie, strings.NewReader(`{}`), jsonHdr)
+	if qOld.Code != 200 {
+		t.Fatalf("queue snapOld: %d %s", qOld.Code, qOld.Body.String())
+	}
+	snapOld := decodeJSON(t, qOld).s("id")
+	runBackupWorkerStep()
+	if st := d.one("select status from snapshots where id=$1", snapOld).s("status"); st != "ready" {
+		t.Fatalf("expected snapOld ready, got %s", st)
+	}
+
+	qPrev := callDrive("POST", "/api/v1/admin/backup", superCookie, strings.NewReader(`{}`), jsonHdr)
+	if qPrev.Code != 200 {
+		t.Fatalf("queue snapPrev: %d %s", qPrev.Code, qPrev.Body.String())
+	}
+	snapPrev := decodeJSON(t, qPrev).s("id")
+	runBackupWorkerStep()
+	if st := d.one("select status from snapshots where id=$1", snapPrev).s("status"); st != "ready" {
+		t.Fatalf("expected snapPrev ready, got %s", st)
+	}
+
+	// Age snapOld past retainDays (15d) and age snapPrev past both intervalHours (2h) and weekly re-verify (8d).
+	d.rows("update snapshots set created=now()-interval '15 days', verified=now()-interval '10 days' where id=$1", snapOld)
+	d.rows("update snapshots set created=now()-interval '2 hours', verified=now()-interval '8 days' where id=$1", snapPrev)
+
+	// 1. Detach/remove DRIVE_BACKUP directory after backup is already enabled.
+	if err := os.Rename(backupDir, movedDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Manual POST /admin/backup must reject with 503 backup, never queue or leak host path.
+	manMissing := callDrive("POST", "/api/v1/admin/backup", superCookie, strings.NewReader(`{}`), jsonHdr)
+	if manMissing.Code != 503 || decodeJSON(t, manMissing).s("code") != "backup" || strings.Contains(manMissing.Body.String(), root) {
+		t.Fatalf("manual backup with missing dir expected 503 backup without host path, got %d %s", manMissing.Code, manMissing.Body.String())
+	}
+	if cnt := d.one("select count(*) n from snapshots").n("n"); cnt != 2 {
+		t.Fatalf("rejected manual backup must not insert snapshot row, got count=%d", cnt)
+	}
+
+	// Keeping enabled=true via PATCH must also reject with 503 backup.
+	cfg1 := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/backup", superCookie, nil, nil))
+	if bs, ok := cfg1["backupStatus"].(map[string]any); !ok || bs["enabled"] != true || bs["dirReady"] != false || bs["dirCode"] != "unreadable" {
+		t.Fatalf("GET /admin/settings/backup expected enabled=true dirReady=false dirCode=unreadable, got %v", cfg1)
+	}
+	rePatch := callDrive("PATCH", "/api/v1/admin/settings/backup", superCookie,
+		strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"enabled":true,"intervalHours":2,"retainDays":7}}`, cfg1.n("version"))), jsonHdr)
+	if rePatch.Code != 503 || decodeJSON(t, rePatch).s("code") != "backup" {
+		t.Fatalf("PATCH enabled=true while dir missing expected 503 backup, got %d %s", rePatch.Code, rePatch.Body.String())
+	}
+
+	// Online verify while dir missing must fail cleanly without altering snapPrev status.
+	vMiss := callDrive("POST", "/api/v1/admin/backup/"+snapPrev+"/verify", superCookie, nil, nil)
+	if vMiss.Code != 503 || decodeJSON(t, vMiss).s("code") != "backup" {
+		t.Fatalf("verify while dir missing expected 503 backup, got %d %s", vMiss.Code, vMiss.Body.String())
+	}
+	if st := d.one("select status from snapshots where id=$1", snapPrev).s("status"); st != "ready" {
+		t.Fatalf("verify failure on unavailable dir must preserve snapPrev ready, got %s", st)
+	}
+
+	// Scheduled worker tick 1: queues a new snapshot, fails it with clear reason, never marks ready, preserves snapPrev & snapOld.
+	beforeNotif := d.one("select count(*) n from notifications where uid='bk-unavail-sup'").n("n")
+	runBackupWorkerStep()
+	afterNotif := d.one("select count(*) n from notifications where uid='bk-unavail-sup'").n("n")
+	if afterNotif <= beforeNotif {
+		t.Fatalf("expected superadmin failure notification on failed scheduled backup, before=%d after=%d", beforeNotif, afterNotif)
+	}
+	latestRow := d.one("select id,status,error from snapshots order by created desc limit 1")
+	if latestRow.s("id") == snapPrev || latestRow.s("status") != "failed" || latestRow.s("error") == "" {
+		t.Fatalf("scheduled backup with missing dir expected new failed row with error, got %v", latestRow)
+	}
+	if st := d.one("select status from snapshots where id=$1", snapPrev).s("status"); st != "ready" {
+		t.Fatalf("tick 1 must preserve previous ready snapshot snapPrev, got %s", st)
+	}
+
+	// Scheduled worker tick 2 (within intervalHours=1): reaches weekly re-verify + retention; must NOT downgrade snapPrev or delete snapOld!
+	runBackupWorkerStep()
+	if cnt := d.one("select count(*) n from snapshots").n("n"); cnt != 3 {
+		t.Fatalf("tick 2 within intervalHours must not queue extra row or delete snapOld, got count=%d", cnt)
+	}
+	if st := d.one("select status from snapshots where id=$1", snapPrev).s("status"); st != "ready" {
+		t.Fatalf("tick 2 weekly re-verify on unavailable dir must NOT mark snapPrev failed, got %s", st)
+	}
+	if st := d.one("select status from snapshots where id=$1", snapOld).s("status"); st != "ready" {
+		t.Fatalf("tick 2 on unavailable dir must preserve snapOld, got %s", st)
+	}
+
+	// Dashboard & GET /admin/backup must surface both dirReady=false and latest failed while preserving lastBackup.
+	dashMiss := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil))
+	bsDash, ok := dashMiss["backupStatus"].(map[string]any)
+	latestDash, lok := bsDash["latest"].(map[string]any)
+	if !ok || !lok || dashMiss["lastBackup"] == nil || bsDash["dirReady"] != false || bsDash["dirCode"] != "unreadable" || latestDash["status"] != "failed" {
+		t.Fatalf("dashboard must preserve lastBackup while reporting dirReady=false & latest failed: %v", dashMiss)
+	}
+	listMiss := decodeJSON(t, callDrive("GET", "/api/v1/admin/backup", superCookie, nil, nil))
+	if bsList, ok := listMiss["backupStatus"].(map[string]any); !ok || bsList["dirReady"] != false || bsList["dirCode"] != "unreadable" {
+		t.Fatalf("GET /admin/backup must report live backupStatus dirReady=false: %v", listMiss)
+	}
+
+	// 2. Restore directory with overly-permissive mode 0755 -> dirReady=false (permissions), manual backup returns 503 backup (not 403 forbidden).
+	if err := os.Rename(movedDir, backupDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(backupDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	listPerm := decodeJSON(t, callDrive("GET", "/api/v1/admin/backup", superCookie, nil, nil))
+	if bsPerm, ok := listPerm["backupStatus"].(map[string]any); !ok || bsPerm["dirReady"] != false || bsPerm["dirCode"] != "permissions" {
+		t.Fatalf("0755 backup dir expected dirReady=false dirCode=permissions, got %v", listPerm)
+	}
+	manPerm := callDrive("POST", "/api/v1/admin/backup", superCookie, strings.NewReader(`{}`), jsonHdr)
+	if manPerm.Code != 503 || decodeJSON(t, manPerm).s("code") != "backup" {
+		t.Fatalf("0755 backup dir manual POST expected 503 backup, got %d %s", manPerm.Code, manPerm.Body.String())
+	}
+	runBackupWorkerStep()
+	if st := d.one("select status from snapshots where id=$1", snapPrev).s("status"); st != "ready" {
+		t.Fatalf("0755 backup dir worker tick must preserve snapPrev ready, got %s", st)
+	}
+
+	// 3. Read-only mode (0500) and simulated :ro mount (0700 + EROFS on write): reject writes, keep read-only verify & preserve snapshots.
+	if err := os.Chmod(backupDir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	list0500 := decodeJSON(t, callDrive("GET", "/api/v1/admin/backup", superCookie, nil, nil))
+	if bs0500, ok := list0500["backupStatus"].(map[string]any); !ok || bs0500["dirReady"] != false || bs0500["dirCode"] != "unreadable" {
+		t.Fatalf("0500 backup dir expected dirReady=false dirCode=unreadable, got %v", list0500)
+	}
+	man0500 := callDrive("POST", "/api/v1/admin/backup", superCookie, strings.NewReader(`{}`), jsonHdr)
+	if man0500.Code != 503 || decodeJSON(t, man0500).s("code") != "backup" {
+		t.Fatalf("0500 backup dir manual POST expected 503 backup, got %d %s", man0500.Code, man0500.Body.String())
+	}
+	if vRO := callDrive("POST", "/api/v1/admin/backup/"+snapPrev+"/verify", superCookie, nil, nil); vRO.Code != 200 || !decodeJSON(t, vRO).b("verified") {
+		t.Fatalf("read-only 0500 backup dir must still allow snapshot verify, got %d %s", vRO.Code, vRO.Body.String())
+	}
+
+	if err := os.Chmod(backupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	d.rows("update snapshots set verified=now()-interval '8 days' where id=$1", snapPrev)
+	resolvedBackupDir, err := filepath.EvalSymlinks(backupDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkDirAccess = func(path string, mode uint32) error {
+		if path == resolvedBackupDir && mode&2 != 0 {
+			return syscall.EROFS
+		}
+		return prevAccess(path, mode)
+	}
+	listEROFS := decodeJSON(t, callDrive("GET", "/api/v1/admin/backup", superCookie, nil, nil))
+	if bsRO, ok := listEROFS["backupStatus"].(map[string]any); !ok || bsRO["dirReady"] != false || bsRO["dirCode"] != "unreadable" {
+		t.Fatalf("EROFS backup dir expected dirReady=false dirCode=unreadable, got %v", listEROFS)
+	}
+	manEROFS := callDrive("POST", "/api/v1/admin/backup", superCookie, strings.NewReader(`{}`), jsonHdr)
+	if manEROFS.Code != 503 || decodeJSON(t, manEROFS).s("code") != "backup" {
+		t.Fatalf("EROFS backup dir manual POST expected 503 backup, got %d %s", manEROFS.Code, manEROFS.Body.String())
+	}
+	runBackupWorkerStep()
+	if st := d.one("select status from snapshots where id=$1", snapPrev).s("status"); st != "ready" {
+		t.Fatalf("EROFS worker tick must keep snapPrev ready, got %s", st)
+	}
+	if d.one("select id from snapshots where id=$1", snapOld) == nil {
+		t.Fatal("EROFS worker tick must not delete expired snapOld row when backup dir is read-only")
+	}
+
+	// 4. Restore writable 0700 access: snapPrev verifies intact, new manual snapshot succeeds, and disabling backup works even when DRIVE_BACKUP is unset.
+	checkDirAccess = prevAccess
+	if vOk := callDrive("POST", "/api/v1/admin/backup/"+snapPrev+"/verify", superCookie, nil, nil); vOk.Code != 200 || !decodeJSON(t, vOk).b("verified") {
+		t.Fatalf("recovered backup dir must verify preserved snapPrev, got %d %s", vOk.Code, vOk.Body.String())
+	}
+	qRec := callDrive("POST", "/api/v1/admin/backup", superCookie, strings.NewReader(`{}`), jsonHdr)
+	if qRec.Code != 200 {
+		t.Fatalf("recovered manual POST /admin/backup failed: %d %s", qRec.Code, qRec.Body.String())
+	}
+	snapRecovered := decodeJSON(t, qRec).s("id")
+	runBackupWorkerStep()
+	if st := d.one("select status from snapshots where id=$1", snapRecovered).s("status"); st != "ready" {
+		t.Fatalf("recovered snapshot expected ready, got %s", st)
+	}
+
+	t.Setenv("DRIVE_BACKUP", "")
+	cfgUnset := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/backup", superCookie, nil, nil))
+	if bsU, ok := cfgUnset["backupStatus"].(map[string]any); !ok || bsU["dirReady"] != false || bsU["dirCode"] != "not_configured" {
+		t.Fatalf("unset DRIVE_BACKUP expected dirReady=false dirCode=not_configured, got %v", cfgUnset)
+	}
+	disRec := callDrive("PATCH", "/api/v1/admin/settings/backup", superCookie,
+		strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"enabled":false,"intervalHours":1,"retainDays":7}}`, cfgUnset.n("version"))), jsonHdr)
+	if disRec.Code != 200 {
+		t.Fatalf("superadmin must be able to disable scheduled backup while DRIVE_BACKUP is unavailable, got %d %s", disRec.Code, disRec.Body.String())
+	}
+}

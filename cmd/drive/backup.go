@@ -35,6 +35,12 @@ type snapshotAsset struct {
 
 var hexSHA256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var linkFile = os.Link
+var checkDirAccess = syscall.Access
+
+const (
+	backupAccessRO uint32 = 5 // R_OK | X_OK
+	backupAccessRW uint32 = 7 // R_OK | W_OK | X_OK
+)
 
 func installStagedFile(src, dst string) error {
 	err := linkFile(src, dst)
@@ -76,21 +82,47 @@ func backupRoot() string {
 		fail(503, "backup", "请配置独立的备份目录")
 	}
 	dir, e := filepath.EvalSymlinks(p)
-	must(e)
-	st, e := os.Stat(dir)
-	must(e)
-	if !st.IsDir() || st.Mode().Perm()&0077 != 0 {
-		deny()
+	if e != nil {
+		fail(503, "backup", "备份目录不可用，请核查挂载点与权限")
 	}
-	for _, p := range []string{bulk.Name(), resolvedStateDir()} {
-		if p == "" {
+	if dir == "/" {
+		fail(503, "backup", "请配置独立的备份目录")
+	}
+	st, e := os.Stat(dir)
+	if e != nil {
+		fail(503, "backup", "备份目录不可用，请核查挂载点与权限")
+	}
+	if !st.IsDir() {
+		fail(503, "backup", "备份目录路径不是有效目录，请核查挂载点与配置")
+	}
+	if st.Mode().Perm()&0077 != 0 {
+		fail(503, "backup", "备份目录权限过宽，必须为 0700")
+	}
+	if st.Mode().Perm()&0500 != 0500 || checkDirAccess(dir, backupAccessRO) != nil {
+		fail(503, "backup", "备份目录不可读取，请核查挂载点与属主权限")
+	}
+	for _, other := range []string{bulk.Name(), resolvedStateDir()} {
+		if other == "" {
 			continue
 		}
-		p, e = filepath.EvalSymlinks(p)
-		must(e)
-		if strings.HasPrefix(dir+"/", p+"/") || strings.HasPrefix(p+"/", dir+"/") {
-			bad()
+		resolved, re := filepath.EvalSymlinks(other)
+		if re != nil {
+			fail(503, "backup", "备份目录校验失败，无法核对存储或状态目录路径")
 		}
+		if strings.HasPrefix(dir+"/", resolved+"/") || strings.HasPrefix(resolved+"/", dir+"/") {
+			fail(503, "backup", "备份目录不可与状态目录或数据目录重叠")
+		}
+	}
+	return dir
+}
+func backupRootWritable() string {
+	dir := backupRoot()
+	st, e := os.Stat(dir)
+	if e != nil || !st.IsDir() {
+		fail(503, "backup", "备份目录不可用，请核查挂载点与权限")
+	}
+	if st.Mode().Perm()&0700 != 0700 || checkDirAccess(dir, backupAccessRW) != nil {
+		fail(503, "backup", "备份目录不可写入，请核查挂载点、只读状态与 0700 属主权限")
 	}
 	return dir
 }
@@ -132,7 +164,7 @@ func (d *db) snapshot(key string) int64 {
 	if !simple.MatchString(key) {
 		bad()
 	}
-	root := backupRoot()
+	root := backupRootWritable()
 	if _, err := os.Lstat(filepath.Join(root, key)); !os.IsNotExist(err) {
 		conflict()
 	}
@@ -680,16 +712,20 @@ func (d *db) restoreSnapshotWithRollback(key string) func() {
 func (c *request) backup(p []string) any {
 	c.super()
 	if c.method == "GET" {
-		return list(c.rows(`select id,status,size,created "createdAt",verified "verifiedAt",error from snapshots order by created desc`))
+		return M{
+			"items":        c.rows(`select id,status,size,created "createdAt",verified "verifiedAt",error from snapshots order by created desc`),
+			"backupStatus": c.backupStatusSummary(),
+		}
 	}
 	if c.method != "POST" {
 		bad()
 	}
-	backupRoot()
 	if p[1] == "" {
+		backupRootWritable()
 		return c.one("insert into snapshots(id,status) values($1,'queued') returning id,status", id())
 	}
 	if p[2] == "verify" {
+		backupRoot()
 		size := inspectSnapshot(p[1], nil, "")
 		c.rows("update snapshots set verified=now() where id=$1", p[1])
 		return M{"size": size, "verified": true}
@@ -700,58 +736,76 @@ func (c *request) backup(p []string) any {
 func backupWorker() {
 	for {
 		time.Sleep(30 * time.Second)
-		func() {
-			var key string
-			defer func() {
-				if recover() != nil && key != "" {
-					func() {
-						defer func() { recover() }()
-						d := connect()
-						defer d.close()
-						d.rows("begin")
-						d.rows("update snapshots set status='failed',error='校验或备份失败' where id=$1", key)
-						d.notifyRole("superadmin", "定时备份或快照校验失败，请前往「存储与灾备」排查")
-						d.rows("commit")
-						d.flushNotifications()
-					}()
+		runBackupWorkerStep()
+	}
+}
+func runBackupWorkerStep() {
+	var key string
+	defer func() {
+		if r := recover(); r != nil && key != "" {
+			errMsg := "校验或备份失败"
+			switch p := r.(type) {
+			case problem:
+				if (p.code == "backup" || p.code == "integrity") && p.msg != "" {
+					errMsg = p.msg
 				}
+			case problemDetail:
+				if (p.code == "backup" || p.code == "integrity") && p.msg != "" {
+					errMsg = p.msg
+				}
+			}
+			func() {
+				defer func() { recover() }()
+				d := connect()
+				defer d.close()
+				d.rows("begin")
+				d.rows("update snapshots set status='failed',error=$2 where id=$1", key, errMsg)
+				d.notifyRole("superadmin", "定时备份或快照校验失败，请前往「存储与灾备」排查")
+				d.rows("commit")
+				d.flushNotifications()
 			}()
-			d := connect()
-			defer d.close()
-			cfg := d.settings("backup")
-			if cfg.b("enabled") {
-				d.rows("insert into snapshots(id,status) select $1,'queued' where not exists(select from snapshots where created>now()-make_interval(hours=>$2))", id(), cfg.n("intervalHours"))
-			}
-			d.rows("begin isolation level repeatable read")
-			d.rows("select pg_advisory_xact_lock(915277)")
-			j := d.one("select id from snapshots where status='queued' order by created limit 1 for update skip locked")
-			if j != nil {
-				key = j.s("id")
-				size := d.snapshot(key)
-				inspectSnapshot(key, nil, "")
-				d.rows("update snapshots set status='ready',size=$2,verified=now() where id=$1", key, size)
-			}
-			d.rows("commit")
+		}
+	}()
+	d := connect()
+	defer d.close()
+	cfg := d.settings("backup")
+	if cfg.b("enabled") {
+		d.rows("insert into snapshots(id,status) select $1,'queued' where not exists(select from snapshots where created>now()-make_interval(hours=>$2))", id(), cfg.n("intervalHours"))
+	}
+	d.rows("begin isolation level repeatable read")
+	d.rows("select pg_advisory_xact_lock(915277)")
+	j := d.one("select id from snapshots where status='queued' order by created limit 1 for update skip locked")
+	if j != nil {
+		key = j.s("id")
+		size := d.snapshot(key)
+		inspectSnapshot(key, nil, "")
+		d.rows("update snapshots set status='ready',size=$2,verified=now() where id=$1", key, size)
+	}
+	d.rows("commit")
+	key = ""
+	if cfg.b("enabled") {
+		// Verify backup directory availability before touching any existing ready snapshot status.
+		backupRoot()
+		if v := d.one("select id from snapshots where status='ready' and verified<now()-interval '7 days' order by verified limit 1"); v != nil {
+			key = v.s("id")
+			inspectSnapshot(key, nil, "")
+			d.rows("update snapshots set verified=now() where id=$1", key)
 			key = ""
-			if cfg.b("enabled") {
-				if v := d.one("select id from snapshots where status='ready' and verified<now()-interval '7 days' order by verified limit 1"); v != nil {
-					key = v.s("id")
-					inspectSnapshot(key, nil, "")
-					d.rows("update snapshots set verified=now() where id=$1", key)
-					key = ""
+		}
+		expired := d.rows("select id from snapshots where status='ready' and created<now()-make_interval(days=>$1) and id<>(select id from snapshots where status='ready' order by created desc limit 1)", cfg.n("retainDays"))
+		if len(expired) > 0 {
+			root := backupRootWritable()
+			for _, s := range expired {
+				if !simple.MatchString(s.s("id")) {
+					continue
 				}
-				for _, s := range d.rows("select id from snapshots where status='ready' and created<now()-make_interval(days=>$1) and id<>(select id from snapshots where status='ready' order by created desc limit 1)", cfg.n("retainDays")) {
-					if !simple.MatchString(s.s("id")) {
-						continue
-					}
-					dir := filepath.Join(backupRoot(), s.s("id"))
-					if _, e := os.Lstat(filepath.Join(dir, "seal")); e == nil {
-						inspectSnapshot(s.s("id"), nil, "")
-						must(os.RemoveAll(dir))
-						d.rows("delete from snapshots where id=$1", s.s("id"))
-					}
+				dir := filepath.Join(root, s.s("id"))
+				if _, e := os.Lstat(filepath.Join(dir, "seal")); e == nil {
+					inspectSnapshot(s.s("id"), nil, "")
+					must(os.RemoveAll(dir))
+					d.rows("delete from snapshots where id=$1", s.s("id"))
 				}
 			}
-		}()
+		}
 	}
 }

@@ -9,7 +9,7 @@ import {
   lazyChunk, lazyMount, type PageLang, type Child, type Action
 } from './ui'
 
-import {transfers,transfersLabel,verification,audit,adminVisits,backups,smtpPanel, checkPolicy, limits, settingLabels} from './operations'
+import {transfers,transfersLabel,verification,audit,adminVisits,backups,backupDirHint,smtpPanel, checkPolicy, limits, settingLabels} from './operations'
 export {adminPages}
 const openPermissions=(uids:string[],opts?:{subject?:HTMLElement;onDone?:()=>unknown})=>lazyChunk(()=>import('./access')).then(m=>m.permissions(uids,opts))
 const root=()=>state.user?.role==='superadmin'
@@ -211,22 +211,6 @@ function createByteControl(opts:ByteControlOpts){
 const edit='编辑|Edit|編集',add='添加|Add|追加',disabled='服务器尚未启用此功能|Unavailable on this server|このサーバーでは利用できません'
 const unknownCap='未知|Unknown|不明'
 const capSize=(n:unknown)=>typeof n==='number'&&Number.isFinite(n)?size(n):t(unknownCap)
-function backupDirHint(code:string):string{
- switch(code){
-  case 'not_configured':
-   return t('未配置独立的服务器备份目录（DRIVE_BACKUP）。请在宿主机挂载独立 0700 目录并配置 DRIVE_BACKUP 重启服务后再开启。|No separate server backup directory (DRIVE_BACKUP) is configured. Mount an isolated 0700 directory, configure DRIVE_BACKUP, and restart before enabling.|独立したバックアップ先（DRIVE_BACKUP）が未設定です。0700の別ディレクトリをマウントして設定・再起動してから有効化してください。')
-  case 'permissions':
-   return t('备份目录权限过宽，必须为服务运行用户独享的 0700 权限，请修正后重试。|Backup directory permissions are too permissive; it must be 0700 owned by the service user.|バックアップ先の権限が広すぎます。サービス実行ユーザー所有の0700に修正してください。')
-  case 'overlap':
-   return t('备份目录与状态目录或默认数据目录重叠，请改为互不嵌套的独立目录并重启服务。|Backup directory overlaps with DRIVE_STATE or BULK_DIR; configure a non-overlapping directory and restart.|バックアップ先が状態領域またはデータ領域と重複しています。独立した別ディレクトリへ変更して再起動してください。')
-  case 'invalid_path':
-  case 'not_dir':
-  case 'unreadable':
-   return t('DRIVE_BACKUP 路径无效或不可读写，请核查挂载点与属主权限。|DRIVE_BACKUP path is invalid or unreadable; verify the mount and ownership.|DRIVE_BACKUP が無効または読み書きできません。マウントと所有権を確認してください。')
-  default:
-   return t('独立备份目录状态暂不可用，请检查服务器挂载与权限。|Backup directory is currently unavailable; verify server mount and permissions.|独立バックアップ先が現在利用できません。マウントと権限を確認してください。')
- }
-}
 const poolUsedLabel='文件与副本已用|Files & copies used|ファイル・コピー使用量'
 function poolEffectiveStatus(p:Data):string{
  const rawSt=String(p.effectiveStatus||p.status||'active')
@@ -976,8 +960,14 @@ function settings(key:string,onSaved?:()=>void){
    topNotices.push(risk)
   }
   if(bs&&bs.dirReady===false){
-   const dirWarn=h('p','envNotice wrap',backupDirHint(String(bs.dirCode||'')))
-   topNotices.push(dirWarn)
+   if(values.enabled===true){
+    const dirAlert=h('p','error snapAlert wrap',t('! 定期备份已开启，但独立备份目录当前不可用：|! Scheduled backups are enabled, but the backup directory is unavailable: |! 定期バックアップは有効ですがバックアップ先が利用できません：')+backupDirHint(String(bs.dirCode||'')))
+    dirAlert.role='alert'
+    topNotices.push(dirAlert)
+   }else{
+    const dirWarn=h('p','envNotice wrap',backupDirHint(String(bs.dirCode||'')))
+    topNotices.push(dirWarn)
+   }
   }else if(bs&&bs.sameDisk===true){
    topNotices.push(h('p','envNotice wrap',t('! 同盘提示：备份目录与默认存储池位于同一文件系统，同盘只能防误操作，无法防止整盘故障。|! Same-disk notice: the backup directory shares the same filesystem as the default pool; same-disk copies protect against accidental deletion only, not disk failure.|! 同一ディスクの注意：バックアップ先は既定プールと同一ファイルシステムです。誤操作のみ防げますが、ディスク故障は防げません。')))
   }
@@ -989,7 +979,7 @@ function settings(key:string,onSaved?:()=>void){
     topNotices.push(fAlert)
    }else if(Number(bs.queued||0)>0){
     topNotices.push(h('p','envNotice wrap',t('备份任务正在后台排队或执行中（尚未完成校验），请在下方列表等待状态变为「可用」。|A backup job is queued or running in the background (not completed or verified yet). Watch the list below until Ready.|バックアップが待機または実行中です（未完了・未検証）。下の一覧で「利用可能」になるまでお待ちください。')))
-   }else if(!latest){
+   }else if(!latest&&bs.dirReady!==false){
     topNotices.push(h('p','envNotice wrap',t('定期备份设置已生效，但尚未生成任何可用快照（后台将按计划执行，也可点击下方「立即备份」立即排队）。|Scheduled backup settings are active, but no ready snapshot exists yet (runs on schedule, or click Back up now below).|定期バックアップ設定は有効ですが、利用可能なスナップショットはまだありません。定期実行を待つか下の「今すぐバックアップ」を実行してください。')))
    }
   }
@@ -3331,16 +3321,20 @@ export function admin(key:string,signal?:AbortSignal){
     banners.push(card(risk,root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
    }else if(data.backup===true&&bs){
     const latest=(bs.latest&&typeof bs.latest==='object'?bs.latest:null) as Data|null
-    const latestFailed=latest?.status==='failed'&&(!data.lastBackup||String(latest.createdAt||'')>=String(data.lastBackup.created||''))
+    const latestMs=Date.parse(String(latest?.createdAt||''))
+    const lastMs=Date.parse(String(data.lastBackup?.created||''))
+    const latestFailed=latest?.status==='failed'&&(!data.lastBackup||!Number.isFinite(latestMs)||!Number.isFinite(lastMs)||latestMs>=lastMs)
     if(bs.dirReady===false){
      const dirAlert=h('p','error snapAlert wrap',t('! 定期备份已开启，但独立备份目录当前不可用：|! Scheduled backups are enabled, but the backup directory is unavailable: |! 定期バックアップは有効ですがバックアップ先が利用できません：')+backupDirHint(String(bs.dirCode||'')))
      dirAlert.role='alert'
      banners.push(card(dirAlert,root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
-    }else if(latestFailed){
-     const failAlert=h('p','error snapAlert wrap',t('! 最近一次备份失败：|! Latest backup failed: |! 直近のバックアップに失敗しました：')+String(latest.error||t('校验或备份失败|Backup or verification failed|バックアップまたは検証に失敗')))
+    }
+    if(latestFailed){
+     const failAlert=h('p','error snapAlert wrap',t('! 最近一次备份失败：|! Latest backup failed: |! 直近のバックアップに失敗しました：')+String(latest?.error||t('校验或备份失败|Backup or verification failed|バックアップまたは検証に失敗')))
      failAlert.role='alert'
      banners.push(card(failAlert,root()&&link('前往存储与灾备排查|Inspect in Storage and recovery|ストレージと復旧で確認','admin/storage','outline')))
-    }else if(!data.lastBackup){
+    }
+    if(bs.dirReady!==false&&!latestFailed&&!data.lastBackup){
      const notice=Number(bs.queued||0)>0
       ?t('定期备份已开启，首份备份快照正在后台排队或执行中（尚未完成校验），请勿视为已备份成功。|Scheduled backups are enabled; the first snapshot is queued or running in the background (not completed or verified yet).|定期バックアップは有効で、初回スナップショットが待機または実行中です（まだ完了・検証されていません）。')
       :t('定期备份计划已保存生效，但尚未生成任何可用快照（后台将按间隔执行，也可前往「存储与灾备」点击「立即备份」）。|Backup schedule is saved and active, but no ready snapshot exists yet (runs on schedule, or click Back up now in Storage and recovery).|定期バックアップ設定は有効ですが、利用可能なスナップショットはまだありません。「ストレージと復旧」で「今すぐバックアップ」を実行できます。')
