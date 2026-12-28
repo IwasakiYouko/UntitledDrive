@@ -717,7 +717,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   const pathMeta=loc?h('small','muted ellipsis entryPath',h('span','srOnly',t('位置：|Location: |場所：')),loc):null
   const mobileMeta=h('small','mobile muted',isSelected?h('span','selectChip','✓ '+t('已选|Selected|選択中')):null,caption)
-  name.append(h('span','ellipsis',(x.favorite?'★ ':'')+x.name),pathMeta,mobileMeta)
+  name.append(h('span','ellipsis',(x.favorite?'★ ':'')+x.name),...(pathMeta?[pathMeta]:[]),mobileMeta)
   const moreBtn=btn('•••',()=>menu(x,moreBtn),'icon rowAction',detail)
   moreBtn.dataset.rowAction='1'
   moreBtn.addEventListener('pointerdown',e=>e.stopPropagation())
