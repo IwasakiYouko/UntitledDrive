@@ -1912,7 +1912,13 @@ function usersPanel(signal?:AbortSignal){
  let pendingFocus:{uid:string;action:string}|null=null
 
  const ops=row()
- if(root())ops.append(btn('批量协议权限|Batch permissions|権限の一括変更',()=>openPermissions([...chosen],{onDone:()=>fetchPage(false)}),'outline'))
+ const batchPermBase='批量协议权限|Batch permissions|権限の一括変更'
+ const batchPermBtn=root()?btn(batchPermBase,()=>openPermissions([...chosen],{onDone:()=>fetchPage(false)}),'outline'):null
+ const syncBatchPermBtn=()=>{
+  if(!batchPermBtn)return
+  batchPermBtn.textContent=chosen.size>0?`${t(batchPermBase)} (${chosen.size})`:t(batchPermBase)
+ }
+ if(batchPermBtn)ops.append(batchPermBtn)
  ops.append(btn('存储用户组与规则|Storage groups & rules|保存先グループとルール',()=>openPoolRulesModal(signal,()=>fetchPage(false)),'outline'))
  ops.append(btn(add,()=>editUser(undefined,()=>fetchPage(false)),'primary'),link(adminPages.invites,'admin/invites','outline'))
 
@@ -2034,6 +2040,7 @@ function usersPanel(signal?:AbortSignal){
 
  const renderRows=(rows:Data[])=>{
   updateTabStates()
+  syncBatchPermBtn()
   renderPager()
   table.replaceChildren()
   if(!rows.length){
@@ -2058,11 +2065,25 @@ function usersPanel(signal?:AbortSignal){
     b.dataset.userAction=actionKey
     return b
    }
+   const uname=String(r.username||r.id)
+   const batchTag=root()?h('span','stateTag poolTag','✓ '+t('已选（批量）|Selected (batch)|一括選択中')):null
+   if(batchTag)batchTag.hidden=!chosen.has(r.id)
+   let cardRef:HTMLElement|null=null
    if(root()){
     const mark=input('selected','checkbox',chosen.has(r.id))
     mark.className='checkInput'
-    mark.setAttribute('aria-label',r.username)
-    mark.onchange=()=>{if(mark.checked)chosen.add(r.id);else chosen.delete(r.id)}
+    mark.setAttribute('aria-label',`${t('批量选择用户|Select user for batch action|一括操作のためユーザーを選択')} ${uname}`)
+    mark.onchange=()=>{
+     if(mark.checked)chosen.add(r.id);else chosen.delete(r.id)
+     if(batchTag)batchTag.hidden=!mark.checked
+     cardRef?.classList.toggle('batchSelected',mark.checked)
+     syncBatchPermBtn()
+     announce(lang()==='en'
+      ?`${uname} ${mark.checked?'selected':'deselected'} for batch permissions (${chosen.size} selected)`
+      :lang()==='ja'
+      ?`${uname} の一括選択を${mark.checked?'追加':'解除'}しました（計 ${chosen.size} 人選択中）`
+      :`已${mark.checked?'批量勾选':'取消勾选'}用户 ${uname}（当前已选 ${chosen.size} 人）`)
+    }
     const markBox=h('span','checkBox');markBox.setAttribute('aria-hidden','true')
     const markWrap=h('label','rowCheck inlineCheck',mark,markBox)
     markWrap.addEventListener('click',e=>e.stopPropagation())
@@ -2114,7 +2135,6 @@ function usersPanel(signal?:AbortSignal){
     bar.append(command(remove,'',()=>del(item),'danger','delete'))
    }
    const st=String(r.status||'active')
-   const uname=String(r.username||r.id)
    const statusTag=userStatusBadge(st)
    const roleTag=h('span','stateTag unknown poolTag',statusName(String(r.role||'user')))
    const isCurrentUser=activeAdminUserId===uid
@@ -2151,7 +2171,7 @@ function usersPanel(signal?:AbortSignal){
     hint(poolRuleNewOnlyText)
    )
    more.append(summary,userIdentityBar(r,'userDetailsHead'),storageInfoBox,facts(detailObj))
-   const headRow=h('div','row userCardHead',userAvatar(r,'userAvatar'),h('strong','wrap',uname),statusTag,roleTag,groupBadge,lpBlockedTag,lpExTag,curTag)
+   const headRow=h('div','row userCardHead',userAvatar(r,'userAvatar'),h('strong','wrap',uname),statusTag,roleTag,groupBadge,lpBlockedTag,lpExTag,batchTag,curTag)
    const cardEl=card(
     headRow,
     quotaSummary,
@@ -2160,7 +2180,9 @@ function usersPanel(signal?:AbortSignal){
     bar,
     more
    )
+   cardRef=cardEl
    cardEl.classList.add('userCard')
+   if(chosen.has(r.id))cardEl.classList.add('batchSelected')
    if(isCurrentUser){cardEl.classList.add('current');summary.setAttribute('aria-current','true')}
    cardEl.dataset.userId=uid
    if(openUserId===uid){

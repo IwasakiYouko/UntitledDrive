@@ -514,8 +514,12 @@ function versions(x:Entry){
 export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const parent=page==='files'||page==='trash'?arg:scope,trash=page==='trash',home=page==='files',search=page==='search'
  const area=h('section','explorer'),pane=h('aside','inspector stack'),wrap=h('div','workspace',area,pane)
+ pane.setAttribute('aria-label',t(detail))
  let inspect=matchMedia('(min-width:1280px)').matches
+ let inspectOpener:HTMLElement|null=null
  pane.hidden=!inspect
+ const inspectBtn=btn('ⓘ',()=>{if(inspect)closeInspector();else openInspector(inspectBtn)},'icon',detail)
+ inspectBtn.setAttribute('aria-expanded',String(inspect))
  const filters:Record<string,string>={}
  if(search)filters.q=arg;else if(!home)filters.view=page
  const selected=new Set<Entry>()
@@ -696,8 +700,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(more&&one){
  out.push(btn(detail,()=>{
   onInspect?.()
-  focus=x;inspect=true;draw()
-  queueMicrotask(()=>{if(!pane.hidden)pane.querySelector<HTMLElement>('.end.icon')?.focus({preventScroll:true})})
+  focus=x;openInspector(null,true)
  }))
  if(!home&&page!=='shared')out.push(btn('打开所在文件夹|Show folder|場所を開く',()=>x.shareRootId&&!x.parentId?go('shared'):openFolder(x.parentId)))
  if(x.kind==='file')out.push(btn(labels.versions,()=>versions(x)))
@@ -890,12 +893,32 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   return h('section','stack detailSection',...kids)
  }
+ function openInspector(opener:HTMLElement|null,forceFocus=false){
+  inspectOpener=opener
+  inspect=true
+  draw()
+  if(forceFocus||!matchMedia('(min-width:1280px)').matches){
+   queueMicrotask(()=>{if(!pane.hidden)pane.querySelector<HTMLElement>('.end.icon')?.focus({preventScroll:true})})
+  }
+ }
+ function closeInspector(){
+  const backEl=inspectOpener
+  inspectOpener=null
+  inspect=false
+  draw()
+  if(backEl&&backEl===inspectBtn&&backEl.isConnected){backEl.focus({preventScroll:true});return}
+  if(focus&&entryRow(focus.id)){focusEntry(focus.id,'name',true);return}
+  if(backEl?.isConnected){backEl.focus({preventScroll:true});return}
+  if(inspectBtn.isConnected){inspectBtn.focus({preventScroll:true});return}
+  if(filter.isConnected)filter.focus({preventScroll:true})
+ }
  function renderPane(){
   const target=focus
   pane.hidden=!inspect
+  inspectBtn.setAttribute('aria-expanded',String(inspect))
   if(!inspect)return
   if(!target){
-   const closeBtn=btn('×',()=>{inspect=false;draw();if(focus)focusEntry(focus.id)},'end icon',closeText)
+   const closeBtn=btn('×',()=>closeInspector(),'end icon',closeText)
    if(home&&currentFolder?.shareRootId){
     const cf=currentFolder
     const isRootDir=cf.id===cf.shareRootId
@@ -1037,7 +1060,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    extraSections.push(h('section','stack detailSection',actHead,actBody))
   }
   pane.replaceChildren(
-   row(title(detail),btn('×',()=>{inspect=false;draw();if(focus)focusEntry(focus.id)},'end icon',closeText)),
+   row(title(detail),btn('×',()=>closeInspector(),'end icon',closeText)),
    h('div','sample',icon(target)),
    h('h3','wrap',target.name),
    row(...actions([target])),
@@ -1049,6 +1072,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  function draw(){
  const target=focus,selecting=isSelecting()
+ pane.classList.toggle('selecting',selecting)
  renderPane()
  area.classList.toggle('selecting',selecting)
  tools.className='row tools'+(selecting?' selecting':'')
@@ -1153,7 +1177,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const mobDel=delPhrase?h('span','sharedMark trashDeleterMob',delPhrase):null
   const mobileMeta=h('small','mobile muted',isSelected?h('span','selectChip','✓ '+t('已选|Selected|選択中')):null,mobDel,caption)
   const nameLine=shBadge?h('span','nameLine',h('span','ellipsis',(x.favorite?'★ ':'')+x.name),shBadge):h('span','ellipsis',(x.favorite?'★ ':'')+x.name)
-  name.append(nameLine,...(pathMeta?[pathMeta]:[]),...(noteMeta?[noteMeta]:[]),...(gridDeleter?[gridDeleter]:[]),mobileMeta)
+  const srSelected=isSelected&&!mobilePicking?h('span','srOnly',' · '+t('已选中|Selected|選択中')):null
+  name.append(nameLine,...(srSelected?[srSelected]:[]),...(pathMeta?[pathMeta]:[]),...(noteMeta?[noteMeta]:[]),...(gridDeleter?[gridDeleter]:[]),mobileMeta)
   const moreBtn=btn('•••',()=>menu(x,moreBtn),'icon rowAction',detail)
   moreBtn.dataset.rowAction='1'
   moreBtn.addEventListener('pointerdown',e=>e.stopPropagation())
@@ -1298,7 +1323,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  sort.onchange=()=>{void savePref('sort',sort.value);apply()}
  const arrow=btn(desc?'↓':'↑',()=>{desc=!desc;arrow.textContent=desc?'↓':'↑';void savePref('order',desc?'desc':'asc');apply()})
  toolbar.className='row toolbar';tools.className='row tools';crumb.className='row crumbs'
- toolbar.append(crumb,sort,arrow,btn('▦',()=>{grid=!grid;void savePref('layout',grid?'grid':'list');draw()},'icon','视图|View|表示'),btn('ⓘ',()=>{inspect=!inspect;draw()},'icon',detail))
+ toolbar.append(crumb,sort,arrow,btn('▦',()=>{grid=!grid;void savePref('layout',grid?'grid':'list');draw()},'icon','视图|View|表示'),inspectBtn)
  if(search)toolbar.append(type)
  if(page==='recent'){sort.hidden=true;arrow.hidden=true}
  const newFolderBtn=home?btn('＋',()=>{if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}create(parent)},'icon',newFolder):null
@@ -1692,12 +1717,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   return
  }
  if(e.key==='Escape'){
+  if(inspect&&!matchMedia('(min-width:1280px)').matches){e.preventDefault();closeInspector();return}
   if(isSelecting()){e.preventDefault();exitMultiSelect();return}
-  if(inspect&&!matchMedia('(min-width:1280px)').matches){e.preventDefault();inspect=false;draw();if(focus)focusEntry(focus.id);return}
   if(focus){const keepId=focus.id;focus=undefined;draw();focusEntry(keepId)}
   return
  }
- if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='i'){inspect=!inspect;draw()}
+ if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='i'){if(inspect)closeInspector();else openInspector(document.activeElement instanceof HTMLElement?document.activeElement:null)}
  if(e.key.toLowerCase()==='a'&&(e.ctrlKey||e.metaKey)){
   e.preventDefault()
   if(!visible.length)return

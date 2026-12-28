@@ -73,6 +73,7 @@ summary{padding:11px 10px;min-height:44px;line-height:22px;border-radius:var(--r
 .retireList li{overflow-wrap:anywhere;line-height:1.5}
 .retireList button{margin-top:4px;min-height:44px}
 .metrics .poolSummaryCard{grid-column:1/-1}
+.userCard.batchSelected:not(.current){border-color:var(--primary)}
 .userCard.current{background:var(--selected);border-color:var(--primary);box-shadow:inset 4px 0 var(--primary);outline:1px solid var(--primary);outline-offset:-1px}
 .userCardHead{gap:8px;align-items:center}
 .stateTag.currentTag{background:var(--primary);border-color:var(--primary);color:var(--on-primary);font-weight:500}
@@ -206,6 +207,7 @@ footer button{font-size:12px;color:var(--text-2)}
 .fileIcon.folder:before{content:"";position:absolute;left:0;top:-4px;width:43%;height:6px;border-radius:4px 5px 0 0;background:var(--star)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:14px;padding-block:16px;align-content:start}
 .grid .fileRow{border:var(--line);border-radius:12px;padding:12px;grid-template-columns:1fr 40px;position:relative}
+.grid .fileRow.selected{border-color:var(--primary)}
 .grid .fileIcon{grid-column:1/-1;justify-self:center;margin:26px 0}
 .grid .image{width:100%;height:auto;aspect-ratio:1.6;margin:0}
 .grid .desktop{display:none}
@@ -327,6 +329,7 @@ input[type=checkbox]{min-height:18px}
 .grid .rowCheck{top:2px;left:2px}
 .explorer{padding:0 10px}
 .explorer.selecting{padding-bottom:calc(84px + env(safe-area-inset-bottom))}
+.inspector.selecting{padding-bottom:calc(84px + env(safe-area-inset-bottom))}
 .scroll,.card,dialog,.center{padding:16px}
 .tasks,.toast,.player{bottom:calc(68px + env(safe-area-inset-bottom))}
 .tasks,.player{left:8px;right:8px;max-width:calc(100vw - 16px)}
