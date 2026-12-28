@@ -528,6 +528,53 @@ func TestFirstInstallSetupFlowAndGuards(t *testing.T) {
 	if healed := decodeJSON(t, callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr)); !healed.b("ready") {
 		t.Fatalf("expected ready=true after restoring sentinel, master.key mode, and DRIVE_STATE (advisory unknown/warn must not block): %v", healed)
 	}
+	// Runtime default pool mount device change (mount_lost) after initial check passed must report ready=false + storage=error + blocking mount_lost even with intact .drive sentinel, block POST /setup with 503 mount without creating a user or clearing token, and recover cleanly once original mount device is restored.
+	d.observeLocalPoolsAtStartup()
+	t.Cleanup(clearObservedDefaultMount)
+	defaultPoolPath := filepath.Join(bulk.Name(), "default")
+	origStatPoolFS := statPoolFS
+	t.Cleanup(func() { statPoolFS = origStatPoolFS })
+	origDefaultFS, err := origStatPoolFS(defaultPoolPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statPoolFS = func(path string) (fsStats, error) {
+		fs, err := origStatPoolFS(path)
+		if err == nil && filepath.Clean(path) == filepath.Clean(defaultPoolPath) {
+			fs.dev = origDefaultFS.dev + 1
+		}
+		return fs, err
+	}
+	mountLostChk := callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr)
+	if mountLostChk.Code != 200 {
+		statPoolFS = origStatPoolFS
+		t.Fatalf("POST /setup/check with mount_lost expected 200 structured report, got %d %s", mountLostChk.Code, mountLostChk.Body.String())
+	}
+	mlm := decodeJSON(t, mountLostChk)
+	if mlm.b("ready") || mlm.s("storage") != "error" {
+		statPoolFS = origStatPoolFS
+		t.Fatalf("expected ready=false storage=error on runtime mount_lost: %v", mlm)
+	}
+	if dp, ok := mlm["defaultPool"].(map[string]any); !ok || dp["mountStatus"] != "mount_lost" || dp["sentinelOk"] != true {
+		statPoolFS = origStatPoolFS
+		t.Fatalf("expected defaultPool mountStatus=mount_lost with intact sentinel: %v", mlm["defaultPool"])
+	}
+	if c := findCheck(mlm, "storage_separation"); c.s("level") != "blocking" || c.s("status") != "fail" || c.s("code") != "mount_lost" {
+		statPoolFS = origStatPoolFS
+		t.Fatalf("expected blocking storage_separation mount_lost fail, got %v", c)
+	}
+	mlSetup := callDrive("POST", "/api/v1/setup", "", strings.NewReader(fmt.Sprintf(`{"token":%q,"username":"founder","password":"StrongPass#2026!","siteName":"BlockedMount"}`, token)), jsonHdr)
+	statPoolFS = origStatPoolFS
+	if mlSetup.Code != 503 || decodeJSON(t, mlSetup).s("code") != "mount" || d.one("select id from users limit 1") != nil || token == "" {
+		t.Fatalf("POST /setup on runtime mount_lost must block with 503 mount and preserve clean pre-install state: %d %s", mlSetup.Code, mlSetup.Body.String())
+	}
+	healedMount := decodeJSON(t, callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr))
+	if !healedMount.b("ready") || healedMount.s("storage") != "ready" {
+		t.Fatalf("expected ready=true storage=ready after restoring original default pool mount: %v", healedMount)
+	}
+	if c := findCheck(healedMount, "storage_separation"); c.s("code") == "mount_lost" || c.s("status") == "fail" {
+		t.Fatalf("expected mount_lost cleared after restoring original mount, got %v", c)
+	}
 
 	// 5. DB checkpoint (install_state): auth required, strict allowlist rejects secrets/admin fields, same valid token resumes across fresh context, stale PUTs never overwrite newer draft, intentional Back-and-edit works, restart invalidates old token, DELETE clears checkpoint.
 	if badProg := callDrive("PUT", "/api/v1/setup/progress", "", strings.NewReader(`{"token":"wrong","step":2}`), jsonHdr); badProg.Code != 403 {

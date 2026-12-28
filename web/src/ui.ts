@@ -268,7 +268,7 @@ export async function load(el:HTMLElement,fn:()=>Promise<Child[]>){
 const statusNames:Data={
  queued:'排队中|Queued|待機中',done:'完成|Done|完了',failed:'失败|Failed|失敗',cancelled:'已取消|Cancelled|中止済み',paused:'已暂停|Paused|一時停止',running:'进行中|Running|実行中',
  migrate:'存储池迁移|Pool migration|プール移行',replicate:'存储池复制|Pool replication|プール複製',transcode:'视频转码|Video transcoding|動画変換',
- pending:'待审核|Pending approval|承認待ち',active:'正常|Active|有効',disabled:'停用|Disabled|無効',readonly:'只读|Read-only|読み取り専用',ready:'就绪|Ready|準備完了',
+ pending:'待审核|Pending approval|承認待ち',active:'正常|Active|有効',disabled:'停用|Disabled|無効',readonly:'只读|Read-only|読み取り専用',ready:'就绪|Ready|準備完了',error:'异常|Error|エラー',
  issued:'待登记|Code issued|コード発行済み',approved:'已批准|Approved|承認済み',rejected:'已拒绝|Rejected|却下済み',revoked:'已撤销|Revoked|取り消し済み',
  user:'用户|User|ユーザー',admin:'管理员|Administrator|管理者',superadmin:'超级管理员|Super admin|最高管理者',certificate:'证书验证失败|Certificate check failed|証明書の検証失敗',authorization:'需要更新授权|Update authorization|認証情報の更新が必要です',
  unavailable:'不可用|Unavailable|利用不可',pending_auth:'待授权|Authorization required|認証待ち',full:'容量已满|Full|容量上限',

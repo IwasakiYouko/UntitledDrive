@@ -234,6 +234,10 @@ function isEnvReady(checks:Data|undefined):boolean{
  const list=envCheckList(checks)
  return checks?.ready===true&&list.length>0&&!list.some(c=>c&&c.level==='blocking'&&c.status!=='pass')
 }
+function hasMountLostCheck(checks:Data|undefined):boolean{
+ return envCheckList(checks).some(c=>c&&c.id==='storage_separation'&&c.level==='blocking'&&c.status!=='pass'&&c.code==='mount_lost')
+}
+const tokenExpiredMsg='安装令牌已失效（可能因服务器重启），请返回第 1 步输入最新令牌。|Setup token is no longer valid (the server may have restarted). Return to step 1 to enter the latest token.|トークンが無効です（サーバーが再起動した可能性があります）。ステップ1で最新トークンを入力してください。'
 function backupCheckDetail(code:string,f:Data):string{
  switch(code){
   case 'separate_fs':
@@ -413,7 +417,7 @@ function storageOverview(checks:Data|undefined,onRecheck:()=>Promise<void>){
  })
  const dp=(checks?.defaultPool&&typeof checks.defaultPool==='object'?checks.defaultPool:{}) as Data
  const hw=(checks?.hardware&&typeof checks.hardware==='object'?checks.hardware:{}) as Data
- const freeBytes=typeof dp.free==='number'?dp.free:typeof hw.free==='number'?hw.free:undefined
+ const freeBytes=dp.mountStatus==='mount_lost'?undefined:(typeof dp.free==='number'?dp.free:typeof hw.free==='number'?hw.free:undefined)
  const poolFacts:Data={
   ...(checks?.storage?{storage:checks.storage}:{}),
   ...(dp.name?{name:dp.name}:{}),
@@ -481,9 +485,10 @@ export function setup(token:string,signal?:AbortSignal){
  }
  const loaded=readProgress()
  const progress=loaded.data,box=div(),steps=h('ol','steps')
- let step4Ctrl:AbortController|null=null
- const stopStep4=()=>{if(step4Ctrl){step4Ctrl.abort();step4Ctrl=null}}
- signal?.addEventListener('abort',stopStep4,{once:true})
+ let stepCtrl:AbortController|null=null
+ let envCheckSeq=0
+ const stopStep=()=>{envCheckSeq++;if(stepCtrl){stepCtrl.abort();stepCtrl=null}}
+ signal?.addEventListener('abort',stopStep,{once:true})
  const count=hint(''),bar=h('progress');bar.max=7
  const main=h('main','wizard',h('aside','setupRail stack',logo(),steps,count,bar),card(appearance(),box))
  const saveNote=hint('已完成步骤与非敏感选项（站点名称、硬件档案、安全默认值、备份计划）会随当前有效安装令牌保存在服务器数据库，关闭浏览器后使用同一有效令牌可从断点恢复（安装完成、显式丢弃或服务器重启换新令牌后清除）；当前标签页另保留 1 小时本地预览。安装令牌、密码、管理员资料与密钥绝不落库或写入本地存储。|Completed steps and non-sensitive choices (site name, hardware profile, security defaults, backup schedule) are saved on the server for the current valid setup token so you can resume after closing the browser (cleared on completion, discard, or server restart with a new token). This tab also keeps a 1-hour local preview. Tokens, passwords, administrator details, and keys are never saved.|完了した手順と非機密設定（サイト名・ハードウェアプロファイル・安全設定・バックアップ予定）は現在の有効トークンに紐づけてサーバーに保存され、ブラウザを閉じた後も同じトークンで再開できます（完了・破棄・サーバー再起動によるトークン更新で消去）。このタブでも1時間ローカル保持します。トークン・パスワード・管理者情報・鍵は一切保存しません。')
@@ -602,7 +607,7 @@ export function setup(token:string,signal?:AbortSignal){
   try{sessionStorage.removeItem(progressSlot)}catch{}
  }
  async function discardAllProgress(){
-  stopStep4()
+  stopStep()
   if(saveTimer){clearTimeout(saveTimer);saveTimer=0}
   const ep=++saveEpoch
   const tok=String(runtime.token||'')
@@ -622,7 +627,7 @@ export function setup(token:string,signal?:AbortSignal){
   state.refresh()
  }
  function renderCompletion(){
-  stopStep4()
+  stopStep()
   const out=completionState!
   main.classList.add('bookend')
   count.textContent='7 / 7 · '+t(stages[6])
@@ -783,7 +788,7 @@ export function setup(token:string,signal?:AbortSignal){
   box.replaceChildren(...kids.filter((x):x is Node=>x instanceof Node))
  }
  function show(i:number){
-  stopStep4()
+  stopStep()
   if(completionState){renderCompletion();return}
   runtime.currentStep=i
   main.classList.toggle('bookend',i===0||i===6)
@@ -949,42 +954,86 @@ export function setup(token:string,signal?:AbortSignal){
   }
   let envHost:HTMLElement|null=null
   let hwPanel:ReturnType<typeof hardwarePanel>|null=null
-  const recheckFromServer=async(translate403=true)=>{
+  let formEl:HTMLFormElement|null=null
+  let recoverRow:HTMLElement|null=null
+  let updateStep6Env:((checking?:boolean,checkErr?:string,is403?:boolean)=>void)|null=null
+  let renderStep4Error:((errMsg:string,is403?:boolean)=>void)|null=null
+  const recheckFromServer=async(translate403=true,reqSignal?:AbortSignal)=>{
+   const seq=++envCheckSeq
    try{
-    runtime.checks=await post('/setup/check',{token:runtime.token})
+    const res=await api<Data>('/setup/check','POST',{token:runtime.token},reqSignal)
+    if(reqSignal?.aborted||seq!==envCheckSeq||!main.isConnected||completionState)return false
+    runtime.checks=res
     return true
    }catch(e){
+    if(reqSignal?.aborted||seq!==envCheckSeq||!main.isConnected||completionState)return false
+    delete runtime.checks
     if(e instanceof ApiError&&e.status===403){
      if(await detectInstalled())return false
-     if(translate403)throw Error(t('安装令牌已失效（可能因服务器重启），请返回第 1 步输入最新令牌。|Setup token is no longer valid (the server may have restarted). Return to step 1 to enter the latest token.|トークンが無効です（サーバーが再起動した可能性があります）。ステップ1で最新トークンを入力してください。'))
+     if(translate403)throw Error(t(tokenExpiredMsg))
     }
     throw e
    }
   }
-  const renderStep4Panel=()=>{
-   if(!envHost)return
-   envHost.replaceChildren(storageOverview(runtime.checks,async()=>{
-    const ok=await recheckFromServer(true)
-    if(!ok||!main.isConnected)return
+  async function runStep4Recheck(restoreFocus=false){
+   try{
+    const ok=await recheckFromServer(false,stepCtrl?.signal)
+    if(!ok||!main.isConnected||runtime.currentStep!==3)return
     renderStep4Panel()
     hwPanel?.update(runtime.checks?.hardwareProfile,{profileId:progress.hardwareProfile,benchSkipped:progress.benchSkipped})
+    if(isEnvReady(runtime.checks)){
+     recoverRow?.remove();recoverRow=null
+     const formErr=formEl?.querySelector<HTMLElement>(':scope > .error')
+     if(formErr)formErr.textContent=''
+    }
+   }catch(e){
+    if(stepCtrl?.signal.aborted||!main.isConnected||runtime.currentStep!==3)return
+    const is403=e instanceof ApiError&&e.status===403
+    renderStep4Error?.(is403?t(tokenExpiredMsg):message(e),is403)
+    hwPanel?.update({},{profileId:progress.hardwareProfile,benchSkipped:progress.benchSkipped})
+   }
+   if(restoreFocus){
     const focusBtn=envHost?.querySelector<HTMLElement>('[data-recheck-env="1"]')
     if(focusBtn?.isConnected)focusBtn.focus()
-   }))
+   }
+  }
+  function renderStep4Panel(){
+   if(!envHost)return
+   envHost.replaceChildren(storageOverview(runtime.checks,()=>runStep4Recheck(true)))
+  }
+  renderStep4Error=(errMsg:string,is403=false)=>{
+   if(!envHost)return
+   const alertBox=h('p','error snapAlert wrap',t('✕ 无法向服务器核验当前环境（不沿用旧检查结果）：|✕ Could not verify the current server environment (previous results are not reused): |✕ 現在のサーバー環境を検証できませんでした（前回の結果は流用しません）：')+errMsg)
+   alertBox.role='alert'
+   const retryBtn=btn('重新检查环境|Re-run environment check|環境を再チェック',()=>runStep4Recheck(true),'outline')
+   retryBtn.dataset.recheckEnv='1'
+   envHost.replaceChildren(card(
+    title('服务器环境检查|Server environment check|サーバー環境チェック'),
+    alertBox,
+    h('div','row envActions',retryBtn,is403?btn('返回第 1 步重新验证令牌|Return to step 1 for token|ステップ1へ戻る',()=>show(0),'outline'):null)
+   ))
   }
   if(i===3){
    envHost=div()
-   renderStep4Panel()
-   step4Ctrl=new AbortController()
-   if(signal?.aborted)step4Ctrl.abort()
+   stepCtrl=new AbortController()
+   if(signal?.aborted)stepCtrl.abort()
+   const hasTok=!!runtime.token
+   if(hasTok){
+    envHost.replaceChildren(card(
+     title('服务器环境检查|Server environment check|サーバー環境チェック'),
+     h('p','envNotice wrap',t('正在向服务器实时核验存储挂载与环境状态（不会触发磁盘测速）…|Checking live storage mount and environment status with the server (never runs disk benchmarks)…|サーバーのストレージマウントと環境状態をリアルタイム確認中（ディスク計測は自動実行しません）…'))
+    ))
+   }else{
+    renderStep4Panel()
+   }
    hwPanel=hardwarePanel({
     mode:'setup',
     canControl:true,
-    initialData:runtime.checks?.hardwareProfile,
+    initialData:hasTok?undefined:runtime.checks?.hardwareProfile,
     headers:()=>({'X-Setup-Token':String(runtime.token||'')}),
     selectedProfile:progress.hardwareProfile||undefined,
     benchSkipped:progress.benchSkipped,
-    signal:step4Ctrl.signal,
+    signal:stepCtrl.signal,
     onStateChange:(view,sel)=>{
      if(runtime.checks&&typeof runtime.checks==='object')runtime.checks.hardwareProfile=view
      const nextProf=validHwProfile(sel.profileId)
@@ -997,6 +1046,7 @@ export function setup(token:string,signal?:AbortSignal){
      }
     }
    })
+   if(hasTok)void runStep4Recheck(false)
    const resumeAfter=Number(runtime.resumeAfterEnv||0)
    if(resumeAfter>3&&resumeAfter<=5){
     inputs.push(h('p','envNotice wrap',t('修复阻断项并重新检查通过后，点击「下一步」将直接返回断点步骤：|After fixing blocking issues and passing the re-check, clicking Next will return directly to your checkpoint step: |必須項目を修正して再チェックに合格すると、「次へ」で前回の手順へ戻ります：')+t(stages[resumeAfter])))
@@ -1018,67 +1068,119 @@ export function setup(token:string,signal?:AbortSignal){
   let step6Yes:HTMLInputElement|null=null
   let step6No:HTMLInputElement|null=null
   if(i===5){
-   const backupReady=runtime.checks?.backupReady===true
-   const backupSameDisk=runtime.checks?.backupSameDisk===true
-   const backupItem=envCheckList(runtime.checks).find(c=>c.id==='backup_dir')
-   const backupDetail=backupItem?backupCheckDetail(backupItem.code,(backupItem.facts&&typeof backupItem.facts==='object'?backupItem.facts:{}) as Data):''
-   const recheckStep6=btn('重新核验环境|Re-check environment|環境を再確認',async()=>{
-    const ok=await recheckFromServer()
-    if(!ok||!main.isConnected)return
-    show(5)
-    const focusBtn=box.querySelector<HTMLElement>('[data-recheck-env="1"]')
-    if(focusBtn?.isConnected)focusBtn.focus()
-   },'outline')
-   recheckStep6.dataset.recheckEnv='1'
-   if(!isEnvReady(runtime.checks)){
-    const alertBox=h('p','error snapAlert wrap',t('✕ 当前环境检查存在阻断项，完成安装前须先修复并通过核验。|✕ Blocking environment checks are currently failing; fix and verify them before completing setup.|✕ 必須の環境チェックに不合格の項目があります。完了前に修正して再確認してください。'))
-    alertBox.role='alert'
-    inputs.push(alertBox,h('div','row envActions',btn('前往环境检查|Open environment check|環境チェックへ',()=>{runtime.resumeAfterEnv=5;show(3)},'outline'),recheckStep6))
-   }
-   if(!backupReady&&progress.backup){
-    const changedAlert=h('p','error snapAlert wrap',t('断点中已选择「开启定期备份」，但当前核验显示独立备份目录不可用。请先在服务器修复后点击「重新核验环境」保留原备份计划，或选择下方「暂不开启」继续安装。|Your checkpoint had scheduled backups enabled, but the backup directory is now unavailable. Fix it on the server and click Re-check environment to keep your schedule, or choose Skip for now.|進捗では定期バックアップが有効でしたが、現在バックアップ先が利用できません。サーバー側を修正して「環境を再確認」すると元の予定を保持できます。または「今は有効にしない」を選択してください。')+(backupDetail?' '+backupDetail:''))
-    changedAlert.role='alert'
-    inputs.push(changedAlert)
-   }else if(backupReady&&backupSameDisk){
-    inputs.push(h('p','envNotice wrap',t('! 同盘提示：备份目录与默认存储池位于同一文件系统，同盘只能防误操作，无法防止整盘故障。|! Same-disk notice: the backup directory shares the same filesystem as the default pool; same-disk copies protect against accidental deletion only, not disk failure.|! 同一ディスクの注意：バックアップ先は既定ストレージプールと同一ファイルシステムです。誤操作のみ防げますが、ディスク故障は防げません。')))
-   }
+   stepCtrl=new AbortController()
+   if(signal?.aborted)stepCtrl.abort()
+   const step6EnvHost=div()
+   const step6BackupAlertHost=div()
+   const step6BackupInfoHost=div()
    const yes=input('plan','radio','on'),no=input('plan','radio','off')
    step6Yes=yes;step6No=no
-   yes.disabled=!backupReady
-   yes.checked=backupReady&&progress.backup;no.checked=!yes.checked
-   const options=div(
-    card(
-     field('开启定期备份（推荐）|Schedule backups (recommended)|定期バックアップを有効化（推奨）',yes),
-     backupReady
-      ?hint('逻辑快照可帮助恢复误删的数据。同机备份无法防止整机丢失，请另行妥善保管主密钥。|Snapshots help recover from accidental deletion. Local copies cannot protect against total server loss; keep the master key safely backed up separately.|スナップショットで誤削除から復旧できます。同一サーバーの紛失には対応できないため、マスターキーは別に保管してください。')
-      :(backupDetail?h('p','muted wrap',backupDetail):hint('当前未配置独立的服务器备份目录，暂无法在此开启。请先在服务器挂载独立的 0700 备份目录并点击「重新核验环境」，或安装后在「管理后台 -> 存储与灾备」随时开启。|No separate server backup directory is configured yet. Mount an isolated 0700 backup directory and click Re-check environment, or enable backups later in Admin → Storage and recovery.|独立したサーバーバックアップ先が未設定のため現在は有効化できません。独立した0700の保存先を設定して「環境を再確認」するか、完了後に管理画面で有効にしてください。')),
-     isEnvReady(runtime.checks)?h('div','row envActions',recheckStep6):null
-    ),
-    card(field('暂不开启|Skip for now|今は有効にしない',no))
-   )
-   options.setAttribute('role','radiogroup')
-   options.setAttribute('aria-label',t(stages[5]))
    const schedule=div(
     numberField('intervalHours','备份间隔（小时）|Interval (hours)|間隔（時間）',progress.intervalHours,1,168),
     numberField('retainDays','保留天数|Retention (days)|保持日数',progress.retainDays,1,365)
    )
    const sync=()=>{schedule.hidden=!yes.checked;schedule.querySelectorAll('input').forEach(e=>e.disabled=!yes.checked)}
-   yes.onchange=no.onchange=sync;sync()
+   yes.onchange=no.onchange=sync
+   async function runStep6Recheck(restoreFocus=false){
+    try{
+     const ok=await recheckFromServer(false,stepCtrl?.signal)
+     if(!ok||!main.isConnected||runtime.currentStep!==5)return
+     syncStep6EnvUI(false)
+     if(isEnvReady(runtime.checks)){
+      recoverRow?.remove();recoverRow=null
+      const formErr=formEl?.querySelector<HTMLElement>(':scope > .error')
+      if(formErr)formErr.textContent=''
+     }
+    }catch(e){
+     if(stepCtrl?.signal.aborted||!main.isConnected||runtime.currentStep!==5)return
+     const is403=e instanceof ApiError&&e.status===403
+     syncStep6EnvUI(false,is403?t(tokenExpiredMsg):message(e),is403)
+    }
+    if(restoreFocus){
+     const focusBtn=box.querySelector<HTMLElement>('[data-recheck-env="1"]')
+     if(focusBtn?.isConnected)focusBtn.focus()
+    }
+   }
+   const makeStep6RecheckBtn=()=>{
+    const b=btn('重新核验环境|Re-check environment|環境を再確認',()=>runStep6Recheck(true),'outline')
+    b.dataset.recheckEnv='1'
+    return b
+   }
+   function syncStep6EnvUI(checking=false,checkErr='',is403=false){
+    const readyNow=!checking&&!checkErr&&isEnvReady(runtime.checks)
+    const backupReady=!checking&&!checkErr&&runtime.checks?.backupReady===true
+    const backupSameDisk=!checking&&!checkErr&&runtime.checks?.backupSameDisk===true
+    const backupItem=envCheckList(runtime.checks).find(c=>c.id==='backup_dir')
+    const backupDetail=backupItem?backupCheckDetail(backupItem.code,(backupItem.facts&&typeof backupItem.facts==='object'?backupItem.facts:{}) as Data):''
+    if(checking){
+     step6EnvHost.replaceChildren(h('p','envNotice wrap',t('正在向服务器实时核验当前环境与存储挂载状态…|Checking live environment and storage mount status with the server…|サーバーの環境とストレージマウント状態をリアルタイム確認中…')))
+    }else if(checkErr){
+     const errBox=h('p','error snapAlert wrap',t('✕ 无法核验当前服务器环境（不沿用旧检查结果）：|✕ Could not verify the current server environment (previous results are not reused): |✕ 現在のサーバー環境を検証できませんでした（前回の結果は流用しません）：')+checkErr)
+     errBox.role='alert'
+     step6EnvHost.replaceChildren(errBox,h('div','row envActions',btn('前往环境检查|Open environment check|環境チェックへ',()=>{runtime.resumeAfterEnv=5;show(3)},'outline'),makeStep6RecheckBtn(),is403?btn('返回第 1 步重新验证令牌|Return to step 1 for token|ステップ1へ戻る',()=>show(0),'outline'):null))
+    }else if(!readyNow){
+     const alertText=hasMountLostCheck(runtime.checks)
+      ?t('✕ 默认存储池挂载设备在运行期发生变化，已阻止完成安装。请恢复原挂载后点击「重新核验环境」，或前往第 4 步查看详情。|✕ The default storage pool mount device changed at runtime, so setup completion is blocked. Restore the original mount and click Re-check environment, or open step 4 for details.|✕ 既定ストレージプールのマウントデバイスが実行中に変化したため、セットアップ完了を遮断しました。元のマウントを復旧して「環境を再確認」するか、ステップ4で詳細を確認してください。')
+      :t('✕ 当前环境检查存在阻断项，完成安装前须先修复并通过核验。|✕ Blocking environment checks are currently failing; fix and verify them before completing setup.|✕ 必須の環境チェックに不合格の項目があります。完了前に修正して再確認してください。')
+     const alertBox=h('p','error snapAlert wrap',alertText)
+     alertBox.role='alert'
+     step6EnvHost.replaceChildren(alertBox,h('div','row envActions',btn('前往环境检查|Open environment check|環境チェックへ',()=>{runtime.resumeAfterEnv=5;show(3)},'outline'),makeStep6RecheckBtn()))
+    }else{
+     step6EnvHost.replaceChildren()
+    }
+    if(!checking&&!checkErr&&!backupReady&&progress.backup){
+     const changedAlert=h('p','error snapAlert wrap',t('断点中已选择「开启定期备份」，但当前核验显示独立备份目录不可用。请先在服务器修复后点击「重新核验环境」保留原备份计划，或选择下方「暂不开启」继续安装。|Your checkpoint had scheduled backups enabled, but the backup directory is now unavailable. Fix it on the server and click Re-check environment to keep your schedule, or choose Skip for now.|進捗では定期バックアップが有効でしたが、現在バックアップ先が利用できません。サーバー側を修正して「環境を再確認」すると元の予定を保持できます。または「今は有効にしない」を選択してください。')+(backupDetail?' '+backupDetail:''))
+     changedAlert.role='alert'
+     step6BackupAlertHost.replaceChildren(changedAlert)
+    }else if(!checking&&!checkErr&&backupReady&&backupSameDisk){
+     step6BackupAlertHost.replaceChildren(h('p','envNotice wrap',t('! 同盘提示：备份目录与默认存储池位于同一文件系统，同盘只能防误操作，无法防止整盘故障。|! Same-disk notice: the backup directory shares the same filesystem as the default pool; same-disk copies protect against accidental deletion only, not disk failure.|! 同一ディスクの注意：バックアップ先は既定ストレージプールと同一ファイルシステムです。誤操作のみ防げますが、ディスク故障は防げません。')))
+    }else{
+     step6BackupAlertHost.replaceChildren()
+    }
+    yes.disabled=!backupReady
+    yes.checked=backupReady&&progress.backup;no.checked=!yes.checked
+    sync()
+    const infoKids:Child[]=[
+     checking
+      ?hint('正在核验备份目录状态…|Checking backup directory status…|バックアップ先の状態を確認中…')
+      :backupReady
+       ?hint('逻辑快照可帮助恢复误删的数据。同机备份无法防止整机丢失，请另行妥善保管主密钥。|Snapshots help recover from accidental deletion. Local copies cannot protect against total server loss; keep the master key safely backed up separately.|スナップショットで誤削除から復旧できます。同一サーバーの紛失には対応できないため、マスターキーは別に保管してください。')
+       :(backupDetail?h('p','muted wrap',backupDetail):hint('当前未配置独立的服务器备份目录，暂无法在此开启。请先在服务器挂载独立的 0700 备份目录并点击「重新核验环境」，或安装后在「管理后台 -> 存储与灾备」随时开启。|No separate server backup directory is configured yet. Mount an isolated 0700 backup directory and click Re-check environment, or enable backups later in Admin → Storage and recovery.|独立したサーバーバックアップ先が未設定のため現在は有効化できません。独立した0700の保存先を設定して「環境を再確認」するか、完了後に管理画面で有効にしてください。')),
+     readyNow?h('div','row envActions',makeStep6RecheckBtn()):null
+    ]
+    step6BackupInfoHost.replaceChildren(...infoKids.filter((x):x is Node=>x instanceof Node))
+   }
+   updateStep6Env=(checking=false,checkErr='',is403=false)=>syncStep6EnvUI(checking,checkErr,is403)
+   const hasTok=!!runtime.token
+   syncStep6EnvUI(hasTok)
+   if(hasTok)void runStep6Recheck(false)
+   const options=div(
+    card(
+     field('开启定期备份（推荐）|Schedule backups (recommended)|定期バックアップを有効化（推奨）',yes),
+     step6BackupInfoHost
+    ),
+    card(field('暂不开启|Skip for now|今は有効にしない',no))
+   )
+   options.setAttribute('role','radiogroup')
+   options.setAttribute('aria-label',t(stages[5]))
    inputs.push(
+    step6EnvHost,
+    step6BackupAlertHost,
     options,
     schedule,
     hint('提交后将再次核验环境、原子创建超级管理员账号、清理安装断点、自动登录并应用上述安全与备份设置。|Submitting re-verifies the environment, atomically creates the super administrator, clears the setup checkpoint, signs in, and applies the selected security and backup policies.|送信時に環境を再確認し、最高管理者を原子的に作成して進捗を消去し、ログイン後に設定を適用します。')
    )
   }
-  let recoverRow:HTMLElement|null=null
   const submitLabel=i===5?'完成安装|Complete setup|セットアップを完了'
    :(i===1&&runtime.serverRestored&&Number(runtime.resumeStep)>=2?'确认并返回断点|Continue to checkpoint|前回の手順へ戻る':next)
   const f=form(submitLabel,async v=>{
    recoverRow?.remove();recoverRow=null
    if(i===0){
     const tok=String(v.token||'').trim()
+    const seq=++envCheckSeq
     try{
      const res=await post('/setup/check',{token:tok})
+     if(seq!==envCheckSeq||!main.isConnected||completionState)return
      runtime.checks=res
      runtime.token=tok
      applyServerProgress(res.progress)
@@ -1172,41 +1274,51 @@ export function setup(token:string,signal?:AbortSignal){
      progress.benchSkipped=!!sel.benchSkipped
     }
     try{
-     const ok=await recheckFromServer(false)
+     const ok=await recheckFromServer(false,stepCtrl?.signal)
      if(!ok)return
     }catch(e){
-     if(e instanceof ApiError&&e.status===403){
+     const is403=e instanceof ApiError&&e.status===403
+     renderStep4Error?.(is403?t(tokenExpiredMsg):message(e),is403)
+     hwPanel?.update({},{profileId:progress.hardwareProfile,benchSkipped:progress.benchSkipped})
+     if(is403){
       recoverRow=row(btn('返回第 1 步重新验证令牌|Return to step 1 for token|ステップ1へ戻る',()=>show(0),'outline'))
       f.append(recoverRow)
-      throw Error(t('安装令牌已失效（可能因服务器重启），请返回第 1 步输入最新令牌。|Setup token is no longer valid (the server may have restarted). Return to step 1 to enter the latest token.|トークンが無効です（サーバーが再起動した可能性があります）。ステップ1で最新トークンを入力してください。'))
+      throw Error(t(tokenExpiredMsg))
      }
      throw e
     }
     renderStep4Panel()
     hwPanel?.update(runtime.checks?.hardwareProfile,{profileId:progress.hardwareProfile,benchSkipped:progress.benchSkipped})
     if(!isEnvReady(runtime.checks)){
-     throw Error(t('存在未通过的阻断性环境检查，请按上方说明修复并点击「重新检查环境」通过后再继续。|Blocking environment checks have not passed. Follow the steps above and pass the re-check before continuing.|必須の環境チェックに不合格の項目があります。上記の手順で修正して再チェックに合格してから続行してください。'))
+     throw Error(hasMountLostCheck(runtime.checks)
+      ?t('默认存储池挂载设备在运行期发生变化，已阻止继续安装。请核查并恢复原挂载后点击「重新检查环境」通过再继续。|The default storage pool mount device changed at runtime; continuing is blocked. Restore the original mount and pass Re-run environment check before continuing.|既定ストレージプールのマウントデバイスが実行中に変化したため続行を遮断しました。元のマウントを復旧して「環境を再チェック」に合格してから続行してください。')
+      :t('存在未通过的阻断性环境检查，请按上方说明修复并点击「重新检查环境」通过后再继续。|Blocking environment checks have not passed. Follow the steps above and pass the re-check before continuing.|必須の環境チェックに不合格の項目があります。上記の手順で修正して再チェックに合格してから続行してください。'))
     }
    }
    if(i===4){progress.registration=!!v.registration;progress.approval=!!v.approval}
    if(i===5){
     if(saveTimer){clearTimeout(saveTimer);saveTimer=0}
     try{
-     const ok=await recheckFromServer(false)
+     const ok=await recheckFromServer(false,stepCtrl?.signal)
      if(!ok)return
     }catch(e){
-     if(e instanceof ApiError&&e.status===403){
+     const is403=e instanceof ApiError&&e.status===403
+     updateStep6Env?.(false,is403?t(tokenExpiredMsg):message(e),is403)
+     if(is403){
       recoverRow=row(btn('返回第 1 步重新验证令牌|Return to step 1 for token|ステップ1へ戻る',()=>show(0),'outline'))
       f.append(recoverRow)
-      throw Error(t('安装令牌已失效（可能因服务器重启），请返回第 1 步输入最新令牌。|Setup token is no longer valid (the server may have restarted). Return to step 1 to enter the latest token.|トークンが無効です（サーバーが再起動した可能性があります）。ステップ1で最新トークンを入力してください。'))
+      throw Error(t(tokenExpiredMsg))
      }
      throw e
     }
+    updateStep6Env?.(false)
     if(!isEnvReady(runtime.checks)){
      runtime.resumeAfterEnv=5
      recoverRow=row(btn('前往环境检查|Open environment check|環境チェックへ',()=>show(3),'outline'))
      f.append(recoverRow)
-     throw Error(t('环境核验发现阻断项，已阻止提交安装。请前往第 4 步查看失败原因并修复后重试。|Blocking environment checks failed; installation was halted. Open step 4 to review and fix before retrying.|必須の環境チェックに不合格の項目があるため送信を停止しました。ステップ4で原因を確認・修正して再試行してください。'))
+     throw Error(hasMountLostCheck(runtime.checks)
+      ?t('默认存储池挂载设备在运行期发生变化，已阻止提交安装。请恢复原挂载后点击「重新核验环境」，或前往第 4 步查看原因并修复后重试。|The default storage pool mount device changed at runtime; installation was halted. Restore the original mount and click Re-check environment, or open step 4 to review and retry.|既定ストレージプールのマウントデバイスが実行中に変化したため送信を停止しました。元のマウントを復旧して「環境を再確認」するか、ステップ4で原因を確認して再試行してください。')
+      :t('环境核验发现阻断项，已阻止提交安装。请前往第 4 步查看失败原因并修复后重试。|Blocking environment checks failed; installation was halted. Open step 4 to review and fix before retrying.|必須の環境チェックに不合格の項目があるため送信を停止しました。ステップ4で原因を確認・修正して再試行してください。'))
     }
     const backupReady=runtime.checks?.backupReady===true
     if(v.plan==='on'&&!backupReady){
@@ -1246,7 +1358,18 @@ export function setup(token:string,signal?:AbortSignal){
       recoverRow=row(btn('返回修改管理员信息|Edit administrator details|管理者情報を修正',()=>show(1),'outline'))
       f.append(recoverRow)
      }else if(e instanceof ApiError&&e.status===503){
+      delete runtime.checks
       runtime.resumeAfterEnv=5
+      try{
+       const ok=await recheckFromServer(false,stepCtrl?.signal)
+       if(stepCtrl?.signal.aborted||!main.isConnected||completionState||runtime.currentStep!==5)return
+       if(ok)updateStep6Env?.(false)
+       else updateStep6Env?.(false,message(e))
+      }catch(re){
+       if(stepCtrl?.signal.aborted||!main.isConnected||completionState||runtime.currentStep!==5)return
+       const is403=re instanceof ApiError&&re.status===403
+       updateStep6Env?.(false,is403?t(tokenExpiredMsg):message(e),is403)
+      }
       recoverRow=row(btn('前往环境检查|Open environment check|環境チェックへ',()=>show(3),'outline'))
       f.append(recoverRow)
      }
@@ -1340,6 +1463,7 @@ export function setup(token:string,signal?:AbortSignal){
    show(to)
    if(!saved)box.prepend(hint('当前浏览器限制了会话存储，进度仍已保存在服务器数据库（使用同一有效令牌可恢复）。|Session storage is unavailable, but progress is saved on the server for this token.|セッションストレージは無効ですが、進捗はサーバーに保存されています。'))
   },...inputs)
+  formEl=f
   if(i===4)f.addEventListener('change',()=>{
    progress.registration=(f.elements.namedItem('registration') as HTMLInputElement).checked
    progress.approval=(f.elements.namedItem('approval') as HTMLInputElement).checked
@@ -1379,9 +1503,10 @@ export function setup(token:string,signal?:AbortSignal){
  if(fromUrlToken){
   box.replaceChildren(title(stages[0]),hint('正在验证安装令牌并检查服务器断点进度…|Verifying setup token and checking server progress…|トークンを検証し、サーバーの進捗を確認中…'))
   void (async()=>{
+   const seq=++envCheckSeq
    try{
     const res=await post('/setup/check',{token:String(runtime.token||'')})
-    if(!main.isConnected)return
+    if(!main.isConnected||seq!==envCheckSeq||completionState)return
     runtime.checks=res
     applyServerProgress(res.progress)
     if(!res.progress){

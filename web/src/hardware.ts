@@ -49,6 +49,8 @@ function targetReasonText(target:string,reason:string){
    return t('目录权限过宽（须 0700 且属主与运行用户一致），已拒绝执行基准测试。|Directory permissions are too broad (must be 0700 owned by service user); benchmark refused.|ディレクトリ権限が広すぎます（0700必須）。計測を拒否しました。')
   case 'low_space':
    return t('可用或可写空间不足（须至少保留 512 MiB 且在 10% 预留之外仍有可写余量），已跳过写盘测速。|Insufficient free/writable space (requires ≥512 MiB free above the 10% reserve); disk benchmark skipped.|空き・書込可能容量が不足（512 MiB以上かつ10%予約外が必要）のため計測をスキップします。')
+  case 'mount_lost':
+   return t('默认存储池挂载设备在运行期发生变化，已禁止在该目录执行基准写盘。请恢复原挂载后重新检查环境。|The default pool mount device changed at runtime; benchmark writes are blocked. Restore the original mount and re-run the environment check.|既定プールのマウントデバイスが実行中に変化したため計測書き込みを遮断しました。元のマウントを復旧して環境を再チェックしてください。')
   case 'sentinel_mismatch':
    return t('默认存储池 .drive 哨兵异常或非活跃，已禁止在该目录执行基准写盘。|Default pool .drive sentinel failed or pool is not active; benchmark writes blocked.|既定プールの .drive マーカー異常または非アクティブのため計測書き込みを遮断しました。')
   case 'invalid_path':

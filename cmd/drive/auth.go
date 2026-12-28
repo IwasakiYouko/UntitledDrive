@@ -838,7 +838,7 @@ func (c *request) setupEnvReport(tok string) M {
 		}
 	}
 	storageState := "ready"
-	if sentStatus != "pass" || rerr != nil || perr != nil {
+	if sentStatus != "pass" || rerr != nil || perr != nil || mountStatus == "mount_lost" {
 		storageState = "error"
 	}
 	return M{
