@@ -523,7 +523,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  type DetailBundle={detail?:Entry;versions?:Data[];versionsErr?:boolean;activities?:Data[];activitiesMore?:boolean;activitiesErr?:boolean}
  const detailCache=new Map<string,DetailBundle>()
  let detailGen=0,detailCtrl:AbortController|null=null,detailLoadingKey=''
- const detailKey=(x:Entry)=>`${x.id}:${x.versionId||''}:${x.updatedAt||''}:${x.parentId||''}:${x.name}:${x.shareRootId||''}:${x.shareCount||0}`
+ const detailKey=(x:Entry)=>`${x.id}:${x.versionId||''}:${x.updatedAt||''}:${x.parentId||''}:${x.name}:${x.shareRootId||''}:${x.shareCount||0}:${x.deletedAt||''}:${x.deletedByName||''}:${x.deletedByOther?1:x.deletedBySelf?2:0}`
  const clearDetails=()=>{detailGen++;detailCtrl?.abort();detailCtrl=null;detailLoadingKey='';detailCache.clear()}
  const isReadOnlyDir=()=>home&&currentFolder?.permission==='read'
  const canModify=(y:Entry)=>y.permission!=='read'&&!(y.shareRootId&&y.id===y.shareRootId)
@@ -615,7 +615,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   label.addEventListener('click',e=>e.stopPropagation())
   return label
  }
- const sort=select('sort',{...(search?{rank:'相关度|Relevance|関連度'}:{}),...(page==='shared'?{sharedAt:labels.sharedAt}:{}),name:labels.name,size:labels.size,updatedAt:labels.updatedAt},search?'rank':page==='shared'?'sharedAt':page==='large'?'size':pref('sort',home?'name':'updatedAt'))
+ const sort=select('sort',{...(search?{rank:'相关度|Relevance|関連度'}:{}),...(page==='shared'?{sharedAt:labels.sharedAt}:{}),...(trash?{deletedAt:labels.deletedAt}:{}),name:labels.name,size:labels.size,...(trash?{}:{updatedAt:labels.updatedAt})},search?'rank':page==='shared'?'sharedAt':trash?'deletedAt':page==='large'?'size':pref('sort',home?'name':'updatedAt'))
  const type=select('type',{'':'全部类型|All types|全種類',folder:'文件夹|Folder|フォルダ',image:views.images,audio:views.audio,video:views.videos,doc:views.documents,zip:views.archives,other:'其他|Other|その他'})
  type.onchange=()=>apply()
  let desc=pref('order',home?'asc':'desc')==='desc',grid=pref('layout',page==='images'||page==='videos'?'grid':'list')==='grid'
@@ -689,9 +689,25 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(writable)out.push(danger(remove,'delete'))
  return out
  }
+ const trashDeleterPhrase=(x:Entry)=>{
+  if(!trash||!x.deletedByOther||!x.deletedByName)return ''
+  const nm=String(x.deletedByName),l=lang()
+  return l==='en'?`Deleted by ${nm}`:l==='ja'?`${nm} が削除`:`由 ${nm} 删除`
+ }
+ const trashDeleterDetail=(x:Entry)=>{
+  if(!trash||!x.deletedByName)return null
+  const nm=String(x.deletedByName)
+  if(x.deletedByOther)return nm
+  if(x.deletedBySelf){
+   const l=lang()
+   return l==='en'?`Me (${nm})`:l==='ja'?`自分（${nm}）`:`我（${nm}）`
+  }
+  return null
+ }
  function menu(x:Entry,opener?:HTMLElement|null){
  let focusAfterClose:'check'|'name'|null=null
- const d=modal(detail,h('strong','wrap',x.name))
+ const delNote=trashDeleterPhrase(x)||(trash&&x.deletedBySelf&&x.deletedByName?t('由您本人移入回收站|Moved to trash by you|ご自身でゴミ箱へ移動'):'')
+ const d=modal(detail,h('strong','wrap',x.name),...(delNote?[h('p','muted wrap',delNote)]:[]))
  d.addEventListener('close',()=>{
   if(focusAfterClose){focusEntry(x.id,focusAfterClose,true);return}
   if(opener?.isConnected)opener.focus({preventScroll:true})
@@ -721,9 +737,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if((kind==='image'||kind==='video')&&!trash){const thumb=img(content(x,'thumbnail'));thumb.loading='lazy';thumb.onerror=()=>thumb.remove();e.append(thumb)}
  return e
  }
- const cols:Data={size:labels.size,updatedAt:labels.updatedAt,kind:'类型|Type|種類',createdAt:labels.createdAt,permission:labels.permission,ownerName:labels.ownerName,sharedAt:labels.sharedAt}
+ const cols:Data={size:labels.size,updatedAt:labels.updatedAt,deletedAt:labels.deletedAt,deletedByName:labels.deletedByName,kind:'类型|Type|種類',createdAt:labels.createdAt,permission:labels.permission,ownerName:labels.ownerName,sharedAt:labels.sharedAt}
  const pickableCols=['size','updatedAt','kind','createdAt','permission']
- const widths:Data={size:85,updatedAt:145,createdAt:145,kind:85,permission:85,ownerName:120,sharedAt:145}
+ const widths:Data={size:85,updatedAt:145,deletedAt:145,deletedByName:140,createdAt:145,kind:85,permission:85,ownerName:120,sharedAt:145}
  const defaults=['size','updatedAt']
  const stored=pref('columns')
  let chosen:string[]=Array.isArray(stored)?stored.filter(k=>pickableCols.includes(k)):defaults.slice()
@@ -841,6 +857,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    updatedAt:target.updatedAt||null,
    updatedByName:enriched?.updatedByName||null,
    deletedAt:trash&&target.deletedAt?target.deletedAt:null,
+   deletedByName:trash?trashDeleterDetail(target):null,
    permission:permLabel(target.permission),
    shareStatus:shareTxt||null,
    linkStatus:linkTxt||null
@@ -978,10 +995,25 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  table.className='table'+(grid?' grid':'')+(selecting?' selecting':'')
  table.replaceChildren()
  let room=(area.clientWidth||760)-345
- const shown=(home?chosen:page==='shared'?['ownerName','permission','sharedAt']:defaults).filter(k=>(room-=widths[k])>=0)
+ const shown=(home?chosen:page==='shared'?['ownerName','permission','sharedAt']:trash?['deletedByName','deletedAt','size']:defaults).filter(k=>(room-=widths[k])>=0)
  table.style.setProperty('--cols',shown.map(k=>widths[k]+'px').join(' ')||'')
  table.style.setProperty('--layout',['32px','48px','minmax(105px,1fr)',...shown.map(k=>widths[k]+'px'),'44px'].join(' '))
- const column=(k:string,x:Entry)=>k==='size'?x.kind==='folder'?'—':size(x.size):k==='updatedAt'?date(x.deletedAt||x.updatedAt):k==='createdAt'?date(x.createdAt):k==='sharedAt'?date(x.sharedAt||x.updatedAt):k==='ownerName'?(x.ownerName||'—'):k==='permission'?permLabel(x.permission):t(kindLabels[category(x)]||category(x))
+ const column=(k:string,x:Entry)=>k==='size'?x.kind==='folder'?'—':size(x.size):k==='updatedAt'||k==='deletedAt'?date(x.deletedAt||x.updatedAt):k==='createdAt'?date(x.createdAt):k==='sharedAt'?date(x.sharedAt||x.updatedAt):k==='ownerName'?(x.ownerName||'—'):k==='deletedByName'?(trashDeleterPhrase(x)||(x.deletedBySelf&&x.deletedByName?t('我|Me|自分'):'—')):k==='permission'?permLabel(x.permission):t(kindLabels[category(x)]||category(x))
+ const renderCol=(k:string,x:Entry)=>{
+  if(k==='deletedByName'){
+   const phrase=trashDeleterPhrase(x)
+   if(phrase){
+    const tag=h('span','sharedMark trashDeleterTag',phrase)
+    tag.title=phrase
+    return h('span','desktop ellipsis',tag)
+   }
+   const txt=x.deletedBySelf&&x.deletedByName?t('我|Me|自分'):'—'
+   const cell=h('span','desktop muted ellipsis',txt)
+   if(x.deletedBySelf&&x.deletedByName)cell.title=String(x.deletedByName)
+   return cell
+  }
+  return h('span','desktop muted ellipsis',column(k,x))
+ }
  const sharedMarkBadge=(x:Entry)=>{
   if(trash||x.kind!=='folder'||(x.permission&&x.permission!=='owner')||typeof x.shareCount!=='number'||x.shareCount<=0)return null
   const n=x.shareCount,l=lang()
@@ -1003,24 +1035,27 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    ?[x.ownerName,permLabel(x.permission),date(x.sharedAt||x.updatedAt)].filter(Boolean).join(' · ')
    :(x.kind==='file'?size(x.size)+' · ':'')+date(x.deletedAt||x.updatedAt)
   const loc=search?entryLocation(x):''
+  const delPhrase=trashDeleterPhrase(x)
   const shBadge=sharedMarkBadge(x)
   const name=btn('',()=>{
    if(isSelecting()&&(isMobile()||touchMode)){toggleSelection(x,i,'name');return}
    open(x)
-  },'filename');name.title=loc?x.name+' — '+loc:x.name
+  },'filename');name.title=[x.name,loc,delPhrase].filter(Boolean).join(' — ')
   if(mobilePicking){
    name.setAttribute('aria-pressed',isSelected?'true':'false')
-   name.setAttribute('aria-label',x.name+(loc?' · '+loc:'')+' · '+t(isSelected?'已选中，点按取消选择|Selected, tap to deselect|選択中、タップで解除':'未选中，点按选择|Not selected, tap to select|未選択、タップで選択'))
+   name.setAttribute('aria-label',x.name+(loc?' · '+loc:'')+(delPhrase?' · '+delPhrase:'')+' · '+t(isSelected?'已选中，点按取消选择|Selected, tap to deselect|選択中、タップで解除':'未选中，点按选择|Not selected, tap to select|未選択、タップで選択'))
   }
   const pathMeta=loc?h('small','muted ellipsis entryPath',h('span','srOnly',t('位置：|Location: |場所：')),loc):null
-  const mobileMeta=h('small','mobile muted',isSelected?h('span','selectChip','✓ '+t('已选|Selected|選択中')):null,caption)
+  const gridDeleter=delPhrase?(()=>{const tag=h('span','sharedMark trashDeleterTag',delPhrase);tag.title=delPhrase;return h('small','trashDeleterGrid',tag)})():null
+  const mobDel=delPhrase?h('span','sharedMark trashDeleterMob',delPhrase):null
+  const mobileMeta=h('small','mobile muted',isSelected?h('span','selectChip','✓ '+t('已选|Selected|選択中')):null,mobDel,caption)
   const nameLine=shBadge?h('span','nameLine',h('span','ellipsis',(x.favorite?'★ ':'')+x.name),shBadge):h('span','ellipsis',(x.favorite?'★ ':'')+x.name)
-  name.append(nameLine,...(pathMeta?[pathMeta]:[]),mobileMeta)
+  name.append(nameLine,...(pathMeta?[pathMeta]:[]),...(gridDeleter?[gridDeleter]:[]),mobileMeta)
   const moreBtn=btn('•••',()=>menu(x,moreBtn),'icon rowAction',detail)
   moreBtn.dataset.rowAction='1'
   moreBtn.addEventListener('pointerdown',e=>e.stopPropagation())
   moreBtn.addEventListener('click',e=>e.stopPropagation())
-  const el=h('div','fileRow'+(isSelected?' selected':'')+(isCurrent?' current':''),cbWrap,icon(x),name,...shown.map(k=>h('span','desktop muted ellipsis',column(k,x))),moreBtn)
+  const el=h('div','fileRow'+(isSelected?' selected':'')+(isCurrent?' current':''),cbWrap,icon(x),name,...shown.map(k=>renderCol(k,x)),moreBtn)
   el.dataset.entryId=x.id
   el.dataset.selected=isSelected?'true':'false'
   cb.onchange=()=>toggleSelection(x,i,'check')
@@ -1109,7 +1144,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const k=sort.value
  const needle=filterText.toLowerCase()
  visible=items.filter(x=>x.name.toLowerCase().includes(needle)&&(!type.value||type.value===category(x)||(type.value==='doc'&&['text','pdf','office'].includes(category(x)))||(type.value==='video'&&/\.ts$/i.test(x.name))))
- if(page!=='recent'&&k!=='rank')visible.sort((a,b)=>Number(b.kind==='folder')-Number(a.kind==='folder')||(desc?-1:1)*(k==='size'?a.size-b.size:k==='sharedAt'?String(a.sharedAt||a.updatedAt||'').localeCompare(String(b.sharedAt||b.updatedAt||'')):String(a[k]??'').localeCompare(String(b[k]??''),lang(),{numeric:true})))
+ if(page!=='recent'&&k!=='rank')visible.sort((a,b)=>Number(b.kind==='folder')-Number(a.kind==='folder')||(desc?-1:1)*(k==='size'?a.size-b.size:k==='sharedAt'?String(a.sharedAt||a.updatedAt||'').localeCompare(String(b.sharedAt||b.updatedAt||'')):k==='deletedAt'?String(a.deletedAt||a.updatedAt||'').localeCompare(String(b.deletedAt||b.updatedAt||'')):String(a[k]??'').localeCompare(String(b[k]??''),lang(),{numeric:true})))
  selected.clear()
  if(preserve&&prevSelectedIds){
   for(const y of visible)if(prevSelectedIds.has(y.id))selected.add(y)

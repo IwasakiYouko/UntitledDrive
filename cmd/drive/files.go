@@ -36,6 +36,12 @@ const visibleShared = `select t.id,t.owner "ownerId",coalesce(parent,'') "parent
  left join lateral (select file,permission from shares where file=any(t.ids) and uid=$1 order by permission desc,array_position(t.ids,file) limit 1) s on true
  where not trashed and t.owner<>$1 and s.file is not null and exists(select from users where id=t.owner and status='active') `
 
+const visibleTrash = `select t.id,t.owner "ownerId",coalesce(parent,'') "parentId",name,kind,coalesce(size,0) size,created "createdAt",updated "updatedAt",deleted "deletedAt",coalesce(t.deleted_by,'') "_deletedBy",version_id "versionId",hash,blob,pool,trashed,
+ exists(select from favorites where uid=$1 and file=t.id) favorite,
+ case when owner=$1 then 'owner' else s.permission end permission,s.file scope
+ from tree t left join lateral (select file,permission from shares where file=any(t.ids) and uid=$1 order by permission desc,array_position(t.ids,file) limit 1) s on true
+ where (owner=$1 or (s.file is not null and exists(select from users where id=t.owner and status='active'))) `
+
 const visibleWithPath = `select t.id,t.owner "ownerId",coalesce(parent,'') "parentId",name,kind,coalesce(size,0) size,created "createdAt",updated "updatedAt",deleted "deletedAt",version_id "versionId",hash,blob,pool,trashed,
  exists(select from favorites where uid=$1 and file=t.id) favorite,
  case when owner=$1 then 'owner' else s.permission end permission,s.file scope,
@@ -56,7 +62,7 @@ func clean(m M) M {
 		}
 		m["shareRootId"] = scope
 	}
-	for _, k := range []string{"blob", "pool", "trashed", "scope"} {
+	for _, k := range []string{"blob", "pool", "trashed", "scope", "_deletedBy"} {
 		delete(m, k)
 	}
 	return m
@@ -441,6 +447,9 @@ func (c *request) browse() M {
 	if q == "" && view == "shared" {
 		sortCols["sharedAt"] = "sh.created"
 	}
+	if q == "" && view == "trash" {
+		sortCols["deletedAt"] = "t.deleted"
+	}
 	if s := sortCols[c.q("sort")]; s != "" {
 		order = s
 		if c.q("order") == "desc" {
@@ -453,6 +462,8 @@ func (c *request) browse() M {
 		rows, incomplete, timedOut = c.searchFiles(where, order, args)
 	} else if view == "shared" {
 		rows = c.rows(visibleShared+" order by "+order+",t.id", args...)
+	} else if view == "trash" {
+		rows = c.rows(visibleTrash+where+" order by "+order+",t.id", args...)
 	} else {
 		suffix := ""
 		if view == "recent" {
@@ -461,7 +472,15 @@ func (c *request) browse() M {
 		rows = c.rows(visible+where+" order by "+order+",t.id"+suffix, args...)
 	}
 	ownedFolders := []string{}
-	for _, m := range rows {
+	rowDeletedBy := make([]string, len(rows))
+	needDeleters := map[string]bool{}
+	for i, m := range rows {
+		if q == "" && view == "trash" {
+			if delUID := m.s("_deletedBy"); delUID != "" {
+				rowDeletedBy[i] = delUID
+				needDeleters[delUID] = true
+			}
+		}
 		clean(m)
 		if view != "trash" && view != "shared" && m.s("ownerId") == c.uid && m.s("kind") == "folder" {
 			ownedFolders = append(ownedFolders, m.s("id"))
@@ -514,6 +533,36 @@ func (c *request) browse() M {
 		if current != nil {
 			if nm := ownerNames[current.s("ownerId")]; nm != "" {
 				current["ownerName"] = nm
+			}
+		}
+	}
+	if len(needDeleters) > 0 {
+		deleterIDs := make([]string, 0, len(needDeleters))
+		for uid := range needDeleters {
+			deleterIDs = append(deleterIDs, uid)
+		}
+		c.rows("reset role")
+		deleterNames := map[string]string{}
+		for _, u := range c.rows(`select id,coalesce(nullif(display_name,''),username,'') name from users where id in (select jsonb_array_elements_text($1::jsonb))`, jsonStr(deleterIDs)) {
+			if nm := u.s("name"); nm != "" {
+				deleterNames[u.s("id")] = nm
+			}
+		}
+		c.restrictBrowse()
+		for i, m := range rows {
+			delUID := rowDeletedBy[i]
+			if delUID == "" {
+				continue
+			}
+			nm := deleterNames[delUID]
+			if nm == "" {
+				continue
+			}
+			m["deletedByName"] = nm
+			if delUID == c.uid {
+				m["deletedBySelf"] = true
+			} else {
+				m["deletedByOther"] = true
 			}
 		}
 	}

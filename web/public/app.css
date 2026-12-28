@@ -191,6 +191,10 @@ footer button{font-size:12px;color:var(--text-2)}
 .nameLine>.ellipsis{min-width:0;flex:0 1 auto}
 .sharedMark{display:inline-flex;align-items:center;gap:3px;padding:1px 7px;border-radius:var(--r-pill);background:var(--selected);color:var(--primary);border:1px solid var(--border);font-size:11px;font-weight:500;line-height:1.4;white-space:nowrap;flex:none}
 .fileRow.selected .sharedMark{background:var(--surface);border-color:var(--primary)}
+.trashDeleterTag{max-width:100%;overflow:hidden;text-overflow:ellipsis;display:inline-block;vertical-align:middle}
+.trashDeleterMob{display:inline-block;white-space:normal;overflow-wrap:anywhere;max-width:100%;margin-right:6px;vertical-align:middle}
+.trashDeleterGrid{display:none;margin-top:2px}
+@media(min-width:800px){.grid .trashDeleterGrid{display:block}}
 .entryPath{display:block;font-size:12px;line-height:1.35;margin-top:2px}
 .fileIcon{width:40px;height:40px;position:relative;display:grid;place-items:center;font-size:20px;color:var(--ft-doc);background:var(--surface-sunken);border-radius:8px}
 .fileIcon.pdf,.fileIcon.zip{font-size:12px;color:var(--danger)}

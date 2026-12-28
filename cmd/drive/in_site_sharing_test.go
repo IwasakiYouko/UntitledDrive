@@ -211,3 +211,173 @@ func TestInSiteSharingUserOpsOwnerBadgeSharedViewAndNonEnumeration(t *testing.T)
 		}
 	}
 }
+
+func TestTrashSharedFileDeletedByDisplayReTrashAndLegacyNoGuess(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieA := seedUserSession(d, "tr-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "tr-b", "user", 64<<20)
+	cookieC := seedUserSession(d, "tr-c", "user", 64<<20)
+	cookieR := seedUserSession(d, "tr-r", "user", 64<<20)
+	cookieP := seedUserSession(d, "tr-p", "user", 64<<20)
+	d.rows("update users set display_name='所有者阳子',email='trash-owner@example.test',verified=true where id='tr-a'")
+	d.rows("update users set display_name='成员小乙',email='trash-b@example.test',verified=true where id='tr-b'")
+	d.rows("update users set display_name='',username='member_c_handle',email='trash-c@example.test',verified=true where id='tr-c'")
+	d.rows("update users set display_name='只读成员',email='trash-r@example.test',verified=true where id='tr-r'")
+	d.rows("update users set display_name='待注销成员',email='trash-p@example.test',verified=true where id='tr-p'")
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	mkdir := func(cookie, parentID, name string) string {
+		t.Helper()
+		rec := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parentID, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("mkdir %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	upload := func(cookie, parentID, name, body string) string {
+		t.Helper()
+		buf, ct := multipartBody(t, parentID, name, []byte(body))
+		rec := callDrive("POST", "/api/v1/files", cookie, buf, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	shareFolder := func(folderID, email, perm string) string {
+		t.Helper()
+		rec := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":%q,"permission":%q}`, folderID, email, perm)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("share %s (%s): %d %s", email, perm, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	trashByID := func(cookie string) (map[string]M, string) {
+		t.Helper()
+		rec := callDrive("GET", "/api/v1/files?view=trash", cookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET /files?view=trash failed: %d %s", rec.Code, rec.Body.String())
+		}
+		out := map[string]M{}
+		for _, raw := range decodeJSON(t, rec)["items"].([]any) {
+			it := M(raw.(map[string]any))
+			out[it.s("id")] = it
+		}
+		return out, rec.Body.String()
+	}
+
+	sharedRoot := mkdir(cookieA, "", "SharedTrashBox")
+	subDir := mkdir(cookieA, sharedRoot, "SubProject")
+	reportID := upload(cookieA, sharedRoot, "report.txt", "v1-report")
+	_ = upload(cookieA, subDir, "inside.txt", "nested")
+	ownID := upload(cookieA, "", "owner-note.txt", "own-content")
+	legacyID := upload(cookieA, "", "legacy-no-actor.txt", "legacy-content")
+	purgedActorFileID := upload(cookieA, sharedRoot, "purged-actor.txt", "purged-actor-content")
+
+	_ = shareFolder(sharedRoot, "trash-b@example.test", "write")
+	shareCID := shareFolder(sharedRoot, "trash-c@example.test", "write")
+	_ = shareFolder(sharedRoot, "trash-r@example.test", "read")
+	_ = shareFolder(sharedRoot, "trash-p@example.test", "write")
+
+	// 1. Sharee B trashes report.txt and SubProject; Sharee P trashes purged-actor.txt then P is removed;
+	// Owner A trashes owner-note.txt; legacy-no-actor.txt is marked deleted with NULL deleted_by.
+	if r := callDrive("DELETE", "/api/v1/files/"+reportID, cookieB, nil, nil); r.Code != 204 {
+		t.Fatalf("B trash report.txt: %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("DELETE", "/api/v1/files/"+subDir, cookieB, nil, nil); r.Code != 204 {
+		t.Fatalf("B trash SubProject: %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("DELETE", "/api/v1/files/"+purgedActorFileID, cookieP, nil, nil); r.Code != 204 {
+		t.Fatalf("P trash purged-actor.txt: %d %s", r.Code, r.Body.String())
+	}
+	d.rows("delete from users where id='tr-p'")
+	if r := callDrive("DELETE", "/api/v1/files/"+ownID, cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("A trash owner-note.txt: %d %s", r.Code, r.Body.String())
+	}
+	d.rows("update files set deleted=now(),deleted_by=null where id=$1", legacyID)
+
+	itemsA, rawA := trashByID(cookieA)
+	for _, forbidden := range []string{"_deletedBy", "tr-b", "tr-c", "tr-r", "tr-p", "trash-owner@example.test", "trash-b@example.test", "trash-c@example.test", "trash-r@example.test", "trash-p@example.test"} {
+		if strings.Contains(rawA, forbidden) {
+			t.Fatalf("SHR-07 owner trash leaked forbidden email or internal ID %q: %s", forbidden, rawA)
+		}
+	}
+	if got := itemsA[reportID]; got == nil || got.s("deletedByName") != "成员小乙" || !got.b("deletedByOther") || got.has("deletedBySelf") {
+		t.Fatalf("SHR-07 expected report.txt deleted by 成员小乙, got %v", got)
+	}
+	if got := itemsA[subDir]; got == nil || got.s("deletedByName") != "成员小乙" || !got.b("deletedByOther") || got.has("deletedBySelf") {
+		t.Fatalf("SHR-07 expected SubProject deleted by 成员小乙, got %v", got)
+	}
+	if got := itemsA[ownID]; got == nil || got.s("deletedByName") != "所有者阳子" || !got.b("deletedBySelf") || got.has("deletedByOther") {
+		t.Fatalf("expected owner-note.txt marked deletedBySelf, got %v", got)
+	}
+	if got := itemsA[legacyID]; got == nil || got.has("deletedByName") || got.has("deletedByOther") || got.has("deletedBySelf") {
+		t.Fatalf("legacy row with NULL deleted_by must not guess deleter, got %v", got)
+	}
+	if got := itemsA[purgedActorFileID]; got == nil || got.has("deletedByName") || got.has("deletedByOther") || got.has("deletedBySelf") {
+		t.Fatalf("row referencing purged user must omit deletedByName without leaking ID, got %v", got)
+	}
+
+	// Verify existing permissions/visibility unchanged: B sees only own deletions, C & R see none, C cannot restore B's deletion.
+	itemsB, rawB := trashByID(cookieB)
+	if strings.Contains(rawB, "_deletedBy") || strings.Contains(rawB, "trash-owner@example.test") {
+		t.Fatalf("sharee trash leaked internal field/email: %s", rawB)
+	}
+	if len(itemsB) != 2 || itemsB[reportID] == nil || !itemsB[reportID].b("deletedBySelf") || itemsB[reportID].has("deletedByOther") {
+		t.Fatalf("B trash expected 2 self-deleted items, got %v", itemsB)
+	}
+	if itemsC, _ := trashByID(cookieC); len(itemsC) != 0 {
+		t.Fatalf("C must not see items deleted by B, got %v", itemsC)
+	}
+	if r := callDrive("POST", "/api/v1/files/"+reportID+"/restore", cookieC, nil, nil); r.Code != 404 {
+		t.Fatalf("C restoring B-deleted file must fail 404, got %d", r.Code)
+	}
+	if itemsR, _ := trashByID(cookieR); len(itemsR) != 0 {
+		t.Fatalf("read-only sharee R must see 0 trash items, got %v", itemsR)
+	}
+
+	// 2. Owner A restores report.txt (clearing deleted_by), then Sharee C (username fallback) deletes it again.
+	if r := callDrive("POST", "/api/v1/files/"+reportID+"/restore", cookieA, nil, nil); r.Code != 200 {
+		t.Fatalf("A restore report.txt failed: %d %s", r.Code, r.Body.String())
+	}
+	if dbDelBy := d.one("select coalesce(deleted_by,'') v from files where id=$1", reportID).s("v"); dbDelBy != "" {
+		t.Fatalf("restore must clear files.deleted_by, got %q", dbDelBy)
+	}
+	if r := callDrive("DELETE", "/api/v1/files/"+reportID, cookieC, nil, nil); r.Code != 204 {
+		t.Fatalf("C re-trash report.txt failed: %d %s", r.Code, r.Body.String())
+	}
+	itemsA2, rawA2 := trashByID(cookieA)
+	if strings.Contains(rawA2, "trash-c@example.test") || strings.Contains(rawA2, "tr-c") {
+		t.Fatalf("re-trash owner view leaked C email or ID: %s", rawA2)
+	}
+	if got := itemsA2[reportID]; got == nil || got.s("deletedByName") != "member_c_handle" || !got.b("deletedByOther") || got.has("deletedBySelf") {
+		t.Fatalf("after restore + C re-trash, expected deletedByName=member_c_handle (not B), got %v", got)
+	}
+
+	// 3. Revoking C and disabling B keeps owner A's deleter attribution intact while C loses trash visibility.
+	if r := callDrive("DELETE", "/api/v1/shares/"+shareCID, cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("revoke C failed: %d %s", r.Code, r.Body.String())
+	}
+	d.rows("update users set status='disabled' where id='tr-b'")
+	if itemsCAfter, _ := trashByID(cookieC); len(itemsCAfter) != 0 {
+		t.Fatalf("revoked C must lose trash visibility, got %v", itemsCAfter)
+	}
+	itemsA3, _ := trashByID(cookieA)
+	if got := itemsA3[reportID]; got == nil || got.s("deletedByName") != "member_c_handle" || !got.b("deletedByOther") {
+		t.Fatalf("after revoking C, owner trash must keep deleter attribution, got %v", got)
+	}
+	if got := itemsA3[subDir]; got == nil || got.s("deletedByName") != "成员小乙" || !got.b("deletedByOther") {
+		t.Fatalf("after disabling B, owner trash must keep deleter attribution, got %v", got)
+	}
+
+	// 4. Owner A restores report.txt and trashes it themselves -> switches cleanly from deletedByOther to deletedBySelf.
+	if r := callDrive("POST", "/api/v1/files/"+reportID+"/restore", cookieA, nil, nil); r.Code != 200 {
+		t.Fatalf("A second restore report.txt failed: %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("DELETE", "/api/v1/files/"+reportID, cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("A self-trash report.txt failed: %d %s", r.Code, r.Body.String())
+	}
+	itemsA4, _ := trashByID(cookieA)
+	if got := itemsA4[reportID]; got == nil || got.s("deletedByName") != "所有者阳子" || !got.b("deletedBySelf") || got.has("deletedByOther") {
+		t.Fatalf("after A self-trash, expected deletedBySelf without stale member attribution, got %v", got)
+	}
+}
