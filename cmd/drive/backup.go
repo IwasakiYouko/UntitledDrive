@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -41,6 +43,86 @@ const (
 	backupAccessRO uint32 = 5 // R_OK | X_OK
 	backupAccessRW uint32 = 7 // R_OK | W_OK | X_OK
 )
+
+var (
+	backupMountMu     sync.Mutex
+	observedBackupDev = map[string]uint64{}
+)
+
+func backupMountWatchKey(rawPath string) string {
+	if !filepath.IsAbs(rawPath) || rawPath == "/" {
+		return ""
+	}
+	return filepath.Clean(rawPath)
+}
+
+func clearObservedBackupMount(rawPath string) {
+	key := backupMountWatchKey(rawPath)
+	if key == "" {
+		return
+	}
+	backupMountMu.Lock()
+	delete(observedBackupDev, key)
+	backupMountMu.Unlock()
+}
+
+func backupMountLost(rawPath string, hasFS bool, dev uint64) bool {
+	key := backupMountWatchKey(rawPath)
+	if key == "" {
+		return false
+	}
+	backupMountMu.Lock()
+	startDev, ok := observedBackupDev[key]
+	backupMountMu.Unlock()
+	return ok && (!hasFS || dev != startDev)
+}
+
+func recordOrMatchBackupMount(rawPath string, dev uint64) bool {
+	key := backupMountWatchKey(rawPath)
+	if key == "" {
+		return false
+	}
+	backupMountMu.Lock()
+	defer backupMountMu.Unlock()
+	if startDev, ok := observedBackupDev[key]; ok {
+		return dev == startDev
+	}
+	observedBackupDev[key] = dev
+	return true
+}
+
+func observeBackupMountAtStartup() {
+	bp := os.Getenv("DRIVE_BACKUP")
+	key := backupMountWatchKey(bp)
+	if key == "" {
+		return
+	}
+	bdir, err := filepath.EvalSymlinks(bp)
+	if err != nil || bdir == "/" {
+		return
+	}
+	st, err := os.Stat(bdir)
+	if err != nil || !st.IsDir() || st.Mode().Perm()&0077 != 0 || st.Mode().Perm()&0500 != 0500 || checkDirAccess(bdir, backupAccessRO) != nil {
+		return
+	}
+	for _, other := range []string{bulk.Name(), resolvedStateDir()} {
+		if other == "" {
+			continue
+		}
+		resolved, rerr := filepath.EvalSymlinks(other)
+		if rerr != nil || strings.HasPrefix(bdir+"/", resolved+"/") || strings.HasPrefix(resolved+"/", bdir+"/") {
+			return
+		}
+	}
+	bfs, berr := statPoolFS(bdir)
+	if berr != nil {
+		log.Printf("WARNING backup directory %s stat failed at startup: %v", bp, berr)
+		return
+	}
+	backupMountMu.Lock()
+	observedBackupDev[key] = bfs.dev
+	backupMountMu.Unlock()
+}
 
 func installStagedFile(src, dst string) error {
 	err := linkFile(src, dst)
@@ -113,6 +195,16 @@ func backupRoot() string {
 			fail(503, "backup", "备份目录不可与状态目录或数据目录重叠")
 		}
 	}
+	bfs, berr := statPoolFS(dir)
+	if berr != nil {
+		if backupMountLost(p, false, 0) {
+			fail(503, "backup", "备份目录挂载设备不可用或已变更，已阻止访问或写入以防误写父盘，请核查宿主机与容器挂载")
+		}
+		fail(503, "backup", "无法核验备份目录文件系统状态，请核查挂载点与权限")
+	}
+	if backupMountLost(p, true, bfs.dev) {
+		fail(503, "backup", "备份目录挂载设备已变更，已阻止访问或写入以防误写父盘，请核查宿主机与容器挂载")
+	}
 	return dir
 }
 func backupRootWritable() string {
@@ -123,6 +215,13 @@ func backupRootWritable() string {
 	}
 	if st.Mode().Perm()&0700 != 0700 || checkDirAccess(dir, backupAccessRW) != nil {
 		fail(503, "backup", "备份目录不可写入，请核查挂载点、只读状态与 0700 属主权限")
+	}
+	bfs, berr := statPoolFS(dir)
+	if berr != nil {
+		fail(503, "backup", "无法核验备份目录文件系统状态，请核查挂载点与权限")
+	}
+	if !recordOrMatchBackupMount(os.Getenv("DRIVE_BACKUP"), bfs.dev) {
+		fail(503, "backup", "备份目录挂载设备已变更，已阻止访问或写入以防误写父盘，请核查宿主机与容器挂载")
 	}
 	return dir
 }
@@ -256,6 +355,7 @@ func (d *db) snapshot(key string) int64 {
 	must(info.Sync())
 	must(os.WriteFile(filepath.Join(dir, "seal"), []byte(seal(key+":"+fmt.Sprintf("%x", h.Sum(nil)))), 0600))
 	syncDir(dir)
+	root = backupRootWritable()
 	must(os.Rename(dir, filepath.Join(root, key)))
 	syncDir(root)
 	return size

@@ -317,6 +317,8 @@ function backupCheckDetail(code:string,f:Data):string{
    return t('备份目录权限过宽（当前 '+(f.mode||'—')+'），必须为仅属主可访问的 0700 且属主与服务运行用户一致。请在宿主机执行 chmod 0700 后点击「重新检查环境」。|Backup directory permissions ('+(f.mode||'—')+') are too permissive; it must be 0700 owned by the service user. Run chmod 0700 on the host and re-check.|バックアップ先の権限（'+(f.mode||'—')+'）が広すぎます。サービス実行ユーザー所有の0700に修正してから再チェックしてください。')
   case 'overlap':
    return t('备份目录与状态目录或默认数据目录存在嵌套或重叠，无法用作独立备份目录。请改为互不重叠的目录并重启服务后重新检查。|Backup directory overlaps with DRIVE_STATE or BULK_DIR and cannot be used as an isolated backup target. Configure a non-overlapping directory, restart, and re-check.|バックアップ先が状態領域またはデータ領域と重複しています。独立した別ディレクトリへ変更して再起動後に再チェックしてください。')
+  case 'mount_lost':
+   return t('备份目录（DRIVE_BACKUP）的挂载设备在运行期发生变化，服务端已阻止访问与写入以防误写父盘。请核查宿主机与容器挂载并恢复原挂载后点击「重新检查环境」（若确已更换挂载设备，请确认后重启服务）。|The backup directory (DRIVE_BACKUP) mount device changed at runtime; access and writes are blocked to prevent writing onto the parent disk. Restore the original mount and click Re-run environment check (or confirm the intended mount and restart the service).|バックアップ先（DRIVE_BACKUP）のマウントデバイスが実行中に変化したため、親ディスクへの誤書き込みを防ぐためアクセスと書き込みを遮断しました。元のマウントを復旧して「環境を再チェック」してください（新しいマウントへ変更した場合は確認後にサービスを再起動してください）。')
   case 'invalid_path':
   case 'not_dir':
   case 'unreadable':

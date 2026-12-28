@@ -350,6 +350,7 @@ func runStartupBootstrap(dir string) {
 	switch outcome {
 	case txCommitConfirmed:
 		d.observeLocalPoolsAtStartup()
+		observeBackupMountAtStartup()
 		d.flushNotifications()
 	case txCommitRolledBack:
 		if sqlstate == "23505" || sqlstate == "23503" || sqlstate == "40001" || sqlstate == "40P01" {

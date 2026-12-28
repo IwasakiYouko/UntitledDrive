@@ -4042,6 +4042,283 @@ func TestBackupSameDiskStateMountLostAndThirdDisk(t *testing.T) {
 	}
 }
 
+func TestBackupMountChangeAndPreTaskUnavailableGuards(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "bk-mc-sup", "superadmin", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	statePath := filepath.Join(root, "postgres", "state")
+	bulkRoot := filepath.Join(root, "postgres", "bulk")
+	defaultPath := filepath.Join(bulkRoot, "default")
+
+	sameFSBackupDir := filepath.Join(root, "backup-samefs")
+	backupDir := filepath.Join(root, "backup-mnt")
+	mountedVolDir := filepath.Join(root, "backup-mnt-saved")
+	lateDir := filepath.Join(root, "backup-late")
+	for _, dir := range []string{sameFSBackupDir, backupDir, lateDir} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resolvedSameFS, err := filepath.EvalSymlinks(sameFSBackupDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedBackup, err := filepath.EvalSymlinks(backupDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedLate, err := filepath.EvalSymlinks(lateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("DRIVE_STATE", statePath)
+	t.Setenv("FAST_DIR", "")
+
+	prevStat := statPoolFS
+	t.Cleanup(func() {
+		statPoolFS = prevStat
+		clearObservedBackupMount(sameFSBackupDir)
+		clearObservedBackupMount(backupDir)
+		clearObservedBackupMount(lateDir)
+		_ = os.Chmod(lateDir, 0700)
+	})
+
+	// Seed a synthetic file so snapshots include real sealed blob data.
+	fb, fct := multipartBody(t, "", "bk-mc.txt", []byte("backup-mount-change-payload"))
+	if up := callDrive("POST", "/api/v1/files", superCookie, fb, map[string]string{"Content-Type": fct}); up.Code != 200 {
+		t.Fatalf("upload seed file: %d %s", up.Code, up.Body.String())
+	}
+
+	var backupDev, lateDev uint64 = 40, 50
+	statPoolFS = func(path string) (fsStats, error) {
+		switch path {
+		case statePath, resolvedStateDir():
+			return fsStats{dev: 10, fsType: 0xef53, free: 100 << 20, rawWritable: 90 << 20}, nil
+		case bulkRoot, bulk.Name():
+			return fsStats{dev: 10, fsType: 0xef53, free: 200 << 20, rawWritable: 180 << 20}, nil
+		case defaultPath, filepath.Join(bulk.Name(), "default"):
+			return fsStats{dev: 20, fsType: 0xef53, free: 500 << 20, rawWritable: 450 << 20}, nil
+		case sameFSBackupDir, resolvedSameFS:
+			return fsStats{dev: 10, fsType: 0xef53, free: 100 << 20, rawWritable: 90 << 20}, nil
+		case backupDir, resolvedBackup:
+			return fsStats{dev: backupDev, fsType: 0xef53, free: 500 << 20, rawWritable: 450 << 20}, nil
+		case lateDir, resolvedLate:
+			return fsStats{dev: lateDev, fsType: 0xef53, free: 500 << 20, rawWritable: 450 << 20}, nil
+		default:
+			return prevStat(path)
+		}
+	}
+
+	// 1. Legitimate same-FS / first-start empty writable 0700 directory (dev=10 == DRIVE_STATE=10, no prior external mount):
+	//    must stay non-blocking same_fs_as_state warning (NOT mount_lost) and allow normal backups.
+	t.Setenv("DRIVE_BACKUP", sameFSBackupDir)
+	observeBackupMountAtStartup()
+	dashSame := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil))
+	bsSame := M(dashSame["backupStatus"].(map[string]any))
+	if !bsSame.b("dirReady") || !bsSame.b("sameDisk") || bsSame.s("dirCode") != "same_fs_as_state" {
+		t.Fatalf("same-FS backup target must stay dirReady=true same_fs_as_state (not mount_lost), got %v", bsSame)
+	}
+	qSame := callDrive("POST", "/api/v1/admin/backup", superCookie, strings.NewReader(`{}`), jsonHdr)
+	if qSame.Code != 200 {
+		t.Fatalf("manual backup on legal same-FS target failed: %d %s", qSame.Code, qSame.Body.String())
+	}
+	snapSame := decodeJSON(t, qSame).s("id")
+	runBackupWorkerStep()
+	if st := d.one("select status from snapshots where id=$1", snapSame).s("status"); st != "ready" {
+		t.Fatalf("same-FS manual backup expected ready, got %s", st)
+	}
+	d.rows("delete from snapshots")
+
+	// 2. Runtime mount loss after startup observation (dev=40 -> empty writable 0700 parent dir dev=10):
+	t.Setenv("DRIVE_BACKUP", backupDir)
+	observeBackupMountAtStartup()
+	cfg0 := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/backup", superCookie, nil, nil))
+	if en := callDrive("PATCH", "/api/v1/admin/settings/backup", superCookie,
+		strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"enabled":true,"intervalHours":1,"retainDays":7}}`, cfg0.n("version"))), jsonHdr); en.Code != 200 {
+		t.Fatalf("enable scheduled backup on healthy mount: %d %s", en.Code, en.Body.String())
+	}
+	qOld := callDrive("POST", "/api/v1/admin/backup", superCookie, strings.NewReader(`{}`), jsonHdr)
+	if qOld.Code != 200 {
+		t.Fatalf("queue snapOld: %d %s", qOld.Code, qOld.Body.String())
+	}
+	snapOld := decodeJSON(t, qOld).s("id")
+	runBackupWorkerStep()
+	qPrev := callDrive("POST", "/api/v1/admin/backup", superCookie, strings.NewReader(`{}`), jsonHdr)
+	if qPrev.Code != 200 {
+		t.Fatalf("queue snapPrev: %d %s", qPrev.Code, qPrev.Body.String())
+	}
+	snapPrev := decodeJSON(t, qPrev).s("id")
+	runBackupWorkerStep()
+	if d.one("select status from snapshots where id=$1", snapOld).s("status") != "ready" ||
+		d.one("select status from snapshots where id=$1", snapPrev).s("status") != "ready" {
+		t.Fatal("expected both initial snapshots ready before mount loss")
+	}
+	d.rows("update snapshots set created=now()-interval '15 days', verified=now()-interval '10 days' where id=$1", snapOld)
+	d.rows("update snapshots set created=now()-interval '2 hours', verified=now()-interval '8 days' where id=$1", snapPrev)
+
+	// 2a. Queue manual snapshot while mount is healthy (dev=40), THEN unmount to an empty writable 0700 parent dir (dev=10) before worker starts.
+	qQueued := callDrive("POST", "/api/v1/admin/backup", superCookie, strings.NewReader(`{}`), jsonHdr)
+	if qQueued.Code != 200 {
+		t.Fatalf("queue snapQueued while healthy: %d %s", qQueued.Code, qQueued.Body.String())
+	}
+	snapQueued := decodeJSON(t, qQueued).s("id")
+	if err := os.Rename(backupDir, mountedVolDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(backupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(backupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	backupDev = 10
+
+	beforeNotif := d.one("select count(*) n from notifications where uid='bk-mc-sup'").n("n")
+	runBackupWorkerStep()
+	afterNotif := d.one("select count(*) n from notifications where uid='bk-mc-sup'").n("n")
+	if afterNotif <= beforeNotif {
+		t.Fatalf("expected superadmin failure notification on mount_lost queued backup, before=%d after=%d", beforeNotif, afterNotif)
+	}
+	qRow := d.one("select status,error from snapshots where id=$1", snapQueued)
+	if qRow.s("status") != "failed" || !strings.Contains(qRow.s("error"), "挂载设备已变更") {
+		t.Fatalf("pre-queued manual snapshot on mount_lost expected failed with mount error, got %v", qRow)
+	}
+	if ents, err := os.ReadDir(backupDir); err != nil || len(ents) != 0 {
+		t.Fatalf("mount_lost must write ZERO files to parent mountpoint dir, err=%v ents=%v", err, ents)
+	}
+	if d.one("select status from snapshots where id=$1", snapPrev).s("status") != "ready" ||
+		d.one("select status from snapshots where id=$1", snapOld).s("status") != "ready" {
+		t.Fatal("mount_lost failure must preserve existing ready snapshots")
+	}
+
+	// 2b. Live status checks, manual POST, PATCH enabled=true, and verify must ALL reject/surface mount_lost (never reuse stale separate_fs).
+	dashLost := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil))
+	bsDash := M(dashLost["backupStatus"].(map[string]any))
+	if bsDash.b("dirReady") || bsDash.b("sameDisk") || bsDash.s("dirCode") != "mount_lost" {
+		t.Fatalf("dashboard on mount_lost expected dirReady=false sameDisk=false dirCode=mount_lost, got %v", bsDash)
+	}
+	listLost := decodeJSON(t, callDrive("GET", "/api/v1/admin/backup", superCookie, nil, nil))
+	bsList := M(listLost["backupStatus"].(map[string]any))
+	if bsList.b("dirReady") || bsList.s("dirCode") != "mount_lost" {
+		t.Fatalf("GET /admin/backup on mount_lost expected dirReady=false dirCode=mount_lost, got %v", bsList)
+	}
+	dirReadyChk, sameChk, stChk, codeChk, _ := checkBackupDirEnvPools(d.localPoolFSList())
+	if dirReadyChk || sameChk || stChk != "warn" || codeChk != "mount_lost" {
+		t.Fatalf("checkBackupDirEnvPools on mount_lost expected ready=false same=false warn/mount_lost, got ready=%v same=%v st=%s code=%s", dirReadyChk, sameChk, stChk, codeChk)
+	}
+	manLost := callDrive("POST", "/api/v1/admin/backup", superCookie, strings.NewReader(`{}`), jsonHdr)
+	if manLost.Code != 503 || decodeJSON(t, manLost).s("code") != "backup" || strings.Contains(manLost.Body.String(), root) {
+		t.Fatalf("manual POST on mount_lost expected 503 backup without host path, got %d %s", manLost.Code, manLost.Body.String())
+	}
+	if cnt := d.one("select count(*) n from snapshots").n("n"); cnt != 3 {
+		t.Fatalf("rejected manual POST on mount_lost must not insert row, got count=%d", cnt)
+	}
+	cfgLost := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/backup", superCookie, nil, nil))
+	if bsCfg := M(cfgLost["backupStatus"].(map[string]any)); bsCfg.b("dirReady") || bsCfg.s("dirCode") != "mount_lost" {
+		t.Fatalf("GET /admin/settings/backup on mount_lost expected dirReady=false dirCode=mount_lost, got %v", bsCfg)
+	}
+	if patchLost := callDrive("PATCH", "/api/v1/admin/settings/backup", superCookie,
+		strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"enabled":true,"intervalHours":1,"retainDays":7}}`, cfgLost.n("version"))), jsonHdr); patchLost.Code != 503 || decodeJSON(t, patchLost).s("code") != "backup" {
+		t.Fatalf("PATCH enabled=true on mount_lost expected 503 backup, got %d %s", patchLost.Code, patchLost.Body.String())
+	}
+	if vLost := callDrive("POST", "/api/v1/admin/backup/"+snapPrev+"/verify", superCookie, nil, nil); vLost.Code != 503 || decodeJSON(t, vLost).s("code") != "backup" {
+		t.Fatalf("verify on mount_lost expected 503 backup, got %d %s", vLost.Code, vLost.Body.String())
+	}
+	if st := d.one("select status from snapshots where id=$1", snapPrev).s("status"); st != "ready" {
+		t.Fatalf("verify on mount_lost must keep snapPrev ready, got %s", st)
+	}
+
+	// 2c. Scheduled backup tick 1 (due) fails without writing to parent dir; tick 2 (weekly re-verify + retention) preserves snapPrev & snapOld.
+	d.rows("update snapshots set created=now()-interval '2 hours' where id=$1", snapQueued)
+	runBackupWorkerStep()
+	schedRow := d.one("select id,status,error from snapshots order by created desc limit 1")
+	if schedRow.s("id") == snapQueued || schedRow.s("status") != "failed" || !strings.Contains(schedRow.s("error"), "挂载设备已变更") {
+		t.Fatalf("scheduled tick 1 on mount_lost expected failed row with mount error, got %v", schedRow)
+	}
+	if ents, err := os.ReadDir(backupDir); err != nil || len(ents) != 0 {
+		t.Fatalf("scheduled tick 1 on mount_lost must write ZERO files to parent dir, err=%v ents=%v", err, ents)
+	}
+	runBackupWorkerStep() // tick 2 within intervalHours reaches weekly re-verify + retention path
+	if cnt := d.one("select count(*) n from snapshots").n("n"); cnt != 4 {
+		t.Fatalf("scheduled tick 2 within intervalHours on mount_lost must not add or delete rows, got count=%d", cnt)
+	}
+	if d.one("select status from snapshots where id=$1", snapPrev).s("status") != "ready" ||
+		d.one("select status from snapshots where id=$1", snapOld).s("status") != "ready" {
+		t.Fatal("scheduled tick 2 on mount_lost must NOT corrupt snapPrev or delete snapOld")
+	}
+
+	// 2d. Restore original mount (dev=40): verify succeeds; also confirm missing dir after manual queue fails cleanly before recovery snapshot.
+	if err := os.Remove(backupDir); err != nil {
+		t.Fatalf("parent mountpoint dir expected empty and removable: %v", err)
+	}
+	if err := os.Rename(mountedVolDir, backupDir); err != nil {
+		t.Fatal(err)
+	}
+	backupDev = 40
+	listHeal := decodeJSON(t, callDrive("GET", "/api/v1/admin/backup", superCookie, nil, nil))
+	if bsH := M(listHeal["backupStatus"].(map[string]any)); !bsH.b("dirReady") || bsH.s("dirCode") != "separate_fs" {
+		t.Fatalf("restored backup mount expected dirReady=true separate_fs, got %v", bsH)
+	}
+	if vHeal := callDrive("POST", "/api/v1/admin/backup/"+snapPrev+"/verify", superCookie, nil, nil); vHeal.Code != 200 || !decodeJSON(t, vHeal).b("verified") {
+		t.Fatalf("restored backup mount must verify preserved snapPrev, got %d %s", vHeal.Code, vHeal.Body.String())
+	}
+	qMiss := callDrive("POST", "/api/v1/admin/backup", superCookie, strings.NewReader(`{}`), jsonHdr)
+	if qMiss.Code != 200 {
+		t.Fatalf("queue snapMissing: %d %s", qMiss.Code, qMiss.Body.String())
+	}
+	snapMissing := decodeJSON(t, qMiss).s("id")
+	if err := os.Rename(backupDir, mountedVolDir); err != nil {
+		t.Fatal(err)
+	}
+	runBackupWorkerStep()
+	if mRow := d.one("select status,error from snapshots where id=$1", snapMissing); mRow.s("status") != "failed" || mRow.s("error") == "" {
+		t.Fatalf("pre-queued manual backup when dir disappears before start expected failed, got %v", mRow)
+	}
+	if st := d.one("select status from snapshots where id=$1", snapPrev).s("status"); st != "ready" {
+		t.Fatalf("missing dir on queued backup must preserve snapPrev ready, got %s", st)
+	}
+	if err := os.Rename(mountedVolDir, backupDir); err != nil {
+		t.Fatal(err)
+	}
+	qRec := callDrive("POST", "/api/v1/admin/backup", superCookie, strings.NewReader(`{}`), jsonHdr)
+	if qRec.Code != 200 {
+		t.Fatalf("recovered manual backup queue failed: %d %s", qRec.Code, qRec.Body.String())
+	}
+	snapRec := decodeJSON(t, qRec).s("id")
+	runBackupWorkerStep()
+	if st := d.one("select status from snapshots where id=$1", snapRec).s("status"); st != "ready" {
+		t.Fatalf("recovered manual backup expected ready, got %s", st)
+	}
+
+	// 3. Post-startup observation via backupRootWritable(): when DRIVE_BACKUP had bad mode (0755) at startup,
+	//    fixing 0700 + queuing on dev=50 observes dev=50 and blocks pre-task fallback to parent dev=10.
+	if err := os.Chmod(lateDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRIVE_BACKUP", lateDir)
+	observeBackupMountAtStartup() // 0755 skipped at startup
+	if err := os.Chmod(lateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	qLate := callDrive("POST", "/api/v1/admin/backup", superCookie, strings.NewReader(`{}`), jsonHdr)
+	if qLate.Code != 200 {
+		t.Fatalf("queue snapLate after chmod 0700 failed: %d %s", qLate.Code, qLate.Body.String())
+	}
+	snapLate := decodeJSON(t, qLate).s("id")
+	lateDev = 10 // unmount to parent dev=10 before worker starts
+	runBackupWorkerStep()
+	if lRow := d.one("select status,error from snapshots where id=$1", snapLate); lRow.s("status") != "failed" || !strings.Contains(lRow.s("error"), "挂载设备已变更") {
+		t.Fatalf("post-startup observed backup mount_lost expected failed with mount error, got %v", lRow)
+	}
+	if ents, err := os.ReadDir(lateDir); err != nil || len(ents) != 0 {
+		t.Fatalf("post-startup mount_lost must write ZERO files to parent dir, err=%v ents=%v", err, ents)
+	}
+}
+
 func TestPoolUserGroupsAndRoutingPrecedenceOverflow(t *testing.T) {
 	_, d := setupDriveFixture(t)
 	superCookie := seedUserSession(d, "pg-sup", "superadmin", 64<<20)

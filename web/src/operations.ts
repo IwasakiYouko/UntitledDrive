@@ -114,6 +114,8 @@ export function backupDirHint(code:string):string{
    return t('备份目录权限过宽，必须为服务运行用户独享的 0700 权限，请修正后重试。|Backup directory permissions are too permissive; it must be 0700 owned by the service user.|バックアップ先の権限が広すぎます。サービス実行ユーザー所有の0700に修正してください。')
   case 'overlap':
    return t('备份目录与状态目录或默认数据目录重叠，请改为互不嵌套的独立目录并重启服务。|Backup directory overlaps with DRIVE_STATE or BULK_DIR; configure a non-overlapping directory and restart.|バックアップ先が状態領域またはデータ領域と重複しています。独立した別ディレクトリへ変更して再起動してください。')
+  case 'mount_lost':
+   return t('备份目录挂载设备在运行期发生变化，服务端已阻止访问与写入以防误写父盘。请核查宿主机与容器挂载并恢复原挂载（若确已更换挂载设备，请确认挂载后重启服务）。|The backup directory mount device changed at runtime; access and writes are blocked to prevent writing onto the parent disk. Restore the original host/container mount (or confirm the intended mount and restart the service).|バックアップ先のマウントデバイスが実行中に変化したため、親ディスクへの誤書き込みを防ぐためアクセスと書き込みを遮断しました。元のマウントを復旧するか、構成を確認してサービスを再起動してください。')
   case 'invalid_path':
   case 'not_dir':
   case 'unreadable':

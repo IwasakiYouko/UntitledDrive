@@ -594,7 +594,13 @@ func checkBackupDirEnvPools(pools []backupPoolFS) (bool, bool, string, string, M
 	}
 	bfs, berr := statPoolFS(bdir)
 	if berr != nil {
+		if backupMountLost(bp, false, 0) {
+			return false, false, "warn", "mount_lost", M{}
+		}
 		return true, false, "unknown", "stat_failed", M{}
+	}
+	if backupMountLost(bp, true, bfs.dev) {
+		return false, false, "warn", "mount_lost", M{"backupFs": fsTypeName(bfs.fsType), "free": bfs.free}
 	}
 	samePools := []M{}
 	unknownPools := []M{}

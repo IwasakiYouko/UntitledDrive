@@ -28,8 +28,16 @@ func archive(args []string) {
 	if !regexp.MustCompile(`^pg_wal/[A-Za-z0-9._-]+$`).MatchString(local) || filepath.Clean(local) != local {
 		bad()
 	}
-	root := filepath.Join(backupRoot(), "wal")
-	must(os.MkdirAll(root, 0700))
+	if mode != "get" && (mode != "push" || local != "pg_wal/"+key) {
+		bad()
+	}
+	var root string
+	if mode == "push" {
+		root = filepath.Join(backupRootWritable(), "wal")
+		must(os.MkdirAll(root, 0700))
+	} else {
+		root = filepath.Join(backupRoot(), "wal")
+	}
 	target := filepath.Join(root, key+".gz")
 	if mode == "get" {
 		src, e := os.Open(target)
@@ -97,7 +105,7 @@ func baseBackup() {
 	if !safePath.MatchString(host) || !regexp.MustCompile("^[0-9]{1,5}$").MatchString(port) {
 		bad()
 	}
-	root := backupRoot()
+	root := backupRootWritable()
 	dir, e := os.MkdirTemp(root, ".base-")
 	must(e)
 	defer os.RemoveAll(dir)
