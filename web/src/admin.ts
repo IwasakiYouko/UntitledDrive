@@ -227,11 +227,91 @@ function backupDirHint(code:string):string{
    return t('独立备份目录状态暂不可用，请检查服务器挂载与权限。|Backup directory is currently unavailable; verify server mount and permissions.|独立バックアップ先が現在利用できません。マウントと権限を確認してください。')
  }
 }
+const poolUsedLabel='文件与副本已用|Files & copies used|ファイル・コピー使用量'
+function poolEffectiveStatus(p:Data):string{
+ const rawSt=String(p.effectiveStatus||p.status||'active')
+ return p.canWrite===false&&rawSt==='active'?'unavailable':rawSt
+}
 function poolBadge(p:Data){
- const st=String(p.effectiveStatus||p.status||'active')
+ const st=poolEffectiveStatus(p)
  const prefix=st==='active'?'● ':st==='readonly'?'⊘ ':st==='full'?'▲ ':st==='pending_auth'?'! ':'✕ '
  const cls=st==='active'?'stateTag poolTag':st==='readonly'||st==='full'?'stateTag warn poolTag':'stateTag bad poolTag'
  return h('span',cls,prefix+statusName(st))
+}
+function formatPoolWritable(p:Data):string{
+ if(p.canWrite===false){
+  return typeof p.writable==='number'&&Number.isFinite(p.writable)
+   ?size(p.writable)+t('（不可写）| (Not writable)|（書き込み不可）')
+   :t('不可写|Not writable|書き込み不可')
+ }
+ if(typeof p.writable==='number'&&Number.isFinite(p.writable))return size(p.writable)
+ if(p.canWrite===true&&p.capacitySource==='budget'&&typeof p.budgetRemaining==='number'&&Number.isFinite(p.budgetRemaining)){
+  return `${t('按预算余量|By budget remaining|予算残量ベース')} ${size(p.budgetRemaining)}${t('（物理剩余未知）| (physical free unknown)|（物理空き不明）')}`
+ }
+ return capSize(p.writable)
+}
+function poolCapacityNotice(p:Data):HTMLElement|null{
+ const used=typeof p.used==='number'&&Number.isFinite(p.used)?p.used:0
+ const dead=typeof p.deadBytes==='number'&&Number.isFinite(p.deadBytes)?p.deadBytes:0
+ const reserved=typeof p.reserved==='number'&&Number.isFinite(p.reserved)?p.reserved:0
+ const budget=typeof p.budget==='number'&&Number.isFinite(p.budget)?p.budget:0
+ const budgetRem=typeof p.budgetRemaining==='number'&&Number.isFinite(p.budgetRemaining)?p.budgetRemaining:null
+ const writable=typeof p.writable==='number'&&Number.isFinite(p.writable)?p.writable:null
+ const physFree=typeof p.physicalFree==='number'&&Number.isFinite(p.physicalFree)?p.physicalFree:null
+ const reason=String(p.unavailableReason||'')
+ const st=poolEffectiveStatus(p)
+ const l=lang()
+ if(reason==='over_budget'){
+  let msg=''
+  if(budget>0&&used<budget){
+   msg=l==='en'
+    ?`Why this pool is not writable even though files & copies used (${size(used)}) is below budget (${size(budget)}): pool budget deducts files & copies used + unreleased pack space (${size(dead)}) + upload reservations (${size(reserved)}), leaving 0 B remaining. Unreleased pack space is only reclaimed in the background after an entire small-file pack becomes empty—deleting or migrating small files does not free space immediately. Upload reservations clear once uploads finish, cancel, or expire. To restore writes sooner, raise the pool budget (within available disk) or add another writable pool.`
+    :l==='ja'
+     ?`ファイル・コピー使用量（${size(used)}）が予算上限（${size(budget)}）未満でも書き込めない理由：プール予算は「ファイル・コピー使用量＋パック内未解放容量（${size(dead)}）＋アップロード予約（${size(reserved)}）」を合算して差し引くため、予算残量が 0 B になっています。パック内未解放容量はパック全体が空になってからバックグラウンドで回収されるため、小ファイルの削除や移行では直ちに空きません。アップロード予約は完了・中止・期限切れ後に解放されます。早めに書き込みを再開するには、ディスク空き範囲内で予算を引き上げるか、別の書き込み可能プールを追加してください。`
+     :`为什么文件与副本已用（${size(used)}）未到预算上限（${size(budget)}）仍不可写：存储池预算按「文件与副本已用 + 打包暂未释放空间（${size(dead)}）+ 上传预留（${size(reserved)}）」合并扣减，当前预算剩余为 0 B。打包暂未释放空间须等整个小文件包内全部对象清除后才由后台回收，删除或迁出小文件不会立即腾出空间；上传预留会在对应上传完成、取消或过期后释放。如需尽快恢复写入，请在磁盘剩余允许的范围内调高池预算，或新增其他可写存储池。`
+  }else{
+   msg=t('该池已达预算上限，当前不可写入新数据。池预算同时计入文件与保留副本、打包暂未释放空间与上传预留；受保留期与小文件打包机制限制，删除或迁出文件不会立即腾出空间。如需尽快恢复写入，请在磁盘剩余允许的范围内调高预算，或新增其他可写存储池。|This pool has reached its budget limit and cannot accept new writes. Pool budget counts files, retained copies, unreleased pack space, and upload reservations. Deleting or migrating files does not free space immediately due to retention windows and small-file packing. Raise the pool budget (within available disk) or add another writable pool to restore writes sooner.|このプールは予算上限に達しており新規書き込みできません。プール予算にはファイル・保持コピー・パック内未解放容量・アップロード予約が含まれます。保持期間や小ファイルパックの仕組みにより、削除や移行では直ちに空きません。ディスク余力の範囲内で予算を引き上げるか、別の書き込み可能プールを追加してください。')
+  }
+  return h('p','envNotice wrap',msg)
+ }
+ if(reason==='disk_full'||st==='full'){
+  const msg=p.capacitySource==='budget'
+   ?t('该远端池本地暂存目录所在磁盘实际可写空间不足（已扣除 10% 磁盘安全预留及在途未写预占），当前不可写入新数据；删除文件不会立即腾出空间，请扩容本地暂存所在磁盘或等待在途上传与传输结束。|Actual writable space on the local staging disk for this remote pool is exhausted (after the 10% disk safety reserve and in-flight unwritten reservations), so new writes are blocked. Deleting files does not free space immediately; expand the staging disk or wait for active uploads/transfers to finish.|このリモートプールのローカル一時領域ディスクで実際の書き込み可能容量が不足しています（10% 安全予備と未書き込み予約を控除済み）。ファイル削除では直ちに空きません。一時領域ディスクを拡張するか進行中のアップロード・転送完了を待ってください。')
+   :(l==='en'
+    ?`Even if file usage is below budget${physFree&&physFree>0?' and physical free shows '+size(physFree):''}, actual writable capacity deducts the filesystem’s 10% safety reserve and in-flight unwritten reservations across this capacity group, leaving 0 B writable. Due to trash, retention/backup windows, and small-file packing, deleting or migrating files does not free space immediately; expand the disk or add a writable pool on another disk.`
+    :l==='ja'
+     ?`ファイル使用量が予算未満${physFree&&physFree>0?'・物理空きが '+size(physFree)+' ':''}でも、実際の書き込み可能容量はファイルシステムの 10% 安全予備と同一容量グループの未書き込み予約を差し引くため 0 B となっています。ゴミ箱・保持期間・バックアップ・小ファイルパックにより削除や移行では直ちに空きません。ディスクを拡張するか別ディスクに書き込み可能プールを追加してください。`
+     :`尽管文件与副本已用可能未达预算上限${physFree&&physFree>0?'且物理剩余显示 '+size(physFree):''}，实际可写容量仍须扣除所在文件系统 10% 磁盘安全预留及同容量组在途未写预占，当前实际可写为 0 B。受回收站、保留期、备份窗口及小文件打包影响，删除或迁出文件不会立即腾出空间；请扩容磁盘或新增位于其他磁盘的可写存储池。`)
+  return h('p','envNotice wrap',msg)
+ }
+ if(p.canWrite===true){
+  const notes:string[]=[]
+  if(dead>0||reserved>0){
+   notes.push(t('容量口径：池预算同时扣除文件与副本已用、打包暂未释放空间与上传预留；打包暂未释放空间须待整个小文件包清空后才由后台回收，删除或迁出小文件不会立即释放。|Capacity note: pool budget deducts files & copies used, unreleased pack space, and upload reservations. Unreleased pack space is only reclaimed in the background when an entire small-file pack becomes empty—deleting or migrating small files does not free it immediately.|容量の計算：プール予算からはファイル・コピー使用量・パック内未解放容量・アップロード予約が差し引かれます。パック内未解放容量はパック全体が空になってからバックグラウンドで回収され、小ファイルの削除や移行では直ちに解放されません。'))
+  }
+  if(writable!==null&&budgetRem!==null&&writable<budgetRem){
+   notes.push(t('实际可写容量低于预算剩余：同时受所在文件系统剩余空间（已扣除 10% 磁盘安全预留及同容量组在途未写预占）限制。|Actual writable capacity is lower than budget remaining because it is also capped by filesystem free space (after the 10% safety reserve and in-flight unwritten reservations in this capacity group).|実際の書き込み可能容量が予算残量より少ないのは、ファイルシステムの空き容量（10% 安全予備および同一容量グループの未書き込み予約を控除後）の上限も適用されるためです。'))
+  }
+  if(notes.length)return hint(notes.join(' '))
+ }
+ return null
+}
+function isPoolCapacityJobError(err:unknown):boolean{
+ const s=String(err||'')
+ return s.includes('可用空间或预算不足')||s.includes('可用空间不足')||s.includes('空间或预算不足')
+}
+function formatPoolJobError(err:unknown):string{
+ const s=String(err||'').trim()
+ if(!s)return t('任务失败已停止|Job failed and stopped|タスクが失敗して停止しました')
+ if(isPoolCapacityJobError(s))return t('目标存储池实际可写空间或预算不足，任务已停止。|The target storage pool lacks actual writable space or remaining budget, so the job stopped.|移行先ストレージプールの実際の書き込み可能容量または予算残量が不足しているため、タスクを停止しました。')
+ if(s.includes('目标存储池只读'))return t('目标存储池当前为只读，请确认安全并恢复读写后再重试任务。|The target storage pool is read-only. Restore write access once ready, then retry the job.|移行先ストレージプールは読み取り専用です。書き込みを復旧してから再試行してください。')
+ if(s.includes('哨兵标识不符'))return t('存储池离线或哨兵标识不符，请检查宿主机存储挂载后重试。|Storage pool is offline or its sentinel marker does not match. Check host mounts before retrying.|ストレージプールがオフラインまたはマーカー不一致です。ホストのマウントを確認してから再試行してください。')
+ if(s.includes('存储挂载异常'))return t('存储挂载异常或独立挂载已丢失，请检查宿主机挂载后重试。|Storage mount is invalid or the separate mount was lost. Check host mounts before retrying.|ストレージマウント異常または独立マウント喪失です。ホストのマウントを確認してから再試行してください。')
+ if(s.includes('目标存储池当前不可用'))return t('目标存储池当前不可用，请检查池状态后重试。|The target storage pool is currently unavailable. Inspect its status before retrying.|移行先ストレージプールが現在利用できません。状態を確認してから再試行してください。')
+ if(s.includes('远端授权或证书校验失败'))return t('远端授权或证书校验失败已暂停，请核对凭据并重试远端传输。|Paused due to remote authorization or certificate failure. Check credentials and retry remote transfers.|リモート認証または証明書検証に失敗し停止しました。認証情報を確認して転送を再試行してください。')
+ if(s.includes('远端配置已变更'))return t('远端配置已变更或节点未获批/已撤销，请核对配置或节点审批。|Remote profile changed or node is unapproved/revoked. Verify configuration or node enrollment.|リモート設定変更またはノード未承認・取消済みです。設定またはノード承認を確認してください。')
+ if(s.includes('校验失败，已保留原数据'))return t('源对象或目标副本校验失败，已保留原数据。|Integrity verification failed for source or target copy; original data is preserved.|移行元または移行先コピーの整合性検証に失敗しました（元データは保持されています）。')
+ return s
 }
 function poolMountBadge(p:Data){
  const ms=String(p.mountStatus||'')
@@ -300,7 +380,11 @@ function jobActionButtons(j:Data,onUpdated:()=>void):HTMLElement[]{
    }
    return baseLabel
   }
-  return statusName(String(j.kind||''))+' · '+String(j.sourceName||j.source)+' → '+String(j.targetName||j.target)
+  const baseLabel=statusName(String(j.kind||''))+' · '+String(j.sourceName||j.source)+' → '+String(j.targetName||j.target)
+  if(op==='retry'&&isPoolCapacityJobError(j.error)){
+   return baseLabel+' — '+t('请确认目标池已有足够实际可写空间或预算剩余（预算同时计入文件与副本已用、打包暂未释放空间与上传预留；删除小文件不会立即释放空间）。重试仅继续处理剩余对象，不会重复记账，服务端会在执行前重新核验目标池可写状态与容量。|Confirm the target pool now has enough actual writable space or remaining budget (budget deducts files/copies, unreleased pack space, and upload reservations; deleting small files does not free space immediately). Retrying resumes remaining objects only without double-counting, and the server re-verifies target writability and capacity before running.|移行先プールに十分な実際の書き込み可能容量・予算残量があることを確認してください（予算にはファイル・コピー、パック内未解放容量、アップロード予約が含まれ、小ファイル削除では直ちに空きません）。再試行は残件のみ処理し重複計上せず、実行前にサーバーが書き込み可否と容量を再確認します。')
+  }
+  return baseLabel
  }
  const act=(name:string,op:string,cls='')=>btn(name,()=>ask(name,labelFor(op),async()=>{
   await post(item+'/'+op)
@@ -429,15 +513,20 @@ function poolJobProgress(j:Data,compact=false){
   box.append(hint('本地阶段已无剩余对象，正在等待目标远端写入与回读校验完成；未验证副本不计为完成，期间即便超过源副本原保留期限仍保留可读源数据。|No local objects remain; waiting for remote write and readback verification. Unverified copies never count as completed, and readable source copies remain protected even past retention expiry.|ローカル残件はありません。リモート書き込みと検証の完了待ちです（未検証コピーは完了扱いにならず、元データも保持期限経過後まで保護されます）。'))
  }
  if(st==='failed'){
-  const errBox=h('p','error snapAlert',String(j.error||t('任务失败已停止|Job failed and stopped|タスクが失敗して停止しました')))
+  const capFailed=isPoolCapacityJobError(j.error)
+  const errBox=h('p','error snapAlert',formatPoolJobError(j.error))
   errBox.setAttribute('role','alert')
+  box.append(errBox)
+  if(capFailed){
+   box.append(hint('目标池提示：池预算同时扣除文件与副本已用、打包暂未释放空间和上传预留，实际可写容量同时受磁盘 10% 安全预留与在途未写预占限制；受保留期与小文件打包机制影响，删除或迁出文件不会立即腾出空间。请先前往「存储池」核对目标池实际可写容量与预算明细，在调高预算、扩容磁盘或待预留/保留期释放后再点击「重新排队重试」（已有完整本地保留副本的对象将由服务端复核是否可原位复用）。|Target pool note: pool budget deducts files & copies used, unreleased pack space, and upload reservations, and actual writable space is also capped by the 10% disk safety reserve and in-flight unwritten reservations. Deleting or migrating files does not free space immediately due to retention and small-file packing rules. Check the target pool’s actual writable space and budget breakdown in Storage pools before clicking Retry job (after raising budget, expanding disk, or waiting for reservations/retention to clear; intact local retained copies are re-checked on the server for in-place reuse).|移行先プールの注意：プール予算からはファイル・コピー使用量・パック内未解放容量・アップロード予約が差し引かれ、実際の書き込み可能容量にはディスクの 10% 安全予備と未書き込み予約の上限も適用されます。保持期間や小ファイルパックにより削除や移行では直ちに空きません。「ストレージプール」で実際の書き込み可能容量と内訳を確認し、予算引き上げ・ディスク拡張・予約や保持期限の解消後に「再試行」してください（正常なローカル保持コピーの再利用可否はサーバー側で再確認されます）。'))
+  }
   box.append(
-   errBox,
    hint('源池有效数据已保留（远端未确认完成前即便超期也不会清理最后一份已验证源副本），未校验副本不会算作成功；排除故障后点击“重新排队重试”仅继续处理剩余对象，不会重复记账。|Valid source data is preserved (retained even past expiry while remote transfer is unconfirmed) and unverified copies never count as succeeded. After resolving the issue, retrying resumes only remaining objects without double-counting.|移行元の有効データは保持され（リモート未確認の間は期限経過後も保護）、未検証コピーは完了扱いになりません。障害解消後に再試行すると残件のみ処理し、重複計上されません。')
   )
-  if(root()&&(remFailed>0||remUnverified>0||otherFailed>0||isRemoteTarget)){
+  const showTransfers=remFailed>0||remUnverified>0||otherFailed>0||isRemoteTarget
+  if(root()&&(showTransfers||!compact)){
    box.append(row(
-    btn(transfersLabel,()=>transfers(String(j.target||'')),'outline'),
+    showTransfers&&btn(transfersLabel,()=>transfers(String(j.target||'')),'outline'),
     !compact&&link('前往存储池处理目标|Open storage pools|ストレージプールへ','admin/pools','outline')
    ))
   }
@@ -624,11 +713,18 @@ function showRetireBlockedModal(pool:Data,retire:Data){
 function poolSummaryCard(summary:Data){
  const groups:Data[]=Array.isArray(summary.capacityGroups)?summary.capacityGroups:[]
  const unk=Number(summary.unknownCapacityPools||0)
+ const totalPools=Number(summary.totalPools??0)
+ const writablePools=Number(summary.writablePools??0)
+ const noWritable=totalPools>0&&writablePools===0
+ const knownWritableText=noWritable
+  ?(typeof summary.knownWritable==='number'&&Number.isFinite(summary.knownWritable)?size(summary.knownWritable)+t('（不可写）| (Not writable)|（書き込み不可）'):t('不可写|Not writable|書き込み不可'))
+  :capSize(summary.knownWritable)
  const kids:Child[]=[
   row(
    h('strong','',t(labels.poolSummary)),
-   h('span','poolMetric',t(labels.knownWritable)+'：'+capSize(summary.knownWritable)),
-   h('span','muted',t(labels.writablePools)+' '+String(summary.writablePools??0)+' / '+String(summary.totalPools??0))
+   h('span',noWritable?'stateTag bad poolTag':'poolMetric',t(labels.knownWritable)+'：'+knownWritableText),
+   h('span','muted',t(labels.writablePools)+' '+String(writablePools)+' / '+String(totalPools)),
+   noWritable&&h('span','stateTag bad poolTag','▲ '+t('当前无可写池|No writable pools|書き込み可能プールなし'))
   )
  ]
  if(groups.length){
@@ -642,7 +738,7 @@ function poolSummaryCard(summary:Data){
     h('span','wrap',names.join(' / ')),
     isBulk&&h('span','stateTag warn poolTag','◫ '+t('默认存储根容量组|BULK_DIR group|BULK_DIRグループ')),
     shared&&h('span','stateTag warn poolTag','≡ '+t('共用容量组（不重复累计）|Shared capacity group (counted once)|共有容量グループ（重複計上なし）')),
-    hint(t(labels.writable)+' '+capSize(g.writable)+' · '+t(labels.physicalFree)+' '+capSize(g.physicalFree)+(g.unwrittenReserved?' · '+t(labels.unwrittenReserved)+' '+size(g.unwrittenReserved):''))
+    hint(t(labels.writable)+' '+capSize(g.writable)+' · '+t(labels.physicalFree)+' '+capSize(g.physicalFree)+(g.unwrittenReserved>0?' · '+t(labels.unwrittenReserved)+' '+size(g.unwrittenReserved):'')+(g.deadBytes>0?' · '+t(labels.deadBytes)+' '+size(g.deadBytes):''))
    ))
   }
   kids.push(hint('容量组按内核文件系统设备号（st.Dev）去重，仅反映挂载的文件系统边界，不代表已实测物理单盘隔离。|Capacity groups deduplicate by kernel st.Dev; they reflect mounted filesystem boundaries and do not by themselves prove separate physical hard drives.|容量グループはカーネルの st.Dev で重複排除されます。マウントされたファイルシステム境界を示すものであり、物理HDDの独立性そのものを証明するものではありません。'))
@@ -1271,7 +1367,7 @@ function editUser(u?:Data,onDone?:()=>unknown){
  if(u&&root()){
   d.append(form(save,async v=>{await patch(path,v);d.close();await doneAction()},field(labels.role,select('role',roles,u.role))))
   const pool=div();d.append(pool)
-  void load(pool,async()=>[form(save,async v=>{await patch(path,v);d.close();await doneAction()},field(adminPages.pools,select('poolId',{'':t('默认|Default|既定'),...Object.fromEntries((await list('/admin/pools')).map(p=>[p.id,p.name+(p.effectiveStatus&&p.effectiveStatus!=='active'?' ('+statusName(String(p.effectiveStatus))+')':'')]))},u.poolId)))])
+  void load(pool,async()=>[form(save,async v=>{await patch(path,v);d.close();await doneAction()},field(adminPages.pools,select('poolId',{'':t('默认|Default|既定'),...Object.fromEntries((await list('/admin/pools')).map(p=>{const st=poolEffectiveStatus(p);return [p.id,p.name+(st!=='active'?' ('+statusName(st)+')':'')]}))},u.poolId)))])
 
   const ov=(u.linkPolicyOverride&&typeof u.linkPolicyOverride==='object'?u.linkPolicyOverride:{}) as Data
   const eff=(u.effectiveLinkPolicy&&typeof u.effectiveLinkPolicy==='object'?u.effectiveLinkPolicy:null) as Data|null
@@ -1837,6 +1933,14 @@ async function editPool(p?:Data){
    editHints.push(hint('当前检测到独立文件系统挂载点（st.Dev 不同于 BULK_DIR，非物理单盘证明）且哨兵有效；切换为读写时服务端将执行真实写入与回读校验，校验通过后才会启用。|Distinct filesystem mount (st.Dev differs from BULK_DIR; not physical-disk proof) with valid sentinel detected. Switching to Active runs a server-side write/readback verification before enabling.|独立ファイルシステムマウント（BULK_DIRと異なるst.Dev・物理単盤証明ではない）と有効なマーカーを検出済みです。有効化時にはサーバー側で実書き込み・読戻検証を実行してから有効になります。'))
   }
  }
+ const capSummaryParts=[
+  t(labels.writable)+'：'+formatPoolWritable(p),
+  t(poolUsedLabel)+'：'+size(p.used),
+  p.budget>0?t(labels.budgetRemaining)+'：'+capSize(p.budgetRemaining):'',
+  p.deadBytes>0?t(labels.deadBytes)+'：'+size(p.deadBytes):'',
+  p.reserved>0?t(labels.reserved)+'：'+size(p.reserved):''
+ ].filter(Boolean)
+ editHints.push(hint(capSummaryParts.join(' · ')))
  let d:HTMLDialogElement|null=null
  const savePool=async(v:Data)=>{
   await patch('/admin/pools/'+id(p.id),v)
@@ -1850,7 +1954,7 @@ async function editPool(p?:Data){
    return
   }
   await savePool(v)
- },itemField('name','text',p.name,true),itemField('budget','number',p.budget),itemField('weight','number',p.weight),field(labels.status,select('status',{active:'读写|Active|有効',readonly:'只读|Read only|読み取り'},p.status))))
+ },itemField('name','text',p.name,true),itemField('budget','number',p.budget),hint('预算单位为字节（本地池 0 表示不限）。预算同时扣除文件与副本已用、打包暂未释放空间和上传预留；删除或迁出小文件不会立即释放打包空间。|Budget in bytes (0 = no limit for local pools). Budget deducts files & copies used, unreleased pack space, and upload reservations; deleting or migrating small files does not free pack space immediately.|予算はバイト単位です（ローカルプールは 0 で上限なし）。予算からはファイル・コピー使用量・パック内未解放容量・アップロード予約が差し引かれ、小ファイルの削除や移行では直ちに空きません。'),itemField('weight','number',p.weight),field(labels.status,select('status',{active:'读写|Active|有効',readonly:'只读|Read only|読み取り'},p.status))))
  return
  }
  const box=div(),d=modal(adminPages.pools,box),draft:Data={budget:0,weight:1,status:'active'}
@@ -2029,6 +2133,11 @@ function records(key:string){
   if(res.writeProbe==='skipped_readonly'){
    notes.push(hint('写入探测已按只读池规则跳过（未创建任何测试文件）。核对哨兵、挂载身份与容量无误后，请将池切为「读写」再执行一次「检测」验证实际写入权限。|Write probe skipped because the pool is read-only (no test file written). After confirming sentinel, mount identity, and capacity, switch to Active and run Probe again to verify real write permissions.|読み取り専用のため書き込みテストは省略されました（ファイル未作成）。マーカー・マウント種別・容量を確認後、「有効」へ切り替えて再度「確認」を実行し実書き込み権限を検証してください。'))
   }
+  if(res.effectiveStatus==='full'){
+   notes.push(hint(res.unavailableReason==='over_budget'
+    ?'当前池已达预算上限，实际可写为 0 B（仍不能接受新写入）。文件系统写入探测仅验证目录权限，不代表池有剩余预算；池预算同时扣除文件与副本已用、打包暂未释放空间与上传预留，删除小文件不会立即释放空间。|This pool has reached its budget limit (0 B actual writable; new writes remain blocked). The filesystem write probe only checks directory permissions, not remaining pool budget. Pool budget deducts files/copies, unreleased pack space, and upload reservations, and deleting small files does not free space immediately.|このプールは予算上限に達しており実際の書き込み可能容量は 0 B（新規書き込み不可）です。書き込み確認はディレクトリ権限のみを検証し、予算残量を保証しません。予算からはファイル・コピー・パック内未解放容量・アップロード予約が差し引かれ、小ファイル削除では直ちに空きません。'
+    :'当前池所在文件系统实际可写容量为 0 B（已扣除 10% 磁盘安全预留及在途未写预占），仍不能接受新写入；受保留期与小文件打包影响，删除文件不会立即腾出空间。|Actual writable capacity on this pool’s filesystem is 0 B (after the 10% disk safety reserve and in-flight unwritten reservations), so new writes remain blocked. Deleting files does not free space immediately due to retention windows and small-file packing.|このプールのファイルシステムで実際の書き込み可能容量が 0 B（10% 安全予備・未書き込み予約を控除済み）のため新規書き込みはできません。保持期間や小ファイルパックによりファイル削除では直ちに空きません。'))
+  }
   const pd=modal('存储池检测结果|Pool probe result|ストレージプール確認結果',
    h('strong','wrap',String(r.name||r.id)+' · BULK_DIR/'+String(r.id)),
    facts(res),
@@ -2135,12 +2244,14 @@ function records(key:string){
  ):null
  const poolMountNote=key==='pools'?poolMountNotice(r):null
  const poolMeta=key==='pools'?h('div','row poolFacts',
-  hint(t(labels.writable)+'：'+capSize(r.writable)),
+  hint(t(labels.writable)+'：'+formatPoolWritable(r)),
   hint(t(labels.physicalFree)+'：'+capSize(r.physicalFree)),
-  hint(t(labels.used)+'：'+size(r.used)+(r.budget>0?' / '+t(labels.budget)+' '+size(r.budget)+' ('+t(labels.budgetRemaining)+' '+capSize(r.budgetRemaining)+')':' ('+t('不限预算|No budget limit|予算上限なし')+')')),
-  hint(t(labels.capacityGroup)+'：'+(r.capacityGroup?String(r.capacityGroup)+(r.sharedCapacityGroup?'（'+t('共用|shared|共有')+'）':''):t('未分组（物理容量未知）|Ungrouped (physical free unknown)|未グループ（物理空き不明）'))),
-  r.deadBytes>0&&hint(t(labels.deadBytes)+'：'+size(r.deadBytes))
+  hint(t(poolUsedLabel)+'：'+size(r.used)+(r.budget>0?' · '+t(labels.budget)+'：'+size(r.budget)+' · '+t(labels.budgetRemaining)+'：'+capSize(r.budgetRemaining):t('（不限预算）| (No budget limit)|（予算上限なし）'))),
+  r.deadBytes>0&&hint(t(labels.deadBytes)+'：'+size(r.deadBytes)),
+  r.reserved>0&&hint(t(labels.reserved)+'：'+size(r.reserved)),
+  hint(t(labels.capacityGroup)+'：'+(r.capacityGroup?String(r.capacityGroup)+(r.sharedCapacityGroup?'（'+t('共用|shared|共有')+'）':''):t('未分组（物理容量未知）|Ungrouped (physical free unknown)|未グループ（物理空き不明）')))
  ):null
+ const poolCapNote=key==='pools'?poolCapacityNotice(r):null
  const relatedJobs=key==='pools'?activePoolJobs.filter(j=>j.source===r.id||j.target===r.id).map(j=>poolJobProgress(j,true)):[]
  const poolRetireEl=key==='pools'&&r.retire&&typeof r.retire==='object'?retireReadinessBox(r,r.retire as Data):null
  const jobBlock=key==='jobs'?(r.kind==='transcode'?transcodeJobProgress(r):poolJobProgress(r,false)):null
@@ -2150,6 +2261,7 @@ function records(key:string){
   poolIdRow,
   poolMountNote,
   poolMeta,
+  poolCapNote,
   ...relatedJobs,
   poolRetireEl,
   bar,
@@ -3287,12 +3399,12 @@ export function admin(key:string,signal?:AbortSignal){
     })()
    }
    const poolList:Data[]=Array.isArray(data.pools)?data.pools:[]
-   const troubled=poolList.filter(p=>p.suspendedReason||p.failed>0||(p.effectiveStatus&&p.effectiveStatus!=='active'&&p.effectiveStatus!=='readonly'))
+   const troubled=poolList.filter(p=>p.suspendedReason||p.failed>0||(p.canWrite===false&&p.effectiveStatus!=='readonly')||(p.effectiveStatus&&p.effectiveStatus!=='active'&&p.effectiveStatus!=='readonly'))
    if(troubled.length){
     banners.push(card(
      h('strong','error',t('存储池存在异常或不可写|Storage pool attention required|ストレージプールに異常または書き込み不可があります')),
      ...troubled.map(p=>{
-      const why=p.unavailableReason||p.suspendedReason||p.effectiveStatus
+      const why=p.unavailableReason||p.suspendedReason||poolEffectiveStatus(p)
       return row(h('strong','wrap',String(p.name||p.id)),hint(why?statusName(String(why)):String(p.failed)+' '+t('项失败|failed|件失敗')))
      }),
      root()&&link('查看存储池|Inspect storage pools|ストレージプールを確認','admin/pools','outline')
@@ -3368,7 +3480,7 @@ export function admin(key:string,signal?:AbortSignal){
       h('strong','wrap',String(p.name||p.id)),
       poolBadge(p),
       poolMountBadge(p),
-      hint((p.unavailableReason&&p.unavailableReason!==p.effectiveStatus?statusName(String(p.unavailableReason))+' · ':'')+t(labels.writable)+' '+capSize(p.writable)+' · '+t(labels.used)+' '+size(p.used)+(p.deadBytes?' · '+t(labels.deadBytes)+' '+size(p.deadBytes):''))
+      hint((p.unavailableReason&&p.unavailableReason!==p.effectiveStatus?statusName(String(p.unavailableReason))+' · ':'')+t(labels.writable)+' '+formatPoolWritable(p)+' · '+t(poolUsedLabel)+' '+size(p.used)+(p.budget>0?' · '+t(labels.budget)+' '+size(p.budget)+' · '+t(labels.budgetRemaining)+' '+capSize(p.budgetRemaining):'')+(p.deadBytes>0?' · '+t(labels.deadBytes)+' '+size(p.deadBytes):'')+(p.reserved>0?' · '+t(labels.reserved)+' '+size(p.reserved):''))
      )):[hint(empty)])
     )
    }
