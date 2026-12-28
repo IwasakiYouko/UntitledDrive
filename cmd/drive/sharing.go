@@ -972,7 +972,7 @@ func (c *request) public(p []string) any {
 	}
 	root := l.s("file")
 	target := fallback(c.q("fileId"), fallback(c.q("parentId"), root))
-	f := require(c.one(`select id,name,kind,coalesce(size,0) size,updated "updatedAt",blob,pool,hash from tree where id=$1 and $2=any(ids) and not trashed`, target, root))
+	f := require(c.one(`select id,name,kind,coalesce(size,0) size,updated "updatedAt",version_id "versionId",blob,pool,hash from tree where id=$1 and $2=any(ids) and not trashed`, target, root))
 	c.traffic(l, f, op)
 	if c.r.Method != "HEAD" && op != "subtitles" {
 		visitOp := fallback(op, "view")
@@ -982,7 +982,7 @@ func (c *request) public(p []string) any {
 		c.recordVisit(l.s("id"), f.s("id"), f.s("name"), l.s("file_owner"), visitOp)
 	}
 	if op == "" {
-		return M{"file": clean(f), "previewOnly": l.b("preview"), "note": l.s("note"), "expiresAt": l.s("expires"), "officePreview": officePublicAvailability(c.optionalSettings("media")), "items": c.rows(`select id,name,kind,coalesce(size,0) size,updated "updatedAt" from tree where parent=$1 and not trashed`, target)}
+		return M{"file": clean(f), "previewOnly": l.b("preview"), "note": l.s("note"), "expiresAt": l.s("expires"), "officePreview": officePublicAvailability(c.optionalSettings("media")), "items": c.rows(`select id,name,kind,coalesce(size,0) size,updated "updatedAt",version_id "versionId" from tree where parent=$1 and not trashed`, target)}
 	}
 	c.link = l.s("id")
 	c.linkOwner = l.s("file_owner")

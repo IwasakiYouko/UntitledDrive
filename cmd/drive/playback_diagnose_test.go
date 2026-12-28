@@ -9323,3 +9323,110 @@ func TestFileTreeSlowDeviceBackpressureAndRecovery(t *testing.T) {
 		t.Fatalf("reconnected A1 final tree expected %d items, got %d", 1+burstN+2, len(items))
 	}
 }
+
+func TestPlaybackTicketVersionIdAndPublicVersionIsolation(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	cookie := seedUserSession(d, "pbv-a", "user", 64<<20)
+
+	folderRec := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(`{"parentId":"","name":"Clips"}`), jsonHdr)
+	if folderRec.Code != 200 {
+		t.Fatalf("create folder: %d %s", folderRec.Code, folderRec.Body.String())
+	}
+	folderID := decodeJSON(t, folderRec).s("id")
+
+	v1Bytes := bytes.Repeat([]byte("A"), 4096)
+	upBody1, upCT1 := multipartBody(t, folderID, "demo.mp4", v1Bytes)
+	up1 := callDrive("POST", "/api/v1/files", cookie, upBody1, map[string]string{"Content-Type": upCT1})
+	if up1.Code != 200 {
+		t.Fatalf("upload v1: %d %s", up1.Code, up1.Body.String())
+	}
+	f1 := decodeJSON(t, up1)
+	fileID, v1ID := f1.s("id"), f1.s("versionId")
+	if fileID == "" || v1ID == "" {
+		t.Fatalf("expected non-empty fileID and v1 versionId, got %v", f1)
+	}
+
+	fileLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookie, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, fileID)), jsonHdr))
+	folderLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookie, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, folderID)), jsonHdr))
+	fileTok, folderTok := fileLink.s("token"), folderLink.s("token")
+
+	// 1. Both logged-in playback and public file/folder listings & playback expose v1 versionId.
+	pb1 := decodeJSON(t, callDrive("GET", "/api/v1/files/"+fileID+"/playback", cookie, nil, nil))
+	if pb1.s("versionId") != v1ID {
+		t.Fatalf("logged-in playback v1 versionId=%q want %q", pb1.s("versionId"), v1ID)
+	}
+	playURL1 := pb1.s("url")
+	if r := callDrive("HEAD", playURL1, cookie, nil, nil); r.Code != 200 {
+		t.Fatalf("v1 HEAD preview failed: %d", r.Code)
+	}
+
+	pubFile1 := decodeJSON(t, callDrive("GET", "/api/v1/public/"+fileTok, "", nil, nil))
+	if M(pubFile1["file"].(map[string]any)).s("versionId") != v1ID {
+		t.Fatalf("public file v1 versionId mismatch: %v", pubFile1["file"])
+	}
+	pubFolder1 := decodeJSON(t, callDrive("GET", "/api/v1/public/"+folderTok, "", nil, nil))
+	if items, _ := pubFolder1["items"].([]any); len(items) != 1 || M(items[0].(map[string]any)).s("versionId") != v1ID {
+		t.Fatalf("public folder item v1 versionId mismatch: %v", pubFolder1["items"])
+	}
+	pubPB1 := decodeJSON(t, callDrive("GET", "/api/v1/public/"+fileTok+"/playback", "", nil, nil))
+	if pubPB1.s("versionId") != v1ID {
+		t.Fatalf("public playback v1 versionId=%q want %q", pubPB1.s("versionId"), v1ID)
+	}
+	pubPlayURL1 := pubPB1.s("url")
+
+	// 2. Replace same file with a shorter v2: old v1 tickets fail with 403 ticket_expired,
+	// current playback & public listings advance to v2, while pinned historical ?versionId=v1 stays on v1.
+	v2Bytes := bytes.Repeat([]byte("B"), 512)
+	upBody2, upCT2 := multipartBody(t, folderID, "demo.mp4", v2Bytes)
+	up2 := callDrive("POST", "/api/v1/files?conflict=overwrite", cookie, upBody2, map[string]string{"Content-Type": upCT2})
+	if up2.Code != 200 {
+		t.Fatalf("upload shorter v2: %d %s", up2.Code, up2.Body.String())
+	}
+	v2ID := decodeJSON(t, up2).s("versionId")
+	if v2ID == "" || v2ID == v1ID {
+		t.Fatalf("expected distinct v2 versionId, got v1=%q v2=%q", v1ID, v2ID)
+	}
+
+	if r := callDrive("HEAD", playURL1, cookie, nil, nil); r.Code != 403 || r.Header().Get("X-Playback-Error") != "ticket_expired" {
+		t.Fatalf("stale v1 logged-in ticket expected 403 ticket_expired, got %d %q", r.Code, r.Header().Get("X-Playback-Error"))
+	}
+	if r := callDrive("HEAD", pubPlayURL1, "", nil, nil); r.Code != 403 || r.Header().Get("X-Playback-Error") != "ticket_expired" {
+		t.Fatalf("stale v1 public ticket expected 403 ticket_expired, got %d %q", r.Code, r.Header().Get("X-Playback-Error"))
+	}
+
+	pb2 := decodeJSON(t, callDrive("GET", "/api/v1/files/"+fileID+"/playback", cookie, nil, nil))
+	if pb2.s("versionId") != v2ID {
+		t.Fatalf("renewed logged-in playback expected v2 %q, got %q", v2ID, pb2.s("versionId"))
+	}
+	if r := callDrive("GET", pb2.s("url"), cookie, nil, nil); r.Code != 200 || r.Body.Len() != len(v2Bytes) {
+		t.Fatalf("v2 playback body mismatch: code=%d len=%d", r.Code, r.Body.Len())
+	}
+
+	pinnedPB1 := decodeJSON(t, callDrive("GET", "/api/v1/files/"+fileID+"/playback?versionId="+url.QueryEscape(v1ID), cookie, nil, nil))
+	if pinnedPB1.s("versionId") != v1ID {
+		t.Fatalf("pinned historical playback expected v1 %q, got %q", v1ID, pinnedPB1.s("versionId"))
+	}
+	if r := callDrive("GET", pinnedPB1.s("url"), cookie, nil, nil); r.Code != 200 || r.Body.Len() != len(v1Bytes) {
+		t.Fatalf("pinned historical playback body mismatch: code=%d len=%d", r.Code, r.Body.Len())
+	}
+
+	pubFile2 := decodeJSON(t, callDrive("GET", "/api/v1/public/"+fileTok, "", nil, nil))
+	if M(pubFile2["file"].(map[string]any)).s("versionId") != v2ID {
+		t.Fatalf("public file v2 versionId mismatch: %v", pubFile2["file"])
+	}
+	pubFolder2 := decodeJSON(t, callDrive("GET", "/api/v1/public/"+folderTok, "", nil, nil))
+	if items, _ := pubFolder2["items"].([]any); len(items) != 1 || M(items[0].(map[string]any)).s("versionId") != v2ID {
+		t.Fatalf("public folder item v2 versionId mismatch: %v", pubFolder2["items"])
+	}
+	pubPB2 := decodeJSON(t, callDrive("GET", "/api/v1/public/"+fileTok+"/playback", "", nil, nil))
+	if pubPB2.s("versionId") != v2ID {
+		t.Fatalf("public playback v2 versionId=%q want %q", pubPB2.s("versionId"), v2ID)
+	}
+	if r := callDrive("GET", pubPB2.s("url"), "", nil, nil); r.Code != 200 || r.Body.Len() != len(v2Bytes) {
+		t.Fatalf("public v2 playback body mismatch: code=%d len=%d", r.Code, r.Body.Len())
+	}
+}

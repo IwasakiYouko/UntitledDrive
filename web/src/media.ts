@@ -246,8 +246,10 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  const isPinnedVersion=Boolean(!publicPath&&x.previewVersion)
  const isHistoricalVersion=Boolean(isPinnedVersion&&x.previewVersionIsHistorical!==false)
  const initialVersionId=String(x.previewVersion||x.versionId||'')
+ const fileKeyBase=(publicPath?'pub:':'u:'+(state.user?.id||'')+':')+x.id
  const mediaOpts={
-  fileKey:(publicPath?'pub:':'u:'+(state.user?.id||'')+':')+x.id+':'+initialVersionId,
+  fileKeyBase,
+  fileKey:fileKeyBase+':'+initialVersionId,
   previewOnly,
   onDownload:previewOnly?undefined:()=>download(src('download'),x.name),
   isPinnedVersion,
@@ -328,7 +330,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      player.playbackRate=Number(pref('speed','1'))
      const speed=select('speed',{'0.5':'0.5×','1':'1×','1.5':'1.5×','2':'2×'},String(player.playbackRate))
      speed.setAttribute('aria-label',t('播放倍速|Playback speed|再生速度'))
-     speed.onchange=()=>{player.playbackRate=Number(speed.value);void prefs({speed:speed.value}).catch(fail)}
+     speed.onchange=()=>{if(!player.isConnected)return;player.playbackRate=Number(speed.value);void prefs({speed:speed.value}).catch(fail)}
      const disposeMedia=mediaControls('video',player,body,modeTools,src,!!publicPath,onAuthLost,{
       ...mediaOpts,
       onSpeedChange:r=>{speed.value=String(r);void prefs({speed:String(r)}).catch(fail)}
@@ -343,27 +345,29 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
     player.playbackRate=Number(pref('speed','1'))
     const speed=select('speed',{'0.5':'0.5×','1':'1×','1.5':'1.5×','2':'2×'},String(player.playbackRate))
     speed.setAttribute('aria-label',t('播放倍速|Playback speed|再生速度'))
-    speed.onchange=()=>{player.playbackRate=Number(speed.value);void prefs({speed:speed.value}).catch(fail)}
+    let mediaCleaned=false
     const disposeMedia=mediaControls(kind,player,body,tools,src,!!publicPath,onAuthLost,{
      ...mediaOpts,
-     onSpeedChange:r=>{speed.value=String(r);void prefs({speed:String(r)}).catch(fail)}
+     onSpeedChange:r=>{if(!mediaCleaned)speed.value=String(r);void prefs({speed:String(r)}).catch(fail)}
     })
+    const cleanupMedia=()=>{if(mediaCleaned)return;mediaCleaned=true;player.onended=null;disposeMedia()}
+    speed.onchange=()=>{if(mediaCleaned||!player.isConnected)return;player.playbackRate=Number(speed.value);void prefs({speed:speed.value}).catch(fail)}
     tools.append(speed)
     if(kind==='audio'){
      const songs=all.filter(y=>category(y)==='audio')
      const mini=()=>{
       document.querySelector<HTMLButtonElement>('.player .miniClose')?.click()
-      const closeMini=btn('×',()=>{disposeMedia();bar.remove()},'miniClose')
+      const closeMini=btn('×',()=>{cleanupMedia();bar.remove()},'miniClose')
       const bar=h('div','row player',h('span','ellipsis',x.name),player,btn('↗',()=>{body.append(player);bar.remove();document.body.append(d);d.showModal()}),closeMini)
       document.body.append(bar);d.close()
      }
      tools.append(btn('最小化|Minimize|最小化',mini),btn('播放列表|Queue|再生リスト',()=>{
       const q=modal('播放列表|Queue|再生リスト')
-      for(const y of songs)q.append(btn(y.name,()=>{q.close();d.close();preview(y,songs,publicPath,previewOnly,onAuthLost,offInfo)}))
+      for(const y of songs)q.append(btn(y.name,()=>{q.close();cleanupMedia();player.closest('.player')?.remove();d.close();preview(y,songs,publicPath,previewOnly,onAuthLost,offInfo)}))
      }))
-     player.onended=()=>{if(songs.length>1){disposeMedia();player.closest('.player')?.remove();d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost,offInfo)}}
+     player.onended=()=>{if(mediaCleaned)return;if(songs.length>1){cleanupMedia();player.closest('.player')?.remove();d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost,offInfo)}}
     }
-    d.addEventListener('close',()=>{if(body.contains(player))player.pause()})
+    d.addEventListener('close',()=>{if(body.contains(player)){cleanupMedia();player.pause()}})
    }else if(kind==='pdf'||kind==='office')documentView(body,d,x,src('preview'),{isOffice:kind==='office',isPublic:!!publicPath,previewOnly,officePreview:offInfo,onDownload:previewOnly?undefined:()=>download(src('download'),x.name),onAuthLost})
    else if(kind==='text')textView(body,tools,src('preview'),x.name,isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:undefined)
    else if(isZip)archiveView(body,src,{readOnly:!!publicPath||previewOnly,previewOnly,isPublic:!!publicPath,onAuthLost})

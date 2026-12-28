@@ -31,7 +31,11 @@ func (c *request) playback(f M, op string) (bool, any) {
 		q.Del("ticket")
 		until := time.Now().Add(10 * time.Minute)
 		q.Set("ticket", seal(jsonStr(M{"file": f.s("id"), "blob": f.s("blob"), "principal": principal, "expires": fmt.Sprint(until.Unix()), "mode": mode})))
-		return true, M{"url": strings.TrimSuffix(c.r.URL.Path, "/playback") + "/preview?" + q.Encode(), "expiresAt": until.UTC()}
+		resp := M{"url": strings.TrimSuffix(c.r.URL.Path, "/playback") + "/preview?" + q.Encode(), "expiresAt": until.UTC()}
+		if ver := f.s("versionId"); ver != "" {
+			resp["versionId"] = ver
+		}
+		return true, resp
 	}
 	if token != "" {
 		var claim M
