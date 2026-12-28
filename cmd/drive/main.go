@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -42,8 +43,20 @@ func (m M) s(k string) string {
 	return fmt.Sprint(m[k])
 }
 func (m M) n(k string) int64 {
-	if m[k] == nil {
+	switch v := m[k].(type) {
+	case nil:
 		return 0
+	case int:
+		return int64(v)
+	case int64:
+		return v
+	case json.Number:
+		return number(v.String())
+	case float64:
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && math.Trunc(v) == v && v >= -9007199254740992 && v <= 9007199254740992 {
+			return int64(v)
+		}
+		bad()
 	}
 	return number(m.s(k))
 }
