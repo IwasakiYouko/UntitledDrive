@@ -6,9 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -521,4 +525,329 @@ func TestTusConflictCopyReceiptRecoveryAndNoFilenameGuessing(t *testing.T) {
 	if getClean.Code != 200 || getCleanData.s("fileId") != origID || getCleanData.b("conflictCopy") || getClean.Header().Get("Upload-Conflict-Copy") != "" {
 		t.Fatalf("clean matching overwrite receipt falsely flagged conflict copy: %d body=%v hdr=%v", getClean.Code, getCleanData, getClean.Header())
 	}
+}
+
+type syncHookReader struct {
+	r      io.Reader
+	onRead func()
+	once   sync.Once
+}
+
+func (s *syncHookReader) Read(p []byte) (int, error) {
+	if s.onRead != nil {
+		s.once.Do(s.onRead)
+	}
+	return s.r.Read(p)
+}
+
+func TestFileWriteConflictConcurrentOverwrite(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieA := seedUserSession(d, "f7c-a", "user", 64<<20)
+	d.rows("update users set display_name=$2 where id=$1", "f7c-a", "阳子测试")
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	shaHex := func(b []byte) string {
+		sum := sha256.Sum256(b)
+		return hex.EncodeToString(sum[:])
+	}
+	downloadBytes := func(fileID string) []byte {
+		t.Helper()
+		rec := callDrive("GET", "/api/v1/files/"+fileID+"/download", cookieA, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("download %s: %d %s", fileID, rec.Code, rec.Body.String())
+		}
+		return rec.Body.Bytes()
+	}
+	callDriveWithLen := func(method, target string, body io.Reader, contentLen int64, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:8080"+target, body)
+		req.ContentLength = contentLen
+		if method != "GET" && method != "HEAD" && method != "OPTIONS" {
+			if _, explicit := headers["Origin"]; !explicit {
+				req.Header.Set("Origin", "http://127.0.0.1:8080")
+			}
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		req.AddCookie(&http.Cookie{Name: "drive", Value: cookieA})
+		rec := httptest.NewRecorder()
+		serve(rec, req)
+		return rec
+	}
+
+	// 1. Real HTTP concurrency on multipart overwrite (smallBatcher + production advisory lock):
+	// Two independent POST /api/v1/files?conflict=overwrite requests carrying the same If-Match (V1)
+	// synchronize inside serve()/batchUpload() before enqueuing so both requests genuinely overlap.
+	t.Run("multipart_concurrent_overwrite", func(t *testing.T) {
+		v1Buf, v1CT := multipartBody(t, "", "report.txt", []byte("concurrent-mp-initial-v1"))
+		v1Rec := callDrive("POST", "/api/v1/files", cookieA, v1Buf, map[string]string{"Content-Type": v1CT})
+		if v1Rec.Code != 200 {
+			t.Fatalf("seed report.txt failed: %d %s", v1Rec.Code, v1Rec.Body.String())
+		}
+		v1Node := decodeJSON(t, v1Rec)
+		origID, v1Ver := v1Node.s("id"), v1Node.s("versionId")
+
+		payloads := [][]byte{
+			[]byte("concurrent-mp-branch-alpha-001-complete"),
+			[]byte("concurrent-mp-branch-beta-002-distinct-complete"),
+		}
+		rawBodies := make([][]byte, 2)
+		cts := make([]string, 2)
+		for i := 0; i < 2; i++ {
+			buf, ct := multipartBody(t, "", "report.txt", payloads[i])
+			rawBodies[i] = append([]byte(nil), buf.Bytes()...)
+			cts[i] = ct
+		}
+
+		entered := make(chan struct{}, 2)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unlock := func() { releaseOnce.Do(func() { close(release) }) }
+		defer unlock()
+
+		recs := make([]*httptest.ResponseRecorder, 2)
+		var wg sync.WaitGroup
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				sr := &syncHookReader{
+					r: bytes.NewReader(rawBodies[idx]),
+					onRead: func() {
+						entered <- struct{}{}
+						<-release
+					},
+				}
+				recs[idx] = callDriveWithLen("POST", "/api/v1/files?conflict=overwrite", sr, int64(len(rawBodies[idx])), map[string]string{
+					"Content-Type": cts[idx],
+					"If-Match":     `"` + v1Ver + `"`,
+				})
+			}(i)
+		}
+
+		for k := 0; k < 2; k++ {
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				unlock()
+				wg.Wait()
+				t.Fatalf("timed out waiting for both multipart overwrite requests to overlap (%d/2 entered)", k)
+			}
+		}
+		unlock()
+		wg.Wait()
+
+		nodes := make([]M, 2)
+		winnerIdx, ccIdx := -1, -1
+		for i := 0; i < 2; i++ {
+			if recs[i].Code != 200 {
+				t.Fatalf("concurrent multipart request %d failed: %d %s", i, recs[i].Code, recs[i].Body.String())
+			}
+			nodes[i] = decodeJSON(t, recs[i])
+			if nodes[i].b("conflictCopy") {
+				if ccIdx != -1 {
+					t.Fatalf("expected exactly one conflict copy, got two: %v and %v", nodes[ccIdx], nodes[i])
+				}
+				ccIdx = i
+			} else {
+				if winnerIdx != -1 {
+					t.Fatalf("expected exactly one in-place overwrite winner, got two: %v and %v", nodes[winnerIdx], nodes[i])
+				}
+				winnerIdx = i
+			}
+		}
+		if winnerIdx < 0 || ccIdx < 0 {
+			t.Fatalf("expected 1 winner + 1 conflict copy, got winnerIdx=%d ccIdx=%d nodes=%v", winnerIdx, ccIdx, nodes)
+		}
+
+		winNode, ccNode := nodes[winnerIdx], nodes[ccIdx]
+		if winNode.s("id") != origID || winNode.s("name") != "report.txt" || winNode.s("versionId") == "" || winNode.s("versionId") == v1Ver {
+			t.Fatalf("winner node mismatch: origID=%s v1Ver=%s got=%v", origID, v1Ver, winNode)
+		}
+		ccID, ccName := ccNode.s("id"), ccNode.s("name")
+		ccPattern := regexp.MustCompile(`^report \(冲突副本 阳子测试 \d{4}-\d{2}-\d{2} \d{4}\)\.txt$`)
+		if ccID == "" || ccID == origID || ccNode.s("conflictOriginalId") != origID || ccNode.s("conflictOriginalName") != "report.txt" || !ccPattern.MatchString(ccName) {
+			t.Fatalf("conflict copy node mismatch: origID=%s got=%v", origID, ccNode)
+		}
+		if liveN := d.one("select count(*) n from files where owner='f7c-a' and parent is null and kind='file' and deleted is null").n("n"); liveN != 2 {
+			t.Fatalf("expected exactly 2 live files (original + 1 conflict copy), got %d", liveN)
+		}
+		if got := downloadBytes(origID); shaHex(got) != shaHex(payloads[winnerIdx]) {
+			t.Fatalf("original file bytes mismatch winner payload[%d]: got=%q want=%q", winnerIdx, string(got), string(payloads[winnerIdx]))
+		}
+		if got := downloadBytes(ccID); shaHex(got) != shaHex(payloads[ccIdx]) {
+			t.Fatalf("conflict copy bytes mismatch loser payload[%d]: got=%q want=%q", ccIdx, string(got), string(payloads[ccIdx]))
+		}
+		if vCnt := d.one("select count(*) n from versions where file=$1", origID).n("n"); vCnt != 2 {
+			t.Fatalf("original file expected 2 versions (v1 + winner v2), got %d", vCnt)
+		}
+		if vCnt := d.one("select count(*) n from versions where file=$1", ccID).n("n"); vCnt != 1 {
+			t.Fatalf("conflict copy expected 1 version, got %d", vCnt)
+		}
+	})
+
+	// 2. Real HTTP concurrency on tus overwrite (production advisory lock 915277 contention):
+	// Two independent tus sessions holding the same If-Match (V1) submit their final PATCH concurrently;
+	// whichever request acquires pg_advisory_xact_lock(915277) first pauses at its body reader until
+	// pg_locks confirms the second request is actively waiting on lock 915277 (proving true overlap without presupposing winner).
+	t.Run("tus_concurrent_overwrite", func(t *testing.T) {
+		mkDir := callDrive("POST", "/api/v1/folders", cookieA, strings.NewReader(`{"parentId":"","name":"TusConcurrent"}`), jsonHdr)
+		if mkDir.Code != 200 {
+			t.Fatalf("mkdir TusConcurrent: %d %s", mkDir.Code, mkDir.Body.String())
+		}
+		subID := decodeJSON(t, mkDir).s("id")
+
+		v1Buf, v1CT := multipartBody(t, subID, "tus-report.txt", []byte("concurrent-tus-initial-v1"))
+		v1Rec := callDrive("POST", "/api/v1/files", cookieA, v1Buf, map[string]string{"Content-Type": v1CT})
+		if v1Rec.Code != 200 {
+			t.Fatalf("seed tus-report.txt failed: %d %s", v1Rec.Code, v1Rec.Body.String())
+		}
+		v1Node := decodeJSON(t, v1Rec)
+		origID, v1Ver := v1Node.s("id"), v1Node.s("versionId")
+
+		payloads := [][]byte{
+			[]byte("concurrent-tus-branch-alpha-001-complete"),
+			[]byte("concurrent-tus-branch-beta-002-distinct-complete"),
+		}
+		locs := make([]string, 2)
+		for i := 0; i < 2; i++ {
+			createRec := callDrive("POST", "/api/upload/tus", cookieA, nil, map[string]string{
+				"Tus-Resumable": "1.0.0",
+				"Upload-Length": fmt.Sprintf("%d", len(payloads[i])),
+				"If-Match":      `"` + v1Ver + `"`,
+				"Upload-Metadata": tusMeta(map[string]string{
+					"filename": "tus-report.txt",
+					"parentId": subID,
+					"conflict": "overwrite",
+					"ifMatch":  v1Ver,
+				}),
+			})
+			if createRec.Code != 201 {
+				t.Fatalf("create tus %d failed: %d %s", i, createRec.Code, createRec.Body.String())
+			}
+			locs[i] = createRec.Header().Get("Location")
+		}
+
+		ready := make(chan struct{}, 2)
+		start := make(chan struct{})
+		winnerInBody := make(chan struct{}, 1)
+		releaseWinner := make(chan struct{})
+		var firstHolder sync.Once
+		var releaseOnce sync.Once
+		unlockWinner := func() { releaseOnce.Do(func() { close(releaseWinner) }) }
+		defer unlockWinner()
+
+		recs := make([]*httptest.ResponseRecorder, 2)
+		var wg sync.WaitGroup
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				sr := &syncHookReader{
+					r: bytes.NewReader(payloads[idx]),
+					onRead: func() {
+						firstHolder.Do(func() {
+							winnerInBody <- struct{}{}
+							<-releaseWinner
+						})
+					},
+				}
+				ready <- struct{}{}
+				<-start
+				recs[idx] = callDriveWithLen("PATCH", locs[idx], sr, int64(len(payloads[idx])), map[string]string{
+					"Tus-Resumable": "1.0.0",
+					"Upload-Offset": "0",
+					"Content-Type":  "application/offset+octet-stream",
+				})
+			}(i)
+		}
+
+		<-ready
+		<-ready
+		close(start)
+
+		select {
+		case <-winnerInBody:
+		case <-time.After(3 * time.Second):
+			unlockWinner()
+			wg.Wait()
+			t.Fatal("timed out waiting for first tus PATCH to enter body read under production lock")
+		}
+
+		sawContention := false
+		deadline := time.Now().Add(3 * time.Second)
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		for !sawContention && time.Now().Before(deadline) {
+			row := d.one("select count(*) n from pg_catalog.pg_locks where database=(select oid from pg_catalog.pg_database where datname=current_database()) and locktype='advisory' and classid=0::oid and objid=915277::oid and objsubid=1 and not granted")
+			if row != nil && row.n("n") >= 1 {
+				sawContention = true
+				break
+			}
+			<-ticker.C
+		}
+		unlockWinner()
+		wg.Wait()
+
+		if !sawContention {
+			t.Fatal("second concurrent tus PATCH was not observed contending on production advisory lock 915277")
+		}
+
+		winnerIdx, ccIdx := -1, -1
+		for i := 0; i < 2; i++ {
+			if recs[i].Code != 204 {
+				t.Fatalf("concurrent tus PATCH %d failed: %d %s", i, recs[i].Code, recs[i].Body.String())
+			}
+			if recs[i].Header().Get("Upload-Conflict-Copy") == "1" {
+				if ccIdx != -1 {
+					t.Fatalf("expected exactly one tus conflict copy, got two: hdr0=%v hdr1=%v", recs[0].Header(), recs[1].Header())
+				}
+				ccIdx = i
+			} else {
+				if winnerIdx != -1 {
+					t.Fatalf("expected exactly one tus overwrite winner, got two: hdr0=%v hdr1=%v", recs[0].Header(), recs[1].Header())
+				}
+				winnerIdx = i
+			}
+		}
+		if winnerIdx < 0 || ccIdx < 0 {
+			t.Fatalf("expected 1 tus winner + 1 conflict copy, got winnerIdx=%d ccIdx=%d", winnerIdx, ccIdx)
+		}
+
+		winHdr, ccHdr := recs[winnerIdx].Header(), recs[ccIdx].Header()
+		if winHdr.Get("Upload-File-Id") != origID || winHdr.Get("Upload-Conflict-Copy") != "" || winHdr.Get("Upload-Conflict-Name") != "" {
+			t.Fatalf("tus winner headers mismatch: origID=%s hdr=%v", origID, winHdr)
+		}
+		ccID := ccHdr.Get("Upload-File-Id")
+		ccName, err := url.PathUnescape(ccHdr.Get("Upload-Conflict-Name"))
+		if err != nil {
+			t.Fatalf("unescape tus conflict copy name: %v", err)
+		}
+		ccPattern := regexp.MustCompile(`^tus-report \(冲突副本 阳子测试 \d{4}-\d{2}-\d{2} \d{4}\)\.txt$`)
+		if ccID == "" || ccID == origID || !ccPattern.MatchString(ccName) {
+			t.Fatalf("tus conflict copy headers mismatch: origID=%s ccID=%s ccName=%q hdr=%v", origID, ccID, ccName, ccHdr)
+		}
+		if dbName := d.one("select name from files where id=$1", ccID).s("name"); dbName != ccName {
+			t.Fatalf("tus conflict copy header name %q != DB name %q", ccName, dbName)
+		}
+		if liveN := d.one("select count(*) n from files where owner='f7c-a' and parent=$1 and kind='file' and deleted is null", subID).n("n"); liveN != 2 {
+			t.Fatalf("expected exactly 2 live files in TusConcurrent (original + 1 conflict copy), got %d", liveN)
+		}
+		if got := downloadBytes(origID); shaHex(got) != shaHex(payloads[winnerIdx]) {
+			t.Fatalf("tus original bytes mismatch winner payload[%d]: got=%q want=%q", winnerIdx, string(got), string(payloads[winnerIdx]))
+		}
+		if got := downloadBytes(ccID); shaHex(got) != shaHex(payloads[ccIdx]) {
+			t.Fatalf("tus conflict copy bytes mismatch loser payload[%d]: got=%q want=%q", ccIdx, string(got), string(payloads[ccIdx]))
+		}
+
+		// Verify completion receipts match each request's actual outcome.
+		winRcpt := decodeJSON(t, callDrive("GET", locs[winnerIdx], cookieA, nil, map[string]string{"Tus-Resumable": "1.0.0"}))
+		if winRcpt.s("fileId") != origID || winRcpt.b("conflictCopy") {
+			t.Fatalf("winner receipt mismatch: %v", winRcpt)
+		}
+		ccRcpt := decodeJSON(t, callDrive("GET", locs[ccIdx], cookieA, nil, map[string]string{"Tus-Resumable": "1.0.0"}))
+		if ccRcpt.s("fileId") != ccID || !ccRcpt.b("conflictCopy") || ccRcpt.s("name") != ccName || ccRcpt.s("conflictOriginalId") != origID || ccRcpt.s("conflictOriginalName") != "tus-report.txt" {
+			t.Fatalf("conflict copy receipt mismatch: %v", ccRcpt)
+		}
+	})
 }
