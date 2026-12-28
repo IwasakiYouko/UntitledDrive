@@ -88,15 +88,24 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  const isSVG=x.kind==='file'&&/\.svg$/i.test(x.name)
  const isTS=x.kind==='file'&&/\.ts$/i.test(x.name)
  const isZip=x.kind==='file'&&/\.zip$/i.test(x.name)
+ const isPinnedVersion=Boolean(!publicPath&&x.previewVersion)
+ const isHistoricalVersion=Boolean(isPinnedVersion&&x.previewVersionIsHistorical!==false)
+ const initialVersionId=String(x.previewVersion||x.versionId||'')
  const mediaOpts={
-  fileKey:(publicPath?'pub:':'u:'+(state.user?.id||'')+':')+x.id+':'+(x.previewVersion||''),
+  fileKey:(publicPath?'pub:':'u:'+(state.user?.id||'')+':')+x.id+':'+initialVersionId,
   previewOnly,
-  onDownload:previewOnly?undefined:()=>download(src('download'),x.name)
+  onDownload:previewOnly?undefined:()=>download(src('download'),x.name),
+  isPinnedVersion,
+  isHistoricalVersion,
+  initialVersionId
  }
  const publicNotice=publicPath?h('p','viewerNotice wrap',t(previewOnly
   ?'预览效果可能与原文件略有不同；仅预览模式只隐藏下载入口，无法阻止截图或录屏。|Preview may differ slightly from the original. Preview-only hides download controls only and cannot prevent screenshots or recording.|プレビューは元のファイルと若干異なる場合があります。プレビュー専用はダウンロード入口を隠すのみで、画面キャプチャは防げません。'
   :'预览效果可能与原文件略有不同。|Preview may differ slightly from the original file.|プレビューは元のファイルと若干異なる場合があります。')):null
- const body=h('div','stage'),tools=row(),d=modal('预览|Preview|プレビュー',h('strong','ellipsis',x.name),publicNotice,body,tools);d.classList.add('viewer')
+ const versionNotice=isPinnedVersion?h('p','viewerNotice wrap',t(isHistoricalVersion
+  ?'当前正在预览历史版本（不影响或替换当前版本）。|Previewing a historical version (does not affect or replace the current version).|履歴バージョンをプレビュー中です（現在のバージョンには影響しません）。'
+  :'当前预览已锁定至所选版本。|Preview is pinned to the selected file version.|選択したファイルバージョンに固定してプレビュー中です。')):null
+ const body=h('div','stage'),tools=row(),d=modal('预览|Preview|プレビュー',h('strong','ellipsis',x.name),publicNotice,versionNotice,body,tools);d.classList.add('viewer')
  const step=(n:number)=>{d.close();preview(all[(all.indexOf(x)+n+all.length)%all.length],all,publicPath,previewOnly,onAuthLost)}
  if(all.length>1)tools.append(btn('‹',()=>step(-1)),btn('›',()=>step(1)))
  d.onkeydown=e=>{if((e.target as Element).closest("input,select,audio,video"))return;if(all.length>1&&e.key==='ArrowRight')step(1);if(all.length>1&&e.key==='ArrowLeft')step(-1)}

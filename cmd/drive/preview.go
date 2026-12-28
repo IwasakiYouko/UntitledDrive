@@ -55,9 +55,10 @@ func (c *request) stream(f M, op string, public bool) any {
 	}
 	if v := c.q("versionId"); v != "" && !public {
 		x := require(c.one("select b.id blob,b.pool,b.hash,b.size,v.created from versions v join blobs b on b.id=v.blob where v.id=$1 and v.file=$2", v, f.s("id")))
-		for k, v := range x {
-			f[k] = v
+		for k, val := range x {
+			f[k] = val
 		}
+		f["versionId"] = v
 		f["updatedAt"] = x["created"]
 	}
 	if ok, res := c.playback(f, op); ok {

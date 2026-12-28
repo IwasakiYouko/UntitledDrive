@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {ApiError,api,base,download,response,type Entry} from './api'
-import {btn,card,date,div,h,hint,input,load,message,modal,row,select,size,t,title,retry,empty} from './ui'
+import {btn,card,date,div,h,hint,input,lang,load,message,modal,row,select,size,t,title,retry,empty} from './ui'
 import {markdown} from './pages'
 
 export function param(path:string,k:string,value:string){
@@ -290,6 +290,9 @@ export interface MediaControlOptions{
  fileKey?:string
  previewOnly?:boolean
  onDownload?:()=>void
+ isPinnedVersion?:boolean
+ isHistoricalVersion?:boolean
+ initialVersionId?:string
 }
 
 export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:HTMLElement,tools:HTMLElement,src:(s:string)=>string,isPublic:boolean,onAuthLost?:()=>void,opts?:MediaControlOptions){
@@ -308,6 +311,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  const fileKey=opts?.fileKey||''
  const savedInitial=readSavedResume(fileKey)
  let resumeTime=0,pendingSavedResume=savedInitial,resumePromptHandled=savedInitial<5,lastSavedAt=0
+ let observedVersionId=opts?.initialVersionId||'',observedJobId='',versionChangedNotice=false
  let sequence=0,retryTimer=0,renewTimer=0,authTimer=0,lastAuthCheck=0
  let expires=0,nextRenewAt=0,renewFailures=0,currentUrl=''
  let starting=false,renewing=false,renewBlocking=false,resumeAfterRenew=false,revoked=false,disposed=false,ticketErrorRetries=0
@@ -380,7 +384,13 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   player.load()
   const needsUnlock=isPublic&&e instanceof ApiError&&e.code==='password_required'
   const extra=needsUnlock?[btn('重新验证分享密码|Unlock link again|パスワードを再入力',()=>{dialog?.close();onAuthLost?.()},'outline')]:[]
-  status.replaceChildren(h('p','wrap',message(e)),...(extra.length?[h('div','row mediaActions',...extra)]:[]))
+  let stopMsg=message(e)
+  if(!isPublic&&e instanceof ApiError&&e.status===404){
+   stopMsg=t(opts?.isPinnedVersion
+    ?'所选文件版本已移除或原文件已移入回收站，已停止预览。|The selected file version was removed or the file was moved to Trash. Preview stopped.|選択したファイルバージョンは削除されたか、ファイルがゴミ箱へ移動されたためプレビューを停止しました。'
+    :'原文件已不存在、已移入回收站或无权访问，已停止预览。|This file no longer exists, was moved to Trash, or access was revoked. Preview stopped.|ファイルが存在しないか、ゴミ箱へ移動またはアクセス権が取り消されたためプレビューを停止しました。')
+  }
+  status.replaceChildren(h('p','wrap',stopMsg),...(extra.length?[h('div','row mediaActions',...extra)]:[]))
  }
 
  const switchToMode=(nextMode:string,notice?:string)=>{
@@ -501,18 +511,47 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     }else{
      reason=message(e)
      if(e instanceof ApiError&&e.code==='transcoding'){
-      if(['queued','running'].includes(e.jobStatus||'')&&attempt<120){
+      const respVer=typeof e.data?.versionId==='string'?e.data.versionId:''
+      const respJobId=typeof e.data?.jobId==='string'?e.data.jobId:''
+      let nextAttempt=attempt
+      if(!opts?.isPinnedVersion&&((respVer&&observedVersionId&&respVer!==observedVersionId)||(respJobId&&observedJobId&&respJobId!==observedJobId))){
+       versionChangedNotice=true
+       resumeTime=0;pendingSavedResume=0;resumePromptHandled=true
+       nextAttempt=0
+      }
+      if(respVer)observedVersionId=respVer
+      if(respJobId)observedJobId=respJobId
+      if(['queued','running'].includes(e.jobStatus||'')&&nextAttempt<120){
        const waitActions:HTMLElement[]=[]
        if(Object.hasOwn(modeLabels,'audio'))waitActions.push(btn(modeLabels.audio,()=>switchToMode('audio'),'outline'))
        if(!opts?.previewOnly&&opts?.onDownload)waitActions.push(btn('下载查看|Download|ダウンロード',opts.onDownload,'outline'))
+       const waitText=versionChangedNotice
+        ?'检测到文件已更新为新版本，正在为最新版本后台转码（720p MP4；旧版本任务不会覆盖当前版本），完成后将自动播放。|A newer file version was detected. Converting the latest version in the background (720p MP4; older jobs will not replace it). Playback will start automatically once ready.|新しいバージョンを検出しました。最新版をバックグラウンドで再エンコード中（720p MP4・旧タスクは上書きしません）です。完了後に自動再生します。'
+        :opts?.isHistoricalVersion
+         ?'正在后台转码所选历史版本（720p MP4，不影响当前版本），完成后将自动播放。|Converting the selected historical version in the background (720p MP4; does not affect the current version). Playback will start automatically once ready.|選択した履歴バージョンをバックグラウンドで再エンコード中（720p MP4・最新版には影響しません）です。完了後に自動再生します。'
+         :'视频正在后台转码（720p MP4），完成后将自动播放。|Converting video in background (720p MP4). Playback will start automatically once ready.|バックグラウンドで再エンコード中（720p MP4）です。完了後に自動再生します。'
        status.replaceChildren(
-        h('p','wrap',t('视频正在后台转码（720p MP4），完成后将自动播放。|Converting video in background (720p MP4). Playback will start automatically once ready.|バックグラウンドで再エンコード中（720p MP4）です。完了後に自動再生します。')),
+        h('p','wrap',t(waitText)),
         ...(waitActions.length?[h('div','row mediaActions',...waitActions)]:[])
        )
-       retryTimer=window.setTimeout(()=>{if(!disposed&&version===sequence&&player.isConnected)void start(attempt+1)},5000)
+       retryTimer=window.setTimeout(()=>{if(!disposed&&version===sequence&&player.isConnected)void start(nextAttempt+1)},5000)
        return
       }
-      if(e.jobStatus==='failed')reason=t('转码失败，请联系管理员重试任务，或切换仅音频 / 下载查看。|Conversion failed. Ask an administrator to retry, or try audio-only / download.|変換に失敗しました。管理者に再試行を依頼するか、音声のみ・ダウンロードをご利用ください。')
+      if(e.jobStatus==='paused'){
+       reason=t('该版本的视频转码任务已被管理员暂停，请等待恢复，或切换仅音频 / 下载查看。|Transcoding for this video version is paused by an administrator. Wait for it to resume, or switch to audio-only / download.|このバージョンの動画再エンコードは管理者により一時停止中です。再開を待つか、音声のみ・ダウンロードをご利用ください。')
+      }else if(e.jobStatus==='cancelled'){
+       reason=t('该版本的视频转码任务已被取消，可点击重试重新排队，或切换仅音频 / 下载查看。|Transcoding for this video version was cancelled. Click Retry to queue again, or switch to audio-only / download.|このバージョンの動画再エンコードは中止されました。再試行で再登録するか、音声のみ・ダウンロードをご利用ください。')
+      }else if(e.jobStatus==='failed'){
+       const jobErr=typeof e.data?.jobError==='string'?e.data.jobError.trim():''
+       if(jobErr){
+        const l=lang()
+        reason=l==='en'?`Conversion failed (${jobErr}). Ask an administrator to check or retry the job, or try audio-only / download.`
+         :l==='ja'?`変換に失敗しました（${jobErr}）。管理者に確認・再試行を依頼するか、音声のみ・ダウンロードをご利用ください。`
+         :`转码失败（${jobErr}），请联系管理员核实或重试任务，或切换仅音频 / 下载查看。`
+       }else{
+        reason=t('转码失败，请联系管理员重试任务，或切换仅音频 / 下载查看。|Conversion failed. Ask an administrator to retry, or try audio-only / download.|変換に失敗しました。管理者に再試行を依頼するか、音声のみ・ダウンロードをご利用ください。')
+       }
+      }
       preferred=['audio']
      }else if(e instanceof ApiError&&e.code==='transcode_disabled'){
       reason=t('该视频编码需要完整转码，管理员尚未开启完整转码；可改用仅音频或下载查看。|This video codec requires full transcoding, which is disabled by the administrator. Try audio-only or download the file.|この動画コーデックは再エンコードが必要ですが管理者が無効にしています。音声のみまたはダウンロードをご利用ください。')

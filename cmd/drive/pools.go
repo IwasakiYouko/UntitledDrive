@@ -33,10 +33,19 @@ func (c *request) pools(p []string) any {
 		if s == "" || c.method != "POST" {
 			bad()
 		}
-		if s == "queued" {
-			job := c.one("select target from jobs where id=$1 and kind='transcode' and status not in ('done','cancelled')", key)
+		job := require(c.one("select * from jobs where id=$1 and status not in ('done','cancelled')", key))
+		if p[2] == "retry" && job.s("status") != "failed" {
+			conflict()
+		}
+		if p[2] == "resume" && job.s("status") != "paused" {
+			conflict()
+		}
+		if s == "queued" && job.s("kind") == "transcode" {
 			if owner := job.s("target"); owner != "" {
 				c.checkVideoSlot(owner, key)
+			}
+			if p[2] == "retry" {
+				c.validateTranscodeRetry(job)
 			}
 		}
 		updated := require(c.one("update jobs set status=$2,updated=now(),error='' where id=$1 and status not in ('done','cancelled') returning *", key, s))
@@ -281,8 +290,28 @@ func (d *db) enrichJobs(rows []M) []M {
 	for _, p := range d.rows("select id,name,driver,status from pools") {
 		poolMeta[p.s("id")] = p
 	}
+	hasTranscode := false
 	for _, j := range rows {
-		d.fillJobProgress(j, poolMeta)
+		if j.s("kind") == "transcode" {
+			hasTranscode = true
+			break
+		}
+	}
+	var userNames map[string]string
+	var mediaCfg M
+	if hasTranscode {
+		userNames = map[string]string{}
+		for _, u := range d.rows("select id,username from users") {
+			userNames[u.s("id")] = u.s("username")
+		}
+		mediaCfg = d.settings("media")
+	}
+	for _, j := range rows {
+		if j.s("kind") == "transcode" {
+			d.fillTranscodeJob(j, userNames, mediaCfg)
+		} else {
+			d.fillJobProgress(j, poolMeta)
+		}
 	}
 	return rows
 }
@@ -290,6 +319,10 @@ func (d *db) enrichJobs(rows []M) []M {
 func (d *db) enrichJob(j M) M {
 	if j == nil {
 		return nil
+	}
+	if j.s("kind") == "transcode" {
+		d.fillTranscodeJob(j, nil, nil)
+		return j
 	}
 	if j.s("kind") != "migrate" && j.s("kind") != "replicate" {
 		return j
@@ -300,6 +333,94 @@ func (d *db) enrichJob(j M) M {
 	}
 	d.fillJobProgress(j, poolMeta)
 	return j
+}
+
+func (d *db) fillTranscodeJob(j M, userNames map[string]string, mediaCfg M) {
+	if j == nil || j.s("kind") != "transcode" {
+		return
+	}
+	if mediaCfg == nil {
+		mediaCfg = d.settings("media")
+	}
+	owner := j.s("target")
+	if owner != "" {
+		if userNames != nil {
+			if uname := userNames[owner]; uname != "" {
+				j["ownerUsername"] = uname
+			}
+		} else if u := d.one("select username from users where id=$1", owner); u != nil && u.s("username") != "" {
+			j["ownerUsername"] = u.s("username")
+		}
+	}
+	refs := d.rows(`select t.id "fileId",t.name "fileName",v.id "versionId",
+		(v.id = t.version_id) "isCurrent",t.version_id "currentVersionId",
+		b.hash "blobHash",v.created "versionCreatedAt"
+		from blobs b
+		join versions v on v.blob=b.id
+		join tree t on v.file=t.id
+		where b.id=$1 and not t.trashed and ($2='' or t.owner=$2)
+		order by (v.id = t.version_id) desc, v.seq desc`, j.s("source"), owner)
+	var currentCount, historicalCount int64
+	blobHash := ""
+	sourceState := "missing"
+	if len(refs) > 0 {
+		for _, r := range refs {
+			if r.b("isCurrent") {
+				currentCount++
+			} else {
+				historicalCount++
+			}
+		}
+		primary := refs[0]
+		j["fileId"] = primary.s("fileId")
+		j["fileName"] = primary.s("fileName")
+		j["versionId"] = primary.s("versionId")
+		j["currentVersionId"] = primary.s("currentVersionId")
+		j["versionCreatedAt"] = primary["versionCreatedAt"]
+		j["matchedCurrentCount"] = currentCount
+		j["matchedHistoricalCount"] = historicalCount
+		blobHash = primary.s("blobHash")
+		if currentCount > 0 {
+			sourceState = "current"
+		} else {
+			sourceState = "historical"
+		}
+	} else if tr := lookupTrashedTranscodeSource(d, j.s("source"), owner); tr != nil {
+		sourceState = "trashed"
+		j["fileId"] = tr.s("fileId")
+		j["fileName"] = tr.s("fileName")
+		j["versionId"] = tr.s("versionId")
+		blobHash = tr.s("blobHash")
+	} else if bRow := d.one("select hash from blobs where id=$1", j.s("source")); bRow != nil {
+		blobHash = bRow.s("hash")
+	}
+	j["sourceState"] = sourceState
+	transcodeEnabled := mediaCfg.b("transcode")
+	j["transcodeEnabled"] = transcodeEnabled
+	configObsolete := false
+	if blobHash != "" {
+		expectedID := videoJobID(owner, digest(blobHash+"transcode"+mediaCfg.s("height")))
+		configObsolete = j.s("id") != expectedID
+	}
+	j["configObsolete"] = configObsolete
+	st := j.s("status")
+	if st == "failed" || st == "paused" {
+		blocked := ""
+		switch {
+		case !transcodeEnabled:
+			blocked = "transcode_disabled"
+		case sourceState == "trashed":
+			blocked = "source_trashed"
+		case sourceState == "missing":
+			blocked = "source_missing"
+		case configObsolete:
+			blocked = "config_obsolete"
+		}
+		j["canRetry"] = blocked == ""
+		if blocked != "" {
+			j["retryBlockedReason"] = blocked
+		}
+	}
 }
 
 type remoteTransferStats struct {

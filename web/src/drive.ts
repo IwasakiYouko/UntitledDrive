@@ -262,7 +262,7 @@ function versions(x:Entry){
  return data.length?data.map(v=>{
  const key=v.id||v.versionId,pathV=path+'/'+id(key)
  const act=(label:string,fn:Action)=>btn(label,()=>ask(label,x.name,async()=>{await fn();d.close();await refresh()}))
- return card(facts(v),row(btn('预览|Preview|プレビュー',()=>openPreview({...x,previewVersion:key},[])),btn(downloadText,()=>download(content(x,'download')+query({versionId:key}),x.name)),act(restore,()=>post(pathV+'/restore')),act(remove,()=>del(pathV))))
+ return card(facts(v),row(btn('预览|Preview|プレビュー',()=>openPreview({...x,previewVersion:key,previewVersionIsHistorical:!v.current},[])),btn(downloadText,()=>download(content(x,'download')+query({versionId:key}),x.name)),act(restore,()=>post(pathV+'/restore')),act(remove,()=>del(pathV))))
  }):[hint(empty)]
  })
 }

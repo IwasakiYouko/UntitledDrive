@@ -6112,3 +6112,186 @@ func TestFileTreeRealtimeSyncAndCursorIsolation(t *testing.T) {
 		t.Fatalf("logout must evict ?files=1 SSE with auth_invalid, got ok=%v frame=%+v", ok, evictA)
 	}
 }
+
+func TestTranscodeRetryAndVersionConsistency(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieUser := seedUserSession(d, "tx-user", "user", 64<<20)
+	cookieSuper := seedUserSession(d, "tx-super", "superadmin", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	d.rows(`update settings set vals=vals||'{"transcode":true,"height":1080}'::jsonb where section='media'`)
+
+	origRunner := transcodeRunner
+	t.Cleanup(func() { transcodeRunner = origRunner })
+
+	upload := func(name string, data []byte, overwrite bool) M {
+		b, ct := multipartBody(t, "", name, data)
+		u := "/api/v1/files"
+		if overwrite {
+			u += "?conflict=overwrite"
+		}
+		rec := callDrive("POST", u, cookieUser, b, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s overwrite=%v failed: %d %s", name, overwrite, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	findJob := func(jobID string) M {
+		rec := callDrive("GET", "/api/v1/admin/jobs", cookieSuper, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET /admin/jobs failed: %d %s", rec.Code, rec.Body.String())
+		}
+		items, _ := decodeJSON(t, rec)["items"].([]any)
+		for _, raw := range items {
+			m := M(raw.(map[string]any))
+			if m.s("id") == jobID {
+				return m
+			}
+		}
+		t.Fatalf("job %s not found in /admin/jobs", jobID)
+		return nil
+	}
+
+	// 1. Upload v1 and queue transcode; explicit versionId matches v1 and /admin/jobs reports sourceState=current.
+	v1Bytes := []byte("synthetic-hevc-stream-v1-payload")
+	v1 := upload("clip.mkv", v1Bytes, false)
+	fileID, v1ID := v1.s("id"), v1.s("versionId")
+	q1Rec := callDrive("GET", "/api/v1/files/"+fileID+"/preview?mode=transcode", cookieUser, nil, nil)
+	if q1Rec.Code != 503 {
+		t.Fatalf("v1 transcode enqueue expected 503, got %d %s", q1Rec.Code, q1Rec.Body.String())
+	}
+	q1 := decodeJSON(t, q1Rec)
+	v1Job := q1.s("jobId")
+	if q1.s("code") != "transcoding" || q1.s("status") != "queued" || q1.s("versionId") != v1ID || v1Job == "" {
+		t.Fatalf("unexpected v1 queue payload: %v", q1)
+	}
+	j1Cur := findJob(v1Job)
+	if j1Cur.s("sourceState") != "current" || j1Cur.s("fileName") != "clip.mkv" || j1Cur.s("versionId") != v1ID || j1Cur.s("ownerUsername") != "tx-user" {
+		t.Fatalf("expected v1 job attributed as current version, got %v", j1Cur)
+	}
+
+	// 2. Upload v2 (same filename, different content) while v1 remains historical; fail and retry v1's old job.
+	v2Bytes := []byte("synthetic-hevc-stream-v2-different-payload")
+	v2 := upload("clip.mkv", v2Bytes, true)
+	v2ID := v2.s("versionId")
+	if v2ID == "" || v2ID == v1ID {
+		t.Fatalf("expected distinct v2 versionId, got v1=%q v2=%q", v1ID, v2ID)
+	}
+	transcodeRunner = func(ctx context.Context, input, output, mode string, height int64) {
+		fail(500, "conversion", "合成临时转码错误")
+	}
+	if !runOneTranscodeJob(d) {
+		t.Fatal("expected worker to process v1Job")
+	}
+	j1Hist := findJob(v1Job)
+	if j1Hist.s("status") != "failed" || j1Hist.s("sourceState") != "historical" || j1Hist.s("versionId") != v1ID || j1Hist.s("currentVersionId") != v2ID || !j1Hist.b("canRetry") {
+		t.Fatalf("expected failed v1Job attributed as retryable historical version, got %v", j1Hist)
+	}
+	// /resume must not bypass /retry on a failed job.
+	if badResume := callDrive("POST", "/api/v1/admin/jobs/"+v1Job+"/resume", cookieSuper, strings.NewReader("{}"), jsonHdr); badResume.Code != 409 {
+		t.Fatalf("resume on failed job expected 409, got %d %s", badResume.Code, badResume.Body.String())
+	}
+	if retV1 := callDrive("POST", "/api/v1/admin/jobs/"+v1Job+"/retry", cookieSuper, strings.NewReader("{}"), jsonHdr); retV1.Code != 200 || decodeJSON(t, retV1).s("status") != "queued" {
+		t.Fatalf("retry historical v1Job expected 200 queued, got %d %s", retV1.Code, retV1.Body.String())
+	}
+	transcodeRunner = func(ctx context.Context, input, output, mode string, height int64) {
+		must(os.WriteFile(output, []byte("v1-transcoded-mp4-output"), 0600))
+	}
+	if !runOneTranscodeJob(d) {
+		t.Fatal("expected worker to complete retried v1Job")
+	}
+	// Retried v1 output serves explicit ?versionId=v1 ONLY and NEVER replaces current v2 preview.
+	histPrev := callDrive("GET", "/api/v1/files/"+fileID+"/preview?versionId="+v1ID+"&mode=transcode", cookieUser, nil, nil)
+	if histPrev.Code != 200 || histPrev.Body.String() != "v1-transcoded-mp4-output" {
+		t.Fatalf("historical v1 preview expected 200 v1 output, got %d %q", histPrev.Code, histPrev.Body.String())
+	}
+	curPrev := callDrive("GET", "/api/v1/files/"+fileID+"/preview?mode=transcode", cookieUser, nil, nil)
+	if curPrev.Code != 503 {
+		t.Fatalf("current v2 preview must not serve v1 output, expected 503 transcoding, got %d %q", curPrev.Code, curPrev.Body.String())
+	}
+	q2 := decodeJSON(t, curPrev)
+	v2Job := q2.s("jobId")
+	if q2.s("code") != "transcoding" || q2.s("status") != "queued" || q2.s("versionId") != v2ID || v2Job == "" || v2Job == v1Job {
+		t.Fatalf("unexpected v2 queue payload: %v", q2)
+	}
+
+	// 3. Mid-execution source removal (trashing file while v2Job is running): worker must discard output and fail.
+	v2Hash := digest(digest(string(v2Bytes)) + "transcode1080")
+	transcodeRunner = func(ctx context.Context, input, output, mode string, height int64) {
+		must(os.WriteFile(output, []byte("v2-should-be-discarded"), 0600))
+		if delRec := callDrive("DELETE", "/api/v1/files/"+fileID, cookieUser, nil, nil); delRec.Code != 204 {
+			t.Fatalf("mid-transcode trash failed: %d %s", delRec.Code, delRec.Body.String())
+		}
+	}
+	if !runOneTranscodeJob(d) {
+		t.Fatal("expected worker to process v2Job")
+	}
+	if exists(filepath.Join(derivatives(), v2Hash+".mp4")) {
+		t.Fatal("mid-run trashed file must not leave derivative output on disk")
+	}
+	j2Trash := findJob(v2Job)
+	if j2Trash.s("status") != "failed" || j2Trash.s("sourceState") != "trashed" || j2Trash.b("canRetry") || j2Trash.s("retryBlockedReason") != "source_trashed" || !strings.Contains(j2Trash.s("error"), "转码期间") {
+		t.Fatalf("expected mid-run trashed job failed & non-retryable, got %v", j2Trash)
+	}
+	if retTrash := callDrive("POST", "/api/v1/admin/jobs/"+v2Job+"/retry", cookieSuper, strings.NewReader("{}"), jsonHdr); retTrash.Code != 409 || decodeJSON(t, retTrash).s("code") != "transcode_source_trashed" {
+		t.Fatalf("retry trashed job expected 409 transcode_source_trashed, got %d %s", retTrash.Code, retTrash.Body.String())
+	}
+
+	// 4. Restore file, remove historical version v1, verify explicit v1 returns 404 and missing-source retry is rejected.
+	if restRec := callDrive("POST", "/api/v1/files/"+fileID+"/restore", cookieUser, strings.NewReader("{}"), jsonHdr); restRec.Code != 200 {
+		t.Fatalf("restore file expected 200, got %d %s", restRec.Code, restRec.Body.String())
+	}
+	if delVer := callDrive("DELETE", "/api/v1/files/"+fileID+"/versions/"+v1ID, cookieUser, nil, nil); delVer.Code != 204 {
+		t.Fatalf("delete historical v1 expected 204, got %d %s", delVer.Code, delVer.Body.String())
+	}
+	if gonePrev := callDrive("GET", "/api/v1/files/"+fileID+"/preview?versionId="+v1ID+"&mode=transcode", cookieUser, nil, nil); gonePrev.Code != 404 {
+		t.Fatalf("deleted historical version preview expected 404, got %d", gonePrev.Code)
+	}
+	// Simulate v1Job being failed after v1 was removed -> retry must be rejected with transcode_source_missing.
+	d.rows("update jobs set status='failed',error='原文件版本已移除' where id=$1", v1Job)
+	j1Miss := findJob(v1Job)
+	if j1Miss.s("sourceState") != "missing" || j1Miss.b("canRetry") || j1Miss.s("retryBlockedReason") != "source_missing" {
+		t.Fatalf("expected removed-version job marked missing & non-retryable, got %v", j1Miss)
+	}
+	if retMiss := callDrive("POST", "/api/v1/admin/jobs/"+v1Job+"/retry", cookieSuper, strings.NewReader("{}"), jsonHdr); retMiss.Code != 409 || decodeJSON(t, retMiss).s("code") != "transcode_source_missing" {
+		t.Fatalf("retry missing-source job expected 409 transcode_source_missing, got %d %s", retMiss.Code, retMiss.Body.String())
+	}
+
+	// 5. Still-live failed job (v2Job after restore) is NOT auto-requeued on preview GET (returns failed + jobError),
+	// whereas a stale-source failed job or cancelled job IS cleanly rebound & re-queued when a live blob with identical content is requested.
+	liveFailRec := callDrive("GET", "/api/v1/files/"+fileID+"/preview?mode=transcode", cookieUser, nil, nil)
+	liveFail := decodeJSON(t, liveFailRec)
+	if liveFailRec.Code != 503 || liveFail.s("status") != "failed" || liveFail.s("versionId") != v2ID || liveFail.s("jobError") == "" {
+		t.Fatalf("still-live failed job expected 503 status=failed with jobError, got %d %v", liveFailRec.Code, liveFail)
+	}
+	// Remove cached v1 derivative and re-upload identical v1 bytes as a new live file -> stale failed v1Job rebounds to new live blob and queues.
+	v1Hash := digest(digest(string(v1Bytes)) + "transcode1080")
+	_ = os.Remove(filepath.Join(derivatives(), v1Hash+".mp4"))
+	reup := upload("reupload.mkv", v1Bytes, false)
+	reupID, reupVer := reup.s("id"), reup.s("versionId")
+	reupBlob := d.one("select blob from tree where id=$1", reupID).s("blob")
+	qReup := decodeJSON(t, callDrive("GET", "/api/v1/files/"+reupID+"/preview?mode=transcode", cookieUser, nil, nil))
+	if qReup.s("jobId") != v1Job || qReup.s("status") != "queued" || qReup.s("versionId") != reupVer {
+		t.Fatalf("stale-source failed job must rebind and re-queue for new live blob, got %v", qReup)
+	}
+	if gotSrc := d.one("select source from jobs where id=$1", v1Job).s("source"); gotSrc != reupBlob {
+		t.Fatalf("v1Job source not rebound to live blob: got %q want %q", gotSrc, reupBlob)
+	}
+	// Cancelling and previewing again must also recover from cancelled without permanent deadlock.
+	if canRec := callDrive("POST", "/api/v1/admin/jobs/"+v1Job+"/cancel", cookieSuper, strings.NewReader("{}"), jsonHdr); canRec.Code != 200 {
+		t.Fatalf("cancel v1Job expected 200, got %d %s", canRec.Code, canRec.Body.String())
+	}
+	qAfterCancel := decodeJSON(t, callDrive("GET", "/api/v1/files/"+reupID+"/preview?mode=transcode", cookieUser, nil, nil))
+	if qAfterCancel.s("jobId") != v1Job || qAfterCancel.s("status") != "queued" {
+		t.Fatalf("cancelled transcode job must re-queue on explicit preview request, got %v", qAfterCancel)
+	}
+
+	// 6. Changing media.height invalidates old job ID (configObsolete=true -> 409 transcode_obsolete on retry).
+	d.rows(`update settings set vals=vals||'{"height":480}'::jsonb where section='media'`)
+	j2Obs := findJob(v2Job)
+	if !j2Obs.b("configObsolete") || j2Obs.b("canRetry") || j2Obs.s("retryBlockedReason") != "config_obsolete" {
+		t.Fatalf("expected height-changed v2Job marked configObsolete, got %v", j2Obs)
+	}
+	if retObs := callDrive("POST", "/api/v1/admin/jobs/"+v2Job+"/retry", cookieSuper, strings.NewReader("{}"), jsonHdr); retObs.Code != 409 || decodeJSON(t, retObs).s("code") != "transcode_obsolete" {
+		t.Fatalf("retry height-obsolete job expected 409 transcode_obsolete, got %d %s", retObs.Code, retObs.Body.String())
+	}
+}

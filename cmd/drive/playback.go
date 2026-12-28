@@ -102,6 +102,64 @@ func hls(ctx context.Context, input, work string) {
 		fail(415, "hls", "该媒体无法转封装为 HLS")
 	}
 }
+var transcodeRunner = convertMedia
+
+func lookupTranscodeSource(d *db, blobID, owner string) M {
+	if blobID == "" {
+		return nil
+	}
+	return d.one("select b.id blob,b.hash,b.pool,b.size from blobs b join versions v on v.blob=b.id join tree t on v.file=t.id where b.id=$1 and not t.trashed and ($2='' or t.owner=$2) limit 1", blobID, owner)
+}
+
+func lookupTrashedTranscodeSource(d *db, blobID, owner string) M {
+	if blobID == "" {
+		return nil
+	}
+	return d.one(`select t.id "fileId",t.name "fileName",v.id "versionId",b.hash "blobHash"
+		from blobs b join versions v on v.blob=b.id join tree t on v.file=t.id
+		where b.id=$1 and t.trashed and ($2='' or t.owner=$2) order by v.seq desc limit 1`, blobID, owner)
+}
+
+func (c *request) validateTranscodeRetry(job M) {
+	cfg := c.settings("media")
+	if !cfg.b("transcode") {
+		fail(415, "transcode_disabled", "管理员尚未开启完整转码")
+	}
+	b := lookupTranscodeSource(c.db, job.s("source"), job.s("target"))
+	if b == nil {
+		if lookupTrashedTranscodeSource(c.db, job.s("source"), job.s("target")) != nil {
+			fail(409, "transcode_source_trashed", "原文件已移入回收站，请先还原后再重试转码")
+		}
+		fail(409, "transcode_source_missing", "原文件版本已移除或不存在，无法重试该旧转码任务；若已上传新版本，请直接预览最新文件")
+	}
+	hash := digest(b.s("hash") + "transcode" + cfg.s("height"))
+	if job.s("id") != videoJobID(job.s("target"), hash) {
+		fail(409, "transcode_obsolete", "转码分辨率设置已变更，旧任务已失效，请取消旧任务并从最新预览重新触发")
+	}
+}
+
+func transcodeFailureMessage(v any) string {
+	p, ok := v.(problem)
+	if !ok {
+		return "视频转换失败"
+	}
+	switch p.code {
+	case "transcode_disabled", "transcode_source_missing", "transcode_source_trashed", "transcode_obsolete":
+		if p.msg != "" {
+			return p.msg
+		}
+	case "readonly":
+		return "默认存储池当前只读，无法写入转码缓存"
+	case "offline", "mount":
+		return "默认存储池不可用或挂载异常，无法继续转码"
+	case "conversion":
+		if p.msg != "" {
+			return p.msg
+		}
+	}
+	return "视频转换失败"
+}
+
 // Queue slots belong to the file owner. The output cache remains content-addressed.
 func videoJobID(owner, hash string) string {
 	if owner == "" {
@@ -126,14 +184,112 @@ func (c *request) queueVideo(f, cfg M) M {
 	hash := digest(f.s("hash") + "transcode" + cfg.s("height"))
 	key := videoJobID(owner, hash)
 	c.checkVideoSlot(owner, key)
-	j := require(c.one(`insert into jobs(id,kind,source,target) values($1,'transcode',$2,$3)
-		on conflict(id) do update set status=case when jobs.status='done' then 'queued' else jobs.status end,
-		source=case when jobs.status='done' then excluded.source else jobs.source end
-		where jobs.kind=excluded.kind and jobs.target=excluded.target returning status`, key, f.s("blob"), owner))
+	blobID := f.s("blob")
+	existing := c.one("select id,kind,source,target,status,error from jobs where id=$1", key)
+	var j M
+	if existing == nil {
+		j = require(c.one(`insert into jobs(id,kind,source,target) values($1,'transcode',$2,$3) returning status,error`, key, blobID, owner))
+	} else {
+		if existing.s("kind") != "transcode" || existing.s("target") != owner {
+			conflict()
+		}
+		st := existing.s("status")
+		oldLive := existing.s("source") == blobID || lookupTranscodeSource(c.db, existing.s("source"), owner) != nil
+		switch {
+		case st == "done" || st == "cancelled" || (st == "failed" && !oldLive):
+			j = require(c.one(`update jobs set status='queued',source=$2,error='',updated=now() where id=$1 and kind='transcode' and target=$3 returning status,error`, key, blobID, owner))
+		case (st == "queued" || st == "paused") && !oldLive:
+			j = require(c.one(`update jobs set source=$2,updated=now() where id=$1 and kind='transcode' and target=$3 returning status,error`, key, blobID, owner))
+		default:
+			j = existing
+		}
+	}
 	c.status = 503
 	c.w.Header().Set("Retry-After", "5")
-	return M{"code": "transcoding", "message": "正在后台准备视频，请稍后重试", "jobId": key, "status": j.s("status")}
+	resp := M{"code": "transcoding", "message": "正在后台准备视频，请稍后重试", "jobId": key, "status": j.s("status")}
+	if ver := f.s("versionId"); ver != "" {
+		resp["versionId"] = ver
+	}
+	if j.s("status") == "failed" && j.s("error") != "" {
+		resp["jobError"] = j.s("error")
+	}
+	return resp
 }
+
+func runOneTranscodeJob(d *db) (ran bool) {
+	if !d.one("select pg_try_advisory_lock(915281) ok").b("ok") {
+		return false
+	}
+	defer func() {
+		defer func() { recover() }()
+		d.rows("select pg_advisory_unlock(915281)")
+	}()
+	j := d.one("update jobs set status='running',updated=now() where id=(select id from jobs where kind='transcode' and status in ('queued','running') order by created limit 1 for update skip locked) returning *")
+	if j == nil {
+		return false
+	}
+	ran = true
+	defer func() {
+		if v := recover(); v != nil {
+			d.rows("update jobs set status='failed',error=$2,updated=now() where id=$1 and status='running' and source=$3", j.s("id"), transcodeFailureMessage(v), j.s("source"))
+		}
+	}()
+	cfg := d.settings("media")
+	if !cfg.b("transcode") {
+		fail(415, "transcode_disabled", "管理员已关闭完整转码，任务已停止")
+	}
+	b := lookupTranscodeSource(d, j.s("source"), j.s("target"))
+	if b == nil {
+		fail(404, "transcode_source_missing", "原文件版本已移除或移入回收站，无法继续转码")
+	}
+	hash := digest(b.s("hash") + "transcode" + cfg.s("height"))
+	if j.s("id") != videoJobID(j.s("target"), hash) {
+		fail(409, "transcode_obsolete", "转码分辨率设置已变更，旧任务已失效，请从最新预览重新触发")
+	}
+	d.checkPool("default", true)
+	inPath, cleanup := d.materialize(b)
+	defer cleanup()
+	converter <- struct{}{}
+	defer func() { <-converter }()
+	releaseUse := acquireDerivativeUse(hash + ".mp4")
+	defer releaseUse()
+	dir := derivatives()
+	must(os.MkdirAll(dir, 0700))
+	tmp := filepath.Join(dir, "tmp-"+id()+".mp4")
+	defer os.Remove(tmp)
+	ctx, stop := context.WithTimeout(context.Background(), 2*time.Hour)
+	defer stop()
+	transcodeRunner(ctx, inPath, tmp, "transcode", min(cfg.n("height"), 720))
+	st, e := os.Stat(tmp)
+	must(e)
+	if st.Size() <= 0 || st.Size() >= 4294967296 || st.Size() > cfg.n("cacheBytes") {
+		fail(413, "conversion", "转码输出超出预览缓存上限")
+	}
+	if d.one("select id from jobs where id=$1 and status='running' and source=$2", j.s("id"), j.s("source")) == nil {
+		return true
+	}
+	cfgNow := d.settings("media")
+	if !cfgNow.b("transcode") {
+		fail(415, "transcode_disabled", "转码期间管理员已关闭完整转码，已中止写入结果")
+	}
+	bNow := lookupTranscodeSource(d, j.s("source"), j.s("target"))
+	if bNow == nil {
+		fail(404, "transcode_source_missing", "转码期间原文件版本已移除或移入回收站，已中止写入结果")
+	}
+	hashNow := digest(bNow.s("hash") + "transcode" + cfgNow.s("height"))
+	if hashNow != hash || j.s("id") != videoJobID(j.s("target"), hashNow) {
+		fail(409, "transcode_obsolete", "转码期间分辨率设置已变更，旧任务已失效，已中止写入结果")
+	}
+	if st.Size() > cfgNow.n("cacheBytes") {
+		fail(413, "conversion", "转码输出超出预览缓存上限")
+	}
+	d.checkPool("default", true)
+	must(os.Rename(tmp, filepath.Join(dir, hash+".mp4")))
+	cachePrune(dir, cfgNow.n("cacheBytes"))
+	d.rows("update jobs set status='done',updated=now(),done=1,error='' where id=$1 and status='running' and source=$2", j.s("id"), j.s("source"))
+	return true
+}
+
 func videoWorker() {
 	for {
 		time.Sleep(2 * time.Second)
@@ -141,52 +297,7 @@ func videoWorker() {
 			defer func() { recover() }()
 			d := connect()
 			defer d.close()
-			if !d.one("select pg_try_advisory_lock(915281) ok").b("ok") {
-				return
-			}
-			j := d.one("update jobs set status='running',updated=now() where id=(select id from jobs where kind='transcode' and status in ('queued','running') order by created limit 1 for update skip locked) returning *")
-			if j == nil {
-				return
-			}
-			defer func() {
-				if recover() != nil {
-					d.rows("update jobs set status='failed',error='视频转换失败',updated=now() where id=$1 and status='running'", j.s("id"))
-				}
-			}()
-			cfg := d.settings("media")
-			if !cfg.b("transcode") {
-				deny()
-			}
-			b := require(d.one("select b.id blob,b.hash,b.pool,b.size from blobs b join versions v on v.blob=b.id join tree t on v.file=t.id where b.id=$1 and not t.trashed and ($2='' or t.owner=$2) limit 1", j.s("source"), j.s("target")))
-			hash := digest(b.s("hash") + "transcode" + cfg.s("height"))
-			if j.s("id") != videoJobID(j.s("target"), hash) {
-				conflict()
-			}
-			d.checkPool("default", true)
-			inPath, cleanup := d.materialize(b)
-			defer cleanup()
-			converter <- struct{}{}
-			defer func() { <-converter }()
-			releaseUse := acquireDerivativeUse(hash + ".mp4")
-			defer releaseUse()
-			dir := derivatives()
-			must(os.MkdirAll(dir, 0700))
-			tmp := filepath.Join(dir, "tmp-"+id()+".mp4")
-			defer os.Remove(tmp)
-			ctx, stop := context.WithTimeout(context.Background(), 2*time.Hour)
-			defer stop()
-			convertMedia(ctx, inPath, tmp, "transcode", min(cfg.n("height"), 720))
-			st, e := os.Stat(tmp)
-			must(e)
-			if st.Size() <= 0 || st.Size() >= 4294967296 || st.Size() > cfg.n("cacheBytes") {
-				conflict()
-			}
-			if d.one("select id from jobs where id=$1 and status='running'", j.s("id")) == nil {
-				return
-			}
-			must(os.Rename(tmp, filepath.Join(dir, hash+".mp4")))
-			cachePrune(dir, cfg.n("cacheBytes"))
-			d.rows("update jobs set status='done',updated=now(),done=1,error='' where id=$1 and status='running'", j.s("id"))
+			runOneTranscodeJob(d)
 		}()
 	}
 }

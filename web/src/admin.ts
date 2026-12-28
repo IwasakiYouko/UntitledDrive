@@ -251,17 +251,75 @@ function jobActionButtons(j:Data,onUpdated:()=>void):HTMLElement[]{
  const out:HTMLElement[]=[]
  if(!root()||['done','cancelled'].includes(String(j.status||'')))return out
  const item='/admin/jobs/'+id(String(j.id))
- const labelFor=()=>statusName(String(j.kind||''))+' · '+String(j.sourceName||j.source)+' → '+String(j.targetName||j.target)
- const act=(name:string,op:string,cls='')=>btn(name,()=>ask(name,labelFor(),async()=>{
+ const isTranscode=String(j.kind||'')==='transcode'
+ const labelFor=(op:string)=>{
+  if(isTranscode){
+   const baseLabel=statusName('transcode')+' · '+String(j.fileName||j.source||j.id)+(j.ownerUsername?'（'+String(j.ownerUsername)+'）':'')
+   if(String(j.sourceState||'')==='historical'&&(op==='retry'||op==='resume')){
+    return baseLabel+' — '+t('注意：此任务对应的是较早的历史版本，文件已有更新的当前版本；重试仅为该历史版本生成预览，不会替换当前版本的预览。|Note: this job targets an older historical version while a newer current version exists; retrying only prepares that historical version and will not replace the current version preview.|注意：このタスクは古い履歴バージョン向けです（新しい最新版があります）。再試行しても履歴バージョンのみに使われ、最新版のプレビューは置き換わりません。')
+   }
+   return baseLabel
+  }
+  return statusName(String(j.kind||''))+' · '+String(j.sourceName||j.source)+' → '+String(j.targetName||j.target)
+ }
+ const act=(name:string,op:string,cls='')=>btn(name,()=>ask(name,labelFor(op),async()=>{
   await post(item+'/'+op)
   onUpdated()
   queueMicrotask(()=>toast(t(jobOpToast[op]||done)))
  }),cls)
- if(j.status==='failed')out.push(act('重新排队重试|Retry job|再試行','retry','primary'))
- else if(j.status==='paused')out.push(act('继续|Resume|再開','resume','primary'))
- else out.push(act('暂停|Pause|一時停止','pause','outline'))
+ const allowQueue=!isTranscode||j.canRetry!==false
+ if(j.status==='failed'){
+  if(allowQueue)out.push(act('重新排队重试|Retry job|再試行','retry','primary'))
+ }else if(j.status==='paused'){
+  if(allowQueue)out.push(act('继续|Resume|再開','resume','primary'))
+ }else out.push(act('暂停|Pause|一時停止','pause','outline'))
  out.push(act('取消|Cancel|中止','cancel','danger'))
  return out
+}
+function transcodeSourceBadge(stateVal:string){
+ if(stateVal==='current')return h('span','stateTag poolTag','● '+t('当前版本|Current version|現在のバージョン'))
+ if(stateVal==='historical')return h('span','stateTag warn poolTag','↺ '+t('历史版本（非当前）|Historical version (superseded)|履歴バージョン（最新版ではない）'))
+ if(stateVal==='trashed')return h('span','stateTag bad poolTag','! '+t('原文件在回收站|Source in Trash|ゴミ箱に移動済み'))
+ return h('span','stateTag bad poolTag','⊘ '+t('原版本已移除|Source version removed|元バージョン削除済み'))
+}
+function transcodeJobProgress(j:Data){
+ if(String(j.kind||'')!=='transcode')return null
+ const st=String(j.status||'')
+ const ss=String(j.sourceState||'missing')
+ const fileLabel=String(j.fileName||j.source||j.id)
+ const ownerPart=j.ownerUsername?'（'+String(j.ownerUsername)+'）':''
+ const parts:Child[]=[]
+ if(j.ownerUsername)parts.push(hint(t(labels.ownerUsername)+'：'+String(j.ownerUsername)))
+ if(j.versionId)parts.push(hint(t(labels.versionId)+'：'+String(j.versionId)))
+ if(ss==='historical'&&j.currentVersionId&&j.currentVersionId!==j.versionId){
+  parts.push(hint(t(labels.currentVersionId)+'：'+String(j.currentVersionId)))
+ }
+ if(j.updated)parts.push(hint(t(labels.updatedAt)+'：'+date(String(j.updated))))
+ const box=h('div','stack jobBox',
+  row(h('strong','wrap',statusName('transcode')+'：'+fileLabel+ownerPart),jobBadge(st),transcodeSourceBadge(ss)),
+  parts.length?h('div','row poolFacts',...parts):null
+ )
+ if(ss==='historical'){
+  box.append(hint('此任务绑定的是较早的历史版本，该文件当前已有更新版本；转码缓存按内容哈希独立存放，该任务结果仅用于对应历史版本预览，绝不会覆盖或替换当前版本预览。|This job is bound to an older historical version while the file has a newer current version. Transcode outputs are content-addressed, so its result serves only that historical version and never overwrites the current version preview.|このタスクは古い履歴バージョンに紐づいており、ファイルには新しい最新版があります。変換キャッシュは内容ハッシュ別に管理されるため、結果は履歴バージョンのみに使われ最新版のプレビューを上書きしません。'))
+ }else if(ss==='trashed'){
+  box.append(hint('原文件当前位于回收站，无法继续或重试转码；如需处理，请先还原原文件后再重试，或取消该任务。|The source file is in Trash and cannot be transcoded. Restore the file first before retrying, or cancel this job.|元ファイルがゴミ箱にあるため変換できません。復元してから再試行するか、このタスクを中止してください。'))
+ }else if(ss==='missing'){
+  box.append(hint(st==='done'||st==='cancelled'
+   ?'该任务原对应的文件版本现已移除或被版本上限淘汰（不影响当前版本预览）。|The file version originally targeted by this job has since been removed or evicted (does not affect the current version preview).|このタスクが対象としていたバージョンは現在削除または整理済みです（最新版のプレビューには影響しません）。'
+   :'该任务对应的源文件版本已移除或被版本上限淘汰，无法继续或重试；若文件已上传新版本，请直接预览最新文件触发新版本转码，并可取消此旧任务。|The source version for this job was removed or evicted and cannot run or be retried. If a newer version was uploaded, preview the latest file to trigger transcoding for it, and cancel this stale job.|元のバージョンは削除または世代上限で整理されたため実行・再試行できません。最新版をプレビューして新しい変換を開始し、この古いタスクは中止してください。'))
+ }
+ if(j.configObsolete&&st!=='done'&&st!=='cancelled'){
+  box.append(hint('站点转码分辨率设置（media.height）已变更，旧任务标识不再匹配当前设置，无法重试；请取消旧任务并从文件预览重新触发。|Site transcode height (media.height) has changed so this job is obsolete and cannot be retried. Cancel it and re-trigger from file preview.|サイトの変換解像度設定（media.height）が変更されたためこのタスクは無効になりました。中止してファイルプレビューから再度開始してください。'))
+ }
+ if(j.transcodeEnabled===false&&st!=='done'&&st!=='cancelled'){
+  box.append(hint('管理员已关闭完整转码，当前无法执行或重试；如需启用请在 A7 媒体设置中开启。|Full transcoding is disabled by the administrator. Enable it in A7 Media settings before retrying.|管理者により完全再エンコードが無効化されています。再試行するには A7 メディア設定で有効にしてください。'))
+ }
+ if(st==='failed'){
+  const errBox=h('p','error snapAlert',String(j.error||t('视频转换失败|Video conversion failed|動画変換に失敗しました')))
+  errBox.setAttribute('role','alert')
+  box.append(errBox)
+ }
+ return box
 }
 function poolJobProgress(j:Data,compact=false){
  const kind=String(j.kind||'')
@@ -1771,7 +1829,7 @@ function records(key:string){
  ):null
  const relatedJobs=key==='pools'?activePoolJobs.filter(j=>j.source===r.id||j.target===r.id).map(j=>poolJobProgress(j,true)):[]
  const poolRetireEl=key==='pools'&&r.retire&&typeof r.retire==='object'?retireReadinessBox(r,r.retire as Data):null
- const jobBlock=key==='jobs'?poolJobProgress(r,false):null
+ const jobBlock=key==='jobs'?(r.kind==='transcode'?transcodeJobProgress(r):poolJobProgress(r,false)):null
  const cardEl=card(
   poolHead||(jobBlock?null:row(key==='users'&&userAvatar(r,'userAvatar'),h('strong','wrap',String(r.username||r.name||r.action||r.section||statusName(String(r.kind||''))||r.id)),hint(statusName(r.status||r.role||date(r.createdAt||r.created))),tag)),
   jobBlock,
