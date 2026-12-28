@@ -1352,12 +1352,40 @@ function formatPoolWeightText(p:Data){
  const num=Math.max(1,Number(p.weight||1))
  if(wm==='manual')return `${t(labels.weight)}：${t('手动|Manual|手動')} ${num}`
  if(typeof p.effectiveWeightBytes==='number'&&p.effectiveWeightBytes>0){
-  return `${t(labels.weight)}：${t('自动（按当前可写 %s）|Auto (writable %s)|自動（書き込み可能 %s）').replace('%s',size(p.effectiveWeightBytes))}`
+  return `${t(labels.weight)}：${t('自动（按当前可写 %s；回退备用值 %n）|Auto (writable %s; fallback %n)|自動（書き込み可能 %s・予備値 %n）').replace('%s',size(p.effectiveWeightBytes)).replace('%n',String(num))}`
  }
  if(p.canWrite===true&&p.writable==null){
-  return `${t(labels.weight)}：${t('自动（物理可写未知，暂沿用数值 %s）|Auto (writable unknown, fallback %s)|自動（容量不明のため数値 %s）').replace('%s',String(num))}`
+  return `${t(labels.weight)}：${t('自动（物理可写未知，暂沿用备用值 %n）|Auto (writable unknown, fallback %n)|自動（容量不明のため予備値 %n）').replace('%n',String(num))}`
  }
- return `${t(labels.weight)}：${t('自动（按当前可写容量）|Auto (by current writable capacity)|自動（現在の書き込み可能容量）')}`
+ return `${t(labels.weight)}：${t('自动（按当前可写容量；回退备用值 %n）|Auto (by current writable capacity; fallback %n)|自動（現在の書き込み可能容量・予備値 %n）').replace('%n',String(num))}`
+}
+function tierWeightFallbackText(poolIds:string[],allPools:Data[],allowAllWhenEmpty:boolean){
+ const cands=poolIds.length>0
+  ?allPools.filter(p=>poolIds.includes(String(p.id||'')))
+  :(allowAllWhenEmpty?allPools:[])
+ const writable=cands.filter(p=>p.canWrite===true)
+ if(writable.length<2)return ''
+ let hasAuto=false,hasManual=false,hasUnknownAuto=false
+ for(const p of writable){
+  if(p.weightMode==='manual'){
+   hasManual=true
+  }else{
+   hasAuto=true
+   if(!(typeof p.effectiveWeightBytes==='number'&&p.effectiveWeightBytes>0))hasUnknownAuto=true
+  }
+ }
+ if(!hasAuto||(!hasManual&&!hasUnknownAuto))return ''
+ const detail=writable.map(p=>{
+  const pname=String(p.name||p.id||'')
+  const num=Math.max(1,Number(p.weight||1))
+  return p.weightMode==='manual'
+   ?`${pname}（${t('手动 %n|manual %n|手動 %n').replace('%n',String(num))}）`
+   :`${pname}（${t('自动→备用值 %n|auto→fallback %n|自動→予備値 %n').replace('%n',String(num))}）`
+ }).join(' / ')
+ if(hasManual){
+  return t('提示：当前规则内混用了「自动」与「手动」可写池，按当前可写容量自动比例暂不生效；新上传实际按各池备用/手动数值权重分配：%s。|Notice: this tier mixes Auto and Manual writable pools, so automatic capacity-proportional allocation is NOT active; new uploads actually use each pool’s fallback/manual numeric weight: %s.|注意：このルールでは「自動」と「手動」の書き込み可能プールが混在しているため、容量比による自動配分は無効です。新規アップロードは各プールの予備／手動数値重みで割り当てられます：%s。').replace('%s',detail)
+ }
+ return t('提示：当前规则内含物理可写容量未知的「自动」可写池，按当前可写容量自动比例暂不生效；新上传实际按各池备用数值权重分配：%s。|Notice: this tier includes an Auto writable pool whose physical writable capacity is unknown, so automatic capacity-proportional allocation is NOT active; new uploads actually use each pool’s stored fallback numeric weight: %s.|注意：このルールには物理書き込み可能容量が不明な「自動」プールが含まれるため、容量比による自動配分は無効です。新規アップロードは各プールの予備数値重みで割り当てられます：%s。').replace('%s',detail)
 }
 function poolRuleSourceLabel(src:unknown){
  if(src==='user')return t('用户指定|User rule|ユーザー指定')
@@ -1439,6 +1467,14 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
    // 1. Site default rule
    const siteSelected:string[]=Array.isArray(siteRule.poolIds)?siteRule.poolIds.map(String):[]
    const sitePicker=buildPoolCheckboxes(poolsList,siteSelected,!canEdit)
+   const siteWeightNotice=h('p','envNotice wrap')
+   const syncSiteWeightNotice=()=>{
+    const msg=tierWeightFallbackText(sitePicker.getSelected(),poolsList,true)
+    siteWeightNotice.textContent=msg
+    siteWeightNotice.hidden=!msg
+   }
+   for(const cb of sitePicker.inputs)cb.onchange=syncSiteWeightNotice
+   syncSiteWeightNotice()
    const siteErr=h('div','error');siteErr.role='alert'
    const siteOps=canEdit?row(
     btn('保存全站默认规则|Save site default|サイト既定を保存',async()=>{
@@ -1462,6 +1498,7 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
     h('h3','',t('全站默认存储池|Site default pools|サイト既定の保存先')),
     h('p','muted wrap',`${t('当前生效|Currently active|現在の適用')}：${formatPoolNamesOrAll(siteRule.poolNames)}`),
     hint('未勾选任何存储池时，全站默认按权重使用全部健康可写存储池；勾选一个或多个存储池时，全站默认仅在这些池中选择。|Leave all unchecked to distribute across all healthy writable pools by weight, or select specific pools for the site default tier.|未選択の場合はすべての正常な書き込み可能プールから重みで選択します。指定した場合は選択プールのみが既定対象になります。'),
+    siteWeightNotice,
     sitePicker.el,
     siteErr,
     siteOps
@@ -1475,11 +1512,16 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
     const picker=buildPoolCheckboxes(poolsList,curIds,false)
     const ovCb=input('allowOverflow','checkbox',curRule?.allowOverflow===true)
     const ovWarn=h('p','envNotice wrap',t(poolOverflowRemoteWarn))
+    const gWeightNotice=h('p','envNotice wrap')
     const syncOv=()=>{
-     const hasPicked=picker.getSelected().length>0
+     const pickedIds=picker.getSelected()
+     const hasPicked=pickedIds.length>0
      ovCb.disabled=!hasPicked
      if(!hasPicked)ovCb.checked=false
      ovWarn.hidden=!(siteHasRemote&&ovCb.checked&&hasPicked)
+     const wmsg=tierWeightFallbackText(pickedIds,poolsList,false)
+     gWeightNotice.textContent=wmsg
+     gWeightNotice.hidden=!wmsg
     }
     for(const cb of picker.inputs)cb.onchange=syncOv
     ovCb.onchange=syncOv
@@ -1489,6 +1531,7 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
      h('strong','wrap',String(g.name||gid)),
      hint('勾选该用户组指定的存储池（留空保存即清除组规则，使成员继承全站默认）。默认不溢出：所选池写满或不可用时拒绝写入而不悄悄改投其他池。|Select pools for this group (leave all unchecked to clear the group rule and inherit site default). By default writes do not overflow to other pools when pinned pools are full or unavailable.|このグループに割り当てるプールを選択します（未選択で保存するとサイト既定を継承します）。既定ではオーバーフローしません。'),
      picker.el,
+     gWeightNotice,
      field('指定池写不下或不可用时改用全站默认（显式溢出）|Fall back to site default when pinned pools cannot accept writes (explicit overflow)|指定プールに書き込めない場合はサイト既定へフォールバック（明示的オーバーフロー）',ovCb),
      ovWarn,
      hint(poolRuleNewOnlyText),
@@ -1575,9 +1618,11 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
        }
       ),'danger')
      ):null
+     const gFallbackMsg=tierWeightFallbackText(gPoolIds,poolsList,false)
      groupsBody.append(card(
       row(h('strong','wrap',gname),h('span','stateTag poolTag',`${mems.length} ${t('人|member(s)|人')}`)),
       h('p','muted wrap',`${t('组存储规则|Group pool rule|グループルール')}：${gRuleText}`),
+      gFallbackMsg&&h('p','envNotice wrap',gFallbackMsg),
       memRow,
       gOps
      ))
@@ -1594,25 +1639,30 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
     h('h3','',t('单用户存储池指定|Per-user pool overrides|個別ユーザー指定')),
     hint('单用户指定优先级高于用户组指定与全站默认；可在「用户与配额」中编辑任意用户的所属组与个人存储池规则。|Per-user rules take precedence over group rules and site default. Edit any user’s group or personal pool rule in Users and quotas.|個別ユーザー指定はグループ指定やサイト既定より優先されます。「ユーザーと容量」から任意のユーザーを編集できます。'),
     ...(userRules.length
-     ?userRules.map(ur=>card(
-      row(
-       h('strong','wrap',String(ur.displayName||ur.username||ur.id)),
-       ur.groupName&&h('span','stateTag unknown poolTag',`${t('组|Group|グループ')}：${String(ur.groupName)}`),
-       h('span','stateTag poolTag',formatPoolNamesOrAll(ur.poolNames)),
-       ur.allowOverflow===true&&h('span','stateTag warn poolTag',t('允许溢出|Overflow on|オーバーフロー可'))
-      ),
-      canEdit&&row(
-       btn('清除个人指定|Clear user override|個別指定を解除',()=>ask(
-        '清除个人存储池指定|Clear per-user pool rule|個別指定を解除',
-        `${String(ur.username||ur.id)} — `+t('清除后将恢复继承所属用户组规则或全站默认（仅影响新上传）。|Clearing restores inheritance from the user’s group or site default (new uploads only).|解除すると所属グループまたはサイト既定を継承します（新規アップロードのみ適用）。'),
-        async()=>{
-         await api('/admin/pool-rules/user/'+id(String(ur.id)),'PUT',{poolIds:[],allowOverflow:false})
-         toast(t('已清除该用户的个人存储池指定|Cleared per-user pool override|個別指定を解除しました'))
-         await afterMutate()
-        }
-       ),'outline')
+     ?userRules.map(ur=>{
+      const urIds:string[]=Array.isArray(ur.poolIds)?ur.poolIds.map(String):[]
+      const urFallbackMsg=tierWeightFallbackText(urIds,poolsList,false)
+      return card(
+       row(
+        h('strong','wrap',String(ur.displayName||ur.username||ur.id)),
+        ur.groupName&&h('span','stateTag unknown poolTag',`${t('组|Group|グループ')}：${String(ur.groupName)}`),
+        h('span','stateTag poolTag',formatPoolNamesOrAll(ur.poolNames)),
+        ur.allowOverflow===true&&h('span','stateTag warn poolTag',t('允许溢出|Overflow on|オーバーフロー可'))
+       ),
+       urFallbackMsg&&h('p','envNotice wrap',urFallbackMsg),
+       canEdit&&row(
+        btn('清除个人指定|Clear user override|個別指定を解除',()=>ask(
+         '清除个人存储池指定|Clear per-user pool rule|個別指定を解除',
+         `${String(ur.username||ur.id)} — `+t('清除后将恢复继承所属用户组规则或全站默认（仅影响新上传）。|Clearing restores inheritance from the user’s group or site default (new uploads only).|解除すると所属グループまたはサイト既定を継承します（新規アップロードのみ適用）。'),
+         async()=>{
+          await api('/admin/pool-rules/user/'+id(String(ur.id)),'PUT',{poolIds:[],allowOverflow:false})
+          toast(t('已清除该用户的个人存储池指定|Cleared per-user pool override|個別指定を解除しました'))
+          await afterMutate()
+         }
+        ),'outline')
+       )
       )
-     ))
+     })
      :[hint('当前没有单独指定存储池的用户（全部用户正按所属用户组或全站默认落盘）。|No users have direct pool overrides (all users follow their group or site default).|個別指定されているユーザーはいません（グループまたはサイト既定に従います）。')])
    )
 
@@ -1671,11 +1721,16 @@ function editUser(u?:Data,onDone?:()=>unknown){
    const picker=buildPoolCheckboxes(poolsList,initDirect,false)
    const ovCb=input('userPoolOverflow','checkbox',pr?.directAllowOverflow===true)
    const ovWarn=h('p','envNotice wrap',t(poolOverflowRemoteWarn))
+   const uWeightNotice=h('p','envNotice wrap')
    const syncOv=()=>{
-    const hasPicked=picker.getSelected().length>0
+    const pickedIds=picker.getSelected()
+    const hasPicked=pickedIds.length>0
     ovCb.disabled=!hasPicked
     if(!hasPicked)ovCb.checked=false
     ovWarn.hidden=!(siteHasRemote&&ovCb.checked&&hasPicked)
+    const wmsg=tierWeightFallbackText(pickedIds,poolsList,false)
+    uWeightNotice.textContent=wmsg
+    uWeightNotice.hidden=!wmsg
    }
    for(const cb of picker.inputs)cb.onchange=syncOv
    ovCb.onchange=syncOv
@@ -1689,6 +1744,7 @@ function editUser(u?:Data,onDone?:()=>unknown){
     field('所属存储用户组（每人最多 1 组）|Storage group (max 1 per user)|所属保存先グループ（最大1つ）',groupSel),
     h('small','muted',t('个人指定存储池（留空则继承所属用户组规则或全站默认）|Direct user pools (leave unchecked to inherit group or site default)|個別指定プール（未選択でグループ・サイト既定を継承）')),
     picker.el,
+    uWeightNotice,
     field('个人指定池写不下或不可用时改用全站默认（显式溢出）|Fall back to site default if personal pools cannot accept writes (explicit overflow)|個別指定プールへ書き込めない場合はサイト既定へフォールバック（明示的オーバーフロー）',ovCb),
     ovWarn,
     hint(poolRuleNewOnlyText),
@@ -2323,14 +2379,17 @@ async function editPool(p?:Data){
  editHints.push(hint(capSummaryParts.join(' · ')))
  let d:HTMLDialogElement|null=null
  const initWeightMode=p.weightMode==='manual'?'manual':'auto'
+ const storedFallbackWeight=Math.max(1,Number(p.weight||1))
  const wmSel=select('weightMode',poolWeightModeChoices,initWeightMode)
- const wIn=input('weight','number',Math.max(1,Number(p.weight||1)));wIn.min='1';wIn.max='1000'
+ const wIn=input('weight','number',storedFallbackWeight);wIn.min='1';wIn.max='1000'
  const wField=field(labels.weight,wIn,initWeightMode==='manual')
+ const wFallbackHint=h('p','muted wrap',t('当前已保存的回退备用数值权重：%n（仅当该池处于混用「自动/手动」的规则档，或物理可写容量未知时才会采用；如需更改备用值，可先切换为「手动」保存后再切回「自动」）。|Stored fallback numeric weight: %n (only used if this pool is in a mixed Auto/Manual tier or has unknown physical writable capacity; to change it, save in Manual mode first and switch back to Auto).|保存済みの予備数値重み：%n（自動／手動の混在ルールや物理容量不明時のフォールバックにのみ使用されます。変更する場合は一度「手動」で保存してから「自動」へ戻してください）。').replace('%n',String(storedFallbackWeight)))
  const syncWeightEdit=()=>{
   const isManual=wmSel.value==='manual'
   wIn.disabled=!isManual
   wIn.required=isManual
   wField.hidden=!isManual
+  wFallbackHint.hidden=isManual
  }
  wmSel.onchange=syncWeightEdit
  syncWeightEdit()
@@ -2348,7 +2407,7 @@ async function editPool(p?:Data){
    return
   }
   await savePool(v)
- },itemField('name','text',p.name,true),itemField('budget','number',p.budget),hint('预算单位为字节（本地池 0 表示不限）。预算同时扣除文件与副本已用、打包暂未释放空间和上传预留；删除或迁出小文件不会立即释放打包空间。|Budget in bytes (0 = no limit for local pools). Budget deducts files & copies used, unreleased pack space, and upload reservations; deleting or migrating small files does not free pack space immediately.|予算はバイト単位です（ローカルプールは 0 で上限なし）。予算からはファイル・コピー使用量・パック内未解放容量・アップロード予約が差し引かれ、小ファイルの削除や移行では直ちに空きません。'),field(labels.weightMode,wmSel),wField,hint(poolWeightFallbackNote),field(labels.status,select('status',{active:'读写|Active|有効',readonly:'只读|Read only|読み取り'},p.status))))
+ },itemField('name','text',p.name,true),itemField('budget','number',p.budget),hint('预算单位为字节（本地池 0 表示不限）。预算同时扣除文件与副本已用、打包暂未释放空间和上传预留；删除或迁出小文件不会立即释放打包空间。|Budget in bytes (0 = no limit for local pools). Budget deducts files & copies used, unreleased pack space, and upload reservations; deleting or migrating small files does not free pack space immediately.|予算はバイト単位です（ローカルプールは 0 で上限なし）。予算からはファイル・コピー使用量・パック内未解放容量・アップロード予約が差し引かれ、小ファイルの削除や移行では直ちに空きません。'),field(labels.weightMode,wmSel),wField,wFallbackHint,hint(poolWeightFallbackNote),field(labels.status,select('status',{active:'读写|Active|有効',readonly:'只读|Read only|読み取り'},p.status))))
  return
  }
  const box=div(),d=modal(adminPages.pools,box),draft:Data={budget:0,weightMode:'auto',weight:1,status:'active'}
