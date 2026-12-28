@@ -3,6 +3,9 @@ import {h, lang, pref, state, t, img, field, input, div, row, card, title, btn, 
 import {api, response, type Data} from './api'
 import {frontendRuntimeNotices, mitLicenseText} from './notices'
 
+declare const __DRIVE_FONT_NOTICE_HREF__:string|undefined
+declare const __DRIVE_FONT_OFL_HREF__:string|undefined
+
 export {normalizeLangCode, siteText, colors, type PageLang}
 function pickLang(l:PageLang,s:string){
  const parts=s.split('|')
@@ -335,12 +338,14 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
   repoLink.href=pUrl
   repoLink.target='_blank'
   repoLink.rel='noopener noreferrer nofollow'
+  const fontNoticeHref=typeof __DRIVE_FONT_NOTICE_HREF__==='string'&&__DRIVE_FONT_NOTICE_HREF__?__DRIVE_FONT_NOTICE_HREF__:'/fonts/NOTICE.txt'
+  const fontOflHref=typeof __DRIVE_FONT_OFL_HREF__==='string'&&__DRIVE_FONT_OFL_HREF__?__DRIVE_FONT_OFL_HREF__:'/fonts/OFL.txt'
   const fontNoticeLink=h('a','',L('字体声明（NOTICE.txt）|Font notice (NOTICE.txt)|フォント表示（NOTICE.txt）'))
-  fontNoticeLink.href='/fonts/NOTICE.txt'
+  fontNoticeLink.href=fontNoticeHref
   fontNoticeLink.target='_blank'
   fontNoticeLink.rel='noopener'
   const fontOflLink=h('a','',L('SIL OFL 1.1 原文（OFL.txt）|SIL OFL 1.1 text (OFL.txt)|SIL OFL 1.1 原文（OFL.txt）'))
-  fontOflLink.href='/fonts/OFL.txt'
+  fontOflLink.href=fontOflHref
   fontOflLink.target='_blank'
   fontOflLink.rel='noopener'
   const runtimeDetails=h('details','legalHistoryDetails')

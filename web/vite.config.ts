@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto'
-import {lstat, readFile, utimes, writeFile} from 'node:fs/promises'
+import {readFileSync} from 'node:fs'
+import {lstat, readdir, readFile, utimes, writeFile} from 'node:fs/promises'
 import {join, posix, resolve} from 'node:path'
 import {brotliCompressSync, brotliDecompressSync, constants as zlibConstants, gunzipSync, gzipSync} from 'node:zlib'
 import {appleCallback} from './callback'
@@ -10,6 +11,12 @@ const target='http://127.0.0.1:8080'
 const firstPaintJsGzipLimit=300_000
 const firstPaintJsGzipWarn=270_000
 const fixedPublicStatic=['theme.js','tokens.css','app.css','fonts/fonts.css'] as const
+const publicAssetURL=(rel:string)=>new URL('./public/'+rel.replace(/^\/+/,''),import.meta.url)
+const publicAssetDigest8=(rel:string)=>createHash('sha256').update(readFileSync(publicAssetURL(rel))).digest('hex').slice(0,8)
+const fontNoticeVersion=publicAssetDigest8('fonts/NOTICE.txt')
+const fontOflVersion=publicAssetDigest8('fonts/OFL.txt')
+const fontNoticeHref=`/fonts/NOTICE.txt?v=${fontNoticeVersion}`
+const fontOflHref=`/fonts/OFL.txt?v=${fontOflVersion}`
 type BuiltChunkInfo={fileName:string;name:string;isEntry:boolean;facadeModuleId:string|null;imports:string[]}
 type AssetSize={raw:number;gz:number;br:number}
 const needsRuntimeLicenseBanner=(chunk:{isEntry:boolean;moduleIds:readonly string[]})=>
@@ -110,7 +117,7 @@ function staticPrecompressAndBudgetPlugin():Plugin{
       }
       const entryChunk=[...chunks.values()].find(c=>c.isEntry)
       if(!entryChunk)throw Error('Missing entry JS chunk for first-paint budget check')
-      const findRouteChunk=(route:'auth'|'drive'|'media'|'admin')=>{
+      const findRouteChunk=(route:'auth'|'drive'|'media'|'admin'|'pages')=>{
         const suffix=`/src/${route}.ts`
         for(const c of chunks.values()){
           if(c.facadeModuleId&&c.facadeModuleId.replaceAll('\\','/').endsWith(suffix))return c.fileName
@@ -118,7 +125,7 @@ function staticPrecompressAndBudgetPlugin():Plugin{
         for(const c of chunks.values()){
           if(c.name===route)return c.fileName
         }
-        throw Error(`Missing expected route chunk for first-paint budget check: ${route}`)
+        throw Error(`Missing expected route chunk for build check: ${route}`)
       }
       const resolveDep=(fromRel:string,dep:string)=>{
         if(chunks.has(dep))return dep
@@ -170,10 +177,66 @@ function staticPrecompressAndBudgetPlugin():Plugin{
       }
       const cssTotal=sum(cssList)
       console.log(`[web-budget] entry CSS (${cssList.length} files, separate): raw=${cssTotal.raw} B, gzip9=${cssTotal.gz} B, br11=${cssTotal.br} B [${cssList.join(', ')}]`)
+
+      // D43 font slices & standalone license integrity verification
+      const fontsCss=await readFile(join(outDir,'fonts/fonts.css'),'utf8')
+      if(/\bSource\b/.test(fontsCss))throw Error('Unexpected reserved font name Source in fonts/fonts.css')
+      if(!fontsCss.includes('"YZ Round UI"')||!/font-display\s*:\s*swap\b/i.test(fontsCss))throw Error('fonts/fonts.css missing expected YZ Round UI or font-display: swap')
+      const fontRefs=new Set<string>()
+      for(const m of fontsCss.matchAll(/url\(\s*['"]?([^)'"\s]+)['"]?\s*\)/gi)){
+        const rawRef=(m[1]||'').split(/[?#]/,1)[0]
+        const norm=posix.normalize(rawRef.startsWith('/')?rawRef.slice(1):posix.join('fonts',rawRef))
+        if(!norm.startsWith('fonts/')||!norm.endsWith('.woff2')||norm.includes('..')){
+          throw Error(`Unexpected font slice URL in fonts/fonts.css: ${rawRef}`)
+        }
+        fontRefs.add(norm)
+      }
+      const distFontDir=join(outDir,'fonts')
+      const actualWoff2=new Set<string>()
+      for(const name of await readdir(distFontDir)){
+        if(!name.endsWith('.woff2'))continue
+        actualWoff2.add(`fonts/${name}`)
+      }
+      if(fontRefs.size===0||fontRefs.size!==actualWoff2.size){
+        throw Error(`Font slice mismatch between fonts.css (${fontRefs.size}) and dist/fonts/*.woff2 (${actualWoff2.size})`)
+      }
+      for(const rel of [...fontRefs].sort()){
+        if(!actualWoff2.has(rel))throw Error(`Font slice referenced in fonts.css missing from dist: ${rel}`)
+        const fp=join(outDir,rel)
+        const st=await lstat(fp)
+        if(!st.isFile()||st.isSymbolicLink())throw Error(`Invalid font slice file in dist: ${rel}`)
+        const [builtBytes,srcBytes]=await Promise.all([readFile(fp),readFile(publicAssetURL(rel))])
+        if(builtBytes.length<4||builtBytes.subarray(0,4).toString('ascii')!=='wOF2'){
+          throw Error(`Invalid WOFF2 magic in ${rel}`)
+        }
+        if(!builtBytes.equals(srcBytes))throw Error(`Built font slice differs from web/public: ${rel}`)
+      }
+      for(const licRel of ['fonts/NOTICE.txt','fonts/OFL.txt'] as const){
+        const lp=join(outDir,licRel)
+        const st=await lstat(lp)
+        if(!st.isFile()||st.isSymbolicLink())throw Error(`Invalid font license file in dist: ${licRel}`)
+        const [builtBytes,srcBytes]=await Promise.all([readFile(lp),readFile(publicAssetURL(licRel))])
+        if(builtBytes.length===0||!builtBytes.equals(srcBytes))throw Error(`Built font license differs from web/public: ${licRel}`)
+        const text=builtBytes.toString('utf8')
+        if(licRel==='fonts/NOTICE.txt'&&/\bSource\b/.test(text))throw Error('Unexpected reserved font name Source in fonts/NOTICE.txt')
+        if(licRel==='fonts/OFL.txt'&&!text.includes('SIL OPEN FONT LICENSE Version 1.1'))throw Error('fonts/OFL.txt missing SIL OFL 1.1 text')
+      }
+      const entryText=await readFile(join(outDir,entryChunk.fileName),'utf8')
+      if(!entryText.includes(bundleLicenseBanner))throw Error(`Entry chunk ${entryChunk.fileName} missing bundled runtime license banner`)
+      const pagesChunk=findRouteChunk('pages')
+      const pagesText=await readFile(join(outDir,pagesChunk),'utf8')
+      if(!pagesText.includes(fontNoticeHref)||!pagesText.includes(fontOflHref)){
+        throw Error(`Pages chunk ${pagesChunk} missing versioned font license links`)
+      }
+      console.log(`[web-fonts-license] verified ${fontRefs.size}/${actualWoff2.size} fonts.css <-> .woff2 slices (wOF2, 1-to-1), NOTICE.txt (${fontNoticeVersion}) & OFL.txt (${fontOflVersion}) match public/, runtime MIT banner & versioned About links intact`)
     }
   }
 }
 export default defineConfig({
+  define:{
+    __DRIVE_FONT_NOTICE_HREF__:JSON.stringify(fontNoticeHref),
+    __DRIVE_FONT_OFL_HREF__:JSON.stringify(fontOflHref)
+  },
   plugins:[{name:'drive-form-post',configureServer(server){
     server.middlewares.use(async(req,res,next)=>{
       const rawUrl=req.url||''

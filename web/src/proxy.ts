@@ -59,7 +59,7 @@ location = /tokens.css       { gzip_static on; gzip_vary on; gzip_proxied any; a
 location = /app.css          { gzip_static on; gzip_vary on; gzip_proxied any; add_header Cache-Control "public, no-cache"; try_files $uri =404; }
 location = /fonts/fonts.css  { gzip_static on; gzip_vary on; gzip_proxied any; add_header Cache-Control "public, no-cache"; try_files $uri =404; }
 location ^~ /brand/          { add_header Cache-Control "public, no-cache"; try_files $uri =404; }
-location ^~ /fonts/          { add_header Cache-Control "no-store"; try_files $uri =404; }
+location ^~ /fonts/          { charset utf-8; add_header Cache-Control "no-store"; try_files $uri =404; }
 location = /index.html       { add_header Cache-Control "private, no-store" always; try_files $uri =404; }
 location /                   { add_header Cache-Control "no-store"; try_files $uri $uri/ /index.html; }`,
  'Apache httpd':`# Forward /api/v1, /api/upload/tus, and /d with nocanon before any SPA fallback
