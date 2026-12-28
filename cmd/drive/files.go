@@ -684,6 +684,7 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 	}
 	switch act {
 	case "delete":
+		c.checkFileGuards(f, m, false)
 		covering := map[string]bool{}
 		for _, su := range c.shareesCovering(file) {
 			covering[su] = true

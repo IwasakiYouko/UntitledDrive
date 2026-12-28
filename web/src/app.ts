@@ -48,13 +48,17 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  const scopeSelect=select('scope',{'':'全部|All|すべて',[parent||'-']:'此文件夹|This folder|このフォルダ'},scope)
  const searchPath=(q:string)=>'search/'+id(q)+(scopeSelect.value?'/'+id(scopeSelect.value):'')
  const searchBox=h('form','search',search,!!parent&&scopeSelect),suggest=div();suggest.classList.add('suggest');searchBox.append(suggest)
- let timer=0,version=0
+ let timer=0,version=0,suggestCtrl:AbortController|null=null
+ signal.addEventListener('abort',()=>{clearTimeout(timer);suggestCtrl?.abort();suggestCtrl=null})
  const searchIme=trackIme(searchBox,signal)
  const runSuggest=()=>{
  const v=++version,q=search.value.trim()
- clearTimeout(timer);suggest.replaceChildren()
+ clearTimeout(timer);suggestCtrl?.abort();suggestCtrl=null;suggest.replaceChildren()
  if(q)timer=window.setTimeout(async()=>{
- try{const r=await files(scopeSelect.value,{q});if(v===version)suggest.replaceChildren(...r.items.slice(0,8).map(x=>link(x.name,x.kind==='folder'?'files/'+id(x.id):searchPath(x.name))),link('查看全部结果|All results|すべて表示',searchPath(q)))}catch(e){fail(e)}
+ if(signal.aborted||v!==version)return
+ const ctrl=new AbortController()
+ suggestCtrl=ctrl
+ try{const r=await files(scopeSelect.value,{q},ctrl.signal);if(!signal.aborted&&!ctrl.signal.aborted&&v===version)suggest.replaceChildren(...r.items.slice(0,8).map(x=>link(x.name,x.kind==='folder'?'files/'+id(x.id):searchPath(x.name))),link('查看全部结果|All results|すべて表示',searchPath(q)))}catch(e){if(!signal.aborted&&!ctrl.signal.aborted&&!(e instanceof DOMException&&e.name==='AbortError'))fail(e)}
  },300)
  }
  searchBox.onsubmit=e=>{e.preventDefault();if(searchIme.guard())return;if(search.value.trim())go(searchPath(search.value.trim()))}

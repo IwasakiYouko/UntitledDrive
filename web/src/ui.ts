@@ -906,7 +906,7 @@ function createNotificationSync(){
    }else if(needCatchUp){
     dispatchRefresh(myUid,'sse')
    }
-   if(changesResync){
+   if(changesResync||(wasDisconn&&!hadChangeBaseline)){
     changeCursorReady=true
     scheduleFileSync(myUid,'change',true,'sse',nextChangeId)
    }else if(needChangeCatchUp){

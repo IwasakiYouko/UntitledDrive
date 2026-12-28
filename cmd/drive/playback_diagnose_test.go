@@ -8834,3 +8834,104 @@ func TestA12QuickLoginEnvFilteringAndCatalog(t *testing.T) {
 		t.Fatalf("wechat-only on mobile browser expected 0 providers (L6), got %v", got)
 	}
 }
+
+func TestBatchDeleteCrossDevicePreconditions(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	cookie := seedUserSession(d, "bd-u1", "user", 64<<20)
+
+	mkFolder := func(parent, name string) M {
+		rec := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(jsonStr(M{"parentId": parent, "name": name})), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("create folder %s failed: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+
+	destDir := mkFolder("", "dest-dir")
+	itemRenamed := mkFolder("", "alpha-dir")
+	itemMoved := mkFolder("", "beta-dir")
+	itemReplaced := mkFolder("", "gamma-dir")
+	itemUnchanged := mkFolder("", "delta-dir")
+	itemLegacy := mkFolder("", "legacy-dir")
+
+	// Simulate Device B concurrent mutations before Device A confirms batch trash:
+	// 1) Rename alpha-dir -> alpha-renamed.
+	if r := callDrive("PATCH", "/api/v1/files/"+itemRenamed.s("id"), cookie, strings.NewReader(`{"name":"alpha-renamed"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("device B rename failed: %d %s", r.Code, r.Body.String())
+	}
+	// 2) Move beta-dir into dest-dir.
+	if r := callDrive("PATCH", "/api/v1/files/"+itemMoved.s("id"), cookie, strings.NewReader(jsonStr(M{"parentId": destDir.s("id")})), jsonHdr); r.Code != 200 {
+		t.Fatalf("device B move failed: %d %s", r.Code, r.Body.String())
+	}
+	// 3) Trash gamma-dir (old ID) and create a brand-new same-name gamma-dir (new ID).
+	if r := callDrive("DELETE", "/api/v1/files/"+itemReplaced.s("id"), cookie, nil, nil); r.Code != 200 && r.Code != 204 {
+		t.Fatalf("device B delete failed: %d %s", r.Code, r.Body.String())
+	}
+	itemSameNameNew := mkFolder("", "gamma-dir")
+	if itemSameNameNew.s("id") == itemReplaced.s("id") {
+		t.Fatalf("expected distinct ID for newly created same-name folder")
+	}
+
+	// Device A submits batch delete using its pre-refresh snapshot (exact IDs + expected guards).
+	specOf := func(f M) M {
+		return M{
+			"id":                f.s("id"),
+			"expectedParentId":  f.s("parentId"),
+			"expectedName":      f.s("name"),
+			"expectedUpdatedAt": f.s("updatedAt"),
+			"expectedVersionId": f.s("versionId"),
+		}
+	}
+	rec := callDrive("POST", "/api/v1/files/batch", cookie, strings.NewReader(jsonStr(M{
+		"action":  "delete",
+		"partial": true,
+		"items":   []M{specOf(itemRenamed), specOf(itemMoved), specOf(itemReplaced), specOf(itemUnchanged)},
+	})), jsonHdr)
+	if rec.Code != 200 {
+		t.Fatalf("guarded batch delete expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	res := decodeJSON(t, rec)
+	okRaw, _ := res["succeeded"].([]any)
+	if len(okRaw) != 1 || fmt.Sprint(okRaw[0]) != itemUnchanged.s("id") {
+		t.Fatalf("expected only unchanged item %s to succeed, got %v", itemUnchanged.s("id"), okRaw)
+	}
+	failRaw, _ := res["failed"].([]any)
+	if len(failRaw) != 3 {
+		t.Fatalf("expected 3 stale items in failed, got %v", failRaw)
+	}
+	failByID := map[string]M{}
+	for _, x := range failRaw {
+		fm := M(x.(map[string]any))
+		failByID[fm.s("id")] = fm
+	}
+	if failByID[itemRenamed.s("id")].s("code") != "modified" || failByID[itemMoved.s("id")].s("code") != "modified" {
+		t.Fatalf("renamed/moved items must fail with code=modified, got %v", failByID)
+	}
+	if failByID[itemReplaced.s("id")].s("code") != "not_found" {
+		t.Fatalf("already-trashed old ID must fail with code=not_found, got %v", failByID)
+	}
+
+	// Verify renamed, moved, and newly added same-name items remain live (not trashed), while unchanged item is trashed.
+	for _, keepID := range []string{itemRenamed.s("id"), itemMoved.s("id"), itemSameNameNew.s("id")} {
+		if row := d.one("select deleted from files where id=$1", keepID); row == nil || row.s("deleted") != "" {
+			t.Fatalf("item %s must remain active (untrashed), got %v", keepID, row)
+		}
+	}
+	if row := d.one("select deleted from files where id=$1", itemUnchanged.s("id")); row == nil || row.s("deleted") == "" {
+		t.Fatalf("unchanged item %s must be trashed, got %v", itemUnchanged.s("id"), row)
+	}
+
+	// Legacy ids-only batch delete (without expected* guards) remains backwards-compatible.
+	legRec := callDrive("POST", "/api/v1/files/batch", cookie, strings.NewReader(jsonStr(M{
+		"action":  "delete",
+		"partial": true,
+		"ids":     []string{itemLegacy.s("id")},
+	})), jsonHdr)
+	if legRec.Code != 200 {
+		t.Fatalf("legacy ids-only batch delete failed: %d %s", legRec.Code, legRec.Body.String())
+	}
+	if row := d.one("select deleted from files where id=$1", itemLegacy.s("id")); row == nil || row.s("deleted") == "" {
+		t.Fatalf("legacy item %s expected trashed, got %v", itemLegacy.s("id"), row)
+	}
+}

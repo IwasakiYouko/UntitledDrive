@@ -145,38 +145,60 @@ async function trashRestore(xs:Entry[]){
  toast(notes.length?head+' '+notes.join(' '):head,failed.length>0)
 }
 export const create=(parent:string)=>named(newFolder,'',name=>folder(parent,name))
+function describeEntries(xs:Entry[]){
+ if(!xs.length)return ''
+ if(xs.length===1)return xs[0].name
+ const sep=lang()==='en'?', ':'、'
+ const shown=xs.slice(0,3).map(y=>y.name).join(sep)
+ const suffix=xs.length>3?t(' 等|…|ほか'):''
+ return `${xs.length} ${t('项|items|件')}：${shown}${suffix}`
+}
 function destination(items:Entry[],action:string,label:string){
  const shareRoot=items[0]?.shareRootId||''
  const isSharedMove=action==='move'&&!!shareRoot
  const canCopyToShare=action==='copy'&&!!shareRoot&&items[0]?.permission!=='read'
- const box=div(),d=modal(label,box)
+ const box=div(),d=modal(label,items.length?h('p','muted wrap',describeEntries(items)):null,box)
  let activeRoot=isSharedMove?shareRoot:''
- const browse=(key:string):Promise<void>=>load(box,async()=>{
-  const r=await files(key)
-  const targetReadOnly=r.current?.permission==='read'
-  const crumbs=r.breadcrumbs||[]
-  const targetLabel=r.current?.name||(key===''?t(views.files):crumbs[crumbs.length-1]?.name||t(views.files))
-  const rootNav=isSharedMove
-   ?[hint('仅限当前共享目录范围内移动（不可混入个人目录）|Move is restricted to this shared folder scope|移動先はこの共有フォルダ内に限定されます'),...crumbs.map((x,idx)=>btn((idx?'› ':'')+x.name,()=>browse(x.id)))]
-   :[...(canCopyToShare?[row(btn(views.files,()=>{activeRoot='';void browse('')},activeRoot===''?'primary':'outline'),btn('当前共享目录|Current shared folder|現在の共有フォルダ',()=>{activeRoot=shareRoot;void browse(shareRoot)},activeRoot===shareRoot?'primary':'outline'))]:[]),...(activeRoot===''?[btn(views.files,()=>browse('')),...crumbs.map(x=>btn('› '+x.name,()=>browse(x.id)))]:crumbs.map((x,idx)=>btn((idx?'› ':'')+x.name,()=>browse(x.id))))]
-  const confirmBtn=btn(label,async()=>{
-   if(action==='move'){
-    d.close()
-    await moveItems(items,key,targetLabel)
-    return
-   }
-   if(items.length>1)await post('/files/batch',{ids:items.map(x=>x.id),action,parentId:key})
-   else await post(filePath(items[0].id)+'/copy',{parentId:key})
-   d.close();await refresh()
-  },'primary')
-  if(targetReadOnly)confirmBtn.disabled=true
-  return [
-   ...rootNav,
-   targetReadOnly&&hint(readOnlyDirText),
-   ...r.items.filter(x=>x.kind==='folder'&&!items.some(y=>y.id===x.id)).map(x=>btn('▰ '+x.name,()=>browse(x.id),'outline')),
-   confirmBtn
-  ]
- })
+ let browseGen=0,browseCtrl:AbortController|null=null
+ d.addEventListener('close',()=>{browseGen++;browseCtrl?.abort();browseCtrl=null})
+ const browse=async(key:string):Promise<void>=>{
+  const gen=++browseGen
+  browseCtrl?.abort()
+  const ctrl=new AbortController()
+  browseCtrl=ctrl
+  box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
+   const r=await files(key,{},ctrl.signal)
+   if(gen!==browseGen||ctrl.signal.aborted||!d.open)return
+   const targetReadOnly=r.current?.permission==='read'
+   const crumbs=r.breadcrumbs||[]
+   const targetLabel=r.current?.name||(key===''?t(views.files):crumbs[crumbs.length-1]?.name||t(views.files))
+   const rootNav=isSharedMove
+    ?[hint('仅限当前共享目录范围内移动（不可混入个人目录）|Move is restricted to this shared folder scope|移動先はこの共有フォルダ内に限定されます'),...crumbs.map((x,idx)=>btn((idx?'› ':'')+x.name,()=>browse(x.id)))]
+    :[...(canCopyToShare?[row(btn(views.files,()=>{activeRoot='';void browse('')},activeRoot===''?'primary':'outline'),btn('当前共享目录|Current shared folder|現在の共有フォルダ',()=>{activeRoot=shareRoot;void browse(shareRoot)},activeRoot===shareRoot?'primary':'outline'))]:[]),...(activeRoot===''?[btn(views.files,()=>browse('')),...crumbs.map(x=>btn('› '+x.name,()=>browse(x.id)))]:crumbs.map((x,idx)=>btn((idx?'› ':'')+x.name,()=>browse(x.id))))]
+   const confirmBtn=btn(label,async()=>{
+    if(action==='move'){
+     d.close()
+     await moveItems(items,key,targetLabel)
+     return
+    }
+    if(items.length>1)await post('/files/batch',{ids:items.map(x=>x.id),action,parentId:key})
+    else await post(filePath(items[0].id)+'/copy',{parentId:key})
+    d.close();await refresh()
+   },'primary')
+   if(targetReadOnly)confirmBtn.disabled=true
+   box.replaceChildren(...[
+    ...rootNav,
+    targetReadOnly&&hint(readOnlyDirText),
+    ...r.items.filter(x=>x.kind==='folder'&&!items.some(y=>y.id===x.id)).map(x=>btn('▰ '+x.name,()=>browse(x.id),'outline')),
+    confirmBtn
+   ].filter((x):x is Node|string=>!!x))
+  }catch(e){
+   if(gen!==browseGen||ctrl.signal.aborted||!d.open)return
+   if(e instanceof DOMException&&e.name==='AbortError')return
+   box.replaceChildren(h('div','error',message(e)),btn(retry,()=>browse(key)))
+  }
+ }
  void browse(activeRoot)
 }
 function openActivity(x:Entry){
@@ -211,20 +233,33 @@ function openActivity(x:Entry){
 }
 function trashMove(xs:Entry[]){
  return (async()=>{
-  const res=await post<{succeeded?:string[];failed?:Data[];revokedLinks?:number;results?:Data[]}>('/files/batch',{action:'delete',ids:xs.map(y=>y.id),partial:true})
+  const batchItems=xs.map(y=>({
+   id:y.id,
+   expectedParentId:y.parentId||'',
+   expectedName:y.name,
+   expectedUpdatedAt:y.updatedAt||'',
+   expectedVersionId:y.versionId||''
+  }))
+  const res=await post<{succeeded?:string[];failed?:Data[];revokedLinks?:number;results?:Data[]}>('/files/batch',{action:'delete',items:batchItems,partial:true})
   const okIds=Array.isArray(res.succeeded)?res.succeeded:[]
   const okResults=Array.isArray(res.results)?res.results:[]
   const failed=Array.isArray(res.failed)?res.failed:[]
   const revokedLinks=Number(res.revokedLinks||0)
   state.refresh()
   if(!okIds.length){
-   const reason=failed[0]?.message||t('未能移入回收站|Could not move to trash|ゴミ箱へ移動できませんでした')
+   const modified=failed.some(f=>f?.code==='modified')
+   const reason=modified
+    ?t('未能移入回收站：所选项目已被改名、移动或更新，列表已刷新。|Could not move to trash: selected item(s) were renamed, moved, or updated elsewhere. The list has been refreshed.|ゴミ箱へ移動できませんでした：選択項目は別端末で名前変更・移動・更新されています。一覧を更新しました。')
+    :(failed[0]?.message||t('未能移入回收站|Could not move to trash|ゴミ箱へ移動できませんでした'))
    toast(reason,true)
    return
   }
   const l=lang()
+  const anyModified=failed.some(f=>f?.code==='modified')
   let text=failed.length
-   ?(l==='en'?`Moved ${okIds.length} item(s) to trash, ${failed.length} failed (undo restores succeeded items only).`:l==='ja'?`${okIds.length} 件をゴミ箱へ移動、${failed.length} 件失敗（元に戻すは成功分のみ復元）。`:`已将 ${okIds.length} 项移入回收站，${failed.length} 项失败（撤销仅恢复本次成功项）。`)
+   ?(anyModified
+    ?(l==='en'?`Moved ${okIds.length} item(s) to trash; ${failed.length} skipped because they were renamed, moved, or updated elsewhere (undo restores succeeded items only).`:l==='ja'?`${okIds.length} 件をゴミ箱へ移動しました。${failed.length} 件は名前変更・移動・更新済みのためスキップされました（元に戻すは成功分のみ復元）。`:`已将 ${okIds.length} 项移入回收站，${failed.length} 项因已在其他位置改名、移动或更新而跳过（撤销仅恢复本次成功项）。`)
+    :(l==='en'?`Moved ${okIds.length} item(s) to trash, ${failed.length} failed (undo restores succeeded items only).`:l==='ja'?`${okIds.length} 件をゴミ箱へ移動、${failed.length} 件失敗（元に戻すは成功分のみ復元）。`:`已将 ${okIds.length} 项移入回收站，${failed.length} 项失败（撤销仅恢复本次成功项）。`))
    :(xs.length===1?(l==='en'?`Moved "${xs[0].name}" to trash.`:l==='ja'?`「${xs[0].name}」をゴミ箱へ移動しました。`:`已将「${xs[0].name}」移入回收站。`):(l==='en'?`Moved ${okIds.length} items to trash.`:l==='ja'?`${okIds.length} 件をゴミ箱へ移動しました。`:`已将 ${okIds.length} 项移入回收站。`))
   if(revokedLinks>0){
    text+=l==='en'?` ${revokedLinks} share link(s) revoked (undo will not restore links).`:l==='ja'?` 共有リンク ${revokedLinks} 件を失効しました（復元してもリンクは戻りません）。`:` 已撤销 ${revokedLinks} 个关联分享链接（撤销删除不会恢复链接）。`
@@ -356,7 +391,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const root=t(search?'搜索结果|Results|検索結果':page==='large'?'大文件|Large files|大容量ファイル':page==='other'?'其他文件|Other files|その他のファイル':views[page])
  function open(x:Entry){if(trash){menu(x);return}if(x.kind==='folder')openFolder(x.id);else openPreview(x,visible.filter(y=>y.kind==='file'))}
  function actions(xs:Entry[],more=false){
- const x=xs[0],one=xs.length===1,path=filePath(x.id),source=one?x.name:xs.length+' '+t('项|items|件')
+ const x=xs[0],one=xs.length===1,path=filePath(x.id),source=describeEntries(xs)
  const act=async(action:string)=>{
  if(!one)await post('/files/batch',{action,ids:xs.map(y=>y.id)})
  else if(action==='delete')await del(path)
@@ -408,13 +443,18 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(opener?.isConnected)opener.focus({preventScroll:true})
   else if(document.activeElement===document.body)focusEntry(x.id,'name',true)
  })
- const rowIdx=visible.indexOf(x)
- const picked=selected.has(x)
+ const picked=Array.from(selected).some(y=>y.id===x.id)
  const selectItemBtn=btn(picked?'取消选择|Deselect item|選択を解除':'选择此项|Select item|この項目を選択',()=>{
-  if(rowIdx<0)return
-  if(!picked)selectMode=true
-  focusAfterClose=(!picked||selectMode||selected.size>1)?'check':'name'
-  toggleSelection(x,rowIdx,focusAfterClose)
+  const liveIdx=visible.findIndex(y=>y.id===x.id)
+  if(liveIdx<0){
+   toast(t('该项目已移出当前列表，无法更改选中状态|This item is no longer in the current list|この項目は現在の一覧から移動または削除されています'),true)
+   return
+  }
+  const liveItem=visible[liveIdx]
+  const nowPicked=selected.has(liveItem)
+  if(!nowPicked)selectMode=true
+  focusAfterClose=(!nowPicked||selectMode||selected.size>1)?'check':'name'
+  toggleSelection(liveItem,liveIdx,focusAfterClose)
  },'outline')
  const listBtns=actions([x],true)
  const insertAt=!trash&&listBtns.length?1:0
@@ -615,6 +655,14 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   multiOriginId=prevOriginId&&visible.some(y=>y.id===prevOriginId)?prevOriginId:(selected.size?[...selected][0].id:'')
   if(focus)anchor=Math.max(0,visible.indexOf(focus))
   else if(anchor>=visible.length)anchor=Math.max(0,visible.length-1)
+  if(prevSelectedIds.size>selected.size){
+   const l=lang()
+   announce(l==='en'
+    ?`Selection updated after refresh: ${selected.size} remaining.`
+    :l==='ja'
+    ?`一覧の更新に伴い選択項目が変更されました（現在 ${selected.size} 件選択）。`
+    :`列表已同步更新，部分已选项已移出当前视图，当前已选 ${selected.size} 项。`)
+  }
  }else{
   selectMode=false;multiOriginId='';focus=undefined
  }
@@ -645,12 +693,13 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const newFolderBtn=home?btn('＋',()=>{if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}create(parent)},'icon',newFolder):null
  if(newFolderBtn)toolbar.append(newFolderBtn)
  if(trash){const clear='清空回收站|Empty trash|ゴミ箱を空にする';toolbar.append(btn(clear,()=>ask(clear,t(purge),async()=>{await del('/trash');await refresh()}),'danger'))}
- const applyListing=async(r:Listing,preserve:boolean,reqSignal?:AbortSignal)=>{
+ const applyListing=async(r:Listing,preserve:boolean,reqSignal?:AbortSignal,expectedGen?:number)=>{
   let fallbackName=''
   if(home&&parent&&!r.breadcrumbs?.some(x=>x.id===parent)){
    fallbackName=String((await api(filePath(parent),'GET',undefined,reqSignal)).name||'')
-   if(reqSignal?.aborted||signal.aborted)return
+   if(reqSignal?.aborted||signal.aborted||(expectedGen!==undefined&&expectedGen!==listGen))return false
   }
+  if(reqSignal?.aborted||signal.aborted||(expectedGen!==undefined&&expectedGen!==listGen))return false
   currentFolder=r.current
   readonlyBanner.hidden=!isReadOnlyDir()
   if(newFolderBtn){newFolderBtn.hidden=isReadOnlyDir();newFolderBtn.disabled=isReadOnlyDir()}
@@ -661,45 +710,61 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(fallbackName)crumb.append('›',h('strong','',fallbackName))
   if(search)crumb.append(arg)
   apply(preserve)
+  return true
  }
- let mountedOnce=false,initialLoading=false
- let refreshInFlight=false,queuedRefresh=false,queuedReason='',refreshCtrl:AbortController|null=null
+ let mountedOnce=false,initialLoading=false,listGen=0
+ let refreshInFlight=false,queuedRefresh=false,queuedReason='',refreshCtrl:AbortController|null=null,fetchCtrl:AbortController|null=null
  let queuedAcks:Array<(ok:boolean)=>void>=[]
  const flushAcks=(list:Array<(ok:boolean)=>void>,ok:boolean)=>{for(const fn of list){try{fn(ok)}catch{}}}
- signal.addEventListener('abort',()=>{queuedRefresh=false;const dropped=queuedAcks;queuedAcks=[];flushAcks(dropped,false);refreshCtrl?.abort();refreshCtrl=null})
- const fetchFiles=()=>load(area,async()=>{
- initialLoading=true
- try{
-  const r=await files(parent,filters,signal)
-  if(signal.aborted)return []
-  await applyListing(r,false,signal)
-  if(signal.aborted)return []
-  mountedOnce=true
-  let wantFocus=''
-  try{wantFocus=sessionStorage.getItem('drive.focusFile')||'';if(wantFocus)sessionStorage.removeItem('drive.focusFile')}catch{}
-  if(wantFocus){
-   const matched=visible.find(y=>y.id===wantFocus)
-   if(matched){
-    focus=matched
-    inspect=true
-    draw()
-    queueMicrotask(()=>{
-     entryRow(matched.id)?.scrollIntoView({block:'nearest'})
-     focusEntry(matched.id,'name')
-    })
+ signal.addEventListener('abort',()=>{listGen++;queuedRefresh=false;const dropped=queuedAcks;queuedAcks=[];flushAcks(dropped,false);refreshCtrl?.abort();refreshCtrl=null;fetchCtrl?.abort();fetchCtrl=null})
+ const fetchFiles=async()=>{
+  if(signal.aborted)return
+  const gen=++listGen
+  fetchCtrl?.abort()
+  refreshCtrl?.abort()
+  const ctrl=new AbortController()
+  fetchCtrl=ctrl
+  initialLoading=true
+  area.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
+   const r=await files(parent,filters,ctrl.signal)
+   if(signal.aborted||ctrl.signal.aborted||gen!==listGen)return
+   const applied=await applyListing(r,false,ctrl.signal,gen)
+   if(!applied||signal.aborted||ctrl.signal.aborted||gen!==listGen)return
+   mountedOnce=true
+   let wantFocus=''
+   try{wantFocus=sessionStorage.getItem('drive.focusFile')||'';if(wantFocus)sessionStorage.removeItem('drive.focusFile')}catch{}
+   if(wantFocus){
+    const matched=visible.find(y=>y.id===wantFocus)
+    if(matched){
+     focus=matched
+     inspect=true
+     draw()
+     queueMicrotask(()=>{
+      if(signal.aborted||gen!==listGen)return
+      entryRow(matched.id)?.scrollIntoView({block:'nearest'})
+      focusEntry(matched.id,'name')
+     })
+    }
+   }
+   area.replaceChildren(toolbar,readonlyBanner,tools,live,table,status,footer())
+  }catch(e){
+   if(signal.aborted||ctrl.signal.aborted||gen!==listGen)return
+   if(e instanceof DOMException&&e.name==='AbortError')return
+   area.replaceChildren(h('div','error',message(e)),btn(retry,()=>fetchFiles()))
+  }finally{
+   if(fetchCtrl===ctrl){
+    fetchCtrl=null
+    initialLoading=false
+    if(queuedRefresh&&mountedOnce&&!signal.aborted){
+     const nextReason=queuedReason
+     const nextAcks=queuedAcks
+     queuedRefresh=false;queuedReason='';queuedAcks=[]
+     queueMicrotask(()=>{void silentRefresh(nextReason,nextAcks)})
+    }
    }
   }
-  return [toolbar,readonlyBanner,tools,live,table,status,footer()]
- }finally{
-  initialLoading=false
-  if(queuedRefresh&&mountedOnce&&!signal.aborted){
-   const nextReason=queuedReason
-   const nextAcks=queuedAcks
-   queuedRefresh=false;queuedReason='';queuedAcks=[]
-   queueMicrotask(()=>{void silentRefresh(nextReason,nextAcks)})
-  }
  }
- })
  const silentRefresh=async(reason='',acks:Array<(ok:boolean)=>void>=[])=>{
   if(signal.aborted){flushAcks(acks,false);return}
   if(initialLoading){
@@ -719,12 +784,13 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    return
   }
   refreshInFlight=true
+  const gen=++listGen
   const ctrl=new AbortController()
   refreshCtrl=ctrl
   let succeeded=false
   try{
    const r=await files(parent,filters,ctrl.signal)
-   if(signal.aborted||ctrl.signal.aborted||!table.isConnected)return
+   if(signal.aborted||ctrl.signal.aborted||gen!==listGen||!table.isConnected)return
    const scrollTop=area.scrollTop,scrollLeft=area.scrollLeft,paneScroll=pane.scrollTop
    const hasModal=Boolean(document.querySelector('dialog'))
    const activeEl=document.activeElement instanceof HTMLElement?document.activeElement:null
@@ -742,8 +808,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const paneLabel=focusInPane?(activeEl?.textContent||''):''
    const focusInCrumb=Boolean(activeEl&&crumb.contains(activeEl))
    const crumbHref=focusInCrumb?(activeEl?.getAttribute('href')||''):''
-   await applyListing(r,true,ctrl.signal)
-   if(signal.aborted||ctrl.signal.aborted||!table.isConnected)return
+   const applied=await applyListing(r,true,ctrl.signal,gen)
+   if(!applied||signal.aborted||ctrl.signal.aborted||gen!==listGen||!table.isConnected)return
    area.scrollTop=scrollTop
    area.scrollLeft=scrollLeft
    pane.scrollTop=paneScroll
@@ -781,10 +847,18 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      const nextCrumb=match||crumb.querySelector<HTMLElement>('a')
      nextCrumb?.focus({preventScroll:true})
     }else if(activeEntryId){
-     if(entryRow(activeEntryId))focusEntry(activeEntryId,activeFocusKind,true)
-     else if(visible.length){
-      const neighbor=visible[Math.max(0,Math.min(visible.length-1,activeRowIdx))]
-      if(neighbor)focusEntry(neighbor.id,'name',true)
+     if(entryRow(activeEntryId)){
+      const nextKind=activeFocusKind==='check'&&!isSelecting()&&isMobile()?'name':activeFocusKind
+      focusEntry(activeEntryId,nextKind,true)
+     }else if(visible.length){
+      const neighborIdx=Math.max(0,Math.min(visible.length-1,activeRowIdx))
+      const neighbor=visible[neighborIdx]
+      if(neighbor){
+       focus=neighbor;anchor=neighborIdx
+       draw()
+       area.scrollTop=scrollTop;area.scrollLeft=scrollLeft
+       focusEntry(neighbor.id,'name',true)
+      }
      }else if(filter.isConnected){
       filter.focus({preventScroll:true})
      }
@@ -792,7 +866,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }
    succeeded=true
   }catch(e){
-   if(signal.aborted||ctrl.signal.aborted)return
+   if(signal.aborted||ctrl.signal.aborted||gen!==listGen)return
    if(e instanceof DOMException&&e.name==='AbortError')return
    if(e instanceof ApiError&&(e.status===403||e.status===404)&&home&&parent){
     succeeded=true
