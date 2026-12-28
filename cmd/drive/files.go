@@ -815,6 +815,16 @@ func (c *request) files(p []string) any {
 		}
 		c.audit("empty-trash", c.uid)
 		return nil
+	case "GET /files/download":
+		if len(c.bundleMultiIDs) == 0 {
+			fail(409, "bundle_ticket_invalid", "打包下载凭证无效或已失效，请重新发起下载")
+		}
+		return c.multiBundle(c.bundleMultiIDs)
+	case "POST /files/download":
+		if len(c.bundleMultiIDs) == 0 {
+			bad()
+		}
+		return c.multiBundle(c.bundleMultiIDs)
 	case "POST /files/batch":
 		act := m.s("action")
 		type batchSpec struct {

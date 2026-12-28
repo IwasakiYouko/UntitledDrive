@@ -21,7 +21,7 @@ function formatDecimalBytes(n:number){
  while(v>=1000&&i<units.length-1){v/=1000;i++}
  return `${i===0?Math.round(v):Number(v.toFixed(2))} ${units[i]}`
 }
-export function downloadFolderBundle(apiPath:string,filename:string,folderName:string):Promise<void>{
+export function downloadFolderBundle(apiPath:string,filename:string,folderName:string,postBody?:Data):Promise<void>{
  return new Promise<void>(resolve=>{
   let settled=false,started=false,finished=false
   let activeReader:{cancel():Promise<void>}|null=null
@@ -143,7 +143,8 @@ export function downloadFolderBundle(apiPath:string,filename:string,folderName:s
     const ticket=String(payload.ticket||'')
     if(!ticket){showError(t('未能获取下载凭证，请重试。|Failed to obtain download ticket. Please try again.|ダウンロード資格情報を取得できませんでした。再試行してください。'));return}
     statusEl.textContent=t('槽位已就绪，正在启动浏览器下载…|Slot ready — starting browser download…|スロット確保済み、ブラウザのダウンロードを開始しています…')
-    download(base+appendQueryParam(apiPath,'bundleTicket',ticket),filename)
+    const dlName=postBody&&typeof payload.folderName==='string'&&payload.folderName.endsWith('.zip')?payload.folderName:filename
+    download(base+appendQueryParam(apiPath,'bundleTicket',ticket),dlName)
    }else if(ev==='started'){
     started=true;finished=true
     statusEl.textContent=t('打包下载已开始：不支持断点续传，请保持网络稳定。|Folder ZIP download started: resuming is not supported; please keep your connection stable.|フォルダZIPダウンロードを開始しました：再開非対応のため通信を安定させてください。')
@@ -157,8 +158,12 @@ export function downloadFolderBundle(apiPath:string,filename:string,folderName:s
   }
   void (async()=>{
    try{
-    const r=await response(appendQueryParam(apiPath,'queue','1'),'GET',undefined,{Accept:'text/event-stream'},ctrl.signal)
+    const r=await response(appendQueryParam(apiPath,'queue','1'),postBody?'POST':'GET',postBody,{Accept:'text/event-stream'},ctrl.signal)
     if(!r.body){
+     if(postBody){
+      showError(t('当前浏览器暂不支持流式排队，请更新浏览器后重试。|Streaming queue is unavailable in this browser. Please update and try again.|このブラウザでは待機ストリームを利用できません。'))
+      return
+     }
      started=true;finished=true
      download(base+apiPath,filename)
      d.close()
@@ -197,6 +202,9 @@ export function downloadFolderBundle(apiPath:string,filename:string,folderName:s
    }
   })()
  })
+}
+export function downloadMultiBundle(ids:string[],filename:string,titleLabel:string):Promise<void>{
+ return downloadFolderBundle('/files/download',filename,titleLabel,{ids})
 }
 const unavailable='无法预览此文件|Preview unavailable|プレビューできません',permission={read:'只读|Read only|読み取り',write:'读写|Read and write|読み書き'}
 const copyWebLabel='复制网页链接|Copy web link|共有リンクをコピー'

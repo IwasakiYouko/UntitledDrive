@@ -376,6 +376,7 @@ type request struct {
 	onCommit                           []func()
 	onExit                             []func()
 	bundleRelease                      func()
+	bundleMultiIDs                     []string
 	packs                              map[string]*os.File
 }
 
@@ -497,7 +498,7 @@ func serve(w http.ResponseWriter, r *http.Request) {
 			deny()
 		}
 		diagOctet := (c.path == "/setup/diagnose" || c.path == "/admin/diagnose") && r.Method == "POST" && strings.HasPrefix(r.Header.Get("Content-Type"), "application/octet-stream")
-		if r.ContentLength != 0 && !diagOctet && !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") && !strings.HasPrefix(r.Header.Get("Content-Type"), "application/offset+octet-stream") {
+		if len(c.bundleMultiIDs) == 0 && r.ContentLength != 0 && !diagOctet && !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") && !strings.HasPrefix(r.Header.Get("Content-Type"), "application/offset+octet-stream") {
 			if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 				bad()
 			}
@@ -524,7 +525,7 @@ func serve(w http.ResponseWriter, r *http.Request) {
 	c.db = connect()
 	defer c.close()
 	c.rows("BEGIN")
-	if write && c.path != "/setup/diagnose" && c.path != "/admin/diagnose" && c.path != "/setup/benchmark" && c.path != "/admin/hardware/benchmark" &&
+	if write && c.path != "/files/download" && c.path != "/setup/diagnose" && c.path != "/admin/diagnose" && c.path != "/setup/benchmark" && c.path != "/admin/hardware/benchmark" &&
 		c.path != "/admin/repo/verify" && c.path != "/admin/repo/about/refresh" && c.path != "/admin/repo/updates/check" {
 		c.rows("select pg_advisory_xact_lock(915277)")
 	}

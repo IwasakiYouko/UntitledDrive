@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -229,6 +230,103 @@ func (c *request) scanBundleLimits(rootID string, maxFiles, maxBytes int64) bund
 	return res
 }
 
+func (c *request) scanBundleLimitsMulti(roots []M, maxFiles, maxBytes int64) bundleScanResult {
+	var res bundleScanResult
+	pending := make([]string, 0, len(roots))
+	seen := make(map[string]struct{}, len(roots))
+	for i, r := range roots {
+		if c.r != nil && c.r.Context().Err() != nil {
+			fail(499, "cancelled", "请求已取消")
+		}
+		rid := r.s("id")
+		if _, dup := seen[rid]; dup {
+			continue
+		}
+		seen[rid] = struct{}{}
+		if r.s("kind") == "folder" {
+			pending = append(pending, rid)
+			continue
+		}
+		res.visitedRows++
+		res.fileCount++
+		res.totalBytes += r.n("size")
+		if res.fileCount > maxFiles {
+			res.exceeded = "files"
+			res.stoppedEarly = i+1 < len(roots) || len(pending) > 0
+			return res
+		}
+		if res.totalBytes > maxBytes {
+			res.exceeded = "bytes"
+			res.stoppedEarly = i+1 < len(roots) || len(pending) > 0
+			return res
+		}
+	}
+	for len(pending) > 0 {
+		if c.r != nil && c.r.Context().Err() != nil {
+			fail(499, "cancelled", "请求已取消")
+		}
+		cur := pending[0]
+		pending = pending[1:]
+		res.visitedFolders++
+		afterID := ""
+		for {
+			if c.r != nil && c.r.Context().Err() != nil {
+				fail(499, "cancelled", "请求已取消")
+			}
+			remFiles := maxFiles - res.fileCount + 1
+			if remFiles < 1 {
+				remFiles = 1
+			}
+			pageLimit := remFiles
+			if pageLimit > 512 {
+				pageLimit = 512
+			}
+			children := c.rows(`select f.id, f.kind, coalesce(b.size, 0) size
+				from files f
+				left join lateral (select blob from versions where file=f.id order by seq desc limit 1) v on f.kind='file'
+				left join blobs b on b.id=v.blob
+				where f.parent=$1 and f.deleted is null and ($2='' or f.id>$2)
+				order by f.id asc
+				limit $3`, cur, afterID, pageLimit)
+			if len(children) == 0 {
+				break
+			}
+			for i, ch := range children {
+				res.visitedRows++
+				cid := ch.s("id")
+				afterID = cid
+				if ch.s("kind") == "folder" {
+					if _, dup := seen[cid]; !dup {
+						seen[cid] = struct{}{}
+						pending = append(pending, cid)
+					}
+					continue
+				}
+				if _, dup := seen[cid]; dup {
+					continue
+				}
+				seen[cid] = struct{}{}
+				res.fileCount++
+				res.totalBytes += ch.n("size")
+				if res.fileCount > maxFiles {
+					res.exceeded = "files"
+					res.stoppedEarly = i+1 < len(children) || int64(len(children)) == pageLimit || len(pending) > 0
+					return res
+				}
+				if res.totalBytes > maxBytes {
+					res.exceeded = "bytes"
+					res.stoppedEarly = i+1 < len(children) || int64(len(children)) == pageLimit || len(pending) > 0
+					return res
+				}
+			}
+			if int64(len(children)) < pageLimit {
+				break
+			}
+		}
+	}
+	return res
+}
+
 func failBundleTooLarge(fc, tb, maxFiles, maxBytes int64, exceeded string, stoppedEarly bool) {
 	if exceeded == "" {
 		if fc > maxFiles {
@@ -278,8 +376,10 @@ type bundleWaiter struct {
 type bundleTicket struct {
 	id          string
 	isPublic    bool
+	isMulti     bool
 	reqKey      string
 	fileID      string
+	fileIDs     []string
 	tokenDigest string
 	cookieHash  string
 	targetParam string
@@ -291,8 +391,10 @@ type bundleTicket struct {
 type bundlePreflightInfo struct {
 	isFolder    bool
 	isPublic    bool
+	isMulti     bool
 	reqKey      string
 	fileID      string
+	fileIDs     []string
 	folderName  string
 	fileCount   int64
 	totalBytes  int64
@@ -483,11 +585,17 @@ func tryAcquireBundleSlot(key string) (func(), bool) {
 }
 
 func bundleIssueTicket(pf bundlePreflightInfo, release func()) *bundleTicket {
+	var copiedIDs []string
+	if len(pf.fileIDs) > 0 {
+		copiedIDs = append([]string(nil), pf.fileIDs...)
+	}
 	tk := &bundleTicket{
 		id:          id(),
 		isPublic:    pf.isPublic,
+		isMulti:     pf.isMulti,
 		reqKey:      pf.reqKey,
 		fileID:      pf.fileID,
+		fileIDs:     copiedIDs,
 		tokenDigest: pf.tokenDigest,
 		cookieHash:  pf.cookieHash,
 		targetParam: pf.targetParam,
@@ -504,7 +612,7 @@ func bundleIssueTicket(pf bundlePreflightInfo, release func()) *bundleTicket {
 func bundleClaimTicket(ticketID string, isPublic bool, fileID, tokenDigest, cookieHash, targetParam, visitorKey string) (func(), bool) {
 	bundleMu.Lock()
 	tk := bundleTickets[ticketID]
-	if tk == nil || tk.isPublic != isPublic {
+	if tk == nil || tk.isPublic != isPublic || tk.isMulti {
 		bundleMu.Unlock()
 		return nil, false
 	}
@@ -523,6 +631,21 @@ func bundleClaimTicket(ticketID string, isPublic bool, fileID, tokenDigest, cook
 	rel := tk.release
 	bundleMu.Unlock()
 	return rel, true
+}
+
+func bundleClaimMultiTicket(ticketID, cookieHash string) (func(), []string, bool) {
+	bundleMu.Lock()
+	tk := bundleTickets[ticketID]
+	if tk == nil || !tk.isMulti || tk.isPublic || tk.cookieHash == "" || tk.cookieHash != cookieHash || len(tk.fileIDs) == 0 {
+		bundleMu.Unlock()
+		return nil, nil, false
+	}
+	delete(bundleTickets, ticketID)
+	close(tk.claimed)
+	rel := tk.release
+	ids := append([]string(nil), tk.fileIDs...)
+	bundleMu.Unlock()
+	return rel, ids, true
 }
 
 func bundleRevokeTicket(ticketID string) {
@@ -686,21 +809,240 @@ func (c *request) tryBundlePreflight(p []string) (info bundlePreflightInfo, errP
 	return c.runBundlePreflight(p), nil, nil
 }
 
+func parseMultiBundleIDs(raw any) []string {
+	arr, ok := raw.([]any)
+	if !ok || len(arr) == 0 || len(arr) > 1000 {
+		bad()
+	}
+	seen := make(map[string]bool, len(arr))
+	out := make([]string, 0, len(arr))
+	for _, v := range arr {
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			bad()
+		}
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	if len(out) == 0 || len(out) > 1000 {
+		bad()
+	}
+	return out
+}
+
+func (c *request) resolveMultiBundleRoots(uid string, ids []string) ([]M, string) {
+	rows := c.rows(`select t.id, t.owner "ownerId", t.name, t.kind, coalesce(t.size, 0) size,
+		case when t.owner=$1 then 'owner' else s.permission end permission,
+		coalesce(s.file, '') scope,
+		array_to_json(t.ids)::text "idsJson"
+		from tree t
+		left join lateral (select file, permission from shares where file=any(t.ids) and uid=$1 order by permission desc, array_position(t.ids, file) limit 1) s on true
+		where (t.owner=$1 or (s.file is not null and exists(select from users where id=t.owner and status='active')))
+		  and not t.trashed
+		  and t.id in (select jsonb_array_elements_text($2::jsonb))`, uid, jsonStr(ids))
+	byID := make(map[string]M, len(rows))
+	for _, r := range rows {
+		byID[r.s("id")] = r
+	}
+	if len(byID) != len(ids) {
+		missing()
+	}
+	ordered := make([]M, 0, len(ids))
+	selectedSet := make(map[string]bool, len(ids))
+	for _, fid := range ids {
+		r := byID[fid]
+		ordered = append(ordered, r)
+		selectedSet[fid] = true
+	}
+	firstOwner := ordered[0].s("ownerId")
+	firstScope := ordered[0].s("scope")
+	for _, r := range ordered[1:] {
+		if r.s("ownerId") != firstOwner || r.s("scope") != firstScope {
+			fail(400, "bundle_mixed_scope", "暂不支持将个人文件与共享文件、不同所有者或不同共享文件夹的内容混选打包下载，请分别选择后打包下载")
+		}
+	}
+	topRoots := make([]M, 0, len(ordered))
+	for _, r := range ordered {
+		var anc []string
+		if raw := r.s("idsJson"); raw != "" {
+			if err := json.Unmarshal([]byte(raw), &anc); err != nil {
+				fail(500, "server", "服务器错误")
+			}
+		}
+		covered := false
+		for _, aid := range anc {
+			if aid != r.s("id") && selectedSet[aid] {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			topRoots = append(topRoots, r)
+		}
+	}
+	if len(topRoots) == 0 {
+		missing()
+	}
+	used := make(map[string]bool, len(topRoots))
+	for _, r := range topRoots {
+		orig := r.s("name")
+		cand := orig
+		if used[strings.ToLower(cand)] {
+			for i := 1; ; i++ {
+				cand = safeRenameNode(orig, r.s("kind"), i)
+				if !used[strings.ToLower(cand)] {
+					break
+				}
+			}
+		}
+		used[strings.ToLower(cand)] = true
+		r["bundleEntry"] = cand
+	}
+	archiveName := topRoots[0].s("name") + ".zip"
+	if len(topRoots) > 1 {
+		archiveName = fmt.Sprintf("%s (%d).zip", topRoots[0].s("name"), len(topRoots))
+	}
+	return topRoots, archiveName
+}
+
+func (c *request) runMultiBundlePreflight(ids []string) bundlePreflightInfo {
+	var info bundlePreflightInfo
+	c.withReadTx(func() {
+		rawCookie := c.cookie("drive")
+		if rawCookie == "" {
+			fail(401, "unauthorized", "请先登录")
+		}
+		ch := digest(rawCookie)
+		sess := c.one("select s.uid,s.id,u.role from sessions s join users u on s.uid=u.id where u.status='active' and s.digest=$1 and s.expires>now() and (u.role='user' or s.seen>now()-make_interval(mins=> (select (vals->>'adminIdle')::int from settings where section='auth')))", ch)
+		if sess == nil {
+			fail(401, "unauthorized", "请先登录")
+		}
+		if c.db.isSessionTotpSetupRestricted(sess.s("id"), sess.s("uid"), sess.s("role")) {
+			failTotpSetupRequired()
+		}
+		uid := sess.s("uid")
+		topRoots, archiveName := c.resolveMultiBundleRoots(uid, ids)
+		c.checkPool("default", false)
+		maxF, maxB := c.bundleLimits()
+		scan := c.scanBundleLimitsMulti(topRoots, maxF, maxB)
+		if scan.exceeded != "" {
+			failBundleTooLarge(scan.fileCount, scan.totalBytes, maxF, maxB, scan.exceeded, scan.stoppedEarly)
+		}
+		info = bundlePreflightInfo{
+			isFolder:   true,
+			isPublic:   false,
+			isMulti:    true,
+			reqKey:     "user:" + uid,
+			fileIDs:    append([]string(nil), ids...),
+			folderName: archiveName,
+			fileCount:  scan.fileCount,
+			totalBytes: scan.totalBytes,
+			maxFiles:   maxF,
+			maxBytes:   maxB,
+			cookieHash: ch,
+		}
+	})
+	return info
+}
+
+func (c *request) tryMultiBundlePreflight(ids []string) (info bundlePreflightInfo, errProb *problem, errExtra M) {
+	defer func() {
+		if x := recover(); x != nil {
+			switch v := x.(type) {
+			case problem:
+				errProb = &v
+			case problemDetail:
+				errProb = &v.problem
+				errExtra = v.extra
+			default:
+				p500 := problem{500, "server", "服务器错误"}
+				errProb = &p500
+			}
+		}
+	}()
+	return c.runMultiBundlePreflight(ids), nil, nil
+}
+
 // tryServeBundleDownload handles folder ZIP queue SSE (?queue=1), single-use ticket claim
-// (?bundleTicket=), and direct folder GET queueing BEFORE serve() acquires global slots or a DB tx.
+// (?bundleTicket=), multi-select ZIP bundle queue/claim (/files/download), and direct folder GET queueing
+// BEFORE serve() acquires global slots or a DB tx.
 // Returns true if the response was completely handled here; returns false to continue into serve().
 func (c *request) tryServeBundleDownload() bool {
 	if c.r == nil {
 		return false
 	}
 	p := strings.Split(strings.Trim(c.path, "/"), "/")
+	isFilesMultiDL := len(p) == 2 && p[0] == "files" && p[1] == "download"
 	isFilesDL := len(p) == 3 && p[0] == "files" && p[1] != "" && p[2] == "download"
 	isPublicDL := (len(p) == 3 && p[0] == "public" && p[1] != "" && p[2] == "download") || (len(p) >= 2 && p[0] == "d" && p[1] != "")
-	if !isFilesDL && !isPublicDL {
+	if !isFilesMultiDL && !isFilesDL && !isPublicDL {
 		return false
 	}
 	wantQueue := c.q("queue") == "1"
 	ticketID := strings.TrimSpace(c.q("bundleTicket"))
+	if isFilesMultiDL {
+		if c.q("versionId") != "" || c.q("entry") != "" || (wantQueue && ticketID != "") {
+			bad()
+		}
+		if c.r.Method == "GET" {
+			if wantQueue || ticketID == "" {
+				if wantQueue {
+					bad()
+				}
+				fail(409, "bundle_ticket_invalid", "打包下载凭证无效或已失效，请重新发起下载")
+			}
+			rawCookie := c.cookie("drive")
+			if rawCookie == "" {
+				fail(401, "unauthorized", "请先登录")
+			}
+			rel, ids, ok := bundleClaimMultiTicket(ticketID, digest(rawCookie))
+			if !ok {
+				fail(409, "bundle_ticket_invalid", "打包下载凭证无效或已失效，请重新发起下载")
+			}
+			c.bundleRelease = rel
+			c.bundleMultiIDs = ids
+			c.onExit = append(c.onExit, rel)
+			return false
+		}
+		if c.r.Method != "POST" || ticketID != "" {
+			bad()
+		}
+		if o := c.r.Header.Get("Origin"); o != "http://"+c.r.Host && (o == "" || o != os.Getenv("DRIVE_ORIGIN")) {
+			deny()
+		}
+		if c.r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+			deny()
+		}
+		if !strings.HasPrefix(c.r.Header.Get("Content-Type"), "application/json") {
+			bad()
+		}
+		b, e := io.ReadAll(http.MaxBytesReader(c.w, c.r.Body, 1<<20))
+		if e != nil {
+			bad()
+		}
+		m, ok := decode(b).(map[string]any)
+		if !ok {
+			bad()
+		}
+		c.data = m
+		ids := parseMultiBundleIDs(m["ids"])
+		pf := c.runMultiBundlePreflight(ids)
+		if wantQueue {
+			c.serveBundleQueueSSE(p, pf)
+			return true
+		}
+		rel, err := bundleAcquireWait(c.r.Context(), pf.reqKey)
+		if err != nil {
+			return true
+		}
+		c.bundleRelease = rel
+		c.bundleMultiIDs = ids
+		c.onExit = append(c.onExit, rel)
+		return false
+	}
 	if c.r.Method != "GET" {
 		if wantQueue || ticketID != "" {
 			bad()
@@ -824,7 +1166,14 @@ func (c *request) serveBundleQueueSSE(p []string, pf bundlePreflightInfo) {
 			return
 		}
 		// Re-check live permissions, link validity, quota, and limits right before handing off slot.
-		fresh, errProb, errExtra := c.tryBundlePreflight(p)
+		var fresh bundlePreflightInfo
+		var errProb *problem
+		var errExtra M
+		if pf.isMulti {
+			fresh, errProb, errExtra = c.tryMultiBundlePreflight(pf.fileIDs)
+		} else {
+			fresh, errProb, errExtra = c.tryBundlePreflight(p)
+		}
 		if errProb != nil {
 			rel()
 			errPayload := M{
@@ -838,7 +1187,7 @@ func (c *request) serveBundleQueueSSE(p []string, pf bundlePreflightInfo) {
 			writeBundleSSE(c.w, flusher, "error", errPayload)
 			return
 		}
-		if !fresh.isFolder {
+		if !fresh.isMulti && !fresh.isFolder {
 			rel()
 			writeBundleSSE(c.w, flusher, "error", M{
 				"status":  404,
@@ -1544,6 +1893,139 @@ func (c *request) bundle(f M) any {
 	return nil
 }
 
+func (c *request) multiBundle(ids []string) any {
+	c.checkPool("default", false)
+	topRoots, archiveName := c.resolveMultiBundleRoots(c.uid, ids)
+	maxF, maxB := c.bundleLimits()
+	scan := c.scanBundleLimitsMulti(topRoots, maxF, maxB)
+	if scan.exceeded != "" {
+		failBundleTooLarge(scan.fileCount, scan.totalBytes, maxF, maxB, scan.exceeded, scan.stoppedEarly)
+	}
+	rootSpecs := make([]M, 0, len(topRoots))
+	rootIDs := make([]string, 0, len(topRoots))
+	for _, r := range topRoots {
+		rootSpecs = append(rootSpecs, M{"id": r.s("id"), "entry": r.s("bundleEntry")})
+		rootIDs = append(rootIDs, r.s("id"))
+	}
+	rows := c.rows(`with recursive seed as (
+		select x->>'id' id, x->>'entry' entry
+		from jsonb_array_elements($1::jsonb) x
+	), sub as (
+		select f.id, f.name, f.kind, f.updated, seed.entry, f.id root_id
+		from seed
+		join files f on f.id=seed.id
+		where f.deleted is null
+		union all
+		select f.id, f.name, f.kind, f.updated, s.entry || '/' || f.name as entry, s.root_id
+		from files f
+		join sub s on f.parent=s.id
+		where f.deleted is null
+	)
+	select s.id, s.root_id "rootId", b.pool, b.id as blob, b.hash, coalesce(b.size,0) size, s.kind, s.updated, s.entry
+	from sub s
+	left join lateral (select blob from versions where file=s.id order by seq desc limit 1) v on s.kind='file'
+	left join blobs b on b.id=v.blob
+	left join pack_entries pe on pe.pool=b.pool and pe.blob=b.id
+	order by (s.kind='folder') desc,coalesce(b.pool,'') asc,(pe.pack is null) asc,coalesce(pe.pack,'') asc,coalesce(pe.start_pos,0) asc,s.id asc`, jsonStr(rootSpecs))
+	if len(rows) == 0 {
+		missing()
+	}
+	maxF, maxB = c.bundleLimits()
+	var fileCount, totalBytes int64
+	for _, m := range rows {
+		if m.s("kind") == "file" {
+			fileCount++
+			totalBytes += m.n("size")
+		}
+	}
+	if fileCount > maxF || totalBytes > maxB {
+		exceeded := "bytes"
+		if fileCount > maxF {
+			exceeded = "files"
+		}
+		failBundleTooLarge(fileCount, totalBytes, maxF, maxB, exceeded, false)
+	}
+	for _, m := range rows {
+		if c.r != nil && c.r.Context().Err() != nil {
+			fail(499, "cancelled", "请求已取消")
+		}
+		if m.s("kind") == "file" && m.s("pool") != "" {
+			src := c.open(m)
+			src.Close()
+		}
+	}
+	if c.r != nil && c.r.Context().Err() != nil {
+		fail(499, "cancelled", "请求已取消")
+	}
+	reqKey := "user:" + c.uid
+	release := c.bundleRelease
+	if release == nil {
+		var ok bool
+		release, ok = tryAcquireBundleSlot(reqKey)
+		if !ok {
+			c.w.Header().Set("Retry-After", "5")
+			fail(503, "busy", "当前打包下载并发已满（每用户 1 个、全站 3 个），请稍后重试")
+		}
+		c.onExit = append(c.onExit, release)
+	}
+	c.auditWith("bundle-download", rootIDs[0], "success", M{"itemCount": len(rootIDs), "fileCount": fileCount, "totalBytes": totalBytes})
+	c.w.Header().Set("Content-Type", "application/zip")
+	c.w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": archiveName}))
+	c.after = func() {
+		defer release()
+		gw := c.guardedMulti(c.w, rootIDs)
+		z := zip.NewWriter(gw)
+		ok := true
+		for _, m := range rows {
+			if c.r != nil && c.r.Context().Err() != nil {
+				ok = false
+				break
+			}
+			if err := c.live.checkGrant(); err != nil {
+				ok = false
+				break
+			}
+			entry := m.s("entry")
+			if m.s("kind") == "folder" {
+				entry += "/"
+			}
+			hdr := &zip.FileHeader{Name: entry, Method: zip.Store}
+			if mod, perr := time.Parse(time.RFC3339Nano, m.s("updated")); perr == nil {
+				hdr.Modified = mod.UTC()
+			}
+			w, e := z.CreateHeader(hdr)
+			if e != nil {
+				ok = false
+				break
+			}
+			if m.s("kind") == "file" {
+				if c.one("select id from tree where id=$1 and $2=any(ids) and not trashed and blob=$3", m.s("id"), m.s("rootId"), m.s("blob")) == nil {
+					ok = false
+					break
+				}
+				if beforeBundleFileCopy != nil {
+					beforeBundleFileCopy(c.r.Context(), false, m.s("id"))
+					if c.r != nil && c.r.Context().Err() != nil {
+						ok = false
+						break
+					}
+				}
+				if err := c.copyBundleFile(w, m); err != nil {
+					ok = false
+					break
+				}
+			}
+		}
+		if ok {
+			_ = z.Close()
+		}
+		if fl, isFlusher := c.w.(http.Flusher); isFlusher {
+			fl.Flush()
+		}
+	}
+	return nil
+}
+
 // Long responses outlive their initial SQL transaction. Recheck live grants
 // before sending another chunk, including during ZIP streaming.
 type liveResponse struct {
@@ -1551,20 +2033,38 @@ type liveResponse struct {
 	sentBytes int64
 	start     time.Time
 	http.ResponseWriter
-	req  *request
-	file string
-	next time.Time
+	req   *request
+	file  string
+	files []string
+	next  time.Time
 }
 
 func (c *request) guarded(w http.ResponseWriter, file string) http.ResponseWriter {
 	c.live = &liveResponse{ResponseWriter: w, req: c, file: file, next: time.Now().Add(25 * time.Second)}
 	return c.live
 }
+
+func (c *request) guardedMulti(w http.ResponseWriter, files []string) http.ResponseWriter {
+	c.live = &liveResponse{ResponseWriter: w, req: c, files: append([]string(nil), files...), next: time.Now().Add(25 * time.Second)}
+	return c.live
+}
+
 func (w *liveResponse) checkGrant() error {
 	if !time.Now().After(w.next) {
 		return nil
 	}
 	c := w.req
+	if len(w.files) > 0 {
+		n := c.one(
+			"select count(*) n from ("+visible+" and not trashed and t.id in (select jsonb_array_elements_text($2::jsonb))) q where exists(select from sessions x join users u on x.uid=u.id where x.id=$3 and u.status='active' and x.expires>now())",
+			c.uid, jsonStr(w.files), c.sid,
+		).n("n")
+		if n != int64(len(w.files)) {
+			return io.ErrClosedPipe
+		}
+		w.next = time.Now().Add(25 * time.Second)
+		return nil
+	}
 	var grant M
 	if c.link != "" {
 		grant = c.one("select l.id from links l join tree t on l.file=any(t.ids) join users u on t.owner=u.id where t.id=$1 and l.id=$2 and not t.trashed and u.status='active' and l.revoked is null and l.hidden_at is null and (expires is null or expires>now()) and (l.password='' or exists(select from challenges ch where ch.digest=$3 and ch.purpose='unlock' and ch.subject=l.id and ch.expires>now()))", w.file, c.link, digest(c.cookie("link")))
