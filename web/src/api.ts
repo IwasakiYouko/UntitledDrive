@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 export type Data = Record<string, any>
 export interface LinkPolicy {
-  defaultDays:number; maxDays:number; allowPermanent:boolean; remindDays?:number; roleException?:boolean; userException?:boolean
-  sources?:{maxDays?:'user'|'role'|'site'; allowPermanent?:'user'|'role'|'site'}
+  allowCreate?:boolean; defaultDays:number; maxDays:number; allowPermanent:boolean; remindDays?:number; roleException?:boolean; userException?:boolean
+  sources?:{allowCreate?:'user'|'site'; maxDays?:'user'|'role'|'site'; allowPermanent?:'user'|'role'|'site'}
 }
 export interface User extends Data {
   id:string; username:string; displayName?:string; role?:'user'|'admin'|'superadmin'

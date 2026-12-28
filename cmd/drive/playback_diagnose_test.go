@@ -11061,3 +11061,193 @@ func TestBundleQueueConcurrentGrowthAndFinalManifestLimit(t *testing.T) {
 		t.Fatalf("bundle coordinator leaked state: active=%d keys=%d queue=%d tickets=%d", la, lk, lq, lt)
 	}
 }
+
+func TestAdminShareCreationRestrictionScopeAndPrecedence(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieSuper := seedUserSession(d, "adm03-super", "superadmin", 64<<20)
+	cookieAdmin := seedUserSession(d, "adm03-admin", "admin", 64<<20)
+	cookieU1 := seedUserSession(d, "adm03-u1", "user", 64<<20)
+	cookieU2 := seedUserSession(d, "adm03-u2", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	u1ID := d.one("select id from users where username='adm03-u1'").s("id")
+	u2ID := d.one("select id from users where username='adm03-u2'").s("id")
+	d.rows("update users set email='adm03-u2@example.test', verified=true where id=$1", u2ID)
+
+	// 1. Default compatibility: settings.links exposes allowCreate=true even when omitted from raw DB JSONB;
+	// /me, /links, and /admin/users expose allowCreate=true with sources.allowCreate="site".
+	cfgGet := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil))
+	cfgVals := M(cfgGet["values"].(map[string]any))
+	if !cfgVals.b("allowCreate") {
+		t.Fatalf("expected default settings.links.allowCreate=true, got %v", cfgVals["allowCreate"])
+	}
+	u1Me := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieU1, nil, nil))
+	u1Pol := M(u1Me["linkPolicy"].(map[string]any))
+	u1Src := M(u1Pol["sources"].(map[string]any))
+	if !u1Pol.b("allowCreate") || u1Src.s("allowCreate") != "site" || u1Pol.b("userException") {
+		t.Fatalf("unexpected default /me linkPolicy: %v", u1Pol)
+	}
+
+	// Seed synthetic files and folders for u1 & u2, and create an existing active link for u1 before restricting.
+	mkFile := func(cookie, name string, data []byte) string {
+		b, ct := multipartBody(t, "", name, data)
+		r := callDrive("POST", "/api/v1/files", cookie, b, map[string]string{"Content-Type": ct})
+		if r.Code != 200 {
+			t.Fatalf("upload %s failed: %d %s", name, r.Code, r.Body.String())
+		}
+		return decodeJSON(t, r).s("id")
+	}
+	mkFolder := func(cookie, name string) string {
+		r := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":"","name":%q}`, name)), jsonHdr)
+		if r.Code != 200 {
+			t.Fatalf("mkdir %s failed: %d %s", name, r.Code, r.Body.String())
+		}
+		return decodeJSON(t, r).s("id")
+	}
+	u1File := mkFile(cookieU1, "existing.txt", []byte("existing-public-link-content"))
+	u1Dir := mkFolder(cookieU1, "team-folder")
+	u2File := mkFile(cookieU2, "u2-doc.txt", []byte("u2-share-content"))
+
+	existingCreate := callDrive("POST", "/api/v1/links", cookieU1, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"note":"keep-me"}`, u1File)), jsonHdr)
+	if existingCreate.Code != 200 {
+		t.Fatalf("create initial link failed: %d %s", existingCreate.Code, existingCreate.Body.String())
+	}
+	existingLink := decodeJSON(t, existingCreate)
+	existingID := existingLink.s("id")
+	existingTok := existingLink.s("token")
+
+	// 2. Validation and preserved permission boundary (superadmin-only until WQ-07/YQ-03 decided; no role-level allowCreate).
+	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieAdmin, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"allowCreate":false}}`, cfgGet.n("version"))), jsonHdr); r.Code != 403 {
+		t.Fatalf("regular admin PATCH /admin/settings/links expected 403, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/users/"+u1ID, cookieAdmin, strings.NewReader(`{"linkPolicy":{"allowCreate":false}}`), jsonHdr); r.Code != 403 {
+		t.Fatalf("regular admin PATCH /admin/users linkPolicy expected 403, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"allowCreate":"no"}}`, cfgGet.n("version"))), jsonHdr); r.Code != 400 {
+		t.Fatalf("non-bool settings.links.allowCreate expected 400, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"roleExceptions":{"admin":{"allowCreate":false}}}}`, cfgGet.n("version"))), jsonHdr); r.Code != 400 {
+		t.Fatalf("roleExceptions.allowCreate expected 400 (undecided role rule not invented), got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/users/"+u1ID, cookieSuper, strings.NewReader(`{"linkPolicy":{"allowCreate":"no"}}`), jsonHdr); r.Code != 400 {
+		t.Fatalf("non-bool user linkPolicy.allowCreate expected 400, got %d", r.Code)
+	}
+
+	// 3. Per-user restriction (u1 allowCreate=false while site is true):
+	//    blocks u1 POST /links (403 link_create_disabled scope=user), leaves u2 unaffected,
+	//    preserves u1's existing active link (public access, copy, edit, extend), and preserves SHR-01 in-site folder sharing.
+	if r := callDrive("PATCH", "/api/v1/admin/users/"+u1ID, cookieSuper, strings.NewReader(`{"linkPolicy":{"allowCreate":false}}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("restrict u1 allowCreate failed: %d %s", r.Code, r.Body.String())
+	}
+	u1AdminView := decodeJSON(t, callDrive("GET", "/api/v1/admin/users/"+u1ID, cookieAdmin, nil, nil))
+	u1Eff := M(u1AdminView["effectiveLinkPolicy"].(map[string]any))
+	u1EffSrc := M(u1Eff["sources"].(map[string]any))
+	if u1Eff.b("allowCreate") || !u1Eff.b("userException") || u1EffSrc.s("allowCreate") != "user" {
+		t.Fatalf("expected u1 effectiveLinkPolicy allowCreate=false from user, got %v", u1Eff)
+	}
+
+	u1Denied := callDrive("POST", "/api/v1/links", cookieU1, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, u1File)), jsonHdr)
+	if u1Denied.Code != 403 {
+		t.Fatalf("restricted u1 POST /links expected 403, got %d %s", u1Denied.Code, u1Denied.Body.String())
+	}
+	u1Err := decodeJSON(t, u1Denied)
+	if u1Err.s("code") != "link_create_disabled" || u1Err.s("scope") != "user" {
+		t.Fatalf("expected code=link_create_disabled scope=user, got %v", u1Err)
+	}
+	// u2 unaffected by u1's per-user restriction.
+	if r := callDrive("POST", "/api/v1/links", cookieU2, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, u2File)), jsonHdr); r.Code != 200 {
+		t.Fatalf("unrestricted u2 POST /links expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	// Existing link remains accessible, copyable (§4.5.2), editable, and extendable.
+	if r := callDrive("GET", "/api/v1/public/"+existingTok, "", nil, nil); r.Code != 200 {
+		t.Fatalf("existing public link must remain accessible after creation disabled, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/links/"+existingID+"/copy", cookieU1, strings.NewReader(`{}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("existing link must remain copyable after creation disabled (§4.5.2), got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PATCH", "/api/v1/links/"+existingID, cookieU1, strings.NewReader(`{"note":"still-editable"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("existing link edit expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/links/batch", cookieU1, strings.NewReader(fmt.Sprintf(`{"action":"extend","ids":[%q],"days":3}`, existingID)), jsonHdr); r.Code != 200 {
+		t.Fatalf("existing link extend expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	// SHR-01 in-site folder sharing remains completely unaffected!
+	inSiteShare := callDrive("POST", "/api/v1/shares", cookieU1, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"adm03-u2@example.test","permission":"read"}`, u1Dir)), jsonHdr)
+	if inSiteShare.Code != 200 {
+		t.Fatalf("SHR-01 in-site folder sharing must remain allowed when link creation disabled, got %d %s", inSiteShare.Code, inSiteShare.Body.String())
+	}
+
+	// 4. Site-wide disable (settings.links.allowCreate=false) + per-user allow exception (u2 allowCreate=true):
+	//    restore u1 inherit -> u1 gets 403 scope=site; u2 exception overrides site false -> POST /links succeeds!
+	if r := callDrive("PATCH", "/api/v1/admin/users/"+u1ID, cookieSuper, strings.NewReader(`{"linkPolicy":null}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("restore u1 inherit failed: %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/users/"+u2ID, cookieSuper, strings.NewReader(`{"linkPolicy":{"allowCreate":true}}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("grant u2 allowCreate=true exception failed: %d %s", r.Code, r.Body.String())
+	}
+	ver := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil)).n("version")
+	siteOff := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"allowCreate":false}}`, ver)), jsonHdr)
+	if siteOff.Code != 200 {
+		t.Fatalf("disable site allowCreate failed: %d %s", siteOff.Code, siteOff.Body.String())
+	}
+	if M(decodeJSON(t, siteOff)["values"].(map[string]any)).b("allowCreate") {
+		t.Fatal("expected PATCH response values.allowCreate=false")
+	}
+
+	u1SiteDenied := callDrive("POST", "/api/v1/links", cookieU1, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, u1File)), jsonHdr)
+	if u1SiteDenied.Code != 403 {
+		t.Fatalf("u1 under site allowCreate=false expected 403, got %d %s", u1SiteDenied.Code, u1SiteDenied.Body.String())
+	}
+	u1SiteErr := decodeJSON(t, u1SiteDenied)
+	if u1SiteErr.s("code") != "link_create_disabled" || u1SiteErr.s("scope") != "site" {
+		t.Fatalf("expected code=link_create_disabled scope=site, got %v", u1SiteErr)
+	}
+	// GET /links returns policy reflecting allowCreate=false & sources.allowCreate="site" alongside existing links.
+	u1LinksResp := decodeJSON(t, callDrive("GET", "/api/v1/links", cookieU1, nil, nil))
+	u1LinksPol := M(u1LinksResp["policy"].(map[string]any))
+	if u1LinksPol.b("allowCreate") || M(u1LinksPol["sources"].(map[string]any)).s("allowCreate") != "site" {
+		t.Fatalf("unexpected GET /links policy under site disable: %v", u1LinksPol)
+	}
+	// Existing link still valid under site-wide disable, and owner can still explicitly revoke it.
+	if r := callDrive("GET", "/api/v1/public/"+existingTok, "", nil, nil); r.Code != 200 {
+		t.Fatalf("existing link must stay valid under site-wide disable, got %d", r.Code)
+	}
+	if r := callDrive("DELETE", "/api/v1/links/"+existingID, cookieU1, nil, nil); r.Code != 204 {
+		t.Fatalf("owner must still be able to revoke existing link under site-wide disable, got %d %s", r.Code, r.Body.String())
+	}
+	// u2 with per-user allowCreate=true overrides site-wide disable!
+	u2Me := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieU2, nil, nil))
+	u2Pol := M(u2Me["linkPolicy"].(map[string]any))
+	if !u2Pol.b("allowCreate") || !u2Pol.b("userException") || M(u2Pol["sources"].(map[string]any)).s("allowCreate") != "user" {
+		t.Fatalf("expected u2 allowCreate=true from user overriding site=false, got %v", u2Pol)
+	}
+	if r := callDrive("POST", "/api/v1/links", cookieU2, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, u2File)), jsonHdr); r.Code != 200 {
+		t.Fatalf("u2 with allowCreate=true override expected 200 under site disable, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 5. History records allowCreate change, and re-enabling site allowCreate restores creation for u1 immediately.
+	hist := decodeJSON(t, callDrive("GET", "/api/v1/admin/history?section=links&limit=1", cookieSuper, nil, nil))
+	histItems, _ := hist["items"].([]any)
+	if len(histItems) == 0 {
+		t.Fatal("expected links settings history entry")
+	}
+	changedKeys, _ := M(histItems[0].(map[string]any))["changedKeys"].([]any)
+	foundAllowCreate := false
+	for _, k := range changedKeys {
+		if fmt.Sprint(k) == "allowCreate" {
+			foundAllowCreate = true
+			break
+		}
+	}
+	if !foundAllowCreate {
+		t.Fatalf("expected allowCreate in links history changedKeys, got %v", changedKeys)
+	}
+
+	ver = decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil)).n("version")
+	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"allowCreate":true}}`, ver)), jsonHdr); r.Code != 200 {
+		t.Fatalf("re-enable site allowCreate failed: %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/links", cookieU1, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, u1File)), jsonHdr); r.Code != 200 {
+		t.Fatalf("u1 should be able to create link again after site allowCreate=true, got %d %s", r.Code, r.Body.String())
+	}
+}

@@ -17,6 +17,7 @@ export const settingLabels={
  bytesPerSecond:'每秒传输上限（字节）|Bytes per second|速度上限（バイト/秒）',
  blockHotlink:'阻止外站引用|Block hotlinks|外部サイトからの参照を禁止',
  visitDays:'访问记录保留天数|Visit log retention (days)|アクセス記録の保持日数',
+ allowCreate:'允许创建分享链接（全站默认）|Allow creating share links (site default)|共有リンクの作成を許可（サイト既定）',
  bundleMaxFiles:'单次打包文件数上限（默认 100,000）|Max files per ZIP bundle (default 100,000)|1回のZIP梱包ファイル数上限（既定 100,000）',
  bundleMaxBytes:'单次打包总大小上限（十进制，默认 50 GB）|Max total size per ZIP bundle (decimal, default 50 GB)|1回のZIP梱包総サイズ上限（10進、既定 50 GB）',
  remindDays:'到期前站内提醒天数（0 关闭，出厂 1 天）|Expiry reminder lead time (days; 0 = off, default 1)|期限前リマインダー日数（0 で無効・既定 1 日）',
@@ -39,6 +40,7 @@ export const settingLabels={
  export function checkPolicy(section:string,v:Data){
   if(section==='auth'&&v.loginChallenge>v.loginLock)throw Error(t('触发验证的次数不能多于锁定次数。|Challenge before locking the account.|認証回数はロック回数以下にしてください。'))
   if(section==='links'){
+   if(v.allowCreate!==undefined&&typeof v.allowCreate!=='boolean')throw Error(t('是否允许创建分享链接须为开关值。|Allow creating share links must be a boolean switch.|共有リンク作成許可はオン・オフで指定してください。'))
    if(v.defaultDays>v.maxDays)throw Error(t('默认天数不能超过最大天数。|Default duration exceeds the limit.|既定日数が上限を超えています。'))
    if(typeof v.remindDays==='number'&&(v.remindDays<0||v.remindDays>30))throw Error(t('到期前提醒天数须为 0 至 30 之间的整数。|Reminder lead time must be an integer between 0 and 30 days.|リマインダー日数は 0〜30 の整数で指定してください。'))
    if(v.bundleMaxFiles!==undefined&&(!Number.isSafeInteger(v.bundleMaxFiles)||v.bundleMaxFiles<1))throw Error(t('单次打包文件数上限须为大于 0 的整数。|Max files per ZIP bundle must be a positive integer.|1回のZIP梱包ファイル数上限は 1 以上の整数で指定してください。'))

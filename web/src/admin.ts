@@ -852,7 +852,7 @@ function settings(key:string,onSaved?:()=>void){
  const siteEditableSet=key==='site'
   ?new Set<string>(Array.isArray(res.editableKeys)?res.editableKeys.map(String):(root()?['siteName','mascot','welcome','announcement','copyright','background','primary','locale','theme']:['siteName','mascot','welcome','announcement','copyright','background','primary']))
   :null
- const data=key==='auth'?{shareByName:false,...values}:key==='providers'?{enabled:false,...values}:key==='captcha'?{attack:false,...values}:key==='site'?{mascot:true,...values}:key==='links'?{visitDays:90,truncateIp:false,remindDays:1,bundleMaxFiles:100000,bundleMaxBytes:50000000000,...values}:values
+ const data=key==='auth'?{shareByName:false,...values}:key==='providers'?{enabled:false,...values}:key==='captcha'?{attack:false,...values}:key==='site'?{mascot:true,...values}:key==='links'?{allowCreate:true,visitDays:90,truncateIp:false,remindDays:1,bundleMaxFiles:100000,bundleMaxBytes:50000000000,...values}:values
  const topNotices:Child[]=[]
  if(key==='site'&&!root()){
   const roLocale=String(values.locale||'zh-CN')
@@ -999,6 +999,9 @@ function settings(key:string,onSaved?:()=>void){
   controls.push(row(field(policies[k]||labels[k]||k,el,type!=='checkbox'),resetBtn))
  }else{
   controls.push(field(policies[k]||labels[k]||k,el,type!=='checkbox'))
+  if(key==='links'&&k==='allowCreate'){
+   controls.push(hint('控制全站是否默认允许新建公开分享链接；关闭后仅阻止新建，不会自动撤销或使已有链接失效，也不影响站内文件夹共享。如需为个别账号单独开放或禁止新建，可在「用户管理」中设置单用户例外（优先级：单用户例外 > 全站设置）。|Controls whether creating new public share links is allowed site-wide by default. Turning this off blocks new links only—existing links remain active and in-site folder sharing is unaffected. Individual accounts can be allowed or restricted in Users (precedence: per-user > site).|サイト全体で公開共有リンクの新規作成を許可するかを制御します。オフにしても新規作成のみが制限され、既存リンクやユーザーとのフォルダ共有には影響しません。個別アカウントの許可・制限は「ユーザー管理」で設定できます（優先順位：個別例外 > サイト既定）。'))
+  }
   if(key==='auth'&&k==='requireUserTotp'){
    controls.push(hint('仅适用于普通用户（管理员与超级管理员永不受此限制）；开启后未绑定验证器的普通用户下次登录须先完成绑定，已绑定的普通用户无法自助关闭（可使用「更换验证器」）。关闭不会取消任何用户已开启的二次验证或恢复码，且会通知全体超级管理员；已登录的存量会话暂不强制中断。|Applies only to standard users (admins and super admins are always exempt). Standard users without 2FA must complete setup on next sign-in, and enabled standard users cannot self-disable (Switch authenticator stays available). Turning this off never disables existing 2FA or recovery codes and notifies all super admins; already signed-in sessions are not forcibly cut off.|一般ユーザーのみ適用（管理者・最高管理者は常に対象外）。未設定の一般ユーザーは次回ログイン時に登録が必要となり、有効化済み一般ユーザーは自身で無効化できません（「認証アプリを変更」は利用可能）。オフにしても既存の二段階認証や復旧コードは解除されず全最高管理者へ通知されます。ログイン済みセッションは強制切断しません。'))
   }
@@ -1207,12 +1210,16 @@ function linkSourceLabel(src?:string){
 }
 function formatEffectiveLinkPolicySummary(eff?:Data){
  if(!eff||typeof eff!=='object')return ''
+ const canCreate=eff.allowCreate!==false
+ const createText=canCreate
+  ?t('允许新建链接|New links allowed|新規リンク可')
+  :t('禁止新建链接|New links disabled|新規リンク不可')
  const maxD=Number(eff.maxDays||90)
  const perm=eff.allowPermanent===true
   ?t('允许永久|Permanent allowed|無期限可')
   :t('禁止永久|No permanent|無期限不可')
  const srcs=(eff.sources&&typeof eff.sources==='object'?eff.sources:{}) as Data
- return `${t('生效分享期限|Effective share limit|共有有効期限')}：${t('最长|max|最大')} ${maxD} ${t('天|d|日')}（${linkSourceLabel(srcs.maxDays)}）· ${perm}（${linkSourceLabel(srcs.allowPermanent)}）`
+ return `${t('生效分享策略|Effective share policy|共有ポリシー')}：${createText}（${linkSourceLabel(srcs.allowCreate)}）· ${t('最长|max|最大')} ${maxD} ${t('天|d|日')}（${linkSourceLabel(srcs.maxDays)}）· ${perm}（${linkSourceLabel(srcs.allowPermanent)}）`
 }
 function editUser(u?:Data,onDone?:()=>unknown){
  const path='/admin/users'+(u?'/'+id(u.id):'')
@@ -1247,6 +1254,12 @@ function editUser(u?:Data,onDone?:()=>unknown){
 
   const ov=(u.linkPolicyOverride&&typeof u.linkPolicyOverride==='object'?u.linkPolicyOverride:{}) as Data
   const eff=(u.effectiveLinkPolicy&&typeof u.effectiveLinkPolicy==='object'?u.effectiveLinkPolicy:null) as Data|null
+  const initCreate=ov.allowCreate===true?'allow':ov.allowCreate===false?'deny':'inherit'
+  const createEl=select('userLinkAllowCreate',{
+   inherit:'继承全站设置|Inherit site setting|サイト既定を継承',
+   allow:'允许创建分享链接|Allow creating share links|共有リンク作成を許可',
+   deny:'禁止创建分享链接|Disallow creating share links|共有リンク作成を禁止'
+  },initCreate)
   const maxEl=input('userLinkMaxDays','number',ov.maxDays!=null?Number(ov.maxDays):'')
   maxEl.min='1';maxEl.max='3650'
   maxEl.placeholder=t('留空继承角色或全站规则|Blank = inherit role/site|空欄＝権限別・サイト既定を継承')
@@ -1259,9 +1272,10 @@ function editUser(u?:Data,onDone?:()=>unknown){
   const shortenUserCb=input('userLinkShorten','checkbox',false)
   const lpErr=h('div','error');lpErr.role='alert'
   const lpCard=card(
-   h('strong','',t('单用户分享有效期例外（仅超级管理员）|Per-user share lifetime exception (superadmin only)|個別ユーザー共有有効期限例外（最高管理者のみ）')),
-   hint('优先级：单用户例外 > 角色例外 > 全站规则；每项独立生效，留空或选「继承」即跟随上级规则。|Precedence: per-user exception > role exception > site rule. Each field resolves independently; blank or Inherit follows the parent rule.|優先順位：個別ユーザー例外 > 権限別例外 > サイト既定。項目ごとに独立適用され、空欄・継承で上位ルールに従います。'),
+   h('strong','',t('单用户分享例外（仅超级管理员）|Per-user share exception (superadmin only)|個別ユーザー共有例外（最高管理者のみ）')),
+   hint('新建分享开关按「单用户例外 > 全站设置」生效（关闭仅阻止新建公开链接，不自动失效已有链接，也不影响站内文件夹共享）；有效期与永久链接按「单用户例外 > 角色例外 > 全站规则」逐项独立生效，留空或选「继承」即跟随上级规则。|Link creation follows per-user > site (disabling blocks new public links only; existing links and in-site folder sharing are unaffected). Lifetime and permanent rules follow per-user > role > site independently; blank or Inherit follows the parent rule.|新規作成許可は「個別例外 > サイト既定」（オフにしても既存リンクやフォルダ共有には影響しません）、有効期限・無期限は「個別例外 > 権限別 > サイト既定」で項目ごとに適用されます。'),
    eff?hint(formatEffectiveLinkPolicySummary(eff)):null,
+   field('新建公开分享链接权限|Create public share links|公開共有リンクの作成許可',createEl),
    field('个人最长有效天数（1–3650，留空继承）|Per-user max lifetime (days, 1–3650; blank = inherit)|個別最大日数（1〜3650・空欄で継承）',maxEl),
    field('个人永久链接规则|Per-user permanent link rule|個別無期限リンクルール',permEl),
    field('收紧时同时缩短该用户超出新上限的存量有效链接（并通知本人）|When tightening, shorten this user’s active links exceeding the new limit (notifies user)|厳格化時にこのユーザーの既存有効リンクも短縮する（本人へ通知）',shortenUserCb),
@@ -1270,6 +1284,8 @@ function editUser(u?:Data,onDone?:()=>unknown){
     btn('保存分享例外|Save share exception|共有例外を保存',async()=>{
      lpErr.textContent=''
      const nextOv:Data={}
+     if(createEl.value==='allow')nextOv.allowCreate=true
+     else if(createEl.value==='deny')nextOv.allowCreate=false
      const rawMax=maxEl.value.trim()
      if(rawMax!==''){
       const n=Number(rawMax)
@@ -1515,12 +1531,15 @@ function usersPanel(signal?:AbortSignal){
     :effLp?.roleException===true
      ?h('span','stateTag poolTag',t('角色分享例外|Role share override|権限別共有例外'))
      :null
+   const lpBlockedTag=effLp?.allowCreate===false
+    ?h('span','stateTag bad poolTag','⊘ '+t('禁止新建分享|New links disabled|新規リンク不可'))
+    :null
    const more=h('details','userDetails')
    const summary=h('summary','',t('详情|Details|詳細'))
    summary.dataset.userAction='summary'
    summary.setAttribute('aria-label',`${t('详情|Details|詳細')} · ${uname}（${statusName(st)}）`)
    more.append(summary,userIdentityBar(r,'userDetailsHead'),facts({...r,acceptedTermsVersion:typeof r.acceptedTermsVersion==='number'?r.acceptedTermsVersion:t('未记录（历史或管理员创建账号）|Not recorded (legacy or admin-created)|未記録（既存または管理者作成）')}))
-   const headRow=h('div','row userCardHead',userAvatar(r,'userAvatar'),h('strong','wrap',uname),statusTag,roleTag,lpExTag,curTag)
+   const headRow=h('div','row userCardHead',userAvatar(r,'userAvatar'),h('strong','wrap',uname),statusTag,roleTag,lpBlockedTag,lpExTag,curTag)
    const cardEl=card(
     headRow,
     quotaSummary,

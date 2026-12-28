@@ -854,6 +854,11 @@ func policyCheck(section string, v M) {
 			}
 		}
 	case "links":
+		if v.has("allowCreate") {
+			if _, ok := v["allowCreate"].(bool); !ok {
+				bad()
+			}
+		}
 		if v.n("monthlyBytes") < 0 || v.n("bytesPerSecond") < 0 {
 			bad()
 		}

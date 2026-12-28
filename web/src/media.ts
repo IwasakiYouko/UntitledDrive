@@ -417,7 +417,13 @@ function normalizePolicy(p?:Data):LinkPolicy{
  const max=Math.max(def,Number(src?.maxDays||90))
  const rem=typeof src?.remindDays==='number'&&Number.isFinite(src.remindDays)?Math.max(0,Math.trunc(src.remindDays)):1
  const sources=src?.sources&&typeof src.sources==='object'?src.sources as LinkPolicy['sources']:undefined
- return {defaultDays:def,maxDays:max,allowPermanent:!!src?.allowPermanent,remindDays:rem,roleException:!!src?.roleException,userException:!!src?.userException,sources}
+ return {allowCreate:src?.allowCreate!==false,defaultDays:def,maxDays:max,allowPermanent:!!src?.allowPermanent,remindDays:rem,roleException:!!src?.roleException,userException:!!src?.userException,sources}
+}
+function linkCreateDisabledMessage(scope?:string){
+ if(scope==='user'){
+  return t('管理员已限制你的账号新建公开分享链接。已有分享链接仍可查看、复制、编辑或撤销，站内文件夹共享不受影响。|Your account is currently restricted from creating new public share links. Existing links can still be viewed, copied, edited, or revoked, and in-site folder sharing is unaffected.|このアカウントでは公開共有リンクの新規作成が制限されています。既存リンクの確認・コピー・編集・失効や、ユーザーとのフォルダ共有には影響しません。')
+ }
+ return t('管理员已暂停全站新建公开分享链接。已有分享链接仍可查看、复制、编辑或撤销，站内文件夹共享不受影响。|Creating new public share links is currently paused site-wide. Existing links can still be viewed, copied, edited, or revoked, and in-site folder sharing is unaffected.|サイト全体で公開共有リンクの新規作成が一時停止されています。既存リンクの確認・コピー・編集・失効や、ユーザーとのフォルダ共有には影響しません。')
 }
 function toLocalInputValue(dt:Date):string{
  const pad=(n:number)=>String(n).padStart(2,'0')
@@ -745,6 +751,28 @@ export function share(x:Entry){
   const pol=normalizePolicy(existingRes.policy)
   if(state.user)state.user.linkPolicy=pol
   const existing:Data[]=existingRes.items||[]
+  const listSection=h('section','stack shareSection',h('h3','',t('此项目的已有链接|Existing links for this item|この項目の既存リンク')))
+  if(!existing.length){
+   listSection.append(hint('暂未创建分享链接|No share links yet|共有リンクはまだありません'))
+  }else{
+   for(const r of existing){
+    const st=linkState(r)
+    const ops=row(...linkCopyButtons(r,showLinks),btn(editLabel,()=>editLinkModal(r,pol,showLinks),'outline'),btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(String(r.id)),'outline'))
+    if(!r.revokedAt)ops.append(btn(revoke,()=>ask(revoke,x.name,async()=>{await del('/links/'+id(r.id));showLinks()}),'danger'))
+    const summary=r.expiresAt?`${t(labels.expiresAt)}: ${date(r.expiresAt)}`:t('永久有效|No expiry|無期限')
+    listSection.append(h('div','stack shareItem',row(h('strong','',summary),linkStatusBadge(st)),r.note&&renderNote(String(r.note)),ops))
+   }
+  }
+  if(pol.allowCreate===false){
+   const scope=pol.sources?.allowCreate==='user'?'user':'site'
+   const disabledNotice=h('div','envNotice stack',
+    h('strong','',t('当前无法新建公开分享链接|Creating public share links is disabled|公開共有リンクの作成は制限中です')),
+    h('p','wrap',linkCreateDisabledMessage(scope)),
+    x.kind==='folder'&&row(btn('切换到站内共享|Switch to in-site sharing|ユーザーとの共有へ切替',()=>showMembers(),'outline'))
+   )
+   disabledNotice.setAttribute('role','status')
+   return [disabledNotice,listSection]
+  }
   const expiry=buildExpiryPicker(pol,{mode:'create'})
   const excl=bindPreviewDirectExclusion(x.kind==='file')
   const pwInput=input('password','password')
@@ -779,7 +807,18 @@ export function share(x:Entry){
    expiry.apply(payload)
    const createdSummary=summaryEl.textContent||''
    const hasPassword=!!payload.password
-   const r=await post('/links',payload)
+   let r:Data
+   try{
+    r=await post('/links',payload)
+   }catch(e){
+    if(e instanceof ApiError&&e.code==='link_create_disabled'){
+     const scope=typeof e.data?.scope==='string'?e.data.scope:'site'
+     toast(linkCreateDisabledMessage(scope),true)
+     showLinks()
+     return
+    }
+    throw e
+   }
    const webURL=r.url?localURL(r.url):''
    const directURL=r.directUrl?localURL(r.directUrl):''
    const autoCopied=webURL?await copyStrict(webURL,'已创建并复制网页链接|Created and copied share link|リンクを作成してコピーしました',true):false
@@ -820,18 +859,6 @@ export function share(x:Entry){
    field(labels.note,noteInput),
    excl.el
   )
-  const listSection=h('section','stack shareSection',h('h3','',t('此项目的已有链接|Existing links for this item|この項目の既存リンク')))
-  if(!existing.length){
-   listSection.append(hint('暂未创建分享链接|No share links yet|共有リンクはまだありません'))
-  }else{
-   for(const r of existing){
-    const st=linkState(r)
-    const ops=row(...linkCopyButtons(r,showLinks),btn(editLabel,()=>editLinkModal(r,pol,showLinks),'outline'),btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(String(r.id)),'outline'))
-    if(!r.revokedAt)ops.append(btn(revoke,()=>ask(revoke,x.name,async()=>{await del('/links/'+id(r.id));showLinks()}),'danger'))
-    const summary=r.expiresAt?`${t(labels.expiresAt)}: ${date(r.expiresAt)}`:t('永久有效|No expiry|無期限')
-    listSection.append(h('div','stack shareItem',row(h('strong','',summary),linkStatusBadge(st)),r.note&&renderNote(String(r.note)),ops))
-   }
-  }
   return [createForm,listSection]
   })
  }
@@ -950,8 +977,10 @@ function openBatchExtendModal(ids:string[],pol:LinkPolicy,names:Map<string,strin
 }
 
 export function shares(signal?:AbortSignal){
- const box=div(),batchBar=h('div','row linkBatchBar')
+ const box=div(),batchBar=h('div','row linkBatchBar'),createNotice=h('div','envNotice stack')
  batchBar.hidden=true
+ createNotice.hidden=true
+ createNotice.setAttribute('role','status')
  const filter=select('status',{'':'全部|All|すべて',active:'生效中|Active|有効',soon:'即将过期|Expiring|期限間近',expired:'已过期/用尽|Expired / limit reached|期限切れ・上限',revoked:'已撤销|Revoked|失効'})
  const selectedIds=new Set<string>()
  let loadSeq=0,loadCtrl:AbortController|null=null,currentInternal=false
@@ -1054,7 +1083,7 @@ export function shares(signal?:AbortSignal){
   linksTab.setAttribute('aria-pressed',String(!internal))
   usersTab.setAttribute('aria-pressed',String(internal))
   filter.hidden=internal
-  if(internal){selectedIds.clear();batchBar.hidden=true}
+  if(internal){selectedIds.clear();batchBar.hidden=true;createNotice.hidden=true}
   loadCtrl?.abort()
   const ctrl=new AbortController()
   loadCtrl=ctrl
@@ -1083,6 +1112,17 @@ export function shares(signal?:AbortSignal){
    }
    latestPolicy=normalizePolicy(resp.policy)
    if(state.user)state.user.linkPolicy=latestPolicy
+   if(latestPolicy.allowCreate===false){
+    const scope=latestPolicy.sources?.allowCreate==='user'?'user':'site'
+    createNotice.replaceChildren(
+     h('strong','',t('新建公开分享链接已暂停|Creating new public share links is disabled|公開共有リンクの新規作成は制限中')),
+     h('p','wrap',linkCreateDisabledMessage(scope))
+    )
+    createNotice.hidden=false
+   }else{
+    createNotice.hidden=true
+    createNotice.replaceChildren()
+   }
    latestRows=resp.items||[]
    const existingIds=new Set(latestRows.map(r=>String(r.id)))
    for(const k of [...selectedIds])if(!existingIds.has(k))selectedIds.delete(k)
@@ -1090,6 +1130,7 @@ export function shares(signal?:AbortSignal){
   }catch(e){
    if(seq!==loadSeq||ctrl.signal.aborted||signal?.aborted)return
    batchBar.hidden=true
+   createNotice.hidden=true
    box.replaceChildren(h('div','error',message(e)),btn(retry,()=>void show(internal)))
   }
  }
@@ -1098,7 +1139,7 @@ export function shares(signal?:AbortSignal){
  const usersTab=btn('站内共享|Users|ユーザー',()=>void show(true))
  const reloadBtn=btn('刷新|Refresh|更新',()=>void show(currentInternal),'outline')
  void show(false)
- return div(row(linksTab,usersTab,filter,reloadBtn),batchBar,box)
+ return div(row(linksTab,usersTab,filter,reloadBtn),createNotice,batchBar,box)
 }
 export function publicView(token:string){
  const key='/public/'+id(token),box=div(),stack:string[]=[]

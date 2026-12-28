@@ -238,6 +238,15 @@ func validateLinkRoleExceptions(raw any) M {
 	return out
 }
 
+func linksAllowCreateDefault(cfg M) bool {
+	if cfg.has("allowCreate") && cfg["allowCreate"] != nil {
+		if b, ok := cfg["allowCreate"].(bool); ok {
+			return b
+		}
+	}
+	return true
+}
+
 func validateUserLinkPolicyOverride(raw any) M {
 	if raw == nil {
 		return M{}
@@ -252,6 +261,12 @@ func validateUserLinkPolicyOverride(raw any) M {
 			continue
 		}
 		switch k {
+		case "allowCreate":
+			b, ok := val.(bool)
+			if !ok {
+				bad()
+			}
+			clean["allowCreate"] = b
 		case "maxDays":
 			days := entry.n("maxDays")
 			if days < 1 || days > 3650 {
@@ -271,9 +286,11 @@ func validateUserLinkPolicyOverride(raw any) M {
 	return clean
 }
 
-// effectiveLinkPolicyForUser resolves share link lifetime policy using strict precedence:
-// per-user override > role exception (admin/superadmin) > global site rule (LNK-03 / §4.5.1).
+// effectiveLinkPolicyForUser resolves share link policy using strict precedence:
+// allowCreate: per-user override > global site rule (ADM-03 / LNK-01, no undecided role rule);
+// maxDays & allowPermanent: per-user override > role exception (admin/superadmin) > global site rule (LNK-03 / §4.5.1).
 func effectiveLinkPolicyForUser(cfg M, role string, userOverrideRaw any) M {
+	allowCreate := linksAllowCreateDefault(cfg)
 	defDays := cfg.n("defaultDays")
 	maxDays := cfg.n("maxDays")
 	if defDays < 1 {
@@ -285,6 +302,7 @@ func effectiveLinkPolicyForUser(cfg M, role string, userOverrideRaw any) M {
 	allowPerm := cfg.b("allowPermanent")
 	roleEx := false
 	userEx := false
+	createSrc := "site"
 	maxSrc := "site"
 	permSrc := "site"
 
@@ -310,6 +328,13 @@ func effectiveLinkPolicyForUser(cfg M, role string, userOverrideRaw any) M {
 	}
 
 	if uex, ok := asSettingMap(userOverrideRaw); ok {
+		if uex.has("allowCreate") && uex["allowCreate"] != nil {
+			if b, ok := uex["allowCreate"].(bool); ok {
+				allowCreate = b
+				userEx = true
+				createSrc = "user"
+			}
+		}
 		if uex.has("maxDays") && uex["maxDays"] != nil {
 			if um := uex.n("maxDays"); um >= 1 && um <= 3650 {
 				maxDays = um
@@ -337,6 +362,7 @@ func effectiveLinkPolicyForUser(cfg M, role string, userOverrideRaw any) M {
 		}
 	}
 	return M{
+		"allowCreate":    allowCreate,
 		"defaultDays":    defDays,
 		"maxDays":        maxDays,
 		"allowPermanent": allowPerm,
@@ -344,6 +370,7 @@ func effectiveLinkPolicyForUser(cfg M, role string, userOverrideRaw any) M {
 		"roleException":  roleEx,
 		"userException":  userEx,
 		"sources": M{
+			"allowCreate":    createSrc,
 			"maxDays":        maxSrc,
 			"allowPermanent": permSrc,
 		},
@@ -634,6 +661,18 @@ func (c *request) shares(p []string) any {
 			bad()
 		}
 		f := c.node(file, false)
+		a := c.linkPolicy()
+		if !a.b("allowCreate") {
+			scope := "site"
+			if srcs, ok := asSettingMap(a["sources"]); ok && srcs.s("allowCreate") != "" {
+				scope = srcs.s("allowCreate")
+			}
+			msg := "管理员已暂停全站新建分享链接，已有链接与站内共享不受影响"
+			if scope == "user" {
+				msg = "管理员已限制你的账号新建分享链接，已有链接与站内共享不受影响"
+			}
+			failExtra(403, "link_create_disabled", msg, M{"scope": scope})
+		}
 		if m.b("direct") && (m.b("previewOnly") || f.s("kind") != "file") {
 			bad()
 		}
@@ -650,7 +689,6 @@ func (c *request) shares(p []string) any {
 				bad()
 			}
 		}
-		a := c.linkPolicy()
 		expires := time.Now().Add(time.Hour * 24 * time.Duration(a.n("defaultDays")))
 		if m.s("expiresAt") != "" && !m.b("permanent") {
 			var e error

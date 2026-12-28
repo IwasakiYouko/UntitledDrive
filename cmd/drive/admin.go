@@ -195,8 +195,12 @@ func (c *request) admin(p []string) any {
 				}
 			}
 			if key == "links" {
-				maxF, maxB := effectiveBundleLimits(c.settings("links"))
+				linksCfg := c.settings("links")
+				maxF, maxB := effectiveBundleLimits(linksCfg)
 				if raw, ok := result["values"].(map[string]any); ok {
+					if _, hasCreate := raw["allowCreate"]; !hasCreate {
+						raw["allowCreate"] = linksAllowCreateDefault(linksCfg)
+					}
 					if _, hasF := raw["bundleMaxFiles"]; !hasF {
 						raw["bundleMaxFiles"] = maxF
 					}
@@ -279,6 +283,9 @@ func (c *request) admin(p []string) any {
 			if key == "links" {
 				maxF, maxB := effectiveBundleLimits(vals)
 				if raw, ok := saved["values"].(map[string]any); ok {
+					if _, hasCreate := raw["allowCreate"]; !hasCreate {
+						raw["allowCreate"] = linksAllowCreateDefault(vals)
+					}
 					if _, hasF := raw["bundleMaxFiles"]; !hasF {
 						raw["bundleMaxFiles"] = maxF
 					}
@@ -587,6 +594,11 @@ func (c *request) validateSettings(section string, v M, existing M) M {
 			bad()
 		}
 	case "links":
+		if v.has("allowCreate") {
+			if _, ok := v["allowCreate"].(bool); !ok {
+				bad()
+			}
+		}
 		if v.n("defaultDays") < 1 || v.n("maxDays") < v.n("defaultDays") || v.n("maxDays") > 3650 {
 			bad()
 		}

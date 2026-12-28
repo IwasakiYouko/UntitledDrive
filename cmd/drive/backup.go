@@ -501,6 +501,9 @@ func inspectSnapshotAssets(key string, insert func(snapshotRow), out string) (in
 				}
 			case "links":
 				if v, ok := m["vals"].(map[string]any); ok {
+					if _, exists := v["allowCreate"]; !exists {
+						v["allowCreate"] = true
+					}
 					if _, exists := v["visitDays"]; !exists {
 						v["visitDays"] = int64(90)
 					}
