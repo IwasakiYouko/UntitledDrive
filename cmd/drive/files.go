@@ -570,10 +570,10 @@ func (c *request) files(p []string) any {
 		return c.versions(id, p[3], p[4])
 	}
 	if c.method == "GET" {
-		f := c.node(id, false)
 		if p[2] == "" {
-			return clean(f)
+			return c.fileDetail(id)
 		}
+		f := c.node(id, false)
 		if p[2] == "subtitles" || p[2] == "subtitle" {
 			return c.fileSubtitles(f, p[2])
 		}
@@ -581,6 +581,55 @@ func (c *request) files(p []string) any {
 	}
 	action := map[string]string{"DELETE ": "delete", "DELETE purge": "purge", "POST restore": "restore", "POST copy": "copy", "PATCH ": "edit"}[c.method+" "+p[2]]
 	return c.mutate(id, action)
+}
+func (c *request) fileDetail(id string) M {
+	f := require(c.one(visibleWithPath+" and not trashed and t.id=$2", c.uid, id))
+	isOwner := f.s("ownerId") == c.uid
+	scope := f.s("scope")
+	kind := f.s("kind")
+	node := clean(f)
+	if kind != "file" {
+		delete(node, "hash")
+	}
+	if actors := c.one(`select
+		coalesce(nullif(cu.display_name,''),cu.username,'') "createdByName",
+		coalesce(nullif(mu.display_name,''),mu.username,'') "updatedByName"
+		from files f
+		left join users cu on cu.id=f.author
+		left join lateral (select author from versions where file=f.id order by seq desc limit 1) lv on true
+		left join users mu on mu.id=coalesce(lv.author,f.author)
+		where f.id=$1`, id); actors != nil {
+		if v := actors.s("createdByName"); v != "" {
+			node["createdByName"] = v
+		}
+		if v := actors.s("updatedByName"); v != "" {
+			node["updatedByName"] = v
+		}
+	}
+	if isOwner {
+		stats := c.one(`select
+			(select count(*) from shares s join users u on u.id=s.uid and u.status='active' where s.file=$1) "shareCount",
+			exists(select 1 from tree t join shares s on s.file=any(t.ids) and s.file<>t.id join users u on u.id=s.uid and u.status='active' where t.id=$1) "inheritedShare",
+			(select count(*) from links where file=$1 and revoked is null and hidden_at is null and (expires is null or expires>now()) and (cap=0 or downloads<cap)) "activeLinkCount"`, id)
+		node["sharedWithMe"] = false
+		if stats != nil {
+			node["shareCount"] = stats.n("shareCount")
+			node["inheritedShare"] = stats.b("inheritedShare")
+			node["activeLinkCount"] = stats.n("activeLinkCount")
+		} else {
+			node["shareCount"] = int64(0)
+			node["inheritedShare"] = false
+			node["activeLinkCount"] = int64(0)
+		}
+	} else {
+		node["sharedWithMe"] = true
+		if scope == id {
+			node["shareScope"] = "root"
+		} else {
+			node["shareScope"] = "inherited"
+		}
+	}
+	return node
 }
 func (c *request) checkFileGuards(f M, opts M, isTrash bool) {
 	if opts == nil {

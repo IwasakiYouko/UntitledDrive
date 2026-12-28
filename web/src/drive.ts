@@ -8,7 +8,7 @@ import {
   field, img, title, hint, t, lang, state, toast, actionToast, fail, message, load, modal,
   ask, facts, date, size, footer, pref, prefs, labels,
   save, remove, retry, closeText, empty, refresh,
-  views, category, downloadText, lazyChunk, notifSync, imeEvent, trackIme, entryLocation, type Action
+  views, category, downloadText, lazyChunk, notifSync, imeEvent, trackIme, entryLocation, copyStrict, type Action
 } from './ui'
 
 export {views}
@@ -444,7 +444,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(search)filters.q=arg;else if(!home)filters.view=page
  const selected=new Set<Entry>()
  let items:Entry[]=[],visible:Entry[]=[],focus:Entry|undefined,anchor=0
- let currentFolder:Listing['current']
+ let currentFolder:Listing['current'],currentCrumbs:Entry[]=[]
+ const detailCache=new Map<string,Entry>()
+ let detailGen=0,detailCtrl:AbortController|null=null,detailLoadingKey=''
+ const detailKey=(x:Entry)=>`${x.id}:${x.versionId||''}:${x.updatedAt||''}:${x.parentId||''}:${x.name}:${x.shareRootId||''}`
+ const clearDetails=()=>{detailGen++;detailCtrl?.abort();detailCtrl=null;detailLoadingKey='';detailCache.clear()}
  const isReadOnlyDir=()=>home&&currentFolder?.permission==='read'
  const canModify=(y:Entry)=>y.permission!=='read'&&!(y.shareRootId&&y.id===y.shareRootId)
  const readonlyBanner=h('div','readonlyBar',t(readOnlyDirText));readonlyBanner.hidden=true
@@ -645,10 +649,107 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  render()
  modal('列设置|Columns|列の設定',hint('始终显示名称和操作|Name and actions are always visible|名前と操作は常に表示'),box,btn('恢复默认|Reset|初期化',()=>{chosen=defaults.slice();update()}))
  }
+ const kindLabels:Data={folder:'文件夹|Folder|フォルダ',image:views.images,audio:views.audio,video:views.videos,office:views.documents,pdf:'PDF|PDF|PDF',text:views.documents,zip:views.archives,other:'其他|Other|その他'}
+ const permLabel=(p?:string)=>t(({read:'只读|Read|読取',write:'读写|Write|書込',owner:'所有者|Owner|所有者'} as Data)[p||'owner']||'—')
+ const resolvedLocation=(x:Entry,enriched?:Entry)=>{
+  if(enriched&&enriched.path!==undefined)return entryLocation(enriched)
+  if(x.path!==undefined)return entryLocation(x)
+  if(home){
+   const rel=currentCrumbs.map(c=>c.name).filter(Boolean).join('/')
+   const isShared=Boolean(x.shareRootId||currentFolder?.shareRootId)
+   const rootTxt=t(isShared?views.shared:views.files)
+   return rel?rootTxt+' / '+rel.split('/').join(' / '):rootTxt
+  }
+  if(page==='shared')return t(views.shared)
+  if(trash)return t(x.shareRootId?'回收站（共享目录）|Trash (shared folder)|ゴミ箱（共有フォルダ）':'回收站|Trash|ゴミ箱')
+  return detailLoadingKey===detailKey(x)?t('加载中…|Loading…|読み込み中…'):''
+ }
+ const shareStatusText=(x:Entry,enriched?:Entry)=>{
+  if(trash)return ''
+  const src=enriched||x
+  if(src.sharedWithMe===true||(src.permission&&src.permission!=='owner')||Boolean(src.shareRootId)){
+   const perm=permLabel(src.permission||'read')
+   const l=lang()
+   return l==='en'?`Shared with me (${perm})`:l==='ja'?`共有された項目（${perm}）`:`他人与我共享（${perm}）`
+  }
+  if(!enriched)return detailLoadingKey===detailKey(x)?t('加载中…|Loading…|読み込み中…'):''
+  const sc=Number(enriched.shareCount||0),inh=enriched.inheritedShare===true,l=lang()
+  if(sc>0&&inh)return l==='en'?`Shared in-site (${sc} member(s), plus inherited)`:l==='ja'?`サイト内共有中（${sc} 人・親フォルダ継承あり）`:`已站内共享（${sc} 位成员，且随上级共享）`
+  if(sc>0)return l==='en'?`Shared in-site (${sc} member(s))`:l==='ja'?`サイト内共有中（${sc} 人）`:`已站内共享（${sc} 位成员）`
+  if(inh)return t('随上级文件夹共享|Inherited from shared folder|親フォルダの共有を継承')
+  return t('未站内共享|Not shared in-site|サイト内未共有')
+ }
+ const linkStatusText=(x:Entry,enriched?:Entry)=>{
+  if(trash||(x.permission&&x.permission!=='owner')||Boolean(x.shareRootId))return ''
+  if(!enriched)return detailLoadingKey===detailKey(x)?t('加载中…|Loading…|読み込み中…'):''
+  if(typeof enriched.activeLinkCount!=='number')return ''
+  const lc=Number(enriched.activeLinkCount||0),l=lang()
+  if(lc>0)return l==='en'?`${lc} active share link(s)`:l==='ja'?`有効な共有リンク ${lc} 件`:`已有 ${lc} 个有效分享链接`
+  return t('暂无有效分享链接|No active share links|有効な共有リンクなし')
+ }
+ const loadDetail=(x:Entry)=>{
+  const key=detailKey(x)
+  if(trash||detailCache.has(key)||detailLoadingKey===key)return
+  const gen=++detailGen
+  detailCtrl?.abort()
+  const ctrl=new AbortController()
+  detailCtrl=ctrl
+  detailLoadingKey=key
+  void api<Entry>(filePath(x.id),'GET',undefined,ctrl.signal).then(res=>{
+   if(signal.aborted||ctrl.signal.aborted||gen!==detailGen)return
+   detailLoadingKey=''
+   detailCache.set(key,res)
+   if(inspect&&focus&&detailKey(focus)===key)renderPane()
+  },()=>{
+   if(signal.aborted||ctrl.signal.aborted||gen!==detailGen)return
+   detailLoadingKey=''
+   if(inspect&&focus&&detailKey(focus)===key)renderPane()
+  })
+ }
+ function renderPane(){
+  const target=focus
+  pane.hidden=!inspect
+  if(!inspect||!target){
+   pane.replaceChildren(row(title(detail),btn('×',()=>{inspect=false;draw();if(focus)focusEntry(focus.id)},'end icon',closeText)),hint('选择一个项目查看详情|Select an item to see details|項目を選択してください'))
+   return
+  }
+  const key=detailKey(target)
+  const enriched=detailCache.get(key)
+  if(!trash&&!enriched&&detailLoadingKey!==key)loadDetail(target)
+  const loc=resolvedLocation(target,enriched)
+  const shareTxt=shareStatusText(target,enriched)
+  const linkTxt=linkStatusText(target,enriched)
+  const hashVal=target.kind==='file'?String((enriched?.hash??target.hash)||'').trim():''
+  const paneFacts:Data={
+   itemType:t(kindLabels[category(target)]||category(target)),
+   size:target.kind==='file'?target.size:null,
+   location:loc||null,
+   createdAt:target.createdAt||null,
+   createdByName:enriched?.createdByName||null,
+   updatedAt:target.updatedAt||null,
+   updatedByName:enriched?.updatedByName||null,
+   deletedAt:trash&&target.deletedAt?target.deletedAt:null,
+   permission:permLabel(target.permission),
+   shareStatus:shareTxt||null,
+   linkStatus:linkTxt||null
+  }
+  const hashBlock=hashVal?h('div','stack hashBox',
+   row(h('small','muted','SHA-256'),btn('复制|Copy|コピー',()=>copyStrict(hashVal,'已复制 SHA-256|SHA-256 copied|SHA-256 をコピーしました'),'outline end','复制文件 SHA-256 哈希|Copy file SHA-256 hash|ファイルの SHA-256 ハッシュをコピー')),
+   h('code','hashCode',hashVal)
+  ):null
+  pane.replaceChildren(
+   row(title(detail),btn('×',()=>{inspect=false;draw();if(focus)focusEntry(focus.id)},'end icon',closeText)),
+   h('div','sample',icon(target)),
+   h('h3','wrap',target.name),
+   row(...actions([target])),
+   facts(paneFacts),
+   ...(hashBlock?[hashBlock]:[]),
+   ...(!trash?[row(...(target.kind==='file'?[btn(labels.versions,()=>versions(target),'outline')]:[]),btn(activityLabel,()=>openActivity(target),'outline'))]:[])
+  )
+ }
  function draw(){
  const target=focus,selecting=isSelecting()
- pane.hidden=!inspect
- pane.replaceChildren(row(title(detail),btn('×',()=>{inspect=false;draw();if(focus)focusEntry(focus.id)},'end icon',closeText)),...(target?[h('div','sample',icon(target)),h('h3','wrap',target.name),row(...actions([target])),facts({...(search||target.path!==undefined?{location:entryLocation(target)}:{}),size:target.kind==='file'?target.size:null,updatedAt:target.updatedAt,createdAt:target.createdAt,permission:target.permission}),...(!trash?[row(...(target.kind==='file'?[btn(labels.versions,()=>versions(target),'outline')]:[]),btn(activityLabel,()=>openActivity(target),'outline'))]:[])]:[hint('选择一个项目查看详情|Select an item to see details|項目を選択してください')]))
+ renderPane()
  area.classList.toggle('selecting',selecting)
  tools.className='row tools'+(selecting?' selecting':'')
  if(selecting){
@@ -698,8 +799,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const shown=(home?chosen:page==='shared'?['permission','updatedAt']:defaults).filter(k=>(room-=widths[k])>=0)
  table.style.setProperty('--cols',shown.map(k=>widths[k]+'px').join(' ')||'')
  table.style.setProperty('--layout',['32px','48px','minmax(105px,1fr)',...shown.map(k=>widths[k]+'px'),'44px'].join(' '))
- const kindLabels:Data={folder:'文件夹|Folder|フォルダ',image:views.images,audio:views.audio,video:views.videos,office:views.documents,pdf:'PDF|PDF|PDF',text:views.documents,zip:views.archives,other:'其他|Other|その他'}
- const column=(k:string,x:Entry)=>k==='size'?x.kind==='folder'?'—':size(x.size):k==='updatedAt'?date(x.deletedAt||x.updatedAt):k==='createdAt'?date(x.createdAt):k==='permission'?t(({read:'只读|Read|読取',write:'读写|Write|書込',owner:'所有者|Owner|所有者'} as Data)[x.permission||'owner']||'—'):t(kindLabels[category(x)]||category(x))
+ const column=(k:string,x:Entry)=>k==='size'?x.kind==='folder'?'—':size(x.size):k==='updatedAt'?date(x.deletedAt||x.updatedAt):k==='createdAt'?date(x.createdAt):k==='permission'?permLabel(x.permission):t(kindLabels[category(x)]||category(x))
  if(visible.length&&!grid)table.append(h('div','fileRow heading',wrapCheck(all),h('span',''),t(labels.name),...shown.map(k=>h('span','desktop',t(cols[k]))),home&&btn('⚙',columns,'icon','列设置|Columns|列の設定')))
  visible.forEach((x,i)=>{
   const isSelected=selected.has(x),isCurrent=target===x,mobilePicking=selecting&&(isMobile()||touchMode)
@@ -859,6 +959,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   if(reqSignal?.aborted||signal.aborted||(expectedGen!==undefined&&expectedGen!==listGen))return false
   currentFolder=r.current
+  currentCrumbs=r.breadcrumbs||[]
+  clearDetails()
   readonlyBanner.hidden=!isReadOnlyDir()
   if(newFolderBtn){newFolderBtn.hidden=isReadOnlyDir();newFolderBtn.disabled=isReadOnlyDir()}
   emitFolderState()
@@ -874,7 +976,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  let refreshInFlight=false,queuedRefresh=false,queuedReason='',refreshCtrl:AbortController|null=null,fetchCtrl:AbortController|null=null
  let queuedAcks:Array<(ok:boolean)=>void>=[]
  const flushAcks=(list:Array<(ok:boolean)=>void>,ok:boolean)=>{for(const fn of list){try{fn(ok)}catch{}}}
- signal.addEventListener('abort',()=>{listGen++;queuedRefresh=false;const dropped=queuedAcks;queuedAcks=[];flushAcks(dropped,false);refreshCtrl?.abort();refreshCtrl=null;fetchCtrl?.abort();fetchCtrl=null})
+ signal.addEventListener('abort',()=>{clearDetails();listGen++;queuedRefresh=false;const dropped=queuedAcks;queuedAcks=[];flushAcks(dropped,false);refreshCtrl?.abort();refreshCtrl=null;fetchCtrl?.abort();fetchCtrl=null})
  const fetchFiles=async()=>{
   if(signal.aborted)return
   const gen=++listGen

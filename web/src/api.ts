@@ -15,6 +15,8 @@ export interface User extends Data {
 export interface Entry extends Data {
   id:string; name:string; kind:'file'|'folder'; size:number; updatedAt:string
   parentId?:string; permission?:string; favorite?:boolean; shareRootId?:string; path?:string
+  hash?:string; createdByName?:string; updatedByName?:string
+  shareCount?:number; inheritedShare?:boolean; activeLinkCount?:number; sharedWithMe?:boolean; shareScope?:'root'|'inherited'
 }
 export interface Listing {
   items:Entry[]; breadcrumbs?:Entry[]
