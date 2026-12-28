@@ -918,7 +918,7 @@ function settings(key:string){
   const exBox=h('details','roleExBox');exBox.open=true
   exBox.append(
    h('summary','',t('按角色有效期例外（可选）|Role lifetime exceptions (optional)|権限別の有効期限例外（任意）')),
-   hint('留空或选「跟随全站设置」表示沿用上方默认全站规则；可单独为普通管理员或超级管理员放宽最长期限或允许永久链接（例如允许管理员永久分享）。|Leave blank or choose Inherit to follow the global rule above. You may grant admins or super admins a different maximum lifetime or permanent link permission.|空欄または「継承」で上のサイト既定ルールに従います。管理者・最高管理者に別の最大日数や無期限リンク許可を個別設定できます。')
+   hint('留空或选「跟随全站设置」表示沿用上方默认全站规则；可单独为普通管理员或超级管理员放宽最长期限或允许永久链接（例如允许管理员永久分享）。单用户例外可在「用户管理」中按账号设置（优先级：单用户例外 > 角色例外 > 全站规则）。|Leave blank or choose Inherit to follow the global rule above. You may grant admins or super admins a different maximum lifetime or permanent link permission. Per-user exceptions can be configured per account in Users (precedence: per-user > role > site).|空欄または「継承」で上のサイト既定ルールに従います。管理者・最高管理者に別の最大日数や無期限リンク許可を個別設定できます。個別ユーザー例外は「ユーザー管理」で設定可能です（優先順位：個別ユーザー > 権限別 > サイト既定）。')
   )
   for(const rk of ['admin','superadmin'] as const){
    const cur=(rawRoleEx[rk]&&typeof rawRoleEx[rk]==='object'?rawRoleEx[rk]:{}) as Data
@@ -1081,6 +1081,20 @@ function userIdentityBar(u:Data,extraCls='userModalContext'){
   h('span','stateTag unknown poolTag',statusName(String(u.role||'user')))
  )
 }
+function linkSourceLabel(src?:string){
+ if(src==='user')return t('单用户例外|Per-user exception|個別例外')
+ if(src==='role')return t('角色例外|Role exception|権限別例外')
+ return t('全站规则|Site default|サイト既定')
+}
+function formatEffectiveLinkPolicySummary(eff?:Data){
+ if(!eff||typeof eff!=='object')return ''
+ const maxD=Number(eff.maxDays||90)
+ const perm=eff.allowPermanent===true
+  ?t('允许永久|Permanent allowed|無期限可')
+  :t('禁止永久|No permanent|無期限不可')
+ const srcs=(eff.sources&&typeof eff.sources==='object'?eff.sources:{}) as Data
+ return `${t('生效分享期限|Effective share limit|共有有効期限')}：${t('最长|max|最大')} ${maxD} ${t('天|d|日')}（${linkSourceLabel(srcs.maxDays)}）· ${perm}（${linkSourceLabel(srcs.allowPermanent)}）`
+}
 function editUser(u?:Data,onDone?:()=>unknown){
  const path='/admin/users'+(u?'/'+id(u.id):'')
  const doneAction=async()=>{if(onDone)await onDone();else await refresh()}
@@ -1108,9 +1122,67 @@ function editUser(u?:Data,onDone?:()=>unknown){
   d.close();await doneAction()
  },!u&&itemField('username','text','',true),!u&&itemField('password','password','',true),!u&&itemField('email','email'),itemField('displayName','text',u?.displayName),quotaCtrl.el,u&&field(labels.status,select('status',{active:'正常|Active|有効',pending:'待审核|Pending|承認待ち',disabled:'已停用|Disabled|無効'},u.status)),!u&&root()&&field(labels.role,select('role',{user:roles.user,admin:roles.admin}))))
  if(u&&root()){
- d.append(form(save,async v=>{await patch(path,v);d.close();await doneAction()},field(labels.role,select('role',roles,u.role))))
- const pool=div();d.append(pool)
- void load(pool,async()=>[form(save,async v=>{await patch(path,v);d.close();await doneAction()},field(adminPages.pools,select('poolId',{'':t('默认|Default|既定'),...Object.fromEntries((await list('/admin/pools')).map(p=>[p.id,p.name+(p.effectiveStatus&&p.effectiveStatus!=='active'?' ('+statusName(String(p.effectiveStatus))+')':'')]))},u.poolId)))])
+  d.append(form(save,async v=>{await patch(path,v);d.close();await doneAction()},field(labels.role,select('role',roles,u.role))))
+  const pool=div();d.append(pool)
+  void load(pool,async()=>[form(save,async v=>{await patch(path,v);d.close();await doneAction()},field(adminPages.pools,select('poolId',{'':t('默认|Default|既定'),...Object.fromEntries((await list('/admin/pools')).map(p=>[p.id,p.name+(p.effectiveStatus&&p.effectiveStatus!=='active'?' ('+statusName(String(p.effectiveStatus))+')':'')]))},u.poolId)))])
+
+  const ov=(u.linkPolicyOverride&&typeof u.linkPolicyOverride==='object'?u.linkPolicyOverride:{}) as Data
+  const eff=(u.effectiveLinkPolicy&&typeof u.effectiveLinkPolicy==='object'?u.effectiveLinkPolicy:null) as Data|null
+  const maxEl=input('userLinkMaxDays','number',ov.maxDays!=null?Number(ov.maxDays):'')
+  maxEl.min='1';maxEl.max='3650'
+  maxEl.placeholder=t('留空继承角色或全站规则|Blank = inherit role/site|空欄＝権限別・サイト既定を継承')
+  const initPerm=ov.allowPermanent===true?'allow':ov.allowPermanent===false?'deny':'inherit'
+  const permEl=select('userLinkAllowPermanent',{
+   inherit:'继承角色或全站规则|Inherit role or site rule|権限別またはサイト既定を継承',
+   allow:'允许永久链接|Allow permanent links|無期限リンクを許可',
+   deny:'禁止永久链接|Disallow permanent links|無期限リンクを禁止'
+  },initPerm)
+  const shortenUserCb=input('userLinkShorten','checkbox',false)
+  const lpErr=h('div','error');lpErr.role='alert'
+  const lpCard=card(
+   h('strong','',t('单用户分享有效期例外（仅超级管理员）|Per-user share lifetime exception (superadmin only)|個別ユーザー共有有効期限例外（最高管理者のみ）')),
+   hint('优先级：单用户例外 > 角色例外 > 全站规则；每项独立生效，留空或选「继承」即跟随上级规则。|Precedence: per-user exception > role exception > site rule. Each field resolves independently; blank or Inherit follows the parent rule.|優先順位：個別ユーザー例外 > 権限別例外 > サイト既定。項目ごとに独立適用され、空欄・継承で上位ルールに従います。'),
+   eff?hint(formatEffectiveLinkPolicySummary(eff)):null,
+   field('个人最长有效天数（1–3650，留空继承）|Per-user max lifetime (days, 1–3650; blank = inherit)|個別最大日数（1〜3650・空欄で継承）',maxEl),
+   field('个人永久链接规则|Per-user permanent link rule|個別無期限リンクルール',permEl),
+   field('收紧时同时缩短该用户超出新上限的存量有效链接（并通知本人）|When tightening, shorten this user’s active links exceeding the new limit (notifies user)|厳格化時にこのユーザーの既存有効リンクも短縮する（本人へ通知）',shortenUserCb),
+   lpErr,
+   row(
+    btn('保存分享例外|Save share exception|共有例外を保存',async()=>{
+     lpErr.textContent=''
+     const nextOv:Data={}
+     const rawMax=maxEl.value.trim()
+     if(rawMax!==''){
+      const n=Number(rawMax)
+      if(!Number.isSafeInteger(n)||n<1||n>3650){
+       lpErr.textContent=t('个人最长有效天数须为 1 至 3650 之间的整数。|Per-user max lifetime must be an integer between 1 and 3650.|個別最大日数は 1〜3650 の整数で指定してください。')
+       return
+      }
+      nextOv.maxDays=n
+     }
+     if(permEl.value==='allow')nextOv.allowPermanent=true
+     else if(permEl.value==='deny')nextOv.allowPermanent=false
+     try{
+      const res=await patch(path,{linkPolicy:nextOv,...(shortenUserCb.checked?{shortenExisting:true}:{})})
+      const sc=Number(res?.shortenedCount||0)
+      toast(sc>0
+       ?`${t('已保存单用户分享例外，并缩短存量链接|Saved per-user share exception; shortened active links|個別共有例外を保存し既存リンクを短縮しました')}：${sc}`
+       :t('已保存单用户分享例外|Saved per-user share exception|個別共有例外を保存しました'))
+      d.close();await doneAction()
+     }catch(e){lpErr.textContent=message(e)}
+    },'primary'),
+    btn('恢复继承|Restore inherit|継承に戻す',()=>ask(
+     '恢复继承分享规则|Restore inherited share policy|共有ルールを継承に戻す',
+     `${String(u.username||u.id)} — `+t('清除该用户的个人分享例外，恢复继承角色例外与全站规则。|Clears this user’s per-user share exception and restores inheritance from role and site rules.|このユーザーの個別例外を解除し、権限別・サイト既定の継承へ戻します。'),
+     async()=>{
+      await patch(path,{linkPolicy:null})
+      toast(t('已恢复继承角色与全站分享规则|Restored inherited share policy|継承ルールへ戻しました'))
+      d.close();await doneAction()
+     }
+    ),'outline')
+   )
+  )
+  d.append(lpCard)
  }
 }
 function usersPanel(signal?:AbortSignal){
@@ -1310,15 +1382,23 @@ function usersPanel(signal?:AbortSignal){
    const isCurrentUser=activeAdminUserId===uid
    curTag.hidden=!isCurrentUser
    const quotaSummary=hint(`${t(labels.used)} ${size(r.used)} / ${t(labels.quota)} ${size(r.quota)}${r.email?' · '+String(r.email):''}`)
+   const effLp=(r.effectiveLinkPolicy&&typeof r.effectiveLinkPolicy==='object'?r.effectiveLinkPolicy:null) as Data|null
+   const lpSummary=effLp?hint(formatEffectiveLinkPolicySummary(effLp)):null
+   const lpExTag=effLp?.userException===true
+    ?h('span','stateTag warn poolTag',t('单用户分享例外|User share override|個別共有例外'))
+    :effLp?.roleException===true
+     ?h('span','stateTag poolTag',t('角色分享例外|Role share override|権限別共有例外'))
+     :null
    const more=h('details','userDetails')
    const summary=h('summary','',t('详情|Details|詳細'))
    summary.dataset.userAction='summary'
    summary.setAttribute('aria-label',`${t('详情|Details|詳細')} · ${uname}（${statusName(st)}）`)
    more.append(summary,userIdentityBar(r,'userDetailsHead'),facts({...r,acceptedTermsVersion:typeof r.acceptedTermsVersion==='number'?r.acceptedTermsVersion:t('未记录（历史或管理员创建账号）|Not recorded (legacy or admin-created)|未記録（既存または管理者作成）')}))
-   const headRow=h('div','row userCardHead',userAvatar(r,'userAvatar'),h('strong','wrap',uname),statusTag,roleTag,curTag)
+   const headRow=h('div','row userCardHead',userAvatar(r,'userAvatar'),h('strong','wrap',uname),statusTag,roleTag,lpExTag,curTag)
    const cardEl=card(
     headRow,
     quotaSummary,
+    lpSummary,
     bar,
     more
    )

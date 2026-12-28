@@ -224,7 +224,8 @@ function normalizePolicy(p?:Data):LinkPolicy{
  const def=Math.max(1,Number(src?.defaultDays||7))
  const max=Math.max(def,Number(src?.maxDays||90))
  const rem=typeof src?.remindDays==='number'&&Number.isFinite(src.remindDays)?Math.max(0,Math.trunc(src.remindDays)):1
- return {defaultDays:def,maxDays:max,allowPermanent:!!src?.allowPermanent,remindDays:rem,roleException:!!src?.roleException}
+ const sources=src?.sources&&typeof src.sources==='object'?src.sources as LinkPolicy['sources']:undefined
+ return {defaultDays:def,maxDays:max,allowPermanent:!!src?.allowPermanent,remindDays:rem,roleException:!!src?.roleException,userException:!!src?.userException,sources}
 }
 function toLocalInputValue(dt:Date):string{
  const pad=(n:number)=>String(n).padStart(2,'0')
@@ -234,10 +235,10 @@ function policyHintText(pol:LinkPolicy):string{
  const permZh=pol.allowPermanent?'支持永久链接':'未开启永久链接'
  const permEn=pol.allowPermanent?'permanent links allowed':'permanent links disabled'
  const permJa=pol.allowPermanent?'無期限リンク可':'無期限リンク不可'
- const roleZh=pol.roleException?'，已应用角色例外':''
- const roleEn=pol.roleException?', role exception applied':''
- const roleJa=pol.roleException?'・権限別例外適用中':''
- return `生效策略：默认 ${pol.defaultDays} 天，最长 ${pol.maxDays} 天（${permZh}${roleZh}）|Effective policy: default ${pol.defaultDays}d, max ${pol.maxDays}d (${permEn}${roleEn})|適用ルール：既定 ${pol.defaultDays}日・最大 ${pol.maxDays}日（${permJa}${roleJa}）`
+ const exZh=pol.userException?'，已应用单用户例外':pol.roleException?'，已应用角色例外':''
+ const exEn=pol.userException?', per-user exception applied':pol.roleException?', role exception applied':''
+ const exJa=pol.userException?'・個別例外適用中':pol.roleException?'・権限別例外適用中':''
+ return `生效策略：默认 ${pol.defaultDays} 天，最长 ${pol.maxDays} 天（${permZh}${exZh}）|Effective policy: default ${pol.defaultDays}d, max ${pol.maxDays}d (${permEn}${exEn})|適用ルール：既定 ${pol.defaultDays}日・最大 ${pol.maxDays}日（${permJa}${exJa}）`
 }
 function buildExpiryPicker(pol:LinkPolicy,opts?:{mode:'create'|'edit';currentExpiresAt?:string}){
  const mode=opts?.mode||'create'
@@ -905,7 +906,7 @@ export function publicView(token:string){
   try{
    const r=await api(key+query({parentId:parent}))
    const all:Entry[]=r.file.kind==='file'?[r.file]:r.items||[]
-   const entries=all.map(x=>row(btn((x.kind==='folder'?'▰ ':'')+x.name,()=>{if(x.kind==='folder'){stack.push(parent);return browse(x.id)}preview(x,all.filter(y=>y.kind==='file'),key,r.previewOnly,()=>void browse(parent))}),!r.previewOnly&&btn(downloadText,()=>download(base+key+'/download'+query({fileId:x.id}),x.name),'end outline')))
+   const entries=all.map(x=>row(btn((x.kind==='folder'?'▰ ':'')+x.name,()=>{if(x.kind==='folder'){stack.push(parent);return browse(x.id)}preview(x,all.filter(y=>y.kind==='file'),key,r.previewOnly,()=>void browse(parent))}),!r.previewOnly&&btn(downloadText,()=>download(base+key+'/download'+query({fileId:x.id}),x.kind==='folder'?x.name+'.zip':x.name),'end outline',x.kind==='folder'?'打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）':'')))
    return [h('h2','wrap',r.file.name),r.note&&renderNote(String(r.note)),r.expiresAt&&hint(`${t(labels.expiresAt)}: ${date(r.expiresAt)}`),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),parent&&btn(back,()=>browse(stack.pop())),...(entries.length?entries:[hint(empty)]),hint('访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。')]
   }catch(e){
    if(e instanceof ApiError&&e.code==='password_required'){

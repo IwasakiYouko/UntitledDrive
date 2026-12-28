@@ -7008,3 +7008,250 @@ func TestOfficialRepoAboutSyncAndVersionNotice(t *testing.T) {
 		}
 	}
 }
+
+func TestUserLinkExceptionsAndBundleThrottling(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieSuper := seedUserSession(d, "lp-super", "superadmin", 64<<20)
+	cookieAdmin := seedUserSession(d, "lp-admin", "admin", 64<<20)
+	cookieUser := seedUserSession(d, "lp-user", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	adminUID := d.one("select id from users where username='lp-admin'").s("id")
+	userUID := d.one("select id from users where username='lp-user'").s("id")
+
+	// 1. Verify links_005.sql registered at storage_revision=17 and idempotent.
+	if d.one("select v from storage_revision where v=17") == nil {
+		t.Fatal("expected storage_revision=17 for links_005.sql")
+	}
+	d.linksSchema()
+
+	// 2. Configure site default (maxDays=30, allowPermanent=false) + admin role exception (maxDays=90, allowPermanent=true).
+	linksVer := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil)).n("version")
+	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
+		`{"version":%d,"values":{"defaultDays":7,"maxDays":30,"allowPermanent":false,"remindDays":1,"roleExceptions":{"admin":{"maxDays":90,"allowPermanent":true}}}}`,
+		linksVer)), jsonHdr); r.Code != 200 {
+		t.Fatalf("configure site/role links policy failed: %d %s", r.Code, r.Body.String())
+	}
+
+	// Regular admin cannot edit per-user linkPolicy (403); invalid override key/range rejected with 400.
+	if r := callDrive("PATCH", "/api/v1/admin/users/"+userUID, cookieAdmin, strings.NewReader(`{"linkPolicy":{"maxDays":180}}`), jsonHdr); r.Code != 403 {
+		t.Fatalf("regular admin PATCH user linkPolicy expected 403, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/users/"+userUID, cookieSuper, strings.NewReader(`{"linkPolicy":{"maxDays":9999}}`), jsonHdr); r.Code != 400 {
+		t.Fatalf("out-of-range user linkPolicy maxDays expected 400, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/users/"+userUID, cookieSuper, strings.NewReader(`{"linkPolicy":{"unknownKey":true}}`), jsonHdr); r.Code != 400 {
+		t.Fatalf("unknown user linkPolicy key expected 400, got %d", r.Code)
+	}
+
+	// 3. Precedence test (user > role > site):
+	//    a) Regular user gets per-user override maxDays=180 & allowPermanent=true.
+	//    b) Admin (role has maxDays=90, allowPermanent=true) gets partial per-user override maxDays=15 ONLY -> inherits allowPermanent=true from role!
+	if r := callDrive("PATCH", "/api/v1/admin/users/"+userUID, cookieSuper, strings.NewReader(`{"linkPolicy":{"maxDays":180,"allowPermanent":true}}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("set user linkPolicy failed: %d %s", r.Code, r.Body.String())
+	}
+	uView := decodeJSON(t, callDrive("GET", "/api/v1/admin/users/"+userUID, cookieAdmin, nil, nil))
+	uEff := M(uView["effectiveLinkPolicy"].(map[string]any))
+	uSrc := M(uEff["sources"].(map[string]any))
+	if uEff.n("maxDays") != 180 || !uEff.b("allowPermanent") || !uEff.b("userException") || uSrc.s("maxDays") != "user" || uSrc.s("allowPermanent") != "user" {
+		t.Fatalf("unexpected user effectiveLinkPolicy: %v", uEff)
+	}
+
+	if r := callDrive("PATCH", "/api/v1/admin/users/"+adminUID, cookieSuper, strings.NewReader(`{"linkPolicy":{"maxDays":15}}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("set partial admin linkPolicy failed: %d %s", r.Code, r.Body.String())
+	}
+	aMe := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieAdmin, nil, nil))
+	aPol := M(aMe["linkPolicy"].(map[string]any))
+	aSrc := M(aPol["sources"].(map[string]any))
+	if aPol.n("maxDays") != 15 || !aPol.b("allowPermanent") || !aPol.b("userException") || !aPol.b("roleException") || aSrc.s("maxDays") != "user" || aSrc.s("allowPermanent") != "role" {
+		t.Fatalf("expected partial override (maxDays from user=15, allowPermanent from role=true), got %v", aPol)
+	}
+
+	// Upload files for user & admin and verify actual link creation enforcement.
+	mkFile := func(cookie, parent, name string, data []byte) string {
+		b, ct := multipartBody(t, parent, name, data)
+		r := callDrive("POST", "/api/v1/files", cookie, b, map[string]string{"Content-Type": ct})
+		if r.Code != 200 {
+			t.Fatalf("upload %s failed: %d %s", name, r.Code, r.Body.String())
+		}
+		return decodeJSON(t, r).s("id")
+	}
+	userFileID := mkFile(cookieUser, "", "u-doc.txt", []byte("user-share-content"))
+	adminFileID := mkFile(cookieAdmin, "", "a-doc.txt", []byte("admin-share-content"))
+
+	// Regular user can now create permanent link & 120-day link thanks to per-user exception.
+	permLink := callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"permanent":true}`, userFileID)), jsonHdr)
+	if permLink.Code != 200 {
+		t.Fatalf("user with per-user allowPermanent=true should create permanent link, got %d %s", permLink.Code, permLink.Body.String())
+	}
+	permLinkID := decodeJSON(t, permLink).s("id")
+	d120 := time.Now().UTC().Add(120 * 24 * time.Hour).Format(time.RFC3339Nano)
+	longLink := callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"expiresAt":%q}`, userFileID, d120)), jsonHdr)
+	if longLink.Code != 200 {
+		t.Fatalf("user with per-user maxDays=180 should create 120d link, got %d %s", longLink.Code, longLink.Body.String())
+	}
+	// Admin overridden to maxDays=15 cannot create 30-day link (400), even though role allows 90d.
+	d30 := time.Now().UTC().Add(30 * 24 * time.Hour).Format(time.RFC3339Nano)
+	if r := callDrive("POST", "/api/v1/links", cookieAdmin, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"expiresAt":%q}`, adminFileID, d30)), jsonHdr); r.Code != 400 {
+		t.Fatalf("admin overridden to maxDays=15 creating 30d link expected 400, got %d", r.Code)
+	}
+
+	// 4. Global shortenExisting respects per-user exception (user's permanent & 120d links stay untouched).
+	linksVer = decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil)).n("version")
+	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
+		`{"version":%d,"shortenExisting":true,"values":{"defaultDays":7,"maxDays":20,"allowPermanent":false,"remindDays":1,"roleExceptions":{"admin":{"maxDays":90,"allowPermanent":true}}}}`,
+		linksVer)), jsonHdr); r.Code != 200 {
+		t.Fatalf("global shortenExisting failed: %d %s", r.Code, r.Body.String())
+	}
+	if d.one("select expires from links where id=$1", permLinkID).s("expires") != "" {
+		t.Fatal("global tighten must not shorten a user's permanent link protected by per-user exception")
+	}
+
+	// Tightening that specific user's override with shortenExisting=true shortens ONLY that user's active links.
+	tightUser := callDrive("PATCH", "/api/v1/admin/users/"+userUID, cookieSuper, strings.NewReader(`{"linkPolicy":{"maxDays":10,"allowPermanent":false},"shortenExisting":true}`), jsonHdr)
+	if tightUser.Code != 200 || decodeJSON(t, tightUser).n("shortenedCount") != 2 {
+		t.Fatalf("per-user tighten expected 2 shortened links, got %d %s", tightUser.Code, tightUser.Body.String())
+	}
+	if d.one("select expires from links where id=$1", permLinkID).s("expires") == "" {
+		t.Fatal("per-user tighten with shortenExisting=true should have set expiry on user's permanent link")
+	}
+
+	// 5. Restore inherit (linkPolicy: null) immediately reverts admin back to role exception (90d, permanent=true) and user back to site default (20d, permanent=false).
+	if r := callDrive("PATCH", "/api/v1/admin/users/"+adminUID, cookieSuper, strings.NewReader(`{"linkPolicy":null}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("restore admin inherit failed: %d %s", r.Code, r.Body.String())
+	}
+	aRestored := M(decodeJSON(t, callDrive("GET", "/api/v1/me", cookieAdmin, nil, nil))["linkPolicy"].(map[string]any))
+	if aRestored.n("maxDays") != 90 || !aRestored.b("allowPermanent") || aRestored.b("userException") || !aRestored.b("roleException") {
+		t.Fatalf("admin restore inherit expected role policy (90d/perm), got %v", aRestored)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/users/"+userUID, cookieSuper, strings.NewReader(`{"linkPolicy":{}}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("restore user inherit failed: %d %s", r.Code, r.Body.String())
+	}
+	uRestored := M(decodeJSON(t, callDrive("GET", "/api/v1/me", cookieUser, nil, nil))["linkPolicy"].(map[string]any))
+	if uRestored.n("maxDays") != 20 || uRestored.b("allowPermanent") || uRestored.b("userException") {
+		t.Fatalf("user restore inherit expected site default (20d/no-perm), got %v", uRestored)
+	}
+
+	// 6. Folder ZIP bundle actual output, throttling (bytesPerSecond), traffic/maxDownloads accounting, limits, and abort slot release.
+	mkFolder := func(cookie, parent, name string) string {
+		r := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parent, name)), jsonHdr)
+		if r.Code != 200 {
+			t.Fatalf("mkdir %s failed: %d %s", name, r.Code, r.Body.String())
+		}
+		return decodeJSON(t, r).s("id")
+	}
+	dirID := mkFolder(cookieUser, "", "中文资料包")
+	subDirID := mkFolder(cookieUser, dirID, "子目录")
+	payload1 := bytes.Repeat([]byte("A"), 24*1024)
+	payload2 := bytes.Repeat([]byte("中"), 8*1024) // 24 KiB UTF-8
+	mkFile(cookieUser, dirID, "alpha.bin", payload1)
+	mkFile(cookieUser, subDirID, "说明.txt", payload2)
+
+	// Enable share link speed limit = 160 KiB/s (~48 KiB ZIP takes ~280-350ms cleanly in CI without flakiness).
+	linksVer = decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil)).n("version")
+	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
+		`{"version":%d,"values":{"defaultDays":7,"maxDays":20,"allowPermanent":false,"remindDays":1,"bytesPerSecond":163840,"monthlyBytes":0}}`,
+		linksVer)), jsonHdr); r.Code != 200 {
+		t.Fatalf("set bytesPerSecond failed: %d %s", r.Code, r.Body.String())
+	}
+
+	folderLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"maxDownloads":3}`, dirID)), jsonHdr))
+	tok, lid := folderLink.s("token"), folderLink.s("id")
+
+	t0 := time.Now()
+	zipRec := callDrive("GET", "/api/v1/public/"+tok+"/download", "", nil, nil)
+	elapsed := time.Since(t0)
+	if zipRec.Code != 200 || zipRec.Header().Get("Content-Type") != "application/zip" {
+		t.Fatalf("public folder bundle expected 200 zip, got %d ct=%q body=%q", zipRec.Code, zipRec.Header().Get("Content-Type"), zipRec.Body.String())
+	}
+	if elapsed < 180*time.Millisecond {
+		t.Fatalf("expected throttled folder bundle (~300ms at 160 KiB/s), finished too fast in %v", elapsed)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipRec.Body.Bytes()), int64(zipRec.Body.Len()))
+	if err != nil {
+		t.Fatalf("invalid streamed ZIP archive: %v", err)
+	}
+	gotFiles := map[string][]byte{}
+	for _, zf := range zr.File {
+		if strings.HasSuffix(zf.Name, "/") {
+			continue
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			t.Fatalf("open zip entry %s: %v", zf.Name, err)
+		}
+		data, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			t.Fatalf("read zip entry %s: %v", zf.Name, err)
+		}
+		gotFiles[zf.Name] = data
+	}
+	if !bytes.Equal(gotFiles["中文资料包/alpha.bin"], payload1) || !bytes.Equal(gotFiles["中文资料包/子目录/说明.txt"], payload2) {
+		t.Fatalf("unexpected ZIP entries or content: keys=%v", len(gotFiles))
+	}
+	if d.one("select downloads from links where id=$1", lid).n("downloads") != 1 {
+		t.Fatal("public folder bundle download must charge maxDownloads exactly once")
+	}
+	if billed := d.one("select coalesce(sum(bytes),0) b from traffic where link=$1", lid).n("b"); billed < int64(len(payload1)+len(payload2)) {
+		t.Fatalf("expected traffic billing >= payload bytes, got %d", billed)
+	}
+
+	// 7. Bundle size/count preflight limit returns 413 without starting stream or leaking slot.
+	origMaxFiles := maxBundleFiles
+	maxBundleFiles = 1
+	overRec := callDrive("GET", "/api/v1/files/"+dirID+"/download", cookieUser, nil, nil)
+	maxBundleFiles = origMaxFiles
+	if overRec.Code != 413 {
+		t.Fatalf("exceeding maxBundleFiles expected 413, got %d %s", overRec.Code, overRec.Body.String())
+	}
+
+	// 8. Mid-stream client cancel aborts promptly and immediately releases bundle slot; concurrent per-requester slot returns 503 busy until released.
+	origWait := bundleQueueWait
+	bundleQueueWait = 80 * time.Millisecond
+	defer func() { bundleQueueWait = origWait }()
+
+	// Slow down speed to 8 KiB/s so we deterministically cancel mid-stream.
+	linksVer = decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil)).n("version")
+	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
+		`{"version":%d,"values":{"defaultDays":7,"maxDays":20,"allowPermanent":false,"remindDays":1,"bytesPerSecond":8192,"monthlyBytes":0}}`,
+		linksVer)), jsonHdr); r.Code != 200 {
+		t.Fatalf("set slow bytesPerSecond failed: %d", r.Code)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	reqSlow := httptest.NewRequest("GET", "http://127.0.0.1:8080/api/v1/public/"+tok+"/download", nil).WithContext(ctx)
+	recSlow := httptest.NewRecorder()
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		serve(recSlow, reqSlow)
+	}()
+	time.Sleep(120 * time.Millisecond)
+	// Same visitor second concurrent bundle hits per-requester limit (503 busy).
+	busyRec := callDrive("GET", "/api/v1/public/"+tok+"/download", "", nil, nil)
+	if busyRec.Code != 503 {
+		cancel()
+		<-doneCh
+		t.Fatalf("concurrent second bundle for same visitor expected 503 busy, got %d %s", busyRec.Code, busyRec.Body.String())
+	}
+	// Cancel slow stream -> must abort quickly and release slot so next download succeeds immediately.
+	cancel()
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled throttled bundle did not abort promptly")
+	}
+	bundleMu.Lock()
+	leakedActive := bundleActive
+	leakedKeys := len(bundleByKey)
+	bundleMu.Unlock()
+	if leakedActive != 0 || leakedKeys != 0 {
+		t.Fatalf("bundle concurrency slot leaked after cancel: active=%d keys=%d", leakedActive, leakedKeys)
+	}
+	// Authenticated user bundle download succeeds cleanly right after abort release.
+	okAfter := callDrive("GET", "/api/v1/files/"+dirID+"/download", cookieUser, nil, nil)
+	if okAfter.Code != 200 {
+		t.Fatalf("authenticated folder bundle after cancel expected 200, got %d", okAfter.Code)
+	}
+}

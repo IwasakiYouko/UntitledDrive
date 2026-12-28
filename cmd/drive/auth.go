@@ -30,7 +30,7 @@ func (d *db) settings(s string) M {
 	return v
 }
 
-const userFields = `id,username,display_name "displayName",role,status,email,verified,quota,coalesce(pool,'') "poolId",preferences,totp<>'' totp,avatar_id<>'' "hasAvatar",case when avatar_id<>'' then '/api/v1/users/'||id||'/avatar?v='||avatar_id else '' end "avatarUrl",accepted_terms_version "acceptedTermsVersion",accepted_terms_at "acceptedTermsAt",accepted_terms_lang "acceptedTermsLang",created "createdAt",(select coalesce(sum(b.size),0) from files f join versions v on v.file=f.id join blobs b on v.blob=b.id where f.owner=users.id) used`
+const userFields = `id,username,display_name "displayName",role,status,email,verified,quota,coalesce(pool,'') "poolId",preferences,link_policy "linkPolicyOverride",totp<>'' totp,avatar_id<>'' "hasAvatar",case when avatar_id<>'' then '/api/v1/users/'||id||'/avatar?v='||avatar_id else '' end "avatarUrl",accepted_terms_version "acceptedTermsVersion",accepted_terms_at "acceptedTermsAt",accepted_terms_lang "acceptedTermsLang",created "createdAt",(select coalesce(sum(b.size),0) from files f join versions v on v.file=f.id join blobs b on v.blob=b.id where f.owner=users.id) used`
 
 func (d *db) user(uid string) M {
 	return require(d.one("select "+userFields+" from users where id=$1", uid))
@@ -508,7 +508,7 @@ func checkBackupDirEnv(hasPoolFS bool, poolDev uint64) (bool, bool, string, stri
 	}
 }
 
-const expectedStorageRevision int64 = 16
+const expectedStorageRevision int64 = 17
 
 func (c *request) requireSetupEnvReady() {
 	c.checkPool("default", true)

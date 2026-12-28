@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/csv"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"sort"
@@ -727,19 +728,44 @@ func (c *request) traffic(l, f M, op string) {
 }
 func (w *liveResponse) send(buf []byte) (int, error) {
 	c := w.req
+	if c.r != nil && c.r.Context().Err() != nil {
+		return 0, c.r.Context().Err()
+	}
 	if c.link == "" {
 		return w.ResponseWriter.Write(buf)
 	}
+	if c.speed > 0 && w.start.IsZero() {
+		w.start = time.Now()
+	}
+	chunkLimit := 65536
+	if c.speed > 0 && c.speed < int64(chunkLimit)*4 {
+		quarter := int(c.speed / 4)
+		if quarter < 1 {
+			quarter = int(c.speed)
+		}
+		if quarter < 1 {
+			quarter = 1
+		}
+		if quarter < chunkLimit {
+			chunkLimit = quarter
+		}
+	}
 	total := 0
 	for len(buf) > 0 {
-		n := min(len(buf), 65536)
+		if c.r != nil && c.r.Context().Err() != nil {
+			return total, c.r.Context().Err()
+		}
+		n := min(len(buf), chunkLimit)
 		if c.speed > 0 {
-			n = min(n, int(c.speed))
-			delay := time.Duration(int64(n) * int64(time.Second) / c.speed)
-			select {
-			case <-time.After(delay):
-			case <-c.r.Context().Done():
-				return total, c.r.Context().Err()
+			expected := time.Duration(float64(w.sentBytes+int64(n)) * float64(time.Second) / float64(c.speed))
+			if wait := expected - time.Since(w.start); wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-timer.C:
+				case <-c.r.Context().Done():
+					timer.Stop()
+					return total, c.r.Context().Err()
+				}
 			}
 		}
 		if c.monthly > 0 || w.pending+int64(n) >= 1<<20 {
@@ -752,6 +778,12 @@ func (w *liveResponse) send(buf []byte) (int, error) {
 		}
 		sent, e := w.ResponseWriter.Write(buf[:n])
 		total += sent
+		w.sentBytes += int64(sent)
+		if c.speed > 0 {
+			if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+				fl.Flush()
+			}
+		}
 		if e != nil || sent != n {
 			return total, e
 		}

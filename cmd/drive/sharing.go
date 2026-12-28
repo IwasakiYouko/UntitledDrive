@@ -24,6 +24,9 @@ var linksRetentionMigration string
 //go:embed migrations/links_004.sql
 var linksRemindMigration string
 
+//go:embed migrations/links_005.sql
+var linksUserPolicyMigration string
+
 const linkSQL = `select l.id,l.file "fileId",t.owner "ownerId",t.name,t.kind,l.expires "expiresAt",l.downloads,l.cap "maxDownloads",l.preview "previewOnly",l.direct,l.note,l.created "createdAt",l.revoked "revokedAt",l.password<>'' "protected"`
 
 func sealLinkToken(linkID, ownerID, rawToken string) string {
@@ -92,6 +95,10 @@ func (d *db) linksSchema() {
 	if d.one("select v from storage_revision where v=13") == nil {
 		d.rows(linksRemindMigration)
 		d.rows("insert into storage_revision values(13)")
+	}
+	if d.one("select v from storage_revision where v=17") == nil {
+		d.rows(linksUserPolicyMigration)
+		d.rows("insert into storage_revision values(17)")
 	}
 }
 
@@ -244,7 +251,42 @@ func validateLinkRoleExceptions(raw any) M {
 	return out
 }
 
-func effectiveLinkPolicy(cfg M, role string) M {
+func validateUserLinkPolicyOverride(raw any) M {
+	if raw == nil {
+		return M{}
+	}
+	entry, ok := asSettingMap(raw)
+	if !ok {
+		bad()
+	}
+	clean := M{}
+	for k, val := range entry {
+		if val == nil {
+			continue
+		}
+		switch k {
+		case "maxDays":
+			days := entry.n("maxDays")
+			if days < 1 || days > 3650 {
+				bad()
+			}
+			clean["maxDays"] = days
+		case "allowPermanent":
+			b, ok := val.(bool)
+			if !ok {
+				bad()
+			}
+			clean["allowPermanent"] = b
+		default:
+			bad()
+		}
+	}
+	return clean
+}
+
+// effectiveLinkPolicyForUser resolves share link lifetime policy using strict precedence:
+// per-user override > role exception (admin/superadmin) > global site rule (LNK-03 / §4.5.1).
+func effectiveLinkPolicyForUser(cfg M, role string, userOverrideRaw any) M {
 	defDays := cfg.n("defaultDays")
 	maxDays := cfg.n("maxDays")
 	if defDays < 1 {
@@ -255,6 +297,10 @@ func effectiveLinkPolicy(cfg M, role string) M {
 	}
 	allowPerm := cfg.b("allowPermanent")
 	roleEx := false
+	userEx := false
+	maxSrc := "site"
+	permSrc := "site"
+
 	if role == "admin" || role == "superadmin" {
 		if top, ok := asSettingMap(cfg["roleExceptions"]); ok {
 			if ex, ok := asSettingMap(top[role]); ok {
@@ -262,17 +308,37 @@ func effectiveLinkPolicy(cfg M, role string) M {
 					if rm := ex.n("maxDays"); rm >= 1 && rm <= 3650 {
 						maxDays = rm
 						roleEx = true
+						maxSrc = "role"
 					}
 				}
 				if ex.has("allowPermanent") && ex["allowPermanent"] != nil {
 					if b, ok := ex["allowPermanent"].(bool); ok {
 						allowPerm = b
 						roleEx = true
+						permSrc = "role"
 					}
 				}
 			}
 		}
 	}
+
+	if uex, ok := asSettingMap(userOverrideRaw); ok {
+		if uex.has("maxDays") && uex["maxDays"] != nil {
+			if um := uex.n("maxDays"); um >= 1 && um <= 3650 {
+				maxDays = um
+				userEx = true
+				maxSrc = "user"
+			}
+		}
+		if uex.has("allowPermanent") && uex["allowPermanent"] != nil {
+			if b, ok := uex["allowPermanent"].(bool); ok {
+				allowPerm = b
+				userEx = true
+				permSrc = "user"
+			}
+		}
+	}
+
 	if defDays > maxDays {
 		defDays = maxDays
 	}
@@ -289,11 +355,26 @@ func effectiveLinkPolicy(cfg M, role string) M {
 		"allowPermanent": allowPerm,
 		"remindDays":     remindDays,
 		"roleException":  roleEx,
+		"userException":  userEx,
+		"sources": M{
+			"maxDays":        maxSrc,
+			"allowPermanent": permSrc,
+		},
 	}
 }
 
+func effectiveLinkPolicy(cfg M, role string) M {
+	return effectiveLinkPolicyForUser(cfg, role, nil)
+}
+
 func (c *request) linkPolicy() M {
-	return effectiveLinkPolicy(c.settings("links"), c.role)
+	var userOverride any
+	if c.uid != "" {
+		if row := c.one("select link_policy from users where id=$1", c.uid); row != nil {
+			userOverride = row["link_policy"]
+		}
+	}
+	return effectiveLinkPolicyForUser(c.settings("links"), c.role, userOverride)
 }
 
 func (d *db) linkRemindDays() int64 {
@@ -344,10 +425,11 @@ func (d *db) sendLinkExpiryReminders() int {
 }
 
 // shortenExistingLinksForPolicy enforces opt-in tightening on existing active share links
-// per LNK-03 / §4.5.1, respecting each owner's effective role exception policy and notifying owners.
-func (c *request) shortenExistingLinksForPolicy(cfg M) (int64, int64) {
+// per LNK-03 / §4.5.1, respecting each owner's effective per-user & role exception policy and notifying owners.
+// When targetUID is non-empty, only that user's active links are evaluated.
+func (c *request) shortenExistingLinksForPolicyScoped(cfg M, targetUID string) (int64, int64) {
 	now := time.Now().UTC()
-	rows := c.rows(`select l.id,l.expires,t.owner,t.name,u.role
+	rows := c.rows(`select l.id,l.expires,t.owner,t.name,u.role,u.link_policy
 		from links l
 		join tree t on t.id=l.file
 		join users u on u.id=t.owner
@@ -355,11 +437,12 @@ func (c *request) shortenExistingLinksForPolicy(cfg M) (int64, int64) {
 		  and l.revoked is null
 		  and l.hidden_at is null
 		  and (l.expires is null or l.expires>now())
-		order by l.id asc`)
+		  and ($1='' or t.owner=$1)
+		order by l.id asc`, targetUID)
 	var shortened int64
 	ownerNames := map[string][]string{}
 	for _, r := range rows {
-		eff := effectiveLinkPolicy(cfg, r.s("role"))
+		eff := effectiveLinkPolicyForUser(cfg, r.s("role"), r["link_policy"])
 		capAt := now.Add(time.Duration(eff.n("maxDays")) * 24 * time.Hour)
 		need := false
 		if expStr := r.s("expires"); expStr == "" {
@@ -389,12 +472,20 @@ func (c *request) shortenExistingLinksForPolicy(cfg M) (int64, int64) {
 		}
 	}
 	if shortened > 0 {
-		c.auditWith("links-tighten-existing", "links", "success", M{
+		target := "links"
+		if targetUID != "" {
+			target = targetUID
+		}
+		c.auditWith("links-tighten-existing", target, "success", M{
 			"shortenedCount": shortened,
 			"ownersNotified": int64(len(owners)),
 		})
 	}
 	return shortened, int64(len(owners))
+}
+
+func (c *request) shortenExistingLinksForPolicy(cfg M) (int64, int64) {
+	return c.shortenExistingLinksForPolicyScoped(cfg, "")
 }
 
 func (c *request) clearShareUnlockAttempts(linkID string) {

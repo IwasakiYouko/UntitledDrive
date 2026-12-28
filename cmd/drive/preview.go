@@ -22,6 +22,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -38,7 +39,77 @@ var (
 	thumbSlots            = make(chan struct{}, 2)
 	errThumbFFmpegMissing = errors.New("ffmpeg unavailable")
 	thumbFFmpeg           = runThumbnailFFmpeg
+
+	maxBundleFiles          int64 = 100000
+	maxBundleBytes          int64 = 50 << 30
+	bundleGlobalLimit             = 3
+	bundlePerRequesterLimit       = 1
+	bundleQueueWait               = 30 * time.Second
+	errBundleBusy                 = errors.New("bundle concurrency limit reached")
+
+	bundleMu     sync.Mutex
+	bundleActive = 0
+	bundleByKey  = map[string]int{}
+	bundleWake   = make(chan struct{})
 )
+
+func acquireBundleSlot(ctx context.Context, key string) (func(), error) {
+	deadline := time.Now().Add(bundleQueueWait)
+	for {
+		bundleMu.Lock()
+		if bundleActive < bundleGlobalLimit && bundleByKey[key] < bundlePerRequesterLimit {
+			bundleActive++
+			bundleByKey[key]++
+			bundleMu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					bundleMu.Lock()
+					if bundleActive > 0 {
+						bundleActive--
+					}
+					if bundleByKey[key] <= 1 {
+						delete(bundleByKey, key)
+					} else {
+						bundleByKey[key]--
+					}
+					close(bundleWake)
+					bundleWake = make(chan struct{})
+					bundleMu.Unlock()
+				})
+			}, nil
+		}
+		wakeCh := bundleWake
+		bundleMu.Unlock()
+
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return nil, errBundleBusy
+		}
+		timer := time.NewTimer(rem)
+		select {
+		case <-wakeCh:
+			timer.Stop()
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+			return nil, errBundleBusy
+		}
+	}
+}
+
+func (c *request) copyBundleFile(w io.Writer, m M) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = io.ErrClosedPipe
+		}
+	}()
+	src := c.open(m)
+	defer src.Close()
+	_, err = io.Copy(w, src)
+	return err
+}
 
 func (c *request) stream(f M, op string, public bool) any {
 	if op != "download" && op != "preview" && op != "archive" && op != "thumbnail" && op != "media" && op != "playback" {
@@ -553,39 +624,94 @@ func (c *request) thumbnailImage(f M, src blobReader) *image.RGBA {
 }
 func (c *request) bundle(f M) any {
 	c.checkPool("default", false)
-	rows := c.rows(`select t.id,t.pool,t.blob,t.hash,t.size,t.kind,(select string_agg(a.name,'/' order by array_position(t.ids,a.id)) from files a where a.id=any(t.ids) and array_position(t.ids,a.id)>=array_position(t.ids,$1)) as entry from tree t where $1=any(t.ids) and not trashed`, f.s("id"))
+	rows := c.rows(`select t.id,t.pool,t.blob,t.hash,coalesce(t.size,0) size,t.kind,t.updated,
+		(select string_agg(a.name,'/' order by array_position(t.ids,a.id)) from files a where a.id=any(t.ids) and array_position(t.ids,a.id)>=array_position(t.ids,$1)) as entry
+		from tree t
+		left join pack_entries pe on pe.pool=t.pool and pe.blob=t.blob
+		where $1=any(t.ids) and not t.trashed
+		order by (t.kind='folder') desc,coalesce(t.pool,'') asc,(pe.pack is null) asc,coalesce(pe.pack,'') asc,coalesce(pe.start_pos,0) asc,t.id asc`, f.s("id"))
+	var fileCount, totalBytes int64
+	for _, m := range rows {
+		if m.s("kind") == "file" {
+			fileCount++
+			totalBytes += m.n("size")
+			if fileCount > maxBundleFiles || totalBytes > maxBundleBytes {
+				fail(413, "too_large", "打包下载超出单次文件数或总大小上限（默认最多 10 万个文件且不超过 50 GiB），请分批下载")
+			}
+		}
+	}
+	if c.r.Method == "HEAD" {
+		c.w.Header().Set("Content-Type", "application/zip")
+		c.w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": f.s("name") + ".zip"}))
+		c.after = func() { c.w.WriteHeader(http.StatusOK) }
+		return nil
+	}
 	for _, m := range rows {
 		if m.s("kind") == "file" && m.s("pool") != "" {
 			src := c.open(m)
 			src.Close()
 		}
 	}
+	reqKey := "user:" + c.uid
+	if c.link != "" {
+		reqKey = "link:" + c.link + ":" + c.shareVisitorKey()
+	}
+	release, err := acquireBundleSlot(c.r.Context(), reqKey)
+	if err != nil {
+		if errors.Is(err, errBundleBusy) {
+			c.w.Header().Set("Retry-After", "5")
+			fail(503, "busy", "当前打包下载并发已满（每用户 1 个、全站 3 个），请稍后重试")
+		}
+		c.after = func() {}
+		return nil
+	}
+	c.rollback = append(c.rollback, release)
 	c.w.Header().Set("Content-Type", "application/zip")
 	c.w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": f.s("name") + ".zip"}))
 	c.after = func() {
-		z := zip.NewWriter(c.guarded(c.w, f.s("id")))
+		defer release()
+		gw := c.guarded(c.w, f.s("id"))
+		z := zip.NewWriter(gw)
+		ok := true
 		for _, m := range rows {
+			if c.r != nil && c.r.Context().Err() != nil {
+				ok = false
+				break
+			}
+			if err := c.live.checkGrant(); err != nil {
+				ok = false
+				break
+			}
 			entry := m.s("entry")
 			if m.s("kind") == "folder" {
 				entry += "/"
 			}
-			w, e := z.CreateHeader(&zip.FileHeader{Name: entry, Method: zip.Store})
+			hdr := &zip.FileHeader{Name: entry, Method: zip.Store}
+			if mod, perr := time.Parse(time.RFC3339Nano, m.s("updated")); perr == nil {
+				hdr.Modified = mod.UTC()
+			}
+			w, e := z.CreateHeader(hdr)
 			if e != nil {
-				return
+				ok = false
+				break
 			}
 			if m.s("kind") == "file" {
 				if c.one("select id from tree where id=$1 and $2=any(ids) and not trashed and blob=$3", m.s("id"), f.s("id"), m.s("blob")) == nil {
-					return
+					ok = false
+					break
 				}
-				src := c.open(m)
-				_, e = io.Copy(w, src)
-				src.Close()
-				if e != nil {
-					return
+				if err := c.copyBundleFile(w, m); err != nil {
+					ok = false
+					break
 				}
 			}
 		}
-		z.Close()
+		if ok {
+			_ = z.Close()
+		}
+		if fl, isFlusher := c.w.(http.Flusher); isFlusher {
+			fl.Flush()
+		}
 	}
 	return nil
 }
@@ -593,7 +719,9 @@ func (c *request) bundle(f M) any {
 // Long responses outlive their initial SQL transaction. Recheck live grants
 // before sending another chunk, including during ZIP streaming.
 type liveResponse struct {
-	pending int64
+	pending   int64
+	sentBytes int64
+	start     time.Time
 	http.ResponseWriter
 	req  *request
 	file string
@@ -604,19 +732,26 @@ func (c *request) guarded(w http.ResponseWriter, file string) http.ResponseWrite
 	c.live = &liveResponse{ResponseWriter: w, req: c, file: file, next: time.Now().Add(25 * time.Second)}
 	return c.live
 }
+func (w *liveResponse) checkGrant() error {
+	if !time.Now().After(w.next) {
+		return nil
+	}
+	c := w.req
+	var grant M
+	if c.link != "" {
+		grant = c.one("select l.id from links l join tree t on l.file=any(t.ids) join users u on t.owner=u.id where t.id=$1 and l.id=$2 and not t.trashed and u.status='active' and l.revoked is null and l.hidden_at is null and (expires is null or expires>now()) and (l.password='' or exists(select from challenges ch where ch.digest=$3 and ch.purpose='unlock' and ch.subject=l.id and ch.expires>now()))", w.file, c.link, digest(c.cookie("link")))
+	} else {
+		grant = c.one(visible+" and t.id=$2 and not trashed and exists(select from sessions x join users u on x.uid=u.id where x.id=$3 and u.status='active' and x.expires>now())", c.uid, w.file, c.sid)
+	}
+	if grant == nil {
+		return io.ErrClosedPipe
+	}
+	w.next = time.Now().Add(25 * time.Second)
+	return nil
+}
 func (w *liveResponse) Write(b []byte) (int, error) {
-	if time.Now().After(w.next) {
-		c := w.req
-		var grant M
-		if c.link != "" {
-			grant = c.one("select l.id from links l join tree t on l.file=any(t.ids) join users u on t.owner=u.id where t.id=$1 and l.id=$2 and not t.trashed and u.status='active' and l.revoked is null and l.hidden_at is null and (expires is null or expires>now()) and (l.password='' or exists(select from challenges ch where ch.digest=$3 and ch.purpose='unlock' and ch.subject=l.id and ch.expires>now()))", w.file, c.link, digest(c.cookie("link")))
-		} else {
-			grant = c.one(visible+" and t.id=$2 and not trashed and exists(select from sessions x join users u on x.uid=u.id where x.id=$3 and u.status='active' and x.expires>now())", c.uid, w.file, c.sid)
-		}
-		if grant == nil {
-			return 0, io.ErrClosedPipe
-		}
-		w.next = time.Now().Add(25 * time.Second)
+	if err := w.checkGrant(); err != nil {
+		return 0, err
 	}
 	return w.send(b)
 }

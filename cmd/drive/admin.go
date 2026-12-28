@@ -665,6 +665,10 @@ func (c *request) manageUser(key, op string) any {
 			if hasMore {
 				rows = rows[:lim]
 			}
+			linksCfg := c.settings("links")
+			for _, u := range rows {
+				u["effectiveLinkPolicy"] = effectiveLinkPolicyForUser(linksCfg, u.s("role"), u["linkPolicyOverride"])
+			}
 			total := c.one("select count(*) n from users"+where, q, status, role).n("n")
 			pendingCount := c.one("select count(*) n from users where status='pending'").n("n")
 			return M{
@@ -689,6 +693,8 @@ func (c *request) manageUser(key, op string) any {
 		bad()
 	}
 	u := c.user(key)
+	linksCfg := c.settings("links")
+	u["effectiveLinkPolicy"] = effectiveLinkPolicyForUser(linksCfg, u.s("role"), u["linkPolicyOverride"])
 	if c.method == "GET" {
 		return u
 	}
@@ -749,7 +755,33 @@ func (c *request) manageUser(key, op string) any {
 		if m.s("displayName") != "" {
 			c.rows("update users set display_name=$2 where id=$1", key, m.s("displayName"))
 		}
-		return c.user(key)
+		var shortenedLinks, ownersNotified int64
+		if m.has("linkPolicy") || m.has("linkPolicyOverride") {
+			c.super()
+			rawLP := m["linkPolicy"]
+			if !m.has("linkPolicy") {
+				rawLP = m["linkPolicyOverride"]
+			}
+			beforeLP := u["linkPolicyOverride"]
+			cleanLP := validateUserLinkPolicyOverride(rawLP)
+			c.rows("update users set link_policy=$2::jsonb where id=$1", key, jsonStr(cleanLP))
+			newEff := effectiveLinkPolicyForUser(linksCfg, u.s("role"), cleanLP)
+			c.auditWith("user-link-policy-update", key, "success", M{
+				"before":    beforeLP,
+				"after":     cleanLP,
+				"effective": newEff,
+			})
+			if m.b("shortenExisting") {
+				shortenedLinks, ownersNotified = c.shortenExistingLinksForPolicyScoped(linksCfg, key)
+			}
+		}
+		updated := c.user(key)
+		updated["effectiveLinkPolicy"] = effectiveLinkPolicyForUser(linksCfg, updated.s("role"), updated["linkPolicyOverride"])
+		if m.b("shortenExisting") && (m.has("linkPolicy") || m.has("linkPolicyOverride")) {
+			updated["shortenedCount"] = shortenedLinks
+			updated["ownersNotified"] = ownersNotified
+		}
+		return updated
 	case "DELETE":
 		if op == "avatar" {
 			return c.clearUserAvatar(key)

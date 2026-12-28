@@ -350,6 +350,9 @@ func inspectSnapshotAssets(key string, insert func(snapshotRow), out string) (in
 			if !m.has("accepted_terms_lang") || m["accepted_terms_lang"] == nil {
 				m["accepted_terms_lang"] = ""
 			}
+			if !m.has("link_policy") || m["link_policy"] == nil {
+				m["link_policy"] = M{}
+			}
 			if aid := m.s("avatar_id"); aid != "" {
 				if !assetIDPattern.MatchString(aid) {
 					bad()
