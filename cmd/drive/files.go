@@ -46,6 +46,8 @@ type folderPageCursor struct {
 	Parent  string `json:"p"`
 	Sort    string `json:"s"`
 	Order   string `json:"o"`
+	Type    string `json:"t,omitempty"`
+	Filter  string `json:"f,omitempty"`
 	KindR   int    `json:"k"`
 	Name    string `json:"n"`
 	Size    int64  `json:"z,omitempty"`
@@ -66,7 +68,7 @@ func encodeFolderCursor(cur folderPageCursor) string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-func decodeFolderCursor(raw, parent, sortKey, orderDir string) folderPageCursor {
+func decodeFolderCursor(raw, parent, sortKey, orderDir, typeFilter, nameFilterNorm string) folderPageCursor {
 	if len(raw) == 0 || len(raw) > 2048 {
 		bad()
 	}
@@ -79,6 +81,12 @@ func decodeFolderCursor(raw, parent, sortKey, orderDir string) folderPageCursor 
 		bad()
 	}
 	if cur.V != 1 || cur.Parent != parent || cur.Sort != sortKey || cur.Order != orderDir || (cur.KindR != 0 && cur.KindR != 1) || cur.ID == "" {
+		bad()
+	}
+	if cur.Type != "" && cur.Type != typeFilter {
+		bad()
+	}
+	if cur.Filter != "" && cur.Filter != nameFilterNorm {
 		bad()
 	}
 	if sortKey == "updatedAt" {
@@ -444,9 +452,26 @@ func (c *request) searchFiles(where, order string, args []any) ([]M, bool, bool)
 	return collected, false, false
 }
 
-func (c *request) browseFolderPage(parent, ownerID, sortKey, orderDir string, lim int64, rawCursor string) ([]M, bool, string) {
+func (c *request) browseFolderPage(parent, ownerID, sortKey, orderDir, typeFilter, nameFilter string, lim int64, rawCursor string) ([]M, bool, string) {
+	if typeFilter != "" && typeFilter != "audio" {
+		bad()
+	}
+	if len(nameFilter) > 255 {
+		bad()
+	}
+	nameFilterNorm := strings.ToLower(nameFilter)
 	where := " and not trashed and coalesce(parent,'')=$2 and owner=$3"
 	args := []any{c.uid, parent, ownerID}
+	if typeFilter == "audio" {
+		p := len(args) + 1
+		where += fmt.Sprintf(" and t.kind='file' and t.name ~* $%d", p)
+		args = append(args, "[.]("+catAudioExt+")$")
+	}
+	if nameFilter != "" {
+		p := len(args) + 1
+		where += fmt.Sprintf(" and strpos(lower(t.name),lower($%d))>0", p)
+		args = append(args, nameFilter)
+	}
 	const krExpr = "(case when t.kind='folder' then 0 else 1 end)"
 	desc := orderDir == "desc"
 	var orderSQL string
@@ -472,7 +497,7 @@ func (c *request) browseFolderPage(parent, ownerID, sortKey, orderDir string, li
 		}
 	}
 	if rawCursor != "" {
-		cur := decodeFolderCursor(rawCursor, parent, sortKey, orderDir)
+		cur := decodeFolderCursor(rawCursor, parent, sortKey, orderDir, typeFilter, nameFilterNorm)
 		p1 := len(args) + 1
 		switch sortKey {
 		case "size":
@@ -515,6 +540,8 @@ func (c *request) browseFolderPage(parent, ownerID, sortKey, orderDir string, li
 			Parent: parent,
 			Sort:   sortKey,
 			Order:  orderDir,
+			Type:   typeFilter,
+			Filter: nameFilterNorm,
 			KindR:  folderKindRank(last.s("kind")),
 			Name:   last.s("_sortName"),
 			ID:     last.s("id"),
@@ -587,7 +614,7 @@ func (c *request) browse() M {
 				bad()
 			}
 		}
-		rows, folderHasMore, folderNextCursor = c.browseFolderPage(parent, folderOwnerID, sortKey, orderDir, lim, c.q("cursor"))
+		rows, folderHasMore, folderNextCursor = c.browseFolderPage(parent, folderOwnerID, sortKey, orderDir, c.q("type"), c.q("filter"), lim, c.q("cursor"))
 	} else {
 		if q != "" {
 			if utf8.RuneCountInString(q) > 100 {

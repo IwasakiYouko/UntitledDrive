@@ -231,10 +231,73 @@ func TestFolderCursorPaginationTiesShareAndAudioTail(t *testing.T) {
 		}
 	}
 
-	// 4. Cursor & limit validation (400 on cross-sort, cross-folder, corrupt cursor, or out-of-range limit).
+	// 4. Cursor, type & limit validation (400 on cross-sort, cross-folder, corrupt cursor, invalid type, or out-of-range limit).
+	// Also verify seeding type=audio and filter=... directly from an unfiltered page cursor skips arbitrary non-audio / non-matching pages in one bounded query.
+	audioTailRec := callDrive("GET", "/api/v1/files?parentId="+url.QueryEscape(dirID)+"&sort=name&order=asc&type=audio&cursor="+url.QueryEscape(cur1), cookieA, nil, nil)
+	if audioTailRec.Code != 200 {
+		t.Fatalf("audio tail from unfiltered cursor failed: %d %s", audioTailRec.Code, audioTailRec.Body.String())
+	}
+	audioTail := decodeJSON(t, audioTailRec)
+	audioTailItems := audioTail["items"].([]any)
+	if len(audioTailItems) != 1 || M(audioTailItems[0].(map[string]any)).s("name") != "z-tail-track.mp3" || audioTail["hasMore"] != false {
+		t.Fatalf("expected single z-tail-track.mp3 from audio tail, got %v", audioTail)
+	}
+	// Seed filtered continuation across >5 non-matching pages (limit=10 on page 1 -> 19 pages before z-tail-track.mp3).
+	p1Small := decodeJSON(t, callDrive("GET", "/api/v1/files?parentId="+url.QueryEscape(dirID)+"&sort=name&order=asc&limit=10", cookieA, nil, nil))
+	smallCur := p1Small.s("nextCursor")
+	filtTailRec := callDrive("GET", "/api/v1/files?parentId="+url.QueryEscape(dirID)+"&sort=name&order=asc&filter=z-tail&cursor="+url.QueryEscape(smallCur), cookieA, nil, nil)
+	if filtTailRec.Code != 200 {
+		t.Fatalf("filtered tail from small page 1 cursor failed: %d %s", filtTailRec.Code, filtTailRec.Body.String())
+	}
+	filtTail := decodeJSON(t, filtTailRec)
+	filtTailItems := filtTail["items"].([]any)
+	if len(filtTailItems) != 1 || M(filtTailItems[0].(map[string]any)).s("name") != "z-tail-track.mp3" || filtTail["hasMore"] != false {
+		t.Fatalf("expected single z-tail-track.mp3 from filtered tail across 19 pages, got %v", filtTail)
+	}
+	audioAcross19Rec := callDrive("GET", "/api/v1/files?parentId="+url.QueryEscape(dirID)+"&sort=name&order=asc&type=audio&cursor="+url.QueryEscape(smallCur), cookieA, nil, nil)
+	if audioAcross19Rec.Code != 200 {
+		t.Fatalf("audio tail across 19 non-audio pages failed: %d %s", audioAcross19Rec.Code, audioAcross19Rec.Body.String())
+	}
+	audioAcross19 := decodeJSON(t, audioAcross19Rec)
+	if items19 := audioAcross19["items"].([]any); len(items19) != 1 || M(items19[0].(map[string]any)).s("name") != "z-tail-track.mp3" {
+		t.Fatalf("expected z-tail-track.mp3 in one bounded query across 19 non-audio pages, got %v", audioAcross19)
+	}
+	// Combined type=audio + filter narrowing from an unfiltered cursor returns the matching tail track in one bounded query.
+	audioFiltRec := callDrive("GET", "/api/v1/files?parentId="+url.QueryEscape(dirID)+"&sort=name&order=asc&type=audio&filter=z-tail&cursor="+url.QueryEscape(smallCur), cookieA, nil, nil)
+	if audioFiltRec.Code != 200 {
+		t.Fatalf("combined audio+filter tail failed: %d %s", audioFiltRec.Code, audioFiltRec.Body.String())
+	}
+	if itemsAF := decodeJSON(t, audioFiltRec)["items"].([]any); len(itemsAF) != 1 || M(itemsAF[0].(map[string]any)).s("name") != "z-tail-track.mp3" {
+		t.Fatalf("expected z-tail-track.mp3 for combined audio+filter tail, got %v", itemsAF)
+	}
+	// Narrowing a filtered cursor to type=audio with the same filter succeeds; widening or switching filter returns 400.
+	filtPage1 := decodeJSON(t, callDrive("GET", "/api/v1/files?parentId="+url.QueryEscape(dirID)+"&sort=name&order=asc&filter=track&limit=1", cookieA, nil, nil))
+	filtCur := filtPage1.s("nextCursor")
+	if filtCur == "" {
+		t.Fatal("expected nextCursor when limit=1 on 2 matching 'track' items")
+	}
+	filtToAudioRec := callDrive("GET", "/api/v1/files?parentId="+url.QueryEscape(dirID)+"&sort=name&order=asc&type=audio&filter=track&cursor="+url.QueryEscape(filtCur), cookieA, nil, nil)
+	if filtToAudioRec.Code != 200 {
+		t.Fatalf("narrowing filtered cursor to audio failed: %d %s", filtToAudioRec.Code, filtToAudioRec.Body.String())
+	}
+	if itemsFA := decodeJSON(t, filtToAudioRec)["items"].([]any); len(itemsFA) != 1 || M(itemsFA[0].(map[string]any)).s("name") != "z-tail-track.mp3" {
+		t.Fatalf("expected z-tail-track.mp3 when narrowing filtered cursor to audio, got %v", itemsFA)
+	}
+	// Narrowed cursor (type=audio) MUST be rejected when widened back to unfiltered listing.
+	audP1 := decodeJSON(t, callDrive("GET", "/api/v1/files?parentId="+url.QueryEscape(dirID)+"&sort=name&order=asc&type=audio&limit=1", cookieA, nil, nil))
+	audCur := audP1.s("nextCursor")
+	if audCur == "" {
+		t.Fatal("expected nextCursor when limit=1 on 2 audio files")
+	}
+
 	badPaths := []string{
 		"/api/v1/files?parentId=" + url.QueryEscape(dirID) + "&sort=size&order=desc&cursor=" + url.QueryEscape(cur1),
 		"/api/v1/files?parentId=" + url.QueryEscape(otherDirID) + "&sort=name&order=asc&cursor=" + url.QueryEscape(cur1),
+		"/api/v1/files?parentId=" + url.QueryEscape(dirID) + "&sort=name&order=asc&cursor=" + url.QueryEscape(audCur),
+		"/api/v1/files?parentId=" + url.QueryEscape(dirID) + "&sort=name&order=asc&cursor=" + url.QueryEscape(filtCur),
+		"/api/v1/files?parentId=" + url.QueryEscape(dirID) + "&sort=name&order=asc&filter=other&cursor=" + url.QueryEscape(filtCur),
+		"/api/v1/files?parentId=" + url.QueryEscape(dirID) + "&filter=" + strings.Repeat("a", 256),
+		"/api/v1/files?parentId=" + url.QueryEscape(dirID) + "&type=video",
 		"/api/v1/files?parentId=" + url.QueryEscape(dirID) + "&cursor=not-valid-base64!!!",
 		"/api/v1/files?parentId=" + url.QueryEscape(dirID) + "&limit=0",
 		"/api/v1/files?parentId=" + url.QueryEscape(dirID) + "&limit=201",
