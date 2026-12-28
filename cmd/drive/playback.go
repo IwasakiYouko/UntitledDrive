@@ -5,11 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
+	"sync"
 	"time"
 )
 
@@ -46,47 +47,83 @@ func (c *request) playback(f M, op string) (bool, any) {
 		c.w.Header().Set("X-Playback-Error", "ticket_expired")
 		fail(403, "ticket_expired", "缺少播放凭证")
 	}
-	c.checkPool("default", true)
+	c.checkPool("default", false)
 	hash := digest(f.s("hash") + "hls")
-	dir := ensureDefaultDerivativesDir()
+	dir := derivatives()
 	base := filepath.Join(dir, hash)
 	hlsNames := []string{hash + ".m3u8", hash + ".ts"}
 	if q.Get("part") == "stream" {
 		releaseUse := acquireDerivativeUse(hlsNames...)
-		file, e := os.Open(base + ".ts")
+		file, e := openDerivativeShared(base + ".ts")
 		if e != nil {
 			releaseUse()
-			missing()
+			if os.IsNotExist(e) {
+				missing()
+			}
+			must(e)
 		}
-		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_SH)
-		c.rollback = append(c.rollback, func() { file.Close(); releaseUse() })
+		var cleanOnce sync.Once
+		cleanup := func() {
+			cleanOnce.Do(func() {
+				_ = file.Close()
+				releaseUse()
+			})
+		}
+		c.onExit = append(c.onExit, cleanup)
 		c.w.Header().Set("Content-Type", "video/mp2t")
 		c.w.Header().Set("X-Accel-Buffering", "no")
 		c.after = func() {
-			defer releaseUse()
-			defer file.Close()
+			defer cleanup()
 			http.ServeContent(c.guarded(c.w, f.s("id")), c.r, "stream.ts", time.Time{}, file)
 		}
 		return true, nil
 	}
-	converter <- struct{}{}
-	defer func() { <-converter }()
 	releaseUse := acquireDerivativeUse(hlsNames...)
 	defer releaseUse()
-	if _, e := os.Stat(base + ".m3u8"); os.IsNotExist(e) || !exists(base+".ts") {
-		inPath, cleanup := c.materialize(f)
-		defer cleanup()
-		work, e := os.MkdirTemp(dir, "tmp-")
-		must(e)
-		defer os.RemoveAll(work)
-		ctx, cancel := context.WithTimeout(c.r.Context(), 10*time.Minute)
-		defer cancel()
-		hls(ctx, inPath, work)
-		must(os.Rename(filepath.Join(work, "stream.ts"), base+".ts"))
-		must(os.Rename(filepath.Join(work, "index.m3u8"), base+".m3u8"))
+	readCachedHLS := func() ([]byte, bool) {
+		tsFile, errTS := openDerivativeShared(base + ".ts")
+		if errTS != nil {
+			return nil, false
+		}
+		defer tsFile.Close()
+		m3u8File, errM := openDerivativeShared(base + ".m3u8")
+		if errM != nil {
+			return nil, false
+		}
+		defer m3u8File.Close()
+		data, errR := io.ReadAll(m3u8File)
+		if errR != nil {
+			return nil, false
+		}
+		return data, true
 	}
-	data, e := os.ReadFile(base + ".m3u8")
-	must(e)
+	data, ok := readCachedHLS()
+	if !ok {
+		converter <- struct{}{}
+		defer func() { <-converter }()
+		data, ok = readCachedHLS()
+		if !ok {
+			c.checkPool("default", true)
+			dir = ensureDefaultDerivativesDir()
+			inPath, cleanSrc := c.materialize(f)
+			defer cleanSrc()
+			work, e := os.MkdirTemp(dir, "tmp-")
+			must(e)
+			defer os.RemoveAll(work)
+			ctx, cancel := context.WithTimeout(c.r.Context(), 10*time.Minute)
+			defer cancel()
+			hls(ctx, inPath, work)
+			tsFile, e := publishDerivativeAndHoldShared(filepath.Join(work, "stream.ts"), base+".ts")
+			must(e)
+			defer tsFile.Close()
+			m3u8File, e := publishDerivativeAndHoldShared(filepath.Join(work, "index.m3u8"), base+".m3u8")
+			must(e)
+			defer m3u8File.Close()
+			data, e = io.ReadAll(m3u8File)
+			must(e)
+			cachePrune(dir, c.settings("media").n("cacheBytes"))
+		}
+	}
 	q.Set("part", "stream")
 	uri := c.r.URL.Path + "?" + q.Encode()
 	body := strings.ReplaceAll(string(data), "\nstream.ts", "\n"+uri)
@@ -323,7 +360,9 @@ func runOneTranscodeJob(d *db) (ran bool) {
 		fail(413, "conversion", "转码输出超出预览缓存上限")
 	}
 	d.checkPool("default", true)
-	must(os.Rename(tmp, filepath.Join(dir, hash+".mp4")))
+	pubFile, err := publishDerivativeAndHoldShared(tmp, filepath.Join(dir, hash+".mp4"))
+	must(err)
+	defer pubFile.Close()
 	cachePrune(dir, cfgNow.n("cacheBytes"))
 	d.rows("update jobs set status='done',updated=now(),done=1,error='' where id=$1 and status='running' and source=$2", j.s("id"), j.s("source"))
 	return true

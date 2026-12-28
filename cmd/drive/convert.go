@@ -350,60 +350,154 @@ func isDerivativeActive(name string) bool {
 	return n > 0
 }
 
-func lockUnusedDerivative(root *os.Root, name string) (f *os.File, sz int64, busy bool, ok bool) {
+func flockFile(fd, how int) error {
+	for {
+		err := syscall.Flock(fd, how)
+		if !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
+}
+
+// openDerivativeShared opens a derivative file and acquires LOCK_SH on the live
+// directory entry, retrying if a concurrent unlink/rename replaced the inode
+// between Open and Flock.
+func openDerivativeShared(p string) (*os.File, error) {
+	for range 3 {
+		f, err := os.Open(p)
+		if err != nil {
+			return nil, err
+		}
+		if err := flockFile(int(f.Fd()), syscall.LOCK_SH); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		fst, err1 := f.Stat()
+		pst, err2 := os.Lstat(p)
+		if err1 == nil && err2 == nil && fst.Mode().IsRegular() && os.SameFile(fst, pst) {
+			return f, nil
+		}
+		_ = f.Close()
+		if errors.Is(err2, os.ErrNotExist) {
+			return nil, err2
+		}
+	}
+	return nil, os.ErrNotExist
+}
+
+// publishDerivativeAndHoldShared acquires LOCK_SH on the staged file BEFORE
+// publishing it via atomic Rename under derivativeUseMu, so neither same-process
+// nor cross-process flock-based cleaners can delete a freshly published file.
+// Callers must close the returned *os.File to release LOCK_SH.
+func publishDerivativeAndHoldShared(tmpPath, dstPath string) (*os.File, error) {
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := flockFile(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	derivativeUseMu.Lock()
+	err = os.Rename(tmpPath, dstPath)
+	derivativeUseMu.Unlock()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func (d *db) defaultPoolWritable() bool {
+	p := d.one("select status from pools where id='default'")
+	return p != nil && p.s("status") == "active"
+}
+
+func lockUnusedDerivative(root *os.Root, name string) (f *os.File, info os.FileInfo, busy bool, ok bool) {
 	if isDerivativeActive(name) {
-		return nil, 0, true, false
+		return nil, nil, true, false
 	}
 	file, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, 0, false, false
+		return nil, nil, false, false
 	}
 	st, err := file.Stat()
 	if err != nil || !st.Mode().IsRegular() {
-		file.Close()
-		return nil, 0, false, false
+		_ = file.Close()
+		return nil, nil, false, false
 	}
 	if isDerivativeActive(name) {
-		file.Close()
-		return nil, 0, true, false
+		_ = file.Close()
+		return nil, nil, true, false
 	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		file.Close()
+	if err := flockFile(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = file.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, 0, true, false
+			return nil, nil, true, false
 		}
-		return nil, 0, false, false
+		return nil, nil, false, false
 	}
-	return file, st.Size(), false, true
+	return file, st, false, true
 }
+
+var beforeDerivativeRemove func(names []string)
 
 func removeDerivativeGroupIfUnused(root *os.Root, names []string) (removedFiles int64, removedBytes int64, skippedInUse int64) {
 	type held struct {
 		name string
 		f    *os.File
-		size int64
+		info os.FileInfo
 	}
 	var locked []held
 	releaseAll := func() {
 		for _, h := range locked {
-			h.f.Close()
+			_ = h.f.Close()
 		}
 	}
 	for _, n := range names {
-		f, sz, busy, ok := lockUnusedDerivative(root, n)
+		f, info, busy, ok := lockUnusedDerivative(root, n)
 		if busy {
 			releaseAll()
 			return 0, 0, int64(len(names))
 		}
 		if ok {
-			locked = append(locked, held{name: n, f: f, size: sz})
+			locked = append(locked, held{name: n, f: f, info: info})
 		}
 	}
 	defer releaseAll()
+	if len(locked) == 0 {
+		return 0, 0, 0
+	}
+	if beforeDerivativeRemove != nil {
+		beforeDerivativeRemove(names)
+	}
+	derivativeUseMu.Lock()
+	defer derivativeUseMu.Unlock()
+	for _, n := range names {
+		if derivativeInUse[n] > 0 {
+			return 0, 0, int64(len(names))
+		}
+	}
 	for _, h := range locked {
+		cur, err := root.Lstat(h.name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return 0, 0, int64(len(names))
+		}
+		if !os.SameFile(h.info, cur) {
+			return 0, 0, int64(len(names))
+		}
+	}
+	for _, h := range locked {
+		cur, err := root.Lstat(h.name)
+		if err != nil || !os.SameFile(h.info, cur) {
+			continue
+		}
 		if root.Remove(h.name) == nil {
 			removedFiles++
-			removedBytes += h.size
+			removedBytes += h.info.Size()
 		}
 	}
 	return removedFiles, removedBytes, 0
@@ -609,14 +703,26 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 	}
 	baseName := hash + extension
 	releaseUse := acquireDerivativeUse(baseName)
+	var file *os.File
+	var cleanOnce sync.Once
+	cleanup := func() {
+		cleanOnce.Do(func() {
+			if file != nil {
+				_ = file.Close()
+			}
+			releaseUse()
+		})
+	}
 	transferred := false
 	defer func() {
 		if !transferred {
-			releaseUse()
+			cleanup()
 		}
 	}()
 	dst := filepath.Join(dir, baseName)
-	file, e := os.Open(dst)
+	var e error
+	file, e = openDerivativeShared(dst)
+	generated := false
 	if os.IsNotExist(e) {
 		if mode == "transcode" {
 			fail(503, "transcoding", "需要重新转换")
@@ -629,7 +735,7 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 		case <-ctx.Done():
 			fail(503, "busy", "转换繁忙")
 		}
-		file, e = os.Open(dst)
+		file, e = openDerivativeShared(dst)
 		if os.IsNotExist(e) {
 			c.checkPool("default", true)
 			dir = ensureDefaultDerivativesDir()
@@ -647,8 +753,8 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 				defer stop()
 				tmp = officePDF(short, src, strings.ToLower(path.Ext(f.s("name"))), work, maxB)
 			} else {
-				inPath, cleanup := c.materialize(f)
-				defer cleanup()
+				inPath, cleanSrc := c.materialize(f)
+				defer cleanSrc()
 				convertMedia(ctx, inPath, tmp, mode, settings.n("height"))
 			}
 			st, err := os.Stat(tmp)
@@ -656,23 +762,24 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 			if st.Size() == 0 || st.Size() >= 4294967296 {
 				fail(413, "conversion", "转换输出超出限制")
 			}
-			must(os.Rename(tmp, dst))
+			file, e = publishDerivativeAndHoldShared(tmp, dst)
+			must(e)
+			generated = true
 			cachePrune(dir, settings.n("cacheBytes"))
-			file, e = os.Open(dst)
 		}
 	}
 	must(e)
-	_ = syscall.Flock(int(file.Fd()), syscall.LOCK_SH)
 	transferred = true
-	c.rollback = append(c.rollback, func() { file.Close(); releaseUse() })
-	now := time.Now()
-	_ = os.Chtimes(dst, now, now)
+	c.onExit = append(c.onExit, cleanup)
+	if generated || c.defaultPoolWritable() {
+		now := time.Now()
+		_ = os.Chtimes(dst, now, now)
+	}
 	c.w.Header().Set("Content-Type", typ)
 	c.w.Header().Set("Content-Disposition", "inline")
 	c.w.Header().Set("ETag", fmt.Sprintf("%q", hash))
 	c.after = func() {
-		defer releaseUse()
-		defer file.Close()
+		defer cleanup()
 		http.ServeContent(c.guarded(c.w, f.s("id")), c.r, "preview"+extension, time.Time{}, file)
 	}
 }
@@ -773,12 +880,17 @@ func (c *request) converted(f M, src blobReader, op string) (bool, any) {
 			mode = "remux"
 		}
 	}
-	if mode == "transcode" && !cfg.b("transcode") {
-		fail(415, "transcode_disabled", "管理员尚未开启完整转码")
-	}
-	if mode == "transcode" && !exists(filepath.Join(derivatives(), digest(f.s("hash")+"transcode"+cfg.s("height"))+".mp4")) {
-		src.Close()
-		return true, c.queueVideo(f, cfg)
+	if mode == "transcode" {
+		if !cfg.b("transcode") {
+			src.Close()
+			fail(415, "transcode_disabled", "管理员尚未开启完整转码")
+		}
+		if !exists(filepath.Join(derivatives(), digest(f.s("hash")+"transcode"+cfg.s("height"))+".mp4")) {
+			src.Close()
+			c.checkPool("default", false)
+			c.checkPool("default", true)
+			return true, c.queueVideo(f, cfg)
+		}
 	}
 	if mode == "audio" {
 		c.derived(f, src, mode, ".m4a", "audio/mp4", cfg)

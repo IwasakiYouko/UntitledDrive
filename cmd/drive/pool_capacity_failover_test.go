@@ -3,13 +3,19 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func jsonInt64(t *testing.T, m M, key string) int64 {
@@ -2203,5 +2209,307 @@ func TestRestoreCommitOutcomeClassificationAndUncertainPreservation(t *testing.T
 				t.Fatalf("fsck --pool default must pass after %s when server committed and files were preserved, got %+v", tc.sqlstate, p)
 			}
 		})
+	}
+}
+
+func TestReadonlyDefaultAndMediaCacheConcurrencyLocking(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "mc-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "mc-u", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	// Enable transcode via A7 media settings.
+	medGet := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/media", superCookie, nil, nil))
+	if r := callDrive("PATCH", "/api/v1/admin/settings/media", superCookie, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"transcode":true,"height":720,"cacheBytes":104857600}}`, int(medGet.n("version")))), jsonHdr); r.Code != 200 {
+		t.Fatalf("enable transcode: %d %s", r.Code, r.Body.String())
+	}
+
+	uploadMKV := func(name string, payload []byte) (string, M) {
+		t.Helper()
+		body, ct := multipartBody(t, "", name, payload)
+		up := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+		if up.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, up.Code, up.Body.String())
+		}
+		fid := decodeJSON(t, up).s("id")
+		row := d.one("select id,name,blob,hash,pool,size from tree where id=$1", fid)
+		return fid, row
+	}
+
+	hitID, hitRow := uploadMKV("hit.mkv", []byte("synthetic-video-payload-hit-cache"))
+	missID, missRow := uploadMKV("miss.mkv", []byte("synthetic-video-payload-miss-cache"))
+
+	derivDir := ensureDefaultDerivativesDir()
+	hitTransName := digest(hitRow.s("hash")+"transcode720") + ".mp4"
+	hitTransPath := filepath.Join(derivDir, hitTransName)
+	hitHLSStem := digest(hitRow.s("hash") + "hls")
+	hitM3U8Path := filepath.Join(derivDir, hitHLSStem+".m3u8")
+	hitTSPath := filepath.Join(derivDir, hitHLSStem+".ts")
+
+	if err := os.WriteFile(hitTransPath, []byte("cached-transcode-v1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldMod := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(hitTransPath, oldMod, oldMod); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hitM3U8Path, []byte("#EXTM3U\n#EXTINF:6.0,\nstream.ts\n#EXT-X-ENDLIST\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hitTSPath, []byte("cached-hls-ts-stream-data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	checkFlockBusy := func(p string) bool {
+		t.Helper()
+		f, err := os.Open(p)
+		if err != nil {
+			t.Fatalf("open %s for flock probe: %v", p, err)
+		}
+		defer f.Close()
+		err = flockFile(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+	}
+
+	// 1. Default pool readonly: cached transcoded MP4 and cached HLS (playlist + stream) MUST serve 200 without
+	// writing Chtimes or creating dirs; uncached HLS/transcode misses and cache clear MUST fail 503 readonly.
+	d.rows("update pools set status='readonly' where id='default'")
+	defer d.rows("update pools set status='active' where id='default'")
+
+	if r := callDrive("GET", "/api/v1/files/"+hitID+"/preview?mode=transcode", userCookie, nil, nil); r.Code != 200 || r.Body.String() != "cached-transcode-v1" {
+		t.Fatalf("readonly default cached transcode expected 200, got %d %q", r.Code, r.Body.String())
+	}
+	if st, err := os.Stat(hitTransPath); err != nil || !st.ModTime().Equal(oldMod) {
+		t.Fatalf("readonly default must not bump Chtimes on cached derivative: err=%v got=%v want=%v", err, st.ModTime(), oldMod)
+	}
+	hitPB := decodeJSON(t, callDrive("GET", "/api/v1/files/"+hitID+"/playback?mode=hls", userCookie, nil, nil))
+	hitHLSURL := hitPB.s("url")
+	if r := callDrive("GET", hitHLSURL, userCookie, nil, nil); r.Code != 200 || !strings.Contains(r.Body.String(), "part=stream") {
+		t.Fatalf("readonly default cached HLS playlist expected 200, got %d %q", r.Code, r.Body.String())
+	}
+	if r := callDrive("GET", hitHLSURL+"&part=stream", userCookie, nil, nil); r.Code != 200 || r.Body.String() != "cached-hls-ts-stream-data" {
+		t.Fatalf("readonly default cached HLS stream expected 200, got %d %q", r.Code, r.Body.String())
+	}
+	missPB := decodeJSON(t, callDrive("GET", "/api/v1/files/"+missID+"/playback?mode=hls", userCookie, nil, nil))
+	if r := callDrive("GET", missPB.s("url"), userCookie, nil, nil); r.Code != 503 || !strings.Contains(r.Body.String(), `"readonly"`) {
+		t.Fatalf("readonly default uncached HLS expected 503 readonly, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("GET", "/api/v1/files/"+missID+"/preview?mode=transcode", userCookie, nil, nil); r.Code != 503 || !strings.Contains(r.Body.String(), `"readonly"`) {
+		t.Fatalf("readonly default uncached transcode expected 503 readonly, got %d %s", r.Code, r.Body.String())
+	}
+	if n := d.one("select count(*) n from jobs where kind='transcode'").n("n"); n != 0 {
+		t.Fatalf("readonly default uncached transcode must not enqueue doomed job, got %d", n)
+	}
+	if r := callDrive("POST", "/api/v1/admin/media/cache/clear", superCookie, strings.NewReader(`{"category":"all"}`), jsonHdr); r.Code != 503 || !strings.Contains(r.Body.String(), `"readonly"`) {
+		t.Fatalf("readonly default cache clear expected 503 readonly, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 2. Default pool unavailable (sentinel mismatch): even cached transcode & HLS & cache stats/clear MUST fail 503 offline.
+	d.rows("update pools set status='active' where id='default'")
+	sentPath := filepath.Join(bulk.Name(), "default", ".drive")
+	origSent, err := os.ReadFile(sentPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sentPath, []byte("wrong-sentinel"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.WriteFile(sentPath, origSent, 0600) }()
+	for _, tc := range []struct {
+		method, ep, cookie, body string
+	}{
+		{"GET", "/api/v1/files/" + hitID + "/preview?mode=transcode", userCookie, ""},
+		{"GET", hitHLSURL, userCookie, ""},
+		{"GET", hitHLSURL + "&part=stream", userCookie, ""},
+		{"GET", "/api/v1/admin/media/cache", superCookie, ""},
+		{"POST", "/api/v1/admin/media/cache/clear", superCookie, `{"category":"all"}`},
+	} {
+		var bodyReader io.Reader
+		var hdr map[string]string
+		if tc.body != "" {
+			bodyReader = strings.NewReader(tc.body)
+			hdr = jsonHdr
+		}
+		if r := callDrive(tc.method, tc.ep, tc.cookie, bodyReader, hdr); r.Code != 503 || !strings.Contains(r.Body.String(), `"offline"`) {
+			t.Fatalf("offline default %s %s expected 503 offline, got %d %s", tc.method, tc.ep, r.Code, r.Body.String())
+		}
+	}
+	if err := os.WriteFile(sentPath, origSent, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Concurrency: cleanup holding LOCK_EX on old inode MUST NOT delete a file atomically replaced by concurrent publish,
+	// nor an HLS pair that becomes active in-process right before unlink.
+	savedHook := beforeDerivativeRemove
+	defer func() { beforeDerivativeRemove = savedHook }()
+
+	beforeDerivativeRemove = func(names []string) {
+		if len(names) == 1 && names[0] == hitTransName {
+			staged := filepath.Join(derivDir, "tmp-race-publish.mp4")
+			if err := os.WriteFile(staged, []byte("fresh-published-v2"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			pubF, err := publishDerivativeAndHoldShared(staged, hitTransPath)
+			if err != nil {
+				t.Fatalf("publishDerivativeAndHoldShared: %v", err)
+			}
+			if !checkFlockBusy(hitTransPath) {
+				pubF.Close()
+				t.Fatal("newly published derivative must hold LOCK_SH immediately after publish")
+			}
+			_ = pubF.Close()
+		}
+	}
+	clrRacePub := clearMediaCache("media", 100<<20)
+	beforeDerivativeRemove = nil
+	if clrRacePub.s("status") != "partial" || clrRacePub["removedFiles"] != int64(0) || clrRacePub["skippedInUse"] != int64(1) {
+		t.Fatalf("stale-inode cleanup after concurrent publish must skip new file, got %v", clrRacePub)
+	}
+	if b, err := os.ReadFile(hitTransPath); err != nil || string(b) != "fresh-published-v2" {
+		t.Fatalf("newly published file must survive concurrent cleanup, err=%v got=%q", err, string(b))
+	}
+
+	var relLateReader func()
+	beforeDerivativeRemove = func(names []string) {
+		if len(names) == 2 {
+			relLateReader = acquireDerivativeUse(hitHLSStem + ".ts")
+		}
+	}
+	clrRaceHLS := clearMediaCache("hls", 100<<20)
+	beforeDerivativeRemove = nil
+	if clrRaceHLS.s("status") != "partial" || clrRaceHLS["removedFiles"] != int64(0) || clrRaceHLS["skippedInUse"] != int64(2) {
+		t.Fatalf("cleanup must abort when HLS reader acquires use before unlink, got %v", clrRaceHLS)
+	}
+	if !exists(hitM3U8Path) || !exists(hitTSPath) {
+		t.Fatal("HLS pair must remain intact when reader became active before unlink")
+	}
+	if relLateReader == nil {
+		t.Fatal("expected HLS late reader hook to trigger")
+	}
+	relLateReader()
+	if checkFlockBusy(hitM3U8Path) || checkFlockBusy(hitTSPath) {
+		t.Fatal("skipped cleanup must release LOCK_EX fds on HLS files")
+	}
+
+	// 4. Transcode generation protection + failure cleanup & release + successful publish lock release.
+	if r := callDrive("GET", "/api/v1/files/"+missID+"/preview?mode=transcode", userCookie, nil, nil); r.Code != 503 || !strings.Contains(r.Body.String(), `"transcoding"`) {
+		t.Fatalf("active default uncached transcode expected 503 transcoding, got %d %s", r.Code, r.Body.String())
+	}
+	missTransName := digest(missRow.s("hash")+"transcode720") + ".mp4"
+	missTransPath := filepath.Join(derivDir, missTransName)
+	origRunner := transcodeRunner
+	defer func() { transcodeRunner = origRunner }()
+
+	var tmpSeenDuringRun string
+	transcodeRunner = func(ctx context.Context, input, output, mode string, height int64) {
+		tmpSeenDuringRun = output
+		if !isDerivativeActive(missTransName) {
+			t.Fatal("target derivative must be marked active while transcoding")
+		}
+		if err := os.WriteFile(output, []byte("partial-in-progress"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_ = clearMediaCache("all", 100<<20)
+		if !exists(output) {
+			t.Fatal("clearMediaCache must never remove in-progress tmp-* file during transcoding")
+		}
+		fail(500, "conversion", "simulated transcode failure")
+	}
+	if !runOneTranscodeJob(d) {
+		t.Fatal("expected runOneTranscodeJob to pick up queued job")
+	}
+	if tmpSeenDuringRun == "" || exists(tmpSeenDuringRun) || exists(missTransPath) {
+		t.Fatalf("failed transcode must remove tmp file and leave no target file: tmp=%q", tmpSeenDuringRun)
+	}
+	if isDerivativeActive(missTransName) {
+		t.Fatal("failed transcode must release derivativeInUse")
+	}
+	select {
+	case converter <- struct{}{}:
+		<-converter
+	default:
+		t.Fatal("failed transcode must release converter slot")
+	}
+
+	d.rows("update jobs set status='queued',error='' where kind='transcode'")
+	transcodeRunner = func(ctx context.Context, input, output, mode string, height int64) {
+		if err := os.WriteFile(output, []byte("worker-published-mp4"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !runOneTranscodeJob(d) {
+		t.Fatal("expected retried transcode job to run")
+	}
+	if b, err := os.ReadFile(missTransPath); err != nil || string(b) != "worker-published-mp4" {
+		t.Fatalf("published worker output missing/wrong: err=%v got=%q", err, string(b))
+	}
+	if isDerivativeActive(missTransName) || checkFlockBusy(missTransPath) {
+		t.Fatal("completed worker must release both derivativeInUse and LOCK_SH")
+	}
+
+	// 5. COMMIT failure (after main.go clears c.rollback = nil and skips c.after) MUST STILL release LOCK_SH + derivativeInUse via c.onExit.
+	// 5a. c.derived path
+	reqDer := &request{
+		db:     d,
+		r:      httptest.NewRequest("GET", "/api/v1/files/"+missID+"/preview?mode=transcode", nil),
+		w:      httptest.NewRecorder(),
+		method: "GET",
+		status: 200,
+		uid:    "mc-u",
+		sid:    "mc-sid",
+		role:   "user",
+	}
+	reqDer.derived(missRow, d.open(missRow), "transcode", ".mp4", "video/mp4", d.settings("media"))
+	if !isDerivativeActive(missTransName) || !checkFlockBusy(missTransPath) {
+		t.Fatal("c.derived must hold both derivativeInUse and LOCK_SH before streaming")
+	}
+	if clrHeld := clearMediaCache("media", 100<<20); clrHeld.s("status") != "partial" || clrHeld["skippedInUse"] != int64(1) {
+		t.Fatalf("held c.derived file must be skipped by cache clear, got %v", clrHeld)
+	}
+	// Simulate COMMIT failure: c.rollback wiped to nil, c.after skipped, only c.onExit runs.
+	reqDer.rollback = nil
+	for i := len(reqDer.onExit) - 1; i >= 0; i-- {
+		reqDer.onExit[i]()
+	}
+	if isDerivativeActive(missTransName) || checkFlockBusy(missTransPath) {
+		t.Fatal("COMMIT failure after c.derived must release both derivativeInUse and LOCK_SH via c.onExit")
+	}
+	if clrAfter := clearMediaCache("media", 100<<20); clrAfter.s("status") != "completed" || clrAfter["removedFiles"] != int64(1) || clrAfter["skippedInUse"] != int64(0) {
+		t.Fatalf("cache clear after c.derived COMMIT failure release expected completed(1), got %v", clrAfter)
+	}
+
+	// 5b. HLS part=stream path
+	if err := os.WriteFile(hitM3U8Path, []byte("#EXTM3U\n#EXTINF:6.0,\nstream.ts\n#EXT-X-ENDLIST\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hitTSPath, []byte("hls-stream-for-commit-fail"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hlsTok := seal(jsonStr(M{"file": hitRow.s("id"), "blob": hitRow.s("blob"), "principal": "session:mc-sid", "expires": fmt.Sprint(time.Now().Add(time.Minute).Unix()), "mode": "hls"}))
+	reqHLS := &request{
+		db:     d,
+		r:      httptest.NewRequest("GET", "/api/v1/files/"+hitID+"/preview?mode=hls&part=stream&ticket="+url.QueryEscape(hlsTok), nil),
+		w:      httptest.NewRecorder(),
+		method: "GET",
+		status: 200,
+		uid:    "mc-u",
+		sid:    "mc-sid",
+		role:   "user",
+	}
+	if handled, _ := reqHLS.playback(hitRow, "preview"); !handled {
+		t.Fatal("expected reqHLS.playback to handle HLS stream")
+	}
+	if !isDerivativeActive(hitHLSStem+".ts") || !isDerivativeActive(hitHLSStem+".m3u8") || !checkFlockBusy(hitTSPath) {
+		t.Fatal("HLS stream must hold derivativeInUse for pair and LOCK_SH on .ts before streaming")
+	}
+	reqHLS.rollback = nil
+	for i := len(reqHLS.onExit) - 1; i >= 0; i-- {
+		reqHLS.onExit[i]()
+	}
+	if isDerivativeActive(hitHLSStem+".ts") || isDerivativeActive(hitHLSStem+".m3u8") || checkFlockBusy(hitTSPath) {
+		t.Fatal("COMMIT failure after HLS stream must release both derivativeInUse and LOCK_SH via c.onExit")
+	}
+	if clrHLSAfter := clearMediaCache("hls", 100<<20); clrHLSAfter.s("status") != "completed" || clrHLSAfter["removedFiles"] != int64(2) || clrHLSAfter["skippedInUse"] != int64(0) {
+		t.Fatalf("cache clear after HLS COMMIT failure release expected completed(2), got %v", clrHLSAfter)
 	}
 }
