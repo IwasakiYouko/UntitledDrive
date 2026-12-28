@@ -8,7 +8,7 @@ import (
 )
 
 func TestFileMoveAndCopyConflictStrategies(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "mc-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "mc-b", "user", 64<<20)
 	cookieTight := seedUserSession(d, "mc-tight", "user", 40)

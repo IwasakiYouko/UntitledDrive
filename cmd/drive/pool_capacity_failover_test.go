@@ -45,7 +45,7 @@ func findPoolItem(t *testing.T, resp M, pid string) M {
 }
 
 func TestPoolCapacityGroupsAndUnknownVsZero(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "cap-sup", "superadmin", 64<<20)
 	bulkRoot := filepath.Join(root, "postgres", "bulk")
 
@@ -159,7 +159,7 @@ func TestPoolCapacityGroupsAndUnknownVsZero(t *testing.T) {
 }
 
 func TestPoolSelectionBoundaryAndWriteProtection(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "sel-sup", "superadmin", 64<<20)
 	autoCookie := seedUserSession(d, "sel-auto", "user", 64<<20)
 	pinCookie := seedUserSession(d, "sel-pin", "user", 64<<20)
@@ -286,7 +286,7 @@ func TestPoolSelectionBoundaryAndWriteProtection(t *testing.T) {
 }
 
 func TestInFlightUploadPoolBindingAndOutageRecovery(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "flt-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "flt-u", "user", 64<<20)
 	bulkRoot := filepath.Join(root, "postgres", "bulk")
@@ -510,7 +510,7 @@ func TestInFlightUploadPoolBindingAndOutageRecovery(t *testing.T) {
 }
 
 func TestCrossPoolDownloadFailoverIntegrityAndRange(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "fo-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "fo-u", "user", 64<<20)
 	bulkRoot := filepath.Join(root, "postgres", "bulk")
@@ -649,7 +649,7 @@ func TestCrossPoolDownloadFailoverIntegrityAndRange(t *testing.T) {
 }
 
 func TestSnapshotPreviewAndZeroByteFailover(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "sf-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "sf-u", "user", 64<<20)
 	bulkRoot := filepath.Join(root, "postgres", "bulk")
@@ -763,7 +763,7 @@ func TestSnapshotPreviewAndZeroByteFailover(t *testing.T) {
 }
 
 func TestLocalMultiDiskMountIdentityProbeAndFallbackGuard(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "md-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "md-u", "user", 64<<20)
 	bulkRoot := filepath.Join(root, "postgres", "bulk")
@@ -968,7 +968,7 @@ func TestLocalMultiDiskMountIdentityProbeAndFallbackGuard(t *testing.T) {
 }
 
 func TestPoolReadonlyActivationAndRestartMissingMountProtection(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "ra-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "ra-u", "user", 64<<20)
 	bulkRoot := filepath.Join(root, "postgres", "bulk")
@@ -2336,7 +2336,7 @@ func TestRestoreCommitOutcomeClassificationAndUncertainPreservation(t *testing.T
 }
 
 func TestReadonlyDefaultAndMediaCacheConcurrencyLocking(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "mc-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "mc-u", "user", 64<<20)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
@@ -2638,7 +2638,7 @@ func TestReadonlyDefaultAndMediaCacheConcurrencyLocking(t *testing.T) {
 }
 
 func TestUploadSessionIsolationSameNameAndCancelReupload(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookie := seedUserSession(d, "upiso-u", "user", 64<<20)
 
 	tusCreate := func(filename string, size int) string {
@@ -3201,7 +3201,7 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 }
 
 func TestNonDefaultActivePoolRestartResidualSentinelGuard(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "nd-sup", "superadmin", 64<<20)
 	pinnedCookie := seedUserSession(d, "nd-pin", "user", 64<<20)
 	unpinnedCookie := seedUserSession(d, "nd-any", "user", 64<<20)
@@ -3532,7 +3532,7 @@ func TestNonDefaultActivePoolRestartResidualSentinelGuard(t *testing.T) {
 }
 
 func TestBackupDirUnavailableManualScheduledAndPrevReadyProtection(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "bk-unavail-sup", "superadmin", 64<<20)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 	stateDir := filepath.Join(root, "postgres", "state")
@@ -3760,7 +3760,7 @@ func TestBackupDirUnavailableManualScheduledAndPrevReadyProtection(t *testing.T)
 }
 
 func TestBackupSameDiskSplitParentAndMultiLocalPools(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "bk-sd-sup", "superadmin", 64<<20)
 	stateDir := filepath.Join(root, "postgres", "state")
 	backupDir := filepath.Join(root, "backup-hdd")
@@ -3887,7 +3887,7 @@ func TestBackupSameDiskSplitParentAndMultiLocalPools(t *testing.T) {
 }
 
 func TestBackupSameDiskStateMountLostAndThirdDisk(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "bk-st-sup", "superadmin", 64<<20)
 	statePath := filepath.Join(root, "postgres", "state")
 	fastPath := filepath.Join(root, "fast-ssd")
@@ -4047,7 +4047,7 @@ func TestBackupSameDiskStateMountLostAndThirdDisk(t *testing.T) {
 }
 
 func TestBackupMountChangeAndPreTaskUnavailableGuards(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "bk-mc-sup", "superadmin", 64<<20)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 	statePath := filepath.Join(root, "postgres", "state")
@@ -4324,7 +4324,7 @@ func TestBackupMountChangeAndPreTaskUnavailableGuards(t *testing.T) {
 }
 
 func TestPoolUserGroupsAndRoutingPrecedenceOverflow(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "pg-sup", "superadmin", 64<<20)
 	adminCookie := seedUserSession(d, "pg-adm", "admin", 64<<20)
 	u1Cookie := seedUserSession(d, "pg-u1", "user", 64<<20)
@@ -4575,7 +4575,7 @@ func TestPoolUserGroupsAndRoutingPrecedenceOverflow(t *testing.T) {
 }
 
 func TestPoolAutoAndManualWeightSelectionAndCompat(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "aw-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "aw-u", "user", 64<<20)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}

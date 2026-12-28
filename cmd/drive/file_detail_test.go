@@ -10,7 +10,7 @@ import (
 )
 
 func TestFileDetailAttributesVisiblePathHashAndShareLinkIsolation(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "det-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "det-b", "user", 64<<20)
 	cookieC := seedUserSession(d, "det-c", "user", 64<<20)

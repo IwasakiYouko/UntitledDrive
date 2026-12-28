@@ -17,7 +17,7 @@ func TestFileListCursorHandoffAndReconnectCatchUp(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
 	srv := httptest.NewServer(http.HandlerFunc(serve))

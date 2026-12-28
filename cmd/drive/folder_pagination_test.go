@@ -10,7 +10,7 @@ import (
 )
 
 func TestFolderCursorPaginationTiesShareAndAudioTail(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "pg-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "pg-b", "user", 64<<20)
 	cookieC := seedUserSession(d, "pg-c", "user", 64<<20)

@@ -101,7 +101,7 @@ func parseSSEEvents(raw string) []struct{ Event, Data string } {
 }
 
 func TestMultiSelectBundleDownloadPersonalReadOnlySharedDedupLimitsAndQueue(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "mb-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "mb-b", "user", 64<<20)
 	cookieC := seedUserSession(d, "mb-c", "user", 64<<20)
@@ -365,7 +365,7 @@ func TestMultiSelectBundleDownloadPersonalReadOnlySharedDedupLimitsAndQueue(t *t
 }
 
 func TestMultiSelectBundle1000ItemAndRecursiveFileLimitBoundaries(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "mb-lim", "user", 64<<20)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 

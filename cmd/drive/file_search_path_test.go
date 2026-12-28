@@ -14,7 +14,7 @@ import (
 )
 
 func TestFileSearchResultVisiblePathsAndShareScopeIsolation(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "srch-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "srch-b", "user", 64<<20)
 	cookieC := seedUserSession(d, "srch-c", "user", 64<<20)
@@ -180,7 +180,7 @@ func TestFileSearchResultVisiblePathsAndShareScopeIsolation(t *testing.T) {
 }
 
 func TestFileSearchTimeoutPartialResultsCancelAndCap(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "st-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "st-b", "user", 64<<20)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}

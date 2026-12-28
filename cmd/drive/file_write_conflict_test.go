@@ -18,7 +18,7 @@ import (
 )
 
 func TestFileWriteConflictIfMatchAndConflictCopy(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "f7-a", "user", 64<<20)
 	d.rows("update users set display_name=$2 where id=$1", "f7-a", "阳子测试")
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
@@ -253,7 +253,7 @@ func TestFileWriteConflictIfMatchAndConflictCopy(t *testing.T) {
 }
 
 func TestTusConflictCopyReceiptRecoveryAndNoFilenameGuessing(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "f7r-a", "user", 64<<20)
 	d.rows("update users set display_name=$2 where id=$1", "f7r-a", "阳子测试")
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
@@ -541,7 +541,7 @@ func (s *syncHookReader) Read(p []byte) (int, error) {
 }
 
 func TestFileWriteConflictConcurrentOverwrite(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "f7c-a", "user", 64<<20)
 	d.rows("update users set display_name=$2 where id=$1", "f7c-a", "阳子测试")
 	jsonHdr := map[string]string{"Content-Type": "application/json"}

@@ -16,7 +16,7 @@ import (
 // while ensuring aggregate quota totals, categories, and groups still cover all 21 items
 // and excluding empty, trashed, and other-owner shared items.
 func TestSpaceAnalysisTop20TruncationAndOrderingWith21Items(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "sp20-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "sp20-b", "user", 64<<20)
 	d.rows("update users set display_name='空间甲',email='sp20-a@example.test',verified=true where id='sp20-a'")

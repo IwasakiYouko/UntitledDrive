@@ -135,7 +135,7 @@ func TestAssetValidationAndReencodeUnit(t *testing.T) {
 }
 
 func TestPersonalAvatarFlowAndSecurity(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "av-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "av-b", "user", 64<<20)
 	cookieC := seedUserSession(d, "av-c", "user", 64<<20)
@@ -313,7 +313,7 @@ func TestPersonalAvatarFlowAndSecurity(t *testing.T) {
 }
 
 func TestSiteLogoSuperadminAndReset(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	cookieUser := seedUserSession(d, "lg-u", "user", 64<<20)
 	cookieAdmin := seedUserSession(d, "lg-adm", "admin", 64<<20)
 	cookieSuper := seedUserSession(d, "lg-sup", "superadmin", 64<<20)

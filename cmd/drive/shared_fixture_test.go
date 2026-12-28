@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const sharedFixturePort = "55433"
+
+var (
+	sharedFixtureOnce    sync.Once
+	sharedFixtureMu      sync.Mutex
+	sharedFixtureBin     string
+	sharedFixtureRoot    string
+	sharedFixtureStarted bool
+	sharedFixtureErr     error
+	sharedFixtureSeq     atomic.Uint64
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	stopSharedFixtureCluster()
+	os.Exit(code)
+}
+
+func runSharedPG(pgBin, root, bin string, args ...string) (string, error) {
+	cmd := exec.Command(filepath.Join(pgBin, bin), args...)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C", "HOME=" + root, "PGPASSFILE=/dev/null"}
+	b, err := cmd.CombinedOutput()
+	if err != nil {
+		return string(b), fmt.Errorf("%s: %w %s", bin, err, b)
+	}
+	return string(b), nil
+}
+
+func sharedFixturePsql(sql string) (string, error) {
+	return runSharedPG(sharedFixtureBin, sharedFixtureRoot, "psql",
+		"-h", sharedFixtureRoot, "-p", sharedFixturePort, "-U", "fixture", "-d", "postgres",
+		"-tA", "-v", "ON_ERROR_STOP=1", "-c", sql)
+}
+
+func initSharedFixtureCluster() {
+	sharedFixtureOnce.Do(func() {
+		out, err := exec.Command("pg_config", "--bindir").Output()
+		if err != nil || os.Geteuid() == 0 {
+			sharedFixtureErr = fmt.Errorf("requires pg_config, PostgreSQL server tools and a non-root runner")
+			return
+		}
+		pgBin := strings.TrimSpace(string(out))
+		root, err := os.MkdirTemp("/tmp", "drive-pg-shared-")
+		if err != nil {
+			sharedFixtureErr = err
+			return
+		}
+		sharedFixtureMu.Lock()
+		sharedFixtureBin = pgBin
+		sharedFixtureRoot = root
+		sharedFixtureMu.Unlock()
+
+		data := filepath.Join(root, "data")
+		if _, err := runSharedPG(pgBin, root, "initdb", "-D", data, "-U", "fixture", "-A", "trust", "-E", "UTF8", "--no-sync"); err != nil {
+			sharedFixtureErr = err
+			return
+		}
+		if _, err := runSharedPG(pgBin, root, "pg_ctl", "-D", data, "-l", filepath.Join(root, "server.log"),
+			"-o", "-h '' -k "+root+" -p "+sharedFixturePort+" -F -c max_connections=128", "-w", "start"); err != nil {
+			sharedFixtureErr = err
+			return
+		}
+		sharedFixtureMu.Lock()
+		sharedFixtureStarted = true
+		sharedFixtureMu.Unlock()
+
+		if _, err := sharedFixturePsql("CREATE DATABASE drive_tpl"); err != nil {
+			sharedFixtureErr = err
+			return
+		}
+		for _, dir := range []string{"state", "bulk"} {
+			dp := filepath.Join(root, "drive_tpl", dir)
+			if err := os.MkdirAll(dp, 0700); err != nil {
+				sharedFixtureErr = err
+				return
+			}
+			if err := os.Chmod(dp, 0700); err != nil {
+				sharedFixtureErr = err
+				return
+			}
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			sharedFixtureErr = err
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestDriveRegressionChild$", "--", "startup")
+		cmd.Dir = root
+		cmd.Env = []string{
+			"PATH=/usr/bin:/bin",
+			"HOME=" + root,
+			"PGUSER=fixture",
+			"PGPASSFILE=/dev/null",
+			"DRIVE_PG_SOCKET=" + root,
+			"DRIVE_PG_PORT=" + sharedFixturePort,
+			"DRIVE_PG_DATABASE=drive_tpl",
+			"DRIVE_STATE=" + filepath.Join(root, "drive_tpl", "state"),
+			"BULK_DIR=" + filepath.Join(root, "drive_tpl", "bulk"),
+		}
+		if b, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(b), "fixture completed") {
+			sharedFixtureErr = fmt.Errorf("shared template startup: %v %s", err, b)
+			return
+		}
+		if _, err := sharedFixturePsql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'drive_tpl' AND pid <> pg_backend_pid()"); err != nil {
+			sharedFixtureErr = err
+			return
+		}
+		for i := 0; i < 40; i++ {
+			cnt, err := sharedFixturePsql("SELECT count(*) FROM pg_stat_activity WHERE datname = 'drive_tpl'")
+			if err != nil {
+				sharedFixtureErr = err
+				return
+			}
+			if strings.TrimSpace(cnt) == "0" {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if _, err := sharedFixturePsql("ALTER DATABASE drive_tpl ALLOW_CONNECTIONS false"); err != nil {
+			sharedFixtureErr = err
+			return
+		}
+		if _, err := sharedFixturePsql("ALTER DATABASE drive_tpl IS_TEMPLATE true"); err != nil {
+			sharedFixtureErr = err
+			return
+		}
+	})
+}
+
+func stopSharedFixtureCluster() {
+	sharedFixtureMu.Lock()
+	pgBin := sharedFixtureBin
+	root := sharedFixtureRoot
+	started := sharedFixtureStarted
+	sharedFixtureStarted = false
+	sharedFixtureRoot = ""
+	sharedFixtureMu.Unlock()
+
+	if root == "" {
+		return
+	}
+	if started && pgBin != "" {
+		_, _ = runSharedPG(pgBin, root, "pg_ctl", "-D", filepath.Join(root, "data"), "-m", "immediate", "-w", "stop")
+	}
+	_ = os.RemoveAll(root)
+}
+
+func copyFixtureTree(src, dst string) error {
+	if err := os.MkdirAll(dst, 0700); err != nil {
+		return err
+	}
+	if err := os.Chmod(dst, 0700); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		sp := filepath.Join(src, e.Name())
+		dp := filepath.Join(dst, e.Name())
+		if e.IsDir() {
+			if err := copyFixtureTree(sp, dp); err != nil {
+				return err
+			}
+			continue
+		}
+		b, err := os.ReadFile(sp)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(dp, b, 0600); err != nil {
+			return err
+		}
+		if err := os.Chmod(dp, 0600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// setupSharedDriveFixture provides an isolated per-test PostgreSQL database cloned
+// from a real migrated template database plus isolated per-test state and bulk
+// directories, avoiding repeated initdb/pg_ctl/migration startup per test without
+// weakening any assertion or altering production durability.
+func setupSharedDriveFixture(t *testing.T) (string, *db) {
+	t.Helper()
+	initSharedFixtureCluster()
+	if sharedFixtureErr != nil {
+		t.Fatal(sharedFixtureErr)
+	}
+	dbName := fmt.Sprintf("tdb_%d", sharedFixtureSeq.Add(1))
+	if _, err := sharedFixturePsql("CREATE DATABASE " + dbName + " TEMPLATE drive_tpl"); err != nil {
+		t.Fatalf("create template clone %s: %v", dbName, err)
+	}
+	// Register DROP DATABASE before d.close so LIFO cleanup closes connections first.
+	t.Cleanup(func() {
+		_, _ = sharedFixturePsql("DROP DATABASE IF EXISTS " + dbName + " WITH (FORCE)")
+	})
+
+	root := t.TempDir()
+	for _, dir := range []string{"state", "bulk"} {
+		if err := copyFixtureTree(filepath.Join(sharedFixtureRoot, "drive_tpl", dir), filepath.Join(root, "postgres", dir)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, k := range []string{"PGSERVICE", "PGHOSTADDR", "PGPASSWORD", "PGOPTIONS"} {
+		t.Setenv(k, "")
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PGUSER", "fixture")
+	t.Setenv("PGPASSFILE", "/dev/null")
+	t.Setenv("DRIVE_PG_SOCKET", sharedFixtureRoot)
+	t.Setenv("DRIVE_PG_PORT", sharedFixturePort)
+	t.Setenv("DRIVE_PG_DATABASE", dbName)
+
+	k, err := os.ReadFile(filepath.Join(root, "postgres", "state", "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := aes.NewCipher(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aead, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.OpenRoot(filepath.Join(root, "postgres", "bulk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevBulk, prevBox, prevOrigin := bulk, box, origin
+	bulk, box, origin = r, aead, "http://127.0.0.1:8080"
+	t.Cleanup(func() {
+		r.Close()
+		bulk, box, origin = prevBulk, prevBox, prevOrigin
+	})
+	d := connect()
+	t.Cleanup(d.close)
+	return root, d
+}

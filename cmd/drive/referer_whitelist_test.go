@@ -11,7 +11,7 @@ import (
 )
 
 func TestPublicLinkRefererWhitelistSingleDirectZipAndAuthIsolation(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieSuper := seedUserSession(d, "ref-super", "superadmin", 64<<20)
 	cookieAdmin := seedUserSession(d, "ref-admin", "admin", 64<<20)
 	cookieOwner := seedUserSession(d, "ref-owner", "user", 64<<20)

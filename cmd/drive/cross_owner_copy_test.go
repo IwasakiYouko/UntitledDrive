@@ -16,7 +16,7 @@ import (
 )
 
 func TestCrossOwnerAsyncCopyQuotaReservationAndLifecycle(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	if d.one("select v from storage_revision where v=24") == nil {
 		t.Fatal("expected storage_revision=24 for copy_001.sql")
 	}
@@ -372,7 +372,7 @@ func TestCrossOwnerAsyncCopyQuotaReservationAndLifecycle(t *testing.T) {
 }
 
 func TestCrossOwnerCopyInFlightCancelNoGlobalLockAndCrashRecovery(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	t.Cleanup(clearObservedDefaultMount)
 
 	savedChunkSize := copyChunkSize
@@ -682,7 +682,7 @@ func TestCrossOwnerCopyInFlightCancelNoGlobalLockAndCrashRecovery(t *testing.T) 
 }
 
 func TestCrossOwnerCopyMultiPoolReadonlyRetireAndBudgetSettlement(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	if d.one("select v from storage_revision where v=25") == nil {
 		t.Fatal("expected storage_revision=25 for copy_002.sql")
 	}

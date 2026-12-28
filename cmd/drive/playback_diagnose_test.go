@@ -41,7 +41,7 @@ func TestHLSPlaybackRenewalAndRevocation(t *testing.T) {
 			t.Skip(bin + " missing")
 		}
 	}
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "hls-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "hls-b", "user", 64<<20)
 
@@ -237,7 +237,7 @@ func TestHLSPlaybackRenewalAndRevocation(t *testing.T) {
 }
 
 func TestProxyDiagnosticsAuthAndProbes(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	prevToken := token
 	token = "setup-diag-fixture-token"
 	t.Cleanup(func() { token = prevToken })
@@ -352,7 +352,7 @@ func TestProxyDiagnosticsAuthAndProbes(t *testing.T) {
 }
 
 func TestFirstInstallSetupFlowAndGuards(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	prevToken := token
 	token = "first-install-setup-token-32bytes"
 	t.Cleanup(func() { token = prevToken })
@@ -822,7 +822,7 @@ func TestFirstInstallSetupFlowAndGuards(t *testing.T) {
 }
 
 func TestHardwareDetectionAndOptionalBenchmark(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	prevToken := token
 	token = "hw-bench-setup-token-32bytes"
 	t.Cleanup(func() { token = prevToken })
@@ -1080,7 +1080,7 @@ func TestHardwareDetectionAndOptionalBenchmark(t *testing.T) {
 }
 
 func TestUserFilesAndShareFlows(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	if d.one("select v from storage_revision where v=6") == nil {
 		t.Fatal("expected storage_revision 6 for links_001.sql")
 	}
@@ -1299,7 +1299,7 @@ func TestUserFilesAndShareFlows(t *testing.T) {
 }
 
 func TestLegacyLinkUpgradeAndLinkBatchManagement(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "lg-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "lg-b", "user", 64<<20)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
@@ -1634,7 +1634,7 @@ func TestLegacyLinkUpgradeAndLinkBatchManagement(t *testing.T) {
 }
 
 func TestLinkRetentionCleanupAndAdminVisits(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieUser := seedUserSession(d, "ret-u", "user", 64<<20)
 	cookieOther := seedUserSession(d, "ret-o", "user", 64<<20)
 	cookieAdmin := seedUserSession(d, "ret-admin", "admin", 64<<20)
@@ -2015,7 +2015,7 @@ func TestLinkRetentionCleanupAndAdminVisits(t *testing.T) {
 }
 
 func TestSitePagesAndIPTruncationBoundary(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieUser := seedUserSession(d, "pg-u", "user", 64<<20)
 	cookieAdmin := seedUserSession(d, "pg-admin", "admin", 64<<20)
 	cookieSuper := seedUserSession(d, "pg-super", "superadmin", 64<<20)
@@ -2247,7 +2247,7 @@ func TestSitePagesAndIPTruncationBoundary(t *testing.T) {
 }
 
 func TestPersonalVerifyNotificationsAndSpaceAnalysis(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieU1 := seedUserSession(d, "pers-u1", "user", 10<<20)
 	cookieU2 := seedUserSession(d, "pers-u2", "user", 10<<20)
 	cookieSuper := seedUserSession(d, "pers-super", "superadmin", 64<<20)
@@ -2454,7 +2454,7 @@ func TestPersonalVerifyNotificationsAndSpaceAnalysis(t *testing.T) {
 }
 
 func TestAdminUsersQuotaFoldersAndMediaCache(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieSuper := seedUserSession(d, "adm2-super", "superadmin", 64<<20)
 	cookieAdmin := seedUserSession(d, "adm2-admin", "admin", 64<<20)
 	cookieU1 := seedUserSession(d, "adm2-u1", "user", 64<<20)
@@ -2775,7 +2775,7 @@ func TestAdminUsersQuotaFoldersAndMediaCache(t *testing.T) {
 }
 
 func TestAuditLogAndSettingsHistoryRestore(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieSuper := seedUserSession(d, "aud-super", "superadmin", 64<<20)
 	cookieAdmin := seedUserSession(d, "aud-admin", "admin", 64<<20)
 	_ = seedUserSession(d, "aud-u1", "user", 64<<20)
@@ -3104,7 +3104,7 @@ func startMockSMTP(t *testing.T, failData bool) (addr string, closeFn func()) {
 }
 
 func TestSitePermsProvidersAndSMTP(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieSuper := seedUserSession(d, "a813-super", "superadmin", 64<<20)
 	cookieAdmin := seedUserSession(d, "a813-admin", "admin", 64<<20)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
@@ -3289,7 +3289,7 @@ func TestSitePermsProvidersAndSMTP(t *testing.T) {
 }
 
 func TestSpaceAnalysisAndFileUndoRestore(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "sp-u1", "user", 64<<20)
 	cookieB := seedUserSession(d, "sp-u2", "user", 64<<20)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
@@ -3473,7 +3473,7 @@ func TestSpaceAnalysisAndFileUndoRestore(t *testing.T) {
 }
 
 func TestU3PreviewCategoriesThumbnailsAndPublicZip(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "u3-user", "user", 64<<20)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
@@ -3845,7 +3845,7 @@ func TestU3PreviewCategoriesThumbnailsAndPublicZip(t *testing.T) {
 }
 
 func TestOfficePreviewRuntimeStatusAndFallback(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieSuper := seedUserSession(d, "off-super", "superadmin", 64<<20)
 	cookieAdmin := seedUserSession(d, "off-admin", "admin", 64<<20)
 	cookieUser := seedUserSession(d, "off-user", "user", 64<<20)
@@ -4123,7 +4123,7 @@ func TestShareQRAndTotpRecoveryManagement(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 	synthPass := "SynthTotpPass#2026!"
 	cookieU := seedUserSession(d, "qr-totp-u", "admin", 64<<20)
@@ -4337,7 +4337,7 @@ func TestTotpRotateAuthenticator(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 	synthPass := "SynthRotatePass#2026!"
 	cookieMain := seedUserSession(d, "rot-u", "user", 64<<20)
@@ -4516,7 +4516,7 @@ func TestLinkRoleExceptionsRemindersLockoutAndA3Stats(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
 	// 1. Verify links_004.sql migration registered at storage_revision=13 and idempotent.
@@ -4807,7 +4807,7 @@ func TestTrustedLocalProxyVisitorIsolationAndStats(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
 	cookieSuper := seedUserSession(d, "px-super", "superadmin", 64<<20)
@@ -4985,7 +4985,7 @@ func TestLegalScheduledPublishHistoryAndTermsConsent(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
 	// 1. Verify pages_002.sql migration registered at storage_revision=14 and idempotent.
@@ -5241,7 +5241,7 @@ func TestRegisterTermsVersionChangeConsistency(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
 	cookieSuper := seedUserSession(d, "tvc-super", "superadmin", 64<<20)
@@ -5433,7 +5433,7 @@ func TestAboutPageAndPerformanceSettingsClosure(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
 	cookieSuper := seedUserSession(d, "cls-super", "superadmin", 64<<20)
@@ -5591,7 +5591,7 @@ func TestNotificationRealtimeStreamAndIsolation(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
 	srv := httptest.NewServer(http.HandlerFunc(serve))
@@ -5766,7 +5766,7 @@ func TestLegalBuiltinUpdateNoticeAndDiff(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
 	// 1. Independent pages_003.sql migration registered at storage_revision=15 and idempotent.
@@ -5954,7 +5954,7 @@ func TestFileTreeRealtimeSyncAndCursorIsolation(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
 	srv := httptest.NewServer(http.HandlerFunc(serve))
@@ -6266,7 +6266,7 @@ func TestFileTreeWritePeakCoalescingAndIsolation(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
 	srv := httptest.NewServer(http.HandlerFunc(serve))
@@ -6628,7 +6628,7 @@ func TestFileTreeWritePeakCoalescingAndIsolation(t *testing.T) {
 }
 
 func TestTranscodeRetryAndVersionConsistency(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieUser := seedUserSession(d, "tx-user", "user", 64<<20)
 	cookieSuper := seedUserSession(d, "tx-super", "superadmin", 64<<20)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
@@ -6811,7 +6811,7 @@ func TestTranscodeRetryAndVersionConsistency(t *testing.T) {
 }
 
 func TestLegacyEmptyTargetTranscodeSlotAccounting(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "leg-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "leg-b", "user", 64<<20)
 	cookieSuper := seedUserSession(d, "leg-super", "superadmin", 64<<20)
@@ -6935,7 +6935,7 @@ func TestLegacyEmptyTargetTranscodeSlotAccounting(t *testing.T) {
 }
 
 func TestNonHLSPlaybackSignedTicketAndHeadErrors(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "pb-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "pb-b", "user", 64<<20)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
@@ -7066,7 +7066,7 @@ func TestNonHLSPlaybackSignedTicketAndHeadErrors(t *testing.T) {
 }
 
 func TestSubtitlesDiscoveryConversionAndScopeIsolation(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "sub-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "sub-b", "user", 64<<20)
 	cookieC := seedUserSession(d, "sub-c", "user", 64<<20)
@@ -7220,7 +7220,7 @@ func TestSubtitlesDiscoveryConversionAndScopeIsolation(t *testing.T) {
 }
 
 func TestOfficialRepoAboutSyncAndVersionNotice(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieSuper := seedUserSession(d, "repo-super", "superadmin", 64<<20)
 	cookieAdmin := seedUserSession(d, "repo-admin", "admin", 64<<20)
 	cookieUser := seedUserSession(d, "repo-user", "user", 64<<20)
@@ -7523,7 +7523,7 @@ func TestOfficialRepoAboutSyncAndVersionNotice(t *testing.T) {
 }
 
 func TestUserLinkExceptionsAndBundleThrottling(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieSuper := seedUserSession(d, "lp-super", "superadmin", 64<<20)
 	cookieAdmin := seedUserSession(d, "lp-admin", "admin", 64<<20)
 	cookieUser := seedUserSession(d, "lp-user", "user", 64<<20)
@@ -8225,7 +8225,7 @@ func TestAdminAuthForceUserTotpPolicy(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 	synthPass := "SynthA4TotpPass#2026!"
 
@@ -8458,7 +8458,7 @@ func TestOAuthFirstLoginAutoRegisterAndWelcome(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 	synthPass := "SynthOAuthRegPass#2026!"
 
@@ -8883,7 +8883,7 @@ func TestA12QuickLoginEnvFilteringAndCatalog(t *testing.T) {
 }
 
 func TestBatchDeleteCrossDevicePreconditions(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 	cookie := seedUserSession(d, "bd-u1", "user", 64<<20)
 
@@ -8984,7 +8984,7 @@ func TestBatchDeleteCrossDevicePreconditions(t *testing.T) {
 }
 
 func TestTrashRestoreAndPurgeStaleConfirm(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 	cookie := seedUserSession(d, "tr-u1", "user", 64<<20)
 
@@ -9159,7 +9159,7 @@ func TestFileTreeSlowDeviceBackpressureAndRecovery(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
 	// 1. Direct verification: writeSSEEvent applies & clears per-write deadline and propagates FlushError (never silently swallows stalled/broken socket errors).
@@ -9375,7 +9375,7 @@ func TestPlaybackTicketVersionIdAndPublicVersionIsolation(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 	cookie := seedUserSession(d, "pbv-a", "user", 64<<20)
 
@@ -9482,7 +9482,7 @@ func TestMediaCacheOverBudgetOversizedAndPostPlaybackReclaim(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cachePrunePending.Store(false)
 	defer cachePrunePending.Store(false)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
@@ -9693,7 +9693,7 @@ func TestMediaCacheCategoryLimitsNinetyPercentAndLegacyCompat(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cachePrunePending.Store(false)
 	defer cachePrunePending.Store(false)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
@@ -9847,7 +9847,7 @@ func TestConversionInFlightTempLimitAbortAndIsolation(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cachePrunePending.Store(false)
 	defer cachePrunePending.Store(false)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
@@ -10104,7 +10104,7 @@ func TestBundleQueueDisconnectHandoffAuthAndPublic(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
 	cookieSuper := seedUserSession(d, "bq-super", "superadmin", 64<<20)
@@ -10529,7 +10529,7 @@ func TestNestedBundleExactBoundaryAndEarlyStopTraversal(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
 	cookieSuper := seedUserSession(d, "nb-super", "superadmin", 64<<20)
@@ -10727,7 +10727,7 @@ func TestBundleQueueConcurrentGrowthAndFinalManifestLimit(t *testing.T) {
 	rateLock.Lock()
 	rates = map[string][]time.Time{}
 	rateLock.Unlock()
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
 	cookieSuper := seedUserSession(d, "bg-super", "superadmin", 64<<20)
@@ -11110,7 +11110,7 @@ func TestBundleQueueConcurrentGrowthAndFinalManifestLimit(t *testing.T) {
 }
 
 func TestAdminShareCreationRestrictionScopeAndPrecedence(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieSuper := seedUserSession(d, "adm03-super", "superadmin", 64<<20)
 	cookieAdmin := seedUserSession(d, "adm03-admin", "admin", 64<<20)
 	cookieU1 := seedUserSession(d, "adm03-u1", "user", 64<<20)
@@ -11300,7 +11300,7 @@ func TestAdminShareCreationRestrictionScopeAndPrecedence(t *testing.T) {
 }
 
 func TestPublicLinkSiteThrottlingAndOwnerMonthlyLimit(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieSuper := seedUserSession(d, "lnk07-super", "superadmin", 64<<20)
 	cookieAdmin := seedUserSession(d, "lnk07-admin", "admin", 64<<20)
 	cookieU1 := seedUserSession(d, "lnk07-u1", "user", 64<<20)
@@ -11444,7 +11444,7 @@ func TestPublicLinkSiteThrottlingAndOwnerMonthlyLimit(t *testing.T) {
 // folder ZIP downloads. Note: loopback HTTP validates in-process pacing and content integrity only;
 // it is not a substitute for real reverse-proxy (Nginx/Apache/Caddy) or live-network testing.
 func TestPublicLinkSiteThrottleOneMBPerSecLoopback(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieSuper := seedUserSession(d, "lnk071-super", "superadmin", 64<<20)
 	cookieU1 := seedUserSession(d, "lnk071-u1", "user", 64<<20)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}

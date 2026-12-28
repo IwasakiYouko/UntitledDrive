@@ -13,7 +13,7 @@ import (
 )
 
 func TestInSiteSharingUserOpsOwnerBadgeSharedViewAndNonEnumeration(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "shr-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "shr-b", "user", 64<<20)
 	_ = seedUserSession(d, "shr-d", "user", 64<<20)
@@ -218,7 +218,7 @@ func TestInSiteSharingUserOpsOwnerBadgeSharedViewAndNonEnumeration(t *testing.T)
 }
 
 func TestTrashSharedFileDeletedByDisplayReTrashAndLegacyNoGuess(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "tr-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "tr-b", "user", 64<<20)
 	cookieC := seedUserSession(d, "tr-c", "user", 64<<20)
@@ -388,7 +388,7 @@ func TestTrashSharedFileDeletedByDisplayReTrashAndLegacyNoGuess(t *testing.T) {
 }
 
 func TestShareeTrashScopedViewAndRestoreAfterUndoBoundary(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "shrt-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "shrt-b", "user", 64<<20)
 	cookieC := seedUserSession(d, "shrt-c", "user", 64<<20)
@@ -587,7 +587,7 @@ func TestShareeTrashScopedViewAndRestoreAfterUndoBoundary(t *testing.T) {
 }
 
 func TestInSiteShareOptionalNoteValidationIsolationAuditAndBackupRestore(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	if d.one("select v from storage_revision where v=23") == nil {
 		t.Fatal("expected storage_revision=23 for shares_001.sql")
 	}
@@ -754,7 +754,7 @@ func TestInSiteShareOptionalNoteValidationIsolationAuditAndBackupRestore(t *test
 }
 
 func TestInSiteShareCreateIdempotencyKeyDedupConflictAndIntentionalUpdate(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "shi-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "shi-b", "user", 64<<20)
 	_ = seedUserSession(d, "shi-d", "user", 64<<20)
@@ -917,7 +917,7 @@ func TestInSiteShareCreateIdempotencyKeyDedupConflictAndIntentionalUpdate(t *tes
 }
 
 func TestReadOnlyShareeShareInfoDetailAndForbiddenManageActions(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "ro-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "ro-b", "user", 64<<20)
 	_ = seedUserSession(d, "ro-d", "user", 64<<20)

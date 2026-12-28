@@ -15,7 +15,7 @@ import (
 )
 
 func TestLocalPoolRetirementAndDeadSpaceReclaim(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "pool-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "pool-u", "user", 64<<20)
 	bulkRoot := filepath.Join(root, "postgres", "bulk")
@@ -239,7 +239,7 @@ func TestLocalPoolRetirementAndDeadSpaceReclaim(t *testing.T) {
 }
 
 func TestNodeRevocationEnforcedInRemoteAccess(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "nd-sup", "superadmin", 64<<20)
 	_ = seedUserSession(d, "nd-u", "user", 64<<20)
 
@@ -338,7 +338,7 @@ func TestNodeRevocationEnforcedInRemoteAccess(t *testing.T) {
 }
 
 func TestCrossPoolGarbageIsolation(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "gc-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "gc-u", "user", 64<<20)
 	bulkRoot := filepath.Join(root, "postgres", "bulk")
@@ -478,7 +478,7 @@ func TestCrossPoolGarbageIsolation(t *testing.T) {
 }
 
 func TestGCStarvationAndRemoteMarkerLockIsolation(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "gc2-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "gc2-u", "user", 64<<20)
 	bulkRoot := filepath.Join(root, "postgres", "bulk")
@@ -606,7 +606,7 @@ func TestGCStarvationAndRemoteMarkerLockIsolation(t *testing.T) {
 }
 
 func TestRemoteDeleteRetryAndLockStateChanges(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "rm-sup", "superadmin", 64<<20)
 
 	prevProfiles := profiles
@@ -985,7 +985,7 @@ func TestRemoteDeleteRetryAndLockStateChanges(t *testing.T) {
 }
 
 func TestPoolMigrateReplicateProgressFailureAndRetireBlockers(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "mig-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "mig-u", "user", 64<<20)
 	bulkRoot := filepath.Join(root, "postgres", "bulk")
@@ -1220,7 +1220,7 @@ func TestPoolMigrateReplicateProgressFailureAndRetireBlockers(t *testing.T) {
 }
 
 func TestRemoteMigrateAttributionAndExpiredSourceProtection(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "ra-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "ra-u", "user", 64<<20)
 	bulkRoot := filepath.Join(root, "postgres", "bulk")
@@ -1409,7 +1409,7 @@ func TestRemoteMigrateAttributionAndExpiredSourceProtection(t *testing.T) {
 }
 
 func TestRepeatedPoolJobsIsolationAndEvidenceDistinction(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "rj-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "rj-u", "user", 64<<20)
 
@@ -1637,7 +1637,7 @@ func TestRepeatedPoolJobsIsolationAndEvidenceDistinction(t *testing.T) {
 }
 
 func TestSamePairLegacyAndTrackedJobsRestartRecovery(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "srj-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "srj-u", "user", 64<<20)
 	stateDir := filepath.Join(root, "postgres", "state")
@@ -1903,7 +1903,7 @@ func TestSamePairLegacyAndTrackedJobsRestartRecovery(t *testing.T) {
 }
 
 func TestLocalCrossPoolMigratePreCommitInterruptAndRetry(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "lmi-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "lmi-u", "user", 64<<20)
 	bulkRoot := filepath.Join(root, "postgres", "bulk")
@@ -2328,7 +2328,7 @@ func TestLocalCrossPoolMigratePreCommitInterruptAndRetry(t *testing.T) {
 }
 
 func TestLocalMigrateBackWithinRetentionProtectsPrimaryAndAccounting(t *testing.T) {
-	root, d := setupDriveFixture(t)
+	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "mbk-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "mbk-u", "user", 64<<20)
 	bulkRoot := filepath.Join(root, "postgres", "bulk")
@@ -2601,7 +2601,7 @@ func TestLocalMigrateBackWithinRetentionProtectsPrimaryAndAccounting(t *testing.
 }
 
 func TestLocalMigrateBackQueueDriftExpiryAndReadonly(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "mbd-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "mbd-u", "user", 64<<20)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}

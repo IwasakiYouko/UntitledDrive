@@ -13,7 +13,7 @@ import (
 )
 
 func TestFileVersionRetentionByDaysAndCountUnion(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieSuper := seedUserSession(d, "ver-super", "superadmin", 64<<20)
 	cookieAdmin := seedUserSession(d, "ver-admin", "admin", 64<<20)
 	cookieUser := seedUserSession(d, "ver-user", "user", 64<<20)
@@ -342,7 +342,7 @@ func TestFileVersionRetentionByDaysAndCountUnion(t *testing.T) {
 }
 
 func TestUserSpaceQuotaHistoricalVersionsSyncAnd507Guidance(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieSuper := seedUserSession(d, "spv-super", "superadmin", 64<<20)
 	cookieA := seedUserSession(d, "spv-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "spv-b", "user", 64<<20)

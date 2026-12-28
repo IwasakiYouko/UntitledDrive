@@ -16,7 +16,7 @@ import (
 )
 
 func TestMediaProbeUploadQueueVersionIsolationAndDetail(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "mp-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "mp-b", "user", 64<<20)
 	cookieC := seedUserSession(d, "mp-c", "user", 64<<20)
@@ -327,7 +327,7 @@ func TestMediaProbeUploadQueueVersionIsolationAndDetail(t *testing.T) {
 }
 
 func TestMediaProbeYieldsToForegroundPlayback(t *testing.T) {
-	_, d := setupDriveFixture(t)
+	_, d := setupSharedDriveFixture(t)
 	cookieA := seedUserSession(d, "mp-fg", "user", 64<<20)
 
 	prevRunner := mediaProbeRunner
