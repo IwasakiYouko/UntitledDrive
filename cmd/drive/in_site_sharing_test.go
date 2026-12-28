@@ -4,9 +4,11 @@ package main
 import (
 	"crypto/sha256"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -747,5 +749,168 @@ func TestInSiteShareOptionalNoteValidationIsolationAuditAndBackupRestore(t *test
 	d.rows("COMMIT")
 	if got := d.one("select note from shares where id=$1", shB.s("id")).s("note"); got != secretNote {
 		t.Fatalf("restored v23 snapshot lost share note: got %q want %q", got, secretNote)
+	}
+}
+
+func TestInSiteShareCreateIdempotencyKeyDedupConflictAndIntentionalUpdate(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieA := seedUserSession(d, "shi-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "shi-b", "user", 64<<20)
+	_ = seedUserSession(d, "shi-d", "user", 64<<20)
+	d.rows("update users set display_name='所有者甲',email='shi-a@example.test',verified=true where id='shi-a'")
+	d.rows("update users set display_name='成员乙',email='shi-b@example.test',verified=true where id='shi-b'")
+	d.rows("update users set display_name='成员丁',email='shi-d@example.test',verified=true where id='shi-d'")
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	withKey := func(k string) map[string]string {
+		return map[string]string{"Content-Type": "application/json", "Idempotency-Key": k}
+	}
+	mkdir := func(cookie, name string) string {
+		t.Helper()
+		rec := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":"","name":%q}`, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("mkdir %s failed: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	folder1 := mkdir(cookieA, "IdempFolder1")
+	folder2 := mkdir(cookieA, "IdempFolder2")
+	folderB := mkdir(cookieB, "IdempFolderB")
+
+	// 1. Malformed Idempotency-Key rejected; existing permission checks preserved.
+	if r := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"shi-b@example.test","permission":"read"}`, folder1)), withKey("not-a-uuid")); r.Code != 400 {
+		t.Fatalf("malformed Idempotency-Key expected 400, got %d %s", r.Code, r.Body.String())
+	}
+	kPerm := "00000000-0000-4000-8000-000000000001"
+	if r := callDrive("POST", "/api/v1/shares", cookieB, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"shi-d@example.test","permission":"read"}`, folder1)), withKey(kPerm)); r.Code != 404 {
+		t.Fatalf("non-owner POST /shares with Idempotency-Key expected 404, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 2. Failed request (404 share_target_unavailable) rolls back and does NOT poison the key.
+	kFail := "00000000-0000-4000-8000-000000000002"
+	if r := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"nobody@example.test","permission":"read"}`, folder1)), withKey(kFail)); r.Code != 404 || decodeJSON(t, r).s("code") != "share_target_unavailable" {
+		t.Fatalf("missing target expected 404 share_target_unavailable, got %d %s", r.Code, r.Body.String())
+	}
+	rAfterFail := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"shi-b@example.test","permission":"read","note":"初次共享密文检验"}`, folder1)), withKey(kFail))
+	if rAfterFail.Code != 200 {
+		t.Fatalf("reusing key after rolled-back 404 failed: %d %s", rAfterFail.Code, rAfterFail.Body.String())
+	}
+	storedRow := d.one("select payload from challenges where digest=$1 and purpose=$2", shareCreateIdempotencyDigest("shi-a", kFail), shareCreateIdempotencyPurpose)
+	if storedRow == nil || strings.Contains(storedRow.s("payload"), "初次共享密文检验") {
+		t.Fatalf("expected sealed idempotency challenge without plaintext note, got %v", storedRow)
+	}
+
+	// 3. Concurrent double-submit & lost-response retry with same key + same body execute strictly once.
+	k1 := "11111111-1111-4111-8111-111111111111"
+	body1 := fmt.Sprintf(`{"fileId":%q,"email":"shi-b@example.test","permission":"read","note":"请查收项目资料"}`, folder2)
+	recs := make([]*httptest.ResponseRecorder, 2)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			recs[idx] = callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(body1), withKey(k1))
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if recs[0].Code != 200 || recs[1].Code != 200 {
+		t.Fatalf("concurrent duplicate POST /shares expected 200/200, got %d/%d", recs[0].Code, recs[1].Code)
+	}
+	firstResp := decodeJSON(t, recs[0])
+	secondResp := decodeJSON(t, recs[1])
+	for _, field := range []string{"id", "fileId", "userId", "permission", "note", "createdAt"} {
+		if firstResp.s(field) != secondResp.s(field) {
+			t.Fatalf("concurrent retry field %s mismatch: %q vs %q", field, firstResp.s(field), secondResp.s(field))
+		}
+	}
+	// Sequential retry with uppercase UUID hex also replays exact first result without duplicating side effects.
+	thirdRec := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(body1), withKey(strings.ToUpper(k1)))
+	if thirdRec.Code != 200 || decodeJSON(t, thirdRec).s("id") != firstResp.s("id") {
+		t.Fatalf("uppercase UUID retry expected 200 same share id, got %d %s", thirdRec.Code, thirdRec.Body.String())
+	}
+	countSideEffects := func() (int64, int64, int64, int64) {
+		sharesN := d.one("select count(*) n from shares where file=$1 and uid='shi-b'", folder2).n("n")
+		notifN := d.one("select count(*) n from notifications where uid='shi-b' and message like '%IdempFolder2%'").n("n")
+		auditN := d.one("select count(*) n from audit where actor='shi-a' and action='share-create' and summary->>'fileId'=$1", folder2).n("n")
+		chgN := d.one("select count(*) n from changes where owner='shi-a' and file=$1 and action='share'", folder2).n("n")
+		return sharesN, notifN, auditN, chgN
+	}
+	if sN, nN, aN, cN := countSideEffects(); sN != 1 || nN != 1 || aN != 1 || cN != 1 {
+		t.Fatalf("expected exactly 1 share/notif/audit/change after concurrent + sequential retries, got shares=%d notif=%d audit=%d changes=%d", sN, nN, aN, cN)
+	}
+
+	// 4. Same user + same key + DIFFERENT request body -> 409 idempotency_conflict, zero side effects.
+	conflicts := []string{
+		fmt.Sprintf(`{"fileId":%q,"email":"shi-b@example.test","permission":"write","note":"请查收项目资料"}`, folder2),
+		fmt.Sprintf(`{"fileId":%q,"email":"shi-b@example.test","permission":"read","note":"修改后的附言"}`, folder2),
+		fmt.Sprintf(`{"fileId":%q,"email":"shi-b@example.test","permission":"read"}`, folder2),
+		fmt.Sprintf(`{"fileId":%q,"email":"shi-d@example.test","permission":"read","note":"请查收项目资料"}`, folder2),
+		fmt.Sprintf(`{"fileId":%q,"email":"shi-b@example.test","permission":"read","note":"请查收项目资料"}`, folder1),
+	}
+	for i, cb := range conflicts {
+		rec := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(cb), withKey(k1))
+		if rec.Code != 409 || decodeJSON(t, rec).s("code") != "idempotency_conflict" {
+			t.Fatalf("conflict case %d expected 409 idempotency_conflict, got %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if d.one("select count(*) n from shares where file=$1 and uid='shi-d'", folder2).n("n") != 0 {
+		t.Fatal("conflict request must not grant access to shi-d")
+	}
+	if sN, nN, aN, cN := countSideEffects(); sN != 1 || nN != 1 || aN != 1 || cN != 1 {
+		t.Fatalf("conflict requests must not add side effects, got shares=%d notif=%d audit=%d changes=%d", sN, nN, aN, cN)
+	}
+
+	// 5. Cross-user isolation: another user reusing the exact same UUID succeeds independently.
+	rOtherUser := callDrive("POST", "/api/v1/shares", cookieB, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"shi-d@example.test","permission":"read"}`, folderB)), withKey(k1))
+	if rOtherUser.Code != 200 {
+		t.Fatalf("different user with same UUID expected 200, got %d %s", rOtherUser.Code, rOtherUser.Body.String())
+	}
+
+	// 6. Delayed stale retry does NOT overwrite newer PATCH or resurrect a revoked share;
+	// intentional re-share with a NEW Idempotency-Key executes normally.
+	if r := callDrive("PATCH", "/api/v1/shares/"+firstResp.s("id"), cookieA, strings.NewReader(`{"permission":"write"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("PATCH share failed: %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(body1), withKey(k1)); r.Code != 200 || decodeJSON(t, r).s("permission") != "read" {
+		t.Fatalf("replaying k1 should return first response, got %d %s", r.Code, r.Body.String())
+	}
+	if permNow := d.one("select permission from shares where id=$1", firstResp.s("id")).s("permission"); permNow != "write" {
+		t.Fatalf("replaying stale k1 must not downgrade current permission, got %q", permNow)
+	}
+	if r := callDrive("DELETE", "/api/v1/shares/"+firstResp.s("id"), cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("DELETE share failed: %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(body1), withKey(k1)); r.Code != 200 {
+		t.Fatalf("delayed retry after revoke expected cached 200, got %d %s", r.Code, r.Body.String())
+	}
+	if d.one("select count(*) n from shares where file=$1 and uid='shi-b'", folder2).n("n") != 0 {
+		t.Fatal("delayed stale retry must NOT resurrect revoked share")
+	}
+	k2 := "22222222-2222-4222-8222-222222222222"
+	rReshare := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"shi-b@example.test","permission":"write","note":"重新开启协作"}`, folder2)), withKey(k2))
+	if rReshare.Code != 200 {
+		t.Fatalf("intentional re-share with new Idempotency-Key failed: %d %s", rReshare.Code, rReshare.Body.String())
+	}
+	if got := d.one("select permission,note from shares where file=$1 and uid='shi-b'", folder2); got == nil || got.s("permission") != "write" || got.s("note") != "重新开启协作" {
+		t.Fatalf("intentional re-share DB state mismatch: %v", got)
+	}
+	if sN, nN, aN, cN := countSideEffects(); sN != 1 || nN != 2 || aN != 2 || cN != 2 {
+		t.Fatalf("intentional re-share should increment notif/audit/changes to 2, got shares=%d notif=%d audit=%d changes=%d", sN, nN, aN, cN)
+	}
+
+	// 7. Expired (>24h) key allows fresh execution; legacy client without Idempotency-Key remains compatible.
+	d.rows("update challenges set expires=now()-interval '1 second' where digest=$1 and purpose=$2", shareCreateIdempotencyDigest("shi-a", k2), shareCreateIdempotencyPurpose)
+	rExpiredReuse := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"shi-b@example.test","permission":"read","note":"过期后新提交"}`, folder2)), withKey(k2))
+	if rExpiredReuse.Code != 200 || decodeJSON(t, rExpiredReuse).s("permission") != "read" {
+		t.Fatalf("expired Idempotency-Key should execute freshly, got %d %s", rExpiredReuse.Code, rExpiredReuse.Body.String())
+	}
+	if sN, nN, aN, cN := countSideEffects(); sN != 1 || nN != 3 || aN != 3 || cN != 3 {
+		t.Fatalf("expired key fresh execution should increment side effects to 3, got shares=%d notif=%d audit=%d changes=%d", sN, nN, aN, cN)
+	}
+	rLegacy := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"shi-b@example.test","permission":"write"}`, folder2)), jsonHdr)
+	if rLegacy.Code != 200 || decodeJSON(t, rLegacy).s("permission") != "write" {
+		t.Fatalf("legacy client without Idempotency-Key expected 200, got %d %s", rLegacy.Code, rLegacy.Body.String())
 	}
 }

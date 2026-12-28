@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {
-  localURL, api, post, patch, del, list, query, response,
+  localURL, api, post, patch, del, list, query, response, idempotencyKey,
   id, base, content, download, ApiError, type Entry, type Data, type LinkPolicy
 } from './api'
 import {
@@ -950,7 +950,14 @@ export function share(x:Entry,onChanged?:()=>void){
     ?(lang()==='en'?`${n} / ${MAX_SHARE_NOTE_CHARS} characters (exceeds limit)`:lang()==='ja'?`${n} / ${MAX_SHARE_NOTE_CHARS} 文字（上限超過）`:`${n} / ${MAX_SHARE_NOTE_CHARS} 字（超出上限）`)
     :`${n} / ${MAX_SHARE_NOTE_CHARS}`
   }
-  noteInput.addEventListener('input',updateNoteCount)
+  const targetInput=input('username')
+  const permInput=select('permission',permission)
+  let pendingKey=''
+  let pendingSig=''
+  const resetPendingKey=()=>{pendingKey='';pendingSig=''}
+  targetInput.addEventListener('input',resetPendingKey)
+  permInput.addEventListener('change',resetPendingKey)
+  noteInput.addEventListener('input',()=>{updateNoteCount();resetPendingKey()})
   updateNoteCount()
   const addForm=form('添加成员|Add member|メンバーを追加',async v=>{
    const payload:Data={fileId:x.id,permission:v.permission}
@@ -961,11 +968,30 @@ export function share(x:Entry,onChanged?:()=>void){
     throw Error(t('共享附言不能超过 200 个字符|Share note cannot exceed 200 characters|共有メモは 200 文字以内で入力してください'))
    }
    if(noteVal)payload.note=noteVal
-   await post('/shares',payload)
+   const sig=JSON.stringify([
+    x.id,
+    String(payload.email||'').toLowerCase(),
+    String(payload.username||'').toLowerCase(),
+    String(payload.permission||''),
+    payload.note!==undefined,
+    String(payload.note||'')
+   ])
+   if(!pendingKey||pendingSig!==sig){
+    pendingKey=idempotencyKey()
+    pendingSig=sig
+   }
+   const reqKey=pendingKey
+   try{
+    await post('/shares',payload,{'Idempotency-Key':reqKey})
+    if(pendingKey===reqKey)resetPendingKey()
+   }catch(e){
+    if(e instanceof ApiError&&e.status>=400&&e.status<500&&pendingKey===reqKey)resetPendingKey()
+    throw e
+   }
    toast(t(done))
    emitShareChange()
    showMembers()
-  },field('完整邮箱（或站点允许的用户名）|Full email (or allowed username)|メールアドレス（または許可されたユーザー名）',input('username'),true),field(labels.permission,select('permission',permission)),field('附言（可选，最多 200 字，纯文本）|Note (optional, max 200 chars, plain text)|メモ（任意・200文字以内・プレーンテキスト）',noteInput),noteCount)
+  },field('完整邮箱（或站点允许的用户名）|Full email (or allowed username)|メールアドレス（または許可されたユーザー名）',targetInput,true),field(labels.permission,permInput),field('附言（可选，最多 200 字，纯文本）|Note (optional, max 200 chars, plain text)|メモ（任意・200文字以内・プレーンテキスト）',noteInput),noteCount)
   const revokeNotice=hint('修改权限或撤销共享后将立即生效；对方已下载到本地设备的内容无法收回。|Permission changes and revocations take effect promptly; content already downloaded to the recipient’s device cannot be recalled.|権限変更や共有の取り消しは速やかに反映されますが、相手が端末へダウンロード済みの内容は回収できません。')
   const listSection=h('section','stack shareSection',h('h3','',t('已共享成员|Shared members|共有メンバー')),revokeNotice)
   if(!members.length){

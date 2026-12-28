@@ -121,6 +121,7 @@ const errors:Data={
  link_create_disabled:'当前无法新建公开分享链接，已有链接与站内共享不受影响|Creating new public share links is currently disabled; existing links and in-site sharing are unaffected|公開共有リンクの新規作成は現在制限されています（既存リンクやユーザーとの共有には影響しません）',
  share_target_unavailable:'无法共享给该用户|Cannot share with this user|このユーザーには共有できません',
  share_note_too_long:'共享附言不能超过 200 个字符|Share note cannot exceed 200 characters|共有メモは 200 文字以内で入力してください',
+ idempotency_conflict:'重复提交标识与先前的共享请求不一致，请核对后重新提交|This submission key conflicts with an earlier share request; review the details and submit again|この送信キーは先の共有リクエストと内容が一致しません。内容を確認して再送信してください',
  password_required:'需要输入或重新验证分享密码|Share password verification required|共有パスワードの認証が必要です',
  share_locked:'分享密码连续输入错误过多，当前来源已暂时锁定（最长 15 分钟），请稍后再试（已验证访客及其他来源不受影响）|Too many incorrect share password attempts; this source is temporarily locked (up to 15 minutes; already-verified visitors and other sources are unaffected)|共有パスワードの誤入力が多すぎるため、この接続元は一時ロックされています（最大15分・認証済みの訪問者や他の接続元には影響しません）',
  ticket_expired:'播放凭证已失效，正在重新获取|Playback ticket expired|再生チケットの有効期限が切れました',

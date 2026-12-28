@@ -3,7 +3,9 @@ package main
 
 import (
 	_ "embed"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"sort"
@@ -554,7 +556,65 @@ func recordAudit(actor, action, target string) {
 	d.rows("COMMIT")
 }
 
-const maxShareNoteRunes = 200
+const (
+	maxShareNoteRunes             = 200
+	shareCreateIdempotencyPurpose = "idemp-share-create"
+)
+
+func isValidUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		ch := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if ch != '-' {
+				return false
+			}
+			continue
+		}
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseOptionalIdempotencyKey(h http.Header) string {
+	vals := h.Values("Idempotency-Key")
+	if len(vals) == 0 {
+		return ""
+	}
+	if len(vals) > 1 {
+		bad()
+	}
+	raw := strings.TrimSpace(vals[0])
+	if raw == "" {
+		if vals[0] != "" {
+			bad()
+		}
+		return ""
+	}
+	if !isValidUUID(raw) {
+		fail(400, "invalid", "幂等键格式不正确，须为 UUID")
+	}
+	return strings.ToLower(raw)
+}
+
+func shareCreateIdempotencyDigest(uid, idemKey string) string {
+	return digest("idemp:share-create:" + uid + ":" + idemKey)
+}
+
+func shareCreateRequestHash(fileID, rawEmail, rawUsername, perm string, hasNote bool, note string) string {
+	return digest(jsonStr(M{
+		"fileId":     fileID,
+		"email":      strings.ToLower(strings.TrimSpace(rawEmail)),
+		"username":   strings.ToLower(strings.TrimSpace(rawUsername)),
+		"permission": perm,
+		"hasNote":    hasNote,
+		"note":       note,
+	}))
+}
 
 func parseShareNote(m M) (string, bool) {
 	if !m.has("note") || m["note"] == nil {
@@ -600,6 +660,10 @@ func (c *request) shares(p []string) any {
 		case "GET":
 			return list(c.rows(`select s.id,s.uid "userId",u.username,u.display_name "userDisplayName",case when u.avatar_id<>'' then '/api/v1/users/'||u.id||'/avatar?v='||u.avatar_id else '' end "userAvatarUrl",s.file "fileId",f.name,f.owner "ownerId",o.username "ownerUsername",o.display_name "ownerDisplayName",case when o.avatar_id<>'' then '/api/v1/users/'||o.id||'/avatar?v='||o.avatar_id else '' end "ownerAvatarUrl",s.permission,s.note,s.created "createdAt" from shares s join tree f on f.id=s.file join users u on u.id=s.uid join users o on o.id=f.owner where ((s.uid=$1 and o.status='active') or f.owner=$1) and not f.trashed order by s.created desc,s.id asc`, c.uid))
 		case "POST":
+			if key != "" {
+				bad()
+			}
+			idemKey := parseOptionalIdempotencyKey(c.r.Header)
 			folderNode := c.node(file, false)
 			if folderNode.s("kind") != "folder" {
 				bad()
@@ -613,6 +677,30 @@ func (c *request) shares(p []string) any {
 				bad()
 			}
 			note, hasNote := parseShareNote(m)
+			var idemDigest, idemSubject, reqHash string
+			if idemKey != "" {
+				idemDigest = shareCreateIdempotencyDigest(c.uid, idemKey)
+				idemSubject = "share-create:" + c.uid
+				reqHash = shareCreateRequestHash(file, m.s("email"), m.s("username"), perm, hasNote, note)
+				if prev := c.one("select payload from challenges where digest=$1 and purpose=$2 and subject=$3 and expires>now()", idemDigest, shareCreateIdempotencyPurpose, idemSubject); prev != nil {
+					plain := unseal(prev.s("payload"))
+					if plain == "" {
+						fail(500, "server", "服务器错误")
+					}
+					var stored M
+					if err := json.Unmarshal([]byte(plain), &stored); err != nil || stored == nil {
+						fail(500, "server", "服务器错误")
+					}
+					if stored.s("reqHash") != reqHash {
+						fail(409, "idempotency_conflict", "重复提交标识与先前的共享请求不一致，请核对后重新提交")
+					}
+					resp, ok := asSettingMap(stored["response"])
+					if !ok {
+						fail(500, "server", "服务器错误")
+					}
+					return resp
+				}
+			}
 			u := c.one("select id from users where ((lower(email)=lower($1) and verified) or (lower(username)=lower($1) and $3)) and id<>$2 and status='active'", target, c.uid, c.settings("auth").b("shareByName"))
 			if u == nil {
 				fail(404, "share_target_unavailable", "无法共享给该用户")
@@ -629,6 +717,12 @@ func (c *request) shares(p []string) any {
 			c.notify(u.s("id"), notifMsg)
 			c.auditWith("share-create", x.s("id"), "success", M{"fileId": file, "targetUid": u.s("id"), "permission": perm})
 			c.change(c.uid, file, "share", u.s("id"))
+			if idemKey != "" {
+				c.rows(
+					"insert into challenges(digest,purpose,subject,payload,expires) values($1,$2,$3,$4,now()+interval '24 hours') on conflict(digest) do update set purpose=excluded.purpose,subject=excluded.subject,payload=excluded.payload,expires=excluded.expires",
+					idemDigest, shareCreateIdempotencyPurpose, idemSubject, seal(jsonStr(M{"reqHash": reqHash, "response": x})),
+				)
+			}
 			return x
 		case "DELETE":
 			gone := require(c.one("delete from shares s using files f where s.file=f.id and s.id=$1 and (f.owner=$2 or s.uid=$2) returning s.id,s.uid,s.file,f.owner,f.name", key, c.uid))
