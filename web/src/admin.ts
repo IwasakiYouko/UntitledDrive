@@ -805,30 +805,30 @@ function officeStatusCard(st:Data){
 
  let reasonText=''
  if(reason==='missing_tools'){
-  reasonText=t('缺少必需组件：|Missing required tools: |必須コンポーネント不足：')+(missing.length?missing.join(', '):'/usr/bin/soffice, bwrap, prlimit')+'。'+t('首版最小运行镜像默认不内置 LibreOffice 与 bwrap（整包 SEC-10 许可核查与 ADR 0006 独立转换容器尚未签批），因此即使管理员开关开启，当前实例也无法在线转换 Office 文档。|The minimal runtime image omits LibreOffice and bwrap by default (full-package SEC-10 license review and ADR 0006 isolated converter container remain unsigned), so Office conversion is unavailable even when the toggle is enabled.|最小実行イメージは既定で LibreOffice と bwrap を含まないため（SEC-10 ライセンス確認および ADR 0006 未承認）、設定が有効でもこのインスタンスでは変換できません。')
+  reasonText=t('当前运行环境缺少必需的隔离转换组件：|Required isolated conversion components are missing on this instance: |この実行環境には必要な隔離変換コンポーネントが不足しています：')+(missing.length?missing.join(', '):'/usr/bin/soffice, bwrap, prlimit')+'。'+t('当前最小运行镜像默认不含文档转换组件，因此即使管理员开关保持开启，此实例也无法在线转换 Office 文档。|The default minimal runtime image does not include document conversion tools, so this instance cannot convert Office files online even while the setting is enabled.|既定の最小実行イメージには文書変換ツールが含まれないため、設定が有効でもこのインスタンスでは Office 文書をオンライン変換できません。')
  }else if(reason==='running_as_root'){
-  reasonText=t('服务端当前以 root 身份运行，已按隔离策略拒绝执行 Office 转换（绝不回退非隔离裸转换）。|The server is running as root; Office conversion is refused to preserve process isolation (unsandboxed fallback is never used).|サーバーが root で動作しているため Office 変換を拒否しています（非隔離フォールバックは行いません）。')
+  reasonText=t('服务端当前以 root 身份运行，已按隔离策略拒绝执行 Office 转换（不会回退到非隔离执行）。|The server is running as root; Office conversion is refused to preserve process isolation (unsandboxed execution is never used).|サーバーが root で動作しているため Office 変換を拒否しています（非隔離実行は行いません）。')
  }else if(reason==='isolation_unavailable'){
-  reasonText=t('内核已禁用非特权用户命名空间，bwrap 沙箱无法启动；请勿为转换放宽容器权限或关闭沙箱。|Unprivileged user namespaces are disabled in the kernel so bwrap cannot run; do not weaken container security or disable sandboxing.|カーネルで非特権ユーザー名前空間が無効のため bwrap を起動できません。権限緩和やサンドボックス無効化は行わないでください。')
+  reasonText=t('当前系统已禁用非特权用户命名空间，隔离沙箱无法启动；请勿为转换放宽容器权限或关闭沙箱。|Unprivileged user namespaces are disabled on this host so the sandbox cannot start; do not weaken container security or disable isolation.|ホストで非特権ユーザー名前空間が無効のため隔離環境を起動できません。権限緩和や隔離無効化は行わないでください。')
  }else if(reason==='unsupported_os'){
-  reasonText=t('当前操作系统不支持 Linux 命名空间隔离转换。|Linux namespace-isolated Office conversion is not supported on this OS.|この OS では Linux 名前空間隔離変換はサポートされていません。')
+  reasonText=t('当前操作系统不支持 Linux 隔离转换。|Linux isolated conversion is not supported on this OS.|この OS では Linux 隔離変換はサポートされていません。')
  }else{
-  reasonText=t('已检测到 /usr/bin/soffice、bwrap 与 prlimit 可执行文件存在，但仅凭文件存在不能证明容器 seccomp / AppArmor / 字体与实际转换可用（尚未执行真实转换验证）。|Executables (/usr/bin/soffice, bwrap, prlimit) were detected, but binary presence alone does not prove container seccomp, AppArmor, fonts, or real conversion work (not runtime-verified).|/usr/bin/soffice・bwrap・prlimit の存在は検出されましたが、ファイルの存在だけではコンテナの seccomp・AppArmor・フォントや実変換の成功は証明されません（未検証）。')
+  reasonText=t('已检测到本地转换组件，但仅凭文件存在不能证明容器隔离条件、字体与实际转换可用（尚未执行真实转换验证）。|Conversion executables were detected, but binary presence alone does not prove container isolation, fonts, or real conversion succeed (not runtime-verified).|変換コンポーネントの存在は検出されましたが、ファイルの存在だけでは隔離条件・フォント・実変換の成功は証明されません（未検証）。')
  }
  const usernsNote=userns==='restricted_by_apparmor'
-  ?h('p','envNotice wrap',t('! 内核启用了 AppArmor 非特权用户命名空间限制（apparmor_restrict_unprivileged_userns=1），常规加固容器内 bwrap 仍可能被拦截，绝不建议通过放宽权限或关闭沙箱绕过。|! AppArmor restricts unprivileged user namespaces on this host (apparmor_restrict_unprivileged_userns=1); bwrap may still be blocked inside hardened containers. Never weaken privileges or disable sandboxing.|! ホストで AppArmor 非特権ユーザー名前空間制限が有効のため、強化コンテナ内で bwrap が遮断される場合があります。権限緩和は行わないでください。'))
+  ?h('p','envNotice wrap',t('! 主机启用了 AppArmor 非特权用户命名空间限制，加固容器内隔离转换仍可能被拦截，请勿通过放宽容器权限绕过。|! AppArmor restricts unprivileged user namespaces on this host; sandboxed conversion may still be blocked inside hardened containers. Never weaken container privileges to bypass this.|! ホストで AppArmor 非特権ユーザー名前空間制限が有効のため、強化コンテナ内で隔離変換が遮断される場合があります。権限緩和で回避しないでください。'))
   :null
  const mismatchAlert=settingOn&&rt==='unavailable'
-  ?h('p','error snapAlert wrap',t('! 状态差异提醒：数据库默认或管理员已开启「Office 在线预览」，但当前运行实例缺少隔离转换条件，用户打开 Office 文档将收到明确不可用提示并按权限引导下载查看（仅预览分享仍禁止下载）。如需与当前部署能力保持一致，超级管理员可在下方关闭该开关。|! Discrepancy notice: Office preview is enabled in settings, but this instance cannot run isolated conversion. Users opening Office files will see a clear unavailable notice and Download option when permitted (preview-only shares still block downloads). Super admins can turn the toggle off below to match this deployment.|! 状態の差異：設定では Office プレビューが有効ですが、現在のインスタンスでは隔離変換を実行できません。ユーザーには利用不可と案内（権限がある場合のみダウンロード）が表示されます。必要に応じて下で無効化できます。'))
+  ?h('p','error snapAlert wrap',t('! 状态提示：当前已开启「将办公文档隔离转换为 PDF」，但此运行实例缺少转换条件。访客与用户打开 Office 文档将收到暂不支持在线预览的提示并按权限引导下载（仅预览分享仍禁止下载）。如需与当前部署保持一致，超级管理员可在下方关闭此开关。|! Status notice: Office online preview is enabled in settings, but this instance cannot perform isolated conversion. Users opening Office files will see an unavailable notice and a Download option when permitted (preview-only shares still block downloads). Super administrators can turn the switch off below to match this deployment.|! 状態のお知らせ：設定では Office プレビューが有効ですが、このインスタンスでは変換を実行できません。ユーザーには利用不可の案内と、権限がある場合のみダウンロードボタンが表示されます。必要に応じて下で無効化できます。'))
   :null
  if(mismatchAlert)mismatchAlert.role='alert'
 
  return card(
-  row(h('strong','wrap',t('Office 文档隔离预览运行状态|Isolated Office preview runtime status|Office 文書隔離プレビュー稼働状態')),settingTag,rtTag,verifiedTag),
+  row(h('strong','wrap',t('Office 文档预览运行状态|Office document preview status|Office 文書プレビュー稼働状態')),settingTag,rtTag,verifiedTag),
   mismatchAlert,
   h('p','wrap',reasonText),
   usernsNote,
-  hint(`${t('隔离硬约束|Isolation limits|隔離制約')}：bwrap + prlimit（${t('无网络、只读根、非 root、1 GiB 内存、60 秒超时、并发 1、禁止非隔离回退、不外送文件、不自动安装软件|no network, read-only root, non-root, 1 GiB RAM, 60s timeout, concurrency 1, no unsandboxed fallback, no external upload, no auto-install|ネットワーク遮断・読み取り専用ルート・非root・メモリ1 GiB・60秒制限・同時1件・非隔離フォールバック禁止・外部送信禁止')}） · ${t('当前大小上限|Current size limit|現在の上限')}：${size(maxB)}`)
+  hint(`${t('隔离与资源限制|Isolation & resource limits|隔離・リソース制限')}：${t('无网络、只读根、非 root、1 GiB 内存、60 秒超时、同时 1 项、禁止非隔离执行、不外送文件、不自动安装组件|no network, read-only root, non-root, 1 GiB RAM, 60s timeout, 1 task at a time, no unsandboxed fallback, no external upload, no auto-install|ネットワーク遮断・読み取り専用ルート・非root・メモリ1 GiB・60秒制限・同時1件・非隔離実行禁止・外部送信禁止')} · ${t('当前大小上限|Current size limit|現在の上限')}：${size(maxB)}`)
  )
 }
 
@@ -926,7 +926,7 @@ function settings(key:string){
    label:policies.officeMaxBytes,
    initialBytes:typeof data.officeMaxBytes==='number'?data.officeMaxBytes:104857600,
    defaultUnit:'MiB',
-   zeroHint:'允许范围 1 MiB 至 256 MiB（基线默认 100 MiB）|Allowed range: 1 MiB to 256 MiB (baseline default 100 MiB)|許容範囲：1 MiB ～ 256 MiB（既定 100 MiB）'
+   zeroHint:'允许范围 1 MiB 至 256 MiB（默认 100 MiB）|Allowed range: 1 MiB to 256 MiB (default 100 MiB)|許容範囲：1 MiB ～ 256 MiB（既定 100 MiB）'
   })
   controls.push(byteFields.officeMaxBytes.el)
   byteFields.cacheBytes=createByteControl({

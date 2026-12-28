@@ -360,7 +360,7 @@ function envCheckCopy(item:EnvCheck):{label:string; factsText:string; detail:str
     detail:item.code==='all_present'
      ?t('已检测到各辅助工具的可执行文件；注意仅凭文件存在不能证明容器命名空间或 Office 隔离转换已实测通过。|Helper executables were found on disk; binary presence alone does not prove container user namespaces or isolated Office conversion are verified.|補助ツールの実行ファイルを検出しました。存在確認のみであり、コンテナ名前空間や Office 隔離変換の動作検証完了を意味しません。')
      :item.code==='optional_missing'
-      ?t('未安装的工具不影响基础网盘上传与下载，但会影响对应视频/文档预览、转码或物理备份命令；首版最小运行镜像默认不含 LibreOffice 与 bwrap，Office 在线预览当前不可用（用户将按权限引导下载查看，安装后可在后台「媒体与预览」核查或关闭开关）。|Missing tools do not block basic drive storage, but affect media/Office preview or physical backup commands. The minimal image omits LibreOffice and bwrap by default so Office online preview is unavailable (users are guided to download when permitted; review or toggle in Media & preview after setup).|未導入ツールがあっても基本保存は可能ですが、対応する変換・Office プレビューに影響します。最小イメージは既定で LibreOffice・bwrap を含まないため Office プレビューは利用不可です（設定完了後に「メディア」で確認・切替可能）。')
+      ?t('未安装的工具不影响基础网盘上传与下载，但会影响对应视频/文档预览、转码或物理备份命令；当前默认最小运行镜像不含文档转换组件，Office 在线预览暂不可用（用户将按权限引导下载查看，安装后可在后台「媒体与预览」核查或关闭开关）。|Missing tools do not block basic drive storage, but affect media/Office preview or physical backup commands. The default minimal image omits document conversion tools so Office online preview is currently unavailable (users are guided to download when permitted; review or toggle in Media and preview after setup).|未導入ツールがあっても基本保存は可能ですが、対応する変換・Office プレビューに影響します。既定の最小イメージには文書変換ツールが含まれないため Office プレビューは利用不可です（設定完了後に「メディア」で確認・切替可能）。')
       :t('当前未能检测辅助工具列表（已标记为未知）。|Helper tools could not be inspected (marked unknown).|補助ツールを確認できませんでした（不明）。')
    }
   }

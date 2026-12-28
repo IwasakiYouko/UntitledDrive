@@ -145,19 +145,32 @@ func officeRuntimeStatus(enabled bool, maxBytes int64) M {
 	}
 }
 
+func officePublicAvailability(cfg M) M {
+	maxB := officeMaxBytes(cfg)
+	if cfg == nil || !cfg.b("office") {
+		return M{"enabled": false, "state": "disabled", "maxBytes": maxB}
+	}
+	st := officeRuntimeStatus(true, maxB)
+	state := "unverified"
+	if st.s("runtimeStatus") == "unavailable" {
+		state = "unavailable"
+	}
+	return M{"enabled": true, "state": state, "maxBytes": maxB}
+}
+
 func checkOfficeIsolationReady() {
 	p := probeOfficeEnv()
 	if p.goos != "linux" {
-		fail(503, "office_isolation", "当前运行系统不支持 Linux 隔离进程转换，未启用非隔离回退")
+		fail(503, "office_isolation", "当前站点暂不支持 Office 文档在线预览")
 	}
 	if p.euid == 0 {
-		fail(503, "office_isolation", "服务端以 root 运行时禁止执行 Office 转换，未启用非隔离回退")
+		fail(503, "office_isolation", "当前站点暂不支持 Office 文档在线预览")
 	}
 	if !p.sofficeExists || !p.bwrapPath || !p.prlimitPath {
-		fail(503, "office_unavailable", "当前实例缺少 Office 隔离转换所需的 /usr/bin/soffice、bwrap 或 prlimit，未启用非隔离回退")
+		fail(503, "office_unavailable", "当前站点暂不支持 Office 文档在线预览")
 	}
 	if p.usernsState == "disabled" {
-		fail(503, "office_isolation", "当前主机/容器已禁用非特权用户命名空间，无法运行 bwrap 隔离转换")
+		fail(503, "office_isolation", "当前站点暂不支持 Office 文档在线预览")
 	}
 }
 
@@ -252,28 +265,28 @@ func officePDF(ctx context.Context, src io.Reader, ext, dir string, maxBytes int
 	}
 	must(closeErr)
 	if n > maxBytes {
-		fail(413, "office_too_large", fmt.Sprintf("Office 文档超过在线预览上限（%d MiB）", maxBytes>>20))
+		failExtra(413, "office_too_large", fmt.Sprintf("该文档超过在线预览大小上限（%d MiB），请下载查看", maxBytes>>20), M{"maxBytes": maxBytes})
 	}
 	args := append([]string{"--as=1073741824", "--cpu=60", "--fsize=536870912", "--nofile=256", "--", "bwrap"}, officeArgs(input, out)...)
 	if err := runOfficeCommand(ctx, args); err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
-			fail(504, "office_timeout", "Office 文档隔离转换超时（超过 60 秒上限），已终止进程")
+			fail(504, "office_timeout", "文档预览生成超时，请稍后重试或下载查看")
 		}
-		fail(503, "office_conversion_failed", "Office 文档隔离转换失败（可能因容器限制非特权命名空间、缺少字体或文档受保护），未启用非隔离回退")
+		fail(503, "office_conversion_failed", "无法生成该文档的在线预览，文档可能受密码保护或格式暂不支持")
 	}
 	dest := filepath.Join(out, "source.pdf")
 	st, e := os.Lstat(dest)
 	if e != nil || !st.Mode().IsRegular() || st.Size() == 0 {
-		fail(503, "office_invalid_output", "Office 隔离转换未生成有效的 PDF 输出")
+		fail(503, "office_invalid_output", "未能生成有效的文档预览，请稍后重试或下载查看")
 	}
 	pdf, e := os.Open(dest)
 	if e != nil {
-		fail(503, "office_invalid_output", "无法读取 Office 隔离转换生成的 PDF 输出")
+		fail(503, "office_invalid_output", "未能生成有效的文档预览，请稍后重试或下载查看")
 	}
 	defer pdf.Close()
 	var header [5]byte
 	if _, e = io.ReadFull(pdf, header[:]); e != nil || string(header[:]) != "%PDF-" {
-		fail(503, "office_invalid_output", "Office 隔离转换输出不是有效的 PDF 文档")
+		fail(503, "office_invalid_output", "未能生成有效的文档预览，请稍后重试或下载查看")
 	}
 	return dest
 }
@@ -627,7 +640,7 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 			if mode == "office" {
 				maxB := officeMaxBytes(settings)
 				if src.Size() > maxB {
-					fail(413, "office_too_large", fmt.Sprintf("Office 文档超过在线预览上限（%d MiB）", maxB>>20))
+					failExtra(413, "office_too_large", fmt.Sprintf("该文档超过在线预览大小上限（%d MiB），请下载查看", maxB>>20), M{"maxBytes": maxB})
 				}
 				checkOfficeIsolationReady()
 				short, stop := context.WithTimeout(ctx, time.Minute)
@@ -695,12 +708,12 @@ func (c *request) converted(f M, src blobReader, op string) (bool, any) {
 	if officeExt.MatchString(ext) && op == "preview" {
 		cfg := c.settings("media")
 		if !cfg.b("office") {
-			fail(503, "office_disabled", "管理员已关闭 Office 文档在线预览")
+			fail(503, "office_disabled", "站点未开启 Office 文档在线预览")
 		}
 		maxB := officeMaxBytes(cfg)
 		if src.Size() > maxB {
 			src.Close()
-			fail(413, "office_too_large", fmt.Sprintf("Office 文档超过在线预览上限（%d MiB）", maxB>>20))
+			failExtra(413, "office_too_large", fmt.Sprintf("该文档超过在线预览大小上限（%d MiB），请下载查看", maxB>>20), M{"maxBytes": maxB})
 		}
 		c.derived(f, src, "office", ".pdf", "application/pdf", cfg)
 		return true, nil

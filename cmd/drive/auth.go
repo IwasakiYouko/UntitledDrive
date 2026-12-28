@@ -850,6 +850,7 @@ func (c *request) auth() any {
 		}
 		site["emailLogin"] = a.b("emailLogin") && c.settings("smtp").b("enabled")
 		site["termsVersion"] = c.currentEffectiveTermsVersion()
+		site["officePreview"] = officePublicAvailability(c.settings("media"))
 		c.attachSiteLogo(site)
 		return site
 	case "GET /setup/benchmark":

@@ -10,10 +10,17 @@ export function param(path:string,k:string,value:string){
  return url.pathname+url.search
 }
 
+export interface OfficePreviewInfo{
+ enabled?:boolean
+ state?:string
+ maxBytes?:number
+}
+
 export interface DocumentViewOptions{
  isOffice?:boolean
  isPublic?:boolean
  previewOnly?:boolean
+ officePreview?:OfficePreviewInfo
  onDownload?:()=>void
  onAuthLost?:()=>void
 }
@@ -31,13 +38,13 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
   ctrl=cur
   revokeURL()
   body.replaceChildren(h('div','loading',t(opts?.isOffice
-   ?'正在隔离转换 Office 文档为 PDF（上限 60 秒）…|Converting Office document to PDF in sandbox (up to 60s)…|Office 文書を隔離環境で PDF 変換中（最大60秒）…'
+   ?'正在准备文档预览…|Preparing document preview…|文書プレビューを準備中…'
    :'正在加载 PDF 文档…|Loading PDF document…|PDF を読み込み中…')))
   try{
    const result=await response(path.slice(base.length),'GET',undefined,{},cur.signal)
    if(disposed||cur.signal.aborted)return
    if(result.headers.get('Content-Type')?.split(';')[0]?.trim().toLowerCase()!=='application/pdf'){
-    throw Error(t('未收到有效的 PDF 预览输出|Did not receive a valid PDF preview|有効な PDF プレビューを取得できません'))
+    throw Error(t('未能获取有效的 PDF 预览文件|Could not load a valid PDF preview|有効な PDF プレビューを取得できませんでした'))
    }
    const blob=await result.blob()
    if(disposed||cur.signal.aborted)return
@@ -45,7 +52,7 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
    const frame=h('iframe')
    frame.title=x.name;frame.src=url
    if(opts?.isOffice&&!opts?.isPublic){
-    body.replaceChildren(h('p','viewerNotice wrap',t('文档预览由隔离子进程转换生成，排版效果可能与原文件略有不同。|Document preview is converted in an isolated process; layout may differ slightly from the original.|文書プレビューは隔離プロセスで変換されており、元のレイアウトと若干異なる場合があります。')),frame)
+    body.replaceChildren(h('p','viewerNotice wrap',t('预览效果可能与原文件略有不同。|Preview may differ slightly from the original file.|プレビューは元のファイルと若干異なる場合があります。')),frame)
    }else{
     body.replaceChildren(frame)
    }
@@ -65,35 +72,52 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
    const code=e instanceof ApiError?e.code:''
    const storageDown=code==='offline'||code==='storage'||code==='mount'||code==='pool_unavailable'
    const retryable=!code||code==='office_timeout'||code==='busy'||code==='office_conversion_failed'||code==='office_invalid_output'||storageDown
+   const maxBytes=e instanceof ApiError&&typeof e.data?.maxBytes==='number'&&e.data.maxBytes>0
+    ?e.data.maxBytes
+    :typeof opts?.officePreview?.maxBytes==='number'&&opts.officePreview.maxBytes>0
+     ?opts.officePreview.maxBytes
+     :0
+   let headline=message(e)
    let guide=''
    if(code==='office_disabled'){
-    guide=t('管理员已关闭 Office 文档在线预览，当前无法在浏览器内直接转换查看。|Online Office preview is disabled by the administrator.|管理者により Office オンラインプレビューは無効化されています。')
+    guide=t(opts?.previewOnly
+     ?'此分享链接为仅预览模式且未开放下载，请联系分享者开放下载或提供 PDF 版本。|This link is preview-only with downloads disabled. Ask the sharer to enable downloads or share a PDF copy.|この共有リンクはプレビュー専用でダウンロードが無効です。共有元にダウンロード許可または PDF 版をご依頼ください。'
+     :'请下载原文件到本地查看。|Download the original file to view it on your device.|元ファイルをダウンロードして端末でご確認ください。')
    }else if(code==='office_unavailable'||code==='office_isolation'){
-    guide=t('当前服务器实例未提供受隔离的 Office 转换环境（不降级为非隔离转换，亦不将文件发送到外部服务）。|This server instance does not have an isolated Office conversion environment (no unsandboxed fallback or external conversion is used).|このサーバーには隔離 Office 変換環境がありません（非隔離フォールバックや外部送信は行いません）。')
+    guide=t(opts?.previewOnly
+     ?'您的文档不会被发送给外部服务。由于此分享链接为仅预览模式且未开放下载，请联系分享者开放下载或提供 PDF 版本。|Your document is never sent to external services. Because this link is preview-only with downloads disabled, ask the sharer to allow downloads or provide a PDF copy.|文書は外部サービスに送信されません。プレビュー専用でダウンロードが無効なため、共有元にダウンロード許可または PDF 版をご依頼ください。'
+     :'您的文档不会被发送给外部服务。请下载原文件到本地使用办公软件打开。|Your document is never sent to external services. Download the original file to open it locally.|文書は外部サービスに送信されません。元ファイルをダウンロードして端末のアプリで開いてください。')
    }else if(code==='office_too_large'){
-    guide=t('该文档体积超过在线转换上限，无法在浏览器中直接转换预览。|This document exceeds the online conversion size limit.|この文書はオンライン変換のサイズ上限を超えています。')
+    if(maxBytes>0)headline=`${t('该文档超过在线预览大小上限|This document exceeds the online preview size limit|この文書はオンラインプレビューのサイズ上限を超えています')}（${size(maxBytes)}）`
+    guide=t(opts?.previewOnly
+     ?'当前为仅预览分享且未开放下载，无法在线查看超大文档，请联系分享者开放下载或提供 PDF 版本。|This preview-only share disables downloads, so oversized documents cannot be opened here. Contact the sharer for download access or a PDF copy.|プレビュー専用のため上限を超える文書は閲覧できません。共有元へお問い合わせください。'
+     :'请下载原文件到本地查看。|Please download the file to view it locally.|元ファイルをダウンロードしてご覧ください。')
    }else if(code==='office_timeout'){
-    guide=t('文档结构较复杂或耗时超过 60 秒上限，隔离转换进程已被安全终止。|The document took longer than the 60-second limit and the isolated converter was terminated.|60秒の上限を超過したため隔離変換プロセスを終了しました。')
+    guide=t(opts?.previewOnly
+     ?'文档内容较复杂时耗时较长；您可稍后点击重试，或联系分享者提供 PDF 版本。|Complex documents may take longer; try again shortly or ask the sharer for a PDF copy.|複雑な文書は処理に時間がかかる場合があります。後で再試行するか、共有元に PDF 版をご依頼ください。'
+     :'文档内容较复杂时耗时较长；您可稍后重试，或直接下载原文件查看。|Complex documents may take longer; try again shortly or download the original file.|複雑な文書は時間がかかる場合があります。後で再試行するか、元ファイルをダウンロードしてください。')
+   }else if(code==='office_conversion_failed'||code==='office_invalid_output'){
+    guide=t(opts?.previewOnly
+     ?'文档可能受密码保护、已损坏或包含暂不支持的格式；您可稍后重试，或联系分享者提供 PDF 版本。|The document may be password-protected, damaged, or in an unsupported format. Try again or ask the sharer for a PDF copy.|パスワード保護・破損・非対応形式の可能性があります。再試行するか、共有元に PDF 版をご依頼ください。'
+     :'文档可能受密码保护、已损坏或包含暂不支持的格式；您可重试或下载原文件查看。|The document may be password-protected, damaged, or in an unsupported format. Try again or download the original file.|パスワード保護・破損・非対応形式の可能性があります。再試行するか、元ファイルをダウンロードしてください。')
    }else if(code==='busy'){
-    guide=t('当前已有文档或媒体正在转换（单路排队），请稍后重试。|Another conversion is currently running (single-slot queue). Try again shortly.|別の変換タスクが実行中（同時1件）です。しばらくしてから再試行してください。')
+    guide=t('当前有其他文档正在生成预览，请稍后点击重试。|Another document preview is being prepared. Please try again shortly.|別の文書プレビューを生成中です。しばらくしてから再試行してください。')
+   }else if(opts?.previewOnly){
+    guide=t('当前为仅预览分享，未开放下载原文件。|This is a preview-only share; downloading the original file is disabled.|プレビュー専用共有のため、元ファイルのダウンロードは無効です。')
    }
    const actions:HTMLElement[]=[]
    if(!opts?.previewOnly&&!storageDown&&opts?.onDownload){
-    actions.push(btn('下载查看|Download|ダウンロード',opts.onDownload,'primary'))
+    actions.push(btn('下载原文件|Download file|ファイルをダウンロード',opts.onDownload,'primary'))
    }
    if(retryable){
     actions.push(btn(retry,()=>void run(),'outline'))
    }
-   const previewOnlyHint=opts?.previewOnly
-    ?h('p','wrap',t('当前为仅预览分享，分享者未开放下载，暂无法下载原文件。|This is a preview-only share; downloading the original file is disabled by the sharer.|プレビュー専用共有のため、元ファイルのダウンロードは無効です。'))
-    :null
    const meta=x.kind==='file'&&Number.isFinite(Number(x.size))?size(x.size):''
    body.replaceChildren(h('div','mediaStatus stack',
     h('strong','wrap',x.name),
     meta?h('small','muted',meta):null,
-    h('p','wrap',message(e)),
-    guide?h('p','wrap',guide):null,
-    previewOnlyHint,
+    h('p','wrap',headline),
+    guide?h('p','muted wrap',guide):null,
     actions.length?h('div','row mediaActions',...actions):null
    ))
   }

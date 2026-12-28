@@ -237,7 +237,8 @@ function describeRuleSummary(opts:{hasPassword:boolean;previewOnly:boolean;direc
  return l==='en'?`${access} ${mode}${capPart}; ${opts.expiryText}.`:l==='ja'?`${access}${mode}${capPart}（${opts.expiryText}）`:`${access}${mode}${capPart}，${opts.expiryText}。`
 }
 
-export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void){
+export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void,officePreview?:{enabled?:boolean;state?:string;maxBytes?:number}){
+ const offInfo=officePreview||(!publicPath&&state.site?.officePreview&&typeof state.site.officePreview==='object'?state.site.officePreview:undefined)
  const kind=category(x),src=(action:string)=>publicPath?base+publicPath+'/'+action+query({fileId:x.id}):content(x,action)+(x.previewVersion?query({versionId:x.previewVersion}):'')
  const isSVG=x.kind==='file'&&/\.svg$/i.test(x.name)
  const isTS=x.kind==='file'&&/\.ts$/i.test(x.name)
@@ -260,7 +261,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   ?'当前正在预览历史版本（不影响或替换当前版本）。|Previewing a historical version (does not affect or replace the current version).|履歴バージョンをプレビュー中です（現在のバージョンには影響しません）。'
   :'当前预览已锁定至所选版本。|Preview is pinned to the selected file version.|選択したファイルバージョンに固定してプレビュー中です。')):null
  const body=h('div','stage'),tools=row(),d=modal('预览|Preview|プレビュー',h('strong','ellipsis',x.name),publicNotice,versionNotice,body,tools);d.classList.add('viewer')
- const step=(n:number)=>{d.close();preview(all[(all.indexOf(x)+n+all.length)%all.length],all,publicPath,previewOnly,onAuthLost)}
+ const step=(n:number)=>{d.close();preview(all[(all.indexOf(x)+n+all.length)%all.length],all,publicPath,previewOnly,onAuthLost,offInfo)}
  if(all.length>1)tools.append(btn('‹',()=>step(-1)),btn('›',()=>step(1)))
  d.onkeydown=e=>{
   if(e.isComposing||e.keyCode===229||e.ctrlKey||e.metaKey||e.altKey)return
@@ -358,12 +359,12 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      }
      tools.append(btn('最小化|Minimize|最小化',mini),btn('播放列表|Queue|再生リスト',()=>{
       const q=modal('播放列表|Queue|再生リスト')
-      for(const y of songs)q.append(btn(y.name,()=>{q.close();d.close();preview(y,songs,publicPath,previewOnly,onAuthLost)}))
+      for(const y of songs)q.append(btn(y.name,()=>{q.close();d.close();preview(y,songs,publicPath,previewOnly,onAuthLost,offInfo)}))
      }))
-     player.onended=()=>{if(songs.length>1){disposeMedia();player.closest('.player')?.remove();d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost)}}
+     player.onended=()=>{if(songs.length>1){disposeMedia();player.closest('.player')?.remove();d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost,offInfo)}}
     }
     d.addEventListener('close',()=>{if(body.contains(player))player.pause()})
-   }else if(kind==='pdf'||kind==='office')documentView(body,d,x,src('preview'),{isOffice:kind==='office',isPublic:!!publicPath,previewOnly,onDownload:previewOnly?undefined:()=>download(src('download'),x.name),onAuthLost})
+   }else if(kind==='pdf'||kind==='office')documentView(body,d,x,src('preview'),{isOffice:kind==='office',isPublic:!!publicPath,previewOnly,officePreview:offInfo,onDownload:previewOnly?undefined:()=>download(src('download'),x.name),onAuthLost})
    else if(kind==='text')textView(body,tools,src('preview'),x.name,isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:undefined)
    else if(isZip)archiveView(body,src,{readOnly:!!publicPath||previewOnly,previewOnly,isPublic:!!publicPath,onAuthLost})
   },e=>{
@@ -1068,9 +1069,19 @@ export function publicView(token:string){
   try{
    const r=await api(key+query({parentId:parent}))
    const all:Entry[]=r.file.kind==='file'?[r.file]:r.items||[]
-   const entries=all.map(x=>row(btn((x.kind==='folder'?'▰ ':'')+x.name,()=>{if(x.kind==='folder'){stack.push(parent);return browse(x.id)}preview(x,all.filter(y=>y.kind==='file'),key,r.previewOnly,()=>void browse(parent))}),!r.previewOnly&&btn(downloadText,()=>x.kind==='folder'?void downloadFolderBundle(key+'/download'+query({fileId:x.id}),x.name+'.zip',x.name):download(base+key+'/download'+query({fileId:x.id}),x.name),'end outline',x.kind==='folder'?'打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）':'')))
+   const offInfo=r.officePreview&&typeof r.officePreview==='object'?r.officePreview:undefined
+   const hasOffice=all.some(y=>y.kind==='file'&&category(y)==='office')
+   const offState=String(offInfo?.state||'')
+   const officeNotice=hasOffice&&(offState==='disabled'||offState==='unavailable')
+    ?h('p','envNotice wrap',t(r.previewOnly
+      ?'当前站点暂不支持 Office 文档在线预览，且此链接设为仅预览模式（未开放下载）。如需查看，请联系分享者开放下载或提供 PDF 版本。|Office online preview is currently unavailable on this site, and this link is set to preview-only (downloads disabled). Ask the sharer to enable downloads or share a PDF copy.|このサイトでは現在 Office 文書のオンラインプレビューを利用できず、このリンクはプレビュー専用（ダウンロード無効）です。共有元にダウンロード許可または PDF 版をご依頼ください。'
+      :offState==='disabled'
+       ?'站点未开启 Office 文档在线预览，您可以直接下载原文件到本地查看。|Office online preview is turned off on this site. Download the original file to view it locally.|このサイトでは Office 文書のオンラインプレビューが無効です。元ファイルをダウンロードしてご覧ください。'
+       :'当前站点暂不支持 Office 文档在线预览，您可以直接下载原文件到本地查看。|Office online preview is currently unavailable on this site. Download the original file to view it locally.|このサイトでは現在 Office 文書のオンラインプレビューを利用できません。元ファイルをダウンロードしてご覧ください。'))
+    :null
+   const entries=all.map(x=>row(btn((x.kind==='folder'?'▰ ':'')+x.name,()=>{if(x.kind==='folder'){stack.push(parent);return browse(x.id)}preview(x,all.filter(y=>y.kind==='file'),key,r.previewOnly,()=>void browse(parent),offInfo)}),!r.previewOnly&&btn(downloadText,()=>x.kind==='folder'?void downloadFolderBundle(key+'/download'+query({fileId:x.id}),x.name+'.zip',x.name):download(base+key+'/download'+query({fileId:x.id}),x.name),'end outline',x.kind==='folder'?'打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）':'')))
    const folderTools=r.file.kind==='folder'&&!r.previewOnly?row(parent&&btn(back,()=>browse(stack.pop())),btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>void downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）')):parent&&btn(back,()=>browse(stack.pop()))
-   return [h('h2','wrap',r.file.name),r.note&&renderNote(String(r.note)),r.expiresAt&&hint(`${t(labels.expiresAt)}: ${date(r.expiresAt)}`),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),folderTools,...(entries.length?entries:[hint(empty)]),hint('访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。')]
+   return [h('h2','wrap',r.file.name),r.note&&renderNote(String(r.note)),r.expiresAt&&hint(`${t(labels.expiresAt)}: ${date(r.expiresAt)}`),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),officeNotice,folderTools,...(entries.length?entries:[hint(empty)]),hint('访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。')]
   }catch(e){
    if(e instanceof ApiError&&e.code==='password_required'){
     const lockAlert=h('p','error snapAlert wrap')

@@ -3887,31 +3887,64 @@ func TestOfficePreviewRuntimeStatusAndFallback(t *testing.T) {
 		return errors.New("should not run")
 	}
 
-	// Oversized file -> 413 office_too_large before running command.
-	if rec := callDrive("GET", "/api/v1/files/"+bigDocID+"/preview", cookieUser, nil, nil); rec.Code != 413 || decodeJSON(t, rec).s("code") != "office_too_large" || cmdCalls != 0 {
-		t.Fatalf("oversize office preview expected 413 office_too_large without cmd, got %d %s calls=%d", rec.Code, rec.Body.String(), cmdCalls)
+	// Oversized file -> 413 office_too_large (with maxBytes) before running command, zero server internals leaked.
+	if rec := callDrive("GET", "/api/v1/files/"+bigDocID+"/preview", cookieUser, nil, nil); rec.Code != 413 || decodeJSON(t, rec).s("code") != "office_too_large" || decodeJSON(t, rec).n("maxBytes") != 1<<20 || cmdCalls != 0 {
+		t.Fatalf("oversize office preview expected 413 office_too_large with maxBytes=1MiB without cmd, got %d %s calls=%d", rec.Code, rec.Body.String(), cmdCalls)
 	}
 
-	// Missing tools -> 503 office_unavailable; previewOnly share stays 503 JSON (no raw bytes) and download stays 403.
+	// Missing tools -> 503 office_unavailable; /site & /public expose non-sensitive officePreview state without leaking host paths or internal IDs;
+	// previewOnly share stays 503 JSON (no raw bytes) and download stays 403; failed preview rolls back without consuming maxDownloads or visits.
 	probeOfficeEnv = func() officeEnvProbe {
 		return officeEnvProbe{goos: "linux", euid: 999, sofficeExists: false, bwrapPath: false, prlimitPath: true, usernsState: "unverified"}
 	}
+	assertNoInternalOfficeLeak := func(label, body string) {
+		lower := strings.ToLower(body)
+		for _, secret := range []string{"/usr/bin/soffice", "bwrap", "prlimit", "sec10", "adr0006", "unapprovedscope", "userns"} {
+			if strings.Contains(lower, secret) {
+				t.Fatalf("%s leaked internal token %q: %s", label, secret, body)
+			}
+		}
+	}
+	siteUnavailRec := callDrive("GET", "/api/v1/site", "", nil, nil)
+	assertNoInternalOfficeLeak("GET /site", siteUnavailRec.Body.String())
+	siteOff := M(decodeJSON(t, siteUnavailRec)["officePreview"].(map[string]any))
+	if !siteOff.b("enabled") || siteOff.s("state") != "unavailable" || siteOff.n("maxBytes") != 1<<20 {
+		t.Fatalf("GET /site officePreview mismatch when tools missing: %v", siteOff)
+	}
+	capLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"maxDownloads":1}`, smallDocID)), jsonHdr))
+	capTok, capLinkID := capLink.s("token"), capLink.s("id")
 	if rec := callDrive("GET", "/api/v1/files/"+smallDocID+"/preview", cookieUser, nil, nil); rec.Code != 503 || decodeJSON(t, rec).s("code") != "office_unavailable" {
 		t.Fatalf("missing tools preview expected 503 office_unavailable, got %d %s", rec.Code, rec.Body.String())
+	} else {
+		assertNoInternalOfficeLeak("GET /files/preview unavailable", rec.Body.String())
 	}
 	if rec := callDrive("GET", "/api/v1/public/"+poTok+"/preview", "", nil, nil); rec.Code != 503 || decodeJSON(t, rec).s("code") != "office_unavailable" || strings.Contains(rec.Body.String(), "synthetic-docx-body") {
 		t.Fatalf("previewOnly missing tools expected 503 office_unavailable JSON without raw bytes, got %d %s", rec.Code, rec.Body.String())
+	} else {
+		assertNoInternalOfficeLeak("GET /public/preview unavailable", rec.Body.String())
+	}
+	// Direct failed Office preview on cap=1 link must roll back cleanly: downloads=0 and visits=0.
+	if rec := callDrive("GET", "/api/v1/public/"+capTok+"/preview", "", nil, nil); rec.Code != 503 || decodeJSON(t, rec).s("code") != "office_unavailable" {
+		t.Fatalf("cap=1 missing tools direct preview expected 503 office_unavailable, got %d %s", rec.Code, rec.Body.String())
+	}
+	if dl := d.one("select downloads from links where id=$1", capLinkID).n("downloads"); dl != 0 {
+		t.Fatalf("failed office preview must not consume maxDownloads, got downloads=%d", dl)
+	}
+	if vc := d.one("select count(*) n from visits where link=$1", capLinkID).n("n"); vc != 0 {
+		t.Fatalf("failed office preview must not commit visit row, got visits=%d", vc)
 	}
 	if rec := callDrive("GET", "/api/v1/public/"+poTok+"/download", "", nil, nil); rec.Code != 403 {
 		t.Fatalf("previewOnly download must stay 403 when office preview fails, got %d", rec.Code)
 	}
 
-	// Running as root -> 503 office_isolation (never misleading 403).
+	// Running as root -> 503 office_isolation (never misleading 403, no internal leakage).
 	probeOfficeEnv = func() officeEnvProbe {
 		return officeEnvProbe{goos: "linux", euid: 0, sofficeExists: true, bwrapPath: true, prlimitPath: true, usernsState: "unverified"}
 	}
 	if rec := callDrive("GET", "/api/v1/files/"+smallDocID+"/preview", cookieUser, nil, nil); rec.Code != 503 || decodeJSON(t, rec).s("code") != "office_isolation" {
 		t.Fatalf("root office preview expected 503 office_isolation, got %d %s", rec.Code, rec.Body.String())
+	} else {
+		assertNoInternalOfficeLeak("GET /files/preview isolation", rec.Body.String())
 	}
 	if cmdCalls != 0 {
 		t.Fatalf("pre-checks failed but runOfficeCommand was called %d times", cmdCalls)
@@ -3935,6 +3968,8 @@ func TestOfficePreviewRuntimeStatusAndFallback(t *testing.T) {
 	}
 	if rec := callDrive("GET", "/api/v1/files/"+smallDocID+"/preview", cookieUser, nil, nil); rec.Code != 503 || decodeJSON(t, rec).s("code") != "office_conversion_failed" {
 		t.Fatalf("failed office preview expected 503 office_conversion_failed, got %d %s", rec.Code, rec.Body.String())
+	} else {
+		assertNoInternalOfficeLeak("GET /files/preview conversion_failed", rec.Body.String())
 	}
 
 	findBindOut := func(args []string) string {
@@ -3976,14 +4011,47 @@ func TestOfficePreviewRuntimeStatusAndFallback(t *testing.T) {
 	if rec := callDrive("GET", "/api/v1/public/"+poTok+"/download", "", nil, nil); rec.Code != 403 {
 		t.Fatalf("previewOnly download must stay 403 after cached PDF exists, got %d", rec.Code)
 	}
+	// Public cap=1 link: opening share page consumes 1/1 + sets visitor cookie; same visitor preview does NOT double-count;
+	// second visitor calling /preview directly cannot bypass cap (410 limit).
+	capView := callDrive("GET", "/api/v1/public/"+capTok, "", nil, nil)
+	if capView.Code != 200 {
+		t.Fatalf("cap=1 public open expected 200, got %d %s", capView.Code, capView.Body.String())
+	}
+	assertNoInternalOfficeLeak("GET /public/{token}", capView.Body.String())
+	pubOff := M(decodeJSON(t, capView)["officePreview"].(map[string]any))
+	if !pubOff.b("enabled") || pubOff.s("state") != "unverified" || pubOff.n("maxBytes") != 1<<20 {
+		t.Fatalf("GET /public/{token} officePreview mismatch when binaries present: %v", pubOff)
+	}
+	var visCookie string
+	for _, ck := range capView.Result().Cookies() {
+		if ck.Name == "visitor" {
+			visCookie = ck.Name + "=" + ck.Value
+		}
+	}
+	if visCookie == "" {
+		t.Fatal("missing visitor cookie on cap=1 public view")
+	}
+	if samePrev := callDrive("GET", "/api/v1/public/"+capTok+"/preview", "", nil, map[string]string{"Cookie": visCookie}); samePrev.Code != 200 || samePrev.Header().Get("Content-Type") != "application/pdf" {
+		t.Fatalf("same visitor office preview within 1h window expected 200 PDF, got %d %s", samePrev.Code, samePrev.Body.String())
+	}
+	if dl := d.one("select downloads from links where id=$1", capLinkID).n("downloads"); dl != 1 {
+		t.Fatalf("same visitor office preview must not double-count maxDownloads, got %d", dl)
+	}
+	if otherPrev := callDrive("GET", "/api/v1/public/"+capTok+"/preview", "", nil, nil); otherPrev.Code != 410 || decodeJSON(t, otherPrev).s("code") != "limit" {
+		t.Fatalf("second visitor direct /preview on exhausted cap=1 link expected 410 limit, got %d %s", otherPrev.Code, otherPrev.Body.String())
+	}
 
-	// 4. Disabling media.office in A7 takes effect immediately (even with cached PDF) and reflects settingEnabled=false.
+	// 4. Disabling media.office in A7 takes effect immediately (even with cached PDF) and reflects settingEnabled=false + officePreview.state=disabled.
 	offPatch := callDrive("PATCH", "/api/v1/admin/settings/media", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"office":false}}`, medVer)), jsonHdr)
 	if offPatch.Code != 200 {
 		t.Fatalf("disable office expected 200, got %d %s", offPatch.Code, offPatch.Body.String())
 	}
 	if rec := callDrive("GET", "/api/v1/files/"+smallDocID+"/preview", cookieUser, nil, nil); rec.Code != 503 || decodeJSON(t, rec).s("code") != "office_disabled" {
 		t.Fatalf("disabled office preview expected 503 office_disabled, got %d %s", rec.Code, rec.Body.String())
+	}
+	siteDis := M(decodeJSON(t, callDrive("GET", "/api/v1/site", "", nil, nil))["officePreview"].(map[string]any))
+	if siteDis.b("enabled") || siteDis.s("state") != "disabled" {
+		t.Fatalf("GET /site officePreview expected disabled after toggle off, got %v", siteDis)
 	}
 	stOff := M(decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/media", cookieAdmin, nil, nil))["officeStatus"].(map[string]any))
 	if stOff.b("settingEnabled") {

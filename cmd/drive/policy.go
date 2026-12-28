@@ -725,8 +725,9 @@ func (c *request) traffic(l, f M, op string) {
 	charge := op == "download" || op == ""
 	if op == "download" && c.r.Header.Get("Range") != "" {
 		charge = c.one("insert into link_ranges values($1,$2,$3,now()+interval '1 hour') on conflict(link,visitor,file) do update set expires=excluded.expires where link_ranges.expires<now() returning link", l.s("id"), visitorHash, f.s("id")) != nil
-	} else if op == "archive" {
-		// Directory preview shares the visitor's 1-hour view window; direct calls without a prior view still count against maxDownloads.
+	} else if op == "archive" || (op == "preview" && c.q("ticket") == "") {
+		// Directory/document preview shares the visitor's 1-hour view window; direct calls without a prior view still count against maxDownloads,
+		// and failed previews (such as 503 office_unavailable/disabled or 413 office_too_large) roll back without consuming quota or visits.
 		charge = c.one("insert into link_ranges values($1,$2,'__view__',now()+interval '1 hour') on conflict(link,visitor,file) do update set expires=excluded.expires where link_ranges.expires<now() returning link", l.s("id"), visitorHash) != nil
 	}
 	if charge && c.one("update links set downloads=downloads+1 where id=$1 and revoked is null and (cap=0 or downloads<cap) returning id", l.s("id")) == nil {
