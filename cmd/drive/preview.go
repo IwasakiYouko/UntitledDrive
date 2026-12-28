@@ -49,13 +49,14 @@ var (
 	bundlePerRequesterLimit       = 1
 	bundleKeepaliveInterval       = 15 * time.Second
 
-	bundleMu             sync.Mutex
-	bundleActive         = 0
-	bundleByKey          = map[string]int{}
-	bundleQueue          []*bundleWaiter
-	bundleTickets        = map[string]*bundleTicket{}
-	beforeBundleFileCopy func(ctx context.Context, isPublic bool, fileID string)
-	onBundleScanResult   func(rootID string, res bundleScanResult)
+	bundleMu                  sync.Mutex
+	bundleActive              = 0
+	bundleByKey               = map[string]int{}
+	bundleQueue               []*bundleWaiter
+	bundleTickets             = map[string]*bundleTicket{}
+	beforeBundleFileCopy      func(ctx context.Context, isPublic bool, fileID string)
+	onBundleScanResult        func(rootID string, res bundleScanResult)
+	beforeBundleManifestQuery func(rootID string)
 )
 
 func parsePositiveSettingInt(raw any) (int64, bool) {
@@ -194,6 +195,10 @@ func (c *request) scanBundleLimits(rootID string, maxFiles, maxBytes int64) bund
 					}
 					continue
 				}
+				if _, dup := seen[cid]; dup {
+					continue
+				}
+				seen[cid] = struct{}{}
 				res.fileCount++
 				res.totalBytes += ch.n("size")
 				if res.fileCount > maxFiles {
@@ -555,7 +560,7 @@ func (c *request) withReadTx(fn func()) {
 		c.db = prev
 		d.close()
 	}()
-	d.rows("BEGIN READ ONLY")
+	d.rows("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 	fn()
 	d.rows("COMMIT")
 }
@@ -1413,6 +1418,9 @@ func (c *request) bundle(f M) any {
 		c.after = func() { c.w.WriteHeader(http.StatusOK) }
 		return nil
 	}
+	if beforeBundleManifestQuery != nil {
+		beforeBundleManifestQuery(f.s("id"))
+	}
 	rows := c.rows(`with recursive sub as (
 		select f.id, f.name, f.kind, f.updated, f.name as entry
 		from files f
@@ -1429,6 +1437,10 @@ func (c *request) bundle(f M) any {
 	left join blobs b on b.id=v.blob
 	left join pack_entries pe on pe.pool=b.pool and pe.blob=b.id
 	order by (s.kind='folder') desc,coalesce(b.pool,'') asc,(pe.pack is null) asc,coalesce(pe.pack,'') asc,coalesce(pe.start_pos,0) asc,s.id asc`, f.s("id"))
+	if len(rows) == 0 {
+		missing()
+	}
+	maxF, maxB = c.bundleLimits()
 	var fileCount, totalBytes int64
 	for _, m := range rows {
 		if m.s("kind") == "file" {

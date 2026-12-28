@@ -10675,3 +10675,389 @@ func TestNestedBundleExactBoundaryAndEarlyStopTraversal(t *testing.T) {
 		t.Fatalf("successful nested subfolder public download expected downloads=2, got %d", dl)
 	}
 }
+
+func TestBundleQueueConcurrentGrowthAndFinalManifestLimit(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	cookieSuper := seedUserSession(d, "bg-super", "superadmin", 64<<20)
+	cookieU1 := seedUserSession(d, "bg-u1", "user", 64<<20)
+	cookieU2 := seedUserSession(d, "bg-u2", "user", 64<<20)
+
+	mkDir := func(cookie, parentID, name string) string {
+		r := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parentID, name)), jsonHdr)
+		if r.Code != 200 {
+			t.Fatalf("create folder %s: %d %s", name, r.Code, r.Body.String())
+		}
+		return decodeJSON(t, r).s("id")
+	}
+	uploadFile := func(cookie, parentID, name string, payload []byte, conflict string) string {
+		body, ct := multipartBody(t, parentID, name, payload)
+		u := "/api/v1/files"
+		if conflict != "" {
+			u += "?conflict=" + conflict
+		}
+		r := callDrive("POST", u, cookie, body, map[string]string{"Content-Type": ct})
+		if r.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, r.Code, r.Body.String())
+		}
+		return decodeJSON(t, r).s("id")
+	}
+	mkLink := func(dirID string) (string, string) {
+		r := callDrive("POST", "/api/v1/links", cookieU1, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"maxDownloads":5}`, dirID)), jsonHdr)
+		if r.Code != 200 {
+			t.Fatalf("create link: %d %s", r.Code, r.Body.String())
+		}
+		m := decodeJSON(t, r)
+		return m.s("id"), m.s("token")
+	}
+	patchLinks := func(maxF, maxB, bps int64) {
+		cur := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil))
+		r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
+			`{"version":%d,"values":{"bundleMaxFiles":%d,"bundleMaxBytes":%d,"bytesPerSecond":%d}}`,
+			int(cur.n("version")), maxF, maxB, bps)), jsonHdr)
+		if r.Code != 200 {
+			t.Fatalf("patch links: %d %s", r.Code, r.Body.String())
+		}
+	}
+
+	// Blocker folder (131 KiB) for holding global slots under 8192 B/s throttle.
+	blkDir := mkDir(cookieU1, "", "blk-dir")
+	uploadFile(cookieU1, blkDir, "b1.bin", bytes.Repeat([]byte("B"), 65536), "")
+	uploadFile(cookieU1, blkDir, "b2.bin", bytes.Repeat([]byte("C"), 65536), "")
+
+	// Target growable folder (initially 2 files, 80 B) and u2's clean folder (1 file, 20 B).
+	growDir := mkDir(cookieU1, "", "grow-dir")
+	uploadFile(cookieU1, growDir, "f1.txt", bytes.Repeat([]byte("1"), 40), "")
+	uploadFile(cookieU1, growDir, "f2.txt", bytes.Repeat([]byte("2"), 40), "")
+	okDir := mkDir(cookieU2, "", "ok-dir")
+	uploadFile(cookieU2, okDir, "ok.txt", bytes.Repeat([]byte("O"), 20), "")
+
+	idBlk1, tokBlk1 := mkLink(blkDir)
+	idBlk2, tokBlk2 := mkLink(blkDir)
+	idBlk3, tokBlk3 := mkLink(blkDir)
+	idBlk4, tokBlk4 := mkLink(blkDir)
+	idGrowSSE, tokGrowSSE := mkLink(growDir)
+	idGrowDirect, tokGrowDirect := mkLink(growDir)
+	idGrowRace, tokGrowRace := mkLink(growDir)
+
+	srv := httptest.NewServer(http.HandlerFunc(serve))
+	defer srv.Close()
+	origOrigin := os.Getenv("DRIVE_ORIGIN")
+	_ = os.Setenv("DRIVE_ORIGIN", srv.URL)
+	defer os.Setenv("DRIVE_ORIGIN", origOrigin)
+
+	type streamOut struct {
+		status int
+		body   []byte
+	}
+	startHTTPStream := func(reqPath string) (context.CancelFunc, <-chan streamOut) {
+		ctx, cancel := context.WithCancel(context.Background())
+		out := make(chan streamOut, 1)
+		go func() {
+			defer close(out)
+			req, err := http.NewRequestWithContext(ctx, "GET", srv.URL+reqPath, nil)
+			if err != nil {
+				return
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return
+			}
+			var buf bytes.Buffer
+			_, _ = io.Copy(&buf, resp.Body)
+			resp.Body.Close()
+			out <- streamOut{status: resp.StatusCode, body: buf.Bytes()}
+		}()
+		return cancel, out
+	}
+	httpGetSync := func(reqPath, cookie string) (int, []byte) {
+		req, err := http.NewRequest("GET", srv.URL+reqPath, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: "drive", Value: cookie})
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", reqPath, err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read %s: %v", reqPath, err)
+		}
+		return resp.StatusCode, b
+	}
+	waitBundleState := func(wantActive, wantQueued int) {
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			bundleMu.Lock()
+			a, q := bundleActive, len(bundleQueue)
+			bundleMu.Unlock()
+			if a == wantActive && q == wantQueued {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		bundleMu.Lock()
+		a, q := bundleActive, len(bundleQueue)
+		bundleMu.Unlock()
+		t.Fatalf("bundle state mismatch: got active=%d queued=%d, want active=%d queued=%d", a, q, wantActive, wantQueued)
+	}
+	waitDownloads := func(lid string, want int64) {
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			if d.one("select downloads from links where id=$1", lid).n("downloads") == want {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for link %s downloads=%d", lid, want)
+	}
+	linkCounts := func(lid string) (int64, int64) {
+		dl := d.one("select downloads from links where id=$1", lid).n("downloads")
+		vis := d.one("select count(*) n from visits where link=$1 and action='download'", lid).n("n")
+		return dl, vis
+	}
+	waitSSE := func(ch <-chan testSSEFrame, want string) M {
+		deadline := time.After(4 * time.Second)
+		for {
+			select {
+			case ev, ok := <-ch:
+				if !ok {
+					t.Fatalf("SSE closed before %q", want)
+				}
+				if ev.event == want {
+					return M(decode([]byte(ev.data)).(map[string]any))
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for SSE event %q", want)
+			}
+		}
+	}
+	assertOkZIP := func(raw []byte, label string) {
+		zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+		if err != nil {
+			t.Fatalf("%s expected valid ZIP, err=%v len=%d", label, err, len(raw))
+		}
+		found := false
+		for _, f := range zr.File {
+			if f.Name == "ok-dir/ok.txt" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s missing ok-dir/ok.txt in ZIP", label)
+		}
+	}
+
+	// Start 3 slow blockers (200 KiB limit while starting blockers, then tighten).
+	patchLinks(100, 200000, 8192)
+	c1, d1 := startHTTPStream("/api/v1/public/" + tokBlk1 + "/download")
+	c2, d2 := startHTTPStream("/api/v1/public/" + tokBlk2 + "/download")
+	c3, d3 := startHTTPStream("/api/v1/public/" + tokBlk3 + "/download")
+	defer func() {
+		c1()
+		c2()
+		c3()
+		<-d1
+		<-d2
+		<-d3
+	}()
+	waitBundleState(3, 0)
+	waitDownloads(idBlk1, 1)
+	waitDownloads(idBlk2, 1)
+	waitDownloads(idBlk3, 1)
+
+	// 1a. Concurrent file additions while queued (maxFiles=3, maxBytes=10000):
+	//     both SSE waiter (lGrowSSE) and direct GET waiter (lGrowDirect) fail 413 with 0 charges & auto-promote u2.
+	patchLinks(3, 10000, 8192)
+	chGrow1, respGrow1, cancelGrow1 := startSSEClient(t, srv.URL, "/api/v1/public/"+tokGrowSSE+"/download?queue=1", "", "")
+	defer cancelGrow1()
+	if respGrow1.StatusCode != 200 {
+		t.Fatalf("lGrowSSE expected 200 SSE, got %d", respGrow1.StatusCode)
+	}
+	_ = waitSSE(chGrow1, "info")
+	_ = waitSSE(chGrow1, "queue")
+
+	cDirect, dDirect := startHTTPStream("/api/v1/public/" + tokGrowDirect + "/download")
+	defer cDirect()
+	waitBundleState(3, 2)
+
+	chU2A, respU2A, cancelU2A := startSSEClient(t, srv.URL, "/api/v1/files/"+okDir+"/download?queue=1", cookieU2, "")
+	defer cancelU2A()
+	if respU2A.StatusCode != 200 {
+		t.Fatalf("u2A SSE expected 200, got %d", respU2A.StatusCode)
+	}
+	_ = waitSSE(chU2A, "info")
+	_ = waitSSE(chU2A, "queue")
+	waitBundleState(3, 3)
+
+	// Another device adds 2 files while all 3 waiters are queued -> growDir now has 4 files > maxFiles=3.
+	f3ID := uploadFile(cookieU1, growDir, "f3.txt", bytes.Repeat([]byte("3"), 10), "")
+	f4ID := uploadFile(cookieU1, growDir, "f4.txt", bytes.Repeat([]byte("4"), 10), "")
+
+	c1()
+	<-d1
+	errGrow1 := waitSSE(chGrow1, "error")
+	if errGrow1.n("status") != 413 || errGrow1.s("code") != "too_large" || errGrow1.s("limitExceeded") != "files" {
+		t.Fatalf("queued SSE after concurrent file additions expected 413 files, got %v", errGrow1)
+	}
+	resDirect := <-dDirect
+	if resDirect.status != 413 || !strings.Contains(string(resDirect.body), `"limitExceeded":"files"`) {
+		t.Fatalf("queued direct GET after concurrent file additions expected 413 files, got %d %s", resDirect.status, string(resDirect.body))
+	}
+	readyU2A := waitSSE(chU2A, "ready")
+	stU2A, zipU2A := httpGetSync("/api/v1/files/"+okDir+"/download?bundleTicket="+url.QueryEscape(readyU2A.s("ticket")), cookieU2)
+	if stU2A != 200 {
+		t.Fatalf("u2A promoted after concurrent-add 413 expected 200, got %d %s", stU2A, string(zipU2A))
+	}
+	assertOkZIP(zipU2A, "u2A promoted after concurrent-add 413")
+	_ = waitSSE(chU2A, "started")
+	if dl, vis := linkCounts(idGrowSSE); dl != 0 || vis != 0 {
+		t.Fatalf("lGrowSSE rejected on concurrent add must have 0 charges, got dl=%d vis=%d", dl, vis)
+	}
+	if dl, vis := linkCounts(idGrowDirect); dl != 0 || vis != 0 {
+		t.Fatalf("lGrowDirect rejected on concurrent add must have 0 charges, got dl=%d vis=%d", dl, vis)
+	}
+	waitBundleState(2, 0)
+
+	// Clean f3/f4 back to 2 files (80 B).
+	if r := callDrive("DELETE", "/api/v1/files/"+f3ID, cookieU1, nil, nil); r.Code != 204 {
+		t.Fatalf("delete f3: %d", r.Code)
+	}
+	if r := callDrive("DELETE", "/api/v1/files/"+f4ID, cookieU1, nil, nil); r.Code != 204 {
+		t.Fatalf("delete f4: %d", r.Code)
+	}
+
+	// 1b. Concurrent larger version upload while queued (maxFiles=10, maxBytes=100):
+	//     Phase-2 preflight catches 110 B > 100 B, charges 0, and promotes u2.
+	patchLinks(100, 200000, 8192)
+	c4, d4 := startHTTPStream("/api/v1/public/" + tokBlk4 + "/download")
+	defer func() {
+		c4()
+		<-d4
+	}()
+	waitBundleState(3, 0)
+	waitDownloads(idBlk4, 1)
+
+	patchLinks(10, 100, 8192)
+	chGrow2, respGrow2, cancelGrow2 := startSSEClient(t, srv.URL, "/api/v1/public/"+tokGrowSSE+"/download?queue=1", "", "")
+	defer cancelGrow2()
+	if respGrow2.StatusCode != 200 {
+		t.Fatalf("lGrowSSE (1b) expected 200, got %d", respGrow2.StatusCode)
+	}
+	_ = waitSSE(chGrow2, "info")
+	_ = waitSSE(chGrow2, "queue")
+
+	chU2B, respU2B, cancelU2B := startSSEClient(t, srv.URL, "/api/v1/files/"+okDir+"/download?queue=1", cookieU2, "")
+	defer cancelU2B()
+	if respU2B.StatusCode != 200 {
+		t.Fatalf("u2B SSE expected 200, got %d", respU2B.StatusCode)
+	}
+	_ = waitSSE(chU2B, "info")
+	_ = waitSSE(chU2B, "queue")
+	waitBundleState(3, 2)
+
+	// Overwrite f1.txt (40 B -> 70 B): growDir becomes 110 B > 100 B.
+	uploadFile(cookieU1, growDir, "f1.txt", bytes.Repeat([]byte("L"), 70), "overwrite")
+
+	c4()
+	<-d4
+	errGrow2 := waitSSE(chGrow2, "error")
+	if errGrow2.n("status") != 413 || errGrow2.s("code") != "too_large" || errGrow2.s("limitExceeded") != "bytes" {
+		t.Fatalf("queued SSE after larger version upload expected 413 bytes, got %v", errGrow2)
+	}
+	readyU2B := waitSSE(chU2B, "ready")
+	stU2B, zipU2B := httpGetSync("/api/v1/files/"+okDir+"/download?bundleTicket="+url.QueryEscape(readyU2B.s("ticket")), cookieU2)
+	if stU2B != 200 {
+		t.Fatalf("u2B promoted after larger-version 413 expected 200, got %d %s", stU2B, string(zipU2B))
+	}
+	assertOkZIP(zipU2B, "u2B promoted after larger-version 413")
+	_ = waitSSE(chU2B, "started")
+	if dl, vis := linkCounts(idGrowSSE); dl != 0 || vis != 0 {
+		t.Fatalf("lGrowSSE rejected on larger version must have 0 charges, got dl=%d vis=%d", dl, vis)
+	}
+	waitBundleState(2, 0)
+
+	// 2. Final manifest race: after event: ready AND after c.bundle's scanBundleLimits passes (80 B <= 100 B),
+	//    another device commits a larger version (110 B > 100 B) right before c.bundle queries the final ZIP rows.
+	//    c.bundle MUST reject 413 before COMMIT (0 downloads/visits), release slot, and auto-promote queued u2.
+	uploadFile(cookieU1, growDir, "f1.txt", bytes.Repeat([]byte("1"), 40), "overwrite")
+
+	chRace, respRace, cancelRace := startSSEClient(t, srv.URL, "/api/v1/public/"+tokGrowRace+"/download?queue=1", "", "")
+	defer cancelRace()
+	if respRace.StatusCode != 200 {
+		t.Fatalf("lGrowRace SSE expected 200, got %d", respRace.StatusCode)
+	}
+	_ = waitSSE(chRace, "info")
+	readyRace := waitSSE(chRace, "ready")
+	tkRace := readyRace.s("ticket")
+	if tkRace == "" {
+		t.Fatalf("lGrowRace expected ready ticket, got %v", readyRace)
+	}
+	waitBundleState(3, 0)
+
+	chU2C, respU2C, cancelU2C := startSSEClient(t, srv.URL, "/api/v1/files/"+okDir+"/download?queue=1", cookieU2, "")
+	defer cancelU2C()
+	if respU2C.StatusCode != 200 {
+		t.Fatalf("u2C SSE expected 200, got %d", respU2C.StatusCode)
+	}
+	_ = waitSSE(chU2C, "info")
+	_ = waitSSE(chU2C, "queue")
+	waitBundleState(3, 1)
+
+	raceBuf, raceCT := multipartBody(t, growDir, "f1.txt", bytes.Repeat([]byte("R"), 70))
+	raceBytes := append([]byte(nil), raceBuf.Bytes()...)
+	origManifestHook := beforeBundleManifestQuery
+	defer func() { beforeBundleManifestQuery = origManifestHook }()
+	injected := false
+	var injectErr error
+	beforeBundleManifestQuery = func(rid string) {
+		if rid == growDir && !injected {
+			injected = true
+			r := callDrive("POST", "/api/v1/files?conflict=overwrite", cookieU1, bytes.NewReader(raceBytes), map[string]string{"Content-Type": raceCT})
+			if r.Code != 200 {
+				injectErr = fmt.Errorf("concurrent overwrite in hook failed: %d %s", r.Code, r.Body.String())
+			}
+		}
+	}
+
+	stRace, bodyRace := httpGetSync("/api/v1/public/"+tokGrowRace+"/download?bundleTicket="+url.QueryEscape(tkRace), "")
+	if injectErr != nil {
+		t.Fatal(injectErr)
+	}
+	if stRace != 413 || !strings.Contains(string(bodyRace), `"limitExceeded":"bytes"`) {
+		t.Fatalf("final manifest race after larger version expected 413 bytes, got %d %s", stRace, string(bodyRace))
+	}
+	if !injected {
+		t.Fatal("expected beforeBundleManifestQuery hook to fire")
+	}
+	if dl, vis := linkCounts(idGrowRace); dl != 0 || vis != 0 {
+		t.Fatalf("final manifest 413 rollback must charge 0 downloads & 0 visits, got dl=%d vis=%d", dl, vis)
+	}
+	readyU2C := waitSSE(chU2C, "ready")
+	stU2C, zipU2C := httpGetSync("/api/v1/files/"+okDir+"/download?bundleTicket="+url.QueryEscape(readyU2C.s("ticket")), cookieU2)
+	if stU2C != 200 {
+		t.Fatalf("u2C promoted after final-manifest 413 expected 200, got %d %s", stU2C, string(zipU2C))
+	}
+	assertOkZIP(zipU2C, "u2C promoted after final-manifest 413")
+	_ = waitSSE(chU2C, "started")
+
+	c2()
+	c3()
+	<-d2
+	<-d3
+	waitBundleState(0, 0)
+	bundleMu.Lock()
+	la, lk, lq, lt := bundleActive, len(bundleByKey), len(bundleQueue), len(bundleTickets)
+	bundleMu.Unlock()
+	if la != 0 || lk != 0 || lq != 0 || lt != 0 {
+		t.Fatalf("bundle coordinator leaked state: active=%d keys=%d queue=%d tickets=%d", la, lk, lq, lt)
+	}
+}
