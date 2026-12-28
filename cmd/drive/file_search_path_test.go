@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -293,5 +294,132 @@ func TestFileSearchTimeoutPartialResultsCancelAndCap(t *testing.T) {
 	serve(cancelRec, req)
 	if cancelRec.Code != 499 || decodeJSON(t, cancelRec).s("code") != "cancelled" {
 		t.Fatalf("cancelled search expected 499 cancelled, got %d %s", cancelRec.Code, cancelRec.Body.String())
+	}
+
+	// 6. Same-score & same-timestamp cross-batch LIMIT/OFFSET stability:
+	// 5 identical-name, identical-size, identical-updated files across 5 folders must return
+	// exact same ordered 5 distinct IDs with batch=2 as single-shot batch=500 across all sort modes.
+	tieIDs := make([]string, 0, 5)
+	for i := 1; i <= 5; i++ {
+		fdir := mkdir(cookieA, subDir, fmt.Sprintf("TieDir-%d", i))
+		up := upload(cookieA, fdir, "tie.txt", []byte("same"))
+		tieIDs = append(tieIDs, up.s("id"))
+	}
+	d.rows("update files set updated='2026-01-01T00:00:00Z' where id in ($1,$2,$3,$4,$5)", tieIDs[0], tieIDs[1], tieIDs[2], tieIDs[3], tieIDs[4])
+	searchBatchHook = nil
+	searchTimeout = 3 * time.Second
+	searchMaxResults = 500
+	extractIDs := func(t *testing.T, rec *httptest.ResponseRecorder) []string {
+		t.Helper()
+		if rec.Code != 200 {
+			t.Fatalf("tie search failed: %d %s", rec.Code, rec.Body.String())
+		}
+		res := decodeJSON(t, rec)
+		if res.b("incomplete") || res.b("timedOut") {
+			t.Fatalf("tie search expected complete result, got %v", res)
+		}
+		rawItems := res["items"].([]any)
+		ids := make([]string, 0, len(rawItems))
+		seen := map[string]bool{}
+		for _, raw := range rawItems {
+			fid := M(raw.(map[string]any)).s("id")
+			if seen[fid] {
+				t.Fatalf("duplicate id %s across batches: %v", fid, rawItems)
+			}
+			seen[fid] = true
+			ids = append(ids, fid)
+		}
+		if len(ids) != 5 {
+			t.Fatalf("expected 5 distinct tie items, got %d (%v)", len(ids), ids)
+		}
+		return ids
+	}
+	for _, query := range []string{
+		"/api/v1/files?q=tie.txt",
+		"/api/v1/files?q=tie.txt&sort=name&order=desc",
+		"/api/v1/files?q=tie.txt&sort=updatedAt&order=desc",
+		"/api/v1/files?q=tie.txt&sort=size&order=desc",
+	} {
+		searchFetchBatch = 500
+		wantOrder := extractIDs(t, callDrive("GET", query, cookieB, nil, nil))
+		searchFetchBatch = 2
+		gotOrder := extractIDs(t, callDrive("GET", query, cookieB, nil, nil))
+		if strings.Join(gotOrder, ",") != strings.Join(wantOrder, ",") {
+			t.Fatalf("cross-batch order mismatch for %s: batch=2 %v vs batch=500 %v", query, gotOrder, wantOrder)
+		}
+	}
+
+	// 7. Non-timeout PostgreSQL 57014 (external pg_cancel_backend well before search timeout)
+	// MUST NOT be mistaken for 200 partial timeout; must fail with 503 database.
+	searchFetchBatch = 2
+	searchTimeout = 3 * time.Second
+	var cancelWg sync.WaitGroup
+	searchBatchHook = func(c *request, batchIdx int, collected int) {
+		if batchIdx == 1 {
+			pid := c.one("select pg_backend_pid() pid").n("pid")
+			cancelWg.Add(1)
+			go func() {
+				defer cancelWg.Done()
+				defer func() { _ = recover() }()
+				cd := connect()
+				defer cd.close()
+				for i := 0; i < 60; i++ {
+					row := cd.one("select wait_event from pg_stat_activity where pid=$1::int", pid)
+					if row != nil && row.s("wait_event") == "PgSleep" {
+						cd.rows("select pg_cancel_backend($1::int)", pid)
+						return
+					}
+					time.Sleep(15 * time.Millisecond)
+				}
+			}()
+			c.rows("select pg_sleep(2)")
+		}
+	}
+	extCancelRec := callDrive("GET", "/api/v1/files?q=note-&sort=name&order=asc", cookieB, nil, nil)
+	cancelWg.Wait()
+	if extCancelRec.Code != 503 || decodeJSON(t, extCancelRec).s("code") != "database" {
+		t.Fatalf("external 57014 cancel during search expected 503 database, got %d %s", extCancelRec.Code, extCancelRec.Body.String())
+	}
+
+	// 8. Non-search DB query hitting real PostgreSQL 57014 retains original 503 database (NOT 504 timeout).
+	var nonSearchProblem problem
+	var nonSearchSQLState string
+	func() {
+		d2 := connect()
+		defer d2.close()
+		defer func() {
+			if x := recover(); x != nil {
+				if p, ok := x.(problem); ok {
+					nonSearchProblem = p
+				}
+				nonSearchSQLState = d2.lastSQLState
+			}
+		}()
+		d2.rows("BEGIN")
+		d2.rows("SET LOCAL statement_timeout = '30ms'")
+		d2.rows("select pg_sleep(0.3)")
+	}()
+	if nonSearchProblem.status != 503 || nonSearchProblem.code != "database" || nonSearchSQLState != "57014" {
+		t.Fatalf("non-search 57014 expected 503 database with lastSQLState=57014, got %+v state=%q", nonSearchProblem, nonSearchSQLState)
+	}
+
+	// 9. Mid-batch active HTTP request cancellation returns 499 cancelled (never 200 timedOut),
+	// even if PostgreSQL 57014 also fires during that batch.
+	searchFetchBatch = 2
+	searchTimeout = 100 * time.Millisecond
+	midCtx, midCancel := context.WithCancel(context.Background())
+	defer midCancel()
+	searchBatchHook = func(c *request, batchIdx int, collected int) {
+		if batchIdx == 1 {
+			midCancel()
+			c.rows("select pg_sleep(0.4)")
+		}
+	}
+	midReq := httptest.NewRequest("GET", "http://127.0.0.1:8080/api/v1/files?q=note-&sort=name&order=asc", nil).WithContext(midCtx)
+	midReq.AddCookie(&http.Cookie{Name: "drive", Value: cookieB})
+	midRec := httptest.NewRecorder()
+	serve(midRec, midReq)
+	if midRec.Code != 499 || decodeJSON(t, midRec).s("code") != "cancelled" {
+		t.Fatalf("mid-batch cancelled search expected 499 cancelled, got %d %s", midRec.Code, midRec.Body.String())
 	}
 }

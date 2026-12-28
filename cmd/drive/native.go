@@ -70,6 +70,7 @@ import (
 
 type db struct {
 	conn           *C.PGconn
+	lastSQLState   string
 	pendingNotifs  []notifSignal
 	pendingEvicts  []evictSignal
 	pendingChanges []changeSignal
@@ -235,6 +236,7 @@ func renameNoReplaceAt(dirfd int, oldName, newName string) error {
 
 // Only the embedded migration has multiple statements. Runtime values always use parameters.
 func (d *db) rows(sql string, args ...any) []M {
+	d.lastSQLState = ""
 	s := C.CString(sql)
 	defer C.free(unsafe.Pointer(s))
 	var r *C.PGresult
@@ -260,13 +262,12 @@ func (d *db) rows(sql string, args ...any) []M {
 	defer C.PQclear(r)
 	if st := C.PQresultStatus(r); st != C.PGRES_TUPLES_OK && st != C.PGRES_COMMAND_OK {
 		state := C.GoString(C.state(r))
+		d.lastSQLState = state
 		switch state {
 		case "23505", "23503", "40001", "40P01":
 			conflict()
 		case "23514", "22P02", "22003":
 			bad()
-		case "57014":
-			fail(504, "timeout", "查询超时")
 		}
 		log.Printf("PostgreSQL %s %s", state, strings.Split(C.GoString(C.PQresultErrorMessage(r)), "\n")[0])
 		fail(503, "database", "数据库操作失败")

@@ -193,13 +193,29 @@ var (
 )
 
 func (c *request) runSearchBatch(sql string, args []any, budget time.Duration, batchIdx, collected int) (rows []M, timedOut bool) {
-	remMs := int64(budget / time.Millisecond)
+	if c.r != nil && c.r.Context().Err() != nil {
+		fail(499, "cancelled", "请求已取消")
+	}
+	if budget <= 0 {
+		return nil, true
+	}
+	remMs := int64((budget + time.Millisecond - 1) / time.Millisecond)
 	if remMs < 1 {
 		return nil, true
 	}
+	expected := time.Duration(remMs) * time.Millisecond
+	slack := 5 * time.Millisecond
+	if maxSlack := expected / 10; maxSlack < slack {
+		slack = maxSlack
+	}
+	inBatchQuery := false
+	var stmtStart time.Time
 	c.rows("SAVEPOINT search_batch")
 	defer func() {
 		if x := recover(); x != nil {
+			if c.r != nil && c.r.Context().Err() != nil {
+				fail(499, "cancelled", "请求已取消")
+			}
 			var p problem
 			switch v := x.(type) {
 			case problem:
@@ -209,7 +225,11 @@ func (c *request) runSearchBatch(sql string, args []any, budget time.Duration, b
 			default:
 				panic(x)
 			}
-			if p.code == "timeout" {
+			// Only classify SQLSTATE 57014 as our own search statement_timeout when it occurred
+			// during the batch query and elapsed time reached this batch's timeout budget
+			// (independent of localized PostgreSQL error message text). Earlier 57014 cancels
+			// (e.g. pg_cancel_backend) propagate as 503 database instead of partial 200.
+			if inBatchQuery && p.status == 503 && p.code == "database" && c.db.lastSQLState == "57014" && time.Since(stmtStart)+slack >= expected {
 				c.rows("ROLLBACK TO SAVEPOINT search_batch")
 				c.rows("RELEASE SAVEPOINT search_batch")
 				rows = nil
@@ -220,11 +240,15 @@ func (c *request) runSearchBatch(sql string, args []any, budget time.Duration, b
 		}
 	}()
 	c.rows(fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", remMs))
+	inBatchQuery = true
+	stmtStart = time.Now()
 	if searchBatchHook != nil {
 		searchBatchHook(c, batchIdx, collected)
+		stmtStart = time.Now()
 	}
 	rows = c.rows(sql, args...)
-	c.rows("SET LOCAL statement_timeout = '30000ms'")
+	inBatchQuery = false
+	c.rows("SET LOCAL statement_timeout = DEFAULT")
 	c.rows("RELEASE SAVEPOINT search_batch")
 	return rows, false
 }
@@ -267,6 +291,9 @@ func (c *request) searchFiles(where, order string, args []any) ([]M, bool, bool)
 		sql := fmt.Sprintf("%s%s order by %s,t.id limit $%d offset $%d", visibleWithPath, where, order, pLim, pOff)
 		batch, hitTimeout := c.runSearchBatch(sql, batchArgs, rem, batchIdx, len(collected))
 		batchIdx++
+		if c.r != nil && c.r.Context().Err() != nil {
+			fail(499, "cancelled", "请求已取消")
+		}
 		if hitTimeout {
 			return collected, true, true
 		}
