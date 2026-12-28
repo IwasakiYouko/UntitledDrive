@@ -235,7 +235,7 @@ export const closeText='关闭|Close|閉じる',save='保存|Save|保存',retry=
 let modalSeq=0
 export function modal(label:string,...kids:Child[]){
  const active=document.activeElement instanceof HTMLElement?document.activeElement:null
- const opener=active&&active!==document.body?active:(lastActivatedBtn?.isConnected&&Date.now()-lastActivatedAt<5000?lastActivatedBtn:null)
+ const opener=active&&active!==document.body?active:(lastActivatedBtn?.isConnected&&(lastActivatedBtn.disabled||Date.now()-lastActivatedAt<5000)?lastActivatedBtn:null)
  lastActivatedBtn=null
  const heading=title(label)
  heading.id='dlg-title-'+(++modalSeq)
@@ -258,7 +258,7 @@ export function modal(label:string,...kids:Child[]){
  document.body.append(d);d.showModal();return d
 }
 export function ask(label:string,details:string,action:Action){
- const d=modal(label,h('p','wrap',details),row(btn('取消|Cancel|キャンセル',()=>d.close()),btn(label,async()=>{await action();d.close()},'danger')))
+ const d=modal(label,h('p','wrap',details),row(btn('取消|Cancel|キャンセル',()=>d.close(),'outline'),btn(label,async()=>{await action();d.close()},'danger')))
 }
 export async function load(el:HTMLElement,fn:()=>Promise<Child[]>){
  el.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))

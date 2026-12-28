@@ -15,6 +15,8 @@ const management='管理后台|Administration|管理画面',logout='退出登录
 function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  const me=state.user!,uid=me.id,manager=me.role==='admin'||me.role==='superadmin',isAdmin=manager&&page==='admin'
  const nav=h('nav','sidebar stack'),key=isAdmin?arg:page==='verify'?'settings':page
+ nav.id='shell-nav'
+ nav.setAttribute('aria-label',t(isAdmin?management:'主导航|Main navigation|メインナビゲーション'))
  const items:Data=isAdmin?adminPages:{...views,...sections}
  Object.entries(items as Data).forEach(([k,label])=>{
  if(isAdmin&&me.role!=='superadmin'&&!['dashboard','users','invites','links','media','site','audit','jobs','access','pages'].includes(k))return
@@ -141,7 +143,37 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
    uploadBtn.setAttribute('aria-label',tip)
   },{signal})
  }
- const top=h('header','row top',btn('☰',()=>nav.classList.toggle('open'),'mobile icon',views.files),logo(),searchBox,uploadBtn,bell,profileBtn)
+ const navMenuLabel='导航菜单|Navigation menu|ナビゲーションメニュー'
+ let menuBtn:HTMLButtonElement|null=null
+ const setNavOpen=(open:boolean,restoreFocus=false)=>{
+  nav.classList.toggle('open',open)
+  menuBtn?.setAttribute('aria-expanded',String(open))
+  if(open){
+   const target=nav.querySelector<HTMLElement>('.active,button')
+   target?.focus({preventScroll:true})
+  }else if(restoreFocus&&menuBtn?.isConnected){
+   menuBtn.focus({preventScroll:true})
+  }
+ }
+ menuBtn=btn('☰',()=>setNavOpen(!nav.classList.contains('open')),'mobile icon',navMenuLabel)
+ menuBtn.setAttribute('aria-controls','shell-nav')
+ menuBtn.setAttribute('aria-expanded','false')
+ nav.addEventListener('click',ev=>{
+  if(ev.target instanceof Element&&ev.target.closest('button')&&nav.classList.contains('open'))setNavOpen(false)
+ },{signal})
+ window.addEventListener('keydown',ev=>{
+  if(ev.key==='Escape'&&nav.classList.contains('open')&&!document.querySelector('dialog[open]')){
+   ev.preventDefault()
+   setNavOpen(false,true)
+  }
+ },{signal})
+ document.addEventListener('click',ev=>{
+  if(!nav.classList.contains('open'))return
+  const target=ev.target instanceof Node?ev.target:null
+  if(target&&(nav.contains(target)||menuBtn?.contains(target)))return
+  setNavOpen(false)
+ },{signal})
+ const top=h('header','row top',menuBtn,logo(),searchBox,uploadBtn,bell,profileBtn)
  const bottom=h('nav','bottom mobile',...['files','recent','links','settings'].map(k=>link(views[k]||sections[k],k,page===k?'active':'')))
  let body:HTMLElement
  if(isAdmin)body=lazyMount(async s=>(await lazyChunk(()=>import('./admin'))).admin(key,s),signal)

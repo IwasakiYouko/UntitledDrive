@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {supported} from './channels'
 import {api,id,list,patch,post,query,response,type Data} from './api'
-import {btn,card,copy,date,div,empty,facts,fail,field,form,h,hint,input,labels,link,load,message,modal,row,select,size,state,statusName,t,title,toast,type Child} from './ui'
+import {btn,card,closeText,copy,date,div,empty,facts,fail,field,form,h,hint,input,labels,link,load,message,modal,row,select,size,state,statusName,t,title,toast,type Child} from './ui'
 
 const backupPath='/admin/backup'
 export const limits:Record<string,[number,number]>={
@@ -112,11 +112,17 @@ export function backups(signal?:AbortSignal){
   }
   return null
  }
- const focusSnapshot=(sid:string,role:'pick'|'verify'|'recovery'='pick')=>{
+ const snapBadge=(st:string)=>{
+  const label=t(states[st]||st)
+  if(st==='ready')return h('span','stateTag poolTag','✓ '+label)
+  if(st==='failed')return h('span','stateTag bad poolTag','! '+label)
+  return h('span','stateTag warn poolTag','↻ '+label)
+ }
+ const focusSnapshot=(sid:string,role:'pick'|'verify'|'recovery'='pick',preventScroll=false)=>{
   const cardEl=sid?snapshotCard(sid):null
   const target=cardEl?.querySelector<HTMLElement>(`[data-snap-role="${role}"]`)||cardEl?.querySelector<HTMLElement>('[data-snap-role="pick"]')
   if(!target)return false
-  target.focus()
+  target.focus(preventScroll?{preventScroll:true}:undefined)
   return true
  }
  const renderGuide=()=>{
@@ -153,7 +159,7 @@ export function backups(signal?:AbortSignal){
    guide.replaceChildren(
     title('所选快照暂不可用|Selected snapshot not ready|選択中のスナップショットは利用不可です'),
     alertBox,
-    row(h('strong','wrap',date(chosen.createdAt)),hint(stLabel),hint(size(chosen.size))),
+    row(h('strong','wrap',date(chosen.createdAt)),snapBadge(String(chosen.status||'')),hint(size(chosen.size))),
     chosen.error&&h('p','error',String(chosen.error)),
     h('code','wrap',String(chosen.id)),
     row(clearBtn)
@@ -168,7 +174,7 @@ export function backups(signal?:AbortSignal){
   clearBtn.dataset.guideRole='clear'
   guide.replaceChildren(
    row(title('已选快照恢复说明|Selected snapshot recovery instructions|選択中スナップショットの復旧手順'),h('span','stateTag','✓ '+t('已选快照|Selected|選択中'))),
-   row(h('strong','wrap',date(chosen.createdAt)),hint(states[chosen.status]||chosen.status),hint(size(chosen.size)),hint(chosen.verifiedAt?t('上次校验|Last verified|最終検証')+' · '+date(chosen.verifiedAt):t('尚未记录校验时间|Not yet verified|未検証'))),
+   row(h('strong','wrap',date(chosen.createdAt)),snapBadge(String(chosen.status||'')),hint(size(chosen.size)),hint(chosen.verifiedAt?t('上次校验|Last verified|最終検証')+' · '+date(chosen.verifiedAt):t('尚未记录校验时间|Not yet verified|未検証'))),
    ...recoveryHints(),
    h('code','wrap',sid),
    row(copyBtn,clearBtn)
@@ -196,7 +202,6 @@ export function backups(signal?:AbortSignal){
   }
   const nodes=snapshots.map(r=>{
    const sid=String(r.id),ready=r.status==='ready',isSelected=ready&&selectedId===sid
-   const statusText=states[r.status]||String(r.status||'')
    const pick=btn(isSelected?'✓ 已选用于恢复说明|✓ Selected for recovery|✓ 復旧手順用に選択中':'○ 选择查看恢复说明|○ Select for recovery|○ 復旧手順用に選択',()=>{if(!ready)return;selectSnapshot(sid)},'snapPick '+(isSelected?'selected':'outline'))
    pick.setAttribute('role','radio')
    pick.setAttribute('aria-checked',isSelected?'true':'false')
@@ -220,17 +225,23 @@ export function backups(signal?:AbortSignal){
    verify.dataset.snapRole='verify'
    verify.addEventListener('click',e=>e.stopPropagation())
    const recovery=btn('恢复说明|Recovery instructions|復旧手順',()=>{
-    modal('恢复到空实例|Restore to an empty instance|空のインスタンスに復旧',
-     row(h('strong','wrap',date(r.createdAt)),hint(statusText),hint(size(r.size)),hint(r.verifiedAt?t('上次校验|Last verified|最終検証')+' · '+date(r.verifiedAt):t('尚未记录校验时间|Not yet verified|未検証'))),
+    const dlg=modal('恢复到空实例|Restore to an empty instance|空のインスタンスに復旧',
+     row(h('strong','wrap',date(r.createdAt)),snapBadge(String(r.status||'')),hint(size(r.size)),hint(r.verifiedAt?t('上次校验|Last verified|最終検証')+' · '+date(r.verifiedAt):t('尚未记录校验时间|Not yet verified|未検証'))),
      ...recoveryHints(),
-     h('code','wrap',sid),btn('复制快照编号|Copy snapshot ID|IDをコピー',()=>copy(sid)))
-   })
+     h('code','wrap',sid))
+    dlg.dataset.customFocus='1'
+    dlg.append(row(btn('复制快照编号|Copy snapshot ID|IDをコピー',()=>copy(sid),'primary'),btn(closeText,()=>dlg.close(),'end outline')))
+    dlg.addEventListener('close',()=>{if(!focusSnapshot(sid,'recovery',true))refreshBtn.focus({preventScroll:true})},{once:true})
+   },'outline')
    recovery.dataset.snapRole='recovery'
    recovery.addEventListener('click',e=>e.stopPropagation())
    const selBadge=isSelected?h('span','stateTag','✓ '+t('已选|Selected|選択中')):null
    const snapCard=card(
-    row(title(date(r.createdAt)),hint(statusText),hint(size(r.size)),selBadge),
+    row(title(date(r.createdAt)),snapBadge(String(r.status||'')),hint(size(r.size)),selBadge),
     r.verifiedAt?hint(t('上次校验|Last verified|最終検証')+' · '+date(r.verifiedAt)):ready&&hint('尚未记录校验时间|Not yet verified|未検証'),
+    !ready&&hint(r.status==='failed'
+     ?'该快照备份失败，暂不可用于恢复。|This snapshot failed and cannot be used for recovery.|このスナップショットは失敗したため復旧には使用できません。'
+     :'该快照尚未完成校验，变为「可用」后才可用于恢复。|This snapshot is not ready yet; it can be selected for recovery once Ready.|このスナップショットは未完了です。「利用可能」になると復旧用に選択できます。'),
     r.error&&h('p','error',String(r.error)),
     ready&&row(pick,verify,recovery)
    )
@@ -287,7 +298,7 @@ export function backups(signal?:AbortSignal){
    :t(states[result.status]||result.status))
   await update(false)
  },'primary')
- const refreshBtn=btn('刷新|Refresh|更新',()=>update(false))
+ const refreshBtn=btn('刷新|Refresh|更新',()=>update(false),'outline')
  signal?.addEventListener('abort',()=>{disposed=true;clearTimer();requestSeq++})
  area.append(autoBar,listBox,guide)
  renderGuide()
@@ -823,6 +834,7 @@ export function transfers(poolId=''){
  return rows.length?rows.map(r=>card(facts(r))):[hint(empty)]
  })
  filter.onchange=update
- modal(transfersLabel,hint('按最近更新显示最多 500 条。|Up to 500 latest updates.|最新500件を表示します。'),row(filter,btn('刷新|Refresh|更新',update)),results)
+ const d=modal(transfersLabel,hint('按最近更新显示最多 500 条。|Up to 500 latest updates.|最新500件を表示します。'),row(filter,btn('刷新|Refresh|更新',update,'outline')),results)
+ d.append(row(btn(closeText,()=>d.close(),'end outline')))
  void update()
 }

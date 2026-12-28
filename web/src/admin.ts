@@ -3,7 +3,7 @@ import {ApiError,localURL, api, post, patch, del, list, id, query, type Data} fr
 import {
   h, div, row, card, btn, link, form, input, select, field,
   itemField, title, hint, t, lang, state, toast, fail, load, modal, ask, message,
-  copy, facts, date, size, pages, labels, statusName, save, remove, back, empty,
+  copy, facts, date, size, pages, labels, statusName, closeText, save, remove, back, empty,
   retry, done, refresh, userAvatar, adminPages, normalizeLangCode,
   saveProxyWarn, readProxyWarn, clearProxyWarn, hasSetupOutcomeHint,
   lazyChunk, lazyMount, type PageLang, type Child, type Action
@@ -618,6 +618,7 @@ function showRetireBlockedModal(pool:Data,retire:Data){
   retireReadinessBox(pool,retire,true,()=>dlg?.close()),
   hint('系统不提供强制退池或未经批准的清账入口；请在完成上述前置条件后刷新再试。|Force retirement and unapproved ledger clearing are not permitted. Complete the steps above, refresh, and retry.|強制削除や未承認の強制消込は提供しません。上記を解消してから更新し再試行してください。')
  )
+ dlg.append(row(btn(closeText,()=>dlg?.close(),'end outline')))
  return dlg
 }
 function poolSummaryCard(summary:Data){
@@ -1854,7 +1855,7 @@ async function editPool(p?:Data){
  }
  const box=div(),d=modal(adminPages.pools,box),draft:Data={budget:0,weight:1,status:'active'}
  const steps=['存储类型|Driver|ドライバー','名称和位置|Name and location|名前と場所','容量与权重|Capacity and weight|容量と重み','检查可用空间|Check available space|空き容量の確認','确认启用|Enable pool|有効化']
- const show=(n:number):void=>{
+ const show=(n:number,moveFocus=false):void=>{
  const fields:Child[]=[]
  const remote=draft.driver?.startsWith('profile-')
  if(!n)fields.push(field(labels.driver,select('driver',choices,draft.driver)))
@@ -1885,14 +1886,16 @@ async function editPool(p?:Data){
  void load(check,async()=>[facts(await api('/admin/hardware'))])
  }
  if(n===4)fields.push(facts(remote?Object.fromEntries(Object.entries(draft).filter(([k])=>k!=='status')):draft),remote?hint('数据将发送到此远端位置。请确认站点有权使用该存储。|Data will be sent to this remote storage. Confirm authorization before enabling it.|データは接続先に送信されます。利用権限を確認してください。'):draft.status==='readonly'?hint('将以只读模式创建（不承接新上传）。创建后请复制服务端分配的池编号，按 deploy/README.md 接入独立卷并验证通过后再改为读写。|Will be created read-only (no new uploads). Copy the server-assigned pool ID afterwards, attach the volume per deploy/README.md, and verify before switching to Active.|読み取り専用で作成されます（新規アップロード対象外）。作成後に割り当てられたプールIDをコピーし、deploy/README.md に沿って接続・検証してから有効化してください。'):hint('将立即作为活跃本地池启用，不影响当前在途上传。|Will be enabled immediately as an active local pool without interrupting in-flight uploads.|アクティブなローカルプールとして即時有効化され、進行中のアップロードは中断されません。'))
- box.replaceChildren(hint((n+1)+' / 5'),title(steps[n]),form(n===4?steps[4]:'下一步|Next|次へ',async v=>{
+ const stepTitle=title(steps[n])
+ stepTitle.tabIndex=-1
+ box.replaceChildren(hint((n+1)+' / 5'),stepTitle,form(n===4?steps[4]:'下一步|Next|次へ',async v=>{
  if(n===2&&remote&&v.budget<1)throw Error(t('请输入有效的远端预算|Enter a positive budget|正の容量を入力してください'))
  Object.assign(draft,v)
  if(n===3){
  const {free}=await api('/admin/hardware')
  if(!remote&&draft.status!=='readonly'&&draft.budget>free)throw Error(t('预算超过可用空间|Insufficient free space|容量不足'))
  }
- if(n<4)return show(n+1)
+ if(n<4)return show(n+1,true)
  const payload=remote?Object.fromEntries(Object.entries(draft).filter(([k])=>k!=='status')):draft
  let created:Data|null=null
  try{created=await post('/admin/pools',payload)}
@@ -1907,13 +1910,16 @@ async function editPool(p?:Data){
  d.close();await refresh()
  if(!remote&&draft.status==='readonly'&&created?.id){
   const newId=String(created.id)
-  queueMicrotask(()=>modal('已创建只读本地池（待接入独立卷）|Read-only local pool created|読み取り専用ローカルプール作成完了',
-   hint('服务端已分配池编号，且当前为只读（不承接新写入）。请按 deploy/README.md 将该池 .drive 移至第二块硬盘并在 compose.override.yml 中绑定挂载至容器内对应路径后重建 drive，再核对挂载身份与执行「检测」。|Pool ID assigned in read-only mode (no new writes). Follow deploy/README.md to move .drive onto the second disk, bind-mount the container path in compose.override.yml, recreate drive, then verify mount identity and run Probe.|プールIDが読み取り専用で割り当てられました。deploy/README.md に沿って .drive を2台目のディスクへ移動し compose.override.yml でバインドマウント、drive 再作成後にマウント種別と「確認」を検証してください。'),
-   h('code','wrap','BULK_DIR/'+newId),
-   row(btn('复制池编号|Copy pool ID|プールIDをコピー',()=>copy(newId),'primary'))
-  ))
+  queueMicrotask(()=>{
+   const doneDlg=modal('已创建只读本地池（待接入独立卷）|Read-only local pool created|読み取り専用ローカルプール作成完了',
+    hint('服务端已分配池编号，且当前为只读（不承接新写入）。请按 deploy/README.md 将该池 .drive 移至第二块硬盘并在 compose.override.yml 中绑定挂载至容器内对应路径后重建 drive，再核对挂载身份与执行「检测」。|Pool ID assigned in read-only mode (no new writes). Follow deploy/README.md to move .drive onto the second disk, bind-mount the container path in compose.override.yml, recreate drive, then verify mount identity and run Probe.|プールIDが読み取り専用で割り当てられました。deploy/README.md に沿って .drive を2台目のディスクへ移動し compose.override.yml でバインドマウント、drive 再作成後にマウント種別と「確認」を検証してください。'),
+    h('code','wrap','BULK_DIR/'+newId)
+   )
+   doneDlg.append(row(btn('复制池编号|Copy pool ID|プールIDをコピー',()=>copy(newId),'primary'),btn(closeText,()=>doneDlg.close(),'end outline')))
+  })
  }
- },...fields),n>0?btn(back,()=>show(n-1)):'')
+ },...fields),n>0?btn(back,()=>show(n-1,true),'outline'):'')
+ if(moveFocus){d.scrollTop=0;stepTitle.focus({preventScroll:true})}
  }
  show(0)
 }
@@ -1936,8 +1942,9 @@ function nodeEnrollments(){
    else if(r.status==='issued'||r.status==='approved')ops.append(btn('撤销|Revoke|取り消す',()=>ask('撤销|Revoke|取り消す',String(r.nodeId||r.profile),async()=>{await del(path);await update();await refresh()}),'danger'))
    return card(row(h('strong','wrap',String(r.nodeId||r.profile)),hint(statusName(String(r.status||'')))),facts(r),ops)
   }):[hint(empty)]
-  return [issue,row(btn('刷新|Refresh|更新',update)),...items]
+  return [issue,row(btn('刷新|Refresh|更新',update,'outline')),...items]
  })
+ d.append(row(btn(closeText,()=>d.close(),'end outline')))
  void update()
  return d
 }
@@ -1952,7 +1959,7 @@ function records(key:string){
  if(key==='users'&&root())ops.append(btn('批量协议权限|Batch permissions|権限の一括変更',()=>openPermissions([...chosen]),'outline'))
  if(key==='users')ops.append(btn(add,()=>editUser(),'primary'),link(adminPages.invites,'admin/invites','outline'))
  if(key==='invites')ops.append(btn(add,()=>run(()=>post(path)),'primary'))
- if(key==='pools'&&root())ops.append(link(adminPages.jobs,'admin/jobs','outline'),btn(transfersLabel,()=>transfers()),btn(nodeLabel,()=>nodeEnrollments(),'outline'),btn(add,()=>editPool(),'primary'),btn('驱动|Drivers|ドライバー',async()=>modal(labels.driver,...(await list('/admin/drivers')).map(facts))))
+ if(key==='pools'&&root())ops.append(link(adminPages.jobs,'admin/jobs','outline'),btn(transfersLabel,()=>transfers(),'outline'),btn(nodeLabel,()=>nodeEnrollments(),'outline'),btn(add,()=>editPool(),'primary'),btn('驱动|Drivers|ドライバー',async()=>{const d=modal(labels.driver,...(await list('/admin/drivers')).map(facts));d.append(row(btn(closeText,()=>d.close(),'end outline')))},'outline'))
  if(key==='jobs'&&root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>transfers()))
  void load(box,async()=>{
  let payload:Data|null=null
@@ -2010,7 +2017,7 @@ function records(key:string){
  bar.append(...jobActionButtons(r,state.refresh))
  }
  if(key==='pools'&&root()){
- bar.append(btn(transfersLabel,()=>transfers(r.id)),btn(edit,()=>editPool(r)),btn('检测|Probe|確認',async()=>{
+ bar.append(btn(transfersLabel,()=>transfers(r.id),'outline'),btn(edit,()=>editPool(r),'outline'),btn('检测|Probe|確認',async()=>{
   const res=await post(item+'/probe')
   const notes:Child[]=[]
   const ms=String(res.mountStatus||'')
@@ -2022,12 +2029,13 @@ function records(key:string){
   if(res.writeProbe==='skipped_readonly'){
    notes.push(hint('写入探测已按只读池规则跳过（未创建任何测试文件）。核对哨兵、挂载身份与容量无误后，请将池切为「读写」再执行一次「检测」验证实际写入权限。|Write probe skipped because the pool is read-only (no test file written). After confirming sentinel, mount identity, and capacity, switch to Active and run Probe again to verify real write permissions.|読み取り専用のため書き込みテストは省略されました（ファイル未作成）。マーカー・マウント種別・容量を確認後、「有効」へ切り替えて再度「確認」を実行し実書き込み権限を検証してください。'))
   }
-  modal('存储池检测结果|Pool probe result|ストレージプール確認結果',
+  const pd=modal('存储池检测结果|Pool probe result|ストレージプール確認結果',
    h('strong','wrap',String(r.name||r.id)+' · BULK_DIR/'+String(r.id)),
    facts(res),
    ...notes
   )
- }))
+  pd.append(row(btn(closeText,()=>pd.close(),'end outline')))
+ },'outline'))
  if(r.suspendedReason==='revoked')bar.append(hint('节点未审批或已撤销，请在节点登记中完成审批。|Node unapproved or revoked. Complete enrollment approval in Node enrollments.|ノードが未承認または取消済みです。ノード登録から承認してください。'))
  else if(r.failed>0||r.suspendedReason)bar.append(btn('重试远端传输|Retry transfers|転送を再試行',async()=>{
  const path=item+'/retry'
@@ -2036,7 +2044,7 @@ function records(key:string){
  if(!(e instanceof ApiError)||e.code!=='confirmation')throw e
  ask(retry,confirmRetry,()=>run(()=>post(path,{confirm:true})))
  }
- }))
+ },'outline'))
  const hasActiveMigrateBlock=activePoolJobs.some(j=>(j.kind==='migrate'||j.kind==='replicate')&&(j.source===r.id||j.target===r.id))
  if(rows.length>1){
   const writableTargets=rows.filter(x=>x!==r&&(typeof x.canWrite==='boolean'?x.canWrite:x.status==='active'&&!x.suspendedReason))
@@ -2062,7 +2070,7 @@ function records(key:string){
       state.refresh()
       queueMicrotask(()=>toast(t(queuedToast)))
      },field('目标存储池|Target pool|移行先プール',select('targetId',optMap),true)))
-    }))
+    },'outline'))
    }
   }
   if(!writableTargets.length&&!hasActiveMigrateBlock){
