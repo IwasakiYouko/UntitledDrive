@@ -47,7 +47,7 @@
 | 独立备份目录 | `HDD_BACKUP` | 示例 `/mnt/hdd/untitleddrive/backup`（建议独立备份卷如 `/mnt/backup/untitleddrive/backup`） | `drive:/var/lib/drive/backup`（`DRIVE_BACKUP=/var/lib/drive/backup`，`create_host_path: false`） | `0700`、`999:999`，与 `DRIVE_STATE`、`BULK_DIR` 互不重叠；定期备份默认关闭（DR-01），`compose.yml` 保留此挂载以兼容既有 `.env` 与旧卷；若与主程序状态目录或任一本地池同文件系统，向导与后台给出非阻断同盘告警（仅防误删、不防整盘故障） |
 | Nginx 临时缓冲 | `HDD_PROXY_TMP` | `/mnt/hdd/untitleddrive/proxy-tmp` | `proxy:/var/cache/nginx`（`create_host_path: false`） | 放 HDD 且须位于 `BULK_DIR` 之外，与 [nginx.conf](nginx.conf) `client_body_temp_path`/`proxy_temp_path` 一致 |
 
-在启动前于宿主机分别在 SSD 卷与 HDD 卷创建彼此不重叠的目录，并按 `DRIVE_UID:DRIVE_GID`（默认 `999:999`，与 `postgres:16` 的 `peer` 认证一致）收紧权限。**只读核对、防自动建目录与空目录边界**：
+在启动前于宿主机分别在 SSD 卷与 HDD 卷创建彼此不重叠的目录，并按 `DRIVE_UID:DRIVE_GID`（**须保持默认 `999:999`**，与 `postgres:16` 镜像固定 `postgres` 账号 UID/GID `999:999`、`unix_socket_permissions=0700` 及 Unix 套接字 `peer` 认证严格一致；切勿仅修改 `DRIVE_UID`/`DRIVE_GID` 偏离 `999:999`，否则首装或旧卷重启时 `drive` 将因套接字权限或 `peer` 认证失败而无法连库）收紧权限。**只读核对、防自动建目录与空目录边界**：
 - **严禁对已挂载、非空或路径未确认的目录执行 `chmod 0000` 或其他权限变更**（否则会直接改写已挂载硬盘根目录权限，影响现有数据访问）；
 - **区分「宿主路径不存在」与「挂载丢失但源路径已有空目录」**：
   - [compose.yml](compose.yml) 已对全部启用中的绑定挂载（`SSD_PGDATA`、`SSD_PG_PASSWORD_FILE`、`./nginx.conf`、`SSD_WEB`、`HDD_PROXY_TMP`、`SSD_BIN`、`SSD_STATE`、`HDD_BULK`、`HDD_BACKUP`）显式声明 `bind: { create_host_path: false }`（须使用支持 Compose 规范该字段的 Docker Compose v2）。只要源路径位于挂载点下至少一级（如 `/mnt/hdd/untitleddrive/bulk`、`/mnt/backup/untitleddrive/backup`）且未在父分区误建同名目录，磁盘未挂载导致**路径不存在**时，Docker 会直接拒绝启动容器，不会自动在根盘创建目录。
@@ -254,7 +254,7 @@ sudo tar -xzf web.tar.gz   -C /mnt/ssd/untitleddrive/web
 4. **静态走读：从空卷启动到超级管理员登录**：
    1. `postgres` 启动 -> 入口脚本读取 `/run/secrets/pg_init_password` 并切换至 `postgres`（UID `999`）-> `initdb --auth-local=peer --auth-host=reject` 初始化空 `PGDATA` 并追加 `host all all all reject` -> 临时实例在端口 `5432` 完成初始化并退出 -> 稳态 `postgres` 绑定 `/var/run/postgresql/.s.PGSQL.5433`（`0700`，无 TCP）-> 健康检查通过；
    2. `proxy` 绑定宿主 `127.0.0.1:8088:8088` 托管 `${SSD_WEB}`（`web.tar.gz`）并将 `/setup`、`/setup/`、`/api/upload/tus`、`/api/upload/tus/`、`/api/v1/`、`/d/` 转发至 `127.0.0.1:8080`（其中 `/setup` 无令牌/错令牌或安装完成后由后端直接返回真实 HTTP `404`，连续错 10 次锁定 15 分钟返回 `429`，未安装且持有效 `?token=` 时由后端返回 `X-Accel-Redirect: /_internal/index.html` 提供前端）；
-   3. `drive`（UID `999:999`）校验目录分离并生成 `0600` `master.key` -> 通过 Unix 套接字 `5433` 以 `peer` 认证连接 PostgreSQL -> 在单事务中按序执行 `001`–`004`（`schema_version` v1–v4）与 `storage_001`、`rls_001`、`assets_001`、`jobs_001`、`install_001`、`links_001`、`links_002`、`links_003`、`pages_001`、`space_001`、`audit_001`、`mail_001`、`links_004`、`pages_002`、`pages_003`、`repo_sync_001`、`links_005`、`links_006`（`storage_revision` v1–v18）迁移并创建 `default` 池 -> 检测到空用户表后在内存生成本次启动唯一安装令牌并打印日志 -> 监听 `127.0.0.1:8080`；
+   3. `drive`（UID `999:999`）校验目录分离并生成 `0600` `master.key` -> 通过 Unix 套接字 `5433` 以 `peer` 认证连接 PostgreSQL -> 在单事务中按序执行 `001`–`004`（`schema_version` v1–v4）与 `storage_001`、`rls_001`、`assets_001`、`jobs_001`、`install_001`、`links_001`–`006`、`pages_001`–`003`、`space_001`、`audit_001`、`mail_001`、`repo_sync_001`、`pools_002`、`pools_003`、`media_001`、`upload_001`、`shares_001`（`storage_revision` v1–v23）迁移并创建 `default` 池 -> 检测到空用户表后在内存生成本次启动唯一安装令牌并打印日志 -> 监听 `127.0.0.1:8080`；
    4. **获取最新有效安装令牌**（每次空库重启都会生成新令牌并使旧日志中的旧令牌失效，务必确认 `drive` 稳定运行后取最后一条）：
       ```bash
       docker compose logs drive | grep "setup token" | tail -n 1
@@ -273,10 +273,10 @@ sudo tar -xzf web.tar.gz   -C /mnt/ssd/untitleddrive/web
    docker compose exec drive /opt/drive/drive dr verify <快照ID> --yes
    ```
    若后续需要回退旧版本，不能直接降级数据库结构，必须按本节下方「逻辑快照恢复」用升级前通过校验的快照在全新空实例恢复。
-2. **停止应用、保留覆盖挂载并原子替换构建产物**：停止 `drive` 后分别以新版本的 GitHub Actions 产物原子替换 `${SSD_BIN}`（`drive.tar.gz`）与 `${SSD_WEB}`（`web.tar.gz`）。**升级或重建容器前务必确认**：
+2. **停止应用与代理、保留覆盖挂载并原子替换构建产物**：执行 `docker compose stop drive proxy` 停止 `drive` 与 `proxy`（保持 `postgres` 与数据卷原样不动），再分别以新版本的 GitHub Actions 产物原子替换 `${SSD_BIN}`（`drive.tar.gz`）与 `${SSD_WEB}`（`web.tar.gz`）——若通过目录 `mv` 替换整个 `${SSD_BIN}` 或 `${SSD_WEB}`，必须配合停止/重建容器，切勿仅停 `drive` 而让运行中的 `proxy` 继续持有旧 `${SSD_WEB}` 绑定挂载的目录 inode。**升级或重建容器前务必确认**：
    - `deploy/.env` 中的 `SSD_PGDATA`、`SSD_STATE`、`HDD_BULK`、`HDD_BACKUP` 路径与升级前完全一致；先以只读 `mountpoint -q` 与 `findmnt` 核对宿主机所有已配置的 HDD / 独立备份盘 / 额外本地池均已挂载，**任一项核对失败立即停止、禁止执行 `docker compose up -d`**（`create_host_path: false` 仅阻止缺失路径自动建目录，无法识别已有空目录；不得指望 `chmod 0000` 阻断特权 Docker 服务，也切勿改写已挂载目录权限）；
-   - 若使用了 `deploy/compose.override.yml`（额外本地池 `/var/lib/drive/bulk/<pool-id>`、`default` 独立子挂载、`FAST_DIR` 或 `DRIVE_POOLS`），升级替换模板时必须保留该覆盖文件；在 `deploy/` 目录执行 `docker compose up -d`（若显式传入 `-f`，必须同时写 `-f compose.yml -f compose.override.yml`，切勿遗漏覆盖文件导致子池挂载脱落、已存数据不可见；若同步更新了 `proxy` 配置或镜像，须执行 `docker compose up -d --force-recreate proxy drive`）。
-   - 启动时 `drive` 会先核对 `${SSD_STATE}/master.key` 与数据库 `installation` 匹配，再在同一事务内按序执行幂等迁移（`001`–`004` 即 `schema_version` v1–v4，以及 `storage_001`、`rls_001`、`assets_001`、`jobs_001`、`install_001`、`links_001`–`006`、`pages_001`–`003`、`space_001`、`audit_001`、`mail_001`、`repo_sync_001` 即 `storage_revision` v1–v18）；重复重启不二次迁移，任一步失败整体回滚。
+   - 若使用了 `deploy/compose.override.yml`（额外本地池 `/var/lib/drive/bulk/<pool-id>`、`default` 独立子挂载、`FAST_DIR` 或 `DRIVE_POOLS`），升级替换模板时必须保留该覆盖文件；在 `deploy/` 目录执行 `docker compose up -d --force-recreate proxy drive` 使 `proxy` 与 `drive` 同步挂接至新的 `${SSD_WEB}`/`${SSD_BIN}` inode 并共享同一网络命名空间（若显式传入 `-f`，必须同时写 `-f compose.yml -f compose.override.yml`，切勿遗漏覆盖文件导致子池挂载脱落、已存数据不可见）。
+   - 启动时 `drive` 会先核对 `${SSD_STATE}/master.key` 与数据库 `installation` 匹配，再在同一事务内按序执行幂等迁移（`001`–`004` 即 `schema_version` v1–v4，以及 `storage_001`、`rls_001`、`assets_001`、`jobs_001`、`install_001`、`links_001`–`006`、`pages_001`–`003`、`space_001`、`audit_001`、`mail_001`、`repo_sync_001`、`pools_002`、`pools_003`、`media_001`、`upload_001`、`shares_001` 即 `storage_revision` v1–v23）；重复重启不二次迁移，任一步失败整体回滚。
    - **存量数据与页面保护**：原地升级自动将旧明文分享链接迁移为哈希与加密密文以保持原有有效链接可用；**已发布的隐私政策、服务条款、关于与运营者正文原样保留**，不会被软件内置文案自动覆盖（若后续版本真正更新了 `privacy`/`terms` 内置默认正文，后台 A1/A8 将仅向超级管理员展示离线差异并由其显式选择「使用新正文」或「保持现有正文」，首次安装与未发布页面不误报）；历史存量用户的 `accepted_terms_version` 保持 `NULL`，不会推定同意、不会强制老用户重新同意或锁定账号。
 3. **升级后只读核验**：启动就绪后执行 `docker compose exec drive /opt/drive/drive fsck`（或针对本地多盘分池执行 `fsck --pool <pool-id>`）确认哨兵与对象一致。
 4. **旧 `node` 节点池升级准备**：若升级前已有 `driver="node"` 池，须按 [docs/backend.md](../docs/backend.md) 完成正规登记审批（签发一次性码 -> 节点提交指纹 -> 超级管理员核对指纹批准）；未获批前新远端访问与转存会被阻断，严禁改库绕过审批。
