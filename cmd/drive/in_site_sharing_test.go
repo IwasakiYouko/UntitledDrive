@@ -591,6 +591,7 @@ func TestInSiteShareOptionalNoteValidationIsolationAuditAndBackupRestore(t *test
 	if d.one("select v from storage_revision where v=23") == nil {
 		t.Fatal("expected storage_revision=23 for shares_001.sql")
 	}
+	_ = seedUserSession(d, "shn-sa", "superadmin", 64<<20)
 	cookieA := seedUserSession(d, "shn-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "shn-b", "user", 64<<20)
 	cookieD := seedUserSession(d, "shn-d", "user", 64<<20)
