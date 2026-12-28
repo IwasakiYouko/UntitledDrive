@@ -1,0 +1,1277 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha1"
+	_ "embed"
+	"encoding/base32"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+func (d *db) settings(s string) M {
+	v, ok := require(d.one("select vals from settings where section=$1", s))["vals"].(map[string]any)
+	if !ok {
+		bad()
+	}
+	return v
+}
+
+const userFields = `id,username,display_name "displayName",role,status,email,verified,quota,coalesce(pool,'') "poolId",preferences,totp<>'' totp,avatar_id<>'' "hasAvatar",case when avatar_id<>'' then '/api/v1/users/'||id||'/avatar?v='||avatar_id else '' end "avatarUrl",accepted_terms_version "acceptedTermsVersion",accepted_terms_at "acceptedTermsAt",accepted_terms_lang "acceptedTermsLang",created "createdAt",(select coalesce(sum(b.size),0) from files f join versions v on v.file=f.id join blobs b on v.blob=b.id where f.owner=users.id) used`
+
+func (d *db) user(uid string) M {
+	return require(d.one("select "+userFields+" from users where id=$1", uid))
+}
+func password(p string, u M) string {
+	n := utf8.RuneCountInString(p)
+	if n < 10 || n > 128 || strings.EqualFold(p, u.s("displayName")) || strings.EqualFold(p, u.s("username")) || strings.EqualFold(p, u.s("email")) || regexp.MustCompile("(?i)^(password[0-9]*|1234567890|qwertyuiop|(.){0,1}123456789)$").MatchString(p) {
+		fail(400, "password", "请使用 10 至 128 个字符的非弱密码")
+	}
+	return passwordOp(p, "")
+}
+func (c *request) create(role, status string) M {
+	return c.createWithTerms(role, status, nil, "")
+}
+func (c *request) createWithTerms(role, status string, termsVer *int64, termsLang string) M {
+	m := c.data
+	name := strings.TrimSpace(m.s("username"))
+	if m.s("email") != "" {
+		address(m.s("email"))
+	}
+	if !regexp.MustCompile(`^[\pL\pN_.-]{1,64}$`).MatchString(name) {
+		bad()
+	}
+	quota := c.settings("auth").n("defaultQuota")
+	if c.path == "/admin/users" && m.has("quota") {
+		quota = m.n("quota")
+		if quota < 0 {
+			bad()
+		}
+	}
+	uid := id()
+	if termsVer != nil {
+		c.rows("insert into users(id,username,display_name,password,email,role,status,quota,accepted_terms_version,accepted_terms_at,accepted_terms_lang) values($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),$10)",
+			uid, name, fallback(m.s("displayName"), name), password(m.s("password"), m), m.s("email"), role, status, quota, *termsVer, termsLang)
+	} else {
+		c.rows("insert into users(id,username,display_name,password,email,role,status,quota) values($1,$2,$3,$4,$5,$6,$7,$8)",
+			uid, name, fallback(m.s("displayName"), name), password(m.s("password"), m), m.s("email"), role, status, quota)
+	}
+	c.audit("create", uid)
+	return c.user(uid)
+}
+func (c *request) login(uid, method string) M { return c.startSession(uid, method, false) }
+func (c *request) startSession(uid, method string, second bool) M {
+	u := c.user(uid)
+	if u.s("status") != "active" {
+		deny()
+	}
+	if u.b("totp") && !second {
+		t := id()
+		c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'totp',$2,$3,now()+interval '5 minutes')", digest(t), uid, method)
+		c.status = 202
+		return M{"challengeId": t}
+	}
+	t := id()
+	c.rows("delete from sessions where id=$1 or expires<=now()", c.sid)
+	c.rows("insert into sessions(id,digest,uid,agent,method,expires) values($1,$2,$3,left($4,200),$5,now()+interval '7 days')", id(), digest(t), uid, c.r.UserAgent(), method)
+	c.set("drive", t, 604800)
+	c.uid = uid
+	c.audit("login", uid)
+	return u
+}
+
+var rates = map[string][]time.Time{}
+var rateLock sync.Mutex
+
+func limit(k string, n int) {
+	rateLock.Lock()
+	defer rateLock.Unlock()
+	a := rates[k]
+	for len(a) > 0 && time.Since(a[0]) > time.Minute {
+		a = a[1:]
+	}
+	if len(a) >= n {
+		fail(429, "limited", "稍后再试")
+	}
+	rates[k] = append(a, time.Now())
+}
+func (c *request) recent() {
+	if c.one("select id from sessions where id=$1 and renewed>now()-interval '10 minutes'", c.sid) == nil {
+		fail(403, "reauth", "请重新验证")
+	}
+}
+func (c *request) checkPassword(p string) {
+	limit("password", 16)
+	u := c.one("select password from users where id=$1", c.uid)
+	if !verify(p, u.s("password")) {
+		deny()
+	}
+}
+//go:embed migrations/install_001.sql
+var installMigration string
+
+func (d *db) installSchema() {
+	if d.one("select v from storage_revision where v=5") == nil {
+		d.rows(installMigration)
+		d.rows("insert into storage_revision values(5)")
+	}
+}
+
+func recordSetupFailure(setupKey string) {
+	d := connect()
+	defer d.close()
+	d.rows("BEGIN")
+	until := time.Now().Add(15 * time.Minute).UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	d.rows(`insert into login_attempts(subject,failures,until_at,next_at) values($1,1,$2,$3)
+		on conflict(subject) do update set
+			failures=case when login_attempts.until_at<=now() then 1 else login_attempts.failures+1 end,
+			until_at=excluded.until_at,
+			next_at=case when (case when login_attempts.until_at<=now() then 1 else login_attempts.failures+1 end)>=10 then excluded.until_at else excluded.next_at end`,
+		setupKey, until, now)
+	d.rows("COMMIT")
+}
+
+func (c *request) verifySetupToken(tok string, invalidStatus int) {
+	reject := func() {
+		if invalidStatus == 404 {
+			missing()
+		}
+		deny()
+	}
+	if token == "" || c.one("select id from users limit 1") != nil {
+		reject()
+	}
+	setupKey := "setup:" + c.peerKey()
+	att := c.getAttempt(setupKey)
+	if time.Now().Before(att.next) {
+		fail(429, "limited", "验证失败次数过多，请稍后再试")
+	}
+	if !hmac.Equal([]byte(token), []byte(tok)) {
+		recordSetupFailure(setupKey)
+		reject()
+	}
+	if att.count > 0 {
+		c.rows("delete from login_attempts where subject=$1", setupKey)
+	}
+}
+
+func (c *request) setupEntry() any {
+	if c.method != "GET" || c.path != "/_public_setup" {
+		missing()
+	}
+	c.verifySetupToken(c.q("token"), 404)
+	c.after = func() {
+		c.w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		c.w.Header().Set("Cache-Control", "private, no-store")
+		c.w.Header().Set("X-Accel-Redirect", "/_internal/index.html")
+		c.w.WriteHeader(200)
+	}
+	return nil
+}
+
+func (c *request) loadSetupProgress(tok string) M {
+	row := c.one("select step,draft from install_state where singleton and completed_at is null and token_digest=$1", digest(tok))
+	if row == nil {
+		return nil
+	}
+	draft, _ := row["draft"].(map[string]any)
+	if draft == nil {
+		draft = M{}
+	}
+	rev := M(draft).n("_rev")
+	if rev < 1 {
+		rev = 1
+	}
+	out := M{
+		"step":            row.n("step"),
+		"version":         rev,
+		"siteName":        "",
+		"registration":    false,
+		"approval":        true,
+		"backup":          false,
+		"intervalHours":   int64(24),
+		"retainDays":      int64(14),
+		"hardwareProfile": "",
+		"benchSkipped":    false,
+	}
+	if v, ok := draft["siteName"].(string); ok {
+		out["siteName"] = v
+	}
+	if v, ok := draft["registration"].(bool); ok {
+		out["registration"] = v
+	}
+	if v, ok := draft["approval"].(bool); ok {
+		out["approval"] = v
+	}
+	if v, ok := draft["backup"].(bool); ok {
+		out["backup"] = v
+	}
+	if v, ok := draft["benchSkipped"].(bool); ok {
+		out["benchSkipped"] = v
+	}
+	if v, ok := draft["hardwareProfile"].(string); ok && (v == "" || isValidHardwareProfileID(v)) {
+		out["hardwareProfile"] = v
+	}
+	if v := M(draft).n("intervalHours"); v >= 1 && v <= 168 {
+		out["intervalHours"] = v
+	}
+	if v := M(draft).n("retainDays"); v >= 1 && v <= 365 {
+		out["retainDays"] = v
+	}
+	return out
+}
+
+func (c *request) saveSetupProgress(tok string, m M) M {
+	for k := range m {
+		switch k {
+		case "token", "step", "version", "siteName", "registration", "approval", "backup", "intervalHours", "retainDays", "hardwareProfile", "benchSkipped":
+		default:
+			bad()
+		}
+	}
+	if !m.has("step") || m["step"] == nil {
+		bad()
+	}
+	step := m.n("step")
+	if step < 0 || step > 5 {
+		bad()
+	}
+	cur := c.loadSetupProgress(tok)
+	var curRev, curStep int64
+	if cur != nil {
+		curRev = cur.n("version")
+		curStep = cur.n("step")
+	}
+	if m.has("version") {
+		if m["version"] == nil {
+			bad()
+		}
+		ver := m.n("version")
+		if ver < 0 {
+			bad()
+		}
+		if ver != curRev {
+			conflict()
+		}
+	} else if cur != nil && step < curStep {
+		conflict()
+	}
+	if cur == nil {
+		cur = M{
+			"siteName":        "",
+			"registration":    false,
+			"approval":        true,
+			"backup":          false,
+			"intervalHours":   int64(24),
+			"retainDays":      int64(14),
+			"hardwareProfile": "",
+			"benchSkipped":    false,
+		}
+	}
+	if m.has("siteName") {
+		raw, ok := m["siteName"].(string)
+		if !ok {
+			bad()
+		}
+		sn := strings.TrimSpace(raw)
+		if utf8.RuneCountInString(sn) > 80 {
+			bad()
+		}
+		cur["siteName"] = sn
+	}
+	if m.has("hardwareProfile") {
+		raw, ok := m["hardwareProfile"].(string)
+		if !ok || (raw != "" && !isValidHardwareProfileID(raw)) {
+			bad()
+		}
+		cur["hardwareProfile"] = raw
+	}
+	for _, bk := range []string{"registration", "approval", "backup", "benchSkipped"} {
+		if m.has(bk) {
+			bv, ok := m[bk].(bool)
+			if !ok {
+				bad()
+			}
+			cur[bk] = bv
+		}
+	}
+	if m.has("intervalHours") {
+		if m["intervalHours"] == nil {
+			bad()
+		}
+		iv := m.n("intervalHours")
+		if iv < 1 || iv > 168 {
+			bad()
+		}
+		cur["intervalHours"] = iv
+	}
+	if m.has("retainDays") {
+		if m["retainDays"] == nil {
+			bad()
+		}
+		rv := m.n("retainDays")
+		if rv < 1 || rv > 365 {
+			bad()
+		}
+		cur["retainDays"] = rv
+	}
+	nextRev := curRev + 1
+	draft := M{
+		"_rev":            nextRev,
+		"siteName":        cur["siteName"],
+		"registration":    cur["registration"],
+		"approval":        cur["approval"],
+		"backup":          cur["backup"],
+		"intervalHours":   cur["intervalHours"],
+		"retainDays":      cur["retainDays"],
+		"hardwareProfile": cur["hardwareProfile"],
+		"benchSkipped":    cur["benchSkipped"],
+	}
+	c.rows(`insert into install_state(singleton,token_digest,step,draft,updated,completed_at)
+		values(true,$1,$2,$3::jsonb,now(),null)
+		on conflict(singleton) do update set
+			token_digest=excluded.token_digest,
+			step=case when install_state.token_digest=excluded.token_digest then greatest(install_state.step,excluded.step) else excluded.step end,
+			draft=excluded.draft,
+			updated=now(),
+			completed_at=null`, digest(tok), step, jsonStr(draft))
+	return c.loadSetupProgress(tok)
+}
+
+var knownDriveEnv = map[string]bool{
+	"DRIVE_STATE":        true,
+	"DRIVE_BACKUP":       true,
+	"DRIVE_RECOVERY":     true,
+	"DRIVE_PG_SOCKET":    true,
+	"DRIVE_PG_PORT":      true,
+	"DRIVE_PG_DATABASE":  true,
+	"DRIVE_PORT":              true,
+	"DRIVE_ORIGIN":            true,
+	"DRIVE_PROXY_PORT":        true,
+	"DRIVE_TRUST_LOCAL_PROXY": true,
+	"DRIVE_UID":          true,
+	"DRIVE_GID":          true,
+	"DRIVE_POOLS":        true,
+	"DRIVE_VENDORS":      true,
+	"DRIVE_CAPTCHA":      true,
+	"DRIVE_SMTP":         true,
+	"DRIVE_FROM":         true,
+	"DRIVE_OAUTH_BASE":   true,
+	"DRIVE_OAUTH_CLIENT": true,
+	"DRIVE_OAUTH_SECRET": true,
+	"DRIVE_OAUTH_SUB":    true,
+	"DRIVE_OIDC":         true,
+}
+
+func ignoredEnvSwitches() []string {
+	names := []string{}
+	for _, entry := range os.Environ() {
+		name, _, ok := strings.Cut(entry, "=")
+		if !ok || !strings.HasPrefix(name, "DRIVE_") || knownDriveEnv[name] {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func fsTypeName(magic int64) string {
+	if magic == 0 {
+		return "unknown"
+	}
+	switch uint64(magic) & 0xffffffff {
+	case 0xef53:
+		return "ext4/ext3/ext2"
+	case 0x58465342:
+		return "xfs"
+	case 0x9123683e:
+		return "btrfs"
+	case 0x2fc12fc1:
+		return "zfs"
+	case 0x01021994:
+		return "tmpfs"
+	case 0x794c7630:
+		return "overlayfs"
+	case 0x6969:
+		return "nfs"
+	case 0xff534d42, 0xfe534d42:
+		return "smb"
+	case 0x65735546:
+		return "fuse"
+	case 0xf2f52010:
+		return "f2fs"
+	case 0xca451a4e:
+		return "bcachefs"
+	case 0x4d44:
+		return "vfat"
+	case 0x5346544e, 0x7366746e:
+		return "ntfs"
+	default:
+		return fmt.Sprintf("0x%x", uint64(magic))
+	}
+}
+
+func (c *request) checkMasterKeyEnv() (string, string, M) {
+	if box == nil {
+		return "fail", "unloaded", M{}
+	}
+	stateDir := resolvedStateDir()
+	if stateDir == "" {
+		return "unknown", "state_env_unset", M{}
+	}
+	dir, err := filepath.EvalSymlinks(stateDir)
+	if err != nil {
+		return "fail", "unreadable", M{}
+	}
+	keyPath := filepath.Join(dir, "master.key")
+	info, err := os.Lstat(keyPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "fail", "missing", M{}
+		}
+		return "fail", "unreadable", M{}
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return "fail", "permissions", M{"mode": fmt.Sprintf("%04o", info.Mode().Perm())}
+	}
+	k, err := os.ReadFile(keyPath)
+	if err != nil {
+		return "fail", "unreadable", M{}
+	}
+	if (len(k) != 16 && len(k) != 24 && len(k) != 32) || c.one("select singleton from installation where key_id=$1", digest(string(k))) == nil {
+		return "fail", "mismatch", M{}
+	}
+	return "pass", "ok", M{"mode": fmt.Sprintf("%04o", info.Mode().Perm())}
+}
+
+func checkBackupDirEnv(hasPoolFS bool, poolDev uint64) (bool, bool, string, string, M) {
+	bp := os.Getenv("DRIVE_BACKUP")
+	if bp == "" {
+		return false, false, "warn", "not_configured", M{}
+	}
+	if !filepath.IsAbs(bp) || bp == "/" {
+		return false, false, "warn", "invalid_path", M{}
+	}
+	bdir, err := filepath.EvalSymlinks(bp)
+	if err != nil {
+		return false, false, "warn", "unreadable", M{}
+	}
+	st, err := os.Stat(bdir)
+	if err != nil || !st.IsDir() {
+		return false, false, "warn", "not_dir", M{}
+	}
+	if st.Mode().Perm()&0077 != 0 {
+		return false, false, "warn", "permissions", M{"mode": fmt.Sprintf("%04o", st.Mode().Perm())}
+	}
+	for _, other := range []string{bulk.Name(), resolvedStateDir()} {
+		if other == "" {
+			continue
+		}
+		resolved, rerr := filepath.EvalSymlinks(other)
+		if rerr != nil {
+			return false, false, "warn", "unreadable", M{}
+		}
+		if strings.HasPrefix(bdir+"/", resolved+"/") || strings.HasPrefix(resolved+"/", bdir+"/") {
+			return false, false, "warn", "overlap", M{}
+		}
+	}
+	bfs, berr := statPoolFS(bdir)
+	if berr != nil {
+		return true, false, "unknown", "stat_failed", M{}
+	}
+	if hasPoolFS && bfs.dev == poolDev {
+		return true, true, "warn", "same_fs_as_bulk", M{
+			"backupFs":       fsTypeName(bfs.fsType),
+			"free":           bfs.free,
+			"sameDiskAsBulk": true,
+		}
+	}
+	return true, false, "pass", "separate_fs", M{
+		"backupFs":       fsTypeName(bfs.fsType),
+		"free":           bfs.free,
+		"sameDiskAsBulk": false,
+	}
+}
+
+const expectedStorageRevision int64 = 15
+
+func (c *request) requireSetupEnvReady() {
+	c.checkPool("default", true)
+	schemaRow := c.one("select count(*) n, coalesce(max(v),0) max_v from schema_version")
+	storRow := c.one("select count(*) n, coalesce(max(v),0) max_v from storage_revision")
+	if schemaRow.n("n") != 4 || schemaRow.n("max_v") != 4 || storRow.n("n") != expectedStorageRevision || storRow.n("max_v") != expectedStorageRevision {
+		fail(503, "database", "数据库迁移未完成，请先排查启动日志后重试")
+	}
+	if mkStatus, _, _ := c.checkMasterKeyEnv(); mkStatus != "pass" {
+		fail(503, "storage", "主密钥不可用、未通过核验或与当前数据库不匹配，请先修复后重试")
+	}
+	if _, err := statPoolFS(filepath.Join(bulk.Name(), "default")); err != nil {
+		fail(503, "storage", "默认存储目录不可用")
+	}
+}
+
+func (c *request) setupEnvReport(tok string) M {
+	checks := make([]M, 0, 8)
+
+	// 1. Database version and migrations (blocking)
+	verRow := c.one("select current_setting('server_version') v")
+	schemaRow := c.one("select count(*) n, coalesce(max(v),0) max_v from schema_version")
+	storRow := c.one("select count(*) n, coalesce(max(v),0) max_v from storage_revision")
+	pgVer := verRow.s("v")
+	dbStatus, dbCode := "pass", "ok"
+	if pgVer == "" || schemaRow.n("n") != 4 || schemaRow.n("max_v") != 4 || storRow.n("n") != expectedStorageRevision || storRow.n("max_v") != expectedStorageRevision {
+		dbStatus, dbCode = "fail", "migrations_incomplete"
+	}
+	checks = append(checks, M{
+		"id":     "database",
+		"level":  "blocking",
+		"status": dbStatus,
+		"code":   dbCode,
+		"facts": M{
+			"pgVersion":               pgVer,
+			"schemaVersion":           schemaRow.n("max_v"),
+			"storageRevision":         storRow.n("max_v"),
+			"expectedStorageRevision": expectedStorageRevision,
+		},
+	})
+
+	// 2. Master key readability, mode, and DB binding (blocking)
+	mkStatus, mkCode, mkFacts := c.checkMasterKeyEnv()
+	checks = append(checks, M{
+		"id":     "master_key",
+		"level":  "blocking",
+		"status": mkStatus,
+		"code":   mkCode,
+		"facts":  mkFacts,
+	})
+
+	// 3. Default pool record and .drive sentinel (blocking)
+	p := c.one("select id,name,status,marker from pools where id='default'")
+	poolName := "默认池"
+	sentinelOK := false
+	sentStatus, sentCode := "fail", "pool_missing"
+	sentFacts := M{"sentinelOk": false}
+	if p != nil {
+		poolName = p.s("name")
+		b, merr := bulk.ReadFile("default/.drive")
+		sentinelOK = merr == nil && string(b) == p.s("marker")
+		sentFacts = M{"poolStatus": p.s("status"), "sentinelOk": sentinelOK}
+		if p.s("status") != "active" {
+			sentStatus, sentCode = "fail", "pool_not_active"
+		} else if !sentinelOK {
+			if os.IsNotExist(merr) {
+				sentStatus, sentCode = "fail", "sentinel_missing"
+			} else {
+				sentStatus, sentCode = "fail", "sentinel_mismatch"
+			}
+		} else {
+			sentStatus, sentCode = "pass", "ok"
+		}
+	}
+	checks = append(checks, M{
+		"id":     "default_sentinel",
+		"level":  "blocking",
+		"status": sentStatus,
+		"code":   sentCode,
+		"facts":  sentFacts,
+	})
+
+	// 4. Default storage FS, free/writable space, and state/bulk mount separation
+	rfs, rerr := statPoolFS(bulk.Name())
+	pfs, perr := statPoolFS(filepath.Join(bulk.Name(), "default"))
+	mountStatus := evaluateLocalMount("default", sentinelOK, rerr == nil, rfs.dev, perr == nil, pfs.dev)
+	defaultPool := M{
+		"id":          "default",
+		"name":        poolName,
+		"sentinelOk":  sentinelOK,
+		"mountStatus": mountStatus,
+	}
+	if rerr != nil || perr != nil {
+		checks = append(checks, M{
+			"id":     "storage_separation",
+			"level":  "blocking",
+			"status": "fail",
+			"code":   "stat_failed",
+			"facts":  M{"mountStatus": mountStatus},
+		})
+	} else {
+		bulkFs := fsTypeName(pfs.fsType)
+		writable := max(int64(0), pfs.rawWritable)
+		defaultPool["free"] = pfs.free
+		defaultPool["writable"] = writable
+		defaultPool["fsType"] = bulkFs
+		sf := M{
+			"bulkFs":      bulkFs,
+			"free":        pfs.free,
+			"writable":    writable,
+			"mountStatus": mountStatus,
+		}
+		stStatus, stCode := "unknown", "state_env_unset"
+		if stateDir := resolvedStateDir(); stateDir != "" {
+			if sfs, serr := statPoolFS(stateDir); serr != nil {
+				stStatus, stCode = "unknown", "state_stat_failed"
+			} else {
+				sf["stateFs"] = fsTypeName(sfs.fsType)
+				sf["separateMount"] = sfs.dev != pfs.dev
+				if sfs.dev == pfs.dev {
+					stStatus, stCode = "warn", "same_fs_as_state"
+				} else if writable <= 0 {
+					stStatus, stCode = "warn", "low_writable_space"
+				} else {
+					stStatus, stCode = "pass", "separate_fs"
+				}
+			}
+		} else if writable <= 0 {
+			stStatus, stCode = "warn", "low_writable_space"
+		}
+		checks = append(checks, M{
+			"id":     "storage_separation",
+			"level":  "advisory",
+			"status": stStatus,
+			"code":   stCode,
+			"facts":  sf,
+		})
+	}
+
+	// 5. Physical disk media type (SSD/HDD) & optional ~60s benchmark (read-only view; never auto-starts writes)
+	prog := c.loadSetupProgress(tok)
+	hwView := c.hardwareProfileView(prog.s("hardwareProfile"), prog.b("benchSkipped"))
+	benchMap, _ := hwView["benchmark"].(M)
+	benchStatus := benchMap.s("status")
+	bulkMedia, fastMedia, fastConfigured := "unknown", "unknown", false
+	if ts, ok := hwView["targets"].([]M); ok {
+		for _, t := range ts {
+			if t.s("target") == "bulk" {
+				bulkMedia = fallback(t.s("media"), "unknown")
+			}
+			if t.s("target") == "fast" {
+				fastConfigured = t.b("configured")
+				fastMedia = fallback(t.s("media"), "unknown")
+			}
+		}
+	}
+	benchCheckStatus, benchCheckCode := "unknown", "not_executed"
+	switch benchStatus {
+	case "completed":
+		benchCheckStatus, benchCheckCode = "pass", "benchmark_completed"
+	case "running":
+		benchCheckStatus, benchCheckCode = "unknown", "benchmark_running"
+	case "failed", "cancelled":
+		benchCheckStatus, benchCheckCode = "warn", "benchmark_fallback"
+	default:
+		if prog != nil && prog.b("benchSkipped") {
+			benchCheckStatus, benchCheckCode = "unknown", "benchmark_skipped"
+		}
+	}
+	checks = append(checks, M{
+		"id":     "disk_media_and_benchmark",
+		"level":  "advisory",
+		"status": benchCheckStatus,
+		"code":   benchCheckCode,
+		"facts": M{
+			"diskType":       bulkMedia,
+			"bulkMedia":      bulkMedia,
+			"fastConfigured": fastConfigured,
+			"fastMedia":      fastMedia,
+			"benchmark":      fallback(benchStatus, "not_executed"),
+		},
+	})
+
+	// 6. Isolated backup directory & same-disk check (advisory)
+	backupReady, backupSameDisk, bkStatus, bkCode, bkFacts := checkBackupDirEnv(perr == nil, pfs.dev)
+	checks = append(checks, M{
+		"id":     "backup_dir",
+		"level":  "advisory",
+		"status": bkStatus,
+		"code":   bkCode,
+		"facts":  bkFacts,
+	})
+
+	// 7. Hardware & optional helper tools (advisory)
+	var hw M
+	if rerr == nil {
+		hw = hardware()
+	} else {
+		hw = M{"cpu": runtime.NumCPU(), "os": runtime.GOOS, "arch": runtime.GOARCH, "tools": M{}}
+	}
+	availTools, missTools := []string{}, []string{}
+	if tm, ok := hw["tools"].(M); ok {
+		for k, v := range tm {
+			if v == true {
+				availTools = append(availTools, k)
+			} else {
+				missTools = append(missTools, k)
+			}
+		}
+	}
+	sort.Strings(availTools)
+	sort.Strings(missTools)
+	toolStatus, toolCode := "pass", "all_present"
+	if len(availTools) == 0 && len(missTools) == 0 {
+		toolStatus, toolCode = "unknown", "not_inspected"
+	} else if len(missTools) > 0 {
+		toolStatus, toolCode = "warn", "optional_missing"
+	}
+	mediaCfg := c.settings("media")
+	offStatus := officeRuntimeStatus(mediaCfg.b("office"), officeMaxBytes(mediaCfg))
+	if hw != nil {
+		hw["officeStatus"] = offStatus
+	}
+	checks = append(checks, M{
+		"id":     "media_tools",
+		"level":  "advisory",
+		"status": toolStatus,
+		"code":   toolCode,
+		"facts": M{
+			"available":           availTools,
+			"missing":             missTools,
+			"officeSetting":       offStatus.b("settingEnabled"),
+			"officeRuntimeStatus": offStatus.s("runtimeStatus"),
+			"officeMissingTools":  offStatus["missingTools"],
+			"officeVerified":      false,
+		},
+	})
+
+	// 8. Unrecognized DRIVE_* env vars / feature switches (advisory, names only, never values)
+	ignored := ignoredEnvSwitches()
+	envStatus, envCode := "pass", "none"
+	if len(ignored) > 0 {
+		envStatus, envCode = "warn", "ignored_drive_env"
+	}
+	checks = append(checks, M{
+		"id":     "env_switches",
+		"level":  "advisory",
+		"status": envStatus,
+		"code":   envCode,
+		"facts":  M{"ignored": ignored},
+	})
+
+	ready := true
+	for _, item := range checks {
+		if item.s("level") == "blocking" && item.s("status") != "pass" {
+			ready = false
+			break
+		}
+	}
+	storageState := "ready"
+	if sentStatus != "pass" || rerr != nil || perr != nil {
+		storageState = "error"
+	}
+	return M{
+		"ready":           ready,
+		"storage":         storageState,
+		"hardware":        hw,
+		"hardwareProfile": hwView,
+		"backupReady":     backupReady,
+		"backupSameDisk":  backupSameDisk,
+		"defaultPool":     defaultPool,
+		"checks":          checks,
+		"progress":        prog,
+	}
+}
+func (c *request) auth() any {
+	m := c.data
+	a := c.settings("auth")
+	site := c.settings("site")
+	key := c.method + " " + c.path
+	switch key {
+	case "GET /captcha":
+		return c.challenge()
+	case "GET /site/logo":
+		return c.getSiteLogo()
+	case "GET /setup", "GET /site":
+		c.ensureDuePagesActivated(false)
+		site["installed"] = c.one("select id from users limit 1") != nil
+		site["registration"] = a.b("registration")
+		site["providers"] = []M{}
+		if c.settings("providers").b("enabled") {
+			site["providers"] = providerOptions(c.r.UserAgent())
+		}
+		site["emailLogin"] = a.b("emailLogin") && c.settings("smtp").b("enabled")
+		site["termsVersion"] = c.currentEffectiveTermsVersion()
+		c.attachSiteLogo(site)
+		return site
+	case "GET /setup/benchmark":
+		tok := fallback(c.r.Header.Get("X-Setup-Token"), c.q("token"))
+		c.verifySetupToken(tok, 403)
+		prog := c.loadSetupProgress(tok)
+		return c.hardwareProfileView(prog.s("hardwareProfile"), prog.b("benchSkipped"))
+	case "POST /setup/benchmark":
+		tok := fallback(c.r.Header.Get("X-Setup-Token"), m.s("token"))
+		c.verifySetupToken(tok, 403)
+		return c.startHardwareBenchmark("setup")
+	case "DELETE /setup/benchmark":
+		tok := fallback(c.r.Header.Get("X-Setup-Token"), m.s("token"))
+		c.verifySetupToken(tok, 403)
+		return M{"benchmark": cancelActiveBenchmark("setup")}
+	case "PUT /setup/progress":
+		tok := fallback(m.s("token"), c.r.Header.Get("X-Setup-Token"))
+		c.verifySetupToken(tok, 403)
+		return c.saveSetupProgress(tok, m)
+	case "DELETE /setup/progress":
+		tok := fallback(c.r.Header.Get("X-Setup-Token"), m.s("token"))
+		c.verifySetupToken(tok, 403)
+		cancelActiveBenchmark("setup")
+		c.rows("delete from install_state where singleton and completed_at is null")
+		return nil
+	case "POST /setup/check", "POST /setup":
+		c.verifySetupToken(m.s("token"), 403)
+		if c.path == "/setup/check" {
+			return c.setupEnvReport(m.s("token"))
+		}
+		c.requireSetupEnvReady()
+		if m.has("hardwareProfile") && m.s("hardwareProfile") != "" && !isValidHardwareProfileID(m.s("hardwareProfile")) {
+			bad()
+		}
+		if m.has("siteName") {
+			sn := strings.TrimSpace(m.s("siteName"))
+			if sn == "" || utf8.RuneCountInString(sn) > 80 {
+				bad()
+			}
+			site["siteName"] = sn
+		}
+		if m.has("locale") && m.s("locale") != "" {
+			switch m.s("locale") {
+			case "zh-CN", "en", "ja":
+				site["locale"] = m.s("locale")
+			default:
+				bad()
+			}
+		}
+		cancelActiveBenchmark("setup")
+		prog := c.loadSetupProgress(m.s("token"))
+		chosenProfile := fallback(m.s("hardwareProfile"), prog.s("hardwareProfile"))
+		benchSkipped := m.b("benchSkipped") || prog.b("benchSkipped")
+		perf := c.settings("performance")
+		perf["hardwareProfile"] = c.buildAppliedHardwareProfile(chosenProfile, benchSkipped)
+		c.rows("update settings set vals=$1 where section='site'", jsonStr(site))
+		c.rows("update settings set vals=$1 where section='performance'", jsonStr(perf))
+		u := c.create("superadmin", "active")
+		c.uid = u.s("id")
+		c.audit("setup", u.s("id"))
+		c.rows("insert into install_state(singleton,token_digest,step,draft,updated,completed_at) values(true,'',6,'{}'::jsonb,now(),now()) on conflict(singleton) do update set token_digest='',step=6,draft='{}'::jsonb,updated=now(),completed_at=now()")
+		c.rows("delete from login_attempts where subject like 'setup:%'")
+		c.onCommit = append(c.onCommit, func() { token = "" })
+		return u
+	case "POST /login":
+		limit("login", 24)
+		u := c.one("select id,password from users where lower(username)=lower($1) or (verified and lower(email)=lower($1))", m.s("username"))
+		account := fallback(u.s("id"), "unknown")
+		a := c.getAttempt(account)
+		if time.Now().Before(a.next) {
+			fail(429, "locked", "密码登录暂时锁定")
+		}
+		if a.count >= int(c.settings("auth").n("loginChallenge")) || c.getAttempt(c.peerKey()).count >= 10 || c.settings("captcha").b("attack") {
+			c.proof("login")
+		}
+		if !verify(m.s("password"), fallback(u.s("password"), dummy)) || u == nil {
+			c.failedLogin(account, u.s("id"))
+			fail(401, "credentials", "用户名或密码错误")
+		}
+		c.rows("delete from login_attempts where subject=$1", account)
+		return c.login(u.s("id"), "password")
+	case "POST /login/totp":
+		x := require(c.one("delete from challenges where digest=$1 and purpose='totp' and expires>now() returning subject,payload", digest(m.s("challengeId"))))
+		usedRecovery, remaining := c.second(x.s("subject"), m.s("code"))
+		u := c.startSession(x.s("subject"), fallback(x.s("payload"), "password"), true)
+		u["recoveryCodesRemaining"] = remaining
+		if usedRecovery {
+			u["recoveryUsed"] = true
+			c.audit("totp-recovery-use", x.s("subject"))
+			if remaining < 3 {
+				c.notify(x.s("subject"), fmt.Sprintf("登录时使用了一次性恢复码，当前仅剩 %d 个，请尽快在个人设置中重新生成", remaining))
+			} else {
+				c.notify(x.s("subject"), fmt.Sprintf("登录时使用了一次性恢复码，当前剩余 %d 个", remaining))
+			}
+		}
+		return u
+	case "POST /register":
+		submittedTermsVer, hasSubmittedTermsVer := parseSubmittedTermsVersion(m)
+		inviteTok := m.s("invite")
+		if m.s("nonce") == "" {
+			if inviteTok == "" && !a.b("registration") {
+				deny()
+			}
+			curVer, curEff := c.pendingEffectiveTermsInfo()
+			if !hasSubmittedTermsVer || submittedTermsVer != curVer {
+				failTermsUpdated(hasSubmittedTermsVer, submittedTermsVer, curVer, curEff)
+			}
+		}
+		c.proof("register")
+		a = c.settings("auth")
+		status := "active"
+		if inviteTok != "" {
+			require(c.one("select subject from challenges where digest=$1 and purpose='invite' and expires>now()", digest(inviteTok)))
+		} else {
+			if !a.b("registration") {
+				deny()
+			}
+			if a.b("approval") {
+				status = "pending"
+			}
+		}
+		// Inside this single commit transaction (holding pg_advisory_xact_lock(915277)),
+		// activate any due scheduled terms version first, then verify the submitted termsVersion
+		// strictly matches the live effective version before consuming the invite or creating
+		// the account (never silently recording agreement to an unseen newer version).
+		c.activateDueScheduledPages()
+		termsVer, termsEff := c.currentEffectiveTermsInfo()
+		if !hasSubmittedTermsVer || submittedTermsVer != termsVer {
+			failTermsUpdated(hasSubmittedTermsVer, submittedTermsVer, termsVer, termsEff)
+		}
+		if inviteTok != "" {
+			require(c.one("delete from challenges where digest=$1 and purpose='invite' and expires>now() returning subject", digest(inviteTok)))
+		}
+		termsLang := normalizePageLang(fallback(m.s("termsLang"), m.s("lang")))
+		if termsLang == "" && c.r != nil {
+			termsLang = parsePageLangFromAccept(c.r.Header.Get("Accept-Language"))
+		}
+		if termsLang == "" {
+			termsLang = fallback(normalizePageLang(site.s("locale")), "zh")
+		}
+		createdUser := c.createWithTerms("user", status, &termsVer, termsLang)
+		if status == "pending" {
+			c.notifyRole("admin+", fmt.Sprintf("新用户「%s」已提交注册，等待审核", createdUser.s("username")))
+		}
+		return createdUser
+	case "POST /reset", "POST /email/send", "POST /email/verify", "POST /login/code":
+		return c.mail()
+	case "POST /logout":
+		c.rows("delete from sessions where id=$1", c.sid)
+		c.queueEvictSession(c.sid, "logout")
+		c.set("drive", "", -1)
+		return nil
+	case "GET /me":
+		u := c.user(c.uid)
+		u["linkPolicy"] = c.linkPolicy()
+		u["recentAuth"] = c.one("select id from sessions where id=$1 and renewed>now()-interval '10 minutes'", c.sid) != nil
+		u["emailVerificationAvailable"] = c.settings("smtp").b("enabled")
+		u["unreadNotifications"] = c.unreadNotificationCount()
+		u["recoveryCodesRemaining"] = c.recoveryCodesRemaining(c.uid)
+		return u
+	case "GET /me/avatar":
+		return c.getUserAvatar(c.uid)
+	case "PUT /me/avatar":
+		return c.putMyAvatar()
+	case "DELETE /me/avatar":
+		return c.deleteMyAvatar()
+	case "PATCH /me":
+		prefs := M{}
+		if m.has("preferences") {
+			v, ok := m["preferences"].(map[string]any)
+			if !ok {
+				bad()
+			}
+			validatePreferences(v)
+			prefs = v
+		}
+		c.rows("update users set display_name=coalesce(nullif($2,''),display_name),preferences=preferences||$3::jsonb where id=$1", c.uid, m.s("displayName"), jsonStr(prefs))
+		return c.user(c.uid)
+	case "POST /me/password":
+		c.checkPassword(m.s("password"))
+		c.resetPassword(c.uid, m.s("newPassword"))
+		c.set("drive", "", -1)
+		return nil
+	case "POST /reauth":
+		c.checkPassword(m.s("password"))
+		var usedRecovery bool
+		var remaining int64
+		if c.user(c.uid).b("totp") {
+			usedRecovery, remaining = c.second(c.uid, m.s("code"))
+		}
+		c.rows("update sessions set renewed=now() where id=$1", c.sid)
+		if usedRecovery {
+			c.audit("totp-recovery-use", c.uid)
+			if remaining < 3 {
+				c.notify(c.uid, fmt.Sprintf("身份验证使用了一次性恢复码，当前仅剩 %d 个，请尽快在个人设置中重新生成", remaining))
+			}
+		}
+		return nil
+	case "GET /sessions":
+		return list(c.rows(`select id,method,agent,created "createdAt",seen "lastSeen",id=$2 "current" from sessions where uid=$1 and expires>now() order by seen desc`, c.uid, c.sid))
+	case "GET /notifications":
+		lim := int64(50)
+		if rawLim := c.q("limit"); rawLim != "" {
+			lim = number(rawLim)
+			if lim < 1 || lim > 200 {
+				bad()
+			}
+		}
+		var before int64
+		if rawBefore := c.q("before"); rawBefore != "" {
+			before = number(rawBefore)
+			if before <= 0 {
+				bad()
+			}
+		}
+		unreadOnly := c.q("unread") == "true" || c.q("unread") == "1"
+		rows := c.rows(`select id::text,message,coalesce(seen,false) "read",created "createdAt"
+			from notifications
+			where uid=$1
+			and ($2::bigint=0 or id<$2::bigint)
+			and (not $3 or not coalesce(seen,false))
+			order by id desc limit $4`, c.uid, before, unreadOnly, lim+1)
+		hasMore := int64(len(rows)) > lim
+		nextBefore := ""
+		if hasMore {
+			rows = rows[:lim]
+			nextBefore = rows[len(rows)-1].s("id")
+		}
+		return M{
+			"items":      rows,
+			"unread":     c.unreadNotificationCount(),
+			"hasMore":    hasMore,
+			"nextBefore": nextBefore,
+		}
+	case "POST /totp/start":
+		c.recent()
+		u := c.user(c.uid)
+		if u.b("totp") {
+			conflict()
+		}
+		secret := id()[:32]
+		c.rows("insert into challenges values($1,'enroll',$2,$3,now()+interval '10 minutes') on conflict(digest) do update set payload=excluded.payload,expires=excluded.expires", digest(c.sid), c.uid, seal(secret))
+		return M{
+			"secret": secret,
+			"uri":    "otpauth://totp/UntitledDrive:" + url.PathEscape(u.s("username")) + "?secret=" + secret + "&issuer=UntitledDrive&algorithm=SHA1&digits=6&period=30",
+		}
+	case "POST /totp/confirm":
+		c.recent()
+		if c.user(c.uid).b("totp") {
+			conflict()
+		}
+		x := require(c.one("delete from challenges where digest=$1 and purpose='enroll' and expires>now() returning payload", digest(c.sid)))
+		step := totp(unseal(x.s("payload")), strings.TrimSpace(m.s("code")))
+		codes, hashes := generateRecoveryCodes()
+		c.rows("update users set totp=$2,last_step=$3,recovery=$4 where id=$1", c.uid, x.s("payload"), step, jsonStr(hashes))
+		c.revokeOthers()
+		c.audit("totp-enable", c.uid)
+		c.notify(c.uid, "已开启账号二次验证，并生成了 10 个一次性恢复码")
+		return M{"recoveryCodes": codes, "remaining": int64(len(codes))}
+	case "POST /totp/rotate/start":
+		c.recent()
+		u := c.one("select username,totp from users where id=$1", c.uid)
+		if u == nil || u.s("totp") == "" {
+			fail(409, "totp_not_enabled", "尚未开启二次验证")
+		}
+		oldSecret := unseal(u.s("totp"))
+		secret := id()[:32]
+		for secret == oldSecret {
+			secret = id()[:32]
+		}
+		c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'totp-rotate',$2,$3,now()+interval '10 minutes') on conflict(digest) do update set subject=excluded.subject,payload=excluded.payload,expires=excluded.expires", digest("totp-rotate:"+c.sid), c.uid, seal(secret))
+		return M{
+			"secret": secret,
+			"uri":    "otpauth://totp/UntitledDrive:" + url.PathEscape(u.s("username")) + "?secret=" + secret + "&issuer=UntitledDrive&algorithm=SHA1&digits=6&period=30",
+		}
+	case "POST /totp/rotate/confirm":
+		c.recent()
+		u := c.one("select totp from users where id=$1", c.uid)
+		if u == nil || u.s("totp") == "" {
+			fail(409, "totp_not_enabled", "尚未开启二次验证")
+		}
+		x := c.one("delete from challenges where digest=$1 and purpose='totp-rotate' and subject=$2 and expires>now() returning payload", digest("totp-rotate:"+c.sid), c.uid)
+		if x == nil {
+			fail(410, "totp_rotate_expired", "更换验证器会话已过期或已取消，请重新发起更换")
+		}
+		step := totp(unseal(x.s("payload")), strings.TrimSpace(m.s("code")))
+		c.rows("update users set totp=$2,last_step=$3 where id=$1 and totp<>''", c.uid, x.s("payload"), step)
+		c.rows("delete from challenges where subject=$1 and purpose='totp-rotate'", c.uid)
+		c.revokeOthers()
+		c.audit("totp-rotate", c.uid)
+		c.notify(c.uid, "已更换账号二次验证器，原有验证器已失效，当前剩余恢复码保持不变")
+		return M{"totp": true, "recoveryCodesRemaining": c.recoveryCodesRemaining(c.uid)}
+	case "DELETE /totp/rotate":
+		c.rows("delete from challenges where digest=$1 and purpose='totp-rotate' and subject=$2", digest("totp-rotate:"+c.sid), c.uid)
+		return nil
+	case "POST /totp/recovery":
+		c.recent()
+		if !c.user(c.uid).b("totp") {
+			fail(409, "totp_not_enabled", "尚未开启二次验证")
+		}
+		codes, hashes := generateRecoveryCodes()
+		c.rows("update users set recovery=$2 where id=$1", c.uid, jsonStr(hashes))
+		c.audit("totp-recovery-regenerate", c.uid)
+		c.notify(c.uid, "已重新生成二次验证恢复码，原有恢复码已全部失效")
+		return M{"recoveryCodes": codes, "remaining": int64(len(codes))}
+	case "DELETE /totp":
+		c.recent()
+		had := c.user(c.uid).b("totp")
+		c.rows("update users set totp='',last_step=-1,recovery='[]' where id=$1", c.uid)
+		c.rows("delete from challenges where subject=$1 and purpose in ('enroll','totp-rotate')", c.uid)
+		c.revokeOthers()
+		if had {
+			c.audit("totp-disable", c.uid)
+			c.notify(c.uid, "已关闭账号二次验证")
+		}
+		return nil
+	}
+	if c.path == "/setup/diagnose" || strings.HasPrefix(c.path, "/setup/diagnose/") {
+		return c.diagnose("/setup/diagnose")
+	}
+	if strings.HasPrefix(key, "GET /pages/") {
+		return c.publicPages(strings.TrimPrefix(c.path, "/pages/"))
+	}
+	if strings.HasPrefix(key, "DELETE /sessions/") {
+		v := strings.TrimPrefix(c.path, "/sessions/")
+		if v == "others" {
+			c.revokeOthers()
+		} else {
+			c.rows("delete from sessions where uid=$1 and id=$2", c.uid, v)
+			c.queueEvictSession(v, "session_revoked")
+		}
+		return nil
+	}
+	if strings.HasPrefix(key, "PATCH /notifications/") {
+		target := strings.TrimPrefix(c.path, "/notifications/")
+		if target == "" || strings.Contains(target, "/") {
+			bad()
+		}
+		readVal := m.b("read")
+		if target == "all" {
+			c.rows("update notifications set seen=$2 where uid=$1 and coalesce(seen,false)<>$2", c.uid, readVal)
+		} else {
+			nid := number(target)
+			if nid <= 0 {
+				bad()
+			}
+			require(c.one("update notifications set seen=$3 where uid=$1 and id=$2 returning id", c.uid, nid, readVal))
+		}
+		unread := c.unreadNotificationCount()
+		c.queueNotifyRead(c.uid, unread)
+		return M{"unread": unread}
+	}
+	unavailable()
+	return nil
+}
+func parseSubmittedTermsVersion(m M) (int64, bool) {
+	if !m.has("termsVersion") {
+		return 0, false
+	}
+	raw := m["termsVersion"]
+	if raw == nil {
+		bad()
+	}
+	num, ok := raw.(json.Number)
+	if !ok {
+		bad()
+	}
+	v, err := num.Int64()
+	if err != nil || v < 0 {
+		bad()
+	}
+	return v, true
+}
+
+func failTermsUpdated(hasSubmitted bool, submittedVer, currentVer int64, effectiveAt string) {
+	extra := M{
+		"currentTermsVersion": currentVer,
+		"effectiveAt":         effectiveAt,
+	}
+	msg := "服务条款已更新，请先查看新版服务条款后再重新提交注册"
+	if hasSubmitted {
+		extra["submittedTermsVersion"] = submittedVer
+	} else {
+		msg = "请先查看当前生效的服务条款后再提交注册"
+	}
+	failExtra(409, "terms_updated", msg, extra)
+}
+
+func (c *request) unreadNotificationCount() int64 {
+	return c.one("select count(*) n from notifications where uid=$1 and not coalesce(seen,false)", c.uid).n("n")
+}
+func (c *request) revokeOthers() {
+	c.rows("delete from sessions where uid=$1 and id<>$2", c.uid, c.sid)
+	c.queueEvictOtherSessions(c.uid, c.sid, "session_revoked")
+}
+func (c *request) resetPassword(uid, p string) {
+	c.rows("update users set password=$2 where id=$1", uid, password(p, c.user(uid)))
+	c.rows("delete from sessions where uid=$1", uid)
+	c.rows("delete from challenges where subject=$1", uid)
+	c.queueEvictUser(uid, "session_revoked")
+}
+func totp(secret, code string) int64 {
+	limit("otp", 12)
+	key, e := base32.StdEncoding.DecodeString(secret)
+	if e != nil || len(key) == 0 {
+		deny()
+	}
+	for i := int64(-1); i <= 1; i++ {
+		t := time.Now().Unix()/30 + i
+		h := hmac.New(sha1.New, key)
+		h.Write(binary.BigEndian.AppendUint64(nil, uint64(t)))
+		s := h.Sum(nil)
+		n := binary.BigEndian.Uint32(s[s[19]&15:]) & 0x7fffffff
+		if hmac.Equal([]byte(code), []byte(fmt.Sprintf("%06d", n%1000000))) {
+			return t
+		}
+	}
+	deny()
+	return 0
+}
+func (d *db) recoveryCodesRemaining(uid string) int64 {
+	return d.one("select case when totp<>'' then jsonb_array_length(recovery) else 0 end n from users where id=$1", uid).n("n")
+}
+func normalizeRecoveryCode(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if r == '-' || r == ' ' || r == '\t' {
+			continue
+		}
+		if r >= 'a' && r <= 'z' {
+			r -= 'a' - 'A'
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+func generateRecoveryCodes() ([]string, []string) {
+	codes, hashes := make([]string, 0, 10), make([]string, 0, 10)
+	seen := map[string]bool{}
+	for len(codes) < 10 {
+		raw := rand.Text()[:10]
+		if seen[raw] {
+			continue
+		}
+		seen[raw] = true
+		codes = append(codes, raw[:5]+"-"+raw[5:])
+		hashes = append(hashes, digest(raw))
+	}
+	return codes, hashes
+}
+func (c *request) second(uid, code string) (bool, int64) {
+	trimmed := strings.TrimSpace(code)
+	x := c.one("select totp from users where id=$1", uid)
+	if len(trimmed) > 6 {
+		limit("recovery", 10)
+		norm := normalizeRecoveryCode(trimmed)
+		row := c.one("update users set recovery=recovery-$2::text where id=$1 and totp<>'' and recovery ? $2 returning jsonb_array_length(recovery) remaining", uid, digest(norm))
+		if row == nil && norm != trimmed {
+			row = c.one("update users set recovery=recovery-$2::text where id=$1 and totp<>'' and recovery ? $2 returning jsonb_array_length(recovery) remaining", uid, digest(trimmed))
+		}
+		if row == nil {
+			deny()
+		}
+		return true, row.n("remaining")
+	}
+	step := totp(unseal(x.s("totp")), trimmed)
+	if c.one("update users set last_step=$2 where id=$1 and last_step<$2 returning id", uid, step) == nil {
+		deny()
+	}
+	return false, c.recoveryCodesRemaining(uid)
+}

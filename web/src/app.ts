@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import {glyph} from './icons'
+import {siteText, colors, normalizeLangCode, renderPublicSitePage, legalHistorySection, type PageLang} from './pages'
+import {api, post, files, folder, id, base, type Data, type User} from './api'
+import {
+  h, div, row, card, btn, link, go, form, input, select,
+  field, title, hint, img, t, lang, state, toast, fail, message, load, modal, size,
+  appearance, logo, brand, footer, pages, remove, back, refresh, userAvatar, syncBrandIcons, syncTheme
+} from './ui'
+
+import {guest, authScreen} from './auth'
+import {setup, forgetInstallation, hasSetupCompletion, clearSetupCompletion, restoreSetupOutcome} from './setup'
+import {drive, views, create} from './drive'
+import {uploadMenu} from './upload'
+import {publicView, shares} from './media'
+import {account, sections, reauth, clearVerifyReturn, savePostLogin, consumePostLogin, notifSync} from './personal'
+import {admin, adminPages} from './admin'
+
+const management='管理后台|Administration|管理画面',logout='退出登录|Sign out|ログアウト'
+function shell(page:string,arg:string,signal:AbortSignal,scope:string){
+ const me=state.user!,uid=me.id,manager=me.role==='admin'||me.role==='superadmin',isAdmin=manager&&page==='admin'
+ const nav=h('nav','sidebar stack'),key=isAdmin?arg:page==='verify'?'settings':page
+ const items:Data=isAdmin?adminPages:{...views,...sections}
+ Object.entries(items as Data).forEach(([k,label])=>{
+ if(isAdmin&&me.role!=='superadmin'&&!['dashboard','users','invites','links','media','site','audit','jobs','access','pages'].includes(k))return
+ const b=link('',(isAdmin?'admin/':'')+k,k===key?'active':'')
+ b.title=t(label);b.append(h('span','symbol',glyph(k)),h('span','navText',b.title));nav.append(b)
+ })
+ if(manager)nav.append(link(isAdmin?views.files:management,isAdmin?'files':'admin/dashboard','outline'))
+ if(!isAdmin){
+ const ring=h('span','ring')
+ ring.style.setProperty('--used',Math.min(100,(me.used||0)/(me.quota||Infinity)*100)+'%')
+ const usage=link('','space','capacity')
+ usage.append(ring,div(h('strong','',t(views.space)),hint(size(me.used)+' / '+size(me.quota))))
+ nav.append(usage)
+ const sync=async()=>{
+ const data=await api('/space')
+ if(signal.aborted)return
+ Object.assign(me,{used:data.used,quota:data.quota})
+ ring.style.setProperty('--used',Math.min(100,data.used/(data.quota||Infinity)*100)+'%')
+ usage.replaceChildren(ring,div(h('strong','',t(views.space)),hint(size(data.used)+' / '+size(data.quota))))
+ }
+ window.addEventListener('fileschanged',()=>sync().catch(fail),{signal})
+ }
+ const search=input('q','search');search.placeholder=t('搜索全部文件…|Search all files…|すべてのファイルを検索…')
+ if(page==='search')search.value=arg
+ search.maxLength=100
+ const parent=page==='files'?arg:scope
+ const scopeSelect=select('scope',{'':'全部|All|すべて',[parent||'-']:'此文件夹|This folder|このフォルダ'},scope)
+ const searchPath=(q:string)=>'search/'+id(q)+(scopeSelect.value?'/'+id(scopeSelect.value):'')
+ const searchBox=h('form','search',search,!!parent&&scopeSelect),suggest=div();suggest.classList.add('suggest');searchBox.append(suggest)
+ let timer=0,version=0
+ searchBox.onsubmit=e=>{e.preventDefault();if(search.value.trim())go(searchPath(search.value.trim()))}
+ search.oninput=()=>{
+ const v=++version,q=search.value.trim()
+ clearTimeout(timer);suggest.replaceChildren()
+ if(q)timer=window.setTimeout(async()=>{
+ try{const r=await files(scopeSelect.value,{q});if(v===version)suggest.replaceChildren(...r.items.slice(0,8).map(x=>link(x.name,x.kind==='folder'?'files/'+id(x.id):searchPath(x.name))),link('查看全部结果|All results|すべて表示',searchPath(q)))}catch(e){fail(e)}
+ },300)
+ }
+ scopeSelect.onchange=()=>search.dispatchEvent(new Event('input'))
+ searchBox.onkeydown=e=>{
+ if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+ const choices=[search,...suggest.querySelectorAll('button')]
+ const index=choices.indexOf(document.activeElement as HTMLInputElement)
+ choices[(index+(e.key==='ArrowDown'?1:-1)+choices.length)%choices.length].focus()
+ e.preventDefault()
+ }
+ }
+ search.onkeydown=e=>{if(e.key==='Escape'){suggest.replaceChildren();search.blur()}}
+ window.addEventListener('keydown',e=>{if((e.metaKey||e.ctrlKey)&&e.key==='k'){e.preventDefault();search.focus()}},{signal})
+ const userMenu=()=>modal(sections.settings,logo(),row(userAvatar(me,'avatarLg'),hint(me.displayName||me.username)),appearance(),link(sections.settings,'settings'),link(pages.about,'about'),manager&&link(management,'admin/dashboard'),btn(logout,async()=>{
+  await post('/logout')
+  notifSync.broadcastLogout(uid)
+  notifSync.stop()
+  state.user=undefined
+  clearVerifyReturn()
+  try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.postLogin')}catch{}
+  location.replace('/')
+ },'danger'))
+ const bell=link('','notifications','icon bellBtn')
+ const bellBadge=h('span','navBadge')
+ bellBadge.hidden=true
+ bell.append(glyph('notifications'),bellBadge)
+ const setUnread=(n:number)=>{
+  if(signal.aborted||state.user?.id!==uid)return
+  const count=Number.isFinite(n)&&n>0?Math.floor(n):0
+  me.unreadNotifications=count
+  bellBadge.hidden=count===0
+  bellBadge.textContent=count>99?'99+':String(count)
+  const baseLabel=t(sections.notifications)
+  const fullLabel=count>0
+   ?`${baseLabel}（${count} ${t('条未读|unread|件の未読')}）`
+   :`${baseLabel}（${t('无未读|no unread|未読なし')}）`
+  bell.title=fullLabel
+  bell.setAttribute('aria-label',fullLabel)
+ }
+ setUnread(Number(me.unreadNotifications||0))
+ const syncUnread=async()=>{
+  try{
+   const r=await api('/notifications?limit=1','GET',undefined,signal)
+   if(signal.aborted||state.user?.id!==uid)return
+   if(typeof r.unread==='number')setUnread(r.unread)
+  }catch{}
+ }
+ window.addEventListener('notificationschanged',ev=>{
+  const d=(ev as CustomEvent<{uid?:string;unread?:number;sync?:boolean}>).detail
+  if(!d||d.uid!==uid||state.user?.id!==uid)return
+  if(typeof d.unread==='number')setUnread(d.unread)
+  else if(d.sync&&page!=='notifications')void syncUnread()
+ },{signal})
+ if(page!=='notifications')void syncUnread()
+ const profileLabel=(me.displayName||me.username)+' · '+t(sections.settings)
+ const profileBtn=btn('',userMenu,'profile icon')
+ profileBtn.title=profileLabel
+ profileBtn.setAttribute('aria-label',profileLabel)
+ profileBtn.append(userAvatar(me))
+ let folderReadOnly=false
+ const uploadTitle='上传文件|Upload files|ファイルをアップロード'
+ const uploadReadOnlyTitle='当前共享文件夹为只读，无法上传|This shared folder is read-only; uploads are disabled|この共有フォルダは読み取り専用のためアップロードできません'
+ const uploadBtn=!isAdmin?btn('↑ 上传|↑ Upload|↑ アップロード',()=>{
+  if(folderReadOnly){toast(t(uploadReadOnlyTitle),true);return}
+  uploadMenu(page==='files'?arg:'',()=>create(page==='files'?arg:''))
+ },'primary',uploadTitle):null
+ if(uploadBtn){
+  window.addEventListener('drivefolderstate',ev=>{
+   const writable=(ev as CustomEvent<{writable?:boolean}>).detail?.writable!==false
+   folderReadOnly=!writable
+   uploadBtn.disabled=folderReadOnly
+   uploadBtn.setAttribute('aria-disabled',String(folderReadOnly))
+   const tip=t(folderReadOnly?uploadReadOnlyTitle:uploadTitle)
+   uploadBtn.title=tip
+   uploadBtn.setAttribute('aria-label',tip)
+  },{signal})
+ }
+ const top=h('header','row top',btn('☰',()=>nav.classList.toggle('open'),'mobile icon',views.files),logo(),searchBox,uploadBtn,bell,profileBtn)
+ const bottom=h('nav','bottom mobile',...['files','recent','links','settings'].map(k=>link(views[k]||sections[k],k,page===k?'active':'')))
+ let body:HTMLElement
+ if(isAdmin)body=admin(key,signal)
+ else if(page==='links')body=shares(signal)
+ else if(Object.hasOwn(sections,page)||page==='space'||page==='verify')body=account(page,signal)
+ else if(Object.hasOwn(views,page)||page==='search'||page==='large'||page==='other')return h('main','shell',top,nav,drive(page,arg,signal,scope),bottom)
+ else body=div(title('页面不存在|Page not found|ページがありません'),link(views.files,'files'))
+ const heading=page==='verify'?'验证邮箱|Verify email|メール確認':(items[key]||'')
+ return h('main','shell',top,nav,h('section','scroll',div(title(heading),body,footer())),bottom)
+}
+export function mount(root:HTMLElement){
+ let ctrl=new AbortController(),ready=false
+ function route(){
+ ctrl.abort();ctrl=new AbortController()
+ const signal=ctrl.signal
+ document.querySelectorAll('dialog').forEach(d=>d.close())
+ const rawHash=location.hash.slice(1)
+ const [rawPath,rawHashQuery='']=(rawHash||location.pathname).split('?')
+ const paths=rawPath.replace(/^\//,'').split('/')
+ let page=paths[0]||'files',arg='',scope=''
+ try{
+  const qs=new URLSearchParams(rawHash?rawHashQuery:location.search)
+  if(page==='search')scope=decodeURIComponent(paths[2]||'')
+  arg=decodeURIComponent(paths[1]||qs.get(page==='register'?'invite':'token')||'')
+ }catch{}
+ const challenge=document.querySelector<HTMLMetaElement>('meta[name=drive-challenge]')
+ if(challenge||/^\/api\/v1\/auth\/(oauth2|oidc|wechat|wechat-in|qq|alipay)\/callback$/.test(location.pathname)){
+ const path=location.pathname.slice(base.length)+location.search
+ history.replaceState(null,'','/')
+ const box=div()
+ root.replaceChildren(guest(box))
+ void load(box,async()=>{
+ try{
+ challenge?.remove()
+ const result:Record<string,any>=challenge?{challengeId:challenge.content}:await api(path)
+ if(result.challengeId)return [title('二次验证|Two-step verification|二段階認証'),form('登录|Sign in|ログイン',async v=>{
+ await post('/login/totp',{...v,challengeId:result.challengeId});location.replace('/')
+ },field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',input('code'),true))]
+ location.replace(result.provider?'/#/settings':'/')
+ return []
+ }catch(e){return [hint(message(e)),link(back,'login')]}
+ })
+ return
+ }
+ if(page==='login'&&arg==='code')page='code'
+ if(page==='d'){location.replace(base+'/d/'+id(arg));return}
+ if(page==='s'||page==='public'){
+ const shell=card()
+ const render=()=>shell.replaceChildren(logo(),appearance(),publicView(arg),footer())
+ root.replaceChildren(h('main','center',shell))
+ void api('/site').then(site=>{state.site=site;colors();syncBrandIcons()}).catch(fail).finally(render)
+ return
+ }
+ if(Object.hasOwn(pages,page)){
+ const text=div(),shellCard=card(),bar=row()
+ let readLang:PageLang=normalizeLangCode(lang())
+ let pageData:Data|null=null,unavailable=false
+ const langBtns:Record<PageLang,HTMLButtonElement>={
+  zh:btn('简体中文',()=>switchRead('zh'),'outline'),
+  en:btn('English',()=>switchRead('en'),'outline'),
+  ja:btn('日本語',()=>switchRead('ja'),'outline')
+ }
+ const renderPage=()=>{
+  for(const l of ['zh','en','ja'] as PageLang[]){
+   langBtns[l].className=readLang===l?'primary':'outline'
+   langBtns[l].setAttribute('aria-pressed',String(readLang===l))
+  }
+  const rendered=renderPublicSitePage(page,pageData||{slug:page,published:false,operatorConfigured:false},readLang,{unavailable})
+  const hist=unavailable?null:legalHistorySection(page,pageData,()=>readLang,signal)
+  text.replaceChildren(rendered.el,...(hist?[hist]:[]))
+  return rendered.el
+ }
+ const switchRead=(next:PageLang)=>{readLang=next;renderPage()}
+ const readLangBar=h('div','row legalLangBar',h('small','muted',t('页内阅读语言（仅影响本页，不改界面语言）：|Reading language (this page only): |このページの表示言語（UI設定は変更しません）：')),langBtns.zh,langBtns.en,langBtns.ja)
+ const mountShell=()=>{
+  bar.replaceChildren(logo(),appearance())
+  shellCard.replaceChildren(bar,readLangBar,text,link(back,state.user?'files':'login','outline'),footer())
+ }
+ root.replaceChildren(h('main','center',shellCard))
+ mountShell()
+ void load(text,async()=>{
+  if(!state.site?.siteName){
+   try{
+    const s=await api('/site')
+    if(signal.aborted)return []
+    state.site=s;colors();syncBrandIcons();mountShell()
+   }catch{}
+  }
+  try{
+   const r=await api('/pages/'+page)
+   if(signal.aborted)return []
+   pageData=r;unavailable=false
+  }catch{
+   if(signal.aborted)return []
+   pageData={slug:page,published:false,operatorConfigured:false};unavailable=true
+  }
+  return [renderPage()]
+ })
+ return
+ }
+ if(!ready){
+ const pending=div();root.replaceChildren(pending);void load(pending,async()=>{
+ const [site,me]=await Promise.all([api('/setup'),api<User>('/me').catch(e=>{if(e.status===401)return undefined;throw e})])
+ if(signal.aborted)return []
+ state.site=site;state.user=me;ready=true
+ if(state.site.installed){forgetInstallation();restoreSetupOutcome()}
+ syncTheme()
+ queueMicrotask(route)
+ return [h('span')]
+ });return
+ }
+ document.title=brand()
+ colors()
+ syncBrandIcons()
+ const notice=siteText('announcement')
+ if(notice&&state.user&&sessionStorage.getItem('drive.notice')!==notice){
+ const banner=modal('网站公告|Announcement|お知らせ',h('p','wrap',notice))
+ banner.addEventListener('close',()=>sessionStorage.setItem('drive.notice',notice))
+ }
+ if(hasSetupCompletion()){
+  if(!rawHash||page==='setup'){root.replaceChildren(setup('',signal));return}
+  clearSetupCompletion()
+ }
+ if(state.site.installed===false||page==='setup'&&!state.site.installed){notifSync.stop();root.replaceChildren(setup(page==='setup'?arg:'',signal));return}
+ if(page==='setup'){
+  forgetInstallation()
+  if(location.search||location.hash.includes('?'))history.replaceState(null,'','/setup')
+  const exitHome=()=>{
+   if(location.pathname!=='/'||location.search)history.replaceState(null,'','/')
+   go(state.user?'files':'login')
+  }
+  root.replaceChildren(h('main','center',card(
+   appearance(),
+   logo(),
+   state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),
+   title('页面不存在|Page not found|ページが見つかりません'),
+   hint('找不到所请求的页面或当前不可访问。|The requested page could not be found or is unavailable.|お探しのページが見つからないか、アクセスできません。'),
+   btn(state.user?'返回首页|Go to files|ホームへ':'前往登录|Go to sign in|ログインへ',exitHome,'primary'),
+   footer()
+  )))
+  return
+ }
+ if(!state.user&&page==='verify'){
+ root.replaceChildren(guest(
+  title('验证邮箱|Verify email|メール確認'),
+  h('p','envNotice wrap',t('当前未登录。验证或更换邮箱须先登录对应账号，并通过近期身份验证。登录后将自动返回验证页面。|You are not signed in. Sign in to your account first to verify or change your email (recent authentication is required). You will return here after signing in.|ログインしていません。メールアドレスの確認・変更にはログインと直近の本人確認が必要です。ログイン後にこのページへ戻ります。')),
+  row(
+   btn('前往登录|Sign in|ログインへ',()=>{savePostLogin('verify');go('login')},'primary'),
+   link(back,'login','outline')
+  )
+ ))
+ return
+ }
+ if(!state.user||page==='reset'||page==='invite'){
+ notifSync.stop()
+ root.replaceChildren(authScreen(page,arg,async()=>{
+ ready=false;state.user=undefined
+ const dest=consumePostLogin()
+ if(dest)go(dest)
+ else if(['login','forgot','code','register','reset','invite'].includes(page))go('files')
+ else route()
+ },signal));return
+ }
+ notifSync.ensure(state.user.id,state.user.role||'user')
+ if(page==='admin'&&!Object.hasOwn(adminPages,arg))arg='dashboard'
+ if(['login','register','forgot','code'].includes(page))page='files'
+ root.replaceChildren(shell(page,arg,signal,scope))
+ }
+ state.refresh=route
+ window.addEventListener('themechange',colors)
+ const expired=()=>{if(state.user){
+ notifSync.stop()
+ ctrl.abort()
+ document.querySelectorAll('.player,.tasks,.toast').forEach(el=>el.remove())
+ state.user=undefined;clearVerifyReturn()
+ try{sessionStorage.removeItem('drive.notice')}catch{}
+ syncTheme();ready=false;route()
+ }}
+ const online=()=>toast(t(navigator.onLine?'已连接|Online|オンライン':'网络已断开|Offline|オフライン'))
+ window.addEventListener('hashchange',route)
+ window.addEventListener('expired',expired)
+ window.addEventListener('online',online);window.addEventListener('offline',online)
+ window.addEventListener('reauth',reauth)
+ route()
+ return ()=>{notifSync.stop();window.removeEventListener('themechange',colors);ctrl.abort();window.removeEventListener('hashchange',route);window.removeEventListener('expired',expired);window.removeEventListener('reauth',reauth);window.removeEventListener('online',online);window.removeEventListener('offline',online)}
+}

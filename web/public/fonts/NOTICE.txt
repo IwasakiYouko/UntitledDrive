@@ -1,0 +1,7 @@
+YZ Round UI
+来源  Resource Han Rounded CN v0.990，Regular 400 与 Medium 500 静态 TTF
+https://github.com/CyanoHao/Resource-Han-Rounded/releases/tag/v0.990
+许可原文  https://github.com/CyanoHao/Resource-Han-Rounded/blob/v0.990/LICENSE.txt
+版权  Cyano Hao 2018–2019，Adobe 2014、2015、2018。完整声明及 SIL OFL 1.1 见 OFL.txt。
+修改  字体内部名称和 CSS 族名改为 YZ Round UI，按拉丁、符号、原型用字频率和 GB 2312 汉字切分并转换为 WOFF2。
+修改  两字重单独复制 U+00B7 的轮廓并居中，水平前进宽度从 1000 改为 360。U+2022、U+2027、U+30FB 沿用原字形及宽度。

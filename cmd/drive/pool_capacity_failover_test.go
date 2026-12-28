@@ -1,0 +1,1364 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func jsonInt64(t *testing.T, m M, key string) int64 {
+	t.Helper()
+	v, ok := m[key].(float64)
+	if !ok {
+		t.Fatalf("expected numeric %q in %v, got %T (%#v)", key, m, m[key], m[key])
+	}
+	return int64(v)
+}
+
+func findPoolItem(t *testing.T, resp M, pid string) M {
+	t.Helper()
+	items, ok := resp["items"].([]any)
+	if !ok {
+		t.Fatalf("expected items array in %v", resp)
+	}
+	for _, raw := range items {
+		m := M(raw.(map[string]any))
+		if m.s("id") == pid {
+			return m
+		}
+	}
+	t.Fatalf("pool %q not found in response", pid)
+	return nil
+}
+
+func TestPoolCapacityGroupsAndUnknownVsZero(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "cap-sup", "superadmin", 64<<20)
+	bulkRoot := filepath.Join(root, "postgres", "bulk")
+
+	prevStat := statPoolFS
+	prevProfiles := profiles
+	t.Cleanup(func() {
+		statPoolFS = prevStat
+		profiles = prevProfiles
+	})
+
+	profiles = map[string]profile{
+		"wd-a": {Driver: "webdav", URL: "https://127.0.0.1:8443/wda", User: "u", Secret: "s", Approved: true},
+		"wd-b": {Driver: "webdav", URL: "https://127.0.0.1:8443/wdb", User: "u", Secret: "s", Approved: true},
+	}
+
+	const (
+		localSame  = "local-same"
+		localOther = "local-other"
+		localOff   = "local-off"
+		wdA        = "wd-pool-a"
+		wdB        = "wd-pool-b"
+	)
+	d.addPool(localSame, "Local Same Disk", 400<<20, 1)
+	d.addPool(localOther, "Local Second Disk", 0, 1)
+	d.addPool(localOff, "Local Offline", 0, 1)
+	if err := os.Remove(filepath.Join(bulkRoot, localOff, ".drive")); err != nil {
+		t.Fatal(err)
+	}
+
+	d.addPool(wdA, "WebDAV A", 1<<30, 1)
+	d.rows("update pools set driver='webdav',profile='wd-a',endpoint_id=$1 where id=$2", profiles["wd-a"].identity(), wdA)
+	d.addPool(wdB, "WebDAV B", 1<<30, 1)
+	d.rows("update pools set driver='webdav',profile='wd-b',endpoint_id=$1 where id=$2", profiles["wd-b"].identity(), wdB)
+
+	defaultWritable := int64(500 << 20)
+	statPoolFS = func(path string) (fsStats, error) {
+		switch filepath.Base(path) {
+		case localOther:
+			return fsStats{dev: 202, free: 300 << 20, rawWritable: 200 << 20}, nil
+		default:
+			return fsStats{dev: 101, free: 600 << 20, rawWritable: defaultWritable}, nil
+		}
+	}
+
+	rec := callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil)
+	if rec.Code != 200 {
+		t.Fatalf("GET /admin/pools: %d %s", rec.Code, rec.Body.String())
+	}
+	resp := decodeJSON(t, rec)
+	summary := M(resp["summary"].(map[string]any))
+
+	// Same-device pools (default + local-same) must NOT double-count free space:
+	// fs:101 (500 MiB) + fs:202 (200 MiB) = 700 MiB, never 500 + 400 + 200 = 1100 MiB.
+	if got := jsonInt64(t, summary, "knownWritable"); got != 700<<20 {
+		t.Fatalf("expected deduplicated knownWritable=%d, got %d (summary=%v)", int64(700<<20), got, summary)
+	}
+	if !summary.b("hasUnknownCapacity") || jsonInt64(t, summary, "unknownCapacityPools") != 3 {
+		t.Fatalf("expected 3 unknown-capacity pools (wd-a, wd-b, local-off), got %v", summary)
+	}
+	groups := summary["capacityGroups"].([]any)
+	if len(groups) != 2 {
+		t.Fatalf("expected 2 verified filesystem capacity groups, got %d (%v)", len(groups), groups)
+	}
+	g0 := M(groups[0].(map[string]any))
+	if g0.s("id") != "fs:101" || len(g0["poolIds"].([]any)) != 2 || jsonInt64(t, g0, "writable") != 500<<20 {
+		t.Fatalf("unexpected shared group fs:101: %v", g0)
+	}
+
+	// Offline pool reports unknown (nil), NOT zero (0).
+	offItem := findPoolItem(t, resp, localOff)
+	if offItem.s("effectiveStatus") != "unavailable" || offItem.s("unavailableReason") != "offline" || offItem["writable"] != nil || offItem["physicalFree"] != nil || offItem["capacityGroup"] != nil {
+		t.Fatalf("offline pool must report unavailable/offline with nil capacity: %v", offItem)
+	}
+
+	// Two WebDAV pools with identical budgets must NOT be guessed into a shared capacity group,
+	// and must distinguish unknown physicalFree (nil) from 0.
+	wdAItem := findPoolItem(t, resp, wdA)
+	wdBItem := findPoolItem(t, resp, wdB)
+	for _, it := range []M{wdAItem, wdBItem} {
+		if it.s("effectiveStatus") != "active" || it.s("capacitySource") != "budget" || it["capacityGroup"] != nil || it["physicalFree"] != nil || it["writable"] != nil || jsonInt64(t, it, "budgetRemaining") != 1<<30 {
+			t.Fatalf("remote pool must not guess capacityGroup or fabricate physicalFree: %v", it)
+		}
+	}
+
+	// Dashboard exposes the same deduplicated poolSummary.
+	dash := callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil)
+	if dash.Code != 200 {
+		t.Fatalf("GET /admin/dashboard: %d %s", dash.Code, dash.Body.String())
+	}
+	dashSummary := M(decodeJSON(t, dash)["poolSummary"].(map[string]any))
+	if jsonInt64(t, dashSummary, "knownWritable") != 700<<20 {
+		t.Fatalf("dashboard knownWritable mismatch: %v", dashSummary)
+	}
+
+	// Disk full (writable == 0) and budget exhausted (over_budget -> writable == 0) must report explicit 0, distinct from nil/unknown.
+	defaultWritable = 0
+	d.rows("insert into blobs(id,pool,size,hash) values('wd-fill',$1,$2,'00')", wdA, int64(1<<30))
+	rec2 := callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil)
+	if rec2.Code != 200 {
+		t.Fatalf("GET /admin/pools full state: %d", rec2.Code)
+	}
+	resp2 := decodeJSON(t, rec2)
+	defItem := findPoolItem(t, resp2, "default")
+	if defItem.s("effectiveStatus") != "full" || defItem.s("unavailableReason") != "disk_full" || jsonInt64(t, defItem, "writable") != 0 || jsonInt64(t, defItem, "physicalFree") != 600<<20 {
+		t.Fatalf("full local pool must report explicit 0 writable and disk_full: %v", defItem)
+	}
+	wdAFull := findPoolItem(t, resp2, wdA)
+	if wdAFull.s("effectiveStatus") != "full" || wdAFull.s("unavailableReason") != "over_budget" || jsonInt64(t, wdAFull, "writable") != 0 || jsonInt64(t, wdAFull, "budgetRemaining") != 0 || wdAFull["physicalFree"] != nil {
+		t.Fatalf("exhausted remote pool must report over_budget with writable=0 and physicalFree=nil: %v", wdAFull)
+	}
+}
+
+func TestPoolSelectionBoundaryAndWriteProtection(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "sel-sup", "superadmin", 64<<20)
+	autoCookie := seedUserSession(d, "sel-auto", "user", 64<<20)
+	pinCookie := seedUserSession(d, "sel-pin", "user", 64<<20)
+	bulkRoot := filepath.Join(root, "postgres", "bulk")
+
+	prevStat := statPoolFS
+	prevProfiles := profiles
+	t.Cleanup(func() {
+		statPoolFS = prevStat
+		profiles = prevProfiles
+	})
+	profiles = map[string]profile{
+		"nd-unapproved": {Driver: "node", URL: "https://127.0.0.1:9446/store", CA: "/ca.pem", Cert: "/c.pem", Key: "/k.pem", Approved: true},
+	}
+
+	const (
+		hddB     = "hdd-b"
+		poolRO   = "pool-ro"
+		poolOff  = "pool-off"
+		poolNode = "pool-node"
+	)
+	d.addPool(hddB, "HDD B", 0, 1)
+	d.addPool(poolRO, "Pool Readonly", 0, 100)
+	d.rows("update pools set status='readonly' where id=$1", poolRO)
+	d.addPool(poolOff, "Pool Offline", 0, 100)
+	if err := os.Remove(filepath.Join(bulkRoot, poolOff, ".drive")); err != nil {
+		t.Fatal(err)
+	}
+	d.addPool(poolNode, "Unapproved Node", 1<<20, 100)
+	d.rows("update pools set driver='node',profile='nd-unapproved',endpoint_id=$1 where id=$2", profiles["nd-unapproved"].identity(), poolNode)
+
+	defaultWritable := int64(0)
+	hddBWritable := int64(50 << 20)
+	statPoolFS = func(path string) (fsStats, error) {
+		if filepath.Base(path) == hddB {
+			return fsStats{dev: 202, free: hddBWritable + (10 << 20), rawWritable: hddBWritable}, nil
+		}
+		return fsStats{dev: 101, free: defaultWritable + (10 << 20), rawWritable: defaultWritable}, nil
+	}
+
+	// 1. Default auto-allocation skips full default, readonly, offline, and unapproved node -> lands on hdd-b.
+	body, ct := multipartBody(t, "", "auto.bin", bytes.Repeat([]byte("A"), 2048))
+	up := callDrive("POST", "/api/v1/files", autoCookie, body, map[string]string{"Content-Type": ct})
+	if up.Code != 200 {
+		t.Fatalf("auto upload expected 200 on hdd-b, got %d %s", up.Code, up.Body.String())
+	}
+	autoFile := decodeJSON(t, up).s("id")
+	if got := d.one("select pool from tree where id=$1", autoFile).s("pool"); got != hddB {
+		t.Fatalf("expected auto upload routed to %s, got %q", hddB, got)
+	}
+
+	// 2. Single file cannot be split across pools: default=4096, hdd-b=4096 -> 6000-byte upload returns 507.
+	defaultWritable = 4096
+	hddBWritable = 4096
+	split := callDrive("POST", "/api/upload/tus", autoCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "6000",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "nosplit.bin"}),
+	})
+	if split.Code != 507 {
+		t.Fatalf("expected 507 when no single pool can fit file, got %d %s", split.Code, split.Body.String())
+	}
+
+	// 3. Pinned user NEVER overflows to healthy hdd-b when pinned pool lacks capacity (507) or is readonly/offline/revoked (503).
+	defaultWritable = 1024
+	hddBWritable = 50 << 20
+	pinTo := func(pid string) {
+		t.Helper()
+		r := callDrive("PATCH", "/api/v1/admin/users/sel-pin", superCookie, strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, pid)), map[string]string{"Content-Type": "application/json"})
+		if r.Code != 200 {
+			t.Fatalf("pin to %s: %d %s", pid, r.Code, r.Body.String())
+		}
+	}
+
+	pinTo("default")
+	overPin := callDrive("POST", "/api/upload/tus", pinCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "2048",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "pin-over.bin"}),
+	})
+	if overPin.Code != 507 {
+		t.Fatalf("pinned full pool must return 507 without overflow, got %d %s", overPin.Code, overPin.Body.String())
+	}
+
+	for _, tc := range []struct {
+		name string
+		pid  string
+	}{
+		{"readonly", poolRO},
+		{"offline", poolOff},
+		{"unapproved node", poolNode},
+	} {
+		pinTo(tc.pid)
+		rec := callDrive("POST", "/api/upload/tus", pinCookie, nil, map[string]string{
+			"Tus-Resumable":   "1.0.0",
+			"Upload-Length":   "512",
+			"Upload-Metadata": tusMeta(map[string]string{"filename": tc.name + ".bin"}),
+		})
+		if rec.Code != 503 || !strings.Contains(rec.Body.String(), `"pool_unavailable"`) {
+			t.Fatalf("pinned %s pool must return 503 pool_unavailable without overflow, got %d %s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Default pool offline enforces site-wide 503 offline even if hdd-b is healthy (POOL-08).
+	defSentinel := filepath.Join(bulkRoot, "default", ".drive")
+	origMarker, err := os.ReadFile(defSentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(defSentinel); err != nil {
+		t.Fatal(err)
+	}
+	siteDown := callDrive("POST", "/api/upload/tus", autoCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "256",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "down.bin"}),
+	})
+	if err := os.WriteFile(defSentinel, origMarker, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if siteDown.Code != 503 || !strings.Contains(siteDown.Body.String(), `"offline"`) {
+		t.Fatalf("default pool offline must fail 503 offline, got %d %s", siteDown.Code, siteDown.Body.String())
+	}
+}
+
+func TestInFlightUploadPoolBindingAndOutageRecovery(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "flt-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "flt-u", "user", 64<<20)
+	bulkRoot := filepath.Join(root, "postgres", "bulk")
+
+	const (
+		poolA = "bind-a"
+		poolB = "bind-b"
+	)
+	d.addPool(poolA, "Bind Pool A", 1<<20, 1)
+	d.addPool(poolB, "Bind Pool B", 1<<20, 1)
+
+	if r := callDrive("PATCH", "/api/v1/admin/users/flt-u", superCookie, strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, poolA)), map[string]string{"Content-Type": "application/json"}); r.Code != 200 {
+		t.Fatalf("pin to poolA: %d %s", r.Code, r.Body.String())
+	}
+
+	payload := bytes.Repeat([]byte("BIND-KEEP-POOL-0123456789abcdef!"), 256) // 8192 bytes
+	create := callDrive("POST", "/api/upload/tus", userCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   strconv.Itoa(len(payload)),
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "bound.bin"}),
+	})
+	if create.Code != 201 {
+		t.Fatalf("tus create: %d %s", create.Code, create.Body.String())
+	}
+	loc := create.Header().Get("Location")
+	uploadID := loc[strings.LastIndex(loc, "/")+1:]
+
+	// First chunk lands on poolA.
+	p1 := callDrive("PATCH", loc, userCookie, bytes.NewReader(payload[:4096]), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+	})
+	if p1.Code != 204 || p1.Header().Get("Upload-Offset") != "4096" {
+		t.Fatalf("chunk 1: %d %v %s", p1.Code, p1.Header(), p1.Body.String())
+	}
+
+	// Re-pin user to poolB, boost poolB weight, and mark poolA readonly.
+	if r := callDrive("PATCH", "/api/v1/admin/users/flt-u", superCookie, strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, poolB)), map[string]string{"Content-Type": "application/json"}); r.Code != 200 {
+		t.Fatalf("re-pin user: %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/pools/"+poolB, superCookie, strings.NewReader(`{"weight":500}`), map[string]string{"Content-Type": "application/json"}); r.Code != 200 {
+		t.Fatalf("update poolB weight: %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/pools/"+poolA, superCookie, strings.NewReader(`{"status":"readonly"}`), map[string]string{"Content-Type": "application/json"}); r.Code != 200 {
+		t.Fatalf("set poolA readonly: %d", r.Code)
+	}
+
+	// In-flight upload must stay bound to poolA with intact reservation accounting.
+	uRow := d.one("select pool,size,pos from uploads where id=$1", uploadID)
+	if uRow == nil || uRow.s("pool") != poolA || uRow.n("pos") != 4096 || uRow.n("size") != int64(len(payload)) {
+		t.Fatalf("upload binding mutated: %v", uRow)
+	}
+	if got := d.one(poolSQL+" where id=$1", poolA).n("reserved"); got != int64(len(payload)) {
+		t.Fatalf("expected poolA reserved=%d, got %d", len(payload), got)
+	}
+	if got := d.one(poolSQL+" where id=$1", poolB).n("reserved"); got != 0 {
+		t.Fatalf("poolB must have 0 reserved, got %d", got)
+	}
+
+	// Simulate poolA outage mid-upload -> PATCH returns 503, preserves offset/chunks, never re-routes to poolB.
+	sentinelA := filepath.Join(bulkRoot, poolA, ".drive")
+	origA, err := os.ReadFile(sentinelA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(sentinelA); err != nil {
+		t.Fatal(err)
+	}
+	outage := callDrive("PATCH", loc, userCookie, bytes.NewReader(payload[4096:]), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "4096",
+		"Content-Type":  "application/offset+octet-stream",
+	})
+	if outage.Code != 503 {
+		t.Fatalf("expected 503 during bound pool outage, got %d %s", outage.Code, outage.Body.String())
+	}
+	uAfter := d.one("select pool,pos from uploads where id=$1", uploadID)
+	if uAfter == nil || uAfter.s("pool") != poolA || uAfter.n("pos") != 4096 {
+		t.Fatalf("upload state lost or rerouted during outage: %v", uAfter)
+	}
+
+	// Restore poolA (still readonly per POOL-06) -> pre-reserved upload resumes and completes cleanly on poolA.
+	if err := os.WriteFile(sentinelA, origA, 0600); err != nil {
+		t.Fatal(err)
+	}
+	head := callDrive("HEAD", loc, userCookie, nil, map[string]string{"Tus-Resumable": "1.0.0"})
+	if head.Code != 200 || head.Header().Get("Upload-Offset") != "4096" {
+		t.Fatalf("HEAD after recovery: %d %v", head.Code, head.Header())
+	}
+	p2 := callDrive("PATCH", loc, userCookie, bytes.NewReader(payload[4096:]), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "4096",
+		"Content-Type":  "application/offset+octet-stream",
+	})
+	fileID := p2.Header().Get("Upload-File-Id")
+	if p2.Code != 204 || fileID == "" {
+		t.Fatalf("final patch on recovered readonly poolA failed: %d %v %s", p2.Code, p2.Header(), p2.Body.String())
+	}
+	if got := d.one("select pool from tree where id=$1", fileID).s("pool"); got != poolA {
+		t.Fatalf("completed upload must remain on bound poolA, got %q", got)
+	}
+	dl := callDrive("GET", "/api/v1/files/"+fileID+"/download", userCookie, nil, nil)
+	if dl.Code != 200 || !bytes.Equal(dl.Body.Bytes(), payload) {
+		t.Fatalf("download completed upload failed: %d len=%d", dl.Code, dl.Body.Len())
+	}
+
+	// Readonly completion exception must NEVER allow new uploads or bypass expiry, revocation, halt, or pool identity checks.
+	if r := callDrive("PATCH", "/api/v1/admin/users/flt-u", superCookie, strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, poolA)), map[string]string{"Content-Type": "application/json"}); r.Code != 200 {
+		t.Fatalf("re-pin to readonly poolA: %d", r.Code)
+	}
+	newOnRO := callDrive("POST", "/api/upload/tus", userCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "64",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "new-ro.bin"}),
+	})
+	if newOnRO.Code != 503 || !strings.Contains(newOnRO.Body.String(), `"pool_unavailable"`) {
+		t.Fatalf("new upload on readonly poolA must fail 503 pool_unavailable, got %d %s", newOnRO.Code, newOnRO.Body.String())
+	}
+
+	prevProfiles := profiles
+	t.Cleanup(func() { profiles = prevProfiles })
+	profiles = map[string]profile{
+		"nd-flt": {Driver: "node", URL: "https://127.0.0.1:9448/store", CA: "/ca.pem", Cert: "/c.pem", Key: "/k.pem", Approved: true},
+		"wd-flt": {Driver: "webdav", URL: "https://127.0.0.1:8448/store", User: "u", Secret: "s", Approved: true},
+	}
+	const (
+		ndPool = "flt-node"
+		wdPool = "flt-wd"
+	)
+	d.addPool(ndPool, "InFlight Node", 1<<20, 1)
+	d.rows("insert into node_enrollments(id,profile,endpoint,expires,node_id,fingerprint,status) values('enr-flt','nd-flt',$1,now()+interval '1 hour','node-flt',$2,'approved')", profiles["nd-flt"].URL, strings.Repeat("bb", 32))
+	d.rows("update pools set driver='node',profile='nd-flt',endpoint_id=$1 where id=$2", profiles["nd-flt"].identity(), ndPool)
+
+	d.addPool(wdPool, "InFlight WebDAV", 1<<20, 1)
+	d.rows("update pools set driver='webdav',profile='wd-flt',endpoint_id=$1 where id=$2", profiles["wd-flt"].identity(), wdPool)
+
+	// Start in-flight upload on approved node pool, then revoke node -> PATCH must fail 503 profile while DELETE still cancels.
+	if r := callDrive("PATCH", "/api/v1/admin/users/flt-u", superCookie, strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, ndPool)), map[string]string{"Content-Type": "application/json"}); r.Code != 200 {
+		t.Fatalf("pin to ndPool: %d", r.Code)
+	}
+	ndCreate := callDrive("POST", "/api/upload/tus", userCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "128",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "nd-flt.bin"}),
+	})
+	if ndCreate.Code != 201 {
+		t.Fatalf("create upload on ndPool: %d %s", ndCreate.Code, ndCreate.Body.String())
+	}
+	ndLoc := ndCreate.Header().Get("Location")
+	ndID := ndLoc[strings.LastIndex(ndLoc, "/")+1:]
+	if p := callDrive("PATCH", ndLoc, userCookie, bytes.NewReader(make([]byte, 64)), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+	}); p.Code != 204 {
+		t.Fatalf("first patch on ndPool: %d %s", p.Code, p.Body.String())
+	}
+	d.rows("update node_enrollments set status='revoked' where id='enr-flt'")
+	if revPatch := callDrive("PATCH", ndLoc, userCookie, bytes.NewReader(make([]byte, 64)), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "64",
+		"Content-Type":  "application/offset+octet-stream",
+	}); revPatch.Code != 503 || !strings.Contains(revPatch.Body.String(), `"profile"`) {
+		t.Fatalf("revoked node must block in-flight PATCH with 503 profile, got %d %s", revPatch.Code, revPatch.Body.String())
+	}
+	if d.one("select id from uploads where id=$1 and pos=64", ndID) == nil {
+		t.Fatal("revoked-node rejection must preserve in-flight upload record")
+	}
+	if del := callDrive("DELETE", ndLoc, userCookie, nil, map[string]string{"Tus-Resumable": "1.0.0"}); del.Code != 204 {
+		t.Fatalf("user must still be able to cancel upload on revoked pool: %d", del.Code)
+	}
+
+	// Start in-flight upload on WebDAV pool -> halted remote, endpoint identity mismatch, and expiry must all block continuation.
+	if r := callDrive("PATCH", "/api/v1/admin/users/flt-u", superCookie, strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, wdPool)), map[string]string{"Content-Type": "application/json"}); r.Code != 200 {
+		t.Fatalf("pin to wdPool: %d", r.Code)
+	}
+	wdCreate := callDrive("POST", "/api/upload/tus", userCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "128",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "wd-flt.bin"}),
+	})
+	if wdCreate.Code != 201 {
+		t.Fatalf("create upload on wdPool: %d %s", wdCreate.Code, wdCreate.Body.String())
+	}
+	wdLoc := wdCreate.Header().Get("Location")
+	wdID := wdLoc[strings.LastIndex(wdLoc, "/")+1:]
+	if p := callDrive("PATCH", wdLoc, userCookie, bytes.NewReader(make([]byte, 64)), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+	}); p.Code != 204 {
+		t.Fatalf("first patch on wdPool: %d %s", p.Code, p.Body.String())
+	}
+	d.rows("insert into remote_health(endpoint,halted,reason) values($1,true,'authorization')", profiles["wd-flt"].identity())
+	if haltPatch := callDrive("PATCH", wdLoc, userCookie, bytes.NewReader(make([]byte, 64)), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "64",
+		"Content-Type":  "application/offset+octet-stream",
+	}); haltPatch.Code != 503 || !strings.Contains(haltPatch.Body.String(), `"authorization_required"`) {
+		t.Fatalf("halted remote must block in-flight PATCH with 503 authorization_required, got %d %s", haltPatch.Code, haltPatch.Body.String())
+	}
+	d.rows("delete from remote_health where endpoint=$1", profiles["wd-flt"].identity())
+	d.rows("update pools set endpoint_id='mismatched-endpoint' where id=$1", wdPool)
+	if idPatch := callDrive("PATCH", wdLoc, userCookie, bytes.NewReader(make([]byte, 64)), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "64",
+		"Content-Type":  "application/offset+octet-stream",
+	}); idPatch.Code != 503 || !strings.Contains(idPatch.Body.String(), `"profile"`) {
+		t.Fatalf("endpoint identity mismatch must block in-flight PATCH with 503 profile, got %d %s", idPatch.Code, idPatch.Body.String())
+	}
+	d.rows("update pools set endpoint_id=$1,status='readonly' where id=$2", profiles["wd-flt"].identity(), wdPool)
+	d.rows("update uploads set expires=now()-interval '1 second' where id=$1", wdID)
+	if expPatch := callDrive("PATCH", wdLoc, userCookie, bytes.NewReader(make([]byte, 64)), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "64",
+		"Content-Type":  "application/offset+octet-stream",
+	}); expPatch.Code != 410 {
+		t.Fatalf("expired upload on readonly pool must fail 410, got %d %s", expPatch.Code, expPatch.Body.String())
+	}
+}
+
+func TestCrossPoolDownloadFailoverIntegrityAndRange(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "fo-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "fo-u", "user", 64<<20)
+	bulkRoot := filepath.Join(root, "postgres", "bulk")
+
+	prevProfiles := profiles
+	t.Cleanup(func() { profiles = prevProfiles })
+	profiles = map[string]profile{
+		"fo-node": {Driver: "node", URL: "https://127.0.0.1:9447/store", CA: "/ca.pem", Cert: "/c.pem", Key: "/k.pem", Approved: true},
+	}
+
+	const (
+		primaryPool = "fo-primary"
+		badRepPool  = "00-bad-rep"
+		goodRepPool = "zz-good-rep"
+		nodeRepPool = "01-node-rep"
+	)
+	d.addPool(primaryPool, "Primary Local", 1<<20, 1)
+	d.addPool(badRepPool, "Corrupt Replica", 1<<20, 1)
+	d.addPool(goodRepPool, "Healthy Replica", 1<<20, 1)
+	d.addPool(nodeRepPool, "Revoked Node Replica", 1<<20, 1)
+	d.rows("insert into node_enrollments(id,profile,endpoint,expires,node_id,fingerprint,status) values('enr-fo','fo-node',$1,now()+interval '1 hour','node-fo',$2,'approved')", profiles["fo-node"].URL, strings.Repeat("aa", 32))
+	d.rows("update pools set driver='node',profile='fo-node',endpoint_id=$1 where id=$2", profiles["fo-node"].identity(), nodeRepPool)
+
+	if r := callDrive("PATCH", "/api/v1/admin/users/fo-u", superCookie, strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, primaryPool)), map[string]string{"Content-Type": "application/json"}); r.Code != 200 {
+		t.Fatalf("pin fo-u: %d", r.Code)
+	}
+
+	payload := []byte("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-cross-pool-range-failover-payload-0123456789abcdef!")
+	body, ct := multipartBody(t, "", "replica-test.bin", payload)
+	up := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+	if up.Code != 200 {
+		t.Fatalf("upload to primary: %d %s", up.Code, up.Body.String())
+	}
+	fileID := decodeJSON(t, up).s("id")
+	blobRow := d.one("select blob,pool from tree where id=$1", fileID)
+	blobID := blobRow.s("blob")
+	if blobRow.s("pool") != primaryPool {
+		t.Fatalf("expected blob on %s, got %q", primaryPool, blobRow.s("pool"))
+	}
+
+	// Replicate blob to all three replica pools via real replicate jobs.
+	for _, target := range []string{badRepPool, goodRepPool, nodeRepPool} {
+		rep := callDrive("POST", "/api/v1/admin/pools/"+primaryPool+"/replicate", superCookie, strings.NewReader(fmt.Sprintf(`{"targetId":%q}`, target)), map[string]string{"Content-Type": "application/json"})
+		if rep.Code != 200 {
+			t.Fatalf("queue replicate to %s: %d %s", target, rep.Code, rep.Body.String())
+		}
+		d.rows("begin")
+		d.runJob()
+		d.rows("commit")
+		d.rows("begin")
+		d.runJob()
+		d.rows("commit")
+		if d.one("select pool from replicas where blob=$1 and pool=$2", blobID, target) == nil {
+			t.Fatalf("expected replica row created for %s", target)
+		}
+	}
+
+	// Corrupt 00-bad-rep's replica in place (same byte length, altered content) and revoke 01-node-rep.
+	badPath := filepath.Join(bulkRoot, badRepPool, blobID)
+	corruptBytes := append([]byte(nil), payload...)
+	corruptBytes[20] ^= 0xff
+	if err := os.WriteFile(badPath, corruptBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d.rows("update node_enrollments set status='revoked' where id='enr-fo'")
+
+	// Take primary offline -> download must skip corrupt 00-bad-rep and revoked 01-node-rep,
+	// fail over to verified zz-good-rep, preserve Range 206 semantics, and keep blobs.pool unchanged.
+	primSentinel := filepath.Join(bulkRoot, primaryPool, ".drive")
+	origPrim, err := os.ReadFile(primSentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(primSentinel); err != nil {
+		t.Fatal(err)
+	}
+
+	rng := callDrive("GET", "/api/v1/files/"+fileID+"/download", userCookie, nil, map[string]string{"Range": "bytes=16-47"})
+	wantCR := fmt.Sprintf("bytes 16-47/%d", len(payload))
+	if rng.Code != 206 || !bytes.Equal(rng.Body.Bytes(), payload[16:48]) || rng.Header().Get("Content-Range") != wantCR {
+		t.Fatalf("failover Range 206 failed: code=%d cr=%q body=%q", rng.Code, rng.Header().Get("Content-Range"), rng.Body.String())
+	}
+	full := callDrive("GET", "/api/v1/files/"+fileID+"/download", userCookie, nil, nil)
+	if full.Code != 200 || !bytes.Equal(full.Body.Bytes(), payload) {
+		t.Fatalf("failover full download failed: code=%d body=%q", full.Code, full.Body.String())
+	}
+	if got := d.one("select pool from blobs where id=$1", blobID).s("pool"); got != primaryPool {
+		t.Fatalf("failover must never mutate blobs.pool, got %q", got)
+	}
+
+	// Take zz-good-rep offline too -> neither corrupted 00-bad-rep nor revoked 01-node-rep may be served.
+	goodSentinel := filepath.Join(bulkRoot, goodRepPool, ".drive")
+	origGood, err := os.ReadFile(goodSentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(goodSentinel); err != nil {
+		t.Fatal(err)
+	}
+	noneOK := callDrive("GET", "/api/v1/files/"+fileID+"/download", userCookie, nil, nil)
+	if noneOK.Code != 503 {
+		t.Fatalf("must reject when only corrupted/revoked replicas remain, got %d %q", noneOK.Code, noneOK.Body.String())
+	}
+
+	// Restore zz-good-rep, then take default pool offline -> site-wide 503 offline (no failover per POOL-08).
+	if err := os.WriteFile(goodSentinel, origGood, 0600); err != nil {
+		t.Fatal(err)
+	}
+	defSentinel := filepath.Join(bulkRoot, "default", ".drive")
+	origDef, err := os.ReadFile(defSentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(defSentinel); err != nil {
+		t.Fatal(err)
+	}
+	defDown := callDrive("GET", "/api/v1/files/"+fileID+"/download", userCookie, nil, nil)
+	if err := os.WriteFile(defSentinel, origDef, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if defDown.Code != 503 || !strings.Contains(defDown.Body.String(), `"offline"`) {
+		t.Fatalf("default pool offline must fail 503 offline without failover, got %d %s", defDown.Code, defDown.Body.String())
+	}
+
+	// Restore primary and remove zz-good-rep -> serves primary cleanly again.
+	if err := os.WriteFile(primSentinel, origPrim, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(goodSentinel); err != nil {
+		t.Fatal(err)
+	}
+	back := callDrive("GET", "/api/v1/files/"+fileID+"/download", userCookie, nil, nil)
+	if back.Code != 200 || !bytes.Equal(back.Body.Bytes(), payload) {
+		t.Fatalf("download after primary recovery failed: %d", back.Code)
+	}
+}
+
+func TestSnapshotPreviewAndZeroByteFailover(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "sf-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "sf-u", "user", 64<<20)
+	bulkRoot := filepath.Join(root, "postgres", "bulk")
+
+	backupDir := filepath.Join(root, "snap-failover-backups")
+	if err := os.MkdirAll(backupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(backupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRIVE_STATE", filepath.Join(root, "postgres", "state"))
+	t.Setenv("DRIVE_BACKUP", backupDir)
+
+	const (
+		primaryPool = "sf-primary"
+		repPool     = "sf-replica"
+	)
+	d.addPool(primaryPool, "Snapshot Primary", 1<<20, 1)
+	d.addPool(repPool, "Snapshot Replica", 1<<20, 1)
+	if r := callDrive("PATCH", "/api/v1/admin/users/sf-u", superCookie, strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, primaryPool)), map[string]string{"Content-Type": "application/json"}); r.Code != 200 {
+		t.Fatalf("pin sf-u: %d", r.Code)
+	}
+
+	noteData := []byte("hello-replica-snapshot-preview")
+	b1, ct1 := multipartBody(t, "", "hello.txt", noteData)
+	up1 := callDrive("POST", "/api/v1/files", userCookie, b1, map[string]string{"Content-Type": ct1})
+	if up1.Code != 200 {
+		t.Fatalf("upload hello.txt: %d %s", up1.Code, up1.Body.String())
+	}
+	noteID := decodeJSON(t, up1).s("id")
+
+	b2, ct2 := multipartBody(t, "", "zero.txt", []byte{})
+	up2 := callDrive("POST", "/api/v1/files", userCookie, b2, map[string]string{"Content-Type": ct2})
+	if up2.Code != 200 {
+		t.Fatalf("upload zero.txt: %d %s", up2.Code, up2.Body.String())
+	}
+	zeroID := decodeJSON(t, up2).s("id")
+
+	noteMeta := d.one("select blob,hash,size from tree where id=$1", noteID)
+	zeroMeta := d.one("select blob,hash,size from tree where id=$1", zeroID)
+	if zeroMeta.n("size") != 0 {
+		t.Fatalf("expected 0-byte blob metadata, got %v", zeroMeta)
+	}
+
+	// Replicate both blobs (including legitimate 0-byte file) to repPool.
+	rep := callDrive("POST", "/api/v1/admin/pools/"+primaryPool+"/replicate", superCookie, strings.NewReader(fmt.Sprintf(`{"targetId":%q}`, repPool)), map[string]string{"Content-Type": "application/json"})
+	if rep.Code != 200 {
+		t.Fatalf("queue replicate: %d %s", rep.Code, rep.Body.String())
+	}
+	for range 3 {
+		d.rows("begin")
+		d.runJob()
+		d.rows("commit")
+	}
+	if d.one("select count(*) n from replicas where pool=$1", repPool).n("n") != 2 {
+		t.Fatal("expected both blobs replicated to repPool")
+	}
+
+	// Take primaryPool offline -> snapshot, preview, and omitted-size/0-byte open must all fail over cleanly.
+	if err := os.Remove(filepath.Join(bulkRoot, primaryPool, ".drive")); err != nil {
+		t.Fatal(err)
+	}
+
+	d.rows("begin isolation level repeatable read")
+	snapSize := d.snapshot("snapfo")
+	d.rows("commit")
+	if snapSize != int64(len(noteData)) {
+		t.Fatalf("expected snapshot size=%d, got %d", len(noteData), snapSize)
+	}
+	if got := inspectSnapshot("snapfo", nil, ""); got != int64(len(noteData)) {
+		t.Fatalf("inspectSnapshot mismatch: got %d want %d", got, len(noteData))
+	}
+
+	prevNote := callDrive("GET", "/api/v1/files/"+noteID+"/preview", userCookie, nil, nil)
+	if prevNote.Code != 200 || !bytes.Equal(prevNote.Body.Bytes(), noteData) {
+		t.Fatalf("preview failover for hello.txt failed: %d %q", prevNote.Code, prevNote.Body.String())
+	}
+	prevZero := callDrive("GET", "/api/v1/files/"+zeroID+"/preview", userCookie, nil, nil)
+	if prevZero.Code != 200 || prevZero.Body.Len() != 0 {
+		t.Fatalf("preview failover for 0-byte zero.txt failed: %d len=%d", prevZero.Code, prevZero.Body.Len())
+	}
+
+	// Omitted size backfills authoritative 0 from blobs and succeeds on verified replica.
+	rZero := d.open(M{"pool": primaryPool, "blob": zeroMeta.s("blob"), "hash": zeroMeta.s("hash")})
+	gotZero, err := io.ReadAll(rZero)
+	rZero.Close()
+	if err != nil || len(gotZero) != 0 {
+		t.Fatalf("omitted-size 0-byte failover failed: err=%v len=%d", err, len(gotZero))
+	}
+
+	// Wrong length, wrong digest, and negative length must all be strictly rejected (never relaxed).
+	if p, ok := catchProblem(func() {
+		src := d.open(M{"pool": primaryPool, "blob": noteMeta.s("blob"), "hash": noteMeta.s("hash"), "size": int64(len(noteData) + 3)})
+		src.Close()
+	}); !ok || p.status == 200 {
+		t.Fatalf("wrong expected size must be rejected on failover, got ok=%v problem=%+v", ok, p)
+	}
+	if p, ok := catchProblem(func() {
+		src := d.open(M{"pool": primaryPool, "blob": noteMeta.s("blob"), "hash": strings.Repeat("0", 64), "size": int64(len(noteData))})
+		src.Close()
+	}); !ok || p.status == 200 {
+		t.Fatalf("wrong expected hash must be rejected on failover, got ok=%v problem=%+v", ok, p)
+	}
+	if p, ok := catchProblem(func() {
+		src := d.open(M{"pool": primaryPool, "blob": noteMeta.s("blob"), "hash": noteMeta.s("hash"), "size": int64(-1)})
+		src.Close()
+	}); !ok || p.code != "corrupt" {
+		t.Fatalf("negative expected size must fail 500 corrupt, got ok=%v problem=%+v", ok, p)
+	}
+}
+
+func TestLocalMultiDiskMountIdentityProbeAndFallbackGuard(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "md-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "md-u", "user", 64<<20)
+	bulkRoot := filepath.Join(root, "postgres", "bulk")
+
+	prevStat := statPoolFS
+	prevProfiles := profiles
+	t.Cleanup(func() {
+		statPoolFS = prevStat
+		profiles = prevProfiles
+	})
+
+	// 1. Start an in-flight tus upload on default before adding new local pools (POOL-03.1: must stay uninterrupted).
+	inFlightPayload := bytes.Repeat([]byte("POOL031-KEEP-UPLOAD-ALIVE-012345"), 128) // 4096 bytes
+	upInit := callDrive("POST", "/api/upload/tus", userCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   strconv.Itoa(len(inFlightPayload)),
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "inflight-default.bin"}),
+	})
+	if upInit.Code != 201 {
+		t.Fatalf("create inflight upload: %d %s", upInit.Code, upInit.Body.String())
+	}
+	upLoc := upInit.Header().Get("Location")
+	if p1 := callDrive("PATCH", upLoc, userCookie, bytes.NewReader(inFlightPayload[:2048]), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+	}); p1.Code != 204 {
+		t.Fatalf("first patch before pool add: %d %s", p1.Code, p1.Body.String())
+	}
+
+	// 2. Reject invalid initial status and verify duplicate-name rollback does not leave orphan directories.
+	if badSt := callDrive("POST", "/api/v1/admin/pools", superCookie, strings.NewReader(`{"name":"Bad Status","driver":"local","budget":0,"weight":1,"status":"offline"}`), map[string]string{"Content-Type": "application/json"}); badSt.Code != 400 {
+		t.Fatalf("invalid pool status must return 400, got %d %s", badSt.Code, badSt.Body.String())
+	}
+	mkSame := callDrive("POST", "/api/v1/admin/pools", superCookie, strings.NewReader(`{"name":"Same Disk Pool","driver":"local","budget":0,"weight":1}`), map[string]string{"Content-Type": "application/json"})
+	if mkSame.Code != 200 {
+		t.Fatalf("create same-disk pool: %d %s", mkSame.Code, mkSame.Body.String())
+	}
+	sameID := decodeJSON(t, mkSame).s("id")
+
+	beforeEntries, err := os.ReadDir(bulkRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dup := callDrive("POST", "/api/v1/admin/pools", superCookie, strings.NewReader(`{"name":"Same Disk Pool","driver":"local","budget":0,"weight":1}`), map[string]string{"Content-Type": "application/json"}); dup.Code != 409 {
+		t.Fatalf("duplicate pool name must return 409, got %d %s", dup.Code, dup.Body.String())
+	}
+	afterEntries, err := os.ReadDir(bulkRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterEntries) != len(beforeEntries) {
+		t.Fatalf("rolled-back duplicate pool leaked directory in BULK_DIR: before=%d after=%d", len(beforeEntries), len(afterEntries))
+	}
+
+	// 3. Create staged readonly local pool intended for second HDD (zero write race window before mount).
+	mkHdd2 := callDrive("POST", "/api/v1/admin/pools", superCookie, strings.NewReader(`{"name":"HDD2 Pool","driver":"local","budget":0,"weight":1,"status":"readonly"}`), map[string]string{"Content-Type": "application/json"})
+	if mkHdd2.Code != 200 {
+		t.Fatalf("create staged readonly pool: %d %s", mkHdd2.Code, mkHdd2.Body.String())
+	}
+	hdd2Resp := decodeJSON(t, mkHdd2)
+	hdd2ID := hdd2Resp.s("id")
+	if hdd2Resp.s("status") != "readonly" || hdd2Resp.s("effectiveStatus") != "readonly" || hdd2Resp.b("canWrite") || !hdd2Resp.b("sentinelOk") || hdd2Resp.s("mountStatus") != "same_fs_as_bulk" {
+		t.Fatalf("unexpected staged readonly pool response: %v", hdd2Resp)
+	}
+
+	// Complete the in-flight upload on default: adding local pools must not interrupt it.
+	if p2 := callDrive("PATCH", upLoc, userCookie, bytes.NewReader(inFlightPayload[2048:]), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "2048",
+		"Content-Type":  "application/offset+octet-stream",
+	}); p2.Code != 204 || p2.Header().Get("Upload-File-Id") == "" {
+		t.Fatalf("in-flight upload interrupted after adding local pools: %d %s", p2.Code, p2.Body.String())
+	}
+
+	// 4. Simulate second HDD mounted at BULK_DIR/<hdd2ID> (distinct st.Dev=303 vs BULK_DIR=101).
+	hdd2Dev := uint64(303)
+	statPoolFS = func(path string) (fsStats, error) {
+		if filepath.Base(path) == hdd2ID {
+			return fsStats{dev: hdd2Dev, free: 500 << 20, rawWritable: 400 << 20}, nil
+		}
+		return fsStats{dev: 101, free: 300 << 20, rawWritable: 200 << 20}, nil
+	}
+
+	// Inspect orthogonal mount identity, sentinel, capacity group, and readonly probe (must not create test file).
+	listRec := callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil)
+	if listRec.Code != 200 {
+		t.Fatalf("GET /admin/pools: %d %s", listRec.Code, listRec.Body.String())
+	}
+	listJSON := decodeJSON(t, listRec)
+	defItem := findPoolItem(t, listJSON, "default")
+	sameItem := findPoolItem(t, listJSON, sameID)
+	hdd2Item := findPoolItem(t, listJSON, hdd2ID)
+	if defItem.s("mountStatus") != "default_root" || !defItem.b("sentinelOk") || !defItem.b("sharedCapacityGroup") {
+		t.Fatalf("default pool orthogonal fields mismatch: %v", defItem)
+	}
+	if sameItem.s("mountStatus") != "same_fs_as_bulk" || !sameItem.b("sentinelOk") || !sameItem.b("sharedCapacityGroup") || !sameItem.b("canWrite") {
+		t.Fatalf("legitimate same-disk pool must remain active & flagged same_fs_as_bulk: %v", sameItem)
+	}
+	if hdd2Item.s("mountStatus") != "separate_fs" || !hdd2Item.b("sentinelOk") || hdd2Item.b("sharedCapacityGroup") || hdd2Item.s("capacityGroup") != "fs:303" || hdd2Item.s("effectiveStatus") != "readonly" {
+		t.Fatalf("separate_fs readonly pool mismatch: %v", hdd2Item)
+	}
+
+	roProbe := callDrive("POST", "/api/v1/admin/pools/"+hdd2ID+"/probe", superCookie, nil, nil)
+	if roProbe.Code != 200 {
+		t.Fatalf("readonly probe failed: %d %s", roProbe.Code, roProbe.Body.String())
+	}
+	roProbeJSON := decodeJSON(t, roProbe)
+	if roProbeJSON.s("status") != "readonly" || roProbeJSON.s("writeProbe") != "skipped_readonly" || roProbeJSON.s("mountStatus") != "separate_fs" || !roProbeJSON.b("sentinelOk") {
+		t.Fatalf("unexpected readonly probe result: %v", roProbeJSON)
+	}
+
+	// 5. Switch HDD2 pool to active -> Probe executes real write/readback/delete check and cleans up probe file.
+	if act := callDrive("PATCH", "/api/v1/admin/pools/"+hdd2ID, superCookie, strings.NewReader(`{"status":"active"}`), map[string]string{"Content-Type": "application/json"}); act.Code != 200 {
+		t.Fatalf("activate hdd2 pool: %d %s", act.Code, act.Body.String())
+	}
+	actProbe := callDrive("POST", "/api/v1/admin/pools/"+hdd2ID+"/probe", superCookie, nil, nil)
+	if actProbe.Code != 200 {
+		t.Fatalf("active probe failed: %d %s", actProbe.Code, actProbe.Body.String())
+	}
+	actProbeJSON := decodeJSON(t, actProbe)
+	if actProbeJSON.s("status") != "ready" || actProbeJSON.s("writeProbe") != "passed" || actProbeJSON.s("mountStatus") != "separate_fs" || !actProbeJSON.b("sentinelOk") {
+		t.Fatalf("unexpected active probe result: %v", actProbeJSON)
+	}
+	hdd2Entries, err := os.ReadDir(filepath.Join(bulkRoot, hdd2ID))
+	if err != nil || len(hdd2Entries) != 1 || hdd2Entries[0].Name() != ".drive" {
+		t.Fatalf("active probe left residual files in pool dir: err=%v entries=%v", err, hdd2Entries)
+	}
+
+	// Non-writable active local pool directory must fail Probe instead of falsely reporting ready.
+	if os.Geteuid() != 0 {
+		hdd2Dir := filepath.Join(bulkRoot, hdd2ID)
+		if err := os.Chmod(hdd2Dir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		roDirProbe := callDrive("POST", "/api/v1/admin/pools/"+hdd2ID+"/probe", superCookie, nil, nil)
+		_ = os.Chmod(hdd2Dir, 0700)
+		if roDirProbe.Code != 503 {
+			t.Fatalf("unwritable active local pool must fail 503 on probe, got %d %s", roDirProbe.Code, roDirProbe.Body.String())
+		}
+	}
+
+	// 6. Runtime fallback guard: if previously observed separate_fs drops back to BULK_DIR st.Dev
+	// even while a stale .drive exists underneath, writes and probes MUST fail 503 mount (never write to parent disk).
+	if pin := callDrive("PATCH", "/api/v1/admin/users/md-u", superCookie, strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, hdd2ID)), map[string]string{"Content-Type": "application/json"}); pin.Code != 200 {
+		t.Fatalf("pin md-u to hdd2: %d %s", pin.Code, pin.Body.String())
+	}
+	hdd2Dev = 101 // simulate unmount falling back to parent BULK_DIR FS with stale .drive still present
+
+	lostList := callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil)
+	if lostList.Code != 200 {
+		t.Fatalf("GET /admin/pools on mount loss: %d %s", lostList.Code, lostList.Body.String())
+	}
+	lostItem := findPoolItem(t, decodeJSON(t, lostList), hdd2ID)
+	if lostItem.s("mountStatus") != "mount_lost" || lostItem.s("effectiveStatus") != "unavailable" || lostItem.s("unavailableReason") != "mount" || lostItem.b("canWrite") || lostItem["capacityGroup"] != nil {
+		t.Fatalf("mount fallback must mark mount_lost/unavailable/mount and nil capacityGroup: %v", lostItem)
+	}
+	if lostProbe := callDrive("POST", "/api/v1/admin/pools/"+hdd2ID+"/probe", superCookie, nil, nil); lostProbe.Code != 503 || !strings.Contains(lostProbe.Body.String(), `"mount"`) {
+		t.Fatalf("probe on lost separate mount must fail 503 mount, got %d %s", lostProbe.Code, lostProbe.Body.String())
+	}
+	if lostUp := callDrive("POST", "/api/upload/tus", userCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "64",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "no-parent-fallback.bin"}),
+	}); lostUp.Code != 503 {
+		t.Fatalf("upload to lost separate mount must fail 503 without falling onto parent disk, got %d %s", lostUp.Code, lostUp.Body.String())
+	}
+
+	// Restoring separate_fs (dev=303) automatically recovers pool without losing healthy default pool.
+	hdd2Dev = 303
+	recovProbe := callDrive("POST", "/api/v1/admin/pools/"+hdd2ID+"/probe", superCookie, nil, nil)
+	if recovProbe.Code != 200 || decodeJSON(t, recovProbe).s("mountStatus") != "separate_fs" {
+		t.Fatalf("expected recovery after mount returns, got %d %s", recovProbe.Code, recovProbe.Body.String())
+	}
+
+	// 7. Missing directory / sentinel on non-existent SMB mount or removed local dir must fail closed and NEVER auto-create empty dir.
+	missingSMB := filepath.Join(root, "never-created-smb")
+	profiles = map[string]profile{
+		"smb-missing": {Driver: "smb", Mount: missingSMB, Approved: true},
+	}
+	if p, ok := catchProblem(func() {
+		r := profiles["smb-missing"].mounted()
+		r.Close()
+	}); !ok || p.status != 503 || p.code != "mount" {
+		t.Fatalf("missing SMB mount must fail 503 mount, got ok=%v problem=%+v", ok, p)
+	}
+	if _, statErr := os.Stat(missingSMB); !os.IsNotExist(statErr) {
+		t.Fatalf("missing SMB mount must NEVER be auto-created, statErr=%v", statErr)
+	}
+
+	// Remove sameID's directory completely -> checkPool/probe must fail 503 offline and NEVER recreate the empty dir.
+	sameDir := filepath.Join(bulkRoot, sameID)
+	if err := os.RemoveAll(sameDir); err != nil {
+		t.Fatal(err)
+	}
+	if missProbe := callDrive("POST", "/api/v1/admin/pools/"+sameID+"/probe", superCookie, nil, nil); missProbe.Code != 503 || !strings.Contains(missProbe.Body.String(), `"offline"`) {
+		t.Fatalf("removed local pool dir must fail 503 offline, got %d %s", missProbe.Code, missProbe.Body.String())
+	}
+	if _, statErr := os.Stat(sameDir); !os.IsNotExist(statErr) {
+		t.Fatalf("removed local pool dir must NEVER be auto-recreated, statErr=%v", statErr)
+	}
+}
+
+func TestPoolReadonlyActivationAndRestartMissingMountProtection(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "ra-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "ra-u", "user", 64<<20)
+	bulkRoot := filepath.Join(root, "postgres", "bulk")
+
+	prevStat := statPoolFS
+	prevProfiles := profiles
+	t.Cleanup(func() {
+		statPoolFS = prevStat
+		profiles = prevProfiles
+	})
+
+	// 1. Staged readonly pool: moving .drive off parent stub without mounting HDD2 blocks readonly->active at backend
+	// while metadata edits on readonly remain allowed and no .drive/dir is auto-created.
+	mk := callDrive("POST", "/api/v1/admin/pools", superCookie, strings.NewReader(`{"name":"HDD2 Staged","driver":"local","budget":0,"weight":1,"status":"readonly"}`), map[string]string{"Content-Type": "application/json"})
+	if mk.Code != 200 {
+		t.Fatalf("create staged readonly pool: %d %s", mk.Code, mk.Body.String())
+	}
+	hdd2ID := decodeJSON(t, mk).s("id")
+	hdd2Dir := filepath.Join(bulkRoot, hdd2ID)
+	sentinelPath := filepath.Join(hdd2Dir, ".drive")
+	markerBytes, err := os.ReadFile(sentinelPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(sentinelPath); err != nil {
+		t.Fatal(err)
+	}
+
+	if actNoSentinel := callDrive("PATCH", "/api/v1/admin/pools/"+hdd2ID, superCookie, strings.NewReader(`{"status":"active"}`), map[string]string{"Content-Type": "application/json"}); actNoSentinel.Code != 503 || !strings.Contains(actNoSentinel.Body.String(), `"offline"`) {
+		t.Fatalf("readonly->active without .drive must fail 503 offline, got %d %s", actNoSentinel.Code, actNoSentinel.Body.String())
+	}
+	if st := d.one("select status from pools where id=$1", hdd2ID).s("status"); st != "readonly" {
+		t.Fatalf("failed activation must keep pool readonly, got %q", st)
+	}
+	if _, statErr := os.Stat(sentinelPath); !os.IsNotExist(statErr) {
+		t.Fatalf("failed activation must never recreate .drive, statErr=%v", statErr)
+	}
+	if renameRO := callDrive("PATCH", "/api/v1/admin/pools/"+hdd2ID, superCookie, strings.NewReader(`{"name":"HDD2 Staged Renamed","status":"readonly"}`), map[string]string{"Content-Type": "application/json"}); renameRO.Code != 200 {
+		t.Fatalf("metadata edit while readonly must stay allowed, got %d %s", renameRO.Code, renameRO.Body.String())
+	}
+
+	// 2. Staged readonly pool with readable .drive on unwritable/ro dir (0500) must fail activation 503 storage and stay readonly.
+	if err := os.WriteFile(sentinelPath, markerBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	hdd2Dev := uint64(404)
+	statPoolFS = func(path string) (fsStats, error) {
+		if filepath.Base(path) == hdd2ID {
+			return fsStats{dev: hdd2Dev, free: 500 << 20, rawWritable: 400 << 20}, nil
+		}
+		return fsStats{dev: 101, free: 300 << 20, rawWritable: 200 << 20}, nil
+	}
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(hdd2Dir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		roDirAct := callDrive("PATCH", "/api/v1/admin/pools/"+hdd2ID, superCookie, strings.NewReader(`{"status":"active"}`), map[string]string{"Content-Type": "application/json"})
+		_ = os.Chmod(hdd2Dir, 0700)
+		if roDirAct.Code != 503 || !strings.Contains(roDirAct.Body.String(), `"storage"`) {
+			t.Fatalf("readonly->active on unwritable dir must fail 503 storage, got %d %s", roDirAct.Code, roDirAct.Body.String())
+		}
+		if st := d.one("select status from pools where id=$1", hdd2ID).s("status"); st != "readonly" {
+			t.Fatalf("unwritable activation must leave DB readonly, got %q", st)
+		}
+	}
+
+	// 3. Valid separate_fs + writable dir activates cleanly via PATCH write-probe, leaving no probe residue.
+	if actOK := callDrive("PATCH", "/api/v1/admin/pools/"+hdd2ID, superCookie, strings.NewReader(`{"status":"active"}`), map[string]string{"Content-Type": "application/json"}); actOK.Code != 200 {
+		t.Fatalf("valid separate_fs activation failed: %d %s", actOK.Code, actOK.Body.String())
+	}
+	if ents, err := os.ReadDir(hdd2Dir); err != nil || len(ents) != 1 || ents[0].Name() != ".drive" {
+		t.Fatalf("activation write-probe leaked files: err=%v entries=%v", err, ents)
+	}
+
+	// Pin user to hdd2 and start an in-flight tus upload (chunk 1 stored on hdd2).
+	if pin := callDrive("PATCH", "/api/v1/admin/users/ra-u", superCookie, strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, hdd2ID)), map[string]string{"Content-Type": "application/json"}); pin.Code != 200 {
+		t.Fatalf("pin ra-u: %d %s", pin.Code, pin.Body.String())
+	}
+	payload := bytes.Repeat([]byte("RESTART-GUARD-TUS-PAYLOAD-012345"), 128) // 4096 bytes
+	up := callDrive("POST", "/api/upload/tus", userCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   strconv.Itoa(len(payload)),
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "restart-check.bin"}),
+	})
+	if up.Code != 201 {
+		t.Fatalf("tus create on hdd2: %d %s", up.Code, up.Body.String())
+	}
+	upLoc := up.Header().Get("Location")
+	uploadID := upLoc[strings.LastIndex(upLoc, "/")+1:]
+	if p1 := callDrive("PATCH", upLoc, userCookie, bytes.NewReader(payload[:2048]), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+	}); p1.Code != 204 {
+		t.Fatalf("chunk 1 on hdd2: %d %s", p1.Code, p1.Body.String())
+	}
+
+	// 4. Simulate container rebuild / service restart with empty in-memory mount watch and unmounted HDD2:
+	// Case A: proper deployment where parent stub has NO .drive and NO staging file.
+	clearObservedSeparateMount(hdd2ID)
+	hdd2Dev = 101
+	stagingPath := filepath.Join(hdd2Dir, uploadID)
+	savedStaging, err := os.ReadFile(stagingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(sentinelPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(stagingPath); err != nil {
+		t.Fatal(err)
+	}
+
+	if headMiss := callDrive("HEAD", upLoc, userCookie, nil, map[string]string{"Tus-Resumable": "1.0.0"}); headMiss.Code != 503 {
+		t.Fatalf("restart without HDD2 (.drive absent): HEAD must fail 503, got %d", headMiss.Code)
+	}
+	if patchMiss := callDrive("PATCH", upLoc, userCookie, bytes.NewReader(payload[2048:]), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "2048",
+		"Content-Type":  "application/offset+octet-stream",
+	}); patchMiss.Code != 503 || !strings.Contains(patchMiss.Body.String(), `"offline"`) {
+		t.Fatalf("restart without HDD2 (.drive absent): PATCH must fail 503 offline, got %d %s", patchMiss.Code, patchMiss.Body.String())
+	}
+	if newMiss := callDrive("POST", "/api/upload/tus", userCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "64",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "blocked-after-restart.bin"}),
+	}); newMiss.Code != 503 || !strings.Contains(newMiss.Body.String(), `"pool_unavailable"`) {
+		t.Fatalf("restart without HDD2 (.drive absent): new upload must fail 503 pool_unavailable, got %d %s", newMiss.Code, newMiss.Body.String())
+	}
+	if _, statErr := os.Stat(stagingPath); !os.IsNotExist(statErr) {
+		t.Fatalf("in-flight resume must never create staging file on unmounted parent stub, statErr=%v", statErr)
+	}
+
+	// Case B: restart with empty mount watch where a stale .drive was left on parent stub,
+	// while in-flight upload file resides only on unmounted HDD2 -> in-flight resume MUST still fail 503 upload_storage
+	// without creating a stub file, and GET /admin/pools honestly flags same_fs_as_bulk (never claiming separate_fs).
+	if err := os.WriteFile(sentinelPath, markerBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if stalePatch := callDrive("PATCH", upLoc, userCookie, bytes.NewReader(payload[2048:]), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "2048",
+		"Content-Type":  "application/offset+octet-stream",
+	}); stalePatch.Code != 503 || !strings.Contains(stalePatch.Body.String(), `"upload_storage"`) {
+		t.Fatalf("stale .drive after restart must still block in-flight resume with 503 upload_storage, got %d %s", stalePatch.Code, stalePatch.Body.String())
+	}
+	if _, statErr := os.Stat(stagingPath); !os.IsNotExist(statErr) {
+		t.Fatalf("in-flight resume with stale .drive must never fabricate staging file on parent stub, statErr=%v", statErr)
+	}
+	staleList := decodeJSON(t, callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil))
+	if it := findPoolItem(t, staleList, hdd2ID); it.s("mountStatus") != "same_fs_as_bulk" || !it.b("sharedCapacityGroup") {
+		t.Fatalf("restart fallback with stale .drive must honestly report same_fs_as_bulk & sharedCapacityGroup=true: %v", it)
+	}
+
+	// Remounting HDD2 (dev=404 + original staging file) allows in-flight tus upload to resume and complete cleanly.
+	hdd2Dev = 404
+	if err := os.WriteFile(stagingPath, savedStaging, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if p2 := callDrive("PATCH", upLoc, userCookie, bytes.NewReader(payload[2048:]), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "2048",
+		"Content-Type":  "application/offset+octet-stream",
+	}); p2.Code != 204 || p2.Header().Get("Upload-File-Id") == "" {
+		t.Fatalf("expected clean tus completion after HDD2 remount, got %d %s", p2.Code, p2.Body.String())
+	}
+
+	// 5. Remote readonly->active guards: unapproved/revoked node & missing SMB mount must stay readonly.
+	missingSMB := filepath.Join(root, "readonly-missing-smb")
+	profiles = map[string]profile{
+		"nd-ro":  {Driver: "node", URL: "https://127.0.0.1:9449/store", CA: "/ca.pem", Cert: "/c.pem", Key: "/k.pem", Approved: true},
+		"smb-ro": {Driver: "smb", Mount: missingSMB, Approved: true},
+	}
+	d.addPool("ro-node", "RO Revoked Node", 1<<20, 1)
+	d.rows("update pools set driver='node',profile='nd-ro',endpoint_id=$1,status='readonly' where id='ro-node'", profiles["nd-ro"].identity())
+	if actNd := callDrive("PATCH", "/api/v1/admin/pools/ro-node", superCookie, strings.NewReader(`{"status":"active"}`), map[string]string{"Content-Type": "application/json"}); actNd.Code != 503 || !strings.Contains(actNd.Body.String(), `"profile"`) {
+		t.Fatalf("revoked node readonly->active must fail 503 profile, got %d %s", actNd.Code, actNd.Body.String())
+	}
+	if st := d.one("select status from pools where id='ro-node'").s("status"); st != "readonly" {
+		t.Fatalf("revoked node must remain readonly, got %q", st)
+	}
+
+	d.addPool("ro-smb", "RO Missing SMB", 1<<20, 1)
+	d.rows("update pools set driver='smb',profile='smb-ro',endpoint_id=$1,status='readonly' where id='ro-smb'", profiles["smb-ro"].identity())
+	if actSMB := callDrive("PATCH", "/api/v1/admin/pools/ro-smb", superCookie, strings.NewReader(`{"status":"active"}`), map[string]string{"Content-Type": "application/json"}); actSMB.Code != 503 || !strings.Contains(actSMB.Body.String(), `"mount"`) {
+		t.Fatalf("missing SMB readonly->active must fail 503 mount, got %d %s", actSMB.Code, actSMB.Body.String())
+	}
+	if st := d.one("select status from pools where id='ro-smb'").s("status"); st != "readonly" {
+		t.Fatalf("missing SMB pool must remain readonly, got %q", st)
+	}
+	if _, statErr := os.Stat(missingSMB); !os.IsNotExist(statErr) {
+		t.Fatalf("missing SMB mount dir must never be auto-created on activation, statErr=%v", statErr)
+	}
+}
+
+func TestFsckPoolReadOnlyScopeAndSentinelGuard(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "fsck-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "fsck-u", "user", 64<<20)
+	stateDir := filepath.Join(root, "postgres", "state")
+	bulkRoot := filepath.Join(root, "postgres", "bulk")
+
+	prevProfiles := profiles
+	prevExec := remoteExec
+	t.Cleanup(func() {
+		profiles = prevProfiles
+		remoteExec = prevExec
+	})
+
+	// 1. Missing master.key: fsck --pool fails without creating master.key.
+	emptyState := filepath.Join(root, "empty-state-fsck")
+	if err := os.MkdirAll(emptyState, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := catchProblem(func() {
+		fsckReadOnlyCLI(emptyState, []string{"--pool", "default"})
+	}); !ok || p.status != 503 || p.code != "storage" {
+		t.Fatalf("fsck --pool without master.key must fail 503 storage, got ok=%v problem=%+v", ok, p)
+	}
+	if _, err := os.Stat(filepath.Join(emptyState, "master.key")); !os.IsNotExist(err) {
+		t.Fatalf("fsck --pool must never create master.key, err=%v", err)
+	}
+
+	// 2. Uninitialized DB: fsck --pool fails read-only without running migrations or creating default pool.
+	d.rows("create database fsck_uninit")
+	t.Run("uninitialized_db", func(t *testing.T) {
+		t.Setenv("DRIVE_PG_DATABASE", "fsck_uninit")
+		emptyBulkDir := filepath.Join(root, "empty-bulk-fsck")
+		if err := os.MkdirAll(emptyBulkDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		ebRoot, err := os.OpenRoot(emptyBulkDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		savedBulk := bulk
+		bulk = ebRoot
+		defer func() {
+			bulk = savedBulk
+			ebRoot.Close()
+		}()
+		if p, ok := catchProblem(func() {
+			fsckReadOnlyCLI(stateDir, []string{"--pool", "default"})
+		}); !ok || p.status != 503 || p.code != "database" {
+			t.Fatalf("fsck --pool on empty DB must fail 503 database, got ok=%v problem=%+v", ok, p)
+		}
+		if _, err := os.Stat(filepath.Join(emptyBulkDir, "default")); !os.IsNotExist(err) {
+			t.Fatalf("fsck --pool on empty DB must never create default pool dir, err=%v", err)
+		}
+		checkDB := connect()
+		defer checkDB.close()
+		if !checkDB.one("select to_regclass('drive.schema_version') is null ok").b("ok") {
+			t.Fatal("fsck --pool on empty DB must never run schema migrations")
+		}
+	})
+
+	// 3. Invalid args (missing --pool flag, empty --pool, unregistered --pool) must fail non-zero and never fall back to global check.
+	for _, badArgs := range [][]string{{"default"}, {"--pool", ""}, {"--bogus"}} {
+		if p, ok := catchProblem(func() {
+			fsckReadOnlyCLI(stateDir, badArgs)
+		}); !ok || p.status != 400 {
+			t.Fatalf("fsckReadOnlyCLI(%v) must fail 400 invalid, got ok=%v problem=%+v", badArgs, ok, p)
+		}
+	}
+	if p, ok := catchProblem(func() {
+		fsckReadOnlyCLI(stateDir, []string{"--pool", "does-not-exist"})
+	}); !ok || p.status != 404 {
+		t.Fatalf("fsck --pool unknown must fail 404 not_found, got ok=%v problem=%+v", ok, p)
+	}
+
+	// 4. Empty pool with missing .drive sentinel must fail 503 fsck (not exit 0) and never recreate .drive.
+	mk := callDrive("POST", "/api/v1/admin/pools", superCookie, strings.NewReader(`{"name":"HDD2 Fsck","driver":"local","budget":0,"weight":1}`), map[string]string{"Content-Type": "application/json"})
+	if mk.Code != 200 {
+		t.Fatalf("create hdd2 pool: %d %s", mk.Code, mk.Body.String())
+	}
+	hdd2ID := decodeJSON(t, mk).s("id")
+	hdd2Sentinel := filepath.Join(bulkRoot, hdd2ID, ".drive")
+	hdd2Marker, err := os.ReadFile(hdd2Sentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(hdd2Sentinel); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := catchProblem(func() {
+		fsckReadOnlyCLI(stateDir, []string{"--pool", hdd2ID})
+	}); !ok || p.code != "fsck" {
+		t.Fatalf("empty pool without .drive must fail 503 fsck, got ok=%v problem=%+v", ok, p)
+	}
+	if _, err := os.Stat(hdd2Sentinel); !os.IsNotExist(err) {
+		t.Fatalf("fsck --pool must never recreate missing .drive, err=%v", err)
+	}
+
+	// Restore hdd2 sentinel and upload a file strictly onto hdd2 (pin user to hdd2).
+	if err := os.WriteFile(hdd2Sentinel, hdd2Marker, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if pin := callDrive("PATCH", "/api/v1/admin/users/fsck-u", superCookie, strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, hdd2ID)), map[string]string{"Content-Type": "application/json"}); pin.Code != 200 {
+		t.Fatalf("pin fsck-u: %d %s", pin.Code, pin.Body.String())
+	}
+	filePayload := bytes.Repeat([]byte("FSCK-HDD2-SINGLE-POOL-SCOPE-0123"), 256) // 8192 bytes (unpacked if > packMiB? packed at 4MiB -> tests packed path too)
+	body, ct := multipartBody(t, "", "hdd2.bin", filePayload)
+	up := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+	if up.Code != 200 {
+		t.Fatalf("upload to hdd2: %d %s", up.Code, up.Body.String())
+	}
+	blobRow := d.one("select blob,pool from tree where id=$1", decodeJSON(t, up).s("id"))
+	if blobRow.s("pool") != hdd2ID {
+		t.Fatalf("expected upload on %s, got %v", hdd2ID, blobRow)
+	}
+
+	// 5. Scope isolation: break default pool's .drive -> fsck --pool <hdd2ID> must STILL pass and never touch or recreate default/.drive.
+	defSentinel := filepath.Join(bulkRoot, "default", ".drive")
+	defMarker, err := os.ReadFile(defSentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(defSentinel); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := catchProblem(func() {
+		fsckReadOnlyCLI(stateDir, []string{"--pool", hdd2ID})
+	}); ok {
+		_ = os.WriteFile(defSentinel, defMarker, 0600)
+		t.Fatalf("fsck --pool <hdd2> must not fail due to unrelated default pool: %+v", p)
+	}
+	if _, err := os.Stat(defSentinel); !os.IsNotExist(err) {
+		_ = os.WriteFile(defSentinel, defMarker, 0600)
+		t.Fatalf("fsck --pool <hdd2> must never recreate default/.drive, err=%v", err)
+	}
+	if err := os.WriteFile(defSentinel, defMarker, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. Remote fsck distinguishes remote_readback, local_cache_only (synced), and local_cache_unconfirmed_remote (pending)
+	// without expanding remote traffic for cached objects and without writing local cache files for remote_readback objects.
+	const remPool = "fsck-rem"
+	profiles = map[string]profile{
+		"wd-fsck": {Driver: "webdav", URL: "https://127.0.0.1:8450/fsck", User: "u", Secret: "s", Approved: true},
+	}
+	d.addPool(remPool, "Fsck Remote", 1<<20, 1)
+	d.rows("update pools set driver='webdav',profile='wd-fsck',endpoint_id=$1 where id=$2", profiles["wd-fsck"].identity(), remPool)
+	remMarker := d.one("select marker from pools where id=$1", remPool).s("marker")
+	remData1 := []byte("remote-fsck-no-local-cache-write")
+	remData2 := []byte("remote-fsck-local-cache-synced-only")
+	remData3 := []byte("remote-fsck-local-cache-queued-unconfirmed")
+	d.rows("insert into blobs(id,pool,size,hash) values('rem-blob-1',$1,$2,$3)", remPool, int64(len(remData1)), digest(string(remData1)))
+	d.rows("insert into transfers(pool,object,remote_name,status) values($1,'rem-blob-1','rkey1','done') on conflict (pool,object) do update set remote_name=excluded.remote_name,status=excluded.status", remPool)
+	d.rows("insert into blobs(id,pool,size,hash) values('rem-blob-2',$1,$2,$3)", remPool, int64(len(remData2)), digest(string(remData2)))
+	d.rows("insert into transfers(pool,object,remote_name,status) values($1,'rem-blob-2','rkey2','done') on conflict (pool,object) do update set remote_name=excluded.remote_name,status=excluded.status", remPool)
+	if err := os.WriteFile(filepath.Join(bulkRoot, remPool, "rem-blob-2"), remData2, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d.rows("insert into blobs(id,pool,size,hash) values('rem-blob-3',$1,$2,$3)", remPool, int64(len(remData3)), digest(string(remData3)))
+	d.rows("insert into transfers(pool,object,remote_name,status) values($1,'rem-blob-3','rkey3','queued') on conflict (pool,object) do update set remote_name=excluded.remote_name,status=excluded.status", remPool)
+	if err := os.WriteFile(filepath.Join(bulkRoot, remPool, "rem-blob-3"), remData3, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	remoteGets := map[string]int{}
+	remoteExec = func(p profile, op, key string, src *os.File, dst io.Writer) (string, int) {
+		if op == "GET" {
+			remoteGets[key]++
+			if key == "drive-"+remPool {
+				_, _ = io.WriteString(dst, remMarker)
+				return "200", 0
+			}
+			if key == "rkey1" {
+				_, _ = dst.Write(remData1)
+				return "200", 0
+			}
+		}
+		return "404", 22
+	}
+	rep := d.runFsckReport(remPool)
+	if !rep.hasRemote || rep.checked != 3 || rep.failed != 0 || rep.remoteReadback != 1 || rep.cacheSynced != 1 || rep.cachePending != 1 || rep.localOK != 0 {
+		t.Fatalf("unexpected remote fsck scope report: %+v", rep)
+	}
+	if remoteGets["rkey1"] != 1 || remoteGets["rkey2"] != 0 || remoteGets["rkey3"] != 0 {
+		t.Fatalf("remote fsck must not expand remote traffic for cached objects: gets=%v", remoteGets)
+	}
+	if _, err := os.Stat(filepath.Join(bulkRoot, remPool, "rem-blob-1")); !os.IsNotExist(err) {
+		t.Fatalf("fsck --pool on remote pool must NOT write local cache file into BULK_DIR, err=%v", err)
+	}
+	if p, ok := catchProblem(func() {
+		fsckReadOnlyCLI(stateDir, []string{"--pool", remPool})
+	}); ok {
+		t.Fatalf("remote fsck --pool CLI expected exit 0 when all 3 objects verified locally or remotely, got %+v", p)
+	}
+	// Missing local cache AND unconfirmed transfer must still fail 503 fsck.
+	if err := os.Remove(filepath.Join(bulkRoot, remPool, "rem-blob-3")); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := catchProblem(func() {
+		fsckReadOnlyCLI(stateDir, []string{"--pool", remPool})
+	}); !ok || p.code != "fsck" {
+		t.Fatalf("uncached pending remote transfer must fail 503 fsck, got ok=%v problem=%+v", ok, p)
+	}
+}

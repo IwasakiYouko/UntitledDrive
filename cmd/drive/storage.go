@@ -1,0 +1,943 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"syscall"
+	"time"
+)
+
+var (
+	mountWatchMu       sync.Mutex
+	observedSeparateFS = map[string]bool{}
+)
+
+func mountWatchKey(pid string) string {
+	return bulk.Name() + "\x00" + pid
+}
+
+func clearObservedSeparateMount(pid string) {
+	mountWatchMu.Lock()
+	delete(observedSeparateFS, mountWatchKey(pid))
+	mountWatchMu.Unlock()
+}
+
+func evaluateLocalMount(pid string, markerOK, bulkRootOK bool, bulkRootDev uint64, poolOK bool, poolDev uint64) string {
+	if pid == "default" {
+		if !bulkRootOK || !poolOK {
+			return "unknown"
+		}
+		if poolDev != bulkRootDev {
+			return "separate_fs"
+		}
+		return "default_root"
+	}
+	key := mountWatchKey(pid)
+	mountWatchMu.Lock()
+	wasSeparate := observedSeparateFS[key]
+	if markerOK && bulkRootOK && poolOK && poolDev != bulkRootDev {
+		observedSeparateFS[key] = true
+		mountWatchMu.Unlock()
+		return "separate_fs"
+	}
+	mountWatchMu.Unlock()
+	if wasSeparate && (!poolOK || (bulkRootOK && poolDev == bulkRootDev)) {
+		return "mount_lost"
+	}
+	if !bulkRootOK || !poolOK {
+		return "unknown"
+	}
+	if poolDev != bulkRootDev {
+		return "separate_fs"
+	}
+	return "same_fs_as_bulk"
+}
+
+func checkObservedSeparateMount(pid string) {
+	if pid == "default" {
+		return
+	}
+	rfs, rerr := statPoolFS(bulk.Name())
+	pfs, perr := statPoolFS(filepath.Join(bulk.Name(), pid))
+	if evaluateLocalMount(pid, true, rerr == nil, rfs.dev, perr == nil, pfs.dev) == "mount_lost" {
+		fail(503, "mount", "存储池独立挂载已丢失，已阻止回落写入父文件系统")
+	}
+}
+
+func (d *db) addPool(pid, name string, budget, weight int64) {
+	marker := id()
+	must(bulk.Mkdir(pid, 0700))
+	must(bulk.WriteFile(pid+"/.drive", []byte(marker), 0600))
+	d.rows("insert into pools(id,name,budget,weight,marker) values($1,$2,$3,$4,$5)", pid, name, budget, weight, marker)
+}
+func (d *db) checkPool(pid string, write bool) {
+	p := require(d.one("select driver,marker,status from pools where id=$1", pid))
+	if write && p.s("status") != "active" {
+		fail(503, "readonly", "存储池只读")
+	}
+	b, e := bulk.ReadFile(pid + "/.drive")
+	if e != nil || string(b) != p.s("marker") {
+		fail(503, "offline", "存储池标识不符")
+	}
+	if p.s("driver") == "local" && pid != "default" {
+		checkObservedSeparateMount(pid)
+	}
+}
+
+func (d *db) checkInFlightPool(pid string) {
+	d.checkPool("default", false)
+	p := require(d.one("select driver,status,marker,endpoint_id from pools where id=$1", pid))
+	if p.s("status") != "active" && p.s("status") != "readonly" {
+		fail(503, "pool_unavailable", "存储池不可用")
+	}
+	b, e := bulk.ReadFile(pid + "/.drive")
+	if e != nil || string(b) != p.s("marker") {
+		fail(503, "offline", "存储池标识不符")
+	}
+	if p.s("driver") == "local" && pid != "default" {
+		checkObservedSeparateMount(pid)
+	}
+	if p.s("driver") != "local" {
+		if d.one("select endpoint from remote_health where endpoint=$1 and halted", p.s("endpoint_id")) != nil {
+			fail(503, "authorization_required", "远端已暂停，请更新授权后手动重试")
+		}
+		prof, ok := d.remote(pid)
+		if ok && (prof.Driver == "smb" || prof.Driver == "nfs") {
+			mfs, err := statPoolFS(prof.Mount)
+			if err != nil || !mountMagicOK(prof.Driver, mfs.fsType) {
+				fail(503, "mount", "共享目录未正确挂载")
+			}
+		}
+	}
+}
+
+const poolSQL = `select id,name,status,driver,budget,weight,(select coalesce(sum(dead),0) from packs where pool=p.id) "deadBytes",coalesce((select reason from remote_health h where h.endpoint=p.endpoint_id and halted),case when p.driver='node' and not exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id) then 'revoked' end) "suspendedReason",(select count(*) from transfers t where t.pool=p.id and t.status='queued') pending,(select count(*) from transfers t where t.pool=p.id and t.status='failed') failed,created "createdAt",
+ (select coalesce(sum(size),0) from blobs b where pool=p.id or exists(select from replicas r where r.blob=b.id and r.pool=p.id)) used,
+ (select coalesce(sum(size),0) from uploads where pool=p.id and expires>now()) reserved from pools p`
+
+type fsStats struct {
+	dev         uint64
+	fsType      int64
+	free        int64
+	rawWritable int64
+}
+
+var statPoolFS = osStatPoolFS
+
+func osStatPoolFS(path string) (fsStats, error) {
+	var st syscall.Stat_t
+	if err := syscall.Stat(path, &st); err != nil {
+		return fsStats{}, err
+	}
+	var sf syscall.Statfs_t
+	if err := syscall.Statfs(path, &sf); err != nil {
+		return fsStats{}, err
+	}
+	bsize := int64(sf.Bsize)
+	avail := int64(sf.Bavail) * bsize
+	if avail < 0 {
+		avail = 0
+	}
+	reserve := int64(sf.Blocks/10) * bsize
+	return fsStats{
+		dev:         uint64(st.Dev),
+		fsType:      int64(sf.Type),
+		free:        avail,
+		rawWritable: avail - reserve,
+	}, nil
+}
+
+func mountMagicOK(driver string, fsType int64) bool {
+	switch driver {
+	case "smb":
+		return uint32(fsType) == 0xff534d42 || uint32(fsType) == 0xfe534d42
+	case "nfs":
+		return fsType == 0x6969
+	default:
+		return true
+	}
+}
+
+type poolEval struct {
+	id                string
+	name              string
+	status            string
+	driver            string
+	budget            int64
+	used              int64
+	deadBytes         int64
+	reserved          int64
+	unwritten         int64
+	queuedBytes       int64
+	suspendedReason   string
+	effectiveStatus   string
+	unavailableReason string
+	capacitySource    string
+	capacityGroup     string
+	sentinelOK        bool
+	mountStatus       string
+	healthyForWrite   bool
+	canWrite          bool
+	hasStorageFS      bool
+	storageFS         fsStats
+	stagingOK         bool
+	stagingFS         fsStats
+	hasRawLimit       bool
+	rawWriteLimit     int64
+	item              M
+}
+
+func (e *poolEval) canFit(n int64) bool {
+	return e != nil && e.healthyForWrite && e.hasRawLimit && e.rawWriteLimit >= n
+}
+
+type capGroupState struct {
+	id                 string
+	dev                uint64
+	poolIDs            []string
+	poolNames          []string
+	physicalFree       int64
+	rawWritable        int64
+	fsWritable         int64
+	unwrittenReserved  int64
+	rawCeiling         int64
+	ceiling            int64
+	used               int64
+	deadBytes          int64
+	reserved           int64
+	hasUnlimitedActive bool
+	activeBudgetSum    int64
+	activeCount        int
+	writable           int64
+}
+
+func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
+	rows := d.rows(`select p.id,p.name,p.status,p.driver,p.budget,p.weight,p.marker,
+		(select coalesce(sum(dead),0) from packs where pool=p.id) "deadBytes",
+		coalesce((select reason from remote_health h where h.endpoint=p.endpoint_id and halted),case when p.driver='node' and not exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id) then 'revoked' end) "suspendedReason",
+		(select count(*) from transfers t where t.pool=p.id and t.status='queued') pending,
+		(select count(*) from transfers t where t.pool=p.id and t.status='failed') failed,
+		p.created "createdAt",
+		(select coalesce(sum(size),0) from blobs b where pool=p.id or exists(select from replicas r where r.blob=b.id and r.pool=p.id)) used,
+		(select coalesce(sum(size),0) from uploads where pool=p.id and expires>now()) reserved,
+		(select coalesce(sum(size-pos),0) from uploads where pool=p.id and expires>now()) unwritten,
+		(select coalesce(sum(b.size),0) from transfers t join blobs b on b.id=t.object where t.pool=p.id and t.status='queued') queued_bytes
+		from pools p order by p.created,p.id`)
+
+	evals := make([]*poolEval, 0, len(rows))
+	byID := make(map[string]*poolEval, len(rows))
+	stagingUnwritten := map[uint64]int64{}
+	groups := map[uint64]*capGroupState{}
+	bulkRootFS, bulkRootErr := statPoolFS(bulk.Name())
+	bulkRootOK := bulkRootErr == nil
+
+	for _, r := range rows {
+		pid := r.s("id")
+		marker := r.s("marker")
+		unwritten := r.n("unwritten")
+		queuedBytes := r.n("queued_bytes")
+		delete(r, "marker")
+		delete(r, "unwritten")
+		delete(r, "queued_bytes")
+
+		ev := &poolEval{
+			id:              pid,
+			name:            r.s("name"),
+			status:          r.s("status"),
+			driver:          r.s("driver"),
+			budget:          r.n("budget"),
+			used:            r.n("used"),
+			deadBytes:       r.n("deadBytes"),
+			reserved:        r.n("reserved"),
+			unwritten:       unwritten,
+			queuedBytes:     queuedBytes,
+			suspendedReason: r.s("suspendedReason"),
+			effectiveStatus: "active",
+			capacitySource:  "unknown",
+			mountStatus:     "unknown",
+			item:            r,
+		}
+
+		b, merr := bulk.ReadFile(pid + "/.drive")
+		markerOK := merr == nil && string(b) == marker
+		ev.sentinelOK = markerOK
+		if sfs, serr := statPoolFS(filepath.Join(bulk.Name(), pid)); serr == nil {
+			ev.stagingOK = true
+			ev.stagingFS = sfs
+			stagingUnwritten[sfs.dev] += unwritten
+		}
+		switch ev.driver {
+		case "local":
+			ev.mountStatus = evaluateLocalMount(pid, markerOK, bulkRootOK, bulkRootFS.dev, ev.stagingOK, ev.stagingFS.dev)
+		case "smb", "nfs":
+			ev.mountStatus = "unknown"
+		default:
+			ev.mountStatus = "remote_endpoint"
+		}
+
+		switch {
+		case ev.suspendedReason == "revoked":
+			ev.effectiveStatus = "unavailable"
+			ev.unavailableReason = "revoked"
+		case ev.suspendedReason == "authorization":
+			ev.effectiveStatus = "pending_auth"
+			ev.unavailableReason = "authorization"
+		case ev.suspendedReason == "certificate":
+			ev.effectiveStatus = "unavailable"
+			ev.unavailableReason = "certificate"
+		case ev.suspendedReason != "":
+			ev.effectiveStatus = "unavailable"
+			ev.unavailableReason = ev.suspendedReason
+		case ev.driver != "local":
+			prof, ok := d.tryRemote(pid)
+			if !ok {
+				ev.effectiveStatus = "unavailable"
+				ev.unavailableReason = "profile"
+			} else if !markerOK {
+				ev.effectiveStatus = "unavailable"
+				ev.unavailableReason = "offline"
+			} else if !ev.stagingOK {
+				ev.effectiveStatus = "unavailable"
+				ev.unavailableReason = "storage"
+			} else if prof.Driver == "smb" || prof.Driver == "nfs" {
+				mfs, err := statPoolFS(prof.Mount)
+				if err != nil || !mountMagicOK(prof.Driver, mfs.fsType) {
+					ev.mountStatus = "mount_invalid"
+					ev.effectiveStatus = "unavailable"
+					ev.unavailableReason = "mount"
+				} else {
+					ev.mountStatus = "network_mount"
+					ev.hasStorageFS = true
+					ev.storageFS = mfs
+					ev.capacitySource = "filesystem"
+					ev.capacityGroup = fmt.Sprintf("fs:%d", mfs.dev)
+				}
+			} else {
+				ev.capacitySource = "budget"
+			}
+		default:
+			if ev.mountStatus == "mount_lost" {
+				ev.effectiveStatus = "unavailable"
+				ev.unavailableReason = "mount"
+			} else if !markerOK {
+				ev.effectiveStatus = "unavailable"
+				ev.unavailableReason = "offline"
+			} else if !ev.stagingOK {
+				ev.effectiveStatus = "unavailable"
+				ev.unavailableReason = "storage"
+			} else {
+				ev.hasStorageFS = true
+				ev.storageFS = ev.stagingFS
+				ev.capacitySource = "filesystem"
+				ev.capacityGroup = fmt.Sprintf("fs:%d", ev.stagingFS.dev)
+			}
+		}
+
+		if ev.unavailableReason == "" {
+			if ev.status == "readonly" {
+				ev.effectiveStatus = "readonly"
+				ev.unavailableReason = "readonly"
+			} else {
+				ev.healthyForWrite = true
+			}
+		}
+
+		if ev.hasStorageFS {
+			g := groups[ev.storageFS.dev]
+			if g == nil {
+				g = &capGroupState{
+					id:           ev.capacityGroup,
+					dev:          ev.storageFS.dev,
+					physicalFree: ev.storageFS.free,
+					rawWritable:  ev.storageFS.rawWritable,
+					fsWritable:   max(int64(0), ev.storageFS.rawWritable),
+				}
+				groups[ev.storageFS.dev] = g
+			}
+			g.poolIDs = append(g.poolIDs, ev.id)
+			g.poolNames = append(g.poolNames, ev.name)
+			g.used += ev.used
+			g.deadBytes += ev.deadBytes
+			g.reserved += ev.reserved
+			if ev.driver != "local" && (!ev.stagingOK || ev.stagingFS.dev != ev.storageFS.dev) {
+				g.unwrittenReserved += ev.reserved + ev.queuedBytes
+			}
+			if ev.healthyForWrite {
+				g.activeCount++
+				if ev.budget == 0 {
+					g.hasUnlimitedActive = true
+				} else {
+					g.activeBudgetSum += max(int64(0), ev.budget-ev.used-ev.deadBytes-ev.reserved)
+				}
+			}
+		}
+
+		evals = append(evals, ev)
+		byID[pid] = ev
+	}
+
+	groupList := make([]*capGroupState, 0, len(groups))
+	for dev, g := range groups {
+		g.unwrittenReserved += stagingUnwritten[dev]
+		g.rawCeiling = g.rawWritable - g.unwrittenReserved
+		g.ceiling = max(int64(0), g.rawCeiling)
+		if g.activeCount == 0 {
+			g.writable = 0
+		} else if g.hasUnlimitedActive {
+			g.writable = g.ceiling
+		} else {
+			g.writable = min(g.activeBudgetSum, g.ceiling)
+		}
+		groupList = append(groupList, g)
+	}
+	sort.Slice(groupList, func(i, j int) bool { return groupList[i].dev < groupList[j].dev })
+
+	items := make([]M, 0, len(evals))
+	unknownCapacityPools := 0
+	writablePools := 0
+
+	for _, ev := range evals {
+		var budgetRemaining any = nil
+		rawBudget := int64(0)
+		if ev.budget > 0 {
+			rawBudget = ev.budget - ev.used - ev.deadBytes - ev.reserved
+			budgetRemaining = max(int64(0), rawBudget)
+		}
+
+		var physicalFree any = nil
+		var writable any = nil
+		var capGroup any = nil
+
+		if ev.hasStorageFS {
+			g := groups[ev.storageFS.dev]
+			physicalFree = ev.storageFS.free
+			capGroup = g.id
+
+			capMin := func(v int64) {
+				if !ev.hasRawLimit || v < ev.rawWriteLimit {
+					ev.rawWriteLimit = v
+					ev.hasRawLimit = true
+				}
+			}
+			capMin(g.rawCeiling)
+			if ev.budget > 0 {
+				capMin(rawBudget)
+			}
+			if ev.driver != "local" && ev.stagingOK {
+				capMin(ev.stagingFS.rawWritable - stagingUnwritten[ev.stagingFS.dev])
+			}
+
+			if ev.healthyForWrite {
+				if ev.rawWriteLimit <= 0 {
+					ev.effectiveStatus = "full"
+					if ev.budget > 0 && rawBudget <= 0 {
+						ev.unavailableReason = "over_budget"
+					} else {
+						ev.unavailableReason = "disk_full"
+					}
+					writable = int64(0)
+				} else {
+					ev.canWrite = true
+					writable = ev.rawWriteLimit
+				}
+			} else if ev.status == "readonly" && ev.unavailableReason == "readonly" {
+				writable = int64(0)
+			}
+		} else if ev.capacitySource == "budget" {
+			unknownCapacityPools++
+			stagingAvail := ev.stagingFS.rawWritable - stagingUnwritten[ev.stagingFS.dev]
+			ev.rawWriteLimit = min(rawBudget, stagingAvail)
+			ev.hasRawLimit = true
+			if ev.healthyForWrite {
+				if ev.rawWriteLimit <= 0 {
+					ev.effectiveStatus = "full"
+					if rawBudget <= 0 {
+						ev.unavailableReason = "over_budget"
+					} else {
+						ev.unavailableReason = "disk_full"
+					}
+					writable = int64(0)
+				} else {
+					ev.canWrite = true
+					writable = nil
+				}
+			} else if ev.status == "readonly" && ev.unavailableReason == "readonly" {
+				writable = int64(0)
+			}
+		} else {
+			unknownCapacityPools++
+		}
+
+		if ev.canWrite {
+			writablePools++
+		}
+		sharedCapGroup := ev.hasStorageFS && len(groups[ev.storageFS.dev].poolIDs) > 1
+		ev.item["effectiveStatus"] = ev.effectiveStatus
+		ev.item["unavailableReason"] = ev.unavailableReason
+		ev.item["canWrite"] = ev.canWrite
+		ev.item["sentinelOk"] = ev.sentinelOK
+		ev.item["mountStatus"] = ev.mountStatus
+		ev.item["capacitySource"] = ev.capacitySource
+		ev.item["capacityGroup"] = capGroup
+		ev.item["sharedCapacityGroup"] = sharedCapGroup
+		ev.item["physicalFree"] = physicalFree
+		ev.item["budgetRemaining"] = budgetRemaining
+		ev.item["writable"] = writable
+		items = append(items, ev.item)
+	}
+
+	var bulkCapGroup any = nil
+	if bulkRootOK {
+		bulkCapGroup = fmt.Sprintf("fs:%d", bulkRootFS.dev)
+	}
+	groupMaps := make([]M, 0, len(groupList))
+	var knownWritable any = nil
+	var knownPhysicalFree any = nil
+	if len(groupList) > 0 {
+		var sumW, sumF int64
+		for _, g := range groupList {
+			sumW += g.writable
+			sumF += g.physicalFree
+			groupMaps = append(groupMaps, M{
+				"id":                g.id,
+				"poolIds":           g.poolIDs,
+				"poolNames":         g.poolNames,
+				"physicalFree":      g.physicalFree,
+				"fsWritable":        g.fsWritable,
+				"unwrittenReserved": g.unwrittenReserved,
+				"writable":          g.writable,
+				"used":              g.used,
+				"deadBytes":         g.deadBytes,
+				"reserved":          g.reserved,
+			})
+		}
+		knownWritable = sumW
+		knownPhysicalFree = sumF
+	}
+	summary := M{
+		"bulkCapacityGroup":    bulkCapGroup,
+		"capacityGroups":       groupMaps,
+		"knownWritable":        knownWritable,
+		"knownPhysicalFree":    knownPhysicalFree,
+		"hasUnknownCapacity":   unknownCapacityPools > 0,
+		"unknownCapacityPools": unknownCapacityPools,
+		"totalPools":           len(items),
+		"writablePools":        writablePools,
+	}
+	return items, summary, byID
+}
+
+func (d *db) poolWriteLimit(pid string) int64 {
+	_, _, evals := d.snapshotPools()
+	ev := evals[pid]
+	if ev == nil || !ev.hasRawLimit {
+		return 0
+	}
+	return ev.rawWriteLimit
+}
+
+func (d *db) choose(owner string, n int64) string {
+	return d.chooseForUpload(owner, n, false)
+}
+
+func (d *db) chooseForUpload(owner string, n int64, streaming bool) string {
+	d.checkPool("default", false)
+	_, _, evals := d.snapshotPools()
+	rows := d.rows("select id from pools where id=coalesce((select pool from users where id=$1),id) order by -ln(1-random())/weight", owner)
+	sawCapacityReject := false
+	zeroFit := ""
+	for _, row := range rows {
+		ev := evals[row.s("id")]
+		if ev == nil || !ev.healthyForWrite {
+			continue
+		}
+		if streaming && n == 0 {
+			if ev.canFit(1) {
+				return ev.id
+			}
+			if ev.canFit(0) && zeroFit == "" {
+				zeroFit = ev.id
+				continue
+			}
+			sawCapacityReject = true
+			continue
+		}
+		if ev.canFit(n) {
+			return ev.id
+		}
+		sawCapacityReject = true
+	}
+	if zeroFit != "" {
+		return zeroFit
+	}
+	if sawCapacityReject {
+		fail(507, "capacity", "存储池空间不足")
+	}
+	fail(503, "pool_unavailable", "当前没有可用的存储池")
+	return ""
+}
+func free() int64 {
+	s, err := statPoolFS(bulk.Name())
+	must(err)
+	return s.free
+}
+func writableBytes() int64 {
+	s, err := statPoolFS(bulk.Name())
+	must(err)
+	return s.rawWritable
+}
+func (c *request) reserve(parent, name, conflict string, n int64) M {
+	return c.reserveFor(parent, name, conflict, n, false)
+}
+func (c *request) reserveFor(parent, name, conflict string, n int64, streaming bool) M {
+	checkConflictMode(conflict)
+	f := c.folder(parent)
+	writable(f)
+	owner := f.s("ownerId")
+	if n < 0 {
+		bad()
+	}
+	if c.one("select count(*) n from uploads where uid=$1 and expires>now()", c.uid).n("n") >= 20 {
+		fail(429, "uploads", "未完成上传已达上限")
+	}
+	c.quota(owner, n)
+	pid := c.chooseForUpload(owner, n, streaming)
+	u := id()
+	loc := pid + "/" + u
+	file, e := bulk.OpenFile(loc, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	must(e)
+	c.rollback = append(c.rollback, func() { bulk.Remove(loc) })
+	defer file.Close()
+	if n > 4<<20 {
+		if err := syscall.Fallocate(int(file.Fd()), 1, 0, n); err != nil && err != syscall.EOPNOTSUPP && err != syscall.ENOSYS {
+			fail(507, "capacity", "无法预分配上传空间")
+		}
+	}
+	must(file.Sync())
+	syncPool(pid)
+	days := c.settings("storage").n("uploadDays")
+	if days == 0 {
+		days = 7
+	}
+	return c.one("insert into uploads(id,uid,owner,parent,name,pool,size,conflict,expires,deadline) values($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '24 hours',now()+make_interval(days=>$9)) returning *", u, c.uid, owner, parent, nameOK(name), pid, n, conflict, days)
+}
+func (c *request) multipart() any {
+	reader, e := c.r.MultipartReader()
+	if e != nil {
+		bad()
+	}
+	p, e := reader.NextPart()
+	if e != nil || p.FormName() != "parentId" {
+		bad()
+	}
+	b, e := io.ReadAll(io.LimitReader(p, 129))
+	if e != nil || len(b) > 128 {
+		bad()
+	}
+	p, e = reader.NextPart()
+	if e != nil || p.FormName() != "file" {
+		bad()
+	}
+	_, params, e := mime.ParseMediaType(p.Header.Get("Content-Disposition"))
+	if e != nil {
+		bad()
+	}
+	u := c.reserveFor(string(b), params["filename"], c.q("conflict"), 0, true)
+	owner := u.s("owner")
+	user := c.user(owner)
+	outstanding := c.one("select coalesce(sum(size),0) logical from uploads where owner=$1 and expires>now()", owner)
+	limit := min(user.n("quota")-user.n("used")-outstanding.n("logical"), c.poolWriteLimit(u.s("pool")))
+	n := c.appendPart(u, p, limit)
+	u["size"] = n
+	u["pos"] = n
+	return c.complete(u)
+}
+func (c *request) complete(u M) M {
+	if u.n("pos") != u.n("size") {
+		conflict()
+	}
+	owner, parent, name, pid, blob := u.s("owner"), u.s("parent"), u.s("name"), u.s("pool"), u.s("id")
+	dest := c.folder(parent)
+	writable(dest)
+	if dest.s("ownerId") != owner {
+		deny()
+	}
+	if c.one("select id from uploads where id=$1 and uid=$2 and pool=$3 and expires>clock_timestamp() and deadline>clock_timestamp()", blob, c.uid, pid) == nil {
+		fail(410, "expired", "上传已过期，请重新上传")
+	}
+	c.checkInFlightPool(pid)
+	f := uploadFile(u)
+	defer f.Close()
+	if e := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
+		conflict()
+	}
+	must(syscall.Fdatasync(int(f.Fd())))
+	st, e := f.Stat()
+	must(e)
+	n := st.Size()
+	if n != u.n("size") {
+		conflict()
+	}
+	sum := u.s("sum")
+	if sum == "" {
+		h := sha256.New()
+		if u.s("sha_state") != "" {
+			restoreHash(h, u)
+		} else {
+			_, e = f.Seek(0, io.SeekStart)
+			must(e)
+			_, e = io.Copy(h, f)
+			must(e)
+		}
+		sum = fmt.Sprintf("%x", h.Sum(nil))
+	}
+	if u.s("expected") != "" && sum != u.s("expected") {
+		fail(460, "checksum", "整文件校验失败")
+	}
+	var file string
+	for i := 1; ; i++ {
+		x := c.one("select id,kind from files where owner=$1 and coalesce(parent,'')=$2 and lower(name)=lower($3) and deleted is null", owner, parent, name)
+		if match := u.s("match_version"); match != "" && (x == nil || c.one("select id from tree where id=$1 and version_id=$2", x.s("id"), match) == nil) {
+			fail(412, "version", "目标版本已变化")
+		}
+		if x == nil {
+			file = c.newNode(owner, parent, name, "file")
+			break
+		}
+		if u.s("conflict") == "rename" {
+			name = rename(u.s("name"), i)
+			continue
+		}
+		if u.s("conflict") != "overwrite" || x.s("kind") != "file" {
+			conflict()
+		}
+		file = x.s("id")
+		c.change(owner, file, "overwrite")
+		break
+	}
+	c.rows("insert into blobs values($1,$2,$3,$4)", blob, pid, n, sum)
+	if c.packSmall(pid, blob, f, n, sum) {
+		c.rows("insert into packed_staging(pool,blob) values($1,$2)", pid, blob)
+	}
+	c.version(file, blob)
+	c.rows("insert into upload_receipts(id,uid,size,file,version) select $1,$2,$3,id,version_id from tree where id=$4", blob, c.uid, n, file)
+	c.rows("delete from uploads where id=$1", blob)
+	c.quota(owner, 0)
+	return clean(c.node(file, false))
+}
+func worker() {
+	for {
+		time.Sleep(10 * time.Second)
+		func() {
+			defer func() {
+				if v := recover(); v != nil {
+					fmt.Println("maintenance", v)
+				}
+			}()
+			d := connect()
+			defer d.close()
+			d.rows("begin")
+			d.rows("select pg_advisory_xact_lock(915277)")
+			d.rows("delete from remote_denials where created<now()-interval '24 hours';delete from link_ranges where expires<now();delete from login_attempts where until_at<now();delete from challenges where expires<now(); delete from sessions where expires<now()")
+			d.cleanExpiredLinksAndVisits()
+			d.sendLinkExpiryReminders()
+			d.activateDueScheduledPages()
+			d.cleanExpiredAudit()
+			d.cleanExpiredMailLogs()
+			d.cleanExpiredNotifications()
+			d.rows("delete from files where deleted<now()-make_interval(days=>$1)", d.settings("storage").n("trashDays"))
+			d.rows("delete from uploads where expires<=now(); delete from upload_receipts where expires<=now()")
+			d.cleanStaging()
+			d.expireReplicas()
+			d.rows("delete from blobs b where not exists(select from versions where blob=b.id) and not exists(select from replicas where blob=b.id)")
+			d.runJob()
+			d.rows("commit")
+			d.flushNotifications()
+
+			d.collectGarbage()
+		}()
+	}
+}
+
+// cleanExpiredLinksAndVisits enforces independent retention periods in UTC:
+// - LNK-08 / ADM-03 / JOB-08: each visit row expires by its own created timestamp after visitDays (default 90).
+// - LNK-03 / JOB-08: expired share links are cleaned up 30 days after their actual expires timestamp
+//   (extended links with future expires are never removed; user hidden_at never resets expires).
+// visits and traffic are decoupled from links FKs (links_003.sql) so expired link cleanup never cascades
+// into in-retention visits, monthly traffic, or audit logs.
+func (d *db) cleanExpiredLinksAndVisits() {
+	d.rows("delete from visits where created<now()-make_interval(days=>$1)", d.visitRetentionDays())
+	d.rows(`with expired as (
+		delete from links
+		where expires is not null and expires<now()-interval '30 days'
+		returning id
+	)
+	delete from challenges c using expired e
+	where c.purpose='unlock' and c.subject=e.id`)
+}
+
+// expireReplicas moves expired timed replicas and unreferenced permanent replicas to garbage,
+// while preserving timed source replicas past keep_until whenever a live blob's remote primary
+// has not yet confirmed a verified done transfer (regardless of job pause/cancel/retry state).
+func (d *db) expireReplicas() {
+	d.rows(`with stale as (
+		delete from replicas r
+		where (
+			r.keep_until<=now()
+			and not exists(
+				select 1 from blobs b join pools bp on bp.id=b.pool
+				where b.id=r.blob and bp.driver<>'local'
+				and exists(select 1 from versions v where v.blob=b.id)
+				and not exists(select 1 from transfers t where t.pool=b.pool and t.object=b.id and t.status='done')
+			)
+		)
+		or (r.keep_until is null and not exists(select from versions where blob=r.blob))
+		returning pool,blob
+	) insert into garbage select pool,blob from stale on conflict do nothing`)
+}
+
+type poolError struct{ err any }
+
+func gcPoolWideError(v any) bool {
+	if _, ok := v.(poolError); ok {
+		return true
+	}
+	p, ok := v.(problem)
+	if !ok {
+		return true
+	}
+	switch p.code {
+	case "offline", "readonly", "profile", "mount", "authorization_required", "database":
+		return true
+	}
+	return false
+}
+
+func (d *db) preflightGarbagePool(pid string) (ok bool) {
+	defer func() {
+		if v := recover(); v != nil {
+			fmt.Println("garbage preflight", pid, v)
+			ok = false
+		}
+	}()
+	p := d.one(`select id,driver from pools p where p.id=$1 and p.status='active'
+		and not exists(select from remote_health h where h.endpoint=p.endpoint_id and halted)
+		and (p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id))`, pid)
+	if p == nil {
+		return false
+	}
+	d.checkPool(pid, true)
+	if p.s("driver") != "local" && d.one(`select 1 x from garbage g join transfers t on t.pool=g.pool and t.object=g.object
+		where g.pool=$1 and g.eligible<=now() and t.status='done'
+		and not exists(select from blobs b where b.pool=g.pool and b.id=g.object)
+		and not exists(select from replicas r where r.pool=g.pool and r.blob=g.object)
+		and not exists(select from uploads u where u.pool=g.pool and u.id=g.object)
+		limit 1`, pid) != nil {
+		prof, remote := d.remote(pid)
+		if remote {
+			d.marker(prof, pid)
+		}
+	}
+	return true
+}
+
+func (d *db) collectGarbage() {
+	pools := d.rows(`select p.id from pools p
+		where p.status='active'
+		and not exists(select from remote_health h where h.endpoint=p.endpoint_id and halted)
+		and (p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id))
+		and (
+			exists(select 1 from garbage g where g.pool=p.id and g.eligible<=now())
+			or (p.driver='local' and exists(select 1 from packs pk where pk.pool=p.id and (pk.dead>0 or pk.sealed) and not exists(select 1 from pack_entries e where e.pack=pk.id)))
+		)
+		order by p.id`)
+	for _, p := range pools {
+		d.collectPoolGarbage(p.s("id"))
+	}
+}
+
+func (d *db) collectPoolGarbage(pid string) {
+	if !d.preflightGarbagePool(pid) {
+		return
+	}
+	d.collectPoolGarbageLocked(pid)
+}
+
+func (d *db) collectPoolGarbageLocked(pid string) {
+	var reclaimed []packRef
+	committed := false
+	defer func() {
+		if v := recover(); v != nil {
+			fmt.Println("garbage", pid, v)
+		}
+		if !committed {
+			func() {
+				defer func() { _ = recover() }()
+				d.rows("rollback")
+			}()
+		}
+	}()
+	d.rows("begin")
+	d.rows("select pg_advisory_xact_lock(915277)")
+	if d.one(`select id from pools p where p.id=$1 and p.status='active'
+		and not exists(select from remote_health h where h.endpoint=p.endpoint_id and halted)
+		and (p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id))`, pid) == nil {
+		d.rows("commit")
+		committed = true
+		return
+	}
+	d.checkPool(pid, true)
+	failures := 0
+	stopPool := false
+	for _, m := range d.rows("select object from garbage where pool=$1 and eligible<=now() order by eligible,object limit 100", pid) {
+		var failed bool
+		stopPool, failed = d.collectGarbageItemLocked(pid, m.s("object"))
+		if failed {
+			failures++
+			if stopPool || failures >= 3 {
+				break
+			}
+		}
+	}
+	if !stopPool {
+		reclaimed = d.reclaimEmptyPacksLocked(pid)
+	}
+	d.rows("commit")
+	committed = true
+	unlinkPacks(reclaimed)
+}
+
+func (d *db) collectGarbageItemLocked(pid, obj string) (stopPool, failed bool) {
+	d.rows("savepoint gc_item")
+	defer func() {
+		if v := recover(); v != nil {
+			fmt.Println("garbage", pid, obj, v)
+			stopPool = gcPoolWideError(v)
+			failed = true
+			d.rows("rollback to savepoint gc_item")
+			d.rows("release savepoint gc_item")
+			if !stopPool {
+				d.rows("update garbage set eligible=greatest(eligible,clock_timestamp()) where pool=$1 and object=$2", pid, obj)
+			}
+		}
+	}()
+	if d.one("select from blobs where pool=$1 and id=$2 union all select from replicas where pool=$1 and blob=$2 union all select from uploads where pool=$1 and id=$2", pid, obj) == nil {
+		d.checkPool(pid, true)
+		if e := bulk.Remove(pid + "/" + obj); e != nil && !errors.Is(e, os.ErrNotExist) {
+			must(e)
+		}
+		d.discardRemote(pid, obj)
+		d.rows("delete from pack_entries where pool=$1 and blob=$2", pid, obj)
+	}
+	d.rows("delete from garbage where pool=$1 and object=$2", pid, obj)
+	d.rows("release savepoint gc_item")
+	return false, false
+}

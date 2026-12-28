@@ -1,0 +1,958 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	_ "embed"
+	"encoding/csv"
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+//go:embed migrations/audit_001.sql
+var auditMigration string
+
+func (d *db) auditSchema() {
+	if d.one("select v from storage_revision where v=11") == nil {
+		d.rows(auditMigration)
+		d.rows("insert into storage_revision values(11)")
+	}
+}
+
+func (d *db) auditRetentionDays() int64 {
+	if r := d.one("select vals from settings where section='audit'"); r != nil {
+		if v, ok := r["vals"].(map[string]any); ok {
+			days := M(v).n("retentionDays")
+			if days >= 90 && days <= 1095 {
+				return days
+			}
+		}
+	}
+	return 365
+}
+
+func (d *db) auditTruncateIP() bool {
+	if r := d.one("select vals from settings where section='audit'"); r != nil {
+		if v, ok := r["vals"].(map[string]any); ok {
+			return M(v).b("truncateIp")
+		}
+	}
+	return false
+}
+
+func (d *db) cleanExpiredAudit() {
+	d.rows("delete from audit where created<now()-make_interval(days=>$1)", d.auditRetentionDays())
+}
+
+var sensitiveSettingKeyPattern = regexp.MustCompile(`(?i)(password|secret|token|key|credential|private|cookie|dsn|passphrase|apikey|api_key)`)
+
+func isSensitiveSettingKey(k string) bool {
+	return sensitiveSettingKeyPattern.MatchString(k)
+}
+
+func hasSensitiveKeyRecursive(val any) bool {
+	switch x := val.(type) {
+	case map[string]any:
+		for k, v := range x {
+			if isSensitiveSettingKey(k) || hasSensitiveKeyRecursive(v) {
+				return true
+			}
+		}
+	case M:
+		for k, v := range x {
+			if isSensitiveSettingKey(k) || hasSensitiveKeyRecursive(v) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if hasSensitiveKeyRecursive(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasNewOrChangedSensitiveKey(val, existing any) bool {
+	switch x := val.(type) {
+	case map[string]any:
+		var exMap map[string]any
+		switch em := existing.(type) {
+		case map[string]any:
+			exMap = em
+		case M:
+			exMap = map[string]any(em)
+		}
+		for k, v := range x {
+			var exVal any
+			hasEx := false
+			if exMap != nil {
+				exVal, hasEx = exMap[k]
+			}
+			if isSensitiveSettingKey(k) {
+				if !hasEx || canonicalSettingJSON(exVal) != canonicalSettingJSON(v) {
+					return true
+				}
+				continue
+			}
+			if hasNewOrChangedSensitiveKey(v, exVal) {
+				return true
+			}
+		}
+	case M:
+		return hasNewOrChangedSensitiveKey(map[string]any(x), existing)
+	case []any:
+		if hasSensitiveKeyRecursive(x) {
+			if canonicalSettingJSON(x) != canonicalSettingJSON(existing) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func sanitizeValue(section, key string, val any, summarizeBackground bool) (any, int) {
+	if summarizeBackground && section == "site" && key == "background" {
+		if s, ok := val.(string); ok {
+			if s == "" {
+				return "", 0
+			}
+			return fmt.Sprintf("[custom-background sha256:%s %dB]", digest(s)[:8], len(s)), 0
+		}
+	}
+	switch x := val.(type) {
+	case map[string]any:
+		out := M{}
+		omitted := 0
+		for k, v := range x {
+			if isSensitiveSettingKey(k) {
+				omitted++
+				continue
+			}
+			sv, o := sanitizeValue(section, k, v, summarizeBackground)
+			out[k] = sv
+			omitted += o
+		}
+		return out, omitted
+	case M:
+		return sanitizeValue(section, key, map[string]any(x), summarizeBackground)
+	case []any:
+		out := make([]any, 0, len(x))
+		omitted := 0
+		for _, item := range x {
+			sv, o := sanitizeValue(section, "", item, summarizeBackground)
+			out = append(out, sv)
+			omitted += o
+		}
+		return out, omitted
+	default:
+		return val, 0
+	}
+}
+
+func sanitizeSettingsMap(section string, raw map[string]any) (M, int) {
+	if raw == nil {
+		return M{}, 0
+	}
+	res, omitted := sanitizeValue(section, "", raw, true)
+	if m, ok := res.(M); ok {
+		return m, omitted
+	}
+	return M{}, omitted
+}
+
+func stripSensitiveMap(raw map[string]any) (M, int) {
+	if raw == nil {
+		return M{}, 0
+	}
+	res, omitted := sanitizeValue("", "", raw, false)
+	if m, ok := res.(M); ok {
+		return m, omitted
+	}
+	return M{}, omitted
+}
+
+func canonicalSettingJSON(v any) string {
+	return jsonStr(v)
+}
+
+func computeSettingDiff(section string, fromRaw, toRaw map[string]any) ([]M, int) {
+	fromClean, o1 := sanitizeSettingsMap(section, fromRaw)
+	toClean, o2 := sanitizeSettingsMap(section, toRaw)
+	keySet := map[string]bool{}
+	for k := range fromClean {
+		keySet[k] = true
+	}
+	for k := range toClean {
+		keySet[k] = true
+	}
+	keys := make([]string, 0, len(keySet))
+	for k := range keySet {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	diff := make([]M, 0)
+	for _, k := range keys {
+		fv, hasF := fromClean[k]
+		tv, hasT := toClean[k]
+		if hasF == hasT && canonicalSettingJSON(fv) == canonicalSettingJSON(tv) {
+			continue
+		}
+		diff = append(diff, M{
+			"key":       k,
+			"before":    fv,
+			"after":     tv,
+			"hasBefore": hasF,
+			"hasAfter":  hasT,
+		})
+	}
+	return diff, o1 + o2
+}
+
+func mergePreserveSensitive(curVal, histVal any) (any, int) {
+	switch hm := histVal.(type) {
+	case map[string]any:
+		var cm map[string]any
+		switch x := curVal.(type) {
+		case map[string]any:
+			cm = x
+		case M:
+			cm = map[string]any(x)
+		}
+		out := M{}
+		skipped := 0
+		for k, v := range cm {
+			if isSensitiveSettingKey(k) {
+				out[k] = v
+			}
+		}
+		for k, hv := range hm {
+			if isSensitiveSettingKey(k) {
+				skipped++
+				continue
+			}
+			var cv any
+			if cm != nil {
+				cv = cm[k]
+			}
+			mv, s := mergePreserveSensitive(cv, hv)
+			out[k] = mv
+			skipped += s
+		}
+		return out, skipped
+	case M:
+		return mergePreserveSensitive(curVal, map[string]any(hm))
+	case []any:
+		if hasSensitiveKeyRecursive(hm) {
+			if curVal != nil {
+				return curVal, 1
+			}
+			clean, o := sanitizeValue("", "", hm, false)
+			return clean, max(o, 1)
+		}
+		return hm, 0
+	default:
+		return histVal, 0
+	}
+}
+
+// buildRestoreTarget merges only non-sensitive keys present in histRaw onto a copy of
+// currentRaw so older snapshots never wipe newly-introduced unrelated keys and never
+// overwrite real server-side sensitive values with redacted placeholders.
+func buildRestoreTarget(section string, currentRaw, histRaw map[string]any) (merged M, changedKeys []string, preservedKeys []string, skippedSensitive int) {
+	merged = M{}
+	for k, v := range currentRaw {
+		merged[k] = v
+	}
+	histKeys := make([]string, 0, len(histRaw))
+	for k := range histRaw {
+		histKeys = append(histKeys, k)
+	}
+	sort.Strings(histKeys)
+	for _, k := range histKeys {
+		if isSensitiveSettingKey(k) {
+			skippedSensitive++
+			continue
+		}
+		cv, hasC := currentRaw[k]
+		hv, sk := mergePreserveSensitive(cv, histRaw[k])
+		skippedSensitive += sk
+		merged[k] = hv
+		if !hasC || canonicalSettingJSON(cv) != canonicalSettingJSON(hv) {
+			changedKeys = append(changedKeys, k)
+		}
+	}
+	curKeys := make([]string, 0, len(currentRaw))
+	for k := range currentRaw {
+		curKeys = append(curKeys, k)
+	}
+	sort.Strings(curKeys)
+	for _, k := range curKeys {
+		if isSensitiveSettingKey(k) {
+			continue
+		}
+		if _, inHist := histRaw[k]; !inHist {
+			preservedKeys = append(preservedKeys, k)
+		}
+	}
+	return merged, changedKeys, preservedKeys, skippedSensitive
+}
+
+func (c *request) auditIP() string {
+	if c.r == nil {
+		return ""
+	}
+	// Uses direct peer RemoteAddr by default; accepts single normalized X-Forwarded-For only when
+	// DRIVE_TRUST_LOCAL_PROXY=1 and the direct peer is loopback (127.0.0.1 / ::1).
+	return formatVisitIP(c.clientIPString(), c.auditTruncateIP())
+}
+
+func (c *request) auditWith(action, target, result string, summary M) {
+	cleanSummary := M{}
+	if summary != nil {
+		cleanSummary, _ = sanitizeSettingsMap("", summary)
+	}
+	role := c.role
+	if role == "" && c.uid == "system" {
+		role = "system"
+	}
+	c.rows("insert into audit(actor,role,ip,action,target,result,summary) values($1,$2,$3,$4,$5,$6,$7::jsonb)",
+		c.uid, role, c.auditIP(), action, target, result, jsonStr(cleanSummary))
+}
+
+var protocols = []string{"webdav", "sftp", "s3", "ftps", "smb", "nfs"}
+
+func protocolGrid() M {
+	m := M{}
+	for _, p := range protocols {
+		for _, d := range []string{"device", "external"} {
+			m[p+"."+d] = M{"admitted": false, "enabled": false, "default": false}
+		}
+	}
+	return m
+}
+func allowed(active, admitted, enabled, byDefault bool, override string) bool {
+	if !active || !admitted || !enabled {
+		return false
+	}
+	return override == "allow" || override == "inherit" && byDefault
+}
+func (c *request) permissions(uid string) M {
+	u := c.user(uid)
+	defaults := c.settings("access")
+	grid := protocolGrid()
+	choices := map[string]string{}
+	for _, r := range c.rows("select * from protocol_rules where uid=$1", uid) {
+		choices[r.s("protocol")+"."+r.s("direction")] = r.s("decision")
+	}
+	for k, v := range grid {
+		cell := v.(M)
+		settings, _ := defaults[k].(map[string]any)
+		for _, f := range []string{"enabled", "default"} {
+			cell[f] = settings[f] == true
+		}
+		decision := fallback(choices[k], "inherit")
+		cell["decision"] = decision
+		cell["allowed"] = allowed(u.s("status") == "active", cell.b("admitted"), cell.b("enabled"), cell.b("default"), decision)
+	}
+	return grid
+}
+func (c *request) rules(uid string) any {
+	c.super()
+	if c.method == "GET" && uid != "" {
+		return c.permissions(uid)
+	}
+	if c.method != "PATCH" {
+		bad()
+	}
+	ids, _ := c.data["ids"].([]any)
+	if uid != "" {
+		ids = []any{uid}
+	}
+	if len(ids) == 0 || len(ids) > 500 {
+		bad()
+	}
+	updates, ok := c.data["rules"].(map[string]any)
+	if !ok {
+		bad()
+	}
+	for _, raw := range ids {
+		target, ok := raw.(string)
+		if !ok {
+			bad()
+		}
+		require(c.one("select id from users where id=$1", target))
+		for k, v := range updates {
+			if !protocolGrid().has(k) {
+				bad()
+			}
+			protocol, direction, _ := strings.Cut(k, ".")
+			switch v {
+			case "inherit":
+				c.rows("delete from protocol_rules where uid=$1 and protocol=$2 and direction=$3", target, protocol, direction)
+			case "allow", "deny":
+				c.rows("insert into protocol_rules values($1,$2,$3,$4) on conflict(uid,protocol,direction) do update set decision=excluded.decision", target, protocol, direction, v)
+			default:
+				bad()
+			}
+		}
+		c.notify(target, "管理员更新了协议访问规则")
+		c.audit("permissions", target)
+	}
+	return nil
+}
+func csvCell(v string) string {
+	trimmed := strings.TrimLeft(v, " ")
+	if strings.ContainsAny(v, "\r\n\t") || len(trimmed) > 0 && strings.ContainsRune("=+-@", rune(trimmed[0])) {
+		return "'" + v
+	}
+	return v
+}
+func (c *request) writeCSV(filename string, cols []string, rows []M) {
+	c.w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	c.w.Header().Set("Content-Disposition", "attachment; filename="+filename)
+	c.after = func() {
+		out := csv.NewWriter(c.w)
+		defer out.Flush()
+		out.Write(cols)
+		for _, r := range rows {
+			line := make([]string, 0, len(cols))
+			for _, k := range cols {
+				line = append(line, csvCell(r.s(k)))
+			}
+			if out.Write(line) != nil {
+				return
+			}
+		}
+	}
+}
+func (c *request) audits(export bool) any {
+	if c.method != "GET" {
+		bad()
+	}
+	if export {
+		c.super()
+	}
+	actor := strings.TrimSpace(c.q("actor"))
+	ipFilter := strings.TrimSpace(c.q("ip"))
+	action := strings.TrimSpace(c.q("action"))
+	target := strings.TrimSpace(c.q("target"))
+	result := strings.TrimSpace(c.q("result"))
+	switch result {
+	case "", "success", "failure", "unknown":
+	default:
+		bad()
+	}
+	from, to := strings.TrimSpace(c.q("from")), strings.TrimSpace(c.q("to"))
+	var fromT, toT time.Time
+	var err error
+	if from != "" {
+		fromT, err = time.Parse(time.RFC3339Nano, from)
+		if err != nil {
+			bad()
+		}
+	}
+	if to != "" {
+		toT, err = time.Parse(time.RFC3339Nano, to)
+		if err != nil {
+			bad()
+		}
+	}
+	if from != "" && to != "" && !toT.After(fromT) {
+		bad()
+	}
+	var before int64
+	if !export && c.q("before") != "" {
+		before = number(c.q("before"))
+		if before <= 0 {
+			bad()
+		}
+	}
+	lim := int64(50)
+	if export {
+		lim = 10000
+	} else if rawLim := c.q("limit"); rawLim != "" {
+		lim = number(rawLim)
+		if lim < 1 || lim > 200 {
+			bad()
+		}
+	}
+	fetch := lim
+	if !export {
+		fetch = lim + 1
+	}
+	rows := c.rows(`select a.id::text,a.actor,coalesce(nullif(u.display_name,''),u.username,'') "actorName",a.role,a.ip,a.action,a.target,a.result,a.summary,a.created "createdAt"
+		from audit a
+		left join users u on u.id=a.actor
+		where ($1='' or a.actor=$1 or strpos(lower(coalesce(u.username,'')),lower($1))>0 or strpos(lower(coalesce(u.display_name,'')),lower($1))>0)
+		and ($2='' or strpos(lower(a.ip),lower($2))>0)
+		and ($3='' or a.action=$3 or strpos(lower(a.action),lower($3))>0)
+		and ($4='' or strpos(lower(a.target),lower($4))>0)
+		and ($5='' or ($5='unknown' and a.result='') or ($5<>'unknown' and a.result=$5))
+		and ($6='' or a.created>=nullif($6,'')::timestamptz)
+		and ($7='' or a.created<nullif($7,'')::timestamptz)
+		and ($8::bigint=0 or a.id<$8::bigint)
+		order by a.id desc limit $9`,
+		actor, ipFilter, action, target, result, from, to, before, fetch)
+	for _, r := range rows {
+		if rawSum, ok := r["summary"].(map[string]any); ok {
+			cleanSum, _ := sanitizeSettingsMap("", rawSum)
+			r["summary"] = cleanSum
+		} else {
+			r["summary"] = M{}
+		}
+	}
+	if export {
+		filterSummary := M{"count": len(rows)}
+		if actor != "" {
+			filterSummary["actor"] = actor
+		}
+		if ipFilter != "" {
+			filterSummary["ip"] = ipFilter
+		}
+		if action != "" {
+			filterSummary["action"] = action
+		}
+		if target != "" {
+			filterSummary["target"] = target
+		}
+		if result != "" {
+			filterSummary["result"] = result
+		}
+		if from != "" {
+			filterSummary["from"] = from
+		}
+		if to != "" {
+			filterSummary["to"] = to
+		}
+		c.auditWith("audit-export", "audit.csv", "success", filterSummary)
+		csvRows := make([]M, 0, len(rows))
+		for _, r := range rows {
+			sumText := ""
+			if sm, ok := r["summary"].(M); ok && len(sm) > 0 {
+				sumText = jsonStr(sm)
+			}
+			csvRows = append(csvRows, M{
+				"id":        r.s("id"),
+				"actor":     r.s("actor"),
+				"actorName": r.s("actorName"),
+				"role":      r.s("role"),
+				"ip":        r.s("ip"),
+				"action":    r.s("action"),
+				"target":    r.s("target"),
+				"result":    r.s("result"),
+				"summary":   sumText,
+				"createdAt": r.s("createdAt"),
+			})
+		}
+		c.writeCSV("audit.csv", []string{"id", "actor", "actorName", "role", "ip", "action", "target", "result", "summary", "createdAt"}, csvRows)
+		return nil
+	}
+	hasMore := int64(len(rows)) > lim
+	if hasMore {
+		rows = rows[:lim]
+	}
+	nextBefore := ""
+	if hasMore && len(rows) > 0 {
+		nextBefore = rows[len(rows)-1].s("id")
+	}
+	return M{
+		"items":      rows,
+		"hasMore":    hasMore,
+		"nextBefore": nextBefore,
+		"retention": M{
+			"retentionDays": c.auditRetentionDays(),
+			"truncateIp":    c.auditTruncateIP(),
+		},
+	}
+}
+func (c *request) adminVisits(export bool) any {
+	if c.method != "GET" {
+		bad()
+	}
+	if export {
+		c.super()
+	}
+	from, to := c.q("from"), c.q("to")
+	for _, ts := range []string{from, to} {
+		if ts != "" {
+			if _, err := time.Parse(time.RFC3339Nano, ts); err != nil {
+				bad()
+			}
+		}
+	}
+	var before int64
+	if !export && c.q("before") != "" {
+		before = number(c.q("before"))
+		if before <= 0 {
+			bad()
+		}
+	}
+	lim := int64(50)
+	if export {
+		lim = 10000
+	} else if rawLim := c.q("limit"); rawLim != "" {
+		lim = number(rawLim)
+		if lim < 1 || lim > 200 {
+			bad()
+		}
+	}
+	fetch := lim
+	if !export {
+		fetch = lim + 1
+	}
+	linkFilter, ownerFilter, actionFilter := c.q("linkId"), c.q("ownerId"), c.q("action")
+	rows := c.rows(`select v.id::text,coalesce(v.link,'') "linkId",coalesce(nullif(v.file,''),l.file,'') "fileId",coalesce(nullif(v.file_name,''),f.name,'') "fileName",coalesce(nullif(v.owner,''),f.owner,'') "ownerId",coalesce(u.username,'') "ownerUsername",v.action,v.ip,v.agent,v.created "createdAt",'unknown'::text region
+		from visits v
+		left join links l on l.id=v.link
+		left join files f on f.id=coalesce(nullif(v.file,''),l.file)
+		left join users u on u.id=coalesce(nullif(v.owner,''),f.owner)
+		where ($1='' or v.link=$1)
+		and ($2='' or coalesce(nullif(v.owner,''),f.owner,'')=$2)
+		and ($3='' or v.action=$3)
+		and ($4='' or v.created>=nullif($4,'')::timestamptz)
+		and ($5='' or v.created<nullif($5,'')::timestamptz)
+		and ($6::bigint=0 or v.id<$6::bigint)
+		order by v.id desc limit $7`,
+		linkFilter, ownerFilter, actionFilter, from, to, before, fetch)
+	if export {
+		c.writeCSV("visits.csv", []string{"id", "linkId", "fileId", "fileName", "ownerId", "ownerUsername", "action", "ip", "agent", "createdAt", "region"}, rows)
+		return nil
+	}
+	hasMore := int64(len(rows)) > lim
+	if hasMore {
+		rows = rows[:lim]
+	}
+	nextBefore := ""
+	if hasMore && len(rows) > 0 {
+		nextBefore = rows[len(rows)-1].s("id")
+	}
+	totalVisits := c.one(`select count(*) n
+		from visits v
+		left join links l on l.id=v.link
+		left join files f on f.id=coalesce(nullif(v.file,''),l.file)
+		where ($1='' or v.link=$1)
+		and ($2='' or coalesce(nullif(v.owner,''),f.owner,'')=$2)
+		and ($3='' or v.action=$3)
+		and ($4='' or v.created>=nullif($4,'')::timestamptz)
+		and ($5='' or v.created<nullif($5,'')::timestamptz)`,
+		linkFilter, ownerFilter, actionFilter, from, to).n("n")
+	peakRows := c.rows(`select to_char(date_trunc('minute', v.created at time zone 'UTC'), 'YYYY-MM-DD"T"HH24:MI:00Z') minute,
+		count(*) count
+		from visits v
+		left join links l on l.id=v.link
+		left join files f on f.id=coalesce(nullif(v.file,''),l.file)
+		where ($1='' or v.link=$1)
+		and ($2='' or coalesce(nullif(v.owner,''),f.owner,'')=$2)
+		and ($3='' or v.action=$3)
+		and ($4='' or v.created>=nullif($4,'')::timestamptz)
+		and ($5='' or v.created<nullif($5,'')::timestamptz)
+		group by date_trunc('minute', v.created at time zone 'UTC')
+		order by count desc, minute desc
+		limit 10`,
+		linkFilter, ownerFilter, actionFilter, from, to)
+	peakMinute := ""
+	var peakCount int64
+	if len(peakRows) > 0 {
+		peakMinute = peakRows[0].s("minute")
+		peakCount = peakRows[0].n("count")
+	}
+	geoSummary := []M{}
+	if totalVisits > 0 {
+		geoSummary = append(geoSummary, M{"region": "unknown", "count": totalVisits})
+	}
+	return M{
+		"items":      rows,
+		"hasMore":    hasMore,
+		"nextBefore": nextBefore,
+		"peakSummary": M{
+			"totalVisits":                totalVisits,
+			"bucket":                     "minute",
+			"peakMinute":                 peakMinute,
+			"peakCount":                  peakCount,
+			"topMinutes":                 peakRows,
+			"writeSideCoalescingEnabled": false,
+		},
+		"geoStatus": M{
+			"available": false,
+			"source":    "none",
+			"reason":    "no_admitted_offline_geoip_db",
+		},
+		"geoSummary": geoSummary,
+	}
+}
+func (c *request) traffic(l, f M, op string) {
+	cfg := c.settings("links")
+	if ref := c.r.Referer(); ref != "" && cfg.b("blockHotlink") {
+		u, e := url.Parse(ref)
+		if e != nil || u.Scheme+"://"+u.Host != publicOrigin() {
+			deny()
+		}
+	}
+	if c.r.Method == "HEAD" {
+		return
+	}
+	visitor := c.cookie("visitor")
+	if visitor == "" {
+		visitor = id()
+		c.set("visitor", visitor, 3600)
+	}
+	visitorHash := digest(visitor)
+	charge := op == "download" || op == ""
+	if op == "download" && c.r.Header.Get("Range") != "" {
+		charge = c.one("insert into link_ranges values($1,$2,$3,now()+interval '1 hour') on conflict(link,visitor,file) do update set expires=excluded.expires where link_ranges.expires<now() returning link", l.s("id"), visitorHash, f.s("id")) != nil
+	} else if op == "archive" {
+		// Directory preview shares the visitor's 1-hour view window; direct calls without a prior view still count against maxDownloads.
+		charge = c.one("insert into link_ranges values($1,$2,'__view__',now()+interval '1 hour') on conflict(link,visitor,file) do update set expires=excluded.expires where link_ranges.expires<now() returning link", l.s("id"), visitorHash) != nil
+	}
+	if charge && c.one("update links set downloads=downloads+1 where id=$1 and revoked is null and (cap=0 or downloads<cap) returning id", l.s("id")) == nil {
+		fail(410, "limit", "分享访问次数已用完")
+	}
+	if op == "" {
+		c.rows("insert into link_ranges values($1,$2,'__view__',now()+interval '1 hour') on conflict(link,visitor,file) do update set expires=excluded.expires", l.s("id"), visitorHash)
+		return
+	}
+	c.link = l.s("id")
+	c.linkOwner = l.s("file_owner")
+	c.speed = cfg.n("bytesPerSecond")
+	c.monthly = cfg.n("monthlyBytes")
+	if c.monthly > 0 && c.one("select link from traffic where link=$1 and month=date_trunc('month',now())::date and bytes>=$2", c.link, c.monthly) != nil {
+		fail(429, "traffic", "本月分享流量已用完")
+	}
+}
+func (w *liveResponse) send(buf []byte) (int, error) {
+	c := w.req
+	if c.link == "" {
+		return w.ResponseWriter.Write(buf)
+	}
+	total := 0
+	for len(buf) > 0 {
+		n := min(len(buf), 65536)
+		if c.speed > 0 {
+			n = min(n, int(c.speed))
+			delay := time.Duration(int64(n) * int64(time.Second) / c.speed)
+			select {
+			case <-time.After(delay):
+			case <-c.r.Context().Done():
+				return total, c.r.Context().Err()
+			}
+		}
+		if c.monthly > 0 || w.pending+int64(n) >= 1<<20 {
+			if !w.bill(w.pending + int64(n)) {
+				return total, fmt.Errorf("quota")
+			}
+			w.pending = 0
+		} else {
+			w.pending += int64(n)
+		}
+		sent, e := w.ResponseWriter.Write(buf[:n])
+		total += sent
+		if e != nil || sent != n {
+			return total, e
+		}
+		buf = buf[n:]
+	}
+	return total, nil
+}
+func (w *liveResponse) bill(n int64) bool {
+	if n == 0 {
+		return true
+	}
+	return w.req.one("insert into traffic(link,month,bytes,owner) select $1,date_trunc('month',now())::date,$2::bigint,$4 where $3::bigint=0 or $2::bigint<=$3::bigint on conflict(link,month) do update set bytes=traffic.bytes+excluded.bytes,owner=case when traffic.owner='' then excluded.owner else traffic.owner end where $3::bigint=0 or traffic.bytes<=$3::bigint-excluded.bytes returning link", w.req.link, n, w.req.monthly, w.req.linkOwner) != nil
+}
+func policyCheck(section string, v M) {
+	switch section {
+	case "performance":
+		if v.n("workers") < 1 || v.n("workers") > 8 {
+			bad()
+		}
+		if v.has("hardwareProfile") {
+			var hp M
+			switch x := v["hardwareProfile"].(type) {
+			case M:
+				hp = x
+			case map[string]any:
+				hp = M(x)
+			default:
+				bad()
+			}
+			if !isValidHardwareProfileID(hp.s("profileId")) {
+				bad()
+			}
+		}
+	case "auth":
+		if v.n("loginChallenge") < 1 || v.n("loginChallenge") > v.n("loginLock") || v.n("loginLock") > 50 || v.n("lockMinutes") < 1 || v.n("lockMinutes") > 1440 {
+			bad()
+		}
+	case "links":
+		if v.n("monthlyBytes") < 0 || v.n("bytesPerSecond") < 0 {
+			bad()
+		}
+	case "media":
+		if v.n("height") < 144 || v.n("height") > 2160 || v.n("cacheBytes") < 0 {
+			bad()
+		}
+		if v.has("office") {
+			if _, ok := v["office"].(bool); !ok {
+				bad()
+			}
+		}
+		if v.has("officeMaxBytes") {
+			maxB := v.n("officeMaxBytes")
+			if maxB < minOfficeMaxBytes || maxB > maxOfficeMaxBytes {
+				bad()
+			}
+		}
+	case "backup":
+		if v.n("intervalHours") < 1 || v.n("intervalHours") > 168 || v.n("retainDays") < 1 || v.n("retainDays") > 365 {
+			bad()
+		}
+		if v.b("enabled") {
+			backupRoot()
+		}
+	case "access":
+		for k, raw := range v {
+			cell, ok := raw.(map[string]any)
+			if !protocolGrid().has(k) || !ok {
+				bad()
+			}
+			if cell["enabled"] == true || cell["admitted"] == true {
+				fail(409, "not_admitted", "该协议尚未通过准入")
+			}
+		}
+	case "audit":
+		days := v.n("retentionDays")
+		if days < 90 || days > 1095 {
+			bad()
+		}
+		if v.has("truncateIp") {
+			if _, ok := v["truncateIp"].(bool); !ok {
+				bad()
+			}
+		}
+	case "site":
+		validateSiteSettings(v)
+	}
+}
+
+var (
+	sitePrimaryColorPattern = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+	siteBackgroundPattern   = regexp.MustCompile(`^data:image/(webp|png|jpeg);base64,[A-Za-z0-9+/=]+$`)
+)
+
+func isSiteAdminEditableKey(k string) bool {
+	switch k {
+	case "siteName", "mascot", "welcome", "announcement", "copyright", "background", "primary":
+		return true
+	}
+	return false
+}
+
+func isSiteSuperOnlyKey(k string) bool {
+	return k == "locale" || k == "theme"
+}
+
+func isKnownSiteKey(k string) bool {
+	return isSiteAdminEditableKey(k) || isSiteSuperOnlyKey(k)
+}
+
+func siteEditableKeysForRole(role string) (editable []string, readOnly []string) {
+	editable = []string{"siteName", "mascot", "welcome", "announcement", "copyright", "background", "primary"}
+	if role == "superadmin" {
+		return append(editable, "locale", "theme"), []string{}
+	}
+	return editable, []string{"locale", "theme"}
+}
+
+func validateSiteLocalizedMap(raw any, maxRunes int) M {
+	out := M{}
+	if raw == nil {
+		return out
+	}
+	var src map[string]any
+	switch x := raw.(type) {
+	case map[string]any:
+		src = x
+	case M:
+		src = map[string]any(x)
+	default:
+		bad()
+	}
+	for k, val := range src {
+		if k != "zh" && k != "en" && k != "ja" {
+			bad()
+		}
+		if val == nil {
+			continue
+		}
+		s, ok := val.(string)
+		if !ok {
+			bad()
+		}
+		if hasForbiddenPageRune(s) || utf8.RuneCountInString(s) > maxRunes {
+			bad()
+		}
+		out[k] = s
+	}
+	return out
+}
+
+func validateSiteSettings(v M) {
+	for k := range v {
+		if !isKnownSiteKey(k) || isSensitiveSettingKey(k) {
+			bad()
+		}
+	}
+	sn, ok := v["siteName"].(string)
+	if !ok {
+		bad()
+	}
+	sn = strings.TrimSpace(sn)
+	if sn == "" || utf8.RuneCountInString(sn) > 80 || hasForbiddenPageRune(sn) {
+		bad()
+	}
+	v["siteName"] = sn
+	if v.has("locale") {
+		loc, ok := v["locale"].(string)
+		if !ok || (loc != "zh-CN" && loc != "en" && loc != "ja") {
+			bad()
+		}
+	}
+	if v.has("theme") {
+		th, ok := v["theme"].(string)
+		if !ok || (th != "system" && th != "light" && th != "dark" && th != "black") {
+			bad()
+		}
+	}
+	if v.has("mascot") {
+		if _, ok := v["mascot"].(bool); !ok {
+			bad()
+		}
+	}
+	if v.has("welcome") {
+		v["welcome"] = validateSiteLocalizedMap(v["welcome"], 80)
+	}
+	if v.has("announcement") {
+		v["announcement"] = validateSiteLocalizedMap(v["announcement"], 200)
+	}
+	if v.has("copyright") {
+		v["copyright"] = validateSiteLocalizedMap(v["copyright"], 200)
+	}
+	if v.has("primary") {
+		p, ok := v["primary"].(string)
+		if !ok || (p != "" && !sitePrimaryColorPattern.MatchString(p)) {
+			bad()
+		}
+	}
+	if v.has("background") {
+		bg, ok := v["background"].(string)
+		if !ok || (bg != "" && (len(bg) > 900000 || !siteBackgroundPattern.MatchString(bg))) {
+			bad()
+		}
+	}
+}

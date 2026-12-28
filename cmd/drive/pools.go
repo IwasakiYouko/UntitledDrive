@@ -1,0 +1,681 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	"crypto/sha256"
+	_ "embed"
+	"fmt"
+	"io"
+	"os"
+)
+
+//go:embed migrations/jobs_001.sql
+var jobsMigration string
+
+func (d *db) jobsSchema() {
+	if d.one("select v from storage_revision where v=4") == nil {
+		d.rows(jobsMigration)
+		d.rows("insert into storage_revision values(4)")
+	}
+}
+
+func (c *request) pools(p []string) any {
+	key, m := p[1], c.data
+	if p[0] == "drivers" {
+		return list(c.drivers())
+	}
+	if p[0] == "jobs" {
+		if c.method == "GET" {
+			return list(c.enrichJobs(c.rows("select * from jobs order by created desc")))
+		}
+		c.super()
+		s := map[string]string{"retry": "queued", "pause": "paused", "resume": "queued", "cancel": "cancelled"}[p[2]]
+		if s == "" || c.method != "POST" {
+			bad()
+		}
+		if s == "queued" {
+			job := c.one("select target from jobs where id=$1 and kind='transcode' and status not in ('done','cancelled')", key)
+			if owner := job.s("target"); owner != "" {
+				c.checkVideoSlot(owner, key)
+			}
+		}
+		updated := require(c.one("update jobs set status=$2,updated=now(),error='' where id=$1 and status not in ('done','cancelled') returning *", key, s))
+		return c.enrichJob(updated)
+	}
+	c.super()
+	switch c.method {
+	case "GET":
+		items, summary, _ := c.snapshotPools()
+		for _, item := range items {
+			item["retire"] = c.poolRetireCheck(item.s("id"))
+		}
+		return M{"items": items, "summary": summary}
+	case "POST":
+		if key == "" {
+
+			w := m.n("weight")
+			if w == 0 {
+				w = 1
+			}
+			initStatus := m.s("status")
+			if initStatus == "" {
+				initStatus = "active"
+			}
+			if initStatus != "active" && initStatus != "readonly" {
+				bad()
+			}
+			if ref := m.s("driver"); len(ref) > 8 && ref[:8] == "profile-" {
+				if prof, ok := profiles[ref[8:]]; ok && prof.Approved {
+					prof.resume(m.b("confirm"))
+				}
+			}
+			key = id()
+			c.rollback = append(c.rollback, func() {
+				_ = bulk.Remove(key + "/.drive")
+				_ = bulk.Remove(key)
+			})
+			c.registerPool(key, nameOK(m.s("name")), m.s("driver"), m.n("budget"), w)
+			if initStatus != "active" {
+				c.rows("update pools set status=$2 where id=$1", key, initStatus)
+			}
+			_, _, evals := c.snapshotPools()
+			if ev := evals[key]; ev != nil {
+				return ev.item
+			}
+			return c.one(poolSQL+" where id=$1", key)
+		}
+		c.checkPool(key, false)
+		switch p[2] {
+		case "retry":
+			if prof, ok := c.remote(key); ok {
+				prof.resume(m.b("confirm"))
+				c.probePool(key)
+			}
+			c.rows("update transfers set attempts=0,status='queued',retry_at=now(),remote_name=replace(gen_random_uuid()::text,'-','') where pool=$1 and status='failed'", key)
+			return nil
+		case "probe":
+			writeProbe := c.probePool(key)
+			_, _, evals := c.snapshotPools()
+			res := M{"status": "ready", "writeProbe": writeProbe}
+			if ev := evals[key]; ev != nil {
+				if !ev.canWrite {
+					res["status"] = ev.effectiveStatus
+				}
+				res["free"] = ev.item["physicalFree"]
+				res["writable"] = ev.item["writable"]
+				res["capacityGroup"] = ev.item["capacityGroup"]
+				res["sharedCapacityGroup"] = ev.item["sharedCapacityGroup"]
+				res["capacitySource"] = ev.item["capacitySource"]
+				res["effectiveStatus"] = ev.item["effectiveStatus"]
+				if ev.unavailableReason != "" {
+					res["unavailableReason"] = ev.unavailableReason
+				}
+				res["sentinelOk"] = ev.item["sentinelOk"]
+				res["mountStatus"] = ev.item["mountStatus"]
+			}
+			return res
+		case "replicate", "migrate":
+			target := m.s("targetId")
+			if target == "" || target == key {
+				bad()
+			}
+			c.checkPool(target, true)
+			_, _, evals := c.snapshotPools()
+			ev := evals[target]
+			if ev == nil || !ev.healthyForWrite {
+				fail(503, "pool_unavailable", "目标存储池不可用")
+			}
+			if !ev.canWrite {
+				fail(507, "capacity", "目标存储池可用空间不足")
+			}
+			var existing M
+			if p[2] == "migrate" {
+				existing = c.one(`select * from jobs where kind in ('migrate','replicate') and status not in ('done','cancelled')
+					and (source=$1 or target=$1 or (kind='migrate' and source=$2)) order by created desc limit 1`, key, target)
+			} else {
+				existing = c.one(`select * from jobs where status not in ('done','cancelled')
+					and ((kind='replicate' and source=$1 and target=$2) or (kind='migrate' and (source=$1 or target=$1 or source=$2)))
+					order by created desc limit 1`, key, target)
+			}
+			if existing != nil {
+				failExtra(409, "job_exists", "已存在未结束的相关迁移或复制任务，请在后台任务中查看、重试、继续或取消", M{"job": c.enrichJob(existing)})
+			}
+			return c.enrichJob(c.one("insert into jobs(id,kind,source,target,tracked) values($1,$2,$3,$4,true) returning *", id(), p[2], key, target))
+		}
+	case "PATCH":
+		x := require(c.one(poolSQL+" where id=$1", key))
+		prevStatus := x.s("status")
+		for _, k := range []string{"name", "status", "budget", "weight"} {
+			if m.has(k) {
+				x[k] = m[k]
+			}
+		}
+		if x.s("driver") != "local" && x.n("budget") <= 0 {
+			bad()
+		}
+		if x.s("status") != "active" && x.s("status") != "readonly" {
+			bad()
+		}
+		name := nameOK(x.s("name"))
+		if prevStatus != "active" && x.s("status") == "active" {
+			c.verifyPoolActivation(key, x.s("driver"))
+		}
+		c.rows("update pools set name=$2,budget=$3,weight=$4,status=$5 where id=$1", key, name, x.n("budget"), x.n("weight"), x.s("status"))
+		_, _, evals := c.snapshotPools()
+		if ev := evals[key]; ev != nil {
+			return ev.item
+		}
+		return c.one(poolSQL+" where id=$1", key)
+	case "DELETE":
+		if key == "default" {
+			failExtra(409, "conflict", "默认存储池永久受保护，禁止退池", M{"retire": c.poolRetireCheck(key)})
+		}
+		require(c.one("select id from pools where id=$1 for update", key))
+		retire := c.poolRetireCheck(key)
+		if !retire.b("ready") {
+			failExtra(409, "conflict", "存储池仍存在活跃引用、在途任务或待清理项目，暂不能退池", M{"retire": retire})
+		}
+		packs := c.rows("select id from packs where pool=$1 for update", key)
+		packIDs := make([]string, 0, len(packs))
+		for _, pk := range packs {
+			pid := pk.s("id")
+			if packBusy(key, pid) {
+				fail(503, "busy", "存储包正忙")
+			}
+			packIDs = append(packIDs, pid)
+		}
+		if len(packIDs) > 0 {
+			c.rows("delete from packs where pool=$1", key)
+		}
+		require(c.one("delete from pools where id=$1 returning id", key))
+		c.after = func() {
+			clearObservedSeparateMount(key)
+			cleanupRetiredPoolDir(key, packIDs)
+			c.w.WriteHeader(204)
+		}
+		return nil
+	}
+	bad()
+	return nil
+}
+
+func (d *db) poolRetireCheck(pid string) M {
+	isDefault := pid == "default"
+	row := d.one(`select
+		(select count(*) from jobs where (source=$1 or target=$1) and status not in ('done','cancelled')) "activeJobs",
+		(select count(*) from blobs where pool=$1) blobs,
+		(select count(*) from replicas where pool=$1) replicas,
+		(select count(*) from replicas where pool=$1 and keep_until is not null) "timedReplicas",
+		(select count(*) from replicas where pool=$1 and keep_until is null) "permanentReplicas",
+		(select count(*) from replicas r join blobs b on b.id=r.blob join pools bp on bp.id=b.pool
+			where r.pool=$1 and bp.driver<>'local'
+			and exists(select 1 from versions v where v.blob=b.id)
+			and not exists(select 1 from transfers t where t.pool=b.pool and t.object=b.id and t.status='done')) "unconfirmedRemoteReplicas",
+		(select max(keep_until) from replicas where pool=$1) "replicaKeepUntil",
+		(select count(*) from uploads where pool=$1) uploads,
+		(select count(*) from garbage where pool=$1) garbage,
+		(select count(*) from garbage where pool=$1 and eligible<=now()) "garbageReady",
+		(select max(eligible) from garbage where pool=$1 and eligible>now()) "garbageEligibleAt",
+		(select count(*) from transfers where pool=$1) transfers,
+		(select count(*) from transfers where pool=$1 and status='queued') "transfersQueued",
+		(select count(*) from transfers where pool=$1 and status='failed') "transfersFailed",
+		(select count(*) from transfers where pool=$1 and status='done') "transfersDone",
+		(select count(*) from packed_staging where pool=$1) "packedStaging",
+		(select count(*) from users where pool=$1) "pinnedUsers",
+		(select count(*) from pack_entries where pool=$1 or pack in (select id from packs where pool=$1)) "packEntries",
+		(select count(*) from packs pk where pk.pool=$1 and not exists(select 1 from pack_entries e where e.pack=pk.id)) "emptyPacks"`, pid)
+
+	blockers := []string{}
+	if isDefault {
+		blockers = append(blockers, "default")
+	}
+	for _, item := range []struct {
+		col  string
+		code string
+	}{
+		{"activeJobs", "active_jobs"},
+		{"pinnedUsers", "pinned_users"},
+		{"uploads", "uploads"},
+		{"blobs", "blobs"},
+		{"replicas", "replicas"},
+		{"garbage", "garbage"},
+		{"transfers", "transfers"},
+		{"packedStaging", "packed_staging"},
+		{"packEntries", "pack_entries"},
+	} {
+		if row.n(item.col) > 0 {
+			blockers = append(blockers, item.code)
+		}
+	}
+	return M{
+		"isDefault":         isDefault,
+		"ready":             len(blockers) == 0,
+		"blockers":          blockers,
+		"activeJobs":        row.n("activeJobs"),
+		"blobs":             row.n("blobs"),
+		"replicas":                  row.n("replicas"),
+		"timedReplicas":             row.n("timedReplicas"),
+		"permanentReplicas":         row.n("permanentReplicas"),
+		"unconfirmedRemoteReplicas": row.n("unconfirmedRemoteReplicas"),
+		"replicaKeepUntil":          row["replicaKeepUntil"],
+		"uploads":           row.n("uploads"),
+		"garbage":           row.n("garbage"),
+		"garbageReady":      row.n("garbageReady"),
+		"garbageEligibleAt": row["garbageEligibleAt"],
+		"transfers":         row.n("transfers"),
+		"transfersQueued":   row.n("transfersQueued"),
+		"transfersFailed":   row.n("transfersFailed"),
+		"transfersDone":     row.n("transfersDone"),
+		"packedStaging":     row.n("packedStaging"),
+		"pinnedUsers":       row.n("pinnedUsers"),
+		"packEntries":       row.n("packEntries"),
+		"emptyPacks":        row.n("emptyPacks"),
+	}
+}
+
+func (d *db) enrichJobs(rows []M) []M {
+	if len(rows) == 0 {
+		return rows
+	}
+	poolMeta := map[string]M{}
+	for _, p := range d.rows("select id,name,driver,status from pools") {
+		poolMeta[p.s("id")] = p
+	}
+	for _, j := range rows {
+		d.fillJobProgress(j, poolMeta)
+	}
+	return rows
+}
+
+func (d *db) enrichJob(j M) M {
+	if j == nil {
+		return nil
+	}
+	if j.s("kind") != "migrate" && j.s("kind") != "replicate" {
+		return j
+	}
+	poolMeta := map[string]M{}
+	for _, p := range d.rows("select id,name,driver,status from pools where id in ($1,$2)", j.s("source"), j.s("target")) {
+		poolMeta[p.s("id")] = p
+	}
+	d.fillJobProgress(j, poolMeta)
+	return j
+}
+
+type remoteTransferStats struct {
+	isRemote         bool
+	scope            string
+	trackedCount     int64
+	missingTracked   int64
+	scopedQueued     int64
+	scopedFailed     int64
+	scopedUnverified int64
+	poolQueued       int64
+	poolFailed       int64
+}
+
+// jobRemoteTransferStats verifies completion per job using drive.job_objects for tracked jobs
+// without mutating or reassigning shared transfers records across jobs, and distinguishes
+// genuinely empty work (done==0 && tracked==0) from missing tracking evidence (tracked < done).
+// Pre-upgrade untracked active jobs fall back to conservative (source -> target) scoping and
+// explicitly label remoteScope as "source_target_legacy".
+func (d *db) jobRemoteTransferStats(j M) remoteTransferStats {
+	kind, jid, srcID, dstID := j.s("kind"), j.s("id"), j.s("source"), j.s("target")
+	tracked := j.b("tracked")
+	done := j.n("done")
+	dp := d.one("select driver from pools where id=$1", dstID)
+	isRemote := dp != nil && dp.s("driver") != "local"
+
+	if tracked {
+		if !isRemote {
+			cnt := d.one("select count(*) cnt from job_objects where job=$1", jid).n("cnt")
+			missing := max(int64(0), done-cnt)
+			return remoteTransferStats{
+				isRemote:       false,
+				scope:          "job",
+				trackedCount:   cnt,
+				missingTracked: missing,
+			}
+		}
+		var scoped M
+		if kind == "migrate" {
+			scoped = d.one(`select
+				count(*) tracked,
+				count(*) filter(where exists(select 1 from blobs b where b.id=jo.object) and b_dst.id is not null and t.status='queued') queued,
+				count(*) filter(where exists(select 1 from blobs b where b.id=jo.object) and b_dst.id is not null and t.status='failed') failed,
+				count(*) filter(where exists(select 1 from blobs b where b.id=jo.object) and (b_dst.id is null or t.object is null or t.status not in ('done','queued','failed'))) unverified
+				from job_objects jo
+				left join blobs b_dst on b_dst.id=jo.object and b_dst.pool=$2
+				left join transfers t on t.pool=$2 and t.object=jo.object
+				where jo.job=$1`, jid, dstID)
+		} else {
+			scoped = d.one(`select
+				count(*) tracked,
+				count(*) filter(where exists(select 1 from blobs b where b.id=jo.object) and r_dst.blob is not null and t.status='queued') queued,
+				count(*) filter(where exists(select 1 from blobs b where b.id=jo.object) and r_dst.blob is not null and t.status='failed') failed,
+				count(*) filter(where exists(select 1 from blobs b where b.id=jo.object) and (r_dst.blob is null or t.object is null or t.status not in ('done','queued','failed'))) unverified
+				from job_objects jo
+				left join replicas r_dst on r_dst.blob=jo.object and r_dst.pool=$2
+				left join transfers t on t.pool=$2 and t.object=jo.object
+				where jo.job=$1`, jid, dstID)
+		}
+		poolWide := d.one(`select
+			count(*) filter(where t.status='queued') queued,
+			count(*) filter(where t.status='failed') failed
+			from transfers t where t.pool=$1
+			and exists(select 1 from blobs b where b.id=t.object and b.pool=$1 union all select 1 from replicas r where r.blob=t.object and r.pool=$1)`, dstID)
+		tcnt := scoped.n("tracked")
+		missing := max(int64(0), done-tcnt)
+		return remoteTransferStats{
+			isRemote:         true,
+			scope:            "job",
+			trackedCount:     tcnt,
+			missingTracked:   missing,
+			scopedQueued:     scoped.n("queued"),
+			scopedFailed:     scoped.n("failed"),
+			scopedUnverified: scoped.n("unverified") + missing,
+			poolQueued:       poolWide.n("queued"),
+			poolFailed:       poolWide.n("failed"),
+		}
+	}
+
+	// Legacy untracked job (created prior to jobs_001.sql).
+	if !isRemote {
+		return remoteTransferStats{scope: "legacy_untracked"}
+	}
+	var scoped M
+	if kind == "migrate" {
+		scoped = d.one(`select
+			count(*) filter(where t.status='queued') queued,
+			count(*) filter(where t.status='failed') failed,
+			count(*) filter(where t.object is null or t.status not in ('done','queued','failed')) unverified
+			from blobs b
+			join replicas r on r.blob=b.id and r.pool=$1
+			left join transfers t on t.pool=$2 and t.object=b.id
+			where b.pool=$2`, srcID, dstID)
+	} else {
+		scoped = d.one(`select
+			count(*) filter(where t.status='queued') queued,
+			count(*) filter(where t.status='failed') failed,
+			count(*) filter(where t.object is null or t.status not in ('done','queued','failed')) unverified
+			from blobs b
+			join replicas r on r.blob=b.id and r.pool=$2
+			left join transfers t on t.pool=$2 and t.object=b.id
+			where b.pool=$1`, srcID, dstID)
+	}
+	poolWide := d.one(`select
+		count(*) filter(where t.status='queued') queued,
+		count(*) filter(where t.status='failed') failed
+		from transfers t where t.pool=$1
+		and exists(select 1 from blobs b where b.id=t.object and b.pool=$1 union all select 1 from replicas r where r.blob=t.object and r.pool=$1)`, dstID)
+	return remoteTransferStats{
+		isRemote:         true,
+		scope:            "source_target_legacy",
+		scopedQueued:     scoped.n("queued"),
+		scopedFailed:     scoped.n("failed"),
+		scopedUnverified: scoped.n("unverified"),
+		poolQueued:       poolWide.n("queued"),
+		poolFailed:       poolWide.n("failed"),
+	}
+}
+
+func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
+	kind := j.s("kind")
+	if kind != "migrate" && kind != "replicate" {
+		return
+	}
+	srcID, dstID := j.s("source"), j.s("target")
+	if sp := poolMeta[srcID]; sp != nil {
+		j["sourceName"] = sp.s("name")
+	}
+	isRemote := false
+	if dp := poolMeta[dstID]; dp != nil {
+		j["targetName"] = dp.s("name")
+		j["targetDriver"] = dp.s("driver")
+		j["targetStatus"] = dp.s("status")
+		isRemote = dp.s("driver") != "local"
+	}
+	tracked := j.b("tracked")
+	switch j.s("status") {
+	case "done":
+		j["remaining"] = int64(0)
+		j["remainingBytes"] = int64(0)
+		if tracked {
+			j["trackedObjects"] = d.one("select count(*) cnt from job_objects where job=$1", j.s("id")).n("cnt")
+			if isRemote {
+				j["remoteScope"] = "job"
+				j["remotePending"] = int64(0)
+				j["remoteFailed"] = int64(0)
+				j["remoteUnverified"] = int64(0)
+			}
+		} else if isRemote {
+			// Pre-upgrade completed job: do not fabricate or backfill attribution from current transfers.
+			j["remoteScope"] = "legacy_untracked"
+		}
+	case "cancelled":
+		// Do not fabricate remaining counts or mutate historical cancelled jobs from later live transfers.
+		if tracked {
+			j["trackedObjects"] = d.one("select count(*) cnt from job_objects where job=$1", j.s("id")).n("cnt")
+			if isRemote {
+				j["remoteScope"] = "job"
+			}
+		} else if isRemote {
+			j["remoteScope"] = "legacy_untracked"
+		}
+	default:
+		var rem M
+		if kind == "migrate" {
+			rem = d.one("select count(*) cnt,coalesce(sum(size),0) bytes from blobs where pool=$1", srcID)
+		} else {
+			rem = d.one("select count(*) cnt,coalesce(sum(size),0) bytes from blobs b where b.pool=$1 and not exists(select 1 from replicas r where r.blob=b.id and r.pool=$2)", srcID, dstID)
+		}
+		j["remaining"] = rem.n("cnt")
+		j["remainingBytes"] = rem.n("bytes")
+		st := d.jobRemoteTransferStats(j)
+		if tracked {
+			j["trackedObjects"] = st.trackedCount
+		}
+		j["remotePending"] = st.scopedQueued
+		j["remoteFailed"] = st.scopedFailed
+		j["remoteUnverified"] = st.scopedUnverified
+		if st.isRemote {
+			j["remoteScope"] = st.scope
+			j["targetPoolPending"] = st.poolQueued
+			j["targetPoolFailed"] = st.poolFailed
+		}
+	}
+}
+
+func jobFailureMessage(v any) string {
+	p, ok := v.(problem)
+	if !ok {
+		return "复制或校验失败"
+	}
+	switch p.code {
+	case "readonly":
+		return "目标存储池只读，请恢复读写后重试任务"
+	case "offline":
+		return "存储池离线或哨兵标识不符，请检查存储挂载后重试"
+	case "pool_unavailable":
+		return "目标存储池当前不可用，请检查状态后重试"
+	case "capacity":
+		return "目标存储池可用空间或预算不足，请扩容或释放空间后重试"
+	case "authorization_required":
+		return "远端授权或证书校验失败已暂停，请核对凭据并重试远端传输"
+	case "profile":
+		return "远端配置已变更或节点未获批/已撤销，请核对配置或节点审批"
+	case "mount":
+		return "存储挂载异常或独立挂载已丢失，请检查宿主机挂载后重试"
+	case "corrupt", "integrity":
+		return "源对象或目标副本校验失败，已保留原数据"
+	default:
+		if p.msg != "" {
+			return p.msg
+		}
+		return "复制或校验失败"
+	}
+}
+
+func failPoolUnavailableReason(ev *poolEval) {
+	if ev == nil {
+		fail(503, "pool_unavailable", "目标存储池不可用")
+	}
+	switch ev.unavailableReason {
+	case "readonly":
+		fail(503, "readonly", "目标存储池只读")
+	case "authorization", "certificate":
+		fail(503, "authorization_required", "远端已暂停，请更新授权后手动重试")
+	case "revoked", "profile":
+		fail(503, "profile", "远端配置不可用或节点未获批/已撤销")
+	case "mount":
+		fail(503, "mount", "存储挂载异常或独立挂载已丢失")
+	case "offline":
+		fail(503, "offline", "存储池离线或标识不符")
+	default:
+		fail(503, "pool_unavailable", "目标存储池不可用")
+	}
+}
+
+// A transaction processes one immutable object. The source survives a migration.
+func (d *db) runJob() {
+	j := d.one("select * from jobs where status='queued' and kind in ('replicate','migrate') order by updated limit 1 for update")
+	if j == nil {
+		return
+	}
+	dest := j.s("target")
+	source := j.s("source")
+	q := "select * from blobs b where pool=$1"
+	args := []any{source}
+	if j.s("kind") == "replicate" {
+		q += " and not exists(select from replicas where blob=b.id and pool=$2)"
+		args = append(args, dest)
+	}
+	b := d.one(q+" order by b.id limit 1", args...)
+	if b == nil {
+		st := d.jobRemoteTransferStats(j)
+		if st.missingTracked > 0 {
+			d.rows("update jobs set status='failed',error='本次任务缺少部分已处理对象的关联追踪记录，无法核实完成依据，已保留源副本待核实',updated=now() where id=$1", j.s("id"))
+			return
+		}
+		if st.isRemote {
+			if st.scopedUnverified > 0 {
+				d.rows("update jobs set status='failed',error='本任务关联对象在目标远端缺少有效完成凭据，无法确认同步完成，已保留源副本待核实',updated=now() where id=$1", j.s("id"))
+				return
+			}
+			if st.scopedFailed > 0 {
+				d.rows("update jobs set status='failed',error='本任务关联对象在目标远端存在传输失败，请在目标存储池检查并重试远端传输后再重试任务',updated=now() where id=$1", j.s("id"))
+				return
+			}
+			if st.scopedQueued > 0 {
+				_, _, evals := d.snapshotPools()
+				if ev := evals[dest]; ev == nil || !ev.healthyForWrite {
+					var msg string
+					func() {
+						defer func() {
+							if v := recover(); v != nil {
+								msg = jobFailureMessage(v)
+							}
+						}()
+						failPoolUnavailableReason(ev)
+					}()
+					d.rows("update jobs set status='failed',error=$2,updated=now() where id=$1", j.s("id"), msg)
+					return
+				}
+				d.rows("update jobs set updated=now() where id=$1", j.s("id"))
+				return
+			}
+		}
+		d.rows("update jobs set status='done',error='',updated=now() where id=$1", j.s("id"))
+		return
+	}
+	d.rows("savepoint run_job_step")
+	blob := b.s("id")
+	installedNew := false
+	committedStep := false
+	defer func() {
+		if v := recover(); v != nil {
+			func() {
+				defer func() { _ = recover() }()
+				d.rows("rollback to savepoint run_job_step")
+				d.rows("release savepoint run_job_step")
+			}()
+			if installedNew {
+				_ = bulk.Remove(dest + "/" + blob)
+			}
+			d.rows("update jobs set status='failed',error=$2,updated=now() where id=$1", j.s("id"), jobFailureMessage(v))
+		} else if committedStep {
+			d.rows("release savepoint run_job_step")
+		}
+	}()
+	d.checkPool("default", false)
+	d.checkPool(dest, true)
+	_, _, evals := d.snapshotPools()
+	ev := evals[dest]
+	if ev == nil || !ev.healthyForWrite {
+		failPoolUnavailableReason(ev)
+	}
+	hasReplica := d.one("select blob from replicas where blob=$1 and pool=$2", blob, dest) != nil
+	verifiedOnDest := false
+	if hasReplica {
+		if r, caught := d.tryOpenFromPool(dest, blob, b.s("hash"), b.n("size"), true); caught == nil {
+			_ = r.Close()
+			verifiedOnDest = true
+		}
+	}
+	if !verifiedOnDest {
+		if !hasReplica {
+			if !ev.canFit(b.n("size")) {
+				fail(507, "capacity", "目标存储池可用空间或预算不足")
+			}
+		} else if ev.hasStorageFS && ev.storageFS.rawWritable < b.n("size") {
+			fail(507, "capacity", "目标存储池可用空间不足")
+		}
+		src := d.open(M{"pool": source, "blob": blob, "hash": b.s("hash"), "size": b.n("size")})
+		defer src.Close()
+		tmp := dest + "/" + id()
+		f, e := bulk.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		must(e)
+		defer f.Close()
+		defer bulk.Remove(tmp)
+		copied, e := io.Copy(f, src)
+		must(e)
+		if copied != b.n("size") {
+			fail(500, "corrupt", "复制字节长度不一致")
+		}
+		must(f.Sync())
+		_, e = f.Seek(0, 0)
+		must(e)
+		h := sha256.New()
+		hashed, e := io.Copy(h, f)
+		must(e)
+		if hashed != b.n("size") || fmt.Sprintf("%x", h.Sum(nil)) != b.s("hash") {
+			fail(500, "corrupt", "目标副本校验失败")
+		}
+		_, statErr := bulk.Stat(dest + "/" + blob)
+		existedBefore := statErr == nil
+		must(bulk.Rename(tmp, dest+"/"+blob))
+		installedNew = !existedBefore
+		syncPool(dest)
+	}
+	if j.s("kind") == "migrate" {
+		d.rows("delete from replicas where blob=$1 and pool=$2", blob, dest)
+		d.rows(`insert into replicas(blob,pool,keep_until) values($1,$2,now()+interval '7 days')
+			on conflict(blob,pool) do update set keep_until=greatest(coalesce(replicas.keep_until,excluded.keep_until),excluded.keep_until)`, blob, source)
+		d.rows("update blobs set pool=$2 where id=$1", blob, dest)
+		if hasReplica && !verifiedOnDest {
+			d.rows("update transfers set status='queued',attempts=0,retry_at=now(),remote_name=replace(gen_random_uuid()::text,'-',''),updated=now() where pool=$1 and object=$2", dest, blob)
+		}
+	} else {
+		d.rows("insert into replicas(blob,pool) values($1,$2) on conflict(blob,pool) do nothing", blob, dest)
+	}
+	if j.b("tracked") {
+		if d.one("insert into job_objects(job,object) values($1,$2) on conflict(job,object) do nothing returning object", j.s("id"), blob) != nil {
+			d.rows("update jobs set done=done+1,updated=now() where id=$1", j.s("id"))
+		} else {
+			d.rows("update jobs set updated=now() where id=$1", j.s("id"))
+		}
+	} else {
+		d.rows("update jobs set done=done+1,updated=now() where id=$1", j.s("id"))
+	}
+	committedStep = true
+}

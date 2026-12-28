@@ -1,0 +1,776 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	defaultOfficeMaxBytes  = int64(100 << 20)
+	minOfficeMaxBytes      = int64(1 << 20)
+	maxOfficeMaxBytes      = int64(256 << 20)
+	officeMemoryLimitBytes = int64(1073741824)
+	officeTimeoutSeconds   = 60
+)
+
+var officeExt = regexp.MustCompile(`^\.(docx?|pptx?|xlsx?|odt|ods|odp|rtf)$`)
+var videoExt = regexp.MustCompile(`^\.(mp4|mov|mkv|m4v|webm|avi|ts)$`)
+var audioExt = regexp.MustCompile(`^\.(aac|m4a|flac|mp3|wav|ogg)$`)
+var converter = make(chan struct{}, 1)
+
+type officeEnvProbe struct {
+	goos          string
+	euid          int
+	sofficeExists bool
+	bwrapPath     bool
+	prlimitPath   bool
+	usernsState   string // "disabled" | "restricted_by_apparmor" | "unverified"
+}
+
+var (
+	probeOfficeEnv   = osProbeOfficeEnv
+	runOfficeCommand = defaultRunOfficeCommand
+)
+
+func officeMaxBytes(cfg M) int64 {
+	if cfg != nil && cfg.has("officeMaxBytes") {
+		n := cfg.n("officeMaxBytes")
+		if n >= minOfficeMaxBytes && n <= maxOfficeMaxBytes {
+			return n
+		}
+	}
+	return defaultOfficeMaxBytes
+}
+
+func readSysctlTrim(p string) (string, bool) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(b)), true
+}
+
+func osProbeOfficeEnv() officeEnvProbe {
+	st, serr := os.Stat("/usr/bin/soffice")
+	sofficeOK := serr == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0
+	_, berr := exec.LookPath("bwrap")
+	_, perr := exec.LookPath("prlimit")
+	userns := "unverified"
+	if v, ok := readSysctlTrim("/proc/sys/user/max_user_namespaces"); ok && v == "0" {
+		userns = "disabled"
+	} else if v, ok := readSysctlTrim("/proc/sys/kernel/unprivileged_userns_clone"); ok && v == "0" {
+		userns = "disabled"
+	} else if v, ok := readSysctlTrim("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"); ok && v == "1" {
+		userns = "restricted_by_apparmor"
+	}
+	return officeEnvProbe{
+		goos:          runtime.GOOS,
+		euid:          os.Geteuid(),
+		sofficeExists: sofficeOK,
+		bwrapPath:     berr == nil,
+		prlimitPath:   perr == nil,
+		usernsState:   userns,
+	}
+}
+
+func officeRuntimeStatus(enabled bool, maxBytes int64) M {
+	if maxBytes < minOfficeMaxBytes || maxBytes > maxOfficeMaxBytes {
+		maxBytes = defaultOfficeMaxBytes
+	}
+	p := probeOfficeEnv()
+	missing := []string{}
+	if !p.sofficeExists {
+		missing = append(missing, "/usr/bin/soffice")
+	}
+	if !p.bwrapPath {
+		missing = append(missing, "bwrap")
+	}
+	if !p.prlimitPath {
+		missing = append(missing, "prlimit")
+	}
+	userns := p.usernsState
+	if userns == "" {
+		userns = "unverified"
+	}
+	runtimeState := "unverified"
+	reason := "not_verified"
+	switch {
+	case p.goos != "linux":
+		runtimeState = "unavailable"
+		reason = "unsupported_os"
+	case p.euid == 0:
+		runtimeState = "unavailable"
+		reason = "running_as_root"
+	case len(missing) > 0:
+		runtimeState = "unavailable"
+		reason = "missing_tools"
+	case userns == "disabled":
+		runtimeState = "unavailable"
+		reason = "isolation_unavailable"
+	}
+	return M{
+		"settingEnabled":   enabled,
+		"runtimeStatus":    runtimeState,
+		"verified":         false,
+		"binariesPresent":  len(missing) == 0,
+		"nonRoot":          p.euid != 0,
+		"supportedOs":      p.goos == "linux",
+		"missingTools":     missing,
+		"reason":           reason,
+		"usernsCheck":      userns,
+		"isolation":        "bwrap+prlimit",
+		"maxBytes":         maxBytes,
+		"timeoutSeconds":   officeTimeoutSeconds,
+		"memoryLimitBytes": officeMemoryLimitBytes,
+		"concurrency":      1,
+		"unapprovedScope":  "libreoffice_sec10_adr0006",
+	}
+}
+
+func checkOfficeIsolationReady() {
+	p := probeOfficeEnv()
+	if p.goos != "linux" {
+		fail(503, "office_isolation", "当前运行系统不支持 Linux 隔离进程转换，未启用非隔离回退")
+	}
+	if p.euid == 0 {
+		fail(503, "office_isolation", "服务端以 root 运行时禁止执行 Office 转换，未启用非隔离回退")
+	}
+	if !p.sofficeExists || !p.bwrapPath || !p.prlimitPath {
+		fail(503, "office_unavailable", "当前实例缺少 Office 隔离转换所需的 /usr/bin/soffice、bwrap 或 prlimit，未启用非隔离回退")
+	}
+	if p.usernsState == "disabled" {
+		fail(503, "office_isolation", "当前主机/容器已禁用非特权用户命名空间，无法运行 bwrap 隔离转换")
+	}
+}
+
+func defaultRunOfficeCommand(ctx context.Context, args []string) error {
+	return command(ctx, "prlimit", args...).Run()
+}
+
+func command(ctx context.Context, bin string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = []string{"LC_ALL=C", "HOME=/nonexistent", "PATH=/usr/bin:/bin", "OPENBLAS_NUM_THREADS=1"}
+	return cmd
+}
+func probeMedia(ctx context.Context, src string) M {
+	cmd := command(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,mp3,flac,wav,aac,ogg,avi,mpegts", "-show_entries", "stream=codec_type,codec_name,width,height,channels:format=duration,format_name", "-of", "json", src)
+	var out bytes.Buffer
+	cmd.Stdout = &boundedWriter{&out, 1 << 20}
+	if cmd.Run() != nil {
+		fail(415, "probe", "无法识别媒体或未安装 ffprobe")
+	}
+	var info M
+	if json.Unmarshal(out.Bytes(), &info) != nil {
+		bad()
+	}
+	return info
+}
+func codecs(info M) (video, audio string) {
+	streams, _ := info["streams"].([]any)
+	for _, x := range streams {
+		v, _ := x.(map[string]any)
+		m := M(v)
+		switch m.s("codec_type") {
+		case "video":
+			if video == "" {
+				video = m.s("codec_name")
+			}
+		case "audio":
+			if audio == "" {
+				audio = m.s("codec_name")
+			}
+		}
+	}
+	return
+}
+func convertMedia(ctx context.Context, src, dest, mode string, height int64) {
+	args := []string{"-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,mp3,flac,wav,aac,ogg,avi,mpegts", "-threads", "1", "-i", src, "-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn", "-threads", "1", "-filter_threads", "1"}
+	switch mode {
+	case "poster":
+		args = append(args, "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "4")
+	case "audio":
+		args = append(args, "-vn", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart")
+	case "remux", "audio-track", "transcode":
+		args = append(args, "-map", "0:v:0", "-map", "0:a:0?", "-movflags", "+faststart")
+		if mode == "transcode" {
+			args = append(args, "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-vf", fmt.Sprintf("scale=-2:trunc(min(ih\\,%d)/2)*2", height))
+		} else {
+			args = append(args, "-c:v", "copy")
+		}
+		if mode == "remux" {
+			args = append(args, "-c:a", "copy")
+		} else {
+			args = append(args, "-c:a", "aac", "-ac", "2")
+		}
+	default:
+		bad()
+	}
+	args = append(args, "-fs", "4294967296", dest)
+	cmd := command(ctx, "ffmpeg", args...)
+	if mode == "transcode" {
+		cmd = command(ctx, "nice", append([]string{"-n", "19", "ffmpeg"}, args...)...)
+	}
+	if cmd.Run() != nil {
+		fail(415, "conversion", "媒体转换失败或超时")
+	}
+}
+func officeArgs(input, out string) []string {
+	return []string{"--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--ro-bind-try", "/etc/fonts", "/etc/fonts", "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", input, "/input/" + filepath.Base(input), "--bind", out, "/out", "--chdir", "/tmp", "--setenv", "HOME", "/tmp", "--remount-ro", "/", "/usr/bin/soffice", "-env:UserInstallation=file:///tmp/lo", "--headless", "--norestore", "--nologo", "--nodefault", "--convert-to", "pdf", "--outdir", "/out", "/input/" + filepath.Base(input)}
+}
+func officePDF(ctx context.Context, src io.Reader, ext, dir string, maxBytes int64) string {
+	checkOfficeIsolationReady()
+	if maxBytes < minOfficeMaxBytes || maxBytes > maxOfficeMaxBytes {
+		maxBytes = defaultOfficeMaxBytes
+	}
+	input := filepath.Join(dir, "source"+ext)
+	out := filepath.Join(dir, "out")
+	must(os.Mkdir(out, 0700))
+	file, e := os.OpenFile(input, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	must(e)
+	n, e := io.Copy(file, io.LimitReader(src, maxBytes+1))
+	closeErr := file.Close()
+	if e != nil {
+		must(e)
+	}
+	must(closeErr)
+	if n > maxBytes {
+		fail(413, "office_too_large", fmt.Sprintf("Office 文档超过在线预览上限（%d MiB）", maxBytes>>20))
+	}
+	args := append([]string{"--as=1073741824", "--cpu=60", "--fsize=536870912", "--nofile=256", "--", "bwrap"}, officeArgs(input, out)...)
+	if err := runOfficeCommand(ctx, args); err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+			fail(504, "office_timeout", "Office 文档隔离转换超时（超过 60 秒上限），已终止进程")
+		}
+		fail(503, "office_conversion_failed", "Office 文档隔离转换失败（可能因容器限制非特权命名空间、缺少字体或文档受保护），未启用非隔离回退")
+	}
+	dest := filepath.Join(out, "source.pdf")
+	st, e := os.Lstat(dest)
+	if e != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+		fail(503, "office_invalid_output", "Office 隔离转换未生成有效的 PDF 输出")
+	}
+	pdf, e := os.Open(dest)
+	if e != nil {
+		fail(503, "office_invalid_output", "无法读取 Office 隔离转换生成的 PDF 输出")
+	}
+	defer pdf.Close()
+	var header [5]byte
+	if _, e = io.ReadFull(pdf, header[:]); e != nil || string(header[:]) != "%PDF-" {
+		fail(503, "office_invalid_output", "Office 隔离转换输出不是有效的 PDF 文档")
+	}
+	return dest
+}
+var derivativeCachePattern = regexp.MustCompile(`^[0-9a-f]{64}\.(jpg|pdf|m4a|mp4|m3u8|ts)$`)
+
+var (
+	derivativeUseMu sync.Mutex
+	derivativeInUse = map[string]int{}
+)
+
+func derivativeCategory(name string) (cat string, stem string, ok bool) {
+	m := derivativeCachePattern.FindStringSubmatch(name)
+	if len(m) != 2 {
+		return "", "", false
+	}
+	stem = name[:64]
+	switch m[1] {
+	case "jpg":
+		return "thumbnail", stem, true
+	case "pdf":
+		return "office", stem, true
+	case "mp4", "m4a":
+		return "media", stem, true
+	case "m3u8", "ts":
+		return "hls", stem, true
+	}
+	return "", "", false
+}
+
+func acquireDerivativeUse(names ...string) func() {
+	derivativeUseMu.Lock()
+	for _, n := range names {
+		if n != "" {
+			derivativeInUse[n]++
+		}
+	}
+	derivativeUseMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			derivativeUseMu.Lock()
+			for _, n := range names {
+				if n == "" {
+					continue
+				}
+				if derivativeInUse[n] <= 1 {
+					delete(derivativeInUse, n)
+				} else {
+					derivativeInUse[n]--
+				}
+			}
+			derivativeUseMu.Unlock()
+		})
+	}
+}
+
+func isDerivativeActive(name string) bool {
+	derivativeUseMu.Lock()
+	n := derivativeInUse[name]
+	derivativeUseMu.Unlock()
+	return n > 0
+}
+
+func lockUnusedDerivative(root *os.Root, name string) (f *os.File, sz int64, busy bool, ok bool) {
+	if isDerivativeActive(name) {
+		return nil, 0, true, false
+	}
+	file, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, 0, false, false
+	}
+	st, err := file.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		file.Close()
+		return nil, 0, false, false
+	}
+	if isDerivativeActive(name) {
+		file.Close()
+		return nil, 0, true, false
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, 0, true, false
+		}
+		return nil, 0, false, false
+	}
+	return file, st.Size(), false, true
+}
+
+func removeDerivativeGroupIfUnused(root *os.Root, names []string) (removedFiles int64, removedBytes int64, skippedInUse int64) {
+	type held struct {
+		name string
+		f    *os.File
+		size int64
+	}
+	var locked []held
+	releaseAll := func() {
+		for _, h := range locked {
+			h.f.Close()
+		}
+	}
+	for _, n := range names {
+		f, sz, busy, ok := lockUnusedDerivative(root, n)
+		if busy {
+			releaseAll()
+			return 0, 0, int64(len(names))
+		}
+		if ok {
+			locked = append(locked, held{name: n, f: f, size: sz})
+		}
+	}
+	defer releaseAll()
+	for _, h := range locked {
+		if root.Remove(h.name) == nil {
+			removedFiles++
+			removedBytes += h.size
+		}
+	}
+	return removedFiles, removedBytes, 0
+}
+
+func measureMediaCache(budget int64) M {
+	cats := map[string]M{
+		"thumbnail": {"bytes": int64(0), "files": int64(0)},
+		"office":    {"bytes": int64(0), "files": int64(0)},
+		"media":     {"bytes": int64(0), "files": int64(0)},
+		"hls":       {"bytes": int64(0), "files": int64(0)},
+	}
+	dir := derivatives()
+	out := M{
+		"exists":                false,
+		"budget":                budget,
+		"totalBytes":            int64(0),
+		"totalFiles":            int64(0),
+		"categories":            cats,
+		"activeTempCount":       int64(0),
+		"otherFiles":            int64(0),
+		"imageThumbnailsOnDisk": false,
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return out
+		}
+		must(err)
+	}
+	out["exists"] = true
+	var totalBytes, totalFiles, tempCount, otherCount int64
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, "tmp-") || strings.HasPrefix(name, ".src-") {
+			tempCount++
+			continue
+		}
+		if !entry.Type().IsRegular() {
+			otherCount++
+			continue
+		}
+		cat, _, ok := derivativeCategory(name)
+		if !ok {
+			otherCount++
+			continue
+		}
+		st, err := entry.Info()
+		if err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		sz := st.Size()
+		totalBytes += sz
+		totalFiles++
+		cMap := cats[cat]
+		cMap["bytes"] = cMap["bytes"].(int64) + sz
+		cMap["files"] = cMap["files"].(int64) + 1
+	}
+	out["totalBytes"] = totalBytes
+	out["totalFiles"] = totalFiles
+	out["activeTempCount"] = tempCount
+	out["otherFiles"] = otherCount
+	return out
+}
+
+func clearMediaCache(category string, budget int64) M {
+	switch category {
+	case "all", "thumbnail", "office", "media", "hls":
+	default:
+		bad()
+	}
+	dir := derivatives()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return M{
+				"category":     category,
+				"status":       "completed",
+				"removedFiles": int64(0),
+				"removedBytes": int64(0),
+				"skippedInUse": int64(0),
+				"usage":        measureMediaCache(budget),
+			}
+		}
+		must(err)
+	}
+	root, err := os.OpenRoot(dir)
+	must(err)
+	defer root.Close()
+
+	var singles []string
+	hlsPairs := map[string][]string{}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		name := entry.Name()
+		cat, stem, ok := derivativeCategory(name)
+		if !ok {
+			continue
+		}
+		if category != "all" && cat != category {
+			continue
+		}
+		if cat == "hls" {
+			hlsPairs[stem] = append(hlsPairs[stem], name)
+		} else {
+			singles = append(singles, name)
+		}
+	}
+	var removedFiles, removedBytes, skippedInUse int64
+	for _, name := range singles {
+		rf, rb, sk := removeDerivativeGroupIfUnused(root, []string{name})
+		removedFiles += rf
+		removedBytes += rb
+		skippedInUse += sk
+	}
+	for _, group := range hlsPairs {
+		rf, rb, sk := removeDerivativeGroupIfUnused(root, group)
+		removedFiles += rf
+		removedBytes += rb
+		skippedInUse += sk
+	}
+	status := "completed"
+	if skippedInUse > 0 {
+		status = "partial"
+	}
+	return M{
+		"category":     category,
+		"status":       status,
+		"removedFiles": removedFiles,
+		"removedBytes": removedBytes,
+		"skippedInUse": skippedInUse,
+		"usage":        measureMediaCache(budget),
+	}
+}
+
+func cachePrune(dir string, budget int64) {
+	entries, e := os.ReadDir(dir)
+	if e != nil {
+		if os.IsNotExist(e) {
+			return
+		}
+		must(e)
+	}
+	root, e := os.OpenRoot(dir)
+	must(e)
+	defer root.Close()
+	var total int64
+	var files []os.FileInfo
+	hlsByStem := map[string][]os.FileInfo{}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		cat, stem, ok := derivativeCategory(entry.Name())
+		if !ok {
+			continue
+		}
+		st, e := entry.Info()
+		if e == nil && st.Mode().IsRegular() {
+			total += st.Size()
+			files = append(files, st)
+			if cat == "hls" {
+				hlsByStem[stem] = append(hlsByStem[stem], st)
+			}
+		}
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].ModTime().Before(files[j].ModTime()) })
+	doneHLS := map[string]bool{}
+	for _, f := range files {
+		if total <= budget {
+			break
+		}
+		cat, stem, ok := derivativeCategory(f.Name())
+		if !ok {
+			continue
+		}
+		if cat == "hls" {
+			if doneHLS[stem] {
+				continue
+			}
+			doneHLS[stem] = true
+			var group []string
+			for _, item := range hlsByStem[stem] {
+				group = append(group, item.Name())
+			}
+			_, rb, _ := removeDerivativeGroupIfUnused(root, group)
+			total -= rb
+			continue
+		}
+		_, rb, _ := removeDerivativeGroupIfUnused(root, []string{f.Name()})
+		total -= rb
+	}
+}
+func (c *request) derived(f M, src blobReader, mode, extension, typ string, settings M) {
+	defer src.Close()
+	c.checkPool("default", false)
+	dir := filepath.Join(bulk.Name(), "default", "derivatives")
+	hash := digest(f.s("hash") + mode + settings.s("height") + path.Ext(f.s("name")))
+	if mode == "transcode" {
+		hash = digest(f.s("hash") + "transcode" + settings.s("height"))
+	}
+	baseName := hash + extension
+	releaseUse := acquireDerivativeUse(baseName)
+	transferred := false
+	defer func() {
+		if !transferred {
+			releaseUse()
+		}
+	}()
+	dst := filepath.Join(dir, baseName)
+	file, e := os.Open(dst)
+	if os.IsNotExist(e) {
+		if mode == "transcode" {
+			fail(503, "transcoding", "需要重新转换")
+		}
+		ctx, cancel := context.WithTimeout(c.r.Context(), 15*time.Minute)
+		defer cancel()
+		select {
+		case converter <- struct{}{}:
+			defer func() { <-converter }()
+		case <-ctx.Done():
+			fail(503, "busy", "转换繁忙")
+		}
+		file, e = os.Open(dst)
+		if os.IsNotExist(e) {
+			c.checkPool("default", true)
+			must(os.MkdirAll(dir, 0700))
+			work, err := os.MkdirTemp(dir, "tmp-")
+			must(err)
+			defer os.RemoveAll(work)
+			tmp := filepath.Join(work, "result"+extension)
+			if mode == "office" {
+				maxB := officeMaxBytes(settings)
+				if src.Size() > maxB {
+					fail(413, "office_too_large", fmt.Sprintf("Office 文档超过在线预览上限（%d MiB）", maxB>>20))
+				}
+				checkOfficeIsolationReady()
+				short, stop := context.WithTimeout(ctx, time.Minute)
+				defer stop()
+				tmp = officePDF(short, src, strings.ToLower(path.Ext(f.s("name"))), work, maxB)
+			} else {
+				inPath, cleanup := c.materialize(f)
+				defer cleanup()
+				convertMedia(ctx, inPath, tmp, mode, settings.n("height"))
+			}
+			st, err := os.Stat(tmp)
+			must(err)
+			if st.Size() == 0 || st.Size() >= 4294967296 {
+				fail(413, "conversion", "转换输出超出限制")
+			}
+			must(os.Rename(tmp, dst))
+			cachePrune(dir, settings.n("cacheBytes"))
+			file, e = os.Open(dst)
+		}
+	}
+	must(e)
+	_ = syscall.Flock(int(file.Fd()), syscall.LOCK_SH)
+	transferred = true
+	c.rollback = append(c.rollback, func() { file.Close(); releaseUse() })
+	now := time.Now()
+	_ = os.Chtimes(dst, now, now)
+	c.w.Header().Set("Content-Type", typ)
+	c.w.Header().Set("Content-Disposition", "inline")
+	c.w.Header().Set("ETag", fmt.Sprintf("%q", hash))
+	c.after = func() {
+		defer releaseUse()
+		defer file.Close()
+		http.ServeContent(c.guarded(c.w, f.s("id")), c.r, "preview"+extension, time.Time{}, file)
+	}
+}
+func looksLikeMPEGTS(r io.ReadSeeker) bool {
+	if r == nil {
+		return false
+	}
+	var buf [576]byte
+	n, _ := io.ReadFull(r, buf[:])
+	_, _ = r.Seek(0, io.SeekStart)
+	if n == 0 {
+		return false
+	}
+	// Standard 188-byte MPEG-TS packets begin with 0x47 sync bytes.
+	if n >= 377 && buf[0] == 0x47 && buf[188] == 0x47 && buf[376] == 0x47 {
+		return true
+	}
+	// 192-byte M2TS packets carry a 4-byte timestamp prefix before 0x47.
+	if n >= 389 && buf[4] == 0x47 && buf[196] == 0x47 && buf[388] == 0x47 {
+		return true
+	}
+	// Short single-packet binary TS (188..376 bytes) with 0x47 sync byte and binary payload.
+	if n >= 188 && buf[0] == 0x47 && n < 377 && (bytes.IndexByte(buf[:n], 0) >= 0 || !utf8.Valid(buf[:n])) {
+		return true
+	}
+	return false
+}
+func (c *request) converted(f M, src blobReader, op string) (bool, any) {
+	ext := strings.ToLower(path.Ext(f.s("name")))
+	if op == "download" || op == "archive" {
+		return false, nil
+	}
+	if officeExt.MatchString(ext) && op == "preview" {
+		cfg := c.settings("media")
+		if !cfg.b("office") {
+			fail(503, "office_disabled", "管理员已关闭 Office 文档在线预览")
+		}
+		maxB := officeMaxBytes(cfg)
+		if src.Size() > maxB {
+			src.Close()
+			fail(413, "office_too_large", fmt.Sprintf("Office 文档超过在线预览上限（%d MiB）", maxB>>20))
+		}
+		c.derived(f, src, "office", ".pdf", "application/pdf", cfg)
+		return true, nil
+	}
+	if !videoExt.MatchString(ext) && !audioExt.MatchString(ext) {
+		if op == "media" {
+			bad()
+		}
+		return false, nil
+	}
+	if ext == ".ts" {
+		mode := c.q("mode")
+		if op == "preview" && mode == "text" {
+			return false, nil
+		}
+		if (op == "preview" && mode == "") || op == "thumbnail" {
+			if !looksLikeMPEGTS(src) {
+				return false, nil
+			}
+		}
+	}
+	cfg := c.settings("media")
+	if op == "thumbnail" && videoExt.MatchString(ext) {
+		c.derived(f, src, "poster", ".jpg", "image/jpeg", cfg)
+		return true, nil
+	}
+	if op == "preview" && c.q("mode") == "" && ext != ".mkv" && ext != ".avi" && ext != ".m4v" && ext != ".aac" && ext != ".ts" {
+		return false, nil
+	}
+	mode := c.q("mode")
+	if op == "preview" {
+		switch mode {
+		case "", "remux", "audio-track", "transcode", "audio":
+		default:
+			bad()
+		}
+	}
+	if op == "media" || mode == "" {
+		ctx, cancel := context.WithTimeout(c.r.Context(), 10*time.Second)
+		defer cancel()
+		inPath, cleanup := c.materialize(f)
+		defer cleanup()
+		info := probeMedia(ctx, inPath)
+		if op == "media" {
+			src.Close()
+			return true, info
+		}
+		vid, aud := codecs(info)
+		switch {
+		case vid == "":
+			mode = "audio"
+		case vid != "h264":
+			mode = "transcode"
+		case aud != "" && aud != "aac":
+			mode = "audio-track"
+		default:
+			mode = "remux"
+		}
+	}
+	if mode == "transcode" && !cfg.b("transcode") {
+		fail(415, "transcode_disabled", "管理员尚未开启完整转码")
+	}
+	if mode == "transcode" && !exists(filepath.Join(derivatives(), digest(f.s("hash")+"transcode"+cfg.s("height"))+".mp4")) {
+		src.Close()
+		return true, c.queueVideo(f, cfg)
+	}
+	if mode == "audio" {
+		c.derived(f, src, mode, ".m4a", "audio/mp4", cfg)
+	} else {
+		c.derived(f, src, mode, ".mp4", "video/mp4", cfg)
+	}
+	return true, nil
+}

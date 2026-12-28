@@ -1,0 +1,817 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import {ApiError,api,base,download,response,type Entry} from './api'
+import {btn,card,date,div,h,hint,input,load,message,modal,row,select,size,t,title,retry,empty} from './ui'
+import {markdown} from './pages'
+
+export function param(path:string,k:string,value:string){
+ const url=new URL(path,location.origin)
+ if(value)url.searchParams.set(k,value)
+ else url.searchParams.delete(k)
+ return url.pathname+url.search
+}
+
+export interface DocumentViewOptions{
+ isOffice?:boolean
+ isPublic?:boolean
+ previewOnly?:boolean
+ onDownload?:()=>void
+ onAuthLost?:()=>void
+}
+
+export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,path:string,opts?:DocumentViewOptions){
+ let url=''
+ let ctrl:AbortController|null=null
+ let disposed=false
+ const revokeURL=()=>{if(url){URL.revokeObjectURL(url);url=''}}
+ dialog.addEventListener('close',()=>{disposed=true;ctrl?.abort();ctrl=null;revokeURL()},{once:true})
+ const run=async()=>{
+  if(disposed)return
+  ctrl?.abort()
+  const cur=new AbortController()
+  ctrl=cur
+  revokeURL()
+  body.replaceChildren(h('div','loading',t(opts?.isOffice
+   ?'正在隔离转换 Office 文档为 PDF（上限 60 秒）…|Converting Office document to PDF in sandbox (up to 60s)…|Office 文書を隔離環境で PDF 変換中（最大60秒）…'
+   :'正在加载 PDF 文档…|Loading PDF document…|PDF を読み込み中…')))
+  try{
+   const result=await response(path.slice(base.length),'GET',undefined,{},cur.signal)
+   if(disposed||cur.signal.aborted)return
+   if(result.headers.get('Content-Type')?.split(';')[0]?.trim().toLowerCase()!=='application/pdf'){
+    throw Error(t('未收到有效的 PDF 预览输出|Did not receive a valid PDF preview|有効な PDF プレビューを取得できません'))
+   }
+   const blob=await result.blob()
+   if(disposed||cur.signal.aborted)return
+   url=URL.createObjectURL(blob)
+   const frame=h('iframe')
+   frame.title=x.name;frame.src=url
+   if(opts?.isOffice&&!opts?.isPublic){
+    body.replaceChildren(h('p','viewerNotice wrap',t('文档预览由隔离子进程转换生成，排版效果可能与原文件略有不同。|Document preview is converted in an isolated process; layout may differ slightly from the original.|文書プレビューは隔離プロセスで変換されており、元のレイアウトと若干異なる場合があります。')),frame)
+   }else{
+    body.replaceChildren(frame)
+   }
+  }catch(e){
+   if(disposed||cur.signal.aborted)return
+   if(opts?.isPublic&&e instanceof ApiError&&e.code==='password_required'){
+    body.replaceChildren(h('div','mediaStatus stack',
+     h('p','wrap',message(e)),
+     h('div','row mediaActions',btn('重新验证分享密码|Unlock link again|パスワードを再入力',()=>{dialog.close();opts.onAuthLost?.()},'outline'))
+    ))
+    return
+   }
+   if(e instanceof ApiError&&(e.status===401||e.status===403||e.status===404||e.status===410||e.status===429)){
+    body.replaceChildren(h('div','mediaStatus stack',h('p','wrap',message(e))))
+    return
+   }
+   const code=e instanceof ApiError?e.code:''
+   const storageDown=code==='offline'||code==='storage'||code==='mount'||code==='pool_unavailable'
+   const retryable=!code||code==='office_timeout'||code==='busy'||code==='office_conversion_failed'||code==='office_invalid_output'||storageDown
+   let guide=''
+   if(code==='office_disabled'){
+    guide=t('管理员已关闭 Office 文档在线预览，当前无法在浏览器内直接转换查看。|Online Office preview is disabled by the administrator.|管理者により Office オンラインプレビューは無効化されています。')
+   }else if(code==='office_unavailable'||code==='office_isolation'){
+    guide=t('当前服务器实例未提供受隔离的 Office 转换环境（不降级为非隔离转换，亦不将文件发送到外部服务）。|This server instance does not have an isolated Office conversion environment (no unsandboxed fallback or external conversion is used).|このサーバーには隔離 Office 変換環境がありません（非隔離フォールバックや外部送信は行いません）。')
+   }else if(code==='office_too_large'){
+    guide=t('该文档体积超过在线转换上限，无法在浏览器中直接转换预览。|This document exceeds the online conversion size limit.|この文書はオンライン変換のサイズ上限を超えています。')
+   }else if(code==='office_timeout'){
+    guide=t('文档结构较复杂或耗时超过 60 秒上限，隔离转换进程已被安全终止。|The document took longer than the 60-second limit and the isolated converter was terminated.|60秒の上限を超過したため隔離変換プロセスを終了しました。')
+   }else if(code==='busy'){
+    guide=t('当前已有文档或媒体正在转换（单路排队），请稍后重试。|Another conversion is currently running (single-slot queue). Try again shortly.|別の変換タスクが実行中（同時1件）です。しばらくしてから再試行してください。')
+   }
+   const actions:HTMLElement[]=[]
+   if(!opts?.previewOnly&&!storageDown&&opts?.onDownload){
+    actions.push(btn('下载查看|Download|ダウンロード',opts.onDownload,'primary'))
+   }
+   if(retryable){
+    actions.push(btn(retry,()=>void run(),'outline'))
+   }
+   const previewOnlyHint=opts?.previewOnly
+    ?h('p','wrap',t('当前为仅预览分享，分享者未开放下载，暂无法下载原文件。|This is a preview-only share; downloading the original file is disabled by the sharer.|プレビュー専用共有のため、元ファイルのダウンロードは無効です。'))
+    :null
+   const meta=x.kind==='file'&&Number.isFinite(Number(x.size))?size(x.size):''
+   body.replaceChildren(h('div','mediaStatus stack',
+    h('strong','wrap',x.name),
+    meta?h('small','muted',meta):null,
+    h('p','wrap',message(e)),
+    guide?h('p','wrap',guide):null,
+    previewOnlyHint,
+    actions.length?h('div','row mediaActions',...actions):null
+   ))
+  }
+ }
+ void run()
+}
+
+export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:string,opts?:{notice?:string;onNonText?:()=>void;signal?:AbortSignal}){
+ const coding=select('encoding',{'utf-8':'UTF-8',gb18030:'GB18030',shift_jis:'Shift JIS','utf-16le':'UTF-16LE'})
+ const find=input('query','search')
+ find.placeholder=t('在文本中查找|Find in text|テキストを検索')
+ const area=div();area.className='reading'
+ const isMD=/\.md$/i.test(name)
+ let renderMD=isMD
+ const ctrl=new AbortController()
+ const dialog=body.closest('dialog')
+ const abort=()=>ctrl.abort()
+ dialog?.addEventListener('close',abort,{once:true})
+ opts?.signal?.addEventListener('abort',abort,{once:true})
+ function show(buffer:ArrayBuffer,partial:boolean){
+ if(ctrl.signal.aborted)return
+ body.replaceChildren(area)
+ const render=()=>{
+ const text=new TextDecoder(coding.value).decode(buffer)
+ const q=find.value.toLocaleLowerCase()
+ const lines=text.split(/\r?\n/)
+ const matches=q?lines.filter(s=>s.toLocaleLowerCase().includes(q)):lines
+ const result=renderMD&&!q?markdown(text):h('pre','wrap',matches.join('\n'))
+ area.replaceChildren(...(opts?.notice?[hint(opts.notice)]:[]),...(partial?[hint('仅显示前 512 KB|Showing first 512 KB|先頭512 KBを表示')]:[]),...(q?[hint(matches.length+' '+t('行|lines|行'))]:[]),result)
+ }
+ coding.onchange=render
+ find.oninput=render
+ tools.append(coding,find)
+ if(isMD)tools.append(btn('原文 / 排版|Source / Rendered|原文 / 表示',()=>{renderMD=!renderMD;render()}))
+ render()
+ }
+ const run=async()=>{
+  body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
+   const r=await response(path.slice(base.length),'GET',undefined,{Range:'bytes=0-524287'},ctrl.signal)
+   const ct=(r.headers.get('Content-Type')||'').split(';')[0].trim().toLowerCase()
+   if(opts?.onNonText&&ct&&!ct.startsWith('text/')&&ct!=='application/json'&&ct!=='application/xml'){
+    await r.body?.cancel().catch(()=>{})
+    if(!ctrl.signal.aborted)opts.onNonText()
+    return
+   }
+   const count=Number(r.headers.get('Content-Range')?.split('/')[1]||r.headers.get('Content-Length'))
+   const buffer=await (await r.blob()).slice(0,524288).arrayBuffer()
+   if(ctrl.signal.aborted)return
+   show(buffer,count>buffer.byteLength)
+  }catch(e){
+   if(ctrl.signal.aborted)return
+   if(opts?.onNonText&&e instanceof ApiError&&(e.code==='transcoding'||e.code==='transcode_disabled'||e.code==='probe'||e.status===415)){
+    opts.onNonText()
+    return
+   }
+   body.replaceChildren(h('div','error',message(e)),btn(retry,()=>void run()))
+  }
+ }
+ void run()
+}
+
+export interface ArchiveViewOptions{
+ readOnly?:boolean
+ previewOnly?:boolean
+ isPublic?:boolean
+ onAuthLost?:()=>void
+}
+
+export function archiveView(body:HTMLElement,src:(action:string)=>string,opts?:ArchiveViewOptions){
+ const ctrl=new AbortController()
+ const dialog=body.closest('dialog')
+ dialog?.addEventListener('close',()=>ctrl.abort(),{once:true})
+ const readOnly=!!opts?.readOnly||!!opts?.previewOnly||!!opts?.isPublic
+ void load(body,async()=>{
+ let r:{items?:Array<{name:string;size:number;modifiedAt?:string}>}
+ try{
+  r=await api<{items?:Array<{name:string;size:number;modifiedAt?:string}>}>(src('archive').slice(base.length),'GET',undefined,ctrl.signal)
+ }catch(e){
+  if(opts?.isPublic&&e instanceof ApiError&&e.code==='password_required'){
+   return [h('div','mediaStatus stack',h('p','wrap',message(e)),h('div','row mediaActions',btn('重新验证分享密码|Unlock link again|パスワードを再入力',()=>{dialog?.close();opts.onAuthLost?.()},'outline')))]
+  }
+  throw e
+ }
+ if(ctrl.signal.aborted)return []
+ const entries=Array.isArray(r.items)?r.items:[]
+ const box=div(),path=row(),filter=input('entry','search')
+ filter.placeholder=t('查找压缩包内的文件|Search archive|アーカイブを検索')
+ const noticeText=opts?.previewOnly
+  ?'仅预览分享：仅可浏览 ZIP 目录结构，不提供单个条目或压缩包下载（无法阻止截图或录屏）。|Preview-only share: ZIP directory preview only; downloading entries or the archive is disabled (cannot prevent screenshots or recording).|プレビュー専用共有：ZIP内のディレクトリ構成のみ閲覧できます。個別ファイル・アーカイブのダウンロードは無効です（画面キャプチャは防げません）。'
+  :opts?.isPublic
+  ?'公开分享仅支持浏览 ZIP 目录结构，不支持提取单个条目；如需获取内容请使用上方下载按钮下载完整压缩包。|Public shares support ZIP directory preview only (single-entry extraction is disabled). Use Download above to get the full archive.|公開共有ではZIPディレクトリ閲覧のみ対応しています（個別抽出は無効）。必要な場合は上のダウンロードから全体を取得してください。'
+  :''
+ const banner=noticeText?h('p','archiveBanner wrap',t(noticeText)):null
+ const area=h('section','reading stack',banner,filter,path,box)
+ function show(dir:string){
+ path.replaceChildren(btn('ZIP',()=>{filter.value='';show('')}))
+ let prefix=''
+ for(const part of dir.split('/').filter(Boolean)){
+ prefix+=part+'/'
+ const p=prefix
+ path.append('›',btn(part,()=>show(p)))
+ }
+ const folders=new Set<string>(),items:HTMLElement[]=[]
+ for(const file of entries){
+ if(!file.name.startsWith(dir))continue
+ const rest=file.name.slice(dir.length)
+ if(filter.value&&!rest.toLowerCase().includes(filter.value.toLowerCase()))continue
+ if(!filter.value&&rest.includes('/'))folders.add(rest.split('/')[0])
+ else{
+  const meta=size(file.size)+(file.modifiedAt?' · '+date(file.modifiedAt):'')
+  if(readOnly)items.push(h('div','row archiveRow',h('span','wrap',rest),h('small','end muted',meta)))
+  else items.push(row(btn(rest,()=>download(param(src('download'),'entry',file.name),rest.split('/').pop())),h('small','end muted',meta)))
+ }
+ }
+ box.replaceChildren(...Array.from(folders).sort().map(k=>btn('▰ '+k,()=>show(dir+k+'/'))),...items)
+ if(!box.childElementCount)box.append(hint(empty))
+ filter.oninput=()=>show(dir)
+ }
+ show('')
+ return [area]
+ })
+}
+
+const RESUME_STORAGE_KEY='drive.playback.resume'
+const RESUME_MAX_ITEMS=64
+type ResumeRecord={t:number;u:number}
+
+function formatClock(sec:number){
+ const total=Math.max(0,Math.floor(sec))
+ const hrs=Math.floor(total/3600)
+ const mins=Math.floor((total%3600)/60)
+ const secs=total%60
+ const pad=(n:number)=>String(n).padStart(2,'0')
+ return hrs>0?`${hrs}:${pad(mins)}:${pad(secs)}`:`${pad(mins)}:${pad(secs)}`
+}
+
+function readResumeStore():Record<string,ResumeRecord>{
+ try{
+  const raw=localStorage.getItem(RESUME_STORAGE_KEY)
+  if(!raw)return {}
+  const parsed=JSON.parse(raw)
+  return parsed&&typeof parsed==='object'&&!Array.isArray(parsed)?parsed:{}
+ }catch{return {}}
+}
+
+function readSavedResume(key:string):number{
+ if(!key)return 0
+ const rec=readResumeStore()[key]
+ return rec&&Number.isFinite(rec.t)&&rec.t>=5?rec.t:0
+}
+
+function writeSavedResume(key:string,sec:number){
+ if(!key||!Number.isFinite(sec)||sec<5)return
+ try{
+  const store=readResumeStore()
+  store[key]={t:Math.floor(sec),u:Date.now()}
+  const entries=Object.entries(store)
+  if(entries.length>RESUME_MAX_ITEMS){
+   entries.sort((a,b)=>(b[1]?.u||0)-(a[1]?.u||0))
+   const trimmed:Record<string,ResumeRecord>={}
+   for(const [k,v] of entries.slice(0,RESUME_MAX_ITEMS))trimmed[k]=v
+   localStorage.setItem(RESUME_STORAGE_KEY,JSON.stringify(trimmed))
+  }else{
+   localStorage.setItem(RESUME_STORAGE_KEY,JSON.stringify(store))
+  }
+ }catch{}
+}
+
+function clearSavedResume(key:string){
+ if(!key)return
+ try{
+  const store=readResumeStore()
+  if(Object.hasOwn(store,key)){
+   delete store[key]
+   localStorage.setItem(RESUME_STORAGE_KEY,JSON.stringify(store))
+  }
+ }catch{}
+}
+
+function browserCanDecodeHEVC(el:HTMLMediaElement):boolean{
+ const probes=['video/mp4; codecs="hvc1.1.6.L93.B0"','video/mp4; codecs="hev1.1.6.L93.B0"']
+ if(typeof MediaSource!=='undefined'&&typeof MediaSource.isTypeSupported==='function'){
+  if(probes.some(p=>MediaSource.isTypeSupported(p)))return true
+ }
+ return probes.some(p=>Boolean(el.canPlayType(p)))
+}
+
+function isAuthLoss(e:unknown){
+ return e instanceof ApiError&&(e.status===401||e.status===404||e.status===410||e.status===429||(e.status===403&&e.code!=='ticket_expired'))
+}
+
+export interface MediaControlOptions{
+ fileKey?:string
+ previewOnly?:boolean
+ onDownload?:()=>void
+}
+
+export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:HTMLElement,tools:HTMLElement,src:(s:string)=>string,isPublic:boolean,onAuthLost?:()=>void,opts?:MediaControlOptions){
+ const nativeHLS=kind==='video'&&Boolean(player.canPlayType('application/vnd.apple.mpegurl')||player.canPlayType('application/x-mpegurl'))
+ const modeLabels:Record<string,string>={
+  '':kind==='video'&&!nativeHLS?'自动（直出 / MP4 转封装）|Auto (Direct / MP4 remux)|自動（直接 / MP4 再多重化）':'自动|Auto|自動',
+  ...(nativeHLS?{hls:'HLS 流式播放|HLS streaming|HLS ストリーミング'}:{}),
+  ...(kind==='video'?{remux:'仅转封装（MP4）|Remux (MP4)|再多重化（MP4）','audio-track':'转换音轨（MP4）|Convert audio track (MP4)|音声変換（MP4）',transcode:'完整转码（720p MP4）|Transcode (720p MP4)|再エンコード（720p MP4）'}:{}),
+  audio:'仅音频（M4A）|Audio only (M4A)|音声のみ（M4A）'
+ }
+ const modes=select('mode',modeLabels)
+ const status=h('div','mediaStatus stack')
+ status.setAttribute('role','status')
+ status.setAttribute('aria-live','polite')
+ const dialog=body.closest('dialog')
+ const fileKey=opts?.fileKey||''
+ const savedInitial=readSavedResume(fileKey)
+ let resumeTime=0,pendingSavedResume=savedInitial,resumePromptHandled=savedInitial<5,lastSavedAt=0
+ let sequence=0,retryTimer=0,renewTimer=0,authTimer=0,lastAuthCheck=0
+ let expires=0,nextRenewAt=0,renewFailures=0,currentUrl=''
+ let starting=false,renewing=false,renewBlocking=false,resumeAfterRenew=false,revoked=false,disposed=false,ticketErrorRetries=0
+ let loadedOnce=false,autoTriedFallback=false
+ let runCtrl:AbortController|null=null,renewCtrl:AbortController|null=null,authCtrl:AbortController|null=null
+
+ const setStatusText=(text:string)=>{
+  if(!text){status.replaceChildren();return}
+  status.replaceChildren(h('p','wrap',text))
+ }
+ const flushResume=(force:boolean)=>{
+  if(!fileKey||revoked)return
+  const cur=Number.isFinite(player.currentTime)?player.currentTime:resumeTime
+  const dur=Number.isFinite(player.duration)?player.duration:0
+  if(dur>15&&cur>=dur-5){clearSavedResume(fileKey);return}
+  if(cur<5)return
+  const now=Date.now()
+  if(!force&&now-lastSavedAt<30000)return
+  lastSavedAt=now
+  writeSavedResume(fileKey,cur)
+ }
+ const showSavedResumePrompt=()=>{
+  if(disposed||revoked||resumePromptHandled||pendingSavedResume<5)return
+  if(!Number.isFinite(player.duration)||pendingSavedResume>=player.duration-5){
+   resumePromptHandled=true;clearSavedResume(fileKey);return
+  }
+  const at=pendingSavedResume,clock=formatClock(at)
+  const continueBtn=btn(`从 ${clock} 继续|Resume from ${clock}|${clock} から再開`,()=>{
+   resumePromptHandled=true
+   resumeTime=at
+   if(Number.isFinite(player.duration)&&at<player.duration)player.currentTime=at
+   status.replaceChildren()
+   void player.play().catch(()=>{})
+  },'primary')
+  const restartBtn=btn('从头播放|Start over|最初から再生',()=>{
+   resumePromptHandled=true
+   pendingSavedResume=0
+   clearSavedResume(fileKey)
+   status.replaceChildren()
+  },'outline')
+  status.replaceChildren(
+   h('p','wrap',`${t('上次播放至|Last played at|前回の再生位置')} ${clock}`),
+   h('div','row mediaActions',continueBtn,restartBtn)
+  )
+ }
+
+ const clearRenewTimer=()=>{clearTimeout(renewTimer);renewTimer=0}
+ const clearAuthTimer=()=>{clearTimeout(authTimer);authTimer=0}
+
+ const abortPending=()=>{
+  clearTimeout(retryTimer);retryTimer=0
+  clearRenewTimer()
+  clearAuthTimer()
+  runCtrl?.abort();runCtrl=null
+  renewCtrl?.abort();renewCtrl=null
+  authCtrl?.abort();authCtrl=null
+  starting=false;renewing=false;renewBlocking=false;resumeAfterRenew=false;loadedOnce=false
+ }
+
+ const stopOnAuthLoss=(e:unknown)=>{
+  revoked=true
+  sequence++
+  abortPending()
+  expires=0;nextRenewAt=0;renewFailures=0;currentUrl=''
+  player.onerror=null
+  player.onloadedmetadata=null
+  player.onloadeddata=null
+  player.pause()
+  player.removeAttribute('src')
+  player.load()
+  const needsUnlock=isPublic&&e instanceof ApiError&&e.code==='password_required'
+  const extra=needsUnlock?[btn('重新验证分享密码|Unlock link again|パスワードを再入力',()=>{dialog?.close();onAuthLost?.()},'outline')]:[]
+  status.replaceChildren(h('p','wrap',message(e)),...(extra.length?[h('div','row mediaActions',...extra)]:[]))
+ }
+
+ const switchToMode=(nextMode:string,notice?:string)=>{
+  if(disposed||revoked||!Object.hasOwn(modeLabels,nextMode))return
+  modes.value=nextMode
+  void start(0,notice)
+ }
+
+ const renderFailure=(reason:string,failedMode:string,restart:()=>void,preferredModes?:string[],allowRetry=true)=>{
+  const actions:HTMLElement[]=[]
+  const candidates=(preferredModes||Object.keys(modeLabels).filter(m=>m!==''&&m!==failedMode)).filter(m=>m!==failedMode&&Object.hasOwn(modeLabels,m))
+  const seen=new Set<string>()
+  for(const m of candidates){
+   if(seen.has(m))continue
+   seen.add(m)
+   actions.push(btn(modeLabels[m],()=>switchToMode(m),'outline'))
+  }
+  if(allowRetry)actions.push(btn(retry,restart,'outline'))
+  if(!opts?.previewOnly&&opts?.onDownload)actions.push(btn('下载查看|Download|ダウンロード',opts.onDownload,'outline'))
+  status.replaceChildren(h('p','wrap',reason),...(actions.length?[h('div','row mediaActions',...actions)]:[]))
+ }
+
+ async function fetchTicket(signal:AbortSignal){
+  const r=await response(param(src('playback'),'mode','hls').slice(base.length),'GET',undefined,{},signal)
+  const ticket=await r.json()
+  const lifetime=Date.parse(ticket.expiresAt)-Date.now()
+  if(!Number.isFinite(lifetime)||lifetime<60000)throw Error(t('播放凭证已过期，请检查设备时间。|Playback ticket expired. Check your clock.|再生チケットの期限切れです。時刻を確認してください。'))
+  const effective=Math.min(lifetime,600000)
+  const expectedPath=new URL(param(src('preview'),'mode','hls'),location.origin).pathname
+  const stream=new URL(ticket.url,location.origin)
+  if(stream.origin!==location.origin||stream.pathname!==expectedPath||!stream.searchParams.has('ticket'))throw Error(t('无法取得播放凭证|Missing playback ticket|再生チケットがありません'))
+  const lead=Math.max(30000,Math.min(120000,Math.floor(effective*0.2)))+Math.floor(Math.random()*10000)
+  const now=Date.now()
+  return {
+   url:stream.href.slice(location.origin.length),
+   expires:now+effective,
+   renewAt:now+Math.max(10000,effective-lead)
+  }
+ }
+
+ const scheduleRenew=()=>{
+  clearRenewTimer()
+  if(disposed||revoked||renewing||modes.value!=='hls'||!expires||!nextRenewAt||player.paused||player.ended||!player.isConnected)return
+  const wait=Math.max(1000,nextRenewAt-Date.now())
+  const version=sequence
+  renewTimer=window.setTimeout(()=>{
+   renewTimer=0
+   if(disposed||revoked||renewing||version!==sequence||modes.value!=='hls'||!expires||!nextRenewAt||player.paused||player.ended||!player.isConnected)return
+   if(Date.now()<nextRenewAt){scheduleRenew();return}
+   void renewTicket(false)
+  },wait)
+ }
+
+ const scheduleAuthRecheck=()=>{
+  clearAuthTimer()
+  if(disposed||revoked||modes.value==='hls'||!currentUrl||!loadedOnce||player.paused||player.ended||!player.isConnected)return
+  const version=sequence
+  authTimer=window.setTimeout(()=>{
+   authTimer=0
+   if(disposed||revoked||version!==sequence||modes.value==='hls'||!currentUrl||!loadedOnce||player.paused||player.ended||!player.isConnected)return
+   void runAuthRecheck()
+  },25000)
+ }
+
+ async function runAuthRecheck(){
+  if(disposed||revoked||starting||modes.value==='hls'||!currentUrl||!loadedOnce||!player.isConnected)return
+  const version=sequence
+  const expected=currentUrl
+  authCtrl?.abort()
+  const ctrl=new AbortController()
+  authCtrl=ctrl
+  try{
+   await response(expected.slice(base.length),'HEAD',undefined,{},ctrl.signal)
+   if(disposed||revoked||version!==sequence||authCtrl!==ctrl||ctrl.signal.aborted||currentUrl!==expected)return
+   lastAuthCheck=Date.now()
+   if(!player.paused&&!player.ended)scheduleAuthRecheck()
+  }catch(e){
+   if(disposed||version!==sequence||authCtrl!==ctrl||ctrl.signal.aborted||currentUrl!==expected)return
+   if(isAuthLoss(e)){stopOnAuthLoss(e);return}
+   if(!player.paused&&!player.ended)scheduleAuthRecheck()
+  }finally{
+   if(authCtrl===ctrl)authCtrl=null
+  }
+ }
+
+ const attachError=(version:number,mode:string,attempt:number,restart:()=>void)=>{
+  const ctrl=runCtrl
+  const expectedUrl=currentUrl
+  player.onerror=async()=>{
+   if(disposed||revoked||version!==sequence||!expectedUrl||currentUrl!==expectedUrl)return
+   clearAuthTimer()
+   let reason=t(!nativeHLS&&kind==='video'
+    ?'当前浏览器不支持原生 HLS，且此模式无法播放；请切换下方 MP4 转封装 / 转换音轨 / 完整转码或仅音频模式。|Native HLS is not supported in this browser and this playback mode failed. Switch to MP4 remux, audio-track conversion, transcode, or audio-only below.|このブラウザはネイティブ HLS 非対応のため、別のモード（MP4 再多重化・音声変換・再エンコード・音声のみ）へ切り替えてください。'
+    :'此浏览器无法播放，请切换转换方式。|Choose another playback mode.|再生方式を変更してください。')
+   let probeContentType=''
+   let httpFailed=false
+   let preferred:string[]|undefined
+   let allowRetry=true
+   try{
+    const probe=await response(expectedUrl.slice(base.length),'GET',undefined,{Range:'bytes=0-0'},ctrl?.signal)
+    probeContentType=(probe.headers.get('Content-Type')||'').split(';')[0].trim().toLowerCase()
+    await probe.body?.cancel()
+   }catch(e){
+    httpFailed=true
+    if(disposed||version!==sequence||currentUrl!==expectedUrl||ctrl?.signal.aborted)return
+    if(isAuthLoss(e)){stopOnAuthLoss(e);return}
+    if(mode==='hls'&&e instanceof ApiError&&e.status===403&&e.code==='ticket_expired'){
+     if(ticketErrorRetries<1){
+      ticketErrorRetries++
+      if(renewing){if(!player.paused)resumeAfterRenew=true;return}
+      void renewTicket(!player.paused)
+      return
+     }
+     nextRenewAt=0
+     clearRenewTimer()
+     player.pause()
+     reason=t('播放凭证连续失效，请检查设备时间后重试。|Playback ticket keeps expiring. Check your clock and retry.|再生チケットの失効が続いています。時刻を確認して再試行してください。')
+    }else{
+     reason=message(e)
+     if(e instanceof ApiError&&e.code==='transcoding'){
+      if(['queued','running'].includes(e.jobStatus||'')&&attempt<120){
+       const waitActions:HTMLElement[]=[]
+       if(Object.hasOwn(modeLabels,'audio'))waitActions.push(btn(modeLabels.audio,()=>switchToMode('audio'),'outline'))
+       if(!opts?.previewOnly&&opts?.onDownload)waitActions.push(btn('下载查看|Download|ダウンロード',opts.onDownload,'outline'))
+       status.replaceChildren(
+        h('p','wrap',t('视频正在后台转码（720p MP4），完成后将自动播放。|Converting video in background (720p MP4). Playback will start automatically once ready.|バックグラウンドで再エンコード中（720p MP4）です。完了後に自動再生します。')),
+        ...(waitActions.length?[h('div','row mediaActions',...waitActions)]:[])
+       )
+       retryTimer=window.setTimeout(()=>{if(!disposed&&version===sequence&&player.isConnected)void start(attempt+1)},5000)
+       return
+      }
+      if(e.jobStatus==='failed')reason=t('转码失败，请联系管理员重试任务，或切换仅音频 / 下载查看。|Conversion failed. Ask an administrator to retry, or try audio-only / download.|変換に失敗しました。管理者に再試行を依頼するか、音声のみ・ダウンロードをご利用ください。')
+      preferred=['audio']
+     }else if(e instanceof ApiError&&e.code==='transcode_disabled'){
+      reason=t('该视频编码需要完整转码，管理员尚未开启完整转码；可改用仅音频或下载查看。|This video codec requires full transcoding, which is disabled by the administrator. Try audio-only or download the file.|この動画コーデックは再エンコードが必要ですが管理者が無効にしています。音声のみまたはダウンロードをご利用ください。')
+      preferred=['audio']
+      allowRetry=false
+     }else if(mode==='remux'){
+      preferred=['audio-track','transcode','audio']
+     }else if(mode==='audio-track'){
+      preferred=['transcode','audio']
+     }else if(mode==='transcode'){
+      preferred=['audio']
+     }
+    }
+   }
+   if(!httpFailed&&!disposed&&!revoked&&version===sequence&&currentUrl===expectedUrl){
+    if(probeContentType.startsWith('text/')){
+     reason=t('该文件为纯文本内容，不是可播放的媒体流。|This file is plain text rather than a playable media stream.|このファイルはプレーンテキストであり、再生可能なメディアストリームではありません。')
+     preferred=[]
+     allowRetry=false
+    }else if(kind==='audio'&&mode===''&&!autoTriedFallback){
+     autoTriedFallback=true
+     switchToMode('audio',t('浏览器无法直接播放该音频格式，已自动切换为 AAC（M4A）…|Direct audio playback failed; switching to AAC (M4A)…|直接再生できないため AAC（M4A）へ自動切替中…'))
+     return
+    }else if(kind==='video'&&mode===''&&!isPublic){
+     try{
+      const info=await api<{streams?:Array<Record<string,string>>}>(src('media').slice(base.length),'GET',undefined,ctrl?.signal)
+      if(disposed||revoked||version!==sequence||currentUrl!==expectedUrl||ctrl?.signal.aborted)return
+      const streams=Array.isArray(info.streams)?info.streams:[]
+      const vid=(streams.find(s=>s.codec_type==='video')?.codec_name||'').toLowerCase()
+      const aud=(streams.find(s=>s.codec_type==='audio')?.codec_name||'').toLowerCase()
+      if((vid==='hevc'||vid==='h265')&&!browserCanDecodeHEVC(player)){
+       reason=t('当前浏览器不支持直接解码 HEVC（H.265）视频，需要完整转码或下载查看。|This browser cannot decode HEVC (H.265) directly. Use Transcode or download the file.|このブラウザは HEVC（H.265）を直接再生できません。再エンコードするかダウンロードしてください。')
+       preferred=['transcode','audio']
+       allowRetry=false
+      }else if(vid==='h264'&&aud&&aud!=='aac'&&!autoTriedFallback){
+       autoTriedFallback=true
+       switchToMode('audio-track',t('直出音轨不兼容，已自动切换为转换音轨（MP4）…|Incompatible audio track; automatically switching to Convert audio track (MP4)…|音声トラック非互換のため音声変換（MP4）へ自動切替中…'))
+       return
+      }else if(vid==='h264'&&(!aud||aud==='aac')&&!autoTriedFallback){
+       autoTriedFallback=true
+       switchToMode('remux',t('直出封装不兼容，已自动切换为仅转封装（MP4）…|Container not natively playable; automatically switching to Remux (MP4)…|コンテナ非互換のため再多重化（MP4）へ自動切替中…'))
+       return
+      }else if(vid){
+       reason=t(`当前浏览器无法直接解码视频编码（${vid}${aud?' / '+aud:''}），请切换下方转换方式或下载查看。|This browser cannot directly decode (${vid}${aud?' / '+aud:''}). Switch playback mode or download.|このブラウザは（${vid}${aud?' / '+aud:''}）を直接再生できません。下の再生方式へ切替またはダウンロードしてください。`)
+       preferred=['remux','audio-track','transcode','audio']
+      }
+     }catch(me){
+      if(disposed||version!==sequence||currentUrl!==expectedUrl||ctrl?.signal.aborted)return
+      if(isAuthLoss(me)){stopOnAuthLoss(me);return}
+     }
+    }
+   }
+   if(!disposed&&!revoked&&version===sequence&&currentUrl===expectedUrl){
+    if(mode==='hls'){nextRenewAt=0;clearRenewTimer();player.pause()}
+    renderFailure(reason,mode,restart,preferred,allowRetry)
+   }
+  }
+ }
+
+ async function renewTicket(fromResume:boolean){
+  if(disposed||revoked||modes.value!=='hls'||starting||renewing||!player.isConnected)return
+  const version=sequence
+  renewing=true
+  renewBlocking=fromResume
+  clearRenewTimer()
+  const ctrl=new AbortController()
+  renewCtrl=ctrl
+  if(fromResume){
+   if(Number.isFinite(player.currentTime)&&player.currentTime>0)resumeTime=player.currentTime
+   player.pause()
+   setStatusText(t('正在续签播放凭证…|Renewing playback ticket…|再生チケットを更新中…'))
+  }
+  try{
+   const next=await fetchTicket(ctrl.signal)
+   if(disposed||revoked||version!==sequence||renewCtrl!==ctrl||ctrl.signal.aborted||modes.value!=='hls')return
+   if(Number.isFinite(player.currentTime)&&player.currentTime>0)resumeTime=player.currentTime
+   const rate=player.playbackRate
+   const shouldPlay=fromResume||resumeAfterRenew||(!player.paused&&!player.ended)
+   resumeAfterRenew=false
+   currentUrl=next.url
+   const expectedUrl=currentUrl
+   expires=next.expires
+   nextRenewAt=next.renewAt
+   renewCtrl=null
+   renewing=false
+   renewBlocking=false
+   player.onloadedmetadata=()=>{
+    if(disposed||revoked||version!==sequence||currentUrl!==expectedUrl)return
+    player.playbackRate=rate
+    if(resumeTime>0&&Number.isFinite(player.duration)&&resumeTime<player.duration)player.currentTime=resumeTime
+    status.replaceChildren()
+    if(shouldPlay)void player.play().catch(()=>{})
+    scheduleRenew()
+   }
+   player.onloadeddata=()=>{
+    if(disposed||revoked||version!==sequence||currentUrl!==expectedUrl)return
+    ticketErrorRetries=0
+    renewFailures=0
+   }
+   attachError(version,'hls',0,()=>void start())
+   player.src=currentUrl
+   if(shouldPlay)void player.play().catch(()=>{})
+   else scheduleRenew()
+  }catch(e){
+   if(disposed||version!==sequence||renewCtrl!==ctrl||ctrl.signal.aborted)return
+   if(isAuthLoss(e)){stopOnAuthLoss(e);return}
+   renewFailures++
+   const now=Date.now()
+   if(!fromResume&&renewFailures<=3&&now+5000<expires&&!player.paused&&!player.ended&&player.isConnected){
+    const delay=Math.min(5000*2**(renewFailures-1),Math.max(2000,expires-now-5000))
+    nextRenewAt=now+delay
+    renewCtrl=null
+    renewing=false
+    renewBlocking=false
+    scheduleRenew()
+    return
+   }
+   nextRenewAt=0
+   clearRenewTimer()
+   renewCtrl=null
+   renewing=false
+   renewBlocking=false
+   player.pause()
+   renderFailure(message(e),'hls',()=>void start(),['remux','audio-track','transcode','audio'])
+  }finally{
+   if(renewCtrl===ctrl){
+    renewCtrl=null
+    renewing=false
+    renewBlocking=false
+   }
+  }
+ }
+
+ const onPause=()=>{
+  clearRenewTimer()
+  clearAuthTimer()
+  resumeAfterRenew=false
+  if(renewing&&!renewBlocking){
+   renewCtrl?.abort();renewCtrl=null
+   renewing=false
+  }
+  authCtrl?.abort();authCtrl=null
+  if(Number.isFinite(player.currentTime)&&player.currentTime>0){resumeTime=player.currentTime;resumePromptHandled=true}
+  flushResume(true)
+ }
+ const onPlay=()=>{
+  if(disposed||revoked){player.pause();return}
+  if(modes.value!=='hls'){
+   if(loadedOnce&&currentUrl){
+    if(Date.now()-lastAuthCheck>=5000)void runAuthRecheck()
+    else scheduleAuthRecheck()
+   }
+   return
+  }
+  if(starting){player.pause();return}
+  if(renewing){resumeAfterRenew=true;return}
+  const now=Date.now()
+  if(!expires||now>=expires){
+   renewFailures=0
+   void renewTicket(true)
+   return
+  }
+  if(nextRenewAt===0){
+   renewFailures=0
+   void renewTicket(ticketErrorRetries>0||now+15000>=expires)
+   return
+  }
+  if(now>=nextRenewAt){
+   void renewTicket(now+15000>=expires)
+   return
+  }
+  scheduleRenew()
+ }
+ const onEnded=()=>{
+  clearRenewTimer()
+  clearAuthTimer()
+  resumeTime=0
+  pendingSavedResume=0
+  resumePromptHandled=true
+  clearSavedResume(fileKey)
+ }
+ const onTimeUpdate=()=>{
+  if(Number.isFinite(player.currentTime)&&player.currentTime>0){
+   resumeTime=player.currentTime
+   if(resumeTime>=5)resumePromptHandled=true
+   flushResume(false)
+  }
+  if(!disposed&&!revoked&&!starting&&!renewing&&modes.value==='hls'&&expires&&nextRenewAt&&Date.now()>=nextRenewAt&&!player.paused&&!player.ended&&player.isConnected){
+   void renewTicket(false)
+  }
+ }
+ const onExpired=()=>{dispose()}
+ const onPageHide=(ev:PageTransitionEvent)=>{if(!ev.persisted)dispose();else flushResume(true)}
+
+ player.addEventListener('pause',onPause)
+ player.addEventListener('play',onPlay)
+ player.addEventListener('ended',onEnded)
+ player.addEventListener('timeupdate',onTimeUpdate)
+ window.addEventListener('expired',onExpired)
+ window.addEventListener('pagehide',onPageHide)
+
+ const dispose=()=>{
+  if(disposed)return
+  flushResume(true)
+  disposed=true
+  sequence++
+  abortPending()
+  expires=0;nextRenewAt=0;renewFailures=0;currentUrl=''
+  player.removeEventListener('pause',onPause)
+  player.removeEventListener('play',onPlay)
+  player.removeEventListener('ended',onEnded)
+  player.removeEventListener('timeupdate',onTimeUpdate)
+  window.removeEventListener('expired',onExpired)
+  window.removeEventListener('pagehide',onPageHide)
+  player.onerror=null
+  player.onloadedmetadata=null
+  player.onloadeddata=null
+  player.pause()
+  player.removeAttribute('src')
+  player.load()
+ }
+
+ dialog?.addEventListener('close',()=>{if(body.contains(player))dispose()})
+
+ async function start(attempt=0,notice?:string){
+  if(disposed)return
+  if(Number.isFinite(player.currentTime)&&player.currentTime>0){resumeTime=player.currentTime;resumePromptHandled=true}
+  flushResume(true)
+  abortPending()
+  const version=++sequence
+  revoked=false
+  ticketErrorRetries=0
+  expires=0;nextRenewAt=0;renewFailures=0;currentUrl=''
+  const ctrl=new AbortController()
+  runCtrl=ctrl
+  const mode=modes.value
+  const rate=player.playbackRate
+  player.pause();player.onerror=null;player.onloadedmetadata=null;player.onloadeddata=null
+  setStatusText(notice||t('正在准备播放…|Preparing playback…|再生準備中…'))
+  let url=param(src('preview'),'mode',mode)
+  const restart=()=>void start()
+  try{
+   if(mode==='hls'){
+    starting=true
+    const ticket=await fetchTicket(ctrl.signal)
+    if(disposed||revoked||version!==sequence||runCtrl!==ctrl||ctrl.signal.aborted)return
+    starting=false
+    url=ticket.url
+    expires=ticket.expires
+    nextRenewAt=ticket.renewAt
+   }
+   if(disposed||revoked||version!==sequence||runCtrl!==ctrl||ctrl.signal.aborted)return
+   currentUrl=url
+   const expectedUrl=currentUrl
+   player.onloadedmetadata=()=>{
+    if(disposed||revoked||version!==sequence||currentUrl!==expectedUrl)return
+    player.playbackRate=rate
+    if(resumeTime>0&&Number.isFinite(player.duration)&&resumeTime<player.duration){
+     player.currentTime=resumeTime
+     status.replaceChildren()
+    }else if(!resumePromptHandled&&pendingSavedResume>=5){
+     showSavedResumePrompt()
+    }else{
+     status.replaceChildren()
+    }
+    if(mode==='hls')scheduleRenew()
+   }
+   player.onloadeddata=()=>{
+    if(disposed||revoked||version!==sequence||currentUrl!==expectedUrl)return
+    ticketErrorRetries=0
+    renewFailures=0
+    loadedOnce=true
+    lastAuthCheck=Date.now()
+    if(mode!=='hls')scheduleAuthRecheck()
+   }
+   attachError(version,mode,attempt,restart)
+   player.src=currentUrl
+   if(mode==='hls')void player.play().catch(()=>{})
+  }catch(e){
+   if(runCtrl===ctrl)starting=false
+   if(disposed||version!==sequence||runCtrl!==ctrl||ctrl.signal.aborted)return
+   if(isAuthLoss(e)){stopOnAuthLoss(e);return}
+   renderFailure(message(e),mode,restart)
+  }
+ }
+ modes.onchange=()=>{void start()}
+ if(!isPublic){
+ const info='媒体信息|Media details|メディア情報'
+ tools.append(btn(info,()=>{
+ const view=div()
+ modal(info,view)
+ void load(view,async()=>{
+ const data=await api(src('media').slice(base.length))
+ const seconds=Number(data.format?.duration)
+ return [hint(data.format?.format_name||'—'),Number.isFinite(seconds)&&hint(Math.round(seconds)+' s'),...(data.streams||[]).map((stream:Record<string,string>)=>card(title(stream.codec_name||'—'),hint(stream.width?stream.width+' × '+stream.height:stream.channels?stream.channels+' '+t('声道|channels|チャンネル'):stream.codec_type)))]
+ })
+ }))
+ if(player instanceof HTMLVideoElement)player.poster=src('thumbnail')
+ }
+ body.append(status);tools.append(modes);void start()
+ return dispose
+}

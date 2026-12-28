@@ -1,0 +1,1431 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import {ApiError, api, list, post, patch, response, type Data} from './api'
+import {hardwarePanel, hardwareProfileName, PROFILE_CONSERVATIVE, PROFILE_TARGET} from './hardware'
+import {proxyDiagnostics, type ProxyDiagSummary} from './proxy'
+import {
+ appearance, back, brand, btn, card, div, facts, field, form, go, h, hint,
+ img, input, labels, lang, logo, message, modal, row, size,
+ state, statusName, syncTheme, t, title, type Child
+} from './ui'
+
+const stages=[
+ '欢迎|Welcome|ようこそ',
+ '创建超级管理员|Create administrator|管理者を作成',
+ '站点与代理|Site and proxy|サイトとプロキシ',
+ '默认存储池与环境|Storage and environment|既定ストレージと環境',
+ '安全默认值|Security defaults|セキュリティ',
+ '灾备|Recovery|災害復旧',
+ '安装完成|Setup complete|セットアップ完了'
+]
+const progressSlot=['drive','setup','v1'].join('.')
+const outcomeSlot=['drive','setup','outcome','v1'].join('.')
+const proxyWarnSlot=['drive','setup','proxy','v1'].join('.')
+const next='下一步|Next|次へ'
+const clear='重新开始|Start over|最初から'
+const weakPasswordRe=/^(password[0-9]*|1234567890|qwertyuiop|.{0,1}123456789)$/i
+const usernameRe=/^[\p{L}\p{N}_.-]{1,64}$/u
+const runtime:Data={}
+let saveTimer=0
+let saveEpoch=0
+let inflightProgressOp:Promise<void>=Promise.resolve()
+function runProgressOp<T>(fn:()=>Promise<T>):Promise<T>{
+ const run=inflightProgressOp.then(fn,fn)
+ inflightProgressOp=run.then(()=>{},()=>{})
+ return run
+}
+type Progress={step:number; siteName:string; registration:boolean; approval:boolean; backup:boolean; intervalHours:number; retainDays:number; hardwareProfile:string; benchSkipped:boolean}
+const validHwProfile=(v:unknown)=>v===PROFILE_TARGET||v===PROFILE_CONSERVATIVE?v:''
+export type FailedSetting={section:'auth'|'backup'; values:Data; error:string}
+export type PendingSetupSync={
+ desiredAuth:{registration:boolean; approval:boolean}
+ desiredBackup:{enabled:boolean; intervalHours:number; retainDays:number}
+ loginFailed?:boolean
+ alreadyInstalled?:boolean
+ firstBackupError?:string
+ ts:number
+}
+type SetupOutcome={
+ desiredAuth:{registration:boolean; approval:boolean}
+ desiredBackup:{enabled:boolean; intervalHours:number; retainDays:number}
+ backupEnabled:boolean
+ backupQueued:boolean
+ backupReadySnapshot?:boolean
+ backupSnapshotId?:string
+ firstBackupError?:string
+ loginFailed:boolean
+ loginError:string
+ failedSettings:FailedSetting[]
+ alreadyInstalled?:boolean
+ reconciled?:boolean
+ ts:number
+}
+let completionState:SetupOutcome|null=null
+export function hasSetupCompletion(){return completionState!==null}
+export function clearSetupCompletion(){completionState=null}
+function saveOutcome(out:SetupOutcome|null){
+ try{
+  if(!out){sessionStorage.removeItem(outcomeSlot);return}
+  // Persist ONLY non-secret flags and wizard choices (never tokens, passwords, or admin credentials).
+  const safe:SetupOutcome={
+   desiredAuth:{registration:!!out.desiredAuth.registration,approval:!!out.desiredAuth.approval},
+   desiredBackup:{
+    enabled:!!out.desiredBackup.enabled,
+    intervalHours:Number.isInteger(out.desiredBackup.intervalHours)?out.desiredBackup.intervalHours:24,
+    retainDays:Number.isInteger(out.desiredBackup.retainDays)?out.desiredBackup.retainDays:14
+   },
+   backupEnabled:!!out.backupEnabled,
+   backupQueued:!!out.backupQueued,
+   backupReadySnapshot:!!out.backupReadySnapshot,
+   ...(out.backupSnapshotId?{backupSnapshotId:String(out.backupSnapshotId)}:{}),
+   ...(out.firstBackupError?{firstBackupError:String(out.firstBackupError)}:{}),
+   loginFailed:!!out.loginFailed,
+   loginError:String(out.loginError||''),
+   failedSettings:Array.isArray(out.failedSettings)?out.failedSettings.filter(x=>x&&(x.section==='auth'||x.section==='backup')):[] ,
+   alreadyInstalled:!!out.alreadyInstalled,
+   ts:Number.isFinite(out.ts)?out.ts:Date.now()
+  }
+  sessionStorage.setItem(outcomeSlot,JSON.stringify(safe))
+ }catch{}
+}
+function readStoredOutcome():SetupOutcome|null{
+ let raw:string|null=null
+ try{raw=sessionStorage.getItem(outcomeSlot)}catch{return null}
+ if(!raw)return null
+ try{
+  const parsed=JSON.parse(raw)
+  if(!parsed||typeof parsed!=='object'||!Number.isFinite(parsed.ts)||Date.now()-parsed.ts>3600000){
+   try{sessionStorage.removeItem(outcomeSlot)}catch{}
+   return null
+  }
+  return {
+   desiredAuth:{registration:!!parsed.desiredAuth?.registration,approval:parsed.desiredAuth?.approval!==false},
+   desiredBackup:{
+    enabled:!!parsed.desiredBackup?.enabled,
+    intervalHours:typeof parsed.desiredBackup?.intervalHours==='number'&&Number.isInteger(parsed.desiredBackup.intervalHours)&&parsed.desiredBackup.intervalHours>=1&&parsed.desiredBackup.intervalHours<=168?parsed.desiredBackup.intervalHours:24,
+    retainDays:typeof parsed.desiredBackup?.retainDays==='number'&&Number.isInteger(parsed.desiredBackup.retainDays)&&parsed.desiredBackup.retainDays>=1&&parsed.desiredBackup.retainDays<=365?parsed.desiredBackup.retainDays:14
+   },
+   backupEnabled:!!parsed.backupEnabled,
+   backupQueued:!!parsed.backupQueued,
+   backupReadySnapshot:!!parsed.backupReadySnapshot,
+   ...(typeof parsed.backupSnapshotId==='string'?{backupSnapshotId:parsed.backupSnapshotId}:{}),
+   ...(typeof parsed.firstBackupError==='string'?{firstBackupError:parsed.firstBackupError}:{}),
+   loginFailed:!!parsed.loginFailed,
+   loginError:typeof parsed.loginError==='string'?parsed.loginError:'',
+   failedSettings:Array.isArray(parsed.failedSettings)?parsed.failedSettings.filter((x:any)=>x&&(x.section==='auth'||x.section==='backup')):[] ,
+   alreadyInstalled:!!parsed.alreadyInstalled,
+   reconciled:false,
+   ts:parsed.ts
+  }
+ }catch{
+  try{sessionStorage.removeItem(outcomeSlot)}catch{}
+  return null
+ }
+}
+export function restoreSetupOutcome(){
+ if(completionState||state.site.installed!==true)return
+ const saved=readStoredOutcome()
+ if(saved)completionState=saved
+}
+export function readPendingSetupSync():PendingSetupSync|null{
+ const saved=readStoredOutcome()
+ if(!saved)return null
+ if(!saved.loginFailed&&!saved.alreadyInstalled&&!saved.failedSettings.length&&!saved.firstBackupError)return null
+ return {
+  desiredAuth:saved.desiredAuth,
+  desiredBackup:saved.desiredBackup,
+  loginFailed:saved.loginFailed,
+  alreadyInstalled:saved.alreadyInstalled,
+  firstBackupError:saved.firstBackupError,
+  ts:saved.ts
+ }
+}
+export function clearPendingSetupSync(){
+ completionState=null
+ saveOutcome(null)
+}
+export function saveProxyWarn(summary:ProxyDiagSummary){
+ try{
+  if(summary.failCount>0)sessionStorage.setItem(proxyWarnSlot,JSON.stringify({failCount:summary.failCount,failedNames:summary.failedNames.slice(0,12),ts:Date.now()}))
+  else sessionStorage.removeItem(proxyWarnSlot)
+ }catch{}
+}
+export function readProxyWarn():ProxyDiagSummary|null{
+ let raw:string|null=null
+ try{raw=sessionStorage.getItem(proxyWarnSlot)}catch{return null}
+ if(!raw)return null
+ try{
+  const parsed=JSON.parse(raw)
+  if(!parsed||typeof parsed.failCount!=='number'||parsed.failCount<=0||!Array.isArray(parsed.failedNames)){
+   try{sessionStorage.removeItem(proxyWarnSlot)}catch{}
+   return null
+  }
+  return {failCount:parsed.failCount,failedNames:parsed.failedNames.map(String)}
+ }catch{
+  try{sessionStorage.removeItem(proxyWarnSlot)}catch{}
+  return null
+ }
+}
+export function clearProxyWarn(){
+ try{sessionStorage.removeItem(proxyWarnSlot)}catch{}
+}
+
+function emptyProgress():Progress{
+ return {step:0,siteName:'',registration:false,approval:true,backup:false,intervalHours:24,retainDays:14,hardwareProfile:'',benchSkipped:false}
+}
+function readProgress():{data:Progress; restored:boolean}{
+ const initial=emptyProgress()
+ let raw:string|null=null
+ try{raw=sessionStorage.getItem(progressSlot)}catch{return {data:initial,restored:false}}
+ if(!raw)return {data:initial,restored:false}
+ try{
+  const saved=JSON.parse(raw)
+  if(!saved||!Number.isFinite(saved.expires)||saved.expires<Date.now()||!Number.isInteger(saved.step)||saved.step<0||saved.step>5){
+   try{sessionStorage.removeItem(progressSlot)}catch{}
+   return {data:initial,restored:false}
+  }
+  initial.step=saved.step
+  if(typeof saved.siteName==='string')initial.siteName=saved.siteName.trim().slice(0,80)
+  if(typeof saved.registration==='boolean')initial.registration=saved.registration
+  if(typeof saved.approval==='boolean')initial.approval=saved.approval
+  if(typeof saved.backup==='boolean')initial.backup=saved.backup
+  if(typeof saved.intervalHours==='number'&&Number.isInteger(saved.intervalHours)&&saved.intervalHours>=1&&saved.intervalHours<=168)initial.intervalHours=saved.intervalHours
+  if(typeof saved.retainDays==='number'&&Number.isInteger(saved.retainDays)&&saved.retainDays>=1&&saved.retainDays<=365)initial.retainDays=saved.retainDays
+  initial.hardwareProfile=validHwProfile(saved.hardwareProfile)
+  if(typeof saved.benchSkipped==='boolean')initial.benchSkipped=saved.benchSkipped
+  return {data:initial,restored:initial.step>0||!!initial.siteName||!!initial.hardwareProfile}
+ }catch{
+  try{sessionStorage.removeItem(progressSlot)}catch{}
+  return {data:initial,restored:false}
+ }
+}
+export function forgetInstallation(){
+ if(saveTimer){clearTimeout(saveTimer);saveTimer=0}
+ saveEpoch++
+ for(const k of Object.keys(runtime))delete runtime[k]
+ try{sessionStorage.removeItem(progressSlot)}catch{}
+}
+function numberField(name:string,label:string,value:number,min:number,max:number){
+ const e=input(name,'number',value);e.min=String(min);e.max=String(max)
+ return field(label,e,true)
+}
+function checkAdminPassword(pw:string,u:string,e:string,d:string){
+ const chars=[...pw].length
+ const lenOk=chars>=10&&chars<=128
+ const low=pw.toLowerCase()
+ const notSame=!!pw&&low!==u.trim().toLowerCase()&&(!e.trim()||low!==e.trim().toLowerCase())&&(!d.trim()||low!==d.trim().toLowerCase())
+ const notWeak=!!pw&&!weakPasswordRe.test(pw)
+ return {lenOk,notSame,notWeak,ok:lenOk&&notSame&&notWeak}
+}
+function confirmSkipBackup():Promise<boolean>{
+ return new Promise(resolve=>{
+  let decided=false
+  const finish=(ok:boolean)=>{if(decided)return;decided=true;d.close();resolve(ok)}
+  const d=modal(
+   '确认暂不开启备份|Continue without backups?|バックアップなしで続行しますか？',
+   h('p','wrap',t('不开启定期备份时，误删或数据库损坏可能无法恢复。安装完成后仍可在「管理后台 -> 存储与灾备」随时开启，且仪表盘会持续显示提醒。确定继续吗？|Without scheduled backups, accidental deletion or database loss may be unrecoverable. You can enable backups later in Admin → Storage and recovery, and a reminder will stay visible on the dashboard. Continue anyway?|定期バックアップを有効にしない場合、誤削除や障害時に復旧できない可能性があります。後から管理画面「ストレージと復旧」で有効にでき、ダッシュボードに警告が表示されます。続行しますか？')),
+   row(
+    btn('返回选择|Go back|戻る',()=>finish(false),'outline'),
+    btn('暂不开启并继续安装|Skip backups and install|バックアップなしで続行',()=>finish(true),'danger')
+   )
+  )
+  d.addEventListener('close',()=>{if(!decided){decided=true;resolve(false)}},{once:true})
+ })
+}
+function secretInputRow(el:HTMLInputElement){
+ const toggle=btn('◉',()=>{el.type=el.type==='password'?'text':'password'},'icon','显示或隐藏内容|Show or hide value|表示切替')
+ return row(el,toggle)
+}
+function leaveSetup(dest:string){
+ const out=completionState
+ completionState=null
+ if(out&&!out.loginFailed&&!out.alreadyInstalled&&!out.failedSettings.length&&!out.firstBackupError)saveOutcome(null)
+ if(location.pathname!=='/'||location.search)history.replaceState(null,'','/')
+ go(dest)
+}
+function navBtn(label:string,dest:string,cls=''){
+ return btn(label,()=>leaveSetup(dest),cls)
+}
+type EnvCheck={
+ id:string
+ level:'blocking'|'advisory'
+ status:'pass'|'fail'|'warn'|'unknown'
+ code:string
+ facts?:Data
+}
+function envCheckList(checks:Data|undefined):EnvCheck[]{
+ return Array.isArray(checks?.checks)?(checks!.checks as EnvCheck[]):[]
+}
+function isEnvReady(checks:Data|undefined):boolean{
+ const list=envCheckList(checks)
+ return checks?.ready===true&&list.length>0&&!list.some(c=>c&&c.level==='blocking'&&c.status!=='pass')
+}
+function backupCheckDetail(code:string,f:Data):string{
+ switch(code){
+  case 'separate_fs':
+   return t('独立备份目录权限与路径均已通过核验，且与默认存储池位于不同文件系统，可在第 6 步开启定期备份。|Isolated backup directory is valid and on a separate filesystem from the default pool; scheduled backups can be enabled in step 6.|独立バックアップ先の権限・パスを確認済みで、既定プールとは別ファイルシステムです。ステップ6で定期バックアップを有効にできます。')
+  case 'same_fs_as_bulk':
+   return t('备份目录可用，但与默认存储池位于同一文件系统：同盘只能防误操作，无法防止整盘故障。建议后续将备份挂载到独立硬盘或外部存储。|Backup directory is usable, but shares the same filesystem as the default pool: same-disk copies protect against accidental deletion only, not disk failure. Mount a separate drive when possible.|バックアップ先は利用可能ですが既定プールと同一ファイルシステムです。同一ディスクでは誤操作のみ防げますが、ディスク故障は防げません。')
+  case 'not_configured':
+   return t('未配置 DRIVE_BACKUP 环境变量，第 6 步暂无法开启定期备份。可在宿主机挂载独立 0700 目录并配置 DRIVE_BACKUP 重启服务后重新检查，或安装完成后再开启。|DRIVE_BACKUP is not configured; backups cannot be enabled in step 6 yet. Mount a separate 0700 directory, set DRIVE_BACKUP, restart, and re-check, or enable backups after setup.|DRIVE_BACKUP が未設定のためステップ6では有効化できません。独立した0700ディレクトリを設定し再起動後に再チェックするか、完了後に有効にしてください。')
+  case 'permissions':
+   return t('备份目录权限过宽（当前 '+(f.mode||'—')+'），必须为仅属主可访问的 0700 且属主与服务运行用户一致。请在宿主机执行 chmod 0700 后点击「重新检查环境」。|Backup directory permissions ('+(f.mode||'—')+') are too permissive; it must be 0700 owned by the service user. Run chmod 0700 on the host and re-check.|バックアップ先の権限（'+(f.mode||'—')+'）が広すぎます。サービス実行ユーザー所有の0700に修正してから再チェックしてください。')
+  case 'overlap':
+   return t('备份目录与状态目录或默认数据目录存在嵌套或重叠，无法用作独立备份目录。请改为互不重叠的目录并重启服务后重新检查。|Backup directory overlaps with DRIVE_STATE or BULK_DIR and cannot be used as an isolated backup target. Configure a non-overlapping directory, restart, and re-check.|バックアップ先が状態領域またはデータ領域と重複しています。独立した別ディレクトリへ変更して再起動後に再チェックしてください。')
+  case 'invalid_path':
+  case 'not_dir':
+  case 'unreadable':
+   return t('DRIVE_BACKUP 不是有效的宿主机绝对目录或当前服务用户不可读取。请核查容器挂载、目录存在性与属主权限后点击「重新检查环境」。|DRIVE_BACKUP is not a valid readable directory for the service user. Check the mount, directory path, and ownership, then re-check.|DRIVE_BACKUP が有効なディレクトリでないか読み取れません。マウントと所有権を確認して再チェックしてください。')
+  default:
+   return t('备份目录已通过基础校验，但未能获取其文件系统信息，无法确认是否与数据盘分离（已标记为未知）。|Backup directory passed basic checks, but its filesystem could not be inspected to confirm separation (marked unknown).|バックアップ先の基本確認は通過しましたが、ファイルシステム情報を取得できないため分離状態は不明です。')
+ }
+}
+function envCheckCopy(item:EnvCheck):{label:string; factsText:string; detail:string}{
+ const f=(item.facts&&typeof item.facts==='object'?item.facts:{}) as Data
+ const strList=(v:unknown)=>Array.isArray(v)?v.map(String).filter(Boolean):[]
+ switch(item.id){
+  case 'database':{
+   const parts:string[]=[]
+   if(f.pgVersion)parts.push('PostgreSQL '+String(f.pgVersion))
+   if(typeof f.schemaVersion==='number')parts.push(t('基础迁移|Schema|スキーマ')+': v'+f.schemaVersion+'/4')
+   if(typeof f.storageRevision==='number')parts.push(t('存储迁移|Storage rev|ストレージ版')+': v'+f.storageRevision+'/'+(typeof f.expectedStorageRevision==='number'?f.expectedStorageRevision:15))
+   return {
+    label:t('数据库与迁移状态|Database and migrations|データベースとマイグレーション'),
+    factsText:parts.join(' · '),
+    detail:item.code==='ok'
+     ?t('本地 PostgreSQL 连接正常且当前首版全部迁移均已就绪。|Local PostgreSQL connection and all first-release migrations are ready.|ローカル PostgreSQL の接続と初回マイグレーションはすべて完了しています。')
+     :t('数据库迁移不完整或无法读取版本。请检查服务器启动日志与 PostgreSQL 状态，修复并重启服务后点击「重新检查环境」。|Database migrations are incomplete or version info is unavailable. Inspect server startup logs and PostgreSQL, fix and restart, then re-check.|データベースのマイグレーションが未完了です。起動ログと PostgreSQL を確認して修正・再起動後、再チェックしてください。')
+   }
+  }
+  case 'master_key':{
+   const factsText=f.mode?t('权限|Mode|権限')+': '+String(f.mode):''
+   let detail=''
+   if(item.code==='ok')detail=t('主密钥可读、权限为私密文件且与当前数据库记录匹配。|Master key is readable with private permissions and matches the database installation record.|マスターキーは適切な権限で読み取り可能であり、データベース記録と一致しています。')
+   else if(item.code==='missing')detail=t('状态目录缺少 master.key。请恢复原实例的主密钥文件（0600）或检查状态目录挂载后重新检查，切勿用新密钥覆盖已有数据库。|master.key is missing from the state directory. Restore the original 0600 key file or fix the state mount and re-check; never overwrite an existing database with a new key.|状態ディレクトリに master.key が見つかりません。元の0600キーを復元またはマウントを確認して再チェックしてください。')
+   else if(item.code==='permissions')detail=t('master.key 不是普通文件或权限过宽（须 0600）。请在宿主机调整权限并确认属主与服务运行用户一致后重新检查。|master.key is not a regular file or has overly broad permissions (must be 0600). Fix file mode and ownership on the host, then re-check.|master.key の形式または権限（0600必須）が不正です。権限と所有者を修正して再チェックしてください。')
+   else if(item.code==='mismatch')detail=t('master.key 与当前数据库记录的 key_id 不匹配。请挂回原实例对应的 master.key（或在全新部署时确认未误连旧库）后重启服务并重新检查。|master.key does not match the database key_id. Restore the matching master.key (or confirm you did not attach an existing database on fresh install), restart, and re-check.|master.key がデータベースの key_id と一致しません。対応するキーを戻すか接続先DBを確認して再起動後に再チェックしてください。')
+   else if(item.code==='state_env_unset')detail=t('运行环境未提供状态目录变量，未能核验磁盘上的 master.key 文件，已如实标记为未知而非通过。|State directory variable is unset in this process, so on-disk master.key could not be verified (marked unknown, not passed).|状態ディレクトリの環境変数が未設定のためディスク上の master.key を検証できません（不明として表示）。')
+   else detail=t('无法读取主密钥。请检查状态目录挂载、目录权限与服务运行 UID/GID 后重新检查。|Master key could not be read. Check the state mount, directory permissions, and service UID/GID, then re-check.|マスターキーを読み取れません。マウント・権限・実行UID/GIDを確認して再チェックしてください。')
+   return {label:t('主密钥（master.key）|Master key (master.key)|マスターキー（master.key）'),factsText,detail}
+  }
+  case 'default_sentinel':{
+   const parts:string[]=[]
+   if(f.poolStatus)parts.push(t('池状态|Pool status|状態')+': '+statusName(String(f.poolStatus)))
+   if(typeof f.sentinelOk==='boolean')parts.push(t('哨兵 .drive|Sentinel .drive|マーカー .drive')+': '+t(f.sentinelOk?'匹配|Matched|一致':'异常|Mismatch/Missing|不一致・欠損'))
+   let detail=''
+   if(item.code==='ok')detail=t('默认存储池处于活跃状态，且 default/.drive 哨兵与数据库记录一致。|Default storage pool is active and its default/.drive sentinel matches the database.|既定ストレージプールは有効で、default/.drive マーカーがデータベースと一致しています。')
+   else if(item.code==='sentinel_missing'||item.code==='sentinel_mismatch')detail=t('默认存储池目录缺少 .drive 哨兵或内容不匹配（常见于数据盘未挂载、挂错目录或被误删）。请检查 BULK_DIR 挂载并恢复原目录后点击「重新检查环境」；不要手工伪造哨兵。|The default/.drive sentinel is missing or does not match the database (often caused by an unmounted or wrong data volume). Check the BULK_DIR mount, restore the original directory, and re-check; do not fabricate a sentinel.|default/.drive マーカーが見つからないか一致しません（データディスクの未マウント等が原因です）。BULK_DIR のマウントを確認して再チェックしてください。')
+   else detail=t('默认存储池记录缺失或非活跃状态。请排查数据库与启动日志后点击「重新检查环境」。|Default storage pool record is missing or not active. Check the database and startup logs, then re-check.|既定ストレージプールの登録が欠損または非アクティブです。DBと起動ログを確認して再チェックしてください。')
+   return {label:t('默认存储池与哨兵（.drive）|Default pool and sentinel (.drive)|既定プールとマーカー（.drive）'),factsText:parts.join(' · '),detail}
+  }
+  case 'storage_separation':{
+   const parts:string[]=[]
+   if(f.bulkFs)parts.push(t('数据盘 FS|Bulk FS|データFS')+': '+String(f.bulkFs))
+   if(f.stateFs)parts.push(t('状态盘 FS|State FS|状態FS')+': '+String(f.stateFs))
+   if(typeof f.free==='number')parts.push(t('剩余空间|Free|空き')+': '+size(f.free))
+   if(typeof f.writable==='number')parts.push(t('可写空间|Writable|書込可能')+': '+size(f.writable))
+   if(f.mountStatus)parts.push(statusName(String(f.mountStatus)))
+   let detail=''
+   if(item.code==='separate_fs')detail=t('状态目录与默认数据目录位于不同文件系统挂载点，文件系统与可用空间均已读取。|State directory and default data directory reside on distinct filesystem mounts.|状態領域と既定データ領域は別のファイルシステムにマウントされています。')
+   else if(item.code==='same_fs_as_state')detail=t('单盘部署提示：状态目录与默认数据目录位于同一文件系统，已跳过独立挂载点检查，仍严格校验 .drive 哨兵。建议生产环境将程序/状态置于 SSD、数据目录置于独立 HDD。|Single-disk notice: state and default data share the same filesystem; independent mount check is skipped while .drive sentinel verification remains enforced. Separating SSD state and HDD bulk data is recommended.|単一ディスク構成の注意：状態領域とデータ領域が同一ファイルシステムのため独立マウント確認は省略されますが、.drive マーカー検証は継続します。SSD（状態）とHDD（データ）の分離を推奨します。')
+   else if(item.code==='low_writable_space')detail=t('扣除系统 10% 预留安全空间后，默认存储池当前可写空间为 0。请释放磁盘空间或扩容后重新检查，否则后续上传将被拒绝。|After the built-in 10% safety reserve, writable space on the default pool is 0. Free or expand disk space and re-check before regular uploads.|10%の安全予約領域を除くと書き込み可能容量が0です。空き容量を確保してから再チェックしてください。')
+   else if(item.code==='stat_failed')detail=t('无法读取默认存储目录的文件系统状态。请检查 BULK_DIR 挂载点、目录存在性与 0700 权限后点击「重新检查环境」。|Could not read filesystem statistics for the default storage directory. Verify the BULK_DIR mount and 0700 permissions, then re-check.|既定ストレージのファイルシステム情報を取得できません。BULK_DIR マウントと0700権限を確認して再チェックしてください。')
+   else detail=t('未能获取状态目录所在文件系统，无法确认状态目录与数据目录是否独立挂载（已标记为未知）。|Could not inspect the state directory filesystem to confirm separation from bulk storage (marked unknown).|状態ディレクトリのファイルシステムを取得できないため分離状態は不明です。')
+   return {label:t('文件系统、空间与挂载隔离|Filesystem, space, and mount isolation|ファイルシステム・容量・マウント分離'),factsText:parts.join(' · '),detail}
+  }
+  case 'disk_media_and_benchmark':{
+   const bulkMedia=String(f.bulkMedia||'unknown')
+   const fastCfg=f.fastConfigured===true
+   const fastMedia=String(f.fastMedia||'unknown')
+   const mediaText=(m:string)=>m==='ssd'?'SSD':m==='hdd'?'HDD':t('未知|Unknown|不明')
+   const parts:string[]=[
+    'BULK_DIR: '+mediaText(bulkMedia),
+    'FAST_DIR: '+(fastCfg?mediaText(fastMedia):t('未配置|Unconfigured|未設定'))
+   ]
+   if(item.code==='benchmark_completed')parts.push(t('基准：已完成|Benchmark: completed|計測：完了'))
+   else if(item.code==='benchmark_running')parts.push(t('基准：进行中|Benchmark: running|計測：実行中'))
+   else if(item.code==='benchmark_fallback')parts.push(t('基准：失败/取消（保守回退）|Benchmark: fallback|計測：失敗/中止（保守回退）'))
+   else if(item.code==='benchmark_skipped')parts.push(t('基准：已跳过|Benchmark: skipped|計測：スキップ'))
+   else parts.push(t('基准：未执行|Benchmark: not run|計測：未実行'))
+   let detail=''
+   if(item.code==='benchmark_completed')detail=t('已完成受控磁盘基准测试并清理 .bench/ 专用临时文件，下方已按实测结果推荐硬件档案。|Disk benchmark completed and .bench/ scratch files cleaned; hardware profile recommendation is ready below.|ディスクベンチマークが完了し .bench/ 一時ファイルを削除しました。下で推奨プロファイルを確認できます。')
+   else if(item.code==='benchmark_running')detail=t('磁盘基准测试正在后台执行，请等待完成或点击「取消测速」后再推进。|Disk benchmark is currently running; wait for completion or cancel before continuing.|ディスクベンチマークを実行中です。完了を待つか中止してから進んでください。')
+   else if(item.code==='benchmark_fallback')detail=t('最近一次基准测试未完成（超时、失败或已取消），已自动回退保守默认值（HDD 85 IOPS、并发流 4），不阻断安装，安装后可在「性能与硬件（A11）」重测。|Latest benchmark did not finish (timeout, error, or cancelled); conservative defaults (HDD 85 IOPS, 4 streams) apply without blocking setup. Re-test anytime in Hardware (A11).|直前の計測が完了しなかったため保守的デフォルト（85 IOPS・4ストリーム）へフォールバックしました（A11で再計測可能）。')
+   else if(item.code==='benchmark_skipped')detail=t('已选择跳过约 60 秒磁盘基准，系统按当前检测结果或保守默认值选档（安装后可在 A11 随时补测）。|Disk benchmark skipped; profile is chosen from detected specs or conservative defaults (re-test anytime in A11).|ベンチマークをスキップしました。検出値または保守的デフォルトで設定します（A11で後から計測可能）。')
+   else detail=t('普通环境自检绝不自动触发磁盘测速。您可在下方硬件面板手动启动约 60 秒受控测速，或直接跳过并采用检测/保守默认值（不阻断安装）。|Ordinary environment checks never auto-run disk benchmarks. Start the optional ~60s benchmark below or skip to use detected/conservative defaults without blocking setup.|通常の環境チェックではディスク計測を自動実行しません。下のハードウェアパネルから任意の約60秒計測を開始するか、スキップして続行できます。')
+   return {
+    label:t('硬件介质识别与可选 60 秒基准（INS-04）|Disk media detection & optional 60s benchmark (INS-04)|媒体種別検出と任意の60秒ベンチマーク（INS-04）'),
+    factsText:parts.join(' · '),
+    detail
+   }
+  }
+  case 'backup_dir':{
+   const parts:string[]=[]
+   if(f.backupFs)parts.push(t('备份盘 FS|Backup FS|バックアップFS')+': '+String(f.backupFs))
+   if(typeof f.free==='number')parts.push(t('剩余空间|Free|空き')+': '+size(f.free))
+   if(f.mode)parts.push(t('权限|Mode|権限')+': '+String(f.mode))
+   return {
+    label:t('独立备份目录（DRIVE_BACKUP）|Isolated backup directory (DRIVE_BACKUP)|独立バックアップ先（DRIVE_BACKUP）'),
+    factsText:parts.join(' · '),
+    detail:backupCheckDetail(item.code,f)
+   }
+  }
+  case 'media_tools':{
+   const avail=strList(f.available),miss=strList(f.missing),offMiss=strList(f.officeMissingTools)
+   const parts:string[]=[]
+   if(avail.length)parts.push(t('已检测到|Found|検出済み')+': '+avail.join(', '))
+   if(miss.length)parts.push(t('未安装|Missing|未導入')+': '+miss.join(', '))
+   if(f.officeRuntimeStatus==='unavailable'){
+    parts.push(t('Office 隔离预览：当前不可用|Office isolated preview: unavailable|Office 隔離プレビュー：利用不可')+(offMiss.length?' ('+offMiss.join(', ')+')':''))
+   }else if(f.officeRuntimeStatus==='unverified'){
+    parts.push(t('Office 隔离预览：仅检测到文件，未实测验证|Office isolated preview: binaries found, unverified|Office 隔離プレビュー：ファイル検出済み・未検証'))
+   }
+   return {
+    label:t('媒体与备份辅助工具|Media and backup helper tools|メディア・バックアップ補助ツール'),
+    factsText:parts.join(' · '),
+    detail:item.code==='all_present'
+     ?t('已检测到各辅助工具的可执行文件；注意仅凭文件存在不能证明容器命名空间或 Office 隔离转换已实测通过。|Helper executables were found on disk; binary presence alone does not prove container user namespaces or isolated Office conversion are verified.|補助ツールの実行ファイルを検出しました。存在確認のみであり、コンテナ名前空間や Office 隔離変換の動作検証完了を意味しません。')
+     :item.code==='optional_missing'
+      ?t('未安装的工具不影响基础网盘上传与下载，但会影响对应视频/文档预览、转码或物理备份命令；首版最小运行镜像默认不含 LibreOffice 与 bwrap，Office 在线预览当前不可用（用户将按权限引导下载查看，安装后可在后台「媒体与预览」核查或关闭开关）。|Missing tools do not block basic drive storage, but affect media/Office preview or physical backup commands. The minimal image omits LibreOffice and bwrap by default so Office online preview is unavailable (users are guided to download when permitted; review or toggle in Media & preview after setup).|未導入ツールがあっても基本保存は可能ですが、対応する変換・Office プレビューに影響します。最小イメージは既定で LibreOffice・bwrap を含まないため Office プレビューは利用不可です（設定完了後に「メディア」で確認・切替可能）。')
+      :t('当前未能检测辅助工具列表（已标记为未知）。|Helper tools could not be inspected (marked unknown).|補助ツールを確認できませんでした（不明）。')
+   }
+  }
+  case 'env_switches':{
+   const ignored=strList(f.ignored)
+   return {
+    label:t('启动环境变量（禁止功能开关）|Startup environment variables (no feature switches)|起動環境変数（機能スイッチ禁止）'),
+    factsText:ignored.length?t('已忽略变量名|Ignored variable names|無視された変数名')+': '+ignored.join(', '):'',
+    detail:ignored.length
+     ?t('检测到未识别或疑似功能开关的 DRIVE_* 环境变量，已按启动契约忽略（不读取其值）：请在管理后台设置，并从启动环境移除多余变量后重新检查。|Unrecognized DRIVE_* variables were detected and ignored (values are never read): configure features in Administration instead and remove unused variables.|未定義の DRIVE_* 環境変数を検出し無視しました（値は読み取りません）。機能設定は管理画面で行い、不要な環境変数を削除してください。')
+     :t('未检测到多余的 DRIVE_* 功能开关环境变量。|No unrecognized DRIVE_* feature-switch environment variables detected.|不要な DRIVE_* 機能スイッチ環境変数は検出されませんでした。')
+   }
+  }
+  default:
+   return {label:item.id,factsText:'',detail:item.code||''}
+ }
+}
+function envBadge(level:EnvCheck['level'],status:EnvCheck['status']){
+ const levelTag=h('span','stateTag '+(level==='blocking'?'warn':''),t(level==='blocking'?'阻断项|Blocking|必須':'提示项|Advisory|確認'))
+ let cls='stateTag',txt='✓ 通过|✓ Passed|✓ 合格'
+ if(status==='fail'){cls='stateTag bad';txt='✕ 阻断失败|✕ Failed|✕ 不合格'}
+ else if(status==='warn'){cls='stateTag warn';txt='! 提示|! Notice|! 注意'}
+ else if(status==='unknown'){cls='stateTag unknown';txt='? 未知 / 未执行|? Unknown / Not run|? 不明 / 未実行'}
+ return h('div','envCheckBadges',levelTag,h('span',cls,t(txt)))
+}
+function storageOverview(checks:Data|undefined,onRecheck:()=>Promise<void>){
+ const list=envCheckList(checks)
+ const ready=isEnvReady(checks)
+ const recheckBtn=btn('重新检查环境|Re-run environment check|環境を再チェック',onRecheck,'outline')
+ recheckBtn.dataset.recheckEnv='1'
+ let summaryEl:HTMLElement
+ if(!list.length){
+  summaryEl=h('p','envNotice wrap',t('? 尚未获取服务器环境检查结果（未知 / 未执行）。请先点击「重新检查环境」。|? Server environment check has not run yet (unknown / not run). Click Re-run environment check first.|? 環境チェックが未実行です（不明）。先に「環境を再チェック」を実行してください。'))
+ }else if(!ready){
+  summaryEl=h('p','error snapAlert wrap',t('✕ 存在未通过的阻断性环境检查：请按下方原因与修复步骤处理后点击「重新检查环境」，全部阻断项通过前无法继续安装。|✕ Blocking environment checks failed: follow the remediation steps below and click Re-run environment check before continuing.|✕ 必須の環境チェックに不合格の項目があります。手順に従って修正し「環境を再チェック」に合格してから続行してください。'))
+  summaryEl.role='alert'
+ }else if(list.some(c=>c.status==='warn'||c.status==='unknown')){
+  summaryEl=h('p','envNotice wrap',t('✓ 全部阻断项已通过；另有提示项或未执行项（标记为「提示」或「未知 / 未执行」）请逐项确认。|✓ All blocking checks passed; review the advisory and unknown/not-run items below.|✓ 必須項目はすべて合格しました。下の注意・未実行項目も確認してください。'))
+ }else{
+  summaryEl=h('p','envNotice wrap',t('✓ 已核验环境检查项均已通过。|✓ All verified environment checks passed.|✓ 検証済みの環境チェックはすべて合格しました。'))
+ }
+ const checkItems=list.map(item=>{
+  const copy=envCheckCopy(item)
+  return h('li','envCheckItem stack '+(item.status==='fail'?'fail':item.status==='warn'?'warn':item.status==='unknown'?'unknown':'pass'),
+   h('div','row envCheckHead',h('strong','wrap',copy.label),envBadge(item.level,item.status)),
+   copy.factsText?h('small','muted wrap',copy.factsText):null,
+   copy.detail?h('p','wrap',copy.detail):null
+  )
+ })
+ const dp=(checks?.defaultPool&&typeof checks.defaultPool==='object'?checks.defaultPool:{}) as Data
+ const hw=(checks?.hardware&&typeof checks.hardware==='object'?checks.hardware:{}) as Data
+ const freeBytes=typeof dp.free==='number'?dp.free:typeof hw.free==='number'?hw.free:undefined
+ const poolFacts:Data={
+  ...(checks?.storage?{storage:checks.storage}:{}),
+  ...(dp.name?{name:dp.name}:{}),
+  ...(freeBytes!==undefined?{free:freeBytes}:{}),
+  ...(typeof dp.writable==='number'?{writable:dp.writable}:{}),
+  ...(dp.mountStatus?{mountStatus:dp.mountStatus}:{}),
+  ...(typeof dp.sentinelOk==='boolean'?{sentinelOk:dp.sentinelOk}:{})
+ }
+ const hwFacts:Data={
+  ...(typeof hw.cpu==='number'?{cpu:hw.cpu}:{}),
+  ...(hw.os?{os:hw.os}:{}),
+  ...(hw.arch?{arch:hw.arch}:{})
+ }
+ return div(
+  card(
+   row(title('服务器环境检查|Server environment check|サーバー環境チェック'),h('div','end envActions',recheckBtn)),
+   summaryEl,
+   checkItems.length?h('ul','envCheckList',...checkItems):null
+  ),
+  card(
+   title('默认存储池|Default storage pool|既定ストレージプール'),
+   Object.keys(poolFacts).length?facts(poolFacts):hint('暂无默认存储池数据，请先执行环境检查。|No default pool data yet; run the environment check first.|既定プールの情報がありません。環境チェックを実行してください。'),
+   Object.keys(hwFacts).length?facts(hwFacts):null,
+   hint('默认数据目录将登记为默认存储池。安装完成后可在「管理后台 -> 存储池」添加更多本地或远端存储池；安装向导不提供远端存储配置入口。|The default data directory is registered as the default storage pool. Add more local or remote pools in Admin → Storage pools after setup; remote storage is not configured in the wizard.|既定のデータ領域が既定ストレージプールとして登録されます。セットアップ完了後、管理画面の「ストレージプール」から追加できます。ウィザードではリモートストレージを設定しません。')
+  )
+ )
+}
+export async function applySettingsBatch(entries:Array<{section:'auth'|'backup'; values:Data}>):Promise<FailedSetting[]>{
+ const failed:FailedSetting[]=[]
+ for(const item of entries){
+  try{
+   const path='/admin/settings/'+item.section
+   const cfg=await api(path)
+   if(Object.entries(item.values).some(([k,v])=>cfg.values[k]!==v))await patch(path,{version:cfg.version,values:item.values})
+  }catch(e){
+   failed.push({section:item.section,values:item.values,error:message(e)})
+  }
+ }
+ return failed
+}
+export async function queueFirstBackupIfNone():Promise<{queued:boolean; ready:boolean; id?:string; error?:string}>{
+ try{
+  const snaps=await list('/admin/backup')
+  const readySnap=snaps.find(s=>s.status==='ready')
+  if(readySnap)return {queued:false,ready:true,id:String(readySnap.id||'')}
+  const activeSnap=snaps.find(s=>s.status==='queued'||s.status==='running')
+  if(activeSnap)return {queued:true,ready:false,id:String(activeSnap.id||'')}
+  if(snaps.length>0){
+   const latest=snaps[0]
+   return {queued:false,ready:false,id:String(latest.id||''),error:String(latest.error||t('已有失败快照，请在「存储与灾备」查看原因并手动重试|A previous snapshot failed; inspect and retry in Storage and recovery|失敗したスナップショットがあります。「ストレージと復旧」で確認してください'))}
+  }
+  const res=await post('/admin/backup')
+  if(!res?.id||!res?.status)return {queued:false,ready:false,error:t('无法确认首份备份队列状态|Could not confirm first backup queue status|初回バックアップのキュー状態を確認できません')}
+  return {queued:res.status==='queued'||res.status==='running',ready:res.status==='ready',id:String(res.id)}
+ }catch(e){
+  return {queued:false,ready:false,error:message(e)}
+ }
+}
+export function setup(token:string,signal?:AbortSignal){
+ const fromUrlToken=!!token&&!completionState
+ if(fromUrlToken){
+  runtime.token=token
+  // Scrub ?token=... from URL and land on '/' so subsequent browser refreshes reload SPA cleanly while /setup stays gated.
+  history.replaceState(null,'','/')
+ }
+ const loaded=readProgress()
+ const progress=loaded.data,box=div(),steps=h('ol','steps')
+ let step4Ctrl:AbortController|null=null
+ const stopStep4=()=>{if(step4Ctrl){step4Ctrl.abort();step4Ctrl=null}}
+ signal?.addEventListener('abort',stopStep4,{once:true})
+ const count=hint(''),bar=h('progress');bar.max=7
+ const main=h('main','wizard',h('aside','setupRail stack',logo(),steps,count,bar),card(appearance(),box))
+ const saveNote=hint('已完成步骤与非敏感选项（站点名称、硬件档案、安全默认值、备份计划）会随当前有效安装令牌保存在服务器数据库，关闭浏览器后使用同一有效令牌可从断点恢复（安装完成、显式丢弃或服务器重启换新令牌后清除）；当前标签页另保留 1 小时本地预览。安装令牌、密码、管理员资料与密钥绝不落库或写入本地存储。|Completed steps and non-sensitive choices (site name, hardware profile, security defaults, backup schedule) are saved on the server for the current valid setup token so you can resume after closing the browser (cleared on completion, discard, or server restart with a new token). This tab also keeps a 1-hour local preview. Tokens, passwords, administrator details, and keys are never saved.|完了した手順と非機密設定（サイト名・ハードウェアプロファイル・安全設定・バックアップ予定）は現在の有効トークンに紐づけてサーバーに保存され、ブラウザを閉じた後も同じトークンで再開できます（完了・破棄・サーバー再起動によるトークン更新で消去）。このタブでも1時間ローカル保持します。トークン・パスワード・管理者情報・鍵は一切保存しません。')
+ const persist=()=>{
+  // Only an explicit allowlist of primitive, non-secret choices survives a same-tab reload.
+  const {step,siteName,registration,approval,backup,intervalHours,retainDays,hardwareProfile,benchSkipped}=progress
+  try{
+   sessionStorage.setItem(progressSlot,JSON.stringify({step,siteName:siteName.trim().slice(0,80),registration,approval,backup,intervalHours,retainDays,hardwareProfile:validHwProfile(hardwareProfile),benchSkipped:!!benchSkipped,expires:Date.now()+3600000}))
+   return true
+  }catch{return false}
+ }
+ async function detectInstalled(pending?:{desiredAuth:{registration:boolean; approval:boolean}; desiredBackup:{enabled:boolean; intervalHours:number; retainDays:number}}):Promise<boolean>{
+  try{
+   const st=await api('/setup')
+   if(st?.installed===true){
+    state.site=st
+    forgetInstallation()
+    completionState={
+     desiredAuth:pending?.desiredAuth||{registration:progress.registration,approval:progress.approval},
+     desiredBackup:pending?.desiredBackup||{enabled:progress.backup,intervalHours:progress.intervalHours,retainDays:progress.retainDays},
+     backupEnabled:false,
+     backupQueued:false,
+     loginFailed:false,
+     loginError:'',
+     failedSettings:[],
+     alreadyInstalled:true,
+     reconciled:false,
+     ts:Date.now()
+    }
+    if(pending)saveOutcome(completionState)
+    if(location.pathname!=='/'||location.search)history.replaceState(null,'','/')
+    syncTheme()
+    state.refresh()
+    return true
+   }
+  }catch{}
+  return false
+ }
+ async function putServerProgress(stepToSave:number):Promise<boolean>{
+  const tok=String(runtime.token||'')
+  if(!tok||completionState)return false
+  const clampedStep=Math.max(0,Math.min(5,Math.trunc(stepToSave)))
+  const version=typeof runtime.progressVersion==='number'&&Number.isInteger(runtime.progressVersion)&&runtime.progressVersion>=0?runtime.progressVersion:0
+  try{
+   const r=await response('/setup/progress','PUT',{
+    token:tok,
+    step:clampedStep,
+    version,
+    siteName:progress.siteName.trim().slice(0,80),
+    registration:!!progress.registration,
+    approval:!!progress.approval,
+    backup:!!progress.backup,
+    intervalHours:progress.intervalHours,
+    retainDays:progress.retainDays,
+    hardwareProfile:validHwProfile(progress.hardwareProfile),
+    benchSkipped:!!progress.benchSkipped
+   })
+   const saved=await r.json().catch(()=>null)
+   if(saved&&typeof saved.version==='number'&&Number.isInteger(saved.version)&&saved.version>=0){
+    runtime.progressVersion=saved.version
+   }
+   return true
+  }catch(e){
+   if(e instanceof ApiError&&e.status===403&&await detectInstalled())return false
+   throw e
+  }
+ }
+ function saveServerProgress(stepToSave:number):Promise<boolean>{
+  if(saveTimer){clearTimeout(saveTimer);saveTimer=0}
+  const ep=++saveEpoch
+  return runProgressOp(async()=>{
+   if(ep!==saveEpoch||completionState)return false
+   const ok=await putServerProgress(stepToSave)
+   return ok&&ep===saveEpoch&&!completionState
+  })
+ }
+ function scheduleServerSave(){
+  if(!runtime.token||completionState)return
+  if(saveTimer)clearTimeout(saveTimer)
+  const ep=saveEpoch
+  saveTimer=window.setTimeout(()=>{
+   saveTimer=0
+   if(ep!==saveEpoch||!runtime.token||completionState)return
+   void runProgressOp(async()=>{
+    if(ep!==saveEpoch||!runtime.token||completionState)return
+    const curStep=Math.max(progress.step,typeof runtime.currentStep==='number'?runtime.currentStep:0)
+    await putServerProgress(curStep)
+   }).catch(()=>{})
+  },250)
+ }
+ function applyServerProgress(srv:Data|null|undefined){
+  if(srv&&typeof srv==='object'&&Number.isInteger(srv.step)&&srv.step>=0&&srv.step<=5){
+   progress.step=srv.step
+   runtime.progressVersion=typeof srv.version==='number'&&Number.isInteger(srv.version)&&srv.version>=0?srv.version:0
+   progress.siteName=typeof srv.siteName==='string'?srv.siteName.trim().slice(0,80):''
+   runtime.siteName=progress.siteName
+   progress.registration=!!srv.registration
+   progress.approval=srv.approval!==false
+   progress.backup=!!srv.backup
+   progress.intervalHours=typeof srv.intervalHours==='number'&&Number.isInteger(srv.intervalHours)&&srv.intervalHours>=1&&srv.intervalHours<=168?srv.intervalHours:24
+   progress.retainDays=typeof srv.retainDays==='number'&&Number.isInteger(srv.retainDays)&&srv.retainDays>=1&&srv.retainDays<=365?srv.retainDays:14
+   progress.hardwareProfile=validHwProfile(srv.hardwareProfile)
+   progress.benchSkipped=!!srv.benchSkipped
+   persist()
+   runtime.resumeStep=progress.step
+   runtime.serverRestored=progress.step>0
+   return
+  }
+  // No server checkpoint for this token (fresh start, discarded, or rotated after restart): do not carry over stale tab draft.
+  Object.assign(progress,emptyProgress())
+  runtime.progressVersion=0
+  delete runtime.siteName
+  runtime.resumeStep=0
+  runtime.resumeAfterEnv=0
+  runtime.serverRestored=false
+  try{sessionStorage.removeItem(progressSlot)}catch{}
+ }
+ async function discardAllProgress(){
+  stopStep4()
+  if(saveTimer){clearTimeout(saveTimer);saveTimer=0}
+  const ep=++saveEpoch
+  const tok=String(runtime.token||'')
+  await runProgressOp(async()=>{
+   if(ep!==saveEpoch||completionState)return
+   if(tok){
+    try{
+     await response('/setup/progress','DELETE',undefined,{'X-Setup-Token':tok})
+    }catch(e){
+     if(e instanceof ApiError&&e.status===403&&await detectInstalled())return
+     throw e
+    }
+   }
+  })
+  if(ep!==saveEpoch||completionState)return
+  forgetInstallation()
+  state.refresh()
+ }
+ function renderCompletion(){
+  stopStep4()
+  const out=completionState!
+  main.classList.add('bookend')
+  count.textContent='7 / 7 · '+t(stages[6])
+  bar.value=7
+  steps.replaceChildren(...stages.map((s,n)=>{
+   const li=h('li',n===6?'current':'complete')
+   li.append(h('span','',(n<6?'✓ ':'● ')+t(s)))
+   li.title=t(s)
+   if(n===6)li.setAttribute('aria-current','step')
+   return li
+  }))
+  if(!out.reconciled&&state.user?.role==='superadmin'){
+   out.reconciled=true
+   void (async()=>{
+    try{
+     const [authCfg,bkCfg,snaps]=await Promise.all([api('/admin/settings/auth'),api('/admin/settings/backup'),list('/admin/backup').catch(()=>[] as Data[])])
+     if(!main.isConnected||completionState!==out)return
+     const remain:FailedSetting[]=[]
+     if(Object.entries(out.desiredAuth).some(([k,v])=>authCfg.values?.[k]!==v)){
+      const prevErr=out.failedSettings.find(x=>x.section==='auth')?.error
+      remain.push({section:'auth',values:out.desiredAuth,error:prevErr||t('与向导所选安全默认值不一致，请重试应用或在后台核对|Does not yet match wizard security choices; retry or review in Administration|ウィザードの選択と一致していません。再適用または管理画面で確認してください')})
+     }
+     const backupTargets:Data=out.desiredBackup.enabled?out.desiredBackup:{enabled:false}
+     if(Object.entries(backupTargets).some(([k,v])=>bkCfg.values?.[k]!==v)){
+      const prevErr=out.failedSettings.find(x=>x.section==='backup')?.error
+      remain.push({section:'backup',values:backupTargets,error:prevErr||t('与向导所选备份计划不一致，请重试应用或在后台核对|Does not yet match wizard backup schedule; retry or review in Administration|ウィザードのバックアップ設定と一致していません。再適用または管理画面で確認してください')})
+     }
+     out.failedSettings=remain
+     out.backupEnabled=bkCfg.values?.enabled===true
+     out.backupReadySnapshot=snaps.some(s=>s.status==='ready')
+     out.backupQueued=!out.backupReadySnapshot&&snaps.some(s=>s.status==='queued'||s.status==='running')
+     const failedSnap=snaps[0]?.status==='failed'?snaps[0]:null
+     if(failedSnap&&!out.backupReadySnapshot)out.firstBackupError=String(failedSnap.error||t('首份备份执行失败，请在「存储与灾备」查看详情|First backup failed; inspect details in Storage and recovery|初回バックアップに失敗しました。「ストレージと復旧」で確認してください'))
+     else if(out.backupReadySnapshot||out.backupQueued)delete out.firstBackupError
+     out.alreadyInstalled=false
+     out.loginFailed=false
+     saveOutcome(out)
+     renderCompletion()
+    }catch{}
+   })()
+  }
+  if(out.alreadyInstalled){
+   const items:Child[]=[
+    state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),
+    title('系统已完成安装|Installation already completed|セットアップは完了済みです'),
+    hint('安装向导已永久关闭（不会重复创建管理员）。如果刚刚已提交过安装表单，请登录并在管理后台核对或一键补应用安全默认值与备份计划。|The setup wizard is permanently closed (no duplicate administrator will be created). If you just submitted setup, sign in to verify or apply your security and backup choices in Administration.|セットアップウィザードは閉じられました（管理者は重複作成されません）。送信直後の場合はログインして管理画面で設定を確認・適用してください。'),
+    navBtn(state.user?'进入管理后台核对设置|Open administration to verify|管理画面で設定を確認':'前往登录|Sign in|ログインへ',state.user?'admin/dashboard':'login','primary')
+   ]
+   box.replaceChildren(...items.filter((x):x is Node=>x instanceof Node))
+   return
+  }
+  if(out.loginFailed){
+   const items:Child[]=[
+    state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),
+    title('超级管理员账号已创建|Administrator account created|管理者アカウントを作成しました'),
+    hint('安装向导已永久关闭（不会重复创建管理员），但自动登录未完成，安全默认值与备份计划尚未自动应用。请手动登录后进入管理后台，仪表盘将按服务器真实状态提示您重试应用未生效设置。|Setup is complete and the wizard is permanently closed (no duplicate administrator will be created), but automatic sign-in did not finish so security and backup choices were not applied yet. Sign in manually to review and apply them on the Dashboard.|セットアップは完了しました（管理者は重複作成されません）が自動ログインできなかったため、セキュリティとバックアップ設定はまだ適用されていません。手動ログイン後、管理画面から再適用できます。'),
+    out.loginError?h('p','error snapAlert',out.loginError):null,
+    navBtn('前往登录并进入后台|Sign in to administration|管理画面へログイン','admin/dashboard','primary')
+   ]
+   box.replaceChildren(...items.filter((x):x is Node=>x instanceof Node))
+   return
+  }
+  const kids:Child[]=[
+   state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),
+   title(stages[6]),
+   hint('超级管理员账号已创建并已登录（未强制开启二次验证，可随时在「个人设置」中自愿开启）。|Administrator created and signed in (two-step verification is optional and can be enabled anytime in Settings).|最高管理者を作成してログインしました（二段階認証は任意で、個人設定からいつでも有効にできます）。')
+  ]
+  if(out.failedSettings.length){
+   const retryBtn=btn('重试应用未生效设置|Retry failed settings|失敗した設定を再適用',async()=>{
+    const remain=await applySettingsBatch(out.failedSettings.map(({section,values})=>({section,values})))
+    const backupStillFailed=remain.some(x=>x.section==='backup')
+    if(!backupStillFailed&&out.failedSettings.some(x=>x.section==='backup'&&x.values.enabled===true)){
+     out.backupEnabled=true
+     const q=await queueFirstBackupIfNone()
+     out.backupQueued=q.queued
+     out.backupReadySnapshot=q.ready
+     if(q.id)out.backupSnapshotId=q.id
+     if(q.error)out.firstBackupError=q.error
+     else delete out.firstBackupError
+    }
+    out.failedSettings=remain
+    saveOutcome(out)
+    try{state.site=await api('/setup')}catch{}
+    renderCompletion()
+   },'outline')
+   kids.push(card(
+    h('strong','error',t('部分设置未应用（安装已完成，无需重复创建管理员）|Some settings could not be applied (setup is complete; no duplicate admin)|一部の設定を適用できませんでした（セットアップ自体は完了済み）')),
+    ...out.failedSettings.map(item=>{
+     const label=item.section==='auth'?stages[4]:stages[5]
+     return row(
+      h('span','error wrap',t(label)+' · '+item.error),
+      navBtn('前往设置|Open settings|設定を開く','admin/'+(item.section==='auth'?'auth':'storage'),'outline')
+     )
+    }),
+    row(retryBtn)
+   ))
+  }
+  if(!out.backupEnabled){
+   const risk=h('p','error snapAlert wrap',t('! 灾备备份当前未开启：误删或数据库损坏可能无法恢复。管理后台仪表盘（A1）与「存储与灾备」（A6）将持续显示风险提示，配置独立备份目录后可随时开启。|! Scheduled backups are currently off: accidental deletion or database loss may be unrecoverable. Both Dashboard (A1) and Storage and recovery (A6) will keep showing a risk warning until enabled.|! 定期バックアップは現在無効です。誤削除や障害時に復旧できない可能性があります。管理画面のダッシュボード（A1）と「ストレージと復旧」（A6）で引き続き警告が表示されます。'))
+   risk.role='alert'
+   kids.push(card(risk,navBtn('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
+  }else if(out.backupReadySnapshot){
+   kids.push(card(
+    h('strong','',t('✓ 定期备份已开启，已存在可用快照|✓ Scheduled backups enabled; a ready snapshot exists|✓ 定期バックアップ有効・利用可能なスナップショットあり')),
+    hint('请前往「存储与灾备」查看快照校验时间与恢复说明，并另行妥善保管主密钥。|Review verification time and recovery instructions in Storage and recovery, and keep the master key safely backed up separately.|「ストレージと復旧」で検証日時と復旧手順を確認し、マスターキーは別に保管してください。'),
+    navBtn('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')
+   ))
+  }else if(out.firstBackupError){
+   const errNote=h('p','error snapAlert wrap',t('! 定期备份计划已保存生效，但首份快照未能加入队列或执行失败（安装已完成）：|! Backup schedule was saved, but queueing or running the first snapshot failed (setup is complete): |! 定期バックアップ設定は保存されましたが、初回スナップショットのキュー投入または実行に失敗しました：')+out.firstBackupError)
+   errNote.role='alert'
+   const retryFirst=btn('重试排队首份备份|Retry queueing first backup|初回バックアップを再投入',async()=>{
+    const q=await queueFirstBackupIfNone()
+    out.backupQueued=q.queued
+    out.backupReadySnapshot=q.ready
+    if(q.id)out.backupSnapshotId=q.id
+    if(q.error)out.firstBackupError=q.error
+    else delete out.firstBackupError
+    saveOutcome(out)
+    renderCompletion()
+   },'outline')
+   kids.push(card(errNote,row(retryFirst,navBtn('前往存储与灾备排查|Inspect in Storage and recovery|ストレージと復旧で確認','admin/storage','outline'))))
+  }else if(out.backupQueued){
+   kids.push(card(
+    h('strong','',t('定期备份计划已保存生效 · 首份快照已排队（尚未完成校验）|Backup schedule saved · First snapshot queued (not completed yet)|定期バックアップ設定を保存 · 初回スナップショット待機中（未完了）')),
+    hint('已保存设置并排队首份后台备份任务，但快照尚未完成落盘与校验（请勿视为已备份成功）。请前往「存储与灾备」观察状态变为「可用」。|The schedule is saved and the first snapshot is queued in the background, but it is not completed or verified yet. Open Storage and recovery to confirm it reaches Ready.|設定は保存され初回タスクをキュー投入しましたが、まだ完了・検証されていません。「ストレージと復旧」で「利用可能」になることを確認してください。'),
+    navBtn('查看首份备份进展|Track first backup progress|初回バックアップの進捗を見る','admin/storage','outline')
+   ))
+  }else{
+   kids.push(card(
+    h('strong','',t('定期备份计划已保存生效 · 尚未生成可用快照|Backup schedule saved · No ready snapshot yet|定期バックアップ設定を保存 · 有効なスナップショット未作成')),
+    hint('仅保存了定期备份设置，尚未生成可用快照。后台将按间隔自动执行，您也可立即前往「存储与灾备」点击「立即备份」。|Backup settings are saved, but no snapshot has been created yet. Background runs follow your interval, or click Back up now in Storage and recovery.|設定は保存されましたがスナップショットはまだ作成されていません。定期実行を待つか「ストレージと復旧」で「今すぐバックアップ」を実行してください。'),
+    navBtn('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')
+   ))
+  }
+  const proxyWarn=readProxyWarn()
+  if(proxyWarn){
+   kids.push(card(
+    h('strong','error',t('! 反向代理诊断存在失败项（不阻止安装完成）|! Reverse-proxy diagnostics reported failures (setup still completed)|! リバースプロキシ診断に失敗項目があります（セットアップ自体は完了）')),
+    hint(t('失败项：|Failed checks: |失敗項目：')+proxyWarn.failedNames.map(t).join(' · ')),
+    navBtn('前往站点与代理排查|Review in Site and proxy|サイトとプロキシで確認','admin/site','outline')
+   ))
+  }
+  kids.push(
+   row(
+    navBtn('进入管理后台|Go to dashboard|管理画面へ','admin/dashboard','primary'),
+    navBtn('进入网盘|Open my drive|マイドライブへ','files','outline')
+   ),
+   card(
+    h('strong','',t('接下来可以做什么|What you can do next|次にできること')),
+    row(
+     navBtn('配置邮件渠道|Configure email|メール設定','admin/smtp','outline'),
+     navBtn('邀请用户|Invite users|ユーザーを招待','admin/invites','outline'),
+     navBtn('设置默认配额|Default quota|既定の容量','admin/auth','outline'),
+     navBtn('上传第一个文件|Upload first file|最初のファイルをアップロード','files','outline')
+    )
+   )
+  )
+  box.replaceChildren(...kids.filter((x):x is Node=>x instanceof Node))
+ }
+ function show(i:number){
+  stopStep4()
+  if(completionState){renderCompletion();return}
+  runtime.currentStep=i
+  main.classList.toggle('bookend',i===0||i===6)
+  count.textContent=(i+1)+' / 7 · '+t(stages[i])
+  bar.value=i+1
+  const inputs:Child[]=[]
+  steps.replaceChildren(...stages.map((s,n)=>{
+   const li=h('li',n===i?'current':n<i?'complete':'')
+   const label=(n<i?'✓ ':n===i?'● ':'○ ')+t(s)
+   if(n<i&&i!==6)li.append(btn(label,()=>show(n)))
+   else li.append(h('span','',label))
+   li.title=t(s);if(i===n)li.setAttribute('aria-current','step')
+   return li
+  }))
+  if(i===6){
+   completionState={
+    desiredAuth:{registration:progress.registration,approval:progress.approval},
+    desiredBackup:{enabled:progress.backup,intervalHours:progress.intervalHours,retainDays:progress.retainDays},
+    backupEnabled:progress.backup,
+    backupQueued:false,
+    loginFailed:false,
+    loginError:'',
+    failedSettings:[],
+    reconciled:false,
+    ts:Date.now()
+   }
+   renderCompletion()
+   return
+  }
+  if(i===0){
+   const e=input('token','password',runtime.token||'');e.autocomplete='off'
+   e.oninput=()=>{runtime.token=e.value}
+   inputs.push(
+    state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),
+    hint('输入服务器首次启动日志中打印的一次性安装令牌（重启空库服务会生成新令牌并使旧令牌失效）。使用同一有效令牌可从服务器断点恢复已完成步骤。|Enter the one-time setup token from the server startup log (restarting an uninitialized server generates a new token). Using the same valid token resumes your server-saved progress.|サーバーの初回起動ログに表示されたワンタイムトークンを入力してください（再起動すると更新されます）。同じ有効トークンでサーバー保存済みの進捗から再開できます。'),
+    field(labels.token,secretInputRow(e),true)
+   )
+   if(loaded.restored&&progress.step>0){
+    const summary:Data={
+     step:t(stages[progress.step]),
+     ...(progress.siteName?{siteName:progress.siteName}:{}),
+     ...(progress.hardwareProfile?{hardwareProfile:hardwareProfileName(progress.hardwareProfile)}:{}),
+     registration:progress.registration,
+     backup:progress.backup
+    }
+    inputs.push(card(
+     hint('检测到当前标签页的非敏感本地预览（1 小时内有效）。验证有效安装令牌后将以服务器数据库断点为准同步进度；管理员账号与密码从未保存。|Local non-sensitive tab preview found (kept 1 hour). After verifying a valid setup token, server-saved progress takes precedence; admin details are never saved.|このタブに1時間有効のローカルプレビューがあります。有効なトークンを検証するとサーバー保存の進捗が優先されます。'),
+     facts(summary),
+     btn('丢弃本地预览|Discard local preview|ローカルプレビューを破棄',()=>{forgetInstallation();state.refresh()},'outline')
+    ))
+   }
+  }
+  if(i===1){
+   const resumeTarget=Number(runtime.resumeStep||0)
+   if(runtime.serverRestored&&resumeTarget>=2){
+    const summary:Data={
+     step:t(stages[resumeTarget]),
+     ...(progress.siteName?{siteName:progress.siteName}:{}),
+     ...(progress.hardwareProfile?{hardwareProfile:hardwareProfileName(progress.hardwareProfile)}:{}),
+     registration:progress.registration,
+     backup:progress.backup
+    }
+    const envBlocked=!isEnvReady(runtime.checks)
+    const envAlert=envBlocked
+     ?h('p','error snapAlert wrap',t('已恢复断点，但重新核验环境发现阻断项。确认管理员信息后将先进入「默认存储池与环境」修复并重新检查，不会丢失已保存的选项。|Checkpoint restored, but environment re-verification found blocking issues. After re-entering administrator details, you will be taken to Environment check first without losing saved options.|進捗を復元しましたが、環境再検証で必須項目のエラーが見つかりました。管理者情報を入力後、保存済み設定を保ったまま環境チェック画面へ進みます。'))
+     :(progress.backup&&runtime.checks?.backupReady!==true
+      ?h('p','envNotice wrap',t('提示：断点中已勾选定期备份，但当前核验显示独立备份目录不可用；进入第 6 步后可修复并重新核验以保留原计划，或改为暂不开启。|Notice: backups were enabled in your checkpoint, but the backup directory is currently unavailable; in step 6 you can fix and re-check to keep the schedule or skip for now.|注意：前回の進捗で定期バックアップが選択されていましたが、現在バックアップ先が利用できません。ステップ6で修正して再確認するか、無効に変更できます。'))
+      :null)
+    if(envBlocked&&envAlert)envAlert.role='alert'
+    inputs.push(card(
+     h('strong','',t('已从服务器恢复安装进度|Setup progress restored from server|サーバーからセットアップ進捗を復元しました')),
+     hint('已通过同一有效安装令牌恢复已完成步骤与非敏感选项。为保护安全，管理员账号与密码从未保存，重新填写后将直接回到上次断点且不丢失已选选项。|Completed steps and non-sensitive options were restored using the same valid token. Administrator credentials are never saved; re-enter them here to jump right back to your checkpoint.|同じ有効トークンで完了済み手順と非機密設定を復元しました。安全のため管理者情報とパスワードは保存されません。再入力すると選択内容を保ったまま前回の手順へ戻ります。'),
+     envAlert,
+     facts(summary),
+     btn('丢弃已保存进度并重新开始|Discard saved progress and start over|保存済み進捗を破棄して最初から',discardAllProgress,'outline')
+    ))
+   }
+   const uEl=input('username','text',runtime.username||'');uEl.autocomplete='username';uEl.maxLength=64
+   const emEl=input('email','email',runtime.email||'');emEl.autocomplete='email'
+   const dnEl=input('displayName','text',runtime.displayName||'');dnEl.maxLength=80
+   const password=input('password','password',runtime.password||''),confirm=input('confirm','password',runtime.confirm??runtime.password??'')
+   password.autocomplete=confirm.autocomplete='new-password'
+   password.minLength=10;password.maxLength=128;confirm.minLength=10;confirm.maxLength=128
+   const meter=h('meter');meter.max=4
+   const rLen=h('li'),rSame=h('li'),rWeak=h('li'),rMatch=h('li')
+   const rulesList=h('ul','pwRules',rLen,rSame,rWeak,rMatch)
+   const syncAdmin=()=>{
+    runtime.username=uEl.value
+    runtime.email=emEl.value
+    runtime.displayName=dnEl.value
+    runtime.password=password.value
+    runtime.confirm=confirm.value
+    const pw=password.value
+    const chk=checkAdminPassword(pw,uEl.value,emEl.value,dnEl.value)
+    const matchOk=!!pw&&pw===confirm.value
+    const chars=[...pw].length
+    meter.value=Number(chars>=10)+Number(chars>=16)+Number(/[0-9]/.test(pw))+Number(/[^a-zA-Z0-9]/.test(pw))
+    const mark=(li:HTMLElement,ok:boolean,txt:string)=>{li.className=ok?'ok':'';li.textContent=(ok?'✓ ':'○ ')+t(txt)}
+    mark(rLen,chk.lenOk,'长度在 10 至 128 个字符之间|10 to 128 characters|10～128文字')
+    mark(rSame,chk.notSame,'不与用户名、邮箱或显示名称相同|Different from username, email, and display name|ユーザー名・メール・表示名と異なること')
+    mark(rWeak,chk.notWeak,'不使用常见弱密码|Not a common weak password|よく使われる弱いパスワードではないこと')
+    mark(rMatch,matchOk,'两次输入的密码一致|Confirmation matches password|確認用パスワードが一致')
+   }
+   for(const el of [uEl,emEl,dnEl,password,confirm])el.addEventListener('input',syncAdmin)
+   syncAdmin()
+   inputs.push(
+    field(labels.username,uEl,true),
+    hint('支持字母、数字、下划线、点或连字符（1–64 个字符）。|Letters, numbers, underscores, dots, or hyphens (1–64 characters).|英数字・アンダースコア・ドット・ハイフン（1～64文字）。'),
+    field(labels.email,emEl),
+    field(labels.displayName,dnEl),
+    field(labels.password,secretInputRow(password),true),
+    meter,
+    rulesList,
+    field('确认密码|Confirm password|パスワードの確認',secretInputRow(confirm),true),
+    hint('本步骤不提前创建账号也不强制绑定二次验证；所有设置将在最后一步原子提交，二次验证可安装后在「个人设置」自愿开启。|No account is created yet and two-step verification is optional; everything commits atomically on the final step, and 2FA can be enabled later in Settings.|この手順ではまだアカウントを作成せず二段階認証も任意です。最終手順で一括作成されます。')
+   )
+  }
+  if(i===2){
+   const site=input('siteName','text',runtime.siteName||progress.siteName||brand());site.maxLength=80
+   site.oninput=()=>{runtime.siteName=progress.siteName=site.value.trim().slice(0,80);persist();scheduleServerSave()}
+   const detectedHeaders=div(hint('正在读取当前请求来源与转发头…|Reading current request origin and forwarded headers…|リクエスト元と転送ヘッダーを取得中…'))
+   if(runtime.token){
+    void response('/setup/diagnose?check=headers','GET',undefined,{'X-Setup-Token':String(runtime.token)})
+     .then(r=>r.json())
+     .then((d:Data)=>{
+      if(!detectedHeaders.isConnected)return
+      detectedHeaders.replaceChildren(
+       facts({
+        host:d.host||'—',
+        expectedOrigin:d.expectedOrigin||'—',
+        clientIp:d.clientIp||d.remoteAddr||'—',
+        remoteAddr:d.remoteAddr||'—',
+        trustedProxyScope:d.trustedProxyScope||(d.trustedProxyConfigured?'local_loopback_only':'none'),
+        clientIpFromProxy:!!d.clientIpFromProxy,
+        forwardedFor:d.forwardedFor||'—',
+        forwardedProto:d.forwardedProto||'—',
+        forwardedHost:d.forwardedHost||'—'
+       }),
+       hint(d.trustedProxyConfigured
+        ?'当前已启用站内回环代理信任（DRIVE_TRUST_LOCAL_PROXY=1）：仅采信来自 127.0.0.1/::1 受信代理的单一规范化 X-Forwarded-For，直连、外部代理及多值伪造头一律忽略（外部可信代理 CIDR 待 ADR 0009 签批）；代理诊断失败项不阻止继续安装，但会在仪表盘显示提醒。|In-stack loopback proxy trust (DRIVE_TRUST_LOCAL_PROXY=1) is enabled: only a single normalized X-Forwarded-For from 127.0.0.1/::1 is accepted; direct, external-proxy, and multi-value forged headers remain ignored (external proxy CIDRs await ADR 0009). Proxy diagnostic failures do not block setup, and will show a warning on the Dashboard.|内部ループバック代理信頼（DRIVE_TRUST_LOCAL_PROXY=1）有効：127.0.0.1/::1 の単一正規化 X-Forwarded-For のみ採用し、直接・外部代理・複数値の偽装ヘッダーは無視します（外部代理CIDRは ADR 0009 待ち）。プロキシ診断の失敗はインストールを妨げませんがダッシュボードに警告を表示します。'
+        :'当前首版按本地回环 DRIVE_ORIGIN 与直连地址校验（未启用站内回环代理信任且未批准外部可信代理 CIDR 前忽略伪造 X-Forwarded-For）；代理诊断失败项不阻止继续安装，但会在仪表盘显示提醒。|First release validates against local DRIVE_ORIGIN and direct peer (untrusted X-Forwarded-For is ignored unless in-stack local proxy trust is enabled; external proxy CIDRs await ADR 0009). Proxy diagnostic failures do not block setup, and will show a warning on the Dashboard.|初版はローカル DRIVE_ORIGIN と直接接続元で検証し（内部代理信頼が無効かつ外部代理CIDR未承認のため X-Forwarded-For は無視）、プロキシ診断の失敗はインストールを妨げませんがダッシュボードに警告を表示します。')
+      )
+     })
+     .catch(()=>{
+      if(detectedHeaders.isConnected)detectedHeaders.replaceChildren(hint('暂未自动读取到请求头摘要，可点击下方「运行代理诊断」完整核验。|Could not auto-read request headers; run Proxy diagnostics below for full checks.|ヘッダー概要を自動取得できませんでした。下のプロキシ診断を実行してください。'))
+     })
+   }
+   inputs.push(
+    field(labels.siteName,site,true),
+    hint('当前浏览器访问地址（由本地服务器与反向代理决定）：|Current browser origin (determined by local server and reverse proxy):|現在のアクセス先オリジン（サーバーとプロキシにより決定）：'),
+    h('code','wrap',location.origin),
+    detectedHeaders
+   )
+   const result=div()
+   inputs.push(btn('检查同源连接|Check same-origin connection|接続確認',async()=>{
+    const status=await api('/setup')
+    if(status.installed!==false){
+     await detectInstalled()
+     return
+    }
+    result.replaceChildren(hint('站点接口同源可访问。|Same-origin site endpoint is reachable.|同一オリジンで接続できました。'))
+   },'outline'),result)
+  }
+  let envHost:HTMLElement|null=null
+  let hwPanel:ReturnType<typeof hardwarePanel>|null=null
+  const recheckFromServer=async(translate403=true)=>{
+   try{
+    runtime.checks=await post('/setup/check',{token:runtime.token})
+    return true
+   }catch(e){
+    if(e instanceof ApiError&&e.status===403){
+     if(await detectInstalled())return false
+     if(translate403)throw Error(t('安装令牌已失效（可能因服务器重启），请返回第 1 步输入最新令牌。|Setup token is no longer valid (the server may have restarted). Return to step 1 to enter the latest token.|トークンが無効です（サーバーが再起動した可能性があります）。ステップ1で最新トークンを入力してください。'))
+    }
+    throw e
+   }
+  }
+  const renderStep4Panel=()=>{
+   if(!envHost)return
+   envHost.replaceChildren(storageOverview(runtime.checks,async()=>{
+    const ok=await recheckFromServer(true)
+    if(!ok||!main.isConnected)return
+    renderStep4Panel()
+    hwPanel?.update(runtime.checks?.hardwareProfile,{profileId:progress.hardwareProfile,benchSkipped:progress.benchSkipped})
+    const focusBtn=envHost?.querySelector<HTMLElement>('[data-recheck-env="1"]')
+    if(focusBtn?.isConnected)focusBtn.focus()
+   }))
+  }
+  if(i===3){
+   envHost=div()
+   renderStep4Panel()
+   step4Ctrl=new AbortController()
+   if(signal?.aborted)step4Ctrl.abort()
+   hwPanel=hardwarePanel({
+    mode:'setup',
+    canControl:true,
+    initialData:runtime.checks?.hardwareProfile,
+    headers:()=>({'X-Setup-Token':String(runtime.token||'')}),
+    selectedProfile:progress.hardwareProfile||undefined,
+    benchSkipped:progress.benchSkipped,
+    signal:step4Ctrl.signal,
+    onStateChange:(view,sel)=>{
+     if(runtime.checks&&typeof runtime.checks==='object')runtime.checks.hardwareProfile=view
+     const nextProf=validHwProfile(sel.profileId)
+     const changed=progress.hardwareProfile!==nextProf||progress.benchSkipped!==sel.benchSkipped
+     progress.hardwareProfile=nextProf
+     progress.benchSkipped=!!sel.benchSkipped
+     if(changed){
+      persist()
+      scheduleServerSave()
+     }
+    }
+   })
+   const resumeAfter=Number(runtime.resumeAfterEnv||0)
+   if(resumeAfter>3&&resumeAfter<=5){
+    inputs.push(h('p','envNotice wrap',t('修复阻断项并重新检查通过后，点击「下一步」将直接返回断点步骤：|After fixing blocking issues and passing the re-check, clicking Next will return directly to your checkpoint step: |必須項目を修正して再チェックに合格すると、「次へ」で前回の手順へ戻ります：')+t(stages[resumeAfter])))
+   }
+   inputs.push(
+    envHost,
+    hwPanel.el,
+    hint('点击「下一步」时会再次向服务器核验全部环境检查项（不会自动触发磁盘测速）；任一阻断项失败将阻止继续安装。|Clicking Next re-verifies all environment checks with the server (without auto-running disk benchmarks); any failed blocking check prevents continuing.|「次へ」を押すとサーバーで環境チェックを再検証します（ディスク計測は自動実行しません）。必須項目が不合格の場合は続行できません。')
+   )
+  }
+  if(i===4){
+   inputs.push(
+    hint('默认使用内置人机验证，无需外部服务。|Built-in verification is enabled by default and requires no external service.|内蔵の人為確認を使用するため、外部サービスは不要です。'),
+    field(labels.registration,input('registration','checkbox',progress.registration)),
+    field('新用户需审核|Require approval|登録を承認制にする',input('approval','checkbox',progress.approval)),
+    hint('默认关闭公开注册（仅限邀请）。管理员与超级管理员均自愿开启二次验证。|Public registration is off by default (invite-only). Two-step verification is optional for administrators.|初期設定では公開登録オフ（招待制）です。管理者の二段階認証は任意です。')
+   )
+  }
+  let step6Yes:HTMLInputElement|null=null
+  let step6No:HTMLInputElement|null=null
+  if(i===5){
+   const backupReady=runtime.checks?.backupReady===true
+   const backupSameDisk=runtime.checks?.backupSameDisk===true
+   const backupItem=envCheckList(runtime.checks).find(c=>c.id==='backup_dir')
+   const backupDetail=backupItem?backupCheckDetail(backupItem.code,(backupItem.facts&&typeof backupItem.facts==='object'?backupItem.facts:{}) as Data):''
+   const recheckStep6=btn('重新核验环境|Re-check environment|環境を再確認',async()=>{
+    const ok=await recheckFromServer()
+    if(!ok||!main.isConnected)return
+    show(5)
+    const focusBtn=box.querySelector<HTMLElement>('[data-recheck-env="1"]')
+    if(focusBtn?.isConnected)focusBtn.focus()
+   },'outline')
+   recheckStep6.dataset.recheckEnv='1'
+   if(!isEnvReady(runtime.checks)){
+    const alertBox=h('p','error snapAlert wrap',t('✕ 当前环境检查存在阻断项，完成安装前须先修复并通过核验。|✕ Blocking environment checks are currently failing; fix and verify them before completing setup.|✕ 必須の環境チェックに不合格の項目があります。完了前に修正して再確認してください。'))
+    alertBox.role='alert'
+    inputs.push(alertBox,h('div','row envActions',btn('前往环境检查|Open environment check|環境チェックへ',()=>{runtime.resumeAfterEnv=5;show(3)},'outline'),recheckStep6))
+   }
+   if(!backupReady&&progress.backup){
+    const changedAlert=h('p','error snapAlert wrap',t('断点中已选择「开启定期备份」，但当前核验显示独立备份目录不可用。请先在服务器修复后点击「重新核验环境」保留原备份计划，或选择下方「暂不开启」继续安装。|Your checkpoint had scheduled backups enabled, but the backup directory is now unavailable. Fix it on the server and click Re-check environment to keep your schedule, or choose Skip for now.|進捗では定期バックアップが有効でしたが、現在バックアップ先が利用できません。サーバー側を修正して「環境を再確認」すると元の予定を保持できます。または「今は有効にしない」を選択してください。')+(backupDetail?' '+backupDetail:''))
+    changedAlert.role='alert'
+    inputs.push(changedAlert)
+   }else if(backupReady&&backupSameDisk){
+    inputs.push(h('p','envNotice wrap',t('! 同盘提示：备份目录与默认存储池位于同一文件系统，同盘只能防误操作，无法防止整盘故障。|! Same-disk notice: the backup directory shares the same filesystem as the default pool; same-disk copies protect against accidental deletion only, not disk failure.|! 同一ディスクの注意：バックアップ先は既定ストレージプールと同一ファイルシステムです。誤操作のみ防げますが、ディスク故障は防げません。')))
+   }
+   const yes=input('plan','radio','on'),no=input('plan','radio','off')
+   step6Yes=yes;step6No=no
+   yes.disabled=!backupReady
+   yes.checked=backupReady&&progress.backup;no.checked=!yes.checked
+   const options=div(
+    card(
+     field('开启定期备份（推荐）|Schedule backups (recommended)|定期バックアップを有効化（推奨）',yes),
+     backupReady
+      ?hint('逻辑快照可帮助恢复误删的数据。同机备份无法防止整机丢失，请另行妥善保管主密钥。|Snapshots help recover from accidental deletion. Local copies cannot protect against total server loss; keep the master key safely backed up separately.|スナップショットで誤削除から復旧できます。同一サーバーの紛失には対応できないため、マスターキーは別に保管してください。')
+      :(backupDetail?h('p','muted wrap',backupDetail):hint('当前未配置独立的服务器备份目录，暂无法在此开启。请先在服务器挂载独立的 0700 备份目录并点击「重新核验环境」，或安装后在「管理后台 -> 存储与灾备」随时开启。|No separate server backup directory is configured yet. Mount an isolated 0700 backup directory and click Re-check environment, or enable backups later in Admin → Storage and recovery.|独立したサーバーバックアップ先が未設定のため現在は有効化できません。独立した0700の保存先を設定して「環境を再確認」するか、完了後に管理画面で有効にしてください。')),
+     isEnvReady(runtime.checks)?h('div','row envActions',recheckStep6):null
+    ),
+    card(field('暂不开启|Skip for now|今は有効にしない',no))
+   )
+   options.setAttribute('role','radiogroup')
+   options.setAttribute('aria-label',t(stages[5]))
+   const schedule=div(
+    numberField('intervalHours','备份间隔（小时）|Interval (hours)|間隔（時間）',progress.intervalHours,1,168),
+    numberField('retainDays','保留天数|Retention (days)|保持日数',progress.retainDays,1,365)
+   )
+   const sync=()=>{schedule.hidden=!yes.checked;schedule.querySelectorAll('input').forEach(e=>e.disabled=!yes.checked)}
+   yes.onchange=no.onchange=sync;sync()
+   inputs.push(
+    options,
+    schedule,
+    hint('提交后将再次核验环境、原子创建超级管理员账号、清理安装断点、自动登录并应用上述安全与备份设置。|Submitting re-verifies the environment, atomically creates the super administrator, clears the setup checkpoint, signs in, and applies the selected security and backup policies.|送信時に環境を再確認し、最高管理者を原子的に作成して進捗を消去し、ログイン後に設定を適用します。')
+   )
+  }
+  let recoverRow:HTMLElement|null=null
+  const submitLabel=i===5?'完成安装|Complete setup|セットアップを完了'
+   :(i===1&&runtime.serverRestored&&Number(runtime.resumeStep)>=2?'确认并返回断点|Continue to checkpoint|前回の手順へ戻る':next)
+  const f=form(submitLabel,async v=>{
+   recoverRow?.remove();recoverRow=null
+   if(i===0){
+    const tok=String(v.token||'').trim()
+    try{
+     const res=await post('/setup/check',{token:tok})
+     runtime.checks=res
+     runtime.token=tok
+     applyServerProgress(res.progress)
+     if(!res.progress){
+      const synced=await saveServerProgress(1)
+      if(!synced)return
+      progress.step=1
+      persist()
+     }
+    }catch(e){
+     if(e instanceof ApiError&&e.status===403){
+      if(await detectInstalled())return
+      throw Error(t('无法验证安装令牌，请核对服务器最新启动日志后重试。|Could not verify the setup token. Check the latest server startup log and retry.|セットアップトークンを確認できません。最新のサーバー起動ログを確認して再試行してください。'))
+     }
+     throw e
+    }
+    show(1)
+    return
+   }
+   if(i===1){
+    const uname=String(v.username||'').trim()
+    const emailVal=String(v.email||'').trim()
+    const displayVal=String(v.displayName||'').trim()
+    const pw=String(v.password||''),cf=String(v.confirm||'')
+    Object.assign(runtime,{username:uname,email:emailVal,displayName:displayVal,password:pw,confirm:cf})
+    if(!usernameRe.test(uname))throw Error(t('用户名需为 1 至 64 个字母、数字、下划线、点或连字符。|Username must be 1–64 letters, numbers, underscores, dots, or hyphens.|ユーザー名は1～64文字の英数字・_・.・-で入力してください。'))
+    const chk=checkAdminPassword(pw,uname,emailVal,displayVal)
+    if(!chk.ok)throw Error(t('密码需为 10 至 128 个字符，且不得与用户名/邮箱/显示名称相同或使用常见弱密码。|Use 10–128 characters, distinct from username/email/display name, and avoid common weak passwords.|10～128文字で、ユーザー名・メール・表示名と異なる安全なパスワードを設定してください。'))
+    if(pw!==cf)throw Error(t('两次输入的密码不一致|Passwords do not match|確認用パスワードが一致しません'))
+    const targetStep=Number(runtime.resumeStep)>=2?Number(runtime.resumeStep):2
+    const nextStep=Math.max(progress.step,targetStep)
+    try{
+     const synced=await saveServerProgress(nextStep)
+     if(!synced)return
+    }catch(e){
+     if(e instanceof ApiError&&e.status===403){
+      if(await detectInstalled())return
+      recoverRow=row(btn('返回第 1 步重新验证令牌|Return to step 1 for token|ステップ1へ戻る',()=>show(0),'outline'))
+      f.append(recoverRow)
+      throw Error(t('安装令牌已失效（可能因服务器重启），请返回第 1 步输入最新令牌。|Setup token is no longer valid (the server may have restarted). Return to step 1 to enter the latest token.|トークンが無効です（サーバーが再起動した可能性があります）。ステップ1で最新トークンを入力してください。'))
+     }
+     if(e instanceof ApiError&&e.status===409){
+      recoverRow=row(btn('刷新服务器进度|Reload server progress|サーバー進捗を再取得',async()=>{
+       const ok=await recheckFromServer()
+       if(!ok||!main.isConnected)return
+       applyServerProgress(runtime.checks?.progress)
+       show(1)
+      },'outline'))
+      f.append(recoverRow)
+     }
+     throw e
+    }
+    let destStep=targetStep
+    if(targetStep>=3){
+     try{
+      const ok=await recheckFromServer(false)
+      if(!ok)return
+     }catch(e){
+      if(e instanceof ApiError&&e.status===403){
+       recoverRow=row(btn('返回第 1 步重新验证令牌|Return to step 1 for token|ステップ1へ戻る',()=>show(0),'outline'))
+       f.append(recoverRow)
+       throw Error(t('安装令牌已失效（可能因服务器重启），请返回第 1 步输入最新令牌。|Setup token is no longer valid (the server may have restarted). Return to step 1 to enter the latest token.|トークンが無効です（サーバーが再起動した可能性があります）。ステップ1で最新トークンを入力してください。'))
+      }
+      throw e
+     }
+     if(!isEnvReady(runtime.checks)&&targetStep>3){
+      runtime.resumeAfterEnv=targetStep
+      destStep=3
+     }else runtime.resumeAfterEnv=0
+    }else runtime.resumeAfterEnv=0
+    runtime.resumeStep=0
+    runtime.serverRestored=false
+    progress.step=nextStep
+    const saved=persist()
+    show(destStep)
+    if(!saved)box.prepend(hint('当前浏览器限制了会话存储，进度仍已保存在服务器数据库（使用同一有效令牌可恢复）。|Session storage is unavailable, but progress is saved on the server for this token.|セッションストレージは無効ですが、進捗はサーバーに保存されています。'))
+    return
+   }
+   if(i===2){
+    const sn=String(v.siteName||'').trim().slice(0,80)
+    if(!sn)throw Error(t('请输入站点名称|Enter a site name|サイト名を入力してください'))
+    runtime.siteName=progress.siteName=sn
+   }
+   if(i===3){
+    if(hwPanel?.isRunning()){
+     throw Error(t('磁盘基准测试正在执行中，请等待测速完成或点击「取消测速」后再继续下一步。|A disk benchmark is currently running. Wait for it to finish or click Cancel benchmark before continuing.|ディスクベンチマークを実行中です。完了を待つか「計測を中止」してから次へ進んでください。'))
+    }
+    if(hwPanel){
+     const sel=hwPanel.selected()
+     progress.hardwareProfile=validHwProfile(sel.profileId)
+     progress.benchSkipped=!!sel.benchSkipped
+    }
+    try{
+     const ok=await recheckFromServer(false)
+     if(!ok)return
+    }catch(e){
+     if(e instanceof ApiError&&e.status===403){
+      recoverRow=row(btn('返回第 1 步重新验证令牌|Return to step 1 for token|ステップ1へ戻る',()=>show(0),'outline'))
+      f.append(recoverRow)
+      throw Error(t('安装令牌已失效（可能因服务器重启），请返回第 1 步输入最新令牌。|Setup token is no longer valid (the server may have restarted). Return to step 1 to enter the latest token.|トークンが無効です（サーバーが再起動した可能性があります）。ステップ1で最新トークンを入力してください。'))
+     }
+     throw e
+    }
+    renderStep4Panel()
+    hwPanel?.update(runtime.checks?.hardwareProfile,{profileId:progress.hardwareProfile,benchSkipped:progress.benchSkipped})
+    if(!isEnvReady(runtime.checks)){
+     throw Error(t('存在未通过的阻断性环境检查，请按上方说明修复并点击「重新检查环境」通过后再继续。|Blocking environment checks have not passed. Follow the steps above and pass the re-check before continuing.|必須の環境チェックに不合格の項目があります。上記の手順で修正して再チェックに合格してから続行してください。'))
+    }
+   }
+   if(i===4){progress.registration=!!v.registration;progress.approval=!!v.approval}
+   if(i===5){
+    if(saveTimer){clearTimeout(saveTimer);saveTimer=0}
+    try{
+     const ok=await recheckFromServer(false)
+     if(!ok)return
+    }catch(e){
+     if(e instanceof ApiError&&e.status===403){
+      recoverRow=row(btn('返回第 1 步重新验证令牌|Return to step 1 for token|ステップ1へ戻る',()=>show(0),'outline'))
+      f.append(recoverRow)
+      throw Error(t('安装令牌已失效（可能因服务器重启），请返回第 1 步输入最新令牌。|Setup token is no longer valid (the server may have restarted). Return to step 1 to enter the latest token.|トークンが無効です（サーバーが再起動した可能性があります）。ステップ1で最新トークンを入力してください。'))
+     }
+     throw e
+    }
+    if(!isEnvReady(runtime.checks)){
+     runtime.resumeAfterEnv=5
+     recoverRow=row(btn('前往环境检查|Open environment check|環境チェックへ',()=>show(3),'outline'))
+     f.append(recoverRow)
+     throw Error(t('环境核验发现阻断项，已阻止提交安装。请前往第 4 步查看失败原因并修复后重试。|Blocking environment checks failed; installation was halted. Open step 4 to review and fix before retrying.|必須の環境チェックに不合格の項目があるため送信を停止しました。ステップ4で原因を確認・修正して再試行してください。'))
+    }
+    const backupReady=runtime.checks?.backupReady===true
+    if(v.plan==='on'&&!backupReady){
+     progress.backup=true
+     persist()
+     show(5)
+     return
+    }
+    progress.backup=backupReady&&v.plan==='on'
+    if(progress.backup){progress.intervalHours=Number(v.intervalHours)||24;progress.retainDays=Number(v.retainDays)||14}
+    progress.step=5
+    persist()
+    await saveServerProgress(5).catch(()=>{})
+    if(completionState)return
+    if(!progress.backup&&!(await confirmSkipBackup()))return
+    if(saveTimer){clearTimeout(saveTimer);saveTimer=0}
+    saveEpoch++
+    await inflightProgressOp
+    if(completionState)return
+    const {username,password,email,displayName,token:setupTok}=runtime
+    if(!setupTok||!username||!password){
+     recoverRow=row(btn('返回第 1 步|Back to step 1|ステップ1へ',()=>show(0),'outline'),btn('返回修改管理员信息|Edit administrator|管理者情報を修正',()=>show(1),'outline'))
+     f.append(recoverRow)
+     throw Error(t('缺少安装令牌或管理员信息，请返回对应步骤核对后再提交。|Setup token or administrator details are missing. Return to the earlier step and try again.|トークンまたは管理者情報が不足しています。前の手順を確認してください。'))
+    }
+    const siteName=(runtime.siteName||progress.siteName||brand()).trim()
+    const desiredAuth={registration:progress.registration,approval:progress.approval}
+    const desiredBackup={enabled:progress.backup,intervalHours:progress.intervalHours,retainDays:progress.retainDays}
+    let result:Data
+    try{
+     result=await post('/setup',{username,password,email,displayName,token:setupTok,siteName,locale:lang()==='zh'?'zh-CN':lang(),...(validHwProfile(progress.hardwareProfile)?{hardwareProfile:validHwProfile(progress.hardwareProfile)}:{}),benchSkipped:!!progress.benchSkipped})
+    }catch(e){
+     if((e instanceof ApiError&&(e.status===403||e.status===502||e.status===504))||e instanceof TypeError){
+      if(await detectInstalled({desiredAuth,desiredBackup}))return
+     }
+     if(e instanceof ApiError&&e.status===400){
+      recoverRow=row(btn('返回修改管理员信息|Edit administrator details|管理者情報を修正',()=>show(1),'outline'))
+      f.append(recoverRow)
+     }else if(e instanceof ApiError&&e.status===503){
+      runtime.resumeAfterEnv=5
+      recoverRow=row(btn('前往环境检查|Open environment check|環境チェックへ',()=>show(3),'outline'))
+      f.append(recoverRow)
+     }
+     throw e
+    }
+    state.site.installed=true;state.site.siteName=siteName
+    forgetInstallation()
+    const baseOutcome:SetupOutcome={
+     desiredAuth,
+     desiredBackup,
+     backupEnabled:false,
+     backupQueued:false,
+     loginFailed:false,
+     loginError:'',
+     failedSettings:[],
+     reconciled:true,
+     ts:Date.now()
+    }
+    saveOutcome(baseOutcome)
+    if(location.pathname!=='/'||location.search)history.replaceState(null,'','/')
+    box.replaceChildren(hint('超级管理员已创建，正在登录并应用设置…|Administrator created. Signing in and applying settings…|管理者を作成しました。ログインして設定を適用中…'))
+    try{
+     const user=await post('/login',{username,password})
+     if(!user.id||user.role!=='superadmin'||user.id!==result.id)throw Error(t('请重新登录|Sign in again|再ログインしてください'))
+     state.user=await api('/me')
+     syncTheme()
+    }catch(e){
+     try{state.site=await api('/setup')}catch{}
+     completionState={...baseOutcome,loginFailed:true,loginError:message(e),reconciled:false}
+     saveOutcome(completionState)
+     state.refresh()
+     return
+    }
+    const backupPatchValues:Data=desiredBackup.enabled?desiredBackup:{enabled:false}
+    const failedSettings=await applySettingsBatch([
+     {section:'auth',values:desiredAuth},
+     {section:'backup',values:backupPatchValues}
+    ])
+    const backupEnabled=desiredBackup.enabled&&!failedSettings.some(x=>x.section==='backup')
+    let backupQueued=false,backupReadySnapshot=false,backupSnapshotId='',firstBackupError=''
+    if(backupEnabled){
+     const q=await queueFirstBackupIfNone()
+     backupQueued=q.queued
+     backupReadySnapshot=q.ready
+     backupSnapshotId=q.id||''
+     firstBackupError=q.error||''
+    }
+    try{state.site=await api('/setup')}catch{}
+    document.title=brand()
+    completionState={
+     ...baseOutcome,
+     backupEnabled,
+     backupQueued,
+     backupReadySnapshot,
+     ...(backupSnapshotId?{backupSnapshotId}:{}),
+     ...(firstBackupError?{firstBackupError}:{}),
+     failedSettings,
+     reconciled:true
+    }
+    saveOutcome(completionState)
+    state.refresh()
+    return
+   }
+   const resumeTo=i===3&&Number(runtime.resumeAfterEnv)>3?Number(runtime.resumeAfterEnv):0
+   const to=resumeTo||i+1
+   const nextStep=Math.max(progress.step,to)
+   try{
+    const synced=await saveServerProgress(nextStep)
+    if(!synced)return
+   }catch(e){
+    if(e instanceof ApiError&&e.status===403){
+     if(await detectInstalled())return
+     recoverRow=row(btn('返回第 1 步重新验证令牌|Return to step 1 for token|ステップ1へ戻る',()=>show(0),'outline'))
+     f.append(recoverRow)
+     throw Error(t('安装令牌已失效（可能因服务器重启），请返回第 1 步输入最新令牌。|Setup token is no longer valid (the server may have restarted). Return to step 1 to enter the latest token.|トークンが無効です（サーバーが再起動した可能性があります）。ステップ1で最新トークンを入力してください。'))
+    }
+    if(e instanceof ApiError&&e.status===409){
+     recoverRow=row(btn('刷新服务器进度|Reload server progress|サーバー進捗を再取得',async()=>{
+      const ok=await recheckFromServer()
+      if(!ok||!main.isConnected)return
+      applyServerProgress(runtime.checks?.progress)
+      show(i)
+     },'outline'))
+     f.append(recoverRow)
+    }
+    throw e
+   }
+   if(resumeTo)runtime.resumeAfterEnv=0
+   progress.step=nextStep
+   const saved=persist()
+   show(to)
+   if(!saved)box.prepend(hint('当前浏览器限制了会话存储，进度仍已保存在服务器数据库（使用同一有效令牌可恢复）。|Session storage is unavailable, but progress is saved on the server for this token.|セッションストレージは無効ですが、進捗はサーバーに保存されています。'))
+  },...inputs)
+  if(i===4)f.addEventListener('change',()=>{
+   progress.registration=(f.elements.namedItem('registration') as HTMLInputElement).checked
+   progress.approval=(f.elements.namedItem('approval') as HTMLInputElement).checked
+   persist()
+   scheduleServerSave()
+  })
+  if(i===5){
+   const syncBackupDraft=(ev:Event)=>{
+    const readyNow=runtime.checks?.backupReady===true
+    if(readyNow||ev.target===step6No){
+     progress.backup=readyNow&&!!step6Yes?.checked
+    }
+    for(const name of ['intervalHours','retainDays'] as const){
+     const el=f.elements.namedItem(name) as HTMLInputElement
+     if(el&&el.value&&el.validity.valid)progress[name]=el.valueAsNumber
+    }
+    persist()
+    scheduleServerSave()
+   }
+   f.addEventListener('change',syncBackupDraft)
+   f.addEventListener('input',syncBackupDraft)
+  }
+  f.autocomplete='off'
+  const extra=i===2?[proxyDiagnostics('/setup/diagnose',()=>({'X-Setup-Token':String(runtime.token||'')}),saveProxyWarn)]:[]
+  box.replaceChildren(
+   title(stages[i]),
+   f,
+   ...extra,
+   saveNote,
+   row(i?btn(back,()=>show(i-1),'outline'):'',(i>0||loaded.restored)?btn(clear,discardAllProgress,'outline'):'')
+  )
+ }
+ if(completionState){
+  renderCompletion()
+  return main
+ }
+ if(fromUrlToken){
+  box.replaceChildren(title(stages[0]),hint('正在验证安装令牌并检查服务器断点进度…|Verifying setup token and checking server progress…|トークンを検証し、サーバーの進捗を確認中…'))
+  void (async()=>{
+   try{
+    const res=await post('/setup/check',{token:String(runtime.token||'')})
+    if(!main.isConnected)return
+    runtime.checks=res
+    applyServerProgress(res.progress)
+    if(!res.progress){
+     const synced=await saveServerProgress(1)
+     if(!synced||!main.isConnected)return
+     progress.step=1
+     persist()
+    }
+    if(!main.isConnected||completionState)return
+    show(1)
+   }catch(e){
+    if(!main.isConnected)return
+    if(e instanceof ApiError&&e.status===403&&await detectInstalled())return
+    show(0)
+    box.prepend(h('p','error snapAlert',message(e)))
+   }
+  })()
+  return main
+ }
+ const startStep=typeof runtime.currentStep==='number'&&runtime.currentStep>=0&&runtime.currentStep<=5?runtime.currentStep:0
+ show(startStep)
+ return main
+}

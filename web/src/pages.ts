@@ -1,0 +1,866 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import {h, lang, pref, state, t, img, field, input, div, row, card, title, btn, hint, modal, ask, fail, message, refresh, brand, link, date, pages, defaultBrandLogo, defaultFavicon, safeAssetURL, siteLogoSrc, syncBrandIcons, type Child} from './ui'
+import {api, del, response, type Data} from './api'
+
+export type PageLang='zh'|'en'|'ja'
+export function normalizeLangCode(raw:unknown):PageLang{
+ const s=String(raw||'').toLowerCase()
+ if(s.startsWith('en'))return 'en'
+ if(s.startsWith('ja'))return 'ja'
+ return 'zh'
+}
+function pickLang(l:PageLang,s:string){
+ const parts=s.split('|')
+ return parts.length===3?parts[l==='en'?1:l==='ja'?2:0]:s
+}
+const pageLangNames:Record<PageLang,string>={zh:'简体中文',en:'English',ja:'日本語'}
+const safeInternalPages=new Set(['/privacy','/terms','/about','/operator'])
+
+function applyPlainVars(text:string,vars?:Record<string,string>):string{
+ if(!vars)return text
+ return text.replace(/\{(site|contact)\}/g,(m,k)=>Object.hasOwn(vars,k)?vars[k]:m)
+}
+
+// Construct a safe Markdown subset strictly from text nodes. No raw HTML, scripts, images, or unsafe links (LEG-07).
+function inline(line:string,el:HTMLElement,stats:{ignored:number},vars?:Record<string,string>){
+ if(/<\/?[a-z][^>]*>/i.test(line))stats.ignored++
+ for(const part of line.split(/(!\[[^\]]*\]\([^)]+\)|\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|`[^`]+`)/g)){
+  if(!part)continue
+  const imgMatch=/^!\[([^\]]*)\]\(([^)]+)\)$/.exec(part)
+  if(imgMatch){
+   stats.ignored++
+   if(imgMatch[1])el.append(applyPlainVars(imgMatch[1],vars))
+   continue
+  }
+  const linkMatch=/^\[([^\]]+)\]\(([^)]+)\)$/.exec(part)
+  if(linkMatch){
+   const label=applyPlainVars(linkMatch[1],vars),href=linkMatch[2].trim()
+   if(/^https:\/\/[^\s]+$/i.test(href)){
+    const a=h('a','',label+' ↗')
+    a.href=href;a.rel='noopener noreferrer nofollow';a.target='_blank'
+    el.append(a)
+   }else if(/^mailto:[^\s@]+@[^\s@]+\.[^\s@]+$/i.test(href)){
+    const a=h('a','',label);a.href=href;el.append(a)
+   }else if(safeInternalPages.has(href)){
+    const a=h('a','',label);a.href='#/'+href.slice(1);el.append(a)
+   }else{
+    stats.ignored++
+    el.append(label)
+   }
+   continue
+  }
+  if(part.startsWith('**')&&part.endsWith('**')&&part.length>4)el.append(h('strong','',applyPlainVars(part.slice(2,-2),vars)))
+  else if(part.startsWith('`')&&part.endsWith('`')&&part.length>2)el.append(h('code','',applyPlainVars(part.slice(1,-1),vars)))
+  else el.append(applyPlainVars(part,vars))
+ }
+}
+export function markdownWithStats(source:string,contentLang?:PageLang,vars?:Record<string,string>):{el:HTMLElement;ignoredCount:number}{
+ const article=h('article','wrap stack')
+ if(contentLang)article.lang=contentLang==='zh'?'zh-CN':contentLang
+ const stats={ignored:0}
+ let code:HTMLElement|undefined,ul:HTMLElement|undefined,ol:HTMLElement|undefined
+ for(const line of source.split(/\r?\n/)){
+  if(line.startsWith('```')){
+   ul=undefined;ol=undefined
+   if(code)code=undefined
+   else{code=h('pre','wrap');code.tabIndex=0;article.append(code)}
+   continue
+  }
+  if(code){code.append(applyPlainVars(line,vars)+'\n');continue}
+  if(/^[-*] /.test(line)){
+   ol=undefined
+   if(!ul){ul=h('ul');article.append(ul)}
+   const li=h('li');inline(line.slice(2),li,stats,vars);ul.append(li);continue
+  }
+  if(/^\d+\. /.test(line)){
+   ul=undefined
+   if(!ol){ol=h('ol');article.append(ol)}
+   const li=h('li');inline(line.replace(/^\d+\. /,''),li,stats,vars);ol.append(li);continue
+  }
+  ul=undefined;ol=undefined
+  if(!line.trim())continue
+  if(/^---+$/.test(line.trim())){article.append(h('hr'));continue}
+  if(/^> ?/.test(line)){
+   const bq=h('blockquote');inline(line.replace(/^> ?/,''),bq,stats,vars);article.append(bq);continue
+  }
+  const heading=/^(#{1,4}) /.exec(line)
+  const level=heading?Math.min(4,heading[1].length+1):0
+  const el=level?h(level===2?'h2':level===3?'h3':'h4'):h('p')
+  inline(line.slice(heading?.[0].length||0),el,stats,vars);article.append(el)
+ }
+ return {el:article,ignoredCount:stats.ignored}
+}
+export function markdown(source:string,contentLang?:PageLang){
+ return markdownWithStats(source,contentLang).el
+}
+export function siteText(k:string){
+ const v=state.site[k]
+ if(typeof v==='string')return v
+ if(!v||typeof v!=='object')return ''
+ const fb=normalizeLangCode(state.site?.locale)
+ for(const l of [normalizeLangCode(lang()),fb,'zh','en','ja'] as PageLang[]){
+  if(v[l])return String(v[l])
+ }
+ return ''
+}
+export function resolveLocalizedPage(data:Data,readLang:PageLang){
+ const titles=(data.titles&&typeof data.titles==='object'?data.titles:{}) as Data
+ const bodies=(data.bodies&&typeof data.bodies==='object'?data.bodies:{}) as Data
+ const fb=normalizeLangCode(data.fallbackLocale||state.site?.locale)
+ const order:PageLang[]=[]
+ for(const l of [readLang,fb,'zh','en','ja'] as PageLang[]){
+  if(!order.includes(l))order.push(l)
+ }
+ let resolvedTitle='',resolvedBody='',bodyLang:PageLang|''=''
+ for(const l of order){if(typeof titles[l]==='string'&&titles[l].trim()){resolvedTitle=titles[l].trim();break}}
+ for(const l of order){if(typeof bodies[l]==='string'&&bodies[l].trim()){resolvedBody=bodies[l];bodyLang=l;break}}
+ const legacyTitle=typeof data.legacyTitle==='string'?data.legacyTitle:typeof data.title==='string'&&!resolvedTitle?data.title:''
+ const legacyBody=typeof data.legacyBody==='string'?data.legacyBody:typeof data.body==='string'&&!resolvedBody?data.body:''
+ const hasMultiBodies=Object.values(bodies).some(v=>typeof v==='string'&&v.trim()!=='')
+ const hasMultiTitles=Object.values(titles).some(v=>typeof v==='string'&&v.trim()!=='')
+ let isLegacy=false
+ if(!resolvedTitle)resolvedTitle=legacyTitle
+ if(!resolvedBody&&!hasMultiBodies&&legacyBody){resolvedBody=legacyBody;isLegacy=true}
+ else if(!hasMultiBodies&&!hasMultiTitles&&(legacyTitle||legacyBody)){isLegacy=true}
+ const isFallback=Boolean(bodyLang&&bodyLang!==readLang)
+ return {title:resolvedTitle,body:resolvedBody,bodyLang,isFallback,isLegacy}
+}
+const providerDisplay:Record<string,string>={
+ oauth2:'OAuth2|OAuth2|OAuth2',
+ oidc:'OIDC|OIDC|OIDC',
+ wechat:'微信扫码|WeChat QR|WeChat QR',
+ 'wechat-in':'微信|WeChat|WeChat',
+ qq:'QQ|QQ|QQ',
+ alipay:'支付宝|Alipay|Alipay',
+ apple:'Apple|Apple|Apple'
+}
+const storageDriverDisplay:Record<string,string>={
+ webdav:'WebDAV|WebDAV|WebDAV',
+ sftp:'SFTP|SFTP|SFTP',
+ s3:'S3 兼容对象存储|S3-compatible object storage|S3互換オブジェクトストレージ',
+ smb:'SMB 网络共享|SMB network share|SMBネットワーク共有',
+ nfs:'NFS 网络共享|NFS network share|NFSネットワーク共有',
+ node:'独立存储节点|Standalone storage node|独立ストレージノード'
+}
+export function formatTermsConsent(u:Data):string{
+ const ver=u?.acceptedTermsVersion
+ if(typeof ver!=='number'||!Number.isFinite(ver)){
+  return t('未记录（历史或管理员创建账号，未推定同意）|Not recorded (legacy or admin-created account; consent not inferred)|未記録（既存または管理者作成アカウント・同意は推定しません）')
+ }
+ const verText=ver===0
+  ?t('内置通用提示（正式条款未发布前，v0）|Built-in generic notice (before formal publish, v0)|組み込み案内（正式公開前・v0）')
+  :`v${Math.trunc(ver)}`
+ const parts=[verText]
+ if(u?.acceptedTermsAt)parts.push(date(String(u.acceptedTermsAt)))
+ if(u?.acceptedTermsLang){
+  const code=normalizeLangCode(u.acceptedTermsLang)
+  parts.push(pageLangNames[code]||String(u.acceptedTermsLang))
+ }
+ return parts.join(' · ')
+}
+function formatLocalTime(raw:unknown,readLang:PageLang):string{
+ if(!raw)return ''
+ const d=new Date(String(raw))
+ if(Number.isNaN(d.getTime()))return String(raw)
+ return d.toLocaleString(readLang==='zh'?'zh-CN':readLang,{dateStyle:'medium',timeStyle:'short'})
+}
+export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opts?:{isPreview?:boolean;unavailable?:boolean;historical?:boolean}):{el:HTMLElement;ignoredCount:number}{
+ const L=(s:string)=>pickLang(readLang,s)
+ const container=div()
+ container.lang=readLang==='zh'?'zh-CN':readLang
+ const published=data.published===true
+ const resolved=published?resolveLocalizedPage(data,readLang):{title:'',body:'',bodyLang:'' as PageLang|'',isFallback:false,isLegacy:false}
+ const headingText=resolved.title||pickLang(readLang,pages[slug]||slug)
+ container.append(h('h1','',headingText))
+ let ignoredCount=0
+
+ if(opts?.unavailable){
+  const n=h('p','envNotice wrap',L('站点信息暂时无法读取，当前显示程序内置的通用说明。|Site details are temporarily unavailable; showing built-in generic notices.|サイト情報を一時的に読み込めないため、組み込みの一般的な案内を表示しています。'))
+  n.role='status'
+  container.append(n)
+ }
+ if(opts?.isPreview){
+  container.append(h('p','stateTag warn',L('预览 · 尚未发布（不影响当前公开页面）|Preview · Unpublished (live public page unchanged)|プレビュー・未公開（公開ページには反映されません）')))
+ }
+ if(opts?.historical){
+  const vNum=Number(data.version||0)
+  const curNum=Number(data.currentVersion||0)
+  const effStr=formatLocalTime(data.effectiveAt||data.publishedAt||data.updatedAt,readLang)
+  const isCur=data.isCurrent===true||(curNum>0&&vNum===curNum)
+  const note=isCur
+   ?L(`当前生效版本 v${vNum}${effStr?' · 生效于 '+effStr:''}（不可修改归档副本）。|Current effective version v${vNum}${effStr?' · effective '+effStr:''} (immutable archive copy).|現在発効中の版 v${vNum}${effStr?'（発効：'+effStr+'）':''}（変更不可アーカイブ）。`)
+   :L(`历史已发布版本 v${vNum}${effStr?' · 生效于 '+effStr:''}（仅供参考${curNum>0?'，当前生效版本为 v'+curNum:''}）。|Historical published version v${vNum}${effStr?' · effective '+effStr:''} (archived reference${curNum>0?'; current effective version is v'+curNum:''}).|過去に公開された版 v${vNum}${effStr?'（発効：'+effStr+'）':''}（参考用${curNum>0?'・現在の有効版は v'+curNum:''}）。`)
+  container.append(h('p','envNotice wrap',note))
+ }
+ if(!published&&!opts?.unavailable){
+  const msg=slug==='operator'
+   ?L('站点运营者尚未填写并发布运营者信息。本系统不自动编造运营主体、联系方式或备案信息。|The site operator has not published operator details yet. No entity, contact, or filing details are fabricated.|サイト運営者情報はまだ記入・公開されていません。運営主体や連絡先を自動生成することはありません。')
+   :slug==='terms'
+    ?L('站点运营者尚未发布正式服务条款。以下为程序自带的通用提示，不构成已发布的法律文本或法律意见，亦未设定生效日期。|The site operator has not published formal Terms of Service yet. Below is a built-in generic notice (not legal advice, not a published legal document, and no effective date is set).|サイト運営者による正式な利用規約はまだ公開されていません。以下は組み込みの一般的な案内であり、公開済み法的文書や法的助言ではなく、発効日も未設定です。')
+    :slug==='privacy'
+     ?L('站点运营者尚未发布自定义隐私补充说明。以下为系统通用隐私说明及按当前真实配置生成的实时披露（非法律意见，未设定生效日期）。|The site operator has not published custom privacy notes yet. Below are the built-in privacy overview and live configuration disclosures (not legal advice; no effective date set).|運営者による追加プライバシー説明は未公開です。以下は一般的なプライバシー案内と現在の実設定に基づく自動開示です（法的助言ではなく発効日未設定）。')
+     :L('站点运营者尚未发布自定义关于正文，以下显示固定的项目信息与内置说明。|The site operator has not published custom About text yet; showing fixed project details and built-in summary.|カスタム概要文は未公開のため、固定のプロジェクト情報と組み込み案内を表示しています。')
+  container.append(h('p','envNotice wrap',msg))
+ }else if(published&&!opts?.historical){
+  const vNum=Number(data.version||0)
+  if(slug==='privacy'||slug==='terms'){
+   const effStr=formatLocalTime(data.effectiveAt||data.updatedAt,readLang)
+   if(effStr)container.append(hint((vNum>0?`v${vNum} · `:'')+L('生效时间：|Effective: |発効日時：')+effStr))
+  }else if(slug!=='about'&&data.updatedAt){
+   const pubTime=formatLocalTime(data.updatedAt,readLang)
+   container.append(hint((vNum>0?`v${vNum} · `:'')+L('最近发布于：|Last published: |最終公開日時：')+pubTime))
+  }
+ }
+ if(!opts?.isPreview&&!opts?.historical&&!opts?.unavailable&&(slug==='privacy'||slug==='terms')&&data.upcoming&&typeof data.upcoming==='object'&&data.upcoming.effectiveAt){
+  const upDate=formatLocalTime(data.upcoming.effectiveAt,readLang)
+  const upVer=Number(data.upcoming.version||0)
+  const upBanner=h('p','envNotice wrap',
+   readLang==='en'
+    ?`A new version${upVer>0?' (v'+upVer+')':''} takes effect on ${upDate}. The current version remains in effect until then.`
+    :readLang==='ja'
+    ?`新しい版${upVer>0?'（v'+upVer+'）':''}は ${upDate} に発効します。それまでは現行の版が有効です。`
+    :`新版本${upVer>0?'（v'+upVer+'）':''}将于 ${upDate} 生效。到期前仍以当前现行版本为准。`
+  )
+  upBanner.role='status'
+  container.append(upBanner)
+ }
+ if(opts?.historical&&data.operatorSnapshot&&typeof data.operatorSnapshot==='object'){
+  const snap=data.operatorSnapshot as Data
+  if(snap.configured===false){
+   container.append(hint(L('该版本生效时站点运营者信息尚未填写。|Site operator details were not filled when this version took effect.|この版の発効時点でサイト運営者情報は未記入でした。')))
+  }
+ }
+ if(!opts?.historical&&data.operatorConfigured===false&&slug!=='operator'&&!opts?.unavailable){
+  container.append(h('p','envNotice wrap',L('运营者信息不完整：站点运营者尚未填写运营主体与联系邮箱（如需联系运营者，请待其完善「运营者」页面）。|Operator details incomplete: the site operator has not provided an operator name or contact email yet.|運営者情報が未設定です：サイト運営者名・連絡先メールはまだ記入されていません。')))
+ }
+
+ const appendMarkdownBlock=(sectionTitle:string,rawBody:string,bodyLang:PageLang|'',isFallback:boolean,isLegacy:boolean,vars?:Record<string,string>)=>{
+  const kids:Child[]=[]
+  if(sectionTitle)kids.push(h('h2','',sectionTitle))
+  if(isFallback&&bodyLang){
+   kids.push(h('p','envNotice wrap',L(`当前所选语言暂无对应正文，以下按回退顺序显示 ${pageLangNames[bodyLang]} 原文（未自动翻译）。|Not yet available in the selected language; showing the original ${pageLangNames[bodyLang]} text without machine translation.|選択した言語の本文が未設定のため、${pageLangNames[bodyLang]} の原文を表示しています（自動翻訳なし）。`)))
+  }else if(isLegacy){
+   kids.push(h('p','envNotice wrap',L('以下为单语言历史已发布正文，原文已保留。|Showing preserved legacy single-language published text.|従来の単一言語で公開された原文をそのまま表示しています。')))
+  }
+  const rendered=markdownWithStats(rawBody,bodyLang||undefined,vars)
+  ignoredCount+=rendered.ignoredCount
+  kids.push(rendered.el)
+  container.append(h('section','stack legalBox',...kids))
+ }
+
+ if(slug==='about'){
+  const fixed=(data.fixed&&typeof data.fixed==='object'?data.fixed:{}) as Data
+  const sName=String(fixed.siteName||data.siteName||brand())
+  const pName=String(fixed.projectName||'UntitledDrive')
+  const pUrl=String(fixed.projectUrl||'https://github.com/IwasakiYouko/UntitledDrive')
+  const lic=String(fixed.license||'AGPL-3.0-only')
+  const licFull=String(fixed.licenseFull||'GNU Affero General Public License v3.0 only')
+  const contactText=data.operatorConfigured
+   ?L('本站运营者（详见「运营者」页面）|the site operator (see the Operator page)|このサイトの運営者（「運営者」ページ参照）')
+   :L('邀请你使用本站的人|the person who invited you|このサイトに招待してくれた人')
+  const aboutVars={site:sName,contact:contactText}
+  const bodiesMap=(data.bodies&&typeof data.bodies==='object'?data.bodies:{}) as Data
+  const exactLangBody=typeof bodiesMap[readLang]==='string'&&bodiesMap[readLang].trim()?bodiesMap[readLang]:''
+  // Per UPD-03 (B1.14): use published About body for readLang when present (or preserved legacy text);
+  // never substitute another language when built-in copy for readLang is available.
+  if(published&&exactLangBody){
+   appendMarkdownBlock(L('关于本站|About this site|このサイトについて'),exactLangBody,readLang,false,false,aboutVars)
+  }else if(published&&resolved.isLegacy&&resolved.body){
+   appendMarkdownBlock(L('关于本站|About this site|このサイトについて'),resolved.body,'',false,true,aboutVars)
+  }else{
+   const builtinMd=readLang==='en'
+    ?`{site} is a self-hosted cloud drive for storing and sharing your files. Sign in from a browser on another computer or phone to pick up where you left off.\n\n## What you can do here\n- **Store files.** Upload single files or whole folders; large resumable uploads continue after connection drops.\n- **Open in the browser.** Common images, documents, audio, and video open directly in the browser without saving locally first.\n- **Share on this site.** Share folders with people on this site as read-only or writable.\n- **Share by link.** Create links with optional passwords, expiry dates, or access limits, and revoke them anytime.\n- **Recover from mistakes.** Check Trash for deleted items and inspect earlier file versions.\n\n## How your files are managed\nFiles are stored and maintained by the site operator. Trash and earlier versions are kept only for a limited time, and uninterrupted availability is not guaranteed — keep independent copies of important files. See [Privacy Policy](/privacy) and [Terms of Service](/terms).\n\n## Who to ask for help\n- **Account, quota, files, or sharing:** contact {contact}.\n- **Software issues or suggestions:** visit the [official UntitledDrive project page](${pUrl}) (public; never post passwords, private files, or share links).\n\n## {site} and UntitledDrive\n{site} is independently operated by its site operator; UntitledDrive is the open-source software used to run it and does not hold this site's accounts or files.`
+    :readLang==='ja'
+    ?`{site} は、ファイルを保存して共有するためのセルフホスト型クラウドドライブです。別の端末からブラウザーでログインして続きから利用できます。\n\n## ここでできること\n- **ファイルを保存する**：単体ファイルもフォルダーもアップロードでき、大きなファイルは接続回復後に再開できます。\n- **ブラウザーで開く**：一般的な画像・文書・音声・動画は端末へ保存せずにそのまま確認できます。\n- **サイト内で共有する**：フォルダーを閲覧のみ・編集可能の権限付きで共有できます。\n- **リンクで送る**：パスワード・有効期限・回数制限付きのリンクを作成し、いつでも取り消せます。\n- **誤操作から戻す**：ごみ箱や履歴バージョンから復元できます。\n\n## ファイルの管理について\nファイルの保管と運用はサイト運営者が行います。ごみ箱と履歴は一定期間のみ保持され、無停止やデータ保全を保証するものではありません。大切なデータは独立したバックアップを保管してください。詳細は[プライバシーポリシー](/privacy)と[利用規約](/terms)をご覧ください。\n\n## 困ったときの連絡先\n- **アカウント・容量・ファイル・共有**：{contact}にお問い合わせください。\n- **ソフトウェアの不具合や要望**：[UntitledDrive 公式プロジェクトページ](${pUrl})でお知らせください（公開のためパスワード・個人ファイル・共有リンクは記載しないでください）。\n\n## {site} と UntitledDrive の関係\n{site} は運営者が独自に運用するサイトであり、UntitledDrive は使用ソフトウェアです。ソフトウェアプロジェクトは本サイトのアカウントやファイルを管理していません。`
+    :`{site} 是一个用于存放和分享文件的自建云盘站点，可在电脑或手机浏览器登录继续使用。\n\n## 你可以在这里做什么\n- **存文件**：支持单个文件与文件夹上传，大文件断网后可在恢复连接时续传。\n- **直接打开看**：常见图片、文档、音频与视频大多可在浏览器中直接查看，无需先保存到本地。\n- **站内协作共享**：可将文件夹按只读或可写权限共享给站内其他成员。\n- **链接分享**：支持按需设置密码、有效期或访问次数，随时可撤销。\n- **找回误操作**：误删文件可在回收站保留期内还原，覆盖文件可查看历史版本。\n\n## 你的文件怎么管理\n文件由本站运营者存放与维护。回收站与历史版本仅保留有限时间，本站不承诺永不中断或永不丢失，重要文件请自行保留独立备份。数据记录与服务披露见[隐私政策](/privacy)，使用规则见[服务条款](/terms)。\n\n## 遇到问题找谁\n- **账号、空间、文件或分享问题**：请联系{contact}。\n- **软件本身的问题或建议**：可前往 [UntitledDrive 官方项目页面](${pUrl}) 反馈（公开页面，请勿发布密码、私人文件或分享链接）。\n\n## {site} 和 UntitledDrive 是什么关系\n{site} 由本站运营者独立运行与管理；UntitledDrive 是本站使用的开源软件，软件项目不保管本站的账号与文件。`
+   appendMarkdownBlock(L('关于本站|About this site|このサイトについて'),builtinMd,readLang,false,false,aboutVars)
+  }
+  const repoLink=h('a','',pUrl+' ↗')
+  repoLink.href=pUrl
+  repoLink.target='_blank'
+  repoLink.rel='noopener noreferrer nofollow'
+  const fontNoticeLink=h('a','',L('字体声明（NOTICE.txt）|Font notice (NOTICE.txt)|フォント表示（NOTICE.txt）'))
+  fontNoticeLink.href='/fonts/NOTICE.txt'
+  fontNoticeLink.target='_blank'
+  fontNoticeLink.rel='noopener'
+  const fontOflLink=h('a','',L('SIL OFL 1.1 原文（OFL.txt）|SIL OFL 1.1 text (OFL.txt)|SIL OFL 1.1 原文（OFL.txt）'))
+  fontOflLink.href='/fonts/OFL.txt'
+  fontOflLink.target='_blank'
+  fontOflLink.rel='noopener'
+  const licDisplay=readLang==='zh'
+   ?`GNU Affero 通用公共许可证第 3 版（仅第 3 版，${lic}）`
+   :readLang==='ja'
+   ?`${licFull}（${lic}）`
+   :`${licFull} (${lic})`
+  container.append(h('hr'),h('section','stack legalBox',
+   h('h2','',L('软件信息|Software information|ソフトウェア情報')),
+   h('p','muted wrap',L('由 UntitledDrive 提供支持（本固定信息区由运行程序提供，不会被自定义正文覆盖）。|Powered by UntitledDrive (this fixed section is provided by the running software and cannot be overwritten by custom text).|UntitledDrive を使用しています（この固定セクションはプログラムにより提供され、カスタム本文で上書きされません）。')),
+   h('ul','stack',
+    h('li','',L('站点名称：|Site name: |サイト名：'),h('strong','',sName)),
+    h('li','',L('所用软件：|Software: |使用ソフトウェア：'),h('strong','',pName)),
+    h('li','',L('官方项目（GitHub，仅在点击时打开，本页不主动联网）：|Official project (GitHub; opened only on click, never fetched automatically): |公式プロジェクト（GitHub・クリック時のみ開き自動接続しません）：'),repoLink),
+    h('li','',L('软件许可证：|Software license: |ソフトウェアライセンス：'),h('strong','',licDisplay)),
+    h('li','',L('内置字体许可（本地离线可读）：|Bundled font notice (offline local files): |同梱フォントのライセンス（オフライン閲覧可）：'),fontNoticeLink,' · ',fontOflLink),
+    h('li','',L('运营主体状态：|Site operator status: |サイト運営者情報：'),data.operatorConfigured?link(L(pages.operator),'operator','outline'):h('span','muted',L('站点运营者尚未填写|Not yet provided by the site operator|サイト運営者による記載がありません')))
+   ),
+   h('p','muted wrap',L('当前版本默认不主动连接 GitHub 执行内容刷新或在线更新，亦不展示未经正式发布核验的版本号或第三方全量依赖清单；软件升级由站点运维按部署文档在服务器手动完成。|This build does not automatically connect to GitHub for content refresh or online updates, and does not fabricate release version metadata or an unverified full third-party dependency list; upgrades are performed manually on the server per the deployment guide.|本ビルドは GitHub へ自動接続せず、未確定のリリース番号や未検証の依存ライセンス一覧を捏造しません。アップグレードは運用者がサーバー上で手動実行します。')),
+   row(link(L(pages.privacy),'privacy','outline'),link(L(pages.terms),'terms','outline'),link(L(pages.operator),'operator','outline'))
+  ))
+  return {el:container,ignoredCount}
+ }
+
+ if(slug==='privacy'){
+  const builtinMap=(data.builtinBodies&&typeof data.builtinBodies==='object'?data.builtinBodies:null) as Data|null
+  const srvBuiltin=builtinMap&&typeof builtinMap[readLang]==='string'&&builtinMap[readLang].trim()?String(builtinMap[readLang]):''
+  if(srvBuiltin){
+   const bOut=markdownWithStats(srvBuiltin,readLang)
+   ignoredCount+=bOut.ignoredCount
+   container.append(h('section','stack legalBox',
+    h('h2','',L('内置隐私说明（通用，非法律意见）|Built-in privacy overview (generic, not legal advice)|組み込みプライバシー案内（一般的説明・法的助言ではありません）')),
+    bOut.el
+   ))
+  }else{
+   container.append(h('section','stack legalBox',
+    h('h2','',L('内置隐私说明（通用，非法律意见）|Built-in privacy overview (generic, not legal advice)|組み込みプライバシー案内（一般的説明・法的助言ではありません）')),
+    h('ul','stack',
+     h('li','',L('账号与文件数据：本站点仅在运营者管理的服务器及已配置存储池内保存账号信息、文件与版本、站内共享与分享链接记录；不提供端到端加密。|Account & file data: accounts, files, versions, shares, and link records are stored on servers and storage pools managed by the site operator; end-to-end encryption is not provided.|アカウント・ファイルデータ：アカウント、ファイル、履歴、共有記録は運営者が管理するサーバーとストレージに保存されます（エンドツーエンド暗号化は非対応）。')),
+     h('li','',L('访问记录与 Cookie：登录与加密分享解锁使用必要的功能 Cookie；公开分享页会按站点设置记录访问时间、操作、来源地址（可在后台开启截断）与浏览器类型。|Visit logs & cookies: essential functional cookies are used for sessions and encrypted-share unlock; public share pages log visit time, action, source IP (truncatable in admin settings), and browser type.|アクセス記録とCookie：ログインと保護共有解除に必要な機能Cookieを使用します。公開共有では日時・操作・接続元IP（設定により短縮可）・ブラウザ種別を記録します。')),
+     h('li','',L('语言偏好：未手动选择语言时仅按当前浏览器请求匹配界面语言，不保存浏览器语言列表。|Language preference: automatic language selection matches the browser language without storing browser language lists.|言語設定：「自動」時はブラウザ言語に合わせるのみで、ブラウザの言語一覧は保存しません。'))
+    )
+   ))
+  }
+
+  if(data.services&&typeof data.services==='object'){
+   const sv=data.services as Data
+   const oauthList:string[]=Array.isArray(sv.oauthProviders)?sv.oauthProviders.map(String):[]
+   const capList:string[]=Array.isArray(sv.captchaChannels)?sv.captchaChannels.map(String):[]
+   const remoteList:string[]=Array.isArray(sv.remoteStorageTypes)?sv.remoteStorageTypes.map(String):[]
+   const svcRows:HTMLElement[]=[]
+   if(oauthList.length){
+    svcRows.push(h('li','',L('第三方登录：|Third-party sign-in: |外部ログイン：')+oauthList.map(k=>L(providerDisplay[k]||k)).join('、')))
+   }
+   if(capList.length){
+    svcRows.push(h('li','',L('第三方人机验证：|External verification channels: |外部ボット認証：')+capList.join(', ')))
+   }
+   if(sv.emailEnabled===true){
+    svcRows.push(h('li','',L('邮件发送渠道（通用 SMTP）：已启用，用于发送登录、验证、找回或测试邮件。|Email delivery (generic SMTP): enabled for sign-in, verification, reset, or test emails.|メール送信（汎用SMTP）：有効（ログイン・認証・再設定・テストメール送信に使用）。')))
+   }
+   if(remoteList.length){
+    svcRows.push(h('li','',L('远端存储类别（仅列类别，不含地址与账号）：|Remote storage categories (categories only, no addresses or accounts): |リモートストレージ種別（種別のみ、アドレス・アカウント非表示）：')+remoteList.map(k=>L(storageDriverDisplay[k]||k)).join('、')))
+   }
+   if(sv.githubConnection===true){
+    svcRows.push(h('li','',L('GitHub 连接：由服务器连接，不发送用户数据。|GitHub connection: server-initiated only; no user data is sent.|GitHub 接続：サーバーから接続し、ユーザーデータは送信しません。')))
+   }
+   container.append(h('section','stack legalBox',
+    h('h2','',L('当前启用的外部服务（系统按实时设置生成）|Currently enabled external services (live from settings)|現在有効な外部サービス（設定から自動生成）')),
+    svcRows.length?h('ul','stack',...svcRows):h('p','muted wrap',L('目前没有启用需要向外部服务发送用户数据的功能。|No features that send user data to external services are currently enabled.|現在、外部サービスへユーザーデータを送信する機能は有効になっていません。'))
+   ))
+  }
+
+  if(data.retention&&typeof data.retention==='object'){
+   const ret=data.retention as Data
+   const daysText=(n:unknown)=>readLang==='en'?`${Number(n)} day(s)`:readLang==='ja'?`${Number(n)} 日`:`${Number(n)} 天`
+   const rows:HTMLElement[]=[
+    h('li','',L('登录会话最长有效：|Login session max lifetime: |ログインセッション最大有効期間：')+daysText(ret.sessionDays??7)),
+    h('li','',L('回收站保留期限：|Trash retention: |ゴミ箱の保持期間：')+daysText(ret.trashDays??30)),
+    h('li','',L('文件历史版本保留上限：|File version limit: |ファイル履歴バージョン上限：')+String(ret.maxVersions??10)),
+    h('li','',L('普通分享过期记录清理：|Expired share link cleanup: |期限切れ共有リンク記録の整理：')+daysText(ret.expiredLinkDays??30)),
+    h('li','',L('分享访问记录保留期限：|Share visit log retention: |共有アクセス記録の保持期間：')+daysText(ret.visitDays??90)+' · '+L(ret.truncateVisitIp?'已开启 IP 截断（新记录 IPv4 仅存前三段 /24，IPv6 仅存前 48 位 /48）|IP truncation enabled (new records store IPv4 /24 or IPv6 /48 only)|IP短縮有効（新規記録はIPv4 /24・IPv6 /48のみ保存）':'未开启 IP 截断|IP truncation disabled|IP短縮無効')),
+    h('li','',L('安全审计日志保留期限：|Security audit log retention: |セキュリティ監査ログの保持期間：')+daysText(ret.auditDays??365)+' · '+L(ret.truncateAuditIp?'已开启 IP 截断（新记录 IPv4 仅存前三段 /24，IPv6 仅存前 48 位 /48）|IP truncation enabled (new records store IPv4 /24 or IPv6 /48 only)|IP短縮有効（新規記録はIPv4 /24・IPv6 /48のみ保存）':'未开启 IP 截断|IP truncation disabled|IP短縮無効')),
+    h('li','',L('邮件发送记录保留期限：|Email send log retention: |メール送信履歴の保持期間：')+daysText(ret.mailLogDays??90)+'（'+L('仅存脱敏邮箱、用途、渠道、结果与耗时，不含正文或验证码|stores masked email, purpose, channel, status, and duration only; no body or codes|マスク済みアドレス・用途・結果・所要時間のみ保存し本文・コードは非保存')+'）'),
+    h('li','',L('站内通知保留期限：|In-app notification retention: |サイト内通知の保持期間：')+daysText(ret.notificationDays??90))
+   ]
+   if(ret.backupEnabled===true&&typeof ret.backupRetainDays==='number'){
+    rows.push(h('li','',L('灾备快照与延迟清理保留期限：|Backup snapshot & deferred purge retention: |バックアップ・遅延削除の保持期間：')+daysText(ret.backupRetainDays)))
+   }
+   container.append(h('section','stack legalBox',
+    h('h2','',L('当前保存期限与访问记录设置（实时读取）|Current retention & visit settings (live)|現在の保持期間・アクセス記録設定（リアルタイム）')),
+    h('ul','stack',...rows)
+   ))
+  }
+
+  if(published&&resolved.body){
+   appendMarkdownBlock(L('运营者补充说明|Operator supplemental notice|運営者による補足説明'),resolved.body,resolved.bodyLang,resolved.isFallback,resolved.isLegacy)
+  }
+  return {el:container,ignoredCount}
+ }
+
+ if(slug==='terms'){
+  if(published&&resolved.body){
+   appendMarkdownBlock('',resolved.body,resolved.bodyLang,resolved.isFallback,resolved.isLegacy)
+   container.append(h('p','muted wrap',L('注：本站点由站点运营者独立提供服务，UntitledDrive 软件作者并非本站服务提供者；上述条款不排除法律不允许排除的责任。|Note: this site is independently operated by its site operator; the UntitledDrive software authors are not the service provider. Nothing here excludes liability that cannot be excluded by law.|注：本サイトは運営者が独自に提供するものであり、UntitledDrive の開発者はサービス提供者ではありません。法律上免責できない責任は排除されません。')))
+  }else{
+   const builtinMap=(data.builtinBodies&&typeof data.builtinBodies==='object'?data.builtinBodies:null) as Data|null
+   const srvBuiltin=builtinMap&&typeof builtinMap[readLang]==='string'&&builtinMap[readLang].trim()?String(builtinMap[readLang]):''
+   if(srvBuiltin){
+    const bOut=markdownWithStats(srvBuiltin,readLang)
+    ignoredCount+=bOut.ignoredCount
+    container.append(h('section','stack legalBox',
+     h('h2','',L('默认使用提示（非正式已发布条款）|Default usage notice (not formal published terms)|既定の利用案内（未公開・正式規約ではありません）')),
+     bOut.el
+    ))
+   }else{
+    container.append(h('section','stack legalBox',
+     h('h2','',L('默认使用提示（非正式已发布条款）|Default usage notice (not formal published terms)|既定の利用案内（未公開・正式規約ではありません）')),
+     h('ul','stack',
+      h('li','',L('服务提供方：本站点由站点运营者独立运行与管理；UntitledDrive 软件作者不是本站点的服务提供者。|Service provider: this site is independently operated by its site operator; the UntitledDrive software authors are not the service provider.|サービス提供者：本サイトは運営者が独自に運用しています。UntitledDrive の開発者はサービス提供者ではありません。')),
+      h('li','',L('账号与内容责任：请妥善保管登录凭据，确保上传与分享的内容拥有合法权利且不违反适用法律；对外分享后的已下载内容无法单方收回。|Account & content responsibility: safeguard your credentials and ensure you have rights to upload and share content; already downloaded shared content cannot be recalled.|アカウントと内容の責任：認証情報を適切に管理し、正当な権利のある内容のみ保存・共有してください。共有先でダウンロード済みの内容は回収できません。')),
+      h('li','',L('配额、可用性与备份：站点受空间配额与服务器资源限制，不默认提供异地自动备份，重要文件请自行保留额外备份。|Quotas, availability & backups: storage quotas and server limits apply; automatic off-site backup is not assumed, so keep separate copies of important files.|容量・可用性・バックアップ：容量制限があり、遠隔地自動バックアップは前提とされていません。重要なデータは別途バックアップしてください。')),
+      h('li','',L('责任边界：本提示不排除法律不允许排除的责任。|Liability boundary: nothing in this notice excludes liability that cannot be excluded by law.|責任の範囲：法律上排除できない責任は免除されません。'))
+     )
+    ))
+   }
+  }
+  return {el:container,ignoredCount}
+ }
+
+ // slug === 'operator'
+ if(published&&resolved.body){
+  appendMarkdownBlock('',resolved.body,resolved.bodyLang,resolved.isFallback,resolved.isLegacy)
+ }else{
+  container.append(h('section','stack legalBox',
+   h('p','wrap',L('运营者名称、联系邮箱及适用说明：站点运营者尚未填写。|Operator name, contact email, and details: not yet filled by the site operator.|運営者名・連絡先メール・説明：サイト運営者によりまだ記入されていません。'))
+  ))
+ }
+ return {el:container,ignoredCount}
+}
+export function openPageVersionModal(slug:string,version:number,initialLang:PageLang,trigger?:HTMLElement|null){
+ let readLang:PageLang=initialLang
+ let vData:Data|null=null
+ const body=div()
+ const langBtns:Record<PageLang,HTMLButtonElement>={
+  zh:btn('简体中文',()=>{readLang='zh';render()},'outline'),
+  en:btn('English',()=>{readLang='en';render()},'outline'),
+  ja:btn('日本語',()=>{readLang='ja';render()},'outline')
+ }
+ const render=()=>{
+  for(const l of ['zh','en','ja'] as PageLang[]){
+   langBtns[l].className=readLang===l?'primary':'outline'
+   langBtns[l].setAttribute('aria-pressed',String(readLang===l))
+  }
+  if(!vData)return
+  body.replaceChildren(renderPublicSitePage(slug,vData,readLang,{historical:true}).el)
+ }
+ const langBar=h('div','row legalLangBar',langBtns.zh,langBtns.en,langBtns.ja)
+ const dlg=modal(`${t(pages[slug]||slug)} · v${version}`,langBar,body)
+ dlg.classList.add('legalModal')
+ dlg.addEventListener('close',()=>{if(trigger?.isConnected)trigger.focus()},{once:true})
+ body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+ void api(`/pages/${slug}/versions/${version}`).then(r=>{
+  if(!dlg.open)return
+  vData=r
+  render()
+ }).catch(e=>{
+  if(dlg.open)body.replaceChildren(h('p','error wrap',message(e)))
+ })
+}
+export function legalHistorySection(slug:string,data:Data|null,getLang:()=>PageLang,signal?:AbortSignal):HTMLElement|null{
+ if(slug!=='privacy'&&slug!=='terms')return null
+ const count=Number(data?.historyCount||0)
+ const details=h('details','legalHistoryDetails')
+ const summary=h('summary','',t('查看旧版本|View earlier versions|以前の版を見る')+(count>0?` (${count})`:''))
+ const host=div()
+ details.append(summary,host)
+ let loaded=false
+ const loadHistory=async()=>{
+  if(loaded)return
+  loaded=true
+  host.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
+   const res=await api(`/pages/${slug}/history`,'GET',undefined,signal)
+   if(signal?.aborted)return
+   const items:Data[]=Array.isArray(res.items)?res.items:[]
+   if(!items.length){
+    host.replaceChildren(hint('尚无已发布历史版本（未到生效时间的计划版本与草稿不会在此显示）。|No published versions yet (unpublished drafts and future scheduled versions are hidden).|公開済みの履歴はまだありません（下書きや発効前の版は表示されません）。'))
+    return
+   }
+   const listEl=h('div','stack legalHistoryList')
+   for(const item of items){
+    const v=Number(item.version||0)
+    const isCur=item.isCurrent===true
+    const eff=item.effectiveAt?formatLocalTime(item.effectiveAt,getLang()):''
+    const viewBtn=btn('查看此版本|View version|この版を見る',()=>{openPageVersionModal(slug,v,getLang(),viewBtn)},'outline')
+    listEl.append(h('div','row legalHistoryItem',
+     h('strong','',`v${v}`),
+     isCur?h('span','stateTag',t('当前生效|Current|現行')):'',
+     eff?h('small','muted wrap',t('生效于|Effective|発効')+' '+eff):'',
+     viewBtn
+    ))
+   }
+   host.replaceChildren(listEl)
+  }catch(e){
+   if(signal?.aborted)return
+   loaded=false
+   host.replaceChildren(h('p','error wrap',message(e)),btn('重试|Retry|再試行',()=>{void loadHistory()},'outline'))
+  }
+ }
+ details.addEventListener('toggle',()=>{if(details.open)void loadHistory()})
+ return details
+}
+export interface LegalModalInfo{
+ version:number
+ published:boolean
+ effectiveAt:string
+ readLang:PageLang
+ upcoming?:Data
+}
+export function openLegalModal(
+ slug:'terms'|'privacy',
+ initialLang:PageLang,
+ trigger?:HTMLElement|null,
+ opts?:{
+  onLoaded?:(info:LegalModalInfo)=>void
+  onLangChange?:(readLang:PageLang)=>void
+  onClose?:()=>void
+ }
+){
+ let readLang:PageLang=initialLang
+ let pageData:Data|null=null,unavailable=false
+ const body=div()
+ const setLang=(next:PageLang)=>{
+  readLang=next
+  if(pageData&&!unavailable)opts?.onLangChange?.(readLang)
+  render()
+ }
+ const langBtns:Record<PageLang,HTMLButtonElement>={
+  zh:btn('简体中文',()=>setLang('zh'),'outline'),
+  en:btn('English',()=>setLang('en'),'outline'),
+  ja:btn('日本語',()=>setLang('ja'),'outline')
+ }
+ const render=()=>{
+  for(const l of ['zh','en','ja'] as PageLang[]){
+   langBtns[l].className=readLang===l?'primary':'outline'
+   langBtns[l].setAttribute('aria-pressed',String(readLang===l))
+  }
+  const rendered=renderPublicSitePage(slug,pageData||{slug,published:false,operatorConfigured:false},readLang,{unavailable})
+  const hist=unavailable?null:legalHistorySection(slug,pageData,()=>readLang)
+  body.replaceChildren(rendered.el,...(hist?[hist]:[]))
+ }
+ const extLink=h('a','outline legalNewTab',t('在新标签打开 ↗|Open in new tab ↗|新しいタブで開く ↗'))
+ extLink.href='#/'+slug
+ extLink.target='_blank'
+ extLink.rel='noopener'
+ const langBar=h('div','row legalLangBar',langBtns.zh,langBtns.en,langBtns.ja,extLink)
+ const dlg=modal(pages[slug]||slug,langBar,body)
+ dlg.classList.add('legalModal')
+ dlg.addEventListener('close',()=>{
+  if(opts?.onClose)opts.onClose()
+  else if(trigger?.isConnected)trigger.focus()
+ },{once:true})
+ body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+ void api('/pages/'+slug).then(r=>{
+  if(!dlg.open)return
+  pageData=r;unavailable=false;render()
+  const published=r.published===true
+  const ver=published&&Number.isInteger(Number(r.version))&&Number(r.version)>=1?Number(r.version):0
+  opts?.onLoaded?.({
+   version:ver,
+   published,
+   effectiveAt:typeof r.effectiveAt==='string'?r.effectiveAt:'',
+   readLang,
+   upcoming:r.upcoming&&typeof r.upcoming==='object'?r.upcoming:undefined
+  })
+ }).catch(()=>{
+  if(!dlg.open)return
+  pageData={slug,published:false,operatorConfigured:false};unavailable=true;render()
+ })
+}
+export function colors(){
+ const html=document.documentElement
+ const primary=state.site.primary
+ const custom=pref('scheme','sakura')==='custom'&&/^#[a-f0-9]{6}$/i.test(primary)
+ for(const name of ['primary','on-primary','brand','focus'])html.style.removeProperty('--'+name)
+ if(!custom)return
+ const rgb=[1,3,5].map(i=>parseInt(primary.slice(i,i+2),16))
+ const light=html.dataset.mode==='light'
+ const lum=()=>rgb.reduce((v,n,i)=>v+[.2126,.7152,.0722][i]*(n/255<=.04045?n/3294.6:((n/255+.055)/1.055)**2.4),0)
+ while(light?lum()>.14:lum()<.42)for(let i=0;i<3;i++)rgb[i]=Math.max(0,Math.min(255,rgb[i]+(light?-4:4)))
+ for(const name of ['primary','brand','focus'])html.style.setProperty('--'+name,'rgb('+rgb.join(',')+')')
+}
+export function branding(values:Data){
+ const primary=input('primary','color',values.primary||'#b23f73')
+ const use=input('custom','checkbox',!!values.primary)
+ let background=values.background||''
+ const preview=img('','bgPreview');preview.hidden=!background
+ if(background)preview.src=background
+ const file=input('','file');file.accept='image/png,image/webp,image/jpeg'
+ const clear=()=>{background='';preview.hidden=true;file.value=''}
+ file.onchange=async()=>{
+ const source=file.files?.[0];if(!source)return
+ try{
+ if(!file.accept.split(',').includes(source.type)||source.size>10485760)throw Error(t('请选择 10 MB 以内的 PNG、JPEG 或 WebP|Choose PNG, JPEG or WebP under 10 MB|10 MB 以内の画像を選択'))
+ const bitmap=await createImageBitmap(source)
+ if(bitmap.width<1280||Math.max(bitmap.width,bitmap.height)>8000)throw Error(t('宽度至少 1280 像素，任一边不超过 8000|Minimum width 1280, maximum side 8000 px|幅1280以上、一辺8000以下'))
+ const canvas=h('canvas'),scale=Math.min(1,1800/Math.max(bitmap.width,bitmap.height))
+ canvas.width=bitmap.width*scale;canvas.height=bitmap.height*scale
+ canvas.getContext('2d')!.drawImage(bitmap,0,0,canvas.width,canvas.height);bitmap.close()
+ const data=canvas.toDataURL('image/webp',.8)
+ if(data.length>900000)throw Error(t('图片过大，请先压缩|Compress this image first|画像を圧縮してください'))
+ preview.src=background=data;preview.hidden=false
+ }catch(e){fail(e);file.value=''}
+ }
+ const el=div(field('登录背景|Login background|ログイン背景',file),preview,btn('恢复默认背景|Reset background|背景をリセット',clear),field('启用站点配色|Enable site color|サイト配色',use),primary)
+ return {el,read:()=>({background,primary:use.checked?primary.value:'',custom:undefined})}
+}
+const clamp=(v:number,min:number,max:number)=>Math.max(min,Math.min(max,v))
+const assetTypes=['image/png','image/jpeg','image/webp']
+export interface SquareCropOptions{
+ title:string
+ circular?:boolean
+ showSitePreviews?:boolean
+ outputSize?:number
+ onConfirm:(blob:Blob)=>Promise<void>
+}
+export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,signal?:AbortSignal):Promise<boolean>{
+ if(signal?.aborted){bitmap.close();return Promise.resolve(false)}
+ const previewSize=256,outSize=opts.outputSize||256
+ const canvas=h('canvas','cropCanvas')
+ const ctx=canvas.getContext('2d')
+ if(!ctx){bitmap.close();return Promise.reject(Error(t('当前浏览器不支持图片裁剪预览|Image crop preview is unavailable in this browser.|このブラウザではトリミングプレビューを利用できません。')))}
+ return new Promise(resolve=>{
+  const baseSide=Math.min(bitmap.width,bitmap.height)
+  let zoom=1,offX=0,offY=0,dragging=false,dragPointerId:number|null=null,dragX=0,dragY=0
+  let settled=false,released=false,saved=false,saving=false
+  const release=()=>{if(!released){released=true;bitmap.close()}}
+  const finish=(ok:boolean)=>{
+   if(settled)return
+   settled=true
+   release()
+   resolve(ok)
+  }
+  canvas.width=previewSize;canvas.height=previewSize
+  canvas.tabIndex=0
+  canvas.setAttribute('role','img')
+  canvas.setAttribute('aria-label',t('方形裁剪预览，可用方向键平移（Shift 微调）、加减键缩放、0 键复位|Square crop preview. Use arrow keys to pan (Shift for fine steps), + or - to zoom, 0 to reset.|正方形トリミングプレビュー。矢印キーで移動（Shiftで微調整）、+/-で拡大縮小、0でリセットできます。'))
+  const frame=h('div','cropFrame'+(opts.circular?' circle':''),canvas)
+  const miniTargets:Array<{canvas:HTMLCanvasElement;ctx:CanvasRenderingContext2D;size:number}>=[]
+  let miniStrip:HTMLElement|null=null
+  if(opts.showSitePreviews){
+   const specs:[number,string][]=[[32,'顶栏|Top bar|ヘッダー'],[56,'登录页|Sign-in|ログイン'],[16,'标签图标|Favicon|ファビコン']]
+   miniStrip=h('div','row brandPreviewRow')
+   for(const [sz,label] of specs){
+    const c=h('canvas','brandMini');c.width=sz;c.height=sz;c.style.width=sz+'px';c.style.height=sz+'px'
+    const mc=c.getContext('2d')
+    if(mc)miniTargets.push({canvas:c,ctx:mc,size:sz})
+    miniStrip.append(h('div','brandMiniItem',c,h('small','muted',t(label))))
+   }
+  }
+  const status=hint('')
+  status.setAttribute('aria-live','polite')
+  const err=h('div','error');err.role='alert'
+  const slider=input('zoom','range','100')
+  slider.min='100';slider.max='300';slider.step='10'
+  slider.setAttribute('aria-label',t('缩放比例|Zoom level|拡大率'))
+  const metrics=()=>{
+   const cropSide=baseSide/zoom
+   const maxX=Math.max(0,(bitmap.width-cropSide)/2),maxY=Math.max(0,(bitmap.height-cropSide)/2)
+   offX=clamp(offX,-maxX,maxX);offY=clamp(offY,-maxY,maxY)
+   return {cropSide,maxX,maxY,sx:(bitmap.width-cropSide)/2+offX,sy:(bitmap.height-cropSide)/2+offY}
+  }
+  const render=()=>{
+   if(released)return
+   const {cropSide,maxX,maxY,sx,sy}=metrics()
+   ctx.clearRect(0,0,previewSize,previewSize)
+   ctx.drawImage(bitmap,sx,sy,cropSide,cropSide,0,0,previewSize,previewSize)
+   for(const m of miniTargets){
+    m.ctx.clearRect(0,0,m.size,m.size)
+    m.ctx.drawImage(bitmap,sx,sy,cropSide,cropSide,0,0,m.size,m.size)
+   }
+   slider.value=String(Math.round(zoom*100))
+   const px=maxX>0?Math.round((offX/maxX)*100):0
+   const py=maxY>0?Math.round((offY/maxY)*100):0
+   status.textContent=Math.round(zoom*100)+'% · '+t('水平|Horizontal|水平')+' '+px+'% · '+t('垂直|Vertical|垂直')+' '+py+'%'
+  }
+  const panBy=(dxRatio:number,dyRatio:number)=>{
+   if(released||saving)return
+   const {cropSide}=metrics()
+   offX+=dxRatio*cropSide;offY+=dyRatio*cropSide;err.textContent='';render()
+  }
+  const zoomTo=(next:number)=>{if(released||saving)return;zoom=clamp(Math.round(next*10)/10,1,3);err.textContent='';render()}
+  const reset=()=>{if(released||saving)return;zoom=1;offX=0;offY=0;err.textContent='';render()}
+  slider.oninput=()=>zoomTo(Number(slider.value)/100)
+  canvas.addEventListener('pointerdown',e=>{
+   if(!e.isPrimary||released||saving)return
+   dragging=true;dragPointerId=e.pointerId;dragX=e.clientX;dragY=e.clientY
+   try{canvas.setPointerCapture(e.pointerId)}catch{}
+  })
+  canvas.addEventListener('pointermove',e=>{
+   if(!dragging||e.pointerId!==dragPointerId||released||saving)return
+   const rect=canvas.getBoundingClientRect()
+   if(!rect.width||!rect.height)return
+   const {cropSide}=metrics()
+   offX-=((e.clientX-dragX)/rect.width)*cropSide
+   offY-=((e.clientY-dragY)/rect.height)*cropSide
+   dragX=e.clientX;dragY=e.clientY;err.textContent='';render()
+  })
+  const stopDrag=(e:PointerEvent)=>{if(e.pointerId===dragPointerId){dragging=false;dragPointerId=null}}
+  canvas.addEventListener('pointerup',stopDrag)
+  canvas.addEventListener('pointercancel',stopDrag)
+  canvas.addEventListener('lostpointercapture',stopDrag)
+  canvas.addEventListener('keydown',e=>{
+   const step=e.shiftKey?0.02:0.1
+   if(e.key==='ArrowLeft'){e.preventDefault();panBy(-step,0)}
+   else if(e.key==='ArrowRight'){e.preventDefault();panBy(step,0)}
+   else if(e.key==='ArrowUp'){e.preventDefault();panBy(0,-step)}
+   else if(e.key==='ArrowDown'){e.preventDefault();panBy(0,step)}
+   else if(e.key==='+'||e.key==='='){e.preventDefault();zoomTo(zoom+0.2)}
+   else if(e.key==='-'||e.key==='_'){e.preventDefault();zoomTo(zoom-0.2)}
+   else if(e.key==='0'||e.key==='Home'){e.preventDefault();reset()}
+  })
+  const panBar=h('div','row cropPad',
+   btn('←',()=>panBy(-0.1,0),'outline icon','向左平移|Pan left|左へ移動'),
+   btn('↑',()=>panBy(0,-0.1),'outline icon','向上平移|Pan up|上へ移動'),
+   btn('↓',()=>panBy(0,0.1),'outline icon','向下平移|Pan down|下へ移動'),
+   btn('→',()=>panBy(0.1,0),'outline icon','向右平移|Pan right|右へ移動'),
+   btn('复位|Reset|リセット',reset,'outline')
+  )
+  const zoomBar=h('div','row cropZoom',
+   btn('−',()=>zoomTo(zoom-0.2),'outline icon','缩小|Zoom out|縮小'),
+   slider,
+   btn('+',()=>zoomTo(zoom+0.2),'outline icon','放大|Zoom in|拡大')
+  )
+  let dialog:HTMLDialogElement
+  const cancelBtn=btn('取消|Cancel|キャンセル',()=>{if(!saving)dialog.close()},'outline')
+  const setSaving=(busy:boolean)=>{
+   saving=busy
+   cancelBtn.disabled=busy
+   const closeBtn=dialog.querySelector<HTMLButtonElement>('.end.icon')
+   if(closeBtn)closeBtn.disabled=busy
+  }
+  const confirmBtn=btn('确认并保存|Confirm and save|確定して保存',async()=>{
+   if(released||saving)return
+   setSaving(true);err.textContent=''
+   try{
+    const {cropSide,sx,sy}=metrics()
+    const out=h('canvas');out.width=outSize;out.height=outSize
+    const outCtx=out.getContext('2d')
+    if(!outCtx)throw Error(t('图片导出失败，请重试|Failed to export image. Retry.|画像の書き出しに失敗しました。再試行してください。'))
+    outCtx.drawImage(bitmap,sx,sy,cropSide,cropSide,0,0,outSize,outSize)
+    const blob=await new Promise<Blob>((res,rej)=>out.toBlob(b=>b?res(b):rej(Error(t('图片导出失败，请重试|Failed to export image. Retry.|画像の書き出しに失敗しました。再試行してください。'))),'image/png'))
+    if(blob.size>2097152)throw Error(t('图片大小不能超过 2 MB|Image must not exceed 2 MB.|画像サイズは 2 MB 以下にしてください。'))
+    await opts.onConfirm(blob)
+    saved=true
+    release()
+    if(dialog.open)dialog.close()
+    else finish(true)
+   }catch(e){
+    err.textContent=message(e)
+   }finally{
+    setSaving(false)
+   }
+  },'primary')
+  dialog=modal(
+   opts.title,
+   hint('支持单指点击按钮、滑块或键盘方向键/+/-/0 调整，无需拖拽；确认后才会保存，取消或失败均保留原图。|Use buttons, slider, or keyboard arrows/+/-/0 without dragging. Only confirming saves; cancelling or errors keep the existing image.|ボタン、スライダー、またはキーボードの矢印/+/-/0で調整できます。確定時のみ保存され、中止や失敗時は元の画像が保持されます。'),
+   frame,miniStrip,status,zoomBar,panBar,err,row(cancelBtn,confirmBtn)
+  )
+  dialog.classList.add('cropDialog')
+  dialog.addEventListener('cancel',e=>{if(saving)e.preventDefault()})
+  const onAbort=()=>{saved=false;release();if(dialog.open)dialog.close();finish(false)}
+  signal?.addEventListener('abort',onAbort,{once:true})
+  dialog.addEventListener('close',()=>{
+   signal?.removeEventListener('abort',onAbort)
+   finish(saved)
+  },{once:true})
+  render()
+  canvas.focus()
+ })
+}
+export function attachImageCropPicker(opts:{
+ trigger:HTMLButtonElement
+ triggerKey?:string
+ title:string
+ circular?:boolean
+ showSitePreviews?:boolean
+ onConfirm:(blob:Blob)=>Promise<void>
+ onSaved?:()=>Promise<void>
+ signal?:AbortSignal
+}){
+ if(opts.triggerKey)opts.trigger.dataset.cropTrigger=opts.triggerKey
+ const file=input('','file')
+ file.accept='image/png,image/jpeg,image/webp'
+ file.className='srOnly'
+ file.tabIndex=-1
+ file.setAttribute('aria-hidden','true')
+ let busy=false
+ file.onchange=async()=>{
+  if(busy)return
+  const source=file.files?.[0]
+  if(!source)return
+  busy=true
+  let bitmap:ImageBitmap|null=null
+  let saved=false
+  try{
+   if(!assetTypes.includes(source.type)||source.size>2097152)throw Error(t('请选择 2 MB 以内的 PNG、JPEG 或 WebP 图片|Choose a PNG, JPEG, or WebP image under 2 MB.|2 MB 以内の PNG・JPEG・WebP 画像を選択してください。'))
+   bitmap=await createImageBitmap(source)
+   if(bitmap.width<=0||bitmap.height<=0||bitmap.width>8000||bitmap.height>8000||bitmap.width*bitmap.height>24000000)throw Error(t('图片尺寸不能超过 8000×8000 像素|Image dimensions must not exceed 8000×8000 px.|画像サイズは 8000×8000 ピクセル以下にしてください。'))
+   const picked=bitmap;bitmap=null
+   saved=await openSquareCropper(picked,{title:opts.title,circular:opts.circular,showSitePreviews:opts.showSitePreviews,onConfirm:opts.onConfirm},opts.signal)
+   if(saved&&opts.onSaved)await opts.onSaved()
+  }catch(e){
+   if(bitmap)bitmap.close()
+   fail(e)
+  }finally{
+   busy=false
+   file.value=''
+   if(!document.querySelector('dialog[open]')){
+    if(opts.trigger.isConnected)opts.trigger.focus()
+    else if(saved&&opts.triggerKey)document.querySelector<HTMLElement>('[data-crop-trigger="'+opts.triggerKey+'"]')?.focus()
+   }
+  }
+ }
+ opts.trigger.addEventListener('click',()=>{if(!busy)file.click()})
+ return file
+}
+export function siteLogoCard(editable:boolean,signal?:AbortSignal){
+ const isCustom=!!state.site.customLogo&&siteLogoSrc()!==defaultBrandLogo
+ const src=siteLogoSrc()
+ const currentImg=img(src,isCustom?'avatarLgImg customLogo':'avatarLgImg')
+ currentImg.alt=t('当前站点标志|Current site logo|現在のサイトロゴ')
+ const favSrc=isCustom?(safeAssetURL(state.site.faviconUrl,'/api/v1/site/logo')||src):defaultFavicon
+ const previews=h('div','row brandPreviewRow',
+  h('div','brandMiniItem',img(src,isCustom?'brandMiniImg customLogo':'brandMiniImg'),h('small','muted',t('顶栏|Top bar|ヘッダー'))),
+  h('div','brandMiniItem',img(src,isCustom?'brandMiniImg lg customLogo':'brandMiniImg lg'),h('small','muted',t('登录页|Sign-in|ログイン'))),
+  h('div','brandMiniItem',img(favSrc,'brandMiniImg sm'),h('small','muted',t('标签图标|Favicon|ファビコン')))
+ )
+ const info=div(
+  h('strong','',t(isCustom?'当前使用自定义站点标志|Using custom site logo|カスタムサイトロゴを使用中':'当前使用默认品牌标志|Using default brand logo|既定のブランドロゴを使用中')),
+  hint(editable?'仅超级管理员可更换站点标志。支持 PNG、JPEG、WebP（≤2 MB、≤8000×8000），服务端校验格式并重编码生成标志与图标；恢复默认后立即切回原始品牌文件。|Super admins only. Accepts PNG, JPEG, or WebP (≤2 MB, ≤8000×8000); server validates and re-encodes logo and icons. Restoring returns to original brand assets.|最高管理者のみ変更可能です。PNG・JPEG・WebP（2 MB / 8000×8000以下）をサーバー側で検証・再エンコードします。既定に戻すと元のブランド素材に復帰します。':'仅超级管理员可修改站点标志。|Only super admins can change the site logo.|サイトロゴの変更は最高管理者のみ可能です。')
+ )
+ const actions=h('div','row assetActions')
+ let hiddenInput:HTMLInputElement|null=null
+ if(editable){
+  const uploadBtn=h('button','primary',t(isCustom?'更换站点标志|Change site logo|サイトロゴを変更':'上传站点标志|Upload site logo|サイトロゴをアップロード'))
+  uploadBtn.type='button'
+  hiddenInput=attachImageCropPicker({
+   trigger:uploadBtn,
+   triggerKey:'site-logo',
+   title:'裁剪站点标志|Crop site logo|サイトロゴをトリミング',
+   circular:true,
+   showSitePreviews:true,
+   signal,
+   onConfirm:async blob=>{
+    const body=new FormData()
+    body.append('file',blob,'logo.png')
+    const r=await response('/admin/site/logo','PUT',body)
+    const updated=await r.json()
+    Object.assign(state.site,updated)
+    syncBrandIcons()
+   },
+   onSaved:refresh
+  })
+  actions.append(uploadBtn)
+  if(isCustom){
+   actions.append(btn('恢复默认品牌|Restore default brand|既定ブランドに戻す',()=>ask('恢复默认品牌|Restore default brand|既定ブランドに戻す',t('恢复后将删除当前自定义标志并立即切回默认品牌图标。|This removes the custom logo and restores the original default brand immediately.|カスタムロゴを削除し、既定のブランドアイコンに戻します。'),async()=>{
+    await del('/admin/site/logo')
+    state.site.customLogo=false
+    delete state.site.logoUrl
+    delete state.site.faviconUrl
+    delete state.site.touchIconUrl
+    syncBrandIcons()
+    await refresh()
+   }),'outline'))
+  }
+ }
+ return card(title('站点标志|Site logo|サイトロゴ'),row(currentImg,info),previews,editable&&actions,hiddenInput)
+}

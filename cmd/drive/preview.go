@@ -1,0 +1,621 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	_ "image/gif"
+	"image/jpeg"
+	"image/png"
+	"io"
+	"math"
+	"mime"
+	"net/http"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const (
+	maxThumbWidth       = 8000
+	maxThumbHeight      = 8000
+	maxThumbPixels      = 24000000
+	maxThumbSourceBytes = 32 << 20
+	maxThumbFFmpegOut   = 2 << 20
+	thumbMaxSide        = 320
+)
+
+var (
+	thumbSlots            = make(chan struct{}, 2)
+	errThumbFFmpegMissing = errors.New("ffmpeg unavailable")
+	thumbFFmpeg           = runThumbnailFFmpeg
+)
+
+func (c *request) stream(f M, op string, public bool) any {
+	if op != "download" && op != "preview" && op != "archive" && op != "thumbnail" && op != "media" && op != "playback" {
+		missing()
+	}
+	if !public && (op == "preview" || op == "download") && c.r.Method == "GET" {
+		c.touch(f.s("id"))
+	}
+	if f.s("kind") == "folder" {
+		if op != "download" {
+			bad()
+		}
+		return c.bundle(f)
+	}
+	if v := c.q("versionId"); v != "" && !public {
+		x := require(c.one("select b.id blob,b.pool,b.hash,b.size,v.created from versions v join blobs b on b.id=v.blob where v.id=$1 and v.file=$2", v, f.s("id")))
+		for k, v := range x {
+			f[k] = v
+		}
+		f["updatedAt"] = x["created"]
+	}
+	if ok, res := c.playback(f, op); ok {
+		return res
+	}
+	src := c.open(f)
+	c.rollback = append(c.rollback, func() { src.Close() })
+	if handled, result := c.converted(f, src, op); handled {
+		return result
+	}
+	name := f.s("name")
+	w := c.w
+	if public && c.q("entry") != "" {
+		deny()
+	}
+	if op == "archive" || c.q("entry") != "" {
+		defer src.Close()
+		z, e := zip.NewReader(src, src.Size())
+		if e != nil || len(z.File) > 10000 {
+			bad()
+		}
+		items := []M{}
+		for _, a := range z.File {
+			if !a.Mode().IsRegular() || !validEntry(a.Name) {
+				continue
+			}
+			item := M{"name": a.Name, "size": a.UncompressedSize64}
+			if !a.Modified.IsZero() {
+				item["modifiedAt"] = a.Modified.UTC()
+			}
+			items = append(items, item)
+			if c.q("entry") == a.Name && op != "archive" {
+				if a.UncompressedSize64 > 64<<20 {
+					bad()
+				}
+				r, e := a.Open()
+				must(e)
+				defer r.Close()
+				data, e := io.ReadAll(io.LimitReader(r, (64<<20)+1))
+				must(e)
+				if len(data) > 64<<20 || (a.CompressedSize64 > 0 && uint64(len(data)) > 1<<20 && uint64(len(data))/a.CompressedSize64 > 100) {
+					bad()
+				}
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(a.Name)}))
+				c.after = func() { w.Write(data) }
+				return nil
+			}
+		}
+		if op != "archive" {
+			missing()
+		}
+		return list(items)
+	}
+	if op == "thumbnail" {
+		defer src.Close()
+		dst := c.thumbnailImage(f, src)
+		w.Header().Set("Content-Type", "image/jpeg")
+		c.after = func() { _ = jpeg.Encode(w, dst, nil) }
+		return nil
+	}
+	ext := strings.ToLower(path.Ext(name))
+	typ := mime.TypeByExtension(ext)
+	disp := "attachment"
+	if op == "preview" {
+		switch ext {
+		case ".txt", ".md", ".go", ".js", ".json", ".csv", ".log", ".xml", ".css", ".py", ".yaml", ".yml", ".ts", ".srt", ".html", ".svg":
+			typ = "text/plain; charset=utf-8"
+		case ".pdf", ".bmp", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".mp4", ".webm", ".mov", ".ogg", ".mp3", ".flac", ".wav", ".m4a":
+		default:
+			fail(415, "unsupported", "暂不支持此预览格式")
+		}
+		disp = "inline"
+	}
+	w.Header().Set("Content-Type", fallback(typ, "application/octet-stream"))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType(disp, map[string]string{"filename": name}))
+	w.Header().Set("ETag", fmt.Sprintf("%q", f.s("hash")))
+	t, _ := time.Parse(time.RFC3339Nano, f.s("updatedAt"))
+	c.after = func() { defer src.Close(); http.ServeContent(c.guarded(w, f.s("id")), c.r, name, t, src) }
+	return nil
+}
+func validEntry(s string) bool {
+	return s != "" && s != "." && !path.IsAbs(s) && path.Clean(s) == s && s != ".." && !strings.HasPrefix(s, "../") && !strings.Contains(s, "\\")
+}
+
+func checkThumbDims(w, h int) {
+	if w <= 0 || h <= 0 || w > maxThumbWidth || h > maxThumbHeight || int64(w)*int64(h) > maxThumbPixels {
+		fail(400, "invalid", "图片尺寸超出缩略图限制")
+	}
+}
+
+func blendOverWhite(col color.Color) color.RGBA {
+	r, g, b, a := col.RGBA()
+	if a == 0xffff {
+		return color.RGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(b >> 8), A: 255}
+	}
+	inv := 0xffff - a
+	return color.RGBA{
+		R: uint8((r + inv) >> 8),
+		G: uint8((g + inv) >> 8),
+		B: uint8((b + inv) >> 8),
+		A: 255,
+	}
+}
+
+func scaleThumbnailImage(img image.Image) *image.RGBA {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	checkThumbDims(w, h)
+	step := (max(w, h) + thumbMaxSide - 1) / thumbMaxSide
+	if step < 1 {
+		step = 1
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, (w+step-1)/step, (h+step-1)/step))
+	for y := 0; y < h; y += step {
+		for x := 0; x < w; x += step {
+			dst.SetRGBA(x/step, y/step, blendOverWhite(img.At(b.Min.X+x, b.Min.Y+y)))
+		}
+	}
+	return dst
+}
+
+type bmpHeaderInfo struct {
+	w, h        int
+	planes, bpp int
+	compression uint32
+	pixelOffset uint32
+	dibSize     uint32
+	topDown     bool
+}
+
+func parseBMPHeader(hdr []byte) (bmpHeaderInfo, bool) {
+	if len(hdr) < 26 || hdr[0] != 'B' || hdr[1] != 'M' {
+		return bmpHeaderInfo{}, false
+	}
+	pixelOffset := binary.LittleEndian.Uint32(hdr[10:14])
+	dibSize := binary.LittleEndian.Uint32(hdr[14:18])
+	if dibSize == 12 {
+		return bmpHeaderInfo{
+			w:           int(binary.LittleEndian.Uint16(hdr[18:20])),
+			h:           int(binary.LittleEndian.Uint16(hdr[20:22])),
+			planes:      int(binary.LittleEndian.Uint16(hdr[22:24])),
+			bpp:         int(binary.LittleEndian.Uint16(hdr[24:26])),
+			pixelOffset: pixelOffset,
+			dibSize:     dibSize,
+		}, true
+	}
+	if dibSize < 40 || len(hdr) < 34 {
+		return bmpHeaderInfo{}, false
+	}
+	rawW := int32(binary.LittleEndian.Uint32(hdr[18:22]))
+	rawH := int32(binary.LittleEndian.Uint32(hdr[22:26]))
+	if rawW <= 0 || rawH == 0 || rawH == math.MinInt32 {
+		return bmpHeaderInfo{}, false
+	}
+	topDown := rawH < 0
+	if rawH < 0 {
+		rawH = -rawH
+	}
+	return bmpHeaderInfo{
+		w:           int(rawW),
+		h:           int(rawH),
+		planes:      int(binary.LittleEndian.Uint16(hdr[26:28])),
+		bpp:         int(binary.LittleEndian.Uint16(hdr[28:30])),
+		compression: binary.LittleEndian.Uint32(hdr[30:34]),
+		pixelOffset: pixelOffset,
+		dibSize:     dibSize,
+		topDown:     topDown,
+	}, true
+}
+
+func decodeBMPDirectThumb(src blobReader, info bmpHeaderInfo) (*image.RGBA, bool) {
+	if info.dibSize < 40 || info.planes != 1 || info.compression != 0 || (info.bpp != 24 && info.bpp != 32) {
+		return nil, false
+	}
+	bytesPerPixel := info.bpp / 8
+	rowStride := ((int64(info.w)*int64(info.bpp) + 31) / 32) * 4
+	if rowStride <= 0 || rowStride > 64<<20 {
+		return nil, false
+	}
+	if int64(info.pixelOffset) < 14+int64(info.dibSize) || int64(info.pixelOffset)+rowStride*int64(info.h) > src.Size() {
+		return nil, false
+	}
+	step := (max(info.w, info.h) + thumbMaxSide - 1) / thumbMaxSide
+	if step < 1 {
+		step = 1
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, (info.w+step-1)/step, (info.h+step-1)/step))
+	rowBuf := make([]byte, rowStride)
+	for y := 0; y < info.h; y += step {
+		srcRow := info.h - 1 - y
+		if info.topDown {
+			srcRow = y
+		}
+		off := int64(info.pixelOffset) + int64(srcRow)*rowStride
+		if _, err := src.Seek(off, io.SeekStart); err != nil {
+			return nil, false
+		}
+		if _, err := io.ReadFull(src, rowBuf); err != nil {
+			return nil, false
+		}
+		for x := 0; x < info.w; x += step {
+			p := x * bytesPerPixel
+			dst.SetRGBA(x/step, y/step, color.RGBA{R: rowBuf[p+2], G: rowBuf[p+1], B: rowBuf[p], A: 255})
+		}
+	}
+	return dst, true
+}
+
+func readISOBMFFBoxHeader(r io.ReadSeeker, pos, end int64) (typ string, hdrSize, boxSize int64, ok bool) {
+	if pos < 0 || pos+8 > end {
+		return "", 0, 0, false
+	}
+	if _, err := r.Seek(pos, io.SeekStart); err != nil {
+		return "", 0, 0, false
+	}
+	var head [8]byte
+	if _, err := io.ReadFull(r, head[:]); err != nil {
+		return "", 0, 0, false
+	}
+	sz := int64(binary.BigEndian.Uint32(head[0:4]))
+	typ = string(head[4:8])
+	hdrSize = 8
+	if sz == 1 {
+		if pos+16 > end {
+			return "", 0, 0, false
+		}
+		var ext [8]byte
+		if _, err := io.ReadFull(r, ext[:]); err != nil {
+			return "", 0, 0, false
+		}
+		u := binary.BigEndian.Uint64(ext[:])
+		if u < 16 || u > uint64(end-pos) {
+			return "", 0, 0, false
+		}
+		sz = int64(u)
+		hdrSize = 16
+	} else if sz == 0 {
+		sz = end - pos
+	}
+	if sz < hdrSize || pos+sz > end {
+		return "", 0, 0, false
+	}
+	return typ, hdrSize, sz, true
+}
+
+func isAVIFBrand(b []byte) bool {
+	return len(b) == 4 && (string(b) == "avif" || string(b) == "avis")
+}
+
+func avifDimensions(r io.ReadSeeker, totalSize int64) (int, int, bool) {
+	if totalSize < 16 {
+		return 0, 0, false
+	}
+	ftypType, ftypHdr, ftypSize, ok := readISOBMFFBoxHeader(r, 0, totalSize)
+	if !ok || ftypType != "ftyp" || ftypSize-ftypHdr < 8 || ftypSize > 4096 {
+		return 0, 0, false
+	}
+	ftypBody := make([]byte, ftypSize-ftypHdr)
+	if _, err := io.ReadFull(r, ftypBody); err != nil {
+		return 0, 0, false
+	}
+	hasAVIF := isAVIFBrand(ftypBody[0:4])
+	for i := 8; i+4 <= len(ftypBody) && !hasAVIF; i += 4 {
+		hasAVIF = isAVIFBrand(ftypBody[i : i+4])
+	}
+	if !hasAVIF {
+		return 0, 0, false
+	}
+	maxW, maxH := 0, 0
+	found := false
+	for pos, n := ftypSize, 0; pos+8 <= totalSize && n < 64; n++ {
+		typ, hdr, sz, ok := readISOBMFFBoxHeader(r, pos, totalSize)
+		if !ok {
+			break
+		}
+		if typ == "meta" && sz >= hdr+4 {
+			metaPos := pos + hdr + 4
+			metaEnd := pos + sz
+			for mp, mn := metaPos, 0; mp+8 <= metaEnd && mn < 64; mn++ {
+				mt, mh, ms, mok := readISOBMFFBoxHeader(r, mp, metaEnd)
+				if !mok {
+					break
+				}
+				if mt == "iprp" {
+					iprpEnd := mp + ms
+					for rp, rn := mp+mh, 0; rp+8 <= iprpEnd && rn < 64; rn++ {
+						rt, rh, rs, rok := readISOBMFFBoxHeader(r, rp, iprpEnd)
+						if !rok {
+							break
+						}
+						if rt == "ipco" {
+							ipcoEnd := rp + rs
+							for cp, cn := rp+rh, 0; cp+8 <= ipcoEnd && cn < 128; cn++ {
+								ct, ch, cs, cok := readISOBMFFBoxHeader(r, cp, ipcoEnd)
+								if !cok {
+									break
+								}
+								if ct == "ispe" && cs >= ch+12 {
+									var buf [12]byte
+									if _, err := io.ReadFull(r, buf[:]); err != nil {
+										return 0, 0, false
+									}
+									w := binary.BigEndian.Uint32(buf[4:8])
+									h := binary.BigEndian.Uint32(buf[8:12])
+									if w == 0 || h == 0 || w > maxThumbWidth || h > maxThumbHeight || uint64(w)*uint64(h) > maxThumbPixels {
+										return int(min(w, uint32(math.MaxInt32))), int(min(h, uint32(math.MaxInt32))), true
+									}
+									if int(w) > maxW {
+										maxW = int(w)
+									}
+									if int(h) > maxH {
+										maxH = int(h)
+									}
+									found = true
+								}
+								cp += cs
+							}
+						}
+						rp += rs
+					}
+				}
+				mp += ms
+			}
+			break
+		}
+		pos += sz
+	}
+	return maxW, maxH, found
+}
+
+func runThumbnailFFmpeg(ctx context.Context, format string, raw []byte, filePath string) ([]byte, error) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		return nil, errThumbFFmpegMissing
+	}
+	scaleFilter := fmt.Sprintf("scale='min(%d,iw)':'min(%d,ih)':force_original_aspect_ratio=decrease", thumbMaxSide, thumbMaxSide)
+	var args []string
+	switch format {
+	case "webp":
+		args = []string{"-v", "error", "-nostdin", "-protocol_whitelist", "pipe", "-f", "webp_pipe", "-threads", "1", "-filter_threads", "1", "-i", "pipe:0", "-frames:v", "1", "-map_metadata", "-1", "-vf", scaleFilter, "-f", "image2pipe", "-vcodec", "png", "pipe:1"}
+	case "bmp":
+		args = []string{"-v", "error", "-nostdin", "-protocol_whitelist", "pipe", "-f", "bmp_pipe", "-threads", "1", "-filter_threads", "1", "-i", "pipe:0", "-frames:v", "1", "-map_metadata", "-1", "-vf", scaleFilter, "-f", "image2pipe", "-vcodec", "png", "pipe:1"}
+	case "avif":
+		args = []string{"-v", "error", "-nostdin", "-protocol_whitelist", "file", "-format_whitelist", "mov", "-threads", "1", "-filter_threads", "1", "-i", filePath, "-frames:v", "1", "-map_metadata", "-1", "-vf", scaleFilter, "-f", "image2pipe", "-vcodec", "png", "pipe:1"}
+	default:
+		return nil, errors.New("unsupported thumbnail format")
+	}
+	cmd := command(ctx, "ffmpeg", args...)
+	if filePath == "" {
+		cmd.Stdin = bytes.NewReader(raw)
+	}
+	var out bytes.Buffer
+	cmd.Stdout = &boundedWriter{&out, maxThumbFFmpegOut}
+	if err := cmd.Run(); err != nil || out.Len() == 0 {
+		return nil, errors.New("thumbnail decode failed")
+	}
+	return out.Bytes(), nil
+}
+
+func (c *request) decodeThumbWithFFmpeg(format string, raw []byte, filePath string) *image.RGBA {
+	slotCtx, slotCancel := context.WithTimeout(c.r.Context(), 5*time.Second)
+	defer slotCancel()
+	select {
+	case thumbSlots <- struct{}{}:
+		defer func() { <-thumbSlots }()
+	case <-slotCtx.Done():
+		fail(503, "busy", "缩略图服务繁忙")
+	}
+	ctx, cancel := context.WithTimeout(c.r.Context(), 10*time.Second)
+	defer cancel()
+	pngBytes, err := thumbFFmpeg(ctx, format, raw, filePath)
+	if errors.Is(err, errThumbFFmpegMissing) {
+		fail(503, "thumbnail_unavailable", "服务器未安装 FFmpeg，暂无法生成此格式缩略图")
+	}
+	if err != nil || len(pngBytes) == 0 {
+		fail(415, "unsupported", "暂不支持生成此图片缩略图")
+	}
+	cfg, err := png.DecodeConfig(bytes.NewReader(pngBytes))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > thumbMaxSide || cfg.Height > thumbMaxSide {
+		fail(415, "unsupported", "无法解析缩略图输出")
+	}
+	img, err := png.Decode(bytes.NewReader(pngBytes))
+	if err != nil {
+		fail(415, "unsupported", "无法解析缩略图输出")
+	}
+	return scaleThumbnailImage(img)
+}
+
+func (c *request) thumbnailImage(f M, src blobReader) *image.RGBA {
+	if src.Size() <= 0 {
+		bad()
+	}
+	var head [64]byte
+	n, _ := io.ReadFull(src, head[:])
+	hdr := head[:n]
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		bad()
+	}
+	switch {
+	case (len(hdr) >= 8 && bytes.Equal(hdr[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})) ||
+		(len(hdr) >= 3 && hdr[0] == 0xff && hdr[1] == 0xd8 && hdr[2] == 0xff) ||
+		(len(hdr) >= 6 && (string(hdr[:6]) == "GIF87a" || string(hdr[:6]) == "GIF89a")):
+		cfg, _, err := image.DecodeConfig(src)
+		if err != nil {
+			bad()
+		}
+		checkThumbDims(cfg.Width, cfg.Height)
+		if src.Size() > maxThumbSourceBytes {
+			fail(413, "too_large", "图片文件过大，无法生成缩略图")
+		}
+		if _, err := src.Seek(0, io.SeekStart); err != nil {
+			bad()
+		}
+		img, _, err := image.Decode(src)
+		if err != nil {
+			bad()
+		}
+		return scaleThumbnailImage(img)
+
+	case len(hdr) >= 2 && hdr[0] == 'B' && hdr[1] == 'M':
+		info, ok := parseBMPHeader(hdr)
+		if !ok {
+			bad()
+		}
+		checkThumbDims(info.w, info.h)
+		if src.Size() > maxThumbSourceBytes {
+			fail(413, "too_large", "图片文件过大，无法生成缩略图")
+		}
+		if dst, directOK := decodeBMPDirectThumb(src, info); directOK {
+			return dst
+		}
+		if _, err := src.Seek(0, io.SeekStart); err != nil {
+			bad()
+		}
+		raw, err := io.ReadAll(io.LimitReader(src, maxThumbSourceBytes+1))
+		if err != nil || int64(len(raw)) > maxThumbSourceBytes {
+			fail(413, "too_large", "图片文件过大，无法生成缩略图")
+		}
+		return c.decodeThumbWithFFmpeg("bmp", raw, "")
+
+	case len(hdr) >= 12 && string(hdr[:4]) == "RIFF" && string(hdr[8:12]) == "WEBP":
+		w, h, ok := webpDimensions(hdr)
+		if !ok {
+			fail(415, "unsupported", "无法识别 WebP 图片尺寸")
+		}
+		checkThumbDims(w, h)
+		if src.Size() > maxThumbSourceBytes {
+			fail(413, "too_large", "图片文件过大，无法生成缩略图")
+		}
+		raw, err := io.ReadAll(io.LimitReader(src, maxThumbSourceBytes+1))
+		if err != nil || int64(len(raw)) > maxThumbSourceBytes {
+			fail(413, "too_large", "图片文件过大，无法生成缩略图")
+		}
+		return c.decodeThumbWithFFmpeg("webp", raw, "")
+
+	case len(hdr) >= 12 && string(hdr[4:8]) == "ftyp":
+		w, h, ok := avifDimensions(src, src.Size())
+		if !ok {
+			fail(415, "unsupported", "暂不支持此图片缩略图")
+		}
+		checkThumbDims(w, h)
+		if src.Size() > maxThumbSourceBytes {
+			fail(413, "too_large", "图片文件过大，无法生成缩略图")
+		}
+		if fb, isLocal := src.(*fileBlob); isLocal {
+			return c.decodeThumbWithFFmpeg("avif", nil, filepath.Join(bulk.Name(), fb.pool, f.s("blob")))
+		}
+		c.checkPool("default", true)
+		if _, err := src.Seek(0, io.SeekStart); err != nil {
+			bad()
+		}
+		dir := derivatives()
+		must(os.MkdirAll(dir, 0700))
+		tmp, err := os.CreateTemp(dir, ".src-*")
+		must(err)
+		tmpPath := tmp.Name()
+		defer os.Remove(tmpPath)
+		nWritten, copyErr := io.Copy(tmp, io.LimitReader(src, maxThumbSourceBytes+1))
+		closeErr := tmp.Close()
+		if copyErr != nil || closeErr != nil {
+			fail(503, "storage", "暂存图片失败")
+		}
+		if nWritten > maxThumbSourceBytes {
+			fail(413, "too_large", "图片文件过大，无法生成缩略图")
+		}
+		return c.decodeThumbWithFFmpeg("avif", nil, tmpPath)
+
+	default:
+		fail(415, "unsupported", "暂不支持此图片缩略图")
+		return nil
+	}
+}
+func (c *request) bundle(f M) any {
+	c.checkPool("default", false)
+	rows := c.rows(`select t.id,t.pool,t.blob,t.hash,t.size,t.kind,(select string_agg(a.name,'/' order by array_position(t.ids,a.id)) from files a where a.id=any(t.ids) and array_position(t.ids,a.id)>=array_position(t.ids,$1)) as entry from tree t where $1=any(t.ids) and not trashed`, f.s("id"))
+	for _, m := range rows {
+		if m.s("kind") == "file" && m.s("pool") != "" {
+			src := c.open(m)
+			src.Close()
+		}
+	}
+	c.w.Header().Set("Content-Type", "application/zip")
+	c.w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": f.s("name") + ".zip"}))
+	c.after = func() {
+		z := zip.NewWriter(c.guarded(c.w, f.s("id")))
+		for _, m := range rows {
+			entry := m.s("entry")
+			if m.s("kind") == "folder" {
+				entry += "/"
+			}
+			w, e := z.CreateHeader(&zip.FileHeader{Name: entry, Method: zip.Store})
+			if e != nil {
+				return
+			}
+			if m.s("kind") == "file" {
+				if c.one("select id from tree where id=$1 and $2=any(ids) and not trashed and blob=$3", m.s("id"), f.s("id"), m.s("blob")) == nil {
+					return
+				}
+				src := c.open(m)
+				_, e = io.Copy(w, src)
+				src.Close()
+				if e != nil {
+					return
+				}
+			}
+		}
+		z.Close()
+	}
+	return nil
+}
+
+// Long responses outlive their initial SQL transaction. Recheck live grants
+// before sending another chunk, including during ZIP streaming.
+type liveResponse struct {
+	pending int64
+	http.ResponseWriter
+	req  *request
+	file string
+	next time.Time
+}
+
+func (c *request) guarded(w http.ResponseWriter, file string) http.ResponseWriter {
+	c.live = &liveResponse{ResponseWriter: w, req: c, file: file, next: time.Now().Add(25 * time.Second)}
+	return c.live
+}
+func (w *liveResponse) Write(b []byte) (int, error) {
+	if time.Now().After(w.next) {
+		c := w.req
+		var grant M
+		if c.link != "" {
+			grant = c.one("select l.id from links l join tree t on l.file=any(t.ids) join users u on t.owner=u.id where t.id=$1 and l.id=$2 and not t.trashed and u.status='active' and l.revoked is null and l.hidden_at is null and (expires is null or expires>now()) and (l.password='' or exists(select from challenges ch where ch.digest=$3 and ch.purpose='unlock' and ch.subject=l.id and ch.expires>now()))", w.file, c.link, digest(c.cookie("link")))
+		} else {
+			grant = c.one(visible+" and t.id=$2 and not trashed and exists(select from sessions x join users u on x.uid=u.id where x.id=$3 and u.status='active' and x.expires>now())", c.uid, w.file, c.sid)
+		}
+		if grant == nil {
+			return 0, io.ErrClosedPipe
+		}
+		w.next = time.Now().Add(25 * time.Second)
+	}
+	return w.send(b)
+}

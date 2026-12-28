@@ -1,0 +1,2539 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import {branding, normalizeLangCode, openPageVersionModal, renderPublicSitePage, siteLogoCard, type PageLang} from './pages'
+import {ApiError,localURL, api, post, patch, del, list, id, query, type Data} from './api'
+import {
+  h, div, row, card, btn, link, form, input, select, field,
+  itemField, title, hint, t, lang, state, toast, fail, load, modal, ask, message,
+  copy, facts, date, size, pages, labels, statusName, save, remove, back, empty,
+  retry, done, refresh, userAvatar, type Child, type Action
+} from './ui'
+
+import {accessOverview,accessPolicy, permissions} from './access'
+import {providerName, renderProviderButtons} from './auth'
+import {transfers,transfersLabel,verification,audit,adminVisits,backups,smtpPanel, checkPolicy, limits, settingLabels} from './operations'
+import {proxyDiagnostics} from './proxy'
+import {hardwarePanel} from './hardware'
+import {reauth} from './personal'
+import {applySettingsBatch, clearPendingSetupSync, clearProxyWarn, queueFirstBackupIfNone, readPendingSetupSync, readProxyWarn, saveProxyWarn} from './setup'
+export const adminPages:Data={dashboard:'仪表盘|Dashboard|ダッシュボード',users:'用户与配额|Users and quotas|ユーザーと容量',links:'分享与流量|Link traffic|共有と転送',auth:'登录与账号|Sign-in policy|ログイン設定',captcha:'人机验证|Verification|認証',storage:'存储与灾备|Storage and recovery|ストレージと復旧',media:'媒体与预览|Media and preview|メディア',site:'站点与代理|Site and proxy|サイトとプロキシ',audit:'审计日志|Audit log|監査ログ',history:'设置历史|Settings history|変更履歴',performance:'性能与硬件|Hardware|ハードウェア',providers:'快捷登录|Identity providers|外部ログイン',smtp:'邮件|Email|メール',access:'设备与外部存储|Devices and storage|デバイスと外部ストレージ',jobs:'后台任务|Jobs|タスク',pools:'存储池|Storage pools|ストレージプール',invites:'邀请|Invites|招待',pages:'站点页面|Site pages|サイトページ'}
+const root=()=>state.user?.role==='superadmin'
+const roles={user:'用户|User|ユーザー',admin:'管理员|Administrator|管理者',superadmin:'超级管理员|Super admin|最高管理者'}
+const policies:Data={...settingLabels,shareByName:'允许按用户名共享|Share by username|ユーザー名で共有',attack:'加强验证|Enhanced verification|認証を強化',mode:'验证方式|Method|認証方法',enabled:'启用|Enable|有効',approval:'注册需要审核|Require approval|承認制',adminIdle:'管理员闲置超时（分钟）|Admin idle timeout (min)|管理者タイムアウト（分）',defaultQuota:'默认配额|Default quota|既定容量',trashDays:'回收站保留天数|Trash retention (days)|ゴミ箱保持日数',maxVersions:'保留版本数|Version limit|バージョン数',workers:'并行任务数|Workers|並列数',defaultDays:'默认有效天数|Default lifetime (days)|有効日数',maxDays:'最大有效天数|Maximum lifetime (days)|最大日数',allowPermanent:'允许永久链接|Allow permanent links|無期限リンク',locale:'备用语言|Fallback language|代替言語',theme:'默认主题|Theme|テーマ',transcode:'转码|Transcoding|変換',welcome:'欢迎语|Welcome|挨拶',announcement:'公告|Announcement|お知らせ',copyright:'版权信息|Copyright|著作権',mascot:'显示看板娘|Show mascot|キャラクター表示'}
+type ByteUnit='B'|'KiB'|'MiB'|'GiB'|'TiB'
+const byteUnitFactors:Record<ByteUnit,bigint>={B:1n,KiB:1024n,MiB:1048576n,GiB:1073741824n,TiB:1099511627776n}
+const byteUnitOrder:ByteUnit[]=['TiB','GiB','MiB','KiB','B']
+const byteUnitLabels:Record<ByteUnit,string>={B:'B',KiB:'KiB',MiB:'MiB',GiB:'GiB',TiB:'TiB'}
+function pickExactByteUnit(bytes:number|null,fallbackUnit:ByteUnit='GiB'):ByteUnit{
+ if(bytes===null||bytes===0)return fallbackUnit
+ const bi=BigInt(bytes)
+ for(const u of byteUnitOrder){
+  if(bi%byteUnitFactors[u]===0n)return u
+ }
+ return 'B'
+}
+function formatBytesInUnit(bytes:number|null,unit:ByteUnit):{text:string;exact:boolean}{
+ if(bytes===null)return {text:'',exact:true}
+ if(bytes===0)return {text:'0',exact:true}
+ const mul=byteUnitFactors[unit]
+ const bi=BigInt(bytes)
+ if(bi%mul===0n)return {text:(bi/mul).toString(),exact:true}
+ const scaled=bytes/Number(mul)
+ const text=Number(scaled.toFixed(6)).toString()
+ return {text,exact:false}
+}
+function parseExactByteInput(raw:string,unit:ByteUnit,allowEmpty:boolean):{ok:true;bytes:number|null}|{ok:false;error:string}{
+ const s=raw.trim()
+ if(!s){
+  if(allowEmpty)return {ok:true,bytes:null}
+  return {ok:false,error:t('请输入非负容量数值。|Enter a non-negative capacity value.|0以上の容量値を入力してください。')}
+ }
+ if(unit==='B'){
+  if(!/^\d+$/.test(s))return {ok:false,error:t('按字节（B）输入时仅允许非负整数。|Byte (B) input requires a non-negative integer.|バイト（B）指定は0以上の整数のみ入力できます。')}
+  const bi=BigInt(s)
+  if(bi>BigInt(Number.MAX_SAFE_INTEGER))return {ok:false,error:t('数值超出安全整数范围。|Value exceeds safe integer range.|値が安全な整数範囲を超えています。')}
+  return {ok:true,bytes:Number(bi)}
+ }
+ const m=/^(\d+)(?:\.(\d+))?$/.exec(s)
+ if(!m)return {ok:false,error:t('请输入有效的非负数字。|Enter a valid non-negative number.|有効な0以上の数値を入力してください。')}
+ const intPart=BigInt(m[1])
+ const fracStr=m[2]||''
+ if(fracStr.length>12)return {ok:false,error:t('小数位过多，请改用更小单位（如 B/KiB/MiB）输入精确值。|Too many decimal places; switch to a smaller unit (e.g. B/KiB/MiB) for exact bytes.|小数桁が多すぎます。より小さい単位（B/KiB/MiB）で指定してください。')}
+ const mul=byteUnitFactors[unit]
+ let total=intPart*mul
+ if(fracStr){
+  const scale=10n**BigInt(fracStr.length)
+  const numer=BigInt(fracStr)*mul
+  total+=(numer+(scale/2n))/scale
+ }
+ if(total>BigInt(Number.MAX_SAFE_INTEGER))return {ok:false,error:t('数值超出安全整数范围。|Value exceeds safe integer range.|値が安全な整数範囲を超えています。')}
+ return {ok:true,bytes:Number(total)}
+}
+interface ByteControlOpts{
+ label:string
+ initialBytes:number|null
+ allowEmpty?:boolean
+ defaultUnit?:ByteUnit
+ emptyHint?:string
+ zeroHint?:string
+}
+function createByteControl(opts:ByteControlOpts){
+ const initVal=typeof opts.initialBytes==='number'&&Number.isSafeInteger(opts.initialBytes)&&opts.initialBytes>=0?opts.initialBytes:null
+ let exactBytes:number|null=initVal
+ let dirty=false
+ let unit:ByteUnit=pickExactByteUnit(exactBytes,opts.defaultUnit||'GiB')
+ let parseError=''
+ let unitSwitchedNote=false
+
+ const numEl=h('input')
+ numEl.type='text'
+ numEl.inputMode='decimal'
+ numEl.autocomplete='off'
+ numEl.placeholder=opts.allowEmpty?t('留空使用默认值|Leave blank for default|空欄で既定値'):'0'
+ const unitEl=h('select','byteUnit')
+ unitEl.setAttribute('aria-label',t('显示与输入单位|Display and input unit|表示・入力単位'))
+ for(const u of ['B','KiB','MiB','GiB','TiB'] as ByteUnit[])unitEl.add(new Option(byteUnitLabels[u],u))
+ unitEl.value=unit
+
+ const preview=h('small','muted wrap')
+ const errLine=h('small','error wrap')
+
+ const syncDisplay=(keepRawInput=false)=>{
+  if(!keepRawInput){
+   const formatted=formatBytesInUnit(exactBytes,unit)
+   numEl.value=formatted.text
+  }
+  errLine.textContent=parseError
+  if(parseError){
+   preview.textContent=''
+   return
+  }
+  if(exactBytes===null){
+   preview.textContent=t(opts.emptyHint||'留空：使用站点默认配额|Blank: uses site default quota|空欄：サイト既定容量を使用')
+   return
+  }
+  const exactStr=exactBytes.toLocaleString()
+  if(exactBytes===0){
+   preview.textContent=`0 B（0 ${t('字节|bytes|バイト')}）${opts.zeroHint?' · '+t(opts.zeroHint):''}`
+   return
+  }
+  const unitNote=unitSwitchedNote
+   ?` · ${t('仅切换显示单位，精确字节值保持不变|Display unit changed only; exact byte value unchanged|表示単位のみ切替・正確なバイト値は不変')}`
+   :''
+  preview.textContent=`${t('保存值|Saved value|保存値')}：${size(exactBytes)}（${t('精确|exact|正確')} ${exactStr} ${t('字节|bytes|バイト')}）${unitNote}`
+ }
+
+ numEl.oninput=()=>{
+  unitSwitchedNote=false
+  const parsed=parseExactByteInput(numEl.value,unit,!!opts.allowEmpty)
+  if(!parsed.ok){
+   parseError=parsed.error
+   dirty=true
+   syncDisplay(true)
+   return
+  }
+  parseError=''
+  exactBytes=parsed.bytes
+  dirty=true
+  syncDisplay(true)
+ }
+
+ unitEl.onchange=()=>{
+  unit=unitEl.value as ByteUnit
+  if(parseError){
+   const parsed=parseExactByteInput(numEl.value,unit,!!opts.allowEmpty)
+   if(parsed.ok){
+    parseError=''
+    exactBytes=parsed.bytes
+    dirty=true
+    syncDisplay(true)
+    return
+   }
+   parseError=parsed.error
+   syncDisplay(true)
+   return
+  }
+  // Critical: changing display unit alone NEVER alters exactBytes or marks the field dirty.
+  unitSwitchedNote=exactBytes!==null&&exactBytes>0
+  syncDisplay(false)
+ }
+
+ syncDisplay(false)
+ const el=h('div','field byteField',
+  h('span','',t(opts.label)),
+  h('div','row byteRow',numEl,unitEl),
+  preview,
+  errLine
+ )
+ return {
+  el,
+  read():{changed:boolean;value:number|null}{
+   if(parseError)throw Error(parseError)
+   return {changed:dirty,value:exactBytes}
+  }
+ }
+}
+const edit='编辑|Edit|編集',add='添加|Add|追加',disabled='服务器尚未启用此功能|Unavailable on this server|このサーバーでは利用できません'
+const unknownCap='未知|Unknown|不明'
+const capSize=(n:unknown)=>typeof n==='number'&&Number.isFinite(n)?size(n):t(unknownCap)
+function backupDirHint(code:string):string{
+ switch(code){
+  case 'not_configured':
+   return t('未配置独立的服务器备份目录（DRIVE_BACKUP）。请在宿主机挂载独立 0700 目录并配置 DRIVE_BACKUP 重启服务后再开启。|No separate server backup directory (DRIVE_BACKUP) is configured. Mount an isolated 0700 directory, configure DRIVE_BACKUP, and restart before enabling.|独立したバックアップ先（DRIVE_BACKUP）が未設定です。0700の別ディレクトリをマウントして設定・再起動してから有効化してください。')
+  case 'permissions':
+   return t('备份目录权限过宽，必须为服务运行用户独享的 0700 权限，请修正后重试。|Backup directory permissions are too permissive; it must be 0700 owned by the service user.|バックアップ先の権限が広すぎます。サービス実行ユーザー所有の0700に修正してください。')
+  case 'overlap':
+   return t('备份目录与状态目录或默认数据目录重叠，请改为互不嵌套的独立目录并重启服务。|Backup directory overlaps with DRIVE_STATE or BULK_DIR; configure a non-overlapping directory and restart.|バックアップ先が状態領域またはデータ領域と重複しています。独立した別ディレクトリへ変更して再起動してください。')
+  case 'invalid_path':
+  case 'not_dir':
+  case 'unreadable':
+   return t('DRIVE_BACKUP 路径无效或不可读写，请核查挂载点与属主权限。|DRIVE_BACKUP path is invalid or unreadable; verify the mount and ownership.|DRIVE_BACKUP が無効または読み書きできません。マウントと所有権を確認してください。')
+  default:
+   return t('独立备份目录状态暂不可用，请检查服务器挂载与权限。|Backup directory is currently unavailable; verify server mount and permissions.|独立バックアップ先が現在利用できません。マウントと権限を確認してください。')
+ }
+}
+function poolBadge(p:Data){
+ const st=String(p.effectiveStatus||p.status||'active')
+ const prefix=st==='active'?'● ':st==='readonly'?'⊘ ':st==='full'?'▲ ':st==='pending_auth'?'! ':'✕ '
+ const cls=st==='active'?'stateTag poolTag':st==='readonly'||st==='full'?'stateTag warn poolTag':'stateTag bad poolTag'
+ return h('span',cls,prefix+statusName(st))
+}
+function poolMountBadge(p:Data){
+ const ms=String(p.mountStatus||'')
+ if(!ms)return null
+ if(ms==='separate_fs')return h('span','stateTag poolTag','◫ '+t('独立文件系统挂载点|Distinct FS mount|独立FSマウント'))
+ if(ms==='same_fs_as_bulk')return h('span','stateTag warn poolTag','≡ '+t('同默认存储根文件系统|Same FS as BULK_DIR|BULK_DIRと同一FS'))
+ if(ms==='default_root')return h('span','stateTag warn poolTag','◫ '+t('默认存储根下|Under BULK_DIR|BULK_DIR配下'))
+ if(ms==='mount_lost')return h('span','stateTag bad poolTag','! '+t('独立挂载已丢失|Separate mount lost|独立マウント喪失'))
+ if(ms==='network_mount')return h('span','stateTag poolTag','◫ '+t('已核验共享挂载|Verified share mount|検証済み共有マウント'))
+ if(ms==='mount_invalid')return h('span','stateTag bad poolTag','! '+t('共享挂载异常|Invalid share mount|共有マウント異常'))
+ if(ms==='remote_endpoint')return h('span','stateTag warn poolTag','⇄ '+t('远端端点（本地仅暂存）|Remote endpoint (local staging)|リモート接続先（ローカル一時領域）'))
+ return h('span','stateTag warn poolTag','? '+t('挂载状态未知|Mount status unknown|マウント状態不明'))
+}
+function poolSentinelBadge(p:Data){
+ if(typeof p.sentinelOk!=='boolean')return null
+ return p.sentinelOk
+  ?h('span','stateTag poolTag','✓ '+t('哨兵有效|Sentinel OK|マーカー有効'))
+  :h('span','stateTag bad poolTag','✕ '+t('哨兵缺失或不符|Sentinel missing/mismatch|マーカー欠落または不一致'))
+}
+function poolMountNotice(p:Data):HTMLElement|null{
+ const ms=String(p.mountStatus||'')
+ if(ms==='mount_lost'){
+  const el=h('p','error snapAlert',t('检测到该池曾位于独立文件系统，现已回落至父文件系统（BULK_DIR），服务端已阻止读写以防数据静默写入父盘；请核查宿主机硬盘挂载与容器绑定挂载并恢复。|This pool was previously observed on a distinct filesystem and has fallen back to BULK_DIR. Writes are blocked to prevent silent parent-disk fallback; verify host disk and container bind mounts.|独立ファイルシステム上で認識されていたプールが親ファイルシステム（BULK_DIR）へフォールバックしたため書き込みを遮断しました。ホストのマウントとコンテナのバインドマウントを確認してください。'))
+  el.setAttribute('role','alert')
+  return el
+ }
+ if(p.sentinelOk===false){
+  const el=h('p','error snapAlert',t('未找到匹配的 .drive 池哨兵文件（服务绝不自动创建空目录或重造哨兵），已阻止写入以防落入未挂载空目录；请核查宿主机挂载、目录权限（0700 / UID 999）与 .drive 文件。|Matching .drive pool sentinel is missing (the server never auto-creates directories or sentinels). Writes are blocked to prevent writing into an unmounted empty directory; verify host mount, permissions (0700 / UID 999), and .drive sentinel.|一致する .drive プールマーカーが見つかりません（空ディレクトリやマーカーの自動生成は行いません）。未マウント空ディレクトリへの書き込みを防ぐため遮断済みです。マウント・権限（0700 / UID 999）・.drive を確認してください。'))
+  el.setAttribute('role','alert')
+  return el
+ }
+ if(ms==='mount_invalid'){
+  const el=h('p','error snapAlert',t('网络共享挂载缺失或文件系统类型不符，服务端已阻止写入以防落入父盘；请先在宿主机挂载 SMB/NFS 并绑定挂载至容器。|Network share mount is missing or has an invalid filesystem type. Writes are blocked to prevent parent-disk fallback; mount SMB/NFS on the host and bind-mount into the container.|ネットワーク共有マウントが未接続または種別不一致のため親ディスクへの書き込みを遮断しました。ホストで SMB/NFS をマウントしコンテナへバインドしてください。'))
+  el.setAttribute('role','alert')
+  return el
+ }
+ if(p.driver==='local'&&p.id!=='default'&&ms==='separate_fs'){
+  return hint('挂载核对：设备号（st.Dev）不同于默认存储根且 .drive 哨兵有效，属于独立文件系统挂载点；容器无法单凭设备号证明物理独立硬盘（如双分区/LVM），请由部署者在宿主机核对真实块设备，并点击「检测」验证实际写入权限。|Mount check: st.Dev differs from BULK_DIR with a valid .drive sentinel (distinct filesystem mountpoint). Container stat alone cannot prove a separate physical HDD (e.g. partitions/LVM); verify the host block device and run Probe to test actual write permissions.|マウント確認：st.Dev が BULK_DIR と異なり .drive マーカーも有効な独立ファイルシステムです。コンテナ単体では物理独立HDD（別パーティションやLVMとの区別）を証明できないため、ホスト側で実ディスクを確認し「確認」で実書き込みを検証してください。')
+ }
+ if(p.driver==='local'&&p.id!=='default'&&ms==='same_fs_as_bulk'){
+  return hint('挂载核对：当前与默认存储根（BULK_DIR）设备号相同并共用容量组（合法同盘多池可正常使用，不重复累计空间）。若计划接入第二块独立硬盘，请勿直接写入，先保持/设为只读并按部署说明将 .drive 移至独立卷、在 compose.override.yml 中绑定挂载至 BULK_DIR/<池编号> 并重建 drive，再核对挂载身份与执行「检测」。|Mount check: same st.Dev as BULK_DIR (shared capacity group; valid for same-disk multi-pool without double-counting). If attaching a second HDD, keep read-only, move .drive onto the second disk, bind-mount BULK_DIR/<pool-id> in compose.override.yml, recreate drive, then verify mount identity and run Probe.|マウント確認：BULK_DIR と同一の st.Dev で容量グループを共有しています（同一ディスク複数プールとして有効・重複計上なし）。2台目の独立HDDを接続する場合は書き込み前に読み取り専用とし、.drive を独立ボリュームへ移動して compose.override.yml で BULK_DIR/<プールID> をバインドマウント、drive を再作成してからマウント種別と「確認」を検証してください。')
+ }
+ return null
+}
+function jobBadge(status:string){
+ const prefix=status==='done'?'● ':status==='queued'?'↻ ':status==='paused'?'⏸ ':status==='failed'?'! ':'⊘ '
+ const cls=status==='done'?'stateTag poolTag':status==='failed'?'stateTag bad poolTag':'stateTag warn poolTag'
+ return h('span',cls,prefix+statusName(status))
+}
+const jobOpToast:Record<string,string>={
+ retry:'任务已重新加入后台队列（尚未完成），请刷新查看真实进展。|Job re-queued (not finished yet). Refresh to track real progress.|タスクを再キューしました（未完了）。更新して進捗を確認してください。',
+ resume:'任务已恢复排队（尚未完成），请刷新查看真实进展。|Job resumed in queue (not finished yet). Refresh to track real progress.|タスクのキューを再開しました（未完了）。更新して進捗を確認してください。',
+ pause:'任务已暂停，已处理数据已保留。|Job paused. Already-processed data is preserved.|タスクを一時停止しました。処理済みデータは保持されています。',
+ cancel:'任务已取消，既有与已处理数据均保持不变。|Job cancelled. Existing and already-processed data is preserved.|タスクを中止しました。既存・処理済みデータは保持されます。'
+}
+function jobActionButtons(j:Data,onUpdated:()=>void):HTMLElement[]{
+ const out:HTMLElement[]=[]
+ if(!root()||['done','cancelled'].includes(String(j.status||'')))return out
+ const item='/admin/jobs/'+id(String(j.id))
+ const labelFor=()=>statusName(String(j.kind||''))+' · '+String(j.sourceName||j.source)+' → '+String(j.targetName||j.target)
+ const act=(name:string,op:string,cls='')=>btn(name,()=>ask(name,labelFor(),async()=>{
+  await post(item+'/'+op)
+  onUpdated()
+  queueMicrotask(()=>toast(t(jobOpToast[op]||done)))
+ }),cls)
+ if(j.status==='failed')out.push(act('重新排队重试|Retry job|再試行','retry','primary'))
+ else if(j.status==='paused')out.push(act('继续|Resume|再開','resume','primary'))
+ else out.push(act('暂停|Pause|一時停止','pause','outline'))
+ out.push(act('取消|Cancel|中止','cancel','danger'))
+ return out
+}
+function poolJobProgress(j:Data,compact=false){
+ const kind=String(j.kind||'')
+ if(kind!=='migrate'&&kind!=='replicate')return null
+ const srcLabel=String(j.sourceName||j.source||'')
+ const dstLabel=String(j.targetName||j.target||'')
+ const st=String(j.status||'')
+ const parts:Child[]=[
+  hint(t(labels.done)+'：'+String(Number(j.done||0)))
+ ]
+ if(typeof j.remaining==='number'){
+  const remBytes=typeof j.remainingBytes==='number'?'（'+size(j.remainingBytes)+'）':''
+  parts.push(hint(t(labels.remaining)+'：'+String(j.remaining)+remBytes))
+ }else if(st==='cancelled'){
+  parts.push(hint(t('剩余量：任务已取消，不再统计|Remaining: not tracked after cancellation|残り：中止後は集計しません')))
+ }
+ const remPending=typeof j.remotePending==='number'?j.remotePending:0
+ const remFailed=typeof j.remoteFailed==='number'?j.remoteFailed:0
+ const remUnverified=typeof j.remoteUnverified==='number'?j.remoteUnverified:0
+ const hasRemoteCounts=typeof j.remotePending==='number'||typeof j.remoteFailed==='number'||typeof j.remoteUnverified==='number'
+ const poolPending=typeof j.targetPoolPending==='number'?j.targetPoolPending:0
+ const poolFailed=typeof j.targetPoolFailed==='number'?j.targetPoolFailed:0
+ const scope=String(j.remoteScope||'')
+ const isRemoteTarget=Boolean(scope)||(Boolean(j.targetDriver)&&j.targetDriver!=='local')
+ if(typeof j.trackedObjects==='number'){
+  parts.push(hint(t(labels.trackedObjects)+'：'+String(j.trackedObjects)))
+ }
+ if(hasRemoteCounts||(isRemoteTarget&&scope!=='legacy_untracked'&&st!=='cancelled')){
+  parts.push(hint(t(labels.remotePending)+'：'+String(remPending)))
+  if(remFailed>0)parts.push(h('span','error',t(labels.remoteFailed)+'：'+String(remFailed)))
+  if(remUnverified>0)parts.push(h('span','error',t(labels.remoteUnverified)+'：'+String(remUnverified)))
+ }
+ if(j.updated)parts.push(hint(t(labels.updatedAt)+'：'+date(String(j.updated))))
+ const box=h('div',compact?'stack jobBox compact':'stack jobBox',
+  row(h('strong','wrap',statusName(kind)+'：'+srcLabel+' → '+dstLabel),jobBadge(st)),
+  h('div','row poolFacts',...parts)
+ )
+ if(isRemoteTarget){
+  if(scope==='job'){
+   box.append(hint(st==='cancelled'
+    ?'本任务已按实际处理对象单独记录；已取消的历史任务不再随目标池后续新传输变更状态，遗留未完成传输请在目标池“远端传输”查看。|This job tracked its own processed objects. Cancelled jobs do not change with later target transfers; inspect remaining items in target Remote transfers.|本タスクは処理対象ごとに記録されています。中止済みタスクは後続転送で変動しません。残件は移行先の「リモート転送」で確認してください。'
+    :'远端进度按本次任务实际处理对象单独关联核对，不受同目标池其他或历史任务失败干扰；缺少追踪或完成记录绝不推定为成功。|Remote progress is verified strictly against objects processed by this job, isolated from other or prior jobs on the same target pool. Missing tracking or completion records never count as success.|リモート進捗は本タスクが処理した対象のみで検証し、同一ターゲット上の他タスクや過去タスクの失敗に影響されません。記録欠落は成功とみなしません。'))
+  }else if(scope==='source_target_legacy'){
+   box.append(hint('升级前创建的在途任务缺少单任务对象关联，当前按“来源→目标”关联对象兜底核对（同源同目标历史未完成项会一并计入）；缺少有效完成记录不推定为成功。|Pre-upgrade active job without per-job object tracking; falling back to source→target object relation (may include prior unfinished items for the same pair). Missing completion records never count as success.|アップグレード前に作成された進行中タスクのため、移行元→移行先の関連オブジェクトで暫定検証しています（同一ペアの過去未完了分を含む場合があります）。完了記録の欠落は成功とみなしません。'))
+  }else if(scope==='legacy_untracked'){
+   box.append(hint('历史任务（升级前创建，无按任务对象关联记录），仅展示原始任务状态，不回推或伪造远端传输归属。|Historical job created before per-job object tracking; shows original job status only without reconstructing or fabricating remote transfer attribution.|タスク別追跡導入前の履歴タスクです。元の状態のみ表示し、リモート転送の帰属は推測・再構成しません。'))
+  }
+ }
+ const otherPending=Math.max(0,poolPending-remPending)
+ const otherFailed=Math.max(0,poolFailed-remFailed)
+ if(isRemoteTarget&&st!=='done'&&st!=='cancelled'&&(otherPending>0||otherFailed>0)){
+  const l=lang()
+  const poolNotice=l==='en'
+   ?`Target pool-wide notice: ${otherPending} queued / ${otherFailed} failed transfer(s) belong to other uploads or prior jobs on this target pool and do not determine this job's status.`
+   :l==='ja'
+    ?`移行先プール全体通知：このターゲットプールには別アップロードや過去タスク由来の待機 ${otherPending} 件・失敗 ${otherFailed} 件がありますが、本タスクの完了判定には影響しません。`
+    :`目标池全池提示：该目标池另有 ${otherPending} 项待传 / ${otherFailed} 项失败属于其他上传或历史任务对象（不误判本任务状态）。`
+  box.append(hint(poolNotice))
+ }
+ if(st==='queued'&&typeof j.remaining==='number'&&j.remaining===0&&remPending>0){
+  box.append(hint('本地阶段已无剩余对象，正在等待目标远端写入与回读校验完成；未验证副本不计为完成，期间即便超过源副本原保留期限仍保留可读源数据。|No local objects remain; waiting for remote write and readback verification. Unverified copies never count as completed, and readable source copies remain protected even past retention expiry.|ローカル残件はありません。リモート書き込みと検証の完了待ちです（未検証コピーは完了扱いにならず、元データも保持期限経過後まで保護されます）。'))
+ }
+ if(st==='failed'){
+  const errBox=h('p','error snapAlert',String(j.error||t('任务失败已停止|Job failed and stopped|タスクが失敗して停止しました')))
+  errBox.setAttribute('role','alert')
+  box.append(
+   errBox,
+   hint('源池有效数据已保留（远端未确认完成前即便超期也不会清理最后一份已验证源副本），未校验副本不会算作成功；排除故障后点击“重新排队重试”仅继续处理剩余对象，不会重复记账。|Valid source data is preserved (retained even past expiry while remote transfer is unconfirmed) and unverified copies never count as succeeded. After resolving the issue, retrying resumes only remaining objects without double-counting.|移行元の有効データは保持され（リモート未確認の間は期限経過後も保護）、未検証コピーは完了扱いになりません。障害解消後に再試行すると残件のみ処理し、重複計上されません。')
+  )
+  if(root()&&(remFailed>0||remUnverified>0||otherFailed>0||isRemoteTarget)){
+   box.append(row(
+    btn(transfersLabel,()=>transfers(String(j.target||'')),'outline'),
+    !compact&&link('前往存储池处理目标|Open storage pools|ストレージプールへ','admin/pools','outline')
+   ))
+  }
+ }
+ if(compact&&root()){
+  box.append(row(...jobActionButtons(j,state.refresh),link('查看后台任务|View jobs|タスク一覧','admin/jobs','outline')))
+ }
+ return box
+}
+function retireBlockerEntries(pool:Data,retire:Data,onNav?:()=>void):{text:string;action?:HTMLElement}[]{
+ const navLink=(label:string,dest:string)=>btn(label,()=>{
+  onNav?.()
+  if(location.hash==='#/'+dest)state.refresh()
+  else location.hash='#/'+dest
+ },'outline')
+ const listOut:{text:string;action?:HTMLElement}[]=[]
+ const codes:string[]=Array.isArray(retire.blockers)?retire.blockers.map(String):[]
+ const l=lang()
+ for(const code of codes){
+  if(code==='default'){
+   listOut.push({text:t('默认存储池永久受保护，禁止退池。|The default storage pool is permanently protected and cannot be retired.|既定ストレージプールは恒久保護されており削除できません。')})
+  }else if(code==='active_jobs'){
+   const n=Number(retire.activeJobs||0)
+   listOut.push({
+    text:l==='en'?`${n} unfinished migration/replication job(s) reference this pool. Wait for completion or cancel them in Jobs.`
+     :l==='ja'?`未完了の移行・複製タスクが ${n} 件あります。「タスク」で完了を待つか中止してください。`
+     :`存在 ${n} 个未结束的迁移或复制任务，请先在「后台任务」等待完成或取消。`,
+    action:navLink(adminPages.jobs,'admin/jobs')
+   })
+  }else if(code==='pinned_users'){
+   const n=Number(retire.pinnedUsers||0)
+   listOut.push({
+    text:l==='en'?`${n} user(s) are pinned to this pool. Unassign their pool in Users and quotas first.`
+     :l==='ja'?`${n} 人のユーザーがこのプールに固定されています。「ユーザーと容量」で指定を解除してください。`
+     :`有 ${n} 位用户指定了此存储池，请先在「用户与配额」解除其存储池绑定。`,
+    action:navLink(adminPages.users,'admin/users')
+   })
+  }else if(code==='uploads'){
+   const n=Number(retire.uploads||0)
+   listOut.push({
+    text:l==='en'?`${n} in-flight or uncleaned upload session(s) exist on this pool. Set the pool read-only to block new uploads and wait for sessions to finish, cancel, or expire.`
+     :l==='ja'?`進行中または未整理のアップロードが ${n} 件あります。読み取り専用にして新規受付を止め、完了・中止・期限切れを待ってください。`
+     :`存在 ${n} 个在途或未清理上传会话。建议先设为只读阻止新上传，待其完成、取消或到期回收。`
+   })
+  }else if(code==='blobs'){
+   const n=Number(retire.blobs||0)
+   listOut.push({
+    text:l==='en'?`${n} active primary object(s) still reside on this pool. Set the pool read-only, run Migrate to a healthy writable pool, and wait until the job completes.`
+     :l==='ja'?`有効な主オブジェクトが ${n} 件残っています。読み取り専用にした上で正常な書き込み可能プールへ「移行」し、完了を待ってください。`
+     :`仍有 ${n} 个活跃主对象位于此池。请先设为只读阻止新写入，再发起「迁移」至健康可写池并等待迁移完成。`
+   })
+  }else if(code==='replicas'){
+   const total=Number(retire.replicas||0)
+   const timed=Number(retire.timedReplicas||0)
+   const perm=Number(retire.permanentReplicas||0)
+   const unconfirmed=Number(retire.unconfirmedRemoteReplicas||0)
+   const until=retire.replicaKeepUntil?date(String(retire.replicaKeepUntil)):''
+   const parts:string[]=[]
+   if(timed>0){
+    parts.push(l==='en'?`${timed} timed retention replica(s)${until?' (latest expiry: '+until+')':''} — wait for the natural retention period to expire (bypassing 7-day protection is prohibited).`
+     :l==='ja'?`保持期限付きコピー ${timed} 件${until?'（最遅期限：'+until+'）':''} — 自然満了を待ってください（7日間保護の回避は禁止）。`
+     :`含 ${timed} 个保留期副本${until?'（最晚到期：'+until+'）':''}，须等待保留期自然到期（禁止绕过 7 天保护）。`)
+   }
+   if(unconfirmed>0){
+    parts.push(l==='en'?`${unconfirmed} replica(s) remain protected past expiry because the remote target has not confirmed verified transfer completion; complete remote transfer verification on the target pool first.`
+     :l==='ja'?`うち ${unconfirmed} 件は移行先リモートでの検証済み転送が未完了のため期限経過後も継続保護されています。先に移行先プールの転送検証を完了してください。`
+     :`其中 ${unconfirmed} 个副本因目标远端尚未确认传输完成而被持续保护（即便超过原保留期限也不会自动清理，以防丢失最后一份已验证源数据），请先在目标池完成远端传输验证。`)
+   }
+   if(perm>0){
+    parts.push(l==='en'?`${perm} permanent replicated copy(ies) (no automatic expiry) — cannot retire until source file versions are purged or dereferenced per policy.`
+     :l==='ja'?`恒久複製コピー ${perm} 件（自動期限なし）— 対象ファイル版が整理され参照が外れるまで退池できません。`
+     :`含 ${perm} 个常规复制副本（无自动到期时间），须待对应对象版本清理并解除引用后方可退池。`)
+   }
+   if(!parts.length){
+    parts.push(l==='en'?`${total} replica(s) still exist on this pool.`
+     :l==='ja'?`コピーが ${total} 件残っています。`
+     :`仍有 ${total} 个副本记录。`)
+   }
+   listOut.push({text:parts.join(' ')})
+  }else if(code==='garbage'){
+   const total=Number(retire.garbage||0)
+   const readyCnt=Number(retire.garbageReady||0)
+   const eligibleAt=retire.garbageEligibleAt?date(String(retire.garbageEligibleAt)):''
+   let msg=''
+   if(readyCnt===0&&eligibleAt){
+    msg=l==='en'?`${total} pending garbage item(s) are deferred by backup retention until ${eligibleAt}.`
+     :l==='ja'?`削除待ちゴミ ${total} 件はバックアップ保持のため ${eligibleAt} まで待機中です。`
+     :`有 ${total} 条待清理垃圾处于备份保留延迟期（最晚至 ${eligibleAt}），到期后由后台回收。`
+   }else if(readyCnt>0&&pool.status==='readonly'){
+    msg=l==='en'?`${total} garbage item(s) (${readyCnt} eligible), but read-only pools do NOT run background GC. Schedule a no-new-write maintenance window, temporarily switch this pool to Active so GC can drain it (note: while Active it may be selected for new writes and is not guaranteed to be excluded), then re-verify before retiring.`
+     :l==='ja'?`削除待ちゴミ ${total} 件（うち実行可能 ${readyCnt} 件）がありますが、読み取り専用プールはGCを実行しません。新規書き込みを避けるメンテナンス時間帯に一時的に「有効」へ戻してGC完了を待ち（有効中は新規書き込み先として選ばれる可能性があり自動除外は保証されません）、参照を再確認してから削除してください。`
+     :`有 ${total} 条待清理垃圾（${readyCnt} 条已到期），但只读池不执行后台垃圾回收。请先安排避免新写入的维护窗口，临时恢复为「读写」待后台清理完成并复核引用（注意：恢复读写期间该池仍可能被选中承接新写入，不能保证自动排除），再执行退池。`
+   }else if(pool.suspendedReason==='revoked'){
+    msg=l==='en'?`${total} garbage item(s) waiting; node is unapproved or revoked so GC is skipped. Complete approval in Node enrollments first.`
+     :l==='ja'?`削除待ちゴミ ${total} 件。ノード未承認または取消済みのためGCがスキップされています。先にノード登録で承認してください。`
+     :`有 ${total} 条待清理垃圾，因节点未获批或已撤销被后台回收跳过，请先在「节点登记」完成审批。`
+   }else if(pool.suspendedReason){
+    msg=l==='en'?`${total} garbage item(s) waiting; remote pool is halted so GC is skipped. Verify credentials and retry remote transfers first.`
+     :l==='ja'?`削除待ちゴミ ${total} 件。リモート一時停止中のためGCがスキップされています。認証確認後に転送を再試行してください。`
+     :`有 ${total} 条待清理垃圾，因远端池已暂停被后台回收跳过，请核对凭据并手动重试恢复远端连接。`
+   }else if(pool.driver&&pool.driver!=='local'){
+    msg=l==='en'?`${total} remote garbage item(s) waiting for synchronous remote delete confirmation (HTTP 200/204 or SFTP 0). Unconfirmed deletes continue blocking retirement; no unapproved force-clear exists.`
+     :l==='ja'?`リモート削除待ちゴミ ${total} 件。同期削除の成功確認（HTTP 200/204 または SFTP 0）が必要です。未確認項目は削除を阻止し続けます（強制消込はありません）。`
+     :`有 ${total} 条远端待清理垃圾，需等待远端同步删除成功确认（HTTP 200/204 或 SFTP 0）；未确认删除会继续阻止退池，无强制清账入口。`
+   }else{
+    msg=l==='en'?`${total} garbage item(s) waiting for background GC and empty-pack reclamation. Refresh to re-check.`
+     :l==='ja'?`削除待ちゴミ ${total} 件がバックグラウンドGC待機中です。更新して再確認してください。`
+     :`有 ${total} 条待清理垃圾等待后台回收与空包释放，请稍后刷新复核。`
+   }
+   listOut.push({text:msg})
+  }else if(code==='transfers'){
+   const total=Number(retire.transfers||0)
+   const qCnt=Number(retire.transfersQueued||0)
+   const fCnt=Number(retire.transfersFailed||0)
+   const dCnt=Number(retire.transfersDone||0)
+   const text=l==='en'?`${total} remote transfer record(s) remain (queued ${qCnt}, failed ${fCnt}, synced ${dCnt}). Resolve failed/queued transfers and wait for confirmed remote deletion after references clear; no force-clear exists.`
+    :l==='ja'?`リモート転送記録が ${total} 件残っています（待機 ${qCnt}・失敗 ${fCnt}・同期済 ${dCnt}）。失敗／待機を解消し、参照解除後の同期削除完了を待ってください（強制消込なし）。`
+    :`仍有 ${total} 条远端转存记录（待传 ${qCnt}、失败 ${fCnt}、已同步 ${dCnt}）。请处理失败/在途传输，并待引用解除后经远端同步删除确认清空（无强制清账入口）。`
+   listOut.push({text,action:btn(transfersLabel,()=>transfers(String(pool.id||'')),'outline')})
+  }else if(code==='packed_staging'){
+   const n=Number(retire.packedStaging||0)
+   listOut.push({
+    text:l==='en'?`${n} packed staging record(s) awaiting background cleanup.`
+     :l==='ja'?`パック一時記録が ${n} 件、バックグラウンド整理待ちです。`
+     :`有 ${n} 条已打包暂存记录等待后台清理。`
+   })
+  }else if(code==='pack_entries'){
+   const n=Number(retire.packEntries||0)
+   listOut.push({
+    text:l==='en'?`${n} active small-file pack entry(ies) remain. Migrate objects out, wait for retention expiry, and let background GC reclaim empty packs (partial packs are never compacted).`
+     :l==='ja'?`小ファイルパック内の有効エントリが ${n} 件残っています。移行と保持期限満了後、バックグラウンドGCによる空パック回収を待ってください。`
+     :`仍有 ${n} 条小文件包有效条目。须迁出对象、等保留期满并经后台清理空包后方可退池（不压实部分有效包）。`
+   })
+  }else{
+   listOut.push({
+    text:l==='en'?`Blocked by remaining pool reference (${code}). Refresh and verify before retiring.`
+     :l==='ja'?`残存参照（${code}）により退池できません。更新して確認してください。`
+     :`存在未清空的存储池引用（${code}），请核实并清理后再试。`
+   })
+  }
+ }
+ return listOut
+}
+function retireReadinessBox(pool:Data,retire:Data,inModal=false,onNav?:()=>void){
+ const isDef=retire.isDefault===true
+ const ready=retire.ready===true
+ const entries=retireBlockerEntries(pool,retire,onNav)
+ const badge=isDef
+  ?h('span','stateTag warn poolTag','⊘ '+t('默认池禁止退池|Default pool protected|既定プールは削除不可'))
+  :ready
+   ?h('span','stateTag poolTag','✓ '+t('无数据库引用阻塞（可尝试退池）|No DB blockers (ready to attempt retirement)|DB参照なし（削除実行可能）'))
+   :h('span','stateTag bad poolTag','⊘ '+t('暂不可退池|Retirement blocked|削除不可')+' ('+entries.length+')')
+ const kids:Child[]=[row(h('strong','',t('退池检查|Retirement readiness|退池チェック')),badge)]
+ if(ready&&!isDef){
+  const emptyPacks=Number(retire.emptyPacks||0)
+  const note=emptyPacks>0
+   ?(lang()==='en'?`Database references are clear. Server lock-time checks still run on delete; ${emptyPacks} empty pack record(s) will be reclaimed after commit. Unknown orphan files are never auto-deleted.`
+    :lang()==='ja'?`DB上の参照はありません。削除時にはサーバー側ロック内で再確認し、空パック ${emptyPacks} 件はコミット後に回収されます（不明ファイルは自動削除しません）。`
+    :`数据库引用已清空；提交退池时服务端仍会在写锁内复核引用与包文件锁，${emptyPacks} 个空包将在提交后自动回收（未知孤儿文件不会自动删除）。`)
+   :t('数据库引用已清空；提交退池时服务端仍会在写锁内复核引用与包文件锁（未知孤儿文件不会自动删除）。|Database references are clear. Server lock-time checks still verify references and pack locks on delete (unknown orphan files are never auto-deleted).|DB上の参照はありません。削除時にサーバー側ロック内で参照とパックロックを再確認します（不明ファイルは自動削除しません）。')
+  kids.push(hint(note))
+ }else if(entries.length){
+  const ul=h('ul','retireList')
+  for(const item of entries){
+   const li=h('li','',h('span','wrap',item.text))
+   if(item.action)li.append(' ',item.action)
+   ul.append(li)
+  }
+  kids.push(ul)
+ }
+ const el=h('div',inModal?'stack retireBox modalRetire':'stack retireBox',...kids)
+ return el
+}
+function showRetireBlockedModal(pool:Data,retire:Data){
+ let dlg:HTMLDialogElement|null=null
+ dlg=modal('无法退池：存在阻塞项|Cannot retire pool: blockers remain|退池できません：残存項目あり',
+  hint(String(pool.name||pool.id)),
+  retireReadinessBox(pool,retire,true,()=>dlg?.close()),
+  hint('系统不提供强制退池或未经批准的清账入口；请在完成上述前置条件后刷新再试。|Force retirement and unapproved ledger clearing are not permitted. Complete the steps above, refresh, and retry.|強制削除や未承認の強制消込は提供しません。上記を解消してから更新し再試行してください。')
+ )
+ return dlg
+}
+function poolSummaryCard(summary:Data){
+ const groups:Data[]=Array.isArray(summary.capacityGroups)?summary.capacityGroups:[]
+ const unk=Number(summary.unknownCapacityPools||0)
+ const kids:Child[]=[
+  row(
+   h('strong','',t(labels.poolSummary)),
+   h('span','poolMetric',t(labels.knownWritable)+'：'+capSize(summary.knownWritable)),
+   h('span','muted',t(labels.writablePools)+' '+String(summary.writablePools??0)+' / '+String(summary.totalPools??0))
+  )
+ ]
+ if(groups.length){
+  const bulkGrp=typeof summary.bulkCapacityGroup==='string'?summary.bulkCapacityGroup:''
+  for(const g of groups){
+   const names:string[]=Array.isArray(g.poolNames)?g.poolNames.map(String):[]
+   const shared=Array.isArray(g.poolIds)&&g.poolIds.length>1
+   const isBulk=Boolean(bulkGrp)&&String(g.id)===bulkGrp
+   kids.push(row(
+    h('strong','wrap',String(g.id)),
+    h('span','wrap',names.join(' / ')),
+    isBulk&&h('span','stateTag warn poolTag','◫ '+t('默认存储根容量组|BULK_DIR group|BULK_DIRグループ')),
+    shared&&h('span','stateTag warn poolTag','≡ '+t('共用容量组（不重复累计）|Shared capacity group (counted once)|共有容量グループ（重複計上なし）')),
+    hint(t(labels.writable)+' '+capSize(g.writable)+' · '+t(labels.physicalFree)+' '+capSize(g.physicalFree)+(g.unwrittenReserved?' · '+t(labels.unwrittenReserved)+' '+size(g.unwrittenReserved):''))
+   ))
+  }
+  kids.push(hint('容量组按内核文件系统设备号（st.Dev）去重，仅反映挂载的文件系统边界，不代表已实测物理单盘隔离。|Capacity groups deduplicate by kernel st.Dev; they reflect mounted filesystem boundaries and do not by themselves prove separate physical hard drives.|容量グループはカーネルの st.Dev で重複排除されます。マウントされたファイルシステム境界を示すものであり、物理HDDの独立性そのものを証明するものではありません。'))
+ }else{
+  kids.push(hint('尚无已核实物理文件系统的存储池。|No storage pools with verified physical filesystem capacity.|物理ファイルシステムを検証できたストレージプールはありません。'))
+ }
+ if(summary.hasUnknownCapacity&&unk>0){
+  kids.push(hint(
+   lang()==='en'
+    ?`Includes ${unk} pool(s) with unknown physical free space or unavailable status; excluded from verified totals and never grouped by matching numbers.`
+    :lang()==='ja'
+     ?`物理空き容量が不明または利用不可のプールが ${unk} 件あります。検証済み合計には含めず、同一容量による推測グルーピングも行いません。`
+     :`另含 ${unk} 个物理剩余空间未知或不可用的存储池，未计入已核实合计，也不按相同容量猜测分组。`
+  ))
+ }
+ const el=card(...kids)
+ el.classList.add('poolSummaryCard')
+ return el
+}
+function linkTrafficCard(summary:Data){
+ const byMonth:Data[]=Array.isArray(summary.byMonth)?summary.byMonth:[]
+ const byOwner:Data[]=Array.isArray(summary.byOwner)?summary.byOwner:[]
+ const kids:Child[]=[
+  row(h('strong','',t('全站分享流量统计|Site-wide share traffic|サイト全体の共有転送量')),h('span','poolMetric',t(labels.currentMonthBytes)+'：'+size(Number(summary.currentMonthBytes||0)))),
+  hint('本月与历史按月流量包含用户已移除或过期 30 天后已清理的分享链接流量（外键已解耦，不随链接清理丢失）；跨月流量归档与清理周期尚未单独定稿，现有按月记录原样保留。|Monthly totals include traffic from links removed by users or cleaned up 30 days after expiry (decoupled from link deletion). Cross-month traffic archiving/pruning policy is undecided, so existing monthly rows remain untouched.|月間集計にはユーザー削除済み・期限切れ30日後に整理済みのリンク転送量も含まれます（外部キー分離済み）。月跨ぎのアーカイブ・削除方針は未定のため既存記録をそのまま保持します。')
+ ]
+ if(byMonth.length){
+  kids.push(h('div','row poolFacts',h('small','muted',t('按月统计|By month|月別')+'：'),...byMonth.map(m=>hint(String(m.month||'')+' · '+size(Number(m.bytes||0))))))
+ }
+ if(byOwner.length){
+  kids.push(h('div','row poolFacts',h('small','muted',t('本月按用户|Current month by user|今月ユーザー別')+'：'),...byOwner.map(o=>hint(String(o.username||o.ownerId||t('未知|Unknown|不明'))+' · '+size(Number(o.bytes||0))))))
+ }
+ return card(...kids)
+}
+function providersCatalogPanel(res:Data,enabledGetter:()=>boolean){
+ const items:Data[]=Array.isArray(res.providerCatalog)?res.providerCatalog:[]
+ const groups:Array<{key:string; title:string}>=[
+  {key:'generic',title:'通用 OAuth2 / OIDC|Generic OAuth2 / OIDC|汎用 OAuth2 / OIDC'},
+  {key:'domestic',title:'境内提供方（服务端配置）|Domestic providers (server-configured)|国内プロバイダー（サーバー設定）'},
+  {key:'international',title:'境外提供方（服务端配置）|International providers (server-configured)|国外プロバイダー（サーバー設定）'}
+ ]
+ const qualNotes:Record<string,string>={
+  loopback_test_only:'当前仅限服务器侧回环测试地址（DRIVE_OAUTH_BASE）；外部公网与真机联调尚未完成。|Loopback test endpoint only via DRIVE_OAUTH_BASE; external production & device verification not completed.|DRIVE_OAUTH_BASE によるローカルループバック検証専用（外部・実機未検証）。',
+  external_qualification_required:'外部开发者资质、品牌授权与真机联调尚未完成；仅读取服务器本地回环配置（DRIVE_VENDORS），不得视为已验证。|External developer qualification, brand approval, and real-device testing are not completed; server loopback config only (not verified).|外部開発者資格・ブランド承認・実機検証は未完了です（サーバーローカル設定のみ・未検証）。',
+  apple_app_store_prerequisite:'Apple 登录在官网政策中要求关联已上架 App Store 的应用（X-03 待定），且尚未完成资质与真机联调。|Apple Sign-In requires an App Store app per official policy (X-03 pending); qualification and real-device verification not completed.|Apple サインインは App Store 公開アプリ要件（X-03 保留）があり、資格・実機検証とも未完了です。'
+ }
+
+ const listHost=div()
+ const previewHost=div()
+ let envMode:'desktop'|'mobile'|'wechat_in'='desktop'
+ const envBtns:Record<'desktop'|'mobile'|'wechat_in',HTMLButtonElement>={
+  desktop:btn('桌面浏览器|Desktop browser|デスクトップ',()=>{envMode='desktop';renderAll()},'outline'),
+  mobile:btn('手机浏览器|Mobile browser|モバイル',()=>{envMode='mobile';renderAll()},'outline'),
+  wechat_in:btn('微信内置浏览器|WeChat in-app|WeChat内ブラウザ',()=>{envMode='wechat_in';renderAll()},'outline')
+ }
+
+ const renderAll=()=>{
+  const globalOn=enabledGetter()
+  for(const k of ['desktop','mobile','wechat_in'] as const){
+   envBtns[k].className=envMode===k?'primary':'outline'
+   envBtns[k].setAttribute('aria-pressed',String(envMode===k))
+  }
+  const groupCards:Child[]=[]
+  for(const g of groups){
+   const gItems=items.filter(x=>String(x.group||'')===g.key)
+   if(!gItems.length)continue
+   groupCards.push(card(
+    h('strong','',t(g.title)),
+    ...gItems.map(p=>{
+     const pid=String(p.id||'')
+     const cfg=p.configured===true
+     const active=globalOn&&cfg
+     const statusBadge=active
+      ?h('span','stateTag poolTag','● '+t('已启用（未实测）|Enabled (unverified)|有効（未検証）'))
+      :cfg
+       ?h('span','stateTag warn poolTag','○ '+t('已配置未启用|Configured (disabled)|設定済み・無効'))
+       :h('span','stateTag unknown poolTag','— '+t('未配置|Not configured|未設定'))
+     const verBadge=h('span','stateTag warn poolTag','! '+t('真机验证：未验证|Real-device test: Unverified|実機検証：未検証'))
+     const cbPath=String(p.callbackPath||('/api/v1/auth/'+pid+'/callback'))
+     const cbRow=h('div','row poolIdRow',
+      h('small','muted',t('回调路径（只读）|Callback path (read-only)|コールバック経路（読み取り専用）')+'：'),
+      h('code','wrap',cbPath),
+      btn('复制|Copy|コピー',()=>copy(location.origin+cbPath),'outline')
+     )
+     const warnUnion=(pid==='wechat'||pid==='wechat-in')&&cfg&&p.wechatUnionConfigured===false
+      ?h('p','envNotice wrap',t('未配置跨入口 Group（unionid 关联），微信扫码与微信内登录将被视为两个独立身份。|Cross-entry Group (unionid) is not configured; WeChat QR and WeChat in-app will map to separate identities.|Group（unionid連携）未設定のため、QRログインとWeChat内ログインは別ID扱いとなります。'))
+      :null
+     return h('div','providerCard stack',
+      row(h('strong','wrap',`${providerName(pid,String(p.name||''))} (${pid})`),statusBadge,verBadge),
+      h('small','muted wrap',`${t('配置来源|Config source|設定元')}：${String(p.configSource||'')} · ${t(qualNotes[String(p.qualificationNote||'')]||qualNotes.external_qualification_required)}`),
+      warnUnion,
+      cbRow
+     )
+    })
+   ))
+  }
+  listHost.replaceChildren(...groupCards)
+
+  const visibleForEnv=items.filter(p=>{
+   if(!globalOn||p.configured!==true)return false
+   const envs:string[]=Array.isArray(p.environments)?p.environments.map(String):['desktop','mobile','wechat_in']
+   return envs.includes(envMode)
+  })
+  const renderedBtns=renderProviderButtons(visibleForEnv,{preview:true})
+  previewHost.replaceChildren(
+   renderedBtns
+    ?div(
+      hint('下方预览与登录页（U6）共用同一渲染组件，仅用于核对按钮标签与可见性（点击不会发起外部授权）。|This preview uses the exact same renderer as the sign-in screen (U6) to check labels and visibility (clicking does not start OAuth).|下のプレビューはログイン画面（U6）と同一コンポーネントで描画しています（クリックしても外部認証は開始しません）。'),
+      renderedBtns
+     )
+    :hint('当前环境下无已配置且启用的快捷登录入口，实际登录页不会渲染分隔线或快捷登录按钮区（不留空位，不提示未启用）。|No configured and enabled providers match this environment; the actual sign-in screen renders no divider or provider button area.|この環境で有効なプロバイダーがないため、実際のログイン画面には区切り線もボタン欄も表示されません。')
+  )
+ }
+
+ renderAll()
+ return {
+  el:div(
+   card(
+    title('安全边界与未验证声明|Security boundaries & verification notice|セキュリティ境界と未検証事項'),
+    hint('第三方快捷登录不会绕过邀请制与二次验证（TOTP）；管理员角色默认禁止通过快捷登录进入后台。所有 Client ID、Secret、私钥与回调端点均在服务器环境变量或受保护文件中配置，界面绝不展示或提交凭据。当前构建仅支持回环测试地址，外部厂商资质与真机联调均未完成，不可视为已验证。|Third-party sign-in never bypasses invites or TOTP; admins cannot sign in via third-party providers. All credentials and endpoints are managed strictly on the server and never exposed to the browser. This build enforces loopback test addresses only; external qualifications and real-device tests are unverified.|外部ログインは招待制や二段階認証をバイパスせず、管理者は既定で利用不可です。認証情報はサーバー側のみで管理されブラウザへは表示しません。外部資格・実機検証は未完了です。')
+   ),
+   card(
+    title('登录页按钮实时预览（与 U6 登录页一致）|Live sign-in button preview (matches U6)|ログイン画面ボタンプレビュー（U6と同一）'),
+    row(envBtns.desktop,envBtns.mobile,envBtns.wechat_in),
+    previewHost
+   ),
+   listHost
+  ),
+  sync:renderAll
+ }
+}
+function officeStatusCard(st:Data){
+ const settingOn=st.settingEnabled===true
+ const rt=String(st.runtimeStatus||'unavailable')
+ const reason=String(st.reason||'')
+ const missing:string[]=Array.isArray(st.missingTools)?st.missingTools.map(String):[]
+ const userns=String(st.usernsCheck||'unverified')
+ const maxB=typeof st.maxBytes==='number'&&Number.isFinite(st.maxBytes)?st.maxBytes:104857600
+ const settingTag=h('span','stateTag poolTag'+(settingOn?'':' warn'),settingOn?'✓ '+t('管理员开关：已开启|Admin toggle: Enabled|管理者設定：有効'):'⊘ '+t('管理员开关：已关闭|Admin toggle: Disabled|管理者設定：無効'))
+ const rtTag=rt==='unavailable'
+  ?h('span','stateTag bad poolTag','✕ '+t('实例运行状态：不可用|Runtime status: Unavailable|実行環境：利用不可'))
+  :h('span','stateTag unknown poolTag','? '+t('实例运行状态：未验证|Runtime status: Unverified|実行環境：未検証'))
+ const verifiedTag=h('span','stateTag unknown poolTag','? '+t('真实隔离转换：未实测|Isolated conversion: Not verified|隔離変換：未実測'))
+
+ let reasonText=''
+ if(reason==='missing_tools'){
+  reasonText=t('缺少必需组件：|Missing required tools: |必須コンポーネント不足：')+(missing.length?missing.join(', '):'/usr/bin/soffice, bwrap, prlimit')+'。'+t('首版最小运行镜像默认不内置 LibreOffice 与 bwrap（整包 SEC-10 许可核查与 ADR 0006 独立转换容器尚未签批），因此即使管理员开关开启，当前实例也无法在线转换 Office 文档。|The minimal runtime image omits LibreOffice and bwrap by default (full-package SEC-10 license review and ADR 0006 isolated converter container remain unsigned), so Office conversion is unavailable even when the toggle is enabled.|最小実行イメージは既定で LibreOffice と bwrap を含まないため（SEC-10 ライセンス確認および ADR 0006 未承認）、設定が有効でもこのインスタンスでは変換できません。')
+ }else if(reason==='running_as_root'){
+  reasonText=t('服务端当前以 root 身份运行，已按隔离策略拒绝执行 Office 转换（绝不回退非隔离裸转换）。|The server is running as root; Office conversion is refused to preserve process isolation (unsandboxed fallback is never used).|サーバーが root で動作しているため Office 変換を拒否しています（非隔離フォールバックは行いません）。')
+ }else if(reason==='isolation_unavailable'){
+  reasonText=t('内核已禁用非特权用户命名空间，bwrap 沙箱无法启动；请勿为转换放宽容器权限或关闭沙箱。|Unprivileged user namespaces are disabled in the kernel so bwrap cannot run; do not weaken container security or disable sandboxing.|カーネルで非特権ユーザー名前空間が無効のため bwrap を起動できません。権限緩和やサンドボックス無効化は行わないでください。')
+ }else if(reason==='unsupported_os'){
+  reasonText=t('当前操作系统不支持 Linux 命名空间隔离转换。|Linux namespace-isolated Office conversion is not supported on this OS.|この OS では Linux 名前空間隔離変換はサポートされていません。')
+ }else{
+  reasonText=t('已检测到 /usr/bin/soffice、bwrap 与 prlimit 可执行文件存在，但仅凭文件存在不能证明容器 seccomp / AppArmor / 字体与实际转换可用（尚未执行真实转换验证）。|Executables (/usr/bin/soffice, bwrap, prlimit) were detected, but binary presence alone does not prove container seccomp, AppArmor, fonts, or real conversion work (not runtime-verified).|/usr/bin/soffice・bwrap・prlimit の存在は検出されましたが、ファイルの存在だけではコンテナの seccomp・AppArmor・フォントや実変換の成功は証明されません（未検証）。')
+ }
+ const usernsNote=userns==='restricted_by_apparmor'
+  ?h('p','envNotice wrap',t('! 内核启用了 AppArmor 非特权用户命名空间限制（apparmor_restrict_unprivileged_userns=1），常规加固容器内 bwrap 仍可能被拦截，绝不建议通过放宽权限或关闭沙箱绕过。|! AppArmor restricts unprivileged user namespaces on this host (apparmor_restrict_unprivileged_userns=1); bwrap may still be blocked inside hardened containers. Never weaken privileges or disable sandboxing.|! ホストで AppArmor 非特権ユーザー名前空間制限が有効のため、強化コンテナ内で bwrap が遮断される場合があります。権限緩和は行わないでください。'))
+  :null
+ const mismatchAlert=settingOn&&rt==='unavailable'
+  ?h('p','error snapAlert wrap',t('! 状态差异提醒：数据库默认或管理员已开启「Office 在线预览」，但当前运行实例缺少隔离转换条件，用户打开 Office 文档将收到明确不可用提示并按权限引导下载查看（仅预览分享仍禁止下载）。如需与当前部署能力保持一致，超级管理员可在下方关闭该开关。|! Discrepancy notice: Office preview is enabled in settings, but this instance cannot run isolated conversion. Users opening Office files will see a clear unavailable notice and Download option when permitted (preview-only shares still block downloads). Super admins can turn the toggle off below to match this deployment.|! 状態の差異：設定では Office プレビューが有効ですが、現在のインスタンスでは隔離変換を実行できません。ユーザーには利用不可と案内（権限がある場合のみダウンロード）が表示されます。必要に応じて下で無効化できます。'))
+  :null
+ if(mismatchAlert)mismatchAlert.role='alert'
+
+ return card(
+  row(h('strong','wrap',t('Office 文档隔离预览运行状态|Isolated Office preview runtime status|Office 文書隔離プレビュー稼働状態')),settingTag,rtTag,verifiedTag),
+  mismatchAlert,
+  h('p','wrap',reasonText),
+  usernsNote,
+  hint(`${t('隔离硬约束|Isolation limits|隔離制約')}：bwrap + prlimit（${t('无网络、只读根、非 root、1 GiB 内存、60 秒超时、并发 1、禁止非隔离回退、不外送文件、不自动安装软件|no network, read-only root, non-root, 1 GiB RAM, 60s timeout, concurrency 1, no unsandboxed fallback, no external upload, no auto-install|ネットワーク遮断・読み取り専用ルート・非root・メモリ1 GiB・60秒制限・同時1件・非隔離フォールバック禁止・外部送信禁止')}） · ${t('当前大小上限|Current size limit|現在の上限')}：${size(maxB)}`)
+ )
+}
+
+function settings(key:string){
+ const box=div()
+ const path='/admin/settings/'+key
+ void load(box,async()=>{
+ const res=await api(path)
+ const {version,values}=res
+ const bs=(key==='backup'&&res.backupStatus&&typeof res.backupStatus==='object'?res.backupStatus:null) as Data|null
+ const offSt=(key==='media'&&res.officeStatus&&typeof res.officeStatus==='object'?res.officeStatus:null) as Data|null
+ const label=key==='backup'?'灾备|Recovery|災害復旧':adminPages[key]
+ if(key==='access')return [accessPolicy(values,version)]
+ if(!root()&&key!=='site')return [...(offSt?[officeStatusCard(offSt)]:[]),card(title(label),facts(values))]
+ const siteEditableSet=key==='site'
+  ?new Set<string>(Array.isArray(res.editableKeys)?res.editableKeys.map(String):(root()?['siteName','mascot','welcome','announcement','copyright','background','primary','locale','theme']:['siteName','mascot','welcome','announcement','copyright','background','primary']))
+  :null
+ const data=key==='auth'?{shareByName:false,...values}:key==='providers'?{enabled:false,...values}:key==='captcha'?{attack:false,...values}:key==='site'?{mascot:true,...values}:key==='links'?{visitDays:90,truncateIp:false,remindDays:1,...values}:values
+ const topNotices:Child[]=[]
+ if(key==='site'&&!root()){
+  const roLocale=String(values.locale||'zh-CN')
+  const roTheme=String(values.theme||'system')
+  topNotices.push(h('div','siteReadOnlyBox stack',
+   h('strong','',t('普通管理员权限范围说明|Ordinary admin editing scope|一般管理者の編集範囲')),
+   hint('您可编辑、预览并保存本页站点名称、看板娘显示、登录页欢迎语、网站公告、页脚版权信息、登录背景与站点配色；全站备用语言、默认主题、站点标志文件上传、运营者与站点页面发布及反代配置仅超级管理员可修改，本表单不会提交或覆盖这些受保护字段。|You can edit, preview, and save site name, mascot toggle, welcome text, announcement, footer copyright, login background, and site color. Fallback language, default theme, site logo uploads, operator/page publishing, and proxy settings are super-admin only and are never submitted or overwritten here.|サイト名・マスコット表示・歓迎文・お知らせ・著作権・ログイン背景・サイト配色を編集できます。代替言語・既定テーマ・サイトロゴ・運営者／ページ公開は最高管理者専用で、このフォームから上書きされることはありません。'),
+   row(
+    h('small','muted',`${t(policies.locale)}（${t('只读|Read-only|読み取り専用')}）：${roLocale}`),
+    h('small','muted',`${t(policies.theme)}（${t('只读|Read-only|読み取り専用')}）：${roTheme}`)
+   )
+  ))
+ }
+ if(key==='backup'){
+  if(values.enabled!==true){
+   const risk=h('p','error snapAlert wrap',t('! 灾备备份未开启：误删或数据库损坏可能无法恢复。请配置独立的 0700 备份目录并开启定期备份。|! Disaster recovery backups are disabled: accidental deletion or database loss may be unrecoverable. Configure an isolated 0700 backup directory and enable scheduled backups.|! 災害復旧バックアップが無効です。誤削除や障害時に復旧できない可能性があります。独立した0700の保存先を設定して定期バックアップを有効にしてください。'))
+   risk.role='alert'
+   topNotices.push(risk)
+  }
+  if(bs&&bs.dirReady===false){
+   const dirWarn=h('p','envNotice wrap',backupDirHint(String(bs.dirCode||'')))
+   topNotices.push(dirWarn)
+  }else if(bs&&bs.sameDisk===true){
+   topNotices.push(h('p','envNotice wrap',t('! 同盘提示：备份目录与默认存储池位于同一文件系统，同盘只能防误操作，无法防止整盘故障。|! Same-disk notice: the backup directory shares the same filesystem as the default pool; same-disk copies protect against accidental deletion only, not disk failure.|! 同一ディスクの注意：バックアップ先は既定プールと同一ファイルシステムです。誤操作のみ防げますが、ディスク故障は防げません。')))
+  }
+  if(values.enabled===true&&bs){
+   const latest=(bs.latest&&typeof bs.latest==='object'?bs.latest:null) as Data|null
+   if(latest?.status==='failed'){
+    const fAlert=h('p','error snapAlert wrap',t('! 最近一次备份执行失败：|! Latest backup failed: |! 直近のバックアップが失敗しました：')+String(latest.error||t('校验或备份失败|Backup or verification failed|バックアップまたは検証に失敗')))
+    fAlert.role='alert'
+    topNotices.push(fAlert)
+   }else if(Number(bs.queued||0)>0){
+    topNotices.push(h('p','envNotice wrap',t('备份任务正在后台排队或执行中（尚未完成校验），请在下方列表等待状态变为「可用」。|A backup job is queued or running in the background (not completed or verified yet). Watch the list below until Ready.|バックアップが待機または実行中です（未完了・未検証）。下の一覧で「利用可能」になるまでお待ちください。')))
+   }else if(!latest){
+    topNotices.push(h('p','envNotice wrap',t('定期备份设置已生效，但尚未生成任何可用快照（后台将按计划执行，也可点击下方「立即备份」立即排队）。|Scheduled backup settings are active, but no ready snapshot exists yet (runs on schedule, or click Back up now below).|定期バックアップ設定は有効ですが、利用可能なスナップショットはまだありません。定期実行を待つか下の「今すぐバックアップ」を実行してください。')))
+   }
+  }
+ }
+ if(key==='media'&&offSt){
+  topNotices.push(officeStatusCard(offSt))
+ }
+ const controls:Child[]=[]
+ const captcha=key==='captcha'?await verification(values.routes):undefined
+ if(captcha)controls.push(captcha.routesBox)
+ if(key==='auth')controls.push(hint('修改立即生效。放宽失败阈值或开启公开注册会降低防护，超级管理员可随时在设置历史中回滚。|Changes apply immediately. Relaxing lockout thresholds or enabling registration lowers protection; roll back anytime in Settings history.|変更は即時反映されます。制限緩和や公開登録の有効化は保護を弱めますが、変更履歴から戻せます。'))
+ if(key==='storage')controls.push(hint('修改立即生效。缩短回收站天数或保留版本数将在下次清理时生效，已清理数据不会自动恢复。|Changes apply immediately. Shorter trash or version retention takes effect on the next cleanup and cannot restore purged data.|変更は即時反映されます。保持期間やバージョン数の短縮は次回クリーンアップ時に適用され、削除済みデータは戻せません。'))
+ if(key==='backup')controls.push(hint('请先配置独立备份目录。保存设置仅生效计划，不代表快照已完成；自动清理会保留最新可用快照。|Configure a separate backup directory. Saving applies the schedule only and does not mean a snapshot succeeded; cleanup preserves the latest ready snapshot.|独立した保存先が必要です。保存は設定の適用のみでありバックアップ完了を意味しません。最新の有効スナップショットは保持されます。'))
+ if(key==='links')controls.push(hint('访问或下载会计入次数，流量与速度设为 0 表示不限。普通分享过期后保留记录 30 天按实际过期时间清理（延长后仍有效的链接不会误清，用户主动移除不重置期限）；访问记录按每条访问时间独立保留（默认 90 天），开启 IP 截断后仅保存 IPv4 前三段（/24）或 IPv6 前 48 位（/48），且仅对新记录生效。|Visits and downloads count toward limits; 0 means unlimited. Expired links are cleaned up 30 days after actual expiry (extended links are safe; user removal never resets expiry). Visit records follow their own retention days (default 90); IP truncation stores IPv4 /24 or IPv6 /48 for new visits only.|閲覧・ダウンロードを集計し、0は無制限です。期限切れリンクは実際の失効から30日後に整理されます（延長済みは対象外・ユーザー削除で期限はリセットされません）。アクセス記録は各日時基準で独立保持（既定90日）され、IP短縮は新規記録のみIPv4 /24・IPv6 /48で保存されます。'))
+ if(key==='providers')controls.push(hint('总开关控制是否启用服务端已配置的快捷登录方式；停用时将立即注销通过第三方快捷登录建立的会话。密钥与端点仅在服务器管理，不经浏览器配置。|Master switch for server-configured providers. Disabling immediately signs out third-party sessions. Credentials and endpoints are managed on the server only.|サーバー設定済みの外部ログインを一括制御します。無効化すると外部ログインのセッションは即時終了します。鍵はサーバーのみで管理します。'))
+ if(key==='smtp')controls.push(hint('启用邮件前须先在服务器配置本地回环 SMTP 中继（DRIVE_SMTP 与 DRIVE_FROM）。关闭邮件将停用邮箱验证码登录、邮箱验证与找回发信。|Configure the local loopback SMTP relay (DRIVE_SMTP and DRIVE_FROM) on the server before enabling. Disabling turns off email sign-in, verification, and reset emails.|有効化前にサーバー側でローカルSMTPリレー（DRIVE_SMTP・DRIVE_FROM）を設定してください。無効化するとメールログイン・確認・再設定メールが停止します。'))
+ if(key==='media')controls.push(hint('关闭「将办公文档隔离转换为 PDF」将在 5 秒内生效；开启仅表示允许尝试隔离转换，绝不代表当前实例已通过转换验证。|Disabling Office preview takes effect within 5 seconds. Enabling only permits isolated conversion attempts and does not guarantee this instance is runtime-verified.|Office プレビューの無効化は5秒以内に反映されます。有効化は隔離変換の試行を許可するだけで、動作検証済みを示すものではありません。'))
+ const brandEditor=key==='site'?branding(values):null
+ if(brandEditor)controls.push(brandEditor.el)
+ const byteFields:Record<string,ReturnType<typeof createByteControl>>={}
+ if(key==='auth'){
+  byteFields.defaultQuota=createByteControl({
+   label:policies.defaultQuota,
+   initialBytes:typeof data.defaultQuota==='number'?data.defaultQuota:0,
+   defaultUnit:'GiB',
+   zeroHint:'新用户默认配额为 0 B（无自动写入空间）|New users default to 0 B (no upload allowance until adjusted)|新規ユーザーの既定容量は 0 B（書き込み不可）'
+  })
+  controls.push(byteFields.defaultQuota.el)
+ }
+ if(key==='media'){
+  byteFields.officeMaxBytes=createByteControl({
+   label:policies.officeMaxBytes,
+   initialBytes:typeof data.officeMaxBytes==='number'?data.officeMaxBytes:104857600,
+   defaultUnit:'MiB',
+   zeroHint:'允许范围 1 MiB 至 256 MiB（基线默认 100 MiB）|Allowed range: 1 MiB to 256 MiB (baseline default 100 MiB)|許容範囲：1 MiB ～ 256 MiB（既定 100 MiB）'
+  })
+  controls.push(byteFields.officeMaxBytes.el)
+  byteFields.cacheBytes=createByteControl({
+   label:policies.cacheBytes,
+   initialBytes:typeof data.cacheBytes==='number'?data.cacheBytes:0,
+   defaultUnit:'GiB',
+   zeroHint:'0 B 表示不保留磁盘预览派生物缓存|0 B disables keeping regenerable preview cache on disk|0 B はディスク上のプレビューキャッシュを保持しません'
+  })
+  controls.push(byteFields.cacheBytes.el)
+ }
+ let providersToggleEl:HTMLInputElement|null=null
+ let siteNameEl:HTMLInputElement|null=null
+ let mascotEl:HTMLInputElement|null=null
+ let localeEl:HTMLSelectElement|null=null
+ for(const [k,v] of Object.entries(data)){
+ if(typeof v==='object'||['announcement','copyright','welcome','primary','background','defaultQuota','cacheBytes','officeMaxBytes'].includes(k))continue
+ if(siteEditableSet&&!siteEditableSet.has(k))continue
+ const type=typeof v==='boolean'?'checkbox':typeof v==='number'?'number':'text'
+ const el=k==='mode'?select(k,{local:'内置计算验证|Local verification|内蔵認証'}):k==='locale'?select(k,{'zh-CN':'简体中文',en:'English',ja:'日本語'},String(v)):k==='theme'?select(k,{system:'自动|Auto|自動',light:'浅色|Light|ライト',dark:'深色|Dark|ダーク',black:'纯黑|Black|黒'},String(v)):input(k,type,v)
+ if(key==='providers'&&k==='enabled'&&el instanceof HTMLInputElement)providersToggleEl=el
+ if(key==='site'&&k==='siteName'&&el instanceof HTMLInputElement){el.maxLength=80;siteNameEl=el}
+ if(key==='site'&&k==='mascot'&&el instanceof HTMLInputElement)mascotEl=el
+ if(key==='site'&&k==='locale'&&el instanceof HTMLSelectElement)localeEl=el
+ if(limits[k]&&el instanceof HTMLInputElement){el.min=String(limits[k][0]);el.max=String(limits[k][1])}
+ if(key==='backup'&&k==='enabled'&&bs&&bs.dirReady===false&&values.enabled!==true&&el instanceof HTMLInputElement)el.disabled=true
+ if(key==='site'&&(k==='siteName'||k==='mascot')){
+  const resetBtn=btn('恢复默认|Reset default|既定に戻す',()=>{
+   if(k==='siteName'&&siteNameEl)siteNameEl.value='阳子云空间'
+   if(k==='mascot'&&mascotEl)mascotEl.checked=true
+   el.dispatchEvent(new Event('input',{bubbles:true}))
+  },'outline')
+  controls.push(row(field(policies[k]||labels[k]||k,el,type!=='checkbox'),resetBtn))
+ }else{
+  controls.push(field(policies[k]||labels[k]||k,el,type!=='checkbox'))
+ }
+ }
+ const multilingual=['welcome','announcement','copyright']
+ const multiTextEls:Record<string,Record<PageLang,HTMLTextAreaElement>>={}
+ if(key==='site')for(const k of multilingual){
+ if(siteEditableSet&&!siteEditableSet.has(k))continue
+ const group=h('details');group.open=true
+ const langMap={} as Record<PageLang,HTMLTextAreaElement>
+ multiTextEls[k]=langMap
+ const resetMulti=btn('恢复默认（清空三语草稿）|Reset default (clear draft)|既定に戻す（3言語クリア）',()=>{
+  for(const l of ['zh','en','ja'] as PageLang[]){langMap[l].value=''}
+  group.dispatchEvent(new Event('input',{bubbles:true}))
+ },'outline')
+ group.append(h('summary','',t(policies[k])),hint(k==='welcome'?'纯文本，每语种最多 80 字符（留空恢复默认欢迎语）；不解析 HTML 或 Markdown。|Plain text, up to 80 chars per language (blank uses default); HTML and Markdown are not interpreted.|プレーンテキスト・各言語80文字以内（空欄は既定文）。HTML・Markdownは解釈しません。':'纯文本，每语种最多 200 字符（三语均留空表示不显示）；不解析 HTML 或 Markdown。|Plain text, up to 200 chars per language (all blank hides it); HTML and Markdown are not interpreted.|プレーンテキスト・各言語200文字以内（全て空欄で非表示）。HTML・Markdownは解釈しません。'))
+ for(const locale of ['zh','en','ja'] as PageLang[]){
+ const text=h('textarea');text.maxLength=k==='welcome'?80:200;text.name=k+'.'+locale;text.value=values[k]?.[locale]||''
+ langMap[locale]=text
+ const langName=locale==='zh'?'简体中文':locale==='en'?'English':'日本語'
+ group.append(field(langName,text))
+ }
+ group.append(row(resetMulti))
+ controls.push(group)
+ }
+ const roleExControls:Record<'admin'|'superadmin',{maxEl:HTMLInputElement;permEl:HTMLSelectElement}>={} as Record<'admin'|'superadmin',{maxEl:HTMLInputElement;permEl:HTMLSelectElement}>
+ let shortenExistingEl:HTMLInputElement|null=null
+ if(key==='links'){
+  const rawRoleEx=(values.roleExceptions&&typeof values.roleExceptions==='object'?values.roleExceptions:{}) as Data
+  const permChoices:Data={inherit:'跟随全站设置|Inherit site setting|サイト既定を継承',allow:'允许永久链接|Allow permanent links|無期限リンクを許可',deny:'禁止永久链接|Disallow permanent links|無期限リンクを禁止'}
+  const exBox=h('details','roleExBox');exBox.open=true
+  exBox.append(
+   h('summary','',t('按角色有效期例外（可选）|Role lifetime exceptions (optional)|権限別の有効期限例外（任意）')),
+   hint('留空或选「跟随全站设置」表示沿用上方默认全站规则；可单独为普通管理员或超级管理员放宽最长期限或允许永久链接（例如允许管理员永久分享）。|Leave blank or choose Inherit to follow the global rule above. You may grant admins or super admins a different maximum lifetime or permanent link permission.|空欄または「継承」で上のサイト既定ルールに従います。管理者・最高管理者に別の最大日数や無期限リンク許可を個別設定できます。')
+  )
+  for(const rk of ['admin','superadmin'] as const){
+   const cur=(rawRoleEx[rk]&&typeof rawRoleEx[rk]==='object'?rawRoleEx[rk]:{}) as Data
+   const maxEl=input(`roleEx.${rk}.maxDays`,'number',cur.maxDays!=null?Number(cur.maxDays):'')
+   maxEl.min='1';maxEl.max='3650'
+   maxEl.placeholder=t('留空跟随全站最长天数|Blank = inherit site max|空欄＝サイト既定')
+   const initPerm=cur.allowPermanent===true?'allow':cur.allowPermanent===false?'deny':'inherit'
+   const permEl=select(`roleEx.${rk}.allowPermanent`,permChoices,initPerm)
+   roleExControls[rk]={maxEl,permEl}
+   exBox.append(h('div','stack roleExGroup',
+    h('strong','',t(roles[rk])),
+    row(field('角色最长有效天数|Role max lifetime (days)|権限別最大日数',maxEl),field('角色永久链接规则|Role permanent link rule|権限別無期限ルール',permEl))
+   ))
+  }
+  controls.push(exBox)
+  shortenExistingEl=input('_shortenExisting','checkbox',false)
+  controls.push(
+   field('收紧规则时同时缩短超出新上限的存量有效链接（并站内通知分享者）|When tightening, also shorten existing active links exceeding new limits (notifies owners)|ルール厳格化時に新しい上限を超える既存の有効リンクも短縮する（所有者へ通知）',shortenExistingEl),
+   hint('默认不勾选（仅影响新建分享）。勾选后，对超出对应角色新最长期限或不再允许永久的存量有效链接，有效期将缩短为「从现在起算的新上限」并发送站内通知；本选项仅对本次保存生效，不写入长期设置。|Unchecked by default (affects new shares only). When checked, existing active links exceeding their owner role’s new max lifetime or disallowed permanent status are shortened to now + new limit with an in-app notice. Applies to this save only.|既定はオフ（新規作成のみ影響）。オンにすると新しい上限を超える既存の有効リンクを現在時刻＋新上限へ短縮し站内通知します（今回の保存のみ適用）。')
+  )
+ }
+ const f=form('保存并立即生效|Save and apply|保存して適用',async v=>{
+ if(key==='site'){
+  for(const k of multilingual){
+   if(siteEditableSet&&!siteEditableSet.has(k))continue
+   v[k]={};for(const l of ['zh','en','ja']){v[k][l]=v[k+'.'+l];delete v[k+'.'+l]}
+  }
+ }
+ let shortenExisting=false
+ if(key==='links'){
+  delete v._shortenExisting
+  shortenExisting=!!shortenExistingEl?.checked
+  const nextRoleEx:Data={}
+  for(const rk of ['admin','superadmin'] as const){
+   delete v[`roleEx.${rk}.maxDays`]
+   delete v[`roleEx.${rk}.allowPermanent`]
+   const ctrl=roleExControls[rk]
+   if(!ctrl)continue
+   const entry:Data={}
+   const rawMax=ctrl.maxEl.value.trim()
+   if(rawMax!=='')entry.maxDays=Number(rawMax)
+   if(ctrl.permEl.value==='allow')entry.allowPermanent=true
+   else if(ctrl.permEl.value==='deny')entry.allowPermanent=false
+   if(Object.keys(entry).length)nextRoleEx[rk]=entry
+  }
+  v.roleExceptions=nextRoleEx
+ }
+ for(const [bk,ctrl] of Object.entries(byteFields)){
+  const r=ctrl.read()
+  v[bk]=r.changed&&r.value!==null?r.value:values[bk]
+ }
+ captcha?.apply(v)
+ checkPolicy(key,v)
+ if(brandEditor)Object.assign(v,brandEditor.read())
+ if(siteEditableSet){
+  for(const pk of Object.keys(v)){
+   if(!siteEditableSet.has(pk))delete v[pk]
+  }
+ }
+ const updated=await patch(path,{version,values:v,...(shortenExisting?{shortenExisting:true}:{})})
+ if(key==='site')Object.assign(state.site,updated.values)
+ if(key==='links'&&shortenExisting){
+  const cnt=Number(updated.shortenedCount||0)
+  const owners=Number(updated.ownersNotified||0)
+  const l=lang()
+  toast(cnt>0
+   ?(l==='en'?`Saved link policy and shortened ${cnt} existing link(s) (${owners} owner(s) notified).`:l==='ja'?`共有ルールを保存し、既存の有効リンク ${cnt} 件を短縮しました（${owners} 名へ通知済み）。`:`分享规则已保存生效，已同步缩短 ${cnt} 条超出新上限的存量有效链接，并站内通知 ${owners} 位分享者。`)
+   :t('分享规则已保存生效（当前没有超出新上限的存量有效链接）。|Link policy saved (no existing active links exceeded the new limits).|共有ルールを保存しました（上限を超える既存リンクはありませんでした）。'))
+ }
+ if(key==='backup'){
+  toast(v.enabled===true
+   ?t('灾备设置已保存并生效（尚未生成新快照，请等待定时任务或点击「立即备份」查看结果）。|Backup settings saved and applied (no new snapshot completed yet; wait for schedule or click Back up now).|バックアップ設定を保存・適用しました（スナップショットはまだ完了していません。定期実行を待つか「今すぐバックアップ」を実行してください）。')
+   :t('灾备设置已保存并生效。|Backup settings saved and applied.|バックアップ設定を保存・適用しました。'))
+ }
+ await refresh()
+ },...controls)
+ if(key==='site'){
+  const previewBody=div()
+  const dirtyTag=h('span','stateTag warn poolTag',t('预览 · 尚未保存|Preview · unsaved|プレビュー・未保存'))
+  dirtyTag.hidden=true
+  let previewLang:PageLang=normalizeLangCode(lang())
+  let isDirty=false
+  const prevBtns:Record<PageLang,HTMLButtonElement>={
+   zh:btn('简体中文',()=>{previewLang='zh';updatePreview(false)},'outline'),
+   en:btn('English',()=>{previewLang='en';updatePreview(false)},'outline'),
+   ja:btn('日本語',()=>{previewLang='ja';updatePreview(false)},'outline')
+  }
+  const resolveDraft=(map:Record<PageLang,HTMLTextAreaElement>|undefined,fb:PageLang)=>{
+   if(!map)return {text:'',usedLang:''}
+   const order:PageLang[]=[]
+   for(const l of [previewLang,fb,'zh','en','ja'] as PageLang[])if(!order.includes(l))order.push(l)
+   for(const l of order){
+    const s=(map[l]?.value||'').trim()
+    if(s)return {text:s,usedLang:l}
+   }
+   return {text:'',usedLang:''}
+  }
+  const updatePreview=(markDirty:boolean)=>{
+   if(markDirty)isDirty=true
+   dirtyTag.hidden=!isDirty
+   for(const l of ['zh','en','ja'] as PageLang[]){
+    prevBtns[l].className=previewLang===l?'primary':'outline'
+    prevBtns[l].setAttribute('aria-pressed',String(previewLang===l))
+   }
+   const fb=normalizeLangCode(localeEl?localeEl.value:values.locale)
+   const sn=(siteNameEl?.value||'').trim()||'阳子云空间'
+   const showMascot=mascotEl?mascotEl.checked:values.mascot!==false
+   const wRes=resolveDraft(multiTextEls.welcome,fb)
+   const aRes=resolveDraft(multiTextEls.announcement,fb)
+   const cRes=resolveDraft(multiTextEls.copyright,fb)
+   const makePreviewLine=(lbl:string,r:{text:string;usedLang:string},emptyText:string)=>{
+    const valEl=h('span','wrap',r.text||t(emptyText))
+    if(r.usedLang)valEl.lang=r.usedLang==='zh'?'zh-CN':r.usedLang
+    const fbNote=r.usedLang&&r.usedLang!==previewLang?`（${t('回退语言|Fallback|代替言語')}：${r.usedLang}）`:''
+    return row(h('small','muted',t(lbl)+'：'),valEl,fbNote?h('small','muted',fbNote):null)
+   }
+   previewBody.replaceChildren(
+    row(h('strong','word',sn),h('span','stateTag '+(showMascot?'poolTag':'warn poolTag'),showMascot?t('显示看板娘|Mascot visible|マスコット表示'):t('隐藏看板娘|Mascot hidden|マスコット非表示'))),
+    makePreviewLine(policies.welcome,wRes,'（使用出厂默认欢迎语）|(uses default welcome text)|（既定の歓迎文を表示）'),
+    makePreviewLine(policies.announcement,aRes,'（未填写，不显示公告）|(blank; hidden)|（未入力・非表示）'),
+    makePreviewLine(policies.copyright,cRes,'（未填写，不显示页脚版权）|(blank; hidden)|（未入力・非表示）')
+   )
+  }
+  const previewCard=card(
+   row(h('strong','',t('站点文案实时预览（切换预览语言不改变界面语言）|Live site copy preview (switching preview language keeps UI language)|サイト文言リアルタイムプレビュー（UI言語は変更しません）')),dirtyTag),
+   row(prevBtns.zh,prevBtns.en,prevBtns.ja),
+   previewBody
+  )
+  previewCard.classList.add('sitePreviewCard')
+  f.addEventListener('input',()=>updatePreview(true))
+  f.addEventListener('change',()=>updatePreview(true))
+  updatePreview(false)
+  f.prepend(previewCard)
+ }
+ let providersExtra:HTMLElement|null=null
+ if(key==='providers'){
+  const pv=providersCatalogPanel(res,()=>providersToggleEl?providersToggleEl.checked:values.enabled===true)
+  providersExtra=pv.el
+  providersToggleEl?.addEventListener('change',()=>pv.sync())
+ }
+ return [card(title(label),...topNotices,f),providersExtra,captcha?.checks]
+ })
+ return box
+}
+function editUser(u?:Data,onDone?:()=>unknown){
+ const path='/admin/users'+(u?'/'+id(u.id):'')
+ const doneAction=async()=>{if(onDone)await onDone();else await refresh()}
+ const quotaCtrl=createByteControl({
+  label:labels.quota,
+  initialBytes:u?Number(u.quota??0):null,
+  allowEmpty:!u,
+  defaultUnit:'GiB',
+  emptyHint:'留空将按站点默认配额创建；填写 0 表示 0 B（禁止新写入）|Leave blank to use site default quota; enter 0 for 0 B (no upload allowance)|空欄はサイト既定容量を適用、0 は 0 B（書き込み不可）',
+  zeroHint:'配额为 0 B 时用户仅可浏览/删除，不能上传新文件|At 0 B quota the user can browse/delete only and cannot upload|0 B の場合、閲覧・削除のみで新規アップロードはできません'
+ })
+ const d=modal(u?edit:add,form(save,async v=>{
+  const q=quotaCtrl.read()
+  if(u){
+   if(q.changed&&q.value!==null&&q.value!==Number(u.quota??0))v.quota=q.value
+   if(v.status===u.status)delete v.status
+   else v.expectedStatus=u.status
+   if(v.displayName===u.displayName)delete v.displayName
+   if(!Object.keys(v).length){d.close();return}
+   await patch(path,v)
+  }else{
+   if(q.value!==null)v.quota=q.value
+   await post(path,v)
+  }
+  d.close();await doneAction()
+ },!u&&itemField('username','text','',true),!u&&itemField('password','password','',true),!u&&itemField('email','email'),itemField('displayName','text',u?.displayName),quotaCtrl.el,u&&field(labels.status,select('status',{active:'正常|Active|有効',pending:'待审核|Pending|承認待ち',disabled:'已停用|Disabled|無効'},u.status)),!u&&root()&&field(labels.role,select('role',{user:roles.user,admin:roles.admin}))))
+ if(u&&root()){
+ d.append(form(save,async v=>{await patch(path,v);d.close();await doneAction()},field(labels.role,select('role',roles,u.role))))
+ const pool=div();d.append(pool)
+ void load(pool,async()=>[form(save,async v=>{await patch(path,v);d.close();await doneAction()},field(adminPages.pools,select('poolId',{'':t('默认|Default|既定'),...Object.fromEntries((await list('/admin/pools')).map(p=>[p.id,p.name+(p.effectiveStatus&&p.effectiveStatus!=='active'?' ('+statusName(String(p.effectiveStatus))+')':'')]))},u.poolId)))])
+ }
+}
+function usersPanel(signal?:AbortSignal){
+ const box=div(),table=div(),pager=h('div','row pager')
+ const chosen=new Set<string>()
+ const pageSize=20
+ let q='',statusFilter='',roleFilter='',page=1,total=0,hasMore=false,pendingCount=0,reqGen=0,debounceTimer=0
+
+ const ops=row()
+ if(root())ops.append(btn('批量协议权限|Batch permissions|権限の一括変更',()=>permissions([...chosen]),'outline'))
+ ops.append(btn(add,()=>editUser(undefined,()=>fetchPage(false)),'primary'),link(adminPages.invites,'admin/invites','outline'))
+
+ const tabAll=btn('全部|All|すべて',()=>{if(statusFilter!==''){statusFilter='';page=1;void fetchPage(true)}},'outline')
+ const tabPending=btn('待审核|Pending|承認待ち',()=>{if(statusFilter!=='pending'){statusFilter='pending';page=1;void fetchPage(true)}},'outline')
+ const tabActive=btn('正常|Active|有効',()=>{if(statusFilter!=='active'){statusFilter='active';page=1;void fetchPage(true)}},'outline')
+ const tabDisabled=btn('已停用|Disabled|無効',()=>{if(statusFilter!=='disabled'){statusFilter='disabled';page=1;void fetchPage(true)}},'outline')
+ const roleSel=select('roleFilter',{'':'全部角色|All roles|すべての権限',user:roles.user,admin:roles.admin,superadmin:roles.superadmin},'')
+ roleSel.setAttribute('aria-label',t('按角色筛选|Filter by role|権限で絞り込み'))
+ roleSel.onchange=()=>{roleFilter=roleSel.value;page=1;void fetchPage(true)}
+
+ const searchInput=input('q','search','')
+ searchInput.maxLength=100
+ searchInput.placeholder=t('按用户名、显示名称或邮箱搜索…|Search username, display name, or email…|ユーザー名・表示名・メールで検索…')
+ searchInput.setAttribute('aria-label',t('搜索用户|Search users|ユーザーを検索'))
+ const runSearch=()=>{
+  clearTimeout(debounceTimer)
+  const next=searchInput.value.trim()
+  if(next!==q){q=next;page=1}
+  void fetchPage(true)
+ }
+ searchInput.oninput=()=>{
+  clearTimeout(debounceTimer)
+  debounceTimer=window.setTimeout(runSearch,260)
+ }
+ const searchForm=h('form','row userSearchForm',searchInput,btn('搜索|Search|検索',runSearch,'outline'))
+ searchForm.onsubmit=ev=>{ev.preventDefault();runSearch()}
+ signal?.addEventListener('abort',()=>clearTimeout(debounceTimer),{once:true})
+
+ const tabsRow=h('div','row userTabs',tabAll,tabPending,tabActive,tabDisabled)
+ const filterRow=h('div','row userFilters',searchForm,roleSel)
+
+ const updateTabStates=()=>{
+  tabPending.textContent=pendingCount>0
+   ?`${t('待审核|Pending|承認待ち')} (${pendingCount})`
+   :t('待审核|Pending|承認待ち')
+  const pairs:Array<[HTMLButtonElement,string]>=[[tabAll,''],[tabPending,'pending'],[tabActive,'active'],[tabDisabled,'disabled']]
+  for(const [b,val] of pairs){
+   const on=statusFilter===val
+   b.className=on?'primary':'outline'
+   b.setAttribute('aria-pressed',String(on))
+  }
+ }
+
+ const syncCurrentUser=()=>{
+  for(const el of table.children){
+   if(!(el instanceof HTMLElement)||!el.dataset.userId)continue
+   const current=el.dataset.userId===activeAdminUserId
+   el.classList.toggle('current',current)
+   const summary=el.querySelector<HTMLElement>('.userDetails > summary')
+   if(summary){if(current)summary.setAttribute('aria-current','true');else summary.removeAttribute('aria-current')}
+   const tag=el.querySelector<HTMLElement>('[data-current-tag]')
+   if(tag)tag.hidden=!current
+  }
+ }
+ const markCurrentUser=(uid:string)=>{activeAdminUserId=uid;syncCurrentUser()}
+
+ const renderPager=()=>{
+  const totalPages=Math.max(1,Math.ceil(total/pageSize))
+  const prevBtn=btn('上一页|Previous|前のページ',()=>{if(page>1){page--;void fetchPage(true)}},'outline')
+  prevBtn.disabled=page<=1
+  const nextBtn=btn('下一页|Next|次のページ',()=>{if(hasMore){page++;void fetchPage(true)}},'outline')
+  nextBtn.disabled=!hasMore
+  const info=h('small','muted',`${t('第|Page|')} ${page} / ${totalPages} ${t('页|pages|ページ')} · ${t('共|Total|合計')} ${total} ${t('人|users|人')}`)
+  pager.replaceChildren(prevBtn,info,nextBtn)
+ }
+
+ const reviewUser=(r:Data,decision:'approve'|'reject')=>{
+  const isApprove=decision==='approve'
+  const label=isApprove?'通过审核|Approve user|登録を承認':'拒绝申请|Reject user|申請を却下'
+  const details=isApprove
+   ?`${String(r.username)} — ${t('通过后账号状态将变为「正常」并允许登录，同时写入审计日志。|Approving activates the account for sign-in and writes an audit entry.|承認するとアカウントが「有効」になりログイン可能になります（監査ログに記録）。')}`
+   :`${String(r.username)} — ${t('拒绝后账号状态将变为「已停用」并阻止登录，保留账号记录与审计日志。|Rejecting marks the account disabled (blocking sign-in) while keeping the record and audit log.|却下するとアカウントは「無効」となりログインできなくなります（記録と監査ログは保持）。')}`
+  ask(label,details,async()=>{
+   try{
+    const updated=await post('/admin/users/'+id(String(r.id))+'/'+decision)
+    toast(isApprove
+     ?`${t('审核已通过|User approved|承認しました')}：${String(updated.username||r.username)}（${statusName(String(updated.status||'active'))}）`
+     :`${t('申请已拒绝|Registration rejected|却下しました')}：${String(updated.username||r.username)}（${statusName(String(updated.status||'disabled'))}）`)
+    await fetchPage(false)
+   }catch(e){
+    if(e instanceof ApiError&&e.status===409){
+     const curSt=e.data?.status?statusName(String(e.data.status)):t('已变化|changed|変更済み')
+     toast(`${t('该用户状态已由其他操作变更，列表已自动刷新|User status was changed by another action; list refreshed|他の操作により状態が変更されたため一覧を更新しました')}（${curSt}）`,true)
+     await fetchPage(false)
+     return
+    }
+    throw e
+   }
+  })
+ }
+
+ const renderRows=(rows:Data[])=>{
+  updateTabStates()
+  renderPager()
+  table.replaceChildren()
+  if(!rows.length){
+   table.append(card(hint(statusFilter==='pending'
+    ?'当前没有待审核用户。|No pending users awaiting review.|承認待ちのユーザーはありません。'
+    :empty)))
+   return
+  }
+  for(const r of rows){
+   const item='/admin/users/'+id(r.id),bar=row(),uid=String(r.id)
+   const canManage=state.user!.id!==r.id&&(root()||r.role==='user')
+   const runOp=async(fn:Action)=>{
+    const res=await fn() as Data
+    await fetchPage(false)
+    if(res?.url)modal(adminPages.users,h('p','wrap',localURL(res.url)),btn('复制|Copy|コピー',()=>copy(localURL(res.url))))
+   }
+   const command=(name:string,op:string,fn:Action=()=>post(item+'/'+op),cls='')=>btn(name,()=>ask(name,r.username||r.id,()=>runOp(fn)),cls)
+   if(root()){
+    const mark=input('selected','checkbox',chosen.has(r.id))
+    mark.className='checkInput'
+    mark.setAttribute('aria-label',r.username)
+    mark.onchange=()=>{if(mark.checked)chosen.add(r.id);else chosen.delete(r.id)}
+    const markBox=h('span','checkBox');markBox.setAttribute('aria-hidden','true')
+    const markWrap=h('label','rowCheck inlineCheck',mark,markBox)
+    markWrap.addEventListener('click',e=>e.stopPropagation())
+    bar.append(markWrap,btn('协议权限|Permissions|権限',()=>{markCurrentUser(uid);permissions([r.id])}))
+   }
+   if(canManage&&r.status==='pending'){
+    bar.append(
+     btn('通过审核|Approve|承認',()=>{markCurrentUser(uid);reviewUser(r,'approve')},'primary'),
+     btn('拒绝申请|Reject|却下',()=>{markCurrentUser(uid);reviewUser(r,'reject')},'danger')
+    )
+   }
+   if(canManage){
+    bar.append(
+     btn(edit,()=>{markCurrentUser(uid);editUser(r,()=>fetchPage(false))},'outline'),
+     command('解锁|Unlock|ロック解除','unlock'),
+     command('下线|Sign out|ログアウト','revoke'),
+     command('密码重置链接|Reset link|リセットリンク','reset')
+    )
+    if(r.hasAvatar)bar.append(command('清除头像|Clear avatar|アバターを削除','avatar',()=>del(item+'/avatar')))
+    if(root()&&r.totp)bar.append(command('清除二次验证|Reset 2FA|二段階認証を解除','clear-totp'))
+    bar.append(command(remove,'',()=>del(item),'danger'))
+   }
+   const st=String(r.status||'active')
+   const statusTag=h('span','stateTag poolTag'+(st==='pending'?' warn':st==='disabled'?' bad':''),`${st==='active'?'●':st==='pending'?'!':'⊘'} ${statusName(st)}`)
+   const roleTag=h('span','stateTag unknown poolTag',statusName(String(r.role||'user')))
+   const curTag=h('span','stateTag','▸ '+t('当前项|Current|選択中'))
+   curTag.dataset.currentTag='1'
+   const isCurrentUser=activeAdminUserId===uid
+   curTag.hidden=!isCurrentUser
+   const quotaSummary=hint(`${t(labels.used)} ${size(r.used)} / ${t(labels.quota)} ${size(r.quota)}${r.email?' · '+String(r.email):''}`)
+   const more=h('details','userDetails')
+   const summary=h('summary','',t('详情|Details|詳細'))
+   more.append(summary,facts({...r,acceptedTermsVersion:typeof r.acceptedTermsVersion==='number'?r.acceptedTermsVersion:t('未记录（历史或管理员创建账号）|Not recorded (legacy or admin-created)|未記録（既存または管理者作成）')}))
+   const cardEl=card(
+    row(userAvatar(r,'userAvatar'),h('strong','wrap',String(r.username||r.id)),statusTag,roleTag,curTag),
+    quotaSummary,
+    bar,
+    more
+   )
+   cardEl.classList.add('userCard')
+   if(isCurrentUser){cardEl.classList.add('current');summary.setAttribute('aria-current','true')}
+   cardEl.dataset.userId=uid
+   const collapse=btn('收起详情|Close details|詳細を閉じる',()=>{more.open=false;summary.focus()},'outline')
+   more.append(collapse)
+   more.addEventListener('toggle',()=>{
+    if(more.open){
+     delete more.dataset.autoClose
+     for(const other of table.querySelectorAll<HTMLDetailsElement>('.userDetails[open]')){
+      if(other!==more){other.dataset.autoClose='1';other.open=false}
+     }
+     markCurrentUser(uid)
+    }else if(more.dataset.autoClose==='1'){
+     delete more.dataset.autoClose
+    }else{
+     markCurrentUser(uid)
+     if(document.activeElement===document.body||more.contains(document.activeElement))summary.focus()
+    }
+   })
+   more.addEventListener('keydown',e=>{
+    if(e.key==='Escape'&&more.open){e.preventDefault();e.stopPropagation();more.open=false;summary.focus()}
+   })
+   table.append(cardEl)
+  }
+  if(activeAdminUserId&&!document.querySelector('dialog')&&document.activeElement===document.body){
+   for(const el of table.children){
+    if(el instanceof HTMLElement&&el.dataset.userId===activeAdminUserId){
+     el.querySelector<HTMLElement>('.userDetails > summary')?.focus()
+     break
+    }
+   }
+  }
+ }
+
+ const fetchPage=async(showLoading:boolean)=>{
+  const gen=++reqGen
+  if(showLoading)table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  const params:Record<string,string>={page:String(page),limit:String(pageSize)}
+  if(q)params.q=q
+  if(statusFilter)params.status=statusFilter
+  if(roleFilter)params.role=roleFilter
+  try{
+   const data=await api('/admin/users'+query(params),'GET',undefined,signal)
+   if(signal?.aborted||gen!==reqGen)return
+   const rows:Data[]=Array.isArray(data.items)?data.items:[]
+   total=typeof data.total==='number'?data.total:rows.length
+   hasMore=!!data.hasMore
+   pendingCount=typeof data.pendingCount==='number'?data.pendingCount:0
+   if(page>1&&rows.length===0&&total>0){
+    page=Math.max(1,Math.ceil(total/pageSize))
+    void fetchPage(showLoading)
+    return
+   }
+   renderRows(rows)
+  }catch(e){
+   if(signal?.aborted||gen!==reqGen)return
+   table.replaceChildren(h('div','error',message(e)),btn(retry,()=>fetchPage(true)))
+  }
+ }
+
+ updateTabStates()
+ box.append(ops,tabsRow,filterRow,table,pager)
+ void fetchPage(true)
+ return box
+}
+function mediaCacheCard(signal?:AbortSignal){
+ const host=div()
+ let lastResult=''
+ const catMeta:Array<{key:'thumbnail'|'office'|'media'|'hls'; label:string; note:string}>=[
+  {
+   key:'thumbnail',
+   label:'视频封面缩略图 (.jpg)|Video poster thumbnails (.jpg)|動画サムネイル (.jpg)',
+   note:'图片缩略图实时在内存中生成，不占磁盘。|Image thumbnails are generated on-the-fly in memory (0 B on disk).|画像サムネイルはメモリ上で動的生成されディスクを消費しません。'
+  },
+  {
+   key:'office',
+   label:'Office 文档 PDF 预览 (.pdf)|Office PDF previews (.pdf)|Office PDFプレビュー (.pdf)',
+   note:'隔离 LibreOffice 转换生成的可再生 PDF 预览缓存。|Regenerable PDF previews generated via isolated LibreOffice.|隔離 LibreOffice による再生成可能な PDF プレビュー。'
+  },
+  {
+   key:'media',
+   label:'音视频预览与转码 (.mp4/.m4a)|Audio/video preview & transcode (.mp4/.m4a)|動画・音声プレビュー／変換 (.mp4/.m4a)',
+   note:'含转封装、音轨与转码生成的 .mp4/.m4a 派生物（同后缀无法进一步拆分）。|Covers remux, audio-track, and transcoded .mp4/.m4a outputs (not split further by filename).|リマックス・音声変換・トランスコードの .mp4/.m4a を含みます。'
+  },
+  {
+   key:'hls',
+   label:'HLS 流媒体缓存 (.m3u8/.ts)|HLS stream cache (.m3u8/.ts)|HLSストリームキャッシュ (.m3u8/.ts)',
+   note:'单文件 HLS 播放列表与流分片，按成对方式检查占用后清理。|Single-file HLS playlists and streams, checked and cleared as pairs.|HLS プレイリストとストリームをペア単位で保護・整理します。'
+  }
+ ]
+
+ const renderUsage=(usage:Data)=>{
+  const totalBytes=Number(usage.totalBytes||0)
+  const totalFiles=Number(usage.totalFiles||0)
+  const budget=typeof usage.budget==='number'&&Number.isFinite(usage.budget)?usage.budget:null
+  const cats=(usage.categories&&typeof usage.categories==='object'?usage.categories:{}) as Data
+  const activeTemp=Number(usage.activeTempCount||0)
+  const otherFiles=Number(usage.otherFiles||0)
+
+  const bar=h('progress')
+  if(budget!==null&&budget>0){
+   bar.max=budget
+   bar.value=Math.min(totalBytes,budget)
+  }else{
+   bar.max=1
+   bar.value=totalBytes>0?1:0
+  }
+
+  const doClear=(category:'all'|'thumbnail'|'office'|'media'|'hls',label:string)=>{
+   const warnText=t('清理仅删除 BULK_DIR/default/derivatives/ 下匹配白名单的可再生成缓存文件，绝不触碰原文件、历史版本、在途上传、备份快照或远端仅存副本。正在流式读取或转换中的文件及临时目录将自动跳过保护；清理直接同步执行并记入审计日志。|Clearing removes only allowlisted regenerable cache files under BULK_DIR/default/derivatives/. Originals, versions, in-flight uploads, backups, and remote-only copies are never touched. Files actively streamed or being converted and temp folders are skipped and protected; runs synchronously and writes an audit entry.|BULK_DIR/default/derivatives/ 内の再生成可能な許可リスト対象キャッシュのみ削除します。元ファイル・履歴・アップロード・バックアップ・リモート原本には一切触れません。使用中や変換中のファイルは保護スキップされ、監査ログに記録されます。')
+   ask('清空缓存|Clear cache|キャッシュを消去',`${t(label)} — ${warnText}`,async()=>{
+    const res=await post('/admin/media/cache/clear',{category})
+    if(signal?.aborted)return
+    const rf=Number(res.removedFiles||0),rb=Number(res.removedBytes||0),sk=Number(res.skippedInUse||0)
+    lastResult=res.status==='partial'
+     ?`${t('部分清理完成|Partial cleanup completed|一部クリーンアップ完了')}：${t('已删|removed|削除')} ${rf} ${t('个文件|files|件')}（${size(rb)}），${t('已保护跳过正在使用|protected in-use skipped|使用中のため保護スキップ')} ${sk} ${t('个|files|件')}`
+     :`${t('清理完成|Cleanup completed|クリーンアップ完了')}：${t('已删|removed|削除')} ${rf} ${t('个文件|files|件')}（${size(rb)}）`
+    toast(lastResult)
+    if(res.usage&&typeof res.usage==='object')renderUsage(res.usage as Data)
+    else void refreshUsage()
+   })
+  }
+
+  const grid=h('div','cacheGrid',...catMeta.map(cm=>{
+   const info=(cats[cm.key]&&typeof cats[cm.key]==='object'?cats[cm.key]:{}) as Data
+   const cb=Number(info.bytes||0),cf=Number(info.files||0)
+   const clearOne=root()?btn('清空此类|Clear category|この種別を消去',()=>doClear(cm.key,cm.label),'outline'):null
+   if(clearOne&&cf===0)clearOne.disabled=true
+   return h('div','cacheCatCard stack',
+    row(h('strong','wrap',t(cm.label)),h('span','end muted',`${cf} ${t('个文件|files|件')} · ${size(cb)}`)),
+    hint(cm.note),
+    clearOne?row(clearOne):null
+   )
+  }))
+
+  const clearAllBtn=root()?btn('清空全部可再生缓存|Clear all regenerable cache|再生成キャッシュをすべて消去',()=>doClear('all','全部可再生预览缓存|All regenerable preview cache|すべての再生成キャッシュ'),'danger'):null
+  if(clearAllBtn&&totalFiles===0)clearAllBtn.disabled=true
+
+  const resultNote=lastResult?h('p','envNotice wrap',lastResult):null
+  const boundaryParts:string[]=[]
+  if(activeTemp>0)boundaryParts.push(`${t('正在转换/临时项（清理自动跳过）|Active temp entries (always skipped)|変換中一時項目（自動スキップ）')}：${activeTemp}`)
+  if(otherFiles>0)boundaryParts.push(`${t('目录内未识别条目（不自动删除）|Unrecognized entries (never auto-deleted)|未識別項目（自動削除対象外）')}：${otherFiles}`)
+
+  host.replaceChildren(card(
+   row(
+    title('预览缓存占用与清理|Preview cache usage & cleanup|プレビューキャッシュ使用量と整理'),
+    h('span','end muted',`${size(totalBytes)} / ${budget===null?t(unknownCap):size(budget)}（${totalFiles} ${t('个文件|files|件')}）`)
+   ),
+   bar,
+   hint('口径区分：此处统计的均为 BULK_DIR/default/derivatives/ 下可再生成的预览派生物，不计入用户个人配额；清理不会删除原文件、历史版本、在途上传、灾备快照或远端仅存副本。已打开的流与转换任务受文件锁保护；无状态 HLS 片段请求间隙如被清理，播放器下次打开时将重新生成。|Scope: measures regenerable preview derivatives under BULK_DIR/default/derivatives/ only (separate from user quotas). Clearing never touches originals, versions, uploads, backups, or remote-only copies. Active streams/conversions are lock-protected; stateless HLS requests between segments may re-generate on next open.|対象範囲：BULK_DIR/default/derivatives/ 内の再生成可能な派生物のみ計測（ユーザー容量とは別枠）。元ファイル・履歴・アップロード・バックアップ・リモート原本は対象外です。使用中ストリームと変換中はロック保護されます。'),
+   resultNote,
+   grid,
+   boundaryParts.length?hint(boundaryParts.join(' · ')):null,
+   row(
+    btn('刷新占用|Refresh usage|使用量を更新',()=>refreshUsage(),'outline'),
+    clearAllBtn,
+    !root()?hint('仅超级管理员可执行缓存清理。|Only super admins can clear preview cache.|キャッシュ消去は最高管理者のみ実行できます。'):null
+   )
+  ))
+ }
+
+ const refreshUsage=async()=>{
+  try{
+   const usage=await api('/admin/media/cache','GET',undefined,signal)
+   if(signal?.aborted)return
+   renderUsage(usage)
+  }catch(e){
+   if(signal?.aborted)return
+   host.replaceChildren(card(title('预览缓存占用与清理|Preview cache usage & cleanup|プレビューキャッシュ使用量と整理'),h('div','error',message(e)),btn(retry,()=>refreshUsage())))
+  }
+ }
+
+ host.replaceChildren(card(h('div','loading',t('加载中…|Loading…|読み込み中…'))))
+ void refreshUsage()
+ return host
+}
+const confirmRetry='此远端曾拒绝授权。请在服务器上核对凭据后再确认重试。|Access was rejected. Check credentials on the server before retrying.|認証が拒否されました。サーバーで認証情報を確認してから再試行してください。'
+async function editPool(p?:Data){
+ const drivers=p?[]:await list('/admin/drivers')
+ const choices=Object.fromEntries(drivers.filter(x=>x.available===true&&x.id).map(x=>[x.id||x.driver||x.name,x.name||x.driver||x.id]))
+ if(!p&&!Object.keys(choices).length){modal(adminPages.pools,hint(disabled),...drivers.map(facts));return}
+ if(p){
+ const editHints:Child[]=[]
+ const ms=String(p.mountStatus||'')
+ if(p.status==='readonly'){
+  if(p.sentinelOk===false||ms==='mount_lost'||ms==='mount_invalid'){
+   const warn=h('p','error snapAlert',t('当前池哨兵缺失或挂载异常，服务端将拒绝从只读切换为读写；请先修复宿主机挂载与 .drive 哨兵。|Pool sentinel is missing or mount is invalid. The server will reject switching from read-only to Active until host mount and .drive sentinel are restored.|プールマーカー欠落またはマウント異常のため、読み取り専用から有効への切替はサーバー側で拒否されます。先にホストマウントと .drive を復旧してください。'))
+   warn.setAttribute('role','alert')
+   editHints.push(warn)
+  }else if(p.driver==='local'&&p.id!=='default'&&ms==='same_fs_as_bulk'){
+   editHints.push(hint('提示：该池当前为只读且仍与默认存储根（BULK_DIR）位于同一文件系统（same_fs_as_bulk）。若计划接入第二块独立硬盘，请勿切换为读写；仅在确认作为合法同盘多池启用、或仅修改名称/预算/权重时继续。切换为读写时服务端将执行实际写入与回读校验。|Note: this read-only pool currently shares the BULK_DIR filesystem (same_fs_as_bulk). Do not switch to Active if attaching a second HDD; continue only for a legitimate same-disk pool or metadata edits. Switching to Active runs a server-side write/readback verification.|注意：この読み取り専用プールは現在も BULK_DIR と同一ファイルシステム（same_fs_as_bulk）上にあります。2台目のHDDを接続する予定の場合は有効化せず、同一ディスク運用または名称・予算・重みの変更のみ続行してください。有効化時にはサーバー側で実書き込み・読戻検証を実行します。'))
+  }else if(p.driver==='local'&&p.id!=='default'&&ms==='separate_fs'){
+   editHints.push(hint('当前检测到独立文件系统挂载点（st.Dev 不同于 BULK_DIR，非物理单盘证明）且哨兵有效；切换为读写时服务端将执行真实写入与回读校验，校验通过后才会启用。|Distinct filesystem mount (st.Dev differs from BULK_DIR; not physical-disk proof) with valid sentinel detected. Switching to Active runs a server-side write/readback verification before enabling.|独立ファイルシステムマウント（BULK_DIRと異なるst.Dev・物理単盤証明ではない）と有効なマーカーを検出済みです。有効化時にはサーバー側で実書き込み・読戻検証を実行してから有効になります。'))
+  }
+ }
+ let d:HTMLDialogElement|null=null
+ const savePool=async(v:Data)=>{
+  await patch('/admin/pools/'+id(p.id),v)
+  d?.close();await refresh()
+ }
+ d=modal(adminPages.pools,...editHints,form(save,async v=>{
+  if(p.status==='readonly'&&v.status==='active'&&p.driver==='local'&&p.id!=='default'&&ms==='same_fs_as_bulk'){
+   ask('确认以同盘多池启用读写|Confirm enabling on BULK_DIR filesystem|同一ファイルシステムでの有効化確認',
+    t('该池当前仍与默认存储根（BULK_DIR）共用同一文件系统（same_fs_as_bulk）。若您原本计划接入第二块独立硬盘，请点击「取消」并先完成宿主机挂载、移动 .drive 与重建 drive 容器；仅在确认作为合法同盘多池启用读写时才继续（服务端仍将校验哨兵与实际写入权限）。|This pool still shares the BULK_DIR filesystem (same_fs_as_bulk). If you intended to attach a second HDD, click Cancel and complete host mount, .drive move, and drive recreation first. Continue only to enable it as a same-disk pool (the server will still verify sentinel and write permissions).|このプールは現在も BULK_DIR と同一ファイルシステム（same_fs_as_bulk）を共有しています。2台目の独立HDDを接続する予定だった場合はキャンセルし、ホストマウント・.drive移動・drive再作成を完了してください。同一ディスクの複数プールとして有効化する場合のみ続行してください（サーバー側でマーカーと実書き込み検証を実施します）。'),
+    ()=>savePool(v))
+   return
+  }
+  await savePool(v)
+ },itemField('name','text',p.name,true),itemField('budget','number',p.budget),itemField('weight','number',p.weight),field(labels.status,select('status',{active:'读写|Active|有効',readonly:'只读|Read only|読み取り'},p.status))))
+ return
+ }
+ const box=div(),d=modal(adminPages.pools,box),draft:Data={budget:0,weight:1,status:'active'}
+ const steps=['存储类型|Driver|ドライバー','名称和位置|Name and location|名前と場所','容量与权重|Capacity and weight|容量と重み','检查可用空间|Check available space|空き容量の確認','确认启用|Enable pool|有効化']
+ const show=(n:number):void=>{
+ const fields:Child[]=[]
+ const remote=draft.driver?.startsWith('profile-')
+ if(!n)fields.push(field(labels.driver,select('driver',choices,draft.driver)))
+ if(n===1){
+  fields.push(itemField('name','text',draft.name,true))
+  if(remote){
+   fields.push(hint('服务器将使用已批准的远端配置，启用时检查连接和存储标记。|The server checks the approved remote profile and marker when enabled.|有効化時に承認済みの接続先とマーカーを確認します。'))
+  }else{
+   fields.push(
+    field(labels.status,select('status',{
+     active:'立即启用读写（同盘多池，不中断在途上传）|Active immediately (same-disk pool, keeps in-flight uploads running)|即時有効化（同一ディスク・進行中アップロード中断なし）',
+     readonly:'先创建为只读（等待宿主机挂载第二块硬盘并核验后再启用）|Create as read-only (mount second disk on host & verify before enabling)|読み取り専用で作成（2台目のHDDマウントと検証後に有効化）'
+    },String(draft.status||'active'))),
+    hint('路径仅由服务器分配在 BULK_DIR/<池编号>（不接受宿主机路径）。若立即启用，将作为同盘逻辑池与默认存储根共用容量组，无需重启且不中断在途上传；若计划接入第二块独立 HDD，建议先创建为「只读」，记下池编号后按 deploy/README.md 挂载独立卷、移动 .drive 并重建 drive 容器，核对独立文件系统挂载点与检测通过后再切为读写。|Paths are server-assigned under BULK_DIR/<pool-id> (host paths are never accepted). Active creates a same-disk pool sharing BULK_DIR immediately without restart or interrupting uploads. For a second HDD, create as read-only first, note the pool ID, mount the disk and move .drive per deploy/README.md, recreate drive, then verify mount identity and Probe before enabling writes.|パスはサーバーが BULK_DIR/<プールID> に自動割り当てします（ホストパスは指定不可）。即時有効化は再起動不要で進行中アップロードを中断せず同一ディスク上に作成します。2台目のHDDを接続する場合は読み取り専用で作成し、deploy/README.md に沿ってマウント・.drive 移動・drive 再作成後にマウント種別と確認を行ってから有効化してください。')
+   )
+  }
+ }
+ if(n===2){
+ const weight=input('weight','number',draft.weight);weight.min='1';weight.max='1000'
+ fields.push(itemField('budget','number',draft.budget,true),hint(remote?'远端预算必须大于 0 字节。|Remote budget must be positive.|リモート容量には正のバイト数を指定してください。':'单位为字节，0 表示不限制（接入第二块硬盘后再按实际容量调整也可）。|Bytes, 0 for no limit (can also be adjusted after mounting a second disk).|バイト、0で制限なし（2台目のディスク接続後に調整も可能です）。'),field(labels.weight,weight,true))
+ }
+ if(n===3){
+ const check=div()
+ fields.push(check)
+ if(!remote){
+  fields.push(hint('此处可用空间仅反映默认存储根（BULK_DIR）当前所在文件系统；若选择只读待接入第二块独立硬盘，实际容量将在挂载并重建 drive 后按该池目录实测。|Free space shown here reflects BULK_DIR only. If creating a read-only pool for a second HDD, its actual capacity will be measured once mounted and drive is recreated.|ここでの空き容量は BULK_DIR のファイルシステムのみを示します。2台目のHDD向けに読み取り専用で作成した場合、実容量はマウントと drive 再作成後に実測されます。'))
+ }
+ void load(check,async()=>[facts(await api('/admin/hardware'))])
+ }
+ if(n===4)fields.push(facts(remote?Object.fromEntries(Object.entries(draft).filter(([k])=>k!=='status')):draft),remote?hint('数据将发送到此远端位置。请确认站点有权使用该存储。|Data will be sent to this remote storage. Confirm authorization before enabling it.|データは接続先に送信されます。利用権限を確認してください。'):draft.status==='readonly'?hint('将以只读模式创建（不承接新上传）。创建后请复制服务端分配的池编号，按 deploy/README.md 接入独立卷并验证通过后再改为读写。|Will be created read-only (no new uploads). Copy the server-assigned pool ID afterwards, attach the volume per deploy/README.md, and verify before switching to Active.|読み取り専用で作成されます（新規アップロード対象外）。作成後に割り当てられたプールIDをコピーし、deploy/README.md に沿って接続・検証してから有効化してください。'):hint('将立即作为活跃本地池启用，不影响当前在途上传。|Will be enabled immediately as an active local pool without interrupting in-flight uploads.|アクティブなローカルプールとして即時有効化され、進行中のアップロードは中断されません。'))
+ box.replaceChildren(hint((n+1)+' / 5'),title(steps[n]),form(n===4?steps[4]:'下一步|Next|次へ',async v=>{
+ if(n===2&&remote&&v.budget<1)throw Error(t('请输入有效的远端预算|Enter a positive budget|正の容量を入力してください'))
+ Object.assign(draft,v)
+ if(n===3){
+ const {free}=await api('/admin/hardware')
+ if(!remote&&draft.status!=='readonly'&&draft.budget>free)throw Error(t('预算超过可用空间|Insufficient free space|容量不足'))
+ }
+ if(n<4)return show(n+1)
+ const payload=remote?Object.fromEntries(Object.entries(draft).filter(([k])=>k!=='status')):draft
+ let created:Data|null=null
+ try{created=await post('/admin/pools',payload)}
+ catch(e){
+ if(!(e instanceof ApiError)||e.code!=='confirmation')throw e
+ ask(retry,confirmRetry,async()=>{
+ await post('/admin/pools',{...payload,confirm:true})
+ d.close();await refresh()
+ })
+ return
+ }
+ d.close();await refresh()
+ if(!remote&&draft.status==='readonly'&&created?.id){
+  const newId=String(created.id)
+  queueMicrotask(()=>modal('已创建只读本地池（待接入独立卷）|Read-only local pool created|読み取り専用ローカルプール作成完了',
+   hint('服务端已分配池编号，且当前为只读（不承接新写入）。请按 deploy/README.md 将该池 .drive 移至第二块硬盘并在 compose.override.yml 中绑定挂载至容器内对应路径后重建 drive，再核对挂载身份与执行「检测」。|Pool ID assigned in read-only mode (no new writes). Follow deploy/README.md to move .drive onto the second disk, bind-mount the container path in compose.override.yml, recreate drive, then verify mount identity and run Probe.|プールIDが読み取り専用で割り当てられました。deploy/README.md に沿って .drive を2台目のディスクへ移動し compose.override.yml でバインドマウント、drive 再作成後にマウント種別と「確認」を検証してください。'),
+   h('code','wrap','BULK_DIR/'+newId),
+   row(btn('复制池编号|Copy pool ID|プールIDをコピー',()=>copy(newId),'primary'))
+  ))
+ }
+ },...fields),n>0?btn(back,()=>show(n-1)):'')
+ }
+ show(0)
+}
+const nodeLabel='节点登记|Node enrollments|ノード登録'
+let activeAdminUserId=''
+function nodeEnrollments(){
+ const area=div(),d=modal(nodeLabel,hint('仅限服务器已配置的独立节点。一次性登记码 15 分钟内有效，请核对证书指纹后再批准；撤销后阻断新的远端访问与转存，不保证中止在途传输，本地已有副本仍可读取。|Only server-configured node profiles can enroll. One-time codes expire in 15 minutes; verify the certificate fingerprint before approving. Revocation blocks new remote access and transfers, does not abort in-flight transfers, and existing local copies remain readable.|サーバー設定済みのノードのみ登録できます。ワンタイムコードは15分間有効です。証明書フィンガープリントを確認して承認してください。取消は新規のリモートアクセスと転送を遮断します（実行中の転送中断は保証せず、ローカルの既存コピーは引き続き読み取り可能です）。'),area)
+ const update=():Promise<void>=>load(area,async()=>{
+  const [rows,drivers]=await Promise.all([list('/admin/nodes'),list('/admin/drivers')])
+  const nodeProfiles=drivers.filter(x=>x.driver==='node'&&typeof x.id==='string'&&x.id.startsWith('profile-'))
+  const opts=Object.fromEntries(nodeProfiles.map(x=>[String(x.id).slice(8),String(x.name||x.id)]))
+  const issue=Object.keys(opts).length?card(form('签发一次性登记码|Issue enrollment code|登録コードを発行',async v=>{
+   const res=await post('/admin/nodes',v)
+   modal(nodeLabel,hint('请仅在目标节点配置时使用此一次性登记码，关闭后不再显示。|Use this one-time code on the node. It will not be shown again.|このワンタイムコードは再表示されません。'),h('code','wrap',String(res.code||'')),btn('复制|Copy|コピー',()=>copy(String(res.code||''))))
+   await update()
+  },field(labels.profile,select('profile',opts),true))):hint('服务器尚未配置节点类型存储配置。|No node storage profiles configured on the server.|ノード用の設定がありません。')
+  const items=rows.length?rows.map(r=>{
+   const path='/admin/nodes/'+id(r.id),ops=row()
+   if(r.status==='pending')ops.append(btn('批准|Approve|承認',()=>ask('批准|Approve|承認',String(r.nodeId||r.profile),async()=>{await post(path+'/approve');await update();await refresh()}),'primary'),btn('拒绝|Reject|却下',()=>ask('拒绝|Reject|却下',String(r.nodeId||r.profile),async()=>{await post(path+'/reject');await update();await refresh()}),'danger'))
+   else if(r.status==='issued'||r.status==='approved')ops.append(btn('撤销|Revoke|取り消す',()=>ask('撤销|Revoke|取り消す',String(r.nodeId||r.profile),async()=>{await del(path);await update();await refresh()}),'danger'))
+   return card(row(h('strong','wrap',String(r.nodeId||r.profile)),hint(statusName(String(r.status||'')))),facts(r),ops)
+  }):[hint(empty)]
+  return [issue,row(btn('刷新|Refresh|更新',update)),...items]
+ })
+ void update()
+ return d
+}
+function records(key:string){
+ const path='/admin/'+key,box=div(),ops=row()
+ const run=async(fn:Action)=>{
+ const r=await fn() as Data
+ await refresh()
+ if(r?.url)modal(adminPages[key],h('p','wrap',localURL(r.url)),btn('复制|Copy|コピー',()=>copy(localURL(r.url))))
+ }
+ const chosen=new Set<string>()
+ if(key==='users'&&root())ops.append(btn('批量协议权限|Batch permissions|権限の一括変更',()=>permissions([...chosen]),'outline'))
+ if(key==='users')ops.append(btn(add,()=>editUser(),'primary'),link(adminPages.invites,'admin/invites','outline'))
+ if(key==='invites')ops.append(btn(add,()=>run(()=>post(path)),'primary'))
+ if(key==='pools'&&root())ops.append(link(adminPages.jobs,'admin/jobs','outline'),btn(transfersLabel,()=>transfers()),btn(nodeLabel,()=>nodeEnrollments(),'outline'),btn(add,()=>editPool(),'primary'),btn('驱动|Drivers|ドライバー',async()=>modal(labels.driver,...(await list('/admin/drivers')).map(facts))))
+ if(key==='jobs'&&root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>transfers()))
+ void load(box,async()=>{
+ let payload:Data|null=null
+ let poolJobs:Data[]=[]
+ if(key==='pools'){
+  const res=await Promise.all([api(path),list('/admin/jobs').catch(()=>[] as Data[])])
+  payload=res[0]
+  poolJobs=res[1]
+ }else if(key==='links'){
+  payload=await api(path)
+ }
+ const rows:Data[]=(key==='pools'||key==='links')?(Array.isArray(payload?.items)?payload.items:[]):await list(path)
+ const activePoolJobs=poolJobs.filter(j=>(j.kind==='migrate'||j.kind==='replicate')&&!['done','cancelled'].includes(String(j.status||'')))
+ const table=div(),filter=input('q','search')
+ filter.placeholder=t('筛选|Filter|絞り込み')
+ const syncCurrentUser=()=>{
+  if(key!=='users')return
+  for(const el of table.children){
+   if(!(el instanceof HTMLElement)||!el.dataset.userId)continue
+   const current=el.dataset.userId===activeAdminUserId
+   el.classList.toggle('current',current)
+   const summary=el.querySelector<HTMLElement>('.userDetails > summary')
+   if(summary){if(current)summary.setAttribute('aria-current','true');else summary.removeAttribute('aria-current')}
+   const tag=el.querySelector<HTMLElement>('.stateTag')
+   if(tag)tag.hidden=!current
+  }
+ }
+ const markCurrentUser=(uid:string)=>{activeAdminUserId=uid;syncCurrentUser()}
+ function render(){
+ table.replaceChildren()
+ for(const r of rows.filter(x=>Object.values(x).join(' ').toLowerCase().includes(filter.value.toLowerCase()))){
+ const item=path+'/'+id(r.id),bar=row(),uid=String(r.id)
+ const command=(name:string,op:string,fn:Action=()=>post(item+'/'+op))=>btn(name,()=>ask(name,r.username||r.name||r.section||r.id,()=>run(fn)))
+ const erase=()=>bar.append(command(remove,'',()=>del(item)))
+ if(key==='users'&&root()){
+ const mark=input('selected','checkbox',chosen.has(r.id))
+ mark.className='checkInput'
+ mark.setAttribute('aria-label',r.username)
+ mark.onchange=()=>{if(mark.checked)chosen.add(r.id);else chosen.delete(r.id)}
+ const markBox=h('span','checkBox');markBox.setAttribute('aria-hidden','true')
+ const markWrap=h('label','rowCheck inlineCheck',mark,markBox)
+ markWrap.addEventListener('click',e=>e.stopPropagation())
+ bar.append(markWrap,btn('协议权限|Permissions|権限',()=>{markCurrentUser(uid);permissions([r.id])}))
+ }
+ if(key==='users'&&state.user!.id!==r.id&&(root()||r.role==='user')){
+ bar.append(btn(edit,()=>{markCurrentUser(uid);editUser(r)},'outline'),command('解锁|Unlock|ロック解除','unlock'),command('下线|Sign out|ログアウト','revoke'),command('密码重置链接|Reset link|リセットリンク','reset'))
+ if(r.hasAvatar)bar.append(command('清除头像|Clear avatar|アバターを削除','avatar',()=>del(item+'/avatar')))
+ if(root()&&r.totp)bar.append(command('清除二次验证|Reset 2FA|二段階認証を解除','clear-totp'))
+ erase()
+ }
+ if(key==='invites')erase()
+ if(key==='links'&&!r.revokedAt)bar.append(command('撤销|Revoke|取り消す','',()=>del(item)))
+ if(key==='history')bar.append(command('还原|Restore|復元','restore'))
+ if(key==='jobs'&&root()&&!['done','cancelled'].includes(r.status)){
+ bar.append(...jobActionButtons(r,state.refresh))
+ }
+ if(key==='pools'&&root()){
+ bar.append(btn(transfersLabel,()=>transfers(r.id)),btn(edit,()=>editPool(r)),btn('检测|Probe|確認',async()=>{
+  const res=await post(item+'/probe')
+  const notes:Child[]=[]
+  const ms=String(res.mountStatus||'')
+  if(ms==='separate_fs'){
+   notes.push(hint('挂载核对：当前子目录设备号（st.Dev）不同于默认存储根，属于独立文件系统挂载点；容器无法单独证明物理单盘或磁盘介质，请由部署者在宿主机核对真实块设备与挂载。|Mount check: st.Dev differs from BULK_DIR, indicating a distinct filesystem mountpoint. The container cannot prove physical disk isolation on its own; verify the actual block device/mount on the host.|マウント確認：st.Dev が BULK_DIR と異なる独立ファイルシステムです。コンテナ単体では物理ディスクの独立性を証明できないため、ホスト側で実ディスクとマウントを確認してください。'))
+  }else if(ms==='same_fs_as_bulk'){
+   notes.push(hint('挂载核对：当前与默认存储根（BULK_DIR）设备号相同并共用容量组（合法同盘多池可正常使用）。若预期为第二块独立硬盘，说明独立挂载未生效，请切为只读并核查宿主机挂载与容器绑定挂载。|Mount check: same st.Dev as BULK_DIR (shared capacity group; valid for same-disk multi-pool). If a separate HDD was expected, the independent mount is not active—keep read-only and verify host and container bind mounts.|マウント確認：BULK_DIR と同一の st.Dev（容量グループ共有・同一ディスク複数プールとして有効）です。独立HDDを想定している場合は未反映のため、読み取り専用のままホストとコンテナのマウントを確認してください。'))
+  }
+  if(res.writeProbe==='skipped_readonly'){
+   notes.push(hint('写入探测已按只读池规则跳过（未创建任何测试文件）。核对哨兵、挂载身份与容量无误后，请将池切为「读写」再执行一次「检测」验证实际写入权限。|Write probe skipped because the pool is read-only (no test file written). After confirming sentinel, mount identity, and capacity, switch to Active and run Probe again to verify real write permissions.|読み取り専用のため書き込みテストは省略されました（ファイル未作成）。マーカー・マウント種別・容量を確認後、「有効」へ切り替えて再度「確認」を実行し実書き込み権限を検証してください。'))
+  }
+  modal('存储池检测结果|Pool probe result|ストレージプール確認結果',
+   h('strong','wrap',String(r.name||r.id)+' · BULK_DIR/'+String(r.id)),
+   facts(res),
+   ...notes
+  )
+ }))
+ if(r.suspendedReason==='revoked')bar.append(hint('节点未审批或已撤销，请在节点登记中完成审批。|Node unapproved or revoked. Complete enrollment approval in Node enrollments.|ノードが未承認または取消済みです。ノード登録から承認してください。'))
+ else if(r.failed>0||r.suspendedReason)bar.append(btn('重试远端传输|Retry transfers|転送を再試行',async()=>{
+ const path=item+'/retry'
+ try{await run(()=>post(path))}
+ catch(e){
+ if(!(e instanceof ApiError)||e.code!=='confirmation')throw e
+ ask(retry,confirmRetry,()=>run(()=>post(path,{confirm:true})))
+ }
+ }))
+ const hasActiveMigrateBlock=activePoolJobs.some(j=>(j.kind==='migrate'||j.kind==='replicate')&&(j.source===r.id||j.target===r.id))
+ if(rows.length>1){
+  const writableTargets=rows.filter(x=>x!==r&&(typeof x.canWrite==='boolean'?x.canWrite:x.status==='active'&&!x.suspendedReason))
+  for(const op of ['migrate','replicate']){
+   const label=op==='migrate'?'迁移|Migrate|移行':'复制|Replicate|複製'
+   if(op==='migrate'&&hasActiveMigrateBlock)continue
+   const targets=writableTargets.filter(x=>{
+    if(op==='migrate')return !activePoolJobs.some(j=>j.kind==='migrate'&&j.source===x.id)
+    return !activePoolJobs.some(j=>(j.kind==='replicate'&&j.source===r.id&&j.target===x.id)||(j.kind==='migrate'&&(j.source===r.id||j.target===r.id||j.source===x.id)))
+   })
+   if(targets.length){
+    bar.append(btn(label,()=>{
+     const guide=op==='migrate'
+      ?'提交后仅将迁移任务加入后台队列，并非立即完成；源池将先保留至少 7 天副本，请在「后台任务」查看真实进展。建议先将源池设为只读并解除用户指定池，避免迁出期间落入新写入。|Submitting queues a background migration job (not instant completion). Source copies are retained for at least 7 days; check Jobs for real progress. Set the source read-only and unpin users first to prevent new writes.|送信するとバックグラウンド移行キューに入ります（即時完了ではありません）。移行元コピーは最低7日間保持されます。進捗は「タスク」で確認してください。新規書き込み防止のため移行元を読み取り専用にすることを推奨します。'
+      :'提交后仅将复制任务加入后台队列，并非立即完成；将在目标池建立经校验的额外副本，源池数据不变，请在「后台任务」查看真实进展。|Submitting queues a background replication job (not instant completion). Verified replicas will be created on the target while source data stays intact; check Jobs for real progress.|送信するとバックグラウンド複製キューに入ります（即時完了ではありません）。移行先に検証済みコピーを作成し移行元は保持されます。進捗は「タスク」で確認してください。'
+     const queuedToast=op==='migrate'
+      ?'迁移任务已加入后台队列（尚未完成），请在「后台任务」查看真实进展。|Migration job queued (not finished yet). Open Jobs to track real progress.|移行タスクをキューに追加しました（未完了）。「タスク」で進捗を確認してください。'
+      :'复制任务已加入后台队列（尚未完成），请在「后台任务」查看真实进展。|Replication job queued (not finished yet). Open Jobs to track real progress.|複製タスクをキューに追加しました（未完了）。「タスク」で進捗を確認してください。'
+     const optMap=Object.fromEntries(targets.map(x=>[x.id,String(x.name||x.id)+' · '+(typeof x.writable==='number'?t(labels.writable)+' '+size(x.writable):t(labels.budgetRemaining)+' '+capSize(x.budgetRemaining)+' · '+t('物理剩余未知|physical free unknown|物理空き不明'))]))
+     const dialog=modal(label,hint(String(r.name||r.id)),hint(guide),form(op==='migrate'?'提交迁移任务|Queue migration|移行をキューに追加':'提交复制任务|Queue replication|複製をキューに追加',async v=>{
+      await post(item+'/'+op,v)
+      dialog.close()
+      state.refresh()
+      queueMicrotask(()=>toast(t(queuedToast)))
+     },field('目标存储池|Target pool|移行先プール',select('targetId',optMap),true)))
+    }))
+   }
+  }
+  if(!writableTargets.length&&!hasActiveMigrateBlock){
+   bar.append(hint('当前无健康可写的其他目标池，暂无法发起迁移或复制。|No other healthy writable pool is available as a migration/replication target.|現在、移行・複製先にできる正常な書き込み可能プールがありません。'))
+  }
+ }
+ if(r.id!=='default'){
+  const retireObj=r.retire&&typeof r.retire==='object'?r.retire as Data:null
+  if(retireObj&&retireObj.ready===false){
+   bar.append(btn('退池阻塞说明|Why blocked|削除不可の理由',()=>showRetireBlockedModal(r,retireObj),'outline'))
+  }else{
+   bar.append(btn('退池删除|Retire pool|プールを削除',()=>ask('退池删除|Retire pool|プールを削除',String(r.name||r.id)+' — '+t('服务端将在写锁内复核所有引用、副本、上传、任务、垃圾与包文件锁；仅在提交成功后清理已知空包与哨兵，不自动删除未知文件。|The server re-verifies all references, replicas, uploads, jobs, garbage, and pack locks before retiring. Known empty packs and sentinel are removed only after commit; unknown files are never auto-deleted.|削除前にサーバー側ロック内で全参照・コピー・アップロード・タスク・ゴミ・パックロックを再確認します。既知の空パックとマーカーのみコミット後に整理され、不明ファイルは自動削除されません。'),async()=>{
+    try{
+     await del(item)
+     state.refresh()
+     queueMicrotask(()=>toast(t('存储池已退池|Storage pool retired|ストレージプールを削除しました')))
+    }catch(e){
+     if(e instanceof ApiError&&e.status===409&&e.data?.retire&&typeof e.data.retire==='object'){
+      const lockRetire=e.data.retire as Data
+      state.refresh()
+      queueMicrotask(()=>showRetireBlockedModal(r,lockRetire))
+      return
+     }
+     throw e
+    }
+   }),'danger'))
+  }
+ }
+ }
+ const detailSource=key==='pools'&&r.retire?Object.fromEntries(Object.entries(r).filter(([k])=>k!=='retire')):r
+ const more=h('details',key==='users'?'userDetails':'')
+ const summary=h('summary','',t('详情|Details|詳細'))
+ more.append(summary,facts(detailSource))
+ const isCurrentUser=key==='users'&&activeAdminUserId===uid
+ const tag=key==='users'?h('span','stateTag','▸ '+t('当前项|Current|選択中')):null
+ if(tag)tag.hidden=!isCurrentUser
+ const poolHead=key==='pools'?row(
+  h('strong','wrap',String(r.name||r.id)),
+  poolBadge(r),
+  poolMountBadge(r),
+  poolSentinelBadge(r),
+  Boolean(r.unavailableReason&&r.unavailableReason!==r.effectiveStatus)&&hint(statusName(String(r.unavailableReason)))
+ ):null
+ const poolIdRow=key==='pools'?h('div','row poolIdRow',
+  h('small','muted',t(labels.poolId)+'：'),
+  h('code','wrap',String(r.id||'')),
+  h('small','muted',t(labels.bulkRelativePath)+'：'),
+  h('code','wrap','BULK_DIR/'+String(r.id||'')),
+  btn('复制编号|Copy ID|IDコピー',()=>copy(String(r.id||'')),'outline')
+ ):null
+ const poolMountNote=key==='pools'?poolMountNotice(r):null
+ const poolMeta=key==='pools'?h('div','row poolFacts',
+  hint(t(labels.writable)+'：'+capSize(r.writable)),
+  hint(t(labels.physicalFree)+'：'+capSize(r.physicalFree)),
+  hint(t(labels.used)+'：'+size(r.used)+(r.budget>0?' / '+t(labels.budget)+' '+size(r.budget)+' ('+t(labels.budgetRemaining)+' '+capSize(r.budgetRemaining)+')':' ('+t('不限预算|No budget limit|予算上限なし')+')')),
+  hint(t(labels.capacityGroup)+'：'+(r.capacityGroup?String(r.capacityGroup)+(r.sharedCapacityGroup?'（'+t('共用|shared|共有')+'）':''):t('未分组（物理容量未知）|Ungrouped (physical free unknown)|未グループ（物理空き不明）'))),
+  r.deadBytes>0&&hint(t(labels.deadBytes)+'：'+size(r.deadBytes))
+ ):null
+ const relatedJobs=key==='pools'?activePoolJobs.filter(j=>j.source===r.id||j.target===r.id).map(j=>poolJobProgress(j,true)):[]
+ const poolRetireEl=key==='pools'&&r.retire&&typeof r.retire==='object'?retireReadinessBox(r,r.retire as Data):null
+ const jobBlock=key==='jobs'?poolJobProgress(r,false):null
+ const cardEl=card(
+  poolHead||(jobBlock?null:row(key==='users'&&userAvatar(r,'userAvatar'),h('strong','wrap',String(r.username||r.name||r.action||r.section||statusName(String(r.kind||''))||r.id)),hint(statusName(r.status||r.role||date(r.createdAt||r.created))),tag)),
+  jobBlock,
+  poolIdRow,
+  poolMountNote,
+  poolMeta,
+  ...relatedJobs,
+  poolRetireEl,
+  bar,
+  more
+ )
+ if(key==='users'){
+ cardEl.classList.add('userCard')
+ if(isCurrentUser){cardEl.classList.add('current');summary.setAttribute('aria-current','true')}
+ cardEl.dataset.userId=uid
+ const collapse=btn('收起详情|Close details|詳細を閉じる',()=>{more.open=false;summary.focus()},'outline')
+ more.append(collapse)
+ more.addEventListener('toggle',()=>{
+  if(more.open){
+   delete more.dataset.autoClose
+   for(const other of table.querySelectorAll<HTMLDetailsElement>('.userDetails[open]')){
+    if(other!==more){other.dataset.autoClose='1';other.open=false}
+   }
+   markCurrentUser(uid)
+  }else if(more.dataset.autoClose==='1'){
+   delete more.dataset.autoClose
+  }else{
+   markCurrentUser(uid)
+   if(document.activeElement===document.body||more.contains(document.activeElement))summary.focus()
+  }
+ })
+ more.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&more.open){e.preventDefault();e.stopPropagation();more.open=false;summary.focus()}
+ })
+ }
+ table.append(cardEl)
+ }
+ if(!table.children.length)table.append(hint(empty))
+ if(key==='users'&&activeAdminUserId&&!document.querySelector('dialog')&&document.activeElement===document.body){
+  for(const el of table.children){
+   if(el instanceof HTMLElement&&el.dataset.userId===activeAdminUserId){
+    el.querySelector<HTMLElement>('.userDetails > summary')?.focus()
+    break
+   }
+  }
+ }
+ }
+ filter.oninput=render;render();return [key==='pools'&&payload?.summary?poolSummaryCard(payload.summary):null,key==='links'&&payload?.trafficSummary?linkTrafficCard(payload.trafficSummary):null,filter,table]
+ })
+ return div(ops,box)
+}
+function publishing(){
+ const box=div(),nav=row()
+ const langs:PageLang[]=['zh','en','ja']
+ const langLabels:Record<PageLang,string>={zh:'简体中文',en:'English',ja:'日本語'}
+ let activeSlug='about'
+ const navBtns:Record<string,HTMLButtonElement>={}
+ const show=(slug:string)=>{
+  activeSlug=slug
+  for(const k of Object.keys(navBtns)){
+   navBtns[k].className=k===slug?'primary':'outline'
+   navBtns[k].setAttribute('aria-pressed',String(k===slug))
+  }
+  void load(box,async()=>{
+   const path='/admin/pages/'+slug
+   const data=await api(path) as Data
+   const canEdit=root()
+   const pubTitles=(data.titles&&typeof data.titles==='object'?data.titles:{}) as Data
+   const pubBodies=(data.bodies&&typeof data.bodies==='object'?data.bodies:{}) as Data
+   const srvDraft=(data.draft&&typeof data.draft==='object'?data.draft:null) as Data|null
+   const draftTitles=(srvDraft?.titles&&typeof srvDraft.titles==='object'?srvDraft.titles:pubTitles) as Data
+   const draftBodies=(srvDraft?.bodies&&typeof srvDraft.bodies==='object'?srvDraft.bodies:pubBodies) as Data
+   const editTitles:Record<PageLang,string>={zh:String(draftTitles.zh||''),en:String(draftTitles.en||''),ja:String(draftTitles.ja||'')}
+   const editBodies:Record<PageLang,string>={zh:String(draftBodies.zh||''),en:String(draftBodies.en||''),ja:String(draftBodies.ja||'')}
+   let editLang:PageLang=normalizeLangCode(lang())
+   let previewLang:PageLang=editLang
+
+   const supportsSchedule=data.supportsSchedule===true
+   const scheduled=(canEdit&&data.scheduled&&typeof data.scheduled==='object'?data.scheduled:null) as Data|null
+   const upcoming=(data.upcoming&&typeof data.upcoming==='object'?data.upcoming:null) as Data|null
+   const histItems:Data[]=Array.isArray(data.history)?data.history:[]
+   const builtinUpdate=(canEdit&&data.builtinUpdate&&typeof data.builtinUpdate==='object'&&data.builtinUpdate.available===true?data.builtinUpdate:null) as Data|null
+   let adoptBuiltinRev=''
+
+   const statusRow=row(
+    data.published
+     ?h('span','stateTag poolTag',`✓ ${t('已发布|Published|公開中')} v${Number(data.version||1)}`)
+     :h('span','stateTag warn poolTag',t('尚未发布（公开页显示默认说明）|Unpublished (public shows defaults)|未公開（既定案内を表示中）')),
+    srvDraft?h('span','stateTag warn poolTag',t('存在未发布草稿（对外不可见）|Unpublished draft saved (hidden from public)|未公開下書きあり（非公開）')):null,
+    upcoming?.effectiveAt?h('span','stateTag warn poolTag',t('已安排定时生效|Scheduled|発効予約中')+' v'+Number(upcoming.version||0)+' · '+date(String(upcoming.effectiveAt))):null,
+    data.published&&(data.effectiveAt||data.updatedAt)
+     ?hint((supportsSchedule?t('当前生效|Effective|発効日時'):t('最近发布|Last published|最終公開'))+' · '+date(String(data.effectiveAt||data.updatedAt)))
+     :null
+   )
+
+   const historyBox=supportsSchedule?card(
+    title('已发布历史版本（只读不可修改）|Published version history (immutable)|公開済み履歴（変更不可）'),
+    histItems.length
+     ?h('div','stack legalHistoryList',...histItems.map(item=>{
+      const v=Number(item.version||0)
+      const eff=item.effectiveAt?date(String(item.effectiveAt)):''
+      const by=item.publishedByName?` · ${String(item.publishedByName)}`:''
+      const viewBtn=btn('查看版本|View version|表示',()=>openPageVersionModal(slug,v,previewLang,viewBtn),'outline')
+      return h('div','row legalHistoryItem',
+       h('strong','',`v${v}`),
+       item.isCurrent?h('span','stateTag',t('当前生效|Current|現行')):'',
+       h('small','muted wrap',`${eff}${by}`),
+       viewBtn
+      )
+     }))
+     :hint('尚无已发布历史版本（草稿与未到生效时间的计划版本不会出现在公开历史中）。|No published history yet (drafts and future scheduled versions are excluded from public history).|公開済みの履歴はまだありません（下書きや発効前の版は公開履歴に出ません）。')
+   ):null
+
+   const scheduledCard=scheduled?card(
+    row(
+     h('strong','',t('已安排定时生效版本（到期前对外仅提示生效时间，不泄露正文）|Scheduled version (public shows effective time only, never unreleased text)|発効予約中の版（発効前は日時のみ案内し本文は非公開）')),
+     h('span','stateTag warn',`v${Number(scheduled.version||0)} · ${date(String(scheduled.effectiveAt||''))}`)
+    ),
+    hint(scheduled.notifyAll
+     ?t('到期自动切换时将向全部用户发送站内通知（不强制重新同意，也不锁定账号）。|Will send an in-app notification to all users upon activation (no forced re-consent or account lock).|発効時に全ユーザーへサイト内通知を送信します（強制再同意やアカウント停止は行いません）。')
+     :t('到期自动切换时不发送全员站内通知。|Will activate without sending an all-user notification.|発効時に全ユーザー通知は送信しません。')),
+    row(
+     btn('预览定时版本|Preview scheduled version|予約版をプレビュー',()=>{
+      const schedModalBody=div()
+      let sLang:PageLang=previewLang
+      const sBtns:Record<PageLang,HTMLButtonElement>={
+       zh:btn('简体中文',()=>{sLang='zh';renderSched()},'outline'),
+       en:btn('English',()=>{sLang='en';renderSched()},'outline'),
+       ja:btn('日本語',()=>{sLang='ja';renderSched()},'outline')
+      }
+      const renderSched=()=>{
+       for(const l of langs){sBtns[l].className=sLang===l?'primary':'outline';sBtns[l].setAttribute('aria-pressed',String(sLang===l))}
+       schedModalBody.replaceChildren(renderPublicSitePage(slug,{...data,published:true,version:scheduled.version,effectiveAt:scheduled.effectiveAt,titles:scheduled.titles||{},bodies:scheduled.bodies||{},legacyTitle:scheduled.title||'',legacyBody:scheduled.body||''},sLang,{isPreview:true}).el)
+      }
+      const d=modal(`${t(pages[slug])} · ${t('定时版本预览|Scheduled preview|予約版プレビュー')} v${Number(scheduled.version||0)}`,h('div','row legalLangBar',sBtns.zh,sBtns.en,sBtns.ja),schedModalBody)
+      d.classList.add('legalModal')
+      renderSched()
+     },'outline'),
+     btn('取消定时生效|Cancel scheduled release|予約を取り消す',()=>ask('取消定时生效|Cancel scheduled release|予約を取り消す',t('取消后该计划版本将作废且不会生效，当前已发布版本保持不变。|Cancelling voids this scheduled release; the currently live version remains unchanged.|取り消すとこの予約版は発効せず、現行の公開版が維持されます。'),async()=>{
+      await del(path+'/schedule')
+      toast(t('已取消定时生效|Scheduled release cancelled|発効予約を取り消しました'))
+      show(activeSlug)
+     }),'danger')
+    )
+   ):null
+
+   const legacyBox=(data.legacyBody||data.legacyTitle)&&!Object.keys(pubBodies).length&&!Object.keys(pubTitles).length?card(
+    title('已保留的单语言历史正文|Preserved legacy single-language text|保持中の単一言語履歴本文'),
+    hint('以下为升级前已发布的单语言内容，未自动改写或猜测语言；保存草稿不会覆盖公开页，只有发布后才会更新。|Legacy single-language content published before trilingual support. Preserved verbatim; drafts never affect live pages until published.|多言語対応前に公開された原文をそのまま保持しています。下書きは公開ページに影響せず、公開時のみ更新されます。'),
+    data.legacyTitle&&h('strong','wrap',String(data.legacyTitle)),
+    data.legacyBody&&h('pre','wrap',String(data.legacyBody)),
+    canEdit&&btn('将历史原文复制到当前编辑语言|Copy legacy text into current editing language|現在の編集言語へ原文を複製',()=>{
+     if(data.legacyTitle)editTitles[editLang]=String(data.legacyTitle)
+     if(data.legacyBody)editBodies[editLang]=String(data.legacyBody)
+     syncEditorInputs();renderPreview()
+    },'outline')
+   ):null
+
+   const previewHost=div(),ignoredHint=hint(''),missingHint=hint('')
+   const previewBtns:Record<PageLang,HTMLButtonElement>={
+    zh:btn('简体中文',()=>{previewLang='zh';renderPreview()},'outline'),
+    en:btn('English',()=>{previewLang='en';renderPreview()},'outline'),
+    ja:btn('日本語',()=>{previewLang='ja';renderPreview()},'outline')
+   }
+   const renderPreview=()=>{
+    for(const l of langs){
+     previewBtns[l].className=previewLang===l?'primary':'outline'
+     previewBtns[l].setAttribute('aria-pressed',String(previewLang===l))
+    }
+    const missing=langs.filter(l=>!editBodies[l].trim())
+    missingHint.textContent=slug==='about'
+     ?(missing.length
+      ?t('关于页未填写自定义正文的语言将显示对应语言的内置关于文案（不以其他语言代替）；可使用 {site} 与 {contact} 纯文字占位，请勿写入下载项目或源代码链接，下方固定软件信息区由程序固定展示、不会被正文覆盖：|Languages without custom About text use the built-in About copy for that language (never substituted with another language). Plain-text {site} and {contact} placeholders are supported; do not add project/source download links (the fixed software info section cannot be overwritten): |本文未入力の言語は該当言語の組み込み概要文を使用します（他言語での代替はしません）。{site}・{contact} が使え、プロジェクト配布・ソース誘導は記載しないでください（固定ソフトウェア情報は上書き不可）：')+missing.map(l=>langLabels[l]).join(' / ')
+      :t('三种语言均已填写关于正文（固定软件信息区与唯一 GitHub 项目链接仍由程序固定提供，不会被正文覆盖）。|All three languages have About text (fixed software info and the single GitHub project link remain enforced by the app).|3言語すべての概要本文が入力されています（固定ソフトウェア情報と公式 GitHub リンクは上書きされません）。'))
+     :(missing.length
+      ?t('当前未填写正文的语言将按回退顺序显示已有语言原文并标注提示：|Languages without custom text will fall back with a notice: |本文未入力の言語はフォールバック表示（言語注記付き）になります：')+missing.map(l=>langLabels[l]).join(' / ')
+      :t('三种语言均已填写正文。|All three languages have text.|3言語すべての本文が入力されています。'))
+    const hasDraftText=langs.some(l=>editTitles[l].trim()||editBodies[l].trim())
+    const previewData:Data={
+     ...data,
+     published:hasDraftText||data.published===true,
+     titles:hasDraftText?{...editTitles}:pubTitles,
+     bodies:hasDraftText?{...editBodies}:pubBodies,
+     ...(adoptBuiltinRev&&builtinUpdate?.currentBodies?{builtinBodies:builtinUpdate.currentBodies}:{})
+    }
+    const out=renderPublicSitePage(slug,previewData,previewLang,{isPreview:true})
+    previewHost.replaceChildren(out.el)
+    ignoredHint.textContent=out.ignoredCount>0
+     ?t(`预览已按安全规则忽略 ${out.ignoredCount} 处原始 HTML、图片或不允许的链接。|Preview ignored ${out.ignoredCount} unsafe HTML, image, or disallowed link item(s).|安全規則により ${out.ignoredCount} 件の生HTML・画像・非許可リンクを除外しました。`)
+     :''
+   }
+
+   if(!canEdit){
+    renderPreview()
+    return [statusRow,hint('仅超级管理员可编辑、保存草稿、安排定时生效或发布站点页面；以下为只读预览。|Only super admins can edit, draft, schedule, or publish site pages; read-only preview below.|サイトページの編集・下書き・発効予約・公開は最高管理者のみ可能です（読み取り専用プレビュー）。'),legacyBox,card(row(h('strong','',t('页面预览|Page preview|ページプレビュー')),previewBtns.zh,previewBtns.en,previewBtns.ja),previewHost),historyBox]
+   }
+
+   const titleInput=input('pageTitle','text')
+   titleInput.maxLength=120
+   const bodyInput=h('textarea')
+   bodyInput.name='pageBody';bodyInput.rows=12;bodyInput.maxLength=5000
+   const editBtns:Record<PageLang,HTMLButtonElement>={
+    zh:btn('简体中文',()=>{editLang='zh';previewLang='zh';syncEditorInputs();renderPreview()},'outline'),
+    en:btn('English',()=>{editLang='en';previewLang='en';syncEditorInputs();renderPreview()},'outline'),
+    ja:btn('日本語',()=>{editLang='ja';previewLang='ja';syncEditorInputs();renderPreview()},'outline')
+   }
+   const syncEditorInputs=()=>{
+    for(const l of langs){
+     editBtns[l].className=editLang===l?'primary':'outline'
+     editBtns[l].setAttribute('aria-pressed',String(editLang===l))
+    }
+    titleInput.value=editTitles[editLang]
+    titleInput.placeholder=t(pages[slug])+' ('+langLabels[editLang]+')'
+    bodyInput.value=editBodies[editLang]
+   }
+   titleInput.oninput=()=>{editTitles[editLang]=titleInput.value;renderPreview()}
+   bodyInput.oninput=()=>{editBodies[editLang]=bodyInput.value;renderPreview()}
+
+   const notifyCb=input('notify','checkbox',false)
+   const publishModeSel=supportsSchedule?select('publishMode',{
+    now:'立即发布生效|Publish immediately|今すぐ公開して発効',
+    schedule:'安排定时生效（未来时间）|Schedule future effective time|将来の日時に発効予約'
+   },'now'):null
+   const effInput=supportsSchedule?input('effectiveAt','datetime-local',''):null
+   const effWrap=supportsSchedule&&effInput?field('定时生效时间（按本地时区选择，提交自动转 UTC，不预填日期）|Scheduled effective time (local time, converted to UTC; no prefilled date)|予約発効日時（ローカル時刻で指定・UTC自動変換・既定値なし）',effInput):null
+   const syncTimingUI=()=>{
+    if(!publishModeSel||!effWrap)return
+    effWrap.hidden=publishModeSel.value!=='schedule'
+    publishBtn.textContent=t(publishModeSel.value==='schedule'?'安排定时生效|Schedule release|発効を予約する':'发布|Publish|公開する')
+   }
+   const errBox=h('div','error');errBox.role='alert'
+   const collectPayload=():Data=>{
+    const titlesOut:Data={},bodiesOut:Data={}
+    for(const l of langs){
+     if(editTitles[l].trim())titlesOut[l]=editTitles[l].trim()
+     if(editBodies[l].trim())bodiesOut[l]=editBodies[l]
+    }
+    return {titles:titlesOut,bodies:bodiesOut}
+   }
+   const saveDraftBtn=btn('保存草稿（不公开）|Save draft (private)|下書き保存（非公開）',async()=>{
+    errBox.textContent=''
+    try{
+     await patch(path,collectPayload())
+     toast(t('草稿已保存（公开页面未变更）|Draft saved (public page unchanged)|下書きを保存しました（公開ページは未変更）'))
+     show(activeSlug)
+    }catch(e){errBox.textContent=message(e)}
+   },'outline')
+   const discardDraftBtn=srvDraft?btn('丢弃草稿|Discard draft|下書きを破棄',()=>ask('丢弃草稿|Discard draft|下書きを破棄',t('仅删除未发布草稿，不影响当前已公开页面或已安排的定时版本。|Deletes the unpublished draft only; live and scheduled versions stay unchanged.|未公開の下書きのみ削除し、公開中・予約済みの版は変更しません。'),async()=>{
+    await del(path+'/draft')
+    toast(t(done))
+    show(activeSlug)
+   }),'outline'):null
+   const publishBtn=btn('发布|Publish|公開する',async()=>{
+    errBox.textContent=''
+    if(scheduled){
+     errBox.textContent=t('当前已有待生效的计划版本，请先在上方取消定时生效后再发布或重新安排。|A scheduled version is already pending; cancel it above before publishing or rescheduling.|発効予定の版がすでにあります。上で取り消してから公開または再予約してください。')
+     return
+    }
+    const payload=collectPayload()
+    if(!Object.keys(payload.titles).length){
+     errBox.textContent=t('请至少为一种语言填写页面标题。|Enter a page title in at least one language.|少なくとも1つの言語でタイトルを入力してください。')
+     return
+    }
+    let effectiveAt=''
+    const isSchedule=Boolean(supportsSchedule&&publishModeSel?.value==='schedule')
+    if(isSchedule){
+     const raw=effInput?.value.trim()||''
+     if(!raw){
+      errBox.textContent=t('请选择晚于当前时间的定时生效日期与时间。|Choose a future effective date and time.|現在時刻より後の発効日時を選択してください。')
+      return
+     }
+     const parsed=new Date(raw)
+     if(Number.isNaN(parsed.getTime())||parsed.getTime()<=Date.now()){
+      errBox.textContent=t('定时生效时间必须晚于当前时间（如需立即生效请切换为「立即发布生效」）。|Scheduled time must be in the future (switch to Publish immediately for now).|予約発効日時は現在時刻より後を指定してください（即時公開は「今すぐ公開」を選択）。')
+      return
+     }
+     effectiveAt=parsed.toISOString()
+    }
+    try{
+     await api(path,'PUT',{...payload,version:Number(data.version||0),notify:notifyCb.checked,...(adoptBuiltinRev?{adoptBuiltinRevision:adoptBuiltinRev}:{}),...(effectiveAt?{effectiveAt}:{})})
+     if(!effectiveAt&&notifyCb.checked&&state.user?.id)window.dispatchEvent(new CustomEvent('notificationschanged',{detail:{uid:state.user.id,sync:true}}))
+     toast(t(effectiveAt?'定时生效版本已安排（到期前公开页仍显示现行版本）|Scheduled release saved (live page remains unchanged until effective time)|発効予約を登録しました（発効前は現行版が表示されます）':'页面已发布生效|Page published|ページを公開しました'))
+     show(activeSlug)
+    }catch(e){errBox.textContent=message(e)}
+   },'primary')
+   if(scheduled)publishBtn.disabled=true
+   if(publishModeSel)publishModeSel.onchange=syncTimingUI
+   syncTimingUI()
+
+   syncEditorInputs()
+   const adoptBanner=h('p','envNotice wrap')
+   adoptBanner.hidden=true
+   const syncAdoptBanner=()=>{
+    if(!adoptBuiltinRev){
+     adoptBanner.hidden=true
+     adoptBanner.textContent=''
+     return
+    }
+    adoptBanner.hidden=false
+    adoptBanner.textContent=slug==='privacy'
+     ?t('已将新版默认隐私正文载入下方实时预览（当前线上公开页面与运营者补充说明均未改动；仅在点击「发布」或「安排定时生效」后才会生成新版本并生效）。|Loaded the new standard privacy text into the live preview below (your live page and supplemental notes are unchanged until you click Publish or Schedule).|新しい標準プライバシー文面を下のプレビューへ反映しました（公開ページと補足説明は「公開」または「発効予約」まで変更されません）。')
+     :t('已将新版默认正文载入编辑区（当前线上公开页面、定时版本与用户同意记录均未改动；请审阅并在下方预览后点击「发布」或「安排定时生效」）。|Loaded the new standard text into the editor (your live page, scheduled release, and user consent records are unchanged until you Publish or Schedule).|新しい標準文面を編集欄へ読み込みました（公開ページ・予約版・同意記録は「公開」または「発効予約」まで変更されません）。')
+   }
+
+   let builtinCard:HTMLElement|null=null
+   if(builtinUpdate){
+    const curRev=String(builtinUpdate.currentRevision||'')
+    const diffMap=(builtinUpdate.diff&&typeof builtinUpdate.diff==='object'?builtinUpdate.diff:{}) as Data
+    const curBuiltBodies=(builtinUpdate.currentBodies&&typeof builtinUpdate.currentBodies==='object'?builtinUpdate.currentBodies:{}) as Data
+    let diffLang:PageLang=previewLang
+    const diffHost=div()
+    const diffLangBtns:Record<PageLang,HTMLButtonElement>={
+     zh:btn('简体中文',()=>{diffLang='zh';renderDiff()},'outline'),
+     en:btn('English',()=>{diffLang='en';renderDiff()},'outline'),
+     ja:btn('日本語',()=>{diffLang='ja';renderDiff()},'outline')
+    }
+    const renderDiff=()=>{
+     for(const l of langs){
+      diffLangBtns[l].className=diffLang===l?'primary':'outline'
+      diffLangBtns[l].setAttribute('aria-pressed',String(diffLang===l))
+     }
+     const entries:Data[]=Array.isArray(diffMap[diffLang])?diffMap[diffLang]:[]
+     const changed=entries.some(e=>e.op==='add'||e.op==='remove')
+     if(!entries.length||!changed){
+      diffHost.replaceChildren(hint('该语言的默认正文与上一版本无差异。|No differences in the standard text for this language.|この言語の標準文面に差分はありません。'))
+      return
+     }
+     const pre=h('div','legalDiffPre')
+     pre.tabIndex=0
+     pre.setAttribute('role','region')
+     pre.setAttribute('aria-label',t('默认正文差异对比|Standard text diff|標準文面の差分'))
+     for(const entry of entries){
+      const op=String(entry.op||'equal')
+      const prefix=op==='add'?'+ ':op==='remove'?'− ':'  '
+      const cls='legalDiffLine '+(op==='add'?'legalDiffAdd':op==='remove'?'legalDiffDel':'legalDiffCtx')
+      pre.append(h('div',cls,prefix+String(entry.line||'')))
+     }
+     diffHost.replaceChildren(pre)
+    }
+    renderDiff()
+    let savedEditBodies:Record<PageLang,string>|null=null
+    const cancelAdoptBtn=btn('取消载入|Cancel adoption|読み込みを取消',()=>{
+     adoptBuiltinRev=''
+     if(savedEditBodies&&slug==='terms'){
+      for(const l of langs)editBodies[l]=savedEditBodies[l]
+      savedEditBodies=null
+      syncEditorInputs()
+     }
+     cancelAdoptBtn.hidden=true
+     syncAdoptBanner()
+     renderPreview()
+    },'outline')
+    cancelAdoptBtn.hidden=true
+    const adoptBtn=btn('使用新正文（载入审核，不直接发布）|Use new standard text (review before publishing)|新しい標準文面を使う（確認後に公開）',()=>{
+     const applyAdoption=()=>{
+      if(slug==='terms'){
+       if(!savedEditBodies)savedEditBodies={...editBodies}
+       for(const l of langs){
+        if(typeof curBuiltBodies[l]==='string'&&curBuiltBodies[l].trim()){
+         editBodies[l]=String(curBuiltBodies[l])
+         if(!editTitles[l].trim()){
+          const parts=String(pages[slug]||slug).split('|')
+          editTitles[l]=parts.length===3?parts[l==='en'?1:l==='ja'?2:0]:String(pages[slug]||slug)
+         }
+        }
+       }
+       syncEditorInputs()
+      }
+      adoptBuiltinRev=curRev
+      cancelAdoptBtn.hidden=false
+      syncAdoptBanner()
+      renderPreview()
+      toast(t('已载入新版默认正文供预览核对，线上已发布页面保持不变。|New standard text loaded for review; live published page is unchanged.|新しい標準文面を確認用に読み込みました。公開ページは未変更です。'))
+     }
+     const hasEdits=slug==='terms'&&langs.some(l=>editBodies[l].trim()!=='')
+     if(hasEdits){
+      ask('将新版默认正文载入编辑区|Load new standard text into editor|新しい標準文面を編集欄へ読み込む',
+       t('此操作仅替换当前编辑框中的服务条款草稿供预览审阅，不会修改当前已公开页面、已安排定时版本或用户同意记录；如需保留现行自定义条款中的内容，请先复制备份。|This replaces only the unsaved editor text for review; it does not alter the live page, scheduled release, or user consent records. Copy any custom clauses you want to keep first.|編集欄の下書きのみ置き換えます。公開中の規約・予約版・同意記録は変更されません。必要な独自条項は事前に控えてください。'),
+       applyAdoption)
+     }else{
+      applyAdoption()
+     }
+    },'primary')
+    const keepBtn=btn('保持现有正文|Keep current text|現在の文面を維持',()=>ask(
+     '保持现有正文|Keep current text|現在の文面を維持',
+     t('确认保持当前已发布正文不变，并收起本次默认正文更新提示（不改动已发布页面、草稿、定时版本或用户同意记录；下次软件更新带来新的默认正文变化时会再次提示）。|Keep your published page verbatim and dismiss this update notice (no changes to live pages, drafts, scheduled releases, or consent records; you will be notified again only if a future update changes the standard text).|公開中の内容をそのまま維持し、この更新案内を閉じます（公開ページ・下書き・予約版・同意記録は変更されません）。'),
+     async()=>{
+      await post(path+'/builtin-ack',{revision:curRev,action:'keep'})
+      toast(t('已确认保持现有正文，未改动任何已发布内容或用户记录。|Kept current published text unchanged.|現在の公開文面を維持しました。'))
+      show(activeSlug)
+     }
+    ),'outline')
+    const noticeText=h('p','wrap',t('软件更新后，默认正文有了新版本。网站上已发布的内容没有改变，请查看差异后决定是否更新。|The latest software update includes new standard text. Your published pages haven’t changed. Review the differences, then decide whether to update.|ソフトウェアの更新で、標準の文面が新しくなりました。公開中の内容は変わっていません。違いを確認してから、更新するかどうかを決めてください。'))
+    noticeText.role='status'
+    builtinCard=card(
+     row(
+      h('strong','',t('有新的默认正文|New standard text available|新しい標準の文面があります')),
+      h('span','stateTag warn',curRev)
+     ),
+     noticeText,
+     h('div','row legalLangBar',h('small','muted',t('离线差异语言：|Offline diff language: |オフライン差分言語：')),diffLangBtns.zh,diffLangBtns.en,diffLangBtns.ja),
+     diffHost,
+     row(adoptBtn,keepBtn,cancelAdoptBtn)
+    )
+    builtinCard.classList.add('legalBuiltinCard')
+   }
+
+   renderPreview()
+   return [
+    statusRow,
+    builtinCard,
+    scheduledCard,
+    legacyBox,
+    card(
+     row(h('strong','',t('编辑语言|Editing language|編集言語')),editBtns.zh,editBtns.en,editBtns.ja),
+     adoptBanner,
+     hint('可只填写一种或多种语言；草稿仅管理员可见，点击「发布」或「安排定时生效」后才会生成不可修改的正式版本。隐私页的系统实时服务/期限披露与关于页的固定项目信息不可被正文覆盖。|Fill one or more languages. Drafts remain private until published or scheduled as an immutable version. System live disclosures on Privacy and fixed project info on About cannot be overwritten by custom text.|1言語から入力できます。下書きは公開または発効予約されるまで非公開です。プライバシーの自動開示と概要の固定プロジェクト情報は上書きできません。'),
+     missingHint,
+     field(labels.title,titleInput),
+     field(labels.body,bodyInput),
+     publishModeSel?field('生效方式|Effective timing|発効タイミング',publishModeSel):null,
+     effWrap,
+     field('生效时发送站内通知给全部用户（不强制重新同意，也不锁定账号）|Notify all users in-app when effective (no forced re-consent or account lock)|発効時に全ユーザーへサイト内通知を送る（強制再同意・停止なし）',notifyCb),
+     scheduled?hint('存在待生效计划版本期间，可继续保存私有草稿；如需立即发布或更改定时版本，请先取消上方定时生效。|You may still edit private drafts while a release is scheduled; cancel the pending schedule above before publishing or rescheduling.|予約版がある間も下書き保存は可能です。即時公開や変更を行うには上の予約を取り消してください。'):null,
+     errBox,
+     row(saveDraftBtn,discardDraftBtn,publishBtn)
+    ),
+    card(
+     row(h('strong','',t('实时预览（不改变界面语言）|Live preview (does not change UI language)|リアルタイムプレビュー（UI言語は維持）')),previewBtns.zh,previewBtns.en,previewBtns.ja),
+     ignoredHint,
+     previewHost
+    ),
+    historyBox
+   ]
+  })
+ }
+ for(const k of Object.keys(pages)){
+  navBtns[k]=btn(pages[k],()=>show(k),'outline')
+  nav.append(navBtns[k])
+ }
+ show('about')
+ return card(nav,box)
+}
+const settingSectionNames:Data={auth:adminPages.auth,storage:adminPages.storage,links:adminPages.links,media:adminPages.media,backup:'灾备|Recovery|災害復旧',site:adminPages.site,performance:adminPages.performance,providers:adminPages.providers,smtp:adminPages.smtp,access:adminPages.access,captcha:adminPages.captcha,audit:adminPages.audit}
+function formatSettingDiffVal(key:string,val:unknown,present:boolean){
+ if(!present)return t('未设置（不存在）|Not set (absent)|未設定（キーなし）')
+ if(val===null||val===undefined)return '—'
+ if(typeof val==='boolean')return t(val?'是（开启）|Yes (enabled)|はい（有効）':'否（关闭）|No (disabled)|いいえ（無効）')
+ if(typeof val==='number'&&/^(defaultQuota|cacheBytes|officeMaxBytes|monthlyBytes|bytesPerSecond)$/.test(key)){
+  return `${size(val)}（${val.toLocaleString()} ${t('字节|bytes|バイト')}）`
+ }
+ if(typeof val==='object')return JSON.stringify(val,null,2)
+ return String(val)===''?t('（空）|(empty)|（空）'):String(val)
+}
+function renderDiffEntries(diffs:Data[],beforeLabel:string,afterLabel:string){
+ const ul=h('ul','diffList')
+ for(const d of diffs){
+  const k=String(d.key||'')
+  const keyName=t(policies[k]||labels[k]||k)
+  const beforeStr=formatSettingDiffVal(k,d.before,d.hasBefore!==false)
+  const afterStr=formatSettingDiffVal(k,d.after,d.hasAfter!==false)
+  ul.append(h('li','diffRow stack',
+   h('strong','wrap',`${keyName} (${k})`),
+   h('div','diffBefore wrap',`${t(beforeLabel)}：${beforeStr}`),
+   h('div','diffAfter wrap',`${t(afterLabel)}：${afterStr}`)
+  ))
+ }
+ return ul
+}
+function reviewHistoryRestore(historyId:string,onRestored:()=>unknown){
+ const area=div()
+ const d=modal('查看设置差异与还原|Review settings diff & restore|設定差分の確認と復元',area)
+ const loadPreview=()=>{
+  void load(area,async()=>{
+   const p=await api('/admin/history/'+id(historyId)) as Data
+   const sec=String(p.section||'')
+   const secName=t(settingSectionNames[sec]||sec)
+   const curVer=Number(p.currentVersion||0)
+   const histVer=Number(p.version||0)
+   const restoreDiff:Data[]=Array.isArray(p.restoreDiff)?p.restoreDiff:[]
+   const changeDiff:Data[]=Array.isArray(p.changeDiff)?p.changeDiff:[]
+   const preservedKeys:string[]=Array.isArray(p.preservedKeys)?p.preservedKeys.map(String):[]
+   const omittedSensitive=Number(p.omittedSensitive||0)
+   const valid=p.valid!==false
+   const afterKnown=p.afterKnown===true
+
+   const kids:Child[]=[
+    row(
+     h('strong','wrap',`${secName}（${sec}）`),
+     h('span','stateTag poolTag',`v${histVer} → ${t('当前|Current|現在')} v${curVer}`),
+     h('span','end muted',date(String(p.createdAt||'')))
+    ),
+    hint(`${t(labels.actor)}：${String(p.actorName||p.actor||t('未知|Unknown|不明'))} · ${t(labels.ip)}：${String(p.ip||t('未知|Unknown|不明'))}`)
+   ]
+   if(omittedSensitive>0){
+    kids.push(h('p','envNotice wrap',`${t('已跳过并隐藏敏感字段|Sensitive keys omitted & protected|機密項目を除外・保護しました')}：${omittedSensitive}（${t('接口与页面绝不输出敏感值，还原时也不会以占位符覆盖真实值。|Values are never exposed and real server values are never overwritten with placeholders.|値は公開されず、復元時もプレースホルダで上書きされません。')}）`))
+   }
+   if(afterKnown){
+    kids.push(card(
+     h('strong','',t('当时保存产生的变更（历史前值 → 当时变更后）|Changes made by that historical save (before → after)|当時の変更内容（変更前 → 変更後）')),
+     changeDiff.length
+      ?renderDiffEntries(changeDiff,'历史前值|Before|変更前','当时变更后|After|変更後')
+      :hint('该次保存前后非敏感字段无差异。|No non-sensitive field differences recorded for that save.|この保存での非機密項目の差分はありません。')
+    ))
+   }else{
+    kids.push(h('p','envNotice wrap',t('该旧历史记录缺少当时「变更后」快照，仅保存了当时的配置快照（v'+histVer+'）；系统不伪造当时变更前/后对比，下方按该历史快照与当前生效配置直接比对拟还原差异。|This legacy record lacks an after-save snapshot and stores the snapshot at v'+histVer+' only. No synthetic before/after diff is fabricated; the restore diff below compares it directly against live settings.|この旧履歴には変更後スナップショットがなく v'+histVer+' 時点の値のみ保持しています。差分は捏造せず、現在の設定との復元差分のみ比較します。')))
+   }
+   kids.push(card(
+    h('strong','',t('拟还原实际差异（当前生效配置 → 还原后配置）|Proposed restore diff (current live → proposed)|復元による実際の差分（現在の設定 → 復元後）')),
+    restoreDiff.length
+     ?renderDiffEntries(restoreDiff,'当前生效|Current live|現在','拟还原为|Proposed|復元後')
+     :hint('该历史快照中的所有可还原字段与当前生效配置完全一致，无需重复还原。|All restorable fields in this snapshot already match the current live settings.|このスナップショットの復元対象項目は現在の設定とすべて一致しています。'),
+    preservedKeys.length
+     ?h('p','envNotice wrap',`${t('以下新增设置项不存在于该旧快照中，还原时将保留当前值，不会被旧快照覆盖清空|Newer keys absent from this older snapshot will be preserved untouched during restore|この旧スナップショットに存在しない新しい設定項目は、復元時も現在値が保持されます')}：${preservedKeys.map(k=>`${t(policies[k]||labels[k]||k)} (${k})`).join('、')}`)
+     :null
+   ))
+   if(!valid){
+    const alertBox=h('p','error snapAlert wrap',`${t('当前校验未通过，无法还原此历史快照：|Current validation rejected this snapshot; restore is blocked: |現行バリデーションに適合しないため復元できません：')}${String(p.validationError||t('配置不符合现行规则|Invalid under current rules|現行ルールに適合しません'))}`)
+    alertBox.setAttribute('role','alert')
+    kids.push(alertBox)
+   }
+   const errBox=h('div','error');errBox.role='alert'
+   const confirmBtn=btn('确认还原到该历史快照|Confirm restore to this snapshot|このスナップショットへ復元を確定',async()=>{
+    errBox.textContent=''
+    try{
+     const res=await post('/admin/history/'+id(historyId)+'/restore',{expectedVersion:curVer})
+     d.close()
+     const changedCnt=Array.isArray(res.changedKeys)?res.changedKeys.length:restoreDiff.length
+     toast(`${t('设置已还原并生效（已写入新历史与审计）|Settings restored and applied (new history & audit written)|設定を復元・適用しました（新履歴・監査記録済み）')} · ${secName} (${changedCnt})`)
+     await onRestored()
+    }catch(e){
+     if(e instanceof ApiError&&e.code==='reauth'){
+      errBox.textContent=t('还原设置需要 10 分钟内近期身份验证，请在弹出窗口完成验证后再点击「确认还原」。|Restoring settings requires recent authentication (10-minute window). Verify in the dialog, then click Confirm restore again.|復元には10分以内の本人確認が必要です。表示された画面で確認後に再度確定してください。')
+      return
+     }
+     if(e instanceof ApiError&&e.status===409){
+      toast(t('当前设置已被其他操作修改，已重新加载最新差异，请核对后再决定是否还原。|Live settings changed concurrently; reloaded the latest diff for review.|別の操作で設定が更新されました。最新差分を再読み込みしました。'),true)
+      loadPreview()
+      return
+     }
+     errBox.textContent=message(e)
+    }
+   },'danger')
+   if(!valid||!restoreDiff.length)confirmBtn.disabled=true
+   kids.push(
+    hint('还原本身会生成一条新的设置历史并写入审计日志（要求近期身份验证并校验当前版本号，绝不绕过现行校验）。|Restoring creates a new settings history entry and audit record (requires recent authentication, enforces live version check, and runs current validation).|復元自体も新しい設定履歴と監査ログに記録されます（本人確認・バージョン競合検証・現行バリデーション必須）。'),
+    errBox,
+    row(confirmBtn,btn('刷新差异|Refresh diff|差分を再取得',loadPreview,'outline'),btn('取消|Cancel|キャンセル',()=>d.close(),'outline'))
+   )
+   return kids
+  })
+ }
+ loadPreview()
+ return d
+}
+function historyPanel(signal?:AbortSignal){
+ const box=div(),table=div(),pager=row(),summary=hint('')
+ let sectionFilter='',items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,disposed=false
+ signal?.addEventListener('abort',()=>{disposed=true;reqSeq++},{once:true})
+
+ const secSel=select('section',{'':'全部设置项|All sections|すべての項目',...settingSectionNames},'')
+ secSel.setAttribute('aria-label',t('按设置项筛选|Filter by section|設定項目で絞り込み'))
+ secSel.onchange=()=>{sectionFilter=secSel.value;nextBefore='';hasMore=false;void loadPage(false)}
+
+ const moreBtn=btn('加载更多|Load more|さらに読み込む',()=>void loadPage(true),'outline')
+ moreBtn.hidden=true
+ pager.append(moreBtn)
+
+ const render=()=>{
+  summary.textContent=t('已加载设置历史|Loaded settings history|読み込み済み設定履歴')+' · '+items.length+(hasMore?'+':'')
+  moreBtn.hidden=!hasMore
+  moreBtn.disabled=loadingMore
+  table.replaceChildren(...(items.length?items.map(r=>{
+   const sec=String(r.section||'')
+   const secLabel=t(settingSectionNames[sec]||sec)
+   const keys:string[]=Array.isArray(r.changedKeys)?r.changedKeys.map(String):[]
+   const changeHint=r.hasAfter
+    ?(keys.length
+      ?`${t('记录变更字段|Changed keys|変更項目')}：${keys.map(k=>t(policies[k]||labels[k]||k)).join('、')}`
+      :t('非敏感字段无变化|No non-sensitive field changes|非機密項目の変更なし'))
+    :t('旧记录无变更后快照（打开差异页可与当前生效值直接对比，不伪造前值）|Legacy entry without after-snapshot (open diff to compare against live settings; no synthetic before/after fabricated)|旧記録（変更後スナップショットなし。差分画面で現在値と比較できます）')
+   const reviewBtn=btn('查看差异与还原|Review diff & restore|差分確認と復元',()=>reviewHistoryRestore(String(r.id),()=>loadPage(false)),'outline')
+   return card(
+    row(
+     h('strong','wrap',`${secLabel} (${sec})`),
+     h('span','stateTag poolTag',`v${Number(r.version||0)}`),
+     h('span','end muted',date(String(r.createdAt||'')))
+    ),
+    hint(`${t(labels.actor)}：${String(r.actorName||r.actor||t('未知|Unknown|不明'))} · ${t(labels.ip)}：${String(r.ip||t('未知|Unknown|不明'))}`),
+    hint(changeHint),
+    row(reviewBtn)
+   )
+  }):[card(hint(empty))]))
+ }
+
+ const loadPage=async(append:boolean)=>{
+  if(disposed||(append&&(loadingMore||!hasMore||!nextBefore)))return
+  const seq=++reqSeq
+  if(append){loadingMore=true;moreBtn.disabled=true}
+  else table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
+   const params:Record<string,string>={limit:'30'}
+   if(sectionFilter)params.section=sectionFilter
+   if(append)params.before=nextBefore
+   const res=await api('/admin/history'+query(params),'GET',undefined,signal)
+   if(disposed||seq!==reqSeq)return
+   const rows:Data[]=Array.isArray(res.items)?res.items:[]
+   items=append?[...items,...rows]:rows
+   hasMore=res.hasMore===true
+   nextBefore=String(res.nextBefore||'')
+   loadingMore=false
+   render()
+  }catch(e){
+   if(disposed||seq!==reqSeq)return
+   loadingMore=false
+   moreBtn.disabled=false
+   if(!append)table.replaceChildren(h('div','error',message(e)),btn(retry,()=>void loadPage(false)))
+   else fail(e)
+  }
+ }
+
+ box.append(
+  card(
+   hint('设置历史已取消盲还原：点击「查看差异与还原」核对历史快照、当前生效配置与拟还原差异（含保留的新增字段与现行校验结果）后再确认提交。敏感凭据不会出现在接口或页面中，也不会被脱敏占位符覆盖。|Blind restore is disabled: open Review diff & restore to inspect historical values, current live settings, preserved newer keys, and validation status before confirming. Sensitive secrets are never exposed or overwritten with placeholders.|盲目的な復元を廃止しました。「差分確認と復元」で履歴・現在値・復元差分とバリデーションを確認してから確定してください。機密情報は表示もプレースホルダ上書きもされません。'),
+   row(secSel,btn('刷新|Refresh|更新',()=>{nextBefore='';hasMore=false;void loadPage(false)},'outline')),
+   summary
+  ),
+  table,
+  pager
+ )
+ void loadPage(false)
+ return box
+}
+export function admin(key:string,signal?:AbortSignal){
+ const main=div()
+ if(key==='access'&&!root())return accessOverview()
+ if(!root()&&!['dashboard','users','invites','links','media','site','audit','jobs','pages'].includes(key))return hint('需要超级管理员权限|Super admin required|最高管理者権限が必要です')
+ main.append(row(btn('刷新|Refresh|更新',state.refresh),btn('重新验证|Verify identity|再認証',reauth)))
+ if(key==='dashboard'){
+ main.append(row(...['users','jobs','audit',...(root()?['storage']:[])].map(k=>link(adminPages[k],'admin/'+k,'outline'))))
+ }
+ if(key==='dashboard'||key==='performance'){
+ const alerts=div(),stats=h('div','metrics'),hwHost=div()
+ let hwCtrl:AbortController|null=null
+ signal?.addEventListener('abort',()=>{hwCtrl?.abort();hwCtrl=null},{once:true})
+ if(key==='dashboard')main.append(alerts)
+ main.append(stats)
+ if(key==='performance')main.append(hwHost)
+ void load(stats,async()=>{
+  const data=await api('/admin/'+(key==='dashboard'?key:'hardware'))
+  if(key==='performance'){
+   hwCtrl?.abort()
+   hwCtrl=new AbortController()
+   if(signal?.aborted)hwCtrl.abort()
+   const panel=hardwarePanel({
+    mode:'admin',
+    canControl:root(),
+    initialData:data,
+    signal:hwCtrl.signal,
+    onApplyProfile:async(profileId,restoreDefaults)=>{
+     await post('/admin/hardware/profile',{profileId,restoreDefaults})
+     await refresh()
+    }
+   })
+   hwHost.replaceChildren(panel.el)
+  }
+  if(key==='dashboard'){
+   const banners:Child[]=[]
+   const bs=(data.backupStatus&&typeof data.backupStatus==='object'?data.backupStatus:null) as Data|null
+   if(data.backup===false){
+    const risk=h('p','error snapAlert wrap',t('! 灾备备份未开启：误删或数据库损坏可能无法恢复，请尽快配置独立备份目录并开启定期备份。|! Disaster recovery backups are disabled: accidental deletion or database loss may be unrecoverable. Configure a separate backup directory and enable scheduled backups.|! 災害復旧バックアップが無効です。誤削除や障害時に復旧できない可能性があります。独立した保存先を設定し定期バックアップを有効にしてください。'))
+    risk.role='alert'
+    banners.push(card(risk,root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
+   }else if(data.backup===true&&bs){
+    const latest=(bs.latest&&typeof bs.latest==='object'?bs.latest:null) as Data|null
+    const latestFailed=latest?.status==='failed'&&(!data.lastBackup||String(latest.createdAt||'')>=String(data.lastBackup.created||''))
+    if(bs.dirReady===false){
+     const dirAlert=h('p','error snapAlert wrap',t('! 定期备份已开启，但独立备份目录当前不可用：|! Scheduled backups are enabled, but the backup directory is unavailable: |! 定期バックアップは有効ですがバックアップ先が利用できません：')+backupDirHint(String(bs.dirCode||'')))
+     dirAlert.role='alert'
+     banners.push(card(dirAlert,root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
+    }else if(latestFailed){
+     const failAlert=h('p','error snapAlert wrap',t('! 最近一次备份失败：|! Latest backup failed: |! 直近のバックアップに失敗しました：')+String(latest.error||t('校验或备份失败|Backup or verification failed|バックアップまたは検証に失敗')))
+     failAlert.role='alert'
+     banners.push(card(failAlert,root()&&link('前往存储与灾备排查|Inspect in Storage and recovery|ストレージと復旧で確認','admin/storage','outline')))
+    }else if(!data.lastBackup){
+     const notice=Number(bs.queued||0)>0
+      ?t('定期备份已开启，首份备份快照正在后台排队或执行中（尚未完成校验），请勿视为已备份成功。|Scheduled backups are enabled; the first snapshot is queued or running in the background (not completed or verified yet).|定期バックアップは有効で、初回スナップショットが待機または実行中です（まだ完了・検証されていません）。')
+      :t('定期备份计划已保存生效，但尚未生成任何可用快照（后台将按间隔执行，也可前往「存储与灾备」点击「立即备份」）。|Backup schedule is saved and active, but no ready snapshot exists yet (runs on schedule, or click Back up now in Storage and recovery).|定期バックアップ設定は有効ですが、利用可能なスナップショットはまだありません。「ストレージと復旧」で「今すぐバックアップ」を実行できます。')
+     banners.push(card(h('p','envNotice wrap',notice),root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
+    }
+    if(bs.sameDisk===true){
+     banners.push(card(h('p','envNotice wrap',t('! 同盘提示：备份目录与默认存储池位于同一文件系统，同盘只能防误操作，无法防止整盘故障。|! Same-disk notice: the backup directory shares the same filesystem as the default pool; same-disk copies protect against accidental deletion only, not disk failure.|! 同一ディスクの注意：バックアップ先は既定プールと同一ファイルシステムです。誤操作のみ防げますが、ディスク故障は防げません。'))))
+    }
+   }
+   const proxyWarn=readProxyWarn()
+   if(proxyWarn){
+    const pwCard=card(
+     h('strong','error',t('! 反向代理诊断存在失败项|! Reverse-proxy diagnostics reported failures|! リバースプロキシ診断に失敗項目があります')),
+     hint(t('上次诊断失败项：|Last failed checks: |前回の失敗項目：')+proxyWarn.failedNames.map(t).join(' · ')),
+     row(
+      link('前往站点与代理重新诊断|Re-run diagnostics in Site and proxy|サイトとプロキシで再診断','admin/site','outline'),
+      btn('收起|Dismiss|閉じる',()=>{clearProxyWarn();pwCard.remove()},'outline')
+     )
+    )
+    banners.push(pwCard)
+   }
+   const pendingSync=root()?readPendingSetupSync():null
+   if(pendingSync){
+    const syncHost=div()
+    banners.push(syncHost)
+    void (async()=>{
+     try{
+      const [authCfg,bkCfg,snaps]=await Promise.all([api('/admin/settings/auth'),api('/admin/settings/backup'),list('/admin/backup').catch(()=>[] as Data[])])
+      if(!syncHost.isConnected)return
+      const diffs:Array<{section:'auth'|'backup'; values:Data}>=[]
+      if(Object.entries(pendingSync.desiredAuth).some(([k,v])=>authCfg.values?.[k]!==v))diffs.push({section:'auth',values:pendingSync.desiredAuth})
+      const bkTarget:Data=pendingSync.desiredBackup.enabled?pendingSync.desiredBackup:{enabled:false}
+      if(Object.entries(bkTarget).some(([k,v])=>bkCfg.values?.[k]!==v))diffs.push({section:'backup',values:bkTarget})
+      const needQueue=pendingSync.desiredBackup.enabled&&!diffs.some(d=>d.section==='backup')&&!snaps.length&&!!pendingSync.firstBackupError
+      if(!diffs.length&&!needQueue){
+       clearPendingSetupSync()
+       syncHost.remove()
+       return
+      }
+      const describeDiff=(d:{section:'auth'|'backup'; values:Data})=>{
+       if(d.section==='auth'){
+        return t(adminPages.auth)+'：'+t(labels.registration)+' '+t(d.values.registration?'开启|On|有効':'关闭|Off|無効')+' · '+t(policies.approval)+' '+t(d.values.approval?'是|Yes|はい':'否|No|いいえ')
+       }
+       if(!d.values.enabled)return t(adminPages.storage)+'：'+t('暂不开启定期备份|Scheduled backups off|定期バックアップ無効')
+       return t(adminPages.storage)+'：'+t('开启定期备份|Scheduled backups on|定期バックアップ有効')+' · '+t(settingLabels.intervalHours)+' '+String(d.values.intervalHours)+' · '+t(settingLabels.retainDays)+' '+String(d.values.retainDays)
+      }
+      const alertBox=h('p','error snapAlert wrap',t('! 检测到安装向导所选设置尚未全部生效（系统已完成安装，无需重复创建管理员）：|! Some choices from the setup wizard are not applied yet (setup is complete; no duplicate admin needed): |! セットアップウィザードで選んだ設定の一部が未適用です（セットアップ自体は完了済み）：'))
+      alertBox.role='alert'
+      syncHost.replaceChildren(card(
+       alertBox,
+       ...diffs.map(d=>hint(describeDiff(d))),
+       needQueue&&pendingSync.firstBackupError?h('p','error wrap',pendingSync.firstBackupError):null,
+       row(
+        btn('重试应用向导设置|Retry applying wizard settings|ウィザード設定を再適用',async()=>{
+         const remain=diffs.length?await applySettingsBatch(diffs):[]
+         let qErr='',qQueued=false,qReady=false
+         if(pendingSync.desiredBackup.enabled&&!remain.some(x=>x.section==='backup')){
+          const q=await queueFirstBackupIfNone()
+          qErr=q.error||''
+          qQueued=q.queued
+          qReady=q.ready
+         }
+         if(!remain.length&&!qErr){
+          clearPendingSetupSync()
+          toast(t(qReady
+           ?'向导设置已应用（服务器已存在可用快照）。|Wizard settings applied (a ready snapshot already exists).|ウィザード設定を適用しました（利用可能なスナップショットあり）。'
+           :qQueued
+            ?'向导设置已应用，首份备份已加入后台队列（尚未完成校验）。|Wizard settings applied and first backup queued (not completed or verified yet).|設定を適用し初回バックアップをキュー投入しました（未完了・未検証）。'
+            :'向导设置已应用。|Wizard settings applied.|ウィザード設定を適用しました。'))
+         }else{
+          toast(remain[0]?.error||qErr,true)
+         }
+         await refresh()
+        },'primary'),
+        btn('不再提示|Dismiss|今後表示しない',()=>{clearPendingSetupSync();syncHost.remove()},'outline')
+       )
+      ))
+     }catch{}
+    })()
+   }
+   const poolList:Data[]=Array.isArray(data.pools)?data.pools:[]
+   const troubled=poolList.filter(p=>p.suspendedReason||p.failed>0||(p.effectiveStatus&&p.effectiveStatus!=='active'&&p.effectiveStatus!=='readonly'))
+   if(troubled.length){
+    banners.push(card(
+     h('strong','error',t('存储池存在异常或不可写|Storage pool attention required|ストレージプールに異常または書き込み不可があります')),
+     ...troubled.map(p=>{
+      const why=p.unavailableReason||p.suspendedReason||p.effectiveStatus
+      return row(h('strong','wrap',String(p.name||p.id)),hint(why?statusName(String(why)):String(p.failed)+' '+t('项失败|failed|件失敗')))
+     }),
+     root()&&link('查看存储池|Inspect storage pools|ストレージプールを確認','admin/pools','outline')
+    ))
+   }
+   if(data.risk?.locked>0){
+    banners.push(card(
+     row(h('strong','',t('当前存在暂时锁定账号|Accounts currently locked|ロック中のアカウントがあります')),h('span','error',String(data.risk.locked))),
+     link('查看审计日志|View audit log|監査ログを確認','admin/audit','outline')
+    ))
+   }
+   const legalUpdates:string[]=root()&&Array.isArray(data.legalBuiltinUpdates)?data.legalBuiltinUpdates.map(String):[]
+   if(legalUpdates.length){
+    const names=legalUpdates.map(s=>t(pages[s]||s)).join(' / ')
+    const luNotice=h('p','wrap',t('软件更新后，默认正文有了新版本。网站上已发布的内容没有改变，请查看差异后决定是否更新。|The latest software update includes new standard text. Your published pages haven’t changed. Review the differences, then decide whether to update.|ソフトウェアの更新で、標準の文面が新しくなりました。公開中の内容は変わっていません。違いを確認してから、更新するかどうかを決めてください。'))
+    luNotice.role='status'
+    banners.push(card(
+     row(h('strong','',t('站点页面有新的默认正文|New standard legal text available|サイトページに新しい標準文面があります')),h('span','stateTag warn',names)),
+     luNotice,
+     link('前往站点页面查看差异|Review differences in Site pages|サイトページで差分を確認','admin/pages','outline')
+    ))
+   }
+   let checklistDismissed=false
+   try{checklistDismissed=sessionStorage.getItem('drive.admin.checklist.hide')==='1'}catch{}
+   if(!checklistDismissed&&Number(data.users||0)<=1&&Number(data.files||0)===0){
+    const nextCard=card(
+     row(
+      h('strong','',t('接下来可以做什么|Next steps after setup|初期設定の次にできること')),
+      btn('收起|Dismiss|閉じる',()=>{try{sessionStorage.setItem('drive.admin.checklist.hide','1')}catch{};nextCard.remove()},'end outline')
+     ),
+     hint('系统已就绪，您可以按需完成以下常用初始化事项：|Your drive is ready. You can continue with these common first steps:|システムは利用可能です。必要に応じて次の初期設定を行ってください。'),
+     row(
+      root()&&link('配置邮件渠道|Configure email|メール設定','admin/smtp','outline'),
+      link('邀请用户|Invite users|ユーザーを招待','admin/invites','outline'),
+      root()&&link('设置默认配额|Default quota|既定の容量','admin/auth','outline'),
+      link('上传第一个文件|Upload first file|最初のファイルをアップロード','files','primary')
+     )
+    )
+    banners.push(nextCard)
+   }
+   alerts.replaceChildren(...banners.filter((x):x is Node=>x instanceof Node))
+  }
+  const skipMetric=new Set(['backupStatus','officeStatus','detection','targets','benchmark','profiles','recommended','applied','runtimeEffect','memorySource','benchSkipped','selectedProfile','legalBuiltinUpdates'])
+  return Object.entries(data).filter(([k])=>!skipMetric.has(k)).map(([k,v])=>{
+   if(k==='poolSummary'&&v&&typeof v==='object'){
+    return poolSummaryCard(v as Data)
+   }
+   if(k==='pools'&&Array.isArray(v)){
+    return card(
+     hint(adminPages.pools),
+     ...(v.length?(v as Data[]).map(p=>row(
+      h('strong','wrap',String(p.name||p.id)),
+      poolBadge(p),
+      poolMountBadge(p),
+      hint((p.unavailableReason&&p.unavailableReason!==p.effectiveStatus?statusName(String(p.unavailableReason))+' · ':'')+t(labels.writable)+' '+capSize(p.writable)+' · '+t(labels.used)+' '+size(p.used)+(p.deadBytes?' · '+t(labels.deadBytes)+' '+size(p.deadBytes):''))
+     )):[hint(empty)])
+    )
+   }
+   return card(hint(adminPages[k]||labels[k]||k),typeof v==='object'&&v?facts(v):h('h2','wrap',['free','used','heap','memoryTotal','memoryAvailable'].includes(k)?size(v):typeof v==='boolean'?t(v?'开启|Enabled|有効':'关闭|Off|無効'):v==null?'—':String(v)))
+  })
+ })
+ }
+ if(key==='audit')main.append(audit(signal))
+ if(key==='users')main.append(usersPanel(signal))
+ if(key==='history')main.append(historyPanel(signal))
+ if(['links','jobs','pools','invites'].includes(key))main.append(records(key))
+ if(key==='links')main.append(adminVisits(signal))
+ if(key==='site')main.append(siteLogoCard(root(),signal))
+ if(key==='media')main.append(mediaCacheCard(signal))
+ if(['auth','storage','media','performance','captcha','site','providers','smtp','access'].includes(key)||key==='links'&&root())main.append(settings(key))
+ if(key==='storage')main.append(link(adminPages.pools,'admin/pools','outline'),settings('backup'),backups(signal))
+ if(key==='site'){
+ main.append(proxyDiagnostics('/admin/diagnose',undefined,saveProxyWarn))
+ main.append(link(adminPages.pages,'admin/pages','outline'))
+ }
+ if(key==='pages')main.append(publishing())
+ if(key==='smtp')main.append(smtpPanel(signal))
+ return main
+}

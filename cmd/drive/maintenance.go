@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	"flag"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+func (d *db) checkFsckPool(pid, driver string) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	d.checkPool(pid, false)
+	if driver == "smb" || driver == "nfs" {
+		prof, remote := d.remote(pid)
+		if !remote {
+			return false
+		}
+		mfs, err := statPoolFS(prof.Mount)
+		if err != nil || !mountMagicOK(prof.Driver, mfs.fsType) {
+			return false
+		}
+	}
+	return true
+}
+
+type fsckSummary struct {
+	checked        int
+	failed         int
+	localOK        int
+	cacheSynced    int
+	cachePending   int
+	remoteReadback int
+	hasRemote      bool
+}
+
+func (d *db) runFsckReport(pool string) fsckSummary {
+	var targetPools []M
+	if pool != "" {
+		targetPools = []M{require(d.one("select id,driver from pools where id=$1", pool))}
+	} else {
+		targetPools = d.rows("select id,driver from pools order by id")
+	}
+	var out fsckSummary
+	badPools := map[string]bool{}
+	poolDrivers := make(map[string]string, len(targetPools))
+	for _, p := range targetPools {
+		pid, drv := p.s("id"), p.s("driver")
+		poolDrivers[pid] = drv
+		if drv != "local" {
+			out.hasRemote = true
+		}
+		if !d.checkFsckPool(pid, drv) {
+			badPools[pid] = true
+			out.failed++
+			fmt.Println("sentinel", pid)
+		}
+	}
+	for _, b := range d.rows("select id,pool,hash,size from blobs where pool=$1 or $1='' union all select b.id,r.pool,b.hash,b.size from blobs b join replicas r on r.blob=b.id where r.pool=$1 or $1='' ", pool) {
+		pid := b.s("pool")
+		if badPools[pid] {
+			continue
+		}
+		ok, src := d.verifyBlobSource(pid, poolDrivers[pid], b.s("id"), b.s("hash"), b.n("size"))
+		out.checked++
+		if !ok {
+			out.failed++
+			fmt.Println("mismatch", pid, b.s("id"))
+			continue
+		}
+		switch src {
+		case "local_cache_synced":
+			out.cacheSynced++
+		case "local_cache_pending":
+			out.cachePending++
+			fmt.Println("local_cache_unconfirmed_remote", pid, b.s("id"))
+		case "remote_readback":
+			out.remoteReadback++
+		default:
+			out.localOK++
+		}
+	}
+	fmt.Println("checked", out.checked, "failed", out.failed)
+	if out.hasRemote {
+		fmt.Printf("scope local=%d local_cache_only=%d local_cache_unconfirmed_remote=%d remote_readback=%d\n",
+			out.localOK, out.cacheSynced, out.cachePending, out.remoteReadback)
+	}
+	return out
+}
+
+func (d *db) runFsck(pool string) {
+	if s := d.runFsckReport(pool); s.failed != 0 {
+		fail(503, "fsck", "内容核验失败")
+	}
+}
+
+// fsckReadOnlyCLI executes single-pool `drive fsck --pool <id>` strictly read-only before
+// main() runs master.key generation, schema migrations, or default-pool initialization.
+func fsckReadOnlyCLI(stateDir string, args []string) {
+	f := flag.NewFlagSet("fsck", flag.ContinueOnError)
+	pool := f.String("pool", "", "pool ID")
+	if err := f.Parse(args); err != nil || f.NArg() != 0 || *pool == "" {
+		bad()
+	}
+	key := filepath.Join(stateDir, "master.key")
+	info, e := os.Lstat(key)
+	if e != nil {
+		fail(503, "storage", "缺少 master.key，只读核验不会初始化实例")
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		fail(503, "storage", "master.key 权限不符合要求")
+	}
+	k, e := os.ReadFile(key)
+	must(e)
+	loadProfiles()
+	d := connect()
+	defer d.close()
+	d.rows("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+	if !d.one("select to_regclass('drive.installation') is not null ok").b("ok") {
+		fail(503, "database", "数据库尚未初始化，只读核验不会执行迁移或建池")
+	}
+	if d.one("select singleton from installation where key_id=$1", digest(string(k))) == nil {
+		fail(503, "storage", "master.key 与数据库实例不匹配")
+	}
+	d.runFsck(*pool)
+}
+
+func maintenance(args []string) {
+	d := connect()
+	defer d.close()
+	d.rows("begin")
+	d.rows("select pg_advisory_xact_lock(915277)")
+	c := &request{db: d, uid: "console", role: "superadmin"}
+	if args[0] == "fsck" {
+		f := flag.NewFlagSet("fsck", flag.ContinueOnError)
+		pool := f.String("pool", "", "pool ID")
+		if err := f.Parse(args[1:]); err != nil || f.NArg() != 0 {
+			bad()
+		}
+		d.runFsck(*pool)
+		return
+	}
+	if !slices.Contains(args, "--yes") {
+		fmt.Println("将执行", args, "，输入 yes 确认")
+		var reply string
+		fmt.Scanln(&reply)
+		if reply != "yes" {
+			return
+		}
+	} else {
+		args = slices.DeleteFunc(args, func(s string) bool { return s == "--yes" })
+	}
+	if len(args) < 2 {
+		bad()
+	}
+	output := "完成"
+	switch args[0] {
+	case "dr":
+		if len(args) != 3 {
+			bad()
+		}
+		switch args[1] {
+		case "restore":
+			d.restoreSnapshot(args[2])
+		case "verify":
+			inspectSnapshot(args[2], nil, "")
+		default:
+			bad()
+		}
+		c.audit("dr-"+args[1], args[2])
+	case "admin":
+		if len(args) != 3 {
+			bad()
+		}
+		uid := require(d.one("select id from users where lower(email)=lower($1) and verified", args[2])).s("id")
+		switch args[1] {
+		case "reset-2fa":
+			d.rows("update users set totp='',recovery='[]' where id=$1", uid)
+			d.rows("delete from sessions where uid=$1", uid)
+			d.rows("delete from challenges where subject=$1", uid)
+		case "issue-reset-link":
+			t := id()
+			d.rows("insert into challenges(digest,purpose,subject,expires) values($1,'reset-token',$2,now()+interval '30 minutes')", digest(t), uid)
+			output = publicOrigin() + "/reset?token=" + t
+		default:
+			bad()
+		}
+		c.audit(args[1], uid)
+	case "settings":
+		if len(args) != 4 || args[1] != "rollback" || args[2] != "--to" {
+			bad()
+		}
+		x := require(d.one("select section,vals from history where id=$1", args[3]))
+		section := x.s("section")
+		curRow := require(d.one("select version,vals from settings where section=$1", section))
+		curRaw, _ := curRow["vals"].(map[string]any)
+		histRaw, _ := x["vals"].(map[string]any)
+		mergedRaw, _, _, _ := buildRestoreTarget(section, curRaw, histRaw)
+		c.save(section, mergedRaw, curRow.n("version"))
+		c.audit("rollback", section)
+	case "import":
+		defer func() {
+			for _, fn := range c.rollback {
+				fn()
+			}
+		}()
+		c.importFiles(args[1:])
+	default:
+		bad()
+	}
+	c.rollback = nil
+	d.rows("commit")
+	fmt.Println(output)
+}
+func (c *request) importFiles(args []string) {
+	f := flag.NewFlagSet("import", flag.ExitOnError)
+	from := f.String("from", ".", "source")
+	to := f.String("to-path", "/", "target")
+	user := f.String("to-user", "", "verified email")
+	mode := f.String("mode", "copy", "copy")
+	dry := f.Bool("dry-run", false, "preflight")
+	must(f.Parse(args))
+	dir := os.Getenv("IMPORT_MOUNT")
+	if !filepath.IsAbs(dir) || dir == "/" || !fs.ValidPath(*from) || *mode != "copy" {
+		bad()
+	}
+	dir, e := filepath.EvalSymlinks(dir)
+	must(e)
+	for _, other := range []string{bulk.Name(), os.Getenv("DRIVE_STATE")} {
+		other, e = filepath.EvalSymlinks(other)
+		must(e)
+		if strings.HasPrefix(dir+"/", other+"/") || strings.HasPrefix(other+"/", dir+"/") {
+			bad()
+		}
+	}
+	root, e := os.OpenRoot(dir)
+	must(e)
+	defer root.Close()
+	c.uid = require(c.one("select id from users where verified and lower(email)=lower($1) and status='active'", *user)).s("id")
+	parent := ""
+	for _, part := range strings.Split(strings.Trim(*to, "/"), "/") {
+		if part != "" {
+			parent = require(c.one("select id from tree where owner=$1 and coalesce(parent,'')=$2 and name=$3 and kind='folder' and not trashed", c.uid, parent, nameOK(part))).s("id")
+		}
+	}
+	var total int64
+	var names []string
+	must(fs.WalkDir(root.FS(), *from, func(n string, d fs.DirEntry, e error) error {
+		if e != nil {
+			return e
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			fmt.Printf("skip %q\n", n)
+			return nil
+		}
+		total += info.Size()
+		names = append(names, n)
+		return nil
+	}))
+	c.quota(c.uid, total)
+	if total > free() {
+		conflict()
+	}
+	fmt.Println("files", len(names), "bytes", total)
+	if *dry {
+		return
+	}
+	for _, n := range names {
+		par := parent
+		relative := strings.TrimPrefix(n, *from+"/")
+		if n == *from {
+			relative = path.Base(n)
+		}
+		for _, part := range strings.Split(path.Dir(relative), "/") {
+			if part == "." {
+				continue
+			}
+			folder := c.one("select id from files where owner=$1 and coalesce(parent,'')=$2 and name=$3 and kind='folder' and deleted is null", c.uid, par, part)
+			if folder == nil {
+				par = c.newNode(c.uid, par, part, "folder")
+			} else {
+				par = folder.s("id")
+			}
+		}
+		func() {
+			src, err := root.Open(n)
+			must(err)
+			defer src.Close()
+			info, err := src.Stat()
+			must(err)
+			if !info.Mode().IsRegular() {
+				bad()
+			}
+			u := c.reserve(par, path.Base(n), "", info.Size())
+			u["pos"] = c.appendPart(u, src, info.Size())
+			c.complete(u)
+		}()
+	}
+	c.audit("import", parent)
+}

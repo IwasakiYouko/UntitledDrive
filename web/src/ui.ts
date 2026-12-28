@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import {ApiError, patch, type Data, type User} from './api'
+export const state:{user?:User;site:Data;refresh:()=>void}={site:{},refresh:()=>{}}
+export const lang=()=>document.documentElement.lang.slice(0,2)
+export const t=(s:string)=>{
+ const parts=s.split('|')
+ return parts.length===3?parts[lang()==='en'?1:lang()==='ja'?2:0]:s
+}
+export const size=(n:number|undefined)=>{
+ if(n==null||!Number.isFinite(n)||n<0)return '—'
+ if(n===0)return '0 B'
+ const i=Math.max(0,Math.min(4,Math.floor(Math.log2(n)/10)))
+ return Number((n/1024**i).toFixed(1))+' '+['B','KB','MB','GB','TB'][i]
+}
+export const date=(s:string)=>s?new Date(s).toLocaleString(lang(),{dateStyle:'medium',timeStyle:'short'}):'—'
+export type Child=Node|string|false|null|undefined
+export function h<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',...kids:Child[]){
+ const el=document.createElement(tag);el.className=cls
+ el.append(...kids.filter((k):k is Node|string=>!!k));return el
+}
+export const div=(...kids:Child[])=>h('div','stack',...kids)
+export const row=(...kids:Child[])=>h('div','row',...kids)
+export const title=(s:string)=>h('h2','',t(s))
+export const hint=(s:string)=>h('p','muted',t(s))
+export const card=(...kids:Child[])=>h('section','card stack',...kids)
+export function img(src:string,cls=''){const e=h('img',cls);e.src=src;e.alt='';return e}
+export function toast(s:string,bad=false){
+ const host=document.querySelector('dialog[open]:last-of-type')||document.body
+ const el=h('div','toast'+(bad?' error':''),s);el.role='status';host.append(el)
+ setTimeout(()=>el.remove(),bad?6500:3200)
+}
+export function actionToast(s:string,actionLabel:string,onAction:Action,ms=5000,bad=false){
+ let settled=false
+ const el=h('div','toast toastAction'+(bad?' error':''),h('span','wrap',s))
+ el.role='status'
+ const timer=window.setTimeout(()=>el.remove(),ms)
+ const b=h('button','outline toastBtn',t(actionLabel))
+ b.type='button'
+ b.onclick=async()=>{
+  if(settled)return
+  settled=true
+  clearTimeout(timer)
+  b.disabled=true
+  try{await onAction()}catch(e){fail(e)}finally{el.remove()}
+ }
+ el.append(b)
+ document.body.append(el)
+ return ()=>{clearTimeout(timer);el.remove()}
+}
+const errors:Data={
+ invalid:'请检查输入内容|Check the supplied values|入力内容を確認してください',
+ password:'请使用 10 到 128 个字符的强密码。|Use a strong password of 10–128 characters.|10～128文字の強いパスワードを使用してください。',
+ credentials:'用户名或密码错误|Incorrect username or password|ユーザー名またはパスワードが違います',
+ unauthorized:'请重新登录|Sign in again|再ログインしてください',
+ forbidden:'没有操作权限|Access denied|操作権限がありません',
+ challenge_required:'验证未通过，请重试。|Verification failed. Try again.|認証できません。再試行してください。',
+ reauth:'请重新验证身份|Verify your identity again|本人確認が必要です',
+ totp_not_enabled:'尚未开启二次验证，无法执行此操作|Two-step verification is not enabled|二段階認証が有効でないため実行できません',
+ totp_rotate_expired:'更换验证器会话已超时或已取消，原有验证器保持不变，请重新发起更换。|Authenticator switch session expired or was cancelled. Your existing authenticator is unchanged; please start again.|認証アプリの変更セッションが期限切れまたは中止されました。現在の認証アプリは維持されています。やり直してください。',
+ unbound:'请先用本地账号登录并绑定|Sign in with a local account and link it first|ローカルアカウントでログインして連携してください',
+ not_found:'找不到该项目|Item not found|項目が見つかりません',
+ conflict:'名称重复或内容已变更，请刷新后重试。|Duplicate name or changed content. Refresh and retry.|名前の重複または内容の変更です。更新して再試行してください。',
+ modified:'无法操作：项目已被修改、移动或版本已变化。|Cannot proceed: item was modified, moved, or updated concurrently.|操作できません：項目が変更・移動または更新されています。',
+ parent_missing:'无法撤销：原目录已不存在或已移入回收站。|Cannot undo: original folder no longer exists or is in Trash.|取り消せません：元のフォルダが存在しないかゴミ箱に移動されています。',
+ job_exists:'已存在未结束的相关迁移或复制任务，请在后台任务中查看、重试、继续或取消。|An unfinished migration or replication job already exists for this pool. Open Jobs to view, retry, resume, or cancel it.|未完了の移行・複製タスクがすでに存在します。「タスク」で確認・再試行・中止してください。',
+ not_admitted:'该协议尚未开放|Protocol not available|プロトコルは未公開です',
+ locked:'登录暂时锁定|Sign-in temporarily locked|ログインは一時ロック中です',
+ limited:'请求过于频繁，请稍后重试。|Too many requests. Try later.|しばらくしてから再試行してください。',
+ backup:'请先在服务器配置独立备份目录|Configure a separate server backup directory|独立したバックアップ先を設定してください',
+ authorization_required:'请检查远端授权或证书后手动重试|Check remote authorization and certificates before retrying|認証情報と証明書を確認してください',
+ cooldown:'远端连接冷却中，请稍后再试|Remote connection cooling down. Try later.|リモート接続は待機中です',
+ transcode_disabled:'管理员尚未开启转码|Transcoding is disabled|変換は無効です',
+ office:'文档转换环境不可用或转换失败|Document conversion failed or unavailable|文書の変換ができません',
+ office_disabled:'管理员已关闭 Office 文档在线预览|Office document online preview is disabled by the administrator|管理者により Office 文書のオンラインプレビューは無効化されています',
+ office_unavailable:'当前服务器实例未安装 Office 隔离转换组件（LibreOffice / bwrap / prlimit）|Isolated Office conversion tools (LibreOffice / bwrap / prlimit) are not installed on this server instance|このサーバーには隔離 Office 変換ツール（LibreOffice / bwrap / prlimit）が未導入です',
+ office_isolation:'当前运行环境不满足 Office 隔离子进程条件（须 Linux 非 root 与非特权用户命名空间），已拒绝非隔离回退|This server does not satisfy Linux non-root / user-namespace isolation requirements for Office conversion (unsandboxed fallback is disabled)|隔離プロセス要件（Linux 非root・非特権ユーザー名前空間）を満たさないため Office 変換を拒否しました（非隔離フォールバック無効）',
+ office_too_large:'Office 文档超过在线预览大小限制|Office document exceeds the online preview size limit|Office 文書がオンラインプレビューのサイズ上限を超えています',
+ office_timeout:'Office 文档隔离转换超时（超过 60 秒限制），已终止进程|Isolated Office conversion timed out (60-second limit) and was terminated|Office 文書の隔離変換が60秒制限を超過し終了されました',
+ office_conversion_failed:'Office 文档隔离转换失败（可能因容器限制命名空间、缺字体或文档受保护），未启用非隔离回退|Isolated Office conversion failed (possibly due to container namespace limits, missing fonts, or an unsupported/encrypted document; unsandboxed fallback is disabled)|Office 文書の隔離変換に失敗しました（コンテナ名前空間制限・フォント不足・暗号化文書などの可能性があります）',
+ office_invalid_output:'Office 隔离转换未生成有效的 PDF 输出|Isolated Office conversion did not produce a valid PDF output|Office 隔離変換で有効な PDF が出力されませんでした',
+ provider:'登录服务不可用|Sign-in service unavailable|ログインサービスを利用できません',
+ quota:'容量不足|Insufficient quota|容量が不足しています',
+ capacity:'可用存储空间不足|Insufficient storage space|空き容量が不足しています',
+ uploads:'未完成上传已达上限|Too many unfinished uploads|未完了のアップロードが上限に達しました',
+ expired:'上传已过期或取消，请重新上传|Upload expired or cancelled. Upload again.|期限切れまたは中止済みです。再アップロードしてください',
+ tus_version:'上传协议版本不匹配|Unsupported tus protocol version|アップロードプロトコルが一致しません',
+ checksum:'数据校验失败，请重试|Checksum verification failed. Retry.|チェックサム検証に失敗しました',
+ too_large:'上传内容超出大小限制|Upload exceeds the declared limit|サイズ上限を超えています',
+ upload_storage:'暂存文件不可用|Upload staging storage unavailable|一時保存先を利用できません',
+ upload_short:'暂存数据不完整，请重新上传|Staging data incomplete. Upload again.|一時データが不完全です。再アップロードしてください',
+ upload_corrupt:'上传校验状态损坏，请重新上传|Upload checksum state damaged. Upload again.|チェックサム状態が破損しています。再アップロードしてください',
+ version:'目标文件版本已变化|Target file version changed|対象バージョンが変更されました',
+ corrupt:'文件内容校验失败|File integrity verification failed|ファイルの整合性検証に失敗しました',
+ content_type:'请求内容类型不受支持|Unsupported content type|サポートされていない形式です',
+ readonly:'存储池当前只读|Storage pool is read-only|ストレージプールは読み取り専用です',
+ offline:'存储池不可用或标识不符|Storage pool offline or marker mismatch|ストレージプールが利用できません',
+ pool_unavailable:'当前没有可用的存储池|No available storage pool|利用可能なストレージプールがありません',
+ profile:'远端配置已变更或不可用|Remote profile changed or unavailable|接続先設定が変更または利用不可です',
+ mount:'存储挂载异常或独立挂载已丢失，已阻止写入父盘|Mount unavailable or separate mount lost (parent-disk write blocked)|マウント異常または独立マウント喪失のため親ディスクへの書き込みを遮断しました',
+ integrity:'远端或备份校验失败|Integrity verification failed|整合性の検証に失敗しました',
+ busy:'服务繁忙，请稍后重试|Server busy. Try again later.|サーバーが混み合っています',
+ remote:'远端传输失败|Remote transfer failed|リモート転送失敗',
+ traffic:'本月分享流量已用完|Monthly transfer limit reached|今月の転送量上限に達しました',
+ gone:'分享链接已失效或过期|Share link expired or revoked|共有リンクは無効または期限切れです',
+ limit:'分享访问次数已用完|Share download limit reached|共有のアクセス上限に達しました',
+ link_unrecoverable:'无法取回原链接，请重新创建分享链接|Original link cannot be recovered. Create a new link.|元のリンクを取得できません。新しく作成してください',
+ max_days_exceeded:'到期时间超过站点允许的最长期限|Expiry exceeds the site maximum lifetime|有効期限がサイトの最大日数を超えています',
+ already_permanent:'该链接已是永久有效，无需延长|This link already has no expiry|このリンクはすでに無期限です',
+ already_revoked:'该链接已处于撤销状态|This link is already revoked|このリンクはすでに失効済みです',
+ link_active:'生效中的链接不能直接移除记录，请先撤销访问|Active links cannot be removed directly; revoke access first|有効なリンクは直接削除できません。先に失効してください',
+ password_required:'需要输入或重新验证分享密码|Share password verification required|共有パスワードの認証が必要です',
+ share_locked:'分享密码连续输入错误过多，当前来源已暂时锁定（最长 15 分钟），请稍后再试（已验证访客及其他来源不受影响）|Too many incorrect share password attempts; this source is temporarily locked (up to 15 minutes; already-verified visitors and other sources are unaffected)|共有パスワードの誤入力が多すぎるため、この接続元は一時ロックされています（最大15分・認証済みの訪問者や他の接続元には影響しません）',
+ ticket_expired:'播放凭证已失效，正在重新获取|Playback ticket expired|再生チケットの有効期限が切れました',
+ unsupported:'暂不支持此预览格式|Preview format not supported|この形式のプレビューは非対応です',
+ probe:'无法识别媒体或未安装检测工具|Cannot inspect media file|メディアを解析できません',
+ conversion:'媒体转换失败或超时|Media conversion failed or timed out|メディア変換に失敗またはタイムアウトしました',
+ hls:'该媒体无法转封装为 HLS|Media cannot be remuxed to HLS|HLS形式へ変換できません',
+ transcoding:'正在后台准备视频，请稍后重试|Video is being prepared in the background|動画を変換中です。しばらくお待ちください',
+ smtp:'邮件服务未配置或未开启|Email service not configured or disabled|メールサービスが未設定または無効です',
+ benchmark_running:'磁盘基准测试正在执行中，同时仅允许运行一个任务|A disk benchmark is already running; only one run is allowed at a time|ディスクベンチマークが実行中です（同時実行は1件のみ）',
+ no_runnable_target:'当前没有已核验可测速的目标目录（请检查 BULK_DIR/FAST_DIR 挂载、权限与空间）|No verified target directory is available for benchmarking (check BULK_DIR/FAST_DIR mount, permissions, and free space)|計測可能な対象ディレクトリがありません（BULK_DIR/FAST_DIR を確認してください）',
+ scheduled_exists:'当前已有待生效的计划版本，请先取消后再发布或重新安排|A scheduled version is already pending; cancel it before publishing or rescheduling.|発効予定の版がすでにあります。取り消してから公開または再設定してください。',
+ invalid_effective_at:'定时生效时间必须晚于当前时间（立即发布请留空生效时间）|Scheduled effective time must be in the future (leave blank to publish immediately).|予約発効日時は現在時刻より後を指定してください（即時公開は空欄のままにしてください）。',
+ terms_updated:'服务条款已更新，请先查看新版《服务条款》后再重新提交注册|The Terms of Service have been updated. Please review the new Terms before submitting again.|利用規約が更新されました。新しい利用規約をご確認のうえ、再度登録を送信してください。',
+ storage:'存储暂不可用|Storage unavailable|ストレージを利用できません',
+ server:'服务器错误|Server error|サーバーエラー'
+}
+export function message(e:unknown){
+ if(e instanceof ApiError&&lang()!=='zh'&&Object.hasOwn(errors,e.code))return t(errors[e.code])
+ if(e instanceof ApiError&&e.status===501)return t('此服务尚未启用|Service unavailable|このサービスは無効です')
+ return e instanceof Error&&!(e instanceof TypeError)?e.message:t('无法连接服务器，请稍后重试|Cannot reach server. Try again.|サーバーに接続できません')
+}
+export const fail=(e:unknown)=>toast(message(e),true)
+export type Action=()=>unknown
+export const btn=(label:string,action:Action,cls='',tooltip='')=>{
+ const b=h('button',cls,t(label));b.type='button';b.title=t(tooltip)
+ if(tooltip)b.setAttribute('aria-label',b.title)
+ b.onclick=async()=>{b.disabled=true;try{await action()}catch(e){fail(e)}finally{b.disabled=false}}
+ return b
+}
+export const go=(path:string)=>{if(location.hash==='#/'+path)state.refresh();else location.hash='/'+path}
+export const link=(s:string,path:string,cls='')=>btn(s,()=>go(path),cls)
+export function input(name:string,type='text',value:any=''){
+ const e=h('input');e.type=type;e.name=name
+ if(type==='checkbox')e.checked=!!value;else e.value=value??''
+ if(type==='number')e.min='0'
+ if(type==='password')e.autocomplete=name==='password'?'current-password':'new-password'
+ return e
+}
+export function select(name:string,opts:Data,value?:string){
+ const e=h('select');e.name=name
+ for(const [k,v] of Object.entries(opts))e.add(new Option(t(v),k))
+ if(value!=null)e.value=value;return e
+}
+export function field(s:string,el:HTMLElement,required=false){
+ if(required)el.setAttribute('required','')
+ return h('label',el instanceof HTMLInputElement&&['checkbox','radio'].includes(el.type)?'check':'field',h('span','',t(s)),el)
+}
+export function form(label:string,submit:(v:Data)=>unknown,...kids:Child[]){
+ const b=h('button','primary',t(label)),err=h('div','error')
+ err.role='alert'
+ const f=h('form','stack',...kids,err,b)
+ f.onsubmit=async ev=>{
+ ev.preventDefault();if(b.disabled)return
+ const v:Data={}
+ for(const el of f.elements){
+ if(!(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement)||!el.name||el.disabled||el instanceof HTMLInputElement&&el.type==='radio'&&!el.checked)continue
+ v[el.name]=el.type==='checkbox'?(el as HTMLInputElement).checked:el.type==='number'&&el.value!==''?Number(el.value):el.value
+ }
+ b.disabled=true;err.textContent=''
+ try{await submit(v)}catch(e){err.textContent=message(e)}finally{b.disabled=false}
+ };return f
+}
+export const closeText='关闭|Close|閉じる',save='保存|Save|保存',retry='重试|Retry|再試行',remove='删除|Delete|削除',empty='暂无内容|Nothing here yet|まだありません',done='操作成功|Done|完了',back='返回|Back|戻る'
+export function modal(label:string,...kids:Child[]){
+ const opener=document.activeElement instanceof HTMLElement?document.activeElement:null
+ const d=h('dialog','stack');d.append(row(title(label),btn('×',()=>d.close(),'end icon',closeText)),...kids)
+ d.onclose=()=>{d.remove();if(opener?.isConnected)opener.focus()}
+ document.body.append(d);d.showModal();return d
+}
+export function ask(label:string,details:string,action:Action){
+ const d=modal(label,h('p','wrap',details),row(btn('取消|Cancel|キャンセル',()=>d.close()),btn(label,async()=>{await action();d.close()},'danger')))
+}
+export async function load(el:HTMLElement,fn:()=>Promise<Child[]>){
+ el.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+ try{const kids=await fn();el.replaceChildren(...kids.filter((x):x is Node|string=>!!x))}
+ catch(e){el.replaceChildren(h('div','error',message(e)),btn(retry,()=>load(el,fn)))}
+}
+const statusNames:Data={
+ queued:'排队中|Queued|待機中',done:'完成|Done|完了',failed:'失败|Failed|失敗',cancelled:'已取消|Cancelled|中止済み',paused:'已暂停|Paused|一時停止',running:'进行中|Running|実行中',
+ migrate:'存储池迁移|Pool migration|プール移行',replicate:'存储池复制|Pool replication|プール複製',transcode:'视频转码|Video transcoding|動画変換',
+ pending:'待审核|Pending approval|承認待ち',active:'正常|Active|有効',disabled:'停用|Disabled|無効',readonly:'只读|Read-only|読み取り専用',ready:'就绪|Ready|準備完了',
+ issued:'待登记|Code issued|コード発行済み',approved:'已批准|Approved|承認済み',rejected:'已拒绝|Rejected|却下済み',revoked:'已撤销|Revoked|取り消し済み',
+ user:'用户|User|ユーザー',admin:'管理员|Administrator|管理者',superadmin:'超级管理员|Super admin|最高管理者',certificate:'证书验证失败|Certificate check failed|証明書の検証失敗',authorization:'需要更新授权|Update authorization|認証情報の更新が必要です',
+ unavailable:'不可用|Unavailable|利用不可',pending_auth:'待授权|Authorization required|認証待ち',full:'容量已满|Full|容量上限',
+ offline:'离线或标识不符|Offline or marker mismatch|オフラインまたは識別子不一致',mount:'挂载异常或独立挂载已丢失|Mount unavailable or lost|マウント異常または喪失',
+ profile:'远端配置不可用|Remote profile unavailable|接続先設定が利用不可',storage:'存储读取或写入异常|Storage read/write failed|ストレージ読み書きエラー',
+ over_budget:'已达预算上限|Budget exhausted|予算上限に到達',disk_full:'可用磁盘空间不足|Disk writable space full|ディスク空き容量不足',
+ filesystem:'文件系统实测|Filesystem measured|ファイルシステム実測',budget:'仅预算上限（物理剩余未知）|Budget only (physical free unknown)|予算上限のみ（物理空き不明）',
+ default_root:'默认存储根下（无法单凭容器证明物理硬盘）|Under BULK_DIR root (physical disk unverified)|BULK_DIR 配下（物理ディスク種別は未証明）',
+ separate_fs:'独立文件系统挂载点（设备号不同于存储根，非物理单盘证明）|Distinct filesystem mount (different st.Dev; not physical-disk proof)|独立ファイルシステムマウント（BULK_DIRと異なるst.Dev・物理単盤証明ではない）',
+ same_fs_as_bulk:'与默认存储根同一文件系统（共用容量组）|Same filesystem as BULK_DIR (shared capacity group)|BULK_DIR と同一ファイルシステム（容量グループ共有）',
+ mount_lost:'独立挂载已丢失（已阻止回落父盘）|Separate mount lost (parent-disk fallback blocked)|独立マウント喪失（親ディスクへのフォールバック遮断）',
+ network_mount:'已核验共享挂载（SMB/NFS）|Verified network mount (SMB/NFS)|検証済み共有マウント（SMB/NFS）',
+ mount_invalid:'共享挂载缺失或类型不符（已阻止落入父盘）|Missing or invalid mount type (parent fallback blocked)|共有マウント異常（親ディスクへの書き込み遮断）',
+ remote_endpoint:'远端协议端点（本地目录仅作暂存）|Remote endpoint (local dir is staging only)|リモート接続先（ローカルは一時領域のみ）',
+ passed:'已通过（读写同步与回读校验）|Passed (write/readback verified)|合格（書込・読戻検証済み）',
+ skipped_readonly:'只读跳过（已核验哨兵与挂载，未写入）|Skipped (read-only; sentinel & mount checked without writing)|読み取り専用のため省略（マーカーとマウントのみ検証）',
+ cgroup:'容器内存配额|Container memory limit|コンテナメモリ上限',
+ proc_meminfo:'主机内存 (/proc/meminfo)|Host memory (/proc/meminfo)|ホストメモリ (/proc/meminfo)',
+ create:'新建|Created|作成',edit:'修改|Edited|編集',move:'移动|Moved|移動',copy:'复制|Copied|コピー',delete:'移入回收站|Moved to trash|ゴミ箱へ移動',restore:'还原|Restored|復元',version:'版本变更|Version updated|バージョン更新',favorite:'收藏|Favorited|お気に入り追加',unfavorite:'取消收藏|Unfavorited|お気に入り解除',
+ view:'打开分享|Opened|閲覧',preview:'预览|Preview|プレビュー',playback:'播放|Playback|再生',download:'下载|Download|ダウンロード',password_failed:'密码错误|Wrong password|パスワード誤り',
+ expired:'已过期|Expired|期限切れ',exhausted:'次数已用尽|Limit reached|上限到達',
+ success:'成功|Success|成功',failure:'失败|Failure|失敗',system:'系统|System|システム',node:'节点|Node|ノード',
+ sent:'已送达|Sent|送信済み',unverified:'未验证|Unverified|未検証',
+ smtp_unconfigured:'未配置本地 SMTP 中继|Local SMTP relay not configured|ローカルSMTPリレー未設定',
+ smtp_connect_failed:'SMTP 中继连接失败|SMTP relay connection failed|SMTPリレー接続失敗',
+ smtp_delivery_failed:'SMTP 投递失败|SMTP delivery failed|SMTP送信失敗',
+ test:'测试邮件|Test email|テストメール',login:'邮箱登录|Email sign-in|メールログイン',reset:'重设密码|Password reset|パスワード再設定',verify:'邮箱验证|Email verification|メール確認',security:'安全通知|Security notice|セキュリティ通知',
+ none:'未启用（仅直连地址）|Disabled (direct peer only)|無効（直接接続元のみ）',
+ local_loopback_only:'仅站内回环代理（127.0.0.1 / ::1）|In-stack loopback proxy only (127.0.0.1 / ::1)|内部ループバック代理のみ（127.0.0.1 / ::1）',
+ unknown:'未知|Unknown|不明'
+}
+export const statusName=(s:string)=>Object.hasOwn(statusNames,s)?t(statusNames[s]):s
+export const labels:Data={
+ poolId:'存储池编号|Pool ID|プールID',bulkRelativePath:'程序可见子目录|Program-visible subdir|プログラム可視サブディレクトリ',sentinelOk:'池哨兵（.drive）|Pool sentinel (.drive)|プールマーカー（.drive）',mountStatus:'挂载身份|Mount identity|マウント種別',sharedCapacityGroup:'共用容量组|Shared capacity group|共有容量グループ',writeProbe:'写入探测|Write probe|書き込み確認',objectId:'对象编号|Object ID|オブジェクトID',attempts:'尝试次数|Attempts|試行回数',retryAt:'重试时间|Retry at|再試行時刻',suspendedReason:'暂停原因|Suspension reason|停止理由',deadBytes:'包内可回收|Reclaimable pack bytes|パック内回収可能容量',sourceName:'来源存储池|Source pool|移行元プール',targetName:'目标存储池|Target pool|移行先プール',remaining:'当前剩余对象|Remaining objects|残りオブジェクト',remainingBytes:'当前剩余大小|Remaining size|残りサイズ',remotePending:'本次远端待传|Job remote queued|本タスク転送待ち',remoteFailed:'本次远端失败|Job remote failed|本タスク転送失敗',remoteUnverified:'缺少完成依据|Unverified objects|完了根拠なし',trackedObjects:'已关联对象|Tracked objects|関連付け済み対象',targetPoolPending:'目标池全池待传|Target pool total queued|移行先プール全体待機',targetPoolFailed:'目标池全池失败|Target pool total failed|移行先プール全体失敗',done:'已处理对象|Processed objects|処理済みオブジェクト',effectiveStatus:'运行状态|Effective status|稼働状態',unavailableReason:'不可用原因|Unavailable reason|利用不可の理由',physicalFree:'物理剩余|Physical free|物理空き容量',writable:'可写容量|Writable capacity|書き込み可能容量',budgetRemaining:'预算剩余|Budget remaining|予算残量',capacityGroup:'容量组|Capacity group|容量グループ',capacitySource:'容量来源|Capacity source|容量の算出元',poolSummary:'存储池容量汇总|Pool capacity summary|プール容量サマリー',knownWritable:'已核实可写合计|Verified writable total|検証済み書き込み可能合計',knownPhysicalFree:'已核实物理剩余|Verified physical free|検証済み物理空き容量',unwrittenReserved:'在途未写预占|Unwritten reserved|未書き込み予約容量',unknownCapacityPools:'物理容量未知池数|Unknown-capacity pools|物理容量不明のプール数',writablePools:'可写池数|Writable pools|書き込み可能プール数',totalPools:'池总数|Total pools|プール総数',profile:'配置名|Profile|プロファイル',endpoint:'节点地址|Endpoint|エンドポイント',nodeId:'节点编号|Node ID|ノードID',fingerprint:'证书指纹|Certificate fingerprint|証明書フィンガープリント',pin:'固定指纹|Pin|ピン',expires:'过期时间|Expires|有効期限',tus:'断点续传协议|Resumable tus|再開可能転送',step:'恢复步骤|Resume step|再開手順',clientIp:'生效来源 IP|Effective client IP|有効クライアントIP',remoteAddr:'直连地址|Direct peer|直接接続元',trustedProxyScope:'可信代理范围|Trusted proxy scope|信頼プロキシ範囲',clientIpFromProxy:'采用站内代理来源|Client IP from local proxy|内部代理の送信元を採用',host:'请求 Host|Request Host|リクエストHost',expectedOrigin:'预期源|Expected origin|想定オリジン',forwardedFor:'X-Forwarded-For',forwardedProto:'X-Forwarded-Proto',forwardedHost:'X-Forwarded-Host',tools:'可用工具|Tools|ツール',cpu:'CPU',arch:'架构|Architecture|アーキテクチャ',os:'操作系统|Operating system|OS',heap:'堆内存|Heap|ヒープ',goroutines:'协程数|Goroutines|ゴルーチン数',memoryTotal:'总内存|Total memory|総メモリ',memoryAvailable:'可用内存|Available memory|利用可能メモリ',memorySource:'内存来源|Memory source|メモリ取得元',hardwareProfile:'硬件档案|Hardware profile|ハードウェアプロファイル',
+ bytes:'本月流量|Monthly traffic|今月の転送量',lastBackup:'最近备份|Latest backup|最新のバックアップ',locked:'暂时锁定|Locked|ロック中',risk:'登录风险|Sign-in risk|ログインリスク',traffic:'分享流量|Share traffic|共有転送量',pending:'待传输|Pending|転送待ち',failed:'失败|Failed|失敗',reserved:'已预留|Reserved|予約済み',verified:'上次校验|Last verified|検証日時',created:'创建时间|Created|作成日時',source:'来源|Source|移行元',kind:'类型|Type|種類',error:'错误|Error|エラー',updated:'更新时间|Updated|更新日時',allowed:'生效权限|Effective access|有効な権限',available:'可用|Available|利用可能',firstRelease:'首版范围|First release|初版対象',
+ 
+ files:'文件|Files|ファイル',users:'用户|Users|ユーザー',jobs:'任务|Jobs|タスク',sessions:'会话|Sessions|セッション',hardware:'硬件|Hardware|ハードウェア',free:'可用空间|Free space|空き容量',backup:'灾备|Recovery|災害復旧',storage:'存储|Storage|ストレージ',pools:'存储池|Storage pools|ストレージプール',
+ groups:'文件分类|File groups|ファイル分類',extension:'扩展名|Extension|拡張子',count:'数量|Count|件数',method:'登录方式|Method|ログイン方法',agent:'设备|Device|端末',current:'当前|Current|現在',lastSeen:'最近活动|Last active|最終利用',action:'操作|Action|操作',actor:'操作人|Actor|実行者',actorName:'操作人|Actor|実行者',target:'对象|Target|対象',section:'设置项|Section|項目',version:'版本|Version|バージョン',message:'消息|Message|メッセージ',read:'已读|Read|既読',downloads:'下载次数|Downloads|ダウンロード数',maxDownloads:'下载上限|Download limit|回数制限',protected:'密码保护|Password protected|パスワード保護',previewOnly:'仅预览|Preview only|表示のみ',direct:'直链|Direct link|直接リンク',revokedAt:'撤销时间|Revoked|失効日時',hiddenAt:'用户移除时间|Removed by user|ユーザー削除日時',visits:'访问记录数|Visit records|アクセス記録数',expired:'已过期|Expired|期限切れ',exhausted:'次数用尽|Limit reached|上限到達',linkId:'链接编号|Link ID|リンクID',fileId:'文件编号|File ID|ファイルID',fileName:'文件名|File name|ファイル名',ownerId:'所有者编号|Owner ID|所有者ID',ownerUsername:'所有者|Owner|所有者',ip:'IP 地址|IP address|IPアドレス',region:'地区（离线库）|Region (offline DB)|地域（オフラインDB）',visitDays:'访问记录保留天数|Visit log retention (days)|アクセス記録保持日数',retentionDays:'审计日志保留天数|Audit log retention (days)|監査ログ保持日数',mailLogDays:'邮件发送记录保留天数|Mail log retention (days)|メール送信履歴保持日数',recipientMasked:'脱敏收件人|Masked recipient|マスク済み宛先',purpose:'用途|Purpose|用途',channel:'渠道|Channel|チャネル',durationMs:'耗时（毫秒）|Duration (ms)|所要時間（ms）',errorCode:'错误类别|Error category|エラー種別',fromMasked:'发件地址（脱敏）|Sender (masked)|送信元（マスク済み）',result:'结果|Result|結果',summary:'摘要|Summary|概要',truncateIp:'截断访问 IP（IPv4 前三段 / IPv6 前 48 位）|Truncate visit IP (IPv4 /24, IPv6 /48)|アクセスIP短縮（IPv4 /24・IPv6 /48）',currentMonthBytes:'本月全站分享流量|Current month share traffic|今月のサイト共有転送量',
+ name:'名称|Name|名前',username:'用户名|Username|ユーザー名',password:'密码|Password|パスワード',displayName:'显示名称|Display name|表示名',email:'邮箱|Email|メール',code:'验证码|Code|確認コード',quota:'配额|Quota|容量制限',defaultQuota:'默认配额|Default quota|既定容量',cacheBytes:'预览缓存上限|Preview cache limit|プレビューキャッシュ上限',used:'已用|Used|使用済み',status:'状态|Status|状態',role:'角色|Role|権限',createdAt:'创建时间|Created|作成日時',updatedAt:'修改时间|Modified|更新日時',effectiveAt:'生效时间|Effective time|発効日時',acceptedTermsVersion:'同意条款版本|Accepted terms version|同意済み規約バージョン',acceptedTermsAt:'同意条款时间|Terms accepted at|規約同意日時',acceptedTermsLang:'同意条款语言|Terms language at signup|規約同意時の言語',size:'大小|Size|サイズ',expiresAt:'到期时间|Expires|有効期限',note:'备注|Note|メモ',siteName:'站点名称|Site name|サイト名',token:'安装令牌|Setup token|セットアップトークン',permission:'权限|Permission|権限',title:'标题|Title|タイトル',body:'正文|Body|本文',trash:'回收站|Trash|ゴミ箱',versions:'版本|Versions|バージョン',budget:'预算|Budget|予算',weight:'权重|Weight|重み',driver:'驱动|Driver|ドライバー',registration:'公开注册|Public registration|公開登録',emailLogin:'邮箱登录|Email login|メールログイン'}
+export const itemField=(k:string,type='text',val:any='',required=false)=>field(labels[k]||k,input(k,type,val),required)
+export function facts(data:Data):HTMLElement{
+ const box=div()
+ for(const [k,v] of Object.entries(data)){
+ if(v==null||/password|secret|token|^id$|^preferences$|^url$|^directUrl$|^active$|^copyable$|^shareRootId$|^recoveryCodesRemaining$|^recoveryUsed$|^(hasAvatar|avatarUrl|logoUrl|faviconUrl|touchIconUrl|customLogo|userAvatarUrl|ownerAvatarUrl)$/i.test(k))continue
+ if(k==='actor'&&data.actorName)continue
+ if(k==='acceptedTermsLang'&&v==='')continue
+ const fmtVal=k==='acceptedTermsVersion'&&typeof v==='number'
+  ?(v===0?t('内置通用提示（未发布正式条款，v0）|Built-in generic notice (unpublished, v0)|組み込み案内（未公開・v0）'):'v'+v)
+  :k==='acceptedTermsLang'
+   ?(v==='zh'?'简体中文':v==='en'?'English':v==='ja'?'日本語':String(v))
+   :null
+ const value=typeof v==='object'?facts(v):h('span','wrap',fmtVal!==null?fmtVal:['role','status','kind','action','region','effectiveStatus','unavailableReason','suspendedReason','capacitySource','mountStatus','writeProbe','storage','memorySource','trustedProxyScope'].includes(k)?statusName(String(v)):typeof v==='boolean'?t(v?'是|Yes|はい':'否|No|いいえ'):/(At$|^verified$|^created$|^updated$|^expires$)/.test(k)?date(v):/^(quota|defaultQuota|cacheBytes|used|size|trash|versions|budget|free|heap|total|bytes|currentMonthBytes|reserved|deadBytes|physicalFree|writable|budgetRemaining|knownWritable|knownPhysicalFree|fsWritable|unwrittenReserved|remainingBytes|memoryTotal|memoryAvailable)$/.test(k)&&typeof v==='number'?size(v):String(v))
+ box.append(row(h('small','muted',t(labels[k]||k)),value))
+ };return box
+}
+export const defaultBrandLogo='/brand/yoko-avatar-64.png',defaultFavicon='/brand/favicon-32.png',defaultTouchIcon='/brand/yoko-touch-180.png'
+export function safeAssetURL(u:unknown,prefix:string){
+ return typeof u==='string'&&u.startsWith(prefix)&&!/[\s"'<>]/.test(u)?u:''
+}
+export function siteLogoSrc(){
+ return safeAssetURL(state.site.logoUrl,'/api/v1/site/logo')||defaultBrandLogo
+}
+export function syncBrandIcons(){
+ const fav=document.querySelector<HTMLLinkElement>('link[rel="icon"]')
+ if(fav)fav.href=safeAssetURL(state.site.faviconUrl,'/api/v1/site/logo')||defaultFavicon
+ const touch=document.querySelector<HTMLLinkElement>('link[rel="apple-touch-icon"]')
+ if(touch)touch.href=safeAssetURL(state.site.touchIconUrl,'/api/v1/site/logo')||defaultTouchIcon
+}
+export function userAvatar(person:{displayName?:string;username?:string;avatarUrl?:string},cls=''){
+ const initial=(person.displayName||person.username||'?').slice(0,1)
+ const wrap=h('span',('avatarChip '+cls).trim())
+ const url=safeAssetURL(person.avatarUrl,'/api/v1/users/')||safeAssetURL(person.avatarUrl,'/api/v1/me/avatar')
+ if(url){
+  const pic=img(url,'avatarImg')
+  pic.onerror=()=>{wrap.textContent=initial}
+  wrap.append(pic)
+ }else wrap.textContent=initial
+ return wrap
+}
+export const brand=()=>state.site.siteName||'阳子云空间'
+export const logo=()=>{
+ const src=siteLogoSrc()
+ return row(img(src,src===defaultBrandLogo?'avatar':'avatar customLogo'),h('strong','word',brand()))
+}
+export const pages:Data={privacy:'隐私政策|Privacy|プライバシー',terms:'服务条款|Terms|利用規約',about:'关于|About|概要',operator:'运营者|Operator|運営者'}
+export const footer=()=>{
+ const fb=String(state.site?.locale||'').slice(0,2)
+ const cp=state.site?.copyright
+ const cpOrder=[lang(),fb==='en'||fb==='ja'?fb:'zh','zh','en','ja']
+ let cpText='',cpLang=''
+ if(typeof cp==='string')cpText=cp
+ else if(cp&&typeof cp==='object'){
+  for(const l of cpOrder)if(cp[l]){cpText=String(cp[l]);cpLang=l;break}
+ }
+ const cpEl=cpText&&!state.user?h('small','muted',cpText):null
+ if(cpEl&&cpLang)cpEl.lang=cpLang==='zh'?'zh-CN':cpLang
+ return h('footer','row',...['privacy','terms','about'].map(k=>link(pages[k],k)),cpEl)
+}
+export function syncTheme(){
+ const fn=(window as any).driveTheme
+ if(typeof fn==='function')fn({user:state.user?(state.user.preferences||{}):null,fallbackLanguage:String(state.site?.locale||'')})
+}
+function autoLangLabel(){
+ const fn=(window as any).driveAutoLang
+ const resolved=typeof fn==='function'?fn(String(state.site?.locale||'')):(lang()==='ja'?'ja':lang()==='en'?'en':'zh-CN')
+ const shown=resolved==='ja'?'日本語':resolved==='en'?'English':'简体中文'
+ return `自动（${shown}）|Auto (${shown})|自動（${shown}）`
+}
+const prefAria:Record<string,string>={
+ language:'界面语言|Language|言語',
+ scheme:'配色方案|Color scheme|配色',
+ mode:'明暗模式|Appearance mode|表示モード'
+}
+export function pref(k:string,fallback=''){
+ if(state.user){
+  const v=state.user.preferences?.[k]
+  return v!==undefined&&v!==''?String(v):fallback
+ }
+ try{return localStorage.getItem('drive.'+k)||fallback}catch{return fallback}
+}
+export async function prefs(values:Data){
+ if(state.user){
+  const prev={...(state.user.preferences||{})}
+  state.user.preferences={...prev,...values}
+  syncTheme()
+  try{
+   await patch('/me',{preferences:state.user.preferences})
+  }catch(e){
+   state.user.preferences=prev
+   syncTheme()
+   throw e
+  }
+  return
+ }
+ try{
+  for(const [k,v] of Object.entries(values))localStorage.setItem('drive.'+k,String(v))
+ }catch{}
+ syncTheme()
+}
+export function appearance(){
+ const box=row()
+ for(const [k,opts] of Object.entries({language:{auto:autoLangLabel(),zh:'简体中文',en:'English',ja:'日本語'},scheme:{sakura:'樱粉|Sakura|桜色',azure:'蔚蓝|Azure|青',...(state.site.primary?{custom:'站点配色|Site color|サイト配色'}:{})},mode:{auto:'跟随系统|System|システム',light:'浅色|Light|ライト',dark:'深色|Dark|ダーク',black:'纯黑|Black|黒'}})){
+ const e=select(k,opts,pref(k,Object.keys(opts)[0]));e.setAttribute('aria-label',t(prefAria[k]||k))
+ e.onchange=()=>prefs({[k]:e.value}).catch(fail).finally(()=>{if(k==='language')state.refresh()})
+ box.append(e)
+ };return box
+}
+export async function copyStrict(s:string,okText='已复制|Copied|コピーしました',silentFallback=false):Promise<boolean>{
+ if(!s)return false
+ try{
+  if(!navigator.clipboard?.writeText)throw Error('clipboard unavailable')
+  await navigator.clipboard.writeText(s)
+  toast(t(okText))
+  return true
+ }catch{
+  if(!silentFallback){
+   const e=h('textarea');e.readOnly=true;e.value=s
+   modal('请手动复制|Copy manually|手動でコピー',hint('浏览器未允许自动复制，请选中下方内容手动复制。|Automatic copy was blocked by the browser. Select and copy the text below.|自動コピーできませんでした。下の内容を選択して手動でコピーしてください。'),e)
+   e.select()
+  }
+  return false
+ }
+}
+export async function copy(s:string){await copyStrict(s)}
+export const refresh=async()=>{state.refresh();toast(t(done))}

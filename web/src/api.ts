@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+export type Data = Record<string, any>
+export interface LinkPolicy {
+  defaultDays:number; maxDays:number; allowPermanent:boolean; remindDays?:number; roleException?:boolean
+}
+export interface User extends Data {
+  id:string; username:string; displayName?:string; role?:'user'|'admin'|'superadmin'
+  email?:string; verified?:boolean; recentAuth?:boolean; emailVerificationAvailable?:boolean; unreadNotifications?:number
+  totp?:boolean; recoveryCodesRemaining?:number; recoveryUsed?:boolean
+  quota?:number; used?:number; preferences?:Data; hasAvatar?:boolean; avatarUrl?:string
+  acceptedTermsVersion?:number; acceptedTermsAt?:string; acceptedTermsLang?:string
+  linkPolicy?:LinkPolicy
+}
+export interface Entry extends Data {
+  id:string; name:string; kind:'file'|'folder'; size:number; updatedAt:string
+  parentId?:string; permission?:string; favorite?:boolean; shareRootId?:string
+}
+export interface Listing {
+  items:Entry[]; breadcrumbs?:Entry[]
+  current?:{id:string; name:string; permission:string; ownerId:string; shareRootId?:string}
+}
+export const base='/api/v1'
+export const id=encodeURIComponent
+export const query=(args:Record<string,string>)=>'?'+new URLSearchParams(args)
+export const filePath=(key:string)=>'/files/'+id(key)
+function parseRetryAfter(raw:string|null):number|undefined{
+  if(!raw)return undefined
+  const s=raw.trim()
+  if(/^\d+$/.test(s))return Number(s)*1000
+  const at=Date.parse(s)
+  if(Number.isFinite(at))return Math.max(0,at-Date.now())
+  return undefined
+}
+export class ApiError extends Error {
+  status:number
+  code:string
+  data:Data
+  jobStatus?:string
+  retryAfterMs?:number
+  constructor(status:number,data:Data,retryAfter?:string|null){
+    super(data.message||('HTTP '+status))
+    this.status=status
+    this.code=data.code
+    this.data=data||{}
+    if(data.code==='transcoding')this.jobStatus=data.status
+    this.retryAfterMs=parseRetryAfter(retryAfter??null)
+  }
+}
+export async function response(path:string,method='GET',body?:unknown,headers:Record<string,string>={},signal?:AbortSignal){
+  const binary=body instanceof Blob || body instanceof FormData
+  if(body!==undefined&&!binary) headers['Content-Type']='application/json'
+  const url=path.startsWith('/api/')?path:base+path
+  const r=await fetch(url,{method,headers,signal,body:binary?body:JSON.stringify(body),credentials:'same-origin',cache:'no-store'})
+  if(!r.ok){
+    if(r.status===401 && !/^\/(login|me$|setup|reauth|public|register|email|reset)/.test(path)) window.dispatchEvent(new Event('expired'))
+    const data=await r.json().catch(()=>({}))
+    if(data?.code==='reauth')window.dispatchEvent(new Event('reauth'))
+    throw new ApiError(r.status,data||{},r.headers.get('Retry-After'))
+  }
+  return r
+}
+export async function api<T=Data>(path:string,method='GET',body?:unknown,signal?:AbortSignal):Promise<T>{
+  const r=await response(path,method,body,{},signal)
+  return r.status===204?{} as T:r.json()
+}
+export const post=<T=Data>(path:string,body:unknown={})=>api<T>(path,'POST',body)
+export const patch=(path:string,body:unknown)=>api(path,'PATCH',body)
+export const del=(path:string)=>api(path,'DELETE')
+export const list=async(path:string):Promise<Data[]>=> (await api(path)).items
+export const files=(parentId='',filters:Record<string,string>={})=>api<Listing>('/files'+query({parentId,...filters}))
+export const folder=(parentId:string,name:string)=>post<Entry>('/folders',{parentId,name})
+export const content=(item:Entry,kind='preview')=>base+filePath(item.id)+'/'+kind
+export function download(url:string,name=''){
+  const a=document.createElement('a')
+  a.href=url
+  a.download=name
+  document.body.append(a)
+  a.click()
+  a.remove()
+}
+export function multipart(file:File,parentId:string,conflict:string,progress:(value:number)=>void,signal:AbortSignal){
+  return new Promise<Entry>((resolve,reject)=>{
+    const xhr=new XMLHttpRequest(), data=new FormData()
+    data.append('parentId',parentId)
+    data.append('file',file)
+    xhr.open('POST',base+'/files'+(conflict?query({conflict}):''))
+    xhr.responseType='json'
+    xhr.upload.onprogress=e=>{if(e.lengthComputable) progress(e.loaded/e.total)}
+    xhr.onload=()=>{
+      if(xhr.status===401)window.dispatchEvent(new Event('expired'))
+      if(xhr.status>=200&&xhr.status<300&&xhr.response?.id)resolve(xhr.response)
+      else reject(new ApiError(xhr.status,xhr.response||{},xhr.getResponseHeader('Retry-After')))
+    }
+    xhr.onerror=()=>reject(new TypeError())
+    xhr.onabort=()=>reject(new DOMException('Aborted','AbortError'))
+    signal.addEventListener('abort',()=>xhr.abort(),{once:true})
+    xhr.send(data)
+  })
+}
+export function localURL(path:string){
+ const url=new URL(path,location.origin)
+ if(['127.0.0.1:8080','localhost:8080'].includes(url.host))return location.origin+url.pathname+url.search
+ return url.href
+}

@@ -1,0 +1,919 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import {archiveView,documentView,mediaControls,param,textView} from './readers'
+import {verified} from './auth'
+import {renderQR} from './qr'
+import {
+  localURL, api, post, patch, del, list, query, response,
+  id, base, content, download, ApiError, type Entry, type Data, type LinkPolicy
+} from './api'
+import {
+  h, div, row, card, btn, form, input, select,
+  field, itemField, img, title, hint, t, lang, state, toast, fail, message, load, modal, ask,
+  copyStrict, facts, date, size, pref, prefs, labels, save, retry, back, closeText,
+  empty, done, userAvatar, type Action
+} from './ui'
+
+export const downloadText='下载|Download|ダウンロード'
+const unavailable='无法预览此文件|Preview unavailable|プレビューできません',permission={read:'只读|Read only|読み取り',write:'读写|Read and write|読み書き'}
+const copyWebLabel='复制网页链接|Copy web link|共有リンクをコピー'
+const qrWebLabel='网页二维码|Web QR|QRコード'
+const copyDirectLabel='复制直链|Copy direct link|直接リンクをコピー'
+const revoke='撤销|Revoke|取り消す'
+const removeRecordLabel='移除历史记录|Remove record|履歴を削除'
+const editLabel='编辑|Edit|編集'
+
+const noteURLPattern=/https?:\/\/[^\s<>"'`]+/gi
+function trimNoteURL(raw:string):[string,string]{
+ let u=raw,trail=''
+ while(u.length>0){
+  const last=u[u.length-1]
+  if(/[.,!?;:，。！？；：、'"」』】》〉\]}]/.test(last)){
+   trail=last+trail;u=u.slice(0,-1);continue
+  }
+  if(last===')'){
+   const opens=(u.match(/\(/g)||[]).length
+   const closes=(u.match(/\)/g)||[]).length
+   if(closes>opens){trail=last+trail;u=u.slice(0,-1);continue}
+  }
+  break
+ }
+ return [u,trail]
+}
+function renderNote(note:string):HTMLElement{
+ const p=h('p','wrap noteText')
+ let lastIdx=0
+ noteURLPattern.lastIndex=0
+ for(const m of note.matchAll(noteURLPattern)){
+  const idx=m.index??0
+  if(idx>lastIdx)p.append(document.createTextNode(note.slice(lastIdx,idx)))
+  const [candidate,trail]=trimNoteURL(m[0])
+  let validHref=''
+  try{
+   const parsed=new URL(candidate)
+   if((parsed.protocol==='http:'||parsed.protocol==='https:')&&parsed.hostname&&!parsed.username&&!parsed.password){
+    validHref=parsed.href
+   }
+  }catch{}
+  if(validHref){
+   const a=h('a','noteLink')
+   a.href=validHref
+   a.target='_blank'
+   a.rel='noopener noreferrer nofollow'
+   a.textContent=candidate
+   p.append(a)
+   if(trail)p.append(document.createTextNode(trail))
+  }else{
+   p.append(document.createTextNode(m[0]))
+  }
+  lastIdx=idx+m[0].length
+ }
+ if(lastIdx<note.length)p.append(document.createTextNode(note.slice(lastIdx)))
+ return p
+}
+function describeRuleSummary(opts:{hasPassword:boolean;previewOnly:boolean;direct:boolean;cap:number;expiryText:string}){
+ const l=lang()
+ const access=opts.hasPassword
+  ?(l==='en'?'Anyone with password':l==='ja'?'パスワードを知る人が':'凭密码访问')
+  :(l==='en'?'Anyone with link':l==='ja'?'リンクを知る人が':'持链接者')
+ const mode=opts.previewOnly
+  ?(l==='en'?'can preview only':l==='ja'?'プレビューのみ可':'仅可预览')
+  :opts.direct
+  ?(l==='en'?'can preview, download, and use direct link':l==='ja'?'プレビュー・ダウンロード・直接リンク可':'可预览、下载及直链访问')
+  :(l==='en'?'can preview and download':l==='ja'?'プレビュー・ダウンロード可':'可预览和下载')
+ const capPart=opts.cap>0
+  ?(l==='en'?`, limit ${opts.cap}`:l==='ja'?`・上限 ${opts.cap} 回`:`，限 ${opts.cap} 次`)
+  :''
+ return l==='en'?`${access} ${mode}${capPart}; ${opts.expiryText}.`:l==='ja'?`${access}${mode}${capPart}（${opts.expiryText}）`:`${access}${mode}${capPart}，${opts.expiryText}。`
+}
+
+export function category(x:Entry){
+ if(x.kind==='folder')return 'folder'
+ const parts=x.name.toLowerCase().split('.')
+ if(parts.length<2)return 'other'
+ const ext=parts.pop()!
+ for(const [k,v] of Object.entries({
+  image:'jpg jpeg png gif webp avif bmp',
+  audio:'mp3 ogg m4a wav flac aac',
+  video:'mov mp4 webm m4v mkv avi',
+  office:'doc docx ppt pptx xls xlsx odt ods odp rtf',
+  pdf:'pdf',
+  zip:'zip tar gz rar 7z',
+  text:'txt md csv json log css html xml js go py yaml yml srt svg ts'
+ }))if(v.split(' ').includes(ext))return k
+ return 'other'
+}
+export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void){
+ const kind=category(x),src=(action:string)=>publicPath?base+publicPath+'/'+action+query({fileId:x.id}):content(x,action)+(x.previewVersion?query({versionId:x.previewVersion}):'')
+ const isSVG=x.kind==='file'&&/\.svg$/i.test(x.name)
+ const isTS=x.kind==='file'&&/\.ts$/i.test(x.name)
+ const isZip=x.kind==='file'&&/\.zip$/i.test(x.name)
+ const mediaOpts={
+  fileKey:(publicPath?'pub:':'u:'+(state.user?.id||'')+':')+x.id+':'+(x.previewVersion||''),
+  previewOnly,
+  onDownload:previewOnly?undefined:()=>download(src('download'),x.name)
+ }
+ const publicNotice=publicPath?h('p','viewerNotice wrap',t(previewOnly
+  ?'预览效果可能与原文件略有不同；仅预览模式只隐藏下载入口，无法阻止截图或录屏。|Preview may differ slightly from the original. Preview-only hides download controls only and cannot prevent screenshots or recording.|プレビューは元のファイルと若干異なる場合があります。プレビュー専用はダウンロード入口を隠すのみで、画面キャプチャは防げません。'
+  :'预览效果可能与原文件略有不同。|Preview may differ slightly from the original file.|プレビューは元のファイルと若干異なる場合があります。')):null
+ const body=h('div','stage'),tools=row(),d=modal('预览|Preview|プレビュー',h('strong','ellipsis',x.name),publicNotice,body,tools);d.classList.add('viewer')
+ const step=(n:number)=>{d.close();preview(all[(all.indexOf(x)+n+all.length)%all.length],all,publicPath,previewOnly,onAuthLost)}
+ if(all.length>1)tools.append(btn('‹',()=>step(-1)),btn('›',()=>step(1)))
+ d.onkeydown=e=>{if((e.target as Element).closest("input,select,audio,video"))return;if(all.length>1&&e.key==='ArrowRight')step(1);if(all.length>1&&e.key==='ArrowLeft')step(-1)}
+ if(!previewOnly)tools.append(btn(downloadText,()=>download(src('download'),x.name)))
+ if(!publicPath&&(!x.permission||x.permission==='owner'))tools.append(btn('分享|Share|共有',()=>share(x)))
+ const error=(extra?:string)=>{
+  const meta=x.kind==='file'&&Number.isFinite(Number(x.size))?size(x.size):''
+  body.replaceChildren(h('div','stack mediaStatus',
+   h('strong','wrap',x.name),
+   meta?h('small','muted',meta):null,
+   h('p','wrap',t(extra||unavailable)),
+   !previewOnly?h('div','row mediaActions',btn(downloadText,()=>download(src('download'),x.name),'primary')):null
+  ))
+ }
+ if(isTS){
+  const modeTools=row()
+  let tsMode:'text'|'video'='text'
+  let cleanup:(()=>void)|null=null
+  const switchBtn=btn('',()=>{if(tsMode==='text')openVideo();else openText(true)},'outline')
+  tools.append(switchBtn,modeTools)
+  const openText=(explicit:boolean)=>{
+   cleanup?.();cleanup=null
+   tsMode='text'
+   switchBtn.textContent=t('切换为视频流 (MPEG-TS)|Switch to MPEG-TS video|動画ストリーム (MPEG-TS) に切替')
+   modeTools.replaceChildren()
+   const ctrl=new AbortController()
+   cleanup=()=>ctrl.abort()
+   textView(body,modeTools,explicit?param(src('preview'),'mode','text'):src('preview'),x.name,{
+    signal:ctrl.signal,
+    notice:'当前按纯文本（TypeScript）预览，不执行文件内容；若是 MPEG-TS 传输流，可切换为视频流播放。|Previewing as plain text (TypeScript); file content is never executed. Switch to video stream if this is an MPEG-TS transport stream.|プレーンテキスト（TypeScript）として表示中（実行しません）。MPEG-TS動画の場合は動画ストリームへ切替できます。',
+    onNonText:explicit?undefined:()=>openVideo()
+   })
+  }
+  const openVideo=()=>{
+   cleanup?.();cleanup=null
+   tsMode='video'
+   switchBtn.textContent=t('切换为纯文本 (TypeScript)|Switch to TypeScript text|テキスト (TypeScript) に切替')
+   modeTools.replaceChildren();body.replaceChildren()
+   const player=h('video');player.controls=true;player.autoplay=true;body.append(player)
+   player.playbackRate=Number(pref('speed','1'))
+   const disposeMedia=mediaControls('video',player,body,modeTools,src,!!publicPath,onAuthLost,mediaOpts)
+   const speed=select('speed',{'0.5':'0.5×','1':'1×','1.5':'1.5×','2':'2×'},String(player.playbackRate))
+   speed.onchange=()=>{player.playbackRate=Number(speed.value);void prefs({speed:speed.value}).catch(fail)}
+   modeTools.append(speed)
+   cleanup=()=>{disposeMedia();player.pause()}
+  }
+  d.addEventListener('close',()=>{cleanup?.();cleanup=null},{once:true})
+  openText(false)
+ }else if(kind==='image'){
+  const image=img(src('preview'));image.onerror=()=>error('当前浏览器暂无法直接显示此图片格式，可下载查看。|This browser cannot display this image format directly. Download to view.|このブラウザではこの画像形式を直接表示できません。ダウンロードしてご確認ください。');body.append(image)
+  let zoom=1,angle=0
+  function update(){image.style.transform='scale('+zoom+') rotate('+angle+'deg)'}
+  tools.append(btn('−',()=>{zoom=Math.max(.25,zoom-.25);update()}),btn('+',()=>{zoom+=.25;update()}),btn('↻',()=>{angle+=90;update()}),btn('1:1',()=>{zoom=1;angle=0;update()}))
+ }else if(kind==='video'||kind==='audio'){
+  const player=h(kind);player.controls=true;player.autoplay=true;body.append(player)
+  player.playbackRate=Number(pref('speed','1'))
+  const disposeMedia=mediaControls(kind,player,body,tools,src,!!publicPath,onAuthLost,mediaOpts)
+  const speed=select('speed',{'0.5':'0.5×','1':'1×','1.5':'1.5×','2':'2×'},String(player.playbackRate))
+  speed.onchange=()=>{player.playbackRate=Number(speed.value);void prefs({speed:speed.value}).catch(fail)}
+  tools.append(speed)
+  if(kind==='audio'){
+   const songs=all.filter(y=>category(y)==='audio')
+   const mini=()=>{
+    document.querySelector<HTMLButtonElement>('.player .miniClose')?.click()
+    const closeMini=btn('×',()=>{disposeMedia();bar.remove()},'miniClose')
+    const bar=h('div','row player',h('span','ellipsis',x.name),player,btn('↗',()=>{body.append(player);bar.remove();document.body.append(d);d.showModal()}),closeMini)
+    document.body.append(bar);d.close()
+   }
+   tools.append(btn('最小化|Minimize|最小化',mini),btn('播放列表|Queue|再生リスト',()=>{
+    const q=modal('播放列表|Queue|再生リスト')
+    for(const y of songs)q.append(btn(y.name,()=>{q.close();d.close();preview(y,songs,publicPath,previewOnly,onAuthLost)}))
+   }))
+   player.onended=()=>{if(songs.length>1){disposeMedia();player.closest('.player')?.remove();d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost)}}
+  }
+  d.addEventListener('close',()=>{if(body.contains(player))player.pause()})
+ }else if(kind==='pdf'||kind==='office')documentView(body,d,x,src('preview'),{isOffice:kind==='office',isPublic:!!publicPath,previewOnly,onDownload:previewOnly?undefined:()=>download(src('download'),x.name),onAuthLost})
+ else if(kind==='text')textView(body,tools,src('preview'),x.name,isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:undefined)
+ else if(isZip)archiveView(body,src,{readOnly:!!publicPath||previewOnly,previewOnly,isPublic:!!publicPath,onAuthLost})
+ else if(kind==='zip')error('暂仅支持在线预览 ZIP 压缩包目录，其他归档格式请下载查看。|Only ZIP directory preview is supported online; please download other archive formats to view.|オンラインでのディレクトリ閲覧は ZIP のみ対応しています。他の圧縮形式はダウンロードしてご確認ください。')
+ else error()
+}
+
+function normalizePolicy(p?:Data):LinkPolicy{
+ const src=p||state.user?.linkPolicy
+ const def=Math.max(1,Number(src?.defaultDays||7))
+ const max=Math.max(def,Number(src?.maxDays||90))
+ const rem=typeof src?.remindDays==='number'&&Number.isFinite(src.remindDays)?Math.max(0,Math.trunc(src.remindDays)):1
+ return {defaultDays:def,maxDays:max,allowPermanent:!!src?.allowPermanent,remindDays:rem,roleException:!!src?.roleException}
+}
+function toLocalInputValue(dt:Date):string{
+ const pad=(n:number)=>String(n).padStart(2,'0')
+ return `${dt.getFullYear()}-${pad(dt.getMonth()+1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`
+}
+function policyHintText(pol:LinkPolicy):string{
+ const permZh=pol.allowPermanent?'支持永久链接':'未开启永久链接'
+ const permEn=pol.allowPermanent?'permanent links allowed':'permanent links disabled'
+ const permJa=pol.allowPermanent?'無期限リンク可':'無期限リンク不可'
+ const roleZh=pol.roleException?'，已应用角色例外':''
+ const roleEn=pol.roleException?', role exception applied':''
+ const roleJa=pol.roleException?'・権限別例外適用中':''
+ return `生效策略：默认 ${pol.defaultDays} 天，最长 ${pol.maxDays} 天（${permZh}${roleZh}）|Effective policy: default ${pol.defaultDays}d, max ${pol.maxDays}d (${permEn}${roleEn})|適用ルール：既定 ${pol.defaultDays}日・最大 ${pol.maxDays}日（${permJa}${roleJa}）`
+}
+function buildExpiryPicker(pol:LinkPolicy,opts?:{mode:'create'|'edit';currentExpiresAt?:string}){
+ const mode=opts?.mode||'create'
+ const choices:Data={}
+ if(mode==='edit'){
+  choices.keep=opts?.currentExpiresAt?'保持当前到期时间|Keep current expiry|現在の有効期限を維持':'保持永久有效|Keep no expiry|無期限を維持'
+ }else{
+  choices.default=`默认（${pol.defaultDays} 天）|Default (${pol.defaultDays} days)|既定（${pol.defaultDays}日）`
+ }
+ for(const d of [1,7,30]){
+  if(d<=pol.maxDays)choices['d'+d]=`${d} 天|${d} day${d>1?'s':''}|${d}日`
+ }
+ choices.custom='自定义时间|Custom date & time|カスタム日時'
+ if(pol.allowPermanent)choices.permanent='永久有效|No expiry|無期限'
+ const preset=select('expiryPreset',choices,mode==='edit'?'keep':'default')
+ const dtInput=input('customExpiresAt','datetime-local')
+ const customWrap=field(labels.expiresAt,dtInput)
+ const syncCustom=()=>{
+  const show=preset.value==='custom'
+  customWrap.hidden=!show
+  dtInput.disabled=!show
+  if(show){
+   const now=new Date()
+   const maxDt=new Date(now.getTime()+pol.maxDays*86400000)
+   dtInput.min=toLocalInputValue(new Date(now.getTime()+60000))
+   dtInput.max=toLocalInputValue(maxDt)
+   if(!dtInput.value){
+    const defDt=opts?.currentExpiresAt&&Date.parse(opts.currentExpiresAt)>now.getTime()?new Date(Math.min(Date.parse(opts.currentExpiresAt),maxDt.getTime())):new Date(now.getTime()+Math.min(pol.defaultDays,pol.maxDays)*86400000)
+    dtInput.value=toLocalInputValue(defDt)
+   }
+  }
+ }
+ preset.onchange=syncCustom
+ syncCustom()
+ return {
+  el:div(field('有效期|Lifetime|有効期限',preset),customWrap,hint(policyHintText(pol))),
+  preset,
+  dtInput,
+  summary(){
+   const v=preset.value,l=lang()
+   if(v==='keep')return opts?.currentExpiresAt?(l==='en'?`expires ${date(opts.currentExpiresAt)}`:l==='ja'?`${date(opts.currentExpiresAt)} まで`:`${date(opts.currentExpiresAt)} 失效`):t('永久有效|no expiry|無期限')
+   if(v==='default')return l==='en'?`expires in ${pol.defaultDays} day(s)`:l==='ja'?`${pol.defaultDays} 日後に失効`:`${pol.defaultDays} 天后失效`
+   if(v==='permanent')return t('永久有效|no expiry|無期限')
+   if(v.startsWith('d')){const n=Number(v.slice(1));return l==='en'?`expires in ${n} day(s)`:l==='ja'?`${n} 日後に失効`:`${n} 天后失效`}
+   return dtInput.value?(l==='en'?`expires ${date(new Date(dtInput.value).toISOString())}`:l==='ja'?`${date(new Date(dtInput.value).toISOString())} まで`:`${date(new Date(dtInput.value).toISOString())} 失效`):t('自定义到期时间|custom expiry|カスタム期限')
+  },
+  apply(target:Data){
+   const v=preset.value
+   if(v==='keep'||v==='default')return
+   if(v==='permanent'){
+    if(!pol.allowPermanent)throw Error(t('站点未开放永久链接|Permanent links are disabled|無期限リンクは許可されていません'))
+    target.permanent=true
+    return
+   }
+   if(v.startsWith('d')){
+    const days=Number(v.slice(1))
+    target.expiresAt=new Date(Date.now()+days*86400000).toISOString()
+    target.permanent=false
+    return
+   }
+   if(v==='custom'){
+    const ms=Date.parse(dtInput.value)
+    if(!Number.isFinite(ms)||ms<=Date.now())throw Error(t('请选择晚于当前时间的到期时间|Choose an expiry time in the future|現在より後の日時を指定してください'))
+    if(ms>Date.now()+pol.maxDays*86400000)throw Error(t(`到期时间不能超过 ${pol.maxDays} 天|Expiry cannot exceed ${pol.maxDays} days|有効期限は最大 ${pol.maxDays} 日までです`))
+    target.expiresAt=new Date(ms).toISOString()
+    target.permanent=false
+   }
+  }
+ }
+}
+function bindPreviewDirectExclusion(isFile:boolean,initPreview=false,initDirect=false){
+ const previewCb=input('previewOnly','checkbox',initPreview)
+ const directCb=isFile?input('direct','checkbox',initDirect&&!initPreview):null
+ const sync=(changed?:'preview'|'direct')=>{
+  if(changed==='preview'&&previewCb.checked&&directCb)directCb.checked=false
+  if(changed==='direct'&&directCb?.checked)previewCb.checked=false
+  if(directCb){
+   directCb.disabled=previewCb.checked
+   previewCb.disabled=directCb.checked
+  }
+ }
+ previewCb.onchange=()=>sync('preview')
+ if(directCb)directCb.onchange=()=>sync('direct')
+ sync()
+ const controls=div(
+  field('仅预览|Preview only|プレビューのみ',previewCb),
+  directCb&&field('直链|Direct link|直接リンク',directCb),
+  hint(isFile?'仅预览仅隐藏下载按钮（无法阻止截图或录屏），且与直链互斥。|Preview-only hides download controls (cannot block screenshots) and cannot be combined with direct links.|プレビューのみはダウンロードを非表示にし（画面撮影は防げません）、直接リンクと併用できません。':'仅预览仅隐藏下载按钮（无法阻止截图或录屏）；文件夹不支持直链。|Preview-only hides download controls (cannot block screenshots); folders do not support direct links.|プレビューのみはダウンロードを非表示にします（画面撮影は防げません）。フォルダは直接リンク非対応です。')
+ )
+ return {el:controls,previewCb,directCb}
+}
+function linkState(r:Data):'active'|'soon'|'expired'|'exhausted'|'revoked'{
+ if(r.revokedAt)return 'revoked'
+ if(r.exhausted||(Number(r.maxDownloads||0)>0&&Number(r.downloads||0)>=Number(r.maxDownloads)))return 'exhausted'
+ if(r.expired||(r.expiresAt&&Date.parse(r.expiresAt)<=Date.now()))return 'expired'
+ if(r.expiresAt&&Date.parse(r.expiresAt)-Date.now()<86400000*3)return 'soon'
+ return 'active'
+}
+function linkStatusBadge(st:ReturnType<typeof linkState>){
+ const map:Record<typeof st,[string,string]>={
+  active:['生效中|Active|有効','stateTag'],
+  soon:['即将过期|Expiring soon|期限間近','stateTag warn'],
+  expired:['已过期|Expired|期限切れ','stateTag bad'],
+  exhausted:['次数已用尽|Limit reached|上限到達','stateTag bad'],
+  revoked:['已撤销|Revoked|失効済み','stateTag bad']
+ }
+ const [label,cls]=map[st]
+ return h('span',cls,t(label))
+}
+async function fetchAndCopyLink(linkId:string,which:'web'|'direct',onInvalidated?:()=>void){
+ try{
+  const r=await post('/links/'+id(linkId)+'/copy')
+  const raw=which==='direct'?r.directUrl:r.url
+  if(!raw){
+   toast(t('该链接当前不可用此类型地址，请刷新后重试。|This URL type is not available for this link. Refresh and retry.|この種類のURLは利用できません。更新してください。'),true)
+   onInvalidated?.()
+   return
+  }
+  await copyStrict(localURL(raw),which==='direct'?'已复制直链|Direct link copied|直接リンクをコピーしました':'已复制网页链接|Share link copied|共有リンクをコピーしました')
+ }catch(e){
+  if(e instanceof ApiError&&(e.status===410||e.status===404||e.status===422||['gone','limit','link_unrecoverable'].includes(e.code))){
+   const text=e.code==='link_unrecoverable'
+    ?'无法取回原链接（密文缺失或不可恢复），如需分享请重新创建链接。|Original link cannot be recovered. Create a new share link.|元のリンクを取得できません。新しく共有リンクを作成してください。'
+    :e.code==='limit'
+    ?'分享访问次数已用尽，当前不可复制（提高上限后可继续复制）。|Share download limit reached; cannot copy until limit is raised.|アクセス上限に達しているためコピーできません（上限を引き上げると再開できます）。'
+    :'链接已失效、已过期或已撤销，无法复制。|Link is expired, revoked, or unavailable and cannot be copied.|リンクは期限切れまたは失効済みのためコピーできません。'
+   toast(t(text),true)
+   onInvalidated?.()
+   return
+  }
+  toast(t('暂时无法取回链接，请稍后重试。|Temporarily unable to retrieve the link. Please retry later.|一時的にリンクを取得できません。後で再試行してください。'),true)
+ }
+}
+function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
+ const revoked=!!r.revokedAt
+ const noteInput=input('note','text',r.note||'')
+ noteInput.maxLength=500
+ const expiry=revoked?null:buildExpiryPicker(pol,{mode:'edit',currentExpiresAt:r.expiresAt||''})
+ const capInput=revoked?null:input('maxDownloads','number',Number(r.maxDownloads||0))
+ const excl=revoked?null:bindPreviewDirectExclusion((r.kind||'file')==='file',!!r.previewOnly,!!r.direct)
+ const pwInput=revoked?null:input('newPassword','password')
+ if(pwInput){
+  pwInput.minLength=4;pwInput.maxLength=64;pwInput.autocomplete='new-password'
+  pwInput.placeholder=t(r.protected?'留空保持当前密码（4–64 位）|Leave blank to keep current password (4–64 chars)|空欄で現在のパスワードを維持（4〜64文字）':'留空不设密码（4–64 位）|Leave blank for no password (4–64 chars)|空欄でパスワードなし（4〜64文字）')
+ }
+ const clearPwCb=!revoked&&r.protected?input('clearPassword','checkbox',false):null
+ if(clearPwCb&&pwInput){
+  clearPwCb.onchange=()=>{
+   pwInput.disabled=clearPwCb.checked
+   if(clearPwCb.checked)pwInput.value=''
+  }
+ }
+ const d=modal(editLabel,form(save,async v=>{
+  const payload:Data={note:String(v.note||'')}
+  if(!revoked){
+   if(clearPwCb?.checked){
+    payload.clearPassword=true
+   }else if(pwInput&&pwInput.value!==''){
+    const chars=[...pwInput.value].length
+    if(chars<4||chars>64)throw Error(t('分享密码长度需为 4–64 个字符|Share password must be 4–64 characters|共有パスワードは4〜64文字で入力してください'))
+    payload.password=pwInput.value
+   }
+   expiry?.apply(payload)
+   payload.maxDownloads=capInput&&capInput.value!==''?Math.max(0,Number(capInput.value)):0
+   payload.previewOnly=!!excl?.previewCb.checked
+   if(excl?.directCb)payload.direct=!!excl.directCb.checked
+  }
+  await patch('/links/'+id(r.id),payload)
+  d.close()
+  toast(t(done))
+  onSaved()
+ },
+  revoked&&hint('已撤销链接不可恢复或修改规则，仅可修改备注。|Revoked links cannot be re-enabled or changed; only the note can be edited.|失効済みリンクはルール変更できません（メモのみ編集可）。'),
+  !revoked&&hint(r.protected?'当前已设访问密码；修改或清除密码将立即使已解锁访客重新验证。|Password is currently set; changing or clearing it immediately invalidates existing unlock sessions.|現在パスワード設定済みです。変更・解除すると既存の認証状態は即時無効になります。':'当前未设访问密码；设置新密码后访客须验证密码方可访问。|No password is set; setting one requires visitors to unlock before viewing.|現在パスワード未設定です。設定すると閲覧にパスワードが必要になります。'),
+  pwInput&&field(r.protected?'修改访问密码（可选）|Change password (optional)|パスワードを変更（任意）':'设置访问密码（可选）|Set password (optional)|パスワードを設定（任意）',pwInput),
+  clearPwCb&&field('清除访问密码（改为无需密码）|Clear password (allow access without password)|パスワードを解除（パスワード不要にする）',clearPwCb),
+  field(labels.note,noteInput),
+  expiry?.el,
+  capInput&&field('下载次数上限（0 表示不限）|Download limit (0 = unlimited)|ダウンロード上限（0 は無制限）',capInput),
+  excl?.el
+ ))
+}
+function openLinkVisitsModal(linkId:string){
+ const key='/links/'+id(linkId),area=div()
+ const exportBtn=btn('导出 CSV|Export CSV|CSV出力',async()=>{
+  const data=await response(key+'/visits/export')
+  if(!data.headers.get('content-type')?.includes('text/csv'))throw Error(t('未收到导出文件|No export file|出力できません'))
+  const a=h('a');a.href=URL.createObjectURL(await data.blob());a.download='link-visits.csv'
+  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)
+ },'outline')
+ const refreshVisits=()=>void load(area,async()=>{
+  const a=await list(key+'/visits')
+  return a.length?a.map(r=>card(facts(r))):[hint(empty)]
+ })
+ modal('访问记录|Visits|アクセス履歴',
+  hint('显示最近最多 200 条记录，CSV 导出支持最多 10,000 条并与界面字段一致（按站点隐私设置保留及截断 IP；未内置离线地区库，地区均如实显示为「未知」）。|Shows up to 200 latest visits; CSV export includes up to 10,000 rows matching these fields (subject to site retention and IP truncation; no offline GeoIP database is bundled, so region is shown as Unknown).|最新200件を表示します。CSV出力は最大1万件で同一項目を出力します（保持期間・IP短縮に準拠。オフライン地域DB未同梱のため地域は「不明」と表示されます）。'),
+  row(btn('刷新|Refresh|更新',refreshVisits,'outline'),exportBtn),
+  area
+ )
+ refreshVisits()
+}
+function buildShareQRBlock(webURL:string,opts:{protectedLink:boolean;hasDirect:boolean}){
+ const qrSlot=h('div','qrBox')
+ const svg=renderQR(webURL,t('网页分享链接二维码|Web share link QR code|共有ページリンクのQRコード'))
+ if(svg){
+  qrSlot.append(svg)
+ }else{
+  qrSlot.append(h('p','muted wrap',t('当前网页链接过长，无法生成二维码，请直接复制下方链接。|This web link is too long to encode as a QR code. Copy the link below instead.|URLが長すぎるためQRコードを生成できません。下のリンクをコピーしてください。')))
+ }
+ const notes=h('div','stack qrNotes',
+  hint('二维码仅包含网页分享链接（在本地生成，不经第三方服务）。|QR code encodes the web share link only (generated locally without external services).|QRコードには共有ページURLのみが含まれます（端末内でローカル生成され外部送信されません）。'),
+  opts.protectedLink&&h('p','envNotice wrap',t('访问密码不会写入二维码，请另行告知访客。|The share password is NOT embedded in the QR code; share it separately with visitors.|共有パスワードはQRコードに含まれません。訪問者へ別途お伝えください。')),
+  opts.hasDirect&&hint('此二维码打开网页分享页，不包含文件直链；如需直链请单独复制直链地址。|This QR code opens the web share page and is separate from the direct file link.|このQRコードは共有ページ用であり、直接リンクとは別です。')
+ )
+ const el=h('div','stack qrBlock',qrSlot,notes)
+ return {el,clear(){qrSlot.replaceChildren()}}
+}
+function openLinkQRModal(r:Data,onInvalidated:()=>void){
+ const body=div()
+ const d=modal('网页分享二维码|Web share QR code|共有リンクのQRコード',body)
+ let closed=false
+ let activeClear:(()=>void)|null=null
+ let currentUrl=''
+ const wipe=()=>{
+  activeClear?.()
+  activeClear=null
+  currentUrl=''
+  body.replaceChildren()
+ }
+ d.addEventListener('close',()=>{closed=true;wipe()},{once:true})
+ const fetchFresh=async()=>{
+  wipe()
+  body.replaceChildren(h('div','loading',t('正在取回网页链接并本地生成二维码…|Retrieving web link and generating QR code locally…|共有リンクを取得しQRコードをローカル生成中…')))
+  try{
+   const res=await post('/links/'+id(r.id)+'/copy')
+   if(closed||!d.open)return
+   const raw=typeof res.url==='string'?res.url:''
+   if(!raw){
+    body.replaceChildren(
+     h('div','error',t('当前无法取回有效的网页分享链接，请刷新后重试。|No valid web share URL is available for this link. Refresh and retry.|有効な共有ページURLを取得できません。更新して再試行してください。')),
+     row(btn(closeText,()=>d.close(),'primary'))
+    )
+    onInvalidated()
+    return
+   }
+   currentUrl=localURL(raw)
+   const hasDirect=!!(res.direct&&!res.previewOnly&&res.directUrl)
+   const qr=buildShareQRBlock(currentUrl,{protectedLink:!!r.protected,hasDirect})
+   activeClear=qr.clear
+   const urlEl=h('code','wrap qrUrlText',currentUrl)
+   const ops=row(
+    btn(copyWebLabel,()=>copyStrict(currentUrl,'已复制网页链接|Share link copied|共有リンクをコピーしました'),'primary'),
+    btn(closeText,()=>d.close(),'outline')
+   )
+   ops.classList.add('qrActions')
+   body.replaceChildren(
+    h('strong','wrap',String(r.fileName||r.name||'')),
+    qr.el,
+    h('div','stack qrUrlRow',h('small','muted',t('网页分享链接|Web share link|共有ページリンク')),urlEl),
+    hasDirect&&hint('如需文件直链，请关闭后使用列表中的「复制直链」按钮单独获取。|To copy the direct file link, use "Copy direct link" in the list.|直接リンクは一覧の「直接リンクをコピー」から個別に取得してください。'),
+    ops
+   )
+  }catch(e){
+   if(closed||!d.open)return
+   wipe()
+   if(e instanceof ApiError&&(e.status===410||e.status===404||e.status===422||['gone','limit','link_unrecoverable'].includes(e.code))){
+    const text=e.code==='link_unrecoverable'
+     ?'无法取回原链接（密文缺失或不可恢复），无法生成二维码，请重新创建分享链接。|Original link cannot be recovered; cannot generate QR code. Create a new share link.|元のリンクを取得できないためQRコードを生成できません。新しく共有リンクを作成してください。'
+     :e.code==='limit'
+     ?'分享访问次数已用尽，当前不可取回或生成二维码（提高上限后可恢复）。|Share download limit reached; cannot retrieve link or generate QR code until limit is raised.|アクセス上限に達しているため取得・QR表示できません（上限を引き上げると再開できます）。'
+     :'链接已失效、已过期或已撤销，不会复用旧地址或生成二维码。|Link is expired, revoked, or unavailable; no stale link or QR code is shown.|リンクは期限切れまたは失効済みのため、旧URLやQRコードは表示しません。'
+    body.replaceChildren(h('div','error',t(text)),row(btn(closeText,()=>d.close(),'primary')))
+    onInvalidated()
+    return
+   }
+   body.replaceChildren(
+    h('div','error',t('暂时无法取回链接，请稍后重试（未显示旧地址）。|Temporarily unable to retrieve the link (no stale URL shown). Please retry.|一時的にリンクを取得できませんでした（旧URLは表示していません）。再試行してください。')),
+    row(btn(retry,()=>void fetchFresh(),'primary'),btn(closeText,()=>d.close(),'outline'))
+   )
+  }
+ }
+ void fetchFresh()
+}
+function linkCopyButtons(r:Data,onInvalidated:()=>void){
+ const out:HTMLElement[]=[]
+ if(!r.copyable)return out
+ out.push(btn(copyWebLabel,()=>fetchAndCopyLink(r.id,'web',onInvalidated),'outline'))
+ out.push(btn(qrWebLabel,()=>openLinkQRModal(r,onInvalidated),'outline'))
+ if(r.direct&&!r.previewOnly)out.push(btn(copyDirectLabel,()=>fetchAndCopyLink(r.id,'direct',onInvalidated),'outline'))
+ return out
+}
+
+export function share(x:Entry){
+ const box=div(),d=modal('分享|Share|共有',h('strong','wrap',x.name),box)
+ let clearCreated:(()=>void)|null=null
+ const purgeCreated=()=>{clearCreated?.();clearCreated=null}
+ d.addEventListener('close',()=>{purgeCreated();box.replaceChildren()},{once:true})
+ const showLinks=()=>{
+  purgeCreated()
+  void load(box,async()=>{
+  const existingRes=await api('/links'+query({fileId:x.id})).catch(()=>({items:[],policy:state.user?.linkPolicy}))
+  const pol=normalizePolicy(existingRes.policy)
+  if(state.user)state.user.linkPolicy=pol
+  const existing:Data[]=existingRes.items||[]
+  const expiry=buildExpiryPicker(pol,{mode:'create'})
+  const excl=bindPreviewDirectExclusion(x.kind==='file')
+  const pwInput=input('password','password')
+  pwInput.minLength=4;pwInput.maxLength=64
+  const noteInput=input('note','text')
+  noteInput.maxLength=500
+  const capInput=input('maxDownloads','number')
+  const summaryEl=h('p','summaryNote')
+  const updateSummary=()=>{
+   summaryEl.textContent=describeRuleSummary({
+    hasPassword:pwInput.value.length>0,
+    previewOnly:excl.previewCb.checked,
+    direct:!!excl.directCb?.checked,
+    cap:capInput.value!==''?Math.max(0,Number(capInput.value)):0,
+    expiryText:expiry.summary()
+   })
+  }
+  pwInput.addEventListener('input',updateSummary)
+  capInput.addEventListener('input',updateSummary)
+  expiry.preset.addEventListener('change',updateSummary)
+  expiry.dtInput.addEventListener('input',updateSummary)
+  excl.previewCb.addEventListener('change',updateSummary)
+  excl.directCb?.addEventListener('change',updateSummary)
+  updateSummary()
+  const createForm=form('创建分享链接|Create share link|共有リンクを作成',async v=>{
+   const payload:Data={fileId:x.id}
+   if(v.password)payload.password=String(v.password)
+   if(v.note)payload.note=String(v.note)
+   if(capInput.value!=='')payload.maxDownloads=Math.max(0,Number(capInput.value))
+   payload.previewOnly=!!excl.previewCb.checked
+   if(excl.directCb)payload.direct=!!excl.directCb.checked
+   expiry.apply(payload)
+   const createdSummary=summaryEl.textContent||''
+   const hasPassword=!!payload.password
+   const r=await post('/links',payload)
+   const webURL=r.url?localURL(r.url):''
+   const directURL=r.directUrl?localURL(r.directUrl):''
+   const autoCopied=webURL?await copyStrict(webURL,'已创建并复制网页链接|Created and copied share link|リンクを作成してコピーしました',true):false
+   const qr=webURL?buildShareQRBlock(webURL,{protectedLink:hasPassword,hasDirect:!!directURL}):null
+   const webUrlEl=webURL?h('code','wrap qrUrlText',webURL):null
+   const directUrlEl=directURL?h('code','wrap qrUrlText',directURL):null
+   clearCreated=()=>{
+    qr?.clear()
+    if(webUrlEl)webUrlEl.textContent=''
+    if(directUrlEl)directUrlEl.textContent=''
+   }
+   const footerRow=row(btn('返回列表|Back to links|一覧に戻る',()=>showLinks(),'outline'),btn(closeText,()=>d.close(),'primary'))
+   footerRow.classList.add('qrActions')
+   const linksOut=div(
+    title(done),
+    createdSummary&&h('p','summaryNote',createdSummary),
+    hint(autoCopied?'已自动复制网页链接，可扫码打开网页链接或分别复制网页/直链。|Web link copied. Scan the QR code for the web page, or copy the web/direct link below.|共有リンクをコピーしました。QRコードで共有ページを開くか、下から個別にコピーできます。':'链接已创建，可扫描下方网页二维码或使用按钮复制网页链接与直链。|Link created. Scan the web QR code or copy the web/direct link below.|リンクを作成しました。下の共有ページQRコードをスキャンするか、ボタンでコピーしてください。'),
+    webURL&&card(
+     h('strong','',t('网页分享链接与二维码|Web share link & QR code|共有ページリンクとQRコード')),
+     qr?.el,
+     webUrlEl,
+     btn(copyWebLabel,()=>copyStrict(webURL,'已复制网页链接|Share link copied|共有リンクをコピーしました'),'primary')
+    ),
+    directURL&&card(
+     h('strong','',t('文件直链（独立于上方网页二维码）|Direct file link (separate from web QR above)|直接リンク（上の共有ページQRとは別）')),
+     directUrlEl,
+     btn(copyDirectLabel,()=>copyStrict(directURL,'已复制直链|Direct link copied|直接リンクをコピーしました'),'outline')
+    ),
+    footerRow
+   )
+   box.replaceChildren(linksOut)
+  },
+   summaryEl,
+   field('访问密码（可选，4–64 位）|Password (optional, 4–64 chars)|パスワード（任意・4〜64文字）',pwInput),
+   expiry.el,
+   field('下载次数上限（0 或留空不限）|Download limit (0 or blank = unlimited)|ダウンロード上限（0 または空欄で無制限）',capInput),
+   field(labels.note,noteInput),
+   excl.el
+  )
+  const listSection=h('section','stack shareSection',h('h3','',t('此项目的已有链接|Existing links for this item|この項目の既存リンク')))
+  if(!existing.length){
+   listSection.append(hint('暂未创建分享链接|No share links yet|共有リンクはまだありません'))
+  }else{
+   for(const r of existing){
+    const st=linkState(r)
+    const ops=row(...linkCopyButtons(r,showLinks),btn(editLabel,()=>editLinkModal(r,pol,showLinks),'outline'),btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(String(r.id)),'outline'))
+    if(!r.revokedAt)ops.append(btn(revoke,()=>ask(revoke,x.name,async()=>{await del('/links/'+id(r.id));showLinks()}),'danger'))
+    const summary=r.expiresAt?`${t(labels.expiresAt)}: ${date(r.expiresAt)}`:t('永久有效|No expiry|無期限')
+    listSection.append(h('div','stack shareItem',row(h('strong','',summary),linkStatusBadge(st)),r.note&&renderNote(String(r.note)),ops))
+   }
+  }
+  return [createForm,listSection]
+  })
+ }
+ const showMembers=()=>{
+  purgeCreated()
+  void load(box,async()=>{
+  const allShares=await list('/shares')
+  const members=allShares.filter(v=>v.fileId===x.id&&v.ownerId===state.user?.id)
+  const addForm=form('添加成员|Add member|メンバーを追加',async v=>{
+   const payload:Data={fileId:x.id,permission:v.permission}
+   const target=String(v.username||'').trim()
+   if(target.includes('@'))payload.email=target;else payload.username=target
+   await post('/shares',payload)
+   toast(t(done))
+   showMembers()
+  },field('邮箱或允许的用户名|Email or allowed username|メールまたはユーザー名',input('username'),true),field(labels.permission,select('permission',permission)))
+  const listSection=h('section','stack shareSection',h('h3','',t('已共享成员|Shared members|共有メンバー')))
+  if(!members.length){
+   listSection.append(hint('暂未与站内用户共享|Not shared with any users yet|共有メンバーはまだいません'))
+  }else{
+   for(const m of members){
+    const permSelect=select('permission',permission,m.permission)
+    const key='/shares/'+id(m.id)
+    const peer={username:m.username,displayName:m.userDisplayName,avatarUrl:m.userAvatarUrl}
+    listSection.append(h('div','stack shareItem',
+     row(userAvatar(peer,'userAvatar'),h('strong','wrap',m.userDisplayName||m.username),m.userDisplayName&&m.username&&m.userDisplayName!==m.username&&h('small','muted','@'+m.username)),
+     row(permSelect,btn(save,async()=>{await patch(key,{permission:permSelect.value});toast(t(done));showMembers()},'outline'),btn(revoke,()=>ask(revoke,m.userDisplayName||m.username,async()=>{await del(key);toast(t(done));showMembers()}),'danger'))
+    ))
+   }
+  }
+  return [addForm,listSection]
+  })
+ }
+ showLinks()
+ if(x.kind==='folder'){
+  const internal='站内共享|Share with users|ユーザーと共有'
+  d.insertBefore(row(btn('分享链接|Link|リンク',showLinks),btn(internal,showMembers)),box)
+ }
+}
+
+function batchFailureReason(f:Data):string{
+ if(lang()!=='zh'&&f.code){
+  return message(new ApiError(Number(f.status||400),{code:String(f.code),message:String(f.message||'')}))
+ }
+ return String(f.message||f.code||'')
+}
+function showLinkBatchOutcome(actionLabel:string,res:Data,names:Map<string,string>){
+ const okList:Data[]=Array.isArray(res.succeeded)?res.succeeded:[]
+ const badList:Data[]=Array.isArray(res.failed)?res.failed:[]
+ const l=lang()
+ if(!badList.length){
+  toast(l==='en'?`${t(actionLabel)}: ${okList.length} item(s) updated.`:l==='ja'?`${t(actionLabel)}：${okList.length} 件完了しました。`:`${t(actionLabel)}完成，共处理 ${okList.length} 项。`)
+  return
+ }
+ const listEl=h('ul','batchResultList')
+ for(const f of badList){
+  const label=names.get(String(f.id))||String(f.id)
+  listEl.append(h('li','',`${label}：${batchFailureReason(f)}`))
+ }
+ const summary=l==='en'?`Succeeded: ${okList.length}, Failed: ${badList.length}`:l==='ja'?`成功 ${okList.length} 件・失敗 ${badList.length} 件`:`成功 ${okList.length} 项，失败 ${badList.length} 项`
+ const d=modal(actionLabel,h('strong','',summary),listEl,btn(closeText,()=>d.close(),'primary'))
+}
+function openBatchExtendModal(ids:string[],pol:LinkPolicy,names:Map<string,string>,onDone:(okIds:string[])=>void){
+ const modeChoices:Data={}
+ for(const d of [1,7,30]){
+  if(d<=pol.maxDays)modeChoices['d'+d]=`延长 ${d} 天|Extend +${d} day${d>1?'s':''}|+${d} 日延長`
+ }
+ modeChoices.customDays='自定义延长天数|Custom days|任意の日数延長'
+ modeChoices.customDate='统一延长至指定时间|Extend until date|指定日時まで延長'
+ const modeSelect=select('extendMode',modeChoices,Object.keys(modeChoices)[0])
+ const daysInput=input('days','number',String(Math.min(7,pol.maxDays)))
+ daysInput.min='1';daysInput.max=String(pol.maxDays)
+ const daysWrap=field('延长天数|Days to add|延長日数',daysInput)
+ const dtInput=input('expiresAt','datetime-local')
+ const dtWrap=field(labels.expiresAt,dtInput)
+ const sync=()=>{
+  const v=modeSelect.value
+  daysWrap.hidden=v!=='customDays';daysInput.disabled=v!=='customDays'
+  dtWrap.hidden=v!=='customDate';dtInput.disabled=v!=='customDate'
+  if(v==='customDate'){
+   const now=new Date(),maxDt=new Date(now.getTime()+pol.maxDays*86400000)
+   dtInput.min=toLocalInputValue(new Date(now.getTime()+60000))
+   dtInput.max=toLocalInputValue(maxDt)
+   if(!dtInput.value)dtInput.value=toLocalInputValue(new Date(now.getTime()+Math.min(pol.defaultDays,pol.maxDays)*86400000))
+  }
+ }
+ modeSelect.onchange=sync;sync()
+ const titleText='批量延长有效期|Batch extend expiry|一括延長'
+ const d=modal(titleText,form(save,async()=>{
+  const payload:Data={action:'extend',ids}
+  const v=modeSelect.value
+  if(v.startsWith('d')){
+   payload.days=Number(v.slice(1))
+  }else if(v==='customDays'){
+   const n=Number(daysInput.value)
+   if(!Number.isInteger(n)||n<1||n>pol.maxDays)throw Error(t(`请输入 1 到 ${pol.maxDays} 之间的天数|Enter a number of days between 1 and ${pol.maxDays}|1〜${pol.maxDays} の整数を入力してください`))
+   payload.days=n
+  }else{
+   const ms=Date.parse(dtInput.value)
+   if(!Number.isFinite(ms)||ms<=Date.now())throw Error(t('请选择晚于当前时间的到期时间|Choose an expiry time in the future|現在より後の日時を指定してください'))
+   if(ms>Date.now()+pol.maxDays*86400000)throw Error(t(`到期时间不能超过 ${pol.maxDays} 天|Expiry cannot exceed ${pol.maxDays} days|有効期限は最大 ${pol.maxDays} 日までです`))
+   payload.expiresAt=new Date(ms).toISOString()
+  }
+  const res=await post('/links/batch',payload)
+  d.close()
+  const okIds=(Array.isArray(res.succeeded)?res.succeeded:[]).map((x:Data)=>String(x.id))
+  onDone(okIds)
+  showLinkBatchOutcome(titleText,res,names)
+ },
+  hint(policyHintText(pol)),
+  hint('每条链接在原到期时间（若已过期则从当前时间）基础上顺延；延长后超出最长期限、永久链接或已撤销项将逐条报错且不影响其他项。|Each link extends from its current expiry (or now if expired). Items exceeding the maximum lifetime, permanent links, or revoked links are reported individually without blocking others.|各リンクの現在期限（期限切れは現在時刻）から延長します。最大日数超過・無期限・失効済みの項目は個別に報告され、他項目の処理を妨げません。'),
+  field('延长方式|Extend method|延長方法',modeSelect),
+  daysWrap,
+  dtWrap
+ ))
+}
+
+export function shares(signal?:AbortSignal){
+ const box=div(),batchBar=h('div','row linkBatchBar')
+ batchBar.hidden=true
+ const filter=select('status',{'':'全部|All|すべて',active:'生效中|Active|有効',soon:'即将过期|Expiring|期限間近',expired:'已过期/用尽|Expired / limit reached|期限切れ・上限',revoked:'已撤销|Revoked|失効'})
+ const selectedIds=new Set<string>()
+ let loadSeq=0,loadCtrl:AbortController|null=null,currentInternal=false
+ let latestRows:Data[]=[],latestVisible:Data[]=[],latestPolicy:LinkPolicy=normalizePolicy()
+ signal?.addEventListener('abort',()=>{loadCtrl?.abort();loadCtrl=null},{once:true})
+ const rowNames=()=>{
+  const m=new Map<string,string>()
+  for(const r of latestRows)m.set(String(r.id),String(r.fileName||r.name||r.id))
+  return m
+ }
+ const runBatchAction=async(action:'revoke'|'delete',ids:string[],label:string)=>{
+  const names=rowNames()
+  const res=await post('/links/batch',{action,ids})
+  for(const ok of (Array.isArray(res.succeeded)?res.succeeded:[]))selectedIds.delete(String(ok.id))
+  void show(false)
+  showLinkBatchOutcome(label,res,names)
+ }
+ const syncBatchBar=()=>{
+  if(currentInternal||!latestVisible.length){batchBar.hidden=true;return}
+  batchBar.hidden=false
+  const visIds=latestVisible.map(r=>String(r.id))
+  const chosen=visIds.filter(k=>selectedIds.has(k))
+  const allPicked=visIds.length>0&&chosen.length===visIds.length
+  const pickAllBtn=btn(allPicked?'取消全选|Deselect all|選択解除':'全选当前筛选|Select filtered|表示中を全選択',()=>{
+   if(allPicked)visIds.forEach(k=>selectedIds.delete(k))
+   else visIds.forEach(k=>selectedIds.add(k))
+   renderLinksList()
+   batchBar.querySelector<HTMLButtonElement>('button')?.focus()
+  },'outline')
+  const countEl=h('small','muted',chosen.length+' '+t('项已选|selected|件選択中'))
+  const extendBtn=btn('批量延长|Extend|一括延長',()=>{
+   openBatchExtendModal(chosen,latestPolicy,rowNames(),okIds=>{okIds.forEach(k=>selectedIds.delete(k));void show(false)})
+  },'outline')
+  const revokeBtn=btn('批量撤销|Revoke selected|一括失効',()=>{
+   const msg=t('确定撤销所选分享链接？撤销后链接立即失效并清除密文，保留历史记录与审计日志。|Revoke selected links? Access stops immediately and ciphertexts are cleared while keeping history records and audit logs.|選択した共有リンクを失効しますか？アクセスは即時停止し、履歴と監査ログは保持されます。')
+   ask('批量撤销|Revoke selected|一括失効',`${chosen.length} ${t('项|items|件')} · ${msg}`,()=>runBatchAction('revoke',chosen,'批量撤销|Revoke selected|一括失効'))
+  },'outline')
+  const removeBtn=btn(removeRecordLabel,()=>{
+   const msg=t('仅从「我的分享」移除已撤销、已过期或次数已用尽的历史记录；生效中的链接将被拒绝且保持有效。移除后不可再复制、编辑或延长；后台访问与流量统计及审计日志仍按站点保留期限留存。|Removes only inactive historical records (revoked, expired, or exhausted) from My Links. Active links are rejected and stay active. Removed records cannot be copied, edited, or extended; admin visit/traffic statistics and audit logs remain per site retention policy.|失効済み・期限切れ・上限到達の履歴のみ「共有リンク」から削除します（有効なリンクは拒否され維持されます）。削除後はコピー・編集・延長できません。管理画面のアクセス・転送統計と監査ログは保持期間に従い保持されます。')
+   ask(removeRecordLabel,`${chosen.length} ${t('项|items|件')} · ${msg}`,()=>runBatchAction('delete',chosen,removeRecordLabel))
+  },'danger')
+  extendBtn.disabled=!chosen.length
+  revokeBtn.disabled=!chosen.length
+  removeBtn.disabled=!chosen.length
+  batchBar.replaceChildren(pickAllBtn,countEl,extendBtn,revokeBtn,removeBtn)
+ }
+ const renderLinksList=()=>{
+  latestVisible=latestRows.filter(r=>{
+   if(!filter.value)return true
+   const st=linkState(r)
+   if(filter.value==='expired')return st==='expired'||st==='exhausted'
+   return st===filter.value
+  })
+  syncBatchBar()
+  if(!latestVisible.length){box.replaceChildren(hint(empty));return}
+  box.replaceChildren(...latestVisible.map(r=>{
+   const key='/links/'+id(r.id),rid=String(r.id),st=linkState(r),inactive=st==='revoked'||st==='expired'||st==='exhausted'
+   const isSel=selectedIds.has(rid)
+   const cb=input('linkSelected','checkbox',isSel)
+   cb.className='checkInput'
+   cb.dataset.linkCheck=rid
+   cb.setAttribute('aria-label',String(r.fileName||r.name||rid))
+   cb.onchange=()=>{
+    if(cb.checked)selectedIds.add(rid);else selectedIds.delete(rid)
+    renderLinksList()
+    for(const el of box.querySelectorAll<HTMLInputElement>('input[name="linkSelected"]')){
+     if(el.dataset.linkCheck===rid){el.focus();break}
+    }
+   }
+   const cbBox=h('span','checkBox');cbBox.setAttribute('aria-hidden','true')
+   const cbWrap=h('label','rowCheck inlineCheck',cb,cbBox)
+   const ops=row(...linkCopyButtons(r,()=>void show(false)))
+   if(!r.revokedAt&&r.expiresAt&&st==='soon'){
+    const quickDays=Math.min(latestPolicy.defaultDays,latestPolicy.maxDays)
+    ops.append(btn(`一键延长 +${quickDays} 天|Quick extend +${quickDays}d|ワンクリック延長 +${quickDays}日`,async()=>{
+     const res=await post('/links/batch',{action:'extend',ids:[rid],days:quickDays})
+     void show(false)
+     showLinkBatchOutcome('一键延长|Quick extend|ワンクリック延長',res,rowNames())
+    },'primary'))
+   }
+   ops.append(btn(editLabel,()=>editLinkModal(r,latestPolicy,()=>void show(false)),'outline'),btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(rid),'outline'))
+   if(!r.revokedAt)ops.append(btn(revoke,()=>ask(revoke,`${r.name||r.fileName||''} · ${t('撤销后链接立即失效但保留记录与审计日志。|Revoking stops access immediately while preserving the record and audit log.|失効するとアクセスは即時停止し、履歴と監査ログは保持されます。')}`,async()=>{await del(key);void show(false)}),'danger'))
+   if(inactive)ops.append(btn(removeRecordLabel,()=>ask(removeRecordLabel,`${r.name||r.fileName||''} · ${t('将从「我的分享」移除该历史记录（不可再复制、编辑或延长），后台访问与流量统计及审计日志仍按站点保留期限留存。|Removes this historical link from My Links (cannot be copied, edited, or extended); admin visit/traffic statistics and audit logs are preserved per retention policy.|この履歴を「共有リンク」から削除します（再コピー・編集・延長不可）。管理画面の統計と監査ログは保持されます。')}`,()=>runBatchAction('delete',[rid],removeRecordLabel)),'outline'))
+   const info:Data={...r};delete info.note
+   const c=card(
+    h('div','row linkCardHead',cbWrap,h('h3','wrap',r.fileName||r.name||r.username),linkStatusBadge(st)),
+    r.note&&renderNote(String(r.note)),
+    facts(info),
+    ops
+   )
+   c.classList.add('linkCard')
+   if(isSel)c.classList.add('selected')
+   return c
+  }))
+ }
+ const show=async(internal:boolean)=>{
+  currentInternal=internal
+  linksTab.className=internal?'outline':'primary'
+  usersTab.className=internal?'primary':'outline'
+  linksTab.setAttribute('aria-pressed',String(!internal))
+  usersTab.setAttribute('aria-pressed',String(internal))
+  filter.hidden=internal
+  if(internal){selectedIds.clear();batchBar.hidden=true}
+  loadCtrl?.abort()
+  const ctrl=new AbortController()
+  loadCtrl=ctrl
+  const seq=++loadSeq
+  const path=internal?'/shares':'/links'
+  box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
+   const res=await response(path,'GET',undefined,{},ctrl.signal)
+   const resp:Data=res.status===204?{}:await res.json()
+   if(seq!==loadSeq||ctrl.signal.aborted||signal?.aborted)return
+   if(internal){
+    const rows:Data[]=resp.items||[]
+    box.replaceChildren(...(rows.length?rows.map(r=>{
+     const key=path+'/'+id(r.id),ops=row()
+     const run=async(fn:Action)=>{await fn();void show(true)}
+     if(r.ownerId===state.user?.id){
+      const e=select('permission',permission,r.permission)
+      ops.append(e,btn(save,()=>run(()=>patch(key,{permission:e.value}))))
+     }
+     const action=r.ownerId!==state.user?.id?'退出共享|Leave share|共有から退出':revoke
+     ops.append(btn(action,()=>ask(action,r.name||r.fileName||'',()=>run(()=>del(key))),'danger'))
+     const peer=r.ownerId===state.user?.id?{username:r.username,displayName:r.userDisplayName,avatarUrl:r.userAvatarUrl}:{username:r.ownerUsername,displayName:r.ownerDisplayName,avatarUrl:r.ownerAvatarUrl}
+     return card(row(userAvatar(peer,'userAvatar'),h('h3','wrap',r.fileName||r.name||r.username)),facts(r),ops)
+    }):[hint(empty)]))
+    return
+   }
+   latestPolicy=normalizePolicy(resp.policy)
+   if(state.user)state.user.linkPolicy=latestPolicy
+   latestRows=resp.items||[]
+   const existingIds=new Set(latestRows.map(r=>String(r.id)))
+   for(const k of [...selectedIds])if(!existingIds.has(k))selectedIds.delete(k)
+   renderLinksList()
+  }catch(e){
+   if(seq!==loadSeq||ctrl.signal.aborted||signal?.aborted)return
+   batchBar.hidden=true
+   box.replaceChildren(h('div','error',message(e)),btn(retry,()=>void show(internal)))
+  }
+ }
+ filter.onchange=()=>{if(!currentInternal)renderLinksList()}
+ const linksTab=btn('分享链接|Links|リンク',()=>void show(false))
+ const usersTab=btn('站内共享|Users|ユーザー',()=>void show(true))
+ const reloadBtn=btn('刷新|Refresh|更新',()=>void show(currentInternal),'outline')
+ void show(false)
+ return div(row(linksTab,usersTab,filter,reloadBtn),batchBar,box)
+}
+export function publicView(token:string){
+ const key='/public/'+id(token),box=div(),stack:string[]=[]
+ const browse=(parent=''):Promise<void>=>load(box,async()=>{
+  try{
+   const r=await api(key+query({parentId:parent}))
+   const all:Entry[]=r.file.kind==='file'?[r.file]:r.items||[]
+   const entries=all.map(x=>row(btn((x.kind==='folder'?'▰ ':'')+x.name,()=>{if(x.kind==='folder'){stack.push(parent);return browse(x.id)}preview(x,all.filter(y=>y.kind==='file'),key,r.previewOnly,()=>void browse(parent))}),!r.previewOnly&&btn(downloadText,()=>download(base+key+'/download'+query({fileId:x.id}),x.name),'end outline')))
+   return [h('h2','wrap',r.file.name),r.note&&renderNote(String(r.note)),r.expiresAt&&hint(`${t(labels.expiresAt)}: ${date(r.expiresAt)}`),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),parent&&btn(back,()=>browse(stack.pop())),...(entries.length?entries:[hint(empty)]),hint('访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。')]
+  }catch(e){
+   if(e instanceof ApiError&&e.code==='password_required'){
+    const lockAlert=h('p','error snapAlert wrap')
+    lockAlert.role='alert'
+    lockAlert.hidden=true
+    return [lockAlert,form('打开分享|Unlock|共有を開く',async v=>{
+     lockAlert.hidden=true
+     try{
+      await verified('unlock',key+'/unlock',v)
+      await browse()
+     }catch(err){
+      // LNK-04 / LNK-04.1: failure #20 activates the 15-min lock & notifies owner (still returns 403);
+      // attempt #21 is the first request returning HTTP 423 share_locked, displaying wait minutes here.
+      if(err instanceof ApiError&&(err.status===423||err.code==='share_locked')){
+       const sec=typeof err.data?.retryAfterSeconds==='number'&&err.data.retryAfterSeconds>0?err.data.retryAfterSeconds:err.retryAfterMs?Math.ceil(err.retryAfterMs/1000):900
+       const mins=Math.max(1,Math.ceil(sec/60))
+       const l=lang()
+       lockAlert.textContent=l==='en'
+        ?`Too many wrong password attempts from this source. Access to unlock is temporarily locked for about ${mins} minute(s) (HTTP 423). Already-verified visitors and other sources are unaffected.`
+        :l==='ja'
+        ?`この接続元からのパスワード誤入力が多すぎるため、ロック解除は約 ${mins} 分間一時制限されています（HTTP 423）。認証済みの訪問者や他の接続元には影響しません。`
+        :`密码连续输入错误过多，当前来源解锁已暂时锁定（HTTP 423），请约 ${mins} 分钟后再试。已验证访客及其他来源不受影响。`
+       lockAlert.hidden=false
+       return
+      }
+      throw err
+     }
+    },itemField('password','password','',true))]
+   }
+   throw e
+  }
+ })
+ void browse();return box
+}

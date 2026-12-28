@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Production builds
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /web/package.json
+            /web/package-lock.json
+            /web/npm-shrinkwrap.json
+            /web/tsconfig.json
+            /web/vite.config.ts
+            /web/callback.ts
+            /web/index.html
+            /web/src/
+            /web/public/
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install web dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse --show-object-format
+          for file in package.json tsconfig.json vite.config.ts callback.ts index.html src/main.tsx; do
+            test -s "$file"
+          done
+          grep -Fq 'src="/src/main.tsx"' index.html
+          if [[ -f package-lock.json || -f npm-shrinkwrap.json ]]; then
+            npm ci --no-audit --no-fund
+          else
+            echo "::warning::No npm lockfile. Dependency resolution may change."
+            npm install --no-package-lock --no-audit --no-fund
+          fi
+      # Equivalent to the two parts of npm run build, with separate failure logs.
+      - name: Check TypeScript
+        run: ./node_modules/.bin/tsc --noEmit -p tsconfig.json
+      - name: Build production web app
+        run: |
+          # Reject links before Vite copies public files, including linked directories.
+          links=$(find public -type l -print -quit)
+          [[ -z "$links" ]]
+          ./node_modules/.bin/vite build --mode production --emptyOutDir --manifest
+      - name: Package generated bundles and public runtime files
+        working-directory: web/dist
+        run: |
+          [[ ! -L "$GITHUB_WORKSPACE/web/dist" ]]
+          links=$(find . -type l -print -quit)
+          [[ -z "$links" ]]
+          files=(index.html app.css tokens.css theme.js
+                 brand/{favicon-32.png,yoko-avatar-64.png,yoko-touch-180.png,yoko-full.webp}
+                 fonts/{fonts.css,NOTICE.txt,OFL.txt}
+                 fonts/yz-round-ui-0990-{400,500}-{00..19}.woff2)
+          manifest=.vite/manifest.json
+          entry=$(jq -er '.["index.html"] | select(.isEntry) | .file' "$manifest")
+          [[ "$entry" == assets/*.js ]]
+          grep -Fq "/$entry" index.html
+          bundles=$(jq -er '[.[] | .file, .css[]?, .assets[]?] | unique[]' "$manifest")
+          while IFS= read -r file; do
+            [[ "$file" =~ ^assets/[a-zA-Z0-9_-]+\.(js|css)$ ]]
+            files+=("$file")
+          done <<< "$bundles"
+          for file in "${files[@]}"; do
+            [[ -f "$file" && -s "$file" && ! -L "$file" ]]
+            case "$file" in
+              *.js|*.css|*.html)
+                if grep -Eq '[/*][#@][[:space:]]*sourceMappingURL[[:space:]]*=' "$file"; then
+                  echo "::error::Unexpected source map reference in $file"
+                  exit 1
+                else
+                  test "$?" -eq 1
+                fi ;;
+            esac
+          done
+          tar --no-recursion -czf "$RUNNER_TEMP/web.tar.gz" -- "${files[@]}"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: web-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/web.tar.gz
+          if-no-files-found: error
+
+  drive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /go.mod
+            /go.sum
+            /cmd/drive/
+            /cmd/drive-node/
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install native build, PostgreSQL and media test dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse --show-object-format
+          for file in cmd/drive/{main.go,native.go,features_test.go,playback_migration_test.go,migrations/00{1..4}.sql} cmd/drive-node/{main.go,main_test.go}; do
+            [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+          done
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libpq-dev libsodium-dev ffmpeg \
+            postgresql-16 postgresql-client-16
+          pkg-config --modversion libpq libsodium
+          command -v ffmpeg
+          command -v ffprobe
+      - name: Check drive and drive-node
+        run: |
+          # The test resolves server binaries via pg_config and creates its own socket-only cluster.
+          test "$(id -u)" -ne 0
+          pg_bin=/usr/lib/postgresql/16/bin
+          export PATH="$pg_bin:$PATH"
+          test "$(pg_config --bindir)" = "$pg_bin"
+          pg_version=$(pg_config --version)
+          [[ "$pg_version" == "PostgreSQL 16."* ]]
+          for tool in initdb pg_ctl postgres psql; do
+            test "$(command -v "$tool")" = "$pg_bin/$tool"
+            version=$("$tool" --version)
+            [[ "$version" == *" ${pg_version#PostgreSQL }" ]]
+            echo "$version"
+          done
+          go vet ./cmd/drive ./cmd/drive-node
+          go test -count=1 -v ./cmd/drive ./cmd/drive-node
+      - name: Build and verify Linux amd64 executables
+        run: |
+          go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/drive" ./cmd/drive
+          go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/drive-node" ./cmd/drive-node
+          cd "$RUNNER_TEMP"
+          for binary in drive drive-node; do
+            [[ -f "$binary" && ! -L "$binary" && -x "$binary" && -s "$binary" ]]
+          done
+          tar --no-recursion --mode=0755 -czf drive.tar.gz -- drive drive-node
+          python3 - <<'PY'
+          import tarfile
+          with tarfile.open("drive.tar.gz", "r:gz") as archive:
+              if archive.getnames() != ["drive", "drive-node"]:
+                  raise SystemExit("Unexpected backend archive contents")
+              for member in archive:
+                  if not member.isfile() or not member.size or member.mode != 0o755:
+                      raise SystemExit(f"Invalid executable or mode: {member.name}")
+                  print(member.name, oct(member.mode), member.size)
+          PY
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: drive-linux-amd64-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/drive.tar.gz
+          if-no-files-found: error

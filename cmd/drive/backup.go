@@ -1,0 +1,655 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+)
+
+var tables = []string{"settings", "site_assets", "users", "identities", "pages", "page_versions", "page_builtin_state", "history", "audit", "mail_logs", "notifications", "files", "blobs", "versions", "favorites", "recent", "shares", "links", "visits", "changes", "protocol_rules", "traffic"}
+
+type snapshotRow struct {
+	Table string
+	Row   json.RawMessage
+}
+
+type snapshotAsset struct {
+	Kind   string `json:"kind"`
+	ID     string `json:"id"`
+	SizePx int    `json:"sizePx,omitempty"`
+	Rel    string `json:"rel"`
+	File   string `json:"file"`
+	Size   int64  `json:"size"`
+	Hash   string `json:"hash"`
+}
+
+var hexSHA256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var linkFile = os.Link
+
+func installStagedFile(src, dst string) error {
+	err := linkFile(src, dst)
+	if err == nil || !errors.Is(err, syscall.EXDEV) {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".install-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Link(tmpName, dst)
+}
+
+func backupRoot() string {
+	p := os.Getenv("DRIVE_BACKUP")
+	if !filepath.IsAbs(p) || p == "/" {
+		fail(503, "backup", "请配置独立的备份目录")
+	}
+	dir, e := filepath.EvalSymlinks(p)
+	must(e)
+	st, e := os.Stat(dir)
+	must(e)
+	if !st.IsDir() || st.Mode().Perm()&0077 != 0 {
+		deny()
+	}
+	for _, p := range []string{bulk.Name(), resolvedStateDir()} {
+		if p == "" {
+			continue
+		}
+		p, e = filepath.EvalSymlinks(p)
+		must(e)
+		if strings.HasPrefix(dir+"/", p+"/") || strings.HasPrefix(p+"/", dir+"/") {
+			bad()
+		}
+	}
+	return dir
+}
+func copyChecked(src io.Reader, dst string, hash string, size int64) {
+	var w io.Writer = io.Discard
+	var file *os.File
+	if dst != "" {
+		var e error
+		file, e = os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		must(e)
+		defer file.Close()
+		w = file
+	}
+	h := sha256.New()
+	n, e := io.Copy(io.MultiWriter(w, h), io.LimitReader(src, size+1))
+	must(e)
+	if n != size || fmt.Sprintf("%x", h.Sum(nil)) != hash {
+		fail(503, "integrity", "备份文件校验失败")
+	}
+	if file != nil {
+		must(file.Sync())
+	}
+}
+func copyHashed(src io.Reader, dst string, maxBytes int64) (int64, string) {
+	file, e := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	must(e)
+	defer file.Close()
+	h := sha256.New()
+	n, e := io.Copy(io.MultiWriter(file, h), io.LimitReader(src, maxBytes+1))
+	must(e)
+	if n <= 0 || n > maxBytes {
+		fail(503, "integrity", "备份文件大小异常")
+	}
+	must(file.Sync())
+	return n, fmt.Sprintf("%x", h.Sum(nil))
+}
+func syncDir(path string) { dir, e := os.Open(path); must(e); defer dir.Close(); must(dir.Sync()) }
+func (d *db) snapshot(key string) int64 {
+	if !simple.MatchString(key) {
+		bad()
+	}
+	root := backupRoot()
+	if _, err := os.Lstat(filepath.Join(root, key)); !os.IsNotExist(err) {
+		conflict()
+	}
+	d.checkPool("default", false)
+	dir, e := os.MkdirTemp(root, ".creating-")
+	must(e)
+	defer os.RemoveAll(dir)
+	info, e := os.OpenFile(filepath.Join(dir, "manifest"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	must(e)
+	defer info.Close()
+	h := sha256.New()
+	writer := io.MultiWriter(info, h)
+	var size int64
+	copiedAssets := map[string]bool{}
+	copyAsset := func(kind, assetID string, sizePx int, bulkRel, rel, snapFile string) {
+		if copiedAssets[rel] {
+			return
+		}
+		var n int64
+		var sum string
+		func() {
+			f, err := bulk.Open(bulkRel)
+			must(err)
+			defer f.Close()
+			n, sum = copyHashed(f, filepath.Join(dir, snapFile), maxAssetUploadBytes*2)
+		}()
+		size += n
+		copiedAssets[rel] = true
+		assetRow := snapshotRow{"_asset", json.RawMessage(jsonStr(snapshotAsset{
+			Kind: kind, ID: assetID, SizePx: sizePx, Rel: rel, File: snapFile, Size: n, Hash: sum,
+		}))}
+		_, err := fmt.Fprintln(writer, seal(jsonStr(assetRow)))
+		must(err)
+	}
+	for _, table := range tables {
+		q := "select * from " + table
+		if table == "files" {
+			q = "select f.* from files f join tree t on f.id=t.id order by cardinality(t.ids),t.id"
+		}
+		d.rows("declare backup_cursor no scroll cursor for select row_to_json(r)::text as data from (" + q + ") r")
+		for {
+			rows := d.rows("fetch forward 100 from backup_cursor")
+			if len(rows) == 0 {
+				break
+			}
+			for _, r := range rows {
+				row := snapshotRow{table, json.RawMessage(r.s("data"))}
+				if table == "blobs" {
+					b := M(decode(row.Row).(map[string]any))
+					size += b.n("size")
+					obj := b.s("id")
+					if !simple.MatchString(obj) {
+						bad()
+					}
+					func() {
+						src := d.open(M{"pool": b.s("pool"), "blob": obj, "hash": b.s("hash"), "size": b.n("size")})
+						defer src.Close()
+						copyChecked(src, filepath.Join(dir, obj), b.s("hash"), b.n("size"))
+					}()
+				}
+				_, e = fmt.Fprintln(writer, seal(jsonStr(row)))
+				must(e)
+				switch table {
+				case "users":
+					u := M(decode(row.Row).(map[string]any))
+					if aid := u.s("avatar_id"); aid != "" {
+						if !assetIDPattern.MatchString(aid) {
+							bad()
+						}
+						copyAsset("avatar", aid, 0, avatarRel(aid), "avatars/"+aid+".png", "asset-avatar-"+aid+".png")
+					}
+				case "site_assets":
+					sa := M(decode(row.Row).(map[string]any))
+					if sa.s("kind") != "logo" {
+						bad()
+					}
+					bid := sa.s("asset_id")
+					if !assetIDPattern.MatchString(bid) {
+						bad()
+					}
+					for _, sz := range siteLogoSizes {
+						copyAsset("brand", bid, sz, siteLogoRel(bid, sz), fmt.Sprintf("brand/%s-%d.png", bid, sz), fmt.Sprintf("asset-brand-%s-%d.png", bid, sz))
+					}
+				}
+			}
+		}
+		d.rows("close backup_cursor")
+	}
+	must(info.Sync())
+	must(os.WriteFile(filepath.Join(dir, "seal"), []byte(seal(key+":"+fmt.Sprintf("%x", h.Sum(nil)))), 0600))
+	syncDir(dir)
+	must(os.Rename(dir, filepath.Join(root, key)))
+	syncDir(root)
+	return size
+}
+
+// The recovery target is always a new, empty installation. Collapse remote
+// locations into the local pool. Never replay a session, job or remote write.
+func inspectSnapshot(key string, insert func(snapshotRow), out string) int64 {
+	total, _ := inspectSnapshotAssets(key, insert, out)
+	return total
+}
+func inspectSnapshotAssets(key string, insert func(snapshotRow), out string) (int64, []snapshotAsset) {
+	if !simple.MatchString(key) {
+		bad()
+	}
+	root, e := os.OpenRoot(filepath.Join(backupRoot(), key))
+	must(e)
+	defer root.Close()
+	file, e := root.Open("manifest")
+	must(e)
+	defer file.Close()
+	signature, e := root.ReadFile("seal")
+	must(e)
+	h := sha256.New()
+	_, e = io.Copy(h, file)
+	must(e)
+	if unseal(string(signature)) != key+":"+fmt.Sprintf("%x", h.Sum(nil)) {
+		fail(503, "integrity", "清单签名无效或密钥不符")
+	}
+	_, e = file.Seek(0, 0)
+	must(e)
+	reader := bufio.NewScanner(file)
+	reader.Buffer(make([]byte, 65536), 16<<20)
+	var total int64
+	expectedAvatars := map[string]bool{}
+	expectedBrand := map[string]bool{}
+	seenAssets := map[string]bool{}
+	assets := []snapshotAsset{}
+	for reader.Scan() {
+		var row snapshotRow
+		must(json.Unmarshal([]byte(unseal(reader.Text())), &row))
+		if row.Table == "_asset" {
+			var a snapshotAsset
+			must(json.Unmarshal(row.Row, &a))
+			if !assetIDPattern.MatchString(a.ID) || !hexSHA256Pattern.MatchString(a.Hash) || a.Size <= 0 || a.Size > maxAssetUploadBytes*2 {
+				bad()
+			}
+			var wantRel, wantFile string
+			switch a.Kind {
+			case "avatar":
+				if a.SizePx != 0 {
+					bad()
+				}
+				wantRel = "avatars/" + a.ID + ".png"
+				wantFile = "asset-avatar-" + a.ID + ".png"
+			case "brand":
+				validSize := false
+				for _, sz := range siteLogoSizes {
+					if a.SizePx == sz {
+						validSize = true
+						break
+					}
+				}
+				if !validSize {
+					bad()
+				}
+				wantRel = fmt.Sprintf("brand/%s-%d.png", a.ID, a.SizePx)
+				wantFile = fmt.Sprintf("asset-brand-%s-%d.png", a.ID, a.SizePx)
+			default:
+				bad()
+			}
+			if a.Rel != wantRel || a.File != wantFile || seenAssets[a.Rel] {
+				bad()
+			}
+			dst := ""
+			if out != "" {
+				dst = filepath.Join(out, a.File)
+			}
+			func() {
+				f, err := root.Open(a.File)
+				must(err)
+				defer f.Close()
+				copyChecked(f, dst, a.Hash, a.Size)
+			}()
+			total += a.Size
+			seenAssets[a.Rel] = true
+			assets = append(assets, a)
+			continue
+		}
+		allowed := false
+		for _, name := range tables {
+			if row.Table == name {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			bad()
+		}
+		m := M(decode(row.Row).(map[string]any))
+		switch row.Table {
+		case "blobs":
+			obj := m.s("id")
+			if !simple.MatchString(obj) {
+				bad()
+			}
+			dst := ""
+			if out != "" {
+				dst = filepath.Join(out, obj)
+			}
+			func() {
+				f, e := root.Open(obj)
+				must(e)
+				defer f.Close()
+				copyChecked(f, dst, m.s("hash"), m.n("size"))
+			}()
+			total += m.n("size")
+			m["pool"] = "default"
+		case "users":
+			m["pool"] = nil
+			if !m.has("avatar_id") || m["avatar_id"] == nil {
+				m["avatar_id"] = ""
+			}
+			if !m.has("accepted_terms_lang") || m["accepted_terms_lang"] == nil {
+				m["accepted_terms_lang"] = ""
+			}
+			if aid := m.s("avatar_id"); aid != "" {
+				if !assetIDPattern.MatchString(aid) {
+					bad()
+				}
+				expectedAvatars[aid] = true
+			}
+		case "site_assets":
+			if m.s("kind") != "logo" {
+				bad()
+			}
+			bid := m.s("asset_id")
+			if !assetIDPattern.MatchString(bid) {
+				bad()
+			}
+			expectedBrand[bid] = true
+		case "links":
+			if !m.has("token_cipher") {
+				if tok := m.s("token"); tok != "" {
+					m["token"] = digest(tok)
+				}
+			}
+			if !m.has("revoked") || m["revoked"] == nil || m.s("revoked") == "" {
+				m["revoked"] = time.Now().UTC().Format(time.RFC3339)
+			}
+			m["token_cipher"] = ""
+		case "visits":
+			for _, col := range []string{"file", "file_name", "owner", "ip", "agent"} {
+				if !m.has(col) || m[col] == nil {
+					m[col] = ""
+				}
+			}
+		case "traffic":
+			if !m.has("owner") || m["owner"] == nil {
+				m["owner"] = ""
+			}
+		case "audit":
+			if !m.has("role") || m["role"] == nil {
+				m["role"] = ""
+			}
+			if !m.has("ip") || m["ip"] == nil {
+				m["ip"] = ""
+			}
+			if !m.has("result") || m["result"] == nil {
+				m["result"] = ""
+			}
+			if !m.has("summary") || m["summary"] == nil {
+				m["summary"] = M{}
+			}
+		case "history":
+			if !m.has("ip") || m["ip"] == nil {
+				m["ip"] = ""
+			}
+			if !m.has("after_vals") {
+				m["after_vals"] = nil
+			}
+		case "pages":
+			if !m.has("published") || m["published"] == nil {
+				m["published"] = true
+			}
+			if !m.has("titles") || m["titles"] == nil {
+				m["titles"] = M{}
+			}
+			if !m.has("bodies") || m["bodies"] == nil {
+				m["bodies"] = M{}
+			}
+			if !m.has("builtin_rev") || m["builtin_rev"] == nil {
+				m["builtin_rev"] = ""
+			}
+			if !m.has("builtin_bodies") || m["builtin_bodies"] == nil {
+				m["builtin_bodies"] = M{}
+			}
+			m["draft"] = nil
+			m["draft_updated"] = nil
+		case "page_versions":
+			for _, col := range []string{"title", "body", "published_by", "builtin_rev"} {
+				if !m.has(col) || m[col] == nil {
+					m[col] = ""
+				}
+			}
+			for _, col := range []string{"titles", "bodies", "operator_snapshot", "builtin_bodies"} {
+				if !m.has(col) || m[col] == nil {
+					m[col] = M{}
+				}
+			}
+			if !m.has("notify_all") || m["notify_all"] == nil {
+				m["notify_all"] = false
+			}
+		case "page_builtin_state":
+			for _, col := range []string{"current_rev", "previous_rev", "acked_rev", "acked_by", "notified_rev"} {
+				if !m.has(col) || m[col] == nil {
+					m[col] = ""
+				}
+			}
+			for _, col := range []string{"current_bodies", "previous_bodies"} {
+				if !m.has(col) || m[col] == nil {
+					m[col] = M{}
+				}
+			}
+		case "settings":
+			switch m.s("section") {
+			case "smtp", "providers", "backup", "auth":
+				v := m["vals"].(map[string]any)
+				v["enabled"] = false
+				if m.s("section") == "auth" {
+					v["registration"] = false
+					v["emailLogin"] = false
+				}
+			case "links":
+				if v, ok := m["vals"].(map[string]any); ok {
+					if _, exists := v["visitDays"]; !exists {
+						v["visitDays"] = int64(90)
+					}
+					if _, exists := v["truncateIp"]; !exists {
+						v["truncateIp"] = false
+					}
+				}
+			}
+		}
+		if insert != nil {
+			row.Row = json.RawMessage(jsonStr(m))
+			insert(row)
+		}
+	}
+	must(reader.Err())
+	expectedCount := 0
+	for aid := range expectedAvatars {
+		if !seenAssets["avatars/"+aid+".png"] {
+			fail(503, "integrity", "备份缺少头像文件")
+		}
+		expectedCount++
+	}
+	for bid := range expectedBrand {
+		for _, sz := range siteLogoSizes {
+			if !seenAssets[fmt.Sprintf("brand/%s-%d.png", bid, sz)] {
+				fail(503, "integrity", "备份缺少站点标志文件")
+			}
+			expectedCount++
+		}
+	}
+	if len(seenAssets) != expectedCount {
+		fail(503, "integrity", "备份资源清单不一致")
+	}
+	return total, assets
+}
+func (d *db) restoreSnapshot(key string) {
+	if d.one(`select id from users
+		union all select id from files
+		union all select id from blobs
+		union all select id from packs
+		union all select blob from pack_entries
+		union all select id from uploads
+		union all select id from pools where id<>'default'
+		union all select kind from site_assets
+		union all select id::text from visits
+		union all select id::text from mail_logs
+		union all select id::text from page_versions
+		union all select link from traffic
+		limit 1`) != nil {
+		fail(409, "nonempty", "恢复只允许使用全新的空实例")
+	}
+	d.checkPool("default", true)
+	defaultDir := filepath.Join(bulk.Name(), "default")
+	dir, e := os.MkdirTemp(defaultDir, ".restore-")
+	must(e)
+	defer os.RemoveAll(dir)
+	d.rows("delete from settings")
+	d.rows("delete from page_builtin_state")
+	_, assets := inspectSnapshotAssets(key, func(r snapshotRow) {
+		d.rows("insert into "+r.Table+" select * from json_populate_record(null::"+r.Table+",$1::json)", string(r.Row))
+	}, dir)
+	d.rows(`insert into settings(section,vals) values('audit','{"retentionDays":365,"truncateIp":false}'::jsonb) on conflict(section) do nothing`)
+	d.syncBuiltinLegalPages(false)
+	if d.one("select id from users where role='superadmin' and status='active'") == nil {
+		bad()
+	}
+	for _, name := range []string{"history", "audit", "mail_logs", "notifications", "versions", "visits", "changes", "page_versions"} {
+		col := "id"
+		if name == "versions" {
+			col = "seq"
+		}
+		d.rows("select setval(pg_get_serial_sequence('" + name + "','" + col + "'),coalesce(max(" + col + "),0)+1,false) from " + name)
+	}
+	d.rows("select rebuild_folder_stats()")
+	linked := []string{}
+	createdDirs := []string{}
+	committed := false
+	defer func() {
+		if !committed {
+			for _, p := range linked {
+				_ = os.Remove(p)
+			}
+			for i := len(createdDirs) - 1; i >= 0; i-- {
+				_ = bulk.Remove(createdDirs[i])
+			}
+		}
+	}()
+	for _, b := range d.rows("select id from blobs") {
+		src := filepath.Join(dir, b.s("id"))
+		dst := filepath.Join(defaultDir, b.s("id"))
+		must(installStagedFile(src, dst))
+		linked = append(linked, dst)
+	}
+	syncDirs := map[string]bool{defaultDir: true}
+	for _, a := range assets {
+		sub := "avatars"
+		if a.Kind == "brand" {
+			sub = "brand"
+		}
+		relDir := "default/" + sub
+		if err := bulk.Mkdir(relDir, 0700); err == nil {
+			createdDirs = append(createdDirs, relDir)
+		} else if !errors.Is(err, os.ErrExist) {
+			must(err)
+		}
+		src := filepath.Join(dir, a.File)
+		dst := filepath.Join(defaultDir, a.Rel)
+		must(installStagedFile(src, dst))
+		linked = append(linked, dst)
+		syncDirs[filepath.Join(bulk.Name(), relDir)] = true
+	}
+	for p := range syncDirs {
+		syncDir(p)
+	}
+	committed = true
+}
+func (c *request) backup(p []string) any {
+	c.super()
+	if c.method == "GET" {
+		return list(c.rows(`select id,status,size,created "createdAt",verified "verifiedAt",error from snapshots order by created desc`))
+	}
+	if c.method != "POST" {
+		bad()
+	}
+	backupRoot()
+	if p[1] == "" {
+		return c.one("insert into snapshots(id,status) values($1,'queued') returning id,status", id())
+	}
+	if p[2] == "verify" {
+		size := inspectSnapshot(p[1], nil, "")
+		c.rows("update snapshots set verified=now() where id=$1", p[1])
+		return M{"size": size, "verified": true}
+	}
+	bad()
+	return nil
+}
+func backupWorker() {
+	for {
+		time.Sleep(30 * time.Second)
+		func() {
+			var key string
+			defer func() {
+				if recover() != nil && key != "" {
+					func() {
+						defer func() { recover() }()
+						d := connect()
+						defer d.close()
+						d.rows("begin")
+						d.rows("update snapshots set status='failed',error='校验或备份失败' where id=$1", key)
+						d.notifyRole("superadmin", "定时备份或快照校验失败，请前往「存储与灾备」排查")
+						d.rows("commit")
+						d.flushNotifications()
+					}()
+				}
+			}()
+			d := connect()
+			defer d.close()
+			cfg := d.settings("backup")
+			if cfg.b("enabled") {
+				d.rows("insert into snapshots(id,status) select $1,'queued' where not exists(select from snapshots where created>now()-make_interval(hours=>$2))", id(), cfg.n("intervalHours"))
+			}
+			d.rows("begin isolation level repeatable read")
+			d.rows("select pg_advisory_xact_lock(915277)")
+			j := d.one("select id from snapshots where status='queued' order by created limit 1 for update skip locked")
+			if j != nil {
+				key = j.s("id")
+				size := d.snapshot(key)
+				inspectSnapshot(key, nil, "")
+				d.rows("update snapshots set status='ready',size=$2,verified=now() where id=$1", key, size)
+			}
+			d.rows("commit")
+			key = ""
+			if cfg.b("enabled") {
+				if v := d.one("select id from snapshots where status='ready' and verified<now()-interval '7 days' order by verified limit 1"); v != nil {
+					key = v.s("id")
+					inspectSnapshot(key, nil, "")
+					d.rows("update snapshots set verified=now() where id=$1", key)
+					key = ""
+				}
+				for _, s := range d.rows("select id from snapshots where status='ready' and created<now()-make_interval(days=>$1) and id<>(select id from snapshots where status='ready' order by created desc limit 1)", cfg.n("retainDays")) {
+					if !simple.MatchString(s.s("id")) {
+						continue
+					}
+					dir := filepath.Join(backupRoot(), s.s("id"))
+					if _, e := os.Lstat(filepath.Join(dir, "seal")); e == nil {
+						inspectSnapshot(s.s("id"), nil, "")
+						must(os.RemoveAll(dir))
+						d.rows("delete from snapshots where id=$1", s.s("id"))
+					}
+				}
+			}
+		}()
+	}
+}

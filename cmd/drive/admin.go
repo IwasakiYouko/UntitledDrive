@@ -1,0 +1,808 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"unicode/utf8"
+)
+
+func hardware() M {
+	var memory runtime.MemStats
+	runtime.ReadMemStats(&memory)
+	tools := M{}
+	offProbe := probeOfficeEnv()
+	for _, name := range []string{"ffprobe", "ffmpeg", "bwrap", "soffice", "prlimit", "curl", "pg_basebackup", "pg_verifybackup"} {
+		switch name {
+		case "soffice":
+			tools[name] = offProbe.sofficeExists
+		case "bwrap":
+			tools[name] = offProbe.bwrapPath
+		case "prlimit":
+			tools[name] = offProbe.prlimitPath
+		default:
+			_, err := exec.LookPath(name)
+			tools[name] = err == nil
+		}
+	}
+	memTotal, memAvail, memSource := readMemInfo()
+	out := M{
+		"tools":        tools,
+		"heap":         memory.HeapAlloc,
+		"goroutines":   runtime.NumGoroutine(),
+		"cpu":          runtime.NumCPU(),
+		"arch":         runtime.GOARCH,
+		"os":           runtime.GOOS,
+		"free":         free(),
+		"go":           runtime.Version(),
+		"memorySource": memSource,
+	}
+	if memTotal > 0 {
+		out["memoryTotal"] = memTotal
+		out["memoryAvailable"] = memAvail
+	} else {
+		out["memoryTotal"] = nil
+		out["memoryAvailable"] = nil
+	}
+	return out
+}
+func (c *request) backupStatusSummary() M {
+	pfs, perr := statPoolFS(filepath.Join(bulk.Name(), "default"))
+	dirReady, sameDisk, _, dirCode, _ := checkBackupDirEnv(perr == nil, pfs.dev)
+	cfg := c.settings("backup")
+	queued := c.one("select count(*) n from snapshots where status in ('queued','running')").n("n")
+	latest := c.one(`select id,status,created "createdAt",size,verified "verifiedAt",error from snapshots order by created desc limit 1`)
+	return M{
+		"enabled":       cfg.b("enabled"),
+		"intervalHours": cfg.n("intervalHours"),
+		"retainDays":    cfg.n("retainDays"),
+		"dirReady":      dirReady,
+		"dirCode":       dirCode,
+		"sameDisk":      sameDisk,
+		"queued":        queued,
+		"latest":        latest,
+	}
+}
+func (c *request) super() {
+	if c.role != "superadmin" {
+		deny()
+	}
+}
+func (c *request) admin(p []string) any {
+	key, op, m := p[1], p[2], c.data
+	if c.method != "GET" && p[0] != "diagnose" {
+		c.audit(c.method, c.path)
+	}
+	switch p[0] {
+	case "diagnose":
+		return c.diagnose("/admin/diagnose")
+	case "nodes":
+		return c.nodes(p)
+	case "transfers":
+		c.super()
+		if c.method != "GET" {
+			bad()
+		}
+		return list(c.rows(`select pool "poolId",object "objectId",status,attempts,retry_at "retryAt",updated "updatedAt" from transfers where ($1='' or pool=$1) order by updated desc limit 500`, c.q("poolId")))
+	case "backup":
+		return c.backup(p)
+	case "captcha":
+		c.super()
+		if c.method == "GET" {
+			a := []M{{"id": "local", "available": true}, {"id": "image", "available": true}}
+			for _, k := range []string{"turnstile", "hcaptcha", "recaptcha", "friendly", "tencent", "aliyun", "geetest"} {
+				_, ok := captchaProviders[k]
+				a = append(a, M{"id": k, "configured": ok})
+			}
+			return list(a)
+		}
+		if c.method == "POST" && op == "test" {
+			v, ok := captchaProviders[key]
+			if !ok {
+				unavailable()
+			}
+			return M{"ok": c.verifyCaptcha(key, "test", m.s("token"), v)}
+		}
+		bad()
+	case "permissions":
+		return c.rules("")
+	case "users":
+		if op == "permissions" {
+			return c.rules(key)
+		}
+		return c.manageUser(key, op)
+	case "invites":
+		switch c.method {
+		case "GET":
+			return list(c.rows("select subject id,expires,created from challenges where purpose='invite' and expires>now()"))
+		case "POST":
+			t, x := id(), id()
+			c.rows("insert into challenges(digest,purpose,subject,expires) values($1,'invite',$2,now()+interval '7 days')", digest(t), x)
+			return M{"id": x, "token": t, "url": publicOrigin() + "/register?invite=" + t}
+		case "DELETE":
+			c.rows("delete from challenges where purpose='invite' and subject=$1", key)
+			return nil
+		}
+	case "links":
+		if c.method == "GET" {
+			rows := c.rows(linkSQL + `,l.hidden_at "hiddenAt",(select count(*) from visits v where v.link=l.id) visits,coalesce((select bytes from traffic where link=l.id and month=date_trunc('month',now())::date),0) bytes from links l join tree t on l.file=t.id order by l.created desc`)
+			curBytes := c.one("select coalesce(sum(bytes),0) bytes from traffic where month=date_trunc('month',now())::date").n("bytes")
+			byMonth := c.rows(`select to_char(month,'YYYY-MM') month,coalesce(sum(bytes),0) bytes from traffic group by month order by month desc limit 12`)
+			byOwner := c.rows(`select coalesce(nullif(tr.owner,''),f.owner,'') "ownerId",coalesce(u.username,'') username,coalesce(sum(tr.bytes),0) bytes from traffic tr left join links l on l.id=tr.link left join files f on f.id=l.file left join users u on u.id=coalesce(nullif(tr.owner,''),f.owner) where tr.month=date_trunc('month',now())::date group by 1,2 order by bytes desc limit 100`)
+			return M{
+				"items": rows,
+				"trafficSummary": M{
+					"currentMonthBytes": curBytes,
+					"byMonth":           byMonth,
+					"byOwner":           byOwner,
+				},
+			}
+		}
+		if c.method == "DELETE" {
+			rev := require(c.one("update links l set revoked=coalesce(l.revoked,now()),token_cipher='' from files f where f.id=l.file and l.id=$1 returning l.id,f.owner,f.name", key))
+			c.rows("delete from challenges where purpose='unlock' and subject=$1", key)
+			c.clearShareUnlockAttempts(key)
+			c.notify(rev.s("owner"), fmt.Sprintf("管理员已撤销你的分享链接「%s」", rev.s("name")))
+			return nil
+		}
+	case "visits":
+		if (key != "" && key != "export") || op != "" {
+			bad()
+		}
+		return c.adminVisits(key == "export")
+	case "pools", "drivers", "jobs":
+		return c.pools(p)
+	case "settings":
+		if key != "site" && !((key == "media" || key == "audit") && c.method == "GET") {
+			c.super()
+		}
+		if c.method == "GET" {
+			result := require(c.one(`select version,vals "values" from settings where section=$1`, key))
+			if key == "site" {
+				editable, readOnly := siteEditableKeysForRole(c.role)
+				result["editableKeys"] = editable
+				result["readOnlyKeys"] = readOnly
+			}
+			if key == "providers" {
+				result["providerCatalog"] = providerCatalog(c.settings("providers").b("enabled"))
+				result["loopbackOnly"] = true
+				result["externalApproved"] = false
+			}
+			if key == "smtp" {
+				result["smtpStatus"] = c.smtpStatusPayload()
+			}
+			if key == "backup" {
+				result["backupStatus"] = c.backupStatusSummary()
+			}
+			if key == "media" {
+				c.checkPool("default", false)
+				mediaCfg := c.settings("media")
+				maxB := officeMaxBytes(mediaCfg)
+				result["cacheUsage"] = measureMediaCache(mediaCfg.n("cacheBytes"))
+				result["officeStatus"] = officeRuntimeStatus(mediaCfg.b("office"), maxB)
+				if raw, ok := result["values"].(map[string]any); ok {
+					if _, hasMax := raw["officeMaxBytes"]; !hasMax {
+						raw["officeMaxBytes"] = maxB
+					}
+				}
+			}
+			if key == "access" {
+				grid := protocolGrid()
+				for k, v := range c.settings(key) {
+					if grid.has(k) {
+						cell := v.(map[string]any)
+						cell["admitted"] = false
+						cell["enabled"] = false
+						grid[k] = cell
+					}
+				}
+				result["values"] = grid
+			}
+			if raw, ok := result["values"].(map[string]any); ok {
+				clean, _ := stripSensitiveMap(raw)
+				result["values"] = clean
+			}
+			return result
+		}
+		if c.method == "PATCH" {
+			v, ok := m["values"].(map[string]any)
+			if !ok {
+				bad()
+			}
+			if hasSensitiveKeyRecursive(v) {
+				bad()
+			}
+			if key == "site" {
+				for k := range v {
+					if !isKnownSiteKey(k) {
+						bad()
+					}
+					if c.role != "superadmin" && !isSiteAdminEditableKey(k) {
+						deny()
+					}
+				}
+			}
+			if key == "performance" {
+				for k := range v {
+					if k != "workers" && k != "hardwareProfile" {
+						bad()
+					}
+				}
+			}
+			vals := c.settings(key)
+			for k, x := range v {
+				vals[k] = x
+			}
+			saved := c.save(key, vals, m.n("version"))
+			if key == "links" && m.b("shortenExisting") {
+				shortened, ownersNotified := c.shortenExistingLinksForPolicy(vals)
+				saved["shortenedCount"] = shortened
+				saved["ownersNotified"] = ownersNotified
+			}
+			if raw, ok := saved["values"].(map[string]any); ok {
+				clean, _ := stripSensitiveMap(raw)
+				saved["values"] = clean
+			}
+			return saved
+		}
+	case "media":
+		if key == "cache" && op == "" && c.method == "GET" {
+			c.checkPool("default", false)
+			return measureMediaCache(c.settings("media").n("cacheBytes"))
+		}
+		if key == "cache" && op == "clear" && c.method == "POST" {
+			c.super()
+			category := m.s("category")
+			if category == "" {
+				bad()
+			}
+			c.checkPool("default", false)
+			res := clearMediaCache(category, c.settings("media").n("cacheBytes"))
+			c.audit("media-cache-clear", category)
+			return res
+		}
+		bad()
+	case "history":
+		c.super()
+		if key == "" && op == "" && c.method == "GET" {
+			sec := strings.TrimSpace(c.q("section"))
+			lim := int64(50)
+			if rawLim := c.q("limit"); rawLim != "" {
+				lim = number(rawLim)
+				if lim < 1 || lim > 200 {
+					bad()
+				}
+			}
+			var before int64
+			if rawBefore := c.q("before"); rawBefore != "" {
+				before = number(rawBefore)
+				if before <= 0 {
+					bad()
+				}
+			}
+			rows := c.rows(`select h.id::text,h.section,h.actor,coalesce(nullif(u.display_name,''),u.username,'') "actorName",h.version,h.ip,h.vals,h.after_vals "afterVals",h.created "createdAt"
+				from history h
+				left join users u on u.id=h.actor
+				where ($1='' or h.section=$1)
+				and ($2::bigint=0 or h.id<$2::bigint)
+				order by h.id desc limit $3`, sec, before, lim+1)
+			hasMore := int64(len(rows)) > lim
+			if hasMore {
+				rows = rows[:lim]
+			}
+			nextBefore := ""
+			if hasMore && len(rows) > 0 {
+				nextBefore = rows[len(rows)-1].s("id")
+			}
+			items := make([]M, 0, len(rows))
+			for _, r := range rows {
+				section := r.s("section")
+				histMap, _ := r["vals"].(map[string]any)
+				afterMap, hasAfter := r["afterVals"].(map[string]any)
+				var changedKeys []string
+				if hasAfter && afterMap != nil {
+					diffs, _ := computeSettingDiff(section, histMap, afterMap)
+					changedKeys = make([]string, 0, len(diffs))
+					for _, d := range diffs {
+						changedKeys = append(changedKeys, d.s("key"))
+					}
+				}
+				items = append(items, M{
+					"id":          r.s("id"),
+					"section":     section,
+					"actor":       r.s("actor"),
+					"actorName":   r.s("actorName"),
+					"version":     r.n("version"),
+					"ip":          r.s("ip"),
+					"hasAfter":    hasAfter && afterMap != nil,
+					"changedKeys": changedKeys,
+					"createdAt":   r.s("createdAt"),
+				})
+			}
+			return M{"items": items, "hasMore": hasMore, "nextBefore": nextBefore}
+		}
+		if key != "" && op == "" && c.method == "GET" {
+			hid := number(key)
+			if hid <= 0 {
+				bad()
+			}
+			x := require(c.one(`select h.id::text,h.section,h.actor,coalesce(nullif(u.display_name,''),u.username,'') "actorName",h.version,h.ip,h.vals,h.after_vals "afterVals",h.created "createdAt"
+				from history h left join users u on u.id=h.actor where h.id=$1`, hid))
+			section := x.s("section")
+			curRow := require(c.one("select version,vals from settings where section=$1", section))
+			curRaw, _ := curRow["vals"].(map[string]any)
+			histRaw, _ := x["vals"].(map[string]any)
+			afterRaw, hasAfter := x["afterVals"].(map[string]any)
+
+			histClean, oHist := sanitizeSettingsMap(section, histRaw)
+			curClean, oCur := sanitizeSettingsMap(section, curRaw)
+			mergedRaw, _, preservedKeys, skippedSens := buildRestoreTarget(section, curRaw, histRaw)
+			propClean, oProp := sanitizeSettingsMap(section, mergedRaw)
+			restoreDiff, _ := computeSettingDiff(section, curRaw, mergedRaw)
+
+			var afterClean M
+			var changeDiff []M
+			afterKnown := hasAfter && afterRaw != nil
+			if afterKnown {
+				afterClean, _ = sanitizeSettingsMap(section, afterRaw)
+				changeDiff, _ = computeSettingDiff(section, histRaw, afterRaw)
+			} else {
+				changeDiff = []M{}
+			}
+			valid, valErr, valCode := c.dryRunValidateSettings(section, mergedRaw)
+			return M{
+				"id":               x.s("id"),
+				"section":          section,
+				"actor":            x.s("actor"),
+				"actorName":        x.s("actorName"),
+				"version":          x.n("version"),
+				"ip":               x.s("ip"),
+				"createdAt":        x.s("createdAt"),
+				"currentVersion":   curRow.n("version"),
+				"historyValues":    histClean,
+				"afterKnown":       afterKnown,
+				"afterValues":      afterClean,
+				"currentValues":    curClean,
+				"proposedValues":   propClean,
+				"changeDiff":       changeDiff,
+				"restoreDiff":      restoreDiff,
+				"preservedKeys":    preservedKeys,
+				"omittedSensitive": max(max(oHist, oCur), max(oProp, skippedSens)),
+				"valid":            valid,
+				"validationError":  valErr,
+				"validationCode":   valCode,
+			}
+		}
+		if key != "" && op == "restore" && c.method == "POST" {
+			c.recent()
+			hid := number(key)
+			if hid <= 0 {
+				bad()
+			}
+			x := require(c.one("select section,vals from history where id=$1", hid))
+			section := x.s("section")
+			curRow := require(c.one("select version,vals from settings where section=$1", section))
+			curVer := curRow.n("version")
+			if m.has("expectedVersion") && m.n("expectedVersion") != curVer {
+				failExtra(409, "conflict", "当前设置版本已变化，请重新查看差异后再还原", M{"currentVersion": curVer})
+			}
+			curRaw, _ := curRow["vals"].(map[string]any)
+			histRaw, _ := x["vals"].(map[string]any)
+			mergedRaw, changedKeys, preservedKeys, _ := buildRestoreTarget(section, curRaw, histRaw)
+			saved := c.save(section, mergedRaw, curVer)
+			c.auditWith("settings-restore", section, "success", M{
+				"section":       section,
+				"historyId":     key,
+				"fromVersion":   curVer,
+				"toVersion":     saved.n("version"),
+				"changedKeys":   changedKeys,
+				"preservedKeys": preservedKeys,
+			})
+			rawSaved, _ := saved["values"].(map[string]any)
+			cleanSaved, _ := sanitizeSettingsMap(section, rawSaved)
+			return M{
+				"section":       section,
+				"version":       saved.n("version"),
+				"values":        cleanSaved,
+				"changedKeys":   changedKeys,
+				"preservedKeys": preservedKeys,
+			}
+		}
+		bad()
+	case "site":
+		c.super()
+		if key != "logo" || op != "" {
+			bad()
+		}
+		switch c.method {
+		case "PUT":
+			return c.putSiteLogo()
+		case "DELETE":
+			return c.deleteSiteLogo()
+		}
+		bad()
+	case "pages":
+		return c.adminPage(key, op)
+	case "smtp":
+		c.super()
+		if key == "test" && op == "" && c.method == "POST" {
+			return c.testSMTP()
+		}
+		if key == "logs" && op == "" && c.method == "GET" {
+			return c.adminMailLogs()
+		}
+		bad()
+	case "audit":
+		if key != "" && key != "export" || op != "" {
+			bad()
+		}
+		return c.audits(key == "export")
+	case "dashboard":
+		if c.method == "GET" {
+			x := c.one("select (select count(*) from users) users,(select count(*) from files where kind='file') files,(select count(*) from sessions where expires>now()) sessions,(select count(*) from jobs where status='queued') jobs,(select coalesce(sum(size),0) from blobs) used")
+			items, summary, _ := c.snapshotPools()
+			x["pools"] = items
+			x["poolSummary"] = summary
+			x["hardware"] = hardware()
+			x["backup"] = c.settings("backup").b("enabled")
+			x["lastBackup"] = c.one("select created,size,verified from snapshots where status='ready' order by created desc limit 1")
+			x["backupStatus"] = c.backupStatusSummary()
+			x["risk"] = c.one("select count(*) locked from login_attempts where next_at>now()")
+			x["traffic"] = c.one("select coalesce(sum(bytes),0) bytes from traffic where month=date_trunc('month',now())::date")
+			if c.role == "superadmin" {
+				x["legalBuiltinUpdates"] = c.pendingLegalBuiltinSlugs()
+			}
+			return x
+		}
+	case "hardware":
+		if key == "" && c.method == "GET" {
+			hw := hardware()
+			mediaCfg := c.settings("media")
+			hw["officeStatus"] = officeRuntimeStatus(mediaCfg.b("office"), officeMaxBytes(mediaCfg))
+			view := c.hardwareProfileView("", false)
+			for k, v := range view {
+				hw[k] = v
+			}
+			return hw
+		}
+		if key == "benchmark" && op == "" {
+			c.super()
+			switch c.method {
+			case "POST":
+				return c.startHardwareBenchmark("admin")
+			case "DELETE":
+				return M{"benchmark": cancelActiveBenchmark("admin")}
+			}
+			bad()
+		}
+		if key == "profile" && op == "" && c.method == "POST" {
+			c.super()
+			hasVer := m.has("version") && m["version"] != nil
+			var ver int64
+			if hasVer {
+				ver = m.n("version")
+			}
+			return c.applyHardwareProfileSetting(m.s("profileId"), m.b("benchSkipped"), m.b("restoreDefaults"), hasVer, ver)
+		}
+		bad()
+	}
+	unavailable()
+	return nil
+}
+func (c *request) validateSettings(section string, v M, existing M) M {
+	if hasNewOrChangedSensitiveKey(v, existing) {
+		bad()
+	}
+	policyCheck(section, v)
+	switch section {
+	case "auth":
+		if v.n("adminIdle") < 10 || v.n("adminIdle") > 120 || v.n("defaultQuota") < 0 {
+			bad()
+		}
+	case "storage":
+		if v.has("packMiB") && (v.n("packMiB") < 1 || v.n("packMiB") > 16) || v.has("uploadDays") && (v.n("uploadDays") < 1 || v.n("uploadDays") > 30) {
+			bad()
+		}
+		if v.n("maxVersions") < 1 || v.n("maxVersions") > 100 || v.n("trashDays") < 1 || v.n("trashDays") > 365 {
+			bad()
+		}
+	case "links":
+		if v.n("defaultDays") < 1 || v.n("maxDays") < v.n("defaultDays") || v.n("maxDays") > 3650 {
+			bad()
+		}
+		if v.has("remindDays") && v["remindDays"] != nil && (v.n("remindDays") < 0 || v.n("remindDays") > 30) {
+			bad()
+		}
+		if v.has("visitDays") && (v.n("visitDays") < 1 || v.n("visitDays") > 365) {
+			bad()
+		}
+		if v.has("truncateIp") {
+			if _, ok := v["truncateIp"].(bool); !ok {
+				bad()
+			}
+		}
+		if v.has("roleExceptions") {
+			v["roleExceptions"] = validateLinkRoleExceptions(v["roleExceptions"])
+		}
+	case "captcha":
+		if routing, ok := v["routes"].(map[string]any); ok {
+			for scene, raw := range routing {
+				switch scene {
+				case "login", "email", "register", "reset", "unlock":
+				default:
+					bad()
+				}
+				name, ok := raw.(string)
+				if !ok {
+					bad()
+				}
+				if _, configured := captchaProviders[name]; !configured && name != "local" {
+					unavailable()
+				}
+			}
+		}
+		if v.s("mode") != "local" {
+			unavailable()
+		}
+	case "providers":
+		if v.b("enabled") {
+			if len(vendors) == 0 {
+				provider()
+			}
+		}
+		v = M{"enabled": v.b("enabled")}
+	case "media", "access", "backup", "audit":
+		c.super()
+	case "smtp":
+		if v.b("enabled") {
+			smtpConfig()
+		}
+		v = M{"enabled": v.b("enabled")}
+	case "site":
+		if v.s("siteName") == "" {
+			bad()
+		}
+	}
+	return v
+}
+func (c *request) dryRunValidateSettings(section string, v M) (ok bool, msg string, code string) {
+	defer func() {
+		if r := recover(); r != nil {
+			ok = false
+			switch p := r.(type) {
+			case problem:
+				msg, code = p.msg, p.code
+			case problemDetail:
+				msg, code = p.msg, p.code
+			default:
+				msg, code = "设置校验未通过", "invalid"
+			}
+		}
+	}()
+	c.validateSettings(section, v, c.settings(section))
+	return true, "", ""
+}
+func (c *request) save(section string, v M, version int64) M {
+	oldVals := c.settings(section)
+	v = c.validateSettings(section, v, oldVals)
+	if section == "providers" && !v.b("enabled") {
+		c.rows("delete from sessions where method not in ('password','email','totp');delete from challenges where purpose='totp' and payload not in ('password','email','')")
+		c.queueEvictNonLocalSessions("session_revoked")
+	}
+	if c.one("insert into history(section,actor,version,vals,after_vals,ip) select section,$2,version,vals,$4::jsonb,$5 from settings where section=$1 and version=$3 returning id", section, c.uid, version, jsonStr(v), c.auditIP()) == nil {
+		conflict()
+	}
+	saved := c.one(`update settings set vals=$2,version=version+1 where section=$1 returning version,vals "values"`, section, jsonStr(v))
+	diffs, _ := computeSettingDiff(section, oldVals, v)
+	changedKeys := make([]string, 0, len(diffs))
+	for _, d := range diffs {
+		changedKeys = append(changedKeys, d.s("key"))
+	}
+	c.auditWith("settings-update", section, "success", M{
+		"section":     section,
+		"fromVersion": version,
+		"toVersion":   saved.n("version"),
+		"changedKeys": changedKeys,
+	})
+	if section == "audit" && v.n("retentionDays") < oldVals.n("retentionDays") {
+		c.notifyRole("superadmin",
+			fmt.Sprintf("审计日志保留期限已从 %d 天缩短为 %d 天，超出新期限的记录将在下次定时清理时移除", oldVals.n("retentionDays"), v.n("retentionDays")))
+	}
+	return saved
+}
+func (c *request) manageUser(key, op string) any {
+	m := c.data
+	if key == "" {
+		if c.method == "GET" {
+			q := strings.TrimSpace(c.q("q"))
+			if utf8.RuneCountInString(q) > 100 {
+				bad()
+			}
+			status := c.q("status")
+			switch status {
+			case "", "active", "pending", "disabled":
+			default:
+				bad()
+			}
+			role := c.q("role")
+			switch role {
+			case "", "user", "admin", "superadmin":
+			default:
+				bad()
+			}
+			lim := int64(50)
+			if rawLim := c.q("limit"); rawLim != "" {
+				lim = number(rawLim)
+				if lim < 1 || lim > 200 {
+					bad()
+				}
+			}
+			page := int64(1)
+			if rawPage := c.q("page"); rawPage != "" {
+				page = number(rawPage)
+				if page < 1 {
+					bad()
+				}
+			}
+			offset := (page - 1) * lim
+			where := ` where ($1='' or strpos(lower(username),lower($1))>0 or strpos(lower(display_name),lower($1))>0 or strpos(lower(email),lower($1))>0)
+				and ($2='' or status=$2)
+				and ($3='' or role=$3)`
+			orderBy := ` order by (status='pending') desc, created desc, id asc`
+			if status == "pending" {
+				orderBy = ` order by created asc, id asc`
+			}
+			rows := c.rows("select "+userFields+" from users"+where+orderBy+" limit $4 offset $5", q, status, role, lim+1, offset)
+			hasMore := int64(len(rows)) > lim
+			if hasMore {
+				rows = rows[:lim]
+			}
+			total := c.one("select count(*) n from users"+where, q, status, role).n("n")
+			pendingCount := c.one("select count(*) n from users where status='pending'").n("n")
+			return M{
+				"items":        rows,
+				"total":        total,
+				"page":         page,
+				"limit":        lim,
+				"hasMore":      hasMore,
+				"pendingCount": pendingCount,
+			}
+		}
+		if c.method == "POST" {
+			role := fallback(m.s("role"), "user")
+			if role != "user" {
+				c.super()
+				if role != "admin" {
+					bad()
+				}
+			}
+			return c.create(role, "active")
+		}
+		bad()
+	}
+	u := c.user(key)
+	if c.method == "GET" {
+		return u
+	}
+	if key == c.uid {
+		deny()
+	}
+	if u.s("role") != "user" {
+		c.super()
+	}
+	switch c.method {
+	case "PATCH":
+		if m.has("expectedStatus") && m.s("expectedStatus") != u.s("status") {
+			failExtra(409, "conflict", "用户状态已变更，请刷新后重试", M{"status": u.s("status")})
+		}
+		if m.has("role") {
+			c.super()
+			c.recent()
+			if len(m) != 1 || !(m.s("role") == "admin" || m.s("role") == "user" || m.s("role") == "superadmin") {
+				bad()
+			}
+			c.rows("update users set role=$2 where id=$1", key, m.s("role"))
+		}
+		if m.has("status") {
+			switch m.s("status") {
+			case "active", "disabled", "pending":
+			default:
+				bad()
+			}
+			if m.has("expectedStatus") {
+				if c.one("update users set status=$2 where id=$1 and status=$3 returning id", key, m.s("status"), m.s("expectedStatus")) == nil {
+					failExtra(409, "conflict", "用户状态已变更，请刷新后重试", M{"status": u.s("status")})
+				}
+			} else {
+				c.rows("update users set status=$2 where id=$1", key, m.s("status"))
+			}
+		}
+		if m.has("status") || m.has("role") {
+			c.rows("delete from sessions where uid=$1", key)
+			c.rows("delete from challenges where subject=$1", key)
+			c.queueEvictUser(key, "auth_changed")
+		}
+		if m.has("poolId") {
+			c.super()
+			if pid := m.s("poolId"); pid != "" {
+				require(c.one("select id from pools where id=$1", pid))
+			}
+			c.rows("update users set pool=nullif($2,'') where id=$1", key, m.s("poolId"))
+		}
+		if m.has("quota") {
+			if c.role != "superadmin" {
+				c.recent()
+			}
+			if m.n("quota") < 0 {
+				bad()
+			}
+			c.rows("update users set quota=$2 where id=$1", key, m.n("quota"))
+		}
+		if m.s("displayName") != "" {
+			c.rows("update users set display_name=$2 where id=$1", key, m.s("displayName"))
+		}
+		return c.user(key)
+	case "DELETE":
+		if op == "avatar" {
+			return c.clearUserAvatar(key)
+		}
+		if op != "" {
+			bad()
+		}
+		c.recent()
+		oldAvatar := c.one("select avatar_id from users where id=$1", key).s("avatar_id")
+		c.rows("delete from users where id=$1", key)
+		c.queueEvictUser(key, "auth_changed")
+		c.scheduleRemoveAvatar(oldAvatar)
+		return nil
+	case "POST":
+		switch op {
+		case "approve":
+			if c.one("update users set status='active' where id=$1 and status='pending' returning id", key) == nil {
+				failExtra(409, "conflict", "该用户状态已变更，不再处于待审核状态", M{"status": u.s("status")})
+			}
+			c.rows("delete from sessions where uid=$1", key)
+			c.rows("delete from challenges where subject=$1", key)
+			c.queueEvictUser(key, "auth_changed")
+			c.audit("user-approve", key)
+			out := c.user(key)
+			out["decision"] = "approved"
+			return out
+		case "reject":
+			if c.one("update users set status='disabled' where id=$1 and status='pending' returning id", key) == nil {
+				failExtra(409, "conflict", "该用户状态已变更，不再处于待审核状态", M{"status": u.s("status")})
+			}
+			c.rows("delete from sessions where uid=$1", key)
+			c.rows("delete from challenges where subject=$1", key)
+			c.queueEvictUser(key, "auth_changed")
+			c.audit("user-reject", key)
+			out := c.user(key)
+			out["decision"] = "rejected"
+			return out
+		case "unlock":
+			c.rows("delete from login_attempts where subject=$1", key)
+			return nil
+		case "reset":
+			c.recent()
+			t := id()
+			c.rows("insert into challenges(digest,purpose,subject,expires) values($1,'reset-token',$2,now()+interval '30 minutes')", digest(t), key)
+			return M{"token": t, "url": publicOrigin() + "/reset?token=" + t}
+		case "clear-totp":
+			c.super()
+			c.recent()
+			c.rows("update users set totp='',recovery='[]' where id=$1", key)
+		case "revoke":
+		default:
+			bad()
+		}
+		c.rows("delete from sessions where uid=$1", key)
+		c.rows("delete from challenges where subject=$1", key)
+		c.queueEvictUser(key, "auth_changed")
+		return nil
+	}
+	bad()
+	return nil
+}

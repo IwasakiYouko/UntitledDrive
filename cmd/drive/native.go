@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+/*
+#cgo pkg-config: libpq libsodium
+#include <stdlib.h>
+#include <libpq-fe.h>
+#include <sodium.h>
+static const char* state(PGresult *r){return PQresultErrorField(r, PG_DIAG_SQLSTATE);}
+static int hashpass(char* dst, char* p, size_t n){
+ return crypto_pwhash_str_alg(dst,p,n,3,67108864,crypto_pwhash_ALG_ARGON2ID13);
+}
+*/
+import "C"
+import (
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+	"unsafe"
+)
+
+type db struct {
+	conn          *C.PGconn
+	pendingNotifs []notifSignal
+	pendingEvicts []evictSignal
+}
+
+func connect() *db {
+	host := os.Getenv("DRIVE_PG_SOCKET")
+	name := os.Getenv("DRIVE_PG_DATABASE")
+	port := fallback(os.Getenv("DRIVE_PG_PORT"), "5432")
+	if !filepath.IsAbs(host) || !regexp.MustCompile("^[a-zA-Z0-9_./-]+$").MatchString(host) || !regexp.MustCompile("^[a-zA-Z0-9_]+$").MatchString(name) || !regexp.MustCompile("^[0-9]{1,5}$").MatchString(port) || os.Getenv("PGSERVICE") != "" || os.Getenv("PGHOSTADDR") != "" {
+		fail(503, "database", "请指定独立 PostgreSQL 本地套接字目录、库名和端口")
+	}
+	str := C.CString("host=" + host + " port=" + port + " dbname=" + name + " connect_timeout=3 options='-csearch_path=drive,pg_catalog -cDateStyle=ISO -ctimezone=UTC -cstatement_timeout=30000 -clock_timeout=5000'")
+	defer C.free(unsafe.Pointer(str))
+	d := &db{conn: C.PQconnectdb(str)}
+	if C.PQstatus(d.conn) != C.CONNECTION_OK {
+		d.close()
+		fail(503, "database", "无法连接本地 PostgreSQL")
+	}
+	return d
+}
+func (d *db) close() { C.PQfinish(d.conn) }
+
+// Only the embedded migration has multiple statements. Runtime values always use parameters.
+func (d *db) rows(sql string, args ...any) []M {
+	s := C.CString(sql)
+	defer C.free(unsafe.Pointer(s))
+	var r *C.PGresult
+	if len(args) == 0 {
+		r = C.PQexec(d.conn, s)
+	} else {
+		a := make([]*C.char, len(args))
+		for i, x := range args {
+			if x != nil {
+				v := fmt.Sprint(x)
+				if strings.IndexByte(v, 0) >= 0 {
+					bad()
+				}
+				a[i] = C.CString(v)
+				defer C.free(unsafe.Pointer(a[i]))
+			}
+		}
+		r = C.PQexecParams(d.conn, s, C.int(len(a)), nil, &a[0], nil, nil, 0)
+	}
+	if r == nil {
+		fail(503, "database", "连接中断")
+	}
+	defer C.PQclear(r)
+	if st := C.PQresultStatus(r); st != C.PGRES_TUPLES_OK && st != C.PGRES_COMMAND_OK {
+		state := C.GoString(C.state(r))
+		switch state {
+		case "23505", "23503", "40001", "40P01":
+			conflict()
+		case "23514", "22P02", "22003":
+			bad()
+		}
+		log.Printf("PostgreSQL %s %s", state, strings.Split(C.GoString(C.PQresultErrorMessage(r)), "\n")[0])
+		fail(503, "database", "数据库操作失败")
+	}
+	out := []M{}
+	for i := C.int(0); i < C.PQntuples(r); i++ {
+		m := M{}
+		for j := C.int(0); j < C.PQnfields(r); j++ {
+			if C.PQgetisnull(r, i, j) != 0 {
+				continue
+			}
+			v := C.GoString(C.PQgetvalue(r, i, j))
+			var value any = v
+			switch C.PQftype(r, j) {
+			case 16:
+				value = v == "t"
+			case 20, 21, 23, 1700:
+				value = number(v)
+			case 1184:
+				t, e := time.Parse("2006-01-02 15:04:05Z07", v)
+				must(e)
+				value = t.UTC().Format(time.RFC3339Nano)
+			case 3802, 114:
+				value = decode([]byte(v))
+			}
+			m[C.GoString(C.PQfname(r, j))] = value
+		}
+		out = append(out, m)
+	}
+	return out
+}
+func (d *db) one(sql string, a ...any) M {
+	rows := d.rows(sql, a...)
+	if len(rows) == 0 {
+		return nil
+	}
+	return rows[0]
+}
+
+var hashSlots = make(chan struct{}, 2)
+
+func passwordOp(p, hash string) string {
+	select {
+	case hashSlots <- struct{}{}:
+		defer func() { <-hashSlots }()
+	case <-time.After(5 * time.Second):
+		fail(503, "busy", "请稍后再试")
+	}
+	pw := C.CString(p)
+	n := C.size_t(len(p))
+	defer C.free(unsafe.Pointer(pw))
+	defer C.sodium_memzero(unsafe.Pointer(pw), n)
+	if hash != "" {
+		h := C.CString(hash)
+		defer C.free(unsafe.Pointer(h))
+		if C.crypto_pwhash_str_verify(h, pw, C.ulonglong(n)) == 0 {
+			return hash
+		}
+		return ""
+	}
+	var buf [C.crypto_pwhash_STRBYTES]C.char
+	if C.hashpass(&buf[0], pw, n) != 0 {
+		fail(503, "busy", "内存不足")
+	}
+	return C.GoString(&buf[0])
+}
+func verify(p, hash string) bool { return hash != "" && passwordOp(p, hash) != "" }
+func init() {
+	if C.sodium_init() < 0 {
+		panic("libsodium unavailable")
+	}
+}

@@ -1,0 +1,544 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+// Profiles are operator owned. Never accept URLs, local paths or credentials in API bodies.
+type profile struct {
+	Driver, URL, User, Secret, Region, Pin, CA, Cert, Key, Mount string
+	Approved                                                     bool
+}
+
+var profiles = map[string]profile{}
+var simple = regexp.MustCompile("^[A-Za-z0-9_-]{1,100}$")
+
+func configFile(path string, v any) {
+	st, e := os.Lstat(path)
+	must(e)
+	if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 || st.Size() > 1<<20 {
+		deny()
+	}
+	buf, e := os.ReadFile(path)
+	must(e)
+	d := json.NewDecoder(bytes.NewReader(buf))
+	d.DisallowUnknownFields()
+	must(d.Decode(v))
+}
+func loadProfiles() {
+	if path := os.Getenv("DRIVE_POOLS"); path != "" {
+		configFile(path, &profiles)
+	}
+	for name, p := range profiles {
+		if !simple.MatchString(name) {
+			bad()
+		}
+		p.identity()
+	}
+}
+func (p profile) identity() string {
+	if p.Driver == "smb" || p.Driver == "nfs" {
+		if !filepath.IsAbs(p.Mount) || filepath.Clean(p.Mount) != p.Mount || p.Mount == "/" {
+			bad()
+		}
+		return digest(p.Mount)
+	}
+	u, e := url.Parse(p.URL)
+	if e != nil || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || !regexp.MustCompile(`^(/[a-zA-Z0-9_-]+)*$`).MatchString(u.Path) {
+		bad()
+	}
+	switch p.Driver {
+	case "sftp":
+		if u.Scheme != "sftp" || p.Pin == "" || u.Path == "" {
+			bad()
+		}
+	case "node":
+		if u.Scheme != "https" || p.Cert == "" || p.Key == "" || p.CA == "" {
+			bad()
+		}
+	case "s3", "webdav":
+		if u.Scheme != "https" || u.Path == "" {
+			bad()
+		}
+		if p.Driver == "s3" && !simple.MatchString(p.Region) {
+			bad()
+		}
+	default:
+		bad()
+	}
+	return digest(p.URL)
+}
+func (d *db) nodeApproved(ref, endpoint string) bool {
+	return d.one("select id from node_enrollments where profile=$1 and endpoint=$2 and status='approved'", ref, endpoint) != nil
+}
+func (d *db) remote(pool string) (profile, bool) {
+	x := require(d.one("select driver,profile,endpoint_id from pools where id=$1", pool))
+	if x.s("driver") == "local" {
+		return profile{}, false
+	}
+	p, ok := profiles[x.s("profile")]
+	if !ok || !p.Approved || p.Driver != x.s("driver") || p.identity() != x.s("endpoint_id") {
+		fail(503, "profile", "远端配置已变更或暂停")
+	}
+	if p.Driver == "node" && !d.nodeApproved(x.s("profile"), p.URL) {
+		fail(503, "profile", "节点未批准或已撤销")
+	}
+	return p, true
+}
+func (d *db) tryRemote(pool string) (p profile, ok bool) {
+	defer func() {
+		if recover() != nil {
+			p, ok = profile{}, false
+		}
+	}()
+	return d.remote(pool)
+}
+func (d *db) drivers() []M {
+	rows := []M{{"id": "local", "driver": "local", "available": true, "firstRelease": true}}
+	names := []string{}
+	for k := range profiles {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, key := range names {
+		p := profiles[key]
+		avail := p.Approved && (p.Driver != "node" || d.nodeApproved(key, p.URL))
+		rows = append(rows, M{"id": "profile-" + key, "name": p.Driver + " / " + key, "driver": p.Driver, "available": avail, "firstRelease": true})
+	}
+	for i, k := range []string{"webdav", "sftp", "smb", "nfs", "s3", "node", "rclone", "azure", "ftps", "gcs"} {
+		rows = append(rows, M{"driver": k, "available": false, "firstRelease": i < 6})
+	}
+	return rows
+}
+func (p profile) mounted() *os.Root {
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(p.Mount, &stat); err != nil || !mountMagicOK(p.Driver, int64(stat.Type)) {
+		fail(503, "mount", "共享目录未正确挂载")
+	}
+	r, e := os.OpenRoot(p.Mount)
+	if e != nil {
+		fail(503, "mount", "共享目录未正确挂载")
+	}
+	return r
+}
+var remoteExec = execCurlTransfer
+
+func execCurlTransfer(p profile, op, key string, src *os.File, dst io.Writer) (string, int) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	args := []string{"--disable", "--config", "-", "--silent", "--fail", "--noproxy", "*", "--connect-timeout", "5", "--max-time", "880", "--proto", "=https,sftp"}
+	target := p.URL + "/" + key
+	switch p.Driver {
+	case "sftp":
+		args = append(args, "--hostpubsha256", p.Pin)
+		if op == "DELETE" {
+			u, _ := url.Parse(target)
+			args = append(args, "--quote", "rm "+u.Path, "--head")
+			target = p.URL + "/"
+		}
+	case "s3":
+		args = append(args, "--aws-sigv4", "aws:amz:"+p.Region+":s3")
+	case "node":
+		args = append(args, "--cert", p.Cert, "--key", p.Key)
+	}
+	if p.CA != "" {
+		args = append(args, "--cacert", p.CA)
+	}
+	switch op {
+	case "PUT":
+		args = append(args, "--upload-file", "/proc/self/fd/3")
+		if p.Driver != "sftp" {
+			args = append(args, "--header", "If-None-Match: *")
+		}
+	case "DELETE":
+		if p.Driver != "sftp" {
+			args = append(args, "--request", "DELETE")
+		}
+	}
+	args = append(args, "--write-out", "%{stderr}%{response_code}")
+	cmd := exec.CommandContext(ctx, "curl", append(args, "--url", target)...)
+	cmd.Env = []string{"HOME=/nonexistent", "LC_ALL=C"}
+	if src != nil {
+		cmd.ExtraFiles = []*os.File{src}
+	}
+	if p.User != "" {
+		if strings.ContainsAny(p.User+p.Secret, "\r\n\x00") || strings.Contains(p.User, ":") {
+			bad()
+		}
+		cmd.Stdin = strings.NewReader(fmt.Sprintf("user = %q\n", p.User+":"+p.Secret))
+	}
+	cmd.Stdout = dst
+	var status bytes.Buffer
+	cmd.Stderr = &status
+	code := 0
+	if err := cmd.Run(); err != nil {
+		code = -1
+		if cmd.ProcessState != nil {
+			code = cmd.ProcessState.ExitCode()
+		}
+	}
+	return strings.TrimSpace(status.String()), code
+}
+
+func (p profile) transferStatus(op, key string, src *os.File, dst io.Writer) (string, int) {
+	if (op != "GET" && op != "PUT" && op != "DELETE") || !simple.MatchString(key) {
+		bad()
+	}
+	if p.Driver == "smb" || p.Driver == "nfs" {
+		root := p.mounted()
+		defer root.Close()
+		switch op {
+		case "GET":
+			f, e := root.Open(key)
+			must(e)
+			defer f.Close()
+			_, e = io.Copy(dst, f)
+			must(e)
+		case "PUT":
+			f, e := root.OpenFile(key, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			must(e)
+			defer f.Close()
+			_, e = io.Copy(f, src)
+			must(e)
+			must(f.Sync())
+		case "DELETE":
+			if e := root.Remove(key); e != nil && !os.IsNotExist(e) {
+				must(e)
+			}
+		default:
+			bad()
+		}
+		return "200", 0
+	}
+	return p.guardCheck(func() (string, int) {
+		return remoteExec(p, op, key, src, dst)
+	})
+}
+
+func remoteDeleteAccepted(driver, status string, code int) bool {
+	return driver != "sftp" && code == 0 && status == "202"
+}
+
+func remoteDeleteCompleted(driver, status string, code int) bool {
+	if code != 0 {
+		return false
+	}
+	if driver == "sftp" {
+		return true
+	}
+	return status == "200" || status == "204"
+}
+
+func (p profile) transfer(op, key string, src *os.File, dst io.Writer) {
+	status, code := p.transferStatus(op, key, src, dst)
+	if op == "DELETE" {
+		if remoteDeleteAccepted(p.Driver, status, code) {
+			fail(503, "remote_accepted", "远端删除仅异步受理，尚未确认完成，已保留账目待核")
+		}
+		if !remoteDeleteCompleted(p.Driver, status, code) {
+			fail(503, "remote", "远端删除未确认完成，已保留账目待核")
+		}
+		return
+	}
+	if code != 0 || p.Driver != "sftp" && !strings.HasPrefix(status, "2") {
+		fail(503, "remote", "远端传输失败")
+	}
+}
+
+type boundedWriter struct {
+	w    io.Writer
+	left int64
+}
+
+func (b *boundedWriter) Write(v []byte) (int, error) {
+	if int64(len(v)) > b.left {
+		return 0, io.ErrShortWrite
+	}
+	n, e := b.w.Write(v)
+	b.left -= int64(n)
+	return n, e
+}
+func (p profile) read(key string, size int64, hash string, w io.Writer) {
+	h := sha256.New()
+	b := &boundedWriter{io.MultiWriter(h, w), size}
+	p.transfer("GET", key, nil, b)
+	if b.left != 0 || fmt.Sprintf("%x", h.Sum(nil)) != hash {
+		fail(503, "integrity", "远端回读校验失败")
+	}
+}
+func (p profile) probe() {
+	value := id()
+	key := "probe-" + id()
+	tmp, e := os.CreateTemp(bulk.Name(), ".probe-")
+	must(e)
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	_, e = tmp.WriteString(value)
+	must(e)
+	_, e = tmp.Seek(0, 0)
+	must(e)
+	p.transfer("PUT", key, tmp, io.Discard)
+	defer p.transfer("DELETE", key, nil, io.Discard)
+	p.read(key, int64(len(value)), digest(value), io.Discard)
+}
+func (d *db) probeLocalWrite(pool string) {
+	value := id()
+	name := pool + "/.probe-" + id()
+	f, e := bulk.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if e != nil {
+		if errors.Is(e, os.ErrPermission) || errors.Is(e, syscall.EROFS) {
+			fail(503, "storage", "存储池目录不可写，请检查挂载选项与目录权限")
+		}
+		must(e)
+	}
+	removed := false
+	defer func() {
+		_ = f.Close()
+		if !removed {
+			_ = bulk.Remove(name)
+		}
+	}()
+	_, e = f.WriteString(value)
+	must(e)
+	must(f.Sync())
+	_, e = f.Seek(0, 0)
+	must(e)
+	got, e := io.ReadAll(io.LimitReader(f, int64(len(value)+1)))
+	must(e)
+	if string(got) != value || digest(string(got)) != digest(value) {
+		fail(503, "integrity", "存储池探测回读校验失败")
+	}
+	must(f.Close())
+	must(bulk.Remove(name))
+	removed = true
+}
+func (d *db) probeLocal(pool string) string {
+	p := require(d.one("select status from pools where id=$1", pool))
+	if p.s("status") != "active" {
+		return "skipped_readonly"
+	}
+	d.probeLocalWrite(pool)
+	return "passed"
+}
+func (d *db) verifyPoolActivation(pool, driver string) {
+	d.checkPool(pool, false)
+	if driver == "local" {
+		d.probeLocalWrite(pool)
+		return
+	}
+	p, _ := d.remote(pool)
+	if d.one("select endpoint from remote_health where endpoint=$1 and halted", p.identity()) != nil {
+		fail(503, "authorization_required", "远端已暂停，请更新授权后手动重试")
+	}
+	d.marker(p, pool)
+	p.probe()
+}
+func (d *db) probePool(pool string) string {
+	d.checkPool(pool, false)
+	if p, ok := d.remote(pool); ok {
+		d.marker(p, pool)
+		if d.one("select status from pools where id=$1", pool).s("status") != "active" {
+			return "skipped_readonly"
+		}
+		p.probe()
+		return "passed"
+	}
+	return d.probeLocal(pool)
+}
+func (d *db) registerPool(key, name, driver string, budget, weight int64) {
+	if driver == "local" {
+		d.addPool(key, name, budget, weight)
+		return
+	}
+	ref, ok := strings.CutPrefix(driver, "profile-")
+	p := profiles[ref]
+	if !ok || !p.Approved {
+		unavailable()
+	}
+	if p.Driver == "node" && !d.nodeApproved(ref, p.URL) {
+		fail(503, "profile", "节点未完成登记审批或已撤销")
+	}
+	if budget <= 0 {
+		bad()
+	}
+	p.probe()
+	d.addPool(key, name, budget, weight)
+	d.rows("update pools set driver=$1,profile=$2,endpoint_id=$3 where id=$4", p.Driver, ref, p.identity(), key)
+	f, e := bulk.Open(key + "/.drive")
+	must(e)
+	defer f.Close()
+	p.transfer("PUT", "drive-"+key, f, io.Discard)
+	d.probePool(key)
+}
+func (d *db) marker(p profile, pool string) {
+	m := require(d.one("select marker from pools where id=$1", pool)).s("marker")
+	p.read("drive-"+pool, int64(len(m)), digest(m), io.Discard)
+}
+func (d *db) fetch(pool, obj string) {
+	p, remote := d.remote(pool)
+	if !remote {
+		missing()
+	}
+	t := require(d.one("select b.size,b.hash,t.remote_name from transfers t join blobs b on t.object=b.id where t.pool=$1 and t.object=$2 and t.status='done'", pool, obj))
+	d.marker(p, pool)
+	tmp := pool + "/" + id()
+	f, e := bulk.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	must(e)
+	defer f.Close()
+	defer bulk.Remove(tmp)
+	p.read(t.s("remote_name"), t.n("size"), t.s("hash"), f)
+	must(f.Sync())
+	must(bulk.Rename(tmp, pool+"/"+obj))
+	syncPool(pool)
+}
+func (d *db) push() {
+	t := d.one("select t.*,b.size,b.hash from transfers t join blobs b on b.id=t.object join pools p on p.id=t.pool where p.status='active' and not exists(select from remote_health h where h.endpoint=p.endpoint_id and halted) and (p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id)) and t.status='queued' and retry_at<=now() order by retry_at limit 1 for update of t skip locked")
+	if t == nil {
+		return
+	}
+	pool, obj := t.s("pool"), t.s("object")
+	defer func() {
+		if recover() != nil {
+			d.rows("update transfers set attempts=attempts+1,status=case when attempts>=2 or exists(select from pools p join remote_health h on h.endpoint=p.endpoint_id where p.id=$1 and h.halted) then 'failed' else 'queued' end,retry_at=now()+make_interval(secs=>30*(attempts+1)+random()*20),updated=now() where pool=$1 and object=$2", pool, obj)
+		}
+	}()
+	d.checkPool(pool, true)
+	p, _ := d.remote(pool)
+	d.marker(p, pool)
+	f, e := bulk.Open(pool + "/" + obj)
+	must(e)
+	defer f.Close()
+	key := t.s("remote_name")
+	if t.n("attempts") > 0 {
+		key = id()
+	}
+	p.transfer("PUT", key, f, io.Discard)
+	p.read(key, t.n("size"), t.s("hash"), io.Discard)
+	d.rows("update transfers set remote_name=$3,status='done',updated=now() where pool=$1 and object=$2", pool, obj, key)
+}
+func (d *db) checkRemoteMarker(p profile, pool string) {
+	defer func() {
+		if v := recover(); v != nil {
+			panic(poolError{v})
+		}
+	}()
+	d.marker(p, pool)
+}
+
+func (d *db) discardRemote(pool, obj string) {
+	t := d.one("select * from transfers where pool=$1 and object=$2 for update", pool, obj)
+	if t == nil {
+		return
+	}
+	if t.s("status") == "done" {
+		p, _ := d.remote(pool)
+		d.checkRemoteMarker(p, pool)
+		p.transfer("DELETE", t.s("remote_name"), nil, io.Discard)
+	}
+	d.rows("delete from transfers where pool=$1 and object=$2", pool, obj)
+}
+
+// A separate connection records a refusal even when the caller rolls back.
+// One advisory lock serializes authentication to the same endpoint.
+func (p profile) guardCheck(run func() (string, int)) (string, int) {
+	key := p.identity()
+	d := connect()
+	defer d.close()
+	d.rows("select pg_advisory_lock(hashtextextended($1, 983))", key)
+	if d.one("select endpoint from remote_health where endpoint=$1 and halted", key) != nil {
+		fail(503, "authorization_required", "远端已暂停，请更新授权后手动重试")
+	}
+	status, code := run()
+	reason := ""
+	switch {
+	case code == 51 || code == 60 || code == 90 || code == 35:
+		reason = "certificate"
+	case status == "401" || status == "403" || code == 67 || code == 79 || code == 9 || code == 52 || code == 56:
+		reason = "authorization"
+	}
+	if reason != "" {
+		d.rows("begin")
+		d.rows("insert into remote_health(endpoint,halted,reason) values($1,true,$2) on conflict(endpoint) do update set halted=true,reason=excluded.reason,updated=now()", key, reason)
+		d.rows("insert into remote_denials(endpoint) values($1)", key)
+		d.rows("insert into audit(actor,action,target) values('system',$1,$2)", "remote-"+reason, key)
+		d.rows("commit")
+		fail(503, "authorization_required", "远端拒绝访问或证书验证失败，已暂停自动重连")
+	}
+	return status, code
+}
+func (p profile) resume(confirm bool) {
+	key := p.identity()
+	d := connect()
+	defer d.close()
+	d.rows("select pg_advisory_lock(hashtextextended($1, 983))", key)
+	if d.one("select endpoint from remote_health where endpoint=$1 and halted", key) == nil {
+		return
+	}
+	if !confirm {
+		fail(409, "confirmation", "远端曾拒绝授权，请检查凭据后明确确认重试")
+	}
+	x := d.one("select count(*) filter(where created>now()-interval '15 minutes') short,count(*) daily from remote_denials where endpoint=$1 and created>now()-interval '24 hours'", key)
+	if x.n("short") >= 3 || x.n("daily") >= 10 {
+		fail(429, "cooldown", "远端登录冷却中")
+	}
+	d.rows("update remote_health set halted=false,reason='',updated=now() where endpoint=$1", key)
+}
+
+// Remote I/O must not stall expiration or trash cleanup. Claim one object
+// per transaction. PostgreSQL releases the row lock if the process exits.
+func transferWorker() {
+	var active atomic.Int32
+	for range time.Tick(3 * time.Second) {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					fmt.Println("transfer scheduler", r)
+				}
+			}()
+			if len(profiles) == 0 {
+				return
+			}
+			d := connect()
+			defer d.close()
+			workers := min(8, d.settings("performance").n("workers"))
+			capacity := workers - int64(active.Load())
+			if capacity <= 0 {
+				return
+			}
+			n := d.one("select count(*) n from (select 1 from transfers t join pools p on p.id=t.pool where p.status='active' and not exists(select from remote_health h where h.endpoint=p.endpoint_id and halted) and (p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id)) and t.status='queued' and t.retry_at<=now() limit $1) x", capacity).n("n")
+			for range n {
+				active.Add(1)
+				go func() {
+					defer active.Add(-1)
+					defer func() {
+						if r := recover(); r != nil {
+							fmt.Println("transfer", r)
+						}
+					}()
+					task := connect()
+					defer task.close()
+					task.rows("begin")
+					task.push()
+					task.rows("commit")
+				}()
+			}
+		}()
+	}
+}

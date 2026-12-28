@@ -1,0 +1,814 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import {supported} from './channels'
+import {api,id,list,patch,post,query,response,type Data} from './api'
+import {btn,card,copy,date,div,empty,facts,fail,field,form,h,hint,input,labels,link,load,message,modal,row,select,size,state,statusName,t,title,toast,type Child} from './ui'
+
+const backupPath='/admin/backup'
+export const limits:Record<string,[number,number]>={
+ workers:[1,8],adminIdle:[10,120],loginChallenge:[1,50],loginLock:[1,50],lockMinutes:[1,1440],maxVersions:[1,100],
+ trashDays:[1,365],uploadDays:[1,30],packMiB:[1,16],defaultDays:[1,3650],maxDays:[1,3650],remindDays:[0,30],visitDays:[1,365],retentionDays:[90,1095],height:[144,2160],intervalHours:[1,168],retainDays:[1,365]
+}
+export const settingLabels={
+ uploadDays:'未完成上传最长保留天数|Upload session limit (days)|未完了アップロード保持日数',
+ packMiB:'小文件打包阈值（MiB）|Small-file pack threshold (MiB)|小ファイル梱包しきい値（MiB）',
+ intervalHours:'备份间隔（小时）|Backup interval (hours)|バックアップ間隔（時間）',
+ retainDays:'保留天数|Retention (days)|保持日数',
+ monthlyBytes:'每月流量上限（字节）|Monthly transfer limit (bytes)|月間上限（バイト）',
+ bytesPerSecond:'每秒传输上限（字节）|Bytes per second|速度上限（バイト/秒）',
+ blockHotlink:'阻止外站引用|Block hotlinks|外部サイトからの参照を禁止',
+ visitDays:'访问记录保留天数|Visit log retention (days)|アクセス記録の保持日数',
+ remindDays:'到期前站内提醒天数（0 关闭，出厂 1 天）|Expiry reminder lead time (days; 0 = off, default 1)|期限前リマインダー日数（0 で無効・既定 1 日）',
+ roleExceptions:'按角色有效期例外|Role lifetime exceptions|権限別の有効期限例外',
+ truncateIp:'截断访问 IP（IPv4 仅存前三段 / IPv6 仅存前 48 位）|Truncate visit IP (IPv4 /24, IPv6 /48)|アクセスIPを短縮保存（IPv4 /24・IPv6 /48）',
+ loginChallenge:'触发验证的失败次数|Failures before challenge|認証が必要になる失敗回数',
+ loginLock:'触发锁定的失败次数|Failures before lockout|ロックまでの失敗回数',
+ lockMinutes:'锁定时长（分钟）|Lockout (minutes)|ロック時間（分）',
+ office:'将办公文档隔离转换为 PDF|Convert Office files to PDF in isolation|隔離環境で文書をPDFに変換',
+ officeMaxBytes:'Office 在线预览大小上限（默认 100 MiB）|Office preview max file size (default 100 MiB)|Office プレビュー上限サイズ（既定 100 MiB）',
+ height:'视频转码高度（像素）|Video height (pixels)|動画の高さ（ピクセル）',
+ cacheBytes:'预览缓存上限|Preview cache limit|プレビューキャッシュ上限'
+}
+ export function checkPolicy(section:string,v:Data){
+  if(section==='auth'&&v.loginChallenge>v.loginLock)throw Error(t('触发验证的次数不能多于锁定次数。|Challenge before locking the account.|認証回数はロック回数以下にしてください。'))
+  if(section==='links'){
+   if(v.defaultDays>v.maxDays)throw Error(t('默认天数不能超过最大天数。|Default duration exceeds the limit.|既定日数が上限を超えています。'))
+   if(typeof v.remindDays==='number'&&(v.remindDays<0||v.remindDays>30))throw Error(t('到期前提醒天数须为 0 至 30 之间的整数。|Reminder lead time must be an integer between 0 and 30 days.|リマインダー日数は 0〜30 の整数で指定してください。'))
+   if(v.roleExceptions&&typeof v.roleExceptions==='object'){
+    for(const [rk,rv] of Object.entries(v.roleExceptions as Data)){
+     if(!['admin','superadmin'].includes(rk))throw Error(t('仅支持为普通管理员或超级管理员设置角色例外。|Role exceptions support admin and superadmin only.|権限別例外は管理者・最高管理者のみ指定できます。'))
+     if(rv&&typeof rv==='object'&&rv.maxDays!=null){
+      const d=Number(rv.maxDays)
+      if(!Number.isSafeInteger(d)||d<1||d>3650)throw Error(t('角色例外最长期限须为 1 至 3650 之间的整数。|Role exception max days must be an integer between 1 and 3650.|権限別例外の最大日数は 1〜3650 の整数で指定してください。'))
+     }
+    }
+   }
+  }
+  if(section==='media'&&typeof v.officeMaxBytes==='number'&&(v.officeMaxBytes<1048576||v.officeMaxBytes>268435456))throw Error(t('Office 在线预览上限须在 1 MiB 至 256 MiB 之间。|Office preview size limit must be between 1 MiB and 256 MiB.|Office プレビュー上限は 1 MiB ～ 256 MiB の範囲で指定してください。'))
+  for(const n of Object.values(v))if(typeof n==='number'&&!Number.isSafeInteger(n))throw Error(t('请使用有效整数。|Enter a valid integer.|有効な整数を入力してください。'))
+ }
+export function backups(signal?:AbortSignal){
+ const area=div(),listBox=div(),guide=card(),autoBar=row(),pollStatus=hint('')
+ listBox.setAttribute('role','radiogroup')
+ listBox.setAttribute('aria-label',t('选择备份快照以查看恢复说明|Select a backup snapshot to view recovery instructions|復旧手順を確認するスナップショットを選択'))
+ guide.classList.add('snapGuide')
+ autoBar.classList.add('autoBar')
+ autoBar.hidden=true
+ let timer=0,disposed=false,loadedOnce=false,autoPaused=false,requestSeq=0
+ let selectedId='',snapshots:Data[]=[]
+ const states:Data={queued:'已排队|Queued|待機中',ready:'可用|Ready|利用可能',failed:'失败|Failed|失敗',running:'备份中|Running|実行中'}
+ const recoveryHints=()=>[
+  hint('请让服务器管理员在全新空实例上校验并恢复此快照。恢复后共享链接会失效，邮件和第三方登录需要重新开启。|Ask the server administrator to verify and restore this snapshot on an empty instance. Links expire and email and external sign-in must be re-enabled.|新しい空の環境で管理者が検証・復元してください。共有リンクは無効になり、メールと外部ログインの再設定が必要です。'),
+  hint('需要空数据库和空文件目录。请事先保管原主密钥，恢复后检查文件一致性。|Use an empty database and file directory. Keep the original master key separately and check file consistency after recovery.|空のデータベースと保存先が必要です。元のマスターキーを別に保管し、復旧後に整合性を確認してください。')
+ ]
+ const clearTimer=()=>{if(timer){clearTimeout(timer);timer=0}}
+ const hasActiveJobs=()=>snapshots.some(r=>r.status==='queued'||r.status==='running')
+ const schedulePoll=()=>{
+  clearTimer()
+  if(disposed||autoPaused||!hasActiveJobs())return
+  timer=window.setTimeout(()=>{
+   timer=0
+   if(!disposed&&!autoPaused&&area.isConnected)void update(true)
+  },15000)
+ }
+ const pauseBtn=btn('',()=>{
+  autoPaused=!autoPaused
+  if(autoPaused){
+   clearTimer()
+   requestSeq++
+   renderAutoBar()
+  }else{
+   renderAutoBar()
+   void update(false)
+  }
+ },'outline')
+ const renderAutoBar=()=>{
+  const active=hasActiveJobs()
+  autoBar.hidden=!active
+  if(!active){autoPaused=false;clearTimer();return}
+  pollStatus.textContent=t(autoPaused
+   ?'已暂停本页自动刷新（服务端备份任务继续运行，可随时手动刷新）|Auto-refresh paused (server backup continues; refresh manually anytime)|自動更新を一時停止中（サーバー側の処理は継続・手動更新可能）'
+   :'存在进行中的备份，每 15 秒自动刷新本页状态（暂停不影响服务端任务）|Active backup in progress; refreshing every 15s (pausing does not affect server tasks)|処理中のバックアップを15秒ごとに自動更新中（一時停止してもサーバー処理には影響しません）')
+  pauseBtn.textContent=t(autoPaused?'继续自动刷新|Resume auto-refresh|自動更新を再開':'暂停自动刷新|Pause auto-refresh|自動更新を一時停止')
+  pauseBtn.setAttribute('aria-pressed',autoPaused?'true':'false')
+ }
+ autoBar.append(pollStatus,pauseBtn)
+ const snapshotCard=(sid:string)=>{
+  for(const node of listBox.children){
+   if(node instanceof HTMLElement&&node.dataset.snapshotId===sid)return node
+  }
+  return null
+ }
+ const focusSnapshot=(sid:string,role:'pick'|'verify'|'recovery'='pick')=>{
+  const cardEl=sid?snapshotCard(sid):null
+  const target=cardEl?.querySelector<HTMLElement>(`[data-snap-role="${role}"]`)||cardEl?.querySelector<HTMLElement>('[data-snap-role="pick"]')
+  if(!target)return false
+  target.focus()
+  return true
+ }
+ const renderGuide=()=>{
+  const activeEl=document.activeElement instanceof HTMLElement?document.activeElement:null
+  const guideRole=activeEl&&guide.contains(activeEl)?activeEl.dataset.guideRole||'':''
+  if(!selectedId){
+   guide.replaceChildren(
+    title('已选快照恢复说明|Selected snapshot recovery instructions|選択中スナップショットの復旧手順'),
+    hint('未选择快照。请在上方列表中选择一条状态为「可用」的快照以查看恢复说明并复制其编号；恢复仅支持服务器端命令执行，网页不触发恢复。|No snapshot selected. Select a "Ready" snapshot above to view recovery instructions and copy its ID. Restore runs on the server CLI only.|未選択です。上の一覧から「利用可能」なスナップショットを選択すると復旧手順とIDが表示されます（復元はサーバーコマンドのみ）。')
+   )
+   return
+  }
+  const chosen=snapshots.find(x=>String(x.id)===selectedId)
+  if(!chosen){
+   const alertBox=h('p','error snapAlert',t('先前所选快照已不在当前列表中（可能已被清理）。已禁止复制该编号，请重新选择可用快照。|The previously selected snapshot is no longer in the list. Copying is disabled; select another ready snapshot.|選択していたスナップショットは一覧にありません（整理された可能性があります）。誤コピー防止のためコピーを無効化しました。別項目を選択してください。'))
+   alertBox.setAttribute('role','alert')
+   const clearBtn=btn('清除失效选择|Clear selection|選択をクリア',()=>{selectedId='';renderGuide();renderList();refreshBtn.focus()},'outline')
+   clearBtn.dataset.guideRole='clear'
+   guide.replaceChildren(
+    title('所选快照已失效|Selected snapshot unavailable|選択中のスナップショットは無効です'),
+    alertBox,
+    h('code','wrap',selectedId),
+    row(clearBtn)
+   )
+   if(guideRole)clearBtn.focus()
+   return
+  }
+  if(chosen.status!=='ready'){
+   const stLabel=t(states[chosen.status]||String(chosen.status||''))
+   const alertBox=h('p','error snapAlert',t('所选快照当前状态为「|Selected snapshot is currently "|選択中のスナップショットは現在「')+stLabel+t('」，不可用于恢复说明复制。请等待其变为可用或改选其他可用快照。|", so copying for recovery is disabled. Wait until ready or choose another ready snapshot.|」のため復旧用IDをコピーできません。利用可能になるまで待つか別項目を選択してください。'))
+   alertBox.setAttribute('role','alert')
+   const clearBtn=btn('清除选择|Clear selection|選択解除',()=>{selectedId='';renderGuide();renderList();refreshBtn.focus()},'outline')
+   clearBtn.dataset.guideRole='clear'
+   guide.replaceChildren(
+    title('所选快照暂不可用|Selected snapshot not ready|選択中のスナップショットは利用不可です'),
+    alertBox,
+    row(h('strong','wrap',date(chosen.createdAt)),hint(stLabel),hint(size(chosen.size))),
+    chosen.error&&h('p','error',String(chosen.error)),
+    h('code','wrap',String(chosen.id)),
+    row(clearBtn)
+   )
+   if(guideRole)clearBtn.focus()
+   return
+  }
+  const sid=String(chosen.id)
+  const copyBtn=btn('复制快照编号|Copy snapshot ID|IDをコピー',()=>copy(sid),'primary')
+  copyBtn.dataset.guideRole='copy'
+  const clearBtn=btn('取消选择|Clear selection|選択解除',()=>{const prev=selectedId;selectedId='';renderGuide();renderList();if(!focusSnapshot(prev,'pick'))refreshBtn.focus()},'outline')
+  clearBtn.dataset.guideRole='clear'
+  guide.replaceChildren(
+   row(title('已选快照恢复说明|Selected snapshot recovery instructions|選択中スナップショットの復旧手順'),h('span','stateTag','✓ '+t('已选快照|Selected|選択中'))),
+   row(h('strong','wrap',date(chosen.createdAt)),hint(states[chosen.status]||chosen.status),hint(size(chosen.size)),hint(chosen.verifiedAt?t('上次校验|Last verified|最終検証')+' · '+date(chosen.verifiedAt):t('尚未记录校验时间|Not yet verified|未検証'))),
+   ...recoveryHints(),
+   h('code','wrap',sid),
+   row(copyBtn,clearBtn)
+  )
+  if(guideRole){
+   const next=guide.querySelector<HTMLElement>(`[data-guide-role="${guideRole}"]`)||copyBtn
+   next.focus()
+  }
+ }
+ const selectSnapshot=(sid:string)=>{
+  selectedId=sid
+  renderGuide()
+  renderList()
+  focusSnapshot(sid,'pick')
+ }
+ const renderList=()=>{
+  const activeEl=document.activeElement instanceof HTMLElement?document.activeElement:null
+  const activeCard=activeEl&&listBox.contains(activeEl)?activeEl.closest<HTMLElement>('[data-snapshot-id]'):null
+  const focusedId=activeCard?.dataset.snapshotId||''
+  const focusedRole=(activeEl?.dataset.snapRole as 'pick'|'verify'|'recovery'|undefined)||'pick'
+  if(!snapshots.length){
+   listBox.replaceChildren(hint('暂无备份快照记录。若已配置独立备份目录并开启定期备份，后台将按计划生成快照，也可点击上方「立即备份」立即排队。|No snapshots yet. Once a separate backup directory is configured and scheduled backups are enabled, snapshots will run automatically or via Back up now.|スナップショットはまだありません。独立バックアップ先を設定して定期バックアップを有効にすると自動実行され、「今すぐバックアップ」でもキュー投入できます。'))
+   if(focusedId)(guide.querySelector<HTMLElement>('[data-guide-role]')||refreshBtn).focus()
+   return
+  }
+  const nodes=snapshots.map(r=>{
+   const sid=String(r.id),ready=r.status==='ready',isSelected=ready&&selectedId===sid
+   const statusText=states[r.status]||String(r.status||'')
+   const pick=btn(isSelected?'✓ 已选用于恢复说明|✓ Selected for recovery|✓ 復旧手順用に選択中':'○ 选择查看恢复说明|○ Select for recovery|○ 復旧手順用に選択',()=>{if(!ready)return;selectSnapshot(sid)},'snapPick '+(isSelected?'selected':'outline'))
+   pick.setAttribute('role','radio')
+   pick.setAttribute('aria-checked',isSelected?'true':'false')
+   pick.dataset.snapRole='pick'
+   pick.addEventListener('click',e=>e.stopPropagation())
+   pick.addEventListener('keydown',e=>{
+    if(!['ArrowDown','ArrowUp','ArrowRight','ArrowLeft','Home','End'].includes(e.key))return
+    const picks=Array.from(listBox.querySelectorAll<HTMLButtonElement>('[data-snap-role="pick"]'))
+    const idx=picks.indexOf(pick)
+    if(idx<0||!picks.length)return
+    e.preventDefault()
+    const next=e.key==='Home'?0:e.key==='End'?picks.length-1:(idx+(e.key==='ArrowDown'||e.key==='ArrowRight'?1:-1)+picks.length)%picks.length
+    picks[next]?.focus()
+   })
+   const verify=btn('校验|Verify|検証',async()=>{
+    const result=await post(backupPath+'/'+id(sid)+'/verify')
+    if(!result.verified)throw Error(t('校验未通过|Verification failed|検証失敗'))
+    toast(t('校验通过|Verified|検証済み')+' · '+size(result.size))
+    await update(false)
+   },'outline')
+   verify.dataset.snapRole='verify'
+   verify.addEventListener('click',e=>e.stopPropagation())
+   const recovery=btn('恢复说明|Recovery instructions|復旧手順',()=>{
+    modal('恢复到空实例|Restore to an empty instance|空のインスタンスに復旧',
+     row(h('strong','wrap',date(r.createdAt)),hint(statusText),hint(size(r.size)),hint(r.verifiedAt?t('上次校验|Last verified|最終検証')+' · '+date(r.verifiedAt):t('尚未记录校验时间|Not yet verified|未検証'))),
+     ...recoveryHints(),
+     h('code','wrap',sid),btn('复制快照编号|Copy snapshot ID|IDをコピー',()=>copy(sid)))
+   })
+   recovery.dataset.snapRole='recovery'
+   recovery.addEventListener('click',e=>e.stopPropagation())
+   const selBadge=isSelected?h('span','stateTag','✓ '+t('已选|Selected|選択中')):null
+   const snapCard=card(
+    row(title(date(r.createdAt)),hint(statusText),hint(size(r.size)),selBadge),
+    r.verifiedAt?hint(t('上次校验|Last verified|最終検証')+' · '+date(r.verifiedAt)):ready&&hint('尚未记录校验时间|Not yet verified|未検証'),
+    r.error&&h('p','error',String(r.error)),
+    ready&&row(pick,verify,recovery)
+   )
+   snapCard.classList.add('snapCard')
+   if(ready)snapCard.classList.add('selectable')
+   if(isSelected)snapCard.classList.add('selected')
+   snapCard.dataset.snapshotId=sid
+   if(ready){
+    snapCard.addEventListener('click',e=>{
+     if(e.target instanceof Element&&e.target.closest('button,a,input,code'))return
+     selectSnapshot(sid)
+    })
+   }
+   return snapCard
+  })
+  listBox.replaceChildren(...nodes)
+  if(focusedId&&!focusSnapshot(focusedId,focusedRole)){
+   const fallback=selectedId&&!snapshots.some(x=>String(x.id)===selectedId&&x.status==='ready')?guide.querySelector<HTMLElement>('[data-guide-role]'):null
+   ;(fallback||refreshBtn).focus()
+  }
+ }
+ const update=async(isAuto=false):Promise<void>=>{
+  if(disposed)return
+  if(isAuto&&autoPaused)return
+  clearTimer()
+  const seq=++requestSeq
+  if(!loadedOnce)listBox.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
+   const items=await list(backupPath)
+   if(disposed||!area.isConnected)return
+   if(seq!==requestSeq)return
+   if(isAuto&&autoPaused)return
+   snapshots=items
+   loadedOnce=true
+   renderAutoBar()
+   renderGuide()
+   renderList()
+   schedulePoll()
+  }catch(e){
+   if(disposed||seq!==requestSeq)return
+   if(!loadedOnce){
+    listBox.replaceChildren(h('div','error',message(e)),btn('重试|Retry|再試行',()=>update(false)))
+   }else if(!isAuto){
+    fail(e)
+   }
+   if(loadedOnce)schedulePoll()
+  }
+ }
+ const start=btn('立即备份|Back up now|今すぐバックアップ',async()=>{
+  const result=await post(backupPath)
+  if(!result.id||!result.status)throw Error(t('无法确认备份状态|Unknown backup status|状態不明'))
+  toast(result.status==='queued'||result.status==='running'
+   ?t('备份任务已加入后台队列（尚未完成校验），请在下方列表等待状态变为「可用」。|Backup job queued (not completed or verified yet). Watch the list below until status becomes Ready.|バックアップをキューに追加しました（未完了・未検証）。下の一覧で「利用可能」になるまでお待ちください。')
+   :t(states[result.status]||result.status))
+  await update(false)
+ },'primary')
+ const refreshBtn=btn('刷新|Refresh|更新',()=>update(false))
+ signal?.addEventListener('abort',()=>{disposed=true;clearTimer();requestSeq++})
+ area.append(autoBar,listBox,guide)
+ renderGuide()
+ void update(false)
+ return card(title('备份记录|Snapshots|バックアップ履歴'),row(start,refreshBtn),area)
+}
+export function audit(signal?:AbortSignal){
+ const isSuper=state.user?.role==='superadmin'
+ const table=div(),summary=hint(''),controls=row(),pager=row(),policyHost=div()
+ let activeFilters:Data={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,disposed=false
+ signal?.addEventListener('abort',()=>{disposed=true;reqSeq++},{once:true})
+
+ const loadAuditPolicy=()=>{
+  void load(policyHost,async()=>{
+   const res=await api('/admin/settings/audit','GET',undefined,signal)
+   if(disposed)return []
+   const version=Number(res.version||1)
+   const vals=(res.values&&typeof res.values==='object'?res.values:{}) as Data
+   const curDays=Number(vals.retentionDays||365)
+   const curTrunc=vals.truncateIp===true
+   if(!isSuper){
+    return [card(
+     title('审计日志保留与隐私策略|Audit retention & privacy policy|監査ログの保持・プライバシー設定'),
+     facts({retentionDays:curDays,truncateIp:curTrunc}),
+     hint('仅超级管理员可修改审计日志保留天数与 IP 截断策略；隐私政策页将实时同步当前保留天数。|Only super admins can edit audit retention and IP truncation; the Privacy page reflects these values live.|保持日数とIP短縮は最高管理者のみ変更できます。プライバシーページにリアルタイム反映されます。')
+    )]
+   }
+   const daysEl=input('retentionDays','number',curDays)
+   daysEl.min='90';daysEl.max='1095'
+   const truncEl=input('truncateIp','checkbox',curTrunc)
+   const f=form('保存并立即生效|Save and apply|保存して適用',async v=>{
+    const nextDays=Number(v.retentionDays)
+    if(!Number.isSafeInteger(nextDays)||nextDays<90||nextDays>1095){
+     throw Error(t('审计日志保留天数须为 90 至 1095 之间的整数。|Audit retention must be an integer between 90 and 1095 days.|監査ログの保持日数は90〜1095の整数で指定してください。'))
+    }
+    await patch('/admin/settings/audit',{version,values:{retentionDays:nextDays,truncateIp:!!v.truncateIp}})
+    toast(nextDays<curDays
+     ?t('保留期限已缩短并立即生效（已通知全部超级管理员；超期历史记录将在下次定时清理时移除，保存本身不会立即删库）。|Retention shortened and applied (super admins notified; records beyond the new window will be removed on the next scheduled cleanup, not during save).|保持期間を短縮・適用しました（全最高管理者へ通知済み。超過記録は次回定期整理で削除されます）。')
+     :t('审计保留与隐私策略已保存并同步至隐私页。|Audit retention & privacy policy saved and synced to the Privacy page.|監査保持・プライバシー設定を保存しプライバシーページへ反映しました。'))
+    loadAuditPolicy()
+   },
+    field('审计日志保留天数（90–1095 天，默认 365 天）|Audit retention days (90–1095, default 365)|監査ログ保持日数（90〜1095日・既定365日）',daysEl,true),
+    field('截断新审计记录的来源 IP（IPv4 仅存前三段 /24，IPv6 仅存前 48 位 /48）|Truncate source IP on new audit records (IPv4 /24, IPv6 /48)|新規監査記録の接続元IPを短縮（IPv4 /24・IPv6 /48）',truncEl),
+    hint('注意：缩短保留天数属于危险设置，保存一次即生效并通知全部超级管理员；保存时不会立刻删除历史审计，超出新期限的记录由后台定时任务自动清理且清理后不可恢复。来源 IP 默认取直连地址（仅显式启用站内回环代理信任时采信 127.0.0.1/::1 的单值规范化 X-Forwarded-For，不信任外部或未批准代理头），截断仅对后续新记录生效，绝不改写既有只追加记录。|Note: shortening retention is a high-risk setting that applies immediately and notifies all super admins; records beyond the new window are removed by the next scheduled cleanup (never on save) and cannot be recovered once purged. Source IP uses the direct peer by default (accepting single normalized X-Forwarded-For from 127.0.0.1/::1 only when in-stack local proxy trust is enabled; external/unapproved proxy headers are ignored), and truncation affects new records only without altering existing append-only logs.|注意：保持日数の短縮は即時適用され全最高管理者へ通知されます（保存時に即削除せず次回定期整理で削除・復元不可）。IPは既定で直接接続元を使用し、内部ローカルプロキシ信頼有効時のみ 127.0.0.1/::1 の単一正規化 X-Forwarded-For を採用（外部・未承認ヘッダは無視）、短縮は新規記録のみ適用されます。')
+   )
+   return [card(title('审计日志保留与隐私策略|Audit retention & privacy policy|監査ログの保持・プライバシー設定'),f)]
+  })
+ }
+
+ const moreBtn=btn('加载更多|Load more|さらに読み込む',()=>void loadPage(true),'outline')
+ moreBtn.hidden=true
+ pager.append(moreBtn)
+
+ const render=()=>{
+  summary.textContent=t('已加载审计记录|Loaded audit records|読み込み済み監査ログ')+' · '+items.length+(hasMore?'+':'')
+  moreBtn.hidden=!hasMore
+  moreBtn.disabled=loadingMore
+  table.replaceChildren(...(items.length?items.map(r=>{
+   const resCode=String(r.result||'')
+   const resTag=resCode==='success'
+    ?h('span','stateTag poolTag','✓ '+statusName('success'))
+    :resCode==='failure'
+     ?h('span','stateTag bad poolTag','✕ '+statusName('failure'))
+     :h('span','stateTag unknown poolTag','? '+t('未知（旧记录）|Unknown (legacy)|不明（旧記録）'))
+   const roleText=r.role?statusName(String(r.role)):t('未知|Unknown|不明')
+   const ipText=r.ip?String(r.ip):t('未知 / 内部事件|Unknown / internal|不明・内部イベント')
+   const actorText=r.actorName&&r.actor&&r.actorName!==r.actor?`${String(r.actorName)} (${String(r.actor)})`:String(r.actorName||r.actor||t('未知|Unknown|不明'))
+   const metaRow=h('div','row auditMeta',
+    h('small','muted',`${t(labels.actor)}：${actorText}`),
+    h('small','muted',`${t(labels.role)}：${roleText}`),
+    h('small','muted',`${t(labels.ip)}：${ipText}`),
+    h('small','muted',`${t(labels.target)}：${String(r.target||'—')}`)
+   )
+   const sumObj=r.summary&&typeof r.summary==='object'?r.summary as Data:{}
+   const hasSum=Object.keys(sumObj).length>0
+   const details=h('details','userDetails',
+    h('summary','',t('详情与摘要|Details & summary|詳細と概要')),
+    facts({actor:r.actor||t('未知|Unknown|不明'),actorName:r.actorName||undefined,role:r.role||t('未知|Unknown|不明'),ip:ipText,target:r.target||'—',result:resCode?statusName(resCode):t('未知|Unknown|不明')}),
+    hasSum?h('pre','auditSummaryPre wrap',JSON.stringify(sumObj,null,2)):hint('该记录无额外非敏感变更摘要（旧记录或基础事件）。|No additional non-sensitive change summary recorded (legacy or basic event).|追加の変更概要はありません（旧記録または基本イベント）。')
+   )
+   return card(row(h('strong','wrap',String(r.action||'')),resTag,h('span','end muted',date(String(r.createdAt||'')))),metaRow,details)
+  }):[card(hint(empty))]))
+ }
+
+ const loadPage=async(append:boolean)=>{
+  if(disposed||(append&&(loadingMore||!hasMore||!nextBefore)))return
+  const seq=++reqSeq
+  if(append){loadingMore=true;moreBtn.disabled=true}
+  else table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
+   const params:Record<string,string>={...activeFilters,limit:'50'}
+   if(append)params.before=nextBefore
+   const res=await api('/admin/audit'+query(params),'GET',undefined,signal)
+   if(disposed||seq!==reqSeq)return
+   const rows:Data[]=Array.isArray(res.items)?res.items:[]
+   items=append?[...items,...rows]:rows
+   hasMore=res.hasMore===true
+   nextBefore=String(res.nextBefore||'')
+   loadingMore=false
+   render()
+  }catch(e){
+   if(disposed||seq!==reqSeq)return
+   loadingMore=false
+   moreBtn.disabled=false
+   if(!append)table.replaceChildren(h('div','error',message(e)),btn('重试|Retry|再試行',()=>void loadPage(false)))
+   else fail(e)
+  }
+ }
+
+ const resultChoices:Data={'':'全部结果|All results|すべての結果',success:'成功|Success|成功',failure:'失败|Failure|失敗',unknown:'未知（旧记录）|Unknown (legacy)|不明（旧記録）'}
+ const search=form('查询|Search|検索',async values=>{
+  if(values.from&&values.to&&values.from>=values.to)throw Error(t('结束时间须晚于开始时间|End must be after start|終了日時を確認してください'))
+  const next:Record<string,string>={}
+  for(const k of ['actor','ip','action','target','result']){
+   const val=String(values[k]||'').trim()
+   if(val)next[k]=val
+  }
+  for(const k of ['from','to'])if(values[k])next[k]=new Date(values[k]).toISOString()
+  activeFilters=next
+  nextBefore='';hasMore=false
+  await loadPage(false)
+ },
+  row(field('操作人（ID 或名称）|Actor (ID or name)|実行者（ID・名前）',input('actor')),field('来源 IP|Source IP|接続元IP',input('ip')),field(labels.result,select('result',resultChoices,''))),
+  row(field('操作动作|Action|操作',input('action')),field('目标对象|Target|対象',input('target'))),
+  row(field('起始时间|From|開始',input('from','datetime-local')),field('截止时间（不含）|Until (exclusive)|終了（含まない）',input('to','datetime-local')))
+ )
+ controls.append(
+  btn('刷新|Refresh|更新',()=>{nextBefore='';hasMore=false;void loadPage(false)},'outline'),
+  btn('清空筛选|Reset filters|条件をクリア',()=>{
+   search.reset()
+   activeFilters={}
+   nextBefore='';hasMore=false
+   void loadPage(false)
+  },'outline')
+ )
+ if(isSuper){
+  controls.append(btn('导出查询结果（CSV，最多一万条）|Export CSV (up to 10,000 rows)|CSV出力（最大1万件）',async()=>{
+   const data=await response('/admin/audit/export'+query(activeFilters))
+   if(!data.headers.get('content-type')?.includes('text/csv'))throw Error(t('未收到导出文件|No export file|出力できません'))
+   const a=h('a');a.href=URL.createObjectURL(await data.blob());a.download='audit.csv'
+   a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)
+   toast(t('审计日志已导出（本次导出已写入审计记录）|Audit CSV exported (export action logged)|監査ログを出力しました（出力操作も監査記録済み）'))
+  },'outline'))
+ }
+ loadAuditPolicy()
+ void loadPage(false)
+ return div(
+  card(
+   hint('审计日志为只追加记录：后台不提供修改或删除单条审计的入口与接口；旧记录中未采集的角色、来源 IP 或结果均如实标示为「未知」，不会伪造。来源 IP 默认取直连地址，仅在显式启用站内回环代理信任时采信 127.0.0.1/::1 代理的单一规范化 X-Forwarded-For（拒收外部与多值头）。|Audit logs are strictly append-only: no admin edit or delete endpoint exists. Legacy entries lacking role, IP, or result are shown explicitly as Unknown rather than fabricated. Source IP defaults to the direct peer and accepts single normalized X-Forwarded-For from 127.0.0.1/::1 only when in-stack local proxy trust is enabled (external/multi-value headers are rejected).|監査ログは追記専用で、管理画面からの編集・削除機能はありません。旧記録にない権限・IP・結果は「不明」と表示され捏造されません。IPは既定で直接接続元を使用し、内部ローカルプロキシ信頼有効時のみ 127.0.0.1/::1 の単一正規化 X-Forwarded-For を採用します。'),
+   search,controls,summary
+  ),
+  table,
+  pager,
+  policyHost
+ )
+}
+
+export function adminVisits(signal?:AbortSignal){
+ const table=div(),insightsHost=div(),summary=hint(''),controls=row(),pager=row()
+ let activeFilters:Data={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,disposed=false
+ let latestPeak:Data|null=null,latestGeoStatus:Data|null=null,latestGeoSummary:Data[]=[]
+ signal?.addEventListener('abort',()=>{disposed=true;reqSeq++},{once:true})
+ const moreBtn=btn('加载更多|Load more|さらに読み込む',()=>void loadPage(true),'outline')
+ moreBtn.hidden=true
+ pager.append(moreBtn)
+ const renderInsights=()=>{
+  if(!latestPeak&&!latestGeoStatus){insightsHost.replaceChildren();return}
+  const total=Number(latestPeak?.totalVisits||0)
+  const peakMin=String(latestPeak?.peakMinute||'')
+  const peakCnt=Number(latestPeak?.peakCount||0)
+  const topMins:Data[]=Array.isArray(latestPeak?.topMinutes)?latestPeak.topMinutes:[]
+  const geoAvail=latestGeoStatus?.available===true
+
+  const peakBlock=h('div','stack peakCard',
+   row(
+    h('strong','',t('按分钟访问高峰统计（当前筛选窗口）|Per-minute access peaks (filtered window)|分単位アクセス集中統計（絞り込み範囲）')),
+    h('span','stateTag poolTag',`${t('总计|Total|合計')}：${total}`)
+   ),
+   peakMin
+    ?h('p','wrap',`${t('最高单分钟|Peak minute|最大ピーク分')}：${date(peakMin)} (${peakMin}) · ${peakCnt} ${t('次|visits|件')}`)
+    :hint('当前筛选条件下暂无访问记录。|No visits match the current filters.|該当するアクセス記録はありません。'),
+   topMins.length?(()=>{
+    const ol=h('ol','peakList')
+    for(const pm of topMins){
+     const mStr=String(pm.minute||'')
+     const cNum=Number(pm.count||0)
+     ol.append(h('li','row peakRow',h('span','wrap',`${date(mStr)} (${mStr})`),h('strong','end',`${cNum} ${t('次|visits|件')}`)))
+    }
+    return ol
+   })():null,
+   hint('说明：当前在查询时按 UTC 分钟聚合统计访问高峰；写入侧“高峰合并阈值”基线未规定具体数值，暂不自定阈值，仍按事件保留明细。|Note: Peak buckets aggregate per UTC minute on query. No write-side row-coalescing threshold is specified in the baseline, so individual visit events remain recorded without inventing a threshold.|補足：ピーク集計はクエリ時にUTC分単位で行います。書き込み時の統合しきい値は基線で数値未定のため独自設定せず、各イベント明細を保持します。')
+  )
+
+  const geoTag=geoAvail
+   ?h('span','stateTag poolTag','✓ '+t('已接入离线地区库|Offline GeoIP active|オフライン地域DB有効'))
+   :h('span','stateTag unknown poolTag','? '+t('离线地区库：未准入（如实显示未知）|Offline GeoIP: not admitted (shown as Unknown)|オフライン地域DB：未導入（不明表示）'))
+  const geoList=latestGeoSummary.length
+   ?h('div','row poolFacts',...latestGeoSummary.map(g=>h('span','stateTag unknown',`${statusName(String(g.region||'unknown'))}：${Number(g.count||0)}`)))
+   :hint('暂无地区统计记录。|No region statistics yet.|地域統計はまだありません。')
+  const geoBlock=h('div','stack peakCard',
+   row(h('strong','',t('离线地区统计|Offline region statistics|オフライン地域統計')),geoTag),
+   geoList,
+   hint('未准入第三方离线 IP 地区库（docs/dependency-licenses.md），绝不联网查询外部地区接口或编造归属地；界面与导出 CSV 均如实输出「未知」，保留既有 IP 截断隐私边界。|No third-party offline IP Geo database is admitted yet. External geo lookups and fabricated locations are strictly prohibited; both UI and CSV export report Unknown while preserving IP truncation settings.|オフラインIP地域DBは未導入のため、外部API参照や推測表示は一切行いません。画面・CSVともに「不明」と表示し、IP短縮設定を維持します。')
+  )
+
+  insightsHost.replaceChildren(card(peakBlock,geoBlock))
+ }
+ const render=()=>{
+  renderInsights()
+  summary.textContent=t('已加载访问记录|Loaded visit records|読み込み済みアクセス記録')+' · '+items.length+(hasMore?'+':'')
+  moreBtn.hidden=!hasMore
+  moreBtn.disabled=loadingMore
+  table.replaceChildren(...(items.length?items.map(r=>card(
+   row(h('strong','wrap',statusName(String(r.action||''))+(r.fileName?' · '+String(r.fileName):'')),hint(date(r.createdAt))),
+   facts({linkId:r.linkId,fileId:r.fileId||undefined,fileName:r.fileName||undefined,ownerId:r.ownerId||undefined,ownerUsername:r.ownerUsername||undefined,ip:r.ip||'—',region:String(r.region||'unknown'),agent:r.agent||'—'})
+  )):[hint(empty)]))
+ }
+ const loadPage=async(append:boolean)=>{
+  if(disposed||(append&&(loadingMore||!hasMore||!nextBefore)))return
+  const seq=++reqSeq
+  if(append){loadingMore=true;moreBtn.disabled=true}
+  else table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
+   const params:Data={...activeFilters,limit:50}
+   if(append)params.before=nextBefore
+   const res=await api('/admin/visits'+query(params))
+   if(disposed||seq!==reqSeq)return
+   const pageRows:Data[]=Array.isArray(res.items)?res.items:[]
+   items=append?[...items,...pageRows]:pageRows
+   hasMore=res.hasMore===true
+   nextBefore=String(res.nextBefore||'')
+   if(!append){
+    latestPeak=(res.peakSummary&&typeof res.peakSummary==='object')?res.peakSummary as Data:null
+    latestGeoStatus=(res.geoStatus&&typeof res.geoStatus==='object')?res.geoStatus as Data:null
+    latestGeoSummary=Array.isArray(res.geoSummary)?res.geoSummary:[]
+   }
+   loadingMore=false
+   render()
+  }catch(e){
+   if(disposed||seq!==reqSeq)return
+   loadingMore=false
+   moreBtn.disabled=false
+   if(!append)table.replaceChildren(h('div','error',message(e)),btn('重试|Retry|再試行',()=>void loadPage(false)))
+   else fail(e)
+  }
+ }
+ const actionChoices:Data={'':'全部|All|すべて',view:'打开分享|Opened|閲覧',preview:'预览|Preview|プレビュー',playback:'播放|Playback|再生',download:'下载|Download|ダウンロード',password_failed:'密码错误|Wrong password|パスワード誤り'}
+ const search=form('查询|Search|検索',async values=>{
+  if(values.from&&values.to&&values.from>=values.to)throw Error(t('结束时间须晚于开始时间|End must be after start|終了日時を確認してください'))
+  const next:Data={}
+  for(const k of ['linkId','ownerId','action']){
+   const v=String(values[k]||'').trim()
+   if(v)next[k]=v
+  }
+  for(const k of ['from','to'])if(values[k])next[k]=new Date(values[k]).toISOString()
+  activeFilters=next
+  nextBefore='';hasMore=false
+  await loadPage(false)
+ },
+  row(field(labels.linkId,input('linkId')),field(labels.ownerId,input('ownerId')),field(labels.action,select('action',actionChoices,''))),
+  row(field('起始时间|From|開始',input('from','datetime-local')),field('截止时间（不含）|Until (exclusive)|終了（含まない）',input('to','datetime-local')))
+ )
+ controls.append(btn('刷新|Refresh|更新',()=>{nextBefore='';hasMore=false;void loadPage(false)},'outline'))
+ if(state.user?.role==='superadmin'){
+  controls.append(btn('导出查询结果（CSV，最多一万条）|Export CSV (up to 10,000 rows)|CSV出力（最大1万件）',async()=>{
+   const data=await response('/admin/visits/export'+query(activeFilters))
+   if(!data.headers.get('content-type')?.includes('text/csv'))throw Error(t('未收到导出文件|No export file|出力できません'))
+   const a=h('a');a.href=URL.createObjectURL(await data.blob());a.download='visits.csv'
+   a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)
+  },'outline'))
+ }
+ void loadPage(false)
+ return div(card(
+  title('全站访问记录|Site-wide visit records|サイト全体のアクセス記録'),
+  hint('每条访问明细按访问时间保留（默认 90 天，可在下方分享设置调整），与普通分享过期 30 天清理分离，不受过期链接清理或文件清理级联影响。开启 IP 截断后仅对新记录生效（IPv4 仅存前三段 /24，IPv6 仅存前 48 位 /48）；未内置离线地区库，界面与 CSV 均如实显示「未知」。|Each visit record is retained by its own timestamp (default 90 days, configurable below) independently of the 30-day expired link cleanup and file purges. IP truncation applies to new visits only (IPv4 /24, IPv6 /48); no offline GeoIP database is bundled, so both UI and CSV show Unknown.|各アクセス記録はアクセス日時基準で保持され（既定90日・下で変更可）、期限切れリンクの30日後整理やファイル完全削除とは独立しています。IP短縮は新規記録のみ適用（IPv4 /24・IPv6 /48）され、オフライン地域DB未同梱のため画面・CSVとも「不明」表示です。'),
+  search,controls,summary
+ ),insightsHost,table,pager)
+}
+
+const scenes:Data={login:'登录|Sign in|ログイン',register:'注册|Registration|登録',email:'发送邮件|Send email|メール送信',reset:'重置密码|Reset password|パスワード再設定',unlock:'访问加密分享|Unlock link|共有のロック解除'}
+export async function verification(routes:Data={}){
+ const providers=await list('/admin/captcha')
+ const local='本地图形或计算验证|Local image or automatic check|画像または自動認証'
+ const routesBox=card(title('分场景验证|Verification by action|操作別認証'),
+ hint('加强验证会关闭图形验证码。只有本机已加载且服务器已配置的渠道可选，请先测试。|Enhanced protection disables image challenges. Test configured channels with installed components before choosing them.|強化時は画像認証を使用できません。設定・導入済みの認証方法をテストしてから選択してください。'))
+ for(const [scene,label] of Object.entries(scenes)){
+ const selected=routes[scene]||'local'
+ const choices:Data={local}
+ for(const p of providers)if(p.configured&&supported(p.id))choices[p.id]=p.id
+ if(!choices[selected])choices[selected]=selected+' · '+t('缺少组件|Component missing|部品なし')
+ routesBox.append(field(label,select('scene.'+scene,choices,selected)))
+ }
+ const checks=div()
+ for(const p of providers.filter(p=>!['image','local'].includes(p.id))){
+ const line=row(h('strong','',p.id),hint(p.configured?'服务器已配置|Configured on server|サーバー設定済み':'未配置|Not configured|未設定'))
+ if(p.configured)line.append(btn('测试|Test|テスト',()=>{
+ const token=input('token','password');token.autocomplete='off'
+ const extra=p.id==='tencent'?['randstr']:p.id==='geetest'?['lotNumber','captchaOutput','genTime']:[]
+ const panel=modal(p.id,hint('提交厂商提供的单次测试响应。请勿输入密钥。|Use a single-use test response from the provider. Never enter private keys.|使い捨てテスト応答を入力します。秘密鍵は入力しないでください。'),
+ form('提交测试|Run test|テストを実行',async v=>{
+ token.value=''
+ const result=await post('/admin/captcha/'+id(p.id)+'/test',v)
+ if(result.ok!==true)throw Error(t('验证未通过|Verification failed|認証失敗'))
+ panel.close();toast(t('验证通过|Verified|認証成功'))
+ },field('测试响应|Test response|テスト応答',token,true),...extra.map(k=>field(k,input(k,'password'),true))))
+ }))
+ checks.append(line)
+ }
+ return {routesBox,checks,apply:(v:Data)=>{
+ v.routes={}
+ for(const scene of Object.keys(scenes)){
+ v.routes[scene]=v['scene.'+scene]
+ delete v['scene.'+scene]
+ }
+ }}
+}
+
+export function smtpPanel(signal?:AbortSignal){
+ const statusHost=div(),logsTable=div(),logsSummary=hint(''),logsPager=row()
+ let activeFilters:Record<string,string>={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,disposed=false
+ signal?.addEventListener('abort',()=>{disposed=true;reqSeq++},{once:true})
+
+ const renderStatus=(st:Data)=>{
+  const configured=st.configured===true
+  const enabled=st.enabled===true
+  const fromMasked=String(st.fromMasked||'')
+  const retainDays=Number(st.retentionDays||90)
+  const selfRec=(st.selfRecipient&&typeof st.selfRecipient==='object'?st.selfRecipient:{}) as Data
+  const ownEmail=String(selfRec.email||'')
+  const ownValid=selfRec.valid===true
+  const ownVerified=selfRec.verified===true
+  const stats=(st.stats&&typeof st.stats==='object'?st.stats:{}) as Data
+
+  const cfgTag=configured
+   ?h('span','stateTag poolTag','● '+t('本地 SMTP 中继已配置|Local SMTP relay configured|ローカルSMTPリレー設定済み'))
+   :h('span','stateTag bad poolTag','✕ '+t('未配置本地 SMTP 中继|Local SMTP relay not configured|ローカルSMTPリレー未設定'))
+  const enTag=enabled
+   ?h('span','stateTag poolTag','● '+t('邮件功能已启用|Email enabled|メール有効'))
+   :h('span','stateTag warn poolTag','⊘ '+t('邮件功能未启用|Email disabled|メール無効'))
+
+  const statsGrid=h('div','smtpStatsGrid',
+   h('div','spaceMetricCard stack',h('small','muted',t('今日发送（成功 / 失败）|Today (sent / failed)|本日（成功／失敗）')),h('strong','',`${Number(stats.todaySent||0)} / ${Number(stats.todayFailed||0)}（${t('共|Total|計')} ${Number(stats.todayTotal||0)}）`)),
+   h('div','spaceMetricCard stack',h('small','muted',t('本月发送（成功 / 失败）|This month (sent / failed)|今月（成功／失敗）')),h('strong','',`${Number(stats.monthSent||0)} / ${Number(stats.monthFailed||0)}（${t('共|Total|計')} ${Number(stats.monthTotal||0)}）`))
+  )
+
+  const infoCard=card(
+   row(title('通用 SMTP 渠道状态|Generic SMTP channel status|汎用SMTPチャネル状態'),cfgTag,enTag),
+   hint('首版仅支持通用 SMTP（D68，不含第三方邮件服务商专用适配器）。SMTP 主机、端口、TLS 与认证凭据仅在服务器环境变量/本地中继侧配置，浏览器不读取也不提交密码或明文配置。当前构建仅允许拨号本机回环 SMTP 中继（127.0.0.1），严禁明文直连外部邮件服务器。|First release supports generic SMTP only (D68; no vendor-specific email adapters). Relay host, port, TLS, and credentials are managed solely on the server; the browser never reads or submits secrets. This build dials a local loopback SMTP relay (127.0.0.1) only and prohibits plaintext external relays.|初版は汎用SMTPのみ対応（D68・専用ベンダーアダプタなし）。接続先・TLS・認証情報はサーバー側のみで管理しブラウザへ送信しません。本ビルドはローカルループバックSMTPリレー（127.0.0.1）のみ接続します。'),
+   row(
+    h('small','muted',`${t(labels.channel)}：SMTP`),
+    h('small','muted',`${t(labels.fromMasked)}：${fromMasked||t('未配置|Not configured|未設定')}`),
+    h('small','muted',`${t(labels.mailLogDays)}：${retainDays} ${t('天|days|日')}`)
+   ),
+   statsGrid,
+   h('details','userDetails',
+    h('summary','',t('发信域名建议（SPF / DKIM / DMARC，不自动外联探测）|Deliverability guidance (SPF / DKIM / DMARC; no auto DNS probing)|送信ドメイン推奨設定（SPF / DKIM / DMARC・自動DNS照会なし）')),
+    hint('请由域名管理员在 DNS 中为发件域配置 SPF、DKIM 与 DMARC 记录，并确保上游 SMTP 中继启用 STARTTLS 或隐式 TLS（禁用明文传输）。系统不会在后台自动发起外部 DNS 探测。|Configure SPF, DKIM, and DMARC records in DNS for your sender domain and enforce STARTTLS or implicit TLS on your upstream SMTP relay (plaintext prohibited). The server never performs automatic external DNS probes.|送信元ドメインに SPF / DKIM / DMARC を設定し、上流SMTPリレーで STARTTLS または暗黙的TLSを強制してください（平文不可）。自動的な外部DNS照会は行いません。')
+   )
+  )
+
+  const testErr=h('div','error');testErr.role='alert'
+  const testResult=h('p','envNotice wrap');testResult.hidden=true
+  let sending=false
+  const sendTestBtn=btn('发送测试邮件到本人邮箱|Send test email to my account|自分のメールへテスト送信',async()=>{
+   if(sending||!ownValid)return
+   sending=true
+   sendTestBtn.disabled=true
+   testErr.textContent=''
+   testResult.hidden=true
+   try{
+    const res=await post('/admin/smtp/test',{})
+    if(disposed)return
+    if(res?.status==='sent'){
+     const dur=typeof res.durationMs==='number'?` · ${res.durationMs} ms`:''
+     testResult.textContent=`${t('本地 SMTP 中继已确认接收并完成本次测试发送|Local SMTP relay accepted and completed test delivery|ローカルSMTPリレーでテスト送信が完了しました')}（${String(res.recipientMasked||'')} · SMTP${dur}）。${t('注：仅当远端/中继真实完成投递才会记为已送达，不会将排队或模拟发送记为送达。|Note: recorded as Sent only after real SMTP completion, never for queued or simulated sends.|注：実際のSMTP送信完了時のみ「送信済み」と記録します。')}`
+     testResult.hidden=false
+     toast(t('测试邮件已发送至本人邮箱|Test email sent to your account|自分のメールへテスト送信しました'))
+    }else{
+     testErr.textContent=t('未收到已送达回执，请检查下方发送记录与中继日志。|No delivery receipt confirmed; check send logs and relay logs below.|送信完了を確認できませんでした。下の送信履歴を確認してください。')
+    }
+   }catch(e){
+    if(disposed)return
+    testErr.textContent=message(e)
+   }finally{
+    sending=false
+    sendTestBtn.disabled=!ownValid||!configured
+    void loadStatus()
+    void loadLogs(false)
+   }
+  },'primary')
+  if(!ownValid||!configured)sendTestBtn.disabled=true
+
+  const testKids:Child[]=[
+   title('发送测试邮件（仅限当前操作者本人）|Send test email (operator own email only)|テストメール送信（操作者本人のみ）'),
+   hint('按基线安全要求（ADM-13.2 / OTP-01.1），测试邮件严格只能发送到当前登录超级管理员的账号邮箱，禁止填写他人邮箱。|Per security requirements (ADM-13.2 / OTP-01.1), test emails can only be sent to the currently signed-in super admin account email; third-party addresses are blocked.|セキュリティ要件（ADM-13.2 / OTP-01.1）により、テストメールはログイン中の最高管理者本人のメールアドレス宛のみ送信でき、第三者アドレスは指定できません。')
+  ]
+  if(ownValid){
+   testKids.push(
+    row(
+     h('strong','wrap',`${t('本人收件邮箱（只读）|Your recipient email (read-only)|本人宛先メール（読み取り専用）')}：${ownEmail}`),
+     ownVerified
+      ?h('span','stateTag poolTag','✓ '+t('已验证|Verified|確認済み'))
+      :h('span','stateTag warn poolTag','! '+t('账号登记邮箱（未验证）|Account email (unverified)|登録済み（未確認）'))
+    )
+   )
+   if(!configured){
+    testKids.push(h('p','error snapAlert wrap',t('服务器尚未配置有效的本地 SMTP 中继（DRIVE_SMTP 与 DRIVE_FROM），请先在服务器完成配置并重启后再发起测试。|Server has no valid local SMTP relay configured (DRIVE_SMTP and DRIVE_FROM). Configure on the server and restart before testing.|サーバーに有効なローカルSMTPリレー（DRIVE_SMTP・DRIVE_FROM）が未設定です。設定・再起動後にテストしてください。')))
+   }
+  }else{
+   const missingAlert=h('p','error snapAlert wrap',t('当前超级管理员账号未设置合规邮箱，无法发送测试邮件。|Your super admin account has no valid email address configured, so test emails cannot be sent.|最高管理者アカウントに有効なメールアドレスが未設定のためテスト送信できません。'))
+   missingAlert.setAttribute('role','alert')
+   testKids.push(
+    missingAlert,
+    hint(enabled
+     ?'可操作步骤：请先前往「个人设置 → 邮箱验证」绑定并验证本人邮箱，完成后刷新本页即可发送测试邮件。|Next step: open Settings → Email verification to bind and verify your own email address, then return here to send a test email.|手順：「個人設定 → メール確認」で本人のメールアドレスを登録・確認した後、この画面を再読み込みしてください。'
+     :'可操作步骤：当前账号尚无登记邮箱且邮件功能未开启。系统禁止在测试框输入他人地址；请先在服务器配置中继并开启邮件后前往「个人设置」验证本人邮箱，或在初始化/超级管理员账号创建时为本人账号登记合规邮箱。|Next step: your account has no registered email and email is currently off. Entering arbitrary addresses here is prohibited; configure the server relay and enable email to verify your own address in Settings, or use a super admin account registered with a valid email.|手順：本アカウントにメール未登録かつメール機能が無効です。任意の宛先入力は禁止されています。リレー設定・有効化後に「個人設定」で本人メールを確認するか、有効メール付き最高管理者アカウントを使用してください。'),
+    row(link('前往个人设置|Open personal settings|個人設定を開く','settings','outline'))
+   )
+  }
+  testKids.push(testResult,testErr,row(sendTestBtn,btn('刷新状态|Refresh status|状態を更新',()=>void loadStatus(),'outline')))
+
+  statusHost.replaceChildren(infoCard,card(...testKids))
+ }
+
+ const loadStatus=async()=>{
+  try{
+   const res=await api('/admin/settings/smtp','GET',undefined,signal)
+   if(disposed)return
+   const st=(res.smtpStatus&&typeof res.smtpStatus==='object'?res.smtpStatus:{}) as Data
+   renderStatus(st)
+  }catch(e){
+   if(disposed)return
+   statusHost.replaceChildren(card(h('div','error',message(e)),btn('重试|Retry|再試行',()=>void loadStatus(),'outline')))
+  }
+ }
+
+ const moreBtn=btn('加载更多|Load more|さらに読み込む',()=>void loadLogs(true),'outline')
+ moreBtn.hidden=true
+ logsPager.append(moreBtn)
+
+ const renderLogs=()=>{
+  logsSummary.textContent=t('已加载发送记录|Loaded send logs|読み込み済み送信履歴')+' · '+items.length+(hasMore?'+':'')
+  moreBtn.hidden=!hasMore
+  moreBtn.disabled=loadingMore
+  logsTable.replaceChildren(...(items.length?items.map(r=>{
+   const ok=r.status==='sent'
+   const stTag=ok
+    ?h('span','stateTag poolTag','✓ '+statusName('sent'))
+    :h('span','stateTag bad poolTag','✕ '+statusName('failed'))
+   const meta=h('div','row mailLogMeta',
+    h('small','muted',`${t(labels.purpose)}：${statusName(String(r.purpose||''))}`),
+    h('small','muted',`${t(labels.channel)}：${String(r.channel||'smtp').toUpperCase()}`),
+    h('small','muted',`${t(labels.durationMs)}：${Number(r.durationMs||0)} ms`),
+    r.actorName||r.actor?h('small','muted',`${t(labels.actor)}：${String(r.actorName||r.actor)}`):null,
+    r.errorCode?h('span','error',`${t(labels.errorCode)}：${statusName(String(r.errorCode))}`):null
+   )
+   return card(
+    row(h('strong','wrap',String(r.recipientMasked||'***')),stTag,h('span','end muted',date(String(r.createdAt||'')))),
+    meta
+   )
+  }):[card(hint(empty))]))
+ }
+
+ const loadLogs=async(append:boolean)=>{
+  if(disposed||(append&&(loadingMore||!hasMore||!nextBefore)))return
+  const seq=++reqSeq
+  if(append){loadingMore=true;moreBtn.disabled=true}
+  else logsTable.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
+   const params:Record<string,string>={...activeFilters,limit:'50'}
+   if(append)params.before=nextBefore
+   const res=await api('/admin/smtp/logs'+query(params),'GET',undefined,signal)
+   if(disposed||seq!==reqSeq)return
+   const rows:Data[]=Array.isArray(res.items)?res.items:[]
+   items=append?[...items,...rows]:rows
+   hasMore=res.hasMore===true
+   nextBefore=String(res.nextBefore||'')
+   loadingMore=false
+   renderLogs()
+  }catch(e){
+   if(disposed||seq!==reqSeq)return
+   loadingMore=false
+   moreBtn.disabled=false
+   if(!append)logsTable.replaceChildren(h('div','error',message(e)),btn('重试|Retry|再試行',()=>void loadLogs(false),'outline'))
+   else fail(e)
+  }
+ }
+
+ const statusChoices:Data={'':'全部结果|All statuses|すべて',sent:'已送达|Sent|送信済み',failed:'失败|Failed|失敗'}
+ const purposeChoices:Data={'':'全部用途|All purposes|すべて',test:'测试邮件|Test email|テストメール',login:'邮箱登录|Email sign-in|メールログイン',reset:'重设密码|Password reset|パスワード再設定',verify:'邮箱验证|Email verification|メール確認',security:'安全通知|Security notice|セキュリティ通知'}
+ const filterForm=form('查询|Search|検索',async v=>{
+  if(v.from&&v.to&&v.from>=v.to)throw Error(t('结束时间须晚于开始时间|End must be after start|終了日時を確認してください'))
+  const next:Record<string,string>={}
+  if(v.status)next.status=String(v.status)
+  if(v.purpose)next.purpose=String(v.purpose)
+  for(const k of ['from','to'])if(v[k])next[k]=new Date(v[k]).toISOString()
+  activeFilters=next
+  nextBefore='';hasMore=false
+  await loadLogs(false)
+ },
+  row(field(labels.result,select('status',statusChoices,'')),field(labels.purpose,select('purpose',purposeChoices,''))),
+  row(field('起始时间|From|開始',input('from','datetime-local')),field('截止时间（不含）|Until (exclusive)|終了（含まない）',input('to','datetime-local')))
+ )
+ const logControls=row(
+  btn('刷新记录|Refresh logs|履歴を更新',()=>{nextBefore='';hasMore=false;void loadLogs(false)},'outline'),
+  btn('清空筛选|Reset filters|条件をクリア',()=>{filterForm.reset();activeFilters={};nextBefore='';hasMore=false;void loadLogs(false)},'outline')
+ )
+
+ statusHost.replaceChildren(card(h('div','loading',t('加载中…|Loading…|読み込み中…'))))
+ void loadStatus()
+ void loadLogs(false)
+
+ return div(
+  statusHost,
+  card(
+   title('邮件发送记录|Email send logs|メール送信履歴'),
+   hint('仅记录脱敏邮箱、用途、渠道（SMTP）、真实结果与耗时；绝不保存完整邮箱、验证码、邮件正文或服务器凭据。记录默认保留 90 天，到期由后台定时任务自动清理（隐私政策页同步披露）。|Records masked recipient, purpose, channel (SMTP), real delivery status, and duration only—never full emails, verification codes, bodies, or credentials. Retained for 90 days and cleaned up by scheduled jobs (disclosed on the Privacy page).|マスク済み宛先・用途・チャネル・結果・所要時間のみ保存し、完全なアドレス・コード・本文・認証情報は記録しません。90日保持後に定期整理されます。'),
+   filterForm,
+   logControls,
+   logsSummary
+  ),
+  logsTable,
+  logsPager
+ )
+}
+
+export const transfersLabel='远端传输|Remote transfers|リモート転送'
+export function transfers(poolId=''){
+ const results=div(),filter=select('status',{'':'全部|All|すべて',queued:'等待传输|Queued|待機中',failed:'失败|Failed|失敗',done:'完成|Done|完了'})
+ const update=()=>load(results,async()=>{
+ const items=await list('/admin/transfers'+query({poolId}))
+ const rows=items.filter(x=>!filter.value||x.status===filter.value)
+ return rows.length?rows.map(r=>card(facts(r))):[hint(empty)]
+ })
+ filter.onchange=update
+ modal(transfersLabel,hint('按最近更新显示最多 500 条。|Up to 500 latest updates.|最新500件を表示します。'),row(filter,btn('刷新|Refresh|更新',update)),results)
+ void update()
+}

@@ -1,0 +1,5802 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	"archive/zip"
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/base32"
+	"encoding/binary"
+	"encoding/csv"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestHLSPlaybackRenewalAndRevocation(t *testing.T) {
+	for _, bin := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skip(bin + " missing")
+		}
+	}
+	_, d := setupDriveFixture(t)
+	cookieA := seedUserSession(d, "hls-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "hls-b", "user", 64<<20)
+
+	// Build a tiny valid H.264/MP4 fixture so HLS remux succeeds cleanly.
+	tmpMP4 := filepath.Join(t.TempDir(), "clip.mp4")
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if out, err := command(ctx, "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=64x48:duration=0.5:rate=8", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "1", tmpMP4).CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg fixture: %v %s", err, out)
+	}
+	mp4Bytes, err := os.ReadFile(tmpMP4)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	folderRec := callDrive("POST", "/api/v1/folders", cookieA, strings.NewReader(`{"parentId":"","name":"Media"}`), map[string]string{"Content-Type": "application/json"})
+	if folderRec.Code != 200 {
+		t.Fatalf("create folder: %d %s", folderRec.Code, folderRec.Body.String())
+	}
+	folderID := decodeJSON(t, folderRec).s("id")
+	upBody, upCT := multipartBody(t, folderID, "clip.mp4", mp4Bytes)
+	upRec := callDrive("POST", "/api/v1/files", cookieA, upBody, map[string]string{"Content-Type": upCT})
+	if upRec.Code != 200 {
+		t.Fatalf("upload mp4: %d %s", upRec.Code, upRec.Body.String())
+	}
+	fileID := decodeJSON(t, upRec).s("id")
+	d.rows("insert into shares(id,file,uid,permission) values('sh-hls',$1,'hls-b','read')", folderID)
+
+	// 1. Sharee obtains HLS playback ticket, fetches playlist & ranged TS segment.
+	pb1 := callDrive("GET", "/api/v1/files/"+fileID+"/playback?mode=hls&part=stale", cookieB, nil, nil)
+	if pb1.Code != 200 {
+		t.Fatalf("playback issue: %d %s", pb1.Code, pb1.Body.String())
+	}
+	p1 := decodeJSON(t, pb1)
+	playURL1 := p1.s("url")
+	if !strings.HasPrefix(playURL1, "/api/v1/files/"+fileID+"/preview?") || strings.Contains(playURL1, "part=") || !strings.Contains(playURL1, "ticket=") {
+		t.Fatalf("unexpected playback url: %q", playURL1)
+	}
+	m3u8 := callDrive("GET", playURL1, cookieB, nil, nil)
+	if m3u8.Code != 200 || !strings.Contains(m3u8.Header().Get("Content-Type"), "mpegurl") || m3u8.Header().Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("m3u8 fetch failed: %d %v %s", m3u8.Code, m3u8.Header(), m3u8.Body.String())
+	}
+	var streamURI string
+	for _, line := range strings.Split(m3u8.Body.String(), "\n") {
+		if strings.HasPrefix(line, "/api/v1/files/") && strings.Contains(line, "part=stream") {
+			streamURI = strings.TrimSpace(line)
+			break
+		}
+	}
+	if streamURI == "" {
+		t.Fatalf("missing rewritten stream URI in playlist: %s", m3u8.Body.String())
+	}
+	seg := callDrive("GET", streamURI, cookieB, nil, map[string]string{"Range": "bytes=0-187"})
+	if seg.Code != 206 || seg.Body.Len() != 188 || seg.Header().Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("stream segment failed: %d len=%d %v", seg.Code, seg.Body.Len(), seg.Header())
+	}
+
+	// 2. Missing, expired, and cross-principal tickets return 403 ticket_expired.
+	noTicket := callDrive("GET", "/api/v1/files/"+fileID+"/preview?mode=hls", cookieB, nil, nil)
+	if noTicket.Code != 403 || !strings.Contains(noTicket.Body.String(), `"ticket_expired"`) {
+		t.Fatalf("expected 403 ticket_expired without ticket, got %d %s", noTicket.Code, noTicket.Body.String())
+	}
+	sidB := d.one("select id from sessions where uid='hls-b'").s("id")
+	blobID := d.one("select blob from tree where id=$1", fileID).s("blob")
+	expiredTok := seal(jsonStr(M{
+		"file":      fileID,
+		"blob":      blobID,
+		"principal": "session:" + sidB,
+		"expires":   fmt.Sprint(time.Now().Add(-time.Minute).Unix()),
+		"mode":      "hls",
+	}))
+	expRec := callDrive("GET", "/api/v1/files/"+fileID+"/preview?mode=hls&ticket="+url.QueryEscape(expiredTok), cookieB, nil, nil)
+	if expRec.Code != 403 || !strings.Contains(expRec.Body.String(), `"ticket_expired"`) {
+		t.Fatalf("expected 403 ticket_expired on expired ticket, got %d %s", expRec.Code, expRec.Body.String())
+	}
+	stolen := callDrive("GET", playURL1, cookieA, nil, nil)
+	if stolen.Code != 403 || !strings.Contains(stolen.Body.String(), `"ticket_expired"`) {
+		t.Fatalf("expected 403 ticket_expired for another user's ticket, got %d %s", stolen.Code, stolen.Body.String())
+	}
+
+	// 3. Renewal succeeds while authorized, then share revocation blocks renewal and existing tickets.
+	pb2 := callDrive("GET", "/api/v1/files/"+fileID+"/playback?mode=hls", cookieB, nil, nil)
+	if pb2.Code != 200 {
+		t.Fatalf("playback renew failed: %d %s", pb2.Code, pb2.Body.String())
+	}
+	playURL2 := decodeJSON(t, pb2).s("url")
+	if check := callDrive("GET", playURL2, cookieB, nil, nil); check.Code != 200 {
+		t.Fatalf("renewed playlist failed: %d", check.Code)
+	}
+	d.rows("delete from shares where id='sh-hls'")
+	if revRenew := callDrive("GET", "/api/v1/files/"+fileID+"/playback?mode=hls", cookieB, nil, nil); revRenew.Code != 404 {
+		t.Fatalf("expected 404 on renewal after revoke, got %d %s", revRenew.Code, revRenew.Body.String())
+	}
+	if revPlay := callDrive("GET", playURL2, cookieB, nil, nil); revPlay.Code != 404 {
+		t.Fatalf("expected 404 on playlist after revoke, got %d", revPlay.Code)
+	}
+	if revSeg := callDrive("GET", streamURI, cookieB, nil, map[string]string{"Range": "bytes=0-187"}); revSeg.Code != 404 {
+		t.Fatalf("expected 404 on segment after revoke, got %d", revSeg.Code)
+	}
+
+	// 4. D45 direct link listing omits URLs, on-demand POST /links/{id}/copy returns web + direct URLs, and public link HLS stops on revocation.
+	directRec := callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"direct":true}`, fileID)), map[string]string{"Content-Type": "application/json"})
+	if directRec.Code != 200 {
+		t.Fatalf("create direct link: %d %s", directRec.Code, directRec.Body.String())
+	}
+	directLink := decodeJSON(t, directRec)
+	directID := directLink.s("id")
+	if !strings.Contains(directLink.s("directUrl"), "/d/") {
+		t.Fatalf("POST /links missing directUrl: %s", directRec.Body.String())
+	}
+	linksList := callDrive("GET", "/api/v1/links", cookieA, nil, nil)
+	if linksList.Code != 200 || strings.Contains(linksList.Body.String(), `"directUrl"`) || strings.Contains(linksList.Body.String(), `"token"`) {
+		t.Fatalf("GET /links must not leak token/directUrl under D45: %d %s", linksList.Code, linksList.Body.String())
+	}
+	copyRec := callDrive("POST", "/api/v1/links/"+directID+"/copy", cookieA, strings.NewReader(`{}`), map[string]string{"Content-Type": "application/json"})
+	if copyRec.Code != 200 || !strings.Contains(copyRec.Body.String(), `"directUrl"`) || !strings.Contains(copyRec.Body.String(), "/d/") {
+		t.Fatalf("POST /links/{id}/copy missing directUrl: %d %s", copyRec.Code, copyRec.Body.String())
+	}
+
+	pubLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, fileID)), map[string]string{"Content-Type": "application/json"}))
+	pubToken, linkID := pubLink.s("token"), pubLink.s("id")
+	pubPB := callDrive("GET", "/api/v1/public/"+pubToken+"/playback?mode=hls", "", nil, nil)
+	if pubPB.Code != 200 {
+		t.Fatalf("public playback issue: %d %s", pubPB.Code, pubPB.Body.String())
+	}
+	pubURL := decodeJSON(t, pubPB).s("url")
+	if pubM3U8 := callDrive("GET", pubURL, "", nil, nil); pubM3U8.Code != 200 {
+		t.Fatalf("public m3u8 failed: %d %s", pubM3U8.Code, pubM3U8.Body.String())
+	}
+	if delLink := callDrive("DELETE", "/api/v1/links/"+linkID, cookieA, nil, nil); delLink.Code != 204 {
+		t.Fatalf("revoke link failed: %d", delLink.Code)
+	}
+	if goneRenew := callDrive("GET", "/api/v1/public/"+pubToken+"/playback?mode=hls", "", nil, nil); goneRenew.Code != 410 {
+		t.Fatalf("expected 410 on revoked public renewal, got %d %s", goneRenew.Code, goneRenew.Body.String())
+	}
+	if gonePlay := callDrive("GET", pubURL, "", nil, nil); gonePlay.Code != 410 {
+		t.Fatalf("expected 410 on revoked public ticket, got %d", gonePlay.Code)
+	}
+
+	// 5. Password-protected public link keeps strict 10-minute unlock boundary (never auto-extended by HLS renewal).
+	pwLinkRec := callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"password":"share-secret-pass"}`, fileID)), map[string]string{"Content-Type": "application/json"})
+	if pwLinkRec.Code != 200 {
+		t.Fatalf("create password link: %d %s", pwLinkRec.Code, pwLinkRec.Body.String())
+	}
+	pwLink := decodeJSON(t, pwLinkRec)
+	pwToken, pwLinkID := pwLink.s("token"), pwLink.s("id")
+	if locked := callDrive("GET", "/api/v1/public/"+pwToken+"/playback?mode=hls", "", nil, nil); locked.Code != 403 || !strings.Contains(locked.Body.String(), `"password_required"`) {
+		t.Fatalf("expected 403 password_required before unlock, got %d %s", locked.Code, locked.Body.String())
+	}
+	unlockRec := callDrive("POST", "/api/v1/public/"+pwToken+"/unlock", "", strings.NewReader(`{"password":"share-secret-pass"}`), map[string]string{"Content-Type": "application/json"})
+	if unlockRec.Code != 204 {
+		t.Fatalf("unlock failed: %d %s", unlockRec.Code, unlockRec.Body.String())
+	}
+	var linkCookie string
+	for _, ck := range unlockRec.Result().Cookies() {
+		if ck.Name == "link" {
+			linkCookie = ck.Value
+			if ck.MaxAge != 600 {
+				t.Fatalf("expected 10-minute (600s) link cookie, got %d", ck.MaxAge)
+			}
+		}
+	}
+	if linkCookie == "" {
+		t.Fatal("missing link unlock cookie")
+	}
+	origExp := d.one("select expires from challenges where purpose='unlock' and subject=$1", pwLinkID).s("expires")
+	if origExp == "" {
+		t.Fatal("missing unlock challenge row")
+	}
+	linkHdr := map[string]string{"Cookie": "link=" + linkCookie}
+	pwPB1 := callDrive("GET", "/api/v1/public/"+pwToken+"/playback?mode=hls", "", nil, linkHdr)
+	pwPB2 := callDrive("GET", "/api/v1/public/"+pwToken+"/playback?mode=hls", "", nil, linkHdr)
+	if pwPB1.Code != 200 || pwPB2.Code != 200 {
+		t.Fatalf("password public HLS issue/renew failed: %d %d", pwPB1.Code, pwPB2.Code)
+	}
+	for _, ck := range append(pwPB1.Result().Cookies(), pwPB2.Result().Cookies()...) {
+		if ck.Name == "link" {
+			t.Fatalf("HLS renewal must not re-issue 10-minute link cookie: %+v", ck)
+		}
+	}
+	pwURL := decodeJSON(t, pwPB2).s("url")
+	if afterExp := d.one("select expires from challenges where purpose='unlock' and subject=$1", pwLinkID).s("expires"); afterExp != origExp {
+		t.Fatalf("HLS renewal must not extend 10-minute unlock challenge: %q -> %q", origExp, afterExp)
+	}
+	// Once 10-minute unlock expires, both renewal and active HLS ticket must stop with 403 password_required.
+	d.rows("update challenges set expires=now()-interval '1 second' where purpose='unlock' and subject=$1", pwLinkID)
+	if expRenew := callDrive("GET", "/api/v1/public/"+pwToken+"/playback?mode=hls", "", nil, linkHdr); expRenew.Code != 403 || !strings.Contains(expRenew.Body.String(), `"password_required"`) {
+		t.Fatalf("expected 403 password_required on renewal after 10m expiry, got %d %s", expRenew.Code, expRenew.Body.String())
+	}
+	if expPlay := callDrive("GET", pwURL, "", nil, linkHdr); expPlay.Code != 403 || !strings.Contains(expPlay.Body.String(), `"password_required"`) {
+		t.Fatalf("expected 403 password_required on active ticket after 10m expiry, got %d %s", expPlay.Code, expPlay.Body.String())
+	}
+}
+
+func TestProxyDiagnosticsAuthAndProbes(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	prevToken := token
+	token = "setup-diag-fixture-token"
+	t.Cleanup(func() { token = prevToken })
+
+	// 1. Pre-install /setup/diagnose requires valid X-Setup-Token; OPTIONS /api/upload/tus exposes tus headers pre-install too.
+	tusOpt := callDrive("OPTIONS", "/api/upload/tus", "", nil, nil)
+	if tusOpt.Code != 204 || tusOpt.Header().Get("Tus-Resumable") != "1.0.0" || tusOpt.Header().Get("Tus-Version") != "1.0.0" || !strings.Contains(tusOpt.Header().Get("Tus-Extension"), "creation") || !strings.Contains(tusOpt.Header().Get("Tus-Checksum-Algorithm"), "sha1") {
+		t.Fatalf("pre-install tus OPTIONS failed: %d %v", tusOpt.Code, tusOpt.Header())
+	}
+	if noTok := callDrive("GET", "/api/v1/setup/diagnose", "", nil, nil); noTok.Code != 403 {
+		t.Fatalf("expected 403 without setup token, got %d", noTok.Code)
+	}
+	if badTok := callDrive("GET", "/api/v1/setup/diagnose", "", nil, map[string]string{"X-Setup-Token": "wrong"}); badTok.Code != 403 {
+		t.Fatalf("expected 403 with wrong setup token, got %d", badTok.Code)
+	}
+
+	setupHdr := map[string]string{"X-Setup-Token": token}
+	// Headers check detects ambiguous forwarded headers honestly.
+	hdrRec := callDrive("GET", "/api/v1/setup/diagnose?check=headers", "", nil, map[string]string{
+		"X-Setup-Token":     token,
+		"X-Forwarded-For":   "203.0.113.9",
+		"X-Forwarded-Proto": "https, http",
+	})
+	if hdrRec.Code != 200 {
+		t.Fatalf("headers diagnose: %d %s", hdrRec.Code, hdrRec.Body.String())
+	}
+	hm := decodeJSON(t, hdrRec)
+	if !hm.b("hasForwarded") || !hm.b("ambiguousForwarded") || hm.b("trustedProxyConfigured") || hm.s("expectedOrigin") != "http://127.0.0.1:8080" {
+		t.Fatalf("unexpected headers diagnostic: %v", hm)
+	}
+
+	// Cache probe returns distinct nonces.
+	c1 := decodeJSON(t, callDrive("GET", "/api/v1/setup/diagnose?check=cache", "", nil, setupHdr)).s("nonce")
+	c2 := decodeJSON(t, callDrive("GET", "/api/v1/setup/diagnose?check=cache", "", nil, setupHdr)).s("nonce")
+	if c1 == "" || c2 == "" || c1 == c2 {
+		t.Fatalf("cache nonces invalid: %q vs %q", c1, c2)
+	}
+
+	// Range probe returns 206, exact Content-Range, strong ETag and exact bytes.
+	rngRec := callDrive("GET", "/api/v1/setup/diagnose?check=range", "", nil, map[string]string{
+		"X-Setup-Token": token,
+		"Range":         "bytes=16-47",
+	})
+	if rngRec.Code != 206 || rngRec.Header().Get("Content-Range") != "bytes 16-47/4096" || rngRec.Header().Get("ETag") != diagnoseRangeETag || !bytes.Equal(rngRec.Body.Bytes(), diagnoseRangeBytes[16:48]) {
+		t.Fatalf("range diagnose failed: %d %v len=%d", rngRec.Code, rngRec.Header(), rngRec.Body.Len())
+	}
+
+	// Special-character path probe round-trips UTF-8, space, %, #, ? intact.
+	pathRec := callDrive("GET", "/api/v1/setup/diagnose/path/%E6%B5%8B%E8%AF%95%20100%25%23%3F", "", nil, setupHdr)
+	if pathRec.Code != 200 || decodeJSON(t, pathRec).s("received") != "测试 100%#?" {
+		t.Fatalf("path diagnose failed: %d %s", pathRec.Code, pathRec.Body.String())
+	}
+
+	// Stream probe returns 3 chunks without X-Accel-Buffering so real proxy buffering is tested.
+	strRec := callDrive("GET", "/api/v1/setup/diagnose?check=stream", "", nil, setupHdr)
+	if strRec.Code != 200 || strRec.Body.String() != "chunk-0\nchunk-1\nchunk-2\n" || strRec.Header().Get("X-Accel-Buffering") != "" {
+		t.Fatalf("stream diagnose failed: %d %v %q", strRec.Code, strRec.Header(), strRec.Body.String())
+	}
+
+	// > 1 MiB body probe verifies exact length and SHA-256, and rejects > 2 MiB with 413.
+	payload := make([]byte, (1<<20)+(64<<10))
+	for i := range payload {
+		payload[i] = byte((i*131 + 7) & 0xff)
+	}
+	wantHash := fmt.Sprintf("%x", sha256.Sum256(payload))
+	bodyRec := callDrive("POST", "/api/v1/setup/diagnose?check=body", "", bytes.NewReader(payload), map[string]string{
+		"X-Setup-Token": token,
+		"Content-Type":  "application/octet-stream",
+	})
+	if bodyRec.Code != 200 {
+		t.Fatalf("body diagnose: %d %s", bodyRec.Code, bodyRec.Body.String())
+	}
+	bm := decodeJSON(t, bodyRec)
+	if got, ok := bm["received"].(float64); !ok || got != float64(len(payload)) || bm.s("sha256") != wantHash {
+		t.Fatalf("body diagnose mismatch: %v", bm)
+	}
+	tooBig := callDrive("POST", "/api/v1/setup/diagnose?check=body", "", bytes.NewReader(make([]byte, (2<<20)+16)), map[string]string{
+		"X-Setup-Token": token,
+		"Content-Type":  "application/octet-stream",
+	})
+	if tooBig.Code != 413 {
+		t.Fatalf("expected 413 on >2 MiB body diagnose, got %d", tooBig.Code)
+	}
+
+	// 2. Post-install: /setup/diagnose is locked out; /admin/diagnose enforces admin role.
+	userCookie := seedUserSession(d, "diag-u", "user", 1<<20)
+	adminCookie := seedUserSession(d, "diag-a", "admin", 1<<20)
+	superCookie := seedUserSession(d, "diag-s", "superadmin", 1<<20)
+
+	if locked := callDrive("GET", "/api/v1/setup/diagnose", "", nil, setupHdr); locked.Code != 403 {
+		t.Fatalf("expected 403 on /setup/diagnose after install, got %d", locked.Code)
+	}
+	if anon := callDrive("GET", "/api/v1/admin/diagnose", "", nil, nil); anon.Code != 401 {
+		t.Fatalf("expected 401 on anon /admin/diagnose, got %d", anon.Code)
+	}
+	if norm := callDrive("GET", "/api/v1/admin/diagnose", userCookie, nil, nil); norm.Code != 403 {
+		t.Fatalf("expected 403 on user /admin/diagnose, got %d", norm.Code)
+	}
+	if adm := callDrive("GET", "/api/v1/admin/diagnose?check=headers", adminCookie, nil, nil); adm.Code != 200 {
+		t.Fatalf("admin diagnose failed: %d %s", adm.Code, adm.Body.String())
+	}
+	small := []byte("admin-body-probe")
+	smallHash := fmt.Sprintf("%x", sha256.Sum256(small))
+	sup := callDrive("POST", "/api/v1/admin/diagnose?check=body", superCookie, bytes.NewReader(small), map[string]string{"Content-Type": "application/octet-stream"})
+	if sup.Code != 200 {
+		t.Fatalf("superadmin body diagnose failed: %d %s", sup.Code, sup.Body.String())
+	}
+	sm := decodeJSON(t, sup)
+	if got, ok := sm["received"].(float64); !ok || got != float64(len(small)) || sm.s("sha256") != smallHash {
+		t.Fatalf("superadmin body diagnose mismatch: %v", sm)
+	}
+}
+
+func TestFirstInstallSetupFlowAndGuards(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	prevToken := token
+	token = "first-install-setup-token-32bytes"
+	t.Cleanup(func() { token = prevToken })
+	stateDir := filepath.Join(root, "postgres", "state")
+	t.Setenv("DRIVE_STATE", stateDir)
+	t.Setenv("DRIVE_BACKUP", "")
+	t.Setenv("DRIVE_FEATURE_DEMO", "do-not-leak-switch-value")
+
+	// 0. Verify independent install_001.sql migration registered at storage_revision=5.
+	if d.one("select v from storage_revision where v=5") == nil {
+		t.Fatal("expected storage_revision 5 for install_001.sql")
+	}
+
+	// 1. Pre-install GET /api/v1/setup reports installed=false; public /setup without token or subpath returns real HTTP 404.
+	pre := callDrive("GET", "/api/v1/setup", "", nil, nil)
+	if pre.Code != 200 || decodeJSON(t, pre).b("installed") {
+		t.Fatalf("pre-install GET /api/v1/setup failed: %d %s", pre.Code, pre.Body.String())
+	}
+	if sub404 := callDrive("GET", "/setup/extra", "", nil, nil); sub404.Code != 404 {
+		t.Fatalf("GET /setup/extra expected 404, got %d", sub404.Code)
+	}
+	if noTok404 := callDrive("GET", "/setup", "", nil, nil); noTok404.Code != 404 {
+		t.Fatalf("GET /setup without token expected 404, got %d %s", noTok404.Code, noTok404.Body.String())
+	}
+	// Verify failure count actually committed in PostgreSQL despite the 404 error response (not rolled back).
+	if row := d.one("select failures from login_attempts where subject like 'setup:%'"); row == nil || row.n("failures") != 1 {
+		t.Fatalf("expected committed setup failure count=1 after 404, got %v", row)
+	}
+
+	// 2. Remaining 9 invalid token attempts across public /setup (404) and /api/v1/setup/check (403) lock peer for 15 minutes (429 limited).
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	for i := range 4 {
+		badPub := callDrive("GET", "/setup?token=wrong-token", "", nil, nil)
+		if badPub.Code != 404 {
+			t.Fatalf("wrong public /setup attempt %d expected 404, got %d %s", i+2, badPub.Code, badPub.Body.String())
+		}
+	}
+	for i := range 5 {
+		badRec := callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(`{"token":"wrong-token"}`), jsonHdr)
+		if badRec.Code != 403 {
+			t.Fatalf("wrong /api/v1/setup/check attempt %d expected 403, got %d %s", i+6, badRec.Code, badRec.Body.String())
+		}
+	}
+	if row := d.one("select failures from login_attempts where subject like 'setup:%'"); row == nil || row.n("failures") != 10 {
+		t.Fatalf("expected committed setup failure count=10, got %v", row)
+	}
+	if lockedPub := callDrive("GET", "/setup?token="+url.QueryEscape(token), "", nil, nil); lockedPub.Code != 429 || decodeJSON(t, lockedPub).s("code") != "limited" {
+		t.Fatalf("public /setup during 15m lockout expected 429 limited, got %d %s", lockedPub.Code, lockedPub.Body.String())
+	}
+	if lockedAPI := callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr); lockedAPI.Code != 429 || decodeJSON(t, lockedAPI).s("code") != "limited" {
+		t.Fatalf("API /setup/check during 15m lockout expected 429 limited, got %d %s", lockedAPI.Code, lockedAPI.Body.String())
+	}
+	d.rows("delete from login_attempts where subject like 'setup:%'")
+
+	// 3. Valid public GET /setup?token=<valid> returns HTTP 200 with internal X-Accel-Redirect and private no-store.
+	pubOK := callDrive("GET", "/setup?token="+url.QueryEscape(token), "", nil, nil)
+	if pubOK.Code != 200 || pubOK.Header().Get("X-Accel-Redirect") != "/_internal/index.html" || pubOK.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("valid public /setup entry mismatch: %d %v", pubOK.Code, pubOK.Header())
+	}
+
+	// 4. Valid POST /setup/check reports structured INS-02/INS-06 environment checks (blocking vs advisory, unknown never shown as pass, no host paths or secret values).
+	findCheck := func(cm M, id string) M {
+		raw, ok := cm["checks"].([]any)
+		if !ok {
+			t.Fatalf("missing checks slice in /setup/check: %v", cm)
+		}
+		for _, item := range raw {
+			if m, ok := item.(map[string]any); ok && m["id"] == id {
+				return M(m)
+			}
+		}
+		t.Fatalf("missing check %q in %v", id, raw)
+		return nil
+	}
+	chk := callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr)
+	if chk.Code != 200 {
+		t.Fatalf("POST /setup/check failed: %d %s", chk.Code, chk.Body.String())
+	}
+	cm := decodeJSON(t, chk)
+	if !cm.b("ready") || cm.s("storage") != "ready" || cm.b("backupReady") || cm.b("backupSameDisk") || cm["progress"] != nil {
+		t.Fatalf("unexpected /setup/check result without DRIVE_BACKUP: %v", cm)
+	}
+	if dp, ok := cm["defaultPool"].(map[string]any); !ok || dp["id"] != "default" || dp["sentinelOk"] != true {
+		t.Fatalf("unexpected defaultPool summary: %v", cm["defaultPool"])
+	}
+	if strings.Contains(chk.Body.String(), root) || strings.Contains(chk.Body.String(), "do-not-leak-switch-value") {
+		t.Fatalf("/setup/check must not expose host path or env value: %s", chk.Body.String())
+	}
+	if c := findCheck(cm, "database"); c.s("level") != "blocking" || c.s("status") != "pass" {
+		t.Fatalf("unexpected database check: %v", c)
+	}
+	if c := findCheck(cm, "master_key"); c.s("level") != "blocking" || c.s("status") != "pass" {
+		t.Fatalf("unexpected master_key check: %v", c)
+	}
+	if c := findCheck(cm, "default_sentinel"); c.s("level") != "blocking" || c.s("status") != "pass" {
+		t.Fatalf("unexpected default_sentinel check: %v", c)
+	}
+	if c := findCheck(cm, "storage_separation"); c.s("level") != "advisory" || c.s("status") != "warn" || c.s("code") != "same_fs_as_state" {
+		t.Fatalf("expected single-FS advisory warning for state/bulk on same tmpfs: %v", c)
+	}
+	if c := findCheck(cm, "disk_media_and_benchmark"); c.s("level") != "advisory" || c.s("status") != "unknown" || c.s("code") != "not_executed" {
+		t.Fatalf("unexecuted disk media/benchmark check must stay unknown, never pass: %v", c)
+	}
+	if hp, ok := cm["hardwareProfile"].(map[string]any); !ok {
+		t.Fatalf("expected hardwareProfile view in /setup/check: %v", cm)
+	} else if bm, ok := hp["benchmark"].(map[string]any); !ok || bm["status"] != "idle" {
+		t.Fatalf("ordinary /setup/check must NEVER start disk benchmark, got %v", hp["benchmark"])
+	}
+	if c := findCheck(cm, "backup_dir"); c.s("level") != "advisory" || c.s("status") != "warn" || c.s("code") != "not_configured" {
+		t.Fatalf("unexpected backup_dir check without DRIVE_BACKUP: %v", c)
+	}
+	if c := findCheck(cm, "env_switches"); c.s("level") != "advisory" || c.s("status") != "warn" || c.s("code") != "ignored_drive_env" {
+		t.Fatalf("expected ignored_drive_env warning for DRIVE_FEATURE_DEMO: %v", c)
+	}
+
+	// 4b. Blocking environment regressions (.drive sentinel broken or master.key permissions loose) report ready=false + blocking fail and block POST /setup, then recover cleanly on re-check.
+	sentinelPath := filepath.Join(root, "postgres", "bulk", "default", ".drive")
+	origSentinel, err := os.ReadFile(sentinelPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sentinelPath, []byte("broken-sentinel"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	badSentChk := callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr)
+	if badSentChk.Code != 200 {
+		t.Fatalf("POST /setup/check with broken sentinel should return structured 200 report, got %d %s", badSentChk.Code, badSentChk.Body.String())
+	}
+	bsm := decodeJSON(t, badSentChk)
+	if bsm.b("ready") || bsm.s("storage") != "error" {
+		t.Fatalf("expected ready=false storage=error on broken sentinel: %v", bsm)
+	}
+	if c := findCheck(bsm, "default_sentinel"); c.s("level") != "blocking" || c.s("status") != "fail" || c.s("code") != "sentinel_mismatch" {
+		t.Fatalf("expected blocking sentinel_mismatch fail, got %v", c)
+	}
+	blockedSetup := callDrive("POST", "/api/v1/setup", "", strings.NewReader(fmt.Sprintf(`{"token":%q,"username":"founder","password":"StrongPass#2026!","siteName":"Blocked"}`, token)), jsonHdr)
+	if blockedSetup.Code != 503 || d.one("select id from users limit 1") != nil {
+		t.Fatalf("POST /setup must block with 503 when default sentinel fails: %d %s", blockedSetup.Code, blockedSetup.Body.String())
+	}
+	if err := os.WriteFile(sentinelPath, origSentinel, 0600); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(stateDir, "master.key")
+	if err := os.Chmod(keyPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	badKeyChk := decodeJSON(t, callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr))
+	if badKeyChk.b("ready") {
+		t.Fatalf("expected ready=false when master.key is 0644: %v", badKeyChk)
+	}
+	if c := findCheck(badKeyChk, "master_key"); c.s("level") != "blocking" || c.s("status") != "fail" || c.s("code") != "permissions" {
+		t.Fatalf("expected blocking master_key permissions fail, got %v", c)
+	}
+	if mkSetup := callDrive("POST", "/api/v1/setup", "", strings.NewReader(fmt.Sprintf(`{"token":%q,"username":"founder","password":"StrongPass#2026!","siteName":"Blocked"}`, token)), jsonHdr); mkSetup.Code != 503 {
+		t.Fatalf("POST /setup must block with 503 when master.key permissions are loose: %d %s", mkSetup.Code, mkSetup.Body.String())
+	}
+	if err := os.Chmod(keyPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Blocking master_key with unset DRIVE_STATE reports unknown and MUST NOT falsely pass ready or POST /setup.
+	t.Setenv("DRIVE_STATE", "")
+	unkKeyChk := decodeJSON(t, callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr))
+	if unkKeyChk.b("ready") {
+		t.Fatalf("expected ready=false when blocking master_key is unknown (DRIVE_STATE unset): %v", unkKeyChk)
+	}
+	if c := findCheck(unkKeyChk, "master_key"); c.s("level") != "blocking" || c.s("status") != "unknown" || c.s("code") != "state_env_unset" {
+		t.Fatalf("expected blocking master_key unknown when DRIVE_STATE unset, got %v", c)
+	}
+	if unkSetup := callDrive("POST", "/api/v1/setup", "", strings.NewReader(fmt.Sprintf(`{"token":%q,"username":"founder","password":"StrongPass#2026!","siteName":"Blocked"}`, token)), jsonHdr); unkSetup.Code != 503 {
+		t.Fatalf("POST /setup must block with 503 when blocking master_key is unknown: %d %s", unkSetup.Code, unkSetup.Body.String())
+	}
+	t.Setenv("DRIVE_STATE", stateDir)
+	if healed := decodeJSON(t, callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr)); !healed.b("ready") {
+		t.Fatalf("expected ready=true after restoring sentinel, master.key mode, and DRIVE_STATE (advisory unknown/warn must not block): %v", healed)
+	}
+
+	// 5. DB checkpoint (install_state): auth required, strict allowlist rejects secrets/admin fields, same valid token resumes across fresh context, stale PUTs never overwrite newer draft, intentional Back-and-edit works, restart invalidates old token, DELETE clears checkpoint.
+	if badProg := callDrive("PUT", "/api/v1/setup/progress", "", strings.NewReader(`{"token":"wrong","step":2}`), jsonHdr); badProg.Code != 403 {
+		t.Fatalf("PUT /setup/progress with wrong token expected 403, got %d", badProg.Code)
+	}
+	if badDel := callDrive("DELETE", "/api/v1/setup/progress", "", nil, map[string]string{"X-Setup-Token": "wrong"}); badDel.Code != 403 {
+		t.Fatalf("DELETE /setup/progress with wrong token expected 403, got %d", badDel.Code)
+	}
+	for _, forbidden := range []string{
+		fmt.Sprintf(`{"token":%q,"step":2,"password":"secret"}`, token),
+		fmt.Sprintf(`{"token":%q,"step":2,"username":"founder"}`, token),
+		fmt.Sprintf(`{"token":%q,"step":2,"email":"a@example.com"}`, token),
+		fmt.Sprintf(`{"token":%q,"step":6,"siteName":"TooFar"}`, token),
+		fmt.Sprintf(`{"token":%q,"step":2,"version":-1}`, token),
+	} {
+		r := callDrive("PUT", "/api/v1/setup/progress", "", strings.NewReader(forbidden), jsonHdr)
+		if r.Code != 400 {
+			t.Fatalf("PUT /setup/progress forbidden payload expected 400, got %d %s", r.Code, r.Body.String())
+		}
+	}
+	saveRec := callDrive("PUT", "/api/v1/setup/progress", "", strings.NewReader(fmt.Sprintf(`{"token":%q,"step":4,"version":0,"siteName":"Resume Cloud","registration":true,"approval":false,"backup":true,"intervalHours":12,"retainDays":30}`, token)), jsonHdr)
+	if saveRec.Code != 200 {
+		t.Fatalf("PUT /setup/progress failed: %d %s", saveRec.Code, saveRec.Body.String())
+	}
+	savedProg := decodeJSON(t, saveRec)
+	if savedProg.n("version") != 1 {
+		t.Fatalf("expected version=1 after first PUT /setup/progress, got %v", savedProg)
+	}
+	if strings.Contains(saveRec.Body.String(), token) || strings.Contains(saveRec.Body.String(), "_rev") {
+		t.Fatalf("PUT /setup/progress must never echo setup token or internal _rev: %s", saveRec.Body.String())
+	}
+	stRow := d.one("select token_digest,step,draft::text draft_text,completed_at from install_state where singleton")
+	if stRow == nil || stRow.s("token_digest") != digest(token) || stRow.n("step") != 4 || strings.Contains(stRow.s("draft_text"), token) || stRow["completed_at"] != nil {
+		t.Fatalf("unexpected install_state row: %v", stRow)
+	}
+	// Fresh context check with same valid token restores exact DB checkpoint including version.
+	resumeChk := decodeJSON(t, callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr))
+	rp, ok := resumeChk["progress"].(map[string]any)
+	if !ok || rp["step"] != float64(4) || rp["version"] != float64(1) || rp["siteName"] != "Resume Cloud" || rp["registration"] != true || rp["approval"] != false || rp["backup"] != true || rp["intervalHours"] != float64(12) || rp["retainDays"] != float64(30) {
+		t.Fatalf("failed to restore DB checkpoint with same valid token: %v", resumeChk["progress"])
+	}
+	// Delayed stale PUTs (outdated version OR version-less lower-step PUT) must return 409 conflict and NEVER overwrite newer draft or step.
+	staleVerRec := callDrive("PUT", "/api/v1/setup/progress", "", strings.NewReader(fmt.Sprintf(`{"token":%q,"step":4,"version":0,"siteName":"Stale Overwrite","registration":false,"backup":false}`, token)), jsonHdr)
+	if staleVerRec.Code != 409 {
+		t.Fatalf("stale version PUT expected 409 conflict, got %d %s", staleVerRec.Code, staleVerRec.Body.String())
+	}
+	staleLowerRec := callDrive("PUT", "/api/v1/setup/progress", "", strings.NewReader(fmt.Sprintf(`{"token":%q,"step":2,"siteName":"Stale Lower","registration":false}`, token)), jsonHdr)
+	if staleLowerRec.Code != 409 {
+		t.Fatalf("version-less stale lower-step PUT expected 409 conflict, got %d %s", staleLowerRec.Code, staleLowerRec.Body.String())
+	}
+	afterStale := decodeJSON(t, callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr))
+	if ap, ok := afterStale["progress"].(map[string]any); !ok || ap["step"] != float64(4) || ap["version"] != float64(1) || ap["siteName"] != "Resume Cloud" || ap["registration"] != true || ap["backup"] != true {
+		t.Fatalf("stale PUT corrupted newer draft or step: %v", afterStale["progress"])
+	}
+	// Intentional Back-and-edit carrying current version=1 succeeds, keeps monotonic step=4, updates siteName, preserves other fields, and bumps version=2.
+	backEditRec := callDrive("PUT", "/api/v1/setup/progress", "", strings.NewReader(fmt.Sprintf(`{"token":%q,"step":2,"version":1,"siteName":"Edited Cloud"}`, token)), jsonHdr)
+	if backEditRec.Code != 200 {
+		t.Fatalf("intentional back-and-edit with current version failed: %d %s", backEditRec.Code, backEditRec.Body.String())
+	}
+	be := decodeJSON(t, backEditRec)
+	if be.n("step") != 4 || be.n("version") != 2 || be.s("siteName") != "Edited Cloud" || !be.b("registration") || !be.b("backup") {
+		t.Fatalf("intentional back-and-edit result mismatch: %v", be)
+	}
+	// Simulate restart with a brand-new token: old token returns 404/403, new token does not inherit old token's checkpoint.
+	oldToken := token
+	token = "restarted-install-setup-token-new"
+	if oldPub := callDrive("GET", "/setup?token="+url.QueryEscape(oldToken), "", nil, nil); oldPub.Code != 404 {
+		t.Fatalf("restarted server old token on GET /setup expected 404, got %d", oldPub.Code)
+	}
+	if oldAPI := callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, oldToken)), jsonHdr); oldAPI.Code != 403 {
+		t.Fatalf("restarted server old token on /setup/check expected 403, got %d", oldAPI.Code)
+	}
+	newChk := decodeJSON(t, callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr))
+	if newChk["progress"] != nil {
+		t.Fatalf("new token after restart must not inherit old token checkpoint: %v", newChk["progress"])
+	}
+	// Explicit discard via DELETE /setup/progress clears DB checkpoint and rejects delayed PUT with old version.
+	if sr := callDrive("PUT", "/api/v1/setup/progress", "", strings.NewReader(fmt.Sprintf(`{"token":%q,"step":3,"version":0,"siteName":"Temp"}`, token)), jsonHdr); sr.Code != 200 {
+		t.Fatalf("PUT /setup/progress with new token failed: %d", sr.Code)
+	}
+	if dr := callDrive("DELETE", "/api/v1/setup/progress", "", nil, map[string]string{"X-Setup-Token": token}); dr.Code != 204 {
+		t.Fatalf("DELETE /setup/progress expected 204, got %d %s", dr.Code, dr.Body.String())
+	}
+	if lateResurrect := callDrive("PUT", "/api/v1/setup/progress", "", strings.NewReader(fmt.Sprintf(`{"token":%q,"step":3,"version":1,"siteName":"Zombie"}`, token)), jsonHdr); lateResurrect.Code != 409 {
+		t.Fatalf("delayed PUT after DELETE expected 409 conflict, got %d %s", lateResurrect.Code, lateResurrect.Body.String())
+	}
+	if afterDel := decodeJSON(t, callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr)); afterDel["progress"] != nil {
+		t.Fatalf("expected nil progress after DELETE /setup/progress, got %v", afterDel["progress"])
+	}
+
+	// Enable isolated 0700 backup dir (same /tmp FS as bulk) -> backupReady=true, backupSameDisk=true, INS-06 advisory warn; save step 5 checkpoint before final submit.
+	backupDir := filepath.Join(root, "setup-backup-dir")
+	if err := os.MkdirAll(backupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRIVE_BACKUP", backupDir)
+	chk2 := callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr)
+	cm2 := decodeJSON(t, chk2)
+	if chk2.Code != 200 || !cm2.b("backupReady") || !cm2.b("backupSameDisk") {
+		t.Fatalf("POST /setup/check with DRIVE_BACKUP on same FS expected backupReady=true backupSameDisk=true: %d %s", chk2.Code, chk2.Body.String())
+	}
+	if c := findCheck(cm2, "backup_dir"); c.s("level") != "advisory" || c.s("status") != "warn" || c.s("code") != "same_fs_as_bulk" {
+		t.Fatalf("expected same_fs_as_bulk advisory warning for backup_dir on same FS: %v", c)
+	}
+	if sr := callDrive("PUT", "/api/v1/setup/progress", "", strings.NewReader(fmt.Sprintf(`{"token":%q,"step":5,"version":0,"siteName":"Yoko Cloud","backup":true,"intervalHours":12,"retainDays":30}`, token)), jsonHdr); sr.Code != 200 {
+		t.Fatalf("save step 5 checkpoint failed: %d", sr.Code)
+	}
+
+	// 6. Invalid POST /setup inputs roll back cleanly (no user, site unchanged, token valid, install_state checkpoint preserved for retry).
+	for _, badBody := range []string{
+		fmt.Sprintf(`{"token":%q,"username":"admin","password":"password123","siteName":"My Drive"}`, token),
+		fmt.Sprintf(`{"token":%q,"username":"admin","password":"StrongPass#2026!","siteName":%q}`, token, strings.Repeat("a", 81)),
+		fmt.Sprintf(`{"token":%q,"username":"admin","password":"StrongPass#2026!","locale":"fr"}`, token),
+	} {
+		r := callDrive("POST", "/api/v1/setup", "", strings.NewReader(badBody), jsonHdr)
+		if r.Code != 400 {
+			t.Fatalf("invalid POST /setup expected 400, got %d %s", r.Code, r.Body.String())
+		}
+	}
+	if d.one("select id from users limit 1") != nil || token == "" {
+		t.Fatalf("failed POST /setup must roll back user and preserve token")
+	}
+	if keep := d.one("select step,completed_at from install_state where singleton"); keep == nil || keep.n("step") != 5 || keep["completed_at"] != nil {
+		t.Fatalf("failed POST /setup must preserve install_state checkpoint for retry, got %v", keep)
+	}
+
+	// 7. Valid POST /setup atomically creates superadmin without TOTP, updates site, audits setup, clears install_state draft + sets completed_at, and clears in-memory token.
+	origToken := token
+	setupReq := fmt.Sprintf(`{"token":%q,"username":"founder","password":"StrongPass#2026!","displayName":"Founder","siteName":"Yoko Cloud","locale":"ja"}`, origToken)
+	doneRec := callDrive("POST", "/api/v1/setup", "", strings.NewReader(setupReq), jsonHdr)
+	if doneRec.Code != 200 {
+		t.Fatalf("POST /setup failed: %d %s", doneRec.Code, doneRec.Body.String())
+	}
+	adminUser := decodeJSON(t, doneRec)
+	if adminUser.s("role") != "superadmin" || adminUser.b("totp") {
+		t.Fatalf("unexpected created superadmin: %v", adminUser)
+	}
+	if prefs, ok := adminUser["preferences"].(map[string]any); !ok || len(prefs) != 0 {
+		t.Fatalf("newly created superadmin preferences must remain empty (auto language), got %v", adminUser["preferences"])
+	}
+	if token != "" {
+		t.Fatalf("POST /setup must scrub in-memory setup token on commit")
+	}
+	if d.one("select id from audit where action='setup' and target=$1", adminUser.s("id")) == nil {
+		t.Fatalf("expected setup completion audit entry")
+	}
+	fin := d.one("select token_digest,step,draft::text draft_text,completed_at from install_state where singleton")
+	if fin == nil || fin.s("token_digest") != "" || fin.n("step") != 6 || fin.s("draft_text") != "{}" || fin["completed_at"] == nil {
+		t.Fatalf("expected install_state cleared and completed_at set atomically, got %v", fin)
+	}
+
+	// 8. Post-install: public /setup returns real HTTP 404; internal /api/v1/setup/* endpoints permanently return 403; GET /api/v1/setup reports installed=true.
+	post := callDrive("GET", "/api/v1/setup", "", nil, nil)
+	pm := decodeJSON(t, post)
+	if post.Code != 200 || !pm.b("installed") || pm.s("siteName") != "Yoko Cloud" || pm.s("locale") != "ja" {
+		t.Fatalf("post-install GET /api/v1/setup mismatch: %d %v", post.Code, pm)
+	}
+	if pubAfter := callDrive("GET", "/setup", "", nil, nil); pubAfter.Code != 404 {
+		t.Fatalf("post-install GET /setup expected 404, got %d", pubAfter.Code)
+	}
+	if pubOld := callDrive("GET", "/setup?token="+url.QueryEscape(origToken), "", nil, nil); pubOld.Code != 404 {
+		t.Fatalf("post-install GET /setup?token=<old> expected 404, got %d", pubOld.Code)
+	}
+	if retryChk := callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, origToken)), jsonHdr); retryChk.Code != 403 {
+		t.Fatalf("post-install /setup/check expected 403, got %d", retryChk.Code)
+	}
+	if retryProg := callDrive("PUT", "/api/v1/setup/progress", "", strings.NewReader(fmt.Sprintf(`{"token":%q,"step":1}`, origToken)), jsonHdr); retryProg.Code != 403 {
+		t.Fatalf("post-install /setup/progress PUT expected 403, got %d", retryProg.Code)
+	}
+	if retryDel := callDrive("DELETE", "/api/v1/setup/progress", "", nil, map[string]string{"X-Setup-Token": origToken}); retryDel.Code != 403 {
+		t.Fatalf("post-install /setup/progress DELETE expected 403, got %d", retryDel.Code)
+	}
+	if retrySetup := callDrive("POST", "/api/v1/setup", "", strings.NewReader(setupReq), jsonHdr); retrySetup.Code != 403 {
+		t.Fatalf("post-install /setup expected 403, got %d", retrySetup.Code)
+	}
+	if retryDiag := callDrive("GET", "/api/v1/setup/diagnose", "", nil, map[string]string{"X-Setup-Token": origToken}); retryDiag.Code != 403 {
+		t.Fatalf("post-install /setup/diagnose expected 403, got %d", retryDiag.Code)
+	}
+
+	// 9. Superadmin logs in without 2FA, applies auth & backup settings, and enters drive (/files).
+	loginRec := callDrive("POST", "/api/v1/login", "", strings.NewReader(`{"username":"founder","password":"StrongPass#2026!"}`), jsonHdr)
+	if loginRec.Code != 200 {
+		t.Fatalf("superadmin login failed: %d %s", loginRec.Code, loginRec.Body.String())
+	}
+	var sessionCookie string
+	for _, ck := range loginRec.Result().Cookies() {
+		if ck.Name == "drive" {
+			sessionCookie = ck.Value
+		}
+	}
+	if sessionCookie == "" {
+		t.Fatalf("expected drive session cookie on superadmin login")
+	}
+	meRec := callDrive("GET", "/api/v1/me", sessionCookie, nil, nil)
+	if meRec.Code != 200 || decodeJSON(t, meRec).s("role") != "superadmin" {
+		t.Fatalf("GET /me failed: %d %s", meRec.Code, meRec.Body.String())
+	}
+	// 9b. Before enabling backups: dashboard & backup settings report enabled=false (for A1/A6 continuous risk banners) and dirReady=true without leaking host paths.
+	dashOffRec := callDrive("GET", "/api/v1/admin/dashboard", sessionCookie, nil, nil)
+	if dashOffRec.Code != 200 || strings.Contains(dashOffRec.Body.String(), root) {
+		t.Fatalf("GET /admin/dashboard failed or leaked host path: %d %s", dashOffRec.Code, dashOffRec.Body.String())
+	}
+	dashOff := decodeJSON(t, dashOffRec)
+	bsOff, ok := dashOff["backupStatus"].(map[string]any)
+	if dashOff.b("backup") || dashOff["lastBackup"] != nil || !ok || bsOff["enabled"] != false || bsOff["dirReady"] != true || bsOff["sameDisk"] != true {
+		t.Fatalf("expected backup disabled + dirReady=true before enabling backup: %v", dashOff)
+	}
+	bCfgRec := callDrive("GET", "/api/v1/admin/settings/backup", sessionCookie, nil, nil)
+	if bCfgRec.Code != 200 || strings.Contains(bCfgRec.Body.String(), root) {
+		t.Fatalf("GET /admin/settings/backup failed or leaked host path: %d %s", bCfgRec.Code, bCfgRec.Body.String())
+	}
+	bCfg := decodeJSON(t, bCfgRec)
+	if bsb, ok := bCfg["backupStatus"].(map[string]any); !ok || bsb["enabled"] != false || bsb["dirReady"] != true || bsb["sameDisk"] != true {
+		t.Fatalf("unexpected backupStatus on GET /admin/settings/backup: %v", bCfg)
+	}
+	// Apply wizard backup schedule: saved settings take effect, yet lastBackup remains nil until a snapshot actually completes.
+	bPatch := callDrive("PATCH", "/api/v1/admin/settings/backup", sessionCookie, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"enabled":true,"intervalHours":12,"retainDays":30}}`, bCfg.n("version"))), jsonHdr)
+	if bPatch.Code != 200 {
+		t.Fatalf("PATCH /admin/settings/backup failed: %d %s", bPatch.Code, bPatch.Body.String())
+	}
+	dashOn := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", sessionCookie, nil, nil))
+	bsOn, ok := dashOn["backupStatus"].(map[string]any)
+	if !dashOn.b("backup") || dashOn["lastBackup"] != nil || !ok || bsOn["enabled"] != true || bsOn["intervalHours"] != float64(12) || bsOn["retainDays"] != float64(30) || bsOn["queued"] != float64(0) || bsOn["latest"] != nil {
+		t.Fatalf("saved backup schedule must not report a completed snapshot: %v", dashOn)
+	}
+	// Queue first snapshot: status is queued, dashboard still reports lastBackup=nil (never misreports queued as ready).
+	qRec := callDrive("POST", "/api/v1/admin/backup", sessionCookie, strings.NewReader(`{}`), jsonHdr)
+	if qRec.Code != 200 {
+		t.Fatalf("POST /admin/backup failed: %d %s", qRec.Code, qRec.Body.String())
+	}
+	qm := decodeJSON(t, qRec)
+	if qm.s("id") == "" || qm.s("status") != "queued" {
+		t.Fatalf("expected queued first snapshot, got %v", qm)
+	}
+	dashQueued := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", sessionCookie, nil, nil))
+	bsQ, ok := dashQueued["backupStatus"].(map[string]any)
+	latestQ, lok := bsQ["latest"].(map[string]any)
+	if dashQueued["lastBackup"] != nil || !ok || bsQ["queued"] != float64(1) || !lok || latestQ["id"] != qm.s("id") || latestQ["status"] != "queued" {
+		t.Fatalf("queued first snapshot must not be reported as lastBackup ready: %v", dashQueued)
+	}
+	filesRec := callDrive("GET", "/api/v1/files", sessionCookie, nil, nil)
+	if filesRec.Code != 200 {
+		t.Fatalf("entering drive GET /files failed: %d %s", filesRec.Code, filesRec.Body.String())
+	}
+}
+
+func TestHardwareDetectionAndOptionalBenchmark(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	prevToken := token
+	token = "hw-bench-setup-token-32bytes"
+	t.Cleanup(func() { token = prevToken })
+	stateDir := filepath.Join(root, "postgres", "state")
+	t.Setenv("DRIVE_STATE", stateDir)
+	t.Setenv("FAST_DIR", "")
+
+	// Reset global benchmark state & inject fast deterministic hooks so CI NEVER runs real 60s disk benchmarks.
+	prevCPU, prevMem, prevMedia, prevRunner := readCPUCount, readMemInfo, detectBlockMedia, runDiskBenchTarget
+	prevTimeout, prevStage, prevSize, prevMin := benchTimeout, benchStageDur, benchFileSize, benchMinFree
+	t.Cleanup(func() {
+		cancelActiveBenchmark("")
+		benchMu.Lock()
+		benchState = &benchRunState{status: "idle"}
+		benchMu.Unlock()
+		readCPUCount, readMemInfo, detectBlockMedia, runDiskBenchTarget = prevCPU, prevMem, prevMedia, prevRunner
+		benchTimeout, benchStageDur, benchFileSize, benchMinFree = prevTimeout, prevStage, prevSize, prevMin
+	})
+	benchMu.Lock()
+	benchState = &benchRunState{status: "idle"}
+	benchMu.Unlock()
+	readCPUCount = func() int { return 2 }
+	readMemInfo = func() (int64, int64, string) { return 8 << 30, 4 << 30, "cgroup" }
+	detectBlockMedia = func(dir string) (string, string) { return "unknown", "container_or_sysfs_unavailable" }
+	benchMinFree = 0
+
+	setupHdr := map[string]string{"X-Setup-Token": token}
+	jsonHdr := map[string]string{"Content-Type": "application/json", "X-Setup-Token": token}
+
+	// 1. Auth required on /setup/benchmark; FAST_DIR unset MUST NOT impersonate DRIVE_STATE; container unknown media recommends conservative_fallback.
+	if r := callDrive("GET", "/api/v1/setup/benchmark", "", nil, nil); r.Code != 403 {
+		t.Fatalf("unauthenticated GET /setup/benchmark expected 403, got %d", r.Code)
+	}
+	hw0Rec := callDrive("GET", "/api/v1/setup/benchmark", "", nil, setupHdr)
+	if hw0Rec.Code != 200 || strings.Contains(hw0Rec.Body.String(), root) {
+		t.Fatalf("GET /setup/benchmark failed or leaked host path: %d %s", hw0Rec.Code, hw0Rec.Body.String())
+	}
+	hw0 := decodeJSON(t, hw0Rec)
+	findTarget := func(m M, name string) M {
+		for _, item := range m["targets"].([]any) {
+			tm := M(item.(map[string]any))
+			if tm.s("target") == name {
+				return tm
+			}
+		}
+		t.Fatalf("missing target %q in %v", name, m["targets"])
+		return nil
+	}
+	if ft := findTarget(hw0, "fast"); ft.b("configured") || ft.b("ready") || ft.s("reason") != "fast_dir_unset" {
+		t.Fatalf("unset FAST_DIR must stay unconfigured (never impersonate DRIVE_STATE): %v", ft)
+	}
+	if bt := findTarget(hw0, "bulk"); !bt.b("ready") || bt.s("media") != "unknown" {
+		t.Fatalf("unexpected BULK_DIR detection with unknown container media: %v", bt)
+	}
+	if rec := M(hw0["recommended"].(map[string]any)); rec.s("profileId") != profileConservative || rec["maxConcurrentStreams"] != float64(4) {
+		t.Fatalf("unbenchmarked unknown media must recommend conservative_fallback (4 streams): %v", rec)
+	}
+	if bm := M(hw0["benchmark"].(map[string]any)); bm["scratchFileMiB"] != float64(64) || bm["cumulativeWriteCapped"] != false {
+		t.Fatalf("benchmark metadata must distinguish scratchFileMiB from uncapped cumulative writes: %v", bm)
+	}
+	if re, ok := hw0["runtimeEffect"].(map[string]any); !ok || re["iopsSchedulerActive"] != false || re["streamLimiterActive"] != false {
+		t.Fatalf("runtimeEffect must honestly report unimplemented IOPS/stream limiters as inactive: %v", hw0["runtimeEffect"])
+	}
+
+	// 1b. Pre-existing .bench directory & unrelated files must NEVER be removed on cleanup (zero disk-benchmark I/O via pre-cancelled context).
+	{
+		existingDir := t.TempDir()
+		preBench := filepath.Join(existingDir, ".bench")
+		if err := os.Mkdir(preBench, 0700); err != nil {
+			t.Fatal(err)
+		}
+		keepPath := filepath.Join(preBench, "keep.txt")
+		if err := os.WriteFile(keepPath, []byte("preserve-me"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cctx, ccancel := context.WithCancel(t.Context())
+		ccancel()
+		res, _ := executeDiskBenchTarget(cctx, benchTargetInfo{Target: "fast", Ready: true, dir: existingDir}, "preserve1", nil)
+		if !res.CleanupOK {
+			t.Fatalf("expected CleanupOK on cancelled scratch run, got %+v", res)
+		}
+		if _, err := os.Stat(filepath.Join(preBench, "run-preserve1.tmp")); !os.IsNotExist(err) {
+			t.Fatalf("expected scratch temp file removed, err=%v", err)
+		}
+		if b, err := os.ReadFile(keepPath); err != nil || string(b) != "preserve-me" {
+			t.Fatalf("pre-existing .bench sibling file must be preserved, err=%v content=%q", err, string(b))
+		}
+		// Even if pre-existing .bench was empty before the run, it must still remain.
+		if err := os.Remove(keepPath); err != nil {
+			t.Fatal(err)
+		}
+		resEmpty, _ := executeDiskBenchTarget(cctx, benchTargetInfo{Target: "fast", Ready: true, dir: existingDir}, "preserve2", nil)
+		if !resEmpty.CleanupOK {
+			t.Fatalf("expected CleanupOK on pre-existing empty .bench, got %+v", resEmpty)
+		}
+		if st, err := os.Stat(preBench); err != nil || !st.IsDir() {
+			t.Fatalf("pre-existing empty .bench directory must NOT be deleted, err=%v", err)
+		}
+		// By contrast, a .bench directory created by this run is cleanly removed when empty.
+		freshDir := t.TempDir()
+		resFresh, _ := executeDiskBenchTarget(cctx, benchTargetInfo{Target: "fast", Ready: true, dir: freshDir}, "fresh1", nil)
+		if !resFresh.CleanupOK {
+			t.Fatalf("expected CleanupOK on freshly created .bench, got %+v", resFresh)
+		}
+		if _, err := os.Stat(filepath.Join(freshDir, ".bench")); !os.IsNotExist(err) {
+			t.Fatalf("newly created empty .bench directory should be removed after cleanup, err=%v", err)
+		}
+	}
+
+	// 2. FAST_DIR overlapping DRIVE_STATE is explicitly rejected (overlap_state).
+	t.Setenv("FAST_DIR", stateDir)
+	hwOverlap := decodeJSON(t, callDrive("GET", "/api/v1/setup/benchmark", "", nil, setupHdr))
+	if ft := findTarget(hwOverlap, "fast"); !ft.b("configured") || ft.b("ready") || ft.s("reason") != "overlap_state" {
+		t.Fatalf("FAST_DIR equal to DRIVE_STATE must be rejected with overlap_state: %v", ft)
+	}
+	t.Setenv("FAST_DIR", "")
+
+	// 3. Concurrency guard (409 while running) + cancel via DELETE -> conservative fallback + zero residue.
+	startedCh := make(chan struct{}, 1)
+	releaseCh := make(chan struct{})
+	runDiskBenchTarget = func(ctx context.Context, target benchTargetInfo, runID string, onStage func(string)) (benchTargetResult, error) {
+		if onStage != nil {
+			onStage("rand4k")
+		}
+		select {
+		case startedCh <- struct{}{}:
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return benchTargetResult{Target: target.Target, Status: "cancelled", Reason: "cancelled", Media: target.Media, CleanupOK: true}, ctx.Err()
+		case <-releaseCh:
+			return benchTargetResult{Target: target.Target, Status: "completed", Media: target.Media, Rand4kWriteIOPS: 95, Rand4kReadIOPS: 110, Seq1mWriteMBs: 120, Seq1mReadMBs: 140, Seq4mWriteMBs: 135, Seq4mReadMBs: 155, DurationMs: 12, CleanupOK: true}, nil
+		}
+	}
+	startRec := callDrive("POST", "/api/v1/setup/benchmark", "", strings.NewReader(`{}`), jsonHdr)
+	if startRec.Code != 202 {
+		t.Fatalf("POST /setup/benchmark expected 202, got %d %s", startRec.Code, startRec.Body.String())
+	}
+	<-startedCh
+	dupRec := callDrive("POST", "/api/v1/setup/benchmark", "", strings.NewReader(`{}`), jsonHdr)
+	if dupRec.Code != 409 || decodeJSON(t, dupRec).s("code") != "benchmark_running" {
+		t.Fatalf("concurrent POST /setup/benchmark expected 409 benchmark_running, got %d %s", dupRec.Code, dupRec.Body.String())
+	}
+	cancelRec := callDrive("DELETE", "/api/v1/setup/benchmark", "", nil, setupHdr)
+	if cancelRec.Code != 200 {
+		t.Fatalf("DELETE /setup/benchmark expected 200, got %d %s", cancelRec.Code, cancelRec.Body.String())
+	}
+	afterCancel := decodeJSON(t, callDrive("GET", "/api/v1/setup/benchmark", "", nil, setupHdr))
+	if bm := M(afterCancel["benchmark"].(map[string]any)); bm.s("status") != "cancelled" {
+		t.Fatalf("expected cancelled status after DELETE, got %v", bm)
+	}
+	if rec := M(afterCancel["recommended"].(map[string]any)); rec.s("profileId") != profileConservative {
+		t.Fatalf("cancelled benchmark must recommend conservative_fallback: %v", rec)
+	}
+
+	// 4. Completed benchmark (mocked fast, no real 60s wait) recommends target_2c8g_low_iops and persists on POST /setup.
+	close(releaseCh)
+	start2 := callDrive("POST", "/api/v1/setup/benchmark", "", strings.NewReader(`{}`), jsonHdr)
+	if start2.Code != 202 {
+		t.Fatalf("second POST /setup/benchmark expected 202, got %d %s", start2.Code, start2.Body.String())
+	}
+	benchMu.Lock()
+	doneCh := benchState.done
+	benchMu.Unlock()
+	if doneCh != nil {
+		<-doneCh
+	}
+	afterDone := decodeJSON(t, callDrive("GET", "/api/v1/setup/benchmark", "", nil, setupHdr))
+	if bm := M(afterDone["benchmark"].(map[string]any)); bm.s("status") != "completed" {
+		t.Fatalf("expected completed benchmark, got %v", bm)
+	}
+	if rec := M(afterDone["recommended"].(map[string]any)); rec.s("profileId") != profileTarget2C8G || rec["maxConcurrentStreams"] != float64(8) {
+		t.Fatalf("completed 2C8G benchmark must recommend target_2c8g_low_iops (8 streams): %v", rec)
+	}
+	// Checkpoint saves hardwareProfile & benchSkipped; invalid profile rejected with 400.
+	if badProf := callDrive("PUT", "/api/v1/setup/progress", "", strings.NewReader(fmt.Sprintf(`{"token":%q,"step":3,"version":0,"hardwareProfile":"unapproved_tier"}`, token)), jsonHdr); badProf.Code != 400 {
+		t.Fatalf("unapproved hardwareProfile expected 400, got %d", badProf.Code)
+	}
+	if saveProf := callDrive("PUT", "/api/v1/setup/progress", "", strings.NewReader(fmt.Sprintf(`{"token":%q,"step":3,"version":0,"hardwareProfile":%q,"benchSkipped":false}`, token, profileTarget2C8G)), jsonHdr); saveProf.Code != 200 {
+		t.Fatalf("PUT /setup/progress hardwareProfile failed: %d %s", saveProf.Code, saveProf.Body.String())
+	}
+	// Complete setup -> atomically persists applied hardwareProfile into settings.performance & closes /setup/benchmark.
+	setupBody := fmt.Sprintf(`{"token":%q,"username":"founder","password":"StrongPass#2026!","siteName":"Bench Cloud","hardwareProfile":%q}`, token, profileTarget2C8G)
+	if doneSetup := callDrive("POST", "/api/v1/setup", "", strings.NewReader(setupBody), jsonHdr); doneSetup.Code != 200 {
+		t.Fatalf("POST /setup with hardwareProfile failed: %d %s", doneSetup.Code, doneSetup.Body.String())
+	}
+	if postBench := callDrive("POST", "/api/v1/setup/benchmark", "", strings.NewReader(`{}`), jsonHdr); postBench.Code != 403 {
+		t.Fatalf("post-install POST /setup/benchmark expected 403, got %d", postBench.Code)
+	}
+
+	// 5. Post-install A11 permissions: normal admin can GET /admin/hardware but gets 403 on benchmark/profile; superadmin can apply & restore defaults with history.
+	superCookie := seedUserSession(d, "hw-super", "superadmin", 64<<20)
+	adminCookie := seedUserSession(d, "hw-admin", "admin", 64<<20)
+	if r := callDrive("GET", "/api/v1/admin/hardware", adminCookie, nil, nil); r.Code != 200 {
+		t.Fatalf("admin GET /admin/hardware expected 200, got %d", r.Code)
+	}
+	if r := callDrive("POST", "/api/v1/admin/hardware/benchmark", adminCookie, strings.NewReader(`{}`), map[string]string{"Content-Type": "application/json"}); r.Code != 403 {
+		t.Fatalf("normal admin POST /admin/hardware/benchmark expected 403, got %d", r.Code)
+	}
+	if r := callDrive("POST", "/api/v1/admin/hardware/profile", adminCookie, strings.NewReader(`{"profileId":"conservative_fallback"}`), map[string]string{"Content-Type": "application/json"}); r.Code != 403 {
+		t.Fatalf("normal admin POST /admin/hardware/profile expected 403, got %d", r.Code)
+	}
+	hwAdmin := decodeJSON(t, callDrive("GET", "/api/v1/admin/hardware", superCookie, nil, nil))
+	if ap, ok := hwAdmin["applied"].(map[string]any); !ok || ap["profileId"] != profileTarget2C8G || ap["source"] != "benchmark" {
+		t.Fatalf("expected setup-applied hardwareProfile on A11: %v", hwAdmin["applied"])
+	}
+	// Customize all 3 existing runtime settings (performance.workers, storage.packMiB, media.transcode), then verify:
+	// (a) saving profile with restoreDefaults=false preserves manual runtime values;
+	// (b) restoreDefaults=true restores ONLY those 3 existing runtime consumers and writes history for each changed section.
+	superJSON := map[string]string{"Content-Type": "application/json"}
+	for _, tc := range []struct {
+		section string
+		values  string
+	}{
+		{"performance", `{"workers":3}`},
+		{"storage", `{"packMiB":8}`},
+		{"media", `{"transcode":true}`},
+	} {
+		cur := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/"+tc.section, superCookie, nil, nil))
+		pr := callDrive("PATCH", "/api/v1/admin/settings/"+tc.section, superCookie, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":%s}`, cur.n("version"), tc.values)), superJSON)
+		if pr.Code != 200 {
+			t.Fatalf("customize %s failed: %d %s", tc.section, pr.Code, pr.Body.String())
+		}
+	}
+	saveOnlyRec := callDrive("POST", "/api/v1/admin/hardware/profile", superCookie, strings.NewReader(`{"profileId":"conservative_fallback","restoreDefaults":false}`), superJSON)
+	if saveOnlyRec.Code != 200 {
+		t.Fatalf("superadmin save profile failed: %d %s", saveOnlyRec.Code, saveOnlyRec.Body.String())
+	}
+	saveOnly := decodeJSON(t, saveOnlyRec)
+	reSave := M(saveOnly["runtimeEffect"].(map[string]any))
+	enfSave := M(reSave["enforced"].(map[string]any))
+	if enfSave["workers"] != float64(3) || enfSave["smallFilePackMiB"] != float64(8) || enfSave["transcode"] != true || reSave["iopsSchedulerActive"] != false || reSave["streamLimiterActive"] != false {
+		t.Fatalf("restoreDefaults=false must preserve custom runtime settings and report inactive IOPS/stream limiters: %v", reSave)
+	}
+	profRec := callDrive("POST", "/api/v1/admin/hardware/profile", superCookie, strings.NewReader(`{"profileId":"conservative_fallback","restoreDefaults":true}`), superJSON)
+	if profRec.Code != 200 {
+		t.Fatalf("superadmin POST /admin/hardware/profile restoreDefaults failed: %d %s", profRec.Code, profRec.Body.String())
+	}
+	profRes := decodeJSON(t, profRec)
+	reRest := M(profRes["runtimeEffect"].(map[string]any))
+	enfRest := M(reRest["enforced"].(map[string]any))
+	if enfRest["workers"] != float64(1) || enfRest["smallFilePackMiB"] != float64(4) || enfRest["transcode"] != false || reRest["iopsSchedulerActive"] != false || reRest["streamLimiterActive"] != false {
+		t.Fatalf("restoreDefaults=true must restore workers/packMiB/transcode to profile defaults without claiming IOPS/stream limiting: %v", reRest)
+	}
+	for _, sec := range []string{"performance", "storage", "media"} {
+		if d.one("select id from history where section=$1 limit 1", sec) == nil {
+			t.Fatalf("expected settings history record for %s after restoring hardware profile defaults", sec)
+		}
+	}
+	// Verify no .bench residue exists under BULK_DIR.
+	if _, err := os.Stat(filepath.Join(root, "postgres", "bulk", ".bench")); !os.IsNotExist(err) {
+		t.Fatalf("expected no .bench residue under BULK_DIR, stat err=%v", err)
+	}
+}
+
+func TestUserFilesAndShareFlows(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	if d.one("select v from storage_revision where v=6") == nil {
+		t.Fatal("expected storage_revision 6 for links_001.sql")
+	}
+	cookieA := seedUserSession(d, "uf-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "uf-b", "user", 64<<20)
+	cookieC := seedUserSession(d, "uf-c", "user", 64<<20)
+	cookieAdm := seedUserSession(d, "uf-admin", "superadmin", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	// 1. Per-file activity pagination beyond 500 global changes without breaking global /changes?after=.
+	fRec := callDrive("POST", "/api/v1/folders", cookieA, strings.NewReader(`{"parentId":"","name":"Collab"}`), jsonHdr)
+	if fRec.Code != 200 {
+		t.Fatalf("create collab folder: %d %s", fRec.Code, fRec.Body.String())
+	}
+	collabID := decodeJSON(t, fRec).s("id")
+	subRec := callDrive("POST", "/api/v1/folders", cookieA, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":"Sub"}`, collabID)), jsonHdr)
+	subID := decodeJSON(t, subRec).s("id")
+	upBody, upCT := multipartBody(t, collabID, "note.txt", []byte("hello"))
+	noteID := decodeJSON(t, callDrive("POST", "/api/v1/files", cookieA, upBody, map[string]string{"Content-Type": upCT})).s("id")
+	// Seed >510 unrelated changes for owner A before adding fresh file activity.
+	d.rows("insert into changes(owner,file,actor,action) select 'uf-a','noise-file','uf-a','edit' from generate_series(1,515)")
+	for i := 0; i < 3; i++ {
+		d.rows("insert into changes(owner,file,actor,action) values('uf-a',$1,'uf-a','edit')", noteID)
+	}
+	// Global cursor remains ascending from after=0 capped at 500.
+	globalCh := decodeJSON(t, callDrive("GET", "/api/v1/changes?after=0", cookieA, nil, nil))
+	if gItems := globalCh["items"].([]any); len(gItems) != 500 {
+		t.Fatalf("expected global /changes?after=0 to return 500 items, got %d", len(gItems))
+	}
+	// Per-file query returns newest activity past #500 and supports before-cursor pagination.
+	p1Rec := callDrive("GET", "/api/v1/changes?fileId="+noteID+"&limit=2", cookieA, nil, nil)
+	if p1Rec.Code != 200 {
+		t.Fatalf("per-file changes page 1: %d %s", p1Rec.Code, p1Rec.Body.String())
+	}
+	p1 := decodeJSON(t, p1Rec)
+	p1Items := p1["items"].([]any)
+	if len(p1Items) != 2 || !p1.b("hasMore") || p1.s("nextBefore") == "" {
+		t.Fatalf("expected 2 items + hasMore + nextBefore, got %v", p1)
+	}
+	p2Rec := callDrive("GET", "/api/v1/changes?fileId="+noteID+"&limit=10&before="+url.QueryEscape(p1.s("nextBefore")), cookieA, nil, nil)
+	if p2Rec.Code != 200 {
+		t.Fatalf("per-file changes page 2: %d %s", p2Rec.Code, p2Rec.Body.String())
+	}
+	p2 := decodeJSON(t, p2Rec)
+	if p2Items := p2["items"].([]any); len(p2Items) != 2 || p2.b("hasMore") {
+		t.Fatalf("expected remaining 2 items and hasMore=false, got %v", p2)
+	}
+	// Unauthorized user C gets 404; authorized read sharee B can query file activity.
+	if unauth := callDrive("GET", "/api/v1/changes?fileId="+noteID, cookieC, nil, nil); unauth.Code != 404 {
+		t.Fatalf("unauthorized per-file changes expected 404, got %d", unauth.Code)
+	}
+	d.rows("insert into shares(id,file,uid,permission) values('sh-ro',$1,'uf-b','read')", collabID)
+	if roAct := callDrive("GET", "/api/v1/changes?fileId="+noteID+"&limit=5", cookieB, nil, nil); roAct.Code != 200 {
+		t.Fatalf("authorized read sharee changes expected 200, got %d %s", roAct.Code, roAct.Body.String())
+	}
+
+	// 2. Shared folder browse metadata, read-only denial, and writable intra-share move vs cross-scope denial.
+	roBrowse := decodeJSON(t, callDrive("GET", "/api/v1/files?parentId="+collabID, cookieB, nil, nil))
+	curRO := M(roBrowse["current"].(map[string]any))
+	if curRO.s("permission") != "read" || curRO.s("shareRootId") != collabID {
+		t.Fatalf("expected read current metadata with shareRootId=%s, got %v", collabID, curRO)
+	}
+	if roMk := callDrive("POST", "/api/v1/folders", cookieB, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":"Nope"}`, collabID)), jsonHdr); roMk.Code != 403 {
+		t.Fatalf("read-only share mkdir expected 403, got %d", roMk.Code)
+	}
+	// Upgrade B to write on Collab.
+	d.rows("update shares set permission='write' where id='sh-ro'")
+	if mvOK := callDrive("PATCH", "/api/v1/files/"+noteID, cookieB, strings.NewReader(fmt.Sprintf(`{"parentId":%q}`, subID)), jsonHdr); mvOK.Code != 200 {
+		t.Fatalf("writable share intra-scope move expected 200, got %d %s", mvOK.Code, mvOK.Body.String())
+	}
+	if mvCross := callDrive("PATCH", "/api/v1/files/"+noteID, cookieB, strings.NewReader(`{"parentId":""}`), jsonHdr); mvCross.Code != 403 {
+		t.Fatalf("cross-scope move to personal root expected 403, got %d", mvCross.Code)
+	}
+	if mvRoot := callDrive("PATCH", "/api/v1/files/"+collabID, cookieB, strings.NewReader(`{"name":"Hijack"}`), jsonHdr); mvRoot.Code != 403 {
+		t.Fatalf("share root rename expected 403, got %d", mvRoot.Code)
+	}
+
+	// 3. Partial batch delete + undo restoring only succeeded items + restore name conflict 409 + link stays revoked.
+	b1, ct1 := multipartBody(t, "", "keep1.txt", []byte("one"))
+	k1 := decodeJSON(t, callDrive("POST", "/api/v1/files", cookieA, b1, map[string]string{"Content-Type": ct1})).s("id")
+	b2, ct2 := multipartBody(t, "", "keep2.txt", []byte("two"))
+	k2 := decodeJSON(t, callDrive("POST", "/api/v1/files", cookieA, b2, map[string]string{"Content-Type": ct2})).s("id")
+	l1 := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, k1)), jsonHdr))
+	l1Tok, l1ID := l1.s("token"), l1.s("id")
+	delBatch := decodeJSON(t, callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"delete","partial":true,"ids":[%q,%q,"nonexistent-id"]}`, k1, k2)), jsonHdr))
+	if len(delBatch["succeeded"].([]any)) != 2 || len(delBatch["failed"].([]any)) != 1 || delBatch["revokedLinks"] != float64(1) {
+		t.Fatalf("expected 2 succeeded, 1 failed, 1 revokedLink; got %v", delBatch)
+	}
+	// Ciphertext must be cleared immediately when file is deleted.
+	if row := d.one("select token_cipher from links where id=$1", l1ID); row.s("token_cipher") != "" {
+		t.Fatalf("expected token_cipher cleared on file delete, got %q", row.s("token_cipher"))
+	}
+	// Create same-name file keep2.txt to provoke restore conflict on k2 while k1 restores cleanly.
+	b2Dup, ct2Dup := multipartBody(t, "", "keep2.txt", []byte("replacement"))
+	if r := callDrive("POST", "/api/v1/files", cookieA, b2Dup, map[string]string{"Content-Type": ct2Dup}); r.Code != 200 {
+		t.Fatalf("create conflicting keep2.txt: %d %s", r.Code, r.Body.String())
+	}
+	undoRec := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"restore","partial":true,"ids":[%q,%q]}`, k1, k2)), jsonHdr)
+	if undoRec.Code != 200 {
+		t.Fatalf("partial undo restore: %d %s", undoRec.Code, undoRec.Body.String())
+	}
+	undoRes := decodeJSON(t, undoRec)
+	if len(undoRes["succeeded"].([]any)) != 1 || len(undoRes["failed"].([]any)) != 1 {
+		t.Fatalf("expected k1 restored and k2 conflict-failed, got %v", undoRes)
+	}
+	if M(undoRes["failed"].([]any)[0].(map[string]any)).s("code") != "conflict" {
+		t.Fatalf("expected conflict code on k2 restore, got %v", undoRes["failed"])
+	}
+	// Link revoked during delete must remain revoked (410) even after k1 is restored via undo.
+	if pubGone := callDrive("GET", "/api/v1/public/"+l1Tok, "", nil, nil); pubGone.Code != 410 {
+		t.Fatalf("expected revoked link to remain 410 after undo restore, got %d", pubGone.Code)
+	}
+
+	// 4. Category alignment, SVG plain-text preview, and TypeScript vs MPEG-TS .ts disambiguation.
+	svgB, svgCT := multipartBody(t, "", "icon.svg", []byte(`<svg onload="alert(1)"></svg>`))
+	svgID := decodeJSON(t, callDrive("POST", "/api/v1/files", cookieA, svgB, map[string]string{"Content-Type": svgCT})).s("id")
+	tsTextB, tsTextCT := multipartBody(t, "", "app.ts", []byte("export const answer: number = 42;\n"))
+	tsTextID := decodeJSON(t, callDrive("POST", "/api/v1/files", cookieA, tsTextB, map[string]string{"Content-Type": tsTextCT})).s("id")
+	mpegTS := make([]byte, 564)
+	mpegTS[0], mpegTS[188], mpegTS[376] = 0x47, 0x47, 0x47
+	tsBinB, tsBinCT := multipartBody(t, "", "clip.ts", mpegTS)
+	tsBinID := decodeJSON(t, callDrive("POST", "/api/v1/files", cookieA, tsBinB, map[string]string{"Content-Type": tsBinCT})).s("id")
+	if prevSVG := callDrive("GET", "/api/v1/files/"+svgID+"/preview", cookieA, nil, nil); prevSVG.Code != 200 || !strings.HasPrefix(prevSVG.Header().Get("Content-Type"), "text/plain") {
+		t.Fatalf("SVG preview must be text/plain, got %d %q", prevSVG.Code, prevSVG.Header().Get("Content-Type"))
+	}
+	if dlSVG := callDrive("GET", "/api/v1/files/"+svgID+"/download", cookieA, nil, nil); dlSVG.Code != 200 || !strings.HasPrefix(dlSVG.Header().Get("Content-Disposition"), "attachment") {
+		t.Fatalf("SVG download must be attachment, got %d %q", dlSVG.Code, dlSVG.Header().Get("Content-Disposition"))
+	}
+	if prevTS := callDrive("GET", "/api/v1/files/"+tsTextID+"/preview", cookieA, nil, nil); prevTS.Code != 200 || !strings.HasPrefix(prevTS.Header().Get("Content-Type"), "text/plain") {
+		t.Fatalf("TypeScript .ts preview must be text/plain, got %d %q %s", prevTS.Code, prevTS.Header().Get("Content-Type"), prevTS.Body.String())
+	}
+	if prevBinText := callDrive("GET", "/api/v1/files/"+tsBinID+"/preview?mode=text", cookieA, nil, nil); prevBinText.Code != 200 || !strings.HasPrefix(prevBinText.Header().Get("Content-Type"), "text/plain") {
+		t.Fatalf("explicit mode=text on .ts must return text/plain, got %d %q", prevBinText.Code, prevBinText.Header().Get("Content-Type"))
+	}
+	if !looksLikeMPEGTS(bytes.NewReader(mpegTS)) || looksLikeMPEGTS(bytes.NewReader([]byte("export const x = 1;\n"))) {
+		t.Fatal("looksLikeMPEGTS failed to distinguish 0x47 MPEG-TS sync packets from TypeScript text")
+	}
+	docsList := callDrive("GET", "/api/v1/files?view=documents", cookieA, nil, nil)
+	if !strings.Contains(docsList.Body.String(), "icon.svg") || !strings.Contains(docsList.Body.String(), "app.ts") {
+		t.Fatalf("documents category must include .svg and .ts: %s", docsList.Body.String())
+	}
+	vidsList := callDrive("GET", "/api/v1/files?view=videos", cookieA, nil, nil)
+	if !strings.Contains(vidsList.Body.String(), "clip.ts") {
+		t.Fatalf("videos category must include .ts: %s", vidsList.Body.String())
+	}
+
+	// 5. Link policy sync, D45 hash/cipher storage + on-demand copy + non-leakage + scoped PATCH.
+	me := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieA, nil, nil))
+	lp := M(me["linkPolicy"].(map[string]any))
+	if lp["defaultDays"] != float64(7) || lp["maxDays"] != float64(90) || lp["allowPermanent"] != false {
+		t.Fatalf("GET /me missing expected linkPolicy: %v", lp)
+	}
+	if permDeny := callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"permanent":true}`, k1)), jsonHdr); permDeny.Code != 403 {
+		t.Fatalf("permanent link when disallowed expected 403, got %d", permDeny.Code)
+	}
+	if badCombo := callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"previewOnly":true,"direct":true}`, k1)), jsonHdr); badCombo.Code != 400 {
+		t.Fatalf("previewOnly+direct expected 400, got %d", badCombo.Code)
+	}
+	dLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"direct":true,"maxDownloads":1,"note":"initial"}`, k1)), jsonHdr))
+	dID, dTok := dLink.s("id"), dLink.s("token")
+	// Database stores SHA-256 hash in token and non-empty ciphertext in token_cipher (no plaintext!).
+	dbLink := d.one("select token,token_cipher from links where id=$1", dID)
+	if dbLink.s("token") == dTok || dbLink.s("token") != digest(dTok) || dbLink.s("token_cipher") == "" || strings.Contains(dbLink.s("token_cipher"), dTok) {
+		t.Fatalf("D45 DB link storage violated: %v", dbLink)
+	}
+	// GET /links omits token/url/directUrl and includes policy.
+	listLinksRec := callDrive("GET", "/api/v1/links?fileId="+k1, cookieA, nil, nil)
+	if listLinksRec.Code != 200 || strings.Contains(listLinksRec.Body.String(), dTok) || strings.Contains(listLinksRec.Body.String(), `"directUrl"`) {
+		t.Fatalf("GET /links leaked token/URL: %d %s", listLinksRec.Code, listLinksRec.Body.String())
+	}
+	// Owner copy succeeds with web + direct URLs and writes audit; non-owner and admin get 404.
+	cpOwner := decodeJSON(t, callDrive("POST", "/api/v1/links/"+dID+"/copy", cookieA, strings.NewReader(`{}`), jsonHdr))
+	if !strings.HasSuffix(cpOwner.s("url"), "/s/"+dTok) || !strings.Contains(cpOwner.s("directUrl"), "/d/"+dTok+"/") {
+		t.Fatalf("owner copy mismatch: %v", cpOwner)
+	}
+	if d.one("select id from audit where actor='uf-a' and action='link-copy:ok' and target=$1", dID) == nil {
+		t.Fatal("expected audit row for link-copy:ok")
+	}
+	if cpOther := callDrive("POST", "/api/v1/links/"+dID+"/copy", cookieB, strings.NewReader(`{}`), jsonHdr); cpOther.Code != 404 {
+		t.Fatalf("non-owner copy expected 404, got %d", cpOther.Code)
+	}
+	if cpAdm := callDrive("POST", "/api/v1/links/"+dID+"/copy", cookieAdm, strings.NewReader(`{}`), jsonHdr); cpAdm.Code != 404 {
+		t.Fatalf("admin copy expected 404 under D45, got %d", cpAdm.Code)
+	}
+	// Exhaust cap -> copy returns 410 limit; PATCH increases cap -> copy works again!
+	if openPub := callDrive("GET", "/api/v1/public/"+dTok, "", nil, nil); openPub.Code != 200 {
+		t.Fatalf("first public view expected 200, got %d %s", openPub.Code, openPub.Body.String())
+	}
+	if cpExhaust := callDrive("POST", "/api/v1/links/"+dID+"/copy", cookieA, strings.NewReader(`{}`), jsonHdr); cpExhaust.Code != 410 {
+		t.Fatalf("exhausted link copy expected 410, got %d %s", cpExhaust.Code, cpExhaust.Body.String())
+	}
+	if patchUp := callDrive("PATCH", "/api/v1/links/"+dID, cookieA, strings.NewReader(`{"maxDownloads":5,"note":"extended"}`), jsonHdr); patchUp.Code != 200 {
+		t.Fatalf("PATCH link cap/note expected 200, got %d %s", patchUp.Code, patchUp.Body.String())
+	}
+	if cpAgain := callDrive("POST", "/api/v1/links/"+dID+"/copy", cookieA, strings.NewReader(`{}`), jsonHdr); cpAgain.Code != 200 {
+		t.Fatalf("copy after raising cap expected 200, got %d %s", cpAgain.Code, cpAgain.Body.String())
+	}
+	// Missing/corrupt ciphertext -> copy returns 422 link_unrecoverable, while public link STILL works!
+	d.rows("update links set token_cipher='' where id=$1", dID)
+	if cpMiss := callDrive("POST", "/api/v1/links/"+dID+"/copy", cookieA, strings.NewReader(`{}`), jsonHdr); cpMiss.Code != 422 || !strings.Contains(cpMiss.Body.String(), "link_unrecoverable") {
+		t.Fatalf("missing ciphertext copy expected 422 link_unrecoverable, got %d %s", cpMiss.Code, cpMiss.Body.String())
+	}
+	if pubStillOK := callDrive("GET", "/api/v1/public/"+dTok, "", nil, nil); pubStillOK.Code != 200 {
+		t.Fatalf("link with missing ciphertext must still work for visitors, got %d", pubStillOK.Code)
+	}
+	// Revoked link cannot change rules via PATCH and cannot be copied (410).
+	if rev := callDrive("DELETE", "/api/v1/links/"+dID, cookieA, nil, nil); rev.Code != 204 {
+		t.Fatalf("revoke link expected 204, got %d", rev.Code)
+	}
+	if patchRev := callDrive("PATCH", "/api/v1/links/"+dID, cookieA, strings.NewReader(`{"maxDownloads":10}`), jsonHdr); patchRev.Code != 410 {
+		t.Fatalf("PATCH non-note rule on revoked link expected 410, got %d", patchRev.Code)
+	}
+	if cpRev := callDrive("POST", "/api/v1/links/"+dID+"/copy", cookieA, strings.NewReader(`{}`), jsonHdr); cpRev.Code != 410 {
+		t.Fatalf("copy revoked link expected 410, got %d", cpRev.Code)
+	}
+}
+
+func TestLegacyLinkUpgradeAndLinkBatchManagement(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieA := seedUserSession(d, "lg-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "lg-b", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	// Seed files (including one inside a folder that will be trashed so f.deleted IS NULL while t.trashed = true).
+	f1B, f1CT := multipartBody(t, "", "report.txt", []byte("report-body"))
+	f1ID := decodeJSON(t, callDrive("POST", "/api/v1/files", cookieA, f1B, map[string]string{"Content-Type": f1CT})).s("id")
+	dirRec := callDrive("POST", "/api/v1/folders", cookieA, strings.NewReader(`{"parentId":"","name":"OldDir"}`), jsonHdr)
+	dirID := decodeJSON(t, dirRec).s("id")
+	childB, childCT := multipartBody(t, dirID, "nested.txt", []byte("nested-body"))
+	childID := decodeJSON(t, callDrive("POST", "/api/v1/files", cookieA, childB, map[string]string{"Content-Type": childCT})).s("id")
+	d.rows("update files set deleted=now(),deleted_by='lg-a' where id=$1", dirID)
+
+	// A. Simulate v5 schema (no token_cipher/hidden_at columns, no storage_revision=6/7) with synthetic plaintext tokens.
+	d.rows("alter table links drop column hidden_at")
+	d.rows("alter table links drop column token_cipher")
+	d.rows("delete from storage_revision where v in (6,7)")
+	tokWeb := "SYNTHETICV5WEBDIRECTTOKEN1234567890"
+	tokHex64 := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	tokExp := "SYNTHETICV5EXPIREDTOKEN1234567890"
+	tokRev := "SYNTHETICV5REVOKEDTOKEN1234567890"
+	tokTrash := "SYNTHETICV5TRASHEDCHILDTOKEN123456"
+	d.rows(`insert into links(id,file,token,password,expires,downloads,cap,preview,direct,note,revoked) values
+		('v5-active',$1,$2,'',now()+interval '5 days',0,10,false,true,'v5-active-note',null),
+		('v5-hex64',$1,$3,'',now()+interval '5 days',0,0,false,false,'v5-hex64-note',null),
+		('v5-expired',$1,$4,'',now()-interval '2 days',0,0,false,false,'v5-exp-note',null),
+		('v5-revoked',$1,$5,'',now()+interval '5 days',0,0,false,false,'v5-rev-note',now()-interval '1 hour'),
+		('v5-trashed',$6,$7,'',now()+interval '5 days',0,0,false,false,'v5-trash-note',null)`,
+		f1ID, tokWeb, tokHex64, tokExp, tokRev, childID, tokTrash)
+
+	// A1. Failure rollback consistency: missing master key (box == nil) must fail & roll back cleanly without leaving v6 or corrupted tokens.
+	origBox := box
+	box = nil
+	d.rows("BEGIN")
+	var upgradeErr any
+	func() {
+		defer func() { upgradeErr = recover() }()
+		d.linksSchema()
+	}()
+	d.rows("ROLLBACK")
+	box = origBox
+	if upgradeErr == nil {
+		t.Fatal("expected linksSchema to fail when box is nil for active v5 links")
+	}
+	if d.one("select v from storage_revision where v=6") != nil {
+		t.Fatal("rolled-back upgrade must not record storage_revision=6")
+	}
+	if got := d.one("select token from links where id='v5-active'").s("token"); got != tokWeb {
+		t.Fatalf("rolled-back upgrade must keep original v5 token untouched, got %q", got)
+	}
+
+	// A2. Genuine v5 -> v6/v7 in-place upgrade in transaction.
+	d.rows("BEGIN")
+	d.linksSchema()
+	d.rows("COMMIT")
+	if d.one("select v from storage_revision where v=6") == nil || d.one("select v from storage_revision where v=7") == nil {
+		t.Fatal("expected storage_revision 6 and 7 after v5->v7 upgrade")
+	}
+	// Verify all v5 tokens hashed and ciphertexts populated strictly per D45.
+	for _, tc := range []struct {
+		id, raw    string
+		wantCipher bool
+		wantRev    bool
+	}{
+		{"v5-active", tokWeb, true, false},
+		{"v5-hex64", tokHex64, true, false},
+		{"v5-expired", tokExp, true, false},
+		{"v5-revoked", tokRev, false, true},
+		{"v5-trashed", tokTrash, false, true},
+	} {
+		row := d.one("select token,token_cipher,revoked is not null rev from links where id=$1", tc.id)
+		if row.s("token") != digest(tc.raw) {
+			t.Fatalf("%s expected hashed token %s, got %q", tc.id, digest(tc.raw), row.s("token"))
+		}
+		if hasCipher := row.s("token_cipher") != ""; hasCipher != tc.wantCipher {
+			t.Fatalf("%s cipher presence=%v want=%v", tc.id, hasCipher, tc.wantCipher)
+		}
+		if row.b("rev") != tc.wantRev {
+			t.Fatalf("%s revoked=%v want=%v", tc.id, row.b("rev"), tc.wantRev)
+		}
+	}
+
+	// A3. Repeated startup must NOT double-hash or alter migrated links.
+	d.rows("BEGIN")
+	d.linksSchema()
+	d.rows("COMMIT")
+	if got := d.one("select token from links where id='v5-hex64'").s("token"); got != digest(tokHex64) {
+		t.Fatalf("repeated startup double-hashed v5-hex64: %q", got)
+	}
+
+	// A4. Upgraded active web + direct & 64-hex links still work at original URLs, copy cleanly, and revoke cleanly.
+	if pubWeb := callDrive("GET", "/api/v1/public/"+tokWeb, "", nil, nil); pubWeb.Code != 200 || !strings.Contains(pubWeb.Body.String(), "v5-active-note") {
+		t.Fatalf("upgraded v5 web link expected 200 with note, got %d %s", pubWeb.Code, pubWeb.Body.String())
+	}
+	if pubDir := callDrive("GET", "/d/"+tokWeb+"/report.txt", "", nil, nil); pubDir.Code != 200 || pubDir.Body.String() != "report-body" {
+		t.Fatalf("upgraded v5 direct link expected 200, got %d %q", pubDir.Code, pubDir.Body.String())
+	}
+	cpV5 := decodeJSON(t, callDrive("POST", "/api/v1/links/v5-active/copy", cookieA, strings.NewReader(`{}`), jsonHdr))
+	if !strings.HasSuffix(cpV5.s("url"), "/s/"+tokWeb) || !strings.Contains(cpV5.s("directUrl"), "/d/"+tokWeb+"/") {
+		t.Fatalf("upgraded v5 copy mismatch: %v", cpV5)
+	}
+	if pubHex := callDrive("GET", "/api/v1/public/"+tokHex64, "", nil, nil); pubHex.Code != 200 {
+		t.Fatalf("upgraded v5 64-hex link expected 200, got %d", pubHex.Code)
+	}
+	cpHex := decodeJSON(t, callDrive("POST", "/api/v1/links/v5-hex64/copy", cookieA, strings.NewReader(`{}`), jsonHdr))
+	if !strings.HasSuffix(cpHex.s("url"), "/s/"+tokHex64) {
+		t.Fatalf("upgraded v5 64-hex copy mismatch: %v", cpHex)
+	}
+	// Expired v5 link stays 410 until extended, then becomes usable & copyable.
+	if expPub := callDrive("GET", "/api/v1/public/"+tokExp, "", nil, nil); expPub.Code != 410 {
+		t.Fatalf("upgraded expired v5 link expected 410, got %d", expPub.Code)
+	}
+	if delV5 := callDrive("DELETE", "/api/v1/links/v5-active", cookieA, nil, nil); delV5.Code != 204 {
+		t.Fatalf("revoke upgraded v5 link expected 204, got %d", delV5.Code)
+	}
+	if d.one("select token_cipher from links where id='v5-active'").s("token_cipher") != "" {
+		t.Fatal("revoking upgraded v5 link must clear token_cipher")
+	}
+	if pubAfterRev := callDrive("GET", "/api/v1/public/"+tokWeb, "", nil, nil); pubAfterRev.Code != 410 {
+		t.Fatalf("revoked v5 link expected 410, got %d", pubAfterRev.Code)
+	}
+
+	// B. DR snapshot verification/restore normalization distinguishes pre-v6 (no token_cipher) vs v6 snapshots.
+	bkDir := filepath.Join(t.TempDir(), "bk")
+	if err := os.MkdirAll(bkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(bkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRIVE_BACKUP", bkDir)
+	writeSynthSnap := func(key string, linkRow M) {
+		sdir := filepath.Join(bkDir, key)
+		if err := os.MkdirAll(sdir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		line := seal(jsonStr(M{"Table": "links", "Row": linkRow})) + "\n"
+		if err := os.WriteFile(filepath.Join(sdir, "manifest"), []byte(line), 0600); err != nil {
+			t.Fatal(err)
+		}
+		sum := fmt.Sprintf("%x", sha256.Sum256([]byte(line)))
+		if err := os.WriteFile(filepath.Join(sdir, "seal"), []byte(seal(key+":"+sum)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSynthSnap("snapv5", M{"id": "dr-v5", "file": f1ID, "token": "SYNTHETICDRV5PLAIN", "password": "", "downloads": 3, "cap": 5, "preview": false, "direct": true, "note": "", "revoked": nil})
+	writeSynthSnap("snapv6", M{"id": "dr-v6", "file": f1ID, "token": digest("SYNTHETICDRV6PLAIN"), "token_cipher": "sealed-blob", "password": "", "downloads": 2, "cap": 5, "preview": false, "direct": true, "note": "", "revoked": nil})
+	writeSynthSnap("snapv7", M{"id": "dr-v7", "file": f1ID, "token": digest("SYNTHETICDRV7PLAIN"), "token_cipher": "", "password": "", "downloads": 4, "cap": 5, "preview": false, "direct": false, "note": "", "revoked": nil, "hidden_at": "2026-12-20T00:00:00Z"})
+	var gotV5, gotV6, gotV7 M
+	inspectSnapshotAssets("snapv5", func(r snapshotRow) { gotV5 = M(decode(r.Row).(map[string]any)) }, "")
+	inspectSnapshotAssets("snapv6", func(r snapshotRow) { gotV6 = M(decode(r.Row).(map[string]any)) }, "")
+	inspectSnapshotAssets("snapv7", func(r snapshotRow) { gotV7 = M(decode(r.Row).(map[string]any)) }, "")
+	if gotV5.s("token") != digest("SYNTHETICDRV5PLAIN") || gotV5.s("token_cipher") != "" || gotV5.s("revoked") == "" || gotV5.n("downloads") != 3 || gotV5.n("cap") != 5 {
+		t.Fatalf("DR pre-v6 link normalization mismatch: %v", gotV5)
+	}
+	if gotV6.s("token") != digest("SYNTHETICDRV6PLAIN") || gotV6.s("token_cipher") != "" || gotV6.s("revoked") == "" || gotV6.n("downloads") != 2 || gotV6.n("cap") != 5 {
+		t.Fatalf("DR v6 link normalization mismatch (must not double-hash): %v", gotV6)
+	}
+	if gotV7.s("token") != digest("SYNTHETICDRV7PLAIN") || gotV7.s("token_cipher") != "" || gotV7.s("revoked") == "" || gotV7.s("hidden_at") != "2026-12-20T00:00:00Z" {
+		t.Fatalf("DR v7 link normalization must preserve hidden_at while revoking: %v", gotV7)
+	}
+
+	// C. Modify & clear share password via PATCH /links/{id} invalidating prior unlock cookies immediately.
+	pwL := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"note":"pw-test"}`, f1ID)), jsonHdr))
+	pwID, pwTok := pwL.s("id"), pwL.s("token")
+	if r := callDrive("GET", "/api/v1/public/"+pwTok, "", nil, nil); r.Code != 200 {
+		t.Fatalf("unprotected link expected 200, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/links/"+pwID, cookieB, strings.NewReader(`{"password":"intruder123"}`), jsonHdr); r.Code != 404 {
+		t.Fatalf("non-owner password change expected 404, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/links/"+pwID, cookieA, strings.NewReader(`{"password":"abc"}`), jsonHdr); r.Code != 400 {
+		t.Fatalf("too-short password expected 400, got %d", r.Code)
+	}
+	setPW := decodeJSON(t, callDrive("PATCH", "/api/v1/links/"+pwID, cookieA, strings.NewReader(`{"password":"first-secret-99"}`), jsonHdr))
+	if !setPW.b("protected") {
+		t.Fatalf("expected protected=true after setting password, got %v", setPW)
+	}
+	if r := callDrive("GET", "/api/v1/public/"+pwTok, "", nil, nil); r.Code != 403 || !strings.Contains(r.Body.String(), "password_required") {
+		t.Fatalf("password-protected link expected 403 password_required, got %d %s", r.Code, r.Body.String())
+	}
+	u1 := callDrive("POST", "/api/v1/public/"+pwTok+"/unlock", "", strings.NewReader(`{"password":"first-secret-99"}`), jsonHdr)
+	if u1.Code != 204 {
+		t.Fatalf("unlock with first password failed: %d %s", u1.Code, u1.Body.String())
+	}
+	var ck1 string
+	for _, ck := range u1.Result().Cookies() {
+		if ck.Name == "link" {
+			ck1 = ck.Value
+		}
+	}
+	if r := callDrive("GET", "/api/v1/public/"+pwTok, "", nil, map[string]string{"Cookie": "link=" + ck1}); r.Code != 200 {
+		t.Fatalf("unlocked link expected 200, got %d", r.Code)
+	}
+	// Rotate password -> prior unlock cookie MUST immediately fail with 403 password_required.
+	if r := callDrive("PATCH", "/api/v1/links/"+pwID, cookieA, strings.NewReader(`{"password":"second-secret-88"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("rotate password expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("GET", "/api/v1/public/"+pwTok, "", nil, map[string]string{"Cookie": "link=" + ck1}); r.Code != 403 {
+		t.Fatalf("stale unlock cookie after password rotation expected 403, got %d", r.Code)
+	}
+	// Clear password -> public access works without cookie and protected becomes false.
+	clrPW := decodeJSON(t, callDrive("PATCH", "/api/v1/links/"+pwID, cookieA, strings.NewReader(`{"clearPassword":true}`), jsonHdr))
+	if clrPW.b("protected") {
+		t.Fatalf("expected protected=false after clearing password, got %v", clrPW)
+	}
+	if r := callDrive("GET", "/api/v1/public/"+pwTok, "", nil, nil); r.Code != 200 {
+		t.Fatalf("cleared-password link expected 200 without cookie, got %d", r.Code)
+	}
+
+	// D. LNK-11 batch extend (per-item maxDays check), batch revoke, & remove inactive history records preserving audit.
+	nearMaxExp := time.Now().UTC().Add(88 * 24 * time.Hour).Format(time.RFC3339Nano)
+	nearMaxL := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"expiresAt":%q}`, f1ID, nearMaxExp)), jsonHdr))
+	nearMaxID := nearMaxL.s("id")
+	bFileB, bFileCT := multipartBody(t, "", "other.txt", []byte("b"))
+	bFileID := decodeJSON(t, callDrive("POST", "/api/v1/files", cookieB, bFileB, map[string]string{"Content-Type": bFileCT})).s("id")
+	otherLinkID := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieB, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, bFileID)), jsonHdr)).s("id")
+
+	extRes := decodeJSON(t, callDrive("POST", "/api/v1/links/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"extend","days":7,"ids":[%q,%q,"v5-expired","v5-revoked",%q]}`, pwID, nearMaxID, otherLinkID)), jsonHdr))
+	extOK := extRes["succeeded"].([]any)
+	extFail := extRes["failed"].([]any)
+	if len(extOK) != 2 || len(extFail) != 3 {
+		t.Fatalf("batch extend expected 2 succeeded (pwID, v5-expired) and 3 failed, got %v", extRes)
+	}
+	failCodes := map[string]string{}
+	for _, x := range extFail {
+		fm := M(x.(map[string]any))
+		failCodes[fm.s("id")] = fm.s("code")
+	}
+	if failCodes[nearMaxID] != "max_days_exceeded" || failCodes["v5-revoked"] != "gone" || failCodes[otherLinkID] != "not_found" {
+		t.Fatalf("unexpected batch extend failure codes: %v", failCodes)
+	}
+	// Extended v5-expired link is now active and copyable again!
+	if cpExt := callDrive("POST", "/api/v1/links/v5-expired/copy", cookieA, strings.NewReader(`{}`), jsonHdr); cpExt.Code != 200 || !strings.HasSuffix(decodeJSON(t, cpExt).s("url"), "/s/"+tokExp) {
+		t.Fatalf("extended v5-expired copy expected 200 with original token, got %d %s", cpExt.Code, cpExt.Body.String())
+	}
+
+	// Remove historical records (user-side hiding): active link MUST fail with link_active;
+	// inactive links with visits & monthly traffic disappear from user list and cannot be copied/edited/extended/reactivated,
+	// while A3 /admin/links, A1 /admin/dashboard traffic, visits rows, and audit are all preserved!
+	cookieAdmin := seedUserSession(d, "lg-admin", "superadmin", 64<<20)
+	expStatL := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"note":"has-stats"}`, f1ID)), jsonHdr))
+	expStatID, expStatTok := expStatL.s("id"), expStatL.s("token")
+	d.rows("update links set expires=now()-interval '2 hours' where id=$1", expStatID)
+	d.rows("insert into visits(link,action) values($1,'view'),($1,'download')", expStatID)
+	d.rows("insert into traffic(link,month,bytes) values($1,date_trunc('month',now())::date,123456)", expStatID)
+
+	beforeUserList := callDrive("GET", "/api/v1/links", cookieA, nil, nil)
+	if !strings.Contains(beforeUserList.Body.String(), expStatID) || !strings.Contains(beforeUserList.Body.String(), "v5-revoked") {
+		t.Fatalf("expected inactive links in user list before removal: %s", beforeUserList.Body.String())
+	}
+
+	delRecRes := decodeJSON(t, callDrive("POST", "/api/v1/links/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"delete","ids":[%q,"v5-revoked",%q]}`, pwID, expStatID)), jsonHdr))
+	if len(delRecRes["succeeded"].([]any)) != 2 || len(delRecRes["failed"].([]any)) != 1 {
+		t.Fatalf("batch remove records expected 2 succeeded (v5-revoked, expStatID) and 1 failed (pwID active), got %v", delRecRes)
+	}
+	if M(delRecRes["failed"].([]any)[0].(map[string]any)).s("code") != "link_active" {
+		t.Fatalf("active link remove record expected link_active, got %v", delRecRes["failed"])
+	}
+	if d.one("select id from links where id=$1 and hidden_at is null", pwID) == nil {
+		t.Fatal("active link must remain visible and active after rejected remove-record attempt")
+	}
+	// User view hides removed records; repeat removal, copy, edit, extend, revoke, visits, and public access are all blocked.
+	afterUserList := callDrive("GET", "/api/v1/links", cookieA, nil, nil)
+	if strings.Contains(afterUserList.Body.String(), expStatID) || strings.Contains(afterUserList.Body.String(), "v5-revoked") {
+		t.Fatalf("removed links must not appear in user GET /links: %s", afterUserList.Body.String())
+	}
+	if d.one("select token_cipher from links where id=$1", expStatID).s("token_cipher") != "" {
+		t.Fatal("removing expired link record must immediately clear token_cipher")
+	}
+	if r := callDrive("POST", "/api/v1/links/"+expStatID+"/copy", cookieA, strings.NewReader(`{}`), jsonHdr); r.Code != 404 {
+		t.Fatalf("removed link copy expected 404, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/links/"+expStatID, cookieA, strings.NewReader(`{"note":"resurrect"}`), jsonHdr); r.Code != 404 {
+		t.Fatalf("removed link PATCH expected 404, got %d", r.Code)
+	}
+	if r := callDrive("GET", "/api/v1/links/"+expStatID+"/visits", cookieA, nil, nil); r.Code != 404 {
+		t.Fatalf("removed link user visits expected 404, got %d", r.Code)
+	}
+	if r := callDrive("GET", "/api/v1/public/"+expStatTok, "", nil, nil); r.Code != 410 {
+		t.Fatalf("removed expired link public access expected 410, got %d", r.Code)
+	}
+	repeatDel := decodeJSON(t, callDrive("POST", "/api/v1/links/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"delete","ids":[%q]}`, expStatID)), jsonHdr))
+	if len(repeatDel["succeeded"].([]any)) != 0 || len(repeatDel["failed"].([]any)) != 1 || M(repeatDel["failed"].([]any)[0].(map[string]any)).s("code") != "not_found" {
+		t.Fatalf("repeat remove record expected per-item 404 not_found, got %v", repeatDel)
+	}
+	repeatExt := decodeJSON(t, callDrive("POST", "/api/v1/links/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"extend","days":7,"ids":[%q]}`, expStatID)), jsonHdr))
+	if len(repeatExt["succeeded"].([]any)) != 0 || len(repeatExt["failed"].([]any)) != 1 || M(repeatExt["failed"].([]any)[0].(map[string]any)).s("code") != "not_found" {
+		t.Fatalf("batch extend on removed link expected per-item 404 not_found, got %v", repeatExt)
+	}
+
+	// Admin A3 /admin/links, A1 /admin/dashboard traffic, DB visits/traffic rows, and audit MUST all be preserved!
+	if d.one("select count(*) n from visits where link=$1", expStatID).n("n") != 2 {
+		t.Fatal("visits rows must NOT be cascade-deleted when user removes link history")
+	}
+	if d.one("select bytes from traffic where link=$1", expStatID).n("bytes") != 123456 {
+		t.Fatal("traffic row must NOT be cascade-deleted when user removes link history")
+	}
+	a3Links := decodeJSON(t, callDrive("GET", "/api/v1/admin/links", cookieAdmin, nil, nil))
+	foundA3 := false
+	for _, x := range a3Links["items"].([]any) {
+		lm := M(x.(map[string]any))
+		if lm.s("id") == expStatID {
+			foundA3 = true
+			if lm["bytes"] != float64(123456) || lm["visits"] != float64(2) || lm.s("hiddenAt") == "" {
+				t.Fatalf("A3 link stats/hiddenAt mismatch after user removal: %v", lm)
+			}
+		}
+	}
+	if !foundA3 {
+		t.Fatalf("removed link %s missing from A3 GET /admin/links", expStatID)
+	}
+	a1Dash := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", cookieAdmin, nil, nil))
+	if M(a1Dash["traffic"].(map[string]any))["bytes"].(float64) < 123456 {
+		t.Fatalf("A1 dashboard monthly traffic must preserve removed link bytes: %v", a1Dash["traffic"])
+	}
+	if d.one("select count(*) n from audit where actor='lg-a' and action='link-remove-record' and target=$1", expStatID).n("n") != 1 {
+		t.Fatal("expected exactly one audit record for link-remove-record (preserved and not duplicated on repeat)")
+	}
+
+	// Batch revoke: active pwID revokes & clears ciphertext; already-revoked v5-trashed fails with already_revoked.
+	revRes := decodeJSON(t, callDrive("POST", "/api/v1/links/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"revoke","ids":[%q,"v5-trashed"]}`, pwID)), jsonHdr))
+	if len(revRes["succeeded"].([]any)) != 1 || len(revRes["failed"].([]any)) != 1 {
+		t.Fatalf("batch revoke expected 1 succeeded and 1 failed, got %v", revRes)
+	}
+	if M(revRes["failed"].([]any)[0].(map[string]any)).s("code") != "already_revoked" {
+		t.Fatalf("expected already_revoked code, got %v", revRes["failed"])
+	}
+	if d.one("select token_cipher from links where id=$1", pwID).s("token_cipher") != "" {
+		t.Fatal("batch revoke must clear token_cipher")
+	}
+}
+
+func TestLinkRetentionCleanupAndAdminVisits(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieUser := seedUserSession(d, "ret-u", "user", 64<<20)
+	cookieOther := seedUserSession(d, "ret-o", "user", 64<<20)
+	cookieAdmin := seedUserSession(d, "ret-admin", "admin", 64<<20)
+	cookieSuper := seedUserSession(d, "ret-super", "superadmin", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	callDriveFrom := func(remoteAddr, method, target, cookie string, body io.Reader, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:8080"+target, body)
+		if remoteAddr != "" {
+			req.RemoteAddr = remoteAddr
+		}
+		if method != "GET" && method != "HEAD" && method != "OPTIONS" {
+			if _, explicit := headers["Origin"]; !explicit {
+				req.Header.Set("Origin", "http://127.0.0.1:8080")
+			}
+		}
+		for k, v := range headers {
+			if k == "Origin" && v == "" {
+				continue
+			}
+			req.Header.Set(k, v)
+		}
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: "drive", Value: cookie})
+		}
+		rec := httptest.NewRecorder()
+		serve(rec, req)
+		return rec
+	}
+
+	// 1. Verify links_003.sql registered at storage_revision=8 and visits/traffic FKs to links are decoupled.
+	if d.one("select v from storage_revision where v=8") == nil {
+		t.Fatal("expected storage_revision 8 for links_003.sql")
+	}
+	if fk := d.one(`select count(*) n from pg_constraint
+		where contype='f' and confrelid='drive.links'::regclass
+		and conrelid in ('drive.visits'::regclass,'drive.traffic'::regclass)`); fk.n("n") != 0 {
+		t.Fatalf("expected 0 FK constraints from visits/traffic to links, got %d", fk.n("n"))
+	}
+	// Idempotent re-invocation of linksSchema().
+	d.rows("BEGIN")
+	d.linksSchema()
+	d.rows("COMMIT")
+
+	// Seed synthetic files: keep.txt, SharedDir/=SUM(A1).txt, and purge-me.txt.
+	fKeepB, fKeepCT := multipartBody(t, "", "keep.txt", []byte("keep-content"))
+	fKeepID := decodeJSON(t, callDrive("POST", "/api/v1/files", cookieUser, fKeepB, map[string]string{"Content-Type": fKeepCT})).s("id")
+	dirID := decodeJSON(t, callDrive("POST", "/api/v1/folders", cookieUser, strings.NewReader(`{"parentId":"","name":"SharedDir"}`), jsonHdr)).s("id")
+	fChildB, fChildCT := multipartBody(t, dirID, "=SUM(A1).txt", []byte("formula-safe"))
+	fChildID := decodeJSON(t, callDrive("POST", "/api/v1/files", cookieUser, fChildB, map[string]string{"Content-Type": fChildCT})).s("id")
+	fPurgeB, fPurgeCT := multipartBody(t, "", "purge-me.txt", []byte("purge-content"))
+	fPurgeID := decodeJSON(t, callDrive("POST", "/api/v1/files", cookieUser, fPurgeB, map[string]string{"Content-Type": fPurgeCT})).s("id")
+
+	// 2. Seed synthetic links across expiry / hidden / extended / permanent-revoked boundaries.
+	mkLink := func(fileID, note string) (string, string) {
+		r := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"note":%q}`, fileID, note)), jsonHdr))
+		return r.s("id"), r.s("token")
+	}
+	expOldID, _ := mkLink(fKeepID, "exp-old")
+	expOldHiddenID, _ := mkLink(fKeepID, "exp-old-hidden")
+	expRecentID, _ := mkLink(fKeepID, "exp-recent")
+	expRecentHiddenID, _ := mkLink(fKeepID, "exp-recent-hidden")
+	expExtID, expExtTok := mkLink(fKeepID, "exp-extended")
+	activeID, _ := mkLink(fKeepID, "active-ok")
+	permRevID, _ := mkLink(fKeepID, "perm-revoked")
+
+	d.rows("update links set expires=now()-interval '31 days' where id in ($1,$2)", expOldID, expOldHiddenID)
+	d.rows("update links set expires=now()-interval '29 days' where id in ($1,$2)", expRecentID, expRecentHiddenID)
+	d.rows("update links set created=now()-interval '60 days',expires=now()-interval '25 days' where id=$1", expExtID)
+	d.rows("update links set expires=null,revoked=now()-interval '45 days',token_cipher='' where id=$1", permRevID)
+
+	// User hides expOldHidden and expRecentHidden: hiding must NOT reset or extend the 30-day expiry window.
+	hideRes := decodeJSON(t, callDrive("POST", "/api/v1/links/batch", cookieUser, strings.NewReader(fmt.Sprintf(`{"action":"delete","ids":[%q,%q]}`, expOldHiddenID, expRecentHiddenID)), jsonHdr))
+	if len(hideRes["succeeded"].([]any)) != 2 {
+		t.Fatalf("expected 2 hidden links, got %v", hideRes)
+	}
+	// Extend expExtID via batch extend so its actual expires is in the future (must NOT be mis-deleted).
+	extRes := decodeJSON(t, callDrive("POST", "/api/v1/links/batch", cookieUser, strings.NewReader(fmt.Sprintf(`{"action":"extend","days":10,"ids":[%q]}`, expExtID)), jsonHdr))
+	if len(extRes["succeeded"].([]any)) != 1 {
+		t.Fatalf("expected extended link success, got %v", extRes)
+	}
+
+	// Seed synthetic visits of distinct ages on expOldID (which will be purged) and activeID (which stays active),
+	// plus monthly traffic for expOldID and expOldHiddenID.
+	d.rows(`insert into visits(link,action,file,file_name,owner,ip,agent,created) values
+		($1,'view',$2,'keep.txt','ret-u','198.51.100.0/24','Chrome',now()-interval '10 days'),
+		($1,'download',$2,'keep.txt','ret-u','198.51.100.0/24','Firefox',now()-interval '60 days'),
+		($3,'view',$2,'keep.txt','ret-u','203.0.113.10','Safari',now()-interval '5 days'),
+		($3,'view',$2,'keep.txt','ret-u','203.0.113.11','Safari',now()-interval '95 days')`,
+		expOldID, fKeepID, activeID)
+	d.rows(`insert into traffic(link,month,bytes,owner) values
+		($1,date_trunc('month',now())::date,11111,'ret-u'),
+		($2,date_trunc('month',now())::date,22222,'ret-u')`,
+		expOldID, expOldHiddenID)
+
+	auditBefore := d.one("select count(*) n from audit").n("n")
+
+	// Run scheduled retention cleanup once.
+	runCleanup := func() {
+		d.rows("BEGIN")
+		d.cleanExpiredLinksAndVisits()
+		d.rows("COMMIT")
+	}
+	runCleanup()
+
+	// Assert expired >30d links (both unhidden and user-hidden) were physically cleaned up.
+	if d.one("select id from links where id=$1", expOldID) != nil || d.one("select id from links where id=$1", expOldHiddenID) != nil {
+		t.Fatal("expired >30d links (hidden or not) must be physically cleaned up from links")
+	}
+	// Assert <30d expired, extended, active, and permanent-revoked (no unapproved permanent-revoked rule) stay intact.
+	for _, keepID := range []string{expRecentID, expRecentHiddenID, expExtID, activeID, permRevID} {
+		if d.one("select id from links where id=$1", keepID) == nil {
+			t.Fatalf("link %s must NOT be deleted by 30-day expired cleanup", keepID)
+		}
+	}
+	if r := callDrive("GET", "/api/v1/public/"+expExtTok, "", nil, nil); r.Code != 200 {
+		t.Fatalf("extended link must remain accessible after cleanup, got %d %s", r.Code, r.Body.String())
+	}
+	// Assert visits retention is decoupled from links cleanup: 10d & 60d visits for purged expOldID survive; 95d visit on activeID deleted.
+	if n := d.one("select count(*) n from visits where link=$1", expOldID).n("n"); n != 2 {
+		t.Fatalf("expected 2 in-retention visits (<90d) to survive expired link cleanup, got %d", n)
+	}
+	if n := d.one("select count(*) n from visits where link=$1", activeID).n("n"); n != 1 {
+		t.Fatalf("expected 95d visit on active link deleted leaving 1 (5d) visit, got %d", n)
+	}
+	// Assert traffic (A1 & A3) and audit survive expired link cleanup.
+	if d.one("select coalesce(sum(bytes),0) b from traffic where link in ($1,$2)", expOldID, expOldHiddenID).n("b") != 33333 {
+		t.Fatal("traffic rows for cleaned-up expired links must survive")
+	}
+	if a1 := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", cookieAdmin, nil, nil)); M(a1["traffic"].(map[string]any))["bytes"].(float64) < 33333 {
+		t.Fatalf("A1 dashboard monthly traffic lost bytes after expired link cleanup: %v", a1["traffic"])
+	}
+	if a3 := decodeJSON(t, callDrive("GET", "/api/v1/admin/links", cookieAdmin, nil, nil)); M(a3["trafficSummary"].(map[string]any))["currentMonthBytes"].(float64) < 33333 {
+		t.Fatalf("A3 trafficSummary lost bytes after expired link cleanup: %v", a3["trafficSummary"])
+	}
+	if d.one("select count(*) n from audit").n("n") != auditBefore {
+		t.Fatal("independent audit log must remain untouched by link/visit cleanup")
+	}
+
+	// Repeated execution idempotency.
+	linksSnap := d.one("select count(*) n from links").n("n")
+	visitsSnap := d.one("select count(*) n from visits").n("n")
+	trafficSnap := d.one("select count(*) n from traffic").n("n")
+	runCleanup()
+	if d.one("select count(*) n from links").n("n") != linksSnap || d.one("select count(*) n from visits").n("n") != visitsSnap || d.one("select count(*) n from traffic").n("n") != trafficSnap {
+		t.Fatal("repeated cleanup execution must be idempotent")
+	}
+
+	// 3. Configurable visitDays + truncateIp validation and LEG-03 live privacy retention disclosure.
+	cfgRes := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil))
+	ver := int64(cfgRes["version"].(float64))
+	if badDays := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"visitDays":0}}`, ver)), jsonHdr); badDays.Code != 400 {
+		t.Fatalf("visitDays=0 expected 400, got %d", badDays.Code)
+	}
+	if badDaysHi := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"visitDays":366}}`, ver)), jsonHdr); badDaysHi.Code != 400 {
+		t.Fatalf("visitDays=366 expected 400, got %d", badDaysHi.Code)
+	}
+	if badTrunc := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"truncateIp":"yes"}}`, ver)), jsonHdr); badTrunc.Code != 400 {
+		t.Fatalf("non-bool truncateIp expected 400, got %d", badTrunc.Code)
+	}
+	upd := decodeJSON(t, callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"visitDays":30,"truncateIp":true}}`, ver)), jsonHdr))
+	ver = int64(upd["version"].(float64))
+
+	priv := decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy", "", nil, nil))
+	retMap := M(priv["retention"].(map[string]any))
+	if retMap["visitDays"] != float64(30) || retMap["expiredLinkDays"] != float64(30) || !retMap.b("truncateVisitIp") || retMap.b("backupEnabled") || retMap.has("backupRetainDays") {
+		t.Fatalf("LEG-03 privacy retention mismatch: %v", retMap)
+	}
+	// With visitDays=30, cleanup deletes the 60d visit on purged expOldID while keeping the 10d visit!
+	runCleanup()
+	if n := d.one("select count(*) n from visits where link=$1", expOldID).n("n"); n != 1 {
+		t.Fatalf("expected 60d visit purged under visitDays=30 leaving 1 (10d) visit, got %d", n)
+	}
+
+	// 4. File permanent purge consistency: purging a file cascades to links but MUST NOT delete visits, traffic, or audit.
+	purgeLinkID, purgeLinkTok := mkLink(fPurgeID, "for-purge")
+	if r := callDriveFrom("198.51.100.55:40000", "GET", "/api/v1/public/"+purgeLinkTok, "", nil, map[string]string{"User-Agent": "Mozilla/5.0 Chrome/130.0"}); r.Code != 200 {
+		t.Fatalf("public view on purgeLink expected 200, got %d", r.Code)
+	}
+	d.rows("insert into traffic(link,month,bytes,owner) values($1,date_trunc('month',now())::date,44444,'ret-u')", purgeLinkID)
+	if r := callDrive("DELETE", "/api/v1/files/"+fPurgeID, cookieUser, nil, nil); r.Code != 204 {
+		t.Fatalf("soft delete file expected 204, got %d", r.Code)
+	}
+	if r := callDrive("DELETE", "/api/v1/files/"+fPurgeID+"/purge", cookieUser, nil, nil); r.Code != 204 {
+		t.Fatalf("purge file expected 204, got %d", r.Code)
+	}
+	if d.one("select id from links where id=$1", purgeLinkID) != nil {
+		t.Fatal("purging file should remove its link row")
+	}
+	pvRow := d.one("select file_name,owner,ip from visits where link=$1", purgeLinkID)
+	if pvRow == nil || pvRow.s("file_name") != "purge-me.txt" || pvRow.s("owner") != "ret-u" || pvRow.s("ip") != "198.51.100.0/24" {
+		t.Fatalf("visit row must survive file purge with metadata and truncated IP, got %v", pvRow)
+	}
+	if d.one("select bytes from traffic where link=$1", purgeLinkID).n("bytes") != 44444 {
+		t.Fatal("traffic row must survive file purge")
+	}
+
+	// 5. LNK-08 IP truncation (IPv4 /24, IPv4-mapped IPv6 /24, IPv6 /48), password_failed, child file preview, pagination & CSV export.
+	dirL := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"password":"share-pass-42"}`, dirID)), jsonHdr))
+	dirLinkID, dirTok := dirL.s("id"), dirL.s("token")
+
+	if badUnlock := callDriveFrom("[2001:db8:cafe:9999:1111::2]:52000", "POST", "/api/v1/public/"+dirTok+"/unlock", "", strings.NewReader(`{"password":"wrong-password"}`), map[string]string{"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 Firefox/131.0"}); badUnlock.Code != 403 {
+		t.Fatalf("wrong share password expected 403, got %d", badUnlock.Code)
+	}
+	pfRow := d.one("select action,ip,agent from visits where link=$1 and action='password_failed'", dirLinkID)
+	if pfRow == nil || pfRow.s("ip") != "2001:db8:cafe::/48" || pfRow.s("agent") != "Firefox" {
+		t.Fatalf("password_failed visit mismatch: %v", pfRow)
+	}
+	okUnlock := callDriveFrom("[2001:db8:cafe:9999:1111::2]:52000", "POST", "/api/v1/public/"+dirTok+"/unlock", "", strings.NewReader(`{"password":"share-pass-42"}`), jsonHdr)
+	if okUnlock.Code != 204 {
+		t.Fatalf("valid share unlock expected 204, got %d %s", okUnlock.Code, okUnlock.Body.String())
+	}
+	var linkCk string
+	for _, ck := range okUnlock.Result().Cookies() {
+		if ck.Name == "link" {
+			linkCk = ck.Value
+		}
+	}
+	if prev := callDriveFrom("198.51.100.77:51000", "GET", "/api/v1/public/"+dirTok+"/preview?fileId="+fChildID, "", nil, map[string]string{"Cookie": "link=" + linkCk, "User-Agent": "Mozilla/5.0 Chrome/130.0 Safari/537.36"}); prev.Code != 200 {
+		t.Fatalf("child preview expected 200, got %d %s", prev.Code, prev.Body.String())
+	}
+	if mapped := callDriveFrom("[::ffff:198.51.100.88]:51001", "GET", "/api/v1/public/"+dirTok, "", nil, map[string]string{"Cookie": "link=" + linkCk, "User-Agent": "curl/8.7.1"}); mapped.Code != 200 {
+		t.Fatalf("mapped ipv4 view expected 200, got %d %s", mapped.Code, mapped.Body.String())
+	}
+	// Assert LNK-08.1: zero full truncated source IPs stored in DB!
+	if leak := d.one("select count(*) n from visits where ip like '%9999%' or ip like '%.77%' or ip like '%.88%' or ip like '%.55%'"); leak.n("n") != 0 {
+		t.Fatalf("truncated IP leaked full address in DB: %v", leak)
+	}
+	// Disable truncateIp and verify untruncated IP is recorded for subsequent visits.
+	upd2 := decodeJSON(t, callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"truncateIp":false}}`, ver)), jsonHdr))
+	_ = upd2
+	if fullRec := callDriveFrom("203.0.113.42:50000", "GET", "/api/v1/public/"+dirTok, "", nil, map[string]string{"Cookie": "link=" + linkCk, "User-Agent": "Mozilla/5.0 Edg/130.0"}); fullRec.Code != 200 {
+		t.Fatalf("untruncated public view expected 200, got %d", fullRec.Code)
+	}
+	if fullRow := d.one("select ip,agent from visits where link=$1 order by id desc limit 1", dirLinkID); fullRow.s("ip") != "203.0.113.42" || fullRow.s("agent") != "Edge" {
+		t.Fatalf("untruncated visit IP/agent mismatch: %v", fullRow)
+	}
+
+	// A3 GET /admin/visits permissions, cursor pagination, and orphaned-link lookup.
+	if r := callDrive("GET", "/api/v1/admin/visits", cookieUser, nil, nil); r.Code != 403 {
+		t.Fatalf("regular user /admin/visits expected 403, got %d", r.Code)
+	}
+	p1 := decodeJSON(t, callDrive("GET", "/api/v1/admin/visits?limit=2", cookieAdmin, nil, nil))
+	p1Items := p1["items"].([]any)
+	if len(p1Items) != 2 || !p1.b("hasMore") || p1.s("nextBefore") == "" {
+		t.Fatalf("unexpected page 1 visits response: %v", p1)
+	}
+	p2 := decodeJSON(t, callDrive("GET", "/api/v1/admin/visits?limit=2&before="+url.QueryEscape(p1.s("nextBefore")), cookieAdmin, nil, nil))
+	p2Items := p2["items"].([]any)
+	if len(p2Items) == 0 {
+		t.Fatalf("expected non-empty page 2 visits, got %v", p2)
+	}
+	p1LastID := M(p1Items[len(p1Items)-1].(map[string]any)).s("id")
+	p2FirstID := M(p2Items[0].(map[string]any)).s("id")
+	if number(p2FirstID) >= number(p1LastID) {
+		t.Fatalf("cursor pagination overlap/order error: page1 last=%s page2 first=%s", p1LastID, p2FirstID)
+	}
+	orphanQ := decodeJSON(t, callDrive("GET", "/api/v1/admin/visits?linkId="+url.QueryEscape(expOldID), cookieAdmin, nil, nil))
+	orphanItems := orphanQ["items"].([]any)
+	if len(orphanItems) != 1 || M(orphanItems[0].(map[string]any)).s("fileName") != "keep.txt" || M(orphanItems[0].(map[string]any)).s("ownerId") != "ret-u" {
+		t.Fatalf("A3 visits for purged expired link mismatch: %v", orphanQ)
+	}
+
+	// A3 CSV export permissions, LNK-08.2 UI/CSV consistency, CSV formula injection neutralization, and zero raw token leak.
+	if r := callDrive("GET", "/api/v1/admin/visits/export", cookieAdmin, nil, nil); r.Code != 403 {
+		t.Fatalf("non-superadmin /admin/visits/export expected 403, got %d", r.Code)
+	}
+	uiDirVisits := decodeJSON(t, callDrive("GET", "/api/v1/admin/visits?linkId="+url.QueryEscape(dirLinkID)+"&limit=50", cookieSuper, nil, nil))["items"].([]any)
+	csvRes := callDrive("GET", "/api/v1/admin/visits/export?linkId="+url.QueryEscape(dirLinkID), cookieSuper, nil, nil)
+	if csvRes.Code != 200 || !strings.Contains(csvRes.Header().Get("Content-Type"), "text/csv") {
+		t.Fatalf("superadmin /admin/visits/export failed: %d %v", csvRes.Code, csvRes.Header())
+	}
+	if strings.Contains(csvRes.Body.String(), dirTok) {
+		t.Fatal("visits CSV export must never contain raw share tokens")
+	}
+	csvRows, err := csv.NewReader(strings.NewReader(csvRes.Body.String())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse admin visits csv: %v", err)
+	}
+	if len(csvRows) != len(uiDirVisits)+1 {
+		t.Fatalf("LNK-08.2 CSV row count=%d must match UI count+1=%d", len(csvRows), len(uiDirVisits)+1)
+	}
+	foundSanitizedFormula := false
+	for i, raw := range uiDirVisits {
+		um := M(raw.(map[string]any))
+		cr := csvRows[i+1]
+		if cr[0] != um.s("id") || cr[1] != um.s("linkId") || cr[6] != um.s("action") || cr[7] != um.s("ip") || cr[8] != um.s("agent") {
+			t.Fatalf("LNK-08.2 CSV row %d mismatch UI=%v CSV=%v", i, um, cr)
+		}
+		if um.s("fileName") == "=SUM(A1).txt" {
+			if cr[3] != "'=SUM(A1).txt" {
+				t.Fatalf("expected CSV formula sanitization '=SUM(A1).txt, got %q", cr[3])
+			}
+			foundSanitizedFormula = true
+		}
+	}
+	if !foundSanitizedFormula {
+		t.Fatal("expected child file =SUM(A1).txt visit in A3 CSV export")
+	}
+
+	// Owner /links/{id}/visits and /links/{id}/visits/export permissions and consistency.
+	if r := callDrive("GET", "/api/v1/links/"+dirLinkID+"/visits/export", cookieOther, nil, nil); r.Code != 404 {
+		t.Fatalf("non-owner link visits export expected 404, got %d", r.Code)
+	}
+	ownJSON := decodeJSON(t, callDrive("GET", "/api/v1/links/"+dirLinkID+"/visits", cookieUser, nil, nil))["items"].([]any)
+	ownCSV := callDrive("GET", "/api/v1/links/"+dirLinkID+"/visits/export", cookieUser, nil, nil)
+	if ownCSV.Code != 200 || !strings.Contains(ownCSV.Header().Get("Content-Type"), "text/csv") {
+		t.Fatalf("owner link visits export failed: %d", ownCSV.Code)
+	}
+	ownRows, err := csv.NewReader(strings.NewReader(ownCSV.Body.String())).ReadAll()
+	if err != nil || len(ownRows) != len(ownJSON)+1 {
+		t.Fatalf("owner CSV rows mismatch err=%v csv=%d json=%d", err, len(ownRows), len(ownJSON))
+	}
+
+	// 6. Snapshot & restore consistency: orphaned visits/traffic after expired link cleanup & file purge restore cleanly without FK failure,
+	// plus backward-compatible legacy snapshot normalization.
+	bkDir := filepath.Join(t.TempDir(), "bk-ret")
+	if err := os.MkdirAll(bkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(bkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRIVE_BACKUP", bkDir)
+	d.rows("BEGIN")
+	d.snapshot("snapretv8")
+	d.rows("COMMIT")
+	if inspectSnapshot("snapretv8", nil, "") < 0 {
+		t.Fatal("inspectSnapshot failed")
+	}
+	// Legacy pre-v8 snapshot rows missing new NOT NULL columns normalize cleanly.
+	legDir := filepath.Join(bkDir, "snaplegv7")
+	if err := os.MkdirAll(legDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	legManifest := seal(jsonStr(M{"Table": "visits", "Row": M{"id": 1, "link": "old-link", "action": "view", "created": "2026-12-01T00:00:00Z"}})) + "\n" +
+		seal(jsonStr(M{"Table": "traffic", "Row": M{"link": "old-link", "month": "2026-12-01", "bytes": 99}})) + "\n" +
+		seal(jsonStr(M{"Table": "settings", "Row": M{"section": "links", "version": 1, "vals": M{"defaultDays": 7, "maxDays": 90, "allowPermanent": false}}})) + "\n"
+	if err := os.WriteFile(filepath.Join(legDir, "manifest"), []byte(legManifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	legSum := fmt.Sprintf("%x", sha256.Sum256([]byte(legManifest)))
+	if err := os.WriteFile(filepath.Join(legDir, "seal"), []byte(seal("snaplegv7:"+legSum)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	normSeen := map[string]M{}
+	inspectSnapshotAssets("snaplegv7", func(r snapshotRow) { normSeen[r.Table] = M(decode(r.Row).(map[string]any)) }, "")
+	if normSeen["visits"].s("file_name") != "" || !normSeen["visits"].has("ip") || !normSeen["traffic"].has("owner") || M(normSeen["settings"]["vals"].(map[string]any)).n("visitDays") != 90 {
+		t.Fatalf("legacy pre-v8 snapshot normalization mismatch: %v", normSeen)
+	}
+
+	// Simulate empty v8 instance and restore snapretv8 containing orphaned visits & traffic.
+	d.rows("truncate users, files, blobs, packs, pack_entries, packed_staging, garbage, uploads, upload_receipts, versions, favorites, recent, shares, links, link_ranges, visits, traffic, changes, audit, history, notifications, sessions, challenges, login_attempts, identities, protocol_rules, site_assets, pages, page_versions cascade")
+	defaultEntries, err := os.ReadDir(filepath.Join(bulk.Name(), "default"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range defaultEntries {
+		if ent.Name() == ".drive" {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(bulk.Name(), "default", ent.Name())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.rows("BEGIN")
+	d.restoreSnapshot("snapretv8")
+	d.rows("COMMIT")
+	if d.one("select id from links where id=$1", expOldID) != nil {
+		t.Fatal("cleaned-up expired link must remain absent after restore")
+	}
+	if d.one("select count(*) n from visits where link=$1", expOldID).n("n") != 1 {
+		t.Fatal("orphaned in-retention visit for purged expired link must restore cleanly")
+	}
+	if d.one("select bytes from traffic where link=$1", expOldID).n("bytes") != 11111 || d.one("select bytes from traffic where link=$1", purgeLinkID).n("bytes") != 44444 {
+		t.Fatal("orphaned traffic rows must restore cleanly")
+	}
+}
+
+func TestSitePagesAndIPTruncationBoundary(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieUser := seedUserSession(d, "pg-u", "user", 64<<20)
+	cookieAdmin := seedUserSession(d, "pg-admin", "admin", 64<<20)
+	cookieSuper := seedUserSession(d, "pg-super", "superadmin", 64<<20)
+	d.rows("update users set email='super-private@example.invalid' where id='pg-super'")
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	callFrom := func(remoteAddr, method, target, cookie string, body io.Reader, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:8080"+target, body)
+		if remoteAddr != "" {
+			req.RemoteAddr = remoteAddr
+		}
+		if method != "GET" && method != "HEAD" && method != "OPTIONS" {
+			req.Header.Set("Origin", "http://127.0.0.1:8080")
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: "drive", Value: cookie})
+		}
+		rec := httptest.NewRecorder()
+		serve(rec, req)
+		return rec
+	}
+
+	// 1. Independent pages_001.sql migration registered at storage_revision=9 and idempotent.
+	if d.one("select v from storage_revision where v=9") == nil {
+		t.Fatal("expected storage_revision 9 for pages_001.sql")
+	}
+	d.rows("BEGIN")
+	d.pagesSchema()
+	d.rows("COMMIT")
+
+	// 2. Empty DB / first install: guest & logged-in user can open privacy/terms/about/operator with HTTP 200 (never 404),
+	// never fabricating operator info or leaking admin email, while /pages/source & /source return 404 (D65).
+	for _, slug := range []string{"privacy", "terms", "about", "operator"} {
+		for _, ck := range []string{"", cookieUser} {
+			rec := callDrive("GET", "/api/v1/pages/"+slug, ck, nil, nil)
+			if rec.Code != 200 {
+				t.Fatalf("empty DB GET /pages/%s (auth=%v) expected 200, got %d %s", slug, ck != "", rec.Code, rec.Body.String())
+			}
+			if strings.Contains(rec.Body.String(), "super-private@example.invalid") {
+				t.Fatalf("GET /pages/%s leaked admin email: %s", slug, rec.Body.String())
+			}
+			m := decodeJSON(t, rec)
+			if m.b("published") || m["version"] != float64(0) || m.b("operatorConfigured") {
+				t.Fatalf("unpublished /pages/%s state mismatch: %v", slug, m)
+			}
+			if slug == "privacy" {
+				ret := M(m["retention"].(map[string]any))
+				svc := M(m["services"].(map[string]any))
+				if ret["visitDays"] != float64(90) || ret["expiredLinkDays"] != float64(30) || ret.b("backupEnabled") || ret.has("backupRetainDays") {
+					t.Fatalf("fresh install privacy retention mismatch: %v", ret)
+				}
+				if svc.b("emailEnabled") || svc.b("githubConnection") || len(svc["oauthProviders"].([]any)) != 0 || len(svc["remoteStorageTypes"].([]any)) != 0 {
+					t.Fatalf("fresh install privacy services should be empty/disabled: %v", svc)
+				}
+			}
+			if slug == "about" {
+				fixed := M(m["fixed"].(map[string]any))
+				if fixed.s("projectName") != "UntitledDrive" || fixed.s("projectUrl") != "https://github.com/IwasakiYouko/UntitledDrive" || fixed.s("license") != "AGPL-3.0-only" {
+					t.Fatalf("about fixed info mismatch: %v", fixed)
+				}
+				lowerBody := strings.ToLower(rec.Body.String())
+				if strings.Contains(lowerBody, "/source") || strings.Contains(lowerBody, "download") {
+					t.Fatalf("about response must not contain source download wording (D64/D65): %s", rec.Body.String())
+				}
+			}
+		}
+	}
+	if r := callDrive("GET", "/api/v1/pages/source", "", nil, nil); r.Code != 404 {
+		t.Fatalf("GET /api/v1/pages/source expected 404, got %d", r.Code)
+	}
+	if r := callDrive("GET", "/source", "", nil, nil); r.Code != 404 {
+		t.Fatalf("GET /source expected 404, got %d", r.Code)
+	}
+
+	// 3. LEG-03 live services disclosure: remote pool category only (never pool name/profile/endpoint) & SMTP flag.
+	d.rows("insert into pools(id,name,driver,status,budget,weight,marker,profile,endpoint_id) values('pool-priv-id','SecretPoolName','s3','active',1048576,1,'mk','secret-profile','secret-ep')")
+	d.rows(`update settings set vals=vals||'{"enabled":true}'::jsonb where section='smtp'`)
+	privLive := callDrive("GET", "/api/v1/pages/privacy", "", nil, nil)
+	if privLive.Code != 200 {
+		t.Fatalf("live privacy expected 200, got %d", privLive.Code)
+	}
+	for _, secret := range []string{"SecretPoolName", "pool-priv-id", "secret-profile", "secret-ep"} {
+		if strings.Contains(privLive.Body.String(), secret) {
+			t.Fatalf("LEG-03.3 privacy page leaked internal pool identifier %q: %s", secret, privLive.Body.String())
+		}
+	}
+	liveSvc := M(decodeJSON(t, privLive)["services"].(map[string]any))
+	if !liveSvc.b("emailEnabled") || len(liveSvc["remoteStorageTypes"].([]any)) != 1 || liveSvc["remoteStorageTypes"].([]any)[0] != "s3" {
+		t.Fatalf("LEG-03.1 live services disclosure mismatch: %v", liveSvc)
+	}
+
+	// 4. Admin draft isolation, permissions, version conflict, trilingual fallback (THM-09 / D62), and legacy row preservation.
+	if r := callDrive("GET", "/api/v1/admin/pages/privacy", cookieUser, nil, nil); r.Code != 403 {
+		t.Fatalf("regular user /admin/pages expected 403, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/pages/privacy", cookieAdmin, strings.NewReader(`{"titles":{"zh":"x"}}`), jsonHdr); r.Code != 403 {
+		t.Fatalf("ordinary admin draft save expected 403, got %d", r.Code)
+	}
+	if r := callDrive("PUT", "/api/v1/admin/pages/privacy", cookieAdmin, strings.NewReader(`{"titles":{"zh":"x"}}`), jsonHdr); r.Code != 403 {
+		t.Fatalf("ordinary admin publish expected 403, got %d", r.Code)
+	}
+	// Superadmin saves unpublished draft: must NOT leak to guest or ordinary admin.
+	dSave := callDrive("PATCH", "/api/v1/admin/pages/privacy", cookieSuper, strings.NewReader(`{"titles":{"zh":"隐私草稿"},"bodies":{"zh":"未发布草稿正文"}}`), jsonHdr)
+	if dSave.Code != 200 {
+		t.Fatalf("superadmin save draft expected 200, got %d %s", dSave.Code, dSave.Body.String())
+	}
+	if pubDuringDraft := callDrive("GET", "/api/v1/pages/privacy", "", nil, nil); pubDuringDraft.Code != 200 || decodeJSON(t, pubDuringDraft).b("published") || strings.Contains(pubDuringDraft.Body.String(), "未发布草稿正文") {
+		t.Fatalf("unpublished draft leaked to public /pages/privacy: %s", pubDuringDraft.Body.String())
+	}
+	if admDuringDraft := decodeJSON(t, callDrive("GET", "/api/v1/admin/pages/privacy", cookieAdmin, nil, nil)); admDuringDraft["draft"] != nil {
+		t.Fatalf("ordinary admin must not see superadmin private draft: %v", admDuringDraft["draft"])
+	}
+	if disc := callDrive("DELETE", "/api/v1/admin/pages/privacy/draft", cookieSuper, nil, nil); disc.Code != 204 {
+		t.Fatalf("discard draft expected 204, got %d", disc.Code)
+	}
+	// Publish Chinese-only body with trilingual titles -> en & ja fall back to zh with fallback=true (LEG-02.4).
+	pub1 := callDrive("PUT", "/api/v1/admin/pages/privacy", cookieSuper, strings.NewReader(`{"titles":{"zh":"隐私政策","en":"Privacy Policy","ja":"プライバシーポリシー"},"bodies":{"zh":"仅中文补充说明"},"version":0,"notify":false}`), jsonHdr)
+	if pub1.Code != 200 || decodeJSON(t, pub1)["version"] != float64(1) {
+		t.Fatalf("first publish expected v1, got %d %s", pub1.Code, pub1.Body.String())
+	}
+	enView := decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy?lang=en", "", nil, nil))
+	if !enView.b("published") || enView.s("title") != "Privacy Policy" || enView.s("body") != "仅中文补充说明" || enView.s("bodyLang") != "zh" || !enView.b("fallback") {
+		t.Fatalf("LEG-02.4 en fallback mismatch: %v", enView)
+	}
+	// Save new draft on v1 + attempt stale version=0 publish -> 409 preserving v1 AND draft.
+	if r := callDrive("PATCH", "/api/v1/admin/pages/privacy", cookieSuper, strings.NewReader(`{"titles":{"zh":"隐私政策"},"bodies":{"zh":"仅中文补充说明","ja":"日本語の補足草稿"}}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("second draft save expected 200, got %d", r.Code)
+	}
+	if stale := callDrive("PUT", "/api/v1/admin/pages/privacy", cookieSuper, strings.NewReader(`{"titles":{"zh":"错版本"},"bodies":{"zh":"应失败"},"version":0}`), jsonHdr); stale.Code != 409 {
+		t.Fatalf("stale version publish expected 409, got %d %s", stale.Code, stale.Body.String())
+	}
+	if stillV1 := decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy?lang=ja", "", nil, nil)); stillV1["version"] != float64(1) || stillV1.s("body") != "仅中文补充说明" {
+		t.Fatalf("failed publish must keep live v1 unchanged: %v", stillV1)
+	}
+	if admStillDraft := decodeJSON(t, callDrive("GET", "/api/v1/admin/pages/privacy", cookieSuper, nil, nil)); admStillDraft["draft"] == nil {
+		t.Fatal("failed publish must preserve saved draft")
+	}
+	// Publish v2 adding Japanese body -> ja shows Japanese (fallback=false), en keeps Chinese fallback.
+	if pub2 := callDrive("PUT", "/api/v1/admin/pages/privacy", cookieSuper, strings.NewReader(`{"titles":{"zh":"隐私政策","en":"Privacy Policy","ja":"プライバシーポリシー"},"bodies":{"zh":"仅中文补充说明","ja":"日本語の補足説明"},"version":1,"notify":false}`), jsonHdr); pub2.Code != 200 {
+		t.Fatalf("second publish expected 200, got %d %s", pub2.Code, pub2.Body.String())
+	}
+	jaV2 := decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy?lang=ja", "", nil, nil))
+	enV2 := decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy?lang=en", "", nil, nil))
+	if jaV2.s("body") != "日本語の補足説明" || jaV2.b("fallback") || enV2.s("body") != "仅中文补充说明" || !enV2.b("fallback") {
+		t.Fatalf("LEG-02.4 v2 language resolution mismatch ja=%v en=%v", jaV2, enV2)
+	}
+
+	// Legacy single-language row compatibility: preserved verbatim and untouched by drafts.
+	d.rows(`insert into pages(slug,title,body,version,published,titles,bodies) values('terms','旧服务条款','旧单语言正文',2,true,'{}'::jsonb,'{}'::jsonb)`)
+	if r := callDrive("PATCH", "/api/v1/admin/pages/terms", cookieSuper, strings.NewReader(`{"titles":{"en":"Draft Terms"},"bodies":{"en":"Draft body"}}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("draft over legacy terms expected 200, got %d", r.Code)
+	}
+	legTerms := decodeJSON(t, callDrive("GET", "/api/v1/pages/terms?lang=en", "", nil, nil))
+	if !legTerms.b("published") || !legTerms.b("legacy") || legTerms.s("title") != "旧服务条款" || legTerms.s("body") != "旧单语言正文" {
+		t.Fatalf("legacy single-language terms must be preserved verbatim: %v", legTerms)
+	}
+
+	// Publishing operator updates operatorConfigured=true on /pages/about.
+	if r := callDrive("PUT", "/api/v1/admin/pages/operator", cookieSuper, strings.NewReader(`{"titles":{"zh":"站点运营者"},"bodies":{"zh":"联系邮箱：ops@example.invalid"},"notify":false}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("publish operator expected 200, got %d", r.Code)
+	}
+	if !decodeJSON(t, callDrive("GET", "/api/v1/pages/about", "", nil, nil)).b("operatorConfigured") {
+		t.Fatal("expected operatorConfigured=true after publishing operator page")
+	}
+
+	// Legacy pre-v9 snapshot normalization for pages table.
+	bkDir := filepath.Join(t.TempDir(), "bk-pages")
+	if err := os.MkdirAll(bkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(bkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRIVE_BACKUP", bkDir)
+	legSnapDir := filepath.Join(bkDir, "snappagesv8")
+	if err := os.MkdirAll(legSnapDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	legLine := seal(jsonStr(M{"Table": "pages", "Row": M{"slug": "about", "title": "旧关于", "body": "旧正文", "version": 3, "updated": "2026-12-01T00:00:00Z"}})) + "\n"
+	if err := os.WriteFile(filepath.Join(legSnapDir, "manifest"), []byte(legLine), 0600); err != nil {
+		t.Fatal(err)
+	}
+	legSum := fmt.Sprintf("%x", sha256.Sum256([]byte(legLine)))
+	if err := os.WriteFile(filepath.Join(legSnapDir, "seal"), []byte(seal("snappagesv8:"+legSum)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var gotPageRow M
+	inspectSnapshotAssets("snappagesv8", func(r snapshotRow) { gotPageRow = M(decode(r.Row).(map[string]any)) }, "")
+	if !gotPageRow.b("published") || !gotPageRow.has("titles") || !gotPageRow.has("bodies") || gotPageRow["draft"] != nil {
+		t.Fatalf("legacy pages snapshot normalization mismatch: %v", gotPageRow)
+	}
+
+	// 5. A3 IP truncation boundary: pre-existing full IP preserved (not silently destroyed),
+	// new visits after enabling truncateIp store /24 only, and UI/CSV remain row-for-row consistent.
+	fB, fCT := multipartBody(t, "", "ip-audit.txt", []byte("audit-ip"))
+	fID := decodeJSON(t, callDrive("POST", "/api/v1/files", cookieUser, fB, map[string]string{"Content-Type": fCT})).s("id")
+	lnk := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, fID)), jsonHdr))
+	lnkID, lnkTok := lnk.s("id"), lnk.s("token")
+
+	// Pre-toggle visit (truncateIp=false) records full IP.
+	if r := callFrom("203.0.113.99:44444", "GET", "/api/v1/public/"+lnkTok, "", nil, nil); r.Code != 200 {
+		t.Fatalf("pre-toggle public view expected 200, got %d", r.Code)
+	}
+	// Enable truncateIp=true: historical row stays untouched, new visit is truncated to /24.
+	lCfg := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil))
+	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"truncateIp":true}}`, int64(lCfg["version"].(float64)))), jsonHdr); r.Code != 200 {
+		t.Fatalf("enable truncateIp expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callFrom("198.51.100.66:55555", "GET", "/api/v1/public/"+lnkTok, "", nil, nil); r.Code != 200 {
+		t.Fatalf("post-toggle public view expected 200, got %d", r.Code)
+	}
+	uiRows := decodeJSON(t, callDrive("GET", "/api/v1/admin/visits?linkId="+url.QueryEscape(lnkID)+"&limit=20", cookieSuper, nil, nil))["items"].([]any)
+	csvRec := callDrive("GET", "/api/v1/admin/visits/export?linkId="+url.QueryEscape(lnkID), cookieSuper, nil, nil)
+	csvRows, err := csv.NewReader(strings.NewReader(csvRec.Body.String())).ReadAll()
+	if err != nil || len(uiRows) != 2 || len(csvRows) != 3 {
+		t.Fatalf("IP truncation boundary rows mismatch err=%v ui=%d csv=%d", err, len(uiRows), len(csvRows))
+	}
+	newestUI := M(uiRows[0].(map[string]any))
+	oldestUI := M(uiRows[1].(map[string]any))
+	if newestUI.s("ip") != "198.51.100.0/24" || oldestUI.s("ip") != "203.0.113.99" {
+		t.Fatalf("expected newest truncated /24 and preserved pre-toggle full IP, got newest=%v oldest=%v", newestUI, oldestUI)
+	}
+	if csvRows[1][7] != newestUI.s("ip") || csvRows[2][7] != oldestUI.s("ip") || strings.Contains(csvRec.Body.String(), lnkTok) {
+		t.Fatalf("CSV export mismatch with UI or token leak: %v", csvRows)
+	}
+}
+
+func TestPersonalVerifyNotificationsAndSpaceAnalysis(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieU1 := seedUserSession(d, "pers-u1", "user", 10<<20)
+	cookieU2 := seedUserSession(d, "pers-u2", "user", 10<<20)
+	cookieSuper := seedUserSession(d, "pers-super", "superadmin", 64<<20)
+	d.rows("update users set password=$1 where id='pers-u1'", passwordOp("ReauthPass-98765!", ""))
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	// 1. Logged-in email verification: auth + recent-auth enforcement, SMTP check,
+	// cross-purpose rejection, /me refresh, audit log, and duplicate-email conflict (no real mail sent).
+	if r := callDrive("POST", "/api/v1/email/send", "", strings.NewReader(`{"email":"u1@example.invalid","purpose":"verify"}`), jsonHdr); r.Code != 401 || decodeJSON(t, r).s("code") != "unauthorized" {
+		t.Fatalf("unauthenticated verify send expected 401 unauthorized, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/email/verify", "", strings.NewReader(`{"email":"u1@example.invalid","code":"123456"}`), jsonHdr); r.Code != 401 || decodeJSON(t, r).s("code") != "unauthorized" {
+		t.Fatalf("unauthenticated email verify expected 401 unauthorized, got %d %s", r.Code, r.Body.String())
+	}
+	d.rows("update sessions set renewed=now()-interval '15 minutes' where uid='pers-u1'")
+	meStale := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieU1, nil, nil))
+	if meStale.b("recentAuth") || meStale.b("emailVerificationAvailable") || meStale.b("verified") || meStale["unreadNotifications"] != float64(0) {
+		t.Fatalf("stale /me state mismatch: %v", meStale)
+	}
+	if r := callDrive("POST", "/api/v1/email/send", cookieU1, strings.NewReader(`{"email":"u1@example.invalid","purpose":"verify"}`), jsonHdr); r.Code != 403 || decodeJSON(t, r).s("code") != "reauth" {
+		t.Fatalf("stale session verify send expected 403 reauth, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/email/verify", cookieU1, strings.NewReader(`{"email":"u1@example.invalid","code":"123456"}`), jsonHdr); r.Code != 403 || decodeJSON(t, r).s("code") != "reauth" {
+		t.Fatalf("stale session email verify expected 403 reauth, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/reauth", cookieU1, strings.NewReader(`{"password":"ReauthPass-98765!"}`), jsonHdr); r.Code != 204 {
+		t.Fatalf("reauth expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	meRecent := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieU1, nil, nil))
+	if !meRecent.b("recentAuth") {
+		t.Fatalf("expected recentAuth=true after /reauth: %v", meRecent)
+	}
+	if r := callDrive("POST", "/api/v1/email/verify", cookieU1, strings.NewReader(`{"email":"u1@example.invalid","code":"123456"}`), jsonHdr); r.Code != 503 || decodeJSON(t, r).s("code") != "smtp" {
+		t.Fatalf("smtp disabled verify expected 503 smtp, got %d %s", r.Code, r.Body.String())
+	}
+	// Enable smtp flag and seed synthetic challenge rows directly (no real SMTP connection).
+	d.rows(`update settings set vals=vals||'{"enabled":true}'::jsonb where section='smtp'`)
+	if !decodeJSON(t, callDrive("GET", "/api/v1/me", cookieU1, nil, nil)).b("emailVerificationAvailable") {
+		t.Fatal("expected emailVerificationAvailable=true when smtp.enabled=true")
+	}
+	// Cross-purpose challenge ('reset') must NOT satisfy /email/verify.
+	d.rows("insert into challenges(digest,purpose,subject,expires) values($1,'reset','pers-u1',now()+interval '10 minutes')", digest("reset:pers-u1:u1@example.invalid:654321"))
+	if r := callDrive("POST", "/api/v1/email/verify", cookieU1, strings.NewReader(`{"email":"u1@example.invalid","code":"654321"}`), jsonHdr); r.Code != 403 {
+		t.Fatalf("cross-purpose reset code must fail verify with 403, got %d %s", r.Code, r.Body.String())
+	}
+	d.rows("insert into challenges(digest,purpose,subject,expires) values($1,'verify','pers-u1',now()+interval '10 minutes')", digest("verify:pers-u1:u1@example.invalid:246810"))
+	if r := callDrive("POST", "/api/v1/email/verify", cookieU1, strings.NewReader(`{"email":"u1@example.invalid","code":"000000"}`), jsonHdr); r.Code != 403 {
+		t.Fatalf("wrong verify code expected 403, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/email/verify", cookieU1, strings.NewReader(`{"email":"  U1@Example.Invalid  ","code":"246810"}`), jsonHdr); r.Code != 204 {
+		t.Fatalf("valid verify code expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	meVerified := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieU1, nil, nil))
+	if !meVerified.b("verified") || meVerified.s("email") != "u1@example.invalid" {
+		t.Fatalf("/me must immediately reflect server-verified email, got %v", meVerified)
+	}
+	if d.one("select id from audit where actor='pers-u1' and action='email-verify' and target='pers-u1'") == nil {
+		t.Fatal("expected email-verify audit record")
+	}
+	// Duplicate verified email for second user returns 409 conflict.
+	d.rows("insert into challenges(digest,purpose,subject,expires) values($1,'verify','pers-u2',now()+interval '10 minutes')", digest("verify:pers-u2:u1@example.invalid:112233"))
+	if r := callDrive("POST", "/api/v1/email/verify", cookieU2, strings.NewReader(`{"email":"u1@example.invalid","code":"112233"}`), jsonHdr); r.Code != 409 || decodeJSON(t, r).s("code") != "conflict" {
+		t.Fatalf("duplicate verified email expected 409 conflict, got %d %s", r.Code, r.Body.String())
+	}
+	if decodeJSON(t, callDrive("GET", "/api/v1/me", cookieU2, nil, nil)).b("verified") {
+		t.Fatal("pers-u2 must remain unverified after duplicate email conflict")
+	}
+
+	// 2. Notifications: true unread total (not page-1 length), cursor pagination,
+	// site-page publish notification, single/all read sync, and strict account isolation.
+	d.rows("insert into notifications(uid,message,seen) values('pers-u1','历史已读消息',true)")
+	for i := 1; i <= 5; i++ {
+		d.rows("insert into notifications(uid,message,seen) values('pers-u1',$1,false)", fmt.Sprintf("U1 通知 #%d", i))
+	}
+	for i := 1; i <= 3; i++ {
+		d.rows("insert into notifications(uid,message,seen) values('pers-u2',$1,false)", fmt.Sprintf("U2 通知 #%d", i))
+	}
+	// Site-page publish with notify=true generates an unread in-app notification for all users.
+	pubRec := callDrive("PUT", "/api/v1/admin/pages/about", cookieSuper, strings.NewReader(`{"titles":{"zh":"关于站点"},"bodies":{"zh":"测试站内发布通知"},"version":0,"notify":true}`), jsonHdr)
+	if pubRec.Code != 200 {
+		t.Fatalf("publish about page with notify expected 200, got %d %s", pubRec.Code, pubRec.Body.String())
+	}
+	if got := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieU1, nil, nil))["unreadNotifications"]; got != float64(6) {
+		t.Fatalf("u1 /me unreadNotifications expected 6, got %v", got)
+	}
+	if got := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieU2, nil, nil))["unreadNotifications"]; got != float64(4) {
+		t.Fatalf("u2 /me unreadNotifications expected 4, got %v", got)
+	}
+	page1 := decodeJSON(t, callDrive("GET", "/api/v1/notifications?limit=2", cookieU1, nil, nil))
+	p1Items := page1["items"].([]any)
+	if len(p1Items) != 2 || page1["unread"] != float64(6) || !page1.b("hasMore") || page1.s("nextBefore") == "" {
+		t.Fatalf("notifications page 1 mismatch: %v", page1)
+	}
+	firstItem := M(p1Items[0].(map[string]any))
+	if !strings.Contains(firstItem.s("message"), "关于站点 已更新") || firstItem.b("read") {
+		t.Fatalf("expected newest notification to be unread page publish notice, got %v", firstItem)
+	}
+	page2 := decodeJSON(t, callDrive("GET", "/api/v1/notifications?limit=2&before="+url.QueryEscape(page1.s("nextBefore")), cookieU1, nil, nil))
+	p2Items := page2["items"].([]any)
+	if len(p2Items) != 2 || page2["unread"] != float64(6) || !page2.b("hasMore") {
+		t.Fatalf("notifications page 2 mismatch: %v", page2)
+	}
+	if M(p2Items[0].(map[string]any)).s("id") == firstItem.s("id") || M(p2Items[0].(map[string]any)).s("id") == M(p1Items[1].(map[string]any)).s("id") {
+		t.Fatalf("page 2 overlapped with page 1: p1=%v p2=%v", p1Items, p2Items)
+	}
+	unreadOnly := decodeJSON(t, callDrive("GET", "/api/v1/notifications?unread=true&limit=20", cookieU1, nil, nil))
+	if len(unreadOnly["items"].([]any)) != 6 || unreadOnly["unread"] != float64(6) || unreadOnly.b("hasMore") {
+		t.Fatalf("unread filter mismatch: %v", unreadOnly)
+	}
+	// Cross-user mark-read must return 404 and leave u2 untouched.
+	u2NotifID := d.one("select id::text id from notifications where uid='pers-u2' order by id desc limit 1").s("id")
+	if r := callDrive("PATCH", "/api/v1/notifications/"+u2NotifID, cookieU1, strings.NewReader(`{"read":true}`), jsonHdr); r.Code != 404 {
+		t.Fatalf("marking another user's notification expected 404, got %d %s", r.Code, r.Body.String())
+	}
+	// Mark single notification read -> decrements true total & syncs /me.
+	oneRead := callDrive("PATCH", "/api/v1/notifications/"+firstItem.s("id"), cookieU1, strings.NewReader(`{"read":true}`), jsonHdr)
+	if oneRead.Code != 200 || decodeJSON(t, oneRead)["unread"] != float64(5) {
+		t.Fatalf("single mark read expected 200 unread=5, got %d %s", oneRead.Code, oneRead.Body.String())
+	}
+	if got := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieU1, nil, nil))["unreadNotifications"]; got != float64(5) {
+		t.Fatalf("u1 /me unreadNotifications after single read expected 5, got %v", got)
+	}
+	// Mark all read -> u1 becomes 0 everywhere while u2 stays 4.
+	allRead := callDrive("PATCH", "/api/v1/notifications/all", cookieU1, strings.NewReader(`{"read":true}`), jsonHdr)
+	if allRead.Code != 200 || decodeJSON(t, allRead)["unread"] != float64(0) {
+		t.Fatalf("mark all read expected 200 unread=0, got %d %s", allRead.Code, allRead.Body.String())
+	}
+	if got := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieU1, nil, nil))["unreadNotifications"]; got != float64(0) {
+		t.Fatalf("u1 /me unreadNotifications after mark all expected 0, got %v", got)
+	}
+	emptyUnread := decodeJSON(t, callDrive("GET", "/api/v1/notifications?unread=true&limit=20", cookieU1, nil, nil))
+	if len(emptyUnread["items"].([]any)) != 0 || emptyUnread["unread"] != float64(0) {
+		t.Fatalf("u1 unread list expected empty after mark all, got %v", emptyUnread)
+	}
+	if got := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieU2, nil, nil))["unreadNotifications"]; got != float64(4) {
+		t.Fatalf("u2 unreadNotifications must remain isolated at 4, got %v", got)
+	}
+
+	// 3. Space analysis: exact quota reconciliation (active + versions + trash == used,
+	// reserved & available) and extension groups distinguishing no-extension, dotfiles, and 0-byte files.
+	uploadOne := func(name string, payload []byte, conflictMode string) string {
+		body, ct := multipartBody(t, "", name, payload)
+		target := "/api/v1/files"
+		if conflictMode != "" {
+			target += "?conflict=" + conflictMode
+		}
+		rec := callDrive("POST", target, cookieU1, body, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s (%s) expected 200, got %d %s", name, conflictMode, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	uploadOne("report.PDF", bytes.Repeat([]byte("a"), 100), "")
+	uploadOne("report.PDF", bytes.Repeat([]byte("b"), 250), "overwrite") // active=250, versions=100
+	uploadOne("photo.png", bytes.Repeat([]byte("p"), 400), "")
+	uploadOne("README", bytes.Repeat([]byte("r"), 80), "")
+	uploadOne(".gitignore", bytes.Repeat([]byte("g"), 40), "")
+	uploadOne("empty.txt", []byte{}, "")
+	zipID := uploadOne("deleted.zip", bytes.Repeat([]byte("z"), 500), "")
+	if r := callDrive("DELETE", "/api/v1/files/"+zipID, cookieU1, nil, nil); r.Code != 204 {
+		t.Fatalf("soft delete zip expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	d.rows("insert into uploads(id,uid,owner,parent,name,pool,size,pos,conflict,expires) values('up-space-res','pers-u1','pers-u1','','pending.bin','default',300,0,'fail',now()+interval '1 hour')")
+
+	spRec := callDrive("GET", "/api/v1/space", cookieU1, nil, nil)
+	if spRec.Code != 200 {
+		t.Fatalf("GET /space expected 200, got %d %s", spRec.Code, spRec.Body.String())
+	}
+	sp := decodeJSON(t, spRec)
+	const wantActive, wantVersions, wantTrash, wantUsed, wantReserved = 770, 100, 500, 1370, 300
+	wantAvail := float64((10 << 20) - wantUsed - wantReserved)
+	if sp["quota"] != float64(10<<20) || sp["active"] != float64(wantActive) || sp["versions"] != float64(wantVersions) || sp["trash"] != float64(wantTrash) || sp["used"] != float64(wantUsed) || sp["reserved"] != float64(wantReserved) || sp["available"] != wantAvail {
+		t.Fatalf("space quota accounting mismatch: %v", sp)
+	}
+	if sp["active"].(float64)+sp["versions"].(float64)+sp["trash"].(float64) != sp["used"].(float64) {
+		t.Fatalf("active + versions + trash must equal used: %v", sp)
+	}
+	groups := sp["groups"].([]any)
+	if len(groups) != 4 {
+		t.Fatalf("expected 4 active extension groups (png, pdf, '', txt), got %d: %v", len(groups), groups)
+	}
+	type wantGroup struct {
+		ext   string
+		size  float64
+		count float64
+	}
+	expectedGroups := []wantGroup{
+		{ext: "png", size: 400, count: 1},
+		{ext: "pdf", size: 250, count: 1},
+		{ext: "", size: 120, count: 2},
+		{ext: "txt", size: 0, count: 1},
+	}
+	var sumGroups float64
+	for i, wg := range expectedGroups {
+		gm := M(groups[i].(map[string]any))
+		if gm.s("extension") != wg.ext || gm["size"] != wg.size || gm["count"] != wg.count {
+			t.Fatalf("group[%d] mismatch: want=%+v got=%v", i, wg, gm)
+		}
+		sumGroups += gm["size"].(float64)
+	}
+	if sumGroups != float64(wantActive) {
+		t.Fatalf("sum of active extension groups (%v) must equal active (%d)", sumGroups, wantActive)
+	}
+}
+
+func TestAdminUsersQuotaFoldersAndMediaCache(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieSuper := seedUserSession(d, "adm2-super", "superadmin", 64<<20)
+	cookieAdmin := seedUserSession(d, "adm2-admin", "admin", 64<<20)
+	cookieU1 := seedUserSession(d, "adm2-u1", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	// 1. Independent space_001.sql migration registered at storage_revision=10 and idempotent.
+	if d.one("select v from storage_revision where v=10") == nil {
+		t.Fatal("expected storage_revision 10 for space_001.sql")
+	}
+	d.rows("BEGIN")
+	d.spaceSchema()
+	d.rows("COMMIT")
+
+	// 2. FILE-12 incremental Top-20 folder usage (upload, overwrite, move, soft-delete, restore, rebuild reconciliation).
+	mkFolder := func(parentID, name string) string {
+		rec := callDrive("POST", "/api/v1/folders", cookieU1, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parentID, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("mkdir %s expected 200, got %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	upFile := func(parentID, name string, data []byte, conflictMode string) string {
+		b, ct := multipartBody(t, parentID, name, data)
+		target := "/api/v1/files"
+		if conflictMode != "" {
+			target += "?conflict=" + conflictMode
+		}
+		rec := callDrive("POST", target, cookieU1, b, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s expected 200, got %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	workID := mkFolder("", "Work")
+	reportsID := mkFolder(workID, "Reports")
+	mediaID := mkFolder("", "Media")
+	_ = mkFolder("", "EmptyDir")
+	upFile("", "root.bin", bytes.Repeat([]byte("r"), 1000), "")
+	upFile(reportsID, "r1.pdf", bytes.Repeat([]byte("a"), 300), "")
+	upFile(reportsID, "r1.pdf", bytes.Repeat([]byte("b"), 500), "overwrite") // active=500, historical version=300
+	upFile(workID, "notes.txt", bytes.Repeat([]byte("n"), 200), "")
+	upFile(mediaID, "clip.bin", bytes.Repeat([]byte("m"), 900), "")
+
+	checkFolders := func(want []struct {
+		id, path string
+		size     float64
+		count    float64
+	}) {
+		t.Helper()
+		sp := decodeJSON(t, callDrive("GET", "/api/v1/space", cookieU1, nil, nil))
+		if sp.s("foldersSource") != "incremental" {
+			t.Fatalf("expected foldersSource=incremental, got %v", sp["foldersSource"])
+		}
+		got := sp["folders"].([]any)
+		if len(got) != len(want) {
+			t.Fatalf("folders count mismatch: want %d got %d (%v)", len(want), len(got), got)
+		}
+		for i, w := range want {
+			m := M(got[i].(map[string]any))
+			if m.s("id") != w.id || m.s("path") != w.path || m["size"] != w.size || m["fileCount"] != w.count {
+				t.Fatalf("folder[%d] mismatch: want=%+v got=%v", i, w, m)
+			}
+		}
+	}
+	checkFolders([]struct {
+		id, path string
+		size     float64
+		count    float64
+	}{
+		{mediaID, "Media", 900, 1},
+		{workID, "Work", 700, 2},
+		{reportsID, "Work/Reports", 500, 1},
+	})
+	// Move Work/Reports -> Media/Reports: O(depth) ancestor update.
+	if r := callDrive("PATCH", "/api/v1/files/"+reportsID, cookieU1, strings.NewReader(fmt.Sprintf(`{"parentId":%q}`, mediaID)), jsonHdr); r.Code != 200 {
+		t.Fatalf("move Reports expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	checkFolders([]struct {
+		id, path string
+		size     float64
+		count    float64
+	}{
+		{mediaID, "Media", 1400, 2},
+		{reportsID, "Media/Reports", 500, 1},
+		{workID, "Work", 200, 1},
+	})
+	// Soft-delete Media -> hides BOTH Media and nested Media/Reports; restore brings both back cleanly.
+	if r := callDrive("DELETE", "/api/v1/files/"+mediaID, cookieU1, nil, nil); r.Code != 204 {
+		t.Fatalf("soft-delete Media expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	checkFolders([]struct {
+		id, path string
+		size     float64
+		count    float64
+	}{
+		{workID, "Work", 200, 1},
+	})
+	// Rebuild while Media is trashed must preserve Media's internal subtree so restore adds back 1400 accurately.
+	d.rows("select rebuild_folder_stats()")
+	if r := callDrive("POST", "/api/v1/files/"+mediaID+"/restore", cookieU1, strings.NewReader(`{}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("restore Media expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	checkFolders([]struct {
+		id, path string
+		size     float64
+		count    float64
+	}{
+		{mediaID, "Media", 1400, 2},
+		{reportsID, "Media/Reports", 500, 1},
+		{workID, "Work", 200, 1},
+	})
+	// Full rebuild matches incremental stats identically.
+	d.rows("select rebuild_folder_stats()")
+	checkFolders([]struct {
+		id, path string
+		size     float64
+		count    float64
+	}{
+		{mediaID, "Media", 1400, 2},
+		{reportsID, "Media/Reports", 500, 1},
+		{workID, "Work", 200, 1},
+	})
+
+	// 3. A2 server-side pagination, search, status/role filters, pending review permissions/concurrency/audit, and exact quota bytes.
+	d.rows("insert into users(id,username,display_name,email,password,role,status,quota) values('pend-1','pend-alpha','Alpha Pending','alpha@example.invalid','invalid','user','pending',1024)")
+	d.rows("insert into users(id,username,display_name,email,password,role,status,quota) values('pend-2','pend-beta','Beta Pending','beta@example.invalid','invalid','user','pending',1024)")
+	d.rows("insert into users(id,username,display_name,email,password,role,status,quota) values('pend-adm','pend-admin','Pending Admin','padm@example.invalid','invalid','admin','pending',1024)")
+	d.rows("insert into users(id,username,display_name,email,password,role,status,quota) values('dis-1','disabled-user','Disabled One','dis@example.invalid','invalid','user','disabled',1024)")
+
+	up1 := decodeJSON(t, callDrive("GET", "/api/v1/admin/users?limit=2&page=1", cookieAdmin, nil, nil))
+	up2 := decodeJSON(t, callDrive("GET", "/api/v1/admin/users?limit=2&page=2", cookieAdmin, nil, nil))
+	p1Rows, p2Rows := up1["items"].([]any), up2["items"].([]any)
+	if len(p1Rows) != 2 || len(p2Rows) != 2 || !up1.b("hasMore") || up1["pendingCount"] != float64(3) || up1["total"] != float64(7) {
+		t.Fatalf("users pagination mismatch p1=%v p2=%v", up1, up2)
+	}
+	if M(p1Rows[0].(map[string]any)).s("id") == M(p2Rows[0].(map[string]any)).s("id") {
+		t.Fatalf("page 1 and page 2 overlapped: %v vs %v", p1Rows, p2Rows)
+	}
+	pendSearch := decodeJSON(t, callDrive("GET", "/api/v1/admin/users?status=pending&q=beta", cookieAdmin, nil, nil))
+	psRows := pendSearch["items"].([]any)
+	if len(psRows) != 1 || M(psRows[0].(map[string]any)).s("id") != "pend-2" || pendSearch["total"] != float64(1) || pendSearch["pendingCount"] != float64(3) {
+		t.Fatalf("pending search mismatch: %v", pendSearch)
+	}
+	// Role enforcement on approval/rejection.
+	if r := callDrive("POST", "/api/v1/admin/users/pend-1/approve", cookieU1, nil, nil); r.Code != 403 {
+		t.Fatalf("regular user approve expected 403, got %d", r.Code)
+	}
+	if r := callDrive("POST", "/api/v1/admin/users/pend-adm/approve", cookieAdmin, nil, nil); r.Code != 403 {
+		t.Fatalf("ordinary admin approving pending admin expected 403, got %d", r.Code)
+	}
+	// Ordinary admin approves pending regular user + writes audit.
+	appRec := callDrive("POST", "/api/v1/admin/users/pend-1/approve", cookieAdmin, nil, nil)
+	if appRec.Code != 200 || decodeJSON(t, appRec).s("status") != "active" {
+		t.Fatalf("approve pend-1 expected 200 active, got %d %s", appRec.Code, appRec.Body.String())
+	}
+	if d.one("select id from audit where actor='adm2-admin' and action='user-approve' and target='pend-1'") == nil {
+		t.Fatal("expected user-approve audit record")
+	}
+	// Concurrent second review on already-approved user MUST fail with 409 conflict.
+	if r := callDrive("POST", "/api/v1/admin/users/pend-1/reject", cookieSuper, nil, nil); r.Code != 409 || decodeJSON(t, r).s("status") != "active" {
+		t.Fatalf("concurrent reject on approved user expected 409 with status=active, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/users/pend-1", cookieAdmin, strings.NewReader(`{"status":"disabled","expectedStatus":"pending"}`), jsonHdr); r.Code != 409 {
+		t.Fatalf("stale expectedStatus PATCH expected 409, got %d %s", r.Code, r.Body.String())
+	}
+	// Reject pending regular user -> disabled + audit.
+	rejRec := callDrive("POST", "/api/v1/admin/users/pend-2/reject", cookieAdmin, nil, nil)
+	if rejRec.Code != 200 || decodeJSON(t, rejRec).s("status") != "disabled" {
+		t.Fatalf("reject pend-2 expected 200 disabled, got %d %s", rejRec.Code, rejRec.Body.String())
+	}
+	if d.one("select id from audit where actor='adm2-admin' and action='user-reject' and target='pend-2'") == nil {
+		t.Fatal("expected user-reject audit record")
+	}
+	// Exact byte quota precision: odd defaultQuota (10 GiB + 1 B), unset vs explicit 0, negative rejection.
+	authCfg := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/auth", cookieSuper, nil, nil))
+	const oddQuota = int64(10737418241)
+	if r := callDrive("PATCH", "/api/v1/admin/settings/auth", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"defaultQuota":%d}}`, int64(authCfg["version"].(float64)), oddQuota)), jsonHdr); r.Code != 200 {
+		t.Fatalf("set odd defaultQuota expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	uDefRec := callDrive("POST", "/api/v1/admin/users", cookieAdmin, strings.NewReader(`{"username":"q-default","password":"StrongPass-12345!"}`), jsonHdr)
+	if uDefRec.Code != 200 || decodeJSON(t, uDefRec)["quota"] != float64(oddQuota) {
+		t.Fatalf("create user without quota should inherit exact odd defaultQuota, got %d %s", uDefRec.Code, uDefRec.Body.String())
+	}
+	uDefID := decodeJSON(t, uDefRec).s("id")
+	uZeroRec := callDrive("POST", "/api/v1/admin/users", cookieAdmin, strings.NewReader(`{"username":"q-zero","password":"StrongPass-12345!","quota":0}`), jsonHdr)
+	if uZeroRec.Code != 200 || decodeJSON(t, uZeroRec)["quota"] != float64(0) {
+		t.Fatalf("create user with explicit quota=0 expected 0, got %d %s", uZeroRec.Code, uZeroRec.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/admin/users", cookieAdmin, strings.NewReader(`{"username":"q-neg","password":"StrongPass-12345!","quota":-5}`), jsonHdr); r.Code != 400 {
+		t.Fatalf("negative user quota expected 400, got %d %s", r.Code, r.Body.String())
+	}
+	// Updating displayName only preserves oddQuota byte-for-byte without triggering quota reauth for ordinary admin.
+	d.rows("update sessions set renewed=now()-interval '15 minutes' where uid='adm2-admin'")
+	updName := callDrive("PATCH", "/api/v1/admin/users/"+uDefID, cookieAdmin, strings.NewReader(`{"displayName":"Updated Name"}`), jsonHdr)
+	if updName.Code != 200 || decodeJSON(t, updName)["quota"] != float64(oddQuota) {
+		t.Fatalf("displayName-only PATCH must preserve exact oddQuota without reauth, got %d %s", updName.Code, updName.Body.String())
+	}
+
+	// 4. A7 preview cache measured usage, strict regenerable allowlist, permissions, and in-use protection.
+	derivDir := derivatives()
+	if err := os.MkdirAll(filepath.Join(derivDir, "tmp-active"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(bulk.Name(), "default", "avatars"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile := func(p string, n int) {
+		t.Helper()
+		if err := os.WriteFile(p, bytes.Repeat([]byte("x"), n), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hThumb := digest("c-thumb") + ".jpg"
+	hOff := digest("c-off") + ".pdf"
+	hMed := digest("c-med") + ".mp4"
+	hHlsStem := digest("c-hls")
+	hBusyFlock := digest("c-busy-flock") + ".mp4"
+	hBusyHlsStem := digest("c-busy-hls")
+
+	writeFile(filepath.Join(derivDir, hThumb), 111)
+	writeFile(filepath.Join(derivDir, hOff), 222)
+	writeFile(filepath.Join(derivDir, hMed), 333)
+	writeFile(filepath.Join(derivDir, hHlsStem+".m3u8"), 44)
+	writeFile(filepath.Join(derivDir, hHlsStem+".ts"), 400)
+	writeFile(filepath.Join(derivDir, hBusyFlock), 555)
+	writeFile(filepath.Join(derivDir, hBusyHlsStem+".m3u8"), 50)
+	writeFile(filepath.Join(derivDir, hBusyHlsStem+".ts"), 500)
+	// Non-cache / temp / original files that MUST NEVER be deleted.
+	tmpWorkFile := filepath.Join(derivDir, "tmp-active", "partial.mp4")
+	srcTempFile := filepath.Join(derivDir, ".src-live")
+	unknownFile := filepath.Join(derivDir, "unknown-note.txt")
+	origSentinelBlob := filepath.Join(bulk.Name(), "default", "orig-user-blob-do-not-touch")
+	avatarSentinel := filepath.Join(bulk.Name(), "default", "avatars", "keep-avatar.png")
+	writeFile(tmpWorkFile, 99)
+	writeFile(srcTempFile, 88)
+	writeFile(unknownFile, 77)
+	writeFile(origSentinelBlob, 66)
+	writeFile(avatarSentinel, 55)
+
+	// Measure: regular user forbidden, ordinary admin & superadmin read exact counts.
+	if r := callDrive("GET", "/api/v1/admin/media/cache", cookieU1, nil, nil); r.Code != 403 {
+		t.Fatalf("regular user /admin/media/cache expected 403, got %d", r.Code)
+	}
+	cacheView := decodeJSON(t, callDrive("GET", "/api/v1/admin/media/cache", cookieAdmin, nil, nil))
+	const initCacheBytes = 111 + 222 + 333 + 44 + 400 + 555 + 50 + 500
+	if cacheView["totalBytes"] != float64(initCacheBytes) || cacheView["totalFiles"] != float64(8) || cacheView["activeTempCount"] != float64(2) || cacheView["otherFiles"] != float64(1) || cacheView.b("imageThumbnailsOnDisk") {
+		t.Fatalf("measured media cache mismatch: %v", cacheView)
+	}
+	if medSet := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/media", cookieAdmin, nil, nil)); M(medSet["cacheUsage"].(map[string]any))["totalBytes"] != float64(initCacheBytes) {
+		t.Fatalf("/admin/settings/media cacheUsage mismatch: %v", medSet)
+	}
+	// Ordinary admin cannot clear cache (403).
+	if r := callDrive("POST", "/api/v1/admin/media/cache/clear", cookieAdmin, strings.NewReader(`{"category":"office"}`), jsonHdr); r.Code != 403 {
+		t.Fatalf("ordinary admin cache clear expected 403, got %d", r.Code)
+	}
+	// Superadmin clears 'office' only -> completed, removes only PDF + writes audit.
+	clrOff := decodeJSON(t, callDrive("POST", "/api/v1/admin/media/cache/clear", cookieSuper, strings.NewReader(`{"category":"office"}`), jsonHdr))
+	if clrOff.s("status") != "completed" || clrOff["removedFiles"] != float64(1) || clrOff["removedBytes"] != float64(222) || clrOff["skippedInUse"] != float64(0) {
+		t.Fatalf("office cache clear mismatch: %v", clrOff)
+	}
+	if d.one("select id from audit where actor='adm2-super' and action='media-cache-clear' and target='office'") == nil {
+		t.Fatal("expected media-cache-clear audit record")
+	}
+	if exists(filepath.Join(derivDir, hOff)) || !exists(filepath.Join(derivDir, hThumb)) {
+		t.Fatal("office clear must remove only PDF and leave other categories intact")
+	}
+
+	// Simulate active in-use stream (LOCK_SH on hBusyFlock) + active HLS in-use ref (hBusyHlsStem pair).
+	heldFile, err := os.Open(filepath.Join(derivDir, hBusyFlock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(heldFile.Fd()), syscall.LOCK_SH); err != nil {
+		heldFile.Close()
+		t.Fatal(err)
+	}
+	relHLS := acquireDerivativeUse(hBusyHlsStem + ".ts")
+
+	clrPartial := decodeJSON(t, callDrive("POST", "/api/v1/admin/media/cache/clear", cookieSuper, strings.NewReader(`{"category":"all"}`), jsonHdr))
+	if clrPartial.s("status") != "partial" || clrPartial["removedFiles"] != float64(4) || clrPartial["removedBytes"] != float64(111+333+44+400) || clrPartial["skippedInUse"] != float64(3) {
+		t.Fatalf("in-use protected clear expected partial (removed=4, skippedInUse=3), got %v", clrPartial)
+	}
+	for _, mustKeep := range []string{
+		filepath.Join(derivDir, hBusyFlock),
+		filepath.Join(derivDir, hBusyHlsStem+".m3u8"),
+		filepath.Join(derivDir, hBusyHlsStem+".ts"),
+		tmpWorkFile,
+		srcTempFile,
+		unknownFile,
+		origSentinelBlob,
+		avatarSentinel,
+	} {
+		if !exists(mustKeep) {
+			t.Fatalf("protected file must not be removed during cache clear: %s", mustKeep)
+		}
+	}
+
+	// Release active stream & HLS lock -> second clear removes the remaining 3 regenerable files and still leaves non-cache intact.
+	heldFile.Close()
+	relHLS()
+	clrDone := decodeJSON(t, callDrive("POST", "/api/v1/admin/media/cache/clear", cookieSuper, strings.NewReader(`{"category":"all"}`), jsonHdr))
+	if clrDone.s("status") != "completed" || clrDone["removedFiles"] != float64(3) || clrDone["removedBytes"] != float64(555+50+500) || clrDone["skippedInUse"] != float64(0) {
+		t.Fatalf("post-release clear expected completed (removed=3), got %v", clrDone)
+	}
+	finalUsage := M(clrDone["usage"].(map[string]any))
+	if finalUsage["totalBytes"] != float64(0) || finalUsage["totalFiles"] != float64(0) {
+		t.Fatalf("expected 0 clearable cache remaining, got %v", finalUsage)
+	}
+	for _, mustKeep := range []string{tmpWorkFile, srcTempFile, unknownFile, origSentinelBlob, avatarSentinel} {
+		if !exists(mustKeep) {
+			t.Fatalf("non-cache or original file must never be removed: %s", mustKeep)
+		}
+	}
+	// Verify user quota usage is completely unaffected by preview cache clearing.
+	if spAfter := decodeJSON(t, callDrive("GET", "/api/v1/space", cookieU1, nil, nil)); spAfter["used"] != float64(1000+500+300+200+900) {
+		t.Fatalf("user quota used must be unaffected by cache clear, got %v", spAfter["used"])
+	}
+}
+
+func TestAuditLogAndSettingsHistoryRestore(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieSuper := seedUserSession(d, "aud-super", "superadmin", 64<<20)
+	cookieAdmin := seedUserSession(d, "aud-admin", "admin", 64<<20)
+	_ = seedUserSession(d, "aud-u1", "user", 64<<20)
+	d.rows("update users set password=$1 where id='aud-super'", passwordOp("SuperReauth-12345!", ""))
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	callFrom := func(remoteAddr, method, target, cookie string, body io.Reader, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:8080"+target, body)
+		if remoteAddr != "" {
+			req.RemoteAddr = remoteAddr
+		}
+		if method != "GET" && method != "HEAD" && method != "OPTIONS" {
+			req.Header.Set("Origin", "http://127.0.0.1:8080")
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: "drive", Value: cookie})
+		}
+		rec := httptest.NewRecorder()
+		serve(rec, req)
+		return rec
+	}
+
+	// 1. Independent audit_001.sql migration registered at storage_revision=11 and idempotent.
+	if d.one("select v from storage_revision where v=11") == nil {
+		t.Fatal("expected storage_revision 11 for audit_001.sql")
+	}
+	d.rows("BEGIN")
+	d.auditSchema()
+	d.rows("COMMIT")
+
+	// 2. Append-only audit enforcement: no admin edit/delete API and DB trigger blocks UPDATE.
+	if r := callDrive("DELETE", "/api/v1/admin/audit/1", cookieSuper, nil, nil); r.Code != 400 {
+		t.Fatalf("DELETE /admin/audit/1 expected 400, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/audit/1", cookieSuper, strings.NewReader(`{"action":"tamper"}`), jsonHdr); r.Code != 400 {
+		t.Fatalf("PATCH /admin/audit/1 expected 400, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("DELETE", "/api/v1/admin/audit", cookieSuper, nil, nil); r.Code != 400 {
+		t.Fatalf("DELETE /admin/audit expected 400, got %d %s", r.Code, r.Body.String())
+	}
+	// Seed a legacy row with empty role/ip/result to confirm unknown fields are preserved honestly.
+	legacyAuditID := d.one("insert into audit(actor,action,target) values('aud-u1','legacy-op','legacy-target') returning id::text id").s("id")
+	updateBlocked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				updateBlocked = true
+			}
+		}()
+		d.rows("update audit set action='tampered' where id=$1", legacyAuditID)
+	}()
+	if !updateBlocked {
+		t.Fatal("expected DB append-only trigger to reject UPDATE on audit")
+	}
+
+	// 3. Failed login records result=failure & direct peer RemoteAddr (ignoring spoofed X-Forwarded-For).
+	badLogin := callFrom("203.0.113.42:55555", "POST", "/api/v1/login", "", strings.NewReader(`{"username":"aud-u1","password":"WrongPassword-999!"}`), map[string]string{
+		"Content-Type":    "application/json",
+		"X-Forwarded-For": "1.2.3.4",
+	})
+	if badLogin.Code != 401 {
+		t.Fatalf("expected 401 on wrong password, got %d %s", badLogin.Code, badLogin.Body.String())
+	}
+	failAudit := decodeJSON(t, callDrive("GET", "/api/v1/admin/audit?result=failure&limit=10", cookieAdmin, nil, nil))
+	failItems := failAudit["items"].([]any)
+	if len(failItems) != 1 || M(failItems[0].(map[string]any)).s("ip") != "203.0.113.42" || M(failItems[0].(map[string]any)).s("action") != "authentication-failed" {
+		t.Fatalf("expected failure audit with direct peer IP 203.0.113.42 (not spoofed XFF), got %v", failAudit)
+	}
+
+	// 4. Audit retention & IP truncation settings (superadmin-only write, bounds 90..1095, privacy live sync, superadmin notice).
+	if r := callDrive("GET", "/api/v1/admin/settings/audit", cookieAdmin, nil, nil); r.Code != 200 || M(decodeJSON(t, r)["values"].(map[string]any))["retentionDays"] != float64(365) {
+		t.Fatalf("ordinary admin GET /admin/settings/audit expected 200 retentionDays=365, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/settings/audit", cookieAdmin, strings.NewReader(`{"version":1,"values":{"retentionDays":180,"truncateIp":true}}`), jsonHdr); r.Code != 403 {
+		t.Fatalf("ordinary admin PATCH /admin/settings/audit expected 403, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/settings/audit", cookieSuper, strings.NewReader(`{"version":1,"values":{"retentionDays":89,"truncateIp":false}}`), jsonHdr); r.Code != 400 {
+		t.Fatalf("retentionDays=89 (<90) expected 400, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/settings/audit", cookieSuper, strings.NewReader(`{"version":1,"values":{"retentionDays":1096,"truncateIp":false}}`), jsonHdr); r.Code != 400 {
+		t.Fatalf("retentionDays=1096 (>1095) expected 400, got %d", r.Code)
+	}
+	// Shortening retention 365 -> 180 and enabling truncateIp=true succeeds, notifies superadmin, updates privacy page live.
+	audSetRec := callFrom("198.51.100.77:60000", "PATCH", "/api/v1/admin/settings/audit", cookieSuper, strings.NewReader(`{"version":1,"values":{"retentionDays":180,"truncateIp":true}}`), map[string]string{
+		"Content-Type":    "application/json",
+		"X-Forwarded-For": "9.9.9.9",
+	})
+	if audSetRec.Code != 200 {
+		t.Fatalf("superadmin PATCH /admin/settings/audit expected 200, got %d %s", audSetRec.Code, audSetRec.Body.String())
+	}
+	if d.one("select id from notifications where uid='aud-super' and message like '%365%180%'") == nil {
+		t.Fatal("shortening audit retentionDays must notify active superadmins")
+	}
+	privRet := M(decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy", "", nil, nil))["retention"].(map[string]any))
+	if privRet["auditDays"] != float64(180) || !privRet.b("truncateAuditIp") {
+		t.Fatalf("LEG-03.2 privacy page must reflect auditDays=180 and truncateAuditIp=true, got %v", privRet)
+	}
+	// Post-toggle audit event records truncated /24 direct peer IP (not spoofed XFF), leaving earlier full IP untouched.
+	truncHit := callFrom("198.51.100.88:60001", "POST", "/api/v1/login", "", strings.NewReader(`{"username":"aud-u1","password":"WrongPassword-888!"}`), map[string]string{
+		"Content-Type":    "application/json",
+		"X-Forwarded-For": "8.8.8.8",
+	})
+	if truncHit.Code != 401 {
+		t.Fatalf("second bad login expected 401, got %d", truncHit.Code)
+	}
+	truncList := decodeJSON(t, callDrive("GET", "/api/v1/admin/audit?ip=198.51.100&limit=10", cookieAdmin, nil, nil))["items"].([]any)
+	foundTrunc := false
+	for _, raw := range truncList {
+		m := M(raw.(map[string]any))
+		if m.s("action") == "authentication-failed" && m.s("ip") == "198.51.100.0/24" {
+			foundTrunc = true
+		}
+	}
+	if !foundTrunc {
+		t.Fatalf("expected truncated /24 IP on new audit record, got %v", truncList)
+	}
+	// Legacy unknown result filter returns legacy row with empty role/ip/result (never fabricated).
+	unkAudit := decodeJSON(t, callDrive("GET", "/api/v1/admin/audit?result=unknown&limit=10", cookieAdmin, nil, nil))["items"].([]any)
+	if len(unkAudit) != 1 || M(unkAudit[0].(map[string]any)).s("id") != legacyAuditID || M(unkAudit[0].(map[string]any)).s("role") != "" || M(unkAudit[0].(map[string]any)).s("result") != "" {
+		t.Fatalf("legacy unknown audit row mismatch: %v", unkAudit)
+	}
+	// Cursor pagination across pages is strictly disjoint.
+	ap1 := decodeJSON(t, callDrive("GET", "/api/v1/admin/audit?limit=2", cookieAdmin, nil, nil))
+	if !ap1.b("hasMore") || ap1.s("nextBefore") == "" {
+		t.Fatalf("expected audit page 1 hasMore=true, got %v", ap1)
+	}
+	ap2 := decodeJSON(t, callDrive("GET", "/api/v1/admin/audit?limit=2&before="+url.QueryEscape(ap1.s("nextBefore")), cookieAdmin, nil, nil))
+	if len(ap2["items"].([]any)) == 0 || M(ap2["items"].([]any)[0].(map[string]any)).s("id") == M(ap1["items"].([]any)[1].(map[string]any)).s("id") {
+		t.Fatalf("audit page 2 overlapped page 1: p1=%v p2=%v", ap1, ap2)
+	}
+	// Audit export: ordinary admin forbidden, superadmin gets CSV and logs 'audit-export'.
+	if r := callDrive("GET", "/api/v1/admin/audit/export", cookieAdmin, nil, nil); r.Code != 403 {
+		t.Fatalf("ordinary admin audit export expected 403, got %d", r.Code)
+	}
+	expRec := callDrive("GET", "/api/v1/admin/audit/export?result=failure", cookieSuper, nil, nil)
+	if expRec.Code != 200 || !strings.Contains(expRec.Header().Get("Content-Type"), "text/csv") {
+		t.Fatalf("superadmin audit export expected 200 CSV, got %d", expRec.Code)
+	}
+	expCSV, err := csv.NewReader(strings.NewReader(expRec.Body.String())).ReadAll()
+	if err != nil || len(expCSV) < 3 || expCSV[0][0] != "id" || expCSV[0][4] != "ip" || expCSV[0][7] != "result" {
+		t.Fatalf("audit CSV structure mismatch err=%v rows=%v", err, expCSV)
+	}
+	if d.one("select id from audit where actor='aud-super' and action='audit-export' and target='audit.csv'") == nil {
+		t.Fatal("ADM-09 audit export must itself write an audit-export record")
+	}
+	// Scheduled audit expiration cleanup removes >180d synthetic row while keeping <180d row.
+	oldAudID := d.one("insert into audit(actor,role,ip,action,target,result,created) values('aud-u1','user','127.0.0.1','expired-ev','t','success',now()-interval '200 days') returning id::text id").s("id")
+	keepAudID := d.one("insert into audit(actor,role,ip,action,target,result,created) values('aud-u1','user','127.0.0.1','recent-ev','t','success',now()-interval '100 days') returning id::text id").s("id")
+	d.cleanExpiredAudit()
+	if d.one("select id from audit where id=$1", oldAudID) != nil {
+		t.Fatal("expired audit row (>180d) should be removed by cleanExpiredAudit")
+	}
+	if d.one("select id from audit where id=$1", keepAudID) == nil {
+		t.Fatal("in-retention audit row (<180d) must survive cleanExpiredAudit")
+	}
+
+	// 5. A10 non-blind settings history diff preview, legacy no-fabrication, newer-key preservation,
+	// sensitive key protection (no leak & no placeholder overwrite), recent-auth, concurrency version check, and invalid-snapshot block.
+	if r := callDrive("GET", "/api/v1/admin/history", cookieAdmin, nil, nil); r.Code != 403 {
+		t.Fatalf("ordinary admin /admin/history expected 403, got %d", r.Code)
+	}
+	// Seed a legacy history row for 'links' (after_vals=NULL, missing newer keys visitDays/truncateIp).
+	legHistID := d.one(`insert into history(section,actor,version,vals,after_vals,ip) values('links','aud-super',1,'{"defaultDays":7,"maxDays":90,"allowPermanent":false,"monthlyBytes":0,"bytesPerSecond":0,"blockHotlink":false}'::jsonb,null,'') returning id::text id`).s("id")
+	// Set live links with newer keys (visitDays=120, truncateIp=true, defaultDays=14) AND a hypothetical DB secret key to verify zero leakage & zero placeholder overwrite.
+	d.rows(`update settings set version=3,vals='{"defaultDays":14,"maxDays":90,"allowPermanent":false,"monthlyBytes":0,"bytesPerSecond":0,"blockHotlink":false,"visitDays":120,"truncateIp":true,"secretToken":"real-secret-value-999"}'::jsonb where section='links'`)
+
+	prevRec := callDrive("GET", "/api/v1/admin/history/"+legHistID, cookieSuper, nil, nil)
+	if prevRec.Code != 200 {
+		t.Fatalf("GET /admin/history/{id} expected 200, got %d %s", prevRec.Code, prevRec.Body.String())
+	}
+	if strings.Contains(prevRec.Body.String(), "real-secret-value-999") || strings.Contains(prevRec.Body.String(), "secretToken") {
+		t.Fatalf("history preview leaked sensitive setting key/value: %s", prevRec.Body.String())
+	}
+	prev := decodeJSON(t, prevRec)
+	if prev.b("afterKnown") || len(prev["changeDiff"].([]any)) != 0 || !prev.b("valid") || prev["currentVersion"] != float64(3) || prev["omittedSensitive"].(float64) < 1 {
+		t.Fatalf("legacy history preview metadata mismatch: %v", prev)
+	}
+	rDiff := prev["restoreDiff"].([]any)
+	if len(rDiff) != 1 || M(rDiff[0].(map[string]any)).s("key") != "defaultDays" || M(rDiff[0].(map[string]any))["before"] != float64(14) || M(rDiff[0].(map[string]any))["after"] != float64(7) {
+		t.Fatalf("restoreDiff mismatch: %v", rDiff)
+	}
+	preservedSet := map[string]bool{}
+	for _, pk := range prev["preservedKeys"].([]any) {
+		preservedSet[fmt.Sprint(pk)] = true
+	}
+	if !preservedSet["visitDays"] || !preservedSet["truncateIp"] {
+		t.Fatalf("newer unrelated keys visitDays & truncateIp must be reported as preservedKeys: %v", prev["preservedKeys"])
+	}
+
+	// Stale session -> 403 reauth required for restore.
+	d.rows("update sessions set renewed=now()-interval '15 minutes' where uid='aud-super'")
+	if r := callDrive("POST", "/api/v1/admin/history/"+legHistID+"/restore", cookieSuper, strings.NewReader(`{"expectedVersion":3}`), jsonHdr); r.Code != 403 || decodeJSON(t, r).s("code") != "reauth" {
+		t.Fatalf("stale session history restore expected 403 reauth, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/reauth", cookieSuper, strings.NewReader(`{"password":"SuperReauth-12345!"}`), jsonHdr); r.Code != 204 {
+		t.Fatalf("superadmin reauth expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	// Stale expectedVersion -> 409 conflict.
+	if r := callDrive("POST", "/api/v1/admin/history/"+legHistID+"/restore", cookieSuper, strings.NewReader(`{"expectedVersion":2}`), jsonHdr); r.Code != 409 {
+		t.Fatalf("stale expectedVersion restore expected 409, got %d %s", r.Code, r.Body.String())
+	}
+	// Valid restore: restores defaultDays=7, preserves visitDays=120 & truncateIp=true, keeps real secretToken intact (never overwritten with placeholder!), writes new history with after_vals & settings-restore audit.
+	restRec := callDrive("POST", "/api/v1/admin/history/"+legHistID+"/restore", cookieSuper, strings.NewReader(`{"expectedVersion":3}`), jsonHdr)
+	if restRec.Code != 200 {
+		t.Fatalf("valid history restore expected 200, got %d %s", restRec.Code, restRec.Body.String())
+	}
+	if strings.Contains(restRec.Body.String(), "real-secret-value-999") || strings.Contains(restRec.Body.String(), "secretToken") {
+		t.Fatalf("restore response leaked sensitive setting: %s", restRec.Body.String())
+	}
+	liveLinks := d.settings("links")
+	if liveLinks.n("defaultDays") != 7 || liveLinks.n("visitDays") != 120 || !liveLinks.b("truncateIp") || liveLinks.s("secretToken") != "real-secret-value-999" {
+		t.Fatalf("restore must restore defaultDays=7 while preserving newer keys & real server secret untouched: %v", liveLinks)
+	}
+	// Newly written history entry has after_vals populated and does not leak secret in API or audit export.
+	histList := decodeJSON(t, callDrive("GET", "/api/v1/admin/history?section=links&limit=5", cookieSuper, nil, nil))
+	hItems := histList["items"].([]any)
+	if len(hItems) < 2 || !M(hItems[0].(map[string]any)).b("hasAfter") || M(hItems[0].(map[string]any))["version"] != float64(3) {
+		t.Fatalf("expected new history row with hasAfter=true after restore: %v", histList)
+	}
+	if d.one("select id from audit where actor='aud-super' and action='settings-restore' and target='links'") == nil {
+		t.Fatal("expected settings-restore audit entry")
+	}
+	allExp := callDrive("GET", "/api/v1/admin/audit/export", cookieSuper, nil, nil)
+	if strings.Contains(allExp.Body.String(), "real-secret-value-999") {
+		t.Fatal("audit CSV export must never leak sensitive values")
+	}
+	// Invalid old snapshot (ADM-10.1): retentionDays=10 (<90) shows valid=false in preview and fails restore with 400.
+	badHistID := d.one(`insert into history(section,actor,version,vals) values('audit','aud-super',1,'{"retentionDays":10,"truncateIp":false}'::jsonb) returning id::text id`).s("id")
+	badPrev := decodeJSON(t, callDrive("GET", "/api/v1/admin/history/"+badHistID, cookieSuper, nil, nil))
+	if badPrev.b("valid") || badPrev.s("validationError") == "" {
+		t.Fatalf("invalid snapshot preview expected valid=false with reason, got %v", badPrev)
+	}
+	if r := callDrive("POST", "/api/v1/admin/history/"+badHistID+"/restore", cookieSuper, strings.NewReader(`{}`), jsonHdr); r.Code != 400 {
+		t.Fatalf("restoring invalid snapshot expected 400, got %d %s", r.Code, r.Body.String())
+	}
+	if d.auditRetentionDays() != 180 {
+		t.Fatalf("failed invalid restore must leave live audit retentionDays=180 unchanged, got %d", d.auditRetentionDays())
+	}
+
+	// 6. Legacy pre-v11 snapshot normalization for audit & history rows.
+	bkDir := filepath.Join(t.TempDir(), "bk-aud")
+	if err := os.MkdirAll(bkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(bkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRIVE_BACKUP", bkDir)
+	snapDir := filepath.Join(bkDir, "snapaudv10")
+	if err := os.MkdirAll(snapDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	manLines := seal(jsonStr(M{"Table": "audit", "Row": M{"id": 1, "actor": "u", "action": "old", "target": "t", "created": "2026-12-01T00:00:00Z"}})) + "\n" +
+		seal(jsonStr(M{"Table": "history", "Row": M{"id": 1, "actor": "u", "section": "auth", "version": 1, "vals": M{"adminIdle": 30}, "created": "2026-12-01T00:00:00Z"}})) + "\n"
+	if err := os.WriteFile(filepath.Join(snapDir, "manifest"), []byte(manLines), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(manLines)))
+	if err := os.WriteFile(filepath.Join(snapDir, "seal"), []byte(seal("snapaudv10:"+sum)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gotTables := map[string]M{}
+	inspectSnapshotAssets("snapaudv10", func(r snapshotRow) { gotTables[r.Table] = M(decode(r.Row).(map[string]any)) }, "")
+	if !gotTables["audit"].has("role") || !gotTables["audit"].has("ip") || !gotTables["audit"].has("result") || !gotTables["audit"].has("summary") {
+		t.Fatalf("legacy audit snapshot normalization mismatch: %v", gotTables["audit"])
+	}
+	if !gotTables["history"].has("ip") || !gotTables["history"].has("after_vals") || gotTables["history"]["after_vals"] != nil {
+		t.Fatalf("legacy history snapshot normalization mismatch: %v", gotTables["history"])
+	}
+}
+
+func startMockSMTP(t *testing.T, failData bool) (addr string, closeFn func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				_, _ = c.Write([]byte("220 127.0.0.1 ESMTP mock\r\n"))
+				sc := bufio.NewScanner(c)
+				inData := false
+				for sc.Scan() {
+					line := sc.Text()
+					if inData {
+						if line == "." {
+							inData = false
+							if failData {
+								_, _ = c.Write([]byte("550 simulated delivery failure\r\n"))
+							} else {
+								_, _ = c.Write([]byte("250 OK\r\n"))
+							}
+						}
+						continue
+					}
+					up := strings.ToUpper(line)
+					switch {
+					case strings.HasPrefix(up, "EHLO"), strings.HasPrefix(up, "HELO"):
+						_, _ = c.Write([]byte("250 127.0.0.1\r\n"))
+					case strings.HasPrefix(up, "MAIL FROM:"), strings.HasPrefix(up, "RCPT TO:"):
+						_, _ = c.Write([]byte("250 OK\r\n"))
+					case up == "DATA":
+						inData = true
+						_, _ = c.Write([]byte("354 End data with <CR><LF>.<CR><LF>\r\n"))
+					case up == "QUIT":
+						_, _ = c.Write([]byte("221 Bye\r\n"))
+						return
+					default:
+						_, _ = c.Write([]byte("250 OK\r\n"))
+					}
+				}
+			}(conn)
+		}
+	}()
+	return ln.Addr().String(), func() { _ = ln.Close() }
+}
+
+func TestSitePermsProvidersAndSMTP(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieSuper := seedUserSession(d, "a813-super", "superadmin", 64<<20)
+	cookieAdmin := seedUserSession(d, "a813-admin", "admin", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	// 1. Independent mail_001.sql migration registered at storage_revision=12 and idempotent.
+	if d.one("select v from storage_revision where v=12") == nil {
+		t.Fatal("expected storage_revision 12 for mail_001.sql")
+	}
+	d.rows("BEGIN")
+	d.mailSchema()
+	d.rows("COMMIT")
+
+	// 2. A8 site permissions: ordinary admin edits allowed site copy/customization without overwriting superadmin-only fields.
+	siteSuper := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/site", cookieSuper, nil, nil))
+	ver := int(siteSuper["version"].(float64))
+	if r := callDrive("PATCH", "/api/v1/admin/settings/site", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"locale":"ja","theme":"dark"}}`, ver)), jsonHdr); r.Code != 200 {
+		t.Fatalf("superadmin set locale/theme failed: %d %s", r.Code, r.Body.String())
+	}
+	siteAdminGet := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/site", cookieAdmin, nil, nil))
+	adminVer := int(siteAdminGet["version"].(float64))
+	roKeys := siteAdminGet["readOnlyKeys"].([]any)
+	if len(roKeys) != 2 {
+		t.Fatalf("ordinary admin expected readOnlyKeys [locale theme], got %v", roKeys)
+	}
+	// Mixed form attempt by ordinary admin including superadmin-only locale -> 403, nothing saved.
+	if r := callDrive("PATCH", "/api/v1/admin/settings/site", cookieAdmin, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"siteName":"不应生效","locale":"en"}}`, adminVer)), jsonHdr); r.Code != 403 {
+		t.Fatalf("ordinary admin mixed PATCH with locale expected 403, got %d %s", r.Code, r.Body.String())
+	}
+	if curSite := d.settings("site"); curSite.s("locale") != "ja" || curSite.s("siteName") == "不应生效" {
+		t.Fatalf("rejected mixed PATCH must not mutate site settings: %v", curSite)
+	}
+	// Unknown/injected key rejected 400; invalid primary or >80-rune welcome rejected 400.
+	if r := callDrive("PATCH", "/api/v1/admin/settings/site", cookieAdmin, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"externalOrigin":"https://evil.example"}}`, adminVer)), jsonHdr); r.Code != 400 {
+		t.Fatalf("unknown site key expected 400, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/settings/site", cookieAdmin, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"primary":"red"}}`, adminVer)), jsonHdr); r.Code != 400 {
+		t.Fatalf("invalid primary color expected 400, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/settings/site", cookieAdmin, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"welcome":{"zh":"%s"}}}`, adminVer, strings.Repeat("字", 81))), jsonHdr); r.Code != 400 {
+		t.Fatalf(">80 rune welcome expected 400, got %d", r.Code)
+	}
+	// Valid ordinary-admin save updates allowed copy/branding while preserving superadmin-only locale="ja" & theme="dark".
+	okSiteBody := fmt.Sprintf(`{"version":%d,"values":{"siteName":"测试云空间","mascot":false,"welcome":{"zh":"欢迎回来","en":"Welcome"},"announcement":{"zh":"维护提示"},"copyright":{"zh":"站点自管"},"primary":"#2F5BD3"}}`, adminVer)
+	if r := callDrive("PATCH", "/api/v1/admin/settings/site", cookieAdmin, strings.NewReader(okSiteBody), jsonHdr); r.Code != 200 {
+		t.Fatalf("ordinary admin allowed A8 PATCH expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	afterSite := d.settings("site")
+	if afterSite.s("siteName") != "测试云空间" || afterSite.b("mascot") || afterSite.s("locale") != "ja" || afterSite.s("theme") != "dark" {
+		t.Fatalf("ordinary admin A8 save must preserve locale=ja/theme=dark and apply allowed fields: %v", afterSite)
+	}
+	// Operator/page publishing and media settings write remain strictly superadmin-only.
+	if r := callDrive("PUT", "/api/v1/admin/pages/operator", cookieAdmin, strings.NewReader(`{"titles":{"zh":"运营者"},"bodies":{"zh":"非法越权"}}`), jsonHdr); r.Code != 403 {
+		t.Fatalf("ordinary admin PUT /admin/pages/operator expected 403, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/settings/media", cookieAdmin, strings.NewReader(`{"version":1,"values":{"transcode":true}}`), jsonHdr); r.Code != 403 {
+		t.Fatalf("ordinary admin PATCH /admin/settings/media expected 403, got %d", r.Code)
+	}
+
+	// 3. A12 providers: superadmin-only, non-sensitive catalog, loopback-only, unverified status, zero secret leak, login sync.
+	if r := callDrive("GET", "/api/v1/admin/settings/providers", cookieAdmin, nil, nil); r.Code != 403 {
+		t.Fatalf("ordinary admin GET /admin/settings/providers expected 403, got %d", r.Code)
+	}
+	t.Setenv("DRIVE_OAUTH_BASE", "http://127.0.0.1:19991")
+	t.Setenv("DRIVE_OAUTH_CLIENT", "oauth-client-secret-id-777")
+	t.Setenv("DRIVE_OAUTH_SECRET", "oauth-super-secret-888")
+	t.Setenv("DRIVE_OIDC", "")
+	provRec := callDrive("GET", "/api/v1/admin/settings/providers", cookieSuper, nil, nil)
+	if provRec.Code != 200 {
+		t.Fatalf("superadmin GET /admin/settings/providers expected 200, got %d %s", provRec.Code, provRec.Body.String())
+	}
+	if strings.Contains(provRec.Body.String(), "19991") || strings.Contains(provRec.Body.String(), "oauth-client-secret-id-777") || strings.Contains(provRec.Body.String(), "oauth-super-secret-888") {
+		t.Fatalf("providers catalog leaked server credentials/endpoint: %s", provRec.Body.String())
+	}
+	provJSON := decodeJSON(t, provRec)
+	cat := provJSON["providerCatalog"].([]any)
+	firstProv := M(cat[0].(map[string]any))
+	if firstProv.s("id") != "oauth2" || !firstProv.b("configured") || firstProv.b("enabled") || firstProv.s("verificationStatus") != "unverified" || firstProv.b("externalApproved") {
+		t.Fatalf("unexpected generic provider catalog entry: %v", firstProv)
+	}
+	// Enable providers and confirm GET /site and GET /admin/settings/providers agree.
+	if r := callDrive("PATCH", "/api/v1/admin/settings/providers", cookieSuper, strings.NewReader(`{"version":1,"values":{"enabled":true}}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("enable providers expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	pubSite := decodeJSON(t, callDrive("GET", "/api/v1/site", "", nil, nil))
+	pubProvs := pubSite["providers"].([]any)
+	if len(pubProvs) != 1 || M(pubProvs[0].(map[string]any)).s("id") != "oauth2" {
+		t.Fatalf("GET /site providers should reflect enabled oauth2, got %v", pubProvs)
+	}
+
+	// 4. A13 Generic SMTP: superadmin-only, self-email-only test, honest failure/delivery logs, masked email, pagination, 90d retention.
+	for _, ep := range []struct{ method, path string }{
+		{"GET", "/api/v1/admin/settings/smtp"},
+		{"POST", "/api/v1/admin/smtp/test"},
+		{"GET", "/api/v1/admin/smtp/logs"},
+	} {
+		if r := callDrive(ep.method, ep.path, cookieAdmin, strings.NewReader(`{}`), jsonHdr); r.Code != 403 {
+			t.Fatalf("ordinary admin %s %s expected 403, got %d", ep.method, ep.path, r.Code)
+		}
+	}
+	// Superadmin with NO email on own account: third-party email -> 403 self_email_only; empty -> 400 self_email_missing.
+	if r := callDrive("POST", "/api/v1/admin/smtp/test", cookieSuper, strings.NewReader(`{"email":"other@example.com"}`), jsonHdr); r.Code != 403 || decodeJSON(t, r).s("code") != "self_email_only" {
+		t.Fatalf("third-party test email expected 403 self_email_only, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/admin/smtp/test", cookieSuper, strings.NewReader(`{}`), jsonHdr); r.Code != 400 || decodeJSON(t, r).s("code") != "self_email_missing" {
+		t.Fatalf("missing self email expected 400 self_email_missing, got %d %s", r.Code, r.Body.String())
+	}
+	// Assign superadmin own account email; third-party email still blocked 403.
+	d.rows("update users set email='superadmin@example.com',verified=true where id='a813-super'")
+	if r := callDrive("POST", "/api/v1/admin/smtp/test", cookieSuper, strings.NewReader(`{"email":"victim@example.com"}`), jsonHdr); r.Code != 403 || decodeJSON(t, r).s("code") != "self_email_only" {
+		t.Fatalf("different recipient email expected 403 self_email_only, got %d %s", r.Code, r.Body.String())
+	}
+	// Unconfigured SMTP -> 503 AND records failed masked log surviving rollback.
+	t.Setenv("DRIVE_SMTP", "")
+	t.Setenv("DRIVE_FROM", "")
+	if r := callDrive("POST", "/api/v1/admin/smtp/test", cookieSuper, strings.NewReader(`{}`), jsonHdr); r.Code != 503 {
+		t.Fatalf("unconfigured SMTP test expected 503, got %d", r.Code)
+	}
+	// Failing loopback mock SMTP -> 503 AND logs failed (never 'sent').
+	failAddr, closeFail := startMockSMTP(t, true)
+	defer closeFail()
+	t.Setenv("DRIVE_SMTP", failAddr)
+	t.Setenv("DRIVE_FROM", "noreply@example.com")
+	if r := callDrive("POST", "/api/v1/admin/smtp/test", cookieSuper, strings.NewReader(`{}`), jsonHdr); r.Code != 503 {
+		t.Fatalf("failing mock SMTP test expected 503, got %d", r.Code)
+	}
+	// Accepting loopback mock SMTP -> 200 sent with masked recipient + durable sent log + masked audit.
+	okAddr, closeOK := startMockSMTP(t, false)
+	defer closeOK()
+	t.Setenv("DRIVE_SMTP", okAddr)
+	okTestRec := callDrive("POST", "/api/v1/admin/smtp/test", cookieSuper, strings.NewReader(`{}`), jsonHdr)
+	if okTestRec.Code != 200 {
+		t.Fatalf("mock SMTP test expected 200, got %d %s", okTestRec.Code, okTestRec.Body.String())
+	}
+	okTest := decodeJSON(t, okTestRec)
+	if okTest.s("status") != "sent" || okTest.s("recipientMasked") != "su***@example.com" || okTest.s("channel") != "smtp" {
+		t.Fatalf("unexpected smtp test response: %v", okTest)
+	}
+	// Verify mail_logs pagination, filters, masked-only storage (zero full email/body), stats & 90d retention.
+	logsPage1 := callDrive("GET", "/api/v1/admin/smtp/logs?limit=2", cookieSuper, nil, nil)
+	if logsPage1.Code != 200 {
+		t.Fatalf("GET /admin/smtp/logs expected 200, got %d %s", logsPage1.Code, logsPage1.Body.String())
+	}
+	if strings.Contains(logsPage1.Body.String(), "superadmin@example.com") || strings.Contains(logsPage1.Body.String(), "noreply@example.com") {
+		t.Fatalf("mail logs must never expose full emails: %s", logsPage1.Body.String())
+	}
+	lp1 := decodeJSON(t, logsPage1)
+	if lp1["retentionDays"] != float64(90) || !lp1.b("hasMore") || lp1.s("nextBefore") == "" {
+		t.Fatalf("expected retentionDays=90 and pagination on mail logs, got %v", lp1)
+	}
+	lp2 := decodeJSON(t, callDrive("GET", "/api/v1/admin/smtp/logs?limit=2&before="+url.QueryEscape(lp1.s("nextBefore")), cookieSuper, nil, nil))
+	if len(lp2["items"].([]any)) == 0 {
+		t.Fatalf("expected page 2 of mail logs, got %v", lp2)
+	}
+	sentOnly := decodeJSON(t, callDrive("GET", "/api/v1/admin/smtp/logs?status=sent&purpose=test", cookieSuper, nil, nil))
+	if len(sentOnly["items"].([]any)) != 1 {
+		t.Fatalf("expected exactly 1 sent test mail log, got %v", sentOnly)
+	}
+	// Audit log for smtp-test must store masked email only.
+	if d.one("select id from audit where actor='a813-super' and action='smtp-test' and target='su***@example.com'") == nil {
+		t.Fatal("expected smtp-test audit record targeting masked email")
+	}
+	if d.one("select id from audit where target like '%superadmin@example.com%'") != nil {
+		t.Fatal("audit table must never store unmasked recipient email for smtp-test")
+	}
+	// Privacy page discloses mailLogDays=90; cleanExpiredMailLogs removes >90d rows and keeps <90d rows.
+	privRet := M(decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy", "", nil, nil))["retention"].(map[string]any))
+	if privRet["mailLogDays"] != float64(90) {
+		t.Fatalf("privacy retention expected mailLogDays=90, got %v", privRet)
+	}
+	oldMailID := d.one("insert into mail_logs(recipient_masked,purpose,channel,status,duration_ms,created) values('ol***@example.com','test','smtp','sent',5,now()-interval '95 days') returning id::text id").s("id")
+	keepMailID := d.one("insert into mail_logs(recipient_masked,purpose,channel,status,duration_ms,created) values('ke***@example.com','test','smtp','sent',5,now()-interval '30 days') returning id::text id").s("id")
+	d.cleanExpiredMailLogs()
+	if d.one("select id from mail_logs where id=$1", oldMailID) != nil {
+		t.Fatal("expired mail_logs row (>90d) should be removed by cleanExpiredMailLogs")
+	}
+	if d.one("select id from mail_logs where id=$1", keepMailID) == nil {
+		t.Fatal("in-retention mail_logs row (<90d) must survive cleanExpiredMailLogs")
+	}
+}
+
+func TestSpaceAnalysisAndFileUndoRestore(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieA := seedUserSession(d, "sp-u1", "user", 64<<20)
+	cookieB := seedUserSession(d, "sp-u2", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	upload := func(cookie, parentID, name string, payload []byte, conflict string) M {
+		body, ct := multipartBody(t, parentID, name, payload)
+		q := ""
+		if conflict != "" {
+			q = "?conflict=" + conflict
+		}
+		rec := callDrive("POST", "/api/v1/files"+q, cookie, body, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	mkdir := func(cookie, parentID, name string) string {
+		rec := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parentID, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("mkdir %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+
+	// 1. Space analysis: categories (mutually exclusive), largestFiles top 20, topVersionedFiles, parent/child ancestorListed, reserved isolation.
+	parentDir := mkdir(cookieA, "", "Work")
+	childDir := mkdir(cookieA, parentDir, "Nested")
+	_ = upload(cookieA, "", "photo.png", bytes.Repeat([]byte("i"), 1200), "")
+	doc1 := upload(cookieA, parentDir, "report.pdf", bytes.Repeat([]byte("d"), 800), "")
+	// Overwrite report.pdf so historical version bytes (800) + active bytes (1500) coexist.
+	_ = upload(cookieA, parentDir, "report.pdf", bytes.Repeat([]byte("D"), 1500), "overwrite")
+	_ = upload(cookieA, childDir, "movie.mp4", bytes.Repeat([]byte("v"), 2400), "")
+	_ = upload(cookieA, childDir, "blob.bin", bytes.Repeat([]byte("o"), 500), "")
+	trashedFile := upload(cookieA, "", "old.zip", bytes.Repeat([]byte("z"), 900), "")
+	if r := callDrive("DELETE", "/api/v1/files/"+trashedFile.s("id"), cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("trash old.zip: %d", r.Code)
+	}
+	// Seed an active upload reservation (4096 B) to verify reserved deducts from available without inflating used/categories.
+	d.rows("insert into uploads(id,uid,owner,parent,name,pool,size,pos,conflict,expires) values('up-sp-1','sp-u1','sp-u1','','pending.bin','default',4096,0,'',now()+interval '1 hour')")
+
+	spRec := callDrive("GET", "/api/v1/space", cookieA, nil, nil)
+	if spRec.Code != 200 {
+		t.Fatalf("GET /space expected 200, got %d %s", spRec.Code, spRec.Body.String())
+	}
+	sp := decodeJSON(t, spRec)
+	wantActive := float64(1200 + 1500 + 2400 + 500)
+	wantVersions := float64(800)
+	wantTrash := float64(900)
+	wantUsed := wantActive + wantVersions + wantTrash
+	if sp["active"] != wantActive || sp["versions"] != wantVersions || sp["trash"] != wantTrash || sp["used"] != wantUsed || sp["reserved"] != float64(4096) {
+		t.Fatalf("space breakdown mismatch: active=%v versions=%v trash=%v used=%v reserved=%v", sp["active"], sp["versions"], sp["trash"], sp["used"], sp["reserved"])
+	}
+	catSum := float64(0)
+	for _, raw := range sp["categories"].([]any) {
+		catSum += M(raw.(map[string]any))["size"].(float64)
+	}
+	if catSum != wantActive {
+		t.Fatalf("categories must sum strictly to active (%v) without double-counting, got %v (%v)", wantActive, catSum, sp["categories"])
+	}
+	folders := sp["folders"].([]any)
+	if len(folders) != 2 {
+		t.Fatalf("expected 2 ranked folders (Work & Work/Nested), got %v", folders)
+	}
+	workFolder, nestedFolder := M(folders[0].(map[string]any)), M(folders[1].(map[string]any))
+	if workFolder.s("path") != "Work" || workFolder.b("ancestorListed") || nestedFolder.s("path") != "Work/Nested" || !nestedFolder.b("ancestorListed") {
+		t.Fatalf("folder parent/child ancestorListed mismatch: %v", folders)
+	}
+	largest := sp["largestFiles"].([]any)
+	if len(largest) != 4 || M(largest[0].(map[string]any)).s("path") != "Work/Nested/movie.mp4" || M(largest[0].(map[string]any))["size"] != float64(2400) {
+		t.Fatalf("largestFiles top order/path mismatch: %v", largest)
+	}
+	topVer := sp["topVersionedFiles"].([]any)
+	if len(topVer) != 1 || M(topVer[0].(map[string]any)).s("id") != doc1.s("id") || M(topVer[0].(map[string]any))["versionsBytes"] != float64(800) {
+		t.Fatalf("topVersionedFiles mismatch: %v", topVer)
+	}
+
+	// 2. Rename + undo + concurrent modification protection (409 modified, never overwrites).
+	renTarget := upload(cookieA, "", "alpha.txt", []byte("a"), "")
+	ren1Rec := callDrive("PATCH", "/api/v1/files/"+renTarget.s("id"), cookieA, strings.NewReader(fmt.Sprintf(`{"name":"beta.txt","expectedName":"alpha.txt","expectedParentId":"","expectedUpdatedAt":%q,"expectedVersionId":%q}`, renTarget.s("updatedAt"), renTarget.s("versionId"))), jsonHdr)
+	if ren1Rec.Code != 200 {
+		t.Fatalf("rename alpha->beta failed: %d %s", ren1Rec.Code, ren1Rec.Body.String())
+	}
+	ren1 := decodeJSON(t, ren1Rec)
+	undoRenOK := callDrive("PATCH", "/api/v1/files/"+renTarget.s("id"), cookieA, strings.NewReader(fmt.Sprintf(`{"name":"alpha.txt","expectedName":"beta.txt","expectedParentId":"","expectedUpdatedAt":%q,"expectedVersionId":%q}`, ren1.s("updatedAt"), ren1.s("versionId"))), jsonHdr)
+	if undoRenOK.Code != 200 || decodeJSON(t, undoRenOK).s("name") != "alpha.txt" {
+		t.Fatalf("undo rename failed: %d %s", undoRenOK.Code, undoRenOK.Body.String())
+	}
+	ren2 := decodeJSON(t, callDrive("PATCH", "/api/v1/files/"+renTarget.s("id"), cookieA, strings.NewReader(`{"name":"gamma.txt"}`), jsonHdr))
+	// Concurrent rename to delta.txt invalidates stale undo guard.
+	if r := callDrive("PATCH", "/api/v1/files/"+renTarget.s("id"), cookieA, strings.NewReader(`{"name":"delta.txt"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("concurrent rename failed: %d", r.Code)
+	}
+	staleUndoRen := callDrive("PATCH", "/api/v1/files/"+renTarget.s("id"), cookieA, strings.NewReader(fmt.Sprintf(`{"name":"alpha.txt","expectedName":"gamma.txt","expectedParentId":"","expectedUpdatedAt":%q,"expectedVersionId":%q}`, ren2.s("updatedAt"), ren2.s("versionId"))), jsonHdr)
+	if staleUndoRen.Code != 409 || decodeJSON(t, staleUndoRen).s("code") != "modified" {
+		t.Fatalf("stale rename undo expected 409 modified, got %d %s", staleUndoRen.Code, staleUndoRen.Body.String())
+	}
+	if cur := decodeJSON(t, callDrive("GET", "/api/v1/files/"+renTarget.s("id"), cookieA, nil, nil)); cur.s("name") != "delta.txt" {
+		t.Fatalf("stale rename undo must not overwrite concurrent name, got %q", cur.s("name"))
+	}
+
+	// 3. Batch move (partial) + succeeded-only undo + deleted original folder + shared folder scope boundary.
+	srcDir := mkdir(cookieA, "", "SrcMove")
+	dstDir := mkdir(cookieA, "", "DstMove")
+	mv1 := upload(cookieA, srcDir, "m1.txt", []byte("1"), "")
+	mv2 := upload(cookieA, "", "m2.txt", []byte("2"), "")
+	mvBatchRec := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"move","partial":true,"items":[{"id":%q,"parentId":%q,"expectedParentId":%q,"expectedName":"m1.txt"},{"id":%q,"parentId":%q,"expectedParentId":"","expectedName":"m2.txt"},{"id":"missing-id","parentId":%q}]}`, mv1.s("id"), dstDir, srcDir, mv2.s("id"), dstDir, dstDir)), jsonHdr)
+	if mvBatchRec.Code != 200 {
+		t.Fatalf("partial batch move failed: %d %s", mvBatchRec.Code, mvBatchRec.Body.String())
+	}
+	mvBatch := decodeJSON(t, mvBatchRec)
+	mvResults := mvBatch["results"].([]any)
+	if len(mvBatch["succeeded"].([]any)) != 2 || len(mvBatch["failed"].([]any)) != 1 || len(mvResults) != 2 {
+		t.Fatalf("partial move expected 2 succeeded, 1 failed, 2 results; got %v", mvBatch)
+	}
+	// Delete srcDir so undoing mv1 back to srcDir must fail (404), while mv2 undoes cleanly back to root.
+	if r := callDrive("DELETE", "/api/v1/files/"+srcDir, cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("trash srcDir: %d", r.Code)
+	}
+	r1, r2 := M(mvResults[0].(map[string]any)), M(mvResults[1].(map[string]any))
+	undoMvRec := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"move","partial":true,"items":[{"id":%q,"parentId":%q,"expectedParentId":%q,"expectedName":%q,"expectedUpdatedAt":%q,"expectedVersionId":%q},{"id":%q,"parentId":%q,"expectedParentId":%q,"expectedName":%q,"expectedUpdatedAt":%q,"expectedVersionId":%q}]}`,
+		r1.s("id"), r1.s("oldParentId"), r1.s("parentId"), r1.s("name"), r1.s("updatedAt"), r1.s("versionId"),
+		r2.s("id"), r2.s("oldParentId"), r2.s("parentId"), r2.s("name"), r2.s("updatedAt"), r2.s("versionId"))), jsonHdr)
+	undoMv := decodeJSON(t, undoMvRec)
+	if len(undoMv["succeeded"].([]any)) != 1 || len(undoMv["failed"].([]any)) != 1 {
+		t.Fatalf("undo move with missing original parent expected 1 succeeded (m2) and 1 failed (m1), got %v", undoMv)
+	}
+	// Shared writable scope: user B cannot move/undo shared file out to personal root "".
+	shRoot := mkdir(cookieA, "", "TeamShare")
+	shSub := mkdir(cookieA, shRoot, "SubA")
+	shFile := upload(cookieA, shRoot, "shared.txt", []byte("s"), "")
+	d.rows("insert into shares(id,file,uid,permission) values('sh-sp-undo',$1,'sp-u2','write')", shRoot)
+	shMvOK := callDrive("POST", "/api/v1/files/batch", cookieB, strings.NewReader(fmt.Sprintf(`{"action":"move","partial":true,"items":[{"id":%q,"parentId":%q,"expectedParentId":%q}]}`, shFile.s("id"), shSub, shRoot)), jsonHdr)
+	if shMvOK.Code != 200 || len(decodeJSON(t, shMvOK)["succeeded"].([]any)) != 1 {
+		t.Fatalf("sharee in-scope move expected success, got %d %s", shMvOK.Code, shMvOK.Body.String())
+	}
+	shEscape := callDrive("POST", "/api/v1/files/batch", cookieB, strings.NewReader(fmt.Sprintf(`{"action":"move","partial":true,"items":[{"id":%q,"parentId":""}]}`, shFile.s("id"))), jsonHdr)
+	if shEscape.Code != 200 || len(decodeJSON(t, shEscape)["failed"].([]any)) != 1 || M(decodeJSON(t, shEscape)["failed"].([]any)[0].(map[string]any))["status"] != float64(403) {
+		t.Fatalf("sharee move to personal root must fail 403, got %s", shEscape.Body.String())
+	}
+
+	// 4. Trash restore auto-rename (FILE-05), missing-parent fallback vs strict undo delete, and revoked links stay revoked.
+	dupOrig := upload(cookieA, parentDir, "dup.txt", []byte("original"), "")
+	dupLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, dupOrig.s("id"))), jsonHdr))
+	delRes := decodeJSON(t, callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"delete","partial":true,"ids":[%q]}`, dupOrig.s("id"))), jsonHdr))
+	delMeta := M(delRes["results"].([]any)[0].(map[string]any))
+	_ = upload(cookieA, parentDir, "dup.txt", []byte("replacement"), "")
+	// Strict undo delete hits 409 conflict without auto-renaming or overwriting.
+	strictUndoDel := decodeJSON(t, callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"restore","partial":true,"undo":true,"items":[{"id":%q,"expectedParentId":%q,"expectedName":"dup.txt","expectedDeletedAt":%q}]}`, dupOrig.s("id"), parentDir, delMeta.s("deletedAt"))), jsonHdr))
+	if len(strictUndoDel["failed"].([]any)) != 1 || M(strictUndoDel["failed"].([]any)[0].(map[string]any)).s("code") != "conflict" {
+		t.Fatalf("strict undo delete on name conflict expected 409 conflict, got %v", strictUndoDel)
+	}
+	// Trash restore rejects overwrite mode (400).
+	if r := callDrive("POST", "/api/v1/files/"+dupOrig.s("id")+"/restore", cookieA, strings.NewReader(`{"conflict":"overwrite"}`), jsonHdr); r.Code != 400 {
+		t.Fatalf("restore conflict=overwrite expected 400, got %d", r.Code)
+	}
+	// Trash restore with conflict=rename auto-renames to dup (1).txt while keeping replacement intact and link revoked (410).
+	trRest := decodeJSON(t, callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"restore","partial":true,"conflict":"rename","ids":[%q]}`, dupOrig.s("id"))), jsonHdr))
+	trItems := trRest["results"].([]any)
+	if len(trItems) != 1 || M(trItems[0].(map[string]any)).s("name") != "dup (1).txt" || M(trItems[0].(map[string]any)).s("renamedFrom") != "dup.txt" {
+		t.Fatalf("trash restore conflict=rename expected dup (1).txt with renamedFrom, got %v", trRest)
+	}
+	if pub := callDrive("GET", "/api/v1/public/"+dupLink.s("token"), "", nil, nil); pub.Code != 410 {
+		t.Fatalf("revoked link must stay 410 after trash restore, got %d", pub.Code)
+	}
+	// Missing parent: strict undo delete fails 409 parent_missing; trash restore falls back to shared root for shared file.
+	shTrashed := upload(cookieB, shSub, "child.txt", []byte("c"), "")
+	delChild := decodeJSON(t, callDrive("POST", "/api/v1/files/batch", cookieB, strings.NewReader(fmt.Sprintf(`{"action":"delete","partial":true,"ids":[%q]}`, shTrashed.s("id"))), jsonHdr))
+	delChildMeta := M(delChild["results"].([]any)[0].(map[string]any))
+	if r := callDrive("DELETE", "/api/v1/files/"+shSub, cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("owner delete shSub: %d", r.Code)
+	}
+	undoMissingPar := decodeJSON(t, callDrive("POST", "/api/v1/files/batch", cookieB, strings.NewReader(fmt.Sprintf(`{"action":"restore","partial":true,"undo":true,"items":[{"id":%q,"expectedParentId":%q,"expectedName":"child.txt","expectedDeletedAt":%q}]}`, shTrashed.s("id"), shSub, delChildMeta.s("deletedAt"))), jsonHdr))
+	if len(undoMissingPar["failed"].([]any)) != 1 || M(undoMissingPar["failed"].([]any)[0].(map[string]any)).s("code") != "parent_missing" {
+		t.Fatalf("strict undo delete with trashed original parent expected 409 parent_missing, got %v", undoMissingPar)
+	}
+	fbRest := decodeJSON(t, callDrive("POST", "/api/v1/files/batch", cookieB, strings.NewReader(fmt.Sprintf(`{"action":"restore","partial":true,"conflict":"rename","ids":[%q]}`, shTrashed.s("id"))), jsonHdr))
+	fbItems := fbRest["results"].([]any)
+	if len(fbItems) != 1 || M(fbItems[0].(map[string]any)).s("parentId") != shRoot || !M(fbItems[0].(map[string]any)).b("restoredToFallback") {
+		t.Fatalf("shared file restore with missing subfolder must fall back to shareRootId (%s), got %v", shRoot, fbRest)
+	}
+}
+
+func TestU3PreviewCategoriesThumbnailsAndPublicZip(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieA := seedUserSession(d, "u3-user", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	mkdir := func(parent, name string) string {
+		rec := callDrive("POST", "/api/v1/folders", cookieA, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parent, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("mkdir %s failed: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	upload := func(parent, name string, data []byte) M {
+		b, ct := multipartBody(t, parent, name, data)
+		rec := callDrive("POST", "/api/v1/files", cookieA, b, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s failed: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	makeTinyPNG := func(w, h int) []byte {
+		im := image.NewRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				im.SetRGBA(x, y, color.RGBA{R: 0x33, G: 0x99, B: 0xcc, A: 0xff})
+			}
+		}
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, im); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	makeBMP24 := func(w, h int, fakeW, fakeH int32) []byte {
+		stride := ((w*24 + 31) / 32) * 4
+		pixelBytes := stride * h
+		fileSize := 54 + pixelBytes
+		buf := make([]byte, fileSize)
+		buf[0], buf[1] = 'B', 'M'
+		binary.LittleEndian.PutUint32(buf[2:6], uint32(fileSize))
+		binary.LittleEndian.PutUint32(buf[10:14], 54)
+		binary.LittleEndian.PutUint32(buf[14:18], 40)
+		hdrW, hdrH := int32(w), int32(h)
+		if fakeW != 0 {
+			hdrW, hdrH = fakeW, fakeH
+		}
+		binary.LittleEndian.PutUint32(buf[18:22], uint32(hdrW))
+		binary.LittleEndian.PutUint32(buf[22:26], uint32(hdrH))
+		binary.LittleEndian.PutUint16(buf[26:28], 1)
+		binary.LittleEndian.PutUint16(buf[28:30], 24)
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				off := 54 + y*stride + x*3
+				buf[off], buf[off+1], buf[off+2] = 0x20, 0x80, 0xe0
+			}
+		}
+		return buf
+	}
+	makeWebPHeader := func(w, h int) []byte {
+		buf := make([]byte, 30)
+		copy(buf[0:4], "RIFF")
+		binary.LittleEndian.PutUint32(buf[4:8], 22)
+		copy(buf[8:12], "WEBP")
+		copy(buf[12:16], "VP8X")
+		binary.LittleEndian.PutUint32(buf[16:20], 10)
+		wm1, hm1 := uint32(w-1), uint32(h-1)
+		buf[24], buf[25], buf[26] = byte(wm1), byte(wm1>>8), byte(wm1>>16)
+		buf[27], buf[28], buf[29] = byte(hm1), byte(hm1>>8), byte(hm1>>16)
+		return buf
+	}
+	makeBox := func(typ string, payload []byte) []byte {
+		out := make([]byte, 8+len(payload))
+		binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
+		copy(out[4:8], typ)
+		copy(out[8:], payload)
+		return out
+	}
+	makeAVIF := func(brand string, w, h uint32) []byte {
+		ftypPayload := append([]byte(brand), 0, 0, 0, 0)
+		ftypPayload = append(ftypPayload, []byte("mif1")...)
+		ispePayload := make([]byte, 12)
+		binary.BigEndian.PutUint32(ispePayload[4:8], w)
+		binary.BigEndian.PutUint32(ispePayload[8:12], h)
+		ipco := makeBox("ipco", makeBox("ispe", ispePayload))
+		iprp := makeBox("iprp", ipco)
+		meta := makeBox("meta", append([]byte{0, 0, 0, 0}, iprp...))
+		return append(makeBox("ftyp", ftypPayload), meta...)
+	}
+	makeTestZip := func() []byte {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		add := func(name, content string) {
+			hdr := &zip.FileHeader{Name: name, Method: zip.Deflate, Modified: time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)}
+			hdr.SetMode(0644)
+			w, err := zw.CreateHeader(hdr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write([]byte(content)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		add("docs/hello.txt", "hello-inside-zip")
+		add("readme.md", "# Readme")
+		add("../evil.txt", "escape")
+		add("/abs.txt", "absolute")
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	// 1. Space analysis category alignment: view=other and view=archives match GET /space categories.
+	pngBytes := makeTinyPNG(16, 12)
+	pngFile := upload("", "photo.png", pngBytes)
+	mp4File := upload("", "clip.mp4", bytes.Repeat([]byte("v"), 500))
+	_ = upload("", "song.mp3", bytes.Repeat([]byte("a"), 200))
+	_ = upload("", "notes.txt", []byte("hello"))
+	_ = upload("", "code.ts", []byte("export const x = 1\n"))
+	zipBytes := makeTestZip()
+	pubDir := mkdir("", "PubDir")
+	pubZip := upload(pubDir, "bundle.zip", zipBytes)
+	outsideZip := upload("", "outside.tar", bytes.Repeat([]byte("t"), 128))
+	_ = upload("", "firmware.bin", bytes.Repeat([]byte("b"), 320))
+	_ = upload("", "README", bytes.Repeat([]byte("r"), 90))
+	_ = upload("", ".gitignore", bytes.Repeat([]byte("g"), 40))
+
+	sp := decodeJSON(t, callDrive("GET", "/api/v1/space", cookieA, nil, nil))
+	catCounts := map[string]float64{}
+	for _, raw := range sp["categories"].([]any) {
+		cm := M(raw.(map[string]any))
+		catCounts[cm.s("category")] = cm["count"].(float64)
+	}
+	if catCounts["other"] != float64(3) || catCounts["archives"] != float64(2) {
+		t.Fatalf("unexpected space categories counts: %v", catCounts)
+	}
+	otherRes := decodeJSON(t, callDrive("GET", "/api/v1/files?view=other", cookieA, nil, nil))
+	otherItems := otherRes["items"].([]any)
+	if len(otherItems) != 3 {
+		t.Fatalf("view=other expected 3 items, got %d: %v", len(otherItems), otherItems)
+	}
+	otherNames := map[string]bool{}
+	for _, raw := range otherItems {
+		otherNames[M(raw.(map[string]any)).s("name")] = true
+	}
+	for _, want := range []string{"firmware.bin", "README", ".gitignore"} {
+		if !otherNames[want] {
+			t.Fatalf("view=other missing %q, got %v", want, otherNames)
+		}
+	}
+	archRes := decodeJSON(t, callDrive("GET", "/api/v1/files?view=archives", cookieA, nil, nil))
+	if len(archRes["items"].([]any)) != 2 {
+		t.Fatalf("view=archives expected 2 items, got %v", archRes["items"])
+	}
+
+	// 2. Thumbnails: PNG stdlib, BMP pure-Go direct, WebP/AVIF pre-decode dimension bounds & constrained ffmpeg path, SVG rejection.
+	origThumbFFmpeg := thumbFFmpeg
+	defer func() { thumbFFmpeg = origThumbFFmpeg }()
+	ffmpegCalls := 0
+	var lastFmt, lastPath string
+	thumbFFmpeg = func(ctx context.Context, format string, raw []byte, filePath string) ([]byte, error) {
+		ffmpegCalls++
+		lastFmt = format
+		lastPath = filePath
+		return pngBytes, nil
+	}
+
+	// PNG thumbnail -> 200 image/jpeg without ffmpeg.
+	pngThumb := callDrive("GET", "/api/v1/files/"+pngFile.s("id")+"/thumbnail", cookieA, nil, nil)
+	if pngThumb.Code != 200 || pngThumb.Header().Get("Content-Type") != "image/jpeg" || ffmpegCalls != 0 {
+		t.Fatalf("PNG thumbnail failed: code=%d ct=%q ffmpegCalls=%d", pngThumb.Code, pngThumb.Header().Get("Content-Type"), ffmpegCalls)
+	}
+	if _, err := jpeg.DecodeConfig(bytes.NewReader(pngThumb.Body.Bytes())); err != nil {
+		t.Fatalf("PNG thumbnail invalid JPEG: %v", err)
+	}
+
+	// Valid 24-bit BI_RGB BMP -> pure-Go direct thumbnail without invoking ffmpeg.
+	bmpFile := upload("", "sample.bmp", makeBMP24(24, 16, 0, 0))
+	bmpThumb := callDrive("GET", "/api/v1/files/"+bmpFile.s("id")+"/thumbnail", cookieA, nil, nil)
+	if bmpThumb.Code != 200 || bmpThumb.Header().Get("Content-Type") != "image/jpeg" || ffmpegCalls != 0 {
+		t.Fatalf("BMP direct thumbnail failed: code=%d ct=%q ffmpegCalls=%d body=%s", bmpThumb.Code, bmpThumb.Header().Get("Content-Type"), ffmpegCalls, bmpThumb.Body.String())
+	}
+	if cfg, err := jpeg.DecodeConfig(bytes.NewReader(bmpThumb.Body.Bytes())); err != nil || cfg.Width != 24 || cfg.Height != 16 {
+		t.Fatalf("BMP thumbnail decode mismatch: cfg=%+v err=%v", cfg, err)
+	}
+
+	// Oversized declared dimensions (>8000x8000) in BMP, WebP, AVIF must fail 400 BEFORE ffmpeg.
+	bigBMP := upload("", "huge.bmp", makeBMP24(4, 4, 10000, 10000))
+	bigWebP := upload("", "huge.webp", makeWebPHeader(10000, 10000))
+	bigAVIF := upload("", "huge.avif", makeAVIF("avif", 10000, 10000))
+	fakeAVIF := upload("", "fake.avif", makeAVIF("isom", 64, 48))
+	svgFile := upload("", "vector.svg", []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`))
+	for _, tc := range []struct {
+		name string
+		id   string
+		code int
+	}{
+		{"huge.bmp", bigBMP.s("id"), 400},
+		{"huge.webp", bigWebP.s("id"), 400},
+		{"huge.avif", bigAVIF.s("id"), 400},
+		{"fake.avif", fakeAVIF.s("id"), 415},
+		{"vector.svg", svgFile.s("id"), 415},
+	} {
+		rec := callDrive("GET", "/api/v1/files/"+tc.id+"/thumbnail", cookieA, nil, nil)
+		if rec.Code != tc.code {
+			t.Fatalf("thumbnail %s expected %d, got %d %s", tc.name, tc.code, rec.Code, rec.Body.String())
+		}
+	}
+	if ffmpegCalls != 0 {
+		t.Fatalf("oversized/unsupported thumbnails must not invoke ffmpeg, got %d calls", ffmpegCalls)
+	}
+
+	// Valid WebP & AVIF use constrained ffmpeg path and return valid JPEG.
+	okWebP := upload("", "ok.webp", makeWebPHeader(64, 48))
+	webpThumb := callDrive("GET", "/api/v1/files/"+okWebP.s("id")+"/thumbnail", cookieA, nil, nil)
+	if webpThumb.Code != 200 || lastFmt != "webp" || lastPath != "" {
+		t.Fatalf("WebP thumbnail failed: code=%d fmt=%q path=%q body=%s", webpThumb.Code, lastFmt, lastPath, webpThumb.Body.String())
+	}
+	okAVIF := upload("", "ok.avif", makeAVIF("avif", 64, 48))
+	avifThumb := callDrive("GET", "/api/v1/files/"+okAVIF.s("id")+"/thumbnail", cookieA, nil, nil)
+	if avifThumb.Code != 200 || lastFmt != "avif" || lastPath == "" {
+		t.Fatalf("AVIF thumbnail failed: code=%d fmt=%q path=%q body=%s", avifThumb.Code, lastFmt, lastPath, avifThumb.Body.String())
+	}
+	// Missing ffmpeg -> 503 thumbnail_unavailable; decode error -> 415 unsupported.
+	thumbFFmpeg = func(ctx context.Context, format string, raw []byte, filePath string) ([]byte, error) {
+		return nil, errThumbFFmpegMissing
+	}
+	if rec := callDrive("GET", "/api/v1/files/"+okWebP.s("id")+"/thumbnail", cookieA, nil, nil); rec.Code != 503 || decodeJSON(t, rec).s("code") != "thumbnail_unavailable" {
+		t.Fatalf("missing ffmpeg thumbnail expected 503 thumbnail_unavailable, got %d %s", rec.Code, rec.Body.String())
+	}
+	thumbFFmpeg = func(ctx context.Context, format string, raw []byte, filePath string) ([]byte, error) {
+		return nil, errors.New("decode failed")
+	}
+	if rec := callDrive("GET", "/api/v1/files/"+okAVIF.s("id")+"/thumbnail", cookieA, nil, nil); rec.Code != 415 {
+		t.Fatalf("failed ffmpeg thumbnail expected 415, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Non-native HLS playback mode validation, cached derivative fast path, and HEAD auth recheck.
+	if badMode := callDrive("GET", "/api/v1/files/"+mp4File.s("id")+"/preview?mode=bogus", cookieA, nil, nil); badMode.Code != 400 {
+		t.Fatalf("invalid playback mode expected 400, got %d %s", badMode.Code, badMode.Body.String())
+	}
+	mp4Row := d.one("select hash from tree where id=$1", mp4File.s("id"))
+	mediaCfg := d.settings("media")
+	remuxHash := digest(mp4Row.s("hash") + "remux" + mediaCfg.s("height") + ".mp4")
+	must(os.MkdirAll(derivatives(), 0700))
+	must(os.WriteFile(filepath.Join(derivatives(), remuxHash+".mp4"), []byte("synthetic-mp4-remux-data"), 0600))
+	// Cached remux serves GET and HEAD without running ffprobe.
+	remuxGet := callDrive("GET", "/api/v1/files/"+mp4File.s("id")+"/preview?mode=remux", cookieA, nil, nil)
+	if remuxGet.Code != 200 || remuxGet.Header().Get("Content-Type") != "video/mp4" || remuxGet.Body.String() != "synthetic-mp4-remux-data" {
+		t.Fatalf("cached remux GET failed: code=%d ct=%q body=%q", remuxGet.Code, remuxGet.Header().Get("Content-Type"), remuxGet.Body.String())
+	}
+	mp4Link := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"maxDownloads":1}`, mp4File.s("id"))), jsonHdr))
+	mp4Tok, mp4LinkID := mp4Link.s("token"), mp4Link.s("id")
+	if r := callDrive("GET", "/api/v1/public/"+mp4Tok, "", nil, nil); r.Code != 200 {
+		t.Fatalf("open mp4 share expected 200, got %d", r.Code)
+	}
+	visitsBefore := d.one("select count(*) n from visits where link=$1", mp4LinkID).n("n")
+	headOK := callDrive("HEAD", "/api/v1/public/"+mp4Tok+"/preview?mode=remux", "", nil, nil)
+	if headOK.Code != 200 {
+		t.Fatalf("HEAD public remux expected 200, got %d", headOK.Code)
+	}
+	if d.one("select downloads from links where id=$1", mp4LinkID).n("downloads") != 1 || d.one("select count(*) n from visits where link=$1", mp4LinkID).n("n") != visitsBefore {
+		t.Fatalf("HEAD auth recheck must not increment downloads or visits")
+	}
+	if r := callDrive("DELETE", "/api/v1/links/"+mp4LinkID, cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("revoke mp4 link expected 204, got %d", r.Code)
+	}
+	if headRevoked := callDrive("HEAD", "/api/v1/public/"+mp4Tok+"/preview?mode=remux", "", nil, nil); headRevoked.Code != 410 {
+		t.Fatalf("HEAD auth recheck after revoke expected 410, got %d", headRevoked.Code)
+	}
+
+	// 4. Public share ZIP directory-only preview (DOC-06 / DOC-07.2 / DOC-09 / LNK-05 / LNK-10).
+	poLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"previewOnly":true}`, pubDir)), jsonHdr))
+	poTok, poID := poLink.s("token"), poLink.s("id")
+	poArch := callDrive("GET", "/api/v1/public/"+poTok+"/archive?fileId="+pubZip.s("id"), "", nil, nil)
+	if poArch.Code != 200 {
+		t.Fatalf("previewOnly public ZIP archive list expected 200, got %d %s", poArch.Code, poArch.Body.String())
+	}
+	poItems := decodeJSON(t, poArch)["items"].([]any)
+	if len(poItems) != 2 {
+		t.Fatalf("public ZIP archive expected 2 safe entries (blocking ../ and /abs), got %v", poItems)
+	}
+	entryNames := map[string]bool{}
+	for _, raw := range poItems {
+		em := M(raw.(map[string]any))
+		entryNames[em.s("name")] = true
+		if em.s("modifiedAt") == "" {
+			t.Fatalf("expected modifiedAt on archive entry: %v", em)
+		}
+	}
+	if !entryNames["docs/hello.txt"] || !entryNames["readme.md"] || entryNames["../evil.txt"] || entryNames["/abs.txt"] {
+		t.Fatalf("unexpected public ZIP entries: %v", entryNames)
+	}
+	if d.one("select count(*) n from visits where link=$1 and action='preview'", poID).n("n") != 1 {
+		t.Fatalf("public ZIP archive preview must record action='preview' visit")
+	}
+	// previewOnly blocks full download and single-entry extraction; out-of-subtree fileId returns 404.
+	if r := callDrive("GET", "/api/v1/public/"+poTok+"/download?fileId="+pubZip.s("id"), "", nil, nil); r.Code != 403 {
+		t.Fatalf("previewOnly download expected 403, got %d", r.Code)
+	}
+	if r := callDrive("GET", "/api/v1/public/"+poTok+"/download?fileId="+pubZip.s("id")+"&entry=readme.md", "", nil, nil); r.Code != 403 {
+		t.Fatalf("previewOnly entry download expected 403, got %d", r.Code)
+	}
+	if r := callDrive("GET", "/api/v1/public/"+poTok+"/archive?fileId="+pubZip.s("id")+"&entry=readme.md", "", nil, nil); r.Code != 403 {
+		t.Fatalf("public archive with entry param expected 403, got %d", r.Code)
+	}
+	if r := callDrive("GET", "/api/v1/public/"+poTok+"/archive?fileId="+outsideZip.s("id"), "", nil, nil); r.Code != 404 {
+		t.Fatalf("public archive outside shared folder expected 404, got %d", r.Code)
+	}
+
+	// Password-protected regular share with maxDownloads=1: password, single-entry block, cap, revoke, expiry.
+	pwZipLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"password":"secret99","maxDownloads":1}`, pubZip.s("id"))), jsonHdr))
+	pwTok, pwID := pwZipLink.s("token"), pwZipLink.s("id")
+	if locked := callDrive("GET", "/api/v1/public/"+pwTok+"/archive", "", nil, nil); locked.Code != 403 || decodeJSON(t, locked).s("code") != "password_required" {
+		t.Fatalf("locked public ZIP archive expected 403 password_required, got %d %s", locked.Code, locked.Body.String())
+	}
+	unlk := callDrive("POST", "/api/v1/public/"+pwTok+"/unlock", "", strings.NewReader(`{"password":"secret99"}`), jsonHdr)
+	if unlk.Code != 204 {
+		t.Fatalf("unlock zip link expected 204, got %d %s", unlk.Code, unlk.Body.String())
+	}
+	var linkCookie string
+	for _, ck := range unlk.Result().Cookies() {
+		if ck.Name == "link" {
+			linkCookie = ck.Name + "=" + ck.Value
+		}
+	}
+	if linkCookie == "" {
+		t.Fatal("missing link unlock cookie")
+	}
+	// Visitor 1 opens share page (consumes 1/1), receives visitor cookie, then previews ZIP directory without double-counting.
+	view1 := callDrive("GET", "/api/v1/public/"+pwTok, "", nil, map[string]string{"Cookie": linkCookie})
+	if view1.Code != 200 {
+		t.Fatalf("visitor 1 open expected 200, got %d %s", view1.Code, view1.Body.String())
+	}
+	var visitorCookie string
+	for _, ck := range view1.Result().Cookies() {
+		if ck.Name == "visitor" {
+			visitorCookie = ck.Name + "=" + ck.Value
+		}
+	}
+	if visitorCookie == "" {
+		t.Fatal("missing visitor cookie")
+	}
+	archSameVisitor := callDrive("GET", "/api/v1/public/"+pwTok+"/archive", "", nil, map[string]string{"Cookie": linkCookie + "; " + visitorCookie})
+	if archSameVisitor.Code != 200 {
+		t.Fatalf("same visitor ZIP archive after opening cap=1 link expected 200, got %d %s", archSameVisitor.Code, archSameVisitor.Body.String())
+	}
+	if d.one("select downloads from links where id=$1", pwID).n("downloads") != 1 {
+		t.Fatalf("same visitor ZIP archive must not double-count downloads")
+	}
+	// Even on non-previewOnly public share, single-entry extraction stays forbidden (403).
+	if entryPublic := callDrive("GET", "/api/v1/public/"+pwTok+"/download?entry=readme.md", "", nil, map[string]string{"Cookie": linkCookie + "; " + visitorCookie}); entryPublic.Code != 403 {
+		t.Fatalf("non-previewOnly public single-entry download must stay 403, got %d", entryPublic.Code)
+	}
+	// Visitor 2 (no visitor cookie) calling /archive directly must hit 410 limit.
+	if archOtherVisitor := callDrive("GET", "/api/v1/public/"+pwTok+"/archive", "", nil, map[string]string{"Cookie": linkCookie}); archOtherVisitor.Code != 410 || decodeJSON(t, archOtherVisitor).s("code") != "limit" {
+		t.Fatalf("second visitor on exhausted cap=1 ZIP archive expected 410 limit, got %d %s", archOtherVisitor.Code, archOtherVisitor.Body.String())
+	}
+	// Revoked & expired links reject /archive with 410 gone.
+	if r := callDrive("DELETE", "/api/v1/links/"+pwID, cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("revoke pwZipLink: %d", r.Code)
+	}
+	if revArch := callDrive("GET", "/api/v1/public/"+pwTok+"/archive", "", nil, map[string]string{"Cookie": linkCookie + "; " + visitorCookie}); revArch.Code != 410 {
+		t.Fatalf("revoked public ZIP archive expected 410, got %d", revArch.Code)
+	}
+	expLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, pubZip.s("id"))), jsonHdr))
+	d.rows("update links set expires=now()-interval '1 minute' where id=$1", expLink.s("id"))
+	if expArch := callDrive("GET", "/api/v1/public/"+expLink.s("token")+"/archive", "", nil, nil); expArch.Code != 410 {
+		t.Fatalf("expired public ZIP archive expected 410, got %d", expArch.Code)
+	}
+}
+
+func TestOfficePreviewRuntimeStatusAndFallback(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieSuper := seedUserSession(d, "off-super", "superadmin", 64<<20)
+	cookieAdmin := seedUserSession(d, "off-admin", "admin", 64<<20)
+	cookieUser := seedUserSession(d, "off-user", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	origProbe := probeOfficeEnv
+	origRun := runOfficeCommand
+	defer func() {
+		probeOfficeEnv = origProbe
+		runOfficeCommand = origRun
+	}()
+
+	// 1. Distinguish admin toggle (default office=true) vs runtime status across all env states.
+	probeOfficeEnv = func() officeEnvProbe {
+		return officeEnvProbe{goos: "linux", euid: 999, sofficeExists: false, bwrapPath: false, prlimitPath: true, usernsState: "unverified"}
+	}
+	medAdmin := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/media", cookieAdmin, nil, nil))
+	stMissing := M(medAdmin["officeStatus"].(map[string]any))
+	if !stMissing.b("settingEnabled") || stMissing.s("runtimeStatus") != "unavailable" || stMissing.s("reason") != "missing_tools" || stMissing.b("verified") || stMissing.b("binariesPresent") {
+		t.Fatalf("missing tools officeStatus mismatch: %v", stMissing)
+	}
+	if M(medAdmin["values"].(map[string]any))["officeMaxBytes"] != float64(defaultOfficeMaxBytes) {
+		t.Fatalf("expected default officeMaxBytes=100MiB, got %v", medAdmin["values"])
+	}
+
+	probeOfficeEnv = func() officeEnvProbe {
+		return officeEnvProbe{goos: "linux", euid: 0, sofficeExists: true, bwrapPath: true, prlimitPath: true, usernsState: "unverified"}
+	}
+	stRoot := M(decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/media", cookieSuper, nil, nil))["officeStatus"].(map[string]any))
+	if stRoot.s("runtimeStatus") != "unavailable" || stRoot.s("reason") != "running_as_root" || stRoot.b("nonRoot") || stRoot.b("verified") {
+		t.Fatalf("root officeStatus mismatch: %v", stRoot)
+	}
+
+	probeOfficeEnv = func() officeEnvProbe {
+		return officeEnvProbe{goos: "linux", euid: 999, sofficeExists: true, bwrapPath: true, prlimitPath: true, usernsState: "disabled"}
+	}
+	stUserns := M(decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/media", cookieSuper, nil, nil))["officeStatus"].(map[string]any))
+	if stUserns.s("runtimeStatus") != "unavailable" || stUserns.s("reason") != "isolation_unavailable" || stUserns.b("verified") {
+		t.Fatalf("disabled userns officeStatus mismatch: %v", stUserns)
+	}
+
+	// Binary presence alone must NEVER report verified or available: stays runtimeStatus=unverified, verified=false.
+	probeOfficeEnv = func() officeEnvProbe {
+		return officeEnvProbe{goos: "linux", euid: 999, sofficeExists: true, bwrapPath: true, prlimitPath: true, usernsState: "restricted_by_apparmor"}
+	}
+	stPresent := M(decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/media", cookieSuper, nil, nil))["officeStatus"].(map[string]any))
+	if stPresent.s("runtimeStatus") != "unverified" || !stPresent.b("binariesPresent") || stPresent.b("verified") || stPresent.s("usernsCheck") != "restricted_by_apparmor" {
+		t.Fatalf("binaries-present officeStatus must remain unverified (verified=false): %v", stPresent)
+	}
+	hwView := decodeJSON(t, callDrive("GET", "/api/v1/admin/hardware", cookieAdmin, nil, nil))
+	if M(hwView["officeStatus"].(map[string]any)).s("runtimeStatus") != "unverified" {
+		t.Fatalf("/admin/hardware officeStatus mismatch: %v", hwView["officeStatus"])
+	}
+
+	// 2. A7 media policy validation for officeMaxBytes (1 MiB..256 MiB) and ordinary admin read-only guard.
+	medVer := int64(medAdmin["version"].(float64))
+	if r := callDrive("PATCH", "/api/v1/admin/settings/media", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"officeMaxBytes":1024}}`, medVer)), jsonHdr); r.Code != 400 {
+		t.Fatalf("officeMaxBytes below 1 MiB expected 400, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/settings/media", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"officeMaxBytes":%d}}`, medVer, 300<<20)), jsonHdr); r.Code != 400 {
+		t.Fatalf("officeMaxBytes above 256 MiB expected 400, got %d %s", r.Code, r.Body.String())
+	}
+	set1MiB := callDrive("PATCH", "/api/v1/admin/settings/media", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"officeMaxBytes":%d}}`, medVer, 1<<20)), jsonHdr)
+	if set1MiB.Code != 200 {
+		t.Fatalf("set officeMaxBytes=1MiB expected 200, got %d %s", set1MiB.Code, set1MiB.Body.String())
+	}
+	medVer = int64(decodeJSON(t, set1MiB)["version"].(float64))
+
+	// 3. Upload synthetic .docx files and test every Office preview error code + previewOnly download block.
+	uploadDoc := func(name string, payload []byte) string {
+		b, ct := multipartBody(t, "", name, payload)
+		rec := callDrive("POST", "/api/v1/files", cookieUser, b, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s failed: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	smallDocID := uploadDoc("report.docx", []byte("PK\x03\x04synthetic-docx-body"))
+	bigDocID := uploadDoc("oversize.docx", bytes.Repeat([]byte("x"), (1<<20)+64))
+	poLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"previewOnly":true}`, smallDocID)), jsonHdr))
+	poTok := poLink.s("token")
+
+	cmdCalls := 0
+	runOfficeCommand = func(ctx context.Context, args []string) error {
+		cmdCalls++
+		return errors.New("should not run")
+	}
+
+	// Oversized file -> 413 office_too_large before running command.
+	if rec := callDrive("GET", "/api/v1/files/"+bigDocID+"/preview", cookieUser, nil, nil); rec.Code != 413 || decodeJSON(t, rec).s("code") != "office_too_large" || cmdCalls != 0 {
+		t.Fatalf("oversize office preview expected 413 office_too_large without cmd, got %d %s calls=%d", rec.Code, rec.Body.String(), cmdCalls)
+	}
+
+	// Missing tools -> 503 office_unavailable; previewOnly share stays 503 JSON (no raw bytes) and download stays 403.
+	probeOfficeEnv = func() officeEnvProbe {
+		return officeEnvProbe{goos: "linux", euid: 999, sofficeExists: false, bwrapPath: false, prlimitPath: true, usernsState: "unverified"}
+	}
+	if rec := callDrive("GET", "/api/v1/files/"+smallDocID+"/preview", cookieUser, nil, nil); rec.Code != 503 || decodeJSON(t, rec).s("code") != "office_unavailable" {
+		t.Fatalf("missing tools preview expected 503 office_unavailable, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := callDrive("GET", "/api/v1/public/"+poTok+"/preview", "", nil, nil); rec.Code != 503 || decodeJSON(t, rec).s("code") != "office_unavailable" || strings.Contains(rec.Body.String(), "synthetic-docx-body") {
+		t.Fatalf("previewOnly missing tools expected 503 office_unavailable JSON without raw bytes, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := callDrive("GET", "/api/v1/public/"+poTok+"/download", "", nil, nil); rec.Code != 403 {
+		t.Fatalf("previewOnly download must stay 403 when office preview fails, got %d", rec.Code)
+	}
+
+	// Running as root -> 503 office_isolation (never misleading 403).
+	probeOfficeEnv = func() officeEnvProbe {
+		return officeEnvProbe{goos: "linux", euid: 0, sofficeExists: true, bwrapPath: true, prlimitPath: true, usernsState: "unverified"}
+	}
+	if rec := callDrive("GET", "/api/v1/files/"+smallDocID+"/preview", cookieUser, nil, nil); rec.Code != 503 || decodeJSON(t, rec).s("code") != "office_isolation" {
+		t.Fatalf("root office preview expected 503 office_isolation, got %d %s", rec.Code, rec.Body.String())
+	}
+	if cmdCalls != 0 {
+		t.Fatalf("pre-checks failed but runOfficeCommand was called %d times", cmdCalls)
+	}
+
+	// Enable isolated probe and test timeout (504), failure (503), invalid PDF output (503), and valid PDF (200).
+	probeOfficeEnv = func() officeEnvProbe {
+		return officeEnvProbe{goos: "linux", euid: 999, sofficeExists: true, bwrapPath: true, prlimitPath: true, usernsState: "unverified"}
+	}
+	runOfficeCommand = func(ctx context.Context, args []string) error {
+		cmdCalls++
+		return context.DeadlineExceeded
+	}
+	if rec := callDrive("GET", "/api/v1/files/"+smallDocID+"/preview", cookieUser, nil, nil); rec.Code != 504 || decodeJSON(t, rec).s("code") != "office_timeout" {
+		t.Fatalf("timeout office preview expected 504 office_timeout, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	runOfficeCommand = func(ctx context.Context, args []string) error {
+		cmdCalls++
+		return errors.New("bwrap userns denied")
+	}
+	if rec := callDrive("GET", "/api/v1/files/"+smallDocID+"/preview", cookieUser, nil, nil); rec.Code != 503 || decodeJSON(t, rec).s("code") != "office_conversion_failed" {
+		t.Fatalf("failed office preview expected 503 office_conversion_failed, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	findBindOut := func(args []string) string {
+		for i := 0; i+2 < len(args); i++ {
+			if args[i] == "--bind" && args[i+2] == "/out" {
+				return args[i+1]
+			}
+		}
+		t.Fatalf("missing --bind <out> /out in office args: %v", args)
+		return ""
+	}
+	runOfficeCommand = func(ctx context.Context, args []string) error {
+		cmdCalls++
+		return os.WriteFile(filepath.Join(findBindOut(args), "source.pdf"), []byte("not-a-pdf"), 0600)
+	}
+	if rec := callDrive("GET", "/api/v1/files/"+smallDocID+"/preview", cookieUser, nil, nil); rec.Code != 503 || decodeJSON(t, rec).s("code") != "office_invalid_output" {
+		t.Fatalf("invalid PDF output expected 503 office_invalid_output, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	runOfficeCommand = func(ctx context.Context, args []string) error {
+		cmdCalls++
+		joined := strings.Join(args, " ")
+		for _, mustHave := range []string{"--as=1073741824", "--cpu=60", "--unshare-all", "--cap-drop ALL", "--remount-ro /"} {
+			if !strings.Contains(joined, mustHave) {
+				t.Fatalf("office isolation flag %q missing in %q", mustHave, joined)
+			}
+		}
+		return os.WriteFile(filepath.Join(findBindOut(args), "source.pdf"), []byte("%PDF-1.4\n%synthetic\n"), 0600)
+	}
+	okPDF := callDrive("GET", "/api/v1/files/"+smallDocID+"/preview", cookieUser, nil, nil)
+	if okPDF.Code != 200 || okPDF.Header().Get("Content-Type") != "application/pdf" || !strings.HasPrefix(okPDF.Body.String(), "%PDF-") {
+		t.Fatalf("valid office preview expected 200 application/pdf, got %d ct=%q body=%q", okPDF.Code, okPDF.Header().Get("Content-Type"), okPDF.Body.String())
+	}
+	// previewOnly public share serves cached PDF inline while download remains 403.
+	pubPDF := callDrive("GET", "/api/v1/public/"+poTok+"/preview", "", nil, nil)
+	if pubPDF.Code != 200 || pubPDF.Header().Get("Content-Type") != "application/pdf" || pubPDF.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("previewOnly public office PDF expected 200 private no-store, got %d %v", pubPDF.Code, pubPDF.Header())
+	}
+	if rec := callDrive("GET", "/api/v1/public/"+poTok+"/download", "", nil, nil); rec.Code != 403 {
+		t.Fatalf("previewOnly download must stay 403 after cached PDF exists, got %d", rec.Code)
+	}
+
+	// 4. Disabling media.office in A7 takes effect immediately (even with cached PDF) and reflects settingEnabled=false.
+	offPatch := callDrive("PATCH", "/api/v1/admin/settings/media", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"office":false}}`, medVer)), jsonHdr)
+	if offPatch.Code != 200 {
+		t.Fatalf("disable office expected 200, got %d %s", offPatch.Code, offPatch.Body.String())
+	}
+	if rec := callDrive("GET", "/api/v1/files/"+smallDocID+"/preview", cookieUser, nil, nil); rec.Code != 503 || decodeJSON(t, rec).s("code") != "office_disabled" {
+		t.Fatalf("disabled office preview expected 503 office_disabled, got %d %s", rec.Code, rec.Body.String())
+	}
+	stOff := M(decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/media", cookieAdmin, nil, nil))["officeStatus"].(map[string]any))
+	if stOff.b("settingEnabled") {
+		t.Fatalf("officeStatus settingEnabled expected false after disable, got %v", stOff)
+	}
+}
+
+func syntheticTOTPCode(t *testing.T, secret string, step int64) string {
+	t.Helper()
+	key, err := base32.StdEncoding.DecodeString(secret)
+	if err != nil || len(key) == 0 {
+		t.Fatalf("invalid base32 totp secret: %v", err)
+	}
+	h := hmac.New(sha1.New, key)
+	h.Write(binary.BigEndian.AppendUint64(nil, uint64(step)))
+	s := h.Sum(nil)
+	n := binary.BigEndian.Uint32(s[s[19]&15:]) & 0x7fffffff
+	return fmt.Sprintf("%06d", n%1000000)
+}
+
+func TestShareQRAndTotpRecoveryManagement(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	synthPass := "SynthTotpPass#2026!"
+	cookieU := seedUserSession(d, "qr-totp-u", "admin", 64<<20)
+	d.rows("update users set password=$2 where id=$1", "qr-totp-u", passwordOp(synthPass, ""))
+
+	// 1. Before TOTP is enabled: /me reports totp=false, recoveryCodesRemaining=0; POST /totp/recovery -> 409.
+	me0 := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieU, nil, nil))
+	if me0.b("totp") || me0["recoveryCodesRemaining"] != float64(0) || me0.has("recovery") {
+		t.Fatalf("unexpected initial /me totp fields: %v", me0)
+	}
+	if rec := callDrive("POST", "/api/v1/totp/recovery", cookieU, strings.NewReader(`{}`), jsonHdr); rec.Code != 409 || decodeJSON(t, rec).s("code") != "totp_not_enabled" {
+		t.Fatalf("regenerate before totp enabled expected 409 totp_not_enabled, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Recent auth required for /totp/start; once renewed, returns valid Base32 secret & otpauth URI.
+	d.rows("update sessions set renewed=now()-interval '15 minutes' where uid='qr-totp-u'")
+	if rec := callDrive("POST", "/api/v1/totp/start", cookieU, strings.NewReader(`{}`), jsonHdr); rec.Code != 403 || decodeJSON(t, rec).s("code") != "reauth" {
+		t.Fatalf("stale session /totp/start expected 403 reauth, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := callDrive("POST", "/api/v1/reauth", cookieU, strings.NewReader(fmt.Sprintf(`{"password":%q}`, synthPass)), jsonHdr); rec.Code != 204 {
+		t.Fatalf("reauth expected 204, got %d %s", rec.Code, rec.Body.String())
+	}
+	startRec := callDrive("POST", "/api/v1/totp/start", cookieU, strings.NewReader(`{}`), jsonHdr)
+	if startRec.Code != 200 || startRec.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("/totp/start expected 200 private no-store, got %d %v", startRec.Code, startRec.Header())
+	}
+	startData := decodeJSON(t, startRec)
+	secret := startData.s("secret")
+	uri := startData.s("uri")
+	if len(secret) != 32 {
+		t.Fatalf("expected 32-char Base32 secret, got len=%d", len(secret))
+	}
+	if decKey, err := base32.StdEncoding.DecodeString(secret); err != nil || len(decKey) != 20 {
+		t.Fatalf("expected 20-byte decoded TOTP key, got len=%d err=%v", len(decKey), err)
+	}
+	parsedURI, err := url.Parse(uri)
+	if err != nil || parsedURI.Scheme != "otpauth" || parsedURI.Host != "totp" || parsedURI.Query().Get("secret") != secret || parsedURI.Query().Get("issuer") != "UntitledDrive" || parsedURI.Query().Get("digits") != "6" || parsedURI.Query().Get("period") != "30" {
+		t.Fatalf("invalid otpauth URI: %q err=%v", uri, err)
+	}
+
+	// Wrong 6-digit code fails cleanly and rolls back challenge deletion so user can retry.
+	goodCode := syntheticTOTPCode(t, secret, time.Now().Unix()/30)
+	badCode := "000000"
+	if badCode == goodCode {
+		badCode = "999999"
+	}
+	if rec := callDrive("POST", "/api/v1/totp/confirm", cookieU, strings.NewReader(fmt.Sprintf(`{"code":%q}`, badCode)), jsonHdr); rec.Code != 403 {
+		t.Fatalf("wrong totp confirm code expected 403, got %d", rec.Code)
+	}
+	confirmRec := callDrive("POST", "/api/v1/totp/confirm", cookieU, strings.NewReader(fmt.Sprintf(`{"code":%q}`, goodCode)), jsonHdr)
+	if confirmRec.Code != 200 || confirmRec.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("/totp/confirm expected 200 private no-store, got %d %s", confirmRec.Code, confirmRec.Body.String())
+	}
+	confirmData := decodeJSON(t, confirmRec)
+	if confirmData["remaining"] != float64(10) {
+		t.Fatalf("expected remaining=10 on confirm, got %v", confirmData["remaining"])
+	}
+	rawInitial, ok := confirmData["recoveryCodes"].([]any)
+	if !ok || len(rawInitial) != 10 {
+		t.Fatalf("expected 10 recovery codes, got %v", confirmData["recoveryCodes"])
+	}
+	initialCodes := make([]string, len(rawInitial))
+	for i, v := range rawInitial {
+		s, _ := v.(string)
+		if len(s) != 11 || s[5] != '-' {
+			t.Fatalf("expected XXXXX-XXXXX grouped recovery code, got len=%d", len(s))
+		}
+		initialCodes[i] = s
+	}
+
+	// DB must store sealed TOTP secret (never plaintext) and hashed recovery codes only (never plaintext).
+	dbRow := d.one("select totp,recovery::text rec from users where id='qr-totp-u'")
+	if dbRow.s("totp") == "" || dbRow.s("totp") == secret || strings.Contains(dbRow.s("rec"), initialCodes[0]) || strings.Contains(dbRow.s("rec"), strings.ReplaceAll(initialCodes[0], "-", "")) {
+		t.Fatalf("database leaked plaintext totp secret or recovery code")
+	}
+	if d.one("select id from audit where actor='qr-totp-u' and action='totp-enable'") == nil {
+		t.Fatalf("expected totp-enable audit entry")
+	}
+	if d.one("select id from notifications where uid='qr-totp-u' and message like '%二次验证%'") == nil {
+		t.Fatalf("expected totp enable security notification")
+	}
+	me1 := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieU, nil, nil))
+	if !me1.b("totp") || me1["recoveryCodesRemaining"] != float64(10) || me1.has("recovery") || me1.has("recoveryCodes") {
+		t.Fatalf("unexpected /me after totp confirm: %v", me1)
+	}
+	if rec := callDrive("POST", "/api/v1/totp/start", cookieU, strings.NewReader(`{}`), jsonHdr); rec.Code != 409 {
+		t.Fatalf("re-starting totp while enabled expected 409, got %d", rec.Code)
+	}
+
+	// 3. Regenerating recovery codes requires recent auth, replaces all old codes, and writes audit + notification.
+	d.rows("update sessions set renewed=now()-interval '15 minutes' where uid='qr-totp-u'")
+	if rec := callDrive("POST", "/api/v1/totp/recovery", cookieU, strings.NewReader(`{}`), jsonHdr); rec.Code != 403 || decodeJSON(t, rec).s("code") != "reauth" {
+		t.Fatalf("stale session /totp/recovery expected 403 reauth, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Reauth using initialCodes[0] consumes 1 code -> remaining becomes 9; reusing initialCodes[0] fails.
+	if rec := callDrive("POST", "/api/v1/reauth", cookieU, strings.NewReader(fmt.Sprintf(`{"password":%q,"code":%q}`, synthPass, initialCodes[0])), jsonHdr); rec.Code != 204 {
+		t.Fatalf("reauth with recovery code expected 204, got %d %s", rec.Code, rec.Body.String())
+	}
+	if meAfterReauth := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieU, nil, nil)); meAfterReauth["recoveryCodesRemaining"] != float64(9) {
+		t.Fatalf("expected recoveryCodesRemaining=9 after reauth consumption, got %v", meAfterReauth["recoveryCodesRemaining"])
+	}
+	if rec := callDrive("POST", "/api/v1/reauth", cookieU, strings.NewReader(fmt.Sprintf(`{"password":%q,"code":%q}`, synthPass, initialCodes[0])), jsonHdr); rec.Code != 403 {
+		t.Fatalf("reusing consumed recovery code expected 403, got %d", rec.Code)
+	}
+	regenRec := callDrive("POST", "/api/v1/totp/recovery", cookieU, strings.NewReader(`{}`), jsonHdr)
+	if regenRec.Code != 200 || regenRec.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("/totp/recovery expected 200 private no-store, got %d %s", regenRec.Code, regenRec.Body.String())
+	}
+	regenData := decodeJSON(t, regenRec)
+	rawNew, ok := regenData["recoveryCodes"].([]any)
+	if !ok || len(rawNew) != 10 || regenData["remaining"] != float64(10) {
+		t.Fatalf("expected 10 regenerated recovery codes, got %v", regenData)
+	}
+	newCode0, _ := rawNew[0].(string)
+	if d.one("select id from audit where actor='qr-totp-u' and action='totp-recovery-regenerate'") == nil {
+		t.Fatalf("expected totp-recovery-regenerate audit entry")
+	}
+
+	// Login 2FA challenge: old unused code from initial set is rejected; new code (normalized lowercase without hyphen) succeeds once and decrements remaining to 9.
+	loginRec := callDrive("POST", "/api/v1/login", "", strings.NewReader(fmt.Sprintf(`{"username":"qr-totp-u","password":%q}`, synthPass)), jsonHdr)
+	if loginRec.Code != 202 {
+		t.Fatalf("login with totp enabled expected 202, got %d %s", loginRec.Code, loginRec.Body.String())
+	}
+	chID := decodeJSON(t, loginRec).s("challengeId")
+	if rec := callDrive("POST", "/api/v1/login/totp", "", strings.NewReader(fmt.Sprintf(`{"challengeId":%q,"code":%q}`, chID, initialCodes[1])), jsonHdr); rec.Code != 403 {
+		t.Fatalf("invalidated old recovery code expected 403, got %d", rec.Code)
+	}
+	normInput := strings.ToLower(strings.ReplaceAll(newCode0, "-", ""))
+	okLoginTotp := callDrive("POST", "/api/v1/login/totp", "", strings.NewReader(fmt.Sprintf(`{"challengeId":%q,"code":%q}`, chID, normInput)), jsonHdr)
+	if okLoginTotp.Code != 200 {
+		t.Fatalf("login/totp with regenerated recovery code expected 200, got %d %s", okLoginTotp.Code, okLoginTotp.Body.String())
+	}
+	loginUser := decodeJSON(t, okLoginTotp)
+	if !loginUser.b("recoveryUsed") || loginUser["recoveryCodesRemaining"] != float64(9) {
+		t.Fatalf("expected recoveryUsed=true and recoveryCodesRemaining=9, got %v", loginUser)
+	}
+	// Reusing the same new recovery code on a fresh login challenge must be rejected.
+	loginRec2 := callDrive("POST", "/api/v1/login", "", strings.NewReader(fmt.Sprintf(`{"username":"qr-totp-u","password":%q}`, synthPass)), jsonHdr)
+	if loginRec2.Code != 202 {
+		t.Fatalf("second login expected 202, got %d", loginRec2.Code)
+	}
+	chID2 := decodeJSON(t, loginRec2).s("challengeId")
+	if rec := callDrive("POST", "/api/v1/login/totp", "", strings.NewReader(fmt.Sprintf(`{"challengeId":%q,"code":%q}`, chID2, newCode0)), jsonHdr); rec.Code != 403 {
+		t.Fatalf("second use of same recovery code expected 403, got %d", rec.Code)
+	}
+
+	// 4. Disabling TOTP requires recent auth and works voluntarily for admin (D67), clearing recovery count to 0.
+	d.rows("update sessions set renewed=now()-interval '15 minutes' where uid='qr-totp-u'")
+	if rec := callDrive("DELETE", "/api/v1/totp", cookieU, nil, nil); rec.Code != 403 || decodeJSON(t, rec).s("code") != "reauth" {
+		t.Fatalf("stale DELETE /totp expected 403 reauth, got %d %s", rec.Code, rec.Body.String())
+	}
+	newCode1, _ := rawNew[1].(string)
+	if rec := callDrive("POST", "/api/v1/reauth", cookieU, strings.NewReader(fmt.Sprintf(`{"password":%q,"code":%q}`, synthPass, newCode1)), jsonHdr); rec.Code != 204 {
+		t.Fatalf("reauth before disable expected 204, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := callDrive("DELETE", "/api/v1/totp", cookieU, nil, nil); rec.Code != 204 {
+		t.Fatalf("DELETE /totp expected 204, got %d %s", rec.Code, rec.Body.String())
+	}
+	meOff := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieU, nil, nil))
+	if meOff.b("totp") || meOff["recoveryCodesRemaining"] != float64(0) {
+		t.Fatalf("expected totp=false and recoveryCodesRemaining=0 after disable, got %v", meOff)
+	}
+	if d.one("select id from audit where actor='qr-totp-u' and action='totp-disable'") == nil {
+		t.Fatalf("expected totp-disable audit entry")
+	}
+	// Login after disabling TOTP succeeds directly with 200 (no 2FA challenge).
+	if rec := callDrive("POST", "/api/v1/login", "", strings.NewReader(fmt.Sprintf(`{"username":"qr-totp-u","password":%q}`, synthPass)), jsonHdr); rec.Code != 200 {
+		t.Fatalf("login after disabling totp expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Share QR contract: created web URL & direct URL are distinct, never contain password, and revoked link copy fails 410.
+	upBody, upCT := multipartBody(t, "", "qr-demo.txt", []byte("synthetic share qr payload"))
+	upRec := callDrive("POST", "/api/v1/files", cookieU, upBody, map[string]string{"Content-Type": upCT})
+	if upRec.Code != 200 {
+		t.Fatalf("upload qr-demo.txt expected 200, got %d %s", upRec.Code, upRec.Body.String())
+	}
+	fileID := decodeJSON(t, upRec).s("id")
+	sharePass := "ShareSecret99"
+	linkRec := callDrive("POST", "/api/v1/links", cookieU, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"password":%q,"direct":true,"previewOnly":false}`, fileID, sharePass)), jsonHdr)
+	if linkRec.Code != 200 {
+		t.Fatalf("POST /links expected 200, got %d %s", linkRec.Code, linkRec.Body.String())
+	}
+	linkData := decodeJSON(t, linkRec)
+	linkID := linkData.s("id")
+	webURL := linkData.s("url")
+	directURL := linkData.s("directUrl")
+	if !strings.Contains(webURL, "/s/") || !strings.Contains(directURL, "/d/") || webURL == directURL {
+		t.Fatalf("expected distinct web (/s/) and direct (/d/) URLs, got web=%q direct=%q", webURL, directURL)
+	}
+	if strings.Contains(webURL, sharePass) || strings.Contains(directURL, sharePass) {
+		t.Fatalf("share URLs must never include share password")
+	}
+	copyRec := callDrive("POST", "/api/v1/links/"+linkID+"/copy", cookieU, strings.NewReader(`{}`), jsonHdr)
+	if copyRec.Code != 200 || copyRec.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("POST /links/{id}/copy expected 200 private no-store, got %d %v", copyRec.Code, copyRec.Header())
+	}
+	copyData := decodeJSON(t, copyRec)
+	if copyData.s("url") != webURL || copyData.s("directUrl") != directURL {
+		t.Fatalf("on-demand copy URL mismatch: got %v want web=%q direct=%q", copyData, webURL, directURL)
+	}
+	if rec := callDrive("DELETE", "/api/v1/links/"+linkID, cookieU, nil, nil); rec.Code != 204 {
+		t.Fatalf("DELETE /links/{id} expected 204, got %d", rec.Code)
+	}
+	revokedCopy := callDrive("POST", "/api/v1/links/"+linkID+"/copy", cookieU, strings.NewReader(`{}`), jsonHdr)
+	if revokedCopy.Code != 410 || decodeJSON(t, revokedCopy).has("url") {
+		t.Fatalf("revoked link copy expected 410 without url, got %d %s", revokedCopy.Code, revokedCopy.Body.String())
+	}
+}
+
+func TestTotpRotateAuthenticator(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	synthPass := "SynthRotatePass#2026!"
+	cookieMain := seedUserSession(d, "rot-u", "user", 64<<20)
+	d.rows("update users set password=$2 where id=$1", "rot-u", passwordOp(synthPass, ""))
+
+	// 1. Before TOTP is enabled: rotate start & confirm reject with 409 totp_not_enabled.
+	if rec := callDrive("POST", "/api/v1/totp/rotate/start", cookieMain, strings.NewReader(`{}`), jsonHdr); rec.Code != 409 || decodeJSON(t, rec).s("code") != "totp_not_enabled" {
+		t.Fatalf("rotate/start without totp expected 409 totp_not_enabled, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := callDrive("POST", "/api/v1/totp/rotate/confirm", cookieMain, strings.NewReader(`{"code":"123456"}`), jsonHdr); rec.Code != 409 || decodeJSON(t, rec).s("code") != "totp_not_enabled" {
+		t.Fatalf("rotate/confirm without totp expected 409 totp_not_enabled, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Enable initial TOTP at step s0 (valid across s0 and s0+1 even if a 30s boundary ticks).
+	start0 := decodeJSON(t, callDrive("POST", "/api/v1/totp/start", cookieMain, strings.NewReader(`{}`), jsonHdr))
+	oldSecret := start0.s("secret")
+	s0 := time.Now().Unix() / 30
+	oldInitCode := syntheticTOTPCode(t, oldSecret, s0)
+	confirm0 := decodeJSON(t, callDrive("POST", "/api/v1/totp/confirm", cookieMain, strings.NewReader(fmt.Sprintf(`{"code":%q}`, oldInitCode)), jsonHdr))
+	rawRecovery, _ := confirm0["recoveryCodes"].([]any)
+	if len(rawRecovery) != 10 {
+		t.Fatalf("expected 10 initial recovery codes, got %d", len(rawRecovery))
+	}
+	savedRecoveryCode, _ := rawRecovery[0].(string)
+	reauthRecoveryCode, _ := rawRecovery[1].(string)
+
+	// Seed a second active session to verify other sessions are revoked upon confirmed rotation.
+	otherTok := id()
+	d.rows("insert into sessions(id,digest,uid,method,agent,expires) values($1,$2,'rot-u','password','other-dev',now()+interval '1 hour')", id(), digest(otherTok))
+	cookieOther := seal(otherTok)
+
+	// 2. Stale recentAuth blocks rotate/start with 403 reauth.
+	d.rows("update sessions set renewed=now()-interval '15 minutes' where uid='rot-u'")
+	if rec := callDrive("POST", "/api/v1/totp/rotate/start", cookieMain, strings.NewReader(`{}`), jsonHdr); rec.Code != 403 || decodeJSON(t, rec).s("code") != "reauth" {
+		t.Fatalf("stale rotate/start expected 403 reauth, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Reauth using password + one recovery code -> remaining becomes 9 (preserved intact across rotation).
+	if rec := callDrive("POST", "/api/v1/reauth", cookieMain, strings.NewReader(fmt.Sprintf(`{"password":%q,"code":%q}`, synthPass, reauthRecoveryCode)), jsonHdr); rec.Code != 204 {
+		t.Fatalf("reauth expected 204, got %d %s", rec.Code, rec.Body.String())
+	}
+	preRotateRecoveryJSON := d.one("select recovery::text r from users where id='rot-u'").s("r")
+
+	// 3. Start rotation: pending challenge does NOT replace old secret; cancelling leaves old secret intact.
+	rot1Rec := callDrive("POST", "/api/v1/totp/rotate/start", cookieMain, strings.NewReader(`{}`), jsonHdr)
+	if rot1Rec.Code != 200 || rot1Rec.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("rotate/start expected 200 private no-store, got %d %v", rot1Rec.Code, rot1Rec.Header())
+	}
+	rot1 := decodeJSON(t, rot1Rec)
+	cancelSecret := rot1.s("secret")
+	if len(cancelSecret) != 32 || cancelSecret == oldSecret || !strings.Contains(rot1.s("uri"), "secret="+cancelSecret) {
+		t.Fatalf("invalid rotate/start payload")
+	}
+	if unseal(d.one("select totp from users where id='rot-u'").s("totp")) != oldSecret {
+		t.Fatalf("users.totp must stay old secret before confirmation")
+	}
+	// Cancel via DELETE /totp/rotate -> confirm must reject with 410 totp_rotate_expired; old secret untouched.
+	if rec := callDrive("DELETE", "/api/v1/totp/rotate", cookieMain, nil, nil); rec.Code != 204 {
+		t.Fatalf("DELETE /totp/rotate expected 204, got %d", rec.Code)
+	}
+	if rec := callDrive("POST", "/api/v1/totp/rotate/confirm", cookieMain, strings.NewReader(fmt.Sprintf(`{"code":%q}`, syntheticTOTPCode(t, cancelSecret, time.Now().Unix()/30))), jsonHdr); rec.Code != 410 || decodeJSON(t, rec).s("code") != "totp_rotate_expired" {
+		t.Fatalf("confirm after cancel expected 410 totp_rotate_expired, got %d %s", rec.Code, rec.Body.String())
+	}
+	if unseal(d.one("select totp from users where id='rot-u'").s("totp")) != oldSecret {
+		t.Fatalf("users.totp changed after cancelled rotation")
+	}
+
+	// 4. Start second rotation; before confirm, unconfirmed new secret fails login while old secret still succeeds.
+	rot2 := decodeJSON(t, callDrive("POST", "/api/v1/totp/rotate/start", cookieMain, strings.NewReader(`{}`), jsonHdr))
+	newSecret := rot2.s("secret")
+	if newSecret == oldSecret {
+		t.Fatalf("new rotated secret must differ from old secret")
+	}
+	preLogin := callDrive("POST", "/api/v1/login", "", strings.NewReader(fmt.Sprintf(`{"username":"rot-u","password":%q}`, synthPass)), jsonHdr)
+	if preLogin.Code != 202 {
+		t.Fatalf("pre-confirm login expected 202, got %d", preLogin.Code)
+	}
+	preCh := decodeJSON(t, preLogin).s("challengeId")
+	sPre := time.Now().Unix() / 30
+	if rec := callDrive("POST", "/api/v1/login/totp", "", strings.NewReader(fmt.Sprintf(`{"challengeId":%q,"code":%q}`, preCh, syntheticTOTPCode(t, newSecret, sPre))), jsonHdr); rec.Code != 403 {
+		t.Fatalf("unconfirmed new secret must be rejected at login, got %d", rec.Code)
+	}
+	oldLiveStep := s0 + 1
+	if sPre > oldLiveStep {
+		oldLiveStep = sPre
+	}
+	if rec := callDrive("POST", "/api/v1/login/totp", "", strings.NewReader(fmt.Sprintf(`{"challengeId":%q,"code":%q}`, preCh, syntheticTOTPCode(t, oldSecret, oldLiveStep))), jsonHdr); rec.Code != 200 {
+		t.Fatalf("old authenticator must remain valid before rotate confirmation, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Wrong code at rotate/confirm fails 403 and rolls back challenge deletion so valid code still works.
+	sRot := time.Now().Unix() / 30
+	newCodeConfirm := syntheticTOTPCode(t, newSecret, sRot)
+	badCode := "000000"
+	if badCode == newCodeConfirm || badCode == syntheticTOTPCode(t, newSecret, sRot+1) || badCode == syntheticTOTPCode(t, newSecret, sRot-1) {
+		badCode = "999999"
+	}
+	if rec := callDrive("POST", "/api/v1/totp/rotate/confirm", cookieMain, strings.NewReader(fmt.Sprintf(`{"code":%q}`, badCode)), jsonHdr); rec.Code != 403 {
+		t.Fatalf("wrong code at rotate/confirm expected 403, got %d", rec.Code)
+	}
+	if unseal(d.one("select totp from users where id='rot-u'").s("totp")) != oldSecret {
+		t.Fatalf("failed rotate/confirm must not modify users.totp")
+	}
+
+	// Timeout check: simulate expired challenge -> 410 totp_rotate_expired, then restore expiry to complete valid confirm.
+	d.rows("update challenges set expires=now()-interval '1 minute' where subject='rot-u' and purpose='totp-rotate'")
+	if rec := callDrive("POST", "/api/v1/totp/rotate/confirm", cookieMain, strings.NewReader(fmt.Sprintf(`{"code":%q}`, newCodeConfirm)), jsonHdr); rec.Code != 410 || decodeJSON(t, rec).s("code") != "totp_rotate_expired" {
+		t.Fatalf("expired rotate/confirm expected 410 totp_rotate_expired, got %d %s", rec.Code, rec.Body.String())
+	}
+	d.rows("update challenges set expires=now()+interval '10 minutes' where subject='rot-u' and purpose='totp-rotate'")
+
+	// Stale recentAuth blocks rotate/confirm with 403 reauth without modifying users.totp.
+	d.rows("update sessions set renewed=now()-interval '15 minutes' where uid='rot-u'")
+	if rec := callDrive("POST", "/api/v1/totp/rotate/confirm", cookieMain, strings.NewReader(fmt.Sprintf(`{"code":%q}`, newCodeConfirm)), jsonHdr); rec.Code != 403 || decodeJSON(t, rec).s("code") != "reauth" {
+		t.Fatalf("stale rotate/confirm expected 403 reauth, got %d %s", rec.Code, rec.Body.String())
+	}
+	d.rows("update sessions set renewed=now() where uid='rot-u'")
+
+	// 5. Confirm rotation with valid NEW authenticator code at sRot (valid at sRot and sRot+1).
+	okRotRec := callDrive("POST", "/api/v1/totp/rotate/confirm", cookieMain, strings.NewReader(fmt.Sprintf(`{"code":%q}`, newCodeConfirm)), jsonHdr)
+	if okRotRec.Code != 200 || okRotRec.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("rotate/confirm expected 200 private no-store, got %d %s", okRotRec.Code, okRotRec.Body.String())
+	}
+	okRot := decodeJSON(t, okRotRec)
+	if !okRot.b("totp") || okRot["recoveryCodesRemaining"] != float64(9) {
+		t.Fatalf("unexpected rotate/confirm body: %v", okRot)
+	}
+	// Verify DB swapped totp (encrypted, not plaintext), preserved recovery hashes verbatim, revoked other session, logged audit + notification.
+	afterRow := d.one("select totp,recovery::text r from users where id='rot-u'")
+	if afterRow.s("totp") == newSecret || unseal(afterRow.s("totp")) != newSecret {
+		t.Fatalf("expected users.totp sealed with new secret")
+	}
+	if afterRow.s("r") != preRotateRecoveryJSON {
+		t.Fatalf("expected unused recovery codes to be preserved across authenticator switch")
+	}
+	if rec := callDrive("GET", "/api/v1/me", cookieOther, nil, nil); rec.Code != 401 {
+		t.Fatalf("other session expected 401 after totp rotation, got %d", rec.Code)
+	}
+	if rec := callDrive("GET", "/api/v1/me", cookieMain, nil, nil); rec.Code != 200 {
+		t.Fatalf("current session must remain active after totp rotation, got %d", rec.Code)
+	}
+	if d.one("select id from audit where actor='rot-u' and action='totp-rotate'") == nil {
+		t.Fatalf("expected totp-rotate audit entry")
+	}
+	if d.one("select id from notifications where uid='rot-u' and message like '%更换%二次验证器%'") == nil {
+		t.Fatalf("expected totp-rotate security notification")
+	}
+
+	// 6. Post-rotation login: old secret rejected, replayed confirm code rejected, new secret at next step succeeds, preserved recovery code still works.
+	postLogin := callDrive("POST", "/api/v1/login", "", strings.NewReader(fmt.Sprintf(`{"username":"rot-u","password":%q}`, synthPass)), jsonHdr)
+	if postLogin.Code != 202 {
+		t.Fatalf("post-rotate login expected 202, got %d", postLogin.Code)
+	}
+	postCh := decodeJSON(t, postLogin).s("challengeId")
+	sPost := time.Now().Unix() / 30
+	if rec := callDrive("POST", "/api/v1/login/totp", "", strings.NewReader(fmt.Sprintf(`{"challengeId":%q,"code":%q}`, postCh, syntheticTOTPCode(t, oldSecret, sPost))), jsonHdr); rec.Code != 403 {
+		t.Fatalf("old authenticator code must be rejected after rotation, got %d", rec.Code)
+	}
+	if rec := callDrive("POST", "/api/v1/login/totp", "", strings.NewReader(fmt.Sprintf(`{"challengeId":%q,"code":%q}`, postCh, newCodeConfirm)), jsonHdr); rec.Code != 403 {
+		t.Fatalf("replayed confirm step code must be rejected after rotation, got %d", rec.Code)
+	}
+	if rec := callDrive("POST", "/api/v1/login/totp", "", strings.NewReader(fmt.Sprintf(`{"challengeId":%q,"code":%q}`, postCh, syntheticTOTPCode(t, newSecret, sPost+1))), jsonHdr); rec.Code != 200 {
+		t.Fatalf("new authenticator code expected 200 after rotation, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Existing unused recovery code remains valid after authenticator rotation (remaining 9 -> 8).
+	postLogin2 := callDrive("POST", "/api/v1/login", "", strings.NewReader(fmt.Sprintf(`{"username":"rot-u","password":%q}`, synthPass)), jsonHdr)
+	if postLogin2.Code != 202 {
+		t.Fatalf("second post-rotate login expected 202, got %d", postLogin2.Code)
+	}
+	recLogin := callDrive("POST", "/api/v1/login/totp", "", strings.NewReader(fmt.Sprintf(`{"challengeId":%q,"code":%q}`, decodeJSON(t, postLogin2).s("challengeId"), savedRecoveryCode)), jsonHdr)
+	if recLogin.Code != 200 || decodeJSON(t, recLogin)["recoveryCodesRemaining"] != float64(8) {
+		t.Fatalf("preserved recovery code expected 200 with remaining=8, got %d %s", recLogin.Code, recLogin.Body.String())
+	}
+}
+
+func TestLinkRoleExceptionsRemindersLockoutAndA3Stats(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	// 1. Verify links_004.sql migration registered at storage_revision=13 and idempotent.
+	if d.one("select v from storage_revision where v=13") == nil {
+		t.Fatal("expected storage_revision=13 for links_004.sql")
+	}
+	d.linksSchema()
+	if d.settings("links").n("remindDays") != 1 {
+		t.Fatalf("expected factory default remindDays=1, got %v", d.settings("links")["remindDays"])
+	}
+
+	cookieSuper := seedUserSession(d, "lnk-super", "superadmin", 64<<20)
+	cookieAdmin := seedUserSession(d, "lnk-admin", "admin", 64<<20)
+	cookieUser := seedUserSession(d, "lnk-user", "user", 64<<20)
+
+	upU, ctU := multipartBody(t, "", "user-doc.txt", []byte("synthetic user share payload"))
+	uFileID := decodeJSON(t, callDrive("POST", "/api/v1/files", cookieUser, upU, map[string]string{"Content-Type": ctU})).s("id")
+	upA, ctA := multipartBody(t, "", "admin-doc.txt", []byte("synthetic admin share payload"))
+	aFileID := decodeJSON(t, callDrive("POST", "/api/v1/files", cookieAdmin, upA, map[string]string{"Content-Type": ctA})).s("id")
+
+	// 2. Role exceptions (LNK-03 / ADM-03): site maxDays=30 allowPermanent=false; admin roleException maxDays=90 allowPermanent=true.
+	curCfg := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil))
+	patch1 := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
+		`{"version":%d,"values":{"defaultDays":7,"maxDays":30,"allowPermanent":false,"remindDays":1,"roleExceptions":{"admin":{"maxDays":90,"allowPermanent":true}}}}`,
+		int64(curCfg["version"].(float64)),
+	)), jsonHdr)
+	if patch1.Code != 200 {
+		t.Fatalf("save roleExceptions expected 200, got %d %s", patch1.Code, patch1.Body.String())
+	}
+	vAfter1 := int64(decodeJSON(t, patch1)["version"].(float64))
+
+	// Regular user is bound by global 30d / non-permanent; admin gets role exception (90d + permanent).
+	userMePol := M(decodeJSON(t, callDrive("GET", "/api/v1/me", cookieUser, nil, nil))["linkPolicy"].(map[string]any))
+	adminMePol := M(decodeJSON(t, callDrive("GET", "/api/v1/me", cookieAdmin, nil, nil))["linkPolicy"].(map[string]any))
+	if userMePol["maxDays"] != float64(30) || userMePol.b("allowPermanent") || userMePol.b("roleException") {
+		t.Fatalf("unexpected regular user linkPolicy: %v", userMePol)
+	}
+	if adminMePol["maxDays"] != float64(90) || !adminMePol.b("allowPermanent") || !adminMePol.b("roleException") {
+		t.Fatalf("unexpected admin linkPolicy: %v", adminMePol)
+	}
+	if r := callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"permanent":true}`, uFileID)), jsonHdr); r.Code != 403 {
+		t.Fatalf("user permanent link expected 403, got %d", r.Code)
+	}
+	exp60 := time.Now().UTC().Add(60 * 24 * time.Hour).Format(time.RFC3339)
+	if r := callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"expiresAt":%q}`, uFileID, exp60)), jsonHdr); r.Code != 400 {
+		t.Fatalf("user 60d link expected 400, got %d", r.Code)
+	}
+	exp25 := time.Now().UTC().Add(25 * 24 * time.Hour).Format(time.RFC3339)
+	uLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"expiresAt":%q}`, uFileID, exp25)), jsonHdr))
+	uLinkID := uLink.s("id")
+	aPermRec := callDrive("POST", "/api/v1/links", cookieAdmin, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"permanent":true}`, aFileID)), jsonHdr)
+	if aPermRec.Code != 200 {
+		t.Fatalf("admin permanent link under roleException expected 200, got %d %s", aPermRec.Code, aPermRec.Body.String())
+	}
+	aPermID := decodeJSON(t, aPermRec).s("id")
+	a60Rec := callDrive("POST", "/api/v1/links", cookieAdmin, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"expiresAt":%q}`, aFileID, exp60)), jsonHdr)
+	if a60Rec.Code != 200 {
+		t.Fatalf("admin 60d link under roleException expected 200, got %d %s", a60Rec.Code, a60Rec.Body.String())
+	}
+	a60ID := decodeJSON(t, a60Rec).s("id")
+
+	// 3. Tightening without shortenExisting preserves existing links; with shortenExisting=true shortens exceeding links per owner role and notifies owners.
+	patchNoShort := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
+		`{"version":%d,"values":{"defaultDays":7,"maxDays":10,"allowPermanent":false,"remindDays":1,"roleExceptions":{"admin":{"maxDays":45,"allowPermanent":false}}}}`,
+		vAfter1,
+	)), jsonHdr)
+	if patchNoShort.Code != 200 {
+		t.Fatalf("tighten without shortenExisting expected 200, got %d %s", patchNoShort.Code, patchNoShort.Body.String())
+	}
+	vAfter2 := int64(decodeJSON(t, patchNoShort)["version"].(float64))
+	if d.one("select expires from links where id=$1", aPermID).s("expires") != "" {
+		t.Fatal("default tighten without shortenExisting must not alter existing permanent link")
+	}
+	patchShort := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
+		`{"version":%d,"shortenExisting":true,"values":{"defaultDays":7,"maxDays":10,"allowPermanent":false,"remindDays":1,"roleExceptions":{"admin":{"maxDays":45,"allowPermanent":false}}}}`,
+		vAfter2,
+	)), jsonHdr)
+	if patchShort.Code != 200 {
+		t.Fatalf("tighten with shortenExisting expected 200, got %d %s", patchShort.Code, patchShort.Body.String())
+	}
+	shortData := decodeJSON(t, patchShort)
+	if shortData["shortenedCount"] != float64(3) || shortData["ownersNotified"] != float64(2) {
+		t.Fatalf("expected shortenedCount=3 ownersNotified=2, got %v", shortData)
+	}
+	if d.settings("links").has("shortenExisting") {
+		t.Fatal("one-shot shortenExisting must not be persisted into settings.vals")
+	}
+	uExpNew, _ := time.Parse(time.RFC3339Nano, d.one("select expires from links where id=$1", uLinkID).s("expires"))
+	aPermNew, _ := time.Parse(time.RFC3339Nano, d.one("select expires from links where id=$1", aPermID).s("expires"))
+	a60New, _ := time.Parse(time.RFC3339Nano, d.one("select expires from links where id=$1", a60ID).s("expires"))
+	nowCheck := time.Now().UTC()
+	if uExpNew.After(nowCheck.Add(10*24*time.Hour+time.Minute)) || aPermNew.IsZero() || aPermNew.After(nowCheck.Add(45*24*time.Hour+time.Minute)) || a60New.After(nowCheck.Add(45*24*time.Hour+time.Minute)) {
+		t.Fatalf("shortened expiries out of role bounds: user=%v adminPerm=%v admin60=%v", uExpNew, aPermNew, a60New)
+	}
+	if d.one("select id from notifications where uid='lnk-user' and message like '%收紧%'") == nil || d.one("select id from notifications where uid='lnk-admin' and message like '%收紧%'") == nil {
+		t.Fatal("expected in-app shortening notifications for both owners")
+	}
+	if d.one("select id from audit where action='links-tighten-existing'") == nil {
+		t.Fatal("expected links-tighten-existing audit entry")
+	}
+
+	// 4. Expiry reminder deduplication & re-arming after extend (LNK-03 / LNK-03.3).
+	d.rows("delete from notifications where uid='lnk-user'")
+	d.rows("update links set expires=now()+interval '12 hours',reminded_for=null where id=$1", uLinkID)
+	if sent1 := d.sendLinkExpiryReminders(); sent1 != 1 {
+		t.Fatalf("first reminder pass expected 1, got %d", sent1)
+	}
+	if sent2 := d.sendLinkExpiryReminders(); sent2 != 0 {
+		t.Fatalf("second reminder pass must deduplicate to 0, got %d", sent2)
+	}
+	if d.one("select count(*) n from notifications where uid='lnk-user' and message like '%到期%'").n("n") != 1 {
+		t.Fatal("expected exactly 1 expiry reminder notification after 2 worker passes")
+	}
+	// Extend link -> clears reminded_for; once the extended expiry enters the <1d window again, reminds once more.
+	extRec := callDrive("POST", "/api/v1/links/batch", cookieUser, strings.NewReader(fmt.Sprintf(`{"action":"extend","ids":[%q],"days":3}`, uLinkID)), jsonHdr)
+	if extRec.Code != 200 || len(decodeJSON(t, extRec)["succeeded"].([]any)) != 1 {
+		t.Fatalf("extend link expected 200 succeeded=1, got %d %s", extRec.Code, extRec.Body.String())
+	}
+	if d.one("select reminded_for from links where id=$1", uLinkID).s("reminded_for") != "" {
+		t.Fatal("extending link must clear reminded_for so future expiry reminds again")
+	}
+	d.rows("update links set expires=now()+interval '10 hours' where id=$1", uLinkID)
+	if sent3 := d.sendLinkExpiryReminders(); sent3 != 1 {
+		t.Fatalf("re-armed reminder pass expected 1, got %d", sent3)
+	}
+
+	// 5. Share password per-IP lockout (423 share_locked), captcha after 5 failures, owner notification, forged X-Forwarded-For immunity, and visitor isolation (LNK-04.1 / LNK-04.2).
+	sharePW := "LockoutPass#42"
+	pwLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"password":%q}`, uFileID, sharePW)), jsonHdr))
+	pwLinkID := pwLink.s("id")
+	pwTok := pwLink.s("token")
+
+	callFrom := func(remote, method, target, cookie string, body io.Reader, hdrs map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:8080"+target, body)
+		req.RemoteAddr = remote
+		if method != "GET" && method != "HEAD" && method != "OPTIONS" {
+			req.Header.Set("Origin", "http://127.0.0.1:8080")
+		}
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: "link", Value: cookie})
+		}
+		rec := httptest.NewRecorder()
+		serve(rec, req)
+		return rec
+	}
+
+	// Visitor V1 unlocks first and keeps 10-minute unlock cookie.
+	v1Unlock := callFrom("203.0.113.50:40001", "POST", "/api/v1/public/"+pwTok+"/unlock", "", strings.NewReader(fmt.Sprintf(`{"password":%q}`, sharePW)), jsonHdr)
+	if v1Unlock.Code != 204 {
+		t.Fatalf("V1 unlock expected 204, got %d %s", v1Unlock.Code, v1Unlock.Body.String())
+	}
+	var v1Cookie string
+	for _, ck := range v1Unlock.Result().Cookies() {
+		if ck.Name == "link" {
+			v1Cookie = ck.Value
+		}
+	}
+	if v1Cookie == "" {
+		t.Fatal("expected link unlock cookie for V1")
+	}
+
+	d.rows("delete from notifications where uid='lnk-user'")
+	// Attacker IP fails 5 times without captcha (forging X-Forwarded-For on every request).
+	for i := 1; i <= 5; i++ {
+		r := callFrom("198.51.100.77:50001", "POST", "/api/v1/public/"+pwTok+"/unlock", "", strings.NewReader(`{"password":"wrong-password"}`), map[string]string{
+			"Content-Type":    "application/json",
+			"X-Forwarded-For": fmt.Sprintf("10.0.0.%d", i),
+		})
+		if r.Code != 403 || decodeJSON(t, r).s("code") == "challenge_required" {
+			t.Fatalf("attempt %d expected plain 403 forbidden, got %d %s", i, r.Code, r.Body.String())
+		}
+	}
+	// Attempt 6 without captcha must demand challenge_required even with a new forged X-Forwarded-For.
+	r6NoCap := callFrom("198.51.100.77:50002", "POST", "/api/v1/public/"+pwTok+"/unlock", "", strings.NewReader(`{"password":"wrong-password"}`), map[string]string{
+		"Content-Type":    "application/json",
+		"X-Forwarded-For": "10.9.9.9",
+	})
+	if r6NoCap.Code != 403 || decodeJSON(t, r6NoCap).s("code") != "challenge_required" {
+		t.Fatalf("attempt 6 without captcha expected 403 challenge_required, got %d %s", r6NoCap.Code, r6NoCap.Body.String())
+	}
+	// Attempts 6..20 with valid synthetic image captcha + wrong password reach 20 failures -> lock 15 min & notify owner once.
+	for i := 6; i <= 20; i++ {
+		nonce := fmt.Sprintf("synth-unlock-nonce-%d", i)
+		ans := "ABCD"
+		d.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'image','unlock',$2,now()+interval '2 minutes')", digest(nonce), digest(nonce+ans))
+		r := callFrom("198.51.100.77:50003", "POST", "/api/v1/public/"+pwTok+"/unlock", "", strings.NewReader(fmt.Sprintf(`{"password":"wrong-password","nonce":%q,"answer":%q}`, nonce, ans)), map[string]string{
+			"Content-Type":    "application/json",
+			"X-Forwarded-For": fmt.Sprintf("10.1.0.%d", i),
+		})
+		if r.Code != 403 {
+			t.Fatalf("attempt %d expected 403, got %d %s", i, r.Code, r.Body.String())
+		}
+	}
+	// Attempt 21 from same attacker IP returns HTTP 423 share_locked with Retry-After and does not duplicate owner notice.
+	r21 := callFrom("198.51.100.77:50099", "POST", "/api/v1/public/"+pwTok+"/unlock", "", strings.NewReader(`{"password":"wrong-password"}`), map[string]string{
+		"Content-Type":    "application/json",
+		"X-Forwarded-For": "10.2.3.4",
+	})
+	if r21.Code != 423 || r21.Header().Get("Retry-After") == "" {
+		t.Fatalf("attempt 21 expected 423 with Retry-After, got %d hdr=%v body=%s", r21.Code, r21.Header(), r21.Body.String())
+	}
+	r21Data := decodeJSON(t, r21)
+	if r21Data.s("code") != "share_locked" || r21Data["retryAfterSeconds"].(float64) <= 0 {
+		t.Fatalf("unexpected 423 payload: %v", r21Data)
+	}
+	if d.one("select count(*) n from notifications where uid='lnk-user' and message like '%暂时锁定%'").n("n") != 1 {
+		t.Fatal("expected exactly 1 share password lock notification to link owner")
+	}
+	if d.one("select id from audit where action='share-password-lock' and target=$1", pwLinkID) == nil {
+		t.Fatal("expected share-password-lock audit entry")
+	}
+	// Already-verified visitor V1 and unrelated IP V2 remain completely unaffected by attacker's IP lock.
+	if r := callFrom("203.0.113.50:40009", "GET", "/api/v1/public/"+pwTok, v1Cookie, nil, nil); r.Code != 200 {
+		t.Fatalf("already-verified visitor expected 200 despite attacker lockout, got %d", r.Code)
+	}
+	if r := callFrom("203.0.113.88:50002", "POST", "/api/v1/public/"+pwTok+"/unlock", "", strings.NewReader(fmt.Sprintf(`{"password":%q}`, sharePW)), jsonHdr); r.Code != 204 {
+		t.Fatalf("unrelated visitor IP expected 204 unlock, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 6. A3 per-minute access peak aggregation, honest offline geo unknown status, and CSV consistency (LNK-08).
+	peakM1 := "2026-12-27T10:15:10Z"
+	peakM2 := "2026-12-27T10:16:05Z"
+	for i := 0; i < 4; i++ {
+		d.rows("insert into visits(link,action,file,file_name,owner,ip,agent,created) values($1,'view',$2,'user-doc.txt','lnk-user','203.0.113.10','Firefox',$3::timestamptz)", uLinkID, uFileID, peakM1)
+	}
+	d.rows("insert into visits(link,action,file,file_name,owner,ip,agent,created) values($1,'download',$2,'user-doc.txt','lnk-user','203.0.113.11','Chrome',$3::timestamptz)", uLinkID, uFileID, peakM2)
+
+	visRes := decodeJSON(t, callDrive("GET", "/api/v1/admin/visits?linkId="+url.QueryEscape(uLinkID)+"&limit=50", cookieAdmin, nil, nil))
+	pk := M(visRes["peakSummary"].(map[string]any))
+	gs := M(visRes["geoStatus"].(map[string]any))
+	gList := visRes["geoSummary"].([]any)
+	if pk["totalVisits"] != float64(5) || pk.s("peakMinute") != "2026-12-27T10:15:00Z" || pk["peakCount"] != float64(4) || pk.b("writeSideCoalescingEnabled") {
+		t.Fatalf("unexpected A3 peakSummary: %v", pk)
+	}
+	if gs.b("available") || gs.s("source") != "none" || len(gList) != 1 || M(gList[0].(map[string]any)).s("region") != "unknown" || M(gList[0].(map[string]any))["count"] != float64(5) {
+		t.Fatalf("unexpected A3 geoStatus/geoSummary: gs=%v list=%v", gs, gList)
+	}
+	visItems := visRes["items"].([]any)
+	for _, raw := range visItems {
+		if M(raw.(map[string]any)).s("region") != "unknown" {
+			t.Fatalf("expected region=unknown on visit row, got %v", raw)
+		}
+	}
+	csvRec := callDrive("GET", "/api/v1/admin/visits/export?linkId="+url.QueryEscape(uLinkID), cookieSuper, nil, nil)
+	csvRows, err := csv.NewReader(strings.NewReader(csvRec.Body.String())).ReadAll()
+	if err != nil || len(csvRows) != 6 || csvRows[0][10] != "region" || csvRows[1][10] != "unknown" {
+		t.Fatalf("unexpected admin visits CSV region column err=%v rows=%v", err, csvRows)
+	}
+	ownCSV := callDrive("GET", "/api/v1/links/"+uLinkID+"/visits/export", cookieUser, nil, nil)
+	ownRows, err := csv.NewReader(strings.NewReader(ownCSV.Body.String())).ReadAll()
+	if err != nil || len(ownRows) != 6 || ownRows[0][7] != "region" || ownRows[1][7] != "unknown" {
+		t.Fatalf("unexpected owner visits CSV region column err=%v rows=%v", err, ownRows)
+	}
+}
+
+func TestTrustedLocalProxyVisitorIsolationAndStats(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	cookieSuper := seedUserSession(d, "px-super", "superadmin", 64<<20)
+	cookieUser := seedUserSession(d, "px-user", "user", 64<<20)
+	up, ct := multipartBody(t, "", "proxy-doc.txt", []byte("synthetic proxy visitor payload"))
+	fileID := decodeJSON(t, callDrive("POST", "/api/v1/files", cookieUser, up, map[string]string{"Content-Type": ct})).s("id")
+
+	pubLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, fileID)), jsonHdr))
+	pubLinkID, pubTok := pubLink.s("id"), pubLink.s("token")
+	sharePW := "ProxyLock#2026"
+	pwLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"password":%q}`, fileID, sharePW)), jsonHdr))
+	pwLinkID, pwTok := pwLink.s("id"), pwLink.s("token")
+
+	callAs := func(remote, method, target, sessCookie, linkCookie string, body io.Reader, xff []string, extra map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:8080"+target, body)
+		req.RemoteAddr = remote
+		if method != "GET" && method != "HEAD" && method != "OPTIONS" {
+			req.Header.Set("Origin", "http://127.0.0.1:8080")
+		}
+		for _, v := range xff {
+			req.Header.Add("X-Forwarded-For", v)
+		}
+		for k, v := range extra {
+			req.Header.Set(k, v)
+		}
+		if sessCookie != "" {
+			req.AddCookie(&http.Cookie{Name: "drive", Value: sessCookie})
+		}
+		if linkCookie != "" {
+			req.AddCookie(&http.Cookie{Name: "link", Value: linkCookie})
+		}
+		rec := httptest.NewRecorder()
+		serve(rec, req)
+		return rec
+	}
+
+	// 1. Default direct mode (DRIVE_TRUST_LOCAL_PROXY unset): ignore X-Forwarded-For even from loopback.
+	t.Setenv("DRIVE_TRUST_LOCAL_PROXY", "")
+	diagOff := decodeJSON(t, callAs("127.0.0.1:41001", "GET", "/api/v1/admin/diagnose?check=headers", cookieSuper, "", nil, []string{"198.51.100.9"}, nil))
+	if diagOff.s("remoteAddr") != "127.0.0.1" || diagOff.s("clientIp") != "127.0.0.1" || diagOff.b("trustedProxyConfigured") || diagOff.s("trustedProxyScope") != "none" || diagOff.b("clientIpFromProxy") {
+		t.Fatalf("direct default diagnose mismatch: %v", diagOff)
+	}
+	if r := callAs("127.0.0.1:41001", "GET", "/api/v1/public/"+pubTok, "", "", nil, []string{"198.51.100.9"}, nil); r.Code != 200 {
+		t.Fatalf("direct default public view expected 200, got %d", r.Code)
+	}
+
+	// 2. Enable in-stack loopback proxy trust (DRIVE_TRUST_LOCAL_PROXY=1).
+	t.Setenv("DRIVE_TRUST_LOCAL_PROXY", "1")
+	for _, name := range ignoredEnvSwitches() {
+		if name == "DRIVE_TRUST_LOCAL_PROXY" {
+			t.Fatal("DRIVE_TRUST_LOCAL_PROXY must be recognized in knownDriveEnv")
+		}
+	}
+	diagOn := decodeJSON(t, callAs("127.0.0.1:41002", "GET", "/api/v1/admin/diagnose?check=headers", cookieSuper, "", nil, []string{"203.0.113.10"}, nil))
+	if diagOn.s("remoteAddr") != "127.0.0.1" || diagOn.s("clientIp") != "203.0.113.10" || !diagOn.b("trustedProxyConfigured") || diagOn.s("trustedProxyScope") != "local_loopback_only" || !diagOn.b("clientIpFromProxy") || diagOn.b("ambiguousForwarded") || diagOn.b("forwardedForInvalid") {
+		t.Fatalf("trusted local proxy diagnose mismatch: %v", diagOn)
+	}
+
+	// 3. Same-proxy visitor isolation & exact LNK-04 timing (failure #20 activates lock + 403; attempt #21 first returns 423 + wait time).
+	d.rows("delete from notifications where uid='px-user'")
+	for i := 1; i <= 5; i++ {
+		r := callAs("127.0.0.1:42001", "POST", "/api/v1/public/"+pwTok+"/unlock", "", "", strings.NewReader(`{"password":"wrong"}`), []string{"198.51.100.20"}, jsonHdr)
+		if r.Code != 403 || decodeJSON(t, r).s("code") == "challenge_required" {
+			t.Fatalf("proxied attempt %d expected plain 403, got %d %s", i, r.Code, r.Body.String())
+		}
+	}
+	r6 := callAs("127.0.0.1:42002", "POST", "/api/v1/public/"+pwTok+"/unlock", "", "", strings.NewReader(`{"password":"wrong"}`), []string{"198.51.100.20"}, jsonHdr)
+	if r6.Code != 403 || decodeJSON(t, r6).s("code") != "challenge_required" {
+		t.Fatalf("proxied attempt 6 without captcha expected 403 challenge_required, got %d %s", r6.Code, r6.Body.String())
+	}
+	for i := 6; i <= 20; i++ {
+		nonce := fmt.Sprintf("px-unlock-nonce-%d", i)
+		ans := "WXYZ"
+		d.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'image','unlock',$2,now()+interval '2 minutes')", digest(nonce), digest(nonce+ans))
+		r := callAs("127.0.0.1:42003", "POST", "/api/v1/public/"+pwTok+"/unlock", "", "", strings.NewReader(fmt.Sprintf(`{"password":"wrong","nonce":%q,"answer":%q}`, nonce, ans)), []string{"198.51.100.20"}, jsonHdr)
+		if r.Code != 403 {
+			t.Fatalf("proxied attempt %d expected 403 (lock activates on 20th; 423 starts at 21st), got %d %s", i, r.Code, r.Body.String())
+		}
+	}
+	if d.one("select count(*) n from notifications where uid='px-user' and message like '%暂时锁定%'").n("n") != 1 {
+		t.Fatal("expected single owner notification upon 20th failure lock activation")
+	}
+	if d.one("select count(*) n from audit where action='share-password-lock' and target=$1", pwLinkID).n("n") != 1 {
+		t.Fatal("expected share-password-lock audit entry upon 20th failure")
+	}
+	r21 := callAs("127.0.0.1:42004", "POST", "/api/v1/public/"+pwTok+"/unlock", "", "", strings.NewReader(`{"password":"wrong"}`), []string{"198.51.100.20"}, jsonHdr)
+	if r21.Code != 423 || r21.Header().Get("Retry-After") == "" {
+		t.Fatalf("proxied attempt 21 expected 423 with Retry-After, got %d hdr=%v body=%s", r21.Code, r21.Header(), r21.Body.String())
+	}
+	r21Data := decodeJSON(t, r21)
+	sec, ok := r21Data["retryAfterSeconds"].(float64)
+	if r21Data.s("code") != "share_locked" || !ok || sec < 1 || sec > 900 {
+		t.Fatalf("unexpected proxied 423 payload: %v", r21Data)
+	}
+	if d.one("select count(*) n from notifications where uid='px-user' and message like '%暂时锁定%'").n("n") != 1 {
+		t.Fatal("attempt 21 must not duplicate owner lock notification")
+	}
+	// Distinct visitor behind SAME 127.0.0.1 proxy (both another subnet and same /24 IPv4 LAN, plus IPv6 via ::1) remain unlocked.
+	for _, xffIP := range []string{"203.0.113.10", "198.51.100.21"} {
+		if r := callAs("127.0.0.1:42005", "POST", "/api/v1/public/"+pwTok+"/unlock", "", "", strings.NewReader(fmt.Sprintf(`{"password":%q}`, sharePW)), []string{xffIP}, jsonHdr); r.Code != 204 {
+			t.Fatalf("unrelated visitor %s behind same proxy expected 204 unlock, got %d %s", xffIP, r.Code, r.Body.String())
+		}
+	}
+	if r := callAs("[::1]:42006", "POST", "/api/v1/public/"+pwTok+"/unlock", "", "", strings.NewReader(fmt.Sprintf(`{"password":%q}`, sharePW)), []string{"2001:db8:abcd:1234::5"}, jsonHdr); r.Code != 204 {
+		t.Fatalf("IPv6 visitor via ::1 proxy expected 204 unlock, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 4. A3 visit logs, IP truncation, CSV consistency, and rejection of external/multi-value X-Forwarded-For.
+	if r := callAs("127.0.0.1:41002", "GET", "/api/v1/public/"+pubTok, "", "", nil, []string{"203.0.113.10"}, nil); r.Code != 200 {
+		t.Fatalf("proxied pre-truncation view expected 200, got %d", r.Code)
+	}
+	linkCfg := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil))
+	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"truncateIp":true}}`, int64(linkCfg["version"].(float64)))), jsonHdr); r.Code != 200 {
+		t.Fatalf("enable links.truncateIp expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callAs("127.0.0.1:41003", "GET", "/api/v1/public/"+pubTok, "", "", nil, []string{"203.0.113.55"}, nil); r.Code != 200 {
+		t.Fatalf("proxied truncated IPv4 view expected 200, got %d", r.Code)
+	}
+	if r := callAs("[::1]:41004", "GET", "/api/v1/public/"+pubTok, "", "", nil, []string{"2001:db8:abcd:1234::5"}, nil); r.Code != 200 {
+		t.Fatalf("proxied truncated IPv6 view expected 200, got %d", r.Code)
+	}
+	// Non-loopback external peer MUST NOT be trusted even when DRIVE_TRUST_LOCAL_PROXY=1.
+	diagExt := decodeJSON(t, callAs("192.0.2.5:50001", "GET", "/api/v1/admin/diagnose?check=headers", cookieSuper, "", nil, []string{"10.0.0.99"}, nil))
+	if diagExt.s("clientIp") != "192.0.2.5" || diagExt.b("clientIpFromProxy") {
+		t.Fatalf("external non-loopback peer must not be trusted: %v", diagExt)
+	}
+	if r := callAs("192.0.2.5:50001", "GET", "/api/v1/public/"+pubTok, "", "", nil, []string{"10.0.0.99"}, nil); r.Code != 200 {
+		t.Fatalf("external peer view expected 200, got %d", r.Code)
+	}
+	// Comma-chained and multi-line X-Forwarded-For from loopback MUST be rejected (fall back to 127.0.0.1).
+	diagComma := decodeJSON(t, callAs("127.0.0.1:50002", "GET", "/api/v1/admin/diagnose?check=headers", cookieSuper, "", nil, []string{"10.0.0.88, 203.0.113.99"}, nil))
+	if diagComma.s("clientIp") != "127.0.0.1" || diagComma.b("clientIpFromProxy") || !diagComma.b("forwardedForInvalid") || !diagComma.b("ambiguousForwarded") {
+		t.Fatalf("comma-chained XFF must fall back to loopback peer and flag invalid: %v", diagComma)
+	}
+	diagMulti := decodeJSON(t, callAs("127.0.0.1:50003", "GET", "/api/v1/admin/diagnose?check=headers", cookieSuper, "", nil, []string{"10.0.0.77", "203.0.113.77"}, nil))
+	if diagMulti.s("clientIp") != "127.0.0.1" || diagMulti.b("clientIpFromProxy") || !diagMulti.b("forwardedForInvalid") || !diagMulti.b("ambiguousForwarded") {
+		t.Fatalf("multi-header XFF must fall back to loopback peer and flag invalid: %v", diagMulti)
+	}
+	if r := callAs("127.0.0.1:50002", "GET", "/api/v1/public/"+pubTok, "", "", nil, []string{"10.0.0.88, 203.0.113.99"}, nil); r.Code != 200 {
+		t.Fatalf("comma-chained XFF view expected 200, got %d", r.Code)
+	}
+
+	visItems := decodeJSON(t, callDrive("GET", "/api/v1/admin/visits?linkId="+url.QueryEscape(pubLinkID)+"&limit=20", cookieSuper, nil, nil))["items"].([]any)
+	wantIPs := []string{"127.0.0.0/24", "192.0.2.0/24", "2001:db8:abcd::/48", "203.0.113.0/24", "203.0.113.10", "127.0.0.1"}
+	if len(visItems) != len(wantIPs) {
+		t.Fatalf("expected %d visits on pubLink, got %d: %v", len(wantIPs), len(visItems), visItems)
+	}
+	csvRec := callDrive("GET", "/api/v1/admin/visits/export?linkId="+url.QueryEscape(pubLinkID), cookieSuper, nil, nil)
+	csvRows, err := csv.NewReader(strings.NewReader(csvRec.Body.String())).ReadAll()
+	if err != nil || len(csvRows) != len(wantIPs)+1 {
+		t.Fatalf("proxy visits CSV mismatch err=%v rows=%d", err, len(csvRows))
+	}
+	for i, want := range wantIPs {
+		got := M(visItems[i].(map[string]any)).s("ip")
+		if got != want || csvRows[i+1][7] != want {
+			t.Fatalf("visit[%d] expected IP %q in UI and CSV, got ui=%q csv=%q", i, want, got, csvRows[i+1][7])
+		}
+	}
+
+	// 5. Audit IP under trusted local proxy respects audit.truncateIp (use fresh /24 subnet unaffected by step 3 peer count).
+	audCfg := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/audit", cookieSuper, nil, nil))
+	if r := callAs("127.0.0.1:41010", "PATCH", "/api/v1/admin/settings/audit", cookieSuper, "", strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"truncateIp":true}}`, int64(audCfg["version"].(float64)))), []string{"203.0.113.33"}, jsonHdr); r.Code != 200 {
+		t.Fatalf("enable audit.truncateIp expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callAs("127.0.0.1:41011", "POST", "/api/v1/login", "", "", strings.NewReader(`{"username":"px-user","password":"WrongPassword-123!"}`), []string{"203.0.113.44"}, jsonHdr); r.Code != 401 {
+		t.Fatalf("proxied failed login expected 401, got %d %s", r.Code, r.Body.String())
+	}
+	audItems := decodeJSON(t, callDrive("GET", "/api/v1/admin/audit?action=authentication-failed&limit=5", cookieSuper, nil, nil))["items"].([]any)
+	if len(audItems) == 0 || M(audItems[0].(map[string]any)).s("ip") != "203.0.113.0/24" {
+		t.Fatalf("expected truncated proxied audit IP 203.0.113.0/24, got %v", audItems)
+	}
+}
+
+func TestLegalScheduledPublishHistoryAndTermsConsent(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	// 1. Verify pages_002.sql migration registered at storage_revision=14 and idempotent.
+	if d.one("select v from storage_revision where v=14") == nil {
+		t.Fatal("expected storage_revision=14 for pages_002.sql")
+	}
+	d.rows("BEGIN")
+	d.pagesSchema()
+	d.rows("COMMIT")
+
+	cookieSuper := seedUserSession(d, "leg-super", "superadmin", 64<<20)
+	cookieAdmin := seedUserSession(d, "leg-admin", "admin", 64<<20)
+	cookieLegacy := seedUserSession(d, "leg-legacy", "user", 64<<20)
+
+	// Legacy & admin-created accounts must keep acceptedTermsVersion unset (never inferred).
+	adminMade := decodeJSON(t, callDrive("POST", "/api/v1/admin/users", cookieSuper, strings.NewReader(`{"username":"leg-adm-user","password":"ValidPass#2026","role":"user"}`), jsonHdr))
+	if adminMade.has("acceptedTermsVersion") || adminMade.has("acceptedTermsAt") {
+		t.Fatalf("admin-created user must not fabricate terms consent: %v", adminMade)
+	}
+	legMe := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieLegacy, nil, nil))
+	if legMe.has("acceptedTermsVersion") || legMe.has("acceptedTermsAt") {
+		t.Fatalf("legacy user must not infer terms consent: %v", legMe)
+	}
+
+	// Enable public registration without approval to test public + invite signup consent recording.
+	authCfg := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/auth", cookieSuper, nil, nil))
+	if r := callDrive("PATCH", "/api/v1/admin/settings/auth", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"registration":true,"approval":false}}`, int64(authCfg["version"].(float64)))), jsonHdr); r.Code != 200 {
+		t.Fatalf("enable registration expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	regUser := func(username, invite, termsLang string, termsVer int64) M {
+		nonce := "reg-nonce-" + username
+		ans := "ABCD"
+		d.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'image','register',$2,now()+interval '2 minutes')", digest(nonce), digest(nonce+ans))
+		payload := M{"username": username, "password": "ValidPass#2026", "nonce": nonce, "answer": ans, "termsLang": termsLang, "termsVersion": termsVer}
+		if invite != "" {
+			payload["invite"] = invite
+		}
+		rec := callDrive("POST", "/api/v1/register", "", strings.NewReader(jsonStr(payload)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("register %s expected 200, got %d %s", username, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+
+	// 2. Public registration before formal terms publish records version=0 (built-in generic notice) + actual time + language.
+	uV0 := regUser("reg-v0", "", "ja", 0)
+	if !uV0.has("acceptedTermsVersion") || uV0["acceptedTermsVersion"] != float64(0) || uV0.s("acceptedTermsLang") != "ja" || uV0.s("acceptedTermsAt") == "" {
+		t.Fatalf("pre-publish signup consent mismatch: %v", uV0)
+	}
+
+	// 3. Immediate publish of terms v1 -> immutable page_versions row -> public history & invite registration records v1.
+	pub1 := callDrive("PUT", "/api/v1/admin/pages/terms", cookieSuper, strings.NewReader(`{"titles":{"zh":"服务条款","en":"Terms of Service"},"bodies":{"zh":"第一版条款正文","en":"Terms v1 body"},"version":0,"notify":false}`), jsonHdr)
+	if pub1.Code != 200 || decodeJSON(t, pub1)["version"] != float64(1) {
+		t.Fatalf("publish terms v1 expected 200 v1, got %d %s", pub1.Code, pub1.Body.String())
+	}
+	// Published page_versions row must be immutable at DB trigger level.
+	mutBlocked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				mutBlocked = true
+			}
+		}()
+		d.rows("update page_versions set body='tampered' where slug='terms' and version=1")
+	}()
+	if !mutBlocked {
+		t.Fatal("expected DB immutability trigger to block UPDATE on published page_versions")
+	}
+	// about/operator do not expose public version history or accept scheduled effectiveAt.
+	if r := callDrive("GET", "/api/v1/pages/about/history", "", nil, nil); r.Code != 404 {
+		t.Fatalf("about/history expected 404, got %d", r.Code)
+	}
+	if r := callDrive("GET", "/api/v1/pages/operator/history", "", nil, nil); r.Code != 404 {
+		t.Fatalf("operator/history expected 404, got %d", r.Code)
+	}
+	futureISO := time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339)
+	if r := callDrive("PUT", "/api/v1/admin/pages/about", cookieSuper, strings.NewReader(fmt.Sprintf(`{"titles":{"zh":"关于"},"bodies":{"zh":"正文"},"version":0,"effectiveAt":%q}`, futureISO)), jsonHdr); r.Code != 400 {
+		t.Fatalf("scheduling about expected 400, got %d", r.Code)
+	}
+	if r := callDrive("PUT", "/api/v1/admin/pages/terms", cookieSuper, strings.NewReader(`{"titles":{"zh":"条款"},"bodies":{"zh":"过去时间"},"version":1,"effectiveAt":"2020-01-01T00:00:00Z"}`), jsonHdr); r.Code != 400 || decodeJSON(t, r).s("code") != "invalid_effective_at" {
+		t.Fatalf("past effectiveAt expected 400 invalid_effective_at, got %d %s", r.Code, r.Body.String())
+	}
+
+	// Invite registration records currently effective v1.
+	invTok := decodeJSON(t, callDrive("POST", "/api/v1/admin/invites", cookieSuper, strings.NewReader(`{}`), jsonHdr)).s("token")
+	uV1 := regUser("reg-v1", invTok, "en", 1)
+	if uV1["acceptedTermsVersion"] != float64(1) || uV1.s("acceptedTermsLang") != "en" || uV1.s("acceptedTermsAt") == "" {
+		t.Fatalf("invite signup during v1 expected acceptedTermsVersion=1, got %v", uV1)
+	}
+
+	// 4. Schedule future terms v2: zero leak on public/history/ordinary-admin, live v1 preserved, signup still records v1 & actual time.
+	d.rows("delete from notifications")
+	schedBody := fmt.Sprintf(`{"titles":{"zh":"服务条款 v2","en":"Terms v2"},"bodies":{"zh":"FUTURE_V2_SECRET_ZH","en":"FUTURE_V2_SECRET_EN"},"version":1,"notify":true,"effectiveAt":%q}`, futureISO)
+	sc1 := callDrive("PUT", "/api/v1/admin/pages/terms", cookieSuper, strings.NewReader(schedBody), jsonHdr)
+	if sc1.Code != 200 {
+		t.Fatalf("schedule terms v2 expected 200, got %d %s", sc1.Code, sc1.Body.String())
+	}
+	sc1Data := decodeJSON(t, sc1)
+	if sc1Data["version"] != float64(1) || sc1Data["scheduled"] == nil || M(sc1Data["scheduled"].(map[string]any))["version"] != float64(2) {
+		t.Fatalf("scheduled admin view mismatch: %v", sc1Data)
+	}
+	// Public /pages/terms shows live v1 + upcoming date ONLY (zero unreleased text).
+	pubWhileSched := callDrive("GET", "/api/v1/pages/terms", "", nil, nil)
+	if pubWhileSched.Code != 200 || strings.Contains(pubWhileSched.Body.String(), "FUTURE_V2_SECRET") {
+		t.Fatalf("public /pages/terms leaked scheduled body: %d %s", pubWhileSched.Code, pubWhileSched.Body.String())
+	}
+	pubWhileData := decodeJSON(t, pubWhileSched)
+	if pubWhileData["version"] != float64(1) || pubWhileData["upcoming"] == nil || M(pubWhileData["upcoming"].(map[string]any))["version"] != float64(2) {
+		t.Fatalf("public upcoming metadata mismatch: %v", pubWhileData)
+	}
+	// Public history & version endpoint MUST NOT leak scheduled v2.
+	histWhile := callDrive("GET", "/api/v1/pages/terms/history", "", nil, nil)
+	if histWhile.Code != 200 || strings.Contains(histWhile.Body.String(), "FUTURE_V2_SECRET") || len(decodeJSON(t, histWhile)["items"].([]any)) != 1 {
+		t.Fatalf("public history leaked scheduled version: %d %s", histWhile.Code, histWhile.Body.String())
+	}
+	if r := callDrive("GET", "/api/v1/pages/terms/versions/2", "", nil, nil); r.Code != 404 {
+		t.Fatalf("unreleased scheduled version 2 expected 404, got %d %s", r.Code, r.Body.String())
+	}
+	// Ordinary admin MUST NOT see unreleased scheduled body.
+	admWhile := callDrive("GET", "/api/v1/admin/pages/terms", cookieAdmin, nil, nil)
+	if admWhile.Code != 200 || strings.Contains(admWhile.Body.String(), "FUTURE_V2_SECRET") || decodeJSON(t, admWhile)["scheduled"] != nil {
+		t.Fatalf("ordinary admin must not see unreleased scheduled body: %s", admWhile.Body.String())
+	}
+	if d.one("select count(*) n from notifications where message like '%新版本已生效%'").n("n") != 0 {
+		t.Fatal("scheduling future version must not notify users before effective time")
+	}
+	// Duplicate schedule or immediate publish while scheduled returns 409 scheduled_exists.
+	if r := callDrive("PUT", "/api/v1/admin/pages/terms", cookieSuper, strings.NewReader(`{"titles":{"zh":"冲突"},"bodies":{"zh":"冲突"},"version":1}`), jsonHdr); r.Code != 409 || decodeJSON(t, r).s("code") != "scheduled_exists" {
+		t.Fatalf("publish while scheduled expected 409 scheduled_exists, got %d %s", r.Code, r.Body.String())
+	}
+	// Registration while v2 is scheduled still records v1 AND actual signup time (before scheduled effectiveAt).
+	uDuringSched := regUser("reg-during-sched", "", "zh", 1)
+	if uDuringSched["acceptedTermsVersion"] != float64(1) {
+		t.Fatalf("signup during pending v2 must record effective v1, got %v", uDuringSched)
+	}
+	accAt, err := time.Parse(time.RFC3339Nano, uDuringSched.s("acceptedTermsAt"))
+	schedAt, err2 := time.Parse(time.RFC3339, futureISO)
+	if err != nil || err2 != nil || !accAt.Before(schedAt) {
+		t.Fatalf("acceptedTermsAt must record actual signup time (not future effectiveAt): acc=%v sched=%v err=%v/%v", accAt, schedAt, err, err2)
+	}
+
+	// Cancel schedule (ordinary admin forbidden; superadmin succeeds -> 204), then reschedule v2 cleanly with no version gap.
+	if r := callDrive("DELETE", "/api/v1/admin/pages/terms/schedule", cookieAdmin, nil, nil); r.Code != 403 {
+		t.Fatalf("ordinary admin cancel schedule expected 403, got %d", r.Code)
+	}
+	if r := callDrive("DELETE", "/api/v1/admin/pages/terms/schedule", cookieSuper, nil, nil); r.Code != 204 {
+		t.Fatalf("superadmin cancel schedule expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	if decodeJSON(t, callDrive("GET", "/api/v1/pages/terms", "", nil, nil)).has("upcoming") {
+		t.Fatal("cancelled schedule must clear public upcoming banner")
+	}
+	if r := callDrive("PUT", "/api/v1/admin/pages/terms", cookieSuper, strings.NewReader(schedBody), jsonHdr); r.Code != 200 || M(decodeJSON(t, r)["scheduled"].(map[string]any))["version"] != float64(2) {
+		t.Fatalf("reschedule after cancel expected clean v2, got %d %s", r.Code, r.Body.String())
+	}
+	// Save a newer unpublished private draft for v3; activating v2 must preserve it without leaking publicly.
+	if r := callDrive("PATCH", "/api/v1/admin/pages/terms", cookieSuper, strings.NewReader(`{"titles":{"zh":"v3草稿"},"bodies":{"zh":"PRIVATE_V3_DRAFT"}}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("draft while scheduled expected 200, got %d", r.Code)
+	}
+
+	// 5. Simulate reaching scheduled effective_at -> automatic activation, single notification, immutable history [v2, v1], no forced re-consent.
+	d.rows("update page_versions set effective_at=now()-interval '2 seconds' where slug='terms' and state='scheduled'")
+	pubAfterDue := callDrive("GET", "/api/v1/pages/terms?lang=en", "", nil, nil)
+	if pubAfterDue.Code != 200 || strings.Contains(pubAfterDue.Body.String(), "PRIVATE_V3_DRAFT") {
+		t.Fatalf("activated /pages/terms failed or leaked private draft: %d %s", pubAfterDue.Code, pubAfterDue.Body.String())
+	}
+	afterData := decodeJSON(t, pubAfterDue)
+	if afterData["version"] != float64(2) || afterData.s("body") != "FUTURE_V2_SECRET_EN" || afterData.has("upcoming") || afterData["historyCount"] != float64(2) {
+		t.Fatalf("scheduled activation mismatch: %v", afterData)
+	}
+	// Repeated worker activation is strictly idempotent (zero duplicate notifications).
+	d.rows("BEGIN")
+	d.rows("select pg_advisory_xact_lock(915277)")
+	if extraAct := d.activateDueScheduledPages(); extraAct != 0 {
+		t.Fatalf("expected 0 extra activations on second pass, got %d", extraAct)
+	}
+	d.rows("COMMIT")
+	if d.one("select count(*) n from notifications where uid=$1 and message like '%新版本已生效%'", uV1.s("id")).n("n") != 1 {
+		t.Fatal("expected exactly 1 in-app activation notification for existing user")
+	}
+	if decodeJSON(t, callDrive("GET", "/api/v1/admin/pages/terms", cookieSuper, nil, nil))["draft"] == nil {
+		t.Fatal("activating scheduled v2 must preserve newer private v3 draft")
+	}
+	// Public history now lists [v2, v1], and v1 remains verbatim accessible.
+	histAfter := decodeJSON(t, callDrive("GET", "/api/v1/pages/terms/history", "", nil, nil))["items"].([]any)
+	if len(histAfter) != 2 || M(histAfter[0].(map[string]any))["version"] != float64(2) || M(histAfter[1].(map[string]any))["version"] != float64(1) {
+		t.Fatalf("unexpected public history after v2 activation: %v", histAfter)
+	}
+	v1Arch := decodeJSON(t, callDrive("GET", "/api/v1/pages/terms/versions/1?lang=zh", "", nil, nil))
+	if v1Arch["version"] != float64(1) || v1Arch.s("body") != "第一版条款正文" || v1Arch.b("isCurrent") {
+		t.Fatalf("archived v1 mismatch: %v", v1Arch)
+	}
+	// Existing v1 user keeps acceptedTermsVersion=1 and can still log in freely (no forced re-consent or account lock).
+	loginV1 := callDrive("POST", "/api/v1/login", "", strings.NewReader(`{"username":"reg-v1","password":"ValidPass#2026"}`), jsonHdr)
+	if loginV1.Code != 200 || decodeJSON(t, loginV1)["acceptedTermsVersion"] != float64(1) {
+		t.Fatalf("existing v1 user login must remain unobstructed with original version=1, got %d %s", loginV1.Code, loginV1.Body.String())
+	}
+	// New user registering after v2 activation records acceptedTermsVersion=2.
+	uV2 := regUser("reg-v2", "", "zh", 2)
+	if uV2["acceptedTermsVersion"] != float64(2) || uV2.s("acceptedTermsLang") != "zh" {
+		t.Fatalf("post-v2 signup expected acceptedTermsVersion=2, got %v", uV2)
+	}
+
+	// 6. Snapshot & restore preserves page_versions and accepted_terms_* faithfully without fabricating legacy consent.
+	bkDir := filepath.Join(t.TempDir(), "bk-legv14")
+	if err := os.MkdirAll(bkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(bkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRIVE_BACKUP", bkDir)
+	d.rows("BEGIN")
+	d.snapshot("snaplegv14")
+	d.rows("COMMIT")
+	if inspectSnapshot("snaplegv14", nil, "") < 0 {
+		t.Fatal("inspectSnapshot snaplegv14 failed")
+	}
+	// Legacy pre-v14 user snapshot row missing accepted_terms_* normalizes accepted_terms_lang="" without inferring version.
+	legSnap := filepath.Join(bkDir, "snapuserv13")
+	if err := os.MkdirAll(legSnap, 0700); err != nil {
+		t.Fatal(err)
+	}
+	legUserLine := seal(jsonStr(M{"Table": "users", "Row": M{"id": "old-u1", "username": "old-u1", "display_name": "Old", "email": "", "verified": false, "password": "x", "role": "user", "status": "active", "quota": 1024, "preferences": M{}, "totp": "", "last_step": -1, "recovery": []any{}, "created": "2026-12-01T00:00:00Z"}})) + "\n"
+	if err := os.WriteFile(filepath.Join(legSnap, "manifest"), []byte(legUserLine), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legSnap, "seal"), []byte(seal("snapuserv13:"+fmt.Sprintf("%x", sha256.Sum256([]byte(legUserLine))))), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var normUser M
+	inspectSnapshotAssets("snapuserv13", func(r snapshotRow) { normUser = M(decode(r.Row).(map[string]any)) }, "")
+	if !normUser.has("accepted_terms_lang") || normUser.s("accepted_terms_lang") != "" || normUser.has("accepted_terms_version") {
+		t.Fatalf("legacy user snapshot normalization must keep accepted_terms_version absent and lang empty: %v", normUser)
+	}
+
+	// Restore snaplegv14 into simulated empty DB and verify page_versions + users consent fidelity.
+	d.rows("truncate users, files, blobs, packs, pack_entries, packed_staging, garbage, uploads, upload_receipts, versions, favorites, recent, shares, links, link_ranges, visits, traffic, changes, audit, history, notifications, sessions, challenges, login_attempts, identities, protocol_rules, site_assets, pages, page_versions cascade")
+	d.rows("BEGIN")
+	d.restoreSnapshot("snaplegv14")
+	d.rows("COMMIT")
+	if d.one("select count(*) n from page_versions where slug='terms' and state='published'").n("n") != 2 {
+		t.Fatal("restored snapshot must retain both immutable published terms versions")
+	}
+	if d.one("select accepted_terms_version from users where id='leg-legacy'").has("accepted_terms_version") {
+		t.Fatal("restored legacy user must still have NULL accepted_terms_version")
+	}
+	if d.one("select accepted_terms_version from users where username='reg-v2'").n("accepted_terms_version") != 2 {
+		t.Fatal("restored reg-v2 user must preserve accepted_terms_version=2")
+	}
+}
+
+func TestRegisterTermsVersionChangeConsistency(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	cookieSuper := seedUserSession(d, "tvc-super", "superadmin", 64<<20)
+	setPublicReg := func(enabled bool) {
+		cfg := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/auth", cookieSuper, nil, nil))
+		body := fmt.Sprintf(`{"version":%d,"values":{"registration":%v,"approval":false}}`, int64(cfg["version"].(float64)), enabled)
+		if r := callDrive("PATCH", "/api/v1/admin/settings/auth", cookieSuper, strings.NewReader(body), jsonHdr); r.Code != 200 {
+			t.Fatalf("set registration=%v expected 200, got %d %s", enabled, r.Code, r.Body.String())
+		}
+	}
+	setPublicReg(true)
+
+	seedCaptcha := func(tag string) (string, string) {
+		nonce := "tvc-nonce-" + tag
+		ans := "WXYZ"
+		d.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'image','register',$2,now()+interval '2 minutes')", digest(nonce), digest(nonce+ans))
+		return nonce, ans
+	}
+	postRegister := func(payload M, withCaptcha string) *httptest.ResponseRecorder {
+		p := M{}
+		for k, v := range payload {
+			p[k] = v
+		}
+		if withCaptcha != "" {
+			nonce, ans := seedCaptcha(withCaptcha)
+			p["nonce"] = nonce
+			p["answer"] = ans
+		}
+		return callDrive("POST", "/api/v1/register", "", strings.NewReader(jsonStr(p)), jsonHdr)
+	}
+
+	// 1. Pre-publish baseline: GET /site exposes termsVersion=0; malformed/missing termsVersion rejected without creating user.
+	if s := decodeJSON(t, callDrive("GET", "/api/v1/site", "", nil, nil)); s["termsVersion"] != float64(0) {
+		t.Fatalf("GET /site pre-publish expected termsVersion=0, got %v", s["termsVersion"])
+	}
+	for _, badBody := range []string{
+		`{"username":"bad-neg","password":"ValidPass#2026","termsVersion":-1}`,
+		`{"username":"bad-str","password":"ValidPass#2026","termsVersion":"0"}`,
+		`{"username":"bad-null","password":"ValidPass#2026","termsVersion":null}`,
+	} {
+		if r := callDrive("POST", "/api/v1/register", "", strings.NewReader(badBody), jsonHdr); r.Code != 400 {
+			t.Fatalf("malformed termsVersion %s expected 400, got %d %s", badBody, r.Code, r.Body.String())
+		}
+	}
+	if r := postRegister(M{"username": "missing-ver", "password": "ValidPass#2026", "termsLang": "zh"}, "miss-ver"); r.Code != 409 {
+		t.Fatalf("omitted termsVersion expected 409 terms_updated, got %d %s", r.Code, r.Body.String())
+	} else {
+		body := decodeJSON(t, r)
+		if body.s("code") != "terms_updated" || body["currentTermsVersion"] != float64(0) || body.has("submittedTermsVersion") {
+			t.Fatalf("omitted termsVersion body mismatch: %v", body)
+		}
+	}
+	if d.one("select id from users where username='missing-ver'") != nil {
+		t.Fatal("omitted termsVersion must not create user")
+	}
+
+	// 2. Immediate publish v0 -> v1 during open public registration form: stale termsVersion=0 rejected both pre-captcha and post-captcha.
+	if r := callDrive("PUT", "/api/v1/admin/pages/terms", cookieSuper, strings.NewReader(`{"titles":{"zh":"服务条款 v1","en":"Terms v1"},"bodies":{"zh":"条款一","en":"Terms one"},"version":0,"notify":false}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("publish terms v1 expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if s := decodeJSON(t, callDrive("GET", "/api/v1/site", "", nil, nil)); s["termsVersion"] != float64(1) {
+		t.Fatalf("GET /site after v1 expected termsVersion=1, got %v", s["termsVersion"])
+	}
+	// Pre-captcha check (no nonce) fails fast with 409 terms_updated so user does not waste captcha on stale terms.
+	if r := postRegister(M{"username": "pub-v0-stale", "password": "ValidPass#2026", "termsVersion": 0, "termsLang": "en"}, ""); r.Code != 409 {
+		t.Fatalf("pre-captcha stale v0 expected 409, got %d %s", r.Code, r.Body.String())
+	} else if b := decodeJSON(t, r); b.s("code") != "terms_updated" || b["currentTermsVersion"] != float64(1) || b["submittedTermsVersion"] != float64(0) || b.s("effectiveAt") == "" {
+		t.Fatalf("pre-captcha stale v0 response mismatch: %v", b)
+	}
+	// Post-captcha in-transaction check rejects stale v0 and creates no user.
+	if r := postRegister(M{"username": "pub-v0-stale", "password": "ValidPass#2026", "termsVersion": 0, "termsLang": "en"}, "v0-stale"); r.Code != 409 {
+		t.Fatalf("post-captcha stale v0 expected 409, got %d %s", r.Code, r.Body.String())
+	} else if b := decodeJSON(t, r); b.s("code") != "terms_updated" || b["currentTermsVersion"] != float64(1) || b["submittedTermsVersion"] != float64(0) {
+		t.Fatalf("post-captcha stale v0 response mismatch: %v", b)
+	}
+	if d.one("select id from users where username='pub-v0-stale'") != nil {
+		t.Fatal("stale v0 registration must not create user")
+	}
+	// Explicit resubmission with confirmed termsVersion=1 succeeds.
+	okV1 := postRegister(M{"username": "pub-v0-stale", "password": "ValidPass#2026", "termsVersion": 1, "termsLang": "en"}, "v1-ok")
+	if okV1.Code != 200 {
+		t.Fatalf("confirmed v1 registration expected 200, got %d %s", okV1.Code, okV1.Body.String())
+	}
+	if u := decodeJSON(t, okV1); u["acceptedTermsVersion"] != float64(1) || u.s("acceptedTermsLang") != "en" {
+		t.Fatalf("confirmed v1 user consent mismatch: %v", u)
+	}
+
+	// 3. Scheduled v2: cannot be accepted early while still future; once effective_at <= now() (even before worker activates it),
+	// submitting stale termsVersion=1 is rejected atomically without creating user or leaking duplicate notifications.
+	futureISO := time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339)
+	schedV2 := fmt.Sprintf(`{"titles":{"zh":"服务条款 v2"},"bodies":{"zh":"定时新版条款 v2"},"version":1,"notify":true,"effectiveAt":%q}`, futureISO)
+	if r := callDrive("PUT", "/api/v1/admin/pages/terms", cookieSuper, strings.NewReader(schedV2), jsonHdr); r.Code != 200 {
+		t.Fatalf("schedule v2 expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if r := postRegister(M{"username": "early-v2", "password": "ValidPass#2026", "termsVersion": 2, "termsLang": "zh"}, "early-v2"); r.Code != 409 {
+		t.Fatalf("accepting future scheduled v2 early expected 409, got %d %s", r.Code, r.Body.String())
+	} else if b := decodeJSON(t, r); b.s("code") != "terms_updated" || b["currentTermsVersion"] != float64(1) || b["submittedTermsVersion"] != float64(2) {
+		t.Fatalf("future v2 mismatch response: %v", b)
+	}
+	d.rows("delete from notifications")
+	d.rows("update page_versions set effective_at=now()-interval '2 seconds' where slug='terms' and state='scheduled'")
+	// Submit with v1 right after scheduled v2 became due (worker has NOT run yet).
+	if r := postRegister(M{"username": "pub-sched-race", "password": "ValidPass#2026", "termsVersion": 1, "termsLang": "zh"}, "sched-v1"); r.Code != 409 {
+		t.Fatalf("stale v1 after due scheduled v2 expected 409, got %d %s", r.Code, r.Body.String())
+	} else if b := decodeJSON(t, r); b.s("code") != "terms_updated" || b["currentTermsVersion"] != float64(2) || b["submittedTermsVersion"] != float64(1) {
+		t.Fatalf("due scheduled v2 rejection mismatch: %v", b)
+	}
+	if d.one("select id from users where username='pub-sched-race'") != nil {
+		t.Fatal("stale v1 after due scheduled v2 must not create user")
+	}
+	if d.one("select count(*) n from notifications where message like '%新版本已生效%'").n("n") != 0 {
+		t.Fatal("rolled-back 409 registration must not commit premature activation notifications")
+	}
+	// Visitor views new terms (GET /pages/terms activates v2) and explicitly resubmits with termsVersion=2.
+	if p2 := decodeJSON(t, callDrive("GET", "/api/v1/pages/terms", "", nil, nil)); p2["version"] != float64(2) {
+		t.Fatalf("GET /pages/terms after due expected v2, got %v", p2)
+	}
+	okV2 := postRegister(M{"username": "pub-sched-race", "password": "ValidPass#2026", "termsVersion": 2, "termsLang": "zh"}, "sched-v2-ok")
+	if okV2.Code != 200 || decodeJSON(t, okV2)["acceptedTermsVersion"] != float64(2) {
+		t.Fatalf("resubmit with confirmed v2 expected 200 v2, got %d %s", okV2.Code, okV2.Body.String())
+	}
+
+	// 4. Invite registration with public registration closed:
+	// (a) closed public registration still returns 403 even with stale termsVersion & no captcha;
+	// (b) immediate publish v2 -> v3 rejects stale invite submit with 409 WITHOUT consuming invite token, allowing retry with v3;
+	// (c) due scheduled v3 -> v4 rejects stale invite submit with 409 WITHOUT consuming invite token, and retry with v4 atomically activates v4 + creates user + consumes invite.
+	setPublicReg(false)
+	if r := postRegister(M{"username": "closed-pub", "password": "ValidPass#2026", "termsVersion": 0}, ""); r.Code != 403 {
+		t.Fatalf("closed public registration with stale termsVersion expected 403, got %d %s", r.Code, r.Body.String())
+	}
+
+	invImmediate := decodeJSON(t, callDrive("POST", "/api/v1/admin/invites", cookieSuper, strings.NewReader(`{}`), jsonHdr)).s("token")
+	if r := callDrive("PUT", "/api/v1/admin/pages/terms", cookieSuper, strings.NewReader(`{"titles":{"zh":"服务条款 v3"},"bodies":{"zh":"立即发布 v3"},"version":2,"notify":false}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("publish terms v3 expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if r := postRegister(M{"username": "inv-imm-user", "password": "ValidPass#2026", "invite": invImmediate, "termsVersion": 2, "termsLang": "ja"}, "inv-imm-stale"); r.Code != 409 {
+		t.Fatalf("invite submit with stale v2 after immediate v3 expected 409, got %d %s", r.Code, r.Body.String())
+	} else if b := decodeJSON(t, r); b.s("code") != "terms_updated" || b["currentTermsVersion"] != float64(3) || b["submittedTermsVersion"] != float64(2) {
+		t.Fatalf("invite immediate v3 mismatch response: %v", b)
+	}
+	if d.one("select id from users where username='inv-imm-user'") != nil {
+		t.Fatal("stale invite submit must not create user")
+	}
+	if d.one("select subject from challenges where digest=$1 and purpose='invite'", digest(invImmediate)) == nil {
+		t.Fatal("409 terms_updated must roll back and preserve single-use invite token")
+	}
+	okInvV3 := postRegister(M{"username": "inv-imm-user", "password": "ValidPass#2026", "invite": invImmediate, "termsVersion": 3, "termsLang": "ja"}, "inv-imm-ok")
+	if okInvV3.Code != 200 {
+		t.Fatalf("invite retry with confirmed v3 expected 200, got %d %s", okInvV3.Code, okInvV3.Body.String())
+	}
+	if u := decodeJSON(t, okInvV3); u["acceptedTermsVersion"] != float64(3) || u.s("acceptedTermsLang") != "ja" {
+		t.Fatalf("invite confirmed v3 consent mismatch: %v", u)
+	}
+	if d.one("select subject from challenges where digest=$1 and purpose='invite'", digest(invImmediate)) != nil {
+		t.Fatal("successful invite signup must consume invite token")
+	}
+
+	invSched := decodeJSON(t, callDrive("POST", "/api/v1/admin/invites", cookieSuper, strings.NewReader(`{}`), jsonHdr)).s("token")
+	schedV4 := fmt.Sprintf(`{"titles":{"zh":"服务条款 v4"},"bodies":{"zh":"定时发布 v4"},"version":3,"notify":false,"effectiveAt":%q}`, futureISO)
+	if r := callDrive("PUT", "/api/v1/admin/pages/terms", cookieSuper, strings.NewReader(schedV4), jsonHdr); r.Code != 200 {
+		t.Fatalf("schedule terms v4 expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	d.rows("update page_versions set effective_at=now()-interval '2 seconds' where slug='terms' and state='scheduled'")
+	if r := postRegister(M{"username": "inv-sched-user", "password": "ValidPass#2026", "invite": invSched, "termsVersion": 3, "termsLang": "en"}, "inv-sched-stale"); r.Code != 409 {
+		t.Fatalf("invite submit with stale v3 after due scheduled v4 expected 409, got %d %s", r.Code, r.Body.String())
+	} else if b := decodeJSON(t, r); b.s("code") != "terms_updated" || b["currentTermsVersion"] != float64(4) || b["submittedTermsVersion"] != float64(3) {
+		t.Fatalf("invite scheduled v4 mismatch response: %v", b)
+	}
+	if d.one("select subject from challenges where digest=$1 and purpose='invite'", digest(invSched)) == nil {
+		t.Fatal("409 on due scheduled v4 must preserve invite token")
+	}
+	// Retry directly with confirmed termsVersion=4 atomically activates due v4, consumes invite, and creates user with v4.
+	okInvV4 := postRegister(M{"username": "inv-sched-user", "password": "ValidPass#2026", "invite": invSched, "termsVersion": 4, "termsLang": "en"}, "inv-sched-ok")
+	if okInvV4.Code != 200 {
+		t.Fatalf("invite retry with confirmed v4 expected 200, got %d %s", okInvV4.Code, okInvV4.Body.String())
+	}
+	if u := decodeJSON(t, okInvV4); u["acceptedTermsVersion"] != float64(4) || u.s("acceptedTermsLang") != "en" {
+		t.Fatalf("invite confirmed v4 consent mismatch: %v", u)
+	}
+	if d.one("select version from pages where slug='terms'").n("version") != 4 {
+		t.Fatal("atomic invite registration retry must commit due scheduled v4 activation")
+	}
+	if d.one("select subject from challenges where digest=$1 and purpose='invite'", digest(invSched)) != nil {
+		t.Fatal("successful scheduled v4 invite signup must consume invite token")
+	}
+}
+
+func TestAboutPageAndPerformanceSettingsClosure(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	cookieSuper := seedUserSession(d, "cls-super", "superadmin", 64<<20)
+	cookieAdmin := seedUserSession(d, "cls-admin", "admin", 64<<20)
+
+	// 1. About page fixed info: official GitHub URL only, AGPL-3.0-only, offline flags false, no source/download wording,
+	// and UPD-03 per-language non-substitution (missing en keeps built-in instead of falling back to zh).
+	pubAbout := callDrive("PUT", "/api/v1/admin/pages/about", cookieSuper, strings.NewReader(`{"titles":{"zh":"关于测试站"},"bodies":{"zh":"仅中文关于正文，联系{contact}。"},"version":0,"notify":false}`), jsonHdr)
+	if pubAbout.Code != 200 {
+		t.Fatalf("publish zh-only about expected 200, got %d %s", pubAbout.Code, pubAbout.Body.String())
+	}
+	zhAboutRec := callDrive("GET", "/api/v1/pages/about?lang=zh", "", nil, nil)
+	if zhAboutRec.Code != 200 {
+		t.Fatalf("GET /pages/about?lang=zh expected 200, got %d", zhAboutRec.Code)
+	}
+	lowerZh := strings.ToLower(zhAboutRec.Body.String())
+	if strings.Contains(lowerZh, "/source") || strings.Contains(lowerZh, "download") {
+		t.Fatalf("about response must not contain source/download wording: %s", zhAboutRec.Body.String())
+	}
+	zhAbout := decodeJSON(t, zhAboutRec)
+	fixed := M(zhAbout["fixed"].(map[string]any))
+	if fixed.s("projectUrl") != "https://github.com/IwasakiYouko/UntitledDrive" || fixed.s("license") != "AGPL-3.0-only" || fixed.b("repoSyncEnabled") || fixed.b("autoUpdateEnabled") {
+		t.Fatalf("about fixed info mismatch: %v", fixed)
+	}
+	if zhAbout.s("body") != "仅中文关于正文，联系{contact}。" || zhAbout.s("bodyLang") != "zh" {
+		t.Fatalf("zh about body mismatch: %v", zhAbout)
+	}
+	enAbout := decodeJSON(t, callDrive("GET", "/api/v1/pages/about?lang=en", "", nil, nil))
+	if enAbout.s("body") != "" || enAbout.s("bodyLang") != "" || enAbout.b("fallback") {
+		t.Fatalf("UPD-03 about en must not substitute zh text when en is unpublished: %v", enAbout)
+	}
+
+	// 2. Redundant settings/hardware section does not exist (404), A11 /admin/hardware stays active,
+	// and PATCH /admin/settings/performance rejects invalid incoming key "hardware" while preserving
+	// existing hardwareProfile and legacy stored fields through save & A10 history restore.
+	if r := callDrive("GET", "/api/v1/admin/settings/hardware", cookieSuper, nil, nil); r.Code != 404 {
+		t.Fatalf("GET /admin/settings/hardware expected 404, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/settings/hardware", cookieSuper, strings.NewReader(`{"version":1,"values":{"workers":2}}`), jsonHdr); r.Code != 404 {
+		t.Fatalf("PATCH /admin/settings/hardware expected 404, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("GET", "/api/v1/admin/hardware", cookieAdmin, nil, nil); r.Code != 200 {
+		t.Fatalf("GET /admin/hardware for admin expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("GET", "/api/v1/admin/settings/performance", cookieAdmin, nil, nil); r.Code != 403 {
+		t.Fatalf("GET /admin/settings/performance for ordinary admin expected 403, got %d", r.Code)
+	}
+
+	// Seed a legacy extra field + valid hardwareProfile into settings.performance to prove compatibility without deleting existing data.
+	d.rows(`update settings set vals=vals||'{"legacyCustomNote":"keep-me","hardwareProfile":{"profileId":"conservative_fallback"}}'::jsonb where section='performance'`)
+	perfCur := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/performance", cookieSuper, nil, nil))
+	perfVer := int64(perfCur["version"].(float64))
+
+	if r := callDrive("PATCH", "/api/v1/admin/settings/performance", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"workers":2,"hardware":"bogus"}}`, perfVer)), jsonHdr); r.Code != 400 {
+		t.Fatalf("PATCH /admin/settings/performance with invalid key 'hardware' expected 400, got %d %s", r.Code, r.Body.String())
+	}
+	okPerf := callDrive("PATCH", "/api/v1/admin/settings/performance", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"workers":3}}`, perfVer)), jsonHdr)
+	if okPerf.Code != 200 {
+		t.Fatalf("PATCH /admin/settings/performance valid workers expected 200, got %d %s", okPerf.Code, okPerf.Body.String())
+	}
+	savedVals := M(decodeJSON(t, okPerf)["values"].(map[string]any))
+	if savedVals["workers"] != float64(3) || savedVals.s("legacyCustomNote") != "keep-me" || savedVals["hardwareProfile"] == nil {
+		t.Fatalf("valid performance save must preserve hardwareProfile and legacy keys: %v", savedVals)
+	}
+
+	// Verify A10 settings history diff & restore for performance keeps legacy fields intact and passes validation.
+	histList := decodeJSON(t, callDrive("GET", "/api/v1/admin/history?section=performance&limit=5", cookieSuper, nil, nil))["items"].([]any)
+	if len(histList) == 0 {
+		t.Fatal("expected performance history entry after PATCH")
+	}
+	hid := M(histList[0].(map[string]any)).s("id")
+	hPrev := decodeJSON(t, callDrive("GET", "/api/v1/admin/history/"+hid, cookieSuper, nil, nil))
+	if !hPrev.b("valid") || hPrev["currentVersion"] != float64(perfVer+1) {
+		t.Fatalf("performance history preview expected valid=true, got %v", hPrev)
+	}
+	resPerf := callDrive("POST", "/api/v1/admin/history/"+hid+"/restore", cookieSuper, strings.NewReader(fmt.Sprintf(`{"expectedVersion":%d}`, perfVer+1)), jsonHdr)
+	if resPerf.Code != 200 {
+		t.Fatalf("performance history restore expected 200, got %d %s", resPerf.Code, resPerf.Body.String())
+	}
+	restoredVals := M(decodeJSON(t, resPerf)["values"].(map[string]any))
+	if restoredVals["workers"] != float64(1) || restoredVals.s("legacyCustomNote") != "keep-me" || restoredVals["hardwareProfile"] == nil {
+		t.Fatalf("restored performance settings must preserve legacy data and hardwareProfile: %v", restoredVals)
+	}
+}
+
+type testSSEFrame struct {
+	event string
+	id    string
+	data  string
+}
+
+func startSSEClient(t *testing.T, srvURL, path, cookie, lastEventID string) (<-chan testSSEFrame, *http.Response, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, "GET", srvURL+path, nil)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	if cookie != "" {
+		req.AddCookie(&http.Cookie{Name: "drive", Value: cookie})
+	}
+	if lastEventID != "" {
+		req.Header.Set("Last-Event-ID", lastEventID)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	ch := make(chan testSSEFrame, 32)
+	go func() {
+		defer close(ch)
+		defer resp.Body.Close()
+		sc := bufio.NewScanner(resp.Body)
+		var cur testSSEFrame
+		for sc.Scan() {
+			line := sc.Text()
+			if line == "" {
+				if cur.event != "" || cur.data != "" || cur.id != "" {
+					ch <- cur
+					cur = testSSEFrame{}
+				}
+				continue
+			}
+			if strings.HasPrefix(line, ":") {
+				continue
+			}
+			if v, ok := strings.CutPrefix(line, "event:"); ok {
+				cur.event = strings.TrimSpace(v)
+			} else if v, ok := strings.CutPrefix(line, "id:"); ok {
+				cur.id = strings.TrimSpace(v)
+			} else if v, ok := strings.CutPrefix(line, "data:"); ok {
+				if cur.data != "" {
+					cur.data += "\n"
+				}
+				cur.data += strings.TrimSpace(v)
+			}
+		}
+	}()
+	return ch, resp, cancel
+}
+
+func readSSEFrame(t *testing.T, ch <-chan testSSEFrame, timeout time.Duration) (testSSEFrame, bool) {
+	t.Helper()
+	select {
+	case f, ok := <-ch:
+		return f, ok
+	case <-time.After(timeout):
+		return testSSEFrame{}, false
+	}
+}
+
+func TestNotificationRealtimeStreamAndIsolation(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	srv := httptest.NewServer(http.HandlerFunc(serve))
+	defer srv.Close()
+	t.Setenv("DRIVE_ORIGIN", srv.URL)
+
+	cookieSuper := seedUserSession(d, "ntf-super", "superadmin", 64<<20)
+	cookieA := seedUserSession(d, "ntf-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "ntf-b", "user", 64<<20)
+	cookieAdmin := seedUserSession(d, "ntf-adm", "admin", 64<<20)
+	d.rows("update users set email='ntf-a@example.test',verified=true where id='ntf-a'")
+	d.rows("update users set email='ntf-b@example.test',verified=true where id='ntf-b'")
+
+	// 1. Unauthenticated / cross-site / non-GET requests rejected without opening SSE stream.
+	if r := callDrive("GET", "/api/v1/notifications/stream", "", nil, nil); r.Code != 401 {
+		t.Fatalf("unauthenticated SSE expected 401, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("GET", "/api/v1/notifications/stream", cookieA, nil, map[string]string{"Sec-Fetch-Site": "cross-site"}); r.Code != 403 {
+		t.Fatalf("cross-site SSE expected 403, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/notifications/stream", cookieA, strings.NewReader(`{}`), jsonHdr); r.Code != 405 {
+		t.Fatalf("POST SSE expected 405, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 2. Open concurrent SSE streams for A and B; verify headers, no slots/DB tx held, and sessions.seen unchanged.
+	d.rows("update sessions set seen=now()-interval '5 minutes' where uid='ntf-adm'")
+	admSeenBefore := d.one("select seen from sessions where uid='ntf-adm'").s("seen")
+
+	chA, respA, cancelA := startSSEClient(t, srv.URL, "/api/v1/notifications/stream", cookieA, "")
+	defer cancelA()
+	if respA.StatusCode != 200 || !strings.HasPrefix(respA.Header.Get("Content-Type"), "text/event-stream") || respA.Header.Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("unexpected SSE headers for A: status=%d ct=%q xab=%q", respA.StatusCode, respA.Header.Get("Content-Type"), respA.Header.Get("X-Accel-Buffering"))
+	}
+	readyA, ok := readSSEFrame(t, chA, 3*time.Second)
+	if !ok || readyA.event != "ready" {
+		t.Fatalf("expected ready event for A, got ok=%v frame=%+v", ok, readyA)
+	}
+	readyAMap := M(decode([]byte(readyA.data)).(map[string]any))
+	if readyAMap.s("uid") != "ntf-a" || readyAMap.s("role") != "user" || readyAMap.n("unread") != 0 {
+		t.Fatalf("ready payload mismatch for A: %v", readyAMap)
+	}
+
+	chB, respB, cancelB := startSSEClient(t, srv.URL, "/api/v1/notifications/stream", cookieB, "")
+	defer cancelB()
+	if respB.StatusCode != 200 {
+		t.Fatalf("SSE for B expected 200, got %d", respB.StatusCode)
+	}
+	if _, ok := readSSEFrame(t, chB, 3*time.Second); !ok {
+		t.Fatal("expected ready event for B")
+	}
+
+	chAdm, respAdm, cancelAdm := startSSEClient(t, srv.URL, "/api/v1/notifications/stream", cookieAdmin, "")
+	defer cancelAdm()
+	if respAdm.StatusCode != 200 {
+		t.Fatalf("SSE for admin expected 200, got %d", respAdm.StatusCode)
+	}
+	if _, ok := readSSEFrame(t, chAdm, 3*time.Second); !ok {
+		t.Fatal("expected ready event for admin")
+	}
+	admSeenAfter := d.one("select seen from sessions where uid='ntf-adm'").s("seen")
+	if admSeenAfter != admSeenBefore {
+		t.Fatalf("SSE auth must not bump sessions.seen (preserves adminIdle): before=%s after=%s", admSeenBefore, admSeenAfter)
+	}
+	if len(slots) != 0 {
+		t.Fatalf("open SSE streams must not hold global request slots, got len(slots)=%d", len(slots))
+	}
+
+	// 3. Post-commit notification push (UI-09.1): B shares folder with A; A receives metadata-only signal
+	// (ZERO sensitive message body in SSE), B receives nothing.
+	folderRec := callDrive("POST", "/api/v1/folders", cookieB, strings.NewReader(`{"parentId":"","name":"sse-shared-dir"}`), jsonHdr)
+	if folderRec.Code != 200 {
+		t.Fatalf("create folder expected 200, got %d %s", folderRec.Code, folderRec.Body.String())
+	}
+	folderID := decodeJSON(t, folderRec).s("id")
+	shareRec := callDrive("POST", "/api/v1/shares", cookieB, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"ntf-a@example.test","permission":"read"}`, folderID)), jsonHdr)
+	if shareRec.Code != 200 {
+		t.Fatalf("share folder expected 200, got %d %s", shareRec.Code, shareRec.Body.String())
+	}
+	evA, ok := readSSEFrame(t, chA, 3*time.Second)
+	if !ok || evA.event != "notification" {
+		t.Fatalf("expected notification SSE event for A, got ok=%v frame=%+v", ok, evA)
+	}
+	if strings.Contains(evA.data, "共享") || strings.Contains(evA.data, "sse-shared-dir") {
+		t.Fatalf("SSE payload must never contain notification body or folder names: %s", evA.data)
+	}
+	evAMap := M(decode([]byte(evA.data)).(map[string]any))
+	if evAMap.s("uid") != "ntf-a" || evAMap.s("reason") != "new" || evAMap.s("latestId") == "" {
+		t.Fatalf("unexpected notification sync payload for A: %v", evAMap)
+	}
+	if leakB, gotLeak := readSSEFrame(t, chB, 200*time.Millisecond); gotLeak {
+		t.Fatalf("cross-account SSE leak to B: %+v", leakB)
+	}
+
+	// 4. Rolled-back transaction must NEVER push phantom SSE notifications.
+	tx := connect()
+	tx.rows("BEGIN")
+	tx.notify("ntf-a", "回滚测试绝不应推送")
+	tx.rows("ROLLBACK")
+	tx.discardNotifications()
+	tx.close()
+	if phantom, got := readSSEFrame(t, chA, 200*time.Millisecond); got {
+		t.Fatalf("rolled-back tx pushed phantom SSE event: %+v", phantom)
+	}
+
+	// 5. Marking read pushes authoritative unread sync to open streams of the same user.
+	readRec := callDrive("PATCH", "/api/v1/notifications/"+evAMap.s("latestId"), cookieA, strings.NewReader(`{"read":true}`), jsonHdr)
+	if readRec.Code != 200 {
+		t.Fatalf("PATCH /notifications/{id} expected 200, got %d %s", readRec.Code, readRec.Body.String())
+	}
+	readEv, ok := readSSEFrame(t, chA, 3*time.Second)
+	if !ok || readEv.event != "notification" {
+		t.Fatalf("expected read sync event for A, got ok=%v frame=%+v", ok, readEv)
+	}
+	if rm := M(decode([]byte(readEv.data)).(map[string]any)); rm.s("reason") != "read" || rm.n("unread") != 0 {
+		t.Fatalf("unexpected read sync payload: %v", rm)
+	}
+
+	// 6. Reconnect catch-up via Last-Event-ID reports missed=true when a notification arrives while disconnected.
+	prevID := evAMap.s("latestId")
+	cancelA()
+	time.Sleep(50 * time.Millisecond)
+	d2 := connect()
+	d2.rows("BEGIN")
+	d2.notify("ntf-a", "断线期间新增通知")
+	d2.rows("COMMIT")
+	d2.flushNotifications()
+	d2.close()
+
+	chA2, respA2, cancelA2 := startSSEClient(t, srv.URL, "/api/v1/notifications/stream", cookieA, prevID)
+	defer cancelA2()
+	if respA2.StatusCode != 200 {
+		t.Fatalf("reconnected SSE for A expected 200, got %d", respA2.StatusCode)
+	}
+	readyA2, ok := readSSEFrame(t, chA2, 3*time.Second)
+	if !ok || readyA2.event != "ready" {
+		t.Fatalf("expected ready on reconnect, got ok=%v frame=%+v", ok, readyA2)
+	}
+	if r2 := M(decode([]byte(readyA2.data)).(map[string]any)); !r2.b("missed") || r2.n("unread") != 1 {
+		t.Fatalf("reconnect ready expected missed=true unread=1, got %v", r2)
+	}
+
+	// 7. Logout evicts A's open stream; role change evicts admin's open stream immediately (no cross-account/stale role).
+	if r := callDrive("POST", "/api/v1/logout", cookieA, strings.NewReader(`{}`), jsonHdr); r.Code != 204 {
+		t.Fatalf("logout A expected 204, got %d", r.Code)
+	}
+	evictA, ok := readSSEFrame(t, chA2, 3*time.Second)
+	if !ok || evictA.event != "auth_invalid" {
+		t.Fatalf("logout must evict SSE with auth_invalid, got ok=%v frame=%+v", ok, evictA)
+	}
+
+	if r := callDrive("PATCH", "/api/v1/admin/users/ntf-adm", cookieSuper, strings.NewReader(`{"role":"user"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("role change for ntf-adm expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	evictAdm, ok := readSSEFrame(t, chAdm, 3*time.Second)
+	if !ok || evictAdm.event != "auth_invalid" {
+		t.Fatalf("role change must evict SSE with auth_invalid, got ok=%v frame=%+v", ok, evictAdm)
+	}
+
+	// 8. 90-day notification retention cleanup removes expired rows while keeping current rows.
+	d.rows("insert into notifications(uid,message,created) values('ntf-b','expired-91d',now()-interval '91 days')")
+	d.rows("insert into notifications(uid,message,created) values('ntf-b','fresh-1d',now()-interval '1 day')")
+	d.cleanExpiredNotifications()
+	if d.one("select count(*) n from notifications where uid='ntf-b' and message='expired-91d'").n("n") != 0 {
+		t.Fatal("expected 91-day-old notification to be cleaned")
+	}
+	if d.one("select count(*) n from notifications where uid='ntf-b' and message='fresh-1d'").n("n") != 1 {
+		t.Fatal("expected 1-day-old notification to be retained")
+	}
+}
+
+func TestLegalBuiltinUpdateNoticeAndDiff(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	// 1. Independent pages_003.sql migration registered at storage_revision=15 and idempotent.
+	if d.one("select v from storage_revision where v=15") == nil {
+		t.Fatal("expected storage_revision=15 for pages_003.sql")
+	}
+	d.storageSchema()
+
+	cookieSuper := seedUserSession(d, "legb-super", "superadmin", 64<<20)
+	cookieAdmin := seedUserSession(d, "legb-admin", "admin", 64<<20)
+	cookieUser := seedUserSession(d, "legb-user", "user", 64<<20)
+	d.rows("truncate pages, page_versions, page_builtin_state restart identity cascade")
+	d.rows("delete from notifications")
+	d.syncBuiltinLegalPages(true)
+
+	// 2. Fresh/unpublished site: zero builtin update notice on A8/A1 and zero notifications.
+	for _, slug := range []string{"privacy", "terms"} {
+		view := decodeJSON(t, callDrive("GET", "/api/v1/admin/pages/"+slug, cookieSuper, nil, nil))
+		if view["builtinUpdate"] != nil {
+			t.Fatalf("fresh unpublished %s must not raise builtinUpdate: %v", slug, view["builtinUpdate"])
+		}
+	}
+	dashFresh := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", cookieSuper, nil, nil))
+	if lu, ok := dashFresh["legalBuiltinUpdates"].([]any); !ok || len(lu) != 0 {
+		t.Fatalf("fresh dashboard expected empty legalBuiltinUpdates, got %v", dashFresh["legalBuiltinUpdates"])
+	}
+	if d.one("select count(*) n from notifications where message like '%默认正文%'").n("n") != 0 {
+		t.Fatal("fresh install must not emit builtin legal update notifications")
+	}
+
+	// 3. Publish privacy v1 & terms v1 on current built-in copy; save private draft on privacy,
+	// schedule terms v2, and record user consent accepted_terms_version=1.
+	if r := callDrive("PUT", "/api/v1/admin/pages/privacy", cookieSuper, strings.NewReader(`{"titles":{"zh":"隐私政策 v1","en":"Privacy v1"},"bodies":{"zh":"运营者补充说明 v1","en":"Operator note v1"},"version":0,"notify":false}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("publish privacy v1 expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PUT", "/api/v1/admin/pages/terms", cookieSuper, strings.NewReader(`{"titles":{"zh":"服务条款 v1","en":"Terms v1"},"bodies":{"zh":"站长自定义服务条款 v1","en":"Custom Terms v1"},"version":0,"notify":false}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("publish terms v1 expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/pages/privacy", cookieSuper, strings.NewReader(`{"titles":{"zh":"隐私草稿"},"bodies":{"zh":"私有未发布草稿内容"}}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("save privacy draft expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	futureISO := time.Now().UTC().Add(48 * time.Hour).Format(time.RFC3339)
+	if r := callDrive("PUT", "/api/v1/admin/pages/terms", cookieSuper, strings.NewReader(fmt.Sprintf(`{"titles":{"zh":"服务条款 v2 定时"},"bodies":{"zh":"计划生效条款 v2"},"version":1,"notify":false,"effectiveAt":%q}`, futureISO)), jsonHdr); r.Code != 200 {
+		t.Fatalf("schedule terms v2 expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	d.rows("update users set accepted_terms_version=1,accepted_terms_at=now(),accepted_terms_lang='zh' where id='legb-user'")
+
+	// Same built-in copy on restart produces zero notices or notifications.
+	d.syncBuiltinLegalPages(true)
+	if d.one("select count(*) n from notifications where message like '%默认正文%'").n("n") != 0 {
+		t.Fatal("restart with unchanged built-in legal copy must not notify")
+	}
+
+	origPrivPub := decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy?lang=zh", "", nil, nil))
+	origPrivBuiltinZh := M(origPrivPub["builtinBodies"].(map[string]any)).s("zh")
+	origTermsPub := decodeJSON(t, callDrive("GET", "/api/v1/pages/terms?lang=zh", "", nil, nil))
+
+	// 4. Simulate a future software upgrade with revised built-in legal text (synthetic provider swap).
+	prevProvider := builtinLegalBodiesProvider
+	defer func() { builtinLegalBodiesProvider = prevProvider }()
+	builtinLegalBodiesProvider = func(slug string) M {
+		base := prevProvider(slug)
+		if slug == "privacy" {
+			base["zh"] = base.s("zh") + "\n- 合成测试新增隐私条款说明。"
+			base["en"] = base.s("en") + "\n- Synthetic test added privacy clause."
+		}
+		if slug == "terms" {
+			base["zh"] = base.s("zh") + "\n- 合成测试新增条款说明。"
+			base["en"] = base.s("en") + "\n- Synthetic test added terms clause."
+		}
+		return base
+	}
+
+	// Run upgrade sync twice to verify strict per-revision deduplication.
+	d.rows("BEGIN")
+	d.syncBuiltinLegalPages(true)
+	d.rows("COMMIT")
+	d.rows("BEGIN")
+	d.syncBuiltinLegalPages(true)
+	d.rows("COMMIT")
+
+	// 5. LEG-05.2 invariants: live published pages verbatim unchanged, draft & schedule & consent untouched.
+	afterPrivPub := decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy?lang=zh", "", nil, nil))
+	if afterPrivPub.s("body") != "运营者补充说明 v1" || M(afterPrivPub["builtinBodies"].(map[string]any)).s("zh") != origPrivBuiltinZh {
+		t.Fatalf("upgrade must leave published privacy verbatim unchanged: %v", afterPrivPub)
+	}
+	afterTermsPub := decodeJSON(t, callDrive("GET", "/api/v1/pages/terms?lang=zh", "", nil, nil))
+	if afterTermsPub.s("body") != origTermsPub.s("body") || afterTermsPub["version"] != float64(1) {
+		t.Fatalf("upgrade must leave published terms verbatim unchanged: %v", afterTermsPub)
+	}
+	if d.one("select accepted_terms_version from users where id='legb-user'").n("accepted_terms_version") != 1 {
+		t.Fatal("upgrade must never alter users.accepted_terms_version")
+	}
+
+	// Superadmin-only & deduplicated notifications (exactly 2 total: 1 privacy + 1 terms for superadmin only).
+	if n := d.one("select count(*) n from notifications where uid='legb-super' and message like '%默认正文%'").n("n"); n != 2 {
+		t.Fatalf("expected 2 deduplicated builtin update notifications for superadmin, got %d", n)
+	}
+	if n := d.one("select count(*) n from notifications where uid in ('legb-admin','legb-user') and message like '%默认正文%'").n("n"); n != 0 {
+		t.Fatalf("ordinary admin and user must not receive builtin update notifications, got %d", n)
+	}
+
+	// Dashboard & A8 show builtinUpdate ONLY to superadmin, never to ordinary admin or user.
+	dashSuper := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", cookieSuper, nil, nil))
+	if lu, ok := dashSuper["legalBuiltinUpdates"].([]any); !ok || len(lu) != 2 {
+		t.Fatalf("superadmin dashboard expected 2 legalBuiltinUpdates, got %v", dashSuper["legalBuiltinUpdates"])
+	}
+	dashAdmin := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", cookieAdmin, nil, nil))
+	if dashAdmin["legalBuiltinUpdates"] != nil {
+		t.Fatalf("ordinary admin dashboard must not expose legalBuiltinUpdates: %v", dashAdmin["legalBuiltinUpdates"])
+	}
+	privAdminView := decodeJSON(t, callDrive("GET", "/api/v1/admin/pages/privacy", cookieAdmin, nil, nil))
+	if privAdminView["builtinUpdate"] != nil {
+		t.Fatalf("ordinary admin must not see builtinUpdate: %v", privAdminView["builtinUpdate"])
+	}
+	if r := callDrive("GET", "/api/v1/admin/pages/privacy", cookieUser, nil, nil); r.Code != 403 {
+		t.Fatalf("regular user /admin/pages expected 403, got %d", r.Code)
+	}
+
+	privSuperView := decodeJSON(t, callDrive("GET", "/api/v1/admin/pages/privacy", cookieSuper, nil, nil))
+	buPriv := M(privSuperView["builtinUpdate"].(map[string]any))
+	if !buPriv.b("available") || buPriv.s("currentRevision") == "" {
+		t.Fatalf("superadmin privacy builtinUpdate missing: %v", privSuperView)
+	}
+	if privSuperView["draft"] == nil {
+		t.Fatal("upgrade must preserve existing private draft on privacy")
+	}
+	diffZh := M(buPriv["diff"].(map[string]any))["zh"].([]any)
+	foundAdd := false
+	for _, raw := range diffZh {
+		if M(raw.(map[string]any)).s("op") == "add" && strings.Contains(M(raw.(map[string]any)).s("line"), "合成测试新增隐私条款说明") {
+			foundAdd = true
+		}
+	}
+	if !foundAdd {
+		t.Fatalf("expected offline diff to contain added zh line, got %v", diffZh)
+	}
+
+	// Ordinary admin cannot acknowledge builtin updates (403).
+	if r := callDrive("POST", "/api/v1/admin/pages/terms/builtin-ack", cookieAdmin, strings.NewReader(`{"revision":"x","action":"keep"}`), jsonHdr); r.Code != 403 {
+		t.Fatalf("ordinary admin builtin-ack expected 403, got %d", r.Code)
+	}
+
+	// 6. Keep current text on terms: stale revision returns 409; valid revision dismisses notice
+	// while keeping live v1, scheduled v2, and accepted_terms_version=1 intact.
+	termsSuperView := decodeJSON(t, callDrive("GET", "/api/v1/admin/pages/terms", cookieSuper, nil, nil))
+	buTerms := M(termsSuperView["builtinUpdate"].(map[string]any))
+	termsRev := buTerms.s("currentRevision")
+	if r := callDrive("POST", "/api/v1/admin/pages/terms/builtin-ack", cookieSuper, strings.NewReader(`{"revision":"builtin-stale0000000","action":"keep"}`), jsonHdr); r.Code != 409 {
+		t.Fatalf("stale builtin-ack revision expected 409, got %d %s", r.Code, r.Body.String())
+	}
+	ackRec := callDrive("POST", "/api/v1/admin/pages/terms/builtin-ack", cookieSuper, strings.NewReader(fmt.Sprintf(`{"revision":%q,"action":"keep"}`, termsRev)), jsonHdr)
+	if ackRec.Code != 200 {
+		t.Fatalf("valid terms builtin-ack expected 200, got %d %s", ackRec.Code, ackRec.Body.String())
+	}
+	ackView := decodeJSON(t, ackRec)
+	if ackView["builtinUpdate"] != nil || ackView["scheduled"] == nil {
+		t.Fatalf("terms keep-current expected builtinUpdate=nil and scheduled preserved, got %v", ackView)
+	}
+	if d.one("select action from audit where action='page-builtin-keep' and target='terms'") == nil {
+		t.Fatal("expected page-builtin-keep audit entry")
+	}
+
+	// 7. Privacy publish without adoptBuiltinRevision keeps old built-in copy & notice;
+	// publish WITH adoptBuiltinRevision updates live builtinBodies and dismisses notice.
+	if r := callDrive("PUT", "/api/v1/admin/pages/privacy", cookieSuper, strings.NewReader(`{"titles":{"zh":"隐私政策 v2"},"bodies":{"zh":"运营者补充说明 v2"},"version":1,"notify":false}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("privacy publish v2 without adopt expected 200, got %d %s", r.Code, r.Body.String())
+	} else if v2 := decodeJSON(t, r); v2["builtinUpdate"] == nil || M(v2["builtinBodies"].(map[string]any)).s("zh") != origPrivBuiltinZh {
+		t.Fatalf("publish without adoptBuiltinRevision must keep old builtin copy and notice: %v", v2)
+	}
+	privRev := buPriv.s("currentRevision")
+	if r := callDrive("PUT", "/api/v1/admin/pages/privacy", cookieSuper, strings.NewReader(fmt.Sprintf(`{"titles":{"zh":"隐私政策 v3"},"bodies":{"zh":"运营者补充说明 v3"},"version":2,"notify":false,"adoptBuiltinRevision":%q}`, privRev)), jsonHdr); r.Code != 200 {
+		t.Fatalf("privacy publish v3 with adoptBuiltinRevision expected 200, got %d %s", r.Code, r.Body.String())
+	} else if v3 := decodeJSON(t, r); v3["builtinUpdate"] != nil || !strings.Contains(M(v3["builtinBodies"].(map[string]any)).s("zh"), "合成测试新增隐私条款说明") {
+		t.Fatalf("publish with adoptBuiltinRevision expected updated builtinBodies and dismissed notice: %v", v3)
+	}
+	// Historical v1 retains original built-in snapshot verbatim.
+	histV1 := decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy/versions/1?lang=zh", "", nil, nil))
+	if M(histV1["builtinBodies"].(map[string]any)).s("zh") != origPrivBuiltinZh {
+		t.Fatalf("historical privacy v1 must retain original builtinBodies: %v", histV1)
+	}
+}

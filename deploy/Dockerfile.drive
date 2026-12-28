@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Minimal Ubuntu 24.04 runtime image matching .github/workflows/ci.yml (ubuntu-24.04).
+# Runs the GitHub Actions drive-linux-amd64 artifact mounted read-only at /opt/drive.
+FROM ubuntu:24.04
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       ca-certificates curl ffmpeg libpq5 libsodium23 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Non-root UID/GID is set by compose.yml (default 999:999 to match postgres:16 peer auth).
+# NOTE (Office preview boundary): LibreOffice (/usr/bin/soffice) and bubblewrap (bwrap) are
+# intentionally NOT installed in this minimal runtime image:
+# 1) LibreOffice full-package SEC-10 license review and ADR 0006 isolated doc-converter design
+#    are not yet signed off;
+# 2) compose.yml enforces cap_drop: ALL + no-new-privileges:true and hardened hosts/containers
+#    commonly restrict unprivileged user namespaces needed by bwrap.
+# Never relax container privileges, disable bwrap sandboxing, or auto-install unapproved packages.
+ENTRYPOINT ["/opt/drive/drive"]

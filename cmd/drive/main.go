@@ -1,0 +1,490 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+//go:embed migrations/001.sql
+var migration string
+
+//go:embed migrations/002.sql
+var secondMigration string
+
+//go:embed migrations/003.sql
+var thirdMigration string
+
+//go:embed migrations/004.sql
+var fourthMigration string
+
+type M map[string]any
+
+func (m M) s(k string) string {
+	if m[k] == nil {
+		return ""
+	}
+	return fmt.Sprint(m[k])
+}
+func (m M) n(k string) int64 {
+	if m[k] == nil {
+		return 0
+	}
+	return number(m.s(k))
+}
+func (m M) b(k string) bool   { return m[k] == true }
+func (m M) has(k string) bool { _, ok := m[k]; return ok }
+func number(s string) int64 {
+	n, e := strconv.ParseInt(s, 10, 64)
+	if e != nil {
+		bad()
+	}
+	return n
+}
+func fallback(a, b string) string {
+	if a == "" {
+		return b
+	}
+	return a
+}
+func decode(b []byte) any {
+	var v any
+	d := json.NewDecoder(strings.NewReader(string(b)))
+	d.UseNumber()
+	if d.Decode(&v) != nil || d.Decode(new(any)) != io.EOF {
+		bad()
+	}
+	return v
+}
+func jsonStr(v any) string   { b, e := json.Marshal(v); must(e); return string(b) }
+func id() string             { return rand.Text() + rand.Text() }
+func digest(x string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(x))) }
+
+type problem struct {
+	status    int
+	code, msg string
+}
+
+type problemDetail struct {
+	problem
+	extra M
+}
+
+func fail(n int, c, s string)             { panic(problem{n, c, s}) }
+func failExtra(n int, c, s string, e M)   { panic(problemDetail{problem: problem{n, c, s}, extra: e}) }
+func bad()                    { fail(400, "invalid", "参数不正确") }
+func deny()                   { fail(403, "forbidden", "没有操作权限") }
+func missing()                { fail(404, "not_found", "未找到资源") }
+func conflict()               { fail(409, "conflict", "名称重复或内容已变更") }
+func unavailable()            { fail(501, "unavailable", "此能力尚未接入") }
+func must(e error) {
+	if e != nil {
+		log.Print(e)
+		fail(503, "storage", "资源不可用")
+	}
+}
+func require(m M) M {
+	if m == nil {
+		missing()
+	}
+	return m
+}
+
+var bulk *os.Root
+var stateDir, token, origin, dummy string
+
+func resolvedStateDir() string { return fallback(os.Getenv("DRIVE_STATE"), stateDir) }
+var box cipher.AEAD
+var codec = base64.RawURLEncoding
+
+func seal(s string) string { return codec.EncodeToString(box.Seal(nil, nil, []byte(s), nil)) }
+func unseal(s string) string {
+	b, e := codec.DecodeString(s)
+	if e != nil {
+		return ""
+	}
+	v, e := box.Open(nil, nil, b, nil)
+	if e != nil {
+		return ""
+	}
+	return string(v)
+}
+func main() {
+	defer func() {
+		if v := recover(); v != nil {
+			log.Fatal(v)
+		}
+	}()
+	dir := os.Getenv("DRIVE_STATE")
+	data := os.Getenv("BULK_DIR")
+	if !filepath.IsAbs(dir) || !filepath.IsAbs(data) {
+		log.Fatal("absolute DRIVE_STATE and BULK_DIR required")
+	}
+	dir, e := filepath.EvalSymlinks(dir)
+	must(e)
+	stateDir = dir
+	data, e = filepath.EvalSymlinks(data)
+	must(e)
+	if strings.HasPrefix(dir+"/", data+"/") || strings.HasPrefix(data+"/", dir+"/") || data == "/" || dir == "/" {
+		log.Fatal("separate directories required")
+	}
+	bulk, e = os.OpenRoot(data)
+	must(e)
+	if len(os.Args) >= 2 && os.Args[1] == "wal" {
+		archive(os.Args[2:])
+		return
+	}
+	if len(os.Args) >= 3 && os.Args[1] == "dr" {
+		if os.Args[2] == "base" && len(os.Args) == 4 && os.Args[3] == "--yes" {
+			baseBackup()
+			return
+		}
+		if os.Args[2] == "prepare" && len(os.Args) == 7 && os.Args[4] == "--to" && os.Args[6] == "--yes" {
+			prepareRecovery(os.Args[3], os.Args[5])
+			return
+		}
+	}
+	if len(os.Args) > 2 && os.Args[1] == "fsck" {
+		fsckReadOnlyCLI(dir, os.Args[2:])
+		return
+	}
+	key := filepath.Join(dir, "master.key")
+	if _, e = os.Lstat(key); os.IsNotExist(e) {
+		f, err := os.OpenFile(key, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		must(err)
+		keyBytes := make([]byte, 32)
+		rand.Read(keyBytes)
+		_, err = f.Write(keyBytes)
+		must(err)
+		must(f.Sync())
+		must(f.Close())
+	}
+	info, e := os.Lstat(key)
+	must(e)
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		log.Fatal("master.key requires private file permissions")
+	}
+	k, e := os.ReadFile(key)
+	must(e)
+	block, e := aes.NewCipher(k)
+	must(e)
+	box, e = cipher.NewGCMWithRandomNonce(block)
+	must(e)
+	loadProfiles()
+	loadVendors()
+	loadCaptcha()
+	if ignored := ignoredEnvSwitches(); len(ignored) > 0 {
+		log.Printf("ignored DRIVE_* environment variables (%s): 请在管理后台设置", strings.Join(ignored, ", "))
+	}
+	d := connect()
+	d.rows("BEGIN")
+	d.rows("SELECT pg_advisory_xact_lock(915277)")
+	d.rows("CREATE SCHEMA IF NOT EXISTS drive; CREATE TABLE IF NOT EXISTS drive.schema_version(v int primary key)")
+	if d.one("select v from schema_version where v=1") == nil {
+		d.rows(migration)
+		d.rows("insert into schema_version values(1)")
+	}
+	if d.one("select v from schema_version where v=2") == nil {
+		d.rows(secondMigration)
+		d.rows("insert into schema_version values(2)")
+	}
+	if d.one("select v from schema_version where v=3") == nil {
+		d.rows(thirdMigration)
+		d.rows("insert into schema_version values(3)")
+	}
+	if d.one("select v from schema_version where v=4") == nil {
+		d.rows(fourthMigration)
+		d.rows("insert into schema_version values(4)")
+	}
+	d.rows("insert into installation(key_id) values($1) on conflict do nothing", digest(string(k)))
+	if d.one("select singleton from installation where key_id=$1", digest(string(k))) == nil {
+		log.Fatal("master key mismatch")
+	}
+	d.storageSchema()
+	if d.one("select id from pools where id='default'") == nil {
+		d.addPool("default", "默认池", 0, 1)
+	}
+	hasUsers := d.one("select id from users limit 1") != nil
+	d.syncBuiltinLegalPages(hasUsers)
+	if !hasUsers {
+		token = id()
+		log.Print("setup token ", token)
+	}
+	d.rows("COMMIT")
+	d.flushNotifications()
+	d.close()
+	dummy = passwordOp(id(), "")
+	addr := "127.0.0.1:" + fallback(os.Getenv("DRIVE_PORT"), "8080")
+	origin = "http://" + addr
+	if proxy := os.Getenv("DRIVE_ORIGIN"); proxy != "" {
+		if !regexp.MustCompile(`^http://(127[.]0[.]0[.]1|localhost):[0-9]{1,5}$`).MatchString(proxy) {
+			log.Fatal("DRIVE_ORIGIN requires a local HTTP origin")
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("DRIVE_TRUST_LOCAL_PROXY")); raw != "" && raw != "0" && raw != "1" && !strings.EqualFold(raw, "false") && !strings.EqualFold(raw, "true") {
+		log.Fatal("DRIVE_TRUST_LOCAL_PROXY only accepts 0/1/false/true (external proxy CIDRs require ADR 0009)")
+	}
+	if len(os.Args) > 1 {
+		maintenance(os.Args[1:])
+		return
+	}
+	go worker()
+	go backupWorker()
+	go videoWorker()
+	go transferWorker()
+	log.Print(origin)
+	log.Fatal((&http.Server{Addr: addr, Handler: http.HandlerFunc(serve), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Minute, IdleTimeout: 60 * time.Second}).ListenAndServe())
+}
+
+type request struct {
+	speed, monthly int64
+	live           *liveResponse
+	*db
+	r                                  *http.Request
+	w                                  http.ResponseWriter
+	uid, sid, role, path, method, link, linkOwner string
+	data                               M
+	status                             int
+	after                              func()
+	rollback                           []func()
+	onCommit                           []func()
+	packs                              map[string]*os.File
+}
+
+func (c *request) q(k string) string { return c.r.URL.Query().Get(k) }
+func (c *request) cookie(name string) string {
+	v, e := c.r.Cookie(name)
+	if e != nil {
+		return ""
+	}
+	return unseal(v.Value)
+}
+func (c *request) set(name, v string, age int) {
+	http.SetCookie(c.w, &http.Cookie{Name: name, Value: seal(v), HttpOnly: true, Path: "/", SameSite: http.SameSiteLaxMode, MaxAge: age})
+}
+func (c *request) audit(action, target string) {
+	c.auditWith(action, target, "success", nil)
+}
+func list(v []M) M { return M{"items": v} }
+
+var slots = make(chan struct{}, 16)
+
+func publicOrigin() string { return fallback(os.Getenv("DRIVE_ORIGIN"), origin) }
+func serve(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	c := &request{r: r, w: w, method: r.Method, path: strings.TrimPrefix(r.URL.Path, "/api/v1"), data: M{}, status: 200}
+	defer func() {
+		if x := recover(); x != nil {
+			for _, f := range c.rollback {
+				f()
+			}
+			var p problem
+			var extra M
+			switch v := x.(type) {
+			case problem:
+				p = v
+			case problemDetail:
+				p = v.problem
+				extra = v.extra
+			default:
+				log.Printf("error %T", x)
+				p = problem{500, "server", "服务器错误"}
+			}
+			w.Header().Del("Set-Cookie")
+			w.Header().Del("Upload-Offset")
+			w.Header().Del("Upload-Length")
+			w.Header().Del("Upload-Expires")
+			w.Header().Del("Upload-File-Id")
+			w.Header().Del("Location")
+			w.WriteHeader(p.status)
+			body := M{"code": p.code, "message": p.msg}
+			for k, v := range extra {
+				body[k] = v
+			}
+			json.NewEncoder(w).Encode(body)
+		}
+	}()
+	if "http://"+r.Host != os.Getenv("DRIVE_ORIGIN") && r.Host != strings.TrimPrefix(origin, "http://") && r.Host != strings.Replace(origin, "http://127.0.0.1", "localhost", 1) {
+		deny()
+	}
+	if r.URL.Path == "/api/upload/tus" || strings.HasPrefix(r.URL.Path, "/api/upload/tus/") {
+		c.path = "/uploads" + strings.TrimPrefix(r.URL.Path, "/api/upload/tus")
+	} else if r.URL.Path == "/setup" || strings.HasPrefix(r.URL.Path, "/setup/") {
+		c.path = "/_public_setup" + strings.TrimPrefix(r.URL.Path, "/setup")
+	} else if !strings.HasPrefix(r.URL.Path, "/api/v1/") && !strings.HasPrefix(r.URL.Path, "/d/") {
+		missing()
+	}
+	if c.path == "/uploads" || strings.HasPrefix(c.path, "/uploads/") {
+		if c.tusHeaders() {
+			return
+		}
+		if r.Method == "PATCH" {
+			key := strings.Trim(c.path, "/")
+			if _, loaded := patching.LoadOrStore(key, true); loaded {
+				conflict()
+			}
+			defer patching.Delete(key)
+		}
+	}
+	if c.path == "/notifications/stream" {
+		if r.Method != "GET" {
+			fail(405, "invalid", "请求方法不受支持")
+		}
+		c.serveNotificationStream()
+		return
+	}
+	if r.Method == "HEAD" {
+		c.method = "GET"
+	}
+	write := c.method != "GET"
+	if write && c.path == "/auth/apple/callback" && r.Method == "POST" && vendors["apple"].Base != "" {
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") || r.Header.Get("Origin") != vendors["apple"].Base {
+			deny()
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 65536)
+		if r.ParseForm() != nil {
+			bad()
+		}
+	} else if write {
+		noOriginOK := (c.path == "/auth/apple/notifications" && r.Method == "POST" && vendors["apple"].Base != "") ||
+			(c.path == "/node-enrollment" && r.Method == "POST" && r.Header.Get("Cookie") == "")
+		if o := r.Header.Get("Origin"); !(noOriginOK && o == "") && o != "http://"+r.Host && (o == "" || o != os.Getenv("DRIVE_ORIGIN")) {
+			deny()
+		}
+		if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+			deny()
+		}
+		diagOctet := (c.path == "/setup/diagnose" || c.path == "/admin/diagnose") && r.Method == "POST" && strings.HasPrefix(r.Header.Get("Content-Type"), "application/octet-stream")
+		if r.ContentLength != 0 && !diagOctet && !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") && !strings.HasPrefix(r.Header.Get("Content-Type"), "application/offset+octet-stream") {
+			if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+				bad()
+			}
+			b, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+			if e != nil {
+				bad()
+			}
+			m, ok := decode(b).(map[string]any)
+			if !ok {
+				bad()
+			}
+			c.data = m
+		}
+	}
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	default:
+		fail(503, "busy", "请稍后再试")
+	}
+	if c.batchUpload() {
+		return
+	}
+	c.db = connect()
+	defer c.close()
+	c.rows("BEGIN")
+	if write && c.path != "/setup/diagnose" && c.path != "/admin/diagnose" && c.path != "/setup/benchmark" && c.path != "/admin/hardware/benchmark" {
+		c.rows("select pg_advisory_xact_lock(915277)")
+	}
+	c.session()
+	result := c.route()
+	c.rollback = nil // a lost commit response must never delete a referenced object
+	c.rows("COMMIT")
+	c.db.flushNotifications()
+	for _, f := range c.onCommit {
+		f()
+	}
+	if c.status == http.StatusOK && strings.HasPrefix(c.path, "/auth/") && strings.HasSuffix(c.path, "/callback") && strings.Contains(r.Header.Get("Accept"), "text/html") {
+		target := "/#/files"
+		if data, ok := result.(M); ok {
+			if data.s("provider") != "" {
+				target = "/#/settings"
+			}
+		}
+		http.Redirect(w, r, publicOrigin()+target, 303)
+		return
+	}
+	if c.after != nil {
+		c.after()
+		if c.live != nil {
+			c.live.bill(c.live.pending)
+		}
+		return
+	}
+	if result == nil {
+		w.WriteHeader(204)
+		return
+	}
+	w.WriteHeader(c.status)
+	json.NewEncoder(w).Encode(result)
+}
+func (c *request) route() any {
+	p := strings.Split(strings.Trim(c.path, "/"), "/")
+	p = append(p, "", "", "", "")
+	switch p[0] {
+	case "_public_setup":
+		return c.setupEntry()
+	case "node-enrollment":
+		return c.enrollNode()
+	case "auth", "identities":
+		return c.oauth(p)
+	case "setup", "site", "pages", "login", "register", "reset", "email", "captcha":
+		return c.auth()
+	case "public", "d":
+		return c.public(p)
+	}
+	if c.uid == "" {
+		fail(401, "unauthorized", "请先登录")
+	}
+	switch p[0] {
+	case "admin":
+		if c.role == "user" {
+			deny()
+		}
+		return c.admin(p[1:])
+	case "files", "folders", "changes", "space", "trash":
+		if c.method == "GET" && c.path == "/files" {
+			c.restrictBrowse()
+		}
+		return c.files(p)
+	case "shares", "links":
+		return c.shares(p)
+	case "uploads":
+		return c.upload(p)
+	case "users":
+		return c.userAssets(p)
+	case "devices", "connections":
+		if c.method == "GET" {
+			return M{"items": []M{}, "enabled": false, "permissions": c.permissions(c.uid)}
+		}
+		unavailable()
+	}
+	return c.auth()
+}
+
+func (c *request) session() {
+	if s := c.cookie("drive"); s != "" && c.path != "/auth/apple/notifications" {
+		m := c.one("update sessions s set seen=now() from users u where s.uid=u.id and u.status='active' and s.digest=$1 and expires>now() and (u.role='user' or seen>now()-make_interval(mins=> (select (vals->>'adminIdle')::int from settings where section='auth'))) returning s.uid,s.id,u.role", digest(s))
+		c.uid = m.s("uid")
+		c.sid = m.s("id")
+		c.role = m.s("role")
+	}
+}

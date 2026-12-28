@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	"crypto/rand"
+	_ "embed"
+	"fmt"
+	"math/big"
+	"net"
+	"net/mail"
+	"net/smtp"
+	"os"
+	"strings"
+	"time"
+)
+
+//go:embed migrations/mail_001.sql
+var mailMigration string
+
+const mailLogRetentionDays = 90
+
+func (d *db) mailSchema() {
+	if d.one("select v from storage_revision where v=12") == nil {
+		d.rows(mailMigration)
+		d.rows("insert into storage_revision values(12)")
+	}
+}
+
+func (d *db) cleanExpiredMailLogs() {
+	d.rows("delete from mail_logs where created<now()-make_interval(days=>$1)", mailLogRetentionDays)
+}
+
+func validEmailFormat(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
+		return false
+	}
+	a, e := mail.ParseAddress(trimmed)
+	return e == nil && a.Address == trimmed
+}
+
+func maskEmail(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	local, domain, ok := strings.Cut(trimmed, "@")
+	if !ok || local == "" || domain == "" {
+		return "***"
+	}
+	runes := []rune(local)
+	switch len(runes) {
+	case 1:
+		return "*@" + domain
+	case 2:
+		return string(runes[:1]) + "***@" + domain
+	default:
+		return string(runes[:2]) + "***@" + domain
+	}
+}
+
+func smtpConfiguredStatus() (bool, string) {
+	addr, from := os.Getenv("DRIVE_SMTP"), strings.TrimSpace(os.Getenv("DRIVE_FROM"))
+	host, port, e := net.SplitHostPort(addr)
+	if e != nil || host != "127.0.0.1" || port == "" || !validEmailFormat(from) {
+		return false, ""
+	}
+	return true, maskEmail(from)
+}
+
+func smtpConfig() (string, string) {
+	addr, from := os.Getenv("DRIVE_SMTP"), strings.TrimSpace(os.Getenv("DRIVE_FROM"))
+	host, port, e := net.SplitHostPort(addr)
+	if e != nil || host != "127.0.0.1" || port == "" || !validEmailFormat(from) {
+		fail(503, "smtp", "未配置本地 SMTP 中继")
+	}
+	return addr, from
+}
+func address(s string) {
+	if !validEmailFormat(s) {
+		bad()
+	}
+}
+
+func recordMailLog(to, purpose, status, errCode, actor string, durationMs int64) {
+	switch purpose {
+	case "test", "login", "reset", "verify", "security":
+	default:
+		purpose = "security"
+	}
+	if status != "sent" {
+		status = "failed"
+	}
+	if durationMs < 0 {
+		durationMs = 0
+	}
+	masked := maskEmail(to)
+	defer func() { _ = recover() }()
+	d := connect()
+	defer d.close()
+	d.rows("BEGIN")
+	d.rows("insert into mail_logs(recipient_masked,purpose,channel,status,duration_ms,error_code,actor) values($1,$2,'smtp',$3,$4,$5,$6)",
+		masked, purpose, status, durationMs, errCode, actor)
+	d.rows("COMMIT")
+}
+
+func sendSMTP(to, msg string) (durationMs int64, errCode string, userMsg string) {
+	start := time.Now()
+	addr, from := os.Getenv("DRIVE_SMTP"), strings.TrimSpace(os.Getenv("DRIVE_FROM"))
+	host, port, e := net.SplitHostPort(addr)
+	if e != nil || host != "127.0.0.1" || port == "" || !validEmailFormat(from) {
+		return 0, "smtp_unconfigured", "未配置本地 SMTP 中继"
+	}
+	elapsed := func() int64 { return time.Since(start).Milliseconds() }
+	conn, e := net.DialTimeout("tcp", addr, 3*time.Second)
+	if e != nil {
+		return elapsed(), "smtp_connect_failed", "本地 SMTP 中继连接失败"
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	client, e := smtp.NewClient(conn, "127.0.0.1")
+	if e != nil {
+		return elapsed(), "smtp_delivery_failed", "邮件发送失败"
+	}
+	defer client.Close()
+	if e = client.Mail(from); e != nil {
+		return elapsed(), "smtp_delivery_failed", "邮件发送失败"
+	}
+	if e = client.Rcpt(to); e != nil {
+		return elapsed(), "smtp_delivery_failed", "邮件发送失败"
+	}
+	w, e := client.Data()
+	if e != nil {
+		return elapsed(), "smtp_delivery_failed", "邮件发送失败"
+	}
+	if _, e = fmt.Fprintf(w, "From: %s\r\nTo: %s\r\nSubject: UntitledDrive\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n", from, to, msg); e != nil {
+		_ = w.Close()
+		return elapsed(), "smtp_delivery_failed", "邮件发送失败"
+	}
+	if e = w.Close(); e != nil {
+		return elapsed(), "smtp_delivery_failed", "邮件发送失败"
+	}
+	if e = client.Quit(); e != nil {
+		return elapsed(), "smtp_delivery_failed", "邮件发送失败"
+	}
+	return elapsed(), "", ""
+}
+
+func sendLogged(to, msg, purpose, actor string) int64 {
+	address(to)
+	dur, errCode, userMsg := sendSMTP(to, msg)
+	if errCode != "" {
+		recordMailLog(to, purpose, "failed", errCode, actor, dur)
+		fail(503, "smtp", userMsg)
+	}
+	recordMailLog(to, purpose, "sent", "", actor, dur)
+	return dur
+}
+
+func send(to, msg string) {
+	sendLogged(to, msg, "security", "")
+}
+
+func (c *request) mailLogStats() M {
+	r := c.one(`select
+		count(*) filter (where created>=date_trunc('day',now())) "todayTotal",
+		count(*) filter (where created>=date_trunc('day',now()) and status='sent') "todaySent",
+		count(*) filter (where created>=date_trunc('day',now()) and status='failed') "todayFailed",
+		count(*) filter (where created>=date_trunc('month',now())) "monthTotal",
+		count(*) filter (where created>=date_trunc('month',now()) and status='sent') "monthSent",
+		count(*) filter (where created>=date_trunc('month',now()) and status='failed') "monthFailed"
+		from mail_logs`)
+	if r == nil {
+		return M{"todayTotal": int64(0), "todaySent": int64(0), "todayFailed": int64(0), "monthTotal": int64(0), "monthSent": int64(0), "monthFailed": int64(0)}
+	}
+	return r
+}
+
+func (c *request) smtpStatusPayload() M {
+	configured, fromMasked := smtpConfiguredStatus()
+	u := c.one("select email,verified from users where id=$1", c.uid)
+	ownEmail := strings.TrimSpace(u.s("email"))
+	ownValid := validEmailFormat(ownEmail)
+	ownMasked := ""
+	if ownValid {
+		ownMasked = maskEmail(ownEmail)
+	}
+	return M{
+		"channel":           "smtp",
+		"configured":        configured,
+		"enabled":           c.settings("smtp").b("enabled"),
+		"loopbackRelayOnly": true,
+		"fromMasked":        fromMasked,
+		"retentionDays":     int64(mailLogRetentionDays),
+		"selfRecipient": M{
+			"email":       ownEmail,
+			"maskedEmail": ownMasked,
+			"valid":       ownValid,
+			"verified":    u.b("verified"),
+		},
+		"stats": c.mailLogStats(),
+	}
+}
+
+func (c *request) testSMTP() M {
+	c.super()
+	u := require(c.one("select email,verified from users where id=$1", c.uid))
+	ownEmail := strings.TrimSpace(u.s("email"))
+	reqEmail := strings.TrimSpace(c.data.s("email"))
+	if reqEmail != "" && !strings.EqualFold(reqEmail, ownEmail) {
+		fail(403, "self_email_only", "测试邮件只能发送给当前操作者本人邮箱，不能填写他人邮箱")
+	}
+	if !validEmailFormat(ownEmail) {
+		fail(400, "self_email_missing", "当前操作者账号尚未设置合规邮箱，请先为本人账号配置有效邮箱后再发送测试邮件")
+	}
+	limit("smtp-test:"+c.uid, 5)
+	dur := sendLogged(ownEmail, "UntitledDrive 通用 SMTP 测试邮件（仅发往当前操作者本人邮箱）。", "test", c.uid)
+	masked := maskEmail(ownEmail)
+	c.auditWith("smtp-test", masked, "success", M{
+		"channel":    "smtp",
+		"status":     "sent",
+		"durationMs": dur,
+	})
+	return M{
+		"status":          "sent",
+		"recipientMasked": masked,
+		"channel":         "smtp",
+		"durationMs":      dur,
+	}
+}
+
+func (c *request) adminMailLogs() M {
+	c.super()
+	if c.method != "GET" {
+		bad()
+	}
+	status := strings.TrimSpace(c.q("status"))
+	switch status {
+	case "", "sent", "failed":
+	default:
+		bad()
+	}
+	purpose := strings.TrimSpace(c.q("purpose"))
+	switch purpose {
+	case "", "test", "login", "reset", "verify", "security":
+	default:
+		bad()
+	}
+	from, to := strings.TrimSpace(c.q("from")), strings.TrimSpace(c.q("to"))
+	var fromT, toT time.Time
+	var err error
+	if from != "" {
+		fromT, err = time.Parse(time.RFC3339Nano, from)
+		if err != nil {
+			bad()
+		}
+	}
+	if to != "" {
+		toT, err = time.Parse(time.RFC3339Nano, to)
+		if err != nil {
+			bad()
+		}
+	}
+	if from != "" && to != "" && !toT.After(fromT) {
+		bad()
+	}
+	var before int64
+	if rawBefore := c.q("before"); rawBefore != "" {
+		before = number(rawBefore)
+		if before <= 0 {
+			bad()
+		}
+	}
+	lim := int64(50)
+	if rawLim := c.q("limit"); rawLim != "" {
+		lim = number(rawLim)
+		if lim < 1 || lim > 200 {
+			bad()
+		}
+	}
+	rows := c.rows(`select m.id::text,m.recipient_masked "recipientMasked",m.purpose,m.channel,m.status,m.duration_ms "durationMs",m.error_code "errorCode",m.actor,coalesce(nullif(u.display_name,''),u.username,'') "actorName",m.created "createdAt"
+		from mail_logs m
+		left join users u on u.id=m.actor
+		where ($1='' or m.status=$1)
+		and ($2='' or m.purpose=$2)
+		and ($3='' or m.created>=nullif($3,'')::timestamptz)
+		and ($4='' or m.created<nullif($4,'')::timestamptz)
+		and ($5::bigint=0 or m.id<$5::bigint)
+		order by m.id desc limit $6`,
+		status, purpose, from, to, before, lim+1)
+	hasMore := int64(len(rows)) > lim
+	if hasMore {
+		rows = rows[:lim]
+	}
+	nextBefore := ""
+	if hasMore && len(rows) > 0 {
+		nextBefore = rows[len(rows)-1].s("id")
+	}
+	return M{
+		"items":         rows,
+		"hasMore":       hasMore,
+		"nextBefore":    nextBefore,
+		"retentionDays": int64(mailLogRetentionDays),
+		"stats":         c.mailLogStats(),
+	}
+}
+func (c *request) mail() any {
+	m := c.data
+	if c.path == "/reset" && m.s("token") == "" {
+		c.proof("reset")
+	}
+	if c.path == "/reset" && m.s("token") != "" {
+		x := require(c.one("delete from challenges where digest=$1 and purpose='reset-token' and expires>now() returning subject", digest(m.s("token"))))
+		c.resetPassword(x.s("subject"), m.s("password"))
+		return nil
+	}
+	purpose := m.s("purpose")
+	switch c.path {
+	case "/login/code":
+		purpose = "login"
+	case "/email/verify":
+		purpose = "verify"
+	case "/reset":
+		purpose = "reset"
+	}
+	if purpose != "login" && purpose != "verify" && purpose != "reset" {
+		bad()
+	}
+	if purpose == "verify" {
+		if c.uid == "" {
+			fail(401, "unauthorized", "请先登录")
+		}
+		c.recent()
+	}
+	if !c.settings("smtp").b("enabled") {
+		fail(503, "smtp", "邮件未开启")
+	}
+	if c.path == "/email/send" {
+		c.proof("email")
+	}
+	email := strings.ToLower(strings.TrimSpace(m.s("email")))
+	address(email)
+	if purpose == "login" && !c.settings("auth").b("emailLogin") {
+		deny()
+	}
+	u := c.one("select id,role from users where verified and lower(email)=$1 and status='active'", email)
+	uid := u.s("id")
+	if purpose == "verify" {
+		uid = c.uid
+	}
+	limit("mail", 20)
+	if uid == "" || purpose == "login" && u.s("role") != "user" {
+		if c.path == "/email/send" {
+			return nil
+		}
+		deny()
+	}
+	prefix := purpose + ":" + uid + ":" + email + ":"
+	if c.path == "/email/send" {
+		limit("send:"+uid, 1)
+		n, e := rand.Int(rand.Reader, big.NewInt(1000000))
+		must(e)
+		code := fmt.Sprintf("%06d", n.Int64())
+		c.rows("delete from challenges where subject=$1 and purpose=$2", uid, purpose)
+		c.rows("insert into challenges(digest,purpose,subject,expires) values($1,$2,$3,now()+interval '10 minutes')", digest(prefix+code), purpose, uid)
+		sendLogged(email, purpose+" 验证码 "+code+"，10 分钟内有效。", purpose, uid)
+		return nil
+	}
+	limit("verify:"+uid, 6)
+	if c.one("delete from challenges where digest=$1 and purpose=$2 and subject=$3 and expires>now() returning subject", digest(prefix+m.s("code")), purpose, uid) == nil {
+		deny()
+	}
+	switch purpose {
+	case "login":
+		return c.login(uid, "email")
+	case "reset":
+		c.resetPassword(uid, m.s("password"))
+	case "verify":
+		c.rows("update users set email=$2,verified=true where id=$1", uid, email)
+		c.audit("email-verify", uid)
+	}
+	return nil
+}

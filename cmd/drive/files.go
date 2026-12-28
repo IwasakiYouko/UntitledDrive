@@ -1,0 +1,732 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package main
+
+import (
+	_ "embed"
+	"fmt"
+	"path"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+//go:embed migrations/space_001.sql
+var spaceMigration string
+
+func (d *db) spaceSchema() {
+	if d.one("select v from storage_revision where v=10") == nil {
+		d.rows(spaceMigration)
+		d.rows("insert into storage_revision values(10)")
+	}
+}
+
+const visible = `select t.id,t.owner "ownerId",coalesce(parent,'') "parentId",name,kind,coalesce(size,0) size,created "createdAt",updated "updatedAt",deleted "deletedAt",version_id "versionId",hash,blob,pool,trashed,
+ exists(select from favorites where uid=$1 and file=t.id) favorite,
+ case when owner=$1 then 'owner' else s.permission end permission,s.file scope
+ from tree t left join lateral (select file,permission from shares where file=any(t.ids) and uid=$1 order by permission desc,array_position(t.ids,file) limit 1) s on true
+ where (owner=$1 or (s.file is not null and exists(select from users where id=t.owner and status='active'))) `
+
+func clean(m M) M {
+	if scope := m.s("scope"); scope != "" {
+		if scope == m.s("id") {
+			m["parentId"] = ""
+		}
+		m["shareRootId"] = scope
+	}
+	for _, k := range []string{"blob", "pool", "trashed", "scope"} {
+		delete(m, k)
+	}
+	return m
+}
+func (c *request) node(id string, trash bool) M {
+	cond := " and not trashed"
+	if trash {
+		cond = " and deleted is not null and (owner=$1 or (deleted_by=$1 and s.permission='write' and not exists(select from files a where a.id=any(t.ids) and a.id<>t.id and a.deleted is not null)))"
+	}
+	return require(c.one(visible+cond+" and t.id=$2", c.uid, id))
+}
+func writable(f M) {
+	if f.s("permission") == "read" {
+		deny()
+	}
+}
+func (c *request) folder(id string) M {
+	if id == "" {
+		return M{"ownerId": c.uid, "permission": "owner"}
+	}
+	f := c.node(id, false)
+	if f.s("kind") != "folder" {
+		bad()
+	}
+	return f
+}
+func nameOK(name string) string {
+	if name == "" || name == "." || name == ".." || len(name) > 255 || !utf8.ValidString(name) || strings.ContainsAny(name, "/\\") || strings.TrimSpace(name) != name || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		bad()
+	}
+	return name
+}
+func (c *request) touch(file string) {
+	c.rows("insert into recent(uid,file) values($1,$2) on conflict(uid,file) do update set seen=now()", c.uid, file)
+}
+func (c *request) change(owner, file, action string) {
+	if action != "purge" && action != "delete" {
+		c.touch(file)
+	}
+	c.rows("insert into changes(owner,file,actor,action) values($1,$2,$3,$4)", owner, file, c.uid, action)
+}
+func (c *request) newNode(owner, parent, name, kind string) string {
+	file := id()
+	c.rows("insert into files(id,owner,parent,name,kind,author) values($1,$2,nullif($3,''),$4,$5,$6)", file, owner, parent, nameOK(name), kind, c.uid)
+	c.change(owner, file, "create")
+	return file
+}
+func (c *request) version(file, blob string) {
+	c.rows("insert into versions(id,file,blob,author) values($1,$2,$3,$4)", id(), file, blob, c.uid)
+	c.rows("update files set updated=clock_timestamp() where id=$1", file)
+	c.rows("delete from versions where id in (select id from versions where file=$1 order by seq desc offset $2)", file, c.settings("storage").n("maxVersions"))
+}
+func (d *db) quota(uid string, extra int64) {
+	u := d.user(uid)
+	reserved := d.one("select coalesce(sum(size),0) n from uploads where owner=$1 and expires>now()", uid).n("n")
+	if extra > u.n("quota")-u.n("used")-reserved {
+		fail(507, "quota", "可用空间不足")
+	}
+}
+const (
+	catImagesExt   = "jpg|jpeg|png|gif|webp|avif|bmp"
+	catVideosExt   = "mp4|webm|mov|mkv|m4v|avi|ts"
+	catAudioExt    = "mp3|wav|flac|ogg|m4a|aac"
+	catDocsBaseExt = "txt|md|pdf|csv|docx?|xlsx?|pptx?|odt|ods|odp|rtf|go|js|json|log|xml|css|py|ya?ml|srt|html|svg"
+	catDocsViewExt = catDocsBaseExt + "|ts"
+	catArchivesExt = "zip|tar|gz|rar|7z"
+	catAllKnownExt = catImagesExt + "|" + catVideosExt + "|" + catAudioExt + "|" + catDocsBaseExt + "|" + catArchivesExt
+)
+
+func (c *request) browse() M {
+	parent, view, q := c.q("parentId"), c.q("view"), c.q("q")
+	crumbs := []M{}
+	where := " and not trashed"
+	args := []any{c.uid}
+	order := "kind desc,lower(name)"
+	var current M
+	if parent != "" {
+		f := c.folder(parent)
+		crumbs = c.rows("select a.id,a.name from tree t join files a on a.id=any(t.ids) where t.id=$1 and array_position(t.ids,a.id)>=coalesce(array_position(t.ids,$2),1) order by array_position(t.ids,a.id)", parent, f.s("scope"))
+		current = M{
+			"id":          f.s("id"),
+			"name":        f.s("name"),
+			"permission":  f.s("permission"),
+			"ownerId":     f.s("ownerId"),
+			"shareRootId": f.s("scope"),
+		}
+	}
+	if q != "" {
+		if utf8.RuneCountInString(q) > 100 {
+			bad()
+		}
+		order = "strpos(lower(name),lower($2)),updated desc"
+		where += " and strpos(lower(name),lower($2))>0"
+		args = append(args, q)
+		if parent != "" {
+			where += " and $3=any(t.ids) and t.id<>$3"
+			args = append(args, parent)
+		}
+	} else {
+		switch view {
+		case "trash":
+			where = " and deleted is not null and (owner=$1 or (deleted_by=$1 and s.permission='write' and not exists(select from files a where a.id=any(t.ids) and a.id<>t.id and a.deleted is not null)))"
+		case "favorites":
+			where += " and exists(select from favorites where uid=$1 and file=t.id)"
+		case "shared":
+			where += " and exists(select from shares where uid=$1 and file=t.id)"
+		case "recent":
+			where += " and kind='file' and exists(select from recent r where r.uid=$1 and r.file=t.id and r.seen>now()-interval '30 days')"
+			order = "(select r.seen from recent r where r.uid=$1 and r.file=t.id) desc"
+		case "large":
+			where += " and kind='file' and owner=$1"
+			order = "size desc"
+		case "images", "videos", "audio", "documents", "archives":
+			ex := map[string]string{
+				"images":    catImagesExt,
+				"videos":    catVideosExt,
+				"audio":     catAudioExt,
+				"documents": catDocsViewExt,
+				"archives":  catArchivesExt,
+			}
+			where += " and kind='file' and name ~* $2"
+			args = append(args, "[.]("+ex[view]+")$")
+		case "other":
+			where += " and kind='file' and name !~* $2"
+			args = append(args, "[.]("+catAllKnownExt+")$")
+		default:
+			where += " and coalesce(parent,'')=$2 and owner=$3"
+			args = append(args, parent, c.folder(parent).s("ownerId"))
+		}
+	}
+	if s := map[string]string{"name": "lower(name)", "updatedAt": "updated", "size": "size"}[c.q("sort")]; s != "" {
+		order = s
+		if c.q("order") == "desc" {
+			order += " desc"
+		}
+	}
+	suffix := ""
+	if view == "recent" || q != "" {
+		suffix = " limit 500"
+	}
+	rows := c.rows(visible+where+" order by "+order+",t.id"+suffix, args...)
+	for _, m := range rows {
+		clean(m)
+	}
+	res := M{"items": rows, "breadcrumbs": crumbs}
+	if current != nil {
+		res["current"] = current
+	}
+	return res
+}
+func (c *request) files(p []string) any {
+	m := c.data
+	parent := m.s("parentId")
+	switch c.method + " " + c.path {
+	case "GET /files":
+		return c.browse()
+	case "GET /changes":
+		if fileID := c.q("fileId"); fileID != "" {
+			f := c.node(fileID, false)
+			lim := int64(50)
+			if rawLim := c.q("limit"); rawLim != "" {
+				lim = number(rawLim)
+				if lim < 1 || lim > 200 {
+					bad()
+				}
+			}
+			before := int64(0)
+			if rawBefore := c.q("before"); rawBefore != "" {
+				before = number(rawBefore)
+				if before <= 0 {
+					bad()
+				}
+			}
+			rows := c.rows(`select ch.id::text,ch.file "fileId",ch.actor,coalesce(nullif(u.display_name,''),u.username,'') "actorName",ch.action,ch.created "createdAt" from changes ch left join users u on u.id=ch.actor where ch.file=$1 and ch.owner=$2 and ($3::bigint=0 or ch.id<$3) order by ch.id desc limit $4`, fileID, f.s("ownerId"), before, lim+1)
+			hasMore := int64(len(rows)) > lim
+			nextBefore := ""
+			if hasMore {
+				rows = rows[:lim]
+				nextBefore = rows[len(rows)-1].s("id")
+			}
+			return M{"items": rows, "hasMore": hasMore, "nextBefore": nextBefore}
+		}
+		return list(c.rows(`select id::text,file "fileId",actor,action,created "createdAt" from changes where owner=$1 and id>$2 order by changes.id limit 500`, c.uid, fallback(c.q("after"), "0")))
+	case "GET /space":
+		u := c.user(c.uid)
+		v := c.one(`select
+			coalesce(sum(b.size) filter(where not t.trashed and v.id=t.version_id),0) active,
+			coalesce(sum(b.size) filter(where t.trashed),0) trash,
+			coalesce(sum(b.size) filter(where not t.trashed and v.id<>t.version_id),0) versions
+			from tree t join versions v on v.file=t.id join blobs b on v.blob=b.id where t.owner=$1`, c.uid)
+		reserved := c.one("select coalesce(sum(size),0) n from uploads where owner=$1 and expires>now()", c.uid).n("n")
+		quotaVal := u.n("quota")
+		usedVal := u.n("used")
+		avail := quotaVal - usedVal - reserved
+		if avail < 0 {
+			avail = 0
+		}
+		v["quota"] = quotaVal
+		v["used"] = usedVal
+		v["reserved"] = reserved
+		v["available"] = avail
+		v["groups"] = c.rows(`select coalesce(lower(substring(name from '.+[.]([^.]+)$')),'') extension,
+			coalesce(sum(coalesce(size,0)),0) size,
+			count(*) count
+			from tree
+			where owner=$1 and not trashed and kind='file'
+			group by 1
+			order by 2 desc,3 desc,1 asc`, c.uid)
+		v["categories"] = c.rows(fmt.Sprintf(`select
+			case
+				when name ~* '[.](%s)$' then 'images'
+				when name ~* '[.](%s)$' then 'videos'
+				when name ~* '[.](%s)$' then 'audio'
+				when name ~* '[.](%s)$' then 'documents'
+				when name ~* '[.](%s)$' then 'archives'
+				else 'other'
+			end category,
+			coalesce(sum(coalesce(size,0)),0) size,
+			count(*) count
+			from tree
+			where owner=$1 and not trashed and kind='file'
+			group by 1
+			order by 2 desc,3 desc,1 asc`, catImagesExt, catVideosExt, catAudioExt, catDocsBaseExt, catArchivesExt), c.uid)
+		v["folders"] = c.rows(`with top as (
+			select fs.folder id,f.name,coalesce(f.parent,'') parent_id,fs.bytes size,fs.file_count
+			from folder_stats fs
+			join files f on f.id=fs.folder
+			where fs.owner=$1 and not fs.trashed and fs.bytes>0
+			order by fs.bytes desc,fs.file_count desc,fs.folder asc
+			limit 20
+		), anc as (
+			select t.id root_id,f.id cur_id,f.parent,f.name,0 depth
+			from top t join files f on f.id=t.id
+			union all
+			select a.root_id,p.id,p.parent,p.name,a.depth+1
+			from anc a join files p on p.id=a.parent
+			where a.depth<64
+		)
+		select t.id,t.name,t.parent_id "parentId",t.size,t.file_count "fileCount",
+			coalesce((select string_agg(a.name,'/' order by a.depth desc) from anc a where a.root_id=t.id),t.name) path,
+			exists(select 1 from anc a where a.root_id=t.id and a.cur_id<>t.id and a.cur_id in (select id from top)) "ancestorListed"
+		from top t
+		order by t.size desc,t.file_count desc,t.id asc`, c.uid)
+		v["largestFiles"] = c.rows(`with top as (
+			select t.id,t.name,coalesce(t.parent,'') parent_id,coalesce(t.size,0) size,t.updated,t.version_id
+			from tree t
+			where t.owner=$1 and not t.trashed and t.kind='file'
+			order by coalesce(t.size,0) desc,t.updated desc,t.id asc
+			limit 20
+		), anc as (
+			select t.id root_id,f.parent cur_id,0 depth
+			from top t join files f on f.id=t.id
+			where f.parent is not null
+			union all
+			select a.root_id,p.parent,a.depth+1
+			from anc a join files p on p.id=a.cur_id
+			where p.parent is not null and a.depth<64
+		), anc_names as (
+			select a.root_id,p.name,a.depth
+			from anc a join files p on p.id=a.cur_id
+		)
+		select t.id,t.name,t.parent_id "parentId",t.size,t.updated "updatedAt",
+			coalesce((select string_agg(an.name,'/' order by an.depth desc)||'/'||t.name from anc_names an where an.root_id=t.id),t.name) path,
+			coalesce((select count(*) from versions ver where ver.file=t.id),0) "versionCount",
+			coalesce((select sum(b.size) from versions ver join blobs b on b.id=ver.blob where ver.file=t.id and ver.id<>t.version_id),0) "versionsBytes"
+		from top t
+		order by t.size desc,t.updated desc,t.id asc`, c.uid)
+		v["topVersionedFiles"] = c.rows(`with vf as (
+			select t.id,t.name,coalesce(t.parent,'') parent_id,t.version_id,
+				count(ver.id) version_count,
+				coalesce(sum(b.size) filter(where ver.id<>t.version_id),0) versions_bytes
+			from tree t
+			join versions ver on ver.file=t.id
+			join blobs b on b.id=ver.blob
+			where t.owner=$1 and not t.trashed and t.kind='file'
+			group by t.id,t.name,t.parent,t.version_id
+			having count(ver.id)>1 and coalesce(sum(b.size) filter(where ver.id<>t.version_id),0)>0
+			order by coalesce(sum(b.size) filter(where ver.id<>t.version_id),0) desc,count(ver.id) desc,t.id asc
+			limit 5
+		), anc as (
+			select vf.id root_id,f.parent cur_id,0 depth
+			from vf join files f on f.id=vf.id
+			where f.parent is not null
+			union all
+			select a.root_id,p.parent,a.depth+1
+			from anc a join files p on p.id=a.cur_id
+			where p.parent is not null and a.depth<64
+		), anc_names as (
+			select a.root_id,p.name,a.depth
+			from anc a join files p on p.id=a.cur_id
+		)
+		select vf.id,vf.name,vf.parent_id "parentId",vf.version_count "versionCount",vf.versions_bytes "versionsBytes",
+			coalesce((select string_agg(an.name,'/' order by an.depth desc)||'/'||vf.name from anc_names an where an.root_id=vf.id),vf.name) path
+		from vf
+		order by vf.versions_bytes desc,vf.version_count desc,vf.id asc`, c.uid)
+		v["foldersSource"] = "incremental"
+		return v
+	case "POST /folders":
+		f := c.folder(parent)
+		writable(f)
+		return clean(c.node(c.newNode(f.s("ownerId"), parent, m.s("name"), "folder"), false))
+	case "POST /files":
+		return c.multipart()
+	case "DELETE /trash":
+		c.rows("delete from files where owner=$1 and deleted is not null", c.uid)
+		c.audit("empty-trash", c.uid)
+		return nil
+	case "POST /files/batch":
+		act := m.s("action")
+		type batchSpec struct {
+			id   string
+			opts M
+		}
+		specs := []batchSpec{}
+		if rawItems, hasItems := m["items"].([]any); hasItems {
+			if len(rawItems) > 1000 {
+				bad()
+			}
+			for _, raw := range rawItems {
+				im, ok := raw.(map[string]any)
+				if !ok {
+					bad()
+				}
+				entry := M{}
+				for k, val := range m {
+					if k == "ids" || k == "items" || k == "action" || k == "partial" {
+						continue
+					}
+					entry[k] = val
+				}
+				for k, val := range im {
+					entry[k] = val
+				}
+				itemID := entry.s("id")
+				if itemID == "" {
+					bad()
+				}
+				specs = append(specs, batchSpec{id: itemID, opts: entry})
+			}
+		} else {
+			ids, ok := m["ids"].([]any)
+			if !ok || len(ids) > 1000 {
+				bad()
+			}
+			for _, i := range ids {
+				specs = append(specs, batchSpec{id: fmt.Sprint(i), opts: m})
+			}
+		}
+		if !m.b("partial") {
+			for _, sp := range specs {
+				c.mutateItem(sp.id, act, sp.opts)
+			}
+			return nil
+		}
+		switch act {
+		case "delete", "restore", "move", "copy", "favorite", "unfavorite":
+		default:
+			bad()
+		}
+		seen := map[string]bool{}
+		succeeded := []string{}
+		failed := []M{}
+		results := []M{}
+		revokedLinks := 0
+		for _, sp := range specs {
+			if seen[sp.id] {
+				continue
+			}
+			seen[sp.id] = true
+			meta, revoked, errProb := c.tryMutateItem(sp.id, act, sp.opts)
+			if errProb != nil {
+				failed = append(failed, M{"id": sp.id, "status": errProb.status, "code": errProb.code, "message": errProb.msg})
+				continue
+			}
+			succeeded = append(succeeded, sp.id)
+			if meta != nil {
+				results = append(results, meta)
+			}
+			revokedLinks += revoked
+		}
+		return M{"succeeded": succeeded, "failed": failed, "revokedLinks": revokedLinks, "results": results}
+	}
+	id := p[1]
+	if id == "" {
+		missing()
+	}
+	if p[2] == "versions" {
+		return c.versions(id, p[3], p[4])
+	}
+	if c.method == "GET" {
+		f := c.node(id, false)
+		if p[2] == "" {
+			return clean(f)
+		}
+		return c.stream(f, p[2], false)
+	}
+	action := map[string]string{"DELETE ": "delete", "DELETE purge": "purge", "POST restore": "restore", "POST copy": "copy", "PATCH ": "edit"}[c.method+" "+p[2]]
+	return c.mutate(id, action)
+}
+func (c *request) checkFileGuards(f M, opts M, isTrash bool) {
+	if opts == nil {
+		return
+	}
+	if opts.has("expectedName") && f.s("name") != opts.s("expectedName") {
+		fail(409, "modified", "无法操作：项目名称已被修改")
+	}
+	if opts.has("expectedParentId") && f.s("parentId") != opts.s("expectedParentId") {
+		fail(409, "modified", "无法操作：项目位置已被移动")
+	}
+	if opts.has("expectedVersionId") && f.s("versionId") != opts.s("expectedVersionId") {
+		fail(409, "modified", "无法操作：项目版本已被更新")
+	}
+	if opts.has("expectedUpdatedAt") && opts.s("expectedUpdatedAt") != "" && f.s("updatedAt") != opts.s("expectedUpdatedAt") {
+		fail(409, "modified", "无法操作：项目已被修改")
+	}
+	if isTrash && opts.has("expectedDeletedAt") && opts.s("expectedDeletedAt") != "" && f.s("deletedAt") != opts.s("expectedDeletedAt") {
+		fail(409, "modified", "无法操作：项目删除状态已变更")
+	}
+	if !isTrash && c.r != nil && c.method == "PATCH" {
+		if ifm := strings.Trim(strings.TrimSpace(c.r.Header.Get("If-Match")), `"`); ifm != "" {
+			ver := f.s("versionId")
+			upd := f.s("updatedAt")
+			if ifm != ver && ifm != upd {
+				fail(409, "modified", "无法操作：项目已被修改")
+			}
+		}
+	}
+}
+func safeRename(orig string, i int) string {
+	ext := path.Ext(orig)
+	stem := strings.TrimSuffix(orig, ext)
+	suffix := fmt.Sprintf(" (%d)", i)
+	maxStem := 255 - len(ext) - len(suffix)
+	if maxStem < 1 {
+		ext = ""
+		stem = orig
+		maxStem = 255 - len(suffix)
+	}
+	for len(stem) > maxStem {
+		_, sz := utf8.DecodeLastRuneInString(stem)
+		if sz <= 0 {
+			break
+		}
+		stem = stem[:len(stem)-sz]
+	}
+	return stem + suffix + ext
+}
+func (c *request) tryMutateItem(file, act string, opts M) (meta M, revoked int, errProb *problem) {
+	rbLen := len(c.rollback)
+	c.rows("SAVEPOINT batch_item")
+	defer func() {
+		if x := recover(); x != nil {
+			var p problem
+			switch v := x.(type) {
+			case problem:
+				p = v
+			case problemDetail:
+				p = v.problem
+			default:
+				panic(x)
+			}
+			if p.code == "database" {
+				panic(x)
+			}
+			for i := len(c.rollback) - 1; i >= rbLen; i-- {
+				c.rollback[i]()
+			}
+			c.rollback = c.rollback[:rbLen]
+			c.rows("ROLLBACK TO SAVEPOINT batch_item")
+			c.rows("RELEASE SAVEPOINT batch_item")
+			errProb = &p
+		}
+	}()
+	_, revoked, meta = c.mutateItem(file, act, opts)
+	c.rows("RELEASE SAVEPOINT batch_item")
+	return meta, revoked, nil
+}
+func (c *request) mutate(file, act string) any {
+	res, _, _ := c.mutateItem(file, act, c.data)
+	return res
+}
+func (c *request) mutateItem(file, act string, m M) (any, int, M) {
+	if m == nil {
+		m = M{}
+	}
+	f := c.node(file, act == "restore" || act == "purge")
+	owner := f.s("ownerId")
+	if act == "favorite" || act == "unfavorite" || act == "edit" && m.has("favorite") {
+		if act == "favorite" || act == "edit" && m.b("favorite") {
+			c.rows("insert into favorites values($1,$2) on conflict do nothing", c.uid, file)
+		} else {
+			c.rows("delete from favorites where uid=$1 and file=$2", c.uid, file)
+		}
+		if act != "edit" || !m.has("name") && !m.has("parentId") {
+			node := clean(c.node(file, false))
+			return node, 0, M{"id": node.s("id"), "favorite": node.b("favorite")}
+		}
+	}
+	if act != "copy" {
+		writable(f)
+		if file == f.s("scope") {
+			deny()
+		}
+	}
+	switch act {
+	case "delete":
+		c.change(owner, file, act)
+		oldParent := f.s("parentId")
+		delRow := c.one("update files set deleted=clock_timestamp(),deleted_by=$2 where id=$1 returning deleted", file, c.uid)
+		revokedRows := c.rows("update links set revoked=now(),token_cipher='' where revoked is null and file in(select id from tree where $1=any(ids)) returning (expires is null or expires>now()) and (cap=0 or downloads<cap) active", file)
+		revoked := 0
+		if owner == c.uid {
+			for _, rr := range revokedRows {
+				if rr.b("active") {
+					revoked++
+				}
+			}
+		}
+		meta := M{
+			"id":        file,
+			"name":      f.s("name"),
+			"parentId":  oldParent,
+			"deletedAt": delRow.s("deleted"),
+			"versionId": f.s("versionId"),
+		}
+		return nil, revoked, meta
+	case "purge":
+		if owner != c.uid {
+			deny()
+		}
+		c.change(owner, file, act)
+		c.rows("delete from files where id=$1", file)
+		return nil, 0, nil
+	case "restore":
+		conflictMode := m.s("conflict")
+		undoMode := m.b("undo")
+		if conflictMode != "" && conflictMode != "rename" {
+			bad()
+		}
+		if undoMode {
+			if conflictMode != "" {
+				bad()
+			}
+			c.checkFileGuards(f, m, true)
+		}
+		origParent := f.s("parentId")
+		targetParent := origParent
+		restoredToFallback := false
+		if origParent != "" {
+			parentAlive := c.one("select id from tree where id=$1 and kind='folder' and not trashed", origParent) != nil
+			if !parentAlive {
+				if undoMode {
+					fail(409, "parent_missing", "无法撤销：原文件夹已不存在或已移入回收站")
+				}
+				targetParent = f.s("scope")
+				restoredToFallback = true
+			}
+		}
+		if targetParent != "" {
+			dest := c.folder(targetParent)
+			writable(dest)
+			if owner != dest.s("ownerId") || f.s("scope") != dest.s("scope") {
+				deny()
+			}
+		} else if f.s("scope") != "" {
+			deny()
+		}
+		origName := f.s("name")
+		targetName := origName
+		renamedFrom := ""
+		hasCollision := func(cand string) bool {
+			return c.one("select id from files where owner=$1 and coalesce(parent,'')=$2 and lower(name)=lower($3) and deleted is null and id<>$4 limit 1", owner, targetParent, cand, file) != nil
+		}
+		if hasCollision(targetName) {
+			if conflictMode != "rename" {
+				conflict()
+			}
+			found := false
+			for i := 1; i <= 10000; i++ {
+				cand := safeRename(origName, i)
+				if !hasCollision(cand) {
+					targetName = cand
+					renamedFrom = origName
+					found = true
+					break
+				}
+			}
+			if !found {
+				conflict()
+			}
+		}
+		c.change(owner, file, act)
+		c.rows("update files set deleted=null,deleted_by=null,parent=nullif($2,''),name=$3,updated=clock_timestamp() where id=$1", file, targetParent, targetName)
+		node := clean(c.node(file, false))
+		if renamedFrom != "" {
+			node["renamedFrom"] = renamedFrom
+		}
+		if restoredToFallback {
+			node["restoredToFallback"] = true
+		}
+		meta := M{
+			"id":                 node.s("id"),
+			"name":               node.s("name"),
+			"parentId":           node.s("parentId"),
+			"updatedAt":          node.s("updatedAt"),
+			"versionId":          node.s("versionId"),
+			"restoredToFallback": restoredToFallback,
+		}
+		if renamedFrom != "" {
+			meta["renamedFrom"] = renamedFrom
+		}
+		return node, 0, meta
+	case "copy", "move", "edit":
+		if act != "copy" {
+			c.checkFileGuards(f, m, false)
+		}
+		oldParent := f.s("parentId")
+		parent := m.s("parentId")
+		if !m.has("parentId") && act == "edit" {
+			parent = oldParent
+		}
+		dest := c.folder(parent)
+		writable(dest)
+		if c.one("select id from tree where id=$1 and $2=any(ids)", parent, file) != nil {
+			conflict()
+		}
+		name := f.s("name")
+		if m.has("name") {
+			name = nameOK(m.s("name"))
+		}
+		if act == "copy" {
+			to := dest.s("ownerId")
+			if to != c.uid && owner != to {
+				deny()
+			}
+			c.change(owner, file, act)
+			files := c.rows("select id,parent,name,kind,blob from tree where $1=any(ids) and not trashed order by cardinality(ids)", file)
+			mapping := map[string]string{}
+			for _, v := range files {
+				par, n := mapping[v.s("parent")], v.s("name")
+				if v.s("id") == file {
+					par, n = parent, name
+				}
+				x := c.newNode(to, par, n, v.s("kind"))
+				mapping[v.s("id")] = x
+				if v.s("blob") != "" {
+					c.version(x, v.s("blob"))
+				}
+			}
+			file = mapping[file]
+			c.quota(to, 0)
+			node := clean(c.node(file, false))
+			return node, 0, M{"id": node.s("id"), "name": node.s("name"), "parentId": node.s("parentId")}
+		}
+		if owner != dest.s("ownerId") || f.s("scope") != dest.s("scope") {
+			deny()
+		}
+		c.change(owner, file, act)
+		c.rows("update files set name=$2,parent=nullif($3,''),updated=clock_timestamp() where id=$1", file, name, parent)
+		node := clean(c.node(file, false))
+		meta := M{
+			"id":          node.s("id"),
+			"name":        node.s("name"),
+			"oldParentId": oldParent,
+			"parentId":    node.s("parentId"),
+			"updatedAt":   node.s("updatedAt"),
+			"versionId":   node.s("versionId"),
+		}
+		return node, 0, meta
+	default:
+		bad()
+	}
+	return nil, 0, nil
+}
+func (c *request) versions(file, version, op string) any {
+	f := c.node(file, false)
+	if c.method == "GET" {
+		return list(c.rows(`select v.id,v.author,v.created "createdAt",b.size,b.hash,v.id=$2 "current" from versions v join blobs b on v.blob=b.id where v.file=$1 order by seq desc`, file, f.s("versionId")))
+	}
+	writable(f)
+	v := require(c.one("select blob from versions where file=$1 and id=$2", file, version))
+	if c.method == "POST" && op == "restore" {
+		c.version(file, v.s("blob"))
+		c.quota(f.s("ownerId"), 0)
+	} else if c.method == "DELETE" && version != f.s("versionId") {
+		c.rows("delete from versions where id=$1", version)
+	} else {
+		bad()
+	}
+	c.change(f.s("ownerId"), file, "version")
+	return nil
+}
+func rename(name string, i int) string {
+	ext := path.Ext(name)
+	return fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(name, ext), i, ext)
+}
