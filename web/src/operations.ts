@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {supported} from './channels'
 import {api,id,list,patch,post,query,response,type Data} from './api'
-import {btn,card,closeText,copy,date,div,empty,facts,fail,field,form,h,hint,input,labels,lang,link,load,message,modal,row,select,size,state,statusName,t,title,toast,type Child} from './ui'
+import {btn,card,closeText,copyStrict,date,div,empty,facts,fail,field,form,h,hint,input,labels,lang,link,load,message,modal,row,select,size,state,statusName,t,title,toast,type Child} from './ui'
 
 const backupPath='/admin/backup'
 export const limits:Record<string,[number,number]>={
@@ -61,10 +61,11 @@ export const settingLabels={
   for(const n of Object.values(v))if(typeof n==='number'&&!Number.isSafeInteger(n))throw Error(t('请使用有效整数。|Enter a valid integer.|有効な整数を入力してください。'))
  }
 export function backups(signal?:AbortSignal){
- const area=div(),listBox=div(),guide=card(),autoBar=row(),pollStatus=hint('')
+ const area=div(),listBox=div(),guide=card(),autoBar=row(),pollStatus=hint(''),syncInfo=hint('')
  const srLive=h('span','srOnly')
  srLive.setAttribute('aria-live','polite')
  srLive.setAttribute('aria-atomic','true')
+ syncInfo.hidden=true
  listBox.setAttribute('role','radiogroup')
  listBox.setAttribute('aria-label',t('选择备份快照以查看恢复说明|Select a backup snapshot to view recovery instructions|復旧手順を確認するスナップショットを選択'))
  guide.classList.add('snapGuide')
@@ -74,12 +75,71 @@ export function backups(signal?:AbortSignal){
  autoBar.hidden=true
  let timer=0,disposed=false,loadedOnce=false,autoPaused=false,requestSeq=0
  let fetchCtrl:AbortController|null=null,fetchIsAuto=false
+ let lastSyncedAt:number|null=null,syncFailed=false,syncError=''
+ let syncOpenModal:(()=>void)|null=null
  let selectedId='',snapshots:Data[]=[],lastGuideKey='',lastListKey=''
  const states:Data={queued:'已排队|Queued|待機中',ready:'可用|Ready|利用可能',failed:'失败|Failed|失敗',running:'备份中|Running|実行中'}
  const announce=(text:string)=>{
   if(!text)return
   srLive.textContent=''
   queueMicrotask(()=>{if(!disposed&&area.isConnected)srLive.textContent=text})
+ }
+ const hasActiveJobs=()=>snapshots.some(r=>r.status==='queued'||r.status==='running')
+ const fmtSyncTime=(ms:number|null)=>ms?new Date(ms).toLocaleString(lang(),{dateStyle:'short',timeStyle:'medium'}):'—'
+ const syncNoteText=()=>{
+  if(!lastSyncedAt)return ''
+  const ts=fmtSyncTime(lastSyncedAt),l=lang()
+  if(syncFailed){
+   return l==='en'
+    ?`Last refresh failed (${syncError}). Still showing snapshot state from ${ts}; server retention is unconfirmed. Retry manual refresh and verify with the server CLI before restoring.`
+    :l==='ja'
+     ?`前回の更新に失敗しました（${syncError}）。${ts} 時点の記録を表示中で、サーバー上の残存は未確認です。手動更新を再試行し、復元前にサーバーコマンドで検証してください。`
+     :`最近一次刷新失败（${syncError}），当前仍显示 ${ts} 的旧同步记录，无法确认服务端是否仍保留该快照；请重试手动刷新，实际恢复以服务器命令校验为准。`
+  }
+  if(autoPaused){
+   return l==='en'
+    ?`Synced at ${ts} · Auto-refresh is paused, so server pruning or status changes will not sync automatically. Refresh status before acting; restore runs via server CLI verification.`
+    :l==='ja'
+     ?`同期時点：${ts} ・自動更新は一時停止中のため、サーバー側の整理や状態変化は自動反映されません。操作前に手動更新でき、復元はサーバーコマンドで検証・実行されます。`
+     :`状态时点：${ts} · 本页自动刷新已暂停，服务端清理或状态变更不会自动同步；操作前可手动刷新，实际恢复仅通过服务器命令校验并执行。`
+  }
+  if(hasActiveJobs()){
+   return l==='en'
+    ?`Synced at ${ts} (auto-refreshing every 15s; restore is verified and run via server CLI only).`
+    :l==='ja'
+     ?`同期時点：${ts}（15秒ごとに自動更新中。復元はサーバーコマンドのみで検証・実行されます）。`
+     :`状态时点：${ts}（每 15 秒自动同步；实际恢复仅通过服务器命令校验并执行）。`
+  }
+  return l==='en'
+   ?`Synced at ${ts} (no active backup; auto-refresh is idle, so server pruning will not sync automatically. Refresh manually to confirm latest server state; restore runs via server CLI).`
+   :l==='ja'
+    ?`同期時点：${ts}（実行中のバックアップがなく自動更新は停止中のため、サーバー側の整理は自動反映されません。必要時に手動更新し、復元はサーバーコマンドで検証してください）。`
+    :`状态时点：${ts}（当前无进行中备份、未开启自动轮询，服务端清理不会自动同步；如需确认最新状态请手动刷新，实际恢复以服务器命令校验为准）。`
+ }
+ const applySyncNote=(el:HTMLElement,note:string)=>{
+  el.hidden=!note
+  if(el.textContent!==note)el.textContent=note
+  el.className=syncFailed?'error':'muted'
+ }
+ const updateSyncNotices=()=>{
+  const note=syncNoteText()
+  applySyncNote(syncInfo,note)
+  const guideSync=guide.querySelector<HTMLElement>('[data-guide-sync]')
+  if(guideSync)applySyncNote(guideSync,note)
+  syncOpenModal?.()
+ }
+ const copySnapshotId=(sid:string)=>{
+  const ts=fmtSyncTime(lastSyncedAt)
+  if(syncFailed||autoPaused||!hasActiveJobs()){
+   const l=lang()
+   const ok=l==='en'
+    ?`Snapshot ID copied (from ${ts} sync; refresh or verify on the server before restoring).`
+    :l==='ja'
+     ?`スナップショットIDをコピーしました（${ts} 同期時点の記録です。復元前に更新またはサーバー上で検証してください）。`
+     :`已复制快照编号（记录时点 ${ts}，恢复前请先刷新或在服务器校验）。`
+   return copyStrict(sid,ok)
+  }
+  return copyStrict(sid)
  }
  const snapKey=(r:Data)=>JSON.stringify([String(r.id||''),String(r.status||''),String(r.createdAt||''),r.size??'',String(r.verifiedAt||''),String(r.error||'')])
  const guideKey=()=>{
@@ -93,7 +153,6 @@ export function backups(signal?:AbortSignal){
   hint('需要空数据库和空文件目录。请事先保管原主密钥，恢复后检查文件一致性。|Use an empty database and file directory. Keep the original master key separately and check file consistency after recovery.|空のデータベースと保存先が必要です。元のマスターキーを別に保管し、復旧後に整合性を確認してください。')
  ]
  const clearTimer=()=>{if(timer){clearTimeout(timer);timer=0}}
- const hasActiveJobs=()=>snapshots.some(r=>r.status==='queued'||r.status==='running')
  const schedulePoll=()=>{
   clearTimer()
   if(disposed||autoPaused||!hasActiveJobs())return
@@ -108,9 +167,11 @@ export function backups(signal?:AbortSignal){
    clearTimer()
    if(fetchIsAuto&&fetchCtrl){fetchCtrl.abort();fetchCtrl=null;fetchIsAuto=false;requestSeq++}
    renderAutoBar()
+   updateSyncNotices()
    announce(pollStatus.textContent||'')
   }else{
    renderAutoBar()
+   updateSyncNotices()
    announce(pollStatus.textContent||'')
    void update(false)
   }
@@ -171,14 +232,18 @@ export function backups(signal?:AbortSignal){
   if(!chosen){
    const alertBox=h('p','error snapAlert',t('先前所选快照已不在当前列表中（可能已被清理）。已禁止复制该编号，请重新选择可用快照。|The previously selected snapshot is no longer in the list. Copying is disabled; select another ready snapshot.|選択していたスナップショットは一覧にありません（整理された可能性があります）。誤コピー防止のためコピーを無効化しました。別項目を選択してください。'))
    alertBox.setAttribute('role','alert')
+   const guideSync=hint('')
+   guideSync.dataset.guideSync='1'
    const clearBtn=btn('清除失效选择|Clear selection|選択をクリア',()=>{selectedId='';renderGuide();renderList();refreshBtn.focus({preventScroll:true})},'outline')
    clearBtn.dataset.guideRole='clear'
    guide.replaceChildren(
     title('所选快照已失效|Selected snapshot unavailable|選択中のスナップショットは無効です'),
     alertBox,
+    guideSync,
     h('code','wrap',selectedId),
     row(clearBtn)
    )
+   applySyncNote(guideSync,syncNoteText())
    if(guideRole&&canRestoreFocus)clearBtn.focus({preventScroll:true})
    return
   }
@@ -186,20 +251,26 @@ export function backups(signal?:AbortSignal){
    const stLabel=t(states[chosen.status]||String(chosen.status||''))
    const alertBox=h('p','error snapAlert',t('所选快照当前状态为「|Selected snapshot is currently "|選択中のスナップショットは現在「')+stLabel+t('」，不可用于恢复说明复制。请等待其变为可用或改选其他可用快照。|", so copying for recovery is disabled. Wait until ready or choose another ready snapshot.|」のため復旧用IDをコピーできません。利用可能になるまで待つか別項目を選択してください。'))
    alertBox.setAttribute('role','alert')
+   const guideSync=hint('')
+   guideSync.dataset.guideSync='1'
    const clearBtn=btn('清除选择|Clear selection|選択解除',()=>{selectedId='';renderGuide();renderList();refreshBtn.focus({preventScroll:true})},'outline')
    clearBtn.dataset.guideRole='clear'
    guide.replaceChildren(
     title('所选快照暂不可用|Selected snapshot not ready|選択中のスナップショットは利用不可です'),
     alertBox,
+    guideSync,
     row(h('strong','wrap',date(chosen.createdAt)),snapBadge(String(chosen.status||'')),hint(size(chosen.size))),
     chosen.error&&h('p','error',String(chosen.error)),
     h('code','wrap',String(chosen.id)),
     row(clearBtn)
    )
+   applySyncNote(guideSync,syncNoteText())
    if(guideRole&&canRestoreFocus)clearBtn.focus({preventScroll:true})
    return
   }
   const sid=String(chosen.id)
+  const guideSync=hint('')
+  guideSync.dataset.guideSync='1'
   const copyBtn=btn('复制快照编号|Copy snapshot ID|IDをコピー',()=>{
    const live=snapshots.find(x=>String(x.id)===sid)
    if(!live||live.status!=='ready'){
@@ -207,18 +278,27 @@ export function backups(signal?:AbortSignal){
     renderGuide(true);renderList(true)
     return
    }
-   return copy(sid)
+   return copySnapshotId(sid)
   },'primary')
   copyBtn.dataset.guideRole='copy'
+  const guideRefreshBtn=btn('刷新状态|Refresh status|状態を更新',async()=>{
+   await update(false,true)
+   if(!guideRefreshBtn.isConnected&&!document.querySelector('dialog[open]')&&(document.activeElement===document.body||document.activeElement===null)){
+    ;(guide.querySelector<HTMLElement>('[data-guide-role]')||refreshBtn).focus({preventScroll:true})
+   }
+  },'outline')
+  guideRefreshBtn.dataset.guideRole='refresh'
   const clearBtn=btn('取消选择|Clear selection|選択解除',()=>{const prev=selectedId;selectedId='';renderGuide();renderList();if(!focusSnapshot(prev,'pick',true))refreshBtn.focus({preventScroll:true})},'outline')
   clearBtn.dataset.guideRole='clear'
   guide.replaceChildren(
    row(title('已选快照恢复说明|Selected snapshot recovery instructions|選択中スナップショットの復旧手順'),h('span','stateTag','✓ '+t('已选快照|Selected|選択中'))),
    row(h('strong','wrap',date(chosen.createdAt)),snapBadge(String(chosen.status||'')),hint(size(chosen.size)),hint(chosen.verifiedAt?t('上次校验|Last verified|最終検証')+' · '+date(chosen.verifiedAt):t('尚未记录校验时间|Not yet verified|未検証'))),
+   guideSync,
    ...recoveryHints(),
    h('code','wrap',sid),
-   row(copyBtn,clearBtn)
+   row(copyBtn,guideRefreshBtn,clearBtn)
   )
+  applySyncNote(guideSync,syncNoteText())
   if(guideRole&&canRestoreFocus){
    const next=guide.querySelector<HTMLElement>(`[data-guide-role="${guideRole}"]`)||copyBtn
    next.focus({preventScroll:true})
@@ -290,21 +370,85 @@ export function backups(signal?:AbortSignal){
      renderGuide(true);renderList(true)
      return
     }
+    const metaRow=row()
+    const modalAlert=h('p','error snapAlert','')
+    modalAlert.setAttribute('role','alert')
+    modalAlert.hidden=true
+    const modalSync=hint('')
     const dlg=modal('恢复到空实例|Restore to an empty instance|空のインスタンスに復旧',
-     row(h('strong','wrap',date(live.createdAt)),snapBadge(String(live.status||'')),hint(size(live.size)),hint(live.verifiedAt?t('上次校验|Last verified|最終検証')+' · '+date(live.verifiedAt):t('尚未记录校验时间|Not yet verified|未検証'))),
+     metaRow,
+     modalAlert,
+     modalSync,
      ...recoveryHints(),
      h('code','wrap',sid))
     dlg.dataset.customFocus='1'
-    dlg.append(row(btn('复制快照编号|Copy snapshot ID|IDをコピー',()=>{
+    const modalCloseBtn=btn(closeText,()=>dlg.close(),'end outline')
+    const modalCopyBtn=btn('复制快照编号|Copy snapshot ID|IDをコピー',()=>{
      const cur=snapshots.find(x=>String(x.id)===sid)
      if(!cur||cur.status!=='ready'){
+      syncModal()
       toast(t('该快照状态已变更，当前不可用于恢复说明复制，请重新选择可用快照。|Snapshot status changed and is no longer ready for recovery copy. Select another ready snapshot.|スナップショットの状態が変更され復旧用にコピーできません。別の利用可能な項目を選択してください。'),true)
-      dlg.close()
       return
      }
-     return copy(sid)
-    },'primary'),btn(closeText,()=>dlg.close(),'end outline')))
-    dlg.addEventListener('close',()=>{if(!focusSnapshot(sid,'recovery',true))refreshBtn.focus({preventScroll:true})},{once:true})
+     return copySnapshotId(sid)
+    },'primary')
+    const modalRefreshBtn=btn('刷新状态|Refresh status|状態を更新',async()=>{
+     await update(false,true)
+     queueMicrotask(()=>{
+      if(dlg.open&&dlg.isConnected&&(document.activeElement===document.body||document.activeElement===null||document.activeElement===dlg)){
+       const cur=snapshots.find(x=>String(x.id)===sid)
+       ;(!cur||cur.status!=='ready'?modalCloseBtn:modalRefreshBtn).focus({preventScroll:true})
+      }
+     })
+    },'outline')
+    const syncModal=()=>{
+     if(!dlg.isConnected)return
+     const cur=snapshots.find(x=>String(x.id)===sid)
+     applySyncNote(modalSync,syncNoteText())
+     if(!cur){
+      const msg=t('该快照已不在服务端最新列表中（可能已被清理），已禁止继续复制该编号；请关闭弹窗后重新选择可用快照。|This snapshot is no longer in the latest server list (it may have been pruned). Copying is disabled; close this dialog and select another ready snapshot.|このスナップショットはサーバーの最新一覧にありません（整理された可能性があります）。コピーを無効化しました。閉じて別の利用可能な項目を選択してください。')
+      if(modalAlert.hidden||modalAlert.textContent!==msg){
+       modalAlert.textContent=msg
+       modalAlert.hidden=false
+      }
+      if(document.activeElement===modalCopyBtn)modalCloseBtn.focus({preventScroll:true})
+      modalCopyBtn.disabled=true
+      return
+     }
+     const nextMeta=snapKey(cur)
+     if(metaRow.dataset.snapSig!==nextMeta){
+      metaRow.dataset.snapSig=nextMeta
+      metaRow.replaceChildren(
+       h('strong','wrap',date(cur.createdAt)),
+       snapBadge(String(cur.status||'')),
+       hint(size(cur.size)),
+       hint(cur.verifiedAt?t('上次校验|Last verified|最終検証')+' · '+date(cur.verifiedAt):t('尚未记录校验时间|Not yet verified|未検証'))
+      )
+     }
+     if(cur.status!=='ready'){
+      const stLabel=t(states[cur.status]||String(cur.status||''))
+      const msg=t('该快照最新状态为「|This snapshot is now "|このスナップショットの最新状態は「')+stLabel+t('」，当前不可用于恢复说明复制。|", so copying for recovery is disabled.|」のため復旧用にコピーできません。')
+      if(modalAlert.hidden||modalAlert.textContent!==msg){
+       modalAlert.textContent=msg
+       modalAlert.hidden=false
+      }
+      if(document.activeElement===modalCopyBtn)modalCloseBtn.focus({preventScroll:true})
+      modalCopyBtn.disabled=true
+      return
+     }
+     if(!modalAlert.hidden){
+      modalAlert.hidden=true
+      modalAlert.textContent=''
+      modalCopyBtn.disabled=false
+     }
+    }
+    dlg.append(row(modalCopyBtn,modalRefreshBtn,modalCloseBtn))
+    syncOpenModal=syncModal
+    syncModal()
+    dlg.addEventListener('close',()=>{
+     if(syncOpenModal===syncModal)syncOpenModal=null
+     if(!focusSnapshot(sid,'recovery',true))refreshBtn.focus({preventScroll:true})
+    },{once:true})
    },'outline')
    recovery.dataset.snapRole='recovery'
    recovery.addEventListener('click',e=>e.stopPropagation())
@@ -352,12 +496,14 @@ export function backups(signal?:AbortSignal){
   if(isAuto&&autoPaused)return
   clearTimer()
   const seq=++requestSeq
+  const reqStartedAt=Date.now()
   if(fetchCtrl){fetchCtrl.abort();fetchCtrl=null}
   const ctrl=new AbortController()
   fetchCtrl=ctrl
   fetchIsAuto=isAuto
   if(!loadedOnce){
    lastListKey=''
+   syncInfo.hidden=true
    listBox.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   }
   try{
@@ -372,9 +518,13 @@ export function backups(signal?:AbortSignal){
    const wasLoaded=loadedOnce
    snapshots=items
    loadedOnce=true
+   lastSyncedAt=reqStartedAt
+   syncFailed=false
+   syncError=''
    renderAutoBar()
    renderGuide()
    renderList()
+   updateSyncNotices()
    if(announceManual){
     announce(snapshots.length
      ?`${t('备份记录已刷新|Snapshots refreshed|バックアップ履歴を更新しました')}（${snapshots.length} ${t('条|items|件')}）`
@@ -405,9 +555,21 @@ export function backups(signal?:AbortSignal){
    if(disposed||seq!==requestSeq||ctrl.signal.aborted)return
    if(!loadedOnce){
     lastListKey=''
+    syncInfo.hidden=true
     listBox.replaceChildren(h('div','error',message(e)),btn('重试|Retry|再試行',()=>update(false),'outline'))
-   }else if(!isAuto){
-    fail(e)
+   }else{
+    syncFailed=true
+    syncError=message(e)
+    updateSyncNotices()
+    if(!isAuto){
+     fail(e)
+     const ts=fmtSyncTime(lastSyncedAt),l=lang()
+     announce(l==='en'
+      ?`Refresh failed. Still showing snapshot state from ${ts}.`
+      :l==='ja'
+       ?`更新に失敗しました。${ts} 時点の記録を表示中です。`
+       :`手动刷新失败，当前仍显示 ${ts} 的旧同步记录。`)
+    }
    }
    if(loadedOnce)schedulePoll()
   }finally{
@@ -423,8 +585,8 @@ export function backups(signal?:AbortSignal){
   await update(false)
  },'primary')
  const refreshBtn=btn('刷新|Refresh|更新',()=>update(false,true),'outline')
- signal?.addEventListener('abort',()=>{disposed=true;clearTimer();requestSeq++;fetchCtrl?.abort();fetchCtrl=null})
- area.append(autoBar,srLive,listBox,guide)
+ signal?.addEventListener('abort',()=>{disposed=true;syncOpenModal=null;clearTimer();requestSeq++;fetchCtrl?.abort();fetchCtrl=null})
+ area.append(autoBar,syncInfo,srLive,listBox,guide)
  renderGuide(true)
  void update(false)
  return card(title('备份记录|Snapshots|バックアップ履歴'),row(start,refreshBtn),area)
