@@ -339,6 +339,7 @@ export function cancelUploadSession(opts:{id:string;tus:boolean;size?:number;sil
   if(res.outcome==='cancelled'){
    forgetUpload(uid)
    dropUploadTask(uid)
+   window.dispatchEvent(new Event('spacechanged'))
   }else if(res.outcome==='completed'){
    forgetUpload(uid)
    dropUploadTask(uid)
@@ -721,6 +722,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     clearWaitTimer()
     setOpsDisabled(true)
     controller?.abort();controller=null
+    const hadSession=!!session
     let res:CancelUploadResult={outcome:'cancelled',message:''}
     if(session&&state.user===owner&&epoch===queueEpoch){
      setStatus('↻ '+t('正在取消并核实状态…|Cancelling and verifying…|中止して状態を確認中…'))
@@ -734,6 +736,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      cancelled=true;cancelling=false
      forget();session='';lastOffset=0
      cleanupTask()
+     if(hadSession)window.dispatchEvent(new Event('spacechanged'))
      return res
     }
     if(res.outcome==='completed'){

@@ -6,7 +6,7 @@ import {
   h, div, row, card, btn, link, go, form, input, field, itemField,
   title, hint, t, state, toast, fail, message, load, modal, ask, copyStrict, facts,
   size, date, appearance, userAvatar, labels, save, remove, done, empty, back, refresh,
-  sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin,
+  views, sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin,
   notifyUnreadChanged, notifSync, lazyChunk, lazyMount, type NotifSyncMode, type Child
 } from './ui'
 
@@ -795,18 +795,23 @@ function jumpToSpaceFile(parentId:string,fileId:string){
 function spaceView(user:User,signal?:AbortSignal){
  const uid=user.id
  const box=div()
- void load(box,async()=>{
-  const data=await api('/space','GET',undefined,signal)
-  if(signal?.aborted||state.user?.id!==uid)return []
-  const used=numOrNull(data.used)
-  const quota=numOrNull(data.quota)
-  const active=numOrNull(data.active)
-  const versions=numOrNull(data.versions)
-  const trash=numOrNull(data.trash)
-  const reserved=numOrNull(data.reserved)
-  const available=numOrNull(data.available)
-  if(used!==null)user.used=used
-  if(quota!==null)user.quota=quota
+ let fetchSeq=0
+ const refreshSpace=()=>{
+  const mySeq=++fetchSeq
+  return load(box,async()=>{
+   const data=await api('/space','GET',undefined,signal)
+   if(signal?.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return []
+   const used=numOrNull(data.used)
+   const quota=numOrNull(data.quota)
+   const active=numOrNull(data.active)
+   const versions=numOrNull(data.versions)
+   const trash=numOrNull(data.trash)
+   const reserved=numOrNull(data.reserved)
+   const available=numOrNull(data.available)
+   if(used!==null)user.used=used
+   if(quota!==null)user.quota=quota
+   if(reserved!==null)user.reserved=reserved
+   window.dispatchEvent(new CustomEvent('spacechanged',{detail:{uid,used:data.used,quota:data.quota,reserved:data.reserved}}))
 
   const rawCategories:Data[]=Array.isArray(data.categories)?data.categories:[]
   const rawLargest:Data[]=Array.isArray(data.largestFiles)?data.largestFiles:[]
@@ -862,7 +867,12 @@ function spaceView(user:User,signal?:AbortSignal){
    bar,
    metricsGrid,
    hint('配额口径：已计入配额 = 当前有效文件 + 历史版本 + 回收站；在途上传预占独立扣除可用额度，不计入已用文件。缩略图、预览缓存与服务端备份不计入个人配额。|Quota accounting: Counted used = active files + historical versions + trash; upload reservations deduct separately from available allowance without inflating used bytes. Thumbnails, preview cache, and server backups do not count toward personal quota.|容量基準：使用済み＝有効ファイル＋履歴バージョン＋ゴミ箱（アップロード予約は利用可能残量から別途差し引かれます）。サムネイル・プレビューキャッシュ・バックアップは個人容量に含まれません。'),
-   row(link('查看大文件|Large files|大容量ファイル','large','outline'),link(labels.trash,'trash','outline'),cleanVersionsBtn)
+   row(
+    link('查看大文件|Large files|大容量ファイル','large','outline'),
+    link(labels.trash,'trash','outline'),
+    cleanVersionsBtn,
+    reserved&&reserved>0?link('管理未完成上传|Manage unfinished uploads|未完了アップロードを管理','uploads','outline'):null
+   )
   )
 
   // Donut chart + keyboard/screen-reader equivalent breakdown (FILE-12 / UI-15)
@@ -959,7 +969,10 @@ function spaceView(user:User,signal?:AbortSignal){
    title('按类型空间分布|Storage breakdown by type|種類別ストレージ内訳'),
    hint('环形图与下方列表展示互斥的已计入配额构成（各有效文件分类合计等于当前有效文件，叠加历史版本与回收站等于已计入配额，无重复累计）；在途上传预占不混入环形图。点击每项「去清理」直接跳转对应视图。|The donut chart and accessible list show mutually exclusive slices of counted quota (active categories sum to active files, plus historical versions and trash = counted used, with zero double-counting). Upload reservations stay separate. Use Clean up on any row to jump directly to its view.|ドーナツグラフと一覧は重複のない容量内訳（有効ファイル分類＋履歴バージョン＋ゴミ箱＝使用済み）を表示します。アップロード予約は別枠です。各項目の「整理する」から該当画面へ移動できます。'),
    h('div','spaceDonutLayout',donutVisual,legendList),
-   reserved&&reserved>0?h('p','envNotice wrap',`${t('另存在途上传预占|Additional in-flight upload reservations|別途アップロード予約')}：${size(reserved)}（${t('已从可用额度扣除，未计入上方已用环形图|deducted from available allowance, separate from counted used chart|利用可能残量から控除・上の使用済みグラフとは別枠')}）`):null
+   reserved&&reserved>0?h('div','envNotice stack',
+    h('p','wrap',`${t('另存在途上传预占|Additional in-flight upload reservations|別途アップロード予約')}：${size(reserved)}（${t('已从可用额度扣除，未计入上方已用环形图|deducted from available allowance, separate from counted used chart|利用可能残量から控除・上の使用済みグラフとは別枠')}）`),
+    row(link('管理未完成上传|Manage unfinished uploads|未完了アップロードを管理','uploads','outline'))
+   ):null
   )
 
   // Top 20 Folders (incremental folder_stats, explicit non-additive parent/child marking)
@@ -1093,7 +1106,138 @@ function spaceView(user:User,signal?:AbortSignal){
   )
 
   return [summaryCard,donutCard,foldersCard,largestFilesCard,groupsCard]
- })
+  })
+ }
+ const onSpaceChange=(ev:Event)=>{
+  const d=(ev as CustomEvent<{uid?:string;used?:number}>).detail
+  if(d?.uid&&(d.uid!==uid||state.user?.id!==uid))return
+  if(typeof d?.used==='number')return
+  void refreshSpace()
+ }
+ window.addEventListener('fileschanged',onSpaceChange,{signal})
+ window.addEventListener('spacechanged',onSpaceChange,{signal})
+ void refreshSpace()
+ return box
+}
+function uploadsView(user:User,signal?:AbortSignal){
+ const uid=user.id
+ const box=div()
+ let fetchSeq=0
+ let cancellingHere=false
+ const fetchUploads=()=>{
+  const mySeq=++fetchSeq
+  return load(box,async()=>{
+   const [data,spaceData]=await Promise.all([
+    api('/uploads','GET',undefined,signal),
+    api('/space','GET',undefined,signal).catch(()=>null as Data|null)
+   ])
+   if(signal?.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return []
+   const items:Data[]=Array.isArray(data.items)?data.items:[]
+   const sUsed=spaceData?numOrNull(spaceData.used):null
+   const sQuota=spaceData?numOrNull(spaceData.quota):null
+   const sReserved=spaceData?numOrNull(spaceData.reserved):null
+   const sAvail=spaceData?numOrNull(spaceData.available):null
+   if(spaceData){
+    if(sUsed!==null)user.used=sUsed
+    if(sQuota!==null)user.quota=sQuota
+    if(sReserved!==null)user.reserved=sReserved
+    window.dispatchEvent(new CustomEvent('spacechanged',{detail:{uid,used:spaceData.used,quota:spaceData.quota,reserved:spaceData.reserved}}))
+   }
+   const summaryMetrics=spaceData?h('div','spaceMetrics',
+    ...([
+     ['在途上传预占|Upload reservations|アップロード予約',fmtBytesOrUnknown(sReserved)],
+     ['当前可用额度|Available allowance|利用可能残量',fmtBytesOrUnknown(sAvail)],
+     ['已计入配额|Counted used|容量計上合計',`${fmtBytesOrUnknown(sUsed)} / ${fmtBytesOrUnknown(sQuota)}`]
+    ] as Array<[string,string]>).map(([lbl,val])=>h('div','spaceMetricCard stack',h('small','muted',t(lbl)),h('strong','wrap',val)))
+   ):null
+   const summaryCard=card(
+    row(
+     h('strong','',t('未完成上传与预留空间|Unfinished uploads & reserved space|未完了アップロードと予約容量')),
+     btn('刷新|Refresh|更新',()=>void fetchUploads(),'outline'),
+     link(views.space,'space','outline')
+    ),
+    summaryMetrics,
+    hint('此处列出当前账号在服务端尚未过期且仍占预留的未完成上传。点击「取消上传」会向服务端请求终止该会话并释放预留空间，须待服务端确认后才会从列表移除并按真实返回更新空间用量；若取消未能确认，将保留该记录及操作入口，不影响网盘中已完成的文件。|Lists active unfinished uploads on the server that still hold reservations for this account. Clicking Cancel upload asks the server to terminate the session and release its reservation; items are removed and space usage refreshes only after server confirmation. Unconfirmed failures keep the item and controls intact without affecting completed files.|このアカウントでサーバー上に残っている未完了アップロードを表示します。「アップロードを中止」はサーバーへ中止を要求し、サーバー確認後にのみ一覧から削除して容量を再取得します。確認できない場合は項目と操作を残します（完了済みファイルには影響しません）。')
+   )
+   if(!items.length){
+    const emptyKids:Child[]=[
+     summaryCard,
+     card(
+      hint('当前没有由您发起的未完成上传。|No unfinished uploads started by your account.|現在、未完了のアップロードはありません。'),
+      sReserved&&sReserved>0
+       ?h('p','envNotice wrap',`${t('当前个人配额仍有在途上传预占|Your quota still has in-flight upload reservations|現在の容量には別途アップロード予約が残っています')}：${size(sReserved)}（${t('可能来自其他进行中的上传会话或共享目录上传，待其完成、取消或过期后自动释放|may come from another active upload session or shared folder upload; released when it finishes, cancels, or expires|他の進行中セッションや共有フォルダのアップロードによるもので、完了・中止・期限切れ後に解放されます')}）。`)
+       :null
+     )
+    ]
+    return emptyKids
+   }
+   const cards=items.map(r=>{
+    const total=typeof r.size==='number'&&Number.isFinite(r.size)&&r.size>=0?r.size:0
+    const off=typeof r.offset==='number'&&Number.isFinite(r.offset)&&r.offset>=0?r.offset:0
+    const pct=total>0?Math.min(100,Math.floor((off/total)*100)):0
+    const pctTag=h('span','stateTag warn poolTag',total>0?`${pct}% · ${size(off)} / ${size(total)}`:size(total))
+    const errBox=h('p','error snapAlert wrap')
+    errBox.setAttribute('role','alert')
+    errBox.hidden=true
+    const meta=h('div','row poolFacts',
+     hint(`${t('预留大小|Reserved size|予約サイズ')}：${size(total)}`),
+     hint(`${t('服务端已收|Server received|サーバー受信済み')}：${size(off)}`),
+     r.expires?hint(`${t(labels.expires)}：${date(String(r.expires))}`):null,
+     hint(`${t(labels.tus)}：${t(r.tus?'是|Yes|はい':'否|No|いいえ')}`)
+    )
+    const cancelLabel='取消上传|Cancel upload|アップロードを中止'
+    const cancelDetails=`${String(r.name||r.id)}（${size(total)}）— ${t('将向服务端请求取消该未完成上传并释放其占用的预留空间（不影响网盘中已完成的文件）；须经服务端确认后才会从列表移除。|Requests server cancellation for this unfinished upload to release its reserved space (completed files are unaffected). It will be removed only after server confirmation.|サーバーへ中止を要求し、予約容量を解放します（完了済みファイルには影響しません）。サーバー確認後に一覧から削除されます。')}`
+    const ops=row(
+     canResume(r)&&btn('选择原文件并继续|Select original and resume|元のファイルで再開',()=>resumeTransfer(r),'outline'),
+     btn(cancelLabel,()=>ask('取消未完成上传|Cancel unfinished upload|未完了アップロードを中止',cancelDetails,async()=>{
+      errBox.hidden=true
+      errBox.textContent=''
+      const uploadId=String(r.id||'')
+      const res=await (async()=>{
+       cancellingHere=true
+       try{
+        return await cancelUploadSession({
+         id:uploadId,
+         tus:!!r.tus,
+         size:typeof r.size==='number'&&Number.isSafeInteger(r.size)&&r.size>=0?r.size:undefined,
+         silent:true
+        })
+       }finally{
+        cancellingHere=false
+       }
+      })()
+      if(res.outcome==='unconfirmed'){
+       errBox.textContent=res.message
+       errBox.hidden=false
+       throw Error(res.message)
+      }
+      const note=res.outcome==='completed'
+       ?res.message
+       :t('未完成上传已取消，列表与空间用量已按服务端最新状态更新。|Unfinished upload cancelled. List and space usage refreshed from server.|未完了アップロードを中止しました。一覧と容量をサーバーの最新状態に更新しました。')
+      await fetchUploads()
+      queueMicrotask(()=>toast(note))
+     }),'danger')
+    )
+    return card(
+     row(h('strong','wrap',String(r.name||r.id)),pctTag),
+     meta,
+     errBox,
+     ops
+    )
+   })
+   return [summaryCard,...cards]
+  })
+ }
+ const onUploadsChange=(ev:Event)=>{
+  if(cancellingHere)return
+  const d=(ev as CustomEvent<{uid?:string;used?:number}>).detail
+  if(d?.uid&&(d.uid!==uid||state.user?.id!==uid))return
+  if(typeof d?.used==='number')return
+  void fetchUploads()
+ }
+ window.addEventListener('fileschanged',onUploadsChange,{signal})
+ window.addEventListener('spacechanged',onUploadsChange,{signal})
+ void fetchUploads()
  return box
 }
 export function account(page:string,signal?:AbortSignal){
@@ -1102,6 +1246,7 @@ export function account(page:string,signal?:AbortSignal){
  if(page==='verify')return verifyEmailView(user,signal)
  if(page==='notifications')return notificationsView(user,signal)
  if(page==='space')return spaceView(user,signal)
+ if(page==='uploads')return uploadsView(user,signal)
  if(page==='settings'){
  const sessions=div(),sessionsGeo=div()
  const kick=(key:string)=>ask(session,t('结束会话？|End session?|ログアウトしますか？'),async()=>{await del('/sessions/'+key);await refresh()})
@@ -1232,19 +1377,7 @@ export function account(page:string,signal?:AbortSignal){
  if(data.enabled===false)return [hint('管理员尚未启用此功能。|This feature is disabled.|この機能は無効です。')]
  const items:Data[]=data.items||[]
  if(!items.length)return [hint(empty)]
- return items.map(r=>card(facts(r),page==='uploads'&&canResume(r)&&btn('选择原文件并继续|Select original and resume|元のファイルで再開',()=>resumeTransfer(r)),page==='uploads'&&btn(remove,()=>ask(remove,r.name,async()=>{
-  const uploadId=String(r.id||'')
-  const res=await cancelUploadSession({
-   id:uploadId,
-   tus:!!r.tus,
-   size:typeof r.size==='number'&&Number.isSafeInteger(r.size)&&r.size>=0?r.size:undefined,
-   silent:true
-  })
-  if(res.outcome==='unconfirmed')throw Error(res.message)
-  state.refresh()
-  const note=res.outcome==='completed'?res.message:t(done)
-  queueMicrotask(()=>toast(note))
- }))))
+ return items.map(r=>card(facts(r)))
  })
  return box
 }

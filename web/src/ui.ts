@@ -480,7 +480,7 @@ export function colors(){
  for(const name of ['primary','brand','focus'])html.style.setProperty('--'+name,'rgb('+rgb.join(',')+')')
 }
 export const views:Data={files:'我的文件|My files|マイファイル',recent:'最近|Recent|最近',favorites:'收藏|Favorites|お気に入り',shared:'与我共享|Shared with me|共有された項目',links:'我的分享|My links|共有リンク',images:'图片|Images|画像',videos:'视频|Videos|動画',audio:'音乐|Music|音楽',documents:'文档|Documents|文書',archives:'压缩包|Archives|圧縮ファイル',trash:labels.trash,space:'空间分析|Storage|ストレージ'}
-export const sections:Data={settings:'个人设置|Settings|個人設定',notifications:'通知中心|Notifications|通知',uploads:'上传记录|Transfers|転送',devices:'设备访问|Device access|デバイス',connections:'外部存储|External storage|外部ストレージ'}
+export const sections:Data={settings:'个人设置|Settings|個人設定',notifications:'通知中心|Notifications|通知',uploads:'未完成上传|Unfinished uploads|未完了アップロード',devices:'设备访问|Device access|デバイス',connections:'外部存储|External storage|外部ストレージ'}
 export const adminPages:Data={dashboard:'仪表盘|Dashboard|ダッシュボード',users:'用户与配额|Users and quotas|ユーザーと容量',links:'分享与流量|Link traffic|共有と転送',auth:'登录与账号|Sign-in policy|ログイン設定',captcha:'人机验证|Verification|認証',storage:'存储与灾备|Storage and recovery|ストレージと復旧',media:'媒体与预览|Media and preview|メディア',site:'站点与代理|Site and proxy|サイトとプロキシ',audit:'审计日志|Audit log|監査ログ',history:'设置历史|Settings history|変更履歴',performance:'性能与硬件|Hardware|ハードウェア',providers:'快捷登录|Identity providers|外部ログイン',smtp:'邮件|Email|メール',access:'设备与外部存储|Devices and storage|デバイスと外部ストレージ',jobs:'后台任务|Jobs|タスク',pools:'存储池|Storage pools|ストレージプール',invites:'邀请|Invites|招待',pages:'站点页面|Site pages|サイトページ'}
 export const downloadText='下载|Download|ダウンロード'
 export function category(x:Entry){

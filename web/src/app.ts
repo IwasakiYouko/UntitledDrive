@@ -26,22 +26,35 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  if(manager)nav.append(link(isAdmin?views.files:management,isAdmin?'files':'admin/dashboard','outline'))
  if(!isAdmin){
  const ring=h('span','ring')
- ring.style.setProperty('--used',Math.min(100,(me.used||0)/(me.quota||Infinity)*100)+'%')
  const usage=link('','space','capacity')
- usage.append(ring,div(h('strong','',t(views.space)),hint(size(me.used)+' / '+size(me.quota))))
+ const renderUsage=(usedVal:unknown,quotaVal:unknown,reservedVal:unknown)=>{
+  const u=typeof usedVal==='number'&&Number.isFinite(usedVal)?usedVal:0
+  const q=typeof quotaVal==='number'&&Number.isFinite(quotaVal)?quotaVal:0
+  const res=typeof reservedVal==='number'&&Number.isFinite(reservedVal)&&reservedVal>0?reservedVal:0
+  ring.style.setProperty('--used',Math.min(100,u/(q||Infinity)*100)+'%')
+  const sub=size(usedVal as number|undefined)+' / '+size(quotaVal as number|undefined)+(res>0?' · '+t('预留|Reserved|予約')+' '+size(res):'')
+  usage.replaceChildren(ring,div(h('strong','',t(views.space)),hint(sub)))
+ }
+ renderUsage(me.used,me.quota,me.reserved)
  nav.append(usage)
  const sync=async()=>{
  const data=await api('/space','GET',undefined,signal)
  if(signal.aborted||state.user?.id!==uid)return
- Object.assign(me,{used:data.used,quota:data.quota})
- ring.style.setProperty('--used',Math.min(100,data.used/(data.quota||Infinity)*100)+'%')
- usage.replaceChildren(ring,div(h('strong','',t(views.space)),hint(size(data.used)+' / '+size(data.quota))))
+ Object.assign(me,{used:data.used,quota:data.quota,reserved:data.reserved})
+ renderUsage(data.used,data.quota,data.reserved)
  }
- window.addEventListener('fileschanged',ev=>{
-  const d=(ev as CustomEvent<{uid?:string}>).detail
+ const onSpaceEvent=(ev:Event)=>{
+  const d=(ev as CustomEvent<{uid?:string;used?:number;quota?:number;reserved?:number}>).detail
   if(d?.uid&&(d.uid!==uid||state.user?.id!==uid))return
+  if(typeof d?.used==='number'&&typeof d?.quota==='number'){
+   Object.assign(me,{used:d.used,quota:d.quota,reserved:typeof d.reserved==='number'?d.reserved:me.reserved})
+   renderUsage(me.used,me.quota,me.reserved)
+   return
+  }
   void sync().catch(()=>{})
- },{signal})
+ }
+ window.addEventListener('fileschanged',onSpaceEvent,{signal})
+ window.addEventListener('spacechanged',onSpaceEvent,{signal})
  }
  const search=input('q','search');search.placeholder=t('搜索全部文件…|Search all files…|すべてのファイルを検索…')
  if(page==='search')search.value=arg
