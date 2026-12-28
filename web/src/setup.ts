@@ -238,12 +238,79 @@ function hasMountLostCheck(checks:Data|undefined):boolean{
  return envCheckList(checks).some(c=>c&&c.id==='storage_separation'&&c.level==='blocking'&&c.status!=='pass'&&c.code==='mount_lost')
 }
 const tokenExpiredMsg='安装令牌已失效（可能因服务器重启），请返回第 1 步输入最新令牌。|Setup token is no longer valid (the server may have restarted). Return to step 1 to enter the latest token.|トークンが無効です（サーバーが再起動した可能性があります）。ステップ1で最新トークンを入力してください。'
+function setupPoolNames(raw:unknown):string[]{
+ if(!Array.isArray(raw))return []
+ const out:string[]=[]
+ for(const item of raw){
+  if(item&&typeof item==='object'){
+   const rec=item as Data
+   const idStr=String(rec.id||'').trim()
+   const nameStr=String(rec.name||'').trim()
+   const lbl=idStr==='default'&&(!nameStr||nameStr==='default')?t('默认存储池|default pool|既定ストレージプール'):(nameStr||idStr)
+   if(lbl)out.push(lbl)
+  }else if(typeof item==='string'&&item.trim()){
+   out.push(item.trim()==='default'?t('默认存储池|default pool|既定ストレージプール'):item.trim())
+  }
+ }
+ return out
+}
+function setupBackupSameDiskCopy(code:string,f:Data):string{
+ const names=setupPoolNames(f.sameDiskPools)
+ const sameState=f.sameDiskAsState===true||f.sameDiskAsFast===true||code==='same_fs_as_state'
+ const stateLabel=f.sameDiskAsState===true&&f.sameDiskAsFast===true
+  ?'DRIVE_STATE / FAST_DIR'
+  :f.sameDiskAsFast===true&&f.sameDiskAsState!==true
+   ?'FAST_DIR'
+   :'DRIVE_STATE'
+ const l=lang()
+ if(!names.length&&sameState){
+  if(l==='en')return `Backup directory is on a different filesystem from checked local file pools, but shares the same filesystem as program state (${stateLabel}). If that system drive fails, program state and backups are lost together; mount backups on an independent physical drive and back up the master key offline.`
+  if(l==='ja')return `バックアップ先は確認済みローカルファイルプールとは別ですが、プログラム状態領域（${stateLabel}）と同一ファイルシステムです。システムディスク故障時に状態とバックアップが同時に失われるため、独立した物理ディスクへの配置とマスターキーの別保管を推奨します。`
+  return `备份目录虽与已核验本地文件存储池位于不同文件系统，但与程序状态目录（${stateLabel}）位于同一文件系统。若该系统盘故障，程序状态与备份将同时受损；建议将备份挂载到独立物理硬盘，并另行离线保管主密钥。`
+ }
+ if(names.length&&sameState){
+  const joined=names.join(' / ')
+  if(l==='en')return `Backup directory shares the same filesystem as program state (${stateLabel}) and local storage pool(s) (${joined}): same-disk copies protect against accidental deletion only, not failure of that drive.`
+  if(l==='ja')return `バックアップ先はプログラム状態領域（${stateLabel}）およびローカルストレージプール（${joined}）と同一ファイルシステムです。誤操作のみ防げますが、該当ディスクの故障は防げません。`
+  return `备份目录与程序状态目录（${stateLabel}）及本地存储池（${joined}）位于同一文件系统：同盘只能防误操作，无法防止该硬盘整盘故障。`
+ }
+ if(names.length){
+  const joined=names.join(' / ')
+  if(l==='en')return `Backup directory is usable, but shares the same filesystem as local storage pool(s) (${joined}): same-disk copies protect against accidental deletion only, not failure of that drive.`
+  if(l==='ja')return `バックアップ先は利用可能ですがローカルストレージプール（${joined}）と同一ファイルシステムです。誤操作のみ防げますが、該当ディスクの故障は防げません。`
+  return `备份目录可用，但与本地存储池（${joined}）位于同一文件系统：同盘只能防误操作，无法防止该硬盘整盘故障。`
+ }
+ return t('备份目录可用，但与本地存储池位于同一文件系统：同盘只能防误操作，无法防止整盘故障。建议后续将备份挂载到独立硬盘或外部存储。|Backup directory is usable, but shares the same filesystem as a local storage pool: same-disk copies protect against accidental deletion only, not disk failure. Mount a separate drive when possible.|バックアップ先は利用可能ですがローカルストレージプールと同一ファイルシステムです。同一ディスクでは誤操作のみ防げますが、ディスク故障は防げません。')
+}
+function setupBackupUnknownCopy(f:Data):string{
+ const names=setupPoolNames(f.unknownPools)
+ const stateUnknown=f.stateUnknown===true
+ const l=lang()
+ if(names.length&&stateUnknown){
+  const joined=names.join(' / ')
+  if(l==='en')return `Separation unconfirmed: program state (DRIVE_STATE/FAST_DIR) and local storage pool(s) (${joined}) have mount anomalies or unreadable filesystem stats. Do not assume separation; verify actual host mounts.`
+  if(l==='ja')return `分離状態未確認：プログラム状態領域（DRIVE_STATE/FAST_DIR）およびローカルストレージプール（${joined}）にマウント異常または情報取得失敗があります。分離済みとはみなさずホスト側でマウントを確認してください。`
+  return `分盘状态未确认：程序状态目录（DRIVE_STATE/FAST_DIR）及本地存储池（${joined}）当前挂载异常或无法获取有效文件系统信息，请勿视为备份已与主程序或用户文件分开，请在宿主机核实实际挂载盘位。`
+ }
+ if(names.length){
+  const joined=names.join(' / ')
+  if(l==='en')return `Separation unconfirmed: local storage pool(s) (${joined}) have a mount anomaly or unreadable filesystem stats. Do not assume backups are separated from user files; verify actual host mounts.`
+  if(l==='ja')return `分離状態未確認：ローカルストレージプール（${joined}）はマウント異常またはファイルシステム情報を取得できません。分離済みとはみなさずホスト側でマウントを確認してください。`
+  return `分盘状态未确认：本地存储池（${joined}）当前挂载异常或无法获取有效文件系统信息，请勿视为备份已与用户文件分开，请在宿主机核实实际挂载盘位。`
+ }
+ if(stateUnknown){
+  return t('分盘状态未确认：无法读取程序状态目录（DRIVE_STATE/FAST_DIR）的文件系统信息，请勿视为备份已与主程序盘分开，请在宿主机核实实际挂载盘位。|Separation unconfirmed: filesystem stats for program state (DRIVE_STATE/FAST_DIR) could not be read. Do not assume backups are separated from the system drive; verify actual host mounts.|分離状態未確認：プログラム状態領域（DRIVE_STATE/FAST_DIR）のファイルシステム情報を取得できません。システムディスクと分離済みとはみなさずホスト側でマウントを確認してください。')
+ }
+ return t('备份目录已通过基础校验，但备份目录、程序状态目录或本地存储池当前挂载异常或无法获取有效文件系统信息，无法确认是否分离（已标记为未知，请勿视为已分盘，请在宿主机核实实际挂载）。|Backup directory passed basic checks, but the backup directory, program state, or local storage pools have a mount anomaly or unreadable filesystem stats, so separation cannot be confirmed (marked unknown; do not assume separation, verify host mounts).|バックアップ先の基本確認は通過しましたが、バックアップ先・状態領域・ローカルストレージプールにマウント異常があるか情報を取得できないため分離状態は不明です（分離済みとはみなさずホストで確認してください）。')
+}
 function backupCheckDetail(code:string,f:Data):string{
+ const hasUnknown=(Array.isArray(f.unknownPools)&&f.unknownPools.length>0)||f.stateUnknown===true
  switch(code){
   case 'separate_fs':
-   return t('独立备份目录权限与路径均已通过核验，且与已检测本地存储池位于不同文件系统（仅证明文件系统挂载点不同，物理独立硬盘请由宿主机核实），可在第 6 步开启定期备份。|Isolated backup directory is valid and on a different filesystem from checked local storage pools (proves distinct filesystem mounts only; verify physical disk separation on the host). Scheduled backups can be enabled in step 6.|独立バックアップ先の権限・パスを確認済みで、確認済みローカルプールとは別のファイルシステムです（マウント点の違いのみを示し、物理ディスクの独立性はホストで確認してください）。ステップ6で定期バックアップを有効にできます。')
+   return t('独立备份目录权限与路径均已通过核验，且与程序状态目录及已检测本地存储池位于不同文件系统挂载点（仅证明文件系统设备号不同，无法单独证明独立物理硬盘；同盘多分区或 LVM 亦会显示为不同文件系统，请在宿主机核实），可在第 6 步开启定期备份。|Isolated backup directory is valid and on a distinct filesystem mount from program state and checked local storage pools (proves distinct filesystem device IDs only, not separate physical drives—partitions or LVM on one disk look the same; verify on the host). Scheduled backups can be enabled in step 6.|独立バックアップ先の権限・パスを確認済みで、状態領域および確認済みローカルプールとは別のファイルシステムにマウントされています（デバイス番号の違いのみを示し、独立物理ディスク自体は証明できないためホストで確認してください）。ステップ6で定期バックアップを有効にできます。')
   case 'same_fs_as_bulk':
-   return t('备份目录可用，但与本地存储池位于同一文件系统：同盘只能防误操作，无法防止整盘故障。建议后续将备份挂载到独立硬盘或外部存储。|Backup directory is usable, but shares the same filesystem as a local storage pool: same-disk copies protect against accidental deletion only, not disk failure. Mount a separate drive when possible.|バックアップ先は利用可能ですがローカルストレージプールと同一ファイルシステムです。同一ディスクでは誤操作のみ防げますが、ディスク故障は防げません。')
+  case 'same_fs_as_state':
+   return setupBackupSameDiskCopy(code,f)+(hasUnknown?' '+setupBackupUnknownCopy(f):'')
   case 'not_configured':
    return t('未配置 DRIVE_BACKUP 环境变量，第 6 步暂无法开启定期备份。可在宿主机挂载独立 0700 目录并配置 DRIVE_BACKUP 重启服务后重新检查，或安装完成后再开启。|DRIVE_BACKUP is not configured; backups cannot be enabled in step 6 yet. Mount a separate 0700 directory, set DRIVE_BACKUP, restart, and re-check, or enable backups after setup.|DRIVE_BACKUP が未設定のためステップ6では有効化できません。独立した0700ディレクトリを設定し再起動後に再チェックするか、完了後に有効にしてください。')
   case 'permissions':
@@ -255,7 +322,7 @@ function backupCheckDetail(code:string,f:Data):string{
   case 'unreadable':
    return t('DRIVE_BACKUP 不是有效的宿主机绝对目录或当前服务用户不可读取。请核查容器挂载、目录存在性与属主权限后点击「重新检查环境」。|DRIVE_BACKUP is not a valid readable directory for the service user. Check the mount, directory path, and ownership, then re-check.|DRIVE_BACKUP が有効なディレクトリでないか読み取れません。マウントと所有権を確認して再チェックしてください。')
   default:
-   return t('备份目录已通过基础校验，但备份目录或本地存储池当前挂载异常或无法获取有效文件系统信息，无法确认是否与用户文件存储分离（已标记为未知，请勿视为已分盘，请在宿主机核实实际挂载）。|Backup directory passed basic checks, but the backup directory or local storage pools have a mount anomaly or unreadable filesystem stats, so separation cannot be confirmed (marked unknown; do not assume separation, verify host mounts).|バックアップ先の基本確認は通過しましたが、バックアップ先またはローカルストレージプールにマウント異常があるかファイルシステム情報を取得できないため分離状態は不明です（分離済みとはみなさずホストで確認してください）。')
+   return setupBackupUnknownCopy(f)
  }
 }
 function envCheckCopy(item:EnvCheck):{label:string; factsText:string; detail:string}{
@@ -1132,10 +1199,20 @@ export function setup(token:string,signal?:AbortSignal){
      const changedAlert=h('p','error snapAlert wrap',t('断点中已选择「开启定期备份」，但当前核验显示独立备份目录不可用。请先在服务器修复后点击「重新核验环境」保留原备份计划，或选择下方「暂不开启」继续安装。|Your checkpoint had scheduled backups enabled, but the backup directory is now unavailable. Fix it on the server and click Re-check environment to keep your schedule, or choose Skip for now.|進捗では定期バックアップが有効でしたが、現在バックアップ先が利用できません。サーバー側を修正して「環境を再確認」すると元の予定を保持できます。または「今は有効にしない」を選択してください。')+(backupDetail?' '+backupDetail:''))
      changedAlert.role='alert'
      step6BackupAlertHost.replaceChildren(changedAlert)
-    }else if(!checking&&!checkErr&&backupReady&&backupSameDisk){
-     step6BackupAlertHost.replaceChildren(h('p','envNotice wrap',t('! 同盘提示：备份目录与本地存储池位于同一文件系统，同盘只能防误操作，无法防止整盘故障。|! Same-disk notice: the backup directory shares the same filesystem as a local storage pool; same-disk copies protect against accidental deletion only, not disk failure.|! 同一ディスクの注意：バックアップ先はローカルストレージプールと同一ファイルシステムです。誤操作のみ防げますが、ディスク故障は防げません。')))
-    }else if(!checking&&!checkErr&&backupReady&&(backupItem?.status==='unknown'||backupItem?.code==='stat_failed')){
-     step6BackupAlertHost.replaceChildren(h('p','envNotice wrap',t('! 分盘状态未确认：备份目录或本地存储池当前挂载异常或无法获取有效文件系统信息，请勿视为备份已与用户文件分开，请在宿主机核实实际挂载盘位。|! Separation unconfirmed: the backup directory or local storage pools have a mount anomaly or unreadable filesystem stats. Do not assume backups are separated from user files; verify actual host mounts.|! 分離状態未確認：バックアップ先またはローカルストレージプールにマウント異常があるかファイルシステム情報を取得できません。分離済みとはみなさずホスト側でマウントを確認してください。')))
+    }else if(!checking&&!checkErr&&backupReady){
+     const bkFacts=(backupItem?.facts&&typeof backupItem.facts==='object'?backupItem.facts:{}) as Data
+     const hasUnknown=backupItem?.status==='unknown'||backupItem?.code==='stat_failed'||(Array.isArray(bkFacts.unknownPools)&&bkFacts.unknownPools.length>0)||bkFacts.stateUnknown===true
+     const alerts:HTMLElement[]=[]
+     if(backupSameDisk){
+      alerts.push(h('p','envNotice wrap','! '+setupBackupSameDiskCopy(String(backupItem?.code||''),bkFacts)))
+     }
+     if(hasUnknown){
+      alerts.push(h('p','envNotice wrap','! '+setupBackupUnknownCopy(bkFacts)))
+     }
+     if(!backupSameDisk&&!hasUnknown&&backupItem?.code==='separate_fs'){
+      alerts.push(hint('备份目录与程序状态目录及已检测本地存储池位于不同文件系统挂载点（仅证明文件系统不同，无法单独证明位于独立物理硬盘，实际盘位请在宿主机核实）。|Backup directory is on a distinct filesystem mount from program state and checked local storage pools (proves different filesystems only, not separate physical drives; verify host drives).|バックアップ先は状態領域および確認済みローカルプールとは別のファイルシステムにマウントされています（ファイルシステムの違いのみを示し、独立物理ディスクの証明ではありません）。'))
+     }
+     step6BackupAlertHost.replaceChildren(...alerts)
     }else{
      step6BackupAlertHost.replaceChildren()
     }

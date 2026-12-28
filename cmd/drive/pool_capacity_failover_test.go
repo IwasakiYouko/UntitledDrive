@@ -3882,6 +3882,166 @@ func TestBackupSameDiskSplitParentAndMultiLocalPools(t *testing.T) {
 	}
 }
 
+func TestBackupSameDiskStateMountLostAndThirdDisk(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "bk-st-sup", "superadmin", 64<<20)
+	statePath := filepath.Join(root, "postgres", "state")
+	fastPath := filepath.Join(root, "fast-ssd")
+	backupDir := filepath.Join(root, "backup-target")
+	for _, dir := range []string{fastPath, backupDir} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("DRIVE_STATE", statePath)
+	t.Setenv("DRIVE_BACKUP", backupDir)
+	t.Setenv("FAST_DIR", "")
+
+	resolvedBackup, err := filepath.EvalSymlinks(backupDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedFast, err := filepath.EvalSymlinks(fastPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bulkRoot := filepath.Join(root, "postgres", "bulk")
+	defaultPath := filepath.Join(bulkRoot, "default")
+	hdd2ID := "bk-st-hdd2"
+	hdd2Path := filepath.Join(bulkRoot, hdd2ID)
+	d.addPool(hdd2ID, "Second HDD", 0, 1)
+
+	prevStat := statPoolFS
+	t.Cleanup(func() {
+		statPoolFS = prevStat
+		clearObservedSeparateMount(hdd2ID)
+	})
+
+	poolIDs := func(raw any) []string {
+		arr, ok := raw.([]any)
+		if !ok {
+			return nil
+		}
+		out := make([]string, 0, len(arr))
+		for _, item := range arr {
+			if m, ok := item.(map[string]any); ok {
+				out = append(out, M(m).s("id"))
+			}
+		}
+		return out
+	}
+
+	var stateDev, defaultDev, hdd2Dev, backupDev, fastDev uint64 = 10, 20, 30, 10, 15
+	var stateErr error
+	statPoolFS = func(path string) (fsStats, error) {
+		switch path {
+		case statePath, resolvedStateDir():
+			if stateErr != nil {
+				return fsStats{}, stateErr
+			}
+			return fsStats{dev: stateDev, fsType: 0xef53, free: 100 << 20, rawWritable: 90 << 20}, nil
+		case fastPath, resolvedFast:
+			return fsStats{dev: fastDev, fsType: 0xef53, free: 100 << 20, rawWritable: 90 << 20}, nil
+		case bulkRoot, bulk.Name():
+			return fsStats{dev: 10, fsType: 0xef53, free: 200 << 20, rawWritable: 180 << 20}, nil
+		case defaultPath, filepath.Join(bulk.Name(), "default"):
+			return fsStats{dev: defaultDev, fsType: 0xef53, free: 500 << 20, rawWritable: 450 << 20}, nil
+		case hdd2Path, filepath.Join(bulk.Name(), hdd2ID):
+			return fsStats{dev: hdd2Dev, fsType: 0xef53, free: 500 << 20, rawWritable: 450 << 20}, nil
+		case backupDir, resolvedBackup:
+			return fsStats{dev: backupDev, fsType: 0xef53, free: 500 << 20, rawWritable: 450 << 20}, nil
+		default:
+			return prevStat(path)
+		}
+	}
+
+	// 1. SSD (dev=10) holds DRIVE_STATE + BULK_DIR parent + DRIVE_BACKUP, while local pools are on HDD1 (20) & HDD2 (30):
+	//    must warn same_fs_as_state (sameDisk=true, sameDiskAsState=true, sameDiskPools empty) instead of falsely passing separate_fs.
+	//    This first call also observes hdd2 as separate_fs (30 != 10) for subsequent mount_lost checks.
+	dash1 := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil))
+	bs1 := M(dash1["backupStatus"].(map[string]any))
+	if !bs1.b("dirReady") || !bs1.b("sameDisk") || bs1.s("dirCode") != "same_fs_as_state" || !bs1.b("sameDiskAsState") || bs1.has("sameDiskPools") {
+		t.Fatalf("backup on SSD with DRIVE_STATE expected sameDisk=true dirCode=same_fs_as_state sameDiskAsState=true without sameDiskPools, got %v", bs1)
+	}
+	dirReady1, same1, st1, code1, facts1 := checkBackupDirEnvPools(d.localPoolFSList())
+	if !dirReady1 || !same1 || st1 != "warn" || code1 != "same_fs_as_state" || facts1.b("sameDiskAsBulk") || !facts1.b("sameDiskAsState") {
+		t.Fatalf("setup check for backup on SSD with DRIVE_STATE mismatch: ready=%v same=%v st=%s code=%s facts=%v", dirReady1, same1, st1, code1, facts1)
+	}
+
+	// 2. Explicit FAST_DIR (dev=15) shares FS with DRIVE_BACKUP (dev=15), separate from DRIVE_STATE (10) & HDD pools (20/30):
+	//    must warn same_fs_as_state with sameDiskAsFast=true.
+	t.Setenv("FAST_DIR", fastPath)
+	backupDev = 15
+	bk2 := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/backup", superCookie, nil, nil))
+	bs2 := M(bk2["backupStatus"].(map[string]any))
+	if !bs2.b("dirReady") || !bs2.b("sameDisk") || bs2.s("dirCode") != "same_fs_as_state" || !bs2.b("sameDiskAsFast") {
+		t.Fatalf("backup sharing FS with explicit FAST_DIR expected same_fs_as_state + sameDiskAsFast=true, got %v", bs2)
+	}
+	t.Setenv("FAST_DIR", "")
+
+	// 3. Single-disk server (DRIVE_STATE=10, default=10, DRIVE_BACKUP=10; hdd2 on 30):
+	//    must preserve same_fs_as_bulk compatibility while also flagging sameDiskAsState=true and sameDiskPools=[default].
+	defaultDev, backupDev = 10, 10
+	dash3 := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil))
+	bs3 := M(dash3["backupStatus"].(map[string]any))
+	if !bs3.b("sameDisk") || bs3.s("dirCode") != "same_fs_as_bulk" || !bs3.b("sameDiskAsState") {
+		t.Fatalf("single-disk server expected same_fs_as_bulk + sameDiskAsState=true, got %v", bs3)
+	}
+	if ids := poolIDs(bs3["sameDiskPools"]); len(ids) != 1 || ids[0] != "default" {
+		t.Fatalf("single-disk server expected sameDiskPools=[default], got %v", ids)
+	}
+	defaultDev = 20
+
+	// 4. Runtime mount_lost on hdd2 (falls back to parent dev=10 where stat still succeeds!):
+	//    (a) With DRIVE_BACKUP on third disk (dev=40): must report unknown/stat_failed with sameDiskUnknownPools=[hdd2], never separate_fs.
+	//    (b) With DRIVE_BACKUP on HDD1 (dev=20): must preserve same_fs_as_bulk for healthy default AND keep sameDiskUnknownPools=[hdd2].
+	hdd2Dev = 10
+	backupDev = 40
+	dash4a := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil))
+	bs4a := M(dash4a["backupStatus"].(map[string]any))
+	if !bs4a.b("dirReady") || bs4a.b("sameDisk") || bs4a.s("dirCode") != "stat_failed" || !bs4a.b("sameDiskUnknown") {
+		t.Fatalf("mount_lost hdd2 with third-disk backup must report unknown/stat_failed (never separate_fs), got %v", bs4a)
+	}
+	if ids := poolIDs(bs4a["sameDiskUnknownPools"]); len(ids) != 1 || ids[0] != hdd2ID {
+		t.Fatalf("expected sameDiskUnknownPools=[%s], got %v", hdd2ID, ids)
+	}
+	backupDev = 20
+	dash4b := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil))
+	bs4b := M(dash4b["backupStatus"].(map[string]any))
+	if !bs4b.b("sameDisk") || bs4b.s("dirCode") != "same_fs_as_bulk" || !bs4b.b("sameDiskUnknown") {
+		t.Fatalf("mount_lost hdd2 + default same-FS backup expected both same_fs_as_bulk and sameDiskUnknown=true, got %v", bs4b)
+	}
+	if ids := poolIDs(bs4b["sameDiskPools"]); len(ids) != 1 || ids[0] != "default" {
+		t.Fatalf("expected sameDiskPools=[default], got %v", ids)
+	}
+	if ids := poolIDs(bs4b["sameDiskUnknownPools"]); len(ids) != 1 || ids[0] != hdd2ID {
+		t.Fatalf("expected sameDiskUnknownPools=[%s], got %v", hdd2ID, ids)
+	}
+
+	// 5. Restore hdd2 (dev=30), simulate DRIVE_STATE stat failure with third-disk backup (dev=40):
+	//    must NOT falsely report separate_fs; must report stat_failed + sameDiskUnknown=true + sameDiskStateUnknown=true.
+	hdd2Dev = 30
+	backupDev = 40
+	stateErr = errors.New("simulated DRIVE_STATE stat failure")
+	dash5 := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil))
+	bs5 := M(dash5["backupStatus"].(map[string]any))
+	if !bs5.b("dirReady") || bs5.b("sameDisk") || bs5.s("dirCode") != "stat_failed" || !bs5.b("sameDiskUnknown") || !bs5.b("sameDiskStateUnknown") {
+		t.Fatalf("DRIVE_STATE stat failure must report unknown/stat_failed + sameDiskStateUnknown=true, got %v", bs5)
+	}
+
+	// 6. All targets healthy and distinct (DRIVE_STATE=10, default=20, hdd2=30, DRIVE_BACKUP=40):
+	//    reports separate_fs cleanly (distinct filesystem mounts only).
+	stateErr = nil
+	dash6 := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil))
+	bs6 := M(dash6["backupStatus"].(map[string]any))
+	if !bs6.b("dirReady") || bs6.b("sameDisk") || bs6.s("dirCode") != "separate_fs" || bs6.b("sameDiskUnknown") || bs6.b("sameDiskAsState") {
+		t.Fatalf("third-disk healthy backup expected dirCode=separate_fs without sameDisk/unknown flags, got %v", bs6)
+	}
+}
+
 func TestPoolUserGroupsAndRoutingPrecedenceOverflow(t *testing.T) {
 	_, d := setupDriveFixture(t)
 	superCookie := seedUserSession(d, "pg-sup", "superadmin", 64<<20)

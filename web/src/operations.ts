@@ -142,24 +142,55 @@ export function backupSameDiskNotice(bs?:Data|null):string{
  const raw=bs?.sameDiskPools
  const onlyDefault=Array.isArray(raw)&&raw.length===1&&String((raw[0] as Data)?.id||raw[0])==='default'
  const names=backupPoolNames(raw)
- if(!names.length||onlyDefault){
-  return t('! 同盘提示：备份目录与默认存储池位于同一文件系统，同盘只能防误操作，无法防止整盘故障。|! Same-disk notice: the backup directory shares the same filesystem as the default pool; same-disk copies protect against accidental deletion only, not disk failure.|! 同一ディスクの注意：バックアップ先は既定プールと同一ファイルシステムです。誤操作のみ防げますが、ディスク故障は防げません。')
+ const sameState=bs?.sameDiskAsState===true||bs?.sameDiskAsFast===true||bs?.dirCode==='same_fs_as_state'
+ const stateLabel=bs?.sameDiskAsState===true&&bs?.sameDiskAsFast===true
+  ?'DRIVE_STATE / FAST_DIR'
+  :bs?.sameDiskAsFast===true&&bs?.sameDiskAsState!==true
+   ?'FAST_DIR'
+   :'DRIVE_STATE'
+ const l=lang()
+ if(!names.length&&sameState){
+  if(l==='en')return `! Same-filesystem notice: the backup directory shares the same filesystem as program state (${stateLabel}), though it is on a different filesystem from checked local file pools. If that system drive fails, program state and backups are lost together; mount backups on an independent physical drive and keep the master key backed up separately.`
+  if(l==='ja')return `! 同一ファイルシステムの注意：バックアップ先は確認済みローカルファイルプールとは別ですが、プログラム状態領域（${stateLabel}）と同一ファイルシステムです。システムディスク故障時に状態とバックアップが同時に失われるため、独立した物理ディスクへの配置とマスターキーの別保管を推奨します。`
+  return `! 同盘提示：备份目录虽与已核验本地文件存储池位于不同文件系统，但与程序状态目录（${stateLabel}）位于同一文件系统。若该系统盘故障，程序状态与备份将同时受损；建议将备份挂载到独立物理硬盘，并另行离线保管主密钥。`
  }
- const joined=names.join(' / '),l=lang()
- if(l==='en')return `! Same-disk notice: the backup directory shares the same filesystem as local storage pool(s) (${joined}); same-disk copies protect against accidental deletion only, not failure of that drive.`
- if(l==='ja')return `! 同一ディスクの注意：バックアップ先はローカルストレージプール（${joined}）と同一ファイルシステムです。誤操作のみ防げますが、該当ディスクの故障は防げません。`
+ if(names.length&&sameState){
+  const joined=names.join(' / ')
+  if(l==='en')return `! Same-filesystem notice: the backup directory shares the same filesystem as program state (${stateLabel}) and local storage pool(s) (${joined}); same-disk copies protect against accidental deletion only, not failure of that drive.`
+  if(l==='ja')return `! 同一ファイルシステムの注意：バックアップ先はプログラム状態領域（${stateLabel}）およびローカルストレージプール（${joined}）と同一ファイルシステムです。誤操作のみ防げますが、該当ディスクの故障は防げません。`
+  return `! 同盘提示：备份目录与程序状态目录（${stateLabel}）及本地存储池（${joined}）位于同一文件系统，同盘只能防误操作，无法防止该硬盘整盘故障。`
+ }
+ if(!names.length||onlyDefault){
+  return t('! 同盘提示：备份目录与默认存储池位于同一文件系统，同盘只能防误操作，无法防止整盘故障。|! Same-filesystem notice: the backup directory shares the same filesystem as the default pool; same-disk copies protect against accidental deletion only, not disk failure.|! 同一ファイルシステムの注意：バックアップ先は既定プールと同一ファイルシステムです。誤操作のみ防げますが、ディスク故障は防げません。')
+ }
+ const joined=names.join(' / ')
+ if(l==='en')return `! Same-filesystem notice: the backup directory shares the same filesystem as local storage pool(s) (${joined}); same-disk copies protect against accidental deletion only, not failure of that drive.`
+ if(l==='ja')return `! 同一ファイルシステムの注意：バックアップ先はローカルストレージプール（${joined}）と同一ファイルシステムです。誤操作のみ防げますが、該当ディスクの故障は防げません。`
  return `! 同盘提示：备份目录与本地存储池（${joined}）位于同一文件系统，同盘只能防误操作，无法防止该硬盘整盘故障。`
 }
 export function backupSeparationUnknownNotice(bs?:Data|null):string{
  const names=backupPoolNames(bs?.sameDiskUnknownPools??bs?.unknownPools)
+ const stateUnknown=bs?.sameDiskStateUnknown===true||bs?.stateUnknown===true
  const l=lang()
+ if(names.length&&stateUnknown){
+  const joined=names.join(' / ')
+  if(l==='en')return `! Separation unconfirmed: program state (DRIVE_STATE/FAST_DIR) and local storage pool(s) (${joined}) have mount anomalies or unreadable filesystem stats. Do not assume backups are separated; verify actual host mounts.`
+  if(l==='ja')return `! 分離状態未確認：プログラム状態領域（DRIVE_STATE/FAST_DIR）およびローカルストレージプール（${joined}）にマウント異常または情報取得失敗があります。分離済みとはみなさずホスト側でマウントを確認してください。`
+  return `! 分盘状态未确认：程序状态目录（DRIVE_STATE/FAST_DIR）及本地存储池（${joined}）当前挂载异常或无法获取有效文件系统信息，请勿视为备份已与主程序或用户文件分开，请在宿主机核实实际挂载盘位。`
+ }
  if(names.length){
   const joined=names.join(' / ')
   if(l==='en')return `! Separation unconfirmed: local storage pool(s) (${joined}) have a mount anomaly or unreadable filesystem stats. Do not assume backups are separated from user files; verify actual host mounts.`
   if(l==='ja')return `! 分離状態未確認：ローカルストレージプール（${joined}）はマウント異常またはファイルシステム情報を取得できません。ユーザーファイルと分離済みとはみなさず、ホスト側のマウントを確認してください。`
   return `! 分盘状态未确认：本地存储池（${joined}）当前挂载异常或无法获取有效文件系统信息，请勿视为备份已与用户文件分开，请在宿主机核实实际挂载盘位。`
  }
- return t('! 分盘状态未确认：备份目录或本地存储池当前挂载异常或无法获取有效文件系统信息，请勿视为备份已与用户文件分开，请在宿主机核实实际挂载盘位。|! Separation unconfirmed: the backup directory or local storage pools have a mount anomaly or unreadable filesystem stats. Do not assume backups are separated from user files; verify actual host mounts.|! 分離状態未確認：バックアップ先またはローカルストレージプールにマウント異常があるかファイルシステム情報を取得できません。分離済みとはみなさずホスト側でマウントを確認してください。')
+ if(stateUnknown){
+  return t('! 分盘状态未确认：无法读取程序状态目录（DRIVE_STATE/FAST_DIR）的文件系统信息，请勿视为备份已与主程序盘分开，请在宿主机核实实际挂载盘位。|! Separation unconfirmed: filesystem stats for program state (DRIVE_STATE/FAST_DIR) could not be read. Do not assume backups are separated from the system drive; verify actual host mounts.|! 分離状態未確認：プログラム状態領域（DRIVE_STATE/FAST_DIR）のファイルシステム情報を取得できません。システムディスクと分離済みとはみなさずホスト側でマウントを確認してください。')
+ }
+ return t('! 分盘状态未确认：备份目录、程序状态目录或本地存储池当前挂载异常或无法获取有效文件系统信息，请勿视为备份已与主程序或用户文件分开，请在宿主机核实实际挂载盘位。|! Separation unconfirmed: the backup directory, program state, or local storage pools have a mount anomaly or unreadable filesystem stats. Do not assume backups are separated; verify actual host mounts.|! 分離状態未確認：バックアップ先・状態領域・ローカルストレージプールにマウント異常があるか情報を取得できません。分離済みとはみなさずホスト側でマウントを確認してください。')
+}
+export function backupSeparateFsNotice():string{
+ return t('备份目录与程序状态目录及全部已核验本地存储池位于不同文件系统挂载点（容器仅能核对文件系统设备号不同，无法单独证明位于独立物理硬盘；同盘多分区或 LVM 亦会显示为不同文件系统，实际物理分盘请在宿主机核实）。|Backup directory is on a distinct filesystem mount from program state and all checked local storage pools (container checks verify distinct filesystem device IDs only and cannot prove separate physical drives—partitions or LVM on one disk look the same; verify physical drives on the host).|バックアップ先はプログラム状態領域および確認済みローカルストレージプールとは別のファイルシステムにマウントされています（コンテナ単体ではデバイス番号の違いのみ確認でき、独立した物理ディスク自体は証明できないため、ホスト側で実ディスクを確認してください）。')
 }
 export function backups(signal?:AbortSignal){
  const area=div(),dirAlertHost=div(),listBox=div(),guide=card(),autoBar=row(),pollStatus=hint(''),syncInfo=hint('')

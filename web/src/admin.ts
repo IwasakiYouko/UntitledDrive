@@ -9,7 +9,7 @@ import {
   lazyChunk, lazyMount, type PageLang, type Child, type Action
 } from './ui'
 
-import {transfers,transfersLabel,verification,audit,adminVisits,backups,backupDirHint,backupSameDiskNotice,backupSeparationUnknownNotice,smtpPanel, checkPolicy, limits, settingLabels, parseRefererWhitelistText} from './operations'
+import {transfers,transfersLabel,verification,audit,adminVisits,backups,backupDirHint,backupSameDiskNotice,backupSeparationUnknownNotice,backupSeparateFsNotice,smtpPanel, checkPolicy, limits, settingLabels, parseRefererWhitelistText} from './operations'
 export {adminPages}
 const openPermissions=(uids:string[],opts?:{subject?:HTMLElement;onDone?:()=>unknown})=>lazyChunk(()=>import('./access')).then(m=>m.permissions(uids,opts))
 const root=()=>state.user?.role==='superadmin'
@@ -1016,6 +1016,8 @@ function settings(key:string,onSaved?:()=>void){
   }
   if(bs&&bs.dirReady===true&&(bs.sameDiskUnknown===true||bs.dirCode==='stat_failed')){
    topNotices.push(h('p','envNotice wrap',backupSeparationUnknownNotice(bs)))
+  }else if(bs&&bs.dirReady===true&&bs.sameDisk!==true&&bs.dirCode==='separate_fs'){
+   topNotices.push(hint(backupSeparateFsNotice()))
   }
   if(values.enabled===true&&bs){
    const latest=(bs.latest&&typeof bs.latest==='object'?bs.latest:null) as Data|null

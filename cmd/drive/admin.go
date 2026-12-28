@@ -66,10 +66,21 @@ func (c *request) backupStatusSummary() M {
 	if samePools, ok := facts["sameDiskPools"]; ok {
 		out["sameDiskPools"] = samePools
 	}
+	if facts.b("sameDiskAsState") {
+		out["sameDiskAsState"] = true
+	}
+	if facts.b("sameDiskAsFast") {
+		out["sameDiskAsFast"] = true
+	}
 	if unknownPools, ok := facts["unknownPools"]; ok {
 		out["sameDiskUnknown"] = true
 		out["sameDiskUnknownPools"] = unknownPools
-	} else if dirReady && dirCode == "stat_failed" {
+	}
+	if facts.b("stateUnknown") {
+		out["sameDiskUnknown"] = true
+		out["sameDiskStateUnknown"] = true
+	}
+	if dirReady && dirCode == "stat_failed" {
 		out["sameDiskUnknown"] = true
 	}
 	return out

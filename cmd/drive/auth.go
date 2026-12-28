@@ -607,6 +607,26 @@ func checkBackupDirEnvPools(pools []backupPoolFS) (bool, bool, string, string, M
 			samePools = append(samePools, M{"id": p.id, "name": fallback(p.name, p.id)})
 		}
 	}
+	sameState, stateUnknown := false, false
+	if sd := resolvedStateDir(); sd == "" {
+		stateUnknown = true
+	} else if sfs, serr := statPoolFS(sd); serr != nil {
+		stateUnknown = true
+	} else if bfs.dev == sfs.dev {
+		sameState = true
+	}
+	sameFast, fastUnknown := false, false
+	if rawFast := os.Getenv("FAST_DIR"); rawFast != "" {
+		if !filepath.IsAbs(rawFast) {
+			fastUnknown = true
+		} else if resolvedFast, ferr := filepath.EvalSymlinks(rawFast); ferr != nil {
+			fastUnknown = true
+		} else if ffs, ferr := statPoolFS(resolvedFast); ferr != nil {
+			fastUnknown = true
+		} else if bfs.dev == ffs.dev {
+			sameFast = true
+		}
+	}
 	facts := M{
 		"backupFs": fsTypeName(bfs.fsType),
 		"free":     bfs.free,
@@ -614,15 +634,29 @@ func checkBackupDirEnvPools(pools []backupPoolFS) (bool, bool, string, string, M
 	if len(unknownPools) > 0 {
 		facts["unknownPools"] = unknownPools
 	}
+	if stateUnknown || fastUnknown {
+		facts["stateUnknown"] = true
+	}
+	if sameState {
+		facts["sameDiskAsState"] = true
+	}
+	if sameFast {
+		facts["sameDiskAsFast"] = true
+	}
 	if len(samePools) > 0 {
 		facts["sameDiskAsBulk"] = true
 		facts["sameDiskPools"] = samePools
 		return true, true, "warn", "same_fs_as_bulk", facts
 	}
-	if len(pools) == 0 || len(unknownPools) > 0 {
+	if sameState || sameFast {
+		facts["sameDiskAsBulk"] = false
+		return true, true, "warn", "same_fs_as_state", facts
+	}
+	if len(pools) == 0 || len(unknownPools) > 0 || stateUnknown || fastUnknown {
 		return true, false, "unknown", "stat_failed", facts
 	}
 	facts["sameDiskAsBulk"] = false
+	facts["sameDiskAsState"] = false
 	return true, false, "pass", "separate_fs", facts
 }
 
