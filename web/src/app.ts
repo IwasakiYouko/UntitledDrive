@@ -8,7 +8,7 @@ import {
   siteText, colors, normalizeLangCode, views, sections, adminPages,
   clearVerifyReturn, savePostLogin, consumePostLogin, notifSync,
   hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry,
-  imeEvent, trackIme, entryLocation, type PageLang
+  imeEvent, trackIme, entryLocation, stopMiniPlayers, type PageLang
 } from './ui'
 
 const management='管理后台|Administration|管理画面',logout='退出登录|Sign out|ログアウト'
@@ -177,6 +177,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  window.addEventListener('keydown',e=>{if(!appIme.guard(e)&&!document.querySelector('dialog[open]')&&(e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();search.focus()}},{signal})
  const userMenu=()=>modal(sections.settings,logo(),row(userAvatar(me,'avatarLg'),hint(me.displayName||me.username)),appearance(),link(sections.settings,'settings'),link(pages.about,'about'),manager&&link(management,'admin/dashboard'),btn(logout,async()=>{
   await post('/logout')
+  stopMiniPlayers()
   notifSync.broadcastLogout(uid)
   notifSync.stop()
   state.user=undefined
@@ -303,6 +304,7 @@ export function mount(root:HTMLElement){
  function route(){
  ctrl.abort();ctrl=new AbortController()
  const signal=ctrl.signal
+ if(ready)stopMiniPlayers(state.user?.id||'')
  document.querySelectorAll('dialog').forEach(d=>d.close())
  const rawHash=location.hash.slice(1)
  const [rawPath,rawHashQuery='']=(rawHash||location.pathname).split('?')
@@ -431,6 +433,7 @@ export function mount(root:HTMLElement){
   setupMod.clearSetupCompletion()
  }
  if(state.site.installed===false||page==='setup'&&!state.site.installed){
+  stopMiniPlayers()
   notifSync.stop()
   root.replaceChildren(lazyMount(async s=>{
    const sm=setupMod||await lazyChunk(()=>import('./setup'))
@@ -494,6 +497,7 @@ export function mount(root:HTMLElement){
     btn('退出登录并使用此邀请|Sign out & use invite|ログアウトして続行',async()=>{
      const outUid=state.user?.id||''
      await post('/logout')
+     stopMiniPlayers()
      if(outUid)notifSync.broadcastLogout(outUid)
      notifSync.stop()
      state.user=undefined
@@ -518,6 +522,7 @@ export function mount(root:HTMLElement){
  },s,localOnly),signal));return
  }
  if(state.user.totpSetupRequired){
+  stopMiniPlayers()
   notifSync.stop()
   const setupCard=card(
    logo(),
@@ -538,6 +543,7 @@ export function mount(root:HTMLElement){
     btn(logout,async()=>{
      const outUid=state.user?.id||''
      await post('/logout')
+     stopMiniPlayers()
      if(outUid)notifSync.broadcastLogout(outUid)
      notifSync.stop()
      state.user=undefined
@@ -568,6 +574,7 @@ export function mount(root:HTMLElement){
  reconciledUploadUid=''
  notifSync.stop()
  ctrl.abort()
+ stopMiniPlayers()
  document.querySelectorAll('.player,.tasks,.toast').forEach(el=>el.remove())
  state.user=undefined;clearVerifyReturn()
  try{sessionStorage.removeItem('drive.notice')}catch{}

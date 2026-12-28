@@ -236,10 +236,14 @@ footer button{font-size:12px;color:var(--text-2)}
 .taskItem{padding:10px;border:var(--line);border-radius:var(--r-ctl);background:var(--surface-sunken);gap:8px}
 .taskError{color:var(--danger)}
 .mini>div:not(:first-child){display:none}
-.player{left:10%;right:10%;align-items:center;gap:10px;padding:8px 12px;flex-wrap:nowrap}
-.playerHead{flex:0 1 240px;min-width:0;flex-wrap:nowrap;gap:6px}
+.player{left:16px;right:16px;max-width:min(1120px,calc(100vw - 32px));margin-inline:auto;align-items:center;gap:8px;padding:8px 12px;flex-wrap:nowrap}
+.playerHead{flex:0 1 380px;min-width:0;flex-wrap:nowrap;gap:6px}
+.playerCtrls{flex:0 0 auto;flex-wrap:nowrap;gap:4px;margin-left:auto}
 .playerTitle{flex:1;min-width:0}
-.player audio{flex:1 1 260px;min-width:240px;max-width:100%}
+.player audio{flex:1 1 260px;min-width:220px;max-width:100%}
+.mediaToolGroup{gap:inherit}
+.queueList{gap:8px}
+.queueItem{width:100%;text-align:left;min-height:44px}
 .toast{left:50%;right:auto;transform:translateX(-50%);border:var(--line);background:var(--overlay);padding:14px 22px;box-shadow:var(--shadow-2);border-radius:12px;width:max-content;max-width:min(560px,calc(100vw - 16px));overflow-wrap:anywhere;z-index:12}
 .toast.toastAction{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 14px}
 .toast.toastAction .wrap{flex:1 1 180px}
@@ -337,7 +341,8 @@ input[type=checkbox]{min-height:18px}
 .tasks,.toast,.player{bottom:calc(68px + env(safe-area-inset-bottom))}
 .tasks,.player{left:8px;right:8px;max-width:calc(100vw - 16px)}
 .player{flex-direction:column;align-items:stretch;gap:6px;padding:8px 10px}
-.playerHead{flex:none;width:100%}
+.playerHead{flex:none;width:100%;flex-wrap:wrap;gap:4px 6px}
+.playerTitle{flex:1 1 120px}
 .player audio{flex:none;width:100%;min-width:0}
 .tasks{width:auto;max-height:min(60dvh,calc(100dvh - 136px - env(safe-area-inset-bottom)))}
 .stage img,.stage video{max-height:52dvh}
@@ -581,10 +586,10 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
  .cropDialog{width:min(640px,96vw)}
  .cropBody{display:grid;grid-template-columns:min(180px,46dvh) minmax(0,1fr);gap:12px;align-items:start}
  .cropBody .cropFrame{width:100%;margin-inline:0}
- .player{flex-direction:row;align-items:center}
- .playerHead{flex:0 1 190px;width:auto}
- .player audio{flex:1 1 240px;width:auto;min-width:220px}
 }
 @media(max-height:500px) and (min-width:640px){
- .player{bottom:calc(8px + env(safe-area-inset-bottom))}
+ .player{bottom:calc(8px + env(safe-area-inset-bottom));flex-direction:row;align-items:center}
+ .playerHead{flex:0 1 360px;width:auto;flex-wrap:nowrap}
+ .playerTitle{flex:1 1 80px}
+ .player audio{flex:1 1 220px;width:auto;min-width:200px}
 }

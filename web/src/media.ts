@@ -7,7 +7,7 @@ import {
   h, div, row, card, btn, go, form, input, select,
   field, itemField, img, title, hint, t, lang, state, toast, fail, message, load, modal, ask,
   copyStrict, facts, date, size, pref, prefs, labels, save, retry, back, closeText,
-  empty, done, userAvatar, category, downloadText, lazyChunk, isChunkLoadError, refreshPageLabel, type Action
+  empty, done, userAvatar, category, downloadText, lazyChunk, isChunkLoadError, refreshPageLabel, stopMiniPlayers, type Action
 } from './ui'
 
 export {category, downloadText}
@@ -286,37 +286,48 @@ function describeRuleSummary(opts:{hasPassword:boolean;previewOnly:boolean;direc
  return l==='en'?`${access} ${mode}${capPart}; ${opts.expiryText}.`:l==='ja'?`${access}${mode}${capPart}（${opts.expiryText}）`:`${access}${mode}${capPart}，${opts.expiryText}。`
 }
 
-const stopMiniPlayer=()=>document.querySelectorAll<HTMLButtonElement>('.player .miniClose').forEach(b=>b.click())
+type AudioPlayOrder='sequential'|'loop-one'|'shuffle'
 
 export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void,officePreview?:{enabled?:boolean;state?:string;maxBytes?:number},navOpts?:{onExit?:(lastEntry:Entry)=>void;initialFocus?:'prev'|'next'|'key'}){
  document.querySelectorAll<HTMLDialogElement>('dialog.viewer[open]').forEach(old=>old.close())
+ let cur=x
  const offInfo=officePreview||(!publicPath&&state.site?.officePreview&&typeof state.site.officePreview==='object'?state.site.officePreview:undefined)
- const kind=category(x),src=(action:string)=>publicPath?base+publicPath+'/'+action+query({fileId:x.id}):content(x,action)+(x.previewVersion?query({versionId:x.previewVersion}):'')
+ const kind=category(x)
+ const trackSrc=(entry:Entry,action:string)=>publicPath?base+publicPath+'/'+action+query({fileId:entry.id}):content(entry,action)+(entry.previewVersion?query({versionId:entry.previewVersion}):'')
+ const src=(action:string)=>trackSrc(cur,action)
  const isSVG=x.kind==='file'&&/\.svg$/i.test(x.name)
  const isTS=x.kind==='file'&&/\.ts$/i.test(x.name)
  const isZip=x.kind==='file'&&/\.zip$/i.test(x.name)
  const isPinnedVersion=Boolean(!publicPath&&x.previewVersion)
  const isHistoricalVersion=Boolean(isPinnedVersion&&x.previewVersionIsHistorical!==false)
- const initialVersionId=String(x.previewVersion||x.versionId||'')
- const fileKeyBase=(publicPath?'pub:':'u:'+(state.user?.id||'')+':')+x.id
- const mediaOpts={
-  fileKeyBase,
-  fileKey:fileKeyBase+':'+initialVersionId,
-  previewOnly,
-  onDownload:previewOnly?undefined:()=>download(src('download'),x.name),
-  isPinnedVersion,
-  isHistoricalVersion,
-  initialVersionId
+ const buildMediaOpts=(entry:Entry)=>{
+  const pinned=Boolean(!publicPath&&entry.previewVersion)
+  const historical=Boolean(pinned&&entry.previewVersionIsHistorical!==false)
+  const initVer=String(entry.previewVersion||entry.versionId||'')
+  const keyBase=(publicPath?'pub:':'u:'+(state.user?.id||'')+':')+entry.id
+  return {
+   fileKeyBase:keyBase,
+   fileKey:keyBase+':'+initVer,
+   previewOnly,
+   onDownload:previewOnly?undefined:()=>download(trackSrc(entry,'download'),entry.name),
+   isPinnedVersion:pinned,
+   isHistoricalVersion:historical,
+   initialVersionId:initVer
+  }
  }
+ const mediaOpts=buildMediaOpts(x)
  const publicNotice=publicPath?h('p','viewerNotice wrap',t(previewOnly
   ?'预览效果可能与原文件略有不同；仅预览模式只隐藏下载入口，无法阻止截图或录屏。|Preview may differ slightly from the original. Preview-only hides download controls only and cannot prevent screenshots or recording.|プレビューは元のファイルと若干異なる場合があります。プレビュー専用はダウンロード入口を隠すのみで、画面キャプチャは防げません。'
   :'预览效果可能与原文件略有不同。|Preview may differ slightly from the original file.|プレビューは元のファイルと若干異なる場合があります。')):null
  const versionNotice=isPinnedVersion?h('p','viewerNotice wrap',t(isHistoricalVersion
   ?'当前正在预览历史版本（不影响或替换当前版本）。|Previewing a historical version (does not affect or replace the current version).|履歴バージョンをプレビュー中です（現在のバージョンには影響しません）。'
   :'当前预览已锁定至所选版本。|Preview is pinned to the selected file version.|選択したファイルバージョンに固定してプレビュー中です。')):null
- const curIdx=all.indexOf(x)
- const posText=all.length>1&&curIdx>=0?` (${curIdx+1} / ${all.length})`:''
- const headingText=`${t('预览|Preview|プレビュー')} · ${x.name}${posText}`
+ const headingFor=(entry:Entry)=>{
+  const idx=all.indexOf(entry)
+  const pos=all.length>1&&idx>=0?` (${idx+1} / ${all.length})`:''
+  return `${t('预览|Preview|プレビュー')} · ${entry.name}${pos}`
+ }
+ const headingText=headingFor(x)
  const viewerLive=h('span','srOnly')
  viewerLive.setAttribute('aria-live','polite')
  viewerLive.setAttribute('aria-atomic','true')
@@ -328,26 +339,30 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  const h2=d.querySelector('h2')
  if(h2){h2.textContent=headingText;h2.title=x.name}
  let stepping=false
+ let inPlaceAudioStep:((n:number,fromControl?:'prev'|'next'|'key')=>boolean)|null=null
  if(navOpts?.onExit){
   d.dataset.customFocus='1'
-  d.addEventListener('close',()=>{if(!stepping)navOpts.onExit?.(x)})
+  d.addEventListener('close',()=>{if(!stepping)navOpts.onExit?.(cur)})
  }
  const step=(n:number,fromControl?:'prev'|'next'|'key')=>{
+  if(inPlaceAudioStep&&inPlaceAudioStep(n,fromControl))return
   stepping=true
   d.dataset.customFocus='1'
   d.close()
-  preview(all[(all.indexOf(x)+n+all.length)%all.length],all,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:fromControl})
+  const idx=Math.max(0,all.indexOf(cur))
+  preview(all[(idx+n+all.length)%all.length],all,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:fromControl})
  }
  let prevBtn:HTMLButtonElement|null=null,nextBtn:HTMLButtonElement|null=null
+ const pureInSiteAudio=!publicPath&&!isPinnedVersion&&kind==='audio'&&all.length>1&&all.every(y=>category(y)==='audio')
  if(all.length>1){
-  prevBtn=btn('‹',()=>step(-1,'prev'),'outline','上一个文件|Previous file|前のファイル')
-  nextBtn=btn('›',()=>step(1,'next'),'outline','下一个文件|Next file|次のファイル')
+  prevBtn=btn('‹',()=>step(-1,'prev'),'outline',pureInSiteAudio?'上一首|Previous track|前の曲':'上一个文件|Previous file|前のファイル')
+  nextBtn=btn('›',()=>step(1,'next'),'outline',pureInSiteAudio?'下一首|Next track|次の曲':'下一个文件|Next file|次のファイル')
   tools.append(prevBtn,nextBtn)
  }
  if(navOpts?.initialFocus==='prev'&&prevBtn)prevBtn.focus({preventScroll:true})
  else if(navOpts?.initialFocus==='next'&&nextBtn)nextBtn.focus({preventScroll:true})
  if(navOpts?.initialFocus){
-  queueMicrotask(()=>{if(d.open)viewerLive.textContent=headingText})
+  queueMicrotask(()=>{if(d.open)viewerLive.textContent=headingFor(cur)})
  }
  d.onkeydown=e=>{
   if(e.isComposing||e.keyCode===229||e.ctrlKey||e.metaKey||e.altKey)return
@@ -365,8 +380,14 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   if(e.key==='ArrowRight')step(1,'key')
   else if(e.key==='ArrowLeft')step(-1,'key')
  }
- if(!previewOnly)tools.append(btn(downloadText,()=>download(src('download'),x.name),'outline'))
- if(!publicPath&&(!x.permission||x.permission==='owner')&&!x.shareRootId)tools.append(btn('分享|Share|共有',()=>share(x),'outline'))
+ const canShareEntry=(entry:Entry)=>!publicPath&&(!entry.permission||entry.permission==='owner')&&!entry.shareRootId
+ if(!previewOnly)tools.append(btn(downloadText,()=>download(trackSrc(cur,'download'),cur.name),'outline'))
+ let shareBtn:HTMLButtonElement|null=null
+ if(!publicPath){
+  shareBtn=btn('分享|Share|共有',()=>share(cur),'outline')
+  shareBtn.hidden=!canShareEntry(cur)
+  tools.append(shareBtn)
+ }
  const error=(extra?:string)=>{
   const meta=x.kind==='file'&&Number.isFinite(Number(x.size))?size(x.size):''
   body.replaceChildren(h('div','stack mediaStatus',
@@ -412,7 +433,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
     }
     const openVideo=()=>{
      cleanup?.();cleanup=null
-     stopMiniPlayer()
+     stopMiniPlayers()
      tsMode='video'
      switchBtn.textContent=t('切换为纯文本 (TypeScript)|Switch to TypeScript text|テキスト (TypeScript) に切替')
      modeTools.replaceChildren();body.replaceChildren()
@@ -431,64 +452,315 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
     d.addEventListener('close',()=>{cleanup?.();cleanup=null},{once:true})
     openText(false)
    }else if(kind==='video'||kind==='audio'){
-    stopMiniPlayer()
+    stopMiniPlayers()
     const player=h(kind);player.controls=true;player.autoplay=true;player.setAttribute('aria-label',x.name)
     if(player instanceof HTMLVideoElement)player.playsInline=true
     body.append(player)
-    player.playbackRate=Number(pref('speed','1'))
+    const initRate=Number(pref('speed','1'))||1
+    player.defaultPlaybackRate=initRate
+    player.playbackRate=initRate
     const speed=select('speed',{'0.5':'0.5×','1':'1×','1.5':'1.5×','2':'2×'},String(player.playbackRate))
     speed.setAttribute('aria-label',t('播放倍速|Playback speed|再生速度'))
     let mediaCleaned=false
-    const disposeMedia=mediaControls(kind,player,body,tools,src,!!publicPath,onAuthLost,{
-     ...mediaOpts,
-     onSpeedChange:r=>{if(!mediaCleaned)speed.value=String(r);void prefs({speed:String(r)}).catch(fail)}
-    })
-    const cleanupMedia=()=>{if(mediaCleaned)return;mediaCleaned=true;player.onended=null;disposeMedia()}
-    speed.onchange=()=>{if(mediaCleaned||!player.isConnected)return;player.playbackRate=Number(speed.value);void prefs({speed:speed.value}).catch(fail)}
-    tools.append(speed)
-    if(kind==='audio'){
-     const songs=all.filter(y=>category(y)==='audio')
+    if(kind==='audio'&&!publicPath){
+     const baseSongs=all.filter(y=>category(y)==='audio')
+     const songs=baseSongs.includes(x)?baseSongs:[x,...baseSongs]
+     const mediaTools=h('div','row mediaToolGroup')
+     tools.append(mediaTools,speed)
+     const ownerUid=state.user?.id||''
+     let playOrder:AudioPlayOrder='sequential'
+     let shuffleOrder:number[]=[]
+     let isMinimized=false
+     let miniBar:HTMLElement|null=null,miniTitleEl:HTMLElement|null=null
+     let openQueueDlg:HTMLDialogElement|null=null
+     let syncQueueUI:(()=>void)|null=null
+     let disposeMedia:(()=>void)|null=null
+     const orderLabels:Record<string,string>={
+      sequential:'顺序播放|Sequential|順番再生',
+      'loop-one':'单曲循环|Repeat one|1曲リピート',
+      ...(songs.length>1?{shuffle:'随机播放|Shuffle|シャッフル'}:{})
+     }
+     const orderSelect=select('playOrder',orderLabels,playOrder)
+     orderSelect.setAttribute('aria-label',t('播放顺序|Playback order|再生順'))
+     function rebuildShuffle(anchorIdx:number):void{
+      const rest:number[]=[]
+      for(let i=0;i<songs.length;i++)if(i!==anchorIdx)rest.push(i)
+      for(let i=rest.length-1;i>0;i--){
+       const j=Math.floor(Math.random()*(i+1))
+       const tmp=rest[i];rest[i]=rest[j];rest[j]=tmp
+      }
+      shuffleOrder=[anchorIdx,...rest]
+     }
+     function syncMediaSession(active:boolean):void{
+      if(typeof navigator==='undefined'||!('mediaSession' in navigator))return
+      const ms=navigator.mediaSession
+      if(!active){
+       try{ms.metadata=null}catch{}
+       try{ms.playbackState='none'}catch{}
+       for(const act of ['play','pause','previoustrack','nexttrack'] as const){
+        try{ms.setActionHandler(act,null)}catch{}
+       }
+       return
+      }
+      try{
+       if(typeof MediaMetadata!=='undefined')ms.metadata=new MediaMetadata({title:cur.name})
+      }catch{}
+      try{ms.playbackState=player.paused?'paused':'playing'}catch{}
+      try{ms.setActionHandler('play',()=>{if(!mediaCleaned)void player.play().catch(()=>{})})}catch{}
+      try{ms.setActionHandler('pause',()=>{if(!mediaCleaned)player.pause()})}catch{}
+      try{ms.setActionHandler('previoustrack',songs.length>1?()=>{if(!mediaCleaned)stepSong(-1,d.open)}:null)}catch{}
+      try{ms.setActionHandler('nexttrack',songs.length>1?()=>{if(!mediaCleaned)stepSong(1,d.open)}:null)}catch{}
+     }
+     const onSessionPlay=():void=>{if(!mediaCleaned&&typeof navigator!=='undefined'&&'mediaSession' in navigator){try{navigator.mediaSession.playbackState='playing'}catch{}}}
+     const onSessionPause=():void=>{if(!mediaCleaned&&typeof navigator!=='undefined'&&'mediaSession' in navigator){try{navigator.mediaSession.playbackState='paused'}catch{}}}
+     player.addEventListener('play',onSessionPlay)
+     player.addEventListener('pause',onSessionPause)
+     function syncMiniLabel():void{
+      if(!miniBar||!miniTitleEl)return
+      miniTitleEl.textContent=cur.name
+      miniTitleEl.title=cur.name
+      const idx=songs.indexOf(cur)
+      const pos=songs.length>1&&idx>=0?` (${idx+1} / ${songs.length})`:''
+      miniBar.setAttribute('aria-label',`${t('迷你音频播放器|Mini audio player|ミニオーディオプレーヤー')} · ${cur.name}${pos} · ${t(orderLabels[playOrder]||orderLabels.sequential)}`)
+     }
+     function syncTrackUI(announceChange:boolean):void{
+      const nextHeading=headingFor(cur)
+      if(h2){h2.textContent=nextHeading;h2.title=cur.name}
+      if(shareBtn)shareBtn.hidden=!canShareEntry(cur)
+      player.setAttribute('aria-label',cur.name)
+      syncMiniLabel()
+      syncQueueUI?.()
+      syncMediaSession(true)
+      if(announceChange&&d.open){
+       viewerLive.textContent=''
+       queueMicrotask(()=>{if(d.open&&!mediaCleaned)viewerLive.textContent=nextHeading})
+      }
+     }
+     function setPlayOrder(next:AudioPlayOrder):void{
+      if(next==='shuffle'&&songs.length<=1)next='sequential'
+      playOrder=next
+      orderSelect.value=next
+      if(next==='shuffle')rebuildShuffle(Math.max(0,songs.indexOf(cur)))
+      else shuffleOrder=[]
+      syncQueueUI?.()
+      syncMiniLabel()
+     }
+     orderSelect.onchange=()=>setPlayOrder(orderSelect.value as AudioPlayOrder)
+     function onTrackEnded():void{
+      if(mediaCleaned||!player.isConnected)return
+      if(playOrder==='loop-one'){
+       try{player.currentTime=0}catch{}
+       void player.play().catch(()=>{})
+       return
+      }
+      if(songs.length>1)stepSong(1,d.open)
+     }
+     function mountTrack(nextEntry:Entry,announceChange=false):void{
+      if(mediaCleaned)return
+      player.removeEventListener('ended',onTrackEnded)
+      disposeMedia?.();disposeMedia=null
+      for(const node of [...body.childNodes])if(node!==player)node.remove()
+      mediaTools.replaceChildren()
+      const track=nextEntry
+      cur=track
+      const rate=Number(speed.value)||1
+      player.defaultPlaybackRate=rate
+      player.playbackRate=rate
+      syncTrackUI(announceChange)
+      disposeMedia=mediaControls('audio',player,body,mediaTools,action=>trackSrc(track,action),false,onAuthLost,{
+       ...buildMediaOpts(track),
+       onSpeedChange:r=>{if(!mediaCleaned){speed.value=String(r);player.defaultPlaybackRate=r;void prefs({speed:String(r)}).catch(fail)}}
+      })
+      player.addEventListener('ended',onTrackEnded)
+     }
+     function stepSong(dir:-1|1,announceChange=false):void{
+      if(mediaCleaned||songs.length<=1)return
+      const curIdx=Math.max(0,songs.indexOf(cur))
+      let nextIdx:number
+      if(playOrder==='shuffle'){
+       if(shuffleOrder.length!==songs.length)rebuildShuffle(curIdx)
+       let pos=shuffleOrder.indexOf(curIdx)
+       if(pos<0){rebuildShuffle(curIdx);pos=0}
+       nextIdx=shuffleOrder[(pos+dir+shuffleOrder.length)%shuffleOrder.length]
+      }else{
+       nextIdx=(curIdx+dir+songs.length)%songs.length
+      }
+      mountTrack(songs[nextIdx],announceChange)
+     }
+     if(!isPinnedVersion&&all.length>1){
+      inPlaceAudioStep=(n:number)=>{
+       if(mediaCleaned)return false
+       if(pureInSiteAudio){
+        stepSong(n>0?1:-1,true)
+        return true
+       }
+       const idx=Math.max(0,all.indexOf(cur))
+       const nextEntry=all[(idx+n+all.length)%all.length]
+       if(category(nextEntry)==='audio'){
+        mountTrack(nextEntry,true)
+        return true
+       }
+       return false
+      }
+     }
+     const cleanupMedia=():void=>{
+      if(mediaCleaned)return
+      mediaCleaned=true
+      isMinimized=false
+      miniBar=null;miniTitleEl=null
+      player.removeEventListener('ended',onTrackEnded)
+      player.removeEventListener('play',onSessionPlay)
+      player.removeEventListener('pause',onSessionPause)
+      syncMediaSession(false)
+      openQueueDlg?.close()
+      openQueueDlg=null;syncQueueUI=null
+      disposeMedia?.();disposeMedia=null
+     }
+     speed.onchange=()=>{
+      if(mediaCleaned||!player.isConnected)return
+      const rate=Number(speed.value)||1
+      player.defaultPlaybackRate=rate
+      player.playbackRate=rate
+      void prefs({speed:speed.value}).catch(fail)
+     }
+     function openQueue():void{
+      if(mediaCleaned)return
+      openQueueDlg?.close()
+      const qOrder=select('queuePlayOrder',orderLabels,playOrder)
+      qOrder.setAttribute('aria-label',t('播放顺序|Playback order|再生順'))
+      const metaEl=h('small','muted wrap')
+      const listEl=h('div','stack queueList')
+      let q:HTMLDialogElement
+      const itemBtns=songs.map(y=>btn('',()=>{
+       q.close()
+       if(mediaCleaned)return
+       if(y===cur){
+        if(player.paused)void player.play().catch(()=>{})
+        return
+       }
+       mountTrack(y,d.open)
+      },'outline queueItem'))
+      const refreshQueue=():void=>{
+       const idx=songs.indexOf(cur)
+       qOrder.value=playOrder
+       const posLabel=songs.length>1&&idx>=0
+        ?(lang()==='en'?`Track ${idx+1} of ${songs.length}`:lang()==='ja'?`${idx+1} / ${songs.length} 曲目`:`第 ${idx+1} / ${songs.length} 首`)
+        :(lang()==='en'?'1 track':lang()==='ja'?'1 曲':'共 1 首')
+       metaEl.textContent=`${posLabel} · ${t(orderLabels[playOrder]||orderLabels.sequential)}`
+       songs.forEach((y,i)=>{
+        const b=itemBtns[i]
+        const active=y===cur
+        b.className=active?'primary queueItem':'outline queueItem'
+        b.textContent=(active?'▶ ':'')+y.name
+        if(active)b.setAttribute('aria-current','true')
+        else b.removeAttribute('aria-current')
+       })
+      }
+      qOrder.onchange=()=>setPlayOrder(qOrder.value as AudioPlayOrder)
+      listEl.append(...itemBtns)
+      q=modal('播放列表|Queue|再生リスト',row(metaEl,qOrder),listEl,row(btn(closeText,()=>q.close(),'end outline')))
+      openQueueDlg=q
+      syncQueueUI=refreshQueue
+      refreshQueue()
+      q.addEventListener('close',()=>{if(openQueueDlg===q){openQueueDlg=null;syncQueueUI=null}},{once:true})
+     }
      const mini=()=>{
-      stopMiniPlayer()
-      let onPublicLeave:(()=>void)|null=null
-      const detachPublicLeave=()=>{if(onPublicLeave){window.removeEventListener('hashchange',onPublicLeave);onPublicLeave=null}}
-      const closeMini=btn('×',()=>{detachPublicLeave();cleanupMedia();bar.remove()},'icon miniClose','关闭播放器|Close player|プレーヤーを閉じる')
+      if(mediaCleaned||(isMinimized&&miniBar?.isConnected))return
+      stopMiniPlayers()
+      const closeMini=btn('×',()=>{cleanupMedia();bar.remove()},'icon miniClose','关闭播放器|Close player|プレーヤーを閉じる')
       const expandBtn=btn('↗',()=>{
-       detachPublicLeave()
+       if(mediaCleaned)return
        stepping=false
+       isMinimized=false
        const wasPlaying=!player.paused&&!player.ended
-       body.append(player)
+       const liveNode=body.querySelector('.srOnly')
+       if(liveNode)body.insertBefore(player,liveNode)
+       else body.append(player)
        bar.remove()
+       miniBar=null;miniTitleEl=null
+       document.querySelectorAll<HTMLDialogElement>('dialog.viewer[open]').forEach(old=>{if(old!==d)old.close()})
        document.body.append(d)
        d.showModal()
        if(wasPlaying&&player.paused)void player.play().catch(()=>{})
        const closeDlgBtn=d.querySelector<HTMLButtonElement>('.row:first-child button')
        ;(closeDlgBtn||player).focus({preventScroll:true})
       },'icon','展开播放器|Expand player|プレーヤーを拡大')
-      const head=h('div','row playerHead',h('span','ellipsis playerTitle',x.name),expandBtn,closeMini)
+      const queueMini=btn('☰',openQueue,'icon','播放列表|Queue|再生リスト')
+      const ctrls=h('div','row playerCtrls',
+       ...(songs.length>1?[
+        btn('‹',()=>stepSong(-1,false),'icon','上一首|Previous track|前の曲'),
+        btn('›',()=>stepSong(1,false),'icon','下一首|Next track|次の曲')
+       ]:[]),
+       queueMini,
+       expandBtn,
+       closeMini
+      )
+      const titleEl=h('span','ellipsis playerTitle',cur.name)
+      const head=h('div','row playerHead',titleEl,ctrls)
       const wasPlaying=!player.paused&&!player.ended
       const bar=h('div','row player',head,player)
       bar.setAttribute('role','region')
-      bar.setAttribute('aria-label',`${t('迷你音频播放器|Mini audio player|ミニオーディオプレーヤー')} · ${x.name}`)
-      if(publicPath){
-       onPublicLeave=()=>{detachPublicLeave();cleanupMedia();bar.remove()}
-       window.addEventListener('hashchange',onPublicLeave,{once:true})
-      }
+      if(ownerUid)bar.dataset.ownerUid=ownerUid
+      miniBar=bar;miniTitleEl=titleEl;isMinimized=true
+      syncMiniLabel()
       document.body.append(bar);d.close()
       if(wasPlaying&&player.paused)void player.play().catch(()=>{})
      }
-     tools.append(btn('最小化|Minimize|最小化',mini,'outline'),btn('播放列表|Queue|再生リスト',()=>{
-      const q=modal('播放列表|Queue|再生リスト')
-      for(const y of songs)q.append(btn(y.name,()=>{q.close();cleanupMedia();player.closest('.player')?.remove();stepping=true;d.dataset.customFocus='1';d.close();preview(y,songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key'})},'outline'))
-     },'outline'))
-     player.onended=()=>{
-      if(mediaCleaned||!d.open||!body.contains(player))return
-      const openDialogs=document.querySelectorAll('dialog[open]')
-      if(openDialogs[openDialogs.length-1]!==d)return
-      if(songs.length>1){cleanupMedia();stepping=true;d.dataset.customFocus='1';d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key'})}
+     tools.append(orderSelect,btn('最小化|Minimize|最小化',mini,'outline'),btn('播放列表|Queue|再生リスト',openQueue,'outline'))
+     mountTrack(x,false)
+     d.addEventListener('close',()=>{if(body.contains(player)){cleanupMedia();player.pause()}})
+    }else{
+     const disposeMedia=mediaControls(kind,player,body,tools,src,!!publicPath,onAuthLost,{
+      ...mediaOpts,
+      onSpeedChange:r=>{if(!mediaCleaned){speed.value=String(r);player.defaultPlaybackRate=r;void prefs({speed:String(r)}).catch(fail)}}
+     })
+     const cleanupMedia=()=>{if(mediaCleaned)return;mediaCleaned=true;player.onended=null;disposeMedia()}
+     speed.onchange=()=>{if(mediaCleaned||!player.isConnected)return;const rate=Number(speed.value)||1;player.defaultPlaybackRate=rate;player.playbackRate=rate;void prefs({speed:speed.value}).catch(fail)}
+     tools.append(speed)
+     if(kind==='audio'){
+      const songs=all.filter(y=>category(y)==='audio')
+      const mini=()=>{
+       stopMiniPlayers()
+       let onPublicLeave:(()=>void)|null=null
+       const detachPublicLeave=()=>{if(onPublicLeave){window.removeEventListener('hashchange',onPublicLeave);onPublicLeave=null}}
+       const closeMini=btn('×',()=>{detachPublicLeave();cleanupMedia();bar.remove()},'icon miniClose','关闭播放器|Close player|プレーヤーを閉じる')
+       const expandBtn=btn('↗',()=>{
+        detachPublicLeave()
+        stepping=false
+        const wasPlaying=!player.paused&&!player.ended
+        body.append(player)
+        bar.remove()
+        document.body.append(d)
+        d.showModal()
+        if(wasPlaying&&player.paused)void player.play().catch(()=>{})
+        const closeDlgBtn=d.querySelector<HTMLButtonElement>('.row:first-child button')
+        ;(closeDlgBtn||player).focus({preventScroll:true})
+       },'icon','展开播放器|Expand player|プレーヤーを拡大')
+       const head=h('div','row playerHead',h('span','ellipsis playerTitle',x.name),expandBtn,closeMini)
+       const wasPlaying=!player.paused&&!player.ended
+       const bar=h('div','row player',head,player)
+       bar.setAttribute('role','region')
+       bar.setAttribute('aria-label',`${t('迷你音频播放器|Mini audio player|ミニオーディオプレーヤー')} · ${x.name}`)
+       if(publicPath){
+        onPublicLeave=()=>{detachPublicLeave();cleanupMedia();bar.remove()}
+        window.addEventListener('hashchange',onPublicLeave,{once:true})
+       }
+       document.body.append(bar);d.close()
+       if(wasPlaying&&player.paused)void player.play().catch(()=>{})
+      }
+      tools.append(btn('最小化|Minimize|最小化',mini,'outline'),btn('播放列表|Queue|再生リスト',()=>{
+       const q=modal('播放列表|Queue|再生リスト')
+       for(const y of songs)q.append(btn(y.name,()=>{q.close();cleanupMedia();player.closest('.player')?.remove();stepping=true;d.dataset.customFocus='1';d.close();preview(y,songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key'})},'outline'))
+      },'outline'))
+      player.onended=()=>{
+       if(mediaCleaned||!d.open||!body.contains(player))return
+       const openDialogs=document.querySelectorAll('dialog[open]')
+       if(openDialogs[openDialogs.length-1]!==d)return
+       if(songs.length>1){cleanupMedia();stepping=true;d.dataset.customFocus='1';d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key'})}
+      }
      }
+     d.addEventListener('close',()=>{if(body.contains(player)){cleanupMedia();player.pause()}})
     }
-    d.addEventListener('close',()=>{if(body.contains(player)){cleanupMedia();player.pause()}})
    }else if(kind==='pdf'||kind==='office')documentView(body,d,x,src('preview'),{isOffice:kind==='office',isPublic:!!publicPath,previewOnly,officePreview:offInfo,onDownload:previewOnly?undefined:()=>download(src('download'),x.name),onAuthLost})
    else if(kind==='text')textView(body,tools,src('preview'),x.name,isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:undefined)
    else if(isZip)archiveView(body,src,{readOnly:!!publicPath||previewOnly,previewOnly,isPublic:!!publicPath,onAuthLost})

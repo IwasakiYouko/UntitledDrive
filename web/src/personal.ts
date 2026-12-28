@@ -7,7 +7,7 @@ import {
   title, hint, t, state, toast, fail, message, load, modal, ask, confirmAssetAction, copyStrict, facts,
   size, date, appearance, userAvatar, safeAssetURL, labels, save, remove, done, empty, back, refresh,
   views, sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin,
-  notifyUnreadChanged, notifSync, lazyChunk, lazyMount, type NotifSyncMode, type Child
+  notifyUnreadChanged, notifSync, lazyChunk, lazyMount, stopMiniPlayers, type NotifSyncMode, type Child
 } from './ui'
 
 import {password, oauth, providerName, verified} from './auth'
@@ -396,6 +396,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    statusMsg.replaceChildren(
     h('p','error snapAlert wrap',t('登录状态已失效或账号已切换，请重新登录后再验证邮箱。|Your session expired or the account changed. Sign in again to verify your email.|ログイン状態が失効したかアカウントが切り替わりました。再ログインしてください。')),
     row(btn('重新登录|Sign in again|再ログイン',()=>{
+     stopMiniPlayers()
      state.user=undefined
      savePostLogin('verify')
      go('login')
@@ -459,6 +460,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    }catch(e){
     if(signal?.aborted)return
     if(e instanceof ApiError&&e.status===401){
+     stopMiniPlayers()
      state.user=undefined
      renderBanner();renderForm()
      return
@@ -530,6 +532,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    }catch(e){
     if(signal?.aborted)return
     if(e instanceof ApiError&&e.status===401){
+     stopMiniPlayers()
      state.user=undefined
      renderBanner();renderForm()
      return
@@ -578,7 +581,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
     if(!emailEl.value&&fresh.email)emailEl.value=fresh.email
     renderBanner();renderForm()
    }catch(e){
-    if(e instanceof ApiError&&e.status===401){state.user=undefined;renderBanner();renderForm();return}
+    if(e instanceof ApiError&&e.status===401){stopMiniPlayers();state.user=undefined;renderBanner();renderForm();return}
     fail(e)
    }
   },'outline')
@@ -596,7 +599,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
   renderBanner();renderForm()
  }).catch(e=>{
   if(signal?.aborted)return
-  if(e instanceof ApiError&&e.status===401){state.user=undefined;renderBanner();renderForm()}
+  if(e instanceof ApiError&&e.status===401){stopMiniPlayers();state.user=undefined;renderBanner();renderForm()}
  })
  return box
 }
@@ -1462,7 +1465,7 @@ export function account(page:string,signal?:AbortSignal){
    :btn(policyRequired?'立即开启二次验证|Enable two-step verification|今すぐ二段階認証を有効化':'开启验证|Enable|有効化',()=>enroll(signal),'primary')
  )
  box.append(card(appearance(),avatarBox,form(save,async v=>{await patch('/me',v);Object.assign(user,v);await refresh()},itemField('displayName','text',user.displayName||user.username,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),h('span','wrap',formatTermsConsent(user)),link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
- card(row(title(security),totpStatusBadge),totpPolicyNotice,totpInfo,totpButtons,form('修改密码|Change password|パスワード変更',async v=>{await post('/me/password',v);location.replace('/')},password(),field('新密码|New password|新しいパスワード',input('newPassword','password'),true))),
+ card(row(title(security),totpStatusBadge),totpPolicyNotice,totpInfo,totpButtons,form('修改密码|Change password|パスワード変更',async v=>{await post('/me/password',v);stopMiniPlayers();location.replace('/')},password(),field('新密码|New password|新しいパスワード',input('newPassword','password'),true))),
  card(title(session),sessionsGeo,btn('退出其他设备|Sign out other devices|他の端末からログアウト',()=>kick('others')),sessions))
  if(user.role==='user'){
  const providers=div()

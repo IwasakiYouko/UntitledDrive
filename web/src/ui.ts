@@ -273,6 +273,17 @@ export function form(label:string,submit:(v:Data)=>unknown,...kids:Child[]){
  };return f
 }
 export const closeText='关闭|Close|閉じる',save='保存|Save|保存',retry='重试|Retry|再試行',remove='删除|Delete|削除',empty='暂无内容|Nothing here yet|まだありません',done='操作成功|Done|完了',back='返回|Back|戻る'
+export function stopMiniPlayers(expectedUid?:string){
+ document.querySelectorAll<HTMLElement>('.player').forEach(el=>{
+  if(expectedUid!==undefined){
+   const owner=el.dataset.ownerUid
+   if(!owner||owner===expectedUid)return
+  }
+  const closeBtn=el.querySelector<HTMLButtonElement>('.miniClose')
+  if(closeBtn)closeBtn.click()
+  else el.remove()
+ })
+}
 let modalSeq=0
 export function modal(label:string,...kids:Child[]){
  const active=document.activeElement instanceof HTMLElement?document.activeElement:null

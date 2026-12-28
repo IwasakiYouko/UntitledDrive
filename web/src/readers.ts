@@ -787,6 +787,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   if(allowRetry)actions.push(btn(retry,restart,'outline'))
   if(!opts?.previewOnly&&opts?.onDownload)actions.push(btn('下载查看|Download|ダウンロード',opts.onDownload,'outline'))
   status.replaceChildren(h('p','wrap',reason),...(actions.length?[h('div','row mediaActions',...actions)]:[]))
+  if(!body.contains(player)&&player.closest('.player'))toast(reason,true)
  }
 
  async function fetchTicket(mode:string,signal:AbortSignal){
@@ -1372,6 +1373,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  window.addEventListener('expired',onExpired)
  window.addEventListener('pagehide',onPageHide)
 
+ const onDialogClose=()=>{if(body.contains(player))dispose()}
  const dispose=()=>{
   if(disposed)return
   flushResume(true)
@@ -1383,6 +1385,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   clearSubtitle()
   if(dialog){
    dialog.removeEventListener('keydown',onPlayerKeyDown)
+   dialog.removeEventListener('close',onDialogClose)
    delete dialog.dataset.mediaActive
   }
   if(document.pictureInPictureElement===player){
@@ -1403,7 +1406,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   player.load()
  }
 
- dialog?.addEventListener('close',()=>{if(body.contains(player))dispose()})
+ dialog?.addEventListener('close',onDialogClose)
 
  async function start(attempt=0,notice?:string){
   if(disposed)return
