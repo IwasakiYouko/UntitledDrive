@@ -5,7 +5,7 @@ import {api, post, patch, del, list, response, id, query, base, ApiError, type D
 import {
   h, div, row, card, btn, link, go, form, input, field, itemField,
   title, hint, t, state, toast, fail, message, load, modal, ask, confirmAssetAction, copyStrict, facts,
-  size, date, appearance, userAvatar, labels, save, remove, done, empty, back, refresh,
+  size, date, appearance, userAvatar, safeAssetURL, labels, save, remove, done, empty, back, refresh,
   views, sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin,
   notifyUnreadChanged, notifSync, lazyChunk, lazyMount, type NotifSyncMode, type Child
 } from './ui'
@@ -1287,31 +1287,60 @@ export function account(page:string,signal?:AbortSignal){
   const items:Data[]=Array.isArray(r?.items)?r.items:[]
   return items.map(s=>card(facts(s),!s.current&&btn(remove,()=>kick(id(s.id)),'danger')))
  })
- let priorAvatarUnconfirmed=false
+ let pendingServerUser:User|null=null
  let avatarBeforeSave={hasAvatar:Boolean(user.hasAvatar),avatarUrl:String(user.avatarUrl||'')}
  const syncMeAvatar=async(reqSignal:AbortSignal)=>{
   const fresh=await api<User>('/me','GET',undefined,reqSignal)
   if(reqSignal.aborted||signal?.aborted||state.user?.id!==user.id)return
   if(!fresh||typeof fresh!=='object'||fresh.id!==user.id)throw new TypeError('invalid profile response')
+  pendingServerUser=null
   Object.assign(user,fresh)
   avatarBeforeSave={hasAvatar:Boolean(fresh.hasAvatar),avatarUrl:String(fresh.avatarUrl||'')}
-  priorAvatarUnconfirmed=false
   state.refresh()
  }
  const verifyAvatarSave=async(reqSignal:AbortSignal):Promise<CropVerifyResult>=>{
   const fresh=await api<User>('/me','GET',undefined,reqSignal)
-  if(reqSignal.aborted||signal?.aborted||state.user?.id!==user.id)return 'unchanged'
+  if(reqSignal.aborted||signal?.aborted)return
+  if(state.user?.id!==user.id)throw Error(t('当前账号状态已变更，请重新登录后再试|Account session changed. Sign in again and retry.|アカウント状態が変更されました。再ログインしてやり直してください。'))
   if(!fresh||typeof fresh!=='object'||fresh.id!==user.id)throw new TypeError('invalid profile response')
   const freshHas=Boolean(fresh.hasAvatar)
-  const freshUrl=String(fresh.avatarUrl||'')
-  const sameAsBefore=freshHas===avatarBeforeSave.hasAvatar&&freshUrl===avatarBeforeSave.avatarUrl
-  Object.assign(user,fresh)
-  avatarBeforeSave={hasAvatar:freshHas,avatarUrl:freshUrl}
-  const hadPrior=priorAvatarUnconfirmed
-  priorAvatarUnconfirmed=false
-  if(sameAsBefore)return 'unchanged'
-  if(freshHas&&freshUrl)return hadPrior?'synced':'applied'
-  return 'unchanged'
+  const freshRawUrl=String(fresh.avatarUrl||'')
+  const freshSafeUrl=freshHas?(safeAssetURL(fresh.avatarUrl,'/api/v1/users/')||safeAssetURL(fresh.avatarUrl,'/api/v1/me/avatar')):''
+  const sameAsBefore=freshHas===avatarBeforeSave.hasAvatar&&freshRawUrl===avatarBeforeSave.avatarUrl
+  const serverDiffersFromPage=freshHas!==Boolean(user.hasAvatar)||freshRawUrl!==String(user.avatarUrl||'')
+  pendingServerUser=fresh
+  const fallbackPreview=userAvatar({displayName:fresh.displayName,username:fresh.username,avatarUrl:''},'avatarLg')
+  const previewAlt=t('服务端当前头像|Current avatar on server|サーバー上の現在のアバター')
+  if(sameAsBefore){
+   return {
+    status:'unchanged',
+    serverDiffersFromPage,
+    hasImage:freshHas&&!!freshSafeUrl,
+    previewUrl:freshSafeUrl||undefined,
+    fallbackPreview,
+    previewAlt,
+    summary:t('截至本次核实，服务端仍显示先前头像；但若上次提交仍在服务端处理中，稍后仍可能生效。当前裁剪已保留：建议稍等片刻再次点击「刷新核实状态」，或确认需要后点击「使用当前裁剪重新保存」。|As of this check, the server still shows the previous avatar, though an in-flight upload may still finish shortly. Your current crop is preserved: wait a moment and click Refresh to verify again, or click Save current crop again to retry.|この確認時点ではサーバー上は元のアバターのままですが、先の送信がサーバー側で処理中の場合は後から反映されることがあります。現在のトリミングは保持されているため、少し待ってから再度「状態を更新して確認」するか、必要に応じて「現在のトリミングで再保存」を押してください。')
+   }
+  }
+  if(freshHas&&freshSafeUrl){
+   return {
+    status:'changed',
+    serverDiffersFromPage:true,
+    hasImage:true,
+    previewUrl:freshSafeUrl,
+    fallbackPreview,
+    previewAlt,
+    summary:t('服务端当前头像已变更，但现有接口无法确切区分是否来自本次提交（也可能是同账号其他标签页或设备刚做的更新）。当前裁剪已保留：请核对服务端预览，若已符合预期可点击「采用服务端当前图像」（不重复提交）；若需使用当前裁剪覆盖，请点击「使用当前裁剪重新保存」。|The avatar on the server has changed, but existing server fields cannot prove whether it came from this submission or from another tab/device on the same account. Your current crop is preserved: inspect the server preview, click Use current server image to keep it without re-submitting, or click Save current crop again to overwrite.|サーバー上のアバターが変更されていますが、現在のAPI項目だけでは今回の送信による変更か、同一アカウントの別タブ・別端末による更新かを特定できません。現在のトリミングは保持されています。サーバープレビューを確認し、問題なければ「サーバーの現在の画像を使う」（再送信なし）、現在のトリミングで上書きする場合は「現在のトリミングで再保存」を選んでください。')
+   }
+  }
+  return {
+   status:'changed',
+   serverDiffersFromPage:true,
+   hasImage:false,
+   fallbackPreview,
+   previewAlt:t('服务端当前头像（默认首字母）|Current avatar on server (default initial)|サーバー上の現在のアバター（既定の頭文字）'),
+   summary:t('截至本次核实，服务端头像已变为默认首字母头像（可能由其他标签页或管理员清除；若先前提交仍在处理中，稍后仍可能生效）。当前裁剪已保留：您可再次点击「刷新核实状态」、点击「使用当前裁剪重新保存」，或点击「采用服务端当前图像」关闭。|As of this check, the server shows the default initial-letter avatar (it may have been cleared in another tab or by an administrator, or an earlier upload may still be finishing). Your current crop is preserved: you can Refresh to verify again, Save current crop again, or Use current server image to close.|この確認時点ではサーバー上のアバターは既定の頭文字に戻っています（別タブや管理者による削除、または先の送信が処理中の可能性があります）。現在のトリミングは保持されているため、再度「状態を更新して確認」、「現在のトリミングで再保存」、または「サーバーの現在の画像を使う」を選択できます。')
+  }
  }
  const uploadAvatarBtn=h('button','outline',t(user.hasAvatar?'更换头像|Change avatar|アバターを変更':'上传头像|Upload avatar|アバターをアップロード'))
  uploadAvatarBtn.type='button'
@@ -1322,7 +1351,8 @@ export function account(page:string,signal?:AbortSignal){
   circular:true,
   signal,
   onConfirm:async(blob,reqSignal)=>{
-   avatarBeforeSave={hasAvatar:Boolean(user.hasAvatar),avatarUrl:String(user.avatarUrl||'')}
+   const baseUser=pendingServerUser||user
+   avatarBeforeSave={hasAvatar:Boolean(baseUser.hasAvatar),avatarUrl:String(baseUser.avatarUrl||'')}
    const body=new FormData()
    body.append('file',blob,'avatar.png')
    const r=await response('/me/avatar','PUT',body,{},reqSignal)
@@ -1332,18 +1362,21 @@ export function account(page:string,signal?:AbortSignal){
    if(!updated||typeof updated!=='object'||updated.id!==user.id||updated.hasAvatar!==true||typeof updated.avatarUrl!=='string'||!updated.avatarUrl){
     throw new TypeError('invalid avatar response')
    }
+   pendingServerUser=null
    Object.assign(user,updated)
    avatarBeforeSave={hasAvatar:true,avatarUrl:String(updated.avatarUrl)}
-   priorAvatarUnconfirmed=false
   },
   onSaved:outcome=>{
+   if((outcome==='kept_server'||outcome==='closed_synced')&&pendingServerUser&&state.user?.id===user.id){
+    Object.assign(user,pendingServerUser)
+    pendingServerUser=null
+   }
    state.refresh()
-   if(outcome==='applied')toast(t('已核实：头像已在服务端保存生效，无需重复提交。|Verified: your avatar was already saved on the server; no need to submit again.|確認済み：アバターはすでにサーバーに保存されています。再送信は不要です。'))
-   else if(outcome==='synced')toast(t('已从服务器同步最新头像状态（含先前未确认的更改），请确认当前头像是否符合预期。|Synced the latest avatar from the server (an earlier unconfirmed upload may have taken effect); please check whether the current avatar is what you want.|サーバーから最新のアバター状態を同期しました（先の未確認の変更が反映されている場合があります）。現在のアバターをご確認ください。'))
+   if(outcome==='kept_server')toast(t('已同步并保留服务端当前头像（未重复提交）。|Synced and kept the current avatar on the server (nothing was re-submitted).|サーバー上の現在のアバターを同期して保持しました（再送信していません）。'))
+   else if(outcome==='closed_synced')toast(t('已关闭裁剪弹窗，并同步显示服务端当前头像（未再次提交）。|Closed the crop dialog and synced the current avatar from the server (nothing was re-submitted).|トリミングを閉じ、サーバー上の現在のアバターを同期しました（再送信していません）。'))
    else toast(t('头像已保存|Avatar saved|アバターを保存しました'))
   },
-  onVerify:verifyAvatarSave,
-  onAbandonInflight:()=>{priorAvatarUnconfirmed=true}
+  onVerify:verifyAvatarSave
  })
  const avatarOps=h('div','row assetActions',uploadAvatarBtn)
  if(user.hasAvatar){
