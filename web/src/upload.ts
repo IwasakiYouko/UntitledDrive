@@ -45,6 +45,7 @@ const upload='上传文件|Upload files|ファイルをアップロード'
 const smallLimit=4*1024**2
 const chunkSize=4*1024**2
 const maxRetries=4
+const isOffline=():boolean=>typeof navigator!=='undefined'&&navigator.onLine===false
 
 type TaskControl={
  abortLocal:(removeUI:boolean)=>void
@@ -63,6 +64,7 @@ export type CancelUploadResult={
  offset?:number
  error?:unknown
  fromConflict?:boolean
+ alreadyGone?:boolean
  conflictCopy?:boolean
  conflictCopyName?:string
  message:string
@@ -166,7 +168,7 @@ export function dropUploadTask(uploadId:string){
  }
 }
 
-type ResumeStamp={lm:number;uid?:string;name?:string;size?:number;tus?:boolean}
+type ResumeStamp={lm?:number;uid?:string;name?:string;size?:number;tus?:boolean;cancelPending?:boolean}
 const uploadKey=(uploadId:string)=>'drive.upload.'+uploadId
 
 function readStamp(uploadId:string):ResumeStamp|null{
@@ -176,14 +178,17 @@ function readStamp(uploadId:string):ResumeStamp|null{
  if(/^\d+$/.test(raw))return {lm:Number(raw)}
  try{
   const parsed=JSON.parse(raw) as Data
-  if(parsed&&typeof parsed.lm==='number'&&Number.isFinite(parsed.lm)){
-   return {
-    lm:parsed.lm,
-    uid:typeof parsed.uid==='string'?parsed.uid:undefined,
-    name:typeof parsed.name==='string'?parsed.name:undefined,
-    size:typeof parsed.size==='number'?parsed.size:undefined,
-    tus:typeof parsed.tus==='boolean'?parsed.tus:undefined
-   }
+  if(!parsed||typeof parsed!=='object')return null
+  const lm=typeof parsed.lm==='number'&&Number.isFinite(parsed.lm)?parsed.lm:undefined
+  const cancelPending=parsed.cancelPending===true
+  if(lm===undefined&&!cancelPending)return null
+  return {
+   lm,
+   uid:typeof parsed.uid==='string'?parsed.uid:undefined,
+   name:typeof parsed.name==='string'?parsed.name:undefined,
+   size:typeof parsed.size==='number'&&Number.isSafeInteger(parsed.size)&&parsed.size>=0?parsed.size:undefined,
+   tus:typeof parsed.tus==='boolean'?parsed.tus:undefined,
+   cancelPending:cancelPending||undefined
   }
  }catch{}
  return null
@@ -193,13 +198,47 @@ function saveStamp(uploadId:string,file:File,tus:boolean){
   localStorage.setItem(uploadKey(uploadId),JSON.stringify({lm:file.lastModified,uid:state.user?.id,name:file.name,size:file.size,tus}))
  }catch{}
 }
+function markCancelPending(uploadId:string,info?:{uid?:string;name?:string;size?:number;tus?:boolean}){
+ if(!uploadId)return
+ const uid=info?.uid||state.user?.id||''
+ if(!uid)return
+ const prev=readStamp(uploadId)
+ const next:ResumeStamp={
+  ...(prev&&(!prev.uid||prev.uid===uid)?prev:{}),
+  uid,
+  cancelPending:true
+ }
+ if(info?.name!==undefined&&!next.name)next.name=info.name
+ if(typeof info?.size==='number'&&Number.isSafeInteger(info.size)&&info.size>=0&&next.size===undefined)next.size=info.size
+ if(typeof info?.tus==='boolean'&&next.tus===undefined)next.tus=info.tus
+ try{localStorage.setItem(uploadKey(uploadId),JSON.stringify(next))}catch{}
+}
+function clearCancelPending(uploadId:string){
+ if(!uploadId)return
+ const uid=state.user?.id||''
+ const prev=readStamp(uploadId)
+ if(!prev||!prev.cancelPending||(prev.uid&&uid&&prev.uid!==uid))return
+ if(typeof prev.lm==='number'){
+  try{
+   localStorage.setItem(uploadKey(uploadId),JSON.stringify({lm:prev.lm,uid:prev.uid,name:prev.name,size:prev.size,tus:prev.tus}))
+  }catch{}
+ }else{
+  forgetUpload(uploadId)
+ }
+}
 export function forgetUpload(uploadId:string){
  if(uploadId)localStorage.removeItem(uploadKey(uploadId))
 }
 export function canResume(record:Data):boolean{
  const stamp=readStamp(String(record.id||''))
- if(!stamp)return false
+ if(!stamp||typeof stamp.lm!=='number')return false
  return !stamp.uid||stamp.uid===state.user?.id
+}
+export function isCancelPending(record:Data):boolean{
+ const uid=state.user?.id||''
+ if(!uid)return false
+ const stamp=readStamp(String(record.id||''))
+ return Boolean(stamp?.cancelPending&&stamp.uid===uid)
 }
 function b64(s:string):string{
  let bin=''
@@ -382,7 +421,7 @@ function cancelFailureText(e:unknown,fromConflict=false):string{
  if(fromConflict||(e instanceof ApiError&&e.status===409)){
   return t(unconfirmedCancelText)
  }
- if(e instanceof TypeError||navigator.onLine===false){
+ if(e instanceof TypeError||isOffline()){
   return t('当前网络已断开或连接中断，已停止本地上传，但服务端尚未确认取消（可能仍占预留）；网络恢复后请点击「重试取消」或刷新未完成上传列表核实。|Network disconnected or interrupted. Local upload stopped, but the server has not confirmed cancellation yet (reservation may still be held). Click "Retry cancel" after reconnecting or refresh unfinished uploads to verify.|ネットワークが切断または中断されました。ローカル送信は停止しましたが、サーバー側の中止はまだ確認できていません（予約容量が残る場合があります）。復旧後に「中止を再試行」を押すか未完了アップロード一覧を更新して確認してください。')
  }
  return t('未能取消服务端上传，暂未确认最终状态，请稍后点击「重试取消」或刷新核实。|Could not cancel the server upload; final status could not be confirmed. Click "Retry cancel" later or refresh to verify.|サーバー上のアップロードを中止できず最終状態を確認できませんでした。後で「中止を再試行」を押すか更新して確認してください。')
@@ -394,7 +433,7 @@ async function deleteOrVerifyUpload(path:string,tus:boolean,expectedSize?:number
   return {outcome:'cancelled',message:''}
  }catch(delErr){
   if(delErr instanceof ApiError&&(delErr.status===404||delErr.status===410)){
-   return {outcome:'cancelled',message:''}
+   return {outcome:'cancelled',alreadyGone:true,message:''}
   }
   if(delErr instanceof ApiError&&delErr.status===409){
    try{
@@ -416,16 +455,26 @@ async function deleteOrVerifyUpload(path:string,tus:boolean,expectedSize?:number
   return {outcome:'unconfirmed',error:delErr,fromConflict:false,message:cancelFailureText(delErr,false)}
  }
 }
-export function cancelUploadSession(opts:{id:string;tus:boolean;size?:number;silent?:boolean}):Promise<CancelUploadResult>{
+export function cancelUploadSession(opts:{id:string;tus:boolean;size?:number;name?:string;silent?:boolean}):Promise<CancelUploadResult>{
  const uid=opts.id
  if(!uid)return Promise.resolve({outcome:'cancelled',message:''})
  const task=findActiveTask(uid)
  if(task)return task.cancel(!!opts.silent)
  const existing=pendingCancels.get(uid)
  if(existing)return existing
+ const starterUid=state.user?.id||''
  const expectedSize=typeof opts.size==='number'&&Number.isSafeInteger(opts.size)&&opts.size>=0?opts.size:undefined
  const work=(async():Promise<CancelUploadResult>=>{
   const res=await deleteOrVerifyUpload(sessionPath(uid,opts.tus),opts.tus,expectedSize)
+  if(starterUid&&state.user?.id!==starterUid){
+   if(res.outcome==='unconfirmed'){
+    markCancelPending(uid,{uid:starterUid,name:opts.name,size:expectedSize,tus:opts.tus})
+   }else{
+    const st=readStamp(uid)
+    if(st&&(!st.uid||st.uid===starterUid))forgetUpload(uid)
+   }
+   return res
+  }
   if(res.outcome==='cancelled'){
    forgetUpload(uid)
    dropUploadTask(uid)
@@ -439,8 +488,9 @@ export function cancelUploadSession(opts:{id:string;tus:boolean;size?:number;sil
    }
    if(!opts.silent)toast(res.message)
    window.dispatchEvent(new Event('fileschanged'))
-  }else if(!opts.silent){
-   toast(res.message,true)
+  }else{
+   markCancelPending(uid,{uid:starterUid,name:opts.name,size:expectedSize,tus:opts.tus})
+   if(!opts.silent)toast(res.message,true)
   }
   return res
  })()
@@ -675,7 +725,7 @@ export function pick(parent:string,dir=false,camera=false){
  if(camera){el.accept='image/*';el.capture='environment'}
  el.onchange=()=>enqueue(parent,Array.from(el.files||[]));el.click()
 }
-export function resumeTransfer(record:Data){
+export function resumeTransfer(record:Data,opts?:{allowAbandonCancel?:boolean}){
  const rid=String(record.id||'')
  if(rid&&pendingCancels.has(rid)){
   toast(t(cancellingBusyText))
@@ -689,6 +739,20 @@ export function resumeTransfer(record:Data){
   toast(t('该上传任务已在队列中|This upload is already in the queue|このアップロードはすでにキューにあります'))
   return
  }
+ if(isCancelPending(record)&&!opts?.allowAbandonCancel){
+  const d=modal(
+   '放弃待确认取消并继续上传|Abandon pending cancel and resume|未確認の中止を取りやめて再開',
+   h('p','wrap',t('此上传此前曾在本设备请求取消，但服务端尚未确认取消（会话仍在服务端保留，对应预留尚未释放）。继续上传将放弃先前的取消意图并尝试续传；如仍想取消，请关闭此框并点击「重试取消」。|You previously requested cancellation for this upload on this device, but the server has not confirmed it yet (the session is still open and its reservation has not been released). Continuing will abandon that pending cancel and resume uploading; if you still want to cancel, close this dialog and click "Retry cancel".|このアップロードは以前この端末で中止を要求しましたが、サーバー側でまだ確認できていません（セッションと予約が残っています）。続行すると先ほどの中止を取りやめて再開します。中止したい場合は閉じて「中止を再試行」を押してください。')),
+   row(
+    btn('取消|Cancel|キャンセル',()=>d.close(),'outline'),
+    btn('放弃取消并选择原文件|Abandon cancel & choose file|中止を取りやめてファイルを選択',()=>{
+     d.close()
+     resumeTransfer(record,{allowAbandonCancel:true})
+    },'primary')
+   )
+  )
+  return
+ }
  const picker=input('file','file')
  picker.onchange=()=>{
   if(rid&&pendingCancels.has(rid)){
@@ -698,8 +762,12 @@ export function resumeTransfer(record:Data){
   const file=picker.files?.[0]
   if(!file)return
   const stamp=readStamp(rid)
-  if(file.size!==record.size||file.name!==record.name||!stamp||stamp.lm!==file.lastModified||(stamp.uid&&stamp.uid!==state.user?.id)){
+  if(file.size!==record.size||file.name!==record.name||!stamp||typeof stamp.lm!=='number'||stamp.lm!==file.lastModified||(stamp.uid&&stamp.uid!==state.user?.id)){
    toast(t('请选择本机最初上传的文件|Choose the original file on this device|元のファイルを選択してください'),true);return
+  }
+  if(stamp.cancelPending){
+   if(!opts?.allowAbandonCancel)return
+   clearCancelPending(rid)
   }
   enqueue(String(record.parentId||''),[file],rid,record.tus!==false&&stamp.tus!==false)
  }
@@ -811,7 +879,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     }
     const wake=(fromOnline=false)=>{
      if(settled)return
-     if(offlineOnly&&navigator.onLine===false)return
+     if(offlineOnly&&isOffline())return
      if(!offlineOnly&&!fromOnline)return
      const rem=retryNotBefore-Date.now()
      if(rem>0){
@@ -1016,12 +1084,13 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      return res
     }
     cancelling=false;cancelled=false;running=false;paused=true;waitingOnline=false;cancelPending=true;onlinePrompted=false
+    if(uid)markCancelPending(uid,{uid:owner?.id,name:file.name,size:file.size,tus:isTus})
     if(typeof res.offset==='number'){
      lastOffset=res.offset
      if(file.size>0)bar.value=Math.max(0,Math.min(1,res.offset/file.size))
     }
     noteRetryAfter(res.error)
-    cancelWaitingOnline=isTransientRetryHint(res.error)||navigator.onLine===false
+    cancelWaitingOnline=isTransientRetryHint(res.error)||isOffline()
     setStatus('! '+res.message,true)
     renderCancelPendingActions(cSeq,res.error)
     return res
@@ -1036,7 +1105,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   }
 
   const notifyNetworkRestored=(fromOnline:boolean)=>{
-   if(cancelled||cancelling||resolving||!line.isConnected||navigator.onLine===false)return
+   if(cancelled||cancelling||resolving||!line.isConnected||isOffline())return
    if(running){
     if(wakeWaiter&&(fromOnline||waitingForNetwork))wakeWaiter(true)
     return
@@ -1077,7 +1146,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     clearWaitTimer()
     clearBackoffWaiter()
     controller?.abort();controller=null;running=false
-    waitingOnline=true;onlinePrompted=navigator.onLine!==false
+    waitingOnline=true;onlinePrompted=!isOffline()
     setStatus(t(session
      ?'⏸ 离开页面时已中断当前上传；返回后点击“重试”将先核对服务端进度再继续，也可取消。|⏸ Upload interrupted when leaving the page. Click Retry to check server progress and continue, or cancel.|⏸ ページを離れたためアップロードを中断しました。「再試行」でサーバー位置を確認して続行するか、中止してください。'
      :'⏸ 离开页面时已中断当前上传，返回后可点击“重试”或取消。|⏸ Upload interrupted when leaving the page. Click Retry or cancel.|⏸ ページを離れたためアップロードを中断しました。「再試行」または中止できます。'))
@@ -1147,7 +1216,8 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       if(cancelled||cancelling||cancelPending||epoch!==queueEpoch||state.user!==owner||!line.isConnected){
        if(createdId&&state.user===owner&&epoch===queueEpoch){
         saveStamp(createdId,file,true)
-        void cancelUploadSession({id:createdId,tus:true,size:file.size,silent:false})
+        markCancelPending(createdId,{uid:owner?.id,name:file.name,size:file.size,tus:true})
+        void cancelUploadSession({id:createdId,tus:true,size:file.size,name:file.name,silent:false})
        }
        return
       }
@@ -1187,7 +1257,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
         if(!alive(seq))return
         noteRetryAfter(headErr)
         if(isAutoRetryableError(headErr)){
-         if(navigator.onLine===false){
+         if(isOffline()){
           setStatus(t(offlineWaitText))
           await waitBackoff(0,signal,true)
           if(!alive(seq))return
@@ -1199,7 +1269,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
           setStatus(waitRetryText(Math.max(1,Math.ceil(wait/1000)),retries))
           await waitBackoff(wait,signal,false)
           if(!alive(seq))return
-          if(navigator.onLine===false){
+          if(isOffline()){
            setStatus(t(offlineWaitText))
            await waitBackoff(0,signal,true)
            if(!alive(seq))return
@@ -1244,7 +1314,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
          setStatus(waitRetryText(Math.max(1,Math.ceil(wait/1000)),retries))
          await waitBackoff(wait,signal,false)
          if(!alive(seq))return
-         if(navigator.onLine===false){
+         if(isOffline()){
           setStatus(t(offlineWaitText))
           await waitBackoff(0,signal,true)
           if(!alive(seq))return
@@ -1255,7 +1325,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
         throw err
        }
        if(isAutoRetryableError(err)){
-        if(navigator.onLine===false){
+        if(isOffline()){
          setStatus(t(offlineWaitText))
          await waitBackoff(0,signal,true)
          if(!alive(seq))return
@@ -1268,7 +1338,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
          setStatus(waitRetryText(Math.max(1,Math.ceil(wait/1000)),retries))
          await waitBackoff(wait,signal,false)
          if(!alive(seq))return
-         if(navigator.onLine===false){
+         if(isOffline()){
           setStatus(t(offlineWaitText))
           await waitBackoff(0,signal,true)
           if(!alive(seq))return

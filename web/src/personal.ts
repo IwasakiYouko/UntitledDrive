@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {canResume, cancelUploadSession, reconcilePendingUploadReceipts, resumeTransfer} from './upload'
+import {canResume, isCancelPending, cancelUploadSession, reconcilePendingUploadReceipts, resumeTransfer} from './upload'
 import {attachImageCropPicker, formatTermsConsent} from './pages'
 import {api, post, patch, del, list, response, id, query, base, ApiError, type Data, type User} from './api'
 import {
@@ -1181,7 +1181,12 @@ function uploadsView(user:User,signal?:AbortSignal){
     const total=typeof r.size==='number'&&Number.isFinite(r.size)&&r.size>=0?r.size:0
     const off=typeof r.offset==='number'&&Number.isFinite(r.offset)&&r.offset>=0?r.offset:0
     const pct=total>0?Math.min(100,Math.floor((off/total)*100)):0
+    const pendingCancel=isCancelPending(r)
     const pctTag=h('span','stateTag warn poolTag',total>0?`${pct}% · ${size(off)} / ${size(total)}`:size(total))
+    const pendingTag=pendingCancel?h('span','stateTag bad poolTag',t('待确认取消|Cancel unconfirmed|中止未確認')):null
+    const pendingNotice=pendingCancel
+     ?h('p','envNotice wrap',t('本设备此前曾请求取消此上传，但服务端尚未确认，该会话仍在服务端保留且对应预留尚未释放。系统不会自动重发取消或自动恢复上传；请点击「重试取消」向服务端确认，或仅在确需继续时手动选择原文件放弃取消并续传。|Cancellation was previously requested on this device, but the server has not confirmed it yet—this session is still open and its reservation has not been released. Nothing will auto-cancel or auto-resume; click "Retry cancel" to confirm with the server, or explicitly choose the original file only if you want to abandon cancellation and resume.|以前この端末で中止を要求しましたが、サーバー側でまだ確認できておらずセッションと予約が残っています。自動で再中止・再開は行いません。「中止を再試行」でサーバーへ確認するか、続行したい場合のみ元のファイルを選択して中止を取りやめて再開してください。'))
+     :null
     const errBox=h('p','error snapAlert wrap')
     errBox.setAttribute('role','alert')
     errBox.hidden=true
@@ -1191,41 +1196,51 @@ function uploadsView(user:User,signal?:AbortSignal){
      r.expires?hint(`${t(labels.expires)}：${date(String(r.expires))}`):null,
      hint(`${t(labels.tus)}：${t(r.tus?'是|Yes|はい':'否|No|いいえ')}`)
     )
-    const cancelLabel='取消上传|Cancel upload|アップロードを中止'
+    const cancelLabel=pendingCancel?'重试取消|Retry cancel|中止を再試行':'取消上传|Cancel upload|アップロードを中止'
+    const cancelTitle=pendingCancel?'重试取消未完成上传|Retry cancelling unfinished upload|未完了アップロードの中止を再試行':'取消未完成上传|Cancel unfinished upload|未完了アップロードを中止'
     const cancelDetails=`${String(r.name||r.id)} (${size(total)}) — ${t('将向服务端请求取消该未完成上传，并按服务端规则释放目标文件夹所有者对应的预留配额（仅当目标为本人目录时会释放您的个人预留；上传至他人共享文件夹时不会增加您的个人可用额度，且不影响已完成的文件）；须经服务端确认后才会从列表移除。|Requests server cancellation for this unfinished upload and releases the reservation on the destination folder owner’s quota (this increases your personal available space only when uploading to your own folder; uploads to another user’s shared folder do not change your personal allowance, and completed files are unaffected). Removed only after server confirmation.|サーバーへこの未完了アップロードの中止を要求し、保存先フォルダ所有者の予約容量を解放します（ご自身のフォルダ宛ての場合のみご自身の予約が解放され、他者の共有フォルダへのアップロードを中止してもご自身の利用可能残量は増えません。完了済みファイルには影響しません）。サーバー確認後に一覧から削除されます。')}`
-    const ops=row(
-     canResume(r)&&btn('选择原文件并继续|Select original and resume|元のファイルで再開',()=>resumeTransfer(r),'outline'),
-     btn(cancelLabel,()=>ask('取消未完成上传|Cancel unfinished upload|未完了アップロードを中止',cancelDetails,async()=>{
-      errBox.hidden=true
-      errBox.textContent=''
-      const uploadId=String(r.id||'')
-      const res=await (async()=>{
-       cancellingHere=true
-       try{
-        return await cancelUploadSession({
-         id:uploadId,
-         tus:!!r.tus,
-         size:typeof r.size==='number'&&Number.isSafeInteger(r.size)&&r.size>=0?r.size:undefined,
-         silent:true
-        })
-       }finally{
-        cancellingHere=false
-       }
-      })()
-      if(res.outcome==='unconfirmed'){
-       errBox.textContent=res.message
-       errBox.hidden=false
-       throw Error(res.message)
+    const resumeBtn=canResume(r)
+     ?btn(
+       pendingCancel?'放弃取消并继续|Abandon cancel & resume|中止を取りやめて再開':'选择原文件并继续|Select original and resume|元のファイルで再開',
+       ()=>resumeTransfer(r),
+       'outline'
+      )
+     :null
+    const cancelBtn=btn(cancelLabel,()=>ask(cancelTitle,cancelDetails,async()=>{
+     errBox.hidden=true
+     errBox.textContent=''
+     const uploadId=String(r.id||'')
+     const res=await (async()=>{
+      cancellingHere=true
+      try{
+       return await cancelUploadSession({
+        id:uploadId,
+        tus:!!r.tus,
+        size:typeof r.size==='number'&&Number.isSafeInteger(r.size)&&r.size>=0?r.size:undefined,
+        name:typeof r.name==='string'?r.name:undefined,
+        silent:true
+       })
+      }finally{
+       cancellingHere=false
       }
-      const note=res.outcome==='completed'
-       ?res.message
+     })()
+     if(res.outcome==='unconfirmed'){
+      errBox.textContent=res.message
+      errBox.hidden=false
+      throw Error(res.message)
+     }
+     const note=res.outcome==='completed'
+      ?res.message
+      :res.alreadyGone
+       ?t('该未完成上传已不在服务端（此前已取消或已过期），列表与空间用量已按服务端最新状态更新。|This unfinished upload is no longer on the server (already cancelled or expired). List and space usage refreshed from server.|この未完了アップロードはサーバー上に存在しません（中止済みまたは期限切れ）。一覧と容量をサーバーの最新状態に更新しました。')
        :t('未完成上传已取消，列表与空间用量已按服务端最新状态更新。|Unfinished upload cancelled. List and space usage refreshed from server.|未完了アップロードを中止しました。一覧と容量をサーバーの最新状態に更新しました。')
-      await fetchUploads()
-      queueMicrotask(()=>toast(note))
-     }),'danger')
-    )
+     await fetchUploads()
+     queueMicrotask(()=>toast(note))
+    }),'danger')
+    const ops=pendingCancel?row(cancelBtn,resumeBtn):row(resumeBtn,cancelBtn)
     return card(
-     row(h('strong','wrap',String(r.name||r.id)),pctTag),
+     row(h('strong','wrap',String(r.name||r.id)),pendingTag,pctTag),
+     pendingNotice,
      meta,
      errBox,
      ops
