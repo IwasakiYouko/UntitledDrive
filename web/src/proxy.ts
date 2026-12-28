@@ -53,7 +53,15 @@ location ^~ /api/upload/tus/ { proxy_pass http://127.0.0.1:8080; }
 location ^~ /api/v1/         { proxy_pass http://127.0.0.1:8080; }
 location ^~ /d/              { proxy_pass http://127.0.0.1:8080; }
 location ^~ /api/            { return 404; }
-location /                   { try_files $uri $uri/ /index.html; }`,
+location ^~ /assets/         { add_header Cache-Control "public, max-age=31536000, immutable"; try_files $uri =404; }
+location = /theme.js         { add_header Cache-Control "public, no-cache"; try_files $uri =404; }
+location = /tokens.css       { add_header Cache-Control "public, no-cache"; try_files $uri =404; }
+location = /app.css          { add_header Cache-Control "public, no-cache"; try_files $uri =404; }
+location = /fonts/fonts.css  { add_header Cache-Control "public, no-cache"; try_files $uri =404; }
+location ^~ /brand/          { add_header Cache-Control "public, no-cache"; try_files $uri =404; }
+location ^~ /fonts/          { add_header Cache-Control "no-store"; try_files $uri =404; }
+location = /index.html       { add_header Cache-Control "private, no-store" always; try_files $uri =404; }
+location /                   { add_header Cache-Control "no-store"; try_files $uri $uri/ /index.html; }`,
  'Apache httpd':`# Forward /api/v1, /api/upload/tus, and /d with nocanon before any SPA fallback
 ProxyPass /api/upload/tus http://127.0.0.1:8080/api/upload/tus nocanon
 ProxyPass /api/v1 http://127.0.0.1:8080/api/v1 nocanon
