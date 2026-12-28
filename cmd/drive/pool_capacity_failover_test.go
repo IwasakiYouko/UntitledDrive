@@ -3726,3 +3726,130 @@ func TestBackupDirUnavailableManualScheduledAndPrevReadyProtection(t *testing.T)
 		t.Fatalf("superadmin must be able to disable scheduled backup while DRIVE_BACKUP is unavailable, got %d %s", disRec.Code, disRec.Body.String())
 	}
 }
+
+func TestBackupSameDiskSplitParentAndMultiLocalPools(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "bk-sd-sup", "superadmin", 64<<20)
+	stateDir := filepath.Join(root, "postgres", "state")
+	backupDir := filepath.Join(root, "backup-hdd")
+	if err := os.MkdirAll(backupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(backupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRIVE_STATE", stateDir)
+	t.Setenv("DRIVE_BACKUP", backupDir)
+
+	resolvedBackup, err := filepath.EvalSymlinks(backupDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bulkRoot := filepath.Join(root, "postgres", "bulk")
+	defaultPath := filepath.Join(bulkRoot, "default")
+	hdd2ID := "bk-sd-hdd2"
+	hdd2Path := filepath.Join(bulkRoot, hdd2ID)
+
+	prevStat := statPoolFS
+	t.Cleanup(func() {
+		statPoolFS = prevStat
+		clearObservedSeparateMount(hdd2ID)
+	})
+
+	poolIDs := func(raw any) []string {
+		arr, ok := raw.([]any)
+		if !ok {
+			return nil
+		}
+		out := make([]string, 0, len(arr))
+		for _, item := range arr {
+			if m, ok := item.(map[string]any); ok {
+				out = append(out, M(m).s("id"))
+			}
+		}
+		return out
+	}
+
+	// 1. Split parent (BULK_DIR on SSD dev=10) with BULK_DIR/default and DRIVE_BACKUP on same HDD (dev=20):
+	//    must flag sameDisk=true (same_fs_as_bulk), never fooled by SSD parent directory.
+	var backupDev uint64 = 20
+	var defaultErr, hdd2Err error
+	statPoolFS = func(path string) (fsStats, error) {
+		switch path {
+		case bulkRoot, bulk.Name():
+			return fsStats{dev: 10, fsType: 0xef53, free: 200 << 20, rawWritable: 180 << 20}, nil
+		case defaultPath, filepath.Join(bulk.Name(), "default"):
+			if defaultErr != nil {
+				return fsStats{}, defaultErr
+			}
+			return fsStats{dev: 20, fsType: 0xef53, free: 500 << 20, rawWritable: 450 << 20}, nil
+		case hdd2Path, filepath.Join(bulk.Name(), hdd2ID):
+			if hdd2Err != nil {
+				return fsStats{}, hdd2Err
+			}
+			return fsStats{dev: 30, fsType: 0xef53, free: 500 << 20, rawWritable: 450 << 20}, nil
+		case backupDir, resolvedBackup:
+			return fsStats{dev: backupDev, fsType: 0xef53, free: 500 << 20, rawWritable: 450 << 20}, nil
+		default:
+			return prevStat(path)
+		}
+	}
+
+	dash1 := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil))
+	bs1, ok := dash1["backupStatus"].(map[string]any)
+	if !ok || bs1["dirReady"] != true || bs1["sameDisk"] != true || bs1["dirCode"] != "same_fs_as_bulk" {
+		t.Fatalf("split SSD parent + HDD default/backup expected sameDisk=true same_fs_as_bulk, got %v", bs1)
+	}
+	if ids := poolIDs(bs1["sameDiskPools"]); len(ids) != 1 || ids[0] != "default" {
+		t.Fatalf("expected sameDiskPools=[default], got %v", ids)
+	}
+	dirReady1, same1, st1, code1, facts1 := checkBackupDirEnvPools(d.localPoolFSList())
+	if !dirReady1 || !same1 || st1 != "warn" || code1 != "same_fs_as_bulk" || facts1["sameDiskAsBulk"] != true {
+		t.Fatalf("setup/env check for split SSD parent + HDD default/backup expected warn/same_fs_as_bulk, got ready=%v same=%v status=%s code=%s facts=%v", dirReady1, same1, st1, code1, facts1)
+	}
+
+	// 2. Multi-HDD local pools: default on HDD1 (dev=20), hdd2 on HDD2 (dev=30), DRIVE_BACKUP on HDD2 (dev=30).
+	//    Must flag sameDisk=true identifying hdd2 rather than falsely reporting separated.
+	d.addPool(hdd2ID, "Second HDD", 0, 1)
+	backupDev = 30
+	dash2 := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil))
+	bs2, ok := dash2["backupStatus"].(map[string]any)
+	if !ok || bs2["dirReady"] != true || bs2["sameDisk"] != true || bs2["dirCode"] != "same_fs_as_bulk" {
+		t.Fatalf("DRIVE_BACKUP sharing FS with non-default local pool expected sameDisk=true, got %v", bs2)
+	}
+	if ids := poolIDs(bs2["sameDiskPools"]); len(ids) != 1 || ids[0] != hdd2ID {
+		t.Fatalf("expected sameDiskPools=[%s], got %v", hdd2ID, ids)
+	}
+	bk2 := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/backup", superCookie, nil, nil))
+	if bsb2, ok := bk2["backupStatus"].(map[string]any); !ok || bsb2["sameDisk"] != true {
+		t.Fatalf("GET /admin/settings/backup expected sameDisk=true for hdd2 match, got %v", bk2)
+	}
+
+	// 3. Indeterminate pool stat failure (hdd2 stat fails while DRIVE_BACKUP=dev 40 != default dev 20):
+	//    must NOT falsely report separate_fs; must report dirReady=true, sameDisk=false, dirCode=stat_failed, sameDiskUnknown=true.
+	backupDev = 40
+	hdd2Err = errors.New("simulated stat failure on hdd2")
+	dash3 := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil))
+	bs3, ok := dash3["backupStatus"].(map[string]any)
+	if !ok || bs3["dirReady"] != true || bs3["sameDisk"] != false || bs3["dirCode"] != "stat_failed" || bs3["sameDiskUnknown"] != true {
+		t.Fatalf("uninspected local pool must report stat_failed + sameDiskUnknown=true (never separate_fs), got %v", bs3)
+	}
+	if ids := poolIDs(bs3["sameDiskUnknownPools"]); len(ids) != 1 || ids[0] != hdd2ID {
+		t.Fatalf("expected sameDiskUnknownPools=[%s], got %v", hdd2ID, ids)
+	}
+	// Default pool stat failure in setup check must also return status=unknown, code=stat_failed (never pass/separate_fs).
+	defaultErr = errors.New("simulated stat failure on default")
+	dirReadyU, sameU, stU, codeU, factsU := checkBackupDirEnvPools(d.localPoolFSList())
+	if !dirReadyU || sameU || stU != "unknown" || codeU != "stat_failed" || factsU["sameDiskAsBulk"] != nil {
+		t.Fatalf("default stat failure must return unknown/stat_failed without sameDiskAsBulk=false, got ready=%v same=%v status=%s code=%s facts=%v", dirReadyU, sameU, stU, codeU, factsU)
+	}
+
+	// 4. All local pools stat cleanly and differ from DRIVE_BACKUP (dev=40): reports separate_fs cleanly.
+	defaultErr = nil
+	hdd2Err = nil
+	dash4 := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil))
+	bs4, ok := dash4["backupStatus"].(map[string]any)
+	if !ok || bs4["dirReady"] != true || bs4["sameDisk"] != false || bs4["dirCode"] != "separate_fs" || bs4["sameDiskUnknown"] == true {
+		t.Fatalf("all local pools on distinct FS expected dirCode=separate_fs without unknown flag, got %v", bs4)
+	}
+}

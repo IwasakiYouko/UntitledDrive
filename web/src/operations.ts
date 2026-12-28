@@ -76,6 +76,45 @@ export function backupDirHint(code:string):string{
    return t('独立备份目录状态暂不可用，请检查服务器挂载与权限。|Backup directory is currently unavailable; verify server mount and permissions.|独立バックアップ先が現在利用できません。マウントと権限を確認してください。')
  }
 }
+export function backupPoolNames(raw:unknown):string[]{
+ if(!Array.isArray(raw))return []
+ const out:string[]=[]
+ for(const item of raw){
+  if(item&&typeof item==='object'){
+   const rec=item as Data
+   const idStr=String(rec.id||'').trim()
+   const nameStr=String(rec.name||'').trim()
+   const lbl=idStr==='default'&&(!nameStr||nameStr==='default')?t('默认存储池|default pool|既定ストレージプール'):(nameStr||idStr)
+   if(lbl)out.push(lbl)
+  }else if(typeof item==='string'&&item.trim()){
+   out.push(item.trim()==='default'?t('默认存储池|default pool|既定ストレージプール'):item.trim())
+  }
+ }
+ return out
+}
+export function backupSameDiskNotice(bs?:Data|null):string{
+ const raw=bs?.sameDiskPools
+ const onlyDefault=Array.isArray(raw)&&raw.length===1&&String((raw[0] as Data)?.id||raw[0])==='default'
+ const names=backupPoolNames(raw)
+ if(!names.length||onlyDefault){
+  return t('! 同盘提示：备份目录与默认存储池位于同一文件系统，同盘只能防误操作，无法防止整盘故障。|! Same-disk notice: the backup directory shares the same filesystem as the default pool; same-disk copies protect against accidental deletion only, not disk failure.|! 同一ディスクの注意：バックアップ先は既定プールと同一ファイルシステムです。誤操作のみ防げますが、ディスク故障は防げません。')
+ }
+ const joined=names.join(' / '),l=lang()
+ if(l==='en')return `! Same-disk notice: the backup directory shares the same filesystem as local storage pool(s) (${joined}); same-disk copies protect against accidental deletion only, not failure of that drive.`
+ if(l==='ja')return `! 同一ディスクの注意：バックアップ先はローカルストレージプール（${joined}）と同一ファイルシステムです。誤操作のみ防げますが、該当ディスクの故障は防げません。`
+ return `! 同盘提示：备份目录与本地存储池（${joined}）位于同一文件系统，同盘只能防误操作，无法防止该硬盘整盘故障。`
+}
+export function backupSeparationUnknownNotice(bs?:Data|null):string{
+ const names=backupPoolNames(bs?.sameDiskUnknownPools??bs?.unknownPools)
+ const l=lang()
+ if(names.length){
+  const joined=names.join(' / ')
+  if(l==='en')return `! Separation unconfirmed: could not inspect filesystem stats for local storage pool(s) (${joined}). Do not assume backups are separated from user files; verify actual host mounts.`
+  if(l==='ja')return `! 分離状態未確認：ローカルストレージプール（${joined}）のファイルシステム情報を取得できませんでした。ユーザーファイルと分離済みとはみなさず、ホスト側のマウントを確認してください。`
+  return `! 分盘状态未确认：未能获取本地存储池（${joined}）的文件系统信息，请勿视为备份已与用户文件分开，请在宿主机核实实际挂载盘位。`
+ }
+ return t('! 分盘状态未确认：未能获取备份目录或本地存储池的文件系统信息，请勿视为备份已与用户文件分开，请在宿主机核实实际挂载盘位。|! Separation unconfirmed: could not inspect filesystem stats for the backup directory or local storage pools. Do not assume backups are separated from user files; verify actual host mounts.|! 分離状態未確認：バックアップ先またはローカルストレージプールのファイルシステム情報を取得できませんでした。分離済みとはみなさずホスト側でマウントを確認してください。')
+}
 export function backups(signal?:AbortSignal){
  const area=div(),dirAlertHost=div(),listBox=div(),guide=card(),autoBar=row(),pollStatus=hint(''),syncInfo=hint('')
  const srLive=h('span','srOnly')

@@ -516,7 +516,40 @@ func (c *request) checkMasterKeyEnv() (string, string, M) {
 	return "pass", "ok", M{"mode": fmt.Sprintf("%04o", info.Mode().Perm())}
 }
 
+type backupPoolFS struct {
+	id    string
+	name  string
+	hasFS bool
+	dev   uint64
+}
+
+func (d *db) localPoolFSList() []backupPoolFS {
+	rows := d.rows("select id,name from pools where driver='local' order by (id<>'default'),created,id")
+	if len(rows) == 0 {
+		rows = []M{{"id": "default", "name": "default"}}
+	}
+	out := make([]backupPoolFS, 0, len(rows))
+	for _, r := range rows {
+		pid := r.s("id")
+		if !simple.MatchString(pid) {
+			continue
+		}
+		pfs, perr := statPoolFS(filepath.Join(bulk.Name(), pid))
+		out = append(out, backupPoolFS{
+			id:    pid,
+			name:  fallback(r.s("name"), pid),
+			hasFS: perr == nil,
+			dev:   pfs.dev,
+		})
+	}
+	return out
+}
+
 func checkBackupDirEnv(hasPoolFS bool, poolDev uint64) (bool, bool, string, string, M) {
+	return checkBackupDirEnvPools([]backupPoolFS{{id: "default", name: "default", hasFS: hasPoolFS, dev: poolDev}})
+}
+
+func checkBackupDirEnvPools(pools []backupPoolFS) (bool, bool, string, string, M) {
 	bp := os.Getenv("DRIVE_BACKUP")
 	if bp == "" {
 		return false, false, "warn", "not_configured", M{}
@@ -554,18 +587,34 @@ func checkBackupDirEnv(hasPoolFS bool, poolDev uint64) (bool, bool, string, stri
 	if berr != nil {
 		return true, false, "unknown", "stat_failed", M{}
 	}
-	if hasPoolFS && bfs.dev == poolDev {
-		return true, true, "warn", "same_fs_as_bulk", M{
-			"backupFs":       fsTypeName(bfs.fsType),
-			"free":           bfs.free,
-			"sameDiskAsBulk": true,
+	samePools := []M{}
+	unknownPools := []M{}
+	for _, p := range pools {
+		if !p.hasFS {
+			unknownPools = append(unknownPools, M{"id": p.id, "name": fallback(p.name, p.id)})
+			continue
+		}
+		if bfs.dev == p.dev {
+			samePools = append(samePools, M{"id": p.id, "name": fallback(p.name, p.id)})
 		}
 	}
-	return true, false, "pass", "separate_fs", M{
-		"backupFs":       fsTypeName(bfs.fsType),
-		"free":           bfs.free,
-		"sameDiskAsBulk": false,
+	facts := M{
+		"backupFs": fsTypeName(bfs.fsType),
+		"free":     bfs.free,
 	}
+	if len(unknownPools) > 0 {
+		facts["unknownPools"] = unknownPools
+	}
+	if len(samePools) > 0 {
+		facts["sameDiskAsBulk"] = true
+		facts["sameDiskPools"] = samePools
+		return true, true, "warn", "same_fs_as_bulk", facts
+	}
+	if len(pools) == 0 || len(unknownPools) > 0 {
+		return true, false, "unknown", "stat_failed", facts
+	}
+	facts["sameDiskAsBulk"] = false
+	return true, false, "pass", "separate_fs", facts
 }
 
 func schemaLedgerComplete(row M, expected int64) bool {
@@ -765,7 +814,7 @@ func (c *request) setupEnvReport(tok string) M {
 	})
 
 	// 6. Isolated backup directory & same-disk check (advisory)
-	backupReady, backupSameDisk, bkStatus, bkCode, bkFacts := checkBackupDirEnv(perr == nil, pfs.dev)
+	backupReady, backupSameDisk, bkStatus, bkCode, bkFacts := checkBackupDirEnvPools(c.localPoolFSList())
 	checks = append(checks, M{
 		"id":     "backup_dir",
 		"level":  "advisory",

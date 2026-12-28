@@ -241,9 +241,9 @@ const tokenExpiredMsg='安装令牌已失效（可能因服务器重启），请
 function backupCheckDetail(code:string,f:Data):string{
  switch(code){
   case 'separate_fs':
-   return t('独立备份目录权限与路径均已通过核验，且与默认存储池位于不同文件系统（仅证明文件系统挂载点不同，物理独立硬盘请由宿主机核实），可在第 6 步开启定期备份。|Isolated backup directory is valid and on a different filesystem from the default pool (proves distinct filesystem mounts only; verify physical disk separation on the host). Scheduled backups can be enabled in step 6.|独立バックアップ先の権限・パスを確認済みで、既定プールとは別のファイルシステムです（マウント点の違いのみを示し、物理ディスクの独立性はホストで確認してください）。ステップ6で定期バックアップを有効にできます。')
+   return t('独立备份目录权限与路径均已通过核验，且与已检测本地存储池位于不同文件系统（仅证明文件系统挂载点不同，物理独立硬盘请由宿主机核实），可在第 6 步开启定期备份。|Isolated backup directory is valid and on a different filesystem from checked local storage pools (proves distinct filesystem mounts only; verify physical disk separation on the host). Scheduled backups can be enabled in step 6.|独立バックアップ先の権限・パスを確認済みで、確認済みローカルプールとは別のファイルシステムです（マウント点の違いのみを示し、物理ディスクの独立性はホストで確認してください）。ステップ6で定期バックアップを有効にできます。')
   case 'same_fs_as_bulk':
-   return t('备份目录可用，但与默认存储池位于同一文件系统：同盘只能防误操作，无法防止整盘故障。建议后续将备份挂载到独立硬盘或外部存储。|Backup directory is usable, but shares the same filesystem as the default pool: same-disk copies protect against accidental deletion only, not disk failure. Mount a separate drive when possible.|バックアップ先は利用可能ですが既定プールと同一ファイルシステムです。同一ディスクでは誤操作のみ防げますが、ディスク故障は防げません。')
+   return t('备份目录可用，但与本地存储池位于同一文件系统：同盘只能防误操作，无法防止整盘故障。建议后续将备份挂载到独立硬盘或外部存储。|Backup directory is usable, but shares the same filesystem as a local storage pool: same-disk copies protect against accidental deletion only, not disk failure. Mount a separate drive when possible.|バックアップ先は利用可能ですがローカルストレージプールと同一ファイルシステムです。同一ディスクでは誤操作のみ防げますが、ディスク故障は防げません。')
   case 'not_configured':
    return t('未配置 DRIVE_BACKUP 环境变量，第 6 步暂无法开启定期备份。可在宿主机挂载独立 0700 目录并配置 DRIVE_BACKUP 重启服务后重新检查，或安装完成后再开启。|DRIVE_BACKUP is not configured; backups cannot be enabled in step 6 yet. Mount a separate 0700 directory, set DRIVE_BACKUP, restart, and re-check, or enable backups after setup.|DRIVE_BACKUP が未設定のためステップ6では有効化できません。独立した0700ディレクトリを設定し再起動後に再チェックするか、完了後に有効にしてください。')
   case 'permissions':
@@ -255,7 +255,7 @@ function backupCheckDetail(code:string,f:Data):string{
   case 'unreadable':
    return t('DRIVE_BACKUP 不是有效的宿主机绝对目录或当前服务用户不可读取。请核查容器挂载、目录存在性与属主权限后点击「重新检查环境」。|DRIVE_BACKUP is not a valid readable directory for the service user. Check the mount, directory path, and ownership, then re-check.|DRIVE_BACKUP が有効なディレクトリでないか読み取れません。マウントと所有権を確認して再チェックしてください。')
   default:
-   return t('备份目录已通过基础校验，但未能获取其文件系统信息，无法确认是否与数据盘分离（已标记为未知）。|Backup directory passed basic checks, but its filesystem could not be inspected to confirm separation (marked unknown).|バックアップ先の基本確認は通過しましたが、ファイルシステム情報を取得できないため分離状態は不明です。')
+   return t('备份目录已通过基础校验，但未能获取备份目录或本地存储池的文件系统信息，无法确认是否与用户文件存储分离（已标记为未知，请勿视为已分盘，请在宿主机核实实际挂载）。|Backup directory passed basic checks, but filesystem info for the backup directory or local storage pools could not be inspected to confirm separation (marked unknown; do not assume separation, verify host mounts).|バックアップ先の基本確認は通過しましたが、バックアップ先またはローカルストレージプールのファイルシステム情報を取得できないため分離状態は不明です（分離済みとはみなさずホストで確認してください）。')
  }
 }
 function envCheckCopy(item:EnvCheck):{label:string; factsText:string; detail:string}{
@@ -1133,7 +1133,9 @@ export function setup(token:string,signal?:AbortSignal){
      changedAlert.role='alert'
      step6BackupAlertHost.replaceChildren(changedAlert)
     }else if(!checking&&!checkErr&&backupReady&&backupSameDisk){
-     step6BackupAlertHost.replaceChildren(h('p','envNotice wrap',t('! 同盘提示：备份目录与默认存储池位于同一文件系统，同盘只能防误操作，无法防止整盘故障。|! Same-disk notice: the backup directory shares the same filesystem as the default pool; same-disk copies protect against accidental deletion only, not disk failure.|! 同一ディスクの注意：バックアップ先は既定ストレージプールと同一ファイルシステムです。誤操作のみ防げますが、ディスク故障は防げません。')))
+     step6BackupAlertHost.replaceChildren(h('p','envNotice wrap',t('! 同盘提示：备份目录与本地存储池位于同一文件系统，同盘只能防误操作，无法防止整盘故障。|! Same-disk notice: the backup directory shares the same filesystem as a local storage pool; same-disk copies protect against accidental deletion only, not disk failure.|! 同一ディスクの注意：バックアップ先はローカルストレージプールと同一ファイルシステムです。誤操作のみ防げますが、ディスク故障は防げません。')))
+    }else if(!checking&&!checkErr&&backupReady&&(backupItem?.status==='unknown'||backupItem?.code==='stat_failed')){
+     step6BackupAlertHost.replaceChildren(h('p','envNotice wrap',t('! 分盘状态未确认：未能获取备份目录或本地存储池的文件系统信息，请勿视为备份已与用户文件分开，请在宿主机核实实际挂载盘位。|! Separation unconfirmed: could not inspect filesystem stats for the backup directory or local storage pools. Do not assume backups are separated from user files; verify actual host mounts.|! 分離状態未確認：バックアップ先またはローカルストレージプールのファイルシステム情報を取得できませんでした。分離済みとはみなさずホスト側でマウントを確認してください。')))
     }else{
      step6BackupAlertHost.replaceChildren()
     }

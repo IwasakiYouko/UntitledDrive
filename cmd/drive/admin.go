@@ -4,7 +4,6 @@ package main
 import (
 	"fmt"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"unicode/utf8"
@@ -50,12 +49,11 @@ func hardware() M {
 	return out
 }
 func (c *request) backupStatusSummary() M {
-	pfs, perr := statPoolFS(filepath.Join(bulk.Name(), "default"))
-	dirReady, sameDisk, _, dirCode, _ := checkBackupDirEnv(perr == nil, pfs.dev)
+	dirReady, sameDisk, _, dirCode, facts := checkBackupDirEnvPools(c.localPoolFSList())
 	cfg := c.settings("backup")
 	queued := c.one("select count(*) n from snapshots where status in ('queued','running')").n("n")
 	latest := c.one(`select id,status,created "createdAt",size,verified "verifiedAt",error from snapshots order by created desc limit 1`)
-	return M{
+	out := M{
 		"enabled":       cfg.b("enabled"),
 		"intervalHours": cfg.n("intervalHours"),
 		"retainDays":    cfg.n("retainDays"),
@@ -65,6 +63,16 @@ func (c *request) backupStatusSummary() M {
 		"queued":        queued,
 		"latest":        latest,
 	}
+	if samePools, ok := facts["sameDiskPools"]; ok {
+		out["sameDiskPools"] = samePools
+	}
+	if unknownPools, ok := facts["unknownPools"]; ok {
+		out["sameDiskUnknown"] = true
+		out["sameDiskUnknownPools"] = unknownPools
+	} else if dirReady && dirCode == "stat_failed" {
+		out["sameDiskUnknown"] = true
+	}
+	return out
 }
 func (c *request) super() {
 	if c.role != "superadmin" {

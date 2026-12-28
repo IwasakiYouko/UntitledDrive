@@ -9,7 +9,7 @@ import {
   lazyChunk, lazyMount, type PageLang, type Child, type Action
 } from './ui'
 
-import {transfers,transfersLabel,verification,audit,adminVisits,backups,backupDirHint,smtpPanel, checkPolicy, limits, settingLabels} from './operations'
+import {transfers,transfersLabel,verification,audit,adminVisits,backups,backupDirHint,backupSameDiskNotice,backupSeparationUnknownNotice,smtpPanel, checkPolicy, limits, settingLabels} from './operations'
 export {adminPages}
 const openPermissions=(uids:string[],opts?:{subject?:HTMLElement;onDone?:()=>unknown})=>lazyChunk(()=>import('./access')).then(m=>m.permissions(uids,opts))
 const root=()=>state.user?.role==='superadmin'
@@ -969,7 +969,10 @@ function settings(key:string,onSaved?:()=>void){
     topNotices.push(dirWarn)
    }
   }else if(bs&&bs.sameDisk===true){
-   topNotices.push(h('p','envNotice wrap',t('! 同盘提示：备份目录与默认存储池位于同一文件系统，同盘只能防误操作，无法防止整盘故障。|! Same-disk notice: the backup directory shares the same filesystem as the default pool; same-disk copies protect against accidental deletion only, not disk failure.|! 同一ディスクの注意：バックアップ先は既定プールと同一ファイルシステムです。誤操作のみ防げますが、ディスク故障は防げません。')))
+   topNotices.push(h('p','envNotice wrap',backupSameDiskNotice(bs)))
+  }
+  if(bs&&bs.dirReady===true&&(bs.sameDiskUnknown===true||bs.dirCode==='stat_failed')){
+   topNotices.push(h('p','envNotice wrap',backupSeparationUnknownNotice(bs)))
   }
   if(values.enabled===true&&bs){
    const latest=(bs.latest&&typeof bs.latest==='object'?bs.latest:null) as Data|null
@@ -3341,7 +3344,10 @@ export function admin(key:string,signal?:AbortSignal){
      banners.push(card(h('p','envNotice wrap',notice),root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
     }
     if(bs.sameDisk===true){
-     banners.push(card(h('p','envNotice wrap',t('! 同盘提示：备份目录与默认存储池位于同一文件系统，同盘只能防误操作，无法防止整盘故障。|! Same-disk notice: the backup directory shares the same filesystem as the default pool; same-disk copies protect against accidental deletion only, not disk failure.|! 同一ディスクの注意：バックアップ先は既定プールと同一ファイルシステムです。誤操作のみ防げますが、ディスク故障は防げません。'))))
+     banners.push(card(h('p','envNotice wrap',backupSameDiskNotice(bs))))
+    }
+    if(bs.dirReady===true&&(bs.sameDiskUnknown===true||bs.dirCode==='stat_failed')){
+     banners.push(card(h('p','envNotice wrap',backupSeparationUnknownNotice(bs))))
     }
    }
    const proxyWarn=readProxyWarn()
