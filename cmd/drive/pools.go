@@ -52,9 +52,10 @@ func (c *request) pools(p []string) any {
 			case "retry":
 				c.retryCopyJob(key)
 			case "pause":
-				if job.s("status") != "queued" {
+				if job.s("status") != "queued" && job.s("status") != "running" {
 					conflict()
 				}
+				c.pauseCopyJob(key)
 			case "resume":
 				c.onCommit = append(c.onCommit, signalCopyWorker)
 			}

@@ -6,10 +6,13 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestCrossOwnerAsyncCopyQuotaReservationAndLifecycle(t *testing.T) {
@@ -49,12 +52,7 @@ func TestCrossOwnerAsyncCopyQuotaReservationAndLifecycle(t *testing.T) {
 	runCopyTick := func() bool {
 		wd := connect()
 		defer wd.close()
-		wd.rows("begin")
-		wd.rows("select pg_advisory_xact_lock(915277)")
-		more := wd.runCopyJob()
-		wd.rows("commit")
-		wd.flushNotifications()
-		return more
+		return wd.runCopyJob()
 	}
 
 	// Seed shared folders in both directions:
@@ -99,19 +97,14 @@ func TestCrossOwnerAsyncCopyQuotaReservationAndLifecycle(t *testing.T) {
 	// 2. Concurrent admission under tight destination quota (1000 B): two simultaneous 700 B batches -> exactly 1 admitted, 1 rejected 507.
 	batch700 := fmt.Sprintf(`{"action":"copy","partial":true,"conflict":"rename","parentId":%q,"ids":[%q,%q]}`, teamB, own1.s("id"), own2.s("id"))
 	start := make(chan struct{})
-	type concRes struct {
-		code int
-		body M
-	}
-	resCh := make(chan concRes, 2)
+	resCh := make(chan *httptest.ResponseRecorder, 2)
 	var wg sync.WaitGroup
 	for i := 0; i < 2; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			<-start
-			rec := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(batch700), jsonHdr)
-			resCh <- concRes{code: rec.Code, body: decodeJSON(t, rec)}
+			resCh <- callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(batch700), jsonHdr)
 		}()
 	}
 	close(start)
@@ -120,13 +113,14 @@ func TestCrossOwnerAsyncCopyQuotaReservationAndLifecycle(t *testing.T) {
 
 	var okCnt, quotaCnt int
 	var firstJobID string
-	for cr := range resCh {
-		switch cr.code {
+	for rec := range resCh {
+		body := decodeJSON(t, rec)
+		switch rec.Code {
 		case 200:
 			okCnt++
-			cjs, ok := cr.body["copyJobs"].([]any)
+			cjs, ok := body["copyJobs"].([]any)
 			if !ok || len(cjs) != 1 {
-				t.Fatalf("admitted cross-owner batch expected 1 copyJob, got %v", cr.body)
+				t.Fatalf("admitted cross-owner batch expected 1 copyJob, got %v", body)
 			}
 			cj := M(cjs[0].(map[string]any))
 			firstJobID = cj.s("id")
@@ -134,12 +128,12 @@ func TestCrossOwnerAsyncCopyQuotaReservationAndLifecycle(t *testing.T) {
 				t.Fatalf("unexpected admitted copyJob payload: %v", cj)
 			}
 		case 507:
-			if cr.body.s("code") != "quota" {
-				t.Fatalf("expected 507 quota on concurrent overflow, got %v", cr.body)
+			if body.s("code") != "quota" {
+				t.Fatalf("expected 507 quota on concurrent overflow, got %v", body)
 			}
 			quotaCnt++
 		default:
-			t.Fatalf("unexpected concurrent copy status %d: %v", cr.code, cr.body)
+			t.Fatalf("unexpected concurrent copy status %d: %v", rec.Code, body)
 		}
 	}
 	if okCnt != 1 || quotaCnt != 1 || firstJobID == "" {
@@ -374,5 +368,315 @@ func TestCrossOwnerAsyncCopyQuotaReservationAndLifecycle(t *testing.T) {
 	}
 	if spB = getSpace(cookieB); spB.n("used") != 2000 || spB.n("reserved") != 0 {
 		t.Fatalf("post-cancel worker tick must leave used=2000 reserved=0, got %v", spB)
+	}
+}
+
+func TestCrossOwnerCopyInFlightCancelNoGlobalLockAndCrashRecovery(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	t.Cleanup(clearObservedDefaultMount)
+
+	savedChunkSize := copyChunkSize
+	copyChunkSize = 1024
+	defer func() {
+		copyChunkSize = savedChunkSize
+		copyChunkHook = nil
+		copyItemWriteHook = nil
+		copyBeforeCommitHook = nil
+	}()
+
+	superCookie := seedUserSession(d, "ci-sup", "superadmin", 64<<20)
+	cookieA := seedUserSession(d, "ci-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "ci-b", "user", 6000)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	mkdir := func(cookie, parentID, name string) string {
+		rec := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parentID, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("mkdir %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	upload := func(cookie, parentID, name string, payload []byte) M {
+		body, ct := multipartBody(t, parentID, name, payload)
+		rec := callDrive("POST", "/api/v1/files", cookie, body, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	getSpace := func(cookie string) M {
+		rec := callDrive("GET", "/api/v1/space", cookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET /space: %d %s", rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	runCopyTick := func() bool {
+		wd := connect()
+		defer wd.close()
+		return wd.runCopyJob()
+	}
+
+	teamB := mkdir(cookieB, "", "TeamB")
+	d.rows("insert into shares(id,file,uid,permission) values('sh-ci-b2a',$1,'ci-a','write')", teamB)
+
+	bigPayload := bytes.Repeat([]byte("K"), 4096) // 4 chunks at copyChunkSize=1024
+	bigHash := fmt.Sprintf("%x", sha256.Sum256(bigPayload))
+	bigFile := upload(cookieA, "", "big4k.bin", bigPayload)
+	f1 := upload(cookieA, "", "f1.txt", bytes.Repeat([]byte("1"), 300))
+	f2 := upload(cookieA, "", "f2.txt", bytes.Repeat([]byte("2"), 400))
+
+	// A. Mid-file cancel while disk copy is in progress + unrelated upload must NOT block on global write lock 915277.
+	admitA := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"copy","partial":true,"conflict":"rename","parentId":%q,"ids":[%q]}`, teamB, bigFile.s("id"))), jsonHdr)
+	if admitA.Code != 200 {
+		t.Fatalf("admit big4k.bin copy: %d %s", admitA.Code, admitA.Body.String())
+	}
+	jobA := M(decodeJSON(t, admitA)["copyJobs"].([]any)[0].(map[string]any)).s("id")
+
+	enteredChunk1 := make(chan struct{})
+	releaseChunk1 := make(chan struct{})
+	workerDoneA := make(chan struct{})
+	var chunksA int
+	var tmpA string
+	copyChunkHook = func(item M, tmpRel string, written int64) {
+		chunksA++
+		if chunksA == 1 {
+			tmpA = tmpRel
+			close(enteredChunk1)
+			<-releaseChunk1
+		}
+	}
+	go func() {
+		defer close(workerDoneA)
+		_ = runCopyTick()
+	}()
+
+	select {
+	case <-enteredChunk1:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for copy worker to enter chunk 1")
+	}
+
+	// While worker is actively copying chunk 1 on disk:
+	// 1) Folder listing still shows active copying banner (status='running').
+	listRunning := decodeJSON(t, callDrive("GET", "/api/v1/files?parentId="+teamB, cookieB, nil, nil))
+	cjRunning, ok := listRunning["copyJobs"].([]any)
+	if !ok || len(cjRunning) != 1 || M(cjRunning[0].(map[string]any)).s("status") != "running" {
+		t.Fatalf("expected running copyJob banner during disk copy, got %v", listRunning["copyJobs"])
+	}
+
+	// 2) Unrelated upload must succeed immediately without waiting for the in-flight disk copy (proves 915277 not held).
+	unrelBody, unrelCT := multipartBody(t, "", "unrelated.txt", bytes.Repeat([]byte("U"), 200))
+	unrelatedDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		unrelatedDone <- callDrive("POST", "/api/v1/files", cookieB, unrelBody, map[string]string{"Content-Type": unrelCT})
+	}()
+	select {
+	case unrelRec := <-unrelatedDone:
+		if unrelRec.Code != 200 {
+			close(releaseChunk1)
+			t.Fatalf("unrelated upload during disk copy expected 200, got %d %s", unrelRec.Code, unrelRec.Body.String())
+		}
+	case <-time.After(5 * time.Second):
+		close(releaseChunk1)
+		t.Fatal("unrelated upload blocked while cross-owner disk copy was in progress (global write lock held!)")
+	}
+
+	// 3) Mid-file cancel must succeed immediately and release the 4096 B reservation without waiting for the rest of big4k.bin.
+	cancelDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		cancelDone <- callDrive("POST", "/api/v1/files/copy-jobs/"+jobA+"/cancel", cookieB, strings.NewReader(`{}`), jsonHdr)
+	}()
+	var cancelResA M
+	select {
+	case canRec := <-cancelDone:
+		if canRec.Code != 200 {
+			close(releaseChunk1)
+			t.Fatalf("in-flight cancel expected 200, got %d %s", canRec.Code, canRec.Body.String())
+		}
+		cancelResA = decodeJSON(t, canRec)
+	case <-time.After(5 * time.Second):
+		close(releaseChunk1)
+		t.Fatal("mid-file cancel blocked while disk copy was in progress")
+	}
+	if cancelResA.s("status") != "cancelled" || cancelResA.n("releasedBytes") != 4096 || cancelResA.n("doneItems") != 0 {
+		t.Fatalf("unexpected mid-file cancel payload: %v", cancelResA)
+	}
+	if sp := getSpace(cookieB); sp.n("used") != 200 || sp.n("reserved") != 0 || sp.n("copyReserved") != 0 {
+		t.Fatalf("after mid-file cancel expected used=200 reserved=0, got %v", sp)
+	}
+
+	close(releaseChunk1)
+	<-workerDoneA
+	copyChunkHook = nil
+
+	if chunksA != 1 {
+		t.Fatalf("mid-file cancel should abort right after chunk 1 without reading chunks 2..4, got chunks=%d", chunksA)
+	}
+	if tmpA == "" {
+		t.Fatal("expected captured temp path during chunk 1")
+	}
+	if _, err := bulk.Lstat(tmpA); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("aborted mid-file copy temp %q must be removed, err=%v", tmpA, err)
+	}
+	if d.one("select id from tree where owner='ci-b' and parent=$1 and name='big4k.bin' and not trashed", teamB) != nil {
+		t.Fatal("cancelled mid-file copy must not publish destination file")
+	}
+
+	// B. Cancel racing after Fdatasync but right before Phase 3 commit must discard temp file and never commit destination file.
+	admitB := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"copy","partial":true,"conflict":"rename","parentId":%q,"ids":[%q]}`, teamB, bigFile.s("id"))), jsonHdr)
+	if admitB.Code != 200 {
+		t.Fatalf("admit pre-commit cancel copy: %d %s", admitB.Code, admitB.Body.String())
+	}
+	jobB := M(decodeJSON(t, admitB)["copyJobs"].([]any)[0].(map[string]any)).s("id")
+
+	reachedPreCommit := make(chan struct{})
+	releasePreCommit := make(chan struct{})
+	workerDoneB := make(chan struct{})
+	var tmpB string
+	copyBeforeCommitHook = func(item M, tmpRel string) {
+		tmpB = tmpRel
+		close(reachedPreCommit)
+		<-releasePreCommit
+	}
+	go func() {
+		defer close(workerDoneB)
+		_ = runCopyTick()
+	}()
+	select {
+	case <-reachedPreCommit:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for pre-commit hook")
+	}
+	if canB := callDrive("POST", "/api/v1/files/copy-jobs/"+jobB+"/cancel", cookieA, strings.NewReader(`{}`), jsonHdr); canB.Code != 200 || decodeJSON(t, canB).n("releasedBytes") != 4096 {
+		close(releasePreCommit)
+		t.Fatalf("pre-commit cancel failed: %d %s", canB.Code, canB.Body.String())
+	}
+	close(releasePreCommit)
+	<-workerDoneB
+	copyBeforeCommitHook = nil
+
+	if _, err := bulk.Lstat(tmpB); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pre-commit cancelled temp %q must be removed, err=%v", tmpB, err)
+	}
+	if d.one("select id from tree where owner='ci-b' and parent=$1 and name='big4k.bin' and not trashed", teamB) != nil {
+		t.Fatal("pre-commit cancelled copy must not publish destination file")
+	}
+	if sp := getSpace(cookieB); sp.n("used") != 200 || sp.n("reserved") != 0 {
+		t.Fatalf("after pre-commit cancel expected used=200 reserved=0, got %v", sp)
+	}
+
+	// C. Mid-file pause keeps reservation and aborts disk I/O; resume completes cleanly once without double-billing.
+	admitC := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"copy","partial":true,"conflict":"rename","parentId":%q,"ids":[%q]}`, teamB, bigFile.s("id"))), jsonHdr)
+	if admitC.Code != 200 {
+		t.Fatalf("admit pause-resume copy: %d %s", admitC.Code, admitC.Body.String())
+	}
+	jobC := M(decodeJSON(t, admitC)["copyJobs"].([]any)[0].(map[string]any)).s("id")
+
+	enteredPause := make(chan struct{})
+	releasePause := make(chan struct{})
+	workerDoneC := make(chan struct{})
+	var chunksC int
+	var tmpC string
+	copyChunkHook = func(item M, tmpRel string, written int64) {
+		chunksC++
+		if chunksC == 1 {
+			tmpC = tmpRel
+			close(enteredPause)
+			<-releasePause
+		}
+	}
+	go func() {
+		defer close(workerDoneC)
+		_ = runCopyTick()
+	}()
+	select {
+	case <-enteredPause:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for pause chunk 1")
+	}
+	if pRec := callDrive("POST", "/api/v1/admin/jobs/"+jobC+"/pause", superCookie, strings.NewReader(`{}`), jsonHdr); pRec.Code != 200 || decodeJSON(t, pRec).s("status") != "paused" {
+		close(releasePause)
+		t.Fatalf("mid-file pause failed: %d %s", pRec.Code, pRec.Body.String())
+	}
+	close(releasePause)
+	<-workerDoneC
+	copyChunkHook = nil
+
+	if chunksC != 1 {
+		t.Fatalf("mid-file pause should abort after chunk 1, got chunks=%d", chunksC)
+	}
+	if _, err := bulk.Lstat(tmpC); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("paused mid-file temp %q must be removed, err=%v", tmpC, err)
+	}
+	if sp := getSpace(cookieB); sp.n("used") != 200 || sp.n("reserved") != 4096 {
+		t.Fatalf("paused copy must preserve reservation (4096) and not bill used, got %v", sp)
+	}
+	if rRec := callDrive("POST", "/api/v1/admin/jobs/"+jobC+"/resume", superCookie, strings.NewReader(`{}`), jsonHdr); rRec.Code != 200 || decodeJSON(t, rRec).s("status") != "queued" {
+		t.Fatalf("resume paused copy failed: %d %s", rRec.Code, rRec.Body.String())
+	}
+	_ = runCopyTick()
+	if sp := getSpace(cookieB); sp.n("used") != 4296 || sp.n("reserved") != 0 {
+		t.Fatalf("after pause+resume completion expected used=4296 reserved=0, got %v", sp)
+	}
+	dstBig := d.one("select id,hash from tree where owner='ci-b' and parent=$1 and name='big4k.bin' and not trashed", teamB)
+	if dstBig == nil || dstBig.s("hash") != bigHash {
+		t.Fatalf("resumed big4k.bin missing or hash mismatch: %v", dstBig)
+	}
+
+	// D. Crash/restart recovery:
+	// - 2-item batch where f1 (300 B) already committed & settled, and crash happened while f2 (400 B) was status='running'.
+	// - Plus a synthetic stranded running item under an already-cancelled job (must never permanently leak reservation).
+	admitD := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"copy","partial":true,"conflict":"rename","parentId":%q,"ids":[%q,%q]}`, teamB, f1.s("id"), f2.s("id"))), jsonHdr)
+	if admitD.Code != 200 {
+		t.Fatalf("admit crash-recovery batch: %d %s", admitD.Code, admitD.Body.String())
+	}
+	jobD := M(decodeJSON(t, admitD)["copyJobs"].([]any)[0].(map[string]any)).s("id")
+	// Commit item 1 (f1, 300 B).
+	if !runCopyTick() {
+		t.Fatal("expected f2 remaining after f1 committed")
+	}
+	if sp := getSpace(cookieB); sp.n("used") != 4596 || sp.n("reserved") != 400 {
+		t.Fatalf("after f1 expected used=4596 reserved=400, got %v", sp)
+	}
+
+	// Simulate abrupt crash right after Phase 1 marked jobD & f2 as 'running' (before Phase 3 committed).
+	d.rows("update jobs set status='running' where id=$1", jobD)
+	d.rows("update copy_items set status='running' where job=$1 and src_id=$2", jobD, f2.s("id"))
+
+	// Also seed a stranded unsettled running item under an already-cancelled job.
+	d.rows("insert into jobs(id,kind,source,target,status,tracked) values('orphan-can-job','copy','ci-a','ci-b','cancelled',true)")
+	d.rows("insert into copy_jobs(job,actor,dest_owner,dest_parent,conflict,total_items,total_bytes) values('orphan-can-job','ci-a','ci-b',$1,'rename',1,111)", teamB)
+	d.rows("insert into copy_items(id,job,seq,root_src_id,src_id,src_owner,src_parent,kind,src_name,dest_parent,dest_name,dest_owner,reserved_bytes,settled,status) values('orphan-can-item','orphan-can-job',0,$1,$1,'ci-a','','file','ghost.txt',$2,'ghost.txt','ci-b',111,false,'running')", f2.s("id"), teamB)
+
+	// Simulate service restart via real runStartupBootstrap.
+	runStartupBootstrap(filepath.Join(root, "postgres", "state"))
+
+	// Terminal orphan must be settled immediately with 0 reserved; active stranded jobD+f2 must be re-queued with 400 B reserved.
+	if orp := d.one("select status,settled,reserved_bytes from copy_items where id='orphan-can-item'"); orp.s("status") != "cancelled" || !orp.b("settled") || orp.n("reserved_bytes") != 0 {
+		t.Fatalf("startup recovery must settle terminal-job orphan item, got %v", orp)
+	}
+	if jd := d.one("select status from jobs where id=$1", jobD); jd.s("status") != "queued" {
+		t.Fatalf("startup recovery expected jobD status=queued, got %v", jd)
+	}
+	if f2Item := d.one("select status,settled,reserved_bytes from copy_items where job=$1 and src_id=$2", jobD, f2.s("id")); f2Item.s("status") != "queued" || f2Item.b("settled") || f2Item.n("reserved_bytes") != 400 {
+		t.Fatalf("startup recovery expected f2 requeued with 400 B reserved, got %v", f2Item)
+	}
+	if f1Item := d.one("select status,settled,reserved_bytes from copy_items where job=$1 and src_id=$2", jobD, f1.s("id")); f1Item.s("status") != "done" || !f1Item.b("settled") || f1Item.n("reserved_bytes") != 0 {
+		t.Fatalf("startup recovery must not touch already-settled f1, got %v", f1Item)
+	}
+
+	// Next worker tick resumes ONLY f2 without duplicating or double-billing f1!
+	if runCopyTick() {
+		t.Fatal("expected no remaining copy work after recovered f2 completed")
+	}
+	if sp := getSpace(cookieB); sp.n("used") != 4996 || sp.n("reserved") != 0 || sp.n("copyReserved") != 0 {
+		t.Fatalf("after crash recovery completion expected used=4996 reserved=0, got %v", sp)
+	}
+	if cntF1 := d.one("select count(*) n from tree where owner='ci-b' and parent=$1 and name like 'f1%' and not trashed", teamB).n("n"); cntF1 != 1 {
+		t.Fatalf("crash recovery must not duplicate already-settled f1, got count=%d", cntF1)
+	}
+	if cntF2 := d.one("select count(*) n from tree where owner='ci-b' and parent=$1 and name='f2.txt' and not trashed", teamB).n("n"); cntF2 != 1 {
+		t.Fatalf("crash recovery must complete f2 exactly once, got count=%d", cntF2)
 	}
 }

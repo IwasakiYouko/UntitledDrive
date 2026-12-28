@@ -2,23 +2,55 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"syscall"
+	"time"
 )
 
+const copyWorkerAdvisoryLockID = 915283
+
 var (
-	copyWake          = make(chan struct{}, 1)
-	copyItemWriteHook func(item M, tmpRel string)
+	copyWake             = make(chan struct{}, 1)
+	copyChunkSize        = 256 << 10
+	copyChunkHook        func(item M, tmpRel string, written int64)
+	copyItemWriteHook    func(item M, tmpRel string)
+	copyBeforeCommitHook func(item M, tmpRel string)
+
+	activeCopyMu     sync.Mutex
+	activeCopyCancel = map[string]context.CancelFunc{}
 )
 
 func signalCopyWorker() {
 	select {
 	case copyWake <- struct{}{}:
 	default:
+	}
+}
+
+func registerActiveCopyCancel(jobID string, cancel context.CancelFunc) {
+	activeCopyMu.Lock()
+	activeCopyCancel[jobID] = cancel
+	activeCopyMu.Unlock()
+}
+
+func unregisterActiveCopyCancel(jobID string) {
+	activeCopyMu.Lock()
+	delete(activeCopyCancel, jobID)
+	activeCopyMu.Unlock()
+}
+
+func signalCopyJobAbort(jobID string) {
+	activeCopyMu.Lock()
+	cancel := activeCopyCancel[jobID]
+	activeCopyMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -511,7 +543,7 @@ func (d *db) folderActiveCopyJobs(viewerUID, folderOwnerID, parentID string) []M
 		from jobs j
 		join copy_jobs cj on cj.job=j.id
 		where j.kind='copy'
-		  and j.status in ('queued','paused')
+		  and j.status in ('queued','running','paused')
 		  and cj.dest_owner=$1
 		  and cj.dest_parent=$2
 		order by j.created,j.id
@@ -558,7 +590,19 @@ func (c *request) cancelCopyJob(jobID string) (releasedBytes int64, doneItems in
 	c.rows("update jobs set status='cancelled',error='',updated=now() where id=$1", jobID)
 	c.rows("update copy_jobs set updated=now() where job=$1", jobID)
 	c.notifyCopyFolder(cj.s("dest_owner"), cj.s("dest_parent"), cj.s("actor"))
+	c.onCommit = append(c.onCommit, func() { signalCopyJobAbort(jobID) })
 	return releasedBytes, doneItems
+}
+
+func (c *request) pauseCopyJob(jobID string) {
+	cj := require(c.one("select actor,dest_owner,dest_parent from copy_jobs where job=$1 for update", jobID))
+	// Reset any in-flight running item back to queued while preserving its reservation.
+	c.rows(`update copy_items
+		set status='queued',updated=now()
+		where job=$1 and status='running' and not settled`, jobID)
+	c.rows("update copy_jobs set updated=now() where job=$1", jobID)
+	c.notifyCopyFolder(cj.s("dest_owner"), cj.s("dest_parent"), cj.s("actor"))
+	c.onCommit = append(c.onCommit, func() { signalCopyJobAbort(jobID) })
 }
 
 func (c *request) cancelUserCopyJob(jobID string) M {
@@ -728,60 +772,92 @@ func (d *db) finalizeCopyJob(jobID, actor, destOwner, jobDestParent string) {
 	rc.notifyCopyFolder(destOwner, jobDestParent, actor)
 }
 
-func (d *db) runCopyItemStep(jobID, actor, destOwner, conflictMode string, item M) {
-	itemID := item.s("id")
-	d.rows("savepoint copy_job_step")
-	notifLen := len(d.pendingNotifs)
-	changeLen := len(d.pendingChanges)
-	var dst *os.File
-	var tmpRel, installedBlobRel, destPoolID string
-	tmpRemoved := false
-	committedStep := false
-
-	defer func() {
-		if dst != nil {
-			_ = dst.Close()
-			dst = nil
-		}
-		if !committedStep {
-			if tmpRel != "" && !tmpRemoved {
-				_ = bulk.Remove(tmpRel)
-				if destPoolID != "" {
-					syncDirRelBestEffort(destPoolID)
-				}
-			}
-			if installedBlobRel != "" {
-				_ = bulk.Remove(installedBlobRel)
-				if destPoolID != "" {
-					syncDirRelBestEffort(destPoolID)
-				}
-			}
-		}
-		if v := recover(); v != nil {
-			d.pendingNotifs = d.pendingNotifs[:notifLen]
-			d.pendingChanges = d.pendingChanges[:changeLen]
-			d.rows("rollback to savepoint copy_job_step")
-			d.rows("release savepoint copy_job_step")
-			msg := copyFailureMessage(v)
-			d.rows(`update copy_items
-				set status='failed',settled=true,reserved_bytes=0,error=$2,updated=now()
-				where id=$1 and not settled`, itemID, msg)
-			d.rows("update jobs set updated=now() where id=$1", jobID)
-			d.rows("update copy_jobs set updated=now() where job=$1", jobID)
-		}
-	}()
-
-	if d.one("select id from users where id=$1 and status='active'", actor) == nil ||
-		d.one("select id from users where id=$1 and status='active'", destOwner) == nil {
-		fail(403, "forbidden", "复制任务的发起人或目标所有者已停用，已释放预占")
+// recoverInterruptedCopyJobs safely re-queues any copy jobs/items stranded in
+// status='running' by a previous abrupt process exit. It acquires a transaction-scoped
+// try-lock on copyWorkerAdvisoryLockID so a concurrent maintenance CLI never disturbs
+// an active live copy worker. Must be called inside an open DB transaction holding
+// pg_advisory_xact_lock(915277).
+func (d *db) recoverInterruptedCopyJobs() {
+	if !d.one("select pg_try_advisory_xact_lock($1) ok", copyWorkerAdvisoryLockID).b("ok") {
+		return
 	}
+	d.recoverInterruptedCopyJobsLocked()
+}
 
-	rc := &request{db: d, uid: actor}
-	targetParent := ""
+// recoverInterruptedCopyJobsLocked recovers stranded running copy rows when the caller
+// already holds copyWorkerAdvisoryLockID (session- or tx-scoped) and pg_advisory_xact_lock(915277).
+// Pure DB metadata recovery: never touches disk or already-settled/done items.
+func (d *db) recoverInterruptedCopyJobsLocked() {
+	// Defensively settle any unsettled running items under already-terminal jobs so
+	// reservations can never remain permanently leaked.
+	d.rows(`update copy_items ci
+		set status=j.status,settled=true,reserved_bytes=0,updated=now()
+		from jobs j
+		where ci.job=j.id
+		  and j.kind='copy'
+		  and j.status in ('done','cancelled','failed')
+		  and not ci.settled`)
+
+	// Requeue stranded running items under active/paused jobs (preserving reserved_bytes).
+	d.rows(`update copy_items ci
+		set status='queued',updated=now()
+		from jobs j
+		where ci.job=j.id
+		  and j.kind='copy'
+		  and j.status in ('queued','running','paused')
+		  and ci.status='running'
+		  and not ci.settled`)
+
+	// Restore stranded running jobs back to queued (or finalize if zero unsettled items remain).
+	stranded := d.rows(`select j.id,cj.actor,cj.dest_owner,cj.dest_parent
+		from jobs j
+		join copy_jobs cj on cj.job=j.id
+		where j.kind='copy' and j.status='running'
+		for update of j, cj`)
+	for _, r := range stranded {
+		jobID := r.s("id")
+		if d.one("select id from copy_items where job=$1 and status='queued' and not settled limit 1", jobID) != nil {
+			d.rows("update jobs set status='queued',updated=now() where id=$1", jobID)
+			d.rows("update copy_jobs set updated=now() where job=$1", jobID)
+		} else {
+			d.finalizeCopyJob(jobID, r.s("actor"), r.s("dest_owner"), r.s("dest_parent"))
+		}
+	}
+}
+
+func (d *db) hasMoreQueuedCopyJobs() bool {
+	return d.one("select id from jobs where kind='copy' and status in ('queued','running') limit 1") != nil
+}
+
+func (d *db) copyItemStillRunning(jobID, itemID string) bool {
+	return d.one(`select 1 x
+		from copy_items ci
+		join jobs j on j.id=ci.job
+		where ci.id=$1 and ci.job=$2
+		  and ci.status='running' and not ci.settled
+		  and j.kind='copy' and j.status='running'`, itemID, jobID) != nil
+}
+
+func (d *db) advanceOrFinalizeCopyJobLocked(jobID, actor, destOwner, jobDestParent string) {
+	j := d.one("select status from jobs where id=$1 and kind='copy' for update", jobID)
+	if j == nil || j.s("status") == "cancelled" || j.s("status") == "done" || j.s("status") == "paused" {
+		return
+	}
+	if d.one("select id from copy_items where job=$1 and status in ('queued','running') and not settled limit 1", jobID) == nil {
+		d.finalizeCopyJob(jobID, actor, destOwner, jobDestParent)
+		return
+	}
+	if j.s("status") == "running" {
+		d.rows("update jobs set status='queued',updated=now() where id=$1", jobID)
+		d.rows("update copy_jobs set updated=now() where job=$1", jobID)
+	}
+}
+
+func (d *db) resolveCopyTargetAndCollision(rc *request, jobID, destOwner, conflictMode string, item M) (targetParent, finalName, overwriteTarget string, skipped bool) {
 	if item.s("src_parent") == "" {
 		targetParent = item.s("dest_parent")
 		if targetParent == "" {
-			if actor != destOwner {
+			if rc.uid != destOwner {
 				deny()
 			}
 		} else {
@@ -796,11 +872,7 @@ func (d *db) runCopyItemStep(jobID, actor, destOwner, conflictMode string, item 
 			where job=$1 and root_src_id=$2 and src_id=$3
 			order by seq limit 1`, jobID, item.s("root_src_id"), item.s("src_parent"))
 		if parItem == nil || parItem.s("status") == "skipped" {
-			d.rows("update copy_items set status='skipped',settled=true,reserved_bytes=0,updated=now() where id=$1 and not settled", itemID)
-			d.rows("update jobs set updated=now() where id=$1", jobID)
-			d.rows("release savepoint copy_job_step")
-			committedStep = true
-			return
+			return "", "", "", true
 		}
 		if parItem.s("status") != "done" || parItem.s("dest_file") == "" {
 			fail(409, "conflict", "上级文件夹未创建，已取消子项目并释放预占")
@@ -820,9 +892,7 @@ func (d *db) runCopyItemStep(jobID, actor, destOwner, conflictMode string, item 
 		fail(409, "modified", "源项目类型已变更，已取消并释放预占")
 	}
 
-	// Resolve target name collision safely under the current lock.
-	finalName := nameOK(item.s("dest_name"))
-	overwriteTarget := ""
+	finalName = nameOK(item.s("dest_name"))
 	findCollision := func(cand string) M {
 		return d.one("select id,name,kind from files where owner=$1 and coalesce(parent,'')=$2 and lower(name)=lower($3) and deleted is null limit 1", destOwner, targetParent, cand)
 	}
@@ -831,11 +901,7 @@ func (d *db) runCopyItemStep(jobID, actor, destOwner, conflictMode string, item 
 		case "fail":
 			conflict()
 		case "skip":
-			d.rows("update copy_items set status='skipped',settled=true,reserved_bytes=0,updated=now() where id=$1 and not settled", itemID)
-			d.rows("update jobs set updated=now() where id=$1", jobID)
-			d.rows("release savepoint copy_job_step")
-			committedStep = true
-			return
+			return targetParent, finalName, "", true
 		case "rename":
 			found := false
 			for i := 1; i <= 10000; i++ {
@@ -858,131 +924,39 @@ func (d *db) runCopyItemStep(jobID, actor, destOwner, conflictMode string, item 
 			overwriteTarget = existing.s("id")
 		}
 	}
-
-	if kind == "folder" {
-		newFolderID := rc.newNode(destOwner, targetParent, finalName, "folder")
-		d.rows(`update copy_items
-			set status='done',settled=true,reserved_bytes=0,dest_file=$2,error='',updated=now()
-			where id=$1 and not settled`, itemID, newFolderID)
-		d.rows("update jobs set done=done+1,updated=now() where id=$1", jobID)
-		d.rows("update copy_jobs set updated=now() where job=$1", jobID)
-		d.rows("release savepoint copy_job_step")
-		committedStep = true
-		return
-	}
-
-	// File item: verify pinned version/blob, enforce destination quota, perform physical HDD copy (GLB-16).
-	srcVer := d.one(`select v.id,v.blob,b.pool,b.size,b.hash
-		from versions v
-		join blobs b on b.id=v.blob
-		where v.id=$1 and v.file=$2 and b.id=$3`, item.s("src_version_id"), item.s("src_id"), item.s("src_blob"))
-	if srcVer == nil {
-		fail(409, "modified", "源文件版本已变更或被移除，已释放未用预占")
-	}
-	srcSize := srcVer.n("size")
-	srcHash := srcVer.s("hash")
-	if srcSize != item.n("src_size") || srcSize > item.n("reserved_bytes") {
-		fail(409, "modified", "源文件大小与预占记录不一致，已释放未用预占")
-	}
-
-	d.rows("select id from users where id=$1 for update", destOwner)
-	uDest := d.user(destOwner)
-	if uDest.n("used")+srcSize > uDest.n("quota") {
-		fail(507, "quota", "目标文件夹所有者配额不足，已释放未用预占")
-	}
-
-	pid := d.choose(destOwner, srcSize)
-	d.checkPool(pid, true)
-	destPoolID = pid
-
-	src := d.open(M{
-		"pool": srcVer.s("pool"),
-		"blob": srcVer.s("blob"),
-		"hash": srcHash,
-		"size": srcSize,
-	})
-	defer src.Close()
-
-	tmpBase := ".copy-" + id()
-	tmpRel = pid + "/" + tmpBase
-	f, err := bulk.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	must(err)
-	dst = f
-
-	h := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, srcSize+1))
-	must(copyErr)
-	if written != srcSize || fmt.Sprintf("%x", h.Sum(nil)) != srcHash {
-		fail(500, "corrupt", "源文件读取校验失败，已清理临时文件并释放预占")
-	}
-	if copyItemWriteHook != nil {
-		copyItemWriteHook(item, tmpRel)
-	}
-	must(syscall.Fdatasync(int(dst.Fd())))
-	must(dst.Close())
-	dst = nil
-
-	newBlobID := id()
-	if renameErr := renameNoReplaceInPool(pid, tmpBase, newBlobID); renameErr == nil {
-		tmpRemoved = true
-	} else if isRenameNoReplaceUnsupported(renameErr) {
-		must(bulk.Rename(tmpRel, pid+"/"+newBlobID))
-		tmpRemoved = true
-	} else {
-		must(renameErr)
-	}
-	installedBlobRel = pid + "/" + newBlobID
-	syncPool(pid)
-
-	d.rows("insert into blobs values($1,$2,$3,$4)", newBlobID, pid, srcSize, srcHash)
-
-	var destFileID, newVerID string
-	if overwriteTarget != "" {
-		destFileID = overwriteTarget
-		newVerID = rc.version(destFileID, newBlobID)
-		rc.change(destOwner, destFileID, "overwrite", actor)
-	} else {
-		destFileID = rc.newNode(destOwner, targetParent, finalName, "file")
-		newVerID = rc.version(destFileID, newBlobID)
-		rc.change(destOwner, destFileID, "copy", actor)
-	}
-	if !rc.copyMediaMetadataForBlob(item.s("src_version_id"), item.s("src_blob"), destFileID, newVerID, newBlobID) {
-		rc.enqueueMediaProbe(destFileID, newVerID, finalName, srcSize)
-	}
-
-	// Atomically settle this item's reservation in the exact same transaction as file creation.
-	settledRow := d.one(`update copy_items
-		set status='done',settled=true,reserved_bytes=0,dest_file=$2,error='',updated=now()
-		where id=$1 and not settled
-		returning id`, itemID, destFileID)
-	if settledRow == nil {
-		conflict()
-	}
-	d.rows("update jobs set done=done+1,updated=now() where id=$1", jobID)
-	d.rows("update copy_jobs set updated=now() where job=$1", jobID)
-
-	uAfter := d.user(destOwner)
-	if uAfter.n("used") > uAfter.n("quota") {
-		fail(507, "quota", "目标文件夹所有者配额不足，已释放未用预占")
-	}
-
-	if pf, openErr := bulk.Open(installedBlobRel); openErr == nil {
-		packed := rc.packSmall(pid, newBlobID, pf, srcSize, srcHash)
-		_ = pf.Close()
-		if packed {
-			d.rows("insert into packed_staging(pool,blob) values($1,$2)", pid, newBlobID)
-		}
-	} else if !errors.Is(openErr, os.ErrNotExist) {
-		must(openErr)
-	}
-
-	d.rows("release savepoint copy_job_step")
-	committedStep = true
+	return targetParent, finalName, overwriteTarget, false
 }
 
-// runCopyJob processes at most one item of one queued cross-owner copy job inside
-// the caller's locked transaction. Returns true if more queued copy work remains.
-func (d *db) runCopyJob() bool {
+type claimedCopyWork struct {
+	jobID         string
+	actor         string
+	destOwner     string
+	jobDestParent string
+	conflictMode  string
+	item          M
+	srcPool       string
+	srcBlob       string
+	srcHash       string
+	srcSize       int64
+	destPool      string
+}
+
+// claimNextCopyWork executes Phase 1 inside a short transaction holding
+// pg_advisory_xact_lock(915277). Folder items, skips, and immediate validation
+// errors settle right away; file items transition to status='running' and release
+// the global write lock before any physical disk I/O begins.
+func (d *db) claimNextCopyWork() (work *claimedCopyWork, doneStep bool) {
+	inTx := false
+	d.rows("BEGIN")
+	inTx = true
+	defer func() {
+		if inTx {
+			_ = d.rollbackExplicit()
+		}
+	}()
+	d.rows("select pg_advisory_xact_lock(915277)")
+	d.recoverInterruptedCopyJobsLocked()
+
 	j := d.one(`select j.id,j.status,j.done,cj.actor,cj.dest_owner,cj.dest_parent,cj.conflict
 		from jobs j
 		join copy_jobs cj on cj.job=j.id
@@ -991,7 +965,10 @@ func (d *db) runCopyJob() bool {
 		limit 1
 		for update of j, cj`)
 	if j == nil {
-		return false
+		d.rows("COMMIT")
+		inTx = false
+		d.flushNotifications()
+		return nil, false
 	}
 	jobID := j.s("id")
 	actor := j.s("actor")
@@ -1006,12 +983,478 @@ func (d *db) runCopyJob() bool {
 		for update`, jobID)
 	if item == nil {
 		d.finalizeCopyJob(jobID, actor, destOwner, jobDestParent)
-		return d.one("select id from jobs where kind='copy' and status='queued' limit 1") != nil
+		d.rows("COMMIT")
+		inTx = false
+		d.flushNotifications()
+		return nil, true
 	}
 
-	d.runCopyItemStep(jobID, actor, destOwner, conflictMode, item)
-	if d.one("select id from copy_items where job=$1 and status='queued' and not settled limit 1", jobID) == nil {
-		d.finalizeCopyJob(jobID, actor, destOwner, jobDestParent)
+	itemID := item.s("id")
+	d.rows("savepoint copy_claim_step")
+	notifLen := len(d.pendingNotifs)
+	changeLen := len(d.pendingChanges)
+	var claimErr any
+	var claimed *claimedCopyWork
+
+	func() {
+		defer func() {
+			if v := recover(); v != nil {
+				claimErr = v
+			}
+		}()
+		if d.one("select id from users where id=$1 and status='active'", actor) == nil ||
+			d.one("select id from users where id=$1 and status='active'", destOwner) == nil {
+			fail(403, "forbidden", "复制任务的发起人或目标所有者已停用，已释放预占")
+		}
+		rc := &request{db: d, uid: actor}
+		targetParent, finalName, _, skipped := d.resolveCopyTargetAndCollision(rc, jobID, destOwner, conflictMode, item)
+		if skipped {
+			d.rows("update copy_items set status='skipped',settled=true,reserved_bytes=0,updated=now() where id=$1 and not settled", itemID)
+			d.rows("update jobs set updated=now() where id=$1", jobID)
+			d.rows("update copy_jobs set updated=now() where job=$1", jobID)
+			return
+		}
+		if item.s("kind") == "folder" {
+			newFolderID := rc.newNode(destOwner, targetParent, finalName, "folder")
+			d.rows(`update copy_items
+				set status='done',settled=true,reserved_bytes=0,dest_file=$2,error='',updated=now()
+				where id=$1 and not settled`, itemID, newFolderID)
+			d.rows("update jobs set done=done+1,updated=now() where id=$1", jobID)
+			d.rows("update copy_jobs set updated=now() where job=$1", jobID)
+			return
+		}
+
+		srcVer := d.one(`select v.id,v.blob,b.pool,b.size,b.hash
+			from versions v
+			join blobs b on b.id=v.blob
+			where v.id=$1 and v.file=$2 and b.id=$3`, item.s("src_version_id"), item.s("src_id"), item.s("src_blob"))
+		if srcVer == nil {
+			fail(409, "modified", "源文件版本已变更或被移除，已释放未用预占")
+		}
+		srcSize := srcVer.n("size")
+		srcHash := srcVer.s("hash")
+		if srcSize != item.n("src_size") || srcSize > item.n("reserved_bytes") {
+			fail(409, "modified", "源文件大小与预占记录不一致，已释放未用预占")
+		}
+		d.rows("select id from users where id=$1 for update", destOwner)
+		uDest := d.user(destOwner)
+		if uDest.n("used")+srcSize > uDest.n("quota") {
+			fail(507, "quota", "目标文件夹所有者配额不足，已释放未用预占")
+		}
+		pid := d.choose(destOwner, srcSize)
+		d.checkPool(pid, true)
+
+		d.rows("update jobs set status='running',updated=now() where id=$1", jobID)
+		d.rows("update copy_items set status='running',updated=now() where id=$1 and status='queued' and not settled", itemID)
+		d.rows("update copy_jobs set updated=now() where job=$1", jobID)
+		claimed = &claimedCopyWork{
+			jobID:         jobID,
+			actor:         actor,
+			destOwner:     destOwner,
+			jobDestParent: jobDestParent,
+			conflictMode:  conflictMode,
+			item:          item,
+			srcPool:       srcVer.s("pool"),
+			srcBlob:       srcVer.s("blob"),
+			srcHash:       srcHash,
+			srcSize:       srcSize,
+			destPool:      pid,
+		}
+	}()
+
+	if claimErr != nil {
+		d.pendingNotifs = d.pendingNotifs[:notifLen]
+		d.pendingChanges = d.pendingChanges[:changeLen]
+		d.rows("rollback to savepoint copy_claim_step")
+		d.rows("release savepoint copy_claim_step")
+		msg := copyFailureMessage(claimErr)
+		d.rows(`update copy_items
+			set status='failed',settled=true,reserved_bytes=0,error=$2,updated=now()
+			where id=$1 and not settled`, itemID, msg)
+		d.advanceOrFinalizeCopyJobLocked(jobID, actor, destOwner, jobDestParent)
+		d.rows("COMMIT")
+		inTx = false
+		d.flushNotifications()
+		return nil, true
 	}
-	return d.one("select id from jobs where kind='copy' and status='queued' limit 1") != nil
+
+	d.rows("release savepoint copy_claim_step")
+	if claimed == nil {
+		d.advanceOrFinalizeCopyJobLocked(jobID, actor, destOwner, jobDestParent)
+	}
+	d.rows("COMMIT")
+	inTx = false
+	d.flushNotifications()
+	return claimed, true
+}
+
+func (d *db) failRunningCopyItem(work *claimedCopyWork, msg string) {
+	inTx := false
+	d.rows("BEGIN")
+	inTx = true
+	defer func() {
+		if inTx {
+			_ = d.rollbackExplicit()
+		}
+	}()
+	d.rows("select pg_advisory_xact_lock(915277)")
+	d.rows(`update copy_items
+		set status='failed',settled=true,reserved_bytes=0,error=$2,updated=now()
+		where id=$1 and status='running' and not settled`, work.item.s("id"), msg)
+	d.advanceOrFinalizeCopyJobLocked(work.jobID, work.actor, work.destOwner, work.jobDestParent)
+	d.rows("COMMIT")
+	inTx = false
+	d.flushNotifications()
+}
+
+// copyClaimedFileDiskPhase executes Phase 2 completely outside any DB transaction
+// and without holding pg_advisory_xact_lock(915277), copying in bounded chunks so
+// cancellation or pause takes effect promptly and unrelated writes never block.
+func (d *db) copyClaimedFileDiskPhase(work *claimedCopyWork) (tmpBase, tmpRel string, aborted bool, phaseErr any) {
+	ctx, cancel := context.WithCancel(context.Background())
+	registerActiveCopyCancel(work.jobID, cancel)
+	defer func() {
+		unregisterActiveCopyCancel(work.jobID)
+		cancel()
+	}()
+
+	itemID := work.item.s("id")
+	if !d.copyItemStillRunning(work.jobID, itemID) {
+		return "", "", true, nil
+	}
+
+	var dst *os.File
+	cleanupTmp := func() {
+		if dst != nil {
+			_ = dst.Close()
+			dst = nil
+		}
+		if tmpRel != "" {
+			_ = bulk.Remove(tmpRel)
+			syncDirRelBestEffort(work.destPool)
+			tmpRel = ""
+			tmpBase = ""
+		}
+	}
+
+	defer func() {
+		if v := recover(); v != nil {
+			cleanupTmp()
+			phaseErr = v
+		}
+	}()
+
+	src := d.open(M{
+		"pool": work.srcPool,
+		"blob": work.srcBlob,
+		"hash": work.srcHash,
+		"size": work.srcSize,
+	})
+	defer src.Close()
+
+	tmpBase = ".copy-" + id()
+	tmpRel = work.destPool + "/" + tmpBase
+	f, err := bulk.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	must(err)
+	dst = f
+
+	chunkSize := copyChunkSize
+	if chunkSize <= 0 {
+		chunkSize = 256 << 10
+	}
+	buf := make([]byte, chunkSize)
+	h := sha256.New()
+	var written int64
+	chunks := 0
+	lr := io.LimitReader(src, work.srcSize+1)
+
+	for {
+		if ctx.Err() != nil || (chunks > 0 && chunks%8 == 0 && !d.copyItemStillRunning(work.jobID, itemID)) {
+			cleanupTmp()
+			return "", "", true, nil
+		}
+		n, rerr := lr.Read(buf)
+		if n > 0 {
+			nw, werr := dst.Write(buf[:n])
+			if werr == nil && nw != n {
+				werr = io.ErrShortWrite
+			}
+			must(werr)
+			_, _ = h.Write(buf[:n])
+			written += int64(n)
+			chunks++
+			if written > work.srcSize {
+				fail(500, "corrupt", "源文件读取校验失败，已清理临时文件并释放预占")
+			}
+			if copyChunkHook != nil {
+				copyChunkHook(work.item, tmpRel, written)
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		must(rerr)
+	}
+
+	if ctx.Err() != nil || !d.copyItemStillRunning(work.jobID, itemID) {
+		cleanupTmp()
+		return "", "", true, nil
+	}
+	if written != work.srcSize || fmt.Sprintf("%x", h.Sum(nil)) != work.srcHash {
+		fail(500, "corrupt", "源文件读取校验失败，已清理临时文件并释放预占")
+	}
+	if copyItemWriteHook != nil {
+		copyItemWriteHook(work.item, tmpRel)
+	}
+	must(syscall.Fdatasync(int(dst.Fd())))
+	must(dst.Close())
+	dst = nil
+
+	if copyBeforeCommitHook != nil {
+		copyBeforeCommitHook(work.item, tmpRel)
+	}
+	return tmpBase, tmpRel, false, nil
+}
+
+// commitCopiedFilePhase executes Phase 3 inside a short locked transaction:
+// re-checks job/item state (honoring concurrent cancel/pause), re-verifies live
+// permissions, quota, and pool health, atomically publishes the new blob, settles
+// the item's reservation, and finalizes the job when done.
+func (d *db) commitCopiedFilePhase(work *claimedCopyWork, tmpBase, tmpRel string) {
+	inTx := false
+	tmpRemoved := false
+	installedBlobRel := ""
+	committedStep := false
+
+	defer func() {
+		if !committedStep {
+			if tmpRel != "" && !tmpRemoved {
+				_ = bulk.Remove(tmpRel)
+				syncDirRelBestEffort(work.destPool)
+			}
+			if installedBlobRel != "" {
+				_ = bulk.Remove(installedBlobRel)
+				syncDirRelBestEffort(work.destPool)
+			}
+		}
+		if inTx {
+			_ = d.rollbackExplicit()
+		}
+	}()
+
+	d.rows("BEGIN")
+	inTx = true
+	d.rows("select pg_advisory_xact_lock(915277)")
+
+	itemID := work.item.s("id")
+	j := d.one("select id,status from jobs where id=$1 and kind='copy' for update", work.jobID)
+	ci := d.one("select * from copy_items where id=$1 and job=$2 for update", itemID, work.jobID)
+	if j == nil || j.s("status") != "running" || ci == nil || ci.s("status") != "running" || ci.b("settled") {
+		// Job was cancelled or paused concurrently before Phase 3 committed:
+		// leave DB state intact and let defer remove the uncommitted temp file.
+		d.rows("COMMIT")
+		inTx = false
+		return
+	}
+
+	d.rows("savepoint copy_commit_step")
+	notifLen := len(d.pendingNotifs)
+	changeLen := len(d.pendingChanges)
+	var commitErr any
+
+	func() {
+		defer func() {
+			if v := recover(); v != nil {
+				commitErr = v
+			}
+		}()
+		if d.one("select id from users where id=$1 and status='active'", work.actor) == nil ||
+			d.one("select id from users where id=$1 and status='active'", work.destOwner) == nil {
+			fail(403, "forbidden", "复制任务的发起人或目标所有者已停用，已释放预占")
+		}
+		rc := &request{db: d, uid: work.actor}
+		targetParent, finalName, overwriteTarget, skipped := d.resolveCopyTargetAndCollision(rc, work.jobID, work.destOwner, work.conflictMode, ci)
+		if skipped {
+			d.rows("update copy_items set status='skipped',settled=true,reserved_bytes=0,updated=now() where id=$1 and status='running' and not settled", itemID)
+			d.rows("update jobs set updated=now() where id=$1", work.jobID)
+			d.rows("update copy_jobs set updated=now() where job=$1", work.jobID)
+			return
+		}
+
+		srcVer := d.one(`select v.id,v.blob,b.pool,b.size,b.hash
+			from versions v
+			join blobs b on b.id=v.blob
+			where v.id=$1 and v.file=$2 and b.id=$3`, ci.s("src_version_id"), ci.s("src_id"), ci.s("src_blob"))
+		if srcVer == nil || srcVer.n("size") != work.srcSize || srcVer.s("hash") != work.srcHash || work.srcSize > ci.n("reserved_bytes") {
+			fail(409, "modified", "源文件版本已变更或被移除，已释放未用预占")
+		}
+
+		d.rows("select id from users where id=$1 for update", work.destOwner)
+		uDest := d.user(work.destOwner)
+		if uDest.n("used")+work.srcSize > uDest.n("quota") {
+			fail(507, "quota", "目标文件夹所有者配额不足，已释放未用预占")
+		}
+
+		d.checkPool(work.destPool, true)
+		_, _, evals := d.snapshotPools()
+		ev := evals[work.destPool]
+		if ev == nil || !ev.healthyForWrite {
+			failPoolUnavailableReason(ev)
+		}
+		if ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < work.srcSize {
+			fail(507, "capacity", "目标存储池可用空间或预算不足，已清理临时文件并释放预占")
+		}
+		if ev.hasStorageFS && ev.storageFS.rawWritable < 0 {
+			fail(507, "capacity", "目标存储池可用空间不足，已清理临时文件并释放预占")
+		}
+
+		newBlobID := id()
+		if renameErr := renameNoReplaceInPool(work.destPool, tmpBase, newBlobID); renameErr == nil {
+			tmpRemoved = true
+		} else if isRenameNoReplaceUnsupported(renameErr) {
+			must(bulk.Rename(tmpRel, work.destPool+"/"+newBlobID))
+			tmpRemoved = true
+		} else {
+			must(renameErr)
+		}
+		installedBlobRel = work.destPool + "/" + newBlobID
+		syncPool(work.destPool)
+
+		d.rows("insert into blobs values($1,$2,$3,$4)", newBlobID, work.destPool, work.srcSize, work.srcHash)
+
+		var destFileID, newVerID string
+		if overwriteTarget != "" {
+			destFileID = overwriteTarget
+			newVerID = rc.version(destFileID, newBlobID)
+			rc.change(work.destOwner, destFileID, "overwrite", work.actor)
+		} else {
+			destFileID = rc.newNode(work.destOwner, targetParent, finalName, "file")
+			newVerID = rc.version(destFileID, newBlobID)
+			rc.change(work.destOwner, destFileID, "copy", work.actor)
+		}
+		if !rc.copyMediaMetadataForBlob(ci.s("src_version_id"), ci.s("src_blob"), destFileID, newVerID, newBlobID) {
+			rc.enqueueMediaProbe(destFileID, newVerID, finalName, work.srcSize)
+		}
+
+		settledRow := d.one(`update copy_items
+			set status='done',settled=true,reserved_bytes=0,dest_file=$2,error='',updated=now()
+			where id=$1 and status='running' and not settled
+			returning id`, itemID, destFileID)
+		if settledRow == nil {
+			conflict()
+		}
+		d.rows("update jobs set done=done+1,updated=now() where id=$1", work.jobID)
+		d.rows("update copy_jobs set updated=now() where job=$1", work.jobID)
+
+		uAfter := d.user(work.destOwner)
+		if uAfter.n("used") > uAfter.n("quota") {
+			fail(507, "quota", "目标文件夹所有者配额不足，已释放未用预占")
+		}
+
+		if pf, openErr := bulk.Open(installedBlobRel); openErr == nil {
+			packed := rc.packSmall(work.destPool, newBlobID, pf, work.srcSize, work.srcHash)
+			_ = pf.Close()
+			if packed {
+				d.rows("insert into packed_staging(pool,blob) values($1,$2)", work.destPool, newBlobID)
+			}
+		} else if !errors.Is(openErr, os.ErrNotExist) {
+			must(openErr)
+		}
+	}()
+
+	if commitErr != nil {
+		if tmpRel != "" && !tmpRemoved {
+			_ = bulk.Remove(tmpRel)
+			tmpRemoved = true
+			syncDirRelBestEffort(work.destPool)
+		}
+		if installedBlobRel != "" {
+			_ = bulk.Remove(installedBlobRel)
+			installedBlobRel = ""
+			syncDirRelBestEffort(work.destPool)
+		}
+		d.pendingNotifs = d.pendingNotifs[:notifLen]
+		d.pendingChanges = d.pendingChanges[:changeLen]
+		d.rows("rollback to savepoint copy_commit_step")
+		d.rows("release savepoint copy_commit_step")
+		msg := copyFailureMessage(commitErr)
+		d.rows(`update copy_items
+			set status='failed',settled=true,reserved_bytes=0,error=$2,updated=now()
+			where id=$1 and status='running' and not settled`, itemID, msg)
+		d.advanceOrFinalizeCopyJobLocked(work.jobID, work.actor, work.destOwner, work.jobDestParent)
+		d.rows("COMMIT")
+		inTx = false
+		committedStep = true
+		d.flushNotifications()
+		return
+	}
+
+	d.rows("release savepoint copy_commit_step")
+	// If the item was skipped during Phase 3 re-check, clean up the unused temp file.
+	if tmpRel != "" && !tmpRemoved {
+		_ = bulk.Remove(tmpRel)
+		tmpRemoved = true
+		syncDirRelBestEffort(work.destPool)
+	}
+	d.advanceOrFinalizeCopyJobLocked(work.jobID, work.actor, work.destOwner, work.jobDestParent)
+	d.rows("COMMIT")
+	inTx = false
+	committedStep = true
+	d.flushNotifications()
+}
+
+// runCopyJob processes at most one item of one queued cross-owner copy job using a
+// dedicated session advisory lock (915283) and 3-phase execution so global write lock
+// 915277 is NEVER held during physical disk I/O. Returns true if more queued copy work remains.
+func (d *db) runCopyJob() bool {
+	if !d.one("select pg_try_advisory_lock($1) ok", copyWorkerAdvisoryLockID).b("ok") {
+		return false
+	}
+	defer func() {
+		defer func() { recover() }()
+		d.rows("select pg_advisory_unlock($1)", copyWorkerAdvisoryLockID)
+	}()
+
+	work, didStep := d.claimNextCopyWork()
+	if !didStep {
+		return false
+	}
+	if work == nil {
+		return d.hasMoreQueuedCopyJobs()
+	}
+
+	tmpBase, tmpRel, aborted, phaseErr := d.copyClaimedFileDiskPhase(work)
+	if phaseErr != nil {
+		d.failRunningCopyItem(work, copyFailureMessage(phaseErr))
+		return d.hasMoreQueuedCopyJobs()
+	}
+	if aborted {
+		return d.hasMoreQueuedCopyJobs()
+	}
+
+	d.commitCopiedFilePhase(work, tmpBase, tmpRel)
+	return d.hasMoreQueuedCopyJobs()
+}
+
+func copyWorker() {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+		case <-copyWake:
+		}
+		func() {
+			defer func() {
+				if v := recover(); v != nil {
+					fmt.Println("copyWorker", v)
+				}
+			}()
+			d := connect()
+			defer d.close()
+			if d.runCopyJob() {
+				signalCopyWorker()
+			}
+		}()
+	}
 }

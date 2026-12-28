@@ -954,15 +954,8 @@ func (c *request) complete(u M) M {
 	return node
 }
 func worker() {
-	maintTicker := time.NewTicker(10 * time.Second)
-	defer maintTicker.Stop()
 	for {
-		maintTick := false
-		select {
-		case <-maintTicker.C:
-			maintTick = true
-		case <-copyWake:
-		}
+		time.Sleep(10 * time.Second)
 		func() {
 			defer func() {
 				if v := recover(); v != nil {
@@ -973,22 +966,14 @@ func worker() {
 			defer d.close()
 			d.rows("begin")
 			d.rows("select pg_advisory_xact_lock(915277)")
-			if maintTick {
-				d.runStorageMaintenance()
-				d.runJob()
-			}
-			moreCopy := d.runCopyJob()
+			d.runStorageMaintenance()
+			d.runJob()
 			d.rows("commit")
 			d.flushNotifications()
-			if moreCopy {
-				signalCopyWorker()
-			}
 
-			if maintTick {
-				d.collectGarbage()
-				d.pruneMediaCacheIfWritable()
-				d.runScheduledRepoChecks()
-			}
+			d.collectGarbage()
+			d.pruneMediaCacheIfWritable()
+			d.runScheduledRepoChecks()
 		}()
 	}
 }

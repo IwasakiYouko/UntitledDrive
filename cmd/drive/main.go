@@ -217,6 +217,7 @@ func main() {
 		return
 	}
 	go worker()
+	go copyWorker()
 	go backupWorker()
 	go videoWorker()
 	go transferWorker()
@@ -323,6 +324,7 @@ func runStartupBootstrap(dir string) {
 		fail(503, "storage", "master key mismatch")
 	}
 	d.storageSchema()
+	d.recoverInterruptedCopyJobs()
 	if d.one("select id from pools where id='default'") == nil {
 		if existingInst != nil ||
 			d.one("select id from pools limit 1") != nil ||
