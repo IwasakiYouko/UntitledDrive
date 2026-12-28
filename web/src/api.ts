@@ -83,20 +83,25 @@ export function download(url:string,name=''){
 }
 export function multipart(file:File,parentId:string,conflict:string,progress:(value:number)=>void,signal:AbortSignal){
   return new Promise<Entry>((resolve,reject)=>{
+    if(signal.aborted){reject(new DOMException('Aborted','AbortError'));return}
     const xhr=new XMLHttpRequest(), data=new FormData()
     data.append('parentId',parentId)
     data.append('file',file)
     xhr.open('POST',base+'/files'+(conflict?query({conflict}):''))
     xhr.responseType='json'
-    xhr.upload.onprogress=e=>{if(e.lengthComputable) progress(e.loaded/e.total)}
+    const onAbort=()=>xhr.abort()
+    const detach=()=>signal.removeEventListener('abort',onAbort)
+    xhr.upload.onprogress=e=>{if(!signal.aborted&&e.lengthComputable) progress(e.loaded/e.total)}
     xhr.onload=()=>{
+      detach()
+      if(signal.aborted){reject(new DOMException('Aborted','AbortError'));return}
       if(xhr.status===401)window.dispatchEvent(new Event('expired'))
       if(xhr.status>=200&&xhr.status<300&&xhr.response?.id)resolve(xhr.response)
       else reject(new ApiError(xhr.status,xhr.response||{},xhr.getResponseHeader('Retry-After')))
     }
-    xhr.onerror=()=>reject(new TypeError())
-    xhr.onabort=()=>reject(new DOMException('Aborted','AbortError'))
-    signal.addEventListener('abort',()=>xhr.abort(),{once:true})
+    xhr.onerror=()=>{detach();reject(signal.aborted?new DOMException('Aborted','AbortError'):new TypeError())}
+    xhr.onabort=()=>{detach();reject(new DOMException('Aborted','AbortError'))}
+    signal.addEventListener('abort',onAbort,{once:true})
     xhr.send(data)
   })
 }

@@ -4,6 +4,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -2511,5 +2512,108 @@ func TestReadonlyDefaultAndMediaCacheConcurrencyLocking(t *testing.T) {
 	}
 	if clrHLSAfter := clearMediaCache("hls", 100<<20); clrHLSAfter.s("status") != "completed" || clrHLSAfter["removedFiles"] != int64(2) || clrHLSAfter["skippedInUse"] != int64(0) {
 		t.Fatalf("cache clear after HLS COMMIT failure release expected completed(2), got %v", clrHLSAfter)
+	}
+}
+
+func TestUploadSessionIsolationSameNameAndCancelReupload(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookie := seedUserSession(d, "upiso-u", "user", 64<<20)
+
+	tusCreate := func(filename string, size int) string {
+		t.Helper()
+		meta := "filename " + base64.StdEncoding.EncodeToString([]byte(filename))
+		r := callDrive("POST", "/api/upload/tus", cookie, nil, map[string]string{
+			"Tus-Resumable":   "1.0.0",
+			"Upload-Length":   strconv.Itoa(size),
+			"Upload-Metadata": meta,
+		})
+		if r.Code != 201 {
+			t.Fatalf("tus create %s: %d %s", filename, r.Code, r.Body.String())
+		}
+		return decodeJSON(t, r).s("id")
+	}
+	tusPatch := func(uid string, offset int, data []byte) *httptest.ResponseRecorder {
+		return callDrive("PATCH", "/api/upload/tus/"+uid, cookie, bytes.NewReader(data), map[string]string{
+			"Tus-Resumable": "1.0.0",
+			"Upload-Offset": strconv.Itoa(offset),
+			"Content-Type":  "application/offset+octet-stream",
+		})
+	}
+	tusHead := func(uid string) *httptest.ResponseRecorder {
+		return callDrive("HEAD", "/api/upload/tus/"+uid, cookie, nil, map[string]string{
+			"Tus-Resumable": "1.0.0",
+		})
+	}
+	tusDel := func(uid string) *httptest.ResponseRecorder {
+		return callDrive("DELETE", "/api/upload/tus/"+uid, cookie, nil, map[string]string{
+			"Tus-Resumable": "1.0.0",
+		})
+	}
+
+	// 1. Two simultaneous tus uploads with the exact same filename keep independent offsets & reservations.
+	p1 := []byte("first-same-name-payload!!")
+	p2 := []byte("second-same-name-payload-winner!")
+	id1 := tusCreate("same.bin", len(p1))
+	id2 := tusCreate("same.bin", len(p2))
+	if id1 == "" || id2 == "" || id1 == id2 {
+		t.Fatalf("expected distinct session ids for same-name uploads, got id1=%q id2=%q", id1, id2)
+	}
+	if r := tusPatch(id1, 0, p1[:5]); r.Code != 204 || r.Header().Get("Upload-Offset") != "5" {
+		t.Fatalf("patch id1 part1: %d off=%q %s", r.Code, r.Header().Get("Upload-Offset"), r.Body.String())
+	}
+	if r := tusPatch(id2, 0, p2[:10]); r.Code != 204 || r.Header().Get("Upload-Offset") != "10" {
+		t.Fatalf("patch id2 part1: %d off=%q %s", r.Code, r.Header().Get("Upload-Offset"), r.Body.String())
+	}
+	if r := tusHead(id1); r.Code != 200 || r.Header().Get("Upload-Offset") != "5" {
+		t.Fatalf("head id1 expected offset 5, got %d off=%q", r.Code, r.Header().Get("Upload-Offset"))
+	}
+	if r := tusHead(id2); r.Code != 200 || r.Header().Get("Upload-Offset") != "10" {
+		t.Fatalf("head id2 expected offset 10, got %d off=%q", r.Code, r.Header().Get("Upload-Offset"))
+	}
+	// Cancel id1 -> releases id1 reservation immediately without affecting id2's progress or completion.
+	if r := tusDel(id1); r.Code != 204 {
+		t.Fatalf("delete id1 expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	if sp := decodeJSON(t, callDrive("GET", "/api/v1/space", cookie, nil, nil)); sp.n("reserved") != int64(len(p2)) {
+		t.Fatalf("after cancelling id1 expected only id2 reserved (%d), got %d", len(p2), sp.n("reserved"))
+	}
+	if r := tusHead(id1); r.Code != 404 && r.Code != 410 {
+		t.Fatalf("cancelled id1 HEAD expected 404/410, got %d", r.Code)
+	}
+	if r := tusPatch(id1, 5, p1[5:]); r.Code != 404 && r.Code != 410 {
+		t.Fatalf("stale PATCH on cancelled id1 expected 404/410, got %d", r.Code)
+	}
+	fin2 := tusPatch(id2, 10, p2[10:])
+	if fin2.Code != 204 || fin2.Header().Get("Upload-File-Id") == "" {
+		t.Fatalf("finish id2 expected 204 with Upload-File-Id, got %d hdr=%v %s", fin2.Code, fin2.Header(), fin2.Body.String())
+	}
+	fid2 := fin2.Header().Get("Upload-File-Id")
+	if dl := callDrive("GET", "/api/v1/files/"+fid2+"/download", cookie, nil, nil); dl.Code != 200 || !bytes.Equal(dl.Body.Bytes(), p2) {
+		t.Fatalf("downloaded same.bin mismatch: code=%d got=%q want=%q", dl.Code, dl.Body.String(), string(p2))
+	}
+
+	// 2. Cancel partial upload and immediately re-upload the exact same filename -> fresh session succeeds, stale old id stays dead.
+	oldData := []byte("cancelled-attempt-payload")
+	newData := []byte("fresh-reupload-payload-ok")
+	idOld := tusCreate("reup.bin", len(oldData))
+	if r := tusPatch(idOld, 0, oldData[:7]); r.Code != 204 {
+		t.Fatalf("patch idOld: %d %s", r.Code, r.Body.String())
+	}
+	if r := tusDel(idOld); r.Code != 204 {
+		t.Fatalf("cancel idOld: %d %s", r.Code, r.Body.String())
+	}
+	idNew := tusCreate("reup.bin", len(newData))
+	if idNew == "" || idNew == idOld {
+		t.Fatalf("expected fresh session id after cancel, got old=%q new=%q", idOld, idNew)
+	}
+	finNew := tusPatch(idNew, 0, newData)
+	if finNew.Code != 204 || finNew.Header().Get("Upload-File-Id") == "" {
+		t.Fatalf("finish idNew expected 204 with Upload-File-Id, got %d %s", finNew.Code, finNew.Body.String())
+	}
+	if r := tusDel(idOld); r.Code != 404 && r.Code != 410 {
+		t.Fatalf("late duplicate DELETE on idOld expected 404/410, got %d", r.Code)
+	}
+	if dl := callDrive("GET", "/api/v1/files/"+finNew.Header().Get("Upload-File-Id")+"/download", cookie, nil, nil); dl.Code != 200 || !bytes.Equal(dl.Body.Bytes(), newData) {
+		t.Fatalf("downloaded reup.bin mismatch: code=%d got=%q want=%q", dl.Code, dl.Body.String(), string(newData))
 	}
 }
