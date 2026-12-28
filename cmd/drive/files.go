@@ -28,6 +28,14 @@ const visible = `select t.id,t.owner "ownerId",coalesce(parent,'') "parentId",na
  from tree t left join lateral (select file,permission from shares where file=any(t.ids) and uid=$1 order by permission desc,array_position(t.ids,file) limit 1) s on true
  where (owner=$1 or (s.file is not null and exists(select from users where id=t.owner and status='active'))) `
 
+const visibleShared = `select t.id,t.owner "ownerId",coalesce(parent,'') "parentId",name,kind,coalesce(size,0) size,t.created "createdAt",t.updated "updatedAt",deleted "deletedAt",version_id "versionId",hash,blob,pool,trashed,
+ exists(select from favorites where uid=$1 and file=t.id) favorite,
+ s.permission,s.file scope,sh.id "shareId",sh.created "sharedAt"
+ from tree t
+ join shares sh on sh.file=t.id and sh.uid=$1
+ left join lateral (select file,permission from shares where file=any(t.ids) and uid=$1 order by permission desc,array_position(t.ids,file) limit 1) s on true
+ where not trashed and t.owner<>$1 and s.file is not null and exists(select from users where id=t.owner and status='active') `
+
 const visibleWithPath = `select t.id,t.owner "ownerId",coalesce(parent,'') "parentId",name,kind,coalesce(size,0) size,created "createdAt",updated "updatedAt",deleted "deletedAt",version_id "versionId",hash,blob,pool,trashed,
  exists(select from favorites where uid=$1 and file=t.id) favorite,
  case when owner=$1 then 'owner' else s.permission end permission,s.file scope,
@@ -379,6 +387,12 @@ func (c *request) browse() M {
 			"ownerId":     f.s("ownerId"),
 			"shareRootId": f.s("scope"),
 		}
+		if f.s("ownerId") != c.uid && f.s("scope") != "" {
+			if sh := c.one("select id,created from shares where file=$1 and uid=$2", f.s("scope"), c.uid); sh != nil {
+				current["shareId"] = sh.s("id")
+				current["sharedAt"] = sh.s("created")
+			}
+		}
 	}
 	if q != "" {
 		if utf8.RuneCountInString(q) > 100 {
@@ -398,7 +412,7 @@ func (c *request) browse() M {
 		case "favorites":
 			where += " and exists(select from favorites where uid=$1 and file=t.id)"
 		case "shared":
-			where += " and exists(select from shares where uid=$1 and file=t.id)"
+			order = "sh.created desc,lower(name)"
 		case "recent":
 			where += " and kind='file' and exists(select from recent r where r.uid=$1 and r.file=t.id and r.seen>now()-interval '30 days')"
 			order = "(select r.seen from recent r where r.uid=$1 and r.file=t.id) desc"
@@ -423,7 +437,11 @@ func (c *request) browse() M {
 			args = append(args, parent, c.folder(parent).s("ownerId"))
 		}
 	}
-	if s := map[string]string{"name": "lower(name)", "updatedAt": "updated", "size": "size"}[c.q("sort")]; s != "" {
+	sortCols := map[string]string{"name": "lower(name)", "updatedAt": "t.updated", "size": "size"}
+	if q == "" && view == "shared" {
+		sortCols["sharedAt"] = "sh.created"
+	}
+	if s := sortCols[c.q("sort")]; s != "" {
 		order = s
 		if c.q("order") == "desc" {
 			order += " desc"
@@ -433,6 +451,8 @@ func (c *request) browse() M {
 	incomplete, timedOut := false, false
 	if q != "" {
 		rows, incomplete, timedOut = c.searchFiles(where, order, args)
+	} else if view == "shared" {
+		rows = c.rows(visibleShared+" order by "+order+",t.id", args...)
 	} else {
 		suffix := ""
 		if view == "recent" {
@@ -440,8 +460,62 @@ func (c *request) browse() M {
 		}
 		rows = c.rows(visible+where+" order by "+order+",t.id"+suffix, args...)
 	}
+	ownedFolders := []string{}
 	for _, m := range rows {
 		clean(m)
+		if view != "trash" && view != "shared" && m.s("ownerId") == c.uid && m.s("kind") == "folder" {
+			ownedFolders = append(ownedFolders, m.s("id"))
+		}
+	}
+	if len(ownedFolders) > 0 {
+		counts := map[string]int64{}
+		for _, r := range c.rows(`select s.file,count(*) n from shares s join users u on u.id=s.uid and u.status='active' where s.file in (select jsonb_array_elements_text($1::jsonb)) group by s.file`, jsonStr(ownedFolders)) {
+			counts[r.s("file")] = r.n("n")
+		}
+		for _, m := range rows {
+			if n := counts[m.s("id")]; n > 0 && m.s("ownerId") == c.uid && m.s("kind") == "folder" {
+				m["shareCount"] = n
+			}
+		}
+	}
+	needOwners := map[string]bool{}
+	if q == "" && view == "shared" {
+		for _, m := range rows {
+			if oid := m.s("ownerId"); oid != "" && oid != c.uid {
+				needOwners[oid] = true
+			}
+		}
+	}
+	if current != nil {
+		if oid := current.s("ownerId"); oid != "" && oid != c.uid {
+			needOwners[oid] = true
+		}
+	}
+	if len(needOwners) > 0 {
+		ownerIDs := make([]string, 0, len(needOwners))
+		for oid := range needOwners {
+			ownerIDs = append(ownerIDs, oid)
+		}
+		c.rows("reset role")
+		ownerNames := map[string]string{}
+		for _, u := range c.rows(`select id,coalesce(nullif(display_name,''),username,'') name from users where status='active' and id in (select jsonb_array_elements_text($1::jsonb))`, jsonStr(ownerIDs)) {
+			if nm := u.s("name"); nm != "" {
+				ownerNames[u.s("id")] = nm
+			}
+		}
+		c.restrictBrowse()
+		if q == "" && view == "shared" {
+			for _, m := range rows {
+				if nm := ownerNames[m.s("ownerId")]; nm != "" {
+					m["ownerName"] = nm
+				}
+			}
+		}
+		if current != nil {
+			if nm := ownerNames[current.s("ownerId")]; nm != "" {
+				current["ownerName"] = nm
+			}
+		}
 	}
 	res := M{"items": rows, "breadcrumbs": crumbs}
 	if q != "" {
@@ -827,6 +901,17 @@ func (c *request) fileDetail(id string) M {
 			node["shareScope"] = "root"
 		} else {
 			node["shareScope"] = "inherited"
+		}
+		if ow := c.one("select coalesce(nullif(display_name,''),username,'') name from users where id=$1", ownerID); ow != nil && ow.s("name") != "" {
+			node["ownerName"] = ow.s("name")
+		}
+		if scope != "" {
+			if sh := c.one("select id,created from shares where file=$1 and uid=$2", scope, c.uid); sh != nil {
+				node["sharedAt"] = sh.s("created")
+				if scope == id {
+					node["shareId"] = sh.s("id")
+				}
+			}
 		}
 	}
 	return node

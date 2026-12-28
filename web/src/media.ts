@@ -4,7 +4,7 @@ import {
   id, base, content, download, ApiError, type Entry, type Data, type LinkPolicy
 } from './api'
 import {
-  h, div, row, card, btn, form, input, select,
+  h, div, row, card, btn, go, form, input, select,
   field, itemField, img, title, hint, t, lang, state, toast, fail, message, load, modal, ask,
   copyStrict, facts, date, size, pref, prefs, labels, save, retry, back, closeText,
   empty, done, userAvatar, category, downloadText, lazyChunk, type Action
@@ -778,12 +778,25 @@ function linkCopyButtons(r:Data,onInvalidated:()=>void){
  return out
 }
 
-export function share(x:Entry){
+export function share(x:Entry,onChanged?:()=>void){
  const box=div(),d=modal('分享|Share|共有',h('strong','wrap',x.name),box)
  let clearCreated:(()=>void)|null=null
+ let linksTabBtn:HTMLButtonElement|null=null
+ let membersTabBtn:HTMLButtonElement|null=null
+ const syncDialogTabs=(membersActive:boolean)=>{
+  if(linksTabBtn){
+   linksTabBtn.className=membersActive?'outline':'primary'
+   linksTabBtn.setAttribute('aria-pressed',String(!membersActive))
+  }
+  if(membersTabBtn){
+   membersTabBtn.className=membersActive?'primary':'outline'
+   membersTabBtn.setAttribute('aria-pressed',String(membersActive))
+  }
+ }
  const purgeCreated=()=>{clearCreated?.();clearCreated=null}
  d.addEventListener('close',()=>{purgeCreated();box.replaceChildren()},{once:true})
  const showLinks=()=>{
+  syncDialogTabs(false)
   purgeCreated()
   void load(box,async()=>{
   const existingRes=await api('/links'+query({fileId:x.id})).catch(()=>({items:[],policy:state.user?.linkPolicy}))
@@ -902,19 +915,26 @@ export function share(x:Entry){
   })
  }
  const showMembers=()=>{
+  syncDialogTabs(true)
   purgeCreated()
   void load(box,async()=>{
   const allShares=await list('/shares')
   const members=allShares.filter(v=>v.fileId===x.id&&v.ownerId===state.user?.id)
+  const emitShareChange=()=>{
+   onChanged?.()
+   window.dispatchEvent(new Event('fileschanged'))
+  }
   const addForm=form('添加成员|Add member|メンバーを追加',async v=>{
    const payload:Data={fileId:x.id,permission:v.permission}
    const target=String(v.username||'').trim()
    if(target.includes('@'))payload.email=target;else payload.username=target
    await post('/shares',payload)
    toast(t(done))
+   emitShareChange()
    showMembers()
-  },field('邮箱或允许的用户名|Email or allowed username|メールまたはユーザー名',input('username'),true),field(labels.permission,select('permission',permission)))
-  const listSection=h('section','stack shareSection',h('h3','',t('已共享成员|Shared members|共有メンバー')))
+  },field('完整邮箱（或站点允许的用户名）|Full email (or allowed username)|メールアドレス（または許可されたユーザー名）',input('username'),true),field(labels.permission,select('permission',permission)))
+  const revokeNotice=hint('修改权限或撤销共享后将立即生效；对方已下载到本地设备的内容无法收回。|Permission changes and revocations take effect promptly; content already downloaded to the recipient’s device cannot be recalled.|権限変更や共有の取り消しは速やかに反映されますが、相手が端末へダウンロード済みの内容は回収できません。')
+  const listSection=h('section','stack shareSection',h('h3','',t('已共享成员|Shared members|共有メンバー')),revokeNotice)
   if(!members.length){
    listSection.append(hint('暂未与站内用户共享|Not shared with any users yet|共有メンバーはまだいません'))
   }else{
@@ -922,20 +942,28 @@ export function share(x:Entry){
     const permSelect=select('permission',permission,m.permission)
     const key='/shares/'+id(m.id)
     const peer={username:m.username,displayName:m.userDisplayName,avatarUrl:m.userAvatarUrl}
+    const peerName=String(m.userDisplayName||m.username||'')
+    const revokeConfirm=lang()==='en'
+     ?`Revoke in-site access for "${peerName}"? They will lose access to this folder, while content already downloaded to their device cannot be recalled.`
+     :lang()==='ja'
+      ?`「${peerName}」の共有アクセスを取り消しますか？このフォルダへのアクセスは停止されますが、端末へダウンロード済みの内容は回収できません。`
+      :`确定撤销「${peerName}」对该文件夹的站内共享？撤销后对方将无法继续访问，但已下载到对方设备的内容无法收回。`
     listSection.append(h('div','stack shareItem',
-     row(userAvatar(peer,'userAvatar'),h('strong','wrap',m.userDisplayName||m.username),m.userDisplayName&&m.username&&m.userDisplayName!==m.username&&h('small','muted','@'+m.username)),
-     row(permSelect,btn(save,async()=>{await patch(key,{permission:permSelect.value});toast(t(done));showMembers()},'outline'),btn(revoke,()=>ask(revoke,m.userDisplayName||m.username,async()=>{await del(key);toast(t(done));showMembers()}),'danger'))
+     row(userAvatar(peer,'userAvatar'),h('strong','wrap',peerName),m.userDisplayName&&m.username&&m.userDisplayName!==m.username&&h('small','muted','@'+m.username),m.createdAt&&h('small','muted end',`${t(labels.sharedAt)}：${date(m.createdAt)}`)),
+     row(permSelect,btn(save,async()=>{await patch(key,{permission:permSelect.value});toast(t(done));emitShareChange();showMembers()},'outline'),btn(revoke,()=>ask(revoke,revokeConfirm,async()=>{await del(key);toast(t(done));emitShareChange();showMembers()}),'danger'))
     ))
    }
   }
   return [addForm,listSection]
   })
  }
- showLinks()
  if(x.kind==='folder'){
   const internal='站内共享|Share with users|ユーザーと共有'
-  d.insertBefore(row(btn('分享链接|Link|リンク',showLinks),btn(internal,showMembers)),box)
+  linksTabBtn=btn('分享链接|Link|リンク',showLinks,'primary')
+  membersTabBtn=btn(internal,showMembers,'outline')
+  d.insertBefore(row(linksTabBtn,membersTabBtn),box)
  }
+ showLinks()
 }
 
 function batchFailureReason(f:Data):string{
@@ -1135,18 +1163,62 @@ export function shares(signal?:AbortSignal){
    if(seq!==loadSeq||ctrl.signal.aborted||signal?.aborted)return
    if(internal){
     const rows:Data[]=resp.items||[]
-    box.replaceChildren(...(rows.length?rows.map(r=>{
-     const key=path+'/'+id(r.id),ops=row()
-     const run=async(fn:Action)=>{await fn();void show(true)}
-     if(r.ownerId===state.user?.id){
+    const owned=rows.filter(r=>r.ownerId===state.user?.id)
+    const received=rows.filter(r=>r.ownerId!==state.user?.id)
+    const permText=(p:unknown)=>t(p==='write'?permission.write:p==='read'?permission.read:String(p||'read'))
+    const openLabel='打开文件夹|Open folder|フォルダを開く'
+    const leaveLabel='退出共享|Leave share|共有から退出'
+    const intro=hint('站内共享仅面向文件夹。调整权限或撤销后将尽快生效，对方已下载到设备的内容无法收回；退出共享不影响原文件夹及其中内容。|In-site sharing applies to folders only. Permission changes and revocations take effect promptly, though content already downloaded to another device cannot be recalled. Leaving a share does not affect the original folder.|サイト内共有はフォルダ単位で行います。権限変更や取り消しは速やかに反映されますが、端末へダウンロード済みの内容は回収できません。共有からの退出は元のフォルダに影響しません。')
+    const renderCard=(r:Data,isOwner:boolean)=>{
+     const key=path+'/'+id(r.id),folderName=String(r.name||r.fileName||'')
+     const peer=isOwner
+      ?{username:r.username,displayName:r.userDisplayName,avatarUrl:r.userAvatarUrl}
+      :{username:r.ownerUsername,displayName:r.ownerDisplayName,avatarUrl:r.ownerAvatarUrl}
+     const peerLabel=String(peer.displayName||peer.username||'')
+     const peerSub=peer.displayName&&peer.username&&peer.displayName!==peer.username?` (@${peer.username})`:''
+     const run=async(fn:Action)=>{await fn();toast(t(done));window.dispatchEvent(new Event('fileschanged'));void show(true)}
+     const ops=row()
+     if(r.fileId)ops.append(btn(openLabel,()=>go('files/'+id(String(r.fileId))),'outline'))
+     if(isOwner){
       const e=select('permission',permission,r.permission)
-      ops.append(e,btn(save,()=>run(()=>patch(key,{permission:e.value}))))
+      ops.append(e,btn(save,()=>run(()=>patch(key,{permission:e.value})),'outline'))
+      const revokeConfirm=lang()==='en'
+       ?`Revoke "${peerLabel}"'s access to "${folderName}"? Content already downloaded to their device cannot be recalled.`
+       :lang()==='ja'
+        ?`「${folderName}」に対する「${peerLabel}」の共有を取り消しますか？端末へダウンロード済みの内容は回収できません。`
+        :`确定撤销「${peerLabel}」对「${folderName}」的站内共享？撤销后对方无法再访问，已下载到对方设备的内容无法收回。`
+      ops.append(btn(revoke,()=>ask(revoke,revokeConfirm,()=>run(()=>del(key))),'danger'))
+     }else{
+      const leaveConfirm=lang()==='en'
+       ?`Leave shared folder "${folderName}"? You will lose access, while the original folder remains intact and the owner will be notified.`
+       :lang()==='ja'
+        ?`共有フォルダ「${folderName}」から退出しますか？アクセス権は失われますが、元のフォルダには影響せず、所有者に通知されます。`
+        :`确定退出共享文件夹「${folderName}」？退出后将无法继续访问，不影响原文件夹内容，所有者将收到通知。`
+      ops.append(btn(leaveLabel,()=>ask(leaveLabel,leaveConfirm,()=>run(()=>del(key))),'danger'))
      }
-     const action=r.ownerId!==state.user?.id?'退出共享|Leave share|共有から退出':revoke
-     ops.append(btn(action,()=>ask(action,r.name||r.fileName||'',()=>run(()=>del(key))),'danger'))
-     const peer=r.ownerId===state.user?.id?{username:r.username,displayName:r.userDisplayName,avatarUrl:r.userAvatarUrl}:{username:r.ownerUsername,displayName:r.ownerDisplayName,avatarUrl:r.ownerAvatarUrl}
-     return card(row(userAvatar(peer,'userAvatar'),h('h3','wrap',r.fileName||r.name||r.username)),facts(r),ops)
-    }):[hint(empty)]))
+     const meta=h('div','shareCardMeta',
+      h('span','wrap',`${t(isOwner?'共享成员|Member|共有相手':'所有者|Owner|所有者')}：${peerLabel}${peerSub}`),
+      h('span','detailBadge',permText(r.permission)),
+      r.createdAt&&h('span','wrap',`${t(labels.sharedAt)}：${date(r.createdAt)}`)
+     )
+     return card(
+      h('div','row shareCardHead',row(userAvatar(peer,'userAvatar'),h('h3','wrap',folderName)),!isOwner&&h('span','muted',t('与我共享|Shared with me|共有された項目'))),
+      meta,
+      ops
+     )
+    }
+    if(!rows.length){
+     box.replaceChildren(intro,hint(empty))
+     return
+    }
+    const sections:HTMLElement[]=[intro]
+    if(owned.length){
+     sections.push(h('section','stack shareManageSection',h('h3','',`${t('我共享出的文件夹|Folders I shared|共有したフォルダ')} (${owned.length})`),...owned.map(r=>renderCard(r,true))))
+    }
+    if(received.length){
+     sections.push(h('section','stack shareManageSection',h('h3','',`${t('与我共享的文件夹|Folders shared with me|共有されたフォルダ')} (${received.length})`),...received.map(r=>renderCard(r,false))))
+    }
+    box.replaceChildren(...sections)
     return
    }
    latestPolicy=normalizePolicy(resp.policy)

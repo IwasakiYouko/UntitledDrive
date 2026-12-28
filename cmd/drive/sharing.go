@@ -574,21 +574,41 @@ func (c *request) shares(p []string) any {
 	if p[0] == "shares" {
 		switch c.method {
 		case "GET":
-			return list(c.rows(`select s.id,s.uid "userId",u.username,u.display_name "userDisplayName",case when u.avatar_id<>'' then '/api/v1/users/'||u.id||'/avatar?v='||u.avatar_id else '' end "userAvatarUrl",s.file "fileId",f.name,f.owner "ownerId",o.username "ownerUsername",o.display_name "ownerDisplayName",case when o.avatar_id<>'' then '/api/v1/users/'||o.id||'/avatar?v='||o.avatar_id else '' end "ownerAvatarUrl",s.permission from shares s join tree f on f.id=s.file join users u on u.id=s.uid join users o on o.id=f.owner where (s.uid=$1 or f.owner=$1) and not f.trashed`, c.uid))
+			return list(c.rows(`select s.id,s.uid "userId",u.username,u.display_name "userDisplayName",case when u.avatar_id<>'' then '/api/v1/users/'||u.id||'/avatar?v='||u.avatar_id else '' end "userAvatarUrl",s.file "fileId",f.name,f.owner "ownerId",o.username "ownerUsername",o.display_name "ownerDisplayName",case when o.avatar_id<>'' then '/api/v1/users/'||o.id||'/avatar?v='||o.avatar_id else '' end "ownerAvatarUrl",s.permission,s.created "createdAt" from shares s join tree f on f.id=s.file join users u on u.id=s.uid join users o on o.id=f.owner where ((s.uid=$1 and o.status='active') or f.owner=$1) and not f.trashed order by s.created desc,s.id asc`, c.uid))
 		case "POST":
-			if c.node(file, false).s("kind") != "folder" {
+			folderNode := c.node(file, false)
+			if folderNode.s("kind") != "folder" {
 				bad()
 			}
-			u := require(c.one("select id from users where ((lower(email)=lower($1) and verified) or (lower(username)=lower($1) and $3)) and id<>$2 and status='active'", fallback(m.s("email"), m.s("username")), c.uid, c.settings("auth").b("shareByName")))
-			x := c.one(`insert into shares(id,file,uid,permission) values($1,$2,$3,$4) on conflict(file,uid) do update set permission=excluded.permission returning id,file "fileId",permission`, id(), file, u.s("id"), m.s("permission"))
-			c.notify(u.s("id"), "有人与你共享了文件夹")
+			perm := m.s("permission")
+			if perm != "read" && perm != "write" {
+				bad()
+			}
+			target := strings.TrimSpace(fallback(m.s("email"), m.s("username")))
+			if target == "" {
+				bad()
+			}
+			u := c.one("select id from users where ((lower(email)=lower($1) and verified) or (lower(username)=lower($1) and $3)) and id<>$2 and status='active'", target, c.uid, c.settings("auth").b("shareByName"))
+			if u == nil {
+				fail(404, "share_target_unavailable", "无法共享给该用户")
+			}
+			x := c.one(`insert into shares(id,file,uid,permission) values($1,$2,$3,$4) on conflict(file,uid) do update set permission=excluded.permission returning id,file "fileId",uid "userId",permission,created "createdAt"`, id(), file, u.s("id"), perm)
+			permText := "只读"
+			if perm == "write" {
+				permText = "读写"
+			}
+			c.notify(u.s("id"), fmt.Sprintf("有人与你共享了文件夹「%s」（%s）", folderNode.s("name"), permText))
+			c.auditWith("share-create", x.s("id"), "success", M{"fileId": file, "targetUid": u.s("id"), "permission": perm})
 			c.change(c.uid, file, "share", u.s("id"))
 			return x
 		case "DELETE":
 			gone := require(c.one("delete from shares s using files f where s.file=f.id and s.id=$1 and (f.owner=$2 or s.uid=$2) returning s.id,s.uid,s.file,f.owner,f.name", key, c.uid))
+			auditAction := "share-revoke"
 			if gone.s("uid") == c.uid && gone.s("owner") != c.uid {
+				auditAction = "share-leave"
 				c.notify(gone.s("owner"), fmt.Sprintf("对方已退出共享文件夹「%s」", gone.s("name")))
 			}
+			c.auditWith(auditAction, gone.s("id"), "success", M{"fileId": gone.s("file"), "targetUid": gone.s("uid")})
 			c.change(gone.s("owner"), gone.s("file"), "share-revoke", gone.s("uid"))
 			if gone.s("uid") != "" && gone.s("uid") != gone.s("owner") {
 				// Record an opaque self-owned marker (empty fileId) so offline sharees catch up on revocation
@@ -597,7 +617,12 @@ func (c *request) shares(p []string) any {
 			}
 			return nil
 		case "PATCH":
-			upd := require(c.one("update shares s set permission=$3 from files f where s.file=f.id and s.id=$1 and f.owner=$2 returning s.id,s.permission,s.uid,s.file", key, c.uid, m.s("permission")))
+			perm := m.s("permission")
+			if perm != "read" && perm != "write" {
+				bad()
+			}
+			upd := require(c.one("update shares s set permission=$3 from files f where s.file=f.id and s.id=$1 and f.owner=$2 returning s.id,s.permission,s.uid,s.file", key, c.uid, perm))
+			c.auditWith("share-update", upd.s("id"), "success", M{"fileId": upd.s("file"), "targetUid": upd.s("uid"), "permission": upd.s("permission")})
 			c.change(c.uid, upd.s("file"), "share-update", upd.s("uid"))
 			return M{"id": upd.s("id"), "permission": upd.s("permission")}
 		}

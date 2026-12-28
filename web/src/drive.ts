@@ -17,7 +17,7 @@ const notifySpaceAndFilesChanged=()=>{
  window.dispatchEvent(new Event('spacechanged'))
  if(state.user?.id)notifSync.broadcastFilesChanged(state.user.id)
 }
-const openShare=(x:Entry)=>{void lazyChunk(()=>import('./media')).then(m=>m.share(x)).catch(fail)}
+const openShare=(x:Entry,onChanged?:()=>void)=>{void lazyChunk(()=>import('./media')).then(m=>m.share(x,onChanged)).catch(fail)}
 const openFolderDownload=(apiPath:string,filename:string,folderName:string)=>lazyChunk(()=>import('./media')).then(m=>m.downloadFolderBundle(apiPath,filename,folderName)).catch(fail)
 const pickFiles=(parent:string)=>{void lazyChunk(()=>import('./upload')).then(m=>m.pick(parent)).catch(fail)}
 const enqueueFiles=(parent:string,batch:File[])=>{void lazyChunk(()=>import('./upload')).then(m=>m.enqueue(parent,batch)).catch(fail)}
@@ -523,11 +523,27 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  type DetailBundle={detail?:Entry;versions?:Data[];versionsErr?:boolean;activities?:Data[];activitiesMore?:boolean;activitiesErr?:boolean}
  const detailCache=new Map<string,DetailBundle>()
  let detailGen=0,detailCtrl:AbortController|null=null,detailLoadingKey=''
- const detailKey=(x:Entry)=>`${x.id}:${x.versionId||''}:${x.updatedAt||''}:${x.parentId||''}:${x.name}:${x.shareRootId||''}`
+ const detailKey=(x:Entry)=>`${x.id}:${x.versionId||''}:${x.updatedAt||''}:${x.parentId||''}:${x.name}:${x.shareRootId||''}:${x.shareCount||0}`
  const clearDetails=()=>{detailGen++;detailCtrl?.abort();detailCtrl=null;detailLoadingKey='';detailCache.clear()}
  const isReadOnlyDir=()=>home&&currentFolder?.permission==='read'
  const canModify=(y:Entry)=>y.permission!=='read'&&!(y.shareRootId&&y.id===y.shareRootId)
- const readonlyBanner=h('div','readonlyBar',t(readOnlyDirText));readonlyBanner.hidden=true
+ const readonlyBanner=h('div','readonlyBar');readonlyBanner.hidden=true
+ const leaveShareLabel='退出共享|Leave share|共有から退出'
+ const leaveShareConfirm=(folderName:string)=>lang()==='en'
+  ?`Leave shared folder "${folderName}"? You will lose access to it; the original folder and its files remain unaffected and the owner will be notified.`
+  :lang()==='ja'
+   ?`共有フォルダ「${folderName}」から退出しますか？アクセス権は失われますが、元のフォルダやファイルには影響せず、所有者に通知されます。`
+   :`确定退出共享文件夹「${folderName}」？退出后将无法再访问该文件夹，不影响原文件夹及其中内容，所有者将收到通知。`
+ const leaveShare=async(folderId:string,shareId?:string)=>{
+  let sid=shareId||''
+  if(!sid){
+   const member=(await list('/shares')).find(v=>v.fileId===folderId&&v.userId===state.user?.id)
+   if(!member)throw Error(t('没有找到共享关系|Share not found|共有が見つかりません'))
+   sid=String(member.id)
+  }
+  await del('/shares/'+id(sid))
+  notifySpaceAndFilesChanged()
+ }
  let searchIncomplete=false
  const incompleteBanner=h('div','envNotice searchWarn')
  incompleteBanner.setAttribute('role','status')
@@ -599,7 +615,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   label.addEventListener('click',e=>e.stopPropagation())
   return label
  }
- const sort=select('sort',{...(search?{rank:'相关度|Relevance|関連度'}:{}),name:labels.name,size:labels.size,updatedAt:labels.updatedAt},search?'rank':page==='large'?'size':pref('sort',home?'name':'updatedAt'))
+ const sort=select('sort',{...(search?{rank:'相关度|Relevance|関連度'}:{}),...(page==='shared'?{sharedAt:labels.sharedAt}:{}),name:labels.name,size:labels.size,updatedAt:labels.updatedAt},search?'rank':page==='shared'?'sharedAt':page==='large'?'size':pref('sort',home?'name':'updatedAt'))
  const type=select('type',{'':'全部类型|All types|全種類',folder:'文件夹|Folder|フォルダ',image:views.images,audio:views.audio,video:views.videos,doc:views.documents,zip:views.archives,other:'其他|Other|その他'})
  type.onchange=()=>apply()
  let desc=pref('order',home?'asc':'desc')==='desc',grid=pref('layout',page==='images'||page==='videos'?'grid':'list')==='grid'
@@ -655,15 +671,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
  })]
  if(page==='shared'&&one){
- const leave='退出共享|Leave share|共有から退出'
- out.push(btn(leave,()=>ask(leave,x.name,async()=>{
- const member=(await list('/shares')).find(v=>v.fileId===x.id&&v.userId===state.user?.id)
- if(!member)throw Error(t('没有找到共享关系|Share not found|共有が見つかりません'))
- await del('/shares/'+id(member.id));await refresh()
- })))
+ out.push(btn(leaveShareLabel,()=>ask(leaveShareLabel,leaveShareConfirm(x.name),async()=>{
+ await leaveShare(x.id,x.shareId);await refresh()
+ }),'danger'))
  }
  if(one&&more)out.unshift(btn('打开|Open|開く',()=>open(x)))
- if(one&&(!x.permission||x.permission==='owner'))out.push(btn(shareText,()=>openShare(x)))
+ if(one&&(!x.permission||x.permission==='owner'))out.push(btn(shareText,()=>openShare(x,()=>void silentRefresh('share'))))
  if(one&&writable)out.push(btn(rename,()=>renameItem(x)))
  if(writable&&sameScope)out.push(btn(move,()=>destination(xs,'move',move)))
  out.push(btn(duplicate,()=>destination(xs,'copy',duplicate)),btn(fav?'取消收藏|Unfavorite|解除':views.favorites,()=>act(fav?'unfavorite':'favorite')))
@@ -708,11 +721,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if((kind==='image'||kind==='video')&&!trash){const thumb=img(content(x,'thumbnail'));thumb.loading='lazy';thumb.onerror=()=>thumb.remove();e.append(thumb)}
  return e
  }
- const cols:Data={size:labels.size,updatedAt:labels.updatedAt,kind:'类型|Type|種類',createdAt:labels.createdAt,permission:labels.permission}
- const widths:Data={size:85,updatedAt:145,createdAt:145,kind:85,permission:85}
+ const cols:Data={size:labels.size,updatedAt:labels.updatedAt,kind:'类型|Type|種類',createdAt:labels.createdAt,permission:labels.permission,ownerName:labels.ownerName,sharedAt:labels.sharedAt}
+ const pickableCols=['size','updatedAt','kind','createdAt','permission']
+ const widths:Data={size:85,updatedAt:145,createdAt:145,kind:85,permission:85,ownerName:120,sharedAt:145}
  const defaults=['size','updatedAt']
  const stored=pref('columns')
- let chosen:string[]=Array.isArray(stored)?stored.filter(k=>Object.hasOwn(cols,k)):defaults.slice()
+ let chosen:string[]=Array.isArray(stored)?stored.filter(k=>pickableCols.includes(k)):defaults.slice()
  function columns(){
  const box=div()
  const update=()=>{
@@ -720,7 +734,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  const render=()=>{
  box.replaceChildren()
- for(const k of [...chosen,...Object.keys(cols).filter(k=>!chosen.includes(k))]){
+ for(const k of [...chosen,...pickableCols.filter(k=>!chosen.includes(k))]){
  const cb=input(k,'checkbox',chosen.includes(k)),i=chosen.indexOf(k)
  cb.onchange=()=>{chosen=cb.checked?[...chosen,k]:chosen.filter(c=>c!==k);update()}
  const move=(j:number)=>{chosen.splice(i,1);chosen.splice(j,0,k);update()}
@@ -815,10 +829,13 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const shareTxt=shareStatusText(target,enriched)
   const linkTxt=linkStatusText(target,enriched)
   const hashVal=target.kind==='file'?String((enriched?.hash??target.hash)||'').trim():''
+  const isSharedTarget=Boolean(enriched?.sharedWithMe||(target.permission&&target.permission!=='owner')||target.shareRootId)
   const paneFacts:Data={
    itemType:t(kindLabels[category(target)]||category(target)),
    size:target.kind==='file'?target.size:null,
    location:loc||null,
+   ownerName:isSharedTarget?(enriched?.ownerName||target.ownerName||currentFolder?.ownerName||null):null,
+   sharedAt:isSharedTarget?(enriched?.sharedAt||target.sharedAt||currentFolder?.sharedAt||null):null,
    createdAt:target.createdAt||null,
    createdByName:enriched?.createdByName||null,
    updatedAt:target.updatedAt||null,
@@ -961,17 +978,32 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  table.className='table'+(grid?' grid':'')+(selecting?' selecting':'')
  table.replaceChildren()
  let room=(area.clientWidth||760)-345
- const shown=(home?chosen:page==='shared'?['permission','updatedAt']:defaults).filter(k=>(room-=widths[k])>=0)
+ const shown=(home?chosen:page==='shared'?['ownerName','permission','sharedAt']:defaults).filter(k=>(room-=widths[k])>=0)
  table.style.setProperty('--cols',shown.map(k=>widths[k]+'px').join(' ')||'')
  table.style.setProperty('--layout',['32px','48px','minmax(105px,1fr)',...shown.map(k=>widths[k]+'px'),'44px'].join(' '))
- const column=(k:string,x:Entry)=>k==='size'?x.kind==='folder'?'—':size(x.size):k==='updatedAt'?date(x.deletedAt||x.updatedAt):k==='createdAt'?date(x.createdAt):k==='permission'?permLabel(x.permission):t(kindLabels[category(x)]||category(x))
+ const column=(k:string,x:Entry)=>k==='size'?x.kind==='folder'?'—':size(x.size):k==='updatedAt'?date(x.deletedAt||x.updatedAt):k==='createdAt'?date(x.createdAt):k==='sharedAt'?date(x.sharedAt||x.updatedAt):k==='ownerName'?(x.ownerName||'—'):k==='permission'?permLabel(x.permission):t(kindLabels[category(x)]||category(x))
+ const sharedMarkBadge=(x:Entry)=>{
+  if(trash||x.kind!=='folder'||(x.permission&&x.permission!=='owner')||typeof x.shareCount!=='number'||x.shareCount<=0)return null
+  const n=x.shareCount,l=lang()
+  const shortTxt=l==='en'?`⇄ Shared · ${n}`:l==='ja'?`⇄ 共有 · ${n}`:`⇄ 共享 · ${n}`
+  const fullTxt=l==='en'?`Shared in-site with ${n} member(s)`:l==='ja'?`${n} 人のユーザーとサイト内共有中`:`已站内共享给 ${n} 位成员`
+  const badge=h('span','sharedMark')
+  badge.title=fullTxt
+  const vis=h('span','',shortTxt);vis.setAttribute('aria-hidden','true')
+  const sr=h('span','srOnly',fullTxt)
+  badge.append(vis,sr)
+  return badge
+ }
  if(visible.length&&!grid)table.append(h('div','fileRow heading',wrapCheck(all),h('span',''),t(labels.name),...shown.map(k=>h('span','desktop',t(cols[k]))),home&&btn('⚙',columns,'icon','列设置|Columns|列の設定')))
  visible.forEach((x,i)=>{
   const isSelected=selected.has(x),isCurrent=target===x,mobilePicking=selecting&&(isMobile()||touchMode)
   const cb=input('selected','checkbox',isSelected);cb.setAttribute('aria-label',t('选择|Select|選択')+' '+x.name)
   const cbWrap=wrapCheck(cb)
-  const caption=(x.kind==='file'?size(x.size)+' · ':'')+date(x.deletedAt||x.updatedAt)
+  const caption=page==='shared'
+   ?[x.ownerName,permLabel(x.permission),date(x.sharedAt||x.updatedAt)].filter(Boolean).join(' · ')
+   :(x.kind==='file'?size(x.size)+' · ':'')+date(x.deletedAt||x.updatedAt)
   const loc=search?entryLocation(x):''
+  const shBadge=sharedMarkBadge(x)
   const name=btn('',()=>{
    if(isSelecting()&&(isMobile()||touchMode)){toggleSelection(x,i,'name');return}
    open(x)
@@ -982,7 +1014,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   const pathMeta=loc?h('small','muted ellipsis entryPath',h('span','srOnly',t('位置：|Location: |場所：')),loc):null
   const mobileMeta=h('small','mobile muted',isSelected?h('span','selectChip','✓ '+t('已选|Selected|選択中')):null,caption)
-  name.append(h('span','ellipsis',(x.favorite?'★ ':'')+x.name),...(pathMeta?[pathMeta]:[]),mobileMeta)
+  const nameLine=shBadge?h('span','nameLine',h('span','ellipsis',(x.favorite?'★ ':'')+x.name),shBadge):h('span','ellipsis',(x.favorite?'★ ':'')+x.name)
+  name.append(nameLine,...(pathMeta?[pathMeta]:[]),mobileMeta)
   const moreBtn=btn('•••',()=>menu(x,moreBtn),'icon rowAction',detail)
   moreBtn.dataset.rowAction='1'
   moreBtn.addEventListener('pointerdown',e=>e.stopPropagation())
@@ -1076,7 +1109,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const k=sort.value
  const needle=filterText.toLowerCase()
  visible=items.filter(x=>x.name.toLowerCase().includes(needle)&&(!type.value||type.value===category(x)||(type.value==='doc'&&['text','pdf','office'].includes(category(x)))||(type.value==='video'&&/\.ts$/i.test(x.name))))
- if(page!=='recent'&&k!=='rank')visible.sort((a,b)=>Number(b.kind==='folder')-Number(a.kind==='folder')||(desc?-1:1)*(k==='size'?a.size-b.size:String(a[k]).localeCompare(String(b[k]),lang(),{numeric:true})))
+ if(page!=='recent'&&k!=='rank')visible.sort((a,b)=>Number(b.kind==='folder')-Number(a.kind==='folder')||(desc?-1:1)*(k==='size'?a.size-b.size:k==='sharedAt'?String(a.sharedAt||a.updatedAt||'').localeCompare(String(b.sharedAt||b.updatedAt||'')):String(a[k]??'').localeCompare(String(b[k]??''),lang(),{numeric:true})))
  selected.clear()
  if(preserve&&prevSelectedIds){
   for(const y of visible)if(prevSelectedIds.has(y.id))selected.add(y)
@@ -1133,7 +1166,34 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   currentFolder=r.current
   currentCrumbs=r.breadcrumbs||[]
   clearDetails()
-  readonlyBanner.hidden=!isReadOnlyDir()
+  if(page==='shared'){
+   readonlyBanner.replaceChildren(h('span','wrap',t('「与我共享」中的文件夹不占用您的个人配额；上传至他人可写共享文件夹的内容计入该文件夹所有者的配额。|Folders shared with you do not use your personal quota; uploads into a writable shared folder count toward the folder owner’s quota.|「共有された項目」のフォルダはご自身の容量を消費しません。書き込み可能な共有フォルダへのアップロードはフォルダ所有者の容量に計上されます。')))
+   readonlyBanner.hidden=false
+  }else if(home&&currentFolder?.shareRootId){
+   const own=currentFolder.ownerName||''
+   const l=lang()
+   const barMsg=isReadOnlyDir()
+    ?(own
+      ?(l==='en'?`Shared by ${own} (Read-only) — creating, uploading, and modifying are disabled.`:l==='ja'?`${own} から共有（読取専用）— 作成・アップロード・変更はできません。`:`由「${own}」共享（只读）— 当前共享文件夹为只读，无法新建、上传或修改。`)
+      :t(readOnlyDirText))
+    :(own
+      ?(l==='en'?`Shared by ${own} (Read & write) — uploads here count toward the folder owner’s quota.`:l==='ja'?`${own} から共有（読み書き可能）— ここへのアップロードはフォルダ所有者の容量に計上されます。`:`由「${own}」共享（读写）— 在此上传的内容计入该文件夹所有者的配额。`)
+      :t('共享文件夹（读写）— 在此上传的内容计入该文件夹所有者的配额。|Shared folder (Read & write) — uploads here count toward the folder owner’s quota.|共有フォルダ（読み書き可能）— ここへのアップロードはフォルダ所有者の容量に計上されます。'))
+   const leaveCur=currentFolder.id===currentFolder.shareRootId&&currentFolder.shareId
+    ?btn(leaveShareLabel,()=>{
+     const cf=currentFolder!
+     ask(leaveShareLabel,leaveShareConfirm(cf.name),async()=>{
+      await leaveShare(cf.id,cf.shareId)
+      go('shared')
+     })
+    },'outline')
+    :null
+   readonlyBanner.replaceChildren(h('span','wrap',barMsg),...(leaveCur?[leaveCur]:[]))
+   readonlyBanner.hidden=false
+  }else{
+   readonlyBanner.replaceChildren()
+   readonlyBanner.hidden=true
+  }
   if(newFolderBtn){newFolderBtn.hidden=isReadOnlyDir();newFolderBtn.disabled=isReadOnlyDir()}
   emitFolderState()
   items=r.items||[]
@@ -1148,7 +1208,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    incompleteBanner.hidden=true
    incompleteBanner.replaceChildren()
   }
-  crumb.replaceChildren(link(root,home?'files':arg?page+'/'+id(arg):page))
+  const inSharedDir=home&&Boolean(currentFolder?.shareRootId)
+  crumb.replaceChildren(link(inSharedDir?views.shared:root,inSharedDir?'shared':home?'files':arg?page+'/'+id(arg):page))
   for(const c of r.breadcrumbs||[])if(c.id)crumb.append('›',link(c.name,'files/'+id(c.id)))
   if(fallbackName)crumb.append('›',h('strong','',fallbackName))
   if(search)crumb.append(arg)

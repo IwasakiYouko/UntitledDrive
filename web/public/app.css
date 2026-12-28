@@ -187,6 +187,10 @@ footer button{font-size:12px;color:var(--text-2)}
 .fileRow.selected{background:var(--selected);box-shadow:inset 4px 0 var(--primary);outline:1px solid var(--primary);outline-offset:-1px}
 .fileRow.pressing{background:var(--hover);transform:scale(.99)}
 .filename,.fileRow.selected .filename{text-align:left;color:var(--text);padding-inline:0;font-weight:400;min-width:0;width:100%}
+.nameLine{display:flex;align-items:center;gap:6px;min-width:0;max-width:100%}
+.nameLine>.ellipsis{min-width:0;flex:0 1 auto}
+.sharedMark{display:inline-flex;align-items:center;gap:3px;padding:1px 7px;border-radius:var(--r-pill);background:var(--selected);color:var(--primary);border:1px solid var(--border);font-size:11px;font-weight:500;line-height:1.4;white-space:nowrap;flex:none}
+.fileRow.selected .sharedMark{background:var(--surface);border-color:var(--primary)}
 .entryPath{display:block;font-size:12px;line-height:1.35;margin-top:2px}
 .fileIcon{width:40px;height:40px;position:relative;display:grid;place-items:center;font-size:20px;color:var(--ft-doc);background:var(--surface-sunken);border-radius:8px}
 .fileIcon.pdf,.fileIcon.zip{font-size:12px;color:var(--danger)}
@@ -231,7 +235,12 @@ footer button{font-size:12px;color:var(--text-2)}
 .toast.toastAction{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 14px}
 .toast.toastAction .wrap{flex:1 1 180px}
 .toastBtn{min-height:44px;flex:none;color:var(--primary)}
-.readonlyBar{padding:8px 12px;margin-bottom:8px;border:var(--line);border-left:4px solid var(--border-strong);border-radius:var(--r-ctl);background:var(--surface-sunken);color:var(--text-2);font-size:13px}
+.readonlyBar{padding:8px 12px;margin-bottom:8px;border:var(--line);border-left:4px solid var(--border-strong);border-radius:var(--r-ctl);background:var(--surface-sunken);color:var(--text-2);font-size:13px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.readonlyBar button{min-height:44px}
+.shareManageSection{gap:10px}
+.shareCardMeta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;color:var(--text-2);font-size:13px}
+.shareCardHead{align-items:center;justify-content:space-between;gap:8px}
+.shareCardHead button{min-height:44px}
 .searchWarn{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px}
 .shareSection{padding-top:12px;border-top:var(--line);gap:10px}
 .shareSection button,.shareItem button{min-height:44px}
