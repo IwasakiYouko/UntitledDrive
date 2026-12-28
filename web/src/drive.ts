@@ -8,7 +8,7 @@ import {
   field, img, title, hint, t, lang, state, toast, actionToast, fail, message, load, modal,
   ask, facts, date, size, footer, pref, prefs, labels,
   save, remove, retry, closeText, empty, refresh,
-  views, category, downloadText, lazyChunk, notifSync, imeEvent, trackIme, entryLocation, copyStrict, statusName, type Action, type Child
+  views, category, downloadText, lazyChunk, notifSync, isCursorId, cursorGreater, fileReasonPriority, imeEvent, trackIme, entryLocation, copyStrict, statusName, type Action, type Child
 } from './ui'
 
 import type {AudioPlaylistLoader} from './media'
@@ -617,8 +617,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  bottomSpacer.setAttribute('aria-hidden','true');bottomSpacer.setAttribute('role','presentation')
  let filterText=''
  let mountedOnce=false,initialLoading=false,listGen=0
- let refreshInFlight=false,queuedRefresh=false,queuedReason='',refreshCtrl:AbortController|null=null,fetchCtrl:AbortController|null=null
- let queuedAcks:Array<(ok:boolean)=>void>=[]
+ type RefreshAckEntry={targetCursor:string;resync:boolean;fn:(ok:boolean,appliedCursor?:string)=>void}
+ type PendingRefresh={reason:string;resync:boolean;targetCursor:string;hasOpaque:boolean;acks:RefreshAckEntry[]}
+ let refreshInFlight=false,refreshCtrl:AbortController|null=null,fetchCtrl:AbortController|null=null
+ let pendingRefresh:PendingRefresh|null=null
+ let refreshTimer=0,refreshRetryTimer=0,refreshErrCount=0,unsatisfiedCursorRetries=0,needsOnlineRefresh=false
  let pageCursor='',pageHasMore=false,loadingMore=false,loadMoreErr=''
  let loadMoreCtrl:AbortController|null=null
  let filterExtra:Entry[]=[],filterCursor='',filterHasMore=false,filterLoading=false,filterErr='',filterChecked=false
@@ -835,7 +838,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }),'danger'))
  }
  if(one&&more)out.unshift(btn('打开|Open|開く',()=>open(x)))
- if(one&&(!x.permission||x.permission==='owner')&&!x.shareRootId)out.push(btn(shareText,()=>openShare(x,()=>void silentRefresh('share'))))
+ if(one&&(!x.permission||x.permission==='owner')&&!x.shareRootId)out.push(btn(shareText,()=>openShare(x,()=>scheduleSilentRefresh({reason:'share',opaque:true}))))
  if(one&&writable)out.push(btn(rename,()=>renameItem(x)))
  if(writable&&sameScope)out.push(btn(move,()=>destination(xs,'move',move)))
  out.push(btn(duplicate,()=>destination(xs,'copy',duplicate)),btn(fav?'取消收藏|Unfavorite|解除':views.favorites,()=>act(fav?'unfavorite':'favorite')))
@@ -1829,9 +1832,39 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   apply(preserve)
   return true
  }
- const flushAcks=(list:Array<(ok:boolean)=>void>,ok:boolean)=>{for(const fn of list){try{fn(ok)}catch{}}}
+ const flushAckEntries=(entries:RefreshAckEntry[],ok:boolean,appliedCursor='')=>{for(const a of entries){try{a.fn(ok,appliedCursor||undefined)}catch{}}}
+ const cancelRefreshTimers=()=>{
+  if(refreshTimer){clearTimeout(refreshTimer);refreshTimer=0}
+  if(refreshRetryTimer){clearTimeout(refreshRetryTimer);refreshRetryTimer=0}
+ }
+ const isUrgentRefresh=(p:PendingRefresh)=>p.resync||p.reason==='revoke'||p.reason==='share'
+ const refreshCoalesceDelay=()=>home&&(items.length>FOLDER_PAGE_SIZE||isFilterTailActive())?400:150
+ const mergePendingRefresh=(req:{reason?:string;resync?:boolean;targetCursor?:string;opaque?:boolean;ack?:(ok:boolean,appliedCursor?:string)=>void})=>{
+  const cleanCur=isCursorId(req.targetCursor)?req.targetCursor:''
+  const reason=req.reason||'change'
+  const resync=Boolean(req.resync)
+  const isOpaque=Boolean(req.opaque)||(!cleanCur&&!resync)
+  if(!pendingRefresh){
+   pendingRefresh={reason,resync,targetCursor:cleanCur,hasOpaque:isOpaque,acks:req.ack?[{targetCursor:cleanCur,resync,fn:req.ack}]:[]}
+   return
+  }
+  if(fileReasonPriority(reason)>fileReasonPriority(pendingRefresh.reason))pendingRefresh.reason=reason
+  if(resync)pendingRefresh.resync=true
+  if(isOpaque)pendingRefresh.hasOpaque=true
+  if(cleanCur&&cursorGreater(cleanCur,pendingRefresh.targetCursor))pendingRefresh.targetCursor=cleanCur
+  if(req.ack)pendingRefresh.acks.push({targetCursor:cleanCur,resync,fn:req.ack})
+ }
+ const clearCoveredPending=(appliedCursor:string)=>{
+  if(!pendingRefresh||!appliedCursor)return
+  if(!pendingRefresh.hasOpaque&&!pendingRefresh.resync&&pendingRefresh.reason!=='revoke'&&pendingRefresh.reason!=='share'&&pendingRefresh.targetCursor&&!cursorGreater(pendingRefresh.targetCursor,appliedCursor)){
+   const covered=pendingRefresh
+   pendingRefresh=null
+   cancelRefreshTimers()
+   flushAckEntries(covered.acks,true,appliedCursor)
+  }
+ }
  const folderParams=(cursor=''):Record<string,string>=>home?{sort:sort.value,order:desc?'desc':'asc',limit:String(FOLDER_PAGE_SIZE),...(cursor?{cursor}:{})}:filters
- signal.addEventListener('abort',()=>{clearDetails();resetFilterTail();listGen++;queuedRefresh=false;const dropped=queuedAcks;queuedAcks=[];flushAcks(dropped,false);refreshCtrl?.abort();refreshCtrl=null;fetchCtrl?.abort();fetchCtrl=null;loadMoreCtrl?.abort();loadMoreCtrl=null})
+ signal.addEventListener('abort',()=>{clearDetails();resetFilterTail();cancelRefreshTimers();listGen++;const dropped=pendingRefresh?.acks||[];pendingRefresh=null;flushAckEntries(dropped,false);refreshCtrl?.abort();refreshCtrl=null;fetchCtrl?.abort();fetchCtrl=null;loadMoreCtrl?.abort();loadMoreCtrl=null})
  const fetchFilterTail=async(append:boolean)=>{
   if(!isFilterTailActive()||initialLoading||refreshInFlight||signal.aborted)return
   if(append&&(!filterHasMore||!filterCursor||filterLoading))return
@@ -1953,15 +1986,20 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const fetchFiles=async()=>{
   if(signal.aborted)return
   const gen=++listGen
+  cancelRefreshTimers()
   fetchCtrl?.abort()
   refreshCtrl?.abort()
   loadMoreCtrl?.abort();loadMoreCtrl=null
   resetFilterTail()
   hideStaleNotice()
+  refreshErrCount=0;unsatisfiedCursorRetries=0;needsOnlineRefresh=false
+  const preFetchAcks=pendingRefresh?pendingRefresh.acks:[]
+  pendingRefresh=null
   pageCursor='';pageHasMore=false;loadingMore=false;loadMoreErr=''
   const ctrl=new AbortController()
   fetchCtrl=ctrl
   initialLoading=true
+  let settledPreAcks=false
   area.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   try{
    const r=await files(parent,folderParams(),ctrl.signal)
@@ -1987,22 +2025,34 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      })
     }
    }
+   const appliedCursor=isCursorId(r.changeCursor)?String(r.changeCursor):''
+   const satisfied:RefreshAckEntry[]=[],unsatisfied:RefreshAckEntry[]=[]
+   for(const a of preFetchAcks){
+    if(a.resync||!a.targetCursor||!cursorGreater(a.targetCursor,appliedCursor))satisfied.push(a)
+    else unsatisfied.push(a)
+   }
+   settledPreAcks=true
+   flushAckEntries(satisfied,true,appliedCursor)
    if(state.user?.id&&r.changeCursor!=null)notifSync.noteListingCursor(state.user.id,r.changeCursor,true)
+   for(const u of unsatisfied)mergePendingRefresh({reason:'change',resync:u.resync,targetCursor:u.targetCursor,ack:u.fn})
+   clearCoveredPending(appliedCursor)
   }catch(e){
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen)return
    if(e instanceof DOMException&&e.name==='AbortError')return
    const navFallback=trash&&parent&&e instanceof ApiError&&(e.status===403||e.status===404)?[btn(views.shared,()=>go('shared'),'outline'),btn(labels.trash,()=>go('trash'),'outline')]:[]
    area.replaceChildren(h('div','error',message(e)),row(btn(retry,()=>fetchFiles()),...navFallback))
   }finally{
+   if(!settledPreAcks)flushAckEntries(preFetchAcks,false)
    if(fetchCtrl===ctrl){
     fetchCtrl=null
     initialLoading=false
-    if(queuedRefresh&&!signal.aborted){
-     const nextReason=queuedReason
-     const nextAcks=queuedAcks
-     queuedRefresh=false;queuedReason='';queuedAcks=[]
-     if(mountedOnce)queueMicrotask(()=>{void silentRefresh(nextReason,nextAcks)})
-     else flushAcks(nextAcks,false)
+    if(pendingRefresh&&!signal.aborted){
+     if(mountedOnce)queueMicrotask(()=>{drainPendingIfReady(false)})
+     else{
+      const dropped=pendingRefresh.acks
+      pendingRefresh=null
+      flushAckEntries(dropped,false)
+     }
     }else if(mountedOnce&&!signal.aborted&&isFilterTailActive()&&!filterChecked&&!filterLoading&&!filterErr&&!filterTimer){
      queueMicrotask(()=>{void fetchFilterTail(false)})
     }
@@ -2010,32 +2060,30 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
  }
  fetchFilesFn=fetchFiles
- const silentRefresh=async(reason='',acks:Array<(ok:boolean)=>void>=[])=>{
-  if(signal.aborted){flushAcks(acks,false);return}
-  if(initialLoading){
-   queuedRefresh=true
-   if(reason==='revoke'||!queuedReason)queuedReason=reason
-   if(acks.length)queuedAcks.push(...acks)
+ const runSilentRefresh=async(req:PendingRefresh)=>{
+  if(signal.aborted){flushAckEntries(req.acks,false);return}
+  if(initialLoading||refreshInFlight){
+   mergePendingRefresh({reason:req.reason,resync:req.resync,targetCursor:req.targetCursor,opaque:req.hasOpaque})
+   for(const a of req.acks)pendingRefresh?.acks.push(a)
    return
   }
   if(!mountedOnce||!table.isConnected){
-   void fetchFiles().then(()=>flushAcks(acks,mountedOnce&&!signal.aborted),()=>flushAcks(acks,false))
-   return
-  }
-  if(refreshInFlight){
-   queuedRefresh=true
-   if(reason==='revoke'||!queuedReason)queuedReason=reason
-   if(acks.length)queuedAcks.push(...acks)
+   mergePendingRefresh({reason:req.reason,resync:req.resync,targetCursor:req.targetCursor,opaque:req.hasOpaque})
+   for(const a of req.acks)pendingRefresh?.acks.push(a)
+   void fetchFiles()
    return
   }
   refreshInFlight=true
+  cancelRefreshTimers()
   loadMoreCtrl?.abort();loadMoreCtrl=null;loadingMore=false
   filterCtrl?.abort();filterCtrl=null;filterLoading=false
   if(filterTimer){clearTimeout(filterTimer);filterTimer=0}
   const gen=++listGen
   const ctrl=new AbortController()
   refreshCtrl=ctrl
-  let succeeded=false
+  let acksSettled=false
+  let pausedDeep=false
+  let transientErr=false
   try{
    const loadedPages=home?Math.max(1,Math.ceil(items.length/FOLDER_PAGE_SIZE)):1
    const capItems=SILENT_REFRESH_MAX_PAGES*FOLDER_PAGE_SIZE
@@ -2099,8 +2147,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      area.scrollTop=st;area.scrollLeft=sl
      renderVirtualRows(true)
     }
-    if(state.user?.id&&firstPage.changeCursor!=null)notifSync.noteListingCursor(state.user.id,firstPage.changeCursor,false)
-    succeeded=true
+    // Deliberately do NOT advance change cursor: items were NOT refreshed, so unprocessed cursor must not be skipped.
+    pausedDeep=true
+    acksSettled=true
+    flushAckEntries(req.acks,false)
+    if(pendingRefresh&&!isUrgentRefresh(pendingRefresh)){
+     const skipped=pendingRefresh.acks
+     pendingRefresh=null
+     flushAckEntries(skipped,false)
+    }
     return
    }
    const pagesToKeep=home?Math.max(1,Math.min(SILENT_REFRESH_MAX_PAGES,loadedPages)):1
@@ -2221,32 +2276,94 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      }
     }
    }
+   const appliedCursor=isCursorId(r.changeCursor)?String(r.changeCursor):''
+   const satisfied:RefreshAckEntry[]=[],unsatisfied:RefreshAckEntry[]=[]
+   for(const a of req.acks){
+    if(req.resync||a.resync||!a.targetCursor||!cursorGreater(a.targetCursor,appliedCursor))satisfied.push(a)
+    else unsatisfied.push(a)
+   }
+   acksSettled=true
+   refreshErrCount=0
+   needsOnlineRefresh=false
+   flushAckEntries(satisfied,true,appliedCursor)
    if(state.user?.id&&r.changeCursor!=null)notifSync.noteListingCursor(state.user.id,r.changeCursor,false)
-   succeeded=true
+   if(unsatisfied.length){
+    if(unsatisfiedCursorRetries<2){
+     unsatisfiedCursorRetries++
+     for(const u of unsatisfied)mergePendingRefresh({reason:req.reason,resync:u.resync,targetCursor:u.targetCursor,ack:u.fn})
+    }else{
+     unsatisfiedCursorRetries=0
+     flushAckEntries(unsatisfied,false)
+    }
+   }else{
+    unsatisfiedCursorRetries=0
+   }
+   clearCoveredPending(appliedCursor)
   }catch(e){
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen)return
    if(e instanceof DOMException&&e.name==='AbortError')return
    if(e instanceof ApiError&&(e.status===403||e.status===404)&&(home||trash)&&parent){
-    succeeded=true
-    const wasShared=Boolean(currentFolder?.shareRootId)||reason==='revoke'
+    acksSettled=true
+    flushAckEntries(req.acks,true)
+    const wasShared=Boolean(currentFolder?.shareRootId)||req.reason==='revoke'
     toast(t(wasShared?'此共享文件夹的访问权限已被取消或已不可访问|Access to this shared folder was revoked or it is no longer available|この共有フォルダへのアクセス権が取り消されたか、利用できなくなりました':'当前文件夹已不存在或已不可访问|This folder is no longer available|このフォルダは存在しないか、利用できなくなりました'),true)
     go(wasShared?'shared':'files')
+    return
    }
+   if(!(e instanceof ApiError&&e.status===401))transientErr=true
   }finally{
-   flushAcks(acks,succeeded)
+   if(!acksSettled)flushAckEntries(req.acks,false)
    if(refreshCtrl===ctrl){
     refreshCtrl=null
     refreshInFlight=false
    }
-   if(!refreshInFlight&&queuedRefresh&&!signal.aborted){
-    const nextReason=queuedReason
-    const nextAcks=queuedAcks
-    queuedRefresh=false;queuedReason='';queuedAcks=[]
-    void silentRefresh(nextReason,nextAcks)
-   }else if(!refreshInFlight&&!signal.aborted&&isFilterTailActive()&&!filterChecked&&!filterLoading&&!filterErr&&!filterTimer){
-    scheduleFilterTail()
+   if(!refreshInFlight&&!signal.aborted){
+    if(transientErr&&mountedOnce&&table.isConnected){
+     if(typeof navigator!=='undefined'&&navigator.onLine===false){
+      needsOnlineRefresh=true
+     }else if(refreshErrCount<3&&!refreshRetryTimer){
+      const delay=1500*(2**refreshErrCount)
+      refreshErrCount++
+      mergePendingRefresh({reason:req.reason,resync:req.resync,targetCursor:req.targetCursor,opaque:req.hasOpaque})
+      refreshRetryTimer=window.setTimeout(()=>{
+       refreshRetryTimer=0
+       drainPendingIfReady(true)
+      },delay)
+     }
+    }else if(pendingRefresh){
+     drainPendingIfReady(false)
+    }else if(!pausedDeep&&isFilterTailActive()&&!filterChecked&&!filterLoading&&!filterErr&&!filterTimer){
+     scheduleFilterTail()
+    }
    }
   }
+ }
+ function drainPendingIfReady(immediate=false){
+  if(signal.aborted||initialLoading||refreshInFlight||!pendingRefresh)return
+  if(!mountedOnce||!table.isConnected){
+   void fetchFiles()
+   return
+  }
+  if(immediate||isUrgentRefresh(pendingRefresh)){
+   cancelRefreshTimers()
+   const next=pendingRefresh
+   pendingRefresh=null
+   void runSilentRefresh(next)
+   return
+  }
+  if(refreshTimer)return
+  refreshTimer=window.setTimeout(()=>{
+   refreshTimer=0
+   drainPendingIfReady(true)
+  },refreshCoalesceDelay())
+ }
+ function scheduleSilentRefresh(req:{reason?:string;resync?:boolean;targetCursor?:string;opaque?:boolean;ack?:(ok:boolean,appliedCursor?:string)=>void}){
+  if(signal.aborted){
+   if(req.ack){try{req.ack(false)}catch{}}
+   return
+  }
+  mergePendingRefresh(req)
+  drainPendingIfReady(false)
  }
  void fetchFiles()
  table.addEventListener('click',e=>{
@@ -2300,15 +2417,27 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  observer.observe(area);signal.addEventListener('abort',()=>observer.disconnect())
  }
  window.addEventListener('fileschanged',ev=>{
-  const d=(ev as CustomEvent<{uid?:string;remote?:boolean;reason?:string;handled?:boolean;ack?:(ok:boolean)=>void}>).detail
+  const d=(ev as CustomEvent<{uid?:string;remote?:boolean;resync?:boolean;reason?:string;source?:string;targetCursor?:string;parentId?:string;handled?:boolean;ack?:(ok:boolean,appliedCursor?:string)=>void}>).detail
   if(d?.uid&&d.uid!==state.user?.id)return
   if(d)d.handled=true
   if(!d?.remote&&state.user?.id)notifSync.broadcastFilesChanged(state.user.id)
-  void silentRefresh(d?.reason||'',d?.ack?[d.ack]:[])
+  if(!d?.remote&&home&&typeof d?.parentId==='string'&&d.parentId!==parent)return
+  scheduleSilentRefresh({
+   reason:d?.reason||'',
+   resync:Boolean(d?.resync),
+   targetCursor:typeof d?.targetCursor==='string'?d.targetCursor:'',
+   opaque:!d?.remote,
+   ack:d?.ack
+  })
  },{signal})
  const retryIfUnmounted=()=>{
   if(signal.aborted)return
   if(!mountedOnce&&!initialLoading){void fetchFiles();return}
+  if(needsOnlineRefresh){
+   needsOnlineRefresh=false
+   refreshErrCount=0
+   scheduleSilentRefresh({reason:'change',opaque:true})
+  }
   if(isFilterTailActive()&&filterErr&&!filterLoading){filterErr='';renderPager();void fetchFilterTail(filterChecked)}
   else if(home&&!filterText&&pageHasMore&&loadMoreErr&&!loadingMore){loadMoreErr='';renderPager();maybePrefetch()}
  }

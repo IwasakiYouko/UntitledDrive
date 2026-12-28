@@ -34,8 +34,8 @@ function recoveredCompletedMessage(fileName:string):string{
  return '该文件已完成上传并保存（无需重复上传）。'
 }
 
-function notifyUploadFilesChanged(uid?:string){
- const detail:{uid?:string;handled:boolean}={uid,handled:false}
+function notifyUploadFilesChanged(uid?:string,parentId?:string){
+ const detail:{uid?:string;parentId?:string;handled:boolean}={uid,handled:false,...(parentId!==undefined?{parentId}:{})}
  window.dispatchEvent(new CustomEvent('fileschanged',{detail}))
  if(!detail.handled&&uid)notifSync.broadcastFilesChanged(uid)
 }
@@ -1004,7 +1004,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
          setStatus('✓ '+t(done))
         }
         ops.replaceChildren(btn('×',()=>{line.remove();pruneTasksBox();syncDuplicateTaskLabels()},'icon',closeText))
-        notifyUploadFilesChanged(owner?.id)
+        notifyUploadFilesChanged(owner?.id,parent)
         return
        }
        if(res.outcome==='unconfirmed'){
@@ -1088,7 +1088,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       cleanupTask()
      }
      if(!silent)toast(res.message)
-     notifyUploadFilesChanged(owner?.id)
+     notifyUploadFilesChanged(owner?.id,parent)
      return res
     }
     cancelling=false;cancelled=false;running=false;paused=true;waitingOnline=false;cancelPending=true;onlinePrompted=false
@@ -1404,7 +1404,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      setStatus('✓ '+t(done))
     }
     ops.replaceChildren(btn('×',()=>{line.remove();pruneTasksBox();syncDuplicateTaskLabels()},'icon',closeText))
-    notifyUploadFilesChanged(owner?.id)
+    notifyUploadFilesChanged(owner?.id,parent)
    }catch(e){
     if(seq===runSeq){running=false;controller=null;clearBackoffWaiter()}
     if(!alive(seq))return

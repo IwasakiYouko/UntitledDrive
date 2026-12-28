@@ -788,15 +788,15 @@ interface NotifCrossTabMessage{
  itemId?:string
  ts:number
 }
-function isCursorId(raw:unknown):raw is string{
+export function isCursorId(raw:unknown):raw is string{
  return typeof raw==='string'&&/^[1-9]\d*$/.test(raw)
 }
-function cursorGreater(a:string,b:string){
+export function cursorGreater(a:string,b:string){
  if(!a)return false
  if(!b)return true
  return a.length!==b.length?a.length>b.length:a>b
 }
-function fileReasonPriority(reason:string){
+export function fileReasonPriority(reason:string){
  return reason==='revoke'?4:reason==='share'?3:reason==='change'?2:reason==='favorite'?1:0
 }
 function createNotificationSync(){
@@ -813,6 +813,7 @@ function createNotificationSync(){
  let lastKnownId=''
  let lastChangeId=''
  let lastDeliveredChangeId=''
+ let lastQueuedChangeId=''
  let lastListingCatchUpCursor=''
  let changeCursorReady=false
  let wasDisconnected=false
@@ -860,26 +861,40 @@ function createNotificationSync(){
  }
  const dispatchFilesChanged=(uid:string,detail:{remote:boolean;resync:boolean;reason:string;source:'sse'|'tab'|'poll';targetCursor?:string})=>{
   if(!uid||uid!==activeUid||state.user?.id!==uid)return
-  const targetCursor=detail.targetCursor||''
+  const targetCursor=isCursorId(detail.targetCursor)?detail.targetCursor:''
   let settled=false
-  const ack=(ok:boolean)=>{
+  const ack=(ok:boolean,appliedCursor?:string)=>{
    if(settled)return
    settled=true
    if(!ok||uid!==activeUid||state.user?.id!==uid)return
-   if(targetCursor){
-    if(detail.resync){changeCursorReady=true;lastChangeId=targetCursor}
-    else advanceChangeCursor(targetCursor)
-   }else if(detail.resync){
-    changeCursorReady=true;lastChangeId=''
+   const applied=isCursorId(appliedCursor)?appliedCursor:''
+   if(detail.resync){
+    if(applied){
+     changeCursorReady=true
+     lastChangeId=applied
+     if(cursorGreater(applied,lastDeliveredChangeId))lastDeliveredChangeId=applied
+    }else if(targetCursor){
+     changeCursorReady=true;lastChangeId=targetCursor
+    }else{
+     changeCursorReady=true;lastChangeId=''
+    }
+    return
    }
+   if(applied){
+    advanceChangeCursor(applied)
+    if(cursorGreater(applied,lastDeliveredChangeId))lastDeliveredChangeId=applied
+    return
+   }
+   if(targetCursor)advanceChangeCursor(targetCursor)
   }
-  const payload={uid,remote:detail.remote,resync:detail.resync,reason:detail.reason,source:detail.source,handled:false,ack}
+  const payload={uid,remote:detail.remote,resync:detail.resync,reason:detail.reason,source:detail.source,targetCursor,handled:false,ack}
   window.dispatchEvent(new CustomEvent('fileschanged',{detail:payload}))
   if(!payload.handled)ack(true)
  }
  const scheduleFileSync=(uid:string,reason:string,resync:boolean,source:'sse'|'tab'|'poll',targetCursor='')=>{
   if(!uid||uid!==activeUid||state.user?.id!==uid)return
   const cleanCursor=isCursorId(targetCursor)?targetCursor:''
+  if(cleanCursor&&cursorGreater(cleanCursor,lastQueuedChangeId))lastQueuedChangeId=cleanCursor
   if(!pendingFileSync){
    pendingFileSync={reason:reason||'change',resync,source,targetCursor:cleanCursor}
   }else{
@@ -893,12 +908,21 @@ function createNotificationSync(){
    if(fileReasonPriority(reason)>fileReasonPriority(pendingFileSync.reason))pendingFileSync.reason=reason
    pendingFileSync.source=source
   }
+  const urgent=pendingFileSync.resync||pendingFileSync.reason==='revoke'||pendingFileSync.reason==='share'
+  if(urgent){
+   if(fileCoalesceTimer){clearTimeout(fileCoalesceTimer);fileCoalesceTimer=0}
+   const next=pendingFileSync
+   pendingFileSync=null
+   dispatchFilesChanged(uid,{remote:true,resync:next.resync,reason:next.reason,source:next.source,targetCursor:next.targetCursor})
+   return
+  }
   if(fileCoalesceTimer)return
   fileCoalesceTimer=window.setTimeout(()=>{
    fileCoalesceTimer=0
    const next=pendingFileSync
    pendingFileSync=null
    if(!next)return
+   if(!next.resync&&next.reason!=='revoke'&&next.reason!=='share'&&next.targetCursor&&!cursorGreater(next.targetCursor,lastChangeId))return
    dispatchFilesChanged(uid,{remote:true,resync:next.resync,reason:next.reason,source:next.source,targetCursor:next.targetCursor})
   },200)
  }
@@ -1139,7 +1163,7 @@ function createNotificationSync(){
    const nextChangeId=isCursorId(d.latestChangeId)?d.latestChangeId:''
    if(nextChangeId&&cursorGreater(nextChangeId,lastDeliveredChangeId))lastDeliveredChangeId=nextChangeId
    const changesResync=d.changesResync===true
-   const needChangeCatchUp=!changesResync&&(d.changesMissed===true||(hadChangeBaseline&&nextChangeId!==prevChangeId))
+   const needChangeCatchUp=!changesResync&&(d.changesMissed===true||(hadChangeBaseline&&cursorGreater(nextChangeId,prevChangeId)))
    wasDisconnected=false
    failCount=0
    stopPolling()
@@ -1191,7 +1215,7 @@ function createNotificationSync(){
    const resync=d.resync===true
    const reason=typeof d.reason==='string'&&d.reason?d.reason:'change'
    const higherReason=Boolean(pendingFileSync&&fileReasonPriority(reason)>fileReasonPriority(pendingFileSync.reason))
-   if(resync||reason==='revoke'||higherReason||(newerThanConfirmed&&newerThanQueued)){
+   if(resync||reason==='revoke'||reason==='share'||higherReason||(newerThanConfirmed&&newerThanQueued)){
     scheduleFileSync(myUid,reason,resync,'sse',latestCursor)
    }
   })
@@ -1263,7 +1287,7 @@ function createNotificationSync(){
   void probeUnreadOnce(myUid,false)
   void syncChangesOnce(myUid,'poll',false).then(res=>{
    if(res==='changed'&&es&&myConn===connGen&&activeUid===myUid&&state.user?.id===myUid){
-    const afterKnown=pendingFileSync?.targetCursor||lastChangeId
+    const afterKnown=pendingFileSync?.targetCursor||(cursorGreater(lastQueuedChangeId,lastChangeId)?lastQueuedChangeId:lastChangeId)
     const latestDelivered=cursorGreater(lastDeliveredChangeId,beforeDelivered)?lastDeliveredChangeId:beforeDelivered
     if(afterKnown&&cursorGreater(afterKnown,latestDelivered)){
      wasDisconnected=true
@@ -1366,6 +1390,7 @@ function createNotificationSync(){
   lastKnownId=''
   lastChangeId=''
   lastDeliveredChangeId=''
+  lastQueuedChangeId=''
   lastListingCatchUpCursor=''
   lastVisibilityCheckAt=0
   changeCursorReady=false
