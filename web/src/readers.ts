@@ -375,6 +375,10 @@ function isAuthLoss(e:unknown){
  return e instanceof ApiError&&(e.status===401||e.status===404||e.status===410||e.status===429||(e.status===403&&e.code!=='ticket_expired'))
 }
 
+function isSubtitleAuthLoss(e:unknown){
+ return e instanceof ApiError&&(e.status===401||e.status===410||(e.status===403&&e.code!=='ticket_expired'))
+}
+
 function knownDuration(el:HTMLMediaElement):number{
  return Number.isFinite(el.duration)&&el.duration>0?el.duration:0
 }
@@ -436,25 +440,54 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  let runCtrl:AbortController|null=null,renewCtrl:AbortController|null=null,authCtrl:AbortController|null=null
  let subItems:SubtitleTrackItem[]=[],subSelect:HTMLSelectElement|null=null
  let subListCtrl:AbortController|null=null,subCtrl:AbortController|null=null
- let activeTrackEl:HTMLTrackElement|null=null,activeSubUrl='',activeSubId=''
+ let activeTrackEl:HTMLTrackElement|null=null,activeSubUrl='',activeSubId='',desiredSubId=''
+ let internalTrackChange=false
 
- const clearSubtitle=()=>{
-  subCtrl?.abort();subCtrl=null
-  for(let i=0;i<player.textTracks.length;i++)player.textTracks[i].mode='disabled'
-  activeTrackEl?.remove();activeTrackEl=null
+ const applyActiveSubtitle=()=>{
+  if(!desiredSubId||activeSubId!==desiredSubId||!activeTrackEl?.track)return
+  internalTrackChange=true
+  try{activeTrackEl.track.mode='showing'}finally{internalTrackChange=false}
+ }
+
+ const clearSubtitleTrack=()=>{
+  internalTrackChange=true
+  try{
+   for(let i=0;i<player.textTracks.length;i++)player.textTracks[i].mode='disabled'
+   activeTrackEl?.remove();activeTrackEl=null
+  }finally{
+   internalTrackChange=false
+  }
   if(activeSubUrl){URL.revokeObjectURL(activeSubUrl);activeSubUrl=''}
   activeSubId=''
+ }
+
+ const clearSubtitle=()=>{
+  desiredSubId=''
+  subCtrl?.abort();subCtrl=null
+  clearSubtitleTrack()
+ }
+
+ const onTextTrackChange=()=>{
+  if(disposed||revoked||starting||renewing||internalTrackChange||!hasLoadedMetadata||!desiredSubId||!activeTrackEl)return
+  const tr=activeTrackEl.track
+  if(tr&&tr.mode!=='showing'){
+   clearSubtitle()
+   if(subSelect)subSelect.value=''
+   announce(t('已关闭外挂字幕|Subtitles turned off|外部字幕をオフにしました'))
+  }
  }
 
  const loadSubtitle=async(subId:string)=>{
   if(disposed||revoked)return
   if(!subId){
    clearSubtitle()
+   if(subSelect)subSelect.value=''
    announce(t('已关闭外挂字幕|Subtitles turned off|外部字幕をオフにしました'))
    return
   }
   const item=subItems.find(it=>it.id===subId)
-  if(!item){clearSubtitle();return}
+  if(!item){clearSubtitle();if(subSelect)subSelect.value='';return}
+  desiredSubId=subId
   subCtrl?.abort()
   const ctrl=new AbortController()
   subCtrl=ctrl
@@ -462,26 +495,32 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    const subUrl=param(src('subtitle'),'subtitleId',subId).slice(base.length)
    const r=await response(subUrl,'GET',undefined,{},ctrl.signal)
    const vttText=await r.text()
-   if(disposed||revoked||subCtrl!==ctrl||ctrl.signal.aborted)return
-   clearSubtitle()
+   if(disposed||revoked||subCtrl!==ctrl||ctrl.signal.aborted||desiredSubId!==subId)return
+   if(!vttText.trimStart().startsWith('WEBVTT'))throw Error(t('字幕内容格式无效|Invalid subtitle content|字幕データの形式が無効です'))
+   clearSubtitleTrack()
    const blob=new Blob([vttText],{type:'text/vtt; charset=utf-8'})
    activeSubUrl=URL.createObjectURL(blob)
    const tr=document.createElement('track')
    tr.kind='subtitles'
    tr.label=item.label?`${item.label} (${(item.format||'vtt').toUpperCase()})`:item.name
    tr.src=activeSubUrl
-   tr.default=true
+   tr.addEventListener('load',()=>{if(!disposed&&!revoked&&activeTrackEl===tr&&desiredSubId===subId)applyActiveSubtitle()},{once:true})
    player.append(tr)
    activeTrackEl=tr
    activeSubId=subId
-   if(tr.track)tr.track.mode='showing'
+   applyActiveSubtitle()
    announce(t('已加载字幕：|Subtitle loaded: |字幕を読み込みました：')+item.name)
   }catch(e){
-   if(disposed||subCtrl!==ctrl||ctrl.signal.aborted)return
-   if(isAuthLoss(e)){clearSubtitle();if(subSelect)subSelect.value='';stopOnAuthLoss(e);return}
+   if(disposed||subCtrl!==ctrl||ctrl.signal.aborted||desiredSubId!==subId)return
+   if(isSubtitleAuthLoss(e)){clearSubtitle();if(subSelect)subSelect.value='';stopOnAuthLoss(e);return}
    clearSubtitle()
    if(subSelect)subSelect.value=''
-   toast(t('无法加载所选字幕：|Could not load subtitle: |字幕を読み込めませんでした：')+message(e),true)
+   const errMsg=t('无法加载所选字幕：|Could not load subtitle: |字幕を読み込めませんでした：')+message(e)
+   toast(errMsg,true)
+   announce(errMsg)
+   if(e instanceof ApiError&&e.status===404&&modes.value!=='hls'&&loadedOnce&&currentUrl){
+    void runAuthRecheck()
+   }
   }finally{
    if(subCtrl===ctrl)subCtrl=null
   }
@@ -548,6 +587,10 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   observedVersionId=nextVer
   activeFileKey=makeFileKey(nextVer)
   versionChangedNotice=true
+  if(desiredSubId||activeTrackEl){
+   clearSubtitle()
+   if(subSelect)subSelect.value=''
+  }
   resumeTime=0
   pendingRestoreTime=0
   pendingSavedResume=readSavedResume(activeFileKey)
@@ -679,6 +722,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   player.removeEventListener('timeupdate',onTimeUpdate)
   player.removeEventListener('durationchange',onDurationChange)
   player.removeEventListener('seeked',onSeeked)
+  player.textTracks?.removeEventListener('change',onTextTrackChange)
  }
 
  const stopOnAuthLoss=(e:unknown)=>{
@@ -1017,7 +1061,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     activeMetaSeq=version
     activeMetaUrl=expectedUrl
     player.playbackRate=rate
-    if(activeTrackEl?.track)activeTrackEl.track.mode='showing'
+    applyActiveSubtitle()
     applyLoadedResume(version,expectedUrl)
     if(shouldPlay)void player.play().catch(()=>{})
     scheduleRenew()
@@ -1307,7 +1351,8 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     announce(t('当前目录无匹配的同名字幕|No matching external subtitles|同名の外部字幕はありません'))
     return
    }
-   const idx=activeSubId?subItems.findIndex(it=>it.id===activeSubId):-1
+   const curSub=desiredSubId||activeSubId
+   const idx=curSub?subItems.findIndex(it=>it.id===curSub):-1
    const nextId=idx+1<subItems.length?subItems[idx+1].id:''
    subSelect.value=nextId
    void loadSubtitle(nextId)
@@ -1323,6 +1368,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  player.addEventListener('timeupdate',onTimeUpdate)
  player.addEventListener('durationchange',onDurationChange)
  player.addEventListener('seeked',onSeeked)
+ player.textTracks?.addEventListener('change',onTextTrackChange)
  window.addEventListener('expired',onExpired)
  window.addEventListener('pagehide',onPageHide)
 
@@ -1395,7 +1441,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     activeMetaSeq=version
     activeMetaUrl=expectedUrl
     player.playbackRate=rate
-    if(activeTrackEl?.track)activeTrackEl.track.mode='showing'
+    applyActiveSubtitle()
     applyLoadedResume(version,expectedUrl)
     scheduleRenew()
    }
@@ -1455,7 +1501,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    tools.append(sel)
   }).catch(e=>{
    if(disposed||subListCtrl!==listCtrl||listCtrl.signal.aborted)return
-   if(isAuthLoss(e))stopOnAuthLoss(e)
+   if(isSubtitleAuthLoss(e))stopOnAuthLoss(e)
   }).finally(()=>{if(subListCtrl===listCtrl)subListCtrl=null})
  }
  tools.append(btn('快捷键|Shortcuts|ショートカット',openShortcutHelp,'outline','播放器快捷键说明（?）|Player keyboard shortcuts (?)|プレーヤーショートカット（?）'))
