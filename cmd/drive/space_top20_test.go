@@ -40,6 +40,9 @@ func TestSpaceAnalysisTop20TruncationAndOrderingWith21Items(t *testing.T) {
 	}
 	runUploadBatch := func(jobs []uploadJob) {
 		t.Helper()
+		// Keep in-flight requests strictly below serve()'s cap(slots)=16 so smallBatcher
+		// coalesces each wave without triggering 503 busy rejections.
+		const maxWave = 12
 		type prepared struct {
 			cookie string
 			target string
@@ -47,31 +50,57 @@ func TestSpaceAnalysisTop20TruncationAndOrderingWith21Items(t *testing.T) {
 			ct     string
 			job    uploadJob
 		}
-		prepped := make([]prepared, len(jobs))
-		for idx, j := range jobs {
-			body, ct := multipartBody(t, j.parentID, j.name, j.data)
-			target := "/api/v1/files"
-			if j.conflict != "" {
-				target += "?conflict=" + j.conflict
+		var errs []string
+		for start := 0; start < len(jobs); start += maxWave {
+			end := start + maxWave
+			if end > len(jobs) {
+				end = len(jobs)
 			}
-			prepped[idx] = prepared{cookie: j.cookie, target: target, body: body, ct: ct, job: j}
-		}
-		recs := make([]*httptest.ResponseRecorder, len(prepped))
-		var wg sync.WaitGroup
-		for idx := range prepped {
-			wg.Add(1)
-			go func(k int) {
-				defer wg.Done()
-				p := prepped[k]
-				recs[k] = callDrive("POST", p.target, p.cookie, p.body, map[string]string{"Content-Type": p.ct})
-			}(idx)
-		}
-		wg.Wait()
-		for idx, rec := range recs {
-			if rec.Code != 200 {
+			wave := jobs[start:end]
+			prepped := make([]prepared, len(wave))
+			for idx, j := range wave {
+				body, ct := multipartBody(t, j.parentID, j.name, j.data)
+				target := "/api/v1/files"
+				if j.conflict != "" {
+					target += "?conflict=" + j.conflict
+				}
+				prepped[idx] = prepared{cookie: j.cookie, target: target, body: body, ct: ct, job: j}
+			}
+			recs := make([]*httptest.ResponseRecorder, len(prepped))
+			panics := make([]string, len(prepped))
+			var wg sync.WaitGroup
+			for idx := range prepped {
+				wg.Add(1)
+				go func(k int) {
+					defer wg.Done()
+					defer func() {
+						if v := recover(); v != nil {
+							panics[k] = fmt.Sprint(v)
+						}
+					}()
+					p := prepped[k]
+					recs[k] = callDrive("POST", p.target, p.cookie, p.body, map[string]string{"Content-Type": p.ct})
+				}(idx)
+			}
+			wg.Wait()
+			for idx := range prepped {
 				j := prepped[idx].job
-				t.Fatalf("upload %s (%s) failed: %d %s", j.name, j.conflict, rec.Code, rec.Body.String())
+				if panics[idx] != "" {
+					errs = append(errs, fmt.Sprintf("upload %s (%s) panicked: %s", j.name, j.conflict, panics[idx]))
+					continue
+				}
+				rec := recs[idx]
+				if rec == nil {
+					errs = append(errs, fmt.Sprintf("upload %s (%s) returned nil response", j.name, j.conflict))
+					continue
+				}
+				if rec.Code != 200 {
+					errs = append(errs, fmt.Sprintf("upload %s (%s) failed: %d %s", j.name, j.conflict, rec.Code, rec.Body.String()))
+				}
 			}
+		}
+		if len(errs) > 0 {
+			t.Fatalf("upload batch errors (%d): %s", len(errs), strings.Join(errs, "; "))
 		}
 	}
 

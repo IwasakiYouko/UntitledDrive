@@ -772,6 +772,7 @@ func TestCrossOwnerCopyMultiPoolReadonlyRetireAndBudgetSettlement(t *testing.T) 
 		t.Fatalf("create poolB: %d %s", pBRec.Code, pBRec.Body.String())
 	}
 	poolB := decodeJSON(t, pBRec).s("id")
+	setUserPool("mp-a", "default")
 	setUserPool("mp-b", poolB)
 	setUserPool("mp-pinb", poolB)
 
@@ -805,6 +806,10 @@ func TestCrossOwnerCopyMultiPoolReadonlyRetireAndBudgetSettlement(t *testing.T) 
 	}()
 	select {
 	case <-entered1:
+	case <-done1:
+		t.Fatalf("copy worker exited before poolB chunk 1: jobs=%v items=%v",
+			d.rows("select id,status,error from jobs where kind='copy'"),
+			d.rows("select id,status,dest_pool,error from copy_items"))
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for poolB chunk 1")
 	}
@@ -931,6 +936,10 @@ func TestCrossOwnerCopyMultiPoolReadonlyRetireAndBudgetSettlement(t *testing.T) 
 	}()
 	select {
 	case <-entered2a:
+	case <-done2a:
+		t.Fatalf("copy worker exited before readonly-mid chunk 1: jobs=%v items=%v",
+			d.rows("select id,status,error from jobs where id=$1", job2a),
+			d.rows("select id,status,dest_pool,error from copy_items where job=$1", job2a))
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for readonly-mid chunk 1")
 	}
@@ -986,6 +995,10 @@ func TestCrossOwnerCopyMultiPoolReadonlyRetireAndBudgetSettlement(t *testing.T) 
 	}()
 	select {
 	case <-reached2b:
+	case <-done2b:
+		t.Fatalf("copy worker exited before readonly pre-commit hook: jobs=%v items=%v",
+			d.rows("select id,status,error from jobs where id=$1", job2b),
+			d.rows("select id,status,dest_pool,error from copy_items where job=$1", job2b))
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for readonly pre-commit hook")
 	}
@@ -1043,6 +1056,10 @@ func TestCrossOwnerCopyMultiPoolReadonlyRetireAndBudgetSettlement(t *testing.T) 
 	}()
 	select {
 	case <-entered3:
+	case <-done3:
+		t.Fatalf("copy worker exited before poolC chunk 1: jobs=%v items=%v",
+			d.rows("select id,status,error from jobs where id=$1", job3),
+			d.rows("select id,status,dest_pool,error from copy_items where job=$1", job3))
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for poolC chunk 1")
 	}
