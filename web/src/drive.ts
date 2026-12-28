@@ -511,7 +511,7 @@ function versions(x:Entry){
  })
 }
 export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
- const parent=page==='files'?arg:scope,trash=page==='trash',home=page==='files',search=page==='search'
+ const parent=page==='files'||page==='trash'?arg:scope,trash=page==='trash',home=page==='files',search=page==='search'
  const area=h('section','explorer'),pane=h('aside','inspector stack'),wrap=h('div','workspace',area,pane)
  let inspect=matchMedia('(min-width:1280px)').matches
  pane.hidden=!inspect
@@ -528,6 +528,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const isReadOnlyDir=()=>home&&currentFolder?.permission==='read'
  const canModify=(y:Entry)=>y.permission!=='read'&&!(y.shareRootId&&y.id===y.shareRootId)
  const readonlyBanner=h('div','readonlyBar');readonlyBanner.hidden=true
+ const sharedTrashLabel='回收站（我删除的）|Trash (deleted by me)|ゴミ箱（自分が削除）'
+ const backToFolderLabel='返回文件夹|Back to folder|フォルダに戻る'
  const leaveShareLabel='退出共享|Leave share|共有から退出'
  const leaveShareConfirm=(folderName:string)=>lang()==='en'
   ?`Leave shared folder "${folderName}"? You will lose access to it; the original folder and its files remain unaffected and the owner will be notified.`
@@ -671,6 +673,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
  })]
  if(page==='shared'&&one){
+ if(x.permission==='write')out.push(btn(sharedTrashLabel,()=>go('trash/'+id(x.id))))
  out.push(btn(leaveShareLabel,()=>ask(leaveShareLabel,leaveShareConfirm(x.name),async()=>{
  await leaveShare(x.id,x.shareId);await refresh()
  }),'danger'))
@@ -707,7 +710,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  function menu(x:Entry,opener?:HTMLElement|null){
  let focusAfterClose:'check'|'name'|null=null
  const delNote=trashDeleterPhrase(x)||(trash&&x.deletedBySelf&&x.deletedByName?t('由您本人移入回收站|Moved to trash by you|ご自身でゴミ箱へ移動'):'')
- const d=modal(detail,h('strong','wrap',x.name),...(delNote?[h('p','muted wrap',delNote)]:[]))
+ const locNote=trash&&(x.shareRootId||x.path)?entryLocation(x):''
+ const d=modal(detail,h('strong','wrap',x.name),...(locNote?[h('p','muted wrap',t('位置：|Location: |場所：')+locNote)]:[]),...(delNote?[h('p','muted wrap',delNote)]:[]))
  d.addEventListener('close',()=>{
   if(focusAfterClose){focusEntry(x.id,focusAfterClose,true);return}
   if(opener?.isConnected)opener.focus({preventScroll:true})
@@ -1034,7 +1038,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const caption=page==='shared'
    ?[x.ownerName,permLabel(x.permission),date(x.sharedAt||x.updatedAt)].filter(Boolean).join(' · ')
    :(x.kind==='file'?size(x.size)+' · ':'')+date(x.deletedAt||x.updatedAt)
-  const loc=search?entryLocation(x):''
+  const loc=search||(trash&&Boolean(x.shareRootId||x.path))?entryLocation(x):''
   const delPhrase=trashDeleterPhrase(x)
   const shBadge=sharedMarkBadge(x)
   const name=btn('',()=>{
@@ -1125,6 +1129,16 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(!visible.length){
   if(search&&searchIncomplete&&!items.length){
    table.append(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title('搜索超时，结果可能不完整|Search timed out; results may be incomplete|検索タイムアウト（結果が不完全な可能性があります）'),hint('3 秒内尚未查到匹配项，不代表没有符合条件的文件。可缩小搜索范围或输入更具体的关键词后重试。|No matches were returned within 3 seconds; matching files may still exist. Narrow the scope or try a more specific keyword.|3秒以内に一致を取得できませんでした（該当ファイルが存在する可能性があります）。範囲を絞るか、より具体的なキーワードで再試行してください。'),btn(retry,()=>fetchFiles(),'primary')))
+  }else if(trash&&parent&&currentFolder?.shareRootId&&!items.length){
+   const ro=currentFolder.permission==='read'
+   table.append(h('div','blank stack',
+    state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),
+    title(ro?'当前为只读权限，无法还原|Read-only access; restore unavailable|読み取り専用のため復元できません':'暂无您在此共享文件夹中删除的项目|No items you deleted in this shared folder|この共有フォルダで自分が削除した項目はありません'),
+    hint(ro
+     ?'您当前没有此共享文件夹的编辑权限，无法查看或自行还原先前删除的条目；如需恢复请联系文件夹所有者。|You do not currently have write access to this shared folder, so previously deleted items cannot be viewed or restored here. Contact the folder owner if you need them recovered.|現在この共有フォルダの編集権限がないため、以前削除した項目を表示・復元できません。復元が必要な場合はフォルダ所有者にご連絡ください。'
+     :'此处仅显示您本人删除且仍具编辑权限的条目；所有者和其他成员删除的内容不会在此显示。|Only items you deleted while retaining write access appear here; items deleted by the owner or other members are not shown.|ご自身が削除し編集権限を保持している項目のみ表示されます。所有者や他のメンバーが削除した項目は表示されません。'),
+    btn(backToFolderLabel,()=>go('files/'+id(parent)),'outline')
+   ))
   }else{
    const emptyTitle=home&&!items.length?'这里还没有文件|No files yet|ファイルはありません':(search&&!items.length?'未找到匹配的文件|No matching files found|一致するファイルが見つかりませんでした':empty)
    table.append(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(emptyTitle),home&&!items.length&&(isReadOnlyDir()?hint(readOnlyDirText):row(btn('上传文件|Upload files|アップロード',()=>pickFiles(parent),'primary'),btn(newFolder,()=>create(parent),'outline')))))
@@ -1190,7 +1204,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(page==='recent'){sort.hidden=true;arrow.hidden=true}
  const newFolderBtn=home?btn('＋',()=>{if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}create(parent)},'icon',newFolder):null
  if(newFolderBtn)toolbar.append(newFolderBtn)
- if(trash){const clear='清空回收站|Empty trash|ゴミ箱を空にする';toolbar.append(btn(clear,()=>ask(clear,t(purge),async()=>{await del('/trash');await refresh();notifySpaceAndFilesChanged()}),'danger'))}
+ const clearTrashLabel='清空回收站|Empty trash|ゴミ箱を空にする'
+ const clearTrashBtn=trash&&!parent?btn(clearTrashLabel,()=>{
+  const hasShared=items.some(y=>Boolean(y.shareRootId)||(y.permission&&y.permission!=='owner'))
+  const detailMsg=hasShared
+   ?t('将彻底删除您本人回收站中的全部项目且不可恢复；您在他人共享文件夹中删除的项目不受影响。|This permanently deletes all items in your personal trash and cannot be undone. Items you deleted in others’ shared folders are not affected.|ご自身のゴミ箱内の項目をすべて完全に削除します（復元不可）。他人の共有フォルダ内で削除した項目には影響しません。')
+   :t(purge)
+  ask(clearTrashLabel,detailMsg,async()=>{await del('/trash');await refresh();notifySpaceAndFilesChanged()})
+ },'danger'):null
+ if(clearTrashBtn){clearTrashBtn.hidden=true;toolbar.append(clearTrashBtn)}
  const applyListing=async(r:Listing,preserve:boolean,reqSignal?:AbortSignal,expectedGen?:number)=>{
   let fallbackName=''
   if(home&&parent&&!r.breadcrumbs?.some(x=>x.id===parent)){
@@ -1201,8 +1223,34 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   currentFolder=r.current
   currentCrumbs=r.breadcrumbs||[]
   clearDetails()
+  const nextItems=r.items||[]
+  if(clearTrashBtn){
+   const hasOwned=nextItems.some(y=>!y.permission||y.permission==='owner')
+   clearTrashBtn.hidden=!hasOwned
+   clearTrashBtn.disabled=!hasOwned
+  }
   if(page==='shared'){
    readonlyBanner.replaceChildren(h('span','wrap',t('「与我共享」中的文件夹不占用您的个人配额；上传至他人可写共享文件夹的内容计入该文件夹所有者的配额。|Folders shared with you do not use your personal quota; uploads into a writable shared folder count toward the folder owner’s quota.|「共有された項目」のフォルダはご自身の容量を消費しません。書き込み可能な共有フォルダへのアップロードはフォルダ所有者の容量に計上されます。')))
+   readonlyBanner.hidden=false
+  }else if(trash&&parent&&currentFolder){
+   const l=lang()
+   const fname=currentFolder.name
+   if(currentFolder.shareRootId){
+    const ro=currentFolder.permission==='read'
+    const own=currentFolder.ownerName||''
+    const msg=ro
+     ?(l==='en'?`Read-only shared folder "${fname}": you cannot restore deleted items yourself; contact the folder owner if recovery is needed.`:l==='ja'?`読み取り専用の共有フォルダ「${fname}」：削除済み項目を自分で復元できません。必要な場合はフォルダ所有者にご連絡ください。`:`共享文件夹「${fname}」当前为只读，无法自行还原已删除项目；如需恢复请联系文件夹所有者。`)
+     :(own
+      ?(l==='en'?`Shared folder trash (${fname}, owned by ${own}): shows only items you deleted while keeping write access. Restore returns them to their original location (or shared root if missing); you cannot view others’ deletions, delete forever, or empty trash.`:l==='ja'?`共有フォルダのゴミ箱（「${fname}」・所有者 ${own}）：編集権限のある状態で自分が削除した項目のみ表示され、元の場所（欠損時は共有ルート）へ復元できます。他者の削除項目閲覧・完全削除・空にする操作はできません。`:`共享文件夹回收站（「${fname}」，所有者：${own}）：仅显示您本人删除且仍具编辑权限的项目，可直接还原至原位置（原目录已删时还原至共享根）；不可查看他人删除项，也不能彻底删除或清空。`)
+      :(l==='en'?`Shared folder trash (${fname}): shows only items you deleted while keeping write access. Restore returns them to their original location (or shared root if missing); you cannot view others’ deletions, delete forever, or empty trash.`:l==='ja'?`共有フォルダのゴミ箱（「${fname}」）：編集権限のある状態で自分が削除した項目のみ表示され、元の場所（欠損時は共有ルート）へ復元できます。他者の削除項目閲覧・完全削除・空にする操作はできません。`:`共享文件夹回收站（「${fname}」）：仅显示您本人删除且仍具编辑权限的项目，可直接还原至原位置（原目录已删时还原至共享根）；不可查看他人删除项，也不能彻底删除或清空。`))
+    readonlyBanner.replaceChildren(h('span','wrap',msg),row(btn(backToFolderLabel,()=>go('files/'+id(parent)),'outline')))
+   }else{
+    const msg=l==='en'?`Showing trashed items from folder "${fname}".`:l==='ja'?`フォルダ「${fname}」からゴミ箱へ移動された項目を表示しています。`:`当前显示文件夹「${fname}」内移入回收站的项目。`
+    readonlyBanner.replaceChildren(h('span','wrap',msg),row(btn(backToFolderLabel,()=>go('files/'+id(parent)),'outline'),btn('全部回收站|All trash|すべてのゴミ箱',()=>go('trash'),'outline')))
+   }
+   readonlyBanner.hidden=false
+  }else if(trash&&!parent&&nextItems.some(y=>Boolean(y.shareRootId)||(y.permission&&y.permission!=='owner'))){
+   readonlyBanner.replaceChildren(h('span','wrap',t('包含您在他人可写共享文件夹中删除的项目：您可直接还原这些项目至原位置，但不能彻底删除或清空它们。|Includes items you deleted in others’ writable shared folders: you can restore them, but cannot delete them forever or empty them from trash.|他人の書き込み可能な共有フォルダ内で自分が削除した項目が含まれています。復元は可能ですが、完全削除やゴミ箱を空にする操作の対象外です。')))
    readonlyBanner.hidden=false
   }else if(home&&currentFolder?.shareRootId){
    const own=currentFolder.ownerName||''
@@ -1214,16 +1262,19 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     :(own
       ?(l==='en'?`Shared by ${own} (Read & write) — uploads here count toward the folder owner’s quota.`:l==='ja'?`${own} から共有（読み書き可能）— ここへのアップロードはフォルダ所有者の容量に計上されます。`:`由「${own}」共享（读写）— 在此上传的内容计入该文件夹所有者的配额。`)
       :t('共享文件夹（读写）— 在此上传的内容计入该文件夹所有者的配额。|Shared folder (Read & write) — uploads here count toward the folder owner’s quota.|共有フォルダ（読み書き可能）— ここへのアップロードはフォルダ所有者の容量に計上されます。'))
-   const leaveCur=currentFolder.id===currentFolder.shareRootId&&currentFolder.shareId
-    ?btn(leaveShareLabel,()=>{
-     const cf=currentFolder!
-     ask(leaveShareLabel,leaveShareConfirm(cf.name),async()=>{
-      await leaveShare(cf.id,cf.shareId)
-      go('shared')
-     })
-    },'outline')
-    :null
-   readonlyBanner.replaceChildren(h('span','wrap',barMsg),...(leaveCur?[leaveCur]:[]))
+   const barBtns:HTMLButtonElement[]=[]
+   if(!isReadOnlyDir()){
+    const trashRoot=currentFolder.shareRootId||currentFolder.id
+    barBtns.push(btn(sharedTrashLabel,()=>go('trash/'+id(trashRoot)),'outline'))
+   }
+   if(currentFolder.id===currentFolder.shareRootId&&currentFolder.shareId){
+    const cf=currentFolder
+    barBtns.push(btn(leaveShareLabel,()=>ask(leaveShareLabel,leaveShareConfirm(cf.name),async()=>{
+     await leaveShare(cf.id,cf.shareId)
+     go('shared')
+    }),'outline'))
+   }
+   readonlyBanner.replaceChildren(h('span','wrap',barMsg),...(barBtns.length?[row(...barBtns)]:[]))
    readonlyBanner.hidden=false
   }else{
    readonlyBanner.replaceChildren()
@@ -1231,7 +1282,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   if(newFolderBtn){newFolderBtn.hidden=isReadOnlyDir();newFolderBtn.disabled=isReadOnlyDir()}
   emitFolderState()
-  items=r.items||[]
+  items=nextItems
   searchIncomplete=Boolean(search&&(r.incomplete||r.timedOut))
   if(searchIncomplete){
    const warnMsg=items.length
@@ -1244,10 +1295,17 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    incompleteBanner.replaceChildren()
   }
   const inSharedDir=home&&Boolean(currentFolder?.shareRootId)
-  crumb.replaceChildren(link(inSharedDir?views.shared:root,inSharedDir?'shared':home?'files':arg?page+'/'+id(arg):page))
-  for(const c of r.breadcrumbs||[])if(c.id)crumb.append('›',link(c.name,'files/'+id(c.id)))
-  if(fallbackName)crumb.append('›',h('strong','',fallbackName))
-  if(search)crumb.append(arg)
+  if(trash&&parent&&currentFolder){
+   const sharedTrash=Boolean(currentFolder.shareRootId)
+   crumb.replaceChildren(link(sharedTrash?views.shared:views.files,sharedTrash?'shared':'files'))
+   for(const c of r.breadcrumbs||[])if(c.id)crumb.append('›',link(c.name,'files/'+id(c.id)))
+   crumb.append('›',h('strong','',t(labels.trash)))
+  }else{
+   crumb.replaceChildren(link(inSharedDir?views.shared:root,inSharedDir?'shared':home?'files':arg?page+'/'+id(arg):page))
+   for(const c of r.breadcrumbs||[])if(c.id)crumb.append('›',link(c.name,'files/'+id(c.id)))
+   if(fallbackName)crumb.append('›',h('strong','',fallbackName))
+   if(search)crumb.append(arg)
+  }
   apply(preserve)
   return true
  }
@@ -1290,7 +1348,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }catch(e){
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen)return
    if(e instanceof DOMException&&e.name==='AbortError')return
-   area.replaceChildren(h('div','error',message(e)),btn(retry,()=>fetchFiles()))
+   const navFallback=trash&&parent&&e instanceof ApiError&&(e.status===403||e.status===404)?[btn(views.shared,()=>go('shared'),'outline'),btn(labels.trash,()=>go('trash'),'outline')]:[]
+   area.replaceChildren(h('div','error',message(e)),row(btn(retry,()=>fetchFiles()),...navFallback))
   }finally{
    if(fetchCtrl===ctrl){
     fetchCtrl=null
@@ -1407,7 +1466,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }catch(e){
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen)return
    if(e instanceof DOMException&&e.name==='AbortError')return
-   if(e instanceof ApiError&&(e.status===403||e.status===404)&&home&&parent){
+   if(e instanceof ApiError&&(e.status===403||e.status===404)&&(home||trash)&&parent){
     succeeded=true
     const wasShared=Boolean(currentFolder?.shareRootId)||reason==='revoke'
     toast(t(wasShared?'此共享文件夹的访问权限已被取消或已不可访问|Access to this shared folder was revoked or it is no longer available|この共有フォルダへのアクセス権が取り消されたか、利用できなくなりました':'当前文件夹已不存在或已不可访问|This folder is no longer available|このフォルダは存在しないか、利用できなくなりました'),true)

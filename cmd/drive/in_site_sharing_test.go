@@ -381,3 +381,202 @@ func TestTrashSharedFileDeletedByDisplayReTrashAndLegacyNoGuess(t *testing.T) {
 		t.Fatalf("after A self-trash, expected deletedBySelf without stale member attribution, got %v", got)
 	}
 }
+
+func TestShareeTrashScopedViewAndRestoreAfterUndoBoundary(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieA := seedUserSession(d, "shrt-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "shrt-b", "user", 64<<20)
+	cookieC := seedUserSession(d, "shrt-c", "user", 64<<20)
+	cookieR := seedUserSession(d, "shrt-r", "user", 64<<20)
+	d.rows("update users set display_name='所有者阳子',email='shrt-owner@example.test',verified=true where id='shrt-a'")
+	d.rows("update users set display_name='成员小乙',email='shrt-b@example.test',verified=true where id='shrt-b'")
+	d.rows("update users set display_name='成员小丙',email='shrt-c@example.test',verified=true where id='shrt-c'")
+	d.rows("update users set display_name='只读丁',email='shrt-r@example.test',verified=true where id='shrt-r'")
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	mkdir := func(cookie, parentID, name string) string {
+		t.Helper()
+		rec := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parentID, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("mkdir %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	upload := func(cookie, parentID, name, body string) string {
+		t.Helper()
+		buf, ct := multipartBody(t, parentID, name, []byte(body))
+		rec := callDrive("POST", "/api/v1/files", cookie, buf, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	shareFolder := func(folderID, email, perm string) string {
+		t.Helper()
+		rec := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":%q,"permission":%q}`, folderID, email, perm)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("share %s: %d %s", email, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+
+	secretParent := mkdir(cookieA, "", "OwnerSecretTop")
+	teamDocs := mkdir(cookieA, secretParent, "TeamDocs")
+	subA := mkdir(cookieA, teamDocs, "SubA")
+	otherShared := mkdir(cookieA, secretParent, "OtherShared")
+	bDocID := upload(cookieA, subA, "b-doc.txt", "b-original-payload")
+	cDocID := upload(cookieA, subA, "c-doc.txt", "c-payload")
+	aSharedDelID := upload(cookieA, subA, "a-shared-del.txt", "a-shared-payload")
+	ownerPrivateID := upload(cookieA, secretParent, "owner-private.txt", "owner-secret-payload")
+	otherBID := upload(cookieA, otherShared, "other-b.txt", "other-shared-payload")
+
+	shareBID := shareFolder(teamDocs, "shrt-b@example.test", "write")
+	_ = shareFolder(teamDocs, "shrt-c@example.test", "write")
+	_ = shareFolder(teamDocs, "shrt-r@example.test", "read")
+	_ = shareFolder(otherShared, "shrt-b@example.test", "write")
+
+	// B deletes b-doc.txt (in TeamDocs/SubA) and other-b.txt (in OtherShared);
+	// C deletes c-doc.txt; A deletes a-shared-del.txt and owner-private.txt.
+	for _, tc := range []struct {
+		who string
+		fid string
+	}{
+		{cookieB, bDocID},
+		{cookieB, otherBID},
+		{cookieC, cDocID},
+		{cookieA, aSharedDelID},
+		{cookieA, ownerPrivateID},
+	} {
+		if r := callDrive("DELETE", "/api/v1/files/"+tc.fid, tc.who, nil, nil); r.Code != 204 {
+			t.Fatalf("delete %s: %d %s", tc.fid, r.Code, r.Body.String())
+		}
+	}
+
+	// 1. Scoped shared-folder trash view for B under TeamDocs: ONLY B's own deletion inside TeamDocs,
+	// with path starting at share root, ownerName set, zero ancestor/email/owner-trash/other-sharee leaks.
+	scopedRec := callDrive("GET", "/api/v1/files?view=trash&parentId="+teamDocs, cookieB, nil, nil)
+	if scopedRec.Code != 200 {
+		t.Fatalf("B scoped trash failed: %d %s", scopedRec.Code, scopedRec.Body.String())
+	}
+	rawScoped := scopedRec.Body.String()
+	for _, forbidden := range []string{"OwnerSecretTop", secretParent, "owner-private.txt", "a-shared-del.txt", "c-doc.txt", "other-b.txt", "shrt-owner@example.test", "shrt-c@example.test", "_deletedBy"} {
+		if strings.Contains(rawScoped, forbidden) {
+			t.Fatalf("scoped shared trash leaked forbidden info %q: %s", forbidden, rawScoped)
+		}
+	}
+	scopedBody := decodeJSON(t, scopedRec)
+	cur := M(scopedBody["current"].(map[string]any))
+	if cur.s("id") != teamDocs || cur.s("permission") != "write" || cur.s("ownerName") != "所有者阳子" || cur.s("shareRootId") != teamDocs {
+		t.Fatalf("unexpected scoped trash current metadata: %v", cur)
+	}
+	crumbs := scopedBody["breadcrumbs"].([]any)
+	if len(crumbs) != 1 || M(crumbs[0].(map[string]any)).s("id") != teamDocs {
+		t.Fatalf("scoped trash breadcrumbs must start at share root only, got %v", crumbs)
+	}
+	scopedItems := scopedBody["items"].([]any)
+	if len(scopedItems) != 1 {
+		t.Fatalf("B scoped trash under TeamDocs expected 1 item, got %d (%v)", len(scopedItems), scopedItems)
+	}
+	bItem := M(scopedItems[0].(map[string]any))
+	if bItem.s("id") != bDocID || bItem.s("path") != "TeamDocs/SubA" || bItem.s("ownerName") != "所有者阳子" || bItem.s("shareRootId") != teamDocs || !bItem.b("deletedBySelf") {
+		t.Fatalf("unexpected B scoped trash item metadata: %v", bItem)
+	}
+
+	// Global trash for B includes both TeamDocs and OtherShared deletions with visible paths and ownerName, still 0 ancestor leaks.
+	globalRec := callDrive("GET", "/api/v1/files?view=trash", cookieB, nil, nil)
+	if globalRec.Code != 200 {
+		t.Fatalf("B global trash failed: %d %s", globalRec.Code, globalRec.Body.String())
+	}
+	if strings.Contains(globalRec.Body.String(), "OwnerSecretTop") || strings.Contains(globalRec.Body.String(), "owner-private.txt") || strings.Contains(globalRec.Body.String(), "c-doc.txt") {
+		t.Fatalf("B global trash leaked forbidden items/ancestors: %s", globalRec.Body.String())
+	}
+	if gItems := decodeJSON(t, globalRec)["items"].([]any); len(gItems) != 2 {
+		t.Fatalf("B global trash expected 2 self-deleted shared items, got %d", len(gItems))
+	}
+
+	// Read-only sharee R scoped trash sees current.permission=read and 0 items.
+	roRec := callDrive("GET", "/api/v1/files?view=trash&parentId="+teamDocs, cookieR, nil, nil)
+	if roRec.Code != 200 {
+		t.Fatalf("R scoped trash failed: %d %s", roRec.Code, roRec.Body.String())
+	}
+	roBody := decodeJSON(t, roRec)
+	if M(roBody["current"].(map[string]any)).s("permission") != "read" || len(roBody["items"].([]any)) != 0 {
+		t.Fatalf("read-only sharee R expected permission=read and 0 trash items, got %v", roBody)
+	}
+
+	// 2. B cannot purge shared item (403) and calling DELETE /trash only affects personal trash (never touches A's shared item).
+	if r := callDrive("DELETE", "/api/v1/files/"+bDocID+"/purge", cookieB, nil, nil); r.Code != 403 {
+		t.Fatalf("sharee purge expected 403, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("DELETE", "/api/v1/trash", cookieB, nil, nil); r.Code != 204 {
+		t.Fatalf("B DELETE /trash expected 204, got %d", r.Code)
+	}
+	if r := callDrive("GET", "/api/v1/files?view=trash&parentId="+teamDocs, cookieB, nil, nil); r.Code != 200 || len(decodeJSON(t, r)["items"].([]any)) != 1 {
+		t.Fatalf("B DELETE /trash must not empty owner's shared item: %d %s", r.Code, r.Body.String())
+	}
+
+	// 3. After undo window, B restores b-doc.txt via formal batch restore with guard specs; original content returns to SubA.
+	restorePayload := fmt.Sprintf(`{"action":"restore","partial":true,"conflict":"rename","items":[{"id":%q,"expectedParentId":%q,"expectedName":%q,"expectedDeletedAt":%q,"expectedUpdatedAt":%q,"expectedVersionId":%q}]}`,
+		bDocID, bItem.s("parentId"), bItem.s("name"), bItem.s("deletedAt"), bItem.s("updatedAt"), bItem.s("versionId"))
+	restRec := callDrive("POST", "/api/v1/files/batch", cookieB, strings.NewReader(restorePayload), jsonHdr)
+	if restRec.Code != 200 {
+		t.Fatalf("B batch restore failed: %d %s", restRec.Code, restRec.Body.String())
+	}
+	restBody := decodeJSON(t, restRec)
+	if succ := restBody["succeeded"].([]any); len(succ) != 1 || fmt.Sprint(succ[0]) != bDocID {
+		t.Fatalf("expected B restore succeeded=[%s], got %v", bDocID, restBody)
+	}
+	dlRec := callDrive("GET", "/api/v1/files/"+bDocID+"/download", cookieB, nil, nil)
+	if dlRec.Code != 200 || dlRec.Body.String() != "b-original-payload" {
+		t.Fatalf("restored file content mismatch: %d %q", dlRec.Code, dlRec.Body.String())
+	}
+	if n := d.one("select count(*) n from changes where file=$1 and action='restore' and actor='shrt-b'", bDocID).n("n"); n != 1 {
+		t.Fatalf("expected restore recorded in changes with actor=shrt-b, got %d", n)
+	}
+
+	// 4. Name collision on restore auto-renames without overwriting owner's new file.
+	if r := callDrive("DELETE", "/api/v1/files/"+bDocID, cookieB, nil, nil); r.Code != 204 {
+		t.Fatalf("B second delete failed: %d", r.Code)
+	}
+	newSameID := upload(cookieA, subA, "b-doc.txt", "owner-new-payload")
+	scoped2 := decodeJSON(t, callDrive("GET", "/api/v1/files?view=trash&parentId="+teamDocs, cookieB, nil, nil))["items"].([]any)
+	bItem2 := M(scoped2[0].(map[string]any))
+	restorePayload2 := fmt.Sprintf(`{"action":"restore","partial":true,"conflict":"rename","items":[{"id":%q,"expectedParentId":%q,"expectedName":%q,"expectedDeletedAt":%q,"expectedUpdatedAt":%q,"expectedVersionId":%q}]}`,
+		bDocID, bItem2.s("parentId"), bItem2.s("name"), bItem2.s("deletedAt"), bItem2.s("updatedAt"), bItem2.s("versionId"))
+	restRec2 := callDrive("POST", "/api/v1/files/batch", cookieB, strings.NewReader(restorePayload2), jsonHdr)
+	if restRec2.Code != 200 {
+		t.Fatalf("B collision restore failed: %d %s", restRec2.Code, restRec2.Body.String())
+	}
+	resArr := decodeJSON(t, restRec2)["results"].([]any)
+	if len(resArr) != 1 || M(resArr[0].(map[string]any)).s("renamedFrom") != "b-doc.txt" || M(resArr[0].(map[string]any)).s("name") == "b-doc.txt" {
+		t.Fatalf("expected auto-renamed restore on collision, got %v", resArr)
+	}
+	if dlNew := callDrive("GET", "/api/v1/files/"+newSameID+"/download", cookieA, nil, nil); dlNew.Code != 200 || dlNew.Body.String() != "owner-new-payload" {
+		t.Fatalf("owner's live file must remain intact after sharee collision restore: %d %q", dlNew.Code, dlNew.Body.String())
+	}
+
+	// 5. Downgrading B to read-only immediately hides B's deleted item in scoped trash and blocks restore; revoking returns 404.
+	if r := callDrive("DELETE", "/api/v1/files/"+bDocID, cookieB, nil, nil); r.Code != 204 {
+		t.Fatalf("B third delete failed: %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/shares/"+shareBID, cookieA, strings.NewReader(`{"permission":"read"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("downgrade B to read failed: %d %s", r.Code, r.Body.String())
+	}
+	downRec := callDrive("GET", "/api/v1/files?view=trash&parentId="+teamDocs, cookieB, nil, nil)
+	if downRec.Code != 200 {
+		t.Fatalf("downgraded B scoped trash failed: %d %s", downRec.Code, downRec.Body.String())
+	}
+	downBody := decodeJSON(t, downRec)
+	if M(downBody["current"].(map[string]any)).s("permission") != "read" || len(downBody["items"].([]any)) != 0 {
+		t.Fatalf("downgraded B must see permission=read and 0 trash items, got %v", downBody)
+	}
+	if r := callDrive("POST", "/api/v1/files/"+bDocID+"/restore", cookieB, nil, nil); r.Code != 404 {
+		t.Fatalf("downgraded B restore expected 404, got %d", r.Code)
+	}
+	if r := callDrive("DELETE", "/api/v1/shares/"+shareBID, cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("revoke B failed: %d", r.Code)
+	}
+	if r := callDrive("GET", "/api/v1/files?view=trash&parentId="+teamDocs, cookieB, nil, nil); r.Code != 404 {
+		t.Fatalf("revoked B scoped trash expected 404, got %d", r.Code)
+	}
+}

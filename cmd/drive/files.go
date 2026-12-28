@@ -38,7 +38,14 @@ const visibleShared = `select t.id,t.owner "ownerId",coalesce(parent,'') "parent
 
 const visibleTrash = `select t.id,t.owner "ownerId",coalesce(parent,'') "parentId",name,kind,coalesce(size,0) size,created "createdAt",updated "updatedAt",deleted "deletedAt",coalesce(t.deleted_by,'') "_deletedBy",version_id "versionId",hash,blob,pool,trashed,
  exists(select from favorites where uid=$1 and file=t.id) favorite,
- case when owner=$1 then 'owner' else s.permission end permission,s.file scope
+ case when owner=$1 then 'owner' else s.permission end permission,s.file scope,
+ coalesce((
+  select string_agg(a.name,'/' order by p.ord)
+  from unnest(t.ids) with ordinality as p(aid,ord)
+  join files a on a.id=p.aid
+  where p.ord<cardinality(t.ids)
+    and p.ord>=(case when t.owner=$1 then 1 else array_position(t.ids,s.file) end)
+ ),'') "path"
  from tree t left join lateral (select file,permission from shares where file=any(t.ids) and uid=$1 order by permission desc,array_position(t.ids,file) limit 1) s on true
  where (owner=$1 or (s.file is not null and exists(select from users where id=t.owner and status='active'))) `
 
@@ -415,6 +422,10 @@ func (c *request) browse() M {
 		switch view {
 		case "trash":
 			where = " and deleted is not null and (owner=$1 or (deleted_by=$1 and s.permission='write' and not exists(select from files a where a.id=any(t.ids) and array_position(t.ids,a.id)<=array_position(t.ids,s.file) and a.deleted is not null)))"
+			if parent != "" {
+				where += " and $2=any(t.ids) and t.id<>$2"
+				args = append(args, parent)
+			}
 		case "favorites":
 			where += " and exists(select from favorites where uid=$1 and file=t.id)"
 		case "shared":
@@ -498,7 +509,7 @@ func (c *request) browse() M {
 		}
 	}
 	needOwners := map[string]bool{}
-	if q == "" && view == "shared" {
+	if q == "" && (view == "shared" || view == "trash") {
 		for _, m := range rows {
 			if oid := m.s("ownerId"); oid != "" && oid != c.uid {
 				needOwners[oid] = true
@@ -523,7 +534,7 @@ func (c *request) browse() M {
 			}
 		}
 		c.restrictBrowse()
-		if q == "" && view == "shared" {
+		if q == "" && (view == "shared" || view == "trash") {
 			for _, m := range rows {
 				if nm := ownerNames[m.s("ownerId")]; nm != "" {
 					m["ownerName"] = nm
