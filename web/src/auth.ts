@@ -10,6 +10,7 @@ import {
 } from './ui'
 
 const login='登录|Sign in|ログイン',reg='注册|Register|登録',forgot='忘记密码|Forgot password|パスワードを忘れた',otp='验证码登录|Email sign-in|コードでログイン'
+let authConsentSeq=0
 export function password(name='password'){
  const e=input(name,'password');e.required=true
  return field(labels.password,row(e,btn('◉',()=>{e.type=e.type==='password'?'text':'password'},'icon','显示或隐藏密码|Show or hide password|表示切替')))
@@ -79,11 +80,23 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  const termsBannerText=h('p','wrap')
  const termsReviewBtn=h('button','outline',t('查看新版《服务条款》|Review new Terms of Service|新しい利用規約を確認'))
  termsReviewBtn.type='button'
+ termsReviewBtn.setAttribute('aria-haspopup','dialog')
  const termsBannerActions=h('div','row',termsReviewBtn)
  if(termsBanner){
+  termsBanner.id='terms-banner-'+(++authConsentSeq)
   termsBanner.hidden=true
   termsBanner.tabIndex=-1
   termsBanner.append(termsBannerText,termsBannerActions)
+ }
+ let submitBtn:HTMLButtonElement|null=null
+ let consentNoteId=''
+ const syncSubmitDescribedBy=()=>{
+  if(!submitBtn)return
+  const ids:string[]=[]
+  if(consentNoteId)ids.push(consentNoteId)
+  if(termsBanner&&!termsBanner.hidden&&termsBanner.id)ids.push(termsBanner.id)
+  if(ids.length)submitBtn.setAttribute('aria-describedby',ids.join(' '))
+  else submitBtn.removeAttribute('aria-describedby')
  }
  const renderTermsState=(focusBanner=false)=>{
   if(!register)return
@@ -136,6 +149,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
     ?t('查看当前《服务条款》|Review current Terms of Service|現在の利用規約を確認')
     :t('查看新版《服务条款》|Review new Terms of Service|新しい利用規約を確認')
    termsBannerActions.hidden=false
+   syncSubmitDescribedBy()
    if(focusBanner)termsBanner.focus()
   }else if(reviewedTermsVer!==null){
    const verLabel=termsVerLabel(reviewedTermsVer)
@@ -150,12 +164,17 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
     :`已查看当前生效的《服务条款》（${verLabel}）。已填表单内容已保留，请再次点击「注册」以确认同意并提交。`
    termsReviewBtn.textContent=t('再次查看《服务条款》|View Terms of Service again|利用規約をもう一度見る')
    termsBannerActions.hidden=false
+   syncSubmitDescribedBy()
    if(focusBanner)termsBanner.focus()
   }else{
    termsBanner.hidden=true
+   syncSubmitDescribedBy()
   }
  }
+ let openingLegal=false
  const openTermsDialog=(trigger:HTMLElement|null)=>{
+  if(openingLegal)return
+  openingLegal=true
   reviewCompletedInModal=false
   const openLang=termsLangChoice||normalizeLangCode(lang())
   void lazyChunk(()=>import('./pages')).then(m=>{
@@ -192,27 +211,34 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
      reviewCompletedInModal=false
      renderTermsState(true)
     }else if(trigger?.isConnected){
-     trigger.focus()
+     trigger.focus({preventScroll:true})
     }
    }
   })
-  }).catch(fail)
+  }).catch(fail).finally(()=>{openingLegal=false})
  }
  termsReviewBtn.onclick=()=>openTermsDialog(termsReviewBtn)
  const consentNote=register?(()=>{
   const termsBtn=h('button','inlineLinkBtn',t('《服务条款》|Terms of Service|利用規約'))
   termsBtn.type='button'
+  termsBtn.setAttribute('aria-haspopup','dialog')
   termsBtn.onclick=()=>openTermsDialog(termsBtn)
   const privacyBtn=h('button','inlineLinkBtn',t('《隐私政策》|Privacy Policy|プライバシーポリシー'))
   privacyBtn.type='button'
-  privacyBtn.onclick=()=>{void lazyChunk(()=>import('./pages')).then(m=>{if(!signal?.aborted)m.openLegalModal('privacy',normalizeLangCode(lang()),privacyBtn)}).catch(fail)}
-  if(curLang==='en'){
-   return h('p','legalConsent wrap','By signing up, you agree to the ',termsBtn,termsVerSpan,' and confirm you have read the ',privacyBtn,'.')
+  privacyBtn.setAttribute('aria-haspopup','dialog')
+  privacyBtn.onclick=()=>{
+   if(openingLegal)return
+   openingLegal=true
+   void lazyChunk(()=>import('./pages')).then(m=>{if(!signal?.aborted)m.openLegalModal('privacy',normalizeLangCode(lang()),privacyBtn)}).catch(fail).finally(()=>{openingLegal=false})
   }
-  if(curLang==='ja'){
-   return h('p','legalConsent wrap','登録すると、',termsBtn,termsVerSpan,'に同意し、',privacyBtn,'を読んだものとみなされます。')
-  }
-  return h('p','legalConsent wrap','注册即表示同意',termsBtn,termsVerSpan,'，并已阅读',privacyBtn,'。')
+  const note=curLang==='en'
+   ?h('p','legalConsent wrap','By signing up, you agree to the ',termsBtn,termsVerSpan,' and confirm you have read the ',privacyBtn,'.')
+   :curLang==='ja'
+   ?h('p','legalConsent wrap','登録すると、',termsBtn,termsVerSpan,'に同意し、',privacyBtn,'を読んだものとみなされます。')
+   :h('p','legalConsent wrap','注册即表示同意',termsBtn,termsVerSpan,'，并已阅读',privacyBtn,'。')
+  note.id='legal-consent-'+(++authConsentSeq)
+  consentNoteId=note.id
+  return note
  })():null
  if(register){
   renderTermsState(false)
@@ -268,7 +294,11 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   throw e
  }
  },register&&field(labels.username,user,true),!(reset&&token)&&field(labels.email,email,!register),!register&&!token&&row(itemField('code','text','',true),send),(reset||register)&&password(),consentNote,upcomingNote,termsBanner)
- if(register)authForm.addEventListener('input',()=>{formTouched=true},{once:true})
+ if(register){
+  submitBtn=authForm.querySelector<HTMLButtonElement>('button[type="submit"],button:not([type])')
+  syncSubmitDescribedBy()
+  authForm.addEventListener('input',()=>{formTouched=true},{once:true})
+ }
  box.append(title(name),authForm)
  if(register){
   const availProviders=Array.isArray(state.site.providers)?state.site.providers:[]
@@ -335,13 +365,25 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
   const upcomingNote=h('p','muted wrap')
   upcomingNote.hidden=true
   const termsBanner=h('div','termsUpdateBanner stack')
+  termsBanner.id='terms-banner-'+(++authConsentSeq)
   const termsBannerText=h('p','wrap')
   const termsReviewBtn=h('button','outline',t('查看新版《服务条款》|Review new Terms of Service|新しい利用規約を確認'))
   termsReviewBtn.type='button'
+  termsReviewBtn.setAttribute('aria-haspopup','dialog')
   const termsBannerActions=h('div','row',termsReviewBtn)
   termsBanner.hidden=true
   termsBanner.tabIndex=-1
   termsBanner.append(termsBannerText,termsBannerActions)
+  let welcomeSubmitBtn:HTMLButtonElement|null=null
+  let consentNoteId=''
+  const syncWelcomeDescribedBy=()=>{
+   if(!welcomeSubmitBtn)return
+   const ids:string[]=[]
+   if(consentNoteId)ids.push(consentNoteId)
+   if(!termsBanner.hidden&&termsBanner.id)ids.push(termsBanner.id)
+   if(ids.length)welcomeSubmitBtn.setAttribute('aria-describedby',ids.join(' '))
+   else welcomeSubmitBtn.removeAttribute('aria-describedby')
+  }
 
   const renderTermsState=(focusBanner=false)=>{
    if(acknowledgedTermsVer===null){
@@ -388,6 +430,7 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
      ?t('查看当前《服务条款》|Review current Terms of Service|現在の利用規約を確認')
      :t('查看新版《服务条款》|Review new Terms of Service|新しい利用規約を確認')
     termsBannerActions.hidden=false
+    syncWelcomeDescribedBy()
     if(focusBanner)termsBanner.focus()
    }else if(reviewedTermsVer!==null){
     const verLabel=termsVerLabel(reviewedTermsVer)
@@ -402,12 +445,17 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
      :`已查看当前生效的《服务条款》（${verLabel}）。已填内容已保留，请再次点击「确认创建账号」以提交。`
     termsReviewBtn.textContent=t('再次查看《服务条款》|View Terms of Service again|利用規約をもう一度見る')
     termsBannerActions.hidden=false
+    syncWelcomeDescribedBy()
     if(focusBanner)termsBanner.focus()
    }else{
     termsBanner.hidden=true
+    syncWelcomeDescribedBy()
    }
   }
+  let openingLegal=false
   const openTermsDialog=(trigger:HTMLElement|null)=>{
+   if(openingLegal)return
+   openingLegal=true
    reviewCompletedInModal=false
    const openLang=termsLangChoice||normalizeLangCode(lang())
    void lazyChunk(()=>import('./pages')).then(m=>{
@@ -440,24 +488,32 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
        reviewCompletedInModal=false
        renderTermsState(true)
       }else if(trigger?.isConnected){
-       trigger.focus()
+       trigger.focus({preventScroll:true})
       }
      }
     })
-   }).catch(fail)
+   }).catch(fail).finally(()=>{openingLegal=false})
   }
   termsReviewBtn.onclick=()=>openTermsDialog(termsReviewBtn)
   const termsBtn=h('button','inlineLinkBtn',t('《服务条款》|Terms of Service|利用規約'))
   termsBtn.type='button'
+  termsBtn.setAttribute('aria-haspopup','dialog')
   termsBtn.onclick=()=>openTermsDialog(termsBtn)
   const privacyBtn=h('button','inlineLinkBtn',t('《隐私政策》|Privacy Policy|プライバシーポリシー'))
   privacyBtn.type='button'
-  privacyBtn.onclick=()=>{void lazyChunk(()=>import('./pages')).then(m=>{if(!signal?.aborted)m.openLegalModal('privacy',normalizeLangCode(lang()),privacyBtn)}).catch(fail)}
+  privacyBtn.setAttribute('aria-haspopup','dialog')
+  privacyBtn.onclick=()=>{
+   if(openingLegal)return
+   openingLegal=true
+   void lazyChunk(()=>import('./pages')).then(m=>{if(!signal?.aborted)m.openLegalModal('privacy',normalizeLangCode(lang()),privacyBtn)}).catch(fail).finally(()=>{openingLegal=false})
+  }
   const consentNote=curLang==='en'
    ?h('p','legalConsent wrap','By creating an account, you agree to the ',termsBtn,termsVerSpan,' and confirm you have read the ',privacyBtn,'.')
    :curLang==='ja'
    ?h('p','legalConsent wrap','アカウントを作成すると、',termsBtn,termsVerSpan,'に同意し、',privacyBtn,'を読んだものとみなされます。')
    :h('p','legalConsent wrap','创建账号即表示同意',termsBtn,termsVerSpan,'，并已阅读',privacyBtn,'。')
+  consentNote.id='legal-consent-'+(++authConsentSeq)
+  consentNoteId=consentNote.id
   renderTermsState(false)
 
   const unameEl=input('username','text',String(info.suggestedUsername||''))
@@ -505,6 +561,8 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
    upcomingNote,
    termsBanner
   )
+  welcomeSubmitBtn=welcomeForm.querySelector<HTMLButtonElement>('button[type="submit"],button:not([type])')
+  syncWelcomeDescribedBy()
   const cancelBtn=btn('取消（改用已有账号登录）|Cancel (sign in with existing account)|キャンセル（既存アカウントでログイン）',async()=>{
    await del('/auth/pending').catch(()=>{})
    go('login')

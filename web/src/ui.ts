@@ -232,11 +232,16 @@ export function form(label:string,submit:(v:Data)=>unknown,...kids:Child[]){
  };return f
 }
 export const closeText='关闭|Close|閉じる',save='保存|Save|保存',retry='重试|Retry|再試行',remove='删除|Delete|削除',empty='暂无内容|Nothing here yet|まだありません',done='操作成功|Done|完了',back='返回|Back|戻る'
+let modalSeq=0
 export function modal(label:string,...kids:Child[]){
  const active=document.activeElement instanceof HTMLElement?document.activeElement:null
  const opener=active&&active!==document.body?active:(lastActivatedBtn?.isConnected&&Date.now()-lastActivatedAt<5000?lastActivatedBtn:null)
  lastActivatedBtn=null
- const d=h('dialog','stack');d.append(row(title(label),btn('×',()=>d.close(),'end icon',closeText)),...kids.filter((k):k is Node|string=>!!k))
+ const heading=title(label)
+ heading.id='dlg-title-'+(++modalSeq)
+ const d=h('dialog','stack')
+ d.setAttribute('aria-labelledby',heading.id)
+ d.append(row(heading,btn('×',()=>d.close(),'end icon',closeText)),...kids.filter((k):k is Node|string=>!!k))
  const ime=trackIme(d)
  let escBlockedUntil=0
  d.addEventListener('keydown',ev=>{
@@ -249,7 +254,7 @@ export function modal(label:string,...kids:Child[]){
  d.addEventListener('cancel',ev=>{
   if(ime.guard()||Date.now()<escBlockedUntil)ev.preventDefault()
  })
- d.onclose=()=>{d.remove();if(opener?.isConnected)opener.focus({preventScroll:true})}
+ d.onclose=()=>{d.remove();if(d.dataset.customFocus!=='1'&&opener?.isConnected)opener.focus({preventScroll:true})}
  document.body.append(d);d.showModal();return d
 }
 export function ask(label:string,details:string,action:Action){

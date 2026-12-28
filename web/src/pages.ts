@@ -528,30 +528,49 @@ export function openPageVersionModal(slug:string,version:number,initialLang:Page
  let readLang:PageLang=initialLang
  let vData:Data|null=null
  const body=div()
+ body.tabIndex=0
+ body.setAttribute('role','region')
+ body.setAttribute('aria-label',`${t(pages[slug]||slug)} v${version}`)
+ body.setAttribute('aria-busy','true')
  const langBtns:Record<PageLang,HTMLButtonElement>={
   zh:btn('简体中文',()=>{readLang='zh';render()},'outline'),
   en:btn('English',()=>{readLang='en';render()},'outline'),
   ja:btn('日本語',()=>{readLang='ja';render()},'outline')
  }
- const render=()=>{
+ langBtns.zh.lang='zh-CN'
+ langBtns.en.lang='en'
+ langBtns.ja.lang='ja'
+ const syncLangButtons=()=>{
   for(const l of ['zh','en','ja'] as PageLang[]){
    langBtns[l].className=readLang===l?'primary':'outline'
    langBtns[l].setAttribute('aria-pressed',String(readLang===l))
   }
+ }
+ function render(){
+  syncLangButtons()
   if(!vData)return
+  body.setAttribute('aria-busy','false')
   body.replaceChildren(renderPublicSitePage(slug,vData,readLang,{historical:true}).el)
  }
+ syncLangButtons()
  const langBar=h('div','row legalLangBar',langBtns.zh,langBtns.en,langBtns.ja)
+ langBar.setAttribute('role','group')
+ langBar.setAttribute('aria-label',t('页内阅读语言（仅影响本弹窗，不改界面语言）|Reading language (this dialog only)|この画面の表示言語（UI設定は変更しません）'))
  const dlg=modal(`${t(pages[slug]||slug)} · v${version}`,langBar,body)
  dlg.classList.add('legalModal')
- dlg.addEventListener('close',()=>{if(trigger?.isConnected)trigger.focus()},{once:true})
+ dlg.dataset.customFocus='1'
+ dlg.append(row(btn('关闭并返回|Close and return|閉じて戻る',()=>dlg.close(),'end primary')))
+ dlg.addEventListener('close',()=>{if(trigger?.isConnected)trigger.focus({preventScroll:true})},{once:true})
  body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
  void api(`/pages/${slug}/versions/${version}`).then(r=>{
   if(!dlg.open)return
   vData=r
   render()
  }).catch(e=>{
-  if(dlg.open)body.replaceChildren(h('p','error wrap',message(e)))
+  if(dlg.open){
+   body.setAttribute('aria-busy','false')
+   body.replaceChildren(h('p','error wrap',message(e)))
+  }
  })
 }
 export function legalHistorySection(slug:string,data:Data|null,getLang:()=>PageLang,signal?:AbortSignal):HTMLElement|null{
@@ -580,6 +599,7 @@ export function legalHistorySection(slug:string,data:Data|null,getLang:()=>PageL
     const isCur=item.isCurrent===true
     const eff=item.effectiveAt?formatLocalTime(item.effectiveAt,getLang()):''
     const viewBtn=btn('查看此版本|View version|この版を見る',()=>{openPageVersionModal(slug,v,getLang(),viewBtn)},'outline')
+    viewBtn.setAttribute('aria-haspopup','dialog')
     listEl.append(h('div','row legalHistoryItem',
      h('strong','',`v${v}`),
      isCur?h('span','stateTag',t('当前生效|Current|現行')):'',
@@ -614,38 +634,59 @@ export function openLegalModal(
   onClose?:()=>void
  }
 ){
+ if(document.querySelector('dialog.legalModal[open]'))return
  let readLang:PageLang=initialLang
  let pageData:Data|null=null,unavailable=false
  const body=div()
- const setLang=(next:PageLang)=>{
-  readLang=next
-  if(pageData&&!unavailable)opts?.onLangChange?.(readLang)
-  render()
- }
+ body.tabIndex=0
+ body.setAttribute('role','region')
+ body.setAttribute('aria-label',t(pages[slug]||slug))
+ body.setAttribute('aria-busy','true')
  const langBtns:Record<PageLang,HTMLButtonElement>={
   zh:btn('简体中文',()=>setLang('zh'),'outline'),
   en:btn('English',()=>setLang('en'),'outline'),
   ja:btn('日本語',()=>setLang('ja'),'outline')
  }
- const render=()=>{
+ langBtns.zh.lang='zh-CN'
+ langBtns.en.lang='en'
+ langBtns.ja.lang='ja'
+ const syncLangButtons=()=>{
   for(const l of ['zh','en','ja'] as PageLang[]){
    langBtns[l].className=readLang===l?'primary':'outline'
    langBtns[l].setAttribute('aria-pressed',String(readLang===l))
   }
+ }
+ const render=()=>{
+  syncLangButtons()
+  body.setAttribute('aria-busy','false')
   const rendered=renderPublicSitePage(slug,pageData||{slug,published:false,operatorConfigured:false},readLang,{unavailable})
   const hist=unavailable?null:legalHistorySection(slug,pageData,()=>readLang)
   body.replaceChildren(rendered.el,...(hist?[hist]:[]))
  }
+ function setLang(next:PageLang){
+  readLang=next
+  if(pageData&&!unavailable)opts?.onLangChange?.(readLang)
+  render()
+ }
+ syncLangButtons()
  const extLink=h('a','outline legalNewTab',t('在新标签打开 ↗|Open in new tab ↗|新しいタブで開く ↗'))
  extLink.href='#/'+slug
  extLink.target='_blank'
  extLink.rel='noopener'
- const langBar=h('div','row legalLangBar',langBtns.zh,langBtns.en,langBtns.ja,extLink)
+ extLink.setAttribute('aria-label',slug==='terms'
+  ?t('在新标签打开《服务条款》|Open Terms of Service in new tab|利用規約を新しいタブで開く')
+  :t('在新标签打开《隐私政策》|Open Privacy Policy in new tab|プライバシーポリシーを新しいタブで開く'))
+ const langGroup=h('div','row',langBtns.zh,langBtns.en,langBtns.ja)
+ langGroup.setAttribute('role','group')
+ langGroup.setAttribute('aria-label',t('页内阅读语言（仅影响本弹窗，不改界面语言）|Reading language (this dialog only)|この画面の表示言語（UI設定は変更しません）'))
+ const langBar=h('div','row legalLangBar',langGroup,extLink)
  const dlg=modal(pages[slug]||slug,langBar,body)
  dlg.classList.add('legalModal')
+ dlg.dataset.customFocus='1'
+ dlg.append(row(btn('关闭并返回|Close and return|閉じて戻る',()=>dlg.close(),'end primary')))
  dlg.addEventListener('close',()=>{
   if(opts?.onClose)opts.onClose()
-  else if(trigger?.isConnected)trigger.focus()
+  else if(trigger?.isConnected)trigger.focus({preventScroll:true})
  },{once:true})
  body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
  void api('/pages/'+slug).then(r=>{
