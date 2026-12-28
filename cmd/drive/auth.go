@@ -508,7 +508,7 @@ func checkBackupDirEnv(hasPoolFS bool, poolDev uint64) (bool, bool, string, stri
 	}
 }
 
-const expectedStorageRevision int64 = 15
+const expectedStorageRevision int64 = 16
 
 func (c *request) requireSetupEnvReady() {
 	c.checkPool("default", true)
