@@ -245,6 +245,11 @@ footer button{font-size:12px;color:var(--text-2)}
 .shareCardMeta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;color:var(--text-2);font-size:13px}
 .shareCardHead{align-items:center;justify-content:space-between;gap:8px}
 .shareCardHead button{min-height:44px}
+.shareBannerInfo{gap:4px;flex:1 1 220px;min-width:0}
+.shareNoteBox,.shareNoteBanner{padding:8px 10px;border:var(--line);border-left:3px solid var(--primary);border-radius:var(--r-ctl);background:var(--surface);color:var(--text);font-size:13px;line-height:1.5}
+.shareNoteLine{display:block;font-size:12px;line-height:1.35;margin-top:2px}
+.shareNoteCount{align-self:flex-end;font-size:12px}
+.shareNoteCount.over{color:var(--danger);font-weight:500}
 .searchWarn{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px}
 .shareSection{padding-top:12px;border-top:var(--line);gap:10px}
 .shareSection button,.shareItem button{min-height:44px}

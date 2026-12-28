@@ -30,7 +30,7 @@ const visible = `select t.id,t.owner "ownerId",coalesce(parent,'') "parentId",na
 
 const visibleShared = `select t.id,t.owner "ownerId",coalesce(parent,'') "parentId",name,kind,coalesce(size,0) size,t.created "createdAt",t.updated "updatedAt",deleted "deletedAt",version_id "versionId",hash,blob,pool,trashed,
  exists(select from favorites where uid=$1 and file=t.id) favorite,
- s.permission,s.file scope,sh.id "shareId",sh.created "sharedAt"
+ s.permission,s.file scope,sh.id "shareId",sh.created "sharedAt",sh.note "shareNote"
  from tree t
  join shares sh on sh.file=t.id and sh.uid=$1
  left join lateral (select file,permission from shares where file=any(t.ids) and uid=$1 order by permission desc,array_position(t.ids,file) limit 1) s on true
@@ -401,9 +401,12 @@ func (c *request) browse() M {
 			"shareRootId": f.s("scope"),
 		}
 		if f.s("ownerId") != c.uid && f.s("scope") != "" {
-			if sh := c.one("select id,created from shares where file=$1 and uid=$2", f.s("scope"), c.uid); sh != nil {
+			if sh := c.one("select id,created,note from shares where file=$1 and uid=$2", f.s("scope"), c.uid); sh != nil {
 				current["shareId"] = sh.s("id")
 				current["sharedAt"] = sh.s("created")
+				if sh.s("note") != "" {
+					current["shareNote"] = sh.s("note")
+				}
 			}
 		}
 	}
@@ -493,6 +496,9 @@ func (c *request) browse() M {
 			}
 		}
 		clean(m)
+		if m.has("shareNote") && m.s("shareNote") == "" {
+			delete(m, "shareNote")
+		}
 		if view != "trash" && view != "shared" && m.s("ownerId") == c.uid && m.s("kind") == "folder" {
 			ownedFolders = append(ownedFolders, m.s("id"))
 		}
@@ -967,8 +973,11 @@ func (c *request) fileDetail(id string) M {
 			node["ownerName"] = ow.s("name")
 		}
 		if scope != "" {
-			if sh := c.one("select id,created from shares where file=$1 and uid=$2", scope, c.uid); sh != nil {
+			if sh := c.one("select id,created,note from shares where file=$1 and uid=$2", scope, c.uid); sh != nil {
 				node["sharedAt"] = sh.s("created")
+				if sh.s("note") != "" {
+					node["shareNote"] = sh.s("note")
+				}
 				if scope == id {
 					node["shareId"] = sh.s("id")
 				}

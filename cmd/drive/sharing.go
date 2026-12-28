@@ -554,6 +554,30 @@ func recordAudit(actor, action, target string) {
 	d.rows("COMMIT")
 }
 
+const maxShareNoteRunes = 200
+
+func parseShareNote(m M) (string, bool) {
+	if !m.has("note") || m["note"] == nil {
+		return "", false
+	}
+	raw, ok := m["note"].(string)
+	if !ok {
+		bad()
+	}
+	note := strings.ReplaceAll(raw, "\r\n", "\n")
+	note = strings.ReplaceAll(note, "\r", "\n")
+	note = strings.TrimSpace(note)
+	for _, r := range note {
+		if r != '\n' && r != '\t' && (r < 0x20 || r == 0x7f) {
+			bad()
+		}
+	}
+	if utf8.RuneCountInString(note) > maxShareNoteRunes {
+		fail(400, "share_note_too_long", fmt.Sprintf("共享附言不能超过 %d 个字符", maxShareNoteRunes))
+	}
+	return note, true
+}
+
 func decorateLinkRow(x M) M {
 	active := !x.has("revokedAt") && !x.b("expired") && !x.b("exhausted") && !x.b("trashed")
 	x["active"] = active
@@ -574,7 +598,7 @@ func (c *request) shares(p []string) any {
 	if p[0] == "shares" {
 		switch c.method {
 		case "GET":
-			return list(c.rows(`select s.id,s.uid "userId",u.username,u.display_name "userDisplayName",case when u.avatar_id<>'' then '/api/v1/users/'||u.id||'/avatar?v='||u.avatar_id else '' end "userAvatarUrl",s.file "fileId",f.name,f.owner "ownerId",o.username "ownerUsername",o.display_name "ownerDisplayName",case when o.avatar_id<>'' then '/api/v1/users/'||o.id||'/avatar?v='||o.avatar_id else '' end "ownerAvatarUrl",s.permission,s.created "createdAt" from shares s join tree f on f.id=s.file join users u on u.id=s.uid join users o on o.id=f.owner where ((s.uid=$1 and o.status='active') or f.owner=$1) and not f.trashed order by s.created desc,s.id asc`, c.uid))
+			return list(c.rows(`select s.id,s.uid "userId",u.username,u.display_name "userDisplayName",case when u.avatar_id<>'' then '/api/v1/users/'||u.id||'/avatar?v='||u.avatar_id else '' end "userAvatarUrl",s.file "fileId",f.name,f.owner "ownerId",o.username "ownerUsername",o.display_name "ownerDisplayName",case when o.avatar_id<>'' then '/api/v1/users/'||o.id||'/avatar?v='||o.avatar_id else '' end "ownerAvatarUrl",s.permission,s.note,s.created "createdAt" from shares s join tree f on f.id=s.file join users u on u.id=s.uid join users o on o.id=f.owner where ((s.uid=$1 and o.status='active') or f.owner=$1) and not f.trashed order by s.created desc,s.id asc`, c.uid))
 		case "POST":
 			folderNode := c.node(file, false)
 			if folderNode.s("kind") != "folder" {
@@ -588,16 +612,21 @@ func (c *request) shares(p []string) any {
 			if target == "" {
 				bad()
 			}
+			note, hasNote := parseShareNote(m)
 			u := c.one("select id from users where ((lower(email)=lower($1) and verified) or (lower(username)=lower($1) and $3)) and id<>$2 and status='active'", target, c.uid, c.settings("auth").b("shareByName"))
 			if u == nil {
 				fail(404, "share_target_unavailable", "无法共享给该用户")
 			}
-			x := c.one(`insert into shares(id,file,uid,permission) values($1,$2,$3,$4) on conflict(file,uid) do update set permission=excluded.permission returning id,file "fileId",uid "userId",permission,created "createdAt"`, id(), file, u.s("id"), perm)
+			x := c.one(`insert into shares(id,file,uid,permission,note) values($1,$2,$3,$4,$5) on conflict(file,uid) do update set permission=excluded.permission,note=case when $6 then excluded.note else shares.note end returning id,file "fileId",uid "userId",permission,note,created "createdAt"`, id(), file, u.s("id"), perm, note, hasNote)
 			permText := "只读"
 			if perm == "write" {
 				permText = "读写"
 			}
-			c.notify(u.s("id"), fmt.Sprintf("有人与你共享了文件夹「%s」（%s）", folderNode.s("name"), permText))
+			notifMsg := fmt.Sprintf("有人与你共享了文件夹「%s」（%s）", folderNode.s("name"), permText)
+			if x.s("note") != "" {
+				notifMsg += "\n附言：" + x.s("note")
+			}
+			c.notify(u.s("id"), notifMsg)
 			c.auditWith("share-create", x.s("id"), "success", M{"fileId": file, "targetUid": u.s("id"), "permission": perm})
 			c.change(c.uid, file, "share", u.s("id"))
 			return x
@@ -621,10 +650,11 @@ func (c *request) shares(p []string) any {
 			if perm != "read" && perm != "write" {
 				bad()
 			}
-			upd := require(c.one("update shares s set permission=$3 from files f where s.file=f.id and s.id=$1 and f.owner=$2 returning s.id,s.permission,s.uid,s.file", key, c.uid, perm))
+			note, hasNote := parseShareNote(m)
+			upd := require(c.one("update shares s set permission=$3,note=case when $5 then $4 else s.note end from files f where s.file=f.id and s.id=$1 and f.owner=$2 returning s.id,s.permission,s.note,s.uid,s.file", key, c.uid, perm, note, hasNote))
 			c.auditWith("share-update", upd.s("id"), "success", M{"fileId": upd.s("file"), "targetUid": upd.s("uid"), "permission": upd.s("permission")})
 			c.change(c.uid, upd.s("file"), "share-update", upd.s("uid"))
-			return M{"id": upd.s("id"), "permission": upd.s("permission")}
+			return M{"id": upd.s("id"), "permission": upd.s("permission"), "note": upd.s("note")}
 		}
 	}
 	switch c.method {

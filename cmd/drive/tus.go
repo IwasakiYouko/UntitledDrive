@@ -27,6 +27,9 @@ var storageMigration string
 //go:embed migrations/upload_001.sql
 var uploadReceiptMigration string
 
+//go:embed migrations/shares_001.sql
+var shareNoteMigration string
+
 type storageMigrationStep struct {
 	rev   int64
 	apply func(*db)
@@ -57,6 +60,7 @@ var storageMigrations = []storageMigrationStep{
 	{rev: 20, apply: func(d *db) { d.rows(poolWeightModeMigration) }},
 	{rev: 21, apply: func(d *db) { d.rows(mediaMetaMigration) }},
 	{rev: 22, apply: func(d *db) { d.rows(uploadReceiptMigration) }},
+	{rev: 23, apply: func(d *db) { d.rows(shareNoteMigration) }},
 }
 
 func expectedStorageRevision() int64 {

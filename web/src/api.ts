@@ -24,14 +24,14 @@ export interface Entry extends Data {
   parentId?:string; permission?:string; favorite?:boolean; shareRootId?:string; path?:string
   hash?:string; createdByName?:string; updatedByName?:string
   deletedAt?:string; deletedByName?:string; deletedByOther?:boolean; deletedBySelf?:boolean
-  ownerName?:string; sharedAt?:string; shareId?:string
+  ownerName?:string; sharedAt?:string; shareId?:string; shareNote?:string
   shareCount?:number; inheritedShare?:boolean; activeLinkCount?:number; sharedWithMe?:boolean; shareScope?:'root'|'inherited'
   mediaInfo?:MediaInfo
   conflictCopy?:boolean; conflictOriginalName?:string; conflictOriginalId?:string
 }
 export interface Listing {
   items:Entry[]; breadcrumbs?:Entry[]
-  current?:{id:string; name:string; permission:string; ownerId:string; ownerName?:string; shareRootId?:string; shareId?:string; sharedAt?:string}
+  current?:{id:string; name:string; permission:string; ownerId:string; ownerName?:string; shareRootId?:string; shareId?:string; sharedAt?:string; shareNote?:string}
   incomplete?:boolean; timedOut?:boolean
 }
 export const base='/api/v1'

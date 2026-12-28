@@ -691,13 +691,14 @@ function notificationsView(user:User,signal?:AbortSignal){
    const tag=h('span','stateTag'+(isRead?' unknown':''),t(isRead?'✓ 已读|✓ Read|✓ 既読':'● 未读|● Unread|● 未読'))
    const head=row(tag,h('small','muted',date(String(r.createdAt||''))))
    const msgText=String(r.message||'')
+   const msgHead=msgText.split('\n')[0]||''
    const body=h('p','wrap',msgText)
    let gotoBtn:HTMLButtonElement|null=null
-   if(/我的分享|分享链接/.test(msgText))gotoBtn=btn('前往我的分享|Open My Links|共有リンクを開く',()=>go('links'),'outline')
-   else if(/共享了文件夹|共享文件夹/.test(msgText))gotoBtn=btn('前往与我共享|Open Shared|共有フォルダを開く',()=>go('shared'),'outline')
-   else if(/等待审核/.test(msgText)&&(user.role==='admin'||user.role==='superadmin'))gotoBtn=btn('前往用户审核|Review users|ユーザー審査へ',()=>go('admin/users'),'outline')
-   else if(/默认正文|站点页面/.test(msgText)&&user.role==='superadmin')gotoBtn=btn('前往站点页面查看差异|Inspect in Site pages|サイトページで差分確認',()=>go('admin/pages'),'outline')
-   else if(/存储与灾备|备份/.test(msgText)&&user.role==='superadmin')gotoBtn=btn('前往存储与灾备|Open storage & recovery|ストレージと復旧へ',()=>go('admin/storage'),'outline')
+   if(/我的分享|分享链接/.test(msgHead))gotoBtn=btn('前往我的分享|Open My Links|共有リンクを開く',()=>go('links'),'outline')
+   else if(/共享了文件夹|共享文件夹/.test(msgHead))gotoBtn=btn('前往与我共享|Open Shared|共有フォルダを開く',()=>go('shared'),'outline')
+   else if(/等待审核/.test(msgHead)&&(user.role==='admin'||user.role==='superadmin'))gotoBtn=btn('前往用户审核|Review users|ユーザー審査へ',()=>go('admin/users'),'outline')
+   else if(/默认正文|站点页面/.test(msgHead)&&user.role==='superadmin')gotoBtn=btn('前往站点页面查看差异|Inspect in Site pages|サイトページで差分確認',()=>go('admin/pages'),'outline')
+   else if(/存储与灾备|备份/.test(msgHead)&&user.role==='superadmin')gotoBtn=btn('前往存储与灾备|Open storage & recovery|ストレージと復旧へ',()=>go('admin/storage'),'outline')
    const markBtn=!isRead&&itemId?btn('标为已读|Mark read|既読にする',async()=>{
     const res=await patch('/notifications/'+id(itemId),{read:true})
     if(signal?.aborted||state.user?.id!==uid)return

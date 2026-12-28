@@ -205,6 +205,14 @@ const copyDirectLabel='复制直链|Copy direct link|直接リンクをコピー
 const revoke='撤销|Revoke|取り消す'
 const removeRecordLabel='移除历史记录|Remove record|履歴を削除'
 const editLabel='编辑|Edit|編集'
+const MAX_SHARE_NOTE_CHARS=200
+const normalizeShareNote=(raw:string)=>raw.replace(/\r\n?/g,'\n').trim()
+const countUnicodeChars=(s:string)=>Array.from(s).length
+function renderPlainShareNote(note:string):HTMLElement{
+ const box=h('p','shareNoteBox wrap')
+ box.append(h('strong','',t('附言：|Note: |メモ：')),document.createTextNode(note))
+ return box
+}
 
 const noteURLPattern=/https?:\/\/[^\s<>"'`]+/gi
 function trimNoteURL(raw:string):[string,string]{
@@ -924,15 +932,40 @@ export function share(x:Entry,onChanged?:()=>void){
    onChanged?.()
    window.dispatchEvent(new Event('fileschanged'))
   }
+  const noteInput=document.createElement('textarea')
+  noteInput.name='note'
+  noteInput.rows=2
+  noteInput.placeholder=t('可选，最多 200 字，仅纯文本展示给对方|Optional, up to 200 chars, shown as plain text to recipient|任意・200文字以内（相手にプレーンテキストで表示）')
+  const noteCountId='share-note-count-'+Math.random().toString(36).slice(2,8)
+  const noteCount=h('small','muted shareNoteCount')
+  noteCount.id=noteCountId
+  noteCount.setAttribute('aria-live','polite')
+  noteInput.setAttribute('aria-describedby',noteCountId)
+  const updateNoteCount=()=>{
+   const n=countUnicodeChars(normalizeShareNote(noteInput.value))
+   const over=n>MAX_SHARE_NOTE_CHARS
+   noteCount.classList.toggle('over',over)
+   noteInput.setAttribute('aria-invalid',over?'true':'false')
+   noteCount.textContent=over
+    ?(lang()==='en'?`${n} / ${MAX_SHARE_NOTE_CHARS} characters (exceeds limit)`:lang()==='ja'?`${n} / ${MAX_SHARE_NOTE_CHARS} 文字（上限超過）`:`${n} / ${MAX_SHARE_NOTE_CHARS} 字（超出上限）`)
+    :`${n} / ${MAX_SHARE_NOTE_CHARS}`
+  }
+  noteInput.addEventListener('input',updateNoteCount)
+  updateNoteCount()
   const addForm=form('添加成员|Add member|メンバーを追加',async v=>{
    const payload:Data={fileId:x.id,permission:v.permission}
    const target=String(v.username||'').trim()
    if(target.includes('@'))payload.email=target;else payload.username=target
+   const noteVal=normalizeShareNote(String(v.note||''))
+   if(countUnicodeChars(noteVal)>MAX_SHARE_NOTE_CHARS){
+    throw Error(t('共享附言不能超过 200 个字符|Share note cannot exceed 200 characters|共有メモは 200 文字以内で入力してください'))
+   }
+   if(noteVal)payload.note=noteVal
    await post('/shares',payload)
    toast(t(done))
    emitShareChange()
    showMembers()
-  },field('完整邮箱（或站点允许的用户名）|Full email (or allowed username)|メールアドレス（または許可されたユーザー名）',input('username'),true),field(labels.permission,select('permission',permission)))
+  },field('完整邮箱（或站点允许的用户名）|Full email (or allowed username)|メールアドレス（または許可されたユーザー名）',input('username'),true),field(labels.permission,select('permission',permission)),field('附言（可选，最多 200 字，纯文本）|Note (optional, max 200 chars, plain text)|メモ（任意・200文字以内・プレーンテキスト）',noteInput),noteCount)
   const revokeNotice=hint('修改权限或撤销共享后将立即生效；对方已下载到本地设备的内容无法收回。|Permission changes and revocations take effect promptly; content already downloaded to the recipient’s device cannot be recalled.|権限変更や共有の取り消しは速やかに反映されますが、相手が端末へダウンロード済みの内容は回収できません。')
   const listSection=h('section','stack shareSection',h('h3','',t('已共享成员|Shared members|共有メンバー')),revokeNotice)
   if(!members.length){
@@ -950,6 +983,7 @@ export function share(x:Entry,onChanged?:()=>void){
       :`确定撤销「${peerName}」对该文件夹的站内共享？撤销后对方将无法继续访问，但已下载到对方设备的内容无法收回。`
     listSection.append(h('div','stack shareItem',
      row(userAvatar(peer,'userAvatar'),h('strong','wrap',peerName),m.userDisplayName&&m.username&&m.userDisplayName!==m.username&&h('small','muted','@'+m.username),m.createdAt&&h('small','muted end',`${t(labels.sharedAt)}：${date(m.createdAt)}`)),
+     typeof m.note==='string'&&m.note.trim()?renderPlainShareNote(m.note):null,
      row(permSelect,btn(save,async()=>{await patch(key,{permission:permSelect.value});toast(t(done));emitShareChange();showMembers()},'outline'),btn(revoke,()=>ask(revoke,revokeConfirm,async()=>{await del(key);toast(t(done));emitShareChange();showMembers()}),'danger'))
     ))
    }
@@ -1204,6 +1238,7 @@ export function shares(signal?:AbortSignal){
      return card(
       h('div','row shareCardHead',row(userAvatar(peer,'userAvatar'),h('h3','wrap',folderName)),!isOwner&&h('span','muted',t('与我共享|Shared with me|共有された項目'))),
       meta,
+      typeof r.note==='string'&&r.note.trim()?renderPlainShareNote(r.note):null,
       ops
      )
     }

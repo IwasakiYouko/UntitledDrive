@@ -537,6 +537,10 @@ func inspectSnapshotAssets(key string, insert func(snapshotRow), out string) (in
 			if !m.has("published_by") || m["published_by"] == nil {
 				m["published_by"] = ""
 			}
+		case "shares":
+			if !m.has("note") || m["note"] == nil {
+				m["note"] = ""
+			}
 		case "settings":
 			switch m.s("section") {
 			case "smtp", "providers", "backup", "auth":

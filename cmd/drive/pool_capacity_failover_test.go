@@ -2750,16 +2750,16 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 			t.Fatalf("schemaMigrations[%d].rev=%d want %d", i, step.rev, i+1)
 		}
 	}
-	if expectedStorageRevision() != 22 {
-		t.Fatalf("expectedStorageRevision=%d want 22", expectedStorageRevision())
+	if expectedStorageRevision() != 23 {
+		t.Fatalf("expectedStorageRevision=%d want 23", expectedStorageRevision())
 	}
 	for i, step := range storageMigrations {
 		if step.rev != int64(i+1) {
 			t.Fatalf("storageMigrations[%d].rev=%d want %d", i, step.rev, i+1)
 		}
 	}
-	if !schemaLedgerComplete(M{"n": int64(22), "min_v": int64(1), "max_v": int64(22)}, 22) {
-		t.Fatal("exact 1..22 ledger must pass")
+	if !schemaLedgerComplete(M{"n": int64(23), "min_v": int64(1), "max_v": int64(23)}, 23) {
+		t.Fatal("exact 1..23 ledger must pass")
 	}
 	for _, badLedger := range []M{
 		nil,
@@ -2822,8 +2822,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		runStartupBootstrap(emptyState)
 		onStorageMigrationApply = nil
 
-		if len(applied) != 22 {
-			t.Fatalf("fresh DB expected 22 storage migrations applied, got %v", applied)
+		if len(applied) != 23 {
+			t.Fatalf("fresh DB expected 23 storage migrations applied, got %v", applied)
 		}
 		for i, rev := range applied {
 			if rev != int64(i+1) {
@@ -2839,7 +2839,7 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		if v := de.one("select array_agg(v order by v)::text v from schema_version").s("v"); v != "{1,2,3,4}" {
 			t.Fatalf("unexpected fresh schema_version: %s", v)
 		}
-		if v := de.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22}" {
+		if v := de.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23}" {
 			t.Fatalf("unexpected fresh storage_revision: %s", v)
 		}
 		if wm := de.one("select weight_mode from pools where id='default'").s("weight_mode"); wm != "auto" {
@@ -2860,8 +2860,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		facts := M(dbChk["facts"].(map[string]any))
 		if dbChk.s("status") != "pass" || dbChk.s("code") != "ok" ||
 			jsonInt64(t, facts, "schemaVersion") != 4 ||
-			jsonInt64(t, facts, "storageRevision") != 22 ||
-			jsonInt64(t, facts, "expectedStorageRevision") != 22 {
+			jsonInt64(t, facts, "storageRevision") != 23 ||
+			jsonInt64(t, facts, "expectedStorageRevision") != 23 {
 			t.Fatalf("unexpected database setup check: %v", dbChk)
 		}
 		if p, ok := catchProblem(func() {
@@ -2970,6 +2970,7 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 			('ver-2','f-doc','b-v2','v3-usr'),
 			('ver-tr','f-trf','b-tr','v3-usr')`)
 		d3.rows(`insert into upload_receipts(id,uid,size,file,version) values('v3-rcpt','v3-usr',250,'f-doc','ver-2')`)
+		d3.rows(`insert into shares(id,file,uid,permission) values('v3-sh','f-docs','v3-sup','read')`)
 		d3.rows(`insert into jobs(id,kind,source,target,status,done) values('v3-job','migrate','default','pool2','done',3)`)
 		d3.rows(`insert into links(id,file,token,password,expires,downloads,cap,preview,direct,note,revoked) values
 			('l-act','f-doc',$1,'',now()+interval '5 days',2,10,false,true,'v3-active',null),
@@ -3033,25 +3034,28 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		runStartupBootstrap(v3State)
 		onStorageMigrationApply = nil
 
-		if len(applied) != 19 {
-			t.Fatalf("v3->v22 retry expected 19 applied revisions (4..22), got %v", applied)
+		if len(applied) != 20 {
+			t.Fatalf("v3->v23 retry expected 20 applied revisions (4..23), got %v", applied)
 		}
 		for i, rev := range applied {
 			if rev != int64(i+4) {
-				t.Fatalf("v3->v22 upgrade order mismatch at %d: got %v", i, applied)
+				t.Fatalf("v3->v23 upgrade order mismatch at %d: got %v", i, applied)
 			}
 		}
 		if token != "" {
 			t.Fatal("populated upgraded instance must not issue a setup token")
 		}
-		if v := d3.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22}" {
+		if v := d3.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23}" {
 			t.Fatalf("unexpected upgraded storage_revision: %s", v)
 		}
 		if d3.one("select 1 x from information_schema.tables where table_schema='drive' and table_name='media_metadata'") == nil {
-			t.Fatal("v3->v22 upgrade must create drive.media_metadata")
+			t.Fatal("v3->v23 upgrade must create drive.media_metadata")
 		}
 		if lr := d3.one("select conflict_copy, conflict_original_name, conflict_original_id from upload_receipts where id='v3-rcpt'"); lr == nil || lr.b("conflict_copy") || lr.s("conflict_original_name") != "" || lr.s("conflict_original_id") != "" {
-			t.Fatalf("v3->v22 legacy upload_receipts row must default conflict_copy=false and empty originals, got %v", lr)
+			t.Fatalf("v3->v23 legacy upload_receipts row must default conflict_copy=false and empty originals, got %v", lr)
+		}
+		if ls := d3.one("select note from shares where id='v3-sh'"); ls == nil || ls.s("note") != "" {
+			t.Fatalf("v3->v23 legacy share row must default note='', got %v", ls)
 		}
 
 		// POOL-05 v20 upgrade compatibility: pre-existing stock pool preserves manual weight_mode without silent policy drift.

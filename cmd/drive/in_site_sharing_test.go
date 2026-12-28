@@ -2,7 +2,10 @@
 package main
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -578,5 +581,171 @@ func TestShareeTrashScopedViewAndRestoreAfterUndoBoundary(t *testing.T) {
 	}
 	if r := callDrive("GET", "/api/v1/files?view=trash&parentId="+teamDocs, cookieB, nil, nil); r.Code != 404 {
 		t.Fatalf("revoked B scoped trash expected 404, got %d", r.Code)
+	}
+}
+
+func TestInSiteShareOptionalNoteValidationIsolationAuditAndBackupRestore(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	if d.one("select v from storage_revision where v=23") == nil {
+		t.Fatal("expected storage_revision=23 for shares_001.sql")
+	}
+	cookieA := seedUserSession(d, "shn-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "shn-b", "user", 64<<20)
+	cookieD := seedUserSession(d, "shn-d", "user", 64<<20)
+	d.rows("update users set display_name='所有者阳子',email='shn-owner@example.test',verified=true where id='shn-a'")
+	d.rows("update users set display_name='成员小乙',email='shn-b@example.test',verified=true where id='shn-b'")
+	d.rows("update users set display_name='成员小丁',email='shn-d@example.test',verified=true where id='shn-d'")
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	mkRec := callDrive("POST", "/api/v1/folders", cookieA, strings.NewReader(`{"parentId":"","name":"NoteDocs"}`), jsonHdr)
+	if mkRec.Code != 200 {
+		t.Fatalf("mkdir NoteDocs: %d %s", mkRec.Code, mkRec.Body.String())
+	}
+	folderID := decodeJSON(t, mkRec).s("id")
+
+	// 1. Multi-byte UTF-8 length validation: 201 Chinese chars & 201 4-byte emojis rejected; control char rejected.
+	cjk200 := strings.Repeat("中", 200)
+	cjk201 := strings.Repeat("中", 201)
+	emoji200 := strings.Repeat("😀", 200)
+	emoji201 := strings.Repeat("😀", 201)
+	for _, over := range []string{cjk201, emoji201} {
+		r := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"shn-b@example.test","permission":"read","note":%q}`, folderID, over)), jsonHdr)
+		if r.Code != 400 || decodeJSON(t, r).s("code") != "share_note_too_long" {
+			t.Fatalf("over-limit note expected 400 share_note_too_long, got %d %s", r.Code, r.Body.String())
+		}
+	}
+	if r := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"shn-b@example.test","permission":"read","note":"bad\u0007ctrl"}`, folderID)), jsonHdr); r.Code != 400 {
+		t.Fatalf("control char in note expected 400, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 2. Empty/omitted note stays backwards-compatible (D gets no note, no 附言 line in notification).
+	rD := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"shn-d@example.test","permission":"read"}`, folderID)), jsonHdr)
+	if rD.Code != 200 {
+		t.Fatalf("share without note to D failed: %d %s", rD.Code, rD.Body.String())
+	}
+	if nD := d.one("select message from notifications where uid='shn-d' order by id desc limit 1").s("message"); strings.Contains(nD, "附言") {
+		t.Fatalf("share without note must not append 附言 line: %q", nD)
+	}
+
+	// 3. Exactly 200 Chinese chars & 200 4-byte emojis accepted; plain-text special chars preserved verbatim.
+	r200 := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"shn-b@example.test","permission":"read","note":%q}`, folderID, cjk200)), jsonHdr)
+	if r200.Code != 200 || decodeJSON(t, r200).s("note") != cjk200 {
+		t.Fatalf("200 CJK note expected 200 and verbatim note, got %d %s", r200.Code, r200.Body.String())
+	}
+	rEmoji := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"shn-b@example.test","permission":"write","note":%q}`, folderID, emoji200)), jsonHdr)
+	if rEmoji.Code != 200 || decodeJSON(t, rEmoji).s("note") != emoji200 {
+		t.Fatalf("200 4-byte emoji note expected 200 and verbatim note, got %d %s", rEmoji.Code, rEmoji.Body.String())
+	}
+
+	secretNote := "仅限小乙查看 <script>alert(1)</script> 机密附言XYZ"
+	rB := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"shn-b@example.test","permission":"write","note":%q}`, folderID, "  "+secretNote+"  ")), jsonHdr)
+	if rB.Code != 200 {
+		t.Fatalf("share with plain-text note to B failed: %d %s", rB.Code, rB.Body.String())
+	}
+	shB := decodeJSON(t, rB)
+	if shB.s("note") != secretNote {
+		t.Fatalf("expected trimmed plain-text note %q, got %q", secretNote, shB.s("note"))
+	}
+
+	// 4. Recipient B sees note in notification, GET /shares, view=shared, current, and GET /files/{id}; Owner A sees it in GET /shares.
+	if nB := d.one("select message from notifications where uid='shn-b' order by id desc limit 1").s("message"); !strings.Contains(nB, "附言："+secretNote) {
+		t.Fatalf("recipient B notification missing plain-text note: %q", nB)
+	}
+	hasShareNote := func(cookie string) bool {
+		rec := callDrive("GET", "/api/v1/shares", cookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET /shares failed: %d %s", rec.Code, rec.Body.String())
+		}
+		for _, raw := range decodeJSON(t, rec)["items"].([]any) {
+			it := M(raw.(map[string]any))
+			if it.s("id") == shB.s("id") && it.s("note") == secretNote {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasShareNote(cookieB) {
+		t.Fatal("B GET /shares missing decoded plain-text note")
+	}
+	if !hasShareNote(cookieA) {
+		t.Fatal("Owner A GET /shares missing decoded plain-text note")
+	}
+	shViewB := decodeJSON(t, callDrive("GET", "/api/v1/files?view=shared", cookieB, nil, nil))["items"].([]any)
+	if len(shViewB) != 1 || M(shViewB[0].(map[string]any)).s("shareNote") != secretNote {
+		t.Fatalf("B view=shared missing shareNote: %v", shViewB)
+	}
+	insideB := decodeJSON(t, callDrive("GET", "/api/v1/files?parentId="+folderID, cookieB, nil, nil))
+	if M(insideB["current"].(map[string]any)).s("shareNote") != secretNote {
+		t.Fatalf("B current shared folder missing shareNote: %v", insideB["current"])
+	}
+	detailB := decodeJSON(t, callDrive("GET", "/api/v1/files/"+folderID, cookieB, nil, nil))
+	if detailB.s("shareNote") != secretNote {
+		t.Fatalf("B GET /files/{id} missing shareNote: %v", detailB)
+	}
+
+	// 5. Isolation: other sharee D, public link, and audit logs MUST NEVER contain B's note text.
+	for _, ep := range []string{"/api/v1/shares", "/api/v1/files?view=shared", "/api/v1/files?parentId=" + folderID, "/api/v1/files/" + folderID, "/api/v1/notifications"} {
+		rec := callDrive("GET", ep, cookieD, nil, nil)
+		if rec.Code != 200 || strings.Contains(rec.Body.String(), secretNote) || strings.Contains(rec.Body.String(), "机密附言XYZ") {
+			t.Fatalf("other sharee D endpoint %s leaked B's note: %d %s", ep, rec.Code, rec.Body.String())
+		}
+	}
+	shViewD := decodeJSON(t, callDrive("GET", "/api/v1/files?view=shared", cookieD, nil, nil))["items"].([]any)
+	if len(shViewD) != 1 || M(shViewD[0].(map[string]any)).has("shareNote") {
+		t.Fatalf("empty note for D should omit shareNote on view=shared, got %v", shViewD)
+	}
+	pubCreate := callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, folderID)), jsonHdr)
+	if pubCreate.Code != 200 {
+		t.Fatalf("create public link failed: %d %s", pubCreate.Code, pubCreate.Body.String())
+	}
+	pubTok := decodeJSON(t, pubCreate).s("token")
+	pubRec := callDrive("GET", "/api/v1/public/"+pubTok, "", nil, nil)
+	if pubRec.Code != 200 || strings.Contains(pubRec.Body.String(), secretNote) || strings.Contains(pubRec.Body.String(), "机密附言XYZ") {
+		t.Fatalf("public link leaked in-site share note: %d %s", pubRec.Code, pubRec.Body.String())
+	}
+	// Updating permission via PATCH without note preserves existing note and never writes note to audit.
+	if r := callDrive("PATCH", "/api/v1/shares/"+shB.s("id"), cookieA, strings.NewReader(`{"permission":"read"}`), jsonHdr); r.Code != 200 || decodeJSON(t, r).s("note") != secretNote {
+		t.Fatalf("PATCH /shares without note must preserve note: %d %s", r.Code, r.Body.String())
+	}
+	if n := d.one("select count(*) n from audit where summary::text like $1 or target like $1", "%机密附言XYZ%").n("n"); n != 0 {
+		t.Fatalf("audit table must NEVER store share note text, found %d rows", n)
+	}
+
+	// 6. Backup & restore compatibility: v23 snapshot preserves note; legacy pre-v23 share row without note normalizes to "".
+	bkDir := filepath.Join(root, "share-note-backup")
+	if err := os.MkdirAll(bkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(bkDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRIVE_BACKUP", bkDir)
+	d.rows("BEGIN")
+	d.snapshot("snapshnote23")
+	d.rows("COMMIT")
+
+	legSnap := filepath.Join(bkDir, "snapshnote22")
+	if err := os.MkdirAll(legSnap, 0700); err != nil {
+		t.Fatal(err)
+	}
+	legShareLine := seal(jsonStr(M{"Table": "shares", "Row": M{"id": "old-sh1", "file": folderID, "uid": "shn-d", "permission": "read", "created": "2026-12-01T00:00:00Z"}})) + "\n"
+	if err := os.WriteFile(filepath.Join(legSnap, "manifest"), []byte(legShareLine), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legSnap, "seal"), []byte(seal("snapshnote22:"+fmt.Sprintf("%x", sha256.Sum256([]byte(legShareLine))))), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var normShare M
+	inspectSnapshotAssets("snapshnote22", func(r snapshotRow) { normShare = M(decode(r.Row).(map[string]any)) }, "")
+	if !normShare.has("note") || normShare.s("note") != "" {
+		t.Fatalf("legacy pre-v23 share snapshot row must normalize note='', got %v", normShare)
+	}
+
+	d.rows("truncate users, user_groups, user_group_members, pool_rules, files, blobs, media_metadata, packs, pack_entries, packed_staging, garbage, uploads, upload_receipts, versions, favorites, recent, shares, links, link_ranges, visits, traffic, changes, audit, history, mail_logs, notifications, sessions, challenges, login_attempts, identities, protocol_rules, site_assets, pages, page_versions, page_builtin_state, repo_sync_state, about_snapshots, jobs, node_enrollments, transfers, replicas cascade")
+	d.rows("BEGIN")
+	d.restoreSnapshot("snapshnote23")
+	d.rows("COMMIT")
+	if got := d.one("select note from shares where id=$1", shB.s("id")).s("note"); got != secretNote {
+		t.Fatalf("restored v23 snapshot lost share note: got %q want %q", got, secretNote)
 	}
 }

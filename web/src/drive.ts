@@ -523,7 +523,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  type DetailBundle={detail?:Entry;versions?:Data[];versionsErr?:boolean;activities?:Data[];activitiesMore?:boolean;activitiesErr?:boolean}
  const detailCache=new Map<string,DetailBundle>()
  let detailGen=0,detailCtrl:AbortController|null=null,detailLoadingKey=''
- const detailKey=(x:Entry)=>`${x.id}:${x.versionId||''}:${x.updatedAt||''}:${x.parentId||''}:${x.name}:${x.shareRootId||''}:${x.shareCount||0}:${x.deletedAt||''}:${x.deletedByName||''}:${x.deletedByOther?1:x.deletedBySelf?2:0}`
+ const detailKey=(x:Entry)=>`${x.id}:${x.versionId||''}:${x.updatedAt||''}:${x.parentId||''}:${x.name}:${x.shareRootId||''}:${x.shareCount||0}:${x.shareNote||''}:${x.deletedAt||''}:${x.deletedByName||''}:${x.deletedByOther?1:x.deletedBySelf?2:0}`
  const clearDetails=()=>{detailGen++;detailCtrl?.abort();detailCtrl=null;detailLoadingKey='';detailCache.clear()}
  const isReadOnlyDir=()=>home&&currentFolder?.permission==='read'
  const canModify=(y:Entry)=>y.permission!=='read'&&!(y.shareRootId&&y.id===y.shareRootId)
@@ -856,6 +856,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    location:loc||null,
    ownerName:isSharedTarget?(enriched?.ownerName||target.ownerName||currentFolder?.ownerName||null):null,
    sharedAt:isSharedTarget?(enriched?.sharedAt||target.sharedAt||currentFolder?.sharedAt||null):null,
+   shareNote:isSharedTarget?(enriched?.shareNote||target.shareNote||currentFolder?.shareNote||null):null,
    createdAt:target.createdAt||null,
    createdByName:enriched?.createdByName||null,
    updatedAt:target.updatedAt||null,
@@ -1039,22 +1040,24 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    ?[x.ownerName,permLabel(x.permission),date(x.sharedAt||x.updatedAt)].filter(Boolean).join(' · ')
    :(x.kind==='file'?size(x.size)+' · ':'')+date(x.deletedAt||x.updatedAt)
   const loc=search||(trash&&Boolean(x.shareRootId||x.path))?entryLocation(x):''
+  const shNote=page==='shared'&&typeof x.shareNote==='string'&&x.shareNote.trim()?x.shareNote.trim():''
   const delPhrase=trashDeleterPhrase(x)
   const shBadge=sharedMarkBadge(x)
   const name=btn('',()=>{
    if(isSelecting()&&(isMobile()||touchMode)){toggleSelection(x,i,'name');return}
    open(x)
-  },'filename');name.title=[x.name,loc,delPhrase].filter(Boolean).join(' — ')
+  },'filename');name.title=[x.name,loc,shNote?t('附言：|Note: |メモ：')+shNote:'',delPhrase].filter(Boolean).join(' — ')
   if(mobilePicking){
    name.setAttribute('aria-pressed',isSelected?'true':'false')
-   name.setAttribute('aria-label',x.name+(loc?' · '+loc:'')+(delPhrase?' · '+delPhrase:'')+' · '+t(isSelected?'已选中，点按取消选择|Selected, tap to deselect|選択中、タップで解除':'未选中，点按选择|Not selected, tap to select|未選択、タップで選択'))
+   name.setAttribute('aria-label',x.name+(loc?' · '+loc:'')+(shNote?' · '+t('附言：|Note: |メモ：')+shNote:'')+(delPhrase?' · '+delPhrase:'')+' · '+t(isSelected?'已选中，点按取消选择|Selected, tap to deselect|選択中、タップで解除':'未选中，点按选择|Not selected, tap to select|未選択、タップで選択'))
   }
   const pathMeta=loc?h('small','muted ellipsis entryPath',h('span','srOnly',t('位置：|Location: |場所：')),loc):null
+  const noteMeta=shNote?h('small','muted ellipsis shareNoteLine',t('附言：|Note: |メモ：')+shNote):null
   const gridDeleter=delPhrase?(()=>{const tag=h('span','sharedMark trashDeleterTag',delPhrase);tag.title=delPhrase;return h('small','trashDeleterGrid',tag)})():null
   const mobDel=delPhrase?h('span','sharedMark trashDeleterMob',delPhrase):null
   const mobileMeta=h('small','mobile muted',isSelected?h('span','selectChip','✓ '+t('已选|Selected|選択中')):null,mobDel,caption)
   const nameLine=shBadge?h('span','nameLine',h('span','ellipsis',(x.favorite?'★ ':'')+x.name),shBadge):h('span','ellipsis',(x.favorite?'★ ':'')+x.name)
-  name.append(nameLine,...(pathMeta?[pathMeta]:[]),...(gridDeleter?[gridDeleter]:[]),mobileMeta)
+  name.append(nameLine,...(pathMeta?[pathMeta]:[]),...(noteMeta?[noteMeta]:[]),...(gridDeleter?[gridDeleter]:[]),mobileMeta)
   const moreBtn=btn('•••',()=>menu(x,moreBtn),'icon rowAction',detail)
   moreBtn.dataset.rowAction='1'
   moreBtn.addEventListener('pointerdown',e=>e.stopPropagation())
@@ -1274,7 +1277,13 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      go('shared')
     }),'outline'))
    }
-   readonlyBanner.replaceChildren(h('span','wrap',barMsg),...(barBtns.length?[row(...barBtns)]:[]))
+   const barInfo=h('div','stack shareBannerInfo',h('span','wrap',barMsg))
+   if(typeof currentFolder.shareNote==='string'&&currentFolder.shareNote.trim()){
+    const noteEl=h('p','shareNoteBanner wrap')
+    noteEl.append(h('strong','',t('附言：|Note: |メモ：')),document.createTextNode(currentFolder.shareNote))
+    barInfo.append(noteEl)
+   }
+   readonlyBanner.replaceChildren(barInfo,...(barBtns.length?[row(...barBtns)]:[]))
    readonlyBanner.hidden=false
   }else{
    readonlyBanner.replaceChildren()
