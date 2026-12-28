@@ -352,7 +352,13 @@ function transcodeJobProgress(j:Data){
   box.append(hint('管理员已关闭完整转码，当前无法执行或重试；如需启用请在 A7 媒体设置中开启。|Full transcoding is disabled by the administrator. Enable it in A7 Media settings before retrying.|管理者により完全再エンコードが無効化されています。再試行するには A7 メディア設定で有効にしてください。'))
  }
  if(st==='failed'){
-  const errBox=h('p','error snapAlert',String(j.error||t('视频转换失败|Video conversion failed|動画変換に失敗しました')))
+  const errReason=String(j.errorReason||'')
+  const errText=errReason==='tmp_limit_exceeded'
+   ?t('转换临时空间超出上限，该任务已中止并释放本次临时文件（不影响其他活跃任务，不写入 SSD）。请在 A7 媒体设置核对处理临时区上限后重试。|Conversion stopped because the temporary processing space limit was exceeded. Only this job’s temporary files were cleaned up (other active jobs are unaffected; SSD is never used). Review the temporary workspace limit in A7 Media settings before retrying.|一時変換領域の上限を超えたためこのタスクを中止し、一時ファイルを解放しました（他の実行中タスクには影響せず、SSD へは退避しません）。A7 メディア設定で一時処理領域の上限を確認してから再試行してください。')
+   :errReason==='cache_limit_exceeded'
+    ?t('转码输出超出站点预览缓存上限，任务已中止并释放临时文件（原有缓存未受影响）。请在 A7 媒体设置调整缓存上限后重试。|Transcode output exceeded the site preview cache limit. Temporary files were cleaned up and existing cache was preserved. Adjust the cache limit in A7 Media settings before retrying.|変換出力がサイトのプレビューキャッシュ上限を超えたため中止し、一時ファイルを解放しました（既存キャッシュは保持されます）。A7 メディア設定で上限を調整してから再試行してください。')
+    :String(j.error||t('视频转换失败|Video conversion failed|動画変換に失敗しました'))
+  const errBox=h('p','error snapAlert',errText)
   errBox.setAttribute('role','alert')
   box.append(errBox)
  }

@@ -177,9 +177,241 @@ func measureActiveTempBytes(dir string) int64 {
 	return total
 }
 
+func failTempLimit(limit int64) {
+	failExtra(413, "conversion", "临时处理目录占用超出 tmp/ 缓存上限，当前转换已中止并释放临时文件", M{
+		"reason":     "tmp_limit_exceeded",
+		"limitBytes": limit,
+	})
+}
+
+func failCacheLimit(limit int64, msg string) {
+	if msg == "" {
+		msg = "预览输出超出预览缓存上限"
+	}
+	failExtra(413, "conversion", msg, M{
+		"reason":     "cache_limit_exceeded",
+		"limitBytes": limit,
+	})
+}
+
+func transcodeErrorReason(errMsg string) string {
+	switch {
+	case strings.Contains(errMsg, "tmp/"):
+		return "tmp_limit_exceeded"
+	case strings.Contains(errMsg, "预览缓存上限"):
+		return "cache_limit_exceeded"
+	default:
+		return ""
+	}
+}
+
+func effectiveOutputLimit(lim mediaCacheLimits, bucket string) int64 {
+	bl := lim.bucketLimit(bucket)
+	if lim.total < bl {
+		return lim.total
+	}
+	return bl
+}
+
+func isStagedTempFile(derivDir, p string) bool {
+	if derivDir == "" || p == "" {
+		return false
+	}
+	return filepath.Dir(p) == derivDir && strings.HasPrefix(filepath.Base(p), ".src-")
+}
+
 func checkTmpBudgetBeforeWork(dir string, tmpLimit int64) {
 	if tmpLimit <= 0 || measureActiveTempBytes(dir) >= tmpLimit {
-		fail(413, "conversion", "临时处理目录占用超出 tmp/ 缓存上限")
+		failTempLimit(tmpLimit)
+	}
+}
+
+func copyWithinTempBudget(dst io.Writer, src io.Reader, dir string, limTmp, maxCopy int64) (written int64, budgetExceeded bool, err error) {
+	if maxCopy < 0 {
+		return 0, true, nil
+	}
+	checkStep := int64(4 << 20)
+	if limTmp > 0 && limTmp/8 < checkStep {
+		checkStep = max(int64(32<<10), limTmp/8)
+	}
+	var sinceCheck int64
+	buf := make([]byte, 32<<10)
+	for {
+		rem := (maxCopy + 1) - written
+		if rem <= 0 {
+			break
+		}
+		readBuf := buf
+		if rem < int64(len(readBuf)) {
+			readBuf = readBuf[:rem]
+		}
+		nr, rerr := src.Read(readBuf)
+		if nr > 0 {
+			nw, werr := dst.Write(readBuf[:nr])
+			written += int64(nw)
+			sinceCheck += int64(nw)
+			if werr != nil {
+				return written, false, werr
+			}
+			if nw != nr {
+				return written, false, io.ErrShortWrite
+			}
+			if written > maxCopy {
+				return written, false, nil
+			}
+			if dir != "" && limTmp > 0 && sinceCheck >= checkStep {
+				sinceCheck = 0
+				if measureActiveTempBytes(dir) > limTmp {
+					return written, true, nil
+				}
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return written, false, rerr
+		}
+	}
+	if dir != "" && limTmp > 0 && measureActiveTempBytes(dir) > limTmp {
+		return written, true, nil
+	}
+	return written, false, nil
+}
+
+const (
+	budgetOK         int32 = 0
+	budgetTmpLimit   int32 = 1
+	budgetCacheLimit int32 = 2
+)
+
+var tempBudgetPollInterval = 250 * time.Millisecond
+
+type tempBudgetMonitor struct {
+	ctx           context.Context
+	cancel        context.CancelFunc
+	derivDir      string
+	taskWorkDir   string
+	stagedSrcPath string
+	outputPaths   []string
+	tmpLimit      int64
+	outputLimit   int64
+	exceeded      atomic.Int32
+	stopCh        chan struct{}
+	doneCh        chan struct{}
+	stopOnce      sync.Once
+}
+
+func startTempBudgetMonitor(parent context.Context, derivDir, taskWorkDir, stagedSrcPath string, outputPaths []string, tmpLimit, outputLimit int64) *tempBudgetMonitor {
+	ctx, cancel := context.WithCancel(parent)
+	m := &tempBudgetMonitor{
+		ctx:           ctx,
+		cancel:        cancel,
+		derivDir:      derivDir,
+		taskWorkDir:   taskWorkDir,
+		stagedSrcPath: stagedSrcPath,
+		outputPaths:   outputPaths,
+		tmpLimit:      tmpLimit,
+		outputLimit:   outputLimit,
+		stopCh:        make(chan struct{}),
+		doneCh:        make(chan struct{}),
+	}
+	if m.checkOnce() {
+		close(m.doneCh)
+		return m
+	}
+	interval := tempBudgetPollInterval
+	if interval <= 0 {
+		interval = 250 * time.Millisecond
+	}
+	go func() {
+		defer close(m.doneCh)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-m.stopCh:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if m.checkOnce() {
+					return
+				}
+			}
+		}
+	}()
+	return m
+}
+
+func (m *tempBudgetMonitor) checkOnce() bool {
+	if m.tmpLimit <= 0 {
+		if m.exceeded.CompareAndSwap(budgetOK, budgetTmpLimit) {
+			m.cancel()
+		}
+		return true
+	}
+	var taskTmp int64
+	if m.taskWorkDir != "" {
+		taskTmp += measureSubtreeBytes(m.taskWorkDir)
+	}
+	if m.stagedSrcPath != "" {
+		taskTmp += measureSubtreeBytes(m.stagedSrcPath)
+	}
+	if taskTmp > m.tmpLimit || (m.derivDir != "" && measureActiveTempBytes(m.derivDir) > m.tmpLimit) {
+		if m.exceeded.CompareAndSwap(budgetOK, budgetTmpLimit) {
+			m.cancel()
+		}
+		return true
+	}
+	if m.outputLimit >= 0 && len(m.outputPaths) > 0 {
+		var outBytes int64
+		for _, p := range m.outputPaths {
+			if p != "" {
+				outBytes += measureSubtreeBytes(p)
+			}
+		}
+		if outBytes > m.outputLimit {
+			if m.exceeded.CompareAndSwap(budgetOK, budgetCacheLimit) {
+				m.cancel()
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func (m *tempBudgetMonitor) stop() {
+	m.stopOnce.Do(func() {
+		close(m.stopCh)
+		<-m.doneCh
+		m.cancel()
+	})
+}
+
+func (m *tempBudgetMonitor) failIfExceeded(cacheMsg string) {
+	switch m.exceeded.Load() {
+	case budgetTmpLimit:
+		failTempLimit(m.tmpLimit)
+	case budgetCacheLimit:
+		failCacheLimit(m.outputLimit, cacheMsg)
+	}
+}
+
+func runMonitored(mon *tempBudgetMonitor, cacheMsg string, fn func()) {
+	var caught any
+	func() {
+		defer func() {
+			if v := recover(); v != nil {
+				caught = v
+			}
+		}()
+		fn()
+	}()
+	mon.stop()
+	mon.failIfExceeded(cacheMsg)
+	if caught != nil {
+		panic(caught)
 	}
 }
 
@@ -346,12 +578,27 @@ func checkOfficeIsolationReady() {
 }
 
 func defaultRunOfficeCommand(ctx context.Context, args []string) error {
-	return command(ctx, "prlimit", args...).Run()
+	tmpDir := ""
+	for i := 0; i+2 < len(args); i++ {
+		if args[i] == "--bind" && args[i+2] == "/out" {
+			tmpDir = filepath.Dir(args[i+1])
+			break
+		}
+	}
+	return commandWithTmpDir(ctx, tmpDir, "prlimit", args...).Run()
 }
 
 func command(ctx context.Context, bin string, args ...string) *exec.Cmd {
+	return commandWithTmpDir(ctx, "", bin, args...)
+}
+
+func commandWithTmpDir(ctx context.Context, tmpDir, bin string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Env = []string{"LC_ALL=C", "HOME=/nonexistent", "PATH=/usr/bin:/bin", "OPENBLAS_NUM_THREADS=1"}
+	env := []string{"LC_ALL=C", "HOME=/nonexistent", "PATH=/usr/bin:/bin", "OPENBLAS_NUM_THREADS=1"}
+	if tmpDir != "" {
+		env = append(env, "TMPDIR="+tmpDir)
+	}
+	cmd.Env = env
 	return cmd
 }
 func probeMedia(ctx context.Context, src string) M {
@@ -408,9 +655,10 @@ func convertMedia(ctx context.Context, src, dest, mode string, height int64) {
 		bad()
 	}
 	args = append(args, "-fs", "4294967296", dest)
-	cmd := command(ctx, "ffmpeg", args...)
+	tmpDir := filepath.Dir(dest)
+	cmd := commandWithTmpDir(ctx, tmpDir, "ffmpeg", args...)
 	if mode == "transcode" {
-		cmd = command(ctx, "nice", append([]string{"-n", "19", "ffmpeg"}, args...)...)
+		cmd = commandWithTmpDir(ctx, tmpDir, "nice", append([]string{"-n", "19", "ffmpeg"}, args...)...)
 	}
 	if cmd.Run() != nil {
 		fail(415, "conversion", "媒体转换失败或超时")
@@ -419,27 +667,65 @@ func convertMedia(ctx context.Context, src, dest, mode string, height int64) {
 func officeArgs(input, out string) []string {
 	return []string{"--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--ro-bind-try", "/etc/fonts", "/etc/fonts", "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", input, "/input/" + filepath.Base(input), "--bind", out, "/out", "--chdir", "/tmp", "--setenv", "HOME", "/tmp", "--remount-ro", "/", "/usr/bin/soffice", "-env:UserInstallation=file:///tmp/lo", "--headless", "--norestore", "--nologo", "--nodefault", "--convert-to", "pdf", "--outdir", "/out", "/input/" + filepath.Base(input)}
 }
-func officePDF(ctx context.Context, src io.Reader, ext, dir string, maxBytes int64) string {
+func officePDF(ctx context.Context, src io.Reader, ext, dir string, maxBytes int64, derivDir string, lim mediaCacheLimits) string {
 	checkOfficeIsolationReady()
 	if maxBytes < minOfficeMaxBytes || maxBytes > maxOfficeMaxBytes {
 		maxBytes = defaultOfficeMaxBytes
+	}
+	used := measureActiveTempBytes(derivDir)
+	if lim.tmp <= 0 || used >= lim.tmp {
+		failTempLimit(lim.tmp)
+	}
+	tmpAvail := lim.tmp - used
+	copyCap := maxBytes
+	limitedByTmp := false
+	if tmpAvail < copyCap {
+		copyCap = tmpAvail
+		limitedByTmp = true
 	}
 	input := filepath.Join(dir, "source"+ext)
 	out := filepath.Join(dir, "out")
 	must(os.Mkdir(out, 0700))
 	file, e := os.OpenFile(input, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	must(e)
-	n, e := io.Copy(file, io.LimitReader(src, maxBytes+1))
+	n, budgetHit, copyErr := copyWithinTempBudget(file, src, derivDir, lim.tmp, copyCap)
 	closeErr := file.Close()
-	if e != nil {
-		must(e)
+	if copyErr != nil || closeErr != nil {
+		os.Remove(input)
+		if copyErr != nil {
+			must(copyErr)
+		}
+		must(closeErr)
 	}
-	must(closeErr)
 	if n > maxBytes {
+		os.Remove(input)
 		failExtra(413, "office_too_large", fmt.Sprintf("该文档超过在线预览大小上限（%d MiB），请下载查看", maxBytes>>20), M{"maxBytes": maxBytes})
 	}
-	args := append([]string{"--as=1073741824", "--cpu=60", "--fsize=536870912", "--nofile=256", "--", "bwrap"}, officeArgs(input, out)...)
-	if err := runOfficeCommand(ctx, args); err != nil {
+	if budgetHit || (limitedByTmp && n > tmpAvail) || measureActiveTempBytes(derivDir) > lim.tmp {
+		os.Remove(input)
+		failTempLimit(lim.tmp)
+	}
+	rem := lim.tmp - measureActiveTempBytes(derivDir)
+	if rem <= 0 {
+		failTempLimit(lim.tmp)
+	}
+	fsize := int64(536870912)
+	if rem+65536 < fsize {
+		fsize = rem + 65536
+	}
+	args := append([]string{"--as=1073741824", "--cpu=60", fmt.Sprintf("--fsize=%d", fsize), "--nofile=256", "--", "bwrap"}, officeArgs(input, out)...)
+	outLimit := effectiveOutputLimit(lim, "office")
+	mon := startTempBudgetMonitor(ctx, derivDir, dir, "", []string{out}, lim.tmp, outLimit)
+	err := runOfficeCommand(mon.ctx, args)
+	mon.stop()
+	mon.failIfExceeded("预览输出超出预览缓存上限")
+	if err != nil {
+		if measureActiveTempBytes(derivDir) > lim.tmp {
+			failTempLimit(lim.tmp)
+		}
+		if outLimit >= 0 && measureSubtreeBytes(out) > outLimit {
+			failCacheLimit(outLimit, "预览输出超出预览缓存上限")
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 			fail(504, "office_timeout", "文档预览生成超时，请稍后重试或下载查看")
 		}
@@ -1139,22 +1425,29 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 				checkOfficeIsolationReady()
 				short, stop := context.WithTimeout(ctx, time.Minute)
 				defer stop()
-				tmp = officePDF(short, src, strings.ToLower(path.Ext(f.s("name"))), work, maxB)
+				tmp = officePDF(short, src, strings.ToLower(path.Ext(f.s("name"))), work, maxB, dir, lim)
 			} else {
 				inPath, cleanSrc := c.materialize(f)
 				defer cleanSrc()
-				convertMedia(ctx, inPath, tmp, mode, settings.n("height"))
+				stagedSrc := ""
+				if isStagedTempFile(dir, inPath) {
+					stagedSrc = inPath
+				}
+				mon := startTempBudgetMonitor(ctx, dir, work, stagedSrc, []string{tmp}, lim.tmp, effectiveOutputLimit(lim, bucket))
+				runMonitored(mon, "预览输出超出预览缓存上限", func() {
+					convertMedia(mon.ctx, inPath, tmp, mode, settings.n("height"))
+				})
 			}
 			st, err := os.Stat(tmp)
 			must(err)
 			if st.Size() <= 0 || st.Size() >= 4294967296 {
 				fail(413, "conversion", "转换输出超出限制")
 			}
-			if st.Size() > lim.tmp {
-				fail(413, "conversion", "临时处理目录占用超出 tmp/ 缓存上限")
+			if st.Size() > lim.tmp || measureActiveTempBytes(dir) > lim.tmp {
+				failTempLimit(lim.tmp)
 			}
-			if st.Size() > lim.total || st.Size() > lim.bucketLimit(bucket) {
-				fail(413, "conversion", "预览输出超出预览缓存上限")
+			if outLim := effectiveOutputLimit(lim, bucket); st.Size() > outLim {
+				failCacheLimit(outLim, "预览输出超出预览缓存上限")
 			}
 			file, e = publishDerivativeAndHoldShared(tmp, dst)
 			must(e)

@@ -525,10 +525,19 @@ func (d *db) materialize(f M) (string, func()) {
 	defer src.Close()
 	d.checkPool("default", true)
 	dir := ensureDefaultDerivativesDir()
+	lim := effectiveMediaCacheLimits(d.settings("media"))
+	used := measureActiveTempBytes(dir)
+	if lim.tmp <= 0 || used >= lim.tmp {
+		failTempLimit(lim.tmp)
+	}
+	avail := lim.tmp - used
+	if sz := src.Size(); sz > avail {
+		failTempLimit(lim.tmp)
+	}
 	tmp, err := os.CreateTemp(dir, ".src-*")
 	must(err)
 	tmpPath := tmp.Name()
-	_, copyErr := io.Copy(tmp, src)
+	n, budgetHit, copyErr := copyWithinTempBudget(tmp, src, dir, lim.tmp, avail)
 	closeErr := tmp.Close()
 	if copyErr != nil || closeErr != nil {
 		os.Remove(tmpPath)
@@ -536,6 +545,10 @@ func (d *db) materialize(f M) (string, func()) {
 			must(copyErr)
 		}
 		must(closeErr)
+	}
+	if budgetHit || n > avail || measureActiveTempBytes(dir) > lim.tmp {
+		os.Remove(tmpPath)
+		failTempLimit(lim.tmp)
 	}
 	return tmpPath, func() { os.Remove(tmpPath) }
 }

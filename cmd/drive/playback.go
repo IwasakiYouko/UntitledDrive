@@ -129,7 +129,15 @@ func (c *request) playback(f M, op string) (bool, any) {
 			defer os.RemoveAll(work)
 			ctx, cancel := context.WithTimeout(c.r.Context(), 10*time.Minute)
 			defer cancel()
-			hls(ctx, inPath, work)
+			stagedSrc := ""
+			if isStagedTempFile(dir, inPath) {
+				stagedSrc = inPath
+			}
+			hlsOutputs := []string{filepath.Join(work, "stream.ts"), filepath.Join(work, "index.m3u8")}
+			mon := startTempBudgetMonitor(ctx, dir, work, stagedSrc, hlsOutputs, lim.tmp, effectiveOutputLimit(lim, "hls"))
+			runMonitored(mon, "HLS 输出超出预览缓存上限", func() {
+				hls(mon.ctx, inPath, work)
+			})
 			tsSt, e := os.Stat(filepath.Join(work, "stream.ts"))
 			must(e)
 			m3u8St, e := os.Stat(filepath.Join(work, "index.m3u8"))
@@ -138,11 +146,11 @@ func (c *request) playback(f M, op string) (bool, any) {
 			if tsSt.Size() <= 0 || m3u8St.Size() <= 0 || hlsBytes >= 4294967296 {
 				fail(413, "conversion", "HLS 输出超出限制")
 			}
-			if hlsBytes > lim.tmp {
-				fail(413, "conversion", "临时处理目录占用超出 tmp/ 缓存上限")
+			if hlsBytes > lim.tmp || measureActiveTempBytes(dir) > lim.tmp {
+				failTempLimit(lim.tmp)
 			}
-			if hlsBytes > lim.total || hlsBytes > lim.hls {
-				fail(413, "conversion", "HLS 输出超出预览缓存上限")
+			if outLim := effectiveOutputLimit(lim, "hls"); hlsBytes > outLim {
+				failCacheLimit(outLim, "HLS 输出超出预览缓存上限")
 			}
 			tsFile, e := publishDerivativeAndHoldShared(filepath.Join(work, "stream.ts"), base+".ts")
 			must(e)
@@ -169,7 +177,7 @@ func (c *request) playback(f M, op string) (bool, any) {
 }
 func exists(p string) bool { _, e := os.Stat(p); return e == nil }
 func hls(ctx context.Context, input, work string) {
-	cmd := command(ctx, "ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,avi,mpegts", "-i", input, "-map", "0:v:0", "-map", "0:a:0?", "-threads", "1", "-c:v", "copy", "-c:a", "aac", "-hls_time", "6", "-hls_playlist_type", "vod", "-hls_flags", "single_file", "-hls_segment_filename", "stream.ts", "index.m3u8")
+	cmd := commandWithTmpDir(ctx, work, "ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,avi,mpegts", "-i", input, "-map", "0:v:0", "-map", "0:a:0?", "-threads", "1", "-c:v", "copy", "-c:a", "aac", "-hls_time", "6", "-hls_playlist_type", "vod", "-hls_flags", "single_file", "-hls_segment_filename", "stream.ts", "index.m3u8")
 	cmd.Dir = work
 	if cmd.Run() != nil {
 		fail(415, "hls", "该媒体无法转封装为 HLS")
@@ -212,8 +220,13 @@ func (c *request) validateTranscodeRetry(job M) {
 }
 
 func transcodeFailureMessage(v any) string {
-	p, ok := v.(problem)
-	if !ok {
+	var p problem
+	switch x := v.(type) {
+	case problem:
+		p = x
+	case problemDetail:
+		p = x.problem
+	default:
 		return "视频转换失败"
 	}
 	switch p.code {
@@ -324,6 +337,9 @@ func (c *request) queueVideo(f, cfg M) M {
 	}
 	if j.s("status") == "failed" && j.s("error") != "" {
 		resp["jobError"] = j.s("error")
+		if r := transcodeErrorReason(j.s("error")); r != "" {
+			resp["jobErrorReason"] = r
+		}
 	}
 	return resp
 }
@@ -368,21 +384,30 @@ func runOneTranscodeJob(d *db) (ran bool) {
 	defer func() { <-converter }()
 	releaseUse := acquireDerivativeUse(hash + ".mp4")
 	defer releaseUse()
-	tmp := filepath.Join(dir, "tmp-"+id()+".mp4")
-	defer os.Remove(tmp)
+	work, err := os.MkdirTemp(dir, "tmp-")
+	must(err)
+	defer os.RemoveAll(work)
+	tmp := filepath.Join(work, "output.mp4")
 	ctx, stop := context.WithTimeout(context.Background(), 2*time.Hour)
 	defer stop()
-	transcodeRunner(ctx, inPath, tmp, "transcode", min(cfg.n("height"), 720))
+	stagedSrc := ""
+	if isStagedTempFile(dir, inPath) {
+		stagedSrc = inPath
+	}
+	mon := startTempBudgetMonitor(ctx, dir, work, stagedSrc, []string{tmp}, lim.tmp, effectiveOutputLimit(lim, "hls"))
+	runMonitored(mon, "转码输出超出预览缓存上限", func() {
+		transcodeRunner(mon.ctx, inPath, tmp, "transcode", min(cfg.n("height"), 720))
+	})
 	st, e := os.Stat(tmp)
 	must(e)
 	if st.Size() <= 0 || st.Size() >= 4294967296 {
-		fail(413, "conversion", "转码输出超出预览缓存上限")
+		failCacheLimit(effectiveOutputLimit(lim, "hls"), "转码输出超出预览缓存上限")
 	}
-	if st.Size() > lim.tmp {
-		fail(413, "conversion", "临时处理目录占用超出 tmp/ 缓存上限")
+	if st.Size() > lim.tmp || measureActiveTempBytes(dir) > lim.tmp {
+		failTempLimit(lim.tmp)
 	}
-	if st.Size() > lim.total || st.Size() > lim.hls {
-		fail(413, "conversion", "转码输出超出预览缓存上限")
+	if outLim := effectiveOutputLimit(lim, "hls"); st.Size() > outLim {
+		failCacheLimit(outLim, "转码输出超出预览缓存上限")
 	}
 	if d.one("select id from jobs where id=$1 and status='running' and source=$2", j.s("id"), j.s("source")) == nil {
 		return true
@@ -400,11 +425,11 @@ func runOneTranscodeJob(d *db) (ran bool) {
 		fail(409, "transcode_obsolete", "转码期间分辨率设置已变更，旧任务已失效，已中止写入结果")
 	}
 	limNow := effectiveMediaCacheLimits(cfgNow)
-	if st.Size() > limNow.tmp {
-		fail(413, "conversion", "临时处理目录占用超出 tmp/ 缓存上限")
+	if st.Size() > limNow.tmp || measureActiveTempBytes(dir) > limNow.tmp {
+		failTempLimit(limNow.tmp)
 	}
-	if st.Size() > limNow.total || st.Size() > limNow.hls {
-		fail(413, "conversion", "转码输出超出预览缓存上限")
+	if outLimNow := effectiveOutputLimit(limNow, "hls"); st.Size() > outLimNow {
+		failCacheLimit(outLimNow, "转码输出超出预览缓存上限")
 	}
 	d.checkPool("default", true)
 	pubFile, err := publishDerivativeAndHoldShared(tmp, filepath.Join(dir, hash+".mp4"))

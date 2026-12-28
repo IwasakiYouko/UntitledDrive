@@ -10,6 +10,64 @@ export function param(path:string,k:string,value:string){
  return url.pathname+url.search
 }
 
+function formatDecimalLimit(bytes:number){
+ if(!Number.isFinite(bytes)||bytes<=0)return ''
+ const units=['B','KB','MB','GB','TB']
+ let v=bytes,i=0
+ while(v>=1000&&i<units.length-1){v/=1000;i++}
+ return `${i===0?Math.round(v):Number(v.toFixed(2))} ${units[i]}`
+}
+
+function conversionLimitReason(e:unknown):'tmp_limit_exceeded'|'cache_limit_exceeded'|''{
+ if(!(e instanceof ApiError))return ''
+ const raw=typeof e.data?.reason==='string'?e.data.reason:typeof e.data?.jobErrorReason==='string'?e.data.jobErrorReason:''
+ if(raw==='tmp_limit_exceeded'||raw==='cache_limit_exceeded')return raw
+ if(e.code==='conversion'||e.code==='transcoding'){
+  const msg=String(e.data?.jobError||e.message||'')
+  if(msg.includes('tmp/'))return 'tmp_limit_exceeded'
+  if(msg.includes('预览缓存上限'))return 'cache_limit_exceeded'
+ }
+ return ''
+}
+
+function conversionLimitMessage(reason:'tmp_limit_exceeded'|'cache_limit_exceeded',limitBytes:number,kind:'office'|'media'|'transcode',previewOnly:boolean){
+ const cap=formatDecimalLimit(limitBytes)
+ const capSuffix=cap?`（${cap}）`:''
+ const capSuffixEn=cap?` (${cap})`:''
+ if(reason==='tmp_limit_exceeded'){
+  const headline=lang()==='en'
+   ?`Temporary conversion space limit${capSuffixEn} was exceeded; this conversion was stopped and its temporary files were cleaned up.`
+   :lang()==='ja'
+    ?`一時変換領域の上限${capSuffix}を超えたため、この変換を中止して一時ファイルを解放しました。`
+    :`转换临时空间已达上限${capSuffix}，当前转换已中止并释放本次临时文件。`
+  if(kind==='office'){
+   const guide=t(previewOnly
+    ?'当前为仅预览分享且未开放下载；其他正在进行的任务不受影响，请稍后重试或联系分享者提供 PDF 版本。|This preview-only share disables downloads. Other active tasks are unaffected; try again later or ask the sharer for a PDF copy.|プレビュー専用でダウンロード無効です。他の実行中タスクには影響しません。しばらくしてから再試行するか共有元に PDF 版をご依頼ください。'
+    :'其他正在进行的任务不受影响；您可稍后重试，或直接下载原文件查看，也可联系管理员调整媒体临时空间上限。|Other active tasks are unaffected. Try again later, download the original file to view locally, or ask an administrator to adjust the temporary conversion limit.|他の実行中タスクには影響しません。後で再試行するか元ファイルをダウンロードしてください。必要であれば管理者に一時領域上限の調整をご依頼ください。')
+   return {headline,guide}
+  }
+  const guide=t(previewOnly
+   ?'当前为仅预览分享且未开放下载；可稍后重试，或切换仅音频模式，也可联系分享者。|This preview-only share disables downloads. Try again later, switch to audio-only, or contact the sharer.|プレビュー専用でダウンロード無効です。後で再試行するか、音声のみへの切替・共有元へのご連絡をご検討ください。'
+   :'其他正在进行的任务不受影响；可稍后重试、切换仅音频或下载原文件查看，必要时联系管理员调整媒体临时空间上限。|Other active tasks are unaffected. Try again later, switch to audio-only, download the original file, or ask an administrator to adjust the temporary conversion limit.|他の実行中タスクには影響しません。後で再試行・音声のみへ切替・元ファイルのダウンロードをお試しください。必要であれば管理者に一時領域上限の調整をご依頼ください。')
+  return {headline,guide}
+ }
+ const headline=lang()==='en'
+  ?`Generated preview output exceeds the site preview cache limit${capSuffixEn}; existing cache was kept untouched.`
+  :lang()==='ja'
+   ?`生成されたプレビュー出力がサイトのプレビューキャッシュ上限${capSuffix}を超えたため中止しました（既存キャッシュは保持されます）。`
+   :`生成的预览文件超出站点预览缓存上限${capSuffix}，当前转换已中止（原有缓存未受影响）。`
+ if(kind==='office'){
+  const guide=t(previewOnly
+   ?'当前为仅预览分享且未开放下载，请联系分享者提供更小的文档或 PDF 版本，或联系管理员调整预览缓存上限。|This preview-only share disables downloads. Contact the sharer for a smaller copy or PDF, or ask an administrator to raise the preview cache limit.|プレビュー専用でダウンロード無効です。共有元に軽量版・PDF 版を依頼するか、管理者にキャッシュ上限の調整をご相談ください。'
+   :'请下载原文件到本地查看，或联系管理员调整预览缓存上限。|Download the original file to view locally, or ask an administrator to adjust the preview cache limit.|元ファイルをダウンロードしてご覧いただくか、管理者にプレビューキャッシュ上限の調整をご相談ください。')
+  return {headline,guide}
+ }
+ const guide=t(previewOnly
+  ?'当前为仅预览分享且未开放下载；可切换仅音频模式，或联系管理员调整预览缓存上限。|This preview-only share disables downloads. Try audio-only or ask an administrator to raise the preview cache limit.|プレビュー専用でダウンロード無効です。音声のみへ切り替えるか、管理者にキャッシュ上限の調整をご相談ください。'
+  :'可切换仅音频、下载原文件查看，或联系管理员调整预览缓存上限。|Try audio-only, download the original file, or ask an administrator to adjust the preview cache limit.|音声のみへの切替・元ファイルのダウンロードをお試しいただくか、管理者にキャッシュ上限の調整をご相談ください。')
+ return {headline,guide}
+}
+
 export interface OfficePreviewInfo{
  enabled?:boolean
  state?:string
@@ -70,8 +128,10 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
     return
    }
    const code=e instanceof ApiError?e.code:''
+   const limitReason=conversionLimitReason(e)
+   const limitBytes=e instanceof ApiError&&typeof e.data?.limitBytes==='number'&&e.data.limitBytes>0?e.data.limitBytes:0
    const storageDown=code==='offline'||code==='storage'||code==='mount'||code==='pool_unavailable'
-   const retryable=!code||code==='office_timeout'||code==='busy'||code==='office_conversion_failed'||code==='office_invalid_output'||storageDown
+   const retryable=!code||code==='office_timeout'||code==='busy'||code==='office_conversion_failed'||code==='office_invalid_output'||storageDown||limitReason==='tmp_limit_exceeded'
    const maxBytes=e instanceof ApiError&&typeof e.data?.maxBytes==='number'&&e.data.maxBytes>0
     ?e.data.maxBytes
     :typeof opts?.officePreview?.maxBytes==='number'&&opts.officePreview.maxBytes>0
@@ -100,6 +160,10 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
     guide=t(opts?.previewOnly
      ?'文档可能受密码保护、已损坏或包含暂不支持的格式；您可稍后重试，或联系分享者提供 PDF 版本。|The document may be password-protected, damaged, or in an unsupported format. Try again or ask the sharer for a PDF copy.|パスワード保護・破損・非対応形式の可能性があります。再試行するか、共有元に PDF 版をご依頼ください。'
      :'文档可能受密码保护、已损坏或包含暂不支持的格式；您可重试或下载原文件查看。|The document may be password-protected, damaged, or in an unsupported format. Try again or download the original file.|パスワード保護・破損・非対応形式の可能性があります。再試行するか、元ファイルをダウンロードしてください。')
+   }else if(limitReason){
+    const msg=conversionLimitMessage(limitReason,limitBytes,'office',Boolean(opts?.previewOnly))
+    headline=msg.headline
+    guide=msg.guide
    }else if(code==='busy'){
     guide=t('当前有其他文档正在生成预览，请稍后点击重试。|Another document preview is being prepared. Please try again shortly.|別の文書プレビューを生成中です。しばらくしてから再試行してください。')
    }else if(opts?.previewOnly){
@@ -763,17 +827,30 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
       }else if(e.jobStatus==='cancelled'){
        reason=t('该版本的视频转码任务已被取消，可点击重试重新排队，或切换仅音频 / 下载查看。|Transcoding for this video version was cancelled. Click Retry to queue again, or switch to audio-only / download.|このバージョンの動画再エンコードは中止されました。再試行で再登録するか、音声のみ・ダウンロードをご利用ください。')
       }else if(e.jobStatus==='failed'){
-       const jobErr=typeof e.data?.jobError==='string'?e.data.jobError.trim():''
-       if(jobErr){
-        const l=lang()
-        reason=l==='en'?`Conversion failed (${jobErr}). Ask an administrator to check or retry the job, or try audio-only / download.`
-         :l==='ja'?`変換に失敗しました（${jobErr}）。管理者に確認・再試行を依頼するか、音声のみ・ダウンロードをご利用ください。`
-         :`转码失败（${jobErr}），请联系管理员核实或重试任务，或切换仅音频 / 下载查看。`
+       const limitReason=conversionLimitReason(e)
+       if(limitReason){
+        const msg=conversionLimitMessage(limitReason,0,'transcode',Boolean(opts?.previewOnly))
+        reason=`${msg.headline} ${msg.guide}`
        }else{
-        reason=t('转码失败，请联系管理员重试任务，或切换仅音频 / 下载查看。|Conversion failed. Ask an administrator to retry, or try audio-only / download.|変換に失敗しました。管理者に再試行を依頼するか、音声のみ・ダウンロードをご利用ください。')
+        const jobErr=typeof e.data?.jobError==='string'?e.data.jobError.trim():''
+        if(jobErr){
+         const l=lang()
+         reason=l==='en'?`Conversion failed (${jobErr}). Ask an administrator to check or retry the job, or try audio-only / download.`
+          :l==='ja'?`変換に失敗しました（${jobErr}）。管理者に確認・再試行を依頼するか、音声のみ・ダウンロードをご利用ください。`
+          :`转码失败（${jobErr}），请联系管理员核实或重试任务，或切换仅音频 / 下载查看。`
+        }else{
+         reason=t('转码失败，请联系管理员重试任务，或切换仅音频 / 下载查看。|Conversion failed. Ask an administrator to retry, or try audio-only / download.|変換に失敗しました。管理者に再試行を依頼するか、音声のみ・ダウンロードをご利用ください。')
+        }
        }
       }
       preferred=['audio']
+     }else if(e instanceof ApiError&&e.code==='conversion'&&conversionLimitReason(e)){
+      const limitReason=conversionLimitReason(e) as 'tmp_limit_exceeded'|'cache_limit_exceeded'
+      const limitBytes=typeof e.data?.limitBytes==='number'&&e.data.limitBytes>0?e.data.limitBytes:0
+      const msg=conversionLimitMessage(limitReason,limitBytes,'media',Boolean(opts?.previewOnly))
+      reason=`${msg.headline} ${msg.guide}`
+      preferred=['audio']
+      allowRetry=limitReason==='tmp_limit_exceeded'
      }else if(e instanceof ApiError&&e.code==='transcode_disabled'){
       reason=t('该视频编码需要完整转码，管理员尚未开启完整转码；可改用仅音频或下载查看。|This video codec requires full transcoding, which is disabled by the administrator. Try audio-only or download the file.|この動画コーデックは再エンコードが必要ですが管理者が無効にしています。音声のみまたはダウンロードをご利用ください。')
       preferred=['audio']

@@ -411,6 +411,11 @@ func (d *db) fillTranscodeJob(j M, userNames map[string]string, mediaCfg M) {
 	}
 	j["configObsolete"] = configObsolete
 	st := j.s("status")
+	if st == "failed" {
+		if r := transcodeErrorReason(j.s("error")); r != "" {
+			j["errorReason"] = r
+		}
+	}
 	if st == "failed" || st == "paused" {
 		blocked := ""
 		switch {

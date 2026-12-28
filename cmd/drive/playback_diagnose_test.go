@@ -9795,3 +9795,260 @@ func TestMediaCacheCategoryLimitsNinetyPercentAndLegacyCompat(t *testing.T) {
 		t.Fatal("tmp/ limit rejection must not touch existing caches")
 	}
 }
+
+func TestConversionInFlightTempLimitAbortAndIsolation(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	cachePrunePending.Store(false)
+	defer cachePrunePending.Store(false)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	superCookie := seedUserSession(d, "inflight-admin", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "inflight-user", "user", 64<<20)
+
+	medCur := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/media", superCookie, nil, nil))
+	if r := callDrive("PATCH", "/api/v1/admin/settings/media", superCookie, strings.NewReader(fmt.Sprintf(
+		`{"version":%d,"values":{"transcode":true,"office":true,"height":720,"cacheBytes":50000,"thumbnailCacheBytes":50000,"officeCacheBytes":50000,"hlsCacheBytes":50000,"tmpCacheBytes":1000}}`,
+		int(medCur.n("version")))), jsonHdr); r.Code != 200 {
+		t.Fatalf("patch media settings: %d %s", r.Code, r.Body.String())
+	}
+
+	derivDir := ensureDefaultDerivativesDir()
+	keepCache := filepath.Join(derivDir, strings.Repeat("c", 64)+".mp4")
+	if err := os.WriteFile(keepCache, bytes.Repeat([]byte("K"), 300), 0600); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(keepCache)
+
+	// Simulate another concurrent active task's HDD temp workspace (400 B -> 600 B headroom left of 1000 B).
+	otherTaskDir := filepath.Join(derivDir, "tmp-other-active")
+	if err := os.MkdirAll(otherTaskDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(otherTaskDir)
+	otherFile := filepath.Join(otherTaskDir, "active.part")
+	otherPayload := bytes.Repeat([]byte("A"), 400)
+	if err := os.WriteFile(otherFile, otherPayload, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify helper injects HDD TMPDIR so child processes never fall back to SSD /tmp.
+	cmdCheck := commandWithTmpDir(context.Background(), otherTaskDir, "true")
+	foundTmpDir := false
+	for _, kv := range cmdCheck.Env {
+		if kv == "TMPDIR="+otherTaskDir {
+			foundTmpDir = true
+			break
+		}
+	}
+	if !foundTmpDir {
+		t.Fatalf("commandWithTmpDir must set TMPDIR=%s, got env=%v", otherTaskDir, cmdCheck.Env)
+	}
+
+	upload := func(name string, payload []byte) M {
+		body, ct := multipartBody(t, "", name, payload)
+		rec := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	assertIsolated := func(stage string) {
+		gotOther, err := os.ReadFile(otherFile)
+		if err != nil || !bytes.Equal(gotOther, otherPayload) {
+			t.Fatalf("%s must preserve other active task temp file: err=%v len=%d", stage, err, len(gotOther))
+		}
+		if !exists(keepCache) {
+			t.Fatalf("%s must preserve existing published cache", stage)
+		}
+		entries, err := os.ReadDir(derivDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if name == filepath.Base(otherTaskDir) || name == filepath.Base(keepCache) {
+				continue
+			}
+			if strings.HasPrefix(name, "tmp-") || strings.HasPrefix(name, ".src-") {
+				t.Fatalf("%s leaked temp entry %q", stage, name)
+			}
+		}
+	}
+
+	origPoll := tempBudgetPollInterval
+	tempBudgetPollInterval = 10 * time.Millisecond
+	defer func() { tempBudgetPollInterval = origPoll }()
+
+	// 1. Bounded source staging (packed blob 700 B > 600 B remaining HDD temp headroom) aborts cleanly.
+	packedFile := upload("packed-over-tmp.bin", bytes.Repeat([]byte("S"), 700))
+	packedRow := d.one("select id,pool,blob,hash,size from tree where id=$1", packedFile.s("id"))
+	if d.one("select blob from pack_entries where pool='default' and blob=$1", packedRow.s("blob")) == nil {
+		t.Fatalf("expected small file in pack_entries: %v", packedRow)
+	}
+	var gotDetail problemDetail
+	var gotDetailOK bool
+	func() {
+		defer func() {
+			if x := recover(); x != nil {
+				gotDetail, gotDetailOK = x.(problemDetail)
+			}
+		}()
+		_, clean := d.materialize(packedRow)
+		clean()
+	}()
+	if !gotDetailOK || gotDetail.status != 413 || gotDetail.code != "conversion" || gotDetail.extra.s("reason") != "tmp_limit_exceeded" || gotDetail.extra.n("limitBytes") != 1000 || !strings.Contains(gotDetail.msg, "tmp/") {
+		t.Fatalf("materialize > tmp headroom expected 413 tmp_limit_exceeded, got ok=%v detail=%+v", gotDetailOK, gotDetail)
+	}
+	// Also verify mid-stream bounded copy stops immediately at headroom+1 rather than copying a full large stream.
+	streamProbe, err := os.CreateTemp(derivDir, ".src-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamProbePath := streamProbe.Name()
+	streamN, streamHit, streamErr := copyWithinTempBudget(streamProbe, bytes.NewReader(bytes.Repeat([]byte("Q"), 5000)), derivDir, 1000, 600)
+	_ = streamProbe.Close()
+	_ = os.Remove(streamProbePath)
+	if streamErr != nil || (!streamHit && streamN <= 600) || streamN > 601 {
+		t.Fatalf("copyWithinTempBudget must stop promptly at headroom+1 (<=601), got n=%d hit=%v err=%v", streamN, streamHit, streamErr)
+	}
+	assertIsolated("materialize")
+
+	// 2. Growing background transcode is aborted mid-flight before finishing, cleans only its own HDD work dir + .src-*,
+	// preserves other active task & cache, and exposes structured tmp_limit_exceeded to both preview and admin jobs.
+	vidFile := upload("grow-transcode.mkv", bytes.Repeat([]byte("V"), 50))
+	vidRow := d.one("select id,pool,blob,hash,size from tree where id=$1", vidFile.s("id"))
+	if r := callDrive("GET", "/api/v1/files/"+vidFile.s("id")+"/preview?mode=transcode", userCookie, nil, nil); r.Code != 503 {
+		t.Fatalf("queue transcode expected 503, got %d %s", r.Code, r.Body.String())
+	}
+	origTrans := transcodeRunner
+	defer func() { transcodeRunner = origTrans }()
+	var transWorkDir string
+	abortedTrans := false
+	transChunks := 0
+	transcodeRunner = func(ctx context.Context, input, output, mode string, height int64) {
+		transWorkDir = filepath.Dir(output)
+		if filepath.Dir(transWorkDir) != derivDir || !strings.HasPrefix(filepath.Base(transWorkDir), "tmp-") {
+			t.Fatalf("transcode output must stay in HDD derivatives/tmp-*, got %q", output)
+		}
+		fOut, err := os.OpenFile(output, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fOut.Close()
+		for i := 0; i < 60; i++ {
+			select {
+			case <-ctx.Done():
+				abortedTrans = true
+				return
+			default:
+			}
+			if _, err := fOut.Write(bytes.Repeat([]byte("G"), 200)); err != nil {
+				t.Fatal(err)
+			}
+			transChunks++
+			select {
+			case <-ctx.Done():
+				abortedTrans = true
+				return
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+	}
+	if !runOneTranscodeJob(d) {
+		t.Fatal("expected runOneTranscodeJob to pick queued transcode job")
+	}
+	if !abortedTrans || transChunks >= 40 {
+		t.Fatalf("expected transcode to abort mid-flight well before 60 chunks, aborted=%v chunks=%d", abortedTrans, transChunks)
+	}
+	if exists(transWorkDir) || exists(filepath.Join(derivDir, digest(vidRow.s("hash")+"transcode720")+".mp4")) {
+		t.Fatalf("aborted transcode leaked work dir or published derivative: work=%q", transWorkDir)
+	}
+	assertIsolated("in-flight transcode")
+
+	prevFail := callDrive("GET", "/api/v1/files/"+vidFile.s("id")+"/preview?mode=transcode", userCookie, nil, nil)
+	prevBody := decodeJSON(t, prevFail)
+	if prevFail.Code != 503 || prevBody.s("code") != "transcoding" || prevBody.s("status") != "failed" || prevBody.s("jobErrorReason") != "tmp_limit_exceeded" || !strings.Contains(prevBody.s("jobError"), "tmp/") {
+		t.Fatalf("preview failed transcode expected jobErrorReason=tmp_limit_exceeded, got %d %v", prevFail.Code, prevBody)
+	}
+	jobsResp := decodeJSON(t, callDrive("GET", "/api/v1/admin/jobs", superCookie, nil, nil))
+	foundJobReason := ""
+	for _, raw := range jobsResp["items"].([]any) {
+		jm := M(raw.(map[string]any))
+		if jm.s("kind") == "transcode" && jm.s("source") == vidRow.s("blob") {
+			foundJobReason = jm.s("errorReason")
+		}
+	}
+	if foundJobReason != "tmp_limit_exceeded" {
+		t.Fatalf("GET /admin/jobs expected errorReason=tmp_limit_exceeded, got %q", foundJobReason)
+	}
+
+	// 3. Growing Office preview is aborted mid-flight with capped prlimit --fsize and structured 413 tmp_limit_exceeded.
+	docFile := upload("grow-office.docx", []byte("PK\x03\x04tiny-doc-payload"))
+	origProbe := probeOfficeEnv
+	origOfficeRun := runOfficeCommand
+	defer func() {
+		probeOfficeEnv = origProbe
+		runOfficeCommand = origOfficeRun
+	}()
+	probeOfficeEnv = func() officeEnvProbe {
+		return officeEnvProbe{goos: "linux", euid: 999, sofficeExists: true, bwrapPath: true, prlimitPath: true, usernsState: "unverified"}
+	}
+	abortedOffice := false
+	officeChunks := 0
+	var seenFsize int64
+	runOfficeCommand = func(ctx context.Context, args []string) error {
+		outDir := ""
+		for i := 0; i < len(args); i++ {
+			if strings.HasPrefix(args[i], "--fsize=") {
+				seenFsize, _ = strconv.ParseInt(strings.TrimPrefix(args[i], "--fsize="), 10, 64)
+			}
+			if args[i] == "--bind" && i+2 < len(args) && args[i+2] == "/out" {
+				outDir = args[i+1]
+			}
+		}
+		if outDir == "" || filepath.Dir(filepath.Dir(outDir)) != derivDir {
+			t.Fatalf("office /out bind must stay under HDD derivatives/tmp-*, got %q", outDir)
+		}
+		fOut, err := os.OpenFile(filepath.Join(outDir, "source.pdf"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		if err != nil {
+			return err
+		}
+		defer fOut.Close()
+		if _, err := fOut.Write([]byte("%PDF-1.7\n")); err != nil {
+			return err
+		}
+		for i := 0; i < 60; i++ {
+			select {
+			case <-ctx.Done():
+				abortedOffice = true
+				return ctx.Err()
+			default:
+			}
+			if _, err := fOut.Write(bytes.Repeat([]byte("P"), 200)); err != nil {
+				return err
+			}
+			officeChunks++
+			select {
+			case <-ctx.Done():
+				abortedOffice = true
+				return ctx.Err()
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+		return nil
+	}
+	offRec := callDrive("GET", "/api/v1/files/"+docFile.s("id")+"/preview", userCookie, nil, nil)
+	offBody := decodeJSON(t, offRec)
+	if offRec.Code != 413 || offBody.s("code") != "conversion" || offBody.s("reason") != "tmp_limit_exceeded" || offBody.n("limitBytes") != 1000 || !strings.Contains(offBody.s("message"), "tmp/") {
+		t.Fatalf("in-flight oversized office preview expected 413 tmp_limit_exceeded, got %d %v", offRec.Code, offBody)
+	}
+	if !abortedOffice || officeChunks >= 40 {
+		t.Fatalf("expected office conversion to abort mid-flight well before 60 chunks, aborted=%v chunks=%d", abortedOffice, officeChunks)
+	}
+	if seenFsize <= 0 || seenFsize > 1000+65536 {
+		t.Fatalf("expected prlimit --fsize capped near remaining tmp headroom, got %d", seenFsize)
+	}
+	assertIsolated("in-flight office")
+}
