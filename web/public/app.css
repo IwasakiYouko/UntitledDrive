@@ -333,6 +333,7 @@ input[type=checkbox]{min-height:18px}
 .scroll,.card,dialog,.center{padding:16px}
 .tasks,.toast,.player{bottom:calc(68px + env(safe-area-inset-bottom))}
 .tasks,.player{left:8px;right:8px;max-width:calc(100vw - 16px)}
+.tasks{width:auto;max-height:min(60dvh,calc(100dvh - 136px - env(safe-area-inset-bottom)))}
 .stage img,.stage video{max-height:52dvh}
 }
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}

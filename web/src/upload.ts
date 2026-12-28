@@ -50,6 +50,9 @@ type TaskControl={
  abortLocal:(removeUI:boolean)=>void
  cancel:(silent?:boolean)=>Promise<CancelUploadResult>
  onOnline:()=>void
+ onOffline:()=>void
+ onForeground:()=>void
+ onPageHide:()=>void
  sessionId:()=>string
  focus:()=>void
 }
@@ -130,9 +133,30 @@ function haltAllTasks(removeUI:boolean){
 }
 
 window.addEventListener('expired',()=>haltAllTasks(true))
-window.addEventListener('pagehide',()=>haltAllTasks(false))
+window.addEventListener('pagehide',ev=>{
+ if(ev.persisted){
+  for(const ctl of [...activeTasks])ctl.onPageHide()
+ }else{
+  haltAllTasks(false)
+ }
+})
+window.addEventListener('pageshow',ev=>{
+ if(!ev.persisted)return
+ if(tasks.childElementCount>1&&activeTasks.size===0&&tasks.querySelector('progress')){
+  haltAllTasks(true)
+ }
+ for(const ctl of [...activeTasks])ctl.onForeground()
+ if(state.user?.id)void reconcilePendingUploadReceipts(state.user.id,undefined,{force:true})
+})
+window.addEventListener('offline',()=>{
+ for(const ctl of [...activeTasks])ctl.onOffline()
+})
 window.addEventListener('online',()=>{
- for(const ctl of activeTasks)ctl.onOnline()
+ for(const ctl of [...activeTasks])ctl.onOnline()
+})
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden)return
+ for(const ctl of [...activeTasks])ctl.onForeground()
 })
 
 export function dropUploadTask(uploadId:string){
@@ -192,18 +216,12 @@ async function sha1Header(chunk:Blob):Promise<Record<string,string>>{
  for(const b of new Uint8Array(digest))bin+=String.fromCharCode(b)
  return {'Upload-Checksum':'sha1 '+btoa(bin)}
 }
-function sleep(ms:number,signal:AbortSignal):Promise<void>{
- return new Promise((resolve,reject)=>{
-  if(signal.aborted){reject(new DOMException('Aborted','AbortError'));return}
-  const onAbort=()=>{clearTimeout(timer);reject(new DOMException('Aborted','AbortError'))}
-  const timer=window.setTimeout(()=>{signal.removeEventListener('abort',onAbort);resolve()},ms)
-  signal.addEventListener('abort',onAbort,{once:true})
- })
-}
 const transient503Codes=new Set(['busy','offline','pool_unavailable','mount','upload_storage','storage','database'])
 const completedToastText='该文件已完成上传，已保留在网盘中。|This file had already finished uploading and was kept.|このファイルはすでにアップロード完了しており、保持されています。'
-const unconfirmedCancelText='未能取消也未能确认上传已完成，暂保留当前记录，请刷新核实或稍后重试。|Could not cancel or confirm completion. Keeping the local record for now; refresh to verify or retry later.|中止または完了を確認できませんでした。現在の記録を保持しています。更新して確認するか後で再試行してください。'
+const unconfirmedCancelText='未能取消也未能确认上传已完成，暂保留当前记录，请刷新核实或稍后重试取消。|Could not cancel or confirm completion. Keeping the local record for now; refresh to verify or retry cancelling later.|中止または完了を確認できませんでした。現在の記録を保持しています。更新して確認するか後で中止を再試行してください。'
 const cancellingBusyText='该上传正在取消或核实状态，请稍候。|This upload is being cancelled or verified. Please wait.|このアップロードを中止または確認中です。しばらくお待ちください。'
+const offlineWaitText='⏸ 网络已断开，已暂停自动重试；网络恢复后将先核对服务端进度再继续，您也可手动暂停或取消。|⏸ Offline. Auto-retry is paused until the network returns (server offset will be checked before continuing); you can pause or cancel anytime.|⏸ オフラインのため自動再試行を一時停止中です。ネットワーク復旧後にサーバー位置を確認して続行します（手動で一時停止・中止も可能）。'
+const retryCancelLabel='重试取消|Retry cancel|中止を再試行'
 
 type SessionProbe={
  offset:number
@@ -364,7 +382,10 @@ function cancelFailureText(e:unknown,fromConflict=false):string{
  if(fromConflict||(e instanceof ApiError&&e.status===409)){
   return t(unconfirmedCancelText)
  }
- return t('未能取消服务端上传，暂未确认最终状态，请稍后重试或刷新核实。|Could not cancel the server upload; final status could not be confirmed. Retry later or refresh to verify.|サーバー上のアップロードを中止できず最終状態を確認できませんでした。後で再試行するか更新して確認してください。')
+ if(e instanceof TypeError||navigator.onLine===false){
+  return t('当前网络已断开或连接中断，已停止本地上传，但服务端尚未确认取消（可能仍占预留）；网络恢复后请点击「重试取消」或刷新未完成上传列表核实。|Network disconnected or interrupted. Local upload stopped, but the server has not confirmed cancellation yet (reservation may still be held). Click "Retry cancel" after reconnecting or refresh unfinished uploads to verify.|ネットワークが切断または中断されました。ローカル送信は停止しましたが、サーバー側の中止はまだ確認できていません（予約容量が残る場合があります）。復旧後に「中止を再試行」を押すか未完了アップロード一覧を更新して確認してください。')
+ }
+ return t('未能取消服务端上传，暂未确认最终状态，请稍后点击「重试取消」或刷新核实。|Could not cancel the server upload; final status could not be confirmed. Click "Retry cancel" later or refresh to verify.|サーバー上のアップロードを中止できず最終状態を確認できませんでした。後で「中止を再試行」を押すか更新して確認してください。')
 }
 async function deleteOrVerifyUpload(path:string,tus:boolean,expectedSize?:number):Promise<CancelUploadResult>{
  const headers=tusHeadersFor(tus)
@@ -759,15 +780,61 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   let conflictKind=''
   let session=resumeId?sessionPath(resumeId,resumeTus):''
   let isTus=resumeId?resumeTus:true
-  let paused=false,cancelled=false,cancelling=false,resolving=false,running=false,waitingOnline=false
+  let paused=false,cancelled=false,cancelling=false,cancelPending=false,cancelWaitingOnline=false,resolving=false,running=false,waitingOnline=false,onlinePrompted=false,waitingForNetwork=false
   let lastOffset=0,runSeq=0,retryNotBefore=0
   let controller:AbortController|null=null
   let waitTimer:number|null=null
+  let wakeWaiter:((fromOnline?:boolean)=>void)|null=null
   let cancelPromise:Promise<CancelUploadResult>|null=null
   let resolveDelete:Promise<CancelUploadResult>|null=null
 
   const clearWaitTimer=()=>{
    if(waitTimer!==null){clearTimeout(waitTimer);waitTimer=null}
+  }
+  const clearBackoffWaiter=()=>{
+   wakeWaiter=null
+   waitingForNetwork=false
+  }
+  const waitBackoff=(ms:number,signal:AbortSignal,offlineOnly:boolean):Promise<void>=>{
+   return new Promise((resolve,reject)=>{
+    if(signal.aborted){reject(new DOMException('Aborted','AbortError'));return}
+    let settled=false
+    let timer:number|null=null
+    const finish=()=>{
+     if(settled)return
+     settled=true
+     if(timer!==null){clearTimeout(timer);timer=null}
+     signal.removeEventListener('abort',onAbort)
+     if(wakeWaiter===wake)wakeWaiter=null
+     waitingForNetwork=false
+     resolve()
+    }
+    const wake=(fromOnline=false)=>{
+     if(settled)return
+     if(offlineOnly&&navigator.onLine===false)return
+     if(!offlineOnly&&!fromOnline)return
+     const rem=retryNotBefore-Date.now()
+     if(rem>0){
+      if(offlineOnly&&timer===null)timer=window.setTimeout(finish,rem)
+      return
+     }
+     finish()
+    }
+    const onAbort=()=>{
+     if(settled)return
+     settled=true
+     if(timer!==null){clearTimeout(timer);timer=null}
+     if(wakeWaiter===wake)wakeWaiter=null
+     waitingForNetwork=false
+     reject(new DOMException('Aborted','AbortError'))
+    }
+    waitingForNetwork=offlineOnly
+    wakeWaiter=wake
+    signal.addEventListener('abort',onAbort,{once:true})
+    if(!offlineOnly){
+     timer=window.setTimeout(finish,ms)
+    }
+   })
   }
   const noteRetryAfter=(e:unknown)=>{
    if(e instanceof ApiError&&e.retryAfterMs!==undefined&&e.retryAfterMs>0){
@@ -894,14 +961,27 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    ops.replaceChildren(...actions)
   }
 
+  function renderCancelPendingActions(seq:number,err:unknown){
+   if(err instanceof ApiError&&err.status===401){
+    ops.replaceChildren()
+    return
+   }
+   const retryCancelBtn=taskBtn(retryCancelLabel,()=>{if(alive(seq))return cancelTask(false)},'danger')
+   gateRetryButton(retryCancelBtn,seq,()=>{
+    setStatus(t('↻ 等待时间已到，可点击「重试取消」向服务端确认取消并核实状态。|↻ Wait elapsed. Click "Retry cancel" to confirm cancellation with the server and verify status.|↻ 待機時間が経過しました。「中止を再試行」でサーバーへ中止を確認できます。'))
+   })
+   ops.replaceChildren(retryCancelBtn)
+  }
+
   function cancelTask(silent=false):Promise<CancelUploadResult>{
    if(cancelPromise)return cancelPromise
    if(cancelled)return Promise.resolve({outcome:'cancelled',message:''})
    const uid=uploadId()
    const work=(async():Promise<CancelUploadResult>=>{
-    cancelling=true;paused=true;waitingOnline=false;running=false
+    cancelling=true;paused=true;waitingOnline=false;cancelWaitingOnline=false;onlinePrompted=false;running=false
     const cSeq=++runSeq
     clearWaitTimer()
+    clearBackoffWaiter()
     setOpsDisabled(true)
     controller?.abort();controller=null
     const hadSession=!!session
@@ -915,14 +995,14 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      return res
     }
     if(res.outcome==='cancelled'){
-     cancelled=true;cancelling=false
+     cancelled=true;cancelling=false;cancelPending=false;cancelWaitingOnline=false
      forget();session='';lastOffset=0
      cleanupTask()
      if(hadSession)window.dispatchEvent(new Event('spacechanged'))
      return res
     }
     if(res.outcome==='completed'){
-     cancelled=true;cancelling=false
+     cancelled=true;cancelling=false;cancelPending=false;cancelWaitingOnline=false
      forget();session='';lastOffset=0
      if(res.conflictCopy){
       activeTasks.delete(ctl);bar.remove()
@@ -935,15 +1015,15 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      notifyUploadFilesChanged(owner?.id)
      return res
     }
-    cancelling=false;cancelled=false;running=false;paused=false
+    cancelling=false;cancelled=false;running=false;paused=true;waitingOnline=false;cancelPending=true;onlinePrompted=false
     if(typeof res.offset==='number'){
      lastOffset=res.offset
      if(file.size>0)bar.value=Math.max(0,Math.min(1,res.offset/file.size))
     }
     noteRetryAfter(res.error)
-    waitingOnline=isTransientRetryHint(res.error)
+    cancelWaitingOnline=isTransientRetryHint(res.error)||navigator.onLine===false
     setStatus('! '+res.message,true)
-    renderRecoveryActions(cSeq,{kind:'other'},res.error)
+    renderCancelPendingActions(cSeq,res.error)
     return res
    })()
    cancelPromise=work
@@ -955,20 +1035,53 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    return work
   }
 
+  const notifyNetworkRestored=(fromOnline:boolean)=>{
+   if(cancelled||cancelling||resolving||!line.isConnected||navigator.onLine===false)return
+   if(running){
+    if(wakeWaiter&&(fromOnline||waitingForNetwork))wakeWaiter(true)
+    return
+   }
+   if(cancelPending){
+    if(!cancelWaitingOnline||onlinePrompted||Date.now()<retryNotBefore)return
+    onlinePrompted=true
+    setStatus(t('↻ 网络已恢复，先前的取消尚未经服务端确认，请点击「重试取消」向服务端确认取消并核实状态。|↻ Network restored. Your previous cancellation is not confirmed by the server yet; click "Retry cancel" to confirm and verify status.|↻ ネットワークが復旧しました。先ほどの中止はまだサーバー側で確認できていません。「中止を再試行」を押して確認してください。'))
+    return
+   }
+   if(paused||!waitingOnline||onlinePrompted||Date.now()<retryNotBefore)return
+   onlinePrompted=true
+   setStatus(t(session
+    ?'↻ 网络已恢复，点击“重试”将先核对服务端进度，若会话仍有效则继续上传。|↻ Network restored. Click Retry to check server progress and continue if the session is still valid.|↻ ネットワークが復旧しました。「再試行」でサーバー位置を確認し、セッションが有効であれば続行します。'
+    :'↻ 网络已恢复，可点击“重试”继续上传。|↻ Network restored. Click Retry to upload.|↻ ネットワークが復旧しました。「再試行」で続行できます。'))
+  }
+
   const ctl:TaskControl={
    abortLocal:(removeUI:boolean)=>{
-    cancelled=true;paused=true;waitingOnline=false;running=false;runSeq++
+    cancelled=true;paused=true;waitingOnline=false;cancelPending=false;cancelWaitingOnline=false;onlinePrompted=false;running=false;runSeq++
     clearWaitTimer()
+    clearBackoffWaiter()
     controller?.abort();controller=null
     activeTasks.delete(ctl)
     if(removeUI){line.remove();pruneTasksBox();syncDuplicateTaskLabels()}
    },
    cancel:cancelTask,
-   onOnline:()=>{
-    if(!waitingOnline||running||paused||cancelling||resolving||cancelled||!line.isConnected||Date.now()<retryNotBefore)return
+   onOnline:()=>notifyNetworkRestored(true),
+   onOffline:()=>{
+    if(cancelled||!line.isConnected)return
+    onlinePrompted=false
+    if(cancelPending)cancelWaitingOnline=true
+   },
+   onForeground:()=>notifyNetworkRestored(false),
+   onPageHide:()=>{
+    if(cancelled||cancelling||paused||cancelPending||!running||!line.isConnected)return
+    const hSeq=++runSeq
+    clearWaitTimer()
+    clearBackoffWaiter()
+    controller?.abort();controller=null;running=false
+    waitingOnline=true;onlinePrompted=navigator.onLine!==false
     setStatus(t(session
-     ?'↻ 网络已恢复，点击“重试”将先核对服务端进度，若会话仍有效则继续上传。|↻ Network restored. Click Retry to check server progress and continue if the session is still valid.|↻ ネットワークが復旧しました。「再試行」でサーバー位置を確認し、セッションが有効であれば続行します。'
-     :'↻ 网络已恢复，可点击“重试”继续上传。|↻ Network restored. Click Retry to upload.|↻ ネットワークが復旧しました。「再試行」で続行できます。'))
+     ?'⏸ 离开页面时已中断当前上传；返回后点击“重试”将先核对服务端进度再继续，也可取消。|⏸ Upload interrupted when leaving the page. Click Retry to check server progress and continue, or cancel.|⏸ ページを離れたためアップロードを中断しました。「再試行」でサーバー位置を確認して続行するか、中止してください。'
+     :'⏸ 离开页面时已中断当前上传，返回后可点击“重试”或取消。|⏸ Upload interrupted when leaving the page. Click Retry or cancel.|⏸ ページを離れたためアップロードを中断しました。「再試行」または中止できます。'))
+    renderRecoveryActions(hSeq,{kind:'transient'},new TypeError())
    },
    sessionId:uploadId,
    focus:()=>line.focus()
@@ -979,17 +1092,19 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   ops.replaceChildren(makeCancelBtn())
 
   async function run(){
-   if(running||cancelling||resolving||cancelled||epoch!==queueEpoch||state.user!==owner||!line.isConnected||Date.now()<retryNotBefore)return
+   if(running||cancelling||cancelPending||resolving||cancelled||epoch!==queueEpoch||state.user!==owner||!line.isConnected||Date.now()<retryNotBefore)return
    clearWaitTimer()
-   running=true;paused=false;waitingOnline=false
+   clearBackoffWaiter()
+   running=true;paused=false;waitingOnline=false;onlinePrompted=false
    const seq=++runSeq
    controller=new AbortController()
    const signal=controller.signal
    const pauseBtn=taskBtn('暂停|Pause|一時停止',()=>{
     if(!running||!alive(seq)||cancelling||resolving)return
-    paused=true;waitingOnline=false
+    paused=true;waitingOnline=false;onlinePrompted=false
     const pauseSeq=++runSeq
     clearWaitTimer()
+    clearBackoffWaiter()
     controller?.abort();controller=null;running=false
     bar.value=file.size>0?Math.max(0,Math.min(1,lastOffset/file.size)):0
     const pct=file.size>0?Math.floor((lastOffset/file.size)*100)+'% · ':''
@@ -1029,9 +1144,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       const data=await r.json().catch(()=>({})) as Data
       const loc=r.headers.get('Location')?.split('/').pop()||''
       const createdId=String(data.id||(loc?decodeURIComponent(loc):''))
-      if(cancelled||cancelling||epoch!==queueEpoch||state.user!==owner||!line.isConnected){
+      if(cancelled||cancelling||cancelPending||epoch!==queueEpoch||state.user!==owner||!line.isConnected){
        if(createdId&&state.user===owner&&epoch===queueEpoch){
-        void cancelUploadSession({id:createdId,tus:true,size:file.size,silent:true})
+        saveStamp(createdId,file,true)
+        void cancelUploadSession({id:createdId,tus:true,size:file.size,silent:false})
        }
        return
       }
@@ -1070,13 +1186,26 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
        }catch(headErr){
         if(!alive(seq))return
         noteRetryAfter(headErr)
-        if(isAutoRetryableError(headErr)&&retries<maxRetries){
-         const wait=retryWaitMs(headErr,retries,retryNotBefore)
-         retries++
-         setStatus(waitRetryText(Math.max(1,Math.ceil(wait/1000)),retries))
-         await sleep(wait,signal)
-         if(!alive(seq))return
-         continue
+        if(isAutoRetryableError(headErr)){
+         if(navigator.onLine===false){
+          setStatus(t(offlineWaitText))
+          await waitBackoff(0,signal,true)
+          if(!alive(seq))return
+          continue
+         }
+         if(retries<maxRetries){
+          const wait=retryWaitMs(headErr,retries,retryNotBefore)
+          retries++
+          setStatus(waitRetryText(Math.max(1,Math.ceil(wait/1000)),retries))
+          await waitBackoff(wait,signal,false)
+          if(!alive(seq))return
+          if(navigator.onLine===false){
+           setStatus(t(offlineWaitText))
+           await waitBackoff(0,signal,true)
+           if(!alive(seq))return
+          }
+          continue
+         }
         }
         throw headErr
        }
@@ -1113,21 +1242,40 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
          const wait=retryWaitMs(err,retries,retryNotBefore)
          retries++
          setStatus(waitRetryText(Math.max(1,Math.ceil(wait/1000)),retries))
-         await sleep(wait,signal)
+         await waitBackoff(wait,signal,false)
          if(!alive(seq))return
+         if(navigator.onLine===false){
+          setStatus(t(offlineWaitText))
+          await waitBackoff(0,signal,true)
+          if(!alive(seq))return
+         }
          needAlign=true
          continue
         }
         throw err
        }
-       if(isAutoRetryableError(err)&&retries<maxRetries){
-        const wait=retryWaitMs(err,retries,retryNotBefore)
-        retries++
-        setStatus(waitRetryText(Math.max(1,Math.ceil(wait/1000)),retries))
-        await sleep(wait,signal)
-        if(!alive(seq))return
-        needAlign=true
-        continue
+       if(isAutoRetryableError(err)){
+        if(navigator.onLine===false){
+         setStatus(t(offlineWaitText))
+         await waitBackoff(0,signal,true)
+         if(!alive(seq))return
+         needAlign=true
+         continue
+        }
+        if(retries<maxRetries){
+         const wait=retryWaitMs(err,retries,retryNotBefore)
+         retries++
+         setStatus(waitRetryText(Math.max(1,Math.ceil(wait/1000)),retries))
+         await waitBackoff(wait,signal,false)
+         if(!alive(seq))return
+         if(navigator.onLine===false){
+          setStatus(t(offlineWaitText))
+          await waitBackoff(0,signal,true)
+          if(!alive(seq))return
+         }
+         needAlign=true
+         continue
+        }
        }
        throw err
       }
@@ -1167,6 +1315,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     if(!alive(seq))return
     running=false;controller=null;retryNotBefore=0
     clearWaitTimer()
+    clearBackoffWaiter()
     activeTasks.delete(ctl)
     bar.remove()
     if(conflictCopy){
@@ -1179,7 +1328,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     ops.replaceChildren(btn('×',()=>{line.remove();pruneTasksBox();syncDuplicateTaskLabels()},'icon',closeText))
     notifyUploadFilesChanged(owner?.id)
    }catch(e){
-    if(seq===runSeq){running=false;controller=null}
+    if(seq===runSeq){running=false;controller=null;clearBackoffWaiter()}
     if(!alive(seq))return
     noteRetryAfter(e)
     if(e instanceof ApiError&&e.status===409){
@@ -1191,6 +1340,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     if(e instanceof ApiError&&e.status===410){forget();session='';lastOffset=0;retryNotBefore=0}
     const info=describeUploadError(e,!!session)
     waitingOnline=info.kind==='transient'
+    onlinePrompted=false
     setStatus('! '+info.text,true)
     renderRecoveryActions(seq,info,e)
    }
