@@ -165,6 +165,10 @@ func (c *request) admin(p []string) any {
 		return c.adminVisits(key == "export")
 	case "pools", "drivers", "jobs":
 		return c.pools(p)
+	case "groups":
+		return c.adminGroups(p)
+	case "pool-rules":
+		return c.adminPoolRules(p)
 	case "settings":
 		if key != "site" && !((key == "media" || key == "audit") && c.method == "GET") {
 			c.super()
@@ -802,6 +806,7 @@ func (c *request) manageUser(key, op string) any {
 			for _, u := range rows {
 				u["effectiveLinkPolicy"] = effectiveLinkPolicyForUser(linksCfg, u.s("role"), u["linkPolicyOverride"])
 			}
+			c.enrichAdminUsersPoolInfo(rows)
 			total := c.one("select count(*) n from users"+where, q, status, role).n("n")
 			pendingCount := c.one("select count(*) n from users where status='pending'").n("n")
 			return M{
@@ -828,6 +833,7 @@ func (c *request) manageUser(key, op string) any {
 	u := c.user(key)
 	linksCfg := c.settings("links")
 	u["effectiveLinkPolicy"] = effectiveLinkPolicyForUser(linksCfg, u.s("role"), u["linkPolicyOverride"])
+	c.enrichAdminUsersPoolInfo([]M{u})
 	if c.method == "GET" {
 		return u
 	}
@@ -871,10 +877,46 @@ func (c *request) manageUser(key, op string) any {
 		}
 		if m.has("poolId") {
 			c.super()
-			if pid := m.s("poolId"); pid != "" {
+			pid := strings.TrimSpace(m.s("poolId"))
+			if pid != "" {
 				require(c.one("select id from pools where id=$1", pid))
+				c.saveUserPoolRule(key, []string{pid}, false)
+			} else {
+				c.saveUserPoolRule(key, []string{}, false)
 			}
-			c.rows("update users set pool=nullif($2,'') where id=$1", key, m.s("poolId"))
+		}
+		if m.has("poolRule") {
+			c.super()
+			rawRule := m["poolRule"]
+			if rawRule == nil {
+				c.saveUserPoolRule(key, []string{}, false)
+			} else {
+				rm, ok := asSettingMap(rawRule)
+				if !ok {
+					bad()
+				}
+				pids := c.validatePoolIDList(rm["poolIds"])
+				c.saveUserPoolRule(key, pids, rm.b("allowOverflow"))
+			}
+		}
+		if m.has("groupId") {
+			c.super()
+			nextGID := strings.TrimSpace(m.s("groupId"))
+			prev := c.one("select group_id from user_group_members where uid=$1", key)
+			prevGID := ""
+			if prev != nil {
+				prevGID = prev.s("group_id")
+			}
+			if nextGID == "" {
+				c.rows("delete from user_group_members where uid=$1", key)
+			} else {
+				require(c.one("select id from user_groups where id=$1", nextGID))
+				c.rows(`insert into user_group_members(uid,group_id) values($1,$2)
+					on conflict(uid) do update set group_id=excluded.group_id,created=now()`, key, nextGID)
+			}
+			if prevGID != nextGID {
+				c.auditWith("user-group-update", key, "success", M{"fromGroupId": prevGID, "toGroupId": nextGID})
+			}
 		}
 		if m.has("quota") {
 			if c.role != "superadmin" {
@@ -910,6 +952,7 @@ func (c *request) manageUser(key, op string) any {
 		}
 		updated := c.user(key)
 		updated["effectiveLinkPolicy"] = effectiveLinkPolicyForUser(linksCfg, updated.s("role"), updated["linkPolicyOverride"])
+		c.enrichAdminUsersPoolInfo([]M{updated})
 		if m.b("shortenExisting") && (m.has("linkPolicy") || m.has("linkPolicyOverride")) {
 			updated["shortenedCount"] = shortenedLinks
 			updated["ownersNotified"] = ownersNotified

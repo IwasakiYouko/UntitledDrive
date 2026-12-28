@@ -147,7 +147,7 @@ func (c *request) startSession(uid, method string, second bool) M {
 	c.audit("login", uid)
 	u["totpRequired"] = reqPolicy
 	u["totpSetupRequired"] = needSetup
-	return u
+	return sanitizeSelfUser(u)
 }
 
 var rates = map[string][]time.Time{}
@@ -1080,7 +1080,7 @@ func (c *request) auth() any {
 		if status == "pending" {
 			c.notifyRole("admin+", fmt.Sprintf("新用户「%s」已提交注册，等待审核", createdUser.s("username")))
 		}
-		return createdUser
+		return sanitizeSelfUser(createdUser)
 	case "POST /reset", "POST /email/send", "POST /email/verify", "POST /login/code":
 		return c.mail()
 	case "POST /logout":
@@ -1100,7 +1100,7 @@ func (c *request) auth() any {
 		u["recoveryCodesRemaining"] = c.recoveryCodesRemaining(c.uid)
 		u["totpRequired"] = c.db.userTotpPolicyRequired(u.s("role"))
 		u["totpSetupRequired"] = c.isTotpSetupRestricted()
-		return u
+		return sanitizeSelfUser(u)
 	case "GET /me/avatar":
 		return c.getUserAvatar(c.uid)
 	case "PUT /me/avatar":
@@ -1118,7 +1118,7 @@ func (c *request) auth() any {
 			prefs = v
 		}
 		c.rows("update users set display_name=coalesce(nullif($2,''),display_name),preferences=preferences||$3::jsonb where id=$1", c.uid, m.s("displayName"), jsonStr(prefs))
-		return c.user(c.uid)
+		return sanitizeSelfUser(c.user(c.uid))
 	case "POST /me/password":
 		c.checkPassword(m.s("password"))
 		c.resetPassword(c.uid, m.s("newPassword"))

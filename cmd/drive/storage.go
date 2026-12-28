@@ -675,38 +675,59 @@ func (d *db) choose(owner string, n int64) string {
 func (d *db) chooseForUpload(owner string, n int64, streaming bool) string {
 	d.checkPool("default", false)
 	_, _, evals := d.snapshotPools()
-	rows := d.rows("select id from pools where id=coalesce((select pool from users where id=$1),id) order by -ln(1-random())/weight", owner)
-	sawCapacityReject := false
-	zeroFit := ""
-	for _, row := range rows {
-		ev := evals[row.s("id")]
-		if ev == nil || !ev.healthyForWrite {
-			continue
+	rule := d.resolvePoolRule(owner)
+
+	pickFrom := func(candidateIDs []string) (chosen string, sawCapacity bool) {
+		var rows []M
+		if len(candidateIDs) == 0 {
+			rows = d.rows("select id from pools order by -ln(1-random())/weight")
+		} else {
+			rows = d.rows("select id from pools where id in (select jsonb_array_elements_text($1::jsonb)) order by -ln(1-random())/weight", jsonStr(candidateIDs))
 		}
-		if streaming && n == 0 {
-			if ev.canFit(1) {
-				return ev.id
-			}
-			if ev.canFit(0) && zeroFit == "" {
-				zeroFit = ev.id
+		zeroFit := ""
+		for _, row := range rows {
+			ev := evals[row.s("id")]
+			if ev == nil || !ev.healthyForWrite {
 				continue
 			}
-			sawCapacityReject = true
-			continue
+			if streaming && n == 0 {
+				if ev.canFit(1) {
+					return ev.id, false
+				}
+				if ev.canFit(0) && zeroFit == "" {
+					zeroFit = ev.id
+					continue
+				}
+				sawCapacity = true
+				continue
+			}
+			if ev.canFit(n) {
+				return ev.id, false
+			}
+			sawCapacity = true
 		}
-		if ev.canFit(n) {
-			return ev.id
+		if zeroFit != "" {
+			return zeroFit, false
 		}
-		sawCapacityReject = true
+		return "", sawCapacity
 	}
-	if zeroFit != "" {
-		return zeroFit
+
+	if chosen, sawCapacity := pickFrom(rule.primaryPoolIDs); chosen != "" {
+		return chosen
+	} else {
+		if (rule.source == "user" || rule.source == "group") && rule.allowOverflow {
+			if fbChosen, fbSawCap := pickFrom(rule.sitePoolIDs); fbChosen != "" {
+				return fbChosen
+			} else {
+				sawCapacity = sawCapacity || fbSawCap
+			}
+		}
+		if sawCapacity {
+			fail(507, "capacity", "存储池空间不足")
+		}
+		fail(503, "pool_unavailable", "当前没有可用的存储池")
+		return ""
 	}
-	if sawCapacityReject {
-		fail(507, "capacity", "存储池空间不足")
-	}
-	fail(503, "pool_unavailable", "当前没有可用的存储池")
-	return ""
 }
 func free() int64 {
 	s, err := statPoolFS(bulk.Name())

@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-var tables = []string{"settings", "site_assets", "users", "identities", "pages", "page_versions", "page_builtin_state", "repo_sync_state", "about_snapshots", "history", "audit", "mail_logs", "notifications", "files", "blobs", "versions", "favorites", "recent", "shares", "links", "visits", "changes", "protocol_rules", "traffic"}
+var tables = []string{"settings", "site_assets", "users", "user_groups", "user_group_members", "identities", "pages", "page_versions", "page_builtin_state", "repo_sync_state", "about_snapshots", "history", "audit", "mail_logs", "notifications", "files", "blobs", "versions", "favorites", "recent", "shares", "links", "visits", "changes", "protocol_rules", "traffic"}
 
 type snapshotRow struct {
 	Table string
@@ -615,6 +615,9 @@ func (d *db) restoreSnapshotWithRollback(key string) func() {
 		union all select id::text from page_versions
 		union all select id::text from about_snapshots
 		union all select link from traffic
+		union all select id from user_groups
+		union all select uid from user_group_members
+		union all select scope from pool_rules
 		limit 1`) != nil {
 		fail(409, "nonempty", "恢复只允许使用全新的空实例")
 	}

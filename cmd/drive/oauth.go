@@ -454,7 +454,7 @@ func (c *request) oauthComplete() any {
 	})
 	if status == "pending" {
 		c.notifyRole("admin+", fmt.Sprintf("新用户「%s」通过快捷登录提交注册，等待审核", username))
-		return M{"status": "pending", "user": c.user(uid)}
+		return M{"status": "pending", "user": sanitizeSelfUser(c.user(uid))}
 	}
 	c.notify(uid, fmt.Sprintf("欢迎加入，已通过快捷登录（%s）创建账号并完成关联", label))
 	return c.login(uid, label)

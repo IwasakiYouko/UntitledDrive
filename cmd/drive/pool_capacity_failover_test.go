@@ -2750,24 +2750,24 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 			t.Fatalf("schemaMigrations[%d].rev=%d want %d", i, step.rev, i+1)
 		}
 	}
-	if expectedStorageRevision() != 18 {
-		t.Fatalf("expectedStorageRevision=%d want 18", expectedStorageRevision())
+	if expectedStorageRevision() != 19 {
+		t.Fatalf("expectedStorageRevision=%d want 19", expectedStorageRevision())
 	}
 	for i, step := range storageMigrations {
 		if step.rev != int64(i+1) {
 			t.Fatalf("storageMigrations[%d].rev=%d want %d", i, step.rev, i+1)
 		}
 	}
-	if !schemaLedgerComplete(M{"n": int64(18), "min_v": int64(1), "max_v": int64(18)}, 18) {
-		t.Fatal("exact 1..18 ledger must pass")
+	if !schemaLedgerComplete(M{"n": int64(19), "min_v": int64(1), "max_v": int64(19)}, 19) {
+		t.Fatal("exact 1..19 ledger must pass")
 	}
 	for _, badLedger := range []M{
 		nil,
-		{"n": int64(17), "min_v": int64(1), "max_v": int64(18)},
-		{"n": int64(18), "min_v": int64(0), "max_v": int64(18)},
-		{"n": int64(19), "min_v": int64(1), "max_v": int64(19)},
+		{"n": int64(18), "min_v": int64(1), "max_v": int64(19)},
+		{"n": int64(19), "min_v": int64(0), "max_v": int64(19)},
+		{"n": int64(20), "min_v": int64(1), "max_v": int64(20)},
 	} {
-		if schemaLedgerComplete(badLedger, 18) {
+		if schemaLedgerComplete(badLedger, 19) {
 			t.Fatalf("non-contiguous ledger %v must fail", badLedger)
 		}
 	}
@@ -2822,8 +2822,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		runStartupBootstrap(emptyState)
 		onStorageMigrationApply = nil
 
-		if len(applied) != 18 {
-			t.Fatalf("fresh DB expected 18 storage migrations applied, got %v", applied)
+		if len(applied) != 19 {
+			t.Fatalf("fresh DB expected 19 storage migrations applied, got %v", applied)
 		}
 		for i, rev := range applied {
 			if rev != int64(i+1) {
@@ -2839,7 +2839,7 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		if v := de.one("select array_agg(v order by v)::text v from schema_version").s("v"); v != "{1,2,3,4}" {
 			t.Fatalf("unexpected fresh schema_version: %s", v)
 		}
-		if v := de.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18}" {
+		if v := de.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19}" {
 			t.Fatalf("unexpected fresh storage_revision: %s", v)
 		}
 		if n := de.one("select count(*) n from page_builtin_state where acked_rev=current_rev and current_rev<>''").n("n"); n != 2 {
@@ -2857,8 +2857,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		facts := M(dbChk["facts"].(map[string]any))
 		if dbChk.s("status") != "pass" || dbChk.s("code") != "ok" ||
 			jsonInt64(t, facts, "schemaVersion") != 4 ||
-			jsonInt64(t, facts, "storageRevision") != 18 ||
-			jsonInt64(t, facts, "expectedStorageRevision") != 18 {
+			jsonInt64(t, facts, "storageRevision") != 19 ||
+			jsonInt64(t, facts, "expectedStorageRevision") != 19 {
 			t.Fatalf("unexpected database setup check: %v", dbChk)
 		}
 		if p, ok := catchProblem(func() {
@@ -2949,9 +2949,9 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		d3.rows(assetsMigration)
 		d3.rows("insert into storage_revision values(3)")
 		d3.addPool("default", "默认池", 0, 1)
-		d3.rows(`insert into users(id,username,display_name,password,role,quota) values
-			('v3-sup','v3sup','V3 Super','invalid','superadmin',67108864),
-			('v3-usr','v3usr','V3 User','invalid','user',67108864)`)
+		d3.rows(`insert into users(id,username,display_name,password,role,quota,pool) values
+			('v3-sup','v3sup','V3 Super','invalid','superadmin',67108864,null),
+			('v3-usr','v3usr','V3 User','invalid','user',67108864,'default')`)
 		d3.rows(`insert into blobs(id,pool,size,hash) values
 			('b-v1','default',100,'` + digest("v1") + `'),
 			('b-v2','default',250,'` + digest("v2") + `'),
@@ -3029,19 +3029,28 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		runStartupBootstrap(v3State)
 		onStorageMigrationApply = nil
 
-		if len(applied) != 15 {
-			t.Fatalf("v3->v18 retry expected 15 applied revisions (4..18), got %v", applied)
+		if len(applied) != 16 {
+			t.Fatalf("v3->v19 retry expected 16 applied revisions (4..19), got %v", applied)
 		}
 		for i, rev := range applied {
 			if rev != int64(i+4) {
-				t.Fatalf("v3->v18 upgrade order mismatch at %d: got %v", i, applied)
+				t.Fatalf("v3->v19 upgrade order mismatch at %d: got %v", i, applied)
 			}
 		}
 		if token != "" {
 			t.Fatal("populated upgraded instance must not issue a setup token")
 		}
-		if v := d3.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18}" {
+		if v := d3.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19}" {
 			t.Fatalf("unexpected upgraded storage_revision: %s", v)
+		}
+
+		// POOL-05 v19 backfill: legacy users.pool='default' becomes a user-scope pool_rule without overflow.
+		prRow := d3.one("select pool_ids::text pids, allow_overflow from pool_rules where scope='user' and scope_id='v3-usr'")
+		if prRow == nil || prRow.s("pids") != `["default"]` || prRow.b("allow_overflow") {
+			t.Fatalf("v19 backfill for legacy users.pool='default' failed: %v", prRow)
+		}
+		if d3.one("select 1 x from pool_rules where scope='user' and scope_id='v3-sup'") != nil {
+			t.Fatal("v19 must not fabricate pool_rule for user with null pool")
 		}
 
 		// Users legacy defaults: no fabricated consent, empty link_policy & avatar_id.
@@ -3851,5 +3860,256 @@ func TestBackupSameDiskSplitParentAndMultiLocalPools(t *testing.T) {
 	bs4, ok := dash4["backupStatus"].(map[string]any)
 	if !ok || bs4["dirReady"] != true || bs4["sameDisk"] != false || bs4["dirCode"] != "separate_fs" || bs4["sameDiskUnknown"] == true {
 		t.Fatalf("all local pools on distinct FS expected dirCode=separate_fs without unknown flag, got %v", bs4)
+	}
+}
+
+func TestPoolUserGroupsAndRoutingPrecedenceOverflow(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "pg-sup", "superadmin", 64<<20)
+	adminCookie := seedUserSession(d, "pg-adm", "admin", 64<<20)
+	u1Cookie := seedUserSession(d, "pg-u1", "user", 64<<20)
+	u2Cookie := seedUserSession(d, "pg-u2", "user", 64<<20)
+	d.rows("update users set email='pg-u2@example.invalid', verified=true where id='pg-u2'")
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	// Create two additional local pools: poolA (unbounded) and poolB (strict 4096 B budget).
+	cA := callDrive("POST", "/api/v1/admin/pools", superCookie, strings.NewReader(`{"name":"Pool A","driver":"local","budget":0,"weight":1}`), jsonHdr)
+	if cA.Code != 200 {
+		t.Fatalf("create poolA: %d %s", cA.Code, cA.Body.String())
+	}
+	poolA := decodeJSON(t, cA).s("id")
+	cB := callDrive("POST", "/api/v1/admin/pools", superCookie, strings.NewReader(`{"name":"Pool B","driver":"local","budget":4096,"weight":1}`), jsonHdr)
+	if cB.Code != 200 {
+		t.Fatalf("create poolB: %d %s", cB.Code, cB.Body.String())
+	}
+	poolB := decodeJSON(t, cB).s("id")
+
+	// 1. Permission & privacy boundaries: ordinary admin read-only, standard user blocked & /me hides pool/group fields.
+	if r := callDrive("GET", "/api/v1/admin/groups", adminCookie, nil, nil); r.Code != 200 || decodeJSON(t, r).b("canEdit") {
+		t.Fatalf("ordinary admin GET /admin/groups expected 200 canEdit=false, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("GET", "/api/v1/admin/pool-rules", adminCookie, nil, nil); r.Code != 200 || decodeJSON(t, r).b("canEdit") {
+		t.Fatalf("ordinary admin GET /admin/pool-rules expected 200 canEdit=false, got %d %s", r.Code, r.Body.String())
+	}
+	for _, tc := range []struct{ method, path, body string }{
+		{"POST", "/api/v1/admin/groups", `{"name":"Forbidden"}`},
+		{"PUT", "/api/v1/admin/pool-rules/site", `{"poolIds":["default"]}`},
+		{"PUT", "/api/v1/admin/pool-rules/user/pg-u1", fmt.Sprintf(`{"poolIds":[%q]}`, poolA)},
+		{"PATCH", "/api/v1/admin/users/pg-u1", fmt.Sprintf(`{"poolRule":{"poolIds":[%q],"allowOverflow":false}}`, poolA)},
+	} {
+		if r := callDrive(tc.method, tc.path, adminCookie, strings.NewReader(tc.body), jsonHdr); r.Code != 403 {
+			t.Fatalf("ordinary admin %s %s expected 403, got %d %s", tc.method, tc.path, r.Code, r.Body.String())
+		}
+	}
+	for _, path := range []string{"/api/v1/admin/groups", "/api/v1/admin/pool-rules"} {
+		if r := callDrive("GET", path, u1Cookie, nil, nil); r.Code != 403 {
+			t.Fatalf("regular user GET %s expected 403, got %d", path, r.Code)
+		}
+	}
+	assertNoPoolLeak := func(label string, m M) {
+		t.Helper()
+		for _, k := range []string{"poolId", "groupId", "groupName", "poolRule", "poolUsage"} {
+			if _, exists := m[k]; exists {
+				t.Fatalf("%s leaked admin storage field %q: %v", label, k, m)
+			}
+		}
+	}
+	assertNoPoolLeak("GET /me", decodeJSON(t, callDrive("GET", "/api/v1/me", u1Cookie, nil, nil)))
+	assertNoPoolLeak("PATCH /me", decodeJSON(t, callDrive("PATCH", "/api/v1/me", u1Cookie, strings.NewReader(`{"displayName":"Alice One"}`), jsonHdr)))
+
+	// 2. Group CRUD, case-insensitive uniqueness, and max-1-group membership switching.
+	g1Res := callDrive("POST", "/api/v1/admin/groups", superCookie, strings.NewReader(`{"name":"Design"}`), jsonHdr)
+	if g1Res.Code != 200 {
+		t.Fatalf("create G1: %d %s", g1Res.Code, g1Res.Body.String())
+	}
+	g1 := decodeJSON(t, g1Res).s("id")
+	if dup := callDrive("POST", "/api/v1/admin/groups", superCookie, strings.NewReader(`{"name":"design"}`), jsonHdr); dup.Code != 409 {
+		t.Fatalf("duplicate group name expected 409, got %d %s", dup.Code, dup.Body.String())
+	}
+	if ren := callDrive("PATCH", "/api/v1/admin/groups/"+g1, superCookie, strings.NewReader(`{"name":"Core Design"}`), jsonHdr); ren.Code != 200 || decodeJSON(t, ren).s("name") != "Core Design" {
+		t.Fatalf("rename G1: %d %s", ren.Code, ren.Body.String())
+	}
+	g2Res := callDrive("POST", "/api/v1/admin/groups", superCookie, strings.NewReader(`{"name":"Media"}`), jsonHdr)
+	if g2Res.Code != 200 {
+		t.Fatalf("create G2: %d %s", g2Res.Code, g2Res.Body.String())
+	}
+	g2 := decodeJSON(t, g2Res).s("id")
+	if add1 := callDrive("POST", "/api/v1/admin/groups/"+g1+"/members", superCookie, strings.NewReader(`{"userId":"pg-u1"}`), jsonHdr); add1.Code != 200 {
+		t.Fatalf("add pg-u1 to G1: %d %s", add1.Code, add1.Body.String())
+	}
+	if add2 := callDrive("POST", "/api/v1/admin/groups/"+g2+"/members", superCookie, strings.NewReader(`{"userId":"pg-u1"}`), jsonHdr); add2.Code != 200 {
+		t.Fatalf("move pg-u1 to G2: %d %s", add2.Code, add2.Body.String())
+	}
+	if cnt := d.one("select count(*) n from user_group_members where uid='pg-u1'").n("n"); cnt != 1 {
+		t.Fatalf("user must belong to at most 1 group, got %d", cnt)
+	}
+	if curG := d.one("select group_id from user_group_members where uid='pg-u1'").s("group_id"); curG != g2 {
+		t.Fatalf("expected pg-u1 in %s, got %s", g2, curG)
+	}
+
+	// 3. 3-tier precedence (user > group > site) + shared-folder owner routing.
+	if r := callDrive("PUT", "/api/v1/admin/pool-rules/site", superCookie, strings.NewReader(`{"poolIds":["default"]}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("set site rule: %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PUT", "/api/v1/admin/pool-rules/group/"+g2, superCookie, strings.NewReader(fmt.Sprintf(`{"poolIds":[%q],"allowOverflow":false}`, poolA)), jsonHdr); r.Code != 200 {
+		t.Fatalf("set group rule: %d %s", r.Code, r.Body.String())
+	}
+	uploadTo := func(cookie, parent, name string, data []byte) *httptest.ResponseRecorder {
+		body, ct := multipartBody(t, parent, name, data)
+		return callDrive("POST", "/api/v1/files", cookie, body, map[string]string{"Content-Type": ct})
+	}
+	filePool := func(rec *httptest.ResponseRecorder) string {
+		t.Helper()
+		if rec.Code != 200 {
+			t.Fatalf("expected 200 upload, got %d %s", rec.Code, rec.Body.String())
+		}
+		return d.one("select pool from tree where id=$1", decodeJSON(t, rec).s("id")).s("pool")
+	}
+
+	// pg-u1 inherits G2 -> poolA.
+	if p := filePool(uploadTo(u1Cookie, "", "g2-owned.txt", bytes.Repeat([]byte("A"), 200))); p != poolA {
+		t.Fatalf("group rule expected poolA (%s), got %s", poolA, p)
+	}
+	// Shared folder owned by pg-u1: pg-u2 uploading into it must follow folder owner pg-u1 (poolA), while pg-u2's own root follows site default.
+	mkDir := callDrive("POST", "/api/v1/folders", u1Cookie, strings.NewReader(`{"parentId":"","name":"SharedTeam"}`), jsonHdr)
+	if mkDir.Code != 200 {
+		t.Fatalf("create shared folder: %d %s", mkDir.Code, mkDir.Body.String())
+	}
+	sharedDir := decodeJSON(t, mkDir).s("id")
+	if sh := callDrive("POST", "/api/v1/shares", u1Cookie, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"pg-u2@example.invalid","permission":"write"}`, sharedDir)), jsonHdr); sh.Code != 200 {
+		t.Fatalf("share folder with pg-u2: %d %s", sh.Code, sh.Body.String())
+	}
+	if p := filePool(uploadTo(u2Cookie, sharedDir, "collab.txt", bytes.Repeat([]byte("C"), 150))); p != poolA {
+		t.Fatalf("shared folder upload must follow folder owner pg-u1 (poolA=%s), got %s", poolA, p)
+	}
+	if p := filePool(uploadTo(u2Cookie, "", "u2-own.txt", bytes.Repeat([]byte("D"), 120))); p != "default" {
+		t.Fatalf("pg-u2 own root must follow site default, got %s", p)
+	}
+
+	// User rule overrides group rule (pg-u1 -> poolB, allowOverflow=false).
+	if r := callDrive("PUT", "/api/v1/admin/pool-rules/user/pg-u1", superCookie, strings.NewReader(fmt.Sprintf(`{"poolIds":[%q],"allowOverflow":false}`, poolB)), jsonHdr); r.Code != 200 {
+		t.Fatalf("set user rule: %d %s", r.Code, r.Body.String())
+	}
+	if p := filePool(uploadTo(u1Cookie, "", "u1-small.txt", bytes.Repeat([]byte("B"), 512))); p != poolB {
+		t.Fatalf("user rule must override group rule to poolB (%s), got %s", poolB, p)
+	}
+
+	// Admin user detail returns group, effective rule, and per-pool usage (including ordinary admin read-only view).
+	u1Info := decodeJSON(t, callDrive("GET", "/api/v1/admin/users/pg-u1", adminCookie, nil, nil))
+	u1Rule, ok := u1Info["poolRule"].(map[string]any)
+	if !ok || u1Info.s("groupId") != g2 || u1Info.s("groupName") != "Media" || M(u1Rule).s("source") != "user" || M(u1Rule).b("allowOverflow") {
+		t.Fatalf("unexpected admin user pool info: %v", u1Info)
+	}
+	usageBytes := map[string]int64{}
+	for _, raw := range u1Info["poolUsage"].([]any) {
+		it := M(raw.(map[string]any))
+		usageBytes[it.s("poolId")] = jsonInt64(t, it, "bytes")
+	}
+	if usageBytes[poolA] != 350 || usageBytes[poolB] != 512 {
+		t.Fatalf("expected poolUsage poolA=350 poolB=512, got %v", usageBytes)
+	}
+
+	// 4. POOL-05.2 no-overflow default (507 capacity / 503 pool_unavailable) & explicit allowOverflow to site default.
+	if over := uploadTo(u1Cookie, "", "too-big-for-b.bin", bytes.Repeat([]byte("X"), 5000)); over.Code != 507 || decodeJSON(t, over).s("code") != "capacity" {
+		t.Fatalf("pinned pool over budget without overflow expected 507 capacity, got %d %s", over.Code, over.Body.String())
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/pools/"+poolB, superCookie, strings.NewReader(`{"status":"readonly"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("set poolB readonly: %d %s", r.Code, r.Body.String())
+	}
+	if ro := uploadTo(u1Cookie, "", "ro-blocked.bin", bytes.Repeat([]byte("R"), 100)); ro.Code != 503 || decodeJSON(t, ro).s("code") != "pool_unavailable" {
+		t.Fatalf("readonly pinned pool without overflow expected 503 pool_unavailable, got %d %s", ro.Code, ro.Body.String())
+	}
+	// Enable explicit allowOverflow via PATCH /admin/users/{id} -> overflows to site default ("default"), NEVER to group poolA.
+	if r := callDrive("PATCH", "/api/v1/admin/users/pg-u1", superCookie, strings.NewReader(fmt.Sprintf(`{"poolRule":{"poolIds":[%q],"allowOverflow":true}}`, poolB)), jsonHdr); r.Code != 200 {
+		t.Fatalf("enable allowOverflow via PATCH user: %d %s", r.Code, r.Body.String())
+	}
+	if p := filePool(uploadTo(u1Cookie, "", "overflow-from-ro.bin", bytes.Repeat([]byte("O"), 5000))); p != "default" {
+		t.Fatalf("allowOverflow from readonly poolB must spill to site default, got %s", p)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/pools/"+poolB, superCookie, strings.NewReader(`{"status":"active"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("reactivate poolB: %d %s", r.Code, r.Body.String())
+	}
+	if p := filePool(uploadTo(u1Cookie, "", "overflow-from-full.bin", bytes.Repeat([]byte("F"), 5000))); p != "default" {
+		t.Fatalf("allowOverflow from full poolB must spill to site default, got %s", p)
+	}
+	// Re-check /me after rule changes: still zero pool/group leakage.
+	assertNoPoolLeak("GET /me after rules", decodeJSON(t, callDrive("GET", "/api/v1/me", u1Cookie, nil, nil)))
+
+	// 5. POOL-06 in-flight tus upload stays bound to original poolB even when user rule switches to poolA mid-upload.
+	tusData := bytes.Repeat([]byte("T"), 300)
+	tusCreate := callDrive("POST", "/api/upload/tus", u1Cookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   strconv.Itoa(len(tusData)),
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "inflight-rule-change.bin"}),
+	})
+	if tusCreate.Code != 201 {
+		t.Fatalf("tus create: %d %s", tusCreate.Code, tusCreate.Body.String())
+	}
+	tusLoc := tusCreate.Header().Get("Location")
+	tusID := tusLoc[strings.LastIndex(tusLoc, "/")+1:]
+	if got := d.one("select pool from uploads where id=$1", tusID).s("pool"); got != poolB {
+		t.Fatalf("tus upload expected initial poolB (%s), got %s", poolB, got)
+	}
+	if r := callDrive("PUT", "/api/v1/admin/pool-rules/user/pg-u1", superCookie, strings.NewReader(fmt.Sprintf(`{"poolIds":[%q],"allowOverflow":false}`, poolA)), jsonHdr); r.Code != 200 {
+		t.Fatalf("switch pg-u1 rule to poolA mid-upload: %d %s", r.Code, r.Body.String())
+	}
+	tusPatch := callDrive("PATCH", tusLoc, u1Cookie, bytes.NewReader(tusData), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+	})
+	if tusPatch.Code != 204 || tusPatch.Header().Get("Upload-File-Id") == "" {
+		t.Fatalf("tus complete: %d %v %s", tusPatch.Code, tusPatch.Header(), tusPatch.Body.String())
+	}
+	if got := d.one("select pool from tree where id=$1", tusPatch.Header().Get("Upload-File-Id")).s("pool"); got != poolB {
+		t.Fatalf("in-flight tus upload must stay on original poolB (%s), got %s", poolB, got)
+	}
+
+	// 6. Retire pinned_rules blocker, group deletion fallback to site default, legacy SQL trigger sync & audit coverage.
+	if r := callDrive("PUT", "/api/v1/admin/pool-rules/user/pg-u1", superCookie, strings.NewReader(`{"poolIds":[]}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("clear pg-u1 user rule: %d %s", r.Code, r.Body.String())
+	}
+	// Group G2 still references poolA -> poolA retirement must report pinnedRules>=1 and blocker "pinned_rules".
+	poolsResp := decodeJSON(t, callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil))
+	retA := M(findPoolItem(t, poolsResp, poolA)["retire"].(map[string]any))
+	if jsonInt64(t, retA, "pinnedRules") < 1 {
+		t.Fatalf("poolA retire expected pinnedRules>=1, got %v", retA)
+	}
+	hasPinnedRulesBlocker := false
+	for _, raw := range retA["blockers"].([]any) {
+		if raw.(string) == "pinned_rules" {
+			hasPinnedRulesBlocker = true
+		}
+	}
+	if !hasPinnedRulesBlocker {
+		t.Fatalf("poolA retire blockers missing pinned_rules: %v", retA["blockers"])
+	}
+	if delA := callDrive("DELETE", "/api/v1/admin/pools/"+poolA, superCookie, nil, nil); delA.Code != 409 {
+		t.Fatalf("DELETE poolA referenced by group rule expected 409, got %d %s", delA.Code, delA.Body.String())
+	}
+
+	// Delete group G2 -> removes memberships and G2 rule; pg-u1 falls back cleanly to site default ("default").
+	if delG2 := callDrive("DELETE", "/api/v1/admin/groups/"+g2, superCookie, nil, nil); delG2.Code != 204 {
+		t.Fatalf("DELETE G2 expected 204, got %d %s", delG2.Code, delG2.Body.String())
+	}
+	if p := filePool(uploadTo(u1Cookie, "", "after-group-delete.txt", bytes.Repeat([]byte("S"), 64))); p != "default" {
+		t.Fatalf("after G2 deletion pg-u1 must fall back to site default, got %s", p)
+	}
+
+	// Legacy SQL update users set pool=... / null trigger synchronization.
+	d.rows("update users set pool=$1 where id='pg-u2'", poolA)
+	if r := d.one("select pool_ids::text pids from pool_rules where scope='user' and scope_id='pg-u2'"); r == nil || r.s("pids") != fmt.Sprintf(`[%q]`, poolA) {
+		t.Fatalf("legacy SQL users.pool set did not sync to pool_rules: %v", r)
+	}
+	d.rows("update users set pool=null where id='pg-u2'")
+	if r := d.one("select 1 x from pool_rules where scope='user' and scope_id='pg-u2'"); r != nil {
+		t.Fatalf("legacy SQL users.pool=null did not clear single-pool rule: %v", r)
+	}
+
+	// Audit trail must record group lifecycle, membership changes, and pool rule changes.
+	for _, act := range []string{"pool-group-create", "pool-group-rename", "pool-group-delete", "user-group-update", "pool-rule-update"} {
+		if d.one("select id from audit where action=$1 limit 1", act) == nil {
+			t.Fatalf("missing required audit entry %q", act)
+		}
 	}
 }

@@ -441,7 +441,7 @@ func (c *request) putMyAvatar() any {
 	if oldID != "" && oldID != newID {
 		c.scheduleRemoveAvatar(oldID)
 	}
-	return c.user(c.uid)
+	return sanitizeSelfUser(c.user(c.uid))
 }
 
 func (c *request) deleteMyAvatar() any {

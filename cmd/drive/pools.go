@@ -250,7 +250,8 @@ func (d *db) poolRetireCheck(pid string) M {
 		(select count(*) from transfers where pool=$1 and status='failed') "transfersFailed",
 		(select count(*) from transfers where pool=$1 and status='done') "transfersDone",
 		(select count(*) from packed_staging where pool=$1) "packedStaging",
-		(select count(*) from users where pool=$1) "pinnedUsers",
+		(select count(*) from (select id uid from users where pool=$1 union select scope_id uid from pool_rules where scope='user' and exists(select 1 from jsonb_array_elements_text(pool_ids) x(v) where x.v=$1)) pu) "pinnedUsers",
+		(select count(*) from pool_rules where scope in ('site','group') and exists(select 1 from jsonb_array_elements_text(pool_ids) x(v) where x.v=$1)) "pinnedRules",
 		(select count(*) from pack_entries where pool=$1 or pack in (select id from packs where pool=$1)) "packEntries",
 		(select count(*) from packs pk where pk.pool=$1 and not exists(select 1 from pack_entries e where e.pack=pk.id)) "emptyPacks"`, pid)
 
@@ -264,6 +265,7 @@ func (d *db) poolRetireCheck(pid string) M {
 	}{
 		{"activeJobs", "active_jobs"},
 		{"pinnedUsers", "pinned_users"},
+		{"pinnedRules", "pinned_rules"},
 		{"uploads", "uploads"},
 		{"blobs", "blobs"},
 		{"replicas", "replicas"},
@@ -297,6 +299,7 @@ func (d *db) poolRetireCheck(pid string) M {
 		"transfersDone":     row.n("transfersDone"),
 		"packedStaging":     row.n("packedStaging"),
 		"pinnedUsers":       row.n("pinnedUsers"),
+		"pinnedRules":       row.n("pinnedRules"),
 		"packEntries":       row.n("packEntries"),
 		"emptyPacks":        row.n("emptyPacks"),
 	}
