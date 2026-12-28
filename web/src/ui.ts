@@ -500,10 +500,21 @@ const pollFallbackMs=30000
 interface NotifCrossTabMessage{
  uid:string
  tabId:string
- type:'read'|'read_all'|'sync'|'logout'
+ type:'read'|'read_all'|'sync'|'logout'|'files'
  unread?:number
  itemId?:string
  ts:number
+}
+function isCursorId(raw:unknown):raw is string{
+ return typeof raw==='string'&&/^[1-9]\d*$/.test(raw)
+}
+function cursorGreater(a:string,b:string){
+ if(!a)return false
+ if(!b)return true
+ return a.length!==b.length?a.length>b.length:a>b
+}
+function fileReasonPriority(reason:string){
+ return reason==='revoke'?4:reason==='share'?3:reason==='change'?2:reason==='favorite'?1:0
 }
 function createNotificationSync(){
  let activeUid=''
@@ -514,10 +525,17 @@ function createNotificationSync(){
  let reconnectTimer=0
  let pollTimer=0
  let coalesceTimer=0
+ let fileCoalesceTimer=0
  let failCount=0
  let lastKnownId=''
+ let lastChangeId=''
+ let changeCursorReady=false
  let wasDisconnected=false
  let checkingAuth=false
+ let syncingChanges=false
+ let pendingChangeSync=false
+ let pendingChangeForce=false
+ let pendingFileSync:{reason:string;resync:boolean;source:'sse'|'tab'|'poll'}|null=null
  let listenersBound=false
 
  const setMode=(next:NotifSyncMode)=>{
@@ -529,6 +547,8 @@ function createNotificationSync(){
   if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=0}
   if(pollTimer){clearInterval(pollTimer);pollTimer=0}
   if(coalesceTimer){clearTimeout(coalesceTimer);coalesceTimer=0}
+  if(fileCoalesceTimer){clearTimeout(fileCoalesceTimer);fileCoalesceTimer=0}
+  pendingFileSync=null
  }
  const closeES=()=>{
   if(es){try{es.close()}catch{};es=null}
@@ -540,6 +560,37 @@ function createNotificationSync(){
   }else{
    window.dispatchEvent(new CustomEvent('notificationschanged',{detail:{uid,sync:true,refreshList:true,source}}))
   }
+ }
+ const dispatchFilesChanged=(uid:string,detail:{remote:boolean;resync:boolean;reason:string;source:'sse'|'tab'|'poll'})=>{
+  if(!uid||uid!==activeUid||state.user?.id!==uid)return
+  window.dispatchEvent(new CustomEvent('fileschanged',{detail:{uid,...detail}}))
+ }
+ const scheduleFileSync=(uid:string,reason:string,resync:boolean,source:'sse'|'tab'|'poll')=>{
+  if(!uid||uid!==activeUid||state.user?.id!==uid)return
+  if(!pendingFileSync){
+   pendingFileSync={reason:reason||'change',resync,source}
+  }else{
+   if(resync)pendingFileSync.resync=true
+   if(fileReasonPriority(reason)>fileReasonPriority(pendingFileSync.reason))pendingFileSync.reason=reason
+   pendingFileSync.source=source
+  }
+  if(fileCoalesceTimer)return
+  fileCoalesceTimer=window.setTimeout(()=>{
+   fileCoalesceTimer=0
+   const next=pendingFileSync
+   pendingFileSync=null
+   if(!next)return
+   dispatchFilesChanged(uid,{remote:true,resync:next.resync,reason:next.reason,source:next.source})
+  },200)
+ }
+ const advanceChangeCursor=(raw:unknown):boolean=>{
+  if(!isCursorId(raw))return false
+  changeCursorReady=true
+  if(cursorGreater(raw,lastChangeId)){
+   lastChangeId=raw
+   return true
+  }
+  return false
  }
  const scheduleCoalescedRefresh=(uid:string,source:'sse'|'poll')=>{
   if(!uid||uid!==activeUid||state.user?.id!==uid)return
@@ -593,12 +644,91 @@ function createNotificationSync(){
    return false
   }
  }
+ const syncChangesOnce=async(expectedUid:string,source:'sse'|'poll',forceRefresh=false):Promise<boolean>=>{
+  if(!expectedUid||expectedUid!==activeUid||state.user?.id!==expectedUid)return false
+  if(syncingChanges){
+   pendingChangeSync=true
+   if(forceRefresh)pendingChangeForce=true
+   return true
+  }
+  syncingChanges=true
+  try{
+   const hadBaseline=changeCursorReady
+   let cursor=lastChangeId||'0'
+   let gotDelta=false
+   let needResync=false
+   let bestReason='change'
+   for(let page=0;page<5;page++){
+    const r=await api('/changes?after='+id(cursor))
+    if(expectedUid!==activeUid||state.user?.id!==expectedUid)return false
+    if(!hadBaseline&&page===0){
+     changeCursorReady=true
+     const latest=isCursorId(r.latest)?r.latest:isCursorId(r.cursor)?r.cursor:''
+     lastChangeId=latest
+     if(forceRefresh)scheduleFileSync(expectedUid,'change',Boolean(r.resync),source)
+     return true
+    }
+    if(r.resync===true){
+     changeCursorReady=true
+     lastChangeId=isCursorId(r.cursor)?r.cursor:isCursorId(r.latest)?r.latest:''
+     scheduleFileSync(expectedUid,'change',true,source)
+     return true
+    }
+    const items:Data[]=Array.isArray(r.items)?r.items:[]
+    if(items.length>0){
+     gotDelta=true
+     for(const item of items){
+      const act=String(item?.action||'')
+      if(act==='share-revoke'||act==='share-revoked'){
+       bestReason='revoke'
+       needResync=true
+      }else if((act==='share'||act==='share-update')&&fileReasonPriority('share')>fileReasonPriority(bestReason)){
+       bestReason='share'
+      }else if((act==='favorite'||act==='unfavorite')&&fileReasonPriority('favorite')>fileReasonPriority(bestReason)){
+       bestReason='favorite'
+      }
+     }
+    }
+    const nextCursor=isCursorId(r.cursor)?r.cursor:''
+    if(nextCursor){
+     advanceChangeCursor(nextCursor)
+     cursor=nextCursor
+    }
+    if(r.hasMore!==true)break
+    if(page===4||!nextCursor){
+     const latest=isCursorId(r.latest)?r.latest:''
+     if(latest)advanceChangeCursor(latest)
+     needResync=true
+     break
+    }
+   }
+   if(gotDelta||needResync||forceRefresh){
+    scheduleFileSync(expectedUid,bestReason,needResync,source)
+   }
+   return true
+  }catch(e){
+   if(e instanceof ApiError&&e.status===401){
+    stop()
+    return false
+   }
+   return false
+  }finally{
+   syncingChanges=false
+   if(pendingChangeSync&&expectedUid===activeUid&&state.user?.id===expectedUid){
+    const nextForce=pendingChangeForce
+    pendingChangeSync=false
+    pendingChangeForce=false
+    void syncChangesOnce(expectedUid,source,nextForce)
+   }
+  }
+ }
  const startPolling=()=>{
   if(!activeUid||pollTimer)return
   if(mode!=='reconnecting')setMode('polling')
   pollTimer=window.setInterval(()=>{
    if(!activeUid||document.hidden||navigator.onLine===false)return
    void probeUnreadOnce(activeUid,false)
+   void syncChangesOnce(activeUid,'poll',false)
   },pollFallbackMs)
  }
  const stopPolling=()=>{
@@ -618,17 +748,22 @@ function createNotificationSync(){
  const connectSSE=()=>{
   if(!activeUid)return
   if(typeof EventSource==='undefined'){
+   void syncChangesOnce(activeUid,'poll',false)
    startPolling()
    return
   }
   closeES()
   const myUid=activeUid
   const myRole=activeRole
-  const url=base+'/notifications/stream'+(lastKnownId?'?after='+id(lastKnownId):'')
+  const qs=new URLSearchParams({files:'1'})
+  if(lastKnownId)qs.set('after',lastKnownId)
+  if(lastChangeId)qs.set('afterChange',lastChangeId)
+  const url=base+'/notifications/stream?'+qs.toString()
   let stream:EventSource
   try{
    stream=new EventSource(url,{withCredentials:true})
   }catch{
+   void syncChangesOnce(myUid,'poll',false)
    startPolling()
    return
   }
@@ -643,10 +778,16 @@ function createNotificationSync(){
     void verifyAuthAndSession(myUid,myRole)
     return
    }
+   const wasDisconn=wasDisconnected
    const prevId=lastKnownId
    const nextId=typeof d.latestId==='string'&&/^\d+$/.test(d.latestId)&&d.latestId!=='0'?d.latestId:''
    if(nextId)lastKnownId=nextId
-   const needCatchUp=wasDisconnected||d.missed===true||Boolean(prevId&&nextId&&nextId!==prevId)
+   const needCatchUp=wasDisconn||d.missed===true||Boolean(prevId&&nextId&&nextId!==prevId)
+   const prevChangeId=lastChangeId
+   const hadChangeBaseline=changeCursorReady
+   const nextChangeId=isCursorId(d.latestChangeId)?d.latestChangeId:''
+   const changesResync=d.changesResync===true
+   const needChangeCatchUp=!changesResync&&(d.changesMissed===true||(hadChangeBaseline&&((prevChangeId!==''&&nextChangeId!==''&&nextChangeId!==prevChangeId)||(wasDisconn&&nextChangeId!==prevChangeId))))
    wasDisconnected=false
    failCount=0
    stopPolling()
@@ -655,6 +796,17 @@ function createNotificationSync(){
     notifyUnreadChanged(myUid,d.unread,{refreshList:needCatchUp,source:'sse'})
    }else if(needCatchUp){
     dispatchRefresh(myUid,'sse')
+   }
+   if(changesResync){
+    changeCursorReady=true
+    lastChangeId=nextChangeId
+    scheduleFileSync(myUid,'change',true,'sse')
+   }else if(needChangeCatchUp){
+    changeCursorReady=true
+    void syncChangesOnce(myUid,'sse',true)
+   }else{
+    changeCursorReady=true
+    if(nextChangeId)lastChangeId=nextChangeId
    }
   })
   stream.addEventListener('notification',ev=>{
@@ -670,6 +822,19 @@ function createNotificationSync(){
     return
    }
    scheduleCoalescedRefresh(myUid,'sse')
+  })
+  stream.addEventListener('files',ev=>{
+   if(es!==stream||activeUid!==myUid||state.user?.id!==myUid)return
+   let d:Data={}
+   try{d=JSON.parse((ev as MessageEvent).data||'{}')}catch{return}
+   if(d.uid&&String(d.uid)!==myUid)return
+   const hasCursor=isCursorId(d.latestChangeId)
+   const advanced=hasCursor?advanceChangeCursor(d.latestChangeId):false
+   const resync=d.resync===true
+   const reason=typeof d.reason==='string'&&d.reason?d.reason:'change'
+   if(!hasCursor||advanced||resync||reason==='revoke'){
+    scheduleFileSync(myUid,reason,resync,'sse')
+   }
   })
   stream.addEventListener('auth_invalid',()=>{
    if(es!==stream)return
@@ -687,6 +852,7 @@ function createNotificationSync(){
    void probeUnreadOnce(myUid,false).then(ok=>{
     if(activeUid!==myUid||state.user?.id!==myUid)return
     if(!ok&&!activeUid)return
+    void syncChangesOnce(myUid,'poll',false)
     startPolling()
     scheduleReconnect()
    })
@@ -708,6 +874,10 @@ function createNotificationSync(){
    notifyUnreadChanged(activeUid,msg.unread,{type:msg.type,itemId:msg.itemId,source:'tab'})
    return
   }
+  if(msg.type==='files'){
+   scheduleFileSync(activeUid,'change',false,'tab')
+   return
+  }
   if(msg.type==='sync'){
    dispatchRefresh(activeUid,'tab',typeof msg.unread==='number'?msg.unread:undefined)
   }
@@ -723,6 +893,7 @@ function createNotificationSync(){
    connectSSE()
   }else if(!es){
    void probeUnreadOnce(activeUid,true)
+   void syncChangesOnce(activeUid,'poll',false)
   }
  }
  const onOnline=()=>{
@@ -733,6 +904,7 @@ function createNotificationSync(){
    connectSSE()
   }else{
    void probeUnreadOnce(activeUid,true)
+   void syncChangesOnce(activeUid,'poll',false)
   }
  }
  const bindGlobalListeners=()=>{
@@ -772,9 +944,14 @@ function createNotificationSync(){
   activeUid=''
   activeRole=''
   lastKnownId=''
+  lastChangeId=''
+  changeCursorReady=false
   failCount=0
   wasDisconnected=false
   checkingAuth=false
+  syncingChanges=false
+  pendingChangeSync=false
+  pendingChangeForce=false
   setMode('idle')
  }
  return {
@@ -795,6 +972,10 @@ function createNotificationSync(){
   broadcastRead(uid:string,unread:number,itemId?:string){
    if(!uid||state.user?.id!==uid)return
    emitCrossTab({uid,tabId:notifTabId,type:itemId?'read':'read_all',unread,itemId,ts:Date.now()})
+  },
+  broadcastFilesChanged(uid:string){
+   if(!uid||state.user?.id!==uid)return
+   emitCrossTab({uid,tabId:notifTabId,type:'files',ts:Date.now()})
   },
   broadcastLogout(uid:string){
    if(!uid)return

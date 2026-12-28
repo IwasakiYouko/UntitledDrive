@@ -472,15 +472,24 @@ func (c *request) shares(p []string) any {
 			u := require(c.one("select id from users where ((lower(email)=lower($1) and verified) or (lower(username)=lower($1) and $3)) and id<>$2 and status='active'", fallback(m.s("email"), m.s("username")), c.uid, c.settings("auth").b("shareByName")))
 			x := c.one(`insert into shares(id,file,uid,permission) values($1,$2,$3,$4) on conflict(file,uid) do update set permission=excluded.permission returning id,file "fileId",permission`, id(), file, u.s("id"), m.s("permission"))
 			c.notify(u.s("id"), "有人与你共享了文件夹")
+			c.change(c.uid, file, "share", u.s("id"))
 			return x
 		case "DELETE":
-			gone := require(c.one("delete from shares s using files f where s.file=f.id and s.id=$1 and (f.owner=$2 or s.uid=$2) returning s.id,s.uid,f.owner,f.name", key, c.uid))
+			gone := require(c.one("delete from shares s using files f where s.file=f.id and s.id=$1 and (f.owner=$2 or s.uid=$2) returning s.id,s.uid,s.file,f.owner,f.name", key, c.uid))
 			if gone.s("uid") == c.uid && gone.s("owner") != c.uid {
 				c.notify(gone.s("owner"), fmt.Sprintf("对方已退出共享文件夹「%s」", gone.s("name")))
 			}
+			c.change(gone.s("owner"), gone.s("file"), "share-revoke", gone.s("uid"))
+			if gone.s("uid") != "" && gone.s("uid") != gone.s("owner") {
+				// Record an opaque self-owned marker (empty fileId) so offline sharees catch up on revocation
+				// via GET /changes without leaking any folder ID, name, or future events.
+				c.change(gone.s("uid"), "", "share-revoked")
+			}
 			return nil
 		case "PATCH":
-			return require(c.one("update shares s set permission=$3 from files f where s.file=f.id and s.id=$1 and f.owner=$2 returning s.id,s.permission", key, c.uid, m.s("permission")))
+			upd := require(c.one("update shares s set permission=$3 from files f where s.file=f.id and s.id=$1 and f.owner=$2 returning s.id,s.permission,s.uid,s.file", key, c.uid, m.s("permission")))
+			c.change(c.uid, upd.s("file"), "share-update", upd.s("uid"))
+			return M{"id": upd.s("id"), "permission": upd.s("permission")}
 		}
 	}
 	switch c.method {

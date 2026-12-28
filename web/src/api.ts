@@ -67,7 +67,7 @@ export const post=<T=Data>(path:string,body:unknown={})=>api<T>(path,'POST',body
 export const patch=(path:string,body:unknown)=>api(path,'PATCH',body)
 export const del=(path:string)=>api(path,'DELETE')
 export const list=async(path:string):Promise<Data[]>=> (await api(path)).items
-export const files=(parentId='',filters:Record<string,string>={})=>api<Listing>('/files'+query({parentId,...filters}))
+export const files=(parentId='',filters:Record<string,string>={},signal?:AbortSignal)=>api<Listing>('/files'+query({parentId,...filters}),'GET',undefined,signal)
 export const folder=(parentId:string,name:string)=>post<Entry>('/folders',{parentId,name})
 export const content=(item:Entry,kind='preview')=>base+filePath(item.id)+'/'+kind
 export function download(url:string,name=''){

@@ -13,6 +13,7 @@ import (
 
 const (
 	notificationRetentionDays = 90
+	changeRetentionDays       = 30
 	maxNotifStreamsPerUser    = 16
 	maxNotifStreamsTotal      = 512
 )
@@ -42,6 +43,13 @@ type evictSignal struct {
 	reason       string // "logout", "session_revoked", "auth_changed"
 }
 
+type changeSignal struct {
+	uid      string
+	reason   string // "change", "share", "revoke", "favorite"
+	changeID int64
+	resync   bool
+}
+
 type notifEvent struct {
 	event string
 	id    string
@@ -53,6 +61,7 @@ type notifSubscriber struct {
 	sid       string
 	role      string
 	method    string
+	wantFiles bool
 	createdAt time.Time
 	ch        chan notifEvent
 	done      chan struct{}
@@ -73,7 +82,7 @@ var notifHub = &notificationHub{
 	byUser: map[string][]*notifSubscriber{},
 }
 
-func (h *notificationHub) subscribe(uid, sid, role, method string) (*notifSubscriber, bool) {
+func (h *notificationHub) subscribe(uid, sid, role, method string, wantFiles bool) (*notifSubscriber, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.total >= maxNotifStreamsTotal {
@@ -91,6 +100,7 @@ func (h *notificationHub) subscribe(uid, sid, role, method string) (*notifSubscr
 		sid:       sid,
 		role:      role,
 		method:    method,
+		wantFiles: wantFiles,
 		createdAt: time.Now(),
 		ch:        make(chan notifEvent, 16),
 		done:      make(chan struct{}),
@@ -163,6 +173,45 @@ func buildNotifSyncEvent(uid string, sig notifSignal) notifEvent {
 		event: "notification",
 		id:    evID,
 		data:  string(b),
+	}
+}
+
+func buildFileSyncEvent(uid string, sig changeSignal) notifEvent {
+	payload := M{
+		"type":   "sync",
+		"reason": fallback(sig.reason, "change"),
+		"uid":    uid,
+	}
+	if sig.changeID > 0 {
+		payload["latestChangeId"] = strconv.FormatInt(sig.changeID, 10)
+	}
+	if sig.resync {
+		payload["resync"] = true
+	}
+	b, _ := json.Marshal(payload)
+	return notifEvent{
+		event: "files",
+		// Keep SSE id empty so EventSource Last-Event-ID stays dedicated to the notification sequence;
+		// clients pass the file change cursor explicitly via ?afterChange=.
+		data: string(b),
+	}
+}
+
+func (h *notificationHub) publishChange(sig changeSignal) {
+	if sig.uid == "" {
+		return
+	}
+	h.mu.Lock()
+	var targets []*notifSubscriber
+	for _, sub := range h.byUser[sig.uid] {
+		if sub.wantFiles {
+			targets = append(targets, sub)
+		}
+	}
+	h.mu.Unlock()
+	for _, sub := range targets {
+		// Never leak filenames, paths, or another user's identity over SSE.
+		enqueueNotifEvent(sub, buildFileSyncEvent(sub.uid, sig))
 	}
 }
 
@@ -328,12 +377,40 @@ func (d *db) queueEvictNonLocalSessions(reason string) {
 	d.pendingEvicts = append(d.pendingEvicts, evictSignal{nonLocalOnly: true, reason: reason})
 }
 
+func (d *db) queueFileChange(uid string, changeID int64, reason string, resync bool) {
+	if d == nil || uid == "" {
+		return
+	}
+	d.pendingChanges = append(d.pendingChanges, changeSignal{
+		uid:      uid,
+		reason:   fallback(reason, "change"),
+		changeID: changeID,
+		resync:   resync,
+	})
+}
+
+func changeReasonPriority(reason string) int {
+	switch reason {
+	case "revoke":
+		return 4
+	case "share":
+		return 3
+	case "change":
+		return 2
+	case "favorite":
+		return 1
+	default:
+		return 0
+	}
+}
+
 func (d *db) discardNotifications() {
 	if d == nil {
 		return
 	}
 	d.pendingNotifs = nil
 	d.pendingEvicts = nil
+	d.pendingChanges = nil
 }
 
 // flushNotifications delivers queued post-commit SSE signals and session evictions.
@@ -344,13 +421,43 @@ func (d *db) flushNotifications() {
 	}
 	evicts := d.pendingEvicts
 	notifs := d.pendingNotifs
+	changes := d.pendingChanges
 	d.pendingEvicts = nil
 	d.pendingNotifs = nil
+	d.pendingChanges = nil
 	for _, ev := range evicts {
 		notifHub.evict(ev)
 	}
 	for _, sig := range notifs {
 		notifHub.publish(sig)
+	}
+	if len(changes) > 0 {
+		merged := map[string]changeSignal{}
+		order := make([]string, 0, len(changes))
+		for _, sig := range changes {
+			if sig.uid == "" {
+				continue
+			}
+			cur, ok := merged[sig.uid]
+			if !ok {
+				merged[sig.uid] = sig
+				order = append(order, sig.uid)
+				continue
+			}
+			if sig.changeID > cur.changeID {
+				cur.changeID = sig.changeID
+			}
+			if sig.resync {
+				cur.resync = true
+			}
+			if changeReasonPriority(sig.reason) > changeReasonPriority(cur.reason) {
+				cur.reason = sig.reason
+			}
+			merged[sig.uid] = cur
+		}
+		for _, uid := range order {
+			notifHub.publishChange(merged[uid])
+		}
 	}
 }
 
@@ -358,15 +465,52 @@ func (d *db) cleanExpiredNotifications() {
 	d.rows("delete from notifications where created<now()-make_interval(days=>$1)", notificationRetentionDays)
 }
 
-// authenticateNotifStream performs a brief read-only session check and unread snapshot,
+func (d *db) cleanExpiredChanges() {
+	d.rows("delete from changes where created<now()-make_interval(days=>$1)", changeRetentionDays)
+}
+
+// visibleChangeStats returns the user's highest visible change_log cursor together with the
+// global min/max change IDs used solely to detect 30-day retention pruning or snapshot rollbacks.
+func (d *db) visibleChangeStats(uid string) (latestVisible, globalMin, globalMax int64) {
+	bounds := d.one(`select coalesce(min(id),0) min_id, coalesce(max(id),0) max_id from changes`)
+	if bounds != nil {
+		globalMin = bounds.n("min_id")
+		globalMax = bounds.n("max_id")
+	}
+	vis := d.one(`select coalesce(max(ch.id),0) latest_id
+		from changes ch
+		where ch.owner=$1
+		   or (ch.file<>'' and exists(
+			select 1 from tree t
+			join shares s on s.file=any(t.ids) and s.uid=$1
+			join users o on o.id=t.owner and o.status='active'
+			where t.id=ch.file and t.owner=ch.owner
+		   ))`, uid)
+	if vis != nil {
+		latestVisible = vis.n("latest_id")
+	}
+	return latestVisible, globalMin, globalMax
+}
+
+func changeCursorNeedsResync(after, globalMin, globalMax int64) bool {
+	if after <= 0 {
+		return false
+	}
+	if globalMax == 0 {
+		return true
+	}
+	return after > globalMax || (globalMin > 0 && after < globalMin)
+}
+
+// authenticateNotifStream performs a brief read-only session check and unread/change cursor snapshot,
 // releasing both the concurrency slot and PostgreSQL connection immediately before streaming.
 // Crucially, it does NOT update sessions.seen so background SSE connections never defeat adminIdle.
-func authenticateNotifStream(rawCookie string) (uid, sid, role, method string, unread, latestID int64, ok, busy bool) {
+func authenticateNotifStream(rawCookie string, wantFiles bool) (uid, sid, role, method string, unread, latestID, latestChangeID, minChangeID, maxChangeID int64, ok, busy bool) {
 	select {
 	case slots <- struct{}{}:
 		defer func() { <-slots }()
 	default:
-		return "", "", "", "", 0, 0, false, true
+		return "", "", "", "", 0, 0, 0, 0, 0, false, true
 	}
 	d := connect()
 	defer d.close()
@@ -380,7 +524,7 @@ func authenticateNotifStream(rawCookie string) (uid, sid, role, method string, u
 		digest(rawCookie))
 	if m == nil {
 		d.rows("COMMIT")
-		return "", "", "", "", 0, 0, false, false
+		return "", "", "", "", 0, 0, 0, 0, 0, false, false
 	}
 	uid = m.s("uid")
 	sid = m.s("id")
@@ -391,8 +535,11 @@ func authenticateNotifStream(rawCookie string) (uid, sid, role, method string, u
 		unread = stat.n("unread")
 		latestID = stat.n("latest_id")
 	}
+	if wantFiles {
+		latestChangeID, minChangeID, maxChangeID = d.visibleChangeStats(uid)
+	}
 	d.rows("COMMIT")
-	return uid, sid, role, method, unread, latestID, true, false
+	return uid, sid, role, method, unread, latestID, latestChangeID, minChangeID, maxChangeID, true, false
 }
 
 // verifyNotifStreamSession performs a short read-only check that the bound session is still active
@@ -469,7 +616,8 @@ func (c *request) serveNotificationStream() {
 	if rawCookie == "" {
 		fail(401, "unauthorized", "请先登录")
 	}
-	uid, sid, role, method, unread, latestID, ok, busy := authenticateNotifStream(rawCookie)
+	wantFiles := c.q("files") == "1" || c.q("files") == "true" || strings.TrimSpace(c.q("afterChange")) != ""
+	uid, sid, role, method, unread, latestID, latestChangeID, minChangeID, maxChangeID, ok, busy := authenticateNotifStream(rawCookie, wantFiles)
 	if busy {
 		fail(503, "busy", "请稍后再试")
 	}
@@ -484,7 +632,8 @@ func (c *request) serveNotificationStream() {
 	if afterID == 0 {
 		afterID = parseStreamCursor(c.q("after"))
 	}
-	sub, joined := notifHub.subscribe(uid, sid, role, method)
+	afterChange := parseStreamCursor(c.q("afterChange"))
+	sub, joined := notifHub.subscribe(uid, sid, role, method, wantFiles)
 	if !joined {
 		fail(503, "busy", "实时通知连接数已达上限，请稍后再试")
 	}
@@ -502,13 +651,20 @@ func (c *request) serveNotificationStream() {
 	if _, err := fmt.Fprint(c.w, "retry: 5000\n\n"); err != nil {
 		return
 	}
-	readyData, _ := json.Marshal(M{
+	readyObj := M{
 		"uid":      uid,
 		"role":     role,
 		"unread":   unread,
 		"latestId": strconv.FormatInt(latestID, 10),
 		"missed":   afterID > 0 && latestID > afterID,
-	})
+	}
+	if wantFiles {
+		changesResync := changeCursorNeedsResync(afterChange, minChangeID, maxChangeID)
+		readyObj["latestChangeId"] = strconv.FormatInt(latestChangeID, 10)
+		readyObj["changesMissed"] = changesResync || (afterChange > 0 && latestChangeID > afterChange)
+		readyObj["changesResync"] = changesResync
+	}
+	readyData, _ := json.Marshal(readyObj)
 	readyEv := notifEvent{
 		event: "ready",
 		id:    strconv.FormatInt(latestID, 10),

@@ -691,6 +691,8 @@ func flushBatch(items []*batchItem) {
 		d.rows("select pg_advisory_xact_lock(915277)")
 		for i, it := range items {
 			sp := fmt.Sprintf("sp_%d", i)
+			nLen := len(d.pendingNotifs)
+			chLen := len(d.pendingChanges)
 			d.rows("savepoint " + sp)
 			var val M
 			var itemErr any
@@ -707,6 +709,8 @@ func flushBatch(items []*batchItem) {
 					fn()
 				}
 				it.req.rollback = nil
+				d.pendingNotifs = d.pendingNotifs[:nLen]
+				d.pendingChanges = d.pendingChanges[:chLen]
 				d.rows("rollback to savepoint " + sp)
 				results[i] = batchResult{err: itemErr}
 			} else {
@@ -722,6 +726,7 @@ func flushBatch(items []*batchItem) {
 		closePacks()
 		rollbacks = nil
 		d.rows("COMMIT")
+		d.flushNotifications()
 	}()
 	for i, it := range items {
 		it.done <- results[i]

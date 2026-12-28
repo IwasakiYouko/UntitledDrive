@@ -28,13 +28,17 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  usage.append(ring,div(h('strong','',t(views.space)),hint(size(me.used)+' / '+size(me.quota))))
  nav.append(usage)
  const sync=async()=>{
- const data=await api('/space')
- if(signal.aborted)return
+ const data=await api('/space','GET',undefined,signal)
+ if(signal.aborted||state.user?.id!==uid)return
  Object.assign(me,{used:data.used,quota:data.quota})
  ring.style.setProperty('--used',Math.min(100,data.used/(data.quota||Infinity)*100)+'%')
  usage.replaceChildren(ring,div(h('strong','',t(views.space)),hint(size(data.used)+' / '+size(data.quota))))
  }
- window.addEventListener('fileschanged',()=>sync().catch(fail),{signal})
+ window.addEventListener('fileschanged',ev=>{
+  const d=(ev as CustomEvent<{uid?:string}>).detail
+  if(d?.uid&&(d.uid!==uid||state.user?.id!==uid))return
+  void sync().catch(()=>{})
+ },{signal})
  }
  const search=input('q','search');search.placeholder=t('搜索全部文件…|Search all files…|すべてのファイルを検索…')
  if(page==='search')search.value=arg

@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -69,11 +70,74 @@ func nameOK(name string) string {
 func (c *request) touch(file string) {
 	c.rows("insert into recent(uid,file) values($1,$2) on conflict(uid,file) do update set seen=now()", c.uid, file)
 }
-func (c *request) change(owner, file, action string) {
-	if action != "purge" && action != "delete" {
+func (c *request) shareesCovering(file string) []string {
+	if file == "" {
+		return nil
+	}
+	rows := c.rows(`select distinct s.uid
+		from tree t
+		join shares s on s.file=any(t.ids)
+		join users o on o.id=t.owner and o.status='active'
+		join users u on u.id=s.uid and u.status='active'
+		where t.id=$1`, file)
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		if uid := r.s("uid"); uid != "" {
+			out = append(out, uid)
+		}
+	}
+	return out
+}
+func (c *request) shareesUnder(file string) []string {
+	if file == "" {
+		return nil
+	}
+	rows := c.rows(`select distinct s.uid
+		from tree t
+		join shares s on s.file=t.id
+		join users o on o.id=t.owner and o.status='active'
+		join users u on u.id=s.uid and u.status='active'
+		where $1=any(t.ids)`, file)
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		if uid := r.s("uid"); uid != "" {
+			out = append(out, uid)
+		}
+	}
+	return out
+}
+func (c *request) change(owner, file, action string, extraRecipients ...string) int64 {
+	if file != "" && action != "purge" && action != "delete" && action != "empty-trash" && !strings.HasPrefix(action, "share") {
 		c.touch(file)
 	}
-	c.rows("insert into changes(owner,file,actor,action) values($1,$2,$3,$4)", owner, file, c.uid, action)
+	row := c.one("insert into changes(owner,file,actor,action) values($1,$2,$3,$4) returning id", owner, file, c.uid, action)
+	var cid int64
+	if row != nil {
+		cid = row.n("id")
+	}
+	reason := "change"
+	resync := false
+	switch action {
+	case "share-revoke", "share-revoked":
+		reason = "revoke"
+		resync = true
+	case "share", "share-update":
+		reason = "share"
+	}
+	if owner != "" {
+		c.db.queueFileChange(owner, cid, reason, resync)
+	}
+	for _, uid := range extraRecipients {
+		if uid != "" {
+			c.db.queueFileChange(uid, cid, reason, resync)
+		}
+	}
+	if file != "" && action != "share-revoke" && action != "share-revoked" {
+		for _, uid := range c.shareesCovering(file) {
+			c.db.queueFileChange(uid, cid, reason, resync)
+		}
+	}
+	return cid
 }
 func (c *request) newNode(owner, parent, name, kind string) string {
 	file := id()
@@ -216,7 +280,57 @@ func (c *request) files(p []string) any {
 			}
 			return M{"items": rows, "hasMore": hasMore, "nextBefore": nextBefore}
 		}
-		return list(c.rows(`select id::text,file "fileId",actor,action,created "createdAt" from changes where owner=$1 and id>$2 order by changes.id limit 500`, c.uid, fallback(c.q("after"), "0")))
+		after := int64(0)
+		if rawAfter := strings.TrimSpace(c.q("after")); rawAfter != "" {
+			v, err := strconv.ParseInt(rawAfter, 10, 64)
+			if err != nil || v < 0 {
+				bad()
+			}
+			after = v
+		}
+		latestVisible, globalMin, globalMax := c.db.visibleChangeStats(c.uid)
+		if changeCursorNeedsResync(after, globalMin, globalMax) {
+			latestStr := strconv.FormatInt(latestVisible, 10)
+			return M{
+				"items":   []M{},
+				"cursor":  latestStr,
+				"latest":  latestStr,
+				"hasMore": false,
+				"resync":  true,
+			}
+		}
+		rows := c.rows(`select ch.id::text,ch.file "fileId",ch.actor,ch.action,ch.created "createdAt"
+			from changes ch
+			where ch.id>$2
+			  and (
+				ch.owner=$1
+				or (ch.file<>'' and exists(
+					select 1 from tree t
+					join shares s on s.file=any(t.ids) and s.uid=$1
+					join users o on o.id=t.owner and o.status='active'
+					where t.id=ch.file and t.owner=ch.owner
+				))
+			  )
+			order by ch.id
+			limit 501`, c.uid, after)
+		hasMore := len(rows) > 500
+		if hasMore {
+			rows = rows[:500]
+		}
+		latestStr := strconv.FormatInt(latestVisible, 10)
+		cursor := latestStr
+		if len(rows) > 0 {
+			cursor = rows[len(rows)-1].s("id")
+		} else if after > latestVisible {
+			cursor = strconv.FormatInt(after, 10)
+		}
+		return M{
+			"items":   rows,
+			"cursor":  cursor,
+			"latest":  latestStr,
+			"hasMore": hasMore,
+			"resync":  false,
+		}
 	case "GET /space":
 		u := c.user(c.uid)
 		v := c.one(`select
@@ -338,7 +452,18 @@ func (c *request) files(p []string) any {
 	case "POST /files":
 		return c.multipart()
 	case "DELETE /trash":
+		affectedSharees := c.rows(`select distinct s.uid
+			from tree t
+			join shares s on s.file=any(t.ids) or s.file=t.id
+			join users u on u.id=s.uid and u.status='active'
+			where t.owner=$1 and t.trashed and s.uid<>$1`, c.uid)
 		c.rows("delete from files where owner=$1 and deleted is not null", c.uid)
+		c.change(c.uid, "", "empty-trash")
+		for _, r := range affectedSharees {
+			if su := r.s("uid"); su != "" {
+				c.change(su, "", "share-revoked")
+			}
+		}
 		c.audit("empty-trash", c.uid)
 		return nil
 	case "POST /files/batch":
@@ -483,6 +608,8 @@ func safeRename(orig string, i int) string {
 }
 func (c *request) tryMutateItem(file, act string, opts M) (meta M, revoked int, errProb *problem) {
 	rbLen := len(c.rollback)
+	notifLen := len(c.db.pendingNotifs)
+	changeLen := len(c.db.pendingChanges)
 	c.rows("SAVEPOINT batch_item")
 	defer func() {
 		if x := recover(); x != nil {
@@ -502,6 +629,8 @@ func (c *request) tryMutateItem(file, act string, opts M) (meta M, revoked int, 
 				c.rollback[i]()
 			}
 			c.rollback = c.rollback[:rbLen]
+			c.db.pendingNotifs = c.db.pendingNotifs[:notifLen]
+			c.db.pendingChanges = c.db.pendingChanges[:changeLen]
 			c.rows("ROLLBACK TO SAVEPOINT batch_item")
 			c.rows("RELEASE SAVEPOINT batch_item")
 			errProb = &p
@@ -522,11 +651,19 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 	f := c.node(file, act == "restore" || act == "purge")
 	owner := f.s("ownerId")
 	if act == "favorite" || act == "unfavorite" || act == "edit" && m.has("favorite") {
+		favAct := "unfavorite"
 		if act == "favorite" || act == "edit" && m.b("favorite") {
+			favAct = "favorite"
 			c.rows("insert into favorites values($1,$2) on conflict do nothing", c.uid, file)
 		} else {
 			c.rows("delete from favorites where uid=$1 and file=$2", c.uid, file)
 		}
+		favRow := c.one("insert into changes(owner,file,actor,action) values($1,'',$2,$3) returning id", c.uid, c.uid, favAct)
+		var favCID int64
+		if favRow != nil {
+			favCID = favRow.n("id")
+		}
+		c.db.queueFileChange(c.uid, favCID, "favorite", false)
 		if act != "edit" || !m.has("name") && !m.has("parentId") {
 			node := clean(c.node(file, false))
 			return node, 0, M{"id": node.s("id"), "favorite": node.b("favorite")}
@@ -540,7 +677,17 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 	}
 	switch act {
 	case "delete":
+		covering := map[string]bool{}
+		for _, su := range c.shareesCovering(file) {
+			covering[su] = true
+		}
+		under := c.shareesUnder(file)
 		c.change(owner, file, act)
+		for _, su := range under {
+			if su != owner && !covering[su] {
+				c.change(su, "", "change")
+			}
+		}
 		oldParent := f.s("parentId")
 		delRow := c.one("update files set deleted=clock_timestamp(),deleted_by=$2 where id=$1 returning deleted", file, c.uid)
 		revokedRows := c.rows("update links set revoked=now(),token_cipher='' where revoked is null and file in(select id from tree where $1=any(ids)) returning (expires is null or expires>now()) and (cap=0 or downloads<cap) active", file)
@@ -564,8 +711,20 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 		if owner != c.uid {
 			deny()
 		}
+		affected := map[string]bool{}
+		for _, su := range c.shareesCovering(file) {
+			affected[su] = true
+		}
+		for _, su := range c.shareesUnder(file) {
+			affected[su] = true
+		}
 		c.change(owner, file, act)
 		c.rows("delete from files where id=$1", file)
+		for su := range affected {
+			if su != owner {
+				c.change(su, "", "share-revoked")
+			}
+		}
 		return nil, 0, nil
 	case "restore":
 		conflictMode := m.s("conflict")
@@ -625,8 +784,24 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 				conflict()
 			}
 		}
-		c.change(owner, file, act)
+		beforeCover := map[string]bool{}
+		for _, su := range c.shareesCovering(file) {
+			beforeCover[su] = true
+		}
+		cid := c.change(owner, file, act)
 		c.rows("update files set deleted=null,deleted_by=null,parent=nullif($2,''),name=$3,updated=clock_timestamp() where id=$1", file, targetParent, targetName)
+		if targetParent != origParent {
+			for _, su := range c.shareesCovering(file) {
+				if !beforeCover[su] {
+					c.db.queueFileChange(su, cid, "change", false)
+				}
+			}
+		}
+		for _, su := range c.shareesUnder(file) {
+			if su != owner && !beforeCover[su] {
+				c.change(su, "", "change")
+			}
+		}
 		node := clean(c.node(file, false))
 		if renamedFrom != "" {
 			node["renamedFrom"] = renamedFrom
@@ -691,8 +866,28 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 		if owner != dest.s("ownerId") || f.s("scope") != dest.s("scope") {
 			deny()
 		}
-		c.change(owner, file, act)
+		beforeCover := map[string]bool{}
+		if parent != oldParent {
+			for _, su := range c.shareesCovering(file) {
+				beforeCover[su] = true
+			}
+		}
+		cid := c.change(owner, file, act)
 		c.rows("update files set name=$2,parent=nullif($3,''),updated=clock_timestamp() where id=$1", file, name, parent)
+		if parent != oldParent {
+			afterCover := map[string]bool{}
+			for _, su := range c.shareesCovering(file) {
+				afterCover[su] = true
+				if !beforeCover[su] {
+					c.db.queueFileChange(su, cid, "change", false)
+				}
+			}
+			for su := range beforeCover {
+				if su != owner && !afterCover[su] {
+					c.change(su, "", "share-revoked")
+				}
+			}
+		}
 		node := clean(c.node(file, false))
 		meta := M{
 			"id":          node.s("id"),

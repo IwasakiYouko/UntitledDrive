@@ -8,7 +8,7 @@ import {
   field, img, title, hint, t, lang, state, toast, actionToast, fail, message, load, modal,
   ask, facts, date, size, footer, pref, prefs, labels,
   save, remove, retry, closeText, empty, refresh,
-  views, category, downloadText, lazyChunk, type Action
+  views, category, downloadText, lazyChunk, notifSync, type Action
 } from './ui'
 
 export {views}
@@ -304,11 +304,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   return null
  }
- const focusEntry=(entryId:string,kind:'name'|'check'|'more'='name')=>{
+ const focusEntry=(entryId:string,kind:'name'|'check'|'more'='name',preventScroll=false)=>{
   const rowEl=entryId?entryRow(entryId):null
   const selector=kind==='check'?'input[name="selected"]':kind==='more'?'[data-row-action]':'.filename'
   const targetEl=rowEl?.querySelector<HTMLElement>(selector)||table.querySelector<HTMLElement>('.filename')||filter
-  targetEl?.focus()
+  targetEl?.focus(preventScroll?{preventScroll:true}:undefined)
  }
  const announce=(text:string)=>{live.textContent='';queueMicrotask(()=>{live.textContent=text})}
  const exitMultiSelect=(restoreId?:string)=>{
@@ -538,12 +538,26 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(!visible.length)table.append(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(home&&!items.length?'这里还没有文件|No files yet|ファイルはありません':empty),home&&!items.length&&(isReadOnlyDir()?hint(readOnlyDirText):row(btn('上传文件|Upload files|アップロード',()=>pickFiles(parent),'primary'),btn(newFolder,()=>create(parent),'outline')))))
  status.textContent=visible.length+' '+t('项|items|件')+' · '+size(visible.reduce((a,x)=>a+Number(x.size||0),0))
  }
- function apply(){
- resetTouchGestures()
+ function apply(preserve=false){
+ if(preserve)cancelPress()
+ else resetTouchGestures()
+ const prevSelectedIds=preserve?new Set([...selected].map(x=>x.id)):null
+ const prevFocusId=preserve?(focus?.id||''):''
+ const prevOriginId=preserve?multiOriginId:''
  const k=sort.value
  visible=items.filter(x=>x.name.toLowerCase().includes(filter.value.toLowerCase())&&(!type.value||type.value===category(x)||(type.value==='doc'&&['text','pdf','office'].includes(category(x)))||(type.value==='video'&&/\.ts$/i.test(x.name))))
  if(page!=='recent'&&k!=='rank')visible.sort((a,b)=>Number(b.kind==='folder')-Number(a.kind==='folder')||(desc?-1:1)*(k==='size'?a.size-b.size:String(a[k]).localeCompare(String(b[k]),lang(),{numeric:true})))
- selected.clear();multiOriginId='';focus=undefined;draw()
+ selected.clear()
+ if(preserve&&prevSelectedIds){
+  for(const y of visible)if(prevSelectedIds.has(y.id))selected.add(y)
+  focus=prevFocusId?visible.find(y=>y.id===prevFocusId):undefined
+  multiOriginId=prevOriginId&&visible.some(y=>y.id===prevOriginId)?prevOriginId:(selected.size?[...selected][0].id:'')
+  if(focus)anchor=Math.max(0,visible.indexOf(focus))
+  else if(anchor>=visible.length)anchor=Math.max(0,visible.length-1)
+ }else{
+  multiOriginId='';focus=undefined
+ }
+ draw()
  }
  filter.oninput=()=>{apply();filter.focus()}
  sort.onchange=()=>{void savePref('sort',sort.value);apply()}
@@ -555,32 +569,115 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const newFolderBtn=home?btn('＋',()=>{if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}create(parent)},'icon',newFolder):null
  if(newFolderBtn)toolbar.append(newFolderBtn)
  if(trash){const clear='清空回收站|Empty trash|ゴミ箱を空にする';toolbar.append(btn(clear,()=>ask(clear,t(purge),async()=>{await del('/trash');await refresh()}),'danger'))}
+ const applyListing=async(r:Listing,preserve:boolean,reqSignal?:AbortSignal)=>{
+  let fallbackName=''
+  if(home&&parent&&!r.breadcrumbs?.some(x=>x.id===parent)){
+   fallbackName=String((await api(filePath(parent),'GET',undefined,reqSignal)).name||'')
+   if(reqSignal?.aborted||signal.aborted)return
+  }
+  currentFolder=r.current
+  readonlyBanner.hidden=!isReadOnlyDir()
+  if(newFolderBtn){newFolderBtn.hidden=isReadOnlyDir();newFolderBtn.disabled=isReadOnlyDir()}
+  emitFolderState()
+  items=r.items||[]
+  crumb.replaceChildren(link(root,home?'files':arg?page+'/'+id(arg):page))
+  for(const c of r.breadcrumbs||[])if(c.id)crumb.append('›',link(c.name,'files/'+id(c.id)))
+  if(fallbackName)crumb.append('›',h('strong','',fallbackName))
+  if(search)crumb.append(arg)
+  apply(preserve)
+ }
+ let mountedOnce=false,initialLoading=false
+ let refreshInFlight=false,queuedRefresh=false,queuedReason='',refreshCtrl:AbortController|null=null
+ signal.addEventListener('abort',()=>{queuedRefresh=false;refreshCtrl?.abort();refreshCtrl=null})
  const fetchFiles=()=>load(area,async()=>{
- const r=await files(parent,filters)
- currentFolder=r.current
- readonlyBanner.hidden=!isReadOnlyDir()
- if(newFolderBtn){newFolderBtn.hidden=isReadOnlyDir();newFolderBtn.disabled=isReadOnlyDir()}
- emitFolderState()
- items=r.items||[];crumb.replaceChildren(link(root,home?'files':arg?page+'/'+id(arg):page))
- for(const c of r.breadcrumbs||[])if(c.id)crumb.append('›',link(c.name,'files/'+id(c.id)))
- if(home&&parent&&!r.breadcrumbs?.some(x=>x.id===parent))crumb.append('›',h('strong','',(await api(filePath(parent))).name))
- if(search)crumb.append(arg);apply()
- let wantFocus=''
- try{wantFocus=sessionStorage.getItem('drive.focusFile')||'';if(wantFocus)sessionStorage.removeItem('drive.focusFile')}catch{}
- if(wantFocus){
-  const matched=visible.find(y=>y.id===wantFocus)
-  if(matched){
-   focus=matched
-   inspect=true
-   draw()
-   queueMicrotask(()=>{
-    entryRow(matched.id)?.scrollIntoView({block:'nearest'})
-    focusEntry(matched.id,'name')
-   })
+ initialLoading=true
+ try{
+  const r=await files(parent,filters,signal)
+  if(signal.aborted)return []
+  await applyListing(r,false,signal)
+  if(signal.aborted)return []
+  mountedOnce=true
+  let wantFocus=''
+  try{wantFocus=sessionStorage.getItem('drive.focusFile')||'';if(wantFocus)sessionStorage.removeItem('drive.focusFile')}catch{}
+  if(wantFocus){
+   const matched=visible.find(y=>y.id===wantFocus)
+   if(matched){
+    focus=matched
+    inspect=true
+    draw()
+    queueMicrotask(()=>{
+     entryRow(matched.id)?.scrollIntoView({block:'nearest'})
+     focusEntry(matched.id,'name')
+    })
+   }
+  }
+  return [toolbar,readonlyBanner,tools,live,table,status,footer()]
+ }finally{
+  initialLoading=false
+  if(queuedRefresh&&mountedOnce&&!signal.aborted){
+   const nextReason=queuedReason
+   queuedRefresh=false;queuedReason=''
+   queueMicrotask(()=>{void silentRefresh(nextReason)})
   }
  }
- return [toolbar,readonlyBanner,tools,live,table,status,footer()]
  })
+ const silentRefresh=async(reason='')=>{
+  if(signal.aborted)return
+  if(initialLoading){
+   queuedRefresh=true
+   if(reason==='revoke'||!queuedReason)queuedReason=reason
+   return
+  }
+  if(!mountedOnce||!table.isConnected){void fetchFiles();return}
+  if(refreshInFlight){
+   queuedRefresh=true
+   if(reason==='revoke'||!queuedReason)queuedReason=reason
+   return
+  }
+  refreshInFlight=true
+  const ctrl=new AbortController()
+  refreshCtrl=ctrl
+  try{
+   const r=await files(parent,filters,ctrl.signal)
+   if(signal.aborted||ctrl.signal.aborted||!table.isConnected)return
+   const scrollTop=area.scrollTop,scrollLeft=area.scrollLeft,paneScroll=pane.scrollTop
+   const hasModal=Boolean(document.querySelector('dialog'))
+   const activeEl=document.activeElement instanceof HTMLElement?document.activeElement:null
+   const activeRow=activeEl?.closest<HTMLElement>('.fileRow')
+   const activeEntryId=activeRow?.dataset.entryId||''
+   const activeRowIdx=activeEntryId?visible.findIndex(y=>y.id===activeEntryId):-1
+   const activeFocusKind:'name'|'check'|'more'=activeEl?.matches('input[name="selected"]')?'check':activeEl?.closest('[data-row-action]')?'more':'name'
+   const focusOnFilter=activeEl===filter
+   await applyListing(r,true,ctrl.signal)
+   if(signal.aborted||ctrl.signal.aborted||!table.isConnected)return
+   area.scrollTop=scrollTop
+   area.scrollLeft=scrollLeft
+   pane.scrollTop=paneScroll
+   if(!hasModal&&!focusOnFilter&&activeEntryId){
+    if(entryRow(activeEntryId))focusEntry(activeEntryId,activeFocusKind,true)
+    else if(visible.length){
+     const neighbor=visible[Math.max(0,Math.min(visible.length-1,activeRowIdx))]
+     if(neighbor)focusEntry(neighbor.id,'name',true)
+    }
+   }
+  }catch(e){
+   if(signal.aborted||ctrl.signal.aborted)return
+   if(e instanceof DOMException&&e.name==='AbortError')return
+   if(e instanceof ApiError&&(e.status===403||e.status===404)&&home&&parent){
+    const wasShared=Boolean(currentFolder?.shareRootId)||reason==='revoke'
+    toast(t(wasShared?'此共享文件夹的访问权限已被取消或已不可访问|Access to this shared folder was revoked or it is no longer available|この共有フォルダへのアクセス権が取り消されたか、利用できなくなりました':'当前文件夹已不存在或已不可访问|This folder is no longer available|このフォルダは存在しないか、利用できなくなりました'),true)
+    go(wasShared?'shared':'files')
+   }
+  }finally{
+   if(refreshCtrl===ctrl)refreshCtrl=null
+   refreshInFlight=false
+   if(queuedRefresh&&!signal.aborted){
+    const nextReason=queuedReason
+    queuedRefresh=false;queuedReason=''
+    void silentRefresh(nextReason)
+   }
+  }
+ }
  void fetchFiles()
  table.addEventListener('click',e=>{
   if(!suppressClickUntil)return
@@ -620,7 +717,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const observer=new ResizeObserver(([entry])=>{if(width!==entry.contentRect.width){width=entry.contentRect.width;draw()}})
  observer.observe(area);signal.addEventListener('abort',()=>observer.disconnect())
  }
- window.addEventListener('fileschanged',fetchFiles,{signal})
+ window.addEventListener('fileschanged',ev=>{
+  const d=(ev as CustomEvent<{uid?:string;remote?:boolean;reason?:string}>).detail
+  if(d?.uid&&d.uid!==state.user?.id)return
+  if(!d?.remote&&state.user?.id)notifSync.broadcastFilesChanged(state.user.id)
+  void silentRefresh(d?.reason||'')
+ },{signal})
  if(home){
  area.ondragover=e=>{
   e.preventDefault()

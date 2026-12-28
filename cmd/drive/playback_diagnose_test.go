@@ -5800,3 +5800,315 @@ func TestLegalBuiltinUpdateNoticeAndDiff(t *testing.T) {
 		t.Fatalf("historical privacy v1 must retain original builtinBodies: %v", histV1)
 	}
 }
+
+func TestFileTreeRealtimeSyncAndCursorIsolation(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	srv := httptest.NewServer(http.HandlerFunc(serve))
+	defer srv.Close()
+	t.Setenv("DRIVE_ORIGIN", srv.URL)
+
+	cookieA := seedUserSession(d, "ft-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "ft-b", "user", 64<<20)
+	cookieC := seedUserSession(d, "ft-c", "user", 64<<20)
+	d.rows("update users set email='ft-a@example.test',verified=true where id='ft-a'")
+	d.rows("update users set email='ft-b@example.test',verified=true where id='ft-b'")
+	d.rows("update users set email='ft-c@example.test',verified=true where id='ft-c'")
+	d.rows("delete from changes")
+
+	// 1. Single unified SSE stream (?files=1) for A, B, C; no slot leak and sessions.seen untouched.
+	d.rows("update sessions set seen=now()-interval '5 minutes' where uid='ft-a'")
+	seenBefore := d.one("select seen from sessions where uid='ft-a'").s("seen")
+
+	chA, respA, cancelA := startSSEClient(t, srv.URL, "/api/v1/notifications/stream?files=1", cookieA, "")
+	defer cancelA()
+	if respA.StatusCode != 200 || respA.Header.Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("unexpected SSE response for A: %d %q", respA.StatusCode, respA.Header.Get("X-Accel-Buffering"))
+	}
+	readyA, ok := readSSEFrame(t, chA, 3*time.Second)
+	if !ok || readyA.event != "ready" {
+		t.Fatalf("expected ready event for A, got ok=%v frame=%+v", ok, readyA)
+	}
+	readyAMap := M(decode([]byte(readyA.data)).(map[string]any))
+	if readyAMap.s("uid") != "ft-a" || readyAMap.s("latestChangeId") != "0" || readyAMap.b("changesMissed") || readyAMap.b("changesResync") {
+		t.Fatalf("unexpected ready payload for A: %v", readyAMap)
+	}
+
+	chB, _, cancelB := startSSEClient(t, srv.URL, "/api/v1/notifications/stream?files=1", cookieB, "")
+	defer cancelB()
+	if f, ok := readSSEFrame(t, chB, 3*time.Second); !ok || f.event != "ready" {
+		t.Fatalf("expected ready for B, got ok=%v frame=%+v", ok, f)
+	}
+	chC, _, cancelC := startSSEClient(t, srv.URL, "/api/v1/notifications/stream?files=1", cookieC, "")
+	defer cancelC()
+	if f, ok := readSSEFrame(t, chC, 3*time.Second); !ok || f.event != "ready" {
+		t.Fatalf("expected ready for C, got ok=%v frame=%+v", ok, f)
+	}
+	if seenAfter := d.one("select seen from sessions where uid='ft-a'").s("seen"); seenAfter != seenBefore {
+		t.Fatalf("unified SSE must not bump sessions.seen: before=%s after=%s", seenBefore, seenAfter)
+	}
+	if len(slots) != 0 {
+		t.Fatalf("open SSE streams must not hold slots, got %d", len(slots))
+	}
+
+	// 2. Owner A creates private & shared folders; A receives metadata-only event: files (no filename leak, empty SSE id); B & C receive nothing.
+	privRec := callDrive("POST", "/api/v1/folders", cookieA, strings.NewReader(`{"parentId":"","name":"private-vault-dir"}`), jsonHdr)
+	if privRec.Code != 200 {
+		t.Fatalf("create private folder expected 200, got %d %s", privRec.Code, privRec.Body.String())
+	}
+	privID := decodeJSON(t, privRec).s("id")
+	evA1, ok := readSSEFrame(t, chA, 3*time.Second)
+	if !ok || evA1.event != "files" || evA1.id != "" {
+		t.Fatalf("expected event: files with empty SSE id for A, got ok=%v frame=%+v", ok, evA1)
+	}
+	if strings.Contains(evA1.data, "private-vault-dir") || strings.Contains(evA1.data, privID) {
+		t.Fatalf("SSE files payload must never leak folder name or id: %s", evA1.data)
+	}
+	evA1Map := M(decode([]byte(evA1.data)).(map[string]any))
+	if evA1Map.s("uid") != "ft-a" || evA1Map.s("reason") != "change" || evA1Map.s("latestChangeId") == "" {
+		t.Fatalf("unexpected files sync payload for A: %v", evA1Map)
+	}
+	if leak, got := readSSEFrame(t, chB, 150*time.Millisecond); got {
+		t.Fatalf("private folder creation leaked SSE to B: %+v", leak)
+	}
+	if leak, got := readSSEFrame(t, chC, 150*time.Millisecond); got {
+		t.Fatalf("private folder creation leaked SSE to C: %+v", leak)
+	}
+
+	sharedRec := callDrive("POST", "/api/v1/folders", cookieA, strings.NewReader(`{"parentId":"","name":"team-alpha-secret"}`), jsonHdr)
+	if sharedRec.Code != 200 {
+		t.Fatalf("create shared folder expected 200, got %d %s", sharedRec.Code, sharedRec.Body.String())
+	}
+	sharedID := decodeJSON(t, sharedRec).s("id")
+	if _, ok := readSSEFrame(t, chA, 3*time.Second); !ok {
+		t.Fatal("expected files sync for A on shared folder create")
+	}
+
+	// 3. Share grant pushes notification + files(reason=share) to B without leaking folder name; C gets nothing.
+	shareRec := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"ft-b@example.test","permission":"read"}`, sharedID)), jsonHdr)
+	if shareRec.Code != 200 {
+		t.Fatalf("share folder expected 200, got %d %s", shareRec.Code, shareRec.Body.String())
+	}
+	shareID := decodeJSON(t, shareRec).s("id")
+	if _, ok := readSSEFrame(t, chA, 3*time.Second); !ok {
+		t.Fatal("expected files sync for A on share grant")
+	}
+	bNotif, ok := readSSEFrame(t, chB, 3*time.Second)
+	if !ok || bNotif.event != "notification" {
+		t.Fatalf("expected notification for B on share grant, got ok=%v frame=%+v", ok, bNotif)
+	}
+	bShareEv, ok := readSSEFrame(t, chB, 3*time.Second)
+	if !ok || bShareEv.event != "files" {
+		t.Fatalf("expected files event for B on share grant, got ok=%v frame=%+v", ok, bShareEv)
+	}
+	if strings.Contains(bShareEv.data, "team-alpha-secret") || strings.Contains(bShareEv.data, sharedID) {
+		t.Fatalf("share SSE must not leak folder name or id: %s", bShareEv.data)
+	}
+	bShareMap := M(decode([]byte(bShareEv.data)).(map[string]any))
+	if bShareMap.s("reason") != "share" || bShareMap.s("latestChangeId") == "" {
+		t.Fatalf("unexpected share sync payload for B: %v", bShareMap)
+	}
+	bCursor := bShareMap.s("latestChangeId")
+	if leak, got := readSSEFrame(t, chC, 150*time.Millisecond); got {
+		t.Fatalf("share grant leaked SSE to C: %+v", leak)
+	}
+
+	// 4. Permission update + child create + rename inside shared folder sync to B; favorite stays private to A; move out of shared folder sends opaque revoke/resync to B.
+	if r := callDrive("PATCH", "/api/v1/shares/"+shareID, cookieA, strings.NewReader(`{"permission":"write"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("update share permission expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if _, ok := readSSEFrame(t, chA, 3*time.Second); !ok {
+		t.Fatal("expected files sync for A on share update")
+	}
+	bPermEv, ok := readSSEFrame(t, chB, 3*time.Second)
+	if !ok || bPermEv.event != "files" || M(decode([]byte(bPermEv.data)).(map[string]any)).s("reason") != "share" {
+		t.Fatalf("expected share update files event for B, got ok=%v frame=%+v", ok, bPermEv)
+	}
+
+	childRec := callDrive("POST", "/api/v1/folders", cookieA, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":"inside-shared-doc"}`, sharedID)), jsonHdr)
+	if childRec.Code != 200 {
+		t.Fatalf("create child in shared folder expected 200, got %d %s", childRec.Code, childRec.Body.String())
+	}
+	childID := decodeJSON(t, childRec).s("id")
+	if _, ok := readSSEFrame(t, chA, 3*time.Second); !ok {
+		t.Fatal("expected files sync for A on child create")
+	}
+	bChildEv, ok := readSSEFrame(t, chB, 3*time.Second)
+	if !ok || bChildEv.event != "files" || strings.Contains(bChildEv.data, "inside-shared-doc") {
+		t.Fatalf("expected sanitized files event for B on child create, got ok=%v frame=%+v", ok, bChildEv)
+	}
+
+	// Verify GET /changes?after= returns authorized shared events for B and ZERO for unrelated C.
+	bChanges := decodeJSON(t, callDrive("GET", "/api/v1/changes?after="+url.QueryEscape(bCursor), cookieB, nil, nil))
+	if bChanges.b("resync") || len(bChanges["items"].([]any)) < 2 {
+		t.Fatalf("expected B /changes delta to include share-update and child create, got %v", bChanges)
+	}
+	cChanges := decodeJSON(t, callDrive("GET", "/api/v1/changes?after=0", cookieC, nil, nil))
+	if len(cChanges["items"].([]any)) != 0 {
+		t.Fatalf("unrelated user C must see zero changes from A, got %v", cChanges)
+	}
+
+	// Favorite is strictly per-user: A receives reason=favorite, B receives nothing.
+	if r := callDrive("PATCH", "/api/v1/files/"+childID, cookieA, strings.NewReader(`{"favorite":true}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("favorite expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	aFavEv, ok := readSSEFrame(t, chA, 3*time.Second)
+	if !ok || aFavEv.event != "files" || M(decode([]byte(aFavEv.data)).(map[string]any)).s("reason") != "favorite" {
+		t.Fatalf("expected favorite sync for A, got ok=%v frame=%+v", ok, aFavEv)
+	}
+	if leak, got := readSSEFrame(t, chB, 150*time.Millisecond); got {
+		t.Fatalf("owner favorite must not push SSE to sharee B: %+v", leak)
+	}
+
+	// Move child OUT of shared folder into A's private folder: B receives revoke/resync without leaking private destination.
+	if r := callDrive("PATCH", "/api/v1/files/"+childID, cookieA, strings.NewReader(fmt.Sprintf(`{"parentId":%q}`, privID)), jsonHdr); r.Code != 200 {
+		t.Fatalf("move out of shared folder expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if _, ok := readSSEFrame(t, chA, 3*time.Second); !ok {
+		t.Fatal("expected files sync for A on move")
+	}
+	bMoveOutEv, ok := readSSEFrame(t, chB, 3*time.Second)
+	if !ok || bMoveOutEv.event != "files" {
+		t.Fatalf("expected revoke/resync files event for B on move out, got ok=%v frame=%+v", ok, bMoveOutEv)
+	}
+	bMoveOutMap := M(decode([]byte(bMoveOutEv.data)).(map[string]any))
+	if bMoveOutMap.s("reason") != "revoke" || !bMoveOutMap.b("resync") || strings.Contains(bMoveOutEv.data, privID) {
+		t.Fatalf("unexpected move-out payload for B: %v", bMoveOutMap)
+	}
+
+	// 5. Rolled-back transaction & failed batch savepoint must NEVER push phantom event: files.
+	tx := connect()
+	tx.rows("BEGIN")
+	tx.queueFileChange("ft-a", 999999, "change", false)
+	tx.rows("ROLLBACK")
+	tx.discardNotifications()
+	tx.close()
+	if phantom, got := readSSEFrame(t, chA, 150*time.Millisecond); got {
+		t.Fatalf("rolled-back tx pushed phantom file event: %+v", phantom)
+	}
+	if r := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(`{"action":"delete","partial":true,"ids":["nonexistent-node-id"]}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("partial batch with missing id expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if phantom, got := readSSEFrame(t, chA, 150*time.Millisecond); got {
+		t.Fatalf("failed batch savepoint pushed phantom file event: %+v", phantom)
+	}
+
+	// 6. Share revocation (FILE-13.3): B receives revoke/resync once with opaque share-revoked cursor marker;
+	// subsequent edits in that folder push ZERO SSE events to B and are invisible in B's GET /changes.
+	bBeforeRevoke := bMoveOutMap.s("latestChangeId")
+	if r := callDrive("DELETE", "/api/v1/shares/"+shareID, cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("revoke share expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	if _, ok := readSSEFrame(t, chA, 3*time.Second); !ok {
+		t.Fatal("expected files sync for A on share revoke")
+	}
+	bRevEv, ok := readSSEFrame(t, chB, 3*time.Second)
+	if !ok || bRevEv.event != "files" {
+		t.Fatalf("expected revoke files event for B, got ok=%v frame=%+v", ok, bRevEv)
+	}
+	bRevMap := M(decode([]byte(bRevEv.data)).(map[string]any))
+	if bRevMap.s("reason") != "revoke" || !bRevMap.b("resync") || strings.Contains(bRevEv.data, sharedID) {
+		t.Fatalf("unexpected revoke payload for B: %v", bRevMap)
+	}
+	bRevDelta := decodeJSON(t, callDrive("GET", "/api/v1/changes?after="+url.QueryEscape(bBeforeRevoke), cookieB, nil, nil))
+	bRevItems := bRevDelta["items"].([]any)
+	foundOpaqueRevoke := false
+	for _, raw := range bRevItems {
+		item := M(raw.(map[string]any))
+		if item.s("action") == "share-revoked" && item.s("fileId") == "" {
+			foundOpaqueRevoke = true
+		}
+		if item.s("fileId") == sharedID {
+			t.Fatalf("revoked sharee must not see revoked folder id in /changes: %v", item)
+		}
+	}
+	if !foundOpaqueRevoke {
+		t.Fatalf("expected opaque share-revoked cursor entry for B, got %v", bRevDelta)
+	}
+	bAfterRevoke := bRevDelta.s("cursor")
+
+	// Owner creates another folder inside the previously shared folder: B must receive NOTHING.
+	postRevRec := callDrive("POST", "/api/v1/folders", cookieA, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":"post-revoke-private"}`, sharedID)), jsonHdr)
+	if postRevRec.Code != 200 {
+		t.Fatalf("post-revoke create expected 200, got %d %s", postRevRec.Code, postRevRec.Body.String())
+	}
+	aPostEv, ok := readSSEFrame(t, chA, 3*time.Second)
+	if !ok || aPostEv.event != "files" {
+		t.Fatalf("expected files sync for A after post-revoke create, got ok=%v frame=%+v", ok, aPostEv)
+	}
+	if leak, got := readSSEFrame(t, chB, 200*time.Millisecond); got {
+		t.Fatalf("FILE-13.3 violation: revoked sharee B received subsequent event: %+v", leak)
+	}
+	bPostChanges := decodeJSON(t, callDrive("GET", "/api/v1/changes?after="+url.QueryEscape(bAfterRevoke), cookieB, nil, nil))
+	if len(bPostChanges["items"].([]any)) != 0 {
+		t.Fatalf("FILE-13.3 violation: revoked sharee B saw subsequent changes: %v", bPostChanges)
+	}
+
+	// 7. Reconnect catch-up (?files=1&afterChange=), >30d pruning + expired cursor resync, and logout eviction.
+	aPrevCursor := M(decode([]byte(aPostEv.data)).(map[string]any)).s("latestChangeId")
+	cancelA()
+	time.Sleep(50 * time.Millisecond)
+
+	missedRec := callDrive("POST", "/api/v1/folders", cookieA, strings.NewReader(`{"parentId":"","name":"created-while-offline"}`), jsonHdr)
+	if missedRec.Code != 200 {
+		t.Fatalf("offline create expected 200, got %d %s", missedRec.Code, missedRec.Body.String())
+	}
+	chA2, _, cancelA2 := startSSEClient(t, srv.URL, "/api/v1/notifications/stream?files=1&afterChange="+url.QueryEscape(aPrevCursor), cookieA, "")
+	defer cancelA2()
+	readyA2, ok := readSSEFrame(t, chA2, 3*time.Second)
+	if !ok || readyA2.event != "ready" {
+		t.Fatalf("expected ready on A reconnect, got ok=%v frame=%+v", ok, readyA2)
+	}
+	rA2 := M(decode([]byte(readyA2.data)).(map[string]any))
+	if !rA2.b("changesMissed") || rA2.b("changesResync") {
+		t.Fatalf("reconnect expected changesMissed=true changesResync=false, got %v", rA2)
+	}
+	aMissed := decodeJSON(t, callDrive("GET", "/api/v1/changes?after="+url.QueryEscape(aPrevCursor), cookieA, nil, nil))
+	if aMissed.b("resync") || len(aMissed["items"].([]any)) != 1 {
+		t.Fatalf("expected 1 missed change for A, got %v", aMissed)
+	}
+
+	// Prune changes older than 30 days and verify expired/out-of-range cursors require resync.
+	oldestID := d.one("select min(id) id from changes").s("id")
+	d.rows("update changes set created=now()-interval '31 days' where id<=$1", aPrevCursor)
+	d.cleanExpiredChanges()
+	if d.one("select count(*) n from changes where id=$1", oldestID).n("n") != 0 {
+		t.Fatal("expected >30d change rows to be pruned by cleanExpiredChanges")
+	}
+	if d.one("select count(*) n from changes").n("n") < 1 {
+		t.Fatal("expected recent change rows to remain after cleanExpiredChanges")
+	}
+	expiredCh := decodeJSON(t, callDrive("GET", "/api/v1/changes?after="+url.QueryEscape(oldestID), cookieA, nil, nil))
+	if !expiredCh.b("resync") || len(expiredCh["items"].([]any)) != 0 || expiredCh.s("cursor") == "" {
+		t.Fatalf("expired pruned cursor expected resync=true with reset cursor, got %v", expiredCh)
+	}
+	futureCh := decodeJSON(t, callDrive("GET", "/api/v1/changes?after=999999999", cookieA, nil, nil))
+	if !futureCh.b("resync") {
+		t.Fatalf("out-of-range future cursor expected resync=true, got %v", futureCh)
+	}
+	if badAfter := callDrive("GET", "/api/v1/changes?after=-1", cookieA, nil, nil); badAfter.Code != 400 {
+		t.Fatalf("negative after expected 400, got %d", badAfter.Code)
+	}
+	chA3, _, cancelA3 := startSSEClient(t, srv.URL, "/api/v1/notifications/stream?files=1&afterChange="+url.QueryEscape(oldestID), cookieA, "")
+	defer cancelA3()
+	readyA3, ok := readSSEFrame(t, chA3, 3*time.Second)
+	if !ok || readyA3.event != "ready" {
+		t.Fatalf("expected ready on expired cursor reconnect, got ok=%v frame=%+v", ok, readyA3)
+	}
+	if rA3 := M(decode([]byte(readyA3.data)).(map[string]any)); !rA3.b("changesResync") || !rA3.b("changesMissed") {
+		t.Fatalf("expired cursor reconnect expected changesResync=true changesMissed=true, got %v", rA3)
+	}
+
+	// Logout immediately evicts unified ?files=1 SSE stream with auth_invalid.
+	if r := callDrive("POST", "/api/v1/logout", cookieA, strings.NewReader(`{}`), jsonHdr); r.Code != 204 {
+		t.Fatalf("logout A expected 204, got %d", r.Code)
+	}
+	evictA, ok := readSSEFrame(t, chA3, 3*time.Second)
+	if !ok || evictA.event != "auth_invalid" {
+		t.Fatalf("logout must evict ?files=1 SSE with auth_invalid, got ok=%v frame=%+v", ok, evictA)
+	}
+}

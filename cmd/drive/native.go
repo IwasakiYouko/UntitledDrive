@@ -24,9 +24,10 @@ import (
 )
 
 type db struct {
-	conn          *C.PGconn
-	pendingNotifs []notifSignal
-	pendingEvicts []evictSignal
+	conn           *C.PGconn
+	pendingNotifs  []notifSignal
+	pendingEvicts  []evictSignal
+	pendingChanges []changeSignal
 }
 
 func connect() *db {

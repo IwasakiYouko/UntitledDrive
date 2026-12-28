@@ -753,6 +753,7 @@ func worker() {
 			d.cleanExpiredAudit()
 			d.cleanExpiredMailLogs()
 			d.cleanExpiredNotifications()
+			d.cleanExpiredChanges()
 			d.rows("delete from files where deleted<now()-make_interval(days=>$1)", d.settings("storage").n("trashDays"))
 			d.rows("delete from uploads where expires<=now(); delete from upload_receipts where expires<=now()")
 			d.cleanStaging()
