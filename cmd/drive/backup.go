@@ -503,6 +503,12 @@ func inspectSnapshotAssets(key string, insert func(snapshotRow), out string) (in
 					if _, exists := v["truncateIp"]; !exists {
 						v["truncateIp"] = false
 					}
+					if _, exists := v["bundleMaxFiles"]; !exists {
+						v["bundleMaxFiles"] = defaultBundleMaxFiles
+					}
+					if _, exists := v["bundleMaxBytes"]; !exists {
+						v["bundleMaxBytes"] = defaultBundleMaxBytes
+					}
 				}
 			}
 		}

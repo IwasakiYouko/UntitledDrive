@@ -7211,23 +7211,75 @@ func TestUserLinkExceptionsAndBundleThrottling(t *testing.T) {
 		t.Fatalf("expected traffic billing >= payload bytes, got %d", billed)
 	}
 
-	// 7. Verify B1.20 LNK-09 default preflight caps (100,000 files / 50 GB) and both 413 rejection paths (direct & ?queue=1) without leaking slots.
-	if maxBundleFiles != 100000 || maxBundleBytes != 50*1000*1000*1000 {
-		t.Fatalf("unexpected default bundle limits: files=%d bytes=%d", maxBundleFiles, maxBundleBytes)
+	// 7. Verify B1.20 LNK-09 A3-configurable bundle limits: legacy defaults (100,000 files / 50 GB decimal),
+	//    superadmin-only permission, invalid value rejection (400), live effect across auth/public/HEAD/queue with dynamic 413 message & history.
+	if r := callDrive("GET", "/api/v1/admin/settings/links", cookieAdmin, nil, nil); r.Code != 403 {
+		t.Fatalf("regular admin GET /admin/settings/links expected 403, got %d", r.Code)
 	}
-	origMaxFiles, origMaxBytes := maxBundleFiles, maxBundleBytes
-	maxBundleFiles = 1
+	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieAdmin, strings.NewReader(`{"version":1,"values":{"bundleMaxFiles":500}}`), jsonHdr); r.Code != 403 {
+		t.Fatalf("regular admin PATCH /admin/settings/links expected 403, got %d", r.Code)
+	}
+	linksGet := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil))
+	linksVals := M(linksGet["values"].(map[string]any))
+	if linksVals.n("bundleMaxFiles") != 100000 || linksVals.n("bundleMaxBytes") != 50*1000*1000*1000 {
+		t.Fatalf("legacy settings.links expected default bundle limits 100000 / 50GB, got %v", linksVals)
+	}
+	for _, badBody := range []string{
+		fmt.Sprintf(`{"version":%d,"values":{"bundleMaxFiles":0}}`, linksGet.n("version")),
+		fmt.Sprintf(`{"version":%d,"values":{"bundleMaxFiles":-1}}`, linksGet.n("version")),
+		fmt.Sprintf(`{"version":%d,"values":{"bundleMaxFiles":"10"}}`, linksGet.n("version")),
+		fmt.Sprintf(`{"version":%d,"values":{"bundleMaxFiles":1.5}}`, linksGet.n("version")),
+		fmt.Sprintf(`{"version":%d,"values":{"bundleMaxFiles":null}}`, linksGet.n("version")),
+		fmt.Sprintf(`{"version":%d,"values":{"bundleMaxBytes":0}}`, linksGet.n("version")),
+		fmt.Sprintf(`{"version":%d,"values":{"bundleMaxBytes":-5}}`, linksGet.n("version")),
+		fmt.Sprintf(`{"version":%d,"values":{"bundleMaxBytes":"100"}}`, linksGet.n("version")),
+		fmt.Sprintf(`{"version":%d,"values":{"bundleMaxBytes":null}}`, linksGet.n("version")),
+	} {
+		if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(badBody), jsonHdr); r.Code != 400 {
+			t.Fatalf("invalid bundle limit %s expected 400, got %d %s", badBody, r.Code, r.Body.String())
+		}
+	}
+	patchBundleLimits := func(maxF, maxB int64) {
+		t.Helper()
+		ver := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil)).n("version")
+		if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
+			`{"version":%d,"values":{"bundleMaxFiles":%d,"bundleMaxBytes":%d}}`, ver, maxF, maxB)), jsonHdr); r.Code != 200 {
+			t.Fatalf("PATCH bundle limits (%d, %d) failed: %d %s", maxF, maxB, r.Code, r.Body.String())
+		}
+	}
+	patchBundleLimits(1, 50*1000*1000*1000)
 	overFilesRec := callDrive("GET", "/api/v1/files/"+dirID+"/download", cookieUser, nil, nil)
+	overHeadRec := callDrive("HEAD", "/api/v1/files/"+dirID+"/download", cookieUser, nil, nil)
 	overQueueRec := callDrive("GET", "/api/v1/files/"+dirID+"/download?queue=1", cookieUser, nil, nil)
-	maxBundleFiles = origMaxFiles
-	if overFilesRec.Code != 413 || overQueueRec.Code != 413 {
-		t.Fatalf("exceeding maxBundleFiles expected 413 on direct & queue, got %d / %d", overFilesRec.Code, overQueueRec.Code)
+	overPubFilesRec := callDrive("GET", "/api/v1/public/"+tok+"/download", "", nil, nil)
+	if overFilesRec.Code != 413 || overHeadRec.Code != 413 || overQueueRec.Code != 413 || overPubFilesRec.Code != 413 {
+		t.Fatalf("configured bundleMaxFiles=1 expected 413 across direct/HEAD/queue/public, got %d/%d/%d/%d", overFilesRec.Code, overHeadRec.Code, overQueueRec.Code, overPubFilesRec.Code)
 	}
-	maxBundleBytes = 1024
+	overFilesJSON := decodeJSON(t, overFilesRec)
+	if overFilesJSON.n("maxFiles") != 1 || overFilesJSON.n("fileCount") != 2 || !strings.Contains(overFilesJSON.s("message"), "最多 1 个文件") {
+		t.Fatalf("413 response must include live configured maxFiles=1 and dynamic message: %v", overFilesJSON)
+	}
+	if dl := d.one("select downloads from links where id=$1", lid).n("downloads"); dl != 1 {
+		t.Fatalf("413 rejected public bundle must not charge downloads (expected 1, got %d)", dl)
+	}
+
+	patchBundleLimits(100000, 1024)
 	overBytesRec := callDrive("GET", "/api/v1/files/"+dirID+"/download", cookieUser, nil, nil)
-	maxBundleBytes = origMaxBytes
-	if overBytesRec.Code != 413 {
-		t.Fatalf("exceeding maxBundleBytes expected 413, got %d %s", overBytesRec.Code, overBytesRec.Body.String())
+	overPubBytesRec := callDrive("GET", "/api/v1/public/"+tok+"/download", "", nil, nil)
+	if overBytesRec.Code != 413 || overPubBytesRec.Code != 413 {
+		t.Fatalf("configured bundleMaxBytes=1024 expected 413 on auth/public, got %d / %d", overBytesRec.Code, overPubBytesRec.Code)
+	}
+	overBytesJSON := decodeJSON(t, overBytesRec)
+	if overBytesJSON.n("maxBytes") != 1024 || !strings.Contains(overBytesJSON.s("message"), "1.02 KB") {
+		t.Fatalf("413 response must include live configured maxBytes=1024 and dynamic message: %v", overBytesJSON)
+	}
+	if d.one("select id from history where section='links' order by id desc limit 1") == nil {
+		t.Fatal("expected settings history record for A3 bundle limit change")
+	}
+	// Restore defaults -> HEAD immediately returns 200 again without restart.
+	patchBundleLimits(100000, 50*1000*1000*1000)
+	if okHead := callDrive("HEAD", "/api/v1/files/"+dirID+"/download", cookieUser, nil, nil); okHead.Code != 200 {
+		t.Fatalf("HEAD after restoring default bundle limits expected 200, got %d", okHead.Code)
 	}
 
 	// 8. LNK-09 / LNK-09.3 FIFO queueing with live position display, zero DB tx/row-lock/slots held while queued,
@@ -7591,6 +7643,53 @@ func TestUserLinkExceptionsAndBundleThrottling(t *testing.T) {
 	if stRev, _ := httpGetSync("/api/v1/public/"+tokI+"/download?bundleTicket="+url.QueryEscape(ticketI), ""); stRev != 409 {
 		t.Fatalf("cancelled unclaimed bundleTicket expected 409, got %d", stRev)
 	}
+
+	// 8d. Mid-queue A3 limit tightening: queued SSE & direct GET requests re-check live A3 limits on promotion,
+	//     reject with 413 carrying the new limit, charge 0 downloads, and immediately release slots.
+	setSpeed(8192)
+	_, tokJ := mkFolderLink(0)
+	idK, tokK := mkFolderLink(1)
+	idL, tokL := mkFolderLink(1)
+	cJ, dJ := startSlowPublicHTTP(tokJ)
+	defer func() {
+		cJ()
+		<-dJ
+	}()
+	waitBundleState(3, 0)
+
+	chK, respK, cancelK := startSSEClient(t, srv.URL, "/api/v1/public/"+tokK+"/download?queue=1", "", "")
+	defer cancelK()
+	if respK.StatusCode != 200 {
+		t.Fatalf("lK SSE waiter expected 200, got %d", respK.StatusCode)
+	}
+	infoK := waitSSEEvent(chK, "info", 3*time.Second)
+	if infoK.n("maxFiles") != 100000 || infoK.n("maxBytes") != 50*1000*1000*1000 {
+		t.Fatalf("SSE info event expected live default limits 100000/50GB, got %v", infoK)
+	}
+	_ = waitSSEEvent(chK, "queue", 3*time.Second)
+
+	cL, dL := startSlowPublicHTTP(tokL)
+	defer cL()
+	waitBundleState(3, 2)
+
+	// Tighten bundleMaxBytes in A3 below folder size while both lK and lL are waiting in queue.
+	patchBundleLimits(100000, 1024)
+	cJ()
+	<-dJ
+
+	errK := waitSSEEvent(chK, "error", 3*time.Second)
+	if errK.n("status") != 413 || errK.s("code") != "too_large" || errK.n("maxBytes") != 1024 {
+		t.Fatalf("queued SSE waiter lK after mid-queue A3 tightening expected 413 too_large maxBytes=1024, got %v", errK)
+	}
+	resL := <-dL
+	if resL.status != 413 || !strings.Contains(string(resL.body), `"maxBytes":1024`) {
+		t.Fatalf("queued direct GET lL after mid-queue A3 tightening expected 413 maxBytes=1024, got %d %s", resL.status, string(resL.body))
+	}
+	if d.one("select downloads from links where id=$1", idK).n("downloads") != 0 || d.one("select downloads from links where id=$1", idL).n("downloads") != 0 {
+		t.Fatal("mid-queue A3 413 rejection must not charge downloads on lK or lL")
+	}
+	waitBundleState(2, 0)
+	patchBundleLimits(100000, 50*1000*1000*1000)
 
 	// Cancel remaining active streams and verify zero leaks across active, keys, queue, and tickets.
 	cC()

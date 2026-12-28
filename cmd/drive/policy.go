@@ -825,6 +825,16 @@ func policyCheck(section string, v M) {
 		if v.n("monthlyBytes") < 0 || v.n("bytesPerSecond") < 0 {
 			bad()
 		}
+		if v.has("bundleMaxFiles") {
+			if _, ok := parsePositiveSettingInt(v["bundleMaxFiles"]); !ok {
+				bad()
+			}
+		}
+		if v.has("bundleMaxBytes") {
+			if _, ok := parsePositiveSettingInt(v["bundleMaxBytes"]); !ok {
+				bad()
+			}
+		}
 	case "media":
 		if v.n("height") < 144 || v.n("height") > 2160 || v.n("cacheBytes") < 0 {
 			bad()

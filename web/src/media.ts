@@ -14,6 +14,13 @@ export {category, downloadText}
 function appendQueryParam(path:string,key:string,val:string){
  return path+(path.includes('?')?'&':'?')+encodeURIComponent(key)+'='+encodeURIComponent(val)
 }
+function formatDecimalBytes(n:number){
+ if(!Number.isFinite(n)||n<0)return '—'
+ const units=['B','KB','MB','GB','TB']
+ let v=n,i=0
+ while(v>=1000&&i<units.length-1){v/=1000;i++}
+ return `${i===0?Math.round(v):Number(v.toFixed(2))} ${units[i]}`
+}
 export function downloadFolderBundle(apiPath:string,filename:string,folderName:string):Promise<void>{
  return new Promise<void>(resolve=>{
   let settled=false,started=false,finished=false
@@ -65,15 +72,33 @@ export function downloadFolderBundle(apiPath:string,filename:string,folderName:s
   }
   const formatSummary=(info:Data)=>{
    const n=Number(info.fileCount||0),bytes=Number(info.totalBytes||0),l=lang()
-   return l==='en'
-    ?`${n} file(s) · ${size(bytes)}`
+   const mf=typeof info.maxFiles==='number'&&info.maxFiles>0?info.maxFiles:null
+   const mb=typeof info.maxBytes==='number'&&info.maxBytes>0?info.maxBytes:null
+   const limText=mf!==null&&mb!==null
+    ?(l==='en'?` · limit ${mf.toLocaleString()} files / ${formatDecimalBytes(mb)}`:l==='ja'?` · 上限 ${mf.toLocaleString()} 件 / ${formatDecimalBytes(mb)}`:` · 当前上限：${mf.toLocaleString()} 个文件 / ${formatDecimalBytes(mb)}`)
+    :''
+   return (l==='en'
+    ?`${n} file(s) · ${formatDecimalBytes(bytes)}`
     :l==='ja'
-    ?`${n} 件のファイル · ${size(bytes)}`
-    :`共 ${n} 个文件 · ${size(bytes)}`
+    ?`${n} 件のファイル · ${formatDecimalBytes(bytes)}`
+    :`共 ${n} 个文件 · ${formatDecimalBytes(bytes)}`)+limText
   }
   const formatBundleErr=(e:unknown)=>{
    if(e instanceof ApiError&&e.status===413&&e.code==='too_large'){
-    return t('打包下载超出单次文件数或总大小上限（默认最多 10 万个文件且不超过 50 GB），请分批下载。|Folder ZIP download exceeds the per-archive limit (default max 100,000 files and 50 GB). Please download in smaller batches.|フォルダZIPダウンロードの1回あたりの上限（既定最大10万件・50 GB）を超えています。分割してダウンロードしてください。')
+    const mf=typeof e.data?.maxFiles==='number'&&e.data.maxFiles>0?e.data.maxFiles:100000
+    const mb=typeof e.data?.maxBytes==='number'&&e.data.maxBytes>0?e.data.maxBytes:50000000000
+    const fc=typeof e.data?.fileCount==='number'?e.data.fileCount:null
+    const tb=typeof e.data?.totalBytes==='number'?e.data.totalBytes:null
+    const l=lang()
+    const limBytes=formatDecimalBytes(mb)
+    const curPart=fc!==null&&tb!==null
+     ?(l==='en'?` (this folder has ${fc.toLocaleString()} file(s), ${formatDecimalBytes(tb)})`:l==='ja'?`（対象：${fc.toLocaleString()} 件・${formatDecimalBytes(tb)}）`:`（本次含 ${fc.toLocaleString()} 个文件、${formatDecimalBytes(tb)}）`)
+     :''
+    return l==='en'
+     ?`Folder ZIP download exceeds the current single-archive limit (max ${mf.toLocaleString()} file(s) and ${limBytes})${curPart}. Please download in smaller batches.`
+     :l==='ja'
+     ?`フォルダZIPダウンロードが現在の1回あたりの上限（最大 ${mf.toLocaleString()} 件・${limBytes}）を超えています${curPart}。分割してダウンロードしてください。`
+     :`打包下载超出当前单次上限（最多 ${mf.toLocaleString()} 个文件且不超过 ${limBytes}）${curPart}，请分批下载。`
    }
    return message(e)
   }

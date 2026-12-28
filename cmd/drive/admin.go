@@ -179,6 +179,17 @@ func (c *request) admin(p []string) any {
 			if key == "backup" {
 				result["backupStatus"] = c.backupStatusSummary()
 			}
+			if key == "links" {
+				maxF, maxB := effectiveBundleLimits(c.settings("links"))
+				if raw, ok := result["values"].(map[string]any); ok {
+					if _, hasF := raw["bundleMaxFiles"]; !hasF {
+						raw["bundleMaxFiles"] = maxF
+					}
+					if _, hasB := raw["bundleMaxBytes"]; !hasB {
+						raw["bundleMaxBytes"] = maxB
+					}
+				}
+			}
 			if key == "media" {
 				c.checkPool("default", false)
 				mediaCfg := c.settings("media")
@@ -239,6 +250,17 @@ func (c *request) admin(p []string) any {
 				vals[k] = x
 			}
 			saved := c.save(key, vals, m.n("version"))
+			if key == "links" {
+				maxF, maxB := effectiveBundleLimits(vals)
+				if raw, ok := saved["values"].(map[string]any); ok {
+					if _, hasF := raw["bundleMaxFiles"]; !hasF {
+						raw["bundleMaxFiles"] = maxF
+					}
+					if _, hasB := raw["bundleMaxBytes"]; !hasB {
+						raw["bundleMaxBytes"] = maxB
+					}
+				}
+			}
 			if key == "links" && m.b("shortenExisting") {
 				shortened, ownersNotified := c.shortenExistingLinksForPolicy(vals)
 				saved["shortenedCount"] = shortened
@@ -531,6 +553,20 @@ func (c *request) validateSettings(section string, v M, existing M) M {
 		}
 		if v.has("roleExceptions") {
 			v["roleExceptions"] = validateLinkRoleExceptions(v["roleExceptions"])
+		}
+		if v.has("bundleMaxFiles") {
+			n, ok := parsePositiveSettingInt(v["bundleMaxFiles"])
+			if !ok {
+				bad()
+			}
+			v["bundleMaxFiles"] = n
+		}
+		if v.has("bundleMaxBytes") {
+			n, ok := parsePositiveSettingInt(v["bundleMaxBytes"])
+			if !ok {
+				bad()
+			}
+			v["bundleMaxBytes"] = n
 		}
 	case "captcha":
 		if routing, ok := v["routes"].(map[string]any); ok {

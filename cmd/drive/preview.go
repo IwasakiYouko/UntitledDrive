@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -41,8 +42,9 @@ var (
 	errThumbFFmpegMissing = errors.New("ffmpeg unavailable")
 	thumbFFmpeg           = runThumbnailFFmpeg
 
-	maxBundleFiles          int64 = 100000
-	maxBundleBytes          int64 = 50 * 1000 * 1000 * 1000
+	defaultBundleMaxFiles   int64 = 100000
+	defaultBundleMaxBytes   int64 = 50 * 1000 * 1000 * 1000
+	maxSafeSettingInt       int64 = 9007199254740991
 	bundleGlobalLimit             = 3
 	bundlePerRequesterLimit       = 1
 	bundleKeepaliveInterval       = 15 * time.Second
@@ -53,6 +55,100 @@ var (
 	bundleQueue   []*bundleWaiter
 	bundleTickets = map[string]*bundleTicket{}
 )
+
+func parsePositiveSettingInt(raw any) (int64, bool) {
+	if raw == nil {
+		return 0, false
+	}
+	var n int64
+	switch v := raw.(type) {
+	case int:
+		n = int64(v)
+	case int64:
+		n = v
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < 1 || v > float64(maxSafeSettingInt) {
+			return 0, false
+		}
+		n = int64(v)
+	default:
+		s := fmt.Sprint(raw)
+		if _, isStr := raw.(string); isStr {
+			return 0, false
+		}
+		if _, isBool := raw.(bool); isBool {
+			return 0, false
+		}
+		parsed, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		n = parsed
+	}
+	if n < 1 || n > maxSafeSettingInt {
+		return 0, false
+	}
+	return n, true
+}
+
+func effectiveBundleLimits(cfg M) (int64, int64) {
+	maxF := defaultBundleMaxFiles
+	maxB := defaultBundleMaxBytes
+	if cfg != nil {
+		if cfg.has("bundleMaxFiles") {
+			if v, ok := parsePositiveSettingInt(cfg["bundleMaxFiles"]); ok {
+				maxF = v
+			}
+		}
+		if cfg.has("bundleMaxBytes") {
+			if v, ok := parsePositiveSettingInt(cfg["bundleMaxBytes"]); ok {
+				maxB = v
+			}
+		}
+	}
+	return maxF, maxB
+}
+
+func (d *db) bundleLimits() (int64, int64) {
+	return effectiveBundleLimits(d.settings("links"))
+}
+
+func formatDecimalBytes(b int64) string {
+	if b < 0 {
+		return "0 B"
+	}
+	units := []struct {
+		div  int64
+		name string
+	}{
+		{1000 * 1000 * 1000 * 1000, "TB"},
+		{1000 * 1000 * 1000, "GB"},
+		{1000 * 1000, "MB"},
+		{1000, "KB"},
+	}
+	for _, u := range units {
+		if b >= u.div {
+			if b%u.div == 0 {
+				return fmt.Sprintf("%d %s", b/u.div, u.name)
+			}
+			s := strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.2f", float64(b)/float64(u.div)), "0"), ".")
+			return s + " " + u.name
+		}
+	}
+	return fmt.Sprintf("%d B", b)
+}
+
+func failBundleTooLarge(fc, tb, maxFiles, maxBytes int64) {
+	failExtra(413, "too_large",
+		fmt.Sprintf("打包下载超出当前单次上限（最多 %d 个文件且总大小不超过 %s；本次含 %d 个文件、%s），请分批下载",
+			maxFiles, formatDecimalBytes(maxBytes), fc, formatDecimalBytes(tb)),
+		M{
+			"maxFiles":   maxFiles,
+			"maxBytes":   maxBytes,
+			"fileCount":  fc,
+			"totalBytes": tb,
+		})
+}
 
 type bundleQueuePos struct {
 	Position     int    `json:"position"`
@@ -94,6 +190,8 @@ type bundlePreflightInfo struct {
 	folderName  string
 	fileCount   int64
 	totalBytes  int64
+	maxFiles    int64
+	maxBytes    int64
 	tokenDigest string
 	cookieHash  string
 	targetParam string
@@ -382,10 +480,11 @@ func (c *request) runBundlePreflight(p []string) bundlePreflightInfo {
 				return
 			}
 			c.checkPool("default", false)
+			maxF, maxB := c.bundleLimits()
 			agg := c.one("select count(*) filter (where kind='file') files, coalesce(sum(size) filter (where kind='file'),0) bytes from tree where $1=any(ids) and not trashed", f.s("id"))
 			fc, tb := agg.n("files"), agg.n("bytes")
-			if fc > maxBundleFiles || tb > maxBundleBytes {
-				fail(413, "too_large", "打包下载超出单次文件数或总大小上限（默认最多 10 万个文件且不超过 50 GB），请分批下载")
+			if fc > maxF || tb > maxB {
+				failBundleTooLarge(fc, tb, maxF, maxB)
 			}
 			info = bundlePreflightInfo{
 				isFolder:   true,
@@ -395,6 +494,8 @@ func (c *request) runBundlePreflight(p []string) bundlePreflightInfo {
 				folderName: f.s("name"),
 				fileCount:  fc,
 				totalBytes: tb,
+				maxFiles:   maxF,
+				maxBytes:   maxB,
 				cookieHash: ch,
 			}
 			return
@@ -435,10 +536,11 @@ func (c *request) runBundlePreflight(p []string) bundlePreflightInfo {
 			fail(429, "traffic", "本月分享流量已用完")
 		}
 		c.checkPool("default", false)
+		maxF, maxB := effectiveBundleLimits(cfg)
 		agg := c.one("select count(*) filter (where kind='file') files, coalesce(sum(size) filter (where kind='file'),0) bytes from tree where $1=any(ids) and not trashed", f.s("id"))
 		fc, tb := agg.n("files"), agg.n("bytes")
-		if fc > maxBundleFiles || tb > maxBundleBytes {
-			fail(413, "too_large", "打包下载超出单次文件数或总大小上限（默认最多 10 万个文件且不超过 50 GB），请分批下载")
+		if fc > maxF || tb > maxB {
+			failBundleTooLarge(fc, tb, maxF, maxB)
 		}
 		vk := c.shareVisitorKey()
 		info = bundlePreflightInfo{
@@ -449,6 +551,8 @@ func (c *request) runBundlePreflight(p []string) bundlePreflightInfo {
 			folderName:  f.s("name"),
 			fileCount:   fc,
 			totalBytes:  tb,
+			maxFiles:    maxF,
+			maxBytes:    maxB,
 			tokenDigest: tokHash,
 			targetParam: targetParam,
 			visitorKey:  vk,
@@ -457,7 +561,7 @@ func (c *request) runBundlePreflight(p []string) bundlePreflightInfo {
 	return info
 }
 
-func (c *request) tryBundlePreflight(p []string) (info bundlePreflightInfo, errProb *problem) {
+func (c *request) tryBundlePreflight(p []string) (info bundlePreflightInfo, errProb *problem, errExtra M) {
 	defer func() {
 		if x := recover(); x != nil {
 			switch v := x.(type) {
@@ -465,13 +569,14 @@ func (c *request) tryBundlePreflight(p []string) (info bundlePreflightInfo, errP
 				errProb = &v
 			case problemDetail:
 				errProb = &v.problem
+				errExtra = v.extra
 			default:
 				p500 := problem{500, "server", "服务器错误"}
 				errProb = &p500
 			}
 		}
 	}()
-	return c.runBundlePreflight(p), nil
+	return c.runBundlePreflight(p), nil, nil
 }
 
 // tryServeBundleDownload handles folder ZIP queue SSE (?queue=1), single-use ticket claim
@@ -563,6 +668,8 @@ func (c *request) serveBundleQueueSSE(p []string, pf bundlePreflightInfo) {
 		"folderName":   pf.folderName,
 		"fileCount":    pf.fileCount,
 		"totalBytes":   pf.totalBytes,
+		"maxFiles":     pf.maxFiles,
+		"maxBytes":     pf.maxBytes,
 		"activeGlobal": pos.ActiveGlobal,
 		"maxGlobal":    pos.MaxGlobal,
 		"perUserLimit": pos.PerUserLimit,
@@ -610,14 +717,18 @@ func (c *request) serveBundleQueueSSE(p []string, pf bundlePreflightInfo) {
 			return
 		}
 		// Re-check live permissions, link validity, quota, and limits right before handing off slot.
-		fresh, errProb := c.tryBundlePreflight(p)
+		fresh, errProb, errExtra := c.tryBundlePreflight(p)
 		if errProb != nil {
 			rel()
-			writeBundleSSE(c.w, flusher, "error", M{
+			errPayload := M{
 				"status":  errProb.status,
 				"code":    errProb.code,
 				"message": errProb.msg,
-			})
+			}
+			for k, v := range errExtra {
+				errPayload[k] = v
+			}
+			writeBundleSSE(c.w, flusher, "error", errPayload)
 			return
 		}
 		if !fresh.isFolder {
@@ -640,6 +751,8 @@ func (c *request) serveBundleQueueSSE(p []string, pf bundlePreflightInfo) {
 		"folderName": pf.folderName,
 		"fileCount":  pf.fileCount,
 		"totalBytes": pf.totalBytes,
+		"maxFiles":   pf.maxFiles,
+		"maxBytes":   pf.maxBytes,
 	}) {
 		return
 	}
@@ -1190,15 +1303,16 @@ func (c *request) bundle(f M) any {
 		left join pack_entries pe on pe.pool=t.pool and pe.blob=t.blob
 		where $1=any(t.ids) and not t.trashed
 		order by (t.kind='folder') desc,coalesce(t.pool,'') asc,(pe.pack is null) asc,coalesce(pe.pack,'') asc,coalesce(pe.start_pos,0) asc,t.id asc`, f.s("id"))
+	maxF, maxB := c.bundleLimits()
 	var fileCount, totalBytes int64
 	for _, m := range rows {
 		if m.s("kind") == "file" {
 			fileCount++
 			totalBytes += m.n("size")
-			if fileCount > maxBundleFiles || totalBytes > maxBundleBytes {
-				fail(413, "too_large", "打包下载超出单次文件数或总大小上限（默认最多 10 万个文件且不超过 50 GB），请分批下载")
-			}
 		}
+	}
+	if fileCount > maxF || totalBytes > maxB {
+		failBundleTooLarge(fileCount, totalBytes, maxF, maxB)
 	}
 	if c.r.Method == "HEAD" {
 		c.w.Header().Set("Content-Type", "application/zip")

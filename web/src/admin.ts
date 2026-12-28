@@ -15,14 +15,24 @@ const openPermissions=(uids:string[],opts?:{subject?:HTMLElement;onDone?:()=>unk
 const root=()=>state.user?.role==='superadmin'
 const roles={user:'用户|User|ユーザー',admin:'管理员|Administrator|管理者',superadmin:'超级管理员|Super admin|最高管理者'}
 const policies:Data={...settingLabels,shareByName:'允许按用户名共享|Share by username|ユーザー名で共有',attack:'加强验证|Enhanced verification|認証を強化',mode:'验证方式|Method|認証方法',enabled:'启用|Enable|有効',approval:'注册需要审核|Require approval|承認制',adminIdle:'管理员闲置超时（分钟）|Admin idle timeout (min)|管理者タイムアウト（分）',defaultQuota:'默认配额|Default quota|既定容量',trashDays:'回收站保留天数|Trash retention (days)|ゴミ箱保持日数',maxVersions:'保留版本数|Version limit|バージョン数',workers:'并行任务数|Workers|並列数',defaultDays:'默认有效天数|Default lifetime (days)|有効日数',maxDays:'最大有效天数|Maximum lifetime (days)|最大日数',allowPermanent:'允许永久链接|Allow permanent links|無期限リンク',locale:'备用语言|Fallback language|代替言語',theme:'默认主题|Theme|テーマ',transcode:'转码|Transcoding|変換',welcome:'欢迎语|Welcome|挨拶',announcement:'公告|Announcement|お知らせ',copyright:'版权信息|Copyright|著作権',mascot:'显示看板娘|Show mascot|キャラクター表示'}
-type ByteUnit='B'|'KiB'|'MiB'|'GiB'|'TiB'
-const byteUnitFactors:Record<ByteUnit,bigint>={B:1n,KiB:1024n,MiB:1048576n,GiB:1073741824n,TiB:1099511627776n}
-const byteUnitOrder:ByteUnit[]=['TiB','GiB','MiB','KiB','B']
-const byteUnitLabels:Record<ByteUnit,string>={B:'B',KiB:'KiB',MiB:'MiB',GiB:'GiB',TiB:'TiB'}
-function pickExactByteUnit(bytes:number|null,fallbackUnit:ByteUnit='GiB'):ByteUnit{
+type ByteUnit='B'|'KiB'|'MiB'|'GiB'|'TiB'|'KB'|'MB'|'GB'|'TB'
+const byteUnitFactors:Record<ByteUnit,bigint>={B:1n,KiB:1024n,MiB:1048576n,GiB:1073741824n,TiB:1099511627776n,KB:1000n,MB:1000000n,GB:1000000000n,TB:1000000000000n}
+const binaryUnitOrder:ByteUnit[]=['TiB','GiB','MiB','KiB','B']
+const decimalUnitOrder:ByteUnit[]=['TB','GB','MB','KB','B']
+const binaryUnitChoices:ByteUnit[]=['B','KiB','MiB','GiB','TiB']
+const decimalUnitChoices:ByteUnit[]=['B','KB','MB','GB','TB']
+const byteUnitLabels:Record<ByteUnit,string>={B:'B',KiB:'KiB',MiB:'MiB',GiB:'GiB',TiB:'TiB',KB:'KB',MB:'MB',GB:'GB',TB:'TB'}
+function formatDecimalSize(bytes:number){
+ if(!Number.isFinite(bytes)||bytes<0)return '—'
+ const units=['B','KB','MB','GB','TB']
+ let v=bytes,i=0
+ while(v>=1000&&i<units.length-1){v/=1000;i++}
+ return `${i===0?Math.round(v):Number(v.toFixed(2))} ${units[i]}`
+}
+function pickExactByteUnit(bytes:number|null,fallbackUnit:ByteUnit='GiB',order:ByteUnit[]=binaryUnitOrder):ByteUnit{
  if(bytes===null||bytes===0)return fallbackUnit
  const bi=BigInt(bytes)
- for(const u of byteUnitOrder){
+ for(const u of order){
   if(bi%byteUnitFactors[u]===0n)return u
  }
  return 'B'
@@ -68,15 +78,20 @@ interface ByteControlOpts{
  label:string
  initialBytes:number|null
  allowEmpty?:boolean
+ unitSystem?:'binary'|'decimal'
  defaultUnit?:ByteUnit
+ minBytes?:number
  emptyHint?:string
  zeroHint?:string
 }
 function createByteControl(opts:ByteControlOpts){
+ const decimal=opts.unitSystem==='decimal'
+ const unitOrder=decimal?decimalUnitOrder:binaryUnitOrder
+ const unitChoices=decimal?decimalUnitChoices:binaryUnitChoices
  const initVal=typeof opts.initialBytes==='number'&&Number.isSafeInteger(opts.initialBytes)&&opts.initialBytes>=0?opts.initialBytes:null
  let exactBytes:number|null=initVal
  let dirty=false
- let unit:ByteUnit=pickExactByteUnit(exactBytes,opts.defaultUnit||'GiB')
+ let unit:ByteUnit=pickExactByteUnit(exactBytes,opts.defaultUnit||(decimal?'GB':'GiB'),unitOrder)
  let parseError=''
  let unitSwitchedNote=false
 
@@ -84,10 +99,10 @@ function createByteControl(opts:ByteControlOpts){
  numEl.type='text'
  numEl.inputMode='decimal'
  numEl.autocomplete='off'
- numEl.placeholder=opts.allowEmpty?t('留空使用默认值|Leave blank for default|空欄で既定値'):'0'
+ numEl.placeholder=opts.allowEmpty?t('留空使用默认值|Leave blank for default|空欄で既定値'):opts.minBytes&&opts.minBytes>0?'1':'0'
  const unitEl=h('select','byteUnit')
  unitEl.setAttribute('aria-label',t('显示与输入单位|Display and input unit|表示・入力単位'))
- for(const u of ['B','KiB','MiB','GiB','TiB'] as ByteUnit[])unitEl.add(new Option(byteUnitLabels[u],u))
+ for(const u of unitChoices)unitEl.add(new Option(byteUnitLabels[u],u))
  unitEl.value=unit
 
  const preview=h('small','muted wrap')
@@ -115,7 +130,16 @@ function createByteControl(opts:ByteControlOpts){
   const unitNote=unitSwitchedNote
    ?` · ${t('仅切换显示单位，精确字节值保持不变|Display unit changed only; exact byte value unchanged|表示単位のみ切替・正確なバイト値は不変')}`
    :''
-  preview.textContent=`${t('保存值|Saved value|保存値')}：${size(exactBytes)}（${t('精确|exact|正確')} ${exactStr} ${t('字节|bytes|バイト')}）${unitNote}`
+  const humanVal=decimal?formatDecimalSize(exactBytes):size(exactBytes)
+  const extraHint=opts.zeroHint&&opts.minBytes&&opts.minBytes>0?` · ${t(opts.zeroHint)}`:''
+  preview.textContent=`${t('保存值|Saved value|保存値')}：${humanVal}（${t('精确|exact|正確')} ${exactStr} ${t('字节|bytes|バイト')}）${extraHint}${unitNote}`
+ }
+
+ const validateParsed=(bytes:number|null)=>{
+  if(bytes!==null&&opts.minBytes!==undefined&&bytes<opts.minBytes){
+   return t('数值须大于 0（至少 1 字节）。|Value must be at least 1 byte.|1 バイト以上の値を入力してください。')
+  }
+  return ''
  }
 
  numEl.oninput=()=>{
@@ -123,6 +147,13 @@ function createByteControl(opts:ByteControlOpts){
   const parsed=parseExactByteInput(numEl.value,unit,!!opts.allowEmpty)
   if(!parsed.ok){
    parseError=parsed.error
+   dirty=true
+   syncDisplay(true)
+   return
+  }
+  const rangeErr=validateParsed(parsed.bytes)
+  if(rangeErr){
+   parseError=rangeErr
    dirty=true
    syncDisplay(true)
    return
@@ -138,9 +169,15 @@ function createByteControl(opts:ByteControlOpts){
   if(parseError){
    const parsed=parseExactByteInput(numEl.value,unit,!!opts.allowEmpty)
    if(parsed.ok){
-    parseError=''
-    exactBytes=parsed.bytes
-    dirty=true
+    const rangeErr=validateParsed(parsed.bytes)
+    if(!rangeErr){
+     parseError=''
+     exactBytes=parsed.bytes
+     dirty=true
+     syncDisplay(true)
+     return
+    }
+    parseError=rangeErr
     syncDisplay(true)
     return
    }
@@ -783,7 +820,7 @@ function settings(key:string){
  const siteEditableSet=key==='site'
   ?new Set<string>(Array.isArray(res.editableKeys)?res.editableKeys.map(String):(root()?['siteName','mascot','welcome','announcement','copyright','background','primary','locale','theme']:['siteName','mascot','welcome','announcement','copyright','background','primary']))
   :null
- const data=key==='auth'?{shareByName:false,...values}:key==='providers'?{enabled:false,...values}:key==='captcha'?{attack:false,...values}:key==='site'?{mascot:true,...values}:key==='links'?{visitDays:90,truncateIp:false,remindDays:1,...values}:values
+ const data=key==='auth'?{shareByName:false,...values}:key==='providers'?{enabled:false,...values}:key==='captcha'?{attack:false,...values}:key==='site'?{mascot:true,...values}:key==='links'?{visitDays:90,truncateIp:false,remindDays:1,bundleMaxFiles:100000,bundleMaxBytes:50000000000,...values}:values
  const topNotices:Child[]=[]
  if(key==='site'&&!root()){
   const roLocale=String(values.locale||'zh-CN')
@@ -831,7 +868,7 @@ function settings(key:string){
  if(key==='auth')controls.push(hint('修改立即生效。放宽失败阈值或开启公开注册会降低防护，超级管理员可随时在设置历史中回滚。|Changes apply immediately. Relaxing lockout thresholds or enabling registration lowers protection; roll back anytime in Settings history.|変更は即時反映されます。制限緩和や公開登録の有効化は保護を弱めますが、変更履歴から戻せます。'))
  if(key==='storage')controls.push(hint('修改立即生效。缩短回收站天数或保留版本数将在下次清理时生效，已清理数据不会自动恢复。|Changes apply immediately. Shorter trash or version retention takes effect on the next cleanup and cannot restore purged data.|変更は即時反映されます。保持期間やバージョン数の短縮は次回クリーンアップ時に適用され、削除済みデータは戻せません。'))
  if(key==='backup')controls.push(hint('请先配置独立备份目录。保存设置仅生效计划，不代表快照已完成；自动清理会保留最新可用快照。|Configure a separate backup directory. Saving applies the schedule only and does not mean a snapshot succeeded; cleanup preserves the latest ready snapshot.|独立した保存先が必要です。保存は設定の適用のみでありバックアップ完了を意味しません。最新の有効スナップショットは保持されます。'))
- if(key==='links')controls.push(hint('访问或下载会计入次数，流量与速度设为 0 表示不限。普通分享过期后保留记录 30 天按实际过期时间清理（延长后仍有效的链接不会误清，用户主动移除不重置期限）；访问记录按每条访问时间独立保留（默认 90 天），开启 IP 截断后仅保存 IPv4 前三段（/24）或 IPv6 前 48 位（/48），且仅对新记录生效。|Visits and downloads count toward limits; 0 means unlimited. Expired links are cleaned up 30 days after actual expiry (extended links are safe; user removal never resets expiry). Visit records follow their own retention days (default 90); IP truncation stores IPv4 /24 or IPv6 /48 for new visits only.|閲覧・ダウンロードを集計し、0は無制限です。期限切れリンクは実際の失効から30日後に整理されます（延長済みは対象外・ユーザー削除で期限はリセットされません）。アクセス記録は各日時基準で独立保持（既定90日）され、IP短縮は新規記録のみIPv4 /24・IPv6 /48で保存されます。'))
+ if(key==='links')controls.push(hint('访问或下载会计入次数，流量与速度设为 0 表示不限。单次打包下载上限（默认 100,000 个文件与十进制 50 GB）保存后立即对站内、公开、直链及排队递补复核生效（并发仍保持每用户 1 个、全站 3 个并排队，不因调整上限改变）。普通分享过期后保留记录 30 天按实际过期时间清理（延长后仍有效的链接不会误清，用户主动移除不重置期限）；访问记录按每条访问时间独立保留（默认 90 天），开启 IP 截断后仅保存 IPv4 前三段（/24）或 IPv6 前 48 位（/48），且仅对新记录生效。|Visits and downloads count toward limits; 0 means unlimited. Single-archive ZIP bundle caps (default 100,000 files and decimal 50 GB) apply immediately to authenticated, public, direct, and queued pre-output re-checks (concurrency remains 1 per user / 3 global). Expired links are cleaned up 30 days after actual expiry (extended links are safe; user removal never resets expiry). Visit records follow their own retention days (default 90); IP truncation stores IPv4 /24 or IPv6 /48 for new visits only.|閲覧・ダウンロードを集計し、0は無制限です。1回あたりのZIP梱包上限（既定10万件・10進50 GB）は保存後ただちにログイン・公開・直接・待機昇格前チェックへ反映されます（同時実行上限はユーザー1・全站3で不変）。期限切れリンクは実際の失効から30日後に整理され、アクセス記録は各日時基準で独立保持（既定90日）、IP短縮は新規記録のみ適用されます。'))
  if(key==='providers')controls.push(hint('总开关控制是否启用服务端已配置的快捷登录方式；停用时将立即注销通过第三方快捷登录建立的会话。密钥与端点仅在服务器管理，不经浏览器配置。|Master switch for server-configured providers. Disabling immediately signs out third-party sessions. Credentials and endpoints are managed on the server only.|サーバー設定済みの外部ログインを一括制御します。無効化すると外部ログインのセッションは即時終了します。鍵はサーバーのみで管理します。'))
  if(key==='smtp')controls.push(hint('启用邮件前须先在服务器配置本地回环 SMTP 中继（DRIVE_SMTP 与 DRIVE_FROM）。关闭邮件将停用邮箱验证码登录、邮箱验证与找回发信。|Configure the local loopback SMTP relay (DRIVE_SMTP and DRIVE_FROM) on the server before enabling. Disabling turns off email sign-in, verification, and reset emails.|有効化前にサーバー側でローカルSMTPリレー（DRIVE_SMTP・DRIVE_FROM）を設定してください。無効化するとメールログイン・確認・再設定メールが停止します。'))
  if(key==='media')controls.push(hint('关闭「将办公文档隔离转换为 PDF」将在 5 秒内生效；开启仅表示允许尝试隔离转换，绝不代表当前实例已通过转换验证。|Disabling Office preview takes effect within 5 seconds. Enabling only permits isolated conversion attempts and does not guarantee this instance is runtime-verified.|Office プレビューの無効化は5秒以内に反映されます。有効化は隔離変換の試行を許可するだけで、動作検証済みを示すものではありません。'))
@@ -846,6 +883,17 @@ function settings(key:string){
    zeroHint:'新用户默认配额为 0 B（无自动写入空间）|New users default to 0 B (no upload allowance until adjusted)|新規ユーザーの既定容量は 0 B（書き込み不可）'
   })
   controls.push(byteFields.defaultQuota.el)
+ }
+ if(key==='links'){
+  byteFields.bundleMaxBytes=createByteControl({
+   label:policies.bundleMaxBytes,
+   initialBytes:typeof data.bundleMaxBytes==='number'?data.bundleMaxBytes:50000000000,
+   unitSystem:'decimal',
+   defaultUnit:'GB',
+   minBytes:1,
+   zeroHint:'基线默认 50 GB（十进制 50,000,000,000 字节），仅调整单次上限、不改并发数|Baseline default: 50 GB decimal (50,000,000,000 bytes); does not change concurrency limits|既定：10進 50 GB（50,000,000,000 バイト）。同時実行数は変更されません'
+  })
+  controls.push(byteFields.bundleMaxBytes.el)
  }
  if(key==='media'){
   byteFields.officeMaxBytes=createByteControl({
@@ -868,7 +916,7 @@ function settings(key:string){
  let mascotEl:HTMLInputElement|null=null
  let localeEl:HTMLSelectElement|null=null
  for(const [k,v] of Object.entries(data)){
- if(typeof v==='object'||['announcement','copyright','welcome','primary','background','defaultQuota','cacheBytes','officeMaxBytes'].includes(k))continue
+ if(typeof v==='object'||['announcement','copyright','welcome','primary','background','defaultQuota','cacheBytes','officeMaxBytes','bundleMaxBytes'].includes(k))continue
  if(siteEditableSet&&!siteEditableSet.has(k))continue
  const type=typeof v==='boolean'?'checkbox':typeof v==='number'?'number':'text'
  const el=k==='mode'?select(k,{local:'内置计算验证|Local verification|内蔵認証'}):k==='locale'?select(k,{'zh-CN':'简体中文',en:'English',ja:'日本語'},String(v)):k==='theme'?select(k,{system:'自动|Auto|自動',light:'浅色|Light|ライト',dark:'深色|Dark|ダーク',black:'纯黑|Black|黒'},String(v)):input(k,type,v)
@@ -968,7 +1016,7 @@ function settings(key:string){
  }
  for(const [bk,ctrl] of Object.entries(byteFields)){
   const r=ctrl.read()
-  v[bk]=r.changed&&r.value!==null?r.value:values[bk]
+  v[bk]=r.changed&&r.value!==null?r.value:(values[bk]??data[bk])
  }
  captcha?.apply(v)
  checkPolicy(key,v)
@@ -2722,6 +2770,9 @@ function formatSettingDiffVal(key:string,val:unknown,present:boolean){
  if(!present)return t('未设置（不存在）|Not set (absent)|未設定（キーなし）')
  if(val===null||val===undefined)return '—'
  if(typeof val==='boolean')return t(val?'是（开启）|Yes (enabled)|はい（有効）':'否（关闭）|No (disabled)|いいえ（無効）')
+ if(typeof val==='number'&&key==='bundleMaxBytes'){
+  return `${formatDecimalSize(val)}（${val.toLocaleString()} ${t('字节|bytes|バイト')}）`
+ }
  if(typeof val==='number'&&/^(defaultQuota|cacheBytes|officeMaxBytes|monthlyBytes|bytesPerSecond)$/.test(key)){
   return `${size(val)}（${val.toLocaleString()} ${t('字节|bytes|バイト')}）`
  }
