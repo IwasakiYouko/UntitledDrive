@@ -143,29 +143,6 @@ func (c *request) admin(p []string) any {
 				},
 			}
 		}
-		if c.method == "PATCH" {
-			c.super()
-			if key == "" || op != "" {
-				bad()
-			}
-			if !m.has("bytesPerSecond") || len(m) != 1 {
-				bad()
-			}
-			bps, ok := parseNonNegativeSettingInt(m["bytesPerSecond"])
-			if !ok {
-				bad()
-			}
-			cur := require(c.one(`select id,revoked "revokedAt",speed_bytes "bytesPerSecond" from links where id=$1`, key))
-			if cur.has("revokedAt") {
-				fail(410, "gone", "链接已撤销，无法修改限速")
-			}
-			updated := require(c.one(`update links l set speed_bytes=$2 from tree t where t.id=l.file and l.id=$1 returning l.id,l.file "fileId",t.owner "ownerId",t.name,t.kind,l.expires "expiresAt",l.downloads,l.cap "maxDownloads",l.preview "previewOnly",l.direct,l.speed_bytes "bytesPerSecond",l.note,l.created "createdAt",l.revoked "revokedAt",l.password<>'' "protected"`, key, bps))
-			c.auditWith("admin-link-speed-update", key, "success", M{
-				"before": cur.n("bytesPerSecond"),
-				"after":  bps,
-			})
-			return updated
-		}
 		if c.method == "DELETE" {
 			rev := require(c.one("update links l set revoked=coalesce(l.revoked,now()),token_cipher='' from files f where f.id=l.file and l.id=$1 returning l.id,f.owner,f.name", key))
 			c.rows("delete from challenges where purpose='unlock' and subject=$1", key)
@@ -223,9 +200,6 @@ func (c *request) admin(p []string) any {
 				if raw, ok := result["values"].(map[string]any); ok {
 					if _, hasCreate := raw["allowCreate"]; !hasCreate {
 						raw["allowCreate"] = linksAllowCreateDefault(linksCfg)
-					}
-					if _, hasAct := raw["monthlyAction"]; !hasAct {
-						raw["monthlyAction"] = linksMonthlyAction(linksCfg)
 					}
 					if _, hasF := raw["bundleMaxFiles"]; !hasF {
 						raw["bundleMaxFiles"] = maxF
@@ -311,9 +285,6 @@ func (c *request) admin(p []string) any {
 				if raw, ok := saved["values"].(map[string]any); ok {
 					if _, hasCreate := raw["allowCreate"]; !hasCreate {
 						raw["allowCreate"] = linksAllowCreateDefault(vals)
-					}
-					if _, hasAct := raw["monthlyAction"]; !hasAct {
-						raw["monthlyAction"] = linksMonthlyAction(vals)
 					}
 					if _, hasF := raw["bundleMaxFiles"]; !hasF {
 						raw["bundleMaxFiles"] = maxF
@@ -644,7 +615,7 @@ func (c *request) validateSettings(section string, v M, existing M) M {
 		}
 		if v.has("monthlyAction") {
 			act, ok := v["monthlyAction"].(string)
-			if !ok || (act != "reject" && act != "throttle") {
+			if !ok || act != "reject" {
 				bad()
 			}
 		}

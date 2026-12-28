@@ -14,7 +14,6 @@ export const settingLabels={
  intervalHours:'备份间隔（小时）|Backup interval (hours)|バックアップ間隔（時間）',
  retainDays:'保留天数|Retention (days)|保持日数',
  monthlyBytes:'按所有者月流量上限（0 不限）|Per-owner monthly traffic limit (0 = unlimited)|所有者ごとの月間転送量上限（0 は無制限）',
- monthlyAction:'月流量超额处理|Monthly traffic limit action|月間転送量超過時の動作',
  bytesPerSecond:'全站单连接限速（0 不限）|Site-wide per-connection speed limit (0 = unlimited)|サイト全体の接続速度上限（0 は無制限）',
  blockHotlink:'阻止外站引用|Block hotlinks|外部サイトからの参照を禁止',
  visitDays:'访问记录保留天数|Visit log retention (days)|アクセス記録の保持日数',
@@ -42,7 +41,6 @@ export const settingLabels={
   if(section==='auth'&&v.loginChallenge>v.loginLock)throw Error(t('触发验证的次数不能多于锁定次数。|Challenge before locking the account.|認証回数はロック回数以下にしてください。'))
   if(section==='links'){
    if(v.allowCreate!==undefined&&typeof v.allowCreate!=='boolean')throw Error(t('是否允许创建分享链接须为开关值。|Allow creating share links must be a boolean switch.|共有リンク作成許可はオン・オフで指定してください。'))
-   if(v.monthlyAction!==undefined&&v.monthlyAction!=='reject'&&v.monthlyAction!=='throttle')throw Error(t('月流量超额处理仅支持「拒绝下载」或「降速至 100 KB/s」。|Monthly limit action must be reject or throttle to 100 KB/s.|月間転送量超過時の動作は「拒否」または「100 KB/s に速度制限」のみ指定できます。'))
    if(v.bytesPerSecond!==undefined&&(!Number.isSafeInteger(v.bytesPerSecond)||v.bytesPerSecond<0))throw Error(t('单连接限速须为非负整数。|Speed limit must be a non-negative integer.|速度上限は 0 以上の整数で指定してください。'))
    if(v.monthlyBytes!==undefined&&(!Number.isSafeInteger(v.monthlyBytes)||v.monthlyBytes<0))throw Error(t('月流量上限须为非负整数。|Monthly traffic limit must be a non-negative integer.|月間転送量上限は 0 以上の整数で指定してください。'))
    if(v.defaultDays>v.maxDays)throw Error(t('默认天数不能超过最大天数。|Default duration exceeds the limit.|既定日数が上限を超えています。'))

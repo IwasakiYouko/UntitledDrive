@@ -11252,7 +11252,7 @@ func TestAdminShareCreationRestrictionScopeAndPrecedence(t *testing.T) {
 	}
 }
 
-func TestPublicLinkThrottlingAndMonthlyOverQuotaAction(t *testing.T) {
+func TestPublicLinkSiteThrottlingAndOwnerMonthlyLimit(t *testing.T) {
 	_, d := setupDriveFixture(t)
 	cookieSuper := seedUserSession(d, "lnk07-super", "superadmin", 64<<20)
 	cookieAdmin := seedUserSession(d, "lnk07-admin", "admin", 64<<20)
@@ -11260,23 +11260,12 @@ func TestPublicLinkThrottlingAndMonthlyOverQuotaAction(t *testing.T) {
 	cookieU2 := seedUserSession(d, "lnk07-u2", "user", 64<<20)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
-	// 1. Verify links_006.sql registered at storage_revision=18 and idempotent, and default monthlyAction="reject".
+	// 1. Verify links_006.sql registered at storage_revision=18 and idempotent.
 	if d.one("select v from storage_revision where v=18") == nil {
 		t.Fatal("expected storage_revision=18 for links_006.sql")
 	}
 	d.linksSchema()
 	cfgGet := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil))
-	cfgVals := M(cfgGet["values"].(map[string]any))
-	if cfgVals.s("monthlyAction") != "reject" {
-		t.Fatalf("expected default monthlyAction=reject, got %v", cfgVals["monthlyAction"])
-	}
-
-	// Conservative precedence helper sanity check (0 = inherit/unlimited; both > 0 -> stricter min; over-quota -> min(cur, 100KB/s)).
-	if effectiveLinkSpeed(0, 100000) != 100000 || effectiveLinkSpeed(80000, 0) != 80000 ||
-		effectiveLinkSpeed(80000, 200000) != 80000 || effectiveLinkSpeed(200000, 80000) != 80000 ||
-		applyOverQuotaSpeed(0) != 100000 || applyOverQuotaSpeed(250000) != 100000 || applyOverQuotaSpeed(50000) != 50000 {
-		t.Fatal("effectiveLinkSpeed / applyOverQuotaSpeed precedence invariant mismatch")
-	}
 
 	mkFile := func(cookie, parent, name string, data []byte) string {
 		b, ct := multipartBody(t, parent, name, data)
@@ -11295,43 +11284,36 @@ func TestPublicLinkThrottlingAndMonthlyOverQuotaAction(t *testing.T) {
 	}
 
 	payload40k := bytes.Repeat([]byte("S"), 40000)
-	payloadU2Mid := bytes.Repeat([]byte("M"), 56000)
+	payloadU2 := bytes.Repeat([]byte("M"), 24000)
 	f1 := mkFile(cookieU1, "", "single-40k.bin", payload40k)
-	f2 := mkFile(cookieU1, "", "fast-40k.bin", payload40k)
 	dir1 := mkFolder(cookieU1, "bundle-dir")
 	mkFile(cookieU1, dir1, "a.bin", bytes.Repeat([]byte("A"), 20000))
 	mkFile(cookieU1, dir1, "b.bin", bytes.Repeat([]byte("B"), 20000))
-	u2File := mkFile(cookieU2, "", "u2-mid-56k.bin", payloadU2Mid)
+	u2File := mkFile(cookieU2, "", "u2-24k.bin", payloadU2)
 
 	l1 := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieU1, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"direct":true,"maxDownloads":5}`, f1)), jsonHdr))
-	l2 := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieU1, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, f2)), jsonHdr))
 	lDir := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieU1, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"maxDownloads":5}`, dir1)), jsonHdr))
-	lRev := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieU1, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, f2)), jsonHdr))
-	if r := callDrive("DELETE", "/api/v1/links/"+lRev.s("id"), cookieU1, nil, nil); r.Code != 204 {
-		t.Fatalf("revoke helper link failed: %d", r.Code)
+
+	// 2. Preserved permission/validation boundaries; undecided per-link speed override and over-quota throttle are not enabled.
+	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieAdmin, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"bytesPerSecond":100000}}`, cfgGet.n("version"))), jsonHdr); r.Code != 403 {
+		t.Fatalf("regular admin PATCH /admin/settings/links expected 403, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"bytesPerSecond":-1}}`, cfgGet.n("version"))), jsonHdr); r.Code != 400 {
+		t.Fatalf("negative bytesPerSecond expected 400, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"monthlyAction":"throttle"}}`, cfgGet.n("version"))), jsonHdr); r.Code != 400 {
+		t.Fatalf("undecided monthlyAction=throttle must be rejected with 400, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/links/"+l1.s("id"), cookieSuper, strings.NewReader(`{"bytesPerSecond":100000}`), jsonHdr); r.Code == 200 {
+		t.Fatalf("undecided per-link speed endpoint must not succeed, got %d %s", r.Code, r.Body.String())
 	}
 
-	// 2. Validation and preserved permission boundaries.
-	if r := callDrive("PATCH", "/api/v1/admin/links/"+l1.s("id"), cookieAdmin, strings.NewReader(`{"bytesPerSecond":100000}`), jsonHdr); r.Code != 403 {
-		t.Fatalf("regular admin PATCH /admin/links speed expected 403, got %d", r.Code)
-	}
-	if r := callDrive("PATCH", "/api/v1/admin/links/"+l1.s("id"), cookieSuper, strings.NewReader(`{"bytesPerSecond":-1}`), jsonHdr); r.Code != 400 {
-		t.Fatalf("negative per-link speed expected 400, got %d", r.Code)
-	}
-	if r := callDrive("PATCH", "/api/v1/admin/links/"+lRev.s("id"), cookieSuper, strings.NewReader(`{"bytesPerSecond":100000}`), jsonHdr); r.Code != 410 {
-		t.Fatalf("revoked link speed update expected 410, got %d", r.Code)
-	}
-	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"monthlyAction":"slow"}}`, cfgGet.n("version"))), jsonHdr); r.Code != 400 {
-		t.Fatalf("invalid monthlyAction expected 400, got %d", r.Code)
-	}
-
-	// 3. Per-link speed limit (100 KB/s = 100,000 B/s) while site bytesPerSecond=0:
-	//    throttles both single-file direct link and folder ZIP bundle, leaving sibling link2 unthrottled.
-	if r := callDrive("PATCH", "/api/v1/admin/links/"+l1.s("id"), cookieSuper, strings.NewReader(`{"bytesPerSecond":100000}`), jsonHdr); r.Code != 200 {
-		t.Fatalf("set per-link speed on l1 failed: %d %s", r.Code, r.Body.String())
-	}
-	if r := callDrive("PATCH", "/api/v1/admin/links/"+lDir.s("id"), cookieSuper, strings.NewReader(`{"bytesPerSecond":100000}`), jsonHdr); r.Code != 200 {
-		t.Fatalf("set per-link speed on lDir failed: %d %s", r.Code, r.Body.String())
+	// 3. Site-wide speed limit (settings.links.bytesPerSecond=100000 B/s) throttles public direct single-file
+	//    and public folder ZIP bundle, sets X-Accel-Buffering: no, and leaves authenticated downloads unaffected.
+	ver := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil)).n("version")
+	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
+		`{"version":%d,"values":{"bytesPerSecond":100000,"monthlyBytes":0}}`, ver)), jsonHdr); r.Code != 200 {
+		t.Fatalf("set site bytesPerSecond failed: %d %s", r.Code, r.Body.String())
 	}
 
 	t0 := time.Now()
@@ -11344,49 +11326,41 @@ func TestPublicLinkThrottlingAndMonthlyOverQuotaAction(t *testing.T) {
 		t.Fatalf("throttled direct link expected X-Accel-Buffering: no, got %q", dRec.Header().Get("X-Accel-Buffering"))
 	}
 	dRate := float64(len(payload40k)) / dElapsed.Seconds()
-	t.Logf("per-link direct throttle: bytes=%d elapsed=%v rate=%.1f B/s limit=100000 B/s", len(payload40k), dElapsed, dRate)
+	t.Logf("site-wide direct throttle: bytes=%d elapsed=%v rate=%.1f B/s limit=100000 B/s", len(payload40k), dElapsed, dRate)
 	if dRate > 110000 || dRate < 20000 {
-		t.Fatalf("per-link direct throttle out of bounds: rate=%.1f B/s elapsed=%v", dRate, dElapsed)
+		t.Fatalf("site-wide direct throttle out of bounds: rate=%.1f B/s elapsed=%v", dRate, dElapsed)
 	}
 	if d.one("select downloads from links where id=$1", l1.s("id")).n("downloads") != 1 {
 		t.Fatal("direct link download must charge maxDownloads once")
 	}
 
-	// Sibling link2 has bytesPerSecond=0 and must remain unthrottled & intact.
-	if r := callDrive("GET", "/api/v1/public/"+l2.s("token")+"/download", "", nil, nil); r.Code != 200 || !bytes.Equal(r.Body.Bytes(), payload40k) {
-		t.Fatalf("unthrottled sibling link2 failed: code=%d len=%d", r.Code, r.Body.Len())
-	}
-
-	// Folder ZIP bundle with per-link speed limit 100 KB/s.
 	tZip := time.Now()
 	zRec := callDrive("GET", "/api/v1/public/"+lDir.s("token")+"/download", "", nil, nil)
 	zElapsed := time.Since(tZip)
 	if zRec.Code != 200 || zRec.Header().Get("Content-Type") != "application/zip" {
-		t.Fatalf("throttled per-link folder ZIP failed: %d %s", zRec.Code, zRec.Body.String())
+		t.Fatalf("throttled folder ZIP failed: %d %s", zRec.Code, zRec.Body.String())
+	}
+	if zRec.Header().Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("throttled folder ZIP expected X-Accel-Buffering: no, got %q", zRec.Header().Get("X-Accel-Buffering"))
 	}
 	zRate := float64(zRec.Body.Len()) / zElapsed.Seconds()
-	t.Logf("per-link ZIP throttle: bytes=%d elapsed=%v rate=%.1f B/s limit=100000 B/s", zRec.Body.Len(), zElapsed, zRate)
+	t.Logf("site-wide ZIP throttle: bytes=%d elapsed=%v rate=%.1f B/s limit=100000 B/s", zRec.Body.Len(), zElapsed, zRate)
 	if zRate > 110000 || zRate < 20000 {
-		t.Fatalf("per-link ZIP throttle out of bounds: rate=%.1f B/s elapsed=%v", zRate, zElapsed)
+		t.Fatalf("site-wide ZIP throttle out of bounds: rate=%.1f B/s elapsed=%v", zRate, zElapsed)
 	}
 	if zr, err := zip.NewReader(bytes.NewReader(zRec.Body.Bytes()), int64(zRec.Body.Len())); err != nil || len(zr.File) < 2 {
-		t.Fatalf("throttled per-link ZIP invalid: err=%v entries=%d", err, len(zr.File))
+		t.Fatalf("throttled folder ZIP invalid: err=%v entries=%d", err, len(zr.File))
 	}
 
-	// 4. Per-owner monthly traffic limit: u1 already used >120 KB across l1/l2/lDir.
-	//    Clear per-link limits, set monthlyBytes=50000 + monthlyAction="reject".
-	//    A brand-new u1 link l3 (0 bytes on l3 itself) must be rejected (429 traffic) with 0 downloads charged,
-	//    while u1's authenticated download & u2's public link remain unaffected.
-	for _, lid := range []string{l1.s("id"), lDir.s("id")} {
-		if r := callDrive("PATCH", "/api/v1/admin/links/"+lid, cookieSuper, strings.NewReader(`{"bytesPerSecond":0}`), jsonHdr); r.Code != 200 {
-			t.Fatalf("clear per-link speed %s failed: %d", lid, r.Code)
-		}
-	}
+	// 4. Per-owner monthly traffic accounting (LNK-07) + existing 429 reject behavior:
+	//    u1 already accumulated >80 KB across l1 and lDir. With monthlyBytes=50000, a brand-new u1 link l3
+	//    (0 bytes on l3 itself) is rejected with 429 traffic (0 downloads charged) and folder preflight rejects 429,
+	//    while u2 (different owner) and u1's own authenticated download remain unaffected.
 	l3 := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieU1, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"maxDownloads":5}`, f1)), jsonHdr))
-	ver := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil)).n("version")
+	ver = decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil)).n("version")
 	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
-		`{"version":%d,"values":{"bytesPerSecond":0,"monthlyBytes":50000,"monthlyAction":"reject"}}`, ver)), jsonHdr); r.Code != 200 {
-		t.Fatalf("set monthlyBytes reject mode failed: %d %s", r.Code, r.Body.String())
+		`{"version":%d,"values":{"bytesPerSecond":0,"monthlyBytes":50000}}`, ver)), jsonHdr); r.Code != 200 {
+		t.Fatalf("set monthlyBytes=50000 failed: %d %s", r.Code, r.Body.String())
 	}
 
 	rej := callDrive("GET", "/api/v1/public/"+l3.s("token")+"/download", "", nil, nil)
@@ -11397,71 +11371,23 @@ func TestPublicLinkThrottlingAndMonthlyOverQuotaAction(t *testing.T) {
 		t.Fatal("rejected 429 traffic download must not increment maxDownloads")
 	}
 	if r := callDrive("GET", "/api/v1/public/"+lDir.s("token")+"/download?queue=1", "", nil, nil); r.Code != 429 {
-		t.Fatalf("folder bundle preflight under reject mode expected 429, got %d %s", r.Code, r.Body.String())
+		t.Fatalf("folder bundle preflight under monthlyBytes expected 429, got %d %s", r.Code, r.Body.String())
 	}
-	// Authenticated owner personal download is unaffected by share traffic quota.
 	if r := callDrive("GET", "/api/v1/files/"+f1+"/download", cookieU1, nil, nil); r.Code != 200 || !bytes.Equal(r.Body.Bytes(), payload40k) {
 		t.Fatalf("authenticated personal download must be unaffected by share monthly limit, got %d", r.Code)
 	}
 
-	// 5. Switch monthlyAction="throttle" (LNK-07.2: throttle to 100 KB/s instead of rejecting):
-	//    u1's already-over-quota l3 and lDir now succeed (200) at <= 100 KB/s, charge downloads, and keep billing traffic.
-	ver = decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil)).n("version")
-	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
-		`{"version":%d,"values":{"monthlyAction":"throttle"}}`, ver)), jsonHdr); r.Code != 200 {
-		t.Fatalf("switch monthlyAction=throttle failed: %d %s", r.Code, r.Body.String())
+	// Owner u2 has independent monthly quota (0 -> 24 KB <= 50 KB succeeds; second download +24 KB -> 48 KB succeeds; third blocked mid-stream without exceeding 50 KB).
+	u2Link := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieU2, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"maxDownloads":5}`, u2File)), jsonHdr))
+	for i := 1; i <= 2; i++ {
+		if r := callDrive("GET", "/api/v1/public/"+u2Link.s("token")+"/download", "", nil, nil); r.Code != 200 || !bytes.Equal(r.Body.Bytes(), payloadU2) {
+			t.Fatalf("u2 download #%d within monthlyBytes expected 200, got %d len=%d", i, r.Code, r.Body.Len())
+		}
 	}
-
-	tOver := time.Now()
-	overRec := callDrive("GET", "/api/v1/public/"+l3.s("token")+"/download", "", nil, nil)
-	overElapsed := time.Since(tOver)
-	if overRec.Code != 200 || !bytes.Equal(overRec.Body.Bytes(), payload40k) {
-		t.Fatalf("over-quota throttle download expected 200 full payload, got %d len=%d", overRec.Code, overRec.Body.Len())
-	}
-	overRate := float64(len(payload40k)) / overElapsed.Seconds()
-	t.Logf("over-quota 100KB/s single file: bytes=%d elapsed=%v rate=%.1f B/s", len(payload40k), overElapsed, overRate)
-	if overRate > 110000 || overRate < 20000 {
-		t.Fatalf("over-quota 100KB/s single file out of bounds: rate=%.1f B/s elapsed=%v", overRate, overElapsed)
-	}
-	if d.one("select downloads from links where id=$1", l3.s("id")).n("downloads") != 1 {
-		t.Fatal("over-quota throttled download must charge maxDownloads once")
-	}
-	if d.one("select bytes from traffic where link=$1", l3.s("id")).n("bytes") < int64(len(payload40k)) {
-		t.Fatal("over-quota throttled download must continue billing monthly traffic")
-	}
-
-	// Folder ZIP bundle also succeeds under monthlyAction="throttle" at <= 100 KB/s.
-	tZipOver := time.Now()
-	zOverRec := callDrive("GET", "/api/v1/public/"+lDir.s("token")+"/download", "", nil, nil)
-	zOverElapsed := time.Since(tZipOver)
-	if zOverRec.Code != 200 || zOverRec.Header().Get("Content-Type") != "application/zip" {
-		t.Fatalf("over-quota throttled folder ZIP expected 200 zip, got %d %s", zOverRec.Code, zOverRec.Body.String())
-	}
-	zOverRate := float64(zOverRec.Body.Len()) / zOverElapsed.Seconds()
-	t.Logf("over-quota 100KB/s folder ZIP: bytes=%d elapsed=%v rate=%.1f B/s", zOverRec.Body.Len(), zOverElapsed, zOverRate)
-	if zOverRate > 110000 || zOverRate < 20000 {
-		t.Fatalf("over-quota 100KB/s folder ZIP out of bounds: rate=%.1f B/s elapsed=%v", zOverRate, zOverElapsed)
-	}
-
-	// 6. Mid-stream crossing under monthlyAction="throttle" for fresh owner u2:
-	//    monthlyBytes=16000, file=56000 B -> crosses quota after first 16 KiB, throttles remaining ~40 KB at 100 KB/s.
-	ver = decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil)).n("version")
-	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
-		`{"version":%d,"values":{"monthlyBytes":16000,"monthlyAction":"throttle"}}`, ver)), jsonHdr); r.Code != 200 {
-		t.Fatalf("set mid-stream throttle monthlyBytes failed: %d %s", r.Code, r.Body.String())
-	}
-	u2Link := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieU2, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"maxDownloads":3}`, u2File)), jsonHdr))
-	tMid := time.Now()
-	midRec := callDrive("GET", "/api/v1/public/"+u2Link.s("token")+"/download", "", nil, nil)
-	midElapsed := time.Since(tMid)
-	if midRec.Code != 200 || !bytes.Equal(midRec.Body.Bytes(), payloadU2Mid) {
-		t.Fatalf("mid-stream throttle download expected 200 intact 56KB, got %d len=%d", midRec.Code, midRec.Body.Len())
-	}
-	t.Logf("mid-stream quota crossing throttle: bytes=%d elapsed=%v", len(payloadU2Mid), midElapsed)
-	if midElapsed < 320*time.Millisecond {
-		t.Fatalf("mid-stream crossing must throttle remaining ~40KB at 100KB/s (>=320ms), got %v", midElapsed)
-	}
-	if d.one("select bytes from traffic where link=$1", u2Link.s("id")).n("bytes") < int64(len(payloadU2Mid)) {
-		t.Fatal("mid-stream throttled download must bill full transferred bytes")
+	u2Link2 := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieU2, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"maxDownloads":5}`, u2File)), jsonHdr))
+	_ = callDrive("GET", "/api/v1/public/"+u2Link2.s("token")+"/download", "", nil, nil)
+	u2ID := d.one("select id from users where username='lnk07-u2'").s("id")
+	if usedU2 := d.one("select coalesce(sum(bytes),0) b from traffic where owner=$1", u2ID).n("b"); usedU2 > 50000 {
+		t.Fatalf("owner u2 monthly traffic must not exceed monthlyBytes=50000, got %d", usedU2)
 	}
 }
