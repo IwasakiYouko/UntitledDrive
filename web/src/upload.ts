@@ -162,7 +162,7 @@ function sleep(ms:number,signal:AbortSignal):Promise<void>{
 }
 const transient503Codes=new Set(['busy','offline','pool_unavailable','mount','upload_storage','storage','database'])
 const completedToastText='该文件已完成上传，已保留在网盘中。|This file had already finished uploading and was kept.|このファイルはすでにアップロード完了しており、保持されています。'
-const unconfirmedCancelText='未能取消也未能确认上传已完成，已保留可恢复进度，请刷新核实或稍后重试。|Could not cancel or confirm completion. Recoverable progress is preserved; refresh to verify or retry later.|中止または完了を確認できませんでした。再開可能な進捗を保持しているため、更新して確認するか後で再試行してください。'
+const unconfirmedCancelText='未能取消也未能确认上传已完成，暂保留当前记录，请刷新核实或稍后重试。|Could not cancel or confirm completion. Keeping the local record for now; refresh to verify or retry later.|中止または完了を確認できませんでした。現在の記録を保持しています。更新して確認するか後で再試行してください。'
 const cancellingBusyText='该上传正在取消或核实状态，请稍候。|This upload is being cancelled or verified. Please wait.|このアップロードを中止または確認中です。しばらくお待ちください。'
 
 type SessionProbe={
@@ -295,15 +295,15 @@ function cancelFailureText(e:unknown,fromConflict=false):string{
   return t('登录状态已失效，请重新登录后再试。|Session expired. Sign in again and retry.|ログイン期限が切れました。再ログインしてください。')
  }
  if(e instanceof ApiError&&e.status===403){
-  return t('当前无权操作该上传会话，已保留可恢复进度，请刷新后确认。|No permission to modify this upload session. Recoverable progress is preserved; refresh to verify.|このアップロードを操作する権限がありません。再開可能な進捗を保持しています。更新して確認してください。')
+  return t('当前无权操作该上传会话，暂未确认状态，请刷新后核实。|No permission to modify this upload session; status could not be confirmed. Refresh to verify.|このアップロードを操作する権限がないため状態を確認できませんでした。更新して確認してください。')
  }
  if(e instanceof ApiError&&e.status===503&&(e.code==='authorization_required'||e.code==='profile')){
-  return t('存储服务需要管理员恢复授权或配置，未能确认上传状态，已保留可恢复进度。|Storage service requires administrator recovery. Upload status could not be confirmed; recoverable progress is preserved.|ストレージの復旧または再承認が必要です。状態を確認できないため進捗を保持しています。')
+  return t('服务器存储暂时不可用，未能确认上传状态，请稍后重试或联系管理员确认。|Server storage is temporarily unavailable so upload status could not be confirmed. Retry later or contact an administrator.|サーバーのストレージが一時的に利用できないため状態を確認できませんでした。後で再試行するか管理者に確認してください。')
  }
  if(fromConflict||(e instanceof ApiError&&e.status===409)){
   return t(unconfirmedCancelText)
  }
- return t('未能取消服务端上传，已保留可恢复进度，请稍后重试或刷新核实。|Could not cancel the server upload. Recoverable progress is preserved; retry later or refresh to verify.|サーバー上のアップロードを中止できませんでした。再開可能な進捗を保持しているため、後で再試行するか更新して確認してください。')
+ return t('未能取消服务端上传，暂未确认最终状态，请稍后重试或刷新核实。|Could not cancel the server upload; final status could not be confirmed. Retry later or refresh to verify.|サーバー上のアップロードを中止できず最終状態を確認できませんでした。後で再試行するか更新して確認してください。')
 }
 async function deleteOrVerifyUpload(path:string,tus:boolean,expectedSize?:number):Promise<CancelUploadResult>{
  const headers=tusHeadersFor(tus)
@@ -362,7 +362,7 @@ function retryWaitMs(e:unknown,attempt:number,notBefore:number):number{
 function waitRetryText(sec:number,step:number):string{
  if(lang()==='en')return `↻ Connection or storage temporarily unavailable. Checking server offset and retrying in ${sec}s (${step}/${maxRetries})…`
  if(lang()==='ja')return `↻ 接続またはストレージが一時的に利用できません。${sec}秒後にサーバー位置を確認して再試行します（${step}/${maxRetries}）…`
- return `↻ 网络、代理或存储暂时不可用，将在 ${sec} 秒后核对服务端进度并重试（${step}/${maxRetries}）…`
+ return `↻ 网络或存储暂时不可用，将在 ${sec} 秒后核对服务端进度并重试（${step}/${maxRetries}）…`
 }
 function describeUploadError(e:unknown,hasSession:boolean):{text:string;kind:'expired'|'auth'|'capacity'|'conflict'|'transient'|'other'}{
  if(e instanceof ApiError){
@@ -378,31 +378,52 @@ function describeUploadError(e:unknown,hasSession:boolean):{text:string;kind:'ex
   if(e.status===403){
    return {kind:'auth',text:t('当前目标目录已无写入权限，可取消本次上传或在恢复权限后重试。|Write access to this folder was revoked. Cancel or retry after permission is restored.|このフォルダへの書き込み権限がありません。中止するか権限の復旧後に再試行してください。')}
   }
+  if(e.status===413){
+   return {
+    kind:'other',
+    text:t(hasSession
+     ?'本次上传数据超出允许范围或服务端限制。可尝试重试核对进度，或取消后重新上传。|This upload chunk exceeded the allowed size or server limit. Retry to check progress, or cancel and upload again.|送信データが許容範囲またはサーバー上限を超えました。再試行して進捗を確認するか、中止して再アップロードしてください。'
+     :'本次上传超出当前允许大小（可能受空间配额、服务器可用存储或单次上传限制影响，暂无法进一步区分）。请核对文件大小与可用空间，或联系管理员确认后再尝试重试。|This upload exceeded the allowed size (which may be due to account quota, available server storage, or a request size limit). Check the file size and available space, or contact an administrator before retrying.|このアップロードは現在の許容サイズを超えています（アカウント容量・サーバーの空き容量・リクエストサイズ上限のいずれかによるもので、詳細を判別できませんでした）。ファイルサイズや空き容量を確認するか、管理者へ確認してから再試行してください。')
+   }
+  }
   if(e.status===503&&(e.code==='authorization_required'||e.code==='profile')){
    return {
     kind:'auth',
     text:t(hasSession
-     ?'存储服务需要管理员恢复授权或配置，当前断点已保留；待恢复后点击重试将按服务端进度继续，也可取消。|Storage service requires administrator recovery. Your progress is preserved; retry once restored or cancel.|ストレージの復旧または再承認が必要です。進捗は保持されています。復旧後に再試行するか中止してください。'
-     :'存储服务当前需要管理员恢复授权或配置，请联系管理员处理后再重试。|Storage service requires administrator recovery. Contact an administrator before retrying.|ストレージの復旧または再承認が必要です。管理者に連絡してから再試行してください。')
+     ?'服务器存储当前暂时不可写入或暂不可用（非您的个人配额问题）。可先取消本次上传，或联系管理员处理后再尝试重试（若会话仍有效将尝试继续，过期则需重新上传）。|Server storage is currently unavailable or not writable (not your personal quota). Cancel now or contact an administrator before retrying (if the session is still valid it will try to continue; otherwise upload again).|サーバーのストレージは現在利用できないか書き込み不可です（個人容量の問題ではありません）。中止するか、管理者へ連絡してから再試行してください（セッションが有効であれば続行を試み、期限切れの場合は再アップロードが必要です）。'
+     :'服务器存储当前暂时不可写入或暂不可用（非您的个人配额问题），请联系管理员处理后再尝试重试。|Server storage is currently unavailable or not writable (not your personal quota). Contact an administrator before retrying.|サーバーのストレージは現在利用できないか書き込み不可です（個人容量の問題ではありません）。管理者へ連絡してから再試行してください。')
    }
   }
   if(e.status===503&&e.code==='readonly'){
    return {
     kind:'other',
     text:t(hasSession
-     ?'目标存储当前为只读状态，当前断点已保留；待管理员恢复写入后点击重试将继续上传，也可取消。|Target storage is currently read-only. Your progress is preserved; retry after an administrator restores write access, or cancel.|保存先ストレージは現在読み取り専用です。進捗は保持されています。書き込み復旧後に再試行するか中止してください。'
-     :'目标存储当前为只读状态，请联系管理员处理后再重试。|Target storage is currently read-only. Contact an administrator before retrying.|保存先ストレージは現在読み取り専用です。管理者に連絡してから再試行してください。')
+     ?'服务器存储当前处于只读状态，暂时不可写入（非您的个人配额问题，删除个人文件无法解决）。可先取消本次上传，或待管理员恢复写入后再尝试重试（若会话仍有效将尝试继续，过期则需重新上传）。|Server storage is currently read-only and cannot accept writes (not your personal quota; deleting your files will not resolve this). Cancel now or retry after an administrator restores write access (if the session is still valid it will try to continue; otherwise upload again).|サーバーのストレージは現在読み取り専用で書き込めません（個人容量の問題ではなく、ファイル削除では解消しません）。中止するか、管理者が書き込みを復旧した後に再試行してください（セッションが有効であれば続行を試み、期限切れの場合は再アップロードが必要です）。'
+     :'服务器存储当前处于只读状态，暂时不可写入（非您的个人配额问题，删除个人文件无法解决），请联系管理员处理后再尝试重试。|Server storage is currently read-only and cannot accept writes (not your personal quota; deleting your files will not resolve this). Contact an administrator before retrying.|サーバーのストレージは現在読み取り専用で書き込めません（個人容量の問題ではなく、ファイル削除では解消しません）。管理者へ連絡してから再試行してください。')
    }
   }
   if(e.status===507&&e.code==='quota'){
-   return {kind:'capacity',text:t('您的个人存储配额不足，请清理文件或回收站后再重试。|Your personal quota is full. Free up space or empty Trash, then retry.|個人容量の上限に達しています。不要なファイルやゴミ箱を整理してから再試行してください。')}
+   return {
+    kind:'capacity',
+    text:t(hasSession
+     ?'目标空间配额不足（若上传至他人共享文件夹，则受文件夹所有者配额限制）。如为个人空间，可彻底删除不需要的文件、清空回收站、清理历史版本或取消其他未完成上传后再尝试重试（仅移入回收站不会释放配额；若会话仍有效将尝试继续，过期则需重新上传），也可取消本次上传。|Destination account quota is insufficient (for a shared folder, the folder owner’s quota applies). For your own space, permanently delete unneeded files, empty Trash, clear old versions, or cancel other unfinished uploads before retrying (moving to Trash alone does not free quota; if the session is still valid it will try to continue, otherwise upload again), or cancel now.|保存先アカウントの容量上限に達しています（共有フォルダの場合はフォルダ所有者の容量が適用されます）。ご自身の領域であれば、不要なファイルの完全削除・ゴミ箱を空にする・履歴バージョンの整理・他の未完了アップロードの中止を行ってから再試行してください（ゴミ箱への移動だけでは空きません。セッションが有効であれば続行を試み、期限切れの場合は再アップロードが必要です）。中止することもできます。'
+     :'目标空间配额不足（若上传至他人共享文件夹，则受文件夹所有者配额限制）。如为个人空间，可彻底删除不需要的文件、清空回收站、清理历史版本或取消未完成上传后再尝试重试（仅移入回收站不会释放配额）。|Destination account quota is insufficient (for a shared folder, the folder owner’s quota applies). For your own space, permanently delete unneeded files, empty Trash, clear old versions, or cancel unfinished uploads before retrying (moving files to Trash alone does not free quota).|保存先アカウントの容量上限に達しています（共有フォルダの場合はフォルダ所有者の容量が適用されます）。ご自身の領域であれば、不要なファイルの完全削除・ゴミ箱を空にする・履歴バージョンの整理・未完了アップロードの中止を行ってから再試行してください（ゴミ箱へ移動しただけでは空きません）。')
+   }
+  }
+  if(e.status===507&&e.code==='capacity'){
+   return {
+    kind:'capacity',
+    text:t(hasSession
+     ?'服务器存储暂无可写空间（并非您的个人配额用完）；删除个人文件不一定能立即恢复上传。可先取消本次上传，或联系管理员处理后再尝试重试（若会话仍有效将尝试继续，过期则需重新上传）。|Server storage currently has no writable space (this is not your personal quota). Deleting your own files may not restore uploads immediately. Cancel now or contact an administrator before retrying (if the session is still valid it will try to continue; otherwise upload again).|サーバーのストレージに書き込み可能な空き容量がありません（個人容量の上限ではありません）。ご自身のファイルを削除しても直ちに回復しない場合があります。中止するか、管理者へ連絡してから再試行してください（セッションが有効であれば続行を試み、期限切れの場合は再アップロードが必要です）。'
+     :'服务器存储暂无可写空间（并非您的个人配额用完）；删除个人文件不一定能立即恢复上传，请联系管理员处理后再尝试重试。|Server storage currently has no writable space (this is not your personal quota). Deleting your own files may not restore uploads immediately; contact an administrator before retrying.|サーバーのストレージに書き込み可能な空き容量がありません（個人容量の上限ではありません）。ご自身のファイルを削除しても直ちに回復しない場合があるため、管理者へ連絡してから再試行してください。')
+   }
   }
   if(e.status===507){
    return {
     kind:'capacity',
     text:t(hasSession
-     ?'服务器可用存储空间不足，请联系管理员处理后再重试（当前断点已保留）。|Server storage space is full. Contact an administrator before retrying (your progress is preserved).|サーバーの空き容量が不足しています。管理者に連絡してから再試行してください（進捗は保持されます）。'
-     :'服务器可用存储空间不足，请联系管理员处理后再重试。|Server storage space is full. Contact an administrator before retrying.|サーバーの空き容量が不足しています。管理者に連絡してから再試行してください。')
+     ?'存储空间不足，暂无法确认是账号空间配额还是服务器存储空间已满。请先核对可用空间或联系管理员确认后再尝试重试（若会话仍有效将尝试继续，过期则需重新上传），也可先取消本次上传。|Insufficient storage space, and the server did not specify whether an account quota or server storage limit was reached. Check your available space or contact an administrator before retrying (if the session is still valid it will try to continue; otherwise upload again), or cancel now.|ストレージ容量が不足しています（アカウント容量上限かサーバー側容量不足かを判別できませんでした）。空き容量を確認するか管理者へ確認してから再試行してください（有効なセッションであれば続行を試み、期限切れの場合は再アップロードが必要です）。中止することもできます。'
+     :'存储空间不足，暂无法确认是账号空间配额还是服务器存储空间已满。请先核对可用空间，或联系管理员确认后再尝试重试。|Insufficient storage space, and the server did not specify whether an account quota or server storage limit was reached. Check your available space or contact an administrator before retrying.|ストレージ容量が不足しています（アカウント容量上限かサーバー側容量不足かを判別できませんでした）。空き容量を確認するか、管理者へ確認してから再試行してください。')
    }
   }
   if(e.status===429&&e.code==='uploads'){
@@ -415,25 +436,33 @@ function describeUploadError(e:unknown,hasSession:boolean):{text:string;kind:'ex
    const waitSec=e.retryAfterMs!==undefined&&e.retryAfterMs>0?Math.ceil(e.retryAfterMs/1000):0
    if(waitSec>0){
     const msg=lang()==='en'
-     ?`Server or storage is busy. Retry after ${waitSec}s${hasSession?' (progress is preserved and will align with server offset)':''}.`
+     ?`Server or storage is busy. Retry after ${waitSec}s${hasSession?' (if the session is still valid it will check server progress first)':''}.`
      :lang()==='ja'
-      ?`サーバーまたはストレージが混み合っています。${waitSec}秒後に再試行してください${hasSession?'（サーバー位置に合わせて再開します）':''}。`
-      :`服务或存储暂时繁忙，请在 ${waitSec} 秒后重试${hasSession?'（已保留断点，重试将先按服务端进度对齐）':''}。`
+      ?`サーバーまたはストレージが混み合っています。${waitSec}秒後に再試行してください${hasSession?'（セッションが有効であればサーバー位置を確認して続行を試みます）':''}。`
+      :`服务或存储暂时繁忙，请在 ${waitSec} 秒后尝试重试${hasSession?'（若会话仍有效将先核对服务端进度）':''}。`
     return {kind:'transient',text:msg}
    }
    if(e.status===503&&!e.code){
     return {
      kind:'other',
      text:t(hasSession
-      ?'服务、代理或存储当前不可用（未能确认具体原因），已保留当前断点；请稍后或联系管理员确认后点击重试，将先按服务端进度续传。|Service, proxy, or storage is unavailable (details unavailable). Progress is preserved; retry after confirming availability to align with server offset.|サービス・プロキシまたはストレージが利用できません（詳細不明）。進捗は保持されています。復旧確認後に再試行するとサーバー位置から再開します。'
-      :'服务、代理或存储当前不可用（未能确认具体原因），请稍后或联系管理员确认后重试。|Service, proxy, or storage is unavailable (details unavailable). Retry later or contact an administrator.|サービス・プロキシまたはストレージが利用できません（詳細不明）。後で再試行するか管理者に確認してください。')
+      ?'服务或存储当前暂时不可用（未能确认具体原因）。请稍后或联系管理员确认后再尝试重试（若会话仍有效将尝试继续，过期则需重新上传），也可先取消本次上传。|Service or storage is currently unavailable (exact reason unavailable). Retry later or after confirming with an administrator (if the session is still valid it will try to continue; otherwise upload again), or cancel now.|サービスまたはストレージが現在利用できません（詳細不明）。後で、または管理者に確認してから再試行してください（有効なセッションであれば続行を試み、期限切れの場合は再アップロードが必要です）。中止することもできます。'
+      :'服务或存储当前暂时不可用（未能确认具体原因），请稍后重试或联系管理员确认。|Service or storage is currently unavailable (exact reason unavailable). Retry later or contact an administrator.|サービスまたはストレージが現在利用できません（詳細不明）。後で再試行するか管理者に確認してください。')
+    }
+   }
+   if(e.status===503&&(e.code==='pool_unavailable'||e.code==='offline'||e.code==='mount'||e.code==='upload_storage'||e.code==='storage')){
+    return {
+     kind:'transient',
+     text:t(hasSession
+      ?'服务器存储暂时不可写入或暂不可用（非您的个人配额问题，删除个人文件无法解决）。请稍后或联系管理员确认后再尝试重试（若会话仍有效将尝试继续，过期则需重新上传），也可先取消本次上传。|Server storage is temporarily unavailable or not writable (not your personal quota; deleting personal files will not resolve this). Retry later or after confirming with an administrator (if the session is still valid it will try to continue; otherwise upload again), or cancel now.|サーバーのストレージが一時的に利用できないか書き込み不可です（個人容量の問題ではなく、ファイル削除では解消しません）。しばらくしてから、または管理者に確認のうえ再試行してください（有効なセッションであれば続行を試み、期限切れの場合は再アップロードが必要です）。中止することもできます。'
+      :'服务器存储暂时不可写入或暂不可用（非您的个人配额问题，删除个人文件无法解决），请稍后重试；如持续出现请联系管理员。|Server storage is temporarily unavailable or not writable (not your personal quota; deleting personal files will not resolve this). Retry later, or contact an administrator if it persists.|サーバーのストレージが一時的に利用できないか書き込み不可です（個人容量の問題ではなく、ファイル削除では解消しません）。しばらくしてから再試行するか、続く場合は管理者へ連絡してください。')
     }
    }
    return {
     kind:'transient',
     text:t(hasSession
-     ?'代理、网络或存储暂时不可用，已保留当前断点；恢复后点击重试将先按服务端进度续传，不会从头重传。|Proxy, network, or storage is temporarily unavailable. Progress is preserved; Retry aligns with server offset.|プロキシ・ネットワークまたはストレージが一時的に利用できません。進捗は保持され、再試行時にサーバー位置から再開します。'
-     :'代理、网络或存储暂时不可用，请稍后重试。|Proxy, network, or storage is temporarily unavailable. Retry later.|プロキシ・ネットワークまたはストレージが一時的に利用できません。しばらくしてから再試行してください。')
+     ?'网络、服务或存储暂时不可用。恢复后点击重试将先核对服务端进度（若会话仍有效则继续上传，过期则需重新上传），也可取消本次上传。|Network, service, or storage is temporarily unavailable. Retrying checks server progress first (continues if the session is still valid; otherwise upload again), or cancel now.|ネットワーク・サービスまたはストレージが一時的に利用できません。再試行時にサーバー位置を確認し、有効なセッションであれば続行します（期限切れの場合は再アップロードが必要です）。中止することもできます。'
+     :'网络、服务或存储暂时不可用，请稍后重试。|Network, service, or storage is temporarily unavailable. Retry later.|ネットワーク・サービスまたはストレージが一時的に利用できません。しばらくしてから再試行してください。')
    }
   }
  }
@@ -441,8 +470,8 @@ function describeUploadError(e:unknown,hasSession:boolean):{text:string;kind:'ex
   return {
    kind:'transient',
    text:t(hasSession
-    ?'网络或代理连接中断，已保留当前断点；恢复后点击重试将先按服务端进度续传。|Connection interrupted. Progress is preserved; Retry will align with server offset once reconnected.|接続が中断されました。進捗は保持され、復旧後の再試行でサーバー位置から再開します。'
-    :'网络或代理连接中断，请检查网络后重试。|Connection interrupted. Check your network and retry.|接続が中断されました。ネットワークを確認して再試行してください。')
+    ?'网络连接中断。恢复后点击重试将先核对服务端进度（若会话仍有效则继续上传，过期则需重新上传），也可取消本次上传。|Connection interrupted. Retrying checks server progress first (continues if the session is still valid; otherwise upload again), or cancel now.|接続が中断されました。復旧後に再試行するとサーバー位置を確認し、有効なセッションであれば続行します（期限切れの場合は再アップロードが必要です）。中止することもできます。'
+    :'网络连接中断，请检查网络后重试。|Connection interrupted. Check your network and retry.|接続が中断されました。ネットワークを確認して再試行してください。')
   }
  }
  return {kind:'other',text:message(e)}
@@ -626,7 +655,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     const retryBtn=taskBtn(retryLabel,()=>{if(alive(seq))return run()})
     gateRetryButton(retryBtn,seq,()=>{
      setStatus(t(session
-      ?'↻ 等待时间已到，可点击“重试”按服务端进度续传。|↻ Wait elapsed. Click Retry to align with server offset and resume.|↻ 待機時間が経過しました。「再試行」でサーバー位置から再開できます。'
+      ?'↻ 等待时间已到，可点击“重试”核对服务端进度并尝试继续上传。|↻ Wait elapsed. Click Retry to check server progress and try to continue.|↻ 待機時間が経過しました。「再試行」でサーバー位置を確認し続行を試みられます。'
       :'↻ 等待时间已到，可点击“重试”。|↻ Wait elapsed. Click Retry.|↻ 待機時間が経過しました。「再試行」できます。'))
     })
     actions.push(retryBtn)
@@ -747,7 +776,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    onOnline:()=>{
     if(!waitingOnline||running||paused||cancelling||resolving||cancelled||!line.isConnected||Date.now()<retryNotBefore)return
     setStatus(t(session
-     ?'↻ 网络已恢复，点击“重试”将先核对服务端进度并续传。|↻ Network restored. Click Retry to align with server offset and resume.|↻ ネットワークが復旧しました。「再試行」でサーバー位置から再開できます。'
+     ?'↻ 网络已恢复，点击“重试”将先核对服务端进度，若会话仍有效则继续上传。|↻ Network restored. Click Retry to check server progress and continue if the session is still valid.|↻ ネットワークが復旧しました。「再試行」でサーバー位置を確認し、セッションが有効であれば続行します。'
      :'↻ 网络已恢复，可点击“重试”继续上传。|↻ Network restored. Click Retry to upload.|↻ ネットワークが復旧しました。「再試行」で続行できます。'))
    },
    sessionId:uploadId,
