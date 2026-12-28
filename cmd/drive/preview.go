@@ -49,11 +49,12 @@ var (
 	bundlePerRequesterLimit       = 1
 	bundleKeepaliveInterval       = 15 * time.Second
 
-	bundleMu      sync.Mutex
-	bundleActive  = 0
-	bundleByKey   = map[string]int{}
-	bundleQueue   []*bundleWaiter
-	bundleTickets = map[string]*bundleTicket{}
+	bundleMu             sync.Mutex
+	bundleActive         = 0
+	bundleByKey          = map[string]int{}
+	bundleQueue          []*bundleWaiter
+	bundleTickets        = map[string]*bundleTicket{}
+	beforeBundleFileCopy func(ctx context.Context, isPublic bool, fileID string)
 )
 
 func parsePositiveSettingInt(raw any) (int64, bool) {
@@ -746,6 +747,10 @@ func (c *request) serveBundleQueueSSE(p []string, pf bundlePreflightInfo) {
 		pf = fresh
 	}
 
+	if c.r.Context().Err() != nil {
+		rel()
+		return
+	}
 	tk := bundleIssueTicket(pf, rel)
 	defer bundleRevokeTicket(tk.id)
 
@@ -1323,6 +1328,9 @@ func (c *request) bundle(f M) any {
 		return nil
 	}
 	for _, m := range rows {
+		if c.r != nil && c.r.Context().Err() != nil {
+			fail(499, "cancelled", "请求已取消")
+		}
 		if m.s("kind") == "file" && m.s("pool") != "" {
 			src := c.open(m)
 			src.Close()
@@ -1378,6 +1386,13 @@ func (c *request) bundle(f M) any {
 				if c.one("select id from tree where id=$1 and $2=any(ids) and not trashed and blob=$3", m.s("id"), f.s("id"), m.s("blob")) == nil {
 					ok = false
 					break
+				}
+				if beforeBundleFileCopy != nil {
+					beforeBundleFileCopy(c.r.Context(), c.link != "", m.s("id"))
+					if c.r != nil && c.r.Context().Err() != nil {
+						ok = false
+						break
+					}
 				}
 				if err := c.copyBundleFile(w, m); err != nil {
 					ok = false

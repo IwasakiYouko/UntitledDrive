@@ -24,8 +24,13 @@ function formatDecimalBytes(n:number){
 export function downloadFolderBundle(apiPath:string,filename:string,folderName:string):Promise<void>{
  return new Promise<void>(resolve=>{
   let settled=false,started=false,finished=false
+  let activeReader:{cancel():Promise<void>}|null=null
   const finish=()=>{if(!settled){settled=true;resolve()}}
   const ctrl=new AbortController()
+  const abortQueue=()=>{
+   ctrl.abort()
+   if(activeReader){const rd=activeReader;activeReader=null;void rd.cancel().catch(()=>{})}
+  }
   const meta=h('p','muted wrap',t('正在检查打包内容并获取下载槽位…|Checking folder contents and requesting a ZIP slot…|フォルダ内容を確認してスロットを取得しています…'))
   meta.setAttribute('aria-live','polite')
   const statusEl=h('p','wrap','')
@@ -35,15 +40,17 @@ export function downloadFolderBundle(apiPath:string,filename:string,folderName:s
   errEl.role='alert'
   errEl.hidden=true
   const noticeEl=hint('打包下载（ZIP 流）不支持断点续传，开始后请保持网络稳定。|Folder ZIP download streams directly without resume support; please keep your connection stable once started.|フォルダZIPダウンロードは再開（レジューム）非対応です。開始後は通信を安定した状態に保ってください。')
-  const cancelBtn=btn('取消排队|Cancel|キャンセル',()=>{ctrl.abort();d.close()},'outline')
+  const cancelBtn=btn('取消排队|Cancel|キャンセル',()=>{abortQueue();d.close()},'outline')
   const closeBtn=btn(closeText,()=>d.close(),'primary')
   closeBtn.hidden=true
   const d=modal('打包下载|Folder ZIP download|フォルダZIPダウンロード',h('strong','wrap',folderName),meta,statusEl,errEl,noticeEl,row(cancelBtn,closeBtn))
-  const onLeave=()=>{if(!started){ctrl.abort();d.close()}}
+  const onLeave=()=>{if(!started){abortQueue();d.close()}}
   window.addEventListener('hashchange',onLeave)
+  window.addEventListener('pagehide',onLeave)
   d.addEventListener('close',()=>{
    window.removeEventListener('hashchange',onLeave)
-   if(!started)ctrl.abort()
+   window.removeEventListener('pagehide',onLeave)
+   if(!started)abortQueue()
    finish()
   })
   const showError=(msg:string)=>{
@@ -136,6 +143,8 @@ export function downloadFolderBundle(apiPath:string,filename:string,folderName:s
      return
     }
     const reader=r.body.getReader(),dec=new TextDecoder()
+    activeReader=reader
+    if(ctrl.signal.aborted){abortQueue();return}
     let buf=''
     while(true){
      const {done:eof,value}=await reader.read()
@@ -155,10 +164,12 @@ export function downloadFolderBundle(apiPath:string,filename:string,folderName:s
      }
      if(eof)break
     }
+    if(activeReader===reader)activeReader=null
     if(!finished&&!ctrl.signal.aborted){
      showError(t('排队连接已中断，请重试。|Queue connection closed unexpectedly. Please try again.|待機接続が切断されました。再試行してください。'))
     }
    }catch(e){
+    activeReader=null
     if(ctrl.signal.aborted)return
     showError(formatBundleErr(e))
    }

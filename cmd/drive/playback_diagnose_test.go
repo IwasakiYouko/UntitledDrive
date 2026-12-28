@@ -10052,3 +10052,428 @@ func TestConversionInFlightTempLimitAbortAndIsolation(t *testing.T) {
 	}
 	assertIsolated("in-flight office")
 }
+
+func TestBundleQueueDisconnectHandoffAuthAndPublic(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	cookieSuper := seedUserSession(d, "bq-super", "superadmin", 64<<20)
+	cookieU1 := seedUserSession(d, "bq-u1", "user", 64<<20)
+	cookieU2 := seedUserSession(d, "bq-u2", "user", 64<<20)
+	cookieU3 := seedUserSession(d, "bq-u3", "user", 64<<20)
+
+	mkFolderWithFiles := func(cookie, folderName string, payloadA, payloadB []byte) (dirID, fileAID string) {
+		fr := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":"","name":%q}`, folderName)), jsonHdr)
+		if fr.Code != 200 {
+			t.Fatalf("create folder %s: %d %s", folderName, fr.Code, fr.Body.String())
+		}
+		dirID = decodeJSON(t, fr).s("id")
+		for idx, item := range []struct {
+			name string
+			data []byte
+		}{{"a.bin", payloadA}, {"b.bin", payloadB}} {
+			body, ct := multipartBody(t, dirID, item.name, item.data)
+			up := callDrive("POST", "/api/v1/files", cookie, body, map[string]string{"Content-Type": ct})
+			if up.Code != 200 {
+				t.Fatalf("upload %s/%s: %d %s", folderName, item.name, up.Code, up.Body.String())
+			}
+			if idx == 0 {
+				fileAID = decodeJSON(t, up).s("id")
+			}
+		}
+		return dirID, fileAID
+	}
+
+	dir1, u1FileA := mkFolderWithFiles(cookieU1, "auth-pack-1", bytes.Repeat([]byte("1"), 65536), bytes.Repeat([]byte("2"), 65536))
+	dir2, _ := mkFolderWithFiles(cookieU2, "auth-pack-2", []byte("u2-alpha"), []byte("u2-beta"))
+	dir3, _ := mkFolderWithFiles(cookieU3, "auth-pack-3", []byte("u3-alpha"), []byte("u3-beta"))
+
+	mkLink := func(capCount int) (string, string) {
+		body := fmt.Sprintf(`{"fileId":%q}`, dir1)
+		if capCount > 0 {
+			body = fmt.Sprintf(`{"fileId":%q,"maxDownloads":%d}`, dir1, capCount)
+		}
+		r := callDrive("POST", "/api/v1/links", cookieU1, strings.NewReader(body), jsonHdr)
+		if r.Code != 200 {
+			t.Fatalf("create link: %d %s", r.Code, r.Body.String())
+		}
+		m := decodeJSON(t, r)
+		return m.s("id"), m.s("token")
+	}
+	setSpeed := func(bps int64) {
+		cur := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil))
+		r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"bytesPerSecond":%d}}`, int(cur.n("version")), bps)), jsonHdr)
+		if r.Code != 200 {
+			t.Fatalf("set bytesPerSecond=%d: %d %s", bps, r.Code, r.Body.String())
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(serve))
+	defer srv.Close()
+	origOrigin := os.Getenv("DRIVE_ORIGIN")
+	_ = os.Setenv("DRIVE_ORIGIN", srv.URL)
+	defer os.Setenv("DRIVE_ORIGIN", origOrigin)
+
+	type streamOut struct {
+		status int
+		body   []byte
+	}
+	startHTTPStream := func(reqPath, cookie string) (context.CancelFunc, <-chan streamOut) {
+		ctx, cancel := context.WithCancel(context.Background())
+		out := make(chan streamOut, 1)
+		go func() {
+			defer close(out)
+			req, err := http.NewRequestWithContext(ctx, "GET", srv.URL+reqPath, nil)
+			if err != nil {
+				return
+			}
+			if cookie != "" {
+				req.Header.Set("Cookie", cookie)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return
+			}
+			var buf bytes.Buffer
+			_, _ = io.Copy(&buf, resp.Body)
+			resp.Body.Close()
+			out <- streamOut{status: resp.StatusCode, body: buf.Bytes()}
+		}()
+		return cancel, out
+	}
+	httpGetSync := func(reqPath, cookie string) (int, []byte) {
+		req, err := http.NewRequest("GET", srv.URL+reqPath, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cookie != "" {
+			req.Header.Set("Cookie", cookie)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", reqPath, err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read %s: %v", reqPath, err)
+		}
+		return resp.StatusCode, b
+	}
+	waitBundleState := func(wantActive, wantQueued int) {
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			bundleMu.Lock()
+			a, q := bundleActive, len(bundleQueue)
+			bundleMu.Unlock()
+			if a == wantActive && q == wantQueued {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		bundleMu.Lock()
+		a, q := bundleActive, len(bundleQueue)
+		bundleMu.Unlock()
+		t.Fatalf("bundle state mismatch: got active=%d queued=%d, want active=%d queued=%d", a, q, wantActive, wantQueued)
+	}
+	waitSSE := func(ch <-chan sseEvent, want string) M {
+		deadline := time.After(4 * time.Second)
+		for {
+			select {
+			case ev, ok := <-ch:
+				if !ok {
+					t.Fatalf("SSE closed before %q", want)
+				}
+				if ev.event == want {
+					return M(decode([]byte(ev.data)).(map[string]any))
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for SSE event %q", want)
+			}
+		}
+	}
+	assertValidZIP := func(b []byte, label string) {
+		zr, err := zip.NewReader(bytes.NewReader(b), int64(len(b)))
+		if err != nil {
+			t.Fatalf("%s expected valid ZIP, err=%v len=%d", label, err, len(b))
+		}
+		files := 0
+		for _, zf := range zr.File {
+			if !strings.HasSuffix(zf.Name, "/") {
+				files++
+			}
+		}
+		if files != 2 {
+			t.Fatalf("%s expected 2 files in ZIP, got %d", label, files)
+		}
+	}
+	linkCounts := func(lid string) (downloads, visits int64) {
+		downloads = d.one("select downloads from links where id=$1", lid).n("downloads")
+		visits = d.one("select count(*) n from visits where link=$1 and action='download'", lid).n("n")
+		return downloads, visits
+	}
+
+	// Hook pauses only authenticated u1's active stream inside c.after() until client disconnects.
+	origHook := beforeBundleFileCopy
+	defer func() { beforeBundleFileCopy = origHook }()
+	u1InStream := make(chan struct{}, 2)
+	beforeBundleFileCopy = func(ctx context.Context, isPublic bool, fileID string) {
+		if !isPublic && fileID == u1FileA {
+			select {
+			case u1InStream <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+		}
+	}
+
+	idA, tokA := mkLink(0)
+	idB, tokB := mkLink(0)
+	idC, tokC := mkLink(1)
+	idD, tokD := mkLink(1)
+	idE, tokE := mkLink(0)
+	idF, tokF := mkLink(0)
+
+	waitDownloads := func(lid string, want int64) {
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			if dl, _ := linkCounts(lid); dl == want {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		dl, vis := linkCounts(lid)
+		t.Fatalf("timed out waiting for link %s downloads=%d (got dl=%d vis=%d)", lid, want, dl, vis)
+	}
+
+	// Saturate all 3 global slots: 1 authenticated stream (u1) + 2 slow public streams (lA, lB).
+	setSpeed(8192)
+	cancelU1, doneU1 := startHTTPStream("/api/v1/files/"+dir1+"/download", cookieU1)
+	select {
+	case <-u1InStream:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for authenticated u1 stream to enter c.after")
+	}
+	cancelA, doneA := startHTTPStream("/api/v1/public/"+tokA+"/download", "")
+	cancelB, doneB := startHTTPStream("/api/v1/public/"+tokB+"/download", "")
+	defer func() {
+		cancelU1()
+		cancelA()
+		cancelB()
+		<-doneU1
+		<-doneA
+		<-doneB
+	}()
+	waitBundleState(3, 0)
+	waitDownloads(idA, 1)
+	waitDownloads(idB, 1)
+
+	// 1. Active cancel & page-close while queued (auth SSE, public direct GET, auth SSE, public SSE):
+	//    cancelling/closing pos 1 (u2 auth SSE) & pos 2 (lC public direct GET) shifts pos 3/4 -> pos 1/2 with 0 charges.
+	chU2, respU2, cancelU2 := startSSEClient(t, srv.URL, "/api/v1/files/"+dir2+"/download?queue=1", cookieU2, "")
+	defer cancelU2()
+	if respU2.StatusCode != 200 {
+		t.Fatalf("u2 auth SSE expected 200, got %d", respU2.StatusCode)
+	}
+	_ = waitSSE(chU2, "info")
+	if q := waitSSE(chU2, "queue"); q.n("position") != 1 || q.n("queueLength") != 1 {
+		t.Fatalf("u2 expected pos 1/1, got %v", q)
+	}
+
+	cancelDirectC, doneDirectC := startHTTPStream("/api/v1/public/"+tokC+"/download", "")
+	defer cancelDirectC()
+	waitBundleState(3, 2)
+
+	chU3, respU3, cancelU3 := startSSEClient(t, srv.URL, "/api/v1/files/"+dir3+"/download?queue=1", cookieU3, "")
+	defer cancelU3()
+	if respU3.StatusCode != 200 {
+		t.Fatalf("u3 auth SSE expected 200, got %d", respU3.StatusCode)
+	}
+	_ = waitSSE(chU3, "info")
+	if q := waitSSE(chU3, "queue"); q.n("position") != 3 || q.n("queueLength") != 3 {
+		t.Fatalf("u3 expected pos 3/3, got %v", q)
+	}
+
+	chD, respD, cancelD := startSSEClient(t, srv.URL, "/api/v1/public/"+tokD+"/download?queue=1", "", "")
+	defer cancelD()
+	if respD.StatusCode != 200 {
+		t.Fatalf("lD public SSE expected 200, got %d", respD.StatusCode)
+	}
+	_ = waitSSE(chD, "info")
+	if q := waitSSE(chD, "queue"); q.n("position") != 4 || q.n("queueLength") != 4 {
+		t.Fatalf("lD expected pos 4/4, got %v", q)
+	}
+
+	// Disconnect u2 (auth SSE active cancel) and lC (public direct GET page-close while waiting).
+	cancelU2()
+	cancelDirectC()
+	<-doneDirectC
+	waitBundleState(3, 2)
+	if dlC, visC := linkCounts(idC); dlC != 0 || visC != 0 {
+		t.Fatalf("disconnected queued public direct GET lC must charge 0 downloads & 0 visits, got dl=%d vis=%d", dlC, visC)
+	}
+	// Drain queue position updates on u3 and lD until they reflect 1/2 and 2/2.
+	waitPos := func(ch <-chan sseEvent, wantPos, wantLen int64, label string) {
+		deadline := time.After(4 * time.Second)
+		for {
+			select {
+			case ev, ok := <-ch:
+				if !ok {
+					t.Fatalf("%s SSE closed waiting for pos %d/%d", label, wantPos, wantLen)
+				}
+				if ev.event == "queue" {
+					q := M(decode([]byte(ev.data)).(map[string]any))
+					if q.n("position") == wantPos && q.n("queueLength") == wantLen {
+						return
+					}
+				}
+			case <-deadline:
+				t.Fatalf("%s timed out waiting for pos %d/%d", label, wantPos, wantLen)
+			}
+		}
+	}
+	waitPos(chU3, 1, 2, "u3")
+	waitPos(chD, 2, 2, "lD")
+
+	// 2. Client disconnects AFTER obtaining a slot via event: ready (unclaimed bundleTicket):
+	//    both auth (u3) and public (lD) release slot immediately, invalidate ticket (409), charge 0,
+	//    and auto-promote the next queued waiter who completes a valid ZIP download.
+	cancelA()
+	<-doneA
+	readyU3 := waitSSE(chU3, "ready")
+	tkU3 := readyU3.s("ticket")
+	if tkU3 == "" {
+		t.Fatalf("u3 expected ready ticket, got %v", readyU3)
+	}
+	// Disconnect u3 BEFORE claiming tkU3 -> lD (public SSE behind u3) must immediately promote.
+	cancelU3()
+	readyD := waitSSE(chD, "ready")
+	tkD := readyD.s("ticket")
+	if tkD == "" {
+		t.Fatalf("lD expected promotion after u3 unclaimed disconnect, got %v", readyD)
+	}
+	if stBad, _ := httpGetSync("/api/v1/files/"+dir3+"/download?bundleTicket="+url.QueryEscape(tkU3), cookieU3); stBad != 409 {
+		t.Fatalf("revoked unclaimed auth ticket expected 409, got %d", stBad)
+	}
+
+	// Enqueue u2 (auth SSE) behind lD while lD holds unclaimed tkD, then disconnect lD before claim.
+	chU2Next, respU2Next, cancelU2Next := startSSEClient(t, srv.URL, "/api/v1/files/"+dir2+"/download?queue=1", cookieU2, "")
+	defer cancelU2Next()
+	if respU2Next.StatusCode != 200 {
+		t.Fatalf("u2 next SSE expected 200, got %d", respU2Next.StatusCode)
+	}
+	_ = waitSSE(chU2Next, "info")
+	_ = waitSSE(chU2Next, "queue")
+	waitBundleState(3, 1)
+
+	cancelD()
+	readyU2Next := waitSSE(chU2Next, "ready")
+	tkU2Next := readyU2Next.s("ticket")
+	if tkU2Next == "" {
+		t.Fatalf("u2 expected promotion after lD unclaimed disconnect, got %v", readyU2Next)
+	}
+	if dlD, visD := linkCounts(idD); dlD != 0 || visD != 0 {
+		t.Fatalf("unclaimed public ticket disconnect lD must charge 0 downloads & 0 visits, got dl=%d vis=%d", dlD, visD)
+	}
+	if stBadD, _ := httpGetSync("/api/v1/public/"+tokD+"/download?bundleTicket="+url.QueryEscape(tkD), ""); stBadD != 409 {
+		t.Fatalf("revoked unclaimed public ticket expected 409, got %d", stBadD)
+	}
+	stU2, zipU2 := httpGetSync("/api/v1/files/"+dir2+"/download?bundleTicket="+url.QueryEscape(tkU2Next), cookieU2)
+	if stU2 != 200 {
+		t.Fatalf("u2 promoted after unclaimed public disconnect expected 200, got %d %s", stU2, string(zipU2))
+	}
+	assertValidZIP(zipU2, "u2 promoted after unclaimed public ticket disconnect")
+	_ = waitSSE(chU2Next, "started")
+	waitBundleState(2, 0)
+
+	// 3a. Authenticated stream u1 disconnects mid-stream -> queued public lD promotes, downloads valid ZIP, charges exact 1 download.
+	cancelE, doneE := startHTTPStream("/api/v1/public/"+tokE+"/download", "")
+	defer func() {
+		cancelE()
+		<-doneE
+	}()
+	waitBundleState(3, 0)
+	waitDownloads(idE, 1)
+
+	chD2, respD2, cancelD2 := startSSEClient(t, srv.URL, "/api/v1/public/"+tokD+"/download?queue=1", "", "")
+	defer cancelD2()
+	if respD2.StatusCode != 200 {
+		t.Fatalf("lD2 SSE expected 200, got %d", respD2.StatusCode)
+	}
+	_ = waitSSE(chD2, "info")
+	_ = waitSSE(chD2, "queue")
+	waitBundleState(3, 1)
+
+	setSpeed(0)
+	cancelU1()
+	resU1 := <-doneU1
+	if _, err := zip.NewReader(bytes.NewReader(resU1.body), int64(len(resU1.body))); err == nil {
+		t.Fatal("disconnected auth u1 ZIP stream must not emit a valid Central Directory")
+	}
+	readyD2 := waitSSE(chD2, "ready")
+	stD2, zipD2 := httpGetSync("/api/v1/public/"+tokD+"/download?bundleTicket="+url.QueryEscape(readyD2.s("ticket")), "")
+	if stD2 != 200 {
+		t.Fatalf("public lD2 promoted after auth u1 mid-stream disconnect expected 200, got %d %s", stD2, string(zipD2))
+	}
+	assertValidZIP(zipD2, "public lD2 promoted after auth mid-stream disconnect")
+	_ = waitSSE(chD2, "started")
+	if dlD, visD := linkCounts(idD); dlD != 1 || visD != 1 {
+		t.Fatalf("public lD2 expected exact 1 download & 1 visit after successful promoted download, got dl=%d vis=%d", dlD, visD)
+	}
+	waitBundleState(2, 0)
+
+	// 3b. Re-saturate 3rd slot with slow public lF, queue auth u3, then disconnect public lB mid-stream ->
+	//     auth u3 auto-promotes & downloads valid ZIP while lB retains its existing 1 started charge (unchanged policy).
+	setSpeed(8192)
+	cancelF, doneF := startHTTPStream("/api/v1/public/"+tokF+"/download", "")
+	defer func() {
+		cancelF()
+		<-doneF
+	}()
+	waitBundleState(3, 0)
+	waitDownloads(idF, 1)
+
+	chU3Next, respU3Next, cancelU3Next := startSSEClient(t, srv.URL, "/api/v1/files/"+dir3+"/download?queue=1", cookieU3, "")
+	defer cancelU3Next()
+	if respU3Next.StatusCode != 200 {
+		t.Fatalf("u3 next SSE expected 200, got %d", respU3Next.StatusCode)
+	}
+	_ = waitSSE(chU3Next, "info")
+	_ = waitSSE(chU3Next, "queue")
+	waitBundleState(3, 1)
+
+	setSpeed(0)
+	cancelB()
+	resB := <-doneB
+	if _, err := zip.NewReader(bytes.NewReader(resB.body), int64(len(resB.body))); err == nil {
+		t.Fatal("disconnected public lB ZIP stream must not emit a valid Central Directory")
+	}
+	if dlB, _ := linkCounts(idB); dlB != 1 {
+		t.Fatalf("started public lB stream expected existing single download charge (1), got %d", dlB)
+	}
+	if dlA, _ := linkCounts(idA); dlA != 1 {
+		t.Fatalf("started public lA stream expected existing single download charge (1), got %d", dlA)
+	}
+	readyU3Next := waitSSE(chU3Next, "ready")
+	stU3, zipU3 := httpGetSync("/api/v1/files/"+dir3+"/download?bundleTicket="+url.QueryEscape(readyU3Next.s("ticket")), cookieU3)
+	if stU3 != 200 {
+		t.Fatalf("auth u3 promoted after public lB mid-stream disconnect expected 200, got %d %s", stU3, string(zipU3))
+	}
+	assertValidZIP(zipU3, "auth u3 promoted after public mid-stream disconnect")
+	_ = waitSSE(chU3Next, "started")
+
+	cancelE()
+	cancelF()
+	<-doneE
+	<-doneF
+	waitBundleState(0, 0)
+	bundleMu.Lock()
+	la, lk, lq, lt := bundleActive, len(bundleByKey), len(bundleQueue), len(bundleTickets)
+	bundleMu.Unlock()
+	if la != 0 || lk != 0 || lq != 0 || lt != 0 {
+		t.Fatalf("bundle coordinator leaked state after disconnect handoffs: active=%d keys=%d queue=%d tickets=%d", la, lk, lq, lt)
+	}
+}
