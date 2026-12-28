@@ -369,10 +369,13 @@ func (d *db) probePool(pool string) string {
 	}
 	return d.probeLocal(pool)
 }
-func (d *db) registerPool(key, name, driver string, budget, weight int64) {
+func (d *db) registerPool(key, name, driver string, budget, weight int64, onDirCreated func()) {
 	d.checkPool("default", true)
 	if driver == "local" {
 		d.addPool(key, name, budget, weight)
+		if onDirCreated != nil {
+			onDirCreated()
+		}
 		return
 	}
 	ref, ok := strings.CutPrefix(driver, "profile-")
@@ -388,6 +391,9 @@ func (d *db) registerPool(key, name, driver string, budget, weight int64) {
 	}
 	d.probeRemote(p)
 	d.addPool(key, name, budget, weight)
+	if onDirCreated != nil {
+		onDirCreated()
+	}
 	d.rows("update pools set driver=$1,profile=$2,endpoint_id=$3 where id=$4", p.Driver, ref, p.identity(), key)
 	f, e := bulk.Open(key + "/.drive")
 	must(e)

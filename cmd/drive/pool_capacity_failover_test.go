@@ -3045,3 +3045,334 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		}
 	})
 }
+
+func TestNonDefaultActivePoolRestartResidualSentinelGuard(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "nd-sup", "superadmin", 64<<20)
+	pinnedCookie := seedUserSession(d, "nd-pin", "user", 64<<20)
+	unpinnedCookie := seedUserSession(d, "nd-any", "user", 64<<20)
+	stateDir := filepath.Join(root, "postgres", "state")
+	bulkRoot := filepath.Join(root, "postgres", "bulk")
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	const (
+		hddBad  = "nd-hdd-bad"
+		hddSym  = "nd-hdd-sym"
+		hddSame = "nd-hdd-same"
+		hddRO   = "nd-hdd-ro"
+		hddDrop = "nd-hdd-drop"
+	)
+
+	prevStat := statPoolFS
+	savedTok := token
+	t.Cleanup(func() {
+		statPoolFS = prevStat
+		token = savedTok
+		clearObservedDefaultMount()
+		for _, pid := range []string{hddBad, hddSym, hddSame, hddRO, hddDrop} {
+			clearObservedSeparateMount(pid)
+		}
+	})
+
+	d.addPool(hddBad, "Unmounted Residual Sentinel", 0, 1)
+	d.addPool(hddSym, "Unmounted Symlink Sentinel", 0, 1)
+	d.addPool(hddSame, "Legal Same Disk Pool", 0, 1)
+	d.addPool(hddRO, "Legal Readonly Pool", 0, 1)
+	d.rows("update pools set status='readonly' where id=$1", hddRO)
+
+	badMarker := d.one("select marker from pools where id=$1", hddBad).s("marker")
+	symMarker := d.one("select marker from pools where id=$1", hddSym).s("marker")
+
+	// Simulate HDD unmounted at restart with residual old .drive + parent files in BULK_DIR/hddBad.
+	badDir := filepath.Join(bulkRoot, hddBad)
+	badSentinel := filepath.Join(badDir, ".drive")
+	badKeepFile := filepath.Join(badDir, "parent-keep.dat")
+	badPacksDir := filepath.Join(badDir, "packs")
+	badKeepPack := filepath.Join(badPacksDir, "keep-pack")
+	if err := os.WriteFile(badSentinel, []byte("stale-other-pool-marker"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badKeepFile, []byte("parent-residual-data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(badPacksDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badKeepPack, []byte("parent-residual-pack"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate symlink .drive pointing to a valid marker file outside bulkRoot (must still be rejected).
+	symDir := filepath.Join(bulkRoot, hddSym)
+	symSentinel := filepath.Join(symDir, ".drive")
+	symTarget := filepath.Join(root, "external-valid-marker")
+	if err := os.WriteFile(symTarget, []byte(symMarker), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(symSentinel); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(symTarget, symSentinel); err != nil {
+		t.Fatal(err)
+	}
+
+	assertBadResidualUntouched := func(stage string) {
+		t.Helper()
+		ents, err := os.ReadDir(badDir)
+		if err != nil {
+			t.Fatalf("%s: ReadDir(hddBad): %v", stage, err)
+		}
+		names := make([]string, 0, len(ents))
+		for _, e := range ents {
+			names = append(names, e.Name())
+		}
+		if strings.Join(names, ",") != ".drive,packs,parent-keep.dat" {
+			t.Fatalf("%s: hddBad entries mutated: got %v", stage, names)
+		}
+		if got, err := os.ReadFile(badSentinel); err != nil || string(got) != "stale-other-pool-marker" {
+			t.Fatalf("%s: hddBad/.drive mutated: err=%v got=%q", stage, err, string(got))
+		}
+		if got, err := os.ReadFile(badKeepFile); err != nil || string(got) != "parent-residual-data" {
+			t.Fatalf("%s: hddBad/parent-keep.dat mutated: err=%v got=%q", stage, err, string(got))
+		}
+		pEnts, err := os.ReadDir(badPacksDir)
+		if err != nil || len(pEnts) != 1 || pEnts[0].Name() != "keep-pack" {
+			t.Fatalf("%s: hddBad/packs mutated: err=%v ents=%v", stage, err, pEnts)
+		}
+		if got, err := os.ReadFile(badKeepPack); err != nil || string(got) != "parent-residual-pack" {
+			t.Fatalf("%s: hddBad/packs/keep-pack mutated: err=%v got=%q", stage, err, string(got))
+		}
+	}
+	assertSymResidualUntouched := func(stage string) {
+		t.Helper()
+		info, err := os.Lstat(symSentinel)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("%s: hddSym/.drive symlink mutated: err=%v mode=%v", stage, err, info)
+		}
+		if got, err := os.ReadFile(symTarget); err != nil || string(got) != symMarker {
+			t.Fatalf("%s: symlink target mutated: err=%v got=%q", stage, err, string(got))
+		}
+	}
+
+	bulkDev, defDev, dropDev := uint64(101), uint64(101), uint64(505)
+	statPoolFS = func(path string) (fsStats, error) {
+		switch filepath.Base(path) {
+		case "default":
+			return fsStats{dev: defDev, free: 500 << 20, rawWritable: 400 << 20}, nil
+		case hddDrop:
+			return fsStats{dev: dropDev, free: 500 << 20, rawWritable: 400 << 20}, nil
+		default:
+			return fsStats{dev: bulkDev, free: 500 << 20, rawWritable: 400 << 20}, nil
+		}
+	}
+
+	// 1. Clean restart on installed DB: startup succeeds, non-default pools with residual/symlink .drive stay untouched.
+	clearObservedDefaultMount()
+	for _, pid := range []string{hddBad, hddSym, hddSame, hddRO} {
+		clearObservedSeparateMount(pid)
+	}
+	runStartupBootstrap(stateDir)
+	assertBadResidualUntouched("after restart")
+	assertSymResidualUntouched("after restart")
+
+	// 2. Pool snapshot reports hddBad/hddSym offline, hddSame writable same_fs_as_bulk, hddRO readonly.
+	snap := decodeJSON(t, callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil))
+	for _, pid := range []string{hddBad, hddSym} {
+		it := findPoolItem(t, snap, pid)
+		if it.b("sentinelOk") || it.b("canWrite") || it.s("effectiveStatus") != "unavailable" || it.s("unavailableReason") != "offline" {
+			t.Fatalf("expected %s unavailable/offline with sentinelOk=false: %v", pid, it)
+		}
+	}
+	if it := findPoolItem(t, snap, hddSame); it.s("mountStatus") != "same_fs_as_bulk" || !it.b("sentinelOk") || !it.b("canWrite") {
+		t.Fatalf("legal same-disk pool must remain writable: %v", it)
+	}
+	if it := findPoolItem(t, snap, hddRO); !it.b("sentinelOk") || it.s("effectiveStatus") != "readonly" || it.b("canWrite") {
+		t.Fatalf("readonly pool status mismatch: %v", it)
+	}
+
+	// 3. Uploads, in-flight resume/complete, active probe, replicate/migrate, staging & GC must all refuse hddBad/hddSym without touching parent disk.
+	if r := callDrive("PATCH", "/api/v1/admin/users/nd-pin", superCookie, strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, hddBad)), jsonHdr); r.Code != 200 {
+		t.Fatalf("pin user to hddBad: %d %s", r.Code, r.Body.String())
+	}
+	mb, mct := multipartBody(t, "", "blocked.txt", []byte("must-not-land-on-parent"))
+	if r := callDrive("POST", "/api/v1/files", pinnedCookie, mb, map[string]string{"Content-Type": mct}); r.Code != 503 || !strings.Contains(r.Body.String(), `"pool_unavailable"`) {
+		t.Fatalf("multipart upload to hddBad expected 503 pool_unavailable, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/upload/tus", pinnedCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "16",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "blocked-tus.bin"}),
+	}); r.Code != 503 || !strings.Contains(r.Body.String(), `"pool_unavailable"`) {
+		t.Fatalf("tus create to hddBad expected 503 pool_unavailable, got %d %s", r.Code, r.Body.String())
+	}
+	// Pre-restart in-flight tus upload bound to hddBad must fail 503 offline on HEAD/PATCH/complete.
+	d.rows(`insert into uploads(id,uid,owner,parent,name,pool,size,pos,conflict,expires,deadline,tus)
+		values('up-pre-bad','nd-pin','nd-pin','','inflight.bin',$1,16,0,'',now()+interval '1 hour',now()+interval '1 day',true)`, hddBad)
+	if r := callDrive("HEAD", "/api/upload/tus/up-pre-bad", pinnedCookie, nil, map[string]string{"Tus-Resumable": "1.0.0"}); r.Code != 503 || !strings.Contains(r.Body.String(), `"offline"`) {
+		t.Fatalf("in-flight HEAD on hddBad expected 503 offline, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PATCH", "/api/upload/tus/up-pre-bad", pinnedCookie, bytes.NewReader([]byte("0123456789abcdef")), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+	}); r.Code != 503 || !strings.Contains(r.Body.String(), `"offline"`) {
+		t.Fatalf("in-flight PATCH on hddBad expected 503 offline, got %d %s", r.Code, r.Body.String())
+	}
+	d.rows("delete from uploads where id='up-pre-bad'")
+
+	// Active probes on hddBad & hddSym fail 503 offline without creating .probe-*.
+	for _, pid := range []string{hddBad, hddSym} {
+		if r := callDrive("POST", "/api/v1/admin/pools/"+pid+"/probe", superCookie, nil, nil); r.Code != 503 || !strings.Contains(r.Body.String(), `"offline"`) {
+			t.Fatalf("probe %s expected 503 offline, got %d %s", pid, r.Code, r.Body.String())
+		}
+	}
+
+	// Unpinned upload succeeds on a healthy pool (never hddBad/hddSym).
+	okBody, okCT := multipartBody(t, "", "healthy.txt", []byte("healthy-pool-data"))
+	okUp := callDrive("POST", "/api/v1/files", unpinnedCookie, okBody, map[string]string{"Content-Type": okCT})
+	if okUp.Code != 200 {
+		t.Fatalf("unpinned upload expected 200, got %d %s", okUp.Code, okUp.Body.String())
+	}
+	okFileID := decodeJSON(t, okUp).s("id")
+	okPool := d.one("select pool from tree where id=$1", okFileID).s("pool")
+	if okPool == hddBad || okPool == hddSym {
+		t.Fatalf("unpinned upload must never select offline pool, got %q", okPool)
+	}
+
+	// Queue replicate/migrate targeting hddBad fails 503 offline; pre-queued job fails cleanly on runJob without writing to hddBad.
+	if r := callDrive("POST", "/api/v1/admin/pools/"+okPool+"/replicate", superCookie, strings.NewReader(fmt.Sprintf(`{"targetId":%q}`, hddBad)), jsonHdr); r.Code != 503 || !strings.Contains(r.Body.String(), `"offline"`) {
+		t.Fatalf("replicate -> hddBad expected 503 offline, got %d %s", r.Code, r.Body.String())
+	}
+	d.rows("insert into jobs(id,kind,source,target,status,tracked) values('job-pre-bad','replicate',$1,$2,'queued',true)", okPool, hddBad)
+	d.rows("BEGIN")
+	d.runJob()
+	d.rows("COMMIT")
+	if st := d.one("select status from jobs where id='job-pre-bad'").s("status"); st != "failed" {
+		t.Fatalf("pre-queued job targeting hddBad expected failed, got %q", st)
+	}
+	d.rows("delete from jobs where id='job-pre-bad'")
+
+	// Background cleanStaging, collectGarbage, and post-commit unlinkPacks must all skip hddBad and keep parent files intact.
+	d.rows("insert into packed_staging(pool,blob) values($1,'parent-keep.dat')", hddBad)
+	d.rows("insert into garbage(pool,object,eligible) values($1,'parent-keep.dat',now()-interval '1 minute')", hddBad)
+	d.rows("insert into packs(id,pool,bytes,dead,sealed) values('keep-pack',$1,64,64,true)", hddBad)
+	d.cleanStaging()
+	d.collectGarbage()
+	unlinkPacks([]packRef{{pool: hddBad, pack: "keep-pack", marker: badMarker}})
+	if d.one("select blob from packed_staging where pool=$1 and blob='parent-keep.dat'", hddBad) == nil ||
+		d.one("select object from garbage where pool=$1 and object='parent-keep.dat'", hddBad) == nil ||
+		d.one("select id from packs where pool=$1 and id='keep-pack'", hddBad) == nil {
+		t.Fatal("GC/staging cleanup must retain DB ledgers for sentinel-mismatched pool")
+	}
+	assertBadResidualUntouched("after uploads/probe/job/gc/unlinkPacks")
+	assertSymResidualUntouched("after probe")
+
+	// 4. DELETE /admin/pools on hddBad/hddSym:
+	//    - With empty pack row still present: MUST fail 503 offline without touching parent disk or deleting rows.
+	//    - Once pack/staging/garbage rows are gone: DB retirement returns 204 (no permanent block) while cleanupRetiredPoolDir
+	//      skips disk deletion and preserves residual .drive, parent files, and mountpoint directory unchanged.
+	d.rows("delete from packed_staging where pool=$1", hddBad)
+	d.rows("delete from garbage where pool=$1", hddBad)
+	d.rows("update users set pool=null where id='nd-pin'")
+	if r := callDrive("DELETE", "/api/v1/admin/pools/"+hddBad, superCookie, nil, nil); r.Code != 503 || !strings.Contains(r.Body.String(), `"offline"`) {
+		t.Fatalf("DELETE hddBad with registered empty pack expected 503 offline, got %d %s", r.Code, r.Body.String())
+	}
+	if d.one("select id from pools where id=$1", hddBad) == nil || d.one("select id from packs where pool=$1 and id='keep-pack'", hddBad) == nil {
+		t.Fatal("rejected DELETE with empty pack must preserve pools and packs rows")
+	}
+	assertBadResidualUntouched("after rejected DELETE with empty pack")
+
+	d.rows("delete from packs where pool=$1", hddBad)
+	if r := callDrive("DELETE", "/api/v1/admin/pools/"+hddBad, superCookie, nil, nil); r.Code != 204 {
+		t.Fatalf("DELETE empty hddBad expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	assertBadResidualUntouched("after DELETE empty hddBad")
+
+	if r := callDrive("DELETE", "/api/v1/admin/pools/"+hddSym, superCookie, nil, nil); r.Code != 204 {
+		t.Fatalf("DELETE empty hddSym expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	assertSymResidualUntouched("after DELETE empty hddSym")
+
+	// 5. Runtime mount_lost (even with an identical .drive copy on parent disk): DELETE + unlinkPacks preserve parent dir & .drive.
+	d.addPool(hddDrop, "Runtime Mount Lost Pool", 0, 1)
+	dropMarker := d.one("select marker from pools where id=$1", hddDrop).s("marker")
+	dropPacksDir := filepath.Join(bulkRoot, hddDrop, "packs")
+	dropPackFile := filepath.Join(dropPacksDir, "drop-pack")
+	if err := os.MkdirAll(dropPacksDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dropPackFile, []byte("parent-drop-pack"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d.observeLocalPoolsAtStartup() // records hddDrop as separate_fs (dev=505 != bulkDev=101)
+	dropDev = 101                  // unmount back to parent FS with identical .drive still present!
+
+	d.rows("insert into packs(id,pool,bytes,dead,sealed) values('drop-pack',$1,64,64,true)", hddDrop)
+	unlinkPacks([]packRef{{pool: hddDrop, pack: "drop-pack", marker: dropMarker}})
+	if _, err := os.Stat(dropPackFile); err != nil {
+		t.Fatalf("unlinkPacks on mount_lost pool must preserve pack file, err=%v", err)
+	}
+	if r := callDrive("DELETE", "/api/v1/admin/pools/"+hddDrop, superCookie, nil, nil); r.Code != 503 || !strings.Contains(r.Body.String(), `"mount"`) {
+		t.Fatalf("DELETE mount_lost hddDrop with empty pack expected 503 mount, got %d %s", r.Code, r.Body.String())
+	}
+	d.rows("delete from packs where pool=$1", hddDrop)
+	if r := callDrive("DELETE", "/api/v1/admin/pools/"+hddDrop, superCookie, nil, nil); r.Code != 204 {
+		t.Fatalf("DELETE empty mount_lost hddDrop expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	if got, err := os.ReadFile(filepath.Join(bulkRoot, hddDrop, ".drive")); err != nil || string(got) != dropMarker {
+		t.Fatalf("DELETE mount_lost hddDrop must preserve parent .drive, err=%v got=%q", err, string(got))
+	}
+	if got, err := os.ReadFile(dropPackFile); err != nil || string(got) != "parent-drop-pack" {
+		t.Fatalf("DELETE mount_lost hddDrop must preserve parent pack file, err=%v got=%q", err, string(got))
+	}
+
+	// 6. Pool registration rollback must NOT remove a pre-existing directory/old .drive when addPool rejects 409 pool_dir_exists.
+	preDir := filepath.Join(bulkRoot, "preexist-pool")
+	preSentinel := filepath.Join(preDir, ".drive")
+	if err := os.MkdirAll(preDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(preSentinel, []byte("keep-preexisting-sentinel"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	createdCalled := false
+	if p, ok := catchProblem(func() {
+		d.registerPool("preexist-pool", "Preexist", "local", 0, 1, func() { createdCalled = true })
+	}); !ok || p.status != 409 || p.code != "pool_dir_exists" {
+		t.Fatalf("registerPool over existing dir expected 409 pool_dir_exists, got ok=%v %+v", ok, p)
+	}
+	if createdCalled {
+		t.Fatal("onDirCreated rollback hook must not fire when addPool rejects existing dir")
+	}
+	if got, err := os.ReadFile(preSentinel); err != nil || string(got) != "keep-preexisting-sentinel" {
+		t.Fatalf("pre-existing .drive must stay untouched after 409 pool_dir_exists, err=%v got=%q", err, string(got))
+	}
+
+	// 7. Legal same-disk pool (hddSame) and readonly pool (hddRO) keep normal behavior; healthy retirement removes dir cleanly.
+	if r := callDrive("PATCH", "/api/v1/admin/users/nd-pin", superCookie, strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, hddSame)), jsonHdr); r.Code != 200 {
+		t.Fatalf("pin user to hddSame: %d %s", r.Code, r.Body.String())
+	}
+	sameData := []byte("same-disk-pool-ok")
+	sb, sct := multipartBody(t, "", "same.txt", sameData)
+	sUp := callDrive("POST", "/api/v1/files", pinnedCookie, sb, map[string]string{"Content-Type": sct})
+	if sUp.Code != 200 {
+		t.Fatalf("upload to legal same-disk pool failed: %d %s", sUp.Code, sUp.Body.String())
+	}
+	sFileID := decodeJSON(t, sUp).s("id")
+	if d.one("select pool from tree where id=$1", sFileID).s("pool") != hddSame {
+		t.Fatalf("expected file stored on %s", hddSame)
+	}
+	if dl := callDrive("GET", "/api/v1/files/"+sFileID+"/download", pinnedCookie, nil, nil); dl.Code != 200 || !bytes.Equal(dl.Body.Bytes(), sameData) {
+		t.Fatalf("download from legal same-disk pool failed: %d %q", dl.Code, dl.Body.String())
+	}
+
+	if pr := callDrive("POST", "/api/v1/admin/pools/"+hddRO+"/probe", superCookie, nil, nil); pr.Code != 200 || decodeJSON(t, pr).s("writeProbe") != "skipped_readonly" {
+		t.Fatalf("readonly pool probe expected 200 skipped_readonly, got %d %s", pr.Code, pr.Body.String())
+	}
+	if r := callDrive("DELETE", "/api/v1/admin/pools/"+hddRO, superCookie, nil, nil); r.Code != 204 {
+		t.Fatalf("healthy readonly pool retirement expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(bulkRoot, hddRO)); !os.IsNotExist(err) {
+		t.Fatalf("healthy retired pool directory expected removed, err=%v", err)
+	}
+}

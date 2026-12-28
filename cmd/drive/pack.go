@@ -55,7 +55,7 @@ func syncDirRelBestEffort(rel string) {
 }
 
 type packRef struct {
-	pool, pack string
+	pool, pack, marker string
 }
 
 func packBusy(pid, packID string) bool {
@@ -88,7 +88,7 @@ func ensureDefaultDerivativesDir() string {
 // Callers must hold pg_advisory_xact_lock(915277) and unlink returned files
 // ONLY AFTER COMMIT so a rolled-back transaction never deletes disk data.
 func (d *db) reclaimEmptyPacksLocked(pid string) []packRef {
-	rows := d.rows(`select pk.id,pk.pool from packs pk join pools p on p.id=pk.pool
+	rows := d.rows(`select pk.id,pk.pool,p.marker from packs pk join pools p on p.id=pk.pool
 		where pk.pool=$1 and p.status='active' and p.driver='local' and (pk.dead>0 or pk.sealed)
 		and not exists(select 1 from pack_entries e where e.pack=pk.id)
 		limit 100 for update of pk`, pid)
@@ -102,7 +102,7 @@ func (d *db) reclaimEmptyPacksLocked(pid string) []packRef {
 			continue
 		}
 		d.rows("delete from packs where id=$1", packID)
-		reclaimed = append(reclaimed, packRef{pool: pid, pack: packID})
+		reclaimed = append(reclaimed, packRef{pool: pid, pack: packID, marker: r.s("marker")})
 	}
 	return reclaimed
 }
@@ -113,6 +113,10 @@ func unlinkPacks(reclaimed []packRef) {
 	}
 	touched := map[string]bool{}
 	for _, r := range reclaimed {
+		if !poolDirMatchesForCleanup(r.pool, "local", r.marker) {
+			log.Printf("WARNING skipping post-commit empty pack unlink for %s/%s: sentinel mismatch or mount lost", r.pool, r.pack)
+			continue
+		}
 		if err := bulk.Remove(r.pool + "/packs/" + r.pack); err == nil || errors.Is(err, os.ErrNotExist) {
 			touched[r.pool] = true
 		}
@@ -122,7 +126,11 @@ func unlinkPacks(reclaimed []packRef) {
 	}
 }
 
-func cleanupRetiredPoolDir(pid string, packIDs []string) {
+func cleanupRetiredPoolDir(pid, driver, expectedMarker string, packIDs []string) {
+	if !poolDirMatchesForCleanup(pid, driver, expectedMarker) {
+		log.Printf("WARNING skipping retired pool directory cleanup for %s: sentinel mismatch or mount lost; preserving existing directory/files", pid)
+		return
+	}
 	for _, packID := range packIDs {
 		_ = bulk.Remove(pid + "/packs/" + packID)
 	}
@@ -246,6 +254,7 @@ func (c *request) packBytes(pid, blob string, data []byte, sum string) bool {
 	if p == nil || p.s("driver") != "local" || p.s("status") != "active" {
 		return false
 	}
+	c.checkPool(pid, true)
 	limit := c.settings("storage").n("packMiB")
 	if limit <= 0 {
 		limit = 4
@@ -288,6 +297,7 @@ func (c *request) packSmall(pid, blob string, f *os.File, n int64, sum string) b
 	if p == nil || p.s("driver") != "local" || p.s("status") != "active" {
 		return false
 	}
+	c.checkPool(pid, true)
 	limit := c.settings("storage").n("packMiB")
 	if limit <= 0 {
 		limit = 4

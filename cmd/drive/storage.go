@@ -104,6 +104,32 @@ func checkObservedDefaultMount() {
 	}
 }
 
+func localPoolMountLost(pid string) bool {
+	if pid == "default" {
+		mountWatchMu.Lock()
+		startDev, hasStart := observedDefaultDev[bulk.Name()]
+		mountWatchMu.Unlock()
+		if !hasStart {
+			return false
+		}
+		pfs, perr := statPoolFS(filepath.Join(bulk.Name(), "default"))
+		return perr != nil || pfs.dev != startDev
+	}
+	rfs, rerr := statPoolFS(bulk.Name())
+	pfs, perr := statPoolFS(filepath.Join(bulk.Name(), pid))
+	return evaluateLocalMount(pid, false, rerr == nil, rfs.dev, perr == nil, pfs.dev) == "mount_lost"
+}
+
+func poolDirMatchesForCleanup(pid, driver, expectedMarker string) bool {
+	if !poolSentinelMatches(pid, expectedMarker) {
+		return false
+	}
+	if driver == "local" && localPoolMountLost(pid) {
+		return false
+	}
+	return true
+}
+
 func checkObservedSeparateMount(pid string) {
 	if pid == "default" {
 		return
@@ -708,6 +734,7 @@ func (c *request) reserveFor(parent, name, conflict string, n int64, streaming b
 	}
 	c.quota(owner, n)
 	pid := c.chooseForUpload(owner, n, streaming)
+	c.checkPool(pid, true)
 	u := id()
 	loc := pid + "/" + u
 	file, e := bulk.OpenFile(loc, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)

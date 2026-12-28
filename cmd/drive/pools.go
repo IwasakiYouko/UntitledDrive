@@ -83,11 +83,12 @@ func (c *request) pools(p []string) any {
 				}
 			}
 			key = id()
-			c.rollback = append(c.rollback, func() {
-				_ = bulk.Remove(key + "/.drive")
-				_ = bulk.Remove(key)
+			c.registerPool(key, nameOK(m.s("name")), m.s("driver"), m.n("budget"), w, func() {
+				c.rollback = append(c.rollback, func() {
+					_ = bulk.Remove(key + "/.drive")
+					_ = bulk.Remove(key)
+				})
 			})
-			c.registerPool(key, nameOK(m.s("name")), m.s("driver"), m.n("budget"), w)
 			if initStatus != "active" {
 				c.rows("update pools set status=$2 where id=$1", key, initStatus)
 			}
@@ -183,27 +184,29 @@ func (c *request) pools(p []string) any {
 		if key == "default" {
 			failExtra(409, "conflict", "默认存储池永久受保护，禁止退池", M{"retire": c.poolRetireCheck(key)})
 		}
-		require(c.one("select id from pools where id=$1 for update", key))
+		poolRow := require(c.one("select id,driver,marker from pools where id=$1 for update", key))
+		driver, marker := poolRow.s("driver"), poolRow.s("marker")
 		retire := c.poolRetireCheck(key)
 		if !retire.b("ready") {
 			failExtra(409, "conflict", "存储池仍存在活跃引用、在途任务或待清理项目，暂不能退池", M{"retire": retire})
 		}
 		packs := c.rows("select id from packs where pool=$1 for update", key)
 		packIDs := make([]string, 0, len(packs))
-		for _, pk := range packs {
-			pid := pk.s("id")
-			if packBusy(key, pid) {
-				fail(503, "busy", "存储包正忙")
+		if len(packs) > 0 {
+			c.checkPool(key, false)
+			for _, pk := range packs {
+				pid := pk.s("id")
+				if packBusy(key, pid) {
+					fail(503, "busy", "存储包正忙")
+				}
+				packIDs = append(packIDs, pid)
 			}
-			packIDs = append(packIDs, pid)
-		}
-		if len(packIDs) > 0 {
 			c.rows("delete from packs where pool=$1", key)
 		}
 		require(c.one("delete from pools where id=$1 returning id", key))
 		c.after = func() {
+			cleanupRetiredPoolDir(key, driver, marker, packIDs)
 			clearObservedSeparateMount(key)
-			cleanupRetiredPoolDir(key, packIDs)
 			c.w.WriteHeader(204)
 		}
 		return nil
