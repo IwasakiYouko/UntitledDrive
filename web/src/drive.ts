@@ -117,14 +117,28 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string){
   }
  },5000,failed.length>0)
 }
+function trashGuardSpec(y:Entry){
+ return {
+  id:y.id,
+  expectedParentId:y.parentId||'',
+  expectedName:y.name,
+  expectedDeletedAt:String(y.deletedAt||''),
+  expectedUpdatedAt:y.updatedAt||'',
+  expectedVersionId:String(y.versionId||'')
+ }
+}
 async function trashRestore(xs:Entry[]){
- const res=await post<{succeeded?:string[];failed?:Data[];results?:Data[]}>('/files/batch',{action:'restore',partial:true,conflict:'rename',ids:xs.map(y=>y.id)})
+ const res=await post<{succeeded?:string[];failed?:Data[];results?:Data[]}>('/files/batch',{action:'restore',partial:true,conflict:'rename',items:xs.map(trashGuardSpec)})
  const okResults=Array.isArray(res.results)?res.results:[]
  const failed=Array.isArray(res.failed)?res.failed:[]
  state.refresh()
  const l=lang()
+ const anyModified=failed.some(f=>f?.code==='modified')
  if(!okResults.length){
-  toast(failed[0]?.message||t('未能还原所选项目|Could not restore selected items|選択項目を復元できませんでした'),true)
+  const reason=anyModified
+   ?t('未能还原：所选回收站项目已在其他设备还原、更新或重新移入回收站，列表已刷新。|Could not restore: selected trash item(s) were restored, updated, or re-trashed elsewhere. The list has been refreshed.|復元できませんでした：選択したゴミ箱の項目は別端末で復元・更新・再削除されています。一覧を更新しました。')
+   :(failed[0]?.message||t('未能还原所选项目|Could not restore selected items|選択項目を復元できませんでした'))
+  toast(reason,true)
   return
  }
  const renamed=okResults.filter(r=>Boolean(r.renamedFrom))
@@ -139,10 +153,36 @@ async function trashRestore(xs:Entry[]){
   notes.push(l==='en'?`${fallbacks.length} item(s) restored to root/shared root because original folder no longer exists.`:l==='ja'?`元のフォルダがないため ${fallbacks.length} 件をルートまたは共有ルートへ復元しました。`:`其中 ${fallbacks.length} 项因原目录不存在，已还原至根目录或共享根目录。`)
  }
  if(failed.length>0){
-  notes.push(l==='en'?`${failed.length} item(s) failed to restore.`:l==='ja'?`${failed.length} 件の復元に失敗しました。`:`另有 ${failed.length} 项还原失败。`)
+  notes.push(anyModified
+   ?(l==='en'?`${failed.length} item(s) skipped because their trash state or content changed elsewhere.`:l==='ja'?`${failed.length} 件は別端末で状態または内容が変更されたためスキップされました。`:`另有 ${failed.length} 项因回收站状态或内容已在其他设备变更而跳过。`)
+   :(l==='en'?`${failed.length} item(s) failed to restore.`:l==='ja'?`${failed.length} 件の復元に失敗しました。`:`另有 ${failed.length} 项还原失败。`))
  }
  const head=l==='en'?`Restored ${okResults.length} item(s).`:l==='ja'?`${okResults.length} 件を復元しました。`:`已还原 ${okResults.length} 项。`
  toast(notes.length?head+' '+notes.join(' '):head,failed.length>0)
+}
+async function trashPurge(xs:Entry[]){
+ const res=await post<{succeeded?:string[];failed?:Data[]}>('/files/batch',{action:'purge',partial:true,items:xs.map(trashGuardSpec)})
+ const okIds=Array.isArray(res.succeeded)?res.succeeded:[]
+ const failed=Array.isArray(res.failed)?res.failed:[]
+ state.refresh()
+ const l=lang()
+ const anyModified=failed.some(f=>f?.code==='modified')
+ if(!okIds.length){
+  const reason=anyModified
+   ?t('未能彻底删除：所选回收站项目已在其他设备还原、更新或重新移入回收站，已保留最新内容并刷新列表，请核对后再确认。|Could not permanently delete: selected trash item(s) were restored, updated, or re-trashed elsewhere. Latest content was kept and the list was refreshed—please review before confirming again.|完全削除できませんでした：選択項目は別端末で復元・更新・再削除されています。最新の内容を保持し一覧を更新しました。確認のうえ再度操作してください。')
+   :(failed[0]?.message||t('未能彻底删除所选项目|Could not permanently delete selected items|選択項目を完全に削除できませんでした'))
+  toast(reason,true)
+  return
+ }
+ if(failed.length){
+  toast(anyModified
+   ?(l==='en'?`Permanently deleted ${okIds.length} item(s); ${failed.length} skipped because their trash state or content changed elsewhere (latest content kept).`:l==='ja'?`${okIds.length} 件を完全に削除しました。${failed.length} 件は別端末で状態または内容が変更されたためスキップされました（最新内容を保持）。`:`已彻底删除 ${okIds.length} 项，${failed.length} 项因回收站状态或内容已在其他设备变更而跳过（已保留最新内容）。`)
+   :(l==='en'?`Permanently deleted ${okIds.length} item(s); ${failed.length} failed.`:l==='ja'?`${okIds.length} 件を完全に削除しましたが、${failed.length} 件失敗しました。`:`已彻底删除 ${okIds.length} 项，${failed.length} 项失败。`),true)
+  return
+ }
+ toast(xs.length===1
+  ?(l==='en'?`Permanently deleted "${xs[0].name}".`:l==='ja'?`「${xs[0].name}」を完全に削除しました。`:`已彻底删除「${xs[0].name}」。`)
+  :(l==='en'?`Permanently deleted ${okIds.length} items.`:l==='ja'?`${okIds.length} 件を完全に削除しました。`:`已彻底删除 ${okIds.length} 项。`))
 }
 export const create=(parent:string)=>named(newFolder,'',name=>folder(parent,name))
 function describeEntries(xs:Entry[]){
@@ -401,7 +441,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  else await patch(path,{favorite:action==='favorite'})
  await refresh()
  }
- const danger=(s:string,k:string)=>btn(s,()=>ask(s,source,()=>k==='delete'?trashMove(xs):act(k)),'danger')
+ const danger=(s:string,k:string)=>btn(s,()=>ask(s,source,()=>k==='delete'?trashMove(xs):k==='purge'?trashPurge(xs):act(k)),'danger')
  if(trash)return [btn(restore,()=>ask(restore,source,()=>trashRestore(xs))),...(xs.every(y=>!y.permission||y.permission==='owner')?[danger(purge,'purge')]:[])]
  const fav=xs.every(y=>y.favorite),writable=page!=='shared'&&xs.every(canModify)
  const sameScope=xs.every(y=>(y.shareRootId||'')===(xs[0].shareRootId||'')&&(y.ownerId||'')===(xs[0].ownerId||''))

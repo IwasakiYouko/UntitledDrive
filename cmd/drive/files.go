@@ -518,7 +518,7 @@ func (c *request) files(p []string) any {
 			return nil
 		}
 		switch act {
-		case "delete", "restore", "move", "copy", "favorite", "unfavorite":
+		case "delete", "purge", "restore", "move", "copy", "favorite", "unfavorite":
 		default:
 			bad()
 		}
@@ -719,6 +719,7 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 		if owner != c.uid {
 			deny()
 		}
+		c.checkFileGuards(f, m, true)
 		affected := map[string]bool{}
 		for _, su := range c.shareesCovering(file) {
 			affected[su] = true
@@ -740,12 +741,10 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 		if conflictMode != "" && conflictMode != "rename" {
 			bad()
 		}
-		if undoMode {
-			if conflictMode != "" {
-				bad()
-			}
-			c.checkFileGuards(f, m, true)
+		if undoMode && conflictMode != "" {
+			bad()
 		}
+		c.checkFileGuards(f, m, true)
 		origParent := f.s("parentId")
 		targetParent := origParent
 		restoredToFallback := false

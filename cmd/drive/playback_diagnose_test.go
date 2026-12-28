@@ -8935,3 +8935,159 @@ func TestBatchDeleteCrossDevicePreconditions(t *testing.T) {
 		t.Fatalf("legacy item %s expected trashed, got %v", itemLegacy.s("id"), row)
 	}
 }
+
+func TestTrashRestoreAndPurgeStaleConfirm(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	cookie := seedUserSession(d, "tr-u1", "user", 64<<20)
+
+	upload := func(path, name string, data []byte) M {
+		b, ct := multipartBody(t, "", name, data)
+		rec := callDrive("POST", path, cookie, b, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s (%s) failed: %d %s", name, path, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	trashItemByID := func(fileID string) M {
+		rec := callDrive("GET", "/api/v1/files?view=trash", cookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("list trash failed: %d %s", rec.Code, rec.Body.String())
+		}
+		listRes := decodeJSON(t, rec)
+		items, _ := listRes["items"].([]any)
+		for _, raw := range items {
+			im := M(raw.(map[string]any))
+			if im.s("id") == fileID {
+				return im
+			}
+		}
+		return nil
+	}
+	guardSpec := func(f M) M {
+		return M{
+			"id":                f.s("id"),
+			"expectedParentId":  f.s("parentId"),
+			"expectedName":      f.s("name"),
+			"expectedDeletedAt": f.s("deletedAt"),
+			"expectedUpdatedAt": f.s("updatedAt"),
+			"expectedVersionId": f.s("versionId"),
+		}
+	}
+
+	f1 := upload("/api/v1/files", "contract.txt", []byte("v1-original"))
+	f2 := upload("/api/v1/files", "sibling.txt", []byte("v1-sibling"))
+	f3 := upload("/api/v1/files", "legacy.txt", []byte("v1-legacy"))
+	f1ID, f2ID, f3ID := f1.s("id"), f2.s("id"), f3.s("id")
+
+	// Move all three files into Trash (round 1).
+	if r := callDrive("POST", "/api/v1/files/batch", cookie, strings.NewReader(jsonStr(M{
+		"action": "delete", "partial": true, "ids": []string{f1ID, f2ID, f3ID},
+	})), jsonHdr); r.Code != 200 {
+		t.Fatalf("initial trash failed: %d %s", r.Code, r.Body.String())
+	}
+
+	// Device A snapshots round-1 trash state before opening confirm modal.
+	staleF1 := trashItemByID(f1ID)
+	staleF2 := trashItemByID(f2ID)
+	if staleF1 == nil || staleF2 == nil || staleF1.s("deletedAt") == "" {
+		t.Fatalf("expected round-1 trash items with deletedAt, got f1=%v f2=%v", staleF1, staleF2)
+	}
+
+	// Device B restores f1, overwrites content (v2) on same ID, and moves f1 back to Trash (round 2).
+	if r := callDrive("POST", "/api/v1/files/"+f1ID+"/restore", cookie, nil, nil); r.Code != 200 {
+		t.Fatalf("device B restore failed: %d %s", r.Code, r.Body.String())
+	}
+	updatedF1 := upload("/api/v1/files?conflict=overwrite", "contract.txt", []byte("v2-updated-body"))
+	if updatedF1.s("id") != f1ID || updatedF1.s("versionId") == staleF1.s("versionId") {
+		t.Fatalf("expected same ID %s with new versionId, got %v vs old %v", f1ID, updatedF1, staleF1)
+	}
+	if r := callDrive("DELETE", "/api/v1/files/"+f1ID, cookie, nil, nil); r.Code != 200 && r.Code != 204 {
+		t.Fatalf("device B re-trash failed: %d %s", r.Code, r.Body.String())
+	}
+
+	// 1. Device A stale restore confirm must fail with 409 modified and leave round-2 f1 in Trash.
+	staleRestoreRec := callDrive("POST", "/api/v1/files/batch", cookie, strings.NewReader(jsonStr(M{
+		"action": "restore", "partial": true, "conflict": "rename", "items": []M{guardSpec(staleF1)},
+	})), jsonHdr)
+	if staleRestoreRec.Code != 200 {
+		t.Fatalf("stale restore batch expected 200 partial envelope, got %d %s", staleRestoreRec.Code, staleRestoreRec.Body.String())
+	}
+	staleRestoreRes := decodeJSON(t, staleRestoreRec)
+	if okList, _ := staleRestoreRes["succeeded"].([]any); len(okList) != 0 {
+		t.Fatalf("stale restore must not succeed, got %v", staleRestoreRes)
+	}
+	if failList, _ := staleRestoreRes["failed"].([]any); len(failList) != 1 || M(failList[0].(map[string]any)).s("code") != "modified" {
+		t.Fatalf("stale restore expected 1 modified failure, got %v", staleRestoreRes)
+	}
+	if r := d.one("select deleted, version_id from tree where id=$1", f1ID); r == nil || r.s("deleted") == "" || r.s("version_id") != updatedF1.s("versionId") {
+		t.Fatalf("round-2 f1 must stay in trash with v2 intact after stale restore, got %v", r)
+	}
+
+	// 2. Device A stale purge confirm (mixed stale f1 + unchanged f2): f2 purges, f1 fails modified & keeps v2 in Trash.
+	stalePurgeRec := callDrive("POST", "/api/v1/files/batch", cookie, strings.NewReader(jsonStr(M{
+		"action": "purge", "partial": true, "items": []M{guardSpec(staleF1), guardSpec(staleF2)},
+	})), jsonHdr)
+	if stalePurgeRec.Code != 200 {
+		t.Fatalf("stale purge batch expected 200 partial envelope, got %d %s", stalePurgeRec.Code, stalePurgeRec.Body.String())
+	}
+	stalePurgeRes := decodeJSON(t, stalePurgeRec)
+	if okList, _ := stalePurgeRes["succeeded"].([]any); len(okList) != 1 || fmt.Sprint(okList[0]) != f2ID {
+		t.Fatalf("expected only unchanged f2 purged, got %v", stalePurgeRes)
+	}
+	if failList, _ := stalePurgeRes["failed"].([]any); len(failList) != 1 || M(failList[0].(map[string]any)).s("id") != f1ID || M(failList[0].(map[string]any)).s("code") != "modified" {
+		t.Fatalf("expected stale f1 rejected as modified, got %v", stalePurgeRes)
+	}
+	if d.one("select id from files where id=$1", f2ID) != nil {
+		t.Fatalf("unchanged f2 should be permanently deleted")
+	}
+	freshF1 := trashItemByID(f1ID)
+	if freshF1 == nil || freshF1.s("versionId") != updatedF1.s("versionId") || freshF1.s("deletedAt") == staleF1.s("deletedAt") {
+		t.Fatalf("f1 must remain in trash with v2 and round-2 deletedAt, got %v", freshF1)
+	}
+
+	// 3. Fresh restore confirm after refresh succeeds and serves exact v2 bytes.
+	freshRestoreRec := callDrive("POST", "/api/v1/files/batch", cookie, strings.NewReader(jsonStr(M{
+		"action": "restore", "partial": true, "conflict": "rename", "items": []M{guardSpec(freshF1)},
+	})), jsonHdr)
+	if freshRestoreRec.Code != 200 {
+		t.Fatalf("fresh restore failed: %d %s", freshRestoreRec.Code, freshRestoreRec.Body.String())
+	}
+	if okList, _ := decodeJSON(t, freshRestoreRec)["succeeded"].([]any); len(okList) != 1 || fmt.Sprint(okList[0]) != f1ID {
+		t.Fatalf("fresh restore expected f1 succeeded, got %s", freshRestoreRec.Body.String())
+	}
+	dlRec := callDrive("GET", "/api/v1/files/"+f1ID+"/download", cookie, nil, nil)
+	if dlRec.Code != 200 || dlRec.Body.String() != "v2-updated-body" {
+		t.Fatalf("restored f1 content mismatch: code=%d body=%q", dlRec.Code, dlRec.Body.String())
+	}
+
+	// 4. Re-trash f1, refresh, and fresh purge confirm succeeds; legacy ids-only purge also stays compatible.
+	if r := callDrive("DELETE", "/api/v1/files/"+f1ID, cookie, nil, nil); r.Code != 200 && r.Code != 204 {
+		t.Fatalf("re-trash f1 failed: %d %s", r.Code, r.Body.String())
+	}
+	round3F1 := trashItemByID(f1ID)
+	if round3F1 == nil {
+		t.Fatalf("expected round-3 f1 in trash")
+	}
+	freshPurgeRec := callDrive("POST", "/api/v1/files/batch", cookie, strings.NewReader(jsonStr(M{
+		"action": "purge", "partial": true, "items": []M{guardSpec(round3F1)},
+	})), jsonHdr)
+	if freshPurgeRec.Code != 200 {
+		t.Fatalf("fresh purge failed: %d %s", freshPurgeRec.Code, freshPurgeRec.Body.String())
+	}
+	if okList, _ := decodeJSON(t, freshPurgeRec)["succeeded"].([]any); len(okList) != 1 || fmt.Sprint(okList[0]) != f1ID {
+		t.Fatalf("fresh purge expected f1 succeeded, got %s", freshPurgeRec.Body.String())
+	}
+	if d.one("select id from files where id=$1", f1ID) != nil {
+		t.Fatalf("f1 expected permanently deleted after fresh confirm")
+	}
+	legPurgeRec := callDrive("POST", "/api/v1/files/batch", cookie, strings.NewReader(jsonStr(M{
+		"action": "purge", "ids": []string{f3ID},
+	})), jsonHdr)
+	if legPurgeRec.Code != 200 && legPurgeRec.Code != 204 {
+		t.Fatalf("legacy ids-only batch purge failed: %d %s", legPurgeRec.Code, legPurgeRec.Body.String())
+	}
+	if d.one("select id from files where id=$1", f3ID) != nil {
+		t.Fatalf("legacy f3 expected permanently deleted")
+	}
+}
