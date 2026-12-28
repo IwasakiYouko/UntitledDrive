@@ -187,12 +187,13 @@ function destination(items:Entry[],action:string,label:string){
     d.close();await refresh()
    },'primary')
    if(targetReadOnly)confirmBtn.disabled=true
-   box.replaceChildren(...[
+   const kids:Node[]=[
     ...rootNav,
-    targetReadOnly&&hint(readOnlyDirText),
+    ...(targetReadOnly?[hint(readOnlyDirText)]:[]),
     ...r.items.filter(x=>x.kind==='folder'&&!items.some(y=>y.id===x.id)).map(x=>btn('▰ '+x.name,()=>browse(x.id),'outline')),
     confirmBtn
-   ].filter((x):x is Node|string=>!!x))
+   ]
+   box.replaceChildren(...kids)
   }catch(e){
    if(gen!==browseGen||ctrl.signal.aborted||!d.open)return
    if(e instanceof DOMException&&e.name==='AbortError')return
