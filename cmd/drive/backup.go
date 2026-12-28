@@ -574,6 +574,12 @@ func inspectSnapshotAssets(key string, insert func(snapshotRow), out string) (in
 					if _, exists := v["bundleMaxBytes"]; !exists {
 						v["bundleMaxBytes"] = defaultBundleMaxBytes
 					}
+					if _, exists := v["blockHotlink"]; !exists {
+						v["blockHotlink"] = false
+					}
+					if _, exists := v["refererWhitelist"]; !exists {
+						v["refererWhitelist"] = []string{}
+					}
 				}
 			case "storage":
 				if v, ok := m["vals"].(map[string]any); ok {

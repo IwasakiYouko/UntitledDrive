@@ -5,10 +5,13 @@ import (
 	_ "embed"
 	"encoding/csv"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -716,14 +719,190 @@ func (c *request) ownerMonthlyTraffic(ownerID string) int64 {
 		where tr.month=date_trunc('month',now())::date
 		  and coalesce(nullif(tr.owner,''),f.owner,'')=$1`, ownerID).n("bytes")
 }
-func (c *request) traffic(l, f M, op string) {
-	cfg := c.settings("links")
-	if ref := c.r.Referer(); ref != "" && cfg.b("blockHotlink") {
-		u, e := url.Parse(ref)
-		if e != nil || u.Scheme+"://"+u.Host != publicOrigin() {
-			deny()
+const maxRefererWhitelistEntries = 200
+
+func isValidRefererHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	for _, lbl := range strings.Split(host, ".") {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return false
+		}
+		if lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(lbl); i++ {
+			ch := lbl[i]
+			if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') {
+				return false
+			}
 		}
 	}
+	return true
+}
+
+// parseCanonicalOrigin normalizes an exact http(s) origin (scheme://host[:port]).
+// When allowPathQueryFrag is false (admin whitelist config), paths other than "/" (plus queries,
+// fragments, wildcards, credentials, non-ASCII, or whitespace) are rejected; no implicit subdomain
+// or wildcard rules are added.
+func parseCanonicalOrigin(raw string, allowPathQueryFrag bool) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if !allowPathQueryFrag {
+		if len(s) > 255 || !strings.Contains(s, "://") {
+			return "", false
+		}
+		for i := 0; i < len(s); i++ {
+			ch := s[i]
+			if ch <= 0x20 || ch >= 0x7f || ch == '*' {
+				return "", false
+			}
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Opaque != "" || u.User != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	if !allowPathQueryFrag {
+		if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" {
+			return "", false
+		}
+		if strings.ContainsAny(s, "?#") {
+			return "", false
+		}
+		if (u.Path != "" && u.Path != "/") || (u.RawPath != "" && u.RawPath != "/") {
+			return "", false
+		}
+	}
+	if u.Host == "" || strings.HasSuffix(u.Host, ":") {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" {
+			return "", false
+		}
+		host = addr.String()
+	} else if !isValidRefererHostname(host) {
+		return "", false
+	}
+	port := u.Port()
+	if port != "" {
+		for i := 0; i < len(port); i++ {
+			if port[i] < '0' || port[i] > '9' {
+				return "", false
+			}
+		}
+		pNum, err := strconv.Atoi(port)
+		if err != nil || pNum < 1 || pNum > 65535 {
+			return "", false
+		}
+		if (scheme == "http" && pNum == 80) || (scheme == "https" && pNum == 443) {
+			port = ""
+		} else {
+			port = strconv.Itoa(pNum)
+		}
+	}
+	if port != "" {
+		return scheme + "://" + net.JoinHostPort(host, port), true
+	}
+	if strings.Contains(host, ":") {
+		return scheme + "://[" + host + "]", true
+	}
+	return scheme + "://" + host, true
+}
+
+func validateRefererWhitelist(raw any) ([]string, bool) {
+	var items []string
+	switch v := raw.(type) {
+	case []string:
+		items = v
+	case []any:
+		items = make([]string, 0, len(v))
+		for _, el := range v {
+			s, ok := el.(string)
+			if !ok {
+				return nil, false
+			}
+			items = append(items, s)
+		}
+	default:
+		return nil, false
+	}
+	if len(items) > maxRefererWhitelistEntries {
+		return nil, false
+	}
+	out := make([]string, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	for _, rawItem := range items {
+		norm, ok := parseCanonicalOrigin(rawItem, false)
+		if !ok {
+			return nil, false
+		}
+		if seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	return out, true
+}
+
+func extractRefererWhitelist(cfg M) []string {
+	if cfg == nil || !cfg.has("refererWhitelist") || cfg["refererWhitelist"] == nil {
+		return []string{}
+	}
+	norm, ok := validateRefererWhitelist(cfg["refererWhitelist"])
+	if !ok {
+		return []string{}
+	}
+	return norm
+}
+
+func (c *request) checkPublicReferer(cfg M) {
+	if c.r == nil {
+		return
+	}
+	whitelist := extractRefererWhitelist(cfg)
+	if !cfg.b("blockHotlink") && len(whitelist) == 0 {
+		return
+	}
+	ref := c.r.Referer()
+	if ref == "" {
+		// B1.20 LNK-07: empty Referer is allowed by default.
+		return
+	}
+	refOrigin, ok := parseCanonicalOrigin(ref, true)
+	if !ok {
+		fail(403, "referer_forbidden", "当前来源不在公开链接允许的 Referer 白名单内")
+	}
+	if selfOrigin, selfOK := parseCanonicalOrigin(publicOrigin(), false); selfOK && refOrigin == selfOrigin {
+		return
+	}
+	for _, allowed := range whitelist {
+		if refOrigin == allowed {
+			return
+		}
+	}
+	fail(403, "referer_forbidden", "当前来源不在公开链接允许的 Referer 白名单内")
+}
+
+func (c *request) traffic(l, f M, op string) {
+	cfg := c.settings("links")
+	c.checkPublicReferer(cfg)
 	if c.r.Method == "HEAD" {
 		return
 	}
@@ -914,6 +1093,16 @@ func policyCheck(section string, v M) {
 		}
 		if v.n("monthlyBytes") < 0 || v.n("bytesPerSecond") < 0 {
 			bad()
+		}
+		if v.has("blockHotlink") {
+			if _, ok := v["blockHotlink"].(bool); !ok {
+				bad()
+			}
+		}
+		if v.has("refererWhitelist") {
+			if _, ok := validateRefererWhitelist(v["refererWhitelist"]); !ok {
+				fail(400, "invalid", "Referer 白名单每项须为完整来源（http:// 或 https://，不含路径、通配符或凭据）")
+			}
 		}
 		if v.has("bundleMaxFiles") {
 			if _, ok := parsePositiveSettingInt(v["bundleMaxFiles"]); !ok {

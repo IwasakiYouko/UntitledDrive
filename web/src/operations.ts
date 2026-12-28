@@ -16,7 +16,8 @@ export const settingLabels={
  retainDays:'保留天数|Retention (days)|保持日数',
  monthlyBytes:'按所有者月流量上限（0 不限）|Per-owner monthly traffic limit (0 = unlimited)|所有者ごとの月間転送量上限（0 は無制限）',
  bytesPerSecond:'全站单连接限速（0 不限）|Site-wide per-connection speed limit (0 = unlimited)|サイト全体の接続速度上限（0 は無制限）',
- blockHotlink:'阻止外站引用|Block hotlinks|外部サイトからの参照を禁止',
+ blockHotlink:'阻止外站引用（白名单留空时仅允许本站来源）|Block hotlinks (same-origin only when whitelist is empty)|外部サイトからの参照を禁止（ホワイトリスト空欄時は自サイトのみ）',
+ refererWhitelist:'公开链接 Referer 白名单（可选，每行一个来源）|Public link Referer whitelist (optional, one origin per line)|公開リンクの Referer ホワイトリスト（任意・1行1件）',
  visitDays:'访问记录保留天数|Visit log retention (days)|アクセス記録の保持日数',
  allowCreate:'允许创建分享链接（全站默认）|Allow creating share links (site default)|共有リンクの作成を許可（サイト既定）',
  bundleMaxFiles:'单次打包文件数上限（默认 100,000）|Max files per ZIP bundle (default 100,000)|1回のZIP梱包ファイル数上限（既定 100,000）',
@@ -38,10 +39,53 @@ export const settingLabels={
  hlsCacheBytes:'HLS 与音视频播放缓存上限（默认 100 GB）|HLS & media playback cache limit (default 100 GB)|HLS・動画再生キャッシュ上限（既定 100 GB）',
  tmpCacheBytes:'处理临时目录 tmp/ 上限（默认 50 GB）|Temp workspace tmp/ limit (default 50 GB)|処理用一時領域 tmp/ 上限（既定 50 GB）'
 }
+export const maxRefererWhitelistEntries=200
+export function normalizeRefererOrigin(raw:string):string|null{
+ const s=raw.trim()
+ if(!s||s.length>255||!/^[\x21-\x7e]+$/.test(s)||s.includes('*')||s.includes('@')||!s.includes('://'))return null
+ if(s.includes('?')||s.includes('#'))return null
+ let u:URL
+ try{u=new URL(s)}catch{return null}
+ if(u.protocol!=='http:'&&u.protocol!=='https:')return null
+ if(u.username||u.password||u.search||u.hash||(u.pathname&&u.pathname!=='/'))return null
+ const afterProto=s.slice(u.protocol.length+2).replace(/\/$/,'')
+ if(!afterProto||afterProto.endsWith(':'))return null
+ if(u.port){
+  const p=Number(u.port)
+  if(!Number.isInteger(p)||p<1||p>65535)return null
+ }
+ const host=u.hostname.toLowerCase()
+ if(!host)return null
+ if(!host.startsWith('[')&&(host.startsWith('.')||host.endsWith('.')))return null
+ return u.origin.toLowerCase()
+}
+export function parseRefererWhitelistText(raw:string):string[]{
+ return raw.split(/\r?\n/).map(s=>s.trim()).filter(Boolean)
+}
  export function checkPolicy(section:string,v:Data){
   if(section==='auth'&&v.loginChallenge>v.loginLock)throw Error(t('触发验证的次数不能多于锁定次数。|Challenge before locking the account.|認証回数はロック回数以下にしてください。'))
   if(section==='links'){
    if(v.allowCreate!==undefined&&typeof v.allowCreate!=='boolean')throw Error(t('是否允许创建分享链接须为开关值。|Allow creating share links must be a boolean switch.|共有リンク作成許可はオン・オフで指定してください。'))
+   if(v.blockHotlink!==undefined&&typeof v.blockHotlink!=='boolean')throw Error(t('阻止外站引用须为开关值。|Block hotlinks must be a boolean switch.|外部サイトからの参照禁止はオン・オフで指定してください。'))
+   if(v.refererWhitelist!==undefined){
+    if(!Array.isArray(v.refererWhitelist))throw Error(t('Referer 白名单格式无效。|Referer whitelist must be a list of origins.|Referer ホワイトリストの形式が無効です。'))
+    if(v.refererWhitelist.length>maxRefererWhitelistEntries)throw Error(t(`Referer 白名单最多允许 ${maxRefererWhitelistEntries} 条来源。|Referer whitelist supports up to ${maxRefererWhitelistEntries} origins.|Referer ホワイトリストは最大 ${maxRefererWhitelistEntries} 件までです。`))
+    const seen=new Set<string>(),norm:string[]=[]
+    for(const item of v.refererWhitelist){
+     if(typeof item!=='string')throw Error(t('Referer 白名单每项须为完整来源（http:// 或 https://，不含路径、通配符或凭据）。|Each Referer whitelist entry must be a full http:// or https:// origin without paths, wildcards, or credentials.|Referer ホワイトリストの各行はパス・ワイルドカード・資格情報を含まない完全な http:// または https:// オリジンで入力してください。'))
+     const origin=normalizeRefererOrigin(item)
+     if(!origin){
+      const l=lang()
+      throw Error(l==='en'
+       ?`Invalid origin "${item}". Enter a full http:// or https:// origin (e.g. https://example.com) without paths, wildcards, credentials, or implicit subdomain matching.`
+       :l==='ja'
+        ?`無効なオリジン「${item}」です。パス・ワイルドカード・資格情報を含まない完全な http:// または https:// オリジン（例：https://example.com）を入力してください（サブドメイン自動一致は非対応）。`
+        :`来源格式无效：「${item}」。请填写完整 http:// 或 https:// 来源（如 https://example.com），不支持通配符、路径、凭据或隐式子域匹配。`)
+     }
+     if(!seen.has(origin)){seen.add(origin);norm.push(origin)}
+    }
+    v.refererWhitelist=norm
+   }
    if(v.bytesPerSecond!==undefined&&(!Number.isSafeInteger(v.bytesPerSecond)||v.bytesPerSecond<0))throw Error(t('单连接限速须为非负整数。|Speed limit must be a non-negative integer.|速度上限は 0 以上の整数で指定してください。'))
    if(v.monthlyBytes!==undefined&&(!Number.isSafeInteger(v.monthlyBytes)||v.monthlyBytes<0))throw Error(t('月流量上限须为非负整数。|Monthly traffic limit must be a non-negative integer.|月間転送量上限は 0 以上の整数で指定してください。'))
    if(v.defaultDays>v.maxDays)throw Error(t('默认天数不能超过最大天数。|Default duration exceeds the limit.|既定日数が上限を超えています。'))

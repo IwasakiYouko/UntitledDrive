@@ -9,7 +9,7 @@ import {
   lazyChunk, lazyMount, type PageLang, type Child, type Action
 } from './ui'
 
-import {transfers,transfersLabel,verification,audit,adminVisits,backups,backupDirHint,backupSameDiskNotice,backupSeparationUnknownNotice,smtpPanel, checkPolicy, limits, settingLabels} from './operations'
+import {transfers,transfersLabel,verification,audit,adminVisits,backups,backupDirHint,backupSameDiskNotice,backupSeparationUnknownNotice,smtpPanel, checkPolicy, limits, settingLabels, parseRefererWhitelistText} from './operations'
 export {adminPages}
 const openPermissions=(uids:string[],opts?:{subject?:HTMLElement;onDone?:()=>unknown})=>lazyChunk(()=>import('./access')).then(m=>m.permissions(uids,opts))
 const root=()=>state.user?.role==='superadmin'
@@ -982,7 +982,7 @@ function settings(key:string,onSaved?:()=>void){
  const siteEditableSet=key==='site'
   ?new Set<string>(Array.isArray(res.editableKeys)?res.editableKeys.map(String):(root()?['siteName','mascot','welcome','announcement','copyright','background','primary','locale','theme']:['siteName','mascot','welcome','announcement','copyright','background','primary']))
   :null
- const data=key==='auth'?{shareByName:false,...values}:key==='providers'?{enabled:false,...values}:key==='captcha'?{attack:false,...values}:key==='site'?{mascot:true,...values}:key==='links'?{allowCreate:true,bytesPerSecond:0,monthlyBytes:0,visitDays:90,truncateIp:false,remindDays:1,bundleMaxFiles:100000,bundleMaxBytes:50000000000,...values}:key==='storage'?{maxVersions:10,versionDays:0,trashDays:30,uploadDays:7,packMiB:4,...values}:values
+ const data=key==='auth'?{shareByName:false,...values}:key==='providers'?{enabled:false,...values}:key==='captcha'?{attack:false,...values}:key==='site'?{mascot:true,...values}:key==='links'?{allowCreate:true,bytesPerSecond:0,monthlyBytes:0,blockHotlink:false,refererWhitelist:[],visitDays:90,truncateIp:false,remindDays:1,bundleMaxFiles:100000,bundleMaxBytes:50000000000,...values}:key==='storage'?{maxVersions:10,versionDays:0,trashDays:30,uploadDays:7,packMiB:4,...values}:values
  const topNotices:Child[]=[]
  if(key==='site'&&!root()){
   const roLocale=String(values.locale||'zh-CN')
@@ -1135,8 +1135,9 @@ function settings(key:string,onSaved?:()=>void){
  let siteNameEl:HTMLInputElement|null=null
  let mascotEl:HTMLInputElement|null=null
  let localeEl:HTMLSelectElement|null=null
+ let refererWhitelistEl:HTMLTextAreaElement|null=null
  for(const [k,v] of Object.entries(data)){
- if(typeof v==='object'||['announcement','copyright','welcome','primary','background','defaultQuota','cacheBytes','thumbnailCacheBytes','officeCacheBytes','hlsCacheBytes','tmpCacheBytes','officeMaxBytes','bundleMaxBytes','bytesPerSecond','monthlyBytes','monthlyAction'].includes(k))continue
+ if(typeof v==='object'||['announcement','copyright','welcome','primary','background','defaultQuota','cacheBytes','thumbnailCacheBytes','officeCacheBytes','hlsCacheBytes','tmpCacheBytes','officeMaxBytes','bundleMaxBytes','bytesPerSecond','monthlyBytes','monthlyAction','refererWhitelist'].includes(k))continue
  if(siteEditableSet&&!siteEditableSet.has(k))continue
  const type=typeof v==='boolean'?'checkbox':typeof v==='number'?'number':'text'
  const el=k==='mode'?select(k,{local:'内置计算验证|Local verification|内蔵認証'}):k==='locale'?select(k,{'zh-CN':'简体中文',en:'English',ja:'日本語'},String(v)):k==='theme'?select(k,{system:'自动|Auto|自動',light:'浅色|Light|ライト',dark:'深色|Dark|ダーク',black:'纯黑|Black|黒'},String(v)):input(k,type,v)
@@ -1160,6 +1161,21 @@ function settings(key:string,onSaved?:()=>void){
   }
   if(key==='links'&&k==='allowCreate'){
    controls.push(hint('控制全站是否默认允许新建公开分享链接；关闭后仅阻止新建，不会自动撤销或使已有链接失效，也不影响站内文件夹共享。如需为个别账号单独开放或禁止新建，可在「用户管理」中设置单用户例外（优先级：单用户例外 > 全站设置）。|Controls whether creating new public share links is allowed site-wide by default. Turning this off blocks new links only—existing links remain active and in-site folder sharing is unaffected. Individual accounts can be allowed or restricted in Users (precedence: per-user > site).|サイト全体で公開共有リンクの新規作成を許可するかを制御します。オフにしても新規作成のみが制限され、既存リンクやユーザーとのフォルダ共有には影響しません。個別アカウントの許可・制限は「ユーザー管理」で設定できます（優先順位：個別例外 > サイト既定）。'))
+  }
+  if(key==='links'&&k==='blockHotlink'){
+   controls.push(hint('开启后即便下方 Referer 白名单留空，也仅允许空 Referer 与本站来源访问公开分享链接；关闭且白名单留空时默认不限制来源。|When enabled with an empty whitelist below, only empty Referer and this site’s own origin may access public links. When off and the whitelist is empty, all Referers are allowed by default.|オンにすると下のホワイトリストが空でも、空の Referer と自サイトからのアクセスのみ許可します。オフかつホワイトリスト空欄時は既定で制限しません。'))
+   refererWhitelistEl=h('textarea')
+   refererWhitelistEl.name='_refererWhitelistText'
+   refererWhitelistEl.rows=4
+   refererWhitelistEl.spellcheck=false
+   refererWhitelistEl.autocomplete='off'
+   refererWhitelistEl.setAttribute('autocapitalize','off')
+   refererWhitelistEl.placeholder=t('每行一个完整来源，例如 https://example.com|One full origin per line, e.g. https://example.com|1行につき1件の完全なオリジン（例：https://example.com）')
+   refererWhitelistEl.value=Array.isArray(data.refererWhitelist)?data.refererWhitelist.map(String).join('\n'):''
+   controls.push(
+    field(policies.refererWhitelist,refererWhitelistEl),
+    hint('留空时不额外限制来源（受上方开关控制）；填写至少一项后仅允许空 Referer（默认允许）、本站自身来源及所列精确来源（须含 http:// 或 https://，不支持通配符、路径或隐式子域匹配），其余外站来源返回 403。仅作用于公开分享链接（单文件、直链、预览及文件夹 ZIP 打包），不影响已登录用户的个人或共享文件下载。|Leave empty for no extra origin restriction (governed by the switch above). Adding one or more entries allows only empty Referer (allowed by default), this site’s own origin, and the exact listed http:// or https:// origins (no wildcards, paths, or implicit subdomain matching); other origins receive HTTP 403. Applies to public share links (single files, direct links, previews, and folder ZIP bundles) without affecting signed-in personal or shared downloads.|空欄の場合は追加制限なし（上のスイッチに従います）。1件以上設定すると空の Referer（既定で許可）・自サイト・指定した完全一致の http:// または https:// オリジンのみ許可し（ワイルドカード・パス・サブドメイン自動一致は非対応）、その他は 403 を返します。公開共有リンク（単体・直接・プレビュー・フォルダZIP）のみ対象で、ログイン済みユーザーのダウンロードには影響しません。')
+   )
   }
   if(key==='auth'&&k==='requireUserTotp'){
    controls.push(hint('仅适用于普通用户（管理员与超级管理员永不受此限制）；开启后未绑定验证器的普通用户下次登录须先完成绑定，已绑定的普通用户无法自助关闭（可使用「更换验证器」）。关闭不会取消任何用户已开启的二次验证或恢复码，且会通知全体超级管理员；已登录的存量会话暂不强制中断。|Applies only to standard users (admins and super admins are always exempt). Standard users without 2FA must complete setup on next sign-in, and enabled standard users cannot self-disable (Switch authenticator stays available). Turning this off never disables existing 2FA or recovery codes and notifies all super admins; already signed-in sessions are not forcibly cut off.|一般ユーザーのみ適用（管理者・最高管理者は常に対象外）。未設定の一般ユーザーは次回ログイン時に登録が必要となり、有効化済み一般ユーザーは自身で無効化できません（「認証アプリを変更」は利用可能）。オフにしても既存の二段階認証や復旧コードは解除されず全最高管理者へ通知されます。ログイン済みセッションは強制切断しません。'))
@@ -1230,7 +1246,11 @@ function settings(key:string,onSaved?:()=>void){
  let shortenExisting=false
  if(key==='links'){
   delete v._shortenExisting
+  delete v._refererWhitelistText
   shortenExisting=!!shortenExistingEl?.checked
+  if(refererWhitelistEl){
+   v.refererWhitelist=parseRefererWhitelistText(refererWhitelistEl.value)
+  }
   const nextRoleEx:Data={}
   for(const rk of ['admin','superadmin'] as const){
    delete v[`roleEx.${rk}.maxDays`]
@@ -3591,6 +3611,9 @@ function formatSettingDiffVal(key:string,val:unknown,present:boolean){
  }
  if(typeof val==='number'&&/^(defaultQuota|cacheBytes|officeMaxBytes)$/.test(key)){
   return `${size(val)}（${val.toLocaleString()} ${t('字节|bytes|バイト')}）`
+ }
+ if(key==='refererWhitelist'&&Array.isArray(val)){
+  return val.length?val.map(String).join('\n'):t('（空，不限制）|(empty, unrestricted)|（空・制限なし）')
  }
  if(typeof val==='object')return JSON.stringify(val,null,2)
  return String(val)===''?t('（空）|(empty)|（空）'):String(val)

@@ -219,6 +219,12 @@ func (c *request) admin(p []string) any {
 					if _, hasB := raw["bundleMaxBytes"]; !hasB {
 						raw["bundleMaxBytes"] = maxB
 					}
+					if _, hasHot := raw["blockHotlink"]; !hasHot {
+						raw["blockHotlink"] = false
+					}
+					if _, hasRef := raw["refererWhitelist"]; !hasRef {
+						raw["refererWhitelist"] = extractRefererWhitelist(linksCfg)
+					}
 				}
 			}
 			if key == "storage" {
@@ -310,6 +316,12 @@ func (c *request) admin(p []string) any {
 					}
 					if _, hasB := raw["bundleMaxBytes"]; !hasB {
 						raw["bundleMaxBytes"] = maxB
+					}
+					if _, hasHot := raw["blockHotlink"]; !hasHot {
+						raw["blockHotlink"] = false
+					}
+					if _, hasRef := raw["refererWhitelist"]; !hasRef {
+						raw["refererWhitelist"] = extractRefererWhitelist(vals)
 					}
 				}
 			}
@@ -668,6 +680,18 @@ func (c *request) validateSettings(section string, v M, existing M) M {
 		}
 		if v.has("roleExceptions") {
 			v["roleExceptions"] = validateLinkRoleExceptions(v["roleExceptions"])
+		}
+		if v.has("blockHotlink") {
+			if _, ok := v["blockHotlink"].(bool); !ok {
+				bad()
+			}
+		}
+		if v.has("refererWhitelist") {
+			norm, ok := validateRefererWhitelist(v["refererWhitelist"])
+			if !ok {
+				fail(400, "invalid", "Referer 白名单每项须为完整来源（http:// 或 https://，不含路径、通配符或凭据）")
+			}
+			v["refererWhitelist"] = norm
 		}
 		if v.has("bundleMaxFiles") {
 			n, ok := parsePositiveSettingInt(v["bundleMaxFiles"])

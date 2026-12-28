@@ -18,7 +18,6 @@ import (
 	"math"
 	"mime"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -754,12 +753,7 @@ func (c *request) runBundlePreflight(p []string) bundlePreflightInfo {
 			return
 		}
 		cfg := c.settings("links")
-		if ref := c.r.Referer(); ref != "" && cfg.b("blockHotlink") {
-			u, e := url.Parse(ref)
-			if e != nil || u.Scheme+"://"+u.Host != publicOrigin() {
-				deny()
-			}
-		}
+		c.checkPublicReferer(cfg)
 		if capLim := l.n("cap"); capLim > 0 && l.n("downloads") >= capLim {
 			fail(410, "limit", "分享访问次数已用完")
 		}
