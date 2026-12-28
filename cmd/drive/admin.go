@@ -291,6 +291,11 @@ func (c *request) admin(p []string) any {
 				saved["shortenedCount"] = shortened
 				saved["ownersNotified"] = ownersNotified
 			}
+			if key == "media" {
+				c.onCommit = append(c.onCommit, func() {
+					c.db.pruneMediaCacheIfWritable()
+				})
+			}
 			if raw, ok := saved["values"].(map[string]any); ok {
 				clean, _ := stripSensitiveMap(raw)
 				saved["values"] = clean

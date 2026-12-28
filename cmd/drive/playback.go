@@ -71,9 +71,15 @@ func (c *request) playback(f M, op string) (bool, any) {
 			cleanOnce.Do(func() {
 				_ = file.Close()
 				releaseUse()
+				pruneMediaCacheAfterRelease()
 			})
 		}
 		c.onExit = append(c.onExit, cleanup)
+		if c.defaultPoolWritable() {
+			now := time.Now()
+			_ = os.Chtimes(base+".ts", now, now)
+			_ = os.Chtimes(base+".m3u8", now, now)
+		}
 		c.w.Header().Set("Content-Type", "video/mp2t")
 		c.w.Header().Set("X-Accel-Buffering", "no")
 		c.after = func() {
@@ -102,6 +108,11 @@ func (c *request) playback(f M, op string) (bool, any) {
 		return data, true
 	}
 	data, ok := readCachedHLS()
+	if ok && c.defaultPoolWritable() {
+		now := time.Now()
+		_ = os.Chtimes(base+".m3u8", now, now)
+		_ = os.Chtimes(base+".ts", now, now)
+	}
 	if !ok {
 		converter <- struct{}{}
 		defer func() { <-converter }()
@@ -117,6 +128,14 @@ func (c *request) playback(f M, op string) (bool, any) {
 			ctx, cancel := context.WithTimeout(c.r.Context(), 10*time.Minute)
 			defer cancel()
 			hls(ctx, inPath, work)
+			tsSt, e := os.Stat(filepath.Join(work, "stream.ts"))
+			must(e)
+			m3u8St, e := os.Stat(filepath.Join(work, "index.m3u8"))
+			must(e)
+			budget := c.settings("media").n("cacheBytes")
+			if tsSt.Size() <= 0 || m3u8St.Size() <= 0 || tsSt.Size()+m3u8St.Size() >= 4294967296 || tsSt.Size()+m3u8St.Size() > budget {
+				fail(413, "conversion", "HLS 输出超出预览缓存上限")
+			}
 			tsFile, e := publishDerivativeAndHoldShared(filepath.Join(work, "stream.ts"), base+".ts")
 			must(e)
 			defer tsFile.Close()
@@ -125,7 +144,11 @@ func (c *request) playback(f M, op string) (bool, any) {
 			defer m3u8File.Close()
 			data, e = io.ReadAll(m3u8File)
 			must(e)
-			cachePrune(dir, c.settings("media").n("cacheBytes"))
+			cachePrune(dir, budget)
+		} else if c.defaultPoolWritable() {
+			now := time.Now()
+			_ = os.Chtimes(base+".m3u8", now, now)
+			_ = os.Chtimes(base+".ts", now, now)
 		}
 	}
 	q.Set("part", "stream")

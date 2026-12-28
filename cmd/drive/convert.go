@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -293,8 +295,9 @@ func officePDF(ctx context.Context, src io.Reader, ext, dir string, maxBytes int
 var derivativeCachePattern = regexp.MustCompile(`^[0-9a-f]{64}\.(jpg|pdf|m4a|mp4|m3u8|ts)$`)
 
 var (
-	derivativeUseMu sync.Mutex
-	derivativeInUse = map[string]int{}
+	derivativeUseMu   sync.Mutex
+	derivativeInUse   = map[string]int{}
+	cachePrunePending atomic.Bool
 )
 
 func derivativeCategory(name string) (cat string, stem string, ok bool) {
@@ -348,6 +351,47 @@ func isDerivativeActive(name string) bool {
 	n := derivativeInUse[name]
 	derivativeUseMu.Unlock()
 	return n > 0
+}
+
+func snapshotActiveDerivatives() map[string]bool {
+	derivativeUseMu.Lock()
+	active := make(map[string]bool, len(derivativeInUse))
+	for k, n := range derivativeInUse {
+		if n > 0 {
+			active[k] = true
+		}
+	}
+	derivativeUseMu.Unlock()
+	return active
+}
+
+func measureSubtreeBytes(p string) int64 {
+	st, err := os.Lstat(p)
+	if err != nil {
+		return 0
+	}
+	if st.Mode().IsRegular() {
+		return st.Size()
+	}
+	if !st.IsDir() {
+		return 0
+	}
+	var total int64
+	_ = filepath.WalkDir(p, func(_ string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d == nil {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if d.Type().IsRegular() {
+			if info, err := d.Info(); err == nil && info.Mode().IsRegular() {
+				total += info.Size()
+			}
+		}
+		return nil
+	})
+	return total
 }
 
 func flockFile(fd, how int) error {
@@ -516,9 +560,14 @@ func measureMediaCache(budget int64) M {
 		"budget":                budget,
 		"totalBytes":            int64(0),
 		"totalFiles":            int64(0),
+		"inUseBytes":            int64(0),
+		"inUseFiles":            int64(0),
+		"overBudget":            false,
 		"categories":            cats,
 		"activeTempCount":       int64(0),
+		"activeTempBytes":       int64(0),
 		"otherFiles":            int64(0),
+		"otherBytes":            int64(0),
 		"imageThumbnailsOnDisk": false,
 	}
 	entries, err := os.ReadDir(dir)
@@ -529,11 +578,13 @@ func measureMediaCache(budget int64) M {
 		must(err)
 	}
 	out["exists"] = true
-	var totalBytes, totalFiles, tempCount, otherCount int64
+	activeMap := snapshotActiveDerivatives()
+	var totalBytes, totalFiles, inUseBytes, inUseFiles, tempCount, tempBytes, otherCount, otherBytes int64
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.HasPrefix(name, "tmp-") || strings.HasPrefix(name, ".src-") {
 			tempCount++
+			tempBytes += measureSubtreeBytes(filepath.Join(dir, name))
 			continue
 		}
 		if !entry.Type().IsRegular() {
@@ -543,6 +594,9 @@ func measureMediaCache(budget int64) M {
 		cat, _, ok := derivativeCategory(name)
 		if !ok {
 			otherCount++
+			if st, err := entry.Info(); err == nil && st.Mode().IsRegular() {
+				otherBytes += st.Size()
+			}
 			continue
 		}
 		st, err := entry.Info()
@@ -552,14 +606,23 @@ func measureMediaCache(budget int64) M {
 		sz := st.Size()
 		totalBytes += sz
 		totalFiles++
+		if activeMap[name] {
+			inUseBytes += sz
+			inUseFiles++
+		}
 		cMap := cats[cat]
 		cMap["bytes"] = cMap["bytes"].(int64) + sz
 		cMap["files"] = cMap["files"].(int64) + 1
 	}
 	out["totalBytes"] = totalBytes
 	out["totalFiles"] = totalFiles
+	out["inUseBytes"] = inUseBytes
+	out["inUseFiles"] = inUseFiles
+	out["overBudget"] = totalBytes > budget
 	out["activeTempCount"] = tempCount
+	out["activeTempBytes"] = tempBytes
 	out["otherFiles"] = otherCount
+	out["otherBytes"] = otherBytes
 	return out
 }
 
@@ -639,6 +702,7 @@ func cachePrune(dir string, budget int64) {
 	entries, e := os.ReadDir(dir)
 	if e != nil {
 		if os.IsNotExist(e) {
+			cachePrunePending.Store(false)
 			return
 		}
 		must(e)
@@ -646,9 +710,13 @@ func cachePrune(dir string, budget int64) {
 	root, e := os.OpenRoot(dir)
 	must(e)
 	defer root.Close()
+	type cacheCandidate struct {
+		names   []string
+		modTime time.Time
+	}
 	var total int64
-	var files []os.FileInfo
-	hlsByStem := map[string][]os.FileInfo{}
+	var candidates []cacheCandidate
+	hlsByStem := map[string]*cacheCandidate{}
 	for _, entry := range entries {
 		if !entry.Type().IsRegular() {
 			continue
@@ -660,38 +728,51 @@ func cachePrune(dir string, budget int64) {
 		st, e := entry.Info()
 		if e == nil && st.Mode().IsRegular() {
 			total += st.Size()
-			files = append(files, st)
 			if cat == "hls" {
-				hlsByStem[stem] = append(hlsByStem[stem], st)
+				grp := hlsByStem[stem]
+				if grp == nil {
+					grp = &cacheCandidate{modTime: st.ModTime()}
+					hlsByStem[stem] = grp
+				} else if st.ModTime().After(grp.modTime) {
+					grp.modTime = st.ModTime()
+				}
+				grp.names = append(grp.names, st.Name())
+			} else {
+				candidates = append(candidates, cacheCandidate{names: []string{st.Name()}, modTime: st.ModTime()})
 			}
 		}
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].ModTime().Before(files[j].ModTime()) })
-	doneHLS := map[string]bool{}
-	for _, f := range files {
+	for _, grp := range hlsByStem {
+		candidates = append(candidates, *grp)
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].modTime.Before(candidates[j].modTime) })
+	for _, cand := range candidates {
 		if total <= budget {
 			break
 		}
-		cat, stem, ok := derivativeCategory(f.Name())
-		if !ok {
-			continue
-		}
-		if cat == "hls" {
-			if doneHLS[stem] {
-				continue
-			}
-			doneHLS[stem] = true
-			var group []string
-			for _, item := range hlsByStem[stem] {
-				group = append(group, item.Name())
-			}
-			_, rb, _ := removeDerivativeGroupIfUnused(root, group)
-			total -= rb
-			continue
-		}
-		_, rb, _ := removeDerivativeGroupIfUnused(root, []string{f.Name()})
+		_, rb, _ := removeDerivativeGroupIfUnused(root, cand.names)
 		total -= rb
 	}
+	cachePrunePending.Store(total > budget)
+}
+
+func (d *db) pruneMediaCacheIfWritable() {
+	defer func() { recover() }()
+	if d == nil || !d.defaultPoolWritable() {
+		return
+	}
+	d.checkPool("default", true)
+	cachePrune(derivatives(), d.settings("media").n("cacheBytes"))
+}
+
+func pruneMediaCacheAfterRelease() {
+	if !cachePrunePending.Load() {
+		return
+	}
+	defer func() { recover() }()
+	d := connect()
+	defer d.close()
+	d.pruneMediaCacheIfWritable()
 }
 func (c *request) derived(f M, src blobReader, mode, extension, typ string, settings M) {
 	defer src.Close()
@@ -711,6 +792,7 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 				_ = file.Close()
 			}
 			releaseUse()
+			pruneMediaCacheAfterRelease()
 		})
 	}
 	transferred := false
@@ -759,13 +841,17 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 			}
 			st, err := os.Stat(tmp)
 			must(err)
-			if st.Size() == 0 || st.Size() >= 4294967296 {
+			budget := settings.n("cacheBytes")
+			if st.Size() <= 0 || st.Size() >= 4294967296 {
 				fail(413, "conversion", "转换输出超出限制")
+			}
+			if st.Size() > budget {
+				fail(413, "conversion", "预览输出超出预览缓存上限")
 			}
 			file, e = publishDerivativeAndHoldShared(tmp, dst)
 			must(e)
 			generated = true
-			cachePrune(dir, settings.n("cacheBytes"))
+			cachePrune(dir, budget)
 		}
 	}
 	must(e)

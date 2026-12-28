@@ -9430,3 +9430,214 @@ func TestPlaybackTicketVersionIdAndPublicVersionIsolation(t *testing.T) {
 		t.Fatalf("public v2 playback body mismatch: code=%d len=%d", r.Code, r.Body.Len())
 	}
 }
+
+func TestMediaCacheOverBudgetOversizedAndPostPlaybackReclaim(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	cachePrunePending.Store(false)
+	defer cachePrunePending.Store(false)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	superCookie := seedUserSession(d, "mcov-admin", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "mcov-user", "user", 64<<20)
+
+	// Set media.cacheBytes = 1000 B with transcode & office enabled.
+	medGet := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/media", superCookie, nil, nil))
+	if r := callDrive("PATCH", "/api/v1/admin/settings/media", superCookie, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"transcode":true,"office":true,"height":720,"cacheBytes":1000}}`, int(medGet.n("version")))), jsonHdr); r.Code != 200 {
+		t.Fatalf("patch media settings: %d %s", r.Code, r.Body.String())
+	}
+
+	upload := func(name string, content []byte) M {
+		body, ct := multipartBody(t, "", name, content)
+		rec := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+
+	keepFile := upload("keep.mp4", []byte("keep-source"))
+	bigTransFile := upload("big.mp4", []byte("big-transcode-source"))
+	bigDocFile := upload("big.docx", []byte("PK\x03\x04synthetic-docx"))
+	oldPlayFile := upload("old.mp4", []byte("old-playing-source"))
+	newPlayFile := upload("new.mp4", []byte("new-playing-source"))
+
+	rowByID := func(fid string) M {
+		return require(d.one("select id,name,kind,size,hash,blob,pool,version_id \"versionId\" from tree where id=$1", fid))
+	}
+	keepRow := rowByID(keepFile.s("id"))
+	bigTransRow := rowByID(bigTransFile.s("id"))
+	oldRow := rowByID(oldPlayFile.s("id"))
+	newRow := rowByID(newPlayFile.s("id"))
+
+	derivDir := ensureDefaultDerivativesDir()
+	keepName := digest(keepRow.s("hash")+"transcode720") + ".mp4"
+	keepPath := filepath.Join(derivDir, keepName)
+	if err := os.WriteFile(keepPath, bytes.Repeat([]byte("K"), 400), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Single background transcode output > cacheBytes (1500 > 1000) fails cleanly, cleans tmp, preserves existing cache.
+	if r := callDrive("GET", "/api/v1/files/"+bigTransFile.s("id")+"/preview?mode=transcode", userCookie, nil, nil); r.Code != 503 {
+		t.Fatalf("queue oversized transcode expected 503, got %d %s", r.Code, r.Body.String())
+	}
+	origTrans := transcodeRunner
+	defer func() { transcodeRunner = origTrans }()
+	var oversizeTmp string
+	transcodeRunner = func(ctx context.Context, input, output, mode string, height int64) {
+		oversizeTmp = output
+		if err := os.WriteFile(output, bytes.Repeat([]byte("X"), 1500), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !runOneTranscodeJob(d) {
+		t.Fatal("expected runOneTranscodeJob to execute oversized transcode")
+	}
+	bigTransName := digest(bigTransRow.s("hash")+"transcode720") + ".mp4"
+	if exists(filepath.Join(derivDir, bigTransName)) || (oversizeTmp != "" && exists(oversizeTmp)) {
+		t.Fatalf("oversized transcode must not publish or leak tmp: target=%v tmp=%q", exists(filepath.Join(derivDir, bigTransName)), oversizeTmp)
+	}
+	if job := d.one("select status,error from jobs where kind='transcode' and source=$1", bigTransRow.s("blob")); job == nil || job.s("status") != "failed" || !strings.Contains(job.s("error"), "预览缓存上限") {
+		t.Fatalf("oversized transcode job expected failed with cache limit message, got %v", job)
+	}
+	if !exists(keepPath) {
+		t.Fatal("rejected oversized transcode must not evict existing valid cache")
+	}
+
+	// 2. Single on-demand c.derived output > cacheBytes (1500 > 1000) returns 413, cleans tmp, preserves existing cache.
+	origProbe := probeOfficeEnv
+	origOfficeRun := runOfficeCommand
+	defer func() {
+		probeOfficeEnv = origProbe
+		runOfficeCommand = origOfficeRun
+	}()
+	probeOfficeEnv = func() officeEnvProbe {
+		return officeEnvProbe{goos: "linux", euid: 999, sofficeExists: true, bwrapPath: true, prlimitPath: true, usernsState: "unverified"}
+	}
+	runOfficeCommand = func(ctx context.Context, args []string) error {
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "--bind" && i+2 < len(args) && args[i+2] == "/out" {
+				pdf := append([]byte("%PDF-1.7\n"), bytes.Repeat([]byte("P"), 1491)...)
+				return os.WriteFile(filepath.Join(args[i+1], "source.pdf"), pdf, 0600)
+			}
+		}
+		return errors.New("missing /out bind")
+	}
+	if r := callDrive("GET", "/api/v1/files/"+bigDocFile.s("id")+"/preview", userCookie, nil, nil); r.Code != 413 || !strings.Contains(r.Body.String(), `"conversion"`) {
+		t.Fatalf("oversized on-demand derived expected 413 conversion, got %d %s", r.Code, r.Body.String())
+	}
+	if !exists(keepPath) {
+		t.Fatal("rejected oversized derived output must not evict existing valid cache")
+	}
+	_ = os.Remove(keepPath)
+
+	// 3. Active playing files fill cache > budget (600 + 600 = 1200 > 1000): both preserved while active,
+	// admin usage accurately reports cached bytes, in-use bytes, temp bytes, and unrecognized bytes.
+	oldName := digest(oldRow.s("hash")+"transcode720") + ".mp4"
+	newName := digest(newRow.s("hash")+"transcode720") + ".mp4"
+	oldPath := filepath.Join(derivDir, oldName)
+	newPath := filepath.Join(derivDir, newName)
+	if err := os.WriteFile(oldPath, bytes.Repeat([]byte("O"), 600), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newPath, bytes.Repeat([]byte("N"), 600), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tOld := time.Now().Add(-10 * time.Minute)
+	tNew := time.Now().Add(-1 * time.Minute)
+	_ = os.Chtimes(oldPath, tOld, tOld)
+	_ = os.Chtimes(newPath, tNew, tNew)
+
+	tmpDir := filepath.Join(derivDir, "tmp-active-test")
+	if err := os.MkdirAll(tmpDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+	if err := os.WriteFile(filepath.Join(tmpDir, "work.bin"), bytes.Repeat([]byte("T"), 123), 0600); err != nil {
+		t.Fatal(err)
+	}
+	otherPath := filepath.Join(derivDir, "notes.txt")
+	if err := os.WriteFile(otherPath, bytes.Repeat([]byte("Z"), 45), 0600); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(otherPath)
+
+	// Hold old.mp4 via c.derived (real playback stream path) and new.mp4 via shared lock + use count.
+	reqOld := &request{
+		db:     d,
+		r:      httptest.NewRequest("GET", "/api/v1/files/"+oldPlayFile.s("id")+"/preview?mode=transcode", nil),
+		w:      httptest.NewRecorder(),
+		method: "GET",
+		status: 200,
+		uid:    "mcov-user",
+		sid:    "mcov-sid",
+		role:   "user",
+	}
+	reqOld.derived(oldRow, d.open(oldRow), "transcode", ".mp4", "video/mp4", d.settings("media"))
+	// Reset oldPath mtime older than newPath so old.mp4 is deterministically the LRU candidate.
+	_ = os.Chtimes(oldPath, tOld, tOld)
+
+	relNewUse := acquireDerivativeUse(newName)
+	newFH, err := openDerivativeShared(newPath)
+	if err != nil {
+		relNewUse()
+		t.Fatal(err)
+	}
+	newClosed := false
+	releaseNew := func() {
+		if !newClosed {
+			newClosed = true
+			_ = newFH.Close()
+			relNewUse()
+		}
+	}
+	defer releaseNew()
+
+	cachePrune(derivDir, 1000)
+	if !exists(oldPath) || !exists(newPath) || !cachePrunePending.Load() {
+		t.Fatalf("active files must survive over-budget prune and arm pending reclaim: old=%v new=%v pending=%v", exists(oldPath), exists(newPath), cachePrunePending.Load())
+	}
+
+	usageOver := decodeJSON(t, callDrive("GET", "/api/v1/admin/media/cache", superCookie, nil, nil))
+	if usageOver.n("totalBytes") != 1200 || usageOver.n("totalFiles") != 2 || usageOver.n("inUseBytes") != 1200 || usageOver.n("inUseFiles") != 2 || !usageOver.b("overBudget") || usageOver.n("activeTempCount") != 1 || usageOver.n("activeTempBytes") != 123 || usageOver.n("otherFiles") != 1 || usageOver.n("otherBytes") != 45 {
+		t.Fatalf("admin cache usage mismatch while active over-budget: %v", usageOver)
+	}
+
+	// 4. Finish old.mp4 playback -> post-release hook automatically reclaims idle old.mp4 while preserving active new.mp4.
+	for i := len(reqOld.onExit) - 1; i >= 0; i-- {
+		reqOld.onExit[i]()
+	}
+	if exists(oldPath) || !exists(newPath) || cachePrunePending.Load() {
+		t.Fatalf("post-playback release must reclaim idle old.mp4 and keep active new.mp4: old=%v new=%v pending=%v", exists(oldPath), exists(newPath), cachePrunePending.Load())
+	}
+	usageAfterOld := decodeJSON(t, callDrive("GET", "/api/v1/admin/media/cache", superCookie, nil, nil))
+	if usageAfterOld.n("totalBytes") != 600 || usageAfterOld.n("totalFiles") != 1 || usageAfterOld.n("inUseBytes") != 600 || usageAfterOld.n("inUseFiles") != 1 || usageAfterOld.b("overBudget") {
+		t.Fatalf("admin cache usage mismatch after old.mp4 release: %v", usageAfterOld)
+	}
+
+	// 5. Admin lowers cacheBytes to 300 while new.mp4 (600 B) is active -> preserved while playing;
+	// read-only default pool refuses deletion; once writable and playback ends, worker path reclaims it to 0 B.
+	medGet2 := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/media", superCookie, nil, nil))
+	if r := callDrive("PATCH", "/api/v1/admin/settings/media", superCookie, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"transcode":true,"office":true,"height":720,"cacheBytes":300}}`, int(medGet2.n("version")))), jsonHdr); r.Code != 200 {
+		t.Fatalf("lower cacheBytes: %d %s", r.Code, r.Body.String())
+	}
+	if !exists(newPath) || !cachePrunePending.Load() {
+		t.Fatalf("lowering cacheBytes must keep active new.mp4 and arm pending reclaim: new=%v pending=%v", exists(newPath), cachePrunePending.Load())
+	}
+	releaseNew()
+	d.rows("update pools set status='readonly' where id='default'")
+	d.pruneMediaCacheIfWritable()
+	if !exists(newPath) {
+		t.Fatal("read-only default pool must never delete cached derivatives during prune")
+	}
+	d.rows("update pools set status='active' where id='default'")
+	d.pruneMediaCacheIfWritable()
+	if exists(newPath) || cachePrunePending.Load() {
+		t.Fatalf("writable worker prune after release must reclaim idle new.mp4: exists=%v pending=%v", exists(newPath), cachePrunePending.Load())
+	}
+	usageFinal := decodeJSON(t, callDrive("GET", "/api/v1/admin/media/cache", superCookie, nil, nil))
+	if usageFinal.n("totalBytes") != 0 || usageFinal.n("totalFiles") != 0 || usageFinal.b("overBudget") {
+		t.Fatalf("final admin cache usage expected 0 B, got %v", usageFinal)
+	}
+}

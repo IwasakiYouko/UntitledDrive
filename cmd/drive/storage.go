@@ -889,6 +889,7 @@ func worker() {
 			d.flushNotifications()
 
 			d.collectGarbage()
+			d.pruneMediaCacheIfWritable()
 			d.runScheduledRepoChecks()
 		}()
 	}

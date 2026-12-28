@@ -832,7 +832,7 @@ function officeStatusCard(st:Data){
  )
 }
 
-function settings(key:string){
+function settings(key:string,onSaved?:()=>void){
  const box=div()
  const path='/admin/settings/'+key
  void load(box,async()=>{
@@ -1074,6 +1074,7 @@ function settings(key:string){
    :t('灾备设置已保存并生效。|Backup settings saved and applied.|バックアップ設定を保存・適用しました。'))
  }
  await refresh()
+ onSaved?.()
  },...controls)
  if(key==='site'){
   const previewBody=div()
@@ -1608,10 +1609,15 @@ function mediaCacheCard(signal?:AbortSignal){
  const renderUsage=(usage:Data)=>{
   const totalBytes=Number(usage.totalBytes||0)
   const totalFiles=Number(usage.totalFiles||0)
+  const inUseBytes=Number(usage.inUseBytes||0)
+  const inUseFiles=Number(usage.inUseFiles||0)
   const budget=typeof usage.budget==='number'&&Number.isFinite(usage.budget)?usage.budget:null
+  const overBudget=usage.overBudget===true||(budget!==null&&totalBytes>budget)
   const cats=(usage.categories&&typeof usage.categories==='object'?usage.categories:{}) as Data
   const activeTemp=Number(usage.activeTempCount||0)
+  const activeTempBytes=Number(usage.activeTempBytes||0)
   const otherFiles=Number(usage.otherFiles||0)
+  const otherBytes=Number(usage.otherBytes||0)
 
   const bar=h('progress')
   if(budget!==null&&budget>0){
@@ -1653,9 +1659,15 @@ function mediaCacheCard(signal?:AbortSignal){
   if(clearAllBtn&&totalFiles===0)clearAllBtn.disabled=true
 
   const resultNote=lastResult?h('p','envNotice wrap',lastResult):null
+  const overNote=overBudget
+   ?h('p','envNotice wrap',inUseFiles>0
+    ?t('当前预览缓存占用暂时高于上限（因存在正在播放或转换中的受保护文件）。播放与转换释放后，系统将自动按最久未访问顺序回收闲置缓存。|Preview cache usage is temporarily above the configured limit because active streams or conversions are lock-protected. Idle entries will be reclaimed automatically in LRU order once released.|再生中または変換中の保護ファイルがあるため、キャッシュ使用量が一時的に上限を超えています。解放後に古い未使用ファイルから自動回収されます。')
+    :t('当前预览缓存占用高于上限；系统将在后台例行维护时按最久未访问顺序自动回收闲置缓存，或可由超级管理员立即手动清理。|Preview cache usage is above the configured limit; idle entries are automatically reclaimed in LRU order during background maintenance, or a super admin can clear them now.|キャッシュ使用量が上限を超えています。バックグラウンド処理で古い未使用ファイルから自動回収されるか、最高管理者が手動で消去できます。'))
+   :null
   const boundaryParts:string[]=[]
-  if(activeTemp>0)boundaryParts.push(`${t('正在转换/临时项（清理自动跳过）|Active temp entries (always skipped)|変換中一時項目（自動スキップ）')}：${activeTemp}`)
-  if(otherFiles>0)boundaryParts.push(`${t('目录内未识别条目（不自动删除）|Unrecognized entries (never auto-deleted)|未識別項目（自動削除対象外）')}：${otherFiles}`)
+  if(inUseFiles>0)boundaryParts.push(`${t('正在播放/转换中受保护|Protected in-use|使用中・保護')}：${inUseFiles} ${t('个文件|files|件')}（${size(inUseBytes)}）`)
+  if(activeTemp>0)boundaryParts.push(`${t('正在转换/临时项（清理自动跳过）|Active temp entries (always skipped)|変換中一時項目（自動スキップ）')}：${activeTemp}（${size(activeTempBytes)}）`)
+  if(otherFiles>0)boundaryParts.push(`${t('目录内未识别条目（不自动删除）|Unrecognized entries (never auto-deleted)|未識別項目（自動削除対象外）')}：${otherFiles}${otherBytes>0?`（${size(otherBytes)}）`:''}`)
 
   host.replaceChildren(card(
    row(
@@ -1664,6 +1676,7 @@ function mediaCacheCard(signal?:AbortSignal){
    ),
    bar,
    hint('口径区分：此处统计的均为 BULK_DIR/default/derivatives/ 下可再生成的预览派生物，不计入用户个人配额；清理不会删除原文件、历史版本、在途上传、灾备快照或远端仅存副本。已打开的流与转换任务受文件锁保护；无状态 HLS 片段请求间隙如被清理，播放器下次打开时将重新生成。|Scope: measures regenerable preview derivatives under BULK_DIR/default/derivatives/ only (separate from user quotas). Clearing never touches originals, versions, uploads, backups, or remote-only copies. Active streams/conversions are lock-protected; stateless HLS requests between segments may re-generate on next open.|対象範囲：BULK_DIR/default/derivatives/ 内の再生成可能な派生物のみ計測（ユーザー容量とは別枠）。元ファイル・履歴・アップロード・バックアップ・リモート原本は対象外です。使用中ストリームと変換中はロック保護されます。'),
+   overNote,
    resultNote,
    grid,
    boundaryParts.length?hint(boundaryParts.join(' · ')):null,
@@ -1688,7 +1701,7 @@ function mediaCacheCard(signal?:AbortSignal){
 
  host.replaceChildren(card(h('div','loading',t('加载中…|Loading…|読み込み中…'))))
  void refreshUsage()
- return host
+ return {el:host,refresh:refreshUsage}
 }
 const confirmRetry='此远端曾拒绝授权。请在服务器上核对凭据后再确认重试。|Access was rejected. Check credentials on the server before retrying.|認証が拒否されました。サーバーで認証情報を確認してから再試行してください。'
 async function editPool(p?:Data){
@@ -3229,8 +3242,13 @@ export function admin(key:string,signal?:AbortSignal){
  if(['links','jobs','pools','invites'].includes(key))main.append(records(key))
  if(key==='links')main.append(adminVisits(signal))
  if(key==='site')main.append(lazyMount(async s=>(await lazyChunk(()=>import('./pages'))).siteLogoCard(root(),s),signal))
- if(key==='media')main.append(mediaCacheCard(signal))
- if(['auth','storage','media','performance','captcha','site','providers','smtp','access'].includes(key)||key==='links'&&root())main.append(settings(key))
+ let mediaCacheRefresh:(()=>void)|undefined
+ if(key==='media'){
+  const mc=mediaCacheCard(signal)
+  mediaCacheRefresh=()=>{void mc.refresh()}
+  main.append(mc.el)
+ }
+ if(['auth','storage','media','performance','captcha','site','providers','smtp','access'].includes(key)||key==='links'&&root())main.append(settings(key,key==='media'?mediaCacheRefresh:undefined))
  if(key==='storage')main.append(link(adminPages.pools,'admin/pools','outline'),settings('backup'),backups(signal))
  if(key==='site'){
  main.append(lazyMount(async ()=>(await lazyChunk(()=>import('./proxy'))).proxyDiagnostics('/admin/diagnose',undefined,saveProxyWarn),signal))
