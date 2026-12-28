@@ -1,12 +1,178 @@
 import {createHash} from 'node:crypto'
+import {lstat, readFile, utimes, writeFile} from 'node:fs/promises'
+import {join, posix, resolve} from 'node:path'
+import {brotliCompressSync, brotliDecompressSync, constants as zlibConstants, gunzipSync, gzipSync} from 'node:zlib'
 import {appleCallback} from './callback'
 import {bundleLicenseBanner} from './src/notices'
-import {readFile} from 'node:fs/promises'
-import {defineConfig} from 'vite'
+import {defineConfig, type Plugin} from 'vite'
 
 const target='http://127.0.0.1:8080'
+const firstPaintJsGzipLimit=300_000
+const firstPaintJsGzipWarn=270_000
+const fixedPublicStatic=['theme.js','tokens.css','app.css','fonts/fonts.css'] as const
+type BuiltChunkInfo={fileName:string;name:string;isEntry:boolean;facadeModuleId:string|null;imports:string[]}
+type AssetSize={raw:number;gz:number;br:number}
 const needsRuntimeLicenseBanner=(chunk:{isEntry:boolean;moduleIds:readonly string[]})=>
   chunk.isEntry||chunk.moduleIds.some(m=>/node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(m))
+function extractLocalRefs(html:string,tag:'script'|'link',relFilter?:string):string[]{
+  const refs:string[]=[]
+  const re=new RegExp(`<${tag}\\b([^>]*)>`,'gi')
+  for(const match of html.matchAll(re)){
+    const attrs=match[1]||''
+    if(relFilter){
+      const rel=attrs.match(/\brel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i)
+      const relVal=(rel?.[1]??rel?.[2]??rel?.[3]??'').trim().toLowerCase()
+      if(!relVal.split(/\s+/).includes(relFilter))continue
+    }
+    const attrName=tag==='script'?'src':'href'
+    const ref=attrs.match(new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`,'i'))
+    const raw=(ref?.[1]??ref?.[2]??ref?.[3]??'').trim()
+    if(!raw.startsWith('/')||raw.startsWith('//'))continue
+    const clean=raw.split(/[?#]/,1)[0].replace(/^\/+/,'')
+    if(clean&&!clean.includes('..'))refs.push(clean)
+  }
+  return refs
+}
+function staticPrecompressAndBudgetPlugin():Plugin{
+  let outDir=resolve('dist')
+  const chunks=new Map<string,BuiltChunkInfo>()
+  const builtStaticAssets=new Set<string>()
+  return {
+    name:'drive-static-precompress-and-budget',
+    apply:'build',
+    enforce:'post',
+    configResolved(config){
+      outDir=resolve(config.root,config.build.outDir)
+    },
+    generateBundle(_options,bundle){
+      chunks.clear()
+      builtStaticAssets.clear()
+      for(const item of Object.values(bundle)){
+        if(/^assets\/[a-zA-Z0-9_-]+\.(js|css)$/.test(item.fileName)){
+          builtStaticAssets.add(item.fileName)
+        }
+        if(item.type==='chunk'){
+          chunks.set(item.fileName,{
+            fileName:item.fileName,
+            name:item.name||'',
+            isEntry:Boolean(item.isEntry),
+            facadeModuleId:item.facadeModuleId??null,
+            imports:Array.isArray(item.imports)?[...item.imports]:[]
+          })
+        }
+      }
+    },
+    async closeBundle(error){
+      if(error||chunks.size===0)return
+      const html=await readFile(join(outDir,'index.html'),'utf8')
+      const entryScripts=extractLocalRefs(html,'script')
+      const entryPreloads=extractLocalRefs(html,'link','modulepreload')
+      const entryStyles=extractLocalRefs(html,'link','stylesheet')
+      if(!entryScripts.includes('theme.js'))throw Error('Missing /theme.js script reference in built index.html')
+      const targets=new Set<string>([...builtStaticAssets,...fixedPublicStatic])
+      for(const ref of [...entryScripts,...entryPreloads,...entryStyles]){
+        if(/\.(js|css)$/.test(ref))targets.add(ref)
+      }
+      const metrics=new Map<string,AssetSize>()
+      let gzWritten=0,brWritten=0
+      for(const rel of [...targets].sort()){
+        if(!/\.(js|css)$/.test(rel))continue
+        const full=join(outDir,rel)
+        const st=await lstat(full)
+        if(!st.isFile()||st.isSymbolicLink()){
+          throw Error(`Unexpected static asset for pre-compression: ${rel}`)
+        }
+        const raw=await readFile(full)
+        if(raw.length===0){
+          throw Error(`Empty static asset for pre-compression: ${rel}`)
+        }
+        const gz=gzipSync(raw,{level:9})
+        if(!gunzipSync(gz).equals(raw))throw Error(`Gzip round-trip mismatch: ${rel}`)
+        const br=brotliCompressSync(raw,{
+          params:{
+            [zlibConstants.BROTLI_PARAM_QUALITY]:11,
+            [zlibConstants.BROTLI_PARAM_MODE]:zlibConstants.BROTLI_MODE_TEXT,
+            [zlibConstants.BROTLI_PARAM_SIZE_HINT]:raw.length
+          }
+        })
+        if(!brotliDecompressSync(br).equals(raw))throw Error(`Brotli round-trip mismatch: ${rel}`)
+        if(gz.length<raw.length){
+          await writeFile(full+'.gz',gz)
+          await utimes(full+'.gz',st.atime,st.mtime)
+          gzWritten++
+        }
+        if(br.length<raw.length){
+          await writeFile(full+'.br',br)
+          await utimes(full+'.br',st.atime,st.mtime)
+          brWritten++
+        }
+        metrics.set(rel,{raw:raw.length,gz:gz.length,br:br.length})
+      }
+      const entryChunk=[...chunks.values()].find(c=>c.isEntry)
+      if(!entryChunk)throw Error('Missing entry JS chunk for first-paint budget check')
+      const findRouteChunk=(route:'auth'|'drive'|'media'|'admin')=>{
+        const suffix=`/src/${route}.ts`
+        for(const c of chunks.values()){
+          if(c.facadeModuleId&&c.facadeModuleId.replaceAll('\\','/').endsWith(suffix))return c.fileName
+        }
+        for(const c of chunks.values()){
+          if(c.name===route)return c.fileName
+        }
+        throw Error(`Missing expected route chunk for first-paint budget check: ${route}`)
+      }
+      const resolveDep=(fromRel:string,dep:string)=>{
+        if(chunks.has(dep))return dep
+        return posix.normalize(dep.startsWith('/')?dep.slice(1):posix.join(posix.dirname(fromRel),dep))
+      }
+      const collectJs=(roots:readonly string[])=>{
+        const seen=new Set<string>()
+        const queue=[...roots]
+        while(queue.length){
+          const rel=queue.shift()!
+          if(!rel.endsWith('.js')||seen.has(rel))continue
+          seen.add(rel)
+          const info=chunks.get(rel)
+          if(info){
+            for(const dep of info.imports)queue.push(resolveDep(rel,dep))
+          }
+        }
+        return [...seen].sort()
+      }
+      const sum=(list:readonly string[])=>{
+        let raw=0,gz=0,br=0
+        for(const rel of list){
+          const m=metrics.get(rel)
+          if(!m)throw Error(`Missing size metric for ${rel}`)
+          raw+=m.raw;gz+=m.gz;br+=m.br
+        }
+        return {raw,gz,br}
+      }
+      const entryJsRoots=[...new Set([...entryScripts,...entryPreloads,entryChunk.fileName].filter(f=>f.endsWith('.js')))]
+      const budgets:[string,string[],boolean][]=[
+        ['login',collectJs([...entryJsRoots,findRouteChunk('auth')]),true],
+        ['files',collectJs([...entryJsRoots,findRouteChunk('drive')]),true],
+        ['public',collectJs([...entryJsRoots,findRouteChunk('media')]),true],
+        ['admin',collectJs([...entryJsRoots,findRouteChunk('admin')]),false]
+      ]
+      const cssList=[...new Set(entryStyles.filter(f=>f.endsWith('.css')))].sort()
+      if(cssList.length===0)throw Error('Missing entry CSS references in built index.html')
+      console.log(`[web-precompress] generated .gz (${gzWritten}/${metrics.size}) and .br (${brWritten}/${metrics.size}) for static JS/CSS; originals intact; index.html & fonts/*.woff2 untouched`)
+      for(const [label,list,enforced] of budgets){
+        const total=sum(list)
+        const suffix=enforced?`/ ${firstPaintJsGzipLimit} B`:'(UQ-08 separate, not gated)'
+        console.log(`[web-budget] ${label} JS (${list.length} files): raw=${total.raw} B, gzip9=${total.gz} B ${suffix}, br11=${total.br} B (info only) [${list.join(', ')}]`)
+        if(enforced&&total.gz>firstPaintJsGzipLimit){
+          throw Error(`First-paint JS gzip budget exceeded for ${label}: ${total.gz} B > ${firstPaintJsGzipLimit} B`)
+        }
+        if(enforced&&total.gz>=firstPaintJsGzipWarn){
+          console.warn(`[web-budget] warning: ${label} first-paint JS gzip ${total.gz} B is approaching ${firstPaintJsGzipLimit} B`)
+        }
+      }
+      const cssTotal=sum(cssList)
+      console.log(`[web-budget] entry CSS (${cssList.length} files, separate): raw=${cssTotal.raw} B, gzip9=${cssTotal.gz} B, br11=${cssTotal.br} B [${cssList.join(', ')}]`)
+    }
+  }
+}
 export default defineConfig({
   plugins:[{name:'drive-form-post',configureServer(server){
     server.middlewares.use(async(req,res,next)=>{
@@ -67,7 +233,7 @@ export default defineConfig({
         return out
       }
     }
-  }],
+  },staticPrecompressAndBudgetPlugin()],
   server:{
     strictPort:true,
     proxy:{

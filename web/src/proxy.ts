@@ -53,11 +53,11 @@ location ^~ /api/upload/tus/ { proxy_pass http://127.0.0.1:8080; }
 location ^~ /api/v1/         { proxy_pass http://127.0.0.1:8080; }
 location ^~ /d/              { proxy_pass http://127.0.0.1:8080; }
 location ^~ /api/            { return 404; }
-location ^~ /assets/         { add_header Cache-Control "public, max-age=31536000, immutable"; try_files $uri =404; }
-location = /theme.js         { add_header Cache-Control "public, no-cache"; try_files $uri =404; }
-location = /tokens.css       { add_header Cache-Control "public, no-cache"; try_files $uri =404; }
-location = /app.css          { add_header Cache-Control "public, no-cache"; try_files $uri =404; }
-location = /fonts/fonts.css  { add_header Cache-Control "public, no-cache"; try_files $uri =404; }
+location ^~ /assets/         { gzip_static on; gzip_vary on; gzip_proxied any; add_header Cache-Control "public, max-age=31536000, immutable"; try_files $uri =404; }
+location = /theme.js         { gzip_static on; gzip_vary on; gzip_proxied any; add_header Cache-Control "public, no-cache"; try_files $uri =404; }
+location = /tokens.css       { gzip_static on; gzip_vary on; gzip_proxied any; add_header Cache-Control "public, no-cache"; try_files $uri =404; }
+location = /app.css          { gzip_static on; gzip_vary on; gzip_proxied any; add_header Cache-Control "public, no-cache"; try_files $uri =404; }
+location = /fonts/fonts.css  { gzip_static on; gzip_vary on; gzip_proxied any; add_header Cache-Control "public, no-cache"; try_files $uri =404; }
 location ^~ /brand/          { add_header Cache-Control "public, no-cache"; try_files $uri =404; }
 location ^~ /fonts/          { add_header Cache-Control "no-store"; try_files $uri =404; }
 location = /index.html       { add_header Cache-Control "private, no-store" always; try_files $uri =404; }
