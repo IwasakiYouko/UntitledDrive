@@ -2750,16 +2750,16 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 			t.Fatalf("schemaMigrations[%d].rev=%d want %d", i, step.rev, i+1)
 		}
 	}
-	if expectedStorageRevision() != 23 {
-		t.Fatalf("expectedStorageRevision=%d want 23", expectedStorageRevision())
+	if expectedStorageRevision() != 24 {
+		t.Fatalf("expectedStorageRevision=%d want 24", expectedStorageRevision())
 	}
 	for i, step := range storageMigrations {
 		if step.rev != int64(i+1) {
 			t.Fatalf("storageMigrations[%d].rev=%d want %d", i, step.rev, i+1)
 		}
 	}
-	if !schemaLedgerComplete(M{"n": int64(23), "min_v": int64(1), "max_v": int64(23)}, 23) {
-		t.Fatal("exact 1..23 ledger must pass")
+	if !schemaLedgerComplete(M{"n": int64(24), "min_v": int64(1), "max_v": int64(24)}, 24) {
+		t.Fatal("exact 1..24 ledger must pass")
 	}
 	for _, badLedger := range []M{
 		nil,
@@ -2822,8 +2822,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		runStartupBootstrap(emptyState)
 		onStorageMigrationApply = nil
 
-		if len(applied) != 23 {
-			t.Fatalf("fresh DB expected 23 storage migrations applied, got %v", applied)
+		if len(applied) != 24 {
+			t.Fatalf("fresh DB expected 24 storage migrations applied, got %v", applied)
 		}
 		for i, rev := range applied {
 			if rev != int64(i+1) {
@@ -2839,7 +2839,7 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		if v := de.one("select array_agg(v order by v)::text v from schema_version").s("v"); v != "{1,2,3,4}" {
 			t.Fatalf("unexpected fresh schema_version: %s", v)
 		}
-		if v := de.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23}" {
+		if v := de.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24}" {
 			t.Fatalf("unexpected fresh storage_revision: %s", v)
 		}
 		if wm := de.one("select weight_mode from pools where id='default'").s("weight_mode"); wm != "auto" {
@@ -2860,8 +2860,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		facts := M(dbChk["facts"].(map[string]any))
 		if dbChk.s("status") != "pass" || dbChk.s("code") != "ok" ||
 			jsonInt64(t, facts, "schemaVersion") != 4 ||
-			jsonInt64(t, facts, "storageRevision") != 23 ||
-			jsonInt64(t, facts, "expectedStorageRevision") != 23 {
+			jsonInt64(t, facts, "storageRevision") != 24 ||
+			jsonInt64(t, facts, "expectedStorageRevision") != 24 {
 			t.Fatalf("unexpected database setup check: %v", dbChk)
 		}
 		if p, ok := catchProblem(func() {
@@ -3034,19 +3034,23 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		runStartupBootstrap(v3State)
 		onStorageMigrationApply = nil
 
-		if len(applied) != 20 {
-			t.Fatalf("v3->v23 retry expected 20 applied revisions (4..23), got %v", applied)
+		if len(applied) != 21 {
+			t.Fatalf("v3->v24 retry expected 21 applied revisions (4..24), got %v", applied)
 		}
 		for i, rev := range applied {
 			if rev != int64(i+4) {
-				t.Fatalf("v3->v23 upgrade order mismatch at %d: got %v", i, applied)
+				t.Fatalf("v3->v24 upgrade order mismatch at %d: got %v", i, applied)
 			}
 		}
 		if token != "" {
 			t.Fatal("populated upgraded instance must not issue a setup token")
 		}
-		if v := d3.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23}" {
+		if v := d3.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24}" {
 			t.Fatalf("unexpected upgraded storage_revision: %s", v)
+		}
+		if d3.one("select 1 x from information_schema.tables where table_schema='drive' and table_name='copy_jobs'") == nil ||
+			d3.one("select 1 x from information_schema.tables where table_schema='drive' and table_name='copy_items'") == nil {
+			t.Fatal("v3->v24 upgrade must create drive.copy_jobs and drive.copy_items")
 		}
 		if d3.one("select 1 x from information_schema.tables where table_schema='drive' and table_name='media_metadata'") == nil {
 			t.Fatal("v3->v23 upgrade must create drive.media_metadata")

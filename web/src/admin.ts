@@ -360,6 +360,7 @@ function jobActionButtons(j:Data,onUpdated:()=>void):HTMLElement[]{
  const item='/admin/jobs/'+id(String(j.id))
  const isTranscode=String(j.kind||'')==='transcode'
  const isProbe=String(j.kind||'')==='probe'
+ const isCopy=String(j.kind||'')==='copy'
  const labelFor=(op:string)=>{
   if(isTranscode){
    const baseLabel=statusName('transcode')+' · '+String(j.fileName||j.source||j.id)+(j.ownerUsername?'（'+String(j.ownerUsername)+'）':'')
@@ -370,6 +371,12 @@ function jobActionButtons(j:Data,onUpdated:()=>void):HTMLElement[]{
   }
   if(isProbe){
    return statusName('probe')+' · '+String(j.fileName||j.source||j.id)+(j.ownerUsername?'（'+String(j.ownerUsername)+'）':'')
+  }
+  if(isCopy){
+   const baseLabel=t('跨所有者复制|Cross-owner copy|所有者間コピー')+' · '+String(j.actorUsername||j.source)+' → '+String(j.destOwnerUsername||j.target)+(j.destFolderName?' / '+String(j.destFolderName):'')
+   if(op==='retry')return baseLabel+' — '+t('仅重新排队失败项目并在提交前复核目标所有者配额；已完成项不会重复复制或重复计费。|Re-queues failed items only after re-checking destination owner quota; completed items are never duplicated or double-billed.|失敗項目のみ保存先所有者の容量を再確認したうえで再キューします。完了済み項目は重複複製・二重計上されません。')
+   if(op==='cancel')return baseLabel+' — '+t('取消后已完成项保持不变，未完成项的配额预占会立即释放。|Completed items stay intact; unused quota reservations for remaining items are released immediately.|完了済み項目は保持され、未完了分の予約容量は直ちに解放されます。')
+   return baseLabel
   }
   const baseLabel=statusName(String(j.kind||''))+' · '+String(j.sourceName||j.source)+' → '+String(j.targetName||j.target)
   if(op==='retry'&&isPoolCapacityJobError(j.error)){
@@ -382,7 +389,7 @@ function jobActionButtons(j:Data,onUpdated:()=>void):HTMLElement[]{
   onUpdated()
   queueMicrotask(()=>toast(t(jobOpToast[op]||done)))
  }),cls)
- const allowQueue=(!isTranscode&&!isProbe)||j.canRetry!==false
+ const allowQueue=(!isTranscode&&!isProbe&&!isCopy)||j.canRetry!==false
  if(j.status==='failed'){
   if(allowQueue)out.push(act('重新排队重试|Retry job|再試行','retry','primary'))
  }else if(j.status==='paused'){
@@ -468,6 +475,40 @@ function probeJobProgress(j:Data){
  }
  if(st==='failed'){
   const errBox=h('p','error snapAlert',String(j.error||t('媒体探测失败|Media probing failed|メディア解析に失敗しました')))
+  errBox.setAttribute('role','alert')
+  box.append(errBox)
+ }
+ return box
+}
+function copyJobProgress(j:Data){
+ if(String(j.kind||'')!=='copy')return null
+ const st=String(j.status||'')
+ const actor=String(j.actorUsername||j.source||'')
+ const destOwner=String(j.destOwnerUsername||j.target||'')
+ const destFolder=j.destFolderName?' / '+String(j.destFolderName):''
+ const parts:Child[]=[
+  hint(`${t(labels.doneItems)}：${Number(j.doneItems??j.done??0)} / ${Number(j.totalItems||0)}`)
+ ]
+ if(typeof j.remaining==='number'&&j.remaining>0){
+  const remBytes=typeof j.remainingBytes==='number'?'（'+size(j.remainingBytes)+'）':''
+  parts.push(hint(`${t(labels.remaining)}：${j.remaining}${remBytes}`))
+ }
+ if(typeof j.reservedBytes==='number'&&j.reservedBytes>0){
+  parts.push(hint(`${t(labels.reservedBytes)}：${size(j.reservedBytes)}`))
+ }
+ if(typeof j.skippedItems==='number'&&j.skippedItems>0){
+  parts.push(hint(`${t(labels.skippedItems)}：${j.skippedItems}`))
+ }
+ if(typeof j.failedItems==='number'&&j.failedItems>0){
+  parts.push(h('span','error',`${t(labels.failedItems)}：${j.failedItems}`))
+ }
+ if(j.updated)parts.push(hint(t(labels.updatedAt)+'：'+date(String(j.updated))))
+ const box=h('div','stack jobBox',
+  row(h('strong','wrap',t('跨所有者复制|Cross-owner copy|所有者間コピー')+'：'+actor+' → '+destOwner+destFolder),jobBadge(st)),
+  h('div','row poolFacts',...parts)
+ )
+ if(st==='failed'){
+  const errBox=h('p','error snapAlert',String(j.error||t('跨所有者复制部分或全部失败，未用预占已释放|Cross-owner copy failed; unused reservations were released|所有者間コピーが失敗しました（未使用の予約容量は解放済み）')))
   errBox.setAttribute('role','alert')
   box.append(errBox)
  }
@@ -2810,7 +2851,7 @@ function records(key:string){
  const poolCapNote=key==='pools'?poolCapacityNotice(r):null
  const relatedJobs=key==='pools'?activePoolJobs.filter(j=>j.source===r.id||j.target===r.id).map(j=>poolJobProgress(j,true)):[]
  const poolRetireEl=key==='pools'&&r.retire&&typeof r.retire==='object'?retireReadinessBox(r,r.retire as Data):null
- const jobBlock=key==='jobs'?(r.kind==='transcode'?transcodeJobProgress(r):r.kind==='probe'?probeJobProgress(r):poolJobProgress(r,false)):null
+ const jobBlock=key==='jobs'?(r.kind==='transcode'?transcodeJobProgress(r):r.kind==='probe'?probeJobProgress(r):r.kind==='copy'?copyJobProgress(r):poolJobProgress(r,false)):null
  const cardEl=card(
   poolHead||(jobBlock?null:row(key==='users'&&userAvatar(r,'userAvatar'),h('strong','wrap',String(r.username||r.name||r.action||r.section||statusName(String(r.kind||''))||r.id)),hint(statusName(r.status||r.role||date(r.createdAt||r.created))),tag)),
   jobBlock,

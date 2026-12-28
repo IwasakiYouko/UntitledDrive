@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {
   api, post, patch, del, list, query, files, filePath, folder, id,
-  content, download, ApiError, type Entry, type Data, type Listing, type MediaInfo, type MediaTrackInfo
+  content, download, ApiError, type Entry, type Data, type Listing, type CopyJobSummary, type MediaInfo, type MediaTrackInfo
 } from './api'
 import {
   h, div, row, card, btn, link, go, form, input, select,
@@ -223,8 +223,21 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   }
  },5000,failed.length>0)
 }
-async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,conflictMode='rename'){
- const res=await post<{succeeded?:string[];failed?:Data[];results?:Data[]}>('/files/batch',{action:'copy',partial:true,conflict:conflictMode,ids:xs.map(y=>y.id),parentId:targetParentId})
+async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,conflictMode='rename',targetOwnerId=''){
+ let res:{succeeded?:string[];failed?:Data[];results?:Data[];copyJobs?:Data[]}
+ try{
+  res=await post<{succeeded?:string[];failed?:Data[];results?:Data[];copyJobs?:Data[]}>('/files/batch',{action:'copy',partial:true,conflict:conflictMode,ids:xs.map(y=>y.id),parentId:targetParentId})
+ }catch(e){
+  if(e instanceof ApiError&&e.status===507&&e.code==='quota'){
+   notifySpaceAndFilesChanged()
+   const isOtherOwner=Boolean(targetOwnerId&&state.user?.id&&targetOwnerId!==state.user.id)
+   toast(t(isOtherOwner
+    ?'目标文件夹所有者空间不足，整批复制已取消（未占用配额）。|Destination folder owner does not have enough quota; the copy batch was rejected without reserving space.|保存先フォルダ所有者の容量が不足しているため、一括コピーは受付されませんでした（容量予約なし）。'
+    :'个人配额空间不足，整批复制已取消；可在空间分析中清理。|Insufficient personal quota; the copy batch was rejected. Free up space in Space analysis.|個人容量が不足しているため一括コピーできませんでした。容量分析で整理してください。'),true)
+   return
+  }
+  throw e
+ }
  const okResults=Array.isArray(res.results)?res.results:[]
  const failed=Array.isArray(res.failed)?res.failed:[]
  state.refresh()
@@ -235,12 +248,20 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   toast(reason,true)
   return
  }
+ const asyncResults=okResults.filter(r=>r.async===true)
  const skippedResults=okResults.filter(r=>r.skipped===true)
- const overwrittenResults=okResults.filter(r=>r.overwritten===true)
- const copiedResults=okResults.filter(r=>r.skipped!==true&&r.overwritten!==true)
+ const overwrittenResults=okResults.filter(r=>r.overwritten===true&&r.async!==true)
+ const copiedResults=okResults.filter(r=>r.skipped!==true&&r.overwritten!==true&&r.async!==true)
  const renamedResults=copiedResults.filter(r=>Boolean(r.renamedFrom))
  const parts:string[]=[]
- if(copiedResults.length===1&&!overwrittenResults.length&&!skippedResults.length&&!failed.length){
+ if(asyncResults.length>0){
+  parts.push(l==='en'
+   ?`Queued background physical copy of ${asyncResults.length} item(s) to "${targetLabel}" (destination quota reserved; items appear once finished).`
+   :l==='ja'
+    ?`${asyncResults.length} 件を「${targetLabel}」へバックグラウンド複製キューに追加しました（保存先の容量を予約済み・完了後に表示されます）。`
+    :`已提交 ${asyncResults.length} 项后台物理复制至「${targetLabel}」（目标配额已预占，完成后自动显示）。`)
+ }
+ if(copiedResults.length===1&&!asyncResults.length&&!overwrittenResults.length&&!skippedResults.length&&!failed.length){
   const nm=String(copiedResults[0].name||xs[0]?.name||'')
   parts.push(l==='en'?`Copied "${nm}" to "${targetLabel}".`:l==='ja'?`「${nm}」を「${targetLabel}」へコピーしました。`:`已将「${nm}」复制至「${targetLabel}」。`)
  }else if(copiedResults.length>0){
@@ -251,7 +272,7 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  }else if(renamedResults.length>0){
   parts.push(l==='en'?`${renamedResults.length} auto-renamed.`:l==='ja'?`${renamedResults.length} 件を自動改名しました。`:`其中 ${renamedResults.length} 项因同名已自动重命名。`)
  }
- if(overwrittenResults.length===1&&!copiedResults.length){
+ if(overwrittenResults.length===1&&!copiedResults.length&&!asyncResults.length){
   parts.push(l==='en'?`Overwrote "${String(overwrittenResults[0].name||xs[0]?.name||'')}" in "${targetLabel}" as a new version.`:l==='ja'?`「${targetLabel}」内の「${String(overwrittenResults[0].name||xs[0]?.name||'')}」を新版として上書きしました。`:`已将「${String(overwrittenResults[0].name||xs[0]?.name||'')}」覆盖至「${targetLabel}」并生成新版本。`)
  }else if(overwrittenResults.length>0){
   parts.push(l==='en'?`${overwrittenResults.length} overwritten as new version(s).`:l==='ja'?`${overwrittenResults.length} 件を新版として上書きしました。`:`${overwrittenResults.length} 个同名文件已覆盖生成新版本。`)
@@ -345,7 +366,9 @@ function describeEntries(xs:Entry[]){
 function destination(items:Entry[],action:string,label:string){
  const shareRoot=items[0]?.shareRootId||''
  const isSharedMove=action==='move'&&!!shareRoot
- const canCopyToShare=action==='copy'&&!!shareRoot&&items.every(y=>y.shareRootId===shareRoot&&y.permission!=='read')
+ const isCopy=action==='copy'
+ const canCopyToCurrentShare=isCopy&&!!shareRoot&&items.every(y=>y.shareRootId===shareRoot&&y.permission!=='read')
+ const SHARED_PICKER_ROOT='__shared__'
  const conflictSelect=select('conflict',{
   rename:'自动改名（保留原项目）|Auto-rename (keep existing)|自動改名（既存を保持）',
   skip:'跳过同名项目|Skip same-name items|同名項目をスキップ',
@@ -362,19 +385,31 @@ function destination(items:Entry[],action:string,label:string){
  let activeRoot=isSharedMove?shareRoot:''
  let browseGen=0,browseCtrl:AbortController|null=null
  let curKey='',curFolderEntries:Entry[]=[],curNextCursor='',curHasMoreFolders=false,loadingMoreFolders=false,moreFoldersErr=''
- let curTargetReadOnly=false,curTargetLabel='',curCrumbs:Entry[]=[]
+ let curTargetReadOnly=false,curTargetLabel='',curTargetOwnerId='',curCrumbs:Entry[]=[]
  d.addEventListener('close',()=>{browseGen++;browseCtrl?.abort();browseCtrl=null})
  const renderDestBox=()=>{
+  const inSharedList=curKey===SHARED_PICKER_ROOT
+  const isCrossOwnerTarget=isCopy&&!inSharedList&&Boolean(curTargetOwnerId)&&items.some(y=>Boolean(y.ownerId)&&y.ownerId!==curTargetOwnerId)
+  const rootTabs=isCopy?[row(
+   btn(views.files,()=>{activeRoot='';void browse('',false)},activeRoot===''?'primary':'outline'),
+   btn('与我共享（可写）|Shared with me (writable)|共有フォルダ（書込可）',()=>{activeRoot=SHARED_PICKER_ROOT;void browse(SHARED_PICKER_ROOT,false)},activeRoot===SHARED_PICKER_ROOT?'primary':'outline'),
+   ...(canCopyToCurrentShare?[btn('当前共享目录|Current shared folder|現在の共有フォルダ',()=>{activeRoot=shareRoot;void browse(shareRoot,false)},activeRoot===shareRoot?'primary':'outline')]:[])
+  )]:[]
   const rootNav=isSharedMove
    ?[hint('仅限当前共享目录范围内移动（不可混入个人目录）|Move is restricted to this shared folder scope|移動先はこの共有フォルダ内に限定されます'),...curCrumbs.map((x,idx)=>btn((idx?'› ':'')+x.name,()=>void browse(x.id,false)))]
-   :[...(canCopyToShare?[row(btn(views.files,()=>{activeRoot='';void browse('',false)},activeRoot===''?'primary':'outline'),btn('当前共享目录|Current shared folder|現在の共有フォルダ',()=>{activeRoot=shareRoot;void browse(shareRoot,false)},activeRoot===shareRoot?'primary':'outline'))]:[]),...(activeRoot===''?[btn(views.files,()=>void browse('',false)),...curCrumbs.map(x=>btn('› '+x.name,()=>void browse(x.id,false)))]:curCrumbs.map((x,idx)=>btn((idx?'› ':'')+x.name,()=>void browse(x.id,false))))]
+   :[...rootTabs,...(inSharedList
+     ?[hint('请选择一个具有读写权限的共享文件夹作为复制目标。|Choose a writable shared folder as the copy destination.|コピー先となる書き込み可能な共有フォルダを選択してください。')]
+     :activeRoot===''
+      ?[btn(views.files,()=>void browse('',false)),...curCrumbs.map(x=>btn('› '+x.name,()=>void browse(x.id,false)))]
+      :[...(activeRoot===SHARED_PICKER_ROOT?[btn('与我共享|Shared with me|共有された項目',()=>void browse(SHARED_PICKER_ROOT,false))]:[]),...curCrumbs.map((x,idx)=>btn(((idx||activeRoot===SHARED_PICKER_ROOT)?'› ':'')+x.name,()=>void browse(x.id,false)))])]
   const confirmBtn=btn(label,async()=>{
+   if(inSharedList)return
    const conflictMode=conflictSelect.value||'rename'
    d.close()
    if(action==='move')await moveItems(items,curKey,curTargetLabel,conflictMode)
-   else await copyItems(items,curKey,curTargetLabel,conflictMode)
+   else await copyItems(items,curKey,curTargetLabel,conflictMode,curTargetOwnerId)
   },'primary')
-  if(curTargetReadOnly)confirmBtn.disabled=true
+  if(curTargetReadOnly||inSharedList)confirmBtn.disabled=true
   let pagerNode:HTMLElement|null=null
   if(loadingMoreFolders){
    pagerNode=h('div','row destPager',h('small','muted',t('正在加载更多文件夹…|Loading more folders…|さらにフォルダを読み込み中…')))
@@ -384,10 +419,12 @@ function destination(items:Entry[],action:string,label:string){
   }else if(curHasMoreFolders){
    pagerNode=h('div','row destPager',btn('加载更多文件夹|Load more folders|さらにフォルダを読み込む',()=>void browse(curKey,true),'outline'))
   }
+  const folderBtns=curFolderEntries.filter(x=>x.kind==='folder'&&!items.some(y=>y.id===x.id)).map(x=>btn('▰ '+x.name+(x.ownerName?' · '+x.ownerName:''),()=>void browse(x.id,false),'outline'))
   const kids:Node[]=[
    ...rootNav,
+   ...(isCrossOwnerTarget?[hint('跨所有者复制将由后台执行物理复制并预占目标所有者配额，完成前会在目标目录显示「复制中」。|Cross-owner copy runs in the background as a physical copy, reserving destination owner quota and showing "Copying" until finished.|異なる所有者へのコピーはバックグラウンドで物理複製され、保存先所有者の容量を予約して完了まで「コピー中」と表示されます。')]:[]),
    ...(curTargetReadOnly?[hint(readOnlyDirText)]:[]),
-   ...curFolderEntries.filter(x=>x.kind==='folder'&&!items.some(y=>y.id===x.id)).map(x=>btn('▰ '+x.name,()=>void browse(x.id,false),'outline')),
+   ...(inSharedList&&!folderBtns.length?[hint('当前没有具有读写权限的共享文件夹。|No writable shared folders are available.|書き込み可能な共有フォルダはありません。')]:folderBtns),
    ...(pagerNode?[pagerNode]:[]),
    confirmBtn
   ]
@@ -407,6 +444,20 @@ function destination(items:Entry[],action:string,label:string){
    renderDestBox()
   }
   try{
+   if(key===SHARED_PICKER_ROOT){
+    const r=await api<Listing>('/files'+query({view:'shared',sort:'name',order:'asc'}),'GET',undefined,ctrl.signal)
+    if(gen!==browseGen||ctrl.signal.aborted||!d.open)return
+    curTargetReadOnly=false
+    curCrumbs=[]
+    curTargetLabel=t(views.shared)
+    curTargetOwnerId=''
+    curFolderEntries=(r.items||[]).filter(it=>it.kind==='folder'&&it.permission==='write')
+    curHasMoreFolders=false
+    curNextCursor=''
+    loadingMoreFolders=false
+    renderDestBox()
+    return
+   }
    const params:Record<string,string>={sort:'name',order:'asc',limit:String(FOLDER_PAGE_SIZE)}
    if(append&&curNextCursor)params.cursor=curNextCursor
    const r=await files(key,params,ctrl.signal)
@@ -415,6 +466,7 @@ function destination(items:Entry[],action:string,label:string){
     curTargetReadOnly=r.current?.permission==='read'
     curCrumbs=r.breadcrumbs||[]
     curTargetLabel=r.current?.name||(key===''?t(views.files):curCrumbs[curCrumbs.length-1]?.name||t(views.files))
+    curTargetOwnerId=r.current?.ownerId||(key===''?String(state.user?.id||''):'')
    }
    const rows=r.items||[]
    const seen=new Set(curFolderEntries.map(y=>y.id))
@@ -602,6 +654,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   notifySpaceAndFilesChanged()
  }
  let searchIncomplete=false
+ const copyBanner=h('div','envNotice stack')
+ copyBanner.setAttribute('role','status')
+ copyBanner.hidden=true
  const incompleteBanner=h('div','envNotice searchWarn')
  incompleteBanner.setAttribute('role','status')
  incompleteBanner.hidden=true
@@ -1806,6 +1861,31 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    filterChecked=refreshedFilterTail.checked
    filterErr=refreshedFilterTail.err
   }
+  const activeCopyJobs:CopyJobSummary[]=home&&Array.isArray(r.copyJobs)?r.copyJobs:[]
+  if(activeCopyJobs.length){
+   const l=lang()
+   const rowsEl=activeCopyJobs.map(cj=>{
+    const names=Array.isArray(cj.itemNames)&&cj.itemNames.length?cj.itemNames.join(l==='en'?', ':'、'):''
+    const stateTag=h('span','stateTag warn',t(cj.status==='paused'?'复制已暂停|Copy paused|コピー一時停止':'复制中|Copying|コピー中'))
+    const summaryText=l==='en'
+     ?`${cj.doneItems}/${cj.totalItems} item(s) completed, ${cj.remainingItems} remaining${cj.reservedBytes>0?` · Reserved ${size(cj.reservedBytes)}`:''}${names?` (${names})`:''}`
+     :l==='ja'
+      ?`${cj.doneItems}/${cj.totalItems} 件完了・残り ${cj.remainingItems} 件${cj.reservedBytes>0?`・予約 ${size(cj.reservedBytes)}`:''}${names?`（${names}）`:''}`
+      :`已完成 ${cj.doneItems}/${cj.totalItems} 项，剩余 ${cj.remainingItems} 项${cj.reservedBytes>0?` · 预占 ${size(cj.reservedBytes)}`:''}${names?`（${names}）`:''}`
+    const cancelBtn=cj.canCancel?btn('取消复制|Cancel copy|コピーを中止',()=>ask('取消后台复制|Cancel background copy|バックグラウンドコピーを中止',t('取消后已复制完成的文件将保留，未完成项目的配额预占会立即释放。|Already-copied files remain intact, and unused quota reservations for remaining items will be released immediately.|コピー済みのファイルは保持され、未完了項目の予約容量は直ちに解放されます。'),async()=>{
+     await post('/files/copy-jobs/'+id(cj.id)+'/cancel')
+     await refresh()
+     notifySpaceAndFilesChanged()
+     toast(t('已取消后台复制并释放未用预占。|Background copy cancelled and unused reservation released.|バックグラウンドコピーを中止し、未使用の予約容量を解放しました。'))
+    }),'outline'):null
+    return h('div','row',stateTag,h('span','wrap',summaryText),btn('刷新|Refresh|更新',()=>void fetchFilesFn?.(),'outline'),cancelBtn)
+   })
+   copyBanner.replaceChildren(...rowsEl)
+   copyBanner.hidden=false
+  }else{
+   copyBanner.hidden=true
+   copyBanner.replaceChildren()
+  }
   searchIncomplete=Boolean(search&&(r.incomplete||r.timedOut))
   if(searchIncomplete){
    const warnMsg=items.length
@@ -2007,7 +2087,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const applied=await applyListing(r,false,ctrl.signal,gen)
    if(!applied||signal.aborted||ctrl.signal.aborted||gen!==listGen)return
    mountedOnce=true
-   area.replaceChildren(toolbar,readonlyBanner,incompleteBanner,staleNoticeBar,tools,live,table,pagerBar,status,footer())
+   area.replaceChildren(toolbar,readonlyBanner,copyBanner,incompleteBanner,staleNoticeBar,tools,live,table,pagerBar,status,footer())
    renderVirtualRows(true)
    renderPager()
    let wantFocus=''

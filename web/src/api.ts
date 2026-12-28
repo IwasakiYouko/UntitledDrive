@@ -8,7 +8,7 @@ export interface User extends Data {
   id:string; username:string; displayName?:string; role?:'user'|'admin'|'superadmin'
   email?:string; verified?:boolean; recentAuth?:boolean; emailVerificationAvailable?:boolean; unreadNotifications?:number
   totp?:boolean; totpRequired?:boolean; totpSetupRequired?:boolean; recoveryCodesRemaining?:number; recoveryUsed?:boolean
-  quota?:number; used?:number; preferences?:Data; hasAvatar?:boolean; avatarUrl?:string
+  quota?:number; used?:number; reserved?:number; preferences?:Data; hasAvatar?:boolean; avatarUrl?:string
   acceptedTermsVersion?:number; acceptedTermsAt?:string; acceptedTermsLang?:string
   linkPolicy?:LinkPolicy
 }
@@ -21,7 +21,7 @@ export interface MediaInfo {
 }
 export interface Entry extends Data {
   id:string; name:string; kind:'file'|'folder'; size:number; updatedAt:string
-  parentId?:string; permission?:string; favorite?:boolean; shareRootId?:string; path?:string
+  parentId?:string; ownerId?:string; permission?:string; favorite?:boolean; shareRootId?:string; path?:string
   hash?:string; createdByName?:string; updatedByName?:string
   deletedAt?:string; deletedByName?:string; deletedByOther?:boolean; deletedBySelf?:boolean
   ownerName?:string; sharedAt?:string; shareId?:string; shareNote?:string
@@ -29,11 +29,17 @@ export interface Entry extends Data {
   mediaInfo?:MediaInfo
   conflictCopy?:boolean; conflictOriginalName?:string; conflictOriginalId?:string
 }
+export interface CopyJobSummary {
+  id:string; status:string; totalItems:number; doneItems:number; remainingItems:number
+  skippedItems?:number; failedItems?:number; totalBytes:number; remainingBytes:number; reservedBytes:number
+  canCancel?:boolean; itemNames?:string[]; updatedAt?:string
+}
 export interface Listing {
   items:Entry[]; breadcrumbs?:Entry[]
   current?:{id:string; name:string; permission:string; ownerId:string; ownerName?:string; shareRootId?:string; shareId?:string; sharedAt?:string; shareNote?:string}
   incomplete?:boolean; timedOut?:boolean; changeCursor?:string
   hasMore?:boolean; nextCursor?:string
+  copyJobs?:CopyJobSummary[]
 }
 export const base='/api/v1'
 export const id=encodeURIComponent

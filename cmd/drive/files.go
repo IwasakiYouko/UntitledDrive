@@ -307,7 +307,7 @@ func (c *request) version(file, blob string) string {
 }
 func (d *db) quota(uid string, extra int64) {
 	u := d.user(uid)
-	reserved := d.one("select coalesce(sum(size),0) n from uploads where owner=$1 and expires>now()", uid).n("n")
+	reserved := d.reservedQuota(uid)
 	if extra > u.n("quota")-u.n("used")-reserved {
 		fail(507, "quota", "空间不足，可在空间分析中清理")
 	}
@@ -794,6 +794,12 @@ func (c *request) browse() M {
 		if folderHasMore {
 			res["nextCursor"] = folderNextCursor
 		}
+		c.rows("reset role")
+		copyJobs := c.db.folderActiveCopyJobs(c.uid, folderOwnerID, parent)
+		c.restrictBrowse()
+		if len(copyJobs) > 0 {
+			res["copyJobs"] = copyJobs
+		}
 	}
 	if q != "" {
 		res["incomplete"] = incomplete
@@ -898,7 +904,9 @@ func (c *request) files(p []string) any {
 			coalesce(sum(b.size) filter(where t.trashed),0) trash,
 			coalesce(sum(b.size) filter(where not t.trashed and v.id<>t.version_id),0) versions
 			from tree t join versions v on v.file=t.id join blobs b on v.blob=b.id where t.owner=$1`, c.uid)
-		reserved := c.one("select coalesce(sum(size),0) n from uploads where owner=$1 and expires>now()", c.uid).n("n")
+		uploadReserved := c.uploadReservedQuota(c.uid)
+		copyReserved := c.copyReservedQuota(c.uid)
+		reserved := uploadReserved + copyReserved
 		quotaVal := u.n("quota")
 		usedVal := u.n("used")
 		avail := quotaVal - usedVal - reserved
@@ -908,6 +916,8 @@ func (c *request) files(p []string) any {
 		v["quota"] = quotaVal
 		v["used"] = usedVal
 		v["reserved"] = reserved
+		v["uploadReserved"] = uploadReserved
+		v["copyReserved"] = copyReserved
 		v["available"] = avail
 		v["groups"] = c.rows(`select coalesce(lower(substring(name from '.+[.]([^.]+)$')),'') extension,
 			coalesce(sum(coalesce(size,0)),0) size,
@@ -1077,6 +1087,15 @@ func (c *request) files(p []string) any {
 				specs = append(specs, batchSpec{id: fmt.Sprint(i), opts: m})
 			}
 		}
+		if act == "copy" {
+			copySpecs := make([]batchCopySpec, len(specs))
+			for i, sp := range specs {
+				copySpecs[i] = batchCopySpec{id: sp.id, opts: sp.opts}
+			}
+			if res, handled := c.batchCopy(copySpecs, m.b("partial")); handled {
+				return res
+			}
+		}
 		if !m.b("partial") {
 			for _, sp := range specs {
 				c.mutateItem(sp.id, act, sp.opts)
@@ -1114,6 +1133,9 @@ func (c *request) files(p []string) any {
 	id := p[1]
 	if id == "" {
 		missing()
+	}
+	if id == "copy-jobs" && p[2] != "" && p[3] == "cancel" && c.method == "POST" {
+		return c.cancelUserCopyJob(p[2])
 	}
 	if p[2] == "versions" {
 		return c.versions(id, p[3], p[4])
@@ -1650,8 +1672,8 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 		writable(dest)
 		destOwner := dest.s("ownerId")
 		if act == "copy" {
-			if destOwner != c.uid && owner != destOwner {
-				deny()
+			if owner != destOwner {
+				return c.admitSingleCrossOwnerCopy(file, m)
 			}
 		} else {
 			if owner != destOwner || f.s("scope") != dest.s("scope") {

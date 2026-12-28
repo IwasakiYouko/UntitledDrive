@@ -811,6 +811,8 @@ function spaceView(user:User,signal?:AbortSignal){
    const versions=numOrNull(data.versions)
    const trash=numOrNull(data.trash)
    const reserved=numOrNull(data.reserved)
+   const uploadReserved=numOrNull(data.uploadReserved)
+   const copyReserved=numOrNull(data.copyReserved)
    const available=numOrNull(data.available)
    if(used!==null)user.used=used
    if(quota!==null)user.quota=quota
@@ -858,7 +860,7 @@ function spaceView(user:User,signal?:AbortSignal){
    ['当前有效文件|Active files|現在の有効ファイル',fmtBytesOrUnknown(active)],
    ['历史版本|Historical versions|履歴バージョン',fmtBytesOrUnknown(versions)],
    ['回收站|Trash|ゴミ箱',fmtBytesOrUnknown(trash)],
-   ['在途上传预占|Upload reservations|アップロード予約',fmtBytesOrUnknown(reserved)],
+   [copyReserved&&copyReserved>0?'在途任务预占（上传/复制）|In-flight reservations (upload/copy)|進行中タスクの予約（アップロード・コピー）':'在途上传预占|Upload reservations|アップロード予約',fmtBytesOrUnknown(reserved)],
    ['当前可用额度|Available allowance|利用可能残量',fmtBytesOrUnknown(available)]
   ]
   const metricsGrid=h('div','spaceMetrics',...metricsData.map(([lbl,val])=>h('div','spaceMetricCard stack',h('small','muted',t(lbl)),h('strong','wrap',val))))
@@ -974,7 +976,9 @@ function spaceView(user:User,signal?:AbortSignal){
    hint('环形图与下方列表展示互斥的已计入配额构成（各有效文件分类合计等于当前有效文件，叠加历史版本与回收站等于已计入配额，无重复累计）；在途上传预占不混入环形图。点击每项「去清理」直接跳转对应视图。|The donut chart and accessible list show mutually exclusive slices of counted quota (active categories sum to active files, plus historical versions and trash = counted used, with zero double-counting). Upload reservations stay separate. Use Clean up on any row to jump directly to its view.|ドーナツグラフと一覧は重複のない容量内訳（有効ファイル分類＋履歴バージョン＋ゴミ箱＝使用済み）を表示します。アップロード予約は別枠です。各項目の「整理する」から該当画面へ移動できます。'),
    h('div','spaceDonutLayout',donutVisual,legendList),
    reserved&&reserved>0?h('div','envNotice stack',
-    h('p','wrap',`${t('另存在途上传预占|Additional in-flight upload reservations|別途アップロード予約')}：${size(reserved)}${t('（已从可用额度扣除，未计入上方已用环形图；仅可取消由您本人发起的未完成上传，若包含他人向您共享文件夹发起的上传，将在其完成、取消或过期后释放）| (deducted from available allowance, separate from counted used chart; you can only cancel unfinished uploads started by your account—any uploads into folders you shared release once they finish, cancel, or expire)|（利用可能残量から控除・上の使用済みグラフとは別枠。ご自身が開始した未完了アップロードのみ中止でき、共有フォルダへの他者のアップロードは完了・中止・期限切れ後に解放されます）')}`),
+    h('p','wrap',copyReserved&&copyReserved>0
+     ?`${t('另存在途任务预占|Additional in-flight reservations|別途進行中タスクの予約')}：${size(reserved)}（${t('上传预占|Upload|アップロード')} ${size(uploadReserved??Math.max(0,reserved-copyReserved))} · ${t('跨所有者复制预占|Cross-owner copy|所有者間コピー')} ${size(copyReserved)}）${t('；已从可用额度扣除，未计入上方已用环形图。跨所有者复制预占随文件完成自动结算，失败或取消时立即释放。|; deducted from available allowance separately from counted used bytes. Cross-owner copy reservations settle as items finish and release immediately on failure or cancellation.|；利用可能残量から控除され、上の使用済みグラフとは別枠です。所有者間コピーの予約は完了時に精算され、失敗・中止時は直ちに解放されます。')}`
+     :`${t('另存在途上传预占|Additional in-flight upload reservations|別途アップロード予約')}：${size(reserved)}${t('（已从可用额度扣除，未计入上方已用环形图；仅可取消由您本人发起的未完成上传，若包含他人向您共享文件夹发起的上传，将在其完成、取消或过期后释放）| (deducted from available allowance, separate from counted used chart; you can only cancel unfinished uploads started by your account—any uploads into folders you shared release once they finish, cancel, or expire)|（利用可能残量から控除・上の使用済みグラフとは別枠。ご自身が開始した未完了アップロードのみ中止でき、共有フォルダへの他者のアップロードは完了・中止・期限切れ後に解放されます）')}`),
     row(link('查看本人未完成上传|View my unfinished uploads|自分の未完了アップロード','uploads','outline'))
    ):null
   )

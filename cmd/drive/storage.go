@@ -883,8 +883,7 @@ func (c *request) multipart() any {
 	}
 	owner := u.s("owner")
 	user := c.user(owner)
-	outstanding := c.one("select coalesce(sum(size),0) logical from uploads where owner=$1 and expires>now()", owner)
-	limit := min(user.n("quota")-user.n("used")-outstanding.n("logical"), c.poolWriteLimit(u.s("pool")))
+	limit := min(user.n("quota")-user.n("used")-c.reservedQuota(owner), c.poolWriteLimit(u.s("pool")))
 	n := c.appendPart(u, p, limit)
 	u["size"] = n
 	u["pos"] = n
@@ -955,8 +954,15 @@ func (c *request) complete(u M) M {
 	return node
 }
 func worker() {
+	maintTicker := time.NewTicker(10 * time.Second)
+	defer maintTicker.Stop()
 	for {
-		time.Sleep(10 * time.Second)
+		maintTick := false
+		select {
+		case <-maintTicker.C:
+			maintTick = true
+		case <-copyWake:
+		}
 		func() {
 			defer func() {
 				if v := recover(); v != nil {
@@ -967,14 +973,22 @@ func worker() {
 			defer d.close()
 			d.rows("begin")
 			d.rows("select pg_advisory_xact_lock(915277)")
-			d.runStorageMaintenance()
-			d.runJob()
+			if maintTick {
+				d.runStorageMaintenance()
+				d.runJob()
+			}
+			moreCopy := d.runCopyJob()
 			d.rows("commit")
 			d.flushNotifications()
+			if moreCopy {
+				signalCopyWorker()
+			}
 
-			d.collectGarbage()
-			d.pruneMediaCacheIfWritable()
-			d.runScheduledRepoChecks()
+			if maintTick {
+				d.collectGarbage()
+				d.pruneMediaCacheIfWritable()
+				d.runScheduledRepoChecks()
+			}
 		}()
 	}
 }

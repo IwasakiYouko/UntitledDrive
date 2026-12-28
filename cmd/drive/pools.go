@@ -43,7 +43,22 @@ func (c *request) pools(p []string) any {
 		if p[2] == "resume" && job.s("status") != "paused" {
 			conflict()
 		}
-		if s == "queued" && job.s("kind") == "transcode" {
+		if job.s("kind") == "copy" {
+			switch p[2] {
+			case "cancel":
+				c.cancelCopyJob(key)
+				updated := require(c.one("select * from jobs where id=$1", key))
+				return c.enrichJob(updated)
+			case "retry":
+				c.retryCopyJob(key)
+			case "pause":
+				if job.s("status") != "queued" {
+					conflict()
+				}
+			case "resume":
+				c.onCommit = append(c.onCommit, signalCopyWorker)
+			}
+		} else if s == "queued" && job.s("kind") == "transcode" {
 			owner := job.s("target")
 			if owner == "" {
 				owner = uniqueLegacyTranscodeOwner(c.db, job.s("source"))
@@ -314,17 +329,20 @@ func (d *db) enrichJobs(rows []M) []M {
 	}
 	hasTranscode := false
 	hasProbe := false
+	hasCopy := false
 	for _, j := range rows {
 		switch j.s("kind") {
 		case "transcode":
 			hasTranscode = true
 		case "probe":
 			hasProbe = true
+		case "copy":
+			hasCopy = true
 		}
 	}
 	var userNames map[string]string
 	var mediaCfg M
-	if hasTranscode || hasProbe {
+	if hasTranscode || hasProbe || hasCopy {
 		userNames = map[string]string{}
 		for _, u := range d.rows("select id,username from users") {
 			userNames[u.s("id")] = u.s("username")
@@ -339,6 +357,8 @@ func (d *db) enrichJobs(rows []M) []M {
 			d.fillTranscodeJob(j, userNames, mediaCfg)
 		case "probe":
 			d.fillProbeJob(j, userNames)
+		case "copy":
+			d.fillCopyJob(j, userNames)
 		default:
 			d.fillJobProgress(j, poolMeta)
 		}
@@ -356,6 +376,10 @@ func (d *db) enrichJob(j M) M {
 	}
 	if j.s("kind") == "probe" {
 		d.fillProbeJob(j, nil)
+		return j
+	}
+	if j.s("kind") == "copy" {
+		d.fillCopyJob(j, nil)
 		return j
 	}
 	if j.s("kind") != "migrate" && j.s("kind") != "replicate" {

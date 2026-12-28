@@ -732,6 +732,8 @@ func (d *db) restoreSnapshotWithRollback(key string) func() {
 		union all select object from garbage
 		union all select object from transfers
 		union all select id from jobs
+		union all select job from copy_jobs
+		union all select id from copy_items
 		union all select id from node_enrollments
 		union all select id from sessions
 		union all select id from pools where id<>'default'

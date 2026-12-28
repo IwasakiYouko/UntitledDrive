@@ -62,6 +62,21 @@ func (c *request) copyMediaMetadata(srcVersionID, dstFileID, dstVersionID, dstBl
 		srcVersionID, dstVersionID, dstFileID, dstBlobID)
 }
 
+// copyMediaMetadataForBlob propagates already-persisted media metadata across
+// verified cross-owner physical copies where the destination has a distinct
+// blob_id with identical verified content.
+func (c *request) copyMediaMetadataForBlob(srcVersionID, srcBlobID, dstFileID, dstVersionID, dstBlobID string) bool {
+	if srcVersionID == "" || srcBlobID == "" || dstFileID == "" || dstVersionID == "" || dstBlobID == "" {
+		return false
+	}
+	return c.one(`insert into media_metadata(version_id,file_id,blob_id,container,video_codec,audio_codec,duration_ms,width,height,audio_tracks,subtitle_tracks,probed_at)
+		select $3,$4,$5,container,video_codec,audio_codec,duration_ms,width,height,audio_tracks,subtitle_tracks,probed_at
+		from media_metadata where version_id=$1 and blob_id=$2
+		on conflict (version_id) do nothing
+		returning version_id`,
+		srcVersionID, srcBlobID, dstVersionID, dstFileID, dstBlobID) != nil
+}
+
 type parsedMediaMeta struct {
 	container      string
 	videoCodec     string
