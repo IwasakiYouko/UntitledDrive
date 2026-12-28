@@ -1633,3 +1633,269 @@ func TestRepeatedPoolJobsIsolationAndEvidenceDistinction(t *testing.T) {
 		t.Fatalf("job_objects must not block pool retirement, got %d %s", ret.Code, ret.Body.String())
 	}
 }
+
+func TestSamePairLegacyAndTrackedJobsRestartRecovery(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "srj-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "srj-u", "user", 64<<20)
+	stateDir := filepath.Join(root, "postgres", "state")
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	prevProfiles := profiles
+	savedTok := token
+	t.Cleanup(func() {
+		profiles = prevProfiles
+		token = savedTok
+		clearObservedDefaultMount()
+	})
+	profiles = map[string]profile{
+		"wd-rec": {Driver: "webdav", URL: "https://127.0.0.1:8443/wd-rec", User: "u", Secret: "s", Approved: true},
+	}
+
+	d.addPool("src-mig", "Restart Migrate Source", 65536, 1)
+	d.addPool("src-rep", "Restart Replicate Source", 65536, 1)
+	d.addPool("rem-rec", "Restart Remote Target", 65536, 1)
+	d.rows("update pools set driver='webdav',profile='wd-rec',endpoint_id=$1 where id='rem-rec'", profiles["wd-rec"].identity())
+
+	uploadTo := func(pid, fname string, payload []byte) string {
+		t.Helper()
+		if pin := callDrive("PATCH", "/api/v1/admin/users/srj-u", superCookie, strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, pid)), jsonHdr); pin.Code != 200 {
+			t.Fatalf("pin %s: %d %s", pid, pin.Code, pin.Body.String())
+		}
+		body, ct := multipartBody(t, "", fname, payload)
+		up := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+		if up.Code != 200 {
+			t.Fatalf("upload %s: %d %s", fname, up.Code, up.Body.String())
+		}
+		fid := decodeJSON(t, up).s("id")
+		if unpin := callDrive("PATCH", "/api/v1/admin/users/srj-u", superCookie, strings.NewReader(`{"poolId":""}`), jsonHdr); unpin.Code != 200 {
+			t.Fatalf("unpin: %d", unpin.Code)
+		}
+		return d.one("select blob from tree where id=$1", fid).s("blob")
+	}
+
+	findJob := func(jid string) M {
+		t.Helper()
+		rec := callDrive("GET", "/api/v1/admin/jobs", superCookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("list jobs: %d %s", rec.Code, rec.Body.String())
+		}
+		items, _ := decodeJSON(t, rec)["items"].([]any)
+		for _, raw := range items {
+			m := M(raw.(map[string]any))
+			if m.s("id") == jid {
+				return m
+			}
+		}
+		t.Fatalf("job %s not found", jid)
+		return nil
+	}
+
+	trackedSet := func(jid string) map[string]bool {
+		out := map[string]bool{}
+		for _, r := range d.rows("select object from job_objects where job=$1", jid) {
+			out[r.s("object")] = true
+		}
+		return out
+	}
+
+	// Part 1: Legacy untracked migrate (L1, tracked=false) + restart + cancel -> new tracked migrate (J2, tracked=true)
+	//         interrupted mid-way -> restart -> retry -> done, while preserving L1's failed object retirement guard.
+	blob1 := uploadTo("src-mig", "m1.bin", bytes.Repeat([]byte("1"), 1024))
+	d.rows("insert into jobs(id,kind,source,target,status,done,tracked) values('leg-mig-1','migrate','src-mig','rem-rec','queued',0,false)")
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+	d.rows("update transfers set status='failed' where pool='rem-rec' and object=$1", blob1)
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+
+	blob2 := uploadTo("src-mig", "m2.bin", bytes.Repeat([]byte("2"), 1024))
+	blob3 := uploadTo("src-mig", "m3.bin", bytes.Repeat([]byte("3"), 1024))
+
+	// Real restart while legacy L1 is failed (uncancelled): L1 keeps source_target_legacy, blocks new same-pair job & retire.
+	clearObservedDefaultMount()
+	runStartupBootstrap(stateDir)
+
+	l1AfterRestart := findJob("leg-mig-1")
+	if l1AfterRestart.s("status") != "failed" || l1AfterRestart.n("done") != 1 || l1AfterRestart.n("remaining") != 2 ||
+		l1AfterRestart.s("remoteScope") != "source_target_legacy" || l1AfterRestart.n("remoteFailed") != 1 ||
+		len(trackedSet("leg-mig-1")) != 0 {
+		t.Fatalf("legacy failed L1 state distorted across restart: %v", l1AfterRestart)
+	}
+	if dup := callDrive("POST", "/api/v1/admin/pools/src-mig/migrate", superCookie, strings.NewReader(`{"targetId":"rem-rec"}`), jsonHdr); dup.Code != 409 || decodeJSON(t, dup).s("code") != "job_exists" {
+		t.Fatalf("legacy uncancelled L1 must block new migrate 409 job_exists, got %d %s", dup.Code, dup.Body.String())
+	}
+	if ret := callDrive("DELETE", "/api/v1/admin/pools/src-mig", superCookie, nil, nil); ret.Code != 409 {
+		t.Fatalf("active/failed legacy L1 must block pool retirement 409, got %d", ret.Code)
+	}
+
+	// Cancel L1, then start new tracked J2 on same pair (src-mig -> rem-rec).
+	if can := callDrive("POST", "/api/v1/admin/jobs/leg-mig-1/cancel", superCookie, strings.NewReader("{}"), jsonHdr); can.Code != 200 {
+		t.Fatalf("cancel L1: %d %s", can.Code, can.Body.String())
+	}
+	j2Resp := callDrive("POST", "/api/v1/admin/pools/src-mig/migrate", superCookie, strings.NewReader(`{"targetId":"rem-rec"}`), jsonHdr)
+	if j2Resp.Code != 200 {
+		t.Fatalf("queue J2: %d %s", j2Resp.Code, j2Resp.Body.String())
+	}
+	j2ID := decodeJSON(t, j2Resp).s("id")
+
+	// Tick 1 migrates first remaining blob (one of blob2/blob3); switch rem-rec readonly so Tick 2 fails J2 mid-way.
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+	d.rows("update pools set status='readonly' where id='rem-rec'")
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+
+	// Real restart while J2 is failed mid-progress (done=1, 1 remaining).
+	clearObservedDefaultMount()
+	runStartupBootstrap(stateDir)
+
+	j2Mid := findJob(j2ID)
+	j2MidSet := trackedSet(j2ID)
+	if j2Mid.s("status") != "failed" || j2Mid.n("done") != 1 || j2Mid.n("remaining") != 1 ||
+		j2Mid.s("remoteScope") != "job" || j2Mid.n("trackedObjects") != 1 ||
+		j2Mid.n("remotePending") != 1 || j2Mid.n("remoteFailed") != 0 || j2Mid.n("targetPoolFailed") != 1 ||
+		len(j2MidSet) != 1 || j2MidSet[blob1] {
+		t.Fatalf("J2 mid-progress state/attribution broken after restart: %v set=%v", j2Mid, j2MidSet)
+	}
+	l1Frozen := findJob("leg-mig-1")
+	if l1Frozen.s("status") != "cancelled" || l1Frozen.n("done") != 1 || l1Frozen.s("remoteScope") != "legacy_untracked" || l1Frozen["remotePending"] != nil {
+		t.Fatalf("cancelled legacy L1 polluted after restart/J2: %v", l1Frozen)
+	}
+
+	// Restore rem-rec active and retry J2: must migrate ONLY the remaining blob without double-counting or absorbing blob1.
+	d.rows("update pools set status='active' where id='rem-rec'")
+	if ret := callDrive("POST", "/api/v1/admin/jobs/"+j2ID+"/retry", superCookie, strings.NewReader("{}"), jsonHdr); ret.Code != 200 {
+		t.Fatalf("retry J2: %d %s", ret.Code, ret.Body.String())
+	}
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+	d.rows("update transfers set status='done' where pool='rem-rec' and object in ($1,$2)", blob2, blob3)
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+
+	j2Done := findJob(j2ID)
+	j2FinalSet := trackedSet(j2ID)
+	if j2Done.s("status") != "done" || j2Done.n("done") != 2 || j2Done.n("trackedObjects") != 2 ||
+		j2Done.n("remotePending") != 0 || j2Done.n("remoteFailed") != 0 ||
+		len(j2FinalSet) != 2 || !j2FinalSet[blob2] || !j2FinalSet[blob3] || j2FinalSet[blob1] {
+		t.Fatalf("J2 final completion/attribution mismatch: %v set=%v", j2Done, j2FinalSet)
+	}
+	if len(trackedSet("leg-mig-1")) != 0 {
+		t.Fatalf("legacy L1 must remain untracked in job_objects, got %v", trackedSet("leg-mig-1"))
+	}
+
+	// Retirement protection: even with L1 cancelled & J2 done, L1's unconfirmed failed blob1 MUST protect src-mig past keep_until.
+	d.rows("update replicas set keep_until=now()-interval '2 days' where pool='src-mig'")
+	d.rows("begin")
+	d.cleanStaging()
+	d.expireReplicas()
+	d.rows("commit")
+	d.collectGarbage()
+	if d.one("select blob from replicas where pool='src-mig' and blob=$1", blob1) == nil {
+		t.Fatal("src-mig source replica for cancelled legacy L1's unconfirmed blob1 was wrongly dropped")
+	}
+	if d.one("select blob from replicas where pool='src-mig' and blob in ($1,$2)", blob2, blob3) != nil {
+		t.Fatal("confirmed done J2 source replicas should expire past keep_until")
+	}
+	delProt := callDrive("DELETE", "/api/v1/admin/pools/src-mig", superCookie, nil, nil)
+	if delProt.Code != 409 || M(decodeJSON(t, delProt)["retire"].(map[string]any)).n("unconfirmedRemoteReplicas") != 1 {
+		t.Fatalf("src-mig must stay 409 protected for unconfirmed blob1: %d %s", delProt.Code, delProt.Body.String())
+	}
+	// Once blob1 transfer reaches verified done and drains, src-mig retires cleanly 204.
+	d.rows("update transfers set status='done' where pool='rem-rec' and object=$1", blob1)
+	d.rows("begin")
+	d.cleanStaging()
+	d.expireReplicas()
+	d.rows("commit")
+	d.collectGarbage()
+	if delOK := callDrive("DELETE", "/api/v1/admin/pools/src-mig", superCookie, nil, nil); delOK.Code != 204 {
+		t.Fatalf("src-mig retirement after all transfers confirmed done expected 204, got %d %s", delOK.Code, delOK.Body.String())
+	}
+
+	// Part 2: Legacy untracked replicate (LR1, paused -> restart -> resume -> fail -> retry -> done)
+	//         followed by new tracked replicate (R2) on same (src-rep -> rem-rec).
+	r1 := uploadTo("src-rep", "r1.bin", bytes.Repeat([]byte("A"), 1024))
+	d.rows("insert into jobs(id,kind,source,target,status,done,tracked) values('leg-rep-1','replicate','src-rep','rem-rec','queued',0,false)")
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+	r2 := uploadTo("src-rep", "r2.bin", bytes.Repeat([]byte("B"), 1024))
+	if p := callDrive("POST", "/api/v1/admin/jobs/leg-rep-1/pause", superCookie, strings.NewReader("{}"), jsonHdr); p.Code != 200 {
+		t.Fatalf("pause LR1: %d %s", p.Code, p.Body.String())
+	}
+
+	clearObservedDefaultMount()
+	runStartupBootstrap(stateDir)
+
+	lr1Paused := findJob("leg-rep-1")
+	if lr1Paused.s("status") != "paused" || lr1Paused.n("done") != 1 || lr1Paused.n("remaining") != 1 || lr1Paused.s("remoteScope") != "source_target_legacy" {
+		t.Fatalf("paused legacy LR1 distorted after restart: %v", lr1Paused)
+	}
+	if dup := callDrive("POST", "/api/v1/admin/pools/src-rep/replicate", superCookie, strings.NewReader(`{"targetId":"rem-rec"}`), jsonHdr); dup.Code != 409 || decodeJSON(t, dup).s("code") != "job_exists" {
+		t.Fatalf("paused legacy LR1 must block new replicate 409 job_exists, got %d %s", dup.Code, dup.Body.String())
+	}
+
+	// Mark r1 failed, resume LR1 -> replicates ONLY r2 (done=2, tracked stays false), then fails because r1 is failed.
+	d.rows("update transfers set status='failed' where pool='rem-rec' and object=$1", r1)
+	if res := callDrive("POST", "/api/v1/admin/jobs/leg-rep-1/resume", superCookie, strings.NewReader("{}"), jsonHdr); res.Code != 200 {
+		t.Fatalf("resume LR1: %d %s", res.Code, res.Body.String())
+	}
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+	lr1Fail := findJob("leg-rep-1")
+	if lr1Fail.s("status") != "failed" || lr1Fail.n("done") != 2 || lr1Fail.n("remaining") != 0 ||
+		lr1Fail.s("remoteScope") != "source_target_legacy" || lr1Fail.n("remoteFailed") != 1 || lr1Fail.n("remotePending") != 1 ||
+		len(trackedSet("leg-rep-1")) != 0 {
+		t.Fatalf("legacy LR1 must surface failed r1 via source_target_legacy without flipping tracked: %v", lr1Fail)
+	}
+
+	// Confirm r1+r2 done and retry LR1 -> reaches done and freezes as legacy_untracked.
+	d.rows("update transfers set status='done' where pool='rem-rec' and object in ($1,$2)", r1, r2)
+	if ret := callDrive("POST", "/api/v1/admin/jobs/leg-rep-1/retry", superCookie, strings.NewReader("{}"), jsonHdr); ret.Code != 200 {
+		t.Fatalf("retry LR1: %d %s", ret.Code, ret.Body.String())
+	}
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+	lr1Done := findJob("leg-rep-1")
+	if lr1Done.s("status") != "done" || lr1Done.n("done") != 2 || lr1Done.s("remoteScope") != "legacy_untracked" {
+		t.Fatalf("legacy LR1 expected done/legacy_untracked, got %v", lr1Done)
+	}
+
+	// Upload r3 and run new tracked R2 on same (src-rep -> rem-rec): tracks ONLY r3, never re-runs r1/r2 or alters LR1.
+	r3 := uploadTo("src-rep", "r3.bin", bytes.Repeat([]byte("C"), 1024))
+	r2Resp := callDrive("POST", "/api/v1/admin/pools/src-rep/replicate", superCookie, strings.NewReader(`{"targetId":"rem-rec"}`), jsonHdr)
+	if r2Resp.Code != 200 {
+		t.Fatalf("queue R2: %d %s", r2Resp.Code, r2Resp.Body.String())
+	}
+	r2ID := decodeJSON(t, r2Resp).s("id")
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+	d.rows("update transfers set status='done' where pool='rem-rec' and object=$1", r3)
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+
+	r2Done := findJob(r2ID)
+	r2Set := trackedSet(r2ID)
+	if r2Done.s("status") != "done" || r2Done.n("done") != 1 || r2Done.n("trackedObjects") != 1 ||
+		len(r2Set) != 1 || !r2Set[r3] || r2Set[r1] || r2Set[r2] {
+		t.Fatalf("R2 must track and complete ONLY r3, got %v set=%v", r2Done, r2Set)
+	}
+	lr1Frozen := findJob("leg-rep-1")
+	if lr1Frozen.s("status") != "done" || lr1Frozen.n("done") != 2 || lr1Frozen.s("remoteScope") != "legacy_untracked" || len(trackedSet("leg-rep-1")) != 0 {
+		t.Fatalf("completed legacy LR1 polluted by R2: %v", lr1Frozen)
+	}
+}
