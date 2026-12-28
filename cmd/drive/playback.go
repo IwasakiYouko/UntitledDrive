@@ -66,11 +66,13 @@ func (c *request) playback(f M, op string) (bool, any) {
 			}
 			must(e)
 		}
+		releaseFG := acquireForegroundPlaybackStream()
 		var cleanOnce sync.Once
 		cleanup := func() {
 			cleanOnce.Do(func() {
 				_ = file.Close()
 				releaseUse()
+				releaseFG()
 				pruneMediaCacheAfterRelease()
 			})
 		}
@@ -114,8 +116,13 @@ func (c *request) playback(f M, op string) (bool, any) {
 		_ = os.Chtimes(base+".ts", now, now)
 	}
 	if !ok {
-		converter <- struct{}{}
-		defer func() { <-converter }()
+		ctx, cancel := context.WithTimeout(c.r.Context(), 10*time.Minute)
+		defer cancel()
+		releaseSlot, acquired := acquireForegroundConverter(ctx)
+		if !acquired {
+			fail(503, "busy", "转换繁忙")
+		}
+		defer releaseSlot()
 		data, ok = readCachedHLS()
 		if !ok {
 			c.checkPool("default", true)
@@ -127,8 +134,6 @@ func (c *request) playback(f M, op string) (bool, any) {
 			work, e := os.MkdirTemp(dir, "tmp-")
 			must(e)
 			defer os.RemoveAll(work)
-			ctx, cancel := context.WithTimeout(c.r.Context(), 10*time.Minute)
-			defer cancel()
 			stagedSrc := ""
 			if isStagedTempFile(dir, inPath) {
 				stagedSrc = inPath
@@ -345,6 +350,11 @@ func (c *request) queueVideo(f, cfg M) M {
 }
 
 func runOneTranscodeJob(d *db) (ran bool) {
+	releaseSlot, ok := tryAcquireBackgroundConverter()
+	if !ok {
+		return false
+	}
+	defer releaseSlot()
 	if !d.one("select pg_try_advisory_lock(915281) ok").b("ok") {
 		return false
 	}
@@ -380,8 +390,6 @@ func runOneTranscodeJob(d *db) (ran bool) {
 	checkTmpBudgetBeforeWork(dir, lim.tmp)
 	inPath, cleanup := d.materialize(b)
 	defer cleanup()
-	converter <- struct{}{}
-	defer func() { <-converter }()
 	releaseUse := acquireDerivativeUse(hash + ".mp4")
 	defer releaseUse()
 	work, err := os.MkdirTemp(dir, "tmp-")
@@ -440,6 +448,14 @@ func runOneTranscodeJob(d *db) (ran bool) {
 	return true
 }
 
+func runVideoWorkerTick(d *db) {
+	for i := 0; i < 8 && !foregroundPlaybackBusy() && runOneMediaProbeJob(d); i++ {
+	}
+	if !foregroundPlaybackBusy() {
+		runOneTranscodeJob(d)
+	}
+}
+
 func videoWorker() {
 	for {
 		time.Sleep(2 * time.Second)
@@ -447,9 +463,7 @@ func videoWorker() {
 			defer func() { recover() }()
 			d := connect()
 			defer d.close()
-			for i := 0; i < 8 && runOneMediaProbeJob(d); i++ {
-			}
-			runOneTranscodeJob(d)
+			runVideoWorkerTick(d)
 		}()
 	}
 }

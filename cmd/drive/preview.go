@@ -992,7 +992,13 @@ func (c *request) stream(f M, op string, public bool) any {
 	w.Header().Set("Content-Disposition", mime.FormatMediaType(disp, map[string]string{"filename": name}))
 	w.Header().Set("ETag", fmt.Sprintf("%q", f.s("hash")))
 	t, _ := time.Parse(time.RFC3339Nano, f.s("updatedAt"))
-	c.after = func() { defer src.Close(); http.ServeContent(c.guarded(w, f.s("id")), c.r, name, t, src) }
+	if op == "preview" && (videoExt.MatchString(ext) || audioExt.MatchString(ext)) {
+		releaseFG := acquireForegroundPlaybackStream()
+		c.onExit = append(c.onExit, releaseFG)
+		c.after = func() { defer releaseFG(); defer src.Close(); http.ServeContent(c.guarded(w, f.s("id")), c.r, name, t, src) }
+	} else {
+		c.after = func() { defer src.Close(); http.ServeContent(c.guarded(w, f.s("id")), c.r, name, t, src) }
+	}
 	return nil
 }
 func validEntry(s string) bool {

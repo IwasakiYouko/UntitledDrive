@@ -437,7 +437,74 @@ func applyDefaultMediaCacheSettings(raw map[string]any, cfg M) {
 var officeExt = regexp.MustCompile(`^\.(docx?|pptx?|xlsx?|odt|ods|odp|rtf)$`)
 var videoExt = regexp.MustCompile(`^\.(mp4|mov|mkv|m4v|webm|avi|ts)$`)
 var audioExt = regexp.MustCompile(`^\.(aac|m4a|flac|mp3|wav|ogg)$`)
-var converter = make(chan struct{}, 1)
+var (
+	converter        = make(chan struct{}, 1)
+	mediaFGWaitMu    sync.Mutex
+	mediaFGWaiting   int64
+	mediaFGStreaming atomic.Int64
+)
+
+func foregroundPlaybackBusy() bool {
+	if mediaFGStreaming.Load() > 0 {
+		return true
+	}
+	mediaFGWaitMu.Lock()
+	busy := mediaFGWaiting > 0
+	mediaFGWaitMu.Unlock()
+	return busy
+}
+
+func acquireForegroundPlaybackStream() func() {
+	mediaFGStreaming.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			mediaFGStreaming.Add(-1)
+		})
+	}
+}
+
+func acquireForegroundConverter(ctx context.Context) (func(), bool) {
+	mediaFGWaitMu.Lock()
+	mediaFGWaiting++
+	mediaFGWaitMu.Unlock()
+	defer func() {
+		mediaFGWaitMu.Lock()
+		mediaFGWaiting--
+		mediaFGWaitMu.Unlock()
+	}()
+	select {
+	case converter <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-converter })
+		}, true
+	case <-ctx.Done():
+		return nil, false
+	}
+}
+
+func tryAcquireBackgroundConverter() (func(), bool) {
+	if mediaFGStreaming.Load() > 0 {
+		return nil, false
+	}
+	mediaFGWaitMu.Lock()
+	if mediaFGWaiting > 0 {
+		mediaFGWaitMu.Unlock()
+		return nil, false
+	}
+	select {
+	case converter <- struct{}{}:
+		mediaFGWaitMu.Unlock()
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-converter })
+		}, true
+	default:
+		mediaFGWaitMu.Unlock()
+		return nil, false
+	}
+}
 
 type officeEnvProbe struct {
 	goos          string
@@ -1391,6 +1458,10 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 	}
 	baseName := hash + extension
 	releaseUse := acquireDerivativeUse(baseName)
+	releaseFG := func() {}
+	if mode == "remux" || mode == "audio-track" || mode == "audio" || mode == "transcode" {
+		releaseFG = acquireForegroundPlaybackStream()
+	}
 	var file *os.File
 	var cleanOnce sync.Once
 	cleanup := func() {
@@ -1399,6 +1470,7 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 				_ = file.Close()
 			}
 			releaseUse()
+			releaseFG()
 			pruneMediaCacheAfterRelease()
 		})
 	}
@@ -1418,12 +1490,11 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 		}
 		ctx, cancel := context.WithTimeout(c.r.Context(), 15*time.Minute)
 		defer cancel()
-		select {
-		case converter <- struct{}{}:
-			defer func() { <-converter }()
-		case <-ctx.Done():
+		releaseSlot, acquired := acquireForegroundConverter(ctx)
+		if !acquired {
 			fail(503, "busy", "转换繁忙")
 		}
+		defer releaseSlot()
 		file, e = openDerivativeShared(dst)
 		if os.IsNotExist(e) {
 			c.checkPool("default", true)

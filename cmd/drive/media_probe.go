@@ -375,6 +375,11 @@ func (d *db) fillProbeJob(j M, userNames map[string]string) {
 }
 
 func runOneMediaProbeJob(d *db) (ran bool) {
+	releaseSlot, ok := tryAcquireBackgroundConverter()
+	if !ok {
+		return false
+	}
+	defer releaseSlot()
 	if !d.one("select pg_try_advisory_lock(915282) ok").b("ok") {
 		return false
 	}
@@ -427,8 +432,6 @@ func runOneMediaProbeJob(d *db) (ran bool) {
 	}
 	inPath, cleanup := d.materialize(src)
 	defer cleanup()
-	converter <- struct{}{}
-	defer func() { <-converter }()
 	ctx, stop := context.WithTimeout(context.Background(), mediaProbeTimeout)
 	defer stop()
 	info := mediaProbeRunner(ctx, inPath)

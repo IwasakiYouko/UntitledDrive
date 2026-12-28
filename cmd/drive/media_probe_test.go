@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -322,5 +323,176 @@ func TestMediaProbeUploadQueueVersionIsolationAndDetail(t *testing.T) {
 	}
 	if decodeJSON(t, callDrive("GET", "/api/v1/files/"+tsUp.s("id"), cookieA, nil, nil)).has("mediaInfo") {
 		t.Fatal("TypeScript .ts detail must not include mediaInfo")
+	}
+}
+
+func TestMediaProbeYieldsToForegroundPlayback(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieA := seedUserSession(d, "mp-fg", "user", 64<<20)
+
+	prevRunner := mediaProbeRunner
+	t.Cleanup(func() { mediaProbeRunner = prevRunner })
+
+	uploadMP4 := func(name string, payload []byte) M {
+		body, ct := multipartBody(t, "", name, payload)
+		rec := callDrive("POST", "/api/v1/files", cookieA, body, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+
+	p1 := uploadMP4("fg-yield-1.mp4", []byte("packed-mp4-one"))
+	p2 := uploadMP4("fg-yield-2.mp4", []byte("packed-mp4-two"))
+	j1 := mediaProbeJobID(p1.s("id"), p1.s("versionId"))
+	j2 := mediaProbeJobID(p2.s("id"), p2.s("versionId"))
+
+	var probeCalls atomic.Int64
+	mediaProbeRunner = func(ctx context.Context, src string) M {
+		probeCalls.Add(1)
+		return M{
+			"format": M{"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "2.0"},
+			"streams": []any{
+				M{"codec_type": "video", "codec_name": "h264", "width": float64(64), "height": float64(48)},
+			},
+		}
+	}
+
+	// 1. Active foreground playback stream makes background videoWorker yield BEFORE claiming DB jobs
+	// or calling d.materialize (zero .src-* staging files and zero ffprobe invocations).
+	releaseStream := acquireForegroundPlaybackStream()
+	runVideoWorkerTick(d)
+	if probeCalls.Load() != 0 {
+		releaseStream()
+		t.Fatalf("background probe must not run while foreground playback streams, got calls=%d", probeCalls.Load())
+	}
+	for _, jid := range []string{j1, j2} {
+		if st := d.one("select status from jobs where id=$1", jid).s("status"); st != "queued" {
+			releaseStream()
+			t.Fatalf("job %s must remain queued while foreground streams, got %q", jid, st)
+		}
+	}
+	if entries, err := os.ReadDir(derivatives()); err == nil {
+		for _, ent := range entries {
+			if strings.HasPrefix(ent.Name(), ".src-") {
+				releaseStream()
+				t.Fatalf("background probe must not stage %s while foreground playback is active", ent.Name())
+			}
+		}
+	}
+	releaseStream()
+
+	// 2. Waiting foreground converter request preempts continuous videoWorker probe queue after the
+	// in-flight probe finishes (zero starvation: foreground acquires slot before p2 runs).
+	inProbe1 := make(chan struct{})
+	allowProbe1Finish := make(chan struct{})
+	fgGotSlot := make(chan struct{})
+	releaseFGCh := make(chan struct{})
+	workerDone := make(chan struct{})
+	fgDone := make(chan struct{})
+
+	mediaProbeRunner = func(ctx context.Context, src string) M {
+		n := probeCalls.Add(1)
+		if n == 1 {
+			close(inProbe1)
+			<-allowProbe1Finish
+		}
+		return M{
+			"format": M{"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "2.0"},
+			"streams": []any{
+				M{"codec_type": "video", "codec_name": "h264", "width": float64(64), "height": float64(48)},
+			},
+		}
+	}
+
+	go func() {
+		defer close(workerDone)
+		dw := connect()
+		defer dw.close()
+		runVideoWorkerTick(dw)
+	}()
+
+	select {
+	case <-inProbe1:
+	case <-time.After(5 * time.Second):
+		close(allowProbe1Finish)
+		<-workerDone
+		t.Fatal("timed out waiting for probe 1 to enter runner")
+	}
+
+	var fgAcquired atomic.Bool
+	go func() {
+		defer close(fgDone)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		rel, ok := acquireForegroundConverter(ctx)
+		if ok {
+			fgAcquired.Store(true)
+			close(fgGotSlot)
+			<-releaseFGCh
+			rel()
+		}
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for !foregroundPlaybackBusy() && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !foregroundPlaybackBusy() {
+		close(allowProbe1Finish)
+		close(releaseFGCh)
+		<-workerDone
+		<-fgDone
+		t.Fatal("waiting foreground converter must mark foregroundPlaybackBusy()=true")
+	}
+
+	// Let probe 1 complete; worker MUST yield immediately and hand converter to foreground without running p2.
+	close(allowProbe1Finish)
+	select {
+	case <-fgGotSlot:
+	case <-time.After(5 * time.Second):
+		close(releaseFGCh)
+		<-workerDone
+		<-fgDone
+		t.Fatal("foreground converter was starved and did not acquire slot after probe 1 finished")
+	}
+	select {
+	case <-workerDone:
+	case <-time.After(5 * time.Second):
+		close(releaseFGCh)
+		<-fgDone
+		t.Fatal("videoWorker did not yield after probe 1 when foreground acquired converter")
+	}
+	if !fgAcquired.Load() || probeCalls.Load() != 1 {
+		close(releaseFGCh)
+		<-fgDone
+		t.Fatalf("expected foreground acquisition with exactly 1 probe executed, acquired=%v calls=%d", fgAcquired.Load(), probeCalls.Load())
+	}
+	if st1 := d.one("select status from jobs where id=$1", j1).s("status"); st1 != "done" {
+		close(releaseFGCh)
+		<-fgDone
+		t.Fatalf("probe 1 expected done, got %q", st1)
+	}
+	if st2 := d.one("select status from jobs where id=$1", j2).s("status"); st2 != "queued" {
+		close(releaseFGCh)
+		<-fgDone
+		t.Fatalf("probe 2 must stay queued while foreground holds slot, got %q", st2)
+	}
+
+	// Release foreground slot -> subsequent idle worker tick drains p2 cleanly.
+	close(releaseFGCh)
+	<-fgDone
+	runVideoWorkerTick(d)
+	if probeCalls.Load() != 2 || d.one("select status from jobs where id=$1", j2).s("status") != "done" {
+		t.Fatalf("expected probe 2 to complete once foreground idle, calls=%d status=%q", probeCalls.Load(), d.one("select status from jobs where id=$1", j2).s("status"))
+	}
+
+	// 3. Direct Range foreground media preview releases foreground stream counter cleanly.
+	recPrev := callDrive("GET", "/api/v1/files/"+p1.s("id")+"/preview", cookieA, nil, nil)
+	if recPrev.Code != 200 {
+		t.Fatalf("direct mp4 preview expected 200, got %d %s", recPrev.Code, recPrev.Body.String())
+	}
+	if foregroundPlaybackBusy() || mediaFGStreaming.Load() != 0 {
+		t.Fatalf("foreground playback stream counter leaked after preview exit: busy=%v streaming=%d", foregroundPlaybackBusy(), mediaFGStreaming.Load())
 	}
 }
