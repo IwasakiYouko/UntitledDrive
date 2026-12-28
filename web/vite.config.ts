@@ -4,6 +4,8 @@ import {readFile} from 'node:fs/promises'
 import {defineConfig} from 'vite'
 
 const target='http://127.0.0.1:8080'
+const needsRuntimeLicenseBanner=(chunk:{isEntry:boolean;moduleIds:readonly string[]})=>
+  chunk.isEntry||chunk.moduleIds.some(m=>/node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(m))
 export default defineConfig({
   plugins:[{name:'drive-form-post',configureServer(server){
     server.middlewares.use(async(req,res,next)=>{
@@ -37,12 +39,13 @@ export default defineConfig({
     name:'drive-runtime-license-banner',
     apply:'build',
     enforce:'post',
+    augmentChunkHash(chunk){
+      if(needsRuntimeLicenseBanner(chunk))return bundleLicenseBanner
+    },
     generateBundle(_options,bundle){
       for(const item of Object.values(bundle)){
-        if(item.type==='chunk'&&(item.isEntry||item.moduleIds.some(m=>/node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(m)))){
-          if(!item.code.startsWith(bundleLicenseBanner)){
-            item.code=bundleLicenseBanner+'\n'+item.code
-          }
+        if(item.type==='chunk'&&needsRuntimeLicenseBanner(item)&&!item.code.includes(bundleLicenseBanner)){
+          item.code=bundleLicenseBanner+'\n'+item.code
         }
       }
     }
