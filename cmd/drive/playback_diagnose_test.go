@@ -10477,3 +10477,201 @@ func TestBundleQueueDisconnectHandoffAuthAndPublic(t *testing.T) {
 		t.Fatalf("bundle coordinator leaked state after disconnect handoffs: active=%d keys=%d queue=%d tickets=%d", la, lk, lq, lt)
 	}
 }
+
+func TestNestedBundleExactBoundaryAndEarlyStopTraversal(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	cookieSuper := seedUserSession(d, "nb-super", "superadmin", 64<<20)
+	cookieUser := seedUserSession(d, "nb-user", "user", 64<<20)
+
+	mkDir := func(parentID, name string) string {
+		r := callDrive("POST", "/api/v1/folders", cookieUser, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parentID, name)), jsonHdr)
+		if r.Code != 200 {
+			t.Fatalf("create folder %s: %d %s", name, r.Code, r.Body.String())
+		}
+		return decodeJSON(t, r).s("id")
+	}
+	mkFile := func(parentID, name string, sz int) string {
+		body, ct := multipartBody(t, parentID, name, bytes.Repeat([]byte("z"), sz))
+		r := callDrive("POST", "/api/v1/files", cookieUser, body, map[string]string{"Content-Type": ct})
+		if r.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, r.Code, r.Body.String())
+		}
+		return decodeJSON(t, r).s("id")
+	}
+	setLimits := func(maxF, maxB int64) {
+		cur := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil))
+		r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
+			`{"version":%d,"values":{"bundleMaxFiles":%d,"bundleMaxBytes":%d}}`, int(cur.n("version")), maxF, maxB)), jsonHdr)
+		if r.Code != 200 {
+			t.Fatalf("patch bundle limits (%d,%d): %d %s", maxF, maxB, r.Code, r.Body.String())
+		}
+	}
+	assertZipFiles := func(raw []byte, wantEntries []string, label string) {
+		zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+		if err != nil {
+			t.Fatalf("%s expected valid ZIP, err=%v len=%d", label, err, len(raw))
+		}
+		got := map[string]bool{}
+		for _, f := range zr.File {
+			if !strings.HasSuffix(f.Name, "/") {
+				got[f.Name] = true
+			}
+		}
+		if len(got) != len(wantEntries) {
+			t.Fatalf("%s expected %d files (%v), got %v", label, len(wantEntries), wantEntries, got)
+		}
+		for _, w := range wantEntries {
+			if !got[w] {
+				t.Fatalf("%s missing entry %q in %v", label, w, got)
+			}
+		}
+	}
+
+	// Build nested tree: root -> sub1 (2 files: 30B+30B) -> sub1-deep (1 file: 40B), plus trashed subfolder (2 files: 500B each).
+	// Exact live totals: 3 files, 100 bytes.
+	rootID := mkDir("", "nested-root")
+	sub1ID := mkDir(rootID, "sub1")
+	mkFile(sub1ID, "a1.txt", 30)
+	mkFile(sub1ID, "a2.txt", 30)
+	sub1DeepID := mkDir(sub1ID, "deep1")
+	mkFile(sub1DeepID, "d1.txt", 40)
+
+	trashedSub := mkDir(rootID, "trashed-sub")
+	mkFile(trashedSub, "t1.txt", 500)
+	mkFile(trashedSub, "t2.txt", 500)
+	if delRec := callDrive("DELETE", "/api/v1/files/"+trashedSub, cookieUser, nil, nil); delRec.Code != 204 {
+		t.Fatalf("trash subfolder: %d %s", delRec.Code, delRec.Body.String())
+	}
+
+	linkResp := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"maxDownloads":5}`, rootID)), jsonHdr))
+	lid, tok := linkResp.s("id"), linkResp.s("token")
+
+	// 1. Exact boundary (maxFiles=3, maxBytes=100): auth GET/HEAD and public GET all succeed, excluding trashed subtree.
+	setLimits(3, 100)
+	wantExact := []string{"nested-root/sub1/a1.txt", "nested-root/sub1/a2.txt", "nested-root/sub1/deep1/d1.txt"}
+	if r := callDrive("HEAD", "/api/v1/files/"+rootID+"/download", cookieUser, nil, nil); r.Code != 200 {
+		t.Fatalf("exact boundary auth HEAD expected 200, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("GET", "/api/v1/files/"+rootID+"/download", cookieUser, nil, nil); r.Code != 200 {
+		t.Fatalf("exact boundary auth GET expected 200, got %d %s", r.Code, r.Body.String())
+	} else {
+		assertZipFiles(r.Body.Bytes(), wantExact, "exact boundary auth ZIP")
+	}
+	if r := callDrive("GET", "/api/v1/public/"+tok+"/download", "", nil, nil); r.Code != 200 {
+		t.Fatalf("exact boundary public GET expected 200, got %d %s", r.Code, r.Body.String())
+	} else {
+		assertZipFiles(r.Body.Bytes(), wantExact, "exact boundary public ZIP")
+	}
+	if dl := d.one("select downloads from links where id=$1", lid).n("downloads"); dl != 1 {
+		t.Fatalf("exact boundary public download expected downloads=1, got %d", dl)
+	}
+
+	// Expand into a 9-live-folder nested tree (root + 4 level-1 subdirs + 4 level-2 deep subdirs):
+	// Level-1 alone has 7 files & 261 bytes (any 2 level-1 dirs >= 101 B; any 3 level-1 dirs >= 4 files),
+	// so regardless of random ID order, BFS MUST stop early well before visiting all 9 folders.
+	sub2ID := mkDir(rootID, "sub2")
+	mkFile(sub2ID, "b1.txt", 41)
+	sub2DeepID := mkDir(sub2ID, "deep2")
+	mkFile(sub2DeepID, "d2.txt", 40)
+
+	sub3ID := mkDir(rootID, "sub3")
+	mkFile(sub3ID, "c1.txt", 40)
+	mkFile(sub3ID, "c2.txt", 40)
+	sub3DeepID := mkDir(sub3ID, "deep3")
+	mkFile(sub3DeepID, "d3.txt", 40)
+
+	sub4ID := mkDir(rootID, "sub4")
+	mkFile(sub4ID, "e1.txt", 40)
+	mkFile(sub4ID, "e2.txt", 40)
+	sub4DeepID := mkDir(sub4ID, "deep4")
+	mkFile(sub4DeepID, "d4.txt", 40)
+
+	var lastScan bundleScanResult
+	origScanHook := onBundleScanResult
+	defer func() { onBundleScanResult = origScanHook }()
+	onBundleScanResult = func(rid string, res bundleScanResult) {
+		if rid == rootID {
+			lastScan = res
+		}
+	}
+
+	// 2. Exceed bytes by >=1 (maxFiles=10, maxBytes=100): auth ?queue=1 / HEAD and public ?queue=1 / GET
+	//    all stop traversal early (<9 folders), reject 413 too_large with limitExceeded="bytes" & stoppedEarly=true,
+	//    leave queue/slots clean, and charge 0 downloads/visits on public share.
+	setLimits(10, 100)
+	for _, tc := range []struct {
+		label, method, path, cookie string
+	}{
+		{"auth queue over-bytes", "GET", "/api/v1/files/" + rootID + "/download?queue=1", cookieUser},
+		{"auth HEAD over-bytes", "HEAD", "/api/v1/files/" + rootID + "/download", cookieUser},
+		{"public queue over-bytes", "GET", "/api/v1/public/" + tok + "/download?queue=1", ""},
+		{"public GET over-bytes", "GET", "/api/v1/public/" + tok + "/download", ""},
+	} {
+		lastScan = bundleScanResult{}
+		rec := callDrive(tc.method, tc.path, tc.cookie, nil, nil)
+		if rec.Code != 413 {
+			t.Fatalf("%s expected 413, got %d %s", tc.label, rec.Code, rec.Body.String())
+		}
+		if lastScan.exceeded != "bytes" || !lastScan.stoppedEarly || lastScan.visitedFolders >= 9 {
+			t.Fatalf("%s expected early-stop on bytes before scanning all 9 folders, got %+v", tc.label, lastScan)
+		}
+		if tc.method != "HEAD" {
+			m := decodeJSON(t, rec)
+			if m.s("code") != "too_large" || m.s("limitExceeded") != "bytes" || !m.b("stoppedEarly") || m.n("maxBytes") != 100 || m.n("totalBytes") <= 100 {
+				t.Fatalf("%s unexpected 413 payload: %v", tc.label, m)
+			}
+		}
+	}
+	if dl := d.one("select downloads from links where id=$1", lid).n("downloads"); dl != 1 {
+		t.Fatalf("413 over-bytes public rejections must not charge downloads (expected 1, got %d)", dl)
+	}
+
+	// 3. Exceed files by 1 (maxFiles=3, maxBytes=10000): stops at exact file #4 (<9 folders),
+	//    while downloading nested subfolder sub1 (3 files / 100 B) via public ?fileId still succeeds (200) and charges +1.
+	setLimits(3, 10000)
+	for _, tc := range []struct {
+		label, path, cookie string
+	}{
+		{"auth queue over-files", "/api/v1/files/" + rootID + "/download?queue=1", cookieUser},
+		{"public queue over-files", "/api/v1/public/" + tok + "/download?queue=1", ""},
+		{"public GET over-files", "/api/v1/public/" + tok + "/download", ""},
+	} {
+		lastScan = bundleScanResult{}
+		rec := callDrive("GET", tc.path, tc.cookie, nil, nil)
+		if rec.Code != 413 {
+			t.Fatalf("%s expected 413, got %d %s", tc.label, rec.Code, rec.Body.String())
+		}
+		m := decodeJSON(t, rec)
+		if m.s("code") != "too_large" || m.s("limitExceeded") != "files" || !m.b("stoppedEarly") || m.n("fileCount") != 4 || m.n("maxFiles") != 3 {
+			t.Fatalf("%s unexpected 413 over-files payload: %v", tc.label, m)
+		}
+		if lastScan.exceeded != "files" || !lastScan.stoppedEarly || lastScan.visitedFolders >= 9 {
+			t.Fatalf("%s expected early-stop on files before scanning all 9 folders, got %+v", tc.label, lastScan)
+		}
+	}
+	if dl := d.one("select downloads from links where id=$1", lid).n("downloads"); dl != 1 {
+		t.Fatalf("413 over-files public rejections must not charge downloads (expected 1, got %d)", dl)
+	}
+	bundleMu.Lock()
+	la, lq := bundleActive, len(bundleQueue)
+	bundleMu.Unlock()
+	if la != 0 || lq != 0 {
+		t.Fatalf("413 preflight rejections must not enter queue or occupy slots: active=%d queue=%d", la, lq)
+	}
+
+	// Nested subfolder sub1 (3 live files, 100 B) still fits exact limit (3 files / 100 B) and downloads cleanly.
+	setLimits(3, 100)
+	subRec := callDrive("GET", "/api/v1/public/"+tok+"/download?fileId="+sub1ID, "", nil, nil)
+	if subRec.Code != 200 {
+		t.Fatalf("nested subfolder sub1 at exact limit expected 200, got %d %s", subRec.Code, subRec.Body.String())
+	}
+	assertZipFiles(subRec.Body.Bytes(), []string{"sub1/a1.txt", "sub1/a2.txt", "sub1/deep1/d1.txt"}, "public nested subfolder exact limit")
+	if dl := d.one("select downloads from links where id=$1", lid).n("downloads"); dl != 2 {
+		t.Fatalf("successful nested subfolder public download expected downloads=2, got %d", dl)
+	}
+}

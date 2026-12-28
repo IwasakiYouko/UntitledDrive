@@ -96,11 +96,33 @@ export function downloadFolderBundle(apiPath:string,filename:string,folderName:s
     const mb=typeof e.data?.maxBytes==='number'&&e.data.maxBytes>0?e.data.maxBytes:50000000000
     const fc=typeof e.data?.fileCount==='number'?e.data.fileCount:null
     const tb=typeof e.data?.totalBytes==='number'?e.data.totalBytes:null
+    const exceeded=String(e.data?.limitExceeded||'')
+    const early=Boolean(e.data?.stoppedEarly)
     const l=lang()
     const limBytes=formatDecimalBytes(mb)
     const curPart=fc!==null&&tb!==null
-     ?(l==='en'?` (this folder has ${fc.toLocaleString()} file(s), ${formatDecimalBytes(tb)})`:l==='ja'?`（対象：${fc.toLocaleString()} 件・${formatDecimalBytes(tb)}）`:`（本次含 ${fc.toLocaleString()} 个文件、${formatDecimalBytes(tb)}）`)
+     ?(early
+      ?(l==='en'?` (stopped scanning early at ≥${fc.toLocaleString()} file(s), ≥${formatDecimalBytes(tb)})`
+       :l==='ja'?`（少なくとも ${fc.toLocaleString()} 件・${formatDecimalBytes(tb)} を検出した時点で走査を停止）`
+       :`（已遍历至少 ${fc.toLocaleString()} 个文件、${formatDecimalBytes(tb)} 即提前停止）`)
+      :(l==='en'?` (this folder has ${fc.toLocaleString()} file(s), ${formatDecimalBytes(tb)})`
+       :l==='ja'?`（対象：${fc.toLocaleString()} 件・${formatDecimalBytes(tb)}）`
+       :`（本次含 ${fc.toLocaleString()} 个文件、${formatDecimalBytes(tb)}）`))
      :''
+    if(exceeded==='files'){
+     return l==='en'
+      ?`Folder file count exceeds the current single-archive limit (max ${mf.toLocaleString()} file(s), ${limBytes})${curPart}. Please download in smaller batches.`
+      :l==='ja'
+      ?`フォルダ内のファイル数が1回あたりの上限（最大 ${mf.toLocaleString()} 件・${limBytes}）を超えています${curPart}。分割してダウンロードしてください。`
+      :`文件夹内文件数超出当前单次打包上限（最多 ${mf.toLocaleString()} 个文件、${limBytes}）${curPart}，请分批下载。`
+    }
+    if(exceeded==='bytes'){
+     return l==='en'
+      ?`Folder total size exceeds the current single-archive limit (max ${mf.toLocaleString()} file(s), ${limBytes})${curPart}. Please download in smaller batches.`
+      :l==='ja'
+      ?`フォルダの合計サイズが1回あたりの上限（最大 ${mf.toLocaleString()} 件・${limBytes}）を超えています${curPart}。分割してダウンロードしてください。`
+      :`文件夹总大小超出当前单次打包上限（最多 ${mf.toLocaleString()} 个文件、${limBytes}）${curPart}，请分批下载。`
+    }
     return l==='en'
      ?`Folder ZIP download exceeds the current single-archive limit (max ${mf.toLocaleString()} file(s) and ${limBytes})${curPart}. Please download in smaller batches.`
      :l==='ja'

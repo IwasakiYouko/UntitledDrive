@@ -55,6 +55,7 @@ var (
 	bundleQueue          []*bundleWaiter
 	bundleTickets        = map[string]*bundleTicket{}
 	beforeBundleFileCopy func(ctx context.Context, isPublic bool, fileID string)
+	onBundleScanResult   func(rootID string, res bundleScanResult)
 )
 
 func parsePositiveSettingInt(raw any) (int64, bool) {
@@ -139,15 +140,114 @@ func formatDecimalBytes(b int64) string {
 	return fmt.Sprintf("%d B", b)
 }
 
-func failBundleTooLarge(fc, tb, maxFiles, maxBytes int64) {
+type bundleScanResult struct {
+	fileCount      int64
+	totalBytes     int64
+	visitedFolders int64
+	visitedRows    int64
+	exceeded       string // "" | "files" | "bytes"
+	stoppedEarly   bool
+}
+
+func (c *request) scanBundleLimits(rootID string, maxFiles, maxBytes int64) bundleScanResult {
+	var res bundleScanResult
+	pending := []string{rootID}
+	seen := map[string]struct{}{rootID: {}}
+	for len(pending) > 0 {
+		if c.r != nil && c.r.Context().Err() != nil {
+			fail(499, "cancelled", "请求已取消")
+		}
+		cur := pending[0]
+		pending = pending[1:]
+		res.visitedFolders++
+		afterID := ""
+		for {
+			if c.r != nil && c.r.Context().Err() != nil {
+				fail(499, "cancelled", "请求已取消")
+			}
+			remFiles := maxFiles - res.fileCount + 1
+			if remFiles < 1 {
+				remFiles = 1
+			}
+			pageLimit := remFiles
+			if pageLimit > 512 {
+				pageLimit = 512
+			}
+			children := c.rows(`select f.id, f.kind, coalesce(b.size, 0) size
+				from files f
+				left join lateral (select blob from versions where file=f.id order by seq desc limit 1) v on f.kind='file'
+				left join blobs b on b.id=v.blob
+				where f.parent=$1 and f.deleted is null and ($2='' or f.id>$2)
+				order by f.id asc
+				limit $3`, cur, afterID, pageLimit)
+			if len(children) == 0 {
+				break
+			}
+			for i, ch := range children {
+				res.visitedRows++
+				cid := ch.s("id")
+				afterID = cid
+				if ch.s("kind") == "folder" {
+					if _, dup := seen[cid]; !dup {
+						seen[cid] = struct{}{}
+						pending = append(pending, cid)
+					}
+					continue
+				}
+				res.fileCount++
+				res.totalBytes += ch.n("size")
+				if res.fileCount > maxFiles {
+					res.exceeded = "files"
+					res.stoppedEarly = i+1 < len(children) || int64(len(children)) == pageLimit || len(pending) > 0
+					if onBundleScanResult != nil {
+						onBundleScanResult(rootID, res)
+					}
+					return res
+				}
+				if res.totalBytes > maxBytes {
+					res.exceeded = "bytes"
+					res.stoppedEarly = i+1 < len(children) || int64(len(children)) == pageLimit || len(pending) > 0
+					if onBundleScanResult != nil {
+						onBundleScanResult(rootID, res)
+					}
+					return res
+				}
+			}
+			if int64(len(children)) < pageLimit {
+				break
+			}
+		}
+	}
+	if onBundleScanResult != nil {
+		onBundleScanResult(rootID, res)
+	}
+	return res
+}
+
+func failBundleTooLarge(fc, tb, maxFiles, maxBytes int64, exceeded string, stoppedEarly bool) {
+	if exceeded == "" {
+		if fc > maxFiles {
+			exceeded = "files"
+		} else if tb > maxBytes {
+			exceeded = "bytes"
+		}
+	}
+	var detail string
+	if stoppedEarly {
+		detail = fmt.Sprintf("已遍历至少 %d 个文件、%s 即超限并停止", fc, formatDecimalBytes(tb))
+	} else {
+		detail = fmt.Sprintf("本次含 %d 个文件、%s", fc, formatDecimalBytes(tb))
+	}
 	failExtra(413, "too_large",
-		fmt.Sprintf("打包下载超出当前单次上限（最多 %d 个文件且总大小不超过 %s；本次含 %d 个文件、%s），请分批下载",
-			maxFiles, formatDecimalBytes(maxBytes), fc, formatDecimalBytes(tb)),
+		fmt.Sprintf("打包下载超出当前单次上限（最多 %d 个文件且总大小不超过 %s；%s），请分批下载",
+			maxFiles, formatDecimalBytes(maxBytes), detail),
 		M{
-			"maxFiles":   maxFiles,
-			"maxBytes":   maxBytes,
-			"fileCount":  fc,
-			"totalBytes": tb,
+			"maxFiles":      maxFiles,
+			"maxBytes":      maxBytes,
+			"fileCount":     fc,
+			"totalBytes":    tb,
+			"limitExceeded": exceeded,
+			"stoppedEarly":  stoppedEarly,
 		})
 }
 
@@ -485,10 +585,9 @@ func (c *request) runBundlePreflight(p []string) bundlePreflightInfo {
 			}
 			c.checkPool("default", false)
 			maxF, maxB := c.bundleLimits()
-			agg := c.one("select count(*) filter (where kind='file') files, coalesce(sum(size) filter (where kind='file'),0) bytes from tree where $1=any(ids) and not trashed", f.s("id"))
-			fc, tb := agg.n("files"), agg.n("bytes")
-			if fc > maxF || tb > maxB {
-				failBundleTooLarge(fc, tb, maxF, maxB)
+			scan := c.scanBundleLimits(f.s("id"), maxF, maxB)
+			if scan.exceeded != "" {
+				failBundleTooLarge(scan.fileCount, scan.totalBytes, maxF, maxB, scan.exceeded, scan.stoppedEarly)
 			}
 			info = bundlePreflightInfo{
 				isFolder:   true,
@@ -496,8 +595,8 @@ func (c *request) runBundlePreflight(p []string) bundlePreflightInfo {
 				reqKey:     "user:" + uid,
 				fileID:     f.s("id"),
 				folderName: f.s("name"),
-				fileCount:  fc,
-				totalBytes: tb,
+				fileCount:  scan.fileCount,
+				totalBytes: scan.totalBytes,
 				maxFiles:   maxF,
 				maxBytes:   maxB,
 				cookieHash: ch,
@@ -541,10 +640,9 @@ func (c *request) runBundlePreflight(p []string) bundlePreflightInfo {
 		}
 		c.checkPool("default", false)
 		maxF, maxB := effectiveBundleLimits(cfg)
-		agg := c.one("select count(*) filter (where kind='file') files, coalesce(sum(size) filter (where kind='file'),0) bytes from tree where $1=any(ids) and not trashed", f.s("id"))
-		fc, tb := agg.n("files"), agg.n("bytes")
-		if fc > maxF || tb > maxB {
-			failBundleTooLarge(fc, tb, maxF, maxB)
+		scan := c.scanBundleLimits(f.s("id"), maxF, maxB)
+		if scan.exceeded != "" {
+			failBundleTooLarge(scan.fileCount, scan.totalBytes, maxF, maxB, scan.exceeded, scan.stoppedEarly)
 		}
 		vk := c.shareVisitorKey()
 		info = bundlePreflightInfo{
@@ -553,8 +651,8 @@ func (c *request) runBundlePreflight(p []string) bundlePreflightInfo {
 			reqKey:      "link:" + l.s("id") + ":" + vk,
 			fileID:      f.s("id"),
 			folderName:  f.s("name"),
-			fileCount:   fc,
-			totalBytes:  tb,
+			fileCount:   scan.fileCount,
+			totalBytes:  scan.totalBytes,
 			maxFiles:    maxF,
 			maxBytes:    maxB,
 			tokenDigest: tokHash,
@@ -1304,13 +1402,33 @@ func (c *request) thumbnailImage(f M, src blobReader) *image.RGBA {
 }
 func (c *request) bundle(f M) any {
 	c.checkPool("default", false)
-	rows := c.rows(`select t.id,t.pool,t.blob,t.hash,coalesce(t.size,0) size,t.kind,t.updated,
-		(select string_agg(a.name,'/' order by array_position(t.ids,a.id)) from files a where a.id=any(t.ids) and array_position(t.ids,a.id)>=array_position(t.ids,$1)) as entry
-		from tree t
-		left join pack_entries pe on pe.pool=t.pool and pe.blob=t.blob
-		where $1=any(t.ids) and not t.trashed
-		order by (t.kind='folder') desc,coalesce(t.pool,'') asc,(pe.pack is null) asc,coalesce(pe.pack,'') asc,coalesce(pe.start_pos,0) asc,t.id asc`, f.s("id"))
 	maxF, maxB := c.bundleLimits()
+	scan := c.scanBundleLimits(f.s("id"), maxF, maxB)
+	if scan.exceeded != "" {
+		failBundleTooLarge(scan.fileCount, scan.totalBytes, maxF, maxB, scan.exceeded, scan.stoppedEarly)
+	}
+	if c.r.Method == "HEAD" {
+		c.w.Header().Set("Content-Type", "application/zip")
+		c.w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": f.s("name") + ".zip"}))
+		c.after = func() { c.w.WriteHeader(http.StatusOK) }
+		return nil
+	}
+	rows := c.rows(`with recursive sub as (
+		select f.id, f.name, f.kind, f.updated, f.name as entry
+		from files f
+		where f.id=$1 and f.deleted is null
+		union all
+		select f.id, f.name, f.kind, f.updated, s.entry || '/' || f.name as entry
+		from files f
+		join sub s on f.parent=s.id
+		where f.deleted is null
+	)
+	select s.id, b.pool, b.id as blob, b.hash, coalesce(b.size,0) size, s.kind, s.updated, s.entry
+	from sub s
+	left join lateral (select blob from versions where file=s.id order by seq desc limit 1) v on s.kind='file'
+	left join blobs b on b.id=v.blob
+	left join pack_entries pe on pe.pool=b.pool and pe.blob=b.id
+	order by (s.kind='folder') desc,coalesce(b.pool,'') asc,(pe.pack is null) asc,coalesce(pe.pack,'') asc,coalesce(pe.start_pos,0) asc,s.id asc`, f.s("id"))
 	var fileCount, totalBytes int64
 	for _, m := range rows {
 		if m.s("kind") == "file" {
@@ -1319,13 +1437,11 @@ func (c *request) bundle(f M) any {
 		}
 	}
 	if fileCount > maxF || totalBytes > maxB {
-		failBundleTooLarge(fileCount, totalBytes, maxF, maxB)
-	}
-	if c.r.Method == "HEAD" {
-		c.w.Header().Set("Content-Type", "application/zip")
-		c.w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": f.s("name") + ".zip"}))
-		c.after = func() { c.w.WriteHeader(http.StatusOK) }
-		return nil
+		exceeded := "bytes"
+		if fileCount > maxF {
+			exceeded = "files"
+		}
+		failBundleTooLarge(fileCount, totalBytes, maxF, maxB, exceeded, false)
 	}
 	for _, m := range rows {
 		if c.r != nil && c.r.Context().Err() != nil {
