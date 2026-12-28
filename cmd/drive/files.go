@@ -3,6 +3,8 @@ package main
 
 import (
 	_ "embed"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"path"
 	"strconv"
@@ -27,6 +29,65 @@ const visible = `select t.id,t.owner "ownerId",coalesce(parent,'') "parentId",na
  case when owner=$1 then 'owner' else s.permission end permission,s.file scope
  from tree t left join lateral (select file,permission from shares where file=any(t.ids) and uid=$1 order by permission desc,array_position(t.ids,file) limit 1) s on true
  where (owner=$1 or (s.file is not null and exists(select from users where id=t.owner and status='active'))) `
+
+const visibleFolder = `select t.id,t.owner "ownerId",coalesce(parent,'') "parentId",name,lower(name) "_sortName",kind,coalesce(size,0) size,created "createdAt",updated "updatedAt",deleted "deletedAt",version_id "versionId",hash,blob,pool,trashed,
+ exists(select from favorites where uid=$1 and file=t.id) favorite,
+ case when owner=$1 then 'owner' else s.permission end permission,s.file scope
+ from tree t left join lateral (select file,permission from shares where file=any(t.ids) and uid=$1 order by permission desc,array_position(t.ids,file) limit 1) s on true
+ where (owner=$1 or (s.file is not null and exists(select from users where id=t.owner and status='active'))) `
+
+const (
+	folderPageDefaultLimit = 200
+	folderPageMaxLimit     = 200
+)
+
+type folderPageCursor struct {
+	V       int    `json:"v"`
+	Parent  string `json:"p"`
+	Sort    string `json:"s"`
+	Order   string `json:"o"`
+	KindR   int    `json:"k"`
+	Name    string `json:"n"`
+	Size    int64  `json:"z,omitempty"`
+	Updated string `json:"u,omitempty"`
+	ID      string `json:"i"`
+}
+
+func folderKindRank(kind string) int {
+	if kind == "folder" {
+		return 0
+	}
+	return 1
+}
+
+func encodeFolderCursor(cur folderPageCursor) string {
+	b, err := json.Marshal(cur)
+	must(err)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func decodeFolderCursor(raw, parent, sortKey, orderDir string) folderPageCursor {
+	if len(raw) == 0 || len(raw) > 2048 {
+		bad()
+	}
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		bad()
+	}
+	var cur folderPageCursor
+	if err := json.Unmarshal(b, &cur); err != nil {
+		bad()
+	}
+	if cur.V != 1 || cur.Parent != parent || cur.Sort != sortKey || cur.Order != orderDir || (cur.KindR != 0 && cur.KindR != 1) || cur.ID == "" {
+		bad()
+	}
+	if sortKey == "updatedAt" {
+		if _, err := time.Parse(time.RFC3339Nano, cur.Updated); err != nil {
+			bad()
+		}
+	}
+	return cur
+}
 
 const visibleShared = `select t.id,t.owner "ownerId",coalesce(parent,'') "parentId",name,kind,coalesce(size,0) size,t.created "createdAt",t.updated "updatedAt",deleted "deletedAt",version_id "versionId",hash,blob,pool,trashed,
  exists(select from favorites where uid=$1 and file=t.id) favorite,
@@ -69,7 +130,7 @@ func clean(m M) M {
 		}
 		m["shareRootId"] = scope
 	}
-	for _, k := range []string{"blob", "pool", "trashed", "scope", "_deletedBy"} {
+	for _, k := range []string{"blob", "pool", "trashed", "scope", "_deletedBy", "_sortName"} {
 		delete(m, k)
 	}
 	return m
@@ -383,6 +444,91 @@ func (c *request) searchFiles(where, order string, args []any) ([]M, bool, bool)
 	return collected, false, false
 }
 
+func (c *request) browseFolderPage(parent, ownerID, sortKey, orderDir string, lim int64, rawCursor string) ([]M, bool, string) {
+	where := " and not trashed and coalesce(parent,'')=$2 and owner=$3"
+	args := []any{c.uid, parent, ownerID}
+	const krExpr = "(case when t.kind='folder' then 0 else 1 end)"
+	desc := orderDir == "desc"
+	var orderSQL string
+	switch sortKey {
+	case "size":
+		if desc {
+			orderSQL = krExpr + " asc,coalesce(t.size,0) desc,lower(t.name) asc,t.id asc"
+		} else {
+			orderSQL = krExpr + " asc,coalesce(t.size,0) asc,lower(t.name) asc,t.id asc"
+		}
+	case "updatedAt":
+		if desc {
+			orderSQL = krExpr + " asc,t.updated desc,lower(t.name) asc,t.id asc"
+		} else {
+			orderSQL = krExpr + " asc,t.updated asc,lower(t.name) asc,t.id asc"
+		}
+	default:
+		sortKey = "name"
+		if desc {
+			orderSQL = krExpr + " asc,lower(t.name) desc,t.id asc"
+		} else {
+			orderSQL = krExpr + " asc,lower(t.name) asc,t.id asc"
+		}
+	}
+	if rawCursor != "" {
+		cur := decodeFolderCursor(rawCursor, parent, sortKey, orderDir)
+		p1 := len(args) + 1
+		switch sortKey {
+		case "size":
+			cmp := ">"
+			if desc {
+				cmp = "<"
+			}
+			where += fmt.Sprintf(" and (%s>$%d::int or (%s=$%d::int and (coalesce(t.size,0)%s$%d::bigint or (coalesce(t.size,0)=$%d::bigint and (lower(t.name),t.id)>($%d::text,$%d::text)))))",
+				krExpr, p1, krExpr, p1, cmp, p1+1, p1+1, p1+2, p1+3)
+			args = append(args, cur.KindR, cur.Size, cur.Name, cur.ID)
+		case "updatedAt":
+			cmp := ">"
+			if desc {
+				cmp = "<"
+			}
+			where += fmt.Sprintf(" and (%s>$%d::int or (%s=$%d::int and (t.updated%s$%d::timestamptz or (t.updated=$%d::timestamptz and (lower(t.name),t.id)>($%d::text,$%d::text)))))",
+				krExpr, p1, krExpr, p1, cmp, p1+1, p1+1, p1+2, p1+3)
+			args = append(args, cur.KindR, cur.Updated, cur.Name, cur.ID)
+		default:
+			if desc {
+				where += fmt.Sprintf(" and (%s>$%d::int or (%s=$%d::int and (lower(t.name)<$%d::text or (lower(t.name)=$%d::text and t.id>$%d::text))))",
+					krExpr, p1, krExpr, p1, p1+1, p1+1, p1+2)
+			} else {
+				where += fmt.Sprintf(" and (%s,lower(t.name),t.id)>($%d::int,$%d::text,$%d::text)",
+					krExpr, p1, p1+1, p1+2)
+			}
+			args = append(args, cur.KindR, cur.Name, cur.ID)
+		}
+	}
+	pLim := len(args) + 1
+	args = append(args, lim+1)
+	rows := c.rows(visibleFolder+where+" order by "+orderSQL+fmt.Sprintf(" limit $%d", pLim), args...)
+	hasMore := int64(len(rows)) > lim
+	nextCursor := ""
+	if hasMore {
+		rows = rows[:lim]
+		last := rows[len(rows)-1]
+		cur := folderPageCursor{
+			V:      1,
+			Parent: parent,
+			Sort:   sortKey,
+			Order:  orderDir,
+			KindR:  folderKindRank(last.s("kind")),
+			Name:   last.s("_sortName"),
+			ID:     last.s("id"),
+		}
+		if sortKey == "size" {
+			cur.Size = last.n("size")
+		} else if sortKey == "updatedAt" {
+			cur.Updated = last.s("updatedAt")
+		}
+		nextCursor = encodeFolderCursor(cur)
+	}
+	return rows, hasMore, nextCursor
+}
+
 func (c *request) browse() M {
 	// Capture the visible change_log cursor before reading rows so it is a safe lower bound
 	// under READ COMMITTED when handing off from initial GET /files to SSE subscription.
@@ -395,8 +541,10 @@ func (c *request) browse() M {
 	args := []any{c.uid}
 	order := "kind desc,lower(name)"
 	var current M
+	var folderOwnerID string
 	if parent != "" {
 		f := c.folder(parent)
+		folderOwnerID = f.s("ownerId")
 		crumbs = c.rows("select a.id,a.name from tree t join files a on a.id=any(t.ids) where t.id=$1 and array_position(t.ids,a.id)>=coalesce(array_position(t.ids,$2),1) order by array_position(t.ids,a.id)", parent, f.s("scope"))
 		current = M{
 			"id":          f.s("id"),
@@ -414,81 +562,106 @@ func (c *request) browse() M {
 				}
 			}
 		}
-	}
-	if q != "" {
-		if utf8.RuneCountInString(q) > 100 {
-			bad()
-		}
-		order = "strpos(lower(name),lower($2)),updated desc"
-		where += " and strpos(lower(name),lower($2))>0"
-		args = append(args, q)
-		if parent != "" {
-			where += " and $3=any(t.ids) and t.id<>$3"
-			args = append(args, parent)
-		}
 	} else {
-		switch view {
-		case "trash":
-			where = " and deleted is not null and (owner=$1 or (deleted_by=$1 and s.permission='write' and not exists(select from files a where a.id=any(t.ids) and array_position(t.ids,a.id)<=array_position(t.ids,s.file) and a.deleted is not null)))"
-			if parent != "" {
-				where += " and $2=any(t.ids) and t.id<>$2"
-				args = append(args, parent)
-			}
-		case "favorites":
-			where += " and exists(select from favorites where uid=$1 and file=t.id)"
-		case "shared":
-			order = "sh.created desc,lower(name)"
-		case "recent":
-			where += " and kind='file' and exists(select from recent r where r.uid=$1 and r.file=t.id and r.seen>now()-interval '30 days')"
-			order = "(select r.seen from recent r where r.uid=$1 and r.file=t.id) desc"
-		case "large":
-			where += " and kind='file' and owner=$1"
-			order = "size desc"
-		case "images", "videos", "audio", "documents", "archives":
-			ex := map[string]string{
-				"images":    catImagesExt,
-				"videos":    catVideosExt,
-				"audio":     catAudioExt,
-				"documents": catDocsViewExt,
-				"archives":  catArchivesExt,
-			}
-			where += " and kind='file' and name ~* $2"
-			args = append(args, "[.]("+ex[view]+")$")
-		case "other":
-			where += " and kind='file' and name !~* $2"
-			args = append(args, "[.]("+catAllKnownExt+")$")
-		default:
-			where += " and coalesce(parent,'')=$2 and owner=$3"
-			args = append(args, parent, c.folder(parent).s("ownerId"))
-		}
+		folderOwnerID = c.uid
 	}
-	sortCols := map[string]string{"name": "lower(name)", "updatedAt": "t.updated", "size": "size"}
-	if q == "" && view == "shared" {
-		sortCols["sharedAt"] = "sh.created"
-	}
-	if q == "" && view == "trash" {
-		sortCols["deletedAt"] = "t.deleted"
-	}
-	if s := sortCols[c.q("sort")]; s != "" {
-		order = s
-		if c.q("order") == "desc" {
-			order += " desc"
-		}
-	}
+	isNormalFolder := q == "" && view == ""
 	var rows []M
 	incomplete, timedOut := false, false
-	if q != "" {
-		rows, incomplete, timedOut = c.searchFiles(where, order, args)
-	} else if view == "shared" {
-		rows = c.rows(visibleShared+" order by "+order+",t.id", args...)
-	} else if view == "trash" {
-		rows = c.rows(visibleTrash+where+" order by "+order+",t.id", args...)
-	} else {
-		suffix := ""
-		if view == "recent" {
-			suffix = " limit 500"
+	folderHasMore := false
+	folderNextCursor := ""
+	if isNormalFolder {
+		sortKey := "name"
+		switch c.q("sort") {
+		case "size", "updatedAt", "name":
+			sortKey = c.q("sort")
 		}
-		rows = c.rows(visible+where+" order by "+order+",t.id"+suffix, args...)
+		orderDir := "asc"
+		if c.q("order") == "desc" {
+			orderDir = "desc"
+		}
+		lim := int64(folderPageDefaultLimit)
+		if rawLim := c.q("limit"); rawLim != "" {
+			lim = number(rawLim)
+			if lim < 1 || lim > folderPageMaxLimit {
+				bad()
+			}
+		}
+		rows, folderHasMore, folderNextCursor = c.browseFolderPage(parent, folderOwnerID, sortKey, orderDir, lim, c.q("cursor"))
+	} else {
+		if q != "" {
+			if utf8.RuneCountInString(q) > 100 {
+				bad()
+			}
+			order = "strpos(lower(name),lower($2)),updated desc"
+			where += " and strpos(lower(name),lower($2))>0"
+			args = append(args, q)
+			if parent != "" {
+				where += " and $3=any(t.ids) and t.id<>$3"
+				args = append(args, parent)
+			}
+		} else {
+			switch view {
+			case "trash":
+				where = " and deleted is not null and (owner=$1 or (deleted_by=$1 and s.permission='write' and not exists(select from files a where a.id=any(t.ids) and array_position(t.ids,a.id)<=array_position(t.ids,s.file) and a.deleted is not null)))"
+				if parent != "" {
+					where += " and $2=any(t.ids) and t.id<>$2"
+					args = append(args, parent)
+				}
+			case "favorites":
+				where += " and exists(select from favorites where uid=$1 and file=t.id)"
+			case "shared":
+				order = "sh.created desc,lower(name)"
+			case "recent":
+				where += " and kind='file' and exists(select from recent r where r.uid=$1 and r.file=t.id and r.seen>now()-interval '30 days')"
+				order = "(select r.seen from recent r where r.uid=$1 and r.file=t.id) desc"
+			case "large":
+				where += " and kind='file' and owner=$1"
+				order = "size desc"
+			case "images", "videos", "audio", "documents", "archives":
+				ex := map[string]string{
+					"images":    catImagesExt,
+					"videos":    catVideosExt,
+					"audio":     catAudioExt,
+					"documents": catDocsViewExt,
+					"archives":  catArchivesExt,
+				}
+				where += " and kind='file' and name ~* $2"
+				args = append(args, "[.]("+ex[view]+")$")
+			case "other":
+				where += " and kind='file' and name !~* $2"
+				args = append(args, "[.]("+catAllKnownExt+")$")
+			default:
+				where += " and coalesce(parent,'')=$2 and owner=$3"
+				args = append(args, parent, folderOwnerID)
+			}
+		}
+		sortCols := map[string]string{"name": "lower(name)", "updatedAt": "t.updated", "size": "size"}
+		if q == "" && view == "shared" {
+			sortCols["sharedAt"] = "sh.created"
+		}
+		if q == "" && view == "trash" {
+			sortCols["deletedAt"] = "t.deleted"
+		}
+		if s := sortCols[c.q("sort")]; s != "" {
+			order = s
+			if c.q("order") == "desc" {
+				order += " desc"
+			}
+		}
+		if q != "" {
+			rows, incomplete, timedOut = c.searchFiles(where, order, args)
+		} else if view == "shared" {
+			rows = c.rows(visibleShared+" order by "+order+",t.id", args...)
+		} else if view == "trash" {
+			rows = c.rows(visibleTrash+where+" order by "+order+",t.id", args...)
+		} else {
+			suffix := ""
+			if view == "recent" {
+				suffix = " limit 500"
+			}
+			rows = c.rows(visible+where+" order by "+order+",t.id"+suffix, args...)
+		}
 	}
 	ownedFolders := []string{}
 	rowDeletedBy := make([]string, len(rows))
@@ -589,6 +762,12 @@ func (c *request) browse() M {
 		}
 	}
 	res := M{"items": rows, "breadcrumbs": crumbs, "changeCursor": strconv.FormatInt(changeCursor, 10)}
+	if isNormalFolder {
+		res["hasMore"] = folderHasMore
+		if folderHasMore {
+			res["nextCursor"] = folderNextCursor
+		}
+	}
 	if q != "" {
 		res["incomplete"] = incomplete
 		res["timedOut"] = timedOut

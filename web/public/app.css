@@ -182,6 +182,13 @@ footer button{font-size:12px;color:var(--text-2)}
 .selectHint{flex:none;white-space:nowrap}
 .selectChip{display:inline-flex;align-items:center;padding:0 6px;margin-right:6px;border-radius:var(--r-pill);background:var(--primary);color:var(--on-primary);font-size:11px;font-weight:500;line-height:1.5;vertical-align:middle;white-space:nowrap}
 .table{flex-grow:1}
+.vSpacer{width:100%;pointer-events:none;flex:none}
+.grid .vSpacer{grid-column:1/-1}
+.listPager{padding:10px 12px;border-top:var(--line);background:var(--surface-sunken);align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.listPager button{min-height:44px}
+.selectLimitNote{color:var(--danger);font-size:13px;font-weight:500}
+.destPager{margin-top:4px;gap:8px;align-items:center}
+.destPager button{min-height:44px}
 .fileRow{display:grid;grid-template-columns:32px 48px minmax(105px,1fr) 85px 145px 44px;min-height:56px;align-items:center;border-bottom:var(--line);padding:0 6px;gap:5px;content-visibility:auto;contain-intrinsic-size:auto 56px}
 .heading{color:var(--text-2);font-size:13px;min-height:40px;position:sticky;top:0;background:var(--surface);z-index:1}
 .fileRow.current:not(.selected){background:var(--hover);box-shadow:inset 3px 0 var(--border-strong)}
@@ -244,6 +251,8 @@ footer button{font-size:12px;color:var(--text-2)}
 .mediaToolGroup{gap:inherit}
 .queueList{gap:8px}
 .queueItem{width:100%;text-align:left;min-height:44px}
+.queueMoreRow{align-items:center;justify-content:space-between;gap:8px;padding-top:4px}
+.queueMoreRow button{min-height:44px}
 .toast{left:50%;right:auto;transform:translateX(-50%);border:var(--line);background:var(--overlay);padding:14px 22px;box-shadow:var(--shadow-2);border-radius:12px;width:max-content;max-width:min(560px,calc(100vw - 16px));overflow-wrap:anywhere;z-index:12}
 .toast.toastAction{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 14px}
 .toast.toastAction .wrap{flex:1 1 180px}

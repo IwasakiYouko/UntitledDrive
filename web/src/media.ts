@@ -287,8 +287,12 @@ function describeRuleSummary(opts:{hasPassword:boolean;previewOnly:boolean;direc
 }
 
 type AudioPlayOrder='sequential'|'loop-one'|'shuffle'
+export interface AudioPlaylistLoader{
+ hasMore():boolean
+ loadNext(signal?:AbortSignal):Promise<{added:Entry[];hasMore:boolean}>
+}
 
-export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void,officePreview?:{enabled?:boolean;state?:string;maxBytes?:number},navOpts?:{onExit?:(lastEntry:Entry)=>void;initialFocus?:'prev'|'next'|'key'}){
+export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void,officePreview?:{enabled?:boolean;state?:string;maxBytes?:number},navOpts?:{onExit?:(lastEntry:Entry)=>void;initialFocus?:'prev'|'next'|'key';playlist?:AudioPlaylistLoader}){
  document.querySelectorAll<HTMLDialogElement>('dialog.viewer[open]').forEach(old=>old.close())
  let cur=x
  const offInfo=officePreview||(!publicPath&&state.site?.officePreview&&typeof state.site.officePreview==='object'?state.site.officePreview:undefined)
@@ -353,8 +357,8 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   preview(all[(idx+n+all.length)%all.length],all,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:fromControl})
  }
  let prevBtn:HTMLButtonElement|null=null,nextBtn:HTMLButtonElement|null=null
- const pureInSiteAudio=!publicPath&&!isPinnedVersion&&kind==='audio'&&all.length>1&&all.every(y=>category(y)==='audio')
- if(all.length>1){
+ const pureInSiteAudio=!publicPath&&!isPinnedVersion&&kind==='audio'&&all.every(y=>category(y)==='audio')&&(all.length>1||Boolean(navOpts?.playlist?.hasMore()))
+ if(all.length>1||pureInSiteAudio){
   prevBtn=btn('‹',()=>step(-1,'prev'),'outline',pureInSiteAudio?'上一首|Previous track|前の曲':'上一个文件|Previous file|前のファイル')
   nextBtn=btn('›',()=>step(1,'next'),'outline',pureInSiteAudio?'下一首|Next track|次の曲':'下一个文件|Next file|次のファイル')
   tools.append(prevBtn,nextBtn)
@@ -370,7 +374,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   if(openDialogs[openDialogs.length-1]!==d)return
   const el=e.target instanceof Element?e.target:null
   if(el?.closest('input,textarea,select,[contenteditable="true"]'))return
-  if(all.length<=1)return
+  if(all.length<=1&&!pureInSiteAudio)return
   if(d.dataset.mediaActive==='1'){
    if((e.shiftKey&&e.key==='ArrowRight')||(!e.shiftKey&&e.key==='PageDown')){e.preventDefault();step(1,'key')}
    else if((e.shiftKey&&e.key==='ArrowLeft')||(!e.shiftKey&&e.key==='PageUp')){e.preventDefault();step(-1,'key')}
@@ -464,7 +468,15 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
     let mediaCleaned=false
     if(kind==='audio'&&!publicPath){
      const baseSongs=all.filter(y=>category(y)==='audio')
-     const songs=baseSongs.includes(x)?baseSongs:[x,...baseSongs]
+     const songs=baseSongs.includes(x)?[...baseSongs]:[x,...baseSongs]
+     const playlist=isPinnedVersion?undefined:navOpts?.playlist
+     const playlistCtrl=new AbortController()
+     let playlistExhausted=!playlist||!playlist.hasMore()
+     let loadingMoreTracks=false
+     let playlistErr=''
+     let stepGen=0
+     const hasMoreTracks=():boolean=>Boolean(playlist&&!playlistExhausted&&playlist.hasMore())
+     const canNavigateTracks=():boolean=>songs.length>1||hasMoreTracks()
      const mediaTools=h('div','row mediaToolGroup')
      tools.append(mediaTools,speed)
      const ownerUid=state.user?.id||''
@@ -472,16 +484,28 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      let shuffleOrder:number[]=[]
      let isMinimized=false
      let miniBar:HTMLElement|null=null,miniTitleEl:HTMLElement|null=null
+     let miniPrevBtn:HTMLButtonElement|null=null,miniNextBtn:HTMLButtonElement|null=null
      let openQueueDlg:HTMLDialogElement|null=null
      let syncQueueUI:(()=>void)|null=null
      let disposeMedia:(()=>void)|null=null
-     const orderLabels:Record<string,string>={
+     const allOrderLabels:Record<AudioPlayOrder,string>={
       sequential:'顺序播放|Sequential|順番再生',
       'loop-one':'单曲循环|Repeat one|1曲リピート',
-      ...(songs.length>1?{shuffle:'随机播放|Shuffle|シャッフル'}:{})
+      shuffle:'随机播放|Shuffle|シャッフル'
      }
-     const orderSelect=select('playOrder',orderLabels,playOrder)
+     const buildOrderOptions=(el:HTMLSelectElement):void=>{
+      const allowShuffle=canNavigateTracks()
+      const keys:AudioPlayOrder[]=allowShuffle?['sequential','loop-one','shuffle']:['sequential','loop-one']
+      const curKeys=Array.from(el.options).map(o=>o.value)
+      if(curKeys.length===keys.length&&curKeys.every((k,i)=>k===keys[i])){el.value=playOrder;return}
+      el.replaceChildren(...keys.map(k=>new Option(t(allOrderLabels[k]),k)))
+      if(!allowShuffle&&playOrder==='shuffle'){playOrder='sequential';shuffleOrder=[]}
+      el.value=playOrder
+     }
+     const orderSelect=h('select')
+     orderSelect.name='playOrder'
      orderSelect.setAttribute('aria-label',t('播放顺序|Playback order|再生順'))
+     buildOrderOptions(orderSelect)
      function rebuildShuffle(anchorIdx:number):void{
       const rest:number[]=[]
       for(let i=0;i<songs.length;i++)if(i!==anchorIdx)rest.push(i)
@@ -490,6 +514,16 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        const tmp=rest[i];rest[i]=rest[j];rest[j]=tmp
       }
       shuffleOrder=[anchorIdx,...rest]
+     }
+     function syncNavButtons():void{
+      const multi=canNavigateTracks()
+      buildOrderOptions(orderSelect)
+      if(miniPrevBtn)miniPrevBtn.hidden=!multi
+      if(miniNextBtn)miniNextBtn.hidden=!multi
+      if(pureInSiteAudio){
+       if(prevBtn)prevBtn.hidden=!multi
+       if(nextBtn)nextBtn.hidden=!multi
+      }
      }
      function syncMediaSession(active:boolean):void{
       if(typeof navigator==='undefined'||!('mediaSession' in navigator))return
@@ -508,8 +542,8 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       try{ms.playbackState=player.paused?'paused':'playing'}catch{}
       try{ms.setActionHandler('play',()=>{if(!mediaCleaned)void player.play().catch(()=>{})})}catch{}
       try{ms.setActionHandler('pause',()=>{if(!mediaCleaned)player.pause()})}catch{}
-      try{ms.setActionHandler('previoustrack',songs.length>1?()=>{if(!mediaCleaned)stepSong(-1,d.open)}:null)}catch{}
-      try{ms.setActionHandler('nexttrack',songs.length>1?()=>{if(!mediaCleaned)stepSong(1,d.open)}:null)}catch{}
+      try{ms.setActionHandler('previoustrack',canNavigateTracks()?()=>{if(!mediaCleaned)void stepSong(-1,d.open,false)}:null)}catch{}
+      try{ms.setActionHandler('nexttrack',canNavigateTracks()?()=>{if(!mediaCleaned)void stepSong(1,d.open,false)}:null)}catch{}
      }
      const onSessionPlay=():void=>{if(!mediaCleaned&&typeof navigator!=='undefined'&&'mediaSession' in navigator){try{navigator.mediaSession.playbackState='playing'}catch{}}}
      const onSessionPause=():void=>{if(!mediaCleaned&&typeof navigator!=='undefined'&&'mediaSession' in navigator){try{navigator.mediaSession.playbackState='paused'}catch{}}}
@@ -520,14 +554,16 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       miniTitleEl.textContent=cur.name
       miniTitleEl.title=cur.name
       const idx=songs.indexOf(cur)
-      const pos=songs.length>1&&idx>=0?` (${idx+1} / ${songs.length})`:''
-      miniBar.setAttribute('aria-label',`${t('迷你音频播放器|Mini audio player|ミニオーディオプレーヤー')} · ${cur.name}${pos} · ${t(orderLabels[playOrder]||orderLabels.sequential)}`)
+      const moreMark=hasMoreTracks()?'+':''
+      const pos=(songs.length>1||hasMoreTracks())&&idx>=0?` (${idx+1} / ${songs.length}${moreMark})`:''
+      miniBar.setAttribute('aria-label',`${t('迷你音频播放器|Mini audio player|ミニオーディオプレーヤー')} · ${cur.name}${pos} · ${t(allOrderLabels[playOrder])}`)
      }
      function syncTrackUI(announceChange:boolean):void{
       const nextHeading=headingFor(cur)
       if(h2){h2.textContent=nextHeading;h2.title=cur.name}
       if(shareBtn)shareBtn.hidden=!canShareEntry(cur)
       player.setAttribute('aria-label',cur.name)
+      syncNavButtons()
       syncMiniLabel()
       syncQueueUI?.()
       syncMediaSession(true)
@@ -537,7 +573,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       }
      }
      function setPlayOrder(next:AudioPlayOrder):void{
-      if(next==='shuffle'&&songs.length<=1)next='sequential'
+      if(next==='shuffle'&&!canNavigateTracks())next='sequential'
       playOrder=next
       orderSelect.value=next
       if(next==='shuffle')rebuildShuffle(Math.max(0,songs.indexOf(cur)))
@@ -546,6 +582,67 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       syncMiniLabel()
      }
      orderSelect.onchange=()=>setPlayOrder(orderSelect.value as AudioPlayOrder)
+     async function fetchMoreTracks(interactive:boolean):Promise<{added:number;hasMore:boolean;failed:boolean}>{
+      if(mediaCleaned||!playlist||!hasMoreTracks())return {added:0,hasMore:false,failed:false}
+      loadingMoreTracks=true
+      playlistErr=''
+      syncQueueUI?.()
+      try{
+       const res=await playlist.loadNext(playlistCtrl.signal)
+       if(mediaCleaned||playlistCtrl.signal.aborted)return {added:0,hasMore:false,failed:false}
+       if(!res.hasMore)playlistExhausted=true
+       const songIds=new Set(songs.map(y=>y.id))
+       const allIds=new Set(all.map(y=>y.id))
+       const addedIndices:number[]=[]
+       for(const it of res.added){
+        if(!songIds.has(it.id)){
+         songIds.add(it.id)
+         const nextIndex=songs.push(it)-1
+         addedIndices.push(nextIndex)
+        }
+        if(!allIds.has(it.id)){
+         allIds.add(it.id)
+         all.push(it)
+        }
+       }
+       if(addedIndices.length>0&&playOrder==='shuffle'){
+        const curIdx=Math.max(0,songs.indexOf(cur))
+        if(shuffleOrder.length<songs.length-addedIndices.length){
+         rebuildShuffle(curIdx)
+        }else{
+         for(let i=addedIndices.length-1;i>0;i--){
+          const j=Math.floor(Math.random()*(i+1))
+          const tmp=addedIndices[i];addedIndices[i]=addedIndices[j];addedIndices[j]=tmp
+         }
+         const curPos=shuffleOrder.indexOf(curIdx)
+         if(curPos<0)rebuildShuffle(curIdx)
+         else shuffleOrder.push(...addedIndices)
+        }
+       }
+       if(h2){h2.textContent=headingFor(cur);h2.title=cur.name}
+       syncNavButtons()
+       syncMiniLabel()
+       syncQueueUI?.()
+       syncMediaSession(true)
+       return {added:addedIndices.length,hasMore:hasMoreTracks(),failed:false}
+      }catch(e){
+       if(mediaCleaned||playlistCtrl.signal.aborted)return {added:0,hasMore:false,failed:false}
+       if(e instanceof DOMException&&e.name==='AbortError')return {added:0,hasMore:false,failed:false}
+       if(e instanceof ApiError&&(e.status===401||e.status===403||e.status===404)){
+        playlistExhausted=true
+       }
+       playlistErr=message(e)
+       syncNavButtons()
+       syncMiniLabel()
+       syncQueueUI?.()
+       syncMediaSession(true)
+       if(interactive)toast(t('无法加载后续目录曲目：|Could not load more folder tracks: |以降のフォルダ曲を読み込めませんでした：')+playlistErr,true)
+       return {added:0,hasMore:hasMoreTracks(),failed:true}
+      }finally{
+       loadingMoreTracks=false
+       if(!mediaCleaned)syncQueueUI?.()
+      }
+     }
      function onTrackEnded():void{
       if(mediaCleaned||!player.isConnected)return
       if(playOrder==='loop-one'){
@@ -553,10 +650,11 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        void player.play().catch(()=>{})
        return
       }
-      if(songs.length>1)stepSong(1,d.open)
+      if(canNavigateTracks())void stepSong(1,d.open,true)
      }
      function mountTrack(nextEntry:Entry,announceChange=false):void{
       if(mediaCleaned)return
+      stepGen++
       player.removeEventListener('ended',onTrackEnded)
       disposeMedia?.();disposeMedia=null
       for(const node of [...body.childNodes])if(node!==player)node.remove()
@@ -573,25 +671,76 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       })
       player.addEventListener('ended',onTrackEnded)
      }
-     function stepSong(dir:-1|1,announceChange=false):void{
-      if(mediaCleaned||songs.length<=1)return
+     async function stepSong(dir:-1|1,announceChange=false,fromEnded=false):Promise<void>{
+      if(mediaCleaned||!canNavigateTracks())return
+      const myStep=++stepGen
       const curIdx=Math.max(0,songs.indexOf(cur))
-      let nextIdx:number
       if(playOrder==='shuffle'){
        if(shuffleOrder.length!==songs.length)rebuildShuffle(curIdx)
        let pos=shuffleOrder.indexOf(curIdx)
        if(pos<0){rebuildShuffle(curIdx);pos=0}
-       nextIdx=shuffleOrder[(pos+dir+shuffleOrder.length)%shuffleOrder.length]
-      }else{
-       nextIdx=(curIdx+dir+songs.length)%songs.length
+       if(dir===1&&pos===shuffleOrder.length-1&&hasMoreTracks()){
+        const r=await fetchMoreTracks(true)
+        if(mediaCleaned||myStep!==stepGen)return
+        if(r.failed)return
+        if(r.added===0&&r.hasMore){
+         toast(t('后续分页暂未发现更多音频，目录仍有未加载项；可再次点下一首或在播放列表中继续加载。|No audio found in the next pages yet; more folder items remain. Try Next again or load more from Queue.|後続ページに音声がまだ見つかりません（未読込の項目あり）。「次の曲」または再生リストから続けて読み込めます。'))
+         return
+        }
+        pos=shuffleOrder.indexOf(Math.max(0,songs.indexOf(cur)))
+        if(pos<0){rebuildShuffle(Math.max(0,songs.indexOf(cur)));pos=0}
+       }
+       if(songs.length<=1)return
+       const nextIdx=shuffleOrder[(pos+dir+shuffleOrder.length)%shuffleOrder.length]
+       mountTrack(songs[nextIdx],announceChange)
+       return
       }
-      mountTrack(songs[nextIdx],announceChange)
+      if(dir===1){
+       if(curIdx+1<songs.length){
+        const nextTrack=songs[curIdx+1]
+        if(curIdx+1>=songs.length-2&&hasMoreTracks()&&!loadingMoreTracks)void fetchMoreTracks(false)
+        mountTrack(nextTrack,announceChange)
+        return
+       }
+       if(hasMoreTracks()){
+        const r=await fetchMoreTracks(true)
+        if(mediaCleaned||myStep!==stepGen)return
+        if(r.failed)return
+        if(curIdx+1<songs.length){
+         mountTrack(songs[curIdx+1],announceChange)
+         return
+        }
+        if(r.hasMore){
+         toast(t('后续分页暂未发现更多音频，目录仍有未加载项；可再次点下一首或在播放列表中继续加载。|No audio found in the next pages yet; more folder items remain. Try Next again or load more from Queue.|後続ページに音声がまだ見つかりません（未読込の項目あり）。「次の曲」または再生リストから続けて読み込めます。'))
+         return
+        }
+       }
+       if(songs.length>1){
+        mountTrack(songs[0],announceChange)
+       }else if(!fromEnded){
+        toast(t('当前目录没有其他可播放的音频|No other audio tracks in this folder|このフォルダに他の再生可能な音声はありません'))
+       }
+       return
+      }
+      if(curIdx>0){
+       mountTrack(songs[curIdx-1],announceChange)
+       return
+      }
+      if(songs.length>1){
+       mountTrack(songs[songs.length-1],announceChange)
+      }else if(hasMoreTracks()){
+       const r=await fetchMoreTracks(true)
+       if(mediaCleaned||myStep!==stepGen||r.failed)return
+       if(songs.length>1)mountTrack(songs[songs.length-1],announceChange)
+       else if(!r.hasMore)toast(t('当前目录没有其他可播放的音频|No other audio tracks in this folder|このフォルダに他の再生可能な音声はありません'))
+       else toast(t('后续分页暂未发现更多音频，目录仍有未加载项；可在播放列表中继续加载。|No audio found in the next pages yet; more folder items remain. Load more from Queue.|後続ページに音声がまだ見つかりません（未読込の項目あり）。再生リストから続けて読み込めます。'))
+      }
      }
-     if(!isPinnedVersion&&all.length>1){
+     if(!isPinnedVersion&&(all.length>1||pureInSiteAudio)){
       inPlaceAudioStep=(n:number)=>{
        if(mediaCleaned)return false
        if(pureInSiteAudio){
-        stepSong(n>0?1:-1,true)
+        void stepSong(n>0?1:-1,true,false)
         return true
        }
        const idx=Math.max(0,all.indexOf(cur))
@@ -606,8 +755,10 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      const cleanupMedia=():void=>{
       if(mediaCleaned)return
       mediaCleaned=true
+      stepGen++
+      playlistCtrl.abort()
       isMinimized=false
-      miniBar=null;miniTitleEl=null
+      miniBar=null;miniTitleEl=null;miniPrevBtn=null;miniNextBtn=null
       player.removeEventListener('ended',onTrackEnded)
       player.removeEventListener('play',onSessionPlay)
       player.removeEventListener('pause',onSessionPause)
@@ -626,39 +777,72 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      function openQueue():void{
       if(mediaCleaned)return
       openQueueDlg?.close()
-      const qOrder=select('queuePlayOrder',orderLabels,playOrder)
+      const qOrder=h('select')
+      qOrder.name='queuePlayOrder'
       qOrder.setAttribute('aria-label',t('播放顺序|Playback order|再生順'))
+      buildOrderOptions(qOrder)
       const metaEl=h('small','muted wrap')
       const listEl=h('div','stack queueList')
+      const moreRow=h('div','row queueMoreRow')
+      moreRow.hidden=true
       let q:HTMLDialogElement
-      const itemBtns=songs.map(y=>btn('',()=>{
-       q.close()
-       if(mediaCleaned)return
-       if(y===cur){
-        if(player.paused)void player.play().catch(()=>{})
-        return
-       }
-       mountTrack(y,d.open)
-      },'outline queueItem'))
+      const renderedBtns=new Map<string,HTMLButtonElement>()
+      const ensureSongBtn=(y:Entry):HTMLButtonElement=>{
+       const existing=renderedBtns.get(y.id)
+       if(existing)return existing
+       const b=btn('',()=>{
+        q.close()
+        if(mediaCleaned)return
+        if(y===cur){
+         if(player.paused)void player.play().catch(()=>{})
+         return
+        }
+        mountTrack(y,d.open)
+       },'outline queueItem')
+       renderedBtns.set(y.id,b)
+       return b
+      }
       const refreshQueue=():void=>{
        const idx=songs.indexOf(cur)
-       qOrder.value=playOrder
+       buildOrderOptions(qOrder)
+       const more=hasMoreTracks()
+       const l=lang()
        const posLabel=songs.length>1&&idx>=0
-        ?(lang()==='en'?`Track ${idx+1} of ${songs.length}`:lang()==='ja'?`${idx+1} / ${songs.length} 曲目`:`第 ${idx+1} / ${songs.length} 首`)
-        :(lang()==='en'?'1 track':lang()==='ja'?'1 曲':'共 1 首')
-       metaEl.textContent=`${posLabel} · ${t(orderLabels[playOrder]||orderLabels.sequential)}`
-       songs.forEach((y,i)=>{
-        const b=itemBtns[i]
+        ?(l==='en'?`Track ${idx+1} of ${songs.length}${more?'+':''}`:l==='ja'?`${idx+1} / ${songs.length}${more?'+':''} 曲目`:`第 ${idx+1} / ${songs.length}${more?'+':''} 首`)
+        :(l==='en'?`${songs.length}${more?'+':''} track`:l==='ja'?`${songs.length}${more?'+':''} 曲`:`已加载 ${songs.length} 首`)
+       const moreNote=more
+        ?(l==='en'?' (more folder items not yet loaded)':l==='ja'?'（未読込のフォルダ項目あり）':'（目录仍有更多未加载项）')
+        :''
+       metaEl.textContent=`${posLabel}${moreNote} · ${t(allOrderLabels[playOrder])}`
+       const nodes:HTMLButtonElement[]=[]
+       for(const y of songs){
+        const b=ensureSongBtn(y)
         const active=y===cur
         b.className=active?'primary queueItem':'outline queueItem'
         b.textContent=(active?'▶ ':'')+y.name
         if(active)b.setAttribute('aria-current','true')
         else b.removeAttribute('aria-current')
-       })
+        nodes.push(b)
+       }
+       listEl.replaceChildren(...nodes)
+       if(more||loadingMoreTracks||playlistErr){
+        moreRow.hidden=false
+        if(loadingMoreTracks){
+         moreRow.replaceChildren(h('small','muted',t('正在加载后续曲目…|Loading more tracks…|さらに曲を読み込み中…')))
+        }else if(playlistErr){
+         const errSpan=h('small','error wrap',playlistErr)
+         errSpan.role='alert'
+         moreRow.replaceChildren(errSpan,...(more?[btn(retry,()=>void fetchMoreTracks(true),'outline')]:[]))
+        }else if(more){
+         moreRow.replaceChildren(btn('加载更多曲目|Load more tracks|さらに曲を読み込む',()=>void fetchMoreTracks(true),'outline'))
+        }
+       }else{
+        moreRow.hidden=true
+        moreRow.replaceChildren()
+       }
       }
       qOrder.onchange=()=>setPlayOrder(qOrder.value as AudioPlayOrder)
-      listEl.append(...itemBtns)
-      q=modal('播放列表|Queue|再生リスト',row(metaEl,qOrder),listEl,row(btn(closeText,()=>q.close(),'end outline')))
+      q=modal('播放列表|Queue|再生リスト',row(metaEl,qOrder),listEl,moreRow,row(btn(closeText,()=>q.close(),'end outline')))
       openQueueDlg=q
       syncQueueUI=refreshQueue
       refreshQueue()
@@ -677,7 +861,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        if(liveNode)body.insertBefore(player,liveNode)
        else body.append(player)
        bar.remove()
-       miniBar=null;miniTitleEl=null
+       miniBar=null;miniTitleEl=null;miniPrevBtn=null;miniNextBtn=null
        document.querySelectorAll<HTMLDialogElement>('dialog.viewer[open]').forEach(old=>{if(old!==d)old.close()})
        document.body.append(d)
        d.showModal()
@@ -686,15 +870,10 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        ;(closeDlgBtn||player).focus({preventScroll:true})
       },'icon','展开播放器|Expand player|プレーヤーを拡大')
       const queueMini=btn('☰',openQueue,'icon','播放列表|Queue|再生リスト')
-      const ctrls=h('div','row playerCtrls',
-       ...(songs.length>1?[
-        btn('‹',()=>stepSong(-1,false),'icon','上一首|Previous track|前の曲'),
-        btn('›',()=>stepSong(1,false),'icon','下一首|Next track|次の曲')
-       ]:[]),
-       queueMini,
-       expandBtn,
-       closeMini
-      )
+      const prevMini=btn('‹',()=>void stepSong(-1,false,false),'icon','上一首|Previous track|前の曲')
+      const nextMini=btn('›',()=>void stepSong(1,false,false),'icon','下一首|Next track|次の曲')
+      miniPrevBtn=prevMini;miniNextBtn=nextMini
+      const ctrls=h('div','row playerCtrls',prevMini,nextMini,queueMini,expandBtn,closeMini)
       const titleEl=h('span','ellipsis playerTitle',cur.name)
       const head=h('div','row playerHead',titleEl,ctrls)
       const wasPlaying=!player.paused&&!player.ended
@@ -702,6 +881,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       bar.setAttribute('role','region')
       if(ownerUid)bar.dataset.ownerUid=ownerUid
       miniBar=bar;miniTitleEl=titleEl;isMinimized=true
+      syncNavButtons()
       syncMiniLabel()
       document.body.append(bar);d.close()
       if(wasPlaying&&player.paused)void player.play().catch(()=>{})
