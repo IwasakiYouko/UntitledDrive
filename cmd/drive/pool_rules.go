@@ -15,24 +15,11 @@ var poolRulesMigration string
 var poolWeightModeMigration string
 
 func parseManualPoolWeight(raw any) int64 {
-	var w int64
-	switch v := raw.(type) {
-	case float64:
-		if v != float64(int64(v)) {
-			bad()
-		}
-		w = int64(v)
-	case int64:
-		w = v
-	case int:
-		w = int64(v)
-	default:
+	n, ok := parseNonNegativeSettingInt(raw)
+	if !ok || n < 1 || n > 1000 {
 		bad()
 	}
-	if w < 1 || w > 1000 {
-		bad()
-	}
-	return w
+	return n
 }
 
 // parsePoolWeightInput parses weightMode ("auto"|"manual") and weight (1..1000)
@@ -73,7 +60,7 @@ func parsePoolWeightInput(m M, existingMode string, existingWeight int64, isCrea
 		if !m.has("weight") || m["weight"] == nil {
 			return "auto", 1
 		}
-		if f, ok := m["weight"].(float64); ok && f == 0 {
+		if n, ok := parseNonNegativeSettingInt(m["weight"]); ok && n == 0 {
 			return "auto", 1
 		}
 		return "manual", parseManualPoolWeight(m["weight"])
