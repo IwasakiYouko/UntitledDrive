@@ -120,6 +120,8 @@ func (c *request) playback(f M, op string) (bool, any) {
 		if !ok {
 			c.checkPool("default", true)
 			dir = ensureDefaultDerivativesDir()
+			lim := effectiveMediaCacheLimits(c.settings("media"))
+			checkTmpBudgetBeforeWork(dir, lim.tmp)
 			inPath, cleanSrc := c.materialize(f)
 			defer cleanSrc()
 			work, e := os.MkdirTemp(dir, "tmp-")
@@ -132,8 +134,14 @@ func (c *request) playback(f M, op string) (bool, any) {
 			must(e)
 			m3u8St, e := os.Stat(filepath.Join(work, "index.m3u8"))
 			must(e)
-			budget := c.settings("media").n("cacheBytes")
-			if tsSt.Size() <= 0 || m3u8St.Size() <= 0 || tsSt.Size()+m3u8St.Size() >= 4294967296 || tsSt.Size()+m3u8St.Size() > budget {
+			hlsBytes := tsSt.Size() + m3u8St.Size()
+			if tsSt.Size() <= 0 || m3u8St.Size() <= 0 || hlsBytes >= 4294967296 {
+				fail(413, "conversion", "HLS 输出超出限制")
+			}
+			if hlsBytes > lim.tmp {
+				fail(413, "conversion", "临时处理目录占用超出 tmp/ 缓存上限")
+			}
+			if hlsBytes > lim.total || hlsBytes > lim.hls {
 				fail(413, "conversion", "HLS 输出超出预览缓存上限")
 			}
 			tsFile, e := publishDerivativeAndHoldShared(filepath.Join(work, "stream.ts"), base+".ts")
@@ -144,7 +152,7 @@ func (c *request) playback(f M, op string) (bool, any) {
 			defer m3u8File.Close()
 			data, e = io.ReadAll(m3u8File)
 			must(e)
-			cachePrune(dir, budget)
+			cachePruneWithLimits(dir, lim)
 		} else if c.defaultPoolWritable() {
 			now := time.Now()
 			_ = os.Chtimes(base+".m3u8", now, now)
@@ -351,13 +359,15 @@ func runOneTranscodeJob(d *db) (ran bool) {
 		fail(409, "transcode_obsolete", "转码分辨率设置已变更，旧任务已失效，请从最新预览重新触发")
 	}
 	d.checkPool("default", true)
+	lim := effectiveMediaCacheLimits(cfg)
+	dir := ensureDefaultDerivativesDir()
+	checkTmpBudgetBeforeWork(dir, lim.tmp)
 	inPath, cleanup := d.materialize(b)
 	defer cleanup()
 	converter <- struct{}{}
 	defer func() { <-converter }()
 	releaseUse := acquireDerivativeUse(hash + ".mp4")
 	defer releaseUse()
-	dir := ensureDefaultDerivativesDir()
 	tmp := filepath.Join(dir, "tmp-"+id()+".mp4")
 	defer os.Remove(tmp)
 	ctx, stop := context.WithTimeout(context.Background(), 2*time.Hour)
@@ -365,7 +375,13 @@ func runOneTranscodeJob(d *db) (ran bool) {
 	transcodeRunner(ctx, inPath, tmp, "transcode", min(cfg.n("height"), 720))
 	st, e := os.Stat(tmp)
 	must(e)
-	if st.Size() <= 0 || st.Size() >= 4294967296 || st.Size() > cfg.n("cacheBytes") {
+	if st.Size() <= 0 || st.Size() >= 4294967296 {
+		fail(413, "conversion", "转码输出超出预览缓存上限")
+	}
+	if st.Size() > lim.tmp {
+		fail(413, "conversion", "临时处理目录占用超出 tmp/ 缓存上限")
+	}
+	if st.Size() > lim.total || st.Size() > lim.hls {
 		fail(413, "conversion", "转码输出超出预览缓存上限")
 	}
 	if d.one("select id from jobs where id=$1 and status='running' and source=$2", j.s("id"), j.s("source")) == nil {
@@ -383,14 +399,18 @@ func runOneTranscodeJob(d *db) (ran bool) {
 	if hashNow != hash || j.s("id") != videoJobID(j.s("target"), hashNow) {
 		fail(409, "transcode_obsolete", "转码期间分辨率设置已变更，旧任务已失效，已中止写入结果")
 	}
-	if st.Size() > cfgNow.n("cacheBytes") {
+	limNow := effectiveMediaCacheLimits(cfgNow)
+	if st.Size() > limNow.tmp {
+		fail(413, "conversion", "临时处理目录占用超出 tmp/ 缓存上限")
+	}
+	if st.Size() > limNow.total || st.Size() > limNow.hls {
 		fail(413, "conversion", "转码输出超出预览缓存上限")
 	}
 	d.checkPool("default", true)
 	pubFile, err := publishDerivativeAndHoldShared(tmp, filepath.Join(dir, hash+".mp4"))
 	must(err)
 	defer pubFile.Close()
-	cachePrune(dir, cfgNow.n("cacheBytes"))
+	cachePruneWithLimits(dir, limNow)
 	d.rows("update jobs set status='done',updated=now(),done=1,error='' where id=$1 and status='running' and source=$2", j.s("id"), j.s("source"))
 	return true
 }

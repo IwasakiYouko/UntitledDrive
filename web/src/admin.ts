@@ -933,16 +933,48 @@ function settings(key:string,onSaved?:()=>void){
    label:policies.cacheBytes,
    initialBytes:typeof data.cacheBytes==='number'?data.cacheBytes:0,
    defaultUnit:'GiB',
-   zeroHint:'0 B 表示不保留磁盘预览派生物缓存|0 B disables keeping regenerable preview cache on disk|0 B はディスク上のプレビューキャッシュを保持しません'
+   zeroHint:'0 B 表示不保留磁盘预览派生物缓存；同时受下方四类上限约束，旧总上限绝不放宽|0 B disables keeping regenerable preview cache on disk; enforced alongside the 4 per-category limits below without relaxing legacy total caps|0 B はディスク上のプレビューキャッシュを保持しません。下の4種別上限と併用され旧総上限は緩和されません'
   })
   controls.push(byteFields.cacheBytes.el)
+  byteFields.thumbnailCacheBytes=createByteControl({
+   label:policies.thumbnailCacheBytes,
+   initialBytes:typeof data.thumbnailCacheBytes==='number'?data.thumbnailCacheBytes:30000000000,
+   unitSystem:'decimal',
+   defaultUnit:'GB',
+   zeroHint:'默认 30 GB（十进制）；超过 90% 时仅淘汰此类最久未访问缓存（0 B 不落盘）|Default 30 GB (decimal); evicts oldest entries in this category when >90% (0 B disables disk caching)|既定 30 GB（10進）。90%超で本種別の最古キャッシュのみ回収（0 Bは保存なし）'
+  })
+  controls.push(byteFields.thumbnailCacheBytes.el)
+  byteFields.officeCacheBytes=createByteControl({
+   label:policies.officeCacheBytes,
+   initialBytes:typeof data.officeCacheBytes==='number'?data.officeCacheBytes:30000000000,
+   unitSystem:'decimal',
+   defaultUnit:'GB',
+   zeroHint:'默认 30 GB（十进制）；超过 90% 时仅淘汰此类最久未访问 PDF 预览（0 B 不落盘）|Default 30 GB (decimal); evicts oldest PDF previews in this category when >90% (0 B disables disk caching)|既定 30 GB（10進）。90%超で本種別の最古PDFプレビューのみ回収（0 Bは保存なし）'
+  })
+  controls.push(byteFields.officeCacheBytes.el)
+  byteFields.hlsCacheBytes=createByteControl({
+   label:policies.hlsCacheBytes,
+   initialBytes:typeof data.hlsCacheBytes==='number'?data.hlsCacheBytes:100000000000,
+   unitSystem:'decimal',
+   defaultUnit:'GB',
+   zeroHint:'默认 100 GB（十进制，覆盖 HLS .m3u8/.ts 与音视频 .mp4/.m4a 播放派生物）；超过 90% 按最久未访问淘汰|Default 100 GB (decimal, covering HLS .m3u8/.ts and .mp4/.m4a playback derivatives); LRU eviction triggers above 90%|既定 100 GB（10進・HLS .m3u8/.ts および動画・音声 .mp4/.m4a を対象）。90%超で最古項目から回収'
+  })
+  controls.push(byteFields.hlsCacheBytes.el)
+  byteFields.tmpCacheBytes=createByteControl({
+   label:policies.tmpCacheBytes,
+   initialBytes:typeof data.tmpCacheBytes==='number'?data.tmpCacheBytes:50000000000,
+   unitSystem:'decimal',
+   defaultUnit:'GB',
+   zeroHint:'默认 50 GB（十进制，仅 HDD 处理用临时目录，绝不回落 SSD）；单任务超出即失败并清理临时文件|Default 50 GB (decimal, HDD processing temp workspace only, never SSD); oversized tasks fail and clean temp files|既定 50 GB（10進・HDD処理用一時領域のみ、SSDへは書きません）。超過時は失敗し一時ファイルを削除'
+  })
+  controls.push(byteFields.tmpCacheBytes.el)
  }
  let providersToggleEl:HTMLInputElement|null=null
  let siteNameEl:HTMLInputElement|null=null
  let mascotEl:HTMLInputElement|null=null
  let localeEl:HTMLSelectElement|null=null
  for(const [k,v] of Object.entries(data)){
- if(typeof v==='object'||['announcement','copyright','welcome','primary','background','defaultQuota','cacheBytes','officeMaxBytes','bundleMaxBytes'].includes(k))continue
+ if(typeof v==='object'||['announcement','copyright','welcome','primary','background','defaultQuota','cacheBytes','thumbnailCacheBytes','officeCacheBytes','hlsCacheBytes','tmpCacheBytes','officeMaxBytes','bundleMaxBytes'].includes(k))continue
  if(siteEditableSet&&!siteEditableSet.has(k))continue
  const type=typeof v==='boolean'?'checkbox':typeof v==='number'?'number':'text'
  const el=k==='mode'?select(k,{local:'内置计算验证|Local verification|内蔵認証'}):k==='locale'?select(k,{'zh-CN':'简体中文',en:'English',ja:'日本語'},String(v)):k==='theme'?select(k,{system:'自动|Auto|自動',light:'浅色|Light|ライト',dark:'深色|Dark|ダーク',black:'纯黑|Black|黒'},String(v)):input(k,type,v)
@@ -1612,7 +1644,10 @@ function mediaCacheCard(signal?:AbortSignal){
   const inUseBytes=Number(usage.inUseBytes||0)
   const inUseFiles=Number(usage.inUseFiles||0)
   const budget=typeof usage.budget==='number'&&Number.isFinite(usage.budget)?usage.budget:null
+  const triggerBytes=typeof usage.triggerBytes==='number'&&Number.isFinite(usage.triggerBytes)?usage.triggerBytes:null
+  const overTrigger=usage.overTrigger===true
   const overBudget=usage.overBudget===true||(budget!==null&&totalBytes>budget)
+  const buckets=(usage.buckets&&typeof usage.buckets==='object'?usage.buckets:{}) as Data
   const cats=(usage.categories&&typeof usage.categories==='object'?usage.categories:{}) as Data
   const activeTemp=Number(usage.activeTempCount||0)
   const activeTempBytes=Number(usage.activeTempBytes||0)
@@ -1659,12 +1694,45 @@ function mediaCacheCard(signal?:AbortSignal){
   if(clearAllBtn&&totalFiles===0)clearAllBtn.disabled=true
 
   const resultNote=lastResult?h('p','envNotice wrap',lastResult):null
-  const overNote=overBudget
+  const overNote=(overBudget||overTrigger)
    ?h('p','envNotice wrap',inUseFiles>0
-    ?t('当前预览缓存占用暂时高于上限（因存在正在播放或转换中的受保护文件）。播放与转换释放后，系统将自动按最久未访问顺序回收闲置缓存。|Preview cache usage is temporarily above the configured limit because active streams or conversions are lock-protected. Idle entries will be reclaimed automatically in LRU order once released.|再生中または変換中の保護ファイルがあるため、キャッシュ使用量が一時的に上限を超えています。解放後に古い未使用ファイルから自動回収されます。')
-    :t('当前预览缓存占用高于上限；系统将在后台例行维护时按最久未访问顺序自动回收闲置缓存，或可由超级管理员立即手动清理。|Preview cache usage is above the configured limit; idle entries are automatically reclaimed in LRU order during background maintenance, or a super admin can clear them now.|キャッシュ使用量が上限を超えています。バックグラウンド処理で古い未使用ファイルから自動回収されるか、最高管理者が手動で消去できます。'))
+    ?t('当前预览缓存占用已超过上限或 90% 自动整理阈值（因存在正在播放或转换中的受保护文件）。播放与转换释放后，系统将仅按最少必要范围自动淘汰最久未访问的闲置缓存。|Preview cache usage is above the limit or 90% auto-eviction trigger because active streams or conversions are lock-protected. Once released, only the minimum oldest idle entries needed to return to ≤90% will be reclaimed.|使用中または変換中の保護ファイルがあるため上限または90%自動整理しきい値を超えています。解放後、90%以下に戻る必要最小限の最古未使用ファイルのみ自動回収されます。')
+    :t('当前预览缓存占用已超过上限或 90% 自动整理阈值；系统将在后台例行维护时按最久未访问顺序最少必要回收至 ≤90%，或可由超级管理员立即手动清理。|Preview cache usage exceeds the limit or 90% trigger; background maintenance will minimally reclaim oldest idle entries back to ≤90%, or a super admin can clear them now.|上限または90%しきい値を超えています。バックグラウンド処理で90%以下に戻る必要最小限の古い未使用ファイルが自動回収されるか、最高管理者が手動消去できます。'))
    :null
+  const bucketMeta:Array<{key:'thumbnail'|'office'|'hls'|'tmp'; label:string; note:string}>=[
+   {key:'thumbnail',label:'缩略图缓存上限（MED-09，默认 30 GB）|Thumbnail cache cap (MED-09, default 30 GB)|サムネイル上限（MED-09・既定 30 GB）',note:'覆盖磁盘 .jpg 视频封面缩略图（图片缩略图内存实时生成不占盘）；超 90% 仅淘汰此类最久未访问项。|Covers on-disk .jpg video posters (image thumbnails stay in memory); evicts oldest in this category when >90%.|ディスク上の .jpg サムネイル対象（画像サムネイルはメモリ生成）。90%超で本種別の最古項目のみ回収。'},
+   {key:'office',label:'文档预览缓存上限（MED-09，默认 30 GB）|Document preview cap (MED-09, default 30 GB)|文書プレビュー上限（MED-09・既定 30 GB）',note:'覆盖隔离转换生成的 .pdf 文档预览缓存；超 90% 仅淘汰此类最久未访问项。|Covers isolated Office .pdf preview cache; evicts oldest in this category when >90%.|隔離変換 .pdf キャッシュ対象。90%超で本種別の最古項目のみ回収。'},
+   {key:'hls',label:'HLS 与音视频播放缓存上限（MED-09，默认 100 GB）|HLS & media playback cap (MED-09, default 100 GB)|HLS・動画再生上限（MED-09・既定 100 GB）',note:'合并计入 HLS（.m3u8/.ts 成对保护）与渐进播放/转码派生物（.mp4/.m4a）；超 90% 按最久未访问淘汰。|Shared by HLS pairs (.m3u8/.ts) and .mp4/.m4a playback derivatives; LRU eviction triggers above 90%.|HLS（.m3u8/.ts ペア）および .mp4/.m4a 派生物の共通上限。90%超で最古項目から回収。'},
+   {key:'tmp',label:'处理临时目录 tmp/ 上限（MED-09，默认 50 GB）|Temp workspace tmp/ cap (MED-09, default 50 GB)|処理一時領域 tmp/ 上限（MED-09・既定 50 GB）',note:'仅计 HDD 上的转换临时项（tmp-*/.src-*），不参与自动淘汰、绝不改写到 SSD；单任务超限即失败并清理。|Measures HDD temp work items (tmp-*/.src-*); never auto-evicted while active and never falls back to SSD.|HDD の変換一時項目（tmp-*/.src-*）のみ計測。処理中は自動削除せず SSD へも退避しません。'}
+  ]
+  const bucketCards=Object.keys(buckets).length?h('div','cacheGrid',...bucketMeta.map(bm=>{
+   const bi=(buckets[bm.key]&&typeof buckets[bm.key]==='object'?buckets[bm.key]:{}) as Data
+   const usedB=Number(bi.bytes||0)
+   const limB=Number(bi.limit||0)
+   const trigB=Number(bi.triggerBytes||0)
+   const inUseB=Number(bi.inUseBytes||0)
+   const isOverLim=bi.overLimit===true
+   const isOverTrig=bi.overTrigger===true
+   const bBar=h('progress')
+   bBar.max=limB>0?limB:1
+   bBar.value=limB>0?Math.min(usedB,limB):(usedB>0?1:0)
+   const badge=isOverLim
+    ?h('span','stateTag bad poolTag',t('已超上限|Over limit|上限超過'))
+    :isOverTrig&&bm.key!=='tmp'
+     ?h('span','stateTag warn poolTag',t('超过 90% 触发整理|Above 90% trigger|90%超・整理対象'))
+     :null
+   const detail=bm.key==='tmp'
+    ?`${Number(bi.entries||0)} ${t('个临时项|temp entries|一時項目')}`
+    :`${t('90% 触发线|90% trigger|90%しきい値')}：${formatDecimalSize(trigB)}${inUseB>0?` · ${t('活跃受保护|Active protected|使用中保護')}：${size(inUseB)}`:''}`
+   return h('div','cacheCatCard stack',
+    row(h('strong','wrap',t(bm.label)),badge),
+    row(h('span','muted',`${formatDecimalSize(usedB)} / ${formatDecimalSize(limB)}`),h('small','end muted',detail)),
+    bBar,
+    hint(bm.note)
+   )
+  })):null
   const boundaryParts:string[]=[]
+  if(triggerBytes!==null&&budget!==null)boundaryParts.push(`${t('总上限 90% 触发线|Overall 90% trigger|総上限90%しきい値')}：${size(triggerBytes)}`)
   if(inUseFiles>0)boundaryParts.push(`${t('正在播放/转换中受保护|Protected in-use|使用中・保護')}：${inUseFiles} ${t('个文件|files|件')}（${size(inUseBytes)}）`)
   if(activeTemp>0)boundaryParts.push(`${t('正在转换/临时项（清理自动跳过）|Active temp entries (always skipped)|変換中一時項目（自動スキップ）')}：${activeTemp}（${size(activeTempBytes)}）`)
   if(otherFiles>0)boundaryParts.push(`${t('目录内未识别条目（不自动删除）|Unrecognized entries (never auto-deleted)|未識別項目（自動削除対象外）')}：${otherFiles}${otherBytes>0?`（${size(otherBytes)}）`:''}`)
@@ -1675,9 +1743,10 @@ function mediaCacheCard(signal?:AbortSignal){
     h('span','end muted',`${size(totalBytes)} / ${budget===null?t(unknownCap):size(budget)}（${totalFiles} ${t('个文件|files|件')}）`)
    ),
    bar,
-   hint('口径区分：此处统计的均为 BULK_DIR/default/derivatives/ 下可再生成的预览派生物，不计入用户个人配额；清理不会删除原文件、历史版本、在途上传、灾备快照或远端仅存副本。已打开的流与转换任务受文件锁保护；无状态 HLS 片段请求间隙如被清理，播放器下次打开时将重新生成。|Scope: measures regenerable preview derivatives under BULK_DIR/default/derivatives/ only (separate from user quotas). Clearing never touches originals, versions, uploads, backups, or remote-only copies. Active streams/conversions are lock-protected; stateless HLS requests between segments may re-generate on next open.|対象範囲：BULK_DIR/default/derivatives/ 内の再生成可能な派生物のみ計測（ユーザー容量とは別枠）。元ファイル・履歴・アップロード・バックアップ・リモート原本は対象外です。使用中ストリームと変換中はロック保護されます。'),
+   hint('口径区分：此处统计的均为 BULK_DIR/default/derivatives/ 下可再生成的预览派生物，不计入用户个人配额；清理不会删除原文件、历史版本、在途上传、灾备快照或远端仅存副本。已打开的流与转换任务受文件锁保护；各分类超过自身 90% 触发线时仅回收本类最久未访问闲置文件至 ≤90%（不误清其他分类），同时保留兼容旧总上限约束。|Scope: measures regenerable preview derivatives under BULK_DIR/default/derivatives/ only (separate from user quotas). Clearing never touches originals, versions, uploads, backups, or remote-only copies. Active streams/conversions are lock-protected; each category evicts only its own oldest idle files down to ≤90% when exceeding 90%, while keeping legacy overall cap enforcement.|対象範囲：BULK_DIR/default/derivatives/ 内の再生成可能な派生物のみ計測（ユーザー容量とは別枠）。元ファイル・履歴・アップロード・バックアップ・リモート原本は対象外です。各種別が90%超の際は当該種別の最古未使用ファイルのみ90%以下まで回収し、旧総上限も維持されます。'),
    overNote,
    resultNote,
+   bucketCards,
    grid,
    boundaryParts.length?hint(boundaryParts.join(' · ')):null,
    row(
@@ -2822,7 +2891,7 @@ function formatSettingDiffVal(key:string,val:unknown,present:boolean){
  if(!present)return t('未设置（不存在）|Not set (absent)|未設定（キーなし）')
  if(val===null||val===undefined)return '—'
  if(typeof val==='boolean')return t(val?'是（开启）|Yes (enabled)|はい（有効）':'否（关闭）|No (disabled)|いいえ（無効）')
- if(typeof val==='number'&&key==='bundleMaxBytes'){
+ if(typeof val==='number'&&(key==='bundleMaxBytes'||key==='thumbnailCacheBytes'||key==='officeCacheBytes'||key==='hlsCacheBytes'||key==='tmpCacheBytes')){
   return `${formatDecimalSize(val)}（${val.toLocaleString()} ${t('字节|bytes|バイト')}）`
  }
  if(typeof val==='number'&&/^(defaultQuota|cacheBytes|officeMaxBytes|monthlyBytes|bytesPerSecond)$/.test(key)){

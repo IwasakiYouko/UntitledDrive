@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -26,12 +27,180 @@ import (
 )
 
 const (
-	defaultOfficeMaxBytes  = int64(100 << 20)
-	minOfficeMaxBytes      = int64(1 << 20)
-	maxOfficeMaxBytes      = int64(256 << 20)
-	officeMemoryLimitBytes = int64(1073741824)
-	officeTimeoutSeconds   = 60
+	defaultOfficeMaxBytes      = int64(100 << 20)
+	minOfficeMaxBytes          = int64(1 << 20)
+	maxOfficeMaxBytes          = int64(256 << 20)
+	officeMemoryLimitBytes     = int64(1073741824)
+	officeTimeoutSeconds       = 60
+	defaultThumbnailCacheBytes = int64(30000000000)  // MED-09: 30 GB (decimal)
+	defaultOfficeCacheBytes    = int64(30000000000)  // MED-09: 30 GB (decimal)
+	defaultHLSCacheBytes       = int64(100000000000) // MED-09: 100 GB (decimal; HLS + media playback derivatives)
+	defaultTmpCacheBytes       = int64(50000000000)  // MED-09: 50 GB (decimal; tmp/ processing workspace)
 )
+
+type mediaCacheLimits struct {
+	total     int64
+	thumbnail int64
+	office    int64
+	hls       int64
+	tmp       int64
+}
+
+func parseNonNegativeSettingInt(raw any) (int64, bool) {
+	if raw == nil {
+		return 0, false
+	}
+	var n int64
+	switch v := raw.(type) {
+	case int:
+		n = int64(v)
+	case int64:
+		n = v
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < 0 || v > float64(maxSafeSettingInt) {
+			return 0, false
+		}
+		n = int64(v)
+	case json.Number:
+		parsed, err := v.Int64()
+		if err != nil {
+			return 0, false
+		}
+		n = parsed
+	default:
+		return 0, false
+	}
+	if n < 0 || n > maxSafeSettingInt {
+		return 0, false
+	}
+	return n, true
+}
+
+func effectiveMediaCacheLimits(cfg M) mediaCacheLimits {
+	lim := mediaCacheLimits{
+		total:     0,
+		thumbnail: defaultThumbnailCacheBytes,
+		office:    defaultOfficeCacheBytes,
+		hls:       defaultHLSCacheBytes,
+		tmp:       defaultTmpCacheBytes,
+	}
+	if cfg == nil {
+		return lim
+	}
+	if n := cfg.n("cacheBytes"); n > 0 {
+		lim.total = n
+	}
+	if cfg.has("thumbnailCacheBytes") {
+		if n, ok := parseNonNegativeSettingInt(cfg["thumbnailCacheBytes"]); ok {
+			lim.thumbnail = n
+		}
+	}
+	if cfg.has("officeCacheBytes") {
+		if n, ok := parseNonNegativeSettingInt(cfg["officeCacheBytes"]); ok {
+			lim.office = n
+		}
+	}
+	if cfg.has("hlsCacheBytes") {
+		if n, ok := parseNonNegativeSettingInt(cfg["hlsCacheBytes"]); ok {
+			lim.hls = n
+		}
+	}
+	if cfg.has("tmpCacheBytes") {
+		if n, ok := parseNonNegativeSettingInt(cfg["tmpCacheBytes"]); ok {
+			lim.tmp = n
+		}
+	}
+	return lim
+}
+
+func (l mediaCacheLimits) bucketLimit(bucket string) int64 {
+	switch bucket {
+	case "thumbnail":
+		return l.thumbnail
+	case "office":
+		return l.office
+	case "hls":
+		return l.hls
+	case "tmp":
+		return l.tmp
+	default:
+		return l.total
+	}
+}
+
+// MED-09: trigger LRU eviction when occupancy strictly exceeds 90% of the limit,
+// stopping as soon as occupancy returns to <= 90% (minimal necessary reclamation,
+// without introducing an unapproved lower stop-watermark).
+func cacheEvictTrigger(limit int64) int64 {
+	if limit <= 0 {
+		return 0
+	}
+	return (limit/10)*9 + ((limit%10)*9)/10
+}
+
+func logicalCacheBucket(cat string) string {
+	switch cat {
+	case "thumbnail":
+		return "thumbnail"
+	case "office":
+		return "office"
+	case "media", "hls":
+		return "hls"
+	default:
+		return ""
+	}
+}
+
+func derivativeModeBucket(mode string) string {
+	switch mode {
+	case "poster":
+		return "thumbnail"
+	case "office":
+		return "office"
+	default:
+		return "hls"
+	}
+}
+
+func measureActiveTempBytes(dir string) int64 {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, "tmp-") || strings.HasPrefix(name, ".src-") {
+			total += measureSubtreeBytes(filepath.Join(dir, name))
+		}
+	}
+	return total
+}
+
+func checkTmpBudgetBeforeWork(dir string, tmpLimit int64) {
+	if tmpLimit <= 0 || measureActiveTempBytes(dir) >= tmpLimit {
+		fail(413, "conversion", "临时处理目录占用超出 tmp/ 缓存上限")
+	}
+}
+
+func applyDefaultMediaCacheSettings(raw map[string]any, cfg M) {
+	if raw == nil {
+		return
+	}
+	lim := effectiveMediaCacheLimits(cfg)
+	if _, ok := raw["thumbnailCacheBytes"]; !ok {
+		raw["thumbnailCacheBytes"] = lim.thumbnail
+	}
+	if _, ok := raw["officeCacheBytes"]; !ok {
+		raw["officeCacheBytes"] = lim.office
+	}
+	if _, ok := raw["hlsCacheBytes"]; !ok {
+		raw["hlsCacheBytes"] = lim.hls
+	}
+	if _, ok := raw["tmpCacheBytes"]; !ok {
+		raw["tmpCacheBytes"] = lim.tmp
+	}
+}
 
 var officeExt = regexp.MustCompile(`^\.(docx?|pptx?|xlsx?|odt|ods|odp|rtf)$`)
 var videoExt = regexp.MustCompile(`^\.(mp4|mov|mkv|m4v|webm|avi|ts)$`)
@@ -548,6 +717,20 @@ func removeDerivativeGroupIfUnused(root *os.Root, names []string) (removedFiles 
 }
 
 func measureMediaCache(budget int64) M {
+	return measureMediaCacheWithLimits(M{"cacheBytes": budget})
+}
+
+func measureMediaCacheSafe(cfg M) (res M) {
+	defer func() {
+		if recover() != nil {
+			res = nil
+		}
+	}()
+	return measureMediaCacheWithLimits(cfg)
+}
+
+func measureMediaCacheWithLimits(cfg M) M {
+	lim := effectiveMediaCacheLimits(cfg)
 	cats := map[string]M{
 		"thumbnail": {"bytes": int64(0), "files": int64(0)},
 		"office":    {"bytes": int64(0), "files": int64(0)},
@@ -555,14 +738,45 @@ func measureMediaCache(budget int64) M {
 		"hls":       {"bytes": int64(0), "files": int64(0)},
 	}
 	dir := derivatives()
+	buildBuckets := func(tb, tf, tiB, tiF, ob, of, oiB, oiF, hb, hf, mb, mf, hiB, hiF, tmpB, tmpC int64) M {
+		hlsGroupBytes := hb + mb
+		hlsGroupFiles := hf + mf
+		return M{
+			"thumbnail": M{
+				"bytes": tb, "files": tf, "inUseBytes": tiB, "inUseFiles": tiF,
+				"limit": lim.thumbnail, "triggerBytes": cacheEvictTrigger(lim.thumbnail),
+				"overTrigger": tb > cacheEvictTrigger(lim.thumbnail), "overLimit": tb > lim.thumbnail,
+			},
+			"office": M{
+				"bytes": ob, "files": of, "inUseBytes": oiB, "inUseFiles": oiF,
+				"limit": lim.office, "triggerBytes": cacheEvictTrigger(lim.office),
+				"overTrigger": ob > cacheEvictTrigger(lim.office), "overLimit": ob > lim.office,
+			},
+			"hls": M{
+				"bytes": hlsGroupBytes, "files": hlsGroupFiles, "inUseBytes": hiB, "inUseFiles": hiF,
+				"hlsBytes": hb, "hlsFiles": hf, "mediaBytes": mb, "mediaFiles": mf,
+				"limit": lim.hls, "triggerBytes": cacheEvictTrigger(lim.hls),
+				"overTrigger": hlsGroupBytes > cacheEvictTrigger(lim.hls), "overLimit": hlsGroupBytes > lim.hls,
+			},
+			"tmp": M{
+				"bytes": tmpB, "entries": tmpC,
+				"limit": lim.tmp, "triggerBytes": cacheEvictTrigger(lim.tmp),
+				"overTrigger": tmpB > cacheEvictTrigger(lim.tmp), "overLimit": tmpB > lim.tmp,
+			},
+		}
+	}
 	out := M{
 		"exists":                false,
-		"budget":                budget,
+		"budget":                lim.total,
+		"triggerBytes":          cacheEvictTrigger(lim.total),
 		"totalBytes":            int64(0),
 		"totalFiles":            int64(0),
 		"inUseBytes":            int64(0),
 		"inUseFiles":            int64(0),
+		"overTrigger":           false,
 		"overBudget":            false,
+		"limits":                M{"total": lim.total, "thumbnail": lim.thumbnail, "office": lim.office, "hls": lim.hls, "tmp": lim.tmp},
+		"buckets":               buildBuckets(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
 		"categories":            cats,
 		"activeTempCount":       int64(0),
 		"activeTempBytes":       int64(0),
@@ -580,6 +794,7 @@ func measureMediaCache(budget int64) M {
 	out["exists"] = true
 	activeMap := snapshotActiveDerivatives()
 	var totalBytes, totalFiles, inUseBytes, inUseFiles, tempCount, tempBytes, otherCount, otherBytes int64
+	var thumbInUseB, thumbInUseF, officeInUseB, officeInUseF, hlsInUseB, hlsInUseF int64
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.HasPrefix(name, "tmp-") || strings.HasPrefix(name, ".src-") {
@@ -609,16 +824,41 @@ func measureMediaCache(budget int64) M {
 		if activeMap[name] {
 			inUseBytes += sz
 			inUseFiles++
+			switch logicalCacheBucket(cat) {
+			case "thumbnail":
+				thumbInUseB += sz
+				thumbInUseF++
+			case "office":
+				officeInUseB += sz
+				officeInUseF++
+			case "hls":
+				hlsInUseB += sz
+				hlsInUseF++
+			}
 		}
 		cMap := cats[cat]
 		cMap["bytes"] = cMap["bytes"].(int64) + sz
 		cMap["files"] = cMap["files"].(int64) + 1
 	}
+	tb, tf := cats["thumbnail"]["bytes"].(int64), cats["thumbnail"]["files"].(int64)
+	ob, of := cats["office"]["bytes"].(int64), cats["office"]["files"].(int64)
+	hb, hf := cats["hls"]["bytes"].(int64), cats["hls"]["files"].(int64)
+	mb, mf := cats["media"]["bytes"].(int64), cats["media"]["files"].(int64)
+	hlsGroupBytes := hb + mb
 	out["totalBytes"] = totalBytes
 	out["totalFiles"] = totalFiles
 	out["inUseBytes"] = inUseBytes
 	out["inUseFiles"] = inUseFiles
-	out["overBudget"] = totalBytes > budget
+	out["overTrigger"] = totalBytes > cacheEvictTrigger(lim.total) ||
+		tb > cacheEvictTrigger(lim.thumbnail) ||
+		ob > cacheEvictTrigger(lim.office) ||
+		hlsGroupBytes > cacheEvictTrigger(lim.hls)
+	out["overBudget"] = totalBytes > lim.total ||
+		tb > lim.thumbnail ||
+		ob > lim.office ||
+		hlsGroupBytes > lim.hls ||
+		tempBytes > lim.tmp
+	out["buckets"] = buildBuckets(tb, tf, thumbInUseB, thumbInUseF, ob, of, officeInUseB, officeInUseF, hb, hf, mb, mf, hlsInUseB, hlsInUseF, tempBytes, tempCount)
 	out["activeTempCount"] = tempCount
 	out["activeTempBytes"] = tempBytes
 	out["otherFiles"] = otherCount
@@ -627,6 +867,10 @@ func measureMediaCache(budget int64) M {
 }
 
 func clearMediaCache(category string, budget int64) M {
+	return clearMediaCacheWithLimits(category, M{"cacheBytes": budget})
+}
+
+func clearMediaCacheWithLimits(category string, cfg M) M {
 	switch category {
 	case "all", "thumbnail", "office", "media", "hls":
 	default:
@@ -642,7 +886,7 @@ func clearMediaCache(category string, budget int64) M {
 				"removedFiles": int64(0),
 				"removedBytes": int64(0),
 				"skippedInUse": int64(0),
-				"usage":        measureMediaCache(budget),
+				"usage":        measureMediaCacheWithLimits(cfg),
 			}
 		}
 		must(err)
@@ -688,17 +932,23 @@ func clearMediaCache(category string, budget int64) M {
 	if skippedInUse > 0 {
 		status = "partial"
 	}
+	usage := measureMediaCacheWithLimits(cfg)
+	cachePrunePending.Store(usage.b("overTrigger"))
 	return M{
 		"category":     category,
 		"status":       status,
 		"removedFiles": removedFiles,
 		"removedBytes": removedBytes,
 		"skippedInUse": skippedInUse,
-		"usage":        measureMediaCache(budget),
+		"usage":        usage,
 	}
 }
 
 func cachePrune(dir string, budget int64) {
+	cachePruneWithLimits(dir, effectiveMediaCacheLimits(M{"cacheBytes": budget}))
+}
+
+func cachePruneWithLimits(dir string, lim mediaCacheLimits) {
 	entries, e := os.ReadDir(dir)
 	if e != nil {
 		if os.IsNotExist(e) {
@@ -711,11 +961,18 @@ func cachePrune(dir string, budget int64) {
 	must(e)
 	defer root.Close()
 	type cacheCandidate struct {
+		bucket  string
 		names   []string
 		modTime time.Time
+		removed bool
 	}
 	var total int64
-	var candidates []cacheCandidate
+	bucketBytes := map[string]int64{
+		"thumbnail": 0,
+		"office":    0,
+		"hls":       0,
+	}
+	var candidates []*cacheCandidate
 	hlsByStem := map[string]*cacheCandidate{}
 	for _, entry := range entries {
 		if !entry.Type().IsRegular() {
@@ -725,35 +982,81 @@ func cachePrune(dir string, budget int64) {
 		if !ok {
 			continue
 		}
+		bucket := logicalCacheBucket(cat)
+		if bucket == "" {
+			continue
+		}
 		st, e := entry.Info()
 		if e == nil && st.Mode().IsRegular() {
-			total += st.Size()
+			sz := st.Size()
+			total += sz
+			bucketBytes[bucket] += sz
 			if cat == "hls" {
 				grp := hlsByStem[stem]
 				if grp == nil {
-					grp = &cacheCandidate{modTime: st.ModTime()}
+					grp = &cacheCandidate{bucket: "hls", modTime: st.ModTime()}
 					hlsByStem[stem] = grp
 				} else if st.ModTime().After(grp.modTime) {
 					grp.modTime = st.ModTime()
 				}
 				grp.names = append(grp.names, st.Name())
 			} else {
-				candidates = append(candidates, cacheCandidate{names: []string{st.Name()}, modTime: st.ModTime()})
+				candidates = append(candidates, &cacheCandidate{bucket: bucket, names: []string{st.Name()}, modTime: st.ModTime()})
 			}
 		}
 	}
 	for _, grp := range hlsByStem {
-		candidates = append(candidates, *grp)
+		candidates = append(candidates, grp)
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].modTime.Before(candidates[j].modTime) })
-	for _, cand := range candidates {
-		if total <= budget {
-			break
+
+	// Phase 1 (MED-09): isolate per-category LRU eviction when a category exceeds 90% of its limit;
+	// stop immediately at <= 90% and never touch entries from other categories.
+	for _, bucket := range []string{"thumbnail", "office", "hls"} {
+		trig := cacheEvictTrigger(lim.bucketLimit(bucket))
+		if bucketBytes[bucket] <= trig {
+			continue
 		}
-		_, rb, _ := removeDerivativeGroupIfUnused(root, cand.names)
-		total -= rb
+		for _, cand := range candidates {
+			if bucketBytes[bucket] <= trig {
+				break
+			}
+			if cand.removed || cand.bucket != bucket {
+				continue
+			}
+			rf, rb, _ := removeDerivativeGroupIfUnused(root, cand.names)
+			if rf > 0 {
+				cand.removed = true
+				bucketBytes[bucket] -= rb
+				total -= rb
+			}
+		}
 	}
-	cachePrunePending.Store(total > budget)
+
+	// Phase 2 (legacy compatibility): enforce overall media.cacheBytes at 90% without relaxing old limits.
+	totalTrig := cacheEvictTrigger(lim.total)
+	if total > totalTrig {
+		for _, cand := range candidates {
+			if total <= totalTrig {
+				break
+			}
+			if cand.removed {
+				continue
+			}
+			rf, rb, _ := removeDerivativeGroupIfUnused(root, cand.names)
+			if rf > 0 {
+				cand.removed = true
+				bucketBytes[cand.bucket] -= rb
+				total -= rb
+			}
+		}
+	}
+
+	stillOver := total > totalTrig ||
+		bucketBytes["thumbnail"] > cacheEvictTrigger(lim.thumbnail) ||
+		bucketBytes["office"] > cacheEvictTrigger(lim.office) ||
+		bucketBytes["hls"] > cacheEvictTrigger(lim.hls)
+	cachePrunePending.Store(stillOver)
 }
 
 func (d *db) pruneMediaCacheIfWritable() {
@@ -762,7 +1065,7 @@ func (d *db) pruneMediaCacheIfWritable() {
 		return
 	}
 	d.checkPool("default", true)
-	cachePrune(derivatives(), d.settings("media").n("cacheBytes"))
+	cachePruneWithLimits(derivatives(), effectiveMediaCacheLimits(d.settings("media")))
 }
 
 func pruneMediaCacheAfterRelease() {
@@ -821,6 +1124,9 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 		if os.IsNotExist(e) {
 			c.checkPool("default", true)
 			dir = ensureDefaultDerivativesDir()
+			lim := effectiveMediaCacheLimits(settings)
+			bucket := derivativeModeBucket(mode)
+			checkTmpBudgetBeforeWork(dir, lim.tmp)
 			work, err := os.MkdirTemp(dir, "tmp-")
 			must(err)
 			defer os.RemoveAll(work)
@@ -841,17 +1147,19 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 			}
 			st, err := os.Stat(tmp)
 			must(err)
-			budget := settings.n("cacheBytes")
 			if st.Size() <= 0 || st.Size() >= 4294967296 {
 				fail(413, "conversion", "转换输出超出限制")
 			}
-			if st.Size() > budget {
+			if st.Size() > lim.tmp {
+				fail(413, "conversion", "临时处理目录占用超出 tmp/ 缓存上限")
+			}
+			if st.Size() > lim.total || st.Size() > lim.bucketLimit(bucket) {
 				fail(413, "conversion", "预览输出超出预览缓存上限")
 			}
 			file, e = publishDerivativeAndHoldShared(tmp, dst)
 			must(e)
 			generated = true
-			cachePrune(dir, budget)
+			cachePruneWithLimits(dir, lim)
 		}
 	}
 	must(e)

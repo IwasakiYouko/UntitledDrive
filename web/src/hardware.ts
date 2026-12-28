@@ -385,7 +385,46 @@ export function hardwarePanel(opts:HardwarePanelOptions){
    adminProfileActions.length?h('div','row envActions',...adminProfileActions):null
   )
 
-  host.replaceChildren(detCard,benchCard,profCard)
+  const fmtDec=(b:number)=>{
+   if(!Number.isFinite(b)||b<0)return '—'
+   const u=['B','KB','MB','GB','TB']
+   let v=b,i=0
+   while(v>=1000&&i<u.length-1){v/=1000;i++}
+   return `${i===0?Math.round(v):Number(v.toFixed(2))} ${u[i]}`
+  }
+  const cu=(opts.mode==='admin'&&view.cacheUsage&&typeof view.cacheUsage==='object'?view.cacheUsage:null) as Data|null
+  const cuBuckets=(cu?.buckets&&typeof cu.buckets==='object'?cu.buckets:null) as Data|null
+  const cacheCard=cu&&cuBuckets?card(
+   row(
+    title('HDD 衍生缓存与临时目录占用（MED-09）|HDD derivative & temp cache usage (MED-09)|HDD 派生・一時キャッシュ使用量（MED-09）'),
+    h('span','end muted',`${size(Number(cu.totalBytes||0))} / ${size(Number(cu.budget||0))}（${Number(cu.totalFiles||0)} ${t('个文件|files|件')}）`)
+   ),
+   hint('全部预览派生物与转换临时文件均位于默认存储池 HDD（BULK_DIR/default/derivatives/），不计入用户配额；各分类超过 90% 时仅淘汰本类最久未访问闲置文件至 ≤90%（上限请在「媒体与预览」调整）。|All preview derivatives and temp work files stay on the default HDD pool (BULK_DIR/default/derivatives/), separate from user quotas. Each category evicts only its own oldest idle files down to ≤90% when exceeding 90% (adjust caps in Media & Preview).|すべてのプレビュー派生物と一時ファイルは既定HDDプールに配置されユーザー容量とは別枠です。各種別が90%超の際は当該種別の最古未使用項目のみ90%以下へ回収します（上限は「メディアとプレビュー」で変更）。'),
+   ...([
+    ['thumbnail','缩略图（.jpg，默认 30 GB）|Thumbnails (.jpg, default 30 GB)|サムネイル（.jpg・既定 30 GB）'],
+    ['office','文档预览（.pdf，默认 30 GB）|Document preview (.pdf, default 30 GB)|文書プレビュー（.pdf・既定 30 GB）'],
+    ['hls','HLS 与音视频播放（.m3u8/.ts/.mp4/.m4a，默认 100 GB）|HLS & media playback (.m3u8/.ts/.mp4/.m4a, default 100 GB)|HLS・動画再生（.m3u8/.ts/.mp4/.m4a・既定 100 GB）'],
+    ['tmp','处理临时目录 tmp/（tmp-*/.src-*，默认 50 GB）|Temp workspace tmp/ (tmp-*/.src-*, default 50 GB)|処理一時領域 tmp/（tmp-*/.src-*・既定 50 GB）']
+   ] as Array<[string,string]>).map(([k,lbl])=>{
+    const b=(cuBuckets[k]&&typeof cuBuckets[k]==='object'?cuBuckets[k]:{}) as Data
+    const usedB=Number(b.bytes||0),limB=Number(b.limit||0),trigB=Number(b.triggerBytes||0),inUseB=Number(b.inUseBytes||0)
+    const pBar=h('progress');pBar.max=limB>0?limB:1;pBar.value=limB>0?Math.min(usedB,limB):(usedB>0?1:0)
+    const tag=b.overLimit===true
+     ?h('span','stateTag bad poolTag',t('已超上限|Over limit|上限超過'))
+     :b.overTrigger===true&&k!=='tmp'
+      ?h('span','stateTag warn poolTag',t('超过 90%|Above 90%|90%超'))
+      :null
+    return h('div','stack',
+     row(h('strong','wrap',t(lbl)),tag,h('span','end muted',`${fmtDec(usedB)} / ${fmtDec(limB)}`)),
+     pBar,
+     h('small','muted',k==='tmp'
+      ?`${Number(b.entries||0)} ${t('个临时项（不参与自动淘汰）|temp entries (never auto-evicted)|一時項目（自動回収対象外）')}`
+      :`${t('90% 触发线|90% trigger|90%しきい値')}：${fmtDec(trigB)}${inUseB>0?` · ${t('活跃受保护|Active protected|使用中保護')}：${size(inUseB)}`:''}`)
+    )
+   })
+  ):null
+
+  host.replaceChildren(detCard,benchCard,profCard,...(cacheCard?[cacheCard]:[]))
   schedulePoll()
  }
 

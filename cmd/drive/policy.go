@@ -871,6 +871,13 @@ func policyCheck(section string, v M) {
 		if v.n("height") < 144 || v.n("height") > 2160 || v.n("cacheBytes") < 0 {
 			bad()
 		}
+		for _, ck := range []string{"thumbnailCacheBytes", "officeCacheBytes", "hlsCacheBytes", "tmpCacheBytes"} {
+			if v.has(ck) {
+				if _, ok := parseNonNegativeSettingInt(v[ck]); !ok {
+					bad()
+				}
+			}
+		}
 		if v.has("office") {
 			if _, ok := v["office"].(bool); !ok {
 				bad()

@@ -30,7 +30,11 @@ export const settingLabels={
  office:'将办公文档隔离转换为 PDF|Convert Office files to PDF in isolation|隔離環境で文書をPDFに変換',
  officeMaxBytes:'Office 在线预览大小上限（默认 100 MiB）|Office preview max file size (default 100 MiB)|Office プレビュー上限サイズ（既定 100 MiB）',
  height:'视频转码高度（像素）|Video height (pixels)|動画の高さ（ピクセル）',
- cacheBytes:'预览缓存上限|Preview cache limit|プレビューキャッシュ上限'
+ cacheBytes:'预览缓存总上限（兼容旧总限额）|Total preview cache cap (legacy overall limit)|プレビューキャッシュ総上限（旧総上限互換）',
+ thumbnailCacheBytes:'缩略图缓存上限（默认 30 GB）|Thumbnail cache limit (default 30 GB)|サムネイルキャッシュ上限（既定 30 GB）',
+ officeCacheBytes:'文档预览缓存上限（默认 30 GB）|Document preview cache limit (default 30 GB)|文書プレビューキャッシュ上限（既定 30 GB）',
+ hlsCacheBytes:'HLS 与音视频播放缓存上限（默认 100 GB）|HLS & media playback cache limit (default 100 GB)|HLS・動画再生キャッシュ上限（既定 100 GB）',
+ tmpCacheBytes:'处理临时目录 tmp/ 上限（默认 50 GB）|Temp workspace tmp/ limit (default 50 GB)|処理用一時領域 tmp/ 上限（既定 50 GB）'
 }
  export function checkPolicy(section:string,v:Data){
   if(section==='auth'&&v.loginChallenge>v.loginLock)throw Error(t('触发验证的次数不能多于锁定次数。|Challenge before locking the account.|認証回数はロック回数以下にしてください。'))

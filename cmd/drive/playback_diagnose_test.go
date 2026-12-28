@@ -9641,3 +9641,157 @@ func TestMediaCacheOverBudgetOversizedAndPostPlaybackReclaim(t *testing.T) {
 		t.Fatalf("final admin cache usage expected 0 B, got %v", usageFinal)
 	}
 }
+
+func TestMediaCacheCategoryLimitsNinetyPercentAndLegacyCompat(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	cachePrunePending.Store(false)
+	defer cachePrunePending.Store(false)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	superCookie := seedUserSession(d, "mc90-admin", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "mc90-user", "user", 64<<20)
+
+	// 1. Legacy settings row (missing 4 category keys) exposes MED-09 defaults while preserving old cacheBytes.
+	d.rows(`update settings set vals='{"transcode":false,"office":true,"cacheBytes":1000,"height":720}'::jsonb where section='media'`)
+	medLeg := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/media", superCookie, nil, nil))
+	legVals := M(medLeg["values"].(map[string]any))
+	if legVals.n("cacheBytes") != 1000 || legVals.n("thumbnailCacheBytes") != defaultThumbnailCacheBytes || legVals.n("officeCacheBytes") != defaultOfficeCacheBytes || legVals.n("hlsCacheBytes") != defaultHLSCacheBytes || legVals.n("tmpCacheBytes") != defaultTmpCacheBytes {
+		t.Fatalf("legacy media defaults mismatch: %v", legVals)
+	}
+
+	derivDir := ensureDefaultDerivativesDir()
+	mkFile := func(name string, sz int, age time.Duration) string {
+		p := filepath.Join(derivDir, name)
+		if err := os.WriteFile(p, bytes.Repeat([]byte("D"), sz), 0600); err != nil {
+			t.Fatal(err)
+		}
+		ts := time.Now().Add(-age)
+		_ = os.Chtimes(p, ts, ts)
+		return p
+	}
+
+	// Legacy global 90% cap (900 B) MUST NOT be relaxed by larger 30/30/100 GB category defaults.
+	legThumb := mkFile(digest("leg-thumb")+".jpg", 500, 15*time.Minute)
+	legOffice := mkFile(digest("leg-office")+".pdf", 500, 5*time.Minute)
+	d.pruneMediaCacheIfWritable()
+	if exists(legThumb) || !exists(legOffice) {
+		t.Fatalf("legacy cacheBytes=1000 (90%%=900) must evict oldest thumb and keep newer office: thumb=%v office=%v", exists(legThumb), exists(legOffice))
+	}
+	_ = os.Remove(legOffice)
+
+	// 2. Configure explicit 4-category limits (1000 B each -> 90% trigger = 900 B) with generous total cacheBytes=10000.
+	if r := callDrive("PATCH", "/api/v1/admin/settings/media", superCookie, strings.NewReader(fmt.Sprintf(
+		`{"version":%d,"values":{"transcode":false,"office":true,"height":720,"cacheBytes":10000,"thumbnailCacheBytes":1000,"officeCacheBytes":1000,"hlsCacheBytes":1000,"tmpCacheBytes":1000}}`,
+		int(medLeg.n("version")))), jsonHdr); r.Code != 200 {
+		t.Fatalf("patch 4-category limits: %d %s", r.Code, r.Body.String())
+	}
+
+	// Exact 90% boundary (office = 450 + 450 = 900 <= 900) MUST NOT evict anything.
+	offA := mkFile(digest("off-a")+".pdf", 450, 20*time.Minute)
+	offB := mkFile(digest("off-b")+".pdf", 450, 10*time.Minute)
+	oldThumb := mkFile(digest("old-thumb")+".jpg", 400, 60*time.Minute)
+	hlsStem := digest("old-hls")
+	hlsM3U8 := mkFile(hlsStem+".m3u8", 100, 50*time.Minute)
+	hlsTS := mkFile(hlsStem+".ts", 300, 50*time.Minute)
+	medMP4 := mkFile(digest("med-mp4")+".mp4", 300, 5*time.Minute)
+
+	d.pruneMediaCacheIfWritable()
+	if !exists(offA) || !exists(offB) || !exists(oldThumb) || !exists(hlsM3U8) || !exists(hlsTS) || !exists(medMP4) {
+		t.Fatalf("exact 90%% boundary must not evict any file")
+	}
+
+	// Push office to 1000 B (> 900 B): evicts ONLY oldest office (offA, 450 B) -> stops at 550 B <= 900 B;
+	// older thumbnail (-60m) and older HLS (-50m) in other categories MUST remain untouched.
+	offC := mkFile(digest("off-c")+".pdf", 100, 1*time.Minute)
+	d.pruneMediaCacheIfWritable()
+	if exists(offA) || !exists(offB) || !exists(offC) {
+		t.Fatalf("office >90%% must minimally evict only oldest offA: offA=%v offB=%v offC=%v", exists(offA), exists(offB), exists(offC))
+	}
+	if !exists(oldThumb) || !exists(hlsM3U8) || !exists(hlsTS) || !exists(medMP4) {
+		t.Fatalf("office eviction must never delete other categories: thumb=%v hls=%v/%v mp4=%v", exists(oldThumb), exists(hlsM3U8), exists(hlsTS), exists(medMP4))
+	}
+
+	// 3. HLS + media share hlsCacheBytes (1000 B, 90% = 900 B); active HLS pair is protected while idle media.mp4 is evicted.
+	relHLS := acquireDerivativeUse(hlsStem+".m3u8", hlsStem+".ts")
+	hlsFH, err := openDerivativeShared(hlsTS)
+	if err != nil {
+		relHLS()
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = hlsFH.Close()
+		relHLS()
+	}()
+	medMP4New := mkFile(digest("med-mp4-new")+".mp4", 300, 30*time.Second)
+	// hls bucket = old_hls(400, active) + medMP4(300, -5m) + medMP4New(300, -30s) = 1000 > 900.
+	d.pruneMediaCacheIfWritable()
+	if !exists(hlsM3U8) || !exists(hlsTS) || exists(medMP4) || !exists(medMP4New) {
+		t.Fatalf("hls >90%% must protect active pair and evict idle medMP4: m3u8=%v ts=%v oldMP4=%v newMP4=%v", exists(hlsM3U8), exists(hlsTS), exists(medMP4), exists(medMP4New))
+	}
+
+	// 4. Both A7 (/admin/media/cache) and A11 (/admin/hardware) report exact matching 4-bucket occupancy.
+	checkBuckets := func(label string, usage M) {
+		t.Helper()
+		buckets := M(usage["buckets"].(map[string]any))
+		bThumb := M(buckets["thumbnail"].(map[string]any))
+		bOff := M(buckets["office"].(map[string]any))
+		bHLS := M(buckets["hls"].(map[string]any))
+		bTmp := M(buckets["tmp"].(map[string]any))
+		if bThumb.n("bytes") != 400 || bThumb.n("limit") != 1000 || bThumb.n("triggerBytes") != 900 {
+			t.Fatalf("%s thumbnail bucket mismatch: %v", label, bThumb)
+		}
+		if bOff.n("bytes") != 550 || bOff.n("limit") != 1000 || bOff.n("triggerBytes") != 900 {
+			t.Fatalf("%s office bucket mismatch: %v", label, bOff)
+		}
+		if bHLS.n("bytes") != 700 || bHLS.n("hlsBytes") != 400 || bHLS.n("mediaBytes") != 300 || bHLS.n("inUseBytes") != 400 || bHLS.n("limit") != 1000 || bHLS.n("triggerBytes") != 900 {
+			t.Fatalf("%s hls bucket mismatch: %v", label, bHLS)
+		}
+		if bTmp.n("limit") != 1000 || bTmp.n("triggerBytes") != 900 {
+			t.Fatalf("%s tmp bucket mismatch: %v", label, bTmp)
+		}
+	}
+	checkBuckets("A7 /admin/media/cache", decodeJSON(t, callDrive("GET", "/api/v1/admin/media/cache", superCookie, nil, nil)))
+	hwResp := decodeJSON(t, callDrive("GET", "/api/v1/admin/hardware", superCookie, nil, nil))
+	checkBuckets("A11 /admin/hardware", M(hwResp["cacheUsage"].(map[string]any)))
+
+	// 5. tmp/ limit rejects single oversized temp output cleanly without evicting existing caches.
+	medCur := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/media", superCookie, nil, nil))
+	if r := callDrive("PATCH", "/api/v1/admin/settings/media", superCookie, strings.NewReader(fmt.Sprintf(
+		`{"version":%d,"values":{"transcode":false,"office":true,"height":720,"cacheBytes":10000,"thumbnailCacheBytes":10000,"officeCacheBytes":10000,"hlsCacheBytes":10000,"tmpCacheBytes":500}}`,
+		int(medCur.n("version")))), jsonHdr); r.Code != 200 {
+		t.Fatalf("patch tmp limit: %d %s", r.Code, r.Body.String())
+	}
+	body, ct := multipartBody(t, "", "tmp-cap.docx", []byte("PK\x03\x04tmp-test"))
+	upRec := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+	if upRec.Code != 200 {
+		t.Fatalf("upload tmp-cap.docx: %d %s", upRec.Code, upRec.Body.String())
+	}
+	docID := decodeJSON(t, upRec).s("id")
+
+	origProbe := probeOfficeEnv
+	origRun := runOfficeCommand
+	defer func() {
+		probeOfficeEnv = origProbe
+		runOfficeCommand = origRun
+	}()
+	probeOfficeEnv = func() officeEnvProbe {
+		return officeEnvProbe{goos: "linux", euid: 999, sofficeExists: true, bwrapPath: true, prlimitPath: true, usernsState: "unverified"}
+	}
+	runOfficeCommand = func(ctx context.Context, args []string) error {
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "--bind" && i+2 < len(args) && args[i+2] == "/out" {
+				pdf := append([]byte("%PDF-1.7\n"), bytes.Repeat([]byte("T"), 591)...)
+				return os.WriteFile(filepath.Join(args[i+1], "source.pdf"), pdf, 0600)
+			}
+		}
+		return errors.New("missing /out bind")
+	}
+	if r := callDrive("GET", "/api/v1/files/"+docID+"/preview", userCookie, nil, nil); r.Code != 413 || !strings.Contains(r.Body.String(), "tmp/") {
+		t.Fatalf("output > tmpCacheBytes expected 413 mentioning tmp/, got %d %s", r.Code, r.Body.String())
+	}
+	if !exists(offB) || !exists(oldThumb) || !exists(hlsTS) {
+		t.Fatal("tmp/ limit rejection must not touch existing caches")
+	}
+}

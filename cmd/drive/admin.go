@@ -209,12 +209,13 @@ func (c *request) admin(p []string) any {
 				c.checkPool("default", false)
 				mediaCfg := c.settings("media")
 				maxB := officeMaxBytes(mediaCfg)
-				result["cacheUsage"] = measureMediaCache(mediaCfg.n("cacheBytes"))
+				result["cacheUsage"] = measureMediaCacheWithLimits(mediaCfg)
 				result["officeStatus"] = officeRuntimeStatus(mediaCfg.b("office"), maxB)
 				if raw, ok := result["values"].(map[string]any); ok {
 					if _, hasMax := raw["officeMaxBytes"]; !hasMax {
 						raw["officeMaxBytes"] = maxB
 					}
+					applyDefaultMediaCacheSettings(raw, mediaCfg)
 				}
 			}
 			if key == "access" {
@@ -292,6 +293,9 @@ func (c *request) admin(p []string) any {
 				saved["ownersNotified"] = ownersNotified
 			}
 			if key == "media" {
+				if raw, ok := saved["values"].(map[string]any); ok {
+					applyDefaultMediaCacheSettings(raw, vals)
+				}
 				c.onCommit = append(c.onCommit, func() {
 					c.db.pruneMediaCacheIfWritable()
 				})
@@ -305,7 +309,7 @@ func (c *request) admin(p []string) any {
 	case "media":
 		if key == "cache" && op == "" && c.method == "GET" {
 			c.checkPool("default", false)
-			return measureMediaCache(c.settings("media").n("cacheBytes"))
+			return measureMediaCacheWithLimits(c.settings("media"))
 		}
 		if key == "cache" && op == "clear" && c.method == "POST" {
 			c.super()
@@ -314,7 +318,7 @@ func (c *request) admin(p []string) any {
 				bad()
 			}
 			c.checkPool("default", true)
-			res := clearMediaCache(category, c.settings("media").n("cacheBytes"))
+			res := clearMediaCacheWithLimits(category, c.settings("media"))
 			c.audit("media-cache-clear", category)
 			return res
 		}
@@ -519,6 +523,9 @@ func (c *request) admin(p []string) any {
 			hw := hardware()
 			mediaCfg := c.settings("media")
 			hw["officeStatus"] = officeRuntimeStatus(mediaCfg.b("office"), officeMaxBytes(mediaCfg))
+			if usage := measureMediaCacheSafe(mediaCfg); usage != nil {
+				hw["cacheUsage"] = usage
+			}
 			view := c.hardwareProfileView("", false)
 			for k, v := range view {
 				hw[k] = v
