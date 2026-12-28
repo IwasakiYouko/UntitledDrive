@@ -1127,6 +1127,10 @@ function spaceView(user:User,signal?:AbortSignal){
  }
  window.addEventListener('fileschanged',onSpaceChange,{signal})
  window.addEventListener('spacechanged',onSpaceChange,{signal})
+ window.addEventListener('pageshow',ev=>{
+  if(!ev.persisted||(typeof navigator!=='undefined'&&navigator.onLine===false))return
+  void refreshSpace()
+ },{signal})
  void refreshSpace()
  return box
 }
@@ -1265,6 +1269,10 @@ function uploadsView(user:User,signal?:AbortSignal){
  }
  window.addEventListener('fileschanged',onUploadsChange,{signal})
  window.addEventListener('spacechanged',onUploadsChange,{signal})
+ window.addEventListener('pageshow',ev=>{
+  if(!ev.persisted||cancellingHere||(typeof navigator!=='undefined'&&navigator.onLine===false))return
+  void fetchUploads()
+ },{signal})
  void fetchUploads()
  return box
 }

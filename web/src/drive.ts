@@ -676,7 +676,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  type PendingRefresh={reason:string;resync:boolean;targetCursor:string;hasOpaque:boolean;acks:RefreshAckEntry[]}
  let refreshInFlight=false,refreshCtrl:AbortController|null=null,fetchCtrl:AbortController|null=null
  let pendingRefresh:PendingRefresh|null=null
- let refreshTimer=0,refreshRetryTimer=0,refreshErrCount=0,unsatisfiedCursorRetries=0,needsOnlineRefresh=false
+ let refreshTimer=0,refreshRetryTimer=0,refreshErrCount=0,unsatisfiedCursorRetries=0,needsOnlineRefresh=false,needsFilterResume=false,needsLoadMoreResume=false
  let pageCursor='',pageHasMore=false,loadingMore=false,loadMoreErr=''
  let loadMoreCtrl:AbortController|null=null
  let filterExtra:Entry[]=[],filterCursor='',filterHasMore=false,filterLoading=false,filterErr='',filterChecked=false
@@ -695,7 +695,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   filterSeq++
   if(filterTimer){clearTimeout(filterTimer);filterTimer=0}
   filterCtrl?.abort();filterCtrl=null
-  filterExtra=[];filterCursor='';filterHasMore=false;filterLoading=false;filterErr='';filterChecked=false
+  filterExtra=[];filterCursor='';filterHasMore=false;filterLoading=false;filterErr='';filterChecked=false;needsFilterResume=false
  }
  const hideStaleNotice=()=>{
   if(staleNoticeBar.hidden)return
@@ -1965,6 +1965,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   filterCtrl=ctrl
   filterLoading=true
   filterErr=''
+  needsFilterResume=false
   if(!append){filterExtra=[];filterCursor='';filterHasMore=false;filterChecked=false}
   if(!visible.length)renderVirtualRows(true)
   renderPager()
@@ -2025,6 +2026,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   loadMoreCtrl=ctrl
   loadingMore=true
   loadMoreErr=''
+  needsLoadMoreResume=false
   renderPager()
   try{
    const r=await files(parent,folderParams(reqCursor),ctrl.signal)
@@ -2072,7 +2074,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   loadMoreCtrl?.abort();loadMoreCtrl=null
   resetFilterTail()
   hideStaleNotice()
-  refreshErrCount=0;unsatisfiedCursorRetries=0;needsOnlineRefresh=false
+  refreshErrCount=0;unsatisfiedCursorRetries=0;needsOnlineRefresh=false;needsLoadMoreResume=false
   const preFetchAcks=pendingRefresh?pendingRefresh.acks:[]
   pendingRefresh=null
   pageCursor='';pageHasMore=false;loadingMore=false;loadMoreErr=''
@@ -2397,7 +2399,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     refreshCtrl=null
     refreshInFlight=false
    }
-   if(!refreshInFlight&&!signal.aborted){
+   if(!refreshInFlight&&!signal.aborted&&gen===listGen){
     if(transientErr&&mountedOnce&&table.isConnected){
      if(typeof navigator!=='undefined'&&navigator.onLine===false){
       needsOnlineRefresh=true
@@ -2511,16 +2513,44 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   })
  },{signal})
  const retryIfUnmounted=()=>{
-  if(signal.aborted)return
+  if(signal.aborted||(typeof navigator!=='undefined'&&navigator.onLine===false))return
   if(!mountedOnce&&!initialLoading){void fetchFiles();return}
   if(needsOnlineRefresh){
    needsOnlineRefresh=false
    refreshErrCount=0
    scheduleSilentRefresh({reason:'change',opaque:true})
+   return
   }
-  if(isFilterTailActive()&&filterErr&&!filterLoading){filterErr='';renderPager();void fetchFilterTail(filterChecked)}
-  else if(home&&!filterText&&pageHasMore&&loadMoreErr&&!loadingMore){loadMoreErr='';renderPager();maybePrefetch()}
+  if(isFilterTailActive()&&(filterErr||needsFilterResume)&&!filterLoading&&!refreshInFlight&&!pendingRefresh){needsFilterResume=false;filterErr='';renderPager();void fetchFilterTail(filterChecked)}
+  else if(home&&!filterText&&pageHasMore&&(loadMoreErr||needsLoadMoreResume)&&!loadingMore&&!refreshInFlight&&!pendingRefresh){needsLoadMoreResume=false;loadMoreErr='';renderPager();maybePrefetch()}
  }
+ window.addEventListener('pagehide',ev=>{
+  if(!ev.persisted||signal.aborted)return
+  cancelPress()
+  cancelRefreshTimers()
+  if(fetchCtrl||initialLoading){
+   listGen++
+   fetchCtrl?.abort();fetchCtrl=null;initialLoading=false
+  }
+  if(refreshCtrl||refreshInFlight||pendingRefresh){
+   const dropped=pendingRefresh?.acks||[]
+   pendingRefresh=null
+   flushAckEntries(dropped,false)
+   listGen++
+   refreshCtrl?.abort();refreshCtrl=null;refreshInFlight=false
+   needsOnlineRefresh=true
+   refreshErrCount=0
+  }
+  if(filterCtrl||filterLoading||filterTimer){
+   if(filterTimer){clearTimeout(filterTimer);filterTimer=0}
+   filterCtrl?.abort();filterCtrl=null;filterLoading=false
+   if(isFilterTailActive())needsFilterResume=true
+  }
+  if(loadMoreCtrl||loadingMore){
+   loadMoreCtrl?.abort();loadMoreCtrl=null;loadingMore=false
+   if(home&&!filterText&&pageHasMore)needsLoadMoreResume=true
+  }
+ },{signal})
  window.addEventListener('online',retryIfUnmounted,{signal})
  window.addEventListener('pageshow',ev=>{if(ev.persisted)retryIfUnmounted()},{signal})
  if(home){

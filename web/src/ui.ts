@@ -824,6 +824,7 @@ function createNotificationSync(){
  let syncGen=0
  let connGen=0
  let lastVisibilityCheckAt=0
+ let pageHidden=false
  let changeReqCtrl:AbortController|null=null
  let probeReqCtrl:AbortController|null=null
  let authReqCtrl:AbortController|null=null
@@ -954,8 +955,15 @@ function createNotificationSync(){
    const fresh=await api<User>('/me','GET',undefined,ctrl.signal)
    if(myGen!==syncGen||ctrl.signal.aborted||expectedUid!==activeUid)return
    if(fresh.id!==expectedUid||fresh.role!==expectedRole){
+    const switchedUser=fresh.id!==expectedUid
     stop()
+    if(switchedUser){
+     stopMiniPlayers(fresh.id)
+     window.dispatchEvent(new Event('accountchanged'))
+     try{sessionStorage.removeItem('drive.notice')}catch{}
+    }
     state.user=fresh
+    if(switchedUser)syncTheme()
     state.refresh()
     return
    }
@@ -1119,6 +1127,7 @@ function createNotificationSync(){
  }
  const connectSSE=()=>{
   if(!activeUid)return
+  pageHidden=false
   if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=0}
   const myConn=++connGen
   if(typeof EventSource==='undefined'){
@@ -1147,7 +1156,11 @@ function createNotificationSync(){
    if(es!==stream||activeUid!==myUid||state.user?.id!==myUid){try{stream.close()}catch{};return}
    let d:Data={}
    try{d=JSON.parse((ev as MessageEvent).data||'{}')}catch{return}
-   if(d.uid&&String(d.uid)!==myUid)return
+   if(d.uid&&String(d.uid)!==myUid){
+    closeES()
+    void verifyAuthAndSession(myUid,myRole)
+    return
+   }
    if(d.role&&state.user?.role&&String(d.role)!==state.user.role){
     closeES()
     void verifyAuthAndSession(myUid,myRole)
@@ -1192,7 +1205,11 @@ function createNotificationSync(){
    if(es!==stream||activeUid!==myUid||state.user?.id!==myUid)return
    let d:Data={}
    try{d=JSON.parse((ev as MessageEvent).data||'{}')}catch{return}
-   if(d.uid&&String(d.uid)!==myUid)return
+   if(d.uid&&String(d.uid)!==myUid){
+    closeES()
+    void verifyAuthAndSession(myUid,myRole)
+    return
+   }
    if(typeof d.latestId==='string'&&/^\d+$/.test(d.latestId)&&d.latestId!=='0'){
     lastKnownId=d.latestId
    }
@@ -1206,7 +1223,11 @@ function createNotificationSync(){
    if(es!==stream||activeUid!==myUid||state.user?.id!==myUid)return
    let d:Data={}
    try{d=JSON.parse((ev as MessageEvent).data||'{}')}catch{return}
-   if(d.uid&&String(d.uid)!==myUid)return
+   if(d.uid&&String(d.uid)!==myUid){
+    closeES()
+    void verifyAuthAndSession(myUid,myRole)
+    return
+   }
    const latestCursor=isCursorId(d.latestChangeId)?d.latestChangeId:''
    if(latestCursor&&cursorGreater(latestCursor,lastDeliveredChangeId))lastDeliveredChangeId=latestCursor
    const queuedCursor=pendingFileSync?.targetCursor||''
@@ -1271,12 +1292,25 @@ function createNotificationSync(){
  }
  const onVisibility=()=>{
   if(document.hidden||!activeUid||state.user?.id!==activeUid)return
-  if(typeof EventSource!=='undefined'&&(!es||es.readyState===EventSource.CLOSED)){
-   if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=0}
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){
+   pageHidden=false
    wasDisconnected=true
-   failCount=0
-   connectSSE()
+   closeES()
+   stopPolling()
+   if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=0}
+   setMode('reconnecting')
    return
+  }
+  if(typeof EventSource!=='undefined'){
+   if(!es||es.readyState===EventSource.CLOSED){
+    lastVisibilityCheckAt=Date.now()
+    if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=0}
+    wasDisconnected=true
+    failCount=0
+    connectSSE()
+    return
+   }
+   if(es.readyState===EventSource.CONNECTING)return
   }
   const now=Date.now()
   if(es&&now-lastVisibilityCheckAt<1000)return
@@ -1308,7 +1342,9 @@ function createNotificationSync(){
  }
  const onOnline=()=>{
   if(!activeUid||state.user?.id!==activeUid)return
+  pageHidden=false
   wasDisconnected=true
+  lastVisibilityCheckAt=Date.now()
   if(typeof EventSource!=='undefined'){
    if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=0}
    failCount=0
@@ -1321,8 +1357,12 @@ function createNotificationSync(){
  }
  const onPageHide=()=>{
   if(!activeUid)return
+  pageHidden=true
+  syncGen++
   connGen++
   wasDisconnected=true
+  checkingAuth=false
+  syncingChanges=false
   pendingChangeSync=false
   pendingChangeForce=false
   closeES()
@@ -1331,12 +1371,28 @@ function createNotificationSync(){
  }
  const onPageShow=(ev:PageTransitionEvent)=>{
   if(!ev.persisted||!activeUid||state.user?.id!==activeUid)return
-  wasDisconnected=true
-  failCount=0
+  lastVisibilityCheckAt=Date.now()
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){
+   pageHidden=false
+   wasDisconnected=true
+   closeES()
+   stopPolling()
+   if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=0}
+   setMode('reconnecting')
+   return
+  }
   if(typeof EventSource!=='undefined'){
+   if(!pageHidden&&es&&es.readyState!==EventSource.CLOSED)return
+   pageHidden=false
+   wasDisconnected=true
+   failCount=0
    if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=0}
    connectSSE()
   }else{
+   if(!pageHidden&&pollTimer)return
+   pageHidden=false
+   wasDisconnected=true
+   failCount=0
    void probeUnreadOnce(activeUid,true)
    void syncChangesOnce(activeUid,'poll',false)
    startPolling()
@@ -1393,6 +1449,7 @@ function createNotificationSync(){
   lastQueuedChangeId=''
   lastListingCatchUpCursor=''
   lastVisibilityCheckAt=0
+  pageHidden=false
   changeCursorReady=false
   failCount=0
   wasDisconnected=false

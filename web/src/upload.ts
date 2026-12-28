@@ -54,6 +54,7 @@ type TaskControl={
  onOffline:()=>void
  onForeground:()=>void
  onPageHide:()=>void
+ onPageShow:()=>void
  sessionId:()=>string
  focus:()=>void
 }
@@ -76,6 +77,7 @@ const reconcilingUploads=new Map<string,Promise<boolean>>()
 const reconciledSessions=new Map<string,number>()
 let queueEpoch=0
 let taskSeq=0
+let needsReceiptReconcile=false
 let toggleQueueBtn:HTMLButtonElement|null=null
 
 function syncDuplicateTaskLabels(){
@@ -124,6 +126,7 @@ function pruneTasksBox(){
 
 function haltAllTasks(removeUI:boolean){
  queueEpoch++
+ needsReceiptReconcile=false
  reconciledSessions.clear()
  for(const ctl of [...activeTasks])ctl.abortLocal(removeUI)
  activeTasks.clear()
@@ -135,6 +138,7 @@ function haltAllTasks(removeUI:boolean){
 }
 
 window.addEventListener('expired',()=>haltAllTasks(true))
+window.addEventListener('accountchanged',()=>haltAllTasks(true))
 window.addEventListener('pagehide',ev=>{
  if(ev.persisted){
   for(const ctl of [...activeTasks])ctl.onPageHide()
@@ -147,7 +151,7 @@ window.addEventListener('pageshow',ev=>{
  if(tasks.childElementCount>1&&activeTasks.size===0&&tasks.querySelector('progress')){
   haltAllTasks(true)
  }
- for(const ctl of [...activeTasks])ctl.onForeground()
+ for(const ctl of [...activeTasks])ctl.onPageShow()
  if(state.user?.id)void reconcilePendingUploadReceipts(state.user.id,undefined,{force:true})
 })
 window.addEventListener('offline',()=>{
@@ -155,6 +159,7 @@ window.addEventListener('offline',()=>{
 })
 window.addEventListener('online',()=>{
  for(const ctl of [...activeTasks])ctl.onOnline()
+ if(needsReceiptReconcile&&state.user?.id)void reconcilePendingUploadReceipts(state.user.id,undefined,{force:true})
 })
 document.addEventListener('visibilitychange',()=>{
  if(document.hidden)return
@@ -530,6 +535,7 @@ export async function reconcilePendingUploadReceipts(
  opts?:{skipIds?:Set<string>;force?:boolean}
 ):Promise<boolean>{
  if(!uid||state.user?.id!==uid)return false
+ if(isOffline()){needsReceiptReconcile=true;return false}
  const epoch=queueEpoch
  if(!opts?.force&&reconciledSessions.get(uid)===epoch)return true
  const candidates:Array<{uploadId:string;stamp:ResumeStamp}>=[]
@@ -549,6 +555,7 @@ export async function reconcilePendingUploadReceipts(
   return false
  }
  let aborted=false
+ let hadTransientError=false
  for(const {uploadId,stamp} of candidates){
   if(signal?.aborted||state.user?.id!==uid||epoch!==queueEpoch){aborted=true;break}
   if(opts?.skipIds?.has(uploadId)||findActiveTask(uploadId)||pendingCancels.has(uploadId))continue
@@ -574,6 +581,8 @@ export async function reconcilePendingUploadReceipts(
     if(e instanceof DOMException&&e.name==='AbortError')throw e
     if(state.user?.id===uid&&epoch===queueEpoch&&e instanceof ApiError&&(e.status===410||(e.status===404&&stamp.uid===uid))){
      forgetUpload(uploadId)
+    }else if(!(e instanceof ApiError&&(e.status===401||e.status===403))){
+     hadTransientError=true
     }
     return false
    }
@@ -587,9 +596,13 @@ export async function reconcilePendingUploadReceipts(
    if(reconcilingUploads.get(uploadId)===work)reconcilingUploads.delete(uploadId)
   }
  }
- if(!aborted&&state.user?.id===uid&&epoch===queueEpoch){
+ if(!aborted&&!hadTransientError&&state.user?.id===uid&&epoch===queueEpoch){
+  needsReceiptReconcile=false
   reconciledSessions.set(uid,epoch)
   return true
+ }
+ if(!aborted&&hadTransientError&&state.user?.id===uid&&epoch===queueEpoch){
+  needsReceiptReconcile=true
  }
  return false
 }
@@ -809,6 +822,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
  }
  ensureTasksHost()
  const epoch=queueEpoch
+ let batchInterrupted=false
  const owner=state.user
  const dirs=new Map<string,Promise<Entry>>()
  async function resolve(file:File){
@@ -851,13 +865,19 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   let conflictKind=''
   let session=resumeId?sessionPath(resumeId,resumeTus):''
   let isTus=resumeId?resumeTus:true
-  let paused=false,cancelled=false,cancelling=false,cancelPending=false,cancelWaitingOnline=false,resolving=false,running=false,waitingOnline=false,onlinePrompted=false,waitingForNetwork=false
+  let paused=false,cancelled=false,cancelling=false,cancelPending=false,cancelWaitingOnline=false,resolving=false,running=false,waitingOnline=false,onlinePrompted=false,waitingForNetwork=false,started=false,interruptedByPageHide=false,pageShowProbing=false
   let lastOffset=0,runSeq=0,retryNotBefore=0
   let controller:AbortController|null=null
+  let pageShowProbeCtrl:AbortController|null=null
   let waitTimer:number|null=null
   let wakeWaiter:((fromOnline?:boolean)=>void)|null=null
   let cancelPromise:Promise<CancelUploadResult>|null=null
   let resolveDelete:Promise<CancelUploadResult>|null=null
+
+  const abortPageShowProbe=()=>{
+   if(pageShowProbeCtrl){pageShowProbeCtrl.abort();pageShowProbeCtrl=null}
+   pageShowProbing=false
+  }
 
   const clearWaitTimer=()=>{
    if(waitTimer!==null){clearTimeout(waitTimer);waitTimer=null}
@@ -1049,8 +1069,9 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    if(cancelled)return Promise.resolve({outcome:'cancelled',message:''})
    const uid=uploadId()
    const work=(async():Promise<CancelUploadResult>=>{
-    cancelling=true;paused=true;waitingOnline=false;cancelWaitingOnline=false;onlinePrompted=false;running=false
+    cancelling=true;paused=true;waitingOnline=false;cancelWaitingOnline=false;onlinePrompted=false;running=false;interruptedByPageHide=false
     const cSeq=++runSeq
+    abortPageShowProbe()
     clearWaitTimer()
     clearBackoffWaiter()
     setOpsDisabled(true)
@@ -1113,7 +1134,12 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   }
 
   const notifyNetworkRestored=(fromOnline:boolean)=>{
-   if(cancelled||cancelling||resolving||!line.isConnected||isOffline())return
+   if(cancelled||cancelling||resolving||!line.isConnected)return
+   if(isOffline()){
+    onlinePrompted=false
+    if(cancelPending)cancelWaitingOnline=true
+    return
+   }
    if(running){
     if(wakeWaiter&&(fromOnline||waitingForNetwork))wakeWaiter(true)
     return
@@ -1131,9 +1157,69 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     :'↻ 网络已恢复，可点击“重试”继续上传。|↻ Network restored. Click Retry to upload.|↻ ネットワークが復旧しました。「再試行」で続行できます。'))
   }
 
+  const reconcileInterruptedOnRestore=()=>{
+   if(!interruptedByPageHide||!session||cancelled||cancelling||paused||cancelPending||resolving||running||!line.isConnected||pageShowProbing||isOffline())return
+   const probeSeq=runSeq
+   const probeSession=session
+   const probeTus=isTus
+   pageShowProbing=true
+   const ctrl=new AbortController()
+   pageShowProbeCtrl=ctrl
+   void probeUploadSession(probeSession,probeTus,file.size,ctrl.signal,true).then(probed=>{
+    if(pageShowProbeCtrl===ctrl){pageShowProbeCtrl=null;pageShowProbing=false}
+    if(!alive(probeSeq)||running||cancelling||resolving||session!==probeSession)return
+    interruptedByPageHide=false
+    if(probed.completed){
+     forget();session='';lastOffset=file.size;waitingOnline=false;retryNotBefore=0
+     clearWaitTimer();clearBackoffWaiter()
+     activeTasks.delete(ctl)
+     bar.remove()
+     if(probed.conflictCopy){
+      const ccMsg=conflictCopyMessage(probed.conflictCopyName)
+      setStatus('! '+ccMsg)
+      toast(ccMsg)
+     }else{
+      setStatus('✓ '+t(done))
+     }
+     ops.replaceChildren(btn('×',()=>{line.remove();pruneTasksBox();syncDuplicateTaskLabels()},'icon',closeText))
+     notifyUploadFilesChanged(owner?.id,parent)
+     return
+    }
+    if(probed.offset>lastOffset){
+     lastOffset=probed.offset
+     if(file.size>0)bar.value=Math.max(0,Math.min(1,probed.offset/file.size))
+    }
+   }).catch(e=>{
+    if(pageShowProbeCtrl===ctrl){pageShowProbeCtrl=null;pageShowProbing=false}
+    if(!alive(probeSeq)||running||cancelling||resolving||session!==probeSession)return
+    if(e instanceof DOMException&&e.name==='AbortError')return
+    if(e instanceof ApiError&&e.status===410){
+     interruptedByPageHide=false
+     forget();session='';lastOffset=0;waitingOnline=false;retryNotBefore=0
+     const info=describeUploadError(e,false)
+     setStatus('! '+info.text,true)
+     renderRecoveryActions(probeSeq,info,e)
+     window.dispatchEvent(new Event('spacechanged'))
+     return
+    }
+    if(e instanceof ApiError&&e.status===404){
+     interruptedByPageHide=false
+     forget();session='';lastOffset=0;waitingOnline=false;retryNotBefore=0
+     setStatus(t('⏸ 原上传会话已不在服务端（可能已在其他页面取消或已过期），可点击“重新上传”从头开始，或取消关闭此任务。|⏸ The original upload session is no longer on the server (it may have been cancelled elsewhere or expired). Click "Upload again" to start a new upload, or cancel to dismiss.|⏸ 元のアップロードセッションはサーバー上に存在しません（他で中止されたか期限切れの可能性があります）。「再アップロード」からやり直すか、中止して閉じてください。'))
+     renderRecoveryActions(probeSeq,{kind:'expired'},e)
+     window.dispatchEvent(new Event('spacechanged'))
+     return
+    }
+    if(e instanceof ApiError&&(e.status===401||e.status===403)){
+     interruptedByPageHide=false
+    }
+   })
+  }
+
   const ctl:TaskControl={
    abortLocal:(removeUI:boolean)=>{
-    cancelled=true;paused=true;waitingOnline=false;cancelPending=false;cancelWaitingOnline=false;onlinePrompted=false;running=false;runSeq++
+    cancelled=true;paused=true;waitingOnline=false;cancelPending=false;cancelWaitingOnline=false;onlinePrompted=false;running=false;interruptedByPageHide=false;runSeq++
+    abortPageShowProbe()
     clearWaitTimer()
     clearBackoffWaiter()
     controller?.abort();controller=null
@@ -1141,20 +1227,29 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     if(removeUI){line.remove();pruneTasksBox();syncDuplicateTaskLabels()}
    },
    cancel:cancelTask,
-   onOnline:()=>notifyNetworkRestored(true),
+   onOnline:()=>{notifyNetworkRestored(true);reconcileInterruptedOnRestore()},
    onOffline:()=>{
     if(cancelled||!line.isConnected)return
     onlinePrompted=false
     if(cancelPending)cancelWaitingOnline=true
    },
    onForeground:()=>notifyNetworkRestored(false),
+   onPageShow:()=>{notifyNetworkRestored(false);reconcileInterruptedOnRestore()},
    onPageHide:()=>{
-    if(cancelled||cancelling||paused||cancelPending||!running||!line.isConnected)return
+    batchInterrupted=true
+    abortPageShowProbe()
+    if(cancelled||cancelling||paused||cancelPending||resolving||!line.isConnected)return
+    if(!running&&started){
+     if(waitingOnline&&session)interruptedByPageHide=true
+     return
+    }
+    started=true
     const hSeq=++runSeq
     clearWaitTimer()
     clearBackoffWaiter()
     controller?.abort();controller=null;running=false
     waitingOnline=true;onlinePrompted=!isOffline()
+    interruptedByPageHide=!!session
     setStatus(t(session
      ?'⏸ 离开页面时已中断当前上传；返回后点击“重试”将先核对服务端进度再继续，也可取消。|⏸ Upload interrupted when leaving the page. Click Retry to check server progress and continue, or cancel.|⏸ ページを離れたためアップロードを中断しました。「再試行」でサーバー位置を確認して続行するか、中止してください。'
      :'⏸ 离开页面时已中断当前上传，返回后可点击“重试”或取消。|⏸ Upload interrupted when leaving the page. Click Retry or cancel.|⏸ ページを離れたためアップロードを中断しました。「再試行」または中止できます。'))
@@ -1170,6 +1265,9 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
 
   async function run(){
    if(running||cancelling||cancelPending||resolving||cancelled||epoch!==queueEpoch||state.user!==owner||!line.isConnected||Date.now()<retryNotBefore)return
+   started=true
+   interruptedByPageHide=false
+   abortPageShowProbe()
    clearWaitTimer()
    clearBackoffWaiter()
    running=true;paused=false;waitingOnline=false;onlinePrompted=false
@@ -1240,7 +1338,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
        const cc=readConflictCopyFromResponse(r)
        applyConflictCopy(cc.conflictCopy,cc.conflictCopyName)
       }
-      if(!alive(seq))return
+      if(!alive(seq)){
+       if(waitingOnline&&!paused&&!cancelled&&!cancelling&&!cancelPending)interruptedByPageHide=true
+       return
+      }
      }else{
       setStatus('↻ '+t('正在核对服务端进度…|Checking server offset…|サーバー位置を確認中…'))
       const synced=await alignOffset(seq,signal)
@@ -1427,7 +1528,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
  })
  void (async()=>{
   for(const run of queue){
-   if(epoch!==queueEpoch||state.user!==owner)break
+   if(batchInterrupted||epoch!==queueEpoch||state.user!==owner)break
    await run()
   }
  })()
