@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {externalChallenge} from './channels'
-import {siteText, normalizeLangCode, openLegalModal, type PageLang, type LegalModalInfo} from './pages'
+import type {LegalModalInfo} from './pages'
 import {api, post, query, files, id, ApiError, type Data} from './api'
 import {
   h, div, row, card, btn, link, form, input, field, itemField,
-  img, title, hint, t, lang, state, toast, modal, facts, appearance,
-  logo, brand, footer, labels, back, done, refresh, date, type Child, type Action
+  img, title, hint, t, lang, state, toast, fail, modal, facts, appearance,
+  logo, brand, footer, labels, back, done, refresh, date,
+  siteText, normalizeLangCode, lazyChunk, type PageLang, type Child, type Action
 } from './ui'
 
 const login='登录|Sign in|ログイン',reg='注册|Register|登録',forgot='忘记密码|Forgot password|パスワードを忘れた',otp='验证码登录|Email sign-in|コードでログイン'
@@ -154,7 +154,9 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  const openTermsDialog=(trigger:HTMLElement|null)=>{
   reviewCompletedInModal=false
   const openLang=termsLangChoice||normalizeLangCode(lang())
-  openLegalModal('terms',openLang,trigger,{
+  void lazyChunk(()=>import('./pages')).then(m=>{
+   if(signal?.aborted)return
+   m.openLegalModal('terms',openLang,trigger,{
    onLoaded:(info:LegalModalInfo)=>{
     if(signal?.aborted)return
     termsVerPinned=true
@@ -190,6 +192,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
     }
    }
   })
+  }).catch(fail)
  }
  termsReviewBtn.onclick=()=>openTermsDialog(termsReviewBtn)
  const consentNote=register?(()=>{
@@ -198,7 +201,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   termsBtn.onclick=()=>openTermsDialog(termsBtn)
   const privacyBtn=h('button','inlineLinkBtn',t('《隐私政策》|Privacy Policy|プライバシーポリシー'))
   privacyBtn.type='button'
-  privacyBtn.onclick=()=>openLegalModal('privacy',normalizeLangCode(lang()),privacyBtn)
+  privacyBtn.onclick=()=>{void lazyChunk(()=>import('./pages')).then(m=>{if(!signal?.aborted)m.openLegalModal('privacy',normalizeLangCode(lang()),privacyBtn)}).catch(fail)}
   if(curLang==='en'){
    return h('p','legalConsent wrap','By signing up, you agree to the ',termsBtn,termsVerSpan,' and confirm you have read the ',privacyBtn,'.')
   }
@@ -279,6 +282,7 @@ export async function verified(scene:string,path:string,values:Data){
  if(!d.open)break
  if(provider){
  progress.hidden=true
+ const {externalChallenge}=await lazyChunk(()=>import('./channels'))
  const proof=await externalChallenge(d,provider,siteKey,scene,expiresIn)
  return await post(path,{...values,...proof,nonce})
  }

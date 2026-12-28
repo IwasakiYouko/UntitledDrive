@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {archiveView,documentView,mediaControls,param,textView} from './readers'
-import {verified} from './auth'
-import {renderQR} from './qr'
 import {
   localURL, api, post, patch, del, list, query, response,
   id, base, content, download, ApiError, type Entry, type Data, type LinkPolicy
@@ -10,10 +7,10 @@ import {
   h, div, row, card, btn, form, input, select,
   field, itemField, img, title, hint, t, lang, state, toast, fail, message, load, modal, ask,
   copyStrict, facts, date, size, pref, prefs, labels, save, retry, back, closeText,
-  empty, done, userAvatar, type Action
+  empty, done, userAvatar, category, downloadText, lazyChunk, type Action
 } from './ui'
 
-export const downloadText='下载|Download|ダウンロード'
+export {category, downloadText}
 const unavailable='无法预览此文件|Preview unavailable|プレビューできません',permission={read:'只读|Read only|読み取り',write:'读写|Read and write|読み書き'}
 const copyWebLabel='复制网页链接|Copy web link|共有リンクをコピー'
 const qrWebLabel='网页二维码|Web QR|QRコード'
@@ -86,22 +83,6 @@ function describeRuleSummary(opts:{hasPassword:boolean;previewOnly:boolean;direc
  return l==='en'?`${access} ${mode}${capPart}; ${opts.expiryText}.`:l==='ja'?`${access}${mode}${capPart}（${opts.expiryText}）`:`${access}${mode}${capPart}，${opts.expiryText}。`
 }
 
-export function category(x:Entry){
- if(x.kind==='folder')return 'folder'
- const parts=x.name.toLowerCase().split('.')
- if(parts.length<2)return 'other'
- const ext=parts.pop()!
- for(const [k,v] of Object.entries({
-  image:'jpg jpeg png gif webp avif bmp',
-  audio:'mp3 ogg m4a wav flac aac',
-  video:'mov mp4 webm m4v mkv avi',
-  office:'doc docx ppt pptx xls xlsx odt ods odp rtf',
-  pdf:'pdf',
-  zip:'zip tar gz rar 7z',
-  text:'txt md csv json log css html xml js go py yaml yml srt svg ts'
- }))if(v.split(' ').includes(ext))return k
- return 'other'
-}
 export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void){
  const kind=category(x),src=(action:string)=>publicPath?base+publicPath+'/'+action+query({fileId:x.id}):content(x,action)+(x.previewVersion?query({versionId:x.previewVersion}):'')
  const isSVG=x.kind==='file'&&/\.svg$/i.test(x.name)
@@ -130,71 +111,79 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    !previewOnly?h('div','row mediaActions',btn(downloadText,()=>download(src('download'),x.name),'primary')):null
   ))
  }
- if(isTS){
-  const modeTools=row()
-  let tsMode:'text'|'video'='text'
-  let cleanup:(()=>void)|null=null
-  const switchBtn=btn('',()=>{if(tsMode==='text')openVideo();else openText(true)},'outline')
-  tools.append(switchBtn,modeTools)
-  const openText=(explicit:boolean)=>{
-   cleanup?.();cleanup=null
-   tsMode='text'
-   switchBtn.textContent=t('切换为视频流 (MPEG-TS)|Switch to MPEG-TS video|動画ストリーム (MPEG-TS) に切替')
-   modeTools.replaceChildren()
-   const ctrl=new AbortController()
-   cleanup=()=>ctrl.abort()
-   textView(body,modeTools,explicit?param(src('preview'),'mode','text'):src('preview'),x.name,{
-    signal:ctrl.signal,
-    notice:'当前按纯文本（TypeScript）预览，不执行文件内容；若是 MPEG-TS 传输流，可切换为视频流播放。|Previewing as plain text (TypeScript); file content is never executed. Switch to video stream if this is an MPEG-TS transport stream.|プレーンテキスト（TypeScript）として表示中（実行しません）。MPEG-TS動画の場合は動画ストリームへ切替できます。',
-    onNonText:explicit?undefined:()=>openVideo()
-   })
-  }
-  const openVideo=()=>{
-   cleanup?.();cleanup=null
-   tsMode='video'
-   switchBtn.textContent=t('切换为纯文本 (TypeScript)|Switch to TypeScript text|テキスト (TypeScript) に切替')
-   modeTools.replaceChildren();body.replaceChildren()
-   const player=h('video');player.controls=true;player.autoplay=true;body.append(player)
-   player.playbackRate=Number(pref('speed','1'))
-   const disposeMedia=mediaControls('video',player,body,modeTools,src,!!publicPath,onAuthLost,mediaOpts)
-   const speed=select('speed',{'0.5':'0.5×','1':'1×','1.5':'1.5×','2':'2×'},String(player.playbackRate))
-   speed.onchange=()=>{player.playbackRate=Number(speed.value);void prefs({speed:speed.value}).catch(fail)}
-   modeTools.append(speed)
-   cleanup=()=>{disposeMedia();player.pause()}
-  }
-  d.addEventListener('close',()=>{cleanup?.();cleanup=null},{once:true})
-  openText(false)
- }else if(kind==='image'){
+ if(!isTS&&kind==='image'){
   const image=img(src('preview'));image.onerror=()=>error('当前浏览器暂无法直接显示此图片格式，可下载查看。|This browser cannot display this image format directly. Download to view.|このブラウザではこの画像形式を直接表示できません。ダウンロードしてご確認ください。');body.append(image)
   let zoom=1,angle=0
   function update(){image.style.transform='scale('+zoom+') rotate('+angle+'deg)'}
   tools.append(btn('−',()=>{zoom=Math.max(.25,zoom-.25);update()}),btn('+',()=>{zoom+=.25;update()}),btn('↻',()=>{angle+=90;update()}),btn('1:1',()=>{zoom=1;angle=0;update()}))
- }else if(kind==='video'||kind==='audio'){
-  const player=h(kind);player.controls=true;player.autoplay=true;body.append(player)
-  player.playbackRate=Number(pref('speed','1'))
-  const disposeMedia=mediaControls(kind,player,body,tools,src,!!publicPath,onAuthLost,mediaOpts)
-  const speed=select('speed',{'0.5':'0.5×','1':'1×','1.5':'1.5×','2':'2×'},String(player.playbackRate))
-  speed.onchange=()=>{player.playbackRate=Number(speed.value);void prefs({speed:speed.value}).catch(fail)}
-  tools.append(speed)
-  if(kind==='audio'){
-   const songs=all.filter(y=>category(y)==='audio')
-   const mini=()=>{
-    document.querySelector<HTMLButtonElement>('.player .miniClose')?.click()
-    const closeMini=btn('×',()=>{disposeMedia();bar.remove()},'miniClose')
-    const bar=h('div','row player',h('span','ellipsis',x.name),player,btn('↗',()=>{body.append(player);bar.remove();document.body.append(d);d.showModal()}),closeMini)
-    document.body.append(bar);d.close()
-   }
-   tools.append(btn('最小化|Minimize|最小化',mini),btn('播放列表|Queue|再生リスト',()=>{
-    const q=modal('播放列表|Queue|再生リスト')
-    for(const y of songs)q.append(btn(y.name,()=>{q.close();d.close();preview(y,songs,publicPath,previewOnly,onAuthLost)}))
-   }))
-   player.onended=()=>{if(songs.length>1){disposeMedia();player.closest('.player')?.remove();d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost)}}
-  }
-  d.addEventListener('close',()=>{if(body.contains(player))player.pause()})
- }else if(kind==='pdf'||kind==='office')documentView(body,d,x,src('preview'),{isOffice:kind==='office',isPublic:!!publicPath,previewOnly,onDownload:previewOnly?undefined:()=>download(src('download'),x.name),onAuthLost})
- else if(kind==='text')textView(body,tools,src('preview'),x.name,isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:undefined)
- else if(isZip)archiveView(body,src,{readOnly:!!publicPath||previewOnly,previewOnly,isPublic:!!publicPath,onAuthLost})
- else if(kind==='zip')error('暂仅支持在线预览 ZIP 压缩包目录，其他归档格式请下载查看。|Only ZIP directory preview is supported online; please download other archive formats to view.|オンラインでのディレクトリ閲覧は ZIP のみ対応しています。他の圧縮形式はダウンロードしてご確認ください。')
+ }else if(isTS||kind==='video'||kind==='audio'||kind==='pdf'||kind==='office'||kind==='text'||isZip){
+  body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  void lazyChunk(()=>import('./readers')).then(({archiveView,documentView,mediaControls,param,textView})=>{
+   if(!d.open)return
+   body.replaceChildren()
+   if(isTS){
+    const modeTools=row()
+    let tsMode:'text'|'video'='text'
+    let cleanup:(()=>void)|null=null
+    const switchBtn=btn('',()=>{if(tsMode==='text')openVideo();else openText(true)},'outline')
+    tools.append(switchBtn,modeTools)
+    const openText=(explicit:boolean)=>{
+     cleanup?.();cleanup=null
+     tsMode='text'
+     switchBtn.textContent=t('切换为视频流 (MPEG-TS)|Switch to MPEG-TS video|動画ストリーム (MPEG-TS) に切替')
+     modeTools.replaceChildren()
+     const ctrl=new AbortController()
+     cleanup=()=>ctrl.abort()
+     textView(body,modeTools,explicit?param(src('preview'),'mode','text'):src('preview'),x.name,{
+      signal:ctrl.signal,
+      notice:'当前按纯文本（TypeScript）预览，不执行文件内容；若是 MPEG-TS 传输流，可切换为视频流播放。|Previewing as plain text (TypeScript); file content is never executed. Switch to video stream if this is an MPEG-TS transport stream.|プレーンテキスト（TypeScript）として表示中（実行しません）。MPEG-TS動画の場合は動画ストリームへ切替できます。',
+      onNonText:explicit?undefined:()=>openVideo()
+     })
+    }
+    const openVideo=()=>{
+     cleanup?.();cleanup=null
+     tsMode='video'
+     switchBtn.textContent=t('切换为纯文本 (TypeScript)|Switch to TypeScript text|テキスト (TypeScript) に切替')
+     modeTools.replaceChildren();body.replaceChildren()
+     const player=h('video');player.controls=true;player.autoplay=true;body.append(player)
+     player.playbackRate=Number(pref('speed','1'))
+     const disposeMedia=mediaControls('video',player,body,modeTools,src,!!publicPath,onAuthLost,mediaOpts)
+     const speed=select('speed',{'0.5':'0.5×','1':'1×','1.5':'1.5×','2':'2×'},String(player.playbackRate))
+     speed.onchange=()=>{player.playbackRate=Number(speed.value);void prefs({speed:speed.value}).catch(fail)}
+     modeTools.append(speed)
+     cleanup=()=>{disposeMedia();player.pause()}
+    }
+    d.addEventListener('close',()=>{cleanup?.();cleanup=null},{once:true})
+    openText(false)
+   }else if(kind==='video'||kind==='audio'){
+    const player=h(kind);player.controls=true;player.autoplay=true;body.append(player)
+    player.playbackRate=Number(pref('speed','1'))
+    const disposeMedia=mediaControls(kind,player,body,tools,src,!!publicPath,onAuthLost,mediaOpts)
+    const speed=select('speed',{'0.5':'0.5×','1':'1×','1.5':'1.5×','2':'2×'},String(player.playbackRate))
+    speed.onchange=()=>{player.playbackRate=Number(speed.value);void prefs({speed:speed.value}).catch(fail)}
+    tools.append(speed)
+    if(kind==='audio'){
+     const songs=all.filter(y=>category(y)==='audio')
+     const mini=()=>{
+      document.querySelector<HTMLButtonElement>('.player .miniClose')?.click()
+      const closeMini=btn('×',()=>{disposeMedia();bar.remove()},'miniClose')
+      const bar=h('div','row player',h('span','ellipsis',x.name),player,btn('↗',()=>{body.append(player);bar.remove();document.body.append(d);d.showModal()}),closeMini)
+      document.body.append(bar);d.close()
+     }
+     tools.append(btn('最小化|Minimize|最小化',mini),btn('播放列表|Queue|再生リスト',()=>{
+      const q=modal('播放列表|Queue|再生リスト')
+      for(const y of songs)q.append(btn(y.name,()=>{q.close();d.close();preview(y,songs,publicPath,previewOnly,onAuthLost)}))
+     }))
+     player.onended=()=>{if(songs.length>1){disposeMedia();player.closest('.player')?.remove();d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost)}}
+    }
+    d.addEventListener('close',()=>{if(body.contains(player))player.pause()})
+   }else if(kind==='pdf'||kind==='office')documentView(body,d,x,src('preview'),{isOffice:kind==='office',isPublic:!!publicPath,previewOnly,onDownload:previewOnly?undefined:()=>download(src('download'),x.name),onAuthLost})
+   else if(kind==='text')textView(body,tools,src('preview'),x.name,isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:undefined)
+   else if(isZip)archiveView(body,src,{readOnly:!!publicPath||previewOnly,previewOnly,isPublic:!!publicPath,onAuthLost})
+  },e=>{
+   if(d.open)body.replaceChildren(h('div','error',message(e)),row(btn('刷新页面|Refresh page|ページを再読み込み',()=>location.reload(),'primary')))
+  })
+ }else if(kind==='zip')error('暂仅支持在线预览 ZIP 压缩包目录，其他归档格式请下载查看。|Only ZIP directory preview is supported online; please download other archive formats to view.|オンラインでのディレクトリ閲覧は ZIP のみ対応しています。他の圧縮形式はダウンロードしてご確認ください。')
  else error()
 }
 
@@ -418,7 +407,8 @@ function openLinkVisitsModal(linkId:string){
  )
  refreshVisits()
 }
-function buildShareQRBlock(webURL:string,opts:{protectedLink:boolean;hasDirect:boolean}){
+async function buildShareQRBlock(webURL:string,opts:{protectedLink:boolean;hasDirect:boolean}){
+ const {renderQR}=await lazyChunk(()=>import('./qr'))
  const qrSlot=h('div','qrBox')
  const svg=renderQR(webURL,t('网页分享链接二维码|Web share link QR code|共有ページリンクのQRコード'))
  if(svg){
@@ -464,7 +454,8 @@ function openLinkQRModal(r:Data,onInvalidated:()=>void){
    }
    currentUrl=localURL(raw)
    const hasDirect=!!(res.direct&&!res.previewOnly&&res.directUrl)
-   const qr=buildShareQRBlock(currentUrl,{protectedLink:!!r.protected,hasDirect})
+   const qr=await buildShareQRBlock(currentUrl,{protectedLink:!!r.protected,hasDirect})
+   if(closed||!d.open){qr.clear();return}
    activeClear=qr.clear
    const urlEl=h('code','wrap qrUrlText',currentUrl)
    const ops=row(
@@ -559,7 +550,8 @@ export function share(x:Entry){
    const webURL=r.url?localURL(r.url):''
    const directURL=r.directUrl?localURL(r.directUrl):''
    const autoCopied=webURL?await copyStrict(webURL,'已创建并复制网页链接|Created and copied share link|リンクを作成してコピーしました',true):false
-   const qr=webURL?buildShareQRBlock(webURL,{protectedLink:hasPassword,hasDirect:!!directURL}):null
+   const qr=webURL?await buildShareQRBlock(webURL,{protectedLink:hasPassword,hasDirect:!!directURL}):null
+   if(!d.open){qr?.clear();return}
    const webUrlEl=webURL?h('code','wrap qrUrlText',webURL):null
    const directUrlEl=directURL?h('code','wrap qrUrlText',directURL):null
    clearCreated=()=>{
@@ -891,6 +883,7 @@ export function publicView(token:string){
     return [lockAlert,form('打开分享|Unlock|共有を開く',async v=>{
      lockAlert.hidden=true
      try{
+      const {verified}=await lazyChunk(()=>import('./auth'))
       await verified('unlock',key+'/unlock',v)
       await browse()
      }catch(err){

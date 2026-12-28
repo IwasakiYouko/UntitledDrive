@@ -1,382 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {connections} from './access'
 import {canResume, cancelUploadSession, resumeTransfer} from './upload'
 import {attachImageCropPicker, formatTermsConsent} from './pages'
-import {renderQR} from './qr'
 import {api, post, patch, del, list, response, id, query, base, ApiError, type Data, type User} from './api'
 import {
   h, div, row, card, btn, link, go, form, input, field, itemField,
   title, hint, t, state, toast, fail, message, load, modal, ask, copyStrict, facts,
-  size, date, appearance, userAvatar, labels, save, remove, done, empty, back, refresh, type Child
+  size, date, appearance, userAvatar, labels, save, remove, done, empty, back, refresh,
+  sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin,
+  notifyUnreadChanged, notifSync, lazyChunk, lazyMount, type NotifSyncMode, type Child
 } from './ui'
 
 import {password, oauth, providerName, verified} from './auth'
-export const sections:Data={settings:'个人设置|Settings|個人設定',notifications:'通知中心|Notifications|通知',uploads:'上传记录|Transfers|転送',devices:'设备访问|Device access|デバイス',connections:'外部存储|External storage|外部ストレージ'}
+export {sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin, notifSync, type NotifSyncMode}
 const session='登录设备|Sessions|セッション',security='二次验证|Two-step verification|二段階認証',reauthLabel='重新验证|Verify identity|再認証'
-const verifyReturnKey='drive.verify.return',postLoginKey='drive.postLogin'
-const safeInternalRoute=(p:string)=>/^(settings|files|notifications|space|links|recent|favorites|trash|shared|uploads|verify)$/.test(p)?p:''
-export function saveVerifyReturn(path='settings'){
- const safe=safeInternalRoute(path)||'settings'
- try{sessionStorage.setItem(verifyReturnKey,safe)}catch{}
-}
-export function readVerifyReturn(){
- try{return safeInternalRoute(sessionStorage.getItem(verifyReturnKey)||'')||'settings'}catch{return 'settings'}
-}
-export function clearVerifyReturn(){
- try{sessionStorage.removeItem(verifyReturnKey)}catch{}
-}
-export function savePostLogin(path:string){
- const safe=safeInternalRoute(path)
- if(!safe)return
- try{sessionStorage.setItem(postLoginKey,safe)}catch{}
-}
-export function consumePostLogin(){
- try{
-  const raw=sessionStorage.getItem(postLoginKey)||''
-  sessionStorage.removeItem(postLoginKey)
-  return safeInternalRoute(raw)
- }catch{return ''}
-}
-function notifyUnreadChanged(uid:string,unread:number,extra?:{type?:'read'|'read_all'|'sync';itemId?:string;refreshList?:boolean;source?:'local'|'sse'|'tab'|'poll'}){
- if(!uid||state.user?.id!==uid)return
- const clean=Number.isFinite(unread)&&unread>0?Math.floor(unread):0
- state.user.unreadNotifications=clean
- window.dispatchEvent(new CustomEvent('notificationschanged',{detail:{uid,unread:clean,...extra}}))
-}
-export type NotifSyncMode='idle'|'sse'|'polling'|'reconnecting'
-const notifChannelName='untitleddrive.notifications.v1'
-const notifStorageKey='drive.notif.sync.v1'
-const notifTabId=Math.random().toString(36).slice(2)+Date.now().toString(36)
-const sseBackoffMs=[2000,5000,10000,20000,30000]
-const pollFallbackMs=30000
-
-interface NotifCrossTabMessage{
- uid:string
- tabId:string
- type:'read'|'read_all'|'sync'|'logout'
- unread?:number
- itemId?:string
- ts:number
-}
-
-function createNotificationSync(){
- let activeUid=''
- let activeRole=''
- let mode:NotifSyncMode='idle'
- let es:EventSource|null=null
- let bc:BroadcastChannel|null=null
- let reconnectTimer=0
- let pollTimer=0
- let coalesceTimer=0
- let failCount=0
- let lastKnownId=''
- let wasDisconnected=false
- let checkingAuth=false
- let listenersBound=false
-
- const setMode=(next:NotifSyncMode)=>{
-  if(mode===next)return
-  mode=next
-  window.dispatchEvent(new CustomEvent('notificationssyncstate',{detail:{uid:activeUid,mode}}))
- }
-
- const clearTimers=()=>{
-  if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=0}
-  if(pollTimer){clearInterval(pollTimer);pollTimer=0}
-  if(coalesceTimer){clearTimeout(coalesceTimer);coalesceTimer=0}
- }
-
- const closeES=()=>{
-  if(es){try{es.close()}catch{};es=null}
- }
-
- const dispatchRefresh=(uid:string,source:'sse'|'tab'|'poll',unread?:number)=>{
-  if(!uid||uid!==activeUid||state.user?.id!==uid)return
-  if(typeof unread==='number'&&Number.isFinite(unread)){
-   notifyUnreadChanged(uid,unread,{refreshList:true,source})
-  }else{
-   window.dispatchEvent(new CustomEvent('notificationschanged',{detail:{uid,sync:true,refreshList:true,source}}))
-  }
- }
-
- const scheduleCoalescedRefresh=(uid:string,source:'sse'|'poll')=>{
-  if(!uid||uid!==activeUid||state.user?.id!==uid)return
-  if(coalesceTimer)return
-  coalesceTimer=window.setTimeout(()=>{
-   coalesceTimer=0
-   dispatchRefresh(uid,source)
-  },250)
- }
-
- const verifyAuthAndSession=async(expectedUid:string,expectedRole:string)=>{
-  if(checkingAuth||!expectedUid||expectedUid!==activeUid)return
-  checkingAuth=true
-  try{
-   const fresh=await api<User>('/me')
-   if(expectedUid!==activeUid)return
-   if(fresh.id!==expectedUid||fresh.role!==expectedRole){
-    stop()
-    state.user=fresh
-    state.refresh()
-    return
-   }
-   if(typeof fresh.unreadNotifications==='number')notifyUnreadChanged(expectedUid,fresh.unreadNotifications)
-  }catch(e){
-   if(e instanceof ApiError&&e.status===401){
-    stop()
-    window.dispatchEvent(new Event('expired'))
-   }
-  }finally{
-   checkingAuth=false
-  }
- }
-
- const probeUnreadOnce=async(expectedUid:string,refreshList:boolean):Promise<boolean>=>{
-  if(!expectedUid||expectedUid!==activeUid||state.user?.id!==expectedUid)return false
-  try{
-   const r=await api('/notifications?limit=1')
-   if(expectedUid!==activeUid||state.user?.id!==expectedUid)return false
-   const items:Data[]=Array.isArray(r.items)?r.items:[]
-   const topId=items[0]?.id?String(items[0].id):''
-   const changed=Boolean(topId&&topId!==lastKnownId)
-   if(topId&&/^\d+$/.test(topId))lastKnownId=topId
-   if(typeof r.unread==='number'){
-    if(refreshList||changed)notifyUnreadChanged(expectedUid,r.unread,{refreshList:true,source:'poll'})
-    else notifyUnreadChanged(expectedUid,r.unread,{source:'poll'})
-   }
-   return true
-  }catch(e){
-   if(e instanceof ApiError&&e.status===401){
-    stop()
-    return false
-   }
-   return false
-  }
- }
-
- const startPolling=()=>{
-  if(!activeUid||pollTimer)return
-  if(mode!=='reconnecting')setMode('polling')
-  pollTimer=window.setInterval(()=>{
-   if(!activeUid||document.hidden||navigator.onLine===false)return
-   void probeUnreadOnce(activeUid,false)
-  },pollFallbackMs)
- }
-
- const stopPolling=()=>{
-  if(pollTimer){clearInterval(pollTimer);pollTimer=0}
- }
-
- const scheduleReconnect=()=>{
-  if(!activeUid||reconnectTimer)return
-  const delay=sseBackoffMs[Math.min(failCount,sseBackoffMs.length-1)]
-  failCount=Math.min(failCount+1,sseBackoffMs.length)
-  reconnectTimer=window.setTimeout(()=>{
-   reconnectTimer=0
-   if(!activeUid)return
-   if(navigator.onLine===false){scheduleReconnect();return}
-   connectSSE()
-  },delay)
- }
-
- const connectSSE=()=>{
-  if(!activeUid)return
-  if(typeof EventSource==='undefined'){
-   startPolling()
-   return
-  }
-  closeES()
-  const myUid=activeUid
-  const myRole=activeRole
-  const url=base+'/notifications/stream'+(lastKnownId?'?after='+id(lastKnownId):'')
-  let stream:EventSource
-  try{
-   stream=new EventSource(url,{withCredentials:true})
-  }catch{
-   startPolling()
-   return
-  }
-  es=stream
-  stream.addEventListener('ready',ev=>{
-   if(es!==stream||activeUid!==myUid||state.user?.id!==myUid){try{stream.close()}catch{};return}
-   let d:Data={}
-   try{d=JSON.parse((ev as MessageEvent).data||'{}')}catch{return}
-   if(d.uid&&String(d.uid)!==myUid)return
-   if(d.role&&state.user?.role&&String(d.role)!==state.user.role){
-    closeES()
-    void verifyAuthAndSession(myUid,myRole)
-    return
-   }
-   const prevId=lastKnownId
-   const nextId=typeof d.latestId==='string'&&/^\d+$/.test(d.latestId)&&d.latestId!=='0'?d.latestId:''
-   if(nextId)lastKnownId=nextId
-   const needCatchUp=wasDisconnected||d.missed===true||Boolean(prevId&&nextId&&nextId!==prevId)
-   wasDisconnected=false
-   failCount=0
-   stopPolling()
-   setMode('sse')
-   if(typeof d.unread==='number'){
-    notifyUnreadChanged(myUid,d.unread,{refreshList:needCatchUp,source:'sse'})
-   }else if(needCatchUp){
-    dispatchRefresh(myUid,'sse')
-   }
-  })
-  stream.addEventListener('notification',ev=>{
-   if(es!==stream||activeUid!==myUid||state.user?.id!==myUid)return
-   let d:Data={}
-   try{d=JSON.parse((ev as MessageEvent).data||'{}')}catch{return}
-   if(d.uid&&String(d.uid)!==myUid)return
-   if(typeof d.latestId==='string'&&/^\d+$/.test(d.latestId)&&d.latestId!=='0'){
-    lastKnownId=d.latestId
-   }
-   if(d.reason==='read'&&typeof d.unread==='number'){
-    notifyUnreadChanged(myUid,d.unread,{refreshList:true,source:'sse'})
-    return
-   }
-   scheduleCoalescedRefresh(myUid,'sse')
-  })
-  stream.addEventListener('auth_invalid',()=>{
-   if(es!==stream)return
-   closeES()
-   clearTimers()
-   setMode('idle')
-   void verifyAuthAndSession(myUid,myRole)
-  })
-  stream.onerror=()=>{
-   if(es!==stream)return
-   closeES()
-   if(activeUid!==myUid||state.user?.id!==myUid)return
-   wasDisconnected=true
-   setMode('reconnecting')
-   void probeUnreadOnce(myUid,false).then(ok=>{
-    if(activeUid!==myUid||state.user?.id!==myUid)return
-    if(!ok&&!activeUid)return
-    startPolling()
-    scheduleReconnect()
-   })
-  }
- }
-
- const handleCrossTab=(raw:unknown)=>{
-  if(!raw||typeof raw!=='object')return
-  const msg=raw as Partial<NotifCrossTabMessage>
-  if(!msg.uid||msg.tabId===notifTabId)return
-  if(!activeUid||msg.uid!==activeUid||state.user?.id!==activeUid)return
-  if(msg.type==='logout'){
-   closeES()
-   clearTimers()
-   setMode('idle')
-   void verifyAuthAndSession(activeUid,activeRole)
-   return
-  }
-  if((msg.type==='read'||msg.type==='read_all')&&typeof msg.unread==='number'){
-   notifyUnreadChanged(activeUid,msg.unread,{type:msg.type,itemId:msg.itemId,source:'tab'})
-   return
-  }
-  if(msg.type==='sync'){
-   dispatchRefresh(activeUid,'tab',typeof msg.unread==='number'?msg.unread:undefined)
-  }
- }
-
- const onStorage=(ev:StorageEvent)=>{
-  if(ev.key!==notifStorageKey||!ev.newValue)return
-  try{handleCrossTab(JSON.parse(ev.newValue))}catch{}
- }
-
- const onVisibility=()=>{
-  if(document.hidden||!activeUid||state.user?.id!==activeUid)return
-  if(!es&&typeof EventSource!=='undefined'){
-   if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=0}
-   connectSSE()
-  }else if(!es){
-   void probeUnreadOnce(activeUid,true)
-  }
- }
-
- const onOnline=()=>{
-  if(!activeUid||state.user?.id!==activeUid)return
-  if(!es&&typeof EventSource!=='undefined'){
-   if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=0}
-   failCount=0
-   connectSSE()
-  }else{
-   void probeUnreadOnce(activeUid,true)
-  }
- }
-
- const bindGlobalListeners=()=>{
-  if(listenersBound)return
-  listenersBound=true
-  window.addEventListener('storage',onStorage)
-  document.addEventListener('visibilitychange',onVisibility)
-  window.addEventListener('online',onOnline)
-  if(typeof BroadcastChannel!=='undefined'){
-   try{
-    bc=new BroadcastChannel(notifChannelName)
-    bc.onmessage=ev=>handleCrossTab(ev.data)
-   }catch{bc=null}
-  }
- }
-
- const unbindGlobalListeners=()=>{
-  if(!listenersBound)return
-  listenersBound=false
-  window.removeEventListener('storage',onStorage)
-  document.removeEventListener('visibilitychange',onVisibility)
-  window.removeEventListener('online',onOnline)
-  if(bc){try{bc.close()}catch{};bc=null}
- }
-
- const emitCrossTab=(msg:NotifCrossTabMessage)=>{
-  if(bc){
-   try{bc.postMessage(msg);return}catch{}
-  }
-  try{
-   localStorage.setItem(notifStorageKey,JSON.stringify(msg))
-   localStorage.removeItem(notifStorageKey)
-  }catch{}
- }
-
- const stop=()=>{
-  closeES()
-  clearTimers()
-  unbindGlobalListeners()
-  activeUid=''
-  activeRole=''
-  lastKnownId=''
-  failCount=0
-  wasDisconnected=false
-  checkingAuth=false
-  setMode('idle')
- }
-
- return {
-  ensure(uid:string,role:string){
-   if(!uid){stop();return}
-   if(activeUid===uid&&activeRole===role){
-    if(!es&&!pollTimer&&!reconnectTimer)connectSSE()
-    return
-   }
-   stop()
-   activeUid=uid
-   activeRole=role
-   bindGlobalListeners()
-   connectSSE()
-  },
-  stop,
-  getMode():NotifSyncMode{return mode},
-  broadcastRead(uid:string,unread:number,itemId?:string){
-   if(!uid||state.user?.id!==uid)return
-   emitCrossTab({uid,tabId:notifTabId,type:itemId?'read':'read_all',unread,itemId,ts:Date.now()})
-  },
-  broadcastLogout(uid:string){
-   if(!uid)return
-   emitCrossTab({uid,tabId:notifTabId,type:'logout',ts:Date.now()})
-  }
- }
-}
-
-export const notifSync=createNotificationSync()
 let activeReauth:HTMLDialogElement|null=null
 export function reauth(){
  if(activeReauth?.open)return
@@ -453,6 +89,8 @@ async function enroll(signal?:AbortSignal){
  let secret=String(data.secret||'')
  let uri=String(data.uri||'')
  if(!secret||!uri)throw Error(t('无法获取验证器绑定信息，请重试。|Unable to start authenticator enrollment. Please retry.|認証アプリの登録情報を取得できません。再試行してください。'))
+ const {renderQR}=await lazyChunk(()=>import('./qr'))
+ if(signal?.aborted)return
  const qrSlot=h('div','qrBox')
  const svg=renderQR(uri,t('二次验证绑定二维码|Two-step verification setup QR code|二段階認証セットアップ用QRコード'))
  if(svg){
@@ -532,6 +170,11 @@ async function rotateAuthenticator(user:User,signal?:AbortSignal){
   throw Error(t('无法获取新验证器绑定信息，原有验证器保持不变，请重试。|Unable to start authenticator switch. Your existing authenticator is unchanged; please retry.|新しい認証アプリの登録情報を取得できませんでした。現在の認証アプリは維持されています。再試行してください。'))
  }
  let confirmed=false
+ const {renderQR}=await lazyChunk(()=>import('./qr'))
+ if(signal?.aborted){
+  void del('/totp/rotate').catch(()=>{})
+  return
+ }
  const qrSlot=h('div','qrBox')
  const svg=renderQR(uri,t('新验证器绑定二维码|New authenticator setup QR code|新しい認証アプリ設定用QRコード'))
  if(svg){
@@ -1446,7 +1089,7 @@ function spaceView(user:User,signal?:AbortSignal){
  return box
 }
 export function account(page:string,signal?:AbortSignal){
- if(page==='devices'||page==='connections')return connections(page)
+ if(page==='devices'||page==='connections')return lazyMount(async ()=>(await lazyChunk(()=>import('./access'))).connections(page),signal)
  const box=div(),user=state.user!
  if(page==='verify')return verifyEmailView(user,signal)
  if(page==='notifications')return notificationsView(user,signal)

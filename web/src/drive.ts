@@ -7,12 +7,15 @@ import {
   h, div, row, card, btn, link, go, form, input, select,
   field, img, title, hint, t, lang, state, toast, actionToast, fail, message, load, modal,
   ask, facts, date, size, footer, pref, prefs, labels,
-  save, remove, retry, closeText, empty, refresh, type Action
+  save, remove, retry, closeText, empty, refresh,
+  views, category, downloadText, lazyChunk, type Action
 } from './ui'
 
-import {pick, enqueue} from './upload'
-import {preview, share, category, downloadText} from './media'
-export const views:Data={files:'我的文件|My files|マイファイル',recent:'最近|Recent|最近',favorites:'收藏|Favorites|お気に入り',shared:'与我共享|Shared with me|共有された項目',links:'我的分享|My links|共有リンク',images:'图片|Images|画像',videos:'视频|Videos|動画',audio:'音乐|Music|音楽',documents:'文档|Documents|文書',archives:'压缩包|Archives|圧縮ファイル',trash:labels.trash,space:'空间分析|Storage|ストレージ'}
+export {views}
+const openPreview=(x:Entry,all:Entry[])=>{void lazyChunk(()=>import('./media')).then(m=>m.preview(x,all)).catch(fail)}
+const openShare=(x:Entry)=>{void lazyChunk(()=>import('./media')).then(m=>m.share(x)).catch(fail)}
+const pickFiles=(parent:string)=>{void lazyChunk(()=>import('./upload')).then(m=>m.pick(parent)).catch(fail)}
+const enqueueFiles=(parent:string,batch:File[])=>{void lazyChunk(()=>import('./upload')).then(m=>m.enqueue(parent,batch)).catch(fail)}
 const newFolder='新建文件夹|New folder|新規フォルダ',rename='重命名|Rename|名前変更',restore='还原|Restore|復元',purge='彻底删除|Delete forever|完全に削除',detail='详情|Details|詳細',shareText='分享|Share|共有',move='移动到|Move to|移動先',duplicate='复制到|Copy to|コピー先',activityLabel='活动|Activity|履歴'
 const readOnlyDirText='当前共享文件夹为只读，无法新建、上传或修改。|This shared folder is read-only; creating, uploading, and modifying are disabled.|この共有フォルダは読み取り専用のため、作成・アップロード・変更はできません。'
 const openFolder=(key='')=>go('files/'+id(key))
@@ -259,7 +262,7 @@ function versions(x:Entry){
  return data.length?data.map(v=>{
  const key=v.id||v.versionId,pathV=path+'/'+id(key)
  const act=(label:string,fn:Action)=>btn(label,()=>ask(label,x.name,async()=>{await fn();d.close();await refresh()}))
- return card(facts(v),row(btn('预览|Preview|プレビュー',()=>preview({...x,previewVersion:key},[])),btn(downloadText,()=>download(content(x,'download')+query({versionId:key}),x.name)),act(restore,()=>post(pathV+'/restore')),act(remove,()=>del(pathV))))
+ return card(facts(v),row(btn('预览|Preview|プレビュー',()=>openPreview({...x,previewVersion:key},[])),btn(downloadText,()=>download(content(x,'download')+query({versionId:key}),x.name)),act(restore,()=>post(pathV+'/restore')),act(remove,()=>del(pathV))))
  }):[hint(empty)]
  })
 }
@@ -339,7 +342,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const savePref=(k:string,v:string)=>prefs({[k]:v}).catch(fail)
  filter.placeholder=t('筛选当前列表|Filter this list|一覧を絞り込む')
  const root=t(search?'搜索结果|Results|検索結果':page==='large'?'大文件|Large files|大容量ファイル':page==='other'?'其他文件|Other files|その他のファイル':views[page])
- function open(x:Entry){if(trash){menu(x);return}if(x.kind==='folder')openFolder(x.id);else preview(x,visible.filter(y=>y.kind==='file'))}
+ function open(x:Entry){if(trash){menu(x);return}if(x.kind==='folder')openFolder(x.id);else openPreview(x,visible.filter(y=>y.kind==='file'))}
  function actions(xs:Entry[],more=false){
  const x=xs[0],one=xs.length===1,path=filePath(x.id),source=one?x.name:xs.length+' '+t('项|items|件')
  const act=async(action:string)=>{
@@ -364,7 +367,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  })))
  }
  if(one&&more)out.unshift(btn('打开|Open|開く',()=>open(x)))
- if(one&&(!x.permission||x.permission==='owner'))out.push(btn(shareText,()=>share(x)))
+ if(one&&(!x.permission||x.permission==='owner'))out.push(btn(shareText,()=>openShare(x)))
  if(one&&writable)out.push(btn(rename,()=>renameItem(x)))
  if(writable&&sameScope)out.push(btn(move,()=>destination(xs,'move',move)))
  out.push(btn(duplicate,()=>destination(xs,'copy',duplicate)),btn(fav?'取消收藏|Unfavorite|解除':views.favorites,()=>act(fav?'unfavorite':'favorite')))
@@ -522,7 +525,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      if(values.some(k=>k===x.id||!items.some(y=>y.id===k)))return
      const dragEntries=items.filter(y=>values.includes(y.id))
      ask(move,x.name,()=>moveItems(dragEntries,x.id,x.name))
-    }else enqueue(x.id,Array.from(e.dataTransfer?.files||[]))
+    }else enqueueFiles(x.id,Array.from(e.dataTransfer?.files||[]))
    }
   }
   el.oncontextmenu=e=>{
@@ -532,7 +535,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   table.append(el)
  })
- if(!visible.length)table.append(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(home&&!items.length?'这里还没有文件|No files yet|ファイルはありません':empty),home&&!items.length&&(isReadOnlyDir()?hint(readOnlyDirText):row(btn('上传文件|Upload files|アップロード',()=>pick(parent),'primary'),btn(newFolder,()=>create(parent),'outline')))))
+ if(!visible.length)table.append(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(home&&!items.length?'这里还没有文件|No files yet|ファイルはありません':empty),home&&!items.length&&(isReadOnlyDir()?hint(readOnlyDirText):row(btn('上传文件|Upload files|アップロード',()=>pickFiles(parent),'primary'),btn(newFolder,()=>create(parent),'outline')))))
  status.textContent=visible.length+' '+t('项|items|件')+' · '+size(visible.reduce((a,x)=>a+Number(x.size||0),0))
  }
  function apply(){
@@ -628,12 +631,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  area.ondrop=e=>{
   e.preventDefault();area.classList.remove('drop')
   if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}
-  enqueue(parent,Array.from(e.dataTransfer?.files||[]))
+  enqueueFiles(parent,Array.from(e.dataTransfer?.files||[]))
  }
  window.addEventListener('paste',e=>{
   if(!e.clipboardData?.files.length||document.querySelector('dialog'))return
   if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}
-  enqueue(parent,Array.from(e.clipboardData.files))
+  enqueueFiles(parent,Array.from(e.clipboardData.files))
  },{signal})
  }
  window.addEventListener('keydown',e=>{

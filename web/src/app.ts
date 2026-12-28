@@ -1,20 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {glyph} from './icons'
-import {siteText, colors, normalizeLangCode, renderPublicSitePage, legalHistorySection, type PageLang} from './pages'
-import {api, post, files, folder, id, base, type Data, type User} from './api'
+import {api, post, files, id, base, type Data, type User} from './api'
 import {
   h, div, row, card, btn, link, go, form, input, select,
   field, title, hint, img, t, lang, state, toast, fail, message, load, modal, size,
-  appearance, logo, brand, footer, pages, remove, back, refresh, userAvatar, syncBrandIcons, syncTheme
+  appearance, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
+  siteText, colors, normalizeLangCode, views, sections, adminPages,
+  clearVerifyReturn, savePostLogin, consumePostLogin, notifSync,
+  hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry, type PageLang
 } from './ui'
-
-import {guest, authScreen} from './auth'
-import {setup, forgetInstallation, hasSetupCompletion, clearSetupCompletion, restoreSetupOutcome} from './setup'
-import {drive, views, create} from './drive'
-import {uploadMenu} from './upload'
-import {publicView, shares} from './media'
-import {account, sections, reauth, clearVerifyReturn, savePostLogin, consumePostLogin, notifSync} from './personal'
-import {admin, adminPages} from './admin'
 
 const management='管理后台|Administration|管理画面',logout='退出登录|Sign out|ログアウト'
 function shell(page:string,arg:string,signal:AbortSignal,scope:string){
@@ -120,7 +114,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  const uploadReadOnlyTitle='当前共享文件夹为只读，无法上传|This shared folder is read-only; uploads are disabled|この共有フォルダは読み取り専用のためアップロードできません'
  const uploadBtn=!isAdmin?btn('↑ 上传|↑ Upload|↑ アップロード',()=>{
   if(folderReadOnly){toast(t(uploadReadOnlyTitle),true);return}
-  uploadMenu(page==='files'?arg:'',()=>create(page==='files'?arg:''))
+  void lazyChunk(()=>import('./upload')).then(um=>um.uploadMenu(page==='files'?arg:'',()=>{void lazyChunk(()=>import('./drive')).then(dm=>dm.create(page==='files'?arg:'')).catch(fail)})).catch(fail)
  },'primary',uploadTitle):null
  if(uploadBtn){
   window.addEventListener('drivefolderstate',ev=>{
@@ -136,16 +130,31 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  const top=h('header','row top',btn('☰',()=>nav.classList.toggle('open'),'mobile icon',views.files),logo(),searchBox,uploadBtn,bell,profileBtn)
  const bottom=h('nav','bottom mobile',...['files','recent','links','settings'].map(k=>link(views[k]||sections[k],k,page===k?'active':'')))
  let body:HTMLElement
- if(isAdmin)body=admin(key,signal)
- else if(page==='links')body=shares(signal)
- else if(Object.hasOwn(sections,page)||page==='space'||page==='verify')body=account(page,signal)
- else if(Object.hasOwn(views,page)||page==='search'||page==='large'||page==='other')return h('main','shell',top,nav,drive(page,arg,signal,scope),bottom)
+ if(isAdmin)body=lazyMount(async s=>(await lazyChunk(()=>import('./admin'))).admin(key,s),signal)
+ else if(page==='links')body=lazyMount(async s=>(await lazyChunk(()=>import('./media'))).shares(s),signal)
+ else if(Object.hasOwn(sections,page)||page==='space'||page==='verify')body=lazyMount(async s=>(await lazyChunk(()=>import('./personal'))).account(page,s),signal)
+ else if(Object.hasOwn(views,page)||page==='search'||page==='large'||page==='other'){
+  const slot=h('section','scroll',h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  const mountDrive=()=>{
+   slot.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+   void lazyChunk(()=>import('./drive')).then(m=>{
+    if(signal.aborted||!slot.isConnected)return
+    slot.replaceWith(m.drive(page,arg,signal,scope))
+   },e=>{
+    if(signal.aborted||!slot.isConnected)return
+    slot.replaceChildren(div(h('div','error',message(e)),row(btn('刷新页面|Refresh page|ページを再読み込み',()=>location.reload(),'primary'),btn(retry,mountDrive,'outline'))))
+   })
+  }
+  mountDrive()
+  return h('main','shell',top,nav,slot,bottom)
+ }
  else body=div(title('页面不存在|Page not found|ページがありません'),link(views.files,'files'))
  const heading=page==='verify'?'验证邮箱|Verify email|メール確認':(items[key]||'')
  return h('main','shell',top,nav,h('section','scroll',div(title(heading),body,footer())),bottom)
 }
 export function mount(root:HTMLElement){
  let ctrl=new AbortController(),ready=false
+ let setupMod:typeof import('./setup')|null=null
  function route(){
  ctrl.abort();ctrl=new AbortController()
  const signal=ctrl.signal
@@ -164,25 +173,28 @@ export function mount(root:HTMLElement){
  const path=location.pathname.slice(base.length)+location.search
  history.replaceState(null,'','/')
  const box=div()
- root.replaceChildren(guest(box))
- void load(box,async()=>{
- try{
- challenge?.remove()
- const result:Record<string,any>=challenge?{challengeId:challenge.content}:await api(path)
- if(result.challengeId)return [title('二次验证|Two-step verification|二段階認証'),form('登录|Sign in|ログイン',async v=>{
- await post('/login/totp',{...v,challengeId:result.challengeId});location.replace('/')
- },field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',input('code'),true))]
- location.replace(result.provider?'/#/settings':'/')
- return []
- }catch(e){return [hint(message(e)),link(back,'login')]}
- })
+ root.replaceChildren(lazyMount(async ()=>{
+  const {guest}=await lazyChunk(()=>import('./auth'))
+  void load(box,async()=>{
+  try{
+  challenge?.remove()
+  const result:Record<string,any>=challenge?{challengeId:challenge.content}:await api(path)
+  if(result.challengeId)return [title('二次验证|Two-step verification|二段階認証'),form('登录|Sign in|ログイン',async v=>{
+  await post('/login/totp',{...v,challengeId:result.challengeId});location.replace('/')
+  },field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',input('code'),true))]
+  location.replace(result.provider?'/#/settings':'/')
+  return []
+  }catch(e){return [hint(message(e)),link(back,'login')]}
+  })
+  return guest(box)
+ },signal))
  return
  }
  if(page==='login'&&arg==='code')page='code'
  if(page==='d'){location.replace(base+'/d/'+id(arg));return}
  if(page==='s'||page==='public'){
  const shell=card()
- const render=()=>shell.replaceChildren(logo(),appearance(),publicView(arg),footer())
+ const render=()=>shell.replaceChildren(logo(),appearance(),lazyMount(async ()=>(await lazyChunk(()=>import('./media'))).publicView(arg),signal),footer())
  root.replaceChildren(h('main','center',shell))
  void api('/site').then(site=>{state.site=site;colors();syncBrandIcons()}).catch(fail).finally(render)
  return
@@ -191,6 +203,7 @@ export function mount(root:HTMLElement){
  const text=div(),shellCard=card(),bar=row()
  let readLang:PageLang=normalizeLangCode(lang())
  let pageData:Data|null=null,unavailable=false
+ let pagesMod:typeof import('./pages')|null=null
  const langBtns:Record<PageLang,HTMLButtonElement>={
   zh:btn('简体中文',()=>switchRead('zh'),'outline'),
   en:btn('English',()=>switchRead('en'),'outline'),
@@ -201,12 +214,13 @@ export function mount(root:HTMLElement){
    langBtns[l].className=readLang===l?'primary':'outline'
    langBtns[l].setAttribute('aria-pressed',String(readLang===l))
   }
-  const rendered=renderPublicSitePage(page,pageData||{slug:page,published:false,operatorConfigured:false},readLang,{unavailable})
-  const hist=unavailable?null:legalHistorySection(page,pageData,()=>readLang,signal)
+  if(!pagesMod)return h('div','loading',t('加载中…|Loading…|読み込み中…'))
+  const rendered=pagesMod.renderPublicSitePage(page,pageData||{slug:page,published:false,operatorConfigured:false},readLang,{unavailable})
+  const hist=unavailable?null:pagesMod.legalHistorySection(page,pageData,()=>readLang,signal)
   text.replaceChildren(rendered.el,...(hist?[hist]:[]))
   return rendered.el
  }
- const switchRead=(next:PageLang)=>{readLang=next;renderPage()}
+ const switchRead=(next:PageLang)=>{readLang=next;if(pagesMod)renderPage()}
  const readLangBar=h('div','row legalLangBar',h('small','muted',t('页内阅读语言（仅影响本页，不改界面语言）：|Reading language (this page only): |このページの表示言語（UI設定は変更しません）：')),langBtns.zh,langBtns.en,langBtns.ja)
  const mountShell=()=>{
   bar.replaceChildren(logo(),appearance())
@@ -215,6 +229,8 @@ export function mount(root:HTMLElement){
  root.replaceChildren(h('main','center',shellCard))
  mountShell()
  void load(text,async()=>{
+  pagesMod=await lazyChunk(()=>import('./pages'))
+  if(signal.aborted)return []
   if(!state.site?.siteName){
    try{
     const s=await api('/site')
@@ -239,7 +255,16 @@ export function mount(root:HTMLElement){
  const [site,me]=await Promise.all([api('/setup'),api<User>('/me').catch(e=>{if(e.status===401)return undefined;throw e})])
  if(signal.aborted)return []
  state.site=site;state.user=me;ready=true
- if(state.site.installed){forgetInstallation();restoreSetupOutcome()}
+ if(state.site.installed){
+  clearSetupDraftStorage()
+  if(setupMod||hasSetupOutcomeHint()){
+   const sm=setupMod||await lazyChunk(()=>import('./setup'))
+   setupMod=sm
+   if(signal.aborted)return []
+   sm.forgetInstallation()
+   sm.restoreSetupOutcome()
+  }
+ }
  syncTheme()
  queueMicrotask(route)
  return [h('span')]
@@ -253,13 +278,22 @@ export function mount(root:HTMLElement){
  const banner=modal('网站公告|Announcement|お知らせ',h('p','wrap',notice))
  banner.addEventListener('close',()=>sessionStorage.setItem('drive.notice',notice))
  }
- if(hasSetupCompletion()){
-  if(!rawHash||page==='setup'){root.replaceChildren(setup('',signal));return}
-  clearSetupCompletion()
+ if(setupMod?.hasSetupCompletion()){
+  if(!rawHash||page==='setup'){root.replaceChildren(setupMod.setup('',signal));return}
+  setupMod.clearSetupCompletion()
  }
- if(state.site.installed===false||page==='setup'&&!state.site.installed){notifSync.stop();root.replaceChildren(setup(page==='setup'?arg:'',signal));return}
+ if(state.site.installed===false||page==='setup'&&!state.site.installed){
+  notifSync.stop()
+  root.replaceChildren(lazyMount(async s=>{
+   const sm=setupMod||await lazyChunk(()=>import('./setup'))
+   setupMod=sm
+   return sm.setup(page==='setup'?arg:'',s)
+  },signal))
+  return
+ }
  if(page==='setup'){
-  forgetInstallation()
+  setupMod?.forgetInstallation()
+  clearSetupDraftStorage()
   if(location.search||location.hash.includes('?'))history.replaceState(null,'','/setup')
   const exitHome=()=>{
    if(location.pathname!=='/'||location.search)history.replaceState(null,'','/')
@@ -277,25 +311,25 @@ export function mount(root:HTMLElement){
   return
  }
  if(!state.user&&page==='verify'){
- root.replaceChildren(guest(
+ root.replaceChildren(lazyMount(async ()=>(await lazyChunk(()=>import('./auth'))).guest(
   title('验证邮箱|Verify email|メール確認'),
   h('p','envNotice wrap',t('当前未登录。验证或更换邮箱须先登录对应账号，并通过近期身份验证。登录后将自动返回验证页面。|You are not signed in. Sign in to your account first to verify or change your email (recent authentication is required). You will return here after signing in.|ログインしていません。メールアドレスの確認・変更にはログインと直近の本人確認が必要です。ログイン後にこのページへ戻ります。')),
   row(
    btn('前往登录|Sign in|ログインへ',()=>{savePostLogin('verify');go('login')},'primary'),
    link(back,'login','outline')
   )
- ))
+ ),signal))
  return
  }
  if(!state.user||page==='reset'||page==='invite'){
  notifSync.stop()
- root.replaceChildren(authScreen(page,arg,async()=>{
+ root.replaceChildren(lazyMount(async s=>(await lazyChunk(()=>import('./auth'))).authScreen(page,arg,async()=>{
  ready=false;state.user=undefined
  const dest=consumePostLogin()
  if(dest)go(dest)
  else if(['login','forgot','code','register','reset','invite'].includes(page))go('files')
  else route()
- },signal));return
+ },s),signal));return
  }
  notifSync.ensure(state.user.id,state.user.role||'user')
  if(page==='admin'&&!Object.hasOwn(adminPages,arg))arg='dashboard'
@@ -313,10 +347,11 @@ export function mount(root:HTMLElement){
  syncTheme();ready=false;route()
  }}
  const online=()=>toast(t(navigator.onLine?'已连接|Online|オンライン':'网络已断开|Offline|オフライン'))
+ const onReauth=()=>{void lazyChunk(()=>import('./personal')).then(m=>m.reauth()).catch(fail)}
  window.addEventListener('hashchange',route)
  window.addEventListener('expired',expired)
  window.addEventListener('online',online);window.addEventListener('offline',online)
- window.addEventListener('reauth',reauth)
+ window.addEventListener('reauth',onReauth)
  route()
- return ()=>{notifSync.stop();window.removeEventListener('themechange',colors);ctrl.abort();window.removeEventListener('hashchange',route);window.removeEventListener('expired',expired);window.removeEventListener('reauth',reauth);window.removeEventListener('online',online);window.removeEventListener('offline',online)}
+ return ()=>{notifSync.stop();window.removeEventListener('themechange',colors);ctrl.abort();window.removeEventListener('hashchange',route);window.removeEventListener('expired',expired);window.removeEventListener('reauth',onReauth);window.removeEventListener('online',online);window.removeEventListener('offline',online)}
 }

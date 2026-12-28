@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {h, lang, pref, state, t, img, field, input, div, row, card, title, btn, hint, modal, ask, fail, message, refresh, brand, link, date, pages, defaultBrandLogo, defaultFavicon, safeAssetURL, siteLogoSrc, syncBrandIcons, type Child} from './ui'
+import {h, lang, pref, state, t, img, field, input, div, row, card, title, btn, hint, modal, ask, fail, message, refresh, brand, link, date, pages, defaultBrandLogo, defaultFavicon, safeAssetURL, siteLogoSrc, syncBrandIcons, normalizeLangCode, siteText, colors, type PageLang, type Child} from './ui'
 import {api, del, response, type Data} from './api'
 
-export type PageLang='zh'|'en'|'ja'
-export function normalizeLangCode(raw:unknown):PageLang{
- const s=String(raw||'').toLowerCase()
- if(s.startsWith('en'))return 'en'
- if(s.startsWith('ja'))return 'ja'
- return 'zh'
-}
+export {normalizeLangCode, siteText, colors, type PageLang}
 function pickLang(l:PageLang,s:string){
  const parts=s.split('|')
  return parts.length===3?parts[l==='en'?1:l==='ja'?2:0]:s
@@ -92,16 +86,6 @@ export function markdownWithStats(source:string,contentLang?:PageLang,vars?:Reco
 }
 export function markdown(source:string,contentLang?:PageLang){
  return markdownWithStats(source,contentLang).el
-}
-export function siteText(k:string){
- const v=state.site[k]
- if(typeof v==='string')return v
- if(!v||typeof v!=='object')return ''
- const fb=normalizeLangCode(state.site?.locale)
- for(const l of [normalizeLangCode(lang()),fb,'zh','en','ja'] as PageLang[]){
-  if(v[l])return String(v[l])
- }
- return ''
 }
 export function resolveLocalizedPage(data:Data,readLang:PageLang){
  const titles=(data.titles&&typeof data.titles==='object'?data.titles:{}) as Data
@@ -564,18 +548,6 @@ export function openLegalModal(
   if(!dlg.open)return
   pageData={slug,published:false,operatorConfigured:false};unavailable=true;render()
  })
-}
-export function colors(){
- const html=document.documentElement
- const primary=state.site.primary
- const custom=pref('scheme','sakura')==='custom'&&/^#[a-f0-9]{6}$/i.test(primary)
- for(const name of ['primary','on-primary','brand','focus'])html.style.removeProperty('--'+name)
- if(!custom)return
- const rgb=[1,3,5].map(i=>parseInt(primary.slice(i,i+2),16))
- const light=html.dataset.mode==='light'
- const lum=()=>rgb.reduce((v,n,i)=>v+[.2126,.7152,.0722][i]*(n/255<=.04045?n/3294.6:((n/255+.055)/1.055)**2.4),0)
- while(light?lum()>.14:lum()<.42)for(let i=0;i<3;i++)rgb[i]=Math.max(0,Math.min(255,rgb[i]+(light?-4:4)))
- for(const name of ['primary','brand','focus'])html.style.setProperty('--'+name,'rgb('+rgb.join(',')+')')
 }
 export function branding(values:Data){
  const primary=input('primary','color',values.primary||'#b23f73')

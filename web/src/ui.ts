@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {ApiError, patch, type Data, type User} from './api'
+import {ApiError, api, base, id, patch, type Data, type Entry, type User} from './api'
 export const state:{user?:User;site:Data;refresh:()=>void}={site:{},refresh:()=>{}}
 export const lang=()=>document.documentElement.lang.slice(0,2)
 export const t=(s:string)=>{
@@ -355,3 +355,451 @@ export async function copyStrict(s:string,okText='已复制|Copied|コピーし�
 }
 export async function copy(s:string){await copyStrict(s)}
 export const refresh=async()=>{state.refresh();toast(t(done))}
+
+export type PageLang='zh'|'en'|'ja'
+export type ProxyDiagSummary={failCount:number; failedNames:string[]}
+export function normalizeLangCode(raw:unknown):PageLang{
+ const s=String(raw||'').toLowerCase()
+ if(s.startsWith('en'))return 'en'
+ if(s.startsWith('ja'))return 'ja'
+ return 'zh'
+}
+export function siteText(k:string){
+ const v=state.site[k]
+ if(typeof v==='string')return v
+ if(!v||typeof v!=='object')return ''
+ const fb=normalizeLangCode(state.site?.locale)
+ for(const l of [normalizeLangCode(lang()),fb,'zh','en','ja'] as PageLang[]){
+  if(v[l])return String(v[l])
+ }
+ return ''
+}
+export function colors(){
+ const html=document.documentElement
+ const primary=state.site.primary
+ const custom=pref('scheme','sakura')==='custom'&&/^#[a-f0-9]{6}$/i.test(primary)
+ for(const name of ['primary','on-primary','brand','focus'])html.style.removeProperty('--'+name)
+ if(!custom)return
+ const rgb=[1,3,5].map(i=>parseInt(primary.slice(i,i+2),16))
+ const light=html.dataset.mode==='light'
+ const lum=()=>rgb.reduce((v,n,i)=>v+[.2126,.7152,.0722][i]*(n/255<=.04045?n/3294.6:((n/255+.055)/1.055)**2.4),0)
+ while(light?lum()>.14:lum()<.42)for(let i=0;i<3;i++)rgb[i]=Math.max(0,Math.min(255,rgb[i]+(light?-4:4)))
+ for(const name of ['primary','brand','focus'])html.style.setProperty('--'+name,'rgb('+rgb.join(',')+')')
+}
+export const views:Data={files:'我的文件|My files|マイファイル',recent:'最近|Recent|最近',favorites:'收藏|Favorites|お気に入り',shared:'与我共享|Shared with me|共有された項目',links:'我的分享|My links|共有リンク',images:'图片|Images|画像',videos:'视频|Videos|動画',audio:'音乐|Music|音楽',documents:'文档|Documents|文書',archives:'压缩包|Archives|圧縮ファイル',trash:labels.trash,space:'空间分析|Storage|ストレージ'}
+export const sections:Data={settings:'个人设置|Settings|個人設定',notifications:'通知中心|Notifications|通知',uploads:'上传记录|Transfers|転送',devices:'设备访问|Device access|デバイス',connections:'外部存储|External storage|外部ストレージ'}
+export const adminPages:Data={dashboard:'仪表盘|Dashboard|ダッシュボード',users:'用户与配额|Users and quotas|ユーザーと容量',links:'分享与流量|Link traffic|共有と転送',auth:'登录与账号|Sign-in policy|ログイン設定',captcha:'人机验证|Verification|認証',storage:'存储与灾备|Storage and recovery|ストレージと復旧',media:'媒体与预览|Media and preview|メディア',site:'站点与代理|Site and proxy|サイトとプロキシ',audit:'审计日志|Audit log|監査ログ',history:'设置历史|Settings history|変更履歴',performance:'性能与硬件|Hardware|ハードウェア',providers:'快捷登录|Identity providers|外部ログイン',smtp:'邮件|Email|メール',access:'设备与外部存储|Devices and storage|デバイスと外部ストレージ',jobs:'后台任务|Jobs|タスク',pools:'存储池|Storage pools|ストレージプール',invites:'邀请|Invites|招待',pages:'站点页面|Site pages|サイトページ'}
+export const downloadText='下载|Download|ダウンロード'
+export function category(x:Entry){
+ if(x.kind==='folder')return 'folder'
+ const parts=x.name.toLowerCase().split('.')
+ if(parts.length<2)return 'other'
+ const ext=parts.pop()!
+ for(const [k,v] of Object.entries({
+  image:'jpg jpeg png gif webp avif bmp',
+  audio:'mp3 ogg m4a wav flac aac',
+  video:'mov mp4 webm m4v mkv avi',
+  office:'doc docx ppt pptx xls xlsx odt ods odp rtf',
+  pdf:'pdf',
+  zip:'zip tar gz rar 7z',
+  text:'txt md csv json log css html xml js go py yaml yml srt svg ts'
+ }))if(v.split(' ').includes(ext))return k
+ return 'other'
+}
+const verifyReturnKey='drive.verify.return',postLoginKey='drive.postLogin'
+const safeInternalRoute=(p:string)=>/^(settings|files|notifications|space|links|recent|favorites|trash|shared|uploads|verify)$/.test(p)?p:''
+export function saveVerifyReturn(path='settings'){
+ const safe=safeInternalRoute(path)||'settings'
+ try{sessionStorage.setItem(verifyReturnKey,safe)}catch{}
+}
+export function readVerifyReturn(){
+ try{return safeInternalRoute(sessionStorage.getItem(verifyReturnKey)||'')||'settings'}catch{return 'settings'}
+}
+export function clearVerifyReturn(){
+ try{sessionStorage.removeItem(verifyReturnKey)}catch{}
+}
+export function savePostLogin(path:string){
+ const safe=safeInternalRoute(path)
+ if(!safe)return
+ try{sessionStorage.setItem(postLoginKey,safe)}catch{}
+}
+export function consumePostLogin(){
+ try{
+  const raw=sessionStorage.getItem(postLoginKey)||''
+  sessionStorage.removeItem(postLoginKey)
+  return safeInternalRoute(raw)
+ }catch{return ''}
+}
+const setupDraftSlot='drive.setup.v1',setupOutcomeSlot='drive.setup.outcome.v1',setupProxyWarnSlot='drive.setup.proxy.v1'
+export function hasSetupOutcomeHint(){
+ try{return Boolean(sessionStorage.getItem(setupOutcomeSlot))}catch{return false}
+}
+export function clearSetupDraftStorage(){
+ try{sessionStorage.removeItem(setupDraftSlot)}catch{}
+}
+export function saveProxyWarn(summary:ProxyDiagSummary){
+ try{
+  if(summary.failCount>0)sessionStorage.setItem(setupProxyWarnSlot,JSON.stringify({failCount:summary.failCount,failedNames:summary.failedNames.slice(0,12),ts:Date.now()}))
+  else sessionStorage.removeItem(setupProxyWarnSlot)
+ }catch{}
+}
+export function readProxyWarn():ProxyDiagSummary|null{
+ let raw:string|null=null
+ try{raw=sessionStorage.getItem(setupProxyWarnSlot)}catch{return null}
+ if(!raw)return null
+ try{
+  const parsed=JSON.parse(raw)
+  if(!parsed||typeof parsed.failCount!=='number'||parsed.failCount<=0||!Array.isArray(parsed.failedNames)){
+   try{sessionStorage.removeItem(setupProxyWarnSlot)}catch{}
+   return null
+  }
+  return {failCount:parsed.failCount,failedNames:parsed.failedNames.map(String)}
+ }catch{
+  try{sessionStorage.removeItem(setupProxyWarnSlot)}catch{}
+  return null
+ }
+}
+export function clearProxyWarn(){
+ try{sessionStorage.removeItem(setupProxyWarnSlot)}catch{}
+}
+export function lazyChunk<T>(loader:()=>Promise<T>):Promise<T>{
+ return loader().catch(()=>{
+  throw Error(t('网站已更新或页面脚本加载失败，请刷新页面后重试。|The site was updated or a page script failed to load. Please refresh the page.|サイトが更新されたか、スクリプトの読み込みに失敗しました。ページを再読み込みしてください。'))
+ })
+}
+export function lazyMount(loader:(signal?:AbortSignal)=>Promise<HTMLElement>,signal?:AbortSignal){
+ const box=div(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+ const run=()=>{
+  box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  void loader(signal).then(el=>{
+   if(signal?.aborted)return
+   box.replaceChildren(el)
+  },e=>{
+   if(signal?.aborted)return
+   box.replaceChildren(
+    h('div','error',message(e)),
+    row(btn('刷新页面|Refresh page|ページを再読み込み',()=>location.reload(),'primary'),btn(retry,run,'outline'))
+   )
+  })
+ }
+ run()
+ return box
+}
+export function notifyUnreadChanged(uid:string,unread:number,extra?:{type?:'read'|'read_all'|'sync';itemId?:string;refreshList?:boolean;source?:'local'|'sse'|'tab'|'poll'}){
+ if(!uid||state.user?.id!==uid)return
+ const clean=Number.isFinite(unread)&&unread>0?Math.floor(unread):0
+ state.user.unreadNotifications=clean
+ window.dispatchEvent(new CustomEvent('notificationschanged',{detail:{uid,unread:clean,...extra}}))
+}
+export type NotifSyncMode='idle'|'sse'|'polling'|'reconnecting'
+const notifChannelName='untitleddrive.notifications.v1'
+const notifStorageKey='drive.notif.sync.v1'
+const notifTabId=Math.random().toString(36).slice(2)+Date.now().toString(36)
+const sseBackoffMs=[2000,5000,10000,20000,30000]
+const pollFallbackMs=30000
+interface NotifCrossTabMessage{
+ uid:string
+ tabId:string
+ type:'read'|'read_all'|'sync'|'logout'
+ unread?:number
+ itemId?:string
+ ts:number
+}
+function createNotificationSync(){
+ let activeUid=''
+ let activeRole=''
+ let mode:NotifSyncMode='idle'
+ let es:EventSource|null=null
+ let bc:BroadcastChannel|null=null
+ let reconnectTimer=0
+ let pollTimer=0
+ let coalesceTimer=0
+ let failCount=0
+ let lastKnownId=''
+ let wasDisconnected=false
+ let checkingAuth=false
+ let listenersBound=false
+
+ const setMode=(next:NotifSyncMode)=>{
+  if(mode===next)return
+  mode=next
+  window.dispatchEvent(new CustomEvent('notificationssyncstate',{detail:{uid:activeUid,mode}}))
+ }
+ const clearTimers=()=>{
+  if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=0}
+  if(pollTimer){clearInterval(pollTimer);pollTimer=0}
+  if(coalesceTimer){clearTimeout(coalesceTimer);coalesceTimer=0}
+ }
+ const closeES=()=>{
+  if(es){try{es.close()}catch{};es=null}
+ }
+ const dispatchRefresh=(uid:string,source:'sse'|'tab'|'poll',unread?:number)=>{
+  if(!uid||uid!==activeUid||state.user?.id!==uid)return
+  if(typeof unread==='number'&&Number.isFinite(unread)){
+   notifyUnreadChanged(uid,unread,{refreshList:true,source})
+  }else{
+   window.dispatchEvent(new CustomEvent('notificationschanged',{detail:{uid,sync:true,refreshList:true,source}}))
+  }
+ }
+ const scheduleCoalescedRefresh=(uid:string,source:'sse'|'poll')=>{
+  if(!uid||uid!==activeUid||state.user?.id!==uid)return
+  if(coalesceTimer)return
+  coalesceTimer=window.setTimeout(()=>{
+   coalesceTimer=0
+   dispatchRefresh(uid,source)
+  },250)
+ }
+ const verifyAuthAndSession=async(expectedUid:string,expectedRole:string)=>{
+  if(checkingAuth||!expectedUid||expectedUid!==activeUid)return
+  checkingAuth=true
+  try{
+   const fresh=await api<User>('/me')
+   if(expectedUid!==activeUid)return
+   if(fresh.id!==expectedUid||fresh.role!==expectedRole){
+    stop()
+    state.user=fresh
+    state.refresh()
+    return
+   }
+   if(typeof fresh.unreadNotifications==='number')notifyUnreadChanged(expectedUid,fresh.unreadNotifications)
+  }catch(e){
+   if(e instanceof ApiError&&e.status===401){
+    stop()
+    window.dispatchEvent(new Event('expired'))
+   }
+  }finally{
+   checkingAuth=false
+  }
+ }
+ const probeUnreadOnce=async(expectedUid:string,refreshList:boolean):Promise<boolean>=>{
+  if(!expectedUid||expectedUid!==activeUid||state.user?.id!==expectedUid)return false
+  try{
+   const r=await api('/notifications?limit=1')
+   if(expectedUid!==activeUid||state.user?.id!==expectedUid)return false
+   const items:Data[]=Array.isArray(r.items)?r.items:[]
+   const topId=items[0]?.id?String(items[0].id):''
+   const changed=Boolean(topId&&topId!==lastKnownId)
+   if(topId&&/^\d+$/.test(topId))lastKnownId=topId
+   if(typeof r.unread==='number'){
+    if(refreshList||changed)notifyUnreadChanged(expectedUid,r.unread,{refreshList:true,source:'poll'})
+    else notifyUnreadChanged(expectedUid,r.unread,{source:'poll'})
+   }
+   return true
+  }catch(e){
+   if(e instanceof ApiError&&e.status===401){
+    stop()
+    return false
+   }
+   return false
+  }
+ }
+ const startPolling=()=>{
+  if(!activeUid||pollTimer)return
+  if(mode!=='reconnecting')setMode('polling')
+  pollTimer=window.setInterval(()=>{
+   if(!activeUid||document.hidden||navigator.onLine===false)return
+   void probeUnreadOnce(activeUid,false)
+  },pollFallbackMs)
+ }
+ const stopPolling=()=>{
+  if(pollTimer){clearInterval(pollTimer);pollTimer=0}
+ }
+ const scheduleReconnect=()=>{
+  if(!activeUid||reconnectTimer)return
+  const delay=sseBackoffMs[Math.min(failCount,sseBackoffMs.length-1)]
+  failCount=Math.min(failCount+1,sseBackoffMs.length)
+  reconnectTimer=window.setTimeout(()=>{
+   reconnectTimer=0
+   if(!activeUid)return
+   if(navigator.onLine===false){scheduleReconnect();return}
+   connectSSE()
+  },delay)
+ }
+ const connectSSE=()=>{
+  if(!activeUid)return
+  if(typeof EventSource==='undefined'){
+   startPolling()
+   return
+  }
+  closeES()
+  const myUid=activeUid
+  const myRole=activeRole
+  const url=base+'/notifications/stream'+(lastKnownId?'?after='+id(lastKnownId):'')
+  let stream:EventSource
+  try{
+   stream=new EventSource(url,{withCredentials:true})
+  }catch{
+   startPolling()
+   return
+  }
+  es=stream
+  stream.addEventListener('ready',ev=>{
+   if(es!==stream||activeUid!==myUid||state.user?.id!==myUid){try{stream.close()}catch{};return}
+   let d:Data={}
+   try{d=JSON.parse((ev as MessageEvent).data||'{}')}catch{return}
+   if(d.uid&&String(d.uid)!==myUid)return
+   if(d.role&&state.user?.role&&String(d.role)!==state.user.role){
+    closeES()
+    void verifyAuthAndSession(myUid,myRole)
+    return
+   }
+   const prevId=lastKnownId
+   const nextId=typeof d.latestId==='string'&&/^\d+$/.test(d.latestId)&&d.latestId!=='0'?d.latestId:''
+   if(nextId)lastKnownId=nextId
+   const needCatchUp=wasDisconnected||d.missed===true||Boolean(prevId&&nextId&&nextId!==prevId)
+   wasDisconnected=false
+   failCount=0
+   stopPolling()
+   setMode('sse')
+   if(typeof d.unread==='number'){
+    notifyUnreadChanged(myUid,d.unread,{refreshList:needCatchUp,source:'sse'})
+   }else if(needCatchUp){
+    dispatchRefresh(myUid,'sse')
+   }
+  })
+  stream.addEventListener('notification',ev=>{
+   if(es!==stream||activeUid!==myUid||state.user?.id!==myUid)return
+   let d:Data={}
+   try{d=JSON.parse((ev as MessageEvent).data||'{}')}catch{return}
+   if(d.uid&&String(d.uid)!==myUid)return
+   if(typeof d.latestId==='string'&&/^\d+$/.test(d.latestId)&&d.latestId!=='0'){
+    lastKnownId=d.latestId
+   }
+   if(d.reason==='read'&&typeof d.unread==='number'){
+    notifyUnreadChanged(myUid,d.unread,{refreshList:true,source:'sse'})
+    return
+   }
+   scheduleCoalescedRefresh(myUid,'sse')
+  })
+  stream.addEventListener('auth_invalid',()=>{
+   if(es!==stream)return
+   closeES()
+   clearTimers()
+   setMode('idle')
+   void verifyAuthAndSession(myUid,myRole)
+  })
+  stream.onerror=()=>{
+   if(es!==stream)return
+   closeES()
+   if(activeUid!==myUid||state.user?.id!==myUid)return
+   wasDisconnected=true
+   setMode('reconnecting')
+   void probeUnreadOnce(myUid,false).then(ok=>{
+    if(activeUid!==myUid||state.user?.id!==myUid)return
+    if(!ok&&!activeUid)return
+    startPolling()
+    scheduleReconnect()
+   })
+  }
+ }
+ const handleCrossTab=(raw:unknown)=>{
+  if(!raw||typeof raw!=='object')return
+  const msg=raw as Partial<NotifCrossTabMessage>
+  if(!msg.uid||msg.tabId===notifTabId)return
+  if(!activeUid||msg.uid!==activeUid||state.user?.id!==activeUid)return
+  if(msg.type==='logout'){
+   closeES()
+   clearTimers()
+   setMode('idle')
+   void verifyAuthAndSession(activeUid,activeRole)
+   return
+  }
+  if((msg.type==='read'||msg.type==='read_all')&&typeof msg.unread==='number'){
+   notifyUnreadChanged(activeUid,msg.unread,{type:msg.type,itemId:msg.itemId,source:'tab'})
+   return
+  }
+  if(msg.type==='sync'){
+   dispatchRefresh(activeUid,'tab',typeof msg.unread==='number'?msg.unread:undefined)
+  }
+ }
+ const onStorage=(ev:StorageEvent)=>{
+  if(ev.key!==notifStorageKey||!ev.newValue)return
+  try{handleCrossTab(JSON.parse(ev.newValue))}catch{}
+ }
+ const onVisibility=()=>{
+  if(document.hidden||!activeUid||state.user?.id!==activeUid)return
+  if(!es&&typeof EventSource!=='undefined'){
+   if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=0}
+   connectSSE()
+  }else if(!es){
+   void probeUnreadOnce(activeUid,true)
+  }
+ }
+ const onOnline=()=>{
+  if(!activeUid||state.user?.id!==activeUid)return
+  if(!es&&typeof EventSource!=='undefined'){
+   if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=0}
+   failCount=0
+   connectSSE()
+  }else{
+   void probeUnreadOnce(activeUid,true)
+  }
+ }
+ const bindGlobalListeners=()=>{
+  if(listenersBound)return
+  listenersBound=true
+  window.addEventListener('storage',onStorage)
+  document.addEventListener('visibilitychange',onVisibility)
+  window.addEventListener('online',onOnline)
+  if(typeof BroadcastChannel!=='undefined'){
+   try{
+    bc=new BroadcastChannel(notifChannelName)
+    bc.onmessage=ev=>handleCrossTab(ev.data)
+   }catch{bc=null}
+  }
+ }
+ const unbindGlobalListeners=()=>{
+  if(!listenersBound)return
+  listenersBound=false
+  window.removeEventListener('storage',onStorage)
+  document.removeEventListener('visibilitychange',onVisibility)
+  window.removeEventListener('online',onOnline)
+  if(bc){try{bc.close()}catch{};bc=null}
+ }
+ const emitCrossTab=(msg:NotifCrossTabMessage)=>{
+  if(bc){
+   try{bc.postMessage(msg);return}catch{}
+  }
+  try{
+   localStorage.setItem(notifStorageKey,JSON.stringify(msg))
+   localStorage.removeItem(notifStorageKey)
+  }catch{}
+ }
+ const stop=()=>{
+  closeES()
+  clearTimers()
+  unbindGlobalListeners()
+  activeUid=''
+  activeRole=''
+  lastKnownId=''
+  failCount=0
+  wasDisconnected=false
+  checkingAuth=false
+  setMode('idle')
+ }
+ return {
+  ensure(uid:string,role:string){
+   if(!uid){stop();return}
+   if(activeUid===uid&&activeRole===role){
+    if(!es&&!pollTimer&&!reconnectTimer)connectSSE()
+    return
+   }
+   stop()
+   activeUid=uid
+   activeRole=role
+   bindGlobalListeners()
+   connectSSE()
+  },
+  stop,
+  getMode():NotifSyncMode{return mode},
+  broadcastRead(uid:string,unread:number,itemId?:string){
+   if(!uid||state.user?.id!==uid)return
+   emitCrossTab({uid,tabId:notifTabId,type:itemId?'read':'read_all',unread,itemId,ts:Date.now()})
+  },
+  broadcastLogout(uid:string){
+   if(!uid)return
+   emitCrossTab({uid,tabId:notifTabId,type:'logout',ts:Date.now()})
+  }
+ }
+}
+export const notifSync=createNotificationSync()

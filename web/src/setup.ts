@@ -5,8 +5,9 @@ import {proxyDiagnostics, type ProxyDiagSummary} from './proxy'
 import {
  appearance, back, brand, btn, card, div, facts, field, form, go, h, hint,
  img, input, labels, lang, logo, message, modal, row, size,
- state, statusName, syncTheme, t, title, type Child
+ state, statusName, syncTheme, t, title, saveProxyWarn, readProxyWarn, clearProxyWarn, type Child
 } from './ui'
+export {saveProxyWarn, readProxyWarn, clearProxyWarn}
 
 const stages=[
  '欢迎|Welcome|ようこそ',
@@ -19,7 +20,6 @@ const stages=[
 ]
 const progressSlot=['drive','setup','v1'].join('.')
 const outcomeSlot=['drive','setup','outcome','v1'].join('.')
-const proxyWarnSlot=['drive','setup','proxy','v1'].join('.')
 const next='下一步|Next|次へ'
 const clear='重新开始|Start over|最初から'
 const weakPasswordRe=/^(password[0-9]*|1234567890|qwertyuiop|.{0,1}123456789)$/i
@@ -142,31 +142,6 @@ export function readPendingSetupSync():PendingSetupSync|null{
 export function clearPendingSetupSync(){
  completionState=null
  saveOutcome(null)
-}
-export function saveProxyWarn(summary:ProxyDiagSummary){
- try{
-  if(summary.failCount>0)sessionStorage.setItem(proxyWarnSlot,JSON.stringify({failCount:summary.failCount,failedNames:summary.failedNames.slice(0,12),ts:Date.now()}))
-  else sessionStorage.removeItem(proxyWarnSlot)
- }catch{}
-}
-export function readProxyWarn():ProxyDiagSummary|null{
- let raw:string|null=null
- try{raw=sessionStorage.getItem(proxyWarnSlot)}catch{return null}
- if(!raw)return null
- try{
-  const parsed=JSON.parse(raw)
-  if(!parsed||typeof parsed.failCount!=='number'||parsed.failCount<=0||!Array.isArray(parsed.failedNames)){
-   try{sessionStorage.removeItem(proxyWarnSlot)}catch{}
-   return null
-  }
-  return {failCount:parsed.failCount,failedNames:parsed.failedNames.map(String)}
- }catch{
-  try{sessionStorage.removeItem(proxyWarnSlot)}catch{}
-  return null
- }
-}
-export function clearProxyWarn(){
- try{sessionStorage.removeItem(proxyWarnSlot)}catch{}
 }
 
 function emptyProgress():Progress{

@@ -1,21 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {branding, normalizeLangCode, openPageVersionModal, renderPublicSitePage, siteLogoCard, type PageLang} from './pages'
 import {ApiError,localURL, api, post, patch, del, list, id, query, type Data} from './api'
 import {
   h, div, row, card, btn, link, form, input, select, field,
   itemField, title, hint, t, lang, state, toast, fail, load, modal, ask, message,
   copy, facts, date, size, pages, labels, statusName, save, remove, back, empty,
-  retry, done, refresh, userAvatar, type Child, type Action
+  retry, done, refresh, userAvatar, adminPages, normalizeLangCode,
+  saveProxyWarn, readProxyWarn, clearProxyWarn, hasSetupOutcomeHint,
+  lazyChunk, lazyMount, type PageLang, type Child, type Action
 } from './ui'
 
-import {accessOverview,accessPolicy, permissions} from './access'
-import {providerName, renderProviderButtons} from './auth'
 import {transfers,transfersLabel,verification,audit,adminVisits,backups,smtpPanel, checkPolicy, limits, settingLabels} from './operations'
-import {proxyDiagnostics} from './proxy'
-import {hardwarePanel} from './hardware'
-import {reauth} from './personal'
-import {applySettingsBatch, clearPendingSetupSync, clearProxyWarn, queueFirstBackupIfNone, readPendingSetupSync, readProxyWarn, saveProxyWarn} from './setup'
-export const adminPages:Data={dashboard:'仪表盘|Dashboard|ダッシュボード',users:'用户与配额|Users and quotas|ユーザーと容量',links:'分享与流量|Link traffic|共有と転送',auth:'登录与账号|Sign-in policy|ログイン設定',captcha:'人机验证|Verification|認証',storage:'存储与灾备|Storage and recovery|ストレージと復旧',media:'媒体与预览|Media and preview|メディア',site:'站点与代理|Site and proxy|サイトとプロキシ',audit:'审计日志|Audit log|監査ログ',history:'设置历史|Settings history|変更履歴',performance:'性能与硬件|Hardware|ハードウェア',providers:'快捷登录|Identity providers|外部ログイン',smtp:'邮件|Email|メール',access:'设备与外部存储|Devices and storage|デバイスと外部ストレージ',jobs:'后台任务|Jobs|タスク',pools:'存储池|Storage pools|ストレージプール',invites:'邀请|Invites|招待',pages:'站点页面|Site pages|サイトページ'}
+export {adminPages}
+const openPermissions=(uids:string[])=>{void lazyChunk(()=>import('./access')).then(m=>m.permissions(uids)).catch(fail)}
 const root=()=>state.user?.role==='superadmin'
 const roles={user:'用户|User|ユーザー',admin:'管理员|Administrator|管理者',superadmin:'超级管理员|Super admin|最高管理者'}
 const policies:Data={...settingLabels,shareByName:'允许按用户名共享|Share by username|ユーザー名で共有',attack:'加强验证|Enhanced verification|認証を強化',mode:'验证方式|Method|認証方法',enabled:'启用|Enable|有効',approval:'注册需要审核|Require approval|承認制',adminIdle:'管理员闲置超时（分钟）|Admin idle timeout (min)|管理者タイムアウト（分）',defaultQuota:'默认配额|Default quota|既定容量',trashDays:'回收站保留天数|Trash retention (days)|ゴミ箱保持日数',maxVersions:'保留版本数|Version limit|バージョン数',workers:'并行任务数|Workers|並列数',defaultDays:'默认有效天数|Default lifetime (days)|有効日数',maxDays:'最大有效天数|Maximum lifetime (days)|最大日数',allowPermanent:'允许永久链接|Allow permanent links|無期限リンク',locale:'备用语言|Fallback language|代替言語',theme:'默认主题|Theme|テーマ',transcode:'转码|Transcoding|変換',welcome:'欢迎语|Welcome|挨拶',announcement:'公告|Announcement|お知らせ',copyright:'版权信息|Copyright|著作権',mascot:'显示看板娘|Show mascot|キャラクター表示'}
@@ -576,7 +572,7 @@ function linkTrafficCard(summary:Data){
  }
  return card(...kids)
 }
-function providersCatalogPanel(res:Data,enabledGetter:()=>boolean){
+function providersCatalogPanel(res:Data,enabledGetter:()=>boolean,authMod:{providerName:(k:string,fallback?:string)=>string;renderProviderButtons:(providers:Data[],opts?:{preview?:boolean;onPick?:(providerId:string)=>unknown})=>HTMLElement|null}){
  const items:Data[]=Array.isArray(res.providerCatalog)?res.providerCatalog:[]
  const groups:Array<{key:string; title:string}>=[
   {key:'generic',title:'通用 OAuth2 / OIDC|Generic OAuth2 / OIDC|汎用 OAuth2 / OIDC'},
@@ -630,7 +626,7 @@ function providersCatalogPanel(res:Data,enabledGetter:()=>boolean){
       ?h('p','envNotice wrap',t('未配置跨入口 Group（unionid 关联），微信扫码与微信内登录将被视为两个独立身份。|Cross-entry Group (unionid) is not configured; WeChat QR and WeChat in-app will map to separate identities.|Group（unionid連携）未設定のため、QRログインとWeChat内ログインは別ID扱いとなります。'))
       :null
      return h('div','providerCard stack',
-      row(h('strong','wrap',`${providerName(pid,String(p.name||''))} (${pid})`),statusBadge,verBadge),
+      row(h('strong','wrap',`${authMod.providerName(pid,String(p.name||''))} (${pid})`),statusBadge,verBadge),
       h('small','muted wrap',`${t('配置来源|Config source|設定元')}：${String(p.configSource||'')} · ${t(qualNotes[String(p.qualificationNote||'')]||qualNotes.external_qualification_required)}`),
       warnUnion,
       cbRow
@@ -645,7 +641,7 @@ function providersCatalogPanel(res:Data,enabledGetter:()=>boolean){
    const envs:string[]=Array.isArray(p.environments)?p.environments.map(String):['desktop','mobile','wechat_in']
    return envs.includes(envMode)
   })
-  const renderedBtns=renderProviderButtons(visibleForEnv,{preview:true})
+  const renderedBtns=authMod.renderProviderButtons(visibleForEnv,{preview:true})
   previewHost.replaceChildren(
    renderedBtns
     ?div(
@@ -724,7 +720,7 @@ function settings(key:string){
  const bs=(key==='backup'&&res.backupStatus&&typeof res.backupStatus==='object'?res.backupStatus:null) as Data|null
  const offSt=(key==='media'&&res.officeStatus&&typeof res.officeStatus==='object'?res.officeStatus:null) as Data|null
  const label=key==='backup'?'灾备|Recovery|災害復旧':adminPages[key]
- if(key==='access')return [accessPolicy(values,version)]
+ if(key==='access')return [(await lazyChunk(()=>import('./access'))).accessPolicy(values,version)]
  if(!root()&&key!=='site')return [...(offSt?[officeStatusCard(offSt)]:[]),card(title(label),facts(values))]
  const siteEditableSet=key==='site'
   ?new Set<string>(Array.isArray(res.editableKeys)?res.editableKeys.map(String):(root()?['siteName','mascot','welcome','announcement','copyright','background','primary','locale','theme']:['siteName','mascot','welcome','announcement','copyright','background','primary']))
@@ -781,7 +777,7 @@ function settings(key:string){
  if(key==='providers')controls.push(hint('总开关控制是否启用服务端已配置的快捷登录方式；停用时将立即注销通过第三方快捷登录建立的会话。密钥与端点仅在服务器管理，不经浏览器配置。|Master switch for server-configured providers. Disabling immediately signs out third-party sessions. Credentials and endpoints are managed on the server only.|サーバー設定済みの外部ログインを一括制御します。無効化すると外部ログインのセッションは即時終了します。鍵はサーバーのみで管理します。'))
  if(key==='smtp')controls.push(hint('启用邮件前须先在服务器配置本地回环 SMTP 中继（DRIVE_SMTP 与 DRIVE_FROM）。关闭邮件将停用邮箱验证码登录、邮箱验证与找回发信。|Configure the local loopback SMTP relay (DRIVE_SMTP and DRIVE_FROM) on the server before enabling. Disabling turns off email sign-in, verification, and reset emails.|有効化前にサーバー側でローカルSMTPリレー（DRIVE_SMTP・DRIVE_FROM）を設定してください。無効化するとメールログイン・確認・再設定メールが停止します。'))
  if(key==='media')controls.push(hint('关闭「将办公文档隔离转换为 PDF」将在 5 秒内生效；开启仅表示允许尝试隔离转换，绝不代表当前实例已通过转换验证。|Disabling Office preview takes effect within 5 seconds. Enabling only permits isolated conversion attempts and does not guarantee this instance is runtime-verified.|Office プレビューの無効化は5秒以内に反映されます。有効化は隔離変換の試行を許可するだけで、動作検証済みを示すものではありません。'))
- const brandEditor=key==='site'?branding(values):null
+ const brandEditor=key==='site'?(await lazyChunk(()=>import('./pages'))).branding(values):null
  if(brandEditor)controls.push(brandEditor.el)
  const byteFields:Record<string,ReturnType<typeof createByteControl>>={}
  if(key==='auth'){
@@ -1001,7 +997,8 @@ function settings(key:string){
  }
  let providersExtra:HTMLElement|null=null
  if(key==='providers'){
-  const pv=providersCatalogPanel(res,()=>providersToggleEl?providersToggleEl.checked:values.enabled===true)
+  const authMod=await lazyChunk(()=>import('./auth'))
+  const pv=providersCatalogPanel(res,()=>providersToggleEl?providersToggleEl.checked:values.enabled===true,authMod)
   providersExtra=pv.el
   providersToggleEl?.addEventListener('change',()=>pv.sync())
  }
@@ -1048,7 +1045,7 @@ function usersPanel(signal?:AbortSignal){
  let q='',statusFilter='',roleFilter='',page=1,total=0,hasMore=false,pendingCount=0,reqGen=0,debounceTimer=0
 
  const ops=row()
- if(root())ops.append(btn('批量协议权限|Batch permissions|権限の一括変更',()=>permissions([...chosen]),'outline'))
+ if(root())ops.append(btn('批量协议权限|Batch permissions|権限の一括変更',()=>openPermissions([...chosen]),'outline'))
  ops.append(btn(add,()=>editUser(undefined,()=>fetchPage(false)),'primary'),link(adminPages.invites,'admin/invites','outline'))
 
  const tabAll=btn('全部|All|すべて',()=>{if(statusFilter!==''){statusFilter='';page=1;void fetchPage(true)}},'outline')
@@ -1167,7 +1164,7 @@ function usersPanel(signal?:AbortSignal){
     const markBox=h('span','checkBox');markBox.setAttribute('aria-hidden','true')
     const markWrap=h('label','rowCheck inlineCheck',mark,markBox)
     markWrap.addEventListener('click',e=>e.stopPropagation())
-    bar.append(markWrap,btn('协议权限|Permissions|権限',()=>{markCurrentUser(uid);permissions([r.id])}))
+    bar.append(markWrap,btn('协议权限|Permissions|権限',()=>{markCurrentUser(uid);openPermissions([r.id])}))
    }
    if(canManage&&r.status==='pending'){
     bar.append(
@@ -1511,7 +1508,7 @@ function records(key:string){
  if(r?.url)modal(adminPages[key],h('p','wrap',localURL(r.url)),btn('复制|Copy|コピー',()=>copy(localURL(r.url))))
  }
  const chosen=new Set<string>()
- if(key==='users'&&root())ops.append(btn('批量协议权限|Batch permissions|権限の一括変更',()=>permissions([...chosen]),'outline'))
+ if(key==='users'&&root())ops.append(btn('批量协议权限|Batch permissions|権限の一括変更',()=>openPermissions([...chosen]),'outline'))
  if(key==='users')ops.append(btn(add,()=>editUser(),'primary'),link(adminPages.invites,'admin/invites','outline'))
  if(key==='invites')ops.append(btn(add,()=>run(()=>post(path)),'primary'))
  if(key==='pools'&&root())ops.append(link(adminPages.jobs,'admin/jobs','outline'),btn(transfersLabel,()=>transfers()),btn(nodeLabel,()=>nodeEnrollments(),'outline'),btn(add,()=>editPool(),'primary'),btn('驱动|Drivers|ドライバー',async()=>modal(labels.driver,...(await list('/admin/drivers')).map(facts))))
@@ -1557,7 +1554,7 @@ function records(key:string){
  const markBox=h('span','checkBox');markBox.setAttribute('aria-hidden','true')
  const markWrap=h('label','rowCheck inlineCheck',mark,markBox)
  markWrap.addEventListener('click',e=>e.stopPropagation())
- bar.append(markWrap,btn('协议权限|Permissions|権限',()=>{markCurrentUser(uid);permissions([r.id])}))
+ bar.append(markWrap,btn('协议权限|Permissions|権限',()=>{markCurrentUser(uid);openPermissions([r.id])}))
  }
  if(key==='users'&&state.user!.id!==r.id&&(root()||r.role==='user')){
  bar.append(btn(edit,()=>{markCurrentUser(uid);editUser(r)},'outline'),command('解锁|Unlock|ロック解除','unlock'),command('下线|Sign out|ログアウト','revoke'),command('密码重置链接|Reset link|リセットリンク','reset'))
@@ -1751,7 +1748,7 @@ function publishing(){
   }
   void load(box,async()=>{
    const path='/admin/pages/'+slug
-   const data=await api(path) as Data
+   const [{openPageVersionModal,renderPublicSitePage},data]=await Promise.all([lazyChunk(()=>import('./pages')),api(path) as Promise<Data>])
    const canEdit=root()
    const pubTitles=(data.titles&&typeof data.titles==='object'?data.titles:{}) as Data
    const pubBodies=(data.bodies&&typeof data.bodies==='object'?data.bodies:{}) as Data
@@ -2321,9 +2318,9 @@ function historyPanel(signal?:AbortSignal){
 }
 export function admin(key:string,signal?:AbortSignal){
  const main=div()
- if(key==='access'&&!root())return accessOverview()
+ if(key==='access'&&!root())return lazyMount(async ()=>(await lazyChunk(()=>import('./access'))).accessOverview(),signal)
  if(!root()&&!['dashboard','users','invites','links','media','site','audit','jobs','pages'].includes(key))return hint('需要超级管理员权限|Super admin required|最高管理者権限が必要です')
- main.append(row(btn('刷新|Refresh|更新',state.refresh),btn('重新验证|Verify identity|再認証',reauth)))
+ main.append(row(btn('刷新|Refresh|更新',state.refresh),btn('重新验证|Verify identity|再認証',()=>{void lazyChunk(()=>import('./personal')).then(m=>m.reauth()).catch(fail)})))
  if(key==='dashboard'){
  main.append(row(...['users','jobs','audit',...(root()?['storage']:[])].map(k=>link(adminPages[k],'admin/'+k,'outline'))))
  }
@@ -2337,6 +2334,8 @@ export function admin(key:string,signal?:AbortSignal){
  void load(stats,async()=>{
   const data=await api('/admin/'+(key==='dashboard'?key:'hardware'))
   if(key==='performance'){
+   const {hardwarePanel}=await lazyChunk(()=>import('./hardware'))
+   if(signal?.aborted)return []
    hwCtrl?.abort()
    hwCtrl=new AbortController()
    if(signal?.aborted)hwCtrl.abort()
@@ -2392,12 +2391,14 @@ export function admin(key:string,signal?:AbortSignal){
     )
     banners.push(pwCard)
    }
-   const pendingSync=root()?readPendingSetupSync():null
-   if(pendingSync){
+   if(root()&&hasSetupOutcomeHint()){
     const syncHost=div()
     banners.push(syncHost)
     void (async()=>{
      try{
+      const {readPendingSetupSync,clearPendingSetupSync,applySettingsBatch,queueFirstBackupIfNone}=await lazyChunk(()=>import('./setup'))
+      const pendingSync=readPendingSetupSync()
+      if(!pendingSync){syncHost.remove();return}
       const [authCfg,bkCfg,snaps]=await Promise.all([api('/admin/settings/auth'),api('/admin/settings/backup'),list('/admin/backup').catch(()=>[] as Data[])])
       if(!syncHost.isConnected)return
       const diffs:Array<{section:'auth'|'backup'; values:Data}>=[]
@@ -2525,12 +2526,12 @@ export function admin(key:string,signal?:AbortSignal){
  if(key==='history')main.append(historyPanel(signal))
  if(['links','jobs','pools','invites'].includes(key))main.append(records(key))
  if(key==='links')main.append(adminVisits(signal))
- if(key==='site')main.append(siteLogoCard(root(),signal))
+ if(key==='site')main.append(lazyMount(async s=>(await lazyChunk(()=>import('./pages'))).siteLogoCard(root(),s),signal))
  if(key==='media')main.append(mediaCacheCard(signal))
  if(['auth','storage','media','performance','captcha','site','providers','smtp','access'].includes(key)||key==='links'&&root())main.append(settings(key))
  if(key==='storage')main.append(link(adminPages.pools,'admin/pools','outline'),settings('backup'),backups(signal))
  if(key==='site'){
- main.append(proxyDiagnostics('/admin/diagnose',undefined,saveProxyWarn))
+ main.append(lazyMount(async ()=>(await lazyChunk(()=>import('./proxy'))).proxyDiagnostics('/admin/diagnose',undefined,saveProxyWarn),signal))
  main.append(link(adminPages.pages,'admin/pages','outline'))
  }
  if(key==='pages')main.append(publishing())
