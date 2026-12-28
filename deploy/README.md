@@ -92,14 +92,23 @@ openssl rand -hex 24 | sudo tee /mnt/ssd/untitleddrive/pg_init_password >/dev/nu
   sudo install -d -m 0755 /mnt/hdd/untitleddrive/proxy-tmp
 )
 
-# 4) 校验后分别解压 Actions 产物（替换路径为实际下载文件）
+# 4) 校验后分别解压 Actions 产物（替换路径为实际下载文件；首次安装确认目标 web 目录为空，避免混入旧版文件或旧 .gz）
 sudo tar -xzf drive.tar.gz -C /mnt/ssd/untitleddrive/bin
-sudo tar -xzf web.tar.gz   -C /mnt/ssd/untitleddrive/web
-
-# 5) 为解压后的静态 JS/CSS 生成 .gz 预压缩副文件供 Nginx gzip_static 协商（保留全部原件；不压缩 index.html、WOFF2 字体或图片）
-#    因受保护 .github/workflows/ci.yml 打包白名单暂仅含 66 份未压缩原件，部署 Actions web.tar.gz 时执行此步可使首屏 JS 经 gzip_static 传输降至 ≤300 KB
-sudo find /mnt/ssd/untitleddrive/web/assets -maxdepth 1 -type f \( -name '*.js' -o -name '*.css' \) -exec gzip -kf9 -- {} +
-sudo gzip -kf9 -- /mnt/ssd/untitleddrive/web/theme.js /mnt/ssd/untitleddrive/web/tokens.css /mnt/ssd/untitleddrive/web/app.css /mnt/ssd/untitleddrive/web/fonts/fonts.css
+(
+  set -euo pipefail
+  test -z "$(ls -A /mnt/ssd/untitleddrive/web)"
+  sudo tar -xzf web.tar.gz -C /mnt/ssd/untitleddrive/web
+  # 5) 为解压后的静态 JS/CSS 生成 .gz 预压缩副文件供 Nginx gzip_static 协商（保留全部原件；不压缩 index.html、WOFF2 字体或图片）
+  #    因受保护 .github/workflows/ci.yml 打包白名单暂仅含 66 份未压缩原件，部署 Actions web.tar.gz 时执行此步可使首屏 JS 经 gzip_static 传输降至 ≤300 KB
+  sudo find /mnt/ssd/untitleddrive/web/assets -maxdepth 1 -type f \( -name '*.js' -o -name '*.css' \) -exec gzip -kf9 -- {} +
+  sudo gzip -kf9 -- /mnt/ssd/untitleddrive/web/theme.js /mnt/ssd/untitleddrive/web/tokens.css /mnt/ssd/untitleddrive/web/app.css /mnt/ssd/untitleddrive/web/fonts/fonts.css
+  # 核验每份 .gz 均存在同名未压缩原件且解压字节与原件完全一致（无孤立 .gz 或损坏压缩件）
+  sudo find /mnt/ssd/untitleddrive/web -type f -name '*.gz' -print0 | while IFS= read -r -d '' gz; do
+    orig="${gz%.gz}"
+    test -f "$orig" -a ! -L "$orig"
+    gzip -dc -- "$gz" | cmp -s - "$orig"
+  done
+)
 ```
 
 - **目录、子挂载遮蔽与分盘核验硬约束**：
@@ -294,7 +303,37 @@ sudo gzip -kf9 -- /mnt/ssd/untitleddrive/web/theme.js /mnt/ssd/untitleddrive/web
    docker compose exec drive /opt/drive/drive dr verify <快照ID> --yes
    ```
    若后续需要回退旧版本，不能直接降级数据库结构，必须按本节下方「逻辑快照恢复」用升级前通过校验的快照在全新空实例恢复。
-2. **停止应用与代理、保留覆盖挂载并原子替换构建产物**：执行 `docker compose stop drive proxy` 停止 `drive` 与 `proxy`（保持 `postgres` 与数据卷原样不动），再分别以新版本的 GitHub Actions 产物原子替换 `${SSD_BIN}`（`drive.tar.gz`）与 `${SSD_WEB}`（`web.tar.gz`），并在新 `${SSD_WEB}` 目录按第 2 节步骤 5 执行 `gzip -kf9` 为静态 JS/CSS 生成对应 `.gz` 副文件（保留全部原件，绝不压缩 `index.html`、`/fonts/*.woff2` 或 `/brand/*`；若跳过此步 Nginx 将回退原件直出）——若通过目录 `mv` 替换整个 `${SSD_BIN}` 或 `${SSD_WEB}`，必须配合停止/重建容器，切勿仅停 `drive` 而让运行中的 `proxy` 继续持有旧 `${SSD_WEB}` 绑定挂载的目录 inode。**升级或重建容器前务必确认**：
+2. **停止应用与代理、保留覆盖挂载并在全新空暂存目录准备后原子替换构建产物**：执行 `docker compose stop drive proxy` 停止 `drive` 与 `proxy`（保持 `postgres` 与数据卷原样不动）。**严禁对已存在的 `${SSD_WEB}` 目录直接原地覆盖解压 `tar -xzf web.tar.gz -C /mnt/ssd/untitleddrive/web`**——因 Actions `web.tar.gz` 仅含未压缩原件（`.gz=0`），原地解压会覆盖固定文件名 `app.css`、`tokens.css`、`theme.js`、`fonts/fonts.css` 的原件却遗留上一版本的 `*.gz`，而 Nginx `gzip_static on` 忽略 `?v=` 参数且不比对 `.gz` 与原件新旧，若未重新生成 `.gz` 会直接返回旧版压缩件，同时还会残留旧 `assets/*.js` 影响升级后 `404` 刷新提示。请始终在**全新空暂存目录**解压、生成 `.gz`、核验原件与解压字节一致后再整目录原子切换，并随后重建 `proxy` 与 `drive`（使容器挂接至新目录 inode；另注 [nginx.conf](nginx.conf) 全部静态路径均含 `try_files $uri =404;`，缺失原件时不会误返孤立 `.gz`）：
+   ```bash
+   # 在停止 drive 与 proxy 后执行（替换路径为实际下载的 drive.tar.gz / web.tar.gz）
+   (
+     set -euo pipefail
+     WEB_DIR=/mnt/ssd/untitleddrive/web
+     BIN_DIR=/mnt/ssd/untitleddrive/bin
+     WEB_NEW="${WEB_DIR}.new"
+     BIN_NEW="${BIN_DIR}.new"
+     test ! -e "$WEB_NEW" -a ! -e "$BIN_NEW"
+     sudo install -d -m 0755 "$WEB_NEW" "$BIN_NEW"
+     sudo tar -xzf drive.tar.gz -C "$BIN_NEW"
+     sudo tar -xzf web.tar.gz   -C "$WEB_NEW"
+     # 仅对全新目录内的静态 JS/CSS 生成 .gz（保留原件；不压缩 index.html、WOFF2 字体或图片）
+     sudo find "$WEB_NEW/assets" -maxdepth 1 -type f \( -name '*.js' -o -name '*.css' \) -exec gzip -kf9 -- {} +
+     sudo gzip -kf9 -- "$WEB_NEW/theme.js" "$WEB_NEW/tokens.css" "$WEB_NEW/app.css" "$WEB_NEW/fonts/fonts.css"
+     # 逐一核验固定文件名与全部 .gz：同名未压缩原件存在且 gzip 解压字节与新版原件完全一致
+     for f in theme.js tokens.css app.css fonts/fonts.css; do
+       test -f "$WEB_NEW/$f" -a -f "$WEB_NEW/$f.gz"
+     done
+     sudo find "$WEB_NEW" -type f -name '*.gz' -print0 | while IFS= read -r -d '' gz; do
+       orig="${gz%.gz}"
+       test -f "$orig" -a ! -L "$orig"
+       gzip -dc -- "$gz" | cmp -s - "$orig"
+     done
+     # 整目录原子切换（保留 .old 便于确认服务正常后再手动清理；若跳过上面 gzip 步骤，因新目录无旧 .gz，Nginx 亦只会回退提供新版原件）
+     sudo mv "$BIN_DIR" "${BIN_DIR}.old" && sudo mv "$BIN_NEW" "$BIN_DIR"
+     sudo mv "$WEB_DIR" "${WEB_DIR}.old" && sudo mv "$WEB_NEW" "$WEB_DIR"
+   )
+   ```
+   **升级或重建容器前务必确认**：
    - `deploy/.env` 中的 `SSD_PGDATA`、`SSD_STATE`、`HDD_BULK`、`HDD_BACKUP` 路径与升级前完全一致；先以只读 `mountpoint -q` 与 `findmnt` 核对宿主机所有已配置的 HDD / 独立备份盘 / 额外本地池均已挂载，**任一项核对失败立即停止、禁止执行 `docker compose up -d`**（`create_host_path: false` 仅阻止缺失路径自动建目录，无法识别已有空目录；不得指望 `chmod 0000` 阻断特权 Docker 服务，也切勿改写已挂载目录权限）；
    - 若使用了 `deploy/compose.override.yml`（额外本地池 `/var/lib/drive/bulk/<pool-id>`、`default` 独立子挂载、`FAST_DIR` 或 `DRIVE_POOLS`），升级替换模板时必须保留该覆盖文件；在 `deploy/` 目录先确认 `postgres` 仍处于 `healthy`（`docker compose ps postgres`），再依次执行 `docker compose up -d --no-deps --force-recreate proxy` 与 `docker compose up -d --no-deps --force-recreate drive`，既确保 `proxy` 与 `drive` 同步挂接至新的 `${SSD_WEB}`/`${SSD_BIN}` inode 并共享同一网络命名空间，又**不会因 `depends_on` 连带重建运行中的 `postgres`**（仅当本次升级确有意图变更 `postgres` 自身配置或镜像——如首次应用 `postgres` 的 `read_only: true`——才在维护窗口按计划单独重建 `postgres` 并随后按序重建 `proxy` 与 `drive`；若显式传入 `-f`，必须同时写 `-f compose.yml -f compose.override.yml`，切勿遗漏覆盖文件导致子池挂载脱落、已存数据不可见）。
    - 启动时 `drive` 会先核对 `${SSD_STATE}/master.key` 与数据库 `installation` 匹配，再在同一事务内按序执行幂等迁移（`001`–`004` 即 `schema_version` v1–v4，以及 `storage_001`、`rls_001`、`assets_001`、`jobs_001`、`install_001`、`links_001`–`006`、`pages_001`–`003`、`space_001`、`audit_001`、`mail_001`、`repo_sync_001`、`pools_002`、`pools_003`、`media_001`、`upload_001`、`shares_001` 即 `storage_revision` v1–v23）；重复重启不二次迁移，任一步失败整体回滚。
