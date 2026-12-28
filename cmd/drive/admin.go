@@ -179,6 +179,13 @@ func (c *request) admin(p []string) any {
 			if key == "backup" {
 				result["backupStatus"] = c.backupStatusSummary()
 			}
+			if key == "auth" {
+				if raw, ok := result["values"].(map[string]any); ok {
+					if _, hasReq := raw["requireUserTotp"]; !hasReq {
+						raw["requireUserTotp"] = false
+					}
+				}
+			}
 			if key == "links" {
 				maxF, maxB := effectiveBundleLimits(c.settings("links"))
 				if raw, ok := result["values"].(map[string]any); ok {
@@ -250,6 +257,13 @@ func (c *request) admin(p []string) any {
 				vals[k] = x
 			}
 			saved := c.save(key, vals, m.n("version"))
+			if key == "auth" {
+				if raw, ok := saved["values"].(map[string]any); ok {
+					if _, hasReq := raw["requireUserTotp"]; !hasReq {
+						raw["requireUserTotp"] = false
+					}
+				}
+			}
 			if key == "links" {
 				maxF, maxB := effectiveBundleLimits(vals)
 				if raw, ok := saved["values"].(map[string]any); ok {
@@ -529,6 +543,14 @@ func (c *request) validateSettings(section string, v M, existing M) M {
 		if v.n("adminIdle") < 10 || v.n("adminIdle") > 120 || v.n("defaultQuota") < 0 {
 			bad()
 		}
+		if v.has("requireAdminTotp") || v.has("forceAdminTotp") || v.has("requireAllTotp") {
+			bad()
+		}
+		if v.has("requireUserTotp") {
+			if _, ok := v["requireUserTotp"].(bool); !ok {
+				bad()
+			}
+		}
 	case "storage":
 		if v.has("packMiB") && (v.n("packMiB") < 1 || v.n("packMiB") > 16) || v.has("uploadDays") && (v.n("uploadDays") < 1 || v.n("uploadDays") > 30) {
 			bad()
@@ -648,6 +670,10 @@ func (c *request) save(section string, v M, version int64) M {
 		"toVersion":   saved.n("version"),
 		"changedKeys": changedKeys,
 	})
+	if section == "auth" && oldVals.b("requireUserTotp") && !v.b("requireUserTotp") {
+		c.rows("delete from challenges where purpose='totp-setup'")
+		c.notifyRole("superadmin", "已关闭普通用户强制开启二次验证，此变更会降低账号防护；已开启验证器的用户设置与恢复码保持不变")
+	}
 	if section == "audit" && v.n("retentionDays") < oldVals.n("retentionDays") {
 		c.notifyRole("superadmin",
 			fmt.Sprintf("审计日志保留期限已从 %d 天缩短为 %d 天，超出新期限的记录将在下次定时清理时移除", oldVals.n("retentionDays"), v.n("retentionDays")))

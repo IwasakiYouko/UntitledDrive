@@ -824,6 +824,14 @@ func policyCheck(section string, v M) {
 		if v.n("loginChallenge") < 1 || v.n("loginChallenge") > v.n("loginLock") || v.n("loginLock") > 50 || v.n("lockMinutes") < 1 || v.n("lockMinutes") > 1440 {
 			bad()
 		}
+		if v.has("requireAdminTotp") || v.has("forceAdminTotp") || v.has("requireAllTotp") {
+			bad()
+		}
+		if v.has("requireUserTotp") {
+			if _, ok := v["requireUserTotp"].(bool); !ok {
+				bad()
+			}
+		}
 	case "links":
 		if v.n("monthlyBytes") < 0 || v.n("bytesPerSecond") < 0 {
 			bad()

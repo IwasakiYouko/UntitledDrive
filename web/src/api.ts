@@ -7,7 +7,7 @@ export interface LinkPolicy {
 export interface User extends Data {
   id:string; username:string; displayName?:string; role?:'user'|'admin'|'superadmin'
   email?:string; verified?:boolean; recentAuth?:boolean; emailVerificationAvailable?:boolean; unreadNotifications?:number
-  totp?:boolean; recoveryCodesRemaining?:number; recoveryUsed?:boolean
+  totp?:boolean; totpRequired?:boolean; totpSetupRequired?:boolean; recoveryCodesRemaining?:number; recoveryUsed?:boolean
   quota?:number; used?:number; preferences?:Data; hasAvatar?:boolean; avatarUrl?:string
   acceptedTermsVersion?:number; acceptedTermsAt?:string; acceptedTermsLang?:string
   linkPolicy?:LinkPolicy

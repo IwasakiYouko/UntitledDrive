@@ -865,7 +865,7 @@ function settings(key:string){
  const controls:Child[]=[]
  const captcha=key==='captcha'?await verification(values.routes):undefined
  if(captcha)controls.push(captcha.routesBox)
- if(key==='auth')controls.push(hint('修改立即生效。放宽失败阈值或开启公开注册会降低防护，超级管理员可随时在设置历史中回滚。|Changes apply immediately. Relaxing lockout thresholds or enabling registration lowers protection; roll back anytime in Settings history.|変更は即時反映されます。制限緩和や公開登録の有効化は保護を弱めますが、変更履歴から戻せます。'))
+ if(key==='auth')controls.push(hint('修改立即生效。放宽失败阈值、开启公开注册或关闭「普通用户强制开启二次验证」会降低防护，超级管理员可随时在设置历史中回滚。强制二次验证仅适用于普通用户，管理员与超级管理员永不受此约束（D67）。|Changes apply immediately. Relaxing lockout thresholds, enabling registration, or turning off standard-user mandatory 2FA lowers protection; roll back anytime in Settings history. Mandatory 2FA applies only to standard users; administrators are always exempt (D67).|変更は即時反映されます。制限緩和・公開登録の有効化・一般ユーザー二段階認証必須化の解除は保護を弱めますが、変更履歴から戻せます。二段階認証の必須化は一般ユーザーのみ対象で、管理者は対象外です（D67）。'))
  if(key==='storage')controls.push(hint('修改立即生效。缩短回收站天数或保留版本数将在下次清理时生效，已清理数据不会自动恢复。|Changes apply immediately. Shorter trash or version retention takes effect on the next cleanup and cannot restore purged data.|変更は即時反映されます。保持期間やバージョン数の短縮は次回クリーンアップ時に適用され、削除済みデータは戻せません。'))
  if(key==='backup')controls.push(hint('请先配置独立备份目录。保存设置仅生效计划，不代表快照已完成；自动清理会保留最新可用快照。|Configure a separate backup directory. Saving applies the schedule only and does not mean a snapshot succeeded; cleanup preserves the latest ready snapshot.|独立した保存先が必要です。保存は設定の適用のみでありバックアップ完了を意味しません。最新の有効スナップショットは保持されます。'))
  if(key==='links')controls.push(hint('访问或下载会计入次数，流量与速度设为 0 表示不限。单次打包下载上限（默认 100,000 个文件与十进制 50 GB）保存后立即对站内、公开、直链及排队递补复核生效（并发仍保持每用户 1 个、全站 3 个并排队，不因调整上限改变）。普通分享过期后保留记录 30 天按实际过期时间清理（延长后仍有效的链接不会误清，用户主动移除不重置期限）；访问记录按每条访问时间独立保留（默认 90 天），开启 IP 截断后仅保存 IPv4 前三段（/24）或 IPv6 前 48 位（/48），且仅对新记录生效。|Visits and downloads count toward limits; 0 means unlimited. Single-archive ZIP bundle caps (default 100,000 files and decimal 50 GB) apply immediately to authenticated, public, direct, and queued pre-output re-checks (concurrency remains 1 per user / 3 global). Expired links are cleaned up 30 days after actual expiry (extended links are safe; user removal never resets expiry). Visit records follow their own retention days (default 90); IP truncation stores IPv4 /24 or IPv6 /48 for new visits only.|閲覧・ダウンロードを集計し、0は無制限です。1回あたりのZIP梱包上限（既定10万件・10進50 GB）は保存後ただちにログイン・公開・直接・待機昇格前チェックへ反映されます（同時実行上限はユーザー1・全站3で不変）。期限切れリンクは実際の失効から30日後に整理され、アクセス記録は各日時基準で独立保持（既定90日）、IP短縮は新規記録のみ適用されます。'))
@@ -935,6 +935,9 @@ function settings(key:string){
   controls.push(row(field(policies[k]||labels[k]||k,el,type!=='checkbox'),resetBtn))
  }else{
   controls.push(field(policies[k]||labels[k]||k,el,type!=='checkbox'))
+  if(key==='auth'&&k==='requireUserTotp'){
+   controls.push(hint('仅适用于普通用户（管理员与超级管理员永不受此限制）；开启后未绑定验证器的普通用户下次登录须先完成绑定，已绑定的普通用户无法自助关闭（可使用「更换验证器」）。关闭不会取消任何用户已开启的二次验证或恢复码，且会通知全体超级管理员；已登录的存量会话暂不强制中断。|Applies only to standard users (admins and super admins are always exempt). Standard users without 2FA must complete setup on next sign-in, and enabled standard users cannot self-disable (Switch authenticator stays available). Turning this off never disables existing 2FA or recovery codes and notifies all super admins; already signed-in sessions are not forcibly cut off.|一般ユーザーのみ適用（管理者・最高管理者は常に対象外）。未設定の一般ユーザーは次回ログイン時に登録が必要となり、有効化済み一般ユーザーは自身で無効化できません（「認証アプリを変更」は利用可能）。オフにしても既存の二段階認証や復旧コードは解除されず全最高管理者へ通知されます。ログイン済みセッションは強制切断しません。'))
+  }
  }
  }
  const multilingual=['welcome','announcement','copyright']

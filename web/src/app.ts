@@ -335,6 +335,40 @@ export function mount(root:HTMLElement){
  else route()
  },s),signal));return
  }
+ if(state.user.totpSetupRequired){
+  notifSync.stop()
+  const setupCard=card(
+   logo(),
+   appearance(),
+   title('需要开启二次验证|Two-step verification required|二段階認証の設定が必要です'),
+   h('p','envNotice wrap',t('站点管理员已要求普通用户开启二次验证。请先完成验证器应用绑定并妥善保存一次性恢复码，完成后即可继续访问网盘。|Your site requires standard users to enable two-step verification. Bind your authenticator app and save your one-time recovery codes to continue.|一般ユーザーには二段階認証の有効化が必須となっています。認証アプリを登録し、使い捨て復旧コードを保存してからご利用ください。')),
+   hint('二维码在本地浏览器生成，不外送或缓存；若已超过 10 分钟近期验证窗口，请先完成身份验证再继续。管理员账号不受此要求约束。|QR codes are generated locally in your browser without external services or caching. If the 10-minute recent authentication window expired, confirm your identity first. Administrator accounts are exempt from this policy.|QRコードはブラウザ内でローカル生成されます。10分の本人確認期限が切れた場合は先に本人確認を行ってください。管理者アカウントは対象外です。'),
+   row(
+    btn('立即设置二次验证|Set up two-step verification|二段階認証を設定する',()=>{
+     void lazyChunk(()=>import('./personal')).then(m=>m.enroll(signal,()=>{
+      ready=false
+      state.user=undefined
+      const dest=consumePostLogin()
+      if(dest)go(dest)
+      else route()
+     })).catch(fail)
+    },'primary'),
+    btn(logout,async()=>{
+     const outUid=state.user?.id||''
+     await post('/logout')
+     if(outUid)notifSync.broadcastLogout(outUid)
+     notifSync.stop()
+     state.user=undefined
+     clearVerifyReturn()
+     try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.postLogin')}catch{}
+     location.replace('/')
+    },'outline')
+   ),
+   footer()
+  )
+  root.replaceChildren(h('main','center',setupCard))
+  return
+ }
  notifSync.ensure(state.user.id,state.user.role||'user')
  if(page==='admin'&&!Object.hasOwn(adminPages,arg))arg='dashboard'
  if(['login','register','forgot','code'].includes(page))page='files'

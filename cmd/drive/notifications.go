@@ -656,12 +656,12 @@ func changeCursorNeedsResync(after, globalMin, globalMax int64) bool {
 // authenticateNotifStream performs a brief read-only session check and unread/change cursor snapshot,
 // releasing both the concurrency slot and PostgreSQL connection immediately before streaming.
 // Crucially, it does NOT update sessions.seen so background SSE connections never defeat adminIdle.
-func authenticateNotifStream(rawCookie string, wantFiles bool) (uid, sid, role, method string, unread, latestID, latestChangeID, minChangeID, maxChangeID int64, ok, busy bool) {
+func authenticateNotifStream(rawCookie string, wantFiles bool) (uid, sid, role, method string, unread, latestID, latestChangeID, minChangeID, maxChangeID int64, ok, busy, totpSetup bool) {
 	select {
 	case slots <- struct{}{}:
 		defer func() { <-slots }()
 	default:
-		return "", "", "", "", 0, 0, 0, 0, 0, false, true
+		return "", "", "", "", 0, 0, 0, 0, 0, false, true, false
 	}
 	d := connect()
 	defer d.close()
@@ -675,12 +675,16 @@ func authenticateNotifStream(rawCookie string, wantFiles bool) (uid, sid, role, 
 		digest(rawCookie))
 	if m == nil {
 		d.rows("COMMIT")
-		return "", "", "", "", 0, 0, 0, 0, 0, false, false
+		return "", "", "", "", 0, 0, 0, 0, 0, false, false, false
 	}
 	uid = m.s("uid")
 	sid = m.s("id")
 	role = m.s("role")
 	method = m.s("method")
+	if d.isSessionTotpSetupRestricted(sid, uid, role) {
+		d.rows("COMMIT")
+		return "", "", "", "", 0, 0, 0, 0, 0, false, false, true
+	}
 	stat := d.one(`select count(*) filter (where not coalesce(seen,false)) unread, coalesce(max(id),0) latest_id from notifications where uid=$1`, uid)
 	if stat != nil {
 		unread = stat.n("unread")
@@ -690,7 +694,7 @@ func authenticateNotifStream(rawCookie string, wantFiles bool) (uid, sid, role, 
 		latestChangeID, minChangeID, maxChangeID = d.visibleChangeStats(uid)
 	}
 	d.rows("COMMIT")
-	return uid, sid, role, method, unread, latestID, latestChangeID, minChangeID, maxChangeID, true, false
+	return uid, sid, role, method, unread, latestID, latestChangeID, minChangeID, maxChangeID, true, false, false
 }
 
 // verifyNotifStreamSession performs a short read-only check that the bound session is still active
@@ -768,9 +772,12 @@ func (c *request) serveNotificationStream() {
 		fail(401, "unauthorized", "请先登录")
 	}
 	wantFiles := c.q("files") == "1" || c.q("files") == "true" || strings.TrimSpace(c.q("afterChange")) != ""
-	uid, sid, role, method, unread, latestID, latestChangeID, minChangeID, maxChangeID, ok, busy := authenticateNotifStream(rawCookie, wantFiles)
+	uid, sid, role, method, unread, latestID, latestChangeID, minChangeID, maxChangeID, ok, busy, totpSetup := authenticateNotifStream(rawCookie, wantFiles)
 	if busy {
 		fail(503, "busy", "请稍后再试")
+	}
+	if totpSetup {
+		failTotpSetupRequired()
 	}
 	if !ok {
 		fail(401, "unauthorized", "请先登录")

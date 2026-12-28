@@ -72,6 +72,38 @@ func (c *request) createWithTerms(role, status string, termsVer *int64, termsLan
 	c.audit("create", uid)
 	return c.user(uid)
 }
+func totpSetupDigest(sid string) string {
+	return digest("totp-setup:" + sid)
+}
+
+func (d *db) userTotpPolicyRequired(role string) bool {
+	return role == "user" && d.settings("auth").b("requireUserTotp")
+}
+
+// isSessionTotpSetupRestricted reports whether the given session was established after
+// A4 enabled requireUserTotp for a standard user without TOTP and is still pending binding.
+// Pre-existing sessions have no totp-setup marker and are not forcibly interrupted (ADR 0013 TQ-04
+// remains pending user decision). Disabling requireUserTotp, promoting the user, or confirming
+// TOTP lifts the restriction immediately without requiring re-login.
+func (d *db) isSessionTotpSetupRestricted(sid, uid, role string) bool {
+	if sid == "" || uid == "" || !d.userTotpPolicyRequired(role) {
+		return false
+	}
+	return d.one(`select 1 x
+		from users u
+		join challenges ch on ch.digest=$1 and ch.purpose='totp-setup' and ch.subject=u.id and ch.expires>now()
+		where u.id=$2 and u.role='user' and u.totp=''`,
+		totpSetupDigest(sid), uid) != nil
+}
+
+func (c *request) isTotpSetupRestricted() bool {
+	return c.db.isSessionTotpSetupRestricted(c.sid, c.uid, c.role)
+}
+
+func failTotpSetupRequired() {
+	fail(403, "totp_setup_required", "站点已要求普通用户开启二次验证，请先完成验证器绑定后再继续使用")
+}
+
 func (c *request) login(uid, method string) M { return c.startSession(uid, method, false) }
 func (c *request) startSession(uid, method string, second bool) M {
 	u := c.user(uid)
@@ -84,12 +116,25 @@ func (c *request) startSession(uid, method string, second bool) M {
 		c.status = 202
 		return M{"challengeId": t}
 	}
+	sid := id()
 	t := id()
 	c.rows("delete from sessions where id=$1 or expires<=now()", c.sid)
-	c.rows("insert into sessions(id,digest,uid,agent,method,expires) values($1,$2,$3,left($4,200),$5,now()+interval '7 days')", id(), digest(t), uid, c.r.UserAgent(), method)
+	if c.sid != "" {
+		c.rows("delete from challenges where digest=$1 and purpose='totp-setup'", totpSetupDigest(c.sid))
+	}
+	c.rows("insert into sessions(id,digest,uid,agent,method,expires) values($1,$2,$3,left($4,200),$5,now()+interval '7 days')", sid, digest(t), uid, c.r.UserAgent(), method)
+	reqPolicy := c.db.userTotpPolicyRequired(u.s("role"))
+	needSetup := reqPolicy && !u.b("totp")
+	if needSetup {
+		c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'totp-setup',$2,'',now()+interval '7 days') on conflict(digest) do update set expires=excluded.expires", totpSetupDigest(sid), uid)
+	}
 	c.set("drive", t, 604800)
 	c.uid = uid
+	c.sid = sid
+	c.role = u.s("role")
 	c.audit("login", uid)
+	u["totpRequired"] = reqPolicy
+	u["totpSetupRequired"] = needSetup
 	return u
 }
 
@@ -953,6 +998,9 @@ func (c *request) auth() any {
 		return c.mail()
 	case "POST /logout":
 		c.rows("delete from sessions where id=$1", c.sid)
+		if c.sid != "" {
+			c.rows("delete from challenges where digest=$1 and purpose='totp-setup'", totpSetupDigest(c.sid))
+		}
 		c.queueEvictSession(c.sid, "logout")
 		c.set("drive", "", -1)
 		return nil
@@ -963,6 +1011,8 @@ func (c *request) auth() any {
 		u["emailVerificationAvailable"] = c.settings("smtp").b("enabled")
 		u["unreadNotifications"] = c.unreadNotificationCount()
 		u["recoveryCodesRemaining"] = c.recoveryCodesRemaining(c.uid)
+		u["totpRequired"] = c.db.userTotpPolicyRequired(u.s("role"))
+		u["totpSetupRequired"] = c.isTotpSetupRestricted()
 		return u
 	case "GET /me/avatar":
 		return c.getUserAvatar(c.uid)
@@ -1062,10 +1112,28 @@ func (c *request) auth() any {
 		step := totp(unseal(x.s("payload")), strings.TrimSpace(m.s("code")))
 		codes, hashes := generateRecoveryCodes()
 		c.rows("update users set totp=$2,last_step=$3,recovery=$4 where id=$1", c.uid, x.s("payload"), step, jsonStr(hashes))
+		wasSetup := c.one("delete from challenges where digest=$1 and purpose='totp-setup' returning subject", totpSetupDigest(c.sid)) != nil
+		c.rows("delete from challenges where subject=$1 and purpose='totp-setup'", c.uid)
+		if wasSetup {
+			oldSess := c.one("select method,agent from sessions where id=$1", c.sid)
+			sessMethod := "password"
+			sessAgent := c.r.UserAgent()
+			if oldSess != nil {
+				sessMethod = fallback(oldSess.s("method"), "password")
+				sessAgent = oldSess.s("agent")
+			}
+			newSID := id()
+			newTok := id()
+			c.rows("insert into sessions(id,digest,uid,agent,method,renewed,expires) values($1,$2,$3,left($4,200),$5,now(),now()+interval '7 days')", newSID, digest(newTok), c.uid, sessAgent, sessMethod)
+			c.rows("delete from sessions where id=$1", c.sid)
+			c.queueEvictSession(c.sid, "session_revoked")
+			c.sid = newSID
+			c.set("drive", newTok, 604800)
+		}
 		c.revokeOthers()
 		c.audit("totp-enable", c.uid)
 		c.notify(c.uid, "已开启账号二次验证，并生成了 10 个一次性恢复码")
-		return M{"recoveryCodes": codes, "remaining": int64(len(codes))}
+		return M{"recoveryCodes": codes, "remaining": int64(len(codes)), "totp": true, "totpSetupRequired": false}
 	case "POST /totp/rotate/start":
 		c.recent()
 		u := c.one("select username,totp from users where id=$1", c.uid)
@@ -1114,6 +1182,9 @@ func (c *request) auth() any {
 		return M{"recoveryCodes": codes, "remaining": int64(len(codes))}
 	case "DELETE /totp":
 		c.recent()
+		if c.db.userTotpPolicyRequired(c.role) {
+			fail(403, "totp_required", "站点已开启普通用户强制二次验证，当前无法关闭；如需更换设备请使用「更换验证器」，验证器丢失请联系管理员重置")
+		}
 		had := c.user(c.uid).b("totp")
 		c.rows("update users set totp='',last_step=-1,recovery='[]' where id=$1", c.uid)
 		c.rows("delete from challenges where subject=$1 and purpose in ('enroll','totp-rotate')", c.uid)
@@ -1133,9 +1204,11 @@ func (c *request) auth() any {
 	if strings.HasPrefix(key, "DELETE /sessions/") {
 		v := strings.TrimPrefix(c.path, "/sessions/")
 		if v == "others" {
+			c.rows("delete from challenges where subject=$1 and purpose='totp-setup' and digest<>$2", c.uid, totpSetupDigest(c.sid))
 			c.revokeOthers()
 		} else {
 			c.rows("delete from sessions where uid=$1 and id=$2", c.uid, v)
+			c.rows("delete from challenges where digest=$1 and purpose='totp-setup' and subject=$2", totpSetupDigest(v), c.uid)
 			c.queueEvictSession(v, "session_revoked")
 		}
 		return nil

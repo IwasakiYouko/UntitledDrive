@@ -327,6 +327,9 @@ func (c *request) mail() any {
 		if c.uid == "" {
 			fail(401, "unauthorized", "请先登录")
 		}
+		if c.isTotpSetupRestricted() {
+			failTotpSetupRequired()
+		}
 		c.recent()
 	}
 	if !c.settings("smtp").b("enabled") {

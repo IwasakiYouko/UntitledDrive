@@ -474,6 +474,9 @@ func (c *request) runBundlePreflight(p []string) bundlePreflightInfo {
 			if sess == nil {
 				fail(401, "unauthorized", "请先登录")
 			}
+			if c.db.isSessionTotpSetupRestricted(sess.s("id"), sess.s("uid"), sess.s("role")) {
+				failTotpSetupRequired()
+			}
 			uid := sess.s("uid")
 			f := require(c.one(visible+" and deleted is null and t.id=$2", uid, p[1]))
 			if f.s("kind") != "folder" {

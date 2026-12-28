@@ -73,14 +73,14 @@ function showRecoveryCodesModal(codes:string[],mode:'enable'|'regenerate',onDone
   onDone()
  },{once:true})
 }
-async function enroll(signal?:AbortSignal){
+export async function enroll(signal?:AbortSignal,onCompleted?:()=>void){
  let data:Data
  try{
   data=await post('/totp/start')
  }catch(e){
   if(e instanceof ApiError&&e.code==='reauth'){
    if(state.user)state.user.recentAuth=false
-   toast(t('请先完成近期身份验证，通过后再次点击「开启验证」。|Verify your identity first, then click Enable again.|先に本人確認を完了してから、もう一度「有効化」を押してください。'))
+   toast(t('请先完成近期身份验证，通过后再次点击「开启验证 / 立即设置二次验证」。|Verify your identity first, then click Enable / Set up two-step verification again.|先に本人確認を完了してから、もう一度「有効化 / 二段階認証を設定する」を押してください。'))
    return
   }
   throw e
@@ -117,10 +117,11 @@ async function enroll(signal?:AbortSignal){
   const codes=Array.isArray(r.recoveryCodes)?r.recoveryCodes.map(String):[]
   if(state.user){
    state.user.totp=true
+   state.user.totpSetupRequired=false
    state.user.recoveryCodesRemaining=typeof r.remaining==='number'?r.remaining:codes.length
   }
   d.close()
-  queueMicrotask(()=>showRecoveryCodesModal(codes,'enable',()=>state.refresh()))
+  queueMicrotask(()=>showRecoveryCodesModal(codes,'enable',()=>{if(onCompleted)onCompleted();else state.refresh()}))
  },field('第 2 步：输入验证器显示的 6 位验证码|Step 2: Enter the 6-digit code from your authenticator|ステップ2：認証アプリに表示された6桁コードを入力',codeEl,true))
  const d=modal(security,
   hint('第 1 步：使用验证器应用扫描下方二维码，或手动输入 Base32 密钥（二维码在本地生成，不外送或缓存）。|Step 1: Scan the QR code below with your authenticator app, or enter the Base32 key manually (generated locally; never sent externally or cached).|ステップ1：認証アプリで下のQRコードをスキャンするか、Base32キーを手動入力してください（端末内でローカル生成され、外部送信・保存されません）。'),
@@ -301,6 +302,13 @@ function confirmDisableTotp(user:User){
       d.close()
       activeReauth?.querySelector<HTMLElement>('input,button')?.focus()
       toast(t('请先完成近期身份验证，通过后再次关闭二次验证。|Verify your identity first, then disable two-step verification again.|先に本人確認を完了してから、再度二段階認証を無効化してください。'))
+      return
+     }
+     if(e instanceof ApiError&&e.code==='totp_required'){
+      user.totpRequired=true
+      d.close()
+      toast(message(e),true)
+      void refresh()
       return
      }
      throw e
@@ -1160,7 +1168,17 @@ export function account(page:string,signal?:AbortSignal){
   row(verifyBtn)
  )
  const remCount=typeof user.recoveryCodesRemaining==='number'&&Number.isFinite(user.recoveryCodesRemaining)?Math.max(0,Math.trunc(user.recoveryCodesRemaining)):null
- const totpStatusBadge=h('span','stateTag'+(user.totp?'':' warn'),t(user.totp?'✓ 已开启|✓ Enabled|✓ 有効':'○ 未开启|○ Not enabled|○ 無効'))
+ const policyRequired=Boolean(user.totpRequired)
+ const totpStatusBadge=h('span','stateTag'+(user.totp?'':policyRequired?' bad':' warn'),t(
+  user.totp
+   ?(policyRequired?'✓ 已开启（站点要求保持开启）|✓ Enabled (required by site)|✓ 有効（サイト規定により必須）':'✓ 已开启|✓ Enabled|✓ 有効')
+   :(policyRequired?'! 未开启（站点已要求普通用户开启）|! Not enabled (required for standard users)|! 未設定（一般ユーザーは必須）':'○ 未开启|○ Not enabled|○ 無効')
+ ))
+ const totpPolicyNotice=policyRequired
+  ?(!user.totp
+   ?h('p','envNotice wrap',t('站点管理员已要求普通用户开启二次验证。当前已登录会话仍可继续使用，但下次登录时须先完成验证器绑定；建议现在即绑定验证器并妥善保存一次性恢复码。|Site policy requires standard users to enable two-step verification. Your current session can continue, but your next sign-in will require completing setup first. We recommend binding an authenticator and saving recovery codes now.|一般ユーザーには二段階認証が必須です。現在のセッションはそのまま利用できますが、次回ログイン時は先に設定が必要になります。今のうちに認証アプリを登録し、復旧コードを保存してください。'))
+   :hint('当前站点已开启「普通用户强制开启二次验证」，本人无法自助关闭；如需更换设备请使用「更换验证器」，验证器丢失请联系管理员重置。|Standard-user mandatory two-step verification is enabled, so you cannot disable it here. Use Switch authenticator to change devices, or contact an administrator if you lost access.|一般ユーザー二段階認証の必須化が有効なため、自身では無効化できません。端末変更には「認証アプリを変更」を利用し、紛失時は管理者へご連絡ください。'))
+  :null
  const totpInfo=user.totp?(()=>{
   const low=remCount!==null&&remCount<3
   const emptyCodes=remCount===0
@@ -1183,16 +1201,19 @@ export function account(page:string,signal?:AbortSignal){
    hint(remHint)
   )
  })():hint('开启后，登录时除第一因素外还须输入验证器 6 位动态码；支持本地生成二维码扫码或手动输入 Base32 密钥，并一次性生成 10 个恢复码。|When enabled, sign-in requires a 6-digit authenticator code in addition to your first factor (local QR code or manual Base32 key, plus 10 one-time recovery codes).|有効にするとログイン時に認証アプリの6桁コードが必要になります（ローカルQRコード・Base32手動入力・使い捨て復旧コード10件に対応）。')
+ const disableLockedBtn=btn('关闭验证（站点要求保持开启）|Disable (required by site)|無効化（サイト規定により不可）',()=>{},'outline')
+ disableLockedBtn.disabled=true
+ disableLockedBtn.setAttribute('aria-disabled','true')
  const totpButtons=h('div','row totpActions',
   btn(reauthLabel,reauth,'outline'),
   user.totp&&btn('更换验证器|Switch authenticator|認証アプリを変更',()=>rotateAuthenticator(user,signal),'outline'),
   user.totp&&btn('重新生成恢复码|Regenerate recovery codes|復旧コードを再生成',()=>confirmRegenerateRecoveryCodes(user),'outline'),
   user.totp
-   ?btn('关闭验证|Disable|無効化',()=>confirmDisableTotp(user),'danger')
-   :btn('开启验证|Enable|有効化',()=>enroll(signal),'primary')
+   ?(policyRequired?disableLockedBtn:btn('关闭验证|Disable|無効化',()=>confirmDisableTotp(user),'danger'))
+   :btn(policyRequired?'立即开启二次验证|Enable two-step verification|今すぐ二段階認証を有効化':'开启验证|Enable|有効化',()=>enroll(signal),'primary')
  )
  box.append(card(appearance(),avatarBox,form(save,async v=>{await patch('/me',v);Object.assign(user,v);await refresh()},itemField('displayName','text',user.displayName||user.username,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),h('span','wrap',formatTermsConsent(user)),link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
- card(row(title(security),totpStatusBadge),totpInfo,totpButtons,form('修改密码|Change password|パスワード変更',async v=>{await post('/me/password',v);location.replace('/')},password(),field('新密码|New password|新しいパスワード',input('newPassword','password'),true))),
+ card(row(title(security),totpStatusBadge),totpPolicyNotice,totpInfo,totpButtons,form('修改密码|Change password|パスワード変更',async v=>{await post('/me/password',v);location.replace('/')},password(),field('新密码|New password|新しいパスワード',input('newPassword','password'),true))),
  card(title(session),sessionsGeo,btn('退出其他设备|Sign out other devices|他の端末からログアウト',()=>kick('others')),sessions))
  if(user.role==='user'){
  const providers=div()

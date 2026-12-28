@@ -8102,3 +8102,236 @@ func TestUserLinkExceptionsAndBundleThrottling(t *testing.T) {
 		t.Fatalf("bundle coordinator leaked state: active=%d keys=%d queue=%d tickets=%d", leakedActive, leakedKeys, leakedQueue, leakedTickets)
 	}
 }
+
+func TestAdminAuthForceUserTotpPolicy(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	synthPass := "SynthA4TotpPass#2026!"
+
+	cookieSuper := seedUserSession(d, "a4-super", "superadmin", 64<<20)
+	cookieAdmin := seedUserSession(d, "a4-admin", "admin", 64<<20)
+	cookieExist := seedUserSession(d, "a4-user-exist", "user", 64<<20)
+	cookieTotpU := seedUserSession(d, "a4-user-totp", "user", 64<<20)
+	_ = seedUserSession(d, "a4-user-fresh", "user", 64<<20)
+	d.rows("delete from sessions where uid='a4-user-fresh'")
+	for _, uid := range []string{"a4-super", "a4-admin", "a4-user-exist", "a4-user-totp", "a4-user-fresh"} {
+		d.rows("update users set password=$2 where id=$1", uid, passwordOp(synthPass, ""))
+	}
+
+	extractDriveCookie := func(rec *httptest.ResponseRecorder) string {
+		for _, ck := range rec.Result().Cookies() {
+			if ck.Name == "drive" && ck.Value != "" {
+				return ck.Value
+			}
+		}
+		return ""
+	}
+	enrollTotp := func(cookie string) (M, *httptest.ResponseRecorder) {
+		stRec := callDrive("POST", "/api/v1/totp/start", cookie, strings.NewReader(`{}`), jsonHdr)
+		if stRec.Code != 200 {
+			t.Fatalf("/totp/start expected 200, got %d %s", stRec.Code, stRec.Body.String())
+		}
+		sec := decodeJSON(t, stRec).s("secret")
+		code := syntheticTOTPCode(t, sec, time.Now().Unix()/30)
+		cfRec := callDrive("POST", "/api/v1/totp/confirm", cookie, strings.NewReader(fmt.Sprintf(`{"code":%q}`, code)), jsonHdr)
+		if cfRec.Code != 200 {
+			t.Fatalf("/totp/confirm expected 200, got %d %s", cfRec.Code, cfRec.Body.String())
+		}
+		return decodeJSON(t, cfRec), cfRec
+	}
+
+	// Pre-enroll TOTP for a4-user-totp before policy is turned on.
+	enrollTotp(cookieTotpU)
+
+	// 1. Legacy compatibility (missing requireUserTotp defaults to false), role boundary, and validation (D67 forbids admin-forced keys).
+	d.rows("update settings set vals=vals-'requireUserTotp' where section='auth'")
+	authGet := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/auth", cookieSuper, nil, nil))
+	authVals := M(authGet["values"].(map[string]any))
+	if authVals.b("requireUserTotp") || !authVals.has("requireUserTotp") {
+		t.Fatalf("legacy auth settings expected requireUserTotp=false default, got %v", authVals)
+	}
+	authVer := authGet.n("version")
+	if rec := callDrive("PATCH", "/api/v1/admin/settings/auth", cookieAdmin, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"requireUserTotp":true}}`, authVer)), jsonHdr); rec.Code != 403 {
+		t.Fatalf("regular admin PATCH /admin/settings/auth expected 403, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := callDrive("PATCH", "/api/v1/admin/settings/auth", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"requireUserTotp":"yes"}}`, authVer)), jsonHdr); rec.Code != 400 {
+		t.Fatalf("non-bool requireUserTotp expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+	for _, forbiddenKey := range []string{"requireAdminTotp", "forceAdminTotp", "requireAllTotp"} {
+		body := fmt.Sprintf(`{"version":%d,"values":{%q:true}}`, authVer, forbiddenKey)
+		if rec := callDrive("PATCH", "/api/v1/admin/settings/auth", cookieSuper, strings.NewReader(body), jsonHdr); rec.Code != 400 {
+			t.Fatalf("forbidden admin-forcing key %s expected 400 (D67), got %d %s", forbiddenKey, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Superadmin enables requireUserTotp=true (immediate save + history + audit).
+	enRec := callDrive("PATCH", "/api/v1/admin/settings/auth", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"requireUserTotp":true}}`, authVer)), jsonHdr)
+	if enRec.Code != 200 {
+		t.Fatalf("enable requireUserTotp expected 200, got %d %s", enRec.Code, enRec.Body.String())
+	}
+	enData := decodeJSON(t, enRec)
+	authVer = enData.n("version")
+	if !M(enData["values"].(map[string]any)).b("requireUserTotp") {
+		t.Fatalf("expected requireUserTotp=true after PATCH, got %v", enData)
+	}
+	histList := decodeJSON(t, callDrive("GET", "/api/v1/admin/history?section=auth&limit=5", cookieSuper, nil, nil))
+	histItems, _ := histList["items"].([]any)
+	if len(histItems) == 0 {
+		t.Fatalf("expected auth settings history entry after enabling requireUserTotp")
+	}
+	if d.one("select id from audit where actor='a4-super' and action='settings' and target='auth'") == nil {
+		t.Fatalf("expected settings audit entry for auth")
+	}
+
+	// Existing standard-user session is NOT forcibly cut off (ADR 0013 TQ-04 remains pending), while /me reports totpRequired=true, totpSetupRequired=false.
+	meExist := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieExist, nil, nil))
+	if meExist.b("totp") || !meExist.b("totpRequired") || meExist.b("totpSetupRequired") {
+		t.Fatalf("existing user session expected totp=false totpRequired=true totpSetupRequired=false, got %v", meExist)
+	}
+	if rec := callDrive("GET", "/api/v1/files", cookieExist, nil, nil); rec.Code != 200 {
+		t.Fatalf("existing user session must not be cut off (TQ-04 pending), expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Enabled standard user cannot self-disable TOTP while requireUserTotp is true (AUTH-05), but rotate stays available.
+	meTotpU := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieTotpU, nil, nil))
+	if !meTotpU.b("totp") || !meTotpU.b("totpRequired") || meTotpU.b("totpSetupRequired") {
+		t.Fatalf("enabled user /me expected totp=true totpRequired=true totpSetupRequired=false, got %v", meTotpU)
+	}
+	if rec := callDrive("DELETE", "/api/v1/totp", cookieTotpU, nil, nil); rec.Code != 403 || decodeJSON(t, rec).s("code") != "totp_required" {
+		t.Fatalf("standard user DELETE /totp while enforced expected 403 totp_required, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rotStart := callDrive("POST", "/api/v1/totp/rotate/start", cookieTotpU, strings.NewReader(`{}`), jsonHdr); rotStart.Code != 200 {
+		t.Fatalf("standard user /totp/rotate/start while enforced expected 200, got %d %s", rotStart.Code, rotStart.Body.String())
+	}
+	_ = callDrive("DELETE", "/api/v1/totp/rotate", cookieTotpU, nil, nil)
+
+	// 3. D67 admin & superadmin exemption: neither is forced on login, and both can freely disable TOTP.
+	for _, roleUser := range []string{"a4-admin", "a4-super"} {
+		loginRec := callDrive("POST", "/api/v1/login", "", strings.NewReader(fmt.Sprintf(`{"username":%q,"password":%q}`, roleUser, synthPass)), jsonHdr)
+		if loginRec.Code != 200 {
+			t.Fatalf("%s login expected 200, got %d %s", roleUser, loginRec.Code, loginRec.Body.String())
+		}
+		loginData := decodeJSON(t, loginRec)
+		if loginData.b("totpRequired") || loginData.b("totpSetupRequired") {
+			t.Fatalf("D67 violation: %s must never be constrained by requireUserTotp, got %v", roleUser, loginData)
+		}
+		ck := extractDriveCookie(loginRec)
+		if ck == "" {
+			t.Fatalf("%s login missing drive cookie", roleUser)
+		}
+		if dash := callDrive("GET", "/api/v1/admin/dashboard", ck, nil, nil); dash.Code != 200 {
+			t.Fatalf("%s dashboard expected 200 without 2FA, got %d %s", roleUser, dash.Code, dash.Body.String())
+		}
+		if roleUser == "a4-admin" {
+			enrollTotp(ck)
+			if delRec := callDrive("DELETE", "/api/v1/totp", ck, nil, nil); delRec.Code != 204 {
+				t.Fatalf("D67 violation: admin must be able to disable TOTP while requireUserTotp=true, got %d %s", delRec.Code, delRec.Body.String())
+			}
+		}
+	}
+
+	// 4. ADM-04.3: Non-TOTP standard user logging in after enabling enters a restricted setup session.
+	freshLogin := callDrive("POST", "/api/v1/login", "", strings.NewReader(fmt.Sprintf(`{"username":"a4-user-fresh","password":%q}`, synthPass)), jsonHdr)
+	if freshLogin.Code != 200 {
+		t.Fatalf("fresh user login expected 200, got %d %s", freshLogin.Code, freshLogin.Body.String())
+	}
+	freshLoginData := decodeJSON(t, freshLogin)
+	if freshLoginData.b("totp") || !freshLoginData.b("totpRequired") || !freshLoginData.b("totpSetupRequired") {
+		t.Fatalf("fresh non-TOTP user login expected totp=false totpRequired=true totpSetupRequired=true, got %v", freshLoginData)
+	}
+	cookieRestricted := extractDriveCookie(freshLogin)
+	if cookieRestricted == "" {
+		t.Fatalf("fresh user login missing restricted cookie")
+	}
+	for _, blocked := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{"GET", "/api/v1/files", ""},
+		{"GET", "/api/v1/sessions", ""},
+		{"GET", "/api/v1/uploads", ""},
+		{"GET", "/api/v1/identities", ""},
+		{"GET", "/api/v1/notifications", ""},
+		{"GET", "/api/v1/notifications/stream", ""},
+		{"POST", "/api/v1/email/verify", `{"email":"synth@example.invalid","code":"000000"}`},
+		{"PATCH", "/api/v1/me", `{"displayName":"BlockedRename"}`},
+	} {
+		var rdr io.Reader
+		var hdr map[string]string
+		if blocked.body != "" {
+			rdr = strings.NewReader(blocked.body)
+			hdr = jsonHdr
+		}
+		rec := callDrive(blocked.method, blocked.path, cookieRestricted, rdr, hdr)
+		if rec.Code != 403 || decodeJSON(t, rec).s("code") != "totp_setup_required" {
+			t.Fatalf("restricted session %s %s expected 403 totp_setup_required, got %d %s", blocked.method, blocked.path, rec.Code, rec.Body.String())
+		}
+	}
+	// Allowed setup endpoints: GET /me and PATCH /me preferences-only.
+	meRestr := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieRestricted, nil, nil))
+	if !meRestr.b("totpRequired") || !meRestr.b("totpSetupRequired") {
+		t.Fatalf("restricted /me expected totpRequired=true totpSetupRequired=true, got %v", meRestr)
+	}
+	if rec := callDrive("PATCH", "/api/v1/me", cookieRestricted, strings.NewReader(`{"preferences":{"theme":"dark"}}`), jsonHdr); rec.Code != 200 {
+		t.Fatalf("restricted PATCH /me preferences expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Completing TOTP enrollment rotates the session cookie, clears totpSetupRequired, and unlocks normal access.
+	cfData, cfRec := enrollTotp(cookieRestricted)
+	if !cfData.b("totp") || cfData.b("totpSetupRequired") || cfData["remaining"] != float64(10) {
+		t.Fatalf("restricted /totp/confirm expected totp=true totpSetupRequired=false remaining=10, got %v", cfData)
+	}
+	cookieUpgraded := extractDriveCookie(cfRec)
+	if cookieUpgraded == "" || cookieUpgraded == cookieRestricted {
+		t.Fatalf("expected rotated session cookie after restricted TOTP enrollment")
+	}
+	if oldMe := callDrive("GET", "/api/v1/me", cookieRestricted, nil, nil); oldMe.Code != 401 {
+		t.Fatalf("old restricted cookie must be revoked after upgrade, expected 401, got %d", oldMe.Code)
+	}
+	newMe := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieUpgraded, nil, nil))
+	if !newMe.b("totp") || !newMe.b("totpRequired") || newMe.b("totpSetupRequired") {
+		t.Fatalf("upgraded /me expected totp=true totpRequired=true totpSetupRequired=false, got %v", newMe)
+	}
+	if rec := callDrive("GET", "/api/v1/files", cookieUpgraded, nil, nil); rec.Code != 200 {
+		t.Fatalf("upgraded session GET /files expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := callDrive("DELETE", "/api/v1/totp", cookieUpgraded, nil, nil); rec.Code != 403 || decodeJSON(t, rec).s("code") != "totp_required" {
+		t.Fatalf("upgraded user DELETE /totp while still enforced expected 403 totp_required, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Turning OFF requireUserTotp notifies superadmins (ADM-04.2), never disables users' existing TOTP (AUTH-12.4),
+	//    immediately lifts pending restricted sessions, and re-allows voluntary DELETE /totp.
+	existLogin2 := callDrive("POST", "/api/v1/login", "", strings.NewReader(fmt.Sprintf(`{"username":"a4-user-exist","password":%q}`, synthPass)), jsonHdr)
+	if existLogin2.Code != 200 || !decodeJSON(t, existLogin2).b("totpSetupRequired") {
+		t.Fatalf("a4-user-exist re-login expected 200 totpSetupRequired=true, got %d %s", existLogin2.Code, existLogin2.Body.String())
+	}
+	cookieExistRestr := extractDriveCookie(existLogin2)
+	if rec := callDrive("GET", "/api/v1/files", cookieExistRestr, nil, nil); rec.Code != 403 || decodeJSON(t, rec).s("code") != "totp_setup_required" {
+		t.Fatalf("a4-user-exist restricted session expected 403 totp_setup_required, got %d", rec.Code)
+	}
+
+	disRec := callDrive("PATCH", "/api/v1/admin/settings/auth", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"requireUserTotp":false}}`, authVer)), jsonHdr)
+	if disRec.Code != 200 {
+		t.Fatalf("disable requireUserTotp expected 200, got %d %s", disRec.Code, disRec.Body.String())
+	}
+	if d.one("select id from notifications where uid='a4-super' and message like '%普通用户强制开启二次验证%'") == nil {
+		t.Fatalf("disabling requireUserTotp expected superadmin security notification (ADM-04.2)")
+	}
+	// Existing TOTP & recovery codes remain untouched.
+	meFreshAfterOff := decodeJSON(t, callDrive("GET", "/api/v1/me", cookieUpgraded, nil, nil))
+	if !meFreshAfterOff.b("totp") || meFreshAfterOff.b("totpRequired") || meFreshAfterOff["recoveryCodesRemaining"] != float64(10) {
+		t.Fatalf("AUTH-12.4 violation: disabling policy must keep existing user TOTP & 10 recovery codes, got %v", meFreshAfterOff)
+	}
+	// Pending restricted session is unblocked immediately.
+	if rec := callDrive("GET", "/api/v1/files", cookieExistRestr, nil, nil); rec.Code != 200 {
+		t.Fatalf("pending restricted session expected immediate unblock after policy off, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Voluntary DELETE /totp is now allowed again.
+	if rec := callDrive("DELETE", "/api/v1/totp", cookieUpgraded, nil, nil); rec.Code != 204 {
+		t.Fatalf("voluntary DELETE /totp after policy off expected 204, got %d %s", rec.Code, rec.Body.String())
+	}
+}

@@ -494,6 +494,9 @@ func inspectSnapshotAssets(key string, insert func(snapshotRow), out string) (in
 				if m.s("section") == "auth" {
 					v["registration"] = false
 					v["emailLogin"] = false
+					if _, exists := v["requireUserTotp"]; !exists {
+						v["requireUserTotp"] = false
+					}
 				}
 			case "links":
 				if v, ok := m["vals"].(map[string]any); ok {

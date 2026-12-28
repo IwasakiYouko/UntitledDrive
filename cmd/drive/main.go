@@ -469,6 +469,9 @@ func (c *request) route() any {
 	case "node-enrollment":
 		return c.enrollNode()
 	case "auth", "identities":
+		if (p[0] == "identities" || (p[0] == "auth" && c.method == "POST" && p[2] == "start" && c.data.b("bind"))) && c.isTotpSetupRestricted() {
+			failTotpSetupRequired()
+		}
 		return c.oauth(p)
 	case "setup", "site", "pages", "login", "register", "reset", "email", "captcha":
 		return c.auth()
@@ -477,6 +480,18 @@ func (c *request) route() any {
 	}
 	if c.uid == "" {
 		fail(401, "unauthorized", "请先登录")
+	}
+	if c.isTotpSetupRestricted() {
+		allowed := false
+		switch c.method + " " + c.path {
+		case "GET /me", "POST /logout", "POST /reauth", "POST /totp/start", "POST /totp/confirm":
+			allowed = true
+		case "PATCH /me":
+			allowed = len(c.data) == 1 && c.data.has("preferences")
+		}
+		if !allowed {
+			failTotpSetupRequired()
+		}
 	}
 	switch p[0] {
 	case "admin":

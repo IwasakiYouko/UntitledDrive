@@ -741,6 +741,9 @@ func (c *request) processBatchedItem(d *db, packs map[string]*os.File, it *batch
 	if c.uid == "" {
 		fail(401, "unauthorized", "请先登录")
 	}
+	if c.isTotpSetupRestricted() {
+		failTotpSetupRequired()
+	}
 	checkConflictMode(it.conflict)
 	name := nameOK(it.filename)
 	dest := c.folder(it.parentId)
