@@ -207,7 +207,9 @@ export function hardwarePanel(opts:HardwarePanelOptions){
   // 1. Hardware & target mapping card
   const targetRows=targets.map(item=>{
    const id=String(item.target||'')
-   const name=id==='fast'?'FAST_DIR':'BULK_DIR'
+   const name=id==='fast'
+    ?t('FAST_DIR（可选独立测速目录）|FAST_DIR (optional benchmark scratch)|FAST_DIR（任意ベンチマーク用領域）')
+    :t('BULK_DIR（默认用户文件与派生物目录）|BULK_DIR (default user files & derivatives)|BULK_DIR（既定ファイル・派生物領域）')
    let badgeCls='stateTag',badgeText='✓ '+t('已核验可测速|Verified for benchmark|計測可能')
    if(!item.configured){badgeCls='stateTag unknown';badgeText='? '+t('未配置|Unconfigured|未設定')}
    else if(!item.ready){badgeCls='stateTag bad';badgeText='! '+t('不可测速|Unavailable|計測不可')}
@@ -216,23 +218,25 @@ export function hardwarePanel(opts:HardwarePanelOptions){
    if(typeof item.free==='number')infoParts.push(t('剩余|Free|空き')+': '+size(item.free))
    if(typeof item.writable==='number')infoParts.push(t('可写|Writable|書込可能')+': '+size(item.writable))
    if(item.configured)infoParts.push(t('介质|Media|媒体')+': '+mediaLabel(String(item.media||'unknown'),String(item.mediaReason||'')))
-   if(id==='fast'&&item.sameFsAsBulk===true)infoParts.push(t('与 BULK_DIR 同一文件系统|Same FS as BULK_DIR|BULK_DIR と同一FS'))
+   if(id==='fast'&&item.configured&&item.sameFsAsBulk===true)infoParts.push(t('与 BULK_DIR 同一文件系统（未跨文件系统分离）|Same FS as BULK_DIR (not separated)|BULK_DIR と同一FS（未分離）'))
+   else if(id==='fast'&&item.configured&&item.sameFsAsBulk===false)infoParts.push(t('与 BULK_DIR 不同文件系统（物理独立盘须在宿主机核实）|Distinct FS from BULK_DIR (verify physical disk on host)|BULK_DIR と別FS（物理ディスク独立性はホストで確認）'))
    const reasonText=item.reason?targetReasonText(id,String(item.reason)):''
    return h('li','envCheckItem stack '+(item.ready?'pass':item.configured?'warn':'unknown'),
-    h('div','row envCheckHead',h('strong','',name),h('div','envCheckBadges',h('span',badgeCls,badgeText))),
+    h('div','row envCheckHead',h('strong','wrap',name),h('div','envCheckBadges',h('span',badgeCls,badgeText))),
     infoParts.length?h('small','muted wrap',infoParts.join(' · ')):null,
     reasonText?h('p','wrap',reasonText):null
    )
   })
 
   const detCard=card(
-   title('硬件检测与目录映射（INS-04）|Hardware detection & directory mapping (INS-04)|ハードウェア検出とディレクトリ対応（INS-04）'),
+   title('硬件检测与存储位置映射|Hardware detection & storage mapping|ハードウェア検出と保存先の対応'),
    h('div','row poolFacts',
     hint('CPU：'+(typeof det.cpu==='number'?String(det.cpu)+' '+t('核|cores|コア'):t('未知|Unknown|不明'))),
     hint(t('内存|Memory|メモリ')+'：'+memText),
     det.os||det.arch?hint(String(det.os||'')+'/'+String(det.arch||'')):null
    ),
-   targetRows.length?h('ul','envCheckList',...targetRows):hint('尚未获取目录映射信息。|Directory mapping not loaded yet.|ディレクトリ情報が未取得です。')
+   targetRows.length?h('ul','envCheckList',...targetRows):hint('尚未获取目录映射信息。|Directory mapping not loaded yet.|ディレクトリ情報が未取得です。'),
+   hint('位置与核验边界：程序状态与主密钥位于 DRIVE_STATE、数据库位于部署配置的独立卷；用户文件与预览派生物默认写入 BULK_DIR/default。FAST_DIR 仅作可选磁盘测速临时目录（未配置不影响程序使用 SSD 状态盘）。“已核验可测速”仅表示目录可写且哨兵匹配，不能证明宿主机已挂载独立物理硬盘，介质不可识别时如实显示「未知」。|Placement & verification boundary: program state/master key stay in DRIVE_STATE and the database in its configured volume; user files and preview derivatives go to BULK_DIR/default. FAST_DIR is only an optional benchmark scratch directory (leaving it unset does not affect normal operation). "Verified for benchmark" confirms writability and sentinel match only—it does not prove separate physical SSD/HDD disks are mounted; unverifiable media is shown as Unknown.|配置と検証範囲：状態・マスターキーは DRIVE_STATE、DBは個別ボリューム、ユーザーファイルと派生物は BULK_DIR/default に保存されます。FAST_DIR は任意の計測用一時領域であり未設定でも通常稼働に影響しません。「計測可能」は書き込み可否とマーカー一致のみを示し、物理SSD/HDDの分離マウントは証明しません（判別不可の媒体は「不明」表示）。')
   )
 
   // 2. Optional ~60s disk benchmark card
@@ -396,10 +400,10 @@ export function hardwarePanel(opts:HardwarePanelOptions){
   const cuBuckets=(cu?.buckets&&typeof cu.buckets==='object'?cu.buckets:null) as Data|null
   const cacheCard=cu&&cuBuckets?card(
    row(
-    title('HDD 衍生缓存与临时目录占用（MED-09）|HDD derivative & temp cache usage (MED-09)|HDD 派生・一時キャッシュ使用量（MED-09）'),
+    title('默认存储池衍生缓存与临时目录占用|Default pool derivative & temp cache usage|既定プールの派生・一時キャッシュ使用量'),
     h('span','end muted',`${size(Number(cu.totalBytes||0))} / ${size(Number(cu.budget||0))}（${Number(cu.totalFiles||0)} ${t('个文件|files|件')}）`)
    ),
-   hint('全部预览派生物与转换临时文件均位于默认存储池 HDD（BULK_DIR/default/derivatives/），不计入用户配额；各分类超过 90% 时仅淘汰本类最久未访问闲置文件至 ≤90%（上限请在「媒体与预览」调整）。|All preview derivatives and temp work files stay on the default HDD pool (BULK_DIR/default/derivatives/), separate from user quotas. Each category evicts only its own oldest idle files down to ≤90% when exceeding 90% (adjust caps in Media & Preview).|すべてのプレビュー派生物と一時ファイルは既定HDDプールに配置されユーザー容量とは別枠です。各種別が90%超の際は当該種別の最古未使用項目のみ90%以下へ回収します（上限は「メディアとプレビュー」で変更）。'),
+   hint('全部预览派生物与转换临时文件均位于默认存储池（BULK_DIR/default/derivatives/；按分盘部署约定应挂载于数据盘，实际物理介质请以宿主机挂载为准），不计入用户配额；各分类超过 90% 时仅淘汰本类最久未访问闲置文件至 ≤90%（上限请在「媒体与预览」调整）。|All preview derivatives and temp work files stay in the default pool (BULK_DIR/default/derivatives/, intended for the data volume by split-disk deployment convention; verify physical disk media on the host), separate from user quotas. Each category evicts only its own oldest idle files down to ≤90% when exceeding 90% (adjust caps in Media & Preview).|すべてのプレビュー派生物と一時ファイルは既定プール（BULK_DIR/default/derivatives/、分離構成の規約上はデータ用ディスクへマウント・実媒体はホストで確認）に配置されユーザー容量とは別枠です。各種別が90%超の際は当該種別の最古未使用項目のみ90%以下へ回収します（上限は「メディアとプレビュー」で変更）。'),
    ...([
     ['thumbnail','缩略图（.jpg，默认 30 GB）|Thumbnails (.jpg, default 30 GB)|サムネイル（.jpg・既定 30 GB）'],
     ['office','文档预览（.pdf，默认 30 GB）|Document preview (.pdf, default 30 GB)|文書プレビュー（.pdf・既定 30 GB）'],

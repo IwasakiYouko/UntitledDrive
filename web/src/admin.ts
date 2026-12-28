@@ -348,6 +348,9 @@ function poolMountNotice(p:Data):HTMLElement|null{
   el.setAttribute('role','alert')
   return el
  }
+ if(p.driver==='local'&&p.id==='default'&&(ms==='default_root'||ms==='separate_fs')){
+  return hint('位置与挂载核对：用户文件与预览派生物默认写入 BULK_DIR/default，程序状态与主密钥位于 DRIVE_STATE。当前「哨兵有效」与目录可写仅确认读写权限与池身份一致，不能单凭容器证明 BULK_DIR 已挂载在独立物理数据盘上；实际物理硬盘与 SSD/HDD 分盘状态请由部署者在宿主机核实。|Placement & mount check: user files and preview derivatives go to BULK_DIR/default, while program state and master key stay in DRIVE_STATE. "Sentinel OK" and directory writability confirm access and pool identity only—the container cannot by itself prove BULK_DIR is mounted on a separate physical data disk; verify physical SSD/HDD mounts on the host.|配置とマウント確認：ユーザーファイルと派生物は BULK_DIR/default、状態とマスターキーは DRIVE_STATE に保存されます。「マーカー有効」と書き込み可否はアクセス権と識別子のみを確認し、BULK_DIR が独立した物理データディスクにマウントされているかはコンテナ単体では証明できないため、ホスト側で SSD/HDD 分離を確認してください。')
+ }
  if(p.driver==='local'&&p.id!=='default'&&ms==='separate_fs'){
   return hint('挂载核对：设备号（st.Dev）不同于默认存储根且 .drive 哨兵有效，属于独立文件系统挂载点；容器无法单凭设备号证明物理独立硬盘（如双分区/LVM），请由部署者在宿主机核对真实块设备，并点击「检测」验证实际写入权限。|Mount check: st.Dev differs from BULK_DIR with a valid .drive sentinel (distinct filesystem mountpoint). Container stat alone cannot prove a separate physical HDD (e.g. partitions/LVM); verify the host block device and run Probe to test actual write permissions.|マウント確認：st.Dev が BULK_DIR と異なり .drive マーカーも有効な独立ファイルシステムです。コンテナ単体では物理独立HDD（別パーティションやLVMとの区別）を証明できないため、ホスト側で実ディスクを確認し「確認」で実書き込みを検証してください。')
  }
@@ -2129,6 +2132,8 @@ function records(key:string){
    notes.push(hint('挂载核对：当前子目录设备号（st.Dev）不同于默认存储根，属于独立文件系统挂载点；容器无法单独证明物理单盘或磁盘介质，请由部署者在宿主机核对真实块设备与挂载。|Mount check: st.Dev differs from BULK_DIR, indicating a distinct filesystem mountpoint. The container cannot prove physical disk isolation on its own; verify the actual block device/mount on the host.|マウント確認：st.Dev が BULK_DIR と異なる独立ファイルシステムです。コンテナ単体では物理ディスクの独立性を証明できないため、ホスト側で実ディスクとマウントを確認してください。'))
   }else if(ms==='same_fs_as_bulk'){
    notes.push(hint('挂载核对：当前与默认存储根（BULK_DIR）设备号相同并共用容量组（合法同盘多池可正常使用）。若预期为第二块独立硬盘，说明独立挂载未生效，请切为只读并核查宿主机挂载与容器绑定挂载。|Mount check: same st.Dev as BULK_DIR (shared capacity group; valid for same-disk multi-pool). If a separate HDD was expected, the independent mount is not active—keep read-only and verify host and container bind mounts.|マウント確認：BULK_DIR と同一の st.Dev（容量グループ共有・同一ディスク複数プールとして有効）です。独立HDDを想定している場合は未反映のため、読み取り専用のままホストとコンテナのマウントを確認してください。'))
+  }else if(r.id==='default'&&ms==='default_root'){
+   notes.push(hint('挂载核对：默认池位于 BULK_DIR/default；写入探测通过仅验证当前目录可写权限与 .drive 哨兵匹配，无法单凭容器证明独立物理硬盘或与 DRIVE_STATE 分盘成功，请在宿主机核实实际挂载。|Mount check: the default pool resides under BULK_DIR/default; a passing write probe verifies directory write permissions and .drive sentinel match only and cannot by itself prove a separate physical disk or split-disk separation from DRIVE_STATE—verify actual mounts on the host.|マウント確認：既定プールは BULK_DIR/default 配下にあります。書き込み確認の合格はディレクトリ権限と .drive マーカー一致のみを示し、独立した物理ディスクや DRIVE_STATE との分離成功自体は証明しないためホスト側で確認してください。'))
   }
   if(res.writeProbe==='skipped_readonly'){
    notes.push(hint('写入探测已按只读池规则跳过（未创建任何测试文件）。核对哨兵、挂载身份与容量无误后，请将池切为「读写」再执行一次「检测」验证实际写入权限。|Write probe skipped because the pool is read-only (no test file written). After confirming sentinel, mount identity, and capacity, switch to Active and run Probe again to verify real write permissions.|読み取り専用のため書き込みテストは省略されました（ファイル未作成）。マーカー・マウント種別・容量を確認後、「有効」へ切り替えて再度「確認」を実行し実書き込み権限を検証してください。'))
