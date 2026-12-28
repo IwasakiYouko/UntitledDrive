@@ -8,7 +8,7 @@ import {
   field, img, title, hint, t, lang, state, toast, actionToast, fail, message, load, modal,
   ask, facts, date, size, footer, pref, prefs, labels,
   save, remove, retry, closeText, empty, refresh,
-  views, category, downloadText, lazyChunk, notifSync, imeEvent, trackIme, type Action
+  views, category, downloadText, lazyChunk, notifSync, imeEvent, trackIme, entryLocation, type Action
 } from './ui'
 
 export {views}
@@ -584,7 +584,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  out.push(btn(duplicate,()=>destination(xs,'copy',duplicate)),btn(fav?'取消收藏|Unfavorite|解除':views.favorites,()=>act(fav?'unfavorite':'favorite')))
  if(more&&one){
  out.push(btn(detail,()=>{focus=x;inspect=true;draw()}))
- if(!home&&page!=='shared')out.push(btn('打开所在文件夹|Show folder|場所を開く',()=>openFolder(x.parentId)))
+ if(!home&&page!=='shared')out.push(btn('打开所在文件夹|Show folder|場所を開く',()=>x.shareRootId&&!x.parentId?go('shared'):openFolder(x.parentId)))
  if(x.kind==='file')out.push(btn(labels.versions,()=>versions(x)))
  out.push(btn(activityLabel,()=>openActivity(x)))
  }
@@ -648,7 +648,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  function draw(){
  const target=focus,selecting=isSelecting()
  pane.hidden=!inspect
- pane.replaceChildren(row(title(detail),btn('×',()=>{inspect=false;draw();if(focus)focusEntry(focus.id)},'end icon',closeText)),...(target?[h('div','sample',icon(target)),h('h3','wrap',target.name),row(...actions([target])),facts({size:target.kind==='file'?target.size:null,updatedAt:target.updatedAt,createdAt:target.createdAt,permission:target.permission}),...(!trash?[row(...(target.kind==='file'?[btn(labels.versions,()=>versions(target),'outline')]:[]),btn(activityLabel,()=>openActivity(target),'outline'))]:[])]:[hint('选择一个项目查看详情|Select an item to see details|項目を選択してください')]))
+ pane.replaceChildren(row(title(detail),btn('×',()=>{inspect=false;draw();if(focus)focusEntry(focus.id)},'end icon',closeText)),...(target?[h('div','sample',icon(target)),h('h3','wrap',target.name),row(...actions([target])),facts({...(search||target.path!==undefined?{location:entryLocation(target)}:{}),size:target.kind==='file'?target.size:null,updatedAt:target.updatedAt,createdAt:target.createdAt,permission:target.permission}),...(!trash?[row(...(target.kind==='file'?[btn(labels.versions,()=>versions(target),'outline')]:[]),btn(activityLabel,()=>openActivity(target),'outline'))]:[])]:[hint('选择一个项目查看详情|Select an item to see details|項目を選択してください')]))
  area.classList.toggle('selecting',selecting)
  tools.className='row tools'+(selecting?' selecting':'')
  if(selecting){
@@ -706,16 +706,18 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const cb=input('selected','checkbox',isSelected);cb.setAttribute('aria-label',t('选择|Select|選択')+' '+x.name)
   const cbWrap=wrapCheck(cb)
   const caption=(x.kind==='file'?size(x.size)+' · ':'')+date(x.deletedAt||x.updatedAt)
+  const loc=search?entryLocation(x):''
   const name=btn('',()=>{
    if(isSelecting()&&(isMobile()||touchMode)){toggleSelection(x,i,'name');return}
    open(x)
-  },'filename');name.title=x.name
+  },'filename');name.title=loc?x.name+' — '+loc:x.name
   if(mobilePicking){
    name.setAttribute('aria-pressed',isSelected?'true':'false')
-   name.setAttribute('aria-label',x.name+' · '+t(isSelected?'已选中，点按取消选择|Selected, tap to deselect|選択中、タップで解除':'未选中，点按选择|Not selected, tap to select|未選択、タップで選択'))
+   name.setAttribute('aria-label',x.name+(loc?' · '+loc:'')+' · '+t(isSelected?'已选中，点按取消选择|Selected, tap to deselect|選択中、タップで解除':'未选中，点按选择|Not selected, tap to select|未選択、タップで選択'))
   }
+  const pathMeta=loc?h('small','muted ellipsis entryPath',h('span','srOnly',t('位置：|Location: |場所：')),loc):null
   const mobileMeta=h('small','mobile muted',isSelected?h('span','selectChip','✓ '+t('已选|Selected|選択中')):null,caption)
-  name.append(h('span','ellipsis',(x.favorite?'★ ':'')+x.name),mobileMeta)
+  name.append(h('span','ellipsis',(x.favorite?'★ ':'')+x.name),pathMeta,mobileMeta)
   const moreBtn=btn('•••',()=>menu(x,moreBtn),'icon rowAction',detail)
   moreBtn.dataset.rowAction='1'
   moreBtn.addEventListener('pointerdown',e=>e.stopPropagation())

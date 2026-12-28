@@ -27,6 +27,19 @@ const visible = `select t.id,t.owner "ownerId",coalesce(parent,'') "parentId",na
  from tree t left join lateral (select file,permission from shares where file=any(t.ids) and uid=$1 order by permission desc,array_position(t.ids,file) limit 1) s on true
  where (owner=$1 or (s.file is not null and exists(select from users where id=t.owner and status='active'))) `
 
+const visibleWithPath = `select t.id,t.owner "ownerId",coalesce(parent,'') "parentId",name,kind,coalesce(size,0) size,created "createdAt",updated "updatedAt",deleted "deletedAt",version_id "versionId",hash,blob,pool,trashed,
+ exists(select from favorites where uid=$1 and file=t.id) favorite,
+ case when owner=$1 then 'owner' else s.permission end permission,s.file scope,
+ coalesce((
+  select string_agg(a.name,'/' order by p.ord)
+  from unnest(t.ids) with ordinality as p(aid,ord)
+  join files a on a.id=p.aid
+  where p.ord<cardinality(t.ids)
+    and p.ord>=(case when t.owner=$1 then 1 else array_position(t.ids,s.file) end)
+ ),'') "path"
+ from tree t left join lateral (select file,permission from shares where file=any(t.ids) and uid=$1 order by permission desc,array_position(t.ids,file) limit 1) s on true
+ where (owner=$1 or (s.file is not null and exists(select from users where id=t.owner and status='active'))) `
+
 func clean(m M) M {
 	if scope := m.s("scope"); scope != "" {
 		if scope == m.s("id") {
@@ -242,7 +255,11 @@ func (c *request) browse() M {
 	if view == "recent" || q != "" {
 		suffix = " limit 500"
 	}
-	rows := c.rows(visible+where+" order by "+order+",t.id"+suffix, args...)
+	selectSQL := visible
+	if q != "" {
+		selectSQL = visibleWithPath
+	}
+	rows := c.rows(selectSQL+where+" order by "+order+",t.id"+suffix, args...)
 	for _, m := range rows {
 		clean(m)
 	}

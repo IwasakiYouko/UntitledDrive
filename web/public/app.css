@@ -144,6 +144,7 @@ footer button{font-size:12px;color:var(--text-2)}
 .suggest{position:absolute;top:100%;width:100%;max-height:60vh;overflow:auto}
 .suggest:empty,.search:not(:focus-within) .suggest{display:none}
 .suggest button{text-align:left}
+.suggest .suggestItem{display:flex;flex-direction:column;align-items:stretch;gap:2px}
 .sidebar{background:var(--surface);border-right:var(--line);overflow:auto;padding:16px 12px;gap:4px}
 .sidebar button{display:flex;gap:12px;align-items:center;text-align:left;color:var(--text);flex-shrink:0}
 .sidebar button:nth-child(6),.sidebar button:nth-child(11){margin-top:12px}
@@ -173,7 +174,8 @@ footer button{font-size:12px;color:var(--text-2)}
 .fileRow.current:not(.selected){background:var(--hover);box-shadow:inset 3px 0 var(--border-strong)}
 .fileRow.selected{background:var(--selected);box-shadow:inset 4px 0 var(--primary);outline:1px solid var(--primary);outline-offset:-1px}
 .fileRow.pressing{background:var(--hover);transform:scale(.99)}
-.filename,.fileRow.selected .filename{text-align:left;color:var(--text);padding-inline:0;font-weight:400}
+.filename,.fileRow.selected .filename{text-align:left;color:var(--text);padding-inline:0;font-weight:400;min-width:0;width:100%}
+.entryPath{display:block;font-size:12px;line-height:1.35;margin-top:2px}
 .fileIcon{width:40px;height:40px;position:relative;display:grid;place-items:center;font-size:20px;color:var(--ft-doc);background:var(--surface-sunken);border-radius:8px}
 .fileIcon.pdf,.fileIcon.zip{font-size:12px;color:var(--danger)}
 .fileIcon.video{color:var(--ft-video)}

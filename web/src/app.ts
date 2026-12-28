@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {glyph} from './icons'
-import {api, post, files, id, base, type Data, type User} from './api'
+import {api, post, files, id, base, type Data, type Entry, type User} from './api'
 import {
   h, div, row, card, btn, link, go, form, input, select,
   field, title, hint, img, t, lang, state, toast, fail, message, load, modal, size,
@@ -8,7 +8,7 @@ import {
   siteText, colors, normalizeLangCode, views, sections, adminPages,
   clearVerifyReturn, savePostLogin, consumePostLogin, notifSync,
   hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry,
-  imeEvent, trackIme, type PageLang
+  imeEvent, trackIme, entryLocation, type PageLang
 } from './ui'
 
 const management='管理后台|Administration|管理画面',logout='退出登录|Sign out|ログアウト'
@@ -73,7 +73,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  if(signal.aborted||v!==version)return
  const ctrl=new AbortController()
  suggestCtrl=ctrl
- try{const r=await files(scopeSelect.value,{q},ctrl.signal);if(!signal.aborted&&!ctrl.signal.aborted&&v===version)suggest.replaceChildren(...r.items.slice(0,8).map(x=>link(x.name,x.kind==='folder'?'files/'+id(x.id):searchPath(x.name))),link('查看全部结果|All results|すべて表示',searchPath(q)))}catch(e){if(!signal.aborted&&!ctrl.signal.aborted&&!(e instanceof DOMException&&e.name==='AbortError'))fail(e)}
+ try{const r=await files(scopeSelect.value,{q},ctrl.signal);if(!signal.aborted&&!ctrl.signal.aborted&&v===version)suggest.replaceChildren(...r.items.slice(0,8).map((x:Entry)=>{const loc=entryLocation(x);const b=link('',x.kind==='folder'?'files/'+id(x.id):searchPath(x.name),'suggestItem');b.title=x.name+' — '+loc;b.append(h('span','ellipsis',x.name),h('small','muted ellipsis',loc));return b}),link('查看全部结果|All results|すべて表示',searchPath(q)))}catch(e){if(!signal.aborted&&!ctrl.signal.aborted&&!(e instanceof DOMException&&e.name==='AbortError'))fail(e)}
  },300)
  }
  searchBox.onsubmit=e=>{e.preventDefault();if(searchIme.guard())return;if(search.value.trim())go(searchPath(search.value.trim()))}
