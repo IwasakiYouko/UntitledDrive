@@ -2326,3 +2326,232 @@ func TestLocalCrossPoolMigratePreCommitInterruptAndRetry(t *testing.T) {
 		t.Fatal("migrated blobs failed verifyBlob on dstPool")
 	}
 }
+
+func TestLocalMigrateBackWithinRetentionProtectsPrimaryAndAccounting(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "mbk-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "mbk-u", "user", 64<<20)
+	bulkRoot := filepath.Join(root, "postgres", "bulk")
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	mkLocal := func(name string, budget int64) string {
+		t.Helper()
+		rec := callDrive("POST", "/api/v1/admin/pools", superCookie,
+			strings.NewReader(fmt.Sprintf(`{"name":%q,"driver":"local","budget":%d,"weight":1}`, name, budget)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("create local pool %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	// Pool A has an exact 4096-byte budget matching the two 2048-byte files so migrate-back
+	// also verifies A's own 7-day replicas are never double-counted against A's budget.
+	poolA := mkLocal("Migrate Back A", 4096)
+	poolB := mkLocal("Migrate Back B", 8192)
+
+	pinUser := func(pid string) {
+		t.Helper()
+		if rec := callDrive("PATCH", "/api/v1/admin/users/mbk-u", superCookie,
+			strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, pid)), jsonHdr); rec.Code != 200 {
+			t.Fatalf("pin user to %q: %d %s", pid, rec.Code, rec.Body.String())
+		}
+	}
+	setPoolStatus := func(pid, status string) {
+		t.Helper()
+		if rec := callDrive("PATCH", "/api/v1/admin/pools/"+pid, superCookie,
+			strings.NewReader(fmt.Sprintf(`{"status":%q}`, status)), jsonHdr); rec.Code != 200 {
+			t.Fatalf("set pool %s status=%s: %d %s", pid, status, rec.Code, rec.Body.String())
+		}
+	}
+	upload := func(fname string, payload []byte) (string, string, string) {
+		t.Helper()
+		body, ct := multipartBody(t, "", fname, payload)
+		up := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+		if up.Code != 200 {
+			t.Fatalf("upload %s: %d %s", fname, up.Code, up.Body.String())
+		}
+		fid := decodeJSON(t, up).s("id")
+		row := d.one("select blob,hash from tree where id=$1", fid)
+		return fid, row.s("blob"), row.s("hash")
+	}
+	runAllQueued := func(maxTicks int) {
+		t.Helper()
+		for range maxTicks {
+			if d.one("select id from jobs where status='queued' and kind in ('migrate','replicate') limit 1") == nil {
+				return
+			}
+			d.rows("begin")
+			d.runJob()
+			d.rows("commit")
+		}
+		t.Fatal("queued migration job did not finish within tick budget")
+	}
+
+	// 1. Upload two 2048 B files onto Pool A (packed) and clean staging.
+	pinUser(poolA)
+	payload1 := bytes.Repeat([]byte("P1"), 1024)
+	payload2 := bytes.Repeat([]byte("P2"), 1024)
+	file1, blob1, hash1 := upload("back1.bin", payload1)
+	file2, blob2, hash2 := upload("back2.bin", payload2)
+	pinUser("")
+
+	d.rows("begin")
+	d.cleanStaging()
+	d.rows("commit")
+
+	if d.one("select blob from pack_entries where pool=$1 and blob=$2", poolA, blob1) == nil ||
+		d.one("select blob from pack_entries where pool=$1 and blob=$2", poolA, blob2) == nil {
+		t.Fatal("expected both small files packed on Pool A before A->B migration")
+	}
+	if aUsed := d.one(poolSQL+" where id=$1", poolA).n("used"); aUsed != 4096 {
+		t.Fatalf("initial Pool A used=%d, want 4096", aUsed)
+	}
+
+	// 2. Migrate A -> B: B becomes primary (4096 B), A retains 7-day timed replicas (4096 B, at budget), user space stays 4096 B.
+	setPoolStatus(poolA, "readonly")
+	migAB := callDrive("POST", "/api/v1/admin/pools/"+poolA+"/migrate", superCookie,
+		strings.NewReader(fmt.Sprintf(`{"targetId":%q}`, poolB)), jsonHdr)
+	if migAB.Code != 200 {
+		t.Fatalf("queue A->B migrate: %d %s", migAB.Code, migAB.Body.String())
+	}
+	jobAB := decodeJSON(t, migAB).s("id")
+	runAllQueued(5)
+
+	if st := d.one("select status,done from jobs where id=$1", jobAB); st.s("status") != "done" || st.n("done") != 2 {
+		t.Fatalf("expected A->B done=2, got %v", st)
+	}
+	if n := d.one("select count(*) n from blobs where pool=$1 and id in ($2,$3)", poolB, blob1, blob2).n("n"); n != 2 {
+		t.Fatalf("expected both blobs primary on Pool B after A->B, got %d", n)
+	}
+	if n := d.one("select count(*) n from replicas where pool=$1 and blob in ($2,$3) and keep_until>now()", poolA, blob1, blob2).n("n"); n != 2 {
+		t.Fatalf("expected 2 active 7-day replicas on Pool A after A->B, got %d", n)
+	}
+	if aUsed, bUsed := d.one(poolSQL+" where id=$1", poolA).n("used"), d.one(poolSQL+" where id=$1", poolB).n("used"); aUsed != 4096 || bUsed != 4096 {
+		t.Fatalf("after A->B expected A.used=4096 B.used=4096, got A=%d B=%d", aUsed, bUsed)
+	}
+	if sp := decodeJSON(t, callDrive("GET", "/api/v1/space", userCookie, nil, nil)); sp.n("used") != 4096 {
+		t.Fatalf("user space must stay 4096 after A->B, got %v", sp)
+	}
+
+	// 3. Capacity guard check before migrate-back: restore A active; while B has an extra blob NOT replicated on A,
+	//    migrating B -> full-budget A MUST still reject 507 capacity.
+	setPoolStatus(poolA, "active")
+	pinUser(poolB)
+	extraFile, _, _ := upload("extra-only-on-b.bin", bytes.Repeat([]byte("E"), 512))
+	pinUser("")
+	if over := callDrive("POST", "/api/v1/admin/pools/"+poolB+"/migrate", superCookie,
+		strings.NewReader(fmt.Sprintf(`{"targetId":%q}`, poolA)), jsonHdr); over.Code != 507 {
+		t.Fatalf("expected 507 migrating B->A when B has extra un-replicated blob exceeding A budget, got %d %s", over.Code, over.Body.String())
+	}
+	if r := callDrive("DELETE", "/api/v1/files/"+extraFile, userCookie, nil, nil); r.Code != 204 {
+		t.Fatalf("trash extra file: %d", r.Code)
+	}
+	if r := callDrive("DELETE", "/api/v1/files/"+extraFile+"/purge", userCookie, nil, nil); r.Code != 204 {
+		t.Fatalf("purge extra file: %d", r.Code)
+	}
+	d.rows("begin")
+	d.cleanStaging()
+	d.rows("delete from blobs b where not exists(select from versions where blob=b.id) and not exists(select from replicas where blob=b.id)")
+	d.rows("commit")
+	d.collectGarbage()
+
+	// 4. Within 7-day retention window, migrate BACK B -> A:
+	//    - Seed a stale deferred garbage(A, blob1) row to verify migrate-back clears stale garbage for restored primary.
+	//    - Corrupt ONLY blob2's payload slice inside A's pack to verify repair deletes stale pack_entries(A, blob2) so reads succeed.
+	d.rows("insert into garbage(pool,object,eligible) values($1,$2,now()+interval '14 days') on conflict do nothing", poolA, blob1)
+	pe2 := d.one("select pack,start_pos from pack_entries where pool=$1 and blob=$2", poolA, blob2)
+	if pe2 == nil {
+		t.Fatal("expected pack_entries row for blob2 on Pool A")
+	}
+	packPathA := filepath.Join(bulkRoot, poolA, "packs", pe2.s("pack"))
+	pf, err := os.OpenFile(packPathA, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open Pool A pack to corrupt blob2 slice: %v", err)
+	}
+	if _, err := pf.WriteAt([]byte{0xff}, pe2.n("start_pos")+packHeaderSize); err != nil {
+		pf.Close()
+		t.Fatalf("corrupt blob2 payload byte in pack: %v", err)
+	}
+	if err := pf.Close(); err != nil {
+		t.Fatalf("close pack: %v", err)
+	}
+
+	setPoolStatus(poolB, "readonly")
+	migBA := callDrive("POST", "/api/v1/admin/pools/"+poolB+"/migrate", superCookie,
+		strings.NewReader(fmt.Sprintf(`{"targetId":%q}`, poolA)), jsonHdr)
+	if migBA.Code != 200 {
+		t.Fatalf("migrate-back B->A within 7d retention must succeed without double-counting A budget, got %d %s", migBA.Code, migBA.Body.String())
+	}
+	jobBA := decodeJSON(t, migBA).s("id")
+	runAllQueued(5)
+
+	if st := d.one("select status,done from jobs where id=$1", jobBA); st.s("status") != "done" || st.n("done") != 2 {
+		t.Fatalf("expected B->A done=2, got %v", st)
+	}
+	// Primary & replica identity after migrate-back: A is primary (0 replicas, 0 stale garbage), B holds 7-day replicas.
+	if n := d.one("select count(*) n from blobs where pool=$1 and id in ($2,$3)", poolA, blob1, blob2).n("n"); n != 2 {
+		t.Fatalf("expected both blobs primary on Pool A after migrate-back, got %d", n)
+	}
+	if n := d.one("select count(*) n from replicas where pool=$1", poolA).n("n"); n != 0 {
+		t.Fatalf("expected 0 replicas remaining on Pool A after migrate-back, got %d", n)
+	}
+	if n := d.one("select count(*) n from garbage where pool=$1", poolA).n("n"); n != 0 {
+		t.Fatalf("expected stale garbage cleared on Pool A after migrate-back, got %d", n)
+	}
+	if n := d.one("select count(*) n from replicas where pool=$1 and blob in ($2,$3) and keep_until>now()", poolB, blob1, blob2).n("n"); n != 2 {
+		t.Fatalf("expected 2 active 7-day replicas on Pool B after migrate-back, got %d", n)
+	}
+	if d.one("select blob from pack_entries where pool=$1 and blob=$2", poolA, blob1) == nil {
+		t.Fatal("intact blob1 reused on Pool A must keep its pack_entries row")
+	}
+	if d.one("select blob from pack_entries where pool=$1 and blob=$2", poolA, blob2) != nil {
+		t.Fatal("repaired loose blob2 on Pool A must clear its stale corrupt pack_entries row")
+	}
+	if aUsed, bUsed := d.one(poolSQL+" where id=$1", poolA).n("used"), d.one(poolSQL+" where id=$1", poolB).n("used"); aUsed != 4096 || bUsed != 4096 {
+		t.Fatalf("after B->A expected no double-billing (A=4096 B=4096), got A=%d B=%d", aUsed, bUsed)
+	}
+	if sp := decodeJSON(t, callDrive("GET", "/api/v1/space", userCookie, nil, nil)); sp.n("used") != 4096 {
+		t.Fatalf("user space must stay 4096 after migrate-back, got %v", sp)
+	}
+
+	// 5. Execute expired retention cleanup (both B's expired 7-day replicas AND a simulated eligible stale garbage row on A):
+	//    B's expired replicas MUST be reclaimed to 0, while Pool A's restored primary files MUST survive intact and readable.
+	d.rows("insert into garbage(pool,object,eligible) values($1,$2,now()-interval '1 second'),($1,$3,now()-interval '1 second') on conflict do nothing", poolA, blob1, blob2)
+	setPoolStatus(poolB, "active")
+	d.rows("update replicas set keep_until=now()-interval '1 second' where pool=$1", poolB)
+	d.rows("begin")
+	d.cleanStaging()
+	d.expireReplicas()
+	d.rows("commit")
+	d.collectGarbage()
+
+	if n := d.one("select count(*) n from replicas where blob in ($1,$2)", blob1, blob2).n("n"); n != 0 {
+		t.Fatalf("expected all expired replicas cleared after GC, got %d", n)
+	}
+	if n := d.one("select count(*) n from garbage where object in ($1,$2)", blob1, blob2).n("n"); n != 0 {
+		t.Fatalf("expected all garbage cleared after GC, got %d", n)
+	}
+	if _, err := os.Stat(filepath.Join(bulkRoot, poolB, blob1)); !os.IsNotExist(err) {
+		t.Fatalf("expired replica blob1 on Pool B should be removed, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(bulkRoot, poolB, blob2)); !os.IsNotExist(err) {
+		t.Fatalf("expired replica blob2 on Pool B should be removed, err=%v", err)
+	}
+	if n := d.one("select count(*) n from blobs where pool=$1 and id in ($2,$3)", poolA, blob1, blob2).n("n"); n != 2 {
+		t.Fatalf("Pool A primary blobs must survive expired retention cleanup, got %d", n)
+	}
+	if aUsed, bUsed := d.one(poolSQL+" where id=$1", poolA).n("used"), d.one(poolSQL+" where id=$1", poolB).n("used"); aUsed != 4096 || bUsed != 0 {
+		t.Fatalf("after expired cleanup expected A.used=4096 B.used=0, got A=%d B=%d", aUsed, bUsed)
+	}
+	if sp := decodeJSON(t, callDrive("GET", "/api/v1/space", userCookie, nil, nil)); sp.n("used") != 4096 {
+		t.Fatalf("user space must remain exact 4096 after expired cleanup, got %v", sp)
+	}
+	if dl1 := callDrive("GET", "/api/v1/files/"+file1+"/download", userCookie, nil, nil); dl1.Code != 200 || !bytes.Equal(dl1.Body.Bytes(), payload1) {
+		t.Fatalf("file1 download failed after migrate-back + expired cleanup: code=%d len=%d", dl1.Code, dl1.Body.Len())
+	}
+	if dl2 := callDrive("GET", "/api/v1/files/"+file2+"/download", userCookie, nil, nil); dl2.Code != 200 || !bytes.Equal(dl2.Body.Bytes(), payload2) {
+		t.Fatalf("file2 download failed after migrate-back + expired cleanup: code=%d len=%d", dl2.Code, dl2.Body.Len())
+	}
+	if !d.verifyBlob(poolA, blob1, hash1, int64(len(payload1))) || !d.verifyBlob(poolA, blob2, hash2, int64(len(payload2))) {
+		t.Fatal("restored primary blobs on Pool A failed verifyBlob after expired cleanup")
+	}
+}

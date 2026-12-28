@@ -143,7 +143,17 @@ func (c *request) pools(p []string) any {
 				fail(503, "pool_unavailable", "目标存储池不可用")
 			}
 			if !ev.canWrite {
-				fail(507, "capacity", "目标存储池可用空间不足")
+				canReuseAll := false
+				if p[2] == "migrate" && ev.driver == "local" {
+					counts := c.one(`select
+						count(*) total,
+						count(*) filter(where not exists(select 1 from replicas r where r.blob=b.id and r.pool=$2)) missing
+						from blobs b where b.pool=$1`, key, target)
+					canReuseAll = counts.n("total") > 0 && counts.n("missing") == 0
+				}
+				if !canReuseAll {
+					fail(507, "capacity", "目标存储池可用空间不足")
+				}
 			}
 			var existing M
 			if p[2] == "migrate" {
@@ -970,6 +980,13 @@ func (d *db) runJob() {
 				must(renameErr)
 			}
 		}
+	}
+	if ev.driver == "local" {
+		if !verifiedOnDest {
+			d.rows("delete from pack_entries where pool=$1 and blob=$2", dest, blob)
+			d.rows("delete from packed_staging where pool=$1 and blob=$2", dest, blob)
+		}
+		d.rows("delete from garbage where pool=$1 and object=$2", dest, blob)
 	}
 	if j.s("kind") == "migrate" {
 		d.rows("delete from replicas where blob=$1 and pool=$2", blob, dest)
