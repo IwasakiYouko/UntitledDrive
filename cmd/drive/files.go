@@ -41,7 +41,7 @@ func clean(m M) M {
 func (c *request) node(id string, trash bool) M {
 	cond := " and not trashed"
 	if trash {
-		cond = " and deleted is not null and (owner=$1 or (deleted_by=$1 and s.permission='write' and not exists(select from files a where a.id=any(t.ids) and a.id<>t.id and a.deleted is not null)))"
+		cond = " and deleted is not null and (owner=$1 or (deleted_by=$1 and s.permission='write' and not exists(select from files a where a.id=any(t.ids) and array_position(t.ids,a.id)<=array_position(t.ids,s.file) and a.deleted is not null)))"
 	}
 	return require(c.one(visible+cond+" and t.id=$2", c.uid, id))
 }
@@ -135,7 +135,7 @@ func (c *request) browse() M {
 	} else {
 		switch view {
 		case "trash":
-			where = " and deleted is not null and (owner=$1 or (deleted_by=$1 and s.permission='write' and not exists(select from files a where a.id=any(t.ids) and a.id<>t.id and a.deleted is not null)))"
+			where = " and deleted is not null and (owner=$1 or (deleted_by=$1 and s.permission='write' and not exists(select from files a where a.id=any(t.ids) and array_position(t.ids,a.id)<=array_position(t.ids,s.file) and a.deleted is not null)))"
 		case "favorites":
 			where += " and exists(select from favorites where uid=$1 and file=t.id)"
 		case "shared":

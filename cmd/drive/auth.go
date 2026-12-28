@@ -1020,12 +1020,12 @@ func (c *request) auth() any {
 			}
 		}
 		unreadOnly := c.q("unread") == "true" || c.q("unread") == "1"
-		rows := c.rows(`select id::text,message,coalesce(seen,false) "read",created "createdAt"
-			from notifications
-			where uid=$1
-			and ($2::bigint=0 or id<$2::bigint)
-			and (not $3 or not coalesce(seen,false))
-			order by id desc limit $4`, c.uid, before, unreadOnly, lim+1)
+		rows := c.rows(`select n.id::text,n.message,coalesce(n.seen,false) "read",n.created "createdAt"
+			from notifications n
+			where n.uid=$1
+			and ($2::bigint=0 or n.id<$2::bigint)
+			and (not $3 or not coalesce(n.seen,false))
+			order by n.id desc limit $4`, c.uid, before, unreadOnly, lim+1)
 		hasMore := int64(len(rows)) > lim
 		nextBefore := ""
 		if hasMore {

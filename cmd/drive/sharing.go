@@ -879,6 +879,9 @@ func (c *request) public(p []string) any {
 	if l.s("password") != "" && (c.one("select subject from challenges where digest=$1 and purpose='unlock' and subject=$2 and expires>now()", digest(c.cookie("link")), l.s("id")) == nil) {
 		fail(403, "password_required", "请输入分享密码")
 	}
+	if c.q("entry") != "" {
+		deny()
+	}
 	root := l.s("file")
 	target := fallback(c.q("fileId"), fallback(c.q("parentId"), root))
 	f := require(c.one(`select id,name,kind,coalesce(size,0) size,updated "updatedAt",blob,pool,hash from tree where id=$1 and $2=any(ids) and not trashed`, target, root))
