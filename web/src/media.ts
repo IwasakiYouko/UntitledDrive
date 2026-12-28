@@ -476,7 +476,7 @@ function openLinkQRModal(r:Data,onInvalidated:()=>void){
     h('strong','wrap',String(r.fileName||r.name||'')),
     qr.el,
     h('div','stack qrUrlRow',h('small','muted',t('网页分享链接|Web share link|共有ページリンク')),urlEl),
-    hasDirect&&hint('如需文件直链，请关闭后使用列表中的「复制直链」按钮单独获取。|To copy the direct file link, use "Copy direct link" in the list.|直接リンクは一覧の「直接リンクをコピー」から個別に取得してください。'),
+    ...(hasDirect?[hint('如需文件直链，请关闭后使用列表中的「复制直链」按钮单独获取。|To copy the direct file link, use "Copy direct link" in the list.|直接リンクは一覧の「直接リンクをコピー」から個別に取得してください。')]:[]),
     ops
    )
   }catch(e){

@@ -642,8 +642,8 @@ func (c *request) adminVisits(export bool) any {
 		and ($4='' or v.created>=nullif($4,'')::timestamptz)
 		and ($5='' or v.created<nullif($5,'')::timestamptz)`,
 		linkFilter, ownerFilter, actionFilter, from, to).n("n")
-	peakRows := c.rows(`select to_char(date_trunc('minute', v.created at time zone 'UTC'), 'YYYY-MM-DD"T"HH24:MI:00Z') minute,
-		count(*) count
+	peakRows := c.rows(`select to_char(date_trunc('minute', v.created at time zone 'UTC'), 'YYYY-MM-DD"T"HH24:MI:00Z') as "minute",
+		count(*) as "count"
 		from visits v
 		left join links l on l.id=v.link
 		left join files f on f.id=coalesce(nullif(v.file,''),l.file)
@@ -653,7 +653,7 @@ func (c *request) adminVisits(export bool) any {
 		and ($4='' or v.created>=nullif($4,'')::timestamptz)
 		and ($5='' or v.created<nullif($5,'')::timestamptz)
 		group by date_trunc('minute', v.created at time zone 'UTC')
-		order by count desc, minute desc
+		order by "count" desc, "minute" desc
 		limit 10`,
 		linkFilter, ownerFilter, actionFilter, from, to)
 	peakMinute := ""

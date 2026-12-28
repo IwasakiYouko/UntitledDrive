@@ -604,7 +604,7 @@ function providersCatalogPanel(res:Data,enabledGetter:()=>boolean){
    envBtns[k].className=envMode===k?'primary':'outline'
    envBtns[k].setAttribute('aria-pressed',String(envMode===k))
   }
-  const groupCards:Child[]=[]
+  const groupCards:HTMLElement[]=[]
   for(const g of groups){
    const gItems=items.filter(x=>String(x.group||'')===g.key)
    if(!gItems.length)continue

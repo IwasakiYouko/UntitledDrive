@@ -257,7 +257,7 @@ func (c *request) files(p []string) any {
 			where owner=$1 and not trashed and kind='file'
 			group by 1
 			order by 2 desc,3 desc,1 asc`, catImagesExt, catVideosExt, catAudioExt, catDocsBaseExt, catArchivesExt), c.uid)
-		v["folders"] = c.rows(`with top as (
+		v["folders"] = c.rows(`with recursive top as (
 			select fs.folder id,f.name,coalesce(f.parent,'') parent_id,fs.bytes size,fs.file_count
 			from folder_stats fs
 			join files f on f.id=fs.folder
@@ -277,7 +277,7 @@ func (c *request) files(p []string) any {
 			exists(select 1 from anc a where a.root_id=t.id and a.cur_id<>t.id and a.cur_id in (select id from top)) "ancestorListed"
 		from top t
 		order by t.size desc,t.file_count desc,t.id asc`, c.uid)
-		v["largestFiles"] = c.rows(`with top as (
+		v["largestFiles"] = c.rows(`with recursive top as (
 			select t.id,t.name,coalesce(t.parent,'') parent_id,coalesce(t.size,0) size,t.updated,t.version_id
 			from tree t
 			where t.owner=$1 and not t.trashed and t.kind='file'
@@ -301,7 +301,7 @@ func (c *request) files(p []string) any {
 			coalesce((select sum(b.size) from versions ver join blobs b on b.id=ver.blob where ver.file=t.id and ver.id<>t.version_id),0) "versionsBytes"
 		from top t
 		order by t.size desc,t.updated desc,t.id asc`, c.uid)
-		v["topVersionedFiles"] = c.rows(`with vf as (
+		v["topVersionedFiles"] = c.rows(`with recursive vf as (
 			select t.id,t.name,coalesce(t.parent,'') parent_id,t.version_id,
 				count(ver.id) version_count,
 				coalesce(sum(b.size) filter(where ver.id<>t.version_id),0) versions_bytes

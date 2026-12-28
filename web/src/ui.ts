@@ -174,7 +174,7 @@ export function form(label:string,submit:(v:Data)=>unknown,...kids:Child[]){
 export const closeText='关闭|Close|閉じる',save='保存|Save|保存',retry='重试|Retry|再試行',remove='删除|Delete|削除',empty='暂无内容|Nothing here yet|まだありません',done='操作成功|Done|完了',back='返回|Back|戻る'
 export function modal(label:string,...kids:Child[]){
  const opener=document.activeElement instanceof HTMLElement?document.activeElement:null
- const d=h('dialog','stack');d.append(row(title(label),btn('×',()=>d.close(),'end icon',closeText)),...kids)
+ const d=h('dialog','stack');d.append(row(title(label),btn('×',()=>d.close(),'end icon',closeText)),...kids.filter((k):k is Node|string=>!!k))
  d.onclose=()=>{d.remove();if(opener?.isConnected)opener.focus()}
  document.body.append(d);d.showModal();return d
 }

@@ -130,7 +130,7 @@ func (c *request) admin(p []string) any {
 		if c.method == "GET" {
 			rows := c.rows(linkSQL + `,l.hidden_at "hiddenAt",(select count(*) from visits v where v.link=l.id) visits,coalesce((select bytes from traffic where link=l.id and month=date_trunc('month',now())::date),0) bytes from links l join tree t on l.file=t.id order by l.created desc`)
 			curBytes := c.one("select coalesce(sum(bytes),0) bytes from traffic where month=date_trunc('month',now())::date").n("bytes")
-			byMonth := c.rows(`select to_char(month,'YYYY-MM') month,coalesce(sum(bytes),0) bytes from traffic group by month order by month desc limit 12`)
+			byMonth := c.rows(`select to_char(traffic.month,'YYYY-MM') as "month",coalesce(sum(bytes),0) bytes from traffic group by traffic.month order by traffic.month desc limit 12`)
 			byOwner := c.rows(`select coalesce(nullif(tr.owner,''),f.owner,'') "ownerId",coalesce(u.username,'') username,coalesce(sum(tr.bytes),0) bytes from traffic tr left join links l on l.id=tr.link left join files f on f.id=l.file left join users u on u.id=coalesce(nullif(tr.owner,''),f.owner) where tr.month=date_trunc('month',now())::date group by 1,2 order by bytes desc limit 100`)
 			return M{
 				"items": rows,
