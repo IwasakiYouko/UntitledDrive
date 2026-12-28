@@ -292,7 +292,11 @@ func (c *request) files(p []string) any {
 					bad()
 				}
 			}
-			rows := c.rows(`select ch.id::text,ch.file "fileId",ch.actor,coalesce(nullif(u.display_name,''),u.username,'') "actorName",ch.action,ch.created "createdAt" from changes ch left join users u on u.id=ch.actor where ch.file=$1 and ch.owner=$2 and ($3::bigint=0 or ch.id<$3) order by ch.id desc limit $4`, fileID, f.s("ownerId"), before, lim+1)
+			extraCond := ""
+			if f.s("ownerId") != c.uid {
+				extraCond = " and ch.action not in ('share','share-update','share-revoke','share-revoked')"
+			}
+			rows := c.rows(`select ch.id::text,ch.file "fileId",ch.actor,coalesce(nullif(u.display_name,''),u.username,'') "actorName",ch.action,ch.created "createdAt" from changes ch left join users u on u.id=ch.actor where ch.file=$1 and ch.owner=$2`+extraCond+` and ($3::bigint=0 or ch.id<$3) order by ch.id desc limit $4`, fileID, f.s("ownerId"), before, lim+1)
 			hasMore := int64(len(rows)) > lim
 			nextBefore := ""
 			if hasMore {
@@ -1169,7 +1173,7 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 func (c *request) versions(file, version, op string) any {
 	f := c.node(file, false)
 	if c.method == "GET" {
-		return list(c.rows(`select v.id,v.author,v.created "createdAt",b.size,b.hash,v.id=$2 "current" from versions v join blobs b on v.blob=b.id where v.file=$1 order by seq desc`, file, f.s("versionId")))
+		return list(c.rows(`select v.id,v.author,coalesce(nullif(u.display_name,''),u.username,'') "authorName",v.created "createdAt",b.size,b.hash,v.id=$2 "current" from versions v join blobs b on v.blob=b.id left join users u on u.id=v.author where v.file=$1 order by seq desc`, file, f.s("versionId")))
 	}
 	writable(f)
 	v := require(c.one("select blob from versions where file=$1 and id=$2", file, version))

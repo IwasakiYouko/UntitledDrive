@@ -136,9 +136,75 @@ func TestFileDetailAttributesVisiblePathHashAndShareLinkIsolation(t *testing.T) 
 		t.Fatalf("expected updated hash and updatedByName=det-d while keeping createdByName=det-a, got %v", detAfterV2)
 	}
 
-	// 6. Unauthorized user C and trashed file both return 404.
+	// 5b. FILE-15/FILE-06 Version list returns authorName (display/username) in descending order;
+	// read-only sharee B can view versions but cannot restore/delete (403); deleting current version fails 400.
+	verBRec := callDrive("GET", "/api/v1/files/"+spec.s("id")+"/versions", cookieB, nil, nil)
+	if verBRec.Code != 200 {
+		t.Fatalf("sharee versions list: %d %s", verBRec.Code, verBRec.Body.String())
+	}
+	verItems := decodeJSON(t, verBRec)["items"].([]any)
+	if len(verItems) != 2 {
+		t.Fatalf("expected 2 versions on spec.txt, got %d (%v)", len(verItems), verItems)
+	}
+	vCur := M(verItems[0].(map[string]any))
+	vOld := M(verItems[1].(map[string]any))
+	if !vCur.b("current") || vCur.s("authorName") != "det-d" || vCur.s("hash") != shaHex(specV2) {
+		t.Fatalf("unexpected current version metadata: %v", vCur)
+	}
+	if vOld.b("current") || vOld.s("authorName") != "det-a" || vOld.s("hash") != shaHex(specV1) {
+		t.Fatalf("unexpected historical version metadata: %v", vOld)
+	}
+	if r := callDrive("POST", "/api/v1/files/"+spec.s("id")+"/versions/"+vOld.s("id")+"/restore", cookieB, strings.NewReader(`{}`), jsonHdr); r.Code != 403 {
+		t.Fatalf("read-only sharee restore version expected 403, got %d", r.Code)
+	}
+	if r := callDrive("DELETE", "/api/v1/files/"+spec.s("id")+"/versions/"+vOld.s("id"), cookieB, nil, nil); r.Code != 403 {
+		t.Fatalf("read-only sharee delete version expected 403, got %d", r.Code)
+	}
+	if r := callDrive("DELETE", "/api/v1/files/"+spec.s("id")+"/versions/"+vCur.s("id"), cookieA, nil, nil); r.Code != 400 {
+		t.Fatalf("deleting current version expected 400, got %d", r.Code)
+	}
+
+	// 5c. FILE-15 Recent activity (GET /changes?fileId=...): owner sees share management records,
+	// while sharee B only sees authorized file/folder activity and NEVER owner share/share-revoke records.
+	d.rows("insert into changes(owner,file,actor,action) values('det-a',$1,'det-a','share'),('det-a',$1,'det-a','share-revoke')", teamShare)
+	actOwner := decodeJSON(t, callDrive("GET", "/api/v1/changes?fileId="+teamShare+"&limit=20", cookieA, nil, nil))["items"].([]any)
+	ownerHasShareAct := false
+	for _, raw := range actOwner {
+		if M(raw.(map[string]any)).s("action") == "share-revoke" {
+			ownerHasShareAct = true
+		}
+	}
+	if !ownerHasShareAct {
+		t.Fatalf("owner activity expected share-revoke record, got %v", actOwner)
+	}
+	actShareeRec := callDrive("GET", "/api/v1/changes?fileId="+teamShare+"&limit=20", cookieB, nil, nil)
+	if actShareeRec.Code != 200 {
+		t.Fatalf("sharee activity expected 200, got %d %s", actShareeRec.Code, actShareeRec.Body.String())
+	}
+	actSharee := decodeJSON(t, actShareeRec)["items"].([]any)
+	shareeSawCreate := false
+	for _, raw := range actSharee {
+		act := M(raw.(map[string]any)).s("action")
+		if act == "share" || act == "share-update" || act == "share-revoke" || act == "share-revoked" {
+			t.Fatalf("sharee activity must not expose owner share-management action %q: %v", act, actSharee)
+		}
+		if act == "create" {
+			shareeSawCreate = true
+		}
+	}
+	if !shareeSawCreate {
+		t.Fatalf("sharee activity expected create event on shared folder, got %v", actSharee)
+	}
+
+	// 6. Unauthorized user C (detail, versions, activity) and trashed file all return 404.
 	if r := callDrive("GET", "/api/v1/files/"+spec.s("id"), cookieC, nil, nil); r.Code != 404 {
 		t.Fatalf("unrelated user detail expected 404, got %d", r.Code)
+	}
+	if r := callDrive("GET", "/api/v1/files/"+spec.s("id")+"/versions", cookieC, nil, nil); r.Code != 404 {
+		t.Fatalf("unrelated user versions expected 404, got %d", r.Code)
+	}
+	if r := callDrive("GET", "/api/v1/changes?fileId="+spec.s("id"), cookieC, nil, nil); r.Code != 404 {
+		t.Fatalf("unrelated user activity expected 404, got %d", r.Code)
 	}
 	if r := callDrive("DELETE", "/api/v1/files/"+readme.s("id"), cookieA, nil, nil); r.Code != 204 {
 		t.Fatalf("trash readme: %d", r.Code)

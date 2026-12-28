@@ -8,7 +8,7 @@ import {
   field, img, title, hint, t, lang, state, toast, actionToast, fail, message, load, modal,
   ask, facts, date, size, footer, pref, prefs, labels,
   save, remove, retry, closeText, empty, refresh,
-  views, category, downloadText, lazyChunk, notifSync, imeEvent, trackIme, entryLocation, copyStrict, type Action
+  views, category, downloadText, lazyChunk, notifSync, imeEvent, trackIme, entryLocation, copyStrict, statusName, type Action
 } from './ui'
 
 export {views}
@@ -336,9 +336,13 @@ function destination(items:Entry[],action:string,label:string){
 }
 function openActivity(x:Entry){
  const listBox=div(),moreBox=row()
- modal(activityLabel,h('strong','wrap',x.name),listBox,moreBox)
- let nextBefore='',loaded=0
+ const dlg=modal(activityLabel,h('strong','wrap',x.name),listBox,moreBox)
+ let nextBefore='',loaded=0,reqCtrl:AbortController|null=null
+ dlg.addEventListener('close',()=>{reqCtrl?.abort();reqCtrl=null})
  const fetchPage=async(append:boolean)=>{
+  reqCtrl?.abort()
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
   if(!append){
    listBox.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
    moreBox.replaceChildren()
@@ -346,18 +350,20 @@ function openActivity(x:Entry){
   try{
    const params:Record<string,string>={fileId:x.id,limit:'50'}
    if(append&&nextBefore)params.before=nextBefore
-   const r=await api('/changes'+query(params))
+   const r=await api('/changes'+query(params),'GET',undefined,ctrl.signal)
+   if(ctrl.signal.aborted||!dlg.open)return
    const rows:Data[]=r.items||[]
    if(!append)listBox.replaceChildren()
    if(!rows.length&&!loaded){
     listBox.append(hint(empty))
    }else{
     loaded+=rows.length
-    for(const item of rows)listBox.append(card(facts(item)))
+    for(const item of rows)listBox.append(card(facts({action:item.action,actorName:item.actorName||item.actor||null,createdAt:item.createdAt})))
    }
    nextBefore=r.hasMore&&r.nextBefore?String(r.nextBefore):''
    moreBox.replaceChildren(...(nextBefore?[btn('加载更多|Load more|さらに読み込む',()=>fetchPage(true),'outline')]:[]))
   }catch(e){
+   if(ctrl.signal.aborted||!dlg.open||(e instanceof DOMException&&e.name==='AbortError'))return
    if(!loaded)listBox.replaceChildren(h('div','error',message(e)),btn(retry,()=>fetchPage(false)))
    else moreBox.replaceChildren(h('div','error',message(e)),btn(retry,()=>fetchPage(true),'outline'))
   }
@@ -425,13 +431,23 @@ function trashMove(xs:Entry[]){
  })()
 }
 function versions(x:Entry){
- const box=div(),d=modal(labels.versions,box),path=filePath(x.id)+'/versions'
+ const box=div(),d=modal(labels.versions,h('strong','wrap',x.name),box),path=filePath(x.id)+'/versions'
+ const canWriteVer=x.permission!=='read'
  void load(box,async()=>{
  const data=await list(path)
  return data.length?data.map(v=>{
  const key=v.id||v.versionId,pathV=path+'/'+id(key)
- const act=(label:string,fn:Action)=>btn(label,()=>ask(label,x.name,async()=>{await fn();d.close();await refresh()}))
- return card(facts(v),row(btn('预览|Preview|プレビュー',()=>openPreview({...x,previewVersion:key,previewVersionIsHistorical:!v.current},[])),btn(downloadText,()=>download(content(x,'download')+query({versionId:key}),x.name)),act(restore,()=>post(pathV+'/restore')),act(remove,()=>del(pathV))))
+ const act=(label:string,fn:Action,cls='')=>btn(label,()=>ask(label,x.name,async()=>{await fn();d.close();await refresh()}),cls)
+ const verFacts:Data={current:v.current,size:v.size,authorName:v.authorName||v.author||null,createdAt:v.createdAt,hash:v.hash||null}
+ const acts:HTMLButtonElement[]=[
+  btn('预览|Preview|プレビュー',()=>openPreview({...x,previewVersion:key,previewVersionIsHistorical:!v.current},[]),'outline'),
+  btn(downloadText,()=>download(content(x,'download')+query({versionId:key}),x.name),'outline')
+ ]
+ if(v.hash)acts.push(btn('复制 SHA-256|Copy SHA-256|SHA-256 をコピー',()=>copyStrict(String(v.hash),'已复制 SHA-256|SHA-256 copied|SHA-256 をコピーしました'),'outline'))
+ if(canWriteVer&&!v.current){
+  acts.push(act(restore,()=>post(pathV+'/restore'),'outline'),act(remove,()=>del(pathV),'danger'))
+ }
+ return card(facts(verFacts),row(...acts))
  }):[hint(empty)]
  })
 }
@@ -445,7 +461,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const selected=new Set<Entry>()
  let items:Entry[]=[],visible:Entry[]=[],focus:Entry|undefined,anchor=0
  let currentFolder:Listing['current'],currentCrumbs:Entry[]=[]
- const detailCache=new Map<string,Entry>()
+ type DetailBundle={detail?:Entry;versions?:Data[];versionsErr?:boolean;activities?:Data[];activitiesMore?:boolean;activitiesErr?:boolean}
+ const detailCache=new Map<string,DetailBundle>()
  let detailGen=0,detailCtrl:AbortController|null=null,detailLoadingKey=''
  const detailKey=(x:Entry)=>`${x.id}:${x.versionId||''}:${x.updatedAt||''}:${x.parentId||''}:${x.name}:${x.shareRootId||''}`
  const clearDetails=()=>{detailGen++;detailCtrl?.abort();detailCtrl=null;detailLoadingKey='';detailCache.clear()}
@@ -695,14 +712,25 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const ctrl=new AbortController()
   detailCtrl=ctrl
   detailLoadingKey=key
-  void api<Entry>(filePath(x.id),'GET',undefined,ctrl.signal).then(res=>{
+  const detailReq=api<Entry>(filePath(x.id),'GET',undefined,ctrl.signal)
+  const verReq=x.kind==='file'?api<{items?:Data[]}>(filePath(x.id)+'/versions','GET',undefined,ctrl.signal):Promise.resolve<{items?:Data[]}|null>(null)
+  const actReq=api<{items?:Data[];hasMore?:boolean}>('/changes'+query({fileId:x.id,limit:'5'}),'GET',undefined,ctrl.signal)
+  void Promise.allSettled([detailReq,verReq,actReq]).then(([dRes,vRes,aRes])=>{
    if(signal.aborted||ctrl.signal.aborted||gen!==detailGen)return
    detailLoadingKey=''
-   detailCache.set(key,res)
-   if(inspect&&focus&&detailKey(focus)===key)renderPane()
-  },()=>{
-   if(signal.aborted||ctrl.signal.aborted||gen!==detailGen)return
-   detailLoadingKey=''
+   const bundle:DetailBundle={}
+   if(dRes.status==='fulfilled')bundle.detail=dRes.value
+   if(x.kind==='file'){
+    if(vRes.status==='fulfilled'&&vRes.value)bundle.versions=Array.isArray(vRes.value.items)?vRes.value.items:[]
+    else bundle.versionsErr=true
+   }
+   if(aRes.status==='fulfilled'&&aRes.value){
+    bundle.activities=Array.isArray(aRes.value.items)?aRes.value.items:[]
+    bundle.activitiesMore=Boolean(aRes.value.hasMore)
+   }else{
+    bundle.activitiesErr=true
+   }
+   detailCache.set(key,bundle)
    if(inspect&&focus&&detailKey(focus)===key)renderPane()
   })
  }
@@ -713,9 +741,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    pane.replaceChildren(row(title(detail),btn('×',()=>{inspect=false;draw();if(focus)focusEntry(focus.id)},'end icon',closeText)),hint('选择一个项目查看详情|Select an item to see details|項目を選択してください'))
    return
   }
+  const prevScroll=pane.scrollTop
   const key=detailKey(target)
-  const enriched=detailCache.get(key)
-  if(!trash&&!enriched&&detailLoadingKey!==key)loadDetail(target)
+  const bundle=detailCache.get(key)
+  const enriched=bundle?.detail
+  const isLoading=!trash&&!bundle
+  if(isLoading&&detailLoadingKey!==key)loadDetail(target)
   const loc=resolvedLocation(target,enriched)
   const shareTxt=shareStatusText(target,enriched)
   const linkTxt=linkStatusText(target,enriched)
@@ -737,6 +768,63 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    row(h('small','muted','SHA-256'),btn('复制|Copy|コピー',()=>copyStrict(hashVal,'已复制 SHA-256|SHA-256 copied|SHA-256 をコピーしました'),'outline end','复制文件 SHA-256 哈希|Copy file SHA-256 hash|ファイルの SHA-256 ハッシュをコピー')),
    h('code','hashCode',hashVal)
   ):null
+  const reloadPane=()=>{detailCache.delete(key);detailLoadingKey='';loadDetail(target);renderPane()}
+  const extraSections:HTMLElement[]=[]
+  if(!trash&&target.kind==='file'){
+   const verList=bundle?.versions
+   const verCount=verList?` (${verList.length})`:''
+   const verHead=row(h('strong','',t(labels.versions)+verCount),btn('查看全部|View all|すべて表示',()=>versions(target),'outline end'))
+   const verBody=h('div','stack detailList')
+   if(isLoading){
+    verBody.append(hint('加载中…|Loading…|読み込み中…'))
+   }else if(bundle?.versionsErr){
+    verBody.append(row(hint('未能加载版本列表|Could not load versions|バージョン一覧を読み込めませんでした'),btn(retry,reloadPane,'outline')))
+   }else if(!verList?.length){
+    verBody.append(hint(empty))
+   }else{
+    const canWriteVer=target.permission!=='read'
+    const baseVerPath=filePath(target.id)+'/versions'
+    for(const v of verList.slice(0,3)){
+     const vKey=String(v.id||v.versionId||'')
+     const vAuthor=String(v.authorName||v.author||'')
+     const metaText=[size(typeof v.size==='number'?v.size:undefined),vAuthor,date(String(v.createdAt||''))].filter(Boolean).join(' · ')
+     const vActs:HTMLButtonElement[]=[
+      btn('预览|Preview|プレビュー',()=>openPreview({...target,previewVersion:vKey,previewVersionIsHistorical:!v.current},[]),'outline'),
+      btn(downloadText,()=>download(content(target,'download')+query({versionId:vKey}),target.name),'outline')
+     ]
+     if(canWriteVer&&!v.current){
+      vActs.push(btn(restore,()=>ask(restore,target.name,async()=>{await post(baseVerPath+'/'+id(vKey)+'/restore');clearDetails();await refresh()}),'outline'))
+     }
+     verBody.append(h('div','stack detailSubItem',
+      row(v.current?h('span','detailBadge',t('当前|Current|現在')):null,h('small','muted wrap',metaText)),
+      row(...vActs)
+     ))
+    }
+   }
+   extraSections.push(h('section','stack detailSection',verHead,verBody))
+  }
+  if(!trash){
+   const actList=bundle?.activities
+   const actHead=row(h('strong','',t('最近活动|Recent activity|最近のアクティビティ')),btn('查看全部|View all|すべて表示',()=>openActivity(target),'outline end'))
+   const actBody=h('div','stack detailList')
+   if(isLoading){
+    actBody.append(hint('加载中…|Loading…|読み込み中…'))
+   }else if(bundle?.activitiesErr){
+    actBody.append(row(hint('未能加载最近活动|Could not load recent activity|最近のアクティビティを読み込めませんでした'),btn(retry,reloadPane,'outline')))
+   }else if(!actList?.length){
+    actBody.append(hint(empty))
+   }else{
+    for(const a of actList.slice(0,5)){
+     const who=String(a.actorName||a.actor||'')
+     const sub=[who,date(String(a.createdAt||''))].filter(Boolean).join(' · ')
+     actBody.append(h('div','stack detailSubItem',
+      h('span','wrap',statusName(String(a.action||''))),
+      h('small','muted wrap',sub)
+     ))
+    }
+   }
+   extraSections.push(h('section','stack detailSection',actHead,actBody))
+  }
   pane.replaceChildren(
    row(title(detail),btn('×',()=>{inspect=false;draw();if(focus)focusEntry(focus.id)},'end icon',closeText)),
    h('div','sample',icon(target)),
@@ -744,8 +832,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    row(...actions([target])),
    facts(paneFacts),
    ...(hashBlock?[hashBlock]:[]),
-   ...(!trash?[row(...(target.kind==='file'?[btn(labels.versions,()=>versions(target),'outline')]:[]),btn(activityLabel,()=>openActivity(target),'outline'))]:[])
+   ...extraSections
   )
+  pane.scrollTop=prevScroll
  }
  function draw(){
  const target=focus,selecting=isSelecting()
