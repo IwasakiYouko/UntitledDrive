@@ -11391,3 +11391,222 @@ func TestPublicLinkSiteThrottlingAndOwnerMonthlyLimit(t *testing.T) {
 		t.Fatalf("owner u2 monthly traffic must not exceed monthlyBytes=50000, got %d", usedU2)
 	}
 }
+
+// TestPublicLinkSiteThrottleOneMBPerSecLoopback verifies B1.20 LNK-07.1 site-wide per-connection
+// throttling at 1 MB/s (±10%) over local HTTP loopback for both public single-file and public
+// folder ZIP downloads. Note: loopback HTTP validates in-process pacing and content integrity only;
+// it is not a substitute for real reverse-proxy (Nginx/Apache/Caddy) or live-network testing.
+func TestPublicLinkSiteThrottleOneMBPerSecLoopback(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieSuper := seedUserSession(d, "lnk071-super", "superadmin", 64<<20)
+	cookieU1 := seedUserSession(d, "lnk071-u1", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	// Matches existing A3 UI decimal MB/s conversion in web/src/admin.ts
+	// (createByteControl with perSecond:true, unitSystem:'decimal', byteUnitFactors.MB = 1000000n).
+	const (
+		targetBytesPerSec int64   = 1000000
+		minAllowedRate    float64 = float64(targetBytesPerSec) * 0.90
+		maxAllowedRate    float64 = float64(targetBytesPerSec) * 1.10
+	)
+
+	makePattern := func(size int, mul, add byte) []byte {
+		out := make([]byte, size)
+		for i := range out {
+			out[i] = byte((byte(i)*mul + add) ^ byte(i>>8))
+		}
+		return out
+	}
+	mkFile := func(cookie, parent, name string, data []byte) string {
+		t.Helper()
+		b, ct := multipartBody(t, parent, name, data)
+		r := callDrive("POST", "/api/v1/files", cookie, b, map[string]string{"Content-Type": ct})
+		if r.Code != 200 {
+			t.Fatalf("upload %s failed: %d %s", name, r.Code, r.Body.String())
+		}
+		return decodeJSON(t, r).s("id")
+	}
+	mkFolder := func(cookie, parent, name string) string {
+		t.Helper()
+		r := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parent, name)), jsonHdr)
+		if r.Code != 200 {
+			t.Fatalf("mkdir %s failed: %d %s", name, r.Code, r.Body.String())
+		}
+		return decodeJSON(t, r).s("id")
+	}
+
+	// Modest synthetic payloads (~2.0 MB each, ~2.0s transfer at 1,000,000 B/s) avoid small-file
+	// burst/setup-overhead distortion without performing a heavy stress test.
+	singlePayload := makePattern(2000000, 37, 13)
+	singleWantSHA := sha256.Sum256(singlePayload)
+	part1 := makePattern(700000, 41, 3)
+	part2 := makePattern(700000, 43, 7)
+	part3 := makePattern(550000, 47, 11)
+
+	singleFileID := mkFile(cookieU1, "", "lnk071-2mb.bin", singlePayload)
+	dirID := mkFolder(cookieU1, "", "lnk071-bundle")
+	subDirID := mkFolder(cookieU1, dirID, "nested")
+	mkFile(cookieU1, dirID, "part1.bin", part1)
+	mkFile(cookieU1, dirID, "part2.bin", part2)
+	mkFile(cookieU1, subDirID, "part3.bin", part3)
+
+	singleLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieU1, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"maxDownloads":3}`, singleFileID)), jsonHdr))
+	folderLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieU1, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"maxDownloads":3}`, dirID)), jsonHdr))
+
+	cfgVer := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil)).n("version")
+	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
+		`{"version":%d,"values":{"bytesPerSecond":%d,"monthlyBytes":0}}`, cfgVer, targetBytesPerSec)), jsonHdr); r.Code != 200 {
+		t.Fatalf("set site bytesPerSecond=%d failed: %d %s", targetBytesPerSec, r.Code, r.Body.String())
+	}
+	cfgAfter := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil))
+	if vals, ok := cfgAfter["values"].(map[string]any); !ok || M(vals).n("bytesPerSecond") != targetBytesPerSec {
+		t.Fatalf("unexpected persisted bytesPerSecond: %v", cfgAfter)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(serve))
+	defer srv.Close()
+	t.Setenv("DRIVE_ORIGIN", srv.URL)
+
+	// Disable transparent gzip negotiation so response body length equals exact wire body bytes.
+	client := &http.Client{
+		Transport: &http.Transport{DisableCompression: true},
+		Timeout:   20 * time.Second,
+	}
+	defer client.CloseIdleConnections()
+
+	downloadLoopback := func(reqPath string) (*http.Response, []byte, time.Duration) {
+		t.Helper()
+		req, err := http.NewRequest("GET", srv.URL+reqPath, nil)
+		if err != nil {
+			t.Fatalf("new request %s: %v", reqPath, err)
+		}
+		t0 := time.Now()
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("loopback GET %s: %v", reqPath, err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		closeErr := resp.Body.Close()
+		elapsed := time.Since(t0)
+		if readErr != nil {
+			t.Fatalf("read body %s: %v", reqPath, readErr)
+		}
+		if closeErr != nil {
+			t.Fatalf("close body %s: %v", reqPath, closeErr)
+		}
+		return resp, body, elapsed
+	}
+	assertRateWithinTenPct := func(label string, bodyLen int, elapsed time.Duration) {
+		t.Helper()
+		if elapsed <= 0 {
+			t.Fatalf("%s: non-positive elapsed duration %v", label, elapsed)
+		}
+		avgBps := float64(bodyLen) / elapsed.Seconds()
+		devPct := (avgBps - float64(targetBytesPerSec)) / float64(targetBytesPerSec) * 100
+		t.Logf("LNK-07.1 loopback %s: configured=%d B/s (1 MB/s decimal UI) bodyBytes=%d elapsed=%v avgRate=%.1f B/s deviation=%+.2f%%",
+			label, targetBytesPerSec, bodyLen, elapsed, avgBps, devPct)
+		if avgBps < minAllowedRate || avgBps > maxAllowedRate {
+			t.Fatalf("LNK-07.1 loopback %s rate outside ±10%% [%.0f, %.0f] B/s: configured=%d B/s bodyBytes=%d elapsed=%v avgRate=%.1f B/s deviation=%+.2f%%",
+				label, minAllowedRate, maxAllowedRate, targetBytesPerSec, bodyLen, elapsed, avgBps, devPct)
+		}
+	}
+	waitTrafficBilled := func(linkID string, want int64) int64 {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		var got int64
+		for time.Now().Before(deadline) {
+			got = d.one("select coalesce(sum(bytes),0) b from traffic where link=$1", linkID).n("b")
+			if got == want {
+				return got
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return got
+	}
+
+	// 1. Public single-file download over loopback HTTP at 1,000,000 B/s (1 MB/s decimal).
+	sResp, sBody, sElapsed := downloadLoopback("/api/v1/public/" + singleLink.s("token") + "/download")
+	if sResp.StatusCode != 200 {
+		t.Fatalf("public single-file download expected 200, got %d body=%q", sResp.StatusCode, string(sBody[:min(len(sBody), 256)]))
+	}
+	if sResp.Header.Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("public single-file throttle expected X-Accel-Buffering: no, got %q", sResp.Header.Get("X-Accel-Buffering"))
+	}
+	if ce := sResp.Header.Get("Content-Encoding"); ce != "" {
+		t.Fatalf("public single-file loopback expected uncompressed body, got Content-Encoding=%q", ce)
+	}
+	if len(sBody) != len(singlePayload) || sha256.Sum256(sBody) != singleWantSHA || !bytes.Equal(sBody, singlePayload) {
+		t.Fatalf("public single-file content mismatch: got %d bytes want %d bytes", len(sBody), len(singlePayload))
+	}
+	assertRateWithinTenPct("public-single-file", len(sBody), sElapsed)
+	if dl := d.one("select downloads from links where id=$1", singleLink.s("id")).n("downloads"); dl != 1 {
+		t.Fatalf("public single-file expected downloads=1, got %d", dl)
+	}
+	if billed := waitTrafficBilled(singleLink.s("id"), int64(len(sBody))); billed != int64(len(sBody)) {
+		t.Fatalf("public single-file expected traffic=%d, got %d", len(sBody), billed)
+	}
+
+	// 2. Public folder ZIP bundle download over loopback HTTP at 1,000,000 B/s (1 MB/s decimal).
+	zResp, zBody, zElapsed := downloadLoopback("/api/v1/public/" + folderLink.s("token") + "/download")
+	if zResp.StatusCode != 200 || zResp.Header.Get("Content-Type") != "application/zip" {
+		t.Fatalf("public folder ZIP expected 200 application/zip, got %d ct=%q body=%q", zResp.StatusCode, zResp.Header.Get("Content-Type"), string(zBody[:min(len(zBody), 256)]))
+	}
+	if zResp.Header.Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("public folder ZIP throttle expected X-Accel-Buffering: no, got %q", zResp.Header.Get("X-Accel-Buffering"))
+	}
+	if ce := zResp.Header.Get("Content-Encoding"); ce != "" {
+		t.Fatalf("public folder ZIP loopback expected uncompressed body, got Content-Encoding=%q", ce)
+	}
+	rawTotal := len(part1) + len(part2) + len(part3)
+	if len(zBody) <= rawTotal {
+		t.Fatalf("public folder ZIP body %d bytes must exceed raw payload total %d bytes", len(zBody), rawTotal)
+	}
+	assertRateWithinTenPct("public-folder-zip", len(zBody), zElapsed)
+
+	zr, err := zip.NewReader(bytes.NewReader(zBody), int64(len(zBody)))
+	if err != nil {
+		t.Fatalf("public folder ZIP invalid archive: %v", err)
+	}
+	wantFiles := map[string][]byte{
+		"lnk071-bundle/part1.bin":        part1,
+		"lnk071-bundle/part2.bin":        part2,
+		"lnk071-bundle/nested/part3.bin": part3,
+	}
+	gotFiles := map[string][]byte{}
+	for _, zf := range zr.File {
+		if strings.HasSuffix(zf.Name, "/") {
+			continue
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			t.Fatalf("open ZIP entry %s: %v", zf.Name, err)
+		}
+		data, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			t.Fatalf("read ZIP entry %s: %v", zf.Name, err)
+		}
+		gotFiles[zf.Name] = data
+	}
+	if len(gotFiles) != len(wantFiles) {
+		t.Fatalf("public folder ZIP entry count mismatch: got %d want %d", len(gotFiles), len(wantFiles))
+	}
+	for name, want := range wantFiles {
+		got, ok := gotFiles[name]
+		if !ok || len(got) != len(want) || sha256.Sum256(got) != sha256.Sum256(want) || !bytes.Equal(got, want) {
+			t.Fatalf("public folder ZIP entry %s content integrity mismatch (present=%v gotLen=%d wantLen=%d)", name, ok, len(got), len(want))
+		}
+	}
+	if dl := d.one("select downloads from links where id=$1", folderLink.s("id")).n("downloads"); dl != 1 {
+		t.Fatalf("public folder ZIP expected downloads=1, got %d", dl)
+	}
+	if billed := waitTrafficBilled(folderLink.s("id"), int64(len(zBody))); billed != int64(len(zBody)) {
+		t.Fatalf("public folder ZIP expected traffic=%d, got %d", len(zBody), billed)
+	}
+	bundleMu.Lock()
+	ga, gq := bundleActive, len(bundleQueue)
+	bundleMu.Unlock()
+	if ga != 0 || gq != 0 {
+		t.Fatalf("public folder ZIP leaked bundle slot after completion: active=%d queue=%d", ga, gq)
+	}
+}
