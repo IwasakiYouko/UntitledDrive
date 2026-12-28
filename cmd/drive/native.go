@@ -87,8 +87,9 @@ const (
 )
 
 // classifyCommitResult distinguishes a confirmed COMMIT, a definite server-side
-// rollback on a healthy idle connection, and an uncertain commit outcome where
-// PostgreSQL may have committed before the client lost the reply.
+// pre-WAL rollback on a healthy idle connection (positive PG16 allowlist only),
+// and an uncertain commit outcome where PostgreSQL may have committed before
+// the client lost or could not verify the reply.
 func classifyCommitResult(connOK, txIdle, cmdOK bool, cmdTag, sqlstate string) txCommitOutcome {
 	if !connOK || !txIdle {
 		return txCommitUncertain
@@ -103,13 +104,16 @@ func classifyCommitResult(connOK, txIdle, cmdOK bool, cmdTag, sqlstate string) t
 			return txCommitUncertain
 		}
 	}
-	if sqlstate != "" &&
-		!strings.HasPrefix(sqlstate, "08") &&
-		!strings.HasPrefix(sqlstate, "57") &&
-		!strings.HasPrefix(sqlstate, "XX") {
+	// Only PG16 SQLSTATE codes that deterministically abort BEFORE RecordTransactionCommit()
+	// on a healthy idle connection prove rollback. 40003 (statement_completion_unknown),
+	// 08xxx, 53xxx, 57xxx, 58xxx, XXxxx, and any unlisted code remain txCommitUncertain.
+	switch sqlstate {
+	case "40000", "40001", "40002", "40P01",
+		"23000", "23001", "23502", "23503", "23505", "23514", "23P01":
 		return txCommitRolledBack
+	default:
+		return txCommitUncertain
 	}
-	return txCommitUncertain
 }
 
 func (d *db) rollbackExplicit() bool {
@@ -148,7 +152,7 @@ func (d *db) commitExplicit() (txCommitOutcome, string) {
 		cmdTag = C.GoString(C.PQcmdStatus(r))
 	}
 	sqlstate := ""
-	if !cmdOK {
+	if st == C.PGRES_FATAL_ERROR {
 		sqlstate = C.GoString(C.state(r))
 	}
 	outcome := classifyCommitResult(connOK, txIdle, cmdOK, cmdTag, sqlstate)

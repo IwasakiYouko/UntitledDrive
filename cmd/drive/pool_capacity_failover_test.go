@@ -1985,13 +1985,20 @@ func TestRestoreCommitOutcomeClassificationAndUncertainPreservation(t *testing.T
 	}{
 		{"confirmed_commit", true, true, true, "COMMIT", "", txCommitConfirmed},
 		{"command_ok_rollback_tag", true, true, true, "ROLLBACK", "", txCommitRolledBack},
+		{"definite_sql_rollback_23503", true, true, false, "", "23503", txCommitRolledBack},
 		{"definite_sql_rollback_23505", true, true, false, "", "23505", txCommitRolledBack},
+		{"definite_sql_rollback_23P01", true, true, false, "", "23P01", txCommitRolledBack},
 		{"definite_sql_rollback_40001", true, true, false, "", "40001", txCommitRolledBack},
+		{"definite_sql_rollback_40P01", true, true, false, "", "40P01", txCommitRolledBack},
+		{"sqlstate_40003_completion_unknown_uncertain", true, true, false, "", "40003", txCommitUncertain},
 		{"connection_bad_uncertain", false, false, false, "", "", txCommitUncertain},
 		{"sqlstate_08006_uncertain", true, true, false, "", "08006", txCommitUncertain},
+		{"sqlstate_53100_disk_full_uncertain", true, true, false, "", "53100", txCommitUncertain},
 		{"sqlstate_57P01_uncertain", true, true, false, "", "57P01", txCommitUncertain},
 		{"sqlstate_57014_timeout_uncertain", true, true, false, "", "57014", txCommitUncertain},
+		{"sqlstate_58030_io_error_uncertain", true, true, false, "", "58030", txCommitUncertain},
 		{"sqlstate_XX000_uncertain", true, true, false, "", "XX000", txCommitUncertain},
+		{"unlisted_sqlstate_55000_uncertain", true, true, false, "", "55000", txCommitUncertain},
 		{"non_idle_cmd_ok_uncertain", true, false, true, "COMMIT", "", txCommitUncertain},
 		{"non_idle_tx_uncertain", true, false, false, "", "23505", txCommitUncertain},
 		{"empty_sqlstate_uncertain", true, true, false, "", "", txCommitUncertain},
@@ -2109,12 +2116,12 @@ func TestRestoreCommitOutcomeClassificationAndUncertainPreservation(t *testing.T
 		_ = os.Remove(avPath)
 		_ = os.Remove(filepath.Join(defDir, "avatars"))
 
-		// 2b. Definite server-side COMMIT rollback (e.g. SQLSTATE 40001 on live idle connection) -> cleans newly created files AND allows clean retry.
+		// 2b. Definite server-side COMMIT rollback (e.g. SQLSTATE 40001 serialization_failure on live idle connection) -> cleans newly created files AND allows clean retry.
 		maintenanceCommitFn = func(conn *db) (txCommitOutcome, string) {
 			if !conn.rollbackExplicit() {
 				t.Fatal("expected explicit rollback on live connection")
 			}
-			return txCommitRolledBack, "40001"
+			return classifyCommitResult(true, true, false, "", "40001"), "40001"
 		}
 		if p, ok := catchProblem(func() {
 			maintenance([]string{"dr", "restore", "snapcu", "--yes"})
@@ -2138,55 +2145,63 @@ func TestRestoreCommitOutcomeClassificationAndUncertainPreservation(t *testing.T
 		}
 	})
 
-	// 3. PostgreSQL actually COMMITTED, but client lost reply (txCommitUncertain):
-	// MUST return 503 commit_uncertain AND preserve ALL restored files so committed DB metadata stays 100% consistent and passes fsck.
-	t.Run("committed_on_server_but_reply_lost_preserves_files", func(t *testing.T) {
-		savedBulk, savedBox, savedTok := bulk, box, token
-		savedBefore, savedCommit, savedRollback := beforeMaintenanceCommit, maintenanceCommitFn, maintenanceRollbackFn
-		defer func() {
-			clearObservedDefaultMount()
-			bulk, box, token = savedBulk, savedBox, savedTok
-			beforeMaintenanceCommit, maintenanceCommitFn, maintenanceRollbackFn = savedBefore, savedCommit, savedRollback
-		}()
-		stDir, bkDir, r := prepTarget(t, "snap_cu_lost")
-		defer r.Close()
-		defDir := filepath.Join(bkDir, "default")
-		blobPath := filepath.Join(defDir, blobRow.s("blob"))
-		avPath := filepath.Join(defDir, "avatars", avatarID+".png")
+	// 3. PostgreSQL actually COMMITTED, but client lost reply (08006) or received 40003 statement_completion_unknown on a healthy idle connection:
+	// BOTH MUST classify as txCommitUncertain, return 503 commit_uncertain, and preserve ALL restored files so committed DB metadata stays 100% consistent and passes fsck.
+	for _, tc := range []struct {
+		name     string
+		dbName   string
+		sqlstate string
+	}{
+		{"committed_on_server_but_reply_lost_preserves_files", "snap_cu_lost", "08006"},
+		{"committed_on_server_with_40003_unknown_preserves_files", "snap_cu_40003", "40003"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			savedBulk, savedBox, savedTok := bulk, box, token
+			savedBefore, savedCommit, savedRollback := beforeMaintenanceCommit, maintenanceCommitFn, maintenanceRollbackFn
+			defer func() {
+				clearObservedDefaultMount()
+				bulk, box, token = savedBulk, savedBox, savedTok
+				beforeMaintenanceCommit, maintenanceCommitFn, maintenanceRollbackFn = savedBefore, savedCommit, savedRollback
+			}()
+			stDir, bkDir, r := prepTarget(t, tc.dbName)
+			defer r.Close()
+			defDir := filepath.Join(bkDir, "default")
+			blobPath := filepath.Join(defDir, blobRow.s("blob"))
+			avPath := filepath.Join(defDir, "avatars", avatarID+".png")
 
-		maintenanceCommitFn = func(conn *db) (txCommitOutcome, string) {
-			out, _ := conn.commitExplicit()
-			if out != txCommitConfirmed {
-				t.Fatalf("expected server COMMIT to succeed in simulation, got %d", out)
+			maintenanceCommitFn = func(conn *db) (txCommitOutcome, string) {
+				out, _ := conn.commitExplicit()
+				if out != txCommitConfirmed {
+					t.Fatalf("expected server COMMIT to succeed in simulation, got %d", out)
+				}
+				return classifyCommitResult(true, true, false, "", tc.sqlstate), tc.sqlstate
 			}
-			// Simulate client losing receipt after server committed.
-			return txCommitUncertain, "08006"
-		}
-		if p, ok := catchProblem(func() {
-			maintenance([]string{"dr", "restore", "snapcu", "--yes"})
-		}); !ok || p.status != 503 || p.code != "commit_uncertain" {
-			t.Fatalf("uncertain COMMIT must fail 503 commit_uncertain, got ok=%v problem=%+v", ok, p)
-		}
-		maintenanceCommitFn = savedCommit
+			if p, ok := catchProblem(func() {
+				maintenance([]string{"dr", "restore", "snapcu", "--yes"})
+			}); !ok || p.status != 503 || p.code != "commit_uncertain" {
+				t.Fatalf("uncertain COMMIT (%s) must fail 503 commit_uncertain, got ok=%v problem=%+v", tc.sqlstate, ok, p)
+			}
+			maintenanceCommitFn = savedCommit
 
-		dChk := connect()
-		defer dChk.close()
-		if dChk.one("select id from users where id='cu-sup'") == nil || dChk.one("select id from blobs where id=$1", blobRow.s("blob")) == nil {
-			t.Fatal("server-committed metadata must be visible after lost COMMIT receipt")
-		}
-		if _, err := os.Stat(blobPath); err != nil {
-			t.Fatalf("commit_uncertain MUST NEVER delete server-referenced blob file: %v", err)
-		}
-		if _, err := os.Stat(avPath); err != nil {
-			t.Fatalf("commit_uncertain MUST NEVER delete server-referenced avatar file: %v", err)
-		}
-		if !dChk.verifyBlob("default", blobRow.s("blob"), blobRow.s("hash"), int64(len(payload))) {
-			t.Fatal("preserved blob must pass verifyBlob after commit_uncertain")
-		}
-		if p, ok := catchProblem(func() {
-			fsckReadOnlyCLI(stDir, []string{"--pool", "default"})
-		}); ok {
-			t.Fatalf("fsck --pool default must pass when server committed and files were preserved, got %+v", p)
-		}
-	})
+			dChk := connect()
+			defer dChk.close()
+			if dChk.one("select id from users where id='cu-sup'") == nil || dChk.one("select id from blobs where id=$1", blobRow.s("blob")) == nil {
+				t.Fatalf("server-committed metadata must be visible after %s", tc.sqlstate)
+			}
+			if _, err := os.Stat(blobPath); err != nil {
+				t.Fatalf("commit_uncertain (%s) MUST NEVER delete server-referenced blob file: %v", tc.sqlstate, err)
+			}
+			if _, err := os.Stat(avPath); err != nil {
+				t.Fatalf("commit_uncertain (%s) MUST NEVER delete server-referenced avatar file: %v", tc.sqlstate, err)
+			}
+			if !dChk.verifyBlob("default", blobRow.s("blob"), blobRow.s("hash"), int64(len(payload))) {
+				t.Fatalf("preserved blob must pass verifyBlob after %s", tc.sqlstate)
+			}
+			if p, ok := catchProblem(func() {
+				fsckReadOnlyCLI(stDir, []string{"--pool", "default"})
+			}); ok {
+				t.Fatalf("fsck --pool default must pass after %s when server committed and files were preserved, got %+v", tc.sqlstate, p)
+			}
+		})
+	}
 }
