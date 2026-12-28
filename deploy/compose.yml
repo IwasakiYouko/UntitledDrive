@@ -34,13 +34,22 @@ services:
       - -p
       - "5433"
     volumes:
+      # Explicit create_host_path: false prevents Docker Compose from silently creating missing host
+      # directories (or turning a missing secret file into a directory). Note: create_host_path: false
+      # ONLY catches a missing host path; it CANNOT detect an unmounted disk if an empty directory
+      # already exists at that path—keep source paths at least one level below mountpoints and run
+      # read-only host mountpoint checks before starting (see deploy/README.md).
       - type: bind
         source: ${SSD_PGDATA:?Set SSD_PGDATA on SSD}
         target: /var/lib/postgresql/data
+        bind:
+          create_host_path: false
       - type: bind
         source: ${SSD_PG_PASSWORD_FILE:?Set SSD_PG_PASSWORD_FILE (0600, 999:999) outside repo}
         target: /run/secrets/pg_init_password
         read_only: true
+        bind:
+          create_host_path: false
       - pg_socket:/var/run/postgresql
     healthcheck:
       test: ["CMD-SHELL", "test -S /var/run/postgresql/.s.PGSQL.5433 && pg_isready -h /var/run/postgresql -p 5433 -U postgres -d postgres"]
@@ -59,14 +68,20 @@ services:
         source: ./nginx.conf
         target: /etc/nginx/conf.d/default.conf
         read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: ${SSD_WEB:?Set SSD_WEB to extracted Actions web.tar.gz directory}
         target: /usr/share/nginx/html
         read_only: true
+        bind:
+          create_host_path: false
       # Proxy temp storage must reside on HDD and stay strictly outside BULK_DIR.
       - type: bind
         source: ${HDD_PROXY_TMP:?Set HDD_PROXY_TMP on HDD outside BULK_DIR}
         target: /var/cache/nginx
+        bind:
+          create_host_path: false
 
   drive:
     build:
@@ -116,19 +131,33 @@ services:
       # DRIVE_SMTP: "127.0.0.1:1025"
       # DRIVE_FROM: "drive@example.invalid"
     volumes:
+      # All active bind mounts enforce create_host_path: false (Compose Spec / STO-01) so a missing
+      # host path fails closed instead of auto-creating an empty directory on the parent filesystem.
+      # Keep source paths at least one level below mountpoints (e.g. /mnt/hdd/untitleddrive/bulk):
+      # create_host_path: false cannot detect a detached mount when an empty directory already exists
+      # at the exact source path. HDD_BACKUP stays wired here for existing .env compatibility while
+      # scheduled backups default to disabled (DR-01).
       - type: bind
         source: ${SSD_BIN:?Set SSD_BIN to extracted Actions drive.tar.gz directory}
         target: /opt/drive
         read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: ${SSD_STATE:?Set SSD_STATE (0700, 999:999) on SSD}
         target: /var/lib/drive/state
+        bind:
+          create_host_path: false
       - type: bind
         source: ${HDD_BULK:?Set HDD_BULK (0700, 999:999) on HDD, separate from SSD_STATE}
         target: /var/lib/drive/bulk
+        bind:
+          create_host_path: false
       - type: bind
         source: ${HDD_BACKUP:?Set HDD_BACKUP (0700, 999:999) separate from SSD_STATE and HDD_BULK}
         target: /var/lib/drive/backup
+        bind:
+          create_host_path: false
       - pg_socket:/var/run/postgresql
       # Optional dedicated SSD directory for INS-04 / A11 FAST_DIR benchmarking (place in gitignored
       # deploy/compose.override.yml, NOT in this tracked template; 0700 owned by 999:999 on SSD,
