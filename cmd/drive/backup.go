@@ -571,6 +571,12 @@ func inspectSnapshotAssets(key string, insert func(snapshotRow), out string) (in
 						v["bundleMaxBytes"] = defaultBundleMaxBytes
 					}
 				}
+			case "storage":
+				if v, ok := m["vals"].(map[string]any); ok {
+					if _, exists := v["versionDays"]; !exists {
+						v["versionDays"] = int64(0)
+					}
+				}
 			}
 		}
 		if insert != nil {

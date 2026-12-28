@@ -104,13 +104,15 @@ func (c *request) privacyRetention() M {
 	stor := c.settings("storage")
 	links := c.settings("links")
 	bk := c.settings("backup")
+	maxVersions, versionDays := storageVersionRetention(stor)
 	out := M{
-		"sessionDays":     int64(7),
-		"trashDays":       stor.n("trashDays"),
-		"maxVersions":     stor.n("maxVersions"),
-		"expiredLinkDays": int64(30),
-		"visitDays":       c.visitRetentionDays(),
-		"truncateVisitIp": links.b("truncateIp"),
+		"sessionDays":      int64(7),
+		"trashDays":        stor.n("trashDays"),
+		"maxVersions":      maxVersions,
+		"versionDays":      versionDays,
+		"expiredLinkDays":  int64(30),
+		"visitDays":        c.visitRetentionDays(),
+		"truncateVisitIp":  links.b("truncateIp"),
 		"auditDays":        c.auditRetentionDays(),
 		"truncateAuditIp":  c.auditTruncateIP(),
 		"mailLogDays":      int64(mailLogRetentionDays),

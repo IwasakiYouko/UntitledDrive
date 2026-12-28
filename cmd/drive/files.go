@@ -163,11 +163,56 @@ func (c *request) newNode(owner, parent, name, kind string) string {
 	c.change(owner, file, "create")
 	return file
 }
+const (
+	defaultMaxVersions      int64 = 10
+	maxVersionRetentionDays int64 = 365
+)
+
+func storageVersionRetention(cfg M) (maxVersions int64, versionDays int64) {
+	maxVersions = defaultMaxVersions
+	if cfg != nil {
+		if n := cfg.n("maxVersions"); n >= 1 {
+			maxVersions = n
+		}
+		if cfg.has("versionDays") {
+			if n, ok := parseNonNegativeSettingInt(cfg["versionDays"]); ok {
+				if n > maxVersionRetentionDays {
+					n = maxVersionRetentionDays
+				}
+				versionDays = n
+			}
+		}
+	}
+	return maxVersions, versionDays
+}
+
 func (c *request) version(file, blob string) string {
 	vid := id()
 	c.rows("insert into versions(id,file,blob,author) values($1,$2,$3,$4)", vid, file, blob, c.uid)
 	c.rows("update files set updated=clock_timestamp() where id=$1", file)
-	c.rows("delete from versions where id in (select id from versions where file=$1 order by seq desc offset $2)", file, c.settings("storage").n("maxVersions"))
+	maxVersions, versionDays := storageVersionRetention(c.settings("storage"))
+	if versionDays > 0 {
+		// FILE-06 conservative union retention: keep current version (rn=1), the latest maxVersions
+		// versions, and any version created OR superseded within versionDays (protecting both time
+		// origins until explicitly narrowed by product policy).
+		c.rows(`with ranked as (
+			select id,
+			       row_number() over (order by seq desc) as rn,
+			       created,
+			       lead(created) over (order by seq asc) as next_created
+			from versions
+			where file=$1
+		)
+		delete from versions
+		where id in (
+			select id from ranked
+			where rn > $2
+			  and created < now() - make_interval(days => $3)
+			  and coalesce(next_created, created) < now() - make_interval(days => $3)
+		)`, file, maxVersions, versionDays)
+	} else {
+		c.rows("delete from versions where id in (select id from versions where file=$1 order by seq desc offset $2)", file, maxVersions)
+	}
 	return vid
 }
 func (d *db) quota(uid string, extra int64) {

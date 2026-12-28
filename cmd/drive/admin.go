@@ -221,6 +221,13 @@ func (c *request) admin(p []string) any {
 					}
 				}
 			}
+			if key == "storage" {
+				if raw, ok := result["values"].(map[string]any); ok {
+					if _, hasVD := raw["versionDays"]; !hasVD {
+						raw["versionDays"] = int64(0)
+					}
+				}
+			}
 			if key == "media" {
 				c.checkPool("default", false)
 				mediaCfg := c.settings("media")
@@ -310,6 +317,13 @@ func (c *request) admin(p []string) any {
 				shortened, ownersNotified := c.shortenExistingLinksForPolicy(vals)
 				saved["shortenedCount"] = shortened
 				saved["ownersNotified"] = ownersNotified
+			}
+			if key == "storage" {
+				if raw, ok := saved["values"].(map[string]any); ok {
+					if _, hasVD := raw["versionDays"]; !hasVD {
+						raw["versionDays"] = int64(0)
+					}
+				}
 			}
 			if key == "media" {
 				if raw, ok := saved["values"].(map[string]any); ok {
@@ -604,6 +618,13 @@ func (c *request) validateSettings(section string, v M, existing M) M {
 		}
 		if v.n("maxVersions") < 1 || v.n("maxVersions") > 100 || v.n("trashDays") < 1 || v.n("trashDays") > 365 {
 			bad()
+		}
+		if v.has("versionDays") {
+			n, ok := parseNonNegativeSettingInt(v["versionDays"])
+			if !ok || n > maxVersionRetentionDays {
+				bad()
+			}
+			v["versionDays"] = n
 		}
 	case "links":
 		if v.has("allowCreate") {

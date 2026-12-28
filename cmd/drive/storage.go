@@ -980,6 +980,7 @@ func worker() {
 			d.cleanExpiredNotifications()
 			d.cleanExpiredChanges()
 			d.rows("delete from files where deleted<now()-make_interval(days=>$1)", d.settings("storage").n("trashDays"))
+			d.cleanExpiredVersions()
 			d.rows("delete from uploads where expires<=now(); delete from upload_receipts where expires<=now()")
 			d.cleanStaging()
 			d.expireReplicas()
@@ -1010,6 +1011,47 @@ func (d *db) cleanExpiredLinksAndVisits() {
 	)
 	delete from challenges c using expired e
 	where c.purpose='unlock' and c.subject=e.id`)
+}
+
+// cleanExpiredVersions enforces periodic expiry for the optional FILE-06 "retain all versions within N days"
+// window without retroactively sweeping untouched files when versionDays is off (0):
+// - When versionDays <= 0, returns immediately (preserving legacy write-time maxVersions behavior and avoiding
+//   accidental mass deletion if an admin toggles versionDays off or lowers maxVersions).
+// - When versionDays > 0, prunes only live (non-trashed) files' versions exceeding BOTH maxVersions (rn > maxVersions,
+//   always protecting current version rn = 1) AND the conservative time window (created < cutoff AND superseded_at < cutoff).
+// Unreferenced blobs are subsequently collected in the same maintenance tick -> garbage -> DR-07 deferred purge if enabled.
+func (d *db) cleanExpiredVersions() {
+	maxVersions, versionDays := storageVersionRetention(d.settings("storage"))
+	if versionDays <= 0 {
+		return
+	}
+	d.rows(`with recursive trashed_nodes as (
+		select id from files where deleted is not null
+		union all
+		select f.id from files f join trashed_nodes tn on f.parent=tn.id
+	),
+	candidate_files as (
+		select file
+		from versions
+		group by file
+		having count(*) > $1
+	),
+	ranked as (
+		select v.id,
+		       row_number() over (partition by v.file order by v.seq desc) as rn,
+		       v.created,
+		       lead(v.created) over (partition by v.file order by v.seq asc) as next_created
+		from versions v
+		join candidate_files cf on cf.file=v.file
+		where not exists (select 1 from trashed_nodes tn where tn.id=v.file)
+	)
+	delete from versions
+	where id in (
+		select id from ranked
+		where rn > $1
+		  and created < now() - make_interval(days => $2)
+		  and coalesce(next_created, created) < now() - make_interval(days => $2)
+	)`, maxVersions, versionDays)
 }
 
 // expireReplicas moves expired timed replicas and unreferenced permanent replicas to garbage,

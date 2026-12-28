@@ -460,10 +460,19 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
   if(data.retention&&typeof data.retention==='object'){
    const ret=data.retention as Data
    const daysText=(n:unknown)=>readLang==='en'?`${Number(n)} day(s)`:readLang==='ja'?`${Number(n)} 日`:`${Number(n)} 天`
+   const maxVer=Number(ret.maxVersions??10)
+   const verDays=Number(ret.versionDays||0)
+   const verRetentionText=verDays>0
+    ?(readLang==='en'
+     ?`latest ${maxVer} version(s), plus all versions within ${verDays} day(s)`
+     :readLang==='ja'
+      ?`直近 ${maxVer} 件および ${verDays} 日以内の全バージョン`
+      :`最近 ${maxVer} 个版本，且保留 ${verDays} 天内的全部版本`)
+    :String(maxVer)
    const rows:HTMLElement[]=[
     h('li','',L('登录会话最长有效：|Login session max lifetime: |ログインセッション最大有効期間：')+daysText(ret.sessionDays??7)),
     h('li','',L('回收站保留期限：|Trash retention: |ゴミ箱の保持期間：')+daysText(ret.trashDays??30)),
-    h('li','',L('文件历史版本保留上限：|File version limit: |ファイル履歴バージョン上限：')+String(ret.maxVersions??10)),
+    h('li','',L('文件历史版本保留：|File version retention: |ファイル履歴バージョン保持：')+verRetentionText),
     h('li','',L('普通分享过期记录清理：|Expired share link cleanup: |期限切れ共有リンク記録の整理：')+daysText(ret.expiredLinkDays??30)),
     h('li','',L('分享访问记录保留期限：|Share visit log retention: |共有アクセス記録の保持期間：')+daysText(ret.visitDays??90)+' · '+L(ret.truncateVisitIp?'已开启 IP 截断（新记录 IPv4 仅存前三段 /24，IPv6 仅存前 48 位 /48）|IP truncation enabled (new records store IPv4 /24 or IPv6 /48 only)|IP短縮有効（新規記録はIPv4 /24・IPv6 /48のみ保存）':'未开启 IP 截断|IP truncation disabled|IP短縮無効')),
     h('li','',L('安全审计日志保留期限：|Security audit log retention: |セキュリティ監査ログの保持期間：')+daysText(ret.auditDays??365)+' · '+L(ret.truncateAuditIp?'已开启 IP 截断（新记录 IPv4 仅存前三段 /24，IPv6 仅存前 48 位 /48）|IP truncation enabled (new records store IPv4 /24 or IPv6 /48 only)|IP短縮有効（新規記録はIPv4 /24・IPv6 /48のみ保存）':'未开启 IP 截断|IP truncation disabled|IP短縮無効')),

@@ -5,10 +5,11 @@ import {btn,card,closeText,copyStrict,date,div,empty,facts,fail,field,form,h,hin
 
 const backupPath='/admin/backup'
 export const limits:Record<string,[number,number]>={
- workers:[1,8],adminIdle:[10,120],loginChallenge:[1,50],loginLock:[1,50],lockMinutes:[1,1440],maxVersions:[1,100],
+ workers:[1,8],adminIdle:[10,120],loginChallenge:[1,50],loginLock:[1,50],lockMinutes:[1,1440],maxVersions:[1,100],versionDays:[0,365],
  trashDays:[1,365],uploadDays:[1,30],packMiB:[1,16],defaultDays:[1,3650],maxDays:[1,3650],remindDays:[0,30],visitDays:[1,365],bundleMaxFiles:[1,9007199254740991],retentionDays:[90,1095],height:[144,2160],intervalHours:[1,168],retainDays:[1,365]
 }
 export const settingLabels={
+ versionDays:'按天保留全部版本（天，0 关闭）|Retain all versions within N days (0 = off)|指定日数内の全バージョン保持（日・0 は無効）',
  uploadDays:'未完成上传最长保留天数|Upload session limit (days)|未完了アップロード保持日数',
  packMiB:'小文件打包阈值（MiB）|Small-file pack threshold (MiB)|小ファイル梱包しきい値（MiB）',
  intervalHours:'备份间隔（小时）|Backup interval (hours)|バックアップ間隔（時間）',
@@ -57,6 +58,7 @@ export const settingLabels={
     }
    }
   }
+  if(section==='storage'&&v.versionDays!==undefined&&(!Number.isSafeInteger(v.versionDays)||v.versionDays<0||v.versionDays>365))throw Error(t('按天保留版本天数须为 0 至 365 之间的整数（0 表示关闭）。|Days to retain all versions must be an integer between 0 and 365 (0 = off).|指定日数内の全バージョン保持は 0〜365 の整数で指定してください（0 は無効）。'))
   if(section==='media'&&typeof v.officeMaxBytes==='number'&&(v.officeMaxBytes<1048576||v.officeMaxBytes>268435456))throw Error(t('Office 在线预览上限须在 1 MiB 至 256 MiB 之间。|Office preview size limit must be between 1 MiB and 256 MiB.|Office プレビュー上限は 1 MiB ～ 256 MiB の範囲で指定してください。'))
   for(const n of Object.values(v))if(typeof n==='number'&&!Number.isSafeInteger(n))throw Error(t('请使用有效整数。|Enter a valid integer.|有効な整数を入力してください。'))
  }
