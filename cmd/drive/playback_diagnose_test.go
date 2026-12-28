@@ -8182,8 +8182,8 @@ func TestAdminAuthForceUserTotpPolicy(t *testing.T) {
 	if len(histItems) == 0 {
 		t.Fatalf("expected auth settings history entry after enabling requireUserTotp")
 	}
-	if d.one("select id from audit where actor='a4-super' and action='settings' and target='auth'") == nil {
-		t.Fatalf("expected settings audit entry for auth")
+	if d.one("select id from audit where actor='a4-super' and action='settings-update' and target='auth' and summary->'changedKeys' ? 'requireUserTotp'") == nil {
+		t.Fatalf("expected settings-update audit entry for auth with requireUserTotp in changedKeys")
 	}
 
 	// Existing standard-user session is NOT forcibly cut off (ADR 0013 TQ-04 remains pending), while /me reports totpRequired=true, totpSetupRequired=false.
