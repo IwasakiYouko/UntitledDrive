@@ -262,7 +262,7 @@ function envCheckCopy(item:EnvCheck):{label:string; factsText:string; detail:str
    const parts:string[]=[]
    if(f.pgVersion)parts.push('PostgreSQL '+String(f.pgVersion))
    if(typeof f.schemaVersion==='number')parts.push(t('基础迁移|Schema|スキーマ')+': v'+f.schemaVersion+'/4')
-   if(typeof f.storageRevision==='number')parts.push(t('存储迁移|Storage rev|ストレージ版')+': v'+f.storageRevision+'/'+(typeof f.expectedStorageRevision==='number'?f.expectedStorageRevision:17))
+   if(typeof f.storageRevision==='number')parts.push(t('存储迁移|Storage rev|ストレージ版')+': v'+f.storageRevision+'/'+(typeof f.expectedStorageRevision==='number'?f.expectedStorageRevision:18))
    return {
     label:t('数据库与迁移状态|Database and migrations|データベースとマイグレーション'),
     factsText:parts.join(' · '),
