@@ -864,6 +864,20 @@ func (d *db) runJob() {
 			verifiedOnDest = true
 		}
 	}
+	var existingPackEntry M
+	if !verifiedOnDest && !hasReplica && ev.driver == "local" {
+		existingPackEntry = d.one("select length from pack_entries where pool=$1 and blob=$2", dest, blob)
+		if existingPackEntry != nil {
+			if r, caught := d.tryOpenFromPool(dest, blob, b.s("hash"), b.n("size"), true); caught == nil {
+				_ = r.Close()
+				if ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < b.n("size") {
+					fail(507, "capacity", "目标存储池可用空间或预算不足")
+				}
+				syncPool(dest)
+				verifiedOnDest = true
+			}
+		}
+	}
 	if !verifiedOnDest {
 		destExists, destRegular, destMatch := inspectLocalPoolBlob(dest, blob, b.s("hash"), b.n("size"))
 		if destExists {
@@ -874,12 +888,20 @@ func (d *db) runJob() {
 				if !destMatch {
 					fail(503, "integrity", "目标存储池已存在校验不符的同名文件，已保留原文件并拒绝覆盖")
 				}
+				needBudget := b.n("size")
+				if ev.driver == "local" && existingPackEntry != nil {
+					needBudget += existingPackEntry.n("length") + packHeaderSize
+				}
 				if ev.driver == "local" {
-					if ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < b.n("size") {
+					if ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < needBudget {
 						fail(507, "capacity", "目标存储池可用空间或预算不足")
 					}
 				} else if !ev.canFit(b.n("size")) {
 					fail(507, "capacity", "目标存储池可用空间或预算不足")
+				}
+				if ev.driver == "local" && existingPackEntry != nil {
+					d.rows("delete from pack_entries where pool=$1 and blob=$2", dest, blob)
+					d.rows("delete from packed_staging where pool=$1 and blob=$2", dest, blob)
 				}
 				syncPool(dest)
 				verifiedOnDest = true
@@ -888,7 +910,11 @@ func (d *db) runJob() {
 	}
 	if !verifiedOnDest {
 		if !hasReplica {
-			if !ev.canFit(b.n("size")) {
+			needBudget := b.n("size")
+			if ev.driver == "local" && existingPackEntry != nil {
+				needBudget += existingPackEntry.n("length") + packHeaderSize
+			}
+			if !ev.canFit(b.n("size")) || (ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < needBudget) {
 				fail(507, "capacity", "目标存储池可用空间或预算不足")
 			}
 		} else if ev.hasStorageFS && ev.storageFS.rawWritable < b.n("size") {

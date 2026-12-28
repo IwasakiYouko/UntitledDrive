@@ -2555,3 +2555,179 @@ func TestLocalMigrateBackWithinRetentionProtectsPrimaryAndAccounting(t *testing.
 		t.Fatal("restored primary blobs on Pool A failed verifyBlob after expired cleanup")
 	}
 }
+
+func TestLocalMigrateBackQueueDriftExpiryAndReadonly(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "mbd-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "mbd-u", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	mkLocal := func(name string, budget int64) string {
+		t.Helper()
+		rec := callDrive("POST", "/api/v1/admin/pools", superCookie,
+			strings.NewReader(fmt.Sprintf(`{"name":%q,"driver":"local","budget":%d,"weight":1}`, name, budget)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("create local pool %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	poolA := mkLocal("Drift Back A", 4096)
+	poolB := mkLocal("Drift Back B", 8192)
+
+	patchPool := func(pid, body string) {
+		t.Helper()
+		if rec := callDrive("PATCH", "/api/v1/admin/pools/"+pid, superCookie, strings.NewReader(body), jsonHdr); rec.Code != 200 {
+			t.Fatalf("patch pool %s (%s): %d %s", pid, body, rec.Code, rec.Body.String())
+		}
+	}
+	pinUser := func(pid string) {
+		t.Helper()
+		if rec := callDrive("PATCH", "/api/v1/admin/users/mbd-u", superCookie,
+			strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, pid)), jsonHdr); rec.Code != 200 {
+			t.Fatalf("pin user to %q: %d %s", pid, rec.Code, rec.Body.String())
+		}
+	}
+	upload := func(fname string, payload []byte) (string, string, string) {
+		t.Helper()
+		body, ct := multipartBody(t, "", fname, payload)
+		up := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+		if up.Code != 200 {
+			t.Fatalf("upload %s: %d %s", fname, up.Code, up.Body.String())
+		}
+		fid := decodeJSON(t, up).s("id")
+		row := d.one("select blob,hash from tree where id=$1", fid)
+		return fid, row.s("blob"), row.s("hash")
+	}
+	runOneTick := func() {
+		d.rows("begin")
+		d.runJob()
+		d.rows("commit")
+	}
+	retryJob := func(jid string) {
+		t.Helper()
+		if rec := callDrive("POST", "/api/v1/admin/jobs/"+jid+"/retry", superCookie, strings.NewReader("{}"), jsonHdr); rec.Code != 200 {
+			t.Fatalf("retry job %s: %d %s", jid, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Upload two 2048 B files onto Pool A (packed) and order by blob ID so runJob processes blob1 first.
+	pinUser(poolA)
+	payload1 := bytes.Repeat([]byte("D1"), 1024)
+	payload2 := bytes.Repeat([]byte("D2"), 1024)
+	file1, blob1, hash1 := upload("d1.bin", payload1)
+	file2, blob2, hash2 := upload("d2.bin", payload2)
+	pinUser("")
+	if blob2 < blob1 {
+		file1, file2 = file2, file1
+		blob1, blob2 = blob2, blob1
+		hash1, hash2 = hash2, hash1
+		payload1, payload2 = payload2, payload1
+	}
+	d.rows("begin")
+	d.cleanStaging()
+	d.rows("commit")
+
+	// Migrate A -> B: A now holds 7-day replicas filling A's 4096 B budget (canWrite=false).
+	patchPool(poolA, `{"status":"readonly"}`)
+	migAB := callDrive("POST", "/api/v1/admin/pools/"+poolA+"/migrate", superCookie,
+		strings.NewReader(fmt.Sprintf(`{"targetId":%q}`, poolB)), jsonHdr)
+	if migAB.Code != 200 {
+		t.Fatalf("queue A->B: %d %s", migAB.Code, migAB.Body.String())
+	}
+	for range 3 {
+		runOneTick()
+	}
+
+	// Queue migrate-back B -> A (admitted via canReuseAll while A's 7-day replicas exist at budget=4096).
+	patchPool(poolA, `{"status":"active"}`)
+	patchPool(poolB, `{"status":"readonly"}`)
+	migBA := callDrive("POST", "/api/v1/admin/pools/"+poolB+"/migrate", superCookie,
+		strings.NewReader(fmt.Sprintf(`{"targetId":%q}`, poolA)), jsonHdr)
+	if migBA.Code != 200 {
+		t.Fatalf("queue migrate-back B->A: %d %s", migBA.Code, migBA.Body.String())
+	}
+	jobBA := decodeJSON(t, migBA).s("id")
+
+	// 1. Target A switches to readonly BEFORE execution: runJob must fail cleanly and preserve source on B.
+	patchPool(poolA, `{"status":"readonly"}`)
+	runOneTick()
+	if st := d.one("select status,done,error from jobs where id=$1", jobBA); st.s("status") != "failed" || st.n("done") != 0 || st.s("error") == "" {
+		t.Fatalf("readonly target drift must fail queued migrate-back cleanly: %v", st)
+	}
+	if n := d.one("select count(*) n from blobs where pool=$1 and id in ($2,$3)", poolB, blob1, blob2).n("n"); n != 2 {
+		t.Fatalf("readonly target drift must keep both sources on Pool B, got %d", n)
+	}
+
+	// 2. Replicas on A expire before execution (worker expireReplicas runs before runJob, pack_entries still present):
+	//    (a) If A's live budget is insufficient (< 2048 B), runJob MUST fail without exceeding budget.
+	patchPool(poolA, `{"status":"active","budget":1024}`)
+	d.rows("update replicas set keep_until=now()-interval '1 second' where pool=$1", poolA)
+	d.rows("begin")
+	d.expireReplicas()
+	d.rows("commit")
+	retryJob(jobBA)
+	runOneTick()
+
+	if st := d.one("select status,done,error from jobs where id=$1", jobBA); st.s("status") != "failed" || st.n("done") != 0 || st.s("error") == "" {
+		t.Fatalf("expired replica with insufficient live budget must fail cleanly: %v", st)
+	}
+	if aSt := d.one(poolSQL+" where id=$1", poolA); aSt.n("used") != 0 || aSt.n("deadBytes") != 0 {
+		t.Fatalf("rejected over-budget step must not bill or create deadBytes on Pool A: %v", aSt)
+	}
+	if n := d.one("select count(*) n from blobs where pool=$1 and id in ($2,$3)", poolB, blob1, blob2).n("n"); n != 2 {
+		t.Fatalf("insufficient budget failure must preserve both sources on Pool B, got %d", n)
+	}
+
+	//    (b) With exact 4096 B live budget, blob1's intact pack_entries(A, blob1) is verified & reused in-place
+	//        with deadBytes=0 (no over-budget!) and stale garbage(A, blob1) cleared.
+	patchPool(poolA, `{"budget":4096}`)
+	retryJob(jobBA)
+	runOneTick()
+
+	if st := d.one("select status,done from jobs where id=$1", jobBA); st.s("status") != "queued" || st.n("done") != 1 {
+		t.Fatalf("expected blob1 in-place pack reuse to advance done=1, got %v", st)
+	}
+	if aSt := d.one(poolSQL+" where id=$1", poolA); aSt.n("used") != 2048 || aSt.n("deadBytes") != 0 {
+		t.Fatalf("reusing expired-but-uncollected intact pack entry must keep used=2048 deadBytes=0 (within 4096 budget): %v", aSt)
+	}
+	if d.one("select object from garbage where pool=$1 and object=$2", poolA, blob1) != nil {
+		t.Fatal("stale garbage(A, blob1) must be cleared after reuse")
+	}
+
+	//    (c) Collect garbage for blob2 (removes pack_entries(A, blob2) -> adds 2112 B deadBytes in shared pack):
+	//        at budget=4096, 2048+2112+2048 > 4096 -> runJob MUST fail without exceeding budget and keep blob2 on B.
+	d.collectGarbage()
+	if d.one("select blob from pack_entries where pool=$1 and blob=$2", poolA, blob2) != nil {
+		t.Fatal("expected GC to remove expired pack_entries(A, blob2)")
+	}
+	runOneTick()
+
+	if st := d.one("select status,done,error from jobs where id=$1", jobBA); st.s("status") != "failed" || st.n("done") != 1 || st.s("error") == "" {
+		t.Fatalf("expired & GC'd blob2 exceeding live budget (used+deadBytes) must fail cleanly: %v", st)
+	}
+	if p := d.one("select pool from blobs where id=$1", blob2).s("pool"); p != poolB || !d.verifyBlob(poolB, blob2, hash2, int64(len(payload2))) {
+		t.Fatalf("blob2 must remain intact on Pool B after capacity rejection, pool=%s", p)
+	}
+
+	//    (d) Expand Pool A budget to 8192 and retry: runJob re-copies GC'd blob2 from B to A and finishes done=2.
+	patchPool(poolA, `{"budget":8192}`)
+	retryJob(jobBA)
+	runOneTick()
+	runOneTick()
+
+	if st := d.one("select status,done from jobs where id=$1", jobBA); st.s("status") != "done" || st.n("done") != 2 {
+		t.Fatalf("expected retry after expanding budget to re-copy blob2 and finish done=2, got %v", st)
+	}
+	if aSt := d.one(poolSQL+" where id=$1", poolA); aSt.n("used") != 4096 || aSt.n("used")+aSt.n("deadBytes") > 8192 {
+		t.Fatalf("expected Pool A used=4096 and used+deadBytes<=8192 after re-copy, got %v", aSt)
+	}
+	if dl1 := callDrive("GET", "/api/v1/files/"+file1+"/download", userCookie, nil, nil); dl1.Code != 200 || !bytes.Equal(dl1.Body.Bytes(), payload1) {
+		t.Fatalf("file1 download mismatch after queue-drift recovery: code=%d", dl1.Code)
+	}
+	if dl2 := callDrive("GET", "/api/v1/files/"+file2+"/download", userCookie, nil, nil); dl2.Code != 200 || !bytes.Equal(dl2.Body.Bytes(), payload2) {
+		t.Fatalf("file2 download mismatch after queue-drift re-copy: code=%d", dl2.Code)
+	}
+	if !d.verifyBlob(poolA, blob1, hash1, int64(len(payload1))) || !d.verifyBlob(poolA, blob2, hash2, int64(len(payload2))) {
+		t.Fatal("Pool A blobs failed verifyBlob after queue-drift recovery")
+	}
+}
