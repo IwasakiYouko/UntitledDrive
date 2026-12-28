@@ -3,11 +3,16 @@ package main
 
 /*
 #cgo pkg-config: libpq libsodium
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include <stdlib.h>
 #include <errno.h>
 #include <iconv.h>
 #include <libpq-fe.h>
 #include <sodium.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 static const char* state(PGresult *r){return PQresultErrorField(r, PG_DIAG_SQLSTATE);}
 static int hashpass(char* dst, char* p, size_t n){
  return crypto_pwhash_str_alg(dst,p,n,3,67108864,crypto_pwhash_ALG_ARGON2ID13);
@@ -34,15 +39,31 @@ static int iconv_to_utf8(const char* enc, const char* src, size_t srclen, char* 
  *outlen = dstcap - outleft;
  return 0;
 }
+static int rename_noreplace_at(int dirfd, const char* oldname, const char* newname){
+#ifdef SYS_renameat2
+ errno = 0;
+ if (syscall(SYS_renameat2, (long)dirfd, oldname, (long)dirfd, newname, (unsigned long)1) == 0) {
+  return 0;
+ }
+ return errno ? errno : EIO;
+#else
+ (void)dirfd;
+ (void)oldname;
+ (void)newname;
+ return ENOSYS;
+#endif
+}
 */
 import "C"
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 	"unsafe"
 )
@@ -191,6 +212,25 @@ func iconvDecodeToUTF8(enc string, raw []byte) (string, int) {
 		return "", int(rc)
 	}
 	return string(dst[:int(outLen)]), 0
+}
+
+func renameNoReplaceAt(dirfd int, oldName, newName string) error {
+	if oldName == "" || newName == "" ||
+		oldName == "." || oldName == ".." ||
+		newName == "." || newName == ".." ||
+		strings.ContainsAny(oldName, "/\\\x00") ||
+		strings.ContainsAny(newName, "/\\\x00") {
+		return errors.New("invalid rename path element")
+	}
+	cOld := C.CString(oldName)
+	defer C.free(unsafe.Pointer(cOld))
+	cNew := C.CString(newName)
+	defer C.free(unsafe.Pointer(cNew))
+	rc := C.rename_noreplace_at(C.int(dirfd), cOld, cNew)
+	if rc == 0 {
+		return nil
+	}
+	return syscall.Errno(rc)
 }
 
 // Only the embedded migration has multiple statements. Runtime values always use parameters.

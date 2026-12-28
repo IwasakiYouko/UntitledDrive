@@ -2008,17 +2008,26 @@ func TestLocalCrossPoolMigratePreCommitInterruptAndRetry(t *testing.T) {
 		}
 	}
 
-	// 1. Interruption window: runJob writes verified blob1 onto local dstPool (sync link -> checked remove tmp -> sync dir),
-	// then DB rolls back BEFORE COMMIT.
-	savedRemoveTmp, savedSyncPool := removeJobTmpFn, syncJobPoolFn
+	// 1. Interruption window: runJob publishes verified blob1 onto local dstPool via atomic
+	// renameat2(RENAME_NOREPLACE) + dir sync (zero double-hard-link window), then DB rolls back BEFORE COMMIT.
+	savedRenameNoReplace, savedLinkBlob, savedRemoveTmp, savedSyncPool := renameJobNoReplaceFn, linkJobBlobFn, removeJobTmpFn, syncJobPoolFn
 	defer func() {
-		removeJobTmpFn, syncJobPoolFn = savedRemoveTmp, savedSyncPool
+		renameJobNoReplaceFn, linkJobBlobFn, removeJobTmpFn, syncJobPoolFn = savedRenameNoReplace, savedLinkBlob, savedRemoveTmp, savedSyncPool
 	}()
 	var step1Ops []string
-	var step1RemovedTmp string
+	var step1RenamePID, step1RenameOld, step1RenameNew string
+	step1LinkCalls, step1RemoveCalls := 0, 0
+	renameJobNoReplaceFn = func(pid, oldBase, newBase string) error {
+		step1Ops = append(step1Ops, "rename_noreplace")
+		step1RenamePID, step1RenameOld, step1RenameNew = pid, oldBase, newBase
+		return savedRenameNoReplace(pid, oldBase, newBase)
+	}
+	linkJobBlobFn = func(oldRel, newRel string) error {
+		step1LinkCalls++
+		return savedLinkBlob(oldRel, newRel)
+	}
 	removeJobTmpFn = func(rel string) error {
-		step1Ops = append(step1Ops, "remove")
-		step1RemovedTmp = rel
+		step1RemoveCalls++
 		return savedRemoveTmp(rel)
 	}
 	syncJobPoolFn = func(pid string) {
@@ -2030,15 +2039,18 @@ func TestLocalCrossPoolMigratePreCommitInterruptAndRetry(t *testing.T) {
 	d.rows("begin")
 	d.runJob()
 	d.rows("rollback")
-	removeJobTmpFn, syncJobPoolFn = savedRemoveTmp, savedSyncPool
+	renameJobNoReplaceFn, linkJobBlobFn, removeJobTmpFn, syncJobPoolFn = savedRenameNoReplace, savedLinkBlob, savedRemoveTmp, savedSyncPool
 
-	if len(step1Ops) != 3 || step1Ops[0] != "sync" || step1Ops[1] != "remove" || step1Ops[2] != "sync" {
-		t.Fatalf("expected fresh link durability order [sync remove sync], got %v", step1Ops)
+	if len(step1Ops) != 2 || step1Ops[0] != "rename_noreplace" || step1Ops[1] != "sync" {
+		t.Fatalf("expected atomic no-overwrite publish order [rename_noreplace sync], got %v", step1Ops)
 	}
-	if !strings.HasPrefix(step1RemovedTmp, dstPool+"/") || step1RemovedTmp == dstPool+"/"+blob1 {
-		t.Fatalf("unexpected temp path removed during step1: %q", step1RemovedTmp)
+	if step1LinkCalls != 0 || step1RemoveCalls != 0 {
+		t.Fatalf("primary atomic publish must not use hard-link window: linkCalls=%d removeCalls=%d", step1LinkCalls, step1RemoveCalls)
 	}
-	assertDstCleanAndSingleLink("after step1 pre-commit interrupt", blob1)
+	if step1RenamePID != dstPool || step1RenameNew != blob1 || step1RenameOld == "" || step1RenameOld == blob1 || strings.Contains(step1RenameOld, "/") {
+		t.Fatalf("unexpected rename_noreplace args: pid=%q old=%q new=%q", step1RenamePID, step1RenameOld, step1RenameNew)
+	}
+	assertDstCleanAndSingleLink("after step1 atomic publish pre-commit interrupt", blob1)
 
 	dstPath1 := filepath.Join(bulkRoot, dstPool, blob1)
 	origDstInfo1, err := os.Stat(dstPath1)
@@ -2092,6 +2104,7 @@ func TestLocalCrossPoolMigratePreCommitInterruptAndRetry(t *testing.T) {
 	if !os.SameFile(origDstInfo1, afterDstInfo1) {
 		t.Fatal("retry must reuse verified pre-existing dstPath1 in-place without overwriting")
 	}
+	assertDstCleanAndSingleLink("after step2 in-place reuse commit", blob1)
 	if p := d.one("select pool from blobs where id=$1", blob1).s("pool"); p != dstPool {
 		t.Fatalf("blob1 must move to dstPool after retry commit, got %s", p)
 	}
@@ -2123,6 +2136,20 @@ func TestLocalCrossPoolMigratePreCommitInterruptAndRetry(t *testing.T) {
 	}
 	if got, err := os.ReadFile(dstPath2); err != nil || !bytes.Equal(got, unrelated) {
 		t.Fatalf("unrelated regular file at dstPath2 must never be overwritten: err=%v got=%q", err, string(got))
+	}
+	probeTmp3 := "probe-" + id()
+	probePath3 := filepath.Join(bulkRoot, dstPool, probeTmp3)
+	if err := os.WriteFile(probePath3, []byte("probe-noreplace-regular"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := renameNoReplaceInPool(dstPool, probeTmp3, blob2); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("renameNoReplaceInPool over existing regular file must fail with EEXIST, got %v", err)
+	}
+	if err := os.Remove(probePath3); err != nil {
+		t.Fatalf("probe temp file must survive failed renameat2(RENAME_NOREPLACE): %v", err)
+	}
+	if got, err := os.ReadFile(dstPath2); err != nil || !bytes.Equal(got, unrelated) {
+		t.Fatalf("renameNoReplaceInPool must keep unrelated regular file intact: err=%v got=%q", err, string(got))
 	}
 	if p := d.one("select pool from blobs where id=$1", blob2).s("pool"); p != srcPool || !d.verifyBlob(srcPool, blob2, hash2, int64(len(payload2))) {
 		t.Fatalf("source blob2 must remain intact on srcPool when dstPath2 conflicts, pool=%s", p)
@@ -2159,14 +2186,68 @@ func TestLocalCrossPoolMigratePreCommitInterruptAndRetry(t *testing.T) {
 	if got, err := os.ReadFile(victim); err != nil || !bytes.Equal(got, victimData) {
 		t.Fatalf("symlink target must remain untouched: err=%v got=%q", err, string(got))
 	}
+	probeTmp4 := "probe-" + id()
+	probePath4 := filepath.Join(bulkRoot, dstPool, probeTmp4)
+	if err := os.WriteFile(probePath4, []byte("probe-noreplace-symlink"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := renameNoReplaceInPool(dstPool, probeTmp4, blob2); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("renameNoReplaceInPool over existing symlink must fail with EEXIST, got %v", err)
+	}
+	if err := os.Remove(probePath4); err != nil {
+		t.Fatalf("probe temp file must survive symlink EEXIST: %v", err)
+	}
+	if lst, err := os.Lstat(dstPath2); err != nil || lst.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("renameNoReplaceInPool must keep symlink intact, err=%v mode=%v", err, lst)
+	}
+	if got, err := os.ReadFile(victim); err != nil || !bytes.Equal(got, victimData) {
+		t.Fatalf("renameNoReplaceInPool must keep symlink target untouched: err=%v got=%q", err, string(got))
+	}
 
-	// 5. Clear obstructing symlink; first verify a temp-unlink error fails cleanly without committing residual hard link,
-	// then retry same job -> completes cleanly with nlink=1, zero leftover temp entries, exact 4096 B billing and intact downloads.
+	// 5. Clear obstructing symlink; verify:
+	// (a) non-unsupported rename error (EACCES) does NOT fall back to hard-link path;
+	// (b) explicit unsupported error (EOPNOTSUPP) engages the hard-link compatibility path with checked unlink;
+	// (c) final retry uses real renameat2(RENAME_NOREPLACE) with nlink=1, zero temp entries, exact 4096 B billing and intact downloads.
 	if err := os.Remove(dstPath2); err != nil {
 		t.Fatal(err)
 	}
 	if ret := callDrive("POST", "/api/v1/admin/jobs/"+jobID+"/retry", superCookie, strings.NewReader("{}"), jsonHdr); ret.Code != 200 {
-		t.Fatalf("retry before tmp-unlink failure check: %d %s", ret.Code, ret.Body.String())
+		t.Fatalf("retry before rename EACCES check: %d %s", ret.Code, ret.Body.String())
+	}
+	permLinkCalls := 0
+	renameJobNoReplaceFn = func(pid, oldBase, newBase string) error {
+		return syscall.EACCES
+	}
+	linkJobBlobFn = func(oldRel, newRel string) error {
+		permLinkCalls++
+		return savedLinkBlob(oldRel, newRel)
+	}
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+	renameJobNoReplaceFn, linkJobBlobFn = savedRenameNoReplace, savedLinkBlob
+
+	if permLinkCalls != 0 {
+		t.Fatalf("non-unsupported rename error must not fall back to bulk.Link, got %d calls", permLinkCalls)
+	}
+	if jPerm := findJob(); jPerm.s("status") != "failed" || jPerm.n("done") != 1 || jPerm.n("trackedObjects") != 1 {
+		t.Fatalf("rename EACCES must fail job cleanly without committing blob2: %v", jPerm)
+	}
+	if p := d.one("select pool from blobs where id=$1", blob2).s("pool"); p != srcPool || !d.verifyBlob(srcPool, blob2, hash2, int64(len(payload2))) {
+		t.Fatalf("source blob2 must stay intact on srcPool after rename EACCES, pool=%s", p)
+	}
+	assertDstCleanAndSingleLink("after rename EACCES failure", blob1)
+
+	if ret := callDrive("POST", "/api/v1/admin/jobs/"+jobID+"/retry", superCookie, strings.NewReader("{}"), jsonHdr); ret.Code != 200 {
+		t.Fatalf("retry before EOPNOTSUPP fallback tmp-unlink failure check: %d %s", ret.Code, ret.Body.String())
+	}
+	fallbackLinkCalls := 0
+	renameJobNoReplaceFn = func(pid, oldBase, newBase string) error {
+		return syscall.EOPNOTSUPP
+	}
+	linkJobBlobFn = func(oldRel, newRel string) error {
+		fallbackLinkCalls++
+		return savedLinkBlob(oldRel, newRel)
 	}
 	removeJobTmpFn = func(rel string) error {
 		return errors.New("simulated temp hardlink unlink failure")
@@ -2174,26 +2255,56 @@ func TestLocalCrossPoolMigratePreCommitInterruptAndRetry(t *testing.T) {
 	d.rows("begin")
 	d.runJob()
 	d.rows("commit")
-	removeJobTmpFn = savedRemoveTmp
+	renameJobNoReplaceFn, linkJobBlobFn, removeJobTmpFn = savedRenameNoReplace, savedLinkBlob, savedRemoveTmp
 
+	if fallbackLinkCalls != 1 {
+		t.Fatalf("expected EOPNOTSUPP to engage hard-link compatibility fallback once, got %d", fallbackLinkCalls)
+	}
 	if jRmFail := findJob(); jRmFail.s("status") != "failed" || jRmFail.n("done") != 1 || jRmFail.n("trackedObjects") != 1 {
-		t.Fatalf("temp hardlink unlink failure must fail job without committing blob2: %v", jRmFail)
+		t.Fatalf("fallback temp hardlink unlink failure must fail job without committing blob2: %v", jRmFail)
 	}
 	if p := d.one("select pool from blobs where id=$1", blob2).s("pool"); p != srcPool || !d.verifyBlob(srcPool, blob2, hash2, int64(len(payload2))) {
-		t.Fatalf("source blob2 must stay intact on srcPool after temp unlink failure, pool=%s", p)
+		t.Fatalf("source blob2 must stay intact on srcPool after fallback temp unlink failure, pool=%s", p)
 	}
-	assertDstCleanAndSingleLink("after tmp-unlink failure rollback", blob1)
+	assertDstCleanAndSingleLink("after fallback tmp-unlink failure rollback", blob1)
 
 	if ret := callDrive("POST", "/api/v1/admin/jobs/"+jobID+"/retry", superCookie, strings.NewReader("{}"), jsonHdr); ret.Code != 200 {
 		t.Fatalf("final retry: %d %s", ret.Code, ret.Body.String())
 	}
+	var finalOps []string
+	finalLinkCalls, finalRemoveCalls := 0, 0
+	renameJobNoReplaceFn = func(pid, oldBase, newBase string) error {
+		finalOps = append(finalOps, "rename_noreplace")
+		return savedRenameNoReplace(pid, oldBase, newBase)
+	}
+	linkJobBlobFn = func(oldRel, newRel string) error {
+		finalLinkCalls++
+		return savedLinkBlob(oldRel, newRel)
+	}
+	removeJobTmpFn = func(rel string) error {
+		finalRemoveCalls++
+		return savedRemoveTmp(rel)
+	}
+	syncJobPoolFn = func(pid string) {
+		if pid == dstPool {
+			finalOps = append(finalOps, "sync")
+		}
+		savedSyncPool(pid)
+	}
 	d.rows("begin")
 	d.runJob()
 	d.rows("commit")
+	renameJobNoReplaceFn, linkJobBlobFn, removeJobTmpFn, syncJobPoolFn = savedRenameNoReplace, savedLinkBlob, savedRemoveTmp, savedSyncPool
 	d.rows("begin")
 	d.runJob()
 	d.rows("commit")
 
+	if len(finalOps) != 2 || finalOps[0] != "rename_noreplace" || finalOps[1] != "sync" {
+		t.Fatalf("expected final atomic publish order [rename_noreplace sync], got %v", finalOps)
+	}
+	if finalLinkCalls != 0 || finalRemoveCalls != 0 {
+		t.Fatalf("final atomic publish must not use hard-link window: linkCalls=%d removeCalls=%d", finalLinkCalls, finalRemoveCalls)
+	}
 	assertDstCleanAndSingleLink("after final migration completion", blob1, blob2)
 
 	if jDone := findJob(); jDone.s("status") != "done" || jDone.n("done") != 2 || jDone.n("trackedObjects") != 2 || jDone.n("remaining") != 0 {

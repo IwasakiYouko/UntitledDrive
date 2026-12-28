@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"syscall"
 )
 
@@ -672,9 +673,53 @@ func failPoolUnavailableReason(ev *poolEval) {
 }
 
 var (
-	removeJobTmpFn = func(rel string) error { return bulk.Remove(rel) }
-	syncJobPoolFn  = syncPool
+	renameJobNoReplaceFn = renameNoReplaceInPool
+	linkJobBlobFn        = func(oldRel, newRel string) error { return bulk.Link(oldRel, newRel) }
+	removeJobTmpFn       = func(rel string) error { return bulk.Remove(rel) }
+	syncJobPoolFn        = syncPool
 )
+
+func validSinglePathElem(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\\x00")
+}
+
+// renameNoReplaceInPool atomically renames oldBase -> newBase inside bulk/<pid>
+// using Linux renameat2(RENAME_NOREPLACE), staying confined to bulk (*os.Root),
+// refusing symlinked pool directories, and never creating a second hard-link window.
+func renameNoReplaceInPool(pid, oldBase, newBase string) error {
+	if !validSinglePathElem(pid) || !validSinglePathElem(oldBase) || !validSinglePathElem(newBase) {
+		return errors.New("invalid pool publish path element")
+	}
+	dir, err := bulk.OpenFile(pid, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	st, err := dir.Stat()
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() {
+		return syscall.ENOTDIR
+	}
+	rawConn, err := dir.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var renameErr error
+	if ctrlErr := rawConn.Control(func(fd uintptr) {
+		renameErr = renameNoReplaceAt(int(fd), oldBase, newBase)
+	}); ctrlErr != nil {
+		return ctrlErr
+	}
+	return renameErr
+}
+
+func isRenameNoReplaceUnsupported(err error) bool {
+	return errors.Is(err, syscall.ENOSYS) ||
+		errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.EOPNOTSUPP)
+}
 
 // inspectLocalPoolBlob inspects bulk/<pid>/<blob> without following symlinks.
 // Returns exists=false when absent; otherwise reports whether it is a regular file
@@ -841,7 +886,8 @@ func (d *db) runJob() {
 		}
 		src := d.open(M{"pool": source, "blob": blob, "hash": b.s("hash"), "size": b.n("size")})
 		defer src.Close()
-		tmp := dest + "/" + id()
+		tmpBase := id()
+		tmp := dest + "/" + tmpBase
 		f, e := bulk.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 		must(e)
 		tmpRemoved := false
@@ -880,22 +926,49 @@ func (d *db) runJob() {
 			installedNew = !existedBefore
 			syncJobPoolFn(dest)
 		} else {
-			if linkErr := bulk.Link(tmp, dest+"/"+blob); linkErr == nil {
+			renameErr := renameJobNoReplaceFn(dest, tmpBase, blob)
+			if renameErr == nil {
+				tmpRemoved = true
 				installedNew = true
-			} else if errors.Is(linkErr, os.ErrExist) {
+				syncJobPoolFn(dest)
+			} else if errors.Is(renameErr, os.ErrExist) {
 				ex2, reg2, match2 := inspectLocalPoolBlob(dest, blob, b.s("hash"), b.n("size"))
 				if !ex2 || !reg2 || !match2 {
+					if ex2 && !reg2 {
+						fail(503, "integrity", "目标存储池路径已存在非普通文件，已保留原路径并拒绝覆盖")
+					}
 					fail(503, "integrity", "目标存储池已存在校验不符的同名文件，已保留原文件并拒绝覆盖")
 				}
+				syncJobPoolFn(dest)
+				if rmErr := removeJobTmpFn(tmp); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					must(rmErr)
+				}
+				tmpRemoved = true
+				syncJobPoolFn(dest)
+			} else if isRenameNoReplaceUnsupported(renameErr) {
+				// Compatibility fallback only when the kernel/filesystem explicitly lacks RENAME_NOREPLACE.
+				if linkErr := linkJobBlobFn(tmp, dest+"/"+blob); linkErr == nil {
+					installedNew = true
+				} else if errors.Is(linkErr, os.ErrExist) {
+					ex2, reg2, match2 := inspectLocalPoolBlob(dest, blob, b.s("hash"), b.n("size"))
+					if !ex2 || !reg2 || !match2 {
+						if ex2 && !reg2 {
+							fail(503, "integrity", "目标存储池路径已存在非普通文件，已保留原路径并拒绝覆盖")
+						}
+						fail(503, "integrity", "目标存储池已存在校验不符的同名文件，已保留原文件并拒绝覆盖")
+					}
+				} else {
+					must(linkErr)
+				}
+				syncJobPoolFn(dest)
+				if rmErr := removeJobTmpFn(tmp); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					must(rmErr)
+				}
+				tmpRemoved = true
+				syncJobPoolFn(dest)
 			} else {
-				must(linkErr)
+				must(renameErr)
 			}
-			syncJobPoolFn(dest)
-			if rmErr := removeJobTmpFn(tmp); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				must(rmErr)
-			}
-			tmpRemoved = true
-			syncJobPoolFn(dest)
 		}
 	}
 	if j.s("kind") == "migrate" {
