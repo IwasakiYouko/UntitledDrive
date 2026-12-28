@@ -24,6 +24,9 @@ import (
 //go:embed migrations/storage_001.sql
 var storageMigration string
 
+//go:embed migrations/upload_001.sql
+var uploadReceiptMigration string
+
 type storageMigrationStep struct {
 	rev   int64
 	apply func(*db)
@@ -53,6 +56,7 @@ var storageMigrations = []storageMigrationStep{
 	{rev: 19, apply: func(d *db) { d.rows(poolRulesMigration) }},
 	{rev: 20, apply: func(d *db) { d.rows(poolWeightModeMigration) }},
 	{rev: 21, apply: func(d *db) { d.rows(mediaMetaMigration) }},
+	{rev: 22, apply: func(d *db) { d.rows(uploadReceiptMigration) }},
 }
 
 func expectedStorageRevision() int64 {
@@ -172,21 +176,46 @@ func (c *request) uploadHeaders(u M) {
 }
 
 func (c *request) receipt(key string) any {
-	x := require(c.one("select size,size pos,file,version from upload_receipts where uid=$1 and id=$2 and expires>now()", c.uid, key))
+	x := require(c.one("select size,size pos,file,version,conflict_copy,conflict_original_name,conflict_original_id from upload_receipts where uid=$1 and id=$2 and expires>now()", c.uid, key))
 	if x.s("file") == "" {
 		fail(410, "expired", "上传已过期或取消，请重新上传")
 	}
 	f := c.node(x.s("file"), false)
 	c.uploadHeaders(x)
 	c.w.Header().Set("Upload-File-Id", x.s("file"))
+	if x.b("conflict_copy") {
+		c.w.Header().Set("Upload-Conflict-Copy", "1")
+		c.w.Header().Set("Upload-Conflict-Name", url.PathEscape(f.s("name")))
+	}
 	switch {
 	case c.method == "GET" && c.path == "/uploads/"+key:
-		return M{"offset": x.n("pos"), "fileId": x.s("file")}
+		out := M{"offset": x.n("pos"), "fileId": x.s("file")}
+		if x.b("conflict_copy") {
+			out["conflictCopy"] = true
+			out["name"] = f.s("name")
+			if orig := x.s("conflict_original_name"); orig != "" {
+				out["conflictOriginalName"] = orig
+			}
+			if origID := x.s("conflict_original_id"); origID != "" {
+				out["conflictOriginalId"] = origID
+			}
+		}
+		return out
 	case c.method == "PATCH" && c.r.ContentLength == 0 && c.r.Header.Get("Upload-Offset") == x.s("size"):
 		return nil
 	case c.method == "POST" && c.path == "/uploads/"+key+"/complete":
 		if f.s("versionId") == x.s("version") {
-			return clean(f)
+			node := clean(f)
+			if x.b("conflict_copy") {
+				node["conflictCopy"] = true
+				if orig := x.s("conflict_original_name"); orig != "" {
+					node["conflictOriginalName"] = orig
+				}
+				if origID := x.s("conflict_original_id"); origID != "" {
+					node["conflictOriginalId"] = origID
+				}
+			}
+			return node
 		}
 	}
 	conflict()
@@ -377,7 +406,9 @@ func (c *request) upload(p []string) any {
 		return nil
 	case "POST":
 		if p[2] == "complete" {
-			return c.complete(u)
+			result := c.complete(u)
+			c.setUploadResultHeaders(result)
+			return result
 		}
 	}
 	bad()

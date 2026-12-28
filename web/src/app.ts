@@ -12,6 +12,23 @@ import {
 } from './ui'
 
 const management='管理后台|Administration|管理画面',logout='退出登录|Sign out|ログアウト'
+function hasPendingLocalUploads(uid:string):boolean{
+ if(!uid)return false
+ try{
+  for(let i=0;i<localStorage.length;i++){
+   const k=localStorage.key(i)
+   if(!k||!k.startsWith('drive.upload.'))continue
+   const raw=localStorage.getItem(k)
+   if(!raw)continue
+   if(/^\d+$/.test(raw))return true
+   try{
+    const parsed=JSON.parse(raw)
+    if(parsed&&typeof parsed==='object'&&(!parsed.uid||parsed.uid===uid))return true
+   }catch{}
+  }
+ }catch{}
+ return false
+}
 function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  const me=state.user!,uid=me.id,manager=me.role==='admin'||me.role==='superadmin',isAdmin=manager&&page==='admin'
  const nav=h('nav','sidebar stack'),key=isAdmin?arg:page==='verify'?'settings':page
@@ -230,6 +247,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
 export function mount(root:HTMLElement){
  let ctrl=new AbortController(),ready=false
  let setupMod:typeof import('./setup')|null=null
+ let reconciledUploadUid=''
  function route(){
  ctrl.abort();ctrl=new AbortController()
  const signal=ctrl.signal
@@ -437,6 +455,7 @@ export function mount(root:HTMLElement){
   return
  }
  if(!state.user||page==='reset'||page==='invite'){
+ reconciledUploadUid=''
  notifSync.stop()
  root.replaceChildren(lazyMount(async s=>(await lazyChunk(()=>import('./auth'))).authScreen(page,arg,async()=>{
  ready=false;state.user=undefined
@@ -481,6 +500,12 @@ export function mount(root:HTMLElement){
   return
  }
  notifSync.ensure(state.user.id,state.user.role||'user')
+ const curUid=state.user.id
+ if(reconciledUploadUid!==curUid&&hasPendingLocalUploads(curUid)){
+  void lazyChunk(()=>import('./upload')).then(um=>um.reconcilePendingUploadReceipts(curUid)).then(done=>{
+   if(done&&state.user?.id===curUid)reconciledUploadUid=curUid
+  }).catch(()=>{})
+ }
  if(page==='admin'&&!Object.hasOwn(adminPages,arg))arg='dashboard'
  if(['login','register','forgot','code','oauth-welcome'].includes(page))page='files'
  root.replaceChildren(shell(page,arg,signal,scope))
@@ -488,6 +513,7 @@ export function mount(root:HTMLElement){
  state.refresh=route
  window.addEventListener('themechange',colors)
  const expired=()=>{if(state.user){
+ reconciledUploadUid=''
  notifSync.stop()
  ctrl.abort()
  document.querySelectorAll('.player,.tasks,.toast').forEach(el=>el.remove())

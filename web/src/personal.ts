@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {canResume, cancelUploadSession, resumeTransfer} from './upload'
+import {canResume, cancelUploadSession, reconcilePendingUploadReceipts, resumeTransfer} from './upload'
 import {attachImageCropPicker, formatTermsConsent} from './pages'
 import {api, post, patch, del, list, response, id, query, base, ApiError, type Data, type User} from './api'
 import {
@@ -1136,6 +1136,8 @@ function uploadsView(user:User,signal?:AbortSignal){
    ])
    if(signal?.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return []
    const items:Data[]=Array.isArray(data.items)?data.items:[]
+   const activeIds=new Set(items.map(r=>String(r.id||'')).filter(Boolean))
+   void reconcilePendingUploadReceipts(uid,signal,{skipIds:activeIds,force:true}).catch(()=>{})
    const sUsed=spaceData?numOrNull(spaceData.used):null
    const sQuota=spaceData?numOrNull(spaceData.quota):null
    const sReserved=spaceData?numOrNull(spaceData.reserved):null

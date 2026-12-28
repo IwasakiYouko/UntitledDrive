@@ -247,3 +247,278 @@ func TestFileWriteConflictIfMatchAndConflictCopy(t *testing.T) {
 		t.Fatalf("long conflict copy name exceeded 255B or lost extension: len=%d %q", len(longCC), longCC)
 	}
 }
+
+func TestTusConflictCopyReceiptRecoveryAndNoFilenameGuessing(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieA := seedUserSession(d, "f7r-a", "user", 64<<20)
+	d.rows("update users set display_name=$2 where id=$1", "f7r-a", "阳子测试")
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	shaHex := func(b []byte) string {
+		sum := sha256.Sum256(b)
+		return hex.EncodeToString(sum[:])
+	}
+	downloadBytes := func(fileID string) []byte {
+		t.Helper()
+		rec := callDrive("GET", "/api/v1/files/"+fileID+"/download", cookieA, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("download %s: %d %s", fileID, rec.Code, rec.Body.String())
+		}
+		return rec.Body.Bytes()
+	}
+	createTus := func(name string, payload []byte, conflict, ifMatch string) (string, string) {
+		t.Helper()
+		metaMap := map[string]string{"filename": name, "parentId": ""}
+		if conflict != "" {
+			metaMap["conflict"] = conflict
+		}
+		if ifMatch != "" {
+			metaMap["ifMatch"] = ifMatch
+		}
+		hdrs := map[string]string{
+			"Tus-Resumable":   "1.0.0",
+			"Upload-Length":   fmt.Sprintf("%d", len(payload)),
+			"Upload-Metadata": tusMeta(metaMap),
+		}
+		if ifMatch != "" {
+			hdrs["If-Match"] = `"` + ifMatch + `"`
+		}
+		rec := callDrive("POST", "/api/upload/tus", cookieA, nil, hdrs)
+		if rec.Code != 201 {
+			t.Fatalf("create tus %q failed: %d %s", name, rec.Code, rec.Body.String())
+		}
+		loc := rec.Header().Get("Location")
+		id := decodeJSON(t, rec).s("id")
+		if loc == "" || id == "" {
+			t.Fatalf("create tus missing loc/id: loc=%q id=%q", loc, id)
+		}
+		return loc, id
+	}
+
+	// Seed report.txt (V1) via multipart.
+	v1Body, v1CT := multipartBody(t, "", "report.txt", []byte("receipt-v1-initial"))
+	v1Rec := callDrive("POST", "/api/v1/files", cookieA, v1Body, map[string]string{"Content-Type": v1CT})
+	if v1Rec.Code != 200 {
+		t.Fatalf("seed report.txt: %d %s", v1Rec.Code, v1Rec.Body.String())
+	}
+	v1Node := decodeJSON(t, v1Rec)
+	origID, v1Ver := v1Node.s("id"), v1Node.s("versionId")
+
+	// 1. Sequential simulation of lost final tus PATCH response after mid-upload overwrite:
+	// Both Tab A and Tab B hold If-Match=V1 with conflict=overwrite. Tab A commits V1->V2 first;
+	// Tab B's final PATCH commits a conflict copy on server, then client recovers strictly from upload_receipts.
+	tusAData := []byte("tus-tab-A-wins-v2-body")
+	tusBData := []byte("tus-tab-B-lost-response-conflict-copy-body")
+	locA, _ := createTus("report.txt", tusAData, "overwrite", v1Ver)
+	locB, idB := createTus("report.txt", tusBData, "overwrite", v1Ver)
+
+	patchA := callDrive("PATCH", locA, cookieA, bytes.NewReader(tusAData), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+	})
+	if patchA.Code != 204 || patchA.Header().Get("Upload-File-Id") != origID || patchA.Header().Get("Upload-Conflict-Copy") != "" {
+		t.Fatalf("Tab A overwrite failed: %d %v", patchA.Code, patchA.Header())
+	}
+	v2Ver := decodeJSON(t, callDrive("GET", "/api/v1/files/"+origID, cookieA, nil, nil)).s("versionId")
+
+	// Tab B sends two chunks; final chunk commits on server and client simulates losing the 204 response.
+	split := len(tusBData) / 2
+	pB1 := callDrive("PATCH", locB, cookieA, bytes.NewReader(tusBData[:split]), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+	})
+	if pB1.Code != 204 || pB1.Header().Get("Upload-File-Id") != "" {
+		t.Fatalf("Tab B chunk 1 failed: %d %v", pB1.Code, pB1.Header())
+	}
+	pB2 := callDrive("PATCH", locB, cookieA, bytes.NewReader(tusBData[split:]), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": fmt.Sprintf("%d", split),
+		"Content-Type":  "application/offset+octet-stream",
+	})
+	if pB2.Code != 204 {
+		t.Fatalf("Tab B final chunk failed: %d %s", pB2.Code, pB2.Body.String())
+	}
+
+	// Verify authoritative persistence in upload_receipts (not guessed from filename).
+	rcptRow := d.one("select file, conflict_copy, conflict_original_name, conflict_original_id from upload_receipts where id=$1", idB)
+	if rcptRow == nil || !rcptRow.b("conflict_copy") || rcptRow.s("file") == "" || rcptRow.s("file") == origID ||
+		rcptRow.s("conflict_original_name") != "report.txt" || rcptRow.s("conflict_original_id") != origID {
+		t.Fatalf("upload_receipts missing authoritative conflict_copy metadata: %v", rcptRow)
+	}
+	ccID := rcptRow.s("file")
+	ccName := d.one("select name from files where id=$1", ccID).s("name")
+	if !strings.Contains(ccName, "冲突副本 阳子测试") {
+		t.Fatalf("unexpected saved conflict copy name: %q", ccName)
+	}
+
+	// Recovery path A: HEAD /api/upload/tus/{id} (reconnect / auto-retry alignOffset).
+	headRec := callDrive("HEAD", locB, cookieA, nil, map[string]string{"Tus-Resumable": "1.0.0"})
+	headName, err := url.PathUnescape(headRec.Header().Get("Upload-Conflict-Name"))
+	if err != nil {
+		t.Fatalf("unescape HEAD Upload-Conflict-Name: %v", err)
+	}
+	if headRec.Code != 200 ||
+		headRec.Header().Get("Upload-Offset") != fmt.Sprintf("%d", len(tusBData)) ||
+		headRec.Header().Get("Upload-Length") != fmt.Sprintf("%d", len(tusBData)) ||
+		headRec.Header().Get("Upload-File-Id") != ccID ||
+		headRec.Header().Get("Upload-Conflict-Copy") != "1" ||
+		headName != ccName {
+		t.Fatalf("HEAD receipt recovery mismatch: code=%d hdr=%v gotName=%q wantName=%q", headRec.Code, headRec.Header(), headName, ccName)
+	}
+
+	// Recovery path B: GET /api/upload/tus/{id} & GET /api/v1/uploads/{id} (page refresh / proxy fallback / cancel-verify).
+	for _, target := range []string{locB, "/api/v1/uploads/" + idB} {
+		hdrs := map[string]string{}
+		if strings.HasPrefix(target, "/api/upload/tus/") {
+			hdrs["Tus-Resumable"] = "1.0.0"
+		}
+		getRec := callDrive("GET", target, cookieA, nil, hdrs)
+		if getRec.Code != 200 {
+			t.Fatalf("GET receipt %s failed: %d %s", target, getRec.Code, getRec.Body.String())
+		}
+		getData := decodeJSON(t, getRec)
+		getHdrName, err := url.PathUnescape(getRec.Header().Get("Upload-Conflict-Name"))
+		if err != nil {
+			t.Fatalf("unescape GET Upload-Conflict-Name on %s: %v", target, err)
+		}
+		if getRec.Header().Get("Upload-File-Id") != ccID ||
+			getRec.Header().Get("Upload-Conflict-Copy") != "1" ||
+			getHdrName != ccName ||
+			getData.s("fileId") != ccID ||
+			getData.n("offset") != int64(len(tusBData)) ||
+			!getData.b("conflictCopy") ||
+			getData.s("name") != ccName ||
+			getData.s("conflictOriginalName") != "report.txt" ||
+			getData.s("conflictOriginalId") != origID {
+			t.Fatalf("GET receipt %s mismatch: hdr=%v body=%v", target, getRec.Header(), getData)
+		}
+	}
+
+	// Recovery path C: Idempotent 0-byte PATCH at final offset returns 204 with authoritative headers.
+	patchReplay := callDrive("PATCH", locB, cookieA, nil, map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": fmt.Sprintf("%d", len(tusBData)),
+		"Content-Type":  "application/offset+octet-stream",
+	})
+	replayName, err := url.PathUnescape(patchReplay.Header().Get("Upload-Conflict-Name"))
+	if err != nil {
+		t.Fatalf("unescape replay PATCH Upload-Conflict-Name: %v", err)
+	}
+	if patchReplay.Code != 204 ||
+		patchReplay.Header().Get("Upload-File-Id") != ccID ||
+		patchReplay.Header().Get("Upload-Conflict-Copy") != "1" ||
+		replayName != ccName {
+		t.Fatalf("idempotent 0-byte PATCH receipt mismatch: code=%d hdr=%v", patchReplay.Code, patchReplay.Header())
+	}
+
+	// Recovery path D: Idempotent POST /api/v1/uploads/{id}/complete returns conflictCopy JSON & headers.
+	compReplay := callDrive("POST", "/api/v1/uploads/"+idB+"/complete", cookieA, strings.NewReader("{}"), jsonHdr)
+	if compReplay.Code != 200 {
+		t.Fatalf("idempotent POST /complete failed: %d %s", compReplay.Code, compReplay.Body.String())
+	}
+	compData := decodeJSON(t, compReplay)
+	if compReplay.Header().Get("Upload-File-Id") != ccID ||
+		compReplay.Header().Get("Upload-Conflict-Copy") != "1" ||
+		compData.s("id") != ccID ||
+		compData.s("name") != ccName ||
+		!compData.b("conflictCopy") ||
+		compData.s("conflictOriginalName") != "report.txt" ||
+		compData.s("conflictOriginalId") != origID {
+		t.Fatalf("idempotent POST /complete mismatch: hdr=%v body=%v", compReplay.Header(), compData)
+	}
+
+	// Recovery path E: DELETE on completed receipt returns 409 WITHOUT leaking Upload-Conflict-* headers.
+	delCompleted := callDrive("DELETE", locB, cookieA, nil, map[string]string{"Tus-Resumable": "1.0.0"})
+	if delCompleted.Code != 409 ||
+		delCompleted.Header().Get("Upload-File-Id") != "" ||
+		delCompleted.Header().Get("Upload-Conflict-Copy") != "" ||
+		delCompleted.Header().Get("Upload-Conflict-Name") != "" {
+		t.Fatalf("DELETE completed receipt expected clean 409 without leaked headers, got %d hdr=%v", delCompleted.Code, delCompleted.Header())
+	}
+
+	// Both files exist with exact content and zero duplicates.
+	if n := d.one("select count(*) n from files where owner='f7r-a' and deleted is null").n("n"); n != 2 {
+		t.Fatalf("expected exactly 2 live files (original + conflict copy), got %d", n)
+	}
+	if got := downloadBytes(origID); shaHex(got) != shaHex(tusAData) {
+		t.Fatalf("original report.txt altered: got %q", string(got))
+	}
+	if got := downloadBytes(ccID); shaHex(got) != shaHex(tusBData) {
+		t.Fatalf("conflict copy content altered: got %q", string(got))
+	}
+
+	// 2. Legacy non-tus /api/v1/uploads/{id}/complete conflict copy receipt recovery.
+	legData := []byte("legacy-resumable-stale-if-match-conflict-copy")
+	legCreate := callDrive("POST", "/api/v1/uploads", cookieA, strings.NewReader(fmt.Sprintf(`{"parentId":"","name":"report.txt","size":%d,"conflict":"overwrite","ifMatch":%q}`, len(legData), v1Ver)), jsonHdr)
+	if legCreate.Code != 200 {
+		t.Fatalf("legacy create failed: %d %s", legCreate.Code, legCreate.Body.String())
+	}
+	legID := decodeJSON(t, legCreate).s("id")
+	if lp := callDrive("PATCH", "/api/v1/uploads/"+legID, cookieA, bytes.NewReader(legData), map[string]string{
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+	}); lp.Code != 204 {
+		t.Fatalf("legacy patch failed: %d %s", lp.Code, lp.Body.String())
+	}
+	legComp1 := callDrive("POST", "/api/v1/uploads/"+legID+"/complete", cookieA, strings.NewReader("{}"), jsonHdr)
+	legComp2 := callDrive("POST", "/api/v1/uploads/"+legID+"/complete", cookieA, strings.NewReader("{}"), jsonHdr)
+	if legComp1.Code != 200 || legComp2.Code != 200 {
+		t.Fatalf("legacy complete / replay failed: %d / %d", legComp1.Code, legComp2.Code)
+	}
+	lc1, lc2 := decodeJSON(t, legComp1), decodeJSON(t, legComp2)
+	if !lc1.b("conflictCopy") || !lc2.b("conflictCopy") || lc1.s("id") != lc2.s("id") || lc1.s("id") == origID ||
+		legComp1.Header().Get("Upload-Conflict-Copy") != "1" || legComp2.Header().Get("Upload-Conflict-Copy") != "1" {
+		t.Fatalf("legacy conflict copy complete/replay mismatch: c1=%v c2=%v h1=%v h2=%v", lc1, lc2, legComp1.Header(), legComp2.Header())
+	}
+
+	// 3. Negative control (no filename guessing): uploading a brand-new file whose literal name contains
+	// "(冲突副本 ...)" MUST store conflict_copy=false and NEVER return conflict-copy flags on receipt recovery.
+	lookalikeName := "notes (冲突副本 阳子测试 2026-12-28 1200).txt"
+	lookalikeData := []byte("user-authored-file-with-conflict-like-name")
+	locLook, idLook := createTus(lookalikeName, lookalikeData, "", "")
+	pLook := callDrive("PATCH", locLook, cookieA, bytes.NewReader(lookalikeData), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+	})
+	lookID := pLook.Header().Get("Upload-File-Id")
+	if pLook.Code != 204 || lookID == "" || pLook.Header().Get("Upload-Conflict-Copy") != "" || pLook.Header().Get("Upload-Conflict-Name") != "" {
+		t.Fatalf("lookalike fresh file must not be marked conflict copy on PATCH: code=%d hdr=%v", pLook.Code, pLook.Header())
+	}
+	if d.one("select conflict_copy from upload_receipts where id=$1", idLook).b("conflict_copy") {
+		t.Fatal("lookalike fresh file stored conflict_copy=true in upload_receipts")
+	}
+	headLook := callDrive("HEAD", locLook, cookieA, nil, map[string]string{"Tus-Resumable": "1.0.0"})
+	if headLook.Code != 200 || headLook.Header().Get("Upload-File-Id") != lookID || headLook.Header().Get("Upload-Conflict-Copy") != "" || headLook.Header().Get("Upload-Conflict-Name") != "" {
+		t.Fatalf("lookalike HEAD receipt falsely flagged conflict copy: %d hdr=%v", headLook.Code, headLook.Header())
+	}
+	getLook := callDrive("GET", locLook, cookieA, nil, map[string]string{"Tus-Resumable": "1.0.0"})
+	getLookData := decodeJSON(t, getLook)
+	if getLook.Code != 200 || getLookData.b("conflictCopy") || getLookData.s("fileId") != lookID || getLook.Header().Get("Upload-Conflict-Copy") != "" {
+		t.Fatalf("lookalike GET receipt falsely flagged conflict copy: %d body=%v hdr=%v", getLook.Code, getLookData, getLook.Header())
+	}
+	compLook := callDrive("POST", "/api/v1/uploads/"+idLook+"/complete", cookieA, strings.NewReader("{}"), jsonHdr)
+	compLookData := decodeJSON(t, compLook)
+	if compLook.Code != 200 || compLookData.b("conflictCopy") || compLook.Header().Get("Upload-Conflict-Copy") != "" {
+		t.Fatalf("lookalike POST /complete receipt falsely flagged conflict copy: %d body=%v hdr=%v", compLook.Code, compLookData, compLook.Header())
+	}
+
+	// 4. Clean matching overwrite via tus keeps conflict_copy=false on receipt recovery.
+	cleanOverData := []byte("clean-matching-v2-to-v3-overwrite")
+	locClean, idClean := createTus("report.txt", cleanOverData, "overwrite", v2Ver)
+	pClean := callDrive("PATCH", locClean, cookieA, bytes.NewReader(cleanOverData), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+	})
+	if pClean.Code != 204 || pClean.Header().Get("Upload-File-Id") != origID || pClean.Header().Get("Upload-Conflict-Copy") != "" {
+		t.Fatalf("clean matching overwrite failed: %d hdr=%v", pClean.Code, pClean.Header())
+	}
+	getClean := callDrive("GET", "/api/v1/uploads/"+idClean, cookieA, nil, nil)
+	getCleanData := decodeJSON(t, getClean)
+	if getClean.Code != 200 || getCleanData.s("fileId") != origID || getCleanData.b("conflictCopy") || getClean.Header().Get("Upload-Conflict-Copy") != "" {
+		t.Fatalf("clean matching overwrite receipt falsely flagged conflict copy: %d body=%v hdr=%v", getClean.Code, getCleanData, getClean.Header())
+	}
+}

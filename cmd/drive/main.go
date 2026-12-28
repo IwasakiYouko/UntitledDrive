@@ -432,6 +432,8 @@ func serve(w http.ResponseWriter, r *http.Request) {
 			w.Header().Del("Upload-Length")
 			w.Header().Del("Upload-Expires")
 			w.Header().Del("Upload-File-Id")
+			w.Header().Del("Upload-Conflict-Copy")
+			w.Header().Del("Upload-Conflict-Name")
 			w.Header().Del("Location")
 			w.WriteHeader(p.status)
 			body := M{"code": p.code, "message": p.msg}

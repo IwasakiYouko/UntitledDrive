@@ -5,17 +5,33 @@ import {
   modal, size, closeText, retry, done, message, notifSync, type Action
 } from './ui'
 
-function readConflictCopyHeader(r:Response):string{
- if(r.headers.get('Upload-Conflict-Copy')!=='1')return ''
+function readConflictCopyFromResponse(r:Response):{conflictCopy:boolean;conflictCopyName:string}{
+ if(r.headers.get('Upload-Conflict-Copy')!=='1')return {conflictCopy:false,conflictCopyName:''}
  const raw=(r.headers.get('Upload-Conflict-Name')||'').trim()
- if(!raw)return ''
- try{return decodeURIComponent(raw)}catch{return raw}
+ if(!raw)return {conflictCopy:true,conflictCopyName:''}
+ try{return {conflictCopy:true,conflictCopyName:decodeURIComponent(raw)}}catch{return {conflictCopy:true,conflictCopyName:raw}}
 }
 function conflictCopyMessage(savedName:string):string{
  const l=lang()
- if(l==='en')return `Original file changed elsewhere; saved as conflict copy "${savedName}" (both versions preserved).`
- if(l==='ja')return `元のファイルが変更されていたため、競合コピー「${savedName}」として保存しました（両方の内容を保持）。`
- return `原文件已被其他窗口或设备修改，已另存为冲突副本「${savedName}」（两份内容均已保留）。`
+ if(savedName){
+  if(l==='en')return `Original file changed elsewhere; saved as conflict copy "${savedName}" (both versions preserved).`
+  if(l==='ja')return `元のファイルが変更されていたため、競合コピー「${savedName}」として保存しました（両方の内容を保持）。`
+  return `原文件已被其他窗口或设备修改，已另存为冲突副本「${savedName}」（两份内容均已保留）。`
+ }
+ if(l==='en')return 'Original file changed elsewhere; saved as a conflict copy (both versions preserved).'
+ if(l==='ja')return '元のファイルが変更されていたため、競合コピーとして保存しました（両方の内容を保持）。'
+ return '原文件已被其他窗口或设备修改，已另存为冲突副本（两份内容均已保留）。'
+}
+function recoveredCompletedMessage(fileName:string):string{
+ const l=lang()
+ if(fileName){
+  if(l==='en')return `"${fileName}" already finished uploading and was saved (no need to upload again).`
+  if(l==='ja')return `「${fileName}」はすでにアップロード完了して保存済みです（再アップロード不要）。`
+  return `「${fileName}」已完成上传并保存（无需重复上传）。`
+ }
+ if(l==='en')return 'This file already finished uploading and was saved (no need to upload again).'
+ if(l==='ja')return 'このファイルはすでにアップロード完了して保存済みです（再アップロード不要）。'
+ return '该文件已完成上传并保存（无需重复上传）。'
 }
 
 function notifyUploadFilesChanged(uid?:string){
@@ -44,11 +60,15 @@ export type CancelUploadResult={
  offset?:number
  error?:unknown
  fromConflict?:boolean
+ conflictCopy?:boolean
+ conflictCopyName?:string
  message:string
 }
 
 const activeTasks=new Set<TaskControl>()
 const pendingCancels=new Map<string,Promise<CancelUploadResult>>()
+const reconcilingUploads=new Map<string,Promise<boolean>>()
+const reconciledSessions=new Map<string,number>()
 let queueEpoch=0
 let taskSeq=0
 let toggleQueueBtn:HTMLButtonElement|null=null
@@ -99,6 +119,7 @@ function pruneTasksBox(){
 
 function haltAllTasks(removeUI:boolean){
  queueEpoch++
+ reconciledSessions.clear()
  for(const ctl of [...activeTasks])ctl.abortLocal(removeUI)
  activeTasks.clear()
  if(removeUI){
@@ -189,6 +210,8 @@ type SessionProbe={
  length:number|null
  fileId:string
  completed:boolean
+ conflictCopy:boolean
+ conflictCopyName:string
 }
 
 function parseNonNegInt(raw:string|null):number|null{
@@ -218,14 +241,21 @@ async function inspectUploadResponse(r:Response,fromGet:boolean,expectedSize?:nu
  const maxOffset=expectedSize!==undefined?expectedSize:(length??Number.MAX_SAFE_INTEGER)
  const offset=parseOffset(r,maxOffset)
  const hdrFileId=(r.headers.get('Upload-File-Id')||'').trim()
+ const hdrCC=readConflictCopyFromResponse(r)
  let bodyFileId=''
  let bodyOffset:number|null=null
+ let bodyConflictCopy=false
+ let bodyConflictName=''
  let bodyMismatch=false
  if(fromGet){
   const data=await r.json().catch(()=>null) as Data|null
   if(data&&typeof data==='object'){
    if(typeof data.fileId==='string')bodyFileId=data.fileId.trim()
    if(typeof data.offset==='number'&&Number.isSafeInteger(data.offset)&&data.offset>=0)bodyOffset=data.offset
+   if(data.conflictCopy===true){
+    bodyConflictCopy=true
+    if(typeof data.name==='string')bodyConflictName=data.name.trim()
+   }
   }
   if(bodyOffset!==null&&bodyOffset!==offset)bodyMismatch=true
   if(hdrFileId&&bodyFileId&&hdrFileId!==bodyFileId)bodyMismatch=true
@@ -234,7 +264,9 @@ async function inspectUploadResponse(r:Response,fromGet:boolean,expectedSize?:nu
  const targetSize=expectedSize!==undefined?expectedSize:length
  const sizeMatches=targetSize!==null&&offset===targetSize&&(length===null||length===targetSize)
  const completed=!bodyMismatch&&fileId!==''&&length!==null&&sizeMatches
- return {offset,length,fileId,completed}
+ const conflictCopy=completed&&(hdrCC.conflictCopy||bodyConflictCopy)
+ const conflictCopyName=conflictCopy?(bodyConflictName||hdrCC.conflictCopyName):''
+ return {offset,length,fileId,completed,conflictCopy,conflictCopyName}
 }
 async function probeUploadSession(
  path:string,
@@ -258,7 +290,17 @@ async function probeUploadSession(
  }
  try{
   const r=await response(path,'HEAD',undefined,headers,signal)
-  return await inspectUploadResponse(r,false,expectedSize)
+  const probed=await inspectUploadResponse(r,false,expectedSize)
+  if(probed.completed&&!probed.conflictCopyName&&!signal?.aborted){
+   try{
+    const gr=await response(path,'GET',undefined,headers,signal)
+    const getProbed=await inspectUploadResponse(gr,true,expectedSize)
+    if(getProbed.completed)return getProbed
+   }catch(getErr){
+    if(getErr instanceof DOMException&&getErr.name==='AbortError')throw getErr
+   }
+  }
+  return probed
  }catch(e){
   // HTTP HEAD carries no body, so a 503 loses its JSON code (e.g. authorization_required/profile/readonly).
   // Inspect once with read-only GET on the same session URL unless Retry-After already requires waiting.
@@ -336,7 +378,15 @@ async function deleteOrVerifyUpload(path:string,tus:boolean,expectedSize?:number
   if(delErr instanceof ApiError&&delErr.status===409){
    try{
     const probed=await probeUploadSession(path,tus,expectedSize,undefined,true)
-    if(probed.completed)return {outcome:'completed',offset:probed.offset,message:t(completedToastText)}
+    if(probed.completed){
+     return {
+      outcome:'completed',
+      offset:probed.offset,
+      conflictCopy:probed.conflictCopy,
+      conflictCopyName:probed.conflictCopyName,
+      message:probed.conflictCopy?conflictCopyMessage(probed.conflictCopyName):t(completedToastText)
+     }
+    }
     return {outcome:'unconfirmed',offset:probed.offset,error:delErr,fromConflict:true,message:cancelFailureText(delErr,true)}
    }catch(probeErr){
     return {outcome:'unconfirmed',error:probeErr,fromConflict:true,message:cancelFailureText(probeErr,true)}
@@ -360,8 +410,12 @@ export function cancelUploadSession(opts:{id:string;tus:boolean;size?:number;sil
    dropUploadTask(uid)
    window.dispatchEvent(new Event('spacechanged'))
   }else if(res.outcome==='completed'){
+   const stampName=readStamp(uid)?.name||''
    forgetUpload(uid)
    dropUploadTask(uid)
+   if(res.conflictCopy){
+    showRecoveredReceipt(stampName,{offset:res.offset??0,length:null,fileId:'',completed:true,conflictCopy:true,conflictCopyName:res.conflictCopyName||''},false)
+   }
    if(!opts.silent)toast(res.message)
    window.dispatchEvent(new Event('fileschanged'))
   }else if(!opts.silent){
@@ -372,6 +426,98 @@ export function cancelUploadSession(opts:{id:string;tus:boolean;size?:number;sil
  pendingCancels.set(uid,work)
  work.finally(()=>{if(pendingCancels.get(uid)===work)pendingCancels.delete(uid)})
  return work
+}
+function showRecoveredReceipt(label:string,probed:SessionProbe,showToast=true){
+ if(!state.user)return
+ ensureTasksHost()
+ const taskNo=++taskSeq
+ const baseName=label||probed.conflictCopyName||t('已完成上传|Completed upload|完了したアップロード')
+ const line=div()
+ line.classList.add('taskItem')
+ line.tabIndex=-1
+ line.dataset.taskId=String(taskNo)
+ line.dataset.taskName=baseName
+ const heading=h('strong','ellipsis',baseName)
+ const ops=row()
+ const msg=probed.conflictCopy?conflictCopyMessage(probed.conflictCopyName):recoveredCompletedMessage(label)
+ const status=hint('')
+ status.textContent=(probed.conflictCopy?'! ':'✓ ')+msg
+ status.setAttribute('role','status')
+ status.setAttribute('aria-live','polite')
+ ops.append(btn('×',()=>{line.remove();pruneTasksBox();syncDuplicateTaskLabels()},'icon',closeText))
+ line.append(heading,status,ops)
+ tasks.append(line)
+ syncDuplicateTaskLabels()
+ if(showToast)toast(msg)
+}
+export async function reconcilePendingUploadReceipts(
+ uid:string,
+ signal?:AbortSignal,
+ opts?:{skipIds?:Set<string>;force?:boolean}
+):Promise<boolean>{
+ if(!uid||state.user?.id!==uid)return false
+ const epoch=queueEpoch
+ if(!opts?.force&&reconciledSessions.get(uid)===epoch)return true
+ const candidates:Array<{uploadId:string;stamp:ResumeStamp}>=[]
+ try{
+  const prefix='drive.upload.'
+  for(let i=0;i<localStorage.length;i++){
+   const k=localStorage.key(i)
+   if(!k||!k.startsWith(prefix))continue
+   const uploadId=k.slice(prefix.length)
+   if(!uploadId||opts?.skipIds?.has(uploadId)||findActiveTask(uploadId)||pendingCancels.has(uploadId))continue
+   const stamp=readStamp(uploadId)
+   if(!stamp||(stamp.uid&&stamp.uid!==uid))continue
+   candidates.push({uploadId,stamp})
+   if(candidates.length>=20)break
+  }
+ }catch{
+  return false
+ }
+ let aborted=false
+ for(const {uploadId,stamp} of candidates){
+  if(signal?.aborted||state.user?.id!==uid||epoch!==queueEpoch){aborted=true;break}
+  if(opts?.skipIds?.has(uploadId)||findActiveTask(uploadId)||pendingCancels.has(uploadId))continue
+  const existing=reconcilingUploads.get(uploadId)
+  if(existing){
+   await existing.catch(()=>{})
+   continue
+  }
+  const tus=stamp.tus!==false
+  const expectedSize=typeof stamp.size==='number'&&Number.isSafeInteger(stamp.size)&&stamp.size>=0?stamp.size:undefined
+  const work=(async():Promise<boolean>=>{
+   try{
+    const probed=await probeUploadSession(sessionPath(uploadId,tus),tus,expectedSize,signal,true)
+    if(state.user?.id!==uid||epoch!==queueEpoch||findActiveTask(uploadId)||pendingCancels.has(uploadId))return false
+    if(probed.completed){
+     forgetUpload(uploadId)
+     showRecoveredReceipt(stamp.name||'',probed)
+     notifyUploadFilesChanged(uid)
+     return true
+    }
+    return false
+   }catch(e){
+    if(e instanceof DOMException&&e.name==='AbortError')throw e
+    if(state.user?.id===uid&&epoch===queueEpoch&&e instanceof ApiError&&(e.status===410||(e.status===404&&stamp.uid===uid))){
+     forgetUpload(uploadId)
+    }
+    return false
+   }
+  })()
+  reconcilingUploads.set(uploadId,work)
+  try{
+   await work
+  }catch(e){
+   if(e instanceof DOMException&&e.name==='AbortError'){aborted=true;break}
+  }finally{
+   if(reconcilingUploads.get(uploadId)===work)reconcilingUploads.delete(uploadId)
+  }
+ }
+ if(!aborted&&state.user?.id===uid&&epoch===queueEpoch){
+  reconciledSessions.set(uid,epoch)
+  return true
+ }
+ return false
 }
 function retryWaitMs(e:unknown,attempt:number,notBefore:number):number{
  const base=1000*2**attempt
@@ -665,15 +811,15 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    syncDuplicateTaskLabels()
   }
 
-  async function alignOffset(seq:number,signal:AbortSignal):Promise<{offset:number;completed:boolean}>{
+  async function alignOffset(seq:number,signal:AbortSignal):Promise<{offset:number;completed:boolean;conflictCopy:boolean;conflictCopyName:string}>{
    const probed=await probeUploadSession(session,isTus,file.size,signal,false)
    if(!alive(seq))throw new DOMException('Aborted','AbortError')
    lastOffset=probed.offset
    if(probed.completed){
-    return {offset:file.size,completed:true}
+    return {offset:file.size,completed:true,conflictCopy:probed.conflictCopy,conflictCopyName:probed.conflictCopyName}
    }
    if(file.size>0)report(probed.offset/file.size)
-   return {offset:probed.offset,completed:false}
+   return {offset:probed.offset,completed:false,conflictCopy:false,conflictCopyName:''}
   }
 
   function renderRecoveryActions(seq:number,info:{kind:'expired'|'auth'|'capacity'|'conflict'|'transient'|'other'},err:unknown){
@@ -713,7 +859,12 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
        if(res.outcome==='completed'){
         cancelled=true;forget();session='';lastOffset=0
         activeTasks.delete(ctl);bar.remove()
-        setStatus('✓ '+t(done))
+        if(res.conflictCopy){
+         setStatus('! '+res.message)
+         toast(res.message)
+        }else{
+         setStatus('✓ '+t(done))
+        }
         ops.replaceChildren(btn('×',()=>{line.remove();pruneTasksBox();syncDuplicateTaskLabels()},'icon',closeText))
         notifyUploadFilesChanged(owner?.id)
         return
@@ -773,7 +924,13 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     if(res.outcome==='completed'){
      cancelled=true;cancelling=false
      forget();session='';lastOffset=0
-     cleanupTask()
+     if(res.conflictCopy){
+      activeTasks.delete(ctl);bar.remove()
+      setStatus('! '+res.message)
+      ops.replaceChildren(btn('×',()=>{line.remove();pruneTasksBox();syncDuplicateTaskLabels()},'icon',closeText))
+     }else{
+      cleanupTask()
+     }
      if(!silent)toast(res.message)
      notifyUploadFilesChanged(owner?.id)
      return res
@@ -849,10 +1006,17 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    try{
     const parentId=await resolve(file)
     if(!alive(seq))return
+    let conflictCopy=false
     let conflictCopyName=''
+    const applyConflictCopy=(flag:boolean,savedName:string)=>{
+     if(flag){
+      conflictCopy=true
+      if(savedName)conflictCopyName=savedName
+     }
+    }
     if(!session&&file.size<=smallLimit){
      const uploaded=await multipart(file,parentId,conflict,v=>{if(alive(seq))report(v)},signal,conflict==='overwrite'?matchVersion:'')
-     if(uploaded?.conflictCopy&&uploaded?.name)conflictCopyName=String(uploaded.name)
+     if(uploaded?.conflictCopy)applyConflictCopy(true,typeof uploaded.name==='string'?uploaded.name:'')
     }else{
      let offset=0,completed=false
      if(!session){
@@ -879,8 +1043,8 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       saveStamp(createdId,file,true)
       if(offset===file.size&&(r.headers.get('Upload-File-Id')||'').trim()){
        completed=true
-       const cc=readConflictCopyHeader(r)
-       if(cc)conflictCopyName=cc
+       const cc=readConflictCopyFromResponse(r)
+       applyConflictCopy(cc.conflictCopy,cc.conflictCopyName)
       }
       if(!alive(seq))return
      }else{
@@ -888,6 +1052,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       const synced=await alignOffset(seq,signal)
       if(!alive(seq))return
       offset=synced.offset;completed=synced.completed
+      applyConflictCopy(synced.conflictCopy,synced.conflictCopyName)
      }
      let retries=0
      let needAlign=false
@@ -899,6 +1064,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
         if(!alive(seq))return
         retryNotBefore=0
         offset=synced.offset;completed=synced.completed
+        applyConflictCopy(synced.conflictCopy,synced.conflictCopyName)
         needAlign=false
         if(completed||offset>=file.size)break
        }catch(headErr){
@@ -928,8 +1094,8 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
        offset=position;lastOffset=offset;report(offset/file.size)
        if(offset===file.size&&(r.headers.get('Upload-File-Id')||'').trim()){
         completed=true
-        const cc=readConflictCopyHeader(r)
-        if(cc)conflictCopyName=cc
+        const cc=readConflictCopyFromResponse(r)
+        applyConflictCopy(cc.conflictCopy,cc.conflictCopyName)
        }
       }catch(err){
        if(!alive(seq))return
@@ -937,7 +1103,11 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
        if(err instanceof ApiError&&err.status===409){
         const synced=await alignOffset(seq,signal)
         if(!alive(seq))return
-        if(synced.completed){offset=file.size;completed=true;break}
+        if(synced.completed){
+         offset=file.size;completed=true
+         applyConflictCopy(synced.conflictCopy,synced.conflictCopyName)
+         break
+        }
         if(synced.offset!==offset){offset=synced.offset;continue}
         if(end<file.size&&retries<maxRetries){
          const wait=retryWaitMs(err,retries,retryNotBefore)
@@ -967,8 +1137,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       try{
        const compRes=await response(session+'/complete','POST',{},tusHeader(),signal)
        if(!alive(seq))return
+       const hdrCC=readConflictCopyFromResponse(compRes)
+       applyConflictCopy(hdrCC.conflictCopy,hdrCC.conflictCopyName)
        const compData=await compRes.json().catch(()=>null) as Data|null
-       if(compData?.conflictCopy&&compData?.name)conflictCopyName=String(compData.name)
+       if(compData?.conflictCopy)applyConflictCopy(true,typeof compData.name==='string'?compData.name:'')
       }catch(compErr){
        if(!alive(seq))return
        noteRetryAfter(compErr)
@@ -976,8 +1148,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
         try{
          const synced=await alignOffset(seq,signal)
          if(!alive(seq))return
-         if(synced.completed)completed=true
-         else throw compErr
+         if(synced.completed){
+          completed=true
+          applyConflictCopy(synced.conflictCopy,synced.conflictCopyName)
+         }else throw compErr
         }catch(headErr){
          if(!alive(seq))return
          noteRetryAfter(headErr)
@@ -995,7 +1169,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     clearWaitTimer()
     activeTasks.delete(ctl)
     bar.remove()
-    if(conflictCopyName){
+    if(conflictCopy){
      const ccMsg=conflictCopyMessage(conflictCopyName)
      setStatus('! '+ccMsg)
      toast(ccMsg)

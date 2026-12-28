@@ -939,7 +939,11 @@ func (c *request) complete(u M) M {
 	}
 	verID := c.version(file, blob)
 	c.enqueueMediaProbe(file, verID, finalName, n)
-	c.rows("insert into upload_receipts(id,uid,size,file,version) select $1,$2,$3,id,version_id from tree where id=$4", blob, c.uid, n, file)
+	origName, origID := "", ""
+	if conflictCopy {
+		origName, origID = name, conflictOf
+	}
+	c.rows("insert into upload_receipts(id,uid,size,file,version,conflict_copy,conflict_original_name,conflict_original_id) select $1,$2,$3,id,version_id,$5,$6,$7 from tree where id=$4", blob, c.uid, n, file, conflictCopy, origName, origID)
 	c.rows("delete from uploads where id=$1", blob)
 	c.quota(owner, 0)
 	node := clean(c.node(file, false))
