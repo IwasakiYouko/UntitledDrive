@@ -667,7 +667,7 @@ function linkTrafficCard(summary:Data){
  }
  return card(...kids)
 }
-function providersCatalogPanel(res:Data,enabledGetter:()=>boolean,authMod:{providerName:(k:string,fallback?:string)=>string;renderProviderButtons:(providers:Data[],opts?:{preview?:boolean;onPick?:(providerId:string)=>unknown})=>HTMLElement|null}){
+function providersCatalogPanel(res:Data,enabledGetter:()=>boolean,authMod:{providerName:(k:string,fallback?:string)=>string;renderProviderButtons:(providers:Data[],opts?:{preview?:boolean;onPick?:(providerId:string)=>unknown;divider?:string;action?:'login'|'register'|'invite';inWeChat?:boolean;signal?:AbortSignal})=>HTMLElement|null}){
  const items:Data[]=Array.isArray(res.providerCatalog)?res.providerCatalog:[]
  const groups:Array<{key:string; title:string}>=[
   {key:'generic',title:'通用 OAuth2 / OIDC|Generic OAuth2 / OIDC|汎用 OAuth2 / OIDC'},
@@ -678,6 +678,11 @@ function providersCatalogPanel(res:Data,enabledGetter:()=>boolean,authMod:{provi
   loopback_test_only:'当前仅限服务器侧回环测试地址（DRIVE_OAUTH_BASE）；外部公网与真机联调尚未完成。|Loopback test endpoint only via DRIVE_OAUTH_BASE; external production & device verification not completed.|DRIVE_OAUTH_BASE によるローカルループバック検証専用（外部・実機未検証）。',
   external_qualification_required:'外部开发者资质、品牌授权与真机联调尚未完成；仅读取服务器本地回环配置（DRIVE_VENDORS），不得视为已验证。|External developer qualification, brand approval, and real-device testing are not completed; server loopback config only (not verified).|外部開発者資格・ブランド承認・実機検証は未完了です（サーバーローカル設定のみ・未検証）。',
   apple_app_store_prerequisite:'Apple 登录在官网政策中要求关联已上架 App Store 的应用（X-03 待定），且尚未完成资质与真机联调。|Apple Sign-In requires an App Store app per official policy (X-03 pending); qualification and real-device verification not completed.|Apple サインインは App Store 公開アプリ要件（X-03 保留）があり、資格・実機検証とも未完了です。'
+ }
+ const envLabels:Record<string,string>={
+  desktop:'桌面浏览器|Desktop|デスクトップ',
+  mobile:'手机浏览器|Mobile|モバイル',
+  wechat_in:'微信内置浏览器|WeChat in-app|WeChat内'
  }
 
  const listHost=div()
@@ -723,6 +728,8 @@ function providersCatalogPanel(res:Data,enabledGetter:()=>boolean,authMod:{provi
        ?h('span','stateTag warn poolTag','○ '+t('已配置未启用|Configured (disabled)|設定済み・無効'))
        :h('span','stateTag unknown poolTag','— '+t('未配置|Not configured|未設定'))
      const verBadge=h('span','stateTag warn poolTag','! '+t('真机验证：未验证|Real-device test: Unverified|実機検証：未検証'))
+     const envs:string[]=Array.isArray(p.environments)?p.environments.map(String):['desktop','mobile','wechat_in']
+     const envSummary=envs.map(e=>t(envLabels[e]||e)).join(' / ')
      const cbPath=String(p.callbackPath||('/api/v1/auth/'+pid+'/callback'))
      const cbRow=h('div','row poolIdRow',
       h('small','muted',t('回调路径（只读）|Callback path (read-only)|コールバック経路（読み取り専用）')+'：'),
@@ -734,6 +741,7 @@ function providersCatalogPanel(res:Data,enabledGetter:()=>boolean,authMod:{provi
       :null
      return h('div','providerCard stack',
       row(h('strong','wrap',`${authMod.providerName(pid,String(p.name||''))} (${pid})`),statusBadge,verBadge),
+      h('small','muted wrap',`${t('适用环境|Environments|対応環境')}：${envSummary}`),
       h('small','muted wrap',`${t('配置来源|Config source|設定元')}：${String(p.configSource||'')} · ${t(qualNotes[String(p.qualificationNote||'')]||qualNotes.external_qualification_required)}`),
       warnUnion,
       cbRow
@@ -747,15 +755,18 @@ function providersCatalogPanel(res:Data,enabledGetter:()=>boolean,authMod:{provi
    if(!globalOn||p.configured!==true)return false
    const envs:string[]=Array.isArray(p.environments)?p.environments.map(String):['desktop','mobile','wechat_in']
    return envs.includes(envMode)
-  })
-  const renderedBtns=authMod.renderProviderButtons(visibleForEnv,{preview:true})
+  }).map(p=>({...p,enabled:true}))
+  const renderedBtns=authMod.renderProviderButtons(visibleForEnv,{preview:true,action:'login',inWeChat:envMode==='wechat_in'})
   previewHost.replaceChildren(
    renderedBtns
     ?div(
-      hint('下方预览与登录页（U6）共用同一渲染组件，仅用于核对按钮标签与可见性（点击不会发起外部授权）。|This preview uses the exact same renderer as the sign-in screen (U6) to check labels and visibility (clicking does not start OAuth).|下のプレビューはログイン画面（U6）と同一コンポーネントで描画しています（クリックしても外部認証は開始しません）。'),
-      renderedBtns
+      h('div','providerPreviewFrame stack',renderedBtns),
+      hint('上方预览与登录页（U6）共用同一渲染组件（1 项满行，2 项双列，3 项及以上双列且奇数末项满行，窄屏单列高 44px；iOS/macOS 实际访问时 Apple 自动排首位）。点击不会发起外部授权。|Preview above uses the exact same renderer as the sign-in screen (U6): 1 full-width, 2 two-column, 3+ two-column with odd last full-width, single-column 44px on narrow screens; Apple is prioritized first on iOS/macOS. Clicking does not start OAuth.|上のプレビューはログイン画面（U6）と同一コンポーネントです（1件全幅・2件2列・3件以上は奇数末尾全幅、狭幅は1列44px。iOS/macOS では Apple が先頭）。クリックしても外部認証は開始しません。')
      )
-    :hint('当前环境下无已配置且启用的快捷登录入口，实际登录页不会渲染分隔线或快捷登录按钮区（不留空位，不提示未启用）。|No configured and enabled providers match this environment; the actual sign-in screen renders no divider or provider button area.|この環境で有効なプロバイダーがないため、実際のログイン画面には区切り線もボタン欄も表示されません。')
+    :div(
+      h('div','providerPreviewFrame stack',h('p','muted providerPreviewEmpty',t('密码登录表单下方无快捷登录区域|No third-party sign-in section below password form|パスワードフォーム下に外部ログイン欄なし'))),
+      hint('访客当前看不到任何快捷登录按钮：当前环境下无已配置且启用的入口，实际登录页不渲染分隔线、按钮或未启用说明（此提示仅在后台预览框外显示）。|Visitors currently see no quick sign-in buttons: with zero configured and enabled providers for this environment, the real sign-in page renders no divider, buttons, or disabled notice (this note is admin-only).|訪問者には現在外部ログインボタンは表示されません。有効なプロバイダーがない場合、実際のログイン画面には区切り線・ボタン・未設定案内を一切描画しません（この注記は管理画面専用）。')
+     )
   )
  }
 
@@ -763,8 +774,11 @@ function providersCatalogPanel(res:Data,enabledGetter:()=>boolean,authMod:{provi
  return {
   el:div(
    card(
-    title('安全边界与未验证声明|Security boundaries & verification notice|セキュリティ境界と未検証事項'),
+    title('安全边界、权限与品牌待决说明|Security, permission & branding notices|セキュリティ・権限・ブランド境界'),
     hint('第三方快捷登录不会绕过邀请制与二次验证（TOTP）；管理员角色默认禁止通过快捷登录进入后台。所有 Client ID、Secret、私钥与回调端点均在服务器环境变量或受保护文件中配置，界面绝不展示或提交凭据。当前构建仅支持回环测试地址，外部厂商资质与真机联调均未完成，不可视为已验证。|Third-party sign-in never bypasses invites or TOTP; admins cannot sign in via third-party providers. All credentials and endpoints are managed strictly on the server and never exposed to the browser. This build enforces loopback test addresses only; external qualifications and real-device tests are unverified.|外部ログインは招待制や二段階認証をバイパスせず、管理者は既定で利用不可です。認証情報はサーバー側のみで管理されブラウザへは表示しません。外部資格・実機検証は未完了です。'),
+    hint('权限边界（待决）：当前按 B1.20 ADM-00.1 与 ADR 0016 WQ-12 保持仅超级管理员可访问 A12（普通管理员无导航入口且直接请求返回 403）；基线 IDP-01 / ADM-12.2 中关于普通管理员是否开放只读的冲突尚未裁定，未放宽权限。|Permission boundary (pending): per B1.20 ADM-00.1 and ADR 0016 WQ-12, A12 remains superadmin-only (ordinary admins have no nav entry and receive 403). The spec conflict with IDP-01 / ADM-12.2 read-only remains pending user decision; no extra permissions were granted.|権限境界（未決定）：B1.20 ADM-00.1 および ADR 0016 WQ-12 に従い、A12 は最高管理者専用（一般管理者はナビ非表示・403）を維持しています。IDP-01 / ADM-12.2 の読み取り専用との競合は未裁定のため権限を拡張していません。'),
+    hint('图标与品牌边界（待决）：通用 OIDC / OAuth2 属于开放协议，使用项目原创 AGPL 中性钥匙图标；具名第三方厂商（微信、QQ、支付宝、Apple 等）的官方图标再分发许可、固定品牌文案与纯黑主题例外（Q5 / SB-01–SB-08）尚未签批，当前仅展示纯文字可访问标签，不打包未授权厂商图标，也不自绘替代商标。|Icon & branding boundary (pending): generic OIDC/OAuth2 is an open protocol and uses the project’s original AGPL neutral key icon. Official brand logos, fixed copy, and pure-black exceptions (Q5 / SB-01–SB-08) for named vendors remain unapproved, so named buttons render accessible text labels only—no unauthorized logos or hand-drawn substitute trademarks.|アイコン・ブランド境界（未決定）：汎用 OIDC/OAuth2 はオープン規格のためプロジェクト独自の AGPL 鍵アイコンを使用します。各社公式ロゴ許諾・固定文言・純黒例外（Q5 / SB-01–SB-08）は未承認のため、固有名プロバイダーはテキスト表示のみとし、未許諾ロゴや代替商標は配置していません。'),
+    hint('本地兜底入口（AUTH-11）：若快捷登录配置异常，所有账号（含管理员）均可直接访问 /login?local=1（或 /#/login?local=1）仅使用本地密码表单登录（已开启二次验证者仍须完成验证）；登录页本身不主动展示该链接。|Local fallback entry (AUTH-11): if quick sign-in is misconfigured, any account (including admins) can visit /login?local=1 (or /#/login?local=1) to sign in with the local password form only (2FA still applies if enabled). This link is intentionally omitted from the public login page.|ローカル非常ログイン（AUTH-11）：外部ログイン設定に問題がある場合も、/login?local=1（または /#/login?local=1）からパスワードのみでログインできます（二段階認証有効時は引き続き確認あり）。公開ログイン画面にはリンクを表示しません。'),
     regStatusEl
    ),
    card(

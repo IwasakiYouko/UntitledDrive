@@ -166,11 +166,13 @@ export function mount(root:HTMLElement){
  const rawHash=location.hash.slice(1)
  const [rawPath,rawHashQuery='']=(rawHash||location.pathname).split('?')
  const paths=rawPath.replace(/^\//,'').split('/')
- let page=paths[0]||'files',arg='',scope=''
+ let page=paths[0]||'files',arg='',scope='',localOnly=false
  try{
   const qs=new URLSearchParams(rawHash?rawHashQuery:location.search)
+  const searchQs=new URLSearchParams(location.search)
   if(page==='search')scope=decodeURIComponent(paths[2]||'')
   arg=decodeURIComponent(paths[1]||qs.get(page==='register'?'invite':'token')||'')
+  localOnly=qs.get('local')==='1'||searchQs.get('local')==='1'
  }catch{}
  const challenge=document.querySelector<HTMLMetaElement>('meta[name=drive-challenge]')
  if(challenge||/^\/api\/v1\/auth\/(oauth2|oidc|wechat|wechat-in|qq|alipay)\/callback$/.test(location.pathname)){
@@ -371,7 +373,7 @@ export function mount(root:HTMLElement){
  if(dest)go(dest)
  else if(['login','forgot','code','register','reset','invite'].includes(page))go('files')
  else route()
- },s),signal));return
+ },s,localOnly),signal));return
  }
  if(state.user.totpSetupRequired){
   notifSync.stop()

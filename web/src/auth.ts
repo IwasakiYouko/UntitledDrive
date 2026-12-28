@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type {LegalModalInfo} from './pages'
+import {glyph} from './icons'
 import {api, post, del, query, files, id, ApiError, type Data} from './api'
 import {
   h, div, row, card, btn, link, go, form, input, field, itemField,
@@ -22,7 +23,7 @@ export function guest(...kids:Child[]){
  }
  return page
 }
-export function authScreen(page:string,token:string,success:Action,signal?:AbortSignal){
+export function authScreen(page:string,token:string,success:Action,signal?:AbortSignal,localOnly=false){
  const register=page==='register'||page==='invite',reset=page==='reset'||page==='forgot',code=page==='code'
  const name=register?reg:reset?forgot:code?otp:login
  const email=input('email','email',state.user?.email),box=div(),user=input('username')
@@ -51,9 +52,12 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  }
  if(name===login){
  if(token==='failed')box.append(hint('快捷登录未完成，请重试或使用密码。|Sign-in failed. Retry or use your password.|外部ログインに失敗しました。再試行するかパスワードを使用してください。'))
- box.append(title(login),form(login,async v=>finish(await verified('login','/login',v)),field(labels.username,user,true),password()),row(link(forgot,'forgot'),state.site.emailLogin&&link(otp,'code'),state.site.registration&&link(reg,'register')))
- const providerBox=renderProviderButtons(Array.isArray(state.site.providers)?state.site.providers:[],{onPick:p=>oauth(p)})
- if(providerBox)box.append(providerBox)
+ if(localOnly)box.append(h('p','envNotice wrap',t('当前为本地密码兜底登录（?local=1），已隐藏快捷登录入口；若账号已开启二次验证，密码通过后仍须完成验证。|Local password fallback mode (?local=1): third-party sign-in entries are hidden. Two-step verification still applies if enabled.|ローカルパスワード非常ログイン（?local=1）です。外部ログインは非表示です（二段階認証有効時は引き続き確認が必要です）。')))
+ box.append(title(login),form(login,async v=>finish(await verified('login','/login',v)),field(labels.username,user,true),password()),row(link(forgot,'forgot'),!localOnly&&state.site.emailLogin&&link(otp,'code'),state.site.registration&&link(reg,'register')))
+ if(!localOnly){
+  const providerBox=renderProviderButtons(Array.isArray(state.site.providers)?state.site.providers:[],{action:'login',onPick:p=>oauth(p),inWeChat:/micromessenger/i.test(navigator.userAgent),signal})
+  if(providerBox)box.append(providerBox)
+ }
  }else{
  const parseTermsVersion=(raw:unknown):number|null=>typeof raw==='number'&&Number.isInteger(raw)&&raw>=0?raw:null
  const termsVerLabel=(v:number)=>v===0
@@ -268,16 +272,23 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  box.append(title(name),authForm)
  if(register){
   const availProviders=Array.isArray(state.site.providers)?state.site.providers:[]
+  const inWeChat=/micromessenger/i.test(navigator.userAgent)
   if(token&&availProviders.length){
    const provBox=renderProviderButtons(availProviders,{
+    action:'invite',
     divider:'或使用以下方式接受邀请|Or accept invite with|または外部アカウントで招待を受ける',
-    onPick:p=>oauth(p,false,token)
+    onPick:p=>oauth(p,false,token),
+    inWeChat,
+    signal
    })
    if(provBox)box.append(provBox,hint('已有本站账号请先登录，再到个人设置中绑定快捷登录，避免创建重复账号。|Already have an account on this site? Sign in first and link it in Settings to avoid creating a duplicate account.|すでにアカウントをお持ちの方は先にログインし、設定から連携してください（重複アカウント防止）。'))
   }else if(!token&&state.site.registration&&state.site.oauthAutoRegister&&availProviders.length){
    const provBox=renderProviderButtons(availProviders,{
+    action:'register',
     divider:'或使用以下方式注册新账号|Or create an account with|または外部アカウントで新規登録',
-    onPick:p=>oauth(p,false)
+    onPick:p=>oauth(p,false),
+    inWeChat,
+    signal
    })
    if(provBox)box.append(provBox,hint('第三方首次登录将进入欢迎确认页并创建全新普通用户账号（绝不自动合并已有账号，不导入第三方头像）。已有账号请先使用本地账号登录再绑定。|First-time third-party sign-in opens a welcome screen to create a new standard account (never auto-merged with existing accounts; no third-party avatar imported). If you already have an account, sign in locally first.|初回の外部ログインでは歓迎確認画面から新規一般アカウントを作成します（既存アカウントの自動統合・外部アバター取込なし）。既存アカウントをお持ちの方は先にローカルログインしてください。'))
   }
@@ -576,41 +587,118 @@ export async function verified(scene:string,path:string,values:Data){
  throw Error(t('验证已中止|Verification stopped|認証を中止しました'))
  }finally{d.close()}
 }
+let providerGroupSeq=0
 export function providerName(k:string,fallback=''){
  const names:Data={wechat:'微信扫码|WeChat QR|WeChat QR','wechat-in':'微信|WeChat|WeChat','wechat-union':'微信|WeChat|WeChat',alipay:'支付宝|Alipay|Alipay',apple:'Apple',qq:'QQ',oidc:'OIDC',oauth2:'OAuth2'}
  return t(names[k]||fallback||k)
 }
-function providerSymbol(k:string){
- if(k==='oidc'||k==='oauth2')return '🔑'
- return '↗'
+// Button-specific labels aligned with U6.1a §3 (WeChat QR / in-app distinction).
+// Named vendor official copy (SB-01) and brand logos (SB-06..08) remain undecided, so no unauthorized brand strings or substitute trademarks are used.
+function providerButtonLabel(k:string,fallback=''){
+ if(k==='wechat')return t('微信扫码登录|WeChat QR|WeChat QR')
+ if(k==='wechat-in')return t('微信一键登录|WeChat|WeChat')
+ return providerName(k,fallback)
 }
-// Shared login-button renderer used by both the actual sign-in screen (U6) and A12 live preview (ADM-12.1).
+function providerAccessibleName(label:string,action:'login'|'register'|'invite'){
+ const curLang=normalizeLangCode(lang())
+ if(action==='invite'){
+  if(curLang==='en')return `Accept invite with ${label}`
+  if(curLang==='ja')return `${label} で招待を受ける`
+  return `使用 ${label} 接受邀请`
+ }
+ if(action==='register'){
+  if(curLang==='en')return `Sign up with ${label}`
+  if(curLang==='ja')return `${label} で新規登録`
+  return `使用 ${label} 注册`
+ }
+ if(curLang==='en')return `Sign in with ${label}`
+ if(curLang==='ja')return `${label} でログイン`
+ return label.endsWith('登录')?label:`使用 ${label} 登录`
+}
+// Shared login-button renderer used by both the actual sign-in/register screens (U6) and A12 live preview (ADM-12.1).
 // Renders nothing (no divider or placeholder) when zero active providers are available (IDP-09 / D35).
-export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;onPick?:(providerId:string)=>unknown;divider?:string}={}):HTMLElement|null{
+// Generic OIDC/OAuth2 uses the project's original AGPL neutral key SVG (U6.1a §3 / login-button-branding §4.2);
+// named vendors intentionally omit brand icons until official asset licensing (Q5 / SB-06..08) is decided.
+export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;onPick?:(providerId:string)=>unknown;divider?:string;action?:'login'|'register'|'invite';inWeChat?:boolean;signal?:AbortSignal}={}):HTMLElement|null{
  const active=providers.filter(p=>p&&p.enabled!==false&&String(p.id||p).trim()!=='')
  if(!active.length)return null
- const grid=h('div','providerGrid')
+ const act=opts.action||'login'
+ const headingId='provider-group-'+(++providerGroupSeq)
+ const gridCls=active.length===1?'providerGrid single':active.length>=3&&active.length%2===1?'providerGrid oddLast':'providerGrid'
+ const grid=h('div',gridCls)
+ grid.setAttribute('role','group')
+ grid.setAttribute('aria-labelledby',headingId)
+ const buttons:HTMLButtonElement[]=[]
+ let busy=false
+ const resetGroup=()=>{
+  busy=false
+  grid.removeAttribute('aria-disabled')
+  for(const b of buttons){
+   b.disabled=false
+   b.removeAttribute('aria-disabled')
+   b.removeAttribute('aria-busy')
+   b.classList.remove('loadingBtn')
+   const lbl=b.querySelector<HTMLElement>('.providerLabel')
+   if(lbl&&b.dataset.baseLabel)lbl.textContent=b.dataset.baseLabel
+  }
+ }
  for(const p of active){
   const pid=String(p.id||p)
-  const label=providerName(pid,String(p.displayName||p.name||''))
-  const accessible=t('使用 |Sign in with |')+label+t(' 登录|| でログイン')
-  const el=h('button','outline providerBtn')
+  const label=providerButtonLabel(pid,String(p.displayName||p.name||''))
+  const accessible=providerAccessibleName(label,act)
+  const el=h('button','outline providerBtn'+(opts.preview?' previewBtn':''))
   el.type='button'
+  el.dataset.baseLabel=label
   el.setAttribute('aria-label',accessible)
-  const sym=h('span','providerSym',providerSymbol(pid))
-  sym.setAttribute('aria-hidden','true')
-  el.append(sym,h('span','wrap',label))
+  if(pid==='oidc'||pid==='oauth2'){
+   const iconWrap=h('span','providerIcon',glyph('key'))
+   iconWrap.setAttribute('aria-hidden','true')
+   el.append(iconWrap)
+  }
+  const labelEl=h('span','providerLabel ellipsis',label)
+  el.append(labelEl)
   if(opts.preview){
    el.setAttribute('aria-disabled','true')
    el.title=t('预览按钮（不会发起外部授权）|Preview button (does not start external OAuth)|プレビューボタン（外部認証は開始しません）')
+   el.onclick=e=>e.preventDefault()
   }else if(opts.onPick){
-   el.onclick=()=>void Promise.resolve(opts.onPick!(pid)).catch(e=>toast(e instanceof Error?e.message:String(e),true))
+   el.onclick=()=>{
+    if(busy)return
+    busy=true
+    grid.setAttribute('aria-disabled','true')
+    el.setAttribute('aria-busy','true')
+    el.classList.add('loadingBtn')
+    labelEl.textContent=label+'…'
+    for(const b of buttons){
+     b.disabled=true
+     b.setAttribute('aria-disabled','true')
+    }
+    void Promise.resolve(opts.onPick!(pid)).catch(e=>{
+     resetGroup()
+     toast(e instanceof Error?e.message:String(e),true)
+     if(el.isConnected)el.focus()
+    })
+   }
   }
+  buttons.push(el)
   grid.append(el)
  }
+ if(!opts.preview&&opts.onPick){
+  const onPageShow=(ev:PageTransitionEvent)=>{
+   if(!grid.isConnected){window.removeEventListener('pageshow',onPageShow);return}
+   if(ev.persisted&&busy)resetGroup()
+  }
+  window.addEventListener('pageshow',onPageShow,opts.signal?{signal:opts.signal}:undefined)
+ }
+ const dividerLabel=h('span','muted',t(opts.divider||'或使用以下方式登录|Or sign in with|または以下でログイン'))
+ dividerLabel.id=headingId
+ const wechatNote=opts.inWeChat
+  ?hint('当前处于微信内置浏览器，部分外部登录方式可能受限；如需使用其他快捷登录，请在系统浏览器中打开本页。|WeChat in-app browser detected: some external sign-in options may be restricted. Open this page in your system browser for other options.|WeChat内ブラウザを検出しました。他の外部ログインを使う場合は、標準ブラウザでこのページを開いてください。')
+  :null
  return h('div','stack providerSection',
-  h('div','providerDivider',h('span','muted',t(opts.divider||'或使用以下方式登录|Or sign in with|または以下でログイン'))),
-  grid
+  h('div','providerDivider',dividerLabel),
+  grid,
+  wechatNote
  )
 }
 export async function oauth(provider:string,bind=false,invite=''){

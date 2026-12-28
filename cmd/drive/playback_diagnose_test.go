@@ -3116,9 +3116,12 @@ func TestSitePermsProvidersAndSMTP(t *testing.T) {
 		t.Fatalf("ordinary admin PATCH /admin/settings/media expected 403, got %d", r.Code)
 	}
 
-	// 3. A12 providers: superadmin-only, non-sensitive catalog, loopback-only, unverified status, zero secret leak, login sync.
+	// 3. A12 providers: superadmin-only (ADM-00.1 / ADR 0016 WQ-12), non-sensitive catalog, loopback-only, unverified status, zero secret leak, login sync.
 	if r := callDrive("GET", "/api/v1/admin/settings/providers", cookieAdmin, nil, nil); r.Code != 403 {
 		t.Fatalf("ordinary admin GET /admin/settings/providers expected 403, got %d", r.Code)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/settings/providers", cookieAdmin, strings.NewReader(`{"version":1,"values":{"enabled":true}}`), jsonHdr); r.Code != 403 {
+		t.Fatalf("ordinary admin PATCH /admin/settings/providers expected 403, got %d", r.Code)
 	}
 	t.Setenv("DRIVE_OAUTH_BASE", "http://127.0.0.1:19991")
 	t.Setenv("DRIVE_OAUTH_CLIENT", "oauth-client-secret-id-777")
@@ -8672,5 +8675,94 @@ func TestOAuthFirstLoginAutoRegisterAndWelcome(t *testing.T) {
 	}
 	if rec := callDrive("GET", "/api/v1/auth/pending", "", nil, map[string]string{"Cookie": "oauth_reg=" + regCancel}); rec.Code != 410 || decodeJSON(t, rec).s("code") != "oauth_register_expired" {
 		t.Fatalf("GET /auth/pending after cancel expected 410 oauth_register_expired, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestA12QuickLoginEnvFilteringAndCatalog(t *testing.T) {
+	origVendors := vendors
+	t.Cleanup(func() { vendors = origVendors })
+
+	// 1. Incomplete generic OAuth env (missing client) must be omitted cleanly without panicking (D35 / IDP-09).
+	t.Setenv("DRIVE_OAUTH_BASE", "http://127.0.0.1:19995")
+	t.Setenv("DRIVE_OAUTH_CLIENT", "")
+	t.Setenv("DRIVE_OIDC", "")
+	vendors = map[string]vendor{}
+	if got := providerOptions("Mozilla/5.0 (X11; Linux x86_64)"); len(got) != 0 {
+		t.Fatalf("incomplete oauth config expected 0 providers, got %v", got)
+	}
+
+	// 2. Full synthetic provider set: verify catalog environments & UA filtering/ordering (IDP-09 / ADM-12.1).
+	t.Setenv("DRIVE_OAUTH_BASE", "https://127.0.0.1:19995")
+	t.Setenv("DRIVE_OAUTH_CLIENT", "synth-client")
+	t.Setenv("DRIVE_OIDC", "1")
+	vendors = map[string]vendor{
+		"wechat":    {Base: "https://127.0.0.1:19996", Client: "wx", Secret: "sec"},
+		"wechat-in": {Base: "https://127.0.0.1:19996", Client: "wxin", Secret: "sec"},
+		"qq":        {Base: "https://127.0.0.1:19997", Client: "qq", Secret: "sec"},
+		"alipay":    {Base: "https://127.0.0.1:19998", Client: "ali", PrivateKey: "k", PublicKey: "p"},
+		"apple":     {Base: "https://127.0.0.1:19999", Client: "ap", Team: "T", KeyID: "K", PrivateKey: "k"},
+	}
+
+	cat := providerCatalog(true)
+	byID := map[string]M{}
+	for _, entry := range cat {
+		byID[entry.s("id")] = entry
+		if entry.s("verificationStatus") != "unverified" || entry.b("externalApproved") {
+			t.Fatalf("provider %s must remain unverified/not externalApproved: %v", entry.s("id"), entry)
+		}
+	}
+	wxEnvs, _ := byID["wechat"]["environments"].([]string)
+	if len(wxEnvs) != 1 || wxEnvs[0] != "desktop" {
+		t.Fatalf("wechat QR must be desktop-only in A12 catalog (IDP-09), got %v", wxEnvs)
+	}
+	wxInEnvs, _ := byID["wechat-in"]["environments"].([]string)
+	if len(wxInEnvs) != 1 || wxInEnvs[0] != "wechat_in" {
+		t.Fatalf("wechat-in must be wechat_in-only in A12 catalog, got %v", wxInEnvs)
+	}
+
+	idsOf := func(rows []M) []string {
+		out := make([]string, len(rows))
+		for i, r := range rows {
+			out[i] = r.s("id")
+		}
+		return out
+	}
+	same := func(a, b []string) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i] != b[i] {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Desktop Linux/Windows: shows oidc + wechat + qq + alipay + apple (no wechat-in).
+	if got := idsOf(providerOptions("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")); !same(got, []string{"oidc", "wechat", "qq", "alipay", "apple"}) {
+		t.Fatalf("desktop Windows providers mismatch: %v", got)
+	}
+	// Mobile Android browser: hides both wechat QR and wechat-in (IDP-09 L5).
+	if got := idsOf(providerOptions("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Mobile Safari/537.36")); !same(got, []string{"oidc", "qq", "alipay", "apple"}) {
+		t.Fatalf("mobile Android providers must hide wechat QR & wechat-in: %v", got)
+	}
+	// Mobile iPhone Safari: hides wechat QR & wechat-in AND puts apple first (IDP-09).
+	if got := idsOf(providerOptions("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1")); !same(got, []string{"apple", "oidc", "qq", "alipay"}) {
+		t.Fatalf("iPhone providers must hide wechat QR and prioritize apple first: %v", got)
+	}
+	// Desktop macOS Safari: keeps wechat QR AND puts apple first (IDP-09).
+	if got := idsOf(providerOptions("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 Safari/605.1.15")); !same(got, []string{"apple", "oidc", "wechat", "qq", "alipay"}) {
+		t.Fatalf("macOS desktop providers must keep wechat QR and prioritize apple first: %v", got)
+	}
+	// WeChat in-app browser (Android): hides wechat QR, shows wechat-in (IDP-09 L7).
+	if got := idsOf(providerOptions("Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 MicroMessenger/8.0.50")); !same(got, []string{"oidc", "wechat-in", "qq", "alipay", "apple"}) {
+		t.Fatalf("WeChat in-app providers mismatch: %v", got)
+	}
+	// Only wechat QR configured on mobile browser -> 0 providers (IDP-09 L6).
+	t.Setenv("DRIVE_OAUTH_BASE", "")
+	vendors = map[string]vendor{"wechat": {Base: "https://127.0.0.1:19996", Client: "wx", Secret: "sec"}}
+	if got := providerOptions("Mozilla/5.0 (Linux; Android 14; Pixel 8) Mobile Safari/537.36"); len(got) != 0 {
+		t.Fatalf("wechat-only on mobile browser expected 0 providers (L6), got %v", got)
 	}
 }

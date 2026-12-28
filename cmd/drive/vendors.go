@@ -75,7 +75,7 @@ func providerCatalog(globalEnabled bool) []M {
 		envs  []string
 		qual  string
 	}{
-		{"wechat", "domestic", []string{"desktop", "mobile"}, "external_qualification_required"},
+		{"wechat", "domestic", []string{"desktop"}, "external_qualification_required"},
 		{"wechat-in", "domestic", []string{"wechat_in"}, "external_qualification_required"},
 		{"qq", "domestic", []string{"desktop", "mobile", "wechat_in"}, "external_qualification_required"},
 		{"alipay", "domestic", []string{"desktop", "mobile", "wechat_in"}, "external_qualification_required"},
@@ -104,18 +104,47 @@ func providerCatalog(globalEnabled bool) []M {
 	}
 	return items
 }
+func isMobileUA(agent string) bool {
+	ua := strings.ToLower(agent)
+	if ua == "" {
+		return false
+	}
+	return strings.Contains(ua, "iphone") ||
+		strings.Contains(ua, "ipod") ||
+		strings.Contains(ua, "windows phone") ||
+		strings.Contains(ua, "mobile") ||
+		(strings.Contains(ua, "android") && !strings.Contains(ua, "tablet"))
+}
+func isAppleDeviceUA(agent string) bool {
+	ua := strings.ToLower(agent)
+	return strings.Contains(ua, "iphone") ||
+		strings.Contains(ua, "ipad") ||
+		strings.Contains(ua, "ipod") ||
+		strings.Contains(ua, "macintosh") ||
+		strings.Contains(ua, "mac os x")
+}
 func providerOptions(agent string) []M {
 	rows := []M{}
-	if os.Getenv("DRIVE_OAUTH_BASE") != "" {
-		provider()
+	if oauthConfigured() {
 		rows = append(rows, M{"id": protocol(), "name": strings.ToUpper(protocol())})
 	}
 	wechat := strings.Contains(strings.ToLower(agent), "micromessenger")
+	mobile := !wechat && isMobileUA(agent)
 	for _, k := range []string{"wechat", "wechat-in", "qq", "alipay", "apple"} {
-		if _, ok := vendors[k]; !ok || k == "wechat" && wechat || k == "wechat-in" && !wechat {
+		if _, ok := vendors[k]; !ok || k == "wechat" && (wechat || mobile) || k == "wechat-in" && !wechat {
 			continue
 		}
 		rows = append(rows, M{"id": k, "name": vendorLabels[k]})
+	}
+	if isAppleDeviceUA(agent) && len(rows) > 1 {
+		for i, r := range rows {
+			if r.s("id") == "apple" && i > 0 {
+				appleRow := rows[i]
+				copy(rows[1:i+1], rows[0:i])
+				rows[0] = appleRow
+				break
+			}
+		}
 	}
 	return rows
 }

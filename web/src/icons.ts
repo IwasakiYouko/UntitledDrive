@@ -18,7 +18,8 @@ const paths:Record<string,string>={
  uploads:'M4 16v4h16v-4M12 15V3m-5 5 5-5 5 5',
  devices:'M2 4h14v11H2zM9 15v4m-4 0h8M17 9h5v12h-5z',
  connections:'M8 3v6m8-6v6M5 9h14v2a7 7 0 0 1-14 0zM12 18v4',
- dashboard:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'
+ dashboard:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+ key:'M7.5 8a4 4 0 1 0 0 8 4 4 0 1 0 0-8zM11.5 12h9.5M17 12v3M20 12v4'
 }
 const aliases:Record<string,string>={users:'shared',storage:'archives',auth:'connections',audit:'documents',pages:'documents',history:'recent',media:'videos',access:'devices',jobs:'recent',pools:'archives',providers:'shared',site:'dashboard',smtp:'notifications',performance:'space'}
 export function glyph(name:string){
