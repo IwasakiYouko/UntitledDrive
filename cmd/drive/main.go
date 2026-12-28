@@ -364,6 +364,8 @@ func runStartupBootstrap(dir string) {
 
 type request struct {
 	speed, monthly int64
+	monthlyAction  string
+	overQuota      bool
 	live           *liveResponse
 	*db
 	r                                  *http.Request

@@ -640,7 +640,7 @@ func (c *request) runBundlePreflight(p []string) bundlePreflightInfo {
 		if capLim := l.n("cap"); capLim > 0 && l.n("downloads") >= capLim {
 			fail(410, "limit", "分享访问次数已用完")
 		}
-		if monthly := cfg.n("monthlyBytes"); monthly > 0 && c.one("select link from traffic where link=$1 and month=date_trunc('month',now())::date and bytes>=$2", l.s("id"), monthly) != nil {
+		if monthly := cfg.n("monthlyBytes"); monthly > 0 && linksMonthlyAction(cfg) != "throttle" && c.ownerMonthlyTraffic(l.s("file_owner")) >= monthly {
 			fail(429, "traffic", "本月分享流量已用完")
 		}
 		c.checkPool("default", false)

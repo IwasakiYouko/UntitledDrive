@@ -27,7 +27,44 @@ var linksRemindMigration string
 //go:embed migrations/links_005.sql
 var linksUserPolicyMigration string
 
-const linkSQL = `select l.id,l.file "fileId",t.owner "ownerId",t.name,t.kind,l.expires "expiresAt",l.downloads,l.cap "maxDownloads",l.preview "previewOnly",l.direct,l.note,l.created "createdAt",l.revoked "revokedAt",l.password<>'' "protected"`
+//go:embed migrations/links_006.sql
+var linksThrottleMigration string
+
+const linkSQL = `select l.id,l.file "fileId",t.owner "ownerId",t.name,t.kind,l.expires "expiresAt",l.downloads,l.cap "maxDownloads",l.preview "previewOnly",l.direct,l.speed_bytes "bytesPerSecond",l.note,l.created "createdAt",l.revoked "revokedAt",l.password<>'' "protected"`
+
+// overQuotaThrottleBytesPerSecond is B1.20 LNK-07's 100 KB/s (SI decimal: 100,000 B/s)
+// over-monthly-quota download speed cap when monthlyAction is "throttle".
+const overQuotaThrottleBytesPerSecond int64 = 100000
+
+func linksMonthlyAction(cfg M) string {
+	if cfg.s("monthlyAction") == "throttle" {
+		return "throttle"
+	}
+	return "reject"
+}
+
+// effectiveLinkSpeed combines global site speed limit and per-link speed limit conservatively:
+// 0 means unlimited/inherit; when both are positive, the stricter (smaller) positive cap applies
+// so per-link speed never silently relaxes the global ceiling while precedence remains undecided.
+func effectiveLinkSpeed(siteBps, linkBps int64) int64 {
+	if siteBps <= 0 {
+		if linkBps > 0 {
+			return linkBps
+		}
+		return 0
+	}
+	if linkBps > 0 && linkBps < siteBps {
+		return linkBps
+	}
+	return siteBps
+}
+
+func applyOverQuotaSpeed(curBps int64) int64 {
+	if curBps > 0 && curBps < overQuotaThrottleBytesPerSecond {
+		return curBps
+	}
+	return overQuotaThrottleBytesPerSecond
+}
 
 func sealLinkToken(linkID, ownerID, rawToken string) string {
 	aad := []byte("drive-link-v1:" + linkID + ":" + ownerID)
@@ -84,7 +121,7 @@ func (d *db) applyLinksRev6() {
 }
 
 func (d *db) linksSchema() {
-	for _, rev := range []int64{6, 7, 8, 13, 17} {
+	for _, rev := range []int64{6, 7, 8, 13, 17, 18} {
 		d.applyStorageRevision(rev)
 	}
 }
@@ -711,7 +748,7 @@ func (c *request) shares(p []string) any {
 		lid, rawTok := id(), id()
 		tokHash := digest(rawTok)
 		tokCipher := sealLinkToken(lid, c.uid, rawTok)
-		x := c.one(`insert into links(id,file,token,token_cipher,password,expires,cap,preview,direct,note) values($1,$2,$3,$4,$5,nullif($6,'')::timestamptz,$7,$8,$9,$10) returning id,file "fileId",expires "expiresAt",cap "maxDownloads",note,preview "previewOnly",direct`, lid, file, tokHash, tokCipher, pass, exp, capVal, m.b("previewOnly"), m.b("direct"), m.s("note"))
+		x := c.one(`insert into links(id,file,token,token_cipher,password,expires,cap,preview,direct,note) values($1,$2,$3,$4,$5,nullif($6,'')::timestamptz,$7,$8,$9,$10) returning id,file "fileId",expires "expiresAt",cap "maxDownloads",note,preview "previewOnly",direct,speed_bytes "bytesPerSecond"`, lid, file, tokHash, tokCipher, pass, exp, capVal, m.b("previewOnly"), m.b("direct"), m.s("note"))
 		c.audit("link-create", lid)
 		x["token"] = rawTok
 		x["url"] = publicOrigin() + "/s/" + rawTok
@@ -787,7 +824,7 @@ func (c *request) shares(p []string) any {
 		if directVal && (previewVal || cur.s("kind") != "file") {
 			bad()
 		}
-		x := require(c.one(`update links l set password=$3,note=$4,expires=nullif($5,'')::timestamptz,reminded_for=case when l.expires is distinct from nullif($5,'')::timestamptz then null else l.reminded_for end,cap=$6,preview=$7,direct=$8 from tree t where t.id=l.file and t.owner=$1 and l.id=$2 and l.hidden_at is null returning l.id,l.file "fileId",t.owner "ownerId",t.name,t.kind,t.trashed,l.expires "expiresAt",l.downloads,l.cap "maxDownloads",l.preview "previewOnly",l.direct,l.note,l.created "createdAt",l.revoked "revokedAt",l.password<>'' "protected",(l.expires is not null and l.expires<=now()) expired,(l.cap>0 and l.downloads>=l.cap) exhausted`, c.uid, key, passVal, note, exp, capVal, previewVal, directVal))
+		x := require(c.one(`update links l set password=$3,note=$4,expires=nullif($5,'')::timestamptz,reminded_for=case when l.expires is distinct from nullif($5,'')::timestamptz then null else l.reminded_for end,cap=$6,preview=$7,direct=$8 from tree t where t.id=l.file and t.owner=$1 and l.id=$2 and l.hidden_at is null returning l.id,l.file "fileId",t.owner "ownerId",t.name,t.kind,t.trashed,l.expires "expiresAt",l.downloads,l.cap "maxDownloads",l.preview "previewOnly",l.direct,l.speed_bytes "bytesPerSecond",l.note,l.created "createdAt",l.revoked "revokedAt",l.password<>'' "protected",(l.expires is not null and l.expires<=now()) expired,(l.cap>0 and l.downloads>=l.cap) exhausted`, c.uid, key, passVal, note, exp, capVal, previewVal, directVal))
 		if pwChanging {
 			c.rows("delete from challenges where purpose='unlock' and subject=$1", key)
 			c.clearShareUnlockAttempts(key)

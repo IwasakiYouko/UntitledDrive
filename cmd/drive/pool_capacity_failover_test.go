@@ -2628,24 +2628,24 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 			t.Fatalf("schemaMigrations[%d].rev=%d want %d", i, step.rev, i+1)
 		}
 	}
-	if expectedStorageRevision() != 17 {
-		t.Fatalf("expectedStorageRevision=%d want 17", expectedStorageRevision())
+	if expectedStorageRevision() != 18 {
+		t.Fatalf("expectedStorageRevision=%d want 18", expectedStorageRevision())
 	}
 	for i, step := range storageMigrations {
 		if step.rev != int64(i+1) {
 			t.Fatalf("storageMigrations[%d].rev=%d want %d", i, step.rev, i+1)
 		}
 	}
-	if !schemaLedgerComplete(M{"n": int64(17), "min_v": int64(1), "max_v": int64(17)}, 17) {
-		t.Fatal("exact 1..17 ledger must pass")
+	if !schemaLedgerComplete(M{"n": int64(18), "min_v": int64(1), "max_v": int64(18)}, 18) {
+		t.Fatal("exact 1..18 ledger must pass")
 	}
 	for _, badLedger := range []M{
 		nil,
-		{"n": int64(16), "min_v": int64(1), "max_v": int64(17)},
-		{"n": int64(17), "min_v": int64(0), "max_v": int64(17)},
-		{"n": int64(18), "min_v": int64(1), "max_v": int64(18)},
+		{"n": int64(17), "min_v": int64(1), "max_v": int64(18)},
+		{"n": int64(18), "min_v": int64(0), "max_v": int64(18)},
+		{"n": int64(19), "min_v": int64(1), "max_v": int64(19)},
 	} {
-		if schemaLedgerComplete(badLedger, 17) {
+		if schemaLedgerComplete(badLedger, 18) {
 			t.Fatalf("non-contiguous ledger %v must fail", badLedger)
 		}
 	}
@@ -2700,8 +2700,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		runStartupBootstrap(emptyState)
 		onStorageMigrationApply = nil
 
-		if len(applied) != 17 {
-			t.Fatalf("fresh DB expected 17 storage migrations applied, got %v", applied)
+		if len(applied) != 18 {
+			t.Fatalf("fresh DB expected 18 storage migrations applied, got %v", applied)
 		}
 		for i, rev := range applied {
 			if rev != int64(i+1) {
@@ -2717,7 +2717,7 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		if v := de.one("select array_agg(v order by v)::text v from schema_version").s("v"); v != "{1,2,3,4}" {
 			t.Fatalf("unexpected fresh schema_version: %s", v)
 		}
-		if v := de.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17}" {
+		if v := de.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18}" {
 			t.Fatalf("unexpected fresh storage_revision: %s", v)
 		}
 		if n := de.one("select count(*) n from page_builtin_state where acked_rev=current_rev and current_rev<>''").n("n"); n != 2 {
@@ -2735,8 +2735,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		facts := M(dbChk["facts"].(map[string]any))
 		if dbChk.s("status") != "pass" || dbChk.s("code") != "ok" ||
 			jsonInt64(t, facts, "schemaVersion") != 4 ||
-			jsonInt64(t, facts, "storageRevision") != 17 ||
-			jsonInt64(t, facts, "expectedStorageRevision") != 17 {
+			jsonInt64(t, facts, "storageRevision") != 18 ||
+			jsonInt64(t, facts, "expectedStorageRevision") != 18 {
 			t.Fatalf("unexpected database setup check: %v", dbChk)
 		}
 		if p, ok := catchProblem(func() {
@@ -2907,18 +2907,18 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		runStartupBootstrap(v3State)
 		onStorageMigrationApply = nil
 
-		if len(applied) != 14 {
-			t.Fatalf("v3->v17 retry expected 14 applied revisions (4..17), got %v", applied)
+		if len(applied) != 15 {
+			t.Fatalf("v3->v18 retry expected 15 applied revisions (4..18), got %v", applied)
 		}
 		for i, rev := range applied {
 			if rev != int64(i+4) {
-				t.Fatalf("v3->v17 upgrade order mismatch at %d: got %v", i, applied)
+				t.Fatalf("v3->v18 upgrade order mismatch at %d: got %v", i, applied)
 			}
 		}
 		if token != "" {
 			t.Fatal("populated upgraded instance must not issue a setup token")
 		}
-		if v := d3.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17}" {
+		if v := d3.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18}" {
 			t.Fatalf("unexpected upgraded storage_revision: %s", v)
 		}
 

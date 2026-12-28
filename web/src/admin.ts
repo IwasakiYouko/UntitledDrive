@@ -80,18 +80,20 @@ interface ByteControlOpts{
  allowEmpty?:boolean
  unitSystem?:'binary'|'decimal'
  defaultUnit?:ByteUnit
+ perSecond?:boolean
  minBytes?:number
  emptyHint?:string
  zeroHint?:string
 }
 function createByteControl(opts:ByteControlOpts){
- const decimal=opts.unitSystem==='decimal'
- const unitOrder=decimal?decimalUnitOrder:binaryUnitOrder
- const unitChoices=decimal?decimalUnitChoices:binaryUnitChoices
+ const perSec=!!opts.perSecond
+ const decimal=perSec||opts.unitSystem==='decimal'
+ const unitOrder:ByteUnit[]=perSec?['MB','KB','B']:decimal?decimalUnitOrder:binaryUnitOrder
+ const unitChoices:ByteUnit[]=perSec?['B','KB','MB']:decimal?decimalUnitChoices:binaryUnitChoices
  const initVal=typeof opts.initialBytes==='number'&&Number.isSafeInteger(opts.initialBytes)&&opts.initialBytes>=0?opts.initialBytes:null
  let exactBytes:number|null=initVal
  let dirty=false
- let unit:ByteUnit=pickExactByteUnit(exactBytes,opts.defaultUnit||(decimal?'GB':'GiB'),unitOrder)
+ let unit:ByteUnit=pickExactByteUnit(exactBytes,opts.defaultUnit||(perSec?'KB':decimal?'GB':'GiB'),unitOrder)
  let parseError=''
  let unitSwitchedNote=false
 
@@ -102,7 +104,7 @@ function createByteControl(opts:ByteControlOpts){
  numEl.placeholder=opts.allowEmpty?t('留空使用默认值|Leave blank for default|空欄で既定値'):opts.minBytes&&opts.minBytes>0?'1':'0'
  const unitEl=h('select','byteUnit')
  unitEl.setAttribute('aria-label',t('显示与输入单位|Display and input unit|表示・入力単位'))
- for(const u of unitChoices)unitEl.add(new Option(byteUnitLabels[u],u))
+ for(const u of unitChoices)unitEl.add(new Option(byteUnitLabels[u]+(perSec?'/s':''),u))
  unitEl.value=unit
 
  const preview=h('small','muted wrap')
@@ -123,16 +125,17 @@ function createByteControl(opts:ByteControlOpts){
    return
   }
   const exactStr=exactBytes.toLocaleString()
+  const byteUnitWord=perSec?t('字节/秒|B/s|バイト/秒'):t('字节|bytes|バイト')
   if(exactBytes===0){
-   preview.textContent=`0 B（0 ${t('字节|bytes|バイト')}）${opts.zeroHint?' · '+t(opts.zeroHint):''}`
+   preview.textContent=`0 ${perSec?'B/s':'B'}（0 ${byteUnitWord}）${opts.zeroHint?' · '+t(opts.zeroHint):''}`
    return
   }
   const unitNote=unitSwitchedNote
    ?` · ${t('仅切换显示单位，精确字节值保持不变|Display unit changed only; exact byte value unchanged|表示単位のみ切替・正確なバイト値は不変')}`
    :''
-  const humanVal=decimal?formatDecimalSize(exactBytes):size(exactBytes)
+  const humanVal=(decimal?formatDecimalSize(exactBytes):size(exactBytes))+(perSec?'/s':'')
   const extraHint=opts.zeroHint&&opts.minBytes&&opts.minBytes>0?` · ${t(opts.zeroHint)}`:''
-  preview.textContent=`${t('保存值|Saved value|保存値')}：${humanVal}（${t('精确|exact|正確')} ${exactStr} ${t('字节|bytes|バイト')}）${extraHint}${unitNote}`
+  preview.textContent=`${t('保存值|Saved value|保存値')}：${humanVal}（${t('精确|exact|正確')} ${exactStr} ${byteUnitWord}）${extraHint}${unitNote}`
  }
 
  const validateParsed=(bytes:number|null)=>{
@@ -852,7 +855,7 @@ function settings(key:string,onSaved?:()=>void){
  const siteEditableSet=key==='site'
   ?new Set<string>(Array.isArray(res.editableKeys)?res.editableKeys.map(String):(root()?['siteName','mascot','welcome','announcement','copyright','background','primary','locale','theme']:['siteName','mascot','welcome','announcement','copyright','background','primary']))
   :null
- const data=key==='auth'?{shareByName:false,...values}:key==='providers'?{enabled:false,...values}:key==='captcha'?{attack:false,...values}:key==='site'?{mascot:true,...values}:key==='links'?{allowCreate:true,visitDays:90,truncateIp:false,remindDays:1,bundleMaxFiles:100000,bundleMaxBytes:50000000000,...values}:values
+ const data=key==='auth'?{shareByName:false,...values}:key==='providers'?{enabled:false,...values}:key==='captcha'?{attack:false,...values}:key==='site'?{mascot:true,...values}:key==='links'?{allowCreate:true,bytesPerSecond:0,monthlyBytes:0,monthlyAction:'reject',visitDays:90,truncateIp:false,remindDays:1,bundleMaxFiles:100000,bundleMaxBytes:50000000000,...values}:values
  const topNotices:Child[]=[]
  if(key==='site'&&!root()){
   const roLocale=String(values.locale||'zh-CN')
@@ -917,6 +920,23 @@ function settings(key:string,onSaved?:()=>void){
   controls.push(byteFields.defaultQuota.el)
  }
  if(key==='links'){
+  byteFields.bytesPerSecond=createByteControl({
+   label:policies.bytesPerSecond,
+   initialBytes:typeof data.bytesPerSecond==='number'?data.bytesPerSecond:0,
+   unitSystem:'decimal',
+   defaultUnit:'KB',
+   perSecond:true,
+   zeroHint:'0 B/s 表示默认不限速；适用于公开链接单文件、直链、预览及文件夹打包下载，也可在上方全站链接列表按单条链接单独限速（全站与单链接同时设限时按较严值生效）|0 B/s disables global throttling; applies to public single-file, direct, preview, and folder ZIP downloads. Per-link speed limits can also be set on each link above (when both are set, the stricter cap applies).|0 B/s は既定無制限です。公開リンクの単体・直接・プレビュー・フォルダZIPへ適用され、上の一覧からリンク単位でも設定できます（両方設定時は厳しい上限を適用）。'
+  })
+  controls.push(byteFields.bytesPerSecond.el)
+  byteFields.monthlyBytes=createByteControl({
+   label:policies.monthlyBytes,
+   initialBytes:typeof data.monthlyBytes==='number'?data.monthlyBytes:0,
+   unitSystem:'decimal',
+   defaultUnit:'GB',
+   zeroHint:'0 B 表示不设月流量上限；按分享者当月全部分享链接累计统计，超额后执行下方所选处理（降速至 100 KB/s 或拒绝下载）|0 B disables monthly limits; summed per owner across all their links this month, then handled by the over-limit action below (throttle to 100 KB/s or reject).|0 B は月間上限なしです。所有者の当月全リンク合計で集計され、超過時は下の設定（100 KB/s へ速度制限または拒否）を適用します。'
+  })
+  controls.push(byteFields.monthlyBytes.el)
   byteFields.bundleMaxBytes=createByteControl({
    label:policies.bundleMaxBytes,
    initialBytes:typeof data.bundleMaxBytes==='number'?data.bundleMaxBytes:50000000000,
@@ -980,10 +1000,10 @@ function settings(key:string,onSaved?:()=>void){
  let mascotEl:HTMLInputElement|null=null
  let localeEl:HTMLSelectElement|null=null
  for(const [k,v] of Object.entries(data)){
- if(typeof v==='object'||['announcement','copyright','welcome','primary','background','defaultQuota','cacheBytes','thumbnailCacheBytes','officeCacheBytes','hlsCacheBytes','tmpCacheBytes','officeMaxBytes','bundleMaxBytes'].includes(k))continue
+ if(typeof v==='object'||['announcement','copyright','welcome','primary','background','defaultQuota','cacheBytes','thumbnailCacheBytes','officeCacheBytes','hlsCacheBytes','tmpCacheBytes','officeMaxBytes','bundleMaxBytes','bytesPerSecond','monthlyBytes'].includes(k))continue
  if(siteEditableSet&&!siteEditableSet.has(k))continue
  const type=typeof v==='boolean'?'checkbox':typeof v==='number'?'number':'text'
- const el=k==='mode'?select(k,{local:'内置计算验证|Local verification|内蔵認証'}):k==='locale'?select(k,{'zh-CN':'简体中文',en:'English',ja:'日本語'},String(v)):k==='theme'?select(k,{system:'自动|Auto|自動',light:'浅色|Light|ライト',dark:'深色|Dark|ダーク',black:'纯黑|Black|黒'},String(v)):input(k,type,v)
+ const el=k==='mode'?select(k,{local:'内置计算验证|Local verification|内蔵認証'}):k==='locale'?select(k,{'zh-CN':'简体中文',en:'English',ja:'日本語'},String(v)):k==='theme'?select(k,{system:'自动|Auto|自動',light:'浅色|Light|ライト',dark:'深色|Dark|ダーク',black:'纯黑|Black|黒'},String(v)):k==='monthlyAction'?select(k,{reject:'拒绝下载（返回 429）|Reject downloads (HTTP 429)|ダウンロードを拒否（HTTP 429）',throttle:'降速至 100 KB/s|Throttle to 100 KB/s|100 KB/s に速度制限'},String(v||'reject')):input(k,type,v)
  if(key==='providers'&&k==='enabled'&&el instanceof HTMLInputElement)providersToggleEl=el
  if(key==='site'&&k==='siteName'&&el instanceof HTMLInputElement){el.maxLength=80;siteNameEl=el}
  if(key==='site'&&k==='mascot'&&el instanceof HTMLInputElement)mascotEl=el
@@ -1001,6 +1021,9 @@ function settings(key:string,onSaved?:()=>void){
   controls.push(field(policies[k]||labels[k]||k,el,type!=='checkbox'))
   if(key==='links'&&k==='allowCreate'){
    controls.push(hint('控制全站是否默认允许新建公开分享链接；关闭后仅阻止新建，不会自动撤销或使已有链接失效，也不影响站内文件夹共享。如需为个别账号单独开放或禁止新建，可在「用户管理」中设置单用户例外（优先级：单用户例外 > 全站设置）。|Controls whether creating new public share links is allowed site-wide by default. Turning this off blocks new links only—existing links remain active and in-site folder sharing is unaffected. Individual accounts can be allowed or restricted in Users (precedence: per-user > site).|サイト全体で公開共有リンクの新規作成を許可するかを制御します。オフにしても新規作成のみが制限され、既存リンクやユーザーとのフォルダ共有には影響しません。個別アカウントの許可・制限は「ユーザー管理」で設定できます（優先順位：個別例外 > サイト既定）。'))
+  }
+  if(key==='links'&&k==='monthlyAction'){
+   controls.push(hint('当某分享者当月全部分享链接累计流量达到上方「按所有者月流量上限」时生效：选择「拒绝下载」将返回 429 且不计访问次数；选择「降速至 100 KB/s」将允许继续下载并将单连接速度限制在 100 KB/s（十进制 100,000 字节/秒；若全站或该链接已有更严限速则维持更严限速）。登录用户自行下载个人文件不受此影响。|Applies when an owner’s combined monthly share traffic reaches the per-owner monthly limit above: Reject returns HTTP 429 without consuming download counts; Throttle caps per-connection speed to 100 KB/s (100,000 B/s decimal, or keeps any stricter existing limit). Signed-in personal downloads are unaffected.|所有者の当月共有転送量合計が上限に達した際の動作です。「拒否」は HTTP 429 を返し回数上限を消費しません。「100 KB/s に速度制限」は 100 KB/s（10進 100,000 B/s・より厳しい既存制限がある場合はそれを維持）で継続ダウンロードを許可します。ログイン済みの個人ダウンロードには影響しません。'))
   }
   if(key==='auth'&&k==='requireUserTotp'){
    controls.push(hint('仅适用于普通用户（管理员与超级管理员永不受此限制）；开启后未绑定验证器的普通用户下次登录须先完成绑定，已绑定的普通用户无法自助关闭（可使用「更换验证器」）。关闭不会取消任何用户已开启的二次验证或恢复码，且会通知全体超级管理员；已登录的存量会话暂不强制中断。|Applies only to standard users (admins and super admins are always exempt). Standard users without 2FA must complete setup on next sign-in, and enabled standard users cannot self-disable (Switch authenticator stays available). Turning this off never disables existing 2FA or recovery codes and notifies all super admins; already signed-in sessions are not forcibly cut off.|一般ユーザーのみ適用（管理者・最高管理者は常に対象外）。未設定の一般ユーザーは次回ログイン時に登録が必要となり、有効化済み一般ユーザーは自身で無効化できません（「認証アプリを変更」は利用可能）。オフにしても既存の二段階認証や復旧コードは解除されず全最高管理者へ通知されます。ログイン済みセッションは強制切断しません。'))
@@ -1984,7 +2007,47 @@ function records(key:string){
  erase()
  }
  if(key==='invites')erase()
- if(key==='links'&&!r.revokedAt)bar.append(command('撤销|Revoke|取り消す','',()=>del(item)))
+ if(key==='links'&&!r.revokedAt){
+  if(root())bar.append(btn('限速|Speed limit|速度制限',()=>{
+   const speedCtrl=createByteControl({
+    label:'单链接单连接限速（0 跟随全站）|Per-link speed limit (0 = inherit site)|このリンクの速度上限（0 はサイト既定）',
+    initialBytes:typeof r.bytesPerSecond==='number'?r.bytesPerSecond:0,
+    unitSystem:'decimal',
+    defaultUnit:'KB',
+    perSecond:true,
+    zeroHint:'0 B/s 表示不单独限速（跟随全站设置）；若全站同时设限则按较严值生效|0 B/s inherits the site limit; when both are set, the stricter cap applies|0 B/s はサイト既定に従います（両方設定時は厳しい上限を適用）'
+   })
+   const errBox=h('div','error');errBox.role='alert'
+   const dlg=modal('单链接下载限速|Per-link download speed limit|個別リンクの速度制限',
+    h('strong','wrap',String(r.name||r.fileName||r.id)),
+    hint('仅对该公开分享链接的单文件、直链、预览及文件夹打包下载生效，不影响登录用户自身下载与访问次数计数。|Applies to single-file, direct, preview, and folder ZIP downloads of this public link only; never affects signed-in downloads or visit/download counting.|この公開リンクの単体・直接・プレビュー・フォルダZIPダウンロードにのみ適用され、ログイン済みユーザーのダウンロードや回数カウントには影響しません。'),
+    speedCtrl.el,
+    errBox,
+    row(
+     btn(save,async()=>{
+      errBox.textContent=''
+      try{
+       const rd=speedCtrl.read()
+       await patch(item,{bytesPerSecond:rd.value??0})
+       dlg.close()
+       toast(t(done))
+       await refresh()
+      }catch(e){errBox.textContent=message(e)}
+     },'primary'),
+     btn('清除单链接限速|Clear per-link limit|個別制限を解除',async()=>{
+      errBox.textContent=''
+      try{
+       await patch(item,{bytesPerSecond:0})
+       dlg.close()
+       toast(t(done))
+       await refresh()
+      }catch(e){errBox.textContent=message(e)}
+     },'outline')
+    )
+   )
+  },'outline'))
+  bar.append(command('撤销|Revoke|取り消す','',()=>del(item)))
+ }
  if(key==='history')bar.append(command('还原|Restore|復元','restore'))
  if(key==='jobs'&&root()&&!['done','cancelled'].includes(r.status)){
  bar.append(...jobActionButtons(r,state.refresh))
@@ -2916,10 +2979,19 @@ function formatSettingDiffVal(key:string,val:unknown,present:boolean){
  if(!present)return t('未设置（不存在）|Not set (absent)|未設定（キーなし）')
  if(val===null||val===undefined)return '—'
  if(typeof val==='boolean')return t(val?'是（开启）|Yes (enabled)|はい（有効）':'否（关闭）|No (disabled)|いいえ（無効）')
+ if(key==='monthlyAction'){
+  return val==='throttle'?t('降速至 100 KB/s|Throttle to 100 KB/s|100 KB/s に速度制限'):t('拒绝下载（返回 429）|Reject downloads (HTTP 429)|ダウンロードを拒否（HTTP 429）')
+ }
+ if(typeof val==='number'&&key==='bytesPerSecond'){
+  return val===0?t('不限（0 B/s）|Unlimited (0 B/s)|無制限（0 B/s）'):`${formatDecimalSize(val)}/s（${val.toLocaleString()} ${t('字节/秒|B/s|バイト/秒')}）`
+ }
+ if(typeof val==='number'&&key==='monthlyBytes'){
+  return val===0?t('不限（0 B）|Unlimited (0 B)|無制限（0 B）'):`${formatDecimalSize(val)}（${val.toLocaleString()} ${t('字节|bytes|バイト')}）`
+ }
  if(typeof val==='number'&&(key==='bundleMaxBytes'||key==='thumbnailCacheBytes'||key==='officeCacheBytes'||key==='hlsCacheBytes'||key==='tmpCacheBytes')){
   return `${formatDecimalSize(val)}（${val.toLocaleString()} ${t('字节|bytes|バイト')}）`
  }
- if(typeof val==='number'&&/^(defaultQuota|cacheBytes|officeMaxBytes|monthlyBytes|bytesPerSecond)$/.test(key)){
+ if(typeof val==='number'&&/^(defaultQuota|cacheBytes|officeMaxBytes)$/.test(key)){
   return `${size(val)}（${val.toLocaleString()} ${t('字节|bytes|バイト')}）`
  }
  if(typeof val==='object')return JSON.stringify(val,null,2)

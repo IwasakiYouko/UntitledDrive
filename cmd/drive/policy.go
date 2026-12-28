@@ -705,6 +705,17 @@ func (c *request) adminVisits(export bool) any {
 		"geoSummary": geoSummary,
 	}
 }
+func (c *request) ownerMonthlyTraffic(ownerID string) int64 {
+	if ownerID == "" {
+		return 0
+	}
+	return c.one(`select coalesce(sum(tr.bytes),0) bytes
+		from traffic tr
+		left join links l on l.id=tr.link
+		left join files f on f.id=l.file
+		where tr.month=date_trunc('month',now())::date
+		  and coalesce(nullif(tr.owner,''),f.owner,'')=$1`, ownerID).n("bytes")
+}
 func (c *request) traffic(l, f M, op string) {
 	cfg := c.settings("links")
 	if ref := c.r.Referer(); ref != "" && cfg.b("blockHotlink") {
@@ -739,10 +750,20 @@ func (c *request) traffic(l, f M, op string) {
 	}
 	c.link = l.s("id")
 	c.linkOwner = l.s("file_owner")
-	c.speed = cfg.n("bytesPerSecond")
+	c.speed = effectiveLinkSpeed(cfg.n("bytesPerSecond"), l.n("speed_bytes"))
 	c.monthly = cfg.n("monthlyBytes")
-	if c.monthly > 0 && c.one("select link from traffic where link=$1 and month=date_trunc('month',now())::date and bytes>=$2", c.link, c.monthly) != nil {
-		fail(429, "traffic", "本月分享流量已用完")
+	c.monthlyAction = linksMonthlyAction(cfg)
+	c.overQuota = false
+	if c.monthly > 0 && c.ownerMonthlyTraffic(c.linkOwner) >= c.monthly {
+		if c.monthlyAction == "throttle" {
+			c.overQuota = true
+			c.speed = applyOverQuotaSpeed(c.speed)
+		} else {
+			fail(429, "traffic", "本月分享流量已用完")
+		}
+	}
+	if c.speed > 0 || (c.monthly > 0 && c.monthlyAction == "throttle") {
+		c.w.Header().Set("X-Accel-Buffering", "no")
 	}
 }
 func (w *liveResponse) send(buf []byte) (int, error) {
@@ -753,26 +774,29 @@ func (w *liveResponse) send(buf []byte) (int, error) {
 	if c.link == "" {
 		return w.ResponseWriter.Write(buf)
 	}
-	if c.speed > 0 && w.start.IsZero() {
-		w.start = time.Now()
-	}
-	chunkLimit := 65536
-	if c.speed > 0 && c.speed < int64(chunkLimit)*4 {
-		quarter := int(c.speed / 4)
-		if quarter < 1 {
-			quarter = int(c.speed)
-		}
-		if quarter < 1 {
-			quarter = 1
-		}
-		if quarter < chunkLimit {
-			chunkLimit = quarter
-		}
-	}
 	total := 0
 	for len(buf) > 0 {
 		if c.r != nil && c.r.Context().Err() != nil {
 			return total, c.r.Context().Err()
+		}
+		if c.speed > 0 && w.start.IsZero() {
+			w.start = time.Now()
+		}
+		chunkLimit := 65536
+		if c.monthly > 0 && c.monthlyAction == "throttle" && !c.overQuota && chunkLimit > 16384 {
+			chunkLimit = 16384
+		}
+		if c.speed > 0 && c.speed < int64(chunkLimit)*8 {
+			slice := int(c.speed / 8)
+			if slice < 1 {
+				slice = int(c.speed)
+			}
+			if slice < 1 {
+				slice = 1
+			}
+			if slice < chunkLimit {
+				chunkLimit = slice
+			}
 		}
 		n := min(len(buf), chunkLimit)
 		if c.speed > 0 {
@@ -787,17 +811,27 @@ func (w *liveResponse) send(buf []byte) (int, error) {
 				}
 			}
 		}
+		transitioned := false
 		if c.monthly > 0 || w.pending+int64(n) >= 1<<20 {
+			wasOver := c.overQuota
 			if !w.bill(w.pending + int64(n)) {
 				return total, fmt.Errorf("quota")
 			}
 			w.pending = 0
+			if !wasOver && c.overQuota {
+				transitioned = true
+			}
 		} else {
 			w.pending += int64(n)
 		}
 		sent, e := w.ResponseWriter.Write(buf[:n])
 		total += sent
-		w.sentBytes += int64(sent)
+		if transitioned {
+			w.start = time.Now()
+			w.sentBytes = 0
+		} else {
+			w.sentBytes += int64(sent)
+		}
 		if c.speed > 0 {
 			if fl, ok := w.ResponseWriter.(http.Flusher); ok {
 				fl.Flush()
@@ -814,7 +848,37 @@ func (w *liveResponse) bill(n int64) bool {
 	if n == 0 {
 		return true
 	}
-	return w.req.one("insert into traffic(link,month,bytes,owner) select $1,date_trunc('month',now())::date,$2::bigint,$4 where $3::bigint=0 or $2::bigint<=$3::bigint on conflict(link,month) do update set bytes=traffic.bytes+excluded.bytes,owner=case when traffic.owner='' then excluded.owner else traffic.owner end where $3::bigint=0 or traffic.bytes<=$3::bigint-excluded.bytes returning link", w.req.link, n, w.req.monthly, w.req.linkOwner) != nil
+	c := w.req
+	if c.monthly > 0 && c.monthlyAction != "throttle" {
+		return c.one(`with cur as (
+			select coalesce(sum(tr.bytes),0) total
+			from traffic tr
+			left join links l on l.id=tr.link
+			left join files f on f.id=l.file
+			where tr.month=date_trunc('month',now())::date
+			  and coalesce(nullif(tr.owner,''),f.owner,'')=$4
+		)
+		insert into traffic(link,month,bytes,owner)
+		select $1,date_trunc('month',now())::date,$2::bigint,$4
+		from cur
+		where cur.total + $2::bigint <= $3::bigint
+		on conflict(link,month) do update
+		set bytes=traffic.bytes+excluded.bytes,
+		    owner=case when traffic.owner='' then excluded.owner else traffic.owner end
+		returning link`, c.link, n, c.monthly, c.linkOwner) != nil
+	}
+	c.rows(`insert into traffic(link,month,bytes,owner)
+		values($1,date_trunc('month',now())::date,$2::bigint,$3)
+		on conflict(link,month) do update
+		set bytes=traffic.bytes+excluded.bytes,
+		    owner=case when traffic.owner='' then excluded.owner else traffic.owner end`, c.link, n, c.linkOwner)
+	if c.monthly > 0 && c.monthlyAction == "throttle" && !c.overQuota {
+		if c.ownerMonthlyTraffic(c.linkOwner) >= c.monthly {
+			c.overQuota = true
+			c.speed = applyOverQuotaSpeed(c.speed)
+		}
+	}
+	return true
 }
 func policyCheck(section string, v M) {
 	switch section {
@@ -856,6 +920,21 @@ func policyCheck(section string, v M) {
 	case "links":
 		if v.has("allowCreate") {
 			if _, ok := v["allowCreate"].(bool); !ok {
+				bad()
+			}
+		}
+		if v.has("monthlyBytes") {
+			if _, ok := parseNonNegativeSettingInt(v["monthlyBytes"]); !ok {
+				bad()
+			}
+		}
+		if v.has("bytesPerSecond") {
+			if _, ok := parseNonNegativeSettingInt(v["bytesPerSecond"]); !ok {
+				bad()
+			}
+		}
+		if v.has("monthlyAction") {
+			if act, ok := v["monthlyAction"].(string); !ok || (act != "reject" && act != "throttle") {
 				bad()
 			}
 		}

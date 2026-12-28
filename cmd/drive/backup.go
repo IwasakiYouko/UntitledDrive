@@ -377,6 +377,9 @@ func inspectSnapshotAssets(key string, insert func(snapshotRow), out string) (in
 			if !m.has("revoked") || m["revoked"] == nil || m.s("revoked") == "" {
 				m["revoked"] = time.Now().UTC().Format(time.RFC3339)
 			}
+			if !m.has("speed_bytes") || m["speed_bytes"] == nil {
+				m["speed_bytes"] = int64(0)
+			}
 			m["token_cipher"] = ""
 		case "visits":
 			for _, col := range []string{"file", "file_name", "owner", "ip", "agent"} {
@@ -503,6 +506,9 @@ func inspectSnapshotAssets(key string, insert func(snapshotRow), out string) (in
 				if v, ok := m["vals"].(map[string]any); ok {
 					if _, exists := v["allowCreate"]; !exists {
 						v["allowCreate"] = true
+					}
+					if _, exists := v["monthlyAction"]; !exists {
+						v["monthlyAction"] = "reject"
 					}
 					if _, exists := v["visitDays"]; !exists {
 						v["visitDays"] = int64(90)

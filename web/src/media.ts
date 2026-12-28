@@ -760,7 +760,12 @@ export function share(x:Entry){
     const ops=row(...linkCopyButtons(r,showLinks),btn(editLabel,()=>editLinkModal(r,pol,showLinks),'outline'),btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(String(r.id)),'outline'))
     if(!r.revokedAt)ops.append(btn(revoke,()=>ask(revoke,x.name,async()=>{await del('/links/'+id(r.id));showLinks()}),'danger'))
     const summary=r.expiresAt?`${t(labels.expiresAt)}: ${date(r.expiresAt)}`:t('永久有效|No expiry|無期限')
-    listSection.append(h('div','stack shareItem',row(h('strong','',summary),linkStatusBadge(st)),r.note&&renderNote(String(r.note)),ops))
+    const speedBps=Number(r.bytesPerSecond||0)
+    const speedBadge=speedBps>0?(()=>{
+     const units=['B','KB','MB','GB'];let x=speedBps,i=0;while(x>=1000&&i<units.length-1){x/=1000;i++}
+     return h('span','stateTag warn',`${t('限速|Speed limit|速度制限')} ${i===0?Math.round(x):Number(x.toFixed(1))} ${units[i]}/s`)
+    })():null
+    listSection.append(h('div','stack shareItem',row(h('strong','',summary),linkStatusBadge(st),speedBadge),r.note&&renderNote(String(r.note)),ops))
    }
   }
   if(pol.allowCreate===false){
