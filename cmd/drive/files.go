@@ -553,6 +553,9 @@ func (c *request) files(p []string) any {
 		if p[2] == "" {
 			return clean(f)
 		}
+		if p[2] == "subtitles" || p[2] == "subtitle" {
+			return c.fileSubtitles(f, p[2])
+		}
 		return c.stream(f, p[2], false)
 	}
 	action := map[string]string{"DELETE ": "delete", "DELETE purge": "purge", "POST restore": "restore", "POST copy": "copy", "PATCH ": "edit"}[c.method+" "+p[2]]

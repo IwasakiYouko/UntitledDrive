@@ -6550,3 +6550,157 @@ func TestNonHLSPlaybackSignedTicketAndHeadErrors(t *testing.T) {
 		t.Fatalf("expired share unlock HEAD expected 403 X-Playback-Error=password_required, got %d %q", expUnlockHead.Code, expUnlockHead.Header().Get("X-Playback-Error"))
 	}
 }
+
+func TestSubtitlesDiscoveryConversionAndScopeIsolation(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieA := seedUserSession(d, "sub-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "sub-b", "user", 64<<20)
+	cookieC := seedUserSession(d, "sub-c", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	mkdir := func(parent, name string) string {
+		rec := callDrive("POST", "/api/v1/folders", cookieA, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parent, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("mkdir %s failed: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	upload := func(parent, name string, data []byte) M {
+		b, ct := multipartBody(t, parent, name, data)
+		rec := callDrive("POST", "/api/v1/files", cookieA, b, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s failed: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+
+	dirID := mkdir("", "MovieDir")
+	otherDirID := mkdir("", "OtherDir")
+	video := upload(dirID, "episode.mp4", []byte("synthetic-mp4-video"))
+	vidID := video.s("id")
+
+	// GBK-encoded SRT ("中文字幕" = D6 D0 CE C4 D7 D6 C4 BB, "你好" = C4 E3 BA C3) + HTML/script injection attempt.
+	gbkSRT := append([]byte("1\r\n00:00:01,500 --> 00:00:04,25\r\n<i>"), []byte{0xD6, 0xD0, 0xCE, 0xC4, 0xD7, 0xD6, 0xC4, 0xBB}...)
+	gbkSRT = append(gbkSRT, []byte("</i> <script>alert(1)</script> & ")...)
+	gbkSRT = append(gbkSRT, []byte{0xC4, 0xE3, 0xBA, 0xC3}...)
+	gbkSRT = append(gbkSRT, []byte("\r\n\r\n")...)
+	subSRT := upload(dirID, "episode.srt", gbkSRT)
+
+	// UTF-8 BOM VTT with language tag + malicious STYLE block and HTML tag that must be stripped/escaped.
+	utf8VTT := append([]byte{0xEF, 0xBB, 0xBF}, []byte("WEBVTT\n\nSTYLE\n::cue { background: url(https://evil.invalid); }\n\nNOTE ignore me\n\n00:00:02.000 --> 00:00:05.000\n<img src=x onerror=alert(1)> Hello & 日本語\n")...)
+	subVTT := upload(dirID, "episode.ja.vtt", utf8VTT)
+
+	// Unrelated sibling files and outside-directory subtitle that must NEVER match.
+	otherSRT := upload(dirID, "episode2.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nOther\n"))
+	secretTxt := upload(dirID, "secret.txt", []byte("private notes"))
+	outsideSRT := upload(otherDirID, "episode.srt", []byte("1\n00:00:01,000 --> 00:00:02,000\nOutside\n"))
+	badSRT := upload(dirID, "episode.bad.srt", []byte("not a valid subtitle file"))
+
+	// 1. Owner discovers only matched same-directory .srt/.vtt subtitles, exact match sorted first.
+	listRec := callDrive("GET", "/api/v1/files/"+vidID+"/subtitles", cookieA, nil, nil)
+	if listRec.Code != 200 {
+		t.Fatalf("owner subtitles list expected 200, got %d %s", listRec.Code, listRec.Body.String())
+	}
+	items := decodeJSON(t, listRec)["items"].([]any)
+	if len(items) != 3 {
+		t.Fatalf("expected 3 matched subtitles (episode.srt, episode.bad.srt, episode.ja.vtt), got %d: %v", len(items), items)
+	}
+	if M(items[0].(map[string]any)).s("id") != subSRT.s("id") {
+		t.Fatalf("expected exact same-stem episode.srt sorted first, got %v", items[0])
+	}
+
+	// 2. GBK SRT -> UTF-8 WebVTT conversion preserves Chinese text and neutralizes script tags.
+	srtRec := callDrive("GET", "/api/v1/files/"+vidID+"/subtitle?subtitleId="+url.QueryEscape(subSRT.s("id")), cookieA, nil, nil)
+	if srtRec.Code != 200 || srtRec.Header().Get("Content-Type") != "text/vtt; charset=utf-8" || srtRec.Header().Get("X-Subtitle-Encoding") != "gbk" {
+		t.Fatalf("GBK SRT convert failed: code=%d ct=%q enc=%q body=%q", srtRec.Code, srtRec.Header().Get("Content-Type"), srtRec.Header().Get("X-Subtitle-Encoding"), srtRec.Body.String())
+	}
+	srtBody := srtRec.Body.String()
+	if !strings.HasPrefix(srtBody, "WEBVTT\n\n") || !strings.Contains(srtBody, "00:00:01.500 --> 00:00:04.250") || !strings.Contains(srtBody, "中文字幕") || !strings.Contains(srtBody, "你好") || strings.Contains(srtBody, "<script>") || !strings.Contains(srtBody, "&lt;script&gt;") {
+		t.Fatalf("unexpected converted VTT body: %q", srtBody)
+	}
+
+	// 3. UTF-8 VTT strips STYLE/NOTE blocks and escapes raw HTML tags safely.
+	vttRec := callDrive("GET", "/api/v1/files/"+vidID+"/subtitle?subtitleId="+url.QueryEscape(subVTT.s("id")), cookieA, nil, nil)
+	if vttRec.Code != 200 || vttRec.Header().Get("X-Subtitle-Encoding") != "utf-8" {
+		t.Fatalf("UTF-8 VTT fetch failed: %d %q", vttRec.Code, vttRec.Body.String())
+	}
+	vttBody := vttRec.Body.String()
+	if strings.Contains(vttBody, "STYLE") || strings.Contains(vttBody, "evil.invalid") || strings.Contains(vttBody, "<img") || !strings.Contains(vttBody, "&lt;img") || !strings.Contains(vttBody, "日本語") {
+		t.Fatalf("VTT sanitization failed: %q", vttBody)
+	}
+
+	// 4. Reject non-matching sibling, unrelated text file, outside-dir subtitle, self-ID, and malformed subtitle (415).
+	for _, badID := range []string{otherSRT.s("id"), secretTxt.s("id"), outsideSRT.s("id"), vidID} {
+		if r := callDrive("GET", "/api/v1/files/"+vidID+"/subtitle?subtitleId="+url.QueryEscape(badID), cookieA, nil, nil); r.Code != 404 {
+			t.Fatalf("non-matching subtitleId %s expected 404, got %d %s", badID, r.Code, r.Body.String())
+		}
+	}
+	if badFmt := callDrive("GET", "/api/v1/files/"+vidID+"/subtitle?subtitleId="+url.QueryEscape(badSRT.s("id")), cookieA, nil, nil); badFmt.Code != 415 {
+		t.Fatalf("malformed subtitle expected 415, got %d %s", badFmt.Code, badFmt.Body.String())
+	}
+
+	// 5. In-site share boundaries: single-file share to B exposes NO sibling subtitles; folder share to C allows access until revoked.
+	d.rows("insert into shares(id,file,uid,permission) values('sh-single-sub',$1,(select id from users where username='sub-b'),'read')", vidID)
+	d.rows("insert into shares(id,file,uid,permission) values('sh-folder-sub',$1,(select id from users where username='sub-c'),'read')", dirID)
+
+	bList := decodeJSON(t, callDrive("GET", "/api/v1/files/"+vidID+"/subtitles", cookieB, nil, nil))["items"].([]any)
+	if len(bList) != 0 {
+		t.Fatalf("single-file in-site share must not expose sibling subtitles, got %v", bList)
+	}
+	if bFetch := callDrive("GET", "/api/v1/files/"+vidID+"/subtitle?subtitleId="+url.QueryEscape(subSRT.s("id")), cookieB, nil, nil); bFetch.Code != 404 {
+		t.Fatalf("single-file sharee subtitle fetch expected 404, got %d", bFetch.Code)
+	}
+	cList := decodeJSON(t, callDrive("GET", "/api/v1/files/"+vidID+"/subtitles", cookieC, nil, nil))["items"].([]any)
+	if len(cList) != 3 {
+		t.Fatalf("folder sharee expected 3 subtitles, got %v", cList)
+	}
+	if cFetch := callDrive("GET", "/api/v1/files/"+vidID+"/subtitle?subtitleId="+url.QueryEscape(subSRT.s("id")), cookieC, nil, nil); cFetch.Code != 200 {
+		t.Fatalf("folder sharee subtitle fetch expected 200, got %d", cFetch.Code)
+	}
+	// Revoke folder share -> immediately 404.
+	d.rows("delete from shares where id='sh-folder-sub'")
+	if cRev := callDrive("GET", "/api/v1/files/"+vidID+"/subtitle?subtitleId="+url.QueryEscape(subSRT.s("id")), cookieC, nil, nil); cRev.Code != 404 {
+		t.Fatalf("revoked folder sharee subtitle fetch expected 404, got %d", cRev.Code)
+	}
+
+	// 6. Public SINGLE-FILE link must NEVER expose sibling subtitles or filenames; public FOLDER link allows matched subtitles inside folder without charging maxDownloads.
+	singleLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, vidID)), jsonHdr))
+	singleTok := singleLink.s("token")
+	singleSubList := callDrive("GET", "/api/v1/public/"+singleTok+"/subtitles", "", nil, nil)
+	if singleSubList.Code != 200 || len(decodeJSON(t, singleSubList)["items"].([]any)) != 0 {
+		t.Fatalf("public single-file link must return empty subtitle list, got %d %s", singleSubList.Code, singleSubList.Body.String())
+	}
+	if singleSubFetch := callDrive("GET", "/api/v1/public/"+singleTok+"/subtitle?subtitleId="+url.QueryEscape(subSRT.s("id")), "", nil, nil); singleSubFetch.Code != 404 {
+		t.Fatalf("public single-file link must reject sibling subtitle fetch with 404, got %d", singleSubFetch.Code)
+	}
+
+	folderLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"password":"sub-pass","maxDownloads":1}`, dirID)), jsonHdr))
+	folderTok, folderLinkID := folderLink.s("token"), folderLink.s("id")
+	if lockedSub := callDrive("GET", "/api/v1/public/"+folderTok+"/subtitles?fileId="+url.QueryEscape(vidID), "", nil, nil); lockedSub.Code != 403 {
+		t.Fatalf("locked public folder subtitles expected 403, got %d", lockedSub.Code)
+	}
+	unlk := callDrive("POST", "/api/v1/public/"+folderTok+"/unlock", "", strings.NewReader(`{"password":"sub-pass"}`), jsonHdr)
+	if unlk.Code != 204 {
+		t.Fatalf("unlock folder link expected 204, got %d", unlk.Code)
+	}
+	var lkCookie string
+	for _, ck := range unlk.Result().Cookies() {
+		if ck.Name == "link" {
+			lkCookie = ck.Name + "=" + ck.Value
+		}
+	}
+	pubSubList := callDrive("GET", "/api/v1/public/"+folderTok+"/subtitles?fileId="+url.QueryEscape(vidID), "", nil, map[string]string{"Cookie": lkCookie})
+	if pubSubList.Code != 200 || len(decodeJSON(t, pubSubList)["items"].([]any)) != 3 {
+		t.Fatalf("public folder link subtitles expected 3 items, got %d %s", pubSubList.Code, pubSubList.Body.String())
+	}
+	pubSubFetch := callDrive("GET", "/api/v1/public/"+folderTok+"/subtitle?fileId="+url.QueryEscape(vidID)+"&subtitleId="+url.QueryEscape(subSRT.s("id")), "", nil, map[string]string{"Cookie": lkCookie})
+	if pubSubFetch.Code != 200 || !strings.Contains(pubSubFetch.Body.String(), "中文字幕") {
+		t.Fatalf("public folder subtitle fetch failed: %d %q", pubSubFetch.Code, pubSubFetch.Body.String())
+	}
+	if pubOutside := callDrive("GET", "/api/v1/public/"+folderTok+"/subtitle?fileId="+url.QueryEscape(vidID)+"&subtitleId="+url.QueryEscape(outsideSRT.s("id")), "", nil, map[string]string{"Cookie": lkCookie}); pubOutside.Code != 404 {
+		t.Fatalf("public folder link outside-dir subtitle expected 404, got %d", pubOutside.Code)
+	}
+	if d.one("select downloads from links where id=$1", folderLinkID).n("downloads") != 0 {
+		t.Fatal("public subtitle listing/fetch must not consume maxDownloads")
+	}
+}

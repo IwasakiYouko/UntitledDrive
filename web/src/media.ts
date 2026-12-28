@@ -108,7 +108,22 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  const body=h('div','stage'),tools=row(),d=modal('预览|Preview|プレビュー',h('strong','ellipsis',x.name),publicNotice,versionNotice,body,tools);d.classList.add('viewer')
  const step=(n:number)=>{d.close();preview(all[(all.indexOf(x)+n+all.length)%all.length],all,publicPath,previewOnly,onAuthLost)}
  if(all.length>1)tools.append(btn('‹',()=>step(-1)),btn('›',()=>step(1)))
- d.onkeydown=e=>{if((e.target as Element).closest("input,select,audio,video"))return;if(all.length>1&&e.key==='ArrowRight')step(1);if(all.length>1&&e.key==='ArrowLeft')step(-1)}
+ d.onkeydown=e=>{
+  if(e.isComposing||e.keyCode===229||e.ctrlKey||e.metaKey||e.altKey)return
+  const openDialogs=document.querySelectorAll('dialog[open]')
+  if(openDialogs[openDialogs.length-1]!==d)return
+  const el=e.target instanceof Element?e.target:null
+  if(el?.closest('input,textarea,select,[contenteditable="true"]'))return
+  if(all.length<=1)return
+  if(d.dataset.mediaActive==='1'){
+   if(e.shiftKey&&e.key==='ArrowRight'){e.preventDefault();step(1)}
+   else if(e.shiftKey&&e.key==='ArrowLeft'){e.preventDefault();step(-1)}
+   return
+  }
+  if(el?.closest('audio,video'))return
+  if(e.key==='ArrowRight')step(1)
+  else if(e.key==='ArrowLeft')step(-1)
+ }
  if(!previewOnly)tools.append(btn(downloadText,()=>download(src('download'),x.name)))
  if(!publicPath&&(!x.permission||x.permission==='owner'))tools.append(btn('分享|Share|共有',()=>share(x)))
  const error=(extra?:string)=>{
@@ -156,9 +171,13 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      modeTools.replaceChildren();body.replaceChildren()
      const player=h('video');player.controls=true;player.autoplay=true;body.append(player)
      player.playbackRate=Number(pref('speed','1'))
-     const disposeMedia=mediaControls('video',player,body,modeTools,src,!!publicPath,onAuthLost,mediaOpts)
      const speed=select('speed',{'0.5':'0.5×','1':'1×','1.5':'1.5×','2':'2×'},String(player.playbackRate))
+     speed.setAttribute('aria-label',t('播放倍速|Playback speed|再生速度'))
      speed.onchange=()=>{player.playbackRate=Number(speed.value);void prefs({speed:speed.value}).catch(fail)}
+     const disposeMedia=mediaControls('video',player,body,modeTools,src,!!publicPath,onAuthLost,{
+      ...mediaOpts,
+      onSpeedChange:r=>{speed.value=String(r);void prefs({speed:String(r)}).catch(fail)}
+     })
      modeTools.append(speed)
      cleanup=()=>{disposeMedia();player.pause()}
     }
@@ -167,9 +186,13 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    }else if(kind==='video'||kind==='audio'){
     const player=h(kind);player.controls=true;player.autoplay=true;body.append(player)
     player.playbackRate=Number(pref('speed','1'))
-    const disposeMedia=mediaControls(kind,player,body,tools,src,!!publicPath,onAuthLost,mediaOpts)
     const speed=select('speed',{'0.5':'0.5×','1':'1×','1.5':'1.5×','2':'2×'},String(player.playbackRate))
+    speed.setAttribute('aria-label',t('播放倍速|Playback speed|再生速度'))
     speed.onchange=()=>{player.playbackRate=Number(speed.value);void prefs({speed:speed.value}).catch(fail)}
+    const disposeMedia=mediaControls(kind,player,body,tools,src,!!publicPath,onAuthLost,{
+     ...mediaOpts,
+     onSpeedChange:r=>{speed.value=String(r);void prefs({speed:String(r)}).catch(fail)}
+    })
     tools.append(speed)
     if(kind==='audio'){
      const songs=all.filter(y=>category(y)==='audio')

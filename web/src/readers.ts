@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {ApiError,api,base,download,response,type Entry} from './api'
-import {btn,card,date,div,h,hint,input,lang,load,message,modal,row,select,size,t,title,retry,empty} from './ui'
+import {btn,card,date,div,h,hint,input,lang,load,message,modal,row,select,size,t,title,toast,retry,empty} from './ui'
 import {markdown} from './pages'
 
 export function param(path:string,k:string,value:string){
@@ -293,6 +293,14 @@ export interface MediaControlOptions{
  isPinnedVersion?:boolean
  isHistoricalVersion?:boolean
  initialVersionId?:string
+ onSpeedChange?:(rate:number)=>void
+}
+
+interface SubtitleTrackItem{
+ id:string
+ name:string
+ label?:string
+ format?:string
 }
 
 export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:HTMLElement,tools:HTMLElement,src:(s:string)=>string,isPublic:boolean,onAuthLost?:()=>void,opts?:MediaControlOptions){
@@ -304,10 +312,16 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   audio:'仅音频（M4A）|Audio only (M4A)|音声のみ（M4A）'
  }
  const modes=select('mode',modeLabels)
+ modes.setAttribute('aria-label',t('播放方式|Playback mode|再生方式'))
  const status=h('div','mediaStatus stack')
  status.setAttribute('role','status')
  status.setAttribute('aria-live','polite')
+ const srLive=h('span','srOnly')
+ srLive.setAttribute('aria-live','polite')
+ srLive.setAttribute('aria-atomic','true')
+ const announce=(text:string)=>{srLive.textContent='';queueMicrotask(()=>{if(!disposed)srLive.textContent=text})}
  const dialog=body.closest('dialog')
+ if(dialog)dialog.dataset.mediaActive='1'
  const fileKey=opts?.fileKey||''
  const savedInitial=readSavedResume(fileKey)
  let resumeTime=0,pendingSavedResume=savedInitial,resumePromptHandled=savedInitial<5,lastSavedAt=0
@@ -317,6 +331,58 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  let starting=false,renewing=false,renewBlocking=false,resumeAfterRenew=false,revoked=false,disposed=false,ticketErrorRetries=0
  let loadedOnce=false,autoTriedFallback=false
  let runCtrl:AbortController|null=null,renewCtrl:AbortController|null=null,authCtrl:AbortController|null=null
+ let subItems:SubtitleTrackItem[]=[],subSelect:HTMLSelectElement|null=null
+ let subListCtrl:AbortController|null=null,subCtrl:AbortController|null=null
+ let activeTrackEl:HTMLTrackElement|null=null,activeSubUrl='',activeSubId=''
+
+ const clearSubtitle=()=>{
+  subCtrl?.abort();subCtrl=null
+  for(let i=0;i<player.textTracks.length;i++)player.textTracks[i].mode='disabled'
+  activeTrackEl?.remove();activeTrackEl=null
+  if(activeSubUrl){URL.revokeObjectURL(activeSubUrl);activeSubUrl=''}
+  activeSubId=''
+ }
+
+ const loadSubtitle=async(subId:string)=>{
+  if(disposed||revoked)return
+  if(!subId){
+   clearSubtitle()
+   announce(t('已关闭外挂字幕|Subtitles turned off|外部字幕をオフにしました'))
+   return
+  }
+  const item=subItems.find(it=>it.id===subId)
+  if(!item){clearSubtitle();return}
+  subCtrl?.abort()
+  const ctrl=new AbortController()
+  subCtrl=ctrl
+  try{
+   const subUrl=param(src('subtitle'),'subtitleId',subId).slice(base.length)
+   const r=await response(subUrl,'GET',undefined,{},ctrl.signal)
+   const vttText=await r.text()
+   if(disposed||revoked||subCtrl!==ctrl||ctrl.signal.aborted)return
+   clearSubtitle()
+   const blob=new Blob([vttText],{type:'text/vtt; charset=utf-8'})
+   activeSubUrl=URL.createObjectURL(blob)
+   const tr=document.createElement('track')
+   tr.kind='subtitles'
+   tr.label=item.label?`${item.label} (${(item.format||'vtt').toUpperCase()})`:item.name
+   tr.src=activeSubUrl
+   tr.default=true
+   player.append(tr)
+   activeTrackEl=tr
+   activeSubId=subId
+   if(tr.track)tr.track.mode='showing'
+   announce(t('已加载字幕：|Subtitle loaded: |字幕を読み込みました：')+item.name)
+  }catch(e){
+   if(disposed||subCtrl!==ctrl||ctrl.signal.aborted)return
+   if(isAuthLoss(e)){clearSubtitle();if(subSelect)subSelect.value='';stopOnAuthLoss(e);return}
+   clearSubtitle()
+   if(subSelect)subSelect.value=''
+   toast(t('无法加载所选字幕：|Could not load subtitle: |字幕を読み込めませんでした：')+message(e),true)
+  }finally{
+   if(subCtrl===ctrl)subCtrl=null
+  }
+ }
 
  const setStatusText=(text:string)=>{
   if(!text){status.replaceChildren();return}
@@ -375,6 +441,12 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   revoked=true
   sequence++
   abortPending()
+  subListCtrl?.abort();subListCtrl=null
+  clearSubtitle()
+  if(subSelect)subSelect.value=''
+  if(document.pictureInPictureElement===player){
+   void document.exitPictureInPicture?.().catch(()=>{})
+  }
   expires=0;nextRenewAt=0;renewFailures=0;currentUrl=''
   player.onerror=null
   player.onloadedmetadata=null
@@ -761,6 +833,120 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  const onExpired=()=>{dispose()}
  const onPageHide=(ev:PageTransitionEvent)=>{if(!ev.persisted)dispose();else flushResume(true)}
 
+ const canPiP=()=>kind==='video'&&player instanceof HTMLVideoElement&&Boolean(document.pictureInPictureEnabled)&&!player.disablePictureInPicture
+ const togglePiP=()=>{
+  if(!(player instanceof HTMLVideoElement)||!canPiP())return
+  if(document.pictureInPictureElement===player){
+   void document.exitPictureInPicture().then(()=>announce(t('已退出画中画|Exited Picture-in-Picture|ピクチャインピクチャを終了しました'))).catch(()=>{})
+  }else{
+   void player.requestPictureInPicture().then(()=>announce(t('已开启画中画|Entered Picture-in-Picture|ピクチャインピクチャを開始しました'))).catch(()=>{
+    toast(t('当前浏览器暂无法开启画中画|Picture-in-Picture is unavailable in this browser|このブラウザではピクチャインピクチャを利用できません'),true)
+   })
+  }
+ }
+ const openShortcutHelp=()=>{
+  const rows:[string,string][]=[
+   ['Space / K','播放或暂停|Play / Pause|再生・一時停止'],
+   ['← / →','后退或快进 5 秒|Seek −5 s / +5 s|5秒戻す・進める'],
+   ['J / L','后退或快进 10 秒|Seek −10 s / +10 s|10秒戻す・進める'],
+   ['↑ / ↓','增大或减小音量 10%|Volume +10% / −10%|音量 +10% / −10%'],
+   ['M','静音或取消静音|Mute / Unmute|ミュート切替'],
+   ['< / >','调慢或加快播放倍速（0.5×–2×）|Decrease / increase speed (0.5×–2×)|再生速度を変更（0.5×〜2×）'],
+   ...(kind==='video'?[
+    ['F','切换全屏|Toggle fullscreen|全画面切替'] as [string,string],
+    ...(canPiP()?[['P','切换画中画|Toggle Picture-in-Picture|ピクチャインピクチャ切替'] as [string,string]]:[]),
+    ['C','切换或关闭同目录外挂字幕|Cycle or turn off external subtitles|外部字幕を切替・オフ'] as [string,string]
+   ]:[]),
+   ['Shift + ← / →','切换上一个或下一个文件|Previous / next file|前・次のファイルへ移動'],
+   ['?','打开本快捷键说明|Show this shortcuts guide|このショートカット一覧を表示']
+  ]
+  modal('播放器快捷键|Player keyboard shortcuts|プレーヤーショートカット',
+   hint('快捷键仅在播放器弹窗内生效，不会干扰输入框、下拉菜单、中文/日文输入法选字或全局快捷键。|Shortcuts work only inside the active player dialog and never interfere with form inputs, IME composition, or global shortcuts.|ショートカットはプレーヤーダイアログ内でのみ有効で、入力欄・日本語/中国語変換・グローバル操作を妨げません。'),
+   div(...rows.map(([k,desc])=>row(h('kbd','',k),h('span','wrap',t(desc)))))
+  )
+ }
+ const speeds=[0.5,1,1.5,2]
+ const stepSpeed=(dir:-1|1)=>{
+  let idx=speeds.findIndex(s=>Math.abs(s-player.playbackRate)<0.05)
+  if(idx<0)idx=1
+  const next=speeds[Math.max(0,Math.min(speeds.length-1,idx+dir))]
+  if(next===player.playbackRate)return
+  player.playbackRate=next
+  opts?.onSpeedChange?.(next)
+  announce(`${t('播放倍速|Speed|再生速度')} ${next}×`)
+ }
+ const seekBy=(delta:number)=>{
+  if(!Number.isFinite(player.currentTime))return
+  const maxDur=Number.isFinite(player.duration)&&player.duration>0?player.duration:Number.POSITIVE_INFINITY
+  const target=Math.max(0,Math.min(maxDur,player.currentTime+delta))
+  player.currentTime=target
+  announce(`${delta>0?'+':''}${delta}s (${formatClock(target)})`)
+ }
+ const onPlayerKeyDown=(e:KeyboardEvent)=>{
+  if(disposed||revoked||!dialog||!body.contains(player))return
+  const openDialogs=document.querySelectorAll('dialog[open]')
+  if(openDialogs[openDialogs.length-1]!==dialog)return
+  if(e.isComposing||e.keyCode===229)return
+  if(e.ctrlKey||e.metaKey||e.altKey)return
+  const el=e.target instanceof Element?e.target:null
+  if(el?.closest('input,textarea,select,[contenteditable="true"]'))return
+  const onControl=Boolean(el?.closest('button,a,summary'))
+  if(onControl&&(e.key===' '||e.key==='Enter'))return
+  if(e.shiftKey&&(e.key==='ArrowLeft'||e.key==='ArrowRight'))return
+  const lower=e.key.toLowerCase()
+  if(!e.shiftKey&&(e.key===' '||lower==='k')){
+   e.preventDefault()
+   if(player.paused){void player.play().catch(()=>{});announce(t('继续播放|Playing|再生中'))}
+   else{player.pause();announce(t('已暂停|Paused|一時停止'))}
+  }else if(!e.shiftKey&&e.key==='ArrowLeft'){
+   e.preventDefault();seekBy(-5)
+  }else if(!e.shiftKey&&e.key==='ArrowRight'){
+   e.preventDefault();seekBy(5)
+  }else if(!e.shiftKey&&lower==='j'){
+   e.preventDefault();seekBy(-10)
+  }else if(!e.shiftKey&&lower==='l'){
+   e.preventDefault();seekBy(10)
+  }else if(!e.shiftKey&&e.key==='ArrowUp'){
+   e.preventDefault()
+   const nextVol=Math.min(1,Math.round((player.volume+0.1)*10)/10)
+   player.volume=nextVol
+   if(player.muted&&nextVol>0)player.muted=false
+   announce(`${t('音量|Volume|音量')} ${Math.round(nextVol*100)}%`)
+  }else if(!e.shiftKey&&e.key==='ArrowDown'){
+   e.preventDefault()
+   const nextVol=Math.max(0,Math.round((player.volume-0.1)*10)/10)
+   player.volume=nextVol
+   announce(`${t('音量|Volume|音量')} ${Math.round(nextVol*100)}%`)
+  }else if(!e.shiftKey&&lower==='m'){
+   e.preventDefault()
+   player.muted=!player.muted
+   announce(t(player.muted?'已静音|Muted|ミュート':'已取消静音|Unmuted|ミュート解除'))
+  }else if(e.key==='<'||(e.key===','&&e.shiftKey)){
+   e.preventDefault();stepSpeed(-1)
+  }else if(e.key==='>'||(e.key==='.'&&e.shiftKey)){
+   e.preventDefault();stepSpeed(1)
+  }else if(!e.shiftKey&&lower==='f'&&kind==='video'){
+   e.preventDefault()
+   if(document.fullscreenElement){void document.exitFullscreen().catch(()=>{})}
+   else{void player.requestFullscreen?.().catch(()=>{})}
+  }else if(!e.shiftKey&&lower==='p'&&canPiP()){
+   e.preventDefault();togglePiP()
+  }else if(!e.shiftKey&&lower==='c'&&kind==='video'){
+   e.preventDefault()
+   if(!subSelect||!subItems.length){
+    announce(t('当前目录无匹配的同名字幕|No matching external subtitles|同名の外部字幕はありません'))
+    return
+   }
+   const idx=activeSubId?subItems.findIndex(it=>it.id===activeSubId):-1
+   const nextId=idx+1<subItems.length?subItems[idx+1].id:''
+   subSelect.value=nextId
+   void loadSubtitle(nextId)
+  }else if(e.key==='?'){
+   e.preventDefault();openShortcutHelp()
+  }
+ }
+ if(dialog)dialog.addEventListener('keydown',onPlayerKeyDown)
+
  player.addEventListener('pause',onPause)
  player.addEventListener('play',onPlay)
  player.addEventListener('ended',onEnded)
@@ -774,6 +960,15 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   disposed=true
   sequence++
   abortPending()
+  subListCtrl?.abort();subListCtrl=null
+  clearSubtitle()
+  if(dialog){
+   dialog.removeEventListener('keydown',onPlayerKeyDown)
+   delete dialog.dataset.mediaActive
+  }
+  if(document.pictureInPictureElement===player){
+   void document.exitPictureInPicture?.().catch(()=>{})
+  }
   expires=0;nextRenewAt=0;renewFailures=0;currentUrl=''
   player.removeEventListener('pause',onPause)
   player.removeEventListener('play',onPlay)
@@ -819,6 +1014,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    player.onloadedmetadata=()=>{
     if(disposed||revoked||version!==sequence||currentUrl!==expectedUrl)return
     player.playbackRate=rate
+    if(activeTrackEl?.track)activeTrackEl.track.mode='showing'
     if(resumeTime>0&&Number.isFinite(player.duration)&&resumeTime<player.duration){
      player.currentTime=resumeTime
      status.replaceChildren()
@@ -861,6 +1057,33 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  }))
  if(player instanceof HTMLVideoElement)player.poster=src('thumbnail')
  }
- body.append(status);tools.append(modes);void start()
+ if(kind==='video'){
+  if(canPiP())tools.append(btn('画中画|PiP|ピクチャインピクチャ',togglePiP,'outline','切换画中画（P）|Toggle Picture-in-Picture (P)|ピクチャインピクチャ切替（P）'))
+  const listCtrl=new AbortController()
+  subListCtrl=listCtrl
+  void api<{items?:SubtitleTrackItem[]}>(src('subtitles').slice(base.length),'GET',undefined,listCtrl.signal).then(res=>{
+   if(disposed||revoked||subListCtrl!==listCtrl||listCtrl.signal.aborted)return
+   const items=Array.isArray(res?.items)?res.items:[]
+   if(!items.length)return
+   subItems=items
+   const sel=h('select')
+   sel.name='subtitle'
+   sel.add(new Option(t('关闭字幕|Subtitles off|字幕オフ'),''))
+   for(const it of items){
+    const fmt=(it.format||'vtt').toUpperCase()
+    sel.add(new Option(it.label?`${it.label} (${fmt})`:`${it.name} (${fmt})`,it.id))
+   }
+   sel.value=''
+   sel.setAttribute('aria-label',t('外挂字幕|External subtitles|外部字幕'))
+   sel.onchange=()=>{void loadSubtitle(sel.value)}
+   subSelect=sel
+   tools.append(sel)
+  }).catch(e=>{
+   if(disposed||subListCtrl!==listCtrl||listCtrl.signal.aborted)return
+   if(isAuthLoss(e))stopOnAuthLoss(e)
+  }).finally(()=>{if(subListCtrl===listCtrl)subListCtrl=null})
+ }
+ tools.append(btn('快捷键|Shortcuts|ショートカット',openShortcutHelp,'outline','播放器快捷键说明（?）|Player keyboard shortcuts (?)|プレーヤーショートカット（?）'))
+ body.append(status,srLive);tools.append(modes);void start()
  return dispose
 }

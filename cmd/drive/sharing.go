@@ -879,7 +879,7 @@ func (c *request) public(p []string) any {
 	if c.method != "GET" {
 		bad()
 	}
-	if op != "" && op != "download" && op != "preview" && op != "playback" && op != "archive" {
+	if op != "" && op != "download" && op != "preview" && op != "playback" && op != "archive" && op != "subtitles" && op != "subtitle" {
 		bad()
 	}
 	if op == "download" && l.b("preview") {
@@ -896,9 +896,9 @@ func (c *request) public(p []string) any {
 	target := fallback(c.q("fileId"), fallback(c.q("parentId"), root))
 	f := require(c.one(`select id,name,kind,coalesce(size,0) size,updated "updatedAt",blob,pool,hash from tree where id=$1 and $2=any(ids) and not trashed`, target, root))
 	c.traffic(l, f, op)
-	if c.r.Method != "HEAD" {
+	if c.r.Method != "HEAD" && op != "subtitles" {
 		visitOp := fallback(op, "view")
-		if visitOp == "archive" {
+		if visitOp == "archive" || visitOp == "subtitle" {
 			visitOp = "preview"
 		}
 		c.recordVisit(l.s("id"), f.s("id"), f.s("name"), l.s("file_owner"), visitOp)
@@ -908,5 +908,8 @@ func (c *request) public(p []string) any {
 	}
 	c.link = l.s("id")
 	c.linkOwner = l.s("file_owner")
+	if op == "subtitles" || op == "subtitle" {
+		return c.publicSubtitles(f, root, op)
+	}
 	return c.stream(f, op, true)
 }

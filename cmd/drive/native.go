@@ -4,11 +4,35 @@ package main
 /*
 #cgo pkg-config: libpq libsodium
 #include <stdlib.h>
+#include <errno.h>
+#include <iconv.h>
 #include <libpq-fe.h>
 #include <sodium.h>
 static const char* state(PGresult *r){return PQresultErrorField(r, PG_DIAG_SQLSTATE);}
 static int hashpass(char* dst, char* p, size_t n){
  return crypto_pwhash_str_alg(dst,p,n,3,67108864,crypto_pwhash_ALG_ARGON2ID13);
+}
+static int iconv_to_utf8(const char* enc, const char* src, size_t srclen, char* dst, size_t dstcap, size_t* outlen){
+ iconv_t cd = iconv_open("UTF-8", enc);
+ if (cd == (iconv_t)-1) return -2;
+ char* inbuf = (char*)src;
+ size_t inleft = srclen;
+ char* outbuf = dst;
+ size_t outleft = dstcap;
+ while (inleft > 0) {
+  size_t r = iconv(cd, &inbuf, &inleft, &outbuf, &outleft);
+  if (r == (size_t)-1) {
+   int err = errno;
+   iconv_close(cd);
+   return err == E2BIG ? -3 : -1;
+  }
+ }
+ size_t r = iconv(cd, NULL, NULL, &outbuf, &outleft);
+ int err = errno;
+ iconv_close(cd);
+ if (r == (size_t)-1) return err == E2BIG ? -3 : -1;
+ *outlen = dstcap - outleft;
+ return 0;
 }
 */
 import "C"
@@ -47,6 +71,28 @@ func connect() *db {
 	return d
 }
 func (d *db) close() { C.PQfinish(d.conn) }
+
+func iconvDecodeToUTF8(enc string, raw []byte) (string, int) {
+	if len(raw) == 0 {
+		return "", 0
+	}
+	cEnc := C.CString(enc)
+	defer C.free(unsafe.Pointer(cEnc))
+	dst := make([]byte, len(raw)*4+16)
+	var outLen C.size_t
+	rc := C.iconv_to_utf8(
+		cEnc,
+		(*C.char)(unsafe.Pointer(&raw[0])),
+		C.size_t(len(raw)),
+		(*C.char)(unsafe.Pointer(&dst[0])),
+		C.size_t(len(dst)),
+		&outLen,
+	)
+	if rc != 0 {
+		return "", int(rc)
+	}
+	return string(dst[:int(outLen)]), 0
+}
 
 // Only the embedded migration has multiple statements. Runtime values always use parameters.
 func (d *db) rows(sql string, args ...any) []M {
