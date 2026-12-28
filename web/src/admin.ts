@@ -1881,7 +1881,7 @@ function records(key:string){
  })
  return div(ops,box)
 }
-function officialRepoCards(signal:AbortSignal){
+function officialRepoCards(signal?:AbortSignal){
  const host=div()
  const langs:PageLang[]=['zh','en','ja']
  const langLabels:Record<PageLang,string>={zh:'简体中文',en:'English',ja:'日本語'}
@@ -1923,7 +1923,7 @@ function officialRepoCards(signal:AbortSignal){
 
   const runAction=async(opPath:string,method:'POST'|'PATCH',body:Data,okMsg:string)=>{
    const next=await api<Data>(opPath,method,body,signal)
-   if(signal.aborted)return
+   if(signal?.aborted)return
    renderData(next,pagesMod)
    const ar=(next.actionResult&&typeof next.actionResult==='object'?next.actionResult:null) as Data|null
    if(ar?.deduped){
@@ -2232,12 +2232,12 @@ function officialRepoCards(signal:AbortSignal){
   wrapper.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   try{
    const [data,pagesMod]=await Promise.all([api<Data>('/admin/repo','GET',undefined,signal),lazyChunk(()=>import('./pages'))])
-   if(signal.aborted)return
+   if(signal?.aborted)return
    host.replaceChildren()
    renderData(data,pagesMod)
    wrapper.replaceChildren(host)
   }catch(e){
-   if(signal.aborted)return
+   if(signal?.aborted)return
    wrapper.replaceChildren(h('div','error',message(e)),btn(retry,()=>void init()))
   }
  }
