@@ -54,6 +54,8 @@ func (c *request) pools(p []string) any {
 			if p[2] == "retry" {
 				c.validateTranscodeRetry(job)
 			}
+		} else if s == "queued" && job.s("kind") == "probe" {
+			c.validateProbeRetry(job)
 		}
 		updated := require(c.one("update jobs set status=$2,updated=now(),error='' where id=$1 and status not in ('done','cancelled') returning *", key, s))
 		return c.enrichJob(updated)
@@ -311,25 +313,33 @@ func (d *db) enrichJobs(rows []M) []M {
 		poolMeta[p.s("id")] = p
 	}
 	hasTranscode := false
+	hasProbe := false
 	for _, j := range rows {
-		if j.s("kind") == "transcode" {
+		switch j.s("kind") {
+		case "transcode":
 			hasTranscode = true
-			break
+		case "probe":
+			hasProbe = true
 		}
 	}
 	var userNames map[string]string
 	var mediaCfg M
-	if hasTranscode {
+	if hasTranscode || hasProbe {
 		userNames = map[string]string{}
 		for _, u := range d.rows("select id,username from users") {
 			userNames[u.s("id")] = u.s("username")
 		}
+	}
+	if hasTranscode {
 		mediaCfg = d.settings("media")
 	}
 	for _, j := range rows {
-		if j.s("kind") == "transcode" {
+		switch j.s("kind") {
+		case "transcode":
 			d.fillTranscodeJob(j, userNames, mediaCfg)
-		} else {
+		case "probe":
+			d.fillProbeJob(j, userNames)
+		default:
 			d.fillJobProgress(j, poolMeta)
 		}
 	}
@@ -342,6 +352,10 @@ func (d *db) enrichJob(j M) M {
 	}
 	if j.s("kind") == "transcode" {
 		d.fillTranscodeJob(j, nil, nil)
+		return j
+	}
+	if j.s("kind") == "probe" {
+		d.fillProbeJob(j, nil)
 		return j
 	}
 	if j.s("kind") != "migrate" && j.s("kind") != "replicate" {

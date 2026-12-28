@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-var tables = []string{"settings", "site_assets", "users", "user_groups", "user_group_members", "identities", "pages", "page_versions", "page_builtin_state", "repo_sync_state", "about_snapshots", "history", "audit", "mail_logs", "notifications", "files", "blobs", "versions", "favorites", "recent", "shares", "links", "visits", "changes", "protocol_rules", "traffic"}
+var tables = []string{"settings", "site_assets", "users", "user_groups", "user_group_members", "identities", "pages", "page_versions", "page_builtin_state", "repo_sync_state", "about_snapshots", "history", "audit", "mail_logs", "notifications", "files", "blobs", "versions", "media_metadata", "favorites", "recent", "shares", "links", "visits", "changes", "protocol_rules", "traffic"}
 
 type snapshotRow struct {
 	Table string
@@ -514,6 +514,22 @@ func inspectSnapshotAssets(key string, insert func(snapshotRow), out string) (in
 			if !m.has("updated") || m["updated"] == nil || m.s("updated") == "" {
 				m["updated"] = time.Now().UTC().Format(time.RFC3339)
 			}
+		case "media_metadata":
+			for _, col := range []string{"container", "video_codec", "audio_codec"} {
+				if !m.has(col) || m[col] == nil {
+					m[col] = ""
+				}
+			}
+			for _, col := range []string{"duration_ms", "width", "height"} {
+				if !m.has(col) || m[col] == nil {
+					m[col] = int64(0)
+				}
+			}
+			for _, col := range []string{"audio_tracks", "subtitle_tracks"} {
+				if !m.has(col) || m[col] == nil {
+					m[col] = []any{}
+				}
+			}
 		case "about_snapshots":
 			if !m.has("commit_sha") || m["commit_sha"] == nil {
 				m["commit_sha"] = ""
@@ -591,6 +607,7 @@ func (d *db) restoreSnapshotWithRollback(key string) func() {
 	if d.one(`select id from users
 		union all select id from files
 		union all select id from blobs
+		union all select version_id from media_metadata
 		union all select id from packs
 		union all select blob from pack_entries
 		union all select blob from packed_staging

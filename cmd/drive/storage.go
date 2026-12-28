@@ -951,7 +951,8 @@ func (c *request) complete(u M) M {
 	if c.packSmall(pid, blob, f, n, sum) {
 		c.rows("insert into packed_staging(pool,blob) values($1,$2)", pid, blob)
 	}
-	c.version(file, blob)
+	verID := c.version(file, blob)
+	c.enqueueMediaProbe(file, verID, name, n)
 	c.rows("insert into upload_receipts(id,uid,size,file,version) select $1,$2,$3,id,version_id from tree where id=$4", blob, c.uid, n, file)
 	c.rows("delete from uploads where id=$1", blob)
 	c.quota(owner, 0)

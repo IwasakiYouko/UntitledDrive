@@ -833,7 +833,8 @@ func (c *request) processBatchedItem(d *db, packs map[string]*os.File, it *batch
 		must(f.Close())
 		syncPool(pid)
 	}
-	c.version(file, blob)
+	verID := c.version(file, blob)
+	c.enqueueMediaProbe(file, verID, name, n)
 	c.quota(owner, 0)
 	return clean(c.node(file, false))
 }

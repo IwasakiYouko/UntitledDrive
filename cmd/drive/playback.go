@@ -447,6 +447,8 @@ func videoWorker() {
 			defer func() { recover() }()
 			d := connect()
 			defer d.close()
+			for i := 0; i < 8 && runOneMediaProbeJob(d); i++ {
+			}
 			runOneTranscodeJob(d)
 		}()
 	}

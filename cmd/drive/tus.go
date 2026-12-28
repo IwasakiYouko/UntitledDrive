@@ -51,6 +51,7 @@ var storageMigrations = []storageMigrationStep{
 	{rev: 18, apply: func(d *db) { d.rows(linksThrottleMigration) }},
 	{rev: 19, apply: func(d *db) { d.rows(poolRulesMigration) }},
 	{rev: 20, apply: func(d *db) { d.rows(poolWeightModeMigration) }},
+	{rev: 21, apply: func(d *db) { d.rows(mediaMetaMigration) }},
 }
 
 func expectedStorageRevision() int64 {

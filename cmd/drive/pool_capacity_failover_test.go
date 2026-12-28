@@ -2750,16 +2750,16 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 			t.Fatalf("schemaMigrations[%d].rev=%d want %d", i, step.rev, i+1)
 		}
 	}
-	if expectedStorageRevision() != 20 {
-		t.Fatalf("expectedStorageRevision=%d want 20", expectedStorageRevision())
+	if expectedStorageRevision() != 21 {
+		t.Fatalf("expectedStorageRevision=%d want 21", expectedStorageRevision())
 	}
 	for i, step := range storageMigrations {
 		if step.rev != int64(i+1) {
 			t.Fatalf("storageMigrations[%d].rev=%d want %d", i, step.rev, i+1)
 		}
 	}
-	if !schemaLedgerComplete(M{"n": int64(20), "min_v": int64(1), "max_v": int64(20)}, 20) {
-		t.Fatal("exact 1..20 ledger must pass")
+	if !schemaLedgerComplete(M{"n": int64(21), "min_v": int64(1), "max_v": int64(21)}, 21) {
+		t.Fatal("exact 1..21 ledger must pass")
 	}
 	for _, badLedger := range []M{
 		nil,
@@ -2822,8 +2822,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		runStartupBootstrap(emptyState)
 		onStorageMigrationApply = nil
 
-		if len(applied) != 20 {
-			t.Fatalf("fresh DB expected 20 storage migrations applied, got %v", applied)
+		if len(applied) != 21 {
+			t.Fatalf("fresh DB expected 21 storage migrations applied, got %v", applied)
 		}
 		for i, rev := range applied {
 			if rev != int64(i+1) {
@@ -2839,7 +2839,7 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		if v := de.one("select array_agg(v order by v)::text v from schema_version").s("v"); v != "{1,2,3,4}" {
 			t.Fatalf("unexpected fresh schema_version: %s", v)
 		}
-		if v := de.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20}" {
+		if v := de.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21}" {
 			t.Fatalf("unexpected fresh storage_revision: %s", v)
 		}
 		if wm := de.one("select weight_mode from pools where id='default'").s("weight_mode"); wm != "auto" {
@@ -2860,8 +2860,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		facts := M(dbChk["facts"].(map[string]any))
 		if dbChk.s("status") != "pass" || dbChk.s("code") != "ok" ||
 			jsonInt64(t, facts, "schemaVersion") != 4 ||
-			jsonInt64(t, facts, "storageRevision") != 20 ||
-			jsonInt64(t, facts, "expectedStorageRevision") != 20 {
+			jsonInt64(t, facts, "storageRevision") != 21 ||
+			jsonInt64(t, facts, "expectedStorageRevision") != 21 {
 			t.Fatalf("unexpected database setup check: %v", dbChk)
 		}
 		if p, ok := catchProblem(func() {
@@ -3032,19 +3032,22 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		runStartupBootstrap(v3State)
 		onStorageMigrationApply = nil
 
-		if len(applied) != 17 {
-			t.Fatalf("v3->v20 retry expected 17 applied revisions (4..20), got %v", applied)
+		if len(applied) != 18 {
+			t.Fatalf("v3->v21 retry expected 18 applied revisions (4..21), got %v", applied)
 		}
 		for i, rev := range applied {
 			if rev != int64(i+4) {
-				t.Fatalf("v3->v20 upgrade order mismatch at %d: got %v", i, applied)
+				t.Fatalf("v3->v21 upgrade order mismatch at %d: got %v", i, applied)
 			}
 		}
 		if token != "" {
 			t.Fatal("populated upgraded instance must not issue a setup token")
 		}
-		if v := d3.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20}" {
+		if v := d3.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21}" {
 			t.Fatalf("unexpected upgraded storage_revision: %s", v)
+		}
+		if d3.one("select 1 x from information_schema.tables where table_schema='drive' and table_name='media_metadata'") == nil {
+			t.Fatal("v3->v21 upgrade must create drive.media_metadata")
 		}
 
 		// POOL-05 v20 upgrade compatibility: pre-existing stock pool preserves manual weight_mode without silent policy drift.

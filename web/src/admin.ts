@@ -359,6 +359,7 @@ function jobActionButtons(j:Data,onUpdated:()=>void):HTMLElement[]{
  if(!root()||['done','cancelled'].includes(String(j.status||'')))return out
  const item='/admin/jobs/'+id(String(j.id))
  const isTranscode=String(j.kind||'')==='transcode'
+ const isProbe=String(j.kind||'')==='probe'
  const labelFor=(op:string)=>{
   if(isTranscode){
    const baseLabel=statusName('transcode')+' · '+String(j.fileName||j.source||j.id)+(j.ownerUsername?'（'+String(j.ownerUsername)+'）':'')
@@ -366,6 +367,9 @@ function jobActionButtons(j:Data,onUpdated:()=>void):HTMLElement[]{
     return baseLabel+' — '+t('注意：此任务对应的是较早的历史版本，文件已有更新的当前版本；重试仅为该历史版本生成预览，不会替换当前版本的预览。|Note: this job targets an older historical version while a newer current version exists; retrying only prepares that historical version and will not replace the current version preview.|注意：このタスクは古い履歴バージョン向けです（新しい最新版があります）。再試行しても履歴バージョンのみに使われ、最新版のプレビューは置き換わりません。')
    }
    return baseLabel
+  }
+  if(isProbe){
+   return statusName('probe')+' · '+String(j.fileName||j.source||j.id)+(j.ownerUsername?'（'+String(j.ownerUsername)+'）':'')
   }
   const baseLabel=statusName(String(j.kind||''))+' · '+String(j.sourceName||j.source)+' → '+String(j.targetName||j.target)
   if(op==='retry'&&isPoolCapacityJobError(j.error)){
@@ -378,7 +382,7 @@ function jobActionButtons(j:Data,onUpdated:()=>void):HTMLElement[]{
   onUpdated()
   queueMicrotask(()=>toast(t(jobOpToast[op]||done)))
  }),cls)
- const allowQueue=!isTranscode||j.canRetry!==false
+ const allowQueue=(!isTranscode&&!isProbe)||j.canRetry!==false
  if(j.status==='failed'){
   if(allowQueue)out.push(act('重新排队重试|Retry job|再試行','retry','primary'))
  }else if(j.status==='paused'){
@@ -433,6 +437,37 @@ function transcodeJobProgress(j:Data){
     ?t('转码输出超出站点预览缓存上限，任务已中止并释放临时文件（原有缓存未受影响）。请在 A7 媒体设置调整缓存上限后重试。|Transcode output exceeded the site preview cache limit. Temporary files were cleaned up and existing cache was preserved. Adjust the cache limit in A7 Media settings before retrying.|変換出力がサイトのプレビューキャッシュ上限を超えたため中止し、一時ファイルを解放しました（既存キャッシュは保持されます）。A7 メディア設定で上限を調整してから再試行してください。')
     :String(j.error||t('视频转换失败|Video conversion failed|動画変換に失敗しました'))
   const errBox=h('p','error snapAlert',errText)
+  errBox.setAttribute('role','alert')
+  box.append(errBox)
+ }
+ return box
+}
+function probeJobProgress(j:Data){
+ if(String(j.kind||'')!=='probe')return null
+ const st=String(j.status||'')
+ const ss=String(j.sourceState||'missing')
+ const fileLabel=String(j.fileName||j.source||j.id)
+ const ownerPart=j.ownerUsername?'（'+String(j.ownerUsername)+'）':''
+ const parts:Child[]=[]
+ if(j.ownerUsername)parts.push(hint(t(labels.ownerUsername)+'：'+String(j.ownerUsername)))
+ if(j.versionId)parts.push(hint(t(labels.versionId)+'：'+String(j.versionId)))
+ if(ss==='historical'&&j.currentVersionId&&j.currentVersionId!==j.versionId){
+  parts.push(hint(t(labels.currentVersionId)+'：'+String(j.currentVersionId)))
+ }
+ if(j.updated)parts.push(hint(t(labels.updatedAt)+'：'+date(String(j.updated))))
+ const box=h('div','stack jobBox',
+  row(h('strong','wrap',statusName('probe')+'：'+fileLabel+ownerPart),jobBadge(st),transcodeSourceBadge(ss)),
+  parts.length?h('div','row poolFacts',...parts):null
+ )
+ if(ss==='trashed'){
+  box.append(hint('原文件当前位于回收站，无法继续或重试媒体探测；如需处理，请先还原原文件后再重试，或取消该任务。|The source file is in Trash and cannot be probed. Restore it before retrying, or cancel this job.|元ファイルがゴミ箱にあるため解析できません。復元してから再試行するか、このタスクを中止してください。'))
+ }else if(ss==='missing'){
+  box.append(hint(st==='done'||st==='cancelled'
+   ?'该探测任务原对应的文件版本现已移除（不会影响当前版本详情）。|The file version originally targeted by this probe job has since been removed (does not affect the current version).|この解析タスクが対象としていたバージョンは現在削除済みです（最新版の詳細には影響しません）。'
+   :'该探测任务对应的源文件版本已移除，无法继续或重试，可取消此旧任务。|The source version for this probe job was removed and cannot be retried; cancel this stale job.|元のバージョンは削除済みのため再試行できません。この古いタスクは中止してください。'))
+ }
+ if(st==='failed'){
+  const errBox=h('p','error snapAlert',String(j.error||t('媒体探测失败|Media probing failed|メディア解析に失敗しました')))
   errBox.setAttribute('role','alert')
   box.append(errBox)
  }
@@ -2728,7 +2763,7 @@ function records(key:string){
  const poolCapNote=key==='pools'?poolCapacityNotice(r):null
  const relatedJobs=key==='pools'?activePoolJobs.filter(j=>j.source===r.id||j.target===r.id).map(j=>poolJobProgress(j,true)):[]
  const poolRetireEl=key==='pools'&&r.retire&&typeof r.retire==='object'?retireReadinessBox(r,r.retire as Data):null
- const jobBlock=key==='jobs'?(r.kind==='transcode'?transcodeJobProgress(r):poolJobProgress(r,false)):null
+ const jobBlock=key==='jobs'?(r.kind==='transcode'?transcodeJobProgress(r):r.kind==='probe'?probeJobProgress(r):poolJobProgress(r,false)):null
  const cardEl=card(
   poolHead||(jobBlock?null:row(key==='users'&&userAvatar(r,'userAvatar'),h('strong','wrap',String(r.username||r.name||r.action||r.section||statusName(String(r.kind||''))||r.id)),hint(statusName(r.status||r.role||date(r.createdAt||r.created))),tag)),
   jobBlock,

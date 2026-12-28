@@ -12,11 +12,19 @@ export interface User extends Data {
   acceptedTermsVersion?:number; acceptedTermsAt?:string; acceptedTermsLang?:string
   linkPolicy?:LinkPolicy
 }
+export interface MediaTrackInfo {
+  codec?:string; channels?:number; language?:string; title?:string
+}
+export interface MediaInfo {
+  container?:string; videoCodec?:string; audioCodec?:string; durationMs?:number; width?:number; height?:number
+  audioTracks?:MediaTrackInfo[]; subtitleTracks?:MediaTrackInfo[]; probedAt?:string
+}
 export interface Entry extends Data {
   id:string; name:string; kind:'file'|'folder'; size:number; updatedAt:string
   parentId?:string; permission?:string; favorite?:boolean; shareRootId?:string; path?:string
   hash?:string; createdByName?:string; updatedByName?:string
   shareCount?:number; inheritedShare?:boolean; activeLinkCount?:number; sharedWithMe?:boolean; shareScope?:'root'|'inherited'
+  mediaInfo?:MediaInfo
 }
 export interface Listing {
   items:Entry[]; breadcrumbs?:Entry[]

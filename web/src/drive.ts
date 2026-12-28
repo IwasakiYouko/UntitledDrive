@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {
   api, post, patch, del, list, query, files, filePath, folder, id,
-  content, download, ApiError, type Entry, type Data, type Listing
+  content, download, ApiError, type Entry, type Data, type Listing, type MediaInfo, type MediaTrackInfo
 } from './api'
 import {
   h, div, row, card, btn, link, go, form, input, select,
@@ -19,6 +19,57 @@ const pickFiles=(parent:string)=>{void lazyChunk(()=>import('./upload')).then(m=
 const enqueueFiles=(parent:string,batch:File[])=>{void lazyChunk(()=>import('./upload')).then(m=>m.enqueue(parent,batch)).catch(fail)}
 const newFolder='新建文件夹|New folder|新規フォルダ',rename='重命名|Rename|名前変更',restore='还原|Restore|復元',purge='彻底删除|Delete forever|完全に削除',detail='详情|Details|詳細',shareText='分享|Share|共有',move='移动到|Move to|移動先',duplicate='复制到|Copy to|コピー先',activityLabel='活动|Activity|履歴'
 const readOnlyDirText='当前共享文件夹为只读，无法新建、上传或修改。|This shared folder is read-only; creating, uploading, and modifying are disabled.|この共有フォルダは読み取り専用のため、作成・アップロード・変更はできません。'
+function formatMediaDuration(ms:number):string{
+ if(!Number.isFinite(ms)||ms<=0)return ''
+ if(ms<1000)return (ms/1000).toFixed(1)+' '+t('秒|s|秒')
+ const total=Math.round(ms/1000)
+ const hrs=Math.floor(total/3600)
+ const mins=Math.floor((total%3600)/60)
+ const secs=total%60
+ const pad=(n:number)=>String(n).padStart(2,'0')
+ return hrs>0?`${hrs}:${pad(mins)}:${pad(secs)}`:`${mins}:${pad(secs)}`
+}
+function formatMediaTracks(tracks:MediaTrackInfo[]|undefined,kind:'audio'|'subtitle'):string{
+ if(!Array.isArray(tracks)||!tracks.length)return ''
+ const l=lang()
+ const parts=tracks.slice(0,4).map(tr=>{
+  const segs:string[]=[]
+  if(tr.codec)segs.push(String(tr.codec))
+  if(kind==='audio'&&typeof tr.channels==='number'&&tr.channels>0){
+   segs.push(l==='en'?`${tr.channels} ch`:l==='ja'?`${tr.channels} ch`:`${tr.channels} 声道`)
+  }
+  if(tr.language)segs.push(String(tr.language))
+  if(tr.title)segs.push(String(tr.title))
+  return segs.join(' · ')
+ }).filter(Boolean)
+ const head=l==='en'?`${tracks.length} track(s)`:l==='ja'?`${tracks.length} トラック`:`${tracks.length} 轨`
+ if(!parts.length)return head
+ const more=tracks.length>4?(l==='en'?` (+${tracks.length-4} more)`:l==='ja'?`（他 ${tracks.length-4} 件）`:` 等共 ${tracks.length} 轨`):''
+ return `${head}（${parts.join(', ')}${more}）`
+}
+function mediaInfoFacts(m?:MediaInfo):Data|null{
+ if(!m||typeof m!=='object')return null
+ const res:Data={}
+ if(typeof m.width==='number'&&typeof m.height==='number'&&m.width>0&&m.height>0){
+  res.mediaResolution=`${Math.round(m.width)} × ${Math.round(m.height)}`
+ }
+ if(typeof m.durationMs==='number'&&m.durationMs>0){
+  const dur=formatMediaDuration(m.durationMs)
+  if(dur)res.mediaDuration=dur
+ }
+ if(typeof m.container==='string'&&m.container.trim()){
+  res.mediaContainer=m.container.trim()
+ }
+ const codecParts:string[]=[]
+ if(typeof m.videoCodec==='string'&&m.videoCodec.trim())codecParts.push(m.videoCodec.trim())
+ if(typeof m.audioCodec==='string'&&m.audioCodec.trim())codecParts.push(m.audioCodec.trim())
+ if(codecParts.length)res.mediaCodecs=codecParts.join(' / ')
+ const aud=formatMediaTracks(m.audioTracks,'audio')
+ if(aud)res.mediaAudioTracks=aud
+ const sub=formatMediaTracks(m.subtitleTracks,'subtitle')
+ if(sub)res.mediaSubtitleTracks=sub
+ return Object.keys(res).length?res:null
+}
 const openFolder=(key='')=>go('files/'+id(key))
 function named(label:string,value:string,fn:(name:string)=>unknown){
  const e=input('name','text',value)
@@ -774,6 +825,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   ):null
   const reloadPane=()=>{detailCache.delete(key);detailLoadingKey='';loadDetail(target);renderPane()}
   const extraSections:HTMLElement[]=[]
+  if(!trash&&target.kind==='file'){
+   const mFacts=mediaInfoFacts(enriched?.mediaInfo)
+   if(mFacts){
+    extraSections.push(h('section','stack detailSection',
+     row(h('strong','',t('媒体信息|Media info|メディア情報'))),
+     facts(mFacts)
+    ))
+   }
+  }
   if(!trash&&target.kind==='file'){
    const verList=bundle?.versions
    const verCount=verList?` (${verList.length})`:''

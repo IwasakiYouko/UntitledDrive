@@ -163,10 +163,12 @@ func (c *request) newNode(owner, parent, name, kind string) string {
 	c.change(owner, file, "create")
 	return file
 }
-func (c *request) version(file, blob string) {
-	c.rows("insert into versions(id,file,blob,author) values($1,$2,$3,$4)", id(), file, blob, c.uid)
+func (c *request) version(file, blob string) string {
+	vid := id()
+	c.rows("insert into versions(id,file,blob,author) values($1,$2,$3,$4)", vid, file, blob, c.uid)
 	c.rows("update files set updated=clock_timestamp() where id=$1", file)
 	c.rows("delete from versions where id in (select id from versions where file=$1 order by seq desc offset $2)", file, c.settings("storage").n("maxVersions"))
+	return vid
 }
 func (d *db) quota(uid string, extra int64) {
 	u := d.user(uid)
@@ -728,9 +730,21 @@ func (c *request) fileDetail(id string) M {
 	isOwner := f.s("ownerId") == c.uid
 	scope := f.s("scope")
 	kind := f.s("kind")
+	verID := f.s("versionId")
+	blobID := f.s("blob")
 	node := clean(f)
 	if kind != "file" {
 		delete(node, "hash")
+	} else if verID != "" && blobID != "" {
+		if mm := c.one(`select container,video_codec "videoCodec",audio_codec "audioCodec",
+			duration_ms "durationMs",width,height,audio_tracks "audioTracks",
+			subtitle_tracks "subtitleTracks",probed_at "probedAt"
+			from media_metadata
+			where version_id=$1 and file_id=$2 and blob_id=$3`, verID, id, blobID); mm != nil {
+			if info := formatMediaMetadataForAPI(mm); info != nil {
+				node["mediaInfo"] = info
+			}
+		}
 	}
 	if actors := c.one(`select
 		coalesce(nullif(cu.display_name,''),cu.username,'') "createdByName",
@@ -1161,7 +1175,8 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 				if srcBlob == "" {
 					bad()
 				}
-				c.version(overwriteTarget, srcBlob)
+				newVer := c.version(overwriteTarget, srcBlob)
+				c.copyMediaMetadata(f.s("versionId"), overwriteTarget, newVer, srcBlob)
 				c.quota(destOwner, 0)
 				c.change(destOwner, overwriteTarget, "overwrite")
 				node := clean(c.node(overwriteTarget, false))
@@ -1183,7 +1198,7 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 				c.quota(destOwner, subSize)
 			}
 			c.change(owner, file, act)
-			files := c.rows("select id,parent,name,kind,blob from tree where $1=any(ids) and not trashed order by cardinality(ids)", file)
+			files := c.rows("select id,parent,name,kind,blob,version_id from tree where $1=any(ids) and not trashed order by cardinality(ids)", file)
 			mapping := map[string]string{}
 			for _, v := range files {
 				par, n := mapping[v.s("parent")], v.s("name")
@@ -1193,7 +1208,8 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 				x := c.newNode(destOwner, par, n, v.s("kind"))
 				mapping[v.s("id")] = x
 				if v.s("blob") != "" {
-					c.version(x, v.s("blob"))
+					newVer := c.version(x, v.s("blob"))
+					c.copyMediaMetadata(v.s("version_id"), x, newVer, v.s("blob"))
 				}
 			}
 			file = mapping[file]
@@ -1239,7 +1255,8 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 					}
 				}
 			}
-			c.version(overwriteTarget, srcBlob)
+			newVer := c.version(overwriteTarget, srcBlob)
+			c.copyMediaMetadata(f.s("versionId"), overwriteTarget, newVer, srcBlob)
 			c.change(owner, file, act)
 			c.rows("delete from files where id=$1", file)
 			c.quota(owner, 0)
@@ -1315,7 +1332,8 @@ func (c *request) versions(file, version, op string) any {
 	writable(f)
 	v := require(c.one("select blob from versions where file=$1 and id=$2", file, version))
 	if c.method == "POST" && op == "restore" {
-		c.version(file, v.s("blob"))
+		newVer := c.version(file, v.s("blob"))
+		c.copyMediaMetadata(version, file, newVer, v.s("blob"))
 		c.quota(f.s("ownerId"), 0)
 	} else if c.method == "DELETE" && version != f.s("versionId") {
 		c.rows("delete from versions where id=$1", version)

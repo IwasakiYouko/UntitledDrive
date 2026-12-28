@@ -601,11 +601,23 @@ func commandWithTmpDir(ctx context.Context, tmpDir, bin string, args ...string) 
 	cmd.Env = env
 	return cmd
 }
-func probeMedia(ctx context.Context, src string) M {
-	cmd := command(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,mp3,flac,wav,aac,ogg,avi,mpegts", "-show_entries", "stream=codec_type,codec_name,width,height,channels:format=duration,format_name", "-of", "json", src)
+func runFFprobe(ctx context.Context, src string, background bool) M {
+	args := []string{"-v", "error", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,mp3,flac,wav,aac,ogg,avi,mpegts", "-show_entries", "stream=codec_type,codec_name,width,height,channels:stream_tags=language,title:format=duration,format_name", "-of", "json", src}
+	var cmd *exec.Cmd
+	if background {
+		if _, err := exec.LookPath("nice"); err == nil {
+			cmd = command(ctx, "nice", append([]string{"-n", "19", "ffprobe"}, args...)...)
+		}
+	}
+	if cmd == nil {
+		cmd = command(ctx, "ffprobe", args...)
+	}
 	var out bytes.Buffer
 	cmd.Stdout = &boundedWriter{&out, 1 << 20}
 	if cmd.Run() != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			fail(504, "probe_timeout", "媒体探测超时（30 秒）")
+		}
 		fail(415, "probe", "无法识别媒体或未安装 ffprobe")
 	}
 	var info M
@@ -613,6 +625,12 @@ func probeMedia(ctx context.Context, src string) M {
 		bad()
 	}
 	return info
+}
+func probeMedia(ctx context.Context, src string) M {
+	return runFFprobe(ctx, src, false)
+}
+func probeMediaBackground(ctx context.Context, src string) M {
+	return runFFprobe(ctx, src, true)
 }
 func codecs(info M) (video, audio string) {
 	streams, _ := info["streams"].([]any)
