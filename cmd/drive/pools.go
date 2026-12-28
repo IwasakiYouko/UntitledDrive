@@ -671,6 +671,11 @@ func failPoolUnavailableReason(ev *poolEval) {
 	}
 }
 
+var (
+	removeJobTmpFn = func(rel string) error { return bulk.Remove(rel) }
+	syncJobPoolFn  = syncPool
+)
+
 // inspectLocalPoolBlob inspects bulk/<pid>/<blob> without following symlinks.
 // Returns exists=false when absent; otherwise reports whether it is a regular file
 // and whether its exact byte size and full SHA-256 match (expectedSize, expectedHash).
@@ -839,8 +844,15 @@ func (d *db) runJob() {
 		tmp := dest + "/" + id()
 		f, e := bulk.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 		must(e)
-		defer f.Close()
-		defer bulk.Remove(tmp)
+		tmpRemoved := false
+		defer func() {
+			if f != nil {
+				_ = f.Close()
+			}
+			if !tmpRemoved {
+				_ = bulk.Remove(tmp)
+			}
+		}()
 		copied, e := io.Copy(f, src)
 		must(e)
 		if copied != b.n("size") {
@@ -855,6 +867,8 @@ func (d *db) runJob() {
 		if hashed != b.n("size") || fmt.Sprintf("%x", h.Sum(nil)) != b.s("hash") {
 			fail(500, "corrupt", "目标副本校验失败")
 		}
+		must(f.Close())
+		f = nil
 		if hasReplica {
 			st, statErr := bulk.Lstat(dest + "/" + blob)
 			if statErr == nil && !st.Mode().IsRegular() {
@@ -862,7 +876,9 @@ func (d *db) runJob() {
 			}
 			existedBefore := statErr == nil
 			must(bulk.Rename(tmp, dest+"/"+blob))
+			tmpRemoved = true
 			installedNew = !existedBefore
+			syncJobPoolFn(dest)
 		} else {
 			if linkErr := bulk.Link(tmp, dest+"/"+blob); linkErr == nil {
 				installedNew = true
@@ -874,8 +890,13 @@ func (d *db) runJob() {
 			} else {
 				must(linkErr)
 			}
+			syncJobPoolFn(dest)
+			if rmErr := removeJobTmpFn(tmp); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				must(rmErr)
+			}
+			tmpRemoved = true
+			syncJobPoolFn(dest)
 		}
-		syncPool(dest)
 	}
 	if j.s("kind") == "migrate" {
 		d.rows("delete from replicas where blob=$1 and pool=$2", blob, dest)

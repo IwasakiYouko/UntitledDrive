@@ -3,11 +3,13 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -1968,10 +1970,75 @@ func TestLocalCrossPoolMigratePreCommitInterruptAndRetry(t *testing.T) {
 		return nil
 	}
 
-	// 1. Interruption window: runJob writes verified blob1 onto local dstPool, then DB rolls back BEFORE COMMIT.
+	assertDstCleanAndSingleLink := func(stage string, expectedBlobs ...string) {
+		t.Helper()
+		want := map[string]bool{".drive": true}
+		for _, id := range expectedBlobs {
+			want[id] = true
+		}
+		ents, err := os.ReadDir(filepath.Join(bulkRoot, dstPool))
+		if err != nil {
+			t.Fatalf("%s ReadDir dstPool: %v", stage, err)
+		}
+		if len(ents) != len(want) {
+			names := make([]string, 0, len(ents))
+			for _, e := range ents {
+				names = append(names, e.Name())
+			}
+			t.Fatalf("%s unexpected entries in dstPool (residual tmp link?): got=%v want=%v", stage, names, want)
+		}
+		for _, e := range ents {
+			if !want[e.Name()] {
+				t.Fatalf("%s unexpected file %q in dstPool", stage, e.Name())
+			}
+		}
+		for _, id := range expectedBlobs {
+			p := filepath.Join(bulkRoot, dstPool, id)
+			fi, err := os.Lstat(p)
+			if err != nil {
+				t.Fatalf("%s Lstat %s: %v", stage, p, err)
+			}
+			st, ok := fi.Sys().(*syscall.Stat_t)
+			if !ok {
+				t.Fatalf("%s expected *syscall.Stat_t on %s", stage, p)
+			}
+			if st.Nlink != 1 {
+				t.Fatalf("%s expected nlink=1 on %s (no residual temp hard link), got nlink=%d", stage, p, st.Nlink)
+			}
+		}
+	}
+
+	// 1. Interruption window: runJob writes verified blob1 onto local dstPool (sync link -> checked remove tmp -> sync dir),
+	// then DB rolls back BEFORE COMMIT.
+	savedRemoveTmp, savedSyncPool := removeJobTmpFn, syncJobPoolFn
+	defer func() {
+		removeJobTmpFn, syncJobPoolFn = savedRemoveTmp, savedSyncPool
+	}()
+	var step1Ops []string
+	var step1RemovedTmp string
+	removeJobTmpFn = func(rel string) error {
+		step1Ops = append(step1Ops, "remove")
+		step1RemovedTmp = rel
+		return savedRemoveTmp(rel)
+	}
+	syncJobPoolFn = func(pid string) {
+		if pid == dstPool {
+			step1Ops = append(step1Ops, "sync")
+		}
+		savedSyncPool(pid)
+	}
 	d.rows("begin")
 	d.runJob()
 	d.rows("rollback")
+	removeJobTmpFn, syncJobPoolFn = savedRemoveTmp, savedSyncPool
+
+	if len(step1Ops) != 3 || step1Ops[0] != "sync" || step1Ops[1] != "remove" || step1Ops[2] != "sync" {
+		t.Fatalf("expected fresh link durability order [sync remove sync], got %v", step1Ops)
+	}
+	if !strings.HasPrefix(step1RemovedTmp, dstPool+"/") || step1RemovedTmp == dstPool+"/"+blob1 {
+		t.Fatalf("unexpected temp path removed during step1: %q", step1RemovedTmp)
+	}
+	assertDstCleanAndSingleLink("after step1 pre-commit interrupt", blob1)
 
 	dstPath1 := filepath.Join(bulkRoot, dstPool, blob1)
 	origDstInfo1, err := os.Stat(dstPath1)
@@ -2093,10 +2160,30 @@ func TestLocalCrossPoolMigratePreCommitInterruptAndRetry(t *testing.T) {
 		t.Fatalf("symlink target must remain untouched: err=%v got=%q", err, string(got))
 	}
 
-	// 5. Clear obstructing symlink and retry same job -> completes cleanly with exact 4096 B billing and intact downloads.
+	// 5. Clear obstructing symlink; first verify a temp-unlink error fails cleanly without committing residual hard link,
+	// then retry same job -> completes cleanly with nlink=1, zero leftover temp entries, exact 4096 B billing and intact downloads.
 	if err := os.Remove(dstPath2); err != nil {
 		t.Fatal(err)
 	}
+	if ret := callDrive("POST", "/api/v1/admin/jobs/"+jobID+"/retry", superCookie, strings.NewReader("{}"), jsonHdr); ret.Code != 200 {
+		t.Fatalf("retry before tmp-unlink failure check: %d %s", ret.Code, ret.Body.String())
+	}
+	removeJobTmpFn = func(rel string) error {
+		return errors.New("simulated temp hardlink unlink failure")
+	}
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+	removeJobTmpFn = savedRemoveTmp
+
+	if jRmFail := findJob(); jRmFail.s("status") != "failed" || jRmFail.n("done") != 1 || jRmFail.n("trackedObjects") != 1 {
+		t.Fatalf("temp hardlink unlink failure must fail job without committing blob2: %v", jRmFail)
+	}
+	if p := d.one("select pool from blobs where id=$1", blob2).s("pool"); p != srcPool || !d.verifyBlob(srcPool, blob2, hash2, int64(len(payload2))) {
+		t.Fatalf("source blob2 must stay intact on srcPool after temp unlink failure, pool=%s", p)
+	}
+	assertDstCleanAndSingleLink("after tmp-unlink failure rollback", blob1)
+
 	if ret := callDrive("POST", "/api/v1/admin/jobs/"+jobID+"/retry", superCookie, strings.NewReader("{}"), jsonHdr); ret.Code != 200 {
 		t.Fatalf("final retry: %d %s", ret.Code, ret.Body.String())
 	}
@@ -2106,6 +2193,8 @@ func TestLocalCrossPoolMigratePreCommitInterruptAndRetry(t *testing.T) {
 	d.rows("begin")
 	d.runJob()
 	d.rows("commit")
+
+	assertDstCleanAndSingleLink("after final migration completion", blob1, blob2)
 
 	if jDone := findJob(); jDone.s("status") != "done" || jDone.n("done") != 2 || jDone.n("trackedObjects") != 2 || jDone.n("remaining") != 0 {
 		t.Fatalf("expected completed migration without double-counting: %v", jDone)
