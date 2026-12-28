@@ -263,6 +263,7 @@ type request struct {
 	after                              func()
 	rollback                           []func()
 	onCommit                           []func()
+	onExit                             []func()
 	packs                              map[string]*os.File
 }
 
@@ -292,6 +293,11 @@ func serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	c := &request{r: r, w: w, method: r.Method, path: strings.TrimPrefix(r.URL.Path, "/api/v1"), data: M{}, status: 200}
+	defer func() {
+		for i := len(c.onExit) - 1; i >= 0; i-- {
+			c.onExit[i]()
+		}
+	}()
 	defer func() {
 		if x := recover(); x != nil {
 			for _, f := range c.rollback {

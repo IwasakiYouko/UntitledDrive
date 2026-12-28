@@ -7147,11 +7147,12 @@ func TestUserLinkExceptionsAndBundleThrottling(t *testing.T) {
 	mkFile(cookieUser, dirID, "alpha.bin", payload1)
 	mkFile(cookieUser, subDirID, "说明.txt", payload2)
 
-	// Enable share link speed limit = 160 KiB/s (~48 KiB ZIP takes ~280-350ms cleanly in CI without flakiness).
+	// Enable share link speed limit = 160 KiB/s (~49.5 KiB ZIP takes ~305ms cleanly in CI without flakiness).
+	const limitBytesPerSec int64 = 163840
 	linksVer = decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil)).n("version")
 	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
-		`{"version":%d,"values":{"defaultDays":7,"maxDays":20,"allowPermanent":false,"remindDays":1,"bytesPerSecond":163840,"monthlyBytes":0}}`,
-		linksVer)), jsonHdr); r.Code != 200 {
+		`{"version":%d,"values":{"defaultDays":7,"maxDays":20,"allowPermanent":false,"remindDays":1,"bytesPerSecond":%d,"monthlyBytes":0}}`,
+		linksVer, limitBytesPerSec)), jsonHdr); r.Code != 200 {
 		t.Fatalf("set bytesPerSecond failed: %d %s", r.Code, r.Body.String())
 	}
 
@@ -7164,32 +7165,45 @@ func TestUserLinkExceptionsAndBundleThrottling(t *testing.T) {
 	if zipRec.Code != 200 || zipRec.Header().Get("Content-Type") != "application/zip" {
 		t.Fatalf("public folder bundle expected 200 zip, got %d ct=%q body=%q", zipRec.Code, zipRec.Header().Get("Content-Type"), zipRec.Body.String())
 	}
-	if elapsed < 180*time.Millisecond {
-		t.Fatalf("expected throttled folder bundle (~300ms at 160 KiB/s), finished too fast in %v", elapsed)
+	zipBytes := zipRec.Body.Len()
+	if zipBytes <= len(payload1)+len(payload2) {
+		t.Fatalf("expected streamed ZIP size > raw payload bytes (%d), got %d", len(payload1)+len(payload2), zipBytes)
 	}
-	zr, err := zip.NewReader(bytes.NewReader(zipRec.Body.Bytes()), int64(zipRec.Body.Len()))
-	if err != nil {
-		t.Fatalf("invalid streamed ZIP archive: %v", err)
+	measuredRate := float64(zipBytes) / elapsed.Seconds()
+	expectedDur := time.Duration(float64(zipBytes) / float64(limitBytesPerSec) * float64(time.Second))
+	t.Logf("throttled ZIP output: bytes=%d elapsed=%v expected=%v measuredRate=%.1f B/s limit=%d B/s", zipBytes, elapsed, expectedDur, measuredRate, limitBytesPerSec)
+	if measuredRate > float64(limitBytesPerSec)*1.05 || elapsed < expectedDur*85/100 {
+		t.Fatalf("throttled ZIP output exceeded configured limit: bytes=%d elapsed=%v measuredRate=%.1f B/s limit=%d B/s", zipBytes, elapsed, measuredRate, limitBytesPerSec)
 	}
-	gotFiles := map[string][]byte{}
-	for _, zf := range zr.File {
-		if strings.HasSuffix(zf.Name, "/") {
-			continue
-		}
-		rc, err := zf.Open()
+	if measuredRate < float64(limitBytesPerSec)*0.25 {
+		t.Fatalf("throttled ZIP output stalled far below expected rate: bytes=%d elapsed=%v measuredRate=%.1f B/s limit=%d B/s", zipBytes, elapsed, measuredRate, limitBytesPerSec)
+	}
+	assertValidFolderZIP := func(body []byte, label string) {
+		zr, err := zip.NewReader(bytes.NewReader(body), int64(len(body)))
 		if err != nil {
-			t.Fatalf("open zip entry %s: %v", zf.Name, err)
+			t.Fatalf("%s: invalid streamed ZIP archive: %v", label, err)
 		}
-		data, err := io.ReadAll(rc)
-		rc.Close()
-		if err != nil {
-			t.Fatalf("read zip entry %s: %v", zf.Name, err)
+		gotFiles := map[string][]byte{}
+		for _, zf := range zr.File {
+			if strings.HasSuffix(zf.Name, "/") {
+				continue
+			}
+			rc, err := zf.Open()
+			if err != nil {
+				t.Fatalf("%s: open zip entry %s: %v", label, zf.Name, err)
+			}
+			data, err := io.ReadAll(rc)
+			rc.Close()
+			if err != nil {
+				t.Fatalf("%s: read zip entry %s: %v", label, zf.Name, err)
+			}
+			gotFiles[zf.Name] = data
 		}
-		gotFiles[zf.Name] = data
+		if !bytes.Equal(gotFiles["中文资料包/alpha.bin"], payload1) || !bytes.Equal(gotFiles["中文资料包/子目录/说明.txt"], payload2) {
+			t.Fatalf("%s: unexpected ZIP entries or content: keys=%d", label, len(gotFiles))
+		}
 	}
-	if !bytes.Equal(gotFiles["中文资料包/alpha.bin"], payload1) || !bytes.Equal(gotFiles["中文资料包/子目录/说明.txt"], payload2) {
-		t.Fatalf("unexpected ZIP entries or content: keys=%v", len(gotFiles))
-	}
+	assertValidFolderZIP(zipRec.Body.Bytes(), "throttled public bundle")
 	if d.one("select downloads from links where id=$1", lid).n("downloads") != 1 {
 		t.Fatal("public folder bundle download must charge maxDownloads exactly once")
 	}
@@ -7197,50 +7211,85 @@ func TestUserLinkExceptionsAndBundleThrottling(t *testing.T) {
 		t.Fatalf("expected traffic billing >= payload bytes, got %d", billed)
 	}
 
-	// 7. Bundle size/count preflight limit returns 413 without starting stream or leaking slot.
-	origMaxFiles := maxBundleFiles
+	// 7. Verify B1.20 LNK-09 default preflight caps (100,000 files / 50 GB) and both 413 rejection paths without leaking slots.
+	if maxBundleFiles != 100000 || maxBundleBytes != 50*1000*1000*1000 {
+		t.Fatalf("unexpected default bundle limits: files=%d bytes=%d", maxBundleFiles, maxBundleBytes)
+	}
+	origMaxFiles, origMaxBytes := maxBundleFiles, maxBundleBytes
 	maxBundleFiles = 1
-	overRec := callDrive("GET", "/api/v1/files/"+dirID+"/download", cookieUser, nil, nil)
+	overFilesRec := callDrive("GET", "/api/v1/files/"+dirID+"/download", cookieUser, nil, nil)
 	maxBundleFiles = origMaxFiles
-	if overRec.Code != 413 {
-		t.Fatalf("exceeding maxBundleFiles expected 413, got %d %s", overRec.Code, overRec.Body.String())
+	if overFilesRec.Code != 413 {
+		t.Fatalf("exceeding maxBundleFiles expected 413, got %d %s", overFilesRec.Code, overFilesRec.Body.String())
+	}
+	maxBundleBytes = 1024
+	overBytesRec := callDrive("GET", "/api/v1/files/"+dirID+"/download", cookieUser, nil, nil)
+	maxBundleBytes = origMaxBytes
+	if overBytesRec.Code != 413 {
+		t.Fatalf("exceeding maxBundleBytes expected 413, got %d %s", overBytesRec.Code, overBytesRec.Body.String())
 	}
 
-	// 8. Mid-stream client cancel aborts promptly and immediately releases bundle slot; concurrent per-requester slot returns 503 busy until released.
-	origWait := bundleQueueWait
-	bundleQueueWait = 80 * time.Millisecond
-	defer func() { bundleQueueWait = origWait }()
-
-	// Slow down speed to 8 KiB/s so we deterministically cancel mid-stream.
-	linksVer = decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil)).n("version")
-	if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
-		`{"version":%d,"values":{"defaultDays":7,"maxDays":20,"allowPermanent":false,"remindDays":1,"bytesPerSecond":8192,"monthlyBytes":0}}`,
-		linksVer)), jsonHdr); r.Code != 200 {
-		t.Fatalf("set slow bytesPerSecond failed: %d", r.Code)
+	// 8. Mid-stream cancel aborts promptly, emits no valid Central Directory, immediately releases slot,
+	//    allows the SAME requester to re-acquire cleanly, and enforces global cap 3 + release for 4th requester.
+	setSpeed := func(bps int64) {
+		v := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil)).n("version")
+		if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
+			`{"version":%d,"values":{"defaultDays":7,"maxDays":20,"allowPermanent":false,"remindDays":1,"bytesPerSecond":%d,"monthlyBytes":0}}`,
+			v, bps)), jsonHdr); r.Code != 200 {
+			t.Fatalf("set bytesPerSecond=%d failed: %d %s", bps, r.Code, r.Body.String())
+		}
+	}
+	waitBundleActive := func(want int) {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			bundleMu.Lock()
+			got := bundleActive
+			bundleMu.Unlock()
+			if got == want {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		bundleMu.Lock()
+		got := bundleActive
+		bundleMu.Unlock()
+		t.Fatalf("timed out waiting for bundleActive=%d (got %d)", want, got)
+	}
+	startSlowPublic := func(linkTok string) (context.CancelFunc, *httptest.ResponseRecorder, <-chan struct{}) {
+		ctx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest("GET", "http://127.0.0.1:8080/api/v1/public/"+linkTok+"/download", nil).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			serve(rec, req)
+		}()
+		return cancel, rec, done
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	reqSlow := httptest.NewRequest("GET", "http://127.0.0.1:8080/api/v1/public/"+tok+"/download", nil).WithContext(ctx)
-	recSlow := httptest.NewRecorder()
-	doneCh := make(chan struct{})
-	go func() {
-		defer close(doneCh)
-		serve(recSlow, reqSlow)
-	}()
-	time.Sleep(120 * time.Millisecond)
-	// Same visitor second concurrent bundle hits per-requester limit (503 busy).
+	// 8a. Per-requester cap (1): concurrent duplicate returns 503 busy without charging downloads; cancel releases slot for SAME visitor.
+	setSpeed(8192)
+	cancel1, recSlow, done1 := startSlowPublic(tok)
+	waitBundleActive(1)
 	busyRec := callDrive("GET", "/api/v1/public/"+tok+"/download", "", nil, nil)
-	if busyRec.Code != 503 {
-		cancel()
-		<-doneCh
-		t.Fatalf("concurrent second bundle for same visitor expected 503 busy, got %d %s", busyRec.Code, busyRec.Body.String())
+	if busyRec.Code != 503 || busyRec.Header().Get("Retry-After") != "5" {
+		cancel1()
+		<-done1
+		t.Fatalf("concurrent second bundle for same visitor expected 503 + Retry-After:5, got %d ra=%q body=%s", busyRec.Code, busyRec.Header().Get("Retry-After"), busyRec.Body.String())
 	}
-	// Cancel slow stream -> must abort quickly and release slot so next download succeeds immediately.
-	cancel()
+	if dlCount := d.one("select downloads from links where id=$1", lid).n("downloads"); dlCount != 2 {
+		cancel1()
+		<-done1
+		t.Fatalf("rejected 503 bundle must roll back maxDownloads charge (expected 2, got %d)", dlCount)
+	}
+	cancel1()
 	select {
-	case <-doneCh:
+	case <-done1:
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancelled throttled bundle did not abort promptly")
+	}
+	if _, err := zip.NewReader(bytes.NewReader(recSlow.Body.Bytes()), int64(recSlow.Body.Len())); err == nil {
+		t.Fatal("aborted ZIP stream must not emit a valid Central Directory")
 	}
 	bundleMu.Lock()
 	leakedActive := bundleActive
@@ -7249,9 +7298,70 @@ func TestUserLinkExceptionsAndBundleThrottling(t *testing.T) {
 	if leakedActive != 0 || leakedKeys != 0 {
 		t.Fatalf("bundle concurrency slot leaked after cancel: active=%d keys=%d", leakedActive, leakedKeys)
 	}
-	// Authenticated user bundle download succeeds cleanly right after abort release.
-	okAfter := callDrive("GET", "/api/v1/files/"+dirID+"/download", cookieUser, nil, nil)
-	if okAfter.Code != 200 {
-		t.Fatalf("authenticated folder bundle after cancel expected 200, got %d", okAfter.Code)
+	// Re-acquire the exact SAME public visitor key immediately after cancel -> 200 valid ZIP, downloads advances to 3.
+	setSpeed(0)
+	reacqSame := callDrive("GET", "/api/v1/public/"+tok+"/download", "", nil, nil)
+	if reacqSame.Code != 200 {
+		t.Fatalf("same public visitor re-acquiring bundle slot after cancel expected 200, got %d %s", reacqSame.Code, reacqSame.Body.String())
+	}
+	assertValidFolderZIP(reacqSame.Body.Bytes(), "same visitor re-acquired bundle")
+	if dlCount := d.one("select downloads from links where id=$1", lid).n("downloads"); dlCount != 3 {
+		t.Fatalf("re-acquired public bundle expected downloads=3, got %d", dlCount)
+	}
+
+	// 8b. Global concurrency cap (3): 3 distinct slow bundles saturate global limit -> 4th distinct requester gets 503 -> cancel 1 -> 4th re-acquires 200.
+	setSpeed(8192)
+	mkLinkTok := func() string {
+		r := callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, dirID)), jsonHdr)
+		if r.Code != 200 {
+			t.Fatalf("create link for global bundle test failed: %d %s", r.Code, r.Body.String())
+		}
+		return decodeJSON(t, r).s("token")
+	}
+	cA, _, dA := startSlowPublic(mkLinkTok())
+	cB, _, dB := startSlowPublic(mkLinkTok())
+	cC, _, dC := startSlowPublic(mkLinkTok())
+	defer func() {
+		cA()
+		cB()
+		cC()
+		<-dA
+		<-dB
+		<-dC
+	}()
+	waitBundleActive(3)
+
+	fourthBusy := callDrive("GET", "/api/v1/files/"+dirID+"/download", cookieUser, nil, nil)
+	if fourthBusy.Code != 503 || fourthBusy.Header().Get("Retry-After") != "5" {
+		t.Fatalf("4th global concurrent bundle expected 503 busy, got %d ra=%q body=%s", fourthBusy.Code, fourthBusy.Header().Get("Retry-After"), fourthBusy.Body.String())
+	}
+	cA()
+	select {
+	case <-dA:
+	case <-time.After(2 * time.Second):
+		t.Fatal("1st of 3 global slow bundles did not abort promptly")
+	}
+	waitBundleActive(2)
+	fourthOK := callDrive("GET", "/api/v1/files/"+dirID+"/download", cookieUser, nil, nil)
+	if fourthOK.Code != 200 {
+		t.Fatalf("4th requester after 1 global slot release expected 200, got %d %s", fourthOK.Code, fourthOK.Body.String())
+	}
+	assertValidFolderZIP(fourthOK.Body.Bytes(), "4th requester after global slot release")
+	cB()
+	cC()
+	for _, ch := range []<-chan struct{}{dB, dC} {
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("remaining global slow bundle did not abort promptly")
+		}
+	}
+	waitBundleActive(0)
+	bundleMu.Lock()
+	leakedActive = bundleActive
+	leakedKeys = len(bundleByKey)
+	bundleMu.Unlock()
+	if leakedActive != 0 || leakedKeys != 0 {
+		t.Fatalf("bundle slots leaked after global saturation test: active=%d keys=%d", leakedActive, leakedKeys)
 	}
 }

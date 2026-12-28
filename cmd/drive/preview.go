@@ -41,62 +41,41 @@ var (
 	thumbFFmpeg           = runThumbnailFFmpeg
 
 	maxBundleFiles          int64 = 100000
-	maxBundleBytes          int64 = 50 << 30
+	maxBundleBytes          int64 = 50 * 1000 * 1000 * 1000
 	bundleGlobalLimit             = 3
 	bundlePerRequesterLimit       = 1
-	bundleQueueWait               = 30 * time.Second
-	errBundleBusy                 = errors.New("bundle concurrency limit reached")
 
 	bundleMu     sync.Mutex
 	bundleActive = 0
 	bundleByKey  = map[string]int{}
-	bundleWake   = make(chan struct{})
 )
 
-func acquireBundleSlot(ctx context.Context, key string) (func(), error) {
-	deadline := time.Now().Add(bundleQueueWait)
-	for {
-		bundleMu.Lock()
-		if bundleActive < bundleGlobalLimit && bundleByKey[key] < bundlePerRequesterLimit {
-			bundleActive++
-			bundleByKey[key]++
-			bundleMu.Unlock()
-			var once sync.Once
-			return func() {
-				once.Do(func() {
-					bundleMu.Lock()
-					if bundleActive > 0 {
-						bundleActive--
-					}
-					if bundleByKey[key] <= 1 {
-						delete(bundleByKey, key)
-					} else {
-						bundleByKey[key]--
-					}
-					close(bundleWake)
-					bundleWake = make(chan struct{})
-					bundleMu.Unlock()
-				})
-			}, nil
-		}
-		wakeCh := bundleWake
+// tryAcquireBundleSlot enforces LNK-09's default concurrency caps (1 per user/visitor, 3 global)
+// non-blockingly so a full queue never stalls an open PostgreSQL transaction or links row lock.
+func tryAcquireBundleSlot(key string) (func(), bool) {
+	bundleMu.Lock()
+	if bundleActive >= bundleGlobalLimit || bundleByKey[key] >= bundlePerRequesterLimit {
 		bundleMu.Unlock()
-
-		rem := time.Until(deadline)
-		if rem <= 0 {
-			return nil, errBundleBusy
-		}
-		timer := time.NewTimer(rem)
-		select {
-		case <-wakeCh:
-			timer.Stop()
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
-		case <-timer.C:
-			return nil, errBundleBusy
-		}
+		return nil, false
 	}
+	bundleActive++
+	bundleByKey[key]++
+	bundleMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			bundleMu.Lock()
+			if bundleActive > 0 {
+				bundleActive--
+			}
+			if bundleByKey[key] <= 1 {
+				delete(bundleByKey, key)
+			} else {
+				bundleByKey[key]--
+			}
+			bundleMu.Unlock()
+		})
+	}, true
 }
 
 func (c *request) copyBundleFile(w io.Writer, m M) (err error) {
@@ -636,7 +615,7 @@ func (c *request) bundle(f M) any {
 			fileCount++
 			totalBytes += m.n("size")
 			if fileCount > maxBundleFiles || totalBytes > maxBundleBytes {
-				fail(413, "too_large", "打包下载超出单次文件数或总大小上限（默认最多 10 万个文件且不超过 50 GiB），请分批下载")
+				fail(413, "too_large", "打包下载超出单次文件数或总大小上限（默认最多 10 万个文件且不超过 50 GB），请分批下载")
 			}
 		}
 	}
@@ -652,20 +631,20 @@ func (c *request) bundle(f M) any {
 			src.Close()
 		}
 	}
+	if c.r != nil && c.r.Context().Err() != nil {
+		c.after = func() {}
+		return nil
+	}
 	reqKey := "user:" + c.uid
 	if c.link != "" {
 		reqKey = "link:" + c.link + ":" + c.shareVisitorKey()
 	}
-	release, err := acquireBundleSlot(c.r.Context(), reqKey)
-	if err != nil {
-		if errors.Is(err, errBundleBusy) {
-			c.w.Header().Set("Retry-After", "5")
-			fail(503, "busy", "当前打包下载并发已满（每用户 1 个、全站 3 个），请稍后重试")
-		}
-		c.after = func() {}
-		return nil
+	release, ok := tryAcquireBundleSlot(reqKey)
+	if !ok {
+		c.w.Header().Set("Retry-After", "5")
+		fail(503, "busy", "当前打包下载并发已满（每用户 1 个、全站 3 个），请稍后重试")
 	}
-	c.rollback = append(c.rollback, release)
+	c.onExit = append(c.onExit, release)
 	c.w.Header().Set("Content-Type", "application/zip")
 	c.w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": f.s("name") + ".zip"}))
 	c.after = func() {
