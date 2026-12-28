@@ -733,6 +733,8 @@ export function branding(values:Data){
 }
 const clamp=(v:number,min:number,max:number)=>Math.max(min,Math.min(max,v))
 const assetTypes=['image/png','image/jpeg','image/webp']
+let cropSeq=0
+let pendingCropFocusKey='',pendingCropFocusAt=0
 export interface SquareCropOptions{
  title:string
  circular?:boolean
@@ -747,6 +749,7 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
  const ctx=canvas.getContext('2d')
  if(!ctx){bitmap.close();return Promise.reject(Error(t('当前浏览器不支持图片裁剪预览|Image crop preview is unavailable in this browser.|このブラウザではトリミングプレビューを利用できません。')))}
  return new Promise(resolve=>{
+  const seq=++cropSeq
   const baseSide=Math.min(bitmap.width,bitmap.height)
   let zoom=1,offX=0,offY=0,dragging=false,dragPointerId:number|null=null,dragX=0,dragY=0
   let settled=false,released=false,saved=false,saving=false
@@ -757,10 +760,24 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
    release()
    resolve(ok)
   }
+  const helpNote=hint('支持单指点击按钮、滑块或键盘方向键/+/-/0 调整，无需拖拽或双指缩放；确认后才会保存，取消或失败均保留原图。|Adjust using single-tap buttons, slider, or keyboard arrows/+/-/0 without dragging or pinching. Only confirming saves; cancelling or errors keep the existing image.|ボタン・スライダー・キーボードの矢印/+/-/0でドラッグやピンチなしに調整できます。確定時のみ保存され、中止や失敗時は元の画像が保持されます。')
+  helpNote.id='crop-help-'+seq
+  const status=hint('')
+  status.id='crop-status-'+seq
+  const srLive=h('span','srOnly')
+  srLive.setAttribute('aria-live','polite')
+  srLive.setAttribute('aria-atomic','true')
+  const announce=(text:string)=>{
+   srLive.textContent=''
+   queueMicrotask(()=>{if(!settled)srLive.textContent=text})
+  }
   canvas.width=previewSize;canvas.height=previewSize
   canvas.tabIndex=0
   canvas.setAttribute('role','img')
-  canvas.setAttribute('aria-label',t('方形裁剪预览，可用方向键平移（Shift 微调）、加减键缩放、0 键复位|Square crop preview. Use arrow keys to pan (Shift for fine steps), + or - to zoom, 0 to reset.|正方形トリミングプレビュー。矢印キーで移動（Shiftで微調整）、+/-で拡大縮小、0でリセットできます。'))
+  canvas.setAttribute('aria-label',t(opts.circular
+   ?'圆形裁剪预览，可用方向键平移（Shift 微调）、加减键缩放、0 键复位|Circular crop preview. Use arrow keys to pan (Shift for fine steps), + or - to zoom, 0 to reset.|円形トリミングプレビュー。矢印キーで移動（Shiftで微調整）、+/-で拡大縮小、0でリセットできます。'
+   :'方形裁剪预览，可用方向键平移（Shift 微调）、加减键缩放、0 键复位|Square crop preview. Use arrow keys to pan (Shift for fine steps), + or - to zoom, 0 to reset.|正方形トリミングプレビュー。矢印キーで移動（Shiftで微調整）、+/-で拡大縮小、0でリセットできます。'))
+  canvas.setAttribute('aria-describedby',`${helpNote.id} ${status.id}`)
   const frame=h('div','cropFrame'+(opts.circular?' circle':''),canvas)
   const miniTargets:Array<{canvas:HTMLCanvasElement;ctx:CanvasRenderingContext2D;size:number}>=[]
   let miniStrip:HTMLElement|null=null
@@ -774,8 +791,6 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
     miniStrip.append(h('div','brandMiniItem',c,h('small','muted',t(label))))
    }
   }
-  const status=hint('')
-  status.setAttribute('aria-live','polite')
   const err=h('div','error');err.role='alert'
   const slider=input('zoom','range','100')
   slider.min='100';slider.max='300';slider.step='10'
@@ -786,7 +801,7 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
    offX=clamp(offX,-maxX,maxX);offY=clamp(offY,-maxY,maxY)
    return {cropSide,maxX,maxY,sx:(bitmap.width-cropSide)/2+offX,sy:(bitmap.height-cropSide)/2+offY}
   }
-  const render=()=>{
+  const render=(note='')=>{
    if(released)return
    const {cropSide,maxX,maxY,sx,sy}=metrics()
    ctx.clearRect(0,0,previewSize,previewSize)
@@ -795,19 +810,51 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
     m.ctx.clearRect(0,0,m.size,m.size)
     m.ctx.drawImage(bitmap,sx,sy,cropSide,cropSide,0,0,m.size,m.size)
    }
-   slider.value=String(Math.round(zoom*100))
+   const pct=Math.round(zoom*100)
+   slider.value=String(pct)
+   slider.setAttribute('aria-valuetext',pct+'%')
    const px=maxX>0?Math.round((offX/maxX)*100):0
    const py=maxY>0?Math.round((offY/maxY)*100):0
-   status.textContent=Math.round(zoom*100)+'% · '+t('水平|Horizontal|水平')+' '+px+'% · '+t('垂直|Vertical|垂直')+' '+py+'%'
+   const baseStatus=pct+'% · '+t('水平|Horizontal|水平')+' '+px+'% · '+t('垂直|Vertical|垂直')+' '+py+'%'
+   status.textContent=note?`${baseStatus} · ${note}`:baseStatus
+   return status.textContent
   }
   const panBy=(dxRatio:number,dyRatio:number)=>{
    if(released||saving)return
    const {cropSide}=metrics()
-   offX+=dxRatio*cropSide;offY+=dyRatio*cropSide;err.textContent='';render()
+   const prevX=offX,prevY=offY
+   offX+=dxRatio*cropSide;offY+=dyRatio*cropSide;err.textContent=''
+   const after=metrics()
+   let note=''
+   if((dxRatio!==0&&after.maxX===0)||(dyRatio!==0&&after.maxY===0)){
+    note=t('当前方向已显示完整画面，请先放大后再平移|Full frame shown on this axis; zoom in first to pan|この方向は全体表示中です。先に拡大してから移動してください')
+   }else if(after.maxX>0&&dxRatio!==0&&Math.abs(offX-prevX)<1e-6){
+    note=t(dxRatio<0?'已到达左边缘|Reached left edge|左端に到達しました':'已到达右边缘|Reached right edge|右端に到達しました')
+   }else if(after.maxY>0&&dyRatio!==0&&Math.abs(offY-prevY)<1e-6){
+    note=t(dyRatio<0?'已到达上边缘|Reached top edge|上端に到達しました':'已到达下边缘|Reached bottom edge|下端に到達しました')
+   }
+   const text=render(note)
+   if(text)announce(text)
   }
-  const zoomTo=(next:number)=>{if(released||saving)return;zoom=clamp(Math.round(next*10)/10,1,3);err.textContent='';render()}
-  const reset=()=>{if(released||saving)return;zoom=1;offX=0;offY=0;err.textContent='';render()}
-  slider.oninput=()=>zoomTo(Number(slider.value)/100)
+  const zoomTo=(next:number,silent=false)=>{
+   if(released||saving)return
+   const clamped=clamp(Math.round(next*10)/10,1,3)
+   const hitLimit=Math.abs(clamped-zoom)<1e-6
+   let note=''
+   if(hitLimit&&next<1)note=t('已到达最小缩放 100%|Already at minimum zoom (100%)|最小拡大率（100%）です')
+   else if(hitLimit&&next>3)note=t('已到达最大缩放 300%|Already at maximum zoom (300%)|最大拡大率（300%）です')
+   zoom=clamped;err.textContent=''
+   const text=render(note)
+   if(!silent&&text)announce(text)
+  }
+  const reset=()=>{
+   if(released||saving)return
+   zoom=1;offX=0;offY=0;err.textContent=''
+   const text=render(t('已复位|Reset|リセットしました'))
+   if(text)announce(text)
+  }
+  slider.oninput=()=>zoomTo(Number(slider.value)/100,true)
+  slider.onchange=()=>{const text=render();if(text)announce(text)}
   canvas.addEventListener('pointerdown',e=>{
    if(!e.isPrimary||released||saving)return
    dragging=true;dragPointerId=e.pointerId;dragX=e.clientX;dragY=e.clientY
@@ -836,29 +883,34 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
    else if(e.key==='-'||e.key==='_'){e.preventDefault();zoomTo(zoom-0.2)}
    else if(e.key==='0'||e.key==='Home'){e.preventDefault();reset()}
   })
-  const panBar=h('div','row cropPad',
-   btn('←',()=>panBy(-0.1,0),'outline icon','向左平移|Pan left|左へ移動'),
-   btn('↑',()=>panBy(0,-0.1),'outline icon','向上平移|Pan up|上へ移動'),
-   btn('↓',()=>panBy(0,0.1),'outline icon','向下平移|Pan down|下へ移動'),
-   btn('→',()=>panBy(0.1,0),'outline icon','向右平移|Pan right|右へ移動'),
-   btn('复位|Reset|リセット',reset,'outline')
-  )
-  const zoomBar=h('div','row cropZoom',
-   btn('−',()=>zoomTo(zoom-0.2),'outline icon','缩小|Zoom out|縮小'),
-   slider,
-   btn('+',()=>zoomTo(zoom+0.2),'outline icon','放大|Zoom in|拡大')
-  )
+  const panLeft=btn('←',()=>panBy(-0.1,0),'outline icon','向左平移|Pan left|左へ移動')
+  const panUp=btn('↑',()=>panBy(0,-0.1),'outline icon','向上平移|Pan up|上へ移動')
+  const panDown=btn('↓',()=>panBy(0,0.1),'outline icon','向下平移|Pan down|下へ移動')
+  const panRight=btn('→',()=>panBy(0.1,0),'outline icon','向右平移|Pan right|右へ移動')
+  const resetBtn=btn('复位|Reset|リセット',reset,'outline')
+  const panBar=h('div','row cropPad',panLeft,panUp,panDown,panRight,resetBtn)
+  panBar.setAttribute('role','group')
+  panBar.setAttribute('aria-label',t('平移位置|Pan position|位置を移動'))
+  const zoomOutBtn=btn('−',()=>zoomTo(zoom-0.2),'outline icon','缩小|Zoom out|縮小')
+  const zoomInBtn=btn('+',()=>zoomTo(zoom+0.2),'outline icon','放大|Zoom in|拡大')
+  const zoomBar=h('div','row cropZoom',zoomOutBtn,slider,zoomInBtn)
+  zoomBar.setAttribute('role','group')
+  zoomBar.setAttribute('aria-label',t('缩放控制|Zoom controls|拡大・縮小'))
   let dialog:HTMLDialogElement
   const cancelBtn=btn('取消|Cancel|キャンセル',()=>{if(!saving)dialog.close()},'outline')
+  const editControls=[panLeft,panUp,panDown,panRight,resetBtn,zoomOutBtn,zoomInBtn]
   const setSaving=(busy:boolean)=>{
    saving=busy
    cancelBtn.disabled=busy
+   slider.disabled=busy
+   for(const b of editControls)b.disabled=busy
    const closeBtn=dialog.querySelector<HTMLButtonElement>('.end.icon')
    if(closeBtn)closeBtn.disabled=busy
   }
   const confirmBtn=btn('确认并保存|Confirm and save|確定して保存',async()=>{
    if(released||saving)return
    setSaving(true);err.textContent=''
+   announce(t('正在保存裁剪后的图片…|Saving cropped image…|トリミングした画像を保存中…'))
    try{
     const {cropSide,sx,sy}=metrics()
     const out=h('canvas');out.width=outSize;out.height=outSize
@@ -878,12 +930,12 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
     setSaving(false)
    }
   },'primary')
-  dialog=modal(
-   opts.title,
-   hint('支持单指点击按钮、滑块或键盘方向键/+/-/0 调整，无需拖拽；确认后才会保存，取消或失败均保留原图。|Use buttons, slider, or keyboard arrows/+/-/0 without dragging. Only confirming saves; cancelling or errors keep the existing image.|ボタン、スライダー、またはキーボードの矢印/+/-/0で調整できます。確定時のみ保存され、中止や失敗時は元の画像が保持されます。'),
-   frame,miniStrip,status,zoomBar,panBar,err,row(cancelBtn,confirmBtn)
-  )
+  const actionsRow=h('div','row cropActions',cancelBtn,confirmBtn)
+  const controlsStack=h('div','cropControls stack',miniStrip,status,zoomBar,panBar,err,actionsRow)
+  const cropBody=h('div','cropBody stack',frame,controlsStack)
+  dialog=modal(opts.title,helpNote,cropBody,srLive)
   dialog.classList.add('cropDialog')
+  dialog.dataset.customFocus='1'
   dialog.addEventListener('cancel',e=>{if(saving)e.preventDefault()})
   const onAbort=()=>{saved=false;release();if(dialog.open)dialog.close();finish(false)}
   signal?.addEventListener('abort',onAbort,{once:true})
@@ -892,7 +944,7 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
    finish(saved)
   },{once:true})
   render()
-  canvas.focus()
+  canvas.focus({preventScroll:true})
  })
 }
 export function attachImageCropPicker(opts:{
@@ -905,7 +957,17 @@ export function attachImageCropPicker(opts:{
  onSaved?:()=>Promise<void>
  signal?:AbortSignal
 }){
- if(opts.triggerKey)opts.trigger.dataset.cropTrigger=opts.triggerKey
+ if(opts.triggerKey){
+  opts.trigger.dataset.cropTrigger=opts.triggerKey
+  if(pendingCropFocusKey===opts.triggerKey&&Date.now()-pendingCropFocusAt<5000){
+   pendingCropFocusKey=''
+   queueMicrotask(()=>{
+    if(!opts.signal?.aborted&&opts.trigger.isConnected&&!document.querySelector('dialog[open]')){
+     opts.trigger.focus({preventScroll:true})
+    }
+   })
+  }
+ }
  const file=input('','file')
  file.accept='image/png,image/jpeg,image/webp'
  file.className='srOnly'
@@ -925,16 +987,25 @@ export function attachImageCropPicker(opts:{
    if(bitmap.width<=0||bitmap.height<=0||bitmap.width>8000||bitmap.height>8000||bitmap.width*bitmap.height>24000000)throw Error(t('图片尺寸不能超过 8000×8000 像素|Image dimensions must not exceed 8000×8000 px.|画像サイズは 8000×8000 ピクセル以下にしてください。'))
    const picked=bitmap;bitmap=null
    saved=await openSquareCropper(picked,{title:opts.title,circular:opts.circular,showSitePreviews:opts.showSitePreviews,onConfirm:opts.onConfirm},opts.signal)
-   if(saved&&opts.onSaved)await opts.onSaved()
+   if(saved&&opts.onSaved){
+    if(opts.triggerKey){pendingCropFocusKey=opts.triggerKey;pendingCropFocusAt=Date.now()}
+    await opts.onSaved()
+   }
   }catch(e){
    if(bitmap)bitmap.close()
+   if(opts.triggerKey&&pendingCropFocusKey===opts.triggerKey)pendingCropFocusKey=''
    fail(e)
   }finally{
    busy=false
    file.value=''
    if(!document.querySelector('dialog[open]')){
-    if(opts.trigger.isConnected)opts.trigger.focus()
-    else if(saved&&opts.triggerKey)document.querySelector<HTMLElement>('[data-crop-trigger="'+opts.triggerKey+'"]')?.focus()
+    if(opts.trigger.isConnected){
+     if(opts.triggerKey&&pendingCropFocusKey===opts.triggerKey)pendingCropFocusKey=''
+     opts.trigger.focus({preventScroll:true})
+    }else if(saved&&opts.triggerKey){
+     const next=document.querySelector<HTMLElement>('[data-crop-trigger="'+opts.triggerKey+'"]')
+     if(next){pendingCropFocusKey='';next.focus({preventScroll:true})}
+    }
    }
   }
  }
