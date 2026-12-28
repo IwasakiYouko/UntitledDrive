@@ -9091,3 +9091,235 @@ func TestTrashRestoreAndPurgeStaleConfirm(t *testing.T) {
 		t.Fatalf("legacy f3 expected permanently deleted")
 	}
 }
+
+type sseFlushErrWriter struct {
+	header        http.Header
+	deadlineCalls []time.Time
+	flushErr      error
+}
+
+func (w *sseFlushErrWriter) Header() http.Header         { return w.header }
+func (w *sseFlushErrWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *sseFlushErrWriter) WriteHeader(int)             {}
+func (w *sseFlushErrWriter) Flush()                      {}
+func (w *sseFlushErrWriter) FlushError() error           { return w.flushErr }
+func (w *sseFlushErrWriter) SetWriteDeadline(t time.Time) error {
+	w.deadlineCalls = append(w.deadlineCalls, t)
+	return nil
+}
+
+func TestFileTreeSlowDeviceBackpressureAndRecovery(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	// 1. Direct verification: writeSSEEvent applies & clears per-write deadline and propagates FlushError (never silently swallows stalled/broken socket errors).
+	fwFail := &sseFlushErrWriter{header: http.Header{}, flushErr: os.ErrDeadlineExceeded}
+	if writeSSEEvent(fwFail, fwFail, notifEvent{event: "files", data: `{"type":"sync"}`}) {
+		t.Fatal("writeSSEEvent must return false when FlushError fails/times out")
+	}
+	if len(fwFail.deadlineCalls) != 2 || fwFail.deadlineCalls[0].IsZero() || !fwFail.deadlineCalls[1].IsZero() {
+		t.Fatalf("expected set+clear write deadline calls on failure, got %v", fwFail.deadlineCalls)
+	}
+	fwOK := &sseFlushErrWriter{header: http.Header{}}
+	if !writeSSEEvent(fwOK, fwOK, notifEvent{event: "files", data: `{"type":"sync"}`}) {
+		t.Fatal("writeSSEEvent expected true when FlushError succeeds")
+	}
+	if len(fwOK.deadlineCalls) != 2 || fwOK.deadlineCalls[0].IsZero() || !fwOK.deadlineCalls[1].IsZero() {
+		t.Fatalf("expected set+clear write deadline calls on success, got %v", fwOK.deadlineCalls)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(serve))
+	defer srv.Close()
+	t.Setenv("DRIVE_ORIGIN", srv.URL)
+
+	setWriteHook := func(fn func(sub *notifSubscriber, ev notifEvent)) {
+		notifStreamWriteHookMu.Lock()
+		notifStreamWriteHook = fn
+		notifStreamWriteHookMu.Unlock()
+	}
+	defer setWriteHook(nil)
+
+	cookieA1 := seedUserSession(d, "sd-a", "user", 64<<20)
+	tokA2 := id()
+	sidA2 := id()
+	d.rows("insert into sessions(id,digest,uid,method,agent,expires) values($1,$2,'sd-a','password','device-2',now()+interval '1 hour')", sidA2, digest(tokA2))
+	cookieA2 := seal(tokA2)
+	sidA1 := d.one("select id from sessions where uid='sd-a' and id<>$1", sidA2).s("id")
+
+	cookieB := seedUserSession(d, "sd-b", "user", 64<<20)
+	d.rows("update users set email='sd-a@example.test',verified=true where id='sd-a'")
+	d.rows("update users set email='sd-b@example.test',verified=true where id='sd-b'")
+	d.rows("delete from changes")
+
+	mkFolder := func(cookie, parentID, name string) string {
+		rec := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parentID, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("create folder %q failed: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+
+	sharedID := mkFolder(cookieA1, "", "sd-shared")
+	if r := callDrive("POST", "/api/v1/shares", cookieA1, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"sd-b@example.test","permission":"write"}`, sharedID)), jsonHdr); r.Code != 200 {
+		t.Fatalf("share A->B failed: %d %s", r.Code, r.Body.String())
+	}
+
+	// Open 3 concurrent streams: slow Device A1 (same user), healthy Device A2 (same user), healthy Device B (sharee).
+	chA1, _, cancelA1 := startSSEClient(t, srv.URL, "/api/v1/notifications/stream?files=1", cookieA1, "")
+	defer cancelA1()
+	readyA1, ok := readSSEFrame(t, chA1, 3*time.Second)
+	if !ok || readyA1.event != "ready" {
+		t.Fatalf("expected ready for A1, got ok=%v frame=%+v", ok, readyA1)
+	}
+	a1Cursor := M(decode([]byte(readyA1.data)).(map[string]any)).s("latestChangeId")
+
+	chA2, _, cancelA2 := startSSEClient(t, srv.URL, "/api/v1/notifications/stream?files=1", cookieA2, "")
+	defer cancelA2()
+	if f, ok := readSSEFrame(t, chA2, 3*time.Second); !ok || f.event != "ready" {
+		t.Fatalf("expected ready for A2, got ok=%v frame=%+v", ok, f)
+	}
+
+	chB, _, cancelB := startSSEClient(t, srv.URL, "/api/v1/notifications/stream?files=1", cookieB, "")
+	defer cancelB()
+	if f, ok := readSSEFrame(t, chB, 3*time.Second); !ok || f.event != "ready" {
+		t.Fatalf("expected ready for B, got ok=%v frame=%+v", ok, f)
+	}
+
+	// 2. Stall ONLY Device A1; verify Device A2 (same account) and Device B keep receiving live updates without blocking, and A1 backlog stays O(1).
+	releaseA1 := make(chan struct{})
+	var closeA1Once sync.Once
+	closeA1 := func() { closeA1Once.Do(func() { close(releaseA1) }) }
+	defer closeA1()
+
+	a1Stalled := make(chan struct{})
+	var a1Once sync.Once
+	var stalledSub *notifSubscriber
+	setWriteHook(func(sub *notifSubscriber, ev notifEvent) {
+		if sub.sid == sidA1 && ev.event == "files" {
+			entered := false
+			a1Once.Do(func() {
+				entered = true
+				stalledSub = sub
+				close(a1Stalled)
+			})
+			if entered {
+				<-releaseA1
+			}
+		}
+	})
+
+	mkFolder(cookieA2, sharedID, "sd-trigger")
+	select {
+	case <-a1Stalled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for A1 to stall in write hook")
+	}
+	// Healthy devices A2 and B receive trigger immediately while A1 is blocked.
+	if ev, ok := readSSEFrame(t, chA2, 2*time.Second); !ok || ev.event != "files" {
+		t.Fatalf("healthy A2 blocked by stalled A1 on trigger: ok=%v frame=%+v", ok, ev)
+	}
+	if ev, ok := readSSEFrame(t, chB, 2*time.Second); !ok || ev.event != "files" {
+		t.Fatalf("healthy B blocked by stalled A1 on trigger: ok=%v frame=%+v", ok, ev)
+	}
+
+	// Commit 6 more writes while A1 remains completely stalled; A2 and B must receive all updates live.
+	const burstN = 6
+	for i := 1; i <= burstN; i++ {
+		mkFolder(cookieA2, sharedID, fmt.Sprintf("sd-live-%d", i))
+		if ev, ok := readSSEFrame(t, chA2, 2*time.Second); !ok || ev.event != "files" {
+			t.Fatalf("healthy A2 stalled at write %d while A1 paused: ok=%v frame=%+v", i, ok, ev)
+		}
+		if ev, ok := readSSEFrame(t, chB, 2*time.Second); !ok || ev.event != "files" {
+			t.Fatalf("healthy B stalled at write %d while A1 paused: ok=%v frame=%+v", i, ok, ev)
+		}
+	}
+
+	// Inspect A1's pending slot: bounded single coalesced changeSignal holding all 6 burst changes.
+	var pending changeSignal
+	var hasPending bool
+	stalledSub.mu.Lock()
+	if stalledSub.filesPending != nil {
+		pending = *stalledSub.filesPending
+		hasPending = true
+	}
+	stalledSub.mu.Unlock()
+	if !hasPending || pending.coalesced != burstN {
+		t.Fatalf("stalled A1 expected single O(1) bounded slot with coalesced=%d, got has=%v %+v", burstN, hasPending, pending)
+	}
+	latestBeforeResume := decodeJSON(t, callDrive("GET", "/api/v1/changes?after=0", cookieA1, nil, nil)).s("latest")
+	if strconv.FormatInt(pending.changeID, 10) != latestBeforeResume {
+		t.Fatalf("stalled A1 slot cursor mismatch: slot=%d latest=%s", pending.changeID, latestBeforeResume)
+	}
+
+	// 3. Resume A1 on same connection: receives trigger + 1 coalesced frame (bounded), catches up to latest state.
+	setWriteHook(nil)
+	closeA1()
+	if ev, ok := readSSEFrame(t, chA1, 3*time.Second); !ok || ev.event != "files" {
+		t.Fatalf("resumed A1 expected trigger frame, got ok=%v frame=%+v", ok, ev)
+	}
+	a1Coal, ok := readSSEFrame(t, chA1, 3*time.Second)
+	if !ok || a1Coal.event != "files" {
+		t.Fatalf("resumed A1 expected 1 coalesced frame, got ok=%v frame=%+v", ok, a1Coal)
+	}
+	a1CoalMap := M(decode([]byte(a1Coal.data)).(map[string]any))
+	if a1CoalMap.n("coalesced") != burstN || a1CoalMap.s("latestChangeId") != latestBeforeResume {
+		t.Fatalf("resumed A1 coalesced payload mismatch: want coalesced=%d cursor=%s got %v", burstN, latestBeforeResume, a1CoalMap)
+	}
+	if extra, got := readSSEFrame(t, chA1, 150*time.Millisecond); got {
+		t.Fatalf("resumed A1 received uncoalesced extra frame: %+v", extra)
+	}
+	a1Catchup := decodeJSON(t, callDrive("GET", "/api/v1/changes?after="+url.QueryEscape(a1Cursor), cookieA1, nil, nil))
+	if a1Catchup.s("cursor") != latestBeforeResume || len(a1Catchup["items"].([]any)) < burstN+1 {
+		t.Fatalf("resumed A1 ordered catch-up mismatch: %v", a1Catchup)
+	}
+	a1Cursor = a1Catchup.s("cursor")
+
+	// 4. Disconnect A1 cleanly, verify hub unsubscribes A1 without affecting A2, commit offline writes, reconnect A1 with afterChange -> catches up to exact final tree.
+	cancelA1()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		notifHub.mu.Lock()
+		cnt := len(notifHub.byUser["sd-a"])
+		notifHub.mu.Unlock()
+		if cnt == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	notifHub.mu.Lock()
+	afterDropCnt := len(notifHub.byUser["sd-a"])
+	notifHub.mu.Unlock()
+	if afterDropCnt != 1 {
+		t.Fatalf("expected disconnected A1 unsubscribed leaving only A2 (1 stream), got %d", afterDropCnt)
+	}
+
+	mkFolder(cookieA2, sharedID, "sd-offline-1")
+	mkFolder(cookieA2, sharedID, "sd-offline-2")
+	for i := 0; i < 2; i++ {
+		if ev, ok := readSSEFrame(t, chA2, 2*time.Second); !ok || ev.event != "files" {
+			t.Fatalf("healthy A2 missed offline write %d: ok=%v frame=%+v", i+1, ok, ev)
+		}
+	}
+
+	chA1Re, _, cancelA1Re := startSSEClient(t, srv.URL, "/api/v1/notifications/stream?files=1&afterChange="+url.QueryEscape(a1Cursor), cookieA1, "")
+	defer cancelA1Re()
+	reReady, ok := readSSEFrame(t, chA1Re, 3*time.Second)
+	if !ok || reReady.event != "ready" {
+		t.Fatalf("reconnected A1 expected ready, got ok=%v frame=%+v", ok, reReady)
+	}
+	reMap := M(decode([]byte(reReady.data)).(map[string]any))
+	if !reMap.b("changesMissed") || reMap.b("changesResync") {
+		t.Fatalf("reconnected A1 expected changesMissed=true changesResync=false, got %v", reMap)
+	}
+	reDelta := decodeJSON(t, callDrive("GET", "/api/v1/changes?after="+url.QueryEscape(a1Cursor), cookieA1, nil, nil))
+	if reDelta.s("cursor") != reMap.s("latestChangeId") || len(reDelta["items"].([]any)) != 2 {
+		t.Fatalf("reconnected A1 expected 2 offline changes matching cursor %s, got %v", reMap.s("latestChangeId"), reDelta)
+	}
+	finalTree := decodeJSON(t, callDrive("GET", "/api/v1/files?parentId="+url.QueryEscape(sharedID), cookieA1, nil, nil))
+	if items, _ := finalTree["items"].([]any); len(items) != 1+burstN+2 {
+		t.Fatalf("reconnected A1 final tree expected %d items, got %d", 1+burstN+2, len(items))
+	}
+}

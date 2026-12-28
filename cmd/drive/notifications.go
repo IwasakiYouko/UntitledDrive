@@ -3,6 +3,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -653,18 +654,26 @@ func changeCursorNeedsResync(after, globalMin, globalMax int64) bool {
 	return after > globalMax || (globalMin > 0 && after < globalMin)
 }
 
-// authenticateNotifStream performs a brief read-only session check and unread/change cursor snapshot,
-// releasing both the concurrency slot and PostgreSQL connection immediately before streaming.
-// Crucially, it does NOT update sessions.seen so background SSE connections never defeat adminIdle.
-func authenticateNotifStream(rawCookie string, wantFiles bool) (uid, sid, role, method string, unread, latestID, latestChangeID, minChangeID, maxChangeID int64, ok, busy, totpSetup bool) {
+// authenticateNotifStream performs a brief read-only session check, registers the subscriber
+// before reading unread/change cursors so concurrent post-commit signals cannot slip through
+// the reconnect window, and releases both the concurrency slot and PostgreSQL connection
+// immediately before streaming. It does NOT update sessions.seen so background SSE never
+// defeats adminIdle.
+func authenticateNotifStream(rawCookie string, wantFiles bool) (sub *notifSubscriber, uid, sid, role, method string, unread, latestID, latestChangeID, minChangeID, maxChangeID int64, ok, busy, totpSetup, hubFull bool) {
 	select {
 	case slots <- struct{}{}:
 		defer func() { <-slots }()
 	default:
-		return "", "", "", "", 0, 0, 0, 0, 0, false, true, false
+		return nil, "", "", "", "", 0, 0, 0, 0, 0, false, true, false, false
 	}
 	d := connect()
 	defer d.close()
+	defer func() {
+		if sub != nil && !ok {
+			notifHub.unsubscribe(sub)
+			sub = nil
+		}
+	}()
 	d.rows("BEGIN READ ONLY")
 	m := d.one(`select s.uid,s.id,s.method,u.role
 		from sessions s join users u on s.uid=u.id
@@ -675,7 +684,7 @@ func authenticateNotifStream(rawCookie string, wantFiles bool) (uid, sid, role, 
 		digest(rawCookie))
 	if m == nil {
 		d.rows("COMMIT")
-		return "", "", "", "", 0, 0, 0, 0, 0, false, false, false
+		return nil, "", "", "", "", 0, 0, 0, 0, 0, false, false, false, false
 	}
 	uid = m.s("uid")
 	sid = m.s("id")
@@ -683,7 +692,13 @@ func authenticateNotifStream(rawCookie string, wantFiles bool) (uid, sid, role, 
 	method = m.s("method")
 	if d.isSessionTotpSetupRestricted(sid, uid, role) {
 		d.rows("COMMIT")
-		return "", "", "", "", 0, 0, 0, 0, 0, false, false, true
+		return nil, "", "", "", "", 0, 0, 0, 0, 0, false, false, true, false
+	}
+	var joined bool
+	sub, joined = notifHub.subscribe(uid, sid, role, method, wantFiles)
+	if !joined {
+		d.rows("COMMIT")
+		return nil, "", "", "", "", 0, 0, 0, 0, 0, false, false, false, true
 	}
 	stat := d.one(`select count(*) filter (where not coalesce(seen,false)) unread, coalesce(max(id),0) latest_id from notifications where uid=$1`, uid)
 	if stat != nil {
@@ -694,7 +709,8 @@ func authenticateNotifStream(rawCookie string, wantFiles bool) (uid, sid, role, 
 		latestChangeID, minChangeID, maxChangeID = d.visibleChangeStats(uid)
 	}
 	d.rows("COMMIT")
-	return uid, sid, role, method, unread, latestID, latestChangeID, minChangeID, maxChangeID, true, false, false
+	ok = true
+	return sub, uid, sid, role, method, unread, latestID, latestChangeID, minChangeID, maxChangeID, true, false, false, false
 }
 
 // verifyNotifStreamSession performs a short read-only check that the bound session is still active
@@ -745,22 +761,40 @@ func parseStreamCursor(raw string) int64 {
 	return v
 }
 
-func writeSSEEvent(w http.ResponseWriter, flusher http.Flusher, ev notifEvent) bool {
-	if ev.id != "" {
-		if _, err := fmt.Fprintf(w, "id: %s\n", ev.id); err != nil {
-			return false
+func writeSSEFrame(w http.ResponseWriter, flusher http.Flusher, writeFn func() error) bool {
+	rc := http.NewResponseController(w)
+	if notifHeartbeatInterval > 0 {
+		if err := rc.SetWriteDeadline(time.Now().Add(notifHeartbeatInterval)); err == nil {
+			defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
 		}
 	}
-	if ev.event != "" {
-		if _, err := fmt.Fprintf(w, "event: %s\n", ev.event); err != nil {
-			return false
-		}
-	}
-	if _, err := fmt.Fprintf(w, "data: %s\n\n", ev.data); err != nil {
+	if err := writeFn(); err != nil {
 		return false
 	}
-	flusher.Flush()
+	if err := rc.Flush(); err != nil {
+		if !errors.Is(err, http.ErrNotSupported) {
+			return false
+		}
+		flusher.Flush()
+	}
 	return true
+}
+
+func writeSSEEvent(w http.ResponseWriter, flusher http.Flusher, ev notifEvent) bool {
+	return writeSSEFrame(w, flusher, func() error {
+		if ev.id != "" {
+			if _, err := fmt.Fprintf(w, "id: %s\n", ev.id); err != nil {
+				return err
+			}
+		}
+		if ev.event != "" {
+			if _, err := fmt.Fprintf(w, "event: %s\n", ev.event); err != nil {
+				return err
+			}
+		}
+		_, err := fmt.Fprintf(w, "data: %s\n\n", ev.data)
+		return err
+	})
 }
 
 func (c *request) serveNotificationStream() {
@@ -772,16 +806,20 @@ func (c *request) serveNotificationStream() {
 		fail(401, "unauthorized", "请先登录")
 	}
 	wantFiles := c.q("files") == "1" || c.q("files") == "true" || strings.TrimSpace(c.q("afterChange")) != ""
-	uid, sid, role, method, unread, latestID, latestChangeID, minChangeID, maxChangeID, ok, busy, totpSetup := authenticateNotifStream(rawCookie, wantFiles)
+	sub, uid, sid, role, method, unread, latestID, latestChangeID, minChangeID, maxChangeID, ok, busy, totpSetup, hubFull := authenticateNotifStream(rawCookie, wantFiles)
 	if busy {
 		fail(503, "busy", "请稍后再试")
 	}
 	if totpSetup {
 		failTotpSetupRequired()
 	}
+	if hubFull {
+		fail(503, "busy", "实时通知连接数已达上限，请稍后再试")
+	}
 	if !ok {
 		fail(401, "unauthorized", "请先登录")
 	}
+	defer notifHub.unsubscribe(sub)
 	flusher, canFlush := c.w.(http.Flusher)
 	if !canFlush {
 		fail(501, "unavailable", "此能力尚未接入")
@@ -791,11 +829,6 @@ func (c *request) serveNotificationStream() {
 		afterID = parseStreamCursor(c.q("after"))
 	}
 	afterChange := parseStreamCursor(c.q("afterChange"))
-	sub, joined := notifHub.subscribe(uid, sid, role, method, wantFiles)
-	if !joined {
-		fail(503, "busy", "实时通知连接数已达上限，请稍后再试")
-	}
-	defer notifHub.unsubscribe(sub)
 
 	hdr := c.w.Header()
 	hdr.Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -806,7 +839,20 @@ func (c *request) serveNotificationStream() {
 	hdr.Set("Referrer-Policy", "no-referrer")
 	c.w.WriteHeader(http.StatusOK)
 
-	if _, err := fmt.Fprint(c.w, "retry: 5000\n\n"); err != nil {
+	select {
+	case <-sub.done:
+		if ev, isAuth, has := sub.nextEvent(); has && isAuth {
+			runNotifStreamWriteHook(sub, ev)
+			writeSSEEvent(c.w, flusher, ev)
+		}
+		return
+	default:
+	}
+
+	if !writeSSEFrame(c.w, flusher, func() error {
+		_, err := fmt.Fprint(c.w, "retry: 5000\n\n")
+		return err
+	}) {
 		return
 	}
 	readyObj := M{
@@ -875,10 +921,12 @@ func (c *request) serveNotificationStream() {
 				return
 			}
 		case <-hb.C:
-			if _, err := fmt.Fprint(c.w, ": keepalive\n\n"); err != nil {
+			if !writeSSEFrame(c.w, flusher, func() error {
+				_, err := fmt.Fprint(c.w, ": keepalive\n\n")
+				return err
+			}) {
 				return
 			}
-			flusher.Flush()
 		case <-reval.C:
 			valid, reason, skipped := verifyNotifStreamSession(uid, sid, role)
 			if !skipped && !valid {
