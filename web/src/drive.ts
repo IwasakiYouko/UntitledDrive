@@ -12,7 +12,7 @@ import {
 } from './ui'
 
 export {views}
-const openPreview=(x:Entry,all:Entry[])=>{void lazyChunk(()=>import('./media')).then(m=>m.preview(x,all)).catch(fail)}
+const openPreview=(x:Entry,all:Entry[],onExit?:(lastEntry:Entry)=>void)=>{void lazyChunk(()=>import('./media')).then(m=>m.preview(x,all,'',false,undefined,undefined,onExit?{onExit}:undefined)).catch(fail)}
 const openShare=(x:Entry)=>{void lazyChunk(()=>import('./media')).then(m=>m.share(x)).catch(fail)}
 const openFolderDownload=(apiPath:string,filename:string,folderName:string)=>lazyChunk(()=>import('./media')).then(m=>m.downloadFolderBundle(apiPath,filename,folderName)).catch(fail)
 const pickFiles=(parent:string)=>{void lazyChunk(()=>import('./upload')).then(m=>m.pick(parent)).catch(fail)}
@@ -430,7 +430,30 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const savePref=(k:string,v:string)=>prefs({[k]:v}).catch(fail)
  filter.placeholder=t('筛选当前列表|Filter this list|一覧を絞り込む')
  const root=t(search?'搜索结果|Results|検索結果':page==='large'?'大文件|Large files|大容量ファイル':page==='other'?'其他文件|Other files|その他のファイル':views[page])
- function open(x:Entry){if(trash){menu(x);return}if(x.kind==='folder')openFolder(x.id);else openPreview(x,visible.filter(y=>y.kind==='file'))}
+ function open(x:Entry){
+  if(trash){menu(x);return}
+  if(x.kind==='folder'){openFolder(x.id);return}
+  openPreview(x,visible.filter(y=>y.kind==='file'),lastEntry=>{
+   if(signal.aborted||document.querySelector('dialog[open]'))return
+   const live=visible.find(y=>y.id===lastEntry.id)
+   if(live){
+    focus=live;anchor=Math.max(0,visible.indexOf(live));draw()
+    entryRow(live.id)?.scrollIntoView({block:'nearest'})
+    focusEntry(live.id,'name',true)
+    return
+   }
+   if(visible.length){
+    const neighbor=visible[Math.max(0,Math.min(visible.length-1,anchor))]
+    if(neighbor){
+     focus=neighbor;anchor=visible.indexOf(neighbor);draw()
+     entryRow(neighbor.id)?.scrollIntoView({block:'nearest'})
+     focusEntry(neighbor.id,'name',true)
+     return
+    }
+   }
+   if(filter.isConnected)filter.focus({preventScroll:true})
+  })
+ }
  function actions(xs:Entry[],more=false){
  const x=xs[0],one=xs.length===1,path=filePath(x.id),source=describeEntries(xs)
  const act=async(action:string)=>{

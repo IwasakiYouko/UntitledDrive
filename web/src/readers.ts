@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {ApiError,api,base,download,response,type Entry} from './api'
-import {btn,card,date,div,h,hint,input,lang,load,message,modal,row,select,size,t,title,toast,retry,empty} from './ui'
+import {btn,card,closeText,date,div,h,hint,input,lang,load,message,modal,row,select,size,t,title,toast,retry,empty} from './ui'
 import {markdown} from './pages'
 
 export function param(path:string,k:string,value:string){
@@ -191,6 +191,7 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
 
 export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:string,opts?:{notice?:string;onNonText?:()=>void;signal?:AbortSignal}){
  const coding=select('encoding',{'utf-8':'UTF-8',gb18030:'GB18030',shift_jis:'Shift JIS','utf-16le':'UTF-16LE'})
+ coding.setAttribute('aria-label',t('文本编码|Text encoding|文字コード'))
  const find=input('query','search')
  find.placeholder=t('在文本中查找|Find in text|テキストを検索')
  const area=div();area.className='reading'
@@ -563,6 +564,9 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    resumeTime=at
    if(curDur>0)player.currentTime=at
    status.replaceChildren()
+   announce(t(`已从 ${clock} 继续播放|Resuming from ${clock}|${clock} から再開します`))
+   player.focus({preventScroll:true})
+   if(document.activeElement!==player)dialog?.querySelector<HTMLElement>('button')?.focus({preventScroll:true})
    void player.play().catch(()=>{})
   },'primary')
   const restartBtn=btn('从头播放|Start over|最初から再生',()=>{
@@ -571,6 +575,9 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    pendingSavedResume=0
    clearSavedResume(activeFileKey)
    status.replaceChildren()
+   announce(t('已从头开始播放|Starting from the beginning|最初から再生します'))
+   player.focus({preventScroll:true})
+   if(document.activeElement!==player)dialog?.querySelector<HTMLElement>('button')?.focus({preventScroll:true})
   },'outline')
   status.replaceChildren(
    h('p','wrap',`${t('上次播放至|Last played at|前回の再生位置')} ${clock}`),
@@ -1130,13 +1137,14 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     ...(canPiP()?[['P','切换画中画|Toggle Picture-in-Picture|ピクチャインピクチャ切替'] as [string,string]]:[]),
     ['C','切换或关闭同目录外挂字幕|Cycle or turn off external subtitles|外部字幕を切替・オフ'] as [string,string]
    ]:[]),
-   ['Shift + ← / →','切换上一个或下一个文件|Previous / next file|前・次のファイルへ移動'],
+   ['Shift + ← / → / PageUp / PageDown','切换上一个或下一个文件|Previous / next file|前・次のファイルへ移動'],
    ['?','打开本快捷键说明|Show this shortcuts guide|このショートカット一覧を表示']
   ]
-  modal('播放器快捷键|Player keyboard shortcuts|プレーヤーショートカット',
+  const helpDlg=modal('播放器快捷键|Player keyboard shortcuts|プレーヤーショートカット',
    hint('快捷键仅在播放器弹窗内生效，不会干扰输入框、下拉菜单、中文/日文输入法选字或全局快捷键。|Shortcuts work only inside the active player dialog and never interfere with form inputs, IME composition, or global shortcuts.|ショートカットはプレーヤーダイアログ内でのみ有効で、入力欄・日本語/中国語変換・グローバル操作を妨げません。'),
    div(...rows.map(([k,desc])=>row(h('kbd','',k),h('span','wrap',t(desc)))))
   )
+  helpDlg.append(row(btn(closeText,()=>helpDlg.close(),'end outline')))
  }
  const speeds=[0.5,1,1.5,2]
  const stepSpeed=(dir:-1|1)=>{
@@ -1321,13 +1329,14 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  const info='媒体信息|Media details|メディア情報'
  tools.append(btn(info,()=>{
  const view=div()
- modal(info,view)
+ const infoDlg=modal(info,view)
+ infoDlg.append(row(btn(closeText,()=>infoDlg.close(),'end outline')))
  void load(view,async()=>{
  const data=await api(src('media').slice(base.length))
  const seconds=Number(data.format?.duration)
  return [hint(data.format?.format_name||'—'),Number.isFinite(seconds)&&hint(Math.round(seconds)+' s'),...(data.streams||[]).map((stream:Record<string,string>)=>card(title(stream.codec_name||'—'),hint(stream.width?stream.width+' × '+stream.height:stream.channels?stream.channels+' '+t('声道|channels|チャンネル'):stream.codec_type)))]
  })
- }))
+ },'outline'))
  if(player instanceof HTMLVideoElement)player.poster=src('thumbnail')
  }
  if(kind==='video'){
@@ -1357,6 +1366,6 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   }).finally(()=>{if(subListCtrl===listCtrl)subListCtrl=null})
  }
  tools.append(btn('快捷键|Shortcuts|ショートカット',openShortcutHelp,'outline','播放器快捷键说明（?）|Player keyboard shortcuts (?)|プレーヤーショートカット（?）'))
- body.append(status,srLive);tools.append(modes);void start()
+ body.prepend(status);body.append(srLive);tools.append(modes);void start()
  return dispose
 }
