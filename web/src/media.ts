@@ -7,7 +7,7 @@ import {
   h, div, row, card, btn, go, form, input, select,
   field, itemField, img, title, hint, t, lang, state, toast, fail, message, load, modal, ask,
   copyStrict, facts, date, size, pref, prefs, labels, save, retry, back, closeText,
-  empty, done, userAvatar, category, downloadText, lazyChunk, type Action
+  empty, done, userAvatar, category, downloadText, lazyChunk, isChunkLoadError, refreshPageLabel, type Action
 } from './ui'
 
 export {category, downloadText}
@@ -460,7 +460,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    else if(kind==='text')textView(body,tools,src('preview'),x.name,isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:undefined)
    else if(isZip)archiveView(body,src,{readOnly:!!publicPath||previewOnly,previewOnly,isPublic:!!publicPath,onAuthLost})
   },e=>{
-   if(d.open)body.replaceChildren(h('div','error',message(e)),row(btn('刷新页面|Refresh page|ページを再読み込み',()=>location.reload(),'primary')))
+   if(d.open)body.replaceChildren(h('div','error',message(e)),row(btn(refreshPageLabel,()=>location.reload(),'primary')))
   })
  }else if(kind==='zip')error('暂仅支持在线预览 ZIP 压缩包目录，其他归档格式请下载查看。|Only ZIP directory preview is supported online; please download other archive formats to view.|オンラインでのディレクトリ閲覧は ZIP のみ対応しています。他の圧縮形式はダウンロードしてご確認ください。')
  else error()
@@ -767,6 +767,13 @@ function openLinkQRModal(r:Data,onInvalidated:()=>void){
   }catch(e){
    if(closed||!d.open)return
    wipe()
+   if(isChunkLoadError(e)){
+    body.replaceChildren(
+     h('div','error',message(e)),
+     row(btn(refreshPageLabel,()=>location.reload(),'primary'),btn(closeText,()=>d.close(),'outline'))
+    )
+    return
+   }
    if(e instanceof ApiError&&(e.status===410||e.status===404||e.status===422||['gone','limit','link_unrecoverable'].includes(e.code))){
     const text=e.code==='link_unrecoverable'
      ?'无法取回原链接（密文缺失或不可恢复），无法生成二维码，请重新创建分享链接。|Original link cannot be recovered; cannot generate QR code. Create a new share link.|元のリンクを取得できないためQRコードを生成できません。新しく共有リンクを作成してください。'

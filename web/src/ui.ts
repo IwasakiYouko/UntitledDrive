@@ -151,7 +151,29 @@ export function message(e:unknown){
  if(e instanceof ApiError&&e.status===501)return t('此服务尚未启用|Service unavailable|このサービスは無効です')
  return e instanceof Error&&!(e instanceof TypeError)?e.message:t('无法连接服务器，请稍后重试|Cannot reach server. Try again.|サーバーに接続できません')
 }
-export const fail=(e:unknown)=>toast(message(e),true)
+export class ChunkLoadError extends Error{
+ constructor(msg:string){super(msg);this.name='ChunkLoadError'}
+}
+export const isChunkLoadError=(e:unknown):e is ChunkLoadError=>e instanceof ChunkLoadError
+export const refreshPageLabel='刷新页面|Refresh page|ページを再読み込み'
+function showChunkUpdateNotice(msg:string){
+ document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
+ const host=document.querySelector('dialog[open]:last-of-type')||document.body
+ const el=h('div','toast toastAction error chunkUpdateToast',h('span','wrap',msg))
+ el.role='alert'
+ const reloadBtn=h('button','outline toastBtn',t(refreshPageLabel))
+ reloadBtn.type='button'
+ reloadBtn.onclick=()=>location.reload()
+ const dismissBtn=h('button','outline toastBtn',t(closeText))
+ dismissBtn.type='button'
+ dismissBtn.onclick=()=>el.remove()
+ el.append(reloadBtn,dismissBtn)
+ host.append(el)
+}
+export const fail=(e:unknown)=>{
+ if(isChunkLoadError(e)){showChunkUpdateNotice(message(e));return}
+ toast(message(e),true)
+}
 export type Action=()=>unknown
 let lastActivatedBtn:HTMLButtonElement|null=null,lastActivatedAt=0
 export const btn=(label:string,action:Action,cls='',tooltip='')=>{
@@ -217,9 +239,10 @@ export function trackIme(el:EventTarget,signal?:AbortSignal){
  }
 }
 export function form(label:string,submit:(v:Data)=>unknown,...kids:Child[]){
- const b=h('button','primary',t(label)),err=h('div','error')
+ const b=h('button','primary',t(label)),err=h('div','error'),errActions=h('div','row')
  err.role='alert'
- const f=h('form','stack',...kids,err,b)
+ errActions.hidden=true
+ const f=h('form','stack',...kids,err,errActions,b)
  const ime=trackIme(f)
  f.addEventListener('keydown',ev=>{
   if(ev.key==='Enter'){
@@ -235,8 +258,14 @@ export function form(label:string,submit:(v:Data)=>unknown,...kids:Child[]){
  if(!(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement)||!el.name||el.disabled||el instanceof HTMLInputElement&&el.type==='radio'&&!el.checked)continue
  v[el.name]=el.type==='checkbox'?(el as HTMLInputElement).checked:el.type==='number'&&el.value!==''?Number(el.value):el.value
  }
- b.disabled=true;err.textContent=''
- try{await submit(v)}catch(e){err.textContent=message(e)}finally{b.disabled=false}
+ b.disabled=true;err.textContent='';errActions.hidden=true;errActions.replaceChildren()
+ try{await submit(v)}catch(e){
+  err.textContent=message(e)
+  if(isChunkLoadError(e)){
+   errActions.replaceChildren(btn(refreshPageLabel,()=>location.reload(),'outline'))
+   errActions.hidden=false
+  }
+ }finally{b.disabled=false}
  };return f
 }
 export const closeText='关闭|Close|閉じる',save='保存|Save|保存',retry='重试|Retry|再試行',remove='删除|Delete|削除',empty='暂无内容|Nothing here yet|まだありません',done='操作成功|Done|完了',back='返回|Back|戻る'
@@ -375,7 +404,14 @@ export function confirmAssetAction(opts:{
 export async function load(el:HTMLElement,fn:()=>Promise<Child[]>){
  el.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
  try{const kids=await fn();el.replaceChildren(...kids.filter((x):x is Node|string=>!!x))}
- catch(e){el.replaceChildren(h('div','error',message(e)),btn(retry,()=>load(el,fn)))}
+ catch(e){
+  el.replaceChildren(
+   h('div','error',message(e)),
+   isChunkLoadError(e)
+    ?row(btn(refreshPageLabel,()=>location.reload(),'primary'),btn(retry,()=>load(el,fn),'outline'))
+    :btn(retry,()=>load(el,fn))
+  )
+ }
 }
 const statusNames:Data={
  queued:'排队中|Queued|待機中',done:'完成|Done|完了',failed:'失败|Failed|失敗',cancelled:'已取消|Cancelled|中止済み',paused:'已暂停|Paused|一時停止',running:'进行中|Running|実行中',
@@ -681,7 +717,7 @@ export function clearProxyWarn(){
 }
 export function lazyChunk<T>(loader:()=>Promise<T>):Promise<T>{
  return loader().catch(()=>{
-  throw Error(t('网站已更新或页面脚本加载失败，请刷新页面后重试。|The site was updated or a page script failed to load. Please refresh the page.|サイトが更新されたか、スクリプトの読み込みに失敗しました。ページを再読み込みしてください。'))
+  throw new ChunkLoadError(t('网站已更新或页面脚本加载失败，请刷新页面后重试。|The site was updated or a page script failed to load. Please refresh the page.|サイトが更新されたか、スクリプトの読み込みに失敗しました。ページを再読み込みしてください。'))
  })
 }
 export function lazyMount(loader:(signal?:AbortSignal)=>Promise<HTMLElement>,signal?:AbortSignal){
@@ -695,7 +731,7 @@ export function lazyMount(loader:(signal?:AbortSignal)=>Promise<HTMLElement>,sig
    if(signal?.aborted)return
    box.replaceChildren(
     h('div','error',message(e)),
-    row(btn('刷新页面|Refresh page|ページを再読み込み',()=>location.reload(),'primary'),btn(retry,run,'outline'))
+    row(btn(refreshPageLabel,()=>location.reload(),'primary'),btn(retry,run,'outline'))
    )
   })
  }
