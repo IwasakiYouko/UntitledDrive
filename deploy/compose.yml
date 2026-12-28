@@ -10,6 +10,9 @@ services:
   postgres:
     image: postgres:16
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
     # No IP networking; drive connects exclusively over the shared Unix socket volume.
     network_mode: none
     environment:
@@ -60,6 +63,11 @@ services:
   proxy:
     image: nginx:1.27-alpine
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      # Official nginx:1.27-alpine writes pid /run/nginx.pid (/var/run -> /run); keep in tiny RAM tmpfs.
+      - /run:rw,noexec,nosuid,nodev,size=4m,mode=0755
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
     ports:
       # Loopback only; do NOT expose 0.0.0.0 until external origin & ADR 0009 are approved.
       - "127.0.0.1:${DRIVE_PROXY_PORT:-8088}:8088"
@@ -88,10 +96,16 @@ services:
       context: .
       dockerfile: Dockerfile.drive
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
     # Match postgres:16 UID/GID (999:999) for kernel peer auth over Unix socket; non-root.
     user: "${DRIVE_UID:-999}:${DRIVE_GID:-999}"
     # Share loopback with proxy so drive binds 127.0.0.1:8080 without publishing port 8080.
-    # NOTE: Whenever proxy is recreated, drive MUST be recreated together (force-recreate proxy drive).
+    # NOTE: Whenever proxy is recreated, drive MUST be recreated afterwards. To avoid recreating a
+    # running postgres container via drive's depends_on, verify postgres is healthy and run:
+    #   docker compose up -d --no-deps --force-recreate proxy
+    #   docker compose up -d --no-deps --force-recreate drive
     # If 502 appears after proxy restarts or crash-restarts alone, inspect shared netns & recover
     # proxy + drive together (interrupts in-flight uploads; NEVER reset PGDATA/state/bulk/backup).
     network_mode: "service:proxy"
