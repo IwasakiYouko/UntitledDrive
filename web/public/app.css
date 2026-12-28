@@ -316,8 +316,9 @@ article ul,article ol{margin:0;padding-left:20px;display:flex;flex-direction:col
 .termsUpdateBanner.warn{border-color:var(--danger);border-left-width:4px;background:var(--danger-surface)}
 .termsUpdateBanner.ready{border-color:var(--primary);border-left-width:4px;background:var(--selected)}
 .termsUpdateBanner button{min-height:44px}
-.inlineLinkBtn{display:inline;padding:4px 2px;min-height:44px;border:0;background:transparent;color:var(--primary);text-decoration:underline;cursor:pointer;font:inherit;vertical-align:baseline}
-.inlineLinkBtn:hover{opacity:.85}
+.inlineLinkBtn{display:inline;padding:4px 2px;min-height:44px;border:0;border-radius:var(--r-xs);background:transparent;color:var(--primary);text-decoration:underline;text-underline-offset:2px;cursor:pointer;font:inherit;vertical-align:baseline}
+.inlineLinkBtn:hover{color:var(--primary-hover);background:var(--hover);text-decoration-thickness:2px}
+.inlineLinkBtn:active{color:var(--primary-press);background:var(--hover)}
 @media(max-width:639px){
 [data-mode]:not([data-mode=black]) .customBg{background:var(--login-bg) center/cover}
 .customBg .auth{padding:18px;background:var(--surface);border-radius:16px}
