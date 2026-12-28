@@ -1716,3 +1716,260 @@ func TestRestartMissingDiskAndReadonlyNoMiswrite(t *testing.T) {
 		t.Fatalf("download from readonly default must remain allowed, got %d len=%d", dl.Code, dl.Body.Len())
 	}
 }
+
+func TestMultiPoolSnapshotRestoreRollbackAndRetry(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "sr-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "sr-u", "user", 64<<20)
+	srcStateDir := filepath.Join(root, "postgres", "state")
+	keyBytes, err := os.ReadFile(filepath.Join(srcStateDir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	backupDir := filepath.Join(root, "snap-rollback-backups")
+	if err := os.MkdirAll(backupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(backupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRIVE_STATE", srcStateDir)
+	t.Setenv("DRIVE_BACKUP", backupDir)
+
+	// 1. Build a multi-pool source instance (default + second local pool + avatar + site logo + audit rows) and capture snapshot.
+	defPayload := []byte("restore-rollback-default-pool-file")
+	b1, ct1 := multipartBody(t, "", "def.txt", defPayload)
+	up1 := callDrive("POST", "/api/v1/files", superCookie, b1, map[string]string{"Content-Type": ct1})
+	if up1.Code != 200 {
+		t.Fatalf("upload def.txt: %d %s", up1.Code, up1.Body.String())
+	}
+	defBlob := d.one("select blob,hash from tree where id=$1", decodeJSON(t, up1).s("id"))
+
+	mkP2 := callDrive("POST", "/api/v1/admin/pools", superCookie, strings.NewReader(`{"name":"HDD2 Snap","driver":"local","budget":0,"weight":1}`), map[string]string{"Content-Type": "application/json"})
+	if mkP2.Code != 200 {
+		t.Fatalf("create pool2: %d %s", mkP2.Code, mkP2.Body.String())
+	}
+	pool2ID := decodeJSON(t, mkP2).s("id")
+	if pin := callDrive("PATCH", "/api/v1/admin/users/sr-u", superCookie, strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, pool2ID)), map[string]string{"Content-Type": "application/json"}); pin.Code != 200 {
+		t.Fatalf("pin sr-u to pool2: %d %s", pin.Code, pin.Body.String())
+	}
+	p2Payload := bytes.Repeat([]byte("RESTORE-ROLLBACK-HDD2-"), 64)
+	b2, ct2 := multipartBody(t, "", "hdd2.bin", p2Payload)
+	up2 := callDrive("POST", "/api/v1/files", userCookie, b2, map[string]string{"Content-Type": ct2})
+	if up2.Code != 200 {
+		t.Fatalf("upload hdd2.bin: %d %s", up2.Code, up2.Body.String())
+	}
+	p2Blob := d.one("select pool,blob,hash from tree where id=$1", decodeJSON(t, up2).s("id"))
+	if p2Blob.s("pool") != pool2ID {
+		t.Fatalf("expected hdd2.bin on %s, got %v", pool2ID, p2Blob)
+	}
+
+	avBuf, avCT := makeAssetMultipart(t, "file", "av.png", makePNGWithText(t, 32, 32, ""))
+	if r := callDrive("PUT", "/api/v1/me/avatar", superCookie, avBuf, map[string]string{"Content-Type": avCT}); r.Code != 200 {
+		t.Fatalf("upload avatar: %d %s", r.Code, r.Body.String())
+	}
+	avatarID := d.one("select avatar_id from users where id='sr-sup'").s("avatar_id")
+	logoBuf, logoCT := makeAssetMultipart(t, "file", "logo.png", makePNGWithText(t, 64, 64, ""))
+	if r := callDrive("PUT", "/api/v1/admin/site/logo", superCookie, logoBuf, map[string]string{"Content-Type": logoCT}); r.Code != 200 {
+		t.Fatalf("upload site logo: %d %s", r.Code, r.Body.String())
+	}
+	logoID := d.one("select asset_id from site_assets where kind='logo'").s("asset_id")
+	srcAuditCount := d.one("select count(*) n from audit").n("n")
+	if srcAuditCount < 1 {
+		t.Fatal("expected at least 1 audit row in source snapshot")
+	}
+
+	d.rows("BEGIN ISOLATION LEVEL REPEATABLE READ")
+	d.snapshot("snapmp")
+	d.rows("COMMIT")
+
+	// 2. Startup compatibility: dr verify / dr restore MUST fail when DRIVE_STATE/master.key is missing, without generating key.
+	missingKeyDir := filepath.Join(root, "dr-missing-key-state")
+	if err := os.MkdirAll(missingKeyDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"verify", "restore"} {
+		if p, ok := catchProblem(func() {
+			requireExistingMasterKeyForDR(missingKeyDir, []string{"dr", op, "snapmp", "--yes"})
+		}); !ok || p.status != 503 || p.code != "storage" {
+			t.Fatalf("dr %s without master.key must fail 503 storage, got ok=%v problem=%+v", op, ok, p)
+		}
+		if _, err := os.Stat(filepath.Join(missingKeyDir, "master.key")); !os.IsNotExist(err) {
+			t.Fatalf("dr %s without master.key must never create master.key, err=%v", op, err)
+		}
+	}
+
+	// 3. Prepare fresh target instance via real runStartupBootstrap with pre-placed master.key.
+	d.rows("create database snap_rollback_dst")
+	t.Run("verify_then_failed_restore_rollback_and_retry", func(t *testing.T) {
+		savedBulk, savedBox, savedTok, savedHook := bulk, box, token, beforeMaintenanceCommit
+		defer func() {
+			clearObservedDefaultMount()
+			bulk, box, token, beforeMaintenanceCommit = savedBulk, savedBox, savedTok, savedHook
+		}()
+		dstState := filepath.Join(root, "sr-dst-state")
+		dstBulkDir := filepath.Join(root, "sr-dst-bulk")
+		for _, p := range []string{dstState, dstBulkDir} {
+			if err := os.MkdirAll(p, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dstKeyPath := filepath.Join(dstState, "master.key")
+		if err := os.WriteFile(dstKeyPath, keyBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dstKeyPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("DRIVE_PG_DATABASE", "snap_rollback_dst")
+		t.Setenv("DRIVE_STATE", dstState)
+		dstBulkRoot, err := os.OpenRoot(dstBulkDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dstBulkRoot.Close()
+		bulk = dstBulkRoot
+
+		requireExistingMasterKeyForDR(dstState, []string{"dr", "verify", "snapmp", "--yes"})
+		runStartupBootstrap(dstState)
+		dstDefaultDir := filepath.Join(dstBulkDir, "default")
+		dstSentinelPath := filepath.Join(dstDefaultDir, ".drive")
+		dstSentinelOrig, err := os.ReadFile(dstSentinelPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Step A: Official pre-restore `dr verify --yes` commits console dr-verify audit (id=1).
+		maintenance([]string{"dr", "verify", "snapmp", "--yes"})
+		dDst := connect()
+		defer dDst.close()
+		if n := dDst.one("select count(*) n from audit where actor='console' and action='dr-verify'").n("n"); n != 1 {
+			t.Fatalf("expected 1 pre-restore dr-verify audit row, got %d", n)
+		}
+
+		// Step B: Non-empty guard rejects non-dr-verify DB residue (e.g. pages row) with 409 nonempty.
+		dDst.rows("insert into pages(slug,title,body) values('about','T','B')")
+		if p, ok := catchProblem(func() {
+			maintenance([]string{"dr", "restore", "snapmp", "--yes"})
+		}); !ok || p.status != 409 || p.code != "nonempty" {
+			t.Fatalf("expected 409 nonempty when pages table has rows, got ok=%v problem=%+v", ok, p)
+		}
+		dDst.rows("delete from pages where slug='about'")
+
+		// Step C: Pre-existing default/avatars dir + unrelated file MUST be preserved across failed restore,
+		// while newly created files & newly created default/brand dir MUST be rolled back cleanly on post-install/commit failure.
+		preAvDir := filepath.Join(dstDefaultDir, "avatars")
+		if err := os.Mkdir(preAvDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		keepFile := filepath.Join(preAvDir, "keep.txt")
+		if err := os.WriteFile(keepFile, []byte("preserve-preexisting"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step C1: Non-directory file obstructing default/brand fails 503 storage without deleting the file, rolling back installed blobs & avatar.
+		obstructBrand := filepath.Join(dstDefaultDir, "brand")
+		if err := os.WriteFile(obstructBrand, []byte("existing-non-dir"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if p, ok := catchProblem(func() {
+			maintenance([]string{"dr", "restore", "snapmp", "--yes"})
+		}); !ok || p.status != 503 || p.code != "storage" {
+			t.Fatalf("obstructing regular file at default/brand must fail 503 storage, got ok=%v problem=%+v", ok, p)
+		}
+		if b, err := os.ReadFile(obstructBrand); err != nil || string(b) != "existing-non-dir" {
+			t.Fatalf("obstructing file at default/brand must stay untouched, err=%v got=%q", err, string(b))
+		}
+		for _, shouldBeGone := range []string{
+			filepath.Join(dstDefaultDir, defBlob.s("blob")),
+			filepath.Join(dstDefaultDir, p2Blob.s("blob")),
+			filepath.Join(preAvDir, avatarID+".png"),
+		} {
+			if _, err := os.Stat(shouldBeGone); !os.IsNotExist(err) {
+				t.Fatalf("failed restore leaked newly installed file %s, err=%v", shouldBeGone, err)
+			}
+		}
+		if err := os.Remove(obstructBrand); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step C2: Inject failure right before COMMIT (after restoreSnapshotWithRollback + c.audit finished!).
+		beforeMaintenanceCommit = func() {
+			fail(503, "database", "simulated commit failure")
+		}
+		if p, ok := catchProblem(func() {
+			maintenance([]string{"dr", "restore", "snapmp", "--yes"})
+		}); !ok || p.status != 503 || p.code != "database" {
+			t.Fatalf("simulated commit failure must propagate 503 database, got ok=%v problem=%+v", ok, p)
+		}
+		beforeMaintenanceCommit = nil
+
+		// Verify DB rolled back completely (still empty except pre-restore dr-verify audit).
+		if dDst.one("select id from users limit 1") != nil || dDst.one("select id from blobs limit 1") != nil || dDst.one("select kind from site_assets limit 1") != nil {
+			t.Fatal("commit failure must roll back all restored DB metadata")
+		}
+		if n := dDst.one("select count(*) n from audit where actor='console' and action='dr-verify'").n("n"); n != 1 {
+			t.Fatalf("commit failure must preserve pre-restore dr-verify audit row, got %d", n)
+		}
+		// Verify disk rollback cleaned ALL newly installed blobs, avatar, and newly created default/brand dir,
+		// while preserving default/.drive and pre-existing default/avatars/keep.txt.
+		for _, shouldBeGone := range []string{
+			filepath.Join(dstDefaultDir, defBlob.s("blob")),
+			filepath.Join(dstDefaultDir, p2Blob.s("blob")),
+			filepath.Join(preAvDir, avatarID+".png"),
+			filepath.Join(dstDefaultDir, "brand"),
+		} {
+			if _, err := os.Stat(shouldBeGone); !os.IsNotExist(err) {
+				t.Fatalf("commit-time rollback left newly created path %s behind, err=%v", shouldBeGone, err)
+			}
+		}
+		if b, err := os.ReadFile(keepFile); err != nil || string(b) != "preserve-preexisting" {
+			t.Fatalf("pre-existing avatars/keep.txt must remain intact after commit rollback, err=%v got=%q", err, string(b))
+		}
+		if s, err := os.ReadFile(dstSentinelPath); err != nil || !bytes.Equal(s, dstSentinelOrig) {
+			t.Fatalf("default/.drive sentinel altered after commit rollback, err=%v", err)
+		}
+		ents, err := os.ReadDir(dstDefaultDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ent := range ents {
+			if strings.HasPrefix(ent.Name(), ".restore-") || strings.HasPrefix(ent.Name(), ".install-") {
+				t.Fatalf("leftover temp entry after commit rollback: %s", ent.Name())
+			}
+		}
+
+		// Step D: Re-run startup bootstrap (simulating process restart on retry) + retry `dr restore --yes` -> MUST succeed cleanly!
+		runStartupBootstrap(dstState)
+		if s, err := os.ReadFile(dstSentinelPath); err != nil || !bytes.Equal(s, dstSentinelOrig) {
+			t.Fatalf("retry runStartupBootstrap must preserve existing default/.drive sentinel, err=%v", err)
+		}
+		maintenance([]string{"dr", "restore", "snapmp", "--yes"})
+
+		// Verify restored multi-pool blobs collapsed to default, assets present, pre-existing keep.txt intact,
+		// source audits + pre-restore dr-verify + dr-restore all preserved without PK collision, and fsck --pool default passes.
+		if !dDst.verifyBlob("default", defBlob.s("blob"), defBlob.s("hash"), int64(len(defPayload))) {
+			t.Fatal("restored default blob failed verifyBlob")
+		}
+		if !dDst.verifyBlob("default", p2Blob.s("blob"), p2Blob.s("hash"), int64(len(p2Payload))) {
+			t.Fatal("restored hdd2 blob failed verifyBlob on default pool")
+		}
+		if _, err := os.Stat(filepath.Join(preAvDir, avatarID+".png")); err != nil {
+			t.Fatalf("restored avatar missing after retry: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dstDefaultDir, "brand", fmt.Sprintf("%s-256.png", logoID))); err != nil {
+			t.Fatalf("restored brand logo missing after retry: %v", err)
+		}
+		if b, err := os.ReadFile(keepFile); err != nil || string(b) != "preserve-preexisting" {
+			t.Fatalf("pre-existing avatars/keep.txt disturbed after retry: err=%v got=%q", err, string(b))
+		}
+		if gotAud := dDst.one("select count(*) n from audit").n("n"); gotAud != srcAuditCount+2 {
+			t.Fatalf("expected restored audit count=%d (source %d + dr-verify + dr-restore), got %d", srcAuditCount+2, srcAuditCount, gotAud)
+		}
+		if p, ok := catchProblem(func() {
+			fsckReadOnlyCLI(dstState, []string{"--pool", "default"})
+		}); ok {
+			t.Fatalf("fsck --pool default after retried restore must succeed, got %+v", p)
+		}
+	})
+}

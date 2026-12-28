@@ -133,12 +133,29 @@ func fsckReadOnlyCLI(stateDir string, args []string) {
 	d.runFsck(*pool)
 }
 
+var beforeMaintenanceCommit func()
+
 func maintenance(args []string) {
 	d := connect()
-	defer d.close()
+	committed := false
+	var c *request
+	defer func() {
+		if !committed {
+			func() {
+				defer func() { _ = recover() }()
+				d.rows("rollback")
+			}()
+			if c != nil {
+				for i := len(c.rollback) - 1; i >= 0; i-- {
+					c.rollback[i]()
+				}
+			}
+		}
+		d.close()
+	}()
 	d.rows("begin")
 	d.rows("select pg_advisory_xact_lock(915277)")
-	c := &request{db: d, uid: "console", role: "superadmin"}
+	c = &request{db: d, uid: "console", role: "superadmin"}
 	if args[0] == "fsck" {
 		f := flag.NewFlagSet("fsck", flag.ContinueOnError)
 		pool := f.String("pool", "", "pool ID")
@@ -169,7 +186,7 @@ func maintenance(args []string) {
 		}
 		switch args[1] {
 		case "restore":
-			d.restoreSnapshot(args[2])
+			c.rollback = append(c.rollback, d.restoreSnapshotWithRollback(args[2]))
 		case "verify":
 			inspectSnapshot(args[2], nil, "")
 		default:
@@ -207,17 +224,16 @@ func maintenance(args []string) {
 		c.save(section, mergedRaw, curRow.n("version"))
 		c.audit("rollback", section)
 	case "import":
-		defer func() {
-			for _, fn := range c.rollback {
-				fn()
-			}
-		}()
 		c.importFiles(args[1:])
 	default:
 		bad()
 	}
-	c.rollback = nil
+	if beforeMaintenanceCommit != nil {
+		beforeMaintenanceCommit()
+	}
 	d.rows("commit")
+	committed = true
+	c.rollback = nil
 	fmt.Println(output)
 }
 func (c *request) importFiles(args []string) {

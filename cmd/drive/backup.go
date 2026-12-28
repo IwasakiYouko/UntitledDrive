@@ -543,14 +543,32 @@ func inspectSnapshotAssets(key string, insert func(snapshotRow), out string) (in
 	return total, assets
 }
 func (d *db) restoreSnapshot(key string) {
+	_ = d.restoreSnapshotWithRollback(key)
+}
+
+func (d *db) restoreSnapshotWithRollback(key string) func() {
 	if d.one(`select id from users
 		union all select id from files
 		union all select id from blobs
 		union all select id from packs
 		union all select blob from pack_entries
+		union all select blob from packed_staging
 		union all select id from uploads
+		union all select blob from replicas
+		union all select object from garbage
+		union all select object from transfers
+		union all select id from jobs
+		union all select id from node_enrollments
+		union all select id from sessions
 		union all select id from pools where id<>'default'
 		union all select kind from site_assets
+		union all select slug from pages
+		union all select id::text from history
+		union all select id::text from audit where not (actor='console' and action='dr-verify')
+		union all select provider from identities
+		union all select id::text from notifications
+		union all select id::text from changes
+		union all select protocol from protocol_rules
 		union all select id::text from visits
 		union all select id::text from mail_logs
 		union all select id::text from page_versions
@@ -560,10 +578,15 @@ func (d *db) restoreSnapshot(key string) {
 		fail(409, "nonempty", "恢复只允许使用全新的空实例")
 	}
 	d.checkPool("default", true)
+	backupRoot()
 	defaultDir := filepath.Join(bulk.Name(), "default")
 	dir, e := os.MkdirTemp(defaultDir, ".restore-")
 	must(e)
 	defer os.RemoveAll(dir)
+	preVerifyAudits := d.rows("select actor,role,ip,action,target,result,summary::text summary,created from audit where actor='console' and action='dr-verify' order by id")
+	if len(preVerifyAudits) > 0 {
+		d.rows("delete from audit where actor='console' and action='dr-verify'")
+	}
 	d.rows("delete from settings")
 	d.rows("delete from page_builtin_state")
 	d.rows("delete from repo_sync_state")
@@ -583,18 +606,30 @@ func (d *db) restoreSnapshot(key string) {
 		}
 		d.rows("select setval(pg_get_serial_sequence('" + name + "','" + col + "'),coalesce(max(" + col + "),0)+1,false) from " + name)
 	}
+	for _, a := range preVerifyAudits {
+		d.rows("insert into audit(actor,role,ip,action,target,result,summary,created) values($1,$2,$3,$4,$5,$6,$7::jsonb,$8::timestamptz)",
+			a.s("actor"), a.s("role"), a.s("ip"), a.s("action"), a.s("target"), a.s("result"), fallback(a.s("summary"), "{}"), a.s("created"))
+	}
 	d.rows("select rebuild_folder_stats()")
+	d.checkPool("default", true)
 	linked := []string{}
 	createdDirs := []string{}
-	committed := false
+	touchedDirs := map[string]bool{"default": true}
+	cleanupInstalled := func() {
+		for i := len(linked) - 1; i >= 0; i-- {
+			_ = os.Remove(linked[i])
+		}
+		for i := len(createdDirs) - 1; i >= 0; i-- {
+			_ = bulk.Remove(createdDirs[i])
+		}
+		for rel := range touchedDirs {
+			syncDirRelBestEffort(rel)
+		}
+	}
+	installed := false
 	defer func() {
-		if !committed {
-			for _, p := range linked {
-				_ = os.Remove(p)
-			}
-			for i := len(createdDirs) - 1; i >= 0; i-- {
-				_ = bulk.Remove(createdDirs[i])
-			}
+		if !installed {
+			cleanupInstalled()
 		}
 	}()
 	for _, b := range d.rows("select id from blobs") {
@@ -612,9 +647,15 @@ func (d *db) restoreSnapshot(key string) {
 		relDir := "default/" + sub
 		if err := bulk.Mkdir(relDir, 0700); err == nil {
 			createdDirs = append(createdDirs, relDir)
-		} else if !errors.Is(err, os.ErrExist) {
+		} else if errors.Is(err, os.ErrExist) {
+			st, lerr := bulk.Lstat(relDir)
+			if lerr != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+				fail(503, "storage", "恢复目标目录异常，拒绝覆盖")
+			}
+		} else {
 			must(err)
 		}
+		touchedDirs[relDir] = true
 		src := filepath.Join(dir, a.File)
 		dst := filepath.Join(defaultDir, a.Rel)
 		must(installStagedFile(src, dst))
@@ -624,7 +665,8 @@ func (d *db) restoreSnapshot(key string) {
 	for p := range syncDirs {
 		syncDir(p)
 	}
-	committed = true
+	installed = true
+	return cleanupInstalled
 }
 func (c *request) backup(p []string) any {
 	c.super()

@@ -177,6 +177,7 @@ func main() {
 		fsckReadOnlyCLI(dir, os.Args[2:])
 		return
 	}
+	requireExistingMasterKeyForDR(dir, os.Args[1:])
 	loadProfiles()
 	loadVendors()
 	loadCaptcha()
@@ -205,6 +206,20 @@ func main() {
 	go transferWorker()
 	log.Print(origin)
 	log.Fatal((&http.Server{Addr: addr, Handler: http.HandlerFunc(serve), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Minute, IdleTimeout: 60 * time.Second}).ListenAndServe())
+}
+
+func requireExistingMasterKeyForDR(dir string, args []string) {
+	if len(args) < 2 || args[0] != "dr" || (args[1] != "verify" && args[1] != "restore") {
+		return
+	}
+	key := filepath.Join(dir, "master.key")
+	info, e := os.Lstat(key)
+	if e != nil {
+		fail(503, "storage", "缺少原实例 master.key，dr verify/restore 不会自动生成新密钥或初始化实例")
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		fail(503, "storage", "master.key 权限不符合要求")
+	}
 }
 
 func runStartupBootstrap(dir string) {
