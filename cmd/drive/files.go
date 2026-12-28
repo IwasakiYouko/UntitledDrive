@@ -384,6 +384,11 @@ func (c *request) searchFiles(where, order string, args []any) ([]M, bool, bool)
 }
 
 func (c *request) browse() M {
+	// Capture the visible change_log cursor before reading rows so it is a safe lower bound
+	// under READ COMMITTED when handing off from initial GET /files to SSE subscription.
+	c.rows("reset role")
+	changeCursor := c.db.latestVisibleChangeID(c.uid)
+	c.restrictBrowse()
 	parent, view, q := c.q("parentId"), c.q("view"), c.q("q")
 	crumbs := []M{}
 	where := " and not trashed"
@@ -583,7 +588,7 @@ func (c *request) browse() M {
 			}
 		}
 	}
-	res := M{"items": rows, "breadcrumbs": crumbs}
+	res := M{"items": rows, "breadcrumbs": crumbs, "changeCursor": strconv.FormatInt(changeCursor, 10)}
 	if q != "" {
 		res["incomplete"] = incomplete
 		res["timedOut"] = timedOut

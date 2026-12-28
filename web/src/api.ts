@@ -32,7 +32,7 @@ export interface Entry extends Data {
 export interface Listing {
   items:Entry[]; breadcrumbs?:Entry[]
   current?:{id:string; name:string; permission:string; ownerId:string; ownerName?:string; shareRootId?:string; shareId?:string; sharedAt?:string; shareNote?:string}
-  incomplete?:boolean; timedOut?:boolean
+  incomplete?:boolean; timedOut?:boolean; changeCursor?:string
 }
 export const base='/api/v1'
 export const id=encodeURIComponent

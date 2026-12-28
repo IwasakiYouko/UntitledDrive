@@ -621,14 +621,8 @@ func (d *db) cleanExpiredChanges() {
 	d.rows("delete from changes where created<now()-make_interval(days=>$1)", changeRetentionDays)
 }
 
-// visibleChangeStats returns the user's highest visible change_log cursor together with the
-// global min/max change IDs used solely to detect 30-day retention pruning or snapshot rollbacks.
-func (d *db) visibleChangeStats(uid string) (latestVisible, globalMin, globalMax int64) {
-	bounds := d.one(`select coalesce(min(id),0) min_id, coalesce(max(id),0) max_id from changes`)
-	if bounds != nil {
-		globalMin = bounds.n("min_id")
-		globalMax = bounds.n("max_id")
-	}
+// latestVisibleChangeID returns the user's highest visible change_log cursor.
+func (d *db) latestVisibleChangeID(uid string) int64 {
 	vis := d.one(`select coalesce(max(ch.id),0) latest_id
 		from changes ch
 		where ch.owner=$1
@@ -639,9 +633,20 @@ func (d *db) visibleChangeStats(uid string) (latestVisible, globalMin, globalMax
 			where t.id=ch.file and t.owner=ch.owner
 		   ))`, uid)
 	if vis != nil {
-		latestVisible = vis.n("latest_id")
+		return vis.n("latest_id")
 	}
-	return latestVisible, globalMin, globalMax
+	return 0
+}
+
+// visibleChangeStats returns the user's highest visible change_log cursor together with the
+// global min/max change IDs used solely to detect 30-day retention pruning or snapshot rollbacks.
+func (d *db) visibleChangeStats(uid string) (latestVisible, globalMin, globalMax int64) {
+	bounds := d.one(`select coalesce(min(id),0) min_id, coalesce(max(id),0) max_id from changes`)
+	if bounds != nil {
+		globalMin = bounds.n("min_id")
+		globalMax = bounds.n("max_id")
+	}
+	return d.latestVisibleChangeID(uid), globalMin, globalMax
 }
 
 func changeCursorNeedsResync(after, globalMin, globalMax int64) bool {
@@ -828,7 +833,9 @@ func (c *request) serveNotificationStream() {
 	if afterID == 0 {
 		afterID = parseStreamCursor(c.q("after"))
 	}
-	afterChange := parseStreamCursor(c.q("afterChange"))
+	rawAfterChange := strings.TrimSpace(c.q("afterChange"))
+	afterChange := parseStreamCursor(rawAfterChange)
+	hasAfterChange := rawAfterChange == "0" || afterChange > 0
 
 	hdr := c.w.Header()
 	hdr.Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -865,7 +872,7 @@ func (c *request) serveNotificationStream() {
 	if wantFiles {
 		changesResync := changeCursorNeedsResync(afterChange, minChangeID, maxChangeID)
 		readyObj["latestChangeId"] = strconv.FormatInt(latestChangeID, 10)
-		readyObj["changesMissed"] = changesResync || (afterChange > 0 && latestChangeID > afterChange)
+		readyObj["changesMissed"] = changesResync || (hasAfterChange && latestChangeID > afterChange)
 		readyObj["changesResync"] = changesResync
 	}
 	readyData, _ := json.Marshal(readyObj)

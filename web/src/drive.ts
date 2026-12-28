@@ -1479,6 +1479,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     }
    }
    area.replaceChildren(toolbar,readonlyBanner,incompleteBanner,tools,live,table,status,footer())
+   if(state.user?.id&&r.changeCursor!=null)notifSync.noteListingCursor(state.user.id,r.changeCursor,true)
   }catch(e){
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen)return
    if(e instanceof DOMException&&e.name==='AbortError')return
@@ -1488,11 +1489,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(fetchCtrl===ctrl){
     fetchCtrl=null
     initialLoading=false
-    if(queuedRefresh&&mountedOnce&&!signal.aborted){
+    if(queuedRefresh&&!signal.aborted){
      const nextReason=queuedReason
      const nextAcks=queuedAcks
      queuedRefresh=false;queuedReason='';queuedAcks=[]
-     queueMicrotask(()=>{void silentRefresh(nextReason,nextAcks)})
+     if(mountedOnce)queueMicrotask(()=>{void silentRefresh(nextReason,nextAcks)})
+     else flushAcks(nextAcks,false)
     }
    }
   }
@@ -1596,6 +1598,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      }
     }
    }
+   if(state.user?.id&&r.changeCursor!=null)notifSync.noteListingCursor(state.user.id,r.changeCursor,false)
    succeeded=true
   }catch(e){
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen)return
@@ -1608,9 +1611,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }
   }finally{
    flushAcks(acks,succeeded)
-   if(refreshCtrl===ctrl)refreshCtrl=null
-   refreshInFlight=false
-   if(queuedRefresh&&!signal.aborted){
+   if(refreshCtrl===ctrl){
+    refreshCtrl=null
+    refreshInFlight=false
+   }
+   if(!refreshInFlight&&queuedRefresh&&!signal.aborted){
     const nextReason=queuedReason
     const nextAcks=queuedAcks
     queuedRefresh=false;queuedReason='';queuedAcks=[]
@@ -1664,6 +1669,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(!d?.remote&&state.user?.id)notifSync.broadcastFilesChanged(state.user.id)
   void silentRefresh(d?.reason||'',d?.ack?[d.ack]:[])
  },{signal})
+ const retryIfUnmounted=()=>{if(!mountedOnce&&!initialLoading&&!signal.aborted)void fetchFiles()}
+ window.addEventListener('online',retryIfUnmounted,{signal})
+ window.addEventListener('pageshow',ev=>{if(ev.persisted)retryIfUnmounted()},{signal})
  if(home){
  area.ondragover=e=>{
   e.preventDefault()
