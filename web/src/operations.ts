@@ -109,11 +109,11 @@ export function backupSeparationUnknownNotice(bs?:Data|null):string{
  const l=lang()
  if(names.length){
   const joined=names.join(' / ')
-  if(l==='en')return `! Separation unconfirmed: could not inspect filesystem stats for local storage pool(s) (${joined}). Do not assume backups are separated from user files; verify actual host mounts.`
-  if(l==='ja')return `! 分離状態未確認：ローカルストレージプール（${joined}）のファイルシステム情報を取得できませんでした。ユーザーファイルと分離済みとはみなさず、ホスト側のマウントを確認してください。`
-  return `! 分盘状态未确认：未能获取本地存储池（${joined}）的文件系统信息，请勿视为备份已与用户文件分开，请在宿主机核实实际挂载盘位。`
+  if(l==='en')return `! Separation unconfirmed: local storage pool(s) (${joined}) have a mount anomaly or unreadable filesystem stats. Do not assume backups are separated from user files; verify actual host mounts.`
+  if(l==='ja')return `! 分離状態未確認：ローカルストレージプール（${joined}）はマウント異常またはファイルシステム情報を取得できません。ユーザーファイルと分離済みとはみなさず、ホスト側のマウントを確認してください。`
+  return `! 分盘状态未确认：本地存储池（${joined}）当前挂载异常或无法获取有效文件系统信息，请勿视为备份已与用户文件分开，请在宿主机核实实际挂载盘位。`
  }
- return t('! 分盘状态未确认：未能获取备份目录或本地存储池的文件系统信息，请勿视为备份已与用户文件分开，请在宿主机核实实际挂载盘位。|! Separation unconfirmed: could not inspect filesystem stats for the backup directory or local storage pools. Do not assume backups are separated from user files; verify actual host mounts.|! 分離状態未確認：バックアップ先またはローカルストレージプールのファイルシステム情報を取得できませんでした。分離済みとはみなさずホスト側でマウントを確認してください。')
+ return t('! 分盘状态未确认：备份目录或本地存储池当前挂载异常或无法获取有效文件系统信息，请勿视为备份已与用户文件分开，请在宿主机核实实际挂载盘位。|! Separation unconfirmed: the backup directory or local storage pools have a mount anomaly or unreadable filesystem stats. Do not assume backups are separated from user files; verify actual host mounts.|! 分離状態未確認：バックアップ先またはローカルストレージプールにマウント異常があるかファイルシステム情報を取得できません。分離済みとはみなさずホスト側でマウントを確認してください。')
 }
 export function backups(signal?:AbortSignal){
  const area=div(),dirAlertHost=div(),listBox=div(),guide=card(),autoBar=row(),pollStatus=hint(''),syncInfo=hint('')

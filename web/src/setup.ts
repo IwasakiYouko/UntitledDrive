@@ -255,7 +255,7 @@ function backupCheckDetail(code:string,f:Data):string{
   case 'unreadable':
    return t('DRIVE_BACKUP 不是有效的宿主机绝对目录或当前服务用户不可读取。请核查容器挂载、目录存在性与属主权限后点击「重新检查环境」。|DRIVE_BACKUP is not a valid readable directory for the service user. Check the mount, directory path, and ownership, then re-check.|DRIVE_BACKUP が有効なディレクトリでないか読み取れません。マウントと所有権を確認して再チェックしてください。')
   default:
-   return t('备份目录已通过基础校验，但未能获取备份目录或本地存储池的文件系统信息，无法确认是否与用户文件存储分离（已标记为未知，请勿视为已分盘，请在宿主机核实实际挂载）。|Backup directory passed basic checks, but filesystem info for the backup directory or local storage pools could not be inspected to confirm separation (marked unknown; do not assume separation, verify host mounts).|バックアップ先の基本確認は通過しましたが、バックアップ先またはローカルストレージプールのファイルシステム情報を取得できないため分離状態は不明です（分離済みとはみなさずホストで確認してください）。')
+   return t('备份目录已通过基础校验，但备份目录或本地存储池当前挂载异常或无法获取有效文件系统信息，无法确认是否与用户文件存储分离（已标记为未知，请勿视为已分盘，请在宿主机核实实际挂载）。|Backup directory passed basic checks, but the backup directory or local storage pools have a mount anomaly or unreadable filesystem stats, so separation cannot be confirmed (marked unknown; do not assume separation, verify host mounts).|バックアップ先の基本確認は通過しましたが、バックアップ先またはローカルストレージプールにマウント異常があるかファイルシステム情報を取得できないため分離状態は不明です（分離済みとはみなさずホストで確認してください）。')
  }
 }
 function envCheckCopy(item:EnvCheck):{label:string; factsText:string; detail:string}{
@@ -1135,7 +1135,7 @@ export function setup(token:string,signal?:AbortSignal){
     }else if(!checking&&!checkErr&&backupReady&&backupSameDisk){
      step6BackupAlertHost.replaceChildren(h('p','envNotice wrap',t('! 同盘提示：备份目录与本地存储池位于同一文件系统，同盘只能防误操作，无法防止整盘故障。|! Same-disk notice: the backup directory shares the same filesystem as a local storage pool; same-disk copies protect against accidental deletion only, not disk failure.|! 同一ディスクの注意：バックアップ先はローカルストレージプールと同一ファイルシステムです。誤操作のみ防げますが、ディスク故障は防げません。')))
     }else if(!checking&&!checkErr&&backupReady&&(backupItem?.status==='unknown'||backupItem?.code==='stat_failed')){
-     step6BackupAlertHost.replaceChildren(h('p','envNotice wrap',t('! 分盘状态未确认：未能获取备份目录或本地存储池的文件系统信息，请勿视为备份已与用户文件分开，请在宿主机核实实际挂载盘位。|! Separation unconfirmed: could not inspect filesystem stats for the backup directory or local storage pools. Do not assume backups are separated from user files; verify actual host mounts.|! 分離状態未確認：バックアップ先またはローカルストレージプールのファイルシステム情報を取得できませんでした。分離済みとはみなさずホスト側でマウントを確認してください。')))
+     step6BackupAlertHost.replaceChildren(h('p','envNotice wrap',t('! 分盘状态未确认：备份目录或本地存储池当前挂载异常或无法获取有效文件系统信息，请勿视为备份已与用户文件分开，请在宿主机核实实际挂载盘位。|! Separation unconfirmed: the backup directory or local storage pools have a mount anomaly or unreadable filesystem stats. Do not assume backups are separated from user files; verify actual host mounts.|! 分離状態未確認：バックアップ先またはローカルストレージプールにマウント異常があるかファイルシステム情報を取得できません。分離済みとはみなさずホスト側でマウントを確認してください。')))
     }else{
      step6BackupAlertHost.replaceChildren()
     }

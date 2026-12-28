@@ -524,21 +524,30 @@ type backupPoolFS struct {
 }
 
 func (d *db) localPoolFSList() []backupPoolFS {
-	rows := d.rows("select id,name from pools where driver='local' order by (id<>'default'),created,id")
+	rows := d.rows("select id,name,marker from pools where driver='local' order by (id<>'default'),created,id")
 	if len(rows) == 0 {
 		rows = []M{{"id": "default", "name": "default"}}
 	}
+	bulkRootFS, bulkRootErr := statPoolFS(bulk.Name())
+	bulkRootOK := bulkRootErr == nil
 	out := make([]backupPoolFS, 0, len(rows))
 	for _, r := range rows {
 		pid := r.s("id")
 		if !simple.MatchString(pid) {
 			continue
 		}
+		marker := r.s("marker")
+		markerOK := poolSentinelMatches(pid, marker)
 		pfs, perr := statPoolFS(filepath.Join(bulk.Name(), pid))
+		mountStatus := evaluateLocalMount(pid, markerOK, bulkRootOK, bulkRootFS.dev, perr == nil, pfs.dev)
+		// Never trust a parent mountpoint dev when the pool is deterministically known mount_lost
+		// or fails its .drive sentinel check, so backup separation never asserts separate_fs
+		// against a detached pool's parent directory.
+		hasFS := perr == nil && mountStatus != "mount_lost" && (marker == "" || markerOK)
 		out = append(out, backupPoolFS{
 			id:    pid,
 			name:  fallback(r.s("name"), pid),
-			hasFS: perr == nil,
+			hasFS: hasFS,
 			dev:   pfs.dev,
 		})
 	}
