@@ -3502,6 +3502,7 @@ func TestNonDefaultActivePoolRestartResidualSentinelGuard(t *testing.T) {
 func TestBackupDirUnavailableManualScheduledAndPrevReadyProtection(t *testing.T) {
 	root, d := setupDriveFixture(t)
 	superCookie := seedUserSession(d, "bk-unavail-sup", "superadmin", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
 	stateDir := filepath.Join(root, "postgres", "state")
 	backupDir := filepath.Join(root, "backup-vol")
 	movedDir := filepath.Join(root, "backup-vol-detached")
