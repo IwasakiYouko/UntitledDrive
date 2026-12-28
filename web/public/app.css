@@ -66,7 +66,13 @@ summary{padding:11px 10px;min-height:44px;line-height:22px;border-radius:var(--r
 .retireList li{overflow-wrap:anywhere;line-height:1.5}
 .retireList button{margin-top:4px;min-height:40px}
 .metrics .poolSummaryCard{grid-column:1/-1}
-.userCard.current{background:var(--selected);border-color:var(--primary);box-shadow:inset 4px 0 var(--primary)}
+.userCard.current{background:var(--selected);border-color:var(--primary);box-shadow:inset 4px 0 var(--primary);outline:1px solid var(--primary);outline-offset:-1px}
+.userCardHead{gap:8px;align-items:center}
+.stateTag.currentTag{background:var(--primary);border-color:var(--primary);color:var(--on-primary);font-weight:600}
+.userModalContext,.userDetailsHead{padding:8px 10px;border:var(--line);border-left:3px solid var(--primary);border-radius:var(--r-ctl);background:var(--surface-sunken);gap:8px;align-items:center}
+.userDetailsHead{margin:8px 0}
+.userDetails>summary{font-weight:500}
+.userDetails[open]>summary{background:var(--surface-sunken);border:var(--line)}
 .userDetails>button{margin-top:10px;align-self:flex-start}
 .autoBar{padding:8px 12px;border:var(--line);border-radius:var(--r-ctl);background:var(--surface-sunken);justify-content:space-between}
 .autoBar button,.snapPick{min-height:44px}
@@ -453,4 +459,5 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
  .notifBar .end{margin-left:0}
  .cacheGrid,.providerGrid,.smtpStatsGrid{grid-template-columns:1fr}
  .userSearchForm{min-width:0;width:100%}
+ .userCardHead .stateTag.currentTag{margin-left:0}
 }

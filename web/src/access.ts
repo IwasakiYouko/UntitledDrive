@@ -17,9 +17,9 @@ function status(cell:Data){
 function keys(data:Data,dir=''){
  return Object.keys(data).filter(k=>/^[a-z0-9_-]+\.(device|external)$/.test(k)&&(!dir||k.endsWith('.'+dir))).sort()
 }
-export function permissions(ids:string[]){
+export function permissions(ids:string[],opts?:{subject?:HTMLElement;onDone?:()=>unknown}){
  if(!ids.length||ids.length>500)throw Error(t('请选择 1 至 500 位用户|Select 1–500 users|1～500人選択してください'))
- const box=div(),dialog=modal(ruleTitle,box)
+ const box=div(),dialog=modal(ruleTitle,opts?.subject,box)
  const single=ids.length===1
  const path=single?'/admin/users/'+id(ids[0])+'/permissions':'/admin/permissions'
  void load(box,async()=>{
@@ -34,7 +34,9 @@ export function permissions(ids:string[]){
  const submit=btn(save,async()=>{
  if(Date.now()>expires)throw Error(t('预览已过期，请重新预览。|Preview expired. Review again.|期限切れです。再確認してください。'))
  await patch(path,single?{rules}:{ids,rules})
- dialog.close();await refresh()
+ dialog.close()
+ if(opts?.onDone)await opts.onDone()
+ else await refresh()
  },'primary')
  editor.hidden=true
  preview.replaceChildren(hint(t('涉及账号数|Accounts affected|対象人数')+' · '+ids.length),

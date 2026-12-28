@@ -11,7 +11,7 @@ import {
 
 import {transfers,transfersLabel,verification,audit,adminVisits,backups,smtpPanel, checkPolicy, limits, settingLabels} from './operations'
 export {adminPages}
-const openPermissions=(uids:string[])=>{void lazyChunk(()=>import('./access')).then(m=>m.permissions(uids)).catch(fail)}
+const openPermissions=(uids:string[],opts?:{subject?:HTMLElement;onDone?:()=>unknown})=>{void lazyChunk(()=>import('./access')).then(m=>m.permissions(uids,opts)).catch(fail)}
 const root=()=>state.user?.role==='superadmin'
 const roles={user:'用户|User|ユーザー',admin:'管理员|Administrator|管理者',superadmin:'超级管理员|Super admin|最高管理者'}
 const policies:Data={...settingLabels,shareByName:'允许按用户名共享|Share by username|ユーザー名で共有',attack:'加强验证|Enhanced verification|認証を強化',mode:'验证方式|Method|認証方法',enabled:'启用|Enable|有効',approval:'注册需要审核|Require approval|承認制',adminIdle:'管理员闲置超时（分钟）|Admin idle timeout (min)|管理者タイムアウト（分）',defaultQuota:'默认配额|Default quota|既定容量',trashDays:'回收站保留天数|Trash retention (days)|ゴミ箱保持日数',maxVersions:'保留版本数|Version limit|バージョン数',workers:'并行任务数|Workers|並列数',defaultDays:'默认有效天数|Default lifetime (days)|有効日数',maxDays:'最大有效天数|Maximum lifetime (days)|最大日数',allowPermanent:'允许永久链接|Allow permanent links|無期限リンク',locale:'备用语言|Fallback language|代替言語',theme:'默认主题|Theme|テーマ',transcode:'转码|Transcoding|変換',welcome:'欢迎语|Welcome|挨拶',announcement:'公告|Announcement|お知らせ',copyright:'版权信息|Copyright|著作権',mascot:'显示看板娘|Show mascot|キャラクター表示'}
@@ -1006,6 +1006,23 @@ function settings(key:string){
  })
  return box
 }
+function userStatusBadge(stRaw:unknown){
+ const st=String(stRaw||'active')
+ return h('span','stateTag poolTag'+(st==='pending'?' warn':st==='disabled'?' bad':''),`${st==='active'?'●':st==='pending'?'!':'⊘'} ${statusName(st)}`)
+}
+function userIdentityBar(u:Data,extraCls='userModalContext'){
+ const uname=String(u.username||u.id||'')
+ const dname=String(u.displayName||'').trim()
+ const nameNode=dname&&dname!==uname
+  ?h('span','wrap',h('strong','',uname),' ',h('small','muted',`（${dname}）`))
+  :h('strong','wrap',uname)
+ return h('div','row '+extraCls,
+  userAvatar(u,'userAvatar'),
+  nameNode,
+  userStatusBadge(u.status),
+  h('span','stateTag unknown poolTag',statusName(String(u.role||'user')))
+ )
+}
 function editUser(u?:Data,onDone?:()=>unknown){
  const path='/admin/users'+(u?'/'+id(u.id):'')
  const doneAction=async()=>{if(onDone)await onDone();else await refresh()}
@@ -1017,7 +1034,7 @@ function editUser(u?:Data,onDone?:()=>unknown){
   emptyHint:'留空将按站点默认配额创建；填写 0 表示 0 B（禁止新写入）|Leave blank to use site default quota; enter 0 for 0 B (no upload allowance)|空欄はサイト既定容量を適用、0 は 0 B（書き込み不可）',
   zeroHint:'配额为 0 B 时用户仅可浏览/删除，不能上传新文件|At 0 B quota the user can browse/delete only and cannot upload|0 B の場合、閲覧・削除のみで新規アップロードはできません'
  })
- const d=modal(u?edit:add,form(save,async v=>{
+ const d=modal(u?edit:add,u&&userIdentityBar(u),form(save,async v=>{
   const q=quotaCtrl.read()
   if(u){
    if(q.changed&&q.value!==null&&q.value!==Number(u.quota??0))v.quota=q.value
@@ -1039,13 +1056,19 @@ function editUser(u?:Data,onDone?:()=>unknown){
  }
 }
 function usersPanel(signal?:AbortSignal){
+ const viewerId=state.user?.id||''
+ if(activeAdminViewerId!==viewerId){activeAdminViewerId=viewerId;activeAdminUserId=''}
  const box=div(),table=div(),pager=h('div','row pager')
+ const live=h('span','srOnly');live.setAttribute('aria-live','polite');live.setAttribute('aria-atomic','true')
+ const announce=(text:string)=>{live.textContent='';queueMicrotask(()=>{live.textContent=text})}
  const chosen=new Set<string>()
  const pageSize=20
  let q='',statusFilter='',roleFilter='',page=1,total=0,hasMore=false,pendingCount=0,reqGen=0,debounceTimer=0
+ let openUserId=''
+ let pendingFocus:{uid:string;action:string}|null=null
 
  const ops=row()
- if(root())ops.append(btn('批量协议权限|Batch permissions|権限の一括変更',()=>openPermissions([...chosen]),'outline'))
+ if(root())ops.append(btn('批量协议权限|Batch permissions|権限の一括変更',()=>openPermissions([...chosen],{onDone:()=>fetchPage(false)}),'outline'))
  ops.append(btn(add,()=>editUser(undefined,()=>fetchPage(false)),'primary'),link(adminPages.invites,'admin/invites','outline'))
 
  const tabAll=btn('全部|All|すべて',()=>{if(statusFilter!==''){statusFilter='';page=1;void fetchPage(true)}},'outline')
@@ -1101,6 +1124,25 @@ function usersPanel(signal?:AbortSignal){
   }
  }
  const markCurrentUser=(uid:string)=>{activeAdminUserId=uid;syncCurrentUser()}
+ const scheduleRestoreFocus=(uid:string,action='summary')=>{pendingFocus={uid,action}}
+ const restoreUserFocus=(uid:string,action='summary',preventScroll=true)=>{
+  if(signal?.aborted)return
+  const openDlg=document.querySelector<HTMLDialogElement>('dialog[open]')
+  if(openDlg){
+   openDlg.addEventListener('close',()=>{queueMicrotask(()=>{if(!signal?.aborted)restoreUserFocus(uid,action,preventScroll)})},{once:true})
+   return
+  }
+  let matchedCard:HTMLElement|null=null
+  for(const el of table.children){
+   if(el instanceof HTMLElement&&el.dataset.userId===uid){matchedCard=el;break}
+  }
+  const targetEl=matchedCard?.querySelector<HTMLElement>(`[data-user-action="${action}"]`)
+   ||matchedCard?.querySelector<HTMLElement>('.userDetails > summary')
+   ||table.querySelector<HTMLElement>('.userDetails > summary')
+   ||tabsRow.querySelector<HTMLElement>('[aria-pressed="true"]')
+   ||searchInput
+  targetEl?.focus(preventScroll?{preventScroll:true}:undefined)
+ }
 
  const renderPager=()=>{
   const totalPages=Math.max(1,Math.ceil(total/pageSize))
@@ -1113,6 +1155,7 @@ function usersPanel(signal?:AbortSignal){
  }
 
  const reviewUser=(r:Data,decision:'approve'|'reject')=>{
+  const uid=String(r.id)
   const isApprove=decision==='approve'
   const label=isApprove?'通过审核|Approve user|登録を承認':'拒绝申请|Reject user|申請を却下'
   const details=isApprove
@@ -1120,15 +1163,17 @@ function usersPanel(signal?:AbortSignal){
    :`${String(r.username)} — ${t('拒绝后账号状态将变为「已停用」并阻止登录，保留账号记录与审计日志。|Rejecting marks the account disabled (blocking sign-in) while keeping the record and audit log.|却下するとアカウントは「無効」となりログインできなくなります（記録と監査ログは保持）。')}`
   ask(label,details,async()=>{
    try{
-    const updated=await post('/admin/users/'+id(String(r.id))+'/'+decision)
+    const updated=await post('/admin/users/'+id(uid)+'/'+decision)
     toast(isApprove
      ?`${t('审核已通过|User approved|承認しました')}：${String(updated.username||r.username)}（${statusName(String(updated.status||'active'))}）`
      :`${t('申请已拒绝|Registration rejected|却下しました')}：${String(updated.username||r.username)}（${statusName(String(updated.status||'disabled'))}）`)
+    scheduleRestoreFocus(uid,decision)
     await fetchPage(false)
    }catch(e){
     if(e instanceof ApiError&&e.status===409){
      const curSt=e.data?.status?statusName(String(e.data.status)):t('已变化|changed|変更済み')
      toast(`${t('该用户状态已由其他操作变更，列表已自动刷新|User status was changed by another action; list refreshed|他の操作により状態が変更されたため一覧を更新しました')}（${curSt}）`,true)
+     scheduleRestoreFocus(uid,decision)
      await fetchPage(false)
      return
     }
@@ -1142,20 +1187,27 @@ function usersPanel(signal?:AbortSignal){
   renderPager()
   table.replaceChildren()
   if(!rows.length){
+   openUserId=''
    table.append(card(hint(statusFilter==='pending'
     ?'当前没有待审核用户。|No pending users awaiting review.|承認待ちのユーザーはありません。'
     :empty)))
    return
   }
+  if(openUserId&&!rows.some(r=>String(r.id)===openUserId))openUserId=''
   for(const r of rows){
    const item='/admin/users/'+id(r.id),bar=row(),uid=String(r.id)
    const canManage=state.user!.id!==r.id&&(root()||r.role==='user')
-   const runOp=async(fn:Action)=>{
+   const runOp=async(fn:Action,actionKey:string)=>{
     const res=await fn() as Data
+    scheduleRestoreFocus(uid,actionKey)
     await fetchPage(false)
-    if(res?.url)modal(adminPages.users,h('p','wrap',localURL(res.url)),btn('复制|Copy|コピー',()=>copy(localURL(res.url))))
+    if(res?.url)modal(adminPages.users,userIdentityBar(r),h('p','wrap',localURL(res.url)),btn('复制|Copy|コピー',()=>copy(localURL(res.url))))
    }
-   const command=(name:string,op:string,fn:Action=()=>post(item+'/'+op),cls='')=>btn(name,()=>ask(name,r.username||r.id,()=>runOp(fn)),cls)
+   const command=(name:string,op:string,fn:Action=()=>post(item+'/'+op),cls='',actionKey=op||'delete')=>{
+    const b=btn(name,()=>{markCurrentUser(uid);ask(name,r.username||r.id,()=>runOp(fn,actionKey))},cls)
+    b.dataset.userAction=actionKey
+    return b
+   }
    if(root()){
     const mark=input('selected','checkbox',chosen.has(r.id))
     mark.className='checkInput'
@@ -1164,38 +1216,50 @@ function usersPanel(signal?:AbortSignal){
     const markBox=h('span','checkBox');markBox.setAttribute('aria-hidden','true')
     const markWrap=h('label','rowCheck inlineCheck',mark,markBox)
     markWrap.addEventListener('click',e=>e.stopPropagation())
-    bar.append(markWrap,btn('协议权限|Permissions|権限',()=>{markCurrentUser(uid);openPermissions([r.id])}))
+    const permBtn=btn('协议权限|Permissions|権限',()=>{
+     markCurrentUser(uid)
+     openPermissions([r.id],{subject:userIdentityBar(r),onDone:()=>{scheduleRestoreFocus(uid,'permissions');return fetchPage(false)}})
+    })
+    permBtn.dataset.userAction='permissions'
+    bar.append(markWrap,permBtn)
    }
    if(canManage&&r.status==='pending'){
-    bar.append(
-     btn('通过审核|Approve|承認',()=>{markCurrentUser(uid);reviewUser(r,'approve')},'primary'),
-     btn('拒绝申请|Reject|却下',()=>{markCurrentUser(uid);reviewUser(r,'reject')},'danger')
-    )
+    const approveBtn=btn('通过审核|Approve|承認',()=>{markCurrentUser(uid);reviewUser(r,'approve')},'primary')
+    approveBtn.dataset.userAction='approve'
+    const rejectBtn=btn('拒绝申请|Reject|却下',()=>{markCurrentUser(uid);reviewUser(r,'reject')},'danger')
+    rejectBtn.dataset.userAction='reject'
+    bar.append(approveBtn,rejectBtn)
    }
    if(canManage){
+    const editBtn=btn(edit,()=>{markCurrentUser(uid);editUser(r,()=>{scheduleRestoreFocus(uid,'edit');return fetchPage(false)})},'outline')
+    editBtn.dataset.userAction='edit'
     bar.append(
-     btn(edit,()=>{markCurrentUser(uid);editUser(r,()=>fetchPage(false))},'outline'),
+     editBtn,
      command('解锁|Unlock|ロック解除','unlock'),
      command('下线|Sign out|ログアウト','revoke'),
      command('密码重置链接|Reset link|リセットリンク','reset')
     )
-    if(r.hasAvatar)bar.append(command('清除头像|Clear avatar|アバターを削除','avatar',()=>del(item+'/avatar')))
+    if(r.hasAvatar)bar.append(command('清除头像|Clear avatar|アバターを削除','avatar',()=>del(item+'/avatar'),'','avatar'))
     if(root()&&r.totp)bar.append(command('清除二次验证|Reset 2FA|二段階認証を解除','clear-totp'))
-    bar.append(command(remove,'',()=>del(item),'danger'))
+    bar.append(command(remove,'',()=>del(item),'danger','delete'))
    }
    const st=String(r.status||'active')
-   const statusTag=h('span','stateTag poolTag'+(st==='pending'?' warn':st==='disabled'?' bad':''),`${st==='active'?'●':st==='pending'?'!':'⊘'} ${statusName(st)}`)
+   const uname=String(r.username||r.id)
+   const statusTag=userStatusBadge(st)
    const roleTag=h('span','stateTag unknown poolTag',statusName(String(r.role||'user')))
-   const curTag=h('span','stateTag','▸ '+t('当前项|Current|選択中'))
+   const curTag=h('span','stateTag currentTag','▸ '+t('当前项|Current|選択中'))
    curTag.dataset.currentTag='1'
    const isCurrentUser=activeAdminUserId===uid
    curTag.hidden=!isCurrentUser
    const quotaSummary=hint(`${t(labels.used)} ${size(r.used)} / ${t(labels.quota)} ${size(r.quota)}${r.email?' · '+String(r.email):''}`)
    const more=h('details','userDetails')
    const summary=h('summary','',t('详情|Details|詳細'))
-   more.append(summary,facts({...r,acceptedTermsVersion:typeof r.acceptedTermsVersion==='number'?r.acceptedTermsVersion:t('未记录（历史或管理员创建账号）|Not recorded (legacy or admin-created)|未記録（既存または管理者作成）')}))
+   summary.dataset.userAction='summary'
+   summary.setAttribute('aria-label',`${t('详情|Details|詳細')} · ${uname}（${statusName(st)}）`)
+   more.append(summary,userIdentityBar(r,'userDetailsHead'),facts({...r,acceptedTermsVersion:typeof r.acceptedTermsVersion==='number'?r.acceptedTermsVersion:t('未记录（历史或管理员创建账号）|Not recorded (legacy or admin-created)|未記録（既存または管理者作成）')}))
+   const headRow=h('div','row userCardHead',userAvatar(r,'userAvatar'),h('strong','wrap',uname),statusTag,roleTag,curTag)
    const cardEl=card(
-    row(userAvatar(r,'userAvatar'),h('strong','wrap',String(r.username||r.id)),statusTag,roleTag,curTag),
+    headRow,
     quotaSummary,
     bar,
     more
@@ -1203,34 +1267,44 @@ function usersPanel(signal?:AbortSignal){
    cardEl.classList.add('userCard')
    if(isCurrentUser){cardEl.classList.add('current');summary.setAttribute('aria-current','true')}
    cardEl.dataset.userId=uid
-   const collapse=btn('收起详情|Close details|詳細を閉じる',()=>{more.open=false;summary.focus()},'outline')
+   if(openUserId===uid){
+    more.dataset.restoring='1'
+    more.open=true
+   }
+   const collapse=btn('收起详情|Close details|詳細を閉じる',()=>{more.open=false;summary.focus({preventScroll:true})},'outline')
    more.append(collapse)
    more.addEventListener('toggle',()=>{
+    if(more.dataset.restoring==='1'){delete more.dataset.restoring;return}
     if(more.open){
      delete more.dataset.autoClose
+     const scrollHost=box.closest<HTMLElement>('.scroll')
+     const beforeTop=cardEl.getBoundingClientRect().top
      for(const other of table.querySelectorAll<HTMLDetailsElement>('.userDetails[open]')){
       if(other!==more){other.dataset.autoClose='1';other.open=false}
      }
+     if(scrollHost){
+      const delta=cardEl.getBoundingClientRect().top-beforeTop
+      if(Math.abs(delta)>1)scrollHost.scrollTop+=delta
+     }
+     openUserId=uid
      markCurrentUser(uid)
+     announce(`${t('已展开用户详情|Expanded user details|ユーザー詳細を展開しました')}：${uname}（${statusName(st)}）`)
     }else if(more.dataset.autoClose==='1'){
      delete more.dataset.autoClose
     }else{
+     if(openUserId===uid)openUserId=''
      markCurrentUser(uid)
-     if(document.activeElement===document.body||more.contains(document.activeElement))summary.focus()
+     announce(`${t('已收起用户详情|Collapsed user details|ユーザー詳細を閉じました')}：${uname}`)
+     if(document.activeElement===document.body||more.contains(document.activeElement)){
+      summary.focus({preventScroll:true})
+      cardEl.scrollIntoView({block:'nearest'})
+     }
     }
    })
    more.addEventListener('keydown',e=>{
-    if(e.key==='Escape'&&more.open){e.preventDefault();e.stopPropagation();more.open=false;summary.focus()}
+    if(e.key==='Escape'&&more.open){e.preventDefault();e.stopPropagation();more.open=false;summary.focus({preventScroll:true})}
    })
    table.append(cardEl)
-  }
-  if(activeAdminUserId&&!document.querySelector('dialog')&&document.activeElement===document.body){
-   for(const el of table.children){
-    if(el instanceof HTMLElement&&el.dataset.userId===activeAdminUserId){
-     el.querySelector<HTMLElement>('.userDetails > summary')?.focus()
-     break
-    }
-   }
   }
  }
 
@@ -1253,7 +1327,22 @@ function usersPanel(signal?:AbortSignal){
     void fetchPage(showLoading)
     return
    }
+   const scrollHost=box.closest<HTMLElement>('.scroll')
+   const savedScroll=!showLoading&&scrollHost?scrollHost.scrollTop:null
    renderRows(rows)
+   if(savedScroll!==null&&scrollHost)scrollHost.scrollTop=savedScroll
+   const focusReq=pendingFocus
+   pendingFocus=null
+   if(focusReq){
+    const openDlg=document.querySelector<HTMLDialogElement>('dialog[open]')
+    if(openDlg){
+     openDlg.addEventListener('close',()=>{queueMicrotask(()=>{if(!signal?.aborted)restoreUserFocus(focusReq.uid,focusReq.action,true)})},{once:true})
+    }else{
+     queueMicrotask(()=>{if(!signal?.aborted)restoreUserFocus(focusReq.uid,focusReq.action,true)})
+    }
+   }else if(activeAdminUserId&&!document.querySelector('dialog[open]')&&document.activeElement===document.body){
+    restoreUserFocus(activeAdminUserId,'summary',true)
+   }
   }catch(e){
    if(signal?.aborted||gen!==reqGen)return
    table.replaceChildren(h('div','error',message(e)),btn(retry,()=>fetchPage(true)))
@@ -1261,7 +1350,7 @@ function usersPanel(signal?:AbortSignal){
  }
 
  updateTabStates()
- box.append(ops,tabsRow,filterRow,table,pager)
+ box.append(ops,tabsRow,filterRow,live,table,pager)
  void fetchPage(true)
  return box
 }
@@ -1477,7 +1566,7 @@ async function editPool(p?:Data){
  show(0)
 }
 const nodeLabel='节点登记|Node enrollments|ノード登録'
-let activeAdminUserId=''
+let activeAdminUserId='',activeAdminViewerId=''
 function nodeEnrollments(){
  const area=div(),d=modal(nodeLabel,hint('仅限服务器已配置的独立节点。一次性登记码 15 分钟内有效，请核对证书指纹后再批准；撤销后阻断新的远端访问与转存，不保证中止在途传输，本地已有副本仍可读取。|Only server-configured node profiles can enroll. One-time codes expire in 15 minutes; verify the certificate fingerprint before approving. Revocation blocks new remote access and transfers, does not abort in-flight transfers, and existing local copies remain readable.|サーバー設定済みのノードのみ登録できます。ワンタイムコードは15分間有効です。証明書フィンガープリントを確認して承認してください。取消は新規のリモートアクセスと転送を遮断します（実行中の転送中断は保証せず、ローカルの既存コピーは引き続き読み取り可能です）。'),area)
  const update=():Promise<void>=>load(area,async()=>{
