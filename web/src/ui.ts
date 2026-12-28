@@ -114,6 +114,7 @@ const errors:Data={
  password_required:'需要输入或重新验证分享密码|Share password verification required|共有パスワードの認証が必要です',
  share_locked:'分享密码连续输入错误过多，当前来源已暂时锁定（最长 15 分钟），请稍后再试（已验证访客及其他来源不受影响）|Too many incorrect share password attempts; this source is temporarily locked (up to 15 minutes; already-verified visitors and other sources are unaffected)|共有パスワードの誤入力が多すぎるため、この接続元は一時ロックされています（最大15分・認証済みの訪問者や他の接続元には影響しません）',
  ticket_expired:'播放凭证已失效，正在重新获取|Playback ticket expired|再生チケットの有効期限が切れました',
+ bundle_ticket_invalid:'打包下载凭证无效或已失效，请重新发起下载|Folder ZIP download ticket is invalid or expired. Please start again.|フォルダZIPのダウンロード資格情報が無効または期限切れです。もう一度開始してください。',
  unsupported:'暂不支持此预览格式|Preview format not supported|この形式のプレビューは非対応です',
  probe:'无法识别媒体或未安装检测工具|Cannot inspect media file|メディアを解析できません',
  conversion:'媒体转换失败或超时|Media conversion failed or timed out|メディア変換に失敗またはタイムアウトしました',

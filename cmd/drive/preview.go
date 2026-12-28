@@ -17,6 +17,7 @@ import (
 	"math"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -44,23 +45,62 @@ var (
 	maxBundleBytes          int64 = 50 * 1000 * 1000 * 1000
 	bundleGlobalLimit             = 3
 	bundlePerRequesterLimit       = 1
+	bundleKeepaliveInterval       = 15 * time.Second
 
-	bundleMu     sync.Mutex
-	bundleActive = 0
-	bundleByKey  = map[string]int{}
+	bundleMu      sync.Mutex
+	bundleActive  = 0
+	bundleByKey   = map[string]int{}
+	bundleQueue   []*bundleWaiter
+	bundleTickets = map[string]*bundleTicket{}
 )
 
-// tryAcquireBundleSlot enforces LNK-09's default concurrency caps (1 per user/visitor, 3 global)
-// non-blockingly so a full queue never stalls an open PostgreSQL transaction or links row lock.
-func tryAcquireBundleSlot(key string) (func(), bool) {
-	bundleMu.Lock()
-	if bundleActive >= bundleGlobalLimit || bundleByKey[key] >= bundlePerRequesterLimit {
-		bundleMu.Unlock()
-		return nil, false
-	}
-	bundleActive++
-	bundleByKey[key]++
-	bundleMu.Unlock()
+type bundleQueuePos struct {
+	Position     int    `json:"position"`
+	QueueLength  int    `json:"queueLength"`
+	ActiveGlobal int    `json:"activeGlobal"`
+	MaxGlobal    int    `json:"maxGlobal"`
+	PerUserLimit int    `json:"perUserLimit"`
+	Reason       string `json:"reason"`
+}
+
+type bundleWaiter struct {
+	key        string
+	promoted   chan func()
+	posCh      chan bundleQueuePos
+	lastPos    int
+	lastLen    int
+	lastReason string
+	removed    bool
+}
+
+type bundleTicket struct {
+	id          string
+	isPublic    bool
+	reqKey      string
+	fileID      string
+	tokenDigest string
+	cookieHash  string
+	targetParam string
+	visitorKey  string
+	release     func()
+	claimed     chan struct{}
+}
+
+type bundlePreflightInfo struct {
+	isFolder    bool
+	isPublic    bool
+	reqKey      string
+	fileID      string
+	folderName  string
+	fileCount   int64
+	totalBytes  int64
+	tokenDigest string
+	cookieHash  string
+	targetParam string
+	visitorKey  string
+}
+
+func makeBundleReleaseLocked(key string) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -73,9 +113,550 @@ func tryAcquireBundleSlot(key string) (func(), bool) {
 			} else {
 				bundleByKey[key]--
 			}
+			promoteBundleWaitersLocked()
+			notifyBundlePositionsLocked()
 			bundleMu.Unlock()
 		})
-	}, true
+	}
+}
+
+func promoteBundleWaitersLocked() {
+	if len(bundleQueue) == 0 {
+		return
+	}
+	kept := bundleQueue[:0]
+	for _, w := range bundleQueue {
+		if w.removed {
+			continue
+		}
+		if bundleActive < bundleGlobalLimit && bundleByKey[w.key] < bundlePerRequesterLimit {
+			bundleActive++
+			bundleByKey[w.key]++
+			w.removed = true
+			w.promoted <- makeBundleReleaseLocked(w.key)
+			continue
+		}
+		kept = append(kept, w)
+	}
+	for i := len(kept); i < len(bundleQueue); i++ {
+		bundleQueue[i] = nil
+	}
+	bundleQueue = kept
+}
+
+func notifyBundlePositionsLocked() {
+	qLen := len(bundleQueue)
+	for i, w := range bundleQueue {
+		if w.removed {
+			continue
+		}
+		reason := "global"
+		if bundleByKey[w.key] >= bundlePerRequesterLimit {
+			reason = "requester"
+		}
+		pos := i + 1
+		if pos == w.lastPos && qLen == w.lastLen && reason == w.lastReason {
+			continue
+		}
+		w.lastPos, w.lastLen, w.lastReason = pos, qLen, reason
+		upd := bundleQueuePos{
+			Position:     pos,
+			QueueLength:  qLen,
+			ActiveGlobal: bundleActive,
+			MaxGlobal:    bundleGlobalLimit,
+			PerUserLimit: bundlePerRequesterLimit,
+			Reason:       reason,
+		}
+		select {
+		case <-w.posCh:
+		default:
+		}
+		w.posCh <- upd
+	}
+}
+
+// bundleEnqueue implements LNK-09 / LNK-09.3 FIFO queueing (1 per user/visitor, 3 global)
+// with zero arbitrary timeouts and non-blocking position updates.
+func bundleEnqueue(key string) (func(), *bundleWaiter, bundleQueuePos) {
+	bundleMu.Lock()
+	defer bundleMu.Unlock()
+	if bundleActive < bundleGlobalLimit && bundleByKey[key] < bundlePerRequesterLimit {
+		bundleActive++
+		bundleByKey[key]++
+		return makeBundleReleaseLocked(key), nil, bundleQueuePos{
+			Position:     0,
+			QueueLength:  len(bundleQueue),
+			ActiveGlobal: bundleActive,
+			MaxGlobal:    bundleGlobalLimit,
+			PerUserLimit: bundlePerRequesterLimit,
+		}
+	}
+	reason := "global"
+	if bundleByKey[key] >= bundlePerRequesterLimit {
+		reason = "requester"
+	}
+	w := &bundleWaiter{
+		key:        key,
+		promoted:   make(chan func(), 1),
+		posCh:      make(chan bundleQueuePos, 1),
+		lastPos:    len(bundleQueue) + 1,
+		lastLen:    len(bundleQueue) + 1,
+		lastReason: reason,
+	}
+	bundleQueue = append(bundleQueue, w)
+	pos := bundleQueuePos{
+		Position:     w.lastPos,
+		QueueLength:  w.lastLen,
+		ActiveGlobal: bundleActive,
+		MaxGlobal:    bundleGlobalLimit,
+		PerUserLimit: bundlePerRequesterLimit,
+		Reason:       reason,
+	}
+	notifyBundlePositionsLocked()
+	return nil, w, pos
+}
+
+func bundleCancelWaiter(w *bundleWaiter) {
+	var promotedRelease func()
+	bundleMu.Lock()
+	if !w.removed {
+		w.removed = true
+		kept := bundleQueue[:0]
+		for _, item := range bundleQueue {
+			if item != w && !item.removed {
+				kept = append(kept, item)
+			}
+		}
+		for i := len(kept); i < len(bundleQueue); i++ {
+			bundleQueue[i] = nil
+		}
+		bundleQueue = kept
+		notifyBundlePositionsLocked()
+	} else {
+		select {
+		case promotedRelease = <-w.promoted:
+		default:
+		}
+	}
+	bundleMu.Unlock()
+	if promotedRelease != nil {
+		promotedRelease()
+	}
+}
+
+func bundleAcquireWait(ctx context.Context, key string) (func(), error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	release, w, _ := bundleEnqueue(key)
+	if release != nil {
+		return release, nil
+	}
+	select {
+	case rel := <-w.promoted:
+		if ctx.Err() != nil {
+			rel()
+			return nil, ctx.Err()
+		}
+		return rel, nil
+	case <-ctx.Done():
+		bundleCancelWaiter(w)
+		return nil, ctx.Err()
+	}
+}
+
+func tryAcquireBundleSlot(key string) (func(), bool) {
+	bundleMu.Lock()
+	if bundleActive >= bundleGlobalLimit || bundleByKey[key] >= bundlePerRequesterLimit {
+		bundleMu.Unlock()
+		return nil, false
+	}
+	bundleActive++
+	bundleByKey[key]++
+	rel := makeBundleReleaseLocked(key)
+	bundleMu.Unlock()
+	return rel, true
+}
+
+func bundleIssueTicket(pf bundlePreflightInfo, release func()) *bundleTicket {
+	tk := &bundleTicket{
+		id:          id(),
+		isPublic:    pf.isPublic,
+		reqKey:      pf.reqKey,
+		fileID:      pf.fileID,
+		tokenDigest: pf.tokenDigest,
+		cookieHash:  pf.cookieHash,
+		targetParam: pf.targetParam,
+		visitorKey:  pf.visitorKey,
+		release:     release,
+		claimed:     make(chan struct{}),
+	}
+	bundleMu.Lock()
+	bundleTickets[tk.id] = tk
+	bundleMu.Unlock()
+	return tk
+}
+
+func bundleClaimTicket(ticketID string, isPublic bool, fileID, tokenDigest, cookieHash, targetParam, visitorKey string) (func(), bool) {
+	bundleMu.Lock()
+	tk := bundleTickets[ticketID]
+	if tk == nil || tk.isPublic != isPublic {
+		bundleMu.Unlock()
+		return nil, false
+	}
+	matched := false
+	if isPublic {
+		matched = tk.tokenDigest == tokenDigest && tk.targetParam == targetParam && tk.visitorKey == visitorKey
+	} else {
+		matched = tk.fileID == fileID && tk.cookieHash != "" && tk.cookieHash == cookieHash
+	}
+	if !matched {
+		bundleMu.Unlock()
+		return nil, false
+	}
+	delete(bundleTickets, ticketID)
+	close(tk.claimed)
+	rel := tk.release
+	bundleMu.Unlock()
+	return rel, true
+}
+
+func bundleRevokeTicket(ticketID string) {
+	var rel func()
+	bundleMu.Lock()
+	if tk := bundleTickets[ticketID]; tk != nil {
+		delete(bundleTickets, ticketID)
+		rel = tk.release
+	}
+	bundleMu.Unlock()
+	if rel != nil {
+		rel()
+	}
+}
+
+func writeBundleSSE(w http.ResponseWriter, flusher http.Flusher, event string, payload any) bool {
+	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, jsonStr(payload)); err != nil {
+		return false
+	}
+	flusher.Flush()
+	return true
+}
+
+func (c *request) withReadTx(fn func()) {
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	default:
+		fail(503, "busy", "请稍后再试")
+	}
+	d := connect()
+	prev := c.db
+	c.db = d
+	defer func() {
+		c.db = prev
+		d.close()
+	}()
+	d.rows("BEGIN READ ONLY")
+	fn()
+	d.rows("COMMIT")
+}
+
+// runBundlePreflight performs a strictly read-only check (zero DB writes, zero row locks,
+// zero downloads/visits billing) to validate auth/link/folder/limits before entering the bundle queue.
+func (c *request) runBundlePreflight(p []string) bundlePreflightInfo {
+	var info bundlePreflightInfo
+	c.withReadTx(func() {
+		if p[0] == "files" {
+			rawCookie := c.cookie("drive")
+			if rawCookie == "" {
+				fail(401, "unauthorized", "请先登录")
+			}
+			ch := digest(rawCookie)
+			sess := c.one("select s.uid,s.id,u.role from sessions s join users u on s.uid=u.id where u.status='active' and s.digest=$1 and s.expires>now() and (u.role='user' or s.seen>now()-make_interval(mins=> (select (vals->>'adminIdle')::int from settings where section='auth')))", ch)
+			if sess == nil {
+				fail(401, "unauthorized", "请先登录")
+			}
+			uid := sess.s("uid")
+			f := require(c.one(visible+" and deleted is null and t.id=$2", uid, p[1]))
+			if f.s("kind") != "folder" {
+				return
+			}
+			c.checkPool("default", false)
+			agg := c.one("select count(*) filter (where kind='file') files, coalesce(sum(size) filter (where kind='file'),0) bytes from tree where $1=any(ids) and not trashed", f.s("id"))
+			fc, tb := agg.n("files"), agg.n("bytes")
+			if fc > maxBundleFiles || tb > maxBundleBytes {
+				fail(413, "too_large", "打包下载超出单次文件数或总大小上限（默认最多 10 万个文件且不超过 50 GB），请分批下载")
+			}
+			info = bundlePreflightInfo{
+				isFolder:   true,
+				isPublic:   false,
+				reqKey:     "user:" + uid,
+				fileID:     f.s("id"),
+				folderName: f.s("name"),
+				fileCount:  fc,
+				totalBytes: tb,
+				cookieHash: ch,
+			}
+			return
+		}
+		tokHash := digest(p[1])
+		l := require(c.one("select l.*,t.owner file_owner,t.name file_name,l.expires<=now() expired from links l join tree t on t.id=l.file join users u on u.id=t.owner where l.token=$1 and not t.trashed and u.status='active'", tokHash))
+		if l.b("expired") || l.has("revoked") || l.has("hidden_at") {
+			fail(410, "gone", "链接已失效")
+		}
+		if p[0] == "d" && (!l.b("direct") || l.b("preview")) {
+			deny()
+		}
+		if l.b("preview") {
+			deny()
+		}
+		if l.s("password") != "" && c.one("select subject from challenges where digest=$1 and purpose='unlock' and subject=$2 and expires>now()", digest(c.cookie("link")), l.s("id")) == nil {
+			c.w.Header().Set("X-Playback-Error", "password_required")
+			fail(403, "password_required", "请输入分享密码")
+		}
+		root := l.s("file")
+		targetParam := fallback(c.q("fileId"), c.q("parentId"))
+		target := fallback(targetParam, root)
+		f := require(c.one(`select id,name,kind,coalesce(size,0) size from tree where id=$1 and $2=any(ids) and not trashed`, target, root))
+		if f.s("kind") != "folder" {
+			return
+		}
+		cfg := c.settings("links")
+		if ref := c.r.Referer(); ref != "" && cfg.b("blockHotlink") {
+			u, e := url.Parse(ref)
+			if e != nil || u.Scheme+"://"+u.Host != publicOrigin() {
+				deny()
+			}
+		}
+		if capLim := l.n("cap"); capLim > 0 && l.n("downloads") >= capLim {
+			fail(410, "limit", "分享访问次数已用完")
+		}
+		if monthly := cfg.n("monthlyBytes"); monthly > 0 && c.one("select link from traffic where link=$1 and month=date_trunc('month',now())::date and bytes>=$2", l.s("id"), monthly) != nil {
+			fail(429, "traffic", "本月分享流量已用完")
+		}
+		c.checkPool("default", false)
+		agg := c.one("select count(*) filter (where kind='file') files, coalesce(sum(size) filter (where kind='file'),0) bytes from tree where $1=any(ids) and not trashed", f.s("id"))
+		fc, tb := agg.n("files"), agg.n("bytes")
+		if fc > maxBundleFiles || tb > maxBundleBytes {
+			fail(413, "too_large", "打包下载超出单次文件数或总大小上限（默认最多 10 万个文件且不超过 50 GB），请分批下载")
+		}
+		vk := c.shareVisitorKey()
+		info = bundlePreflightInfo{
+			isFolder:    true,
+			isPublic:    true,
+			reqKey:      "link:" + l.s("id") + ":" + vk,
+			fileID:      f.s("id"),
+			folderName:  f.s("name"),
+			fileCount:   fc,
+			totalBytes:  tb,
+			tokenDigest: tokHash,
+			targetParam: targetParam,
+			visitorKey:  vk,
+		}
+	})
+	return info
+}
+
+func (c *request) tryBundlePreflight(p []string) (info bundlePreflightInfo, errProb *problem) {
+	defer func() {
+		if x := recover(); x != nil {
+			switch v := x.(type) {
+			case problem:
+				errProb = &v
+			case problemDetail:
+				errProb = &v.problem
+			default:
+				p500 := problem{500, "server", "服务器错误"}
+				errProb = &p500
+			}
+		}
+	}()
+	return c.runBundlePreflight(p), nil
+}
+
+// tryServeBundleDownload handles folder ZIP queue SSE (?queue=1), single-use ticket claim
+// (?bundleTicket=), and direct folder GET queueing BEFORE serve() acquires global slots or a DB tx.
+// Returns true if the response was completely handled here; returns false to continue into serve().
+func (c *request) tryServeBundleDownload() bool {
+	if c.r == nil {
+		return false
+	}
+	p := strings.Split(strings.Trim(c.path, "/"), "/")
+	isFilesDL := len(p) == 3 && p[0] == "files" && p[1] != "" && p[2] == "download"
+	isPublicDL := (len(p) == 3 && p[0] == "public" && p[1] != "" && p[2] == "download") || (len(p) >= 2 && p[0] == "d" && p[1] != "")
+	if !isFilesDL && !isPublicDL {
+		return false
+	}
+	wantQueue := c.q("queue") == "1"
+	ticketID := strings.TrimSpace(c.q("bundleTicket"))
+	if c.r.Method != "GET" {
+		if wantQueue || ticketID != "" {
+			bad()
+		}
+		return false
+	}
+	if c.q("versionId") != "" || c.q("entry") != "" {
+		if wantQueue || ticketID != "" {
+			bad()
+		}
+		return false
+	}
+	if wantQueue && ticketID != "" {
+		bad()
+	}
+	if ticketID != "" {
+		var rel func()
+		var ok bool
+		if isPublicDL {
+			rel, ok = bundleClaimTicket(ticketID, true, "", digest(p[1]), "", fallback(c.q("fileId"), c.q("parentId")), c.shareVisitorKey())
+		} else {
+			rawCookie := c.cookie("drive")
+			if rawCookie == "" {
+				fail(401, "unauthorized", "请先登录")
+			}
+			rel, ok = bundleClaimTicket(ticketID, false, p[1], "", digest(rawCookie), "", "")
+		}
+		if !ok {
+			fail(409, "bundle_ticket_invalid", "打包下载凭证无效或已失效，请重新发起下载")
+		}
+		c.bundleRelease = rel
+		c.onExit = append(c.onExit, rel)
+		return false
+	}
+	pf := c.runBundlePreflight(p)
+	if !pf.isFolder {
+		if wantQueue {
+			fail(400, "invalid", "仅文件夹打包下载支持排队")
+		}
+		return false
+	}
+	if wantQueue {
+		c.serveBundleQueueSSE(p, pf)
+		return true
+	}
+	// Direct folder GET: wait in the shared FIFO queue WITHOUT holding any DB connection, tx, or slots.
+	rel, err := bundleAcquireWait(c.r.Context(), pf.reqKey)
+	if err != nil {
+		return true
+	}
+	c.bundleRelease = rel
+	c.onExit = append(c.onExit, rel)
+	return false
+}
+
+func (c *request) serveBundleQueueSSE(p []string, pf bundlePreflightInfo) {
+	flusher, canFlush := c.w.(http.Flusher)
+	if !canFlush {
+		fail(501, "unavailable", "此能力尚未接入")
+	}
+	hdr := c.w.Header()
+	hdr.Set("Content-Type", "text/event-stream; charset=utf-8")
+	hdr.Set("Cache-Control", "private, no-cache, no-store, no-transform")
+	hdr.Set("X-Accel-Buffering", "no")
+	hdr.Set("X-Content-Type-Options", "nosniff")
+	hdr.Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	hdr.Set("Referrer-Policy", "no-referrer")
+	c.w.WriteHeader(http.StatusOK)
+
+	rel, waiter, pos := bundleEnqueue(pf.reqKey)
+	if !writeBundleSSE(c.w, flusher, "info", M{
+		"folderName":   pf.folderName,
+		"fileCount":    pf.fileCount,
+		"totalBytes":   pf.totalBytes,
+		"activeGlobal": pos.ActiveGlobal,
+		"maxGlobal":    pos.MaxGlobal,
+		"perUserLimit": pos.PerUserLimit,
+		"position":     pos.Position,
+		"queueLength":  pos.QueueLength,
+	}) {
+		if rel != nil {
+			rel()
+		} else if waiter != nil {
+			bundleCancelWaiter(waiter)
+		}
+		return
+	}
+
+	hb := time.NewTicker(bundleKeepaliveInterval)
+	defer hb.Stop()
+
+	if rel == nil {
+		if !writeBundleSSE(c.w, flusher, "queue", pos) {
+			bundleCancelWaiter(waiter)
+			return
+		}
+		for rel == nil {
+			select {
+			case r := <-waiter.promoted:
+				rel = r
+			case upd := <-waiter.posCh:
+				if !writeBundleSSE(c.w, flusher, "queue", upd) {
+					bundleCancelWaiter(waiter)
+					return
+				}
+			case <-hb.C:
+				if _, err := fmt.Fprint(c.w, ": keepalive\n\n"); err != nil {
+					bundleCancelWaiter(waiter)
+					return
+				}
+				flusher.Flush()
+			case <-c.r.Context().Done():
+				bundleCancelWaiter(waiter)
+				return
+			}
+		}
+		if c.r.Context().Err() != nil {
+			rel()
+			return
+		}
+		// Re-check live permissions, link validity, quota, and limits right before handing off slot.
+		fresh, errProb := c.tryBundlePreflight(p)
+		if errProb != nil {
+			rel()
+			writeBundleSSE(c.w, flusher, "error", M{
+				"status":  errProb.status,
+				"code":    errProb.code,
+				"message": errProb.msg,
+			})
+			return
+		}
+		if !fresh.isFolder {
+			rel()
+			writeBundleSSE(c.w, flusher, "error", M{
+				"status":  404,
+				"code":    "not_found",
+				"message": "文件夹不存在或已变更",
+			})
+			return
+		}
+		pf = fresh
+	}
+
+	tk := bundleIssueTicket(pf, rel)
+	defer bundleRevokeTicket(tk.id)
+
+	if !writeBundleSSE(c.w, flusher, "ready", M{
+		"ticket":     tk.id,
+		"folderName": pf.folderName,
+		"fileCount":  pf.fileCount,
+		"totalBytes": pf.totalBytes,
+	}) {
+		return
+	}
+	for {
+		select {
+		case <-tk.claimed:
+			writeBundleSSE(c.w, flusher, "started", M{"ok": true})
+			return
+		case <-hb.C:
+			if _, err := fmt.Fprint(c.w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-c.r.Context().Done():
+			return
+		}
+	}
 }
 
 func (c *request) copyBundleFile(w io.Writer, m M) (err error) {
@@ -632,19 +1213,22 @@ func (c *request) bundle(f M) any {
 		}
 	}
 	if c.r != nil && c.r.Context().Err() != nil {
-		c.after = func() {}
-		return nil
+		fail(499, "cancelled", "请求已取消")
 	}
 	reqKey := "user:" + c.uid
 	if c.link != "" {
 		reqKey = "link:" + c.link + ":" + c.shareVisitorKey()
 	}
-	release, ok := tryAcquireBundleSlot(reqKey)
-	if !ok {
-		c.w.Header().Set("Retry-After", "5")
-		fail(503, "busy", "当前打包下载并发已满（每用户 1 个、全站 3 个），请稍后重试")
+	release := c.bundleRelease
+	if release == nil {
+		var ok bool
+		release, ok = tryAcquireBundleSlot(reqKey)
+		if !ok {
+			c.w.Header().Set("Retry-After", "5")
+			fail(503, "busy", "当前打包下载并发已满（每用户 1 个、全站 3 个），请稍后重试")
+		}
+		c.onExit = append(c.onExit, release)
 	}
-	c.onExit = append(c.onExit, release)
 	c.w.Header().Set("Content-Type", "application/zip")
 	c.w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": f.s("name") + ".zip"}))
 	c.after = func() {

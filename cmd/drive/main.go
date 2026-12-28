@@ -264,6 +264,7 @@ type request struct {
 	rollback                           []func()
 	onCommit                           []func()
 	onExit                             []func()
+	bundleRelease                      func()
 	packs                              map[string]*os.File
 }
 
@@ -356,6 +357,9 @@ func serve(w http.ResponseWriter, r *http.Request) {
 			fail(405, "invalid", "请求方法不受支持")
 		}
 		c.serveNotificationStream()
+		return
+	}
+	if c.tryServeBundleDownload() {
 		return
 	}
 	if r.Method == "HEAD" {

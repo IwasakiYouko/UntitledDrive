@@ -7211,16 +7211,17 @@ func TestUserLinkExceptionsAndBundleThrottling(t *testing.T) {
 		t.Fatalf("expected traffic billing >= payload bytes, got %d", billed)
 	}
 
-	// 7. Verify B1.20 LNK-09 default preflight caps (100,000 files / 50 GB) and both 413 rejection paths without leaking slots.
+	// 7. Verify B1.20 LNK-09 default preflight caps (100,000 files / 50 GB) and both 413 rejection paths (direct & ?queue=1) without leaking slots.
 	if maxBundleFiles != 100000 || maxBundleBytes != 50*1000*1000*1000 {
 		t.Fatalf("unexpected default bundle limits: files=%d bytes=%d", maxBundleFiles, maxBundleBytes)
 	}
 	origMaxFiles, origMaxBytes := maxBundleFiles, maxBundleBytes
 	maxBundleFiles = 1
 	overFilesRec := callDrive("GET", "/api/v1/files/"+dirID+"/download", cookieUser, nil, nil)
+	overQueueRec := callDrive("GET", "/api/v1/files/"+dirID+"/download?queue=1", cookieUser, nil, nil)
 	maxBundleFiles = origMaxFiles
-	if overFilesRec.Code != 413 {
-		t.Fatalf("exceeding maxBundleFiles expected 413, got %d %s", overFilesRec.Code, overFilesRec.Body.String())
+	if overFilesRec.Code != 413 || overQueueRec.Code != 413 {
+		t.Fatalf("exceeding maxBundleFiles expected 413 on direct & queue, got %d / %d", overFilesRec.Code, overQueueRec.Code)
 	}
 	maxBundleBytes = 1024
 	overBytesRec := callDrive("GET", "/api/v1/files/"+dirID+"/download", cookieUser, nil, nil)
@@ -7229,8 +7230,13 @@ func TestUserLinkExceptionsAndBundleThrottling(t *testing.T) {
 		t.Fatalf("exceeding maxBundleBytes expected 413, got %d %s", overBytesRec.Code, overBytesRec.Body.String())
 	}
 
-	// 8. Mid-stream cancel aborts promptly, emits no valid Central Directory, immediately releases slot,
-	//    allows the SAME requester to re-acquire cleanly, and enforces global cap 3 + release for 4th requester.
+	// 8. LNK-09 / LNK-09.3 FIFO queueing with live position display, zero DB tx/row-lock/slots held while queued,
+	//    cancel-in-queue + position shift, predecessor abort -> auto-promotion, pre-output permission/quota re-check,
+	//    exact single download charge, unclaimed ticket release, and zero slot leaks.
+	srv := httptest.NewServer(http.HandlerFunc(serve))
+	defer srv.Close()
+	t.Setenv("DRIVE_ORIGIN", srv.URL)
+
 	setSpeed := func(bps int64) {
 		v := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/links", cookieSuper, nil, nil)).n("version")
 		if r := callDrive("PATCH", "/api/v1/admin/settings/links", cookieSuper, strings.NewReader(fmt.Sprintf(
@@ -7239,88 +7245,188 @@ func TestUserLinkExceptionsAndBundleThrottling(t *testing.T) {
 			t.Fatalf("set bytesPerSecond=%d failed: %d %s", bps, r.Code, r.Body.String())
 		}
 	}
-	waitBundleActive := func(want int) {
-		deadline := time.Now().Add(2 * time.Second)
+	waitBundleState := func(wantActive, wantQueue int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
 			bundleMu.Lock()
-			got := bundleActive
+			ga, gq := bundleActive, len(bundleQueue)
 			bundleMu.Unlock()
-			if got == want {
+			if ga == wantActive && gq == wantQueue {
 				return
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
 		bundleMu.Lock()
-		got := bundleActive
+		ga, gq := bundleActive, len(bundleQueue)
 		bundleMu.Unlock()
-		t.Fatalf("timed out waiting for bundleActive=%d (got %d)", want, got)
+		t.Fatalf("timed out waiting for bundle state active=%d queue=%d (got active=%d queue=%d)", wantActive, wantQueue, ga, gq)
 	}
-	startSlowPublic := func(linkTok string) (context.CancelFunc, *httptest.ResponseRecorder, <-chan struct{}) {
+	waitSSEEvent := func(ch <-chan testSSEFrame, want string, timeout time.Duration) M {
+		t.Helper()
+		deadline := time.Now().Add(timeout)
+		for {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				t.Fatalf("timed out waiting for SSE event %q", want)
+			}
+			fr, ok := readSSEFrame(t, ch, rem)
+			if !ok {
+				t.Fatalf("SSE stream closed or timed out before event %q", want)
+			}
+			if fr.event == want {
+				return M(decode([]byte(fr.data)).(map[string]any))
+			}
+			if fr.event == "error" && want != "error" {
+				t.Fatalf("unexpected SSE error while waiting for %q: %s", want, fr.data)
+			}
+		}
+	}
+	httpGetSync := func(path, cookie string) (int, []byte) {
+		t.Helper()
+		req, err := http.NewRequest("GET", srv.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: "drive", Value: cookie})
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, b
+	}
+	waitSlots := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(slots) == want {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for len(slots)=%d (got %d)", want, len(slots))
+	}
+	waitDownloads := func(linkID string, want int64) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if d.one("select downloads from links where id=$1", linkID).n("downloads") == want {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		got := d.one("select downloads from links where id=$1", linkID).n("downloads")
+		t.Fatalf("timed out waiting for link %s downloads=%d (got %d)", linkID, want, got)
+	}
+	type streamRes struct {
+		status int
+		body   []byte
+	}
+	startSlowPublicHTTP := func(linkTok string) (context.CancelFunc, <-chan streamRes) {
 		ctx, cancel := context.WithCancel(context.Background())
-		req := httptest.NewRequest("GET", "http://127.0.0.1:8080/api/v1/public/"+linkTok+"/download", nil).WithContext(ctx)
-		rec := httptest.NewRecorder()
-		done := make(chan struct{})
+		out := make(chan streamRes, 1)
 		go func() {
-			defer close(done)
-			serve(rec, req)
+			defer close(out)
+			req, err := http.NewRequestWithContext(ctx, "GET", srv.URL+"/api/v1/public/"+linkTok+"/download", nil)
+			if err != nil {
+				return
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return
+			}
+			var buf bytes.Buffer
+			_, _ = io.Copy(&buf, resp.Body)
+			resp.Body.Close()
+			out <- streamRes{status: resp.StatusCode, body: buf.Bytes()}
 		}()
-		return cancel, rec, done
+		return cancel, out
+	}
+	mkFolderLink := func(capCount int) (string, string) {
+		body := fmt.Sprintf(`{"fileId":%q}`, dirID)
+		if capCount > 0 {
+			body = fmt.Sprintf(`{"fileId":%q,"maxDownloads":%d}`, dirID, capCount)
+		}
+		r := callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(body), jsonHdr)
+		if r.Code != 200 {
+			t.Fatalf("create folder link failed: %d %s", r.Code, r.Body.String())
+		}
+		m := decodeJSON(t, r)
+		return m.s("id"), m.s("token")
 	}
 
-	// 8a. Per-requester cap (1): concurrent duplicate returns 503 busy without charging downloads; cancel releases slot for SAME visitor.
+	// 8a. Per-requester cap (1): same visitor 2nd request queues with reason="requester" without blocking other users,
+	//     then auto-promotes on cancel and charges downloads exactly once (2 -> 3).
 	setSpeed(8192)
-	cancel1, recSlow, done1 := startSlowPublic(tok)
-	waitBundleActive(1)
-	busyRec := callDrive("GET", "/api/v1/public/"+tok+"/download", "", nil, nil)
-	if busyRec.Code != 503 || busyRec.Header().Get("Retry-After") != "5" {
-		cancel1()
-		<-done1
-		t.Fatalf("concurrent second bundle for same visitor expected 503 + Retry-After:5, got %d ra=%q body=%s", busyRec.Code, busyRec.Header().Get("Retry-After"), busyRec.Body.String())
+	cancelSlow1, doneSlow1 := startSlowPublicHTTP(tok)
+	waitBundleState(1, 0)
+	waitDownloads(lid, 2)
+
+	chSame, respSame, cancelSame := startSSEClient(t, srv.URL, "/api/v1/public/"+tok+"/download?queue=1", "", "")
+	defer cancelSame()
+	if respSame.StatusCode != 200 || !strings.HasPrefix(respSame.Header.Get("Content-Type"), "text/event-stream") || respSame.Header.Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("unexpected bundle queue SSE headers: %d ct=%q xab=%q", respSame.StatusCode, respSame.Header.Get("Content-Type"), respSame.Header.Get("X-Accel-Buffering"))
 	}
-	if dlCount := d.one("select downloads from links where id=$1", lid).n("downloads"); dlCount != 2 {
-		cancel1()
-		<-done1
-		t.Fatalf("rejected 503 bundle must roll back maxDownloads charge (expected 2, got %d)", dlCount)
+	infoSame := waitSSEEvent(chSame, "info", 3*time.Second)
+	if infoSame.n("fileCount") != 2 || infoSame.n("totalBytes") != int64(len(payload1)+len(payload2)) {
+		t.Fatalf("unexpected bundle info event: %v", infoSame)
 	}
-	cancel1()
-	select {
-	case <-done1:
-	case <-time.After(2 * time.Second):
-		t.Fatal("cancelled throttled bundle did not abort promptly")
+	qSame := waitSSEEvent(chSame, "queue", 3*time.Second)
+	if qSame.n("position") != 1 || qSame.n("activeGlobal") != 1 || qSame.n("maxGlobal") != 3 || qSame.s("reason") != "requester" {
+		t.Fatalf("expected requester queue position 1 with activeGlobal=1, got %v", qSame)
 	}
-	if _, err := zip.NewReader(bytes.NewReader(recSlow.Body.Bytes()), int64(recSlow.Body.Len())); err == nil {
+	if dl := d.one("select downloads from links where id=$1", lid).n("downloads"); dl != 2 {
+		t.Fatalf("queued request must not charge downloads before actual output (expected 2, got %d)", dl)
+	}
+	// Different user bypasses requester-blocked waiter cleanly (no head-of-line blocking).
+	if st, b := httpGetSync("/api/v1/files/"+dirID+"/download", cookieUser); st != 200 {
+		t.Fatalf("distinct user bundle while another requester is queued expected 200, got %d", st)
+	} else {
+		assertValidFolderZIP(b, "distinct user no-HOL bundle")
+	}
+	// Abort 1st slow stream -> incomplete ZIP (no fake Central Directory) + auto-promote 2nd same-visitor request.
+	cancelSlow1()
+	resSlow1 := <-doneSlow1
+	if _, err := zip.NewReader(bytes.NewReader(resSlow1.body), int64(len(resSlow1.body))); err == nil {
 		t.Fatal("aborted ZIP stream must not emit a valid Central Directory")
 	}
-	bundleMu.Lock()
-	leakedActive := bundleActive
-	leakedKeys := len(bundleByKey)
-	bundleMu.Unlock()
-	if leakedActive != 0 || leakedKeys != 0 {
-		t.Fatalf("bundle concurrency slot leaked after cancel: active=%d keys=%d", leakedActive, leakedKeys)
+	readySame := waitSSEEvent(chSame, "ready", 3*time.Second)
+	ticketSame := readySame.s("ticket")
+	if ticketSame == "" {
+		t.Fatalf("expected non-empty bundle ticket on promotion: %v", readySame)
 	}
-	// Re-acquire the exact SAME public visitor key immediately after cancel -> 200 valid ZIP, downloads advances to 3.
 	setSpeed(0)
-	reacqSame := callDrive("GET", "/api/v1/public/"+tok+"/download", "", nil, nil)
-	if reacqSame.Code != 200 {
-		t.Fatalf("same public visitor re-acquiring bundle slot after cancel expected 200, got %d %s", reacqSame.Code, reacqSame.Body.String())
+	stSame, zipSame := httpGetSync("/api/v1/public/"+tok+"/download?bundleTicket="+url.QueryEscape(ticketSame), "")
+	if stSame != 200 {
+		t.Fatalf("promoted same-visitor bundle ticket claim expected 200, got %d %s", stSame, string(zipSame))
 	}
-	assertValidFolderZIP(reacqSame.Body.Bytes(), "same visitor re-acquired bundle")
-	if dlCount := d.one("select downloads from links where id=$1", lid).n("downloads"); dlCount != 3 {
-		t.Fatalf("re-acquired public bundle expected downloads=3, got %d", dlCount)
+	assertValidFolderZIP(zipSame, "promoted same-visitor bundle")
+	_ = waitSSEEvent(chSame, "started", 3*time.Second)
+	if dl := d.one("select downloads from links where id=$1", lid).n("downloads"); dl != 3 {
+		t.Fatalf("promoted public bundle expected exact single charge (downloads=3), got %d", dl)
 	}
+	waitBundleState(0, 0)
 
-	// 8b. Global concurrency cap (3): 3 distinct slow bundles saturate global limit -> 4th distinct requester gets 503 -> cancel 1 -> 4th re-acquires 200.
+	// 8b. Global cap (3) saturation -> 4th/5th/6th queue with live positions (LNK-09.3), zero DB tx/slots held while queued,
+	//     cancel in queue shifts positions & charges 0, predecessor abort auto-promotes 4th, ticket theft rejected (409),
+	//     and pre-output re-check rejects revoked 6th (event: error 410) without leaking slot.
 	setSpeed(8192)
-	mkLinkTok := func() string {
-		r := callDrive("POST", "/api/v1/links", cookieUser, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, dirID)), jsonHdr)
-		if r.Code != 200 {
-			t.Fatalf("create link for global bundle test failed: %d %s", r.Code, r.Body.String())
-		}
-		return decodeJSON(t, r).s("token")
-	}
-	cA, _, dA := startSlowPublic(mkLinkTok())
-	cB, _, dB := startSlowPublic(mkLinkTok())
-	cC, _, dC := startSlowPublic(mkLinkTok())
+	_, tokA := mkFolderLink(0)
+	_, tokB := mkFolderLink(0)
+	_, tokC := mkFolderLink(0)
+	idD, tokD := mkFolderLink(1)
+	idE, tokE := mkFolderLink(1)
+
+	cA, dA := startSlowPublicHTTP(tokA)
+	cB, dB := startSlowPublicHTTP(tokB)
+	cC, dC := startSlowPublicHTTP(tokC)
 	defer func() {
 		cA()
 		cB()
@@ -7329,39 +7435,176 @@ func TestUserLinkExceptionsAndBundleThrottling(t *testing.T) {
 		<-dB
 		<-dC
 	}()
-	waitBundleActive(3)
+	waitBundleState(3, 0)
 
-	fourthBusy := callDrive("GET", "/api/v1/files/"+dirID+"/download", cookieUser, nil, nil)
-	if fourthBusy.Code != 503 || fourthBusy.Header().Get("Retry-After") != "5" {
-		t.Fatalf("4th global concurrent bundle expected 503 busy, got %d ra=%q body=%s", fourthBusy.Code, fourthBusy.Header().Get("Retry-After"), fourthBusy.Body.String())
+	// 4th compliant request enters global queue at position 1.
+	ch4, resp4, cancel4 := startSSEClient(t, srv.URL, "/api/v1/files/"+dirID+"/download?queue=1", cookieUser, "")
+	defer cancel4()
+	if resp4.StatusCode != 200 {
+		t.Fatalf("4th compliant request expected 200 SSE queue, got %d", resp4.StatusCode)
+	}
+	_ = waitSSEEvent(ch4, "info", 3*time.Second)
+	q4 := waitSSEEvent(ch4, "queue", 3*time.Second)
+	if q4.n("position") != 1 || q4.n("queueLength") != 1 || q4.n("activeGlobal") != 3 || q4.s("reason") != "global" {
+		t.Fatalf("4th global request expected position 1/1 global, got %v", q4)
+	}
+
+	// 5th (lD) & 6th (lE) enter global queue at positions 2 & 3.
+	chD, respD, cancelD := startSSEClient(t, srv.URL, "/api/v1/public/"+tokD+"/download?queue=1", "", "")
+	defer cancelD()
+	if respD.StatusCode != 200 {
+		t.Fatalf("5th queued request expected 200 SSE, got %d", respD.StatusCode)
+	}
+	_ = waitSSEEvent(chD, "info", 3*time.Second)
+	qD := waitSSEEvent(chD, "queue", 3*time.Second)
+	if qD.n("position") != 2 || qD.n("queueLength") != 2 {
+		t.Fatalf("5th global request expected position 2/2, got %v", qD)
+	}
+	chE, respE, cancelE := startSSEClient(t, srv.URL, "/api/v1/public/"+tokE+"/download?queue=1", "", "")
+	defer cancelE()
+	if respE.StatusCode != 200 {
+		t.Fatalf("6th queued request expected 200 SSE, got %d", respE.StatusCode)
+	}
+	_ = waitSSEEvent(chE, "info", 3*time.Second)
+	qE := waitSSEEvent(chE, "queue", 3*time.Second)
+	if qE.n("position") != 3 || qE.n("queueLength") != 3 {
+		t.Fatalf("6th global request expected position 3/3, got %v", qE)
+	}
+
+	// Verify queued waiters hold ZERO global HTTP slots and ZERO DB row locks on links.
+	waitSlots(3)
+	if patchQueued := callDrive("PATCH", "/api/v1/links/"+idD, cookieUser, strings.NewReader(`{"note":"unlocked-while-queued"}`), jsonHdr); patchQueued.Code != 200 {
+		t.Fatalf("PATCH queued link row expected immediate 200 (no DB row lock held), got %d %s", patchQueued.Code, patchQueued.Body.String())
+	}
+	if dlD := d.one("select downloads from links where id=$1", idD).n("downloads"); dlD != 0 {
+		t.Fatalf("queued link lD must not be charged before output, got %d", dlD)
+	}
+
+	// Cancel 5th (lD) while queued -> zero downloads charge, 6th (lE) shifts from position 3 -> 2.
+	cancelD()
+	waitBundleState(3, 2)
+	if dlD := d.one("select downloads from links where id=$1", idD).n("downloads"); dlD != 0 {
+		t.Fatalf("cancelled queued link lD must have 0 downloads charged, got %d", dlD)
+	}
+	qEShift := waitSSEEvent(chE, "queue", 3*time.Second)
+	if qEShift.n("position") != 2 || qEShift.n("queueLength") != 2 {
+		t.Fatalf("6th waiter expected shifted position 2/2 after 5th cancelled, got %v", qEShift)
+	}
+
+	// Revoke 6th link (lE) while queued; abort 1st active stream (lA) -> 4th auto-promotes.
+	if revE := callDrive("DELETE", "/api/v1/links/"+idE, cookieUser, nil, nil); revE.Code != 204 {
+		t.Fatalf("revoke queued link lE failed: %d", revE.Code)
 	}
 	cA()
-	select {
-	case <-dA:
-	case <-time.After(2 * time.Second):
-		t.Fatal("1st of 3 global slow bundles did not abort promptly")
+	resA := <-dA
+	if _, err := zip.NewReader(bytes.NewReader(resA.body), int64(len(resA.body))); err == nil {
+		t.Fatal("aborted lA stream must not emit valid Central Directory")
 	}
-	waitBundleActive(2)
-	fourthOK := callDrive("GET", "/api/v1/files/"+dirID+"/download", cookieUser, nil, nil)
-	if fourthOK.Code != 200 {
-		t.Fatalf("4th requester after 1 global slot release expected 200, got %d %s", fourthOK.Code, fourthOK.Body.String())
+	ready4 := waitSSEEvent(ch4, "ready", 3*time.Second)
+	ticket4 := ready4.s("ticket")
+	if ticket4 == "" {
+		t.Fatalf("4th waiter expected bundleTicket on promotion, got %v", ready4)
 	}
-	assertValidFolderZIP(fourthOK.Body.Bytes(), "4th requester after global slot release")
+	// Mismatched caller cannot steal 4th's ticket (409 without consuming valid ticket).
+	if stBad, _ := httpGetSync("/api/v1/files/"+dirID+"/download?bundleTicket="+url.QueryEscape(ticket4), cookieAdmin); stBad != 409 {
+		t.Fatalf("mismatched caller claiming another user's bundleTicket expected 409, got %d", stBad)
+	}
+	// 4th claims its ticket -> 200 valid ZIP -> 4th finishes & releases slot -> revoked lE promotes & fails pre-output re-check (410).
+	st4, zip4 := httpGetSync("/api/v1/files/"+dirID+"/download?bundleTicket="+url.QueryEscape(ticket4), cookieUser)
+	if st4 != 200 {
+		t.Fatalf("4th promoted user bundle claim expected 200, got %d %s", st4, string(zip4))
+	}
+	assertValidFolderZIP(zip4, "4th promoted global bundle")
+	_ = waitSSEEvent(ch4, "started", 3*time.Second)
+	errE := waitSSEEvent(chE, "error", 3*time.Second)
+	if errE.n("status") != 410 || errE.s("code") != "gone" {
+		t.Fatalf("revoked queued link lE expected pre-output error 410 gone, got %v", errE)
+	}
+	if dlE := d.one("select downloads from links where id=$1", idE).n("downloads"); dlE != 0 {
+		t.Fatalf("revoked queued link lE must not charge downloads, got %d", dlE)
+	}
+	waitBundleState(2, 0)
+
+	// 8c. Direct non-SSE GET queueing (no ?queue=1), Phase-2 quota re-check on promotion, and unclaimed SSE ticket release.
+	_, tokF := mkFolderLink(0)
+	idG, tokG := mkFolderLink(1)
+	idH, tokH := mkFolderLink(1)
+	_, tokI := mkFolderLink(0)
+
+	cF, dF := startSlowPublicHTTP(tokF)
+	defer func() {
+		cF()
+		<-dF
+	}()
+	waitBundleState(3, 0)
+
+	// Queue two direct non-SSE GET downloads (lG & lH) and one SSE waiter (lI).
+	cG, dG := startSlowPublicHTTP(tokG)
+	defer cG()
+	waitBundleState(3, 1)
+	cH, dH := startSlowPublicHTTP(tokH)
+	defer cH()
+	waitBundleState(3, 2)
+	waitSlots(3)
+	if dlG := d.one("select downloads from links where id=$1", idG).n("downloads"); dlG != 0 {
+		t.Fatalf("direct queued GET lG must not charge downloads while waiting, got %d", dlG)
+	}
+	// Exhaust lH's maxDownloads=1 via public page view while lH is waiting in queue.
+	if vH := callDrive("GET", "/api/v1/public/"+tokH, "", nil, nil); vH.Code != 200 {
+		t.Fatalf("view lH to exhaust cap while queued failed: %d %s", vH.Code, vH.Body.String())
+	}
+	chI, respI, cancelI := startSSEClient(t, srv.URL, "/api/v1/public/"+tokI+"/download?queue=1", "", "")
+	defer cancelI()
+	if respI.StatusCode != 200 {
+		t.Fatalf("lI SSE waiter expected 200, got %d", respI.StatusCode)
+	}
+	_ = waitSSEEvent(chI, "info", 3*time.Second)
+	qI := waitSSEEvent(chI, "queue", 3*time.Second)
+	if qI.n("position") != 3 || qI.n("queueLength") != 3 {
+		t.Fatalf("lI expected position 3/3 behind direct queued GETs, got %v", qI)
+	}
+
+	// Speed=0 for newly promoted streams; cancel lB -> lG succeeds (downloads=1) -> lH fails Phase-2 re-check (410) -> lI receives ready ticket.
+	setSpeed(0)
 	cB()
-	cC()
-	for _, ch := range []<-chan struct{}{dB, dC} {
-		select {
-		case <-ch:
-		case <-time.After(2 * time.Second):
-			t.Fatal("remaining global slow bundle did not abort promptly")
-		}
+	<-dB
+	resG := <-dG
+	if resG.status != 200 {
+		t.Fatalf("direct queued GET lG expected 200 after auto-promotion, got %d %s", resG.status, string(resG.body))
 	}
-	waitBundleActive(0)
+	assertValidFolderZIP(resG.body, "direct queued promoted lG")
+	if dlG := d.one("select downloads from links where id=$1", idG).n("downloads"); dlG != 1 {
+		t.Fatalf("direct queued GET lG expected exact single charge downloads=1, got %d", dlG)
+	}
+	resH := <-dH
+	if resH.status != 410 {
+		t.Fatalf("direct queued GET lH with exhausted cap expected 410 on Phase-2 re-check, got %d %s", resH.status, string(resH.body))
+	}
+	readyI := waitSSEEvent(chI, "ready", 3*time.Second)
+	ticketI := readyI.s("ticket")
+	if ticketI == "" {
+		t.Fatalf("lI expected ticket on promotion, got %v", readyI)
+	}
+	// Cancel lI SSE BEFORE claiming ticketI -> unclaimed slot must be released immediately & ticket invalidated.
+	cancelI()
+	waitBundleState(2, 0)
+	if stRev, _ := httpGetSync("/api/v1/public/"+tokI+"/download?bundleTicket="+url.QueryEscape(ticketI), ""); stRev != 409 {
+		t.Fatalf("cancelled unclaimed bundleTicket expected 409, got %d", stRev)
+	}
+
+	// Cancel remaining active streams and verify zero leaks across active, keys, queue, and tickets.
+	cC()
+	cF()
+	<-dC
+	<-dF
+	waitBundleState(0, 0)
 	bundleMu.Lock()
-	leakedActive = bundleActive
-	leakedKeys = len(bundleByKey)
+	leakedActive := bundleActive
+	leakedKeys := len(bundleByKey)
+	leakedQueue := len(bundleQueue)
+	leakedTickets := len(bundleTickets)
 	bundleMu.Unlock()
-	if leakedActive != 0 || leakedKeys != 0 {
-		t.Fatalf("bundle slots leaked after global saturation test: active=%d keys=%d", leakedActive, leakedKeys)
+	if leakedActive != 0 || leakedKeys != 0 || leakedQueue != 0 || leakedTickets != 0 {
+		t.Fatalf("bundle coordinator leaked state: active=%d keys=%d queue=%d tickets=%d", leakedActive, leakedKeys, leakedQueue, leakedTickets)
 	}
 }

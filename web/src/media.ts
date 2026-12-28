@@ -11,6 +11,135 @@ import {
 } from './ui'
 
 export {category, downloadText}
+function appendQueryParam(path:string,key:string,val:string){
+ return path+(path.includes('?')?'&':'?')+encodeURIComponent(key)+'='+encodeURIComponent(val)
+}
+export function downloadFolderBundle(apiPath:string,filename:string,folderName:string):Promise<void>{
+ return new Promise<void>(resolve=>{
+  let settled=false,started=false,finished=false
+  const finish=()=>{if(!settled){settled=true;resolve()}}
+  const ctrl=new AbortController()
+  const meta=h('p','muted wrap',t('正在检查打包内容并获取下载槽位…|Checking folder contents and requesting a ZIP slot…|フォルダ内容を確認してスロットを取得しています…'))
+  meta.setAttribute('aria-live','polite')
+  const statusEl=h('p','wrap','')
+  statusEl.setAttribute('role','status')
+  statusEl.setAttribute('aria-live','polite')
+  const errEl=h('p','error wrap','')
+  errEl.role='alert'
+  errEl.hidden=true
+  const noticeEl=hint('打包下载（ZIP 流）不支持断点续传，开始后请保持网络稳定。|Folder ZIP download streams directly without resume support; please keep your connection stable once started.|フォルダZIPダウンロードは再開（レジューム）非対応です。開始後は通信を安定した状態に保ってください。')
+  const cancelBtn=btn('取消排队|Cancel|キャンセル',()=>{ctrl.abort();d.close()},'outline')
+  const closeBtn=btn(closeText,()=>d.close(),'primary')
+  closeBtn.hidden=true
+  const d=modal('打包下载|Folder ZIP download|フォルダZIPダウンロード',h('strong','wrap',folderName),meta,statusEl,errEl,noticeEl,row(cancelBtn,closeBtn))
+  const onLeave=()=>{if(!started){ctrl.abort();d.close()}}
+  window.addEventListener('hashchange',onLeave)
+  d.addEventListener('close',()=>{
+   window.removeEventListener('hashchange',onLeave)
+   if(!started)ctrl.abort()
+   finish()
+  })
+  const showError=(msg:string)=>{
+   finished=true
+   errEl.textContent=msg
+   errEl.hidden=false
+   statusEl.textContent=''
+   cancelBtn.hidden=true
+   closeBtn.hidden=false
+   closeBtn.focus()
+  }
+  const formatQueue=(q:Data)=>{
+   const pos=Number(q.position||1),qLen=Number(q.queueLength||pos),active=Number(q.activeGlobal||0),maxG=Number(q.maxGlobal||3),l=lang()
+   if(q.reason==='requester'){
+    return l==='en'
+     ?`Queued at position #${pos} (1 active folder ZIP download per user; yours will start automatically once the previous one finishes).`
+     :l==='ja'
+     ?`待機中：${pos} 番目（ユーザーあたり同時 1 件のため、先行の完了後に自動で開始します）。`
+     :`正在排队：第 ${pos} 位（每用户同时 1 个打包下载，前序结束后将自动开始）。`
+   }
+   return l==='en'
+    ?`Queued at position #${pos} of ${qLen} (${active}/${maxG} site-wide ZIP slots in use; yours will start automatically when a slot frees up).`
+    :l==='ja'
+    ?`待機中：${pos} / ${qLen} 番目（サイト全体 ${active}/${maxG} 枠を使用中。空き次第自動で開始します）。`
+    :`正在排队：第 ${pos} 位（共 ${qLen} 个排队，全站并发 ${active}/${maxG}，空闲后将自动开始）。`
+  }
+  const formatSummary=(info:Data)=>{
+   const n=Number(info.fileCount||0),bytes=Number(info.totalBytes||0),l=lang()
+   return l==='en'
+    ?`${n} file(s) · ${size(bytes)}`
+    :l==='ja'
+    ?`${n} 件のファイル · ${size(bytes)}`
+    :`共 ${n} 个文件 · ${size(bytes)}`
+  }
+  const formatBundleErr=(e:unknown)=>{
+   if(e instanceof ApiError&&e.status===413&&e.code==='too_large'){
+    return t('打包下载超出单次文件数或总大小上限（默认最多 10 万个文件且不超过 50 GB），请分批下载。|Folder ZIP download exceeds the per-archive limit (default max 100,000 files and 50 GB). Please download in smaller batches.|フォルダZIPダウンロードの1回あたりの上限（既定最大10万件・50 GB）を超えています。分割してダウンロードしてください。')
+   }
+   return message(e)
+  }
+  const handleEvent=(ev:string,raw:string)=>{
+   let payload:Data={}
+   try{payload=raw?JSON.parse(raw):{}}catch{payload={}}
+   if(ev==='info'){
+    meta.textContent=formatSummary(payload)
+   }else if(ev==='queue'){
+    statusEl.textContent=formatQueue(payload)
+   }else if(ev==='ready'){
+    if(typeof payload.fileCount==='number'||typeof payload.totalBytes==='number')meta.textContent=formatSummary(payload)
+    const ticket=String(payload.ticket||'')
+    if(!ticket){showError(t('未能获取下载凭证，请重试。|Failed to obtain download ticket. Please try again.|ダウンロード資格情報を取得できませんでした。再試行してください。'));return}
+    statusEl.textContent=t('槽位已就绪，正在启动浏览器下载…|Slot ready — starting browser download…|スロット確保済み、ブラウザのダウンロードを開始しています…')
+    download(base+appendQueryParam(apiPath,'bundleTicket',ticket),filename)
+   }else if(ev==='started'){
+    started=true;finished=true
+    statusEl.textContent=t('打包下载已开始：不支持断点续传，请保持网络稳定。|Folder ZIP download started: resuming is not supported; please keep your connection stable.|フォルダZIPダウンロードを開始しました：再開非対応のため通信を安定させてください。')
+    cancelBtn.hidden=true
+    closeBtn.hidden=false
+    closeBtn.focus()
+    finish()
+   }else if(ev==='error'){
+    showError(formatBundleErr(new ApiError(Number(payload.status||0),payload)))
+   }
+  }
+  void (async()=>{
+   try{
+    const r=await response(appendQueryParam(apiPath,'queue','1'),'GET',undefined,{Accept:'text/event-stream'},ctrl.signal)
+    if(!r.body){
+     started=true;finished=true
+     download(base+apiPath,filename)
+     d.close()
+     return
+    }
+    const reader=r.body.getReader(),dec=new TextDecoder()
+    let buf=''
+    while(true){
+     const {done:eof,value}=await reader.read()
+     if(value)buf+=dec.decode(value,{stream:true}).replace(/\r\n/g,'\n')
+     let idx=buf.indexOf('\n\n')
+     while(idx>=0){
+      const block=buf.slice(0,idx)
+      buf=buf.slice(idx+2)
+      let ev='',dataLines:string[]=[]
+      for(const line of block.split('\n')){
+       if(!line||line.startsWith(':'))continue
+       if(line.startsWith('event:'))ev=line.slice(6).trim()
+       else if(line.startsWith('data:'))dataLines.push(line.slice(5).trimStart())
+      }
+      if(ev)handleEvent(ev,dataLines.join('\n'))
+      idx=buf.indexOf('\n\n')
+     }
+     if(eof)break
+    }
+    if(!finished&&!ctrl.signal.aborted){
+     showError(t('排队连接已中断，请重试。|Queue connection closed unexpectedly. Please try again.|待機接続が切断されました。再試行してください。'))
+    }
+   }catch(e){
+    if(ctrl.signal.aborted)return
+    showError(formatBundleErr(e))
+   }
+  })()
+ })
+}
 const unavailable='无法预览此文件|Preview unavailable|プレビューできません',permission={read:'只读|Read only|読み取り',write:'读写|Read and write|読み書き'}
 const copyWebLabel='复制网页链接|Copy web link|共有リンクをコピー'
 const qrWebLabel='网页二维码|Web QR|QRコード'
@@ -906,8 +1035,9 @@ export function publicView(token:string){
   try{
    const r=await api(key+query({parentId:parent}))
    const all:Entry[]=r.file.kind==='file'?[r.file]:r.items||[]
-   const entries=all.map(x=>row(btn((x.kind==='folder'?'▰ ':'')+x.name,()=>{if(x.kind==='folder'){stack.push(parent);return browse(x.id)}preview(x,all.filter(y=>y.kind==='file'),key,r.previewOnly,()=>void browse(parent))}),!r.previewOnly&&btn(downloadText,()=>download(base+key+'/download'+query({fileId:x.id}),x.kind==='folder'?x.name+'.zip':x.name),'end outline',x.kind==='folder'?'打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）':'')))
-   return [h('h2','wrap',r.file.name),r.note&&renderNote(String(r.note)),r.expiresAt&&hint(`${t(labels.expiresAt)}: ${date(r.expiresAt)}`),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),parent&&btn(back,()=>browse(stack.pop())),...(entries.length?entries:[hint(empty)]),hint('访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。')]
+   const entries=all.map(x=>row(btn((x.kind==='folder'?'▰ ':'')+x.name,()=>{if(x.kind==='folder'){stack.push(parent);return browse(x.id)}preview(x,all.filter(y=>y.kind==='file'),key,r.previewOnly,()=>void browse(parent))}),!r.previewOnly&&btn(downloadText,()=>x.kind==='folder'?void downloadFolderBundle(key+'/download'+query({fileId:x.id}),x.name+'.zip',x.name):download(base+key+'/download'+query({fileId:x.id}),x.name),'end outline',x.kind==='folder'?'打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）':'')))
+   const folderTools=r.file.kind==='folder'&&!r.previewOnly?row(parent&&btn(back,()=>browse(stack.pop())),btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>void downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）')):parent&&btn(back,()=>browse(stack.pop()))
+   return [h('h2','wrap',r.file.name),r.note&&renderNote(String(r.note)),r.expiresAt&&hint(`${t(labels.expiresAt)}: ${date(r.expiresAt)}`),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),folderTools,...(entries.length?entries:[hint(empty)]),hint('访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。')]
   }catch(e){
    if(e instanceof ApiError&&e.code==='password_required'){
     const lockAlert=h('p','error snapAlert wrap')

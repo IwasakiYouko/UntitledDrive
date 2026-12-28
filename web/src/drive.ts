@@ -14,6 +14,7 @@ import {
 export {views}
 const openPreview=(x:Entry,all:Entry[])=>{void lazyChunk(()=>import('./media')).then(m=>m.preview(x,all)).catch(fail)}
 const openShare=(x:Entry)=>{void lazyChunk(()=>import('./media')).then(m=>m.share(x)).catch(fail)}
+const openFolderDownload=(apiPath:string,filename:string,folderName:string)=>lazyChunk(()=>import('./media')).then(m=>m.downloadFolderBundle(apiPath,filename,folderName)).catch(fail)
 const pickFiles=(parent:string)=>{void lazyChunk(()=>import('./upload')).then(m=>m.pick(parent)).catch(fail)}
 const enqueueFiles=(parent:string,batch:File[])=>{void lazyChunk(()=>import('./upload')).then(m=>m.enqueue(parent,batch)).catch(fail)}
 const newFolder='新建文件夹|New folder|新規フォルダ',rename='重命名|Rename|名前変更',restore='还原|Restore|復元',purge='彻底删除|Delete forever|完全に削除',detail='详情|Details|詳細',shareText='分享|Share|共有',move='移动到|Move to|移動先',duplicate='复制到|Copy to|コピー先',activityLabel='活动|Activity|履歴'
@@ -357,7 +358,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(trash)return [btn(restore,()=>ask(restore,source,()=>trashRestore(xs))),...(xs.every(y=>!y.permission||y.permission==='owner')?[danger(purge,'purge')]:[])]
  const fav=xs.every(y=>y.favorite),writable=page!=='shared'&&xs.every(canModify)
  const sameScope=xs.every(y=>(y.shareRootId||'')===(xs[0].shareRootId||'')&&(y.ownerId||'')===(xs[0].ownerId||''))
- const out=[btn(downloadText,()=>xs.forEach(y=>download(content(y,'download'),y.kind==='folder'?y.name+'.zip':y.name)))]
+ const out=[btn(downloadText,()=>{
+  const filesOnly=xs.filter(y=>y.kind==='file'),foldersOnly=xs.filter(y=>y.kind==='folder')
+  filesOnly.forEach(y=>download(content(y,'download'),y.name))
+  if(foldersOnly.length){
+   void (async()=>{
+    for(const y of foldersOnly)await openFolderDownload(filePath(y.id)+'/download',y.name+'.zip',y.name)
+   })()
+  }
+ })]
  if(page==='shared'&&one){
  const leave='退出共享|Leave share|共有から退出'
  out.push(btn(leave,()=>ask(leave,x.name,async()=>{
