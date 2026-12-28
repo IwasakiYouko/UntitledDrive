@@ -12,7 +12,7 @@ bun offline.ts build
 bun offline.ts
 ```
 
-正式入口为 `src/main.tsx`。React 管理挂载与清理，页面由 TypeScript DOM 模块渲染。离线入口 `src/local.ts` 直接挂载相同模块。两种构建都写入 `web/dist/`。有本地 npm 依赖时可运行以下命令。
+正式入口为 `src/main.tsx`。React 管理挂载与清理，页面由 TypeScript DOM 模块渲染。离线入口 `src/local.ts` 直接挂载相同模块。正式构建写入 `web/dist/`；离线构建写入独立目录 `web/dist-offline/`（按脚本所在位置解析路径、不删除已有目录或其他文件，预览服务仅读取本次构建成功产出的文件，避免旧产物混入）。有本地 npm 依赖时可运行以下命令。
 
 ```sh
 npm run typecheck

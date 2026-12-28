@@ -161,6 +161,7 @@ coverage.html
 # React、Vite、TypeScript
 node_modules/
 dist/
+dist-offline/
 dist-ssr/
 .vite/
 .vite-temp/
