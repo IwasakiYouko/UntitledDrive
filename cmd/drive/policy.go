@@ -317,6 +317,21 @@ func (c *request) auditWith(action, target, result string, summary M) {
 	cleanSummary := M{}
 	if summary != nil {
 		cleanSummary, _ = sanitizeSettingsMap("", summary)
+		// Preserve safe non-sensitive audit field-name lists (changedKeys / preservedKeys),
+		// whose key names contain "key" only as metadata labels rather than secret values.
+		for _, metaKey := range []string{"changedKeys", "preservedKeys"} {
+			if raw, ok := summary[metaKey]; ok {
+				if names, ok := raw.([]string); ok {
+					safeNames := make([]string, 0, len(names))
+					for _, n := range names {
+						if !isSensitiveSettingKey(n) {
+							safeNames = append(safeNames, n)
+						}
+					}
+					cleanSummary[metaKey] = safeNames
+				}
+			}
+		}
 	}
 	role := c.role
 	if role == "" && c.uid == "system" {
