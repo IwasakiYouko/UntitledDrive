@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {supported} from './channels'
 import {api,id,list,patch,post,query,response,type Data} from './api'
-import {btn,card,closeText,copy,date,div,empty,facts,fail,field,form,h,hint,input,labels,link,load,message,modal,row,select,size,state,statusName,t,title,toast,type Child} from './ui'
+import {btn,card,closeText,copy,date,div,empty,facts,fail,field,form,h,hint,input,labels,lang,link,load,message,modal,row,select,size,state,statusName,t,title,toast,type Child} from './ui'
 
 const backupPath='/admin/backup'
 export const limits:Record<string,[number,number]>={
@@ -62,14 +62,32 @@ export const settingLabels={
  }
 export function backups(signal?:AbortSignal){
  const area=div(),listBox=div(),guide=card(),autoBar=row(),pollStatus=hint('')
+ const srLive=h('span','srOnly')
+ srLive.setAttribute('aria-live','polite')
+ srLive.setAttribute('aria-atomic','true')
  listBox.setAttribute('role','radiogroup')
  listBox.setAttribute('aria-label',t('选择备份快照以查看恢复说明|Select a backup snapshot to view recovery instructions|復旧手順を確認するスナップショットを選択'))
  guide.classList.add('snapGuide')
  autoBar.classList.add('autoBar')
+ autoBar.setAttribute('role','region')
+ autoBar.setAttribute('aria-label',t('自动刷新控制|Auto-refresh controls|自動更新コントロール'))
  autoBar.hidden=true
  let timer=0,disposed=false,loadedOnce=false,autoPaused=false,requestSeq=0
- let selectedId='',snapshots:Data[]=[]
+ let fetchCtrl:AbortController|null=null,fetchIsAuto=false
+ let selectedId='',snapshots:Data[]=[],lastGuideKey='',lastListKey=''
  const states:Data={queued:'已排队|Queued|待機中',ready:'可用|Ready|利用可能',failed:'失败|Failed|失敗',running:'备份中|Running|実行中'}
+ const announce=(text:string)=>{
+  if(!text)return
+  srLive.textContent=''
+  queueMicrotask(()=>{if(!disposed&&area.isConnected)srLive.textContent=text})
+ }
+ const snapKey=(r:Data)=>JSON.stringify([String(r.id||''),String(r.status||''),String(r.createdAt||''),r.size??'',String(r.verifiedAt||''),String(r.error||'')])
+ const guideKey=()=>{
+  if(!selectedId)return 'none'
+  const c=snapshots.find(x=>String(x.id)===selectedId)
+  return c?'sel:'+snapKey(c):'missing:'+selectedId
+ }
+ const listKey=()=>snapshots.length?'items:'+snapshots.map(r=>snapKey(r)+':'+(r.status==='ready'&&selectedId===String(r.id)?'1':'0')).join('|'):'empty'
  const recoveryHints=()=>[
   hint('请让服务器管理员在全新空实例上校验并恢复此快照。恢复后共享链接会失效，邮件和第三方登录需要重新开启。|Ask the server administrator to verify and restore this snapshot on an empty instance. Links expire and email and external sign-in must be re-enabled.|新しい空の環境で管理者が検証・復元してください。共有リンクは無効になり、メールと外部ログインの再設定が必要です。'),
   hint('需要空数据库和空文件目录。请事先保管原主密钥，恢复后检查文件一致性。|Use an empty database and file directory. Keep the original master key separately and check file consistency after recovery.|空のデータベースと保存先が必要です。元のマスターキーを別に保管し、復旧後に整合性を確認してください。')
@@ -88,21 +106,31 @@ export function backups(signal?:AbortSignal){
   autoPaused=!autoPaused
   if(autoPaused){
    clearTimer()
-   requestSeq++
+   if(fetchIsAuto&&fetchCtrl){fetchCtrl.abort();fetchCtrl=null;fetchIsAuto=false;requestSeq++}
    renderAutoBar()
+   announce(pollStatus.textContent||'')
   }else{
    renderAutoBar()
+   announce(pollStatus.textContent||'')
    void update(false)
   }
  },'outline')
  const renderAutoBar=()=>{
   const active=hasActiveJobs()
+  const focusInAutoBar=document.activeElement instanceof Node&&autoBar.contains(document.activeElement)
   autoBar.hidden=!active
-  if(!active){autoPaused=false;clearTimer();return}
-  pollStatus.textContent=t(autoPaused
+  if(!active){
+   autoPaused=false
+   clearTimer()
+   if(focusInAutoBar&&!document.querySelector('dialog[open]'))refreshBtn.focus({preventScroll:true})
+   return
+  }
+  const nextStatus=t(autoPaused
    ?'已暂停本页自动刷新（服务端备份任务继续运行，可随时手动刷新）|Auto-refresh paused (server backup continues; refresh manually anytime)|自動更新を一時停止中（サーバー側の処理は継続・手動更新可能）'
    :'存在进行中的备份，每 15 秒自动刷新本页状态（暂停不影响服务端任务）|Active backup in progress; refreshing every 15s (pausing does not affect server tasks)|処理中のバックアップを15秒ごとに自動更新中（一時停止してもサーバー処理には影響しません）')
-  pauseBtn.textContent=t(autoPaused?'继续自动刷新|Resume auto-refresh|自動更新を再開':'暂停自动刷新|Pause auto-refresh|自動更新を一時停止')
+  const nextLabel=t(autoPaused?'继续自动刷新|Resume auto-refresh|自動更新を再開':'暂停自动刷新|Pause auto-refresh|自動更新を一時停止')
+  if(pollStatus.textContent!==nextStatus)pollStatus.textContent=nextStatus
+  if(pauseBtn.textContent!==nextLabel)pauseBtn.textContent=nextLabel
   pauseBtn.setAttribute('aria-pressed',autoPaused?'true':'false')
  }
  autoBar.append(pollStatus,pauseBtn)
@@ -125,9 +153,13 @@ export function backups(signal?:AbortSignal){
   target.focus(preventScroll?{preventScroll:true}:undefined)
   return true
  }
- const renderGuide=()=>{
+ const renderGuide=(force=false)=>{
+  const nextKey=guideKey()
+  if(!force&&nextKey===lastGuideKey&&guide.childElementCount>0)return
+  lastGuideKey=nextKey
   const activeEl=document.activeElement instanceof HTMLElement?document.activeElement:null
   const guideRole=activeEl&&guide.contains(activeEl)?activeEl.dataset.guideRole||'':''
+  const canRestoreFocus=!document.querySelector('dialog[open]')
   if(!selectedId){
    guide.replaceChildren(
     title('已选快照恢复说明|Selected snapshot recovery instructions|選択中スナップショットの復旧手順'),
@@ -139,7 +171,7 @@ export function backups(signal?:AbortSignal){
   if(!chosen){
    const alertBox=h('p','error snapAlert',t('先前所选快照已不在当前列表中（可能已被清理）。已禁止复制该编号，请重新选择可用快照。|The previously selected snapshot is no longer in the list. Copying is disabled; select another ready snapshot.|選択していたスナップショットは一覧にありません（整理された可能性があります）。誤コピー防止のためコピーを無効化しました。別項目を選択してください。'))
    alertBox.setAttribute('role','alert')
-   const clearBtn=btn('清除失效选择|Clear selection|選択をクリア',()=>{selectedId='';renderGuide();renderList();refreshBtn.focus()},'outline')
+   const clearBtn=btn('清除失效选择|Clear selection|選択をクリア',()=>{selectedId='';renderGuide();renderList();refreshBtn.focus({preventScroll:true})},'outline')
    clearBtn.dataset.guideRole='clear'
    guide.replaceChildren(
     title('所选快照已失效|Selected snapshot unavailable|選択中のスナップショットは無効です'),
@@ -147,14 +179,14 @@ export function backups(signal?:AbortSignal){
     h('code','wrap',selectedId),
     row(clearBtn)
    )
-   if(guideRole)clearBtn.focus()
+   if(guideRole&&canRestoreFocus)clearBtn.focus({preventScroll:true})
    return
   }
   if(chosen.status!=='ready'){
    const stLabel=t(states[chosen.status]||String(chosen.status||''))
    const alertBox=h('p','error snapAlert',t('所选快照当前状态为「|Selected snapshot is currently "|選択中のスナップショットは現在「')+stLabel+t('」，不可用于恢复说明复制。请等待其变为可用或改选其他可用快照。|", so copying for recovery is disabled. Wait until ready or choose another ready snapshot.|」のため復旧用IDをコピーできません。利用可能になるまで待つか別項目を選択してください。'))
    alertBox.setAttribute('role','alert')
-   const clearBtn=btn('清除选择|Clear selection|選択解除',()=>{selectedId='';renderGuide();renderList();refreshBtn.focus()},'outline')
+   const clearBtn=btn('清除选择|Clear selection|選択解除',()=>{selectedId='';renderGuide();renderList();refreshBtn.focus({preventScroll:true})},'outline')
    clearBtn.dataset.guideRole='clear'
    guide.replaceChildren(
     title('所选快照暂不可用|Selected snapshot not ready|選択中のスナップショットは利用不可です'),
@@ -164,13 +196,21 @@ export function backups(signal?:AbortSignal){
     h('code','wrap',String(chosen.id)),
     row(clearBtn)
    )
-   if(guideRole)clearBtn.focus()
+   if(guideRole&&canRestoreFocus)clearBtn.focus({preventScroll:true})
    return
   }
   const sid=String(chosen.id)
-  const copyBtn=btn('复制快照编号|Copy snapshot ID|IDをコピー',()=>copy(sid),'primary')
+  const copyBtn=btn('复制快照编号|Copy snapshot ID|IDをコピー',()=>{
+   const live=snapshots.find(x=>String(x.id)===sid)
+   if(!live||live.status!=='ready'){
+    toast(t('该快照状态已变更，当前不可用于恢复说明复制，请重新选择可用快照。|Snapshot status changed and is no longer ready for recovery copy. Select another ready snapshot.|スナップショットの状態が変更され復旧用にコピーできません。別の利用可能な項目を選択してください。'),true)
+    renderGuide(true);renderList(true)
+    return
+   }
+   return copy(sid)
+  },'primary')
   copyBtn.dataset.guideRole='copy'
-  const clearBtn=btn('取消选择|Clear selection|選択解除',()=>{const prev=selectedId;selectedId='';renderGuide();renderList();if(!focusSnapshot(prev,'pick'))refreshBtn.focus()},'outline')
+  const clearBtn=btn('取消选择|Clear selection|選択解除',()=>{const prev=selectedId;selectedId='';renderGuide();renderList();if(!focusSnapshot(prev,'pick',true))refreshBtn.focus({preventScroll:true})},'outline')
   clearBtn.dataset.guideRole='clear'
   guide.replaceChildren(
    row(title('已选快照恢复说明|Selected snapshot recovery instructions|選択中スナップショットの復旧手順'),h('span','stateTag','✓ '+t('已选快照|Selected|選択中'))),
@@ -179,29 +219,45 @@ export function backups(signal?:AbortSignal){
    h('code','wrap',sid),
    row(copyBtn,clearBtn)
   )
-  if(guideRole){
+  if(guideRole&&canRestoreFocus){
    const next=guide.querySelector<HTMLElement>(`[data-guide-role="${guideRole}"]`)||copyBtn
-   next.focus()
+   next.focus({preventScroll:true})
   }
  }
  const selectSnapshot=(sid:string)=>{
+  const live=snapshots.find(x=>String(x.id)===sid)
+  if(!live||live.status!=='ready')return
   selectedId=sid
   renderGuide()
   renderList()
-  focusSnapshot(sid,'pick')
+  focusSnapshot(sid,'pick',true)
  }
- const renderList=()=>{
+ const renderList=(force=false)=>{
+  const nextKey=listKey()
+  if(!force&&nextKey===lastListKey&&listBox.childElementCount>0)return
+  lastListKey=nextKey
   const activeEl=document.activeElement instanceof HTMLElement?document.activeElement:null
   const activeCard=activeEl&&listBox.contains(activeEl)?activeEl.closest<HTMLElement>('[data-snapshot-id]'):null
   const focusedId=activeCard?.dataset.snapshotId||''
   const focusedRole=(activeEl?.dataset.snapRole as 'pick'|'verify'|'recovery'|undefined)||'pick'
+  const canRestoreFocus=!document.querySelector('dialog[open]')
   if(!snapshots.length){
    listBox.replaceChildren(hint('暂无备份快照记录。若已配置独立备份目录并开启定期备份，后台将按计划生成快照，也可点击上方「立即备份」立即排队。|No snapshots yet. Once a separate backup directory is configured and scheduled backups are enabled, snapshots will run automatically or via Back up now.|スナップショットはまだありません。独立バックアップ先を設定して定期バックアップを有効にすると自動実行され、「今すぐバックアップ」でもキュー投入できます。'))
-   if(focusedId)(guide.querySelector<HTMLElement>('[data-guide-role]')||refreshBtn).focus()
+   if(focusedId&&canRestoreFocus)(guide.querySelector<HTMLElement>('[data-guide-role]')||refreshBtn).focus({preventScroll:true})
    return
+  }
+  const existingCards=new Map<string,HTMLElement>()
+  for(const child of Array.from(listBox.children)){
+   if(child instanceof HTMLElement){
+    const esid=child.dataset.snapshotId
+    if(esid)existingCards.set(esid,child)
+   }
   }
   const nodes=snapshots.map(r=>{
    const sid=String(r.id),ready=r.status==='ready',isSelected=ready&&selectedId===sid
+   const cardSig=snapKey(r)+':'+(isSelected?'1':'0')
+   const reused=existingCards.get(sid)
+   if(reused&&reused.dataset.snapSig===cardSig)return reused
    const pick=btn(isSelected?'✓ 已选用于恢复说明|✓ Selected for recovery|✓ 復旧手順用に選択中':'○ 选择查看恢复说明|○ Select for recovery|○ 復旧手順用に選択',()=>{if(!ready)return;selectSnapshot(sid)},'snapPick '+(isSelected?'selected':'outline'))
    pick.setAttribute('role','radio')
    pick.setAttribute('aria-checked',isSelected?'true':'false')
@@ -221,16 +277,33 @@ export function backups(signal?:AbortSignal){
     if(!result.verified)throw Error(t('校验未通过|Verification failed|検証失敗'))
     toast(t('校验通过|Verified|検証済み')+' · '+size(result.size))
     await update(false)
+    if(!document.querySelector('dialog[open]')&&(document.activeElement===document.body||document.activeElement===null||document.activeElement===verify)){
+     focusSnapshot(sid,'verify',true)
+    }
    },'outline')
    verify.dataset.snapRole='verify'
    verify.addEventListener('click',e=>e.stopPropagation())
    const recovery=btn('恢复说明|Recovery instructions|復旧手順',()=>{
+    const live=snapshots.find(x=>String(x.id)===sid)
+    if(!live||live.status!=='ready'){
+     toast(t('该快照状态已变更，请刷新列表后重新选择可用快照。|Snapshot status changed; refresh the list and select a ready snapshot.|スナップショットの状態が変更されました。一覧を更新して利用可能な項目を再選択してください。'),true)
+     renderGuide(true);renderList(true)
+     return
+    }
     const dlg=modal('恢复到空实例|Restore to an empty instance|空のインスタンスに復旧',
-     row(h('strong','wrap',date(r.createdAt)),snapBadge(String(r.status||'')),hint(size(r.size)),hint(r.verifiedAt?t('上次校验|Last verified|最終検証')+' · '+date(r.verifiedAt):t('尚未记录校验时间|Not yet verified|未検証'))),
+     row(h('strong','wrap',date(live.createdAt)),snapBadge(String(live.status||'')),hint(size(live.size)),hint(live.verifiedAt?t('上次校验|Last verified|最終検証')+' · '+date(live.verifiedAt):t('尚未记录校验时间|Not yet verified|未検証'))),
      ...recoveryHints(),
      h('code','wrap',sid))
     dlg.dataset.customFocus='1'
-    dlg.append(row(btn('复制快照编号|Copy snapshot ID|IDをコピー',()=>copy(sid),'primary'),btn(closeText,()=>dlg.close(),'end outline')))
+    dlg.append(row(btn('复制快照编号|Copy snapshot ID|IDをコピー',()=>{
+     const cur=snapshots.find(x=>String(x.id)===sid)
+     if(!cur||cur.status!=='ready'){
+      toast(t('该快照状态已变更，当前不可用于恢复说明复制，请重新选择可用快照。|Snapshot status changed and is no longer ready for recovery copy. Select another ready snapshot.|スナップショットの状態が変更され復旧用にコピーできません。別の利用可能な項目を選択してください。'),true)
+      dlg.close()
+      return
+     }
+     return copy(sid)
+    },'primary'),btn(closeText,()=>dlg.close(),'end outline')))
     dlg.addEventListener('close',()=>{if(!focusSnapshot(sid,'recovery',true))refreshBtn.focus({preventScroll:true})},{once:true})
    },'outline')
    recovery.dataset.snapRole='recovery'
@@ -249,6 +322,7 @@ export function backups(signal?:AbortSignal){
    if(ready)snapCard.classList.add('selectable')
    if(isSelected)snapCard.classList.add('selected')
    snapCard.dataset.snapshotId=sid
+   snapCard.dataset.snapSig=cardSig
    if(ready){
     snapCard.addEventListener('click',e=>{
      if(e.target instanceof Element&&e.target.closest('button,a,input,code'))return
@@ -257,37 +331,87 @@ export function backups(signal?:AbortSignal){
    }
    return snapCard
   })
-  listBox.replaceChildren(...nodes)
-  if(focusedId&&!focusSnapshot(focusedId,focusedRole)){
-   const fallback=selectedId&&!snapshots.some(x=>String(x.id)===selectedId&&x.status==='ready')?guide.querySelector<HTMLElement>('[data-guide-role]'):null
-   ;(fallback||refreshBtn).focus()
+  const keepSet=new Set<Node>(nodes)
+  for(const child of Array.from(listBox.children)){
+   if(!keepSet.has(child))child.remove()
+  }
+  for(let i=0;i<nodes.length;i++){
+   if(listBox.children[i]!==nodes[i]){
+    listBox.insertBefore(nodes[i],listBox.children[i]||null)
+   }
+  }
+  if(focusedId&&canRestoreFocus&&!(document.activeElement instanceof Node&&listBox.contains(document.activeElement))){
+   if(!focusSnapshot(focusedId,focusedRole,true)){
+    const fallback=selectedId&&!snapshots.some(x=>String(x.id)===selectedId&&x.status==='ready')?guide.querySelector<HTMLElement>('[data-guide-role]'):null
+    ;(fallback||refreshBtn).focus({preventScroll:true})
+   }
   }
  }
- const update=async(isAuto=false):Promise<void>=>{
+ const update=async(isAuto=false,announceManual=false):Promise<void>=>{
   if(disposed)return
   if(isAuto&&autoPaused)return
   clearTimer()
   const seq=++requestSeq
-  if(!loadedOnce)listBox.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  if(fetchCtrl){fetchCtrl.abort();fetchCtrl=null}
+  const ctrl=new AbortController()
+  fetchCtrl=ctrl
+  fetchIsAuto=isAuto
+  if(!loadedOnce){
+   lastListKey=''
+   listBox.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  }
   try{
-   const items=await list(backupPath)
-   if(disposed||!area.isConnected)return
+   const res=await api<{items?:Data[]}>(backupPath,'GET',undefined,ctrl.signal)
+   const items=Array.isArray(res?.items)?res.items:[]
+   if(disposed||!area.isConnected||ctrl.signal.aborted)return
    if(seq!==requestSeq)return
    if(isAuto&&autoPaused)return
+   const prevById=new Map<string,string>()
+   for(const x of snapshots)prevById.set(String(x.id),String(x.status||''))
+   const prevSig=lastListKey
+   const wasLoaded=loadedOnce
    snapshots=items
    loadedOnce=true
    renderAutoBar()
    renderGuide()
    renderList()
+   if(announceManual){
+    announce(snapshots.length
+     ?`${t('备份记录已刷新|Snapshots refreshed|バックアップ履歴を更新しました')}（${snapshots.length} ${t('条|items|件')}）`
+     :t('备份记录已刷新，暂无快照|Snapshots refreshed; no snapshots yet|バックアップ履歴を更新しました（項目なし）'))
+   }else if(isAuto&&wasLoaded&&lastListKey!==prevSig){
+    let becameReady=0,becameFailed=0
+    for(const it of snapshots){
+     const prevSt=prevById.get(String(it.id))
+     if(prevSt==='queued'||prevSt==='running'){
+      if(it.status==='ready')becameReady++
+      else if(it.status==='failed')becameFailed++
+     }
+    }
+    if(becameReady>0||becameFailed>0){
+     const l=lang()
+     const parts:string[]=[]
+     if(becameReady>0)parts.push(l==='en'?`${becameReady} ready`:l==='ja'?`利用可能 ${becameReady} 件`:`${becameReady} 条变为可用`)
+     if(becameFailed>0)parts.push(l==='en'?`${becameFailed} failed`:l==='ja'?`失敗 ${becameFailed} 件`:`${becameFailed} 条失败`)
+     announce(l==='en'
+      ?`Backup status updated: ${parts.join(', ')}.`
+      :l==='ja'
+       ?`バックアップ状態が更新されました（${parts.join('・')}）。`
+       :`备份状态已更新：${parts.join('，')}。`)
+    }
+   }
    schedulePoll()
   }catch(e){
-   if(disposed||seq!==requestSeq)return
+   if(disposed||seq!==requestSeq||ctrl.signal.aborted)return
    if(!loadedOnce){
-    listBox.replaceChildren(h('div','error',message(e)),btn('重试|Retry|再試行',()=>update(false)))
+    lastListKey=''
+    listBox.replaceChildren(h('div','error',message(e)),btn('重试|Retry|再試行',()=>update(false),'outline'))
    }else if(!isAuto){
     fail(e)
    }
    if(loadedOnce)schedulePoll()
+  }finally{
+   if(fetchCtrl===ctrl){fetchCtrl=null;fetchIsAuto=false}
   }
  }
  const start=btn('立即备份|Back up now|今すぐバックアップ',async()=>{
@@ -298,10 +422,10 @@ export function backups(signal?:AbortSignal){
    :t(states[result.status]||result.status))
   await update(false)
  },'primary')
- const refreshBtn=btn('刷新|Refresh|更新',()=>update(false),'outline')
- signal?.addEventListener('abort',()=>{disposed=true;clearTimer();requestSeq++})
- area.append(autoBar,listBox,guide)
- renderGuide()
+ const refreshBtn=btn('刷新|Refresh|更新',()=>update(false,true),'outline')
+ signal?.addEventListener('abort',()=>{disposed=true;clearTimer();requestSeq++;fetchCtrl?.abort();fetchCtrl=null})
+ area.append(autoBar,srLive,listBox,guide)
+ renderGuide(true)
  void update(false)
  return card(title('备份记录|Snapshots|バックアップ履歴'),row(start,refreshBtn),area)
 }
