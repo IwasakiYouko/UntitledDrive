@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {h, lang, pref, state, t, img, field, input, div, row, card, title, btn, hint, modal, ask, fail, message, refresh, brand, link, date, pages, defaultBrandLogo, defaultFavicon, safeAssetURL, siteLogoSrc, syncBrandIcons, normalizeLangCode, siteText, colors, type PageLang, type Child} from './ui'
 import {api, del, response, type Data} from './api'
+import {frontendRuntimeNotices, mitLicenseText} from './notices'
 
 export {normalizeLangCode, siteText, colors, type PageLang}
 function pickLang(l:PageLang,s:string){
@@ -271,6 +272,24 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
   fontOflLink.href='/fonts/OFL.txt'
   fontOflLink.target='_blank'
   fontOflLink.rel='noopener'
+  const runtimeDetails=h('details','legalHistoryDetails')
+  const runtimeSummary=h('summary','',L('查看前端随包运行时许可原文（react 19.3.1、react-dom 19.3.1、scheduler 0.28.0，MIT）|View bundled frontend runtime license text (react 19.3.1, react-dom 19.3.1, scheduler 0.28.0 — MIT)|同梱フロントエンドランタイムのライセンス原文を表示（react 19.3.1・react-dom 19.3.1・scheduler 0.28.0・MIT）'))
+  const runtimeList=h('ul','stack',...frontendRuntimeNotices.map(n=>h('li','wrap',
+   h('strong','',`${n.name} ${n.version}`),
+   ` (${n.license}) — ${n.copyright}`,
+   n.embeddedNote?h('small','muted wrap',` · ${n.embeddedNote}`):null
+  )))
+  const runtimePre=h('pre','wrap',mitLicenseText)
+  runtimePre.lang='en'
+  runtimePre.tabIndex=0
+  runtimeDetails.append(
+   runtimeSummary,
+   h('div','stack',
+    h('p','muted wrap',L('以下为实际随生产页面脚本交付的前端运行时组件（与上方独立声明的内置字体 YZ Round UI 分开列示；Vite、TypeScript 等构建期开发依赖不进入浏览器运行包）。许可条款按英文原文展示。|These locked runtime libraries are bundled into the production browser script (kept separate from the YZ Round UI font notices above; build-time devDependencies such as Vite and TypeScript are not shipped in the browser bundle). The license text is shown verbatim in English.|以下は本番ブラウザースクリプトに実際に同梱されるフロントエンドランタイムです（上の同梱フォント YZ Round UI の表示とは分離しています。Vite や TypeScript 等のビルド時開発依存はランタイムに含まれません）。ライセンス本文は英語原文のまま表示します。')),
+    runtimeList,
+    runtimePre
+   )
+  )
   const licDisplay=readLang==='zh'
    ?`GNU Affero 通用公共许可证第 3 版（仅第 3 版，${lic}）`
    :readLang==='ja'
@@ -285,9 +304,10 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
     h('li','',L('官方项目（GitHub，仅在点击时打开，本页不主动联网）：|Official project (GitHub; opened only on click, never fetched automatically): |公式プロジェクト（GitHub・クリック時のみ開き自動接続しません）：'),repoLink),
     h('li','',L('软件许可证：|Software license: |ソフトウェアライセンス：'),h('strong','',licDisplay)),
     h('li','',L('内置字体许可（本地离线可读）：|Bundled font notice (offline local files): |同梱フォントのライセンス（オフライン閲覧可）：'),fontNoticeLink,' · ',fontOflLink),
+    h('li','',L('前端随包运行时许可（本地离线原文）：|Bundled frontend runtime licenses (offline original text): |同梱フロントエンドランタイムのライセンス（オフライン原文）：'),runtimeDetails),
     h('li','',L('运营主体状态：|Site operator status: |サイト運営者情報：'),data.operatorConfigured?link(L(pages.operator),'operator','outline'):h('span','muted',L('站点运营者尚未填写|Not yet provided by the site operator|サイト運営者による記載がありません')))
    ),
-   h('p','muted wrap',L('当前版本默认不主动连接 GitHub 执行内容刷新或在线更新，亦不展示未经正式发布核验的版本号或第三方全量依赖清单；软件升级由站点运维按部署文档在服务器手动完成。|This build does not automatically connect to GitHub for content refresh or online updates, and does not fabricate release version metadata or an unverified full third-party dependency list; upgrades are performed manually on the server per the deployment guide.|本ビルドは GitHub へ自動接続せず、未確定のリリース番号や未検証の依存ライセンス一覧を捏造しません。アップグレードは運用者がサーバー上で手動実行します。')),
+   h('p','muted wrap',L('当前版本默认不主动连接 GitHub 执行内容刷新或在线更新，亦不展示未经正式发布核验的版本号；前端已离线附带随包运行时组件与内置字体声明，后端及容器镜像的完整依赖清单待正式发布阶段补齐，软件升级由站点运维按部署文档在服务器手动完成。|This build does not automatically connect to GitHub for content refresh or online updates, and does not fabricate release version metadata. Bundled frontend runtime notices and font notices are provided offline above; backend and container-image dependency notices remain pending formal release packaging. Upgrades are performed manually on the server per the deployment guide.|本ビルドは GitHub へ自動接続せず、未確定のリリース番号を表示しません。同梱フロントエンドランタイムとフォントのライセンス表示は上記にてオフライン提供しており、バックエンドおよびコンテナイメージの完全な依存一覧は正式リリース時に整備されます。アップグレードは運用者がサーバー上で手動実行します。')),
    row(link(L(pages.privacy),'privacy','outline'),link(L(pages.terms),'terms','outline'),link(L(pages.operator),'operator','outline'))
   ))
   return {el:container,ignoredCount}

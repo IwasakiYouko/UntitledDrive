@@ -1,4 +1,5 @@
 import {appleCallback} from './callback'
+import {bundleLicenseBanner} from './src/notices'
 import {readFile} from 'node:fs/promises'
 import {defineConfig} from 'vite'
 
@@ -32,7 +33,20 @@ export default defineConfig({
       }
       if(!appleCallback(req,res,async()=>server.transformIndexHtml('/',await readFile('index.html','utf8'))))next()
     })
-  }}],
+  }},{
+    name:'drive-runtime-license-banner',
+    apply:'build',
+    enforce:'post',
+    generateBundle(_options,bundle){
+      for(const item of Object.values(bundle)){
+        if(item.type==='chunk'&&(item.isEntry||item.moduleIds.some(m=>/node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(m)))){
+          if(!item.code.startsWith(bundleLicenseBanner)){
+            item.code=bundleLicenseBanner+'\n'+item.code
+          }
+        }
+      }
+    }
+  }],
   server:{
     strictPort:true,
     proxy:{
