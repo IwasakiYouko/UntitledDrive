@@ -846,7 +846,8 @@ func (c *request) files(p []string) any {
 }
 func (c *request) fileDetail(id string) M {
 	f := require(c.one(visibleWithPath+" and not trashed and t.id=$2", c.uid, id))
-	isOwner := f.s("ownerId") == c.uid
+	ownerID := f.s("ownerId")
+	isOwner := ownerID == c.uid
 	scope := f.s("scope")
 	kind := f.s("kind")
 	verID := f.s("versionId")
