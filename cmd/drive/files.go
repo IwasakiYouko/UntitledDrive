@@ -840,12 +840,26 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 	case "copy", "move", "edit":
 		origFileID := file
 		conflictMode := m.s("conflict")
-		if act == "edit" && !m.has("parentId") {
-			if conflictMode != "" {
+		undoMode := m.b("undo")
+		isPureRename := act == "edit" && !m.has("parentId")
+		if isPureRename {
+			if conflictMode != "" || undoMode {
 				bad()
 			}
-		} else if conflictMode != "" && conflictMode != "rename" && conflictMode != "skip" && conflictMode != "overwrite" {
-			bad()
+		} else if act == "copy" {
+			if undoMode {
+				bad()
+			}
+			if conflictMode != "" && conflictMode != "rename" && conflictMode != "skip" && conflictMode != "overwrite" && conflictMode != "fail" {
+				bad()
+			}
+		} else {
+			if conflictMode != "" && conflictMode != "rename" && conflictMode != "skip" && conflictMode != "overwrite" && conflictMode != "fail" {
+				bad()
+			}
+			if undoMode && conflictMode != "" && conflictMode != "fail" {
+				bad()
+			}
 		}
 		if act != "copy" {
 			c.checkFileGuards(f, m, false)
@@ -854,6 +868,16 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 		parent := m.s("parentId")
 		if !m.has("parentId") && act == "edit" {
 			parent = oldParent
+		}
+		effectiveConflict := conflictMode
+		if undoMode {
+			effectiveConflict = "fail"
+		} else if effectiveConflict == "" {
+			if act != "copy" && parent == oldParent {
+				effectiveConflict = "fail"
+			} else {
+				effectiveConflict = "rename"
+			}
 		}
 		dest := c.folder(parent)
 		writable(dest)
@@ -885,8 +909,8 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 			return c.one("select id,name,kind from files where owner=$1 and coalesce(parent,'')=$2 and lower(name)=lower($3) and deleted is null and id<>$4 limit 1", destOwner, parent, cand, excludeID)
 		}
 		if existing := findCollision(name); existing != nil {
-			switch conflictMode {
-			case "":
+			switch effectiveConflict {
+			case "fail":
 				conflict()
 			case "skip":
 				skipMeta := M{

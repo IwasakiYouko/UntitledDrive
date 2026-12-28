@@ -146,7 +146,7 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
    expectedUpdatedAt:String(r.updatedAt||''),
    expectedVersionId:String(r.versionId||'')
   }))
-  const undoRes=await post<{succeeded?:string[];failed?:Data[]}>('/files/batch',{action:'move',partial:true,items:undoItems})
+  const undoRes=await post<{succeeded?:string[];failed?:Data[]}>('/files/batch',{action:'move',partial:true,undo:true,items:undoItems})
   const undone=Array.isArray(undoRes.succeeded)?undoRes.succeeded:[]
   const undoFailed=Array.isArray(undoRes.failed)?undoRes.failed:[]
   state.refresh()
@@ -286,9 +286,10 @@ function destination(items:Entry[],action:string,label:string){
   skip:'跳过同名项目|Skip same-name items|同名項目をスキップ',
   overwrite:'覆盖同名文件（生成新版本）|Overwrite same-name files (new version)|同名ファイルを上書き（新版作成）'
  },'rename')
- const conflictHint=hint(action==='move'
-  ?'同名文件将把目标更新为新版本并移除源文件（不可撤销）；同名文件夹不支持覆盖。|Same-name files add a new version to the target and remove the source (cannot be undone); same-name folders cannot be overwritten.|同名ファイルは宛先に新版を追加し元ファイルを削除します（取り消し不可）。同名フォルダは上書きできません。'
-  :'同名文件将在目标保留历史版本并追加新版本；同名文件夹不支持覆盖。|Same-name files keep existing version history and add a new version; same-name folders cannot be overwritten.|同名ファイルは履歴を保持したまま新版を追加します。同名フォルダは上書きできません。')
+ const conflictHint=h('p',action==='move'?'envNotice wrap':'muted wrap',t(action==='move'
+  ?'覆盖同名文件会将目标更新为新版本，同时移除源文件并使源文件的分享链接失效，且不能通过 5 秒撤销恢复；同名文件夹不支持覆盖。|Overwriting same-name files adds a new version to the target, removes the source file, revokes any share links on the source file, and cannot be undone with the 5-second Undo; same-name folders cannot be overwritten.|同名ファイルを上書きすると宛先に新版が追加され、元ファイルは削除されて元ファイルの共有リンクも失効します（5秒間の「元に戻す」では復元できません）。同名フォルダは上書きできません。'
+  :'同名文件将在目标保留历史版本并追加新版本；同名文件夹不支持覆盖。|Same-name files keep existing version history and add a new version; same-name folders cannot be overwritten.|同名ファイルは履歴を保持したまま新版を追加します。同名フォルダは上書きできません。'))
+ conflictHint.setAttribute('role','status')
  const syncConflictHint=()=>{conflictHint.hidden=conflictSelect.value!=='overwrite'}
  conflictSelect.onchange=syncConflictHint
  syncConflictHint()

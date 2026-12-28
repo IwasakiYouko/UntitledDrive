@@ -38,7 +38,7 @@ func TestFileMoveAndCopyConflictStrategies(t *testing.T) {
 	}
 
 	// 1. FILE-04.1: Moving or copying a folder into itself or a descendant returns 400 invalid_target;
-	// pure rename rejects conflict; invalid conflict returns 400; omitted conflict keeps 409.
+	// pure rename rejects conflict/undo; copy rejects undo; undo rejects rename/skip/overwrite; invalid conflict returns 400.
 	parentDir := mkdir(cookieA, "", "Parent")
 	childDir := mkdir(cookieA, parentDir, "Child")
 	grandDir := mkdir(cookieA, childDir, "Grand")
@@ -55,6 +55,15 @@ func TestFileMoveAndCopyConflictStrategies(t *testing.T) {
 	if r := callDrive("PATCH", "/api/v1/files/"+childDir, cookieA, strings.NewReader(`{"name":"ChildRenamed","conflict":"rename"}`), jsonHdr); r.Code != 400 {
 		t.Fatalf("pure rename with conflict expected 400, got %d %s", r.Code, r.Body.String())
 	}
+	if r := callDrive("PATCH", "/api/v1/files/"+childDir, cookieA, strings.NewReader(`{"name":"ChildRenamed","undo":true}`), jsonHdr); r.Code != 400 {
+		t.Fatalf("pure rename with undo expected 400, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/files/"+childDir+"/copy", cookieA, strings.NewReader(`{"parentId":"","undo":true}`), jsonHdr); r.Code != 400 {
+		t.Fatalf("copy with undo expected 400, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PATCH", "/api/v1/files/"+childDir, cookieA, strings.NewReader(`{"parentId":"","undo":true,"conflict":"rename"}`), jsonHdr); r.Code != 400 {
+		t.Fatalf("move undo combined with conflict=rename expected 400, got %d %s", r.Code, r.Body.String())
+	}
 	if r := callDrive("POST", "/api/v1/files/"+childDir+"/copy", cookieA, strings.NewReader(`{"parentId":"","conflict":"merge"}`), jsonHdr); r.Code != 400 {
 		t.Fatalf("unknown conflict mode expected 400, got %d %s", r.Code, r.Body.String())
 	}
@@ -70,18 +79,25 @@ func TestFileMoveAndCopyConflictStrategies(t *testing.T) {
 	dstVerDir := mkdir(cookieA, dstDir, "v1.0")
 	_ = dstVerDir
 
-	// Omitted conflict preserves 409 compatibility.
-	if r := callDrive("POST", "/api/v1/files/"+srcDoc.s("id")+"/copy", cookieA, strings.NewReader(fmt.Sprintf(`{"parentId":%q}`, dstDir)), jsonHdr); r.Code != 409 {
-		t.Fatalf("copy without conflict expected 409, got %d %s", r.Code, r.Body.String())
+	// Pure rename & in-place rename (same parentId) with omitted conflict still return 409 (FILE-03.1).
+	if r := callDrive("PATCH", "/api/v1/files/"+dotFile.s("id"), cookieA, strings.NewReader(`{"name":"report.txt"}`), jsonHdr); r.Code != 409 {
+		t.Fatalf("pure rename collision expected 409, got %d %s", r.Code, r.Body.String())
 	}
-	// Copy into same folder with rename produces report (1).txt; dotfile produces .env (1).
-	cpSame := callDrive("POST", "/api/v1/files/"+srcDoc.s("id")+"/copy", cookieA, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"conflict":"rename"}`, srcDir)), jsonHdr)
+	if r := callDrive("PATCH", "/api/v1/files/"+dotFile.s("id"), cookieA, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":"report.txt"}`, srcDir)), jsonHdr); r.Code != 409 {
+		t.Fatalf("in-place rename with same parentId expected 409, got %d %s", r.Code, r.Body.String())
+	}
+	// Explicit conflict=fail returns 409; omitted conflict on copy defaults to auto-rename per FILE-04!
+	if r := callDrive("POST", "/api/v1/files/"+srcDoc.s("id")+"/copy", cookieA, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"conflict":"fail"}`, dstDir)), jsonHdr); r.Code != 409 {
+		t.Fatalf("copy with conflict=fail expected 409, got %d %s", r.Code, r.Body.String())
+	}
+	// Copy into same folder with omitted conflict defaults to rename -> report (1).txt; dotfile produces .env (1).
+	cpSame := callDrive("POST", "/api/v1/files/"+srcDoc.s("id")+"/copy", cookieA, strings.NewReader(fmt.Sprintf(`{"parentId":%q}`, srcDir)), jsonHdr)
 	if cpSame.Code != 200 {
-		t.Fatalf("copy same folder rename: %d %s", cpSame.Code, cpSame.Body.String())
+		t.Fatalf("copy same folder default rename: %d %s", cpSame.Code, cpSame.Body.String())
 	}
 	cpSameObj := decodeJSON(t, cpSame)
 	if cpSameObj.s("name") != "report (1).txt" || cpSameObj.s("renamedFrom") != "report.txt" || readBytes(cookieA, cpSameObj.s("id")) != "NEW-CONTENT-1234" {
-		t.Fatalf("unexpected same-folder copy rename result: %v", cpSameObj)
+		t.Fatalf("unexpected same-folder default copy rename result: %v", cpSameObj)
 	}
 	cpDot := callDrive("POST", "/api/v1/files/"+dotFile.s("id")+"/copy", cookieA, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"conflict":"rename"}`, srcDir)), jsonHdr)
 	if cpDot.Code != 200 || decodeJSON(t, cpDot).s("name") != ".env (1)" {
@@ -169,13 +185,31 @@ func TestFileMoveAndCopyConflictStrategies(t *testing.T) {
 		t.Fatalf("skipped move must leave source in mvSrc, got %v", cur)
 	}
 
-	// Move fSrc1 with conflict=rename -> a (1).txt, then undo back to mvSrc with original name a.txt.
-	mvRenRec := callDrive("POST", "/api/v1/files/batch", cookieTight, strings.NewReader(fmt.Sprintf(`{"action":"move","partial":true,"conflict":"rename","items":[{"id":%q,"parentId":%q,"expectedParentId":%q,"expectedName":"a.txt"}]}`, fSrc1.s("id"), mvDst, mvSrc)), jsonHdr)
+	// Move fSrc1 with omitted conflict defaults to rename (FILE-04) -> a (1).txt!
+	// First verify undo:true stops safely with 409 when a colliding a.txt appears in mvSrc (neither overwrites nor silently renames).
+	mvRenRec := callDrive("POST", "/api/v1/files/batch", cookieTight, strings.NewReader(fmt.Sprintf(`{"action":"move","partial":true,"items":[{"id":%q,"parentId":%q,"expectedParentId":%q,"expectedName":"a.txt"}]}`, fSrc1.s("id"), mvDst, mvSrc)), jsonHdr)
 	mvRenMeta := M(decodeJSON(t, mvRenRec)["results"].([]any)[0].(map[string]any))
 	if mvRenMeta.s("name") != "a (1).txt" || mvRenMeta.s("renamedFrom") != "a.txt" || mvRenMeta.s("parentId") != mvDst {
-		t.Fatalf("move rename expected a (1).txt with renamedFrom=a.txt, got %v", mvRenMeta)
+		t.Fatalf("default move rename expected a (1).txt with renamedFrom=a.txt, got %v", mvRenMeta)
 	}
-	undoRenRec := callDrive("POST", "/api/v1/files/batch", cookieTight, strings.NewReader(fmt.Sprintf(`{"action":"move","partial":true,"items":[{"id":%q,"parentId":%q,"name":%q,"expectedParentId":%q,"expectedName":%q,"expectedUpdatedAt":%q,"expectedVersionId":%q}]}`,
+	blockerFolder := mkdir(cookieTight, mvSrc, "a.txt")
+	undoConflictRec := callDrive("POST", "/api/v1/files/batch", cookieTight, strings.NewReader(fmt.Sprintf(`{"action":"move","partial":true,"undo":true,"items":[{"id":%q,"parentId":%q,"name":%q,"expectedParentId":%q,"expectedName":%q,"expectedUpdatedAt":%q,"expectedVersionId":%q}]}`,
+		mvRenMeta.s("id"), mvRenMeta.s("oldParentId"), mvRenMeta.s("renamedFrom"), mvRenMeta.s("parentId"), mvRenMeta.s("name"), mvRenMeta.s("updatedAt"), mvRenMeta.s("versionId"))), jsonHdr)
+	undoConflict := decodeJSON(t, undoConflictRec)
+	if len(undoConflict["succeeded"].([]any)) != 0 || len(undoConflict["failed"].([]any)) != 1 || M(undoConflict["failed"].([]any)[0].(map[string]any)).s("code") != "conflict" {
+		t.Fatalf("move undo on name collision must fail 409 conflict without renaming or overwriting, got %v", undoConflict)
+	}
+	if cur := decodeJSON(t, callDrive("GET", "/api/v1/files/"+fSrc1.s("id"), cookieTight, nil, nil)); cur.s("parentId") != mvDst || cur.s("name") != "a (1).txt" {
+		t.Fatalf("failed move undo must leave moved file untouched in mvDst, got %v", cur)
+	}
+	if blk := decodeJSON(t, callDrive("GET", "/api/v1/files/"+blockerFolder, cookieTight, nil, nil)); blk.s("kind") != "folder" || blk.s("name") != "a.txt" {
+		t.Fatalf("failed move undo must leave colliding item in mvSrc untouched, got %v", blk)
+	}
+	// Remove blocker folder -> undo:true succeeds and restores a.txt cleanly to mvSrc.
+	if r := callDrive("DELETE", "/api/v1/files/"+blockerFolder, cookieTight, nil, nil); r.Code != 204 {
+		t.Fatalf("remove blocker folder: %d", r.Code)
+	}
+	undoRenRec := callDrive("POST", "/api/v1/files/batch", cookieTight, strings.NewReader(fmt.Sprintf(`{"action":"move","partial":true,"undo":true,"items":[{"id":%q,"parentId":%q,"name":%q,"expectedParentId":%q,"expectedName":%q,"expectedUpdatedAt":%q,"expectedVersionId":%q}]}`,
 		mvRenMeta.s("id"), mvRenMeta.s("oldParentId"), mvRenMeta.s("renamedFrom"), mvRenMeta.s("parentId"), mvRenMeta.s("name"), mvRenMeta.s("updatedAt"), mvRenMeta.s("versionId"))), jsonHdr)
 	if len(decodeJSON(t, undoRenRec)["succeeded"].([]any)) != 1 {
 		t.Fatalf("undo auto-renamed move failed: %s", undoRenRec.Body.String())
