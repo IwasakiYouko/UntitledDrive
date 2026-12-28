@@ -250,10 +250,10 @@ func (c *request) pools(p []string) any {
 func (d *db) poolRetireCheck(pid string) M {
 	isDefault := pid == "default"
 	row := d.one(`select
-		(select count(*) from jobs where (source=$1 or target=$1) and status not in ('done','cancelled')) "activeJobs",
+		(select count(*) from jobs where kind in ('migrate','replicate') and (source=$1 or target=$1) and status not in ('done','cancelled')) "activePoolJobs",
 		(select count(*) from copy_items ci join jobs j on j.id=ci.job
 			where ci.dest_pool=$1 and ci.status='running' and not ci.settled
-			  and j.kind='copy' and j.status not in ('done','cancelled','failed')) "activeCopyItems",
+			  and j.kind='copy' and j.status not in ('done','cancelled','failed')) "activeCopyWriting",
 		(select count(*) from blobs where pool=$1) blobs,
 		(select count(*) from replicas where pool=$1) replicas,
 		(select count(*) from replicas where pool=$1 and keep_until is not null) "timedReplicas",
@@ -277,13 +277,20 @@ func (d *db) poolRetireCheck(pid string) M {
 		(select count(*) from pack_entries where pool=$1 or pack in (select id from packs where pool=$1)) "packEntries",
 		(select count(*) from packs pk where pk.pool=$1 and not exists(select 1 from pack_entries e where e.pack=pk.id)) "emptyPacks"`, pid)
 
-	activeCopy := row.n("activeCopyItems")
-	if memCopy := activeCopyPoolCount(pid); memCopy > activeCopy {
-		activeCopy = memCopy
+	activePoolJobs := row.n("activePoolJobs")
+	activeCopyWriting := row.n("activeCopyWriting")
+	memCopy := activeCopyPoolCount(pid)
+	activeCopyCleaning := int64(0)
+	if memCopy > activeCopyWriting {
+		activeCopyCleaning = memCopy - activeCopyWriting
 	}
-	activeJobsTotal := row.n("activeJobs") + activeCopy
+	activeCopyItems := activeCopyWriting + activeCopyCleaning
+	activeJobsTotal := activePoolJobs + activeCopyItems
 	row["activeJobs"] = activeJobsTotal
-	row["activeCopyItems"] = activeCopy
+	row["activePoolJobs"] = activePoolJobs
+	row["activeCopyItems"] = activeCopyItems
+	row["activeCopyWriting"] = activeCopyWriting
+	row["activeCopyCleaning"] = activeCopyCleaning
 
 	blockers := []string{}
 	if isDefault {
@@ -312,8 +319,11 @@ func (d *db) poolRetireCheck(pid string) M {
 		"isDefault":         isDefault,
 		"ready":             len(blockers) == 0,
 		"blockers":          blockers,
-		"activeJobs":        row.n("activeJobs"),
-		"activeCopyItems":   row.n("activeCopyItems"),
+		"activeJobs":         row.n("activeJobs"),
+		"activePoolJobs":     row.n("activePoolJobs"),
+		"activeCopyItems":    row.n("activeCopyItems"),
+		"activeCopyWriting":  row.n("activeCopyWriting"),
+		"activeCopyCleaning": row.n("activeCopyCleaning"),
 		"blobs":             row.n("blobs"),
 		"replicas":                  row.n("replicas"),
 		"timedReplicas":             row.n("timedReplicas"),

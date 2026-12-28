@@ -809,11 +809,48 @@ func TestCrossOwnerCopyMultiPoolReadonlyRetireAndBudgetSettlement(t *testing.T) 
 		t.Fatal("timed out waiting for poolB chunk 1")
 	}
 
-	// Verify poolB reports reserved=4096 and blocks a competing 2000 B upload (5000 - 4096 = 904 < 2000).
+	// Verify poolB reports reserved=4096 (uploadReserved=0, copyReserved=4096) and blocks a competing 2000 B upload (5000 - 4096 = 904 < 2000).
 	pBInfo := findPool(poolB)
-	if pBInfo.n("reserved") != 4096 {
+	if pBInfo.n("reserved") != 4096 || pBInfo.n("uploadReserved") != 0 || pBInfo.n("copyReserved") != 4096 {
 		close(release1)
-		t.Fatalf("poolB expected reserved=4096 during in-flight copy, got %v", pBInfo)
+		t.Fatalf("poolB expected reserved=4096 uploadReserved=0 copyReserved=4096 during in-flight copy, got %v", pBInfo)
+	}
+	// Verify simultaneous upload (300 B) + active copy (4096 B) sum cleanly without double-counting on both /admin/pools and /admin/dashboard!
+	tusCreate := callDrive("POST", "/api/upload/tus", cookiePinB, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "300",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "tiny300.bin"}),
+	})
+	if tusCreate.Code != 201 {
+		close(release1)
+		t.Fatalf("tus 300B create during copy: %d %s", tusCreate.Code, tusCreate.Body.String())
+	}
+	tusLoc := tusCreate.Header().Get("Location")
+	pBBoth := findPool(poolB)
+	if pBBoth.n("uploadReserved") != 300 || pBBoth.n("copyReserved") != 4096 || pBBoth.n("reserved") != 4396 {
+		close(release1)
+		t.Fatalf("poolB simultaneous upload+copy expected uploadReserved=300 copyReserved=4096 reserved=4396, got %v", pBBoth)
+	}
+	dashRec := callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil)
+	if dashRec.Code != 200 {
+		close(release1)
+		t.Fatalf("GET /admin/dashboard: %d %s", dashRec.Code, dashRec.Body.String())
+	}
+	var dashPoolB M
+	for _, raw := range decodeJSON(t, dashRec)["pools"].([]any) {
+		pm := M(raw.(map[string]any))
+		if pm.s("id") == poolB {
+			dashPoolB = pm
+			break
+		}
+	}
+	if dashPoolB == nil || dashPoolB.n("uploadReserved") != 300 || dashPoolB.n("copyReserved") != 4096 || dashPoolB.n("reserved") != 4396 {
+		close(release1)
+		t.Fatalf("dashboard poolB expected uploadReserved=300 copyReserved=4096 reserved=4396, got %v", dashPoolB)
+	}
+	if tusDel := callDrive("DELETE", tusLoc, cookiePinB, nil, map[string]string{"Tus-Resumable": "1.0.0"}); tusDel.Code != 204 {
+		close(release1)
+		t.Fatalf("cancel tiny300 tus upload: %d %s", tusDel.Code, tusDel.Body.String())
 	}
 	compBody, compCT := multipartBody(t, "", "overbudget.bin", bytes.Repeat([]byte("O"), 2000))
 	if compRec := callDrive("POST", "/api/v1/files", cookiePinB, compBody, map[string]string{"Content-Type": compCT}); compRec.Code != 507 || decodeJSON(t, compRec).s("code") != "capacity" {
@@ -825,16 +862,19 @@ func TestCrossOwnerCopyMultiPoolReadonlyRetireAndBudgetSettlement(t *testing.T) 
 	setUserPool("mp-b", "default")
 	clearUserPool("mp-pinb")
 	pBRetire := M(findPool(poolB)["retire"].(map[string]any))
-	if pBRetire.b("ready") || pBRetire.n("activeCopyItems") != 1 || !hasBlocker(pBRetire, "active_jobs") {
+	if pBRetire.b("ready") || pBRetire.n("activeJobs") != 1 || pBRetire.n("activePoolJobs") != 0 || pBRetire.n("activeCopyItems") != 1 || pBRetire.n("activeCopyWriting") != 1 || pBRetire.n("activeCopyCleaning") != 0 || !hasBlocker(pBRetire, "active_jobs") {
 		close(release1)
-		t.Fatalf("poolB retire check expected active_jobs blocker with activeCopyItems=1, got %v", pBRetire)
+		t.Fatalf("poolB retire check expected active_jobs with activeCopyWriting=1 activeCopyCleaning=0 activePoolJobs=0, got %v", pBRetire)
 	}
 	if delRec := callDrive("DELETE", "/api/v1/admin/pools/"+poolB, superCookie, nil, nil); delRec.Code != 409 {
 		close(release1)
 		t.Fatalf("retiring poolB during in-flight copy expected 409, got %d %s", delRec.Code, delRec.Body.String())
-	} else if !hasBlocker(M(decodeJSON(t, delRec)["retire"].(map[string]any)), "active_jobs") {
-		close(release1)
-		t.Fatalf("409 retire response missing active_jobs blocker: %s", delRec.Body.String())
+	} else {
+		delRet := M(decodeJSON(t, delRec)["retire"].(map[string]any))
+		if !hasBlocker(delRet, "active_jobs") || delRet.n("activeJobs") != 1 || delRet.n("activePoolJobs") != 0 || delRet.n("activeCopyWriting") != 1 || delRet.n("activeCopyCleaning") != 0 {
+			close(release1)
+			t.Fatalf("409 retire response unexpected breakdown: %s", delRec.Body.String())
+		}
 	}
 
 	close(release1)
@@ -852,8 +892,10 @@ func TestCrossOwnerCopyMultiPoolReadonlyRetireAndBudgetSettlement(t *testing.T) 
 	if sp := getSpace(cookieB); sp.n("used") != 4096 || sp.n("reserved") != 0 {
 		t.Fatalf("after poolB commit expected used=4096 reserved=0, got %v", sp)
 	}
-	if pBAfter := findPool(poolB); pBAfter.n("used") != 4096 || pBAfter.n("reserved") != 0 {
-		t.Fatalf("after poolB commit expected poolB used=4096 reserved=0, got %v", pBAfter)
+	if pBAfter := findPool(poolB); pBAfter.n("used") != 4096 || pBAfter.n("reserved") != 0 || pBAfter.n("uploadReserved") != 0 || pBAfter.n("copyReserved") != 0 {
+		t.Fatalf("after poolB commit expected poolB used=4096 reserved/uploadReserved/copyReserved=0, got %v", pBAfter)
+	} else if rAfter := M(pBAfter["retire"].(map[string]any)); rAfter.n("activeJobs") != 0 || rAfter.n("activeCopyItems") != 0 || rAfter.n("activeCopyWriting") != 0 || rAfter.n("activeCopyCleaning") != 0 {
+		t.Fatalf("after poolB commit expected zero active job/copy retire counters, got %v", rAfter)
 	}
 
 	// 2. Pool switched to readonly (停写) mid-write (chunk 1) AND right before Phase 3 commit:
@@ -1011,14 +1053,26 @@ func TestCrossOwnerCopyMultiPoolReadonlyRetireAndBudgetSettlement(t *testing.T) 
 		close(release3)
 		t.Fatalf("cancel poolC copy failed: %d %s", can3.Code, can3.Body.String())
 	}
-	// Quota released immediately, yet DELETE poolC MUST still be blocked 409 active_jobs until worker closes & unlinks tmp3!
+	// Quota & pool write reservation released immediately, yet GET /admin/pools & DELETE poolC MUST distinguish activeCopyCleaning=1 (writing=0) until worker closes & unlinks tmp3!
 	if sp := getSpace(cookieB); sp.n("reserved") != 0 {
 		close(release3)
 		t.Fatalf("after cancel expected user reserved=0 immediately, got %v", sp)
 	}
+	pCCleaning := findPool(poolC)
+	pCCleanRet := M(pCCleaning["retire"].(map[string]any))
+	if pCCleaning.n("reserved") != 0 || pCCleaning.n("uploadReserved") != 0 || pCCleaning.n("copyReserved") != 0 || pCCleanRet.b("ready") || pCCleanRet.n("activeJobs") != 1 || pCCleanRet.n("activePoolJobs") != 0 || pCCleanRet.n("activeCopyItems") != 1 || pCCleanRet.n("activeCopyWriting") != 0 || pCCleanRet.n("activeCopyCleaning") != 1 || !hasBlocker(pCCleanRet, "active_jobs") {
+		close(release3)
+		t.Fatalf("poolC during post-cancel cleanup expected reserved=0 and activeCopyWriting=0 activeCopyCleaning=1, got pool=%v", pCCleaning)
+	}
 	if delDuringCleanup := callDrive("DELETE", "/api/v1/admin/pools/"+poolC, superCookie, nil, nil); delDuringCleanup.Code != 409 {
 		close(release3)
 		t.Fatalf("retiring poolC while cancelled copy still holds open temp file expected 409, got %d %s", delDuringCleanup.Code, delDuringCleanup.Body.String())
+	} else {
+		delCleanRet := M(decodeJSON(t, delDuringCleanup)["retire"].(map[string]any))
+		if !hasBlocker(delCleanRet, "active_jobs") || delCleanRet.n("activeJobs") != 1 || delCleanRet.n("activeCopyWriting") != 0 || delCleanRet.n("activeCopyCleaning") != 1 {
+			close(release3)
+			t.Fatalf("409 during cleanup unexpected retire breakdown: %s", delDuringCleanup.Body.String())
+		}
 	}
 
 	close(release3)
@@ -1027,6 +1081,10 @@ func TestCrossOwnerCopyMultiPoolReadonlyRetireAndBudgetSettlement(t *testing.T) 
 
 	if _, err := bulk.Lstat(tmp3); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("cancelled poolC temp %q must be removed, err=%v", tmp3, err)
+	}
+	pCReady := M(findPool(poolC)["retire"].(map[string]any))
+	if !pCReady.b("ready") || pCReady.n("activeJobs") != 0 || pCReady.n("activeCopyItems") != 0 || pCReady.n("activeCopyWriting") != 0 || pCReady.n("activeCopyCleaning") != 0 {
+		t.Fatalf("poolC after cleanup expected ready=true and all active counters=0, got %v", pCReady)
 	}
 	if delAfter := callDrive("DELETE", "/api/v1/admin/pools/"+poolC, superCookie, nil, nil); delAfter.Code != 204 {
 		t.Fatalf("retiring empty poolC after copy cleanup expected 204, got %d %s", delAfter.Code, delAfter.Body.String())
