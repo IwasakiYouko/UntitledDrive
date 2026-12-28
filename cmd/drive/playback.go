@@ -48,8 +48,7 @@ func (c *request) playback(f M, op string) (bool, any) {
 	}
 	c.checkPool("default", true)
 	hash := digest(f.s("hash") + "hls")
-	dir := derivatives()
-	must(os.MkdirAll(dir, 0700))
+	dir := ensureDefaultDerivativesDir()
 	base := filepath.Join(dir, hash)
 	hlsNames := []string{hash + ".m3u8", hash + ".ts"}
 	if q.Get("part") == "stream" {
@@ -294,8 +293,7 @@ func runOneTranscodeJob(d *db) (ran bool) {
 	defer func() { <-converter }()
 	releaseUse := acquireDerivativeUse(hash + ".mp4")
 	defer releaseUse()
-	dir := derivatives()
-	must(os.MkdirAll(dir, 0700))
+	dir := ensureDefaultDerivativesDir()
 	tmp := filepath.Join(dir, "tmp-"+id()+".mp4")
 	defer os.Remove(tmp)
 	ctx, stop := context.WithTimeout(context.Background(), 2*time.Hour)

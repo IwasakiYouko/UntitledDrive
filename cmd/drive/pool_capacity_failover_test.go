@@ -1362,3 +1362,357 @@ func TestFsckPoolReadOnlyScopeAndSentinelGuard(t *testing.T) {
 		t.Fatalf("uncached pending remote transfer must fail 503 fsck, got ok=%v problem=%+v", ok, p)
 	}
 }
+
+func TestRestartMissingDiskAndReadonlyNoMiswrite(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "rm-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "rm-u", "user", 64<<20)
+	bulkRoot := filepath.Join(root, "postgres", "bulk")
+
+	prevStat := statPoolFS
+	prevProfiles := profiles
+	prevExec := remoteExec
+	t.Cleanup(func() {
+		statPoolFS = prevStat
+		profiles = prevProfiles
+		remoteExec = prevExec
+		clearObservedDefaultMount()
+	})
+
+	// 1. Existing initialized DB + missing DRIVE_STATE/master.key on restart must fail WITHOUT creating master.key.
+	emptyState := filepath.Join(root, "restart-missing-state")
+	if err := os.MkdirAll(emptyState, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := catchProblem(func() {
+		runStartupBootstrap(emptyState)
+	}); !ok || p.status != 503 || p.code != "storage" {
+		t.Fatalf("existing DB without master.key must fail 503 storage, got ok=%v problem=%+v", ok, p)
+	}
+	if _, err := os.Stat(filepath.Join(emptyState, "master.key")); !os.IsNotExist(err) {
+		t.Fatalf("restart with missing master.key must NEVER create a new master.key on disk, err=%v", err)
+	}
+
+	// 2. Fresh DB + pre-existing BULK_DIR/default (old .drive) or top-level BULK_DIR/.drive must refuse overwrite & roll back.
+	d.rows("create database restart_fresh_guard")
+	t.Run("fresh_db_existing_dir_and_sentinel", func(t *testing.T) {
+		t.Setenv("DRIVE_PG_DATABASE", "restart_fresh_guard")
+		savedBulk, savedBox, savedTok := bulk, box, token
+		defer func() {
+			bulk, box, token = savedBulk, savedBox, savedTok
+		}()
+
+		// 2a. Pre-existing BULK_DIR/default/.drive
+		stA := filepath.Join(root, "fresh-guard-state-a")
+		bkA := filepath.Join(root, "fresh-guard-bulk-a")
+		if err := os.MkdirAll(stA, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(bkA, "default"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		oldSentinel := filepath.Join(bkA, "default", ".drive")
+		if err := os.WriteFile(oldSentinel, []byte("old-instance-marker"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		rA, err := os.OpenRoot(bkA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rA.Close()
+		bulk = rA
+		if p, ok := catchProblem(func() {
+			runStartupBootstrap(stA)
+		}); !ok || p.status != 409 || p.code != "pool_dir_exists" {
+			t.Fatalf("fresh DB over existing default/ must fail 409 pool_dir_exists, got ok=%v problem=%+v", ok, p)
+		}
+		if got, err := os.ReadFile(oldSentinel); err != nil || string(got) != "old-instance-marker" {
+			t.Fatalf("existing default/.drive must stay untouched, err=%v got=%q", err, string(got))
+		}
+		if _, err := os.Stat(filepath.Join(stA, "master.key")); !os.IsNotExist(err) {
+			t.Fatalf("failed bootstrap must roll back newly created master.key, err=%v", err)
+		}
+
+		// 2b. Pre-existing top-level BULK_DIR/.drive (mispointed pool dir)
+		stB := filepath.Join(root, "fresh-guard-state-b")
+		bkB := filepath.Join(root, "fresh-guard-bulk-b")
+		if err := os.MkdirAll(stB, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(bkB, 0700); err != nil {
+			t.Fatal(err)
+		}
+		outerSentinel := filepath.Join(bkB, ".drive")
+		if err := os.WriteFile(outerSentinel, []byte("outer-pool-marker"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		rB, err := os.OpenRoot(bkB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rB.Close()
+		bulk = rB
+		if p, ok := catchProblem(func() {
+			runStartupBootstrap(stB)
+		}); !ok || p.status != 409 || p.code != "pool_dir_exists" {
+			t.Fatalf("fresh DB over BULK_DIR/.drive must fail 409 pool_dir_exists, got ok=%v problem=%+v", ok, p)
+		}
+		if _, err := os.Stat(filepath.Join(bkB, "default")); !os.IsNotExist(err) {
+			t.Fatalf("nested default/ must NOT be created inside BULK_DIR/.drive, err=%v", err)
+		}
+		if got, err := os.ReadFile(outerSentinel); err != nil || string(got) != "outer-pool-marker" {
+			t.Fatalf("existing outer .drive must stay untouched, err=%v got=%q", err, string(got))
+		}
+		if _, err := os.Stat(filepath.Join(stB, "master.key")); !os.IsNotExist(err) {
+			t.Fatalf("failed bootstrap over BULK_DIR/.drive must roll back newly created master.key, err=%v", err)
+		}
+	})
+
+	// 3. Existing initialized DB missing pools.id='default' row must refuse to recreate default/ on empty BULK_DIR.
+	d.rows("create database restart_missing_default_row")
+	t.Run("existing_db_missing_default_row", func(t *testing.T) {
+		t.Setenv("DRIVE_PG_DATABASE", "restart_missing_default_row")
+		savedBulk, savedBox, savedTok := bulk, box, token
+		defer func() {
+			clearObservedDefaultMount()
+			bulk, box, token = savedBulk, savedBox, savedTok
+		}()
+		st := filepath.Join(root, "miss-def-state")
+		bkInit := filepath.Join(root, "miss-def-bulk-init")
+		bkEmpty := filepath.Join(root, "miss-def-bulk-empty")
+		for _, p := range []string{st, bkInit, bkEmpty} {
+			if err := os.MkdirAll(p, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rInit, err := os.OpenRoot(bkInit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rInit.Close()
+		bulk = rInit
+		runStartupBootstrap(st)
+		clearObservedDefaultMount()
+
+		d2 := connect()
+		d2.rows("delete from pools where id='default'")
+		d2.close()
+
+		rEmpty, err := os.OpenRoot(bkEmpty)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rEmpty.Close()
+		bulk = rEmpty
+		if p, ok := catchProblem(func() {
+			runStartupBootstrap(st)
+		}); !ok || p.status != 503 || p.code != "storage" {
+			t.Fatalf("initialized DB missing default pool row must fail 503 storage, got ok=%v problem=%+v", ok, p)
+		}
+		ents, err := os.ReadDir(bkEmpty)
+		if err != nil || len(ents) != 0 {
+			t.Fatalf("empty parent BULK_DIR must remain untouched on restart failure: err=%v ents=%v", err, ents)
+		}
+	})
+
+	// 4. Startup observation protects default, active separate_fs, and readonly separate_fs immediately after restart
+	// even BEFORE any HTTP request arrives, while keeping legal same_fs_as_bulk working.
+	const (
+		hdd2     = "rm-hdd2"
+		hdd3RO   = "rm-hdd3-ro"
+		sameDisk = "rm-same"
+	)
+	d.addPool(hdd2, "Restart HDD2", 0, 1)
+	d.addPool(hdd3RO, "Restart HDD3 RO", 0, 1)
+	d.rows("update pools set status='readonly' where id=$1", hdd3RO)
+	d.addPool(sameDisk, "Restart Same Disk", 0, 1)
+	t.Cleanup(func() {
+		clearObservedSeparateMount(hdd2)
+		clearObservedSeparateMount(hdd3RO)
+		clearObservedSeparateMount(sameDisk)
+	})
+
+	bulkDev, defDev, hdd2Dev, hdd3Dev, sameDev := uint64(101), uint64(202), uint64(303), uint64(404), uint64(101)
+	statPoolFS = func(path string) (fsStats, error) {
+		switch filepath.Base(path) {
+		case "default":
+			return fsStats{dev: defDev, free: 500 << 20, rawWritable: 400 << 20}, nil
+		case hdd2:
+			return fsStats{dev: hdd2Dev, free: 500 << 20, rawWritable: 400 << 20}, nil
+		case hdd3RO:
+			return fsStats{dev: hdd3Dev, free: 500 << 20, rawWritable: 400 << 20}, nil
+		case sameDisk:
+			return fsStats{dev: sameDev, free: 500 << 20, rawWritable: 400 << 20}, nil
+		default:
+			return fsStats{dev: bulkDev, free: 500 << 20, rawWritable: 400 << 20}, nil
+		}
+	}
+	clearObservedDefaultMount()
+	clearObservedSeparateMount(hdd2)
+	clearObservedSeparateMount(hdd3RO)
+	clearObservedSeparateMount(sameDisk)
+	d.observeLocalPoolsAtStartup()
+
+	// Drop hdd2 & hdd3RO back to parent dev=101 immediately (with stale .drive still present) BEFORE any HTTP call.
+	hdd2Dev = 101
+	hdd3Dev = 101
+	if pr := callDrive("POST", "/api/v1/admin/pools/"+hdd2+"/probe", superCookie, nil, nil); pr.Code != 503 || !strings.Contains(pr.Body.String(), `"mount"`) {
+		t.Fatalf("hdd2 unmounted immediately after startup must fail 503 mount on probe, got %d %s", pr.Code, pr.Body.String())
+	}
+	// cleanStaging must also honor mount_lost and leave staging file + DB ledger intact.
+	stageBlob := "stage-guard-blob"
+	stagePath := filepath.Join(bulkRoot, hdd2, stageBlob)
+	if err := os.WriteFile(stagePath, []byte("keep-staged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d.rows("insert into packed_staging(pool,blob) values($1,$2)", hdd2, stageBlob)
+	d.cleanStaging()
+	if _, err := os.Stat(stagePath); err != nil {
+		t.Fatalf("cleanStaging must skip mount_lost pool, stat err=%v", err)
+	}
+	if d.one("select blob from packed_staging where pool=$1 and blob=$2", hdd2, stageBlob) == nil {
+		t.Fatal("cleanStaging must retain packed_staging row for mount_lost pool")
+	}
+	d.rows("delete from packed_staging where pool=$1 and blob=$2", hdd2, stageBlob)
+	_ = os.Remove(stagePath)
+
+	// Readonly hdd3RO unmounted immediately after startup must fail readonly->active activation 503 mount.
+	if act := callDrive("PATCH", "/api/v1/admin/pools/"+hdd3RO, superCookie, strings.NewReader(`{"status":"active"}`), map[string]string{"Content-Type": "application/json"}); act.Code != 503 || !strings.Contains(act.Body.String(), `"mount"`) {
+		t.Fatalf("readonly hdd3RO unmounted after startup must fail activation 503 mount, got %d %s", act.Code, act.Body.String())
+	}
+	if st := d.one("select status from pools where id=$1", hdd3RO).s("status"); st != "readonly" {
+		t.Fatalf("failed activation must keep hdd3RO readonly, got %q", st)
+	}
+
+	// Legal same-disk pool (same_fs_as_bulk) remains writable while hdd2/hdd3RO are mount_lost.
+	poolSnap := decodeJSON(t, callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil))
+	if it := findPoolItem(t, poolSnap, sameDisk); it.s("mountStatus") != "same_fs_as_bulk" || !it.b("canWrite") {
+		t.Fatalf("legal same-disk pool must remain writable same_fs_as_bulk: %v", it)
+	}
+
+	// STO-05: default pool device change after startup (even with stale .drive) triggers 503 mount.
+	defDev = 101
+	defLost := decodeJSON(t, callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil))
+	if it := findPoolItem(t, defLost, "default"); it.s("mountStatus") != "mount_lost" || it.s("effectiveStatus") != "unavailable" || it.s("unavailableReason") != "mount" {
+		t.Fatalf("default device change must mark mount_lost/unavailable/mount: %v", it)
+	}
+	if upDefLost := callDrive("POST", "/api/upload/tus", userCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "32",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "def-lost.bin"}),
+	}); upDefLost.Code != 503 || !strings.Contains(upDefLost.Body.String(), `"mount"`) {
+		t.Fatalf("upload when default device changed must fail 503 mount, got %d %s", upDefLost.Code, upDefLost.Body.String())
+	}
+	defDev = 202
+	clearObservedDefaultMount()
+
+	// 5. Missing default pool directory on parent BULK_DIR: POST /admin/pools (local & remote) and ensureDefaultDerivativesDir
+	// MUST fail without creating any directory, .drive, or .probe-* on parent BULK_DIR.
+	profiles = map[string]profile{
+		"wd-miss": {Driver: "webdav", URL: "https://127.0.0.1:8460/miss", User: "u", Secret: "s", Approved: true},
+	}
+	remoteCalls := 0
+	remoteExec = func(p profile, op, key string, src *os.File, dst io.Writer) (string, int) {
+		remoteCalls++
+		return "200", 0
+	}
+	defDir := filepath.Join(bulkRoot, "default")
+	savedDefDir := filepath.Join(root, "saved-default-missing-test")
+	if err := os.Rename(defDir, savedDefDir); err != nil {
+		t.Fatal(err)
+	}
+	restoredDef := false
+	defer func() {
+		if !restoredDef {
+			_ = os.Rename(savedDefDir, defDir)
+		}
+	}()
+	entsBefore, err := os.ReadDir(bulkRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := callDrive("POST", "/api/v1/admin/pools", superCookie, strings.NewReader(`{"name":"NoMiswriteLocal","driver":"local","budget":0,"weight":1}`), map[string]string{"Content-Type": "application/json"}); r.Code != 503 || !strings.Contains(r.Body.String(), `"offline"`) {
+		t.Fatalf("POST /admin/pools local while default missing must fail 503 offline, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/admin/pools", superCookie, strings.NewReader(`{"name":"NoMiswriteRemote","driver":"profile-wd-miss","budget":1048576,"weight":1}`), map[string]string{"Content-Type": "application/json"}); r.Code != 503 || !strings.Contains(r.Body.String(), `"offline"`) {
+		t.Fatalf("POST /admin/pools remote while default missing must fail 503 offline, got %d %s", r.Code, r.Body.String())
+	}
+	if remoteCalls != 0 {
+		t.Fatalf("remote probe must not run while default is offline, calls=%d", remoteCalls)
+	}
+	if p, ok := catchProblem(func() {
+		ensureDefaultDerivativesDir()
+	}); !ok || p.status != 503 {
+		t.Fatalf("ensureDefaultDerivativesDir while default missing must fail 503, got ok=%v problem=%+v", ok, p)
+	}
+	if _, err := os.Stat(defDir); !os.IsNotExist(err) {
+		t.Fatalf("default/ must NEVER be recreated when missing, stat err=%v", err)
+	}
+	if benchRes, benchErr := executeDiskBenchTarget(t.Context(), benchTargetInfo{
+		Target:         "bulk",
+		Ready:          true,
+		dir:            bulkRoot,
+		expectedDev:    202,
+		expectedMarker: "expected-default-marker",
+	}, "missing-def-bench", nil); benchErr == nil || benchRes.Reason != "sentinel_mismatch" {
+		t.Fatalf("async bulk disk bench while default missing must fail sentinel_mismatch without writing .bench: res=%+v err=%v", benchRes, benchErr)
+	}
+	if _, err := os.Stat(filepath.Join(bulkRoot, ".bench")); !os.IsNotExist(err) {
+		t.Fatalf("async bulk disk bench while default missing must NEVER create .bench on parent BULK_DIR, err=%v", err)
+	}
+	entsAfter, err := os.ReadDir(bulkRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entsAfter) != len(entsBefore) {
+		t.Fatalf("missing-default operations leaked entries onto parent BULK_DIR: before=%d after=%d", len(entsBefore), len(entsAfter))
+	}
+	if err := os.Rename(savedDefDir, defDir); err != nil {
+		t.Fatal(err)
+	}
+	restoredDef = true
+
+	// 6. Readonly default pool: materialize (packed file), media/cache/clear, and POST /admin/pools MUST refuse writes/deletes
+	// while normal downloads remain allowed (POOL-09).
+	if pin := callDrive("PATCH", "/api/v1/admin/users/rm-u", superCookie, strings.NewReader(`{"poolId":"default"}`), map[string]string{"Content-Type": "application/json"}); pin.Code != 200 {
+		t.Fatalf("pin rm-u to default: %d %s", pin.Code, pin.Body.String())
+	}
+	packedPayload := []byte("readonly-default-packed-content-check")
+	body, ct := multipartBody(t, "", "packed.txt", packedPayload)
+	up := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+	if up.Code != 200 {
+		t.Fatalf("upload packed file to default: %d %s", up.Code, up.Body.String())
+	}
+	fileID := decodeJSON(t, up).s("id")
+	treeRow := d.one("select id,pool,blob,hash,size from tree where id=$1", fileID)
+	if d.one("select blob from pack_entries where pool='default' and blob=$1", treeRow.s("blob")) == nil {
+		t.Fatalf("expected small upload packed into default pack_entries: %v", treeRow)
+	}
+	derivDir := ensureDefaultDerivativesDir()
+	keepCache := filepath.Join(derivDir, strings.Repeat("a", 64)+".pdf")
+	if err := os.WriteFile(keepCache, []byte("%PDF-1.4\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	d.rows("update pools set status='readonly' where id='default'")
+	defer d.rows("update pools set status='active' where id='default'")
+
+	if p, ok := catchProblem(func() {
+		_, cleanup := d.materialize(treeRow)
+		cleanup()
+	}); !ok || p.status != 503 || p.code != "readonly" {
+		t.Fatalf("materialize packed file on readonly default must fail 503 readonly, got ok=%v problem=%+v", ok, p)
+	}
+	if clr := callDrive("POST", "/api/v1/admin/media/cache/clear", superCookie, strings.NewReader(`{"category":"office"}`), map[string]string{"Content-Type": "application/json"}); clr.Code != 503 || !strings.Contains(clr.Body.String(), `"readonly"`) {
+		t.Fatalf("media/cache/clear on readonly default must fail 503 readonly, got %d %s", clr.Code, clr.Body.String())
+	}
+	if _, err := os.Stat(keepCache); err != nil {
+		t.Fatalf("readonly default must preserve existing cache file, err=%v", err)
+	}
+	if mkRO := callDrive("POST", "/api/v1/admin/pools", superCookie, strings.NewReader(`{"name":"BlockedOnReadonlyDefault","driver":"local","budget":0,"weight":1}`), map[string]string{"Content-Type": "application/json"}); mkRO.Code != 503 || !strings.Contains(mkRO.Body.String(), `"readonly"`) {
+		t.Fatalf("POST /admin/pools on readonly default must fail 503 readonly, got %d %s", mkRO.Code, mkRO.Body.String())
+	}
+	if dl := callDrive("GET", "/api/v1/files/"+fileID+"/download", userCookie, nil, nil); dl.Code != 200 || !bytes.Equal(dl.Body.Bytes(), packedPayload) {
+		t.Fatalf("download from readonly default must remain allowed, got %d len=%d", dl.Code, dl.Body.Len())
+	}
+}

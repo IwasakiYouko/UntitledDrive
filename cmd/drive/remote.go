@@ -283,13 +283,17 @@ func (p profile) read(key string, size int64, hash string, w io.Writer) {
 		fail(503, "integrity", "远端回读校验失败")
 	}
 }
-func (p profile) probe() {
+func (d *db) probeRemote(p profile) {
+	d.checkPool("default", true)
 	value := id()
 	key := "probe-" + id()
-	tmp, e := os.CreateTemp(bulk.Name(), ".probe-")
+	name := "default/.probe-" + id()
+	tmp, e := bulk.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	must(e)
-	defer os.Remove(tmp.Name())
-	defer tmp.Close()
+	defer func() {
+		_ = tmp.Close()
+		_ = bulk.Remove(name)
+	}()
 	_, e = tmp.WriteString(value)
 	must(e)
 	_, e = tmp.Seek(0, 0)
@@ -338,6 +342,9 @@ func (d *db) probeLocal(pool string) string {
 	return "passed"
 }
 func (d *db) verifyPoolActivation(pool, driver string) {
+	if pool != "default" {
+		d.checkPool("default", false)
+	}
 	d.checkPool(pool, false)
 	if driver == "local" {
 		d.probeLocalWrite(pool)
@@ -348,7 +355,7 @@ func (d *db) verifyPoolActivation(pool, driver string) {
 		fail(503, "authorization_required", "远端已暂停，请更新授权后手动重试")
 	}
 	d.marker(p, pool)
-	p.probe()
+	d.probeRemote(p)
 }
 func (d *db) probePool(pool string) string {
 	d.checkPool(pool, false)
@@ -357,12 +364,13 @@ func (d *db) probePool(pool string) string {
 		if d.one("select status from pools where id=$1", pool).s("status") != "active" {
 			return "skipped_readonly"
 		}
-		p.probe()
+		d.probeRemote(p)
 		return "passed"
 	}
 	return d.probeLocal(pool)
 }
 func (d *db) registerPool(key, name, driver string, budget, weight int64) {
+	d.checkPool("default", true)
 	if driver == "local" {
 		d.addPool(key, name, budget, weight)
 		return
@@ -378,7 +386,7 @@ func (d *db) registerPool(key, name, driver string, budget, weight int64) {
 	if budget <= 0 {
 		bad()
 	}
-	p.probe()
+	d.probeRemote(p)
 	d.addPool(key, name, budget, weight)
 	d.rows("update pools set driver=$1,profile=$2,endpoint_id=$3 where id=$4", p.Driver, ref, p.identity(), key)
 	f, e := bulk.Open(key + "/.drive")

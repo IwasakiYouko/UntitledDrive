@@ -613,13 +613,12 @@ func (c *request) setupEnvReport(tok string) M {
 	sentFacts := M{"sentinelOk": false}
 	if p != nil {
 		poolName = p.s("name")
-		b, merr := bulk.ReadFile("default/.drive")
-		sentinelOK = merr == nil && string(b) == p.s("marker")
+		sentinelOK = poolSentinelMatches("default", p.s("marker"))
 		sentFacts = M{"poolStatus": p.s("status"), "sentinelOk": sentinelOK}
 		if p.s("status") != "active" {
 			sentStatus, sentCode = "fail", "pool_not_active"
 		} else if !sentinelOK {
-			if os.IsNotExist(merr) {
+			if _, merr := bulk.Lstat("default/.drive"); os.IsNotExist(merr) {
 				sentStatus, sentCode = "fail", "sentinel_missing"
 			} else {
 				sentStatus, sentCode = "fail", "sentinel_mismatch"
@@ -646,12 +645,16 @@ func (c *request) setupEnvReport(tok string) M {
 		"sentinelOk":  sentinelOK,
 		"mountStatus": mountStatus,
 	}
-	if rerr != nil || perr != nil {
+	if rerr != nil || perr != nil || mountStatus == "mount_lost" {
+		code := "stat_failed"
+		if mountStatus == "mount_lost" {
+			code = "mount_lost"
+		}
 		checks = append(checks, M{
 			"id":     "storage_separation",
 			"level":  "blocking",
 			"status": "fail",
-			"code":   "stat_failed",
+			"code":   code,
 			"facts":  M{"mountStatus": mountStatus},
 		})
 	} else {

@@ -67,20 +67,36 @@ func packBusy(pid, packID string) bool {
 	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil
 }
 
+func (d *db) poolWritableHealthy(pid string) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	d.checkPool(pid, true)
+	return true
+}
+
+func ensureDefaultDerivativesDir() string {
+	if err := bulk.Mkdir("default/derivatives", 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		must(err)
+	}
+	return derivatives()
+}
+
 // Reclaim packs on one active local pool that have zero live/pending entries left.
 // Callers must hold pg_advisory_xact_lock(915277) and unlink returned files
 // ONLY AFTER COMMIT so a rolled-back transaction never deletes disk data.
 func (d *db) reclaimEmptyPacksLocked(pid string) []packRef {
-	rows := d.rows(`select pk.id,pk.pool,p.marker from packs pk join pools p on p.id=pk.pool
+	rows := d.rows(`select pk.id,pk.pool from packs pk join pools p on p.id=pk.pool
 		where pk.pool=$1 and p.status='active' and p.driver='local' and (pk.dead>0 or pk.sealed)
 		and not exists(select 1 from pack_entries e where e.pack=pk.id)
 		limit 100 for update of pk`, pid)
 	reclaimed := make([]packRef, 0, len(rows))
 	for _, r := range rows {
 		packID := r.s("id")
-		b, err := bulk.ReadFile(pid + "/.drive")
-		if err != nil || string(b) != r.s("marker") {
-			continue
+		if !d.poolWritableHealthy(pid) {
+			break
 		}
 		if packBusy(pid, packID) {
 			continue
@@ -293,9 +309,7 @@ func (c *request) packSmall(pid, blob string, f *os.File, n int64, sum string) b
 func (d *db) cleanStaging() {
 	for _, m := range d.rows("select s.pool,s.blob from packed_staging s join pools p on p.id=s.pool where p.status='active' limit 100") {
 		pid, blob := m.s("pool"), m.s("blob")
-		p := d.one("select marker from pools where id=$1", pid)
-		b, err := bulk.ReadFile(pid + "/.drive")
-		if p == nil || err != nil || string(b) != p.s("marker") {
+		if !d.poolWritableHealthy(pid) {
 			continue
 		}
 		if d.one("select blob from pack_entries where pool=$1 and blob=$2", pid, blob) == nil &&
@@ -499,8 +513,8 @@ func (d *db) materialize(f M) (string, func()) {
 		return p, func() {}
 	}
 	defer src.Close()
-	dir := derivatives()
-	must(os.MkdirAll(dir, 0700))
+	d.checkPool("default", true)
+	dir := ensureDefaultDerivativesDir()
 	tmp, err := os.CreateTemp(dir, ".src-*")
 	must(err)
 	tmpPath := tmp.Name()

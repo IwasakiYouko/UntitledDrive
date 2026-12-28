@@ -51,8 +51,10 @@ type benchTargetInfo struct {
 	Free         int64
 	Writable     int64
 	HasFS        bool
-	SameFSAsBulk bool
-	dir          string // never serialized to JSON
+	SameFSAsBulk   bool
+	dir            string // never serialized to JSON
+	expectedDev    uint64
+	expectedMarker string
 }
 
 func (t benchTargetInfo) toMap() M {
@@ -279,8 +281,7 @@ func (c *request) inspectBenchTargets() []benchTargetInfo {
 	p := c.one("select status,marker from pools where id='default'")
 	sentinelOK := false
 	if p != nil && p.s("status") == "active" {
-		b, merr := bulk.ReadFile("default/.drive")
-		sentinelOK = merr == nil && string(b) == p.s("marker")
+		sentinelOK = poolSentinelMatches("default", p.s("marker"))
 	}
 	if rerr == nil && perr == nil {
 		bulkTarget.HasFS = true
@@ -289,7 +290,11 @@ func (c *request) inspectBenchTargets() []benchTargetInfo {
 		bulkTarget.Writable = max(int64(0), pfs.rawWritable)
 		bulkTarget.Media, bulkTarget.MediaReason = detectBlockMedia(filepath.Join(bulk.Name(), "default"))
 	}
+	defaultMountStatus := evaluateLocalMount("default", sentinelOK, rerr == nil, rfs.dev, perr == nil, pfs.dev)
 	switch {
+	case defaultMountStatus == "mount_lost":
+		bulkTarget.Status = "sentinel_error"
+		bulkTarget.Reason = "mount_lost"
 	case !sentinelOK:
 		bulkTarget.Status = "sentinel_error"
 		bulkTarget.Reason = "sentinel_mismatch"
@@ -302,7 +307,13 @@ func (c *request) inspectBenchTargets() []benchTargetInfo {
 	default:
 		bulkTarget.Ready = true
 		bulkTarget.Status = "ready"
-		bulkTarget.dir = bulk.Name()
+		if pfs.dev != rfs.dev {
+			bulkTarget.dir = filepath.Join(bulk.Name(), "default")
+		} else {
+			bulkTarget.dir = bulk.Name()
+		}
+		bulkTarget.expectedDev = pfs.dev
+		bulkTarget.expectedMarker = p.s("marker")
 	}
 
 	// 2. FAST_DIR target (strictly explicit FAST_DIR env only; NEVER impersonate DRIVE_STATE or guess path)
@@ -718,6 +729,16 @@ func executeDiskBenchTarget(ctx context.Context, target benchTargetInfo, runID s
 		MediaReason: target.MediaReason,
 		FSType:      target.FSType,
 		CleanupOK:   true,
+	}
+	if target.Target == "bulk" && target.expectedMarker != "" {
+		if !poolSentinelMatches("default", target.expectedMarker) {
+			res.Reason = "sentinel_mismatch"
+			return res, fmt.Errorf("default pool sentinel unavailable")
+		}
+		if curFS, err := statPoolFS(target.dir); err != nil || (target.expectedDev != 0 && curFS.dev != target.expectedDev) {
+			res.Reason = "mount_lost"
+			return res, fmt.Errorf("default pool mount changed")
+		}
 	}
 	root, err := os.OpenRoot(target.dir)
 	if err != nil {

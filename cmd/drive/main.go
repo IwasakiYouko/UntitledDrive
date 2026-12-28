@@ -9,6 +9,7 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -176,71 +177,13 @@ func main() {
 		fsckReadOnlyCLI(dir, os.Args[2:])
 		return
 	}
-	key := filepath.Join(dir, "master.key")
-	if _, e = os.Lstat(key); os.IsNotExist(e) {
-		f, err := os.OpenFile(key, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		must(err)
-		keyBytes := make([]byte, 32)
-		rand.Read(keyBytes)
-		_, err = f.Write(keyBytes)
-		must(err)
-		must(f.Sync())
-		must(f.Close())
-	}
-	info, e := os.Lstat(key)
-	must(e)
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-		log.Fatal("master.key requires private file permissions")
-	}
-	k, e := os.ReadFile(key)
-	must(e)
-	block, e := aes.NewCipher(k)
-	must(e)
-	box, e = cipher.NewGCMWithRandomNonce(block)
-	must(e)
 	loadProfiles()
 	loadVendors()
 	loadCaptcha()
 	if ignored := ignoredEnvSwitches(); len(ignored) > 0 {
 		log.Printf("ignored DRIVE_* environment variables (%s): 请在管理后台设置", strings.Join(ignored, ", "))
 	}
-	d := connect()
-	d.rows("BEGIN")
-	d.rows("SELECT pg_advisory_xact_lock(915277)")
-	d.rows("CREATE SCHEMA IF NOT EXISTS drive; CREATE TABLE IF NOT EXISTS drive.schema_version(v int primary key)")
-	if d.one("select v from schema_version where v=1") == nil {
-		d.rows(migration)
-		d.rows("insert into schema_version values(1)")
-	}
-	if d.one("select v from schema_version where v=2") == nil {
-		d.rows(secondMigration)
-		d.rows("insert into schema_version values(2)")
-	}
-	if d.one("select v from schema_version where v=3") == nil {
-		d.rows(thirdMigration)
-		d.rows("insert into schema_version values(3)")
-	}
-	if d.one("select v from schema_version where v=4") == nil {
-		d.rows(fourthMigration)
-		d.rows("insert into schema_version values(4)")
-	}
-	d.rows("insert into installation(key_id) values($1) on conflict do nothing", digest(string(k)))
-	if d.one("select singleton from installation where key_id=$1", digest(string(k))) == nil {
-		log.Fatal("master key mismatch")
-	}
-	d.storageSchema()
-	if d.one("select id from pools where id='default'") == nil {
-		d.addPool("default", "默认池", 0, 1)
-	}
-	hasUsers := d.one("select id from users limit 1") != nil
-	d.syncBuiltinLegalPages(hasUsers)
-	if !hasUsers {
-		token = id()
-		log.Print("setup token ", token)
-	}
-	d.rows("COMMIT")
-	d.flushNotifications()
-	d.close()
+	runStartupBootstrap(dir)
 	dummy = passwordOp(id(), "")
 	addr := "127.0.0.1:" + fallback(os.Getenv("DRIVE_PORT"), "8080")
 	origin = "http://" + addr
@@ -262,6 +205,113 @@ func main() {
 	go transferWorker()
 	log.Print(origin)
 	log.Fatal((&http.Server{Addr: addr, Handler: http.HandlerFunc(serve), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Minute, IdleTimeout: 60 * time.Second}).ListenAndServe())
+}
+
+func runStartupBootstrap(dir string) {
+	d := connect()
+	var createdMasterKey, createdDefaultPool bool
+	committed := false
+	defer func() {
+		if !committed {
+			func() {
+				defer func() { _ = recover() }()
+				d.rows("ROLLBACK")
+			}()
+			if createdDefaultPool {
+				_ = bulk.Remove("default/.drive")
+				_ = bulk.Remove("default")
+			}
+			if createdMasterKey {
+				_ = os.Remove(filepath.Join(dir, "master.key"))
+			}
+		}
+		d.close()
+	}()
+	d.rows("BEGIN")
+	d.rows("SELECT pg_advisory_xact_lock(915277)")
+	d.rows("CREATE SCHEMA IF NOT EXISTS drive; CREATE TABLE IF NOT EXISTS drive.schema_version(v int primary key)")
+	if d.one("select v from schema_version where v=1") == nil {
+		d.rows(migration)
+		d.rows("insert into schema_version values(1)")
+	}
+	if d.one("select v from schema_version where v=2") == nil {
+		d.rows(secondMigration)
+		d.rows("insert into schema_version values(2)")
+	}
+	if d.one("select v from schema_version where v=3") == nil {
+		d.rows(thirdMigration)
+		d.rows("insert into schema_version values(3)")
+	}
+	if d.one("select v from schema_version where v=4") == nil {
+		d.rows(fourthMigration)
+		d.rows("insert into schema_version values(4)")
+	}
+	existingInst := d.one("select key_id from installation")
+	key := filepath.Join(dir, "master.key")
+	if _, e := os.Lstat(key); os.IsNotExist(e) {
+		if existingInst != nil {
+			fail(503, "storage", "已有数据库缺少对应的 master.key，拒绝自动生成新密钥")
+		}
+		f, err := os.OpenFile(key, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		must(err)
+		createdMasterKey = true
+		keyBytes := make([]byte, 32)
+		rand.Read(keyBytes)
+		if _, err = f.Write(keyBytes); err != nil {
+			_ = f.Close()
+			must(err)
+		}
+		if err = f.Sync(); err != nil {
+			_ = f.Close()
+			must(err)
+		}
+		must(f.Close())
+	} else if e != nil {
+		must(e)
+	}
+	info, e := os.Lstat(key)
+	must(e)
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		fail(503, "storage", "master.key requires private file permissions")
+	}
+	k, e := os.ReadFile(key)
+	must(e)
+	block, e := aes.NewCipher(k)
+	must(e)
+	box, e = cipher.NewGCMWithRandomNonce(block)
+	must(e)
+	if existingInst == nil {
+		d.rows("insert into installation(key_id) values($1) on conflict do nothing", digest(string(k)))
+	}
+	if d.one("select singleton from installation where key_id=$1", digest(string(k))) == nil {
+		fail(503, "storage", "master key mismatch")
+	}
+	d.storageSchema()
+	if d.one("select id from pools where id='default'") == nil {
+		if existingInst != nil ||
+			d.one("select id from pools limit 1") != nil ||
+			d.one("select id from users limit 1") != nil ||
+			d.one("select id from blobs limit 1") != nil {
+			fail(503, "storage", "已有实例缺少默认存储池记录，拒绝自动重建默认目录")
+		}
+		if _, err := bulk.Lstat(".drive"); err == nil {
+			fail(409, "pool_dir_exists", "BULK_DIR 根路径已含 .drive 哨兵，拒绝嵌套初始化默认池")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			must(err)
+		}
+		d.addPool("default", "默认池", 0, 1)
+		createdDefaultPool = true
+	}
+	hasUsers := d.one("select id from users limit 1") != nil
+	d.syncBuiltinLegalPages(hasUsers)
+	if !hasUsers {
+		token = id()
+		log.Print("setup token ", token)
+	}
+	d.rows("COMMIT")
+	committed = true
+	d.observeLocalPoolsAtStartup()
+	d.flushNotifications()
 }
 
 type request struct {

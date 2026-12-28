@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 var (
 	mountWatchMu       sync.Mutex
 	observedSeparateFS = map[string]bool{}
+	observedDefaultDev = map[string]uint64{}
 )
 
 func mountWatchKey(pid string) string {
@@ -30,8 +32,36 @@ func clearObservedSeparateMount(pid string) {
 	mountWatchMu.Unlock()
 }
 
+func clearObservedDefaultMount() {
+	mountWatchMu.Lock()
+	delete(observedDefaultDev, bulk.Name())
+	mountWatchMu.Unlock()
+}
+
+func poolSentinelMatches(pid, expectedMarker string) bool {
+	if expectedMarker == "" {
+		return false
+	}
+	dirInfo, err := bulk.Lstat(pid)
+	if err != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	info, err := bulk.Lstat(pid + "/.drive")
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	b, err := bulk.ReadFile(pid + "/.drive")
+	return err == nil && string(b) == expectedMarker
+}
+
 func evaluateLocalMount(pid string, markerOK, bulkRootOK bool, bulkRootDev uint64, poolOK bool, poolDev uint64) string {
 	if pid == "default" {
+		mountWatchMu.Lock()
+		startDev, hasStart := observedDefaultDev[bulk.Name()]
+		mountWatchMu.Unlock()
+		if hasStart && (!poolOK || poolDev != startDev) {
+			return "mount_lost"
+		}
 		if !bulkRootOK || !poolOK {
 			return "unknown"
 		}
@@ -61,6 +91,19 @@ func evaluateLocalMount(pid string, markerOK, bulkRootOK bool, bulkRootDev uint6
 	return "same_fs_as_bulk"
 }
 
+func checkObservedDefaultMount() {
+	mountWatchMu.Lock()
+	startDev, hasStart := observedDefaultDev[bulk.Name()]
+	mountWatchMu.Unlock()
+	if !hasStart {
+		return
+	}
+	pfs, perr := statPoolFS(filepath.Join(bulk.Name(), "default"))
+	if perr != nil || pfs.dev != startDev {
+		fail(503, "mount", "默认存储池挂载设备已变更，已阻止访问或写入")
+	}
+}
+
 func checkObservedSeparateMount(pid string) {
 	if pid == "default" {
 		return
@@ -72,23 +115,80 @@ func checkObservedSeparateMount(pid string) {
 	}
 }
 
+func (d *db) observeLocalPoolsAtStartup() {
+	bulkRootFS, bulkRootErr := statPoolFS(bulk.Name())
+	bulkRootOK := bulkRootErr == nil
+	for _, r := range d.rows("select id,status,marker from pools where driver='local' order by id") {
+		pid := r.s("id")
+		markerOK := poolSentinelMatches(pid, r.s("marker"))
+		pfs, perr := statPoolFS(filepath.Join(bulk.Name(), pid))
+		poolOK := perr == nil
+		if !markerOK || !poolOK {
+			log.Printf("WARNING storage pool %s unavailable at startup (status=%s sentinelOk=%v statOk=%v): writes blocked until mount/sentinel verified", pid, r.s("status"), markerOK, poolOK)
+			continue
+		}
+		if pid == "default" {
+			mountWatchMu.Lock()
+			observedDefaultDev[bulk.Name()] = pfs.dev
+			mountWatchMu.Unlock()
+			continue
+		}
+		_ = evaluateLocalMount(pid, true, bulkRootOK, bulkRootFS.dev, true, pfs.dev)
+	}
+}
+
 func (d *db) addPool(pid, name string, budget, weight int64) {
 	marker := id()
-	must(bulk.Mkdir(pid, 0700))
-	must(bulk.WriteFile(pid+"/.drive", []byte(marker), 0600))
+	if err := bulk.Mkdir(pid, 0700); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			fail(409, "pool_dir_exists", "存储池目录已存在，拒绝覆盖初始化")
+		}
+		must(err)
+	}
+	createdDir := true
+	createdSentinel := false
+	committed := false
+	defer func() {
+		if !committed {
+			if createdSentinel {
+				_ = bulk.Remove(pid + "/.drive")
+			}
+			if createdDir {
+				_ = bulk.Remove(pid)
+			}
+		}
+	}()
+	f, err := bulk.OpenFile(pid+"/.drive", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	must(err)
+	createdSentinel = true
+	if _, err := f.WriteString(marker); err != nil {
+		_ = f.Close()
+		must(err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		must(err)
+	}
+	must(f.Close())
+	syncPool(pid)
+	syncDirRelBestEffort(".")
 	d.rows("insert into pools(id,name,budget,weight,marker) values($1,$2,$3,$4,$5)", pid, name, budget, weight, marker)
+	committed = true
 }
 func (d *db) checkPool(pid string, write bool) {
 	p := require(d.one("select driver,marker,status from pools where id=$1", pid))
 	if write && p.s("status") != "active" {
 		fail(503, "readonly", "存储池只读")
 	}
-	b, e := bulk.ReadFile(pid + "/.drive")
-	if e != nil || string(b) != p.s("marker") {
+	if !poolSentinelMatches(pid, p.s("marker")) {
 		fail(503, "offline", "存储池标识不符")
 	}
-	if p.s("driver") == "local" && pid != "default" {
-		checkObservedSeparateMount(pid)
+	if p.s("driver") == "local" {
+		if pid == "default" {
+			checkObservedDefaultMount()
+		} else {
+			checkObservedSeparateMount(pid)
+		}
 	}
 }
 
@@ -98,8 +198,7 @@ func (d *db) checkInFlightPool(pid string) {
 	if p.s("status") != "active" && p.s("status") != "readonly" {
 		fail(503, "pool_unavailable", "存储池不可用")
 	}
-	b, e := bulk.ReadFile(pid + "/.drive")
-	if e != nil || string(b) != p.s("marker") {
+	if !poolSentinelMatches(pid, p.s("marker")) {
 		fail(503, "offline", "存储池标识不符")
 	}
 	if p.s("driver") == "local" && pid != "default" {
@@ -266,8 +365,7 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 			item:            r,
 		}
 
-		b, merr := bulk.ReadFile(pid + "/.drive")
-		markerOK := merr == nil && string(b) == marker
+		markerOK := poolSentinelMatches(pid, marker)
 		ev.sentinelOK = markerOK
 		if sfs, serr := statPoolFS(filepath.Join(bulk.Name(), pid)); serr == nil {
 			ev.stagingOK = true

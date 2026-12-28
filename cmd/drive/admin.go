@@ -308,7 +308,7 @@ func (c *request) admin(p []string) any {
 			if category == "" {
 				bad()
 			}
-			c.checkPool("default", false)
+			c.checkPool("default", true)
 			res := clearMediaCache(category, c.settings("media").n("cacheBytes"))
 			c.audit("media-cache-clear", category)
 			return res

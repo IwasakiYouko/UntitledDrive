@@ -632,7 +632,7 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 		file, e = os.Open(dst)
 		if os.IsNotExist(e) {
 			c.checkPool("default", true)
-			must(os.MkdirAll(dir, 0700))
+			dir = ensureDefaultDerivativesDir()
 			work, err := os.MkdirTemp(dir, "tmp-")
 			must(err)
 			defer os.RemoveAll(work)

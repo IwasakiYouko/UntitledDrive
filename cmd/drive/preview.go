@@ -1277,8 +1277,7 @@ func (c *request) thumbnailImage(f M, src blobReader) *image.RGBA {
 		if _, err := src.Seek(0, io.SeekStart); err != nil {
 			bad()
 		}
-		dir := derivatives()
-		must(os.MkdirAll(dir, 0700))
+		dir := ensureDefaultDerivativesDir()
 		tmp, err := os.CreateTemp(dir, ".src-*")
 		must(err)
 		tmpPath := tmp.Name()
