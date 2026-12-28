@@ -1266,8 +1266,10 @@ export function account(page:string,signal?:AbortSignal){
   const items:Data[]=Array.isArray(r?.items)?r.items:[]
   return items.map(s=>card(facts(s),!s.current&&btn(remove,()=>kick(id(s.id)),'danger')))
  })
- const syncMeAvatar=async()=>{
-  Object.assign(user,await api('/me','GET',undefined,signal))
+ const syncMeAvatar=async(reqSignal:AbortSignal)=>{
+  const fresh=await api('/me','GET',undefined,reqSignal)
+  if(reqSignal.aborted||signal?.aborted)return
+  Object.assign(user,fresh)
   state.refresh()
  }
  const uploadAvatarBtn=h('button','outline',t(user.hasAvatar?'更换头像|Change avatar|アバターを変更':'上传头像|Upload avatar|アバターをアップロード'))
@@ -1278,11 +1280,13 @@ export function account(page:string,signal?:AbortSignal){
   title:'裁剪个人头像|Crop personal avatar|アバターをトリミング',
   circular:true,
   signal,
-  onConfirm:async blob=>{
+  onConfirm:async(blob,reqSignal)=>{
    const body=new FormData()
    body.append('file',blob,'avatar.png')
-   const r=await response('/me/avatar','PUT',body)
-   Object.assign(user,await r.json())
+   const r=await response('/me/avatar','PUT',body,{},reqSignal)
+   const updated=await r.json()
+   if(reqSignal.aborted||signal?.aborted)return
+   Object.assign(user,updated)
   },
   onSaved:refresh,
   onVerify:syncMeAvatar
@@ -1294,8 +1298,9 @@ export function account(page:string,signal?:AbortSignal){
    details:t('移除后将恢复默认首字母头像。|Removing restores your initial-letter avatar.|削除すると頭文字アバターに戻ります。'),
    confirmCls:'danger',
    signal,
-   action:async()=>{
-    await del('/me/avatar')
+   action:async reqSignal=>{
+    await api('/me/avatar','DELETE',undefined,reqSignal)
+    if(reqSignal.aborted||signal?.aborted)return
     user.hasAvatar=false
     user.avatarUrl=''
    },

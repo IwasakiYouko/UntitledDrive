@@ -268,64 +268,100 @@ export function confirmAssetAction(opts:{
  details:string
  confirmCls?:string
  signal?:AbortSignal
- action:()=>Promise<void>
+ action:(reqSignal:AbortSignal)=>Promise<void>
  onDone?:()=>Promise<void>|void
- onVerify?:()=>Promise<void>
+ onVerify?:(reqSignal:AbortSignal)=>Promise<void>
 }){
  const err=h('div','error');err.role='alert'
- let busy=false
+ const cancelIdle=t('取消|Cancel|キャンセル')
+ const cancelBusy=t('停止等待并关闭|Stop waiting and close|待機を中止して閉じる')
+ let busy=false,closed=false,reqSeq=0,inflightKind:''|'action'|'verify'=''
+ let reqCtrl:AbortController|null=null
  let d:HTMLDialogElement
- const cancelBtn=btn('取消|Cancel|キャンセル',()=>{if(!busy)d.close()},'outline')
+ const stopInflight=(fromUser:boolean)=>{
+  const kind=inflightKind
+  inflightKind=''
+  reqSeq++
+  if(reqCtrl){reqCtrl.abort();reqCtrl=null}
+  if(fromUser&&kind){
+   const msg=kind==='verify'
+    ?t('已停止等待状态核实并关闭弹窗（不会自动重发）；先前更改结果仍未确认，请稍后刷新页面核实当前图像。|Stopped waiting for status verification and closed the dialog (nothing will be re-sent). The earlier change remains unconfirmed; refresh later to verify the current image.|状態確認の待機を中止して閉じました（自動再送は行いません）。先の変更結果は未確認のままのため、後で画面を更新して確認してください。')
+    :t('已停止等待并关闭弹窗（不会自动重发）；无法确认服务端是否已处理该更改，请刷新页面核实当前图像状态。|Stopped waiting and closed the dialog (nothing will be re-sent automatically). It is uncertain whether the server processed the change; refresh to verify the current image.|待機を中止して閉じました（自動再送は行いません）。サーバー側で変更が処理されたかは未確認のため、画面を更新して現在の画像を確認してください。')
+   window.setTimeout(()=>{if(!opts.signal?.aborted)toast(msg,true)},0)
+  }
+ }
+ const cancelBtn=btn('取消|Cancel|キャンセル',()=>{
+  const wasBusy=busy
+  stopInflight(wasBusy)
+  closed=true
+  if(d.open)d.close()
+ },'outline')
  const verifyBtn=btn('刷新核实状态|Refresh to verify|状態を更新して確認',async()=>{
-  if(busy||!opts.onVerify)return
+  if(busy||closed||!opts.onVerify)return
+  const seq=++reqSeq
+  const ctrl=new AbortController()
+  reqCtrl=ctrl;inflightKind='verify'
   setBusy(true);err.textContent=''
   try{
-   await opts.onVerify()
+   await opts.onVerify(ctrl.signal)
+   if(closed||ctrl.signal.aborted||seq!==reqSeq||opts.signal?.aborted)return
+   inflightKind='';reqCtrl=null;closed=true
    if(d.open)d.close()
   }catch(e){
-   if(opts.signal?.aborted)return
+   if(closed||ctrl.signal.aborted||seq!==reqSeq||opts.signal?.aborted)return
    err.textContent=message(e)
-   window.setTimeout(()=>{if(d.open&&!busy)verifyBtn.focus({preventScroll:true})},0)
+   window.setTimeout(()=>{if(d.open&&!busy&&!closed)verifyBtn.focus({preventScroll:true})},0)
   }finally{
-   setBusy(false)
+   if(reqCtrl===ctrl){reqCtrl=null;inflightKind=''}
+   if(seq===reqSeq)setBusy(false)
   }
  },'outline')
  verifyBtn.hidden=true
  const confirmBtn=btn(opts.label,async()=>{
-  if(busy)return
+  if(busy||closed)return
+  const seq=++reqSeq
+  const ctrl=new AbortController()
+  reqCtrl=ctrl;inflightKind='action'
   setBusy(true);err.textContent='';verifyBtn.hidden=true
   try{
-   await opts.action()
+   await opts.action(ctrl.signal)
+   if(closed||ctrl.signal.aborted||seq!==reqSeq||opts.signal?.aborted)return
+   inflightKind='';reqCtrl=null;closed=true
    if(d.open)d.close()
    if(opts.onDone&&!opts.signal?.aborted){
     try{await opts.onDone()}catch(e){fail(e)}
    }
   }catch(e){
-   if(opts.signal?.aborted)return
+   if(closed||ctrl.signal.aborted||seq!==reqSeq||opts.signal?.aborted)return
    if(isUncertainResponse(e)){
     err.textContent=t('未收到服务器完整响应，无法确认移除是否已生效。请先点击「刷新核实状态」确认当前图像后再决定是否重试。|Did not receive a complete server response, so it is uncertain whether removal took effect. Click Refresh to verify the current image before retrying.|サーバーから完全な応答を受信できなかったため、削除が反映されたか確認できません。「状態を更新して確認」で現在の画像を確認してから再試行してください。')
     if(opts.onVerify)verifyBtn.hidden=false
    }else{
     err.textContent=message(e)+t('（当前图像未变更，可直接重试或取消。）| (Current image was not changed; you can retry or cancel.)|（現在の画像は変更されていません。再試行またはキャンセルできます。）')
    }
-   window.setTimeout(()=>{if(d.open&&!busy)(verifyBtn.hidden?confirmBtn:verifyBtn).focus({preventScroll:true})},0)
+   window.setTimeout(()=>{if(d.open&&!busy&&!closed)(verifyBtn.hidden?confirmBtn:verifyBtn).focus({preventScroll:true})},0)
   }finally{
-   setBusy(false)
+   if(reqCtrl===ctrl){reqCtrl=null;inflightKind=''}
+   if(seq===reqSeq)setBusy(false)
   }
  },opts.confirmCls||'danger')
  function setBusy(next:boolean){
   busy=next
-  cancelBtn.disabled=next
+  cancelBtn.textContent=next?cancelBusy:cancelIdle
   verifyBtn.disabled=next
   confirmBtn.disabled=next
-  const closeBtn=d.querySelector<HTMLButtonElement>('.end.icon')
-  if(closeBtn)closeBtn.disabled=next
  }
  d=modal(opts.label,h('p','wrap',opts.details),err,row(cancelBtn,verifyBtn,confirmBtn))
- d.addEventListener('cancel',e=>{if(busy)e.preventDefault()})
- const onAbort=()=>{if(d.open)d.close()}
+ const onAbort=()=>{stopInflight(false);closed=true;if(d.open)d.close()}
  opts.signal?.addEventListener('abort',onAbort,{once:true})
- d.addEventListener('close',()=>{opts.signal?.removeEventListener('abort',onAbort)},{once:true})
+ d.addEventListener('close',()=>{
+  opts.signal?.removeEventListener('abort',onAbort)
+  if(!closed){
+   const wasBusy=busy
+   stopInflight(wasBusy)
+   closed=true
+  }
+ },{once:true})
  return d
 }
 export async function load(el:HTMLElement,fn:()=>Promise<Child[]>){

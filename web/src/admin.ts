@@ -1637,9 +1637,14 @@ function usersPanel(signal?:AbortSignal){
        details:String(r.username||r.id),
        confirmCls:'danger',
        signal,
-       action:async()=>{await del(item+'/avatar')},
+       action:async reqSignal=>{await api(item+'/avatar','DELETE',undefined,reqSignal)},
        onDone:async()=>{scheduleRestoreFocus(uid,'avatar');await fetchPage(false)},
-       onVerify:async()=>{await api(item,'GET',undefined,signal);scheduleRestoreFocus(uid,'avatar');await fetchPage(false)}
+       onVerify:async reqSignal=>{
+        await api(item,'GET',undefined,reqSignal)
+        if(reqSignal.aborted||signal?.aborted)return
+        scheduleRestoreFocus(uid,'avatar')
+        await fetchPage(false)
+       }
       })
      })
      clearAvatarBtn.dataset.userAction='avatar'

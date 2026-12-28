@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {h, lang, pref, state, t, img, field, input, div, row, card, title, btn, hint, modal, confirmAssetAction, isUncertainResponse, fail, message, refresh, brand, link, date, pages, defaultBrandLogo, defaultFavicon, safeAssetURL, siteLogoSrc, syncBrandIcons, normalizeLangCode, siteText, colors, type PageLang, type Child} from './ui'
-import {api, del, response, type Data} from './api'
+import {h, lang, pref, state, t, img, field, input, div, row, card, title, btn, hint, modal, confirmAssetAction, isUncertainResponse, toast, fail, message, refresh, brand, link, date, pages, defaultBrandLogo, defaultFavicon, safeAssetURL, siteLogoSrc, syncBrandIcons, normalizeLangCode, siteText, colors, type PageLang, type Child} from './ui'
+import {api, response, type Data} from './api'
 import {frontendRuntimeNotices, mitLicenseText} from './notices'
 
 export {normalizeLangCode, siteText, colors, type PageLang}
@@ -740,8 +740,8 @@ export interface SquareCropOptions{
  circular?:boolean
  showSitePreviews?:boolean
  outputSize?:number
- onConfirm:(blob:Blob)=>Promise<void>
- onVerify?:()=>Promise<void>
+ onConfirm:(blob:Blob,reqSignal:AbortSignal)=>Promise<void>
+ onVerify?:(reqSignal:AbortSignal)=>Promise<void>
 }
 export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,signal?:AbortSignal):Promise<boolean>{
  if(signal?.aborted){bitmap.close();return Promise.resolve(false)}
@@ -898,27 +898,60 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
   zoomBar.setAttribute('role','group')
   zoomBar.setAttribute('aria-label',t('缩放控制|Zoom controls|拡大・縮小'))
   let dialog:HTMLDialogElement
-  const cancelBtn=btn('取消|Cancel|キャンセル',()=>{if(!saving)dialog.close()},'outline')
+  const cancelIdle=t('取消|Cancel|キャンセル')
+  const cancelBusy=t('停止等待并关闭|Stop waiting and close|待機を中止して閉じる')
+  let reqSeq=0,inflightKind:''|'confirm'|'verify'=''
+  let reqCtrl:AbortController|null=null
+  const stopInflight=(fromUser:boolean)=>{
+   const kind=inflightKind
+   inflightKind=''
+   reqSeq++
+   if(reqCtrl){reqCtrl.abort();reqCtrl=null}
+   if(fromUser&&kind){
+    const msg=kind==='verify'
+     ?t('已停止等待状态核实并关闭弹窗（不会自动重发）；先前更改结果仍未确认，请稍后刷新页面核实当前图像。|Stopped waiting for status verification and closed the dialog (nothing will be re-sent). The earlier change remains unconfirmed; refresh later to verify the current image.|状態確認の待機を中止して閉じました（自動再送は行いません）。先の変更結果は未確認のままのため、後で画面を更新して確認してください。')
+     :t('已停止等待并关闭弹窗（不会自动重发）；无法确认服务端是否已处理该更改，请刷新页面核实当前图像状态。|Stopped waiting and closed the dialog (nothing will be re-sent automatically). It is uncertain whether the server processed the change; refresh to verify the current image.|待機を中止して閉じました（自動再送は行いません）。サーバー側で変更が処理されたかは未確認のため、画面を更新して現在の画像を確認してください。')
+    window.setTimeout(()=>{if(!signal?.aborted)toast(msg,true)},0)
+   }
+  }
+  const cancelBtn=btn('取消|Cancel|キャンセル',()=>{
+   const wasInflight=!!inflightKind
+   stopInflight(wasInflight)
+   saved=false
+   release()
+   if(dialog.open)dialog.close()
+   else finish(false)
+  },'outline')
   const editControls=[panLeft,panUp,panDown,panRight,resetBtn,zoomOutBtn,zoomInBtn]
   const verifyBtn=btn('刷新核实状态|Refresh to verify|状態を更新して確認',async()=>{
    if(released||saving||!opts.onVerify)return
+   const seq=++reqSeq
+   const ctrl=new AbortController()
+   reqCtrl=ctrl;inflightKind='verify'
    setSaving(true);err.textContent=''
    try{
-    await opts.onVerify()
+    await opts.onVerify(ctrl.signal)
+    if(released||ctrl.signal.aborted||seq!==reqSeq||signal?.aborted)return
+    inflightKind='';reqCtrl=null
     saved=false
     release()
     if(dialog.open)dialog.close()
     else finish(false)
    }catch(e){
+    if(released||ctrl.signal.aborted||seq!==reqSeq||signal?.aborted)return
     err.textContent=message(e)
-    window.setTimeout(()=>{if(dialog.open&&!saving)verifyBtn.focus({preventScroll:true})},0)
+    window.setTimeout(()=>{if(dialog.open&&!saving&&!released)verifyBtn.focus({preventScroll:true})},0)
    }finally{
-    setSaving(false)
+    if(reqCtrl===ctrl){reqCtrl=null;inflightKind=''}
+    if(seq===reqSeq)setSaving(false)
    }
   },'outline')
   verifyBtn.hidden=true
   const confirmBtn=btn('确认并保存|Confirm and save|確定して保存',async()=>{
    if(released||saving)return
+   const seq=++reqSeq
+   const ctrl=new AbortController()
+   reqCtrl=ctrl
    setSaving(true);err.textContent='';verifyBtn.hidden=true
    announce(t('正在保存裁剪后的图片…|Saving cropped image…|トリミングした画像を保存中…'))
    let sent=false
@@ -929,14 +962,18 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
     if(!outCtx)throw Error(t('图片导出失败，请重试|Failed to export image. Retry.|画像の書き出しに失敗しました。再試行してください。'))
     outCtx.drawImage(bitmap,sx,sy,cropSide,cropSide,0,0,outSize,outSize)
     const blob=await new Promise<Blob>((res,rej)=>out.toBlob(b=>b?res(b):rej(Error(t('图片导出失败，请重试|Failed to export image. Retry.|画像の書き出しに失敗しました。再試行してください。'))),'image/png'))
+    if(released||ctrl.signal.aborted||seq!==reqSeq||signal?.aborted)return
     if(blob.size>2097152)throw Error(t('图片大小不能超过 2 MB|Image must not exceed 2 MB.|画像サイズは 2 MB 以下にしてください。'))
-    sent=true
-    await opts.onConfirm(blob)
+    sent=true;inflightKind='confirm'
+    await opts.onConfirm(blob,ctrl.signal)
+    if(released||ctrl.signal.aborted||seq!==reqSeq||signal?.aborted)return
+    inflightKind='';reqCtrl=null
     saved=true
     release()
     if(dialog.open)dialog.close()
     else finish(true)
    }catch(e){
+    if(released||ctrl.signal.aborted||seq!==reqSeq||signal?.aborted)return
     if(!sent){
      err.textContent=message(e)
     }else if(isUncertainResponse(e)){
@@ -945,20 +982,19 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
     }else{
      err.textContent=message(e)+t('（当前图像未变更，可直接重试或取消。）| (Current image was not changed; you can retry or cancel.)|（現在の画像は変更されていません。再試行またはキャンセルできます。）')
     }
-    window.setTimeout(()=>{if(dialog.open&&!saving)(verifyBtn.hidden?confirmBtn:verifyBtn).focus({preventScroll:true})},0)
+    window.setTimeout(()=>{if(dialog.open&&!saving&&!released)(verifyBtn.hidden?confirmBtn:verifyBtn).focus({preventScroll:true})},0)
    }finally{
-    setSaving(false)
+    if(reqCtrl===ctrl){reqCtrl=null;inflightKind=''}
+    if(seq===reqSeq)setSaving(false)
    }
   },'primary')
   function setSaving(busy:boolean){
    saving=busy
-   cancelBtn.disabled=busy
+   cancelBtn.textContent=busy?cancelBusy:cancelIdle
    verifyBtn.disabled=busy
    confirmBtn.disabled=busy
    slider.disabled=busy
    for(const b of editControls)b.disabled=busy
-   const closeBtn=dialog.querySelector<HTMLButtonElement>('.end.icon')
-   if(closeBtn)closeBtn.disabled=busy
   }
   const actionsRow=h('div','row cropActions',cancelBtn,verifyBtn,confirmBtn)
   const controlsStack=h('div','cropControls stack',miniStrip,status,zoomBar,panBar,err,actionsRow)
@@ -966,11 +1002,12 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
   dialog=modal(opts.title,helpNote,cropBody,srLive)
   dialog.classList.add('cropDialog')
   dialog.dataset.customFocus='1'
-  dialog.addEventListener('cancel',e=>{if(saving)e.preventDefault()})
-  const onAbort=()=>{saved=false;release();if(dialog.open)dialog.close();finish(false)}
+  const onAbort=()=>{stopInflight(false);saved=false;release();if(dialog.open)dialog.close();finish(false)}
   signal?.addEventListener('abort',onAbort,{once:true})
   dialog.addEventListener('close',()=>{
    signal?.removeEventListener('abort',onAbort)
+   if(!saved&&inflightKind)stopInflight(true)
+   else stopInflight(false)
    finish(saved)
   },{once:true})
   render()
@@ -983,9 +1020,9 @@ export function attachImageCropPicker(opts:{
  title:string
  circular?:boolean
  showSitePreviews?:boolean
- onConfirm:(blob:Blob)=>Promise<void>
+ onConfirm:(blob:Blob,reqSignal:AbortSignal)=>Promise<void>
  onSaved?:()=>Promise<void>
- onVerify?:()=>Promise<void>
+ onVerify?:(reqSignal:AbortSignal)=>Promise<void>
  signal?:AbortSignal
 }){
  if(opts.triggerKey){
@@ -1060,8 +1097,9 @@ export function siteLogoCard(editable:boolean,signal?:AbortSignal){
  )
  const actions=h('div','row assetActions')
  let hiddenInput:HTMLInputElement|null=null
- const syncSiteFromServer=async()=>{
-  const fresh=await api('/setup','GET',undefined,signal)
+ const syncSiteFromServer=async(reqSignal:AbortSignal)=>{
+  const fresh=await api('/setup','GET',undefined,reqSignal)
+  if(reqSignal.aborted||signal?.aborted)return
   delete state.site.logoUrl
   delete state.site.faviconUrl
   delete state.site.touchIconUrl
@@ -1079,11 +1117,12 @@ export function siteLogoCard(editable:boolean,signal?:AbortSignal){
    circular:true,
    showSitePreviews:true,
    signal,
-   onConfirm:async blob=>{
+   onConfirm:async(blob,reqSignal)=>{
     const body=new FormData()
     body.append('file',blob,'logo.png')
-    const r=await response('/admin/site/logo','PUT',body)
+    const r=await response('/admin/site/logo','PUT',body,{},reqSignal)
     const updated=await r.json()
+    if(reqSignal.aborted||signal?.aborted)return
     Object.assign(state.site,updated)
     syncBrandIcons()
    },
@@ -1097,8 +1136,9 @@ export function siteLogoCard(editable:boolean,signal?:AbortSignal){
     details:t('恢复后将删除当前自定义标志并立即切回默认品牌图标。|This removes the custom logo and restores the original default brand immediately.|カスタムロゴを削除し、既定のブランドアイコンに戻します。'),
     confirmCls:'danger',
     signal,
-    action:async()=>{
-     await del('/admin/site/logo')
+    action:async reqSignal=>{
+     await api('/admin/site/logo','DELETE',undefined,reqSignal)
+     if(reqSignal.aborted||signal?.aborted)return
      state.site.customLogo=false
      delete state.site.logoUrl
      delete state.site.faviconUrl
