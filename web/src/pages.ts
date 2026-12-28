@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {h, lang, pref, state, t, img, field, input, div, row, card, title, btn, hint, modal, ask, fail, message, refresh, brand, link, date, pages, defaultBrandLogo, defaultFavicon, safeAssetURL, siteLogoSrc, syncBrandIcons, normalizeLangCode, siteText, colors, type PageLang, type Child} from './ui'
+import {h, lang, pref, state, t, img, field, input, div, row, card, title, btn, hint, modal, confirmAssetAction, isUncertainResponse, fail, message, refresh, brand, link, date, pages, defaultBrandLogo, defaultFavicon, safeAssetURL, siteLogoSrc, syncBrandIcons, normalizeLangCode, siteText, colors, type PageLang, type Child} from './ui'
 import {api, del, response, type Data} from './api'
 import {frontendRuntimeNotices, mitLicenseText} from './notices'
 
@@ -741,6 +741,7 @@ export interface SquareCropOptions{
  showSitePreviews?:boolean
  outputSize?:number
  onConfirm:(blob:Blob)=>Promise<void>
+ onVerify?:()=>Promise<void>
 }
 export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,signal?:AbortSignal):Promise<boolean>{
  if(signal?.aborted){bitmap.close();return Promise.resolve(false)}
@@ -899,18 +900,28 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
   let dialog:HTMLDialogElement
   const cancelBtn=btn('取消|Cancel|キャンセル',()=>{if(!saving)dialog.close()},'outline')
   const editControls=[panLeft,panUp,panDown,panRight,resetBtn,zoomOutBtn,zoomInBtn]
-  const setSaving=(busy:boolean)=>{
-   saving=busy
-   cancelBtn.disabled=busy
-   slider.disabled=busy
-   for(const b of editControls)b.disabled=busy
-   const closeBtn=dialog.querySelector<HTMLButtonElement>('.end.icon')
-   if(closeBtn)closeBtn.disabled=busy
-  }
+  const verifyBtn=btn('刷新核实状态|Refresh to verify|状態を更新して確認',async()=>{
+   if(released||saving||!opts.onVerify)return
+   setSaving(true);err.textContent=''
+   try{
+    await opts.onVerify()
+    saved=false
+    release()
+    if(dialog.open)dialog.close()
+    else finish(false)
+   }catch(e){
+    err.textContent=message(e)
+    window.setTimeout(()=>{if(dialog.open&&!saving)verifyBtn.focus({preventScroll:true})},0)
+   }finally{
+    setSaving(false)
+   }
+  },'outline')
+  verifyBtn.hidden=true
   const confirmBtn=btn('确认并保存|Confirm and save|確定して保存',async()=>{
    if(released||saving)return
-   setSaving(true);err.textContent=''
+   setSaving(true);err.textContent='';verifyBtn.hidden=true
    announce(t('正在保存裁剪后的图片…|Saving cropped image…|トリミングした画像を保存中…'))
+   let sent=false
    try{
     const {cropSide,sx,sy}=metrics()
     const out=h('canvas');out.width=outSize;out.height=outSize
@@ -919,18 +930,37 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
     outCtx.drawImage(bitmap,sx,sy,cropSide,cropSide,0,0,outSize,outSize)
     const blob=await new Promise<Blob>((res,rej)=>out.toBlob(b=>b?res(b):rej(Error(t('图片导出失败，请重试|Failed to export image. Retry.|画像の書き出しに失敗しました。再試行してください。'))),'image/png'))
     if(blob.size>2097152)throw Error(t('图片大小不能超过 2 MB|Image must not exceed 2 MB.|画像サイズは 2 MB 以下にしてください。'))
+    sent=true
     await opts.onConfirm(blob)
     saved=true
     release()
     if(dialog.open)dialog.close()
     else finish(true)
    }catch(e){
-    err.textContent=message(e)
+    if(!sent){
+     err.textContent=message(e)
+    }else if(isUncertainResponse(e)){
+     err.textContent=t('未收到服务器完整响应，无法确认更改是否已生效。请先点击「刷新核实状态」确认当前图像后再决定是否重试。|Did not receive a complete server response, so it is uncertain whether the change took effect. Click Refresh to verify the current image before retrying.|サーバーから完全な応答を受信できなかったため、変更が反映されたか確認できません。「状態を更新して確認」で現在の画像を確認してから再試行してください。')
+     if(opts.onVerify)verifyBtn.hidden=false
+    }else{
+     err.textContent=message(e)+t('（当前图像未变更，可直接重试或取消。）| (Current image was not changed; you can retry or cancel.)|（現在の画像は変更されていません。再試行またはキャンセルできます。）')
+    }
+    window.setTimeout(()=>{if(dialog.open&&!saving)(verifyBtn.hidden?confirmBtn:verifyBtn).focus({preventScroll:true})},0)
    }finally{
     setSaving(false)
    }
   },'primary')
-  const actionsRow=h('div','row cropActions',cancelBtn,confirmBtn)
+  function setSaving(busy:boolean){
+   saving=busy
+   cancelBtn.disabled=busy
+   verifyBtn.disabled=busy
+   confirmBtn.disabled=busy
+   slider.disabled=busy
+   for(const b of editControls)b.disabled=busy
+   const closeBtn=dialog.querySelector<HTMLButtonElement>('.end.icon')
+   if(closeBtn)closeBtn.disabled=busy
+  }
+  const actionsRow=h('div','row cropActions',cancelBtn,verifyBtn,confirmBtn)
   const controlsStack=h('div','cropControls stack',miniStrip,status,zoomBar,panBar,err,actionsRow)
   const cropBody=h('div','cropBody stack',frame,controlsStack)
   dialog=modal(opts.title,helpNote,cropBody,srLive)
@@ -955,6 +985,7 @@ export function attachImageCropPicker(opts:{
  showSitePreviews?:boolean
  onConfirm:(blob:Blob)=>Promise<void>
  onSaved?:()=>Promise<void>
+ onVerify?:()=>Promise<void>
  signal?:AbortSignal
 }){
  if(opts.triggerKey){
@@ -986,7 +1017,7 @@ export function attachImageCropPicker(opts:{
    bitmap=await createImageBitmap(source)
    if(bitmap.width<=0||bitmap.height<=0||bitmap.width>8000||bitmap.height>8000||bitmap.width*bitmap.height>24000000)throw Error(t('图片尺寸不能超过 8000×8000 像素|Image dimensions must not exceed 8000×8000 px.|画像サイズは 8000×8000 ピクセル以下にしてください。'))
    const picked=bitmap;bitmap=null
-   saved=await openSquareCropper(picked,{title:opts.title,circular:opts.circular,showSitePreviews:opts.showSitePreviews,onConfirm:opts.onConfirm},opts.signal)
+   saved=await openSquareCropper(picked,{title:opts.title,circular:opts.circular,showSitePreviews:opts.showSitePreviews,onConfirm:opts.onConfirm,onVerify:opts.onVerify},opts.signal)
    if(saved&&opts.onSaved){
     if(opts.triggerKey){pendingCropFocusKey=opts.triggerKey;pendingCropFocusAt=Date.now()}
     await opts.onSaved()
@@ -1029,6 +1060,15 @@ export function siteLogoCard(editable:boolean,signal?:AbortSignal){
  )
  const actions=h('div','row assetActions')
  let hiddenInput:HTMLInputElement|null=null
+ const syncSiteFromServer=async()=>{
+  const fresh=await api('/setup','GET',undefined,signal)
+  delete state.site.logoUrl
+  delete state.site.faviconUrl
+  delete state.site.touchIconUrl
+  Object.assign(state.site,fresh)
+  syncBrandIcons()
+  state.refresh()
+ }
  if(editable){
   const uploadBtn=h('button','primary',t(isCustom?'更换站点标志|Change site logo|サイトロゴを変更':'上传站点标志|Upload site logo|サイトロゴをアップロード'))
   uploadBtn.type='button'
@@ -1047,18 +1087,26 @@ export function siteLogoCard(editable:boolean,signal?:AbortSignal){
     Object.assign(state.site,updated)
     syncBrandIcons()
    },
-   onSaved:refresh
+   onSaved:refresh,
+   onVerify:syncSiteFromServer
   })
   actions.append(uploadBtn)
   if(isCustom){
-   actions.append(btn('恢复默认品牌|Restore default brand|既定ブランドに戻す',()=>ask('恢复默认品牌|Restore default brand|既定ブランドに戻す',t('恢复后将删除当前自定义标志并立即切回默认品牌图标。|This removes the custom logo and restores the original default brand immediately.|カスタムロゴを削除し、既定のブランドアイコンに戻します。'),async()=>{
-    await del('/admin/site/logo')
-    state.site.customLogo=false
-    delete state.site.logoUrl
-    delete state.site.faviconUrl
-    delete state.site.touchIconUrl
-    syncBrandIcons()
-    await refresh()
+   actions.append(btn('恢复默认品牌|Restore default brand|既定ブランドに戻す',()=>confirmAssetAction({
+    label:'恢复默认品牌|Restore default brand|既定ブランドに戻す',
+    details:t('恢复后将删除当前自定义标志并立即切回默认品牌图标。|This removes the custom logo and restores the original default brand immediately.|カスタムロゴを削除し、既定のブランドアイコンに戻します。'),
+    confirmCls:'danger',
+    signal,
+    action:async()=>{
+     await del('/admin/site/logo')
+     state.site.customLogo=false
+     delete state.site.logoUrl
+     delete state.site.faviconUrl
+     delete state.site.touchIconUrl
+     syncBrandIcons()
+    },
+    onDone:refresh,
+    onVerify:syncSiteFromServer
    }),'outline'))
   }
  }

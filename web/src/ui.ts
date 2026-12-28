@@ -260,6 +260,74 @@ export function modal(label:string,...kids:Child[]){
 export function ask(label:string,details:string,action:Action){
  const d=modal(label,h('p','wrap',details),row(btn('取消|Cancel|キャンセル',()=>d.close(),'outline'),btn(label,async()=>{await action();d.close()},'danger')))
 }
+export function isUncertainResponse(e:unknown){
+ return !(e instanceof ApiError)||e.status===502||e.status===504
+}
+export function confirmAssetAction(opts:{
+ label:string
+ details:string
+ confirmCls?:string
+ signal?:AbortSignal
+ action:()=>Promise<void>
+ onDone?:()=>Promise<void>|void
+ onVerify?:()=>Promise<void>
+}){
+ const err=h('div','error');err.role='alert'
+ let busy=false
+ let d:HTMLDialogElement
+ const cancelBtn=btn('取消|Cancel|キャンセル',()=>{if(!busy)d.close()},'outline')
+ const verifyBtn=btn('刷新核实状态|Refresh to verify|状態を更新して確認',async()=>{
+  if(busy||!opts.onVerify)return
+  setBusy(true);err.textContent=''
+  try{
+   await opts.onVerify()
+   if(d.open)d.close()
+  }catch(e){
+   if(opts.signal?.aborted)return
+   err.textContent=message(e)
+   window.setTimeout(()=>{if(d.open&&!busy)verifyBtn.focus({preventScroll:true})},0)
+  }finally{
+   setBusy(false)
+  }
+ },'outline')
+ verifyBtn.hidden=true
+ const confirmBtn=btn(opts.label,async()=>{
+  if(busy)return
+  setBusy(true);err.textContent='';verifyBtn.hidden=true
+  try{
+   await opts.action()
+   if(d.open)d.close()
+   if(opts.onDone&&!opts.signal?.aborted){
+    try{await opts.onDone()}catch(e){fail(e)}
+   }
+  }catch(e){
+   if(opts.signal?.aborted)return
+   if(isUncertainResponse(e)){
+    err.textContent=t('未收到服务器完整响应，无法确认移除是否已生效。请先点击「刷新核实状态」确认当前图像后再决定是否重试。|Did not receive a complete server response, so it is uncertain whether removal took effect. Click Refresh to verify the current image before retrying.|サーバーから完全な応答を受信できなかったため、削除が反映されたか確認できません。「状態を更新して確認」で現在の画像を確認してから再試行してください。')
+    if(opts.onVerify)verifyBtn.hidden=false
+   }else{
+    err.textContent=message(e)+t('（当前图像未变更，可直接重试或取消。）| (Current image was not changed; you can retry or cancel.)|（現在の画像は変更されていません。再試行またはキャンセルできます。）')
+   }
+   window.setTimeout(()=>{if(d.open&&!busy)(verifyBtn.hidden?confirmBtn:verifyBtn).focus({preventScroll:true})},0)
+  }finally{
+   setBusy(false)
+  }
+ },opts.confirmCls||'danger')
+ function setBusy(next:boolean){
+  busy=next
+  cancelBtn.disabled=next
+  verifyBtn.disabled=next
+  confirmBtn.disabled=next
+  const closeBtn=d.querySelector<HTMLButtonElement>('.end.icon')
+  if(closeBtn)closeBtn.disabled=next
+ }
+ d=modal(opts.label,h('p','wrap',opts.details),err,row(cancelBtn,verifyBtn,confirmBtn))
+ d.addEventListener('cancel',e=>{if(busy)e.preventDefault()})
+ const onAbort=()=>{if(d.open)d.close()}
+ opts.signal?.addEventListener('abort',onAbort,{once:true})
+ d.addEventListener('close',()=>{opts.signal?.removeEventListener('abort',onAbort)},{once:true})
+ return d
+}
 export async function load(el:HTMLElement,fn:()=>Promise<Child[]>){
  el.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
  try{const kids=await fn();el.replaceChildren(...kids.filter((x):x is Node|string=>!!x))}

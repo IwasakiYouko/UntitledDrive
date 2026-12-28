@@ -2,7 +2,7 @@
 import {ApiError,localURL, api, post, patch, del, list, id, query, type Data} from './api'
 import {
   h, div, row, card, btn, link, form, input, select, field,
-  itemField, title, hint, t, lang, state, toast, fail, load, modal, ask, message,
+  itemField, title, hint, t, lang, state, toast, fail, load, modal, ask, confirmAssetAction, message,
   copy, facts, date, size, pages, labels, statusName, closeText, save, remove, back, empty,
   retry, done, refresh, userAvatar, adminPages, normalizeLangCode,
   saveProxyWarn, readProxyWarn, clearProxyWarn, hasSetupOutcomeHint,
@@ -1629,7 +1629,22 @@ function usersPanel(signal?:AbortSignal){
      command('下线|Sign out|ログアウト','revoke'),
      command('密码重置链接|Reset link|リセットリンク','reset')
     )
-    if(r.hasAvatar)bar.append(command('清除头像|Clear avatar|アバターを削除','avatar',()=>del(item+'/avatar'),'','avatar'))
+    if(r.hasAvatar){
+     const clearAvatarBtn=btn('清除头像|Clear avatar|アバターを削除',()=>{
+      markCurrentUser(uid)
+      confirmAssetAction({
+       label:'清除头像|Clear avatar|アバターを削除',
+       details:String(r.username||r.id),
+       confirmCls:'danger',
+       signal,
+       action:async()=>{await del(item+'/avatar')},
+       onDone:async()=>{scheduleRestoreFocus(uid,'avatar');await fetchPage(false)},
+       onVerify:async()=>{await api(item,'GET',undefined,signal);scheduleRestoreFocus(uid,'avatar');await fetchPage(false)}
+      })
+     })
+     clearAvatarBtn.dataset.userAction='avatar'
+     bar.append(clearAvatarBtn)
+    }
     if(root()&&r.totp)bar.append(command('清除二次验证|Reset 2FA|二段階認証を解除','clear-totp'))
     bar.append(command(remove,'',()=>del(item),'danger','delete'))
    }

@@ -4,7 +4,7 @@ import {attachImageCropPicker, formatTermsConsent} from './pages'
 import {api, post, patch, del, list, response, id, query, base, ApiError, type Data, type User} from './api'
 import {
   h, div, row, card, btn, link, go, form, input, field, itemField,
-  title, hint, t, state, toast, fail, message, load, modal, ask, copyStrict, facts,
+  title, hint, t, state, toast, fail, message, load, modal, ask, confirmAssetAction, copyStrict, facts,
   size, date, appearance, userAvatar, labels, save, remove, done, empty, back, refresh,
   views, sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin,
   notifyUnreadChanged, notifSync, lazyChunk, lazyMount, type NotifSyncMode, type Child
@@ -1266,6 +1266,10 @@ export function account(page:string,signal?:AbortSignal){
   const items:Data[]=Array.isArray(r?.items)?r.items:[]
   return items.map(s=>card(facts(s),!s.current&&btn(remove,()=>kick(id(s.id)),'danger')))
  })
+ const syncMeAvatar=async()=>{
+  Object.assign(user,await api('/me','GET',undefined,signal))
+  state.refresh()
+ }
  const uploadAvatarBtn=h('button','outline',t(user.hasAvatar?'更换头像|Change avatar|アバターを変更':'上传头像|Upload avatar|アバターをアップロード'))
  uploadAvatarBtn.type='button'
  const avatarInput=attachImageCropPicker({
@@ -1280,15 +1284,23 @@ export function account(page:string,signal?:AbortSignal){
    const r=await response('/me/avatar','PUT',body)
    Object.assign(user,await r.json())
   },
-  onSaved:refresh
+  onSaved:refresh,
+  onVerify:syncMeAvatar
  })
  const avatarOps=h('div','row assetActions',uploadAvatarBtn)
  if(user.hasAvatar){
-  avatarOps.append(btn('移除头像|Remove avatar|アバターを削除',()=>ask('移除头像|Remove avatar|アバターを削除',t('移除后将恢复默认首字母头像。|Removing restores your initial-letter avatar.|削除すると頭文字アバターに戻ります。'),async()=>{
-   await del('/me/avatar')
-   user.hasAvatar=false
-   user.avatarUrl=''
-   await refresh()
+  avatarOps.append(btn('移除头像|Remove avatar|アバターを削除',()=>confirmAssetAction({
+   label:'移除头像|Remove avatar|アバターを削除',
+   details:t('移除后将恢复默认首字母头像。|Removing restores your initial-letter avatar.|削除すると頭文字アバターに戻ります。'),
+   confirmCls:'danger',
+   signal,
+   action:async()=>{
+    await del('/me/avatar')
+    user.hasAvatar=false
+    user.avatarUrl=''
+   },
+   onDone:refresh,
+   onVerify:syncMeAvatar
   }),'danger'))
  }
  const avatarBox=div(
