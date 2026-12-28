@@ -52,7 +52,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  }
  if(name===login){
  if(token==='failed')box.append(hint('快捷登录未完成，请重试或使用密码。|Sign-in failed. Retry or use your password.|外部ログインに失敗しました。再試行するかパスワードを使用してください。'))
- if(localOnly)box.append(h('p','envNotice wrap',t('当前为本地密码兜底登录（?local=1），已隐藏快捷登录入口；若账号已开启二次验证，密码通过后仍须完成验证。|Local password fallback mode (?local=1): third-party sign-in entries are hidden. Two-step verification still applies if enabled.|ローカルパスワード非常ログイン（?local=1）です。外部ログインは非表示です（二段階認証有効時は引き続き確認が必要です）。')))
+ if(localOnly)box.append(h('p','envNotice wrap',t('当前为本地密码登录模式，已隐藏快捷登录入口；若账号已开启二次验证，输入密码后仍须完成验证。|Local password sign-in mode: third-party sign-in options are hidden. Two-step verification still applies if enabled.|ローカルパスワードログインモードです。外部ログインは非表示ですが、二段階認証が有効なアカウントでは引き続き確認が必要です。')))
  box.append(title(login),form(login,async v=>finish(await verified('login','/login',v)),field(labels.username,user,true),password()),row(link(forgot,'forgot'),!localOnly&&state.site.emailLogin&&link(otp,'code'),state.site.registration&&link(reg,'register')))
  if(!localOnly){
   const providerBox=renderProviderButtons(Array.isArray(state.site.providers)?state.site.providers:[],{action:'login',onPick:p=>oauth(p),inWeChat:/micromessenger/i.test(navigator.userAgent),signal})
@@ -659,7 +659,7 @@ export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;on
   el.append(labelEl)
   if(opts.preview){
    el.setAttribute('aria-disabled','true')
-   el.title=t('预览按钮（不会发起外部授权）|Preview button (does not start external OAuth)|プレビューボタン（外部認証は開始しません）')
+   el.title=t('预览按钮（不会发起外部授权）|Preview button (does not start external sign-in)|プレビューボタン（外部認証は開始しません）')
    el.onclick=e=>e.preventDefault()
   }else if(opts.onPick){
    el.onclick=()=>{
