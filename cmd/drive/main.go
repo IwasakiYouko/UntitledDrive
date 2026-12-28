@@ -439,7 +439,9 @@ func serve(w http.ResponseWriter, r *http.Request) {
 	if c.status == http.StatusOK && strings.HasPrefix(c.path, "/auth/") && strings.HasSuffix(c.path, "/callback") && strings.Contains(r.Header.Get("Accept"), "text/html") {
 		target := "/#/files"
 		if data, ok := result.(M); ok {
-			if data.s("provider") != "" {
+			if data.b("oauthRegister") {
+				target = "/#/oauth-welcome"
+			} else if data.s("provider") != "" {
 				target = "/#/settings"
 			}
 		}

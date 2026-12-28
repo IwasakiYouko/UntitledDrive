@@ -843,6 +843,7 @@ func (c *request) auth() any {
 		c.ensureDuePagesActivated(false)
 		site["installed"] = c.one("select id from users limit 1") != nil
 		site["registration"] = a.b("registration")
+		site["oauthAutoRegister"] = a.b("registration") && a.b("oauthAutoRegister")
 		site["providers"] = []M{}
 		if c.settings("providers").b("enabled") {
 			site["providers"] = providerOptions(c.r.UserAgent())

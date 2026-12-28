@@ -186,6 +186,7 @@ export function mount(root:HTMLElement){
   if(result.challengeId)return [title('二次验证|Two-step verification|二段階認証'),form('登录|Sign in|ログイン',async v=>{
   await post('/login/totp',{...v,challengeId:result.challengeId});location.replace('/')
   },field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',input('code'),true))]
+  if(result.oauthRegister){location.replace('/#/oauth-welcome');return []}
   location.replace(result.provider?'/#/settings':'/')
   return []
   }catch(e){return [hint(message(e)),link(back,'login')]}
@@ -325,6 +326,43 @@ export function mount(root:HTMLElement){
  ),signal))
  return
  }
+ if(!state.user&&page==='oauth-welcome'){
+  notifSync.stop()
+  root.replaceChildren(lazyMount(async s=>(await lazyChunk(()=>import('./auth'))).oauthWelcomeScreen(async()=>{
+   ready=false;state.user=undefined
+   const dest=consumePostLogin()
+   if(dest)go(dest)
+   else go('files')
+  },s),signal))
+  return
+ }
+ if(state.user&&page==='invite'){
+  const who=state.user.displayName||state.user.username
+  const l=lang()
+  const msg=l==='en'
+   ?`You are already signed in as ${who}. Sign out first if you want to register a new account with this invite link.`
+   :l==='ja'
+   ?`${who} としてログイン中です。この招待リンクで新しいアカウントを登録するには、先にログアウトしてください。`
+   :`你当前已登录为「${who}」。若要使用此邀请链接注册新账号，请先退出当前账号。`
+  root.replaceChildren(lazyMount(async ()=>(await lazyChunk(()=>import('./auth'))).guest(
+   title('使用邀请链接|Invite link|招待リンク'),
+   h('p','envNotice wrap',msg),
+   row(
+    btn('退出登录并使用此邀请|Sign out & use invite|ログアウトして続行',async()=>{
+     const outUid=state.user?.id||''
+     await post('/logout')
+     if(outUid)notifSync.broadcastLogout(outUid)
+     notifSync.stop()
+     state.user=undefined
+     clearVerifyReturn()
+     ready=false
+     route()
+    },'primary'),
+    link('返回我的文件|Go to my files|マイファイルへ','files','outline')
+   )
+  ),signal))
+  return
+ }
  if(!state.user||page==='reset'||page==='invite'){
  notifSync.stop()
  root.replaceChildren(lazyMount(async s=>(await lazyChunk(()=>import('./auth'))).authScreen(page,arg,async()=>{
@@ -371,7 +409,7 @@ export function mount(root:HTMLElement){
  }
  notifSync.ensure(state.user.id,state.user.role||'user')
  if(page==='admin'&&!Object.hasOwn(adminPages,arg))arg='dashboard'
- if(['login','register','forgot','code'].includes(page))page='files'
+ if(['login','register','forgot','code','oauth-welcome'].includes(page))page='files'
  root.replaceChildren(shell(page,arg,signal,scope))
  }
  state.refresh=route

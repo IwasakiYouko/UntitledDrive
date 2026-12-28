@@ -689,7 +689,19 @@ function providersCatalogPanel(res:Data,enabledGetter:()=>boolean,authMod:{provi
   wechat_in:btn('微信内置浏览器|WeChat in-app|WeChat内ブラウザ',()=>{envMode='wechat_in';renderAll()},'outline')
  }
 
+ const regStatusText=()=>{
+  const gOn=enabledGetter()
+  const pubReg=res.publicRegistration===true
+  const autoReg=res.oauthAutoRegister===true
+  if(!gOn)return t('快捷登录当前已关闭（邀请与自动建号均不可用）。|Third-party sign-in is disabled (both invite and auto-registration are inactive).|外部ログインは現在無効です（招待登録・自動作成とも利用不可）。')
+  if(pubReg&&autoReg)return t('当前生效：公开注册与 A4「第三方首次登录自动建号」均已开启，未绑定普通用户首次登录可经欢迎页同意条款与人机验证后创建新账号（不自动合并已有账号，遵守注册审核与普通用户强制 2FA）。|Active policy: public registration and A4 third-party auto-registration are both ON; unbound standard users go through the welcome & Terms confirmation screen (never auto-merged; respects approval and mandatory 2FA).|現在の適用：公開登録と A4「初回外部ログイン自動作成」が有効です。未連携の一般ユーザーは初回歓迎・規約確認画面から新規作成できます（自動統合なし・承認制および必須2FAを遵守）。')
+  if(autoReg&&!pubReg)return t('当前生效：A4 已勾选「第三方首次登录自动建号」，但「公开注册」处于关闭状态，因此不能绕过邀请制（仅持有有效邀请链接的访客可使用快捷登录注册）。|Active policy: A4 third-party auto-registration is checked, but Public registration is OFF — invite-only mode is still enforced (only visitors with a valid invite link can sign up via third-party).|現在の適用：A4 で自動作成がオンですが「公開登録」がオフのため招待制は維持されます（有効な招待リンクを持つ訪問者のみ外部アカウントで登録可能）。')
+  return t('当前生效：仅限已绑定普通用户登录或持有效邀请链接注册；未绑定访客直接登录将提示先用本地账号绑定（如需开放公开自动建号，须在 A4 同时开启「公开注册」与「第三方首次登录自动建号」）。|Active policy: linked standard users and valid invite links only; unbound direct sign-in is rejected (enable both Public registration and Third-party auto-registration in A4 to allow public third-party sign-up).|現在の適用：連携済み一般ユーザーおよび有効な招待リンクのみ対象。未連携の直接ログインは拒否されます（公開自動作成は A4 で公開登録と併用して有効化）。')
+ }
+ const regStatusEl=h('p','envNotice wrap',regStatusText())
+
  const renderAll=()=>{
+  regStatusEl.textContent=regStatusText()
   const globalOn=enabledGetter()
   for(const k of ['desktop','mobile','wechat_in'] as const){
    envBtns[k].className=envMode===k?'primary':'outline'
@@ -752,7 +764,8 @@ function providersCatalogPanel(res:Data,enabledGetter:()=>boolean,authMod:{provi
   el:div(
    card(
     title('安全边界与未验证声明|Security boundaries & verification notice|セキュリティ境界と未検証事項'),
-    hint('第三方快捷登录不会绕过邀请制与二次验证（TOTP）；管理员角色默认禁止通过快捷登录进入后台。所有 Client ID、Secret、私钥与回调端点均在服务器环境变量或受保护文件中配置，界面绝不展示或提交凭据。当前构建仅支持回环测试地址，外部厂商资质与真机联调均未完成，不可视为已验证。|Third-party sign-in never bypasses invites or TOTP; admins cannot sign in via third-party providers. All credentials and endpoints are managed strictly on the server and never exposed to the browser. This build enforces loopback test addresses only; external qualifications and real-device tests are unverified.|外部ログインは招待制や二段階認証をバイパスせず、管理者は既定で利用不可です。認証情報はサーバー側のみで管理されブラウザへは表示しません。外部資格・実機検証は未完了です。')
+    hint('第三方快捷登录不会绕过邀请制与二次验证（TOTP）；管理员角色默认禁止通过快捷登录进入后台。所有 Client ID、Secret、私钥与回调端点均在服务器环境变量或受保护文件中配置，界面绝不展示或提交凭据。当前构建仅支持回环测试地址，外部厂商资质与真机联调均未完成，不可视为已验证。|Third-party sign-in never bypasses invites or TOTP; admins cannot sign in via third-party providers. All credentials and endpoints are managed strictly on the server and never exposed to the browser. This build enforces loopback test addresses only; external qualifications and real-device tests are unverified.|外部ログインは招待制や二段階認証をバイパスせず、管理者は既定で利用不可です。認証情報はサーバー側のみで管理されブラウザへは表示しません。外部資格・実機検証は未完了です。'),
+    regStatusEl
    ),
    card(
     title('登录页按钮实时预览（与 U6 登录页一致）|Live sign-in button preview (matches U6)|ログイン画面ボタンプレビュー（U6と同一）'),
@@ -865,7 +878,7 @@ function settings(key:string){
  const controls:Child[]=[]
  const captcha=key==='captcha'?await verification(values.routes):undefined
  if(captcha)controls.push(captcha.routesBox)
- if(key==='auth')controls.push(hint('修改立即生效。放宽失败阈值、开启公开注册或关闭「普通用户强制开启二次验证」会降低防护，超级管理员可随时在设置历史中回滚。强制二次验证仅适用于普通用户，管理员与超级管理员永不受此约束（D67）。|Changes apply immediately. Relaxing lockout thresholds, enabling registration, or turning off standard-user mandatory 2FA lowers protection; roll back anytime in Settings history. Mandatory 2FA applies only to standard users; administrators are always exempt (D67).|変更は即時反映されます。制限緩和・公開登録の有効化・一般ユーザー二段階認証必須化の解除は保護を弱めますが、変更履歴から戻せます。二段階認証の必須化は一般ユーザーのみ対象で、管理者は対象外です（D67）。'))
+ if(key==='auth')controls.push(hint('修改立即生效。放宽失败阈值、开启公开注册、开启「第三方首次登录自动建号」或关闭「普通用户强制开启二次验证」会降低防护，超级管理员可随时在设置历史中回滚。强制二次验证仅适用于普通用户，管理员与超级管理员永不受此约束（D67）。|Changes apply immediately. Relaxing lockout thresholds, enabling registration or third-party auto-registration, or turning off standard-user mandatory 2FA lowers protection; roll back anytime in Settings history. Mandatory 2FA applies only to standard users; administrators are always exempt (D67).|変更は即時反映されます。制限緩和・公開登録や初回外部自動作成の有効化・一般ユーザー二段階認証必須化の解除は保護を弱めますが、変更履歴から戻せます。二段階認証の必須化は一般ユーザーのみ対象で、管理者は対象外です（D67）。'))
  if(key==='storage')controls.push(hint('修改立即生效。缩短回收站天数或保留版本数将在下次清理时生效，已清理数据不会自动恢复。|Changes apply immediately. Shorter trash or version retention takes effect on the next cleanup and cannot restore purged data.|変更は即時反映されます。保持期間やバージョン数の短縮は次回クリーンアップ時に適用され、削除済みデータは戻せません。'))
  if(key==='backup')controls.push(hint('请先配置独立备份目录。保存设置仅生效计划，不代表快照已完成；自动清理会保留最新可用快照。|Configure a separate backup directory. Saving applies the schedule only and does not mean a snapshot succeeded; cleanup preserves the latest ready snapshot.|独立した保存先が必要です。保存は設定の適用のみでありバックアップ完了を意味しません。最新の有効スナップショットは保持されます。'))
  if(key==='links')controls.push(hint('访问或下载会计入次数，流量与速度设为 0 表示不限。单次打包下载上限（默认 100,000 个文件与十进制 50 GB）保存后立即对站内、公开、直链及排队递补复核生效（并发仍保持每用户 1 个、全站 3 个并排队，不因调整上限改变）。普通分享过期后保留记录 30 天按实际过期时间清理（延长后仍有效的链接不会误清，用户主动移除不重置期限）；访问记录按每条访问时间独立保留（默认 90 天），开启 IP 截断后仅保存 IPv4 前三段（/24）或 IPv6 前 48 位（/48），且仅对新记录生效。|Visits and downloads count toward limits; 0 means unlimited. Single-archive ZIP bundle caps (default 100,000 files and decimal 50 GB) apply immediately to authenticated, public, direct, and queued pre-output re-checks (concurrency remains 1 per user / 3 global). Expired links are cleaned up 30 days after actual expiry (extended links are safe; user removal never resets expiry). Visit records follow their own retention days (default 90); IP truncation stores IPv4 /24 or IPv6 /48 for new visits only.|閲覧・ダウンロードを集計し、0は無制限です。1回あたりのZIP梱包上限（既定10万件・10進50 GB）は保存後ただちにログイン・公開・直接・待機昇格前チェックへ反映されます（同時実行上限はユーザー1・全站3で不変）。期限切れリンクは実際の失効から30日後に整理され、アクセス記録は各日時基準で独立保持（既定90日）、IP短縮は新規記録のみ適用されます。'))
@@ -937,6 +950,9 @@ function settings(key:string){
   controls.push(field(policies[k]||labels[k]||k,el,type!=='checkbox'))
   if(key==='auth'&&k==='requireUserTotp'){
    controls.push(hint('仅适用于普通用户（管理员与超级管理员永不受此限制）；开启后未绑定验证器的普通用户下次登录须先完成绑定，已绑定的普通用户无法自助关闭（可使用「更换验证器」）。关闭不会取消任何用户已开启的二次验证或恢复码，且会通知全体超级管理员；已登录的存量会话暂不强制中断。|Applies only to standard users (admins and super admins are always exempt). Standard users without 2FA must complete setup on next sign-in, and enabled standard users cannot self-disable (Switch authenticator stays available). Turning this off never disables existing 2FA or recovery codes and notifies all super admins; already signed-in sessions are not forcibly cut off.|一般ユーザーのみ適用（管理者・最高管理者は常に対象外）。未設定の一般ユーザーは次回ログイン時に登録が必要となり、有効化済み一般ユーザーは自身で無効化できません（「認証アプリを変更」は利用可能）。オフにしても既存の二段階認証や復旧コードは解除されず全最高管理者へ通知されます。ログイン済みセッションは強制切断しません。'))
+  }
+  if(key==='auth'&&k==='oauthAutoRegister'){
+   controls.push(hint('默认关闭，开启将通知全体超级管理员。仅在同时开启「公开注册」与 A12「快捷登录」时，允许未绑定的第三方账号经首次欢迎页确认用户名、同意《服务条款》并通过人机验证后创建全新普通用户（绝不绕过邀请制，遵守注册审核与普通用户强制 2FA，不自动合并已有同名或同邮箱账号，不导入第三方头像或占用账号邮箱）。持有效邀请链接的访客可在邀请页直接使用已启用的快捷登录注册；管理员仍仅限本地密码登录。|Disabled by default; enabling notifies all super admins. Only takes effect for public sign-up when both Public registration and A12 Quick sign-in are enabled: unbound third-party logins go through a welcome confirmation screen with Terms consent and captcha (never bypasses invites, honors approval and mandatory user 2FA, never auto-merges existing accounts, and never imports third-party avatars or claims users.email). Valid invite links can use enabled providers directly; admins remain local-password only.|既定は無効（有効化時は全最高管理者へ通知）。「公開登録」と A12「外部ログイン」がともに有効な場合のみ、未連携の初回外部ログインを歓迎・規約同意・人機認証画面経由で新規一般ユーザー作成へ進めます（招待制の迂回不可・承認制および必須2FA準拠・既存アカウントの自動統合やアバター取込なし）。管理者は引き続きローカルログイン専用です。'))
   }
  }
  }

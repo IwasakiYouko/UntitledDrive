@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type {LegalModalInfo} from './pages'
-import {api, post, query, files, id, ApiError, type Data} from './api'
+import {api, post, del, query, files, id, ApiError, type Data} from './api'
 import {
-  h, div, row, card, btn, link, form, input, field, itemField,
-  img, title, hint, t, lang, state, toast, fail, modal, facts, appearance,
+  h, div, row, card, btn, link, go, form, input, field, itemField,
+  img, title, hint, t, lang, state, toast, fail, message, load, modal, facts, appearance,
   logo, brand, footer, labels, back, done, refresh, date,
   siteText, normalizeLangCode, lazyChunk, type PageLang, type Child, type Action
 } from './ui'
@@ -265,8 +265,261 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  }
  },register&&field(labels.username,user,true),!(reset&&token)&&field(labels.email,email,!register),!register&&!token&&row(itemField('code','text','',true),send),(reset||register)&&password(),consentNote,upcomingNote,termsBanner)
  if(register)authForm.addEventListener('input',()=>{formTouched=true},{once:true})
- box.append(title(name),authForm,link(back,'login'))
+ box.append(title(name),authForm)
+ if(register){
+  const availProviders=Array.isArray(state.site.providers)?state.site.providers:[]
+  if(token&&availProviders.length){
+   const provBox=renderProviderButtons(availProviders,{
+    divider:'或使用以下方式接受邀请|Or accept invite with|または外部アカウントで招待を受ける',
+    onPick:p=>oauth(p,false,token)
+   })
+   if(provBox)box.append(provBox,hint('已有本站账号请先登录，再到个人设置中绑定快捷登录，避免创建重复账号。|Already have an account on this site? Sign in first and link it in Settings to avoid creating a duplicate account.|すでにアカウントをお持ちの方は先にログインし、設定から連携してください（重複アカウント防止）。'))
+  }else if(!token&&state.site.registration&&state.site.oauthAutoRegister&&availProviders.length){
+   const provBox=renderProviderButtons(availProviders,{
+    divider:'或使用以下方式注册新账号|Or create an account with|または外部アカウントで新規登録',
+    onPick:p=>oauth(p,false)
+   })
+   if(provBox)box.append(provBox,hint('第三方首次登录将进入欢迎确认页并创建全新普通用户账号（绝不自动合并已有账号，不导入第三方头像）。已有账号请先使用本地账号登录再绑定。|First-time third-party sign-in opens a welcome screen to create a new standard account (never auto-merged with existing accounts; no third-party avatar imported). If you already have an account, sign in locally first.|初回の外部ログインでは歓迎確認画面から新規一般アカウントを作成します（既存アカウントの自動統合・外部アバター取込なし）。既存アカウントをお持ちの方は先にローカルログインしてください。'))
+  }
  }
+ box.append(link(back,'login'))
+ }
+ return guest(box)
+}
+export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
+ const box=div()
+ const parseTermsVersion=(raw:unknown):number|null=>typeof raw==='number'&&Number.isInteger(raw)&&raw>=0?raw:null
+ const termsVerLabel=(v:number)=>v===0
+  ?t('内置通用提示（v0）|built-in generic notice (v0)|組み込み案内（v0）')
+  :`v${v}`
+ void load(box,async()=>{
+  let info:Data
+  try{
+   info=await api('/auth/pending','GET',undefined,signal)
+  }catch(e){
+   if(signal?.aborted)return []
+   return [
+    title('无法继续首次登录注册|Unable to continue first-time registration|初回登録を続行できません'),
+    hint(message(e)),
+    row(link(login,'login','primary'))
+   ]
+  }
+  if(signal?.aborted)return []
+  const provId=String(info.provider||'')
+  const provLabel=providerName(provId,provId)
+  const invited=info.invited===true
+  const approvalRequired=info.approvalRequired===true
+  const requireTotp=info.requireUserTotp===true
+  const curLang=normalizeLangCode(lang())
+  let acknowledgedTermsVer:number|null=parseTermsVersion(info.termsVersion)
+  let termsLangChoice:PageLang|null=null
+  let pendingTermsUpdate:{fromVer:number|null;toVer:number;effectiveAt:string}|null=null
+  let reviewedTermsVer:number|null=null
+  let upcomingTerms:{version:number;effectiveAt:string}|null=
+   info.upcomingTerms&&typeof info.upcomingTerms==='object'&&info.upcomingTerms.effectiveAt
+    ?{version:Number(info.upcomingTerms.version||0),effectiveAt:String(info.upcomingTerms.effectiveAt)}
+    :null
+  let reviewCompletedInModal=false
+  const termsVerSpan=h('span','termsVerTag')
+  const upcomingNote=h('p','muted wrap')
+  upcomingNote.hidden=true
+  const termsBanner=h('div','termsUpdateBanner stack')
+  const termsBannerText=h('p','wrap')
+  const termsReviewBtn=h('button','outline',t('查看新版《服务条款》|Review new Terms of Service|新しい利用規約を確認'))
+  termsReviewBtn.type='button'
+  const termsBannerActions=h('div','row',termsReviewBtn)
+  termsBanner.hidden=true
+  termsBanner.tabIndex=-1
+  termsBanner.append(termsBannerText,termsBannerActions)
+
+  const renderTermsState=(focusBanner=false)=>{
+   if(acknowledgedTermsVer===null){
+    termsVerSpan.textContent=''
+   }else if(acknowledgedTermsVer===0){
+    termsVerSpan.textContent=curLang==='en'?' (built-in notice)':curLang==='ja'?'（組み込み案内）':'（内置通用提示）'
+   }else{
+    termsVerSpan.textContent=curLang==='en'?` (v${acknowledgedTermsVer})`:`（v${acknowledgedTermsVer}）`
+   }
+   if(upcomingTerms&&upcomingTerms.effectiveAt&&!pendingTermsUpdate){
+    const effStr=date(upcomingTerms.effectiveAt)
+    const upVer=upcomingTerms.version>0?`v${upcomingTerms.version}`:''
+    upcomingNote.hidden=false
+    upcomingNote.textContent=curLang==='en'
+     ?`Note: Terms of Service ${upVer?upVer+' ':''}takes effect on ${effStr}. The current version applies until then.`
+     :curLang==='ja'
+     ?`お知らせ：利用規約の新版${upVer?'（'+upVer+'）':''}は ${effStr} に発効します。それまでは現行版が適用されます。`
+     :`提示：《服务条款》新版本${upVer?'（'+upVer+'）':''}将于 ${effStr} 生效，生效前仍按当前版本处理。`
+   }else{
+    upcomingNote.hidden=true
+    upcomingNote.textContent=''
+   }
+   if(pendingTermsUpdate){
+    const toLabel=termsVerLabel(pendingTermsUpdate.toVer)
+    const effStr=pendingTermsUpdate.effectiveAt?date(pendingTermsUpdate.effectiveAt):''
+    const effPart=effStr?(curLang==='en'?` (effective ${effStr})`:curLang==='ja'?`（発効：${effStr}）`:`（生效于 ${effStr}）`):''
+    termsBanner.hidden=false
+    termsBanner.className='termsUpdateBanner warn stack'
+    termsBanner.setAttribute('role','alert')
+    termsBanner.removeAttribute('aria-live')
+    const fromLabel=pendingTermsUpdate.fromVer===null?'':termsVerLabel(pendingTermsUpdate.fromVer)
+    termsBannerText.textContent=pendingTermsUpdate.fromVer===null
+     ?(curLang==='en'
+       ?`The current Terms of Service are ${toLabel}${effPart}. Your form input has been kept — please review the current Terms before submitting again.`
+       :curLang==='ja'
+       ?`現在有効な利用規約は ${toLabel}${effPart} です。入力内容は保持されています。確認してから再度送信してください。`
+       :`当前生效的《服务条款》为 ${toLabel}${effPart}，系统尚未确认您已查看该版本。您的已填内容已保留，请先查看后再重新提交。`)
+     :(curLang==='en'
+       ?`The Terms of Service changed from ${fromLabel} to ${toLabel}${effPart}. You have not been automatically marked as agreeing to the new version, and your input has been kept. Please review the new Terms, then submit again explicitly.`
+       :curLang==='ja'
+       ?`利用規約が ${fromLabel} から ${toLabel}${effPart} に更新されました。新版への同意は自動適用されず、入力内容は保持されています。確認のうえ改めて送信してください。`
+       :`《服务条款》已从 ${fromLabel} 更新为 ${toLabel}${effPart}。系统不会默认为您同意新版条款，已填内容已保留；请先查看新版条款后再重新提交。`)
+    termsReviewBtn.textContent=pendingTermsUpdate.fromVer===null
+     ?t('查看当前《服务条款》|Review current Terms of Service|現在の利用規約を確認')
+     :t('查看新版《服务条款》|Review new Terms of Service|新しい利用規約を確認')
+    termsBannerActions.hidden=false
+    if(focusBanner)termsBanner.focus()
+   }else if(reviewedTermsVer!==null){
+    const verLabel=termsVerLabel(reviewedTermsVer)
+    termsBanner.hidden=false
+    termsBanner.className='termsUpdateBanner ready stack'
+    termsBanner.setAttribute('role','status')
+    termsBanner.setAttribute('aria-live','polite')
+    termsBannerText.textContent=curLang==='en'
+     ?`You have viewed the current Terms of Service (${verLabel}). Your input is preserved — click Confirm & create account again to submit.`
+     :curLang==='ja'
+     ?`現在有効な利用規約（${verLabel}）を確認しました。入力内容は保持されています。もう一度「確認してアカウント作成」を押してください。`
+     :`已查看当前生效的《服务条款》（${verLabel}）。已填内容已保留，请再次点击「确认创建账号」以提交。`
+    termsReviewBtn.textContent=t('再次查看《服务条款》|View Terms of Service again|利用規約をもう一度見る')
+    termsBannerActions.hidden=false
+    if(focusBanner)termsBanner.focus()
+   }else{
+    termsBanner.hidden=true
+   }
+  }
+  const openTermsDialog=(trigger:HTMLElement|null)=>{
+   reviewCompletedInModal=false
+   const openLang=termsLangChoice||normalizeLangCode(lang())
+   void lazyChunk(()=>import('./pages')).then(m=>{
+    if(signal?.aborted)return
+    m.openLegalModal('terms',openLang,trigger,{
+     onLoaded:(li:LegalModalInfo)=>{
+      if(signal?.aborted)return
+      termsLangChoice=li.readLang
+      state.site.termsVersion=li.version
+      upcomingTerms=li.upcoming&&li.upcoming.effectiveAt
+       ?{version:Number(li.upcoming.version||0),effectiveAt:String(li.upcoming.effectiveAt)}
+       :null
+      const hadPending=pendingTermsUpdate!==null
+      acknowledgedTermsVer=li.version
+      if(hadPending){
+       if(li.version>=pendingTermsUpdate!.toVer){
+        pendingTermsUpdate=null
+        reviewedTermsVer=li.version
+        reviewCompletedInModal=true
+       }else{
+        reviewedTermsVer=null
+       }
+      }
+      renderTermsState(false)
+     },
+     onLangChange:(nextLang:PageLang)=>{if(!signal?.aborted)termsLangChoice=nextLang},
+     onClose:()=>{
+      if(signal?.aborted)return
+      if(reviewCompletedInModal){
+       reviewCompletedInModal=false
+       renderTermsState(true)
+      }else if(trigger?.isConnected){
+       trigger.focus()
+      }
+     }
+    })
+   }).catch(fail)
+  }
+  termsReviewBtn.onclick=()=>openTermsDialog(termsReviewBtn)
+  const termsBtn=h('button','inlineLinkBtn',t('《服务条款》|Terms of Service|利用規約'))
+  termsBtn.type='button'
+  termsBtn.onclick=()=>openTermsDialog(termsBtn)
+  const privacyBtn=h('button','inlineLinkBtn',t('《隐私政策》|Privacy Policy|プライバシーポリシー'))
+  privacyBtn.type='button'
+  privacyBtn.onclick=()=>{void lazyChunk(()=>import('./pages')).then(m=>{if(!signal?.aborted)m.openLegalModal('privacy',normalizeLangCode(lang()),privacyBtn)}).catch(fail)}
+  const consentNote=curLang==='en'
+   ?h('p','legalConsent wrap','By creating an account, you agree to the ',termsBtn,termsVerSpan,' and confirm you have read the ',privacyBtn,'.')
+   :curLang==='ja'
+   ?h('p','legalConsent wrap','アカウントを作成すると、',termsBtn,termsVerSpan,'に同意し、',privacyBtn,'を読んだものとみなされます。')
+   :h('p','legalConsent wrap','创建账号即表示同意',termsBtn,termsVerSpan,'，并已阅读',privacyBtn,'。')
+  renderTermsState(false)
+
+  const unameEl=input('username','text',String(info.suggestedUsername||''))
+  unameEl.autocomplete='username'
+  unameEl.maxLength=64
+  const dnameEl=input('displayName','text',String(info.nickname||''))
+  dnameEl.maxLength=40
+  const welcomeForm=form('确认创建账号|Confirm & create account|確認してアカウント作成',async v=>{
+   if(pendingTermsUpdate){
+    renderTermsState(true)
+    return
+   }
+   if(acknowledgedTermsVer!==null)v.termsVersion=acknowledgedTermsVer
+   v.termsLang=termsLangChoice||normalizeLangCode(lang())
+   try{
+    const r=await verified('register','/auth/complete',v)
+    if(r?.status==='pending'){
+     box.replaceChildren(
+      title('等待管理员审核|Pending approval|承認待ち'),
+      hint('您的新账号已创建并关联该快捷登录方式，正在等待管理员审核通过；审核通过后即可直接登录。|Your account has been created and linked, and is awaiting administrator approval. Once approved, sign in again with this provider.|アカウントが作成・連携され、管理者の承認待ちです。承認後に外部ログインでご利用いただけます。'),
+      link(login,'login','primary')
+     )
+     return
+    }
+    await success()
+   }catch(e){
+    if(e instanceof ApiError&&e.status===409&&e.code==='terms_updated'){
+     const curVer=parseTermsVersion(e.data?.currentTermsVersion)
+     const subVer=parseTermsVersion(e.data?.submittedTermsVersion)??acknowledgedTermsVer
+     const effAt=typeof e.data?.effectiveAt==='string'?e.data.effectiveAt:''
+     if(curVer!==null){
+      state.site.termsVersion=curVer
+      pendingTermsUpdate={fromVer:subVer,toVer:curVer,effectiveAt:effAt}
+      reviewedTermsVer=null
+      renderTermsState(true)
+      return
+     }
+    }
+    throw e
+   }
+  },
+   field(labels.username,unameEl,true),
+   field(labels.displayName,dnameEl,false),
+   consentNote,
+   upcomingNote,
+   termsBanner
+  )
+  const cancelBtn=btn('取消（改用已有账号登录）|Cancel (sign in with existing account)|キャンセル（既存アカウントでログイン）',async()=>{
+   await del('/auth/pending').catch(()=>{})
+   go('login')
+  },'outline')
+  const introLine=curLang==='en'
+   ?`Welcome! You authorized via ${provLabel}${invited?' (invite link)':''}. This third-party identity is not linked to any account here yet — confirm below to create a new standard account.`
+   :curLang==='ja'
+   ?`ようこそ！${provLabel} の認証が完了しました${invited?'（招待リンク）':''}。この外部アカウントは未連携のため、下から新しい一般アカウントを作成してください。`
+   :`欢迎加入！您已通过「${provLabel}」完成授权${invited?'（受邀注册）':''}。该第三方身份尚未关联本站账号，请确认下方信息以创建全新的普通用户账号。`
+  const notices:Child[]=[
+   h('p','wrap',introLine),
+   hint('安全说明：此流程会创建新账号，绝不按邮箱或用户名自动合并已有账号；无需设置单独密码，不会导入第三方头像，也不会占用账号邮箱。如您已有本站账号，请点击「取消」后先用本地账号登录，再到个人设置中绑定。|Security note: this creates a brand-new account and never auto-merges with existing accounts by email or username. No separate password is required, no third-party avatar is imported, and your account email stays unset. If you already have an account, cancel and sign in locally to link it in Settings.|安全上の注意：この手続きは新規アカウントを作成し、既存アカウントと自動統合しません。別途パスワードは不要で、外部アバターやメールも自動登録しません。既存アカウントがある場合はキャンセルしてログイン後に設定から連携してください。')
+  ]
+  if(approvalRequired){
+   notices.push(h('p','envNotice wrap',t('当前公开注册开启了管理员审核：提交后账号将进入待审核状态，审核通过后方可使用该快捷登录进入网盘。|Admin approval is enabled for public registration: after submitting, your account will await approval before you can sign in.|公開登録は承認制です。送信後は管理者の承認完了後にログインできるようになります。')))
+  }
+  if(requireTotp&&!approvalRequired){
+   notices.push(h('p','envNotice wrap',t('站点已要求普通用户开启二次验证：创建账号后将立即引导您绑定验证器应用并保存一次性恢复码，完成后即可进入网盘。|This site requires two-step verification for standard users: right after creation you will be guided to bind an authenticator and save recovery codes.|一般ユーザーには二段階認証が必須です。アカウント作成後、すぐに認証アプリの登録と復旧コードの保存へ進みます。')))
+  }
+  return [
+   title('欢迎首次登录 · 创建账号|Welcome · Create account|初回ログイン・アカウント作成'),
+   ...notices,
+   welcomeForm,
+   row(cancelBtn)
+  ]
+ })
  return guest(box)
 }
 // A single, user-initiated submission uses the server's own short-lived challenge.
@@ -333,7 +586,7 @@ function providerSymbol(k:string){
 }
 // Shared login-button renderer used by both the actual sign-in screen (U6) and A12 live preview (ADM-12.1).
 // Renders nothing (no divider or placeholder) when zero active providers are available (IDP-09 / D35).
-export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;onPick?:(providerId:string)=>unknown}={}):HTMLElement|null{
+export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;onPick?:(providerId:string)=>unknown;divider?:string}={}):HTMLElement|null{
  const active=providers.filter(p=>p&&p.enabled!==false&&String(p.id||p).trim()!=='')
  if(!active.length)return null
  const grid=h('div','providerGrid')
@@ -356,12 +609,14 @@ export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;on
   grid.append(el)
  }
  return h('div','stack providerSection',
-  h('div','providerDivider',h('span','muted',t('或使用以下方式登录|Or sign in with|または以下でログイン'))),
+  h('div','providerDivider',h('span','muted',t(opts.divider||'或使用以下方式登录|Or sign in with|または以下でログイン'))),
   grid
  )
 }
-export async function oauth(provider:string,bind=false){
- const result=await post('/auth/'+id(provider)+'/start',{bind})
+export async function oauth(provider:string,bind=false,invite=''){
+ const body:Data={bind}
+ if(invite)body.invite=invite
+ const result=await post('/auth/'+id(provider)+'/start',body)
  const target=new URL(result.url)
  if(target.protocol!=='https:'&&!(target.protocol==='http:'&&target.hostname==='127.0.0.1'))throw Error(t('登录地址不可用|Invalid sign-in address|ログイン先が無効です'))
  location.assign(target.href)

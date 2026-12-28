@@ -3,12 +3,16 @@ package main
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 func oauthConfigured() bool {
@@ -74,12 +78,30 @@ func (c *request) oauth(p []string) any {
 		}
 		if c.method == "DELETE" {
 			c.recent()
+			uRow := c.one("select password from users where id=$1", c.uid)
+			hasPassword := uRow != nil && uRow.s("password") != ""
+			otherCount := c.one("select count(*) n from identities where uid=$1 and provider<>$2", c.uid, p[1]).n("n")
+			if !hasPassword && otherCount == 0 {
+				fail(409, "last_login_method", "这是你唯一的登录方式，无法解绑；请先绑定其他登录方式或联系管理员协助")
+			}
 			c.rows("delete from identities where uid=$1 and provider=$2", c.uid, p[1])
 			c.detach(c.uid, p[1])
 			c.audit("unbind", p[1])
 			return nil
 		}
 		bad()
+	}
+	if p[0] == "auth" && p[1] == "pending" && p[2] == "" {
+		switch c.method {
+		case "GET":
+			return c.oauthPending()
+		case "DELETE":
+			return c.oauthCancelPending()
+		}
+		bad()
+	}
+	if p[0] == "auth" && p[1] == "complete" && p[2] == "" && c.method == "POST" {
+		return c.oauthComplete()
 	}
 	if !c.settings("providers").b("enabled") {
 		unavailable()
@@ -102,16 +124,20 @@ func (c *request) oauth(p []string) any {
 	key := digest(protocol() + "#" + base + "#" + client)
 	if c.method == "POST" && p[2] == "start" {
 		bind := ""
+		inviteTok := strings.TrimSpace(c.data.s("invite"))
 		if c.data.b("bind") {
-			if c.role != "user" {
+			if inviteTok != "" || c.role != "user" {
 				deny()
 			}
 			c.recent()
 			bind = c.sid
+		} else if inviteTok != "" {
+			c.validateOAuthInviteStart(inviteTok)
 		}
 		state, verifier := id(), id()
 		proof := sha256.Sum256([]byte(verifier))
-		c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'oauth2',$2,$3,now()+interval '5 minutes')", digest(state), bind, seal(key+verifier))
+		statePayload := seal(jsonStr(M{"key": key, "verifier": verifier, "invite": inviteTok}))
+		c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'oauth2',$2,$3,now()+interval '5 minutes')", digest(state), bind, statePayload)
 		c.set("oauth", state, 300)
 		query := url.Values{"response_type": {"code"}, "client_id": {client}, "redirect_uri": {callback}, "state": {state}, "code_challenge": {codec.EncodeToString(proof[:])}, "code_challenge_method": {"S256"}}
 		if metadata != nil {
@@ -129,15 +155,26 @@ func (c *request) oauth(p []string) any {
 	}
 	x := require(c.one("delete from challenges where digest=$1 and purpose='oauth2' and expires>now() returning subject,payload", digest(state)))
 	payload := unseal(x.s("payload"))
-	if !strings.HasPrefix(payload, key) {
-		deny()
+	var verifier, inviteTok string
+	if strings.HasPrefix(payload, "{") {
+		pm, ok := decode([]byte(payload)).(map[string]any)
+		if !ok || M(pm).s("key") != key || M(pm).s("verifier") == "" {
+			deny()
+		}
+		verifier = M(pm).s("verifier")
+		inviteTok = M(pm).s("invite")
+	} else {
+		if !strings.HasPrefix(payload, key) {
+			deny()
+		}
+		verifier = strings.TrimPrefix(payload, key)
 	}
 	bind := x.s("subject")
 	if bind != "" && (bind != c.sid || c.role != "user") {
 		deny()
 	}
 	c.set("oauth", "", -1)
-	form := url.Values{"grant_type": {"authorization_code"}, "client_id": {client}, "code": {c.q("code")}, "redirect_uri": {callback}, "code_verifier": {strings.TrimPrefix(payload, key)}}
+	form := url.Values{"grant_type": {"authorization_code"}, "client_id": {client}, "code": {c.q("code")}, "redirect_uri": {callback}, "code_verifier": {verifier}}
 	req, e := http.NewRequestWithContext(c.r.Context(), "POST", tokenURL, strings.NewReader(form.Encode()))
 	must(e)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -145,9 +182,9 @@ func (c *request) oauth(p []string) any {
 		req.SetBasicAuth(client, secret)
 	}
 	result := exchange(req)
-	var subject string
+	var subject, nickname string
 	if metadata != nil {
-		subject = c.oidcSubject(result.s("id_token"), base, client, digest(strings.TrimPrefix(payload, key)), metadata.s("jwks_uri"))
+		subject, nickname = c.oidcIdentity(result.s("id_token"), base, client, digest(verifier), metadata.s("jwks_uri"))
 	} else {
 		access, ok := result["access_token"].(string)
 		if !ok || access == "" || !strings.EqualFold(result.s("token_type"), "bearer") {
@@ -156,23 +193,329 @@ func (c *request) oauth(p []string) any {
 		req, e = http.NewRequestWithContext(c.r.Context(), "GET", base+"/userinfo", nil)
 		must(e)
 		req.Header.Set("Authorization", "Bearer "+access)
-		subject, ok = exchange(req)[fallback(os.Getenv("DRIVE_OAUTH_SUB"), "sub")].(string)
+		info := exchange(req)
+		subject, ok = info[fallback(os.Getenv("DRIVE_OAUTH_SUB"), "sub")].(string)
 		if !ok || subject == "" {
 			deny()
 		}
+		for _, k := range []string{"name", "preferred_username", "nickname", "login"} {
+			if s := strings.TrimSpace(info.s(k)); s != "" {
+				nickname = s
+				break
+			}
+		}
 	}
-	return c.identity(protocol(), digest(key+subject), bind)
+	return c.identity(protocol(), digest(key+subject), bind, inviteTok, nickname)
 }
-func (c *request) identity(label, sub, bind string) any {
+
+var oauthUsernamePattern = regexp.MustCompile(`^[\pL\pN_.-]{1,64}$`)
+
+func sanitizeOAuthNickname(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) || r == 0x200e || r == 0x200f {
+			continue
+		}
+		b.WriteRune(r)
+		count++
+		if count >= 40 {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func suggestOAuthUsername(nick string) string {
+	s := strings.TrimSpace(nick)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			if count > 0 {
+				b.WriteByte('_')
+				count++
+			}
+		} else if unicode.IsLetter(r) || unicode.IsNumber(r) || r == '_' || r == '.' || r == '-' {
+			b.WriteRune(r)
+			count++
+		}
+		if count >= 32 {
+			break
+		}
+	}
+	out := strings.Trim(b.String(), "_.-")
+	if !oauthUsernamePattern.MatchString(out) {
+		return ""
+	}
+	return out
+}
+
+func (c *request) validateOAuthInviteStart(inviteTok string) {
+	if c.uid != "" {
+		fail(409, "already_signed_in", "你当前已登录，使用邀请注册新账号前请先退出登录")
+	}
+	if c.one("select subject from challenges where digest=$1 and purpose='invite' and expires>now()", digest(inviteTok)) == nil {
+		fail(404, "not_found", "邀请链接无效或已过期")
+	}
+}
+
+func (c *request) decodeOAuthPendingTicket() (regTok string, ticket M) {
+	regTok = c.cookie("oauth_reg")
+	if regTok == "" {
+		fail(410, "oauth_register_expired", "首次登录注册会话已过期或不存在，请重新发起快捷登录")
+	}
+	row := c.one("select payload from challenges where digest=$1 and purpose='oauth-register' and expires>now()", digest(regTok))
+	if row == nil {
+		fail(410, "oauth_register_expired", "首次登录注册会话已过期或已完成，请重新发起快捷登录")
+	}
+	raw := unseal(row.s("payload"))
+	pm, ok := decode([]byte(raw)).(map[string]any)
+	if !ok {
+		fail(410, "oauth_register_expired", "首次登录注册会话无效，请重新发起快捷登录")
+	}
+	ticket = M(pm)
+	if ticket.s("provider") == "" || ticket.s("sub") == "" {
+		fail(410, "oauth_register_expired", "首次登录注册会话无效，请重新发起快捷登录")
+	}
+	return regTok, ticket
+}
+
+func (c *request) oauthUpcomingTerms() M {
+	if up := c.one(`select version,effective_at "effectiveAt" from page_versions where slug='terms' and state='scheduled' and effective_at>now() order by effective_at asc, version asc limit 1`); up != nil {
+		return M{"version": up.n("version"), "effectiveAt": up.s("effectiveAt")}
+	}
+	return nil
+}
+
+func (c *request) oauthPending() any {
+	if !c.settings("providers").b("enabled") {
+		unavailable()
+	}
+	_, ticket := c.decodeOAuthPendingTicket()
+	label := ticket.s("provider")
+	sub := ticket.s("sub")
+	inviteTok := ticket.s("invite")
+	nick := sanitizeOAuthNickname(ticket.s("nickname"))
+	if existing := c.one("select i.uid,u.role from identities i join users u on u.id=i.uid where i.provider=$2 and i.subject=$1", sub, label); existing != nil {
+		if existing.s("role") != "user" {
+			fail(403, "admin_local_only", "管理员不能使用快捷登录，请使用本地账号和密码登录")
+		}
+		fail(410, "oauth_register_expired", "该第三方账号已完成关联，请返回直接登录")
+	}
+	invited := inviteTok != ""
+	a := c.settings("auth")
+	if invited {
+		if c.one("select subject from challenges where digest=$1 and purpose='invite' and expires>now()", digest(inviteTok)) == nil {
+			fail(404, "not_found", "邀请链接无效或已过期")
+		}
+	} else if !a.b("registration") || !a.b("oauthAutoRegister") {
+		fail(403, "unbound", "这个第三方账号还没有绑定到本站账号。已有账号请先登录并在个人设置中绑定；没有账号请使用邀请链接")
+	}
+	c.ensureDuePagesActivated(false)
+	termsVer, termsEff := c.currentEffectiveTermsInfo()
+	out := M{
+		"provider":          label,
+		"nickname":          nick,
+		"suggestedUsername": suggestOAuthUsername(nick),
+		"invited":           invited,
+		"approvalRequired":  !invited && a.b("approval"),
+		"requireUserTotp":   a.b("requireUserTotp"),
+		"termsVersion":      termsVer,
+		"termsEffectiveAt":  termsEff,
+	}
+	if up := c.oauthUpcomingTerms(); up != nil {
+		out["upcomingTerms"] = up
+	}
+	return out
+}
+
+func (c *request) oauthCancelPending() any {
+	if regTok := c.cookie("oauth_reg"); regTok != "" {
+		c.rows("delete from challenges where digest=$1 and purpose='oauth-register'", digest(regTok))
+	}
+	c.set("oauth_reg", "", -1)
+	return nil
+}
+
+func (c *request) oauthComplete() any {
+	if !c.settings("providers").b("enabled") {
+		unavailable()
+	}
+	m := c.data
+	regTok, ticket := c.decodeOAuthPendingTicket()
+	label := ticket.s("provider")
+	sub := ticket.s("sub")
+	inviteTok := ticket.s("invite")
+	nick := sanitizeOAuthNickname(ticket.s("nickname"))
+
+	username := strings.TrimSpace(m.s("username"))
+	if !oauthUsernamePattern.MatchString(username) {
+		bad()
+	}
+	displayName := strings.TrimSpace(m.s("displayName"))
+	if displayName == "" {
+		displayName = fallback(nick, username)
+	}
+	if hasForbiddenPageRune(displayName) || utf8.RuneCountInString(displayName) > 40 {
+		bad()
+	}
+	submittedTermsVer, hasSubmittedTermsVer := parseSubmittedTermsVersion(m)
+	if m.s("nonce") == "" {
+		aPre := c.settings("auth")
+		if inviteTok == "" && (!aPre.b("registration") || !aPre.b("oauthAutoRegister")) {
+			fail(403, "unbound", "这个第三方账号还没有绑定到本站账号。已有账号请先登录并在个人设置中绑定；没有账号请使用邀请链接")
+		}
+		curVer, curEff := c.pendingEffectiveTermsInfo()
+		if !hasSubmittedTermsVer || submittedTermsVer != curVer {
+			failTermsUpdated(hasSubmittedTermsVer, submittedTermsVer, curVer, curEff)
+		}
+	}
+	c.proof("register")
+	if !c.settings("providers").b("enabled") {
+		unavailable()
+	}
+	// Inside the write-locked commit transaction, first guard against concurrent completion/binding
+	// for the exact same third-party identity so duplicate accounts or double invite consumption never occur.
+	if existing := c.one("select i.uid,u.role,u.status from identities i join users u on u.id=i.uid where i.provider=$2 and i.subject=$1", sub, label); existing != nil {
+		c.rows("delete from challenges where digest=$1 and purpose='oauth-register'", digest(regTok))
+		c.set("oauth_reg", "", -1)
+		if existing.s("role") != "user" {
+			fail(403, "admin_local_only", "管理员不能使用快捷登录，请使用本地账号和密码登录")
+		}
+		if existing.s("status") == "pending" {
+			return M{"status": "pending", "duplicate": true}
+		}
+		if existing.s("status") != "active" {
+			deny()
+		}
+		return c.login(existing.s("uid"), label)
+	}
+	a := c.settings("auth")
+	status := "active"
+	if inviteTok != "" {
+		if c.one("select subject from challenges where digest=$1 and purpose='invite' and expires>now()", digest(inviteTok)) == nil {
+			fail(404, "not_found", "邀请链接无效或已过期")
+		}
+	} else {
+		if !a.b("registration") || !a.b("oauthAutoRegister") {
+			fail(403, "unbound", "这个第三方账号还没有绑定到本站账号。已有账号请先登录并在个人设置中绑定；没有账号请使用邀请链接")
+		}
+		if a.b("approval") {
+			status = "pending"
+		}
+	}
+	c.activateDueScheduledPages()
+	termsVer, termsEff := c.currentEffectiveTermsInfo()
+	if !hasSubmittedTermsVer || submittedTermsVer != termsVer {
+		failTermsUpdated(hasSubmittedTermsVer, submittedTermsVer, termsVer, termsEff)
+	}
+	// Never auto-merge with an existing account sharing the same username (IDP-06 / ACC-12).
+	if c.one("select id from users where lower(username)=lower($1)", username) != nil {
+		fail(409, "conflict", "该用户名不可用，请更换其他用户名；如已有本站账号请取消后先用本地账号登录，再到个人设置中绑定快捷登录")
+	}
+	if inviteTok != "" {
+		if c.one("delete from challenges where digest=$1 and purpose='invite' and expires>now() returning subject", digest(inviteTok)) == nil {
+			fail(409, "conflict", "邀请链接已失效或已被使用")
+		}
+	}
+	if c.one("delete from challenges where digest=$1 and purpose='oauth-register' and expires>now() returning subject", digest(regTok)) == nil {
+		fail(410, "oauth_register_expired", "首次登录注册会话已过期或已完成，请重新发起快捷登录")
+	}
+	site := c.settings("site")
+	termsLang := normalizePageLang(fallback(m.s("termsLang"), m.s("lang")))
+	if termsLang == "" && c.r != nil {
+		termsLang = parsePageLangFromAccept(c.r.Header.Get("Accept-Language"))
+	}
+	if termsLang == "" {
+		termsLang = fallback(normalizePageLang(site.s("locale")), "zh")
+	}
+	// Third-party created accounts start without a local password (password="") and without populating
+	// users.email (ACC-12: never auto-verify or claim third-party email; never fetch third-party avatar).
+	uid := id()
+	quota := a.n("defaultQuota")
+	c.rows("insert into users(id,username,display_name,password,email,verified,role,status,quota,accepted_terms_version,accepted_terms_at,accepted_terms_lang) values($1,$2,$3,'','',false,'user',$4,$5,$6,now(),$7)",
+		uid, username, displayName, status, quota, termsVer, termsLang)
+	c.rows("insert into identities(provider,subject,uid) values($1,$2,$3)", label, sub, uid)
+	c.set("oauth_reg", "", -1)
+	c.auditWith("oauth-register", uid, "success", M{
+		"provider":     label,
+		"invited":      inviteTok != "",
+		"status":       status,
+		"termsVersion": termsVer,
+		"termsLang":    termsLang,
+	})
+	if status == "pending" {
+		c.notifyRole("admin+", fmt.Sprintf("新用户「%s」通过快捷登录提交注册，等待审核", username))
+		return M{"status": "pending", "user": c.user(uid)}
+	}
+	c.notify(uid, fmt.Sprintf("欢迎加入，已通过快捷登录（%s）创建账号并完成关联", label))
+	return c.login(uid, label)
+}
+
+func (c *request) identity(label, sub, bind, inviteTok, nickname string) any {
 	if bind != "" {
 		c.recent()
+		if existing := c.one("select uid from identities where provider=$2 and subject=$1", sub, label); existing != nil {
+			if existing.s("uid") == c.uid {
+				return M{"provider": label}
+			}
+			fail(409, "conflict", "这个第三方账号不能绑定，请换一个")
+		}
+		if c.one("select subject from identities where uid=$1 and provider=$2", c.uid, label) != nil {
+			fail(409, "conflict", "当前账号已绑定同类型快捷登录，请先解绑后再重新绑定")
+		}
 		c.rows("insert into identities(provider,subject,uid) values($3,$1,$2)", sub, c.uid, label)
 		c.audit("bind", label)
+		c.notify(c.uid, fmt.Sprintf("已绑定快捷登录方式（%s）", label))
 		return M{"provider": label}
 	}
-	x := c.one("select i.uid from identities i join users u on u.id=i.uid where i.provider=$2 and i.subject=$1 and u.role='user'", sub, label)
-	if x == nil {
-		fail(403, "unbound", "请先使用本地账号登录并绑定")
+	x := c.one("select i.uid,u.role,u.status from identities i join users u on u.id=i.uid where i.provider=$2 and i.subject=$1", sub, label)
+	if x != nil {
+		if x.s("role") != "user" {
+			fail(403, "admin_local_only", "管理员不能使用快捷登录，请使用本地账号和密码登录")
+		}
+		if x.s("status") != "active" {
+			deny()
+		}
+		return c.login(x.s("uid"), label)
 	}
-	return c.login(x.s("uid"), label)
+	invited := inviteTok != ""
+	a := c.settings("auth")
+	if invited {
+		if c.one("select subject from challenges where digest=$1 and purpose='invite' and expires>now()", digest(inviteTok)) == nil {
+			fail(404, "not_found", "邀请链接无效或已过期")
+		}
+	} else if !a.b("registration") || !a.b("oauthAutoRegister") {
+		fail(403, "unbound", "这个第三方账号还没有绑定到本站账号。已有账号请先登录并在个人设置中绑定；没有账号请使用邀请链接")
+	}
+	cleanNick := sanitizeOAuthNickname(nickname)
+	regTok := id()
+	regPayload := seal(jsonStr(M{"provider": label, "sub": sub, "nickname": cleanNick, "invite": inviteTok}))
+	c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'oauth-register',$2,$3,now()+interval '10 minutes')", digest(regTok), label+":"+sub, regPayload)
+	c.set("oauth_reg", regTok, 600)
+	c.ensureDuePagesActivated(false)
+	termsVer, termsEff := c.currentEffectiveTermsInfo()
+	out := M{
+		"oauthRegister":     true,
+		"provider":          label,
+		"nickname":          cleanNick,
+		"suggestedUsername": suggestOAuthUsername(cleanNick),
+		"invited":           invited,
+		"approvalRequired":  !invited && a.b("approval"),
+		"requireUserTotp":   a.b("requireUserTotp"),
+		"termsVersion":      termsVer,
+		"termsEffectiveAt":  termsEff,
+	}
+	if up := c.oauthUpcomingTerms(); up != nil {
+		out["upcomingTerms"] = up
+	}
+	return out
 }

@@ -105,7 +105,7 @@ func (c *request) verifiedClaims(token, jwks string) M {
 	}
 	return jwtPart(parts[1])
 }
-func (c *request) oidcSubject(token, issuer, client, nonce, jwks string) string {
+func (c *request) oidcIdentity(token, issuer, client, nonce, jwks string) (string, string) {
 	claims := c.verifiedClaims(token, jwks)
 	now := time.Now().Unix()
 	aud := claims["aud"] == client
@@ -120,5 +120,16 @@ func (c *request) oidcSubject(token, issuer, client, nonce, jwks string) string 
 	if !ok || sub == "" || !aud || claims.has("azp") && claims["azp"] != client || claims["iss"] != issuer || claims["nonce"] != nonce || claims.n("exp") <= now || claims.n("iat") < now-300 || claims.n("iat") > now+300 || claims.n("nbf") > now+300 {
 		deny()
 	}
+	nick := ""
+	for _, k := range []string{"name", "preferred_username", "nickname"} {
+		if s := strings.TrimSpace(claims.s(k)); s != "" {
+			nick = s
+			break
+		}
+	}
+	return sub, nick
+}
+func (c *request) oidcSubject(token, issuer, client, nonce, jwks string) string {
+	sub, _ := c.oidcIdentity(token, issuer, client, nonce, jwks)
 	return sub
 }

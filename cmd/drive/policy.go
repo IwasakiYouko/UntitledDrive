@@ -824,11 +824,16 @@ func policyCheck(section string, v M) {
 		if v.n("loginChallenge") < 1 || v.n("loginChallenge") > v.n("loginLock") || v.n("loginLock") > 50 || v.n("lockMinutes") < 1 || v.n("lockMinutes") > 1440 {
 			bad()
 		}
-		if v.has("requireAdminTotp") || v.has("forceAdminTotp") || v.has("requireAllTotp") {
+		if v.has("requireAdminTotp") || v.has("forceAdminTotp") || v.has("requireAllTotp") || v.has("allowAdminOAuth") || v.has("oauthAutoMerge") {
 			bad()
 		}
 		if v.has("requireUserTotp") {
 			if _, ok := v["requireUserTotp"].(bool); !ok {
+				bad()
+			}
+		}
+		if v.has("oauthAutoRegister") {
+			if _, ok := v["oauthAutoRegister"].(bool); !ok {
 				bad()
 			}
 		}

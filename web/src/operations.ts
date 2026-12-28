@@ -26,6 +26,7 @@ export const settingLabels={
  loginLock:'触发锁定的失败次数|Failures before lockout|ロックまでの失敗回数',
  lockMinutes:'锁定时长（分钟）|Lockout (minutes)|ロック時間（分）',
  requireUserTotp:'普通用户强制开启二次验证|Require two-step verification for standard users|一般ユーザーに二段階認証を必須にする',
+ oauthAutoRegister:'第三方首次登录自动建号|Auto-register on first third-party sign-in|初回外部ログイン時の自動アカウント作成',
  office:'将办公文档隔离转换为 PDF|Convert Office files to PDF in isolation|隔離環境で文書をPDFに変換',
  officeMaxBytes:'Office 在线预览大小上限（默认 100 MiB）|Office preview max file size (default 100 MiB)|Office プレビュー上限サイズ（既定 100 MiB）',
  height:'视频转码高度（像素）|Video height (pixels)|動画の高さ（ピクセル）',

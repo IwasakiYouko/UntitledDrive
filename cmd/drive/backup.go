@@ -494,6 +494,7 @@ func inspectSnapshotAssets(key string, insert func(snapshotRow), out string) (in
 				if m.s("section") == "auth" {
 					v["registration"] = false
 					v["emailLogin"] = false
+					v["oauthAutoRegister"] = false
 					if _, exists := v["requireUserTotp"]; !exists {
 						v["requireUserTotp"] = false
 					}

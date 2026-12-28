@@ -8335,3 +8335,342 @@ func TestAdminAuthForceUserTotpPolicy(t *testing.T) {
 		t.Fatalf("voluntary DELETE /totp after policy off expected 204, got %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestOAuthFirstLoginAutoRegisterAndWelcome(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	synthPass := "SynthOAuthRegPass#2026!"
+
+	// Synthetic loopback OAuth2 provider (127.0.0.1 only; zero external network or real accounts).
+	mockUsers := map[string]M{
+		"code-blocked":   {"sub": "sub-blocked", "name": "Blocked User", "email": "existing-local@example.invalid", "picture": "https://example.invalid/avatar.png"},
+		"code-bound-u":   {"sub": "sub-bound-u", "name": "Bound User"},
+		"code-bound-adm": {"sub": "sub-bound-adm", "name": "Bound Admin"},
+		"code-inv":       {"sub": "sub-inv-1", "name": "Alice Synth", "email": "existing-local@example.invalid", "picture": "https://example.invalid/avatar.png"},
+		"code-dup":       {"sub": "sub-dup-1", "name": "Dup Synth"},
+		"code-pend":      {"sub": "sub-pend-1", "name": "Pending Synth"},
+		"code-2fa":       {"sub": "sub-2fa-1", "name": "TwoFA Synth"},
+		"code-cancel":    {"sub": "sub-cancel-1", "name": "Cancel Synth"},
+	}
+	mockIDP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			_ = r.ParseForm()
+			code := r.FormValue("code")
+			if _, ok := mockUsers[code]; !ok {
+				w.WriteHeader(400)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"access_token":"tok-%s","token_type":"Bearer"}`, code))
+		case "/userinfo":
+			auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer tok-")
+			info, ok := mockUsers[auth]
+			if !ok {
+				w.WriteHeader(401)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, jsonStr(info))
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer mockIDP.Close()
+
+	t.Setenv("DRIVE_OIDC", "")
+	t.Setenv("DRIVE_OAUTH_BASE", mockIDP.URL)
+	t.Setenv("DRIVE_OAUTH_CLIENT", "synth-oauth-client")
+	t.Setenv("DRIVE_OAUTH_SECRET", "synth-oauth-secret")
+	t.Setenv("DRIVE_OAUTH_SUB", "sub")
+
+	cookieSuper := seedUserSession(d, "oa-super", "superadmin", 64<<20)
+	cookieAdmin := seedUserSession(d, "oa-admin", "admin", 64<<20)
+	cookieLocal := seedUserSession(d, "oa-existing-local", "user", 64<<20)
+	cookieBoundU := seedUserSession(d, "oa-bound-user", "user", 64<<20)
+	cookiePromoted := seedUserSession(d, "oa-promoted-adm", "user", 64<<20)
+	d.rows("update users set email='existing-local@example.invalid',verified=true where id='oa-existing-local'")
+	for _, uid := range []string{"oa-super", "oa-admin", "oa-existing-local", "oa-bound-user", "oa-promoted-adm"} {
+		d.rows("update users set password=$2 where id=$1", uid, passwordOp(synthPass, ""))
+	}
+	_ = cookieLocal
+
+	cookieVal := func(rec *httptest.ResponseRecorder, name string) string {
+		for _, ck := range rec.Result().Cookies() {
+			if ck.Name == name && ck.Value != "" {
+				return ck.Value
+			}
+		}
+		return ""
+	}
+	patchAuth := func(vals M) M {
+		g := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/auth", cookieSuper, nil, nil))
+		rec := callDrive("PATCH", "/api/v1/admin/settings/auth", cookieSuper, strings.NewReader(jsonStr(M{"version": g.n("version"), "values": vals})), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("PATCH /admin/settings/auth %v expected 200, got %d %s", vals, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	runOAuth := func(code, bindCookie, invite, accept string) (*httptest.ResponseRecorder, string) {
+		body := M{"bind": bindCookie != ""}
+		if invite != "" {
+			body["invite"] = invite
+		}
+		stRec := callDrive("POST", "/api/v1/auth/oauth2/start", bindCookie, strings.NewReader(jsonStr(body)), jsonHdr)
+		if stRec.Code != 200 {
+			t.Fatalf("/auth/oauth2/start expected 200, got %d %s", stRec.Code, stRec.Body.String())
+		}
+		authURL, err := url.Parse(decodeJSON(t, stRec).s("url"))
+		if err != nil {
+			t.Fatalf("invalid oauth start url: %v", err)
+		}
+		state := authURL.Query().Get("state")
+		oauthCk := cookieVal(stRec, "oauth")
+		if state == "" || oauthCk == "" {
+			t.Fatalf("missing state or oauth cookie from /start")
+		}
+		hdr := map[string]string{"Cookie": "oauth=" + oauthCk}
+		if accept != "" {
+			hdr["Accept"] = accept
+		}
+		cbRec := callDrive("GET", "/api/v1/auth/oauth2/callback?state="+url.QueryEscape(state)+"&code="+url.QueryEscape(code), bindCookie, nil, hdr)
+		return cbRec, cookieVal(cbRec, "oauth_reg")
+	}
+	seedRegCaptcha := func(tag string) (string, string) {
+		nonce := "oa-reg-nonce-" + tag
+		ans := "WXYZ"
+		d.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'image','register',$2,now()+interval '2 minutes')", digest(nonce), digest(nonce+ans))
+		return nonce, ans
+	}
+	postComplete := func(regCk string, payload M, captchaTag string) *httptest.ResponseRecorder {
+		p := M{}
+		for k, v := range payload {
+			p[k] = v
+		}
+		if captchaTag != "" {
+			n, a := seedRegCaptcha(captchaTag)
+			p["nonce"] = n
+			p["answer"] = a
+		}
+		hdr := map[string]string{"Content-Type": "application/json", "Cookie": "oauth_reg=" + regCk}
+		return callDrive("POST", "/api/v1/auth/complete", "", strings.NewReader(jsonStr(p)), hdr)
+	}
+
+	// 1. Legacy default, permission boundary, validation, and invite-only protection (D18/D29/IDP-06).
+	d.rows("update settings set vals=vals-'oauthAutoRegister' where section='auth'")
+	authGet := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/auth", cookieSuper, nil, nil))
+	authVals := M(authGet["values"].(map[string]any))
+	if authVals.b("oauthAutoRegister") || !authVals.has("oauthAutoRegister") {
+		t.Fatalf("legacy auth settings expected oauthAutoRegister=false default, got %v", authVals)
+	}
+	authVer := authGet.n("version")
+	if rec := callDrive("PATCH", "/api/v1/admin/settings/auth", cookieAdmin, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"oauthAutoRegister":true}}`, authVer)), jsonHdr); rec.Code != 403 {
+		t.Fatalf("regular admin PATCH oauthAutoRegister expected 403, got %d", rec.Code)
+	}
+	if rec := callDrive("PATCH", "/api/v1/admin/settings/auth", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"oauthAutoRegister":"yes"}}`, authVer)), jsonHdr); rec.Code != 400 {
+		t.Fatalf("non-bool oauthAutoRegister expected 400, got %d", rec.Code)
+	}
+	for _, badKey := range []string{"allowAdminOAuth", "oauthAutoMerge"} {
+		if rec := callDrive("PATCH", "/api/v1/admin/settings/auth", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{%q:true}}`, authVer, badKey)), jsonHdr); rec.Code != 400 {
+			t.Fatalf("forbidden key %s expected 400, got %d", badKey, rec.Code)
+		}
+	}
+
+	// Enable providers globally and turn on oauthAutoRegister while registration=false.
+	provGet := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/providers", cookieSuper, nil, nil))
+	if rec := callDrive("PATCH", "/api/v1/admin/settings/providers", cookieSuper, strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"enabled":true}}`, provGet.n("version"))), jsonHdr); rec.Code != 200 {
+		t.Fatalf("enable providers expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	patchAuth(M{"registration": false, "oauthAutoRegister": true})
+	if d.one("select id from notifications where uid='oa-super' and message like '%第三方首次登录自动建号%'") == nil {
+		t.Fatal("enabling oauthAutoRegister expected superadmin security notification (ADM-04.2)")
+	}
+	if site := decodeJSON(t, callDrive("GET", "/api/v1/site", "", nil, nil)); site.b("oauthAutoRegister") {
+		t.Fatalf("GET /site must report oauthAutoRegister=false when registration=false, got %v", site["oauthAutoRegister"])
+	}
+	if cb, _ := runOAuth("code-blocked", "", "", ""); cb.Code != 403 || decodeJSON(t, cb).s("code") != "unbound" {
+		t.Fatalf("unbound login with registration=false must stay 403 unbound, got %d %s", cb.Code, cb.Body.String())
+	}
+
+	// 2. Existing bound standard user (with TOTP) & bound promoted admin preserve exact behavior.
+	if bRec, _ := runOAuth("code-bound-u", cookieBoundU, "", ""); bRec.Code != 200 || decodeJSON(t, bRec).s("provider") != "oauth2" {
+		t.Fatalf("bind oa-bound-user expected 200, got %d %s", bRec.Code, bRec.Body.String())
+	}
+	// Enable TOTP on oa-bound-user -> OAuth login must return 202 challengeId.
+	stT := decodeJSON(t, callDrive("POST", "/api/v1/totp/start", cookieBoundU, strings.NewReader(`{}`), jsonHdr))
+	if cfT := callDrive("POST", "/api/v1/totp/confirm", cookieBoundU, strings.NewReader(fmt.Sprintf(`{"code":%q}`, syntheticTOTPCode(t, stT.s("secret"), time.Now().Unix()/30))), jsonHdr); cfT.Code != 200 {
+		t.Fatalf("confirm TOTP on oa-bound-user failed: %d %s", cfT.Code, cfT.Body.String())
+	}
+	if cbBound, _ := runOAuth("code-bound-u", "", "", ""); cbBound.Code != 202 || decodeJSON(t, cbBound).s("challengeId") == "" {
+		t.Fatalf("bound TOTP user OAuth login expected 202 challengeId, got %d %s", cbBound.Code, cbBound.Body.String())
+	}
+	// Bind oa-promoted-adm then promote to admin -> OAuth login must return 403 admin_local_only (never auto-register!).
+	if bAdm, _ := runOAuth("code-bound-adm", cookiePromoted, "", ""); bAdm.Code != 200 {
+		t.Fatalf("bind oa-promoted-adm expected 200, got %d %s", bAdm.Code, bAdm.Body.String())
+	}
+	d.rows("update users set role='admin' where id='oa-promoted-adm'")
+	if cbAdm, _ := runOAuth("code-bound-adm", "", "", ""); cbAdm.Code != 403 || decodeJSON(t, cbAdm).s("code") != "admin_local_only" {
+		t.Fatalf("bound admin OAuth login expected 403 admin_local_only, got %d %s", cbAdm.Code, cbAdm.Body.String())
+	}
+
+	// 3. Invite-only mode (registration=false) third-party registration, welcome screen, terms consistency, and non-merge.
+	if pub := callDrive("PUT", "/api/v1/admin/pages/terms", cookieSuper, strings.NewReader(`{"titles":{"zh":"服务条款 v1","en":"Terms v1"},"bodies":{"zh":"条款内容","en":"Terms body"},"version":0,"notify":false}`), jsonHdr); pub.Code != 200 {
+		t.Fatalf("publish terms v1 expected 200, got %d %s", pub.Code, pub.Body.String())
+	}
+	invTok := decodeJSON(t, callDrive("POST", "/api/v1/admin/invites", cookieSuper, strings.NewReader(`{}`), jsonHdr)).s("token")
+	if invTok == "" {
+		t.Fatal("missing invite token")
+	}
+	// Already logged-in user rejected 409 already_signed_in; invalid invite rejected 404.
+	if rec := callDrive("POST", "/api/v1/auth/oauth2/start", cookieSuper, strings.NewReader(jsonStr(M{"bind": false, "invite": invTok})), jsonHdr); rec.Code != 409 || decodeJSON(t, rec).s("code") != "already_signed_in" {
+		t.Fatalf("logged-in invite oauth start expected 409 already_signed_in, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := callDrive("POST", "/api/v1/auth/oauth2/start", "", strings.NewReader(`{"bind":false,"invite":"bad-invite-token"}`), jsonHdr); rec.Code != 404 {
+		t.Fatalf("invalid invite oauth start expected 404, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Direct HTML browser callback redirects 303 -> /#/oauth-welcome with oauth_reg cookie.
+	cbInv, regInv := runOAuth("code-inv", "", invTok, "text/html,application/xhtml+xml")
+	if cbInv.Code != 303 || !strings.HasSuffix(cbInv.Header().Get("Location"), "/#/oauth-welcome") || regInv == "" {
+		t.Fatalf("HTML unbound invited callback expected 303 -> /#/oauth-welcome + oauth_reg cookie, got %d loc=%q reg=%q", cbInv.Code, cbInv.Header().Get("Location"), regInv)
+	}
+	pendRec := callDrive("GET", "/api/v1/auth/pending", "", nil, map[string]string{"Cookie": "oauth_reg=" + regInv})
+	if pendRec.Code != 200 {
+		t.Fatalf("GET /auth/pending expected 200, got %d %s", pendRec.Code, pendRec.Body.String())
+	}
+	pendData := decodeJSON(t, pendRec)
+	if pendData.s("provider") != "oauth2" || !pendData.b("invited") || pendData.b("approvalRequired") || pendData.s("nickname") != "Alice Synth" || pendData.s("suggestedUsername") != "Alice_Synth" || pendData["termsVersion"] != float64(1) {
+		t.Fatalf("unexpected /auth/pending payload: %v", pendData)
+	}
+	if strings.Contains(pendRec.Body.String(), "sub-inv-1") || strings.Contains(pendRec.Body.String(), invTok) || strings.Contains(pendRec.Body.String(), "existing-local@example.invalid") {
+		t.Fatalf("/auth/pending leaked sensitive sub, invite token, or third-party email: %s", pendRec.Body.String())
+	}
+	// Stale termsVersion -> 409 terms_updated (preserves invite & ticket).
+	if rec := postComplete(regInv, M{"username": "alice_oauth", "termsVersion": 0, "termsLang": "en"}, ""); rec.Code != 409 || decodeJSON(t, rec).s("code") != "terms_updated" {
+		t.Fatalf("stale termsVersion on /auth/complete expected 409 terms_updated, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Missing captcha -> 403 challenge_required (preserves invite & ticket).
+	if rec := postComplete(regInv, M{"username": "alice_oauth", "termsVersion": 1, "termsLang": "en"}, ""); rec.Code != 403 || decodeJSON(t, rec).s("code") != "challenge_required" {
+		t.Fatalf("missing captcha on /auth/complete expected 403 challenge_required, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Same username as existing local user -> 409 conflict (never merges, preserves invite & ticket).
+	if rec := postComplete(regInv, M{"username": "oa-existing-local", "termsVersion": 1, "termsLang": "en"}, "same-name"); rec.Code != 409 || decodeJSON(t, rec).s("code") != "conflict" {
+		t.Fatalf("same-name collision on /auth/complete expected 409 conflict, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Valid completion creates passwordless user, records terms v1/en, binds identity, consumes invite, and signs in.
+	okInv := postComplete(regInv, M{"username": "alice_oauth", "displayName": "Alice Synth", "termsVersion": 1, "termsLang": "en"}, "inv-ok")
+	if okInv.Code != 200 {
+		t.Fatalf("valid invited /auth/complete expected 200, got %d %s", okInv.Code, okInv.Body.String())
+	}
+	aliceData := decodeJSON(t, okInv)
+	cookieAlice := cookieVal(okInv, "drive")
+	if cookieAlice == "" || aliceData.s("username") != "alice_oauth" || aliceData.s("email") != "" || aliceData.b("verified") || aliceData.b("hasAvatar") || aliceData["acceptedTermsVersion"] != float64(1) || aliceData.s("acceptedTermsLang") != "en" {
+		t.Fatalf("unexpected invited oauth user: %v", aliceData)
+	}
+	if pwRow := d.one("select password from users where id=$1", aliceData.s("id")); pwRow == nil || pwRow.s("password") != "" {
+		t.Fatalf("third-party created account must start passwordless, got %v", pwRow)
+	}
+	if d.one("select subject from challenges where digest=$1 and purpose='invite'", digest(invTok)) != nil {
+		t.Fatal("invite token must be consumed after successful oauth registration")
+	}
+	if d.one("select id from audit where target=$1 and action='oauth-register'", aliceData.s("id")) == nil {
+		t.Fatal("expected oauth-register audit entry")
+	}
+	// Passwordless account cannot unlink its last identity (IDP-08).
+	if rec := callDrive("DELETE", "/api/v1/identities/oauth2", cookieAlice, nil, nil); rec.Code != 409 || decodeJSON(t, rec).s("code") != "last_login_method" {
+		t.Fatalf("unlinking sole login method on passwordless account expected 409 last_login_method, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Subsequent OAuth login for sub-inv-1 signs straight into alice_oauth with zero duplicate accounts.
+	if cbAgain, _ := runOAuth("code-inv", "", "", ""); cbAgain.Code != 200 || decodeJSON(t, cbAgain).s("id") != aliceData.s("id") {
+		t.Fatalf("re-login with already-registered oauth identity expected existing alice_oauth, got %d %s", cbAgain.Code, cbAgain.Body.String())
+	}
+
+	// 4. Public registration ON + oauthAutoRegister ON: duplicate pending tickets for same identity create only 1 user.
+	patchAuth(M{"registration": true, "approval": false, "oauthAutoRegister": true})
+	if site := decodeJSON(t, callDrive("GET", "/api/v1/site", "", nil, nil)); !site.b("oauthAutoRegister") {
+		t.Fatalf("GET /site expected oauthAutoRegister=true when registration & oauthAutoRegister both true")
+	}
+	cbDup1, regDup1 := runOAuth("code-dup", "", "", "")
+	cbDup2, regDup2 := runOAuth("code-dup", "", "", "")
+	if cbDup1.Code != 200 || cbDup2.Code != 200 || regDup1 == "" || regDup2 == "" {
+		t.Fatalf("duplicate pending callbacks expected 200 + tickets, got %d/%d", cbDup1.Code, cbDup2.Code)
+	}
+	firstDup := postComplete(regDup1, M{"username": "dup_first", "termsVersion": 1, "termsLang": "zh"}, "dup1")
+	if firstDup.Code != 200 {
+		t.Fatalf("first duplicate completion expected 200, got %d %s", firstDup.Code, firstDup.Body.String())
+	}
+	firstDupID := decodeJSON(t, firstDup).s("id")
+	secondDup := postComplete(regDup2, M{"username": "dup_second", "termsVersion": 1, "termsLang": "zh"}, "dup2")
+	if secondDup.Code != 200 || decodeJSON(t, secondDup).s("id") != firstDupID {
+		t.Fatalf("second duplicate completion must sign into first user without creating duplicate, got %d %s", secondDup.Code, secondDup.Body.String())
+	}
+	if d.one("select id from users where username='dup_second'") != nil {
+		t.Fatal("duplicate oauth completion must never create a second account")
+	}
+
+	// 5. Public registration with approval=true creates pending account; after approval user can sign in via OAuth.
+	patchAuth(M{"registration": true, "approval": true, "oauthAutoRegister": true})
+	cbPend, regPend := runOAuth("code-pend", "", "", "")
+	if cbPend.Code != 200 || !decodeJSON(t, cbPend).b("approvalRequired") || regPend == "" {
+		t.Fatalf("pending-approval oauth callback expected approvalRequired=true, got %d %s", cbPend.Code, cbPend.Body.String())
+	}
+	donePend := postComplete(regPend, M{"username": "pend_oauth", "termsVersion": 1, "termsLang": "zh"}, "pend1")
+	if donePend.Code != 200 || decodeJSON(t, donePend).s("status") != "pending" || cookieVal(donePend, "drive") != "" {
+		t.Fatalf("approval-required /auth/complete expected status=pending with no session cookie, got %d %s", donePend.Code, donePend.Body.String())
+	}
+	pendUID := M(decodeJSON(t, donePend)["user"].(map[string]any)).s("id")
+	if cbWhilePend, _ := runOAuth("code-pend", "", "", ""); cbWhilePend.Code != 403 {
+		t.Fatalf("pending bound account OAuth login expected 403, got %d %s", cbWhilePend.Code, cbWhilePend.Body.String())
+	}
+	if apRec := callDrive("POST", "/api/v1/admin/users/"+pendUID+"/approve", cookieSuper, strings.NewReader(`{}`), jsonHdr); apRec.Code != 200 {
+		t.Fatalf("approve pending oauth user failed: %d %s", apRec.Code, apRec.Body.String())
+	}
+	if cbAfterAp, _ := runOAuth("code-pend", "", "", ""); cbAfterAp.Code != 200 || decodeJSON(t, cbAfterAp).s("id") != pendUID {
+		t.Fatalf("approved oauth user login expected 200, got %d %s", cbAfterAp.Code, cbAfterAp.Body.String())
+	}
+
+	// 6. Seamless handoff with A4 requireUserTotp=true: newly created passwordless user enters totpSetupRequired and completes 2FA binding.
+	patchAuth(M{"registration": true, "approval": false, "oauthAutoRegister": true, "requireUserTotp": true})
+	cb2FA, reg2FA := runOAuth("code-2fa", "", "", "")
+	if cb2FA.Code != 200 || !decodeJSON(t, cb2FA).b("requireUserTotp") || reg2FA == "" {
+		t.Fatalf("requireUserTotp oauth callback expected requireUserTotp=true, got %d %s", cb2FA.Code, cb2FA.Body.String())
+	}
+	done2FA := postComplete(reg2FA, M{"username": "totp_oauth", "termsVersion": 1, "termsLang": "ja"}, "2fa1")
+	if done2FA.Code != 200 {
+		t.Fatalf("2FA-enforced /auth/complete expected 200, got %d %s", done2FA.Code, done2FA.Body.String())
+	}
+	done2FAData := decodeJSON(t, done2FA)
+	ck2FARestr := cookieVal(done2FA, "drive")
+	if !done2FAData.b("totpRequired") || !done2FAData.b("totpSetupRequired") || ck2FARestr == "" {
+		t.Fatalf("expected totpRequired=true totpSetupRequired=true on new oauth user, got %v", done2FAData)
+	}
+	if rec := callDrive("GET", "/api/v1/files", ck2FARestr, nil, nil); rec.Code != 403 || decodeJSON(t, rec).s("code") != "totp_setup_required" {
+		t.Fatalf("restricted new oauth user GET /files expected 403 totp_setup_required, got %d %s", rec.Code, rec.Body.String())
+	}
+	st2 := decodeJSON(t, callDrive("POST", "/api/v1/totp/start", ck2FARestr, strings.NewReader(`{}`), jsonHdr))
+	cf2Rec := callDrive("POST", "/api/v1/totp/confirm", ck2FARestr, strings.NewReader(fmt.Sprintf(`{"code":%q}`, syntheticTOTPCode(t, st2.s("secret"), time.Now().Unix()/30))), jsonHdr)
+	if cf2Rec.Code != 200 {
+		t.Fatalf("new passwordless oauth user /totp/confirm expected 200, got %d %s", cf2Rec.Code, cf2Rec.Body.String())
+	}
+	ck2FAUp := cookieVal(cf2Rec, "drive")
+	if ck2FAUp == "" || ck2FAUp == ck2FARestr {
+		t.Fatal("expected rotated session cookie after oauth user completed mandatory 2FA setup")
+	}
+	if rec := callDrive("GET", "/api/v1/files", ck2FAUp, nil, nil); rec.Code != 200 {
+		t.Fatalf("upgraded oauth user GET /files expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 7. DELETE /api/v1/auth/pending cancels pending registration cleanly.
+	_, regCancel := runOAuth("code-cancel", "", "", "")
+	if regCancel == "" {
+		t.Fatal("missing oauth_reg cookie for cancel test")
+	}
+	if rec := callDrive("DELETE", "/api/v1/auth/pending", "", nil, map[string]string{"Cookie": "oauth_reg=" + regCancel}); rec.Code != 204 {
+		t.Fatalf("DELETE /auth/pending expected 204, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := callDrive("GET", "/api/v1/auth/pending", "", nil, map[string]string{"Cookie": "oauth_reg=" + regCancel}); rec.Code != 410 || decodeJSON(t, rec).s("code") != "oauth_register_expired" {
+		t.Fatalf("GET /auth/pending after cancel expected 410 oauth_register_expired, got %d %s", rec.Code, rec.Body.String())
+	}
+}

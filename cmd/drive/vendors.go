@@ -278,15 +278,19 @@ func (c *request) vendorOAuth(k, op string, v vendor) any {
 	scope := digest(k + "#" + v.Base + "#" + v.Client)
 	if op == "start" && c.method == "POST" {
 		bind := ""
+		inviteTok := strings.TrimSpace(c.data.s("invite"))
 		if c.data.b("bind") {
-			if c.role != "user" {
+			if inviteTok != "" || c.role != "user" {
 				deny()
 			}
 			c.recent()
 			bind = c.sid
+		} else if inviteTok != "" {
+			c.validateOAuthInviteStart(inviteTok)
 		}
 		state, nonce := id(), id()
-		c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,$2,$3,$4,now()+interval '5 minutes')", digest(state), scope, bind, nonce)
+		statePayload := seal(jsonStr(M{"nonce": nonce, "invite": inviteTok}))
+		c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,$2,$3,$4,now()+interval '5 minutes')", digest(state), scope, bind, statePayload)
 		c.set("oauth", state, 300)
 		return M{"url": v.authorize(k, redirect, state, nonce)}
 	}
@@ -306,11 +310,19 @@ func (c *request) vendorOAuth(k, op string, v vendor) any {
 		deny()
 	}
 	c.set("oauth", "", -1)
-	label, subject := c.vendorSubject(v, k, code, redirect, x.s("payload"))
+	nonce := x.s("payload")
+	inviteTok := ""
+	if raw := unseal(x.s("payload")); strings.HasPrefix(raw, "{") {
+		if pm, ok := decode([]byte(raw)).(map[string]any); ok {
+			nonce = M(pm).s("nonce")
+			inviteTok = M(pm).s("invite")
+		}
+	}
+	label, subject := c.vendorSubject(v, k, code, redirect, nonce)
 	if label == "wechat-union" {
 		scope = "wechat-union"
 	}
-	return c.identity(label, digest(scope+subject), bind)
+	return c.identity(label, digest(scope+subject), bind, inviteTok, "")
 }
 
 // A notification has its own signature, audience and replay check.

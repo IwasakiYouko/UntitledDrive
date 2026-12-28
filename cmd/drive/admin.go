@@ -169,9 +169,14 @@ func (c *request) admin(p []string) any {
 				result["readOnlyKeys"] = readOnly
 			}
 			if key == "providers" {
-				result["providerCatalog"] = providerCatalog(c.settings("providers").b("enabled"))
+				authCfg := c.settings("auth")
+				provEnabled := c.settings("providers").b("enabled")
+				result["providerCatalog"] = providerCatalog(provEnabled)
 				result["loopbackOnly"] = true
 				result["externalApproved"] = false
+				result["publicRegistration"] = authCfg.b("registration")
+				result["oauthAutoRegister"] = authCfg.b("oauthAutoRegister")
+				result["effectivePublicAutoRegister"] = provEnabled && authCfg.b("registration") && authCfg.b("oauthAutoRegister")
 			}
 			if key == "smtp" {
 				result["smtpStatus"] = c.smtpStatusPayload()
@@ -183,6 +188,9 @@ func (c *request) admin(p []string) any {
 				if raw, ok := result["values"].(map[string]any); ok {
 					if _, hasReq := raw["requireUserTotp"]; !hasReq {
 						raw["requireUserTotp"] = false
+					}
+					if _, hasAuto := raw["oauthAutoRegister"]; !hasAuto {
+						raw["oauthAutoRegister"] = false
 					}
 				}
 			}
@@ -261,6 +269,9 @@ func (c *request) admin(p []string) any {
 				if raw, ok := saved["values"].(map[string]any); ok {
 					if _, hasReq := raw["requireUserTotp"]; !hasReq {
 						raw["requireUserTotp"] = false
+					}
+					if _, hasAuto := raw["oauthAutoRegister"]; !hasAuto {
+						raw["oauthAutoRegister"] = false
 					}
 				}
 			}
@@ -543,11 +554,16 @@ func (c *request) validateSettings(section string, v M, existing M) M {
 		if v.n("adminIdle") < 10 || v.n("adminIdle") > 120 || v.n("defaultQuota") < 0 {
 			bad()
 		}
-		if v.has("requireAdminTotp") || v.has("forceAdminTotp") || v.has("requireAllTotp") {
+		if v.has("requireAdminTotp") || v.has("forceAdminTotp") || v.has("requireAllTotp") || v.has("allowAdminOAuth") || v.has("oauthAutoMerge") {
 			bad()
 		}
 		if v.has("requireUserTotp") {
 			if _, ok := v["requireUserTotp"].(bool); !ok {
+				bad()
+			}
+		}
+		if v.has("oauthAutoRegister") {
+			if _, ok := v["oauthAutoRegister"].(bool); !ok {
 				bad()
 			}
 		}
@@ -652,7 +668,7 @@ func (c *request) save(section string, v M, version int64) M {
 	oldVals := c.settings(section)
 	v = c.validateSettings(section, v, oldVals)
 	if section == "providers" && !v.b("enabled") {
-		c.rows("delete from sessions where method not in ('password','email','totp');delete from challenges where purpose='totp' and payload not in ('password','email','')")
+		c.rows("delete from sessions where method not in ('password','email','totp');delete from challenges where purpose='totp' and payload not in ('password','email','');delete from challenges where purpose='oauth-register'")
 		c.queueEvictNonLocalSessions("session_revoked")
 	}
 	if c.one("insert into history(section,actor,version,vals,after_vals,ip) select section,$2,version,vals,$4::jsonb,$5 from settings where section=$1 and version=$3 returning id", section, c.uid, version, jsonStr(v), c.auditIP()) == nil {
@@ -673,6 +689,9 @@ func (c *request) save(section string, v M, version int64) M {
 	if section == "auth" && oldVals.b("requireUserTotp") && !v.b("requireUserTotp") {
 		c.rows("delete from challenges where purpose='totp-setup'")
 		c.notifyRole("superadmin", "已关闭普通用户强制开启二次验证，此变更会降低账号防护；已开启验证器的用户设置与恢复码保持不变")
+	}
+	if section == "auth" && !oldVals.b("oauthAutoRegister") && v.b("oauthAutoRegister") {
+		c.notifyRole("superadmin", "已开启「第三方首次登录自动建号」（仅在公开注册与快捷登录同时开启时对未绑定普通用户生效；不自动合并已有账号，管理员仍仅限本地登录）")
 	}
 	if section == "audit" && v.n("retentionDays") < oldVals.n("retentionDays") {
 		c.notifyRole("superadmin",
