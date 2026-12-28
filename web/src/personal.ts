@@ -871,7 +871,7 @@ function spaceView(user:User,signal?:AbortSignal){
     link('查看大文件|Large files|大容量ファイル','large','outline'),
     link(labels.trash,'trash','outline'),
     cleanVersionsBtn,
-    reserved&&reserved>0?link('管理未完成上传|Manage unfinished uploads|未完了アップロードを管理','uploads','outline'):null
+    reserved&&reserved>0?link('查看本人未完成上传|View my unfinished uploads|自分の未完了アップロード','uploads','outline'):null
    )
   )
 
@@ -970,8 +970,8 @@ function spaceView(user:User,signal?:AbortSignal){
    hint('环形图与下方列表展示互斥的已计入配额构成（各有效文件分类合计等于当前有效文件，叠加历史版本与回收站等于已计入配额，无重复累计）；在途上传预占不混入环形图。点击每项「去清理」直接跳转对应视图。|The donut chart and accessible list show mutually exclusive slices of counted quota (active categories sum to active files, plus historical versions and trash = counted used, with zero double-counting). Upload reservations stay separate. Use Clean up on any row to jump directly to its view.|ドーナツグラフと一覧は重複のない容量内訳（有効ファイル分類＋履歴バージョン＋ゴミ箱＝使用済み）を表示します。アップロード予約は別枠です。各項目の「整理する」から該当画面へ移動できます。'),
    h('div','spaceDonutLayout',donutVisual,legendList),
    reserved&&reserved>0?h('div','envNotice stack',
-    h('p','wrap',`${t('另存在途上传预占|Additional in-flight upload reservations|別途アップロード予約')}：${size(reserved)}（${t('已从可用额度扣除，未计入上方已用环形图|deducted from available allowance, separate from counted used chart|利用可能残量から控除・上の使用済みグラフとは別枠')}）`),
-    row(link('管理未完成上传|Manage unfinished uploads|未完了アップロードを管理','uploads','outline'))
+    h('p','wrap',`${t('另存在途上传预占|Additional in-flight upload reservations|別途アップロード予約')}：${size(reserved)}${t('（已从可用额度扣除，未计入上方已用环形图；仅可取消由您本人发起的未完成上传，若包含他人向您共享文件夹发起的上传，将在其完成、取消或过期后释放）| (deducted from available allowance, separate from counted used chart; you can only cancel unfinished uploads started by your account—any uploads into folders you shared release once they finish, cancel, or expire)|（利用可能残量から控除・上の使用済みグラフとは別枠。ご自身が開始した未完了アップロードのみ中止でき、共有フォルダへの他者のアップロードは完了・中止・期限切れ後に解放されます）')}`),
+    row(link('查看本人未完成上传|View my unfinished uploads|自分の未完了アップロード','uploads','outline'))
    ):null
   )
 
@@ -1145,19 +1145,19 @@ function uploadsView(user:User,signal?:AbortSignal){
    }
    const summaryMetrics=spaceData?h('div','spaceMetrics',
     ...([
-     ['在途上传预占|Upload reservations|アップロード予約',fmtBytesOrUnknown(sReserved)],
-     ['当前可用额度|Available allowance|利用可能残量',fmtBytesOrUnknown(sAvail)],
-     ['已计入配额|Counted used|容量計上合計',`${fmtBytesOrUnknown(sUsed)} / ${fmtBytesOrUnknown(sQuota)}`]
+     ['本人配额在途预占|Reservations on your quota|ご自身の容量の予約',fmtBytesOrUnknown(sReserved)],
+     ['本人当前可用额度|Your available allowance|ご自身の利用可能残量',fmtBytesOrUnknown(sAvail)],
+     ['本人已计入配额|Your counted used|ご自身の容量計上合計',`${fmtBytesOrUnknown(sUsed)} / ${fmtBytesOrUnknown(sQuota)}`]
     ] as Array<[string,string]>).map(([lbl,val])=>h('div','spaceMetricCard stack',h('small','muted',t(lbl)),h('strong','wrap',val)))
    ):null
    const summaryCard=card(
     row(
-     h('strong','',t('未完成上传与预留空间|Unfinished uploads & reserved space|未完了アップロードと予約容量')),
+     h('strong','',t('由您发起的未完成上传|Unfinished uploads you started|ご自身が開始した未完了アップロード')),
      btn('刷新|Refresh|更新',()=>void fetchUploads(),'outline'),
      link(views.space,'space','outline')
     ),
     summaryMetrics,
-    hint('此处列出当前账号在服务端尚未过期且仍占预留的未完成上传。点击「取消上传」会向服务端请求终止该会话并释放预留空间，须待服务端确认后才会从列表移除并按真实返回更新空间用量；若取消未能确认，将保留该记录及操作入口，不影响网盘中已完成的文件。|Lists active unfinished uploads on the server that still hold reservations for this account. Clicking Cancel upload asks the server to terminate the session and release its reservation; items are removed and space usage refreshes only after server confirmation. Unconfirmed failures keep the item and controls intact without affecting completed files.|このアカウントでサーバー上に残っている未完了アップロードを表示します。「アップロードを中止」はサーバーへ中止を要求し、サーバー確認後にのみ一覧から削除して容量を再取得します。確認できない場合は項目と操作を残します（完了済みファイルには影響しません）。')
+    hint('此处仅列出由您发起且尚未过期的未完成上传（不含他人向您共享文件夹发起的上传）。任务大小计入目标文件夹所有者的预留配额：上传至本人目录时取消会释放本人预留；上传至他人共享文件夹时，预留计入该文件夹所有者，取消不会增加您的个人可用额度。须经服务端确认后才会从列表移除并按真实返回刷新空间用量；若未能确认，将保留该记录及操作入口，不影响已完成的文件。|Lists only unfinished uploads started by your account that have not expired (uploads started by others in folders you shared are not shown and cannot be cancelled here). Each upload’s size reserves quota on the destination folder’s owner: cancelling releases your own reservation only for your own folders, whereas uploads to another user’s shared folder reserve that owner’s quota and cancelling them will not increase your personal available allowance. Items are removed and space usage refreshes only after server confirmation; unconfirmed failures keep the item and controls intact without affecting completed files.|ご自身が開始した未期限切れの未完了アップロードのみを表示します（共有フォルダへ他者が開始したアップロードは表示されず、ここから中止できません）。各タスクのサイズは保存先フォルダ所有者の予約容量に計上されるため、ご自身のフォルダ宛てでない場合（他者の共有フォルダへのアップロード）は中止してもご自身の利用可能残量は増えません。サーバー確認後にのみ一覧から削除して容量を再取得し、未確認の失敗時は項目と操作を残します（完了済みファイルには影響しません）。')
    )
    if(!items.length){
     const emptyKids:Child[]=[
@@ -1165,7 +1165,7 @@ function uploadsView(user:User,signal?:AbortSignal){
      card(
       hint('当前没有由您发起的未完成上传。|No unfinished uploads started by your account.|現在、未完了のアップロードはありません。'),
       sReserved&&sReserved>0
-       ?h('p','envNotice wrap',`${t('当前个人配额仍有在途上传预占|Your quota still has in-flight upload reservations|現在の容量には別途アップロード予約が残っています')}：${size(sReserved)}（${t('可能来自其他进行中的上传会话或共享目录上传，待其完成、取消或过期后自动释放|may come from another active upload session or shared folder upload; released when it finishes, cancels, or expires|他の進行中セッションや共有フォルダのアップロードによるもので、完了・中止・期限切れ後に解放されます')}）。`)
+       ?h('p','envNotice wrap',`${t('当前您的个人配额仍有在途上传预占|Your personal quota still has in-flight upload reservations|ご自身の容量には別途アップロード予約が残っています')}：${size(sReserved)}${t('（可能来自他人向您共享文件夹发起的上传或其他尚未结束的会话；此处不显示他人任务且无法代为取消，待其完成、取消或过期后自动释放）。| (which may come from uploads into folders you shared or other active sessions; others’ uploads are not shown and cannot be cancelled here, and release once finished, cancelled, or expired).|（共有フォルダへの他者のアップロードや他の進行中セッションによる場合があります。他者のタスクは表示されず中止もできませんが、完了・中止・期限切れ後に自動解放されます）。')}`)
        :null
      )
     ]
@@ -1180,13 +1180,13 @@ function uploadsView(user:User,signal?:AbortSignal){
     errBox.setAttribute('role','alert')
     errBox.hidden=true
     const meta=h('div','row poolFacts',
-     hint(`${t('预留大小|Reserved size|予約サイズ')}：${size(total)}`),
+     hint(`${t('任务大小|Upload size|アップロードサイズ')}：${size(total)}`),
      hint(`${t('服务端已收|Server received|サーバー受信済み')}：${size(off)}`),
      r.expires?hint(`${t(labels.expires)}：${date(String(r.expires))}`):null,
      hint(`${t(labels.tus)}：${t(r.tus?'是|Yes|はい':'否|No|いいえ')}`)
     )
     const cancelLabel='取消上传|Cancel upload|アップロードを中止'
-    const cancelDetails=`${String(r.name||r.id)}（${size(total)}）— ${t('将向服务端请求取消该未完成上传并释放其占用的预留空间（不影响网盘中已完成的文件）；须经服务端确认后才会从列表移除。|Requests server cancellation for this unfinished upload to release its reserved space (completed files are unaffected). It will be removed only after server confirmation.|サーバーへ中止を要求し、予約容量を解放します（完了済みファイルには影響しません）。サーバー確認後に一覧から削除されます。')}`
+    const cancelDetails=`${String(r.name||r.id)} (${size(total)}) — ${t('将向服务端请求取消该未完成上传，并按服务端规则释放目标文件夹所有者对应的预留配额（仅当目标为本人目录时会释放您的个人预留；上传至他人共享文件夹时不会增加您的个人可用额度，且不影响已完成的文件）；须经服务端确认后才会从列表移除。|Requests server cancellation for this unfinished upload and releases the reservation on the destination folder owner’s quota (this increases your personal available space only when uploading to your own folder; uploads to another user’s shared folder do not change your personal allowance, and completed files are unaffected). Removed only after server confirmation.|サーバーへこの未完了アップロードの中止を要求し、保存先フォルダ所有者の予約容量を解放します（ご自身のフォルダ宛ての場合のみご自身の予約が解放され、他者の共有フォルダへのアップロードを中止してもご自身の利用可能残量は増えません。完了済みファイルには影響しません）。サーバー確認後に一覧から削除されます。')}`
     const ops=row(
      canResume(r)&&btn('选择原文件并继续|Select original and resume|元のファイルで再開',()=>resumeTransfer(r),'outline'),
      btn(cancelLabel,()=>ask('取消未完成上传|Cancel unfinished upload|未完了アップロードを中止',cancelDetails,async()=>{
