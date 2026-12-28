@@ -10131,7 +10131,7 @@ func TestBundleQueueDisconnectHandoffAuthAndPublic(t *testing.T) {
 				return
 			}
 			if cookie != "" {
-				req.Header.Set("Cookie", cookie)
+				req.AddCookie(&http.Cookie{Name: "drive", Value: cookie})
 			}
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
@@ -10150,7 +10150,7 @@ func TestBundleQueueDisconnectHandoffAuthAndPublic(t *testing.T) {
 			t.Fatal(err)
 		}
 		if cookie != "" {
-			req.Header.Set("Cookie", cookie)
+			req.AddCookie(&http.Cookie{Name: "drive", Value: cookie})
 		}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -10179,7 +10179,7 @@ func TestBundleQueueDisconnectHandoffAuthAndPublic(t *testing.T) {
 		bundleMu.Unlock()
 		t.Fatalf("bundle state mismatch: got active=%d queued=%d, want active=%d queued=%d", a, q, wantActive, wantQueued)
 	}
-	waitSSE := func(ch <-chan sseEvent, want string) M {
+	waitSSE := func(ch <-chan testSSEFrame, want string) M {
 		deadline := time.After(4 * time.Second)
 		for {
 			select {
@@ -10316,7 +10316,7 @@ func TestBundleQueueDisconnectHandoffAuthAndPublic(t *testing.T) {
 		t.Fatalf("disconnected queued public direct GET lC must charge 0 downloads & 0 visits, got dl=%d vis=%d", dlC, visC)
 	}
 	// Drain queue position updates on u3 and lD until they reflect 1/2 and 2/2.
-	waitPos := func(ch <-chan sseEvent, wantPos, wantLen int64, label string) {
+	waitPos := func(ch <-chan testSSEFrame, wantPos, wantLen int64, label string) {
 		deadline := time.After(4 * time.Second)
 		for {
 			select {
