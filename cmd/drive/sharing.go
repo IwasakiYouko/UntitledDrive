@@ -886,6 +886,7 @@ func (c *request) public(p []string) any {
 		deny()
 	}
 	if l.s("password") != "" && (c.one("select subject from challenges where digest=$1 and purpose='unlock' and subject=$2 and expires>now()", digest(c.cookie("link")), l.s("id")) == nil) {
+		c.w.Header().Set("X-Playback-Error", "password_required")
 		fail(403, "password_required", "请输入分享密码")
 	}
 	if c.q("entry") != "" {

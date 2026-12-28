@@ -35,6 +35,7 @@ func (c *request) playback(f M, op string) (bool, any) {
 	if token != "" {
 		var claim M
 		if json.Unmarshal([]byte(unseal(token)), &claim) != nil || claim.s("file") != f.s("id") || claim.s("blob") != f.s("blob") || claim.s("principal") != principal || claim.s("mode") != mode || claim.n("expires") <= time.Now().Unix() {
+			c.w.Header().Set("X-Playback-Error", "ticket_expired")
 			fail(403, "ticket_expired", "播放凭证已失效")
 		}
 	}
@@ -42,6 +43,7 @@ func (c *request) playback(f M, op string) (bool, any) {
 		return false, nil
 	}
 	if token == "" {
+		c.w.Header().Set("X-Playback-Error", "ticket_expired")
 		fail(403, "ticket_expired", "缺少播放凭证")
 	}
 	c.checkPool("default", true)

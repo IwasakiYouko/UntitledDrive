@@ -413,15 +413,15 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   status.replaceChildren(h('p','wrap',reason),...(actions.length?[h('div','row mediaActions',...actions)]:[]))
  }
 
- async function fetchTicket(signal:AbortSignal){
-  const r=await response(param(src('playback'),'mode','hls').slice(base.length),'GET',undefined,{},signal)
+ async function fetchTicket(mode:string,signal:AbortSignal){
+  const r=await response(param(src('playback'),'mode',mode).slice(base.length),'GET',undefined,{},signal)
   const ticket=await r.json()
   const lifetime=Date.parse(ticket.expiresAt)-Date.now()
   if(!Number.isFinite(lifetime)||lifetime<60000)throw Error(t('播放凭证已过期，请检查设备时间。|Playback ticket expired. Check your clock.|再生チケットの期限切れです。時刻を確認してください。'))
   const effective=Math.min(lifetime,600000)
-  const expectedPath=new URL(param(src('preview'),'mode','hls'),location.origin).pathname
+  const expectedPath=new URL(param(src('preview'),'mode',mode),location.origin).pathname
   const stream=new URL(ticket.url,location.origin)
-  if(stream.origin!==location.origin||stream.pathname!==expectedPath||!stream.searchParams.has('ticket'))throw Error(t('无法取得播放凭证|Missing playback ticket|再生チケットがありません'))
+  if(stream.origin!==location.origin||stream.pathname!==expectedPath||!stream.searchParams.has('ticket')||(stream.searchParams.get('mode')||'')!==mode)throw Error(t('无法取得播放凭证|Missing playback ticket|再生チケットがありません'))
   const lead=Math.max(30000,Math.min(120000,Math.floor(effective*0.2)))+Math.floor(Math.random()*10000)
   const now=Date.now()
   return {
@@ -433,12 +433,12 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
 
  const scheduleRenew=()=>{
   clearRenewTimer()
-  if(disposed||revoked||renewing||modes.value!=='hls'||!expires||!nextRenewAt||player.paused||player.ended||!player.isConnected)return
+  if(disposed||revoked||renewing||!expires||!nextRenewAt||player.paused||player.ended||!player.isConnected)return
   const wait=Math.max(1000,nextRenewAt-Date.now())
   const version=sequence
   renewTimer=window.setTimeout(()=>{
    renewTimer=0
-   if(disposed||revoked||renewing||version!==sequence||modes.value!=='hls'||!expires||!nextRenewAt||player.paused||player.ended||!player.isConnected)return
+   if(disposed||revoked||renewing||version!==sequence||!expires||!nextRenewAt||player.paused||player.ended||!player.isConnected)return
    if(Date.now()<nextRenewAt){scheduleRenew();return}
    void renewTicket(false)
   },wait)
@@ -470,6 +470,19 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   }catch(e){
    if(disposed||version!==sequence||authCtrl!==ctrl||ctrl.signal.aborted||currentUrl!==expected)return
    if(isAuthLoss(e)){stopOnAuthLoss(e);return}
+   if(e instanceof ApiError&&e.status===403&&e.code==='ticket_expired'){
+    if(ticketErrorRetries<1){
+     ticketErrorRetries++
+     if(renewing){if(!player.paused)resumeAfterRenew=true;return}
+     void renewTicket(!player.paused)
+     return
+    }
+    nextRenewAt=0
+    clearRenewTimer()
+    player.pause()
+    renderFailure(t('播放凭证连续失效，请检查设备时间后重试。|Playback ticket keeps expiring. Check your clock and retry.|再生チケットの失効が続いています。時刻を確認して再試行してください。'),modes.value,()=>void start())
+    return
+   }
    if(!player.paused&&!player.ended)scheduleAuthRecheck()
   }finally{
    if(authCtrl===ctrl)authCtrl=null
@@ -497,7 +510,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     httpFailed=true
     if(disposed||version!==sequence||currentUrl!==expectedUrl||ctrl?.signal.aborted)return
     if(isAuthLoss(e)){stopOnAuthLoss(e);return}
-    if(mode==='hls'&&e instanceof ApiError&&e.status===403&&e.code==='ticket_expired'){
+    if(e instanceof ApiError&&e.status===403&&e.code==='ticket_expired'){
      if(ticketErrorRetries<1){
       ticketErrorRetries++
       if(renewing){if(!player.paused)resumeAfterRenew=true;return}
@@ -605,18 +618,20 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     }
    }
    if(!disposed&&!revoked&&version===sequence&&currentUrl===expectedUrl){
-    if(mode==='hls'){nextRenewAt=0;clearRenewTimer();player.pause()}
+    nextRenewAt=0;clearRenewTimer();player.pause()
     renderFailure(reason,mode,restart,preferred,allowRetry)
    }
   }
  }
 
  async function renewTicket(fromResume:boolean){
-  if(disposed||revoked||modes.value!=='hls'||starting||renewing||!player.isConnected)return
+  if(disposed||revoked||starting||renewing||!player.isConnected)return
   const version=sequence
+  const activeMode=modes.value
   renewing=true
   renewBlocking=fromResume
   clearRenewTimer()
+  clearAuthTimer()
   const ctrl=new AbortController()
   renewCtrl=ctrl
   if(fromResume){
@@ -625,8 +640,8 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    setStatusText(t('正在续签播放凭证…|Renewing playback ticket…|再生チケットを更新中…'))
   }
   try{
-   const next=await fetchTicket(ctrl.signal)
-   if(disposed||revoked||version!==sequence||renewCtrl!==ctrl||ctrl.signal.aborted||modes.value!=='hls')return
+   const next=await fetchTicket(activeMode,ctrl.signal)
+   if(disposed||revoked||version!==sequence||renewCtrl!==ctrl||ctrl.signal.aborted||modes.value!==activeMode)return
    if(Number.isFinite(player.currentTime)&&player.currentTime>0)resumeTime=player.currentTime
    const rate=player.playbackRate
    const shouldPlay=fromResume||resumeAfterRenew||(!player.paused&&!player.ended)
@@ -650,8 +665,11 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     if(disposed||revoked||version!==sequence||currentUrl!==expectedUrl)return
     ticketErrorRetries=0
     renewFailures=0
+    loadedOnce=true
+    lastAuthCheck=Date.now()
+    if(activeMode!=='hls')scheduleAuthRecheck()
    }
-   attachError(version,'hls',0,()=>void start())
+   attachError(version,activeMode,0,()=>void start())
    player.src=currentUrl
    if(shouldPlay)void player.play().catch(()=>{})
    else scheduleRenew()
@@ -675,7 +693,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    renewing=false
    renewBlocking=false
    player.pause()
-   renderFailure(message(e),'hls',()=>void start(),['remux','audio-track','transcode','audio'])
+   renderFailure(message(e),activeMode,()=>void start(),activeMode==='hls'?['remux','audio-track','transcode','audio']:undefined)
   }finally{
    if(renewCtrl===ctrl){
     renewCtrl=null
@@ -699,13 +717,6 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  }
  const onPlay=()=>{
   if(disposed||revoked){player.pause();return}
-  if(modes.value!=='hls'){
-   if(loadedOnce&&currentUrl){
-    if(Date.now()-lastAuthCheck>=5000)void runAuthRecheck()
-    else scheduleAuthRecheck()
-   }
-   return
-  }
   if(starting){player.pause();return}
   if(renewing){resumeAfterRenew=true;return}
   const now=Date.now()
@@ -724,6 +735,10 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    return
   }
   scheduleRenew()
+  if(modes.value!=='hls'&&loadedOnce&&currentUrl){
+   if(Date.now()-lastAuthCheck>=5000)void runAuthRecheck()
+   else scheduleAuthRecheck()
+  }
  }
  const onEnded=()=>{
   clearRenewTimer()
@@ -739,7 +754,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    if(resumeTime>=5)resumePromptHandled=true
    flushResume(false)
   }
-  if(!disposed&&!revoked&&!starting&&!renewing&&modes.value==='hls'&&expires&&nextRenewAt&&Date.now()>=nextRenewAt&&!player.paused&&!player.ended&&player.isConnected){
+  if(!disposed&&!revoked&&!starting&&!renewing&&expires&&nextRenewAt&&Date.now()>=nextRenewAt&&!player.paused&&!player.ended&&player.isConnected){
    void renewTicket(false)
   }
  }
@@ -791,20 +806,15 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   const rate=player.playbackRate
   player.pause();player.onerror=null;player.onloadedmetadata=null;player.onloadeddata=null
   setStatusText(notice||t('正在准备播放…|Preparing playback…|再生準備中…'))
-  let url=param(src('preview'),'mode',mode)
   const restart=()=>void start()
   try{
-   if(mode==='hls'){
-    starting=true
-    const ticket=await fetchTicket(ctrl.signal)
-    if(disposed||revoked||version!==sequence||runCtrl!==ctrl||ctrl.signal.aborted)return
-    starting=false
-    url=ticket.url
-    expires=ticket.expires
-    nextRenewAt=ticket.renewAt
-   }
+   starting=true
+   const ticket=await fetchTicket(mode,ctrl.signal)
    if(disposed||revoked||version!==sequence||runCtrl!==ctrl||ctrl.signal.aborted)return
-   currentUrl=url
+   starting=false
+   expires=ticket.expires
+   nextRenewAt=ticket.renewAt
+   currentUrl=ticket.url
    const expectedUrl=currentUrl
    player.onloadedmetadata=()=>{
     if(disposed||revoked||version!==sequence||currentUrl!==expectedUrl)return
@@ -817,7 +827,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     }else{
      status.replaceChildren()
     }
-    if(mode==='hls')scheduleRenew()
+    scheduleRenew()
    }
    player.onloadeddata=()=>{
     if(disposed||revoked||version!==sequence||currentUrl!==expectedUrl)return
@@ -829,7 +839,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    }
    attachError(version,mode,attempt,restart)
    player.src=currentUrl
-   if(mode==='hls')void player.play().catch(()=>{})
+   void player.play().catch(()=>{})
   }catch(e){
    if(runCtrl===ctrl)starting=false
    if(disposed||version!==sequence||runCtrl!==ctrl||ctrl.signal.aborted)return

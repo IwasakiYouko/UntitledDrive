@@ -53,9 +53,11 @@ export async function response(path:string,method='GET',body?:unknown,headers:Re
   const r=await fetch(url,{method,headers,signal,body:binary?body:JSON.stringify(body),credentials:'same-origin',cache:'no-store'})
   if(!r.ok){
     if(r.status===401 && !/^\/(login|me$|setup|reauth|public|register|email|reset)/.test(path)) window.dispatchEvent(new Event('expired'))
-    const data=await r.json().catch(()=>({}))
-    if(data?.code==='reauth')window.dispatchEvent(new Event('reauth'))
-    throw new ApiError(r.status,data||{},r.headers.get('Retry-After'))
+    const raw=await r.json().catch(()=>({}))
+    const data=raw&&typeof raw==='object'?raw:{}
+    if(!data.code){const pbErr=r.headers.get('X-Playback-Error');if(pbErr)data.code=pbErr}
+    if(data.code==='reauth')window.dispatchEvent(new Event('reauth'))
+    throw new ApiError(r.status,data,r.headers.get('Retry-After'))
   }
   return r
 }

@@ -6419,3 +6419,134 @@ func TestLegacyEmptyTargetTranscodeSlotAccounting(t *testing.T) {
 		}
 	}
 }
+
+func TestNonHLSPlaybackSignedTicketAndHeadErrors(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieA := seedUserSession(d, "pb-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "pb-b", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	folderRec := callDrive("POST", "/api/v1/folders", cookieA, strings.NewReader(`{"parentId":"","name":"Videos"}`), jsonHdr)
+	if folderRec.Code != 200 {
+		t.Fatalf("mkdir failed: %d %s", folderRec.Code, folderRec.Body.String())
+	}
+	folderID := decodeJSON(t, folderRec).s("id")
+	upload := func(name string, data []byte, overwrite bool) M {
+		b, ct := multipartBody(t, folderID, name, data)
+		u := "/api/v1/files"
+		if overwrite {
+			u += "?conflict=overwrite"
+		}
+		rec := callDrive("POST", u, cookieA, b, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s failed: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+
+	v1Data := []byte("0123456789abcdef-direct-mp4-v1-bytes")
+	v1 := upload("demo.mp4", v1Data, false)
+	fileID, v1ID := v1.s("id"), v1.s("versionId")
+	d.rows("insert into shares(id,file,uid,permission) values('sh-nonhls',$1,(select id from users where username='pb-b'),'read')", folderID)
+
+	// 1. Direct Range playback (mode="") issues 10-minute signed ticket URL and validates GET Range + HEAD.
+	pbDirect := callDrive("GET", "/api/v1/files/"+fileID+"/playback", cookieB, nil, nil)
+	if pbDirect.Code != 200 {
+		t.Fatalf("direct playback ticket expected 200, got %d %s", pbDirect.Code, pbDirect.Body.String())
+	}
+	directURL := decodeJSON(t, pbDirect).s("url")
+	if !strings.HasPrefix(directURL, "/api/v1/files/"+fileID+"/preview?") || !strings.Contains(directURL, "ticket=") || strings.Contains(directURL, "mode=") {
+		t.Fatalf("unexpected direct signed playback URL: %q", directURL)
+	}
+	rangeRec := callDrive("GET", directURL, cookieB, nil, map[string]string{"Range": "bytes=0-15"})
+	if rangeRec.Code != 206 || rangeRec.Body.String() != "0123456789abcdef" {
+		t.Fatalf("signed direct Range expected 206 first 16 bytes, got %d %q", rangeRec.Code, rangeRec.Body.String())
+	}
+	if headOK := callDrive("HEAD", directURL, cookieB, nil, nil); headOK.Code != 200 {
+		t.Fatalf("signed direct HEAD expected 200, got %d", headOK.Code)
+	}
+
+	// 2. Explicit mode=remux + cached derivative works with signed ticket and rejects cross-mode/cross-user/expired on GET and HEAD with X-Playback-Error.
+	v1Hash := d.one("select hash from tree where id=$1", fileID).s("hash")
+	remuxKey := digest(v1Hash + "remux" + d.settings("media").s("height") + ".mp4")
+	must(os.MkdirAll(derivatives(), 0700))
+	must(os.WriteFile(filepath.Join(derivatives(), remuxKey+".mp4"), []byte("synthetic-remux-mp4-v1"), 0600))
+
+	pbRemux := callDrive("GET", "/api/v1/files/"+fileID+"/playback?mode=remux&versionId="+url.QueryEscape(v1ID), cookieB, nil, nil)
+	if pbRemux.Code != 200 {
+		t.Fatalf("remux playback ticket expected 200, got %d %s", pbRemux.Code, pbRemux.Body.String())
+	}
+	remuxURL := decodeJSON(t, pbRemux).s("url")
+	if !strings.Contains(remuxURL, "mode=remux") || !strings.Contains(remuxURL, "versionId="+v1ID) || !strings.Contains(remuxURL, "ticket=") {
+		t.Fatalf("remux signed URL must preserve mode & versionId: %q", remuxURL)
+	}
+	if got := callDrive("GET", remuxURL, cookieB, nil, nil); got.Code != 200 || got.Body.String() != "synthetic-remux-mp4-v1" {
+		t.Fatalf("signed remux GET expected 200 cached mp4, got %d %q", got.Code, got.Body.String())
+	}
+	// Cross-user ticket rejected on HEAD with X-Playback-Error: ticket_expired.
+	if crossHead := callDrive("HEAD", remuxURL, cookieA, nil, nil); crossHead.Code != 403 || crossHead.Header().Get("X-Playback-Error") != "ticket_expired" {
+		t.Fatalf("cross-user HEAD expected 403 X-Playback-Error=ticket_expired, got %d %q", crossHead.Code, crossHead.Header().Get("X-Playback-Error"))
+	}
+	// Cross-mode misuse (remux ticket used on mode=audio) rejected on HEAD with X-Playback-Error: ticket_expired.
+	wrongModeURL := strings.Replace(remuxURL, "mode=remux", "mode=audio", 1)
+	if wrongHead := callDrive("HEAD", wrongModeURL, cookieB, nil, nil); wrongHead.Code != 403 || wrongHead.Header().Get("X-Playback-Error") != "ticket_expired" {
+		t.Fatalf("cross-mode HEAD expected 403 X-Playback-Error=ticket_expired, got %d %q", wrongHead.Code, wrongHead.Header().Get("X-Playback-Error"))
+	}
+
+	// 3. Overwriting file invalidates current-version direct ticket (blob mismatch -> 403 ticket_expired on HEAD),
+	// while explicit ?versionId=v1 ticket stays valid until share revocation.
+	_ = upload("demo.mp4", []byte("0123456789abcdef-direct-mp4-v2-updated"), true)
+	if staleHead := callDrive("HEAD", directURL, cookieB, nil, nil); staleHead.Code != 403 || staleHead.Header().Get("X-Playback-Error") != "ticket_expired" {
+		t.Fatalf("current-version ticket after overwrite expected 403 X-Playback-Error=ticket_expired, got %d %q", staleHead.Code, staleHead.Header().Get("X-Playback-Error"))
+	}
+	if histHead := callDrive("HEAD", remuxURL, cookieB, nil, nil); histHead.Code != 200 {
+		t.Fatalf("explicit historical version ticket must stay valid after overwrite, got %d", histHead.Code)
+	}
+
+	// 4. Revoking share immediately returns 404 on renewal and signed HEAD/GET.
+	d.rows("delete from shares where id='sh-nonhls'")
+	if revPb := callDrive("GET", "/api/v1/files/"+fileID+"/playback?mode=remux", cookieB, nil, nil); revPb.Code != 404 {
+		t.Fatalf("revoked share playback renewal expected 404, got %d", revPb.Code)
+	}
+	if revHead := callDrive("HEAD", remuxURL, cookieB, nil, nil); revHead.Code != 404 {
+		t.Fatalf("revoked share signed HEAD expected 404, got %d", revHead.Code)
+	}
+
+	// 5. Public password-protected share non-HLS signed playback does not charge maxDownloads,
+	// and expired unlock returns 403 with X-Playback-Error: password_required on HEAD.
+	linkRec := callDrive("POST", "/api/v1/links", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"password":"pass-1234","maxDownloads":1}`, fileID)), jsonHdr)
+	if linkRec.Code != 200 {
+		t.Fatalf("create password link expected 200, got %d %s", linkRec.Code, linkRec.Body.String())
+	}
+	lk := decodeJSON(t, linkRec)
+	tok, lkID := lk.s("token"), lk.s("id")
+	unlockRec := callDrive("POST", "/api/v1/public/"+tok+"/unlock", "", strings.NewReader(`{"password":"pass-1234"}`), jsonHdr)
+	if unlockRec.Code != 204 {
+		t.Fatalf("unlock share expected 204, got %d %s", unlockRec.Code, unlockRec.Body.String())
+	}
+	var linkCookie string
+	for _, ck := range unlockRec.Result().Cookies() {
+		if ck.Name == "link" {
+			linkCookie = ck.Name + "=" + ck.Value
+		}
+	}
+	if linkCookie == "" {
+		t.Fatal("missing link unlock cookie")
+	}
+	pubPb := callDrive("GET", "/api/v1/public/"+tok+"/playback?fileId="+url.QueryEscape(fileID), "", nil, map[string]string{"Cookie": linkCookie})
+	if pubPb.Code != 200 {
+		t.Fatalf("public non-HLS playback ticket expected 200, got %d %s", pubPb.Code, pubPb.Body.String())
+	}
+	pubURL := decodeJSON(t, pubPb).s("url")
+	if d.one("select downloads from links where id=$1", lkID).n("downloads") != 0 {
+		t.Fatal("GET /public/{token}/playback must not consume maxDownloads")
+	}
+	if pubHead := callDrive("HEAD", pubURL, "", nil, map[string]string{"Cookie": linkCookie}); pubHead.Code != 200 {
+		t.Fatalf("public signed HEAD expected 200, got %d", pubHead.Code)
+	}
+	// Expire password unlock challenge -> HEAD must surface X-Playback-Error: password_required for non-HLS recheck.
+	d.rows("update challenges set expires=now()-interval '1 minute' where purpose='unlock' and subject=$1", lkID)
+	if expUnlockHead := callDrive("HEAD", pubURL, "", nil, map[string]string{"Cookie": linkCookie}); expUnlockHead.Code != 403 || expUnlockHead.Header().Get("X-Playback-Error") != "password_required" {
+		t.Fatalf("expired share unlock HEAD expected 403 X-Playback-Error=password_required, got %d %q", expUnlockHead.Code, expUnlockHead.Header().Get("X-Playback-Error"))
+	}
+}
