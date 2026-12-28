@@ -2,10 +2,13 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -384,44 +387,88 @@ func TestUserSpaceQuotaHistoricalVersionsSyncAnd507Guidance(t *testing.T) {
 	}
 
 	// 1. Create 7 distinct versioned files (proves topVersionedFiles limit > 5, up to 20) + 1 trashed file.
-	var recentFileID, recentOldVerID string
-	var mainFileID, mainOldVerID string
+	// Coalesce independent v1 uploads and v2 overwrites through production smallBatcher to avoid sequential fsync stalls.
+	type batchUp struct {
+		name     string
+		payload  []byte
+		conflict string
+	}
+	runBatch := func(jobs []batchUp) []M {
+		t.Helper()
+		type prep struct {
+			target string
+			body   *bytes.Buffer
+			ct     string
+			job    batchUp
+		}
+		preps := make([]prep, len(jobs))
+		for idx, j := range jobs {
+			body, ct := multipartBody(t, "", j.name, j.payload)
+			target := "/api/v1/files"
+			if j.conflict != "" {
+				target += "?conflict=" + j.conflict
+			}
+			preps[idx] = prep{target: target, body: body, ct: ct, job: j}
+		}
+		recs := make([]*httptest.ResponseRecorder, len(preps))
+		var wg sync.WaitGroup
+		for idx := range preps {
+			wg.Add(1)
+			go func(k int) {
+				defer wg.Done()
+				p := preps[k]
+				recs[k] = callDrive("POST", p.target, cookieA, p.body, map[string]string{"Content-Type": p.ct})
+			}(idx)
+		}
+		wg.Wait()
+		out := make([]M, len(recs))
+		for idx, rec := range recs {
+			if rec.Code != 200 {
+				j := preps[idx].job
+				t.Fatalf("upload %s (%s): %d %s", j.name, j.conflict, rec.Code, rec.Body.String())
+			}
+			out[idx] = decodeJSON(t, rec)
+		}
+		return out
+	}
+	trashPayload := []byte(strings.Repeat("t", 1234))
+	v1Jobs := make([]batchUp, 0, 8)
+	v2Jobs := make([]batchUp, 0, 7)
 	var expectedActive, expectedVersions int64
 	for i := 1; i <= 7; i++ {
 		name := fmt.Sprintf("ver-doc-%d.txt", i)
 		p1 := []byte(strings.Repeat("a", 100*i))
 		p2 := []byte(strings.Repeat("b", 200*i))
-		f := upload(cookieA, "", name, p1, "")
-		fUp := upload(cookieA, "", name, p2, "overwrite")
+		v1Jobs = append(v1Jobs, batchUp{name: name, payload: p1})
+		v2Jobs = append(v2Jobs, batchUp{name: name, payload: p2, conflict: "overwrite"})
 		expectedVersions += int64(len(p1))
 		expectedActive += int64(len(p2))
-		if i == 6 {
-			recentFileID = f.s("id")
-			recentOldVerID = d.one("select id from versions where file=$1 order by seq asc limit 1", recentFileID).s("id")
-		}
-		if i == 7 {
-			mainFileID = f.s("id")
-			// Add a 3rd version so mainFile has 2 historical versions; backdate all 3 past versionDays=7.
-			p3 := []byte(strings.Repeat("c", 500))
-			upload(cookieA, "", name, p3, "overwrite")
-			expectedVersions += int64(len(p2))
-			expectedActive = expectedActive - int64(len(p2)) + int64(len(p3))
-			_ = fUp
-			vers := d.rows("select id from versions where file=$1 order by seq asc", mainFileID)
-			mainOldVerID = vers[0].s("id")
-			d.rows("update versions set created=now()-interval '20 days' where id=$1", vers[0].s("id"))
-			d.rows("update versions set created=now()-interval '15 days' where id=$1", vers[1].s("id"))
-			d.rows("update versions set created=now()-interval '10 days' where id=$1", vers[2].s("id"))
-		}
 	}
+	v1Jobs = append(v1Jobs, batchUp{name: "to-trash.txt", payload: trashPayload})
+	v1Res := runBatch(v1Jobs)
+	_ = runBatch(v2Jobs)
+	fTrash := v1Res[7]
+
+	recentFileID := v1Res[5].s("id")
+	recentOldVerID := d.one("select id from versions where file=$1 order by seq asc limit 1", recentFileID).s("id")
+	mainFileID := v1Res[6].s("id")
+	// Add a 3rd version so mainFile has 2 historical versions; backdate all 3 past versionDays=7.
+	p3 := []byte(strings.Repeat("c", 500))
+	upload(cookieA, "", "ver-doc-7.txt", p3, "overwrite")
+	expectedVersions += 1400
+	expectedActive = expectedActive - 1400 + int64(len(p3))
+	vers := d.rows("select id from versions where file=$1 order by seq asc", mainFileID)
+	mainOldVerID := vers[0].s("id")
+	d.rows("update versions set created=now()-interval '20 days' where id=$1", vers[0].s("id"))
+	d.rows("update versions set created=now()-interval '15 days' where id=$1", vers[1].s("id"))
+	d.rows("update versions set created=now()-interval '10 days' where id=$1", vers[2].s("id"))
+
 	// Run maintenance: expired-but-retained versions stay intact and MUST remain visible in /space & /me.
 	d.rows("begin")
 	d.runStorageMaintenance()
 	d.rows("commit")
 
 	// Soft-delete one separate file into Trash.
-	trashPayload := []byte(strings.Repeat("t", 1234))
-	fTrash := upload(cookieA, "", "to-trash.txt", trashPayload, "")
 	if r := callDrive("DELETE", "/api/v1/files/"+fTrash.s("id"), cookieA, nil, nil); r.Code != 204 {
 		t.Fatalf("soft-delete to-trash.txt: %d %s", r.Code, r.Body.String())
 	}

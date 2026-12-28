@@ -2129,7 +2129,27 @@ function usersPanel(signal?:AbortSignal){
    }
   }
  }
- const markCurrentUser=(uid:string)=>{activeAdminUserId=uid;syncCurrentUser()}
+ const markCurrentUser=(uid:string)=>{
+  if(openUserId&&openUserId!==uid){
+   let targetCard:HTMLElement|null=null
+   for(const el of table.children){
+    if(el instanceof HTMLElement&&el.dataset.userId===uid){targetCard=el;break}
+   }
+   const scrollHost=box.closest<HTMLElement>('.scroll')
+   const beforeTop=targetCard?targetCard.getBoundingClientRect().top:0
+   for(const other of table.querySelectorAll<HTMLDetailsElement>('.userDetails[open]')){
+    const ownerCard=other.closest<HTMLElement>('.userCard')
+    if(ownerCard?.dataset.userId!==uid){other.dataset.autoClose='1';other.open=false}
+   }
+   if(scrollHost&&targetCard){
+    const delta=targetCard.getBoundingClientRect().top-beforeTop
+    if(Math.abs(delta)>1)scrollHost.scrollTop+=delta
+   }
+   openUserId=''
+  }
+  activeAdminUserId=uid
+  syncCurrentUser()
+ }
  const scheduleRestoreFocus=(uid:string,action='summary')=>{pendingFocus={uid,action}}
  const restoreUserFocus=(uid:string,action='summary',preventScroll=true)=>{
   if(signal?.aborted)return
@@ -2282,7 +2302,12 @@ function usersPanel(signal?:AbortSignal){
      bar.append(clearAvatarBtn)
     }
     if(root()&&r.totp)bar.append(command('清除二次验证|Reset 2FA|二段階認証を解除','clear-totp'))
-    bar.append(command(remove,'',()=>del(item),'danger','delete'))
+    bar.append(command(remove,'',async()=>{
+     await del(item)
+     chosen.delete(r.id)
+     if(activeAdminUserId===uid)activeAdminUserId=''
+     if(openUserId===uid)openUserId=''
+    },'danger','delete'))
    }
    const st=String(r.status||'active')
    const statusTag=userStatusBadge(st)

@@ -4,7 +4,9 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -29,18 +31,48 @@ func TestSpaceAnalysisTop20TruncationAndOrderingWith21Items(t *testing.T) {
 		}
 		return decodeJSON(t, rec).s("id")
 	}
-	upload := func(cookie, parentID, name string, data []byte, conflict string) M {
+	type uploadJob struct {
+		cookie   string
+		parentID string
+		name     string
+		data     []byte
+		conflict string
+	}
+	runUploadBatch := func(jobs []uploadJob) {
 		t.Helper()
-		body, ct := multipartBody(t, parentID, name, data)
-		target := "/api/v1/files"
-		if conflict != "" {
-			target += "?conflict=" + conflict
+		type prepared struct {
+			cookie string
+			target string
+			body   *bytes.Buffer
+			ct     string
+			job    uploadJob
 		}
-		rec := callDrive("POST", target, cookie, body, map[string]string{"Content-Type": ct})
-		if rec.Code != 200 {
-			t.Fatalf("upload %s (%s) failed: %d %s", name, conflict, rec.Code, rec.Body.String())
+		prepped := make([]prepared, len(jobs))
+		for idx, j := range jobs {
+			body, ct := multipartBody(t, j.parentID, j.name, j.data)
+			target := "/api/v1/files"
+			if j.conflict != "" {
+				target += "?conflict=" + j.conflict
+			}
+			prepped[idx] = prepared{cookie: j.cookie, target: target, body: body, ct: ct, job: j}
 		}
-		return decodeJSON(t, rec)
+		recs := make([]*httptest.ResponseRecorder, len(prepped))
+		var wg sync.WaitGroup
+		for idx := range prepped {
+			wg.Add(1)
+			go func(k int) {
+				defer wg.Done()
+				p := prepped[k]
+				recs[k] = callDrive("POST", p.target, p.cookie, p.body, map[string]string{"Content-Type": p.ct})
+			}(idx)
+		}
+		wg.Wait()
+		for idx, rec := range recs {
+			if rec.Code != 200 {
+				j := prepped[idx].job
+				t.Fatalf("upload %s (%s) failed: %d %s", j.name, j.conflict, rec.Code, rec.Body.String())
+			}
+		}
 	}
 
 	// Create 21 folders and 21 versioned files in scrambled order (11..21, then 1..10)
@@ -53,26 +85,35 @@ func TestSpaceAnalysisTop20TruncationAndOrderingWith21Items(t *testing.T) {
 		order = append(order, i)
 	}
 	dirIDs := make(map[int]string, 21)
+	v1Jobs := make([]uploadJob, 0, 23)
+	v2Jobs := make([]uploadJob, 0, 21)
 	for _, i := range order {
 		dName := fmt.Sprintf("dir-%02d", i)
 		fName := fmt.Sprintf("f-%02d.txt", i)
 		did := mkdir(cookieA, "", dName)
 		dirIDs[i] = did
 		// v1 (historical version): 50*i bytes; v2 (active version): 100*i bytes.
-		upload(cookieA, did, fName, bytes.Repeat([]byte("v"), 50*i), "")
-		upload(cookieA, did, fName, bytes.Repeat([]byte("a"), 100*i), "overwrite")
+		v1Jobs = append(v1Jobs, uploadJob{cookie: cookieA, parentID: did, name: fName, data: bytes.Repeat([]byte("v"), 50*i)})
+		v2Jobs = append(v2Jobs, uploadJob{cookie: cookieA, parentID: did, name: fName, data: bytes.Repeat([]byte("a"), 100*i), conflict: "overwrite"})
 	}
 
 	// Control items that must NOT enter User A's Top-20 rankings:
 	// 1) Empty 0-byte folder; 2) Trashed large folder (5000 B); 3) User B's large folder (6000 B) shared read-only with A.
 	_ = mkdir(cookieA, "", "empty-dir")
 	trashedDir := mkdir(cookieA, "", "trashed-huge")
-	upload(cookieA, trashedDir, "huge-trash.bin", bytes.Repeat([]byte("t"), 5000), "")
+	otherDir := mkdir(cookieB, "", "other-huge")
+	v1Jobs = append(v1Jobs,
+		uploadJob{cookie: cookieA, parentID: trashedDir, name: "huge-trash.bin", data: bytes.Repeat([]byte("t"), 5000)},
+		uploadJob{cookie: cookieB, parentID: otherDir, name: "other-huge.bin", data: bytes.Repeat([]byte("o"), 6000)},
+	)
+	// Coalesce independent v1 uploads and independent v2 overwrites through production smallBatcher
+	// so all 21 folders, 21 versioned files, and control items keep exact HTTP/pack durability semantics
+	// without 44 sequential single-item fsync stalls.
+	runUploadBatch(v1Jobs)
+	runUploadBatch(v2Jobs)
 	if r := callDrive("DELETE", "/api/v1/files/"+trashedDir, cookieA, nil, nil); r.Code != 204 {
 		t.Fatalf("soft-delete trashed-huge failed: %d %s", r.Code, r.Body.String())
 	}
-	otherDir := mkdir(cookieB, "", "other-huge")
-	upload(cookieB, otherDir, "other-huge.bin", bytes.Repeat([]byte("o"), 6000), "")
 	if r := callDrive("POST", "/api/v1/shares", cookieB, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"sp20-a@example.test","permission":"read"}`, otherDir)), jsonHdr); r.Code != 200 {
 		t.Fatalf("share other-huge to A failed: %d %s", r.Code, r.Body.String())
 	}
