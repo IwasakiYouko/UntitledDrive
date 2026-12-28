@@ -2047,11 +2047,15 @@ function records(key:string){
  },'outline'))
  const hasActiveMigrateBlock=activePoolJobs.some(j=>(j.kind==='migrate'||j.kind==='replicate')&&(j.source===r.id||j.target===r.id))
  if(rows.length>1){
-  const writableTargets=rows.filter(x=>x!==r&&(typeof x.canWrite==='boolean'?x.canWrite:x.status==='active'&&!x.suspendedReason))
+  const isWritableTarget=(x:Data)=>typeof x.canWrite==='boolean'?x.canWrite:x.status==='active'&&!x.suspendedReason
+  const isFullLocalMigrateCandidate=(x:Data)=>!isWritableTarget(x)&&x.driver==='local'&&x.status==='active'&&x.effectiveStatus==='full'&&(x.unavailableReason==='over_budget'||x.unavailableReason==='disk_full')&&!x.suspendedReason&&x.sentinelOk!==false&&x.mountStatus!=='mount_lost'
+  const writableTargets=rows.filter(x=>x!==r&&isWritableTarget(x))
+  const fullLocalMigrateTargets=rows.filter(x=>x!==r&&isFullLocalMigrateCandidate(x))
   for(const op of ['migrate','replicate']){
    const label=op==='migrate'?'迁移|Migrate|移行':'复制|Replicate|複製'
    if(op==='migrate'&&hasActiveMigrateBlock)continue
-   const targets=writableTargets.filter(x=>{
+   const poolTargets=op==='migrate'?[...writableTargets,...fullLocalMigrateTargets]:writableTargets
+   const targets=poolTargets.filter(x=>{
     if(op==='migrate')return !activePoolJobs.some(j=>j.kind==='migrate'&&j.source===x.id)
     return !activePoolJobs.some(j=>(j.kind==='replicate'&&j.source===r.id&&j.target===x.id)||(j.kind==='migrate'&&(j.source===r.id||j.target===r.id||j.source===x.id)))
    })
@@ -2060,11 +2064,19 @@ function records(key:string){
      const guide=op==='migrate'
       ?'提交后仅将迁移任务加入后台队列，并非立即完成；源池将先保留至少 7 天副本，请在「后台任务」查看真实进展。建议先将源池设为只读并解除用户指定池，避免迁出期间落入新写入。|Submitting queues a background migration job (not instant completion). Source copies are retained for at least 7 days; check Jobs for real progress. Set the source read-only and unpin users first to prevent new writes.|送信するとバックグラウンド移行キューに入ります（即時完了ではありません）。移行元コピーは最低7日間保持されます。進捗は「タスク」で確認してください。新規書き込み防止のため移行元を読み取り専用にすることを推奨します。'
       :'提交后仅将复制任务加入后台队列，并非立即完成；将在目标池建立经校验的额外副本，源池数据不变，请在「后台任务」查看真实进展。|Submitting queues a background replication job (not instant completion). Verified replicas will be created on the target while source data stays intact; check Jobs for real progress.|送信するとバックグラウンド複製キューに入ります（即時完了ではありません）。移行先に検証済みコピーを作成し移行元は保持されます。進捗は「タスク」で確認してください。'
+     const fullLocalNote=op==='migrate'&&targets.some(isFullLocalMigrateCandidate)
+      ?hint('已满本地池仅在服务端核实源池全部对象均已有可复用保留副本时才可能接受迁回；若包含需新增空间的对象，提交后服务端会返回空间不足错误。|A full local pool can only accept migration if the server verifies every source object already has a reusable retained copy; if new space is needed, the server rejects the request for insufficient space.|容量上限に達したローカルプールは、移行元の全対象に再利用可能な保持コピーがあるとサーバーが確認した場合のみ受付可能です。追加容量が必要な場合は送信後に容量不足エラーが返されます。')
+      :null
      const queuedToast=op==='migrate'
       ?'迁移任务已加入后台队列（尚未完成），请在「后台任务」查看真实进展。|Migration job queued (not finished yet). Open Jobs to track real progress.|移行タスクをキューに追加しました（未完了）。「タスク」で進捗を確認してください。'
       :'复制任务已加入后台队列（尚未完成），请在「后台任务」查看真实进展。|Replication job queued (not finished yet). Open Jobs to track real progress.|複製タスクをキューに追加しました（未完了）。「タスク」で進捗を確認してください。'
-     const optMap=Object.fromEntries(targets.map(x=>[x.id,String(x.name||x.id)+' · '+(typeof x.writable==='number'?t(labels.writable)+' '+size(x.writable):t(labels.budgetRemaining)+' '+capSize(x.budgetRemaining)+' · '+t('物理剩余未知|physical free unknown|物理空き不明'))]))
-     const dialog=modal(label,hint(String(r.name||r.id)),hint(guide),form(op==='migrate'?'提交迁移任务|Queue migration|移行をキューに追加':'提交复制任务|Queue replication|複製をキューに追加',async v=>{
+     const optMap=Object.fromEntries(targets.map(x=>{
+      const capNote=isFullLocalMigrateCandidate(x)
+       ?statusName(String(x.unavailableReason||x.effectiveStatus))+' · '+t('是否可复用已有副本由服务端核验|Server verifies retained-copy reuse|既存コピーの再利用可否はサーバーで確認')
+       :(typeof x.writable==='number'?t(labels.writable)+' '+size(x.writable):t(labels.budgetRemaining)+' '+capSize(x.budgetRemaining)+' · '+t('物理剩余未知|physical free unknown|物理空き不明'))
+      return [x.id,String(x.name||x.id)+' · '+capNote]
+     }))
+     const dialog=modal(label,hint(String(r.name||r.id)),hint(guide),fullLocalNote,form(op==='migrate'?'提交迁移任务|Queue migration|移行をキューに追加':'提交复制任务|Queue replication|複製をキューに追加',async v=>{
       await post(item+'/'+op,v)
       dialog.close()
       state.refresh()
@@ -2073,7 +2085,7 @@ function records(key:string){
     },'outline'))
    }
   }
-  if(!writableTargets.length&&!hasActiveMigrateBlock){
+  if(!writableTargets.length&&!fullLocalMigrateTargets.length&&!hasActiveMigrateBlock){
    bar.append(hint('当前无健康可写的其他目标池，暂无法发起迁移或复制。|No other healthy writable pool is available as a migration/replication target.|現在、移行・複製先にできる正常な書き込み可能プールがありません。'))
   }
  }
