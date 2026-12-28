@@ -41,7 +41,11 @@ func (c *request) pools(p []string) any {
 			conflict()
 		}
 		if s == "queued" && job.s("kind") == "transcode" {
-			if owner := job.s("target"); owner != "" {
+			owner := job.s("target")
+			if owner == "" {
+				owner = uniqueLegacyTranscodeOwner(c.db, job.s("source"))
+			}
+			if owner != "" {
 				c.checkVideoSlot(owner, key)
 			}
 			if p[2] == "retry" {

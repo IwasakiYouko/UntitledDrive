@@ -168,10 +168,49 @@ func videoJobID(owner, hash string) string {
 	return "media-" + digest(owner+":"+hash)
 }
 
+// uniqueLegacyTranscodeOwner returns the sole owner of a legacy (target='')
+// transcode job's source blob only when at least one non-trashed version exists
+// and every file referencing that blob (live or trashed) belongs to that same owner.
+// Ambiguous multi-owner or unreferenced legacy blobs return "" without guessing.
+func uniqueLegacyTranscodeOwner(d *db, blobID string) string {
+	if blobID == "" {
+		return ""
+	}
+	r := d.one(`select case
+			when count(distinct f.owner)=1 and bool_or(not t.trashed) then min(f.owner)
+			else ''
+		end owner
+		from versions v
+		join files f on v.file=f.id
+		join tree t on t.id=f.id
+		where v.blob=$1`, blobID)
+	if r == nil {
+		return ""
+	}
+	return r.s("owner")
+}
+
 func (c *request) checkVideoSlot(owner, key string) {
 	c.rows("select pg_advisory_xact_lock(hashtextextended($1,734))", owner)
 	// A repeated request for an active job does not consume another slot.
-	if c.one("select count(*) n from jobs where kind='transcode' and target=$1 and id<>$2 and status in ('running','queued')", owner, key).n("n") >= 10 {
+	// Legacy target='' jobs are counted only when unambiguously attributable to owner
+	// (at least one live non-trashed version for owner and no reference owned by anyone else).
+	if c.one(`select count(*) n from jobs j
+		where j.kind='transcode' and j.id<>$2 and j.status in ('running','queued')
+		and (
+			j.target=$1
+			or (
+				j.target=''
+				and exists(
+					select 1 from versions v join tree t on v.file=t.id
+					where v.blob=j.source and not t.trashed and t.owner=$1
+				)
+				and not exists(
+					select 1 from versions v join files f on v.file=f.id
+					where v.blob=j.source and f.owner<>$1
+				)
+			)
+		)`, owner, key).n("n") >= 10 {
 		fail(429, "busy", "转码队列已满")
 	}
 }

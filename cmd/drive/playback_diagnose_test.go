@@ -6295,3 +6295,127 @@ func TestTranscodeRetryAndVersionConsistency(t *testing.T) {
 		t.Fatalf("retry height-obsolete job expected 409 transcode_obsolete, got %d %s", retObs.Code, retObs.Body.String())
 	}
 }
+
+func TestLegacyEmptyTargetTranscodeSlotAccounting(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieA := seedUserSession(d, "leg-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "leg-b", "user", 64<<20)
+	cookieSuper := seedUserSession(d, "leg-super", "superadmin", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	d.rows(`update settings set vals=vals||'{"transcode":true,"height":1080}'::jsonb where section='media'`)
+
+	uidB := d.one("select id from users where username='leg-b'").s("id")
+	uploadFor := func(cookie, name string, data []byte) M {
+		b, ct := multipartBody(t, "", name, data)
+		rec := callDrive("POST", "/api/v1/files", cookie, b, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s failed: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+
+	// 1. Single-owner legacy active job (target='') counts toward owner A's 10-slot cap,
+	// does NOT count toward B, and never mutates jobs.target.
+	soleFile := uploadFor(cookieA, "sole.mkv", []byte("legacy-sole-a-bytes"))
+	soleRow := d.one("select blob,hash from tree where id=$1", soleFile.s("id"))
+	soleLegacyID := "media-" + digest(soleRow.s("hash")+"transcode1080")
+	d.rows("insert into jobs(id,kind,source,target,status) values($1,'transcode',$2,'','queued')", soleLegacyID, soleRow.s("blob"))
+
+	// Non-active single-owner legacy jobs (paused/failed/done/cancelled) and unreferenced orphan legacy job must NOT consume A's slots.
+	solePausedFile := uploadFor(cookieA, "sole-paused.mkv", []byte("legacy-sole-paused-bytes"))
+	solePausedRow := d.one("select blob,hash from tree where id=$1", solePausedFile.s("id"))
+	solePausedID := "media-" + digest(solePausedRow.s("hash")+"transcode1080")
+	d.rows("insert into jobs(id,kind,source,target,status) values($1,'transcode',$2,'','paused')", solePausedID, solePausedRow.s("blob"))
+
+	soleFailedFile := uploadFor(cookieA, "sole-failed.mkv", []byte("legacy-sole-failed-bytes"))
+	soleFailedRow := d.one("select blob,hash from tree where id=$1", soleFailedFile.s("id"))
+	soleFailedID := "media-" + digest(soleFailedRow.s("hash")+"transcode1080")
+	d.rows("insert into jobs(id,kind,source,target,status) values($1,'transcode',$2,'','failed')", soleFailedID, soleFailedRow.s("blob"))
+
+	d.rows("insert into jobs(id,kind,source,target,status) values('media-orphan-legacy','transcode','no-such-blob','','queued')")
+
+	// Ambiguous multi-owner legacy active job (shared blob referenced by both A and B) must NOT be charged to A or B.
+	sharedFileA := uploadFor(cookieA, "shared-blob.mkv", []byte("legacy-shared-ab-bytes"))
+	sharedRow := d.one("select blob,hash from tree where id=$1", sharedFileA.s("id"))
+	sharedFileBID := id()
+	d.rows("insert into files(id,owner,parent,name,kind,author) values($1,$2,null,'shared-copy.mkv','file',$2)", sharedFileBID, uidB)
+	d.rows("insert into versions(id,file,blob,author) values($1,$2,$3,$4)", id(), sharedFileBID, sharedRow.s("blob"), uidB)
+	sharedLegacyID := "media-" + digest(sharedRow.s("hash")+"transcode1080")
+	d.rows("insert into jobs(id,kind,source,target,status) values($1,'transcode',$2,'','queued')", sharedLegacyID, sharedRow.s("blob"))
+
+	// Also insert a second shared legacy job (failed) where A's copy is trashed while B's copy is live:
+	// because A still has a trashed reference, owner remains ambiguous and must not be guessed/charged to B.
+	trashSharedA := uploadFor(cookieA, "trash-shared.mkv", []byte("legacy-trash-shared-ab-bytes"))
+	trashSharedRow := d.one("select blob,hash from tree where id=$1", trashSharedA.s("id"))
+	trashSharedBID := id()
+	d.rows("insert into files(id,owner,parent,name,kind,author) values($1,$2,null,'trash-shared-b.mkv','file',$2)", trashSharedBID, uidB)
+	d.rows("insert into versions(id,file,blob,author) values($1,$2,$3,$4)", id(), trashSharedBID, trashSharedRow.s("blob"), uidB)
+	if delRec := callDrive("DELETE", "/api/v1/files/"+trashSharedA.s("id"), cookieA, nil, nil); delRec.Code != 204 {
+		t.Fatalf("trash shared A expected 204, got %d", delRec.Code)
+	}
+	trashSharedLegacyID := "media-" + digest(trashSharedRow.s("hash")+"transcode1080")
+	d.rows("insert into jobs(id,kind,source,target,status) values($1,'transcode',$2,'','running')", trashSharedLegacyID, trashSharedRow.s("blob"))
+
+	// Fill 9 owned active jobs for A -> together with 1 uniquely-owned legacy job (soleLegacyID), A is at 10/10.
+	ownedJobIDs := make([]string, 0, 9)
+	for i := range 9 {
+		f := uploadFor(cookieA, fmt.Sprintf("a-%d.mkv", i), []byte(fmt.Sprintf("owned-a-payload-%d", i)))
+		rec := callDrive("GET", "/api/v1/files/"+f.s("id")+"/preview?mode=transcode", cookieA, nil, nil)
+		if rec.Code != 503 {
+			t.Fatalf("owned A job %d expected 503 queued, got %d %s", i, rec.Code, rec.Body.String())
+		}
+		ownedJobIDs = append(ownedJobIDs, decodeJSON(t, rec).s("jobId"))
+	}
+
+	// 10th owned job for A must be rejected with 429 busy (soleLegacyID counted; shared/orphan/paused/failed not over-counted).
+	tenthA := uploadFor(cookieA, "a-tenth.mkv", []byte("owned-a-payload-tenth"))
+	if overRec := callDrive("GET", "/api/v1/files/"+tenthA.s("id")+"/preview?mode=transcode", cookieA, nil, nil); overRec.Code != 429 || decodeJSON(t, overRec).s("code") != "busy" {
+		t.Fatalf("10th owned job with 1 active single-owner legacy job expected 429 busy, got %d %s", overRec.Code, overRec.Body.String())
+	}
+
+	// Admin retry and resume of A's other single-owner legacy jobs must also be blocked by A's 10/10 cap.
+	if rFail := callDrive("POST", "/api/v1/admin/jobs/"+soleFailedID+"/retry", cookieSuper, strings.NewReader("{}"), jsonHdr); rFail.Code != 429 || decodeJSON(t, rFail).s("code") != "busy" {
+		t.Fatalf("retry single-owner legacy failed job at 10/10 expected 429 busy, got %d %s", rFail.Code, rFail.Body.String())
+	}
+	if rPause := callDrive("POST", "/api/v1/admin/jobs/"+solePausedID+"/resume", cookieSuper, strings.NewReader("{}"), jsonHdr); rPause.Code != 429 || decodeJSON(t, rPause).s("code") != "busy" {
+		t.Fatalf("resume single-owner legacy paused job at 10/10 expected 429 busy, got %d %s", rPause.Code, rPause.Body.String())
+	}
+
+	// B must still get full 10 owned slots (neither A's sole legacy job nor the two ambiguous multi-owner legacy jobs block B).
+	for i := range 10 {
+		fb := uploadFor(cookieB, fmt.Sprintf("b-%d.mkv", i), []byte(fmt.Sprintf("owned-b-payload-%d", i)))
+		rec := callDrive("GET", "/api/v1/files/"+fb.s("id")+"/preview?mode=transcode", cookieB, nil, nil)
+		if rec.Code != 503 {
+			t.Fatalf("B job %d expected 503 queued (not blocked by A or ambiguous legacy jobs), got %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	eleventhB := uploadFor(cookieB, "b-11.mkv", []byte("owned-b-payload-11"))
+	if overB := callDrive("GET", "/api/v1/files/"+eleventhB.s("id")+"/preview?mode=transcode", cookieB, nil, nil); overB.Code != 429 || decodeJSON(t, overB).s("code") != "busy" {
+		t.Fatalf("B 11th job expected 429 busy, got %d %s", overB.Code, overB.Body.String())
+	}
+
+	// Free 1 slot for A by pausing an owned job -> retrying A's single-owner failed legacy job now succeeds (keeping target='').
+	if pRec := callDrive("POST", "/api/v1/admin/jobs/"+ownedJobIDs[0]+"/pause", cookieSuper, strings.NewReader("{}"), jsonHdr); pRec.Code != 200 {
+		t.Fatalf("pause owned A job expected 200, got %d %s", pRec.Code, pRec.Body.String())
+	}
+	if okRetry := callDrive("POST", "/api/v1/admin/jobs/"+soleFailedID+"/retry", cookieSuper, strings.NewReader("{}"), jsonHdr); okRetry.Code != 200 || decodeJSON(t, okRetry).s("status") != "queued" {
+		t.Fatalf("retry single-owner legacy job after freeing slot expected 200 queued, got %d %s", okRetry.Code, okRetry.Body.String())
+	}
+	// Now A is back to 10/10 -> resuming solePausedID is blocked again.
+	if rPause2 := callDrive("POST", "/api/v1/admin/jobs/"+solePausedID+"/resume", cookieSuper, strings.NewReader("{}"), jsonHdr); rPause2.Code != 429 || decodeJSON(t, rPause2).s("code") != "busy" {
+		t.Fatalf("resume single-owner legacy job back at 10/10 expected 429 busy, got %d %s", rPause2.Code, rPause2.Body.String())
+	}
+
+	// Retrying an ambiguous multi-owner legacy job is NOT falsely blocked even though both A and B are at 10/10.
+	d.rows("update jobs set status='failed' where id=$1", sharedLegacyID)
+	if okShared := callDrive("POST", "/api/v1/admin/jobs/"+sharedLegacyID+"/retry", cookieSuper, strings.NewReader("{}"), jsonHdr); okShared.Code != 200 || decodeJSON(t, okShared).s("status") != "queued" {
+		t.Fatalf("ambiguous multi-owner legacy job must not be falsely blocked on retry, got %d %s", okShared.Code, okShared.Body.String())
+	}
+
+	// Verify jobs.target remained '' for all legacy jobs and no spurious ownership rewrite occurred.
+	for _, legID := range []string{soleLegacyID, soleFailedID, solePausedID, sharedLegacyID, trashSharedLegacyID} {
+		if got := d.one("select target from jobs where id=$1", legID).s("target"); got != "" {
+			t.Fatalf("legacy job %s target mutated to %q (want empty)", legID, got)
+		}
+	}
+}
