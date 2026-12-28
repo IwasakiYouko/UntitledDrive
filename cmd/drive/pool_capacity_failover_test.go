@@ -1613,8 +1613,9 @@ func TestRestartMissingDiskAndReadonlyNoMiswrite(t *testing.T) {
 	defDev = 202
 	clearObservedDefaultMount()
 
-	// 5. Missing default pool directory on parent BULK_DIR: POST /admin/pools (local & remote) and ensureDefaultDerivativesDir
-	// MUST fail without creating any directory, .drive, or .probe-* on parent BULK_DIR.
+	// 5. Missing/mismatched default pool on installed-instance restart: startup bootstrap, uploads, background workers
+	// (cleanStaging, runJob, collectGarbage, pruneMediaCacheIfWritable, runOneTranscodeJob), POST /admin/pools,
+	// ensureDefaultDerivativesDir, disk bench, and asset deletions MUST NOT recreate default/.drive or mutate parent disk.
 	profiles = map[string]profile{
 		"wd-miss": {Driver: "webdav", URL: "https://127.0.0.1:8460/miss", User: "u", Secret: "s", Approved: true},
 	}
@@ -1623,6 +1624,18 @@ func TestRestartMissingDiskAndReadonlyNoMiswrite(t *testing.T) {
 		remoteCalls++
 		return "200", 0
 	}
+	// Seed one live file on healthy sameDisk so background migrate & transcode jobs target default after restart.
+	if pinSame := callDrive("PATCH", "/api/v1/admin/users/rm-u", superCookie, strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, sameDisk)), map[string]string{"Content-Type": "application/json"}); pinSame.Code != 200 {
+		t.Fatalf("pin rm-u to sameDisk: %d %s", pinSame.Code, pinSame.Body.String())
+	}
+	srcBody, srcCT := multipartBody(t, "", "clip.mp4", []byte("synthetic-video-payload"))
+	srcUp := callDrive("POST", "/api/v1/files", userCookie, srcBody, map[string]string{"Content-Type": srcCT})
+	if srcUp.Code != 200 {
+		t.Fatalf("seed file on sameDisk: %d %s", srcUp.Code, srcUp.Body.String())
+	}
+	srcFileID := decodeJSON(t, srcUp).s("id")
+	srcRow := d.one("select id,pool,blob,hash from tree where id=$1", srcFileID)
+	stateDir := filepath.Join(root, "postgres", "state")
 	defDir := filepath.Join(bulkRoot, "default")
 	savedDefDir := filepath.Join(root, "saved-default-missing-test")
 	if err := os.Rename(defDir, savedDefDir); err != nil {
@@ -1631,6 +1644,7 @@ func TestRestartMissingDiskAndReadonlyNoMiswrite(t *testing.T) {
 	restoredDef := false
 	defer func() {
 		if !restoredDef {
+			_ = os.RemoveAll(defDir)
 			_ = os.Rename(savedDefDir, defDir)
 		}
 	}()
@@ -1638,6 +1652,41 @@ func TestRestartMissingDiskAndReadonlyNoMiswrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 5a. Installed-instance restart with default/ completely missing must NOT recreate default/ or .drive.
+	runStartupBootstrap(stateDir)
+	if _, err := os.Stat(defDir); !os.IsNotExist(err) {
+		t.Fatalf("installed-instance restart with missing default/ must NOT recreate default/: err=%v", err)
+	}
+	upMissBody, upMissCT := multipartBody(t, "", "miss-def.txt", []byte("must-not-write"))
+	if r := callDrive("POST", "/api/v1/files", userCookie, upMissBody, map[string]string{"Content-Type": upMissCT}); r.Code != 503 || !strings.Contains(r.Body.String(), `"offline"`) {
+		t.Fatalf("upload while default missing expected 503 offline, got %d %s", r.Code, r.Body.String())
+	}
+	// Background workers (migrate -> default, transcode -> default/derivatives, cleanStaging, collectGarbage, pruneMediaCacheIfWritable)
+	// must all fail/skip cleanly without recreating default/ or writing to parent BULK_DIR.
+	d.rows("insert into jobs(id,kind,source,target,status,tracked) values('rm-mig-def','migrate',$1,'default','queued',true)", sameDisk)
+	d.rows("BEGIN")
+	d.runJob()
+	d.rows("COMMIT")
+	if st := d.one("select status from jobs where id='rm-mig-def'").s("status"); st != "failed" {
+		t.Fatalf("background migrate targeting missing default expected failed, got %q", st)
+	}
+	origMediaVals := d.one("select vals::text v from settings where section='media'").s("v")
+	d.rows("update settings set vals=jsonb_set(vals,'{transcode}','true'::jsonb,true) where section='media'")
+	mediaCfg := d.settings("media")
+	tcJobID := videoJobID("rm-u", digest(srcRow.s("hash")+"transcode"+mediaCfg.s("height")))
+	d.rows("insert into jobs(id,kind,source,target,status) values($1,'transcode',$2,'rm-u','queued')", tcJobID, srcRow.s("blob"))
+	if !runOneTranscodeJob(d) {
+		t.Fatal("expected runOneTranscodeJob to claim queued transcode job")
+	}
+	tcRow := d.one("select status,error from jobs where id=$1", tcJobID)
+	if tcRow == nil || tcRow.s("status") != "failed" || !strings.Contains(tcRow.s("error"), "不可用") {
+		t.Fatalf("background transcode with missing default expected failed unavailable, got %v", tcRow)
+	}
+	d.rows("update settings set vals=$1::jsonb where section='media'", origMediaVals)
+	d.rows("delete from jobs where id in ('rm-mig-def',$1)", tcJobID)
+	d.cleanStaging()
+	d.collectGarbage()
+	d.pruneMediaCacheIfWritable()
 	if r := callDrive("POST", "/api/v1/admin/pools", superCookie, strings.NewReader(`{"name":"NoMiswriteLocal","driver":"local","budget":0,"weight":1}`), map[string]string{"Content-Type": "application/json"}); r.Code != 503 || !strings.Contains(r.Body.String(), `"offline"`) {
 		t.Fatalf("POST /admin/pools local while default missing must fail 503 offline, got %d %s", r.Code, r.Body.String())
 	}
@@ -1674,10 +1723,83 @@ func TestRestartMissingDiskAndReadonlyNoMiswrite(t *testing.T) {
 	if len(entsAfter) != len(entsBefore) {
 		t.Fatalf("missing-default operations leaked entries onto parent BULK_DIR: before=%d after=%d", len(entsBefore), len(entsAfter))
 	}
+
+	// 5b. Installed-instance restart with mismatched default/.drive on parent disk:
+	// startup bootstrap, background GC/staging/cache prune, and avatar/logo/user deletions must preserve parent files untouched.
+	for _, sub := range []string{"avatars", "brand", "derivatives"} {
+		if err := os.MkdirAll(filepath.Join(defDir, sub), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wrongSentinel := filepath.Join(defDir, ".drive")
+	decoyUserAv := filepath.Join(defDir, "avatars", "rmuserav01.png")
+	decoyDelAv := filepath.Join(defDir, "avatars", "rmdelav01.png")
+	decoyLogo := filepath.Join(defDir, "brand", "rmlogo0001-256.png")
+	decoyCache := filepath.Join(defDir, "derivatives", strings.Repeat("b", 64)+".pdf")
+	decoyBlob := filepath.Join(defDir, "parent-keep.dat")
+	for p, content := range map[string]string{
+		wrongSentinel: "mismatched-parent-default-sentinel",
+		decoyUserAv:   "keep-parent-user-avatar",
+		decoyDelAv:    "keep-parent-deleted-user-avatar",
+		decoyLogo:     "keep-parent-logo",
+		decoyCache:    "%PDF-1.4\nparent-keep",
+		decoyBlob:     "keep-parent-blob",
+	} {
+		if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.rows("update users set avatar_id='rmuserav01' where id='rm-u'")
+	d.rows("insert into users(id,username,display_name,password,role,quota,avatar_id) values('rm-del-av','rm-del-av','rm-del-av','invalid','user',1048576,'rmdelav01')")
+	d.rows("insert into site_assets(kind,asset_id,updated) values('logo','rmlogo0001',now()) on conflict(kind) do update set asset_id='rmlogo0001',updated=now()")
+	d.rows("update sessions set renewed=now() where uid='rm-sup'")
+	d.rows("insert into packed_staging(pool,blob) values('default','parent-keep.dat')")
+	d.rows("insert into garbage(pool,object,eligible) values('default','parent-keep.dat',now()-interval '1 minute')")
+
+	runStartupBootstrap(stateDir)
+	d.cleanStaging()
+	d.collectGarbage()
+	d.pruneMediaCacheIfWritable()
+	if r := callDrive("DELETE", "/api/v1/me/avatar", userCookie, nil, nil); r.Code != 503 || !strings.Contains(r.Body.String(), `"offline"`) {
+		t.Fatalf("DELETE /me/avatar with mismatched default/.drive expected 503 offline, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("DELETE", "/api/v1/admin/users/rm-u/avatar", superCookie, nil, nil); r.Code != 503 || !strings.Contains(r.Body.String(), `"offline"`) {
+		t.Fatalf("DELETE /admin/users/rm-u/avatar with mismatched default/.drive expected 503 offline, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("DELETE", "/api/v1/admin/site/logo", superCookie, nil, nil); r.Code != 503 || !strings.Contains(r.Body.String(), `"offline"`) {
+		t.Fatalf("DELETE /admin/site/logo with mismatched default/.drive expected 503 offline, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("DELETE", "/api/v1/admin/users/rm-del-av", superCookie, nil, nil); r.Code != 204 {
+		t.Fatalf("DELETE /admin/users/rm-del-av expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	for p, want := range map[string]string{
+		wrongSentinel: "mismatched-parent-default-sentinel",
+		decoyUserAv:   "keep-parent-user-avatar",
+		decoyDelAv:    "keep-parent-deleted-user-avatar",
+		decoyLogo:     "keep-parent-logo",
+		decoyCache:    "%PDF-1.4\nparent-keep",
+		decoyBlob:     "keep-parent-blob",
+	} {
+		if got, err := os.ReadFile(p); err != nil || string(got) != want {
+			t.Fatalf("mismatched parent default file %s must stay untouched: err=%v got=%q", filepath.Base(p), err, string(got))
+		}
+	}
+	if d.one("select avatar_id from users where id='rm-u'").s("avatar_id") != "rmuserav01" ||
+		d.one("select asset_id from site_assets where kind='logo'").s("asset_id") != "rmlogo0001" {
+		t.Fatal("rejected avatar/logo deletion on offline default must preserve DB refs")
+	}
+	d.rows("update users set avatar_id='' where id='rm-u'")
+	d.rows("delete from site_assets where kind='logo'")
+	d.rows("delete from packed_staging where pool='default' and blob='parent-keep.dat'")
+	d.rows("delete from garbage where pool='default' and object='parent-keep.dat'")
+	if err := os.RemoveAll(defDir); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Rename(savedDefDir, defDir); err != nil {
 		t.Fatal(err)
 	}
 	restoredDef = true
+	clearObservedDefaultMount()
 
 	// 6. Readonly default pool: materialize (packed file), media/cache/clear, and POST /admin/pools MUST refuse writes/deletes
 	// while normal downloads remain allowed (POOL-09).

@@ -377,9 +377,26 @@ func siteLogoRel(assetID string, size int) string {
 	return fmt.Sprintf("default/brand/%s-%d.png", assetID, size)
 }
 
+func (c *request) defaultAssetCleanupGuard() func() bool {
+	p := c.one("select status,marker from pools where id='default'")
+	if p == nil || p.s("status") != "active" {
+		return func() bool { return false }
+	}
+	marker := p.s("marker")
+	return func() bool {
+		return poolDirMatchesForCleanup("default", "local", marker)
+	}
+}
+
 func (c *request) scheduleRemoveAvatar(assetID string) {
 	if rel := avatarRel(assetID); rel != "" {
-		c.onCommit = append(c.onCommit, func() { removeBulkAsset(rel) })
+		canClean := c.defaultAssetCleanupGuard()
+		c.onCommit = append(c.onCommit, func() {
+			if !canClean() {
+				return
+			}
+			removeBulkAsset(rel)
+		})
 	}
 }
 
@@ -387,7 +404,11 @@ func (c *request) scheduleRemoveSiteLogo(assetID string) {
 	if !assetIDPattern.MatchString(assetID) {
 		return
 	}
+	canClean := c.defaultAssetCleanupGuard()
 	c.onCommit = append(c.onCommit, func() {
+		if !canClean() {
+			return
+		}
 		for _, sz := range siteLogoSizes {
 			removeBulkAsset(siteLogoRel(assetID, sz))
 		}
@@ -426,6 +447,7 @@ func (c *request) putMyAvatar() any {
 func (c *request) deleteMyAvatar() any {
 	oldID := c.one("select avatar_id from users where id=$1", c.uid).s("avatar_id")
 	if oldID != "" {
+		c.checkPool("default", true)
 		c.rows("update users set avatar_id='',avatar_updated=null where id=$1", c.uid)
 		c.audit("avatar-clear", c.uid)
 		c.scheduleRemoveAvatar(oldID)
@@ -436,6 +458,7 @@ func (c *request) deleteMyAvatar() any {
 func (c *request) clearUserAvatar(uid string) any {
 	oldID := c.one("select avatar_id from users where id=$1", uid).s("avatar_id")
 	if oldID != "" {
+		c.checkPool("default", true)
 		c.rows("update users set avatar_id='',avatar_updated=null where id=$1", uid)
 		c.scheduleRemoveAvatar(oldID)
 	}
@@ -573,8 +596,10 @@ func (c *request) putSiteLogo() any {
 
 func (c *request) deleteSiteLogo() any {
 	c.super()
-	row := c.one("delete from site_assets where kind='logo' returning asset_id")
+	row := c.one("select asset_id from site_assets where kind='logo'")
 	if row != nil {
+		c.checkPool("default", true)
+		c.rows("delete from site_assets where kind='logo'")
 		c.scheduleRemoveSiteLogo(row.s("asset_id"))
 	}
 	return nil
