@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto'
 import {appleCallback} from './callback'
 import {bundleLicenseBanner} from './src/notices'
 import {readFile} from 'node:fs/promises'
@@ -47,6 +48,23 @@ export default defineConfig({
         if(item.type==='chunk'&&needsRuntimeLicenseBanner(item)&&!item.code.includes(bundleLicenseBanner)){
           item.code=bundleLicenseBanner+'\n'+item.code
         }
+      }
+    }
+  },{
+    name:'drive-public-asset-version',
+    apply:'build',
+    transformIndexHtml:{
+      order:'post',
+      async handler(html){
+        const versioned=['/theme.js','/fonts/fonts.css','/tokens.css','/app.css']
+        let out=html
+        for(const p of versioned){
+          const v=createHash('sha256').update(await readFile(new URL('./public'+p,import.meta.url))).digest('hex').slice(0,8)
+          const from=`"${p}"`
+          if(!out.includes(from))throw Error(`Missing expected public asset reference in index.html: ${p}`)
+          out=out.replaceAll(from,`"${p}?v=${v}"`)
+        }
+        return out
       }
     }
   }],
