@@ -31,9 +31,25 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   const u=typeof usedVal==='number'&&Number.isFinite(usedVal)?usedVal:0
   const q=typeof quotaVal==='number'&&Number.isFinite(quotaVal)?quotaVal:0
   const res=typeof reservedVal==='number'&&Number.isFinite(reservedVal)&&reservedVal>0?reservedVal:0
-  ring.style.setProperty('--used',Math.min(100,u/(q||Infinity)*100)+'%')
+  const ratio=q>0?u/q:(u>0?1:0)
+  const over=q>0?u>q:u>0
+  const level=over||ratio>=0.95?'danger':ratio>=0.8?'warn':''
+  ring.className='ring'+(level?' '+level:'')
+  usage.className='capacity'+(level?' '+level:'')
+  ring.style.setProperty('--used',Math.min(100,ratio*100)+'%')
   const sub=size(usedVal as number|undefined)+' / '+size(quotaVal as number|undefined)+(res>0?' · '+t('预留|Reserved|予約')+' '+size(res):'')
-  usage.replaceChildren(ring,div(h('strong','',t(views.space)),hint(sub)))
+  const alertTxt=over
+   ?t('! 已超出配额，请清理|! Over quota · Clean up|! 容量超過・整理する')
+   :ratio>=0.95
+    ?t('! 即将满额，点击清理|! Almost full · Clean up|! 容量逼迫・整理する')
+    :ratio>=0.8
+     ?t('! 空间偏紧|! Running low|! 残り少なめ')
+     :''
+  const pctStr=q>0?`${Math.min(999,ratio*100).toFixed(0)}%`:(u>0?'>100%':'0%')
+  const ariaTxt=t(views.space)+'：'+sub+(q>0||u>0?` (${pctStr})`:'')+(alertTxt?' · '+alertTxt:'')
+  usage.title=ariaTxt
+  usage.setAttribute('aria-label',ariaTxt)
+  usage.replaceChildren(ring,div(h('strong','',t(views.space)),hint(sub),alertTxt?h('small','capacityStatus '+level,alertTxt):null))
  }
  renderUsage(me.used,me.quota,me.reserved)
  nav.append(usage)

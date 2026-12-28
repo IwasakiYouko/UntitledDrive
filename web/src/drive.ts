@@ -13,6 +13,10 @@ import {
 
 export {views}
 const openPreview=(x:Entry,all:Entry[],onExit?:(lastEntry:Entry)=>void)=>{void lazyChunk(()=>import('./media')).then(m=>m.preview(x,all,'',false,undefined,undefined,onExit?{onExit}:undefined)).catch(fail)}
+const notifySpaceAndFilesChanged=()=>{
+ window.dispatchEvent(new Event('spacechanged'))
+ if(state.user?.id)notifSync.broadcastFilesChanged(state.user.id)
+}
 const openShare=(x:Entry)=>{void lazyChunk(()=>import('./media')).then(m=>m.share(x)).catch(fail)}
 const openFolderDownload=(apiPath:string,filename:string,folderName:string)=>lazyChunk(()=>import('./media')).then(m=>m.downloadFolderBundle(apiPath,filename,folderName)).catch(fail)
 const pickFiles=(parent:string)=>{void lazyChunk(()=>import('./upload')).then(m=>m.pick(parent)).catch(fail)}
@@ -129,7 +133,7 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  const failed=Array.isArray(res.failed)?res.failed:[]
  const revokedLinks=Number(res.revokedLinks||0)
  state.refresh()
- window.dispatchEvent(new Event('spacechanged'))
+ notifySpaceAndFilesChanged()
  const l=lang()
  if(!okResults.length){
   const reason=failed[0]?.message||t('未能移动所选项目|Could not move selected items|選択項目を移動できませんでした')
@@ -201,7 +205,7 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   const undone=Array.isArray(undoRes.succeeded)?undoRes.succeeded:[]
   const undoFailed=Array.isArray(undoRes.failed)?undoRes.failed:[]
   state.refresh()
-  window.dispatchEvent(new Event('spacechanged'))
+  notifySpaceAndFilesChanged()
   if(!undoFailed.length){
    toast(l==='en'?`Undid move for ${undone.length} item(s).`:l==='ja'?`${undone.length} 件の移動を取り消しました。`:`已撤销移动，共恢复 ${undone.length} 项至原位置。`)
   }else if(undone.length){
@@ -216,7 +220,7 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  const okResults=Array.isArray(res.results)?res.results:[]
  const failed=Array.isArray(res.failed)?res.failed:[]
  state.refresh()
- window.dispatchEvent(new Event('spacechanged'))
+ notifySpaceAndFilesChanged()
  const l=lang()
  if(!okResults.length){
   const reason=failed[0]?.message||t('未能复制所选项目|Could not copy selected items|選択項目をコピーできませんでした')
@@ -267,6 +271,7 @@ async function trashRestore(xs:Entry[]){
  const okResults=Array.isArray(res.results)?res.results:[]
  const failed=Array.isArray(res.failed)?res.failed:[]
  state.refresh()
+ notifySpaceAndFilesChanged()
  const l=lang()
  const anyModified=failed.some(f=>f?.code==='modified')
  if(!okResults.length){
@@ -300,6 +305,7 @@ async function trashPurge(xs:Entry[]){
  const okIds=Array.isArray(res.succeeded)?res.succeeded:[]
  const failed=Array.isArray(res.failed)?res.failed:[]
  state.refresh()
+ notifySpaceAndFilesChanged()
  const l=lang()
  const anyModified=failed.some(f=>f?.code==='modified')
  if(!okIds.length){
@@ -436,6 +442,7 @@ function trashMove(xs:Entry[]){
   const failed=Array.isArray(res.failed)?res.failed:[]
   const revokedLinks=Number(res.revokedLinks||0)
   state.refresh()
+  notifySpaceAndFilesChanged()
   if(!okIds.length){
    const modified=failed.some(f=>f?.code==='modified')
    const reason=modified
@@ -468,6 +475,7 @@ function trashMove(xs:Entry[]){
    const restored=Array.isArray(undoRes.succeeded)?undoRes.succeeded:[]
    const undoFailed=Array.isArray(undoRes.failed)?undoRes.failed:[]
    state.refresh()
+   notifySpaceAndFilesChanged()
    if(!undoFailed.length){
     const msg=revokedLinks>0
      ?(l==='en'?`Restored ${restored.length} item(s). Previously revoked share links remain inactive.`:l==='ja'?`${restored.length} 件を復元しました。失効した共有リンクは自動復活しません。`:`已撤销删除并恢复 ${restored.length} 项；原分享链接已失效不会自动恢复。`)
@@ -488,7 +496,7 @@ function versions(x:Entry){
  const data=await list(path)
  return data.length?data.map(v=>{
  const key=v.id||v.versionId,pathV=path+'/'+id(key)
- const act=(label:string,fn:Action,cls='')=>btn(label,()=>ask(label,x.name,async()=>{await fn();d.close();await refresh()}),cls)
+ const act=(label:string,fn:Action,cls='')=>btn(label,()=>ask(label,x.name,async()=>{await fn();d.close();await refresh();notifySpaceAndFilesChanged()}),cls)
  const verFacts:Data={current:v.current,size:v.size,authorName:v.authorName||v.author||null,createdAt:v.createdAt,hash:v.hash||null}
  const acts:HTMLButtonElement[]=[
   btn('预览|Preview|プレビュー',()=>openPreview({...x,previewVersion:key,previewVersionIsHistorical:!v.current},[]),'outline'),
@@ -631,6 +639,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  else if(action==='restore')await post(path+'/restore')
  else await patch(path,{favorite:action==='favorite'})
  await refresh()
+ if(['delete','purge','restore'].includes(action))notifySpaceAndFilesChanged()
  }
  const danger=(s:string,k:string)=>btn(s,()=>ask(s,source,()=>k==='delete'?trashMove(xs):k==='purge'?trashPurge(xs):act(k)),'danger')
  if(trash)return [btn(restore,()=>ask(restore,source,()=>trashRestore(xs))),...(xs.every(y=>!y.permission||y.permission==='owner')?[danger(purge,'purge')]:[])]
@@ -857,7 +866,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
       btn(downloadText,()=>download(content(target,'download')+query({versionId:vKey}),target.name),'outline')
      ]
      if(canWriteVer&&!v.current){
-      vActs.push(btn(restore,()=>ask(restore,target.name,async()=>{await post(baseVerPath+'/'+id(vKey)+'/restore');clearDetails();await refresh()}),'outline'))
+      vActs.push(
+       btn(restore,()=>ask(restore,target.name,async()=>{await post(baseVerPath+'/'+id(vKey)+'/restore');clearDetails();await refresh();notifySpaceAndFilesChanged()}),'outline'),
+       btn(remove,()=>ask(remove,target.name,async()=>{await del(baseVerPath+'/'+id(vKey));clearDetails();await refresh();notifySpaceAndFilesChanged()}),'danger')
+      )
      }
      verBody.append(h('div','stack detailSubItem',
       row(v.current?h('span','detailBadge',t('当前|Current|現在')):null,h('small','muted wrap',metaText)),
@@ -1110,7 +1122,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(page==='recent'){sort.hidden=true;arrow.hidden=true}
  const newFolderBtn=home?btn('＋',()=>{if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}create(parent)},'icon',newFolder):null
  if(newFolderBtn)toolbar.append(newFolderBtn)
- if(trash){const clear='清空回收站|Empty trash|ゴミ箱を空にする';toolbar.append(btn(clear,()=>ask(clear,t(purge),async()=>{await del('/trash');await refresh()}),'danger'))}
+ if(trash){const clear='清空回收站|Empty trash|ゴミ箱を空にする';toolbar.append(btn(clear,()=>ask(clear,t(purge),async()=>{await del('/trash');await refresh();notifySpaceAndFilesChanged()}),'danger'))}
  const applyListing=async(r:Listing,preserve:boolean,reqSignal?:AbortSignal,expectedGen?:number)=>{
   let fallbackName=''
   if(home&&parent&&!r.breadcrumbs?.some(x=>x.id===parent)){

@@ -337,3 +337,181 @@ func TestFileVersionRetentionByDaysAndCountUnion(t *testing.T) {
 		t.Fatalf("clamped storageVersionRetention expected (10,365), got (%d,%d)", mv, vd)
 	}
 }
+
+func TestUserSpaceQuotaHistoricalVersionsSyncAnd507Guidance(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieSuper := seedUserSession(d, "spv-super", "superadmin", 64<<20)
+	cookieA := seedUserSession(d, "spv-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "spv-b", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	upload := func(cookie, parentID, name string, payload []byte, conflict string) M {
+		t.Helper()
+		body, ct := multipartBody(t, parentID, name, payload)
+		target := "/api/v1/files"
+		if conflict != "" {
+			target += "?conflict=" + conflict
+		}
+		rec := callDrive("POST", target, cookie, body, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s (%s): %d %s", name, conflict, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	getSpace := func(cookie string) M {
+		t.Helper()
+		rec := callDrive("GET", "/api/v1/space", cookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET /space: %d %s", rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	getMeUsed := func(cookie string) int64 {
+		t.Helper()
+		rec := callDrive("GET", "/api/v1/me", cookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET /me: %d %s", rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).n("used")
+	}
+
+	// Enable versionDays=7, maxVersions=2 so we can test expired-but-retained historical versions in /space.
+	storGet := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/storage", cookieSuper, nil, nil))
+	storVer := int64(storGet["version"].(float64))
+	if r := callDrive("PATCH", "/api/v1/admin/settings/storage", cookieSuper,
+		strings.NewReader(fmt.Sprintf(`{"version":%d,"values":{"maxVersions":2,"versionDays":7,"trashDays":30}}`, storVer)), jsonHdr); r.Code != 200 {
+		t.Fatalf("PATCH storage: %d %s", r.Code, r.Body.String())
+	}
+
+	// 1. Create 7 distinct versioned files (proves topVersionedFiles limit > 5, up to 20) + 1 trashed file.
+	var recentFileID, recentOldVerID string
+	var mainFileID, mainOldVerID string
+	var expectedActive, expectedVersions int64
+	for i := 1; i <= 7; i++ {
+		name := fmt.Sprintf("ver-doc-%d.txt", i)
+		p1 := []byte(strings.Repeat("a", 100*i))
+		p2 := []byte(strings.Repeat("b", 200*i))
+		f := upload(cookieA, "", name, p1, "")
+		fUp := upload(cookieA, "", name, p2, "overwrite")
+		expectedVersions += int64(len(p1))
+		expectedActive += int64(len(p2))
+		if i == 6 {
+			recentFileID = f.s("id")
+			recentOldVerID = d.one("select id from versions where file=$1 order by seq asc limit 1", recentFileID).s("id")
+		}
+		if i == 7 {
+			mainFileID = f.s("id")
+			// Add a 3rd version so mainFile has 2 historical versions; backdate all 3 past versionDays=7.
+			p3 := []byte(strings.Repeat("c", 500))
+			upload(cookieA, "", name, p3, "overwrite")
+			expectedVersions += int64(len(p2))
+			expectedActive = expectedActive - int64(len(p2)) + int64(len(p3))
+			_ = fUp
+			vers := d.rows("select id from versions where file=$1 order by seq asc", mainFileID)
+			mainOldVerID = vers[0].s("id")
+			d.rows("update versions set created=now()-interval '20 days' where id=$1", vers[0].s("id"))
+			d.rows("update versions set created=now()-interval '15 days' where id=$1", vers[1].s("id"))
+			d.rows("update versions set created=now()-interval '10 days' where id=$1", vers[2].s("id"))
+		}
+	}
+	// Run maintenance: expired-but-retained versions stay intact and MUST remain visible in /space & /me.
+	d.rows("begin")
+	d.runStorageMaintenance()
+	d.rows("commit")
+
+	// Soft-delete one separate file into Trash.
+	trashPayload := []byte(strings.Repeat("t", 1234))
+	fTrash := upload(cookieA, "", "to-trash.txt", trashPayload, "")
+	if r := callDrive("DELETE", "/api/v1/files/"+fTrash.s("id"), cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("soft-delete to-trash.txt: %d %s", r.Code, r.Body.String())
+	}
+	expectedTrash := int64(len(trashPayload))
+	expectedUsed := expectedActive + expectedVersions + expectedTrash
+
+	sp1 := getSpace(cookieA)
+	if sp1.n("active") != expectedActive || sp1.n("versions") != expectedVersions || sp1.n("trash") != expectedTrash || sp1.n("used") != expectedUsed {
+		t.Fatalf("GET /space breakdown mismatch: got active=%d versions=%d trash=%d used=%d; want %d/%d/%d/%d",
+			sp1.n("active"), sp1.n("versions"), sp1.n("trash"), sp1.n("used"),
+			expectedActive, expectedVersions, expectedTrash, expectedUsed)
+	}
+	if meUsed := getMeUsed(cookieA); meUsed != expectedUsed {
+		t.Fatalf("GET /me used=%d must match GET /space used=%d", meUsed, expectedUsed)
+	}
+	topVer := sp1["topVersionedFiles"].([]any)
+	if len(topVer) != 7 {
+		t.Fatalf("expected all 7 versioned files in topVersionedFiles (limit 20), got %d", len(topVer))
+	}
+	// User B isolation: zero visibility into user A's files/versions.
+	spB := getSpace(cookieB)
+	if spB.n("used") != 0 || spB.n("versions") != 0 || len(spB["topVersionedFiles"].([]any)) != 0 {
+		t.Fatalf("user B /space must stay isolated, got %v", spB)
+	}
+
+	// 2. Manual deletion of expired-but-retained historical version immediately frees quota in /space and /me,
+	// leaves active untouched, and writes a 'version' change record for SSE/cross-tab sync.
+	beforeChangeID := d.one("select coalesce(max(id),0) id from changes where owner=$1", "spv-a").n("id")
+	if r := callDrive("DELETE", "/api/v1/files/"+mainFileID+"/versions/"+mainOldVerID, cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("DELETE historical version expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	expectedVersions -= 700 // ver-doc-7 v1 size = 100*7
+	expectedUsed = expectedActive + expectedVersions + expectedTrash
+	sp2 := getSpace(cookieA)
+	if sp2.n("active") != expectedActive || sp2.n("versions") != expectedVersions || sp2.n("used") != expectedUsed || getMeUsed(cookieA) != expectedUsed {
+		t.Fatalf("after deleting expired historical version: space=%d/%d/%d me=%d want active=%d versions=%d used=%d",
+			sp2.n("active"), sp2.n("versions"), sp2.n("used"), getMeUsed(cookieA), expectedActive, expectedVersions, expectedUsed)
+	}
+	if ch := d.one("select id,action from changes where owner=$1 and file=$2 and id>$3 order by id desc limit 1", "spv-a", mainFileID, beforeChangeID); ch == nil || ch.s("action") != "version" {
+		t.Fatalf("manual version delete must record 'version' change for live sync, got %v", ch)
+	}
+
+	// 3. Restoring a historical version immediately updates active/versions/used; exceeding quota returns 507 with Space Analysis guidance.
+	// Use recentFileID (ver-doc-6, v1=600 B, v2=1200 B, both created now -> within 7d window, so restore adds +600 B net).
+	d.rows("update users set quota=$2 where id=$1", "spv-a", expectedUsed+100)
+	overRec := callDrive("POST", "/api/v1/files/"+recentFileID+"/versions/"+recentOldVerID+"/restore", cookieA, strings.NewReader(`{}`), jsonHdr)
+	if overRec.Code != 507 || !strings.Contains(overRec.Body.String(), "空间分析") {
+		t.Fatalf("507 quota on restore must include Space Analysis guidance, got %d %s", overRec.Code, overRec.Body.String())
+	}
+	d.rows("update users set quota=$2 where id=$1", "spv-a", int64(64<<20))
+	if r := callDrive("POST", "/api/v1/files/"+recentFileID+"/versions/"+recentOldVerID+"/restore", cookieA, strings.NewReader(`{}`), jsonHdr); r.Code != 204 {
+		t.Fatalf("restore recent historical version expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	// recentFile old current (1200 B) moves to versions; new restored current is 600 B (+600 B net used).
+	expectedActive = expectedActive - 1200 + 600
+	expectedVersions = expectedVersions + 1200
+	expectedUsed = expectedActive + expectedVersions + expectedTrash
+	sp3a := getSpace(cookieA)
+	if sp3a.n("active") != expectedActive || sp3a.n("versions") != expectedVersions || sp3a.n("used") != expectedUsed || getMeUsed(cookieA) != expectedUsed {
+		t.Fatalf("after restoring recent version: space=%d/%d/%d me=%d want %d/%d/%d",
+			sp3a.n("active"), sp3a.n("versions"), sp3a.n("used"), getMeUsed(cookieA), expectedActive, expectedVersions, expectedUsed)
+	}
+
+	// Now restore mainFileID's expired v2 (1400 B): c.version prunes expired v2 (-1400 B) while making the restored copy current (+1400 B)
+	// and shifting old current v3 (500 B) to versions.
+	remMainVers := d.rows("select v.id,b.size from versions v join blobs b on b.id=v.blob where v.file=$1 order by v.seq asc", mainFileID)
+	restoreTargetID := remMainVers[0].s("id")       // v2 (1400 B)
+	restoreTargetSize := remMainVers[0].n("size")   // 1400 B
+	curBeforeRestoreSize := remMainVers[1].n("size") // v3 (500 B)
+	if r := callDrive("POST", "/api/v1/files/"+mainFileID+"/versions/"+restoreTargetID+"/restore", cookieA, strings.NewReader(`{}`), jsonHdr); r.Code != 204 {
+		t.Fatalf("restore expired historical version expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	expectedActive = expectedActive - curBeforeRestoreSize + restoreTargetSize
+	expectedVersions = expectedVersions + curBeforeRestoreSize - restoreTargetSize
+	expectedUsed = expectedActive + expectedVersions + expectedTrash
+	sp3 := getSpace(cookieA)
+	if sp3.n("active") != expectedActive || sp3.n("versions") != expectedVersions || sp3.n("used") != expectedUsed || getMeUsed(cookieA) != expectedUsed {
+		t.Fatalf("after restore of expired version: space active=%d versions=%d used=%d me=%d; want %d/%d/%d",
+			sp3.n("active"), sp3.n("versions"), sp3.n("used"), getMeUsed(cookieA),
+			expectedActive, expectedVersions, expectedUsed)
+	}
+
+	// 4. Empty Trash immediately zeroes trash and reduces used in /space and /me.
+	if r := callDrive("DELETE", "/api/v1/trash", cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("DELETE /trash expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	expectedTrash = 0
+	expectedUsed = expectedActive + expectedVersions
+	sp4 := getSpace(cookieA)
+	if sp4.n("trash") != 0 || sp4.n("used") != expectedUsed || getMeUsed(cookieA) != expectedUsed {
+		t.Fatalf("after empty trash: trash=%d used=%d me=%d want 0/%d", sp4.n("trash"), sp4.n("used"), getMeUsed(cookieA), expectedUsed)
+	}
+}

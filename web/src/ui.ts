@@ -89,7 +89,7 @@ const errors:Data={
  office_conversion_failed:'无法生成该文档的在线预览|Unable to generate an online preview for this document|この文書のオンラインプレビューを生成できませんでした',
  office_invalid_output:'未能生成有效的文档预览|Could not generate a valid document preview|有効な文書プレビューを生成できませんでした',
  provider:'登录服务不可用|Sign-in service unavailable|ログインサービスを利用できません',
- quota:'容量不足|Insufficient quota|容量が不足しています',
+ quota:'空间不足，可在空间分析中清理|Insufficient space — clean up in Storage space|空き容量が不足しています。「ストレージ分析」から整理できます',
  capacity:'可用存储空间不足|Insufficient storage space|空き容量が不足しています',
  uploads:'未完成上传已达上限|Too many unfinished uploads|未完了のアップロードが上限に達しました',
  expired:'上传已过期或取消，请重新上传|Upload expired or cancelled. Upload again.|期限切れまたは中止済みです。再アップロードしてください',

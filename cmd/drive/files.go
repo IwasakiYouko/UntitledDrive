@@ -219,7 +219,7 @@ func (d *db) quota(uid string, extra int64) {
 	u := d.user(uid)
 	reserved := d.one("select coalesce(sum(size),0) n from uploads where owner=$1 and expires>now()", uid).n("n")
 	if extra > u.n("quota")-u.n("used")-reserved {
-		fail(507, "quota", "可用空间不足")
+		fail(507, "quota", "空间不足，可在空间分析中清理")
 	}
 }
 const (
@@ -635,7 +635,7 @@ func (c *request) files(p []string) any {
 			group by t.id,t.name,t.parent,t.version_id
 			having count(ver.id)>1 and coalesce(sum(b.size) filter(where ver.id<>t.version_id),0)>0
 			order by coalesce(sum(b.size) filter(where ver.id<>t.version_id),0) desc,count(ver.id) desc,t.id asc
-			limit 5
+			limit 20
 		), anc as (
 			select vf.id root_id,f.parent cur_id,0 depth
 			from vf join files f on f.id=vf.id

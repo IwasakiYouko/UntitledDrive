@@ -2,8 +2,14 @@
 import {folder, multipart, response, id, ApiError, type Entry, type Data} from './api'
 import {
   h, div, row, btn, input, title, hint, t, lang, state, toast,
-  modal, size, closeText, retry, done, message, type Action
+  modal, size, closeText, retry, done, message, notifSync, type Action
 } from './ui'
+
+function notifyUploadFilesChanged(uid?:string){
+ const detail:{uid?:string;handled:boolean}={uid,handled:false}
+ window.dispatchEvent(new CustomEvent('fileschanged',{detail}))
+ if(!detail.handled&&uid)notifSync.broadcastFilesChanged(uid)
+}
 
 const tasks=h('aside','tasks stack')
 const upload='上传文件|Upload files|ファイルをアップロード'
@@ -685,7 +691,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
         activeTasks.delete(ctl);bar.remove()
         setStatus('✓ '+t(done))
         ops.replaceChildren(btn('×',()=>{line.remove();pruneTasksBox();syncDuplicateTaskLabels()},'icon',closeText))
-        window.dispatchEvent(new Event('fileschanged'))
+        notifyUploadFilesChanged(owner?.id)
         return
        }
        if(res.outcome==='unconfirmed'){
@@ -744,7 +750,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      forget();session='';lastOffset=0
      cleanupTask()
      if(!silent)toast(res.message)
-     window.dispatchEvent(new Event('fileschanged'))
+     notifyUploadFilesChanged(owner?.id)
      return res
     }
     cancelling=false;cancelled=false;running=false;paused=false
@@ -951,7 +957,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     bar.remove()
     setStatus('✓ '+t(done))
     ops.replaceChildren(btn('×',()=>{line.remove();pruneTasksBox();syncDuplicateTaskLabels()},'icon',closeText))
-    window.dispatchEvent(new Event('fileschanged'))
+    notifyUploadFilesChanged(owner?.id)
    }catch(e){
     if(seq===runSeq){running=false;controller=null}
     if(!alive(seq))return

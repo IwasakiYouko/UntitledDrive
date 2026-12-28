@@ -1056,13 +1056,16 @@ function spaceView(user:User,signal?:AbortSignal){
    filesHost.append(ol)
   }
   const versionedHost=rawVersioned.length?div(
-   h('strong','',t('历史版本占用靠前的文件|Files using the most historical version space|履歴バージョン容量上位ファイル')),
+   h('strong','',t('历史版本占用靠前的文件（最多 20 个）|Files using the most historical version space (top 20)|履歴バージョン容量上位ファイル（最大20件）')),
+   hint('包含全部仍在保留中的历史版本（含策略调整或超过按天保留期后仍留存、尚未被新写入覆盖或手动删除的旧版），均实时计入个人配额；点击「去清理版本」打开文件详情即可预览、还原或手动删除单个旧版本并立即释放配额。|Includes all retained historical versions—including older versions still kept after policy changes or past a day-retention window until overwritten or manually deleted—all counted toward your quota. Click Clean versions to open Details and preview, restore, or manually delete old versions to free quota immediately.|ポリシー変更後や保持日数経過後も上書き・手動削除されるまで残っている旧版を含め、保持中の全履歴バージョンが個人容量に計上されます。「履歴を整理」から詳細を開いて個別に削除すると容量が即時解放されます。'),
    h('ul','spaceGroups',...rawVersioned.map(vf=>h('li','spaceGroupRow row',
     h('strong','wrap',String(vf.path||vf.name||'')),
     h('span','end muted',`${Number(vf.versionCount||1)-1} ${t('个旧版本|older version(s)|件の旧版')} · ${size(Number(vf.versionsBytes||0))}`),
     btn('去清理版本|Clean versions|履歴を整理',()=>jumpToSpaceFile(String(vf.parentId||''),String(vf.id||'')),'outline')
    )))
-  ):null
+  ):(versions&&versions>0?div(
+   hint('当前历史版本占用均计入个人配额（含策略调整或超过按天保留期后仍留存的旧版）；可前往对应文件详情或回收站手动清理不需要的旧版本。|All retained historical versions count toward your quota (including versions kept after policy changes or past a day window); open file details or Trash to manually clean up unneeded versions.|保持中の全履歴バージョン（設定変更後や保持日数経過後に残る旧版を含む）が個人容量に計上されます。不要な旧版はファイル詳細またはゴミ箱から手動で削除できます。')
+  ):null)
   const largestFilesCard=card(
    title('占用最大的 20 个文件|Top 20 largest files|容量上位20ファイル'),
    hint('按当前版本大小排序，仅列本人未进回收站的有效文件；点击「去清理」将定位至所在目录并选中该文件（含详情与历史版本入口）。|Ordered by current version size across your active non-trashed files. Clean up opens the containing folder and focuses the file for deletion or version cleanup.|現在バージョンのサイズ順に表示します。「整理する」で保存先フォルダを開き該当ファイルを選択します。'),
