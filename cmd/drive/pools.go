@@ -68,11 +68,7 @@ func (c *request) pools(p []string) any {
 		return M{"items": items, "summary": summary}
 	case "POST":
 		if key == "" {
-
-			w := m.n("weight")
-			if w == 0 {
-				w = 1
-			}
+			weightMode, w := parsePoolWeightInput(m, "auto", 1, true)
 			initStatus := m.s("status")
 			if initStatus == "" {
 				initStatus = "active"
@@ -92,8 +88,8 @@ func (c *request) pools(p []string) any {
 					_ = bulk.Remove(key)
 				})
 			})
-			if initStatus != "active" {
-				c.rows("update pools set status=$2 where id=$1", key, initStatus)
+			if initStatus != "active" || weightMode != "auto" {
+				c.rows("update pools set status=$2,weight_mode=$3 where id=$1", key, initStatus, weightMode)
 			}
 			_, _, evals := c.snapshotPools()
 			if ev := evals[key]; ev != nil {
@@ -172,11 +168,12 @@ func (c *request) pools(p []string) any {
 	case "PATCH":
 		x := require(c.one(poolSQL+" where id=$1", key))
 		prevStatus := x.s("status")
-		for _, k := range []string{"name", "status", "budget", "weight"} {
+		for _, k := range []string{"name", "status", "budget"} {
 			if m.has(k) {
 				x[k] = m[k]
 			}
 		}
+		weightMode, weight := parsePoolWeightInput(m, x.s("weightMode"), x.n("weight"), false)
 		if x.s("driver") != "local" && x.n("budget") <= 0 {
 			bad()
 		}
@@ -187,7 +184,7 @@ func (c *request) pools(p []string) any {
 		if prevStatus != "active" && x.s("status") == "active" {
 			c.verifyPoolActivation(key, x.s("driver"))
 		}
-		c.rows("update pools set name=$2,budget=$3,weight=$4,status=$5 where id=$1", key, name, x.n("budget"), x.n("weight"), x.s("status"))
+		c.rows("update pools set name=$2,budget=$3,weight=$4,weight_mode=$5,status=$6 where id=$1", key, name, x.n("budget"), weight, weightMode, x.s("status"))
 		_, _, evals := c.snapshotPools()
 		if ev := evals[key]; ev != nil {
 			return ev.item

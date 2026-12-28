@@ -2750,24 +2750,24 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 			t.Fatalf("schemaMigrations[%d].rev=%d want %d", i, step.rev, i+1)
 		}
 	}
-	if expectedStorageRevision() != 19 {
-		t.Fatalf("expectedStorageRevision=%d want 19", expectedStorageRevision())
+	if expectedStorageRevision() != 20 {
+		t.Fatalf("expectedStorageRevision=%d want 20", expectedStorageRevision())
 	}
 	for i, step := range storageMigrations {
 		if step.rev != int64(i+1) {
 			t.Fatalf("storageMigrations[%d].rev=%d want %d", i, step.rev, i+1)
 		}
 	}
-	if !schemaLedgerComplete(M{"n": int64(19), "min_v": int64(1), "max_v": int64(19)}, 19) {
-		t.Fatal("exact 1..19 ledger must pass")
+	if !schemaLedgerComplete(M{"n": int64(20), "min_v": int64(1), "max_v": int64(20)}, 20) {
+		t.Fatal("exact 1..20 ledger must pass")
 	}
 	for _, badLedger := range []M{
 		nil,
-		{"n": int64(18), "min_v": int64(1), "max_v": int64(19)},
-		{"n": int64(19), "min_v": int64(0), "max_v": int64(19)},
-		{"n": int64(20), "min_v": int64(1), "max_v": int64(20)},
+		{"n": int64(19), "min_v": int64(1), "max_v": int64(20)},
+		{"n": int64(20), "min_v": int64(0), "max_v": int64(20)},
+		{"n": int64(21), "min_v": int64(1), "max_v": int64(21)},
 	} {
-		if schemaLedgerComplete(badLedger, 19) {
+		if schemaLedgerComplete(badLedger, 20) {
 			t.Fatalf("non-contiguous ledger %v must fail", badLedger)
 		}
 	}
@@ -2822,8 +2822,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		runStartupBootstrap(emptyState)
 		onStorageMigrationApply = nil
 
-		if len(applied) != 19 {
-			t.Fatalf("fresh DB expected 19 storage migrations applied, got %v", applied)
+		if len(applied) != 20 {
+			t.Fatalf("fresh DB expected 20 storage migrations applied, got %v", applied)
 		}
 		for i, rev := range applied {
 			if rev != int64(i+1) {
@@ -2839,8 +2839,11 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		if v := de.one("select array_agg(v order by v)::text v from schema_version").s("v"); v != "{1,2,3,4}" {
 			t.Fatalf("unexpected fresh schema_version: %s", v)
 		}
-		if v := de.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19}" {
+		if v := de.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20}" {
 			t.Fatalf("unexpected fresh storage_revision: %s", v)
+		}
+		if wm := de.one("select weight_mode from pools where id='default'").s("weight_mode"); wm != "auto" {
+			t.Fatalf("fresh install default pool expected weight_mode='auto', got %q", wm)
 		}
 		if n := de.one("select count(*) n from page_builtin_state where acked_rev=current_rev and current_rev<>''").n("n"); n != 2 {
 			t.Fatalf("fresh DB expected 2 acked page_builtin_state rows, got %d", n)
@@ -2857,8 +2860,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		facts := M(dbChk["facts"].(map[string]any))
 		if dbChk.s("status") != "pass" || dbChk.s("code") != "ok" ||
 			jsonInt64(t, facts, "schemaVersion") != 4 ||
-			jsonInt64(t, facts, "storageRevision") != 19 ||
-			jsonInt64(t, facts, "expectedStorageRevision") != 19 {
+			jsonInt64(t, facts, "storageRevision") != 20 ||
+			jsonInt64(t, facts, "expectedStorageRevision") != 20 {
 			t.Fatalf("unexpected database setup check: %v", dbChk)
 		}
 		if p, ok := catchProblem(func() {
@@ -3029,19 +3032,24 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		runStartupBootstrap(v3State)
 		onStorageMigrationApply = nil
 
-		if len(applied) != 16 {
-			t.Fatalf("v3->v19 retry expected 16 applied revisions (4..19), got %v", applied)
+		if len(applied) != 17 {
+			t.Fatalf("v3->v20 retry expected 17 applied revisions (4..20), got %v", applied)
 		}
 		for i, rev := range applied {
 			if rev != int64(i+4) {
-				t.Fatalf("v3->v19 upgrade order mismatch at %d: got %v", i, applied)
+				t.Fatalf("v3->v20 upgrade order mismatch at %d: got %v", i, applied)
 			}
 		}
 		if token != "" {
 			t.Fatal("populated upgraded instance must not issue a setup token")
 		}
-		if v := d3.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19}" {
+		if v := d3.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20}" {
 			t.Fatalf("unexpected upgraded storage_revision: %s", v)
+		}
+
+		// POOL-05 v20 upgrade compatibility: pre-existing stock pool preserves manual weight_mode without silent policy drift.
+		if defRow := d3.one("select weight, weight_mode from pools where id='default'"); defRow == nil || defRow.n("weight") != 1 || defRow.s("weight_mode") != "manual" {
+			t.Fatalf("v3->v20 existing pool must preserve weight_mode='manual' and weight=1, got %v", defRow)
 		}
 
 		// POOL-05 v19 backfill: legacy users.pool='default' becomes a user-scope pool_rule without overflow.
@@ -4111,5 +4119,242 @@ func TestPoolUserGroupsAndRoutingPrecedenceOverflow(t *testing.T) {
 		if d.one("select id from audit where action=$1 limit 1", act) == nil {
 			t.Fatalf("missing required audit entry %q", act)
 		}
+	}
+}
+
+func TestPoolAutoAndManualWeightSelectionAndCompat(t *testing.T) {
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "aw-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "aw-u", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	prevRand := chooseRandFloat
+	prevStat := statPoolFS
+	t.Cleanup(func() {
+		chooseRandFloat = prevRand
+		statPoolFS = prevStat
+	})
+
+	// 1. Fresh default pool defaults to weightMode="auto"; API defaults & legacy numeric weight backward compat.
+	initPools := decodeJSON(t, callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil))
+	defPool := findPoolItem(t, initPools, "default")
+	if defPool.s("weightMode") != "auto" || defPool["effectiveWeightBytes"] == nil {
+		t.Fatalf("fresh default pool expected weightMode=auto with effectiveWeightBytes, got %v", defPool)
+	}
+
+	// Omitted weightMode & weight -> defaults to auto (BD-33).
+	cAuto1 := callDrive("POST", "/api/v1/admin/pools", superCookie,
+		strings.NewReader(fmt.Sprintf(`{"name":"Auto Pool 1","driver":"local","budget":%d}`, 100<<20)), jsonHdr)
+	if cAuto1.Code != 200 {
+		t.Fatalf("create pAuto1 default auto: %d %s", cAuto1.Code, cAuto1.Body.String())
+	}
+	pAuto1Obj := decodeJSON(t, cAuto1)
+	pAuto1 := pAuto1Obj.s("id")
+	if pAuto1Obj.s("weightMode") != "auto" {
+		t.Fatalf("POST without weight expected weightMode=auto, got %v", pAuto1Obj)
+	}
+
+	// Explicit weightMode="auto".
+	cAuto2 := callDrive("POST", "/api/v1/admin/pools", superCookie,
+		strings.NewReader(fmt.Sprintf(`{"name":"Auto Pool 2","driver":"local","budget":%d,"weightMode":"auto"}`, 300<<20)), jsonHdr)
+	if cAuto2.Code != 200 {
+		t.Fatalf("create pAuto2 explicit auto: %d %s", cAuto2.Code, cAuto2.Body.String())
+	}
+	pAuto2 := decodeJSON(t, cAuto2).s("id")
+
+	// Legacy numeric weight without weightMode -> manual compat.
+	cLeg := callDrive("POST", "/api/v1/admin/pools", superCookie,
+		strings.NewReader(`{"name":"Legacy Manual Pool","driver":"local","budget":0,"weight":7}`), jsonHdr)
+	if cLeg.Code != 200 {
+		t.Fatalf("create legacy manual pool: %d %s", cLeg.Code, cLeg.Body.String())
+	}
+	legObj := decodeJSON(t, cLeg)
+	legID := legObj.s("id")
+	if legObj.s("weightMode") != "manual" || jsonInt64(t, legObj, "weight") != 7 || legObj["effectiveWeightBytes"] != nil {
+		t.Fatalf("legacy POST with weight=7 expected manual/7/nil effectiveWeightBytes, got %v", legObj)
+	}
+
+	// Invalid weightMode / manual weight validation -> 400.
+	for _, badBody := range []string{
+		`{"name":"BadWM","driver":"local","budget":0,"weightMode":"bogus"}`,
+		`{"name":"MissingManualW","driver":"local","budget":0,"weightMode":"manual"}`,
+		`{"name":"OverManualW","driver":"local","budget":0,"weightMode":"manual","weight":1001}`,
+		`{"name":"ZeroManualW","driver":"local","budget":0,"weightMode":"manual","weight":0}`,
+	} {
+		if r := callDrive("POST", "/api/v1/admin/pools", superCookie, strings.NewReader(badBody), jsonHdr); r.Code != 400 {
+			t.Fatalf("POST %s expected 400, got %d %s", badBody, r.Code, r.Body.String())
+		}
+	}
+
+	// PATCH auto <-> manual preserves stored fallback weight; legacy PATCH {"weight":9} switches to manual; {"weight":null} switches to auto.
+	if r := callDrive("PATCH", "/api/v1/admin/pools/"+legID, superCookie, strings.NewReader(`{"weightMode":"auto"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("PATCH legID auto: %d %s", r.Code, r.Body.String())
+	} else if o := decodeJSON(t, r); o.s("weightMode") != "auto" || jsonInt64(t, o, "weight") != 7 {
+		t.Fatalf("PATCH weightMode=auto should preserve fallback weight=7, got %v", o)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/pools/"+legID, superCookie, strings.NewReader(`{"weightMode":"manual"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("PATCH legID back to manual: %d %s", r.Code, r.Body.String())
+	} else if o := decodeJSON(t, r); o.s("weightMode") != "manual" || jsonInt64(t, o, "weight") != 7 {
+		t.Fatalf("PATCH weightMode=manual without weight should keep weight=7, got %v", o)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/pools/"+legID, superCookie, strings.NewReader(`{"weight":9}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("legacy PATCH weight=9: %d %s", r.Code, r.Body.String())
+	} else if o := decodeJSON(t, r); o.s("weightMode") != "manual" || jsonInt64(t, o, "weight") != 9 {
+		t.Fatalf("legacy PATCH weight=9 expected manual/9, got %v", o)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/pools/"+legID, superCookie, strings.NewReader(`{"weight":null}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("PATCH weight=null -> auto: %d %s", r.Code, r.Body.String())
+	} else if o := decodeJSON(t, r); o.s("weightMode") != "auto" || jsonInt64(t, o, "weight") != 9 {
+		t.Fatalf("PATCH weight=null expected auto preserving weight=9, got %v", o)
+	}
+
+	// Stub statPoolFS so pAuto1 and pAuto2 have ample disk space and exact budget-governed writable capacity (100 MiB vs 300 MiB).
+	bulkRoot := filepath.Join(root, "postgres", "bulk")
+	statPoolFS = func(path string) (fsStats, error) {
+		switch path {
+		case bulkRoot, bulk.Name(), filepath.Join(bulkRoot, "default"), filepath.Join(bulk.Name(), "default"):
+			return fsStats{dev: 900, fsType: 0xef53, free: 10 << 30, rawWritable: 9 << 30}, nil
+		case filepath.Join(bulkRoot, pAuto1), filepath.Join(bulk.Name(), pAuto1):
+			return fsStats{dev: 901, fsType: 0xef53, free: 10 << 30, rawWritable: 9 << 30}, nil
+		case filepath.Join(bulkRoot, pAuto2), filepath.Join(bulk.Name(), pAuto2):
+			return fsStats{dev: 902, fsType: 0xef53, free: 10 << 30, rawWritable: 9 << 30}, nil
+		default:
+			return prevStat(path)
+		}
+	}
+
+	// Pin aw-u to [pAuto1, pAuto2] with allowOverflow=false.
+	if r := callDrive("PUT", "/api/v1/admin/pool-rules/user/aw-u", superCookie,
+		strings.NewReader(fmt.Sprintf(`{"poolIds":[%q,%q],"allowOverflow":false}`, pAuto1, pAuto2)), jsonHdr); r.Code != 200 {
+		t.Fatalf("set user multi-pool rule: %d %s", r.Code, r.Body.String())
+	}
+
+	uploadSample := func(name string, draw float64, sz int) string {
+		t.Helper()
+		chooseRandFloat = func() float64 { return draw }
+		body, ct := multipartBody(t, "", name, bytes.Repeat([]byte("w"), sz))
+		rec := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s (draw=%.2f): %d %s", name, draw, rec.Code, rec.Body.String())
+		}
+		return d.one("select pool from tree where id=$1", decodeJSON(t, rec).s("id")).s("pool")
+	}
+
+	// 2. Pure auto tier: pAuto1 writable=100 MiB, pAuto2 writable=300 MiB (exact 1:3 boundary at 0.25).
+	for i, tc := range []struct {
+		draw float64
+		want string
+	}{
+		{0.05, pAuto1},
+		{0.15, pAuto1},
+		{0.24, pAuto1},
+		{0.26, pAuto2},
+		{0.50, pAuto2},
+		{0.75, pAuto2},
+		{0.95, pAuto2},
+	} {
+		if got := uploadSample(fmt.Sprintf("auto-1to3-%d.bin", i), tc.draw, 16); got != tc.want {
+			t.Fatalf("pure auto 1:3 draw=%.2f expected %s, got %s", tc.draw, tc.want, got)
+		}
+	}
+
+	// Dynamic writable shift: lower pAuto2 budget to 100 MiB -> 1:1 boundary at 0.50 without extra disk probe.
+	if r := callDrive("PATCH", "/api/v1/admin/pools/"+pAuto2, superCookie,
+		strings.NewReader(fmt.Sprintf(`{"budget":%d}`, 100<<20)), jsonHdr); r.Code != 200 {
+		t.Fatalf("update pAuto2 budget to 100 MiB: %d %s", r.Code, r.Body.String())
+	}
+	if got := uploadSample("auto-1to1-low.bin", 0.45, 16); got != pAuto1 {
+		t.Fatalf("pure auto 1:1 draw=0.45 expected %s, got %s", pAuto1, got)
+	}
+	if got := uploadSample("auto-1to1-high.bin", 0.55, 16); got != pAuto2 {
+		t.Fatalf("pure auto 1:1 draw=0.55 expected %s, got %s", pAuto2, got)
+	}
+
+	// 3. Pure manual tier: pAuto1 budget=300 MiB (manual weight=1) vs pAuto2 budget=100 MiB (manual weight=2).
+	// Manual ratio 1:2 (boundary 1/3) must govern rather than writable 3:1 (0.75).
+	if r := callDrive("PATCH", "/api/v1/admin/pools/"+pAuto1, superCookie,
+		strings.NewReader(fmt.Sprintf(`{"budget":%d,"weightMode":"manual","weight":1}`, 300<<20)), jsonHdr); r.Code != 200 {
+		t.Fatalf("set pAuto1 manual 1: %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/pools/"+pAuto2, superCookie,
+		strings.NewReader(`{"weightMode":"manual","weight":2}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("set pAuto2 manual 2: %d %s", r.Code, r.Body.String())
+	}
+	for i, tc := range []struct {
+		draw float64
+		want string
+	}{
+		{0.10, pAuto1},
+		{0.30, pAuto1},
+		{0.36, pAuto2},
+		{0.60, pAuto2},
+		{0.90, pAuto2},
+	} {
+		if got := uploadSample(fmt.Sprintf("manual-1to2-%d.bin", i), tc.draw, 16); got != tc.want {
+			t.Fatalf("pure manual 1:2 draw=%.2f expected %s, got %s", tc.draw, tc.want, got)
+		}
+	}
+
+	// 4. Conservative fallback on undecided cases:
+	// (a) Mixed auto (pAuto1: auto, fallback weight=1, writable 300 MiB) + manual (pAuto2: manual, weight=2, writable 100 MiB).
+	// Must NOT starve pAuto2 by comparing raw bytes (300 MiB) against manual 2; falls back to stored numeric weights 1:2.
+	if r := callDrive("PATCH", "/api/v1/admin/pools/"+pAuto1, superCookie, strings.NewReader(`{"weightMode":"auto"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("switch pAuto1 back to auto: %d %s", r.Code, r.Body.String())
+	}
+	if got := uploadSample("mixed-low.bin", 0.20, 16); got != pAuto1 {
+		t.Fatalf("mixed tier fallback 1:2 draw=0.20 expected %s, got %s", pAuto1, got)
+	}
+	if got := uploadSample("mixed-mid.bin", 0.50, 16); got != pAuto2 {
+		t.Fatalf("mixed tier fallback 1:2 draw=0.50 must not starve manual pool %s, got %s", pAuto2, got)
+	}
+
+	// (b) Auto pool with unknown physical writable capacity (hasStorageFS=false) conservatively falls back to numeric weights.
+	unknownCandidates := []*poolEval{
+		{id: "local-auto", weightMode: "auto", weight: 1, hasStorageFS: true, rawWriteLimit: 300 << 20},
+		{id: "remote-auto-unknown", weightMode: "auto", weight: 2, hasStorageFS: false, rawWriteLimit: 100 << 20},
+	}
+	chooseRandFloat = func() float64 { return 0.50 }
+	if got := pickWeightedPool(unknownCandidates); got != "remote-auto-unknown" {
+		t.Fatalf("auto tier with unknown-capacity pool expected numeric fallback (1:2 -> remote at 0.50), got %s", got)
+	}
+
+	// 5. POOL-06 in-flight tus binding unchanged across weight-mode changes + allowOverflow=false boundary preserved.
+	chooseRandFloat = func() float64 { return 0.10 }
+	tusPayload := bytes.Repeat([]byte("P"), 128)
+	tusCreate := callDrive("POST", "/api/upload/tus", userCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   strconv.Itoa(len(tusPayload)),
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "inflight-weight-change.bin"}),
+	})
+	if tusCreate.Code != 201 {
+		t.Fatalf("tus create: %d %s", tusCreate.Code, tusCreate.Body.String())
+	}
+	tusLoc := tusCreate.Header().Get("Location")
+	tusID := tusLoc[strings.LastIndex(tusLoc, "/")+1:]
+	if got := d.one("select pool from uploads where id=$1", tusID).s("pool"); got != pAuto1 {
+		t.Fatalf("expected tus upload bound to %s, got %s", pAuto1, got)
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/pools/"+pAuto2, superCookie, strings.NewReader(`{"weightMode":"manual","weight":999}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("boost pAuto2 manual weight: %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/pools/"+pAuto1, superCookie, strings.NewReader(`{"status":"readonly"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("set pAuto1 readonly: %d %s", r.Code, r.Body.String())
+	}
+	tusPatch := callDrive("PATCH", tusLoc, userCookie, bytes.NewReader(tusPayload), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+	})
+	if tusPatch.Code != 204 || d.one("select pool from tree where id=$1", tusPatch.Header().Get("Upload-File-Id")).s("pool") != pAuto1 {
+		t.Fatalf("in-flight tus upload must finish on original pool %s after weight/status change: %d %s", pAuto1, tusPatch.Code, tusPatch.Body.String())
+	}
+
+	// Overflow boundary preserved: shrink pAuto2 budget to 100 B while pAuto1 is readonly -> upload 512 B returns 507 capacity (never spills to default).
+	if r := callDrive("PATCH", "/api/v1/admin/pools/"+pAuto2, superCookie, strings.NewReader(`{"budget":100}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("shrink pAuto2 budget: %d %s", r.Code, r.Body.String())
+	}
+	bodyOver, ctOver := multipartBody(t, "", "no-spill.bin", bytes.Repeat([]byte("Z"), 512))
+	if recOver := callDrive("POST", "/api/v1/files", userCookie, bodyOver, map[string]string{"Content-Type": ctOver}); recOver.Code != 507 || decodeJSON(t, recOver).s("code") != "capacity" {
+		t.Fatalf("over-budget pinned tier with allowOverflow=false expected 507 capacity, got %d %s", recOver.Code, recOver.Body.String())
 	}
 }

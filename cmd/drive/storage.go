@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"mime"
 	"os"
 	"path/filepath"
@@ -244,7 +245,7 @@ func (d *db) checkInFlightPool(pid string) {
 	}
 }
 
-const poolSQL = `select id,name,status,driver,budget,weight,(select coalesce(sum(dead),0) from packs where pool=p.id) "deadBytes",coalesce((select reason from remote_health h where h.endpoint=p.endpoint_id and halted),case when p.driver='node' and not exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id) then 'revoked' end) "suspendedReason",(select count(*) from transfers t where t.pool=p.id and t.status='queued') pending,(select count(*) from transfers t where t.pool=p.id and t.status='failed') failed,created "createdAt",
+const poolSQL = `select id,name,status,driver,budget,weight,weight_mode "weightMode",(select coalesce(sum(dead),0) from packs where pool=p.id) "deadBytes",coalesce((select reason from remote_health h where h.endpoint=p.endpoint_id and halted),case when p.driver='node' and not exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id) then 'revoked' end) "suspendedReason",(select count(*) from transfers t where t.pool=p.id and t.status='queued') pending,(select count(*) from transfers t where t.pool=p.id and t.status='failed') failed,created "createdAt",
  (select coalesce(sum(size),0) from blobs b where pool=p.id or exists(select from replicas r where r.blob=b.id and r.pool=p.id)) used,
  (select coalesce(sum(size),0) from uploads where pool=p.id and expires>now()) reserved from pools p`
 
@@ -297,6 +298,8 @@ type poolEval struct {
 	status            string
 	driver            string
 	budget            int64
+	weight            int64
+	weightMode        string
 	used              int64
 	deadBytes         int64
 	reserved          int64
@@ -345,7 +348,7 @@ type capGroupState struct {
 }
 
 func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
-	rows := d.rows(`select p.id,p.name,p.status,p.driver,p.budget,p.weight,p.marker,
+	rows := d.rows(`select p.id,p.name,p.status,p.driver,p.budget,p.weight,p.weight_mode "weightMode",p.marker,
 		(select coalesce(sum(dead),0) from packs where pool=p.id) "deadBytes",
 		coalesce((select reason from remote_health h where h.endpoint=p.endpoint_id and halted),case when p.driver='node' and not exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id) then 'revoked' end) "suspendedReason",
 		(select count(*) from transfers t where t.pool=p.id and t.status='queued') pending,
@@ -379,6 +382,8 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 			status:          r.s("status"),
 			driver:          r.s("driver"),
 			budget:          r.n("budget"),
+			weight:          r.n("weight"),
+			weightMode:      fallback(r.s("weightMode"), "auto"),
 			used:            r.n("used"),
 			deadBytes:       r.n("deadBytes"),
 			reserved:        r.n("reserved"),
@@ -615,6 +620,11 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 		ev.item["physicalFree"] = physicalFree
 		ev.item["budgetRemaining"] = budgetRemaining
 		ev.item["writable"] = writable
+		var effectiveWeightBytes any = nil
+		if ev.weightMode == "auto" && ev.hasStorageFS && ev.canWrite && ev.rawWriteLimit > 0 {
+			effectiveWeightBytes = ev.rawWriteLimit
+		}
+		ev.item["effectiveWeightBytes"] = effectiveWeightBytes
 		items = append(items, ev.item)
 	}
 
@@ -672,42 +682,110 @@ func (d *db) choose(owner string, n int64) string {
 	return d.chooseForUpload(owner, n, false)
 }
 
+var chooseRandFloat = rand.Float64
+
+// pickWeightedPool chooses one eligible pool from the matched rule tier.
+// Per B1.20 BD-33/POOL-05:
+//   - When every eligible pool uses weightMode="auto" and has measured positive
+//     filesystem writable capacity, probability is strictly proportional to
+//     each pool's current writable bytes (ev.rawWriteLimit).
+//   - When every eligible pool uses weightMode="manual", probability is strictly
+//     proportional to each pool's explicit weight (1..1000).
+//   - For undecided combinations (mixing auto and manual in the same tier, or an
+//     auto pool whose physical writable capacity is unknown), conservatively fall
+//     back to the existing stored numeric weight (1..1000) without inventing a
+//     unit conversion or fabricating physical free space.
+func pickWeightedPool(candidates []*poolEval) string {
+	if len(candidates) == 1 {
+		return candidates[0].id
+	}
+	allAutoKnown := true
+	for _, ev := range candidates {
+		if ev.weightMode != "auto" || !ev.hasStorageFS || ev.rawWriteLimit <= 0 {
+			allAutoKnown = false
+			break
+		}
+	}
+	weights := make([]float64, len(candidates))
+	total := 0.0
+	for i, ev := range candidates {
+		var w float64
+		if allAutoKnown {
+			w = float64(ev.rawWriteLimit)
+		} else {
+			mw := ev.weight
+			if mw < 1 {
+				mw = 1
+			}
+			w = float64(mw)
+		}
+		weights[i] = w
+		total += w
+	}
+	r := chooseRandFloat()
+	if r < 0 {
+		r = 0
+	} else if r >= 1 {
+		r = 0.9999999999999999
+	}
+	target := r * total
+	acc := 0.0
+	for i, w := range weights {
+		acc += w
+		if target < acc {
+			return candidates[i].id
+		}
+	}
+	return candidates[len(candidates)-1].id
+}
+
 func (d *db) chooseForUpload(owner string, n int64, streaming bool) string {
 	d.checkPool("default", false)
-	_, _, evals := d.snapshotPools()
+	items, _, evals := d.snapshotPools()
 	rule := d.resolvePoolRule(owner)
 
 	pickFrom := func(candidateIDs []string) (chosen string, sawCapacity bool) {
-		var rows []M
-		if len(candidateIDs) == 0 {
-			rows = d.rows("select id from pools order by -ln(1-random())/weight")
-		} else {
-			rows = d.rows("select id from pools where id in (select jsonb_array_elements_text($1::jsonb)) order by -ln(1-random())/weight", jsonStr(candidateIDs))
+		var candSet map[string]bool
+		if len(candidateIDs) > 0 {
+			candSet = make(map[string]bool, len(candidateIDs))
+			for _, pid := range candidateIDs {
+				candSet[pid] = true
+			}
 		}
-		zeroFit := ""
-		for _, row := range rows {
-			ev := evals[row.s("id")]
+		eligible := make([]*poolEval, 0, len(items))
+		zeroFit := make([]*poolEval, 0, len(items))
+		for _, item := range items {
+			pid := item.s("id")
+			if candSet != nil && !candSet[pid] {
+				continue
+			}
+			ev := evals[pid]
 			if ev == nil || !ev.healthyForWrite {
 				continue
 			}
 			if streaming && n == 0 {
 				if ev.canFit(1) {
-					return ev.id, false
+					eligible = append(eligible, ev)
+					continue
 				}
-				if ev.canFit(0) && zeroFit == "" {
-					zeroFit = ev.id
+				if ev.canFit(0) {
+					zeroFit = append(zeroFit, ev)
 					continue
 				}
 				sawCapacity = true
 				continue
 			}
 			if ev.canFit(n) {
-				return ev.id, false
+				eligible = append(eligible, ev)
+				continue
 			}
 			sawCapacity = true
 		}
-		if zeroFit != "" {
-			return zeroFit, false
+		if len(eligible) > 0 {
+			return pickWeightedPool(eligible), false
+		}
+		if len(zeroFit) > 0 {
+			return pickWeightedPool(zeroFit), false
 		}
 		return "", sawCapacity
 	}

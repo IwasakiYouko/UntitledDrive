@@ -11,6 +11,82 @@ import (
 //go:embed migrations/pools_002.sql
 var poolRulesMigration string
 
+//go:embed migrations/pools_003.sql
+var poolWeightModeMigration string
+
+func parseManualPoolWeight(raw any) int64 {
+	var w int64
+	switch v := raw.(type) {
+	case float64:
+		if v != float64(int64(v)) {
+			bad()
+		}
+		w = int64(v)
+	case int64:
+		w = v
+	case int:
+		w = int64(v)
+	default:
+		bad()
+	}
+	if w < 1 || w > 1000 {
+		bad()
+	}
+	return w
+}
+
+// parsePoolWeightInput parses weightMode ("auto"|"manual") and weight (1..1000)
+// for POST /admin/pools (isCreate=true) and PATCH /admin/pools/{id} (isCreate=false),
+// defaulting new pools without explicit manual weight to "auto" (BD-33/POOL-05)
+// while remaining backward-compatible with legacy callers sending numeric weight.
+func parsePoolWeightInput(m M, existingMode string, existingWeight int64, isCreate bool) (string, int64) {
+	if existingMode != "auto" && existingMode != "manual" {
+		existingMode = "auto"
+	}
+	if existingWeight < 1 || existingWeight > 1000 {
+		existingWeight = 1
+	}
+	if m.has("weightMode") {
+		wm, ok := m["weightMode"].(string)
+		if !ok || (wm != "auto" && wm != "manual") {
+			bad()
+		}
+		if wm == "auto" {
+			w := existingWeight
+			if m.has("weight") && m["weight"] != nil {
+				w = parseManualPoolWeight(m["weight"])
+			}
+			return "auto", w
+		}
+		if m.has("weight") {
+			if m["weight"] == nil {
+				bad()
+			}
+			return "manual", parseManualPoolWeight(m["weight"])
+		}
+		if isCreate {
+			bad()
+		}
+		return "manual", existingWeight
+	}
+	if isCreate {
+		if !m.has("weight") || m["weight"] == nil {
+			return "auto", 1
+		}
+		if f, ok := m["weight"].(float64); ok && f == 0 {
+			return "auto", 1
+		}
+		return "manual", parseManualPoolWeight(m["weight"])
+	}
+	if m.has("weight") {
+		if m["weight"] == nil {
+			return "auto", existingWeight
+		}
+		return "manual", parseManualPoolWeight(m["weight"])
+	}
+	return existingMode, existingWeight
+}
+
 // sanitizeSelfUser strips admin-only storage pool and group assignment fields
 // from user-facing self endpoints (POOL-05 / POOL-16).
 func sanitizeSelfUser(u M) M {
@@ -472,9 +548,11 @@ func (c *request) adminPoolRules(p []string) any {
 				"unavailableReason": it.s("unavailableReason"),
 				"canWrite":          it.b("canWrite"),
 				"writable":          it["writable"],
-				"budget":            it.n("budget"),
-				"used":              it.n("used"),
-				"weight":            it.n("weight"),
+				"budget":               it.n("budget"),
+				"used":                 it.n("used"),
+				"weight":               it.n("weight"),
+				"weightMode":           fallback(it.s("weightMode"), "auto"),
+				"effectiveWeightBytes": it["effectiveWeightBytes"],
 			})
 		}
 

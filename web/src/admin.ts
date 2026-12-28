@@ -1345,6 +1345,20 @@ function formatEffectiveLinkPolicySummary(eff?:Data){
 const poolRuleNewOnlyText='只影响新上传的文件，已有文件需要另建迁移任务。|Applies to new uploads only. Create a move task for existing files.|これからアップロードするファイルにだけ適用されます。既存のファイルは、移動タスクを作成してください。'
 const poolGroupHintText='用户组只用于存储分配，不会带来共享权限。|Groups only decide where files are stored. They don’t grant sharing access.|ユーザーグループは保存先の割り当てだけに使います。共有の権限は付きません。'
 const poolOverflowRemoteWarn='注意：当前全站默认存储池包含远端存储；开启溢出后，若指定池写满或不可用，新上传的文件内容可能改投并离开本服务器。|Note: the site default includes remote storage; if overflow is enabled and pinned pools cannot accept writes, new uploads may leave this server.|注意：現在のサイト既定にはリモート保存先が含まれています。オーバーフローを有効にすると、指定先へ書き込めない場合に新規アップロードがこのサーバー外へ保存される可能性があります。'
+const poolWeightFallbackNote='说明：同一分配档内全部可写池均为「自动」且具备实测可写空间时，按当前可写容量比例分配新上传；若档内同时混用「自动」与「手动」池，或包含物理可写容量未知的远端池，则保守沿用各池已保存的数值权重（1–1000）。修改权重仅影响新上传，不影响在途上传或已有文件。|Note: when all writable pools in the matched tier use Auto mode with measured writable space, new uploads are distributed proportionally to current writable capacity. If a tier mixes Auto and Manual pools or includes a pool whose physical writable capacity is unknown, selection conservatively falls back to each pool’s stored numeric weight (1–1000). Weight changes affect new uploads only and never alter in-flight uploads or existing files.|注意：同一ルール内で書き込み可能な全プールが「自動」かつ実測空き容量を持つ場合、現在の書き込み可能容量の比率で新規アップロードを振り分けます。「自動」と「手動」が混在する場合や物理空き容量が不明なプールを含む場合は、各プールの数値重み（1〜1000）へ保守的にフォールバックします。重みの変更は新規アップロードのみに適用されます。'
+const poolWeightModeChoices={auto:'自动（按当前可写容量）|Auto (by current writable capacity)|自動（現在の書き込み可能容量）',manual:'手动数值权重（1–1000）|Manual numeric weight (1–1000)|手動数値重み（1〜1000）'}
+function formatPoolWeightText(p:Data){
+ const wm=p.weightMode==='manual'?'manual':'auto'
+ const num=Math.max(1,Number(p.weight||1))
+ if(wm==='manual')return `${t(labels.weight)}：${t('手动|Manual|手動')} ${num}`
+ if(typeof p.effectiveWeightBytes==='number'&&p.effectiveWeightBytes>0){
+  return `${t(labels.weight)}：${t('自动（按当前可写 %s）|Auto (writable %s)|自動（書き込み可能 %s）').replace('%s',size(p.effectiveWeightBytes))}`
+ }
+ if(p.canWrite===true&&p.writable==null){
+  return `${t(labels.weight)}：${t('自动（物理可写未知，暂沿用数值 %s）|Auto (writable unknown, fallback %s)|自動（容量不明のため数値 %s）').replace('%s',String(num))}`
+ }
+ return `${t(labels.weight)}：${t('自动（按当前可写容量）|Auto (by current writable capacity)|自動（現在の書き込み可能容量）')}`
+}
 function poolRuleSourceLabel(src:unknown){
  if(src==='user')return t('用户指定|User rule|ユーザー指定')
  if(src==='group')return t('用户组指定|Group rule|グループ指定')
@@ -1385,7 +1399,7 @@ function buildPoolCheckboxes(pools:Data[],selectedIds:string[],disabled:boolean)
   const suffix=[
    p.isRemote?t('远端|Remote|リモート'):t('本地|Local|ローカル'),
    statusName(st),
-   `${t(labels.weight)} ${Number(p.weight||1)}`
+   formatPoolWeightText(p)
   ].join(' · ')
   const lbl=h('label','check',h('span','wrap',`${String(p.name||pid)}（${suffix}）`),cb)
   wrap.append(lbl)
@@ -1415,7 +1429,8 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
 
    const introCard=card(
     row(h('h3','',t('用户组与存储池分配规则|Storage user groups & pool routing rules|保存先ユーザーグループと割り当てルール')),!canEdit&&h('span','stateTag unknown',t('只读查看|Read-only|閲覧のみ'))),
-    hint('新上传文件的落盘优先级：用户指定 > 用户组指定 > 全站默认（以文件所有者为准，共享文件夹中由他人上传的文件同样遵循所有者规则）；档内剔除只读、不可用或容量不足的池后按权重选择。|New uploads follow strict precedence: User rule > Group rule > Site default (evaluated by file owner, including uploads by others into shared folders). Unwritable or full pools are excluded and remaining pools in the matched tier are selected by weight.|新規アップロードは「ユーザー指定 > グループ指定 > サイト既定」の優先順（共有フォルダでも所有者基準）で保存先を選びます。書き込み不可・容量不足のプールを除き重みに応じて振り分けます。'),
+    hint('新上传文件的落盘优先级：用户指定 > 用户组指定 > 全站默认（以文件所有者为准，共享文件夹中由他人上传的文件同样遵循所有者规则）；档内剔除只读、不可用或容量不足的池后按权重选择（默认自动按当前可写容量）。|New uploads follow strict precedence: User rule > Group rule > Site default (evaluated by file owner, including uploads by others into shared folders). Unwritable or full pools are excluded and remaining pools in the matched tier are selected by weight (defaulting to current writable capacity).|新規アップロードは「ユーザー指定 > グループ指定 > サイト既定」の優先順（共有フォルダでも所有者基準）で保存先を選びます。書き込み不可・容量不足のプールを除き重み（既定は現在の書き込み可能容量）に応じて振り分けます。'),
+    hint(poolWeightFallbackNote),
     hint(poolGroupHintText),
     hint(poolRuleNewOnlyText),
     !canEdit&&hint('普通管理员仅可查看存储用户组、分配规则与各池非敏感状态；新建或修改需超级管理员权限。|Standard administrators have read-only visibility here; creating or modifying groups and pool rules requires superadmin privileges.|一般管理者は閲覧のみ可能です。作成・変更には最高管理者権限が必要です。')
@@ -2307,8 +2322,22 @@ async function editPool(p?:Data){
  ].filter(Boolean)
  editHints.push(hint(capSummaryParts.join(' · ')))
  let d:HTMLDialogElement|null=null
+ const initWeightMode=p.weightMode==='manual'?'manual':'auto'
+ const wmSel=select('weightMode',poolWeightModeChoices,initWeightMode)
+ const wIn=input('weight','number',Math.max(1,Number(p.weight||1)));wIn.min='1';wIn.max='1000'
+ const wField=field(labels.weight,wIn,initWeightMode==='manual')
+ const syncWeightEdit=()=>{
+  const isManual=wmSel.value==='manual'
+  wIn.disabled=!isManual
+  wIn.required=isManual
+  wField.hidden=!isManual
+ }
+ wmSel.onchange=syncWeightEdit
+ syncWeightEdit()
  const savePool=async(v:Data)=>{
-  await patch('/admin/pools/'+id(p.id),v)
+  const body:Data={name:v.name,budget:v.budget,status:v.status,weightMode:wmSel.value}
+  if(wmSel.value==='manual')body.weight=Number(v.weight)
+  await patch('/admin/pools/'+id(p.id),body)
   d?.close();await refresh()
  }
  d=modal(adminPages.pools,...editHints,form(save,async v=>{
@@ -2319,10 +2348,10 @@ async function editPool(p?:Data){
    return
   }
   await savePool(v)
- },itemField('name','text',p.name,true),itemField('budget','number',p.budget),hint('预算单位为字节（本地池 0 表示不限）。预算同时扣除文件与副本已用、打包暂未释放空间和上传预留；删除或迁出小文件不会立即释放打包空间。|Budget in bytes (0 = no limit for local pools). Budget deducts files & copies used, unreleased pack space, and upload reservations; deleting or migrating small files does not free pack space immediately.|予算はバイト単位です（ローカルプールは 0 で上限なし）。予算からはファイル・コピー使用量・パック内未解放容量・アップロード予約が差し引かれ、小ファイルの削除や移行では直ちに空きません。'),itemField('weight','number',p.weight),field(labels.status,select('status',{active:'读写|Active|有効',readonly:'只读|Read only|読み取り'},p.status))))
+ },itemField('name','text',p.name,true),itemField('budget','number',p.budget),hint('预算单位为字节（本地池 0 表示不限）。预算同时扣除文件与副本已用、打包暂未释放空间和上传预留；删除或迁出小文件不会立即释放打包空间。|Budget in bytes (0 = no limit for local pools). Budget deducts files & copies used, unreleased pack space, and upload reservations; deleting or migrating small files does not free pack space immediately.|予算はバイト単位です（ローカルプールは 0 で上限なし）。予算からはファイル・コピー使用量・パック内未解放容量・アップロード予約が差し引かれ、小ファイルの削除や移行では直ちに空きません。'),field(labels.weightMode,wmSel),wField,hint(poolWeightFallbackNote),field(labels.status,select('status',{active:'读写|Active|有効',readonly:'只读|Read only|読み取り'},p.status))))
  return
  }
- const box=div(),d=modal(adminPages.pools,box),draft:Data={budget:0,weight:1,status:'active'}
+ const box=div(),d=modal(adminPages.pools,box),draft:Data={budget:0,weightMode:'auto',weight:1,status:'active'}
  const steps=['存储类型|Driver|ドライバー','名称和位置|Name and location|名前と場所','容量与权重|Capacity and weight|容量と重み','检查可用空间|Check available space|空き容量の確認','确认启用|Enable pool|有効化']
  const show=(n:number,moveFocus=false):void=>{
  const fields:Child[]=[]
@@ -2343,8 +2372,19 @@ async function editPool(p?:Data){
   }
  }
  if(n===2){
- const weight=input('weight','number',draft.weight);weight.min='1';weight.max='1000'
- fields.push(itemField('budget','number',draft.budget,true),hint(remote?'远端预算必须大于 0 字节。|Remote budget must be positive.|リモート容量には正のバイト数を指定してください。':'单位为字节，0 表示不限制（接入第二块硬盘后再按实际容量调整也可）。|Bytes, 0 for no limit (can also be adjusted after mounting a second disk).|バイト、0で制限なし（2台目のディスク接続後に調整も可能です）。'),field(labels.weight,weight,true))
+ const curWM=draft.weightMode==='manual'?'manual':'auto'
+ const wmSel=select('weightMode',poolWeightModeChoices,curWM)
+ const weight=input('weight','number',Math.max(1,Number(draft.weight||1)));weight.min='1';weight.max='1000'
+ const wField=field(labels.weight,weight,curWM==='manual')
+ const syncWM=()=>{
+  const isManual=wmSel.value==='manual'
+  weight.disabled=!isManual
+  weight.required=isManual
+  wField.hidden=!isManual
+ }
+ wmSel.onchange=syncWM
+ syncWM()
+ fields.push(itemField('budget','number',draft.budget,true),hint(remote?'远端预算必须大于 0 字节。|Remote budget must be positive.|リモート容量には正のバイト数を指定してください。':'单位为字节，0 表示不限制（接入第二块硬盘后再按实际容量调整也可）。|Bytes, 0 for no limit (can also be adjusted after mounting a second disk).|バイト、0で制限なし（2台目のディスク接続後に調整も可能です）。'),field(labels.weightMode,wmSel,true),wField,hint(poolWeightFallbackNote))
  }
  if(n===3){
  const check=div()
@@ -2354,7 +2394,12 @@ async function editPool(p?:Data){
  }
  void load(check,async()=>[facts(await api('/admin/hardware'))])
  }
- if(n===4)fields.push(facts(remote?Object.fromEntries(Object.entries(draft).filter(([k])=>k!=='status')):draft),remote?hint('数据将发送到此远端位置。请确认站点有权使用该存储。|Data will be sent to this remote storage. Confirm authorization before enabling it.|データは接続先に送信されます。利用権限を確認してください。'):draft.status==='readonly'?hint('将以只读模式创建（不承接新上传）。创建后请复制服务端分配的池编号，按 deploy/README.md 接入独立卷并验证通过后再改为读写。|Will be created read-only (no new uploads). Copy the server-assigned pool ID afterwards, attach the volume per deploy/README.md, and verify before switching to Active.|読み取り専用で作成されます（新規アップロード対象外）。作成後に割り当てられたプールIDをコピーし、deploy/README.md に沿って接続・検証してから有効化してください。'):hint('将立即作为活跃本地池启用，不影响当前在途上传。|Will be enabled immediately as an active local pool without interrupting in-flight uploads.|アクティブなローカルプールとして即時有効化され、進行中のアップロードは中断されません。'))
+ if(n===4){
+  const summaryDraft:Data={...draft}
+  if(remote)delete summaryDraft.status
+  if(summaryDraft.weightMode!=='manual')delete summaryDraft.weight
+  fields.push(facts(summaryDraft),remote?hint('数据将发送到此远端位置。请确认站点有权使用该存储。|Data will be sent to this remote storage. Confirm authorization before enabling it.|データは接続先に送信されます。利用権限を確認してください。'):draft.status==='readonly'?hint('将以只读模式创建（不承接新上传）。创建后请复制服务端分配的池编号，按 deploy/README.md 接入独立卷并验证通过后再改为读写。|Will be created read-only (no new uploads). Copy the server-assigned pool ID afterwards, attach the volume per deploy/README.md, and verify before switching to Active.|読み取り専用で作成されます（新規アップロード対象外）。作成後に割り当てられたプールIDをコピーし、deploy/README.md に沿って接続・検証してから有効化してください。'):hint('将立即作为活跃本地池启用，不影响当前在途上传。|Will be enabled immediately as an active local pool without interrupting in-flight uploads.|アクティブなローカルプールとして即時有効化され、進行中のアップロードは中断されません。'))
+ }
  const stepTitle=title(steps[n])
  stepTitle.tabIndex=-1
  box.replaceChildren(hint((n+1)+' / 5'),stepTitle,form(n===4?steps[4]:'下一步|Next|次へ',async v=>{
@@ -2365,7 +2410,9 @@ async function editPool(p?:Data){
  if(!remote&&draft.status!=='readonly'&&draft.budget>free)throw Error(t('预算超过可用空间|Insufficient free space|容量不足'))
  }
  if(n<4)return show(n+1,true)
- const payload=remote?Object.fromEntries(Object.entries(draft).filter(([k])=>k!=='status')):draft
+ const payload:Data={...draft}
+ if(remote)delete payload.status
+ if(payload.weightMode!=='manual')delete payload.weight
  let created:Data|null=null
  try{created=await post('/admin/pools',payload)}
  catch(e){
@@ -2612,6 +2659,7 @@ function records(key:string){
  const poolMountNote=key==='pools'?poolMountNotice(r):null
  const poolMeta=key==='pools'?h('div','row poolFacts',
   hint(t(labels.writable)+'：'+formatPoolWritable(r)),
+  h('p','muted wrap',formatPoolWeightText(r)),
   hint(t(labels.physicalFree)+'：'+capSize(r.physicalFree)),
   hint(t(poolUsedLabel)+'：'+size(r.used)+(r.budget>0?' · '+t(labels.budget)+'：'+size(r.budget)+' · '+t(labels.budgetRemaining)+'：'+capSize(r.budgetRemaining):t('（不限预算）| (No budget limit)|（予算上限なし）'))),
   r.deadBytes>0&&hint(t(labels.deadBytes)+'：'+size(r.deadBytes)),
