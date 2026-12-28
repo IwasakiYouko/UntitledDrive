@@ -464,6 +464,9 @@ export function cancelUploadSession(opts:{id:string;tus:boolean;size?:number;nam
  if(existing)return existing
  const starterUid=state.user?.id||''
  const expectedSize=typeof opts.size==='number'&&Number.isSafeInteger(opts.size)&&opts.size>=0?opts.size:undefined
+ // Persist pending cancel intent after explicit confirmation and before sending DELETE so a reload/close
+ // while the request is in flight still preserves the user's cancel intent across reopening.
+ if(starterUid)markCancelPending(uid,{uid:starterUid,name:opts.name,size:expectedSize,tus:opts.tus})
  const work=(async():Promise<CancelUploadResult>=>{
   const res=await deleteOrVerifyUpload(sessionPath(uid,opts.tus),opts.tus,expectedSize)
   if(starterUid&&state.user?.id!==starterUid){
@@ -1055,11 +1058,16 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     const hadSession=!!session
     let res:CancelUploadResult={outcome:'cancelled',message:''}
     if(session&&state.user===owner&&epoch===queueEpoch){
+     if(uid)markCancelPending(uid,{uid:owner?.id,name:file.name,size:file.size,tus:isTus})
      setStatus('↻ '+t('正在取消并核实状态…|Cancelling and verifying…|中止して状態を確認中…'))
      res=resolveDelete?await resolveDelete:await deleteOrVerifyUpload(session,isTus,file.size)
     }
     if(epoch!==queueEpoch||state.user!==owner||!line.isConnected||cSeq!==runSeq){
      cancelling=false
+     if(uid&&(res.outcome==='cancelled'||res.outcome==='completed')){
+      const st=readStamp(uid)
+      if(st&&(!st.uid||st.uid===owner?.id))forgetUpload(uid)
+     }
      return res
     }
     if(res.outcome==='cancelled'){

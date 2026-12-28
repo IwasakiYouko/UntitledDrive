@@ -2,9 +2,7 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -33,24 +31,8 @@ func TestFileListCursorHandoffAndReconnectCatchUp(t *testing.T) {
 
 	uploadText := func(cookie, parentID, name, body string) string {
 		t.Helper()
-		var buf bytes.Buffer
-		w := multipart.NewWriter(&buf)
-		if parentID != "" {
-			if err := w.WriteField("parentId", parentID); err != nil {
-				t.Fatal(err)
-			}
-		}
-		fw, err := w.CreateFormFile("file", name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := fw.Write([]byte(body)); err != nil {
-			t.Fatal(err)
-		}
-		if err := w.Close(); err != nil {
-			t.Fatal(err)
-		}
-		rec := callDrive("POST", "/api/v1/files", cookie, &buf, map[string]string{"Content-Type": w.FormDataContentType()})
+		bodyBuf, ct := multipartBody(t, parentID, name, []byte(body))
+		rec := callDrive("POST", "/api/v1/files", cookie, bodyBuf, map[string]string{"Content-Type": ct})
 		if rec.Code != 200 {
 			t.Fatalf("upload %q expected 200, got %d %s", name, rec.Code, rec.Body.String())
 		}
