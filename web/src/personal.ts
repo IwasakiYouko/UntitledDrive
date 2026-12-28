@@ -1095,9 +1095,24 @@ export function account(page:string,signal?:AbortSignal){
  if(page==='notifications')return notificationsView(user,signal)
  if(page==='space')return spaceView(user,signal)
  if(page==='settings'){
- const sessions=div()
+ const sessions=div(),sessionsGeo=div()
  const kick=(key:string)=>ask(session,t('结束会话？|End session?|ログアウトしますか？'),async()=>{await del('/sessions/'+key);await refresh()})
- void load(sessions,async()=>(await list('/sessions')).map(r=>card(facts(r),!r.current&&btn(remove,()=>kick(id(r.id)),'danger'))))
+ void load(sessions,async()=>{
+  const r=await api('/sessions')
+  const geoAvail=Boolean(r?.geoStatus?.available===true)
+  sessionsGeo.replaceChildren(
+   row(
+    geoAvail
+     ?h('span','stateTag poolTag','✓ '+t('已接入离线地区库|Offline GeoIP active|オフライン地域DB有効'))
+     :h('span','stateTag unknown poolTag','? '+t('离线地区库：未准入（如实显示未知）|Offline GeoIP: not admitted (shown as Unknown)|オフライン地域DB：未導入（不明表示）'))
+   ),
+   hint(geoAvail
+    ?'设备大致地区由服务器离线 IP 库推算，不访问外部定位服务。|Approximate session region is derived from the server offline IP database without external lookups.|端末のおおよその地域はサーバー内のオフラインIPデータベースで算出され、外部サービスへ送信しません。'
+    :'当前尚未接入离线 IP 地区库，绝不联网查询外部定位服务、不编造归属地，也不额外记录登录 IP 明细；各会话地区均如实显示为「未知」。|No offline IP region database is configured yet. External geo lookups, fabricated locations, and extra login IP logging are strictly avoided; session region is shown as Unknown.|オフラインIP地域データベースは未導入のため、外部API参照・推測表示・追加IP記録は行いません。各セッションの地域は「不明」と表示されます。')
+  )
+  const items:Data[]=Array.isArray(r?.items)?r.items:[]
+  return items.map(s=>card(facts(s),!s.current&&btn(remove,()=>kick(id(s.id)),'danger')))
+ })
  const uploadAvatarBtn=h('button','outline',t(user.hasAvatar?'更换头像|Change avatar|アバターを変更':'上传头像|Upload avatar|アバターをアップロード'))
  uploadAvatarBtn.type='button'
  const avatarInput=attachImageCropPicker({
@@ -1178,7 +1193,7 @@ export function account(page:string,signal?:AbortSignal){
  )
  box.append(card(appearance(),avatarBox,form(save,async v=>{await patch('/me',v);Object.assign(user,v);await refresh()},itemField('displayName','text',user.displayName||user.username,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),h('span','wrap',formatTermsConsent(user)),link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
  card(row(title(security),totpStatusBadge),totpInfo,totpButtons,form('修改密码|Change password|パスワード変更',async v=>{await post('/me/password',v);location.replace('/')},password(),field('新密码|New password|新しいパスワード',input('newPassword','password'),true))),
- card(title(session),btn('退出其他设备|Sign out other devices|他の端末からログアウト',()=>kick('others')),sessions))
+ card(title(session),sessionsGeo,btn('退出其他设备|Sign out other devices|他の端末からログアウト',()=>kick('others')),sessions))
  if(user.role==='user'){
  const providers=div()
  box.append(card(title('快捷登录|Linked accounts|外部ログイン'),providers))

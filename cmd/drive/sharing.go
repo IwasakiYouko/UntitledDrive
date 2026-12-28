@@ -600,7 +600,7 @@ func (c *request) shares(p []string) any {
 				c.writeCSV("link-visits.csv", []string{"id", "fileId", "fileName", "action", "ip", "agent", "createdAt", "region"}, rows)
 				return nil
 			}
-			return list(rows)
+			return M{"items": rows, "geoStatus": offlineGeoStatus()}
 		}
 		rows := c.rows(linkSQL+`,t.trashed,(l.expires is not null and l.expires<=now()) expired,(l.cap>0 and l.downloads>=l.cap) exhausted from links l join tree t on l.file=t.id where t.owner=$1 and l.hidden_at is null and ($2='' or l.file=$2) order by l.created desc`, c.uid, c.q("fileId"))
 		for _, x := range rows {

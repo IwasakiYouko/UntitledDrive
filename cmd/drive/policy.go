@@ -572,6 +572,13 @@ func (c *request) audits(export bool) any {
 		},
 	}
 }
+func offlineGeoStatus() M {
+	return M{
+		"available": false,
+		"source":    "none",
+		"reason":    "no_admitted_offline_geoip_db",
+	}
+}
 func (c *request) adminVisits(export bool) any {
 	if c.method != "GET" {
 		bad()
@@ -679,11 +686,7 @@ func (c *request) adminVisits(export bool) any {
 			"topMinutes":                 peakRows,
 			"writeSideCoalescingEnabled": false,
 		},
-		"geoStatus": M{
-			"available": false,
-			"source":    "none",
-			"reason":    "no_admitted_offline_geoip_db",
-		},
+		"geoStatus":  offlineGeoStatus(),
 		"geoSummary": geoSummary,
 	}
 }

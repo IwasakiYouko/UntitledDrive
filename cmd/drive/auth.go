@@ -1003,7 +1003,10 @@ func (c *request) auth() any {
 		}
 		return nil
 	case "GET /sessions":
-		return list(c.rows(`select id,method,agent,created "createdAt",seen "lastSeen",id=$2 "current" from sessions where uid=$1 and expires>now() order by seen desc`, c.uid, c.sid))
+		return M{
+			"items":     c.rows(`select id,method,agent,created "createdAt",seen "lastSeen",id=$2 "current",'unknown'::text region from sessions where uid=$1 and expires>now() order by seen desc`, c.uid, c.sid),
+			"geoStatus": offlineGeoStatus(),
+		}
 	case "GET /notifications":
 		lim := int64(50)
 		if rawLim := c.q("limit"); rawLim != "" {

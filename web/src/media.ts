@@ -576,7 +576,7 @@ function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
  ))
 }
 function openLinkVisitsModal(linkId:string){
- const key='/links/'+id(linkId),area=div()
+ const key='/links/'+id(linkId),area=div(),geoStatusBox=div()
  const exportBtn=btn('导出 CSV|Export CSV|CSV出力',async()=>{
   const data=await response(key+'/visits/export')
   if(!data.headers.get('content-type')?.includes('text/csv'))throw Error(t('未收到导出文件|No export file|出力できません'))
@@ -584,11 +584,19 @@ function openLinkVisitsModal(linkId:string){
   a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)
  },'outline')
  const refreshVisits=()=>void load(area,async()=>{
-  const a=await list(key+'/visits')
-  return a.length?a.map(r=>card(facts(r))):[hint(empty)]
+  const r=await api(key+'/visits')
+  const geoAvail=Boolean(r?.geoStatus?.available===true)
+  geoStatusBox.replaceChildren(
+   geoAvail
+    ?h('span','stateTag poolTag','✓ '+t('已接入离线地区库|Offline GeoIP active|オフライン地域DB有効'))
+    :h('span','stateTag unknown poolTag','? '+t('离线地区库：未准入（如实显示未知）|Offline GeoIP: not admitted (shown as Unknown)|オフライン地域DB：未導入（不明表示）'))
+  )
+  const a:Data[]=Array.isArray(r?.items)?r.items:[]
+  return a.length?a.map(v=>card(facts(v))):[hint(empty)]
  })
  modal('访问记录|Visits|アクセス履歴',
-  hint('显示最近最多 200 条记录，CSV 导出支持最多 10,000 条并与界面字段一致（按站点隐私设置保留及截断 IP；未内置离线地区库，地区均如实显示为「未知」）。|Shows up to 200 latest visits; CSV export includes up to 10,000 rows matching these fields (subject to site retention and IP truncation; no offline GeoIP database is bundled, so region is shown as Unknown).|最新200件を表示します。CSV出力は最大1万件で同一項目を出力します（保持期間・IP短縮に準拠。オフライン地域DB未同梱のため地域は「不明」と表示されます）。'),
+  geoStatusBox,
+  hint('显示最近最多 200 条记录，CSV 导出支持最多 10,000 条并与界面字段一致（按站点隐私设置保留及截断 IP；未准入离线地区库，地区均如实显示为「未知」，绝不联网查询外部定位服务）。|Shows up to 200 latest visits; CSV export includes up to 10,000 rows matching these fields (subject to site retention and IP truncation; no offline GeoIP database is admitted yet, so region is shown as Unknown without external lookups).|最新200件を表示します。CSV出力は最大1万件で同一項目を出力します（保持期間・IP短縮に準拠。オフライン地域DB未導入のため外部参照せず地域は「不明」と表示されます）。'),
   row(btn('刷新|Refresh|更新',refreshVisits,'outline'),exportBtn),
   area
  )

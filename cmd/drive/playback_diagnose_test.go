@@ -4650,10 +4650,38 @@ func TestLinkRoleExceptionsRemindersLockoutAndA3Stats(t *testing.T) {
 	if err != nil || len(csvRows) != 6 || csvRows[0][10] != "region" || csvRows[1][10] != "unknown" {
 		t.Fatalf("unexpected admin visits CSV region column err=%v rows=%v", err, csvRows)
 	}
+	ownVisits := decodeJSON(t, callDrive("GET", "/api/v1/links/"+uLinkID+"/visits", cookieUser, nil, nil))
+	ownGeo := M(ownVisits["geoStatus"].(map[string]any))
+	if ownGeo.b("available") || ownGeo.s("source") != "none" || ownGeo.s("reason") != "no_admitted_offline_geoip_db" {
+		t.Fatalf("unexpected owner visits geoStatus: %v", ownGeo)
+	}
+	for _, raw := range ownVisits["items"].([]any) {
+		if M(raw.(map[string]any)).s("region") != "unknown" {
+			t.Fatalf("expected region=unknown on owner visit row, got %v", raw)
+		}
+	}
 	ownCSV := callDrive("GET", "/api/v1/links/"+uLinkID+"/visits/export", cookieUser, nil, nil)
 	ownRows, err := csv.NewReader(strings.NewReader(ownCSV.Body.String())).ReadAll()
 	if err != nil || len(ownRows) != 6 || ownRows[0][7] != "region" || ownRows[1][7] != "unknown" {
 		t.Fatalf("unexpected owner visits CSV region column err=%v rows=%v", err, ownRows)
+	}
+
+	// 7. AUTH-06 U7 GET /sessions offline geo missing-DB degradation & self-only permission isolation (no extra IP logging).
+	if r := callDrive("GET", "/api/v1/sessions", "", nil, nil); r.Code != 401 {
+		t.Fatalf("unauthenticated GET /sessions expected 401, got %d", r.Code)
+	}
+	sessRes := decodeJSON(t, callDrive("GET", "/api/v1/sessions", cookieUser, nil, nil))
+	sessGeo := M(sessRes["geoStatus"].(map[string]any))
+	if sessGeo.b("available") || sessGeo.s("source") != "none" || sessGeo.s("reason") != "no_admitted_offline_geoip_db" {
+		t.Fatalf("unexpected GET /sessions geoStatus: %v", sessGeo)
+	}
+	sessItems := sessRes["items"].([]any)
+	if len(sessItems) != 1 {
+		t.Fatalf("GET /sessions must return only caller's active sessions (expected 1, got %d): %v", len(sessItems), sessItems)
+	}
+	sessRow := M(sessItems[0].(map[string]any))
+	if !sessRow.b("current") || sessRow.s("region") != "unknown" || sessRow.has("ip") {
+		t.Fatalf("unexpected GET /sessions row (expected current=true, region=unknown, no extra ip): %v", sessRow)
 	}
 }
 
