@@ -622,12 +622,13 @@ type batchResult struct {
 }
 
 type batchItem struct {
-	req      *request
-	parentId string
-	filename string
-	conflict string
-	data     []byte
-	done     chan batchResult
+	req          *request
+	parentId     string
+	filename     string
+	conflict     string
+	matchVersion string
+	data         []byte
+	done         chan batchResult
 }
 
 type smallBatchGroup struct {
@@ -790,24 +791,7 @@ func (c *request) processBatchedItem(d *db, packs map[string]*os.File, it *batch
 	c.quota(owner, n)
 	pid := c.choose(owner, n)
 	c.checkPool(pid, true)
-	var file string
-	for i := 1; ; i++ {
-		x := c.one("select id,kind from files where owner=$1 and coalesce(parent,'')=$2 and lower(name)=lower($3) and deleted is null", owner, it.parentId, name)
-		if x == nil {
-			file = c.newNode(owner, it.parentId, name, "file")
-			break
-		}
-		if it.conflict == "rename" {
-			name = rename(it.filename, i)
-			continue
-		}
-		if it.conflict != "overwrite" || x.s("kind") != "file" {
-			conflict()
-		}
-		file = x.s("id")
-		c.change(owner, file, "overwrite")
-		break
-	}
+	file, finalName, conflictCopy, conflictOf := c.resolveUploadTarget(owner, it.parentId, name, it.conflict, it.matchVersion)
 	blob := id()
 	sum := fmt.Sprintf("%x", sha256.Sum256(it.data))
 	c.rows("insert into blobs values($1,$2,$3,$4)", blob, pid, n, sum)
@@ -834,9 +818,15 @@ func (c *request) processBatchedItem(d *db, packs map[string]*os.File, it *batch
 		syncPool(pid)
 	}
 	verID := c.version(file, blob)
-	c.enqueueMediaProbe(file, verID, name, n)
+	c.enqueueMediaProbe(file, verID, finalName, n)
 	c.quota(owner, 0)
-	return clean(c.node(file, false))
+	node := clean(c.node(file, false))
+	if conflictCopy {
+		node["conflictCopy"] = true
+		node["conflictOriginalName"] = name
+		node["conflictOriginalId"] = conflictOf
+	}
+	return node
 }
 
 func (c *request) batchUpload() bool {
@@ -880,12 +870,13 @@ func (c *request) batchUpload() bool {
 	}
 	defer smallBatcher.release(cost)
 	item := &batchItem{
-		req:      c,
-		parentId: string(b),
-		filename: params["filename"],
-		conflict: c.q("conflict"),
-		data:     data,
-		done:     make(chan batchResult, 1),
+		req:          c,
+		parentId:     string(b),
+		filename:     params["filename"],
+		conflict:     c.q("conflict"),
+		matchVersion: strings.Trim(strings.TrimSpace(c.r.Header.Get("If-Match")), `"`),
+		data:         data,
+		done:         make(chan batchResult, 1),
 	}
 	smallBatcher.in <- item
 	res := <-item.done

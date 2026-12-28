@@ -888,6 +888,131 @@ func safeRenameNode(orig, kind string, i int) string {
 	}
 	return stem + suffix + ext
 }
+func sanitizeConflictActor(raw string) string {
+	var b strings.Builder
+	lastSpace := true
+	runes := 0
+	for _, r := range strings.TrimSpace(raw) {
+		if r == '/' || r == '\\' || r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) ||
+			r == '\u202a' || r == '\u202b' || r == '\u202c' || r == '\u202d' || r == '\u202e' ||
+			r == '\u2066' || r == '\u2067' || r == '\u2068' || r == '\u2069' {
+			r = ' '
+		}
+		if r == ' ' || r == '\t' {
+			if !lastSpace && runes < 32 {
+				b.WriteByte(' ')
+				lastSpace = true
+				runes++
+			}
+			continue
+		}
+		if runes >= 32 {
+			break
+		}
+		b.WriteRune(r)
+		lastSpace = false
+		runes++
+	}
+	s := strings.TrimSpace(b.String())
+	if s == "" || s == "." || s == ".." {
+		return "用户"
+	}
+	return s
+}
+func conflictCopyName(orig, displayName string, ts time.Time, seq int) string {
+	ext := path.Ext(orig)
+	if ext == orig {
+		ext = ""
+	}
+	stem := strings.TrimSuffix(orig, ext)
+	actor := sanitizeConflictActor(displayName)
+	tsStr := ts.UTC().Format("2006-01-02 1504")
+	var suffix string
+	if seq <= 0 {
+		suffix = fmt.Sprintf(" (冲突副本 %s %s)", actor, tsStr)
+	} else {
+		suffix = fmt.Sprintf(" (冲突副本 %s %s %d)", actor, tsStr, seq+1)
+	}
+	maxStem := 255 - len(ext) - len(suffix)
+	if maxStem < 1 {
+		ext = ""
+		stem = orig
+		maxStem = 255 - len(suffix)
+	}
+	for len(stem) > maxStem {
+		_, sz := utf8.DecodeLastRuneInString(stem)
+		if sz <= 0 {
+			break
+		}
+		stem = stem[:len(stem)-sz]
+	}
+	if stem == "" {
+		stem = "file"
+	}
+	return nameOK(stem + suffix + ext)
+}
+func (c *request) resolveUploadTarget(owner, parent, origName, conflictMode, matchVersion string) (fileID, finalName string, conflictCopy bool, conflictOf string) {
+	match := strings.Trim(strings.TrimSpace(matchVersion), `"`)
+	findLive := func(candidate string) M {
+		return c.one(`select f.id,f.kind,coalesce(v.id,'') version_id
+			from files f
+			left join lateral (select id from versions where file=f.id order by seq desc limit 1) v on true
+			where f.owner=$1 and coalesce(f.parent,'')=$2 and lower(f.name)=lower($3) and f.deleted is null`, owner, parent, candidate)
+	}
+	x := findLive(origName)
+	// Mode 1: strict HTTP If-Match precondition without explicit conflict=overwrite (preserves 412 API contract).
+	if match != "" && conflictMode == "" {
+		if x == nil || x.s("kind") != "file" || x.s("version_id") != match {
+			fail(412, "version", "目标版本已变化")
+		}
+		c.change(owner, x.s("id"), "overwrite")
+		return x.s("id"), origName, false, ""
+	}
+	// Mode 2: FILE-07 overwrite with If-Match; on version mismatch save a conflict copy instead of overwriting.
+	if match != "" && conflictMode == "overwrite" {
+		if x == nil {
+			return c.newNode(owner, parent, origName, "file"), origName, false, ""
+		}
+		if x.s("kind") == "file" && x.s("version_id") == match {
+			c.change(owner, x.s("id"), "overwrite")
+			return x.s("id"), origName, false, ""
+		}
+		actorRow := c.one("select coalesce(nullif(display_name,''),username,'') name from users where id=$1", c.uid)
+		actorName := ""
+		if actorRow != nil {
+			actorName = actorRow.s("name")
+		}
+		now := time.Now().UTC()
+		for seq := 0; ; seq++ {
+			cand := conflictCopyName(origName, actorName, now, seq)
+			if findLive(cand) == nil {
+				return c.newNode(owner, parent, cand, "file"), cand, true, x.s("id")
+			}
+		}
+	}
+	// Mode 3 & 4: no If-Match (empty, rename, or legacy unconditional overwrite).
+	if x == nil {
+		return c.newNode(owner, parent, origName, "file"), origName, false, ""
+	}
+	if conflictMode == "rename" {
+		for i := 1; ; i++ {
+			cand := safeRenameNode(origName, "file", i)
+			if findLive(cand) == nil {
+				return c.newNode(owner, parent, cand, "file"), cand, false, ""
+			}
+		}
+	}
+	if conflictMode == "overwrite" && x.s("kind") == "file" {
+		c.change(owner, x.s("id"), "overwrite")
+		return x.s("id"), origName, false, ""
+	}
+	failExtra(409, "conflict", "名称重复", M{
+		"conflictId":        x.s("id"),
+		"conflictKind":      x.s("kind"),
+		"conflictVersionId": x.s("version_id"),
+	})
+	return "", "", false, ""
+}
 func (c *request) tryMutateItem(file, act string, opts M) (meta M, revoked int, errProb *problem) {
 	rbLen := len(c.rollback)
 	notifLen := len(c.db.pendingNotifs)

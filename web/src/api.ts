@@ -25,6 +25,7 @@ export interface Entry extends Data {
   hash?:string; createdByName?:string; updatedByName?:string
   shareCount?:number; inheritedShare?:boolean; activeLinkCount?:number; sharedWithMe?:boolean; shareScope?:'root'|'inherited'
   mediaInfo?:MediaInfo
+  conflictCopy?:boolean; conflictOriginalName?:string; conflictOriginalId?:string
 }
 export interface Listing {
   items:Entry[]; breadcrumbs?:Entry[]
@@ -60,9 +61,10 @@ export class ApiError extends Error {
 }
 export async function response(path:string,method='GET',body?:unknown,headers:Record<string,string>={},signal?:AbortSignal){
   const binary=body instanceof Blob || body instanceof FormData
-  if(body!==undefined&&!binary) headers['Content-Type']='application/json'
+  const reqHeaders:Record<string,string>={...headers}
+  if(body!==undefined&&!binary) reqHeaders['Content-Type']='application/json'
   const url=path.startsWith('/api/')?path:base+path
-  const r=await fetch(url,{method,headers,signal,body:binary?body:JSON.stringify(body),credentials:'same-origin',cache:'no-store'})
+  const r=await fetch(url,{method,headers:reqHeaders,signal,body:binary?body:JSON.stringify(body),credentials:'same-origin',cache:'no-store'})
   if(!r.ok){
     if(r.status===401 && !/^\/(login|me$|setup|reauth|public|register|email|reset)/.test(path)) window.dispatchEvent(new Event('expired'))
     const raw=await r.json().catch(()=>({}))
@@ -73,12 +75,12 @@ export async function response(path:string,method='GET',body?:unknown,headers:Re
   }
   return r
 }
-export async function api<T=Data>(path:string,method='GET',body?:unknown,signal?:AbortSignal):Promise<T>{
-  const r=await response(path,method,body,{},signal)
+export async function api<T=Data>(path:string,method='GET',body?:unknown,signal?:AbortSignal,headers:Record<string,string>={}):Promise<T>{
+  const r=await response(path,method,body,headers,signal)
   return r.status===204?{} as T:r.json()
 }
 export const post=<T=Data>(path:string,body:unknown={})=>api<T>(path,'POST',body)
-export const patch=(path:string,body:unknown)=>api(path,'PATCH',body)
+export const patch=(path:string,body:unknown,headers:Record<string,string>={})=>api(path,'PATCH',body,undefined,headers)
 export const del=(path:string)=>api(path,'DELETE')
 export const list=async(path:string):Promise<Data[]>=> (await api(path)).items
 export const files=(parentId='',filters:Record<string,string>={},signal?:AbortSignal)=>api<Listing>('/files'+query({parentId,...filters}),'GET',undefined,signal)
@@ -92,13 +94,14 @@ export function download(url:string,name=''){
   a.click()
   a.remove()
 }
-export function multipart(file:File,parentId:string,conflict:string,progress:(value:number)=>void,signal:AbortSignal){
+export function multipart(file:File,parentId:string,conflict:string,progress:(value:number)=>void,signal:AbortSignal,matchVersion=''){
   return new Promise<Entry>((resolve,reject)=>{
     if(signal.aborted){reject(new DOMException('Aborted','AbortError'));return}
     const xhr=new XMLHttpRequest(), data=new FormData()
     data.append('parentId',parentId)
     data.append('file',file)
     xhr.open('POST',base+'/files'+(conflict?query({conflict}):''))
+    if(matchVersion)xhr.setRequestHeader('If-Match','"'+matchVersion+'"')
     xhr.responseType='json'
     const onAbort=()=>xhr.abort()
     const detach=()=>signal.removeEventListener('abort',onAbort)

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -133,12 +134,9 @@ func (c *request) tusCreate() M {
 	if b, err := hex.DecodeString(expected); err != nil || expected != "" && len(b) != 32 {
 		bad()
 	}
-	match := strings.Trim(fallback(c.r.Header.Get("If-Match"), meta.s("ifMatch")), "\"")
+	match := strings.Trim(strings.TrimSpace(fallback(c.r.Header.Get("If-Match"), meta.s("ifMatch"))), `"`)
 	mode := meta.s("conflict")
 	checkConflictMode(mode)
-	if match != "" {
-		mode = "overwrite"
-	}
 	u := c.reserve(meta.s("parentId"), fallback(meta.s("filename"), meta.s("name")), mode, int64(n))
 	u = require(c.one("update uploads set tus=true,expected=$2,match_version=$3 where id=$1 returning *", u.s("id"), expected, match))
 	c.status = 201
@@ -146,9 +144,20 @@ func (c *request) tusCreate() M {
 	c.uploadHeaders(u)
 	if n == 0 {
 		result := c.complete(u)
-		c.w.Header().Set("Upload-File-Id", result.s("id"))
+		c.setUploadResultHeaders(result)
 	}
 	return M{"id": u.s("id"), "offset": 0}
+}
+
+func (c *request) setUploadResultHeaders(result M) {
+	if result == nil {
+		return
+	}
+	c.w.Header().Set("Upload-File-Id", result.s("id"))
+	if result.b("conflictCopy") {
+		c.w.Header().Set("Upload-Conflict-Copy", "1")
+		c.w.Header().Set("Upload-Conflict-Name", url.PathEscape(result.s("name")))
+	}
 }
 
 func (c *request) uploadHeaders(u M) {
@@ -315,6 +324,9 @@ func (c *request) upload(p []string) any {
 			m := c.data
 			checkConflictMode(m.s("conflict"))
 			u := c.reserve(m.s("parentId"), m.s("name"), m.s("conflict"), m.n("size"))
+			if match := strings.Trim(strings.TrimSpace(fallback(c.r.Header.Get("If-Match"), m.s("ifMatch"))), `"`); match != "" {
+				c.rows("update uploads set match_version=$2 where id=$1", u.s("id"), match)
+			}
 			return M{"id": u.s("id"), "offset": 0}
 		}
 		bad()
@@ -360,7 +372,7 @@ func (c *request) upload(p []string) any {
 		c.uploadHeaders(u)
 		if u.b("tus") && pos == u.n("size") {
 			result := c.complete(u)
-			c.w.Header().Set("Upload-File-Id", result.s("id"))
+			c.setUploadResultHeaders(result)
 		}
 		return nil
 	case "POST":

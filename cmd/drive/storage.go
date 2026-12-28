@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -875,6 +876,11 @@ func (c *request) multipart() any {
 		bad()
 	}
 	u := c.reserveFor(string(b), params["filename"], c.q("conflict"), 0, true)
+	if c.r != nil {
+		if match := strings.Trim(strings.TrimSpace(c.r.Header.Get("If-Match")), `"`); match != "" {
+			u["match_version"] = match
+		}
+	}
 	owner := u.s("owner")
 	user := c.user(owner)
 	outstanding := c.one("select coalesce(sum(size),0) logical from uploads where owner=$1 and expires>now()", owner)
@@ -926,37 +932,23 @@ func (c *request) complete(u M) M {
 	if u.s("expected") != "" && sum != u.s("expected") {
 		fail(460, "checksum", "整文件校验失败")
 	}
-	var file string
-	for i := 1; ; i++ {
-		x := c.one("select id,kind from files where owner=$1 and coalesce(parent,'')=$2 and lower(name)=lower($3) and deleted is null", owner, parent, name)
-		if match := u.s("match_version"); match != "" && (x == nil || c.one("select id from tree where id=$1 and version_id=$2", x.s("id"), match) == nil) {
-			fail(412, "version", "目标版本已变化")
-		}
-		if x == nil {
-			file = c.newNode(owner, parent, name, "file")
-			break
-		}
-		if u.s("conflict") == "rename" {
-			name = rename(u.s("name"), i)
-			continue
-		}
-		if u.s("conflict") != "overwrite" || x.s("kind") != "file" {
-			conflict()
-		}
-		file = x.s("id")
-		c.change(owner, file, "overwrite")
-		break
-	}
+	file, finalName, conflictCopy, conflictOf := c.resolveUploadTarget(owner, parent, name, u.s("conflict"), u.s("match_version"))
 	c.rows("insert into blobs values($1,$2,$3,$4)", blob, pid, n, sum)
 	if c.packSmall(pid, blob, f, n, sum) {
 		c.rows("insert into packed_staging(pool,blob) values($1,$2)", pid, blob)
 	}
 	verID := c.version(file, blob)
-	c.enqueueMediaProbe(file, verID, name, n)
+	c.enqueueMediaProbe(file, verID, finalName, n)
 	c.rows("insert into upload_receipts(id,uid,size,file,version) select $1,$2,$3,id,version_id from tree where id=$4", blob, c.uid, n, file)
 	c.rows("delete from uploads where id=$1", blob)
 	c.quota(owner, 0)
-	return clean(c.node(file, false))
+	node := clean(c.node(file, false))
+	if conflictCopy {
+		node["conflictCopy"] = true
+		node["conflictOriginalName"] = name
+		node["conflictOriginalId"] = conflictOf
+	}
+	return node
 }
 func worker() {
 	for {

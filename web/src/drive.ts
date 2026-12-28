@@ -91,7 +91,7 @@ function renameItem(x:Entry){
    expectedParentId:x.parentId||'',
    expectedUpdatedAt:x.updatedAt||'',
    expectedVersionId:x.versionId||''
-  }) as Entry
+  },x.versionId?{'If-Match':'"'+x.versionId+'"'}:{}) as Entry
   d.close()
   state.refresh()
   const l=lang()
@@ -104,7 +104,7 @@ function renameItem(x:Entry){
      expectedParentId:updated.parentId||'',
      expectedUpdatedAt:updated.updatedAt||'',
      expectedVersionId:updated.versionId||''
-    })
+    },updated.versionId?{'If-Match':'"'+updated.versionId+'"'}:{})
     state.refresh()
     toast(l==='en'?`Undid rename; restored "${oldName}".`:l==='ja'?`名前変更を取り消し、「${oldName}」に戻しました。`:`已撤销重命名，已恢复为「${oldName}」。`)
    }catch(err){

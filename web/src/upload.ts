@@ -5,6 +5,19 @@ import {
   modal, size, closeText, retry, done, message, notifSync, type Action
 } from './ui'
 
+function readConflictCopyHeader(r:Response):string{
+ if(r.headers.get('Upload-Conflict-Copy')!=='1')return ''
+ const raw=(r.headers.get('Upload-Conflict-Name')||'').trim()
+ if(!raw)return ''
+ try{return decodeURIComponent(raw)}catch{return raw}
+}
+function conflictCopyMessage(savedName:string):string{
+ const l=lang()
+ if(l==='en')return `Original file changed elsewhere; saved as conflict copy "${savedName}" (both versions preserved).`
+ if(l==='ja')return `元のファイルが変更されていたため、競合コピー「${savedName}」として保存しました（両方の内容を保持）。`
+ return `原文件已被其他窗口或设备修改，已另存为冲突副本「${savedName}」（两份内容均已保留）。`
+}
+
 function notifyUploadFilesChanged(uid?:string){
  const detail:{uid?:string;handled:boolean}={uid,handled:false}
  window.dispatchEvent(new CustomEvent('fileschanged',{detail}))
@@ -437,7 +450,13 @@ function describeUploadError(e:unknown,hasSession:boolean):{text:string;kind:'ex
    return {kind:'transient',text:t('未完成上传会话已达上限（20 个），请先完成或取消其他上传后再重试。|Unfinished upload limit (20) reached. Finish or cancel other uploads, then retry.|未完了のアップロード上限（20件）に達しました。他のアップロードを完了または中止してから再試行してください。')}
   }
   if(e.status===409){
-   return {kind:'conflict',text:t('目标位置已存在同名项目或状态发生变化，可先点击重试核对服务端状态，或选择保留两份/覆盖。|A name or state conflict occurred. Retry to check server state, or choose Keep both / Replace.|同名項目または状態の変更が検出されました。再試行して確認するか、両方残す／上書きを選択してください。')}
+   if(e.data?.conflictKind==='folder'){
+    return {kind:'conflict',text:t('目标位置已存在同名文件夹，可选择「保留两份」（自动改名）或取消。|A folder with the same name already exists here. Choose Keep both (auto-rename) or cancel.|同じ名前のフォルダがすでに存在します。「両方残す」（自動改名）またはキャンセルを選択してください。')}
+   }
+   return {kind:'conflict',text:t('目标位置已存在同名文件，可选择「保留两份」或「覆盖」（若覆盖前原文件被其他窗口修改，将自动另存为冲突副本以防数据丢失）。|A file with the same name already exists here. Choose Keep both or Replace (if the file changes elsewhere before replacement completes, a conflict copy is saved automatically so neither version is lost).|同じ名前のファイルがすでに存在します。「両方残す」または「上書き」を選択してください（上書き完了前に他で変更された場合は競合コピーとして保存されます）。')}
+  }
+  if(e.status===412&&e.code==='version'){
+   return {kind:'conflict',text:t('目标文件版本已被其他窗口或设备修改，请重试或选择保留两份/覆盖。|Target file version changed elsewhere. Retry or choose Keep both / Replace.|対象ファイルのバージョンが変更されています。再試行するか、両方残す／上書きを選択してください。')}
   }
   if(e.status===502||e.status===504||e.status===503||e.status===429||e.status===460){
    const waitSec=e.retryAfterMs!==undefined&&e.retryAfterMs>0?Math.ceil(e.retryAfterMs/1000):0
@@ -590,6 +609,8 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   syncDuplicateTaskLabels()
 
   let conflict=''
+  let matchVersion=''
+  let conflictKind=''
   let session=resumeId?sessionPath(resumeId,resumeTus):''
   let isTus=resumeId?resumeTus:true
   let paused=false,cancelled=false,cancelling=false,resolving=false,running=false,waitingOnline=false
@@ -668,7 +689,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     actions.push(retryBtn)
    }
    if(info.kind==='conflict'){
-    for(const [k,s] of Object.entries({rename:'保留两份|Keep both|両方残す',overwrite:'覆盖|Replace|上書き'})){
+    const choices:Array<[string,string]>=conflictKind==='folder'
+     ?[['rename','保留两份|Keep both|両方残す']]
+     :[['rename','保留两份|Keep both|両方残す'],['overwrite','覆盖|Replace|上書き']]
+    for(const [k,s] of choices){
      actions.push(taskBtn(s,async()=>{
       if(!alive(seq)||running||cancelling||resolving)return
       const oldId=uploadId()
@@ -710,6 +734,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       }
       if(!alive(seq)||cancelling)return
       conflict=k
+      if(k!=='overwrite')matchVersion=''
       return run()
      }))
     }
@@ -824,14 +849,19 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    try{
     const parentId=await resolve(file)
     if(!alive(seq))return
+    let conflictCopyName=''
     if(!session&&file.size<=smallLimit){
-     await multipart(file,parentId,conflict,v=>{if(alive(seq))report(v)},signal)
+     const uploaded=await multipart(file,parentId,conflict,v=>{if(alive(seq))report(v)},signal,conflict==='overwrite'?matchVersion:'')
+     if(uploaded?.conflictCopy&&uploaded?.name)conflictCopyName=String(uploaded.name)
     }else{
      let offset=0,completed=false
      if(!session){
       isTus=true
-      const meta=encodeMeta({parentId,filename:file.name,...(conflict?{conflict}:{})})
-      const r=await response('/api/upload/tus','POST',undefined,{'Tus-Resumable':'1.0.0','Upload-Length':String(file.size),'Upload-Metadata':meta},signal)
+      const activeMatch=conflict==='overwrite'?matchVersion:''
+      const meta=encodeMeta({parentId,filename:file.name,...(conflict?{conflict}:{}),...(activeMatch?{ifMatch:activeMatch}:{})})
+      const createHeaders:Record<string,string>={'Tus-Resumable':'1.0.0','Upload-Length':String(file.size),'Upload-Metadata':meta}
+      if(activeMatch)createHeaders['If-Match']='"'+activeMatch+'"'
+      const r=await response('/api/upload/tus','POST',undefined,createHeaders,signal)
       const data=await r.json().catch(()=>({})) as Data
       const loc=r.headers.get('Location')?.split('/').pop()||''
       const createdId=String(data.id||(loc?decodeURIComponent(loc):''))
@@ -847,7 +877,11 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       offset=rawOff!==null?parseOffset(r,file.size):Number(data.offset??0)
       lastOffset=offset
       saveStamp(createdId,file,true)
-      if(offset===file.size&&(r.headers.get('Upload-File-Id')||'').trim())completed=true
+      if(offset===file.size&&(r.headers.get('Upload-File-Id')||'').trim()){
+       completed=true
+       const cc=readConflictCopyHeader(r)
+       if(cc)conflictCopyName=cc
+      }
       if(!alive(seq))return
      }else{
       setStatus('↻ '+t('正在核对服务端进度…|Checking server offset…|サーバー位置を確認中…'))
@@ -892,7 +926,11 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
        const position=parseOffset(r,file.size)
        if(position!==end)throw Error(t('上传位置不一致，请重试|Upload offset mismatch. Retry.|転送位置が一致しません'))
        offset=position;lastOffset=offset;report(offset/file.size)
-       if(offset===file.size&&(r.headers.get('Upload-File-Id')||'').trim())completed=true
+       if(offset===file.size&&(r.headers.get('Upload-File-Id')||'').trim()){
+        completed=true
+        const cc=readConflictCopyHeader(r)
+        if(cc)conflictCopyName=cc
+       }
       }catch(err){
        if(!alive(seq))return
        noteRetryAfter(err)
@@ -927,8 +965,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      if(!alive(seq))return
      if(!completed){
       try{
-       await response(session+'/complete','POST',{},tusHeader(),signal)
+       const compRes=await response(session+'/complete','POST',{},tusHeader(),signal)
        if(!alive(seq))return
+       const compData=await compRes.json().catch(()=>null) as Data|null
+       if(compData?.conflictCopy&&compData?.name)conflictCopyName=String(compData.name)
       }catch(compErr){
        if(!alive(seq))return
        noteRetryAfter(compErr)
@@ -955,13 +995,25 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     clearWaitTimer()
     activeTasks.delete(ctl)
     bar.remove()
-    setStatus('✓ '+t(done))
+    if(conflictCopyName){
+     const ccMsg=conflictCopyMessage(conflictCopyName)
+     setStatus('! '+ccMsg)
+     toast(ccMsg)
+    }else{
+     setStatus('✓ '+t(done))
+    }
     ops.replaceChildren(btn('×',()=>{line.remove();pruneTasksBox();syncDuplicateTaskLabels()},'icon',closeText))
     notifyUploadFilesChanged(owner?.id)
    }catch(e){
     if(seq===runSeq){running=false;controller=null}
     if(!alive(seq))return
     noteRetryAfter(e)
+    if(e instanceof ApiError&&e.status===409){
+     const cv=typeof e.data?.conflictVersionId==='string'?e.data.conflictVersionId:''
+     const ck=typeof e.data?.conflictKind==='string'?e.data.conflictKind:''
+     if(cv)matchVersion=cv
+     if(ck)conflictKind=ck
+    }
     if(e instanceof ApiError&&e.status===410){forget();session='';lastOffset=0;retryNotBefore=0}
     const info=describeUploadError(e,!!session)
     waitingOnline=info.kind==='transient'
