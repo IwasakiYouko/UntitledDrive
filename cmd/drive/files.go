@@ -7,6 +7,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -184,6 +185,109 @@ const (
 	catAllKnownExt = catImagesExt + "|" + catVideosExt + "|" + catAudioExt + "|" + catDocsBaseExt + "|" + catArchivesExt
 )
 
+var (
+	searchTimeout    = 3 * time.Second
+	searchMaxResults = 500
+	searchFetchBatch = 100
+	searchBatchHook  func(c *request, batchIdx int, collected int)
+)
+
+func (c *request) runSearchBatch(sql string, args []any, budget time.Duration, batchIdx, collected int) (rows []M, timedOut bool) {
+	remMs := int64(budget / time.Millisecond)
+	if remMs < 1 {
+		return nil, true
+	}
+	c.rows("SAVEPOINT search_batch")
+	defer func() {
+		if x := recover(); x != nil {
+			var p problem
+			switch v := x.(type) {
+			case problem:
+				p = v
+			case problemDetail:
+				p = v.problem
+			default:
+				panic(x)
+			}
+			if p.code == "timeout" {
+				c.rows("ROLLBACK TO SAVEPOINT search_batch")
+				c.rows("RELEASE SAVEPOINT search_batch")
+				rows = nil
+				timedOut = true
+				return
+			}
+			panic(x)
+		}
+	}()
+	c.rows(fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", remMs))
+	if searchBatchHook != nil {
+		searchBatchHook(c, batchIdx, collected)
+	}
+	rows = c.rows(sql, args...)
+	c.rows("SET LOCAL statement_timeout = '30000ms'")
+	c.rows("RELEASE SAVEPOINT search_batch")
+	return rows, false
+}
+
+func (c *request) searchFiles(where, order string, args []any) ([]M, bool, bool) {
+	limit := searchMaxResults
+	if limit <= 0 {
+		limit = 500
+	}
+	batchSize := searchFetchBatch
+	if batchSize <= 0 || batchSize > limit {
+		batchSize = limit
+	}
+	budget := searchTimeout
+	if budget <= 0 {
+		budget = 3 * time.Second
+	}
+	deadline := time.Now().Add(budget)
+	collected := []M{}
+	seen := map[string]bool{}
+	offset := 0
+	batchIdx := 0
+	for len(collected) < limit {
+		if c.r != nil && c.r.Context().Err() != nil {
+			fail(499, "cancelled", "请求已取消")
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return collected, true, true
+		}
+		want := batchSize
+		if left := limit - len(collected); left < want {
+			want = left
+		}
+		pLim := len(args) + 1
+		pOff := len(args) + 2
+		batchArgs := make([]any, 0, len(args)+2)
+		batchArgs = append(batchArgs, args...)
+		batchArgs = append(batchArgs, want, offset)
+		sql := fmt.Sprintf("%s%s order by %s,t.id limit $%d offset $%d", visibleWithPath, where, order, pLim, pOff)
+		batch, hitTimeout := c.runSearchBatch(sql, batchArgs, rem, batchIdx, len(collected))
+		batchIdx++
+		if hitTimeout {
+			return collected, true, true
+		}
+		for _, row := range batch {
+			rid := row.s("id")
+			if rid != "" && seen[rid] {
+				continue
+			}
+			if rid != "" {
+				seen[rid] = true
+			}
+			collected = append(collected, row)
+		}
+		if len(batch) < want {
+			break
+		}
+		offset += len(batch)
+	}
+	return collected, false, false
+}
+
 func (c *request) browse() M {
 	parent, view, q := c.q("parentId"), c.q("view"), c.q("q")
 	crumbs := []M{}
@@ -251,19 +355,25 @@ func (c *request) browse() M {
 			order += " desc"
 		}
 	}
-	suffix := ""
-	if view == "recent" || q != "" {
-		suffix = " limit 500"
-	}
-	selectSQL := visible
+	var rows []M
+	incomplete, timedOut := false, false
 	if q != "" {
-		selectSQL = visibleWithPath
+		rows, incomplete, timedOut = c.searchFiles(where, order, args)
+	} else {
+		suffix := ""
+		if view == "recent" {
+			suffix = " limit 500"
+		}
+		rows = c.rows(visible+where+" order by "+order+",t.id"+suffix, args...)
 	}
-	rows := c.rows(selectSQL+where+" order by "+order+",t.id"+suffix, args...)
 	for _, m := range rows {
 		clean(m)
 	}
 	res := M{"items": rows, "breadcrumbs": crumbs}
+	if q != "" {
+		res["incomplete"] = incomplete
+		res["timedOut"] = timedOut
+	}
 	if current != nil {
 		res["current"] = current
 	}

@@ -2,10 +2,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFileSearchResultVisiblePathsAndShareScopeIsolation(t *testing.T) {
@@ -171,5 +175,123 @@ func TestFileSearchResultVisiblePathsAndShareScopeIsolation(t *testing.T) {
 	recBAfter := callDrive("GET", "/api/v1/files?q=budget", cookieB, nil, nil)
 	if recBAfter.Code != 200 || len(decodeJSON(t, recBAfter)["items"].([]any)) != 0 {
 		t.Fatalf("revoked sharee search expected 0 items, got %d %s", recBAfter.Code, recBAfter.Body.String())
+	}
+}
+
+func TestFileSearchTimeoutPartialResultsCancelAndCap(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieA := seedUserSession(d, "st-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "st-b", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	mkdir := func(cookie, parentID, name string) string {
+		rec := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parentID, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("mkdir %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	upload := func(cookie, parentID, name string, payload []byte) M {
+		body, ct := multipartBody(t, parentID, name, payload)
+		rec := callDrive("POST", "/api/v1/files", cookie, body, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+
+	secretParent := mkdir(cookieA, "", "HiddenParent")
+	teamShare := mkdir(cookieA, secretParent, "SharedRoot")
+	subDir := mkdir(cookieA, teamShare, "Sub")
+	_ = upload(cookieA, secretParent, "note-0-private.txt", []byte("priv"))
+	for i := 1; i <= 5; i++ {
+		_ = upload(cookieA, subDir, fmt.Sprintf("note-%d.txt", i), []byte("data"))
+	}
+	d.rows("insert into shares(id,file,uid,permission) values('sh-st-b',$1,'st-b','read')", teamShare)
+
+	prevTimeout, prevBatch, prevMax, prevHook := searchTimeout, searchFetchBatch, searchMaxResults, searchBatchHook
+	t.Cleanup(func() {
+		searchTimeout, searchFetchBatch, searchMaxResults, searchBatchHook = prevTimeout, prevBatch, prevMax, prevHook
+	})
+
+	// 1. Complete fast search returns incomplete=false, timedOut=false.
+	okRec := callDrive("GET", "/api/v1/files?q=note-&sort=name&order=asc", cookieB, nil, nil)
+	if okRec.Code != 200 {
+		t.Fatalf("normal search: %d %s", okRec.Code, okRec.Body.String())
+	}
+	okRes := decodeJSON(t, okRec)
+	if okRes.b("incomplete") || okRes.b("timedOut") || len(okRes["items"].([]any)) != 5 {
+		t.Fatalf("expected 5 complete results, got %v", okRes)
+	}
+
+	// 2. Partial results on real PostgreSQL 57014 statement_timeout during batch 1 (after batch 0 fetched 2 items):
+	// keeps authorized partial items in exact sort order with share-root paths and zero ancestor leakage.
+	searchFetchBatch = 2
+	searchTimeout = 300 * time.Millisecond
+	searchBatchHook = func(c *request, batchIdx int, collected int) {
+		if batchIdx == 1 {
+			c.rows("select pg_sleep(0.6)")
+		}
+	}
+	partRec := callDrive("GET", "/api/v1/files?q=note-&sort=name&order=asc", cookieB, nil, nil)
+	if partRec.Code != 200 {
+		t.Fatalf("partial timeout search expected 200, got %d %s", partRec.Code, partRec.Body.String())
+	}
+	partBody := partRec.Body.String()
+	for _, forbidden := range []string{"HiddenParent", secretParent, "note-0-private.txt"} {
+		if strings.Contains(partBody, forbidden) {
+			t.Fatalf("partial timeout search leaked unauthorized data %q: %s", forbidden, partBody)
+		}
+	}
+	partRes := decodeJSON(t, partRec)
+	partItems := partRes["items"].([]any)
+	if !partRes.b("incomplete") || !partRes.b("timedOut") || len(partItems) != 2 {
+		t.Fatalf("expected incomplete=true timedOut=true with 2 partial items, got %v", partRes)
+	}
+	p0, p1 := M(partItems[0].(map[string]any)), M(partItems[1].(map[string]any))
+	if p0.s("name") != "note-1.txt" || p1.s("name") != "note-2.txt" || p0.s("path") != "SharedRoot/Sub" || p1.s("path") != "SharedRoot/Sub" {
+		t.Fatalf("unexpected partial order or visible path: %v, %v", p0, p1)
+	}
+
+	// 3. Real PostgreSQL 57014 statement_timeout on batch 0 (0 items found yet):
+	// still returns 200 with empty items + incomplete=true + timedOut=true (NOT mistaken for complete empty or 503).
+	searchTimeout = 60 * time.Millisecond
+	searchBatchHook = func(c *request, batchIdx int, collected int) {
+		if batchIdx == 0 {
+			c.rows("select pg_sleep(0.3)")
+		}
+	}
+	zeroRec := callDrive("GET", "/api/v1/files?q=note-&sort=name&order=asc", cookieB, nil, nil)
+	if zeroRec.Code != 200 {
+		t.Fatalf("zero-item timeout search expected 200, got %d %s", zeroRec.Code, zeroRec.Body.String())
+	}
+	zeroRes := decodeJSON(t, zeroRec)
+	if !zeroRes.b("incomplete") || !zeroRes.b("timedOut") || len(zeroRes["items"].([]any)) != 0 {
+		t.Fatalf("expected 0 items with incomplete=true timedOut=true, got %v", zeroRes)
+	}
+
+	// 4. Subsequent normal search after 57014 recovery works cleanly (statement_timeout restored) and cap limit is NOT marked timedOut.
+	searchBatchHook = nil
+	searchTimeout = 3 * time.Second
+	searchMaxResults = 3
+	searchFetchBatch = 2
+	capRec := callDrive("GET", "/api/v1/files?q=note-&sort=name&order=asc", cookieB, nil, nil)
+	if capRec.Code != 200 {
+		t.Fatalf("capped search expected 200, got %d %s", capRec.Code, capRec.Body.String())
+	}
+	capRes := decodeJSON(t, capRec)
+	if capRes.b("incomplete") || capRes.b("timedOut") || len(capRes["items"].([]any)) != 3 {
+		t.Fatalf("capped complete search expected 3 items with incomplete=false timedOut=false, got %v", capRes)
+	}
+
+	// 5. Active client cancellation is distinguished from timeout (returns 499 cancelled, NOT 200 timedOut).
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest("GET", "http://127.0.0.1:8080/api/v1/files?q=note-", nil).WithContext(ctx)
+	req.AddCookie(&http.Cookie{Name: "drive", Value: cookieB})
+	cancelRec := httptest.NewRecorder()
+	serve(cancelRec, req)
+	if cancelRec.Code != 499 || decodeJSON(t, cancelRec).s("code") != "cancelled" {
+		t.Fatalf("cancelled search expected 499 cancelled, got %d %s", cancelRec.Code, cancelRec.Body.String())
 	}
 }

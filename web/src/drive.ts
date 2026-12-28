@@ -469,6 +469,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const isReadOnlyDir=()=>home&&currentFolder?.permission==='read'
  const canModify=(y:Entry)=>y.permission!=='read'&&!(y.shareRootId&&y.id===y.shareRootId)
  const readonlyBanner=h('div','readonlyBar',t(readOnlyDirText));readonlyBanner.hidden=true
+ let searchIncomplete=false
+ const incompleteBanner=h('div','envNotice searchWarn')
+ incompleteBanner.setAttribute('role','status')
+ incompleteBanner.hidden=true
  const emitFolderState=()=>window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:!isReadOnlyDir()}}))
  signal.addEventListener('abort',()=>window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:true}})))
  const table=h('div','table'),tools=row(),status=h('div','status'),filter=input('filter','search'),crumb=row(),toolbar=row()
@@ -978,8 +982,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   table.append(el)
  })
- if(!visible.length)table.append(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(home&&!items.length?'这里还没有文件|No files yet|ファイルはありません':empty),home&&!items.length&&(isReadOnlyDir()?hint(readOnlyDirText):row(btn('上传文件|Upload files|アップロード',()=>pickFiles(parent),'primary'),btn(newFolder,()=>create(parent),'outline')))))
- status.textContent=visible.length+' '+t('项|items|件')+' · '+size(visible.reduce((a,x)=>a+Number(x.size||0),0))
+ if(!visible.length){
+  if(search&&searchIncomplete&&!items.length){
+   table.append(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title('搜索超时，结果可能不完整|Search timed out; results may be incomplete|検索タイムアウト（結果が不完全な可能性があります）'),hint('3 秒内尚未查到匹配项，不代表没有符合条件的文件。可缩小搜索范围或输入更具体的关键词后重试。|No matches were returned within 3 seconds; matching files may still exist. Narrow the scope or try a more specific keyword.|3秒以内に一致を取得できませんでした（該当ファイルが存在する可能性があります）。範囲を絞るか、より具体的なキーワードで再試行してください。'),btn(retry,()=>fetchFiles(),'primary')))
+  }else{
+   const emptyTitle=home&&!items.length?'这里还没有文件|No files yet|ファイルはありません':(search&&!items.length?'未找到匹配的文件|No matching files found|一致するファイルが見つかりませんでした':empty)
+   table.append(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(emptyTitle),home&&!items.length&&(isReadOnlyDir()?hint(readOnlyDirText):row(btn('上传文件|Upload files|アップロード',()=>pickFiles(parent),'primary'),btn(newFolder,()=>create(parent),'outline')))))
+  }
+ }
+ status.textContent=visible.length+' '+t('项|items|件')+' · '+size(visible.reduce((a,x)=>a+Number(x.size||0),0))+(search&&searchIncomplete?' · '+t('结果可能不完整|Results may be incomplete|結果が不完全な可能性があります'):'')
  }
  const filterIme=trackIme(filter,signal)
  let filterText=''
@@ -1054,6 +1065,17 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(newFolderBtn){newFolderBtn.hidden=isReadOnlyDir();newFolderBtn.disabled=isReadOnlyDir()}
   emitFolderState()
   items=r.items||[]
+  searchIncomplete=Boolean(search&&(r.incomplete||r.timedOut))
+  if(searchIncomplete){
+   const warnMsg=items.length
+    ?'搜索超过 3 秒，已先显示找到的部分结果，结果可能不完整。可缩小搜索范围或输入更具体的关键词后重试。|Search exceeded 3 seconds. Showing partial results found so far; results may be incomplete. Narrow the scope or use a more specific keyword and retry.|検索が3秒を超えたため、これまでに一致した一部の結果を表示しています（結果が不完全な可能性があります）。範囲を絞るか、より具体的なキーワードで再試行してください。'
+    :'搜索超过 3 秒，结果可能不完整；3 秒内暂未查到匹配项，不代表没有符合条件的文件。可缩小搜索范围或输入更具体的关键词后重试。|Search exceeded 3 seconds; results may be incomplete. No matches were returned within 3 seconds (matching files may still exist). Narrow the scope or use a more specific keyword and retry.|検索が3秒を超えたため、結果が不完全な可能性があります。3秒以内に一致が見つかりませんでした（該当ファイルが存在する可能性があります）。範囲を絞るか、より具体的なキーワードで再試行してください。'
+   incompleteBanner.hidden=false
+   incompleteBanner.replaceChildren(h('span','wrap',t(warnMsg)),btn(retry,()=>fetchFiles(),'outline'))
+  }else{
+   incompleteBanner.hidden=true
+   incompleteBanner.replaceChildren()
+  }
   crumb.replaceChildren(link(root,home?'files':arg?page+'/'+id(arg):page))
   for(const c of r.breadcrumbs||[])if(c.id)crumb.append('›',link(c.name,'files/'+id(c.id)))
   if(fallbackName)crumb.append('›',h('strong','',fallbackName))
@@ -1096,7 +1118,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      })
     }
    }
-   area.replaceChildren(toolbar,readonlyBanner,tools,live,table,status,footer())
+   area.replaceChildren(toolbar,readonlyBanner,incompleteBanner,tools,live,table,status,footer())
   }catch(e){
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen)return
    if(e instanceof DOMException&&e.name==='AbortError')return

@@ -73,7 +73,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  if(signal.aborted||v!==version)return
  const ctrl=new AbortController()
  suggestCtrl=ctrl
- try{const r=await files(scopeSelect.value,{q},ctrl.signal);if(!signal.aborted&&!ctrl.signal.aborted&&v===version)suggest.replaceChildren(...r.items.slice(0,8).map((x:Entry)=>{const loc=entryLocation(x);const b=link('',x.kind==='folder'?'files/'+id(x.id):searchPath(x.name),'suggestItem');b.title=x.name+' — '+loc;b.append(h('span','ellipsis',x.name),h('small','muted ellipsis',loc));return b}),link('查看全部结果|All results|すべて表示',searchPath(q)))}catch(e){if(!signal.aborted&&!ctrl.signal.aborted&&!(e instanceof DOMException&&e.name==='AbortError'))fail(e)}
+ try{const r=await files(scopeSelect.value,{q},ctrl.signal);if(!signal.aborted&&!ctrl.signal.aborted&&v===version){const warn=(r.incomplete||r.timedOut)?h('small','muted suggestWarn',t('搜索超时，结果可能不完整|Search timed out; results may be incomplete|検索タイムアウト：結果が不完全な可能性があります')):null;if(warn)warn.setAttribute('role','status');suggest.replaceChildren(...(warn?[warn]:[]),...r.items.slice(0,8).map((x:Entry)=>{const loc=entryLocation(x);const b=link('',x.kind==='folder'?'files/'+id(x.id):searchPath(x.name),'suggestItem');b.title=x.name+' — '+loc;b.append(h('span','ellipsis',x.name),h('small','muted ellipsis',loc));return b}),link('查看全部结果|All results|すべて表示',searchPath(q)))}}catch(e){if(!signal.aborted&&!ctrl.signal.aborted&&!(e instanceof DOMException&&e.name==='AbortError'))fail(e)}
  },300)
  }
  searchBox.onsubmit=e=>{e.preventDefault();if(searchIme.guard())return;if(search.value.trim())go(searchPath(search.value.trim()))}

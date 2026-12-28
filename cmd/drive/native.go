@@ -265,6 +265,8 @@ func (d *db) rows(sql string, args ...any) []M {
 			conflict()
 		case "23514", "22P02", "22003":
 			bad()
+		case "57014":
+			fail(504, "timeout", "查询超时")
 		}
 		log.Printf("PostgreSQL %s %s", state, strings.Split(C.GoString(C.PQresultErrorMessage(r)), "\n")[0])
 		fail(503, "database", "数据库操作失败")

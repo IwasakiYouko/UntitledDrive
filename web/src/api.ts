@@ -21,6 +21,7 @@ export interface Entry extends Data {
 export interface Listing {
   items:Entry[]; breadcrumbs?:Entry[]
   current?:{id:string; name:string; permission:string; ownerId:string; shareRootId?:string}
+  incomplete?:boolean; timedOut?:boolean
 }
 export const base='/api/v1'
 export const id=encodeURIComponent
