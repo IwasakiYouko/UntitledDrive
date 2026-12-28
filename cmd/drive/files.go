@@ -595,7 +595,16 @@ func (c *request) checkFileGuards(f M, opts M, isTrash bool) {
 	}
 }
 func safeRename(orig string, i int) string {
-	ext := path.Ext(orig)
+	return safeRenameNode(orig, "file", i)
+}
+func safeRenameNode(orig, kind string, i int) string {
+	ext := ""
+	if kind != "folder" {
+		ext = path.Ext(orig)
+		if ext == orig {
+			ext = ""
+		}
+	}
 	stem := strings.TrimSuffix(orig, ext)
 	suffix := fmt.Sprintf(" (%d)", i)
 	maxStem := 255 - len(ext) - len(suffix)
@@ -779,7 +788,7 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 			}
 			found := false
 			for i := 1; i <= 10000; i++ {
-				cand := safeRename(origName, i)
+				cand := safeRenameNode(origName, f.s("kind"), i)
 				if !hasCollision(cand) {
 					targetName = cand
 					renamedFrom = origName
@@ -829,6 +838,15 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 		}
 		return node, 0, meta
 	case "copy", "move", "edit":
+		origFileID := file
+		conflictMode := m.s("conflict")
+		if act == "edit" && !m.has("parentId") {
+			if conflictMode != "" {
+				bad()
+			}
+		} else if conflictMode != "" && conflictMode != "rename" && conflictMode != "skip" && conflictMode != "overwrite" {
+			bad()
+		}
 		if act != "copy" {
 			c.checkFileGuards(f, m, false)
 		}
@@ -839,17 +857,99 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 		}
 		dest := c.folder(parent)
 		writable(dest)
-		if c.one("select id from tree where id=$1 and $2=any(ids)", parent, file) != nil {
-			conflict()
+		destOwner := dest.s("ownerId")
+		if act == "copy" {
+			if destOwner != c.uid && owner != destOwner {
+				deny()
+			}
+		} else {
+			if owner != destOwner || f.s("scope") != dest.s("scope") {
+				deny()
+			}
+		}
+		if parent != "" && c.one("select id from tree where id=$1 and $2=any(ids)", parent, file) != nil {
+			fail(400, "invalid_target", "不能将文件夹移动或复制到自身或其子文件夹中")
 		}
 		name := f.s("name")
 		if m.has("name") {
 			name = nameOK(m.s("name"))
 		}
+		origName := name
+		renamedFrom := ""
+		overwriteTarget := ""
+		excludeID := file
 		if act == "copy" {
-			to := dest.s("ownerId")
-			if to != c.uid && owner != to {
-				deny()
+			excludeID = ""
+		}
+		findCollision := func(cand string) M {
+			return c.one("select id,name,kind from files where owner=$1 and coalesce(parent,'')=$2 and lower(name)=lower($3) and deleted is null and id<>$4 limit 1", destOwner, parent, cand, excludeID)
+		}
+		if existing := findCollision(name); existing != nil {
+			switch conflictMode {
+			case "":
+				conflict()
+			case "skip":
+				skipMeta := M{
+					"id":           file,
+					"name":         f.s("name"),
+					"parentId":     oldParent,
+					"oldParentId":  oldParent,
+					"skipped":      true,
+					"conflictWith": existing.s("id"),
+				}
+				return skipMeta, 0, skipMeta
+			case "rename":
+				found := false
+				for i := 1; i <= 10000; i++ {
+					cand := safeRenameNode(origName, f.s("kind"), i)
+					if findCollision(cand) == nil {
+						name = cand
+						renamedFrom = origName
+						found = true
+						break
+					}
+				}
+				if !found {
+					conflict()
+				}
+			case "overwrite":
+				if f.s("kind") != "file" || existing.s("kind") != "file" {
+					fail(409, "conflict", "同名文件夹或类型不同的项目不支持覆盖，请改用自动改名或跳过")
+				}
+				if existing.s("id") == file {
+					fail(400, "invalid_target", "不能将文件覆盖复制到自身")
+				}
+				overwriteTarget = existing.s("id")
+			}
+		}
+		if act == "copy" {
+			if overwriteTarget != "" {
+				targetNode := c.node(overwriteTarget, false)
+				writable(targetNode)
+				srcBlob := f.s("blob")
+				if srcBlob == "" {
+					bad()
+				}
+				c.version(overwriteTarget, srcBlob)
+				c.quota(destOwner, 0)
+				c.change(destOwner, overwriteTarget, "overwrite")
+				node := clean(c.node(overwriteTarget, false))
+				node["overwritten"] = true
+				node["sourceId"] = origFileID
+				meta := M{
+					"id":          node.s("id"),
+					"sourceId":    origFileID,
+					"name":        node.s("name"),
+					"parentId":    node.s("parentId"),
+					"updatedAt":   node.s("updatedAt"),
+					"versionId":   node.s("versionId"),
+					"overwritten": true,
+				}
+				return node, 0, meta
+			}
+			subSize := c.one("select coalesce(sum(coalesce(size,0)),0) n from tree where $1=any(ids) and not trashed and kind='file'", file).n("n")
+			if subSize > 0 {
+				c.quota(destOwner, subSize)
 			}
 			c.change(owner, file, act)
 			files := c.rows("select id,parent,name,kind,blob from tree where $1=any(ids) and not trashed order by cardinality(ids)", file)
@@ -859,19 +959,79 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 				if v.s("id") == file {
 					par, n = parent, name
 				}
-				x := c.newNode(to, par, n, v.s("kind"))
+				x := c.newNode(destOwner, par, n, v.s("kind"))
 				mapping[v.s("id")] = x
 				if v.s("blob") != "" {
 					c.version(x, v.s("blob"))
 				}
 			}
 			file = mapping[file]
-			c.quota(to, 0)
+			c.quota(destOwner, 0)
 			node := clean(c.node(file, false))
-			return node, 0, M{"id": node.s("id"), "name": node.s("name"), "parentId": node.s("parentId")}
+			if renamedFrom != "" {
+				node["renamedFrom"] = renamedFrom
+			}
+			meta := M{
+				"id":        node.s("id"),
+				"sourceId":  origFileID,
+				"name":      node.s("name"),
+				"parentId":  node.s("parentId"),
+				"updatedAt": node.s("updatedAt"),
+				"versionId": node.s("versionId"),
+			}
+			if renamedFrom != "" {
+				meta["renamedFrom"] = renamedFrom
+			}
+			return node, 0, meta
 		}
-		if owner != dest.s("ownerId") || f.s("scope") != dest.s("scope") {
-			deny()
+		if overwriteTarget != "" {
+			targetNode := c.node(overwriteTarget, false)
+			writable(targetNode)
+			srcBlob := f.s("blob")
+			if srcBlob == "" {
+				bad()
+			}
+			beforeCover := map[string]bool{}
+			for _, su := range c.shareesCovering(file) {
+				beforeCover[su] = true
+			}
+			afterCover := map[string]bool{}
+			for _, su := range c.shareesCovering(overwriteTarget) {
+				afterCover[su] = true
+			}
+			revokedRows := c.rows("update links set revoked=now(),token_cipher='' where revoked is null and file=$1 returning (expires is null or expires>now()) and (cap=0 or downloads<cap) active", file)
+			revoked := 0
+			if owner == c.uid {
+				for _, rr := range revokedRows {
+					if rr.b("active") {
+						revoked++
+					}
+				}
+			}
+			c.version(overwriteTarget, srcBlob)
+			c.change(owner, file, act)
+			c.rows("delete from files where id=$1", file)
+			c.quota(owner, 0)
+			c.change(owner, overwriteTarget, "overwrite")
+			for su := range beforeCover {
+				if su != owner && !afterCover[su] {
+					c.change(su, "", "share-revoked")
+				}
+			}
+			node := clean(c.node(overwriteTarget, false))
+			node["overwritten"] = true
+			node["sourceId"] = origFileID
+			meta := M{
+				"id":          node.s("id"),
+				"sourceId":    origFileID,
+				"name":        node.s("name"),
+				"oldParentId": oldParent,
+				"parentId":    node.s("parentId"),
+				"updatedAt":   node.s("updatedAt"),
+				"versionId":   node.s("versionId"),
+				"overwritten": true,
+			}
+			return node, revoked, meta
 		}
 		beforeCover := map[string]bool{}
 		if parent != oldParent {
@@ -896,6 +1056,9 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 			}
 		}
 		node := clean(c.node(file, false))
+		if renamedFrom != "" {
+			node["renamedFrom"] = renamedFrom
+		}
 		meta := M{
 			"id":          node.s("id"),
 			"name":        node.s("name"),
@@ -903,6 +1066,9 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 			"parentId":    node.s("parentId"),
 			"updatedAt":   node.s("updatedAt"),
 			"versionId":   node.s("versionId"),
+		}
+		if renamedFrom != "" {
+			meta["renamedFrom"] = renamedFrom
 		}
 		return node, 0, meta
 	default:

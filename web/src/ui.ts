@@ -65,6 +65,7 @@ const errors:Data={
  already_signed_in:'你当前已登录，使用邀请注册新账号前请先退出登录|You are already signed in. Sign out first to register a new account with this invite.|現在ログイン中です。この招待で新規登録するには先にログアウトしてください。',
  last_login_method:'这是你唯一的登录方式，无法解绑；请先绑定其他登录方式或联系管理员协助|This is your only sign-in method and cannot be unlinked. Link another method or contact an administrator first.|唯一のログイン方法のため連携解除できません。先に別の方法を連携するか管理者へご連絡ください。',
  not_found:'找不到该项目|Item not found|項目が見つかりません',
+ invalid_target:'不能将文件夹移动或复制到自身或其子文件夹中，也不能将文件覆盖复制到自身|Cannot move or copy a folder into itself or its subfolder, or overwrite a file onto itself|フォルダを自身や配下のフォルダへ移動・コピーしたり、ファイルを自身へ上書きコピーしたりはできません',
  conflict:'名称重复或内容已变更，请刷新后重试。|Duplicate name or changed content. Refresh and retry.|名前の重複または内容の変更です。更新して再試行してください。',
  modified:'无法操作：项目已被修改、移动或版本已变化。|Cannot proceed: item was modified, moved, or updated concurrently.|操作できません：項目が変更・移動または更新されています。',
  parent_missing:'无法撤销：原目录已不存在或已移入回收站。|Cannot undo: original folder no longer exists or is in Trash.|取り消せません：元のフォルダが存在しないかゴミ箱に移動されています。',

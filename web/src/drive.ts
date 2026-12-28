@@ -64,7 +64,7 @@ function renameItem(x:Entry){
  },field(labels.name,e,true)))
  e.select()
 }
-async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string){
+async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,conflictMode='rename'){
  const batchItems=xs.map(y=>({
   id:y.id,
   parentId:targetParentId,
@@ -73,32 +73,74 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string){
   expectedUpdatedAt:y.updatedAt||'',
   expectedVersionId:y.versionId||''
  }))
- const res=await post<{succeeded?:string[];failed?:Data[];results?:Data[]}>('/files/batch',{action:'move',partial:true,items:batchItems})
+ const res=await post<{succeeded?:string[];failed?:Data[];revokedLinks?:number;results?:Data[]}>('/files/batch',{action:'move',partial:true,conflict:conflictMode,items:batchItems})
  const okResults=Array.isArray(res.results)?res.results:[]
  const failed=Array.isArray(res.failed)?res.failed:[]
+ const revokedLinks=Number(res.revokedLinks||0)
  state.refresh()
+ window.dispatchEvent(new Event('spacechanged'))
  const l=lang()
  if(!okResults.length){
   const reason=failed[0]?.message||t('未能移动所选项目|Could not move selected items|選択項目を移動できませんでした')
   toast(reason,true)
   return
  }
- const movedResults=okResults.filter(r=>String(r.oldParentId||'')!==String(r.parentId||''))
- if(!movedResults.length){
+ const skippedResults=okResults.filter(r=>r.skipped===true)
+ const overwrittenResults=okResults.filter(r=>r.overwritten===true)
+ const movedResults=okResults.filter(r=>r.skipped!==true&&r.overwritten!==true&&String(r.oldParentId||'')!==String(r.parentId||''))
+ const inPlaceResults=okResults.filter(r=>r.skipped!==true&&r.overwritten!==true&&String(r.oldParentId||'')===String(r.parentId||''))
+ const renamedResults=movedResults.filter(r=>Boolean(r.renamedFrom))
+ const notes:string[]=[]
+ if(renamedResults.length===1&&movedResults.length===1){
+  notes.push(l==='en'?`Auto-renamed to "${String(renamedResults[0].name)}".`:l==='ja'?`「${String(renamedResults[0].name)}」に自動改名しました。`:`因同名已自动重命名为「${String(renamedResults[0].name)}」。`)
+ }else if(renamedResults.length>0){
+  notes.push(l==='en'?`${renamedResults.length} auto-renamed.`:l==='ja'?`${renamedResults.length} 件を自動改名しました。`:`其中 ${renamedResults.length} 项因同名已自动重命名。`)
+ }
+ if(overwrittenResults.length>0&&movedResults.length>0){
+  notes.push(l==='en'?`${overwrittenResults.length} overwritten as new version(s) (cannot be undone).`:l==='ja'?`${overwrittenResults.length} 件を新版として上書きしました（取り消し不可）。`:`另有 ${overwrittenResults.length} 项已覆盖生成新版本（不可撤销）。`)
+ }
+ if(skippedResults.length>0){
+  notes.push(l==='en'?`${skippedResults.length} skipped due to same name.`:l==='ja'?`${skippedResults.length} 件を同名のためスキップしました。`:`${skippedResults.length} 项因同名已跳过。`)
+ }
+ if(inPlaceResults.length>0&&(movedResults.length>0||overwrittenResults.length>0||skippedResults.length>0)){
+  notes.push(l==='en'?`${inPlaceResults.length} already in "${targetLabel}".`:l==='ja'?`${inPlaceResults.length} 件はすでに「${targetLabel}」内にあります。`:`${inPlaceResults.length} 项已在「${targetLabel}」中。`)
+ }
+ if(revokedLinks>0){
+  notes.push(l==='en'?`${revokedLinks} source share link(s) revoked.`:l==='ja'?`元ファイルの共有リンク ${revokedLinks} 件を失効しました。`:`已撤销源文件关联的 ${revokedLinks} 个分享链接。`)
+ }
+ if(failed.length>0){
+  notes.push(movedResults.length>0
+   ?(l==='en'?`${failed.length} failed (undo reverts moved items only).`:l==='ja'?`${failed.length} 件失敗（元に戻すは通常移動分のみ戻します）。`:`${failed.length} 项失败（撤销仅恢复本次常规移动项）。`)
+   :(l==='en'?`${failed.length} failed.`:l==='ja'?`${failed.length} 件失敗しました。`:`${failed.length} 项移动失败。`))
+ }
+ if(!movedResults.length&&!overwrittenResults.length){
+  if(skippedResults.length>0){
+   const head=l==='en'?`Skipped ${skippedResults.length} same-name item(s) in "${targetLabel}".`:l==='ja'?`「${targetLabel}」内の同名項目 ${skippedResults.length} 件をスキップしました。`:`目标「${targetLabel}」已有同名项目，已跳过 ${skippedResults.length} 项。`
+   const extra=notes.slice(1)
+   toast(extra.length?head+' '+extra.join(' '):head,failed.length>0)
+   return
+  }
   toast(failed.length
-   ?(l==='en'?`${okResults.length} already in "${targetLabel}", ${failed.length} failed.`:l==='ja'?`${okResults.length} 件はすでに「${targetLabel}」内にあり、${failed.length} 件失敗しました。`:`${okResults.length} 项已在「${targetLabel}」中，${failed.length} 项移动失败。`)
+   ?(l==='en'?`${inPlaceResults.length} already in "${targetLabel}", ${failed.length} failed.`:l==='ja'?`${inPlaceResults.length} 件はすでに「${targetLabel}」内にあり、${failed.length} 件失敗しました。`:`${inPlaceResults.length} 项已在「${targetLabel}」中，${failed.length} 项移动失败。`)
    :(l==='en'?`Selected items are already in "${targetLabel}".`:l==='ja'?`選択項目はすでに「${targetLabel}」内にあります。`:`所选项目已在「${targetLabel}」中。`),failed.length>0)
   return
  }
- const summary=failed.length
-  ?(l==='en'?`Moved ${movedResults.length} item(s) to "${targetLabel}", ${failed.length} failed (undo reverts succeeded items only).`:l==='ja'?`${movedResults.length} 件を「${targetLabel}」へ移動、${failed.length} 件失敗（元に戻すは成功分のみ戻します）。`:`已将 ${movedResults.length} 项移动至「${targetLabel}」，${failed.length} 项失败（撤销仅恢复本次成功项）。`)
-  :(movedResults.length===1
-   ?(l==='en'?`Moved "${String(movedResults[0].name||xs[0]?.name||'')}" to "${targetLabel}".`:l==='ja'?`「${String(movedResults[0].name||xs[0]?.name||'')}」を「${targetLabel}」へ移動しました。`:`已将「${String(movedResults[0].name||xs[0]?.name||'')}」移动至「${targetLabel}」。`)
-   :(l==='en'?`Moved ${movedResults.length} items to "${targetLabel}".`:l==='ja'?`${movedResults.length} 件を「${targetLabel}」へ移動しました。`:`已将 ${movedResults.length} 项移动至「${targetLabel}」。`))
+ if(!movedResults.length&&overwrittenResults.length>0){
+  const head=overwrittenResults.length===1
+   ?(l==='en'?`Overwrote "${String(overwrittenResults[0].name||xs[0]?.name||'')}" in "${targetLabel}" as a new version.`:l==='ja'?`「${targetLabel}」内の「${String(overwrittenResults[0].name||xs[0]?.name||'')}」を新版として上書きしました。`:`已将「${String(overwrittenResults[0].name||xs[0]?.name||'')}」覆盖至「${targetLabel}」并生成新版本。`)
+   :(l==='en'?`Overwrote ${overwrittenResults.length} files in "${targetLabel}" as new versions.`:l==='ja'?`「${targetLabel}」内の ${overwrittenResults.length} 件を新版として上書きしました。`:`已将 ${overwrittenResults.length} 个同名文件覆盖至「${targetLabel}」并生成新版本。`)
+  toast(notes.length?head+' '+notes.join(' '):head,failed.length>0)
+  return
+ }
+ const head=movedResults.length===1
+  ?(l==='en'?`Moved "${String(movedResults[0].name||xs[0]?.name||'')}" to "${targetLabel}".`:l==='ja'?`「${String(movedResults[0].name||xs[0]?.name||'')}」を「${targetLabel}」へ移動しました。`:`已将「${String(movedResults[0].name||xs[0]?.name||'')}」移动至「${targetLabel}」。`)
+  :(l==='en'?`Moved ${movedResults.length} items to "${targetLabel}".`:l==='ja'?`${movedResults.length} 件を「${targetLabel}」へ移動しました。`:`已将 ${movedResults.length} 项移动至「${targetLabel}」。`)
+ const summary=notes.length?head+' '+notes.join(' '):head
  actionToast(summary,'撤销|Undo|元に戻す',async()=>{
   const undoItems=movedResults.map(r=>({
    id:String(r.id||''),
    parentId:String(r.oldParentId||''),
+   ...(r.renamedFrom?{name:String(r.renamedFrom)}:{}),
    expectedParentId:String(r.parentId||''),
    expectedName:String(r.name||''),
    expectedUpdatedAt:String(r.updatedAt||''),
@@ -108,6 +150,7 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string){
   const undone=Array.isArray(undoRes.succeeded)?undoRes.succeeded:[]
   const undoFailed=Array.isArray(undoRes.failed)?undoRes.failed:[]
   state.refresh()
+  window.dispatchEvent(new Event('spacechanged'))
   if(!undoFailed.length){
    toast(l==='en'?`Undid move for ${undone.length} item(s).`:l==='ja'?`${undone.length} 件の移動を取り消しました。`:`已撤销移动，共恢复 ${undone.length} 项至原位置。`)
   }else if(undone.length){
@@ -116,6 +159,47 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string){
    toast(l==='en'?'Cannot undo move: item was modified, original folder is unavailable, access changed, or target name conflicts.':l==='ja'?'移動を取り消せません：変更済み、元フォルダ不在、権限変更または同名競合があります。':'无法撤销移动：项目已被修改、原目录失效、权限变更或存在同名冲突。',true)
   }
  },5000,failed.length>0)
+}
+async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,conflictMode='rename'){
+ const res=await post<{succeeded?:string[];failed?:Data[];results?:Data[]}>('/files/batch',{action:'copy',partial:true,conflict:conflictMode,ids:xs.map(y=>y.id),parentId:targetParentId})
+ const okResults=Array.isArray(res.results)?res.results:[]
+ const failed=Array.isArray(res.failed)?res.failed:[]
+ state.refresh()
+ window.dispatchEvent(new Event('spacechanged'))
+ const l=lang()
+ if(!okResults.length){
+  const reason=failed[0]?.message||t('未能复制所选项目|Could not copy selected items|選択項目をコピーできませんでした')
+  toast(reason,true)
+  return
+ }
+ const skippedResults=okResults.filter(r=>r.skipped===true)
+ const overwrittenResults=okResults.filter(r=>r.overwritten===true)
+ const copiedResults=okResults.filter(r=>r.skipped!==true&&r.overwritten!==true)
+ const renamedResults=copiedResults.filter(r=>Boolean(r.renamedFrom))
+ const parts:string[]=[]
+ if(copiedResults.length===1&&!overwrittenResults.length&&!skippedResults.length&&!failed.length){
+  const nm=String(copiedResults[0].name||xs[0]?.name||'')
+  parts.push(l==='en'?`Copied "${nm}" to "${targetLabel}".`:l==='ja'?`「${nm}」を「${targetLabel}」へコピーしました。`:`已将「${nm}」复制至「${targetLabel}」。`)
+ }else if(copiedResults.length>0){
+  parts.push(l==='en'?`Copied ${copiedResults.length} item(s) to "${targetLabel}".`:l==='ja'?`${copiedResults.length} 件を「${targetLabel}」へコピーしました。`:`已复制 ${copiedResults.length} 项至「${targetLabel}」。`)
+ }
+ if(renamedResults.length===1&&copiedResults.length===1){
+  parts.push(l==='en'?`Auto-renamed to "${String(renamedResults[0].name)}".`:l==='ja'?`「${String(renamedResults[0].name)}」に自動改名しました。`:`因同名已自动重命名为「${String(renamedResults[0].name)}」。`)
+ }else if(renamedResults.length>0){
+  parts.push(l==='en'?`${renamedResults.length} auto-renamed.`:l==='ja'?`${renamedResults.length} 件を自動改名しました。`:`其中 ${renamedResults.length} 项因同名已自动重命名。`)
+ }
+ if(overwrittenResults.length===1&&!copiedResults.length){
+  parts.push(l==='en'?`Overwrote "${String(overwrittenResults[0].name||xs[0]?.name||'')}" in "${targetLabel}" as a new version.`:l==='ja'?`「${targetLabel}」内の「${String(overwrittenResults[0].name||xs[0]?.name||'')}」を新版として上書きしました。`:`已将「${String(overwrittenResults[0].name||xs[0]?.name||'')}」覆盖至「${targetLabel}」并生成新版本。`)
+ }else if(overwrittenResults.length>0){
+  parts.push(l==='en'?`${overwrittenResults.length} overwritten as new version(s).`:l==='ja'?`${overwrittenResults.length} 件を新版として上書きしました。`:`${overwrittenResults.length} 个同名文件已覆盖生成新版本。`)
+ }
+ if(skippedResults.length>0){
+  parts.push(l==='en'?`${skippedResults.length} skipped due to same name.`:l==='ja'?`${skippedResults.length} 件を同名のためスキップしました。`:`${skippedResults.length} 项因同名已跳过。`)
+ }
+ if(failed.length>0){
+  parts.push(l==='en'?`${failed.length} failed.`:l==='ja'?`${failed.length} 件失敗しました。`:`${failed.length} 项复制失败。`)
+ }
+ toast(parts.join(' '),failed.length>0)
 }
 function trashGuardSpec(y:Entry){
  return {
@@ -197,7 +281,18 @@ function destination(items:Entry[],action:string,label:string){
  const shareRoot=items[0]?.shareRootId||''
  const isSharedMove=action==='move'&&!!shareRoot
  const canCopyToShare=action==='copy'&&!!shareRoot&&items[0]?.permission!=='read'
- const box=div(),d=modal(label,items.length?h('p','muted wrap',describeEntries(items)):null,box)
+ const conflictSelect=select('conflict',{
+  rename:'自动改名（保留原项目）|Auto-rename (keep existing)|自動改名（既存を保持）',
+  skip:'跳过同名项目|Skip same-name items|同名項目をスキップ',
+  overwrite:'覆盖同名文件（生成新版本）|Overwrite same-name files (new version)|同名ファイルを上書き（新版作成）'
+ },'rename')
+ const conflictHint=hint(action==='move'
+  ?'同名文件将把目标更新为新版本并移除源文件（不可撤销）；同名文件夹不支持覆盖。|Same-name files add a new version to the target and remove the source (cannot be undone); same-name folders cannot be overwritten.|同名ファイルは宛先に新版を追加し元ファイルを削除します（取り消し不可）。同名フォルダは上書きできません。'
+  :'同名文件将在目标保留历史版本并追加新版本；同名文件夹不支持覆盖。|Same-name files keep existing version history and add a new version; same-name folders cannot be overwritten.|同名ファイルは履歴を保持したまま新版を追加します。同名フォルダは上書きできません。')
+ const syncConflictHint=()=>{conflictHint.hidden=conflictSelect.value!=='overwrite'}
+ conflictSelect.onchange=syncConflictHint
+ syncConflictHint()
+ const box=div(),d=modal(label,items.length?h('p','muted wrap',describeEntries(items)):null,field('同名冲突处理|If name exists|同名競合時の処理',conflictSelect),conflictHint,box)
  let activeRoot=isSharedMove?shareRoot:''
  let browseGen=0,browseCtrl:AbortController|null=null
  d.addEventListener('close',()=>{browseGen++;browseCtrl?.abort();browseCtrl=null})
@@ -217,14 +312,10 @@ function destination(items:Entry[],action:string,label:string){
     ?[hint('仅限当前共享目录范围内移动（不可混入个人目录）|Move is restricted to this shared folder scope|移動先はこの共有フォルダ内に限定されます'),...crumbs.map((x,idx)=>btn((idx?'› ':'')+x.name,()=>browse(x.id)))]
     :[...(canCopyToShare?[row(btn(views.files,()=>{activeRoot='';void browse('')},activeRoot===''?'primary':'outline'),btn('当前共享目录|Current shared folder|現在の共有フォルダ',()=>{activeRoot=shareRoot;void browse(shareRoot)},activeRoot===shareRoot?'primary':'outline'))]:[]),...(activeRoot===''?[btn(views.files,()=>browse('')),...crumbs.map(x=>btn('› '+x.name,()=>browse(x.id)))]:crumbs.map((x,idx)=>btn((idx?'› ':'')+x.name,()=>browse(x.id))))]
    const confirmBtn=btn(label,async()=>{
-    if(action==='move'){
-     d.close()
-     await moveItems(items,key,targetLabel)
-     return
-    }
-    if(items.length>1)await post('/files/batch',{ids:items.map(x=>x.id),action,parentId:key})
-    else await post(filePath(items[0].id)+'/copy',{parentId:key})
-    d.close();await refresh()
+    const conflictMode=conflictSelect.value||'rename'
+    d.close()
+    if(action==='move')await moveItems(items,key,targetLabel,conflictMode)
+    else await copyItems(items,key,targetLabel,conflictMode)
    },'primary')
    if(targetReadOnly)confirmBtn.disabled=true
    const kids:Node[]=[
