@@ -30,6 +30,18 @@ func (d *db) settings(s string) M {
 	return v
 }
 
+func (d *db) optionalSettings(s string) M {
+	row := d.one("select vals from settings where section=$1", s)
+	if row == nil {
+		return nil
+	}
+	v, ok := row["vals"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	return v
+}
+
 const userFields = `id,username,display_name "displayName",role,status,email,verified,quota,coalesce(pool,'') "poolId",preferences,link_policy "linkPolicyOverride",totp<>'' totp,avatar_id<>'' "hasAvatar",case when avatar_id<>'' then '/api/v1/users/'||id||'/avatar?v='||avatar_id else '' end "avatarUrl",accepted_terms_version "acceptedTermsVersion",accepted_terms_at "acceptedTermsAt",accepted_terms_lang "acceptedTermsLang",created "createdAt",(select coalesce(sum(b.size),0) from files f join versions v on v.file=f.id join blobs b on v.blob=b.id where f.owner=users.id) used`
 
 func (d *db) user(uid string) M {
@@ -853,7 +865,7 @@ func (c *request) auth() any {
 		}
 		site["emailLogin"] = a.b("emailLogin") && c.settings("smtp").b("enabled")
 		site["termsVersion"] = c.currentEffectiveTermsVersion()
-		site["officePreview"] = officePublicAvailability(c.settings("media"))
+		site["officePreview"] = officePublicAvailability(c.optionalSettings("media"))
 		c.attachSiteLogo(site)
 		return site
 	case "GET /setup/benchmark":
