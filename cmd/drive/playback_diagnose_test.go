@@ -7528,7 +7528,7 @@ func TestUserLinkExceptionsAndBundleThrottling(t *testing.T) {
 	// 8c. Direct non-SSE GET queueing (no ?queue=1), Phase-2 quota re-check on promotion, and unclaimed SSE ticket release.
 	_, tokF := mkFolderLink(0)
 	idG, tokG := mkFolderLink(1)
-	idH, tokH := mkFolderLink(1)
+	_, tokH := mkFolderLink(1)
 	_, tokI := mkFolderLink(0)
 
 	cF, dF := startSlowPublicHTTP(tokF)
