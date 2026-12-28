@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {canResume, isCancelPending, cancelUploadSession, reconcilePendingUploadReceipts, resumeTransfer} from './upload'
-import {attachImageCropPicker, formatTermsConsent} from './pages'
+import {attachImageCropPicker, formatTermsConsent, type CropVerifyResult} from './pages'
 import {api, post, patch, del, list, response, id, query, base, ApiError, type Data, type User} from './api'
 import {
   h, div, row, card, btn, link, go, form, input, field, itemField,
@@ -1287,11 +1287,31 @@ export function account(page:string,signal?:AbortSignal){
   const items:Data[]=Array.isArray(r?.items)?r.items:[]
   return items.map(s=>card(facts(s),!s.current&&btn(remove,()=>kick(id(s.id)),'danger')))
  })
+ let priorAvatarUnconfirmed=false
+ let avatarBeforeSave={hasAvatar:Boolean(user.hasAvatar),avatarUrl:String(user.avatarUrl||'')}
  const syncMeAvatar=async(reqSignal:AbortSignal)=>{
-  const fresh=await api('/me','GET',undefined,reqSignal)
-  if(reqSignal.aborted||signal?.aborted)return
+  const fresh=await api<User>('/me','GET',undefined,reqSignal)
+  if(reqSignal.aborted||signal?.aborted||state.user?.id!==user.id)return
+  if(!fresh||typeof fresh!=='object'||fresh.id!==user.id)throw new TypeError('invalid profile response')
   Object.assign(user,fresh)
+  avatarBeforeSave={hasAvatar:Boolean(fresh.hasAvatar),avatarUrl:String(fresh.avatarUrl||'')}
+  priorAvatarUnconfirmed=false
   state.refresh()
+ }
+ const verifyAvatarSave=async(reqSignal:AbortSignal):Promise<CropVerifyResult>=>{
+  const fresh=await api<User>('/me','GET',undefined,reqSignal)
+  if(reqSignal.aborted||signal?.aborted||state.user?.id!==user.id)return 'unchanged'
+  if(!fresh||typeof fresh!=='object'||fresh.id!==user.id)throw new TypeError('invalid profile response')
+  const freshHas=Boolean(fresh.hasAvatar)
+  const freshUrl=String(fresh.avatarUrl||'')
+  const sameAsBefore=freshHas===avatarBeforeSave.hasAvatar&&freshUrl===avatarBeforeSave.avatarUrl
+  Object.assign(user,fresh)
+  avatarBeforeSave={hasAvatar:freshHas,avatarUrl:freshUrl}
+  const hadPrior=priorAvatarUnconfirmed
+  priorAvatarUnconfirmed=false
+  if(sameAsBefore)return 'unchanged'
+  if(freshHas&&freshUrl)return hadPrior?'synced':'applied'
+  return 'unchanged'
  }
  const uploadAvatarBtn=h('button','outline',t(user.hasAvatar?'更换头像|Change avatar|アバターを変更':'上传头像|Upload avatar|アバターをアップロード'))
  uploadAvatarBtn.type='button'
@@ -1302,15 +1322,28 @@ export function account(page:string,signal?:AbortSignal){
   circular:true,
   signal,
   onConfirm:async(blob,reqSignal)=>{
+   avatarBeforeSave={hasAvatar:Boolean(user.hasAvatar),avatarUrl:String(user.avatarUrl||'')}
    const body=new FormData()
    body.append('file',blob,'avatar.png')
    const r=await response('/me/avatar','PUT',body,{},reqSignal)
    const updated=await r.json()
    if(reqSignal.aborted||signal?.aborted)return
+   if(state.user?.id!==user.id)throw Error(t('当前账号状态已变更，请重新登录后再试|Account session changed. Sign in again and retry.|アカウント状態が変更されました。再ログインしてやり直してください。'))
+   if(!updated||typeof updated!=='object'||updated.id!==user.id||updated.hasAvatar!==true||typeof updated.avatarUrl!=='string'||!updated.avatarUrl){
+    throw new TypeError('invalid avatar response')
+   }
    Object.assign(user,updated)
+   avatarBeforeSave={hasAvatar:true,avatarUrl:String(updated.avatarUrl)}
+   priorAvatarUnconfirmed=false
   },
-  onSaved:refresh,
-  onVerify:syncMeAvatar
+  onSaved:outcome=>{
+   state.refresh()
+   if(outcome==='applied')toast(t('已核实：头像已在服务端保存生效，无需重复提交。|Verified: your avatar was already saved on the server; no need to submit again.|確認済み：アバターはすでにサーバーに保存されています。再送信は不要です。'))
+   else if(outcome==='synced')toast(t('已从服务器同步最新头像状态（含先前未确认的更改），请确认当前头像是否符合预期。|Synced the latest avatar from the server (an earlier unconfirmed upload may have taken effect); please check whether the current avatar is what you want.|サーバーから最新のアバター状態を同期しました（先の未確認の変更が反映されている場合があります）。現在のアバターをご確認ください。'))
+   else toast(t('头像已保存|Avatar saved|アバターを保存しました'))
+  },
+  onVerify:verifyAvatarSave,
+  onAbandonInflight:()=>{priorAvatarUnconfirmed=true}
  })
  const avatarOps=h('div','row assetActions',uploadAvatarBtn)
  if(user.hasAvatar){

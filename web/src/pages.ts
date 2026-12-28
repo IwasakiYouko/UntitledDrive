@@ -742,18 +742,22 @@ export function branding(values:Data){
 }
 const clamp=(v:number,min:number,max:number)=>Math.max(min,Math.min(max,v))
 const assetTypes=['image/png','image/jpeg','image/webp']
+const isOffline=()=>typeof navigator!=='undefined'&&navigator.onLine===false
 let cropSeq=0
 let pendingCropFocusKey='',pendingCropFocusAt=0
+export type CropVerifyResult='unchanged'|'applied'|'synced'|void
+export type CropOutcome='saved'|'applied'|'synced'|'cancelled'
 export interface SquareCropOptions{
  title:string
  circular?:boolean
  showSitePreviews?:boolean
  outputSize?:number
  onConfirm:(blob:Blob,reqSignal:AbortSignal)=>Promise<void>
- onVerify?:(reqSignal:AbortSignal)=>Promise<void>
+ onVerify?:(reqSignal:AbortSignal)=>Promise<CropVerifyResult>
+ onAbandonInflight?:()=>void
 }
-export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,signal?:AbortSignal):Promise<boolean>{
- if(signal?.aborted){bitmap.close();return Promise.resolve(false)}
+export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,signal?:AbortSignal):Promise<CropOutcome>{
+ if(signal?.aborted){bitmap.close();return Promise.resolve('cancelled')}
  const previewSize=256,outSize=opts.outputSize||256
  const canvas=h('canvas','cropCanvas')
  const ctx=canvas.getContext('2d')
@@ -762,13 +766,14 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
   const seq=++cropSeq
   const baseSide=Math.min(bitmap.width,bitmap.height)
   let zoom=1,offX=0,offY=0,dragging=false,dragPointerId:number|null=null,dragX=0,dragY=0
-  let settled=false,released=false,saved=false,saving=false
+  let settled=false,released=false,saving=false,verifyPending=false
+  let outcome:CropOutcome='cancelled'
   const release=()=>{if(!released){released=true;bitmap.close()}}
-  const finish=(ok:boolean)=>{
+  const finish=(res:CropOutcome)=>{
    if(settled)return
    settled=true
    release()
-   resolve(ok)
+   resolve(res)
   }
   const helpNote=hint('支持单指点击按钮、滑块或键盘方向键/+/-/0 调整，无需拖拽或双指缩放；确认后才会保存，取消或失败均保留原图。|Adjust using single-tap buttons, slider, or keyboard arrows/+/-/0 without dragging or pinching. Only confirming saves; cancelling or errors keep the existing image.|ボタン・スライダー・キーボードの矢印/+/-/0でドラッグやピンチなしに調整できます。確定時のみ保存され、中止や失敗時は元の画像が保持されます。')
   helpNote.id='crop-help-'+seq
@@ -801,7 +806,14 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
     miniStrip.append(h('div','brandMiniItem',c,h('small','muted',t(label))))
    }
   }
+  const verifyNote=h('p','envNotice wrap')
+  verifyNote.hidden=true
   const err=h('div','error');err.role='alert'
+  const clearFeedback=()=>{
+   if(!verifyPending)err.textContent=''
+   verifyNote.hidden=true
+   verifyNote.textContent=''
+  }
   const slider=input('zoom','range','100')
   slider.min='100';slider.max='300';slider.step='10'
   slider.setAttribute('aria-label',t('缩放比例|Zoom level|拡大率'))
@@ -833,7 +845,7 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
    if(released||saving)return
    const {cropSide}=metrics()
    const prevX=offX,prevY=offY
-   offX+=dxRatio*cropSide;offY+=dyRatio*cropSide;err.textContent=''
+   offX+=dxRatio*cropSide;offY+=dyRatio*cropSide;clearFeedback()
    const after=metrics()
    let note=''
    if((dxRatio!==0&&after.maxX===0)||(dyRatio!==0&&after.maxY===0)){
@@ -853,13 +865,13 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
    let note=''
    if(hitLimit&&next<1)note=t('已到达最小缩放 100%|Already at minimum zoom (100%)|最小拡大率（100%）です')
    else if(hitLimit&&next>3)note=t('已到达最大缩放 300%|Already at maximum zoom (300%)|最大拡大率（300%）です')
-   zoom=clamped;err.textContent=''
+   zoom=clamped;clearFeedback()
    const text=render(note)
    if(!silent&&text)announce(text)
   }
   const reset=()=>{
    if(released||saving)return
-   zoom=1;offX=0;offY=0;err.textContent=''
+   zoom=1;offX=0;offY=0;clearFeedback()
    const text=render(t('已复位|Reset|リセットしました'))
    if(text)announce(text)
   }
@@ -877,7 +889,7 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
    const {cropSide}=metrics()
    offX-=((e.clientX-dragX)/rect.width)*cropSide
    offY-=((e.clientY-dragY)/rect.height)*cropSide
-   dragX=e.clientX;dragY=e.clientY;err.textContent='';render()
+   dragX=e.clientX;dragY=e.clientY;clearFeedback();render()
   })
   const stopDrag=(e:PointerEvent)=>{if(e.pointerId===dragPointerId){dragging=false;dragPointerId=null}}
   canvas.addEventListener('pointerup',stopDrag)
@@ -906,7 +918,7 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
   const zoomBar=h('div','row cropZoom',zoomOutBtn,slider,zoomInBtn)
   zoomBar.setAttribute('role','group')
   zoomBar.setAttribute('aria-label',t('缩放控制|Zoom controls|拡大・縮小'))
-  let dialog:HTMLDialogElement
+  let dialog:HTMLDialogElement|null=null
   const cancelIdle=t('取消|Cancel|キャンセル')
   const cancelBusy=t('停止等待并关闭|Stop waiting and close|待機を中止して閉じる')
   let reqSeq=0,inflightKind:''|'confirm'|'verify'=''
@@ -916,6 +928,7 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
    inflightKind=''
    reqSeq++
    if(reqCtrl){reqCtrl.abort();reqCtrl=null}
+   if(kind==='confirm')opts.onAbandonInflight?.()
    if(fromUser&&kind){
     const msg=kind==='verify'
      ?t('已停止等待状态核实并关闭弹窗（不会自动重发）；先前更改结果仍未确认，请稍后刷新页面核实当前图像。|Stopped waiting for status verification and closed the dialog (nothing will be re-sent). The earlier change remains unconfirmed; refresh later to verify the current image.|状態確認の待機を中止して閉じました（自動再送は行いません）。先の変更結果は未確認のままのため、後で画面を更新して確認してください。')
@@ -923,45 +936,86 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
     window.setTimeout(()=>{if(!signal?.aborted)toast(msg,true)},0)
    }
   }
+  const abandonUnverified=(fromUser:boolean)=>{
+   if(!verifyPending)return
+   verifyPending=false
+   opts.onAbandonInflight?.()
+   if(fromUser){
+    const msg=t('已关闭裁剪弹窗（未再次提交）；先前更改结果仍未核实，请刷新页面确认当前图像。|Closed the crop dialog without re-submitting. The earlier change remains unconfirmed; refresh to verify the current image.|再送信せずにトリミングを閉じました。先の変更結果は未確認のままのため、画面を更新して現在の画像を確認してください。')
+    window.setTimeout(()=>{if(!signal?.aborted)toast(msg,true)},0)
+   }
+  }
   const cancelBtn=btn('取消|Cancel|キャンセル',()=>{
    const wasInflight=!!inflightKind
    stopInflight(wasInflight)
-   saved=false
+   if(!wasInflight)abandonUnverified(true)
+   else verifyPending=false
+   outcome='cancelled'
    release()
-   if(dialog.open)dialog.close()
-   else finish(false)
+   if(dialog?.open)dialog.close()
+   else finish('cancelled')
   },'outline')
   const editControls=[panLeft,panUp,panDown,panRight,resetBtn,zoomOutBtn,zoomInBtn]
-  const verifyBtn=btn('刷新核实状态|Refresh to verify|状態を更新して確認',async()=>{
+  const makeActionBtn=(label:string,cls:string,handler:()=>Promise<void>|void)=>{
+   const b=h('button',cls,t(label));b.type='button'
+   b.onclick=()=>{void handler()}
+   return b
+  }
+  const verifyBtn=makeActionBtn('刷新核实状态|Refresh to verify|状態を更新して確認','outline',async()=>{
    if(released||saving||!opts.onVerify)return
+   if(isOffline()){
+    err.textContent=t('当前处于离线状态，暂无法连接服务器核实状态；当前裁剪已保留，恢复网络后请点击「刷新核实状态」。|You are currently offline and cannot verify server status yet. Your current crop is preserved; click Refresh to verify once back online.|現在オフラインのためサーバー状態を確認できません。現在のトリミングは保持されているため、接続回復後に「状態を更新して確認」を押してください。')
+    announce(err.textContent)
+    window.setTimeout(()=>{if(dialog?.open&&!saving&&!released&&!verifyBtn.disabled)verifyBtn.focus({preventScroll:true})},0)
+    return
+   }
    const seq=++reqSeq
    const ctrl=new AbortController()
    reqCtrl=ctrl;inflightKind='verify'
-   setSaving(true);err.textContent=''
+   setSaving(true);err.textContent='';verifyNote.hidden=true;verifyNote.textContent=''
+   announce(t('正在核实服务器状态…|Verifying server status…|サーバー状態を確認中…'))
    try{
-    await opts.onVerify(ctrl.signal)
+    const res=await opts.onVerify(ctrl.signal)
     if(released||ctrl.signal.aborted||seq!==reqSeq||signal?.aborted)return
     inflightKind='';reqCtrl=null
-    saved=false
+    if(res==='unchanged'){
+     verifyPending=false
+     verifyBtn.hidden=true
+     err.textContent=''
+     verifyNote.textContent=t('已核实：先前保存未在服务端生效。当前裁剪已保留，可直接点击「确认并保存」重试。|Verified: the earlier save did not take effect on the server. Your current crop is preserved; click Confirm and save to retry.|確認済み：先の保存はサーバーに反映されていません。現在のトリミングは保持されているため、「確定して保存」で再試行できます。')
+     verifyNote.hidden=false
+     announce(verifyNote.textContent)
+     window.setTimeout(()=>{if(dialog?.open&&!saving&&!released&&!confirmBtn.disabled)confirmBtn.focus({preventScroll:true})},0)
+     return
+    }
+    verifyPending=false
+    outcome=res==='applied'||res==='synced'?res:'cancelled'
     release()
-    if(dialog.open)dialog.close()
-    else finish(false)
+    if(dialog?.open)dialog.close()
+    else finish(outcome)
    }catch(e){
     if(released||ctrl.signal.aborted||seq!==reqSeq||signal?.aborted)return
-    err.textContent=message(e)
-    window.setTimeout(()=>{if(dialog.open&&!saving&&!released)verifyBtn.focus({preventScroll:true})},0)
+    err.textContent=message(e)+t('（状态仍未核实，当前裁剪已保留；恢复网络后请再次点击「刷新核实状态」。）| (Status is still unverified and your crop is preserved; click Refresh to verify again once back online.)|（状態はまだ未確認ですが、現在のトリミングは保持されています。接続回復後にもう一度「状態を更新して確認」を押してください。）')
+    window.setTimeout(()=>{if(dialog?.open&&!saving&&!released&&!verifyBtn.disabled)verifyBtn.focus({preventScroll:true})},0)
    }finally{
     if(reqCtrl===ctrl){reqCtrl=null;inflightKind=''}
     if(seq===reqSeq)setSaving(false)
    }
-  },'outline')
+  })
   verifyBtn.hidden=true
-  const confirmBtn=btn('确认并保存|Confirm and save|確定して保存',async()=>{
-   if(released||saving)return
+  const confirmBtn=makeActionBtn('确认并保存|Confirm and save|確定して保存','primary',async()=>{
+   if(released||saving||verifyPending)return
+   if(isOffline()){
+    err.textContent=t('当前处于离线状态，尚未提交保存；当前裁剪与原图均已保留，恢复网络后可直接点击「确认并保存」重试。|You are currently offline, so nothing was sent. Your current crop and existing image are preserved; click Confirm and save once back online.|現在オフラインのため保存は送信されていません。現在のトリミングと元の画像は保持されているため、接続回復後に「確定して保存」で再試行してください。')
+    verifyNote.hidden=true;verifyNote.textContent=''
+    announce(err.textContent)
+    window.setTimeout(()=>{if(dialog?.open&&!saving&&!released&&!confirmBtn.disabled)confirmBtn.focus({preventScroll:true})},0)
+    return
+   }
    const seq=++reqSeq
    const ctrl=new AbortController()
    reqCtrl=ctrl
-   setSaving(true);err.textContent='';verifyBtn.hidden=true
+   setSaving(true);err.textContent='';verifyNote.hidden=true;verifyNote.textContent='';verifyBtn.hidden=true
    announce(t('正在保存裁剪后的图片…|Saving cropped image…|トリミングした画像を保存中…'))
    let sent=false
    try{
@@ -973,51 +1027,83 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
     const blob=await new Promise<Blob>((res,rej)=>out.toBlob(b=>b?res(b):rej(Error(t('图片导出失败，请重试|Failed to export image. Retry.|画像の書き出しに失敗しました。再試行してください。'))),'image/png'))
     if(released||ctrl.signal.aborted||seq!==reqSeq||signal?.aborted)return
     if(blob.size>2097152)throw Error(t('图片大小不能超过 2 MB|Image must not exceed 2 MB.|画像サイズは 2 MB 以下にしてください。'))
+    if(isOffline())throw Error(t('当前处于离线状态，尚未提交保存；当前裁剪与原图均已保留，恢复网络后可直接点击「确认并保存」重试。|You are currently offline, so nothing was sent. Your current crop and existing image are preserved; click Confirm and save once back online.|現在オフラインのため保存は送信されていません。現在のトリミングと元の画像は保持されているため、接続回復後に「確定して保存」で再試行してください。'))
     sent=true;inflightKind='confirm'
     await opts.onConfirm(blob,ctrl.signal)
     if(released||ctrl.signal.aborted||seq!==reqSeq||signal?.aborted)return
     inflightKind='';reqCtrl=null
-    saved=true
+    outcome='saved'
     release()
-    if(dialog.open)dialog.close()
-    else finish(true)
+    if(dialog?.open)dialog.close()
+    else finish('saved')
    }catch(e){
     if(released||ctrl.signal.aborted||seq!==reqSeq||signal?.aborted)return
     if(!sent){
      err.textContent=message(e)
     }else if(isUncertainResponse(e)){
-     err.textContent=t('未收到服务器完整响应，无法确认更改是否已生效。请先点击「刷新核实状态」确认当前图像后再决定是否重试。|Did not receive a complete server response, so it is uncertain whether the change took effect. Click Refresh to verify the current image before retrying.|サーバーから完全な応答を受信できなかったため、変更が反映されたか確認できません。「状態を更新して確認」で現在の画像を確認してから再試行してください。')
-     if(opts.onVerify)verifyBtn.hidden=false
+     if(opts.onVerify){
+      verifyPending=true
+      verifyBtn.hidden=false
+      err.textContent=t('未收到服务器完整响应，无法确认更改是否已生效。为避免重复提交，请先点击「刷新核实状态」确认服务端状态（当前裁剪与原图已保留）。|Did not receive a complete server response, so it is uncertain whether the change took effect. To avoid duplicate submission, click Refresh to verify server status first (your current crop and existing image are preserved).|サーバーから完全な応答を受信できなかったため、変更が反映されたか確認できません。重複送信を防ぐため、先に「状態を更新して確認」でサーバー状態を確認してください（現在のトリミングと元の画像は保持されます）。')
+     }else{
+      err.textContent=t('未收到服务器完整响应，无法确认更改是否已生效。请先刷新页面确认当前图像后再决定是否重试。|Did not receive a complete server response, so it is uncertain whether the change took effect. Refresh the page to verify the current image before retrying.|サーバーから完全な応答を受信できなかったため、変更が反映されたか確認できません。ページを更新して現在の画像を確認してから再試行してください。')
+     }
     }else{
-     err.textContent=message(e)+t('（当前图像未变更，可直接重试或取消。）| (Current image was not changed; you can retry or cancel.)|（現在の画像は変更されていません。再試行またはキャンセルできます。）')
+     err.textContent=message(e)+t('（当前图像未变更，当前裁剪已保留，可直接重试或取消。）| (Current image was not changed and your crop is preserved; you can retry or cancel.)|（現在の画像は変更されておらず、トリミングも保持されています。再試行またはキャンセルできます。）')
     }
-    window.setTimeout(()=>{if(dialog.open&&!saving&&!released)(verifyBtn.hidden?confirmBtn:verifyBtn).focus({preventScroll:true})},0)
+    window.setTimeout(()=>{if(dialog?.open&&!saving&&!released)(verifyPending&&!verifyBtn.hidden?verifyBtn:confirmBtn).focus({preventScroll:true})},0)
    }finally{
     if(reqCtrl===ctrl){reqCtrl=null;inflightKind=''}
     if(seq===reqSeq)setSaving(false)
    }
-  },'primary')
+  })
   function setSaving(busy:boolean){
    saving=busy
+   dialog?.setAttribute('aria-busy',String(busy))
    cancelBtn.textContent=busy?cancelBusy:cancelIdle
    verifyBtn.disabled=busy
-   confirmBtn.disabled=busy
+   verifyBtn.className=verifyPending?'primary':'outline'
+   confirmBtn.disabled=busy||verifyPending
+   confirmBtn.className=verifyPending?'outline':'primary'
+   if(confirmBtn.disabled)confirmBtn.setAttribute('aria-disabled','true')
+   else confirmBtn.removeAttribute('aria-disabled')
    slider.disabled=busy
    for(const b of editControls)b.disabled=busy
   }
   const actionsRow=h('div','row cropActions',cancelBtn,verifyBtn,confirmBtn)
-  const controlsStack=h('div','cropControls stack',miniStrip,status,zoomBar,panBar,err,actionsRow)
+  const controlsStack=h('div','cropControls stack',miniStrip,status,zoomBar,panBar,verifyNote,err,actionsRow)
   const cropBody=h('div','cropBody stack',frame,controlsStack)
-  dialog=modal(opts.title,helpNote,cropBody,srLive)
-  dialog.classList.add('cropDialog')
-  dialog.dataset.customFocus='1'
-  const onAbort=()=>{stopInflight(false);saved=false;release();if(dialog.open)dialog.close();finish(false)}
+  const dlg=modal(opts.title,helpNote,cropBody,srLive)
+  dialog=dlg
+  dlg.classList.add('cropDialog')
+  dlg.dataset.customFocus='1'
+  const onAbort=()=>{
+   const wasInflight=!!inflightKind
+   stopInflight(false)
+   if(!wasInflight)abandonUnverified(false)
+   else verifyPending=false
+   outcome='cancelled'
+   release()
+   if(dlg.open)dlg.close()
+   finish('cancelled')
+  }
   signal?.addEventListener('abort',onAbort,{once:true})
-  dialog.addEventListener('close',()=>{
+  dlg.addEventListener('close',()=>{
    signal?.removeEventListener('abort',onAbort)
-   if(!saved&&inflightKind)stopInflight(true)
-   else stopInflight(false)
-   finish(saved)
+   if(outcome==='cancelled'){
+    const wasInflight=!!inflightKind
+    if(wasInflight){
+     stopInflight(true)
+     verifyPending=false
+    }else{
+     abandonUnverified(true)
+     stopInflight(false)
+    }
+   }else{
+    verifyPending=false
+    stopInflight(false)
+   }
+   finish(outcome)
   },{once:true})
   render()
   canvas.focus({preventScroll:true})
@@ -1030,8 +1116,9 @@ export function attachImageCropPicker(opts:{
  circular?:boolean
  showSitePreviews?:boolean
  onConfirm:(blob:Blob,reqSignal:AbortSignal)=>Promise<void>
- onSaved?:()=>Promise<void>
- onVerify?:(reqSignal:AbortSignal)=>Promise<void>
+ onSaved?:(outcome:Exclude<CropOutcome,'cancelled'>)=>Promise<void>|void
+ onVerify?:(reqSignal:AbortSignal)=>Promise<CropVerifyResult>
+ onAbandonInflight?:()=>void
  signal?:AbortSignal
 }){
  if(opts.triggerKey){
@@ -1050,43 +1137,55 @@ export function attachImageCropPicker(opts:{
  file.className='srOnly'
  file.tabIndex=-1
  file.setAttribute('aria-hidden','true')
- let busy=false
+ let busy=false,pickSeq=0
  file.onchange=async()=>{
-  if(busy)return
+  if(busy||opts.signal?.aborted)return
   const source=file.files?.[0]
   if(!source)return
+  const myPick=++pickSeq
   busy=true
+  opts.trigger.disabled=true
   let bitmap:ImageBitmap|null=null
-  let saved=false
+  let outcome:CropOutcome='cancelled'
   try{
    if(!assetTypes.includes(source.type)||source.size>2097152)throw Error(t('请选择 2 MB 以内的 PNG、JPEG 或 WebP 图片|Choose a PNG, JPEG, or WebP image under 2 MB.|2 MB 以内の PNG・JPEG・WebP 画像を選択してください。'))
    bitmap=await createImageBitmap(source)
+   if(opts.signal?.aborted||myPick!==pickSeq){bitmap.close();bitmap=null;return}
    if(bitmap.width<=0||bitmap.height<=0||bitmap.width>8000||bitmap.height>8000||bitmap.width*bitmap.height>24000000)throw Error(t('图片尺寸不能超过 8000×8000 像素|Image dimensions must not exceed 8000×8000 px.|画像サイズは 8000×8000 ピクセル以下にしてください。'))
    const picked=bitmap;bitmap=null
-   saved=await openSquareCropper(picked,{title:opts.title,circular:opts.circular,showSitePreviews:opts.showSitePreviews,onConfirm:opts.onConfirm,onVerify:opts.onVerify},opts.signal)
-   if(saved&&opts.onSaved){
+   outcome=await openSquareCropper(picked,{
+    title:opts.title,
+    circular:opts.circular,
+    showSitePreviews:opts.showSitePreviews,
+    onConfirm:opts.onConfirm,
+    onVerify:opts.onVerify,
+    onAbandonInflight:opts.onAbandonInflight
+   },opts.signal)
+   if(opts.signal?.aborted||myPick!==pickSeq)return
+   if(outcome!=='cancelled'&&opts.onSaved){
     if(opts.triggerKey){pendingCropFocusKey=opts.triggerKey;pendingCropFocusAt=Date.now()}
-    await opts.onSaved()
+    await opts.onSaved(outcome)
    }
   }catch(e){
-   if(bitmap)bitmap.close()
+   if(bitmap){bitmap.close();bitmap=null}
    if(opts.triggerKey&&pendingCropFocusKey===opts.triggerKey)pendingCropFocusKey=''
-   fail(e)
+   if(!opts.signal?.aborted)fail(e)
   }finally{
    busy=false
+   opts.trigger.disabled=false
    file.value=''
-   if(!document.querySelector('dialog[open]')){
+   if(!opts.signal?.aborted&&!document.querySelector('dialog[open]')){
     if(opts.trigger.isConnected){
      if(opts.triggerKey&&pendingCropFocusKey===opts.triggerKey)pendingCropFocusKey=''
      opts.trigger.focus({preventScroll:true})
-    }else if(saved&&opts.triggerKey){
+    }else if(outcome!=='cancelled'&&opts.triggerKey){
      const next=document.querySelector<HTMLElement>('[data-crop-trigger="'+opts.triggerKey+'"]')
      if(next){pendingCropFocusKey='';next.focus({preventScroll:true})}
     }
    }
   }
  }
- opts.trigger.addEventListener('click',()=>{if(!busy)file.click()})
+ opts.trigger.addEventListener('click',()=>{if(!busy&&!opts.signal?.aborted)file.click()})
  return file
 }
 export function siteLogoCard(editable:boolean,signal?:AbortSignal){
@@ -1106,6 +1205,8 @@ export function siteLogoCard(editable:boolean,signal?:AbortSignal){
  )
  const actions=h('div','row assetActions')
  let hiddenInput:HTMLInputElement|null=null
+ let priorLogoUnconfirmed=false
+ let logoBeforeSave={customLogo:Boolean(state.site.customLogo),logoUrl:state.site.customLogo?String(state.site.logoUrl||''):''}
  const syncSiteFromServer=async(reqSignal:AbortSignal)=>{
   const fresh=await api('/setup','GET',undefined,reqSignal)
   if(reqSignal.aborted||signal?.aborted)return
@@ -1113,8 +1214,29 @@ export function siteLogoCard(editable:boolean,signal?:AbortSignal){
   delete state.site.faviconUrl
   delete state.site.touchIconUrl
   Object.assign(state.site,fresh)
+  logoBeforeSave={customLogo:Boolean(state.site.customLogo),logoUrl:state.site.customLogo?String(state.site.logoUrl||''):''}
+  priorLogoUnconfirmed=false
   syncBrandIcons()
   state.refresh()
+ }
+ const verifyLogoSave=async(reqSignal:AbortSignal):Promise<CropVerifyResult>=>{
+  const fresh=await api('/setup','GET',undefined,reqSignal)
+  if(reqSignal.aborted||signal?.aborted)return 'unchanged'
+  if(!fresh||typeof fresh!=='object')throw new TypeError('invalid site status response')
+  const freshCustom=Boolean(fresh.customLogo)
+  const freshUrl=freshCustom?String(fresh.logoUrl||''):''
+  const sameAsBefore=freshCustom===logoBeforeSave.customLogo&&freshUrl===logoBeforeSave.logoUrl
+  delete state.site.logoUrl
+  delete state.site.faviconUrl
+  delete state.site.touchIconUrl
+  Object.assign(state.site,fresh)
+  logoBeforeSave={customLogo:freshCustom,logoUrl:freshUrl}
+  const hadPrior=priorLogoUnconfirmed
+  priorLogoUnconfirmed=false
+  syncBrandIcons()
+  if(sameAsBefore)return 'unchanged'
+  if(freshCustom&&freshUrl)return hadPrior?'synced':'applied'
+  return 'unchanged'
  }
  if(editable){
   const uploadBtn=h('button','primary',t(isCustom?'更换站点标志|Change site logo|サイトロゴを変更':'上传站点标志|Upload site logo|サイトロゴをアップロード'))
@@ -1127,16 +1249,28 @@ export function siteLogoCard(editable:boolean,signal?:AbortSignal){
    showSitePreviews:true,
    signal,
    onConfirm:async(blob,reqSignal)=>{
+    logoBeforeSave={customLogo:Boolean(state.site.customLogo),logoUrl:state.site.customLogo?String(state.site.logoUrl||''):''}
     const body=new FormData()
     body.append('file',blob,'logo.png')
     const r=await response('/admin/site/logo','PUT',body,{},reqSignal)
     const updated=await r.json()
     if(reqSignal.aborted||signal?.aborted)return
+    if(!updated||typeof updated!=='object'||updated.customLogo!==true||typeof updated.logoUrl!=='string'||!updated.logoUrl){
+     throw new TypeError('invalid site logo response')
+    }
     Object.assign(state.site,updated)
+    logoBeforeSave={customLogo:true,logoUrl:String(updated.logoUrl)}
+    priorLogoUnconfirmed=false
     syncBrandIcons()
    },
-   onSaved:refresh,
-   onVerify:syncSiteFromServer
+   onSaved:outcome=>{
+    state.refresh()
+    if(outcome==='applied')toast(t('已核实：站点标志已在服务端保存生效，无需重复提交。|Verified: the site logo was already saved on the server; no need to submit again.|確認済み：サイトロゴはすでにサーバーに保存されています。再送信は不要です。'))
+    else if(outcome==='synced')toast(t('已从服务器同步最新站点标志状态（含先前未确认的更改），请确认当前标志是否符合预期。|Synced the latest site logo from the server (an earlier unconfirmed upload may have taken effect); please check whether the current logo is what you want.|サーバーから最新のサイトロゴ状態を同期しました（先の未確認の変更が反映されている場合があります）。現在のロゴをご確認ください。'))
+    else toast(t('站点标志已保存|Site logo saved|サイトロゴを保存しました'))
+   },
+   onVerify:verifyLogoSave,
+   onAbandonInflight:()=>{priorLogoUnconfirmed=true}
   })
   actions.append(uploadBtn)
   if(isCustom){
