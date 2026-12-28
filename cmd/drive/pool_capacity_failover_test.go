@@ -2617,3 +2617,431 @@ func TestUploadSessionIsolationSameNameAndCancelReupload(t *testing.T) {
 		t.Fatalf("downloaded reup.bin mismatch: code=%d got=%q want=%q", dl.Code, dl.Body.String(), string(newData))
 	}
 }
+
+func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
+	// 0. Registry monotonicity & single-source-of-truth ledger invariants.
+	if expectedSchemaVersion() != 4 {
+		t.Fatalf("expectedSchemaVersion=%d want 4", expectedSchemaVersion())
+	}
+	for i, step := range schemaMigrations {
+		if step.rev != int64(i+1) {
+			t.Fatalf("schemaMigrations[%d].rev=%d want %d", i, step.rev, i+1)
+		}
+	}
+	if expectedStorageRevision() != 17 {
+		t.Fatalf("expectedStorageRevision=%d want 17", expectedStorageRevision())
+	}
+	for i, step := range storageMigrations {
+		if step.rev != int64(i+1) {
+			t.Fatalf("storageMigrations[%d].rev=%d want %d", i, step.rev, i+1)
+		}
+	}
+	if !schemaLedgerComplete(M{"n": int64(17), "min_v": int64(1), "max_v": int64(17)}, 17) {
+		t.Fatal("exact 1..17 ledger must pass")
+	}
+	for _, badLedger := range []M{
+		nil,
+		{"n": int64(16), "min_v": int64(1), "max_v": int64(17)},
+		{"n": int64(17), "min_v": int64(0), "max_v": int64(17)},
+		{"n": int64(18), "min_v": int64(1), "max_v": int64(18)},
+	} {
+		if schemaLedgerComplete(badLedger, 17) {
+			t.Fatalf("non-contiguous ledger %v must fail", badLedger)
+		}
+	}
+
+	root, adminDB := setupDriveFixture(t)
+	adminDB.rows("create database upg_empty")
+	adminDB.rows("create database upg_v3")
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	findCheck := func(t *testing.T, resp M, id string) M {
+		t.Helper()
+		raw, ok := resp["checks"].([]any)
+		if !ok {
+			t.Fatalf("missing checks in %v", resp)
+		}
+		for _, it := range raw {
+			m := M(it.(map[string]any))
+			if m.s("id") == id {
+				return m
+			}
+		}
+		t.Fatalf("check %q not found in %v", id, resp)
+		return nil
+	}
+
+	// 1. Fresh empty DB: strict ascending 1..17 execution + first-install check consistency (including min_v=0 trap).
+	t.Run("fresh_empty_and_setup_checks", func(t *testing.T) {
+		savedBulk, savedBox, savedTok, savedHook := bulk, box, token, onStorageMigrationApply
+		defer func() {
+			clearObservedDefaultMount()
+			bulk, box, token, onStorageMigrationApply = savedBulk, savedBox, savedTok, savedHook
+		}()
+		emptyState := filepath.Join(root, "upg-empty-state")
+		emptyBulkDir := filepath.Join(root, "upg-empty-bulk")
+		for _, p := range []string{emptyState, emptyBulkDir} {
+			if err := os.MkdirAll(p, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("DRIVE_PG_DATABASE", "upg_empty")
+		t.Setenv("DRIVE_STATE", emptyState)
+		emptyBulkRoot, err := os.OpenRoot(emptyBulkDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer emptyBulkRoot.Close()
+		bulk = emptyBulkRoot
+		token = ""
+
+		var applied []int64
+		onStorageMigrationApply = func(rev int64) { applied = append(applied, rev) }
+		runStartupBootstrap(emptyState)
+		onStorageMigrationApply = nil
+
+		if len(applied) != 17 {
+			t.Fatalf("fresh DB expected 17 storage migrations applied, got %v", applied)
+		}
+		for i, rev := range applied {
+			if rev != int64(i+1) {
+				t.Fatalf("fresh DB migration order broken at index %d: got %v", i, applied)
+			}
+		}
+		if token == "" {
+			t.Fatal("fresh empty DB must issue a setup token")
+		}
+
+		de := connect()
+		defer de.close()
+		if v := de.one("select array_agg(v order by v)::text v from schema_version").s("v"); v != "{1,2,3,4}" {
+			t.Fatalf("unexpected fresh schema_version: %s", v)
+		}
+		if v := de.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17}" {
+			t.Fatalf("unexpected fresh storage_revision: %s", v)
+		}
+		if n := de.one("select count(*) n from page_builtin_state where acked_rev=current_rev and current_rev<>''").n("n"); n != 2 {
+			t.Fatalf("fresh DB expected 2 acked page_builtin_state rows, got %d", n)
+		}
+		if n := de.one("select count(*) n from notifications").n("n"); n != 0 {
+			t.Fatalf("fresh DB expected 0 notifications, got %d", n)
+		}
+
+		chkOK := callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr)
+		if chkOK.Code != 200 {
+			t.Fatalf("POST /setup/check expected 200, got %d %s", chkOK.Code, chkOK.Body.String())
+		}
+		dbChk := findCheck(t, decodeJSON(t, chkOK), "database")
+		facts := M(dbChk["facts"].(map[string]any))
+		if dbChk.s("status") != "pass" || dbChk.s("code") != "ok" ||
+			jsonInt64(t, facts, "schemaVersion") != 4 ||
+			jsonInt64(t, facts, "storageRevision") != 17 ||
+			jsonInt64(t, facts, "expectedStorageRevision") != 17 {
+			t.Fatalf("unexpected database setup check: %v", dbChk)
+		}
+		if p, ok := catchProblem(func() {
+			(&request{db: de}).requireSetupEnvReady()
+		}); ok {
+			t.Fatalf("requireSetupEnvReady unexpectedly failed on complete fresh DB: %+v", p)
+		}
+
+		// Missing revision (gap at v16) must fail both setupEnvReport and requireSetupEnvReady.
+		de.rows("delete from storage_revision where v=16")
+		chkGap := callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr)
+		if dbGap := findCheck(t, decodeJSON(t, chkGap), "database"); dbGap.s("status") != "fail" || dbGap.s("code") != "migrations_incomplete" {
+			t.Fatalf("gap at v16 must fail setupEnvReport, got %v", dbGap)
+		}
+		if p, ok := catchProblem(func() {
+			(&request{db: de}).requireSetupEnvReady()
+		}); !ok || p.status != 503 || p.code != "database" {
+			t.Fatalf("gap at v16 must fail requireSetupEnvReady 503 database, got ok=%v %+v", ok, p)
+		}
+		de.rows("insert into storage_revision values(16)")
+
+		// Non-contiguous {0, 2..17} (count=17, max=17, min=0) must STILL fail both checks.
+		de.rows("delete from storage_revision where v=1")
+		de.rows("insert into storage_revision values(0)")
+		chkZero := callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr)
+		if dbZero := findCheck(t, decodeJSON(t, chkZero), "database"); dbZero.s("status") != "fail" || dbZero.s("code") != "migrations_incomplete" {
+			t.Fatalf("shifted {0,2..17} must fail setupEnvReport, got %v", dbZero)
+		}
+		if p, ok := catchProblem(func() {
+			(&request{db: de}).requireSetupEnvReady()
+		}); !ok || p.status != 503 || p.code != "database" {
+			t.Fatalf("shifted {0,2..17} must fail requireSetupEnvReady 503 database, got ok=%v %+v", ok, p)
+		}
+		de.rows("delete from storage_revision where v=0")
+		de.rows("insert into storage_revision values(1)")
+	})
+
+	// 2. Existing populated legacy v3 DB -> mid-upgrade failure rollback -> clean v3->v17 upgrade -> idempotent restart.
+	t.Run("populated_v3_fail_rollback_retry_and_idempotency", func(t *testing.T) {
+		savedBulk, savedBox, savedTok, savedHook := bulk, box, token, onStorageMigrationApply
+		defer func() {
+			clearObservedDefaultMount()
+			bulk, box, token, onStorageMigrationApply = savedBulk, savedBox, savedTok, savedHook
+		}()
+		v3State := filepath.Join(root, "upg-v3-state")
+		v3BulkDir := filepath.Join(root, "upg-v3-bulk")
+		for _, p := range []string{v3State, v3BulkDir} {
+			if err := os.MkdirAll(p, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		keyBytes := bytes.Repeat([]byte{0x42}, 32)
+		keyPath := filepath.Join(v3State, "master.key")
+		if err := os.WriteFile(keyPath, keyBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(keyPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("DRIVE_PG_DATABASE", "upg_v3")
+		t.Setenv("DRIVE_STATE", v3State)
+		v3BulkRoot, err := os.OpenRoot(v3BulkDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v3BulkRoot.Close()
+		bulk = v3BulkRoot
+
+		// Seed authentic legacy v3 schema (schema_version 1..4, storage_revision 1..3) with populated data.
+		tokAct := "SYNTHETICV3ACTIVETOKEN1234567890"
+		tokExp := "SYNTHETICV3EXPIREDTOKEN123456789"
+		tokRev := "SYNTHETICV3REVOKEDTOKEN123456789"
+		tokTr := "SYNTHETICV3TRASHEDTOKEN123456789"
+		d3 := connect()
+		defer d3.close()
+		d3.rows("BEGIN")
+		d3.rows("CREATE SCHEMA drive; CREATE TABLE drive.schema_version(v int primary key)")
+		for i, step := range schemaMigrations {
+			d3.rows(step.sql)
+			d3.rows("insert into schema_version values($1)", int64(i+1))
+		}
+		d3.rows("insert into installation(key_id) values($1)", digest(string(keyBytes)))
+		d3.rows("CREATE TABLE drive.storage_revision(v int primary key)")
+		d3.rows(storageMigration)
+		d3.rows("insert into storage_revision values(1)")
+		d3.rows(rlsMigration)
+		d3.rows("insert into storage_revision values(2)")
+		d3.rows(assetsMigration)
+		d3.rows("insert into storage_revision values(3)")
+		d3.addPool("default", "默认池", 0, 1)
+		d3.rows(`insert into users(id,username,display_name,password,role,quota) values
+			('v3-sup','v3sup','V3 Super','invalid','superadmin',67108864),
+			('v3-usr','v3usr','V3 User','invalid','user',67108864)`)
+		d3.rows(`insert into blobs(id,pool,size,hash) values
+			('b-v1','default',100,'` + digest("v1") + `'),
+			('b-v2','default',250,'` + digest("v2") + `'),
+			('b-tr','default',500,'` + digest("tr") + `')`)
+		d3.rows(`insert into files(id,owner,parent,name,kind,author,deleted,deleted_by) values
+			('f-docs','v3-usr',null,'Docs','folder','v3-usr',null,null),
+			('f-sub','v3-usr','f-docs','Sub','folder','v3-usr',null,null),
+			('f-doc','v3-usr','f-sub','doc.txt','file','v3-usr',null,null),
+			('f-trash','v3-usr',null,'TrashDir','folder','v3-usr',now(),'v3-usr'),
+			('f-trf','v3-usr','f-trash','trashed.txt','file','v3-usr',null,null)`)
+		d3.rows(`insert into versions(id,file,blob,author) values
+			('ver-1','f-doc','b-v1','v3-usr'),
+			('ver-2','f-doc','b-v2','v3-usr'),
+			('ver-tr','f-trf','b-tr','v3-usr')`)
+		d3.rows(`insert into jobs(id,kind,source,target,status,done) values('v3-job','migrate','default','pool2','done',3)`)
+		d3.rows(`insert into links(id,file,token,password,expires,downloads,cap,preview,direct,note,revoked) values
+			('l-act','f-doc',$1,'',now()+interval '5 days',2,10,false,true,'v3-active',null),
+			('l-exp','f-doc',$2,'',now()-interval '2 days',0,0,false,false,'v3-expired',null),
+			('l-rev','f-doc',$3,'',now()+interval '5 days',0,0,false,false,'v3-revoked',now()-interval '1 hour'),
+			('l-tr','f-trf',$4,'',now()+interval '5 days',0,0,false,false,'v3-trashed',null)`,
+			tokAct, tokExp, tokRev, tokTr)
+		d3.rows(`insert into visits(link,action) values('l-act','view')`)
+		d3.rows(`insert into traffic(link,month,bytes) values('l-act','2026-01-01',4096)`)
+		d3.rows(`insert into pages(slug,title,body,version) values
+			('privacy','旧隐私政策','旧单语隐私内容',1),
+			('terms','旧服务条款','旧单语条款内容',1)`)
+		d3.rows(`insert into audit(actor,action,target) values('v3-sup','legacy-act','t1')`)
+		d3.rows(`insert into history(actor,section,version,vals) values('v3-sup','site',1,'{"siteName":"旧站"}'::jsonb)`)
+		d3.rows(`update settings set vals=jsonb_set(vals,'{maxDays}','60'::jsonb) where section='links'`)
+		d3.rows("COMMIT")
+
+		// A. Inject mid-upgrade failure at rev 10 (after v4..v9 ran in tx): whole transaction MUST roll back cleanly.
+		token = ""
+		onStorageMigrationApply = func(rev int64) {
+			if rev == 10 {
+				fail(503, "database", "synthetic_mid_upgrade_failure")
+			}
+		}
+		if p, ok := catchProblem(func() {
+			runStartupBootstrap(v3State)
+		}); !ok || p.status != 503 || p.code != "database" {
+			t.Fatalf("mid-upgrade failure expected 503 database, got ok=%v %+v", ok, p)
+		}
+		onStorageMigrationApply = nil
+
+		if v := d3.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3}" {
+			t.Fatalf("rolled-back v3 upgrade left partial storage_revision: %s", v)
+		}
+		if got := d3.one("select token from links where id='l-act'").s("token"); got != tokAct {
+			t.Fatalf("rolled-back v3 upgrade mutated plaintext link token: %q", got)
+		}
+		if d3.one("select 1 x from information_schema.columns where table_schema='drive' and table_name='links' and column_name='token_cipher'") != nil {
+			t.Fatal("rolled-back v3 upgrade must not leave links.token_cipher")
+		}
+		if fkN := d3.one("select count(*) n from pg_constraint where contype='f' and confrelid='drive.links'::regclass and conrelid in ('drive.visits'::regclass,'drive.traffic'::regclass)").n("n"); fkN != 2 {
+			t.Fatalf("rolled-back v3 upgrade must keep legacy visits/traffic FKs (2), got %d", fkN)
+		}
+		if d3.one("select 1 x from information_schema.columns where table_schema='drive' and table_name='pages' and column_name='published'") != nil {
+			t.Fatal("rolled-back v3 upgrade must not leave pages.published")
+		}
+		if d3.one("select section from settings where section='audit'") != nil {
+			t.Fatal("rolled-back v3 upgrade must not leave settings.audit")
+		}
+		if _, err := os.Stat(keyPath); err != nil {
+			t.Fatalf("rolled-back v3 upgrade must keep master.key: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(v3BulkDir, "default", ".drive")); err != nil {
+			t.Fatalf("rolled-back v3 upgrade must keep default/.drive: %v", err)
+		}
+
+		// B. Clean restart retry upgrades v3 -> v17 in strict ascending order 4..17 and preserves/backfills all legacy data.
+		var applied []int64
+		onStorageMigrationApply = func(rev int64) { applied = append(applied, rev) }
+		token = ""
+		runStartupBootstrap(v3State)
+		onStorageMigrationApply = nil
+
+		if len(applied) != 14 {
+			t.Fatalf("v3->v17 retry expected 14 applied revisions (4..17), got %v", applied)
+		}
+		for i, rev := range applied {
+			if rev != int64(i+4) {
+				t.Fatalf("v3->v17 upgrade order mismatch at %d: got %v", i, applied)
+			}
+		}
+		if token != "" {
+			t.Fatal("populated upgraded instance must not issue a setup token")
+		}
+		if v := d3.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17}" {
+			t.Fatalf("unexpected upgraded storage_revision: %s", v)
+		}
+
+		// Users legacy defaults: no fabricated consent, empty link_policy & avatar_id.
+		uRow := d3.one("select avatar_id, accepted_terms_version is null atv_null, accepted_terms_at is null ata_null, accepted_terms_lang, link_policy::text lp from users where id='v3-usr'")
+		if uRow.s("avatar_id") != "" || !uRow.b("atv_null") || !uRow.b("ata_null") || uRow.s("accepted_terms_lang") != "" || uRow.s("lp") != "{}" {
+			t.Fatalf("unexpected legacy user defaults after v3->v17: %v", uRow)
+		}
+
+		// Jobs legacy default: tracked=false.
+		if d3.one("select tracked from jobs where id='v3-job'").b("tracked") {
+			t.Fatal("legacy job must default to tracked=false")
+		}
+
+		// Links v6/v7/v13 migration invariants.
+		lAct := d3.one("select token, token_cipher, revoked is null live, hidden_at is null vis, reminded_for is null unrem from links where id='l-act'")
+		if lAct.s("token") != digest(tokAct) || lAct.s("token_cipher") == "" || !lAct.b("live") || !lAct.b("vis") || !lAct.b("unrem") {
+			t.Fatalf("unexpected upgraded l-act row: %v", lAct)
+		}
+		if plain, ok := unsealLinkToken("l-act", "v3-usr", lAct.s("token_cipher")); !ok || plain != tokAct {
+			t.Fatalf("unsealLinkToken failed for upgraded l-act: ok=%v plain=%q", ok, plain)
+		}
+		lExp := d3.one("select token, token_cipher<>'' has_c, revoked is null live from links where id='l-exp'")
+		if lExp.s("token") != digest(tokExp) || !lExp.b("has_c") || !lExp.b("live") {
+			t.Fatalf("unexpected upgraded l-exp row: %v", lExp)
+		}
+		lRev := d3.one("select token, token_cipher, revoked is not null rev from links where id='l-rev'")
+		if lRev.s("token") != digest(tokRev) || lRev.s("token_cipher") != "" || !lRev.b("rev") {
+			t.Fatalf("unexpected upgraded l-rev row: %v", lRev)
+		}
+		lTr := d3.one("select token, token_cipher, revoked is not null rev from links where id='l-tr'")
+		if lTr.s("token") != digest(tokTr) || lTr.s("token_cipher") != "" || !lTr.b("rev") {
+			t.Fatalf("trashed-folder link must be revoked with empty cipher on v6 upgrade: %v", lTr)
+		}
+
+		// Visits & traffic v8 decoupling + backfill.
+		if fkN := d3.one("select count(*) n from pg_constraint where contype='f' and confrelid='drive.links'::regclass and conrelid in ('drive.visits'::regclass,'drive.traffic'::regclass)").n("n"); fkN != 0 {
+			t.Fatalf("v8 must decouple visits/traffic FKs to links, got %d remaining", fkN)
+		}
+		visRow := d3.one("select file, file_name, owner, ip, agent from visits where link='l-act'")
+		if visRow.s("file") != "f-doc" || visRow.s("file_name") != "doc.txt" || visRow.s("owner") != "v3-usr" || visRow.s("ip") != "" || visRow.s("agent") != "" {
+			t.Fatalf("unexpected backfilled legacy visit row: %v", visRow)
+		}
+		if trOwner := d3.one("select owner from traffic where link='l-act'").s("owner"); trOwner != "v3-usr" {
+			t.Fatalf("unexpected backfilled legacy traffic owner: %q", trOwner)
+		}
+
+		// Pages v9/v14/v15 + page_builtin_state without spurious notification.
+		for _, slug := range []string{"privacy", "terms"} {
+			pr := d3.one("select published, titles::text ts, bodies::text bs, effective_at is not null has_eff, builtin_rev from pages where slug=$1", slug)
+			if !pr.b("published") || pr.s("ts") != "{}" || pr.s("bs") != "{}" || !pr.b("has_eff") || pr.s("builtin_rev") == "" {
+				t.Fatalf("unexpected upgraded legacy page %s: %v", slug, pr)
+			}
+			pv := d3.one("select version, state, title, body from page_versions where slug=$1 and version=1", slug)
+			if pv == nil || pv.s("state") != "published" || pv.s("title") == "" || pv.s("body") == "" {
+				t.Fatalf("missing backfilled page_versions v1 for %s: %v", slug, pv)
+			}
+		}
+		if n := d3.one("select count(*) n from page_builtin_state where acked_rev=current_rev and current_rev<>''").n("n"); n != 2 {
+			t.Fatalf("v3->v17 expected 2 acked page_builtin_state rows, got %d", n)
+		}
+		if n := d3.one("select count(*) n from notifications").n("n"); n != 0 {
+			t.Fatalf("v3->v17 upgrade must not emit spurious builtin-update notifications, got %d", n)
+		}
+
+		// Space v10 folder_stats backfill (latest version 250B only, trashed folder isolated).
+		fsDocs := d3.one("select bytes, file_count, trashed from folder_stats where folder='f-docs'")
+		fsSub := d3.one("select bytes, file_count, trashed from folder_stats where folder='f-sub'")
+		fsTr := d3.one("select bytes, file_count, trashed from folder_stats where folder='f-trash'")
+		if fsDocs.n("bytes") != 250 || fsDocs.n("file_count") != 1 || fsDocs.b("trashed") ||
+			fsSub.n("bytes") != 250 || fsSub.n("file_count") != 1 || fsSub.b("trashed") ||
+			fsTr.n("bytes") != 500 || fsTr.n("file_count") != 1 || !fsTr.b("trashed") {
+			t.Fatalf("unexpected folder_stats backfill: docs=%v sub=%v trash=%v", fsDocs, fsSub, fsTr)
+		}
+
+		// Audit/history v11 defaults + append-only trigger + settings defaults preserving custom values.
+		audRow := d3.one("select role, ip, result, summary::text sm from audit where action='legacy-act'")
+		if audRow.s("role") != "" || audRow.s("ip") != "" || audRow.s("result") != "" || audRow.s("sm") != "{}" {
+			t.Fatalf("unexpected legacy audit row defaults: %v", audRow)
+		}
+		d3.rows("BEGIN")
+		if p, ok := catchProblem(func() {
+			d3.rows("update audit set action='tampered' where action='legacy-act'")
+		}); !ok || p.status != 400 {
+			d3.rows("ROLLBACK")
+			t.Fatalf("v11 audit append-only trigger failed to block UPDATE: ok=%v %+v", ok, p)
+		}
+		d3.rows("ROLLBACK")
+		histRow := d3.one("select after_vals is null av_null, ip from history where section='site' and version=1")
+		if !histRow.b("av_null") || histRow.s("ip") != "" {
+			t.Fatalf("unexpected legacy history row defaults: %v", histRow)
+		}
+		audCfg := d3.settings("audit")
+		if audCfg.n("retentionDays") != 365 || audCfg.b("truncateIp") {
+			t.Fatalf("unexpected settings.audit defaults: %v", audCfg)
+		}
+		lnkCfg := d3.settings("links")
+		if lnkCfg.n("maxDays") != 60 || lnkCfg.n("visitDays") != 90 || lnkCfg.b("truncateIp") || lnkCfg.n("remindDays") != 1 {
+			t.Fatalf("unexpected merged settings.links (must keep custom maxDays=60): %v", lnkCfg)
+		}
+
+		// Repo sync v16 default offline singleton.
+		rs := d3.one("select about_schedule, update_schedule from repo_sync_state where singleton=true")
+		if rs == nil || rs.s("about_schedule") != "off" || rs.s("update_schedule") != "off" {
+			t.Fatalf("unexpected repo_sync_state defaults: %v", rs)
+		}
+
+		// C. Repeated restart is strictly idempotent (zero re-applied migrations, no double-hash, no duplicates).
+		applied = nil
+		onStorageMigrationApply = func(rev int64) { applied = append(applied, rev) }
+		runStartupBootstrap(v3State)
+		onStorageMigrationApply = nil
+		if len(applied) != 0 {
+			t.Fatalf("repeated restart must apply 0 migrations, got %v", applied)
+		}
+		if got := d3.one("select token from links where id='l-act'").s("token"); got != digest(tokAct) {
+			t.Fatalf("repeated restart double-hashed link token: %q", got)
+		}
+		if n := d3.one("select count(*) n from page_versions").n("n"); n != 2 {
+			t.Fatalf("repeated restart duplicated page_versions: %d", n)
+		}
+		if n := d3.one("select count(*) n from notifications").n("n"); n != 0 {
+			t.Fatalf("repeated restart emitted spurious notifications: %d", n)
+		}
+	})
+}

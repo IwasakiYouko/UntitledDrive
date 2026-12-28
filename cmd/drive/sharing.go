@@ -50,55 +50,42 @@ func unsealLinkToken(linkID, ownerID, cipherText string) (string, bool) {
 	return string(v), true
 }
 
+func (d *db) applyLinksRev6() {
+	d.rows(linksMigration)
+	legacy := d.rows("select l.id,l.token,t.owner,l.revoked is not null revoked,t.trashed from links l join tree t on t.id=l.file where l.token_cipher='' order by l.id")
+	rawOwner := map[string]string{}
+	for _, r := range legacy {
+		if raw := r.s("token"); raw != "" {
+			rawOwner[raw] = r.s("id")
+		}
+		if !r.b("revoked") && !r.b("trashed") && box == nil {
+			fail(503, "storage", "主密钥未初始化")
+		}
+	}
+	staged := map[string]bool{}
+	for _, r := range legacy {
+		lid := r.s("id")
+		raw := r.s("token")
+		if raw == "" {
+			continue
+		}
+		tokHash := digest(raw)
+		if holder, clash := rawOwner[tokHash]; clash && holder != lid && !staged[holder] {
+			d.rows("update links set token=$2 where id=$1", holder, "v6-upgrade:"+holder)
+			staged[holder] = true
+		}
+		cipherText := ""
+		if !r.b("revoked") && !r.b("trashed") {
+			cipherText = sealLinkToken(lid, r.s("owner"), raw)
+		}
+		d.rows("update links set token=$2,token_cipher=$3,revoked=case when $4 and revoked is null then now() else revoked end where id=$1", lid, tokHash, cipherText, r.b("trashed"))
+		delete(rawOwner, raw)
+	}
+}
+
 func (d *db) linksSchema() {
-	if d.one("select v from storage_revision where v=6") == nil {
-		d.rows(linksMigration)
-		legacy := d.rows("select l.id,l.token,t.owner,l.revoked is not null revoked,t.trashed from links l join tree t on t.id=l.file where l.token_cipher='' order by l.id")
-		rawOwner := map[string]string{}
-		for _, r := range legacy {
-			if raw := r.s("token"); raw != "" {
-				rawOwner[raw] = r.s("id")
-			}
-			if !r.b("revoked") && !r.b("trashed") && box == nil {
-				fail(503, "storage", "主密钥未初始化")
-			}
-		}
-		staged := map[string]bool{}
-		for _, r := range legacy {
-			lid := r.s("id")
-			raw := r.s("token")
-			if raw == "" {
-				continue
-			}
-			tokHash := digest(raw)
-			if holder, clash := rawOwner[tokHash]; clash && holder != lid && !staged[holder] {
-				d.rows("update links set token=$2 where id=$1", holder, "v6-upgrade:"+holder)
-				staged[holder] = true
-			}
-			cipherText := ""
-			if !r.b("revoked") && !r.b("trashed") {
-				cipherText = sealLinkToken(lid, r.s("owner"), raw)
-			}
-			d.rows("update links set token=$2,token_cipher=$3,revoked=case when $4 and revoked is null then now() else revoked end where id=$1", lid, tokHash, cipherText, r.b("trashed"))
-			delete(rawOwner, raw)
-		}
-		d.rows("insert into storage_revision values(6)")
-	}
-	if d.one("select v from storage_revision where v=7") == nil {
-		d.rows(linksHideMigration)
-		d.rows("insert into storage_revision values(7)")
-	}
-	if d.one("select v from storage_revision where v=8") == nil {
-		d.rows(linksRetentionMigration)
-		d.rows("insert into storage_revision values(8)")
-	}
-	if d.one("select v from storage_revision where v=13") == nil {
-		d.rows(linksRemindMigration)
-		d.rows("insert into storage_revision values(13)")
-	}
-	if d.one("select v from storage_revision where v=17") == nil {
-		d.rows(linksUserPolicyMigration)
-		d.rows("insert into storage_revision values(17)")
+	for _, rev := range []int64{6, 7, 8, 13, 17} {
+		d.applyStorageRevision(rev)
 	}
 }
 

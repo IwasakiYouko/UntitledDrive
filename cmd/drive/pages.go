@@ -32,17 +32,8 @@ const (
 var pageLangOrder = []string{"zh", "en", "ja"}
 
 func (d *db) pagesSchema() {
-	if d.one("select v from storage_revision where v=9") == nil {
-		d.rows(pagesMigration)
-		d.rows("insert into storage_revision values(9)")
-	}
-	if d.one("select v from storage_revision where v=14") == nil {
-		d.rows(pagesHistoryMigration)
-		d.rows("insert into storage_revision values(14)")
-	}
-	if d.one("select v from storage_revision where v=15") == nil {
-		d.rows(pagesBuiltinMigration)
-		d.rows("insert into storage_revision values(15)")
+	for _, rev := range []int64{9, 14, 15} {
+		d.applyStorageRevision(rev)
 	}
 	d.syncBuiltinLegalPages(false)
 }

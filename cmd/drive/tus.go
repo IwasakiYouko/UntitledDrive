@@ -23,22 +23,61 @@ import (
 //go:embed migrations/storage_001.sql
 var storageMigration string
 
+type storageMigrationStep struct {
+	rev   int64
+	apply func(*db)
+}
+
+var onStorageMigrationApply func(rev int64)
+
+var storageMigrations = []storageMigrationStep{
+	{rev: 1, apply: func(d *db) { d.rows(storageMigration) }},
+	{rev: 2, apply: func(d *db) { d.rows(rlsMigration) }},
+	{rev: 3, apply: func(d *db) { d.rows(assetsMigration) }},
+	{rev: 4, apply: func(d *db) { d.rows(jobsMigration) }},
+	{rev: 5, apply: func(d *db) { d.rows(installMigration) }},
+	{rev: 6, apply: (*db).applyLinksRev6},
+	{rev: 7, apply: func(d *db) { d.rows(linksHideMigration) }},
+	{rev: 8, apply: func(d *db) { d.rows(linksRetentionMigration) }},
+	{rev: 9, apply: func(d *db) { d.rows(pagesMigration) }},
+	{rev: 10, apply: func(d *db) { d.rows(spaceMigration) }},
+	{rev: 11, apply: func(d *db) { d.rows(auditMigration) }},
+	{rev: 12, apply: func(d *db) { d.rows(mailMigration) }},
+	{rev: 13, apply: func(d *db) { d.rows(linksRemindMigration) }},
+	{rev: 14, apply: func(d *db) { d.rows(pagesHistoryMigration) }},
+	{rev: 15, apply: func(d *db) { d.rows(pagesBuiltinMigration) }},
+	{rev: 16, apply: func(d *db) { d.rows(repoSyncMigration) }},
+	{rev: 17, apply: func(d *db) { d.rows(linksUserPolicyMigration) }},
+}
+
+func expectedStorageRevision() int64 {
+	return int64(len(storageMigrations))
+}
+
+func (d *db) applyStorageRevision(rev int64) {
+	if rev < 1 || int(rev) > len(storageMigrations) || storageMigrations[rev-1].rev != rev {
+		fail(500, "database", "存储迁移注册顺序不一致")
+	}
+	if d.one("select v from storage_revision where v=$1", rev) != nil {
+		return
+	}
+	if onStorageMigrationApply != nil {
+		onStorageMigrationApply(rev)
+	}
+	storageMigrations[rev-1].apply(d)
+	d.rows("insert into storage_revision values($1)", rev)
+}
+
 func (d *db) storageSchema() {
 	d.rows("create table if not exists drive.storage_revision(v int primary key)")
-	if d.one("select v from storage_revision where v=1") == nil {
-		d.rows(storageMigration)
-		d.rows("insert into storage_revision values(1)")
+	for i, step := range storageMigrations {
+		want := int64(i + 1)
+		if step.rev != want {
+			fail(500, "database", "存储迁移注册顺序不一致")
+		}
+		d.applyStorageRevision(want)
 	}
-	d.rlsSchema()
-	d.assetSchema()
-	d.jobsSchema()
-	d.installSchema()
-	d.linksSchema()
-	d.pagesSchema()
-	d.spaceSchema()
-	d.auditSchema()
-	d.mailSchema()
-	d.repoSyncSchema()
+	d.syncBuiltinLegalPages(false)
 }
 
 func checkConflictMode(mode string) {

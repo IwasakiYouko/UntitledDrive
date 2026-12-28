@@ -565,13 +565,20 @@ func checkBackupDirEnv(hasPoolFS bool, poolDev uint64) (bool, bool, string, stri
 	}
 }
 
-const expectedStorageRevision int64 = 17
+func schemaLedgerComplete(row M, expected int64) bool {
+	if row == nil || expected <= 0 {
+		return false
+	}
+	return row.n("n") == expected && row.n("min_v") == 1 && row.n("max_v") == expected
+}
 
 func (c *request) requireSetupEnvReady() {
 	c.checkPool("default", true)
-	schemaRow := c.one("select count(*) n, coalesce(max(v),0) max_v from schema_version")
-	storRow := c.one("select count(*) n, coalesce(max(v),0) max_v from storage_revision")
-	if schemaRow.n("n") != 4 || schemaRow.n("max_v") != 4 || storRow.n("n") != expectedStorageRevision || storRow.n("max_v") != expectedStorageRevision {
+	expSchema := expectedSchemaVersion()
+	expStorage := expectedStorageRevision()
+	schemaRow := c.one("select count(*) n, coalesce(min(v),0) min_v, coalesce(max(v),0) max_v from schema_version")
+	storRow := c.one("select count(*) n, coalesce(min(v),0) min_v, coalesce(max(v),0) max_v from storage_revision")
+	if !schemaLedgerComplete(schemaRow, expSchema) || !schemaLedgerComplete(storRow, expStorage) {
 		fail(503, "database", "数据库迁移未完成，请先排查启动日志后重试")
 	}
 	if mkStatus, _, _ := c.checkMasterKeyEnv(); mkStatus != "pass" {
@@ -586,12 +593,14 @@ func (c *request) setupEnvReport(tok string) M {
 	checks := make([]M, 0, 8)
 
 	// 1. Database version and migrations (blocking)
+	expSchema := expectedSchemaVersion()
+	expStorage := expectedStorageRevision()
 	verRow := c.one("select current_setting('server_version') v")
-	schemaRow := c.one("select count(*) n, coalesce(max(v),0) max_v from schema_version")
-	storRow := c.one("select count(*) n, coalesce(max(v),0) max_v from storage_revision")
+	schemaRow := c.one("select count(*) n, coalesce(min(v),0) min_v, coalesce(max(v),0) max_v from schema_version")
+	storRow := c.one("select count(*) n, coalesce(min(v),0) min_v, coalesce(max(v),0) max_v from storage_revision")
 	pgVer := verRow.s("v")
 	dbStatus, dbCode := "pass", "ok"
-	if pgVer == "" || schemaRow.n("n") != 4 || schemaRow.n("max_v") != 4 || storRow.n("n") != expectedStorageRevision || storRow.n("max_v") != expectedStorageRevision {
+	if pgVer == "" || !schemaLedgerComplete(schemaRow, expSchema) || !schemaLedgerComplete(storRow, expStorage) {
 		dbStatus, dbCode = "fail", "migrations_incomplete"
 	}
 	checks = append(checks, M{
@@ -603,7 +612,7 @@ func (c *request) setupEnvReport(tok string) M {
 			"pgVersion":               pgVer,
 			"schemaVersion":           schemaRow.n("max_v"),
 			"storageRevision":         storRow.n("max_v"),
-			"expectedStorageRevision": expectedStorageRevision,
+			"expectedStorageRevision": expStorage,
 		},
 	})
 

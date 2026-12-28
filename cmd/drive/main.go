@@ -35,6 +35,22 @@ var thirdMigration string
 //go:embed migrations/004.sql
 var fourthMigration string
 
+type schemaMigrationStep struct {
+	rev int64
+	sql string
+}
+
+var schemaMigrations = []schemaMigrationStep{
+	{rev: 1, sql: migration},
+	{rev: 2, sql: secondMigration},
+	{rev: 3, sql: thirdMigration},
+	{rev: 4, sql: fourthMigration},
+}
+
+func expectedSchemaVersion() int64 {
+	return int64(len(schemaMigrations))
+}
+
 type M map[string]any
 
 func (m M) s(k string) string {
@@ -256,21 +272,15 @@ func runStartupBootstrap(dir string) {
 	d.rows("BEGIN")
 	d.rows("SELECT pg_advisory_xact_lock(915277)")
 	d.rows("CREATE SCHEMA IF NOT EXISTS drive; CREATE TABLE IF NOT EXISTS drive.schema_version(v int primary key)")
-	if d.one("select v from schema_version where v=1") == nil {
-		d.rows(migration)
-		d.rows("insert into schema_version values(1)")
-	}
-	if d.one("select v from schema_version where v=2") == nil {
-		d.rows(secondMigration)
-		d.rows("insert into schema_version values(2)")
-	}
-	if d.one("select v from schema_version where v=3") == nil {
-		d.rows(thirdMigration)
-		d.rows("insert into schema_version values(3)")
-	}
-	if d.one("select v from schema_version where v=4") == nil {
-		d.rows(fourthMigration)
-		d.rows("insert into schema_version values(4)")
+	for i, step := range schemaMigrations {
+		want := int64(i + 1)
+		if step.rev != want {
+			fail(500, "database", "基础迁移注册顺序不一致")
+		}
+		if d.one("select v from schema_version where v=$1", want) == nil {
+			d.rows(step.sql)
+			d.rows("insert into schema_version values($1)", want)
+		}
 	}
 	existingInst := d.one("select key_id from installation")
 	key := filepath.Join(dir, "master.key")
