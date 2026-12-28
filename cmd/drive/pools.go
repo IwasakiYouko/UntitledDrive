@@ -203,6 +203,10 @@ func (c *request) pools(p []string) any {
 			c.verifyPoolActivation(key, x.s("driver"))
 		}
 		c.rows("update pools set name=$2,budget=$3,weight=$4,weight_mode=$5,status=$6 where id=$1", key, name, x.n("budget"), weight, weightMode, x.s("status"))
+		if prevStatus == "active" && x.s("status") != "active" {
+			poolID := key
+			c.onCommit = append(c.onCommit, func() { signalCopyPoolAbort(poolID) })
+		}
 		_, _, evals := c.snapshotPools()
 		if ev := evals[key]; ev != nil {
 			return ev.item
@@ -247,6 +251,9 @@ func (d *db) poolRetireCheck(pid string) M {
 	isDefault := pid == "default"
 	row := d.one(`select
 		(select count(*) from jobs where (source=$1 or target=$1) and status not in ('done','cancelled')) "activeJobs",
+		(select count(*) from copy_items ci join jobs j on j.id=ci.job
+			where ci.dest_pool=$1 and ci.status='running' and not ci.settled
+			  and j.kind='copy' and j.status not in ('done','cancelled','failed')) "activeCopyItems",
 		(select count(*) from blobs where pool=$1) blobs,
 		(select count(*) from replicas where pool=$1) replicas,
 		(select count(*) from replicas where pool=$1 and keep_until is not null) "timedReplicas",
@@ -269,6 +276,14 @@ func (d *db) poolRetireCheck(pid string) M {
 		(select count(*) from pool_rules where scope in ('site','group') and exists(select 1 from jsonb_array_elements_text(pool_ids) x(v) where x.v=$1)) "pinnedRules",
 		(select count(*) from pack_entries where pool=$1 or pack in (select id from packs where pool=$1)) "packEntries",
 		(select count(*) from packs pk where pk.pool=$1 and not exists(select 1 from pack_entries e where e.pack=pk.id)) "emptyPacks"`, pid)
+
+	activeCopy := row.n("activeCopyItems")
+	if memCopy := activeCopyPoolCount(pid); memCopy > activeCopy {
+		activeCopy = memCopy
+	}
+	activeJobsTotal := row.n("activeJobs") + activeCopy
+	row["activeJobs"] = activeJobsTotal
+	row["activeCopyItems"] = activeCopy
 
 	blockers := []string{}
 	if isDefault {
@@ -298,6 +313,7 @@ func (d *db) poolRetireCheck(pid string) M {
 		"ready":             len(blockers) == 0,
 		"blockers":          blockers,
 		"activeJobs":        row.n("activeJobs"),
+		"activeCopyItems":   row.n("activeCopyItems"),
 		"blobs":             row.n("blobs"),
 		"replicas":                  row.n("replicas"),
 		"timedReplicas":             row.n("timedReplicas"),

@@ -22,8 +22,10 @@ var (
 	copyItemWriteHook    func(item M, tmpRel string)
 	copyBeforeCommitHook func(item M, tmpRel string)
 
-	activeCopyMu     sync.Mutex
-	activeCopyCancel = map[string]context.CancelFunc{}
+	activeCopyMu      sync.Mutex
+	activeCopyCancel  = map[string]context.CancelFunc{}
+	activeCopyJobPool = map[string]string{}
+	activeCopyPoolRef = map[string]int64{}
 )
 
 func signalCopyWorker() {
@@ -33,15 +35,49 @@ func signalCopyWorker() {
 	}
 }
 
-func registerActiveCopyCancel(jobID string, cancel context.CancelFunc) {
+func acquireActiveCopyPool(poolID string) {
+	if poolID == "" {
+		return
+	}
+	activeCopyMu.Lock()
+	activeCopyPoolRef[poolID]++
+	activeCopyMu.Unlock()
+}
+
+func releaseActiveCopyPool(poolID string) {
+	if poolID == "" {
+		return
+	}
+	activeCopyMu.Lock()
+	if n := activeCopyPoolRef[poolID]; n <= 1 {
+		delete(activeCopyPoolRef, poolID)
+	} else {
+		activeCopyPoolRef[poolID] = n - 1
+	}
+	activeCopyMu.Unlock()
+}
+
+func activeCopyPoolCount(poolID string) int64 {
+	if poolID == "" {
+		return 0
+	}
+	activeCopyMu.Lock()
+	n := activeCopyPoolRef[poolID]
+	activeCopyMu.Unlock()
+	return n
+}
+
+func registerActiveCopyCancel(jobID, poolID string, cancel context.CancelFunc) {
 	activeCopyMu.Lock()
 	activeCopyCancel[jobID] = cancel
+	activeCopyJobPool[jobID] = poolID
 	activeCopyMu.Unlock()
 }
 
 func unregisterActiveCopyCancel(jobID string) {
 	activeCopyMu.Lock()
 	delete(activeCopyCancel, jobID)
+	delete(activeCopyJobPool, jobID)
 	activeCopyMu.Unlock()
 }
 
@@ -52,6 +88,36 @@ func signalCopyJobAbort(jobID string) {
 	if cancel != nil {
 		cancel()
 	}
+}
+
+func signalCopyPoolAbort(poolID string) {
+	if poolID == "" {
+		return
+	}
+	activeCopyMu.Lock()
+	cancels := make([]context.CancelFunc, 0, 1)
+	for jid, pid := range activeCopyJobPool {
+		if pid == poolID {
+			if fn := activeCopyCancel[jid]; fn != nil {
+				cancels = append(cancels, fn)
+			}
+		}
+	}
+	activeCopyMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
+func removeCopyPoolFile(pid, driver, marker, rel string) {
+	if rel == "" {
+		return
+	}
+	if !poolDirMatchesForCleanup(pid, driver, marker) {
+		return
+	}
+	_ = bulk.Remove(rel)
+	syncDirRelBestEffort(pid)
 }
 
 func (d *db) uploadReservedQuota(uid string) int64 {
@@ -584,7 +650,7 @@ func (c *request) cancelCopyJob(jobID string) (releasedBytes int64, doneItems in
 	cj := require(c.one("select actor,dest_owner,dest_parent from copy_jobs where job=$1 for update", jobID))
 	releasedBytes = c.one("select coalesce(sum(reserved_bytes),0) n from copy_items where job=$1 and not settled", jobID).n("n")
 	c.rows(`update copy_items
-		set status='cancelled',settled=true,reserved_bytes=0,updated=now()
+		set status='cancelled',settled=true,reserved_bytes=0,dest_pool='',updated=now()
 		where job=$1 and not settled`, jobID)
 	doneItems = c.one("select count(*) n from copy_items where job=$1 and status='done'", jobID).n("n")
 	c.rows("update jobs set status='cancelled',error='',updated=now() where id=$1", jobID)
@@ -598,7 +664,7 @@ func (c *request) pauseCopyJob(jobID string) {
 	cj := require(c.one("select actor,dest_owner,dest_parent from copy_jobs where job=$1 for update", jobID))
 	// Reset any in-flight running item back to queued while preserving its reservation.
 	c.rows(`update copy_items
-		set status='queued',updated=now()
+		set status='queued',dest_pool='',updated=now()
 		where job=$1 and status='running' and not settled`, jobID)
 	c.rows("update copy_jobs set updated=now() where job=$1", jobID)
 	c.notifyCopyFolder(cj.s("dest_owner"), cj.s("dest_parent"), cj.s("actor"))
@@ -753,7 +819,7 @@ func copyFailureMessage(v any) string {
 }
 
 func (d *db) finalizeCopyJob(jobID, actor, destOwner, jobDestParent string) {
-	d.rows("update copy_items set settled=true,reserved_bytes=0,updated=now() where job=$1 and not settled", jobID)
+	d.rows("update copy_items set settled=true,reserved_bytes=0,dest_pool='',updated=now() where job=$1 and not settled", jobID)
 	failRow := d.one("select count(*) cnt, coalesce(min(nullif(error,'')),'') sample from copy_items where job=$1 and status='failed'", jobID)
 	if failRow != nil && failRow.n("cnt") > 0 {
 		msg := failRow.s("sample")
@@ -791,7 +857,7 @@ func (d *db) recoverInterruptedCopyJobsLocked() {
 	// Defensively settle any unsettled running items under already-terminal jobs so
 	// reservations can never remain permanently leaked.
 	d.rows(`update copy_items ci
-		set status=j.status,settled=true,reserved_bytes=0,updated=now()
+		set status=j.status,settled=true,reserved_bytes=0,dest_pool='',updated=now()
 		from jobs j
 		where ci.job=j.id
 		  and j.kind='copy'
@@ -800,7 +866,7 @@ func (d *db) recoverInterruptedCopyJobsLocked() {
 
 	// Requeue stranded running items under active/paused jobs (preserving reserved_bytes).
 	d.rows(`update copy_items ci
-		set status='queued',updated=now()
+		set status='queued',dest_pool='',updated=now()
 		from jobs j
 		where ci.job=j.id
 		  and j.kind='copy'
@@ -939,6 +1005,8 @@ type claimedCopyWork struct {
 	srcHash       string
 	srcSize       int64
 	destPool      string
+	destDriver    string
+	destMarker    string
 }
 
 // claimNextCopyWork executes Phase 1 inside a short transaction holding
@@ -1043,9 +1111,10 @@ func (d *db) claimNextCopyWork() (work *claimedCopyWork, doneStep bool) {
 		}
 		pid := d.choose(destOwner, srcSize)
 		d.checkPool(pid, true)
+		poolMeta := require(d.one("select driver,marker from pools where id=$1", pid))
 
 		d.rows("update jobs set status='running',updated=now() where id=$1", jobID)
-		d.rows("update copy_items set status='running',updated=now() where id=$1 and status='queued' and not settled", itemID)
+		d.rows("update copy_items set status='running',dest_pool=$2,updated=now() where id=$1 and status='queued' and not settled", itemID, pid)
 		d.rows("update copy_jobs set updated=now() where job=$1", jobID)
 		claimed = &claimedCopyWork{
 			jobID:         jobID,
@@ -1059,6 +1128,8 @@ func (d *db) claimNextCopyWork() (work *claimedCopyWork, doneStep bool) {
 			srcHash:       srcHash,
 			srcSize:       srcSize,
 			destPool:      pid,
+			destDriver:    poolMeta.s("driver"),
+			destMarker:    poolMeta.s("marker"),
 		}
 	}()
 
@@ -1069,7 +1140,7 @@ func (d *db) claimNextCopyWork() (work *claimedCopyWork, doneStep bool) {
 		d.rows("release savepoint copy_claim_step")
 		msg := copyFailureMessage(claimErr)
 		d.rows(`update copy_items
-			set status='failed',settled=true,reserved_bytes=0,error=$2,updated=now()
+			set status='failed',settled=true,reserved_bytes=0,dest_pool='',error=$2,updated=now()
 			where id=$1 and not settled`, itemID, msg)
 		d.advanceOrFinalizeCopyJobLocked(jobID, actor, destOwner, jobDestParent)
 		d.rows("COMMIT")
@@ -1099,7 +1170,7 @@ func (d *db) failRunningCopyItem(work *claimedCopyWork, msg string) {
 	}()
 	d.rows("select pg_advisory_xact_lock(915277)")
 	d.rows(`update copy_items
-		set status='failed',settled=true,reserved_bytes=0,error=$2,updated=now()
+		set status='failed',settled=true,reserved_bytes=0,dest_pool='',error=$2,updated=now()
 		where id=$1 and status='running' and not settled`, work.item.s("id"), msg)
 	d.advanceOrFinalizeCopyJobLocked(work.jobID, work.actor, work.destOwner, work.jobDestParent)
 	d.rows("COMMIT")
@@ -1112,7 +1183,7 @@ func (d *db) failRunningCopyItem(work *claimedCopyWork, msg string) {
 // cancellation or pause takes effect promptly and unrelated writes never block.
 func (d *db) copyClaimedFileDiskPhase(work *claimedCopyWork) (tmpBase, tmpRel string, aborted bool, phaseErr any) {
 	ctx, cancel := context.WithCancel(context.Background())
-	registerActiveCopyCancel(work.jobID, cancel)
+	registerActiveCopyCancel(work.jobID, work.destPool, cancel)
 	defer func() {
 		unregisterActiveCopyCancel(work.jobID)
 		cancel()
@@ -1130,8 +1201,7 @@ func (d *db) copyClaimedFileDiskPhase(work *claimedCopyWork) (tmpBase, tmpRel st
 			dst = nil
 		}
 		if tmpRel != "" {
-			_ = bulk.Remove(tmpRel)
-			syncDirRelBestEffort(work.destPool)
+			removeCopyPoolFile(work.destPool, work.destDriver, work.destMarker, tmpRel)
 			tmpRel = ""
 			tmpBase = ""
 		}
@@ -1144,6 +1214,7 @@ func (d *db) copyClaimedFileDiskPhase(work *claimedCopyWork) (tmpBase, tmpRel st
 		}
 	}()
 
+	d.checkPool(work.destPool, true)
 	src := d.open(M{
 		"pool": work.srcPool,
 		"blob": work.srcBlob,
@@ -1169,9 +1240,20 @@ func (d *db) copyClaimedFileDiskPhase(work *claimedCopyWork) (tmpBase, tmpRel st
 	lr := io.LimitReader(src, work.srcSize+1)
 
 	for {
-		if ctx.Err() != nil || (chunks > 0 && chunks%8 == 0 && !d.copyItemStillRunning(work.jobID, itemID)) {
+		if ctx.Err() != nil {
 			cleanupTmp()
-			return "", "", true, nil
+			if !d.copyItemStillRunning(work.jobID, itemID) {
+				return "", "", true, nil
+			}
+			d.checkPool(work.destPool, true)
+			fail(503, "readonly", "目标存储池状态已变更，已中止写入并释放预占")
+		}
+		if chunks > 0 && chunks%8 == 0 {
+			if !d.copyItemStillRunning(work.jobID, itemID) {
+				cleanupTmp()
+				return "", "", true, nil
+			}
+			d.checkPool(work.destPool, true)
 		}
 		n, rerr := lr.Read(buf)
 		if n > 0 {
@@ -1196,7 +1278,15 @@ func (d *db) copyClaimedFileDiskPhase(work *claimedCopyWork) (tmpBase, tmpRel st
 		must(rerr)
 	}
 
-	if ctx.Err() != nil || !d.copyItemStillRunning(work.jobID, itemID) {
+	if ctx.Err() != nil {
+		cleanupTmp()
+		if !d.copyItemStillRunning(work.jobID, itemID) {
+			return "", "", true, nil
+		}
+		d.checkPool(work.destPool, true)
+		fail(503, "readonly", "目标存储池状态已变更，已中止写入并释放预占")
+	}
+	if !d.copyItemStillRunning(work.jobID, itemID) {
 		cleanupTmp()
 		return "", "", true, nil
 	}
@@ -1229,12 +1319,10 @@ func (d *db) commitCopiedFilePhase(work *claimedCopyWork, tmpBase, tmpRel string
 	defer func() {
 		if !committedStep {
 			if tmpRel != "" && !tmpRemoved {
-				_ = bulk.Remove(tmpRel)
-				syncDirRelBestEffort(work.destPool)
+				removeCopyPoolFile(work.destPool, work.destDriver, work.destMarker, tmpRel)
 			}
 			if installedBlobRel != "" {
-				_ = bulk.Remove(installedBlobRel)
-				syncDirRelBestEffort(work.destPool)
+				removeCopyPoolFile(work.destPool, work.destDriver, work.destMarker, installedBlobRel)
 			}
 		}
 		if inTx {
@@ -1275,10 +1363,14 @@ func (d *db) commitCopiedFilePhase(work *claimedCopyWork, tmpBase, tmpRel string
 		rc := &request{db: d, uid: work.actor}
 		targetParent, finalName, overwriteTarget, skipped := d.resolveCopyTargetAndCollision(rc, work.jobID, work.destOwner, work.conflictMode, ci)
 		if skipped {
-			d.rows("update copy_items set status='skipped',settled=true,reserved_bytes=0,updated=now() where id=$1 and status='running' and not settled", itemID)
+			d.rows("update copy_items set status='skipped',settled=true,reserved_bytes=0,dest_pool='',updated=now() where id=$1 and status='running' and not settled", itemID)
 			d.rows("update jobs set updated=now() where id=$1", work.jobID)
 			d.rows("update copy_jobs set updated=now() where job=$1", work.jobID)
 			return
+		}
+
+		if ci.s("dest_pool") != work.destPool {
+			fail(409, "conflict", "复制目标存储池绑定已变更，已放弃提交并释放预占")
 		}
 
 		srcVer := d.one(`select v.id,v.blob,b.pool,b.size,b.hash
@@ -1301,7 +1393,9 @@ func (d *db) commitCopiedFilePhase(work *claimedCopyWork, tmpBase, tmpRel string
 		if ev == nil || !ev.healthyForWrite {
 			failPoolUnavailableReason(ev)
 		}
-		if ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < work.srcSize {
+		ownPoolReserved := ci.n("reserved_bytes")
+		otherPoolReserved := max(int64(0), ev.reserved-ownPoolReserved)
+		if ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-otherPoolReserved < work.srcSize {
 			fail(507, "capacity", "目标存储池可用空间或预算不足，已清理临时文件并释放预占")
 		}
 		if ev.hasStorageFS && ev.storageFS.rawWritable < 0 {
@@ -1337,7 +1431,7 @@ func (d *db) commitCopiedFilePhase(work *claimedCopyWork, tmpBase, tmpRel string
 		}
 
 		settledRow := d.one(`update copy_items
-			set status='done',settled=true,reserved_bytes=0,dest_file=$2,error='',updated=now()
+			set status='done',settled=true,reserved_bytes=0,dest_pool='',dest_file=$2,error='',updated=now()
 			where id=$1 and status='running' and not settled
 			returning id`, itemID, destFileID)
 		if settledRow == nil {
@@ -1364,14 +1458,12 @@ func (d *db) commitCopiedFilePhase(work *claimedCopyWork, tmpBase, tmpRel string
 
 	if commitErr != nil {
 		if tmpRel != "" && !tmpRemoved {
-			_ = bulk.Remove(tmpRel)
+			removeCopyPoolFile(work.destPool, work.destDriver, work.destMarker, tmpRel)
 			tmpRemoved = true
-			syncDirRelBestEffort(work.destPool)
 		}
 		if installedBlobRel != "" {
-			_ = bulk.Remove(installedBlobRel)
+			removeCopyPoolFile(work.destPool, work.destDriver, work.destMarker, installedBlobRel)
 			installedBlobRel = ""
-			syncDirRelBestEffort(work.destPool)
 		}
 		d.pendingNotifs = d.pendingNotifs[:notifLen]
 		d.pendingChanges = d.pendingChanges[:changeLen]
@@ -1379,7 +1471,7 @@ func (d *db) commitCopiedFilePhase(work *claimedCopyWork, tmpBase, tmpRel string
 		d.rows("release savepoint copy_commit_step")
 		msg := copyFailureMessage(commitErr)
 		d.rows(`update copy_items
-			set status='failed',settled=true,reserved_bytes=0,error=$2,updated=now()
+			set status='failed',settled=true,reserved_bytes=0,dest_pool='',error=$2,updated=now()
 			where id=$1 and status='running' and not settled`, itemID, msg)
 		d.advanceOrFinalizeCopyJobLocked(work.jobID, work.actor, work.destOwner, work.jobDestParent)
 		d.rows("COMMIT")
@@ -1392,9 +1484,8 @@ func (d *db) commitCopiedFilePhase(work *claimedCopyWork, tmpBase, tmpRel string
 	d.rows("release savepoint copy_commit_step")
 	// If the item was skipped during Phase 3 re-check, clean up the unused temp file.
 	if tmpRel != "" && !tmpRemoved {
-		_ = bulk.Remove(tmpRel)
+		removeCopyPoolFile(work.destPool, work.destDriver, work.destMarker, tmpRel)
 		tmpRemoved = true
-		syncDirRelBestEffort(work.destPool)
 	}
 	d.advanceOrFinalizeCopyJobLocked(work.jobID, work.actor, work.destOwner, work.jobDestParent)
 	d.rows("COMMIT")
@@ -1422,6 +1513,9 @@ func (d *db) runCopyJob() bool {
 	if work == nil {
 		return d.hasMoreQueuedCopyJobs()
 	}
+
+	acquireActiveCopyPool(work.destPool)
+	defer releaseActiveCopyPool(work.destPool)
 
 	tmpBase, tmpRel, aborted, phaseErr := d.copyClaimedFileDiskPhase(work)
 	if phaseErr != nil {

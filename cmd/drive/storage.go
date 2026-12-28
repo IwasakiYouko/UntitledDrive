@@ -248,7 +248,7 @@ func (d *db) checkInFlightPool(pid string) {
 
 const poolSQL = `select id,name,status,driver,budget,weight,weight_mode "weightMode",(select coalesce(sum(dead),0) from packs where pool=p.id) "deadBytes",coalesce((select reason from remote_health h where h.endpoint=p.endpoint_id and halted),case when p.driver='node' and not exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id) then 'revoked' end) "suspendedReason",(select count(*) from transfers t where t.pool=p.id and t.status='queued') pending,(select count(*) from transfers t where t.pool=p.id and t.status='failed') failed,created "createdAt",
  (select coalesce(sum(size),0) from blobs b where pool=p.id or exists(select from replicas r where r.blob=b.id and r.pool=p.id)) used,
- (select coalesce(sum(size),0) from uploads where pool=p.id and expires>now()) reserved from pools p`
+ ((select coalesce(sum(size),0) from uploads where pool=p.id and expires>now()) + (select coalesce(sum(ci.reserved_bytes),0) from copy_items ci join jobs j on j.id=ci.job where ci.dest_pool=p.id and ci.status='running' and not ci.settled and j.kind='copy' and j.status not in ('done','cancelled','failed'))) reserved from pools p`
 
 type fsStats struct {
 	dev         uint64
@@ -356,7 +356,7 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 		(select count(*) from transfers t where t.pool=p.id and t.status='failed') failed,
 		p.created "createdAt",
 		(select coalesce(sum(size),0) from blobs b where pool=p.id or exists(select from replicas r where r.blob=b.id and r.pool=p.id)) used,
-		(select coalesce(sum(size),0) from uploads where pool=p.id and expires>now()) reserved,
+		((select coalesce(sum(size),0) from uploads where pool=p.id and expires>now()) + (select coalesce(sum(ci.reserved_bytes),0) from copy_items ci join jobs j on j.id=ci.job where ci.dest_pool=p.id and ci.status='running' and not ci.settled and j.kind='copy' and j.status not in ('done','cancelled','failed'))) reserved,
 		(select coalesce(sum(size-pos),0) from uploads where pool=p.id and expires>now()) unwritten,
 		(select coalesce(sum(b.size),0) from transfers t join blobs b on b.id=t.object where t.pool=p.id and t.status='queued') queued_bytes
 		from pools p order by p.created,p.id`)

@@ -680,3 +680,355 @@ func TestCrossOwnerCopyInFlightCancelNoGlobalLockAndCrashRecovery(t *testing.T) 
 		t.Fatalf("crash recovery must complete f2 exactly once, got count=%d", cntF2)
 	}
 }
+
+func TestCrossOwnerCopyMultiPoolReadonlyRetireAndBudgetSettlement(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	if d.one("select v from storage_revision where v=25") == nil {
+		t.Fatal("expected storage_revision=25 for copy_002.sql")
+	}
+
+	savedChunkSize := copyChunkSize
+	copyChunkSize = 1024
+	defer func() {
+		copyChunkSize = savedChunkSize
+		copyChunkHook = nil
+		copyItemWriteHook = nil
+		copyBeforeCommitHook = nil
+	}()
+
+	superCookie := seedUserSession(d, "mp-sup", "superadmin", 64<<20)
+	cookieA := seedUserSession(d, "mp-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "mp-b", "user", 64<<20)
+	cookiePinB := seedUserSession(d, "mp-pinb", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	mkdir := func(cookie, parentID, name string) string {
+		rec := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parentID, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("mkdir %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	upload := func(cookie, parentID, name string, payload []byte) M {
+		body, ct := multipartBody(t, parentID, name, payload)
+		rec := callDrive("POST", "/api/v1/files", cookie, body, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	getSpace := func(cookie string) M {
+		rec := callDrive("GET", "/api/v1/space", cookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET /space: %d %s", rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	findPool := func(pid string) M {
+		rec := callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET /admin/pools: %d %s", rec.Code, rec.Body.String())
+		}
+		for _, raw := range decodeJSON(t, rec)["items"].([]any) {
+			pm := M(raw.(map[string]any))
+			if pm.s("id") == pid {
+				return pm
+			}
+		}
+		t.Fatalf("pool %q not found in GET /admin/pools", pid)
+		return nil
+	}
+	hasBlocker := func(retire M, want string) bool {
+		arr, _ := retire["blockers"].([]any)
+		for _, b := range arr {
+			if fmt.Sprint(b) == want {
+				return true
+			}
+		}
+		return false
+	}
+	setUserPool := func(uid, pid string) {
+		body := fmt.Sprintf(`{"poolIds":[%q],"allowOverflow":false}`, pid)
+		rec := callDrive("PUT", "/api/v1/admin/pool-rules/user/"+uid, superCookie, strings.NewReader(body), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("pin user %s -> %s: %d %s", uid, pid, rec.Code, rec.Body.String())
+		}
+	}
+	clearUserPool := func(uid string) {
+		rec := callDrive("PUT", "/api/v1/admin/pool-rules/user/"+uid, superCookie, strings.NewReader(`{"poolIds":[]}`), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("unpin user %s: %d %s", uid, rec.Code, rec.Body.String())
+		}
+	}
+	runCopyTick := func() bool {
+		wd := connect()
+		defer wd.close()
+		return wd.runCopyJob()
+	}
+
+	// Create local poolB (budget=5000 B) and pin mp-b & mp-pinb to poolB (allowOverflow=false).
+	pBRec := callDrive("POST", "/api/v1/admin/pools", superCookie, strings.NewReader(`{"name":"PoolB","driver":"local","budget":5000,"weightMode":"manual","weight":1}`), jsonHdr)
+	if pBRec.Code != 200 {
+		t.Fatalf("create poolB: %d %s", pBRec.Code, pBRec.Body.String())
+	}
+	poolB := decodeJSON(t, pBRec).s("id")
+	setUserPool("mp-b", poolB)
+	setUserPool("mp-pinb", poolB)
+
+	teamB := mkdir(cookieB, "", "TeamB")
+	d.rows("insert into shares(id,file,uid,permission) values('sh-mp-b2a',$1,'mp-a','write')", teamB)
+
+	bigPayload := bytes.Repeat([]byte("M"), 4096) // 4 chunks at copyChunkSize=1024
+	bigHash := fmt.Sprintf("%x", sha256.Sum256(bigPayload))
+	bigFile := upload(cookieA, "", "multi4k.bin", bigPayload)
+
+	// 1. Mid-write pool rule change + pool budget accounting + pool retire blocked + commits strictly to actual written poolB.
+	admit1 := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"copy","partial":true,"conflict":"rename","parentId":%q,"ids":[%q]}`, teamB, bigFile.s("id"))), jsonHdr)
+	if admit1.Code != 200 {
+		t.Fatalf("admit multi4k copy 1: %d %s", admit1.Code, admit1.Body.String())
+	}
+
+	entered1 := make(chan struct{})
+	release1 := make(chan struct{})
+	done1 := make(chan struct{})
+	var chunks1 int
+	copyChunkHook = func(item M, tmpRel string, written int64) {
+		chunks1++
+		if chunks1 == 1 {
+			close(entered1)
+			<-release1
+		}
+	}
+	go func() {
+		defer close(done1)
+		_ = runCopyTick()
+	}()
+	select {
+	case <-entered1:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for poolB chunk 1")
+	}
+
+	// Verify poolB reports reserved=4096 and blocks a competing 2000 B upload (5000 - 4096 = 904 < 2000).
+	pBInfo := findPool(poolB)
+	if pBInfo.n("reserved") != 4096 {
+		close(release1)
+		t.Fatalf("poolB expected reserved=4096 during in-flight copy, got %v", pBInfo)
+	}
+	compBody, compCT := multipartBody(t, "", "overbudget.bin", bytes.Repeat([]byte("O"), 2000))
+	if compRec := callDrive("POST", "/api/v1/files", cookiePinB, compBody, map[string]string{"Content-Type": compCT}); compRec.Code != 507 || decodeJSON(t, compRec).s("code") != "capacity" {
+		close(release1)
+		t.Fatalf("competing upload against in-flight copy pool budget expected 507 capacity, got %d %s", compRec.Code, compRec.Body.String())
+	}
+
+	// Remove all user pins from poolB so ONLY the in-flight copy references poolB; DELETE poolB MUST still fail 409 active_jobs!
+	setUserPool("mp-b", "default")
+	clearUserPool("mp-pinb")
+	pBRetire := M(findPool(poolB)["retire"].(map[string]any))
+	if pBRetire.b("ready") || pBRetire.n("activeCopyItems") != 1 || !hasBlocker(pBRetire, "active_jobs") {
+		close(release1)
+		t.Fatalf("poolB retire check expected active_jobs blocker with activeCopyItems=1, got %v", pBRetire)
+	}
+	if delRec := callDrive("DELETE", "/api/v1/admin/pools/"+poolB, superCookie, nil, nil); delRec.Code != 409 {
+		close(release1)
+		t.Fatalf("retiring poolB during in-flight copy expected 409, got %d %s", delRec.Code, delRec.Body.String())
+	} else if !hasBlocker(M(decodeJSON(t, delRec)["retire"].(map[string]any)), "active_jobs") {
+		close(release1)
+		t.Fatalf("409 retire response missing active_jobs blocker: %s", delRec.Body.String())
+	}
+
+	close(release1)
+	<-done1
+	copyChunkHook = nil
+
+	// Even though mp-b was re-pinned to default mid-write, committed blob MUST be registered on poolB (actual written pool)!
+	dst1 := d.one("select id,blob,pool,hash from tree where owner='mp-b' and parent=$1 and name='multi4k.bin' and not trashed", teamB)
+	if dst1 == nil || dst1.s("pool") != poolB || dst1.s("hash") != bigHash {
+		t.Fatalf("committed copy must register on actual written pool %q (never default), got %v", poolB, dst1)
+	}
+	if dl := callDrive("GET", "/api/v1/files/"+dst1.s("id")+"/download", cookieB, nil, nil); dl.Code != 200 || !bytes.Equal(dl.Body.Bytes(), bigPayload) {
+		t.Fatalf("download committed poolB copy failed: code=%d len=%d", dl.Code, dl.Body.Len())
+	}
+	if sp := getSpace(cookieB); sp.n("used") != 4096 || sp.n("reserved") != 0 {
+		t.Fatalf("after poolB commit expected used=4096 reserved=0, got %v", sp)
+	}
+	if pBAfter := findPool(poolB); pBAfter.n("used") != 4096 || pBAfter.n("reserved") != 0 {
+		t.Fatalf("after poolB commit expected poolB used=4096 reserved=0, got %v", pBAfter)
+	}
+
+	// 2. Pool switched to readonly (停写) mid-write (chunk 1) AND right before Phase 3 commit:
+	// must abort/reject cleanly without failing over to default, clean temp file, and release both user & pool reservations.
+	if patchCap := callDrive("PATCH", "/api/v1/admin/pools/"+poolB, superCookie, strings.NewReader(`{"budget":10000}`), jsonHdr); patchCap.Code != 200 {
+		t.Fatalf("raise poolB budget: %d %s", patchCap.Code, patchCap.Body.String())
+	}
+	setUserPool("mp-b", poolB)
+
+	// 2a: readonly during chunk 1 -> aborts immediately after chunk 1, cleans tmp, settles failed & 0 reserved.
+	admit2a := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"copy","partial":true,"conflict":"rename","parentId":%q,"ids":[%q]}`, teamB, bigFile.s("id"))), jsonHdr)
+	if admit2a.Code != 200 {
+		t.Fatalf("admit readonly-mid copy: %d %s", admit2a.Code, admit2a.Body.String())
+	}
+	job2a := M(decodeJSON(t, admit2a)["copyJobs"].([]any)[0].(map[string]any)).s("id")
+
+	entered2a := make(chan struct{})
+	release2a := make(chan struct{})
+	done2a := make(chan struct{})
+	var chunks2a int
+	var tmp2a string
+	copyChunkHook = func(item M, tmpRel string, written int64) {
+		chunks2a++
+		if chunks2a == 1 {
+			tmp2a = tmpRel
+			close(entered2a)
+			<-release2a
+		}
+	}
+	go func() {
+		defer close(done2a)
+		_ = runCopyTick()
+	}()
+	select {
+	case <-entered2a:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for readonly-mid chunk 1")
+	}
+	if roRec := callDrive("PATCH", "/api/v1/admin/pools/"+poolB, superCookie, strings.NewReader(`{"status":"readonly"}`), jsonHdr); roRec.Code != 200 {
+		close(release2a)
+		t.Fatalf("set poolB readonly mid-copy: %d %s", roRec.Code, roRec.Body.String())
+	}
+	close(release2a)
+	<-done2a
+	copyChunkHook = nil
+
+	if chunks2a != 1 {
+		t.Fatalf("readonly mid-write must abort right after chunk 1, got chunks=%d", chunks2a)
+	}
+	if _, err := bulk.Lstat(tmp2a); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("readonly-aborted temp %q must be removed, err=%v", tmp2a, err)
+	}
+	if j2a := d.one("select status from jobs where id=$1", job2a); j2a.s("status") != "failed" {
+		t.Fatalf("readonly-aborted job expected status=failed, got %v", j2a)
+	}
+	if sp := getSpace(cookieB); sp.n("used") != 4096 || sp.n("reserved") != 0 {
+		t.Fatalf("after readonly mid-write expected used=4096 reserved=0, got %v", sp)
+	}
+	if pBAfter := findPool(poolB); pBAfter.n("used") != 4096 || pBAfter.n("reserved") != 0 {
+		t.Fatalf("after readonly mid-write expected poolB used=4096 reserved=0, got %v", pBAfter)
+	}
+	if defBlobs := d.one("select count(*) n from tree where owner='mp-b' and pool='default' and not trashed").n("n"); defBlobs != 0 {
+		t.Fatalf("readonly poolB must never silently fail over copy to default, got %d blobs on default", defBlobs)
+	}
+
+	// 2b: readonly racing right before Phase 3 commit -> rejects commit, cleans tmp, zero blobs added, 0 reserved.
+	if actRec := callDrive("PATCH", "/api/v1/admin/pools/"+poolB, superCookie, strings.NewReader(`{"status":"active"}`), jsonHdr); actRec.Code != 200 {
+		t.Fatalf("reactivate poolB: %d %s", actRec.Code, actRec.Body.String())
+	}
+	admit2b := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"copy","partial":true,"conflict":"rename","parentId":%q,"ids":[%q]}`, teamB, bigFile.s("id"))), jsonHdr)
+	if admit2b.Code != 200 {
+		t.Fatalf("admit readonly-precommit copy: %d %s", admit2b.Code, admit2b.Body.String())
+	}
+	job2b := M(decodeJSON(t, admit2b)["copyJobs"].([]any)[0].(map[string]any)).s("id")
+
+	reached2b := make(chan struct{})
+	release2b := make(chan struct{})
+	done2b := make(chan struct{})
+	var tmp2b string
+	copyBeforeCommitHook = func(item M, tmpRel string) {
+		tmp2b = tmpRel
+		close(reached2b)
+		<-release2b
+	}
+	go func() {
+		defer close(done2b)
+		_ = runCopyTick()
+	}()
+	select {
+	case <-reached2b:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for readonly pre-commit hook")
+	}
+	if roRec := callDrive("PATCH", "/api/v1/admin/pools/"+poolB, superCookie, strings.NewReader(`{"status":"readonly"}`), jsonHdr); roRec.Code != 200 {
+		close(release2b)
+		t.Fatalf("set poolB readonly pre-commit: %d %s", roRec.Code, roRec.Body.String())
+	}
+	close(release2b)
+	<-done2b
+	copyBeforeCommitHook = nil
+
+	if _, err := bulk.Lstat(tmp2b); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pre-commit readonly temp %q must be removed, err=%v", tmp2b, err)
+	}
+	if j2b := d.one("select status from jobs where id=$1", job2b); j2b.s("status") != "failed" {
+		t.Fatalf("pre-commit readonly job expected status=failed, got %v", j2b)
+	}
+	if sp := getSpace(cookieB); sp.n("used") != 4096 || sp.n("reserved") != 0 {
+		t.Fatalf("after pre-commit readonly expected used=4096 reserved=0, got %v", sp)
+	}
+	if pBAfter := findPool(poolB); pBAfter.n("used") != 4096 || pBAfter.n("reserved") != 0 {
+		t.Fatalf("after pre-commit readonly expected poolB used=4096 reserved=0, got %v", pBAfter)
+	}
+
+	// 3. Mid-file cancel on empty poolC still blocks DELETE poolC while temp file is open, then allows clean 204 retire once cleaned.
+	pCRec := callDrive("POST", "/api/v1/admin/pools", superCookie, strings.NewReader(`{"name":"PoolC","driver":"local","budget":6000,"weightMode":"manual","weight":1}`), jsonHdr)
+	if pCRec.Code != 200 {
+		t.Fatalf("create poolC: %d %s", pCRec.Code, pCRec.Body.String())
+	}
+	poolC := decodeJSON(t, pCRec).s("id")
+	setUserPool("mp-b", poolC)
+
+	admit3 := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(fmt.Sprintf(`{"action":"copy","partial":true,"conflict":"rename","parentId":%q,"ids":[%q]}`, teamB, bigFile.s("id"))), jsonHdr)
+	if admit3.Code != 200 {
+		t.Fatalf("admit poolC cancel copy: %d %s", admit3.Code, admit3.Body.String())
+	}
+	job3 := M(decodeJSON(t, admit3)["copyJobs"].([]any)[0].(map[string]any)).s("id")
+
+	entered3 := make(chan struct{})
+	release3 := make(chan struct{})
+	done3 := make(chan struct{})
+	var chunks3 int
+	var tmp3 string
+	copyChunkHook = func(item M, tmpRel string, written int64) {
+		chunks3++
+		if chunks3 == 1 {
+			tmp3 = tmpRel
+			close(entered3)
+			<-release3
+		}
+	}
+	go func() {
+		defer close(done3)
+		_ = runCopyTick()
+	}()
+	select {
+	case <-entered3:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for poolC chunk 1")
+	}
+
+	// Unpin mp-b from poolC and cancel job3 while chunk 1 still holds tmp3 open on poolC.
+	clearUserPool("mp-b")
+	if can3 := callDrive("POST", "/api/v1/files/copy-jobs/"+job3+"/cancel", cookieB, strings.NewReader(`{}`), jsonHdr); can3.Code != 200 || decodeJSON(t, can3).n("releasedBytes") != 4096 {
+		close(release3)
+		t.Fatalf("cancel poolC copy failed: %d %s", can3.Code, can3.Body.String())
+	}
+	// Quota released immediately, yet DELETE poolC MUST still be blocked 409 active_jobs until worker closes & unlinks tmp3!
+	if sp := getSpace(cookieB); sp.n("reserved") != 0 {
+		close(release3)
+		t.Fatalf("after cancel expected user reserved=0 immediately, got %v", sp)
+	}
+	if delDuringCleanup := callDrive("DELETE", "/api/v1/admin/pools/"+poolC, superCookie, nil, nil); delDuringCleanup.Code != 409 {
+		close(release3)
+		t.Fatalf("retiring poolC while cancelled copy still holds open temp file expected 409, got %d %s", delDuringCleanup.Code, delDuringCleanup.Body.String())
+	}
+
+	close(release3)
+	<-done3
+	copyChunkHook = nil
+
+	if _, err := bulk.Lstat(tmp3); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cancelled poolC temp %q must be removed, err=%v", tmp3, err)
+	}
+	if delAfter := callDrive("DELETE", "/api/v1/admin/pools/"+poolC, superCookie, nil, nil); delAfter.Code != 204 {
+		t.Fatalf("retiring empty poolC after copy cleanup expected 204, got %d %s", delAfter.Code, delAfter.Body.String())
+	}
+}
