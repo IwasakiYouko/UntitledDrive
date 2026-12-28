@@ -2386,13 +2386,19 @@ func TestLocalMigrateBackWithinRetentionProtectsPrimaryAndAccounting(t *testing.
 		t.Fatal("queued migration job did not finish within tick budget")
 	}
 
-	// 1. Upload two 2048 B files onto Pool A (packed) and clean staging.
+	// 1. Upload two 2048 B files onto Pool A (packed) and order by blob ID so runJob processes blob1 first.
 	pinUser(poolA)
 	payload1 := bytes.Repeat([]byte("P1"), 1024)
 	payload2 := bytes.Repeat([]byte("P2"), 1024)
 	file1, blob1, hash1 := upload("back1.bin", payload1)
 	file2, blob2, hash2 := upload("back2.bin", payload2)
 	pinUser("")
+	if blob2 < blob1 {
+		file1, file2 = file2, file1
+		blob1, blob2 = blob2, blob1
+		hash1, hash2 = hash2, hash1
+		payload1, payload2 = payload2, payload1
+	}
 
 	d.rows("begin")
 	d.cleanStaging()
@@ -2482,7 +2488,45 @@ func TestLocalMigrateBackWithinRetentionProtectsPrimaryAndAccounting(t *testing.
 		t.Fatalf("migrate-back B->A within 7d retention must succeed without double-counting A budget, got %d %s", migBA.Code, migBA.Body.String())
 	}
 	jobBA := decodeJSON(t, migBA).s("id")
-	runAllQueued(5)
+
+	// Tick 1: intact packed blob1 reuses Pool A's pack entry in-place at full budget=4096 (0 new deadBytes, stale garbage cleared).
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+	if st := d.one("select status,done from jobs where id=$1", jobBA); st.s("status") != "queued" || st.n("done") != 1 {
+		t.Fatalf("intact blob1 migrate-back at full budget expected queued done=1, got %v", st)
+	}
+	if aSt := d.one(poolSQL+" where id=$1", poolA); aSt.n("used") != 4096 || aSt.n("deadBytes") != 0 {
+		t.Fatalf("intact blob1 reuse must keep Pool A used=4096 deadBytes=0, got %v", aSt)
+	}
+
+	// Tick 2: corrupt packed blob2 requires writing loose A/blob2 and retiring pack_entries(A, blob2),
+	// adding 2048+64=2112 B of unreclaimable deadBytes (blob1 still lives in the same pack).
+	// At budget=4096 (rawBudget=0 < 2112), runJob MUST fail without exceeding budget and keep blob2 intact on Pool B.
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+	if st := d.one("select status,done,error from jobs where id=$1", jobBA); st.s("status") != "failed" || st.n("done") != 1 || st.s("error") == "" {
+		t.Fatalf("corrupt packed replica repair exceeding budget via new deadBytes must fail cleanly: %v", st)
+	}
+	if p := d.one("select pool from blobs where id=$1", blob2).s("pool"); p != poolB || !d.verifyBlob(poolB, blob2, hash2, int64(len(payload2))) {
+		t.Fatalf("blob2 must stay intact on Pool B when repair deadBytes exceed budget, pool=%s", p)
+	}
+	if aSt := d.one(poolSQL+" where id=$1", poolA); aSt.n("used") != 4096 || aSt.n("deadBytes") != 0 {
+		t.Fatalf("failed repair must keep Pool A strictly within budget (used=4096 deadBytes=0), got %v", aSt)
+	}
+
+	// Raise Pool A budget by EXACTLY the net new deadBytes (2048+64=2112 -> budget=6208, strictly < 4096+2048+2112),
+	// proving blob2's already-counted 2048 B is NOT double-counted while new deadBytes ARE enforced.
+	exactRepairBudget := int64(4096 + 2048 + packHeaderSize)
+	if rec := callDrive("PATCH", "/api/v1/admin/pools/"+poolA, superCookie,
+		strings.NewReader(fmt.Sprintf(`{"budget":%d}`, exactRepairBudget)), jsonHdr); rec.Code != 200 {
+		t.Fatalf("raise Pool A budget to exact repair budget: %d %s", rec.Code, rec.Body.String())
+	}
+	if ret := callDrive("POST", "/api/v1/admin/jobs/"+jobBA+"/retry", superCookie, strings.NewReader("{}"), jsonHdr); ret.Code != 200 {
+		t.Fatalf("retry B->A after raising budget for deadBytes: %d %s", ret.Code, ret.Body.String())
+	}
+	runAllQueued(4)
 
 	if st := d.one("select status,done from jobs where id=$1", jobBA); st.s("status") != "done" || st.n("done") != 2 {
 		t.Fatalf("expected B->A done=2, got %v", st)
@@ -2506,8 +2550,8 @@ func TestLocalMigrateBackWithinRetentionProtectsPrimaryAndAccounting(t *testing.
 	if d.one("select blob from pack_entries where pool=$1 and blob=$2", poolA, blob2) != nil {
 		t.Fatal("repaired loose blob2 on Pool A must clear its stale corrupt pack_entries row")
 	}
-	if aUsed, bUsed := d.one(poolSQL+" where id=$1", poolA).n("used"), d.one(poolSQL+" where id=$1", poolB).n("used"); aUsed != 4096 || bUsed != 4096 {
-		t.Fatalf("after B->A expected no double-billing (A=4096 B=4096), got A=%d B=%d", aUsed, bUsed)
+	if aSt, bSt := d.one(poolSQL+" where id=$1", poolA), d.one(poolSQL+" where id=$1", poolB); aSt.n("used") != 4096 || aSt.n("deadBytes") != 2048+packHeaderSize || aSt.n("used")+aSt.n("deadBytes") != exactRepairBudget || bSt.n("used") != 4096 {
+		t.Fatalf("after B->A expected A(used=4096 deadBytes=%d total=%d) B(used=4096), got A=%v B=%v", 2048+packHeaderSize, exactRepairBudget, aSt, bSt)
 	}
 	if sp := decodeJSON(t, callDrive("GET", "/api/v1/space", userCookie, nil, nil)); sp.n("used") != 4096 {
 		t.Fatalf("user space must stay 4096 after migrate-back, got %v", sp)

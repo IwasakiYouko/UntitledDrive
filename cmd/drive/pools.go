@@ -865,9 +865,9 @@ func (d *db) runJob() {
 		}
 	}
 	var existingPackEntry M
-	if !verifiedOnDest && !hasReplica && ev.driver == "local" {
+	if !verifiedOnDest && ev.driver == "local" {
 		existingPackEntry = d.one("select length from pack_entries where pool=$1 and blob=$2", dest, blob)
-		if existingPackEntry != nil {
+		if !hasReplica && existingPackEntry != nil {
 			if r, caught := d.tryOpenFromPool(dest, blob, b.s("hash"), b.n("size"), true); caught == nil {
 				_ = r.Close()
 				if ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < b.n("size") {
@@ -909,16 +909,22 @@ func (d *db) runJob() {
 		}
 	}
 	if !verifiedOnDest {
+		extraDead := int64(0)
+		if ev.driver == "local" && existingPackEntry != nil {
+			extraDead = existingPackEntry.n("length") + packHeaderSize
+		}
 		if !hasReplica {
-			needBudget := b.n("size")
-			if ev.driver == "local" && existingPackEntry != nil {
-				needBudget += existingPackEntry.n("length") + packHeaderSize
-			}
+			needBudget := b.n("size") + extraDead
 			if !ev.canFit(b.n("size")) || (ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < needBudget) {
 				fail(507, "capacity", "目标存储池可用空间或预算不足")
 			}
-		} else if ev.hasStorageFS && ev.storageFS.rawWritable < b.n("size") {
-			fail(507, "capacity", "目标存储池可用空间不足")
+		} else {
+			if extraDead > 0 && ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < extraDead {
+				fail(507, "capacity", "目标存储池可用空间或预算不足")
+			}
+			if ev.hasStorageFS && ev.storageFS.rawWritable < b.n("size") {
+				fail(507, "capacity", "目标存储池可用空间不足")
+			}
 		}
 		src := d.open(M{"pool": source, "blob": blob, "hash": b.s("hash"), "size": b.n("size")})
 		defer src.Close()
