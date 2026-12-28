@@ -70,7 +70,102 @@ func connect() *db {
 	}
 	return d
 }
-func (d *db) close() { C.PQfinish(d.conn) }
+func (d *db) close() {
+	if d != nil && d.conn != nil {
+		C.PQfinish(d.conn)
+		d.conn = nil
+	}
+}
+
+type txCommitOutcome int
+
+const (
+	txCommitNotAttempted txCommitOutcome = iota
+	txCommitConfirmed
+	txCommitRolledBack
+	txCommitUncertain
+)
+
+// classifyCommitResult distinguishes a confirmed COMMIT, a definite server-side
+// rollback on a healthy idle connection, and an uncertain commit outcome where
+// PostgreSQL may have committed before the client lost the reply.
+func classifyCommitResult(connOK, txIdle, cmdOK bool, cmdTag, sqlstate string) txCommitOutcome {
+	if !connOK || !txIdle {
+		return txCommitUncertain
+	}
+	if cmdOK {
+		switch strings.TrimSpace(cmdTag) {
+		case "COMMIT":
+			return txCommitConfirmed
+		case "ROLLBACK":
+			return txCommitRolledBack
+		default:
+			return txCommitUncertain
+		}
+	}
+	if sqlstate != "" &&
+		!strings.HasPrefix(sqlstate, "08") &&
+		!strings.HasPrefix(sqlstate, "57") &&
+		!strings.HasPrefix(sqlstate, "XX") {
+		return txCommitRolledBack
+	}
+	return txCommitUncertain
+}
+
+func (d *db) rollbackExplicit() bool {
+	if d == nil || d.conn == nil || C.PQstatus(d.conn) != C.CONNECTION_OK {
+		return false
+	}
+	s := C.CString("ROLLBACK")
+	defer C.free(unsafe.Pointer(s))
+	r := C.PQexec(d.conn, s)
+	if r == nil {
+		return false
+	}
+	defer C.PQclear(r)
+	return C.PQresultStatus(r) == C.PGRES_COMMAND_OK &&
+		C.PQstatus(d.conn) == C.CONNECTION_OK &&
+		C.PQtransactionStatus(d.conn) == C.PQTRANS_IDLE
+}
+
+func (d *db) commitExplicit() (txCommitOutcome, string) {
+	if d == nil || d.conn == nil || C.PQstatus(d.conn) != C.CONNECTION_OK {
+		return txCommitUncertain, "08006"
+	}
+	s := C.CString("COMMIT")
+	defer C.free(unsafe.Pointer(s))
+	r := C.PQexec(d.conn, s)
+	if r == nil {
+		return txCommitUncertain, "08006"
+	}
+	defer C.PQclear(r)
+	connOK := C.PQstatus(d.conn) == C.CONNECTION_OK
+	txIdle := C.PQtransactionStatus(d.conn) == C.PQTRANS_IDLE
+	st := C.PQresultStatus(r)
+	cmdOK := st == C.PGRES_COMMAND_OK
+	cmdTag := ""
+	if cmdOK {
+		cmdTag = C.GoString(C.PQcmdStatus(r))
+	}
+	sqlstate := ""
+	if !cmdOK {
+		sqlstate = C.GoString(C.state(r))
+	}
+	outcome := classifyCommitResult(connOK, txIdle, cmdOK, cmdTag, sqlstate)
+	if outcome == txCommitConfirmed {
+		return txCommitConfirmed, ""
+	}
+	errMsg := strings.Split(C.GoString(C.PQresultErrorMessage(r)), "\n")[0]
+	if errMsg == "" {
+		errMsg = strings.TrimSpace(cmdTag)
+	}
+	if sqlstate != "" {
+		log.Printf("PostgreSQL COMMIT %s %s (outcome=%d)", sqlstate, errMsg, outcome)
+	} else if errMsg != "" {
+		log.Printf("PostgreSQL COMMIT %s (outcome=%d)", errMsg, outcome)
+	}
+	return outcome, sqlstate
+}
 
 func iconvDecodeToUTF8(enc string, raw []byte) (string, int) {
 	if len(raw) == 0 {

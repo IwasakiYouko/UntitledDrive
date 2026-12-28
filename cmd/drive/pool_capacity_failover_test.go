@@ -1973,3 +1973,220 @@ func TestMultiPoolSnapshotRestoreRollbackAndRetry(t *testing.T) {
 		}
 	})
 }
+
+func TestRestoreCommitOutcomeClassificationAndUncertainPreservation(t *testing.T) {
+	// 1. Verify 4-state commit result classification matrix.
+	for _, tc := range []struct {
+		name           string
+		connOK, txIdle bool
+		cmdOK          bool
+		cmdTag, state  string
+		want           txCommitOutcome
+	}{
+		{"confirmed_commit", true, true, true, "COMMIT", "", txCommitConfirmed},
+		{"command_ok_rollback_tag", true, true, true, "ROLLBACK", "", txCommitRolledBack},
+		{"definite_sql_rollback_23505", true, true, false, "", "23505", txCommitRolledBack},
+		{"definite_sql_rollback_40001", true, true, false, "", "40001", txCommitRolledBack},
+		{"connection_bad_uncertain", false, false, false, "", "", txCommitUncertain},
+		{"sqlstate_08006_uncertain", true, true, false, "", "08006", txCommitUncertain},
+		{"sqlstate_57P01_uncertain", true, true, false, "", "57P01", txCommitUncertain},
+		{"sqlstate_57014_timeout_uncertain", true, true, false, "", "57014", txCommitUncertain},
+		{"sqlstate_XX000_uncertain", true, true, false, "", "XX000", txCommitUncertain},
+		{"non_idle_cmd_ok_uncertain", true, false, true, "COMMIT", "", txCommitUncertain},
+		{"non_idle_tx_uncertain", true, false, false, "", "23505", txCommitUncertain},
+		{"empty_sqlstate_uncertain", true, true, false, "", "", txCommitUncertain},
+	} {
+		if got := classifyCommitResult(tc.connOK, tc.txIdle, tc.cmdOK, tc.cmdTag, tc.state); got != tc.want {
+			t.Fatalf("%s: classifyCommitResult got %d want %d", tc.name, got, tc.want)
+		}
+	}
+
+	root, d := setupDriveFixture(t)
+	superCookie := seedUserSession(d, "cu-sup", "superadmin", 64<<20)
+	srcStateDir := filepath.Join(root, "postgres", "state")
+	keyBytes, err := os.ReadFile(filepath.Join(srcStateDir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	backupDir := filepath.Join(root, "commit-uncertain-backups")
+	if err := os.MkdirAll(backupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(backupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRIVE_STATE", srcStateDir)
+	t.Setenv("DRIVE_BACKUP", backupDir)
+
+	payload := []byte("commit-uncertain-must-preserve-this-blob")
+	body, ct := multipartBody(t, "", "keep.bin", payload)
+	up := callDrive("POST", "/api/v1/files", superCookie, body, map[string]string{"Content-Type": ct})
+	if up.Code != 200 {
+		t.Fatalf("upload keep.bin: %d %s", up.Code, up.Body.String())
+	}
+	blobRow := d.one("select blob,hash from tree where id=$1", decodeJSON(t, up).s("id"))
+	avBuf, avCT := makeAssetMultipart(t, "file", "av.png", makePNGWithText(t, 32, 32, ""))
+	if r := callDrive("PUT", "/api/v1/me/avatar", superCookie, avBuf, map[string]string{"Content-Type": avCT}); r.Code != 200 {
+		t.Fatalf("upload avatar: %d %s", r.Code, r.Body.String())
+	}
+	avatarID := d.one("select avatar_id from users where id='cu-sup'").s("avatar_id")
+
+	d.rows("BEGIN ISOLATION LEVEL REPEATABLE READ")
+	d.snapshot("snapcu")
+	d.rows("COMMIT")
+
+	prepTarget := func(t *testing.T, dbName string) (string, string, *os.Root) {
+		t.Helper()
+		d.rows("create database " + dbName)
+		stDir := filepath.Join(root, dbName+"-state")
+		bkDir := filepath.Join(root, dbName+"-bulk")
+		for _, p := range []string{stDir, bkDir} {
+			if err := os.MkdirAll(p, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		kPath := filepath.Join(stDir, "master.key")
+		if err := os.WriteFile(kPath, keyBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(kPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("DRIVE_PG_DATABASE", dbName)
+		t.Setenv("DRIVE_STATE", stDir)
+		r, err := os.OpenRoot(bkDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bulk = r
+		runStartupBootstrap(stDir)
+		return stDir, bkDir, r
+	}
+
+	// 2. Pre-commit failure where ROLLBACK fails on a broken/closed connection MUST NOT treat disconnect as explicit rollback
+	// and MUST NOT delete newly installed files; meanwhile definite server-side COMMIT rollback MUST clean up and stay retriable.
+	t.Run("abnormal_rollback_preserves_and_explicit_commit_rollback_retries", func(t *testing.T) {
+		savedBulk, savedBox, savedTok := bulk, box, token
+		savedBefore, savedCommit, savedRollback := beforeMaintenanceCommit, maintenanceCommitFn, maintenanceRollbackFn
+		defer func() {
+			clearObservedDefaultMount()
+			bulk, box, token = savedBulk, savedBox, savedTok
+			beforeMaintenanceCommit, maintenanceCommitFn, maintenanceRollbackFn = savedBefore, savedCommit, savedRollback
+		}()
+		_, bkDir, r := prepTarget(t, "snap_cu_abn")
+		defer r.Close()
+		defDir := filepath.Join(bkDir, "default")
+		blobPath := filepath.Join(defDir, blobRow.s("blob"))
+		avPath := filepath.Join(defDir, "avatars", avatarID+".png")
+
+		// 2a. Pre-commit failure + broken connection during ROLLBACK -> files preserved, DB rolled back on close.
+		beforeMaintenanceCommit = func() { fail(503, "database", "simulated pre-commit drop") }
+		maintenanceRollbackFn = func(conn *db) bool {
+			conn.close()
+			return conn.rollbackExplicit()
+		}
+		if p, ok := catchProblem(func() {
+			maintenance([]string{"dr", "restore", "snapcu", "--yes"})
+		}); !ok || p.status != 503 || p.code != "database" {
+			t.Fatalf("expected 503 database on pre-commit drop, got ok=%v problem=%+v", ok, p)
+		}
+		beforeMaintenanceCommit = nil
+		maintenanceRollbackFn = savedRollback
+
+		dChk := connect()
+		defer dChk.close()
+		if dChk.one("select id from users limit 1") != nil || dChk.one("select id from blobs limit 1") != nil {
+			t.Fatal("pre-commit disconnect must not commit DB metadata")
+		}
+		if _, err := os.Stat(blobPath); err != nil {
+			t.Fatalf("unconfirmed rollback on abnormal connection must preserve installed blob: %v", err)
+		}
+		if _, err := os.Stat(avPath); err != nil {
+			t.Fatalf("unconfirmed rollback on abnormal connection must preserve installed avatar: %v", err)
+		}
+		// Operator cleans preserved unreferenced files before next test step.
+		_ = os.Remove(blobPath)
+		_ = os.Remove(avPath)
+		_ = os.Remove(filepath.Join(defDir, "avatars"))
+
+		// 2b. Definite server-side COMMIT rollback (e.g. SQLSTATE 40001 on live idle connection) -> cleans newly created files AND allows clean retry.
+		maintenanceCommitFn = func(conn *db) (txCommitOutcome, string) {
+			if !conn.rollbackExplicit() {
+				t.Fatal("expected explicit rollback on live connection")
+			}
+			return txCommitRolledBack, "40001"
+		}
+		if p, ok := catchProblem(func() {
+			maintenance([]string{"dr", "restore", "snapcu", "--yes"})
+		}); !ok || p.status != 409 || p.code != "conflict" {
+			t.Fatalf("definite COMMIT rollback 40001 must fail 409 conflict, got ok=%v problem=%+v", ok, p)
+		}
+		maintenanceCommitFn = savedCommit
+
+		if dChk.one("select id from users limit 1") != nil || dChk.one("select id from blobs limit 1") != nil {
+			t.Fatal("definite COMMIT rollback must leave DB empty")
+		}
+		for _, gone := range []string{blobPath, avPath, filepath.Join(defDir, "avatars")} {
+			if _, err := os.Stat(gone); !os.IsNotExist(err) {
+				t.Fatalf("definite COMMIT rollback must remove newly created path %s, err=%v", gone, err)
+			}
+		}
+		// Immediate retry succeeds cleanly.
+		maintenance([]string{"dr", "restore", "snapcu", "--yes"})
+		if !dChk.verifyBlob("default", blobRow.s("blob"), blobRow.s("hash"), int64(len(payload))) {
+			t.Fatal("retried restore after definite COMMIT rollback failed verifyBlob")
+		}
+	})
+
+	// 3. PostgreSQL actually COMMITTED, but client lost reply (txCommitUncertain):
+	// MUST return 503 commit_uncertain AND preserve ALL restored files so committed DB metadata stays 100% consistent and passes fsck.
+	t.Run("committed_on_server_but_reply_lost_preserves_files", func(t *testing.T) {
+		savedBulk, savedBox, savedTok := bulk, box, token
+		savedBefore, savedCommit, savedRollback := beforeMaintenanceCommit, maintenanceCommitFn, maintenanceRollbackFn
+		defer func() {
+			clearObservedDefaultMount()
+			bulk, box, token = savedBulk, savedBox, savedTok
+			beforeMaintenanceCommit, maintenanceCommitFn, maintenanceRollbackFn = savedBefore, savedCommit, savedRollback
+		}()
+		stDir, bkDir, r := prepTarget(t, "snap_cu_lost")
+		defer r.Close()
+		defDir := filepath.Join(bkDir, "default")
+		blobPath := filepath.Join(defDir, blobRow.s("blob"))
+		avPath := filepath.Join(defDir, "avatars", avatarID+".png")
+
+		maintenanceCommitFn = func(conn *db) (txCommitOutcome, string) {
+			out, _ := conn.commitExplicit()
+			if out != txCommitConfirmed {
+				t.Fatalf("expected server COMMIT to succeed in simulation, got %d", out)
+			}
+			// Simulate client losing receipt after server committed.
+			return txCommitUncertain, "08006"
+		}
+		if p, ok := catchProblem(func() {
+			maintenance([]string{"dr", "restore", "snapcu", "--yes"})
+		}); !ok || p.status != 503 || p.code != "commit_uncertain" {
+			t.Fatalf("uncertain COMMIT must fail 503 commit_uncertain, got ok=%v problem=%+v", ok, p)
+		}
+		maintenanceCommitFn = savedCommit
+
+		dChk := connect()
+		defer dChk.close()
+		if dChk.one("select id from users where id='cu-sup'") == nil || dChk.one("select id from blobs where id=$1", blobRow.s("blob")) == nil {
+			t.Fatal("server-committed metadata must be visible after lost COMMIT receipt")
+		}
+		if _, err := os.Stat(blobPath); err != nil {
+			t.Fatalf("commit_uncertain MUST NEVER delete server-referenced blob file: %v", err)
+		}
+		if _, err := os.Stat(avPath); err != nil {
+			t.Fatalf("commit_uncertain MUST NEVER delete server-referenced avatar file: %v", err)
+		}
+		if !dChk.verifyBlob("default", blobRow.s("blob"), blobRow.s("hash"), int64(len(payload))) {
+			t.Fatal("preserved blob must pass verifyBlob after commit_uncertain")
+		}
+		if p, ok := catchProblem(func() {
+			fsckReadOnlyCLI(stDir, []string{"--pool", "default"})
+		}); ok {
+			t.Fatalf("fsck --pool default must pass when server committed and files were preserved, got %+v", p)
+		}
+	})
+}

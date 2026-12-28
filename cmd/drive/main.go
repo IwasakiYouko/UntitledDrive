@@ -225,19 +225,30 @@ func requireExistingMasterKeyForDR(dir string, args []string) {
 func runStartupBootstrap(dir string) {
 	d := connect()
 	var createdMasterKey, createdDefaultPool bool
-	committed := false
+	outcome := txCommitNotAttempted
 	defer func() {
-		if !committed {
-			func() {
-				defer func() { _ = recover() }()
-				d.rows("ROLLBACK")
-			}()
+		cleanNew := func() {
 			if createdDefaultPool {
 				_ = bulk.Remove("default/.drive")
 				_ = bulk.Remove("default")
 			}
 			if createdMasterKey {
 				_ = os.Remove(filepath.Join(dir, "master.key"))
+			}
+		}
+		switch outcome {
+		case txCommitConfirmed:
+		case txCommitNotAttempted:
+			if d.rollbackExplicit() {
+				cleanNew()
+			} else if createdDefaultPool || createdMasterKey {
+				log.Printf("WARNING startup bootstrap rollback unconfirmed on abnormal connection; preserving newly created bootstrap files")
+			}
+		case txCommitRolledBack:
+			cleanNew()
+		case txCommitUncertain:
+			if createdDefaultPool || createdMasterKey {
+				log.Printf("WARNING startup bootstrap commit outcome uncertain; preserving newly created bootstrap files")
 			}
 		}
 		d.close()
@@ -323,10 +334,22 @@ func runStartupBootstrap(dir string) {
 		token = id()
 		log.Print("setup token ", token)
 	}
-	d.rows("COMMIT")
-	committed = true
-	d.observeLocalPoolsAtStartup()
-	d.flushNotifications()
+	outcome = txCommitUncertain
+	var sqlstate string
+	outcome, sqlstate = d.commitExplicit()
+	switch outcome {
+	case txCommitConfirmed:
+		d.observeLocalPoolsAtStartup()
+		d.flushNotifications()
+	case txCommitRolledBack:
+		if sqlstate == "23505" || sqlstate == "23503" || sqlstate == "40001" || sqlstate == "40P01" {
+			conflict()
+		}
+		fail(503, "database", "启动初始化事务已明确回滚")
+	default:
+		outcome = txCommitUncertain
+		fail(503, "commit_uncertain", "启动初始化数据库提交结果不明，已保留本次创建的密钥与哨兵目录")
+	}
 }
 
 type request struct {

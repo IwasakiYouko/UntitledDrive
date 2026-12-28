@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path"
 	"path/filepath"
@@ -133,22 +134,38 @@ func fsckReadOnlyCLI(stateDir string, args []string) {
 	d.runFsck(*pool)
 }
 
-var beforeMaintenanceCommit func()
+var (
+	beforeMaintenanceCommit func()
+	maintenanceCommitFn     = func(d *db) (txCommitOutcome, string) { return d.commitExplicit() }
+	maintenanceRollbackFn   = func(d *db) bool { return d.rollbackExplicit() }
+)
 
 func maintenance(args []string) {
 	d := connect()
-	committed := false
+	outcome := txCommitNotAttempted
 	var c *request
 	defer func() {
-		if !committed {
-			func() {
-				defer func() { _ = recover() }()
-				d.rows("rollback")
-			}()
+		switch outcome {
+		case txCommitConfirmed:
+		case txCommitNotAttempted:
+			if maintenanceRollbackFn(d) {
+				if c != nil {
+					for i := len(c.rollback) - 1; i >= 0; i-- {
+						c.rollback[i]()
+					}
+				}
+			} else if c != nil && len(c.rollback) > 0 {
+				log.Printf("WARNING maintenance rollback unconfirmed on abnormal connection; preserving newly installed files on disk for operator verification")
+			}
+		case txCommitRolledBack:
 			if c != nil {
 				for i := len(c.rollback) - 1; i >= 0; i-- {
 					c.rollback[i]()
 				}
+			}
+		case txCommitUncertain:
+			if c != nil && len(c.rollback) > 0 {
+				log.Printf("WARNING maintenance commit outcome uncertain; preserving newly installed files on disk (verify database state and run drive fsck --pool default)")
 			}
 		}
 		d.close()
@@ -231,10 +248,26 @@ func maintenance(args []string) {
 	if beforeMaintenanceCommit != nil {
 		beforeMaintenanceCommit()
 	}
-	d.rows("commit")
-	committed = true
-	c.rollback = nil
-	fmt.Println(output)
+	outcome = txCommitUncertain
+	var sqlstate string
+	outcome, sqlstate = maintenanceCommitFn(d)
+	switch outcome {
+	case txCommitConfirmed:
+		c.rollback = nil
+		fmt.Println(output)
+	case txCommitRolledBack:
+		switch sqlstate {
+		case "23505", "23503", "40001", "40P01":
+			conflict()
+		case "23514", "22P02", "22003":
+			bad()
+		default:
+			fail(503, "database", "事务已明确回滚，已清理本次新建文件，修复后可重试")
+		}
+	default:
+		outcome = txCommitUncertain
+		fail(503, "commit_uncertain", "数据库提交结果不明，已保留本次写入磁盘的文件以防误删，请先核查数据库状态并执行 drive fsck --pool default")
+	}
 }
 func (c *request) importFiles(args []string) {
 	f := flag.NewFlagSet("import", flag.ExitOnError)
