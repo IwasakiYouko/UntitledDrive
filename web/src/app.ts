@@ -96,35 +96,85 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  const scopeSelect=select('scope',{'':'全部|All|すべて',[parent||'-']:'此文件夹|This folder|このフォルダ'},scope)
  const searchPath=(q:string)=>'search/'+id(q)+(scopeSelect.value?'/'+id(scopeSelect.value):'')
  const searchBox=h('form','search',search,!!parent&&scopeSelect),suggest=div();suggest.classList.add('suggest');searchBox.append(suggest)
- let timer=0,version=0,suggestCtrl:AbortController|null=null
- signal.addEventListener('abort',()=>{clearTimeout(timer);suggestCtrl?.abort();suggestCtrl=null})
+ let timer=0,version=0,suggestCtrl:AbortController|null=null,lastSuggestKey=scopeSelect.value+'\0'+search.value.trim()
+ const cancelPendingSuggest=(clearList=false)=>{
+  const hadPending=Boolean(timer||suggestCtrl)
+  version++
+  if(timer){clearTimeout(timer);timer=0}
+  if(suggestCtrl){suggestCtrl.abort();suggestCtrl=null}
+  if(clearList||hadPending)lastSuggestKey=''
+  if(clearList)suggest.replaceChildren()
+ }
+ signal.addEventListener('abort',()=>cancelPendingSuggest())
+ const appIme=trackIme(window,signal)
  const searchIme=trackIme(searchBox,signal)
- const runSuggest=()=>{
- const v=++version,q=search.value.trim()
- clearTimeout(timer);suggestCtrl?.abort();suggestCtrl=null;suggest.replaceChildren()
- if(q)timer=window.setTimeout(async()=>{
- if(signal.aborted||v!==version)return
- const ctrl=new AbortController()
- suggestCtrl=ctrl
- try{const r=await files(scopeSelect.value,{q},ctrl.signal);if(!signal.aborted&&!ctrl.signal.aborted&&v===version){const warn=(r.incomplete||r.timedOut)?h('small','muted suggestWarn',t('搜索超时，结果可能不完整|Search timed out; results may be incomplete|検索タイムアウト：結果が不完全な可能性があります')):null;if(warn)warn.setAttribute('role','status');suggest.replaceChildren(...(warn?[warn]:[]),...r.items.slice(0,8).map((x:Entry)=>{const loc=entryLocation(x);const b=link('',x.kind==='folder'?'files/'+id(x.id):searchPath(x.name),'suggestItem');b.title=x.name+' — '+loc;b.append(h('span','ellipsis',x.name),h('small','muted ellipsis',loc));return b}),link('查看全部结果|All results|すべて表示',searchPath(q)))}}catch(e){if(!signal.aborted&&!ctrl.signal.aborted&&!(e instanceof DOMException&&e.name==='AbortError'))fail(e)}
- },300)
+ const runSuggest=(force=false)=>{
+  const q=search.value.trim(),key=scopeSelect.value+'\0'+q
+  if(!force&&key===lastSuggestKey)return
+  lastSuggestKey=key
+  const v=++version
+  if(timer){clearTimeout(timer);timer=0}
+  if(suggestCtrl){suggestCtrl.abort();suggestCtrl=null}
+  suggest.replaceChildren()
+  if(q)timer=window.setTimeout(async()=>{
+   if(signal.aborted||v!==version)return
+   timer=0
+   const ctrl=new AbortController()
+   suggestCtrl=ctrl
+   try{
+    const r=await files(scopeSelect.value,{q},ctrl.signal)
+    if(!signal.aborted&&!ctrl.signal.aborted&&v===version){
+     const warn=(r.incomplete||r.timedOut)?h('small','muted suggestWarn',t('搜索超时，结果可能不完整|Search timed out; results may be incomplete|検索タイムアウト：結果が不完全な可能性があります')):null
+     if(warn)warn.setAttribute('role','status')
+     suggest.replaceChildren(...(warn?[warn]:[]),...r.items.slice(0,8).map((x:Entry)=>{const loc=entryLocation(x);const b=link('',x.kind==='folder'?'files/'+id(x.id):searchPath(x.name),'suggestItem');b.title=x.name+' — '+loc;b.append(h('span','ellipsis',x.name),h('small','muted ellipsis',loc));return b}),link('查看全部结果|All results|すべて表示',searchPath(q)))
+    }
+   }catch(e){
+    if(!signal.aborted&&!ctrl.signal.aborted){
+     if(v===version)lastSuggestKey=''
+     if(!(e instanceof DOMException&&e.name==='AbortError'))fail(e)
+    }
+   }finally{
+    if(suggestCtrl===ctrl)suggestCtrl=null
+   }
+  },300)
  }
- searchBox.onsubmit=e=>{e.preventDefault();if(searchIme.guard())return;if(search.value.trim())go(searchPath(search.value.trim()))}
+ searchBox.onsubmit=e=>{
+  e.preventDefault()
+  if(searchIme.guard())return
+  const q=search.value.trim()
+  if(!q)return
+  cancelPendingSuggest(true)
+  go(searchPath(q))
+ }
+ search.addEventListener('compositionstart',()=>{cancelPendingSuggest()},{signal})
  search.addEventListener('compositionend',()=>{runSuggest()},{signal})
- search.oninput=ev=>{if(searchIme.active||(ev instanceof InputEvent&&ev.isComposing))return;runSuggest()}
- scopeSelect.onchange=()=>runSuggest()
+ search.oninput=ev=>{if(searchIme.active||(ev instanceof InputEvent&&ev.isComposing)){cancelPendingSuggest();return}runSuggest()}
+ scopeSelect.onchange=()=>{if(!searchIme.active)runSuggest()}
  searchBox.onkeydown=e=>{
- if(searchIme.guard(e)){if(e.key==='Enter')e.preventDefault();return}
- if(!searchIme.active&&!imeEvent(e))searchIme.clearRecent()
- if(e.key==='ArrowDown'||e.key==='ArrowUp'){
- const choices=[search,...suggest.querySelectorAll('button')]
- const index=choices.indexOf(document.activeElement as HTMLInputElement)
- choices[(index+(e.key==='ArrowDown'?1:-1)+choices.length)%choices.length].focus()
- e.preventDefault()
+  if(e.key==='Enter'||e.key==='ArrowDown'||e.key==='ArrowUp'){
+   if(searchIme.guard(e)){if(e.key==='Enter')e.preventDefault();return}
+  }else if(!searchIme.active&&!imeEvent(e)){
+   searchIme.clearRecent()
+  }
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+   const choices=[search,...suggest.querySelectorAll('button')]
+   const index=choices.indexOf(document.activeElement as HTMLInputElement)
+   choices[(index+(e.key==='ArrowDown'?1:-1)+choices.length)%choices.length].focus()
+   e.preventDefault()
+  }
  }
+ search.onkeydown=e=>{
+  if(e.key==='Escape'||(e.code==='Escape'&&imeEvent(e))){
+   if(searchIme.guard(e)){
+    if(e.key==='Escape')e.preventDefault()
+    e.stopPropagation()
+    return
+   }
+   cancelPendingSuggest(true)
+   search.blur()
+  }
  }
- search.onkeydown=e=>{if(e.key==='Escape'){if(searchIme.guard(e)){e.preventDefault();return}suggest.replaceChildren();search.blur()}}
- window.addEventListener('keydown',e=>{if(!imeEvent(e)&&(e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();search.focus()}},{signal})
+ window.addEventListener('keydown',e=>{if(!appIme.guard(e)&&!document.querySelector('dialog[open]')&&(e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();search.focus()}},{signal})
  const userMenu=()=>modal(sections.settings,logo(),row(userAvatar(me,'avatarLg'),hint(me.displayName||me.username)),appearance(),link(sections.settings,'settings'),link(pages.about,'about'),manager&&link(management,'admin/dashboard'),btn(logout,async()=>{
   await post('/logout')
   notifSync.broadcastLogout(uid)
@@ -209,6 +259,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   if(ev.target instanceof Element&&ev.target.closest('button')&&nav.classList.contains('open'))setNavOpen(false)
  },{signal})
  window.addEventListener('keydown',ev=>{
+  if(appIme.guard(ev))return
   if(ev.key==='Escape'&&nav.classList.contains('open')&&!document.querySelector('dialog[open]')){
    ev.preventDefault()
    setNavOpen(false,true)

@@ -1305,13 +1305,17 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  draw()
  }
  const applyFilter=()=>{
+  if(filter.value===filterText)return
   apply()
   if(filter.isConnected&&document.activeElement!==filter)filter.focus({preventScroll:true})
  }
  filter.addEventListener('compositionend',()=>{applyFilter()},{signal})
  filter.addEventListener('keydown',ev=>{
-  if(ev.key==='Escape'){
-   if(filterIme.guard(ev))ev.preventDefault()
+  if(ev.key==='Escape'||(ev.code==='Escape'&&imeEvent(ev))){
+   if(filterIme.guard(ev)){
+    if(ev.key==='Escape')ev.preventDefault()
+    ev.stopPropagation()
+   }
   }else if(!filterIme.active&&!imeEvent(ev)){
    filterIme.clearRecent()
   }

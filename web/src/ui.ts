@@ -228,6 +228,7 @@ export function trackIme(el:EventTarget,signal?:AbortSignal){
  const opts:AddEventListenerOptions=signal?{capture:true,signal}:{capture:true}
  el.addEventListener('compositionstart',()=>{active=true},opts)
  el.addEventListener('compositionend',()=>{active=false;endedAt=Date.now()},opts)
+ el.addEventListener('blur',()=>{if(active)active=false},opts)
  return {
   get active(){return active},
   guard(e?:KeyboardEvent){
@@ -244,6 +245,9 @@ export function form(label:string,submit:(v:Data)=>unknown,...kids:Child[]){
  errActions.hidden=true
  const f=h('form','stack',...kids,err,errActions,b)
  const ime=trackIme(f)
+ f.addEventListener('click',ev=>{
+  if(ev.target instanceof Element&&ev.target.closest('button:not([type]),button[type="submit"],input[type="submit"]'))ime.clearRecent()
+ },true)
  f.addEventListener('keydown',ev=>{
   if(ev.key==='Enter'){
    if(ime.guard(ev))ev.preventDefault()
@@ -252,7 +256,7 @@ export function form(label:string,submit:(v:Data)=>unknown,...kids:Child[]){
   }
  })
  f.onsubmit=async ev=>{
- ev.preventDefault();if(b.disabled||ime.active)return
+ ev.preventDefault();if(b.disabled||ime.guard())return
  const v:Data={}
  for(const el of f.elements){
  if(!(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement)||!el.name||el.disabled||el instanceof HTMLInputElement&&el.type==='radio'&&!el.checked)continue
@@ -280,16 +284,31 @@ export function modal(label:string,...kids:Child[]){
  d.setAttribute('aria-labelledby',heading.id)
  d.append(row(heading,btn('×',()=>d.close(),'end icon',closeText)),...kids.filter((k):k is Node|string=>!!k))
  const ime=trackIme(d)
- let escBlockedUntil=0
+ let escBlocked=false,escBlockedUntil=0
  d.addEventListener('keydown',ev=>{
-  if(ev.key==='Escape'){
-   if(ime.guard(ev)){escBlockedUntil=Date.now()+120;ev.preventDefault()}
+  if(ev.key==='Escape'||(ev.code==='Escape'&&imeEvent(ev))){
+   if(ime.guard(ev)){
+    escBlocked=true
+    escBlockedUntil=Date.now()+300
+    if(ev.key==='Escape'){ev.preventDefault();ev.stopPropagation()}
+   }else{
+    escBlocked=false
+    escBlockedUntil=0
+   }
   }else if(!ime.active&&!imeEvent(ev)){
    ime.clearRecent()
+   escBlocked=false
+   escBlockedUntil=0
+  }
+ },true)
+ d.addEventListener('keyup',ev=>{
+  if((ev.key==='Escape'||ev.code==='Escape')&&escBlocked){
+   escBlocked=false
+   escBlockedUntil=Math.max(escBlockedUntil,Date.now()+80)
   }
  },true)
  d.addEventListener('cancel',ev=>{
-  if(ime.guard()||Date.now()<escBlockedUntil)ev.preventDefault()
+  if(ime.guard()||escBlocked||Date.now()<escBlockedUntil)ev.preventDefault()
  })
  d.onclose=()=>{d.remove();if(d.dataset.customFocus!=='1'&&opener?.isConnected)opener.focus({preventScroll:true})}
  document.body.append(d);d.showModal();return d
