@@ -287,7 +287,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const isMobile=()=>matchMedia('(max-width:639px)').matches
  let pressTimer=0,pressX=0,pressY=0,pressActive=false,pressEl:HTMLElement|null=null
  let pressPointerId:number|null=null,longPressPointerId:number|null=null,longPressId=''
- let suppressClickId='',suppressClickUntil=0,multiOriginId='',touchMode=false
+ let suppressClickId='',suppressClickUntil=0,multiOriginId='',touchMode=false,selectMode=false
+ const isSelecting=()=>selectMode||selected.size>0
  const clearSuppressedClick=()=>{suppressClickId='';suppressClickUntil=0}
  const cancelPress=()=>{
   if(pressTimer){clearTimeout(pressTimer);pressTimer=0}
@@ -312,21 +313,31 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   targetEl?.focus(preventScroll?{preventScroll:true}:undefined)
  }
  const announce=(text:string)=>{live.textContent='';queueMicrotask(()=>{live.textContent=text})}
+ const enterSelectBtn=btn('多选|Select|選択',()=>{
+  if(!visible.length)return
+  selectMode=true
+  announce(t('已进入多选模式，点选项目进行选择，点取消或按 Esc 退出|Entered selection mode. Tap items to select; tap Cancel or press Escape to exit.|複数選択モードに入りました。項目をタップして選択、キャンセルまたは Esc で終了します。'))
+  draw()
+  tools.querySelector<HTMLElement>('.exitSelect')?.focus({preventScroll:true})
+ },'outline enterSelect','多选：进入批量选择模式|Select: enter multi-select mode|選択：複数選択モードに入る')
  const exitMultiSelect=(restoreId?:string)=>{
+  const hadExplicit=selectMode&&!selected.size&&!restoreId
   const targetId=restoreId||focus?.id||multiOriginId||[...selected][0]?.id||''
-  selected.clear();multiOriginId=''
+  selectMode=false;selected.clear();multiOriginId=''
   announce(t('已退出多选|Exited selection|選択を終了しました'))
   draw()
-  if(targetId)focusEntry(targetId)
+  if(hadExplicit&&enterSelectBtn.isConnected&&!enterSelectBtn.hidden){enterSelectBtn.focus({preventScroll:true});return}
+  if(targetId)focusEntry(targetId,'name',true)
+  else if(enterSelectBtn.isConnected&&!enterSelectBtn.hidden)enterSelectBtn.focus({preventScroll:true})
  }
  const toggleSelection=(x:Entry,i:number,focusKind:'name'|'check'='name')=>{
   if(selected.has(x))selected.delete(x)
   else{if(!selected.size)multiOriginId=x.id;selected.add(x)}
   focus=x;anchor=i
-  if(!selected.size){exitMultiSelect(x.id);return}
+  if(!selected.size&&!selectMode){exitMultiSelect(x.id);return}
   announce(selected.size+' '+t('项已选|selected|件選択中'))
   draw()
-  focusEntry(x.id,focusKind)
+  focusEntry(x.id,focusKind,true)
  }
  const wrapCheck=(cb:HTMLInputElement)=>{
   cb.className='checkInput'
@@ -390,12 +401,25 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  return out
  }
  function menu(x:Entry,opener?:HTMLElement|null){
+ let focusAfterClose:'check'|'name'|null=null
  const d=modal(detail,h('strong','wrap',x.name))
  d.addEventListener('close',()=>{
-  if(opener?.isConnected)opener.focus()
-  else if(document.activeElement===document.body)focusEntry(x.id)
+  if(focusAfterClose){focusEntry(x.id,focusAfterClose,true);return}
+  if(opener?.isConnected)opener.focus({preventScroll:true})
+  else if(document.activeElement===document.body)focusEntry(x.id,'name',true)
  })
- for(const b of actions([x],true)){b.addEventListener('click',()=>d.close(),{capture:true});d.append(b)}
+ const rowIdx=visible.indexOf(x)
+ const picked=selected.has(x)
+ const selectItemBtn=btn(picked?'取消选择|Deselect item|選択を解除':'选择此项|Select item|この項目を選択',()=>{
+  if(rowIdx<0)return
+  if(!picked)selectMode=true
+  focusAfterClose=(!picked||selectMode||selected.size>1)?'check':'name'
+  toggleSelection(x,rowIdx,focusAfterClose)
+ },'outline')
+ const listBtns=actions([x],true)
+ const insertAt=!trash&&listBtns.length?1:0
+ listBtns.splice(insertAt,0,selectItemBtn)
+ for(const b of listBtns){b.addEventListener('click',()=>d.close(),{capture:true});d.append(b)}
  }
  function icon(x:Entry){
  const kind=category(x)
@@ -426,7 +450,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  modal('列设置|Columns|列の設定',hint('始终显示名称和操作|Name and actions are always visible|名前と操作は常に表示'),box,btn('恢复默认|Reset|初期化',()=>{chosen=defaults.slice();update()}))
  }
  function draw(){
- const target=focus,selecting=selected.size>0
+ const target=focus,selecting=isSelecting()
  pane.hidden=!inspect
  pane.replaceChildren(row(title(detail),btn('×',()=>{inspect=false;draw();if(focus)focusEntry(focus.id)},'end icon',closeText)),...(target?[h('div','sample',icon(target)),h('h3','wrap',target.name),row(...actions([target])),facts({size:target.kind==='file'?target.size:null,updatedAt:target.updatedAt,createdAt:target.createdAt,permission:target.permission}),...(!trash?[row(...(target.kind==='file'?[btn(labels.versions,()=>versions(target),'outline')]:[]),btn(activityLabel,()=>openActivity(target),'outline'))]:[])]:[hint('选择一个项目查看详情|Select an item to see details|項目を選択してください')]))
  area.classList.toggle('selecting',selecting)
@@ -435,19 +459,36 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   tools.setAttribute('role','toolbar')
   tools.setAttribute('aria-label',t('批量操作|Batch actions|一括操作'))
   const allSelected=!!visible.length&&selected.size===visible.length
-  const exitBtn=btn('× '+selected.size+' '+t('项|selected|件'),()=>exitMultiSelect(),'outline exitSelect','退出多选|Exit selection|選択を終了')
+  const exitBtn=btn('取消|Cancel|キャンセル',()=>exitMultiSelect(),'outline exitSelect','取消并退出多选|Cancel and exit selection|キャンセルして選択を終了')
+  const countLabel=lang()==='en'?`${selected.size} selected`:lang()==='ja'?`${selected.size} 件選択`:`已选 ${selected.size} 项`
+  const countChip=h('span','selectCount',countLabel)
   const allBtn=btn(allSelected?'取消全选|Deselect all|選択解除':'全选|Select all|すべて選択',()=>{
-   if(allSelected){exitMultiSelect();return}
+   if(allSelected){
+    if(selectMode){
+     selected.clear();multiOriginId=''
+     announce(t('已取消全选，当前已选 0 项|Deselected all, 0 selected|すべて解除しました（0 件選択）'))
+     draw()
+     tools.querySelector<HTMLButtonElement>('.selectAll')?.focus({preventScroll:true})
+     return
+    }
+    exitMultiSelect();return
+   }
    if(!multiOriginId&&visible.length)multiOriginId=focus?.id||visible[0].id
    visible.forEach(x=>selected.add(x))
    announce(selected.size+' '+t('项已选|selected|件選択中'))
    draw()
-   tools.querySelector<HTMLButtonElement>('.selectAll')?.focus()
-  },'selectAll')
-  tools.replaceChildren(exitBtn,allBtn,...actions([...selected]))
+   tools.querySelector<HTMLButtonElement>('.selectAll')?.focus({preventScroll:true})
+  },'outline selectAll')
+  const bodyItems=selected.size
+   ?actions([...selected])
+   :[h('span','muted selectHint',t('点选项目进行选择|Tap items to select|項目をタップして選択'))]
+  tools.replaceChildren(exitBtn,countChip,allBtn,...bodyItems)
  }else{
   tools.removeAttribute('role');tools.removeAttribute('aria-label')
-  if(!(tools.childElementCount===1&&tools.firstElementChild===filter))tools.replaceChildren(filter)
+  enterSelectBtn.hidden=!visible.length
+  enterSelectBtn.disabled=!visible.length
+  enterSelectBtn.setAttribute('aria-pressed','false')
+  if(!(tools.childElementCount===2&&tools.firstElementChild===filter&&tools.lastElementChild===enterSelectBtn))tools.replaceChildren(filter,enterSelectBtn)
  }
  const all=input('all','checkbox');all.checked=!!visible.length&&selected.size===visible.length;all.indeterminate=!!selected.size&&!all.checked
  all.setAttribute('aria-label',t('全选|Select all|すべて選択'))
@@ -465,22 +506,27 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const column=(k:string,x:Entry)=>k==='size'?x.kind==='folder'?'—':size(x.size):k==='updatedAt'?date(x.deletedAt||x.updatedAt):k==='createdAt'?date(x.createdAt):k==='permission'?t(({read:'只读|Read|読取',write:'读写|Write|書込',owner:'所有者|Owner|所有者'} as Data)[x.permission||'owner']||'—'):t(kindLabels[category(x)]||category(x))
  if(visible.length&&!grid)table.append(h('div','fileRow heading',wrapCheck(all),h('span',''),t(labels.name),...shown.map(k=>h('span','desktop',t(cols[k]))),home&&btn('⚙',columns,'icon','列设置|Columns|列の設定')))
  visible.forEach((x,i)=>{
-  const isSelected=selected.has(x),isCurrent=target===x
-  const cb=input('selected','checkbox',isSelected);cb.setAttribute('aria-label',x.name)
+  const isSelected=selected.has(x),isCurrent=target===x,mobilePicking=selecting&&(isMobile()||touchMode)
+  const cb=input('selected','checkbox',isSelected);cb.setAttribute('aria-label',t('选择|Select|選択')+' '+x.name)
   const cbWrap=wrapCheck(cb)
   const caption=(x.kind==='file'?size(x.size)+' · ':'')+date(x.deletedAt||x.updatedAt)
   const name=btn('',()=>{
-   if(selected.size&&(isMobile()||touchMode)){toggleSelection(x,i,'name');return}
+   if(isSelecting()&&(isMobile()||touchMode)){toggleSelection(x,i,'name');return}
    open(x)
   },'filename');name.title=x.name
-  name.append(h('span','ellipsis',(x.favorite?'★ ':'')+x.name),h('small','mobile muted',caption))
+  if(mobilePicking){
+   name.setAttribute('aria-pressed',isSelected?'true':'false')
+   name.setAttribute('aria-label',x.name+' · '+t(isSelected?'已选中，点按取消选择|Selected, tap to deselect|選択中、タップで解除':'未选中，点按选择|Not selected, tap to select|未選択、タップで選択'))
+  }
+  const mobileMeta=h('small','mobile muted',isSelected?h('span','selectChip','✓ '+t('已选|Selected|選択中')):null,caption)
+  name.append(h('span','ellipsis',(x.favorite?'★ ':'')+x.name),mobileMeta)
   const moreBtn=btn('•••',()=>menu(x,moreBtn),'icon rowAction',detail)
   moreBtn.dataset.rowAction='1'
   moreBtn.addEventListener('pointerdown',e=>e.stopPropagation())
   moreBtn.addEventListener('click',e=>e.stopPropagation())
   const el=h('div','fileRow'+(isSelected?' selected':'')+(isCurrent?' current':''),cbWrap,icon(x),name,...shown.map(k=>h('span','desktop muted ellipsis',column(k,x))),moreBtn)
   el.dataset.entryId=x.id
-  el.setAttribute('aria-selected',isSelected?'true':'false')
+  el.dataset.selected=isSelected?'true':'false'
   cb.onchange=()=>toggleSelection(x,i,'check')
   el.addEventListener('pointerdown',e=>{
    if(e.pointerType==='mouse'){touchMode=false;clearSuppressedClick();return}
@@ -499,13 +545,14 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     selected.add(x);focus=x;anchor=i
     announce(selected.size+' '+t('项已选|selected|件選択中'))
     draw()
-    focusEntry(x.id,'name')
+    focusEntry(x.id,'name',true)
    },480)
   })
   el.onclick=e=>{
    if(e.target instanceof Element&&e.target.closest('[data-row-action],.rowCheck,input,button'))return
-   if(selected.size&&(isMobile()||touchMode)){toggleSelection(x,i,'name');return}
-   if(isMobile()||touchMode)return
+   if(isSelecting()&&(isMobile()||touchMode)){toggleSelection(x,i,'name');return}
+   if(isMobile()||touchMode){open(x);return}
+   if(selectMode&&!e.shiftKey){toggleSelection(x,i,'check');return}
    focus=x
    if(e.shiftKey){if(!selected.size)multiOriginId=visible[anchor]?.id||x.id;visible.slice(Math.min(i,anchor),Math.max(i,anchor)+1).forEach(y=>selected.add(y))}
    else if(e.ctrlKey||e.metaKey){if(selected.has(x))selected.delete(x);else{if(!selected.size)multiOriginId=x.id;selected.add(x)}}
@@ -514,7 +561,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   el.ondblclick=e=>{
    if(e.target instanceof Element&&e.target.closest('[data-row-action],.rowCheck,input'))return
-   if(selected.size&&(isMobile()||touchMode))return
+   if(isMobile()||touchMode)return
    open(x)
   }
   if(home&&!isReadOnlyDir()&&canModify(x)){
@@ -559,12 +606,13 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  selected.clear()
  if(preserve&&prevSelectedIds){
   for(const y of visible)if(prevSelectedIds.has(y.id))selected.add(y)
+  if(!visible.length)selectMode=false
   focus=prevFocusId?visible.find(y=>y.id===prevFocusId):undefined
   multiOriginId=prevOriginId&&visible.some(y=>y.id===prevOriginId)?prevOriginId:(selected.size?[...selected][0].id:'')
   if(focus)anchor=Math.max(0,visible.indexOf(focus))
   else if(anchor>=visible.length)anchor=Math.max(0,visible.length-1)
  }else{
-  multiOriginId='';focus=undefined
+  selectMode=false;multiOriginId='';focus=undefined
  }
  draw()
  }
@@ -668,7 +716,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const focusOnFilter=activeEl===filter
    const focusOnSelectAll=Boolean(activeEl?.matches('input[name="all"]'))
    const focusInTools=Boolean(!focusOnFilter&&activeEl&&tools.contains(activeEl))
-   const toolKind=focusInTools?(activeEl?.classList.contains('exitSelect')?'exit':activeEl?.classList.contains('selectAll')?'all':'btn'):''
+   const toolKind=focusInTools?(activeEl?.classList.contains('enterSelect')?'enter':activeEl?.classList.contains('exitSelect')?'exit':activeEl?.classList.contains('selectAll')?'all':'btn'):''
    const toolLabel=focusInTools?(activeEl?.textContent||''):''
    const focusInPane=Boolean(activeEl&&pane.contains(activeEl))
    const paneClose=focusInPane&&Boolean(activeEl?.classList.contains('icon'))
@@ -688,10 +736,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      if(nextAll)nextAll.focus({preventScroll:true})
      else if(filter.isConnected)filter.focus({preventScroll:true})
     }else if(focusInTools){
-     if(selected.size>0){
+     if(isSelecting()){
       const match=toolKind==='exit'?tools.querySelector<HTMLElement>('.exitSelect'):toolKind==='all'?tools.querySelector<HTMLElement>('.selectAll'):Array.from(tools.querySelectorAll<HTMLElement>('button')).find(b=>b.textContent===toolLabel)
       const nextTool=match||tools.querySelector<HTMLElement>('.exitSelect')||filter
       nextTool?.focus({preventScroll:true})
+     }else if(toolKind==='enter'&&enterSelectBtn.isConnected&&!enterSelectBtn.hidden){
+      enterSelectBtn.focus({preventScroll:true})
      }else if(focus&&entryRow(focus.id)){
       focusEntry(focus.id,'name',true)
      }else if(visible.length){
@@ -844,7 +894,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   return
  }
  if(e.key==='Escape'){
-  if(selected.size){e.preventDefault();exitMultiSelect();return}
+  if(isSelecting()){e.preventDefault();exitMultiSelect();return}
   if(inspect&&!matchMedia('(min-width:1280px)').matches){e.preventDefault();inspect=false;draw();if(focus)focusEntry(focus.id);return}
   if(focus){const keepId=focus.id;focus=undefined;draw();focusEntry(keepId)}
   return

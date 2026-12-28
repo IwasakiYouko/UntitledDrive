@@ -144,10 +144,31 @@ export function message(e:unknown){
 }
 export const fail=(e:unknown)=>toast(message(e),true)
 export type Action=()=>unknown
+let lastActivatedBtn:HTMLButtonElement|null=null,lastActivatedAt=0
 export const btn=(label:string,action:Action,cls='',tooltip='')=>{
  const b=h('button',cls,t(label));b.type='button';b.title=t(tooltip)
  if(tooltip)b.setAttribute('aria-label',b.title)
- b.onclick=async()=>{b.disabled=true;try{await action()}catch(e){fail(e)}finally{b.disabled=false}}
+ let busy=false
+ b.onclick=async()=>{
+  if(busy)return
+  busy=true
+  const wasFocused=document.activeElement===b
+  lastActivatedBtn=b;lastActivatedAt=Date.now()
+  try{
+   const res=action()
+   if(res&&(typeof res==='object'||typeof res==='function')&&typeof (res as PromiseLike<unknown>).then==='function'){
+    b.disabled=true
+    await res
+   }
+  }catch(e){fail(e)}finally{
+   busy=false
+   b.disabled=false
+   if(lastActivatedBtn===b)lastActivatedBtn=null
+   if(wasFocused&&b.isConnected&&!document.querySelector('dialog[open]')&&(document.activeElement===document.body||document.activeElement===null)){
+    b.focus({preventScroll:true})
+   }
+  }
+ }
  return b
 }
 export const go=(path:string)=>{if(location.hash==='#/'+path)state.refresh();else location.hash='/'+path}
@@ -185,9 +206,11 @@ export function form(label:string,submit:(v:Data)=>unknown,...kids:Child[]){
 }
 export const closeText='关闭|Close|閉じる',save='保存|Save|保存',retry='重试|Retry|再試行',remove='删除|Delete|削除',empty='暂无内容|Nothing here yet|まだありません',done='操作成功|Done|完了',back='返回|Back|戻る'
 export function modal(label:string,...kids:Child[]){
- const opener=document.activeElement instanceof HTMLElement?document.activeElement:null
+ const active=document.activeElement instanceof HTMLElement?document.activeElement:null
+ const opener=active&&active!==document.body?active:(lastActivatedBtn?.isConnected&&Date.now()-lastActivatedAt<5000?lastActivatedBtn:null)
+ lastActivatedBtn=null
  const d=h('dialog','stack');d.append(row(title(label),btn('×',()=>d.close(),'end icon',closeText)),...kids.filter((k):k is Node|string=>!!k))
- d.onclose=()=>{d.remove();if(opener?.isConnected)opener.focus()}
+ d.onclose=()=>{d.remove();if(opener?.isConnected)opener.focus({preventScroll:true})}
  document.body.append(d);d.showModal();return d
 }
 export function ask(label:string,details:string,action:Action){

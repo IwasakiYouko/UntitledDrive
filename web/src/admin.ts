@@ -11,7 +11,7 @@ import {
 
 import {transfers,transfersLabel,verification,audit,adminVisits,backups,smtpPanel, checkPolicy, limits, settingLabels} from './operations'
 export {adminPages}
-const openPermissions=(uids:string[],opts?:{subject?:HTMLElement;onDone?:()=>unknown})=>{void lazyChunk(()=>import('./access')).then(m=>m.permissions(uids,opts)).catch(fail)}
+const openPermissions=(uids:string[],opts?:{subject?:HTMLElement;onDone?:()=>unknown})=>lazyChunk(()=>import('./access')).then(m=>m.permissions(uids,opts))
 const root=()=>state.user?.role==='superadmin'
 const roles={user:'用户|User|ユーザー',admin:'管理员|Administrator|管理者',superadmin:'超级管理员|Super admin|最高管理者'}
 const policies:Data={...settingLabels,shareByName:'允许按用户名共享|Share by username|ユーザー名で共有',attack:'加强验证|Enhanced verification|認証を強化',mode:'验证方式|Method|認証方法',enabled:'启用|Enable|有効',approval:'注册需要审核|Require approval|承認制',adminIdle:'管理员闲置超时（分钟）|Admin idle timeout (min)|管理者タイムアウト（分）',defaultQuota:'默认配额|Default quota|既定容量',trashDays:'回收站保留天数|Trash retention (days)|ゴミ箱保持日数',maxVersions:'保留版本数|Version limit|バージョン数',workers:'并行任务数|Workers|並列数',defaultDays:'默认有效天数|Default lifetime (days)|有効日数',maxDays:'最大有效天数|Maximum lifetime (days)|最大日数',allowPermanent:'允许永久链接|Allow permanent links|無期限リンク',locale:'备用语言|Fallback language|代替言語',theme:'默认主题|Theme|テーマ',transcode:'转码|Transcoding|変換',welcome:'欢迎语|Welcome|挨拶',announcement:'公告|Announcement|お知らせ',copyright:'版权信息|Copyright|著作権',mascot:'显示看板娘|Show mascot|キャラクター表示'}
@@ -1325,12 +1325,17 @@ function usersPanel(signal?:AbortSignal){
  const syncCurrentUser=()=>{
   for(const el of table.children){
    if(!(el instanceof HTMLElement)||!el.dataset.userId)continue
-   const current=el.dataset.userId===activeAdminUserId
+   const uid=el.dataset.userId
+   const current=uid===activeAdminUserId
+   const viewing=current&&uid===openUserId
    el.classList.toggle('current',current)
    const summary=el.querySelector<HTMLElement>('.userDetails > summary')
    if(summary){if(current)summary.setAttribute('aria-current','true');else summary.removeAttribute('aria-current')}
    const tag=el.querySelector<HTMLElement>('[data-current-tag]')
-   if(tag)tag.hidden=!current
+   if(tag){
+    tag.hidden=!current
+    tag.textContent='▸ '+t(viewing?'正在查看|Viewing|閲覧中':'当前项|Current|選択中')
+   }
   }
  }
  const markCurrentUser=(uid:string)=>{activeAdminUserId=uid;syncCurrentUser()}
@@ -1428,7 +1433,7 @@ function usersPanel(signal?:AbortSignal){
     markWrap.addEventListener('click',e=>e.stopPropagation())
     const permBtn=btn('协议权限|Permissions|権限',()=>{
      markCurrentUser(uid)
-     openPermissions([r.id],{subject:userIdentityBar(r),onDone:()=>{scheduleRestoreFocus(uid,'permissions');return fetchPage(false)}})
+     return openPermissions([r.id],{subject:userIdentityBar(r),onDone:()=>{scheduleRestoreFocus(uid,'permissions');return fetchPage(false)}})
     })
     permBtn.dataset.userAction='permissions'
     bar.append(markWrap,permBtn)
@@ -1457,11 +1462,13 @@ function usersPanel(signal?:AbortSignal){
    const uname=String(r.username||r.id)
    const statusTag=userStatusBadge(st)
    const roleTag=h('span','stateTag unknown poolTag',statusName(String(r.role||'user')))
-   const curTag=h('span','stateTag currentTag','▸ '+t('当前项|Current|選択中'))
-   curTag.dataset.currentTag='1'
    const isCurrentUser=activeAdminUserId===uid
+   const isViewingUser=isCurrentUser&&openUserId===uid
+   const curTag=h('span','stateTag currentTag','▸ '+t(isViewingUser?'正在查看|Viewing|閲覧中':'当前项|Current|選択中'))
+   curTag.dataset.currentTag='1'
    curTag.hidden=!isCurrentUser
    const quotaSummary=hint(`${t(labels.used)} ${size(r.used)} / ${t(labels.quota)} ${size(r.quota)}${r.email?' · '+String(r.email):''}`)
+   quotaSummary.classList.add('wrap')
    const effLp=(r.effectiveLinkPolicy&&typeof r.effectiveLinkPolicy==='object'?r.effectiveLinkPolicy:null) as Data|null
    const lpSummary=effLp?hint(formatEffectiveLinkPolicySummary(effLp)):null
    const lpExTag=effLp?.userException===true
@@ -1861,7 +1868,7 @@ function records(key:string){
  const markBox=h('span','checkBox');markBox.setAttribute('aria-hidden','true')
  const markWrap=h('label','rowCheck inlineCheck',mark,markBox)
  markWrap.addEventListener('click',e=>e.stopPropagation())
- bar.append(markWrap,btn('协议权限|Permissions|権限',()=>{markCurrentUser(uid);openPermissions([r.id])}))
+ bar.append(markWrap,btn('协议权限|Permissions|権限',()=>{markCurrentUser(uid);return openPermissions([r.id])}))
  }
  if(key==='users'&&state.user!.id!==r.id&&(root()||r.role==='user')){
  bar.append(btn(edit,()=>{markCurrentUser(uid);editUser(r)},'outline'),command('解锁|Unlock|ロック解除','unlock'),command('下线|Sign out|ログアウト','revoke'),command('密码重置链接|Reset link|リセットリンク','reset'))
