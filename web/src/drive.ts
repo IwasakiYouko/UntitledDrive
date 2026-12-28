@@ -676,10 +676,6 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    toast(t('单次多选打包下载最多选择 1000 项，请分批下载|Multi-select ZIP download supports up to 1,000 items at a time. Please download in smaller batches.|一括ZIPダウンロードは1回あたり最大1,000項目までです。分割してダウンロードしてください。'),true)
    return
   }
-  if(!sameScope){
-   toast(t('暂不支持将个人文件与共享文件、不同所有者或不同共享文件夹的内容混选打包下载，请分别选择后打包下载|Downloading personal and shared items, or items from different owners or shared folders, in a single archive is not supported yet. Please select and download them separately.|個人ファイルと共有ファイル、または異なる所有者・共有フォルダの項目を混在して一括ZIPダウンロードすることは現在未対応です。別々に選択してダウンロードしてください。'),true)
-   return
-  }
   const zipName=`${xs[0].name} (${xs.length}).zip`
   void openMultiDownload(xs.map(y=>y.id),zipName,source)
  },'',one?'':'打包下载所选项（ZIP 流，不支持断点续传）|Download selected items as ZIP stream (resuming not supported)|選択項目をZIPストリームでダウンロード（再開非対応）')]

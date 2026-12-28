@@ -104,8 +104,10 @@ func TestMultiSelectBundleDownloadPersonalReadOnlySharedDedupLimitsAndQueue(t *t
 	_, d := setupDriveFixture(t)
 	cookieA := seedUserSession(d, "mb-a", "user", 64<<20)
 	cookieB := seedUserSession(d, "mb-b", "user", 64<<20)
+	cookieC := seedUserSession(d, "mb-c", "user", 64<<20)
 	d.rows("update users set display_name='多选甲',email='mb-a@example.test',verified=true where id='mb-a'")
 	d.rows("update users set display_name='只读乙',email='mb-b@example.test',verified=true where id='mb-b'")
+	d.rows("update users set display_name='共享丙',email='mb-c@example.test',verified=true where id='mb-c'")
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
 	mkdir := func(cookie, parentID, name string) string {
@@ -252,13 +254,44 @@ func TestMultiSelectBundleDownloadPersonalReadOnlySharedDedupLimitsAndQueue(t *t
 		t.Fatalf("unauthorized sibling in multi-bundle expected 404, got %d %s", r.Code, r.Body.String())
 	}
 
-	// 4. Mixed personal + shared OR cross-share-root rejected explicitly with 400 bundle_mixed_scope.
-	bOwnFile := upload(cookieB, "", "b-own.txt", "b-personal")
-	if r := callDrive("POST", "/api/v1/files/download", cookieB, strings.NewReader(fmt.Sprintf(`{"ids":[%q,%q]}`, bOwnFile, sharedTopFile)), jsonHdr); r.Code != 400 || decodeJSON(t, r).s("code") != "bundle_mixed_scope" {
-		t.Fatalf("personal + shared mixed bundle expected 400 bundle_mixed_scope, got %d %s", r.Code, r.Body.String())
+	// 4. Authorized mixed selection across personal + multiple share roots + multiple owners succeeds per LNK-09 / FILE-14:
+	// preserves exact ZIP contents, case-insensitive rename dedup, zero ancestor path leakage, and full 404 reject on any unauthorized ID.
+	bOwnSameName := upload(cookieB, "", "top.txt", "b-personal-top")
+	cSecretAnc := mkdir(cookieC, "", "OwnerCSecretAncestor")
+	cSharedRoot := mkdir(cookieC, cSecretAnc, "OwnerCShare")
+	_ = upload(cookieC, cSharedRoot, "c-doc.txt", "owner-c-bytes")
+	if r := callDrive("POST", "/api/v1/shares", cookieC, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"mb-b@example.test","permission":"read"}`, cSharedRoot)), jsonHdr); r.Code != 200 {
+		t.Fatalf("share from C to B failed: %d %s", r.Code, r.Body.String())
 	}
-	if r := callDrive("POST", "/api/v1/files/download", cookieB, strings.NewReader(fmt.Sprintf(`{"ids":[%q,%q]}`, sharedTopFile, sharedRoot2File)), jsonHdr); r.Code != 400 || decodeJSON(t, r).s("code") != "bundle_mixed_scope" {
-		t.Fatalf("cross-share-root mixed bundle expected 400 bundle_mixed_scope, got %d %s", r.Code, r.Body.String())
+	mixedRec := callDrive("POST", "/api/v1/files/download", cookieB, strings.NewReader(fmt.Sprintf(`{"ids":[%q,%q,%q,%q]}`, bOwnSameName, sharedTopFile, sharedRoot2File, cSharedRoot)), jsonHdr)
+	if mixedRec.Code != 200 {
+		t.Fatalf("authorized mixed personal + multi-share-root + multi-owner bundle failed: %d %s", mixedRec.Code, mixedRec.Body.String())
+	}
+	if cd := mixedRec.Header().Get("Content-Disposition"); strings.Contains(cd, "SecretOwnerAncestor") || strings.Contains(cd, "OwnerCSecretAncestor") {
+		t.Fatalf("mixed bundle Content-Disposition leaked ancestor: %q", cd)
+	}
+	mixedEntries := readZIPMap(t, mixedRec.Body.Bytes())
+	wantMixed := map[string]string{
+		"top.txt":                 "b-personal-top",
+		"top (1).txt":             "ro-top-bytes",
+		"other.txt":               "second-share-bytes",
+		"OwnerCShare/":            "",
+		"OwnerCShare/c-doc.txt":   "owner-c-bytes",
+	}
+	if len(mixedEntries) != len(wantMixed) {
+		t.Fatalf("mixed ZIP entry count mismatch: got %d (%v), want %d", len(mixedEntries), mixedEntries, len(wantMixed))
+	}
+	for k, wantVal := range wantMixed {
+		gotVal, ok := mixedEntries[k]
+		if !ok || string(gotVal) != wantVal {
+			t.Fatalf("mixed ZIP entry %q mismatch: ok=%v got=%q want=%q", k, ok, string(gotVal), wantVal)
+		}
+		if strings.Contains(k, "SecretOwnerAncestor") || strings.Contains(k, "OwnerCSecretAncestor") {
+			t.Fatalf("mixed ZIP entry leaked ancestor path: %q", k)
+		}
+	}
+	if r := callDrive("POST", "/api/v1/files/download", cookieB, strings.NewReader(fmt.Sprintf(`{"ids":[%q,%q,%q]}`, bOwnSameName, sharedTopFile, privFile)), jsonHdr); r.Code != 404 {
+		t.Fatalf("mixed bundle with one unauthorized ID expected 404 whole-request reject, got %d %s", r.Code, r.Body.String())
 	}
 
 	// 5. Existing bundleMaxFiles limit returns 413 too_large during preflight before queuing.
@@ -315,11 +348,88 @@ func TestMultiSelectBundleDownloadPersonalReadOnlySharedDedupLimitsAndQueue(t *t
 		t.Fatalf("download after queue cancel & release failed: %d %s", afterCancel.Code, afterCancel.Body.String())
 	}
 
-	// 7. Revoking B's share immediately blocks B's multi-select bundle with 404.
+	// 7. Revoking one share (Owner A's SharedTeam) immediately rejects mixed/shared bundles referencing it with 404,
+	// while unrelated authorized items (B's own + Owner C's share) still succeed.
 	if r := callDrive("DELETE", "/api/v1/shares/"+shB1ID, cookieA, nil, nil); r.Code != 204 {
 		t.Fatalf("revoke share failed: %d", r.Code)
 	}
 	if r := callDrive("POST", "/api/v1/files/download", cookieB, strings.NewReader(fmt.Sprintf(`{"ids":[%q,%q]}`, sharedTopFile, sharedSub)), jsonHdr); r.Code != 404 {
 		t.Fatalf("revoked B multi-bundle expected 404, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/files/download", cookieB, strings.NewReader(fmt.Sprintf(`{"ids":[%q,%q]}`, bOwnSameName, sharedTopFile)), jsonHdr); r.Code != 404 {
+		t.Fatalf("mixed bundle containing revoked share item expected 404, got %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("POST", "/api/v1/files/download", cookieB, strings.NewReader(fmt.Sprintf(`{"ids":[%q,%q]}`, bOwnSameName, cSharedRoot)), jsonHdr); r.Code != 200 {
+		t.Fatalf("mixed bundle with still-valid personal + Owner C share expected 200, got %d %s", r.Code, r.Body.String())
+	}
+}
+
+func TestMultiSelectBundle1000ItemAndRecursiveFileLimitBoundaries(t *testing.T) {
+	_, d := setupDriveFixture(t)
+	cookieA := seedUserSession(d, "mb-lim", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	// Seed 1001 lightweight empty folder rows in one query (0 disk blobs, fast).
+	d.rows(`insert into files(id,owner,parent,name,kind,author)
+		select 'lim-dir-' || lpad(g::text, 4, '0'), 'mb-lim', null, 'd' || lpad(g::text, 4, '0'), 'folder', 'mb-lim'
+		from generate_series(1, 1001) g`)
+
+	ids1000 := make([]string, 1000)
+	ids1001 := make([]string, 1001)
+	for i := 0; i < 1001; i++ {
+		fid := fmt.Sprintf("lim-dir-%04d", i+1)
+		ids1001[i] = fid
+		if i < 1000 {
+			ids1000[i] = fid
+		}
+	}
+
+	// Lower recursive file limit to 2 to prove selected-item count (1000) and recursive file count (bundleMaxFiles) are counted independently.
+	d.rows(`update settings set vals=vals || '{"bundleMaxFiles":2}'::jsonb where section='links'`)
+
+	// 1. 1001 selected items rejected immediately with 400 invalid (FILE-14 <=1000 selected items).
+	if r := callDrive("POST", "/api/v1/files/download?queue=1", cookieA, strings.NewReader(jsonStr(M{"ids": ids1001})), jsonHdr); r.Code != 400 {
+		t.Fatalf("1001 selected items expected 400 invalid, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 2. Exactly 1000 selected empty folders accepted (1000 <= 1000 selected items, 0 <= 2 recursive files).
+	rec1000 := callDrive("POST", "/api/v1/files/download", cookieA, strings.NewReader(jsonStr(M{"ids": ids1000})), jsonHdr)
+	if rec1000.Code != 200 {
+		t.Fatalf("exactly 1000 selected folders expected 200, got %d %s", rec1000.Code, rec1000.Body.String())
+	}
+	z1000 := readZIPMap(t, rec1000.Body.Bytes())
+	if len(z1000) != 1000 {
+		t.Fatalf("expected 1000 folder entries in ZIP, got %d", len(z1000))
+	}
+
+	// 3. Only 2 selected folders (<=1000) containing 2 recursive files passes bundleMaxFiles=2;
+	// adding a 3rd recursive file inside one folder (still only 2 selected items) fails 413 too_large (limitExceeded=files).
+	upload := func(parentID, name, body string) {
+		t.Helper()
+		buf, ct := multipartBody(t, parentID, name, []byte(body))
+		rec := callDrive("POST", "/api/v1/files", cookieA, buf, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s failed: %d %s", name, rec.Code, rec.Body.String())
+		}
+	}
+	upload("lim-dir-0001", "f1.txt", "one")
+	upload("lim-dir-0002", "f2.txt", "two")
+	twoSelTwoFiles := callDrive("POST", "/api/v1/files/download", cookieA, strings.NewReader(`{"ids":["lim-dir-0001","lim-dir-0002"]}`), jsonHdr)
+	if twoSelTwoFiles.Code != 200 {
+		t.Fatalf("2 selected folders with 2 recursive files expected 200, got %d %s", twoSelTwoFiles.Code, twoSelTwoFiles.Body.String())
+	}
+	zExact := readZIPMap(t, twoSelTwoFiles.Body.Bytes())
+	if string(zExact["d0001/f1.txt"]) != "one" || string(zExact["d0002/f2.txt"]) != "two" {
+		t.Fatalf("exact recursive file boundary ZIP mismatch: %v", zExact)
+	}
+
+	upload("lim-dir-0002", "f3.txt", "three")
+	twoSelThreeFiles := callDrive("POST", "/api/v1/files/download?queue=1", cookieA, strings.NewReader(`{"ids":["lim-dir-0001","lim-dir-0002"]}`), jsonHdr)
+	if twoSelThreeFiles.Code != 413 {
+		t.Fatalf("2 selected folders with 3 recursive files (> bundleMaxFiles=2) expected 413, got %d %s", twoSelThreeFiles.Code, twoSelThreeFiles.Body.String())
+	}
+	errBody := decodeJSON(t, twoSelThreeFiles)
+	if errBody.s("code") != "too_large" || errBody.s("limitExceeded") != "files" {
+		t.Fatalf("expected 413 too_large limitExceeded=files, got %v", errBody)
 	}
 }

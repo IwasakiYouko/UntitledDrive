@@ -857,13 +857,6 @@ func (c *request) resolveMultiBundleRoots(uid string, ids []string) ([]M, string
 		ordered = append(ordered, r)
 		selectedSet[fid] = true
 	}
-	firstOwner := ordered[0].s("ownerId")
-	firstScope := ordered[0].s("scope")
-	for _, r := range ordered[1:] {
-		if r.s("ownerId") != firstOwner || r.s("scope") != firstScope {
-			fail(400, "bundle_mixed_scope", "暂不支持将个人文件与共享文件、不同所有者或不同共享文件夹的内容混选打包下载，请分别选择后打包下载")
-		}
-	}
 	topRoots := make([]M, 0, len(ordered))
 	for _, r := range ordered {
 		var anc []string
@@ -1999,7 +1992,7 @@ func (c *request) multiBundle(ids []string) any {
 				break
 			}
 			if m.s("kind") == "file" {
-				if c.one("select id from tree where id=$1 and $2=any(ids) and not trashed and blob=$3", m.s("id"), m.s("rootId"), m.s("blob")) == nil {
+				if c.one(visible+" and not trashed and t.id=$2 and $3=any(t.ids) and t.blob=$4", c.uid, m.s("id"), m.s("rootId"), m.s("blob")) == nil {
 					ok = false
 					break
 				}

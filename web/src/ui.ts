@@ -126,7 +126,6 @@ const errors:Data={
  share_locked:'分享密码连续输入错误过多，当前来源已暂时锁定（最长 15 分钟），请稍后再试（已验证访客及其他来源不受影响）|Too many incorrect share password attempts; this source is temporarily locked (up to 15 minutes; already-verified visitors and other sources are unaffected)|共有パスワードの誤入力が多すぎるため、この接続元は一時ロックされています（最大15分・認証済みの訪問者や他の接続元には影響しません）',
  ticket_expired:'播放凭证已失效，正在重新获取|Playback ticket expired|再生チケットの有効期限が切れました',
  bundle_ticket_invalid:'打包下载凭证无效或已失效，请重新发起下载|Folder ZIP download ticket is invalid or expired. Please start again.|フォルダZIPのダウンロード資格情報が無効または期限切れです。もう一度開始してください。',
- bundle_mixed_scope:'暂不支持将个人文件与共享文件、不同所有者或不同共享文件夹的内容混选打包下载，请分别选择后打包下载|Downloading personal and shared items, or items from different owners or shared folders, in a single archive is not supported yet. Please select and download them separately.|個人ファイルと共有ファイル、または異なる所有者・共有フォルダの項目を混在して一括ZIPダウンロードすることは現在未対応です。別々に選択してダウンロードしてください。',
  unsupported:'暂不支持此预览格式|Preview format not supported|この形式のプレビューは非対応です',
  probe:'无法识别媒体或未安装检测工具|Cannot inspect media file|メディアを解析できません',
  probe_timeout:'媒体探测超时（30 秒）|Media probing timed out (30s)|メディア解析がタイムアウトしました（30秒）',
