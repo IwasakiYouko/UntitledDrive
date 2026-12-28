@@ -8,7 +8,7 @@ import {
   field, img, title, hint, t, lang, state, toast, actionToast, fail, message, load, modal,
   ask, facts, date, size, footer, pref, prefs, labels,
   save, remove, retry, closeText, empty, refresh,
-  views, category, downloadText, lazyChunk, notifSync, type Action
+  views, category, downloadText, lazyChunk, notifSync, imeEvent, trackIme, type Action
 } from './ui'
 
 export {views}
@@ -594,14 +594,18 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(!visible.length)table.append(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(home&&!items.length?'这里还没有文件|No files yet|ファイルはありません':empty),home&&!items.length&&(isReadOnlyDir()?hint(readOnlyDirText):row(btn('上传文件|Upload files|アップロード',()=>pickFiles(parent),'primary'),btn(newFolder,()=>create(parent),'outline')))))
  status.textContent=visible.length+' '+t('项|items|件')+' · '+size(visible.reduce((a,x)=>a+Number(x.size||0),0))
  }
+ const filterIme=trackIme(filter,signal)
+ let filterText=''
  function apply(preserve=false){
  if(preserve)cancelPress()
  else resetTouchGestures()
+ if(!filterIme.active)filterText=filter.value
  const prevSelectedIds=preserve?new Set([...selected].map(x=>x.id)):null
  const prevFocusId=preserve?(focus?.id||''):''
  const prevOriginId=preserve?multiOriginId:''
  const k=sort.value
- visible=items.filter(x=>x.name.toLowerCase().includes(filter.value.toLowerCase())&&(!type.value||type.value===category(x)||(type.value==='doc'&&['text','pdf','office'].includes(category(x)))||(type.value==='video'&&/\.ts$/i.test(x.name))))
+ const needle=filterText.toLowerCase()
+ visible=items.filter(x=>x.name.toLowerCase().includes(needle)&&(!type.value||type.value===category(x)||(type.value==='doc'&&['text','pdf','office'].includes(category(x)))||(type.value==='video'&&/\.ts$/i.test(x.name))))
  if(page!=='recent'&&k!=='rank')visible.sort((a,b)=>Number(b.kind==='folder')-Number(a.kind==='folder')||(desc?-1:1)*(k==='size'?a.size-b.size:String(a[k]).localeCompare(String(b[k]),lang(),{numeric:true})))
  selected.clear()
  if(preserve&&prevSelectedIds){
@@ -616,7 +620,22 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  draw()
  }
- filter.oninput=()=>{apply();filter.focus()}
+ const applyFilter=()=>{
+  apply()
+  if(filter.isConnected&&document.activeElement!==filter)filter.focus({preventScroll:true})
+ }
+ filter.addEventListener('compositionend',()=>{applyFilter()},{signal})
+ filter.addEventListener('keydown',ev=>{
+  if(ev.key==='Escape'){
+   if(filterIme.guard(ev))ev.preventDefault()
+  }else if(!filterIme.active&&!imeEvent(ev)){
+   filterIme.clearRecent()
+  }
+ },{signal})
+ filter.oninput=ev=>{
+  if(filterIme.active||(ev instanceof InputEvent&&ev.isComposing))return
+  applyFilter()
+ }
  sort.onchange=()=>{void savePref('sort',sort.value);apply()}
  const arrow=btn(desc?'↓':'↑',()=>{desc=!desc;arrow.textContent=desc?'↓':'↑';void savePref('order',desc?'desc':'asc');apply()})
  toolbar.className='row toolbar';tools.className='row tools';crumb.className='row crumbs'
@@ -857,11 +876,13 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   enqueueFiles(parent,Array.from(e.clipboardData.files))
  },{signal})
  }
+ const winIme=trackIme(window,signal)
  window.addEventListener('keydown',e=>{
  clearSuppressedClick()
+ if(winIme.guard(e))return
  if(document.querySelector('dialog'))return
  const elTarget=e.target instanceof Element?e.target:null
- if(elTarget?.closest('input:not([name="selected"]),textarea,select'))return
+ if(elTarget?.closest('input:not([name="selected"]),textarea,select,[contenteditable]'))return
  const rowEl=elTarget?.closest<HTMLElement>('.fileRow')
  const rowIdx=rowEl?.dataset.entryId?visible.findIndex(y=>y.id===rowEl.dataset.entryId):-1
  if((e.key==='F10'&&e.shiftKey)||e.key==='ContextMenu'){
@@ -888,7 +909,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   focusEntry(visible[next].id)
   return
  }
- if(e.key===' '&&rowIdx>=0&&!elTarget?.closest('[data-row-action],input')){
+ if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key===' '&&rowIdx>=0&&!elTarget?.closest('[data-row-action],input')){
   e.preventDefault()
   toggleSelection(visible[rowIdx],rowIdx,'name')
   return
@@ -899,7 +920,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(focus){const keepId=focus.id;focus=undefined;draw();focusEntry(keepId)}
   return
  }
- if(e.key==='i'){inspect=!inspect;draw()}
+ if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='i'){inspect=!inspect;draw()}
  if(e.key.toLowerCase()==='a'&&(e.ctrlKey||e.metaKey)){
   e.preventDefault()
   if(!visible.length)return
@@ -909,11 +930,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   draw()
   return
  }
- if(e.key==='?')modal('快捷键|Shortcuts|ショートカット',hint('Ctrl K · '+t('搜索|Search|検索')),hint('Space / Shift+↑↓ · '+t('多选|Multi-select|複数選択')),hint('Shift+F10 · '+t(detail)),hint('Esc · '+t('退出多选|Exit selection|選択を終了')),hint('F2 · '+t(rename)),hint('I · '+t(detail)),hint('S · '+t(views.favorites)))
+ if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='?')modal('快捷键|Shortcuts|ショートカット',hint('Ctrl K · '+t('搜索|Search|検索')),hint('Space / Shift+↑↓ · '+t('多选|Multi-select|複数選択')),hint('Shift+F10 · '+t(detail)),hint('Esc · '+t('退出多选|Exit selection|選択を終了')),hint('F2 · '+t(rename)),hint('I · '+t(detail)),hint('S · '+t(views.favorites)))
  const xs=selected.size?[...selected]:rowIdx>=0?[visible[rowIdx]]:focus?[focus]:[]
  if(!xs.length)return
- if(e.key==='Enter'&&!elTarget?.closest('button,input'))open(xs[0])
- const label=({F2:rename,Delete:trash?purge:remove,s:views.favorites} as Data)[e.key]
+ if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='Enter'&&!elTarget?.closest('button,input'))open(xs[0])
+ const label=!e.ctrlKey&&!e.metaKey&&!e.altKey?({F2:rename,Delete:trash?purge:remove,s:views.favorites} as Data)[e.key]:undefined
  if(label)actions(xs).find(b=>b.textContent===t(label))?.click()
  },{signal})
  return wrap

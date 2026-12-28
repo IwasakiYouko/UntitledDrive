@@ -7,7 +7,8 @@ import {
   appearance, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
   siteText, colors, normalizeLangCode, views, sections, adminPages,
   clearVerifyReturn, savePostLogin, consumePostLogin, notifSync,
-  hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry, type PageLang
+  hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry,
+  imeEvent, trackIme, type PageLang
 } from './ui'
 
 const management='管理后台|Administration|管理画面',logout='退出登录|Sign out|ログアウト'
@@ -48,16 +49,21 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  const searchPath=(q:string)=>'search/'+id(q)+(scopeSelect.value?'/'+id(scopeSelect.value):'')
  const searchBox=h('form','search',search,!!parent&&scopeSelect),suggest=div();suggest.classList.add('suggest');searchBox.append(suggest)
  let timer=0,version=0
- searchBox.onsubmit=e=>{e.preventDefault();if(search.value.trim())go(searchPath(search.value.trim()))}
- search.oninput=()=>{
+ const searchIme=trackIme(searchBox,signal)
+ const runSuggest=()=>{
  const v=++version,q=search.value.trim()
  clearTimeout(timer);suggest.replaceChildren()
  if(q)timer=window.setTimeout(async()=>{
  try{const r=await files(scopeSelect.value,{q});if(v===version)suggest.replaceChildren(...r.items.slice(0,8).map(x=>link(x.name,x.kind==='folder'?'files/'+id(x.id):searchPath(x.name))),link('查看全部结果|All results|すべて表示',searchPath(q)))}catch(e){fail(e)}
  },300)
  }
- scopeSelect.onchange=()=>search.dispatchEvent(new Event('input'))
+ searchBox.onsubmit=e=>{e.preventDefault();if(searchIme.guard())return;if(search.value.trim())go(searchPath(search.value.trim()))}
+ search.addEventListener('compositionend',()=>{runSuggest()},{signal})
+ search.oninput=ev=>{if(searchIme.active||(ev instanceof InputEvent&&ev.isComposing))return;runSuggest()}
+ scopeSelect.onchange=()=>runSuggest()
  searchBox.onkeydown=e=>{
+ if(searchIme.guard(e)){if(e.key==='Enter')e.preventDefault();return}
+ if(!searchIme.active&&!imeEvent(e))searchIme.clearRecent()
  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
  const choices=[search,...suggest.querySelectorAll('button')]
  const index=choices.indexOf(document.activeElement as HTMLInputElement)
@@ -65,8 +71,8 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  e.preventDefault()
  }
  }
- search.onkeydown=e=>{if(e.key==='Escape'){suggest.replaceChildren();search.blur()}}
- window.addEventListener('keydown',e=>{if((e.metaKey||e.ctrlKey)&&e.key==='k'){e.preventDefault();search.focus()}},{signal})
+ search.onkeydown=e=>{if(e.key==='Escape'){if(searchIme.guard(e)){e.preventDefault();return}suggest.replaceChildren();search.blur()}}
+ window.addEventListener('keydown',e=>{if(!imeEvent(e)&&(e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();search.focus()}},{signal})
  const userMenu=()=>modal(sections.settings,logo(),row(userAvatar(me,'avatarLg'),hint(me.displayName||me.username)),appearance(),link(sections.settings,'settings'),link(pages.about,'about'),manager&&link(management,'admin/dashboard'),btn(logout,async()=>{
   await post('/logout')
   notifSync.broadcastLogout(uid)

@@ -189,12 +189,38 @@ export function field(s:string,el:HTMLElement,required=false){
  if(required)el.setAttribute('required','')
  return h('label',el instanceof HTMLInputElement&&['checkbox','radio'].includes(el.type)?'check':'field',h('span','',t(s)),el)
 }
+export function imeEvent(e:KeyboardEvent){
+ return e.isComposing||e.keyCode===229||e.key==='Process'||e.key==='Dead'
+}
+export function trackIme(el:EventTarget,signal?:AbortSignal){
+ let active=false,endedAt=0
+ const opts:AddEventListenerOptions=signal?{capture:true,signal}:{capture:true}
+ el.addEventListener('compositionstart',()=>{active=true},opts)
+ el.addEventListener('compositionend',()=>{active=false;endedAt=Date.now()},opts)
+ return {
+  get active(){return active},
+  guard(e?:KeyboardEvent){
+   if(active)return true
+   if(e&&imeEvent(e))return true
+   return endedAt>0&&Date.now()-endedAt<60
+  },
+  clearRecent(){endedAt=0}
+ }
+}
 export function form(label:string,submit:(v:Data)=>unknown,...kids:Child[]){
  const b=h('button','primary',t(label)),err=h('div','error')
  err.role='alert'
  const f=h('form','stack',...kids,err,b)
+ const ime=trackIme(f)
+ f.addEventListener('keydown',ev=>{
+  if(ev.key==='Enter'){
+   if(ime.guard(ev))ev.preventDefault()
+  }else if(!ime.active&&!imeEvent(ev)){
+   ime.clearRecent()
+  }
+ })
  f.onsubmit=async ev=>{
- ev.preventDefault();if(b.disabled)return
+ ev.preventDefault();if(b.disabled||ime.active)return
  const v:Data={}
  for(const el of f.elements){
  if(!(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement)||!el.name||el.disabled||el instanceof HTMLInputElement&&el.type==='radio'&&!el.checked)continue
@@ -210,6 +236,18 @@ export function modal(label:string,...kids:Child[]){
  const opener=active&&active!==document.body?active:(lastActivatedBtn?.isConnected&&Date.now()-lastActivatedAt<5000?lastActivatedBtn:null)
  lastActivatedBtn=null
  const d=h('dialog','stack');d.append(row(title(label),btn('×',()=>d.close(),'end icon',closeText)),...kids.filter((k):k is Node|string=>!!k))
+ const ime=trackIme(d)
+ let escBlockedUntil=0
+ d.addEventListener('keydown',ev=>{
+  if(ev.key==='Escape'){
+   if(ime.guard(ev)){escBlockedUntil=Date.now()+120;ev.preventDefault()}
+  }else if(!ime.active&&!imeEvent(ev)){
+   ime.clearRecent()
+  }
+ },true)
+ d.addEventListener('cancel',ev=>{
+  if(ime.guard()||Date.now()<escBlockedUntil)ev.preventDefault()
+ })
  d.onclose=()=>{d.remove();if(opener?.isConnected)opener.focus({preventScroll:true})}
  document.body.append(d);d.showModal();return d
 }
