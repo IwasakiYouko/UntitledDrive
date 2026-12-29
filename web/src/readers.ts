@@ -799,6 +799,10 @@ function isResumeOutOfBounds(pos:number,dur:number):boolean{
  return pos>=dur||(dur>15&&pos>=dur-5)
 }
 
+function isStorageUnavailableErr(e:unknown){
+ return e instanceof ApiError&&(e.status===503||e.code==='offline'||e.code==='pool_unavailable'||e.code==='storage'||e.code==='mount')
+}
+
 export interface MediaControlOptions{
  fileKey?:string
  fileKeyBase?:string
@@ -808,6 +812,8 @@ export interface MediaControlOptions{
  isHistoricalVersion?:boolean
  initialVersionId?:string
  onSpeedChange?:(rate:number)=>void
+ onTrackUnavailable?:(info:{reason:string;permanent:boolean})=>boolean|void
+ onTrackReady?:()=>void
 }
 
 interface SubtitleTrackItem{
@@ -1190,6 +1196,11 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     ?'所选文件版本已移除或原文件已移入回收站，已停止预览。|The selected file version was removed or the file was moved to Trash. Preview stopped.|選択したファイルバージョンは削除されたか、ファイルがゴミ箱へ移動されたためプレビューを停止しました。'
     :'原文件已不存在、已移入回收站或无权访问，已停止预览。|This file no longer exists, was moved to Trash, or access was revoked. Preview stopped.|ファイルが存在しないか、ゴミ箱へ移動またはアクセス権が取り消されたためプレビューを停止しました。')
   }
+  const trackPermGone=!isPublic&&e instanceof ApiError&&(e.status===403||e.status===404||e.status===410)
+  if(trackPermGone&&opts?.onTrackUnavailable?.({reason:stopMsg,permanent:true})===true){
+   focusAfterStatusAction=false
+   return
+  }
   if(!body.contains(player)){
    const miniBar=player.closest('.player')
    if(miniBar){
@@ -1217,7 +1228,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   void start(0,notice)
  }
 
- const renderFailure=(reason:string,failedMode:string,restart:()=>void,preferredModes?:string[],allowRetry=true)=>{
+ const renderFailure=(reason:string,failedMode:string,restart:()=>void,preferredModes?:string[],allowRetry=true,suppressMiniToast=false)=>{
   const actions:HTMLElement[]=[]
   const candidates=(preferredModes||Object.keys(modeLabels).filter(m=>m!==''&&m!==failedMode)).filter(m=>m!==failedMode&&Object.hasOwn(modeLabels,m))
   const seen=new Set<string>()
@@ -1235,7 +1246,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    focusAfterStatusAction=false
    ;(actions[0]||dialog.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
   }
-  if(!body.contains(player)&&player.closest('.player'))toast(reason,true)
+  if(!suppressMiniToast&&!body.contains(player)&&player.closest('.player'))toast(reason,true)
  }
 
  async function fetchTicket(mode:string,signal:AbortSignal){
@@ -1332,6 +1343,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     :'此浏览器无法播放，请切换转换方式。|Choose another playback mode.|再生方式を変更してください。')
    let probeContentType=''
    let httpFailed=false
+   let storageUnavailable=false
    let preferred:string[]|undefined
    let allowRetry=true
    try{
@@ -1355,6 +1367,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
       player.pause()
       reason=t('播放凭证连续失效，请检查设备时间后重试。|Playback ticket keeps expiring. Check your clock and retry.|再生チケットの失効が続いています。時刻を確認して再試行してください。')
      }else{
+      storageUnavailable=isStorageUnavailableErr(e)
       reason=message(e)
       if(e instanceof ApiError&&e.code==='transcoding'){
        const respVer=typeof e.data?.versionId==='string'?e.data.versionId:''
@@ -1473,7 +1486,8 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     }
     if(!stale()){
      nextRenewAt=0;clearRenewTimer();player.pause()
-     renderFailure(reason,mode,restart,preferred,allowRetry)
+     const handledUnavail=!isPublic&&storageUnavailable&&opts?.onTrackUnavailable?.({reason,permanent:false})===true
+     renderFailure(reason,mode,restart,preferred,allowRetry,handledUnavail)
     }
    }finally{
     ctrl?.signal.removeEventListener('abort',onRunAbort)
@@ -1545,6 +1559,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     renewFailures=0
     loadedOnce=true
     lastAuthCheck=Date.now()
+    opts?.onTrackReady?.()
     if(activeMode!=='hls')scheduleAuthRecheck()
    }
    attachError(version,activeMode,0,()=>void start())
@@ -1571,7 +1586,8 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    renewing=false
    renewBlocking=false
    player.pause()
-   renderFailure(message(e),activeMode,()=>void start(),activeMode==='hls'?['remux','audio-track','transcode','audio']:undefined)
+   const handledUnavail=!isPublic&&isStorageUnavailableErr(e)&&opts?.onTrackUnavailable?.({reason:message(e),permanent:false})===true
+   renderFailure(message(e),activeMode,()=>void start(),activeMode==='hls'?['remux','audio-track','transcode','audio']:undefined,true,handledUnavail)
   }finally{
    if(renewCtrl===ctrl){
     renewCtrl=null
@@ -1936,6 +1952,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     renewFailures=0
     loadedOnce=true
     lastAuthCheck=Date.now()
+    opts?.onTrackReady?.()
     if(mode!=='hls')scheduleAuthRecheck()
    }
    attachError(version,mode,attempt,restart)
@@ -1945,7 +1962,8 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    if(runCtrl===ctrl)starting=false
    if(disposed||version!==sequence||runCtrl!==ctrl||ctrl.signal.aborted)return
    if(isAuthLoss(e)){stopOnAuthLoss(e);return}
-   renderFailure(message(e),mode,restart)
+   const handledUnavail=!isPublic&&isStorageUnavailableErr(e)&&opts?.onTrackUnavailable?.({reason:message(e),permanent:false})===true
+   renderFailure(message(e),mode,restart,undefined,true,handledUnavail)
   }
  }
  modes.onchange=()=>{if(!disposed&&!revoked)void start()}

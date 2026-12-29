@@ -2687,6 +2687,16 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   toast(msg,nextFolder.permission==='read')
   announce(msg)
  }
+ const emitFolderListUpdated=()=>{
+  if(!home||signal.aborted)return
+  const combined=filterExtra.length?[...items,...filterExtra]:items
+  window.dispatchEvent(new CustomEvent('folderlistupdated',{detail:{
+   uid:state.user?.id||'',
+   parent,
+   items:combined,
+   complete:!pageHasMore&&!filterText
+  }}))
+ }
  const applyListing=async(r:Listing,preserve:boolean,reqSignal?:AbortSignal,expectedGen?:number,refreshedFilterTail?:{extra:Entry[];hasMore:boolean;cursor:string;checked:boolean;err:string},opts?:{suppressShareNotice?:boolean})=>{
   let fallbackName=''
   if(home&&parent&&!r.breadcrumbs?.some(x=>x.id===parent)){
@@ -2765,6 +2775,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   renderBreadcrumbs(r.breadcrumbs,fallbackName)
   apply(preserve)
+  emitFolderListUpdated()
   if(preserve&&!opts?.suppressShareNotice)announceShareTransition(prevFolder,currentFolder)
   return true
  }
@@ -2850,6 +2861,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      renderVirtualRows(true)
     }
    })
+   emitFolderListUpdated()
    renderPager()
   }catch(e){
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen||seq!==filterSeq||reqFilter!==filterText||reqSort!==sort.value||reqDesc!==desc)return
@@ -2907,6 +2919,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     area.scrollLeft=scrollLeft
     renderVirtualRows(true)
    })
+   emitFolderListUpdated()
    renderPager()
   }catch(e){
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen||reqSort!==sort.value||reqDesc!==desc)return

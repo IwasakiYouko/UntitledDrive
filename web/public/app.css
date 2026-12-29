@@ -277,6 +277,7 @@ body:has(.player) .tasks{bottom:calc(96px + env(safe-area-inset-bottom));max-hei
 .playerHead{flex:0 1 420px;min-width:0;flex-wrap:nowrap;gap:6px}
 .playerState{flex:none;display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:var(--r-pill);border:1px solid var(--border-strong);background:var(--surface-sunken);color:var(--text-2);font-size:12px;font-weight:500;line-height:1.4;white-space:nowrap}
 .playerState.playing{border-color:var(--primary);background:var(--selected);color:var(--primary)}
+.playerState.warn{border-color:var(--danger);background:var(--surface-sunken);color:var(--danger)}
 .playerCtrls{flex:0 0 auto;flex-wrap:nowrap;gap:4px;margin-left:auto}
 .playerTitle{flex:1;min-width:0}
 .player audio{flex:1 1 260px;min-width:220px;max-width:100%}
@@ -284,6 +285,9 @@ body:has(.player) .tasks{bottom:calc(96px + env(safe-area-inset-bottom));max-hei
 .queueList{gap:8px}
 .queueItem{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left;min-height:44px;overflow-wrap:anywhere}
 .queueItem[aria-current="true"]{border:2px solid var(--primary);font-weight:500}
+.queueItem.unavailable{border-style:dashed;opacity:.85}
+.queueItem.unavailable .queueItemState{border-color:var(--danger);color:var(--danger)}
+.queueItem[aria-current="true"].unavailable .queueItemState{border-color:currentColor;color:inherit}
 .queueItemName{flex:1;min-width:0;overflow-wrap:anywhere}
 .queueItemState{flex:none;font-size:12px;font-weight:500;white-space:nowrap;padding:1px 6px;border-radius:var(--r-pill);border:1px solid currentColor}
 .queueMoreRow{align-items:center;justify-content:space-between;gap:8px;padding-top:4px}
@@ -718,8 +722,10 @@ kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);lin
  .bottom .active{border-top:3px solid Highlight}
  .outline,dialog .icon,.tools.selecting button,.taskOps button,.tasksHead button,.listPager button,.staleNotice button,.readonlyBar button,.toastBtn,.playerCtrls button,.playerHead button,.queueItem,.queueMoreRow button{border:1px solid ButtonBorder}
  .queueItem[aria-current="true"]{border:2px solid Highlight;border-left-width:5px;background:Highlight;color:HighlightText;forced-color-adjust:none}
+ .queueItem.unavailable{opacity:1;border-style:dashed}
  .playerState{border:1px solid CanvasText}
  .playerState.playing{border-color:Highlight;background:Highlight;color:HighlightText;forced-color-adjust:none}
+ .playerState.warn{border:2px dashed Highlight}
  .cropFrame{border:2px solid CanvasText}
  .cropFrame.circle::after{border:3px solid Highlight;outline:2px solid Canvas;outline-offset:-5px;forced-color-adjust:none}
  .cropFrame:has(.cropCanvas:focus-visible){outline:3px solid Highlight;outline-offset:2px}

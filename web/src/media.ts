@@ -349,7 +349,13 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  const versionNotice=isPinnedVersion?h('p','viewerNotice wrap',t(isHistoricalVersion
   ?'当前正在预览历史版本（不影响或替换当前版本）。|Previewing a historical version (does not affect or replace the current version).|履歴バージョンをプレビュー中です（現在のバージョンには影響しません）。'
   :'当前预览已锁定至所选版本。|Preview is pinned to the selected file version.|選択したファイルバージョンに固定してプレビュー中です。')):null
+ let audioHeadingInfo:((entry:Entry)=>{idx:number;len:number;more:boolean}|null)|null=null
  const headingFor=(entry:Entry)=>{
+  const aud=audioHeadingInfo?.(entry)
+  if(aud){
+   const pos=(aud.len>1||aud.more)&&aud.idx>=0?` (${aud.idx+1} / ${aud.len}${aud.more?'+':''})`:''
+   return `${t('预览|Preview|プレビュー')} · ${entry.name}${pos}`
+  }
   const idx=all.indexOf(entry)
   const pos=all.length>1&&idx>=0?` (${idx+1} / ${all.length})`:''
   return `${t('预览|Preview|プレビュー')} · ${entry.name}${pos}`
@@ -374,6 +380,8 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  let inPlaceAudioStep:((n:number,fromControl?:'prev'|'next'|'key')=>boolean)|null=null
  let activeMiniOpen=():boolean=>false
  let stopActivePreview:((reasonMsg:string)=>void)|null=null
+ let onLiveMetaSync:((fresh:Entry)=>void)|null=null
+ let onLiveTrackUnavailable:((reasonMsg:string,permanent:boolean)=>boolean)|null=null
  const liveViewCtrl=new AbortController()
  let liveCheckCtrl:AbortController|null=null
  let liveCheckTimer=0
@@ -411,6 +419,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   restoreExitFocus()
  })
  const step=(n:number,fromControl?:'prev'|'next'|'key')=>{
+  if(liveAccessLost)return
   if(inPlaceAudioStep&&inPlaceAudioStep(n,fromControl))return
   stepping=true
   d.dataset.customFocus='1'
@@ -470,6 +479,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   preview(updated,all,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,playlist:navOpts?.playlist,opener:origOpener})
  }
  const showRevokedPreview=(reasonMsg:string)=>{
+  if(onLiveTrackUnavailable&&onLiveTrackUnavailable(reasonMsg,true))return
   if(liveAccessLost)return
   liveAccessLost=true
   detachLiveWatch()
@@ -477,6 +487,8 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   liveViewCtrl.abort()
   if(downloadBtn){downloadBtn.hidden=true;downloadBtn.disabled=true}
   if(shareBtn){shareBtn.hidden=true;shareBtn.disabled=true}
+  if(prevBtn){prevBtn.hidden=true;prevBtn.disabled=true}
+  if(nextBtn){nextBtn.hidden=true;nextBtn.disabled=true}
   if(stopActivePreview){
    stopActivePreview(reasonMsg)
    return
@@ -508,7 +520,13 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
     cur.name=fresh.name
     if(h2){h2.textContent=headingFor(cur);h2.title=cur.name}
    }
+   cur.unavailable=fresh.unavailable===true
    if(shareBtn)shareBtn.hidden=!canShareEntry(cur)
+   if(fresh.unavailable===true){
+    const unavailMsg=t('该文件当前存储暂时不可用，已停止播放；可稍后重试或切换其他曲目。|This file’s storage is temporarily unavailable; playback stopped. Retry later or switch to another track.|このファイルの保存先が一時的に利用できないため再生を停止しました。後で再試行するか別の曲へ切り替えてください。')
+    if(onLiveTrackUnavailable&&onLiveTrackUnavailable(unavailMsg,false))return
+   }
+   onLiveMetaSync?.(fresh)
    const pinned=Boolean(!publicPath&&cur.previewVersion)
    if(!pinned&&fresh.versionId&&cur.versionId&&fresh.versionId!==cur.versionId){
     const msg=t('检测到该文件已更新为新版本；当前预览仍显示打开时的版本。|A newer version of this file is available; preview still shows the version opened earlier.|このファイルの新しいバージョンが保存されました（現在は開いた時点のバージョンを表示中です）。')
@@ -643,8 +661,15 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      let moreTracksPromise:Promise<{added:number;hasMore:boolean;failed:boolean}>|null=null
      let playlistErr=''
      let stepGen=0
+     const unavailableTracks=new Map<string,{reason:string;permanent:boolean}>()
+     const trackTempUnavailMsg='该文件当前存储暂时不可用，无法播放；可稍后重试或切换其他曲目。|This track’s storage is temporarily unavailable. Retry later or switch to another track.|この曲の保存先が一時的に利用できません。後で再試行するか別の曲へ切り替えてください。'
+     const trackGoneMsg='原文件已不存在、已移入回收站或共享访问权限已取消，无法继续播放。|This track no longer exists, was moved to Trash, or share access was revoked.|この曲は存在しないか、ゴミ箱へ移動または共有アクセス権が取り消されました。'
+     const trackMissingInDirMsg='该曲目已不在当前目录中（可能已移动或删除）。|This track is no longer in this folder (it may have been moved or deleted).|この曲は現在のフォルダに見つかりません（移動または削除された可能性があります）。'
      const hasMoreTracks=():boolean=>Boolean(playlist&&!playlistExhausted&&playlist.hasMore())
      const canNavigateTracks=():boolean=>songs.length>1||hasMoreTracks()
+     if(pureInSiteAudio){
+      audioHeadingInfo=(entry:Entry)=>({idx:songs.indexOf(entry),len:songs.length,more:hasMoreTracks()})
+     }
      const mediaTools=h('div','row mediaToolGroup')
      tools.append(mediaTools,speed)
      const ownerUid=state.user?.id||''
@@ -653,11 +678,13 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      let isMinimized=false
      let miniBar:HTMLElement|null=null,miniTitleEl:HTMLElement|null=null,miniStateEl:HTMLElement|null=null,miniLiveEl:HTMLElement|null=null
      let miniPrevBtn:HTMLButtonElement|null=null,miniNextBtn:HTMLButtonElement|null=null
+     let minBtn:HTMLButtonElement|null=null,queueBtn:HTMLButtonElement|null=null
      let miniAnnounceSeq=0
      let openQueueDlg:HTMLDialogElement|null=null
      let syncQueueUI:(()=>void)|null=null
      let announceQueue:((msg:string)=>void)|null=null
      let disposeMedia:(()=>void)|null=null
+     const curUnavailable=()=>unavailableTracks.get(cur.id)||(cur.unavailable===true?{reason:t(trackTempUnavailMsg),permanent:false}:undefined)
      const allOrderLabels:Record<AudioPlayOrder,string>={
       sequential:'顺序播放|Sequential|順番再生',
       'loop-one':'单曲循环|Repeat one|1曲リピート',
@@ -709,8 +736,8 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       try{
        if(typeof MediaMetadata!=='undefined')ms.metadata=new MediaMetadata({title:cur.name})
       }catch{}
-      try{ms.playbackState=player.paused?'paused':'playing'}catch{}
-      try{ms.setActionHandler('play',()=>{if(!mediaCleaned)void player.play().catch(()=>{})})}catch{}
+      try{ms.playbackState=curUnavailable()?'none':(player.paused?'paused':'playing')}catch{}
+      try{ms.setActionHandler('play',()=>{if(!mediaCleaned&&!curUnavailable())void player.play().catch(()=>{})})}catch{}
       try{ms.setActionHandler('pause',()=>{if(!mediaCleaned)player.pause()})}catch{}
       try{ms.setActionHandler('previoustrack',canNavigateTracks()?()=>{if(!mediaCleaned)void stepSong(-1,d.open,false)}:null)}catch{}
       try{ms.setActionHandler('nexttrack',canNavigateTracks()?()=>{if(!mediaCleaned)void stepSong(1,d.open,false)}:null)}catch{}
@@ -742,32 +769,36 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      }
      function syncMiniLabel():void{
       if(!miniBar||!miniTitleEl)return
-      const stateTxt=playbackStateLabel(player.paused)
+      const unavail=curUnavailable()
+      const stateTxt=unavail?t('不可用|Unavailable|利用不可'):playbackStateLabel(player.paused)
       miniTitleEl.textContent=cur.name
       miniTitleEl.title=cur.name
       if(miniStateEl){
-       miniStateEl.textContent=(player.paused?'⏸ ':'▶ ')+stateTxt
-       miniStateEl.className=player.paused?'playerState':'playerState playing'
+       miniStateEl.textContent=(unavail?'⚠ ':(player.paused?'⏸ ':'▶ '))+stateTxt
+       miniStateEl.className=unavail?'playerState warn':(player.paused?'playerState':'playerState playing')
       }
       miniBar.setAttribute('aria-label',`${t('迷你音频播放器|Mini audio player|ミニオーディオプレーヤー')} · ${stateTxt} · ${cur.name}${miniPosSuffix()} · ${t(allOrderLabels[playOrder])}`)
      }
      function syncTrackUI(announceChange:boolean):void{
       const nextHeading=headingFor(cur)
+      const unavail=curUnavailable()
       if(h2){h2.textContent=nextHeading;h2.title=cur.name}
-      if(shareBtn)shareBtn.hidden=!canShareEntry(cur)
+      if(downloadBtn){downloadBtn.hidden=Boolean(unavail?.permanent);downloadBtn.disabled=Boolean(unavail)}
+      if(shareBtn){shareBtn.hidden=Boolean(unavail?.permanent)||!canShareEntry(cur);shareBtn.disabled=Boolean(unavail?.permanent)}
       player.setAttribute('aria-label',cur.name)
       syncNavButtons()
       syncMiniLabel()
       syncQueueUI?.()
       syncMediaSession(true)
       if(announceChange){
+       const stateTxt=unavail?t('不可用|Unavailable|利用不可'):playbackStateLabel(player.paused)
        if(openQueueDlg?.open&&announceQueue){
-        announceQueue(`${playbackStateLabel(player.paused)} · ${cur.name}${miniPosSuffix()}`)
+        announceQueue(`${stateTxt} · ${cur.name}${miniPosSuffix()}`)
        }else if(d.open){
         viewerLive.textContent=''
         queueMicrotask(()=>{if(d.open&&!mediaCleaned)viewerLive.textContent=nextHeading})
        }else if(miniBar?.isConnected){
-        announceMini(`${playbackStateLabel(player.paused)} · ${cur.name}${miniPosSuffix()}`)
+        announceMini(`${stateTxt} · ${cur.name}${miniPosSuffix()}`)
        }
       }
      }
@@ -836,7 +867,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        }catch(e){
         if(mediaCleaned||playlistCtrl.signal.aborted)return {added:0,hasMore:false,failed:false}
         if(e instanceof DOMException&&e.name==='AbortError')return {added:0,hasMore:false,failed:false}
-        if(e instanceof ApiError&&(e.status===401||e.status===403||e.status===404)){
+        if(e instanceof ApiError&&(e.status===401||e.status===403||e.status===404||e.status===410)){
          playlistExhausted=true
         }
         playlistErr=message(e)
@@ -865,6 +896,72 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       }
       if(canNavigateTracks())void stepSong(1,true,true)
      }
+     function renderCurUnavailableBody(reasonMsg:string,permanent:boolean):void{
+      if(mediaCleaned||!d.open||isMinimized)return
+      const errP=h('p','wrap',reasonMsg)
+      errP.setAttribute('role','alert')
+      const actions:HTMLElement[]=[]
+      if(!permanent){
+       actions.push(btn(retry,()=>{
+        if(mediaCleaned)return
+        unavailableTracks.delete(cur.id)
+        cur.unavailable=false
+        mountTrack(cur,true)
+       },'outline'))
+      }
+      if(canNavigateTracks()){
+       actions.push(btn('播放列表|Queue|再生リスト',openQueue,'outline'))
+      }
+      body.replaceChildren(h('div','stack mediaStatus',
+       h('strong','wrap',cur.name),
+       errP,
+       actions.length?h('div','row mediaActions',...actions):null
+      ))
+      const openDialogs=document.querySelectorAll('dialog[open]')
+      const active=document.activeElement
+      if(openDialogs[openDialogs.length-1]===d&&(!active||active===document.body||!active.isConnected||active===d||body.contains(active))){
+       ;(actions[0]||d.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
+      }
+     }
+     function markCurrentUnavailable(reasonMsg:string,permanent:boolean,keepReadersDialogBody=false):boolean{
+      if(mediaCleaned)return true
+      unavailableTracks.set(cur.id,{reason:reasonMsg,permanent})
+      cur.unavailable=true
+      clearLiveNotice()
+      if(permanent&&!canNavigateTracks()){
+       liveAccessLost=true
+       detachLiveWatch()
+       liveViewCtrl.abort()
+       if(downloadBtn){downloadBtn.hidden=true;downloadBtn.disabled=true}
+       if(shareBtn){shareBtn.hidden=true;shareBtn.disabled=true}
+       if(prevBtn){prevBtn.hidden=true;prevBtn.disabled=true}
+       if(nextBtn){nextBtn.hidden=true;nextBtn.disabled=true}
+       orderSelect.hidden=true;orderSelect.disabled=true
+       speed.hidden=true;speed.disabled=true
+       if(minBtn){minBtn.hidden=true;minBtn.disabled=true}
+       if(queueBtn){queueBtn.hidden=true;queueBtn.disabled=true}
+       stopActivePreview?.(reasonMsg)
+       return true
+      }
+      if(permanent||!keepReadersDialogBody){
+       player.removeEventListener('ended',onTrackEnded)
+       disposeMedia?.();disposeMedia=null
+       mediaTools.replaceChildren()
+       player.pause()
+       player.removeAttribute('src')
+       player.load()
+      }
+      syncTrackUI(false)
+      if(isMinimized&&miniBar?.isConnected){
+       toast(reasonMsg,true)
+       announceMini(`${t('不可用|Unavailable|利用不可')} · ${cur.name} · ${reasonMsg}`)
+       return true
+      }
+      if(d.open&&(!keepReadersDialogBody||permanent)){
+       renderCurUnavailableBody(reasonMsg,permanent)
+      }
+      return true
+     }
      function mountTrack(nextEntry:Entry,announceChange=false):void{
       if(mediaCleaned)return
       stepGen++
@@ -874,17 +971,46 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       clearLiveNotice()
       player.removeEventListener('ended',onTrackEnded)
       disposeMedia?.();disposeMedia=null
-      for(const node of [...body.childNodes])if(node!==player)node.remove()
-      mediaTools.replaceChildren()
       const track=nextEntry
       cur=track
+      const knownUnavail=unavailableTracks.get(track.id)
+      if(knownUnavail?.permanent){
+       mediaTools.replaceChildren()
+       syncTrackUI(announceChange)
+       if(!isMinimized&&d.open)renderCurUnavailableBody(knownUnavail.reason||t(trackGoneMsg),true)
+       else if(isMinimized&&miniBar?.isConnected){
+        const msg=knownUnavail.reason||t(trackGoneMsg)
+        toast(msg,true)
+        announceMini(`${t('不可用|Unavailable|利用不可')} · ${track.name} · ${msg}`)
+       }
+       return
+      }
+      if(knownUnavail){
+       unavailableTracks.delete(track.id)
+       track.unavailable=false
+      }
+      for(const node of [...body.childNodes])if(node!==player)node.remove()
+      if(!isMinimized&&!body.contains(player))body.append(player)
+      mediaTools.replaceChildren()
       const rate=Number(speed.value)||1
       player.defaultPlaybackRate=rate
       player.playbackRate=rate
       syncTrackUI(announceChange)
       disposeMedia=mediaControls('audio',player,body,mediaTools,action=>trackSrc(track,action),false,onAuthLost,{
        ...buildMediaOpts(track),
-       onSpeedChange:r=>{if(!mediaCleaned){speed.value=String(r);player.defaultPlaybackRate=r;void prefs({speed:String(r)}).catch(fail)}}
+       onSpeedChange:r=>{if(!mediaCleaned){speed.value=String(r);player.defaultPlaybackRate=r;void prefs({speed:String(r)}).catch(fail)}},
+       onTrackUnavailable:info=>{
+        if(mediaCleaned||cur!==track)return true
+        return markCurrentUnavailable(info.reason,info.permanent,!info.permanent)
+       },
+       onTrackReady:()=>{
+        if(mediaCleaned||cur!==track)return
+        if(unavailableTracks.has(track.id)||track.unavailable){
+         unavailableTracks.delete(track.id)
+         track.unavailable=false
+         syncTrackUI(false)
+        }
+       }
       })
       player.addEventListener('ended',onTrackEnded)
      }
@@ -970,6 +1096,57 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       }
      }
      activeMiniOpen=()=>!mediaCleaned&&isMinimized&&Boolean(miniBar?.isConnected)
+     onLiveMetaSync=(fresh:Entry)=>{
+      if(mediaCleaned)return
+      if(fresh.unavailable!==true&&unavailableTracks.get(cur.id)?.permanent===false){
+       unavailableTracks.delete(cur.id)
+       cur.unavailable=false
+      }
+      syncTrackUI(false)
+     }
+     onLiveTrackUnavailable=(reasonMsg:string,permanent:boolean)=>markCurrentUnavailable(reasonMsg,permanent,false)
+     const onFolderListUpdated=(ev:Event):void=>{
+      if(mediaCleaned)return
+      const detail=(ev as CustomEvent<{uid?:string;parent?:string;items?:Entry[];complete?:boolean}>).detail
+      if(!detail||!Array.isArray(detail.items))return
+      if(detail.uid&&ownerUid&&detail.uid!==ownerUid)return
+      const byId=new Map<string,Entry>()
+      for(const it of detail.items)byId.set(it.id,it)
+      let changed=false
+      let curWentUnavail=false
+      for(const y of songs){
+       const fresh=byId.get(y.id)
+       if(fresh){
+        if(fresh.name&&fresh.name!==y.name){y.name=fresh.name;changed=true}
+        if(fresh.permission!==y.permission){y.permission=fresh.permission;changed=true}
+        if(fresh.shareRootId!==y.shareRootId){y.shareRootId=fresh.shareRootId;changed=true}
+        if(fresh.versionId&&fresh.versionId!==y.versionId){y.versionId=fresh.versionId;changed=true}
+        const isUnavail=fresh.unavailable===true
+        if(isUnavail!==Boolean(y.unavailable)){y.unavailable=isUnavail;changed=true}
+        if(isUnavail){
+         if(!unavailableTracks.has(y.id)){
+          unavailableTracks.set(y.id,{reason:t(trackTempUnavailMsg),permanent:false})
+          changed=true
+         }
+         if(y===cur)curWentUnavail=true
+        }else if(unavailableTracks.get(y.id)?.permanent===false){
+         unavailableTracks.delete(y.id)
+         changed=true
+        }
+       }else if(detail.complete&&(y.parentId||'')===(detail.parent||'')&&y!==cur){
+        if(!unavailableTracks.has(y.id)){
+         unavailableTracks.set(y.id,{reason:t(trackMissingInDirMsg),permanent:false})
+         changed=true
+        }
+       }
+      }
+      if(curWentUnavail){
+       markCurrentUnavailable(t(trackTempUnavailMsg),false,false)
+      }else if(changed){
+       syncTrackUI(false)
+      }
+     }
+     window.addEventListener('folderlistupdated',onFolderListUpdated)
      stopActivePreview=(reasonMsg:string)=>{
       const miniEl=miniBar
       const hadMiniFocus=Boolean(miniEl&&miniEl.contains(document.activeElement))
@@ -994,6 +1171,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       if(mediaCleaned)return
       mediaCleaned=true
       detachLiveWatch()
+      window.removeEventListener('folderlistupdated',onFolderListUpdated)
       stepGen++
       miniAnnounceSeq++
       playlistCtrl.abort()
@@ -1061,9 +1239,20 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        const stateEl=h('span','queueItemState')
        stateEl.hidden=true
        const b=btn('',()=>{
+        const unavail=unavailableTracks.get(y.id)
+        if(unavail?.permanent){
+         const msg=unavail.reason||t(trackGoneMsg)
+         toast(msg,true)
+         announceInQueue(msg)
+         return
+        }
         q.close()
         if(mediaCleaned)return
         if(y===cur){
+         if(unavail||cur.unavailable===true){
+          mountTrack(y,true)
+          return
+         }
          if(player.paused)void player.play().catch(()=>{})
          return
         }
@@ -1085,24 +1274,39 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        const moreNote=more
         ?(l==='en'?' (more folder items not yet loaded)':l==='ja'?'（未読込のフォルダ項目あり）':'（目录仍有更多未加载项）')
         :''
-       const playTxt=playbackStateLabel(player.paused)
+       const curUnavail=curUnavailable()
+       const playTxt=curUnavail?t('不可用|Unavailable|利用不可'):playbackStateLabel(player.paused)
        metaEl.textContent=`${posLabel}${moreNote} · ${playTxt} · ${t(allOrderLabels[playOrder])}`
        const nodes:HTMLButtonElement[]=[]
-       const stateBadge=(player.paused?'⏸ ':'▶ ')+playTxt
+       const activePlayTxt=playbackStateLabel(player.paused)
+       const stateBadge=(player.paused?'⏸ ':'▶ ')+activePlayTxt
+       const unavailTxt=t('不可用|Unavailable|利用不可')
        for(let i=0;i<songs.length;i++){
         const y=songs[i]
         const rec=ensureSongBtn(y)
         const active=y===cur
-        rec.btn.className=active?'primary queueItem':'outline queueItem'
+        const unavail=unavailableTracks.get(y.id)||(y.unavailable===true?{reason:t(trackTempUnavailMsg),permanent:false}:undefined)
+        rec.btn.className=(active?'primary queueItem':'outline queueItem')+(unavail?' unavailable':'')
         if(rec.nameEl.textContent!==y.name)rec.nameEl.textContent=y.name
-        rec.stateEl.hidden=!active
-        if(active){
+        if(unavail){
+         rec.stateEl.hidden=false
+         rec.stateEl.textContent='⚠ '+unavailTxt
+         if(active)rec.btn.setAttribute('aria-current','true')
+         else rec.btn.removeAttribute('aria-current')
+         if(unavail.permanent)rec.btn.setAttribute('aria-disabled','true')
+         else rec.btn.removeAttribute('aria-disabled')
+         rec.btn.setAttribute('aria-label',`${i+1} / ${songs.length}${more?'+':''} · ${y.name}${active?` · ${t('当前曲目|Current track|現在の曲')}`:''} · ${unavailTxt}`)
+        }else if(active){
+         rec.stateEl.hidden=false
          rec.stateEl.textContent=stateBadge
          rec.btn.setAttribute('aria-current','true')
-         rec.btn.setAttribute('aria-label',`${i+1} / ${songs.length}${more?'+':''} · ${y.name} · ${t('当前曲目|Current track|現在の曲')} · ${playTxt}`)
+         rec.btn.removeAttribute('aria-disabled')
+         rec.btn.setAttribute('aria-label',`${i+1} / ${songs.length}${more?'+':''} · ${y.name} · ${t('当前曲目|Current track|現在の曲')} · ${activePlayTxt}`)
         }else{
+         rec.stateEl.hidden=true
          rec.stateEl.textContent=''
          rec.btn.removeAttribute('aria-current')
+         rec.btn.removeAttribute('aria-disabled')
          rec.btn.setAttribute('aria-label',`${i+1} / ${songs.length}${more?'+':''} · ${y.name}`)
         }
         nodes.push(rec.btn)
@@ -1174,15 +1378,20 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        stepping=false
        isMinimized=false
        const wasPlaying=!player.paused&&!player.ended
-       const liveNode=body.querySelector('.srOnly')
-       if(liveNode)body.insertBefore(player,liveNode)
-       else body.append(player)
+       const curUnavail=curUnavailable()
        bar.remove()
        miniBar=null;miniTitleEl=null;miniStateEl=null;miniLiveEl=null;miniPrevBtn=null;miniNextBtn=null
        document.querySelectorAll<HTMLDialogElement>('dialog.viewer[open]').forEach(old=>{if(old!==d)old.close()})
        document.body.append(d)
        d.showModal()
-       if(wasPlaying&&player.paused)void player.play().catch(()=>{})
+       if(curUnavail&&!disposeMedia){
+        renderCurUnavailableBody(curUnavail.reason,curUnavail.permanent)
+        return
+       }
+       const liveNode=body.querySelector('.srOnly')
+       if(liveNode)body.insertBefore(player,liveNode)
+       else body.append(player)
+       if(wasPlaying&&player.paused&&!curUnavail)void player.play().catch(()=>{})
        const closeDlgBtn=d.querySelector<HTMLButtonElement>('.row:first-child button')
        ;(closeDlgBtn||player).focus({preventScroll:true})
       },'icon','展开播放器|Expand player|プレーヤーを拡大')
@@ -1212,9 +1421,11 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       expandBtn.focus({preventScroll:true})
       announceMini(`${t('已最小化播放器|Player minimized|プレーヤーを最小化しました')} · ${cur.name}${miniPosSuffix()}`)
      }
-     tools.append(orderSelect,btn('最小化|Minimize|最小化',mini,'outline'),btn('播放列表|Queue|再生リスト',openQueue,'outline'))
+     minBtn=btn('最小化|Minimize|最小化',mini,'outline')
+     queueBtn=btn('播放列表|Queue|再生リスト',openQueue,'outline')
+     tools.append(orderSelect,minBtn,queueBtn)
      mountTrack(x,false)
-     d.addEventListener('close',()=>{if(body.contains(player)){cleanupMedia();player.pause()}})
+     d.addEventListener('close',()=>{if(!minimizing&&!isMinimized){cleanupMedia();player.pause()}})
     }else{
      const disposeMedia=mediaControls(kind,player,body,tools,src,!!publicPath,onAuthLost,{
       ...mediaOpts,
@@ -2178,11 +2389,27 @@ function batchFailureReason(f:Data):string{
  }
  return String(f.message||f.code||'')
 }
-function showLinkBatchOutcome(actionLabel:string,res:Data,names:Map<string,string>,onClose?:()=>void){
+function showLinkBatchOutcome(actionLabel:string,res:Data,names:Map<string,string>,onClose?:()=>void,expectedCount?:number){
  const okList:Data[]=Array.isArray(res.succeeded)?res.succeeded:[]
  const badList:Data[]=Array.isArray(res.failed)?res.failed:[]
  const l=lang()
  if(!badList.length){
+  if(expectedCount!==undefined&&expectedCount>0&&okList.length<expectedCount){
+   const missing=expectedCount-okList.length
+   const summary=l==='en'
+    ?`Updated ${okList.length} item(s); ${missing} item(s) were not confirmed. Refresh the list to verify.`
+    :l==='ja'
+     ?`${okList.length} 件更新しましたが、${missing} 件の結果を確認できませんでした。一覧を更新して確認してください。`
+     :`已确认处理 ${okList.length} 项，另有 ${missing} 项结果未返回，请刷新列表核实。`
+   const sumEl=h('strong','',summary)
+   sumEl.setAttribute('role','alert')
+   const d=modal(actionLabel,sumEl,btn(closeText,()=>d.close(),'primary'))
+   if(onClose){
+    d.dataset.customFocus='1'
+    d.addEventListener('close',()=>{onClose()},{once:true})
+   }
+   return
+  }
   toast(l==='en'?`${t(actionLabel)}: ${okList.length} item(s) updated.`:l==='ja'?`${t(actionLabel)}：${okList.length} 件完了しました。`:`${t(actionLabel)}完成，共处理 ${okList.length} 项。`)
   onClose?.()
   return
@@ -2193,13 +2420,15 @@ function showLinkBatchOutcome(actionLabel:string,res:Data,names:Map<string,strin
   listEl.append(h('li','',`${label}：${batchFailureReason(f)}`))
  }
  const summary=l==='en'?`Succeeded: ${okList.length}, Failed: ${badList.length}`:l==='ja'?`成功 ${okList.length} 件・失敗 ${badList.length} 件`:`成功 ${okList.length} 项，失败 ${badList.length} 项`
- const d=modal(actionLabel,h('strong','',summary),listEl,btn(closeText,()=>d.close(),'primary'))
+ const sumEl=h('strong','',summary)
+ sumEl.setAttribute('role','alert')
+ const d=modal(actionLabel,sumEl,listEl,btn(closeText,()=>d.close(),'primary'))
  if(onClose){
   d.dataset.customFocus='1'
   d.addEventListener('close',()=>{onClose()},{once:true})
  }
 }
-function openBatchExtendModal(ids:string[],pol:LinkPolicy,names:Map<string,string>,onDone:(okIds:string[])=>void,onOutcomeClose?:()=>void){
+function openBatchExtendModal(ids:string[],pol:LinkPolicy,names:Map<string,string>,onDone:(okIds:string[],fromOpenModal:boolean)=>void,onOutcomeClose?:(fromOpenModal:boolean)=>void,signal?:AbortSignal){
  const modeChoices:Data={}
  for(const d of [1,7,30]){
   if(d<=pol.maxDays)modeChoices['d'+d]=`延长 ${d} 天|Extend +${d} day${d>1?'s':''}|+${d} 日延長`
@@ -2241,10 +2470,12 @@ function openBatchExtendModal(ids:string[],pol:LinkPolicy,names:Map<string,strin
    payload.expiresAt=new Date(ms).toISOString()
   }
   const res=await post('/links/batch',payload)
-  d.close()
+  const wasOpen=d.open
+  if(wasOpen){d.dataset.customFocus='1';d.close()}
+  if(signal?.aborted)return
   const okIds=(Array.isArray(res.succeeded)?res.succeeded:[]).map((x:Data)=>String(x.id))
-  onDone(okIds)
-  showLinkBatchOutcome(titleText,res,names,onOutcomeClose)
+  onDone(okIds,wasOpen)
+  showLinkBatchOutcome(titleText,res,names,()=>onOutcomeClose?.(wasOpen),ids.length)
  },
   hint(policyHintText(pol)),
   hint('每条链接在原到期时间（若已过期则从当前时间）基础上顺延；延长后超出最长期限、永久链接或已撤销项将逐条报错且不影响其他项。|Each link extends from its current expiry (or now if expired). Items exceeding the maximum lifetime, permanent links, or revoked links are reported individually without blocking others.|各リンクの現在期限（期限切れは現在時刻）から延長します。最大日数超過・無期限・失効済みの項目は個別に報告され、他項目の処理を妨げません。'),
@@ -2265,10 +2496,12 @@ export function shares(signal?:AbortSignal){
  const filter=select('status',{'':'全部|All|すべて',active:'生效中|Active|有効',soon:'即将过期|Expiring|期限間近',expired:'已过期/用尽|Expired / limit reached|期限切れ・上限',revoked:'已撤销|Revoked|失効'})
  filter.setAttribute('aria-label',t('按状态筛选|Filter by status|ステータスで絞り込み'))
  const selectedIds=new Set<string>()
- let loadSeq=0,loadCtrl:AbortController|null=null,currentInternal=false
+ let loadSeq=0,tabGen=0,filterGen=0,selGen=0,loadCtrl:AbortController|null=null,currentInternal=false
+ let linksLoaded=false,linksLoading=false,linksLoadErr=false
  let latestRows:Data[]=[],latestVisible:Data[]=[],latestPolicy:LinkPolicy=normalizePolicy()
+ let latestOwnedShareIds:string[]=[],latestReceivedShareIds:string[]=[]
  let pendingFocusKey:string|null=null
- signal?.addEventListener('abort',()=>{loadCtrl?.abort();loadCtrl=null},{once:true})
+ signal?.addEventListener('abort',()=>{tabGen++;loadCtrl?.abort();loadCtrl=null},{once:true})
  const rowNames=()=>{
   const m=new Map<string,string>()
   for(const r of latestRows)m.set(String(r.id),String(r.fileName||r.name||r.id))
@@ -2307,13 +2540,41 @@ export function shares(signal?:AbortSignal){
   }
   return 'batch:pickAll'
  }
- const runBatchAction=async(action:'revoke'|'delete',ids:string[],label:string,focusKey:string)=>{
+ const nextShareFocusAfter=(removedSid:string,isOwner:boolean):string=>{
+  const group=isOwner?latestOwnedShareIds:latestReceivedShareIds
+  const other=isOwner?latestReceivedShareIds:latestOwnedShareIds
+  const idx=group.indexOf(removedSid)
+  const suffix=isOwner?'save':'leave'
+  if(idx>=0){
+   if(idx+1<group.length)return `share:${group[idx+1]}:${suffix}`
+   if(idx-1>=0)return `share:${group[idx-1]}:${suffix}`
+  }
+  if(other.length)return `share:${other[0]}:${isOwner?'leave':'save'}`
+  return 'reload'
+ }
+ const confirmLinkBatch=(action:'revoke'|'delete',ids:string[],label:string,details:string,focusKey:string)=>{
   const names=rowNames()
-  const res=await post('/links/batch',{action,ids})
-  for(const ok of (Array.isArray(res.succeeded)?res.succeeded:[]))selectedIds.delete(String(ok.id))
-  pendingFocusKey=focusKey
-  void show(false)
-  showLinkBatchOutcome(label,res,names,()=>restoreFocus(focusKey))
+  const startTabGen=tabGen,startSelGen=selGen,startFilterGen=filterGen
+  let outcome:Data|null=null
+  let finalized=false
+  const finish=(fromClose:boolean)=>{
+   if(finalized||!outcome||signal?.aborted)return
+   finalized=true
+   const okList:Data[]=Array.isArray(outcome.succeeded)?outcome.succeeded:[]
+   if(!currentInternal&&tabGen===startTabGen&&selGen===startSelGen){
+    for(const ok of okList)selectedIds.delete(String(ok.id))
+   }
+   const canRefocus=fromClose&&!currentInternal&&tabGen===startTabGen&&filterGen===startFilterGen
+   if(!currentInternal&&tabGen===startTabGen){
+    if(canRefocus)pendingFocusKey=focusKey
+    void show(false)
+   }
+   showLinkBatchOutcome(label,outcome,names,()=>{if(canRefocus)restoreFocus(focusKey)},ids.length)
+  }
+  ask(label,details,async()=>{
+   outcome=await post('/links/batch',{action,ids})
+   if(!document.querySelector('dialog[open]'))finish(false)
+  },()=>finish(true))
  }
  const syncBatchBar=()=>{
   if(currentInternal||!latestVisible.length){batchBar.hidden=true;return}
@@ -2322,6 +2583,7 @@ export function shares(signal?:AbortSignal){
   const chosen=visIds.filter(k=>selectedIds.has(k))
   const allPicked=visIds.length>0&&chosen.length===visIds.length
   const pickAllBtn=btn(allPicked?'取消全选|Deselect all|選択解除':'全选当前筛选|Select filtered|表示中を全選択',()=>{
+   selGen++
    if(allPicked)visIds.forEach(k=>selectedIds.delete(k))
    else visIds.forEach(k=>selectedIds.add(k))
    renderLinksList()
@@ -2331,20 +2593,34 @@ export function shares(signal?:AbortSignal){
   const countEl=h('small','muted',chosen.length+' '+t('项已选|selected|件選択中'))
   const extendBtn=btn('批量延长|Extend|一括延長',()=>{
    const chosenIds=[...chosen]
-   openBatchExtendModal(chosenIds,latestPolicy,rowNames(),okIds=>{okIds.forEach(k=>selectedIds.delete(k));pendingFocusKey='batch:pickAll';void show(false)},()=>restoreFocus('batch:pickAll'))
+   const startTabGen=tabGen,startSelGen=selGen,startFilterGen=filterGen
+   openBatchExtendModal(chosenIds,latestPolicy,rowNames(),(okIds,fromOpen)=>{
+    if(signal?.aborted)return
+    if(!currentInternal&&tabGen===startTabGen&&selGen===startSelGen){
+     okIds.forEach(k=>selectedIds.delete(k))
+    }
+    if(!currentInternal&&tabGen===startTabGen){
+     if(fromOpen&&filterGen===startFilterGen)pendingFocusKey='batch:pickAll'
+     void show(false)
+    }
+   },fromOpen=>{
+    if(fromOpen&&!signal?.aborted&&!currentInternal&&tabGen===startTabGen&&filterGen===startFilterGen){
+     restoreFocus('batch:pickAll')
+    }
+   },signal)
   },'outline')
   extendBtn.dataset.linkFocus='batch:extend'
   const revokeBtn=btn('批量撤销|Revoke selected|一括失効',()=>{
    const chosenIds=[...chosen]
    const msg=t('确定撤销所选分享链接？撤销后链接立即失效并清除密文，保留历史记录与审计日志。|Revoke selected links? Access stops immediately and ciphertexts are cleared while keeping history records and audit logs.|選択した共有リンクを失効しますか？アクセスは即時停止し、履歴と監査ログは保持されます。')
-   ask('批量撤销|Revoke selected|一括失効',`${chosenIds.length} ${t('项|items|件')} · ${msg}`,()=>runBatchAction('revoke',chosenIds,'批量撤销|Revoke selected|一括失効','batch:pickAll'))
+   confirmLinkBatch('revoke',chosenIds,'批量撤销|Revoke selected|一括失効',`${chosenIds.length} ${t('项|items|件')} · ${msg}`,'batch:pickAll')
   },'outline')
   revokeBtn.dataset.linkFocus='batch:revoke'
   const removeBtn=btn(removeRecordLabel,()=>{
    const chosenIds=[...chosen]
    const focusAfter=nextLinkFocusAfter(new Set(chosenIds))
    const msg=t('仅从「我的分享」移除已撤销、已过期或次数已用尽的历史记录；生效中的链接将被拒绝且保持有效。移除后不可再复制、编辑或延长；后台访问与流量统计及审计日志仍按站点保留期限留存。|Removes only inactive historical records (revoked, expired, or exhausted) from My Links. Active links are rejected and stay active. Removed records cannot be copied, edited, or extended; admin visit/traffic statistics and audit logs remain per site retention policy.|失効済み・期限切れ・上限到達の履歴のみ「共有リンク」から削除します（有効なリンクは拒否され維持されます）。削除後はコピー・編集・延長できません。管理画面のアクセス・転送統計と監査ログは保持期間に従い保持されます。')
-   ask(removeRecordLabel,`${chosenIds.length} ${t('项|items|件')} · ${msg}`,()=>runBatchAction('delete',chosenIds,removeRecordLabel,focusAfter))
+   confirmLinkBatch('delete',chosenIds,removeRecordLabel,`${chosenIds.length} ${t('项|items|件')} · ${msg}`,focusAfter)
   },'danger')
   removeBtn.dataset.linkFocus='batch:remove'
   extendBtn.disabled=!chosen.length
@@ -2353,6 +2629,7 @@ export function shares(signal?:AbortSignal){
   batchBar.replaceChildren(pickAllBtn,countEl,extendBtn,revokeBtn,removeBtn)
  }
  const renderLinksList=()=>{
+  const listTabGen=tabGen
   latestVisible=latestRows.filter(r=>{
    if(!filter.value)return true
    const st=linkState(r)
@@ -2375,6 +2652,7 @@ export function shares(signal?:AbortSignal){
    cb.dataset.linkFocus=`check:${rid}`
    cb.setAttribute('aria-label',itemTitle)
    cb.onchange=()=>{
+    selGen++
     if(cb.checked)selectedIds.add(rid);else selectedIds.delete(rid)
     renderLinksList()
     for(const el of box.querySelectorAll<HTMLInputElement>('input[name="linkSelected"]')){
@@ -2383,21 +2661,42 @@ export function shares(signal?:AbortSignal){
    }
    const cbBox=h('span','checkBox');cbBox.setAttribute('aria-hidden','true')
    const cbWrap=h('label','rowCheck inlineCheck',cb,cbBox)
-   const ops=row(...linkCopyButtons(r,()=>{pendingFocusKey=`check:${rid}`;void show(false)},itemTitle,`act:${rid}`))
+   const ops=row(...linkCopyButtons(r,()=>{
+    if(signal?.aborted||currentInternal||tabGen!==listTabGen)return
+    pendingFocusKey=`check:${rid}`
+    void show(false)
+   },itemTitle,`act:${rid}`))
    if(!r.revokedAt&&r.expiresAt&&st==='soon'){
     const quickDays=Math.min(latestPolicy.defaultDays,latestPolicy.maxDays)
     const qLabel=`一键延长 +${quickDays} 天|Quick extend +${quickDays}d|ワンクリック延長 +${quickDays}日`
     const quickBtn=btn(qLabel,async()=>{
+     const startTabGen=tabGen,startSelGen=selGen,startFilterGen=filterGen
+     const names=new Map<string,string>([[rid,itemTitle]])
      const res=await post('/links/batch',{action:'extend',ids:[rid],days:quickDays})
-     pendingFocusKey=`check:${rid}`
-     void show(false)
-     showLinkBatchOutcome('一键延长|Quick extend|ワンクリック延長',res,rowNames(),()=>restoreFocus(`check:${rid}`))
+     if(signal?.aborted)return
+     const okList:Data[]=Array.isArray(res.succeeded)?res.succeeded:[]
+     if(okList.length&&!currentInternal&&tabGen===startTabGen&&selGen===startSelGen){
+      selectedIds.delete(rid)
+     }
+     const canRefocus=!currentInternal&&tabGen===startTabGen&&filterGen===startFilterGen
+     if(!currentInternal&&tabGen===startTabGen){
+      if(canRefocus)pendingFocusKey=`check:${rid}`
+      void show(false)
+     }
+     showLinkBatchOutcome('一键延长|Quick extend|ワンクリック延長',res,names,()=>{if(canRefocus)restoreFocus(`check:${rid}`)},1)
     },'primary')
     quickBtn.setAttribute('aria-label',`${t(qLabel)}：${itemTitle}`)
     quickBtn.dataset.linkFocus=`act:${rid}:quick`
     ops.append(quickBtn)
    }
-   const editBtn=btn(editLabel,()=>editLinkModal(r,latestPolicy,()=>{pendingFocusKey=`act:${rid}:edit`;void show(false)}),'outline')
+   const editBtn=btn(editLabel,()=>{
+    const startTabGen=tabGen,startFilterGen=filterGen
+    editLinkModal(r,latestPolicy,()=>{
+     if(signal?.aborted||currentInternal||tabGen!==startTabGen)return
+     if(filterGen===startFilterGen)pendingFocusKey=`act:${rid}:edit`
+     void show(false)
+    })
+   },'outline')
    editBtn.setAttribute('aria-label',`${t(editLabel)}：${itemTitle}`)
    editBtn.dataset.linkFocus=`act:${rid}:edit`
    const visitsBtn=btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(rid),'outline')
@@ -2405,14 +2704,35 @@ export function shares(signal?:AbortSignal){
    visitsBtn.dataset.linkFocus=`act:${rid}:visits`
    ops.append(editBtn,visitsBtn)
    if(!r.revokedAt){
-    const revBtn=btn(revoke,()=>ask(revoke,`${r.name||r.fileName||''} · ${t('撤销后链接立即失效但保留记录与审计日志。|Revoking stops access immediately while preserving the record and audit log.|失効するとアクセスは即時停止し、履歴と監査ログは保持されます。')}`,async()=>{await del(key);pendingFocusKey=`check:${rid}`;void show(false)}),'danger')
+    const revBtn=btn(revoke,()=>{
+     const startTabGen=tabGen,startSelGen=selGen,startFilterGen=filterGen
+     let doneOnce=false
+     const finishRevoke=(fromClose:boolean)=>{
+      if(doneOnce||signal?.aborted)return
+      doneOnce=true
+      const msg=t('已撤销该分享链接。|Share link revoked.|共有リンクを失効しました。')
+      toast(msg)
+      announce(msg)
+      if(!currentInternal&&tabGen===startTabGen&&selGen===startSelGen)selectedIds.delete(rid)
+      if(!currentInternal&&tabGen===startTabGen){
+       if(fromClose&&filterGen===startFilterGen)pendingFocusKey=`check:${rid}`
+       void show(false)
+      }
+     }
+     ask(revoke,`${r.name||r.fileName||''} · ${t('撤销后链接立即失效但保留记录与审计日志。|Revoking stops access immediately while preserving the record and audit log.|失効するとアクセスは即時停止し、履歴と監査ログは保持されます。')}`,async()=>{
+      await del(key)
+      if(!document.querySelector('dialog[open]'))finishRevoke(false)
+     },()=>finishRevoke(true))
+    },'danger')
     revBtn.setAttribute('aria-label',`${t(revoke)}：${itemTitle}`)
     revBtn.dataset.linkFocus=`act:${rid}:revoke`
     ops.append(revBtn)
    }
    if(inactive){
     const focusAfter=nextLinkFocusAfter(new Set([rid]))
-    const delRecBtn=btn(removeRecordLabel,()=>ask(removeRecordLabel,`${r.name||r.fileName||''} · ${t('将从「我的分享」移除该历史记录（不可再复制、编辑或延长），后台访问与流量统计及审计日志仍按站点保留期限留存。|Removes this historical link from My Links (cannot be copied, edited, or extended); admin visit/traffic statistics and audit logs are preserved per retention policy.|この履歴を「共有リンク」から削除します（再コピー・編集・延長不可）。管理画面の統計と監査ログは保持されます。')}`,()=>runBatchAction('delete',[rid],removeRecordLabel,focusAfter)),'outline')
+    const delRecBtn=btn(removeRecordLabel,()=>{
+     confirmLinkBatch('delete',[rid],removeRecordLabel,`${r.name||r.fileName||''} · ${t('将从「我的分享」移除该历史记录（不可再复制、编辑或延长），后台访问与流量统计及审计日志仍按站点保留期限留存。|Removes this historical link from My Links (cannot be copied, edited, or extended); admin visit/traffic statistics and audit logs are preserved per retention policy.|この履歴を「共有リンク」から削除します（再コピー・編集・延長不可）。管理画面の統計と監査ログは保持されます。')}`,focusAfter)
+    },'outline')
     delRecBtn.setAttribute('aria-label',`${t(removeRecordLabel)}：${itemTitle}`)
     delRecBtn.dataset.linkFocus=`act:${rid}:remove`
     ops.append(delRecBtn)
@@ -2431,13 +2751,19 @@ export function shares(signal?:AbortSignal){
   restoreFocus()
  }
  const show=async(internal:boolean,manual=false)=>{
+  if(signal?.aborted)return
+  if(internal!==currentInternal){
+   tabGen++
+   pendingFocusKey=null
+  }
   currentInternal=internal
   linksTab.className=internal?'outline':'primary'
   usersTab.className=internal?'primary':'outline'
   linksTab.setAttribute('aria-pressed',String(!internal))
   usersTab.setAttribute('aria-pressed',String(internal))
   filter.hidden=internal
-  if(internal){selectedIds.clear();batchBar.hidden=true;createNotice.hidden=true}
+  if(internal){selectedIds.clear();selGen++;batchBar.hidden=true;createNotice.hidden=true}
+  else{linksLoading=true;linksLoadErr=false}
   loadCtrl?.abort()
   const ctrl=new AbortController()
   loadCtrl=ctrl
@@ -2452,6 +2778,8 @@ export function shares(signal?:AbortSignal){
     const rows:Data[]=resp.items||[]
     const owned=rows.filter(r=>r.ownerId===state.user?.id)
     const received=rows.filter(r=>r.ownerId!==state.user?.id)
+    latestOwnedShareIds=owned.map(r=>String(r.id))
+    latestReceivedShareIds=received.map(r=>String(r.id))
     const permText=(p:unknown)=>t(p==='write'?permission.write:p==='read'?permission.read:String(p||'read'))
     const openLabel='打开文件夹|Open folder|フォルダを開く'
     const leaveLabel='退出共享|Leave share|共有から退出'
@@ -2464,7 +2792,34 @@ export function shares(signal?:AbortSignal){
      const peerLabel=String(peer.displayName||peer.username||'')
      const peerSub=peer.displayName&&peer.username&&peer.displayName!==peer.username?` (@${peer.username})`:''
      const ctxLabel=peerLabel?`${folderName} · ${peerLabel}`:folderName
-     const run=async(fn:Action,focusAfter:string)=>{await fn();toast(t(done));window.dispatchEvent(new Event('fileschanged'));pendingFocusKey=focusAfter;void show(true)}
+     const finishShareChange=(startTabGen:number,msg:string,focusAfter:string,fromClose:boolean)=>{
+      if(signal?.aborted)return
+      toast(msg)
+      announce(msg)
+      window.dispatchEvent(new Event('fileschanged'))
+      if(currentInternal&&tabGen===startTabGen){
+       if(fromClose)pendingFocusKey=focusAfter
+       void show(true)
+      }
+     }
+     const run=async(fn:Action,msg:string,focusAfter:string)=>{
+      const startTabGen=tabGen
+      await fn()
+      finishShareChange(startTabGen,msg,focusAfter,true)
+     }
+     const confirmShareDelete=(label:string,details:string,msg:string,focusAfter:string)=>{
+      const startTabGen=tabGen
+      let doneOnce=false
+      const finish=(fromClose:boolean)=>{
+       if(doneOnce||signal?.aborted)return
+       doneOnce=true
+       finishShareChange(startTabGen,msg,focusAfter,fromClose)
+      }
+      ask(label,details,async()=>{
+       await del(key)
+       if(!document.querySelector('dialog[open]'))finish(false)
+      },()=>finish(true))
+     }
      const ops=row()
      if(r.fileId){
       const openBtn=btn(openLabel,()=>go('files/'+id(String(r.fileId))),'outline')
@@ -2475,7 +2830,17 @@ export function shares(signal?:AbortSignal){
      if(isOwner){
       const e=select('permission',permission,r.permission)
       e.setAttribute('aria-label',`${folderName} · ${peerLabel} · ${t(labels.permission)}`)
-      const saveBtn=btn(save,()=>run(()=>patch(key,{permission:e.value}),`share:${sid}:save`),'outline')
+      const saveBtn=btn(save,()=>{
+       const nextPerm=e.value
+       const nextPermTxt=permText(nextPerm)
+       const l=lang()
+       const msg=l==='en'
+        ?`Updated "${peerLabel}" permission on "${folderName}" to ${nextPermTxt}.`
+        :l==='ja'
+         ?`「${folderName}」の「${peerLabel}」の権限を「${nextPermTxt}」に更新しました。`
+         :`已将「${peerLabel}」对「${folderName}」的权限更新为${nextPermTxt}。`
+       return run(()=>patch(key,{permission:nextPerm}),msg,`share:${sid}:save`)
+      },'outline')
       saveBtn.setAttribute('aria-label',`${t(save)}：${ctxLabel}`)
       saveBtn.dataset.linkFocus=`share:${sid}:save`
       ops.append(e,saveBtn)
@@ -2484,7 +2849,12 @@ export function shares(signal?:AbortSignal){
        :lang()==='ja'
         ?`「${folderName}」に対する「${peerLabel}」の共有を取り消しますか？端末へダウンロード済みの内容は回収できません。`
         :`确定撤销「${peerLabel}」对「${folderName}」的站内共享？撤销后对方无法再访问，已下载到对方设备的内容无法收回。`
-      const revBtn=btn(revoke,()=>ask(revoke,revokeConfirm,()=>run(()=>del(key),'share:list')),'danger')
+      const revokeDoneMsg=lang()==='en'
+       ?`Revoked "${peerLabel}"'s access to "${folderName}".`
+       :lang()==='ja'
+        ?`「${folderName}」に対する「${peerLabel}」の共有を取り消しました。`
+        :`已撤销「${peerLabel}」对「${folderName}」的站内共享。`
+      const revBtn=btn(revoke,()=>confirmShareDelete(revoke,revokeConfirm,revokeDoneMsg,nextShareFocusAfter(sid,true)),'danger')
       revBtn.setAttribute('aria-label',`${t(revoke)}：${ctxLabel}`)
       revBtn.dataset.linkFocus=`share:${sid}:revoke`
       ops.append(revBtn)
@@ -2494,7 +2864,12 @@ export function shares(signal?:AbortSignal){
        :lang()==='ja'
         ?`共有フォルダ「${folderName}」から退出しますか？アクセス権は失われますが、元のフォルダには影響せず、所有者に通知されます。`
         :`确定退出共享文件夹「${folderName}」？退出后将无法继续访问，不影响原文件夹内容，所有者将收到通知。`
-      const lvBtn=btn(leaveLabel,()=>ask(leaveLabel,leaveConfirm,()=>run(()=>del(key),'share:list')),'danger')
+      const leaveDoneMsg=lang()==='en'
+       ?`Left shared folder "${folderName}".`
+       :lang()==='ja'
+        ?`共有フォルダ「${folderName}」から退出しました。`
+        :`已退出共享文件夹「${folderName}」。`
+      const lvBtn=btn(leaveLabel,()=>confirmShareDelete(leaveLabel,leaveConfirm,leaveDoneMsg,nextShareFocusAfter(sid,false)),'danger')
       lvBtn.setAttribute('aria-label',`${t(leaveLabel)}：${ctxLabel}`)
       lvBtn.dataset.linkFocus=`share:${sid}:leave`
       ops.append(lvBtn)
@@ -2543,12 +2918,16 @@ export function shares(signal?:AbortSignal){
     createNotice.replaceChildren()
    }
    latestRows=resp.items||[]
+   linksLoaded=true
+   linksLoading=false
+   linksLoadErr=false
    const existingIds=new Set(latestRows.map(r=>String(r.id)))
    for(const k of [...selectedIds])if(!existingIds.has(k))selectedIds.delete(k)
    renderLinksList()
    if(manual)announce(t('已刷新分享链接列表|Share links refreshed|共有リンクを更新しました'))
   }catch(e){
    if(seq!==loadSeq||ctrl.signal.aborted||signal?.aborted)return
+   if(!internal){linksLoading=false;linksLoadErr=true}
    batchBar.hidden=true
    createNotice.hidden=true
    const errEl=h('div','error',message(e));errEl.role='alert'
@@ -2558,7 +2937,9 @@ export function shares(signal?:AbortSignal){
   }
  }
  filter.onchange=()=>{
-  if(!currentInternal){
+  filterGen++
+  pendingFocusKey=null
+  if(!currentInternal&&linksLoaded&&!linksLoading&&!linksLoadErr){
    renderLinksList()
    const n=latestVisible.length
    const l=lang()
