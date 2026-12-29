@@ -2941,6 +2941,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
  }
  loadMorePageFn=loadMorePage
+ const setAreaAfterToolbar=(...nodes:Node[])=>{
+  if(toolbar.parentNode===area){
+   while(area.firstChild&&area.firstChild!==toolbar)area.firstChild.remove()
+   while(area.lastChild&&area.lastChild!==toolbar)area.lastChild.remove()
+   area.append(...nodes)
+  }else{
+   area.replaceChildren(toolbar,...nodes)
+  }
+ }
  const fetchFiles=async(fromRetry=false,fromUnavailRefresh=false)=>{
   if(signal.aborted)return
   const gen=++listGen
@@ -2959,31 +2968,57 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   fetchCtrl=ctrl
   initialLoading=true
   let settledPreAcks=false
-  const activeNow=document.activeElement
-  const refocusEl=(activeNow===type||activeNow===sort||activeNow===arrow||(searchScope&&activeNow===searchScope))?(activeNow as HTMLElement):null
-  area.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  const activeNow=document.activeElement instanceof HTMLElement?document.activeElement:null
+  const hadFocusInArea=Boolean(activeNow&&area.contains(activeNow))
+  const refocusEl=(activeNow===type||activeNow===sort||activeNow===arrow||(searchScope&&activeNow===searchScope))?activeNow:null
+  const keepToolbar=toolbar.parentNode===area
+  const loadingEl=h('div','loading',t('加载中…|Loading…|読み込み中…'))
+  loadingEl.setAttribute('role','status')
+  loadingEl.setAttribute('aria-live','polite')
+  if(keepToolbar)setAreaAfterToolbar(loadingEl)
+  else area.replaceChildren(loadingEl)
+  const isFocusLost=()=>{
+   if(document.querySelector('dialog[open]'))return false
+   const cur=document.activeElement
+   return !cur||cur===document.body||!cur.isConnected||loadingEl.contains(cur)
+  }
   try{
    const r=await files(activeParent,folderParams(),ctrl.signal)
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen)return
    const applied=await applyListing(r,false,ctrl.signal,gen)
    if(!applied||signal.aborted||ctrl.signal.aborted||gen!==listGen)return
    mountedOnce=true
-   area.replaceChildren(toolbar,readonlyBanner,unavailBanner,copyBanner,incompleteBanner,staleNoticeBar,tools,live,table,pagerBar,status,footer())
+   setAreaAfterToolbar(readonlyBanner,unavailBanner,copyBanner,incompleteBanner,staleNoticeBar,tools,live,table,pagerBar,status,footer())
    renderVirtualRows(true)
    renderPager()
    let wantFocus=''
    try{wantFocus=sessionStorage.getItem('drive.focusFile')||'';if(wantFocus)sessionStorage.removeItem('drive.focusFile')}catch{}
-   if(!wantFocus&&refocusEl&&refocusEl.isConnected)refocusEl.focus({preventScroll:true})
-   else if(!wantFocus&&fromUnavailRefresh){
+   const focusLostNow=isFocusLost()
+   if(!wantFocus&&fromUnavailRefresh){
     if(!unavailBanner.hidden){
-     unavailBanner.querySelector<HTMLElement>('[data-unavail-refresh="1"]')?.focus({preventScroll:true})
+     if(focusLostNow)unavailBanner.querySelector<HTMLElement>('[data-unavail-refresh="1"]')?.focus({preventScroll:true})
      announce(t('已刷新状态：仍有部分文件暂时不可用|Status refreshed: some files are still unavailable|状態を更新しました：まだ一時的に利用できないファイルがあります'))
     }else{
-     ;(table.querySelector<HTMLElement>('.entry .filename')||filter)?.focus({preventScroll:true})
+     if(focusLostNow)(table.querySelector<HTMLElement>('.entry .filename')||filter)?.focus({preventScroll:true})
      announce(t('已刷新状态：文件已恢复可用|Status refreshed: files are available again|状態を更新しました：ファイルが再び利用可能になりました'))
     }
-   }else if(!wantFocus&&fromRetry){
-    ;(table.querySelector<HTMLElement>('.entry .filename')||toolbar.querySelector<HTMLElement>('button:not(:disabled),a,input,select'))?.focus({preventScroll:true})
+   }else if(!wantFocus&&focusLostNow){
+    if(refocusEl&&refocusEl.isConnected){
+     refocusEl.focus({preventScroll:true})
+    }else if(fromRetry||hadFocusInArea){
+     ;(table.querySelector<HTMLElement>('.entry .filename,.blank button:not(:disabled)')||toolbar.querySelector<HTMLElement>('button:not(:disabled),a,input,select'))?.focus({preventScroll:true})
+    }
+   }
+   if(!wantFocus&&!fromUnavailRefresh&&search&&(keepToolbar||fromRetry)){
+    if(searchIncomplete){
+     announce(visible.length
+      ?t('搜索超时，已显示部分匹配结果|Search timed out; showing partial matches|検索がタイムアウトしました。一部の結果を表示しています')
+      :t('搜索超时，3 秒内暂未查到匹配项|Search timed out; no matches returned within 3 seconds|検索がタイムアウトしました。3秒以内に一致がありません'))
+    }else if(!visible.length){
+     announce(t('未找到匹配的文件|No matching files found|一致するファイルが見つかりませんでした'))
+    }else{
+     announce(`${visible.length} ${t('项匹配结果|matching item(s)|件の一致結果')}`)
+    }
    }
    if(wantFocus){
     const matched=visible.find(y=>y.id===wantFocus)
@@ -3046,9 +3081,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     :[]
    const errEl=h('div','error',message(e));errEl.role='alert'
    const retryBtn=btn(retry,()=>void fetchFiles(true))
-   if(search)area.replaceChildren(toolbar,errEl,row(retryBtn,...navFallback))
+   if(search)setAreaAfterToolbar(errEl,row(retryBtn,...navFallback))
    else area.replaceChildren(errEl,row(retryBtn,...navFallback))
-   if((fromRetry||fromUnavailRefresh||refocusEl)&&retryBtn.isConnected)retryBtn.focus({preventScroll:true})
+   if((fromRetry||fromUnavailRefresh||hadFocusInArea)&&isFocusLost()&&retryBtn.isConnected)retryBtn.focus({preventScroll:true})
   }finally{
    if(!settledPreAcks)flushAckEntries(preFetchAcks,false)
    if(fetchCtrl===ctrl){
