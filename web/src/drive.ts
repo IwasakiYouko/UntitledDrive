@@ -1730,9 +1730,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  type PendingRefresh={reason:string;resync:boolean;targetCursor:string;hasOpaque:boolean;acks:RefreshAckEntry[]}
  let refreshInFlight=false,refreshCtrl:AbortController|null=null,fetchCtrl:AbortController|null=null
  let pendingRefresh:PendingRefresh|null=null
- let refreshTimer=0,refreshRetryTimer=0,refreshErrCount=0,unsatisfiedCursorRetries=0,needsOnlineRefresh=false,needsOnlineRefreshReason='',needsFilterResume=false,needsLoadMoreResume=false,offlineDuringFetch=false,offlineDuringRefresh=false
+ let refreshTimer=0,refreshRetryTimer=0,refreshErrCount=0,unsatisfiedCursorRetries=0,needsOnlineRefresh=false,needsOnlineRefreshReason='',needsFilterResume=false,needsLoadMoreResume=false,offlineDuringFetch=false,offlineDuringRefresh=false,offlineDuringLoadMore=false,offlineDuringFilter=false
  let pageCursor='',pageHasMore=false,loadingMore=false,loadMoreErr=''
  let loadMoreCtrl:AbortController|null=null
+ let pendingPagerFocus=false,deferPagerFocus=false,pendingBlankFilterRetryFocus=false
  let filterExtra:Entry[]=[],filterCursor='',filterHasMore=false,filterLoading=false,filterErr='',filterChecked=false
  let filterCtrl:AbortController|null=null,filterTimer=0,filterSeq=0
  let measuredListRowH=0,measuredGridRowH=0
@@ -1745,11 +1746,16 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const isFilterTailPending=()=>isFilterTailActive()&&(filterLoading||filterTimer!==0||(!filterChecked&&!filterErr))
  const hasMoreInCurrentView=()=>isFilterTailActive()?(filterHasMore||!filterChecked||Boolean(filterErr)):(home&&pageHasMore)
  const filterByteLen=(s:string)=>new TextEncoder().encode(s).length
+ const abortLoadMore=(clearErr=false)=>{
+  loadMoreCtrl?.abort();loadMoreCtrl=null
+  loadingMore=false;offlineDuringLoadMore=false;needsLoadMoreResume=false
+  if(clearErr)loadMoreErr=''
+ }
  const resetFilterTail=()=>{
   filterSeq++
   if(filterTimer){clearTimeout(filterTimer);filterTimer=0}
   filterCtrl?.abort();filterCtrl=null
-  filterExtra=[];filterCursor='';filterHasMore=false;filterLoading=false;filterErr='';filterChecked=false;needsFilterResume=false
+  filterExtra=[];filterCursor='';filterHasMore=false;filterLoading=false;filterErr='';filterChecked=false;needsFilterResume=false;offlineDuringFilter=false
  }
  const hideStaleNotice=()=>{
   if(staleNoticeBar.hidden)return
@@ -3518,6 +3524,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const clearFilter=()=>{
   filterViewGen++;selGen++
   filter.value='';filterText=''
+  pendingPagerFocus=false;pendingBlankFilterRetryFocus=false
+  abortLoadMore(true)
   resetFilterTail()
   apply()
   if(filter.isConnected)filter.focus({preventScroll:true})
@@ -3558,9 +3566,25 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     }else if(home&&isFilterTailActive()&&filterErr){
      const errNote=h('p','error wrap',t('后续分页检索失败：|Failed to search remaining pages: |後続ページの検索に失敗しました：')+filterErr)
      errNote.role='alert'
-     table.replaceChildren(h('div','blank stack',title('已加载项中暂无匹配|No matches in loaded items|読み込み済み項目に一致なし'),errNote,row(btn(retry,()=>void fetchFilterTailFn?.(false),'primary'),btn('清除筛选|Clear filter|絞り込みをクリア',clearFilter,'outline'))))
+     const tailRetryBtn=btn(retry,()=>{pendingBlankFilterRetryFocus=true;void fetchFilterTailFn?.(false)},'primary')
+     tailRetryBtn.dataset.filterTailRetry='1'
+     const clrBtn=btn('清除筛选|Clear filter|絞り込みをクリア',clearFilter,'outline')
+     clrBtn.dataset.clearFilter='1'
+     table.replaceChildren(h('div','blank stack',title('已加载项中暂无匹配|No matches in loaded items|読み込み済み項目に一致なし'),errNote,row(tailRetryBtn,clrBtn)))
+     if(pendingBlankFilterRetryFocus&&!document.querySelector('dialog[open]')){
+      const curAct=document.activeElement
+      pendingBlankFilterRetryFocus=false
+      if(!curAct||curAct===document.body||!curAct.isConnected||table.contains(curAct))tailRetryBtn.focus({preventScroll:true})
+     }
     }else{
-     table.replaceChildren(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title('未找到匹配的文件|No matching files found|一致するファイルが見つかりませんでした'),hint(home&&pageHasMore?'已检索当前文件夹全部分页，未找到匹配当前筛选条件的项目。|Checked all remaining pages in this folder; no items match your filter.|このフォルダ内の全ページを確認しましたが、一致する項目はありませんでした。':'当前列表中没有匹配此筛选条件的项目。|No items in this list match your filter.|この一覧に一致する項目はありません。'),btn('清除筛选|Clear filter|絞り込みをクリア',clearFilter,'outline')))
+     const clrBtn=btn('清除筛选|Clear filter|絞り込みをクリア',clearFilter,'outline')
+     clrBtn.dataset.clearFilter='1'
+     table.replaceChildren(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title('未找到匹配的文件|No matching files found|一致するファイルが見つかりませんでした'),hint(home&&pageHasMore?'已检索当前文件夹全部分页，未找到匹配当前筛选条件的项目。|Checked all remaining pages in this folder; no items match your filter.|このフォルダ内の全ページを確認しましたが、一致する項目はありませんでした。':'当前列表中没有匹配此筛选条件的项目。|No items in this list match your filter.|この一覧に一致する項目はありません。'),clrBtn))
+     if(pendingBlankFilterRetryFocus&&!document.querySelector('dialog[open]')){
+      const curAct=document.activeElement
+      pendingBlankFilterRetryFocus=false
+      if(!curAct||curAct===document.body||!curAct.isConnected||table.contains(curAct))clrBtn.focus({preventScroll:true})
+     }
     }
    }else if(search&&!items.length&&(type.value||activeParent)){
     const resetBtns:HTMLButtonElement[]=[]
@@ -3632,7 +3656,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  renderRowsFn=renderVirtualRows
  let loadMorePageFn:(()=>Promise<void>)|null=null
- let pendingPagerFocus=false
+ const lastRenderedFileName=():HTMLElement|null=>{
+  const btns=table.querySelectorAll<HTMLElement>('.fileRow .filename')
+  return btns.length?btns[btns.length-1]:null
+ }
  const preserveTableFocus=(fn:()=>void)=>{
   const hadDlg=Boolean(document.querySelector('dialog[open]'))
   const act=document.activeElement instanceof HTMLElement?document.activeElement:null
@@ -3640,8 +3667,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const actRow=!hadDlg&&!keepAll&&act&&table.contains(act)?act.closest<HTMLElement>('.fileRow'):null
   const keepRowId=actRow?.dataset.entryId||''
   const keepRowKind:'name'|'check'|'more'=act?.matches('input[name="selected"]')?'check':act?.closest('[data-row-action]')?'more':'name'
+  if(keepAll||keepRowId)pendingPagerFocus=false
   fn()
-  if(hadDlg||pendingPagerFocus||document.querySelector('dialog[open]'))return
+  if(hadDlg||document.querySelector('dialog[open]'))return
   if(keepAll){
    const nextAll=table.querySelector<HTMLElement>('input[name="all"]')
    if(nextAll)nextAll.focus({preventScroll:true})
@@ -3649,26 +3677,32 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    focusEntry(keepRowId,keepRowKind,true)
   }
  }
- const restorePagerFocus=(btnEl?:HTMLButtonElement|null)=>{
-  if(!pendingPagerFocus)return
+ const restorePagerFocus=(btnEl?:HTMLButtonElement|null,wasInPager=false)=>{
+  if(deferPagerFocus){
+   if(wasInPager)pendingPagerFocus=true
+   return
+  }
+  if(!pendingPagerFocus&&!wasInPager)return
   pendingPagerFocus=false
   if(document.querySelector('dialog[open]'))return
   const act=document.activeElement
-  if(act&&act!==document.body&&!pagerBar.contains(act))return
+  if(!wasInPager&&act&&act!==document.body&&!pagerBar.contains(act))return
   if(btnEl?.isConnected){btnEl.focus({preventScroll:true});return}
-  const lastRow=table.querySelector<HTMLElement>('.entry:last-of-type .filename')
+  const lastRow=lastRenderedFileName()
   if(lastRow?.isConnected){lastRow.focus({preventScroll:true});return}
   if(filter.isConnected)filter.focus({preventScroll:true})
  }
  const renderPager=()=>{
+  const wasInPager=Boolean(document.activeElement&&pagerBar.contains(document.activeElement))
   if(isFilterTailActive()){
    if(!visible.length){
     pagerBar.hidden=true
     pagerBar.replaceChildren()
-    restorePagerFocus(null)
+    restorePagerFocus(null,wasInPager)
     return
    }
    if(isFilterTailPending()){
+    if(wasInPager)pendingPagerFocus=true
     pagerBar.hidden=false
     const s=h('span','muted',t('正在检索后续分页中的匹配项…|Searching remaining pages for matches…|後続ページの一致項目を検索中…'))
     s.setAttribute('role','status')
@@ -3681,7 +3715,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     e.role='alert'
     const retryBtn=btn(retry,()=>{pendingPagerFocus=true;void fetchFilterTailFn?.(filterChecked)},'outline')
     pagerBar.replaceChildren(e,retryBtn)
-    restorePagerFocus(retryBtn)
+    restorePagerFocus(retryBtn,wasInPager)
     return
    }
    if(filterHasMore&&filterCursor){
@@ -3694,22 +3728,23 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
       :`已找到 ${visible.length} 个匹配项，目录后续分页还有更多匹配。`
     const moreBtn=btn('加载更多匹配项|Load more matches|さらに一致を読み込む',()=>{pendingPagerFocus=true;void fetchFilterTailFn?.(true)},'outline')
     pagerBar.replaceChildren(h('span','muted wrap',infoText),moreBtn)
-    restorePagerFocus(moreBtn)
+    restorePagerFocus(moreBtn,wasInPager)
     return
    }
    pagerBar.hidden=true
    pagerBar.replaceChildren()
-   restorePagerFocus(null)
+   restorePagerFocus(null,wasInPager)
    return
   }
   if(!home||(!loadingMore&&!loadMoreErr&&!pageHasMore)){
    pagerBar.hidden=true
    pagerBar.replaceChildren()
-   restorePagerFocus(null)
+   restorePagerFocus(null,wasInPager)
    return
   }
   pagerBar.hidden=false
   if(loadingMore){
+   if(wasInPager)pendingPagerFocus=true
    const s=h('span','muted',t('正在加载更多…|Loading more…|さらに読み込み中…'))
    s.setAttribute('role','status')
    pagerBar.replaceChildren(s)
@@ -3720,7 +3755,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    e.role='alert'
    const retryBtn=btn(retry,()=>{pendingPagerFocus=true;void loadMorePageFn?.()},'outline')
    pagerBar.replaceChildren(e,retryBtn)
-   restorePagerFocus(retryBtn)
+   restorePagerFocus(retryBtn,wasInPager)
    return
   }
   const l=lang()
@@ -3731,7 +3766,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     :`已加载 ${items.length} 项，目录还有更多内容。`
   const moreBtn=btn('加载更多|Load more|さらに読み込む',()=>{pendingPagerFocus=true;void loadMorePageFn?.()},'outline')
   pagerBar.replaceChildren(h('span','muted wrap',infoText),moreBtn)
-  restorePagerFocus(moreBtn)
+  restorePagerFocus(moreBtn,wasInPager)
  }
  const maybePrefetch=()=>{
   if(!home||initialLoading||refreshInFlight||signal.aborted)return
@@ -3891,6 +3926,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const applyFilter=()=>{
   if(filter.value===filterText)return
   filterViewGen++;selGen++
+  pendingPagerFocus=false;pendingBlankFilterRetryFocus=false
+  abortLoadMore(true)
   resetFilterTail()
   filterText=filter.value
   if(isFilterTailActive())scheduleFilterTail()
@@ -4385,18 +4422,19 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
  }
  const folderParams=(cursor=''):Record<string,string>=>home?{sort:sort.value,order:desc?'desc':'asc',limit:String(FOLDER_PAGE_SIZE),...(cursor?{cursor}:{})}:search?{...filters,...(type.value?{type:type.value}:{})}:filters
- signal.addEventListener('abort',()=>{clearDetails();resetFilterTail();cancelRefreshTimers();listGen++;const dropped=pendingRefresh?.acks||[];pendingRefresh=null;flushAckEntries(dropped,false);refreshCtrl?.abort();refreshCtrl=null;fetchCtrl?.abort();fetchCtrl=null;loadMoreCtrl?.abort();loadMoreCtrl=null})
+ signal.addEventListener('abort',()=>{clearDetails();pendingPagerFocus=false;pendingBlankFilterRetryFocus=false;abortLoadMore(false);resetFilterTail();cancelRefreshTimers();listGen++;const dropped=pendingRefresh?.acks||[];pendingRefresh=null;flushAckEntries(dropped,false);refreshCtrl?.abort();refreshCtrl=null;fetchCtrl?.abort();fetchCtrl=null})
  const fetchFilterTail=async(append:boolean)=>{
   if(!isFilterTailActive()||initialLoading||signal.aborted)return
-  if(refreshInFlight){if(append)needsFilterResume=true;return}
-  if(append&&(!filterHasMore||!filterCursor||filterLoading))return
+  if(refreshInFlight){needsFilterResume=true;filterErr='';return}
+  if(filterLoading)return
+  if(append&&(!filterHasMore||!filterCursor))return
   const gen=listGen,seq=filterSeq,reqFilter=filterText,reqSort=sort.value,reqDesc=desc
   const reqCursor=append?filterCursor:pageCursor
   if(!reqCursor)return
   if(filterTimer){clearTimeout(filterTimer);filterTimer=0}
   filterCtrl?.abort()
   if(filterByteLen(reqFilter)>FOLDER_FILTER_MAX_BYTES){
-   filterCtrl=null;filterLoading=false;filterErr='';filterChecked=true;filterHasMore=false;filterCursor=''
+   filterCtrl=null;filterLoading=false;offlineDuringFilter=false;filterErr='';filterChecked=true;filterHasMore=false;filterCursor=''
    if(!append)filterExtra=[]
    renderVirtualRows(true)
    renderPager()
@@ -4406,43 +4444,71 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const ctrl=new AbortController()
   filterCtrl=ctrl
   filterLoading=true
+  offlineDuringFilter=false
   filterErr=''
   needsFilterResume=false
   if(!append){filterExtra=[];filterCursor='';filterHasMore=false;filterChecked=false}
   if(!visible.length)renderVirtualRows(true)
   renderPager()
+  const manualPager=pendingPagerFocus||pendingBlankFilterRetryFocus
   updateStatus()
+  let pagerSynced=false
   try{
    const r=await files(parent,{sort:reqSort,order:reqDesc?'desc':'asc',filter:reqFilter,limit:String(FOLDER_PAGE_SIZE),cursor:reqCursor},ctrl.signal)
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen||seq!==filterSeq||reqFilter!==filterText||reqSort!==sort.value||reqDesc!==desc)return
+   if(!r||!Array.isArray(r.items))throw new Error(t('服务器返回的分页数据不完整，请重试。|Incomplete page response from server; please retry.|サーバーから不完全なページ応答が返されました。再試行してください。'))
+   const rawNextCur=typeof r.nextCursor==='string'?r.nextCursor.trim():''
+   if(r.hasMore&&(!rawNextCur||rawNextCur===reqCursor))throw new Error(t('服务器返回的分页游标异常，请重试。|Invalid pagination cursor returned by server; please retry.|サーバーから無効なページカーソルが返されました。再試行してください。'))
    const scrollTop=area.scrollTop,scrollLeft=area.scrollLeft
    const chromeSnap=captureShareChromeFocus()
    const seen=new Set<string>(items.map(y=>y.id))
    for(const y of filterExtra)seen.add(y.id)
-   for(const it of (r.items||[])){
+   for(const it of r.items){
     if(!seen.has(it.id)){seen.add(it.id);filterExtra.push(it)}
    }
    const shareSync=syncShareStateFromPage(r,r.items)
-   filterHasMore=Boolean(r.hasMore&&r.nextCursor)
-   filterCursor=filterHasMore?String(r.nextCursor):''
+   filterHasMore=Boolean(r.hasMore&&rawNextCur)
+   filterCursor=filterHasMore?rawNextCur:''
    filterChecked=true
    filterLoading=false
+   offlineDuringFilter=false
    filterErr=''
    if(append)filterViewGen++
-   preserveTableFocus(()=>{
-    apply(true)
-    if(append||shareSync.changed){
-     area.scrollTop=scrollTop
-     area.scrollLeft=scrollLeft
-     renderVirtualRows(true)
-    }
-   })
+   deferPagerFocus=true
+   try{
+    preserveTableFocus(()=>{
+     apply(true)
+     if(append||shareSync.changed){
+      area.scrollTop=scrollTop
+      area.scrollLeft=scrollLeft
+      renderVirtualRows(true)
+     }
+    })
+   }finally{
+    deferPagerFocus=false
+   }
+   if(needsLoadMoreResume&&(!home||Boolean(filterText)||!pageHasMore||!pageCursor))needsLoadMoreResume=false
+   if(needsFilterResume&&(!isFilterTailActive()||(filterChecked&&(!filterHasMore||!filterCursor))))needsFilterResume=false
    if(shareSync.changed){
     announceShareTransition(shareSync.prevFolder,currentFolder)
     restoreShareChromeFocus(chromeSnap)
    }
+   if(pendingBlankFilterRetryFocus&&!document.querySelector('dialog[open]')){
+    pendingBlankFilterRetryFocus=false
+    const curAct=document.activeElement
+    if(!curAct||curAct===document.body||!curAct.isConnected){
+     ;(table.querySelector<HTMLElement>('.fileRow .filename')||table.querySelector<HTMLElement>('[data-clear-filter]')||filter)?.focus({preventScroll:true})
+    }
+   }
    emitFolderListUpdated()
+   pagerSynced=true
    renderPager()
+   if(manualPager){
+    const l=lang()
+    announce(filterHasMore
+     ?(l==='en'?`Found ${visible.length} matching item(s); more matches remain in this folder.`:l==='ja'?`${visible.length} 件の一致を表示中（このフォルダにさらに一致があります）。`:`已找到 ${visible.length} 个匹配项，目录后续分页还有更多匹配。`)
+     :(l==='en'?`Finished searching folder: ${visible.length} matching item(s).`:l==='ja'?`フォルダ内の検索が完了しました（${visible.length} 件一致）。`:`已检索当前文件夹全部分页，共 ${visible.length} 个匹配项。`))
+   }
   }catch(e){
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen||seq!==filterSeq||reqFilter!==filterText||reqSort!==sort.value||reqDesc!==desc)return
    if(e instanceof DOMException&&e.name==='AbortError')return
@@ -4453,7 +4519,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     return
    }
    filterLoading=false
+   offlineDuringFilter=false
    filterErr=message(e)
+   pagerSynced=true
    if(!visible.length)renderVirtualRows(true)
    renderPager()
    updateStatus()
@@ -4461,7 +4529,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(filterCtrl===ctrl){
     filterCtrl=null
     filterLoading=false
-    if(!signal.aborted&&gen===listGen&&seq===filterSeq){
+    offlineDuringFilter=false
+    if(!pagerSynced&&!signal.aborted&&gen===listGen&&seq===filterSeq){
      if(!visible.length)renderVirtualRows(true)
      renderPager()
      updateStatus()
@@ -4478,37 +4547,58 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const ctrl=new AbortController()
   loadMoreCtrl=ctrl
   loadingMore=true
+  offlineDuringLoadMore=false
   loadMoreErr=''
   needsLoadMoreResume=false
   renderPager()
+  const manualPager=pendingPagerFocus
+  let pagerSynced=false
   try{
    const r=await files(parent,folderParams(reqCursor),ctrl.signal)
-   if(signal.aborted||ctrl.signal.aborted||gen!==listGen||reqSort!==sort.value||reqDesc!==desc)return
+   if(signal.aborted||ctrl.signal.aborted||gen!==listGen||reqSort!==sort.value||reqDesc!==desc||Boolean(filterText))return
+   if(!r||!Array.isArray(r.items))throw new Error(t('服务器返回的分页数据不完整，请重试。|Incomplete page response from server; please retry.|サーバーから不完全なページ応答が返されました。再試行してください。'))
+   const rawNextCur=typeof r.nextCursor==='string'?r.nextCursor.trim():''
+   if(r.hasMore&&(!rawNextCur||rawNextCur===reqCursor))throw new Error(t('服务器返回的分页游标异常，请重试。|Invalid pagination cursor returned by server; please retry.|サーバーから無効なページカーソルが返されました。再試行してください。'))
    const scrollTop=area.scrollTop,scrollLeft=area.scrollLeft
    const chromeSnap=captureShareChromeFocus()
    const seen=new Set(items.map(y=>y.id))
-   for(const it of (r.items||[])){
+   for(const it of r.items){
     if(!seen.has(it.id)){seen.add(it.id);items.push(it)}
    }
    const shareSync=syncShareStateFromPage(r,r.items)
-   pageHasMore=Boolean(r.hasMore&&r.nextCursor)
-   pageCursor=pageHasMore?String(r.nextCursor):''
+   pageHasMore=Boolean(r.hasMore&&rawNextCur)
+   pageCursor=pageHasMore?rawNextCur:''
    loadingMore=false
+   offlineDuringLoadMore=false
    filterViewGen++
-   preserveTableFocus(()=>{
-    apply(true)
-    area.scrollTop=scrollTop
-    area.scrollLeft=scrollLeft
-    renderVirtualRows(true)
-   })
+   deferPagerFocus=true
+   try{
+    preserveTableFocus(()=>{
+     apply(true)
+     area.scrollTop=scrollTop
+     area.scrollLeft=scrollLeft
+     renderVirtualRows(true)
+    })
+   }finally{
+    deferPagerFocus=false
+   }
+   if(needsLoadMoreResume&&(!home||Boolean(filterText)||!pageHasMore||!pageCursor))needsLoadMoreResume=false
+   if(needsFilterResume&&(!isFilterTailActive()||(filterChecked&&(!filterHasMore||!filterCursor))))needsFilterResume=false
    if(shareSync.changed){
     announceShareTransition(shareSync.prevFolder,currentFolder)
     restoreShareChromeFocus(chromeSnap)
    }
    emitFolderListUpdated()
+   pagerSynced=true
    renderPager()
+   if(manualPager){
+    const l=lang()
+    announce(pageHasMore
+     ?(l==='en'?`Loaded ${items.length} item(s); more available in this folder.`:l==='ja'?`${items.length} 件を読み込み済み（このフォルダにさらに項目があります）。`:`已加载 ${items.length} 项，目录还有更多内容。`)
+     :(l==='en'?`Loaded all ${items.length} item(s).`:l==='ja'?`全 ${items.length} 件を読み込みました。`:`已加载全部 ${items.length} 项。`))
+   }
   }catch(e){
-   if(signal.aborted||ctrl.signal.aborted||gen!==listGen||reqSort!==sort.value||reqDesc!==desc)return
+   if(signal.aborted||ctrl.signal.aborted||gen!==listGen||reqSort!==sort.value||reqDesc!==desc||Boolean(filterText))return
    if(e instanceof DOMException&&e.name==='AbortError')return
    if(e instanceof ApiError&&(e.status===403||e.status===404)&&parent){
     const wasShared=Boolean(currentFolder?.shareRootId)
@@ -4517,13 +4607,16 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     return
    }
    loadingMore=false
+   offlineDuringLoadMore=false
    loadMoreErr=message(e)
+   pagerSynced=true
    renderPager()
   }finally{
    if(loadMoreCtrl===ctrl){
     loadMoreCtrl=null
     loadingMore=false
-    if(!signal.aborted&&gen===listGen)renderPager()
+    offlineDuringLoadMore=false
+    if(!pagerSynced&&!signal.aborted&&gen===listGen&&!filterText)renderPager()
    }
   }
  }
@@ -4544,13 +4637,14 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   cancelRefreshTimers()
   fetchCtrl?.abort()
   refreshCtrl?.abort()
-  loadMoreCtrl?.abort();loadMoreCtrl=null
+  pendingPagerFocus=false;pendingBlankFilterRetryFocus=false
+  abortLoadMore(true)
   resetFilterTail()
   hideStaleNotice()
-  refreshErrCount=0;unsatisfiedCursorRetries=0;needsOnlineRefresh=false;needsOnlineRefreshReason='';needsLoadMoreResume=false;offlineDuringFetch=false;offlineDuringRefresh=false
+  refreshErrCount=0;unsatisfiedCursorRetries=0;needsOnlineRefresh=false;needsOnlineRefreshReason='';offlineDuringFetch=false;offlineDuringRefresh=false
   const preFetchAcks=pendingRefresh?pendingRefresh.acks:[]
   pendingRefresh=null
-  pageCursor='';pageHasMore=false;loadingMore=false;loadMoreErr=''
+  pageCursor='';pageHasMore=false
   const ctrl=new AbortController()
   fetchCtrl=ctrl
   initialLoading=true
@@ -4586,14 +4680,14 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      if(focusLostNow)unavailBanner.querySelector<HTMLElement>('[data-unavail-refresh="1"]')?.focus({preventScroll:true})
      announce(t('已刷新状态：仍有部分文件暂时不可用|Status refreshed: some files are still unavailable|状態を更新しました：まだ一時的に利用できないファイルがあります'))
     }else{
-     if(focusLostNow)(table.querySelector<HTMLElement>('.entry .filename')||filter)?.focus({preventScroll:true})
+     if(focusLostNow)(table.querySelector<HTMLElement>('.fileRow .filename')||filter)?.focus({preventScroll:true})
      announce(t('已刷新状态：文件已恢复可用|Status refreshed: files are available again|状態を更新しました：ファイルが再び利用可能になりました'))
     }
    }else if(!wantFocus&&focusLostNow){
     if(refocusEl&&refocusEl.isConnected){
      refocusEl.focus({preventScroll:true})
     }else if(fromRetry||hadFocusInArea){
-     ;(table.querySelector<HTMLElement>('.entry .filename,.blank button:not(:disabled)')||toolbar.querySelector<HTMLElement>('button:not(:disabled),a,input,select'))?.focus({preventScroll:true})
+     ;(table.querySelector<HTMLElement>('.fileRow .filename,.blank button:not(:disabled)')||toolbar.querySelector<HTMLElement>('button:not(:disabled),a,input,select'))?.focus({preventScroll:true})
     }
    }
    if(!wantFocus&&!fromUnavailRefresh&&search&&(keepToolbar||fromRetry)){
@@ -4674,7 +4768,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     :[]
    const errEl=h('div','error',message(e));errEl.role='alert'
    const retryBtn=btn(retry,()=>void fetchFiles(true))
-   if(search)setAreaAfterToolbar(errEl,row(retryBtn,...navFallback))
+   if(search||(keepToolbar&&!(parent&&accessDenied)))setAreaAfterToolbar(errEl,row(retryBtn,...navFallback))
    else area.replaceChildren(errEl,row(retryBtn,...navFallback))
    if((fromRetry||fromUnavailRefresh||hadFocusInArea)&&isFocusLost()&&retryBtn.isConnected)retryBtn.focus({preventScroll:true})
   }finally{
@@ -4713,8 +4807,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   refreshInFlight=true
   offlineDuringRefresh=false
   cancelRefreshTimers()
-  loadMoreCtrl?.abort();loadMoreCtrl=null;loadingMore=false
-  filterCtrl?.abort();filterCtrl=null;filterLoading=false
+  const preemptedLoadMore=Boolean(loadMoreCtrl||loadingMore)
+  const preemptedFilter=Boolean(filterCtrl||filterLoading)
+  loadMoreCtrl?.abort();loadMoreCtrl=null;loadingMore=false;offlineDuringLoadMore=false
+  filterCtrl?.abort();filterCtrl=null;filterLoading=false;offlineDuringFilter=false
+  if(preemptedLoadMore&&home&&!filterText&&pageHasMore)needsLoadMoreResume=true
+  if(preemptedFilter&&isFilterTailActive())needsFilterResume=true
   if(filterTimer){clearTimeout(filterTimer);filterTimer=0}
   const gen=++listGen
   const refreshStartedAt=Date.now()
@@ -4723,6 +4821,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   let acksSettled=false
   let pausedDeep=false
   let transientErr=false
+  let appliedOk=false
   try{
    const loadedPages=home?Math.max(1,Math.ceil(items.length/FOLDER_PAGE_SIZE)):1
    const capItems=SILENT_REFRESH_MAX_PAGES*FOLDER_PAGE_SIZE
@@ -4881,12 +4980,23 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const copyFocusJobId=focusInCopyBanner?(activeEl?.dataset.copyJobId||''):''
    const copyFocusBtnKind=focusInCopyBanner?(activeEl?.dataset.copyBtn||''):''
    const focusOnNewFolder=Boolean(newFolderBtn&&activeEl===newFolderBtn)
-   const applied=await applyListing(r,true,ctrl.signal,gen,filterText===reqFilterForTail?refreshedFilterTail:undefined)
-   if(!applied||signal.aborted||ctrl.signal.aborted||gen!==listGen||!table.isConnected)return
-   area.scrollTop=scrollTop
-   area.scrollLeft=scrollLeft
-   pane.scrollTop=paneEntryId&&(focus?.id||'')===paneEntryId?paneScroll:0
-   renderVirtualRows(true)
+   const focusInPager=Boolean(activeEl&&pagerBar.contains(activeEl))
+   if(focusInPager)pendingPagerFocus=true
+   deferPagerFocus=true
+   let applied=false
+   try{
+    applied=await applyListing(r,true,ctrl.signal,gen,filterText===reqFilterForTail?refreshedFilterTail:undefined)
+    if(!applied||signal.aborted||ctrl.signal.aborted||gen!==listGen||!table.isConnected)return
+    appliedOk=true
+    area.scrollTop=scrollTop
+    area.scrollLeft=scrollLeft
+    pane.scrollTop=paneEntryId&&(focus?.id||'')===paneEntryId?paneScroll:0
+    renderVirtualRows(true)
+   }finally{
+    deferPagerFocus=false
+   }
+   if(needsLoadMoreResume&&(!home||Boolean(filterText)||!pageHasMore||!pageCursor))needsLoadMoreResume=false
+   if(needsFilterResume&&(!isFilterTailActive()||(filterChecked&&(!filterHasMore||!filterCursor))))needsFilterResume=false
    if(inspect&&!pane.hidden&&focus&&!trash){
     const curKey=detailKey(focus)
     const cached=detailCache.get(curKey)
@@ -4955,6 +5065,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      const match=crumbHref?Array.from(crumb.querySelectorAll<HTMLElement>('a')).find(a=>a.getAttribute('href')===crumbHref):null
      const nextCrumb=match||crumb.querySelector<HTMLElement>('a')
      nextCrumb?.focus({preventScroll:true})
+    }else if(focusInPager){
+     renderPager()
     }else if(activeEntryId){
      if(visible.some(y=>y.id===activeEntryId)){
       const nextKind=activeFocusKind==='check'&&!isSelecting()&&isMobile()?'name':activeFocusKind
@@ -4972,6 +5084,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      }else if(filter.isConnected){
       filter.focus({preventScroll:true})
      }
+    }else if(pendingPagerFocus&&!needsLoadMoreResume&&!needsFilterResume){
+     renderPager()
     }
    }
    const appliedCursor=isCursorId(r.changeCursor)?String(r.changeCursor):''
@@ -5018,6 +5132,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     offlineDuringRefresh=false
    }
    if(!refreshInFlight&&!signal.aborted&&gen===listGen){
+    if(!appliedOk&&(preemptedLoadMore||preemptedFilter)){
+     if(preemptedFilter&&!visible.length)renderVirtualRows(true)
+     renderPager()
+     if(preemptedFilter)updateStatus()
+    }
     if(transientErr&&mountedOnce&&table.isConnected){
      if(typeof navigator!=='undefined'&&navigator.onLine===false){
       needsOnlineRefresh=true
@@ -5038,9 +5157,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      drainPendingIfReady(false)
     }else if(!pausedDeep&&isFilterTailActive()&&!filterChecked&&!filterLoading&&!filterErr&&!filterTimer){
      scheduleFilterTail()
-    }else if(!pausedDeep&&needsFilterResume&&isFilterTailActive()&&filterChecked&&filterHasMore&&filterCursor&&!filterLoading&&!filterErr){
+    }else if(!pausedDeep&&needsFilterResume&&isFilterTailActive()&&!filterLoading&&!filterErr&&(!filterChecked||(filterHasMore&&filterCursor))){
      needsFilterResume=false
-     queueMicrotask(()=>{void fetchFilterTail(true)})
+     queueMicrotask(()=>{void fetchFilterTail(filterChecked)})
     }else if(!pausedDeep&&needsLoadMoreResume&&home&&!filterText&&pageHasMore&&pageCursor&&!loadingMore&&!loadMoreErr){
      needsLoadMoreResume=false
      queueMicrotask(()=>{void loadMorePage()})
@@ -5060,8 +5179,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    cancelRefreshTimers()
    fetchCtrl?.abort();fetchCtrl=null;initialLoading=false;offlineDuringFetch=false
    refreshCtrl?.abort();refreshCtrl=null;refreshInFlight=false;offlineDuringRefresh=false
-   loadMoreCtrl?.abort();loadMoreCtrl=null;loadingMore=false
-   filterCtrl?.abort();filterCtrl=null;filterLoading=false
+   loadMoreCtrl?.abort();loadMoreCtrl=null;loadingMore=false;offlineDuringLoadMore=false
+   filterCtrl?.abort();filterCtrl=null;filterLoading=false;offlineDuringFilter=false
    if(filterTimer){clearTimeout(filterTimer);filterTimer=0}
    const leaveGen=++listGen
    let probeTransientErr=false
@@ -5273,6 +5392,29 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }else if(offlineDuringDetail){
    offlineDuringDetail=false
   }
+  let abortedLoadMore=false,abortedFilter=false
+  if(offlineDuringLoadMore&&loadMoreCtrl){
+   offlineDuringLoadMore=false
+   const staleCtrl=loadMoreCtrl
+   loadMoreCtrl=null
+   loadingMore=false
+   abortedLoadMore=true
+   staleCtrl.abort()
+   if(home&&!filterText&&pageHasMore)needsLoadMoreResume=true
+  }else if(offlineDuringLoadMore){
+   offlineDuringLoadMore=false
+  }
+  if(offlineDuringFilter&&filterCtrl){
+   offlineDuringFilter=false
+   const staleCtrl=filterCtrl
+   filterCtrl=null
+   filterLoading=false
+   abortedFilter=true
+   staleCtrl.abort()
+   if(isFilterTailActive())needsFilterResume=true
+  }else if(offlineDuringFilter){
+   offlineDuringFilter=false
+  }
   if((!mountedOnce||!table.isConnected)&&!initialLoading){void fetchFiles();return}
   if(inspect&&!pane.hidden&&focus&&!trash){
    const curKey=detailKey(focus)
@@ -5282,6 +5424,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }
   }
   if(needsOnlineRefresh){
+   if(abortedLoadMore||abortedFilter){
+    if(abortedFilter&&!visible.length)renderVirtualRows(true)
+    renderPager()
+    if(abortedFilter)updateStatus()
+   }
    const nextReason=needsOnlineRefreshReason||'change'
    needsOnlineRefresh=false
    needsOnlineRefreshReason=''
@@ -5289,13 +5436,24 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    return
   }
   if(isFilterTailActive()&&(filterErr||needsFilterResume)&&!filterLoading&&!refreshInFlight&&!pendingRefresh){needsFilterResume=false;filterErr='';renderPager();void fetchFilterTail(filterChecked)}
-  else if(home&&!filterText&&pageHasMore&&(loadMoreErr||needsLoadMoreResume)&&!loadingMore&&!refreshInFlight&&!pendingRefresh){needsLoadMoreResume=false;loadMoreErr='';renderPager();maybePrefetch()}
+  else if(home&&!filterText&&pageHasMore&&(loadMoreErr||needsLoadMoreResume)&&!loadingMore&&!refreshInFlight&&!pendingRefresh){
+   const resumeManual=pendingPagerFocus
+   needsLoadMoreResume=false;loadMoreErr='';renderPager()
+   if(resumeManual)void loadMorePage()
+   else maybePrefetch()
+  }else if(abortedLoadMore||abortedFilter){
+   if(abortedFilter&&!visible.length)renderVirtualRows(true)
+   renderPager()
+   if(abortedFilter)updateStatus()
+  }
  }
  window.addEventListener('offline',()=>{
   if(signal.aborted)return
   if(fetchCtrl||initialLoading)offlineDuringFetch=true
   if(refreshCtrl||refreshInFlight)offlineDuringRefresh=true
   if(detailCtrl)offlineDuringDetail=true
+  if(loadMoreCtrl||loadingMore)offlineDuringLoadMore=true
+  if(filterCtrl||filterLoading)offlineDuringFilter=true
   if(activeCopyJobIds.size>0)needsOnlineRefresh=true
   if(refreshTimer||refreshRetryTimer||pendingRefresh){
    if(pendingRefresh&&fileReasonPriority(pendingRefresh.reason)>fileReasonPriority(needsOnlineRefreshReason))needsOnlineRefreshReason=pendingRefresh.reason
@@ -5307,6 +5465,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(!ev.persisted||signal.aborted)return
   offlineDuringFetch=false
   offlineDuringRefresh=false
+  offlineDuringLoadMore=false
+  offlineDuringFilter=false
   if(detailCtrl)abortDetailFetch()
   cancelPress()
   cancelRefreshTimers()
@@ -5325,14 +5485,22 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    needsOnlineRefresh=true
    refreshErrCount=0
   }
+  let hidFilter=false,hidLoadMore=false
   if(filterCtrl||filterLoading||filterTimer){
    if(filterTimer){clearTimeout(filterTimer);filterTimer=0}
    filterCtrl?.abort();filterCtrl=null;filterLoading=false
+   hidFilter=true
    if(isFilterTailActive())needsFilterResume=true
   }
   if(loadMoreCtrl||loadingMore){
    loadMoreCtrl?.abort();loadMoreCtrl=null;loadingMore=false
+   hidLoadMore=true
    if(home&&!filterText&&pageHasMore)needsLoadMoreResume=true
+  }
+  if(hidFilter||hidLoadMore){
+   if(hidFilter&&!visible.length)renderVirtualRows(true)
+   renderPager()
+   if(hidFilter)updateStatus()
   }
  },{signal})
  window.addEventListener('online',retryIfUnmounted,{signal})
