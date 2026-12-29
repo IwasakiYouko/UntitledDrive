@@ -5791,33 +5791,92 @@ function renderDiffEntries(diffs:Data[],beforeLabel:string,afterLabel:string){
  }
  return ul
 }
-function reviewHistoryRestore(historyId:string,onRestored:()=>unknown,opener?:HTMLElement|null){
+function reviewHistoryRestore(
+ historyId:string,
+ onRestored:(targetId:string)=>unknown,
+ opener?:HTMLElement|null,
+ opts?:{signal?:AbortSignal; onFallbackFocus?:(targetId:string)=>void; onClose?:(d:HTMLDialogElement)=>void}
+){
  const area=div()
  const d=modal('查看设置差异与还原|Review settings diff & restore|設定差分の確認と復元',area)
- if(opener){
-  d.dataset.customFocus='1'
-  d.addEventListener('close',()=>{
-   if(opener.isConnected&&!document.querySelector('dialog[open]'))opener.focus({preventScroll:true})
-  },{once:true})
+ d.dataset.customFocus='1'
+ const parentSignal=opts?.signal
+ let closed=false
+ let submitting=false
+ let previewGen=0
+ let previewCtrl:AbortController|null=null
+ let refreshTriggered=false
+ const optPosInt=(n:unknown):number|null=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=1?n:null
+ const optNonNegInt=(n:unknown):number|null=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=0?n:null
+ const focusDialogAction=(preferred?:HTMLElement|null)=>{
+  if(closed||parentSignal?.aborted||!d.open)return
+  const openDialogs=document.querySelectorAll('dialog[open]')
+  if(openDialogs[openDialogs.length-1]!==d)return
+  const act=document.activeElement
+  if(act&&act!==document.body&&act.isConnected&&act!==d&&!area.contains(act))return
+  const target=(preferred&&preferred.isConnected&&!(preferred as HTMLButtonElement).disabled?preferred:null)
+   ||area.querySelector<HTMLElement>('button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled)')
+   ||d.querySelector<HTMLElement>('button:not(:disabled)')
+  target?.focus({preventScroll:true})
  }
- const loadPreview=()=>{
-  void load(area,async()=>{
-   const p=await api('/admin/history/'+id(historyId)) as Data
-   const sec=String(p.section||'')
+ const onParentAbort=()=>{
+  closed=true
+  previewGen++
+  previewCtrl?.abort()
+  previewCtrl=null
+  if(d.open)d.close()
+ }
+ parentSignal?.addEventListener('abort',onParentAbort,{once:true})
+ d.addEventListener('close',()=>{
+  closed=true
+  previewGen++
+  previewCtrl?.abort()
+  previewCtrl=null
+  parentSignal?.removeEventListener('abort',onParentAbort)
+  opts?.onClose?.(d)
+  if(parentSignal?.aborted||document.querySelector('dialog[open]'))return
+  if(refreshTriggered)return
+  if(opener?.isConnected&&!(opener as HTMLButtonElement).disabled){
+   opener.focus({preventScroll:true})
+   return
+  }
+  opts?.onFallbackFocus?.(historyId)
+ },{once:true})
+
+ const loadPreview=async(focusAfter=false)=>{
+  if(closed||parentSignal?.aborted||submitting||!d.open)return
+  const myGen=++previewGen
+  previewCtrl?.abort()
+  const ctrl=new AbortController()
+  previewCtrl=ctrl
+  area.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
+   const raw=await api('/admin/history/'+id(historyId),'GET',undefined,ctrl.signal)
+   if(closed||parentSignal?.aborted||ctrl.signal.aborted||myGen!==previewGen||!d.open)return
+   const p=raw&&typeof raw==='object'&&!Array.isArray(raw)?raw as Data:null
+   const pId=p?String(p.id||''):''
+   const sec=p?String(p.section||'').trim():''
+   const curVer=p?optPosInt(p.currentVersion):null
+   const histVer=p?optPosInt(p.version):null
+   const hasRestoreDiff=Boolean(p&&Array.isArray(p.restoreDiff))
+   const validFlag=p?.valid===true
+   const invalidFlag=p?.valid===false
+   if(!p||pId!==historyId||!sec||curVer===null||histVer===null||!hasRestoreDiff||(!validFlag&&!invalidFlag)){
+    throw Error(t('历史差异预览返回不完整或与目标记录不一致，已阻止还原；请点击「重试」重新核对。|History diff preview response is incomplete or does not match the selected entry; restore is blocked. Click Retry to verify again.|履歴差分プレビューの応答が不完全または対象記録と一致しないため復元を中止しました。「再試行」で再確認してください。'))
+   }
    const secName=t(settingSectionNames[sec]||sec)
-   const curVer=Number(p.currentVersion||0)
-   const histVer=Number(p.version||0)
-   const restoreDiff:Data[]=Array.isArray(p.restoreDiff)?p.restoreDiff:[]
+   const restoreDiff:Data[]=p.restoreDiff as Data[]
    const changeDiff:Data[]=Array.isArray(p.changeDiff)?p.changeDiff:[]
    const preservedKeys:string[]=Array.isArray(p.preservedKeys)?p.preservedKeys.map(String):[]
-   const omittedSensitive=Number(p.omittedSensitive||0)
-   const valid=p.valid!==false
+   const omittedSensitive=optNonNegInt(p.omittedSensitive)??0
+   const valid=validFlag
    const afterKnown=p.afterKnown===true
+   const canConfirm=valid&&restoreDiff.length>0
 
    const kids:Child[]=[
     row(
      h('strong','wrap',`${secName}（${sec}）`),
-     h('span','stateTag poolTag',`v${histVer} → ${t('当前|Current|現在')} v${curVer}`),
+     h('span','stateTag poolTag',`#${pId} · v${histVer} → ${t('当前|Current|現在')} v${curVer}`),
      h('span','end muted',date(String(p.createdAt||'')))
     ),
     hint(`${t(labels.actor)}：${String(p.actorName||p.actor||t('未知|Unknown|不明'))} · ${t(labels.ip)}：${String(p.ip||t('未知|Unknown|不明'))}`)
@@ -5850,38 +5909,118 @@ function reviewHistoryRestore(historyId:string,onRestored:()=>unknown,opener?:HT
     kids.push(alertBox)
    }
    const errBox=h('div','error');errBox.role='alert'
-   const confirmBtn=btn('确认还原到该历史快照|Confirm restore to this snapshot|このスナップショットへ復元を確定',async()=>{
+   const uncertainBox=h('div','envNotice row wrap')
+   uncertainBox.setAttribute('role','alert')
+   uncertainBox.hidden=true
+   let uncertainOutcome=false
+   const refreshDiffBtn:HTMLButtonElement=btn('刷新差异|Refresh diff|差分を再取得',()=>void loadPreview(true),'outline')
+   const cancelBtn:HTMLButtonElement=btn('取消|Cancel|キャンセル',()=>d.close(),'outline')
+   let confirmBtn!:HTMLButtonElement
+   const runConfirm=async()=>{
+    if(submitting||uncertainOutcome||closed||parentSignal?.aborted||myGen!==previewGen||!d.open||!canConfirm)return
+    submitting=true
+    confirmBtn.disabled=true
+    confirmBtn.setAttribute('aria-disabled','true')
+    refreshDiffBtn.disabled=true
     errBox.textContent=''
+    uncertainBox.hidden=true
+    uncertainBox.replaceChildren()
+    const markUncertain=(msg:string)=>{
+     uncertainOutcome=true
+     submitting=false
+     confirmBtn.disabled=true
+     confirmBtn.setAttribute('aria-disabled','true')
+     refreshDiffBtn.disabled=false
+     uncertainBox.replaceChildren(h('span','stateTag unknown poolTag',t('结果未知|Result unknown|結果不明')),h('span','wrap',msg))
+     uncertainBox.hidden=false
+     toast(msg,true)
+     if(!parentSignal?.aborted)void onRestored(historyId)
+     focusDialogAction(refreshDiffBtn)
+    }
     try{
-     const res=await post('/admin/history/'+id(historyId)+'/restore',{expectedVersion:curVer})
-     d.close()
+     const rawRes=await api('/admin/history/'+id(historyId)+'/restore','POST',{expectedVersion:curVer})
+     if(parentSignal?.aborted)return
+     const res=rawRes&&typeof rawRes==='object'&&!Array.isArray(rawRes)?rawRes as Data:null
+     const nextVer=res?optPosInt(res.version):null
+     const resSec=res?String(res.section||'').trim():''
+     if(!res||nextVer===null||resSec!==sec){
+      if(!closed&&d.open){
+       markUncertain(t('已收到还原响应，但返回结果不完整，无法确认是否已生效；已暂停重复提交，请点击「刷新差异」或查看设置历史核实。|Restore response returned without complete confirmation fields; unable to verify whether it took effect. Resubmission is paused—click Refresh diff or check settings history.|復元応答の確認情報が不完全なため適用完了を確認できません。再送信を一時停止しました。「差分を再取得」または設定履歴で確認してください。'))
+      }else{
+       toast(t('已收到还原响应，但返回结果不完整，请刷新设置历史核实。|Restore response was incomplete; refresh settings history to verify.|復元応答が不完全でした。設定履歴を更新して確認してください。'),true)
+       void onRestored(historyId)
+      }
+      return
+     }
+     submitting=false
+     refreshTriggered=true
+     if(d.open)d.close()
      const changedCnt=Array.isArray(res.changedKeys)?res.changedKeys.length:restoreDiff.length
      toast(`${t('设置已还原并生效（已写入新历史与审计）|Settings restored and applied (new history & audit written)|設定を復元・適用しました（新履歴・監査記録済み）')} · ${secName} (${changedCnt})`)
-     await onRestored()
+     await onRestored(historyId)
     }catch(e){
+     submitting=false
+     if(parentSignal?.aborted)return
+     if(isUncertainResponse(e)){
+      if(!closed&&d.open){
+       markUncertain(t('未收到服务器完整响应，无法确认该次设置还原是否已生效；已暂停重复提交，请点击「刷新差异」或查看设置历史核实，切勿盲目重复还原。|Did not receive a complete server response, so it is uncertain whether the restore took effect. Resubmission is paused—click Refresh diff or check settings history before retrying.|サーバーから完全な応答を受信できなかったため復元が適用されたか確認できません。再送信を一時停止しました。「差分を再取得」または設定履歴で確認してください。'))
+      }else{
+       toast(t('未收到服务器完整响应，无法确认先前设置还原是否已生效，请刷新设置历史核实。|Did not receive a complete server response for the restore; refresh settings history to verify.|復元の完全な応答を受信できなかったため、設定履歴を更新して反映状況を確認してください。'),true)
+       void onRestored(historyId)
+      }
+      return
+     }
+     if(closed||myGen!==previewGen||!d.open)return
+     refreshDiffBtn.disabled=false
      if(e instanceof ApiError&&e.code==='reauth'){
+      confirmBtn.disabled=false
+      confirmBtn.removeAttribute('aria-disabled')
       errBox.textContent=t('还原设置需要 10 分钟内近期身份验证，请在弹出窗口完成验证后再点击「确认还原」。|Restoring settings requires recent authentication (10-minute window). Verify in the dialog, then click Confirm restore again.|復元には10分以内の本人確認が必要です。表示された画面で確認後に再度確定してください。')
+      focusDialogAction(confirmBtn)
       return
      }
      if(e instanceof ApiError&&e.status===409){
       toast(t('当前设置已被其他操作修改，已重新加载最新差异，请核对后再决定是否还原。|Live settings changed concurrently; reloaded the latest diff for review.|別の操作で設定が更新されました。最新差分を再読み込みしました。'),true)
-      loadPreview()
+      void loadPreview(true)
       return
      }
+     confirmBtn.disabled=!canConfirm
+     if(!canConfirm)confirmBtn.setAttribute('aria-disabled','true')
+     else confirmBtn.removeAttribute('aria-disabled')
      errBox.textContent=message(e)
+     focusDialogAction(confirmBtn)
+    }finally{
+     submitting=false
     }
-   },'danger')
-   if(!valid||!restoreDiff.length)confirmBtn.disabled=true
+   }
+   confirmBtn=btn('确认还原到该历史快照|Confirm restore to this snapshot|このスナップショットへ復元を確定',()=>{void runConfirm()},'danger')
+   confirmBtn.setAttribute('aria-label',`${t('确认还原到该历史快照|Confirm restore to this snapshot|このスナップショットへ復元を確定')} · ${secName} v${histVer} → v${curVer}`)
+   if(!canConfirm){
+    confirmBtn.disabled=true
+    confirmBtn.setAttribute('aria-disabled','true')
+   }
    kids.push(
     hint('还原本身会生成一条新的设置历史并写入审计日志（要求近期身份验证并校验当前版本号，绝不绕过现行校验）。|Restoring creates a new settings history entry and audit record (requires recent authentication, enforces live version check, and runs current validation).|復元自体も新しい設定履歴と監査ログに記録されます（本人確認・バージョン競合検証・現行バリデーション必須）。'),
     errBox,
-    row(confirmBtn,btn('刷新差异|Refresh diff|差分を再取得',loadPreview,'outline'),btn('取消|Cancel|キャンセル',()=>d.close(),'outline'))
+    uncertainBox,
+    row(confirmBtn,refreshDiffBtn,cancelBtn)
    )
-   return kids
-  })
+   area.replaceChildren(...kids.filter((k):k is Node|string=>!!k))
+   if(focusAfter)focusDialogAction(canConfirm?confirmBtn:refreshDiffBtn)
+  }catch(e){
+   if(closed||parentSignal?.aborted||ctrl.signal.aborted||myGen!==previewGen||!d.open)return
+   const errEl=h('div','error',message(e))
+   errEl.setAttribute('role','alert')
+   const retryBtn=btn(retry,()=>void loadPreview(true),'outline')
+   const closeBtn=btn(closeText,()=>d.close(),'outline')
+   area.replaceChildren(errEl,row(retryBtn,closeBtn))
+   if(focusAfter)focusDialogAction(retryBtn)
+  }finally{
+   if(previewCtrl===ctrl)previewCtrl=null
+  }
  }
- loadPreview()
- return d
+ void loadPreview(false)
+ return {dialog:d,isSubmitting:()=>submitting}
 }
 function historyPanel(signal?:AbortSignal){
  const box=div(),table=div(),pager=row(),summary=hint('')
@@ -5889,7 +6028,9 @@ function historyPanel(signal?:AbortSignal){
  summary.setAttribute('aria-live','polite')
  let sectionFilter='',items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,disposed=false
  let reqCtrl:AbortController|null=null
- signal?.addEventListener('abort',()=>{disposed=true;reqSeq++;reqCtrl?.abort();reqCtrl=null},{once:true})
+ let activeReview:{dialog:HTMLDialogElement;isSubmitting:()=>boolean}|null=null
+ let pendingFocusHistoryId=''
+ signal?.addEventListener('abort',()=>{disposed=true;reqSeq++;reqCtrl?.abort();reqCtrl=null;if(activeReview?.dialog.open)activeReview.dialog.close();activeReview=null},{once:true})
 
  const secSel=select('section',{'':'全部设置项|All sections|すべての項目',...settingSectionNames},'')
  secSel.setAttribute('aria-label',t('按设置项筛选|Filter by section|設定項目で絞り込み'))
@@ -5905,18 +6046,32 @@ function historyPanel(signal?:AbortSignal){
  const moreBtn=btn('加载更多|Load more|さらに読み込む',()=>void loadPage(true),'outline')
  moreBtn.hidden=true
  pager.append(moreBtn)
+ const focusHistoryTarget=(targetId?:string)=>{
+  if(disposed||document.querySelector('dialog[open]'))return
+  let matched:HTMLElement|null=null
+  if(targetId){
+   for(const b of table.querySelectorAll<HTMLElement>('[data-history-id]')){
+    if(b.dataset.historyId===targetId&&!(b as HTMLButtonElement).disabled){matched=b;break}
+   }
+  }
+  const target=matched||table.querySelector<HTMLElement>('button:not(:disabled)')||refreshHistBtn||secSel
+  target?.focus({preventScroll:true})
+ }
 
  const render=(restoreFocus=false,appendFocusStart:number|null=null)=>{
   const activeEl=document.activeElement
   const hadFocusInTable=table.contains(activeEl)
   const focusFree=!activeEl||activeEl===document.body||!activeEl.isConnected
   const canFocus=restoreFocus&&(focusFree||hadFocusInTable)
+  const wantFocusId=pendingFocusHistoryId
+  pendingFocusHistoryId=''
   clearSecBtn.hidden=!sectionFilter
   const secSuffix=sectionFilter?` · ${t(settingSectionNames[sectionFilter]||sectionFilter)}`:''
   summary.textContent=t('已加载设置历史|Loaded settings history|読み込み済み設定履歴')+' · '+items.length+(hasMore?'+':'')+secSuffix
   moreBtn.hidden=!hasMore
   moreBtn.disabled=loadingMore
   table.replaceChildren(...(items.length?items.map(r=>{
+   const hid=String(r.id)
    const sec=String(r.section||'')
    const secLabel=t(settingSectionNames[sec]||sec)
    const verNum=Number(r.version||0)
@@ -5927,7 +6082,29 @@ function historyPanel(signal?:AbortSignal){
       ?`${t('记录变更字段|Changed keys|変更項目')}：${keys.map(k=>t(policies[k]||labels[k]||k)).join('、')}`
       :t('非敏感字段无变化|No non-sensitive field changes|非機密項目の変更なし'))
     :t('旧记录无变更后快照（打开差异页可与当前生效值直接对比，不伪造前值）|Legacy entry without after-snapshot (open diff to compare against live settings; no synthetic before/after fabricated)|旧記録（変更後スナップショットなし。差分画面で現在値と比較できます）')
-   const reviewBtn:HTMLButtonElement=btn('查看差异与还原|Review diff & restore|差分確認と復元',()=>reviewHistoryRestore(String(r.id),()=>loadPage(false),reviewBtn),'outline')
+   const reviewBtn:HTMLButtonElement=btn('查看差异与还原|Review diff & restore|差分確認と復元',()=>{
+    if(disposed)return
+    if(activeReview?.dialog.open){
+     if(activeReview.isSubmitting())return
+     activeReview.dialog.close()
+    }
+    const handle=reviewHistoryRestore(
+     hid,
+     targetId=>{
+      if(disposed)return
+      pendingFocusHistoryId=targetId
+      return loadPage(false)
+     },
+     reviewBtn,
+     {
+      signal,
+      onFallbackFocus:targetId=>focusHistoryTarget(targetId),
+      onClose:dlg=>{if(activeReview?.dialog===dlg)activeReview=null}
+     }
+    )
+    activeReview=handle
+   },'outline')
+   reviewBtn.dataset.historyId=hid
    reviewBtn.setAttribute('aria-label',`${t('查看差异与还原|Review diff & restore|差分確認と復元')} · ${secLabel} v${verNum} · ${whenText}`)
    return card(
     row(
@@ -5941,7 +6118,9 @@ function historyPanel(signal?:AbortSignal){
    )
   }):[card(hint(sectionFilter?'该设置项暂无历史记录。|No history entries for this section yet.|この設定項目の履歴はまだありません。':empty))]))
   if(!document.querySelector('dialog[open]')){
-   if(appendFocusStart!==null&&(focusFree||activeEl===moreBtn)){
+   if(wantFocusId&&(focusFree||hadFocusInTable)){
+    focusHistoryTarget(wantFocusId)
+   }else if(appendFocusStart!==null&&(focusFree||activeEl===moreBtn)){
     const nextCard=table.children[appendFocusStart] as HTMLElement|undefined
     ;(nextCard?.querySelector<HTMLElement>('button:not(:disabled)')||(!moreBtn.hidden&&!moreBtn.disabled?moreBtn:null)||refreshHistBtn||secSel).focus({preventScroll:true})
    }else if(hadFocusInTable||canFocus){
@@ -5982,12 +6161,14 @@ function historyPanel(signal?:AbortSignal){
    loadingMore=false
    moreBtn.disabled=false
    if(!append){
+    const hadPendingFocus=Boolean(pendingFocusHistoryId)
+    pendingFocusHistoryId=''
     moreBtn.hidden=true
     const errEl=h('div','error',message(e))
     errEl.setAttribute('role','alert')
     const retryBtn=btn(retry,()=>void loadPage(false,true),'outline')
     table.replaceChildren(errEl,retryBtn)
-    if(fromRetry&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||table.contains(document.activeElement))){
+    if((fromRetry||hadPendingFocus)&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||table.contains(document.activeElement))){
      retryBtn.focus({preventScroll:true})
     }
    }else{
