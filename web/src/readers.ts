@@ -682,8 +682,6 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  const modes=select('mode',modeLabels)
  modes.setAttribute('aria-label',t('播放方式|Playback mode|再生方式'))
  const status=h('div','mediaStatus stack')
- status.setAttribute('role','status')
- status.setAttribute('aria-live','polite')
  const srLive=h('span','srOnly')
  srLive.setAttribute('aria-live','polite')
  srLive.setAttribute('aria-atomic','true')
@@ -808,7 +806,9 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  const setStatusText=(text:string)=>{
   delete status.dataset.resumePromptAt
   if(!text){status.replaceChildren();return}
-  status.replaceChildren(h('p','wrap',text))
+  const p=h('p','wrap',text)
+  p.setAttribute('role','status')
+  status.replaceChildren(p)
  }
  const outOfRangeText=()=>t('上次保存的播放进度超出当前媒体时长，已从头开始播放。|Saved playback position exceeds the current media duration; starting from the beginning.|保存された再生位置が現在のメディア長を超えているため、最初から再生します。')
  const versionUpdatedText=()=>t('检测到文件已更新为新版本，已从头开始播放。|This file was updated to a newer version; starting from the beginning.|ファイルが新しいバージョンに更新されたため、最初から再生します。')
@@ -941,8 +941,10 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    if(document.activeElement!==player)dialog?.querySelector<HTMLElement>('button')?.focus({preventScroll:true})
   },'outline')
   status.dataset.resumePromptAt=promptKey
+  const promptMsg=h('p','wrap',`${t('上次播放至|Last played at|前回の再生位置')} ${clock}`)
+  promptMsg.setAttribute('role','status')
   status.replaceChildren(
-   h('p','wrap',`${t('上次播放至|Last played at|前回の再生位置')} ${clock}`),
+   promptMsg,
    h('div','row mediaActions',continueBtn,restartBtn)
   )
  }
@@ -1053,7 +1055,14 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     return
    }
   }
-  status.replaceChildren(h('p','wrap',stopMsg),...(extra.length?[h('div','row mediaActions',...extra)]:[]))
+  const stopP=h('p','wrap',stopMsg)
+  stopP.setAttribute('role','alert')
+  status.replaceChildren(stopP,...(extra.length?[h('div','row mediaActions',...extra)]:[]))
+  if(focusAfterStatusAction&&dialog?.open&&body.contains(player)){
+   focusAfterStatusAction=false
+   ;(extra[0]||dialog.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
+  }
+  focusAfterStatusAction=false
  }
 
  const switchToMode=(nextMode:string,notice?:string)=>{
@@ -1073,7 +1082,9 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   }
   if(allowRetry)actions.push(btn(retry,()=>{focusAfterStatusAction=true;restart()},'outline'))
   if(!opts?.previewOnly&&opts?.onDownload)actions.push(btn('下载查看|Download|ダウンロード',opts.onDownload,'outline'))
-  status.replaceChildren(h('p','wrap',reason),...(actions.length?[h('div','row mediaActions',...actions)]:[]))
+  const reasonP=h('p','wrap',reason)
+  reasonP.setAttribute('role','alert')
+  status.replaceChildren(reasonP,...(actions.length?[h('div','row mediaActions',...actions)]:[]))
   if(focusAfterStatusAction&&dialog?.open&&body.contains(player)){
    focusAfterStatusAction=false
    ;(actions[0]||dialog.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
@@ -1213,17 +1224,23 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
        if(respJobId)observedJobId=respJobId
        if(['queued','running'].includes(e.jobStatus||'')&&nextAttempt<120){
         const waitActions:HTMLElement[]=[]
-        if(Object.hasOwn(modeLabels,'audio'))waitActions.push(btn(modeLabels.audio,()=>switchToMode('audio'),'outline'))
+        if(Object.hasOwn(modeLabels,'audio'))waitActions.push(btn(modeLabels.audio,()=>{focusAfterStatusAction=true;switchToMode('audio')},'outline'))
         if(!opts?.previewOnly&&opts?.onDownload)waitActions.push(btn('下载查看|Download|ダウンロード',opts.onDownload,'outline'))
         const waitText=versionChangedNotice
          ?'检测到文件已更新为新版本，正在为最新版本后台转码（720p MP4；旧版本任务不会覆盖当前版本），完成后将自动播放。|A newer file version was detected. Converting the latest version in the background (720p MP4; older jobs will not replace it). Playback will start automatically once ready.|新しいバージョンを検出しました。最新版をバックグラウンドで再エンコード中（720p MP4・旧タスクは上書きしません）です。完了後に自動再生します。'
          :opts?.isHistoricalVersion
           ?'正在后台转码所选历史版本（720p MP4，不影响当前版本），完成后将自动播放。|Converting the selected historical version in the background (720p MP4; does not affect the current version). Playback will start automatically once ready.|選択した履歴バージョンをバックグラウンドで再エンコード中（720p MP4・最新版には影響しません）です。完了後に自動再生します。'
           :'视频正在后台转码（720p MP4），完成后将自动播放。|Converting video in background (720p MP4). Playback will start automatically once ready.|バックグラウンドで再エンコード中（720p MP4）です。完了後に自動再生します。'
+        const waitP=h('p','wrap',t(waitText))
+        waitP.setAttribute('role','status')
         status.replaceChildren(
-         h('p','wrap',t(waitText)),
+         waitP,
          ...(waitActions.length?[h('div','row mediaActions',...waitActions)]:[])
         )
+        if(focusAfterStatusAction&&dialog?.open&&body.contains(player)){
+         focusAfterStatusAction=false
+         ;(waitActions[0]||dialog.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
+        }
         clearTimeout(retryTimer)
         retryTimer=window.setTimeout(()=>{if(!disposed&&!revoked&&version===sequence&&player.isConnected)void start(nextAttempt+1)},5000)
         return
@@ -1690,6 +1707,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   if(disposed)return
   flushResume(true)
   disposed=true
+  focusAfterStatusAction=false
   sequence++
   abortPending()
   pendingRestoreTime=0

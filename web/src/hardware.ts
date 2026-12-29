@@ -121,6 +121,7 @@ export function hardwarePanel(opts:HardwarePanelOptions){
  let benchGen=0
  let lastBenchStatus=String(view.benchmark?.status||'idle')
  let lastRenderSig=''
+ let actionError=''
  let disposed=false
 
  const clearPoll=()=>{if(pollTimer){clearTimeout(pollTimer);pollTimer=0}}
@@ -159,6 +160,7 @@ export function hardwarePanel(opts:HardwarePanelOptions){
 
  const pollOnce=async(manual=false)=>{
   if(disposed||!host.isConnected)return
+  if(manual)actionError=''
   clearPoll()
   abortPoll()
   const mySeq=++pollSeq
@@ -172,6 +174,7 @@ export function hardwarePanel(opts:HardwarePanelOptions){
    const prevSt=lastBenchStatus
    benchGen++
    view=fresh
+   actionError=''
    const st=String(view.benchmark?.status||'idle')
    lastBenchStatus=st
    if(st==='completed'||st==='failed'||st==='cancelled'){
@@ -191,11 +194,13 @@ export function hardwarePanel(opts:HardwarePanelOptions){
    }
   }catch(e){
    if(disposed||ctrl.signal.aborted||mySeq!==pollSeq)return
-   if(e instanceof ApiError&&e.status===403){clearPoll();return}
+   if(!manual&&e instanceof ApiError&&e.status===403){clearPoll();return}
    if(manual){
     const errMsg=t('刷新检测失败：|Failed to refresh detection: |検出の更新に失敗しました：')+message(e)
+    actionError=errMsg
+    render(true)
     toast(errMsg,true)
-    announce(errMsg)
+    restoreControlFocus(['refresh','cancel','start'])
    }else{
     schedulePoll()
    }
@@ -218,6 +223,7 @@ export function hardwarePanel(opts:HardwarePanelOptions){
   skipped=false
   selectedId=''
   userPicked=false
+  actionError=''
   benchGen++
   clearPoll()
   abortPoll()
@@ -244,32 +250,48 @@ export function hardwarePanel(opts:HardwarePanelOptions){
     restoreControlFocus(['cancel','start'])
     return
    }
-   throw e
+   if(e instanceof ApiError&&e.code==='reauth')throw e
+   const errMsg=t('无法启动磁盘基准测试：|Could not start disk benchmark: |ディスクベンチマークを開始できませんでした：')+message(e)
+   actionError=errMsg
+   render(true)
+   toast(errMsg,true)
+   restoreControlFocus(['start','refresh'])
   }
  }
 
  const cancelBench=async()=>{
+  actionError=''
   benchGen++
   clearPoll()
   abortPoll()
   const mySeq=++pollSeq
-  const res=opts.mode==='setup'
-   ?await (await response('/setup/benchmark','DELETE',undefined,opts.headers?opts.headers():{},opts.signal)).json()
-   :await (await response('/admin/hardware/benchmark','DELETE',undefined,{},opts.signal)).json()
-  if(disposed||!host.isConnected||mySeq!==pollSeq)return
-  benchGen++
-  view={...view,benchmark:res.benchmark}
-  lastBenchStatus=String(view.benchmark?.status||'cancelled')
-  selectedId=''
-  userPicked=false
-  notify()
-  await pollOnce(false)
-  restoreControlFocus(['start','refresh'])
+  try{
+   const res=opts.mode==='setup'
+    ?await (await response('/setup/benchmark','DELETE',undefined,opts.headers?opts.headers():{},opts.signal)).json()
+    :await (await response('/admin/hardware/benchmark','DELETE',undefined,{},opts.signal)).json()
+   if(disposed||!host.isConnected||mySeq!==pollSeq)return
+   benchGen++
+   view={...view,benchmark:res.benchmark}
+   lastBenchStatus=String(view.benchmark?.status||'cancelled')
+   selectedId=''
+   userPicked=false
+   notify()
+   await pollOnce(false)
+   restoreControlFocus(['start','refresh'])
+  }catch(e){
+   if(disposed||mySeq!==pollSeq)return
+   if(e instanceof ApiError&&e.code==='reauth')throw e
+   const errMsg=t('无法取消磁盘基准测试：|Could not cancel disk benchmark: |ディスクベンチマークを中止できませんでした：')+message(e)
+   actionError=errMsg
+   render(true)
+   toast(errMsg,true)
+   restoreControlFocus(['cancel','start','refresh'])
+  }
  }
 
  const render=(force=false)=>{
   clearPoll()
-  const renderSig=JSON.stringify([view,selectedId,skipped,opts.canControl])
+  const renderSig=JSON.stringify([view,selectedId,skipped,opts.canControl,actionError])
   if(!force&&renderSig===lastRenderSig&&contentHost.childElementCount>0){
    schedulePoll()
    return
@@ -401,10 +423,13 @@ export function hardwarePanel(opts:HardwarePanelOptions){
 
   const benchErrEl=bench.error&&benchStatus!=='completed'?h('p','error snapAlert wrap',String(bench.error)):null
   if(benchErrEl)benchErrEl.setAttribute('role','alert')
+  const actionErrEl=actionError?h('p','error snapAlert wrap',actionError):null
+  if(actionErrEl)actionErrEl.setAttribute('role','alert')
   const benchCard=card(
    row(title('可选磁盘基准测试|Optional disk benchmark|任意のディスクベンチマーク'),h('div','envCheckBadges',h('span',bBadgeCls,bBadgeTxt))),
    costNote,
    benchErrEl,
+   actionErrEl,
    resultEls.length?h('ul','envCheckList',...resultEls):null,
    benchActions.length?h('div','row envActions',...benchActions):null
   )
@@ -560,6 +585,7 @@ export function hardwarePanel(opts:HardwarePanelOptions){
     return
    }
    pollSeq++
+   actionError=''
    clearPoll()
    abortPoll()
    view=fresh

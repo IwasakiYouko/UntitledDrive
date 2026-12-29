@@ -205,6 +205,21 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  search.oninput=ev=>{if(searchIme.active||(ev instanceof InputEvent&&ev.isComposing)){cancelPendingSuggest();return}runSuggest()}
  scopeSelect.onchange=()=>{if(!searchIme.active)runSuggest()}
  searchBox.onkeydown=e=>{
+  if(e.key==='Escape'||(e.code==='Escape'&&imeEvent(e))){
+   const active=document.activeElement
+   if(active&&active!==search&&suggest.contains(active)){
+    if(searchIme.guard(e)){
+     if(e.key==='Escape')e.preventDefault()
+     e.stopPropagation()
+     return
+    }
+    e.preventDefault()
+    e.stopPropagation()
+    cancelPendingSuggest(true)
+    search.focus({preventScroll:true})
+    return
+   }
+  }
   if(e.key==='Enter'||e.key==='ArrowDown'||e.key==='ArrowUp'){
    if(searchIme.guard(e)){if(e.key==='Enter')e.preventDefault();return}
   }else if(!searchIme.active&&!imeEvent(e)){
@@ -348,14 +363,25 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  else if(Object.hasOwn(sections,page)||page==='space'||page==='verify')body=lazyMount(async s=>(await lazyChunk(()=>import('./personal'))).account(page,s),signal)
  else if(Object.hasOwn(views,page)||page==='search'||page==='large'||page==='other'){
   const slot=h('section','scroll',h('div','loading',t('加载中…|Loading…|読み込み中…')))
-  const mountDrive=()=>{
+  const mountDrive=(fromRetry=false)=>{
    slot.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
    void lazyChunk(()=>import('./drive')).then(m=>{
     if(signal.aborted||!slot.isConnected)return
-    slot.replaceWith(m.drive(page,arg,signal,scope))
+    const driveEl=m.drive(page,arg,signal,scope)
+    slot.replaceWith(driveEl)
+    if(fromRetry&&driveEl.isConnected&&!document.querySelector('dialog[open]')){
+     const target=driveEl.querySelector<HTMLElement>('button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex]:not([tabindex="-1"])')
+     target?.focus({preventScroll:true})
+    }
    },e=>{
     if(signal.aborted||!slot.isConnected)return
-    slot.replaceChildren(div(h('div','error',message(e)),row(btn('刷新页面|Refresh page|ページを再読み込み',()=>location.reload(),'primary'),btn(retry,mountDrive,'outline'))))
+    const errEl=h('div','error',message(e))
+    errEl.setAttribute('role','alert')
+    const retryBtn=btn(retry,()=>mountDrive(true),'outline')
+    slot.replaceChildren(div(errEl,row(btn('刷新页面|Refresh page|ページを再読み込み',()=>location.reload(),'primary'),retryBtn)))
+    if(fromRetry&&retryBtn.isConnected&&!document.querySelector('dialog[open]')){
+     retryBtn.focus({preventScroll:true})
+    }
    })
   }
   mountDrive()
@@ -371,6 +397,7 @@ export function mount(root:HTMLElement){
  let reconciledUploadUid=''
  let committedHash=location.hash
  let revertingHash=false
+ let focusAfterStartupRetry=false
  function route(){
  ctrl.abort();ctrl=new AbortController()
  const signal=ctrl.signal
@@ -414,7 +441,7 @@ export function mount(root:HTMLElement){
   const safeCbRet=result.returnTo?sanitizeInternalReturnRoute(String(result.returnTo)):''
   location.replace(result.provider?'/#/settings':(safeCbRet?'/#/'+safeCbRet:'/'))
   return []
-  }catch(e){return [hint(message(e)),link(back,'login')]}
+  }catch(e){const errEl=h('div','error',message(e));errEl.setAttribute('role','alert');return [errEl,link(back,'login')]}
   })
   return guest(box)
  },signal))
@@ -496,6 +523,8 @@ export function mount(root:HTMLElement){
   try{
    const [site,me]=await Promise.all([api('/setup'),api<User>('/me').catch(e=>{if(e.status===401)return undefined;throw e})])
    if(signal.aborted)return
+   const shouldFocus=focusAfterStartupRetry
+   focusAfterStartupRetry=false
    state.site=site;state.user=me;ready=true
    if(state.site.installed){
     clearSetupDraftStorage()
@@ -508,17 +537,28 @@ export function mount(root:HTMLElement){
     }
    }
    syncTheme()
-   queueMicrotask(route)
+   queueMicrotask(()=>{
+    route()
+    if(shouldFocus&&!document.querySelector('dialog[open]')&&(document.activeElement===document.body||document.activeElement===null)){
+     root.querySelector<HTMLElement>('main button:not(:disabled),main a[href],main input:not(:disabled),main select:not(:disabled),main textarea:not(:disabled)')?.focus({preventScroll:true})
+    }
+   })
   }catch(e){
    if(signal.aborted)return
+   const shouldFocus=focusAfterStartupRetry
+   focusAfterStartupRetry=false
    const info=classifyErrorPage(e)
-   root.replaceChildren(h('main','center',statusStateCard({
+   const errCard=statusStateCard({
     kind:info.kind,
     standalone:true,
     requestId:info.requestId,
-    onRetry:()=>{ready=false;route()},
+    onRetry:()=>{focusAfterStartupRetry=true;ready=false;route()},
     onHome:()=>{if(location.pathname!=='/'||location.search)history.replaceState(null,'','/');location.hash='#/files';ready=false;route()}
-   })))
+   })
+   root.replaceChildren(h('main','center',errCard))
+   if(shouldFocus&&errCard.isConnected&&!document.querySelector('dialog[open]')){
+    errCard.querySelector<HTMLElement>('[data-status-action="retry"]')?.focus({preventScroll:true})
+   }
   }
  })()
  return

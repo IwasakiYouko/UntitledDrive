@@ -43,13 +43,13 @@ export const card=(...kids:Child[])=>h('section','card stack',...kids)
 export function img(src:string,cls=''){const e=h('img',cls);e.src=src;e.alt='';return e}
 export function toast(s:string,bad=false){
  const host=document.querySelector('dialog[open]:last-of-type')||document.body
- const el=h('div','toast'+(bad?' error':''),s);el.role='status';host.append(el)
+ const el=h('div','toast'+(bad?' error':''),s);el.role=bad?'alert':'status';host.append(el)
  setTimeout(()=>el.remove(),bad?6500:3200)
 }
 export function actionToast(s:string,actionLabel:string,onAction:Action,ms=5000,bad=false){
  let settled=false
  const el=h('div','toast toastAction'+(bad?' error':''),h('span','wrap',s))
- el.role='status'
+ el.role=bad?'alert':'status'
  const timer=window.setTimeout(()=>el.remove(),ms)
  const b=h('button','outline toastBtn',t(actionLabel))
  b.type='button'
@@ -775,16 +775,19 @@ export function statusStateCard(opts:{
  const reqEl=opts.requestId
   ?h('p','muted statusReqId wrap',`${t('错误编号|Error ID|エラーID')}：${opts.requestId}`)
   :null
- const actRow=row(
-  opts.onRetry&&btn(retry,opts.onRetry,'primary'),
-  opts.onHome&&btn(opts.homeLabel||'返回首页|Return home|ホームへ戻る',opts.onHome,opts.onRetry?'outline':'primary')
- )
+ const retryBtn=opts.onRetry?btn(retry,opts.onRetry,'primary'):null
+ if(retryBtn)retryBtn.dataset.statusAction='retry'
+ const homeBtn=opts.onHome?btn(opts.homeLabel||'返回首页|Return home|ホームへ戻る',opts.onHome,opts.onRetry?'outline':'primary'):null
+ if(homeBtn)homeBtn.dataset.statusAction='home'
+ const actRow=row(retryBtn,homeBtn)
+ const msgEl=h('p','muted wrap',opts.detail||t(meta.body))
+ msgEl.role='alert'
  const kids:Child[]=[
   opts.standalone&&appearance(),
   opts.standalone&&logo(),
   visual,
   title(meta.title),
-  h('p','muted wrap',opts.detail||t(meta.body)),
+  msgEl,
   reqEl,
   actRow,
   opts.standalone&&footer(true)
@@ -1147,17 +1150,27 @@ export function lazyChunk<T>(loader:()=>Promise<T>):Promise<T>{
 }
 export function lazyMount(loader:(signal?:AbortSignal)=>Promise<HTMLElement>,signal?:AbortSignal){
  const box=div(h('div','loading',t('加载中…|Loading…|読み込み中…')))
- const run=()=>{
+ const run=(fromRetry=false)=>{
   box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   void loader(signal).then(el=>{
    if(signal?.aborted)return
    box.replaceChildren(el)
+   if(fromRetry&&box.isConnected&&!document.querySelector('dialog[open]')){
+    const target=box.querySelector<HTMLElement>('button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex]:not([tabindex="-1"])')
+    target?.focus({preventScroll:true})
+   }
   },e=>{
    if(signal?.aborted)return
+   const errEl=h('div','error',message(e))
+   errEl.role='alert'
+   const retryBtn=btn(retry,()=>run(true),'outline')
    box.replaceChildren(
-    h('div','error',message(e)),
-    row(btn(refreshPageLabel,()=>location.reload(),'primary'),btn(retry,run,'outline'))
+    errEl,
+    row(btn(refreshPageLabel,()=>location.reload(),'primary'),retryBtn)
    )
+   if(fromRetry&&retryBtn.isConnected&&!document.querySelector('dialog[open]')){
+    retryBtn.focus({preventScroll:true})
+   }
   })
  }
  run()
