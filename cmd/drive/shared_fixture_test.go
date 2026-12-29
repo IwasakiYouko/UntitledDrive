@@ -20,14 +20,17 @@ import (
 const sharedFixturePort = "55433"
 
 var (
-	sharedFixtureOnce       sync.Once
-	sharedFixtureBaseLog    sync.Once
-	sharedFixtureMu         sync.Mutex
-	sharedFixtureBin     string
-	sharedFixtureRoot    string
-	sharedFixtureStarted bool
-	sharedFixtureErr     error
-	sharedFixtureSeq     atomic.Uint64
+	sharedFixtureOnce     sync.Once
+	sharedFixtureBaseLog  sync.Once
+	sharedFixtureMu       sync.Mutex
+	sharedFixtureBin      string
+	sharedFixtureRoot     string
+	sharedFixtureDataRoot string
+	sharedFixtureDataDir  string
+	sharedFixtureDataBase string
+	sharedFixtureStarted  bool
+	sharedFixtureErr      error
+	sharedFixtureSeq      atomic.Uint64
 )
 
 func TestMain(m *testing.M) {
@@ -78,27 +81,45 @@ func initSharedFixtureCluster() {
 			return
 		}
 		pgBin := strings.TrimSpace(string(out))
-		// Keep the shared cluster socket/root under /tmp/drive-pg-* as required by
-		// protected TestDriveRegressionChild (playback_migration_test.go:85); PG runs
-		// with initdb --no-sync and pg_ctl -F, while per-test state/bulk roots below
-		// use sharedFixtureTempBase().
+		// Keep the shared cluster socket/working root under /tmp/drive-pg-* as required by
+		// protected TestDriveRegressionChild (playback_migration_test.go:85), while placing
+		// PostgreSQL's -D data directory and per-test state/bulk roots on sharedFixtureTempBase()
+		// (/dev/shm when sufficient headroom is available) to eliminate SSD WAL/clone I/O.
 		root, err := os.MkdirTemp("/tmp", "drive-pg-shared-")
 		if err != nil {
 			sharedFixtureErr = err
 			return
 		}
+		dataRoot := ""
+		data := filepath.Join(root, "data")
+		dataBase := "/tmp"
+		if baseDir := sharedFixtureTempBase(); baseDir != "/tmp" {
+			if dir, derr := os.MkdirTemp(baseDir, "drive-pg-data-"); derr == nil {
+				dataRoot = dir
+				data = filepath.Join(dir, "data")
+				dataBase = baseDir
+			}
+		}
 		sharedFixtureMu.Lock()
 		sharedFixtureBin = pgBin
 		sharedFixtureRoot = root
+		sharedFixtureDataRoot = dataRoot
+		sharedFixtureDataDir = data
+		sharedFixtureDataBase = dataBase
 		sharedFixtureMu.Unlock()
 
-		data := filepath.Join(root, "data")
 		if _, err := runSharedPG(pgBin, root, "initdb", "-D", data, "-U", "fixture", "-A", "trust", "-E", "UTF8", "--no-sync"); err != nil {
 			sharedFixtureErr = err
 			return
 		}
+		pgOpts := "-h '' -k " + root + " -p " + sharedFixturePort +
+			" -F -c max_connections=128" +
+			" -c synchronous_commit=off -c full_page_writes=off" +
+			" -c wal_level=minimal -c max_wal_senders=0 -c max_replication_slots=0" +
+			" -c autovacuum=off -c checkpoint_timeout=30min" +
+			" -c max_wal_size=256MB -c min_wal_size=32MB -c shared_buffers=64MB"
 		if _, err := runSharedPG(pgBin, root, "pg_ctl", "-D", data, "-l", filepath.Join(root, "server.log"),
-			"-o", "-h '' -k "+root+" -p "+sharedFixturePort+" -F -c max_connections=128", "-w", "start"); err != nil {
+			"-o", pgOpts, "-w", "start"); err != nil {
 			sharedFixtureErr = err
 			return
 		}
@@ -168,6 +189,10 @@ func initSharedFixtureCluster() {
 			sharedFixtureErr = err
 			return
 		}
+		if _, err := sharedFixturePsql("CHECKPOINT"); err != nil {
+			sharedFixtureErr = err
+			return
+		}
 	})
 }
 
@@ -175,18 +200,27 @@ func stopSharedFixtureCluster() {
 	sharedFixtureMu.Lock()
 	pgBin := sharedFixtureBin
 	root := sharedFixtureRoot
+	dataRoot := sharedFixtureDataRoot
+	dataDir := sharedFixtureDataDir
 	started := sharedFixtureStarted
 	sharedFixtureStarted = false
 	sharedFixtureRoot = ""
+	sharedFixtureDataRoot = ""
+	sharedFixtureDataDir = ""
 	sharedFixtureMu.Unlock()
 
-	if root == "" {
+	if root == "" && dataRoot == "" {
 		return
 	}
-	if started && pgBin != "" {
-		_, _ = runSharedPG(pgBin, root, "pg_ctl", "-D", filepath.Join(root, "data"), "-m", "immediate", "-w", "stop")
+	if started && pgBin != "" && dataDir != "" {
+		_, _ = runSharedPG(pgBin, root, "pg_ctl", "-D", dataDir, "-m", "immediate", "-w", "stop")
 	}
-	_ = os.RemoveAll(root)
+	if dataRoot != "" {
+		_ = os.RemoveAll(dataRoot)
+	}
+	if root != "" {
+		_ = os.RemoveAll(root)
+	}
 }
 
 func copyFixtureTree(src, dst string) error {
@@ -234,7 +268,7 @@ func setupSharedDriveFixture(t *testing.T) (string, *db) {
 		t.Fatal(sharedFixtureErr)
 	}
 	dbName := fmt.Sprintf("tdb_%d", sharedFixtureSeq.Add(1))
-	if _, err := sharedFixturePsql("CREATE DATABASE " + dbName + " TEMPLATE drive_tpl"); err != nil {
+	if _, err := sharedFixturePsql("CREATE DATABASE " + dbName + " TEMPLATE drive_tpl STRATEGY FILE_COPY"); err != nil {
 		t.Fatalf("create template clone %s: %v", dbName, err)
 	}
 	// Register DROP DATABASE before d.close so LIFO cleanup closes connections first.
@@ -255,7 +289,7 @@ func setupSharedDriveFixture(t *testing.T) (string, *db) {
 		root = t.TempDir()
 	}
 	sharedFixtureBaseLog.Do(func() {
-		t.Logf("shared fixture temp root base=%s cluster=/tmp", usedBase)
+		t.Logf("shared fixture temp root base=%s pg_data=%s socket=/tmp", usedBase, sharedFixtureDataBase)
 	})
 	for _, dir := range []string{"state", "bulk"} {
 		if err := copyFixtureTree(filepath.Join(sharedFixtureRoot, "drive_tpl", dir), filepath.Join(root, "postgres", dir)); err != nil {
