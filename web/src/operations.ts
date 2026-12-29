@@ -1145,56 +1145,88 @@ export function backups(signal?:AbortSignal){
 }
 
 export function adminVisits(signal?:AbortSignal){
- const table=div(),insightsHost=div(),summary=hint(''),controls=row(),pager=row()
+ const table=div(),insightsHost=div(),summary=hint(''),scopeNote=h('p','muted wrap'),controls=row(),pager=row()
  summary.setAttribute('role','status')
  summary.setAttribute('aria-live','polite')
- let activeFilters:Data={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,disposed=false
+ const dirtyWarn=h('p','envNotice wrap',t('! 筛选已改但未应用，统计/列表/CSV仍按上方已应用条件。|! Unapplied filter edits; stats, list, and CSV still use the applied scope above.|! 未適用の絞り込み変更あり。統計・一覧・CSVは上の適用条件のままです。'))
+ dirtyWarn.role='status'
+ dirtyWarn.hidden=true
+ let activeFilters:Record<string,string>={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,loaded=false,exporting=false,disposed=false
  let reqCtrl:AbortController|null=null
- let latestPeak:Data|null=null,latestGeoStatus:Data|null=null,latestGeoSummary:Data[]=[]
+ let exportCtrl:AbortController|null=null
+ let latestPeak:Data|null=null,latestGeoStatus:Data|null=null,latestGeoSummary:Data[]|null=null
  let refreshBtnRef:HTMLButtonElement|null=null
  let resetBtnRef:HTMLButtonElement|null=null
- signal?.addEventListener('abort',()=>{disposed=true;reqSeq++;reqCtrl?.abort();reqCtrl=null},{once:true})
+ signal?.addEventListener('abort',()=>{disposed=true;reqSeq++;reqCtrl?.abort();reqCtrl=null;exportCtrl?.abort();exportCtrl=null},{once:true})
+ const finiteCount=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&v>=0
+ const missingStatEl=(label:string)=>{
+  const el=h('p','envNotice wrap',`? ${t(label)}（${t('未知，非 0 条，请刷新重试|unknown, not zero; refresh to retry|不明・0件ではありません。更新して再試行')}）`)
+  el.role='alert'
+  return el
+ }
  const moreBtn=btn('加载更多|Load more|さらに読み込む',()=>void loadPage(true),'outline')
  moreBtn.hidden=true
  pager.append(moreBtn)
  const renderInsights=()=>{
-  if(!latestPeak&&!latestGeoStatus){insightsHost.replaceChildren();return}
-  const total=Number(latestPeak?.totalVisits||0)
-  const peakMin=String(latestPeak?.peakMinute||'')
-  const peakCnt=Number(latestPeak?.peakCount||0)
-  const topMins:Data[]=Array.isArray(latestPeak?.topMinutes)?latestPeak.topMinutes:[]
-  const geoAvail=latestGeoStatus?.available===true
+  if(!loaded){insightsHost.replaceChildren();return}
+  const peakValid=Boolean(latestPeak&&finiteCount(latestPeak.totalVisits)&&Array.isArray(latestPeak.topMinutes))
+  const total=peakValid?(latestPeak!.totalVisits as number):-1
+  const peakMin=peakValid?String(latestPeak!.peakMinute||''):''
+  const peakCntOk=peakValid&&finiteCount(latestPeak!.peakCount)
+  const topMins:Data[]=peakValid?(latestPeak!.topMinutes as Data[]):[]
 
+  const peakTag=peakValid
+   ?h('span','stateTag poolTag',`${t('总计|Total|合計')}：${total}`)
+   :h('span','stateTag unknown poolTag','? '+t('总计：未知|Total: unknown|合計：不明'))
+  const peakLead:Child=!peakValid
+   ?missingStatEl('访问高峰统计缺失或异常|Peak stats missing or invalid|ピーク統計が欠落または不正')
+   :total===0
+    ?hint('当前筛选条件下共有 0 条访问记录。|Zero visits match the applied filters.|適用条件のアクセス記録は 0 件です。')
+    :peakMin&&peakCntOk
+     ?h('p','wrap',`${t('最高单分钟|Peak minute|最大ピーク分')}：${date(peakMin)} (${peakMin}) · ${latestPeak!.peakCount} ${t('次|visits|件')}`)
+     :h('p','envNotice wrap','? '+t('高峰分钟统计缺失（未知）。|Peak minute stat missing (unknown).|ピーク分統計が欠落（不明）。'))
   const peakBlock=h('div','stack peakCard',
    row(
     h('strong','',t('按分钟访问高峰统计（当前筛选窗口）|Per-minute access peaks (filtered window)|分単位アクセス集中統計（絞り込み範囲）')),
-    h('span','stateTag poolTag',`${t('总计|Total|合計')}：${total}`)
+    peakTag
    ),
-   peakMin
-    ?h('p','wrap',`${t('最高单分钟|Peak minute|最大ピーク分')}：${date(peakMin)} (${peakMin}) · ${peakCnt} ${t('次|visits|件')}`)
-    :hint('当前筛选条件下暂无访问记录。|No visits match the current filters.|該当するアクセス記録はありません。'),
-   topMins.length?(()=>{
+   peakLead,
+   peakValid&&topMins.length?(()=>{
     const ol=h('ol','peakList')
     for(const pm of topMins){
-     const mStr=String(pm.minute||'')
-     const cNum=Number(pm.count||0)
-     ol.append(h('li','row peakRow',h('span','wrap',`${date(mStr)} (${mStr})`),h('strong','end',`${cNum} ${t('次|visits|件')}`)))
+     const mStr=String(pm?.minute||'')
+     const cTxt=finiteCount(pm?.count)?`${pm.count} ${t('次|visits|件')}`:t('未知|Unknown|不明')
+     ol.append(h('li','row peakRow',h('span','wrap',mStr?`${date(mStr)} (${mStr})`:t('未知|Unknown|不明')),h('strong','end',cTxt)))
     }
     return ol
    })():null,
    hint('说明：当前在查询时按 UTC 分钟聚合统计访问高峰；写入侧“高峰合并阈值”基线未规定具体数值，暂不自定阈值，仍按事件保留明细。|Note: Peak buckets aggregate per UTC minute on query. No write-side row-coalescing threshold is specified in the baseline, so individual visit events remain recorded without inventing a threshold.|補足：ピーク集計はクエリ時にUTC分単位で行います。書き込み時の統合しきい値は基線で数値未定のため独自設定せず、各イベント明細を保持します。')
   )
 
-  const geoTag=geoAvail
-   ?h('span','stateTag poolTag','✓ '+t('已接入离线地区库|Offline GeoIP active|オフライン地域DB有効'))
-   :h('span','stateTag unknown poolTag','? '+t('离线地区库：未配置（如实显示未知）|Offline region lookup: not configured (shown as Unknown)|オフライン地域DB：未設定（不明表示）'))
-  const geoList=latestGeoSummary.length
-   ?h('div','row poolFacts',...latestGeoSummary.map(g=>h('span','stateTag unknown',`${statusName(String(g.region||'unknown'))}：${Number(g.count||0)}`)))
-   :hint('暂无地区统计记录。|No region statistics yet.|地域統計はまだありません。')
+  const geoStatusValid=Boolean(latestGeoStatus&&typeof latestGeoStatus.available==='boolean')
+  const geoAvail=geoStatusValid&&latestGeoStatus!.available===true
+  const geoTag=!geoStatusValid
+   ?h('span','stateTag unknown poolTag','? '+t('地区库状态未知|Region DB status unknown|地域DB状態不明'))
+   :geoAvail
+    ?h('span','stateTag poolTag','✓ '+t('已接入离线地区库|Offline GeoIP active|オフライン地域DB有効'))
+    :h('span','stateTag unknown poolTag','? '+t('离线地区库：未配置（地区不可用）|Offline GeoIP: not configured (unavailable)|オフライン地域DB：未設定（利用不可）'))
+  const geoSummaryMissing=latestGeoSummary===null||(peakValid&&total>0&&latestGeoSummary.length===0)
+  const geoList=geoSummaryMissing
+   ?missingStatEl('地区统计缺失或异常|Region stats missing or invalid|地域統計が欠落または不正')
+   :latestGeoSummary!.length
+    ?h('div','row poolFacts',...latestGeoSummary!.map(g=>h('span','stateTag unknown',`${statusName(String(g?.region||'unknown'))}：${finiteCount(g?.count)?g.count:t('未知|Unknown|不明')}`)))
+    :peakValid&&total===0
+     ?hint('当前筛选条件下共有 0 条访问记录，无地区分布。|Zero matching visits; no region breakdown.|適用条件は 0 件のため地域分布はありません。')
+     :hint('地区列表为空且总计缺失，无法确认是否为 0 条。|Region list is empty and total is missing; cannot confirm zero.|地域一覧は空ですが総計欠落のため 0 件か未確認です。')
+  const geoHint=!geoStatusValid
+   ?hint('响应缺少有效地区库状态，请刷新核实。|Response omitted valid region DB status; refresh to verify.|有効な地域DB状態が未返却です。更新して確認してください。')
+   :geoAvail
+    ?hint('仅使用本地离线地区库解析（不外联查询），保留 IP 截断边界。|Local offline region lookup only (no external queries), preserving IP truncation.|ローカル地域DBのみ使用（外部通信なし・IP短縮維持）。')
+    :hint('当前未配置离线 IP 地区库，绝不联网查询外部地区接口或编造归属地；界面与导出 CSV 均如实输出「未知」，保留既有 IP 截断隐私边界。|No offline IP region database is configured. External geo lookups and fabricated locations are strictly avoided; both UI and CSV export report Unknown while preserving IP truncation settings.|オフラインIP地域DBは未設定のため、外部API参照や推測表示は一切行いません。画面・CSVともに「不明」と表示し、IP短縮設定を維持します。')
   const geoBlock=h('div','stack peakCard',
    row(h('strong','',t('离线地区统计|Offline region statistics|オフライン地域統計')),geoTag),
    geoList,
-   hint('当前未配置离线 IP 地区库，绝不联网查询外部地区接口或编造归属地；界面与导出 CSV 均如实输出「未知」，保留既有 IP 截断隐私边界。|No offline IP region database is configured. External geo lookups and fabricated locations are strictly avoided; both UI and CSV export report Unknown while preserving IP truncation settings.|オフラインIP地域DBは未設定のため、外部API参照や推測表示は一切行いません。画面・CSVともに「不明」と表示し、IP短縮設定を維持します。')
+   geoHint
   )
 
   insightsHost.replaceChildren(card(peakBlock,geoBlock))
@@ -1231,26 +1263,30 @@ export function adminVisits(signal?:AbortSignal){
   const hadFocusOnMore=append&&document.activeElement===moreBtn
   if(append){loadingMore=true;moreBtn.disabled=true}
   else{
-   items=[];nextBefore='';hasMore=false;loadingMore=false
+   loaded=false;items=[];nextBefore='';hasMore=false;loadingMore=false
    moreBtn.hidden=true;moreBtn.disabled=false
    summary.textContent=''
-   latestPeak=null;latestGeoStatus=null;latestGeoSummary=[]
+   latestPeak=null;latestGeoStatus=null;latestGeoSummary=null
    insightsHost.replaceChildren()
    table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   }
   try{
-   const params:Data={...activeFilters,limit:50}
+   const params:Record<string,string>={...activeFilters,limit:'50'}
    if(append)params.before=nextBefore
    const res=await api('/admin/visits'+query(params),'GET',undefined,ctrl.signal)
    if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
-   const pageRows:Data[]=Array.isArray(res.items)?res.items:[]
+   if(!res||typeof res!=='object'||!Array.isArray(res.items)){
+    throw Error(t('访问记录返回格式异常，请稍后重试。|Invalid visit records response. Please retry.|アクセス記録の応答形式が不正です。再試行してください。'))
+   }
+   const pageRows:Data[]=res.items
    items=append?[...items,...pageRows]:pageRows
    hasMore=res.hasMore===true
    nextBefore=hasMore?String(res.nextBefore||''):''
    if(!append){
+    loaded=true
     latestPeak=(res.peakSummary&&typeof res.peakSummary==='object')?res.peakSummary as Data:null
     latestGeoStatus=(res.geoStatus&&typeof res.geoStatus==='object')?res.geoStatus as Data:null
-    latestGeoSummary=Array.isArray(res.geoSummary)?res.geoSummary:[]
+    latestGeoSummary=Array.isArray(res.geoSummary)?res.geoSummary as Data[]:null
    }
    loadingMore=false
    render(fromRetry,hadFocusOnMore)
@@ -1259,6 +1295,7 @@ export function adminVisits(signal?:AbortSignal){
    loadingMore=false
    moreBtn.disabled=false
    if(!append){
+    loaded=false
     moreBtn.hidden=true
     const errEl=h('div','error',message(e))
     errEl.setAttribute('role','alert')
@@ -1277,22 +1314,54 @@ export function adminVisits(signal?:AbortSignal){
    if(reqCtrl===ctrl)reqCtrl=null
   }
  }
- const actionChoices:Data={'':'全部|All|すべて',view:'打开分享|Opened|閲覧',preview:'预览|Preview|プレビュー',playback:'播放|Playback|再生',download:'下载|Download|ダウンロード',password_failed:'密码错误|Wrong password|パスワード誤り'}
- const search=topErrorForm('查询|Search|検索',async values=>{
-  if(values.from&&values.to&&values.from>=values.to)throw Error(t('结束时间须晚于开始时间|End must be after start|終了日時を確認してください'))
-  const next:Data={}
-  for(const k of ['linkId','ownerId','action']){
-   const v=String(values[k]||'').trim()
-   if(v)next[k]=v
+ const actionChoices:Record<string,string>={'':'全部|All|すべて',view:'打开分享|Opened|閲覧',preview:'预览|Preview|プレビュー',playback:'播放|Playback|再生',download:'下载|Download|ダウンロード',password_failed:'密码错误|Wrong password|パスワード誤り'}
+ const linkIn=input('linkId'),ownerIn=input('ownerId'),actionSel=select('action',actionChoices,''),fromIn=input('from','datetime-local'),toIn=input('to','datetime-local')
+ const filterKeys=['linkId','ownerId','action','from','to'] as const
+ const readFormFilters=():{filters:Record<string,string>;err:string}=>{
+  const f:Record<string,string>={}
+  const lv=linkIn.value.trim(),ov=ownerIn.value.trim(),av=actionSel.value.trim()
+  if(lv)f.linkId=lv
+  if(ov)f.ownerId=ov
+  if(av)f.action=av
+  if(fromIn.value&&toIn.value&&fromIn.value>=toIn.value)return {filters:f,err:'结束时间须晚于开始时间|End must be after start|終了日時を確認してください'}
+  for(const [k,raw] of [['from',fromIn.value],['to',toIn.value]] as const){
+   if(raw){
+    const d=new Date(raw)
+    if(Number.isNaN(d.getTime()))return {filters:f,err:'时间格式无效|Invalid date/time|日時形式が不正です'}
+    f[k]=d.toISOString()
+   }
   }
-  for(const k of ['from','to'])if(values[k])next[k]=new Date(values[k]).toISOString()
+  return {filters:f,err:''}
+ }
+ const sameFilters=(a:Record<string,string>,b:Record<string,string>)=>filterKeys.every(k=>(a[k]||'')===(b[k]||''))
+ const formatScope=(f:Record<string,string>)=>{
+  const parts:string[]=[]
+  if(f.linkId)parts.push(`${t(labels.linkId)}=${f.linkId}`)
+  if(f.ownerId)parts.push(`${t(labels.ownerId)}=${f.ownerId}`)
+  if(f.action)parts.push(`${t(labels.action)}=${t(actionChoices[f.action]||f.action)}`)
+  if(f.from)parts.push(`${t('起|From|開始')}=${date(f.from)}`)
+  if(f.to)parts.push(`${t('止|Until|終了')}=${date(f.to)}`)
+  return parts.length?parts.join(' · '):t('全部记录|All records|全件')
+ }
+ const syncScopeUI=()=>{
+  scopeNote.textContent=`${t('已应用条件（统计 / 列表 / CSV 共用）|Applied scope (stats / list / CSV)|適用条件（統計・一覧・CSV共通）')}：${formatScope(activeFilters)}`
+  const cur=readFormFilters()
+  dirtyWarn.hidden=!cur.err&&sameFilters(cur.filters,activeFilters)
+ }
+ const search=topErrorForm('查询|Search|検索',async()=>{
+  const {filters:next,err}=readFormFilters()
+  if(err)throw Error(t(err))
   activeFilters=next
+  exportCtrl?.abort()
   nextBefore='';hasMore=false
+  syncScopeUI()
   await loadPage(false)
  },
-  row(field(labels.linkId,input('linkId')),field(labels.ownerId,input('ownerId')),field(labels.action,select('action',actionChoices,''))),
-  row(field('起始时间|From|開始',input('from','datetime-local')),field('截止时间（不含）|Until (exclusive)|終了（含まない）',input('to','datetime-local')))
+  row(field(labels.linkId,linkIn),field(labels.ownerId,ownerIn),field(labels.action,actionSel)),
+  row(field('起始时间|From|開始',fromIn),field('截止时间（不含）|Until (exclusive)|終了（含まない）',toIn))
  )
+ search.addEventListener('input',syncScopeUI)
+ search.addEventListener('change',syncScopeUI)
  refreshBtnRef=btn('刷新|Refresh|更新',()=>{nextBefore='';hasMore=false;void loadPage(false)},'outline')
  resetBtnRef=btn('清空筛选|Reset filters|条件をクリア',()=>{
   search.reset()
@@ -1300,24 +1369,46 @@ export function adminVisits(signal?:AbortSignal){
   const errEl=search.querySelector<HTMLElement>('[role="alert"]')
   if(errEl)errEl.textContent=''
   activeFilters={}
+  exportCtrl?.abort()
   nextBefore='';hasMore=false
+  syncScopeUI()
   void loadPage(false)
   resetBtnRef?.focus({preventScroll:true})
  },'outline')
  controls.append(refreshBtnRef,resetBtnRef)
  if(state.user?.role==='superadmin'){
-  controls.append(btn('导出查询结果（CSV，最多一万条）|Export CSV (up to 10,000 rows)|CSV出力（最大1万件）',async()=>{
-   const data=await response('/admin/visits/export'+query(activeFilters))
-   if(!data.headers.get('content-type')?.includes('text/csv'))throw Error(t('未收到导出文件|No export file|出力できません'))
-   const a=h('a');a.href=URL.createObjectURL(await data.blob());a.download='visits.csv'
-   a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)
-  },'outline'))
+  const exportBtn=btn('导出查询结果（CSV，最多一万条）|Export CSV (up to 10,000 rows)|CSV出力（最大1万件）',async()=>{
+   if(disposed||exporting)return
+   exportCtrl?.abort()
+   const ctrl=new AbortController()
+   exportCtrl=ctrl
+   exporting=true
+   exportBtn.disabled=true
+   try{
+    const data=await response('/admin/visits/export'+query({...activeFilters}),'GET',undefined,{},ctrl.signal)
+    if(disposed||ctrl.signal.aborted)return
+    if(!data.headers.get('content-type')?.includes('text/csv'))throw Error(t('未收到导出文件|No export file|出力できません'))
+    const blob=await data.blob()
+    if(disposed||ctrl.signal.aborted)return
+    const a=h('a');a.href=URL.createObjectURL(blob);a.download='visits.csv'
+    a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)
+   }catch(e){
+    if(disposed||ctrl.signal.aborted)return
+    throw e
+   }finally{
+    if(exportCtrl===ctrl)exportCtrl=null
+    exporting=false
+    exportBtn.disabled=false
+   }
+  },'outline')
+  controls.append(exportBtn)
  }
+ syncScopeUI()
  void loadPage(false)
  return div(card(
   title('全站访问记录|Site-wide visit records|サイト全体のアクセス記録'),
   hint('每条访问明细按访问时间保留（默认 90 天，可在下方分享设置调整），与普通分享过期 30 天清理分离，不受过期链接清理或文件清理级联影响。开启 IP 截断后仅对新记录生效（IPv4 仅存前三段 /24，IPv6 仅存前 48 位 /48）；未内置离线地区库，界面与 CSV 均如实显示「未知」。|Each visit record is retained by its own timestamp (default 90 days, configurable below) independently of the 30-day expired link cleanup and file purges. IP truncation applies to new visits only (IPv4 /24, IPv6 /48); no offline GeoIP database is bundled, so both UI and CSV show Unknown.|各アクセス記録はアクセス日時基準で保持され（既定90日・下で変更可）、期限切れリンクの30日後整理やファイル完全削除とは独立しています。IP短縮は新規記録のみ適用（IPv4 /24・IPv6 /48）され、オフライン地域DB未同梱のため画面・CSVとも「不明」表示です。'),
-  search,controls,summary
+  search,controls,scopeNote,dirtyWarn,summary
  ),insightsHost,table,pager)
 }
 
