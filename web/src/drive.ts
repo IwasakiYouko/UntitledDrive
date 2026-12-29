@@ -1578,8 +1578,12 @@ function confirmVersionRestore(opts:{
   if(submitting)return
   if(dlg.open)dlg.close()
  },'outline')
+ const notifyLocalVersionChanged=()=>{
+  window.dispatchEvent(new CustomEvent('fileschanged',{detail:{uid:state.user?.id,reason:'version',remote:true,opaque:true}}))
+ }
  const verifyCloseBtn=btn('刷新列表核实|Refresh list to verify|一覧を更新して確認',()=>{
   if(submitting)return
+  notifyLocalVersionChanged()
   opts.onRefresh?.()
   notifySpaceAndFilesChanged()
   if(dlg.open)dlg.close()
@@ -1610,11 +1614,14 @@ function confirmVersionRestore(opts:{
   try{
    await post(targetUrl)
    notifySpaceAndFilesChanged()
+   notifyLocalVersionChanged()
    doneAction=true
    if(dlg.open)dlg.close()
    if(!opts.signal?.aborted){
     opts.onSuccess?.()
     opts.onAfterDoneFocus?.()
+   }else{
+    toast(versionRestoredToast(snapNum))
    }
   }catch(err){
    if(err instanceof ApiError&&err.status===401){
@@ -1623,6 +1630,7 @@ function confirmVersionRestore(opts:{
     return
    }
    if(isUncertainCopyResponse(err)){
+    notifyLocalVersionChanged()
     opts.onRefresh?.()
     notifySpaceAndFilesChanged()
     if(opts.signal?.aborted||!dlg.open){
@@ -1633,6 +1641,7 @@ function confirmVersionRestore(opts:{
     return
    }
    if(err instanceof ApiError&&err.status===503&&err.code==='readonly'){
+    notifyLocalVersionChanged()
     opts.onRefresh?.()
     notifySpaceAndFilesChanged()
     const roMsg=t('服务器存储当前为只读状态，暂时无法还原历史版本，请联系管理员处理。|Server storage is currently read-only and cannot restore versions. Contact an administrator.|サーバーのストレージは現在読み取り専用のため履歴バージョンを復元できません。管理者へご連絡ください。')
@@ -1641,6 +1650,7 @@ function confirmVersionRestore(opts:{
     return
    }
    if(err instanceof ApiError&&(err.status===403||err.status===404||err.status===409||err.status===507||err.status>=500)){
+    notifyLocalVersionChanged()
     opts.onRefresh?.()
     notifySpaceAndFilesChanged()
    }
