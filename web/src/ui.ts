@@ -179,9 +179,10 @@ const errors:Data={
  server:'服务器错误|Server error|サーバーエラー'
 }
 export function message(e:unknown){
- if(e instanceof ApiError&&lang()!=='zh'&&Object.hasOwn(errors,e.code))return t(errors[e.code])
+ const reqSuffix=(e instanceof ApiError&&e.status>=500&&typeof e.data?.requestId==='string'&&e.data.requestId)?` (${t('错误编号|Error ID|エラーID')}: ${e.data.requestId})`:''
+ if(e instanceof ApiError&&lang()!=='zh'&&Object.hasOwn(errors,e.code))return t(errors[e.code])+reqSuffix
  if(e instanceof ApiError&&e.status===501)return t('此服务尚未启用|Service unavailable|このサービスは無効です')
- return e instanceof Error&&!(e instanceof TypeError)?e.message:t('无法连接服务器，请稍后重试|Cannot reach server. Try again.|サーバーに接続できません')
+ return e instanceof Error&&!(e instanceof TypeError)?e.message+reqSuffix:t('无法连接服务器，请稍后重试|Cannot reach server. Try again.|サーバーに接続できません')
 }
 export class ChunkLoadError extends Error{
  constructor(msg:string){super(msg);this.name='ChunkLoadError'}
@@ -611,7 +612,7 @@ export const logo=()=>{
  return row(img(src,src===defaultBrandLogo?'avatar':'avatar customLogo'),h('strong','word',brand()))
 }
 export const pages:Data={privacy:'隐私政策|Privacy|プライバシー',terms:'服务条款|Terms|利用規約',about:'关于|About|概要',operator:'运营者|Operator|運営者'}
-export const footer=()=>{
+export const footer=(showCopyright=!state.user)=>{
  const fb=String(state.site?.locale||'').slice(0,2)
  const cp=state.site?.copyright
  const cpOrder=[lang(),fb==='en'||fb==='ja'?fb:'zh','zh','en','ja']
@@ -620,7 +621,7 @@ export const footer=()=>{
  else if(cp&&typeof cp==='object'){
   for(const l of cpOrder)if(cp[l]){cpText=String(cp[l]);cpLang=l;break}
  }
- const cpEl=cpText&&!state.user?h('small','muted',cpText):null
+ const cpEl=cpText.trim()&&showCopyright?h('small','muted footerCopyright wrap',cpText):null
  if(cpEl&&cpLang)cpEl.lang=cpLang==='zh'?'zh-CN':cpLang
  return h('footer','row',...['privacy','terms','about'].map(k=>link(pages[k],k)),cpEl)
 }

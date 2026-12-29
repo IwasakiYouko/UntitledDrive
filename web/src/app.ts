@@ -413,7 +413,7 @@ export function mount(root:HTMLElement){
  if(page==='s'||page==='public'){
  try{if(arg)sessionStorage.setItem('drive.publicReturn','s/'+id(arg))}catch{}
  const shell=card()
- const render=()=>{const ab=announcementBanner();shell.replaceChildren(logo(),appearance(),...(ab?[ab]:[]),lazyMount(async ()=>(await lazyChunk(()=>import('./media'))).publicView(arg),signal),footer())}
+ const render=()=>{const ab=announcementBanner();shell.replaceChildren(logo(),appearance(),...(ab?[ab]:[]),lazyMount(async ()=>(await lazyChunk(()=>import('./media'))).publicView(arg),signal),footer(true))}
  root.replaceChildren(h('main','center',shell))
  void api('/site').then(site=>{state.site=site;colors();syncBrandIcons()}).catch(fail).finally(render)
  return
@@ -450,7 +450,7 @@ export function mount(root:HTMLElement){
   bar.replaceChildren(logo(),appearance())
   const backTarget=publicReturn||(state.user?'files':'login')
   const backLabel=publicReturn?'返回分享页|Back to share|共有ページに戻る':back
-  shellCard.replaceChildren(bar,readLangBar,text,link(backLabel,backTarget,'outline'),footer())
+  shellCard.replaceChildren(bar,readLangBar,text,link(backLabel,backTarget,'outline'),footer(page==='about'||!state.user))
  }
  root.replaceChildren(h('main','center',shellCard))
  mountShell()
@@ -530,7 +530,7 @@ export function mount(root:HTMLElement){
    title('页面不存在|Page not found|ページが見つかりません'),
    hint('找不到所请求的页面或当前不可访问。|The requested page could not be found or is unavailable.|お探しのページが見つからないか、アクセスできません。'),
    btn(state.user?'返回首页|Go to files|ホームへ':'前往登录|Go to sign in|ログインへ',exitHome,'primary'),
-   footer()
+   footer(true)
   )))
   return
  }

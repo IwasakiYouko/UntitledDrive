@@ -430,6 +430,7 @@ func serve(w http.ResponseWriter, r *http.Request) {
 			}
 			var p problem
 			var extra M
+			var reqID string
 			switch v := x.(type) {
 			case problem:
 				p = v
@@ -437,8 +438,21 @@ func serve(w http.ResponseWriter, r *http.Request) {
 				p = v.problem
 				extra = v.extra
 			default:
-				log.Printf("error %T", x)
+				reqID = id()
+				if len(reqID) > 12 {
+					reqID = reqID[:12]
+				}
+				log.Printf("error request_id=%s type=%T", reqID, x)
 				p = problem{500, "server", "服务器错误"}
+			}
+			if p.status >= 500 && reqID == "" {
+				reqID = id()
+				if len(reqID) > 12 {
+					reqID = reqID[:12]
+				}
+			}
+			if reqID != "" {
+				w.Header().Set("X-Request-Id", reqID)
 			}
 			w.Header().Del("Set-Cookie")
 			if p.code == "admin_idle_expired" {
@@ -454,6 +468,9 @@ func serve(w http.ResponseWriter, r *http.Request) {
 			w.Header().Del("Location")
 			w.WriteHeader(p.status)
 			body := M{"code": p.code, "message": p.msg}
+			if reqID != "" {
+				body["requestId"] = reqID
+			}
 			for k, v := range extra {
 				body[k] = v
 			}

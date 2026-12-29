@@ -108,10 +108,6 @@ function showFileBatchFailures(actionLabel:string,okCount:number,failed:Data[],n
  const summary=l==='en'?`Succeeded: ${okCount}, Failed: ${failed.length}`:l==='ja'?`成功 ${okCount} 件・失敗 ${failed.length} 件`:`成功 ${okCount} 项，失败 ${failed.length} 项`
  const d=modal(actionLabel,h('strong','',summary),listEl,moreHint,btn(closeText,()=>d.close(),'primary'))
 }
-function named(label:string,value:string,fn:(name:string)=>unknown){
- const e=input('name','text',value)
- const d=modal(label,form(save,async v=>{await fn(v.name);d.close();await refresh()},field(labels.name,e,true)));e.select()
-}
 function renameItem(x:Entry){
  const oldName=x.name
  const e=input('name','text',oldName)
@@ -411,7 +407,31 @@ async function trashPurge(xs:Entry[]){
   ?(l==='en'?`Permanently deleted "${xs[0].name}".`:l==='ja'?`「${xs[0].name}」を完全に削除しました。`:`已彻底删除「${xs[0].name}」。`)
   :(l==='en'?`Permanently deleted ${okIds.length} items.`:l==='ja'?`${okIds.length} 件を完全に削除しました。`:`已彻底删除 ${okIds.length} 项。`))
 }
-export const create=(parent:string)=>named(newFolder,'',name=>folder(parent,name))
+export const create=(parent:string)=>{
+ const e=input('name','text','')
+ const d=modal(newFolder,form(save,async v=>{
+  try{
+   await folder(parent,String(v.name||'').trim())
+   d.close()
+   await refresh()
+  }catch(err){
+   if(err instanceof ApiError&&err.status===409&&typeof err.data?.suggestedName==='string'&&err.data.suggestedName){
+    const sug=err.data.suggestedName
+    e.value=sug
+    e.focus({preventScroll:true})
+    e.select()
+    const l=lang()
+    throw Error(l==='en'
+     ?`A folder with this name already exists. Suggested name "${sug}" has been filled in—submit again or edit.`
+     :l==='ja'
+      ?`同名の項目が既に存在します。候補名「${sug}」を入力しました。そのまま保存するか編集してください。`
+      :`同名项目已存在，已自动填入建议名称「${sug}」，可直接保存或修改。`)
+   }
+   throw err
+  }
+ },field(labels.name,e,true)))
+ e.select()
+}
 function describeEntries(xs:Entry[]){
  if(!xs.length)return ''
  if(xs.length===1)return xs[0].name

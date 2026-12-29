@@ -1066,7 +1066,20 @@ func (c *request) files(p []string) any {
 	case "POST /folders":
 		f := c.folder(parent)
 		writable(f)
-		return clean(c.node(c.newNode(f.s("ownerId"), parent, m.s("name"), "folder"), false))
+		ownerID := f.s("ownerId")
+		wantName := nameOK(m.s("name"))
+		if c.one("select id from files where owner=$1 and coalesce(parent,'')=$2 and lower(name)=lower($3) and deleted is null limit 1", ownerID, parent, wantName) != nil {
+			suggested := safeRenameNode(wantName, "folder", 1)
+			for i := 1; i <= 10000; i++ {
+				cand := safeRenameNode(wantName, "folder", i)
+				if c.one("select id from files where owner=$1 and coalesce(parent,'')=$2 and lower(name)=lower($3) and deleted is null limit 1", ownerID, parent, cand) == nil {
+					suggested = cand
+					break
+				}
+			}
+			failExtra(409, "conflict", fmt.Sprintf("名称重复，建议使用「%s」", suggested), M{"suggestedName": suggested})
+		}
+		return clean(c.node(c.newNode(ownerID, parent, wantName, "folder"), false))
 	case "POST /files":
 		return c.multipart()
 	case "DELETE /trash":

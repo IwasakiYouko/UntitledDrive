@@ -517,6 +517,7 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
 .notifSyncTag,.notifTypeTag{font-size:12px}
 .pubStateBox{text-align:center;align-items:center;padding:24px 12px}
 .pubStateIcon{display:inline-grid;place-items:center;width:56px;height:56px;border-radius:50%;border:var(--line);background:var(--surface-sunken);color:var(--text-2);font-size:24px}
+.footerCopyright{white-space:pre-line;overflow-wrap:anywhere}
 .notifBar button,.notifCard button,.verifyActions button{min-height:44px}
 .legalBuiltinCard{border:1px solid var(--border-strong);border-left:4px solid var(--primary);background:var(--surface-sunken)}
 .legalBuiltinCard button{min-height:44px}
