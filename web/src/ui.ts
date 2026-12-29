@@ -443,7 +443,7 @@ function buildForm(label:string,submit:(v:Data)=>unknown,topError:boolean,kids:C
    errActions.replaceChildren(btn(refreshPageLabel,()=>location.reload(),'outline'))
    errActions.hidden=false
   }
- }finally{b.disabled=false}
+ }finally{if(b.dataset.keepDisabled!=='1')b.disabled=false}
  };return f
 }
 export function form(label:string,submit:(v:Data)=>unknown,...kids:Child[]){

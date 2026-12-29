@@ -632,10 +632,17 @@ function copyJobProgress(j:Data){
 function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
  const kind=String(j.kind||'')
  if(kind!=='migrate'&&kind!=='replicate')return null
- const srcLabel=String(j.sourceName||j.source||'')
- const dstLabel=String(j.targetName||j.target||'')
+ const fmtJobPool=(name:unknown,pid:unknown)=>{
+  const p=typeof pid==='string'?pid.trim():''
+  const n=typeof name==='string'?name.trim():''
+  if(n&&p&&n!==p)return `${n} (${p})`
+  return n||p
+ }
+ const srcLabel=fmtJobPool(j.sourceName,j.source)
+ const dstLabel=fmtJobPool(j.targetName,j.target)
  const st=String(j.status||'')
  const parts:Child[]=[
+  j.id?hint(t('任务编号|Job ID|タスクID')+'：'+String(j.id)):null,
   hint(t(labels.done)+'：'+String(Number(j.done||0)))
  ]
  if(typeof j.remaining==='number'){
@@ -4740,28 +4747,40 @@ function records(key:string,signal?:AbortSignal){
      let curSource:Data=r
      let curTargets:Data[]=[...initEval.targets]
      let curById=new Map<string,Data>(initEval.byId)
+     let knownJobIds=new Set<string>(poolJobs.map(j=>typeof j.id==='string'?j.id.trim():'').filter(Boolean))
+     let knownJobIdsReliable=!poolJobsFailed
      let selectedTargetId=String(curTargets[0]?.id||'')
      let selectedTargetLabel=curTargets[0]?poolDisplayLabel(curTargets[0]):''
      let sourceBlockedMsg=''
      let targetWarnMsg=''
      let refreshErrMsg=''
+     let uncertainAttempt:{targetId:string; targetLabel:string; preJobIds:Set<string>; preJobIdsReliable:boolean}|null=null
+     let uncertainTone:'alert'|'ok'='alert'
+     let uncertainMsg=''
+     let verifyingJobs=false
+     let needListRefreshOnClose=false
      let refreshingTargets=false
      let submitting=false
      let submitted=false
      let closed=false
      let refreshSeq=0
      let refreshCtrl:AbortController|null=null
+     let verifySeq=0
+     let verifyCtrl:AbortController|null=null
      let dialog:HTMLDialogElement|null=null
      const sel=select('targetId',{})
      const fullLocalWrap=div()
      const alertBox=h('p','error snapAlert wrap')
      alertBox.setAttribute('role','alert')
      alertBox.hidden=true
+     const verifyBox=div()
+     verifyBox.hidden=true
      const summaryBox=h('p','envNotice wrap')
      summaryBox.setAttribute('role','status')
      summaryBox.setAttribute('aria-live','polite')
      let submitBtn:HTMLButtonElement|null=null
      let refreshTargetsBtn:HTMLButtonElement|null=null
+     let verifyJobsBtn:HTMLButtonElement|null=null
      const optionTextFor=(x:Data)=>{
       const capNote=isFullLocalMigrateCandidate(x)
        ?statusName(String(x.unavailableReason||x.effectiveStatus))+' · '+t('是否可复用已有副本由服务端核验|Server verifies retained-copy reuse|既存コピーの再利用可否はサーバーで確認')
@@ -4770,14 +4789,68 @@ function records(key:string,signal?:AbortSignal){
      }
      const syncSubmitState=()=>{
       const validSel=Boolean(selectedTargetId)&&sel.value===selectedTargetId&&curTargets.some(x=>String(x.id)===selectedTargetId)
-      const disabledNow=closed||submitting||submitted||refreshingTargets||Boolean(sourceBlockedMsg)||!validSel
+      const lockedByAttempt=Boolean(uncertainAttempt)||submitted
+      const disabledNow=closed||submitting||lockedByAttempt||refreshingTargets||verifyingJobs||Boolean(sourceBlockedMsg)||!validSel
       if(submitBtn){
        submitBtn.disabled=disabledNow
+       submitBtn.dataset.keepDisabled=disabledNow?'1':''
        if(disabledNow)submitBtn.setAttribute('aria-disabled','true')
        else submitBtn.removeAttribute('aria-disabled')
       }
-      if(refreshTargetsBtn)refreshTargetsBtn.disabled=closed||submitting||submitted||refreshingTargets
-      sel.disabled=closed||submitting||submitted||refreshingTargets||!curTargets.length
+      if(refreshTargetsBtn)refreshTargetsBtn.disabled=closed||submitting||lockedByAttempt||refreshingTargets||verifyingJobs
+      if(verifyJobsBtn)verifyJobsBtn.disabled=closed||submitting||submitted||verifyingJobs
+      sel.disabled=closed||submitting||lockedByAttempt||refreshingTargets||verifyingJobs||!curTargets.length
+     }
+     const verifyInJobsList=async()=>{
+      const attempt=uncertainAttempt
+      if(!attempt||closed||signal?.aborted||submitting||submitted)return
+      const mySeq=++verifySeq
+      verifyCtrl?.abort()
+      const ctrl=new AbortController()
+      verifyCtrl=ctrl
+      verifyingJobs=true
+      syncSubmitState()
+      try{
+       const latestJobs=await list('/admin/jobs',ctrl.signal)
+       if(closed||signal?.aborted||ctrl.signal.aborted||mySeq!==verifySeq||!dialog?.open)return
+       const exactMatches=latestJobs.filter(j=>isPlainObj(j)&&j.kind===op&&j.source===sourceId&&j.target===attempt.targetId)
+       if(attempt.preJobIdsReliable){
+        const newMatches=exactMatches.filter(j=>typeof j.id==='string'&&j.id.trim()!==''&&!attempt.preJobIds.has(j.id.trim()))
+        if(newMatches.length){
+         const hit=newMatches[0]
+         const jid=String(hit.id).trim()
+         const jst=String(hit.status||'queued')
+         submitted=true
+         needListRefreshOnClose=true
+         uncertainTone='ok'
+         uncertainMsg=jst==='done'
+          ?t('已通过任务列表核实到本次新提交的任务（任务编号 %id，来源 %s → 目标 %d，当前状态：已完成），无需重复提交。|Verified your newly submitted job in the jobs list (Job ID %id, %s → %d, status: Completed). Do not re-submit.|タスク一覧で今回の新規タスクを確認しました（タスクID %id・%s → %d・状態：完了）。再送信は不要です。').replace('%id',jid).replace('%s',poolDisplayLabel(curSource)).replace('%d',attempt.targetLabel)
+          :t('已通过任务列表核实到本次新受理的任务（任务编号 %id，来源 %s → 目标 %d，当前状态：%st，尚未完成），无需重复提交；请在「后台任务」查看真实进展。|Verified your newly queued job in the jobs list (Job ID %id, %s → %d, status: %st, not yet finished). Do not re-submit; track progress in Jobs.|タスク一覧で今回の新規受付タスクを確認しました（タスクID %id・%s → %d・状態：%st・未完了）。再送信せず「タスク一覧」で進捗を確認してください。').replace('%id',jid).replace('%s',poolDisplayLabel(curSource)).replace('%d',attempt.targetLabel).replace('%st',statusName(jst))
+        }else{
+         uncertainTone='alert'
+         uncertainMsg=t('已核查最新任务列表，暂未发现来源编号（%s）→ 目标编号（%d）的新增任务（已排除提交前既有任务及同名其他池）；若原请求仍在服务端处理中，请稍后再次核实或前往「后台任务」确认，切勿盲目重复提交。|Checked the latest jobs list: no new job was found for source ID (%s) → target ID (%d) (pre-existing jobs and same-named other pools excluded). If the request is still being processed on the server, verify again shortly or inspect Jobs before taking further action.|最新タスク一覧を確認しましたが、移行元ID（%s）→ 移行先ID（%d）の新規タスクはまだ見つかりませんでした（送信前の既存タスクおよび同名別プールは除外済み）。サーバー処理中の可能性があるため、時間をおいて再確認するか「タスク一覧」で確認してください。').replace('%s',sourceId).replace('%d',attempt.targetId)
+        }
+       }else{
+        const activeMatches=exactMatches.filter(j=>!['done','cancelled'].includes(String(j.status||'')))
+        uncertainTone='alert'
+        if(activeMatches.length){
+         const hit=activeMatches[0]
+         uncertainMsg=t('检测到来源编号（%s）→ 目标编号（%d）当前存在活跃任务（任务编号 %id，状态：%st）；因提交前未取得旧任务列表基线，无法单凭列表区分是否为本次新受理，请前往「后台任务」按编号与创建时间核实，切勿重复提交。|Found an active job for source ID (%s) → target ID (%d) (Job ID %id, status: %st). Because the pre-submit jobs baseline was unavailable, please check Jobs by ID and creation time to confirm whether it is from this submission; do not re-submit.|移行元ID（%s）→ 移行先ID（%d）で稼働中タスク（タスクID %id・状態：%st）を検出しましたが、送信前の基準一覧が未取得だったため今回の受付分か断定できません。「タスク一覧」で作成日時を確認し、重複送信は行わないでください。').replace('%s',sourceId).replace('%d',attempt.targetId).replace('%id',String(hit.id||t(unknownCap))).replace('%st',statusName(String(hit.status||'')))
+        }else{
+         uncertainMsg=t('最新任务列表中未发现来源编号（%s）→ 目标编号（%d）的活跃任务；因提交前未取得旧任务列表基线，请前往「后台任务」确认后再决定后续操作，切勿盲目重复提交。|No active job found for source ID (%s) → target ID (%d). Because the pre-submit jobs baseline was unavailable, inspect Jobs before taking further action; do not blindly re-submit.|最新タスク一覧で移行元ID（%s）→ 移行先ID（%d）の稼働中タスクは見つかりませんでした。送信前の基準一覧が未取得だったため、「タスク一覧」で確認してから判断してください。').replace('%s',sourceId).replace('%d',attempt.targetId)
+        }
+       }
+       verifyingJobs=false
+       renderSummaryAndAlerts()
+      }catch(err){
+       if(closed||signal?.aborted||ctrl.signal.aborted||mySeq!==verifySeq||!dialog?.open)return
+       verifyingJobs=false
+       uncertainTone='alert'
+       uncertainMsg=t('核实任务列表失败（结果仍未确认，已继续暂停重复提交，请稍后重试核实）：|Failed to verify in jobs list (outcome still unconfirmed; duplicate submission remains paused; retry verification shortly): |タスク一覧での確認に失敗しました（結果未確定のため重複送信を停止中です。再確認してください）：')+message(err)
+       renderSummaryAndAlerts()
+      }finally{
+       if(verifyCtrl===ctrl)verifyCtrl=null
+      }
      }
      const renderSummaryAndAlerts=()=>{
       const selectedObj=selectedTargetId?curTargets.find(x=>String(x.id)===selectedTargetId)||null:null
@@ -4789,6 +4862,24 @@ function records(key:string,signal?:AbortSignal){
       const activeAlert=sourceBlockedMsg||refreshErrMsg||targetWarnMsg
       alertBox.textContent=activeAlert
       alertBox.hidden=!activeAlert
+      if(uncertainAttempt&&uncertainMsg){
+       verifyBox.hidden=false
+       const msgEl=h('p',uncertainTone==='ok'?'envNotice wrap':'error snapAlert wrap',uncertainMsg)
+       msgEl.setAttribute('role',uncertainTone==='ok'?'status':'alert')
+       verifyJobsBtn=submitted?null:btn('核实任务列表|Verify in jobs list|タスク一覧で確認',()=>void verifyInJobsList(),'outline')
+       if(verifyJobsBtn)verifyJobsBtn.type='button'
+       const openJobsBtn=btn('前往后台任务|Open Jobs|タスク一覧へ',()=>{
+        needListRefreshOnClose=false
+        dialog?.close()
+        go('admin/jobs')
+       },'outline')
+       openJobsBtn.type='button'
+       verifyBox.replaceChildren(msgEl,row(verifyJobsBtn,openJobsBtn))
+      }else{
+       verifyBox.hidden=true
+       verifyJobsBtn=null
+       verifyBox.replaceChildren()
+      }
       if(op==='migrate'&&curTargets.some(isFullLocalMigrateCandidate)){
        fullLocalWrap.replaceChildren(hint('已满本地池仅在服务端核实源池全部对象均已有可复用保留副本时才可能接受迁回；若包含需新增空间的对象，提交后服务端会返回空间不足错误。|A full local pool can only accept migration if the server verifies every source object already has a reusable retained copy; if new space is needed, the server rejects the request for insufficient space.|容量上限に達したローカルプールは、移行元の全対象に再利用可能な保持コピーがあるとサーバーが確認した場合のみ受付可能です。追加容量が必要な場合は送信後に容量不足エラーが返されます。'))
       }else{
@@ -4816,7 +4907,7 @@ function records(key:string,signal?:AbortSignal){
       renderSummaryAndAlerts()
      }
      sel.onchange=()=>{
-      if(submitting||submitted||refreshingTargets)return
+      if(submitting||submitted||uncertainAttempt||refreshingTargets||verifyingJobs)return
       const nextId=sel.value
       const matched=curTargets.find(x=>String(x.id)===nextId)||null
       if(matched){
@@ -4833,7 +4924,7 @@ function records(key:string,signal?:AbortSignal){
       }
      }
      const refreshTargets=async()=>{
-      if(closed||submitting||submitted||signal?.aborted)return
+      if(closed||submitting||submitted||uncertainAttempt||verifyingJobs||signal?.aborted)return
       const mySeq=++refreshSeq
       refreshCtrl?.abort()
       const ctrl=new AbortController()
@@ -4857,6 +4948,8 @@ function records(key:string,signal?:AbortSignal){
         return
        }
        refreshErrMsg=''
+       knownJobIds=new Set<string>(jobsRes.map(j=>typeof j.id==='string'?j.id.trim():'').filter(Boolean))
+       knownJobIdsReliable=true
        const freshPools=poolsPayload.items.filter(isPlainObj)
        const nextEval=computePoolOpTargets(sourceId,op,freshPools,jobsRes)
        curById=nextEval.byId
@@ -4901,50 +4994,99 @@ function records(key:string,signal?:AbortSignal){
      refreshTargetsBtn=btn('刷新目标列表|Refresh targets|移行先を更新',()=>void refreshTargets(),'outline')
      refreshTargetsBtn.type='button'
      const formEl=topErrorForm(op==='migrate'?'提交迁移任务|Queue migration|移行をキューに追加':'提交复制任务|Queue replication|複製をキューに追加',async()=>{
-      if(closed||signal?.aborted||!dialog?.open||submitted||submitting)return
-      if(refreshingTargets){
-       throw Error(t('正在刷新目标存储池状态，请稍候完成后再核对提交。|Target pool status is refreshing; wait for it to finish and verify before submitting.|移行先プールの状態を更新中です。完了後に確認してから送信してください。'))
+      if(closed||signal?.aborted||!dialog?.open||submitted||submitting||uncertainAttempt)return
+      if(refreshingTargets||verifyingJobs){
+       syncSubmitState()
+       throw Error(t('正在刷新目标存储池或核实任务状态，请稍候完成后再核对提交。|Target pool or job status is refreshing; wait for it to finish and verify before submitting.|移行先プールまたはタスク状態を更新中です。完了後に確認してから送信してください。'))
       }
-      if(sourceBlockedMsg)throw Error(sourceBlockedMsg)
+      if(sourceBlockedMsg){
+       syncSubmitState()
+       throw Error(sourceBlockedMsg)
+      }
       const chosenId=selectedTargetId
       const chosenObj=chosenId?curTargets.find(x=>String(x.id)===chosenId)||null:null
       if(!chosenId||!chosenObj||sel.value!==chosenId){
        sel.setAttribute('aria-invalid','true')
        if(sel.isConnected&&!sel.disabled)sel.focus({preventScroll:true})
+       syncSubmitState()
        throw Error(t('请先选择一个当前符合条件的目标存储池并核对确认摘要。|Select an eligible target pool and verify the confirmation summary first.|条件を満たす移行先プールを選択し、確認サマリーを確認してください。'))
       }
+      const preJobIds=new Set(knownJobIds)
+      const preJobIdsReliable=knownJobIdsReliable
+      const chosenLabel=poolDisplayLabel(chosenObj)
       submitting=true
       syncSubmitState()
+      const enterUncertain=(reasonText:string)=>{
+       uncertainAttempt={targetId:chosenId,targetLabel:chosenLabel,preJobIds,preJobIdsReliable}
+       uncertainTone='alert'
+       uncertainMsg=reasonText
+       if(closed||signal?.aborted||!dialog?.open){
+        toast(reasonText,true)
+        return
+       }
+       renderSummaryAndAlerts()
+       verifyBox.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({preventScroll:true})
+      }
       try{
-       await post(item+'/'+op,{targetId:chosenId})
+       const res=await post(item+'/'+op,{targetId:chosenId})
+       const validReceipt=isPlainObj(res)&&typeof res.id==='string'&&res.id.trim()!==''&&res.kind===op&&res.source===sourceId&&res.target===chosenId
+       if(!validReceipt){
+        enterUncertain(t('已收到响应但缺少完整的任务受理回执（任务编号或来源/目标池编号不完整），无法确认该次提交是否已受理；系统未自动重发且已暂停重复提交，请点击「核实任务列表」或前往「后台任务」确认。|Received a response without a complete job acceptance receipt (missing or mismatched job ID or pool IDs); outcome is unconfirmed. Auto-resend is disabled and duplicate submission is paused—click Verify in jobs list or check Jobs.|応答を受信しましたがタスク受付明細（ID・移行元/先ID）が不完全なため受理を確認できません。自動再送信は行わず重複送信を停止しています。「タスク一覧で確認」または「タスク一覧」で確認してください。'))
+        return
+       }
        submitted=true
-       if(closed||signal?.aborted||!dialog?.open)return
+       const jid=String(res.id).trim()
+       const jst=String(res.status||'queued')
+       const acceptedMsg=jst==='done'
+        ?t('任务已受理且当前状态为已完成（任务编号 %id，来源 %s → 目标 %d）。|Job accepted and already marked Completed (Job ID %id, %s → %d).|タスクは受理され既に完了状態です（タスクID %id・%s → %d）。').replace('%id',jid).replace('%s',poolDisplayLabel(curSource)).replace('%d',chosenLabel)
+        :`${t(queuedToast)}（${t('任务编号|Job ID|タスクID')}：${jid} · ${statusName(jst)}）`
+       if(closed||signal?.aborted||!dialog?.open){
+        toast(acceptedMsg)
+        if(!signal?.aborted&&location.hash==='#/admin/pools')state.refresh()
+        return
+       }
        pendingPoolFocus=sourceId
        dialog.close()
        state.refresh()
-       queueMicrotask(()=>toast(t(queuedToast)))
+       queueMicrotask(()=>toast(acceptedMsg))
+      }catch(e){
+       if(isUncertainResponse(e)){
+        enterUncertain(t('未收到服务器的完整受理回执（连接中断、超时或网关状态未知），无法确认该次提交是否已加入队列；系统未自动重发且已暂停重复提交，请点击「核实任务列表」只读核对或前往「后台任务」确认。|Did not receive a complete server acceptance receipt (network drop, timeout, or gateway uncertainty); it is unknown whether this submission was queued. Auto-resend is disabled and duplicate submission is paused—click Verify in jobs list or inspect Jobs.|サーバーから完全な受付応答を受信できなかったため（通信切断・タイムアウト等）キュー投入を確認できません。自動再送信は行わず重複送信を停止しています。「タスク一覧で確認」または「タスク一覧」で確認してください。'))
+        return
+       }
+       throw e
       }finally{
        submitting=false
-       queueMicrotask(syncSubmitState)
+       syncSubmitState()
       }
-     },row(refreshTargetsBtn),field('目标存储池|Target pool|移行先プール',sel,true),summaryBox,alertBox)
+     },row(refreshTargetsBtn),field('目标存储池|Target pool|移行先プール',sel,true),summaryBox,alertBox,verifyBox)
      submitBtn=formEl.querySelector<HTMLButtonElement>('button[type="submit"]')
      rebuildSelectOptions()
      dialog=modal(label,hint(poolDisplayLabel(r)),hint(guide),fullLocalWrap,formEl)
      const onAbort=()=>{
       closed=true
       refreshSeq++
+      verifySeq++
       refreshCtrl?.abort()
       refreshCtrl=null
+      verifyCtrl?.abort()
+      verifyCtrl=null
       if(dialog?.open)dialog.close()
      }
      signal?.addEventListener('abort',onAbort,{once:true})
      dialog.addEventListener('close',()=>{
       closed=true
       refreshSeq++
+      verifySeq++
       refreshCtrl?.abort()
       refreshCtrl=null
+      verifyCtrl?.abort()
+      verifyCtrl=null
       signal?.removeEventListener('abort',onAbort)
+      if(needListRefreshOnClose&&!signal?.aborted&&location.hash==='#/admin/pools'){
+       pendingPoolFocus=sourceId
+       state.refresh()
+      }
      },{once:true})
     },'outline')
     opBtn.setAttribute('aria-label',`${t(label)}：${poolLabel}`)
