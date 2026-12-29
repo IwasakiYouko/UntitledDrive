@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {ApiError, response, type Data} from './api'
-import {btn, card, copy, div, facts, h, hint, message, row, t, title} from './ui'
+import {btn, card, copyStrict, div, facts, h, hint, message, row, t, title} from './ui'
 
 type CheckState='pass'|'fail'|'unknown'
 type CheckResult={name:string; state:CheckState; detail:string; extra?:Data}
@@ -328,13 +328,23 @@ export function proxyDiagnostics(basePath:string,getHeaders?:()=>Record<string,s
  }
 
  const snippets=h('details')
- snippets.append(h('summary','',t('三种反向代理参考写法（Nginx / Apache / Caddy）|Reference configs (Nginx / Apache / Caddy)|リバースプロキシ参考設定（Nginx / Apache / Caddy）')))
+ const snippetsSum=h('summary','',t('三种反向代理参考写法（Nginx / Apache / Caddy）|Reference configs (Nginx / Apache / Caddy)|リバースプロキシ参考設定（Nginx / Apache / Caddy）'))
+ snippets.append(snippetsSum)
+ snippets.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&snippets.open){e.preventDefault();e.stopPropagation();snippets.open=false;snippetsSum.focus()}
+ })
  for(const [name,code] of Object.entries(proxySnippets)){
-  snippets.append(card(row(h('strong','',name),btn('复制|Copy|コピー',()=>copy(code),'end outline')),h('pre','wrap',code)))
+  const cpBtn:HTMLButtonElement=btn('复制|Copy|コピー',()=>copyStrict(code,`${name} 配置片段已复制|${name} snippet copied|${name} の設定スニペットをコピーしました`,false,()=>{if(cpBtn.isConnected)cpBtn.focus({preventScroll:true})}),'end outline')
+  cpBtn.setAttribute('aria-label',`${t('复制|Copy|コピー')}：${name}`)
+  snippets.append(card(row(h('strong','',name),cpBtn),h('pre','wrap',code)))
  }
 
  const manual=h('details')
- manual.append(h('summary','',t('须由运维手工核对的项目（无法自动判定为通过）|Operator manual checks (cannot auto-pass)|運用者による手動確認項目（自動合格不可）')))
+ const manualSum=h('summary','',t('须由运维手工核对的项目（无法自动判定为通过）|Operator manual checks (cannot auto-pass)|運用者による手動確認項目（自動合格不可）'))
+ manual.append(manualSum)
+ manual.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&manual.open){e.preventDefault();e.stopPropagation();manual.open=false;manualSum.focus()}
+ })
  manual.append(div(
   hint('1. 代理临时目录位于 HDD 且与 BULK_DIR 分离，未挂载时不得静默回退写入 SSD。|1. Proxy temp directories reside on HDD outside BULK_DIR and fail closed if unmounted.|1. 一時ディレクトリはBULK_DIR外のHDDに配置し、未マウント時にSSDへ書き込まないこと。'),
   hint('2. 从外部机器扫描端口，仅暴露 80/443，不得直连应用端口。|2. External port scan exposes only 80/443, never the app port directly.|2. 外部から80/443のみ公開し、アプリポートに直接接続できないこと。'),

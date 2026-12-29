@@ -3939,6 +3939,19 @@ function officialRepoCards(signal?:AbortSignal){
   if(st==='offline'||st==='error')return t('连接不上 GitHub，网站使用不受影响。|Can’t reach GitHub. The site itself is not affected.|GitHub に接続できません。サイトの利用に影響はありません。')
   return t('还没有检查过更新（默认不自动联网）。|Updates haven’t been checked yet (offline by default).|更新はまだ確認していません（既定で自動接続しません）。')
  }
+ const restoreRepoFocus=(focusKey:string)=>{
+  if(!focusKey||signal?.aborted||!host.isConnected)return
+  const openDlg=document.querySelector<HTMLDialogElement>('dialog[open]')
+  if(openDlg){
+   openDlg.addEventListener('close',()=>{queueMicrotask(()=>restoreRepoFocus(focusKey))},{once:true})
+   return
+  }
+  const target=host.querySelector<HTMLElement>(`[data-repo-focus="${focusKey}"]:not(:disabled)`)
+   ||(focusKey.startsWith('rollback-')?host.querySelector<HTMLElement>(`[data-repo-focus="restore-${focusKey.slice(9)}"]:not(:disabled)`):null)
+   ||(focusKey==='publish'?host.querySelector<HTMLElement>('[data-repo-focus="refresh-about"]:not(:disabled),[data-repo-focus="verify"]:not(:disabled)'):null)
+   ||host.querySelector<HTMLElement>('[data-repo-focus]:not(:disabled),button:not(:disabled),select:not(:disabled)')
+  if(target?.isConnected)target.focus({preventScroll:true})
+ }
  const renderData=(data:Data,pagesMod:{markdownWithStats:(source:string,contentLang?:PageLang,vars?:Record<string,string>,opts?:{relativeRepoBase?:string})=>{el:HTMLElement;ignoredCount:number};renderPublicSitePage:(slug:string,data:Data,readLang:PageLang,opts?:{isPreview?:boolean;unavailable?:boolean;historical?:boolean})=>{el:HTMLElement;ignoredCount:number}})=>{
   const canEdit=data.readOnly!==true&&root()
   const repo=(data.repository&&typeof data.repository==='object'?data.repository:{}) as Data
@@ -3954,11 +3967,13 @@ function officialRepoCards(signal?:AbortSignal){
   const repoUrl=String(repo.url||'https://github.com/IwasakiYouko/UntitledDrive')
   const repoLink=h('a','',repoUrl+' ↗')
   repoLink.href=repoUrl;repoLink.target='_blank';repoLink.rel='noopener noreferrer nofollow'
+  repoLink.setAttribute('aria-label',`${repoUrl}（${t('在新窗口打开|Opens in new window|新しいウィンドウで開く')}）`)
 
-  const runAction=async(opPath:string,method:'POST'|'PATCH',body:Data,okMsg:string)=>{
+  const runAction=async(opPath:string,method:'POST'|'PATCH',body:Data,okMsg:string,focusKey?:string)=>{
    const next=await api<Data>(opPath,method,body,signal)
    if(signal?.aborted)return
    renderData(next,pagesMod)
+   if(focusKey)queueMicrotask(()=>restoreRepoFocus(focusKey))
    const ar=(next.actionResult&&typeof next.actionResult==='object'?next.actionResult:null) as Data|null
    if(ar?.deduped){
     toast(t('60 秒内已执行过该操作，已返回最近结果。|Operation already ran within 60 seconds; showing latest result.|60秒以内に実行済みのため最新結果を表示しています。'))
@@ -3980,11 +3995,17 @@ function officialRepoCards(signal?:AbortSignal){
   ):null
 
   // --- Card 1: Official Repository & ABOUT.md Sync (ADM-08, UPD-01, UPD-02, UPD-03, UPD-08) ---
-  const verifyBtn=canEdit?btn('重新核对|Re-verify|再確認',()=>runAction('/admin/repo/verify','POST',{},'官方仓库身份核对完成|Official repository identity verified|公式リポジトリの確認が完了しました'),'outline'):null
-  if(verifyBtn&&isRateLimited)verifyBtn.disabled=true
+  const verifyBtn=canEdit?btn('重新核对|Re-verify|再確認',()=>runAction('/admin/repo/verify','POST',{},'官方仓库身份核对完成|Official repository identity verified|公式リポジトリの確認が完了しました','verify'),'outline'):null
+  if(verifyBtn){
+   verifyBtn.dataset.repoFocus='verify'
+   if(isRateLimited)verifyBtn.disabled=true
+  }
 
-  const refreshAboutBtn=canEdit?btn('刷新内容|Refresh content|内容を取得',()=>runAction('/admin/repo/about/refresh','POST',{},'已拉取官方 ABOUT.md 待预览内容（尚未发布，公开页未变更）|Fetched official ABOUT.md for preview (live About page unchanged)|公式 ABOUT.md をプレビュー用に取得しました（公開ページは未変更）'),'primary'):null
-  if(refreshAboutBtn&&(isMismatch||isRateLimited))refreshAboutBtn.disabled=true
+  const refreshAboutBtn=canEdit?btn('刷新内容|Refresh content|内容を取得',()=>runAction('/admin/repo/about/refresh','POST',{},'已拉取官方 ABOUT.md 待预览内容（尚未发布，公开页未变更）|Fetched official ABOUT.md for preview (live About page unchanged)|公式 ABOUT.md をプレビュー用に取得しました（公開ページは未変更）','refresh-about'),'primary'):null
+  if(refreshAboutBtn){
+   refreshAboutBtn.dataset.repoFocus='refresh-about'
+   if(isMismatch||isRateLimited)refreshAboutBtn.disabled=true
+  }
 
   const pending=(canEdit&&about.pending&&typeof about.pending==='object'&&Object.keys(about.pending).length?about.pending:null) as Data|null
   const pendingLangs=(pending?.languages&&typeof pending.languages==='object'?pending.languages:{}) as Data
@@ -4091,19 +4112,27 @@ function officialRepoCards(signal?:AbortSignal){
        :t('文件中无此语言（保留现行或内置文案）|Not present in file (keeps live or built-in)|ファイル内に記述なし（現行維持）')
     checkRows.push(h('label','check',checks[l],h('span','wrap',`${langLabels[l]} — ${desc}`)))
    }
-   const pubErr=h('div','error');pubErr.role='alert'
+   const pubErr=h('div','error formErrorTop');pubErr.role='alert';pubErr.hidden=true
+   const setPubErr=(msg:string,focusEl?:HTMLElement|null)=>{
+    pubErr.textContent=msg
+    pubErr.hidden=!msg
+    if(msg)pubErr.scrollIntoView({block:'nearest'})
+    if(focusEl&&focusEl.isConnected)focusEl.focus({preventScroll:true})
+   }
+   for(const l of langs)checks[l].onchange=()=>setPubErr('')
    let d:HTMLDialogElement|null=null
    const publishSelBtn=btn('发布选中语言|Publish selected languages|選択した言語を公開',async()=>{
-    pubErr.textContent=''
+    setPubErr('')
     const picked=langs.filter(l=>!checks[l].disabled&&checks[l].checked)
     if(!picked.length){
-     pubErr.textContent=t('请至少勾选一种通过校验的语言。|Select at least one valid language to publish.|検証済みの言語を1つ以上選択してください。')
+     const firstEnabled=langs.map(l=>checks[l]).find(c=>!c.disabled)||null
+     setPubErr(t('请至少勾选一种通过校验的语言。|Select at least one valid language to publish.|検証済みの言語を1つ以上選択してください。'),firstEnabled)
      return
     }
     try{
-     await runAction('/admin/repo/about/publish','POST',{languages:picked,commit:String(pending.commit||'')},'已发布所选语言的官方关于正文|Published selected official About language(s)|選択した言語の公式概要を公開しました')
+     await runAction('/admin/repo/about/publish','POST',{languages:picked,commit:String(pending.commit||'')},'已发布所选语言的官方关于正文|Published selected official About language(s)|選択した言語の公式概要を公開しました','publish')
      d?.close()
-    }catch(e){pubErr.textContent=message(e)}
+    }catch(e){setPubErr(message(e))}
    },'primary')
    if(!anyPublishable||isMismatch)publishSelBtn.disabled=true
 
@@ -4116,8 +4145,7 @@ function officialRepoCards(signal?:AbortSignal){
     ignoredNote,
     viewHost,
     h('hr'),
-    h('div','stack',h('strong','',t('选择要发布的语言|Select languages to publish|公開する言語を選択')),...checkRows),
-    pubErr,
+    h('div','stack',h('strong','',t('选择要发布的语言|Select languages to publish|公開する言語を選択')),pubErr,...checkRows),
     row(publishSelBtn,btn('关闭|Close|閉じる',()=>d?.close(),'outline'))
    )
    d.classList.add('legalModal')
@@ -4125,6 +4153,7 @@ function officialRepoCards(signal?:AbortSignal){
   }
 
   const previewPublishBtn=canEdit&&pending?btn('预览、差异与发布|Preview, diff & publish|プレビュー・差分・公開',openPendingModal,'outline'):null
+  if(previewPublishBtn)previewPublishBtn.dataset.repoFocus='publish'
 
   const aboutLangList=h('div','stack',...langs.map(l=>{
    const lm=(langMeta[l]&&typeof langMeta[l]==='object'?langMeta[l]:{}) as Data
@@ -4142,9 +4171,13 @@ function officialRepoCards(signal?:AbortSignal){
        :null
    let rowActions:HTMLElement|null=null
    if(canEdit){
-    const rbBtn=btn('撤回上次发布|Rollback|前回へ戻す',()=>ask('撤回上次关于发布|Rollback About language|概要を前回へ戻す',`${langLabels[l]} — `+t('离线撤回到该语言最近一次历史快照（不联网，不影响其他语言）。|Offline rollback to the previous snapshot for this language (no network; other languages unchanged).|オフラインでこの言語の直前スナップショットへ戻します（他言語は不変）。'),()=>runAction('/admin/repo/about/rollback','POST',{lang:l},'已撤回该语言的关于正文|Rolled back About language|概要を前回へ戻しました')),'outline')
+    const rbBtn=btn('撤回上次发布|Rollback|前回へ戻す',()=>ask('撤回上次关于发布|Rollback About language|概要を前回へ戻す',`${langLabels[l]} — `+t('离线撤回到该语言最近一次历史快照（不联网，不影响其他语言）。|Offline rollback to the previous snapshot for this language (no network; other languages unchanged).|オフラインでこの言語の直前スナップショットへ戻します（他言語は不変）。'),()=>runAction('/admin/repo/about/rollback','POST',{lang:l},'已撤回该语言的关于正文|Rolled back About language|概要を前回へ戻しました','rollback-'+l)),'outline')
+    rbBtn.dataset.repoFocus='rollback-'+l
+    rbBtn.setAttribute('aria-label',`${t('撤回上次发布|Rollback|前回へ戻す')}：${langLabels[l]}`)
     if(!rbAllowed)rbBtn.disabled=true
-    const restoreBtn=btn('恢复内置文案|Restore built-in|既定文へ戻す',()=>ask('恢复内置关于文案|Restore built-in About copy|組み込み概要文へ戻す',`${langLabels[l]} — `+t('不联网即可将此语言恢复为程序内置关于文案（操作本身可再次撤回）。|Restores built-in About copy offline for this language (also reversible via rollback).|オフラインでこの言語を組み込み既定文へ戻します（再撤回可）。'),()=>runAction('/admin/repo/about/restore-builtin','POST',{lang:l},'已恢复该语言的内置关于文案|Restored built-in About copy|組み込み概要文へ戻しました')),'outline')
+    const restoreBtn=btn('恢复内置文案|Restore built-in|既定文へ戻す',()=>ask('恢复内置关于文案|Restore built-in About copy|組み込み概要文へ戻す',`${langLabels[l]} — `+t('不联网即可将此语言恢复为程序内置关于文案（操作本身可再次撤回）。|Restores built-in About copy offline for this language (also reversible via rollback).|オフラインでこの言語を組み込み既定文へ戻します（再撤回可）。'),()=>runAction('/admin/repo/about/restore-builtin','POST',{lang:l},'已恢复该语言的内置关于文案|Restored built-in About copy|組み込み概要文へ戻しました','restore-'+l)),'outline')
+    restoreBtn.dataset.repoFocus='restore-'+l
+    restoreBtn.setAttribute('aria-label',`${t('恢复内置文案|Restore built-in|既定文へ戻す')}：${langLabels[l]}`)
     rowActions=row(rbBtn,restoreBtn)
    }
    return h('div','repoLangRow stack',
@@ -4165,9 +4198,10 @@ function officialRepoCards(signal?:AbortSignal){
    daily:'每天检查一次（只通知待预览，不自动发布）|Daily (notify only, never auto-publish)|毎日1回（通知のみ・自動公開なし）'
   },String(about.schedule||'off')):null
   if(aboutSchedSel){
+   aboutSchedSel.dataset.repoFocus='about-sched'
    aboutSchedSel.setAttribute('aria-label',t('定时检查关于内容|Scheduled About check|概要の定期確認'))
    if(isMismatch)aboutSchedSel.disabled=true
-   aboutSchedSel.onchange=()=>{void runAction('/admin/repo/schedules','PATCH',{aboutCheckSchedule:aboutSchedSel.value},'已更新关于内容检查计划|About check schedule saved|概要確認スケジュールを保存しました').catch(e=>{aboutSchedSel.value=String(about.schedule||'off');fail(e)})}
+   aboutSchedSel.onchange=()=>{void runAction('/admin/repo/schedules','PATCH',{aboutCheckSchedule:aboutSchedSel.value},'已更新关于内容检查计划|About check schedule saved|概要確認スケジュールを保存しました','about-sched').catch(e=>{aboutSchedSel.value=String(about.schedule||'off');fail(e)})}
   }
 
   const aboutCard=card(
@@ -4201,8 +4235,11 @@ function officialRepoCards(signal?:AbortSignal){
      ?h('span','stateTag bad poolTag',t('检查受阻|Check issue|確認不可'))
      :h('span','stateTag unknown poolTag',t(updStatus==='no_release'?'尚无正式版|No release yet|正式版なし':updStatus==='rate_limited'?'限流等待|Rate limited|制限中':'尚未检查|Not checked|未確認'))
 
-  const checkUpdBtn=canEdit?btn('检查更新|Check for updates|更新を確認',()=>runAction('/admin/repo/updates/check','POST',{},'版本检查完成|Update check completed|更新確認が完了しました'),'primary'):null
-  if(checkUpdBtn&&(isMismatch||isRateLimited))checkUpdBtn.disabled=true
+  const checkUpdBtn=canEdit?btn('检查更新|Check for updates|更新を確認',()=>runAction('/admin/repo/updates/check','POST',{},'版本检查完成|Update check completed|更新確認が完了しました','check-updates'),'primary'):null
+  if(checkUpdBtn){
+   checkUpdBtn.dataset.repoFocus='check-updates'
+   if(isMismatch||isRateLimited)checkUpdBtn.disabled=true
+  }
 
   const updSchedSel=canEdit?select('updateCheckSchedule',{
    off:'关闭（默认，仅手动检查）|Off (default, manual only)|オフ（既定・手動のみ）',
@@ -4210,9 +4247,10 @@ function officialRepoCards(signal?:AbortSignal){
    weekly:'每周检查一次（只检查不下载）|Weekly (check only, never downloads)|毎週1回（確認のみ・ダウンロードなし）'
   },String(upd.schedule||'off')):null
   if(updSchedSel){
+   updSchedSel.dataset.repoFocus='update-sched'
    updSchedSel.setAttribute('aria-label',t('定时检查更新|Scheduled update check|更新の定期確認'))
    if(isMismatch)updSchedSel.disabled=true
-   updSchedSel.onchange=()=>{void runAction('/admin/repo/schedules','PATCH',{updateCheckSchedule:updSchedSel.value},'已更新软件更新检查计划|Update check schedule saved|更新確認スケジュールを保存しました').catch(e=>{updSchedSel.value=String(upd.schedule||'off');fail(e)})}
+   updSchedSel.onchange=()=>{void runAction('/admin/repo/schedules','PATCH',{updateCheckSchedule:updSchedSel.value},'已更新软件更新检查计划|Update check schedule saved|更新確認スケジュールを保存しました','update-sched').catch(e=>{updSchedSel.value=String(upd.schedule||'off');fail(e)})}
   }
 
   let releaseBox:HTMLElement|null=null
@@ -4220,10 +4258,15 @@ function officialRepoCards(signal?:AbortSignal){
    const relLink=h('a','',`${String(latest.tag)} (GitHub) ↗`)
    relLink.href=String(latest.htmlUrl||repoUrl)
    relLink.target='_blank';relLink.rel='noopener noreferrer nofollow'
+   relLink.setAttribute('aria-label',`${String(latest.tag)} (GitHub)（${t('在新窗口打开|Opens in new window|新しいウィンドウで開く')}）`)
    let notesDetails:HTMLElement|null=null
    if(canEdit&&typeof latest.notes==='string'&&latest.notes.trim()){
     const det=h('details','legalHistoryDetails')
-    det.append(h('summary','',t('查看发行说明（原文，程序内安全排版，不加载图片）|View release notes (verbatim, safely formatted in-app, no images)|リリースノートを表示（原文・安全整形・画像非表示）')))
+    const detSum=h('summary','',t('查看发行说明（原文，程序内安全排版，不加载图片）|View release notes (verbatim, safely formatted in-app, no images)|リリースノートを表示（原文・安全整形・画像非表示）'))
+    det.append(detSum)
+    det.addEventListener('keydown',e=>{
+     if(e.key==='Escape'&&det.open){e.preventDefault();e.stopPropagation();det.open=false;detSum.focus()}
+    })
     const rendered=pagesMod.markdownWithStats(String(latest.notes),undefined,undefined,{relativeRepoBase:`${repoUrl}/blob/${String(latest.tag)}/`})
     const inner=h('div','stack',rendered.el)
     if(latest.notesTruncated===true){
@@ -4280,14 +4323,14 @@ function officialRepoCards(signal?:AbortSignal){
 }
 
 function publishing(signal?:AbortSignal){
- const box=div(),nav=row()
+ const box=div(),nav=h('div','row legalLangBar')
  const langs:PageLang[]=['zh','en','ja']
  const langLabels:Record<PageLang,string>={zh:'简体中文',en:'English',ja:'日本語'}
  let activeSlug='about'
  let pageDirty=false
  registerUnsavedGuard(()=>pageDirty,signal)
  const navBtns:Record<string,HTMLButtonElement>={}
- const show=(slug:string)=>{
+ const show=(slug:string,focusKey?:string)=>{
   activeSlug=slug
   pageDirty=false
   for(const k of Object.keys(navBtns)){
@@ -4334,6 +4377,7 @@ function publishing(signal?:AbortSignal){
       const eff=item.effectiveAt?date(String(item.effectiveAt)):''
       const by=item.publishedByName?` · ${String(item.publishedByName)}`:''
       const viewBtn=btn('查看版本|View version|表示',()=>openPageVersionModal(slug,v,previewLang,viewBtn),'outline')
+      viewBtn.setAttribute('aria-label',`${t('查看版本|View version|表示')}：v${v}`)
       return h('div','row legalHistoryItem',
        h('strong','',`v${v}`),
        item.isCurrent?h('span','stateTag',t('当前生效|Current|現行')):'',
@@ -4372,7 +4416,7 @@ function publishing(signal?:AbortSignal){
      btn('取消定时生效|Cancel scheduled release|予約を取り消す',()=>ask('取消定时生效|Cancel scheduled release|予約を取り消す',t('取消后该计划版本将作废且不会生效，当前已发布版本保持不变。|Cancelling voids this scheduled release; the currently live version remains unchanged.|取り消すとこの予約版は発効せず、現行の公開版が維持されます。'),async()=>{
       await del(path+'/schedule')
       toast(t('已取消定时生效|Scheduled release cancelled|発効予約を取り消しました'))
-      show(activeSlug)
+      show(activeSlug,'publish')
      }),'danger')
     )
    ):null
@@ -4431,6 +4475,7 @@ function publishing(signal?:AbortSignal){
 
    const titleInput=input('pageTitle','text')
    titleInput.maxLength=120
+   titleInput.dataset.pubFocus='title'
    const bodyInput=h('textarea')
    bodyInput.name='pageBody';bodyInput.rows=12;bodyInput.maxLength=5000
    const editBtns:Record<PageLang,HTMLButtonElement>={
@@ -4447,7 +4492,7 @@ function publishing(signal?:AbortSignal){
     titleInput.placeholder=t(pages[slug])+' ('+langLabels[editLang]+')'
     bodyInput.value=editBodies[editLang]
    }
-   titleInput.oninput=()=>{editTitles[editLang]=titleInput.value;pageDirty=true;renderPreview()}
+   titleInput.oninput=()=>{titleInput.removeAttribute('aria-invalid');editTitles[editLang]=titleInput.value;pageDirty=true;renderPreview()}
    bodyInput.oninput=()=>{editBodies[editLang]=bodyInput.value;pageDirty=true;renderPreview()}
 
    const notifyCb=input('notify','checkbox',false)
@@ -4456,13 +4501,23 @@ function publishing(signal?:AbortSignal){
     schedule:'安排定时生效（未来时间）|Schedule future effective time|将来の日時に発効予約'
    },'now'):null
    const effInput=supportsSchedule?input('effectiveAt','datetime-local',''):null
+   if(effInput)effInput.oninput=()=>effInput.removeAttribute('aria-invalid')
    const effWrap=supportsSchedule&&effInput?field('定时生效时间（按本地时区选择，提交自动转 UTC，不预填日期）|Scheduled effective time (local time, converted to UTC; no prefilled date)|予約発効日時（ローカル時刻で指定・UTC自動変換・既定値なし）',effInput):null
    const syncTimingUI=()=>{
     if(!publishModeSel||!effWrap)return
     effWrap.hidden=publishModeSel.value!=='schedule'
+    if(effWrap.hidden)effInput?.removeAttribute('aria-invalid')
     publishBtn.textContent=t(publishModeSel.value==='schedule'?'安排定时生效|Schedule release|発効を予約する':'发布|Publish|公開する')
    }
-   const errBox=h('div','error');errBox.role='alert'
+   const errBox=h('div','error formErrorTop');errBox.role='alert';errBox.hidden=true
+   const showPubErr=(msg:string,badEl?:HTMLElement|null)=>{
+    titleInput.removeAttribute('aria-invalid')
+    effInput?.removeAttribute('aria-invalid')
+    errBox.textContent=msg
+    errBox.hidden=!msg
+    if(msg)errBox.scrollIntoView({block:'nearest'})
+    if(badEl&&badEl.isConnected){badEl.setAttribute('aria-invalid','true');badEl.focus({preventScroll:true})}
+   }
    const collectPayload=():Data=>{
     const titlesOut:Data={},bodiesOut:Data={}
     for(const l of langs){
@@ -4472,29 +4527,30 @@ function publishing(signal?:AbortSignal){
     return {titles:titlesOut,bodies:bodiesOut}
    }
    const saveDraftBtn=btn('保存草稿（不公开）|Save draft (private)|下書き保存（非公開）',async()=>{
-    errBox.textContent=''
+    showPubErr('')
     try{
      await patch(path,collectPayload())
      pageDirty=false
      toast(t('草稿已保存（公开页面未变更）|Draft saved (public page unchanged)|下書きを保存しました（公開ページは未変更）'))
-     show(activeSlug)
-    }catch(e){errBox.textContent=message(e)}
+     show(activeSlug,'save-draft')
+    }catch(e){showPubErr(message(e))}
    },'outline')
+   saveDraftBtn.dataset.pubFocus='save-draft'
    const discardDraftBtn=srvDraft?btn('丢弃草稿|Discard draft|下書きを破棄',()=>ask('丢弃草稿|Discard draft|下書きを破棄',t('仅删除未发布草稿，不影响当前已公开页面或已安排的定时版本。|Deletes the unpublished draft only; live and scheduled versions stay unchanged.|未公開の下書きのみ削除し、公開中・予約済みの版は変更しません。'),async()=>{
     await del(path+'/draft')
     pageDirty=false
     toast(t(done))
-    show(activeSlug)
+    show(activeSlug,'save-draft')
    }),'outline'):null
    const publishBtn=btn('发布|Publish|公開する',async()=>{
-    errBox.textContent=''
+    showPubErr('')
     if(scheduled){
-     errBox.textContent=t('当前已有待生效的计划版本，请先在上方取消定时生效后再发布或重新安排。|A scheduled version is already pending; cancel it above before publishing or rescheduling.|発効予定の版がすでにあります。上で取り消してから公開または再予約してください。')
+     showPubErr(t('当前已有待生效的计划版本，请先在上方取消定时生效后再发布或重新安排。|A scheduled version is already pending; cancel it above before publishing or rescheduling.|発効予定の版がすでにあります。上で取り消してから公開または再予約してください。'))
      return
     }
     const payload=collectPayload()
     if(!Object.keys(payload.titles).length){
-     errBox.textContent=t('请至少为一种语言填写页面标题。|Enter a page title in at least one language.|少なくとも1つの言語でタイトルを入力してください。')
+     showPubErr(t('请至少为一种语言填写页面标题。|Enter a page title in at least one language.|少なくとも1つの言語でタイトルを入力してください。'),titleInput)
      return
     }
     let effectiveAt=''
@@ -4502,12 +4558,12 @@ function publishing(signal?:AbortSignal){
     if(isSchedule){
      const raw=effInput?.value.trim()||''
      if(!raw){
-      errBox.textContent=t('请选择晚于当前时间的定时生效日期与时间。|Choose a future effective date and time.|現在時刻より後の発効日時を選択してください。')
+      showPubErr(t('请选择晚于当前时间的定时生效日期与时间。|Choose a future effective date and time.|現在時刻より後の発効日時を選択してください。'),effInput)
       return
      }
      const parsed=new Date(raw)
      if(Number.isNaN(parsed.getTime())||parsed.getTime()<=Date.now()){
-      errBox.textContent=t('定时生效时间必须晚于当前时间（如需立即生效请切换为「立即发布生效」）。|Scheduled time must be in the future (switch to Publish immediately for now).|予約発効日時は現在時刻より後を指定してください（即時公開は「今すぐ公開」を選択）。')
+      showPubErr(t('定时生效时间必须晚于当前时间（如需立即生效请切换为「立即发布生效」）。|Scheduled time must be in the future (switch to Publish immediately for now).|予約発効日時は現在時刻より後を指定してください（即時公開は「今すぐ公開」を選択）。'),effInput)
       return
      }
      effectiveAt=parsed.toISOString()
@@ -4517,9 +4573,10 @@ function publishing(signal?:AbortSignal){
      pageDirty=false
      if(!effectiveAt&&notifyCb.checked&&state.user?.id)window.dispatchEvent(new CustomEvent('notificationschanged',{detail:{uid:state.user.id,sync:true}}))
      toast(t(effectiveAt?'定时生效版本已安排（到期前公开页仍显示现行版本）|Scheduled release saved (live page remains unchanged until effective time)|発効予約を登録しました（発効前は現行版が表示されます）':'页面已发布生效|Page published|ページを公開しました'))
-     show(activeSlug)
-    }catch(e){errBox.textContent=message(e)}
+     show(activeSlug,'publish')
+    }catch(e){showPubErr(message(e))}
    },'primary')
+   publishBtn.dataset.pubFocus='publish'
    if(scheduled)publishBtn.disabled=true
    if(publishModeSel)publishModeSel.onchange=syncTimingUI
    syncTimingUI()
@@ -4625,7 +4682,7 @@ function publishing(signal?:AbortSignal){
      async()=>{
       await post(path+'/builtin-ack',{revision:curRev,action:'keep'})
       toast(t('已确认保持现有正文，未改动任何已发布内容或用户记录。|Kept current published text unchanged.|現在の公開文面を維持しました。'))
-      show(activeSlug)
+      show(activeSlug,'title')
      }
     ),'outline')
     const noticeText=h('p','wrap',t('软件更新后，默认正文有了新版本。网站上已发布的内容没有改变，请查看差异后决定是否更新。|The latest software update includes new standard text. Your published pages haven’t changed. Review the differences, then decide whether to update.|ソフトウェアの更新で、標準の文面が新しくなりました。公開中の内容は変わっていません。違いを確認してから、更新するかどうかを決めてください。'))
@@ -4644,13 +4701,31 @@ function publishing(signal?:AbortSignal){
    }
 
    renderPreview()
+   if(focusKey){
+    const want=focusKey
+    const restorePubFocus=()=>{
+     if(signal?.aborted||!box.isConnected)return
+     const openDlg=document.querySelector<HTMLDialogElement>('dialog[open]')
+     if(openDlg){
+      openDlg.addEventListener('close',()=>{queueMicrotask(restorePubFocus)},{once:true})
+      return
+     }
+     const target=box.querySelector<HTMLElement>(`[data-pub-focus="${want}"]:not(:disabled)`)
+      ||(want==='publish'?box.querySelector<HTMLElement>('[data-pub-focus="save-draft"]:not(:disabled)'):null)
+      ||box.querySelector<HTMLElement>('[data-pub-focus]:not(:disabled),button:not(:disabled)')
+      ||navBtns[activeSlug]
+     if(target?.isConnected)target.focus({preventScroll:true})
+    }
+    queueMicrotask(restorePubFocus)
+   }
    return [
     statusRow,
     builtinCard,
     scheduledCard,
     legacyBox,
     card(
-     row(h('strong','',t('编辑语言|Editing language|編集言語')),editBtns.zh,editBtns.en,editBtns.ja),
+     h('div','row legalLangBar',h('strong','',t('编辑语言|Editing language|編集言語')),editBtns.zh,editBtns.en,editBtns.ja),
+     errBox,
      adoptBanner,
      hint('可只填写一种或多种语言；草稿仅管理员可见，点击「发布」或「安排定时生效」后才会生成不可修改的正式版本。隐私页的系统实时服务/期限披露与关于页的固定项目信息不可被正文覆盖。|Fill one or more languages. Drafts remain private until published or scheduled as an immutable version. System live disclosures on Privacy and fixed project info on About cannot be overwritten by custom text.|1言語から入力できます。下書きは公開または発効予約されるまで非公開です。プライバシーの自動開示と概要の固定プロジェクト情報は上書きできません。'),
      missingHint,
@@ -4660,11 +4735,10 @@ function publishing(signal?:AbortSignal){
      effWrap,
      field('生效时发送站内通知给全部用户（不强制重新同意，也不锁定账号）|Notify all users in-app when effective (no forced re-consent or account lock)|発効時に全ユーザーへサイト内通知を送る（強制再同意・停止なし）',notifyCb),
      scheduled?hint('存在待生效计划版本期间，可继续保存私有草稿；如需立即发布或更改定时版本，请先取消上方定时生效。|You may still edit private drafts while a release is scheduled; cancel the pending schedule above before publishing or rescheduling.|予約版がある間も下書き保存は可能です。即時公開や変更を行うには上の予約を取り消してください。'):null,
-     errBox,
      row(saveDraftBtn,discardDraftBtn,publishBtn)
     ),
     card(
-     row(h('strong','',t('实时预览（不改变界面语言）|Live preview (does not change UI language)|リアルタイムプレビュー（UI言語は維持）')),previewBtns.zh,previewBtns.en,previewBtns.ja),
+     h('div','row legalLangBar',h('strong','',t('实时预览（不改变界面语言）|Live preview (does not change UI language)|リアルタイムプレビュー（UI言語は維持）')),previewBtns.zh,previewBtns.en,previewBtns.ja),
      ignoredHint,
      previewHost
     ),
