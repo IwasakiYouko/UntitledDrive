@@ -3542,17 +3542,28 @@ func TestTextPreviewCapZeroByteAndMidStreamInterruption(t *testing.T) {
 		}
 	}
 
-	// 0-byte Markdown preview with Range: bytes=0-524287 succeeds with 200 (not 416), while /download keeps RFC 9110 416.
+	// 0-byte Markdown preview & download with Range: bytes=0-524287 both return 200 CL=0
+	// (matching Go net/http.ServeContent and TestSingleFileDownloadShortReadRangeZeroByteAndIntegrity),
+	// whereas a non-zero file with an out-of-bounds Range on /download returns 416.
 	for _, tc := range []struct{ label, path, ck string }{
 		{"in-site empty md preview", "/api/v1/files/" + emptyID + "/preview", cookie},
 		{"public empty md preview", "/api/v1/public/" + emptyTok + "/preview", ""},
 	} {
 		rec := callDrive("GET", tc.path, tc.ck, nil, rangeHdr)
-		if rec.Code != 200 || rec.Body.Len() != 0 || rec.Header().Get("X-Preview-Truncated") != "0" || rec.Header().Get("X-Preview-Total-Bytes") != "0" {
-			t.Fatalf("%s expected 200 empty trunc=0, got %d len=%d trunc=%q", tc.label, rec.Code, rec.Body.Len(), rec.Header().Get("X-Preview-Truncated"))
+		if rec.Code != 200 || rec.Body.Len() != 0 || rec.Header().Get("Content-Length") != "0" || rec.Header().Get("X-Preview-Truncated") != "0" || rec.Header().Get("X-Preview-Total-Bytes") != "0" {
+			t.Fatalf("%s expected 200 empty trunc=0, got %d cl=%q len=%d trunc=%q", tc.label, rec.Code, rec.Header().Get("Content-Length"), rec.Body.Len(), rec.Header().Get("X-Preview-Truncated"))
 		}
 	}
-	if dl416 := callDrive("GET", "/api/v1/public/"+emptyTok+"/download", "", nil, rangeHdr); dl416.Code != 416 {
-		t.Fatalf("0-byte /download with Range must remain 416, got %d", dl416.Code)
+	for _, tc := range []struct{ label, path, ck string }{
+		{"in-site empty md download ranged", "/api/v1/files/" + emptyID + "/download", cookie},
+		{"public empty md download ranged", "/api/v1/public/" + emptyTok + "/download", ""},
+	} {
+		dlZero := callDrive("GET", tc.path, tc.ck, nil, rangeHdr)
+		if dlZero.Code != 200 || dlZero.Body.Len() != 0 || dlZero.Header().Get("Content-Length") != "0" {
+			t.Fatalf("%s expected 200 CL=0, got %d cl=%q len=%d", tc.label, dlZero.Code, dlZero.Header().Get("Content-Length"), dlZero.Body.Len())
+		}
+	}
+	if dl416 := callDrive("GET", "/api/v1/public/"+smallTok+"/download", "", nil, map[string]string{"Range": "bytes=999-1000"}); dl416.Code != 416 {
+		t.Fatalf("non-zero /download with out-of-bounds Range expected 416, got %d", dl416.Code)
 	}
 }
