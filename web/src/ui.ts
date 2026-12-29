@@ -195,7 +195,9 @@ export const btn=(label:string,action:Action,cls='',tooltip='')=>{
    busy=false
    b.disabled=false
    if(lastActivatedBtn===b)lastActivatedBtn=null
-   if(wasFocused&&b.isConnected&&!document.querySelector('dialog[open]')&&(document.activeElement===document.body||document.activeElement===null)){
+   const openDialogs=document.querySelectorAll('dialog[open]')
+   const topDialog=openDialogs[openDialogs.length-1]||null
+   if(wasFocused&&b.isConnected&&!b.disabled&&(!topDialog||topDialog.contains(b))&&(document.activeElement===document.body||document.activeElement===null)){
     b.focus({preventScroll:true})
    }
   }
@@ -321,7 +323,20 @@ export function modal(label:string,...kids:Child[]){
  d.addEventListener('cancel',ev=>{
   if(ime.guard()||escBlocked||Date.now()<escBlockedUntil)ev.preventDefault()
  })
- d.onclose=()=>{d.remove();if(d.dataset.customFocus!=='1'&&opener?.isConnected)opener.focus({preventScroll:true})}
+ d.onclose=()=>{
+  d.remove()
+  if(d.dataset.customFocus==='1')return
+  if(opener?.isConnected&&!(opener as HTMLButtonElement).disabled){
+   opener.focus({preventScroll:true})
+   return
+  }
+  const openDialogs=document.querySelectorAll('dialog[open]')
+  const topDialog=openDialogs[openDialogs.length-1]
+  if(topDialog){
+   const fallback=topDialog.querySelector<HTMLElement>('button:not(:disabled)')
+   fallback?.focus({preventScroll:true})
+  }
+ }
  document.body.append(d);d.showModal();return d
 }
 export function ask(label:string,details:string,action:Action){
@@ -620,7 +635,8 @@ export function appearance(){
  box.append(e)
  };return box
 }
-export async function copyStrict(s:string,okText='已复制|Copied|コピーしました',silentFallback=false):Promise<boolean>{
+let manualCopySeq=0
+export async function copyStrict(s:string,okText='已复制|Copied|コピーしました',silentFallback=false,onManualClose?:()=>void):Promise<boolean>{
  if(!s)return false
  try{
   if(!navigator.clipboard?.writeText)throw Error('clipboard unavailable')
@@ -629,8 +645,21 @@ export async function copyStrict(s:string,okText='已复制|Copied|コピーし�
   return true
  }catch{
   if(!silentFallback){
+   const tip=hint('浏览器未允许自动复制，请选中下方内容手动复制。|Automatic copy was blocked by the browser. Select and copy the text below.|自動コピーできませんでした。下の内容を選択して手動でコピーしてください。')
+   tip.id='copy-manual-tip-'+(++manualCopySeq)
    const e=h('textarea');e.readOnly=true;e.value=s
-   modal('请手动复制|Copy manually|手動でコピー',hint('浏览器未允许自动复制，请选中下方内容手动复制。|Automatic copy was blocked by the browser. Select and copy the text below.|自動コピーできませんでした。下の内容を選択して手動でコピーしてください。'),e)
+   e.rows=s.includes('\n')?Math.min(8,Math.max(3,s.split('\n').length)):2
+   e.setAttribute('aria-label',t('待手动复制的内容|Text to copy manually|手動コピーする内容'))
+   e.setAttribute('aria-describedby',tip.id)
+   const selectAllBtn=btn('全选|Select all|すべて選択',()=>{e.focus({preventScroll:true});e.select()},'outline')
+   let d:HTMLDialogElement
+   const closeBtn=btn(closeText,()=>d.close(),'end outline')
+   d=modal('请手动复制|Copy manually|手動でコピー',tip,e,row(selectAllBtn,closeBtn))
+   if(onManualClose){
+    d.dataset.customFocus='1'
+    d.addEventListener('close',()=>{onManualClose()},{once:true})
+   }
+   e.focus({preventScroll:true})
    e.select()
   }
   return false

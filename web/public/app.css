@@ -643,7 +643,8 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
  .fileRow.current:not(.selected){border-left:3px dashed CanvasText}
  .fileRow.selected{border-left:4px solid Highlight;outline:2px solid Highlight;outline-offset:-2px}
  .grid .fileRow.selected{border:2px solid Highlight;border-left-width:5px}
- .selectChip,.stateTag.currentTag,.primary{border:1px solid Highlight;background:Highlight;color:HighlightText;forced-color-adjust:none}
+ .selectChip,.stateTag.currentTag,.primary,.snapPick.selected{border:1px solid Highlight;background:Highlight;color:HighlightText;forced-color-adjust:none}
+ .snapCard.selected{border:2px solid Highlight;border-left-width:5px}
  .tools.selecting{border:2px solid Highlight}
  .active,.sidebar .active{border-left:4px solid Highlight;outline:1px solid Highlight;outline-offset:-1px}
  .bottom .active{border-top:3px solid Highlight}
@@ -655,7 +656,7 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
  .cropFrame.circle::after{border:3px solid Highlight;outline:2px solid Canvas;outline-offset:-5px;forced-color-adjust:none}
  .cropFrame:has(.cropCanvas:focus-visible){outline:3px solid Highlight;outline-offset:2px}
  .cropCanvas:focus-visible{outline:3px solid Highlight;outline-offset:-3px}
- .brandPreviewRow,.envNotice,.brandMini,.brandMiniImg.customLogo,.avatarLgImg.customLogo,.avatarChip{border:1px solid CanvasText}
+ .brandPreviewRow,.envNotice,.brandMini,.brandMiniImg.customLogo,.avatarLgImg.customLogo,.avatarChip,.snapGuide,.autoBar,textarea[readonly]{border:1px solid CanvasText}
  button:disabled{opacity:1;color:GrayText;border-color:GrayText}
  .tasks,dialog,.player,.toast,.staleNotice{border:2px solid CanvasText}
  .taskItem{border:1px solid CanvasText}

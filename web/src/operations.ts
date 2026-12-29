@@ -211,6 +211,7 @@ export function backups(signal?:AbortSignal){
  let fetchCtrl:AbortController|null=null,fetchIsAuto=false
  let lastSyncedAt:number|null=null,syncFailed=false,syncError=''
  let syncOpenModal:(()=>void)|null=null
+ let activeModal:HTMLDialogElement|null=null
  let selectedId='',snapshots:Data[]=[],lastGuideKey='',lastListKey='',lastDirAlertKey=''
  const renderDirAlert=(bs:Data|null)=>{
   const nextKey=bs&&bs.dirReady===false?`${bs.enabled===true?'1':'0'}:${String(bs.dirCode||'')}`:''
@@ -274,7 +275,7 @@ export function backups(signal?:AbortSignal){
   if(guideSync)applySyncNote(guideSync,note)
   syncOpenModal?.()
  }
- const copySnapshotId=(sid:string)=>{
+ const copySnapshotId=(sid:string,onManualClose?:()=>void)=>{
   const ts=fmtSyncTime(lastSyncedAt)
   if(syncFailed||autoPaused||!hasActiveJobs()){
    const l=lang()
@@ -283,9 +284,9 @@ export function backups(signal?:AbortSignal){
     :l==='ja'
      ?`スナップショットIDをコピーしました（${ts} 同期時点の記録です。復元前に更新またはサーバー上で検証してください）。`
      :`已复制快照编号（记录时点 ${ts}，恢复前请先刷新或在服务器校验）。`
-   return copyStrict(sid,ok)
+   return copyStrict(sid,ok,false,onManualClose)
   }
-  return copyStrict(sid)
+  return copyStrict(sid,undefined,false,onManualClose)
  }
  const snapKey=(r:Data)=>JSON.stringify([String(r.id||''),String(r.status||''),String(r.createdAt||''),r.size??'',String(r.verifiedAt||''),String(r.error||'')])
  const guideKey=()=>{
@@ -424,13 +425,17 @@ export function backups(signal?:AbortSignal){
     renderGuide(true);renderList(true)
     return
    }
-   return copySnapshotId(sid)
+   return copySnapshotId(sid,()=>{
+    if(disposed||!area.isConnected||document.querySelector('dialog[open]'))return
+    const target=guide.querySelector<HTMLElement>('[data-guide-role="copy"]:not(:disabled)')||guide.querySelector<HTMLElement>('[data-guide-role]:not(:disabled)')||refreshBtn
+    target.focus({preventScroll:true})
+   })
   },'primary')
   copyBtn.dataset.guideRole='copy'
   const guideRefreshBtn=btn('刷新状态|Refresh status|状態を更新',async()=>{
    await update(false,true)
-   if(!guideRefreshBtn.isConnected&&!document.querySelector('dialog[open]')&&(document.activeElement===document.body||document.activeElement===null)){
-    ;(guide.querySelector<HTMLElement>('[data-guide-role]')||refreshBtn).focus({preventScroll:true})
+   if(!disposed&&area.isConnected&&!guideRefreshBtn.isConnected&&!document.querySelector('dialog[open]')&&(document.activeElement===document.body||document.activeElement===null)){
+    ;(guide.querySelector<HTMLElement>('[data-guide-role="refresh"]')||guide.querySelector<HTMLElement>('[data-guide-role]')||refreshBtn).focus({preventScroll:true})
    }
   },'outline')
   guideRefreshBtn.dataset.guideRole='refresh'
@@ -504,8 +509,8 @@ export function backups(signal?:AbortSignal){
      if(!result.verified)throw Error(t('校验未通过|Verification failed|検証失敗'))
      toast(t('校验通过|Verified|検証済み')+' · '+size(result.size))
      await update(false)
-     if(!document.querySelector('dialog[open]')&&(document.activeElement===document.body||document.activeElement===null||document.activeElement===verify)){
-      focusSnapshot(sid,'verify',true)
+     if(!disposed&&area.isConnected&&!document.querySelector('dialog[open]')&&(document.activeElement===document.body||document.activeElement===null||document.activeElement===verify)){
+      if(!focusSnapshot(sid,'verify',true))refreshBtn.focus({preventScroll:true})
      }
     }catch(e){
      void update(false)
@@ -534,23 +539,33 @@ export function backups(signal?:AbortSignal){
      h('code','wrap',sid))
     dlg.dataset.customFocus='1'
     const modalCloseBtn=btn(closeText,()=>dlg.close(),'end outline')
-    const modalCopyBtn=btn('复制快照编号|Copy snapshot ID|IDをコピー',()=>{
+    const modalCopyBtn=btn('复制快照编号|Copy snapshot ID|IDをコピー',async()=>{
      const cur=snapshots.find(x=>String(x.id)===sid)
      if(!cur||cur.status!=='ready'){
       syncModal()
       toast(t('该快照状态已变更，当前不可用于恢复说明复制，请重新选择可用快照。|Snapshot status changed and is no longer ready for recovery copy. Select another ready snapshot.|スナップショットの状態が変更され復旧用にコピーできません。別の利用可能な項目を選択してください。'),true)
       return
      }
-     return copySnapshotId(sid)
+     await copySnapshotId(sid,()=>{
+      if(dlg.open&&dlg.isConnected){
+       ;(!modalCopyBtn.disabled?modalCopyBtn:modalCloseBtn).focus({preventScroll:true})
+      }
+     })
+     window.setTimeout(()=>{if(dlg.open&&dlg.isConnected)syncModal()},0)
     },'primary')
     const modalRefreshBtn=btn('刷新状态|Refresh status|状態を更新',async()=>{
      await update(false,true)
-     queueMicrotask(()=>{
-      if(dlg.open&&dlg.isConnected&&(document.activeElement===document.body||document.activeElement===null||document.activeElement===dlg)){
+     window.setTimeout(()=>{
+      if(dlg.open&&dlg.isConnected){
        const cur=snapshots.find(x=>String(x.id)===sid)
-       ;(!cur||cur.status!=='ready'?modalCloseBtn:modalRefreshBtn).focus({preventScroll:true})
+       const active=document.activeElement
+       if(!cur||cur.status!=='ready'){
+        if(!active||active===document.body||active===dlg||active===modalCopyBtn)modalCloseBtn.focus({preventScroll:true})
+       }else if(!active||active===document.body||active===dlg){
+        modalRefreshBtn.focus({preventScroll:true})
+       }
       }
-     })
+     },0)
     },'outline')
     const syncModal=()=>{
      if(!dlg.isConnected)return
@@ -594,11 +609,15 @@ export function backups(signal?:AbortSignal){
      }
     }
     dlg.append(row(modalCopyBtn,modalRefreshBtn,modalCloseBtn))
+    activeModal=dlg
     syncOpenModal=syncModal
     syncModal()
     dlg.addEventListener('close',()=>{
+     if(activeModal===dlg)activeModal=null
      if(syncOpenModal===syncModal)syncOpenModal=null
-     if(!focusSnapshot(sid,'recovery',true))refreshBtn.focus({preventScroll:true})
+     if(!disposed&&area.isConnected&&!document.querySelector('dialog[open]')){
+      if(!focusSnapshot(sid,'recovery',true))refreshBtn.focus({preventScroll:true})
+     }
     },{once:true})
    },'outline')
    recovery.dataset.snapRole='recovery'
@@ -709,7 +728,12 @@ export function backups(signal?:AbortSignal){
    if(!loadedOnce){
     lastListKey=''
     syncInfo.hidden=true
-    listBox.replaceChildren(h('div','error',message(e)),btn('重试|Retry|再試行',()=>update(false),'outline'))
+    listBox.replaceChildren(h('div','error',message(e)),btn('重试|Retry|再試行',async()=>{
+     await update(false)
+     if(!disposed&&area.isConnected&&!document.querySelector('dialog[open]')&&(document.activeElement===document.body||document.activeElement===null||!document.activeElement.isConnected)){
+      ;(listBox.querySelector<HTMLElement>('[data-snap-role="pick"],button:not(:disabled)')||refreshBtn).focus({preventScroll:true})
+     }
+    },'outline'))
    }else{
     syncFailed=true
     syncError=message(e)
@@ -743,7 +767,7 @@ export function backups(signal?:AbortSignal){
   }
  },'primary')
  const refreshBtn=btn('刷新|Refresh|更新',()=>update(false,true),'outline')
- signal?.addEventListener('abort',()=>{disposed=true;syncOpenModal=null;clearTimer();requestSeq++;fetchCtrl?.abort();fetchCtrl=null})
+ signal?.addEventListener('abort',()=>{disposed=true;syncOpenModal=null;if(activeModal?.open)activeModal.close();activeModal=null;clearTimer();requestSeq++;fetchCtrl?.abort();fetchCtrl=null})
  area.append(dirAlertHost,autoBar,syncInfo,srLive,listBox,guide)
  renderGuide(true)
  void update(false)
