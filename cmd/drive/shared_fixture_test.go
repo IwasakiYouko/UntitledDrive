@@ -20,8 +20,9 @@ import (
 const sharedFixturePort = "55433"
 
 var (
-	sharedFixtureOnce    sync.Once
-	sharedFixtureMu      sync.Mutex
+	sharedFixtureOnce       sync.Once
+	sharedFixtureBaseLog    sync.Once
+	sharedFixtureMu         sync.Mutex
 	sharedFixtureBin     string
 	sharedFixtureRoot    string
 	sharedFixtureStarted bool
@@ -77,11 +78,11 @@ func initSharedFixtureCluster() {
 			return
 		}
 		pgBin := strings.TrimSpace(string(out))
-		baseDir := sharedFixtureTempBase()
-		root, err := os.MkdirTemp(baseDir, "drive-pg-shared-")
-		if err != nil && baseDir != "/tmp" {
-			root, err = os.MkdirTemp("/tmp", "drive-pg-shared-")
-		}
+		// Keep the shared cluster socket/root under /tmp/drive-pg-* as required by
+		// protected TestDriveRegressionChild (playback_migration_test.go:85); PG runs
+		// with initdb --no-sync and pg_ctl -F, while per-test state/bulk roots below
+		// use sharedFixtureTempBase().
+		root, err := os.MkdirTemp("/tmp", "drive-pg-shared-")
 		if err != nil {
 			sharedFixtureErr = err
 			return
@@ -242,15 +243,20 @@ func setupSharedDriveFixture(t *testing.T) (string, *db) {
 	})
 
 	var root string
+	usedBase := "t.TempDir"
 	if baseDir := sharedFixtureTempBase(); baseDir != "/tmp" {
 		if dir, err := os.MkdirTemp(baseDir, "drive-test-"); err == nil {
 			root = dir
+			usedBase = baseDir
 			t.Cleanup(func() { _ = os.RemoveAll(dir) })
 		}
 	}
 	if root == "" {
 		root = t.TempDir()
 	}
+	sharedFixtureBaseLog.Do(func() {
+		t.Logf("shared fixture temp root base=%s cluster=/tmp", usedBase)
+	})
 	for _, dir := range []string{"state", "bulk"} {
 		if err := copyFixtureTree(filepath.Join(sharedFixtureRoot, "drive_tpl", dir), filepath.Join(root, "postgres", dir)); err != nil {
 			t.Fatal(err)
