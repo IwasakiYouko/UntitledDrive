@@ -27,7 +27,7 @@ func TestUserPendingDeleteLifecycleShareLink410AndUndo(t *testing.T) {
 	d.rows("insert into files(id,owner,parent,name,kind,author) values('f-sd-file','u-sd-owner','f-sd-dir','note.txt','file','u-sd-owner')")
 	d.rows("insert into blobs(id,pool,size,hash) values('b-sd-1','default',5,'2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824')")
 	d.rows("insert into versions(id,file,blob,author) values('v-sd-1','f-sd-file','b-sd-1','u-sd-owner')")
-	d.rows("insert into shares(file,uid,permission) values('f-sd-dir','u-sd-peer','read')")
+	d.rows("insert into shares(id,file,uid,permission) values('shr-sd-1','f-sd-dir','u-sd-peer','read')")
 
 	liveLink := callDrive("POST", "/api/v1/links", ownerCookie, jsonPayload(M{"fileId": "f-sd-file", "days": 7}), jsonHdr)
 	if liveLink.Code != 200 {
