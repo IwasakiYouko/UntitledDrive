@@ -412,7 +412,7 @@ export function mount(root:HTMLElement){
  if(page==='d'){location.replace(base+'/d/'+id(arg));return}
  if(page==='s'||page==='public'){
  const shell=card()
- const render=()=>shell.replaceChildren(logo(),appearance(),announcementBanner(),lazyMount(async ()=>(await lazyChunk(()=>import('./media'))).publicView(arg),signal),footer())
+ const render=()=>{const ab=announcementBanner();shell.replaceChildren(logo(),appearance(),...(ab?[ab]:[]),lazyMount(async ()=>(await lazyChunk(()=>import('./media'))).publicView(arg),signal),footer())}
  root.replaceChildren(h('main','center',shell))
  void api('/site').then(site=>{state.site=site;colors();syncBrandIcons()}).catch(fail).finally(render)
  return
