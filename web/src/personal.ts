@@ -1552,13 +1552,35 @@ function uploadsView(user:User,signal?:AbortSignal){
  const box=div(uploadsLive,contentHost)
  const announceUploads=(msg:string)=>{uploadsLive.textContent='';queueMicrotask(()=>{if(!signal?.aborted)uploadsLive.textContent=msg})}
  let fetchSeq=0,refreshTimer=0,reqCtrl:AbortController|null=null,mountedOnce=false,needsOnlineRefresh=false
- let cancellingHere=false
+ let activeCancels=0,pendingRefreshAfterCancel=false
  let pendingFocusKey:string|null=null
+ const lastUnconfirmedError=new Map<string,string>()
+ const openCancelDialogs=new Set<HTMLDialogElement>()
  const clearRefreshTimer=()=>{if(refreshTimer){clearTimeout(refreshTimer);refreshTimer=0}}
  const abortReq=()=>{if(reqCtrl){reqCtrl.abort();reqCtrl=null}}
- signal?.addEventListener('abort',()=>{fetchSeq++;clearRefreshTimer();abortReq()},{once:true})
- const fetchUploads=async(opts?:{showLoading?:boolean;notifyError?:boolean;manual?:boolean})=>{
-  if(signal?.aborted||state.user?.id!==uid)return
+ const canRestoreFocusHere=()=>{
+  if(signal?.aborted||state.user?.id!==uid||document.querySelector('dialog[open]'))return false
+  const act=document.activeElement
+  return !act||act===document.body||!act.isConnected||contentHost.contains(act)
+ }
+ const focusUploadTarget=(preferredKey:string,fallbackBtn?:HTMLElement|null)=>{
+  if(!canRestoreFocusHere())return
+  let target:HTMLElement|null=null
+  if(preferredKey){
+   for(const el of contentHost.querySelectorAll<HTMLElement>('[data-upload-focus]')){
+    if(el.dataset.uploadFocus===preferredKey&&!(el as HTMLButtonElement).disabled){target=el;break}
+   }
+  }
+  if(!target)target=contentHost.querySelector<HTMLElement>('[data-upload-focus^="cancel:"],[data-upload-focus="refresh"]')||fallbackBtn||null
+  if(target?.isConnected)target.focus({preventScroll:true})
+ }
+ signal?.addEventListener('abort',()=>{
+  fetchSeq++;clearRefreshTimer();abortReq()
+  for(const dlg of [...openCancelDialogs]){if(dlg.open)dlg.close()}
+  openCancelDialogs.clear()
+ },{once:true})
+ const fetchUploads=async(opts?:{showLoading?:boolean;notifyError?:boolean;manual?:boolean}):Promise<'ok'|'aborted'|'failed'>=>{
+  if(signal?.aborted||state.user?.id!==uid)return 'aborted'
   const showLoading=opts?.showLoading??!mountedOnce
   if(typeof navigator!=='undefined'&&navigator.onLine===false){
    needsOnlineRefresh=true
@@ -1567,11 +1589,13 @@ function uploadsView(user:User,signal?:AbortSignal){
     errEl.setAttribute('role','alert')
     const retryBtn=btn(retry,()=>{pendingFocusKey='refresh';void fetchUploads({showLoading:true,manual:true})},'outline')
     contentHost.replaceChildren(errEl,retryBtn)
-    if(pendingFocusKey&&!document.querySelector('dialog[open]')){pendingFocusKey=null;retryBtn.focus({preventScroll:true})}
+    const shouldFocus=Boolean(pendingFocusKey)&&canRestoreFocusHere()
+    pendingFocusKey=null
+    if(shouldFocus)retryBtn.focus({preventScroll:true})
    }else if(opts?.notifyError){
     toast(message(new TypeError()),true)
    }
-   return
+   return 'failed'
   }
   clearRefreshTimer()
   abortReq()
@@ -1584,14 +1608,18 @@ function uploadsView(user:User,signal?:AbortSignal){
     api('/uploads','GET',undefined,ctrl.signal),
     api('/space','GET',undefined,ctrl.signal).catch(()=>null as Data|null)
    ])
-   if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return
+   if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return 'aborted'
    needsOnlineRefresh=false
    const activeEl=document.activeElement
    const hadFocusInside=activeEl instanceof HTMLElement&&contentHost.contains(activeEl)
+   const focusFree=!activeEl||activeEl===document.body||!activeEl.isConnected
    const restoreKey=pendingFocusKey||(hadFocusInside?(activeEl.dataset.uploadFocus||''):'')
    pendingFocusKey=null
    const items:Data[]=Array.isArray(data.items)?data.items:[]
    const activeIds=new Set(items.map(r=>String(r.id||'')).filter(Boolean))
+   for(const k of [...lastUnconfirmedError.keys()]){
+    if(!activeIds.has(k))lastUnconfirmedError.delete(k)
+   }
    void reconcilePendingUploadReceipts(uid,signal,{skipIds:activeIds,force:true}).catch(()=>{})
    const sUsed=spaceData?numOrNull(spaceData.used):null
    const sQuota=spaceData?numOrNull(spaceData.quota):null
@@ -1626,15 +1654,8 @@ function uploadsView(user:User,signal?:AbortSignal){
    )
    const restoreUploadsFocus=()=>{
     if(!restoreKey&&!hadFocusInside)return
-    if(document.querySelector('dialog[open]'))return
-    let target:HTMLElement|null=null
-    if(restoreKey){
-     for(const el of contentHost.querySelectorAll<HTMLElement>('[data-upload-focus]')){
-      if(el.dataset.uploadFocus===restoreKey&&!(el as HTMLButtonElement).disabled){target=el;break}
-     }
-    }
-    if(!target)target=contentHost.querySelector<HTMLElement>('[data-upload-focus^="cancel:"],[data-upload-focus="refresh"]')||refreshBtn
-    if(target?.isConnected)target.focus({preventScroll:true})
+    if(!hadFocusInside&&!focusFree)return
+    focusUploadTarget(restoreKey,refreshBtn)
    }
    if(!items.length){
     const emptyKids:Child[]=[
@@ -1654,7 +1675,7 @@ function uploadsView(user:User,signal?:AbortSignal){
      announceUploads(msg)
      toast(msg)
     }
-    return
+    return 'ok'
    }
    const cards=items.map((r,idx)=>{
     const uploadId=String(r.id||'')
@@ -1670,9 +1691,10 @@ function uploadsView(user:User,signal?:AbortSignal){
     const pendingNotice=pendingCancel
      ?h('p','envNotice wrap',t('本设备此前曾请求取消此上传，但服务端尚未确认，该会话仍在服务端保留且对应预留尚未释放。系统不会自动重发取消或自动恢复上传；请点击「重试取消」向服务端确认，或仅在确需继续时手动选择原文件放弃取消并续传。|Cancellation was previously requested on this device, but the server has not confirmed it yet—this session is still open and its reservation has not been released. Nothing will auto-cancel or auto-resume; click "Retry cancel" to confirm with the server, or explicitly choose the original file only if you want to abandon cancellation and resume.|以前この端末で中止を要求しましたが、サーバー側でまだ確認できておらずセッションと予約が残っています。自動で再中止・再開は行いません。「中止を再試行」でサーバーへ確認するか、続行したい場合のみ元のファイルを選択して中止を取りやめて再開してください。'))
      :null
-    const errBox=h('p','error snapAlert wrap')
+    const prevErr=lastUnconfirmedError.get(uploadId)||''
+    const errBox=h('p','error snapAlert wrap',prevErr)
     errBox.setAttribute('role','alert')
-    errBox.hidden=true
+    errBox.hidden=!prevErr
     const meta=h('div','row poolFacts',
      hint(`${t('任务大小|Upload size|アップロードサイズ')}：${size(total)}`),
      hint(`${t('服务端已收|Server received|サーバー受信済み')}：${size(off)}`),
@@ -1690,56 +1712,112 @@ function uploadsView(user:User,signal?:AbortSignal){
      resumeBtn.dataset.uploadFocus=`resume:${uploadId}`
      resumeBtn.setAttribute('aria-label',`${t(resumeLabel)}：${itemName}`)
     }
-    const focusAfterCancel=()=>{
-     if(signal?.aborted||state.user?.id!==uid||document.querySelector('dialog[open]'))return
-     let target:HTMLElement|null=null
-     for(const el of contentHost.querySelectorAll<HTMLElement>('[data-upload-focus]')){
-      if(el.dataset.uploadFocus===nextFocusKey&&!(el as HTMLButtonElement).disabled){target=el;break}
-     }
-     if(!target)target=contentHost.querySelector<HTMLElement>('[data-upload-focus^="cancel:"],[data-upload-focus="refresh"]')
-     if(target?.isConnected)target.focus({preventScroll:true})
-    }
-    const cancelBtn=btn(cancelLabel,()=>ask(cancelTitle,cancelDetails,async()=>{
-     errBox.hidden=true
-     errBox.textContent=''
-     const res=await (async()=>{
-      cancellingHere=true
-      try{
-       return await cancelUploadSession({
-        id:uploadId,
-        tus:!!r.tus,
-        size:typeof r.size==='number'&&Number.isSafeInteger(r.size)&&r.size>=0?r.size:undefined,
-        name:typeof r.name==='string'?r.name:undefined,
-        silent:true
-       })
-      }finally{
-       cancellingHere=false
+    let itemCard:HTMLElement|null=null
+    const cancelBtn=btn(cancelLabel,()=>{
+     let confirmed=false
+     const d=modal(cancelTitle,h('p','wrap',cancelDetails),row(
+      btn('取消|Cancel|キャンセル',()=>d.close(),'outline'),
+      btn(cancelTitle,async()=>{
+       errBox.hidden=true
+       errBox.textContent=''
+       lastUnconfirmedError.delete(uploadId)
+       let ranFreshFetch=false
+       activeCancels++
+       if(reqCtrl){fetchSeq++;abortReq();pendingRefreshAfterCancel=true}
+       clearRefreshTimer()
+       let res:Awaited<ReturnType<typeof cancelUploadSession>>
+       try{
+        res=await cancelUploadSession({
+         id:uploadId,
+         tus:!!r.tus,
+         size:typeof r.size==='number'&&Number.isSafeInteger(r.size)&&r.size>=0?r.size:undefined,
+         name:typeof r.name==='string'?r.name:undefined,
+         silent:true
+        })
+       }finally{
+        activeCancels--
+       }
+       try{
+        if(signal?.aborted||state.user?.id!==uid){
+         if(d.open)d.close()
+         return
+        }
+        if(res.outcome==='unconfirmed'){
+         lastUnconfirmedError.set(uploadId,res.message)
+         errBox.textContent=res.message
+         errBox.hidden=false
+         pendingRefreshAfterCancel=true
+         throw Error(res.message)
+        }
+        const okNote=res.outcome==='completed'
+         ?res.message
+         :res.alreadyGone
+          ?t('该未完成上传已不在服务端（此前已取消或已过期），列表与空间用量已按服务端最新状态更新。|This unfinished upload is no longer on the server (already cancelled or expired). List and space usage refreshed from server.|この未完了アップロードはサーバー上に存在しません（中止済みまたは期限切れ）。一覧と容量をサーバーの最新状態に更新しました。')
+          :t('未完成上传已取消，列表与空间用量已按服务端最新状态更新。|Unfinished upload cancelled. List and space usage refreshed from server.|未完了アップロードを中止しました。一覧と容量をサーバーの最新状態に更新しました。')
+        pendingFocusKey=nextFocusKey
+        if(activeCancels===0)pendingRefreshAfterCancel=false
+        const refreshRes=await fetchUploads({showLoading:false})
+        ranFreshFetch=true
+        if(signal?.aborted||state.user?.id!==uid){
+         if(d.open)d.close()
+         return
+        }
+        let finalNote=okNote
+        let isWarnToast=false
+        if(refreshRes==='failed'){
+         needsOnlineRefresh=true
+         isWarnToast=true
+         if(itemCard?.isConnected){
+          itemCard.remove()
+          if(!contentHost.querySelector('[data-upload-card]')&&!contentHost.querySelector('[data-upload-sync-warn]')){
+           const warnCard=card(h('p','envNotice wrap',t('服务端已确认当前操作，但刷新列表与空间用量失败；请点击上方「刷新」核实最新列表与可用额度。|Server confirmed this action, but refreshing the list and space usage failed. Click Refresh above to verify the latest list and available space.|サーバー側で処理を確認しましたが、一覧と容量の更新に失敗しました。上の「更新」から最新状態を確認してください。')))
+           warnCard.dataset.uploadSyncWarn='1'
+           contentHost.append(warnCard)
+          }
+         }
+         finalNote=res.outcome==='completed'
+          ?`${res.message} ${t('但刷新列表与空间用量失败，请点击「刷新」核实最新状态。|However, refreshing the list and space usage failed; click Refresh to verify.|ただし一覧と容量の更新に失敗しました。「更新」で最新状態を確認してください。')}`
+          :t('服务端已确认取消该未完成上传，但刷新列表与空间用量失败；请点击「刷新」核实最新状态。|Server confirmed cancellation, but refreshing the list and space usage failed; click Refresh to verify.|サーバー側で中止を確認しましたが、一覧と容量の更新に失敗しました。「更新」で最新状態を確認してください。')
+        }else if(refreshRes==='aborted'){
+         finalNote=res.outcome==='completed'
+          ?res.message
+          :t('服务端已确认取消该未完成上传，正在同步最新列表与空间用量。|Server confirmed cancellation; syncing latest list and space usage.|サーバー側で中止を確認しました。最新の一覧と容量を同期しています。')
+        }
+        confirmed=true
+        d.dataset.customFocus='1'
+        if(d.open)d.close()
+        queueMicrotask(()=>{if(!signal?.aborted&&state.user?.id===uid)toast(finalNote,isWarnToast)})
+       }finally{
+        if(!ranFreshFetch&&activeCancels===0&&pendingRefreshAfterCancel&&!signal?.aborted&&state.user?.id===uid){
+         pendingRefreshAfterCancel=false
+         scheduleUploadsRefresh()
+        }
+       }
+      },'danger')
+     ))
+     openCancelDialogs.add(d)
+     d.addEventListener('close',()=>{
+      openCancelDialogs.delete(d)
+      if(signal?.aborted||state.user?.id!==uid||document.querySelector('dialog[open]'))return
+      if(confirmed){
+       focusUploadTarget(nextFocusKey,refreshBtn)
+      }else if(!cancelBtn.isConnected){
+       focusUploadTarget(`cancel:${uploadId}`,refreshBtn)
       }
-     })()
-     if(res.outcome==='unconfirmed'){
-      errBox.textContent=res.message
-      errBox.hidden=false
-      throw Error(res.message)
-     }
-     const note=res.outcome==='completed'
-      ?res.message
-      :res.alreadyGone
-       ?t('该未完成上传已不在服务端（此前已取消或已过期），列表与空间用量已按服务端最新状态更新。|This unfinished upload is no longer on the server (already cancelled or expired). List and space usage refreshed from server.|この未完了アップロードはサーバー上に存在しません（中止済みまたは期限切れ）。一覧と容量をサーバーの最新状態に更新しました。')
-       :t('未完成上传已取消，列表与空间用量已按服务端最新状态更新。|Unfinished upload cancelled. List and space usage refreshed from server.|未完了アップロードを中止しました。一覧と容量をサーバーの最新状態に更新しました。')
-     pendingFocusKey=nextFocusKey
-     await fetchUploads({showLoading:false})
-     queueMicrotask(()=>toast(note))
-    },focusAfterCancel),'danger')
+     },{once:true})
+    },'danger')
     cancelBtn.dataset.uploadFocus=`cancel:${uploadId}`
     cancelBtn.setAttribute('aria-label',`${t(cancelLabel)}：${itemName}`)
     const ops=pendingCancel?row(cancelBtn,resumeBtn):row(resumeBtn,cancelBtn)
-    return card(
+    itemCard=card(
      row(h('strong','wrap',itemName),pendingTag,pctTag),
      pendingNotice,
      meta,
      errBox,
      ops
     )
+    itemCard.dataset.uploadCard=uploadId
+    return itemCard
    })
    mountedOnce=true
    contentHost.replaceChildren(summaryCard,...cards)
@@ -1749,59 +1827,68 @@ function uploadsView(user:User,signal?:AbortSignal){
     announceUploads(msg)
     toast(msg)
    }
+   return 'ok'
   }catch(e){
-   if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return
-   if(e instanceof DOMException&&e.name==='AbortError')return
+   if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return 'aborted'
+   if(e instanceof DOMException&&e.name==='AbortError')return 'aborted'
    if(e instanceof TypeError||(typeof navigator!=='undefined'&&navigator.onLine===false))needsOnlineRefresh=true
    if(!mountedOnce){
     const errEl=h('div','error',message(e))
     errEl.setAttribute('role','alert')
     const retryBtn=btn(retry,()=>{pendingFocusKey='refresh';void fetchUploads({showLoading:true,manual:true})},'outline')
     contentHost.replaceChildren(errEl,retryBtn)
-    if(pendingFocusKey&&!document.querySelector('dialog[open]')){pendingFocusKey=null;retryBtn.focus({preventScroll:true})}
+    const shouldFocus=Boolean(pendingFocusKey)&&canRestoreFocusHere()
+    pendingFocusKey=null
+    if(shouldFocus)retryBtn.focus({preventScroll:true})
    }else if(opts?.notifyError){
     toast(message(e),true)
    }
+   return 'failed'
   }finally{
    if(reqCtrl===ctrl)reqCtrl=null
   }
  }
  const scheduleUploadsRefresh=()=>{
   if(signal?.aborted||state.user?.id!==uid)return
-  if(cancellingHere){needsOnlineRefresh=true;return}
+  if(activeCancels>0){pendingRefreshAfterCancel=true;return}
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){
+   needsOnlineRefresh=true
+   if(mountedOnce&&reqCtrl){fetchSeq++;abortReq()}
+   return
+  }
   if(reqCtrl){fetchSeq++;abortReq()}
-  if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineRefresh=true;return}
   if(refreshTimer)return
   refreshTimer=window.setTimeout(()=>{
    refreshTimer=0
-   if(cancellingHere){needsOnlineRefresh=true;return}
+   if(activeCancels>0){pendingRefreshAfterCancel=true;return}
    void fetchUploads({showLoading:false})
   },120)
  }
  const onUploadsChange=(ev:Event)=>{
-  if(cancellingHere)return
   const d=(ev as CustomEvent<{uid?:string;used?:number;source?:string}>).detail
   if(d?.uid&&(d.uid!==uid||state.user?.id!==uid))return
   if(typeof d?.used==='number'||d?.source==='uploads')return
+  if(activeCancels>0){pendingRefreshAfterCancel=true;return}
   scheduleUploadsRefresh()
  }
  window.addEventListener('fileschanged',onUploadsChange,{signal})
  window.addEventListener('spacechanged',onUploadsChange,{signal})
+ window.addEventListener('uploadstatechanged',onUploadsChange,{signal})
  window.addEventListener('offline',()=>{needsOnlineRefresh=true},{signal})
  window.addEventListener('pagehide',ev=>{
   if(!ev.persisted||signal?.aborted)return
-  if((reqCtrl||refreshTimer)&&!cancellingHere){fetchSeq++;clearRefreshTimer();abortReq();needsOnlineRefresh=true}
+  if((reqCtrl||refreshTimer)&&activeCancels===0){fetchSeq++;clearRefreshTimer();abortReq();needsOnlineRefresh=true}
  },{signal})
  window.addEventListener('pageshow',ev=>{
   if(!ev.persisted||signal?.aborted||state.user?.id!==uid)return
-  if(cancellingHere){needsOnlineRefresh=true;return}
+  if(activeCancels>0){pendingRefreshAfterCancel=true;needsOnlineRefresh=true;return}
   if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineRefresh=true;return}
   needsOnlineRefresh=false
   scheduleUploadsRefresh()
  },{signal})
  window.addEventListener('online',()=>{
   if(signal?.aborted||state.user?.id!==uid)return
-  if(cancellingHere){needsOnlineRefresh=true;return}
+  if(activeCancels>0){pendingRefreshAfterCancel=true;needsOnlineRefresh=true;return}
   if(typeof navigator!=='undefined'&&navigator.onLine===false)return
   if(!needsOnlineRefresh&&mountedOnce)return
   needsOnlineRefresh=false

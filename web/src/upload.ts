@@ -61,6 +61,9 @@ function notifyUploadSpaceChanged(uid?:string){
  window.dispatchEvent(new CustomEvent('spacechanged',{detail:uid?{uid}:{}}))
  if(uid)notifSync.broadcastSpaceChanged(uid)
 }
+function notifyUploadStateChanged(uid?:string,uploadId?:string){
+ window.dispatchEvent(new CustomEvent('uploadstatechanged',{detail:{uid:uid||state.user?.id||'',id:uploadId||''}}))
+}
 
 const tasks=h('aside','tasks stack')
 const upload='上传文件|Upload files|ファイルをアップロード'
@@ -344,6 +347,7 @@ function markCancelPending(uploadId:string,info?:{uid?:string;name?:string;size?
  if(typeof info?.size==='number'&&Number.isSafeInteger(info.size)&&info.size>=0&&next.size===undefined)next.size=info.size
  if(typeof info?.tus==='boolean'&&next.tus===undefined)next.tus=info.tus
  try{localStorage.setItem(uploadKey(uploadId),JSON.stringify(next))}catch{}
+ if(!prev?.cancelPending)notifyUploadStateChanged(uid,uploadId)
 }
 function clearCancelPending(uploadId:string){
  if(!uploadId)return
@@ -357,6 +361,7 @@ function clearCancelPending(uploadId:string){
  }else{
   forgetUpload(uploadId)
  }
+ notifyUploadStateChanged(prev.uid||uid,uploadId)
 }
 export function forgetUpload(uploadId:string){
  if(uploadId)localStorage.removeItem(uploadKey(uploadId))
