@@ -2916,37 +2916,61 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='?'){
   e.preventDefault()
+  const prevFocus=document.activeElement instanceof HTMLElement?document.activeElement:null
   const rows:[string,string][]=[
    ['Ctrl/⌘ + K / /','聚焦全盘搜索|Focus global search|全体検索にフォーカス'],
    ['↑ / ↓ / Home / End','在列表中移动当前焦点|Move focus between items|項目間でフォーカスを移動'],
    ['Enter','打开文件夹或预览当前文件|Open folder or preview file|フォルダを開く／ファイルをプレビュー'],
    ['Space','勾选或取消勾选当前项（多选）|Toggle selection on focused item|フォーカス中項目の選択切替'],
    ['Shift + ↑ / ↓ / Home / End','连续范围多选|Extend range selection|連続範囲を複数選択'],
-   ['Ctrl/⌘ + A','全选当前已加载项|Select all loaded items|読込済み項目をすべて選択'],
+   ['Ctrl/⌘ + A','全选当前已加载项（批量操作单次上限 1,000 项）|Select all loaded items (up to 1,000 per batch action)|読込済み項目をすべて選択（一括操作の上限は 1,000 件）'],
    ['Esc','关闭详情面板、退出多选或清除焦点|Close details, exit multi-select, or clear focus|詳細を閉じる・選択解除・フォーカス解除'],
    ['Shift + F10 / Menu','打开当前项操作菜单|Open item action menu|項目アクションメニューを開く'],
    ['I','打开或关闭详情面板|Toggle details inspector|詳細パネルの表示切替'],
-   ['F2','重命名当前项|Rename focused item|選択中項目の名前を変更'],
-   ['S','收藏或取消收藏（支持多选）|Favorite or unfavorite (supports multi-select)|お気に入り登録・解除（複数選択可）'],
-   ['Delete','移入回收站（回收站中为彻底删除，需确认）|Move to trash (permanently delete in Trash with confirmation)|ゴミ箱へ移動（ゴミ箱では完全削除・確認あり）'],
+   ['F2','重命名单个可写项（只读目录、共享根与回收站不可用）|Rename single writable item (unavailable in read-only folders, shared roots, and Trash)|書き込み可能な単一項目の名前変更（閲覧専用・共有ルート・ゴミ箱では不可）'],
+   ['S','收藏或取消收藏（支持多选，回收站不可用）|Favorite or unfavorite (supports multi-select; unavailable in Trash)|お気に入り登録・解除（複数選択可・ゴミ箱では不可）'],
+   ['Delete','移入回收站（仅可写项；回收站中为彻底删除，需确认）|Move writable items to trash (permanently delete in Trash with confirmation)|書き込み可能項目をゴミ箱へ移動（ゴミ箱では完全削除・確認あり）'],
    ['?','打开本快捷键说明|Show this shortcuts guide|このショートカット一覧を表示']
   ]
+  const ctxNotice=isReadOnlyDir()
+   ?h('p','envNotice wrap',t('当前处于只读共享目录：重命名（F2）与删除（Delete）不可用；打开、预览、详情（I）、收藏（S）与多选仍可使用。|Current folder is a read-only share: Rename (F2) and Delete are disabled; open, preview, details (I), favorite (S), and selection remain available.|現在は読み取り専用の共有フォルダです。名前変更（F2）と削除（Delete）は無効で、閲覧・詳細（I）・お気に入り（S）・選択は利用できます。'))
+   :trash
+    ?h('p','envNotice wrap',t('当前处于回收站：Delete 将触发彻底删除确认；重命名（F2）与收藏（S）在回收站中不可用。|You are in Trash: Delete prompts for permanent deletion; Rename (F2) and Favorite (S) are unavailable here.|現在はゴミ箱を表示中です。Delete で完全削除の確認が開き、名前変更（F2）とお気に入り（S）は利用できません。'))
+    :null
   const helpDlg=modal('键盘快捷键|Keyboard shortcuts|キーボードショートカット',
-   hint('快捷键在文件列表内生效，不会干扰文本输入框、弹窗或中文/日文输入法选词；打开音视频播放器后可按 ? 查看播放器专属快捷键。|Shortcuts work in the file list without interfering with text inputs, dialogs, or Chinese/Japanese IME composition. Inside the media player, press ? for player-specific shortcuts.|ショートカットはファイル一覧で有効で、入力欄・ダイアログ・日本語/中国語変換を妨げません。メディアプレーヤー内では ? で専用ショートカット一覧を開けます。'),
+   hint('快捷键仅在文件列表内生效，打开任何弹窗、聚焦输入框或使用中文/日文输入法选词时自动暂停；音视频播放器弹窗内按 ? 可查看播放器专属快捷键。|Shortcuts work only in the file list and pause automatically in dialogs, text inputs, or Chinese/Japanese IME composition. Inside the media player dialog, press ? for player-specific shortcuts.|ショートカットはファイル一覧のみで有効となり、ダイアログ表示中・入力中・日本語/中国語変換中は自動停止します。メディアプレーヤー内では ? で専用一覧を開けます。'),
+   ctxNotice,
    h('div','stack shortcutList',...rows.map(([k,desc])=>h('div','row shortcutRow',h('kbd','',k),h('span','wrap',t(desc)))))
   )
   helpDlg.append(row(btn(closeText,()=>helpDlg.close(),'end outline')))
+  attachModalFocusReturn(helpDlg,prevFocus)
   return
  }
  const xs=selected.size?[...selected]:rowIdx>=0?[visible[rowIdx]]:focus?[focus]:[]
  if(!xs.length)return
- if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='Enter'&&!elTarget?.closest('button,input'))open(xs[0])
+ if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='Enter'&&!elTarget?.closest('button,input')){e.preventDefault();open(xs[0]);return}
  const favShortcut=!e.ctrlKey&&!e.metaKey&&!e.altKey&&(e.key==='s'||e.key==='S')
  const label=!e.ctrlKey&&!e.metaKey&&!e.altKey?({F2:rename,Delete:trash?purge:remove} as Data)[e.key]:undefined
  if(favShortcut||label){
+  e.preventDefault()
   if(xs.length>BATCH_SELECT_MAX){toast(t('一次最多处理 1000 项，请减少选择|Up to 1,000 items can be processed at once. Reduce your selection.|一度に処理できるのは最大 1,000 件です。選択を減らしてください。'),true);return}
+  if(e.key==='F2'){
+   if(trash){toast(t('回收站中的项目不可重命名，请先还原。|Items in Trash cannot be renamed; restore them first.|ゴミ箱内の項目は名前変更できません。先に復元してください。'),true);return}
+   if(xs.length!==1){toast(t('重命名仅支持单个项目，请只选择一项。|Rename applies to a single item; select one item.|名前変更は単一項目のみ対応しています。1件のみ選択してください。'),true);return}
+   if(!canModify(xs[0])){
+    toast(t(isSharedRoot(xs[0])?'共享文件夹根目录仅所有者可重命名。|Only the owner can rename a shared folder root.|共有フォルダのルートは所有者のみ名前変更できます。':readOnlyDirText),true)
+    return
+   }
+   renameItem(xs[0],document.activeElement instanceof HTMLElement?document.activeElement:null)
+   return
+  }
+  if(e.key==='Delete'&&!trash&&xs.some(y=>!canModify(y))){
+   toast(t(isReadOnlyDir()?readOnlyDirText:'所选项目包含只读项或共享文件夹根目录，无法删除。|Selection includes a read-only item or shared folder root and cannot be deleted.|読み取り専用項目または共有フォルダのルートが含まれるため削除できません。'),true)
+   return
+  }
   const acts=actions(xs)
   if(favShortcut){
+   if(trash)return
    const favBtn=acts.find(b=>b.textContent===t(views.favorites)||b.textContent===t('取消收藏|Unfavorite|解除'))
    favBtn?.click()
   }else if(label){
