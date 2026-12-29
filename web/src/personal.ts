@@ -32,10 +32,11 @@ export function reauth(opener?:HTMLElement|null){
   d.addEventListener('close',()=>{if(activeReauth===d)activeReauth=null;if(opener)restoreDialogOpener(opener)},{once:true})
   return
  }
+ let closed=false
+ const uid=state.user?.id||''
  const d=modal(reauthLabel,topErrorForm(reauthLabel,async v=>{
   await post('/reauth',v)
-  if(state.user){
-   const uid=state.user.id
+  if(state.user&&state.user.id===uid){
    try{
     const fresh=await api<User>('/me')
     if(state.user&&fresh.id===uid){
@@ -46,13 +47,14 @@ export function reauth(opener?:HTMLElement|null){
     if(state.user&&state.user.id===uid)state.user.recentAuth=true
    }
   }
+  if(closed||!state.user||state.user.id!==uid)return
   d.close()
   window.dispatchEvent(new CustomEvent('reauthdone'))
   toast(t('身份验证已通过（10 分钟内有效），可继续当前操作。|Identity verified (valid for 10 minutes). You can continue your action.|本人確認が完了しました（10分間有効）。操作を続行してください。'))
  },!noPwd&&password(),(noPwd||state.user?.totp)&&field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',input('code'),true)))
  activeReauth=d
  if(opener)d.dataset.customFocus='1'
- d.addEventListener('close',()=>{if(activeReauth===d)activeReauth=null;if(opener)restoreDialogOpener(opener)},{once:true})
+ d.addEventListener('close',()=>{closed=true;if(activeReauth===d)activeReauth=null;if(opener)restoreDialogOpener(opener)},{once:true})
 }
 function showRecoveryCodesModal(codes:string[],mode:'enable'|'regenerate',onDone:()=>void){
  let plainText=codes.join('\n')
@@ -95,6 +97,7 @@ function showRecoveryCodesModal(codes:string[],mode:'enable'|'regenerate',onDone
  },{once:true})
 }
 export async function enroll(signal?:AbortSignal,onCompleted?:()=>void,opener?:HTMLElement|null){
+ const uid=state.user?.id||''
  let data:Data
  try{
   data=await post('/totp/start')
@@ -148,6 +151,7 @@ export async function enroll(signal?:AbortSignal,onCompleted?:()=>void,opener?:H
   try{
    r=await post('/totp/confirm',{code})
   }catch(e){
+   if(signal?.aborted||!d.open||state.user?.id!==uid)return
    if(e instanceof ApiError&&e.code==='totp_secret_regenerated'&&typeof e.data?.secret==='string'&&typeof e.data?.uri==='string'){
     renderEnrollmentKey(e.data.secret,e.data.uri)
     codeEl.value=''
@@ -156,19 +160,25 @@ export async function enroll(signal?:AbortSignal,onCompleted?:()=>void,opener?:H
    throw e
   }
   completed=true
+  if(state.user?.id!==uid){if(d.open)d.close();return}
   const codes=Array.isArray(r.recoveryCodes)?r.recoveryCodes.map(String):[]
   if(state.user){
    state.user.totp=true
    state.user.totpSetupRequired=false
    state.user.recoveryCodesRemaining=typeof r.remaining==='number'?r.remaining:codes.length
   }
-  d.close()
-  queueMicrotask(()=>showRecoveryCodesModal(codes,'enable',()=>{
-   if(onCompleted){onCompleted();return}
-   pendingSettingsFocus='totp-rotate'
-   state.refresh()
-   queueMicrotask(()=>toast(t('二次验证已开启，其他设备已下线。|Two-step verification enabled; other devices were signed out.|二段階認証を有効にしました。他の端末はログアウトされました。')))
-  }))
+  if(d.open)d.close()
+  queueMicrotask(()=>{
+   if(state.user?.id!==uid)return
+   showRecoveryCodesModal(codes,'enable',()=>{
+    if(state.user?.id!==uid)return
+    if(onCompleted){if(!signal?.aborted)onCompleted();return}
+    if(signal?.aborted)return
+    pendingSettingsFocus='totp-rotate'
+    state.refresh()
+    queueMicrotask(()=>toast(t('二次验证已开启，其他设备已下线。|Two-step verification enabled; other devices were signed out.|二段階認証を有効にしました。他の端末はログアウトされました。')))
+   })
+  })
  },field('第 2 步：输入验证器显示的 6 位验证码|Step 2: Enter the 6-digit code from your authenticator|ステップ2：認証アプリに表示された6桁コードを入力',codeEl,true))
  const cancelRow=h('div','row totpActions',btn('取消|Cancel|キャンセル',()=>d.close(),'outline'))
  d=modal(security,
@@ -254,6 +264,7 @@ async function rotateAuthenticator(user:User,signal?:AbortSignal,opener?:HTMLEle
   try{
    const r=await post('/totp/rotate/confirm',{code})
    confirmed=true
+   if(state.user?.id!==user.id){if(d.open)d.close();return}
    user.totp=true
    if(typeof r.recoveryCodesRemaining==='number')user.recoveryCodesRemaining=r.recoveryCodesRemaining
    try{
@@ -263,12 +274,13 @@ async function rotateAuthenticator(user:User,signal?:AbortSignal,opener?:HTMLEle
      if(typeof fresh.unreadNotifications==='number')notifyUnreadChanged(user.id,fresh.unreadNotifications)
     }
    }catch{}
-   if(signal?.aborted)return
+   if(signal?.aborted||state.user?.id!==user.id){if(d.open)d.close();return}
    pendingSettingsFocus='totp-rotate'
    if(d.open)d.close()
    state.refresh()
    queueMicrotask(()=>toast(t('已更换二次验证器，原有验证器已失效，当前剩余恢复码保持不变。|Authenticator switched. Your previous authenticator is now invalid and remaining recovery codes are preserved.|認証アプリを変更しました。旧認証アプリは無効になり、残りの復旧コードは保持されています。')))
   }catch(e){
+   if(signal?.aborted||!d.open||state.user?.id!==user.id)return
    if(e instanceof ApiError&&e.code==='reauth')user.recentAuth=false
    throw e
   }
@@ -301,9 +313,9 @@ async function rotateAuthenticator(user:User,signal?:AbortSignal,opener?:HTMLEle
   if(!confirmed&&opener)restoreDialogOpener(opener)
  },{once:true})
 }
-function confirmRegenerateRecoveryCodes(user:User,opener?:HTMLElement|null){
+function confirmRegenerateRecoveryCodes(user:User,signal?:AbortSignal,opener?:HTMLElement|null){
  const titleText='重新生成恢复码|Regenerate recovery codes|復旧コードを再生成'
- let regenerated=false
+ let regenerated=false,closed=false
  const d=modal(titleText,
   h('p','wrap',t('重新生成将创建 10 个新的一次性恢复码并立即作废全部旧恢复码（需 10 分钟内近期身份验证）。新恢复码仅展示一次，不提供旧码明文查询。|Regenerating creates 10 new one-time recovery codes and immediately invalidates all previous codes (requires recent authentication within 10 minutes). New codes are shown only once; old codes cannot be retrieved.|再生成すると新しい復旧コード10件が作成され、以前のコードはすべて即時無効になります（10分以内の本人確認が必要）。新しいコードは一度だけ表示されます。')),
   h('div','row totpActions',
@@ -318,18 +330,24 @@ function confirmRegenerateRecoveryCodes(user:User,opener?:HTMLElement|null){
     try{
      const r=await post('/totp/recovery')
      regenerated=true
+     if(state.user?.id!==user.id){if(d.open)d.close();return}
      const codes=Array.isArray(r.recoveryCodes)?r.recoveryCodes.map(String):[]
      user.recoveryCodesRemaining=typeof r.remaining==='number'?r.remaining:codes.length
-     d.close()
-     queueMicrotask(()=>showRecoveryCodesModal(codes,'regenerate',()=>{
-      pendingSettingsFocus='totp-recovery'
-      state.refresh()
-      queueMicrotask(()=>toast(t('已更新 10 个一次性恢复码，旧恢复码已全部失效。|10 new one-time recovery codes are active; all previous codes are now invalid.|新しい使い捨て復旧コード10件を有効にしました。以前のコードはすべて無効です。')))
-     }))
+     if(d.open)d.close()
+     queueMicrotask(()=>{
+      if(state.user?.id!==user.id)return
+      showRecoveryCodesModal(codes,'regenerate',()=>{
+       if(signal?.aborted||state.user?.id!==user.id)return
+       pendingSettingsFocus='totp-recovery'
+       state.refresh()
+       queueMicrotask(()=>toast(t('已更新 10 个一次性恢复码，旧恢复码已全部失效。|10 new one-time recovery codes are active; all previous codes are now invalid.|新しい使い捨て復旧コード10件を有効にしました。以前のコードはすべて無効です。')))
+      })
+     })
     }catch(e){
+     if(closed||signal?.aborted||state.user?.id!==user.id)return
      if(e instanceof ApiError&&e.code==='reauth'){
       user.recentAuth=false
-      d.close()
+      if(d.open)d.close()
       activeReauth?.querySelector<HTMLElement>('input,button')?.focus()
       toast(t('请先完成近期身份验证，通过后再次重新生成恢复码。|Verify your identity first, then regenerate recovery codes again.|先に本人確認を完了してから、再度復旧コードを再生成してください。'))
       return
@@ -339,13 +357,17 @@ function confirmRegenerateRecoveryCodes(user:User,opener?:HTMLElement|null){
    },'danger')
   )
  )
- if(opener){
-  d.dataset.customFocus='1'
-  d.addEventListener('close',()=>{if(!regenerated)restoreDialogOpener(opener)},{once:true})
- }
+ if(opener)d.dataset.customFocus='1'
+ const onAbort=()=>{if(d.open)d.close()}
+ signal?.addEventListener('abort',onAbort,{once:true})
+ d.addEventListener('close',()=>{
+  closed=true
+  signal?.removeEventListener('abort',onAbort)
+  if(!regenerated&&!signal?.aborted&&opener)restoreDialogOpener(opener)
+ },{once:true})
 }
-function confirmDisableTotp(user:User,opener?:HTMLElement|null){
- let disabledOk=false
+function confirmDisableTotp(user:User,signal?:AbortSignal,opener?:HTMLElement|null){
+ let disabledOk=false,closed=false
  const d=modal(security,
   h('p','wrap',t('确定关闭账号二次验证？关闭后将清除所有剩余恢复码并注销其他设备（需 10 分钟内近期身份验证）。|Disable two-step verification? Remaining recovery codes will be cleared and other sessions signed out (requires recent authentication within 10 minutes).|二段階認証を無効化しますか？残りの復旧コードは削除され、他の端末からログアウトされます（10分以内の本人確認が必要）。')),
   h('div','row totpActions',
@@ -360,16 +382,19 @@ function confirmDisableTotp(user:User,opener?:HTMLElement|null){
     try{
      await del('/totp')
      disabledOk=true
+     if(state.user?.id!==user.id){if(d.open)d.close();return}
      user.totp=false
      user.recoveryCodesRemaining=0
+     if(d.open)d.close()
+     if(signal?.aborted)return
      pendingSettingsFocus='totp-enable'
-     d.close()
      state.refresh()
      queueMicrotask(()=>toast(t('已关闭二次验证，所有剩余恢复码已清除，其他设备已下线。|Two-step verification disabled. Remaining recovery codes were cleared and other devices were signed out.|二段階認証を無効化しました。残りの復旧コードは削除され、他の端末はログアウトされました。')))
     }catch(e){
+     if(closed||signal?.aborted||state.user?.id!==user.id)return
      if(e instanceof ApiError&&e.code==='reauth'){
       user.recentAuth=false
-      d.close()
+      if(d.open)d.close()
       activeReauth?.querySelector<HTMLElement>('input,button')?.focus()
       toast(t('请先完成近期身份验证，通过后再次关闭二次验证。|Verify your identity first, then disable two-step verification again.|先に本人確認を完了してから、再度二段階認証を無効化してください。'))
       return
@@ -378,7 +403,7 @@ function confirmDisableTotp(user:User,opener?:HTMLElement|null){
       user.totpRequired=true
       disabledOk=true
       pendingSettingsFocus='totp-rotate'
-      d.close()
+      if(d.open)d.close()
       toast(message(e),true)
       state.refresh()
       return
@@ -388,10 +413,14 @@ function confirmDisableTotp(user:User,opener?:HTMLElement|null){
    },'danger')
   )
  )
- if(opener){
-  d.dataset.customFocus='1'
-  d.addEventListener('close',()=>{if(!disabledOk)restoreDialogOpener(opener)},{once:true})
- }
+ if(opener)d.dataset.customFocus='1'
+ const onAbort=()=>{if(d.open)d.close()}
+ signal?.addEventListener('abort',onAbort,{once:true})
+ d.addEventListener('close',()=>{
+  closed=true
+  signal?.removeEventListener('abort',onAbort)
+  if(!disabledOk&&!signal?.aborted&&opener)restoreDialogOpener(opener)
+ },{once:true})
 }
 const extNames:Record<string,string>={
  pdf:'PDF 文档|PDF documents|PDF文書',
@@ -659,7 +688,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
     meCtrl?.abort()
     meCtrl=null
     const fresh=await api<User>('/me','GET',undefined,signal)
-    if(signal?.aborted)return
+    if(signal?.aborted||state.user?.id!==uid)return
     if(state.user&&fresh.id===uid){
      Object.assign(state.user,fresh)
      if(typeof fresh.unreadNotifications==='number')notifyUnreadChanged(uid,fresh.unreadNotifications)
@@ -724,6 +753,8 @@ function verifyEmailView(user:User,signal?:AbortSignal){
   reauthReturnTarget=null
   queueMicrotask(()=>{
    if(signal?.aborted||document.querySelector('dialog[open]'))return
+   const active=document.activeElement
+   if(active instanceof HTMLElement&&box.contains(active)&&(active.tagName==='INPUT'||active.tagName==='TEXTAREA'||active.tagName==='SELECT'))return
    if(want==='submit'&&codeEl.value.trim()&&activeSubmitBtn?.isConnected&&!activeSubmitBtn.disabled){
     activeSubmitBtn.focus({preventScroll:true});return
    }
@@ -1843,6 +1874,7 @@ export function account(page:string,signal?:AbortSignal){
  const kick=(key:string,details:string)=>ask(session,details,async()=>{
   await del('/sessions/'+key)
  },()=>{
+  if(signal?.aborted||state.user?.id!==user.id)return
   pendingSettingsFocus=key==='others'?'sessions-refresh':'sessions-others'
   state.refresh()
   queueMicrotask(()=>toast(t(key==='others'?'已让其他登录设备下线，当前会话保持登录。|All other devices were signed out; your current session remains active.|他の端末をすべてログアウトしました（現在のセッションは維持されています）。':'已结束所选设备会话。|Selected device session ended.|選択した端末のセッションを終了しました。')))
@@ -2020,9 +2052,9 @@ export function account(page:string,signal?:AbortSignal){
  reauthBtn.dataset.settingsFocus='totp-reauth'
  const rotateBtn:HTMLButtonElement|null=user.totp?btn('更换验证器|Switch authenticator|認証アプリを変更',()=>rotateAuthenticator(user,signal,rotateBtn),'outline'):null
  if(rotateBtn)rotateBtn.dataset.settingsFocus='totp-rotate'
- const regenBtn:HTMLButtonElement|null=user.totp?btn('重新生成恢复码|Regenerate recovery codes|復旧コードを再生成',()=>confirmRegenerateRecoveryCodes(user,regenBtn),'outline'):null
+ const regenBtn:HTMLButtonElement|null=user.totp?btn('重新生成恢复码|Regenerate recovery codes|復旧コードを再生成',()=>confirmRegenerateRecoveryCodes(user,signal,regenBtn),'outline'):null
  if(regenBtn)regenBtn.dataset.settingsFocus='totp-recovery'
- const disableBtn:HTMLButtonElement|null=user.totp&&!policyRequired?btn('关闭验证|Disable|無効化',()=>confirmDisableTotp(user,disableBtn),'danger'):null
+ const disableBtn:HTMLButtonElement|null=user.totp&&!policyRequired?btn('关闭验证|Disable|無効化',()=>confirmDisableTotp(user,signal,disableBtn),'danger'):null
  if(disableBtn)disableBtn.dataset.settingsFocus='totp-disable'
  const enableBtn:HTMLButtonElement|null=!user.totp?btn(policyRequired?'立即开启二次验证|Enable two-step verification|今すぐ二段階認証を有効化':'开启验证|Enable|有効化',()=>enroll(signal,undefined,enableBtn),'primary'):null
  if(enableBtn)enableBtn.dataset.settingsFocus='totp-enable'
@@ -2045,6 +2077,7 @@ export function account(page:string,signal?:AbortSignal){
     const setPwForm:HTMLFormElement=topErrorForm('设置本地密码|Set local password|ローカルパスワードを設定',async v=>{
      if(v.newPassword!==v.confirmPassword)throw Error(t('两次输入的新密码不一致|New passwords do not match|新しいパスワードが一致しません'))
      await notifSync.withSessionRotation(()=>post('/me/password',{newPassword:v.newPassword}))
+     if(signal?.aborted||state.user?.id!==user.id)return
      setPwForm.reset()
      user.hasPassword=true
      pendingSettingsFocus='totp-reauth'
@@ -2064,6 +2097,7 @@ export function account(page:string,signal?:AbortSignal){
     if(v.newPassword!==v.confirmPassword)throw Error(t('两次输入的新密码不一致|New passwords do not match|新しいパスワードが一致しません'))
     if(v.newPassword===v.password)throw Error(t('新密码不能与当前密码相同|New password must differ from current password|新しいパスワードは現在のパスワードと異なるものを指定してください'))
     await notifSync.withSessionRotation(()=>post('/me/password',{password:v.password,newPassword:v.newPassword}))
+    if(signal?.aborted||state.user?.id!==user.id)return
     pwForm.reset()
     pendingSettingsFocus='totp-reauth'
     toast(t('密码已修改，当前会话已刷新并保留，其他登录设备已全部下线。|Password changed. Your current session was refreshed and kept; all other devices were signed out.|パスワードを変更しました。現在のセッションは更新して維持され、他の端末はすべてログアウトしました。'))
@@ -2132,17 +2166,22 @@ export function account(page:string,signal?:AbortSignal){
    cb.disabled=true
    try{
     const updated=await patch('/me',{preferences:{[prefKey]:nextVal}})
+    if(signal?.aborted||state.user?.id!==user.id)return
     if(updated&&typeof updated==='object')Object.assign(user,updated)
     else user.preferences={...(user.preferences||{}),[prefKey]:nextVal}
     const statusTxt=`${t(label)}：${t(nextVal?'已开启|Enabled|有効':'已关闭|Disabled|無効')}`
     notifPrefLive.textContent=''
-    queueMicrotask(()=>{notifPrefLive.textContent=statusTxt})
+    queueMicrotask(()=>{if(!signal?.aborted&&cb.isConnected)notifPrefLive.textContent=statusTxt})
     toast(statusTxt)
    }catch(e){
+    if(signal?.aborted||state.user?.id!==user.id)return
     cb.checked=prevVal!==false
     fail(e)
    }finally{
     cb.disabled=false
+    if(!signal?.aborted&&cb.isConnected&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected)){
+     cb.focus({preventScroll:true})
+    }
    }
   }
   return h('div','stack',field(label,cb),descEl)
@@ -2172,6 +2211,7 @@ export function account(page:string,signal?:AbortSignal){
   if(dn.error)throw Error(dn.error)
   const updated=await patch('/me',{displayName:dn.value})
   displayNameDirty=false
+  if(signal?.aborted||state.user?.id!==user.id)return
   if(updated&&typeof updated==='object')Object.assign(user,updated)
   else user.displayName=dn.value
   pendingSettingsFocus='profile-display-name'
@@ -2193,7 +2233,7 @@ export function account(page:string,signal?:AbortSignal){
  const unbind='解除绑定|Unlink|連携解除'
  return [...bound.map(p=>{
   const pName=providerName(p.provider)
-  const unbindBtn=btn(unbind,()=>ask(unbind,pName,async()=>{await del('/identities/'+id(p.provider))},()=>{pendingSettingsFocus='linked-section';void refresh()}),'danger')
+  const unbindBtn=btn(unbind,()=>ask(unbind,pName,async()=>{await del('/identities/'+id(p.provider))},()=>{if(signal?.aborted||state.user?.id!==user.id)return;pendingSettingsFocus='linked-section';void refresh()}),'danger')
   unbindBtn.setAttribute('aria-label',`${t(unbind)}：${pName}`)
   return row(pName,unbindBtn)
  }),

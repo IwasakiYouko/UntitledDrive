@@ -2362,6 +2362,33 @@ export function publicView(token:string,signal?:AbortSignal){
  signal?.addEventListener('abort',()=>{browseSeq++;browseCtrl?.abort();browseCtrl=null},{once:true})
  const canFocusBox=()=>!signal?.aborted&&box.isConnected&&!document.querySelector('dialog[open]')
  const publicPrivacyNotice='访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。'
+ const renderTerminalState=(err:ApiError,focusHeading:boolean)=>{
+  const isExpired=err.status===410&&err.data?.reason==='expired'
+  const isLimit=err.status===410&&err.code==='limit'
+  const heading=isExpired
+   ?'分享链接已过期|Share link expired|共有リンクの期限切れ'
+   :isLimit
+    ?'访问次数已用完|Access limit reached|アクセス上限到達'
+    :err.status===410
+     ?'分享链接已失效|Share link unavailable|共有リンクは無効です'
+     :'找不到分享内容|Share link not found|共有リンクが見つかりません'
+  const detailText=isExpired
+   ?'链接已过期，请联系分享者重新获取。|This link has expired. Contact the sharer for a new link.|リンクは期限切れです。共有元に再発行をご依頼ください。'
+   :isLimit
+    ?'分享访问次数已用完，请联系分享者重新获取。|This share link has reached its access limit. Contact the sharer for a new link.|この共有リンクのアクセス上限に達しました。共有元へお問い合わせください。'
+    :err.status===410
+     ?'此分享链接已失效或已被撤销，请联系分享者重新获取。|This share link is no longer valid or has been revoked. Contact the sharer for a new link.|この共有リンクは無効または取り消されました。共有元に再発行をご依頼ください。'
+     :'找不到此分享链接，可能已撤销、已删除或地址有误。|This share link could not be found. It may have been revoked, deleted, or mistyped.|この共有リンクは見つかりませんでした。取り消し・削除されたかURLに誤りがある可能性があります。'
+  const visual=state.site.mascot!==false
+   ?img('/brand/yoko-full.webp','smallMascot')
+   :(()=>{const ic=h('span','pubStateIcon',isExpired?'⏱':err.status===410?'✕':'?');ic.setAttribute('aria-hidden','true');return ic})()
+  const stHeading=title(heading)
+  stHeading.tabIndex=-1
+  const stBox=h('div','blank stack pubStateBox',visual,stHeading,hint(detailText))
+  stBox.setAttribute('role','status')
+  box.replaceChildren(stBox)
+  if(focusHeading&&canFocusBox())stHeading.focus({preventScroll:true})
+ }
  const browse=async(parent='',nextStack?:string[],focusKind?:'heading'|'search'|'sort'|'retry'|'refresh'):Promise<void>=>{
   if(signal?.aborted)return
   browseCtrl?.abort()
@@ -2532,9 +2559,16 @@ export function publicView(token:string,signal?:AbortSignal){
      lockAlert.hidden=true
      try{
       const {verified}=await lazyChunk(()=>import('./auth'))
+      if(seq!==browseSeq||signal?.aborted||!box.isConnected)return
       await verified('unlock',key+'/unlock',v)
+      if(seq!==browseSeq||signal?.aborted||!box.isConnected)return
       await browse('',[],'heading')
      }catch(err){
+      if(seq!==browseSeq||signal?.aborted||!box.isConnected)return
+      if(err instanceof ApiError&&(err.status===410||err.status===404)){
+       renderTerminalState(err,true)
+       return
+      }
       // LNK-04 / LNK-04.1: failure #20 activates the 15-min lock & notifies owner (still returns 403);
       // attempt #21 is the first request returning HTTP 423 share_locked, displaying wait minutes here.
       if(err instanceof ApiError&&(err.status===423||err.code==='share_locked')){
@@ -2547,7 +2581,11 @@ export function publicView(token:string,signal?:AbortSignal){
         ?`この接続元からのパスワード誤入力が多すぎるため、ロック解除は約 ${mins} 分間一時制限されています（HTTP 423）。認証済みの訪問者や他の接続元には影響しません。`
         :`密码连续输入错误过多，当前来源解锁已暂时锁定（HTTP 423），请约 ${mins} 分钟后再试。已验证访客及其他来源不受影响。`
        lockAlert.hidden=false
+       lockAlert.scrollIntoView({block:'nearest'})
        return
+      }
+      if(err instanceof ApiError&&err.status===403&&err.code==='forbidden'){
+       throw Error(t('分享密码错误，请核对后重试|Incorrect share password. Please check and try again.|共有パスワードが正しくありません。確認して再入力してください'))
       }
       throw err
      }
@@ -2556,29 +2594,7 @@ export function publicView(token:string,signal?:AbortSignal){
     return
    }
    if(e instanceof ApiError&&(e.status===410||e.status===404)){
-    const isExpired=e.status===410&&e.data?.reason==='expired'
-    const isLimit=e.status===410&&e.code==='limit'
-    const heading=isExpired
-     ?'分享链接已过期|Share link expired|共有リンクの期限切れ'
-     :isLimit
-      ?'访问次数已用完|Access limit reached|アクセス上限到達'
-      :e.status===410
-       ?'分享链接已失效|Share link unavailable|共有リンクは無効です'
-       :'找不到分享内容|Share link not found|共有リンクが見つかりません'
-    const detailText=isExpired
-     ?'链接已过期，请联系分享者重新获取。|This link has expired. Contact the sharer for a new link.|リンクは期限切れです。共有元に再発行をご依頼ください。'
-     :isLimit
-      ?'分享访问次数已用完，请联系分享者重新获取。|This share link has reached its access limit. Contact the sharer for a new link.|この共有リンクのアクセス上限に達しました。共有元へお問い合わせください。'
-      :e.status===410
-       ?'此分享链接已失效或已被撤销，请联系分享者重新获取。|This share link is no longer valid or has been revoked. Contact the sharer for a new link.|この共有リンクは無効または取り消されました。共有元に再発行をご依頼ください。'
-       :'找不到此分享链接，可能已撤销、已删除或地址有误。|This share link could not be found. It may have been revoked, deleted, or mistyped.|この共有リンクは見つかりませんでした。取り消し・削除されたかURLに誤りがある可能性があります。'
-    const visual=state.site.mascot!==false
-     ?img('/brand/yoko-full.webp','smallMascot')
-     :(()=>{const ic=h('span','pubStateIcon',isExpired?'⏱':e.status===410?'✕':'?');ic.setAttribute('aria-hidden','true');return ic})()
-    const stHeading=title(heading)
-    stHeading.tabIndex=-1
-    box.replaceChildren(h('div','blank stack pubStateBox',visual,stHeading,hint(detailText)))
-    if(focusKind&&canFocusBox())stHeading.focus({preventScroll:true})
+    renderTerminalState(e,Boolean(focusKind))
     return
    }
    const errEl=h('div','error',message(e));errEl.role='alert'

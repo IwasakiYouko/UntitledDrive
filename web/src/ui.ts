@@ -201,6 +201,12 @@ export function message(e:unknown){
    return `暂时锁定，请 ${rawMins} 分钟后再试`+reqSuffix
   }
  }
+ if(e instanceof ApiError&&e.status===410&&e.code==='gone'&&e.data?.reason==='expired'){
+  return t('链接已过期，请联系分享者重新获取|This link has expired. Contact the sharer for a new link.|リンクは期限切れです。共有元に再発行をご依頼ください')+reqSuffix
+ }
+ if(e instanceof ApiError&&e.status===410&&e.code==='limit'){
+  return t('分享访问次数已用完，请联系分享者重新获取|This share link has reached its access limit. Contact the sharer for a new link.|この共有リンクのアクセス上限に達しました。共有元へお問い合わせください')+reqSuffix
+ }
  if(e instanceof ApiError&&lang()!=='zh'&&Object.hasOwn(errors,e.code))return t(errors[e.code])+reqSuffix
  if(e instanceof ApiError&&e.status===501)return t('此服务尚未启用|Service unavailable|このサービスは無効です')
  return e instanceof Error&&!(e instanceof TypeError)?e.message+reqSuffix:t('无法连接服务器，请稍后重试|Cannot reach server. Try again.|サーバーに接続できません')

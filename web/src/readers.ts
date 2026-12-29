@@ -625,6 +625,11 @@ export function archiveView(body:HTMLElement,src:(action:string)=>string,opts?:A
    st.setAttribute('role','alert')
    return [st]
   }
+  if(e instanceof ApiError&&(e.status===401||e.status===403||e.status===404||e.status===410||e.status===429)){
+   const st=h('div','mediaStatus stack',h('p','wrap',message(e)))
+   st.setAttribute('role','alert')
+   return [st]
+  }
   if(!(e instanceof ApiError)||(e.status===502||e.status===504)){
    throw new ApiError(503,{code:'archive_read_interrupted',message:''})
   }
