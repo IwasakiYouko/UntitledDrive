@@ -437,6 +437,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  const isZip=x.kind==='file'&&/\.zip$/i.test(x.name)
  const isPinnedVersion=Boolean(!publicPath&&x.previewVersion)
  const isHistoricalVersion=Boolean(isPinnedVersion&&x.previewVersionIsHistorical!==false)
+ const pinnedVerLabel=isPinnedVersion&&typeof x.previewVersionLabel==='string'?x.previewVersionLabel.trim():''
  const buildMediaOpts=(entry:Entry)=>{
   const pinned=Boolean(!publicPath&&entry.previewVersion)
   const historical=Boolean(pinned&&entry.previewVersionIsHistorical!==false)
@@ -456,15 +457,22 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  const publicNotice=publicPath?h('p','viewerNotice wrap',t(previewOnly
   ?'预览效果可能与原文件略有不同；仅预览模式只隐藏下载入口，无法阻止截图或录屏。|Preview may differ slightly from the original. Preview-only hides download controls only and cannot prevent screenshots or recording.|プレビューは元のファイルと若干異なる場合があります。プレビュー専用はダウンロード入口を隠すのみで、画面キャプチャは防げません。'
   :'预览效果可能与原文件略有不同。|Preview may differ slightly from the original file.|プレビューは元のファイルと若干異なる場合があります。')):null
- const versionNotice=isPinnedVersion?h('p','viewerNotice wrap',t(isHistoricalVersion
-  ?'当前正在预览历史版本（不影响或替换当前版本）。|Previewing a historical version (does not affect or replace the current version).|履歴バージョンをプレビュー中です（現在のバージョンには影響しません）。'
-  :'当前预览已锁定至所选版本。|Preview is pinned to the selected file version.|選択したファイルバージョンに固定してプレビュー中です。')):null
+ const versionNotice=isPinnedVersion?h('p','viewerNotice wrap',pinnedVerLabel
+  ?(isHistoricalVersion
+   ?(lang()==='en'?`Previewing historical version ${pinnedVerLabel} (does not affect or replace the current version).`:lang()==='ja'?`履歴バージョン ${pinnedVerLabel} をプレビュー中です（現在のバージョンには影響しません）。`:`当前正在预览历史版本 ${pinnedVerLabel}（不影响或替换当前版本）。`)
+   :(lang()==='en'?`Preview is pinned to selected version ${pinnedVerLabel}.`:lang()==='ja'?`選択したバージョン ${pinnedVerLabel} に固定してプレビュー中です。`:`当前预览已锁定至所选版本 ${pinnedVerLabel}。`))
+  :t(isHistoricalVersion
+   ?'当前正在预览历史版本（不影响或替换当前版本）。|Previewing a historical version (does not affect or replace the current version).|履歴バージョンをプレビュー中です（現在のバージョンには影響しません）。'
+   :'当前预览已锁定至所选版本。|Preview is pinned to the selected file version.|選択したファイルバージョンに固定してプレビュー中です。')):null
  let audioHeadingInfo:((entry:Entry)=>{idx:number;len:number;more:boolean}|null)|null=null
  const headingFor=(entry:Entry)=>{
   const aud=audioHeadingInfo?.(entry)
   if(aud){
    const pos=(aud.len>1||aud.more)&&aud.idx>=0?` (${aud.idx+1} / ${aud.len}${aud.more?'+':''})`:''
    return `${t('预览|Preview|プレビュー')} · ${entry.name}${pos}`
+  }
+  if(!publicPath&&entry.previewVersion&&typeof entry.previewVersionLabel==='string'&&entry.previewVersionLabel.trim()){
+   return `${t('预览|Preview|プレビュー')} · ${entry.name} (${entry.previewVersionLabel.trim()})`
   }
   const idx=all.indexOf(entry)
   const pos=all.length>1&&idx>=0?` (${idx+1} / ${all.length})`:''
@@ -509,16 +517,22 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  d.dataset.customFocus='1'
  const restoreExitFocus=()=>{
   if(stepping||minimizing)return
-  if(navOpts?.onExit&&!document.querySelector('dialog[open]')){
+  const openDlgs=document.querySelectorAll<HTMLDialogElement>('dialog[open]')
+  const topDlg=openDlgs.length?openDlgs[openDlgs.length-1]:null
+  if(navOpts?.onExit&&!topDlg){
    navOpts.onExit(cur)
   }
   const afterExit=document.activeElement
-  if((!afterExit||afterExit===document.body||!afterExit.isConnected)&&origOpener?.isConnected&&!(origOpener as HTMLButtonElement).disabled&&!document.querySelector('dialog[open]')){
+  if((!afterExit||afterExit===document.body||!afterExit.isConnected)&&origOpener?.isConnected&&!(origOpener as HTMLButtonElement).disabled&&(!topDlg||topDlg.contains(origOpener))){
    origOpener.focus({preventScroll:true})
   }
   const active=document.activeElement
   if(!active||active===document.body||!active.isConnected){
-   focusVisibleFallback()
+   if(topDlg){
+    ;(topDlg.querySelector<HTMLElement>('button:not(:disabled)')||topDlg).focus({preventScroll:true})
+   }else{
+    focusVisibleFallback()
+   }
   }
  }
  d.addEventListener('close',()=>{
@@ -633,13 +647,42 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    }
    cur.unavailable=fresh.unavailable===true
    if(shareBtn)shareBtn.hidden=!canShareEntry(cur)
-   if(fresh.unavailable===true){
+   if(!isPinnedVersion&&fresh.unavailable===true){
     const unavailMsg=t('该文件当前存储暂时不可用，已停止播放；可稍后重试或切换其他曲目。|This file’s storage is temporarily unavailable; playback stopped. Retry later or switch to another track.|このファイルの保存先が一時的に利用できないため再生を停止しました。後で再試行するか別の曲へ切り替えてください。')
     if(onLiveTrackUnavailable&&onLiveTrackUnavailable(unavailMsg,false))return
    }
    onLiveMetaSync?.(fresh)
    const pinned=Boolean(!publicPath&&cur.previewVersion)
-   if(!pinned&&fresh.versionId&&cur.versionId&&fresh.versionId!==cur.versionId){
+   if(pinned&&cur.previewVersion){
+    try{
+     const vres=await api<{items?:Data[]}>(filePath(targetId)+'/versions','GET',undefined,ctrl.signal)
+     if(liveDetached||liveAccessLost||ctrl.signal.aborted||seq!==liveCheckSeq||cur.id!==targetId)return
+     const vitems=Array.isArray(vres?.items)?vres.items:[]
+     const matchedVer=vitems.find(v=>String(v?.id||v?.versionId||'')===String(cur.previewVersion))
+     if(!matchedVer){
+      const msg=t('所选文件版本已被删除或不可用，已停止预览。|The selected file version was deleted or is no longer available. Preview stopped.|選択したファイルバージョンは削除されたか利用できなくなったため、プレビューを停止しました。')
+      showRevokedPreview(msg)
+      return
+     }
+     if(matchedVer.unavailable===true){
+      const unavailMsg=t('所选文件版本当前存储暂时不可用，已停止播放；可稍后重试或关闭预览。|The selected file version’s storage is temporarily unavailable; playback stopped. Retry later or close preview.|選択したファイルバージョンの保存先が一時的に利用できないため停止しました。後で再試行するかプレビューを閉じてください。')
+      if(onLiveTrackUnavailable&&onLiveTrackUnavailable(unavailMsg,false))return
+      if(downloadBtn)downloadBtn.disabled=true
+      liveNotice.replaceChildren(h('span','wrap',unavailMsg))
+      liveNotice.hidden=false
+     }else{
+      if(downloadBtn&&!liveAccessLost)downloadBtn.disabled=false
+      clearLiveNotice()
+     }
+    }catch(ve){
+     if(liveDetached||liveAccessLost||ctrl.signal.aborted||seq!==liveCheckSeq||cur.id!==targetId)return
+     if(ve instanceof ApiError&&(ve.status===403||ve.status===404||ve.status===410)){
+      const msg=t('所选文件版本已移除、原文件已移入回收站或共享访问权限已取消，已停止预览。|The selected version was removed, the file was moved to Trash, or share access was revoked. Preview stopped.|選択したバージョンが削除されたか、ファイルがゴミ箱へ移動または共有アクセス権が取り消されたためプレビューを停止しました。')
+      showRevokedPreview(msg)
+      return
+     }
+    }
+   }else if(!pinned&&fresh.versionId&&cur.versionId&&fresh.versionId!==cur.versionId){
     const msg=t('检测到该文件已更新为新版本；当前预览仍显示打开时的版本。|A newer version of this file is available; preview still shows the version opened earlier.|このファイルの新しいバージョンが保存されました（現在は開いた時点のバージョンを表示中です）。')
     liveNotice.replaceChildren(
      h('span','wrap',msg),
