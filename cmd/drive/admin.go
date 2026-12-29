@@ -581,7 +581,11 @@ func (c *request) admin(p []string) any {
 			x["backup"] = c.settings("backup").b("enabled")
 			x["lastBackup"] = c.one("select created,size,verified from snapshots where status='ready' order by created desc limit 1")
 			x["backupStatus"] = c.backupStatusSummary()
-			x["risk"] = c.one("select count(*) locked from login_attempts where next_at>now()")
+			x["risk"] = c.one(`select
+				(select count(*) from login_attempts where next_at>now()) locked,
+				(select count(*) from audit where action='authentication-failed' and created>=now()-interval '24 hours') "failedLogins24h",
+				(select count(*) from audit where action='login-lock' and created>=now()-interval '24 hours') "locks24h",
+				(select count(*) from audit where action='suspected-credential-abuse' and created>=now()-interval '24 hours') "credentialAbuse24h"`)
 			x["traffic"] = c.one("select coalesce(sum(bytes),0) bytes from traffic where month=date_trunc('month',now())::date")
 			x["jobSummary"] = c.jobQueueSummary()
 			if c.role == "superadmin" {

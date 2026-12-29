@@ -4723,6 +4723,22 @@ export function admin(key:string,signal?:AbortSignal){
    row(link('查看与筛选后台任务|View & filter jobs|タスク一覧・絞り込み','admin/jobs','outline'))
   )
  }
+ const securityEventsCard=(risk:Data)=>{
+  const locked=Number(risk.locked||0)
+  const failed24=Number(risk.failedLogins24h||0)
+  const locks24=Number(risk.locks24h||0)
+  const abuse24=Number(risk.credentialAbuse24h||0)
+  const tag=abuse24>0
+   ?h('span','stateTag bad',t('! 存在撞库告警|! Credential stuffing alert|! 不正試行アラート'))
+   :locked>0||locks24>0
+    ?h('span','stateTag warn',t('存在登录锁定|Login lockouts active|ログインロックあり'))
+    :h('span','stateTag unknown',t('24h 无异常锁定|No 24h lockouts|24時間ロックなし'))
+  return card(
+   row(h('strong','',t('安全事件（近 24 小时）|Security events (24h)|セキュリティイベント（24時間）')),tag),
+   hint(`${t('当前锁定账号|Currently locked|現在ロック中')} ${locked} · ${t('24h 登录失败|24h failed sign-ins|24時間ログイン失敗')} ${failed24} · ${t('24h 锁定次数|24h lockouts|24時間ロック件数')} ${locks24} · ${t('24h 撞库告警|24h stuffing alerts|24時間不正試行アラート')} ${abuse24}`),
+   row(link('查看审计日志|View audit log|監査ログを確認','admin/audit','outline'))
+  )
+ }
  const buildMetrics=(data:Data)=>{
   const skipMetric=new Set(['backupStatus','officeStatus','detection','targets','benchmark','profiles','recommended','applied','runtimeEffect','memorySource','benchSkipped','selectedProfile','legalBuiltinUpdates','repoSyncNotice'])
   return Object.entries(data).filter(([k])=>!skipMetric.has(k)).map(([k,v])=>{
@@ -4731,6 +4747,9 @@ export function admin(key:string,signal?:AbortSignal){
    }
    if(k==='jobSummary'&&v&&typeof v==='object'){
     return jobQueueCard(v as Data)
+   }
+   if(k==='risk'&&v&&typeof v==='object'){
+    return securityEventsCard(v as Data)
    }
    if(k==='pools'&&Array.isArray(v)){
     return card(
@@ -4797,7 +4816,7 @@ export function admin(key:string,signal?:AbortSignal){
     const nextAlertsSig=JSON.stringify([
      data.backup,drRiskDismissed,bs,data.lastBackup,proxyWarn,root()&&hasSetupOutcomeHint(),
      troubled.map(p=>[p.id,p.name,p.unavailableReason,p.suspendedReason,p.effectiveStatus,p.failed]),
-     data.risk?.locked||0,jobBacklog,legalUpdates,repoNotice,showChecklist
+     data.risk?.locked||0,data.risk?.credentialAbuse24h||0,jobBacklog,legalUpdates,repoNotice,showChecklist
     ])
     if(!dashLoaded||nextAlertsSig!==lastAlertsSig){
      lastAlertsSig=nextAlertsSig
@@ -4934,6 +4953,11 @@ export function admin(key:string,signal?:AbortSignal){
        row(h('strong','',t('当前存在暂时锁定账号|Accounts currently locked|ロック中のアカウントがあります')),h('span','error',String(data.risk.locked))),
        link('查看审计日志|View audit log|監査ログを確認','admin/audit','outline')
       ))
+     }
+     if(Number(data.risk?.credentialAbuse24h||0)>0){
+      const abuseAlert=h('p','error snapAlert wrap',t('! 最近 24 小时检测到疑似撞库/高频暴力尝试告警：|! Suspected credential-stuffing alerts in the last 24 hours: |! 過去24時間に不正ログイン試行（クレデンシャルスタッフィング疑い）を検出：')+String(data.risk.credentialAbuse24h)+t(' 次，请前往审计日志与人机验证排查。| event(s). Review Audit log and Verification settings.| 件。監査ログと認証設定を確認してください。'))
+      abuseAlert.role='alert'
+      banners.push(card(abuseAlert,row(link('查看审计日志|View audit log|監査ログを確認','admin/audit','outline'),root()&&link('前往人机验证|Open Verification|認証設定へ','admin/captcha','outline'))))
      }
      if(jobBacklog){
       const waitTxt=formatQueueWait(Number(jobSum?.oldestQueuedSeconds||0))
