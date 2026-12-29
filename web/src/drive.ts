@@ -118,13 +118,24 @@ function renameItem(x:Entry){
  const d=modal(rename,form(save,async v=>{
   const nextName=String(v.name||'').trim()
   if(!nextName||nextName===oldName){d.close();return}
-  const updated=await patch(filePath(x.id),{
-   name:nextName,
-   expectedName:oldName,
-   expectedParentId:x.parentId||'',
-   expectedUpdatedAt:x.updatedAt||'',
-   expectedVersionId:x.versionId||''
-  },x.versionId?{'If-Match':'"'+x.versionId+'"'}:{}) as Entry
+  let updated:Entry
+  try{
+   updated=await patch(filePath(x.id),{
+    name:nextName,
+    expectedName:oldName,
+    expectedParentId:x.parentId||'',
+    expectedUpdatedAt:x.updatedAt||'',
+    expectedVersionId:x.versionId||''
+   },x.versionId?{'If-Match':'"'+x.versionId+'"'}:{}) as Entry
+  }catch(err){
+   if(err instanceof ApiError&&err.status===409&&err.code==='modified'){
+    d.close()
+    state.refresh()
+    toast(t('该项目已被修改或重命名，已为您刷新列表；请确认最新状态后再重命名。|This item was modified or renamed elsewhere. The list has been refreshed—check the latest state before renaming again.|この項目は他で変更または改名されたため一覧を更新しました。最新状態を確認してから再度変更してください。'),true)
+    return
+   }
+   throw err
+  }
   d.close()
   state.refresh()
   const l=lang()

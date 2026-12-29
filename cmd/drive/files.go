@@ -1904,7 +1904,12 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 			}
 		}
 		cid := c.change(owner, file, act)
-		c.rows("update files set name=$2,parent=nullif($3,''),updated=clock_timestamp() where id=$1", file, name, parent)
+		if parent == oldParent {
+			// FILE-03: pure rename updates name without altering content modification time.
+			c.rows("update files set name=$2 where id=$1", file, name)
+		} else {
+			c.rows("update files set name=$2,parent=nullif($3,''),updated=clock_timestamp() where id=$1", file, name, parent)
+		}
 		if parent != oldParent {
 			afterCover := map[string]bool{}
 			for _, su := range c.shareesCovering(file) {
