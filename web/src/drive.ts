@@ -7,7 +7,7 @@ import {
   h, div, row, card, btn, link, go, topErrorForm, input, select,
   field, img, title, hint, t, lang, state, toast, actionToast, fail, message, load, modal,
   ask, facts, date, size, footer, pref, prefs, labels,
-  save, remove, retry, closeText, empty, refresh,
+  save, remove, retry, closeText, empty, done, refresh,
   views, category, downloadText, lazyChunk, notifSync, isCursorId, cursorGreater, fileReasonPriority, imeEvent, trackIme, entryLocation, copyStrict, statusName, type Action, type Child
 } from './ui'
 
@@ -95,7 +95,7 @@ function fileBatchFailureReason(f:Data):string{
  if(f?.code)return message(new ApiError(Number(f.status||400),{code:String(f.code),message:String(f.message||'')}))
  return String(f?.message||t('操作失败|Operation failed|操作に失敗しました'))
 }
-function showFileBatchFailures(actionLabel:string,okCount:number,failed:Data[],names:Map<string,string>){
+function showFileBatchFailures(actionLabel:string,okCount:number,failed:Data[],names:Map<string,string>,onClose?:()=>void){
  if(!failed.length)return
  const l=lang()
  const maxShown=50
@@ -109,7 +109,13 @@ function showFileBatchFailures(actionLabel:string,okCount:number,failed:Data[],n
   ?hint(l==='en'?`Showing the first ${maxShown} of ${failed.length} failed items.`:l==='ja'?`失敗 ${failed.length} 件のうち先頭 ${maxShown} 件を表示しています。`:`仅展示前 ${maxShown} 条失败项（共 ${failed.length} 项失败）。`)
   :null
  const summary=l==='en'?`Succeeded: ${okCount}, Failed: ${failed.length}`:l==='ja'?`成功 ${okCount} 件・失敗 ${failed.length} 件`:`成功 ${okCount} 项，失败 ${failed.length} 项`
- const d=modal(actionLabel,h('strong','',summary),listEl,moreHint,btn(closeText,()=>d.close(),'primary'))
+ const closeBtn=btn(closeText,()=>d.close(),'primary')
+ const d=modal(actionLabel,h('strong','',summary),listEl,moreHint,closeBtn)
+ if(onClose){
+  d.dataset.customFocus='1'
+  d.addEventListener('close',()=>{if(!document.querySelector('dialog[open]'))onClose()},{once:true})
+ }
+ closeBtn.focus({preventScroll:true})
 }
 const entryNameRulesHint='不能包含 / 或 \\、不可为 . 或 ..，且 UTF-8 长度不超过 255 字节。|Cannot contain / or \\, cannot be . or .., and must not exceed 255 UTF-8 bytes.|/ や \\ は使用不可、. や .. は指定不可、UTF-8 で 255 バイト以内にしてください。'
 let entryNameHintSeq=0
@@ -386,27 +392,30 @@ function trashGuardSpec(y:Entry){
   expectedVersionId:String(y.versionId||'')
  }
 }
-async function trashRestore(xs:Entry[]){
+async function trashRestore(xs:Entry[],onRefresh?:(clearSelect:boolean)=>void,onCloseFailures?:()=>void):Promise<(()=>void)|null>{
  const res=await post<{succeeded?:string[];failed?:Data[];results?:Data[]}>('/files/batch',{action:'restore',partial:true,conflict:'rename',items:xs.map(trashGuardSpec)})
+ const okIds=Array.isArray(res.succeeded)?res.succeeded:[]
  const okResults=Array.isArray(res.results)?res.results:[]
+ const okCount=Math.max(okIds.length,okResults.length)
  const failed=Array.isArray(res.failed)?res.failed:[]
  const names=entryNameMap(xs)
- state.refresh()
+ if(onRefresh)onRefresh(failed.length===0)
+ else state.refresh()
  notifySpaceAndFilesChanged()
  const l=lang()
  const anyModified=failed.some(f=>f?.code==='modified')
- if(!okResults.length){
-  if(failed.length>1){showFileBatchFailures(restore,0,failed,names);return}
+ if(!okCount){
+  if(failed.length>1)return ()=>showFileBatchFailures(restore,0,failed,names,onCloseFailures)
   const reason=anyModified
    ?t('未能还原：所选回收站项目已在其他设备还原、更新或重新移入回收站，列表已刷新。|Could not restore: selected trash item(s) were restored, updated, or re-trashed elsewhere. The list has been refreshed.|復元できませんでした：選択したゴミ箱の項目は別端末で復元・更新・再削除されています。一覧を更新しました。')
    :(failed[0]?fileBatchFailureReason(failed[0]):t('未能还原所选项目|Could not restore selected items|選択項目を復元できませんでした'))
   toast(reason,true)
-  return
+  return null
  }
  const renamed=okResults.filter(r=>Boolean(r.renamedFrom))
  const fallbacks=okResults.filter(r=>r.restoredToFallback===true)
  const notes:string[]=[]
- if(renamed.length===1&&okResults.length===1){
+ if(renamed.length===1&&okCount===1){
   notes.push(l==='en'?`Auto-renamed to "${String(renamed[0].name)}" due to name conflict.`:l==='ja'?`同名競合のため「${String(renamed[0].name)}」に自動改名しました。`:`因存在同名冲突，已自动重命名为「${String(renamed[0].name)}」。`)
  }else if(renamed.length>0){
   notes.push(l==='en'?`${renamed.length} item(s) auto-renamed due to name conflicts.`:l==='ja'?`${renamed.length} 件を同名競合のため自動改名しました。`:`其中 ${renamed.length} 项因同名冲突已自动重命名。`)
@@ -419,34 +428,36 @@ async function trashRestore(xs:Entry[]){
    ?(l==='en'?`${failed.length} item(s) skipped because their trash state or content changed elsewhere.`:l==='ja'?`${failed.length} 件は別端末で状態または内容が変更されたためスキップされました。`:`另有 ${failed.length} 项因回收站状态或内容已在其他设备变更而跳过。`)
    :(l==='en'?`${failed.length} item(s) failed to restore.`:l==='ja'?`${failed.length} 件の復元に失敗しました。`:`另有 ${failed.length} 项还原失败。`))
  }
- const head=l==='en'?`Restored ${okResults.length} item(s).`:l==='ja'?`${okResults.length} 件を復元しました。`:`已还原 ${okResults.length} 项。`
+ const head=l==='en'?`Restored ${okCount} item(s).`:l==='ja'?`${okCount} 件を復元しました。`:`已还原 ${okCount} 项。`
  toast(notes.length?head+' '+notes.join(' '):head,failed.length>0)
- if(failed.length>0)showFileBatchFailures(restore,okResults.length,failed,names)
+ if(failed.length>0)return ()=>showFileBatchFailures(restore,okCount,failed,names,onCloseFailures)
+ return null
 }
-async function trashPurge(xs:Entry[]){
+async function trashPurge(xs:Entry[],onRefresh?:(clearSelect:boolean)=>void,onCloseFailures?:()=>void):Promise<(()=>void)|null>{
  const res=await post<{succeeded?:string[];failed?:Data[]}>('/files/batch',{action:'purge',partial:true,items:xs.map(trashGuardSpec)})
  const okIds=Array.isArray(res.succeeded)?res.succeeded:[]
  const failed=Array.isArray(res.failed)?res.failed:[]
  const names=entryNameMap(xs)
- state.refresh()
+ if(onRefresh)onRefresh(failed.length===0)
+ else state.refresh()
  notifySpaceAndFilesChanged()
  const l=lang()
  const anyModified=failed.some(f=>f?.code==='modified')
  if(!okIds.length){
-  if(failed.length>1){showFileBatchFailures(purge,0,failed,names);return}
+  if(failed.length>1)return ()=>showFileBatchFailures(purge,0,failed,names,onCloseFailures)
   const reason=anyModified
    ?t('未能彻底删除：所选回收站项目已在其他设备还原、更新或重新移入回收站，已保留最新内容并刷新列表，请核对后再确认。|Could not permanently delete: selected trash item(s) were restored, updated, or re-trashed elsewhere. Latest content was kept and the list was refreshed—please review before confirming again.|完全削除できませんでした：選択項目は別端末で復元・更新・再削除されています。最新の内容を保持し一覧を更新しました。確認のうえ再度操作してください。')
    :(failed[0]?fileBatchFailureReason(failed[0]):t('未能彻底删除所选项目|Could not permanently delete selected items|選択項目を完全に削除できませんでした'))
   toast(reason,true)
-  return
+  return null
  }
  if(failed.length){
-  showFileBatchFailures(purge,okIds.length,failed,names)
-  return
+  return ()=>showFileBatchFailures(purge,okIds.length,failed,names,onCloseFailures)
  }
  toast(xs.length===1
   ?(l==='en'?`Permanently deleted "${xs[0].name}".`:l==='ja'?`「${xs[0].name}」を完全に削除しました。`:`已彻底删除「${xs[0].name}」。`)
   :(l==='en'?`Permanently deleted ${okIds.length} items.`:l==='ja'?`${okIds.length} 件を完全に削除しました。`:`已彻底删除 ${okIds.length} 项。`))
+ return null
 }
 export const create=(parent:string,opener?:HTMLElement|null)=>{
  const e=input('name','text','')
@@ -694,7 +705,7 @@ function openActivity(x:Entry,opener?:HTMLElement|null,onCloseFallback?:()=>void
  }
  void fetchPage(false,false)
 }
-function trashMove(xs:Entry[]){
+function trashMove(xs:Entry[],onRefresh?:(clearSelect:boolean)=>void,onCloseFailures?:()=>void):Promise<(()=>void)|null>{
  return (async()=>{
   const batchItems=xs.map(y=>({
    id:y.id,
@@ -709,16 +720,17 @@ function trashMove(xs:Entry[]){
   const failed=Array.isArray(res.failed)?res.failed:[]
   const names=entryNameMap(xs)
   const revokedLinks=Number(res.revokedLinks||0)
-  state.refresh()
+  if(onRefresh)onRefresh(failed.length===0)
+  else state.refresh()
   notifySpaceAndFilesChanged()
   if(!okIds.length){
-   if(failed.length>1){showFileBatchFailures(remove,0,failed,names);return}
+   if(failed.length>1)return ()=>showFileBatchFailures(remove,0,failed,names,onCloseFailures)
    const modified=failed.some(f=>f?.code==='modified')
    const reason=modified
     ?t('未能移入回收站：所选项目已被改名、移动或更新，列表已刷新。|Could not move to trash: selected item(s) were renamed, moved, or updated elsewhere. The list has been refreshed.|ゴミ箱へ移動できませんでした：選択項目は別端末で名前変更・移動・更新されています。一覧を更新しました。')
     :(failed[0]?fileBatchFailureReason(failed[0]):t('未能移入回收站|Could not move to trash|ゴミ箱へ移動できませんでした'))
    toast(reason,true)
-   return
+   return null
   }
   const l=lang()
   const anyModified=failed.some(f=>f?.code==='modified')
@@ -743,7 +755,8 @@ function trashMove(xs:Entry[]){
    const undoRes=await post<{succeeded?:string[];failed?:Data[]}>('/files/batch',{action:'restore',partial:true,undo:true,items:undoItems})
    const restored=Array.isArray(undoRes.succeeded)?undoRes.succeeded:[]
    const undoFailed=Array.isArray(undoRes.failed)?undoRes.failed:[]
-   state.refresh()
+   if(onRefresh)onRefresh(undoFailed.length===0)
+   else state.refresh()
    notifySpaceAndFilesChanged()
    if(!undoFailed.length){
     const msg=revokedLinks>0
@@ -751,9 +764,10 @@ function trashMove(xs:Entry[]){
      :(l==='en'?`Restored ${restored.length} item(s).`:l==='ja'?`${restored.length} 件を復元しました。`:`已撤销删除，共恢复 ${restored.length} 项。`)
     toast(msg)
    }else{
-    showFileBatchFailures('撤销删除结果|Undo delete results|削除取り消し結果',restored.length,undoFailed,names)
+    showFileBatchFailures('撤销删除结果|Undo delete results|削除取り消し結果',restored.length,undoFailed,names,onCloseFailures)
    }
   },5000,failed.length>0)
+  return null
  })()
 }
 function versionCompareSummary(v:Data,cur?:Data):string{
@@ -1139,6 +1153,25 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(filter.isConnected)filter.focus({preventScroll:true})
   },folderPlaylist)
  }
+ const focusAfterListAction=()=>{
+  if(signal.aborted||document.querySelector('dialog[open]'))return
+  if(focus&&visible.some(y=>y.id===focus!.id)){focusEntry(focus.id,'name',true);return}
+  if(visible.length){
+   const neighbor=visible[Math.max(0,Math.min(visible.length-1,anchor))]
+   if(neighbor){focus=neighbor;anchor=visible.indexOf(neighbor);focusEntry(neighbor.id,'name',true);return}
+  }
+  if(filter.isConnected)filter.focus({preventScroll:true})
+ }
+ const refreshCurrentView=(clearSelect=false)=>{
+  if(signal.aborted||!mountedOnce||!table.isConnected){state.refresh();return}
+  if(clearSelect){
+   selected.clear()
+   selectMode=false
+   multiOriginId=''
+   draw()
+  }
+  scheduleSilentRefresh({reason:'change',opaque:true,immediate:true})
+ }
  function actions(xs:Entry[],more=false,onInspect?:()=>void){
  const x=xs[0],one=xs.length===1,path=filePath(x.id),source=describeEntries(xs)
  const act=async(action:string)=>{
@@ -1164,8 +1197,19 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  await refresh()
  if(['delete','purge','restore'].includes(action))notifySpaceAndFilesChanged()
  }
- const danger=(s:string,k:string)=>btn(s,()=>ask(s,source,()=>k==='delete'?trashMove(xs):k==='purge'?trashPurge(xs):act(k)),'danger')
- if(trash)return [btn(restore,()=>ask(restore,source,()=>trashRestore(xs))),...(xs.every(y=>!y.permission||y.permission==='owner')?[danger(purge,'purge')]:[])]
+ const runTrashBatchAction=(label:string,run:()=>Promise<(()=>void)|null>)=>{
+  let openResult:(()=>void)|null=null
+  ask(label,source,async()=>{openResult=await run()},()=>{
+   if(openResult){const fn=openResult;openResult=null;fn()}
+   else focusAfterListAction()
+  })
+ }
+ const danger=(s:string,k:string)=>btn(s,()=>{
+  if(k==='delete')runTrashBatchAction(s,()=>trashMove(xs,refreshCurrentView,focusAfterListAction))
+  else if(k==='purge')runTrashBatchAction(s,()=>trashPurge(xs,refreshCurrentView,focusAfterListAction))
+  else ask(s,source,()=>act(k))
+ },'danger')
+ if(trash)return [btn(restore,()=>runTrashBatchAction(restore,()=>trashRestore(xs,refreshCurrentView,focusAfterListAction))),...(xs.every(y=>!y.permission||y.permission==='owner')?[danger(purge,'purge')]:[])]
  const fav=xs.every(y=>y.favorite),writable=page!=='shared'&&xs.every(canModify)
  const sameScope=xs.every(y=>(y.shareRootId||'')===(xs[0].shareRootId||'')&&(y.ownerId||'')===(xs[0].ownerId||''))
  const dlActionBtn=btn(one?downloadText:'打包下载|Download ZIP|ZIPダウンロード',()=>{
@@ -2242,7 +2286,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const detailMsg=hasShared
    ?t('将彻底删除您本人回收站中的全部项目且不可恢复；您在他人共享文件夹中删除的项目不受影响。|This permanently deletes all items in your personal trash and cannot be undone. Items you deleted in others’ shared folders are not affected.|ご自身のゴミ箱内の項目をすべて完全に削除します（復元不可）。他人の共有フォルダ内で削除した項目には影響しません。')
    :t(purge)
-  ask(clearTrashLabel,detailMsg,async()=>{await del('/trash');await refresh();notifySpaceAndFilesChanged()})
+  ask(clearTrashLabel,detailMsg,async()=>{await del('/trash');refreshCurrentView(true);notifySpaceAndFilesChanged();toast(t(done))},focusAfterListAction)
  },'danger'):null
  if(clearTrashBtn){clearTrashBtn.hidden=true;toolbar.append(clearTrashBtn)}
  const syncFolderChrome=(nextItems:Entry[])=>{
@@ -2958,13 +3002,13 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    drainPendingIfReady(true)
   },refreshCoalesceDelay())
  }
- function scheduleSilentRefresh(req:{reason?:string;resync?:boolean;targetCursor?:string;opaque?:boolean;ack?:(ok:boolean,appliedCursor?:string)=>void}){
+ function scheduleSilentRefresh(req:{reason?:string;resync?:boolean;targetCursor?:string;opaque?:boolean;immediate?:boolean;ack?:(ok:boolean,appliedCursor?:string)=>void}){
   if(signal.aborted){
    if(req.ack){try{req.ack(false)}catch{}}
    return
   }
   mergePendingRefresh(req)
-  drainPendingIfReady(false)
+  drainPendingIfReady(Boolean(req.immediate))
  }
  void fetchFiles()
  table.addEventListener('click',e=>{
@@ -3196,6 +3240,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   if(e.key==='Delete'&&!trash&&xs.some(y=>!canModify(y))){
    toast(t(isReadOnlyDir()?readOnlyDirText:'所选项目包含只读项或共享文件夹根目录，无法删除。|Selection includes a read-only item or shared folder root and cannot be deleted.|読み取り専用項目または共有フォルダのルートが含まれるため削除できません。'),true)
+   return
+  }
+  if(e.key==='Delete'&&trash&&xs.some(y=>Boolean(y.permission&&y.permission!=='owner'))){
+   toast(t('在他人共享文件夹中删除的项目不能彻底删除，仅所有者可彻底删除；您可直接还原。|Items deleted in others’ shared folders cannot be permanently deleted; only the owner can delete them forever. You can still restore them.|他人の共有フォルダ内で削除した項目は完全削除できません（所有者のみ実行可）。復元は可能です。'),true)
    return
   }
   const acts=actions(xs)
