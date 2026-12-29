@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {ApiError, response, type Data} from './api'
-import {btn, card, copyStrict, div, facts, h, hint, message, row, t, title} from './ui'
+import {btn, card, copyStrict, div, facts, h, hint, message, retry, row, t, title} from './ui'
 
 type CheckState='pass'|'fail'|'unknown'
 type CheckResult={name:string; state:CheckState; detail:string; extra?:Data}
@@ -252,15 +252,21 @@ async function probeAll(basePath:string,headers:Record<string,string>,signal:Abo
    const marks:number[]=[]
    const dec=new TextDecoder()
    let text=''
-   while(true){
-    const {done,value}=await reader.read()
-    if(done)break
-    text+=dec.decode(value,{stream:true})
-    while(text.includes('\n')){
-     const idx=text.indexOf('\n')
-     if(text.slice(0,idx).startsWith('chunk-'))marks.push(performance.now())
-     text=text.slice(idx+1)
+   const onAbortStream=()=>{void reader.cancel().catch(()=>{})}
+   signal.addEventListener('abort',onAbortStream,{once:true})
+   try{
+    while(true){
+     const {done,value}=await reader.read()
+     if(done)break
+     text+=dec.decode(value,{stream:true})
+     while(text.includes('\n')){
+      const idx=text.indexOf('\n')
+      if(text.slice(0,idx).startsWith('chunk-'))marks.push(performance.now())
+      text=text.slice(idx+1)
+     }
     }
+   }finally{
+    signal.removeEventListener('abort',onAbortStream)
    }
    const total=performance.now()-started
    const spread=marks.length>=2?marks[marks.length-1]-marks[0]:0
@@ -304,26 +310,59 @@ async function probeAll(basePath:string,headers:Record<string,string>,signal:Abo
 
 export function proxyDiagnostics(basePath:string,getHeaders?:()=>Record<string,string>,onDone?:(summary:ProxyDiagSummary)=>void,outerSignal?:AbortSignal){
  const results=div()
+ results.setAttribute('aria-live','polite')
+ const statusLine=h('p','muted wrap')
+ statusLine.setAttribute('role','status')
+ statusLine.setAttribute('aria-live','polite')
+ statusLine.hidden=true
  let ctrl:AbortController|null=null
- outerSignal?.addEventListener('abort',()=>{ctrl?.abort();ctrl=null},{once:true})
- const run=async()=>{
+ let runSeq=0
+ outerSignal?.addEventListener('abort',()=>{runSeq++;ctrl?.abort();ctrl=null},{once:true})
+ const runBtn:HTMLButtonElement=btn('运行代理诊断|Run proxy diagnostics|プロキシ診断を実行',()=>void run(false),'outline')
+ async function run(fromRetry=false):Promise<void>{
   if(outerSignal?.aborted)return
+  const hadFocusInResults=document.activeElement instanceof HTMLElement&&results.contains(document.activeElement)
   ctrl?.abort()
   ctrl=new AbortController()
   const signal=ctrl.signal
+  const mySeq=++runSeq
+  runBtn.setAttribute('aria-busy','true')
+  statusLine.hidden=false
+  statusLine.textContent=t('正在运行反向代理诊断…|Running reverse-proxy diagnostics…|リバースプロキシ診断を実行中…')
   results.replaceChildren(h('div','loading',t('正在运行反向代理诊断…|Running reverse-proxy diagnostics…|リバースプロキシ診断を実行中…')))
   try{
    const items=await probeAll(basePath,getHeaders?getHeaders():{},signal)
-   if(signal.aborted||outerSignal?.aborted||!results.isConnected)return
+   if(mySeq!==runSeq||signal.aborted||outerSignal?.aborted||!results.isConnected)return
    const failed=items.filter(x=>x.state==='fail')
+   const passed=items.filter(x=>x.state==='pass').length
+   const unknown=items.filter(x=>x.state==='unknown').length
    onDone?.({failCount:failed.length,failedNames:failed.map(x=>x.name)})
+   statusLine.hidden=false
+   statusLine.textContent=t(`代理诊断完成（共 ${items.length} 项）：通过 ${passed} · 失败 ${failed.length} · 无法判断 ${unknown}|Proxy diagnostics finished (${items.length} checks): ${passed} passed · ${failed.length} failed · ${unknown} inconclusive|プロキシ診断完了（計 ${items.length} 項目）：合格 ${passed} · 失敗 ${failed.length} · 判定不可 ${unknown}`)
    results.replaceChildren(...items.map(item=>card(
-    row(h('strong','wrap',t(item.name)),h('span',item.state==='fail'?'error':'muted',t(stateLabels[item.state]))),
+    row(h('strong','wrap',t(item.name)),h('span',`stateTag ${item.state==='pass'?'ok':item.state==='fail'?'bad':'warn'} poolTag`,t(stateLabels[item.state]))),
     h('p','wrap',item.detail),
     item.extra&&facts(item.extra)
    )))
+   if((fromRetry||hadFocusInResults)&&runBtn.isConnected&&!document.querySelector('dialog[open]')){
+    runBtn.focus({preventScroll:true})
+   }
   }catch(e){
-   if(!signal.aborted&&!outerSignal?.aborted&&results.isConnected)results.replaceChildren(h('p','error',message(e)))
+   if(mySeq!==runSeq||signal.aborted||outerSignal?.aborted||!results.isConnected)return
+   statusLine.hidden=true
+   statusLine.textContent=''
+   const errEl=h('p','error snapAlert wrap',message(e))
+   errEl.role='alert'
+   const retryBtn=btn(retry,()=>void run(true),'outline')
+   results.replaceChildren(errEl,row(retryBtn))
+   if((fromRetry||hadFocusInResults)&&retryBtn.isConnected&&!document.querySelector('dialog[open]')){
+    retryBtn.focus({preventScroll:true})
+   }
+  }finally{
+   if(mySeq===runSeq){
+    runBtn.setAttribute('aria-busy','false')
+    if(ctrl?.signal===signal)ctrl=null
+   }
   }
  }
 
@@ -355,7 +394,8 @@ export function proxyDiagnostics(basePath:string,getHeaders?:()=>Record<string,s
  return card(
   title('反向代理诊断|Reverse-proxy diagnostics|リバースプロキシ診断'),
   hint('检查来源头、防缓存、Range/ETag、特殊路径、大请求体、流式反缓冲与 tus 路由/响应头；无法判断的项目不会显示通过。|Checks origin/forwarded headers, no-cache, Range/ETag, encoded paths, >1 MiB body, streaming and tus route/headers. Inconclusive checks never report pass.|ヘッダー、キャッシュ無効、Range/ETag、特殊パス、1 MiB超送信、逐次送信、tus経路/ヘッダーを診断します。判定不可は合格にしません。'),
-  row(btn('运行代理诊断|Run proxy diagnostics|プロキシ診断を実行',run,'outline')),
+  row(runBtn),
+  statusLine,
   results,
   snippets,
   manual
