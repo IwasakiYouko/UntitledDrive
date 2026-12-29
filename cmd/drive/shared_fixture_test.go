@@ -20,21 +20,37 @@ import (
 const sharedFixturePort = "55433"
 
 var (
-	sharedFixtureOnce     sync.Once
-	sharedFixtureBaseLog  sync.Once
-	sharedFixtureMu       sync.Mutex
-	sharedFixtureBin      string
-	sharedFixtureRoot     string
-	sharedFixtureDataRoot string
-	sharedFixtureDataDir  string
-	sharedFixtureDataBase string
-	sharedFixtureStarted  bool
-	sharedFixtureErr      error
-	sharedFixtureSeq      atomic.Uint64
+	sharedFixtureOnce       sync.Once
+	sharedFixtureBaseLog    sync.Once
+	sharedFixtureMu         sync.Mutex
+	sharedFixtureBin        string
+	sharedFixtureRoot       string
+	sharedFixtureDataRoot   string
+	sharedFixtureDataDir    string
+	sharedFixtureDataBase   string
+	sharedFixtureStarted    bool
+	sharedFixtureErr        error
+	sharedFixtureSeq        atomic.Uint64
+	sharedFixtureInitNs     atomic.Int64
+	sharedFixtureClones     atomic.Int64
+	sharedFixtureCreateDBNs atomic.Int64
+	sharedFixtureCopyTreeNs atomic.Int64
+	sharedFixtureDropDBNs   atomic.Int64
+	sharedFixtureBodyNs     atomic.Int64
 )
 
 func TestMain(m *testing.M) {
 	code := m.Run()
+	if clones := sharedFixtureClones.Load(); clones > 0 {
+		fmt.Printf("shared_fixture_timing clones=%d jit=off init_ms=%d create_db_ms=%d copy_tree_ms=%d test_body_ms=%d drop_db_ms=%d\n",
+			clones,
+			sharedFixtureInitNs.Load()/1e6,
+			sharedFixtureCreateDBNs.Load()/1e6,
+			sharedFixtureCopyTreeNs.Load()/1e6,
+			sharedFixtureBodyNs.Load()/1e6,
+			sharedFixtureDropDBNs.Load()/1e6,
+		)
+	}
 	stopSharedFixtureCluster()
 	os.Exit(code)
 }
@@ -49,10 +65,14 @@ func runSharedPG(pgBin, root, bin string, args ...string) (string, error) {
 	return string(b), nil
 }
 
-func sharedFixturePsql(sql string) (string, error) {
+func sharedFixturePsqlDB(dbName, sql string) (string, error) {
 	return runSharedPG(sharedFixtureBin, sharedFixtureRoot, "psql",
-		"-h", sharedFixtureRoot, "-p", sharedFixturePort, "-U", "fixture", "-d", "postgres",
+		"-h", sharedFixtureRoot, "-p", sharedFixturePort, "-U", "fixture", "-d", dbName,
 		"-tA", "-v", "ON_ERROR_STOP=1", "-c", sql)
+}
+
+func sharedFixturePsql(sql string) (string, error) {
+	return sharedFixturePsqlDB("postgres", sql)
 }
 
 func sharedFixtureTempBase() string {
@@ -75,6 +95,10 @@ func sharedFixtureTempBase() string {
 
 func initSharedFixtureCluster() {
 	sharedFixtureOnce.Do(func() {
+		initStart := time.Now()
+		defer func() {
+			sharedFixtureInitNs.Store(time.Since(initStart).Nanoseconds())
+		}()
 		out, err := exec.Command("pg_config", "--bindir").Output()
 		if err != nil || os.Geteuid() == 0 {
 			sharedFixtureErr = fmt.Errorf("requires pg_config, PostgreSQL server tools and a non-root runner")
@@ -117,7 +141,8 @@ func initSharedFixtureCluster() {
 			" -c synchronous_commit=off -c full_page_writes=off" +
 			" -c wal_level=minimal -c max_wal_senders=0 -c max_replication_slots=0" +
 			" -c autovacuum=off -c checkpoint_timeout=30min" +
-			" -c max_wal_size=256MB -c min_wal_size=32MB -c shared_buffers=64MB"
+			" -c max_wal_size=256MB -c min_wal_size=32MB -c shared_buffers=64MB" +
+			" -c jit=off"
 		if _, err := runSharedPG(pgBin, root, "pg_ctl", "-D", data, "-l", filepath.Join(root, "server.log"),
 			"-o", pgOpts, "-w", "start"); err != nil {
 			sharedFixtureErr = err
@@ -164,6 +189,10 @@ func initSharedFixtureCluster() {
 		}
 		if b, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(b), "fixture completed") {
 			sharedFixtureErr = fmt.Errorf("shared template startup: %v %s", err, b)
+			return
+		}
+		if _, err := sharedFixturePsqlDB("drive_tpl", "ANALYZE"); err != nil {
+			sharedFixtureErr = err
 			return
 		}
 		if _, err := sharedFixturePsql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'drive_tpl' AND pid <> pg_backend_pid()"); err != nil {
@@ -268,12 +297,17 @@ func setupSharedDriveFixture(t *testing.T) (string, *db) {
 		t.Fatal(sharedFixtureErr)
 	}
 	dbName := fmt.Sprintf("tdb_%d", sharedFixtureSeq.Add(1))
+	createStart := time.Now()
 	if _, err := sharedFixturePsql("CREATE DATABASE " + dbName + " TEMPLATE drive_tpl STRATEGY FILE_COPY"); err != nil {
 		t.Fatalf("create template clone %s: %v", dbName, err)
 	}
+	sharedFixtureCreateDBNs.Add(time.Since(createStart).Nanoseconds())
+	sharedFixtureClones.Add(1)
 	// Register DROP DATABASE before d.close so LIFO cleanup closes connections first.
 	t.Cleanup(func() {
+		dropStart := time.Now()
 		_, _ = sharedFixturePsql("DROP DATABASE IF EXISTS " + dbName + " WITH (FORCE)")
+		sharedFixtureDropDBNs.Add(time.Since(dropStart).Nanoseconds())
 	})
 
 	var root string
@@ -289,13 +323,15 @@ func setupSharedDriveFixture(t *testing.T) (string, *db) {
 		root = t.TempDir()
 	}
 	sharedFixtureBaseLog.Do(func() {
-		t.Logf("shared fixture temp root base=%s pg_data=%s socket=/tmp", usedBase, sharedFixtureDataBase)
+		t.Logf("shared fixture temp root base=%s pg_data=%s socket=/tmp jit=off", usedBase, sharedFixtureDataBase)
 	})
+	copyStart := time.Now()
 	for _, dir := range []string{"state", "bulk"} {
 		if err := copyFixtureTree(filepath.Join(sharedFixtureRoot, "drive_tpl", dir), filepath.Join(root, "postgres", dir)); err != nil {
 			t.Fatal(err)
 		}
 	}
+	sharedFixtureCopyTreeNs.Add(time.Since(copyStart).Nanoseconds())
 	for _, k := range []string{"PGSERVICE", "PGHOSTADDR", "PGPASSWORD", "PGOPTIONS"} {
 		t.Setenv(k, "")
 		if err := os.Unsetenv(k); err != nil {
@@ -332,5 +368,9 @@ func setupSharedDriveFixture(t *testing.T) (string, *db) {
 	})
 	d := connect()
 	t.Cleanup(d.close)
+	bodyStart := time.Now()
+	t.Cleanup(func() {
+		sharedFixtureBodyNs.Add(time.Since(bodyStart).Nanoseconds())
+	})
 	return root, d
 }
