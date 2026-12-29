@@ -5,7 +5,7 @@ import {api, post, patch, del, list, response, id, query, base, ApiError, type D
 import {
   h, div, row, card, btn, link, go, form, input, field, itemField,
   title, hint, t, lang, state, toast, fail, message, load, modal, ask, confirmAssetAction, copyStrict, facts,
-  size, date, appearance, customSchemeFallbackNotice, userAvatar, safeAssetURL, labels, save, retry, remove, done, empty, back, refresh,
+  size, date, appearance, customSchemeFallbackNotice, userAvatar, safeAssetURL, labels, save, retry, remove, empty, back, refresh,
   views, sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin,
   notifyUnreadChanged, notifSync, lazyChunk, lazyMount, stopMiniPlayers, registerUnsavedGuard, type NotifSyncMode, type Child
 } from './ui'
@@ -670,6 +670,17 @@ function notificationsView(user:User,signal?:AbortSignal){
  let reqGen=0
 
  const summaryText=h('strong','')
+ const notifLive=h('span','srOnly')
+ notifLive.setAttribute('role','status')
+ notifLive.setAttribute('aria-live','polite')
+ notifLive.setAttribute('aria-atomic','true')
+ let announceSeq=0
+ const announceNotif=(msg:string)=>{
+  if(!msg||signal?.aborted||!box.isConnected)return
+  const s=++announceSeq
+  notifLive.textContent=''
+  window.setTimeout(()=>{if(!signal?.aborted&&s===announceSeq&&box.isConnected)notifLive.textContent=msg},50)
+ }
  const syncTag=h('span','stateTag notifSyncTag')
  const renderSyncTag=()=>{
   const m=notifSync.getMode()
@@ -703,13 +714,15 @@ function notificationsView(user:User,signal?:AbortSignal){
   }else{
    items=items.map(it=>({...it,read:true}))
   }
-  toast(t(done))
-  renderList()
+  const doneMsg=t('已将全部通知标为已读|All notifications marked read|すべての通知を既読にしました')
+  toast(doneMsg)
+  announceNotif(doneMsg)
+  renderList({kind:'markAll'})
  },'outline')
  const reloadBtn=btn('刷新|Refresh|更新',()=>fetchPage(false),'outline')
  const bar=h('div','row notifBar',row(summaryText,syncTag),h('div','row end',allBtn,unreadBtn,markAllBtn,reloadBtn))
  const listHost=div()
- box.append(bar,listHost)
+ box.append(notifLive,bar,listHost)
 
  const updateControls=()=>{
   allBtn.className=filter==='all'?'primary':'outline'
@@ -722,25 +735,30 @@ function notificationsView(user:User,signal?:AbortSignal){
    :t('全部通知已读|All notifications read|未読通知はありません')
  }
 
- const renderList=()=>{
+ type NotifFocusPlan={kind:'afterRemove';index:number}|{kind:'item';id:string}|{kind:'markAll'}
+ const renderList=(focusPlan?:NotifFocusPlan)=>{
+  const hadFocusInList=listHost.contains(document.activeElement)
+  const shouldRestoreFocus=Boolean(focusPlan||hadFocusInList)&&!document.querySelector('dialog[open]')
   updateControls()
   if(!items.length){
    if(filter==='unread'&&unread>0){
+    const loadRemBtn=btn('加载剩余未读|Load remaining unread|残りの未読を読み込む',()=>fetchPage(false),'primary')
+    const viewAllBtn=btn('查看全部通知|View all notifications|すべての通知を表示',()=>{filter='all';void fetchPage(false).then(()=>{if(!signal?.aborted&&!document.querySelector('dialog[open]'))allBtn.focus({preventScroll:true})})},'outline')
     listHost.replaceChildren(card(
      hint(`${t('当前页未读已处理完，仍有未读通知|This page is cleared; remaining unread notifications|このページの未読は処理済みです（残り未読）')}：${unread}`),
-     row(
-      btn('加载剩余未读|Load remaining unread|残りの未読を読み込む',()=>fetchPage(false),'primary'),
-      btn('查看全部通知|View all notifications|すべての通知を表示',()=>{filter='all';void fetchPage(false)},'outline')
-     )
+     row(loadRemBtn,viewAllBtn)
     ))
+    if(shouldRestoreFocus)loadRemBtn.focus({preventScroll:true})
     return
    }
+   const viewAllBtn=filter==='unread'?btn('查看全部通知|View all notifications|すべての通知を表示',()=>{filter='all';void fetchPage(false).then(()=>{if(!signal?.aborted&&!document.querySelector('dialog[open]'))allBtn.focus({preventScroll:true})})},'outline'):null
    listHost.replaceChildren(card(
     hint(filter==='unread'
      ?'当前没有未读通知。|You have no unread notifications.|未読の通知はありません。'
      :'暂无站内通知。站内共享、分享提醒、账号安全或管理事件发生后会显示在这里（网站公告显示在页面顶部，不进入通知中心）。|No notifications yet. In-site sharing, link alerts, account security, and admin events will appear here (site announcements appear in the top banner, not here).|通知はまだありません。共有・リンク通知・セキュリティ・管理イベントがここに表示されます（サイトお知らせは上部バナーに表示され、ここには入りません）。'),
-    filter==='unread'?row(btn('查看全部通知|View all notifications|すべての通知を表示',()=>{filter='all';void fetchPage(false)},'outline')):null
+    viewAllBtn?row(viewAllBtn):null
    ))
+   if(shouldRestoreFocus)(viewAllBtn||allBtn||reloadBtn).focus({preventScroll:true})
    return
   }
   const classifyNotif=(msg:string):{icon:string;label:string;route?:string;action?:string}=>{
@@ -775,16 +793,20 @@ function notificationsView(user:User,signal?:AbortSignal){
    }
    return {icon:'🔔',label:'系统通知|System notice|通知'}
   }
-  const nodes:Child[]=items.map(r=>{
+  const nodes:Child[]=items.map((r,idx)=>{
    const isRead=!!r.read
    const itemId=String(r.id||'')
    const msgText=String(r.message||'')
+   const whenText=date(String(r.createdAt||''))
    const cls=classifyNotif(msgText)
-   const typeTag=h('span','stateTag unknown notifTypeTag',`${cls.icon} ${t(cls.label)}`)
+   const iconEl=h('span','',cls.icon+' ')
+   iconEl.setAttribute('aria-hidden','true')
+   const typeTag=h('span','stateTag unknown notifTypeTag',iconEl,t(cls.label))
    const tag=h('span','stateTag'+(isRead?' unknown':''),t(isRead?'✓ 已读|✓ Read|✓ 既読':'● 未读|● Unread|● 未読'))
-   const head=row(typeTag,tag,h('small','muted',date(String(r.createdAt||''))))
+   const head=row(typeTag,tag,h('small','muted',whenText))
    const body=h('p','wrap',msgText)
    const gotoBtn=cls.route&&cls.action?btn(cls.action,()=>go(cls.route!),'outline'):null
+   if(gotoBtn)gotoBtn.setAttribute('aria-label',`${t(cls.action!)} · ${t(cls.label)} · ${whenText}`)
    const markBtn=!isRead&&itemId?btn('标为已读|Mark read|既読にする',async()=>{
     const res=await patch('/notifications/'+id(itemId),{read:true})
     if(signal?.aborted||state.user?.id!==uid)return
@@ -793,16 +815,20 @@ function notificationsView(user:User,signal?:AbortSignal){
      notifyUnreadChanged(uid,res.unread,{type:'read',itemId,source:'local'})
      notifSync.broadcastRead(uid,res.unread,itemId)
     }
+    announceNotif(t('通知已标为已读|Notification marked read|通知を既読にしました'))
     if(filter==='unread'){
      items=items.filter(x=>String(x.id||'')!==itemId)
+     renderList({kind:'afterRemove',index:idx})
     }else{
      items=items.map(x=>String(x.id||'')===itemId?{...x,read:true}:x)
+     renderList({kind:'item',id:itemId})
     }
-    renderList()
    },'outline'):null
+   if(markBtn)markBtn.setAttribute('aria-label',`${t('标为已读|Mark read|既読にする')} · ${t(cls.label)} · ${whenText}`)
    const actions=(markBtn||gotoBtn)?row(gotoBtn,markBtn):null
    const c=card(head,body,actions)
    c.classList.add('notifCard')
+   if(itemId)c.dataset.notifId=itemId
    if(!isRead)c.classList.add('unread')
    return c
   })
@@ -812,6 +838,21 @@ function notificationsView(user:User,signal?:AbortSignal){
    nodes.push(hint('已显示全部记录|All notifications loaded|すべての通知を表示しました'))
   }
   listHost.replaceChildren(...nodes.filter((x):x is Node=>x instanceof Node))
+  if(shouldRestoreFocus){
+   const cardEls=Array.from(listHost.querySelectorAll<HTMLElement>('.notifCard'))
+   if(focusPlan?.kind==='afterRemove'){
+    const targetCard=cardEls[Math.min(focusPlan.index,cardEls.length-1)]
+    ;(targetCard?.querySelector<HTMLElement>('button:not(:disabled)')||allBtn||reloadBtn).focus({preventScroll:true})
+   }else if(focusPlan?.kind==='item'){
+    const sameCard=cardEls.find(el=>el.dataset.notifId===focusPlan.id)
+    const fallbackBtn=sameCard?.querySelector<HTMLElement>('button:not(:disabled)')||listHost.querySelector<HTMLElement>('button:not(:disabled)')||reloadBtn
+    fallbackBtn.focus({preventScroll:true})
+   }else if(focusPlan?.kind==='markAll'){
+    ;(markAllBtn.disabled?reloadBtn:markAllBtn).focus({preventScroll:true})
+   }else{
+    ;(listHost.querySelector<HTMLElement>('button:not(:disabled)')||reloadBtn).focus({preventScroll:true})
+   }
+  }
  }
 
  const fetchPage=async(append:boolean,silent=false)=>{
