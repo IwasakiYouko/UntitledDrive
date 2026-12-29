@@ -775,6 +775,24 @@ func TestRemoteTransferFailedOver24hAdminVisibility(t *testing.T) {
 		t.Fatalf("write stale staging blob: %v", err)
 	}
 
+	// 0. Exact 24h boundary vs strictly >24h inside one DB transaction (constant PostgreSQL now()).
+	d.rows("begin")
+	d.rows("update transfers set status='failed',attempts=3,updated=now()-interval '24 hours' where pool=$1 and object=$2", wdPool, staleBlob)
+	_, eqSum, eqEvals := d.snapshotPools()
+	eqRow := d.one(`select (p.driver<>'local' and p.status='active' and t.status='failed' and t.updated<now()-interval '24 hours' and exists(select 1 from blobs b where b.id=t.object)) "failedOver24h" from transfers t join pools p on p.id=t.pool where t.pool=$1 and t.object=$2`, wdPool, staleBlob)
+	if eqEvals[wdPool].item.n("failedOver24h") != 0 || eqEvals[wdPool].item.s("oldestFailedAt") != "" || eqSum.n("failedTransfersOver24h") != 0 || eqSum.b("remoteTransferFailed24hAlert") || eqSum.s("oldestFailedTransferAt") != "" || eqRow.b("failedOver24h") {
+		d.rows("rollback")
+		t.Fatalf("exact 24h boundary must NOT trigger >24h alert: item=%v sum=%v row=%v", eqEvals[wdPool].item, eqSum, eqRow)
+	}
+	d.rows("update transfers set status='failed',attempts=3,updated=now()-interval '24 hours 1 second' where pool=$1 and object=$2", wdPool, staleBlob)
+	_, gtSum, gtEvals := d.snapshotPools()
+	gtRow := d.one(`select (p.driver<>'local' and p.status='active' and t.status='failed' and t.updated<now()-interval '24 hours' and exists(select 1 from blobs b where b.id=t.object)) "failedOver24h" from transfers t join pools p on p.id=t.pool where t.pool=$1 and t.object=$2`, wdPool, staleBlob)
+	if gtEvals[wdPool].item.n("failedOver24h") != 1 || gtEvals[wdPool].item.s("oldestFailedAt") == "" || gtSum.n("failedTransfersOver24h") != 1 || !gtSum.b("remoteTransferFailed24hAlert") || gtSum.s("oldestFailedTransferAt") != gtEvals[wdPool].item.s("oldestFailedAt") || !gtRow.b("failedOver24h") {
+		d.rows("rollback")
+		t.Fatalf("24h+1s must trigger >24h alert consistently: item=%v sum=%v row=%v", gtEvals[wdPool].item, gtSum, gtRow)
+	}
+	d.rows("rollback")
+
 	// 1. /admin/pools reports failedOver24h=1 on wdPool (excluding <24h and orphaned rows) and summary alert flags.
 	poolsRes := decodeJSON(t, callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil))
 	var wdItem M
@@ -789,15 +807,15 @@ func TestRemoteTransferFailedOver24hAdminVisibility(t *testing.T) {
 	if wdItem == nil || jsonInt64(t, wdItem, "failedOver24h") != 1 || wdItem.s("oldestFailedAt") == "" {
 		t.Fatalf("expected wdPool failedOver24h=1 with oldestFailedAt, got %v", wdItem)
 	}
-	if jsonInt64(t, sumMap, "failedTransfersOver24h") != 1 || !sumMap.b("remoteTransferFailed24hAlert") {
-		t.Fatalf("expected summary failedTransfersOver24h=1 remoteTransferFailed24hAlert=true, got %v", sumMap)
+	if jsonInt64(t, sumMap, "failedTransfersOver24h") != 1 || !sumMap.b("remoteTransferFailed24hAlert") || sumMap.s("oldestFailedTransferAt") != wdItem.s("oldestFailedAt") {
+		t.Fatalf("expected summary failedTransfersOver24h=1 remoteTransferFailed24hAlert=true matching oldestFailedAt, got %v", sumMap)
 	}
 
 	// 2. /admin/dashboard exposes the exact same poolSummary 24h failure visibility.
 	dashRes := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil))
 	dashSum := M(dashRes["poolSummary"].(map[string]any))
-	if jsonInt64(t, dashSum, "failedTransfersOver24h") != 1 || !dashSum.b("remoteTransferFailed24hAlert") {
-		t.Fatalf("expected dashboard poolSummary 24h failure alert, got %v", dashSum)
+	if jsonInt64(t, dashSum, "failedTransfersOver24h") != 1 || !dashSum.b("remoteTransferFailed24hAlert") || dashSum.s("oldestFailedTransferAt") != wdItem.s("oldestFailedAt") {
+		t.Fatalf("expected dashboard poolSummary 24h failure alert matching oldestFailedAt, got %v", dashSum)
 	}
 
 	// 3. /admin/transfers flags failedOver24h=true strictly for the 25h-old live blob row.
@@ -811,6 +829,71 @@ func TestRemoteTransferFailedOver24hAdminVisibility(t *testing.T) {
 		t.Fatalf("expected failedOver24h only for stale live blob, got %v", seen)
 	}
 
+	// 3a. Ordinary pool stop (admin-set readonly) must NOT count as continuous remote transfer failure across all 3 views.
+	d.rows("update pools set status='readonly' where id=$1", wdPool)
+	roPools := decodeJSON(t, callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil))
+	roSum := M(roPools["summary"].(map[string]any))
+	var roItem M
+	for _, raw := range roPools["items"].([]any) {
+		it := M(raw.(map[string]any))
+		if it.s("id") == wdPool {
+			roItem = it
+			break
+		}
+	}
+	roDashSum := M(decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil))["poolSummary"].(map[string]any))
+	roTr := decodeJSON(t, callDrive("GET", "/api/v1/admin/transfers?poolId="+wdPool, superCookie, nil, nil))
+	roAny := false
+	for _, raw := range roTr["items"].([]any) {
+		if M(raw.(map[string]any)).b("failedOver24h") {
+			roAny = true
+		}
+	}
+	if roItem == nil || jsonInt64(t, roItem, "failedOver24h") != 0 || roItem.s("oldestFailedAt") != "" || jsonInt64(t, roSum, "failedTransfersOver24h") != 0 || roSum.b("remoteTransferFailed24hAlert") || roSum.s("oldestFailedTransferAt") != "" || jsonInt64(t, roDashSum, "failedTransfersOver24h") != 0 || roDashSum.b("remoteTransferFailed24hAlert") || roAny {
+		t.Fatalf("readonly pool must not count toward 24h continuous remote failure: item=%v sum=%v dash=%v anyTr=%v", roItem, roSum, roDashSum, roAny)
+	}
+	d.rows("update pools set status='active' where id=$1", wdPool)
+
+	// 3b. Ordinary local staging stop (missing .drive sentinel) must NOT count toward 24h remote failure and push() must not turn queued transfers into failed.
+	const queuedBlob = "tf24-queued-blob"
+	d.rows("insert into blobs values($1,$2,128,$3)", queuedBlob, wdPool, strings.Repeat("f", 64))
+	d.rows("insert into files(id,owner,parent,name,kind,author) values('tf24-f3','tf24-sup',null,'queued.bin','file','tf24-sup')")
+	d.rows("insert into versions(id,file,blob,author) values('tf24-v3','tf24-f3',$1,'tf24-sup')", queuedBlob)
+	d.rows("update transfers set status='queued',attempts=0,retry_at=now()-interval '1 second' where pool=$1 and object=$2", wdPool, queuedBlob)
+
+	sentinelPath := filepath.Join(root, "postgres", "bulk", wdPool, ".drive")
+	sentinelBackup := sentinelPath + ".bak"
+	if err := os.Rename(sentinelPath, sentinelBackup); err != nil {
+		t.Fatalf("hide sentinel: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := os.Stat(sentinelPath); os.IsNotExist(err) {
+			_ = os.Rename(sentinelBackup, sentinelPath)
+		}
+	})
+	d.rows("begin")
+	d.push()
+	d.rows("commit")
+	if qRow := d.one("select status,attempts from transfers where pool=$1 and object=$2", wdPool, queuedBlob); qRow.s("status") != "queued" || qRow.n("attempts") != 0 {
+		t.Fatalf("push() on locally offline staging dir must not record remote transfer failure, got %v", qRow)
+	}
+	offPools := decodeJSON(t, callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil))
+	offSum := M(offPools["summary"].(map[string]any))
+	offDashSum := M(decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil))["poolSummary"].(map[string]any))
+	offTr := decodeJSON(t, callDrive("GET", "/api/v1/admin/transfers?poolId="+wdPool, superCookie, nil, nil))
+	offAny := false
+	for _, raw := range offTr["items"].([]any) {
+		if M(raw.(map[string]any)).b("failedOver24h") {
+			offAny = true
+		}
+	}
+	if jsonInt64(t, offSum, "failedTransfersOver24h") != 0 || offSum.b("remoteTransferFailed24hAlert") || jsonInt64(t, offDashSum, "failedTransfersOver24h") != 0 || offDashSum.b("remoteTransferFailed24hAlert") || offAny {
+		t.Fatalf("locally offline staging pool must not count toward 24h remote failure: sum=%v dash=%v anyTr=%v", offSum, offDashSum, offAny)
+	}
+	if err := os.Rename(sentinelBackup, sentinelPath); err != nil {
+		t.Fatalf("restore sentinel: %v", err)
+	}
+
 	// 4. POOL-13 invariant: storage maintenance must NEVER delete >24h failed transfer or its local staging file.
 	d.rows("begin")
 	d.runStorageMaintenance()
@@ -822,11 +905,26 @@ func TestRemoteTransferFailedOver24hAdminVisibility(t *testing.T) {
 		t.Fatalf("stale staging file must never be deleted after 24h failure: %v", err)
 	}
 
-	// 5. Completing the stale transfer clears failedOver24h and remoteTransferFailed24hAlert cleanly.
+	// 5. Completing the stale transfer clears failedOver24h, oldestFailedAt (<24h recent failure excluded), and remoteTransferFailed24hAlert cleanly.
 	d.rows("update transfers set status='done',updated=now() where pool=$1 and object=$2", wdPool, staleBlob)
 	afterRes := decodeJSON(t, callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil))
 	afterSum := M(afterRes["summary"].(map[string]any))
-	if jsonInt64(t, afterSum, "failedTransfersOver24h") != 0 || afterSum.b("remoteTransferFailed24hAlert") {
-		t.Fatalf("expected 24h alert cleared after stale transfer done, got %v", afterSum)
+	var afterItem M
+	for _, raw := range afterRes["items"].([]any) {
+		it := M(raw.(map[string]any))
+		if it.s("id") == wdPool {
+			afterItem = it
+			break
+		}
+	}
+	if afterItem == nil || jsonInt64(t, afterItem, "failedOver24h") != 0 || afterItem.s("oldestFailedAt") != "" || jsonInt64(t, afterSum, "failedTransfersOver24h") != 0 || afterSum.b("remoteTransferFailed24hAlert") || afterSum.s("oldestFailedTransferAt") != "" {
+		t.Fatalf("expected 24h alert & oldestFailedAt cleared after stale transfer done, item=%v sum=%v", afterItem, afterSum)
+	}
+
+	// 6. Re-failing after recovery starts a fresh failure update timestamp and does not inherit pre-recovery >24h state.
+	d.rows("update transfers set status='failed',attempts=3,updated=now() where pool=$1 and object=$2", wdPool, staleBlob)
+	reFailSum := M(decodeJSON(t, callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil))["summary"].(map[string]any))
+	if jsonInt64(t, reFailSum, "failedTransfersOver24h") != 0 || reFailSum.b("remoteTransferFailed24hAlert") {
+		t.Fatalf("fresh failure after recovery must not trigger >24h alert, got %v", reFailSum)
 	}
 }

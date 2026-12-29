@@ -4,6 +4,7 @@ package main
 import (
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"unicode/utf8"
@@ -107,7 +108,27 @@ func (c *request) admin(p []string) any {
 		if c.method != "GET" {
 			bad()
 		}
-		return list(c.rows(`select t.pool "poolId",t.object "objectId",t.status,t.attempts,t.retry_at "retryAt",t.updated "updatedAt",(t.status='failed' and t.updated<=now()-interval '24 hours' and exists(select 1 from blobs b where b.id=t.object)) "failedOver24h" from transfers t where ($1='' or t.pool=$1) order by t.updated desc limit 500`, c.q("poolId")))
+		rows := c.rows(`select t.pool "poolId",t.object "objectId",t.status,t.attempts,t.retry_at "retryAt",t.updated "updatedAt",p.marker "_poolMarker",(p.driver<>'local' and p.status='active' and t.status='failed' and t.updated<now()-interval '24 hours' and exists(select 1 from blobs b where b.id=t.object)) "failedOver24h" from transfers t join pools p on p.id=t.pool where ($1='' or t.pool=$1) order by t.updated desc limit 500`, c.q("poolId"))
+		stagingReady := map[string]bool{}
+		for _, r := range rows {
+			pid := r.s("poolId")
+			marker := r.s("_poolMarker")
+			delete(r, "_poolMarker")
+			if r.b("failedOver24h") {
+				ok, seen := stagingReady[pid]
+				if !seen {
+					if bulk != nil {
+						_, serr := statPoolFS(filepath.Join(bulk.Name(), pid))
+						ok = serr == nil && poolSentinelMatches(pid, marker)
+					}
+					stagingReady[pid] = ok
+				}
+				if !ok {
+					r["failedOver24h"] = false
+				}
+			}
+		}
+		return list(rows)
 	case "backup":
 		return c.backup(p)
 	case "captcha":

@@ -3841,7 +3841,7 @@ function records(key:string){
  ):null
  const poolCapNote=key==='pools'?poolCapacityNotice(r):null
  const poolFailed24hNote=key==='pools'&&Number(r.failedOver24h||0)>0?(()=>{
-  const el=h('p','error snapAlert wrap',t(`! 该池有 ${Number(r.failedOver24h)} 项远端待转存对象已连续失败超过 24 小时（待转存数据保留未删${r.oldestFailedAt?'，最早失败于 '+date(String(r.oldestFailedAt)):''}）。请核查远端网络或凭据后点击「重试远端传输」，或在「远端传输」排查后按需迁移到其他存储池。|! ${Number(r.failedOver24h)} pending remote transfer(s) on this pool have remained failed for over 24 hours (staged data is preserved${r.oldestFailedAt?'; oldest failure '+date(String(r.oldestFailedAt)):''}). Verify remote connectivity or credentials and click Retry transfers, or inspect Remote transfers and migrate to another pool if needed.|! このプールで ${Number(r.failedOver24h)} 件のリモート転送待ち項目が24時間超失敗しています（一時データは保持${r.oldestFailedAt?'・最古の失敗 '+date(String(r.oldestFailedAt)):''}）。接続・認証情報を確認して「転送を再試行」するか、「リモート転送」を確認のうえ他プールへ移行してください。`))
+  const el=h('p','error snapAlert wrap',t(`! 该池有 ${Number(r.failedOver24h)} 项远端待转存对象处于失败状态已超过 24 小时（按最近一次失败更新计，待转存数据保留未删${r.oldestFailedAt?'，最早一项最近失败更新于 '+date(String(r.oldestFailedAt)):''}）。请核查远端网络或凭据后点击「重试远端传输」，或在「远端传输」排查后按需迁移到其他存储池。|! ${Number(r.failedOver24h)} pending remote transfer(s) on this pool have stayed in failed state for over 24 hours (measured from last failed update; staged data is preserved${r.oldestFailedAt?'; oldest last-failed update '+date(String(r.oldestFailedAt)):''}). Verify remote connectivity or credentials and click Retry transfers, or inspect Remote transfers and migrate to another pool if needed.|! このプールで ${Number(r.failedOver24h)} 件のリモート転送待ち項目が失敗状態のまま24時間を超えています（最終失敗更新基準・一時データは保持${r.oldestFailedAt?'・最古の最終失敗更新 '+date(String(r.oldestFailedAt)):''}）。接続・認証情報を確認して「転送を再試行」するか、「リモート転送」を確認のうえ他プールへ移行してください。`))
   el.setAttribute('role','alert')
   return el
  })():null
@@ -5195,7 +5195,18 @@ export function admin(key:string,signal?:AbortSignal){
     const bs=(data.backupStatus&&typeof data.backupStatus==='object'?data.backupStatus:null) as Data|null
     const proxyWarn=readProxyWarn()
     const poolList:Data[]=Array.isArray(data.pools)?data.pools:[]
-    const failedOver24hTotal=Number(data.poolSummary?.failedTransfersOver24h||0)||poolList.reduce((acc,p)=>acc+Number(p.failedOver24h||0),0)
+    const failedOver24hTotal=typeof data.poolSummary?.failedTransfersOver24h==='number'?Number(data.poolSummary.failedTransfersOver24h):poolList.reduce((acc,p)=>acc+Number(p.failedOver24h||0),0)
+    const oldestFailedTransferAt=String(data.poolSummary?.oldestFailedTransferAt||'')||(()=>{
+     let best=''
+     let bestMs=Infinity
+     for(const p of poolList){
+      if(Number(p.failedOver24h||0)<=0||!p.oldestFailedAt)continue
+      const raw=String(p.oldestFailedAt)
+      const ms=Date.parse(raw)
+      if(Number.isFinite(ms)&&ms<bestMs){bestMs=ms;best=raw}
+     }
+     return best
+    })()
     const troubled=poolList.filter(p=>p.suspendedReason||p.failed>0||Number(p.failedOver24h||0)>0||(p.canWrite===false&&p.effectiveStatus!=='readonly')||(p.effectiveStatus&&p.effectiveStatus!=='active'&&p.effectiveStatus!=='readonly'))
     const legalUpdates:string[]=root()&&Array.isArray(data.legalBuiltinUpdates)?data.legalBuiltinUpdates.map(String):[]
     const repoNotice=(root()&&data.repoSyncNotice&&typeof data.repoSyncNotice==='object'?data.repoSyncNotice:null) as Data|null
@@ -5210,8 +5221,8 @@ export function admin(key:string,signal?:AbortSignal){
     const jobBacklog=jobSum?.backlogAlert===true||Number(jobSum?.oldestQueuedSeconds||0)>1800
     const nextAlertsSig=JSON.stringify([
      data.backup,drRiskDismissed,bs,data.lastBackup,proxyWarn,root()&&hasSetupOutcomeHint(),
-     troubled.map(p=>[p.id,p.name,p.unavailableReason,p.suspendedReason,p.effectiveStatus,p.failed,p.failedOver24h]),
-     failedOver24hTotal,
+     troubled.map(p=>[p.id,p.name,p.unavailableReason,p.suspendedReason,p.effectiveStatus,p.failed,p.failedOver24h,p.oldestFailedAt||'']),
+     failedOver24hTotal,oldestFailedTransferAt,
      data.risk?.locked||0,data.risk?.credentialAbuse24h||0,jobBacklog,legalUpdates,repoNotice,showChecklist
     ])
     if(!dashLoaded||nextAlertsSig!==lastAlertsSig){
@@ -5342,14 +5353,14 @@ export function admin(key:string,signal?:AbortSignal){
         const why=p.unavailableReason||p.suspendedReason||(p.effectiveStatus&&p.effectiveStatus!=='active'?p.effectiveStatus:'')
         if(why)parts.push(statusName(String(why)))
         if(Number(p.failed||0)>0)parts.push(`${Number(p.failed)} ${t('项远端传输失败|remote transfer(s) failed|件のリモート転送失敗')}`)
-        if(Number(p.failedOver24h||0)>0)parts.push(t(`含 ${Number(p.failedOver24h)} 项失败已超 24 小时|incl. ${Number(p.failedOver24h)} failed >24h|うち ${Number(p.failedOver24h)} 件は24時間超失敗`))
+        if(Number(p.failedOver24h||0)>0)parts.push(t(`含 ${Number(p.failedOver24h)} 项失败状态超 24 小时（按最近失败更新）|incl. ${Number(p.failedOver24h)} failed >24h (last failed update)|うち ${Number(p.failedOver24h)} 件は失敗状態24時間超（最終失敗更新基準）`))
         return row(h('strong','wrap',String(p.name||p.id)),hint(parts.join(' · ')||statusName(String(poolEffectiveStatus(p)))))
        }),
        root()&&link('查看存储池|Inspect storage pools|ストレージプールを確認','admin/pools','outline')
       ))
      }
      if(failedOver24hTotal>0){
-      const staleAlert=h('p','error snapAlert wrap',t(`! 存在连续失败超过 24 小时的远端待转存对象（共 ${failedOver24hTotal} 项，待转存数据保留未删），请在存储池核查远端网络或凭据后重试远端传输，或按需迁移至其他存储池。|! ${failedOver24hTotal} pending remote transfer(s) have remained failed for over 24 hours (staged data is preserved). Check remote connectivity or credentials in Storage pools to retry transfers or migrate to another pool.|! ${failedOver24hTotal} 件のリモート転送待ち項目が24時間超失敗しています（一時データは保持）。ストレージプールで接続・認証情報を確認して転送を再試行するか、他プールへ移行してください。`))
+      const staleAlert=h('p','error snapAlert wrap',t(`! 存在处于失败状态已超过 24 小时的远端待转存对象（共 ${failedOver24hTotal} 项，按最近一次失败更新计，待转存数据保留未删${oldestFailedTransferAt?'，最早一项最近失败更新于 '+date(oldestFailedTransferAt):''}），请在存储池核查远端网络或凭据后重试远端传输，或按需迁移至其他存储池。|! ${failedOver24hTotal} pending remote transfer(s) have stayed in failed state for over 24 hours (measured from last failed update; staged data is preserved${oldestFailedTransferAt?'; oldest last-failed update '+date(oldestFailedTransferAt):''}). Check remote connectivity or credentials in Storage pools to retry transfers or migrate to another pool.|! ${failedOver24hTotal} 件のリモート転送待ち項目が失敗状態のまま24時間を超えています（最終失敗更新基準・一時データは保持${oldestFailedTransferAt?'・最古の最終失敗更新 '+date(oldestFailedTransferAt):''}）。ストレージプールで接続・認証情報を確認して転送を再試行するか、他プールへ移行してください。`))
       staleAlert.role='alert'
       banners.push(card(staleAlert,root()&&link('前往存储池排查|Inspect in Storage pools|ストレージプールで確認','admin/pools','outline')))
      }

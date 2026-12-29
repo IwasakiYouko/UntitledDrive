@@ -1539,9 +1539,9 @@ export function transfers(poolId=''){
   const items:Data[]=Array.isArray(res?.items)?res.items:[]
   const rows=items.filter(x=>!filter.value||x.status===filter.value)
   const over24=rows.filter(x=>x.failedOver24h===true).length
-  summary.textContent=`${t('已加载传输记录|Loaded transfer records|読み込み済み転送記録')} · ${rows.length}`+(over24>0?` · ${t('连续失败超 24 小时|Failed >24h|24時間超失敗')} ${over24}`:'')
+  summary.textContent=`${t('已加载传输记录|Loaded transfer records|読み込み済み転送記録')} · ${rows.length}`+(over24>0?` · ${t('失败状态超 24 小时（按最近失败更新）|Failed >24h (last failed update)|失敗状態24時間超（最終失敗更新基準）')} ${over24}`:'')
   return rows.length?rows.map(r=>card(
-   r.failedOver24h===true?h('span','stateTag bad','! '+t('失败已超 24 小时（待转存保留未删）|Failed >24h (staged data kept)|24時間超失敗（一時データ保持）')):null,
+   r.failedOver24h===true?h('span','stateTag bad','! '+t('失败状态超 24 小时（按最近失败更新，待转存保留未删）|Failed >24h (since last failed update; staged data kept)|失敗状態24時間超（最終失敗更新基準・一時データ保持）')):null,
    facts(r)
   )):[hint(empty)]
  })

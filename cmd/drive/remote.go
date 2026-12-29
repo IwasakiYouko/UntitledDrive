@@ -429,7 +429,10 @@ func (d *db) push() {
 	}
 	pool, obj := t.s("pool"), t.s("object")
 	defer func() {
-		if recover() != nil {
+		if v := recover(); v != nil {
+			if pr, ok := v.(problem); ok && (pr.code == "readonly" || pr.code == "offline") {
+				return
+			}
 			d.rows("update transfers set attempts=attempts+1,status=case when attempts>=2 or exists(select from pools p join remote_health h on h.endpoint=p.endpoint_id where p.id=$1 and h.halted) then 'failed' else 'queued' end,retry_at=now()+make_interval(secs=>30*(attempts+1)+random()*20),updated=now() where pool=$1 and object=$2", pool, obj)
 		}
 	}()
