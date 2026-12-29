@@ -432,9 +432,12 @@ func csvCell(v string) string {
 	}
 	return v
 }
+var auditExportLimit int64 = 10000
+
 func (c *request) writeCSV(filename string, cols []string, rows []M) {
 	c.w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	c.w.Header().Set("Content-Disposition", "attachment; filename="+filename)
+	c.w.Header().Set("Cache-Control", "private, no-store")
 	c.after = func() {
 		out := csv.NewWriter(c.w)
 		defer out.Flush()
@@ -494,17 +497,14 @@ func (c *request) audits(export bool) any {
 	}
 	lim := int64(50)
 	if export {
-		lim = 10000
+		lim = auditExportLimit
 	} else if rawLim := c.q("limit"); rawLim != "" {
 		lim = number(rawLim)
 		if lim < 1 || lim > 200 {
 			bad()
 		}
 	}
-	fetch := lim
-	if !export {
-		fetch = lim + 1
-	}
+	fetch := lim + 1
 	rows := c.rows(`select a.id::text,a.actor,coalesce(nullif(u.display_name,''),u.username,'') "actorName",a.role,a.ip,a.action,a.target,a.result,a.summary,a.created "createdAt"
 		from audit a
 		left join users u on u.id=a.actor
@@ -527,7 +527,11 @@ func (c *request) audits(export bool) any {
 		}
 	}
 	if export {
-		filterSummary := M{"count": len(rows)}
+		truncated := int64(len(rows)) > lim
+		if truncated {
+			rows = rows[:lim]
+		}
+		filterSummary := M{"count": len(rows), "limit": lim, "truncated": truncated}
 		if actor != "" {
 			filterSummary["actor"] = actor
 		}
@@ -569,6 +573,9 @@ func (c *request) audits(export bool) any {
 				"createdAt": r.s("createdAt"),
 			})
 		}
+		c.w.Header().Set("X-Export-Count", strconv.Itoa(len(csvRows)))
+		c.w.Header().Set("X-Export-Limit", strconv.FormatInt(lim, 10))
+		c.w.Header().Set("X-Export-Truncated", strconv.FormatBool(truncated))
 		c.writeCSV("audit.csv", []string{"id", "actor", "actorName", "role", "ip", "action", "target", "result", "summary", "createdAt"}, csvRows)
 		return nil
 	}
@@ -621,17 +628,14 @@ func (c *request) adminVisits(export bool) any {
 	}
 	lim := int64(50)
 	if export {
-		lim = 10000
+		lim = auditExportLimit
 	} else if rawLim := c.q("limit"); rawLim != "" {
 		lim = number(rawLim)
 		if lim < 1 || lim > 200 {
 			bad()
 		}
 	}
-	fetch := lim
-	if !export {
-		fetch = lim + 1
-	}
+	fetch := lim + 1
 	linkFilter, ownerFilter, actionFilter := c.q("linkId"), c.q("ownerId"), c.q("action")
 	rows := c.rows(`select v.id::text,coalesce(v.link,'') "linkId",coalesce(nullif(v.file,''),l.file,'') "fileId",coalesce(nullif(v.file_name,''),f.name,'') "fileName",coalesce(nullif(v.owner,''),f.owner,'') "ownerId",coalesce(u.username,'') "ownerUsername",v.action,v.ip,v.agent,v.created "createdAt",'unknown'::text region
 		from visits v

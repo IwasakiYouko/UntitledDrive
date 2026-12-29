@@ -936,9 +936,15 @@ export function audit(signal?:AbortSignal){
   controls.append(btn('导出查询结果（CSV，最多一万条）|Export CSV (up to 10,000 rows)|CSV出力（最大1万件）',async()=>{
    const data=await response('/admin/audit/export'+query(activeFilters))
    if(!data.headers.get('content-type')?.includes('text/csv'))throw Error(t('未收到导出文件|No export file|出力できません'))
+   const truncated=data.headers.get('x-export-truncated')==='true'
+   const exportedCount=data.headers.get('x-export-count')||'10000'
    const a=h('a');a.href=URL.createObjectURL(await data.blob());a.download='audit.csv'
    a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)
-   toast(t('审计日志已导出（本次导出已写入审计记录）|Audit CSV exported (export action logged)|監査ログを出力しました（出力操作も監査記録済み）'))
+   if(truncated){
+    toast(t(`已导出前 ${exportedCount} 条审计记录，但仍有更多匹配记录未包含；请缩小时间范围或增加筛选条件后分批导出（本次导出已写入审计记录）|Exported the first ${exportedCount} audit records, but more matching entries remain; narrow the time range or filters to export in batches (export logged).|先頭 ${exportedCount} 件の監査ログを出力しましたが、一致する記録がさらに残っています。期間や条件を絞り込んで分割出力してください（出力操作は監査記録済み）。`),true)
+   }else{
+    toast(t('审计日志已导出（本次导出已写入审计记录）|Audit CSV exported (export action logged)|監査ログを出力しました（出力操作も監査記録済み）'))
+   }
   },'outline'))
  }
  loadAuditPolicy()
