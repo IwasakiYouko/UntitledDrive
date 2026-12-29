@@ -1538,8 +1538,12 @@ export function transfers(poolId=''){
   const res=await api('/admin/transfers'+query({poolId}),'GET',undefined,ctrl.signal)
   const items:Data[]=Array.isArray(res?.items)?res.items:[]
   const rows=items.filter(x=>!filter.value||x.status===filter.value)
-  summary.textContent=`${t('已加载传输记录|Loaded transfer records|読み込み済み転送記録')} · ${rows.length}`
-  return rows.length?rows.map(r=>card(facts(r))):[hint(empty)]
+  const over24=rows.filter(x=>x.failedOver24h===true).length
+  summary.textContent=`${t('已加载传输记录|Loaded transfer records|読み込み済み転送記録')} · ${rows.length}`+(over24>0?` · ${t('连续失败超 24 小时|Failed >24h|24時間超失敗')} ${over24}`:'')
+  return rows.length?rows.map(r=>card(
+   r.failedOver24h===true?h('span','stateTag bad','! '+t('失败已超 24 小时（待转存保留未删）|Failed >24h (staged data kept)|24時間超失敗（一時データ保持）')):null,
+   facts(r)
+  )):[hint(empty)]
  })
  filter.onchange=update
  const d=modal(transfersLabel,hint('按最近更新显示最多 500 条。|Up to 500 latest updates.|最新500件を表示します。'),row(filter,btn('刷新|Refresh|更新',update,'outline')),summary,results)

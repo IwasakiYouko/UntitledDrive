@@ -371,6 +371,8 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 		coalesce((select reason from remote_health h where h.endpoint=p.endpoint_id and halted),case when p.driver='node' and not exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id) then 'revoked' end) "suspendedReason",
 		(select count(*) from transfers t where t.pool=p.id and t.status='queued') pending,
 		(select count(*) from transfers t where t.pool=p.id and t.status='failed') failed,
+		(select count(*) from transfers t join blobs b on b.id=t.object where t.pool=p.id and t.status='failed' and t.updated<=now()-interval '24 hours') "failedOver24h",
+		(select min(t.updated) from transfers t join blobs b on b.id=t.object where t.pool=p.id and t.status='failed') "oldestFailedAt",
 		p.created "createdAt",
 		(select coalesce(sum(size),0) from blobs b where pool=p.id or exists(select from replicas r where r.blob=b.id and r.pool=p.id)) used,
 		(select coalesce(sum(size),0) from uploads where pool=p.id and expires>now() and deadline>now()) "uploadReserved",
@@ -559,10 +561,12 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 	sort.Slice(groupList, func(i, j int) bool { return groupList[i].dev < groupList[j].dev })
 
 	var remoteStagingUsed int64
+	var failedTransfersOver24h int64
 	for _, ev := range evals {
 		if ev.driver != "local" {
 			remoteStagingUsed += ev.pendingStagingBytes + ev.uploadReserved + ev.copyReserved
 		}
+		failedTransfersOver24h += ev.item.n("failedOver24h")
 	}
 	remoteStagingRemaining := remoteStagingBudget - remoteStagingUsed
 
@@ -723,8 +727,10 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 		"unknownCapacityPools": unknownCapacityPools,
 		"totalPools":           len(items),
 		"writablePools":        writablePools,
-		"remoteStagingUsed":    remoteStagingUsed,
-		"remoteStagingBudget":  remoteStagingBudget,
+		"remoteStagingUsed":            remoteStagingUsed,
+		"remoteStagingBudget":          remoteStagingBudget,
+		"failedTransfersOver24h":       failedTransfersOver24h,
+		"remoteTransferFailed24hAlert": failedTransfersOver24h > 0,
 	}
 	return items, summary, byID
 }

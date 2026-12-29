@@ -743,3 +743,90 @@ func TestRemoteStagingAccountingLifecycleAndConcurrency(t *testing.T) {
 		t.Fatalf("SMB failed transfer must count in unwrittenReserved=500 writable=1500, got %v", smbGroup)
 	}
 }
+
+func TestRemoteTransferFailedOver24hAdminVisibility(t *testing.T) {
+	root, d := setupSharedDriveFixture(t)
+	superCookie := seedUserSession(d, "tf24-sup", "superadmin", 64<<20)
+
+	prevProfiles := profiles
+	t.Cleanup(func() { profiles = prevProfiles })
+
+	const wdPool = "tf24-wd"
+	profiles = map[string]profile{
+		"wd-24h": {Driver: "webdav", URL: "https://127.0.0.1:8496/store", User: "u", Secret: "s", Approved: true},
+	}
+	d.addPool(wdPool, "24h Failure WebDAV", 1<<20, 1)
+	d.rows("update pools set driver='webdav',profile='wd-24h',endpoint_id=$1 where id=$2", profiles["wd-24h"].identity(), wdPool)
+
+	// Seed 2 live blobs on wdPool (one failed 25h ago, one failed 2h ago) + 1 orphaned transfer row (blob deleted, 48h ago).
+	const staleBlob = "tf24-stale-blob"
+	const recentBlob = "tf24-recent-blob"
+	const orphanObj = "tf24-orphan-obj"
+	d.rows("insert into blobs values($1,$2,300,$3)", staleBlob, wdPool, strings.Repeat("d", 64))
+	d.rows("insert into blobs values($1,$2,200,$3)", recentBlob, wdPool, strings.Repeat("e", 64))
+	d.rows("insert into files(id,owner,parent,name,kind,author) values('tf24-f1','tf24-sup',null,'stale.bin','file','tf24-sup'),('tf24-f2','tf24-sup',null,'recent.bin','file','tf24-sup')")
+	d.rows("insert into versions(id,file,blob,author) values('tf24-v1','tf24-f1',$1,'tf24-sup'),('tf24-v2','tf24-f2',$2,'tf24-sup')", staleBlob, recentBlob)
+	d.rows("update transfers set status='failed',attempts=3,updated=now()-interval '25 hours' where pool=$1 and object=$2", wdPool, staleBlob)
+	d.rows("update transfers set status='failed',attempts=3,updated=now()-interval '2 hours' where pool=$1 and object=$2", wdPool, recentBlob)
+	d.rows("insert into transfers(pool,object,remote_name,status,attempts,updated) values($1,$2,'orph-key','failed',3,now()-interval '48 hours')", wdPool, orphanObj)
+
+	stalePath := filepath.Join(root, "postgres", "bulk", wdPool, staleBlob)
+	if err := os.WriteFile(stalePath, bytes.Repeat([]byte("S"), 300), 0600); err != nil {
+		t.Fatalf("write stale staging blob: %v", err)
+	}
+
+	// 1. /admin/pools reports failedOver24h=1 on wdPool (excluding <24h and orphaned rows) and summary alert flags.
+	poolsRes := decodeJSON(t, callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil))
+	var wdItem M
+	for _, raw := range poolsRes["items"].([]any) {
+		it := M(raw.(map[string]any))
+		if it.s("id") == wdPool {
+			wdItem = it
+			break
+		}
+	}
+	sumMap := M(poolsRes["summary"].(map[string]any))
+	if wdItem == nil || jsonInt64(t, wdItem, "failedOver24h") != 1 || wdItem.s("oldestFailedAt") == "" {
+		t.Fatalf("expected wdPool failedOver24h=1 with oldestFailedAt, got %v", wdItem)
+	}
+	if jsonInt64(t, sumMap, "failedTransfersOver24h") != 1 || !sumMap.b("remoteTransferFailed24hAlert") {
+		t.Fatalf("expected summary failedTransfersOver24h=1 remoteTransferFailed24hAlert=true, got %v", sumMap)
+	}
+
+	// 2. /admin/dashboard exposes the exact same poolSummary 24h failure visibility.
+	dashRes := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil))
+	dashSum := M(dashRes["poolSummary"].(map[string]any))
+	if jsonInt64(t, dashSum, "failedTransfersOver24h") != 1 || !dashSum.b("remoteTransferFailed24hAlert") {
+		t.Fatalf("expected dashboard poolSummary 24h failure alert, got %v", dashSum)
+	}
+
+	// 3. /admin/transfers flags failedOver24h=true strictly for the 25h-old live blob row.
+	trRes := decodeJSON(t, callDrive("GET", "/api/v1/admin/transfers?poolId="+wdPool, superCookie, nil, nil))
+	seen := map[string]bool{}
+	for _, raw := range trRes["items"].([]any) {
+		it := M(raw.(map[string]any))
+		seen[it.s("objectId")] = it.b("failedOver24h")
+	}
+	if !seen[staleBlob] || seen[recentBlob] || seen[orphanObj] {
+		t.Fatalf("expected failedOver24h only for stale live blob, got %v", seen)
+	}
+
+	// 4. POOL-13 invariant: storage maintenance must NEVER delete >24h failed transfer or its local staging file.
+	d.rows("begin")
+	d.runStorageMaintenance()
+	d.rows("commit")
+	if st := d.one("select status from transfers where pool=$1 and object=$2", wdPool, staleBlob).s("status"); st != "failed" {
+		t.Fatalf("stale failed transfer must remain intact after maintenance, got %q", st)
+	}
+	if _, err := os.Stat(stalePath); err != nil {
+		t.Fatalf("stale staging file must never be deleted after 24h failure: %v", err)
+	}
+
+	// 5. Completing the stale transfer clears failedOver24h and remoteTransferFailed24hAlert cleanly.
+	d.rows("update transfers set status='done',updated=now() where pool=$1 and object=$2", wdPool, staleBlob)
+	afterRes := decodeJSON(t, callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil))
+	afterSum := M(afterRes["summary"].(map[string]any))
+	if jsonInt64(t, afterSum, "failedTransfersOver24h") != 0 || afterSum.b("remoteTransferFailed24hAlert") {
+		t.Fatalf("expected 24h alert cleared after stale transfer done, got %v", afterSum)
+	}
+}

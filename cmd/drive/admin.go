@@ -107,7 +107,7 @@ func (c *request) admin(p []string) any {
 		if c.method != "GET" {
 			bad()
 		}
-		return list(c.rows(`select pool "poolId",object "objectId",status,attempts,retry_at "retryAt",updated "updatedAt" from transfers where ($1='' or pool=$1) order by updated desc limit 500`, c.q("poolId")))
+		return list(c.rows(`select t.pool "poolId",t.object "objectId",t.status,t.attempts,t.retry_at "retryAt",t.updated "updatedAt",(t.status='failed' and t.updated<=now()-interval '24 hours' and exists(select 1 from blobs b where b.id=t.object)) "failedOver24h" from transfers t where ($1='' or t.pool=$1) order by t.updated desc limit 500`, c.q("poolId")))
 	case "backup":
 		return c.backup(p)
 	case "captcha":
