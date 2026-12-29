@@ -11666,7 +11666,7 @@ func TestTranscodeCacheEvictionRequeuesAndVersionInvalidation(t *testing.T) {
 	cookieUser := seedUserSession(d, "tce-u", "user", 64<<20)
 	cookieSuper := seedUserSession(d, "tce-sup", "superadmin", 64<<20)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
-	d.rows(`update settings set vals=vals||'{"transcode":true,"height":1080}'::jsonb where section='media'`)
+	d.rows(`update settings set vals=vals||'{"transcode":true,"height":720}'::jsonb where section='media'`)
 
 	origRunner := transcodeRunner
 	t.Cleanup(func() { transcodeRunner = origRunner })
@@ -11682,7 +11682,7 @@ func TestTranscodeCacheEvictionRequeuesAndVersionInvalidation(t *testing.T) {
 	f1 := decodeJSON(t, up1)
 	fileID, v1ID := f1.s("id"), f1.s("versionId")
 
-	// 1. Enqueue & finish v1 transcode -> 200 cache hit.
+	// 1. Enqueue & finish v1 transcode (720p cap per playback.go) -> 200 cache hit.
 	q1 := callDrive("GET", "/api/v1/files/"+fileID+"/preview?mode=transcode", cookieUser, nil, nil)
 	if q1.Code != 503 || decodeJSON(t, q1).s("status") != "queued" {
 		t.Fatalf("initial v1 transcode expected 503 queued, got %d %s", q1.Code, q1.Body.String())
@@ -11691,7 +11691,7 @@ func TestTranscodeCacheEvictionRequeuesAndVersionInvalidation(t *testing.T) {
 		t.Fatal("expected transcode worker to process v1")
 	}
 	hit1 := callDrive("GET", "/api/v1/files/"+fileID+"/preview?mode=transcode", cookieUser, nil, nil)
-	if hit1.Code != 200 || !strings.HasPrefix(hit1.Body.String(), "mp4-1080p-") {
+	if hit1.Code != 200 || !strings.HasPrefix(hit1.Body.String(), "mp4-720p-") {
 		t.Fatalf("v1 transcode cache hit failed: %d %q", hit1.Code, hit1.Body.String())
 	}
 
@@ -11720,25 +11720,25 @@ func TestTranscodeCacheEvictionRequeuesAndVersionInvalidation(t *testing.T) {
 		t.Fatal("expected transcode worker to rebuild evicted v1")
 	}
 	hitAfterEvict := callDrive("GET", "/api/v1/files/"+fileID+"/preview?mode=transcode", cookieUser, nil, nil)
-	if hitAfterEvict.Code != 200 {
-		t.Fatalf("rebuilt v1 preview expected 200, got %d %s", hitAfterEvict.Code, hitAfterEvict.Body.String())
+	if hitAfterEvict.Code != 200 || !strings.HasPrefix(hitAfterEvict.Body.String(), "mp4-720p-") {
+		t.Fatalf("rebuilt v1 preview expected 200 mp4-720p, got %d %q", hitAfterEvict.Code, hitAfterEvict.Body.String())
 	}
 
-	// 3. Changing media.height (1080 -> 720) invalidates the cached 1080p key and queues a new 720p transcode.
-	d.rows(`update settings set vals=vals||'{"height":720}'::jsonb where section='media'`)
-	q720 := callDrive("GET", "/api/v1/files/"+fileID+"/preview?mode=transcode", cookieUser, nil, nil)
-	if q720.Code != 503 {
-		t.Fatalf("after height change expected 503 queued for 720p, got %d %q", q720.Code, q720.Body.String())
+	// 3. Changing media.height (720 -> 480) invalidates the cached 720p key and queues a new 480p transcode.
+	d.rows(`update settings set vals=vals||'{"height":480}'::jsonb where section='media'`)
+	q480 := callDrive("GET", "/api/v1/files/"+fileID+"/preview?mode=transcode", cookieUser, nil, nil)
+	if q480.Code != 503 {
+		t.Fatalf("after height change expected 503 queued for 480p, got %d %q", q480.Code, q480.Body.String())
 	}
-	q720Body := decodeJSON(t, q720)
-	if q720Body.s("status") != "queued" || q720Body.s("jobId") == resMap.s("jobId") {
-		t.Fatalf("height change must queue a distinct 720p job, got %v", q720Body)
+	q480Body := decodeJSON(t, q480)
+	if q480Body.s("status") != "queued" || q480Body.s("jobId") == resMap.s("jobId") {
+		t.Fatalf("height change must queue a distinct 480p job, got %v", q480Body)
 	}
 	if !runOneTranscodeJob(d) {
-		t.Fatal("expected worker to build 720p derivative")
+		t.Fatal("expected worker to build 480p derivative")
 	}
-	hit720 := callDrive("GET", "/api/v1/files/"+fileID+"/preview?mode=transcode", cookieUser, nil, nil)
-	if hit720.Code != 200 || !strings.HasPrefix(hit720.Body.String(), "mp4-720p-") {
-		t.Fatalf("720p preview mismatch: %d %q", hit720.Code, hit720.Body.String())
+	hit480 := callDrive("GET", "/api/v1/files/"+fileID+"/preview?mode=transcode", cookieUser, nil, nil)
+	if hit480.Code != 200 || !strings.HasPrefix(hit480.Body.String(), "mp4-480p-") {
+		t.Fatalf("480p preview mismatch: %d %q", hit480.Code, hit480.Body.String())
 	}
 }
