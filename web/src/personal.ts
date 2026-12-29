@@ -5,7 +5,7 @@ import {api, post, patch, del, list, response, id, query, base, ApiError, type D
 import {
   h, div, row, card, btn, link, go, form, input, field, itemField,
   title, hint, t, state, toast, fail, message, load, modal, ask, confirmAssetAction, copyStrict, facts,
-  size, date, appearance, userAvatar, safeAssetURL, labels, save, remove, done, empty, back, refresh,
+  size, date, appearance, userAvatar, safeAssetURL, labels, save, retry, remove, done, empty, back, refresh,
   views, sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin,
   notifyUnreadChanged, notifSync, lazyChunk, lazyMount, stopMiniPlayers, type NotifSyncMode, type Child
 } from './ui'
@@ -799,12 +799,29 @@ function jumpToSpaceFile(parentId:string,fileId:string){
 function spaceView(user:User,signal?:AbortSignal){
  const uid=user.id
  const box=div()
- let fetchSeq=0
- const refreshSpace=()=>{
+ let fetchSeq=0,refreshTimer=0,reqCtrl:AbortController|null=null,mountedOnce=false,needsOnlineRefresh=false
+ const clearRefreshTimer=()=>{if(refreshTimer){clearTimeout(refreshTimer);refreshTimer=0}}
+ const abortReq=()=>{if(reqCtrl){reqCtrl.abort();reqCtrl=null}}
+ signal?.addEventListener('abort',()=>{fetchSeq++;clearRefreshTimer();abortReq()},{once:true})
+ const refreshSpace=async(showLoading=!mountedOnce)=>{
+  if(signal?.aborted||state.user?.id!==uid)return
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){
+   needsOnlineRefresh=true
+   if(!mountedOnce){
+    box.replaceChildren(h('div','error',message(new TypeError())),btn(retry,()=>void refreshSpace(true)))
+   }
+   return
+  }
+  clearRefreshTimer()
+  abortReq()
   const mySeq=++fetchSeq
-  return load(box,async()=>{
-   const data=await api('/space','GET',undefined,signal)
-   if(signal?.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return []
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
+  if(showLoading)box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
+   const data=await api('/space','GET',undefined,ctrl.signal)
+   if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return
+   needsOnlineRefresh=false
    const used=numOrNull(data.used)
    const quota=numOrNull(data.quota)
    const active=numOrNull(data.active)
@@ -817,7 +834,7 @@ function spaceView(user:User,signal?:AbortSignal){
    if(used!==null)user.used=used
    if(quota!==null)user.quota=quota
    if(reserved!==null)user.reserved=reserved
-   window.dispatchEvent(new CustomEvent('spacechanged',{detail:{uid,used:data.used,quota:data.quota,reserved:data.reserved}}))
+   window.dispatchEvent(new CustomEvent('spacechanged',{detail:{uid,used:data.used,quota:data.quota,reserved:data.reserved,source:'space'}}))
 
   const rawCategories:Data[]=Array.isArray(data.categories)?data.categories:[]
   const rawLargest:Data[]=Array.isArray(data.largestFiles)?data.largestFiles:[]
@@ -1116,37 +1133,90 @@ function spaceView(user:User,signal?:AbortSignal){
    groupsHost
   )
 
-  return [summaryCard,donutCard,foldersCard,largestFilesCard,groupsCard]
-  })
+  mountedOnce=true
+  box.replaceChildren(summaryCard,donutCard,foldersCard,largestFilesCard,groupsCard)
+  }catch(e){
+   if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return
+   if(e instanceof DOMException&&e.name==='AbortError')return
+   if(e instanceof TypeError||(typeof navigator!=='undefined'&&navigator.onLine===false))needsOnlineRefresh=true
+   if(!mountedOnce){
+    box.replaceChildren(h('div','error',message(e)),btn(retry,()=>void refreshSpace(true)))
+   }
+  }finally{
+   if(reqCtrl===ctrl)reqCtrl=null
+  }
+ }
+ const scheduleSpaceRefresh=()=>{
+  if(signal?.aborted||state.user?.id!==uid)return
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineRefresh=true;return}
+  if(refreshTimer)return
+  refreshTimer=window.setTimeout(()=>{
+   refreshTimer=0
+   void refreshSpace(false)
+  },120)
  }
  const onSpaceChange=(ev:Event)=>{
-  const d=(ev as CustomEvent<{uid?:string;used?:number}>).detail
+  const d=(ev as CustomEvent<{uid?:string;used?:number;source?:string}>).detail
   if(d?.uid&&(d.uid!==uid||state.user?.id!==uid))return
-  if(typeof d?.used==='number')return
-  void refreshSpace()
+  if(typeof d?.used==='number'||d?.source==='space')return
+  scheduleSpaceRefresh()
  }
  window.addEventListener('fileschanged',onSpaceChange,{signal})
  window.addEventListener('spacechanged',onSpaceChange,{signal})
- window.addEventListener('pageshow',ev=>{
-  if(!ev.persisted||(typeof navigator!=='undefined'&&navigator.onLine===false))return
-  void refreshSpace()
+ window.addEventListener('offline',()=>{needsOnlineRefresh=true},{signal})
+ window.addEventListener('pagehide',ev=>{
+  if(!ev.persisted||signal?.aborted)return
+  if(reqCtrl||refreshTimer){fetchSeq++;clearRefreshTimer();abortReq();needsOnlineRefresh=true}
  },{signal})
- void refreshSpace()
+ window.addEventListener('pageshow',ev=>{
+  if(!ev.persisted||signal?.aborted||state.user?.id!==uid)return
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineRefresh=true;return}
+  needsOnlineRefresh=false
+  scheduleSpaceRefresh()
+ },{signal})
+ window.addEventListener('online',()=>{
+  if(signal?.aborted||state.user?.id!==uid)return
+  if(typeof navigator!=='undefined'&&navigator.onLine===false)return
+  if(!needsOnlineRefresh&&mountedOnce)return
+  needsOnlineRefresh=false
+  scheduleSpaceRefresh()
+ },{signal})
+ void refreshSpace(true)
  return box
 }
 function uploadsView(user:User,signal?:AbortSignal){
  const uid=user.id
  const box=div()
- let fetchSeq=0
+ let fetchSeq=0,refreshTimer=0,reqCtrl:AbortController|null=null,mountedOnce=false,needsOnlineRefresh=false
  let cancellingHere=false
- const fetchUploads=()=>{
+ const clearRefreshTimer=()=>{if(refreshTimer){clearTimeout(refreshTimer);refreshTimer=0}}
+ const abortReq=()=>{if(reqCtrl){reqCtrl.abort();reqCtrl=null}}
+ signal?.addEventListener('abort',()=>{fetchSeq++;clearRefreshTimer();abortReq()},{once:true})
+ const fetchUploads=async(opts?:{showLoading?:boolean;notifyError?:boolean})=>{
+  if(signal?.aborted||state.user?.id!==uid)return
+  const showLoading=opts?.showLoading??!mountedOnce
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){
+   needsOnlineRefresh=true
+   if(!mountedOnce){
+    box.replaceChildren(h('div','error',message(new TypeError())),btn(retry,()=>void fetchUploads({showLoading:true})))
+   }else if(opts?.notifyError){
+    toast(message(new TypeError()),true)
+   }
+   return
+  }
+  clearRefreshTimer()
+  abortReq()
   const mySeq=++fetchSeq
-  return load(box,async()=>{
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
+  if(showLoading)box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
    const [data,spaceData]=await Promise.all([
-    api('/uploads','GET',undefined,signal),
-    api('/space','GET',undefined,signal).catch(()=>null as Data|null)
+    api('/uploads','GET',undefined,ctrl.signal),
+    api('/space','GET',undefined,ctrl.signal).catch(()=>null as Data|null)
    ])
-   if(signal?.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return []
+   if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return
+   needsOnlineRefresh=false
    const items:Data[]=Array.isArray(data.items)?data.items:[]
    const activeIds=new Set(items.map(r=>String(r.id||'')).filter(Boolean))
    void reconcilePendingUploadReceipts(uid,signal,{skipIds:activeIds,force:true}).catch(()=>{})
@@ -1158,7 +1228,7 @@ function uploadsView(user:User,signal?:AbortSignal){
     if(sUsed!==null)user.used=sUsed
     if(sQuota!==null)user.quota=sQuota
     if(sReserved!==null)user.reserved=sReserved
-    window.dispatchEvent(new CustomEvent('spacechanged',{detail:{uid,used:spaceData.used,quota:spaceData.quota,reserved:spaceData.reserved}}))
+    window.dispatchEvent(new CustomEvent('spacechanged',{detail:{uid,used:spaceData.used,quota:spaceData.quota,reserved:spaceData.reserved,source:'uploads'}}))
    }
    const summaryMetrics=spaceData?h('div','spaceMetrics',
     ...([
@@ -1170,7 +1240,7 @@ function uploadsView(user:User,signal?:AbortSignal){
    const summaryCard=card(
     row(
      h('strong','',t('由您发起的未完成上传|Unfinished uploads you started|ご自身が開始した未完了アップロード')),
-     btn('刷新|Refresh|更新',()=>void fetchUploads(),'outline'),
+     btn('刷新|Refresh|更新',()=>fetchUploads({showLoading:false,notifyError:true}),'outline'),
      link(views.space,'space','outline')
     ),
     summaryMetrics,
@@ -1186,7 +1256,9 @@ function uploadsView(user:User,signal?:AbortSignal){
        :null
      )
     ]
-    return emptyKids
+    mountedOnce=true
+    box.replaceChildren(...emptyKids.filter((x):x is Node|string=>!!x))
+    return
    }
    const cards=items.map(r=>{
     const total=typeof r.size==='number'&&Number.isFinite(r.size)&&r.size>=0?r.size:0
@@ -1245,7 +1317,7 @@ function uploadsView(user:User,signal?:AbortSignal){
       :res.alreadyGone
        ?t('该未完成上传已不在服务端（此前已取消或已过期），列表与空间用量已按服务端最新状态更新。|This unfinished upload is no longer on the server (already cancelled or expired). List and space usage refreshed from server.|この未完了アップロードはサーバー上に存在しません（中止済みまたは期限切れ）。一覧と容量をサーバーの最新状態に更新しました。')
        :t('未完成上传已取消，列表与空间用量已按服务端最新状态更新。|Unfinished upload cancelled. List and space usage refreshed from server.|未完了アップロードを中止しました。一覧と容量をサーバーの最新状態に更新しました。')
-     await fetchUploads()
+     await fetchUploads({showLoading:false})
      queueMicrotask(()=>toast(note))
     }),'danger')
     const ops=pendingCancel?row(cancelBtn,resumeBtn):row(resumeBtn,cancelBtn)
@@ -1257,23 +1329,62 @@ function uploadsView(user:User,signal?:AbortSignal){
      ops
     )
    })
-   return [summaryCard,...cards]
-  })
+   mountedOnce=true
+   box.replaceChildren(summaryCard,...cards)
+  }catch(e){
+   if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return
+   if(e instanceof DOMException&&e.name==='AbortError')return
+   if(e instanceof TypeError||(typeof navigator!=='undefined'&&navigator.onLine===false))needsOnlineRefresh=true
+   if(!mountedOnce){
+    box.replaceChildren(h('div','error',message(e)),btn(retry,()=>void fetchUploads({showLoading:true})))
+   }else if(opts?.notifyError){
+    toast(message(e),true)
+   }
+  }finally{
+   if(reqCtrl===ctrl)reqCtrl=null
+  }
+ }
+ const scheduleUploadsRefresh=()=>{
+  if(signal?.aborted||state.user?.id!==uid)return
+  if(cancellingHere){needsOnlineRefresh=true;return}
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineRefresh=true;return}
+  if(refreshTimer)return
+  refreshTimer=window.setTimeout(()=>{
+   refreshTimer=0
+   if(cancellingHere){needsOnlineRefresh=true;return}
+   void fetchUploads({showLoading:false})
+  },120)
  }
  const onUploadsChange=(ev:Event)=>{
   if(cancellingHere)return
-  const d=(ev as CustomEvent<{uid?:string;used?:number}>).detail
+  const d=(ev as CustomEvent<{uid?:string;used?:number;source?:string}>).detail
   if(d?.uid&&(d.uid!==uid||state.user?.id!==uid))return
-  if(typeof d?.used==='number')return
-  void fetchUploads()
+  if(typeof d?.used==='number'||d?.source==='uploads')return
+  scheduleUploadsRefresh()
  }
  window.addEventListener('fileschanged',onUploadsChange,{signal})
  window.addEventListener('spacechanged',onUploadsChange,{signal})
- window.addEventListener('pageshow',ev=>{
-  if(!ev.persisted||cancellingHere||(typeof navigator!=='undefined'&&navigator.onLine===false))return
-  void fetchUploads()
+ window.addEventListener('offline',()=>{needsOnlineRefresh=true},{signal})
+ window.addEventListener('pagehide',ev=>{
+  if(!ev.persisted||signal?.aborted)return
+  if((reqCtrl||refreshTimer)&&!cancellingHere){fetchSeq++;clearRefreshTimer();abortReq();needsOnlineRefresh=true}
  },{signal})
- void fetchUploads()
+ window.addEventListener('pageshow',ev=>{
+  if(!ev.persisted||signal?.aborted||state.user?.id!==uid)return
+  if(cancellingHere){needsOnlineRefresh=true;return}
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineRefresh=true;return}
+  needsOnlineRefresh=false
+  scheduleUploadsRefresh()
+ },{signal})
+ window.addEventListener('online',()=>{
+  if(signal?.aborted||state.user?.id!==uid)return
+  if(cancellingHere){needsOnlineRefresh=true;return}
+  if(typeof navigator!=='undefined'&&navigator.onLine===false)return
+  if(!needsOnlineRefresh&&mountedOnce)return
+  needsOnlineRefresh=false
+  scheduleUploadsRefresh()
+ },{signal})
+ void fetchUploads({showLoading:true})
  return box
 }
 export function account(page:string,signal?:AbortSignal){

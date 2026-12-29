@@ -70,27 +70,73 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  }
  renderUsage(me.used,me.quota,me.reserved)
  nav.append(usage)
+ let syncSeq=0,syncTimer=0,syncCtrl:AbortController|null=null,needsOnlineSync=false
+ const cancelPendingSync=()=>{
+  if(syncTimer){clearTimeout(syncTimer);syncTimer=0}
+  if(syncCtrl){syncCtrl.abort();syncCtrl=null}
+ }
+ signal.addEventListener('abort',()=>{syncSeq++;cancelPendingSync()},{once:true})
  const sync=async()=>{
- const data=await api('/space','GET',undefined,signal)
- if(signal.aborted||state.user?.id!==uid)return
- Object.assign(me,{used:data.used,quota:data.quota,reserved:data.reserved})
- renderUsage(data.used,data.quota,data.reserved)
+  if(signal.aborted||state.user?.id!==uid)return
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineSync=true;return}
+  cancelPendingSync()
+  const mySeq=++syncSeq
+  const ctrl=new AbortController()
+  syncCtrl=ctrl
+  try{
+   const data=await api('/space','GET',undefined,ctrl.signal)
+   if(signal.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==syncSeq)return
+   needsOnlineSync=false
+   Object.assign(me,{used:data.used,quota:data.quota,reserved:data.reserved})
+   renderUsage(data.used,data.quota,data.reserved)
+  }catch(e){
+   if(signal.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==syncSeq)return
+   if(e instanceof TypeError||(typeof navigator!=='undefined'&&navigator.onLine===false))needsOnlineSync=true
+  }finally{
+   if(syncCtrl===ctrl)syncCtrl=null
+  }
+ }
+ const scheduleSync=()=>{
+  if(signal.aborted||state.user?.id!==uid)return
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineSync=true;return}
+  if(syncTimer)return
+  syncTimer=window.setTimeout(()=>{
+   syncTimer=0
+   void sync()
+  },150)
  }
  const onSpaceEvent=(ev:Event)=>{
-  const d=(ev as CustomEvent<{uid?:string;used?:number;quota?:number;reserved?:number}>).detail
+  const d=(ev as CustomEvent<{uid?:string;used?:number;quota?:number;reserved?:number;source?:string}>).detail
   if(d?.uid&&(d.uid!==uid||state.user?.id!==uid))return
   if(typeof d?.used==='number'&&typeof d?.quota==='number'){
+   syncSeq++
+   cancelPendingSync()
+   needsOnlineSync=false
    Object.assign(me,{used:d.used,quota:d.quota,reserved:typeof d.reserved==='number'?d.reserved:me.reserved})
    renderUsage(me.used,me.quota,me.reserved)
    return
   }
-  void sync().catch(()=>{})
+  if(d?.source==='space'||d?.source==='uploads')return
+  scheduleSync()
  }
  window.addEventListener('fileschanged',onSpaceEvent,{signal})
  window.addEventListener('spacechanged',onSpaceEvent,{signal})
+ window.addEventListener('offline',()=>{needsOnlineSync=true},{signal})
+ window.addEventListener('pagehide',ev=>{
+  if(!ev.persisted||signal.aborted)return
+  if(syncCtrl||syncTimer){syncSeq++;cancelPendingSync();needsOnlineSync=true}
+ },{signal})
  window.addEventListener('pageshow',ev=>{
-  if(!ev.persisted||(typeof navigator!=='undefined'&&navigator.onLine===false))return
-  void sync().catch(()=>{})
+  if(!ev.persisted||signal.aborted||state.user?.id!==uid)return
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineSync=true;return}
+  needsOnlineSync=false
+  scheduleSync()
+ },{signal})
+ window.addEventListener('online',()=>{
+  if(signal.aborted||state.user?.id!==uid||!needsOnlineSync)return
+  if(typeof navigator!=='undefined'&&navigator.onLine===false)return
+  needsOnlineSync=false
+  scheduleSync()
  },{signal})
  }
  const search=input('q','search');search.placeholder=t('搜索全部文件…|Search all files…|すべてのファイルを検索…')
