@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {ApiError,localURL, api, post, patch, del, list, id, query, type Data} from './api'
 import {
-  h, div, row, card, btn, link, form, input, select, field,
+  h, div, row, card, btn, link, go, form, input, select, field,
   itemField, title, hint, t, lang, state, toast, fail, load, modal, ask, confirmAssetAction, message,
   copy, facts, date, size, pages, labels, statusName, closeText, save, remove, back, empty,
   retry, done, refresh, userAvatar, adminPages, normalizeLangCode,
@@ -3124,6 +3124,35 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
  const filter=input('q','search')
  filter.placeholder=t('筛选|Filter|絞り込み')
  filter.setAttribute('aria-label',t('筛选后台任务|Filter background jobs|バックグラウンドタスクを絞り込み'))
+ let initKind=''
+ try{
+  initKind=sessionStorage.getItem('drive.admin.jobs.kind')||''
+  if(initKind)sessionStorage.removeItem('drive.admin.jobs.kind')
+ }catch{}
+ const kindFilter=select('jobKind',{
+  '':'全部类型|All types|すべての種別',
+  probe:'媒体探测|Media probe|メディア解析',
+  transcode:'视频转码|Video transcoding|動画変換',
+  copy:'复制|Copy|コピー',
+  migrate:'存储池迁移|Pool migration|プール移行',
+  replicate:'存储池复制|Pool replication|プール複製'
+ },'')
+ kindFilter.setAttribute('aria-label',t('按任务类型筛选|Filter by job type|タスク種別で絞り込み'))
+ const statusFilter=select('jobStatus',{
+  '':'全部状态|All statuses|すべての状態',
+  queued:'排队中|Queued|待機中',
+  running:'进行中|Running|実行中',
+  paused:'已暂停|Paused|一時停止',
+  done:'完成|Done|完了',
+  failed:'失败|Failed|失敗',
+  cancelled:'已取消|Cancelled|中止済み'
+ },'')
+ statusFilter.setAttribute('aria-label',t('按任务状态筛选|Filter by job status|タスク状態で絞り込み'))
+ if(initKind){
+  if(!Array.from(kindFilter.options).some(o=>o.value===initKind))kindFilter.add(new Option(statusName(initKind),initKind))
+  kindFilter.value=initKind
+ }
+ const filterBar=row(kindFilter,statusFilter,filter)
  const jobsLive=h('span','srOnly')
  jobsLive.setAttribute('role','status')
  jobsLive.setAttribute('aria-live','polite')
@@ -3151,7 +3180,13 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    if(ch instanceof HTMLElement&&ch.dataset.jobId)existing.set(ch.dataset.jobId,ch)
   }
   const needle=filter.value.toLowerCase()
-  const matched=rows.filter(x=>Object.values(x).join(' ').toLowerCase().includes(needle))
+  const wantKind=kindFilter.value
+  const wantStatus=statusFilter.value
+  const matched=rows.filter(x=>{
+   if(wantKind&&String(x.kind||'')!==wantKind)return false
+   if(wantStatus&&String(x.status||'')!==wantStatus)return false
+   return !needle||Object.values(x).join(' ').toLowerCase().includes(needle)
+  })
   if(!matched.length){
    table.replaceChildren(hint(empty))
    if(canRestoreFocus&&filter.isConnected)filter.focus({preventScroll:true})
@@ -3203,6 +3238,8 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   }
  }
  filter.oninput=renderJobs
+ kindFilter.onchange=renderJobs
+ statusFilter.onchange=renderJobs
  const reloadJobs=async(manual=false)=>{
   if(signal?.aborted)return
   reqCtrl?.abort()
@@ -3214,11 +3251,15 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    const res=await api<{items?:Data[]}>(path,'GET',undefined,ctrl.signal)
    if(signal?.aborted||ctrl.signal.aborted||mySeq!==reqSeq)return
    rows=Array.isArray(res?.items)?res.items:[]
+   for(const r of rows){
+    const rk=String(r.kind||'')
+    if(rk&&!Array.from(kindFilter.options).some(o=>o.value===rk))kindFilter.add(new Option(statusName(rk),rk))
+   }
    const liveIds=new Set(rows.map(r=>String(r.id||'')))
    for(const oid of Array.from(openIds))if(!liveIds.has(oid))openIds.delete(oid)
    if(!loadedOnce){
     loadedOnce=true
-    box.replaceChildren(jobsLive,filter,table)
+    box.replaceChildren(jobsLive,...(ops.childElementCount?[ops]:[]),filterBar,table)
    }
    renderJobs()
    if(manual){
@@ -4602,11 +4643,63 @@ export function admin(key:string,signal?:AbortSignal){
  if(key==='dashboard')main.append(dashLive,alerts)
  main.append(stats)
  if(key==='performance')main.append(hwHost)
+ const formatQueueWait=(sec:number)=>{
+  if(!Number.isFinite(sec)||sec<=0)return '—'
+  const s=Math.floor(sec)
+  if(s<60)return lang()==='en'?`${s}s`:lang()==='ja'?`${s}秒`:`${s} 秒`
+  const mins=Math.floor(s/60)
+  if(mins<60)return lang()==='en'?`${mins} min`:lang()==='ja'?`${mins}分`:`${mins} 分钟`
+  const hrs=Math.floor(mins/60),rem=mins%60
+  return lang()==='en'?`${hrs}h ${rem}m`:lang()==='ja'?`${hrs}時間${rem}分`:`${hrs} 小时 ${rem} 分钟`
+ }
+ const formatJobMs=(ms:number)=>{
+  if(!Number.isFinite(ms)||ms<=0)return '—'
+  if(ms<1000)return `${Math.round(ms)} ms`
+  return `${(ms/1000).toFixed(1)} s`
+ }
+ const jobQueueCard=(summary:Data)=>{
+  const q=Number(summary.queued||0),run=Number(summary.running||0),s24=Number(summary.succeeded24h||0),f24=Number(summary.failed24h||0)
+  const oldestSec=Number(summary.oldestQueuedSeconds||0)
+  const backlog=summary.backlogAlert===true||oldestSec>1800
+  const byKind:Data[]=Array.isArray(summary.byKind)?summary.byKind:[]
+  const headTag=backlog
+   ?h('span','stateTag bad',t('! 排队积压 >30 分钟|! Queue backlog >30 min|! 待機遅延 30分超'))
+   :q>0||run>0
+    ?h('span','stateTag',`${t('排队|Queued|待機')} ${q} · ${t('运行|Running|実行')} ${run}`)
+    :h('span','stateTag unknown',t('队列空闲|Queue idle|待機なし'))
+  const totals=hint(
+   `${t('排队中|Queued|待機中')} ${q} · ${t('进行中|Running|実行中')} ${run} · ${t('24h 成功/失败|24h done/failed|24時間 成功/失敗')} ${s24}/${f24} · ${t('最老排队|Oldest queued|最長待機')} ${q>0?formatQueueWait(oldestSec):'—'}`
+  )
+  const kindRows=byKind.length
+   ?byKind.map(k=>{
+     const kindId=String(k.kind||'')
+     const kq=Number(k.queued||0),kr=Number(k.running||0),ks=Number(k.succeeded24h||0),kf=Number(k.failed24h||0)
+     const kAvg=Number(k.avgMs24h||0),kP95=Number(k.p95Ms24h||0),kOld=Number(k.oldestQueuedSeconds||0)
+     const openKindBtn=btn(statusName(kindId)||kindId,()=>{
+      try{sessionStorage.setItem('drive.admin.jobs.kind',kindId)}catch{}
+      go('admin/jobs')
+     },'outline')
+     return row(
+      openKindBtn,
+      hint(`${t('排队|Queued|待機')} ${kq} · ${t('运行|Running|実行')} ${kr} · ${t('24h|24h|24h')} ${ks}/${kf} · ${t('均值/p95|avg/p95|平均/p95')} ${formatJobMs(kAvg)}/${formatJobMs(kP95)}${kq>0?' · '+t('最老|oldest|最長')+' '+formatQueueWait(kOld):''}`)
+     )
+    })
+   :[hint(t('暂无后台任务记录|No background jobs recorded yet|バックグラウンドタスク履歴はありません'))]
+  return card(
+   row(h('strong','',t('任务队列|Job queue|タスクキュー')),headTag),
+   totals,
+   ...kindRows,
+   row(link('查看与筛选后台任务|View & filter jobs|タスク一覧・絞り込み','admin/jobs','outline'))
+  )
+ }
  const buildMetrics=(data:Data)=>{
   const skipMetric=new Set(['backupStatus','officeStatus','detection','targets','benchmark','profiles','recommended','applied','runtimeEffect','memorySource','benchSkipped','selectedProfile','legalBuiltinUpdates','repoSyncNotice'])
   return Object.entries(data).filter(([k])=>!skipMetric.has(k)).map(([k,v])=>{
    if(k==='poolSummary'&&v&&typeof v==='object'){
     return poolSummaryCard(v as Data)
+   }
+   if(k==='jobSummary'&&v&&typeof v==='object'){
+    return jobQueueCard(v as Data)
    }
    if(k==='pools'&&Array.isArray(v)){
     return card(
@@ -4668,10 +4761,12 @@ export function admin(key:string,signal?:AbortSignal){
      drRiskDismissed=sessionStorage.getItem('drive.admin.drRisk.hide')==='1'
     }catch{}
     const showChecklist=!checklistDismissed&&Number(data.users||0)<=1&&Number(data.files||0)===0
+    const jobSum=(data.jobSummary&&typeof data.jobSummary==='object'?data.jobSummary:null) as Data|null
+    const jobBacklog=jobSum?.backlogAlert===true||Number(jobSum?.oldestQueuedSeconds||0)>1800
     const nextAlertsSig=JSON.stringify([
      data.backup,drRiskDismissed,bs,data.lastBackup,proxyWarn,root()&&hasSetupOutcomeHint(),
      troubled.map(p=>[p.id,p.name,p.unavailableReason,p.suspendedReason,p.effectiveStatus,p.failed]),
-     data.risk?.locked||0,legalUpdates,repoNotice,showChecklist
+     data.risk?.locked||0,jobBacklog,legalUpdates,repoNotice,showChecklist
     ])
     if(!dashLoaded||nextAlertsSig!==lastAlertsSig){
      lastAlertsSig=nextAlertsSig
@@ -4808,6 +4903,12 @@ export function admin(key:string,signal?:AbortSignal){
        row(h('strong','',t('当前存在暂时锁定账号|Accounts currently locked|ロック中のアカウントがあります')),h('span','error',String(data.risk.locked))),
        link('查看审计日志|View audit log|監査ログを確認','admin/audit','outline')
       ))
+     }
+     if(jobBacklog){
+      const waitTxt=formatQueueWait(Number(jobSum?.oldestQueuedSeconds||0))
+      const backlogAlert=h('p','error snapAlert wrap',t('! 后台任务队列积压超过 30 分钟（当前最老排队：|! Background job queue backlog exceeds 30 minutes (oldest queued: |! バックグラウンドタスクの待機が30分を超えています（最長待機：')+waitTxt+t('），请前往后台任务排查。|). Inspect in Jobs.|）。タスク一覧で確認してください。'))
+      backlogAlert.role='alert'
+      banners.push(card(backlogAlert,link('前往后台任务排查|Inspect in Jobs|タスク一覧で確認','admin/jobs','outline')))
      }
      if(legalUpdates.length){
       const names=legalUpdates.map(s=>t(pages[s]||s)).join(' / ')

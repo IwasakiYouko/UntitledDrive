@@ -563,6 +563,7 @@ func (c *request) admin(p []string) any {
 			x["backupStatus"] = c.backupStatusSummary()
 			x["risk"] = c.one("select count(*) locked from login_attempts where next_at>now()")
 			x["traffic"] = c.one("select coalesce(sum(bytes),0) bytes from traffic where month=date_trunc('month',now())::date")
+			x["jobSummary"] = c.jobQueueSummary()
 			if c.role == "superadmin" {
 				x["legalBuiltinUpdates"] = c.pendingLegalBuiltinSlugs()
 				if rn := c.repoDashboardNotice(); rn != nil {
@@ -608,6 +609,45 @@ func (c *request) admin(p []string) any {
 	}
 	unavailable()
 	return nil
+}
+func (c *request) jobQueueSummary() M {
+	byKind := c.rows(`select
+		kind,
+		count(*) filter (where status='queued') queued,
+		count(*) filter (where status='running') running,
+		count(*) filter (where status='paused') paused,
+		count(*) filter (where status='done' and updated>=now()-interval '24 hours') "succeeded24h",
+		count(*) filter (where status='failed' and updated>=now()-interval '24 hours') "failed24h",
+		count(*) filter (where status='failed') failed,
+		coalesce(round((avg(greatest(extract(epoch from (updated-created))::double precision*1000.0,0.0)) filter (where status in ('done','failed') and updated>=now()-interval '24 hours'))::numeric)::bigint,0) "avgMs24h",
+		coalesce(round((percentile_cont(0.95) within group (order by greatest(extract(epoch from (updated-created))::double precision*1000.0,0.0)) filter (where status in ('done','failed') and updated>=now()-interval '24 hours'))::numeric)::bigint,0) "p95Ms24h",
+		greatest(coalesce(floor(extract(epoch from (now()-min(created) filter (where status='queued')))::double precision)::bigint,0),0) "oldestQueuedSeconds"
+	from jobs
+	group by kind
+	order by kind`)
+	var queued, running, paused, succeeded24h, failed24h, failed, oldestSec int64
+	for _, row := range byKind {
+		queued += row.n("queued")
+		running += row.n("running")
+		paused += row.n("paused")
+		succeeded24h += row.n("succeeded24h")
+		failed24h += row.n("failed24h")
+		failed += row.n("failed")
+		if age := row.n("oldestQueuedSeconds"); age > oldestSec {
+			oldestSec = age
+		}
+	}
+	return M{
+		"queued":              queued,
+		"running":             running,
+		"paused":              paused,
+		"succeeded24h":        succeeded24h,
+		"failed24h":           failed24h,
+		"failed":              failed,
+		"oldestQueuedSeconds": oldestSec,
+		"backlogAlert":        oldestSec > 1800,
+		"byKind":              byKind,
+	}
 }
 func (c *request) validateSettings(section string, v M, existing M) M {
 	if hasNewOrChangedSensitiveKey(v, existing) {

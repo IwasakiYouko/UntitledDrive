@@ -29,7 +29,17 @@ func (c *request) pools(p []string) any {
 	}
 	if p[0] == "jobs" {
 		if c.method == "GET" {
-			return list(c.enrichJobs(c.rows("select * from jobs order by created desc")))
+			where := " where true"
+			args := []any{}
+			if k := strings.TrimSpace(c.q("kind")); k != "" {
+				args = append(args, k)
+				where += fmt.Sprintf(" and kind=$%d", len(args))
+			}
+			if st := strings.TrimSpace(c.q("status")); st != "" {
+				args = append(args, st)
+				where += fmt.Sprintf(" and status=$%d", len(args))
+			}
+			return list(c.enrichJobs(c.rows("select * from jobs"+where+" order by created desc", args...)))
 		}
 		c.super()
 		s := map[string]string{"retry": "queued", "pause": "paused", "resume": "queued", "cancel": "cancelled"}[p[2]]
