@@ -899,6 +899,18 @@ func (c *request) manageUser(key, op, sub string) any {
 			default:
 				bad()
 			}
+			totpFilter := c.q("totp")
+			switch totpFilter {
+			case "", "enabled", "disabled":
+			default:
+				bad()
+			}
+			usageFilter := c.q("usage")
+			switch usageFilter {
+			case "", "normal", "high", "critical", "unlimited":
+			default:
+				bad()
+			}
 			lim := int64(50)
 			if rawLim := c.q("limit"); rawLim != "" {
 				lim = number(rawLim)
@@ -914,14 +926,27 @@ func (c *request) manageUser(key, op, sub string) any {
 				}
 			}
 			offset := (page - 1) * lim
+			cte := `with uq as (
+				select id,username,display_name,role,status,email,verified,quota,pool,preferences,link_policy,password,totp,avatar_id,
+					accepted_terms_version,accepted_terms_at,accepted_terms_lang,delete_after,status_changed_at,created,
+					(select coalesce(sum(b.size),0) from files f join versions v on v.file=f.id join blobs b on v.blob=b.id where f.owner=users.id) used,
+					coalesce(
+						(select max(seen) from sessions where uid=users.id),
+						(select max(created) from audit where actor=users.id and action='login')
+					) last_login
+				from users
+			)`
 			where := ` where ($1='' or strpos(lower(username),lower($1))>0 or strpos(lower(display_name),lower($1))>0 or strpos(lower(email),lower($1))>0)
 				and ($2='' or status=$2)
-				and ($3='' or role=$3)`
+				and ($3='' or role=$3)
+				and ($4='' or ($4='enabled' and totp<>'') or ($4='disabled' and totp=''))
+				and ($5='' or ($5='unlimited' and quota=0) or ($5='critical' and quota>0 and used::numeric*100>=quota::numeric*95) or ($5='high' and quota>0 and used::numeric*100>=quota::numeric*80) or ($5='normal' and quota>0 and used::numeric*100<quota::numeric*80))`
+			selectCols := `id,username,display_name "displayName",role,status,email,verified,quota,coalesce(pool,'') "poolId",preferences,link_policy "linkPolicyOverride",password<>'' "hasPassword",totp<>'' totp,avatar_id<>'' "hasAvatar",case when avatar_id<>'' then '/api/v1/users/'||id||'/avatar?v='||avatar_id else '' end "avatarUrl",accepted_terms_version "acceptedTermsVersion",accepted_terms_at "acceptedTermsAt",accepted_terms_lang "acceptedTermsLang",delete_after "deleteAfter",status_changed_at "statusChangedAt",created "createdAt",used,last_login "lastLoginAt"`
 			orderBy := ` order by (status='pending') desc, created desc, id asc`
 			if status == "pending" {
 				orderBy = ` order by created asc, id asc`
 			}
-			rows := c.rows("select "+userFields+" from users"+where+orderBy+" limit $4 offset $5", q, status, role, lim+1, offset)
+			rows := c.rows(cte+" select "+selectCols+" from uq"+where+orderBy+" limit $6 offset $7", q, status, role, totpFilter, usageFilter, lim+1, offset)
 			hasMore := int64(len(rows)) > lim
 			if hasMore {
 				rows = rows[:lim]
@@ -931,7 +956,7 @@ func (c *request) manageUser(key, op, sub string) any {
 				u["effectiveLinkPolicy"] = effectiveLinkPolicyForUser(linksCfg, u.s("role"), u["linkPolicyOverride"])
 			}
 			c.enrichAdminUsersPoolInfo(rows)
-			total := c.one("select count(*) n from users"+where, q, status, role).n("n")
+			total := c.one(cte+" select count(*) n from uq"+where, q, status, role, totpFilter, usageFilter).n("n")
 			pendingCount := c.one("select count(*) n from users where status='pending'").n("n")
 			pendingDeleteCount := c.one("select count(*) n from users where status='pending_delete'").n("n")
 			return M{

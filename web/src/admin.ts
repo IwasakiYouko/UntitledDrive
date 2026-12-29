@@ -2252,7 +2252,7 @@ function usersPanel(signal?:AbortSignal){
  const announce=(text:string)=>{live.textContent='';queueMicrotask(()=>{live.textContent=text})}
  const chosen=new Set<string>()
  const pageSize=20
- let q='',statusFilter='',roleFilter='',page=1,total=0,hasMore=false,pendingCount=0,pendingDeleteCount=0,reqGen=0,debounceTimer=0
+ let q='',statusFilter='',roleFilter='',totpFilter='',usageFilter='',page=1,total=0,hasMore=false,pendingCount=0,pendingDeleteCount=0,reqGen=0,debounceTimer=0
  let openUserId=''
  let pendingFocus:{uid:string;action:string}|null=null
 
@@ -2275,6 +2275,12 @@ function usersPanel(signal?:AbortSignal){
  const roleSel=select('roleFilter',{'':'全部角色|All roles|すべての権限',user:roles.user,admin:roles.admin,superadmin:roles.superadmin},'')
  roleSel.setAttribute('aria-label',t('按角色筛选|Filter by role|権限で絞り込み'))
  roleSel.onchange=()=>{roleFilter=roleSel.value;page=1;void fetchPage(true)}
+ const totpSel=select('totpFilter',{'':'全部二次验证|All 2FA states|二段階認証：すべて',enabled:'已开启二次验证|2FA enabled|二段階認証あり',disabled:'未开启二次验证|2FA not enabled|二段階認証なし'},'')
+ totpSel.setAttribute('aria-label',t('按二次验证状态筛选|Filter by two-step verification|二段階認証状態で絞り込み'))
+ totpSel.onchange=()=>{totpFilter=totpSel.value;page=1;void fetchPage(true)}
+ const usageSel=select('usageFilter',{'':'全部空间使用率|All space usage|使用率：すべて',critical:'≥ 95%（警示）|≥ 95% (critical)|95% 以上（警告）',high:'≥ 80%（偏高）|≥ 80% (high)|80% 以上（高）',normal:'< 80%（正常）|< 80% (normal)|80% 未満（通常）',unlimited:'不限配额|Unlimited quota|無制限'},'')
+ usageSel.setAttribute('aria-label',t('按空间使用率筛选|Filter by space usage|容量使用率で絞り込み'))
+ usageSel.onchange=()=>{usageFilter=usageSel.value;page=1;void fetchPage(true)}
 
  const searchInput=input('q','search','')
  searchInput.maxLength=100
@@ -2295,7 +2301,7 @@ function usersPanel(signal?:AbortSignal){
  signal?.addEventListener('abort',()=>clearTimeout(debounceTimer),{once:true})
 
  const tabsRow=h('div','row userTabs',tabAll,tabPending,tabActive,tabDisabled,tabPendingDelete)
- const filterRow=h('div','row userFilters',searchForm,roleSel)
+ const filterRow=h('div','row userFilters',searchForm,roleSel,totpSel,usageSel)
 
  const updateTabStates=()=>{
   tabPending.textContent=pendingCount>0
@@ -2573,12 +2579,16 @@ function usersPanel(signal?:AbortSignal){
    const st=String(r.status||'active')
    const statusTag=userStatusBadge(st)
    const roleTag=h('span','stateTag unknown poolTag',statusName(String(r.role||'user')))
+   const totpTag=h('span','stateTag'+(r.totp?'':' unknown')+' poolTag',r.totp?'✓ '+t('二次验证|2FA on|二段階認証あり'):'○ '+t('未开二次验证|No 2FA|二段階認証なし'))
    const isCurrentUser=activeAdminUserId===uid
    const isViewingUser=isCurrentUser&&openUserId===uid
    const curTag=h('span','stateTag currentTag','▸ '+t(isViewingUser?'正在查看|Viewing|閲覧中':'当前项|Current|選択中'))
    curTag.dataset.currentTag='1'
    curTag.hidden=!isCurrentUser
-   const quotaSummary=hint(`${t(labels.used)} ${size(r.used)} / ${t(labels.quota)} ${size(r.quota)}${r.email?' · '+String(r.email):''}${st==='pending_delete'&&r.deleteAfter?' · '+t(labels.deleteAfter)+' '+date(String(r.deleteAfter)):''}`)
+   const usedBytes=Number(r.used||0),quotaBytes=Number(r.quota||0)
+   const pctStr=quotaBytes>0?` (${Math.min(999,Math.round(usedBytes*100/quotaBytes))}%)`:''
+   const lastLoginStr=r.lastLoginAt?`${t(labels.lastLoginAt)} ${date(String(r.lastLoginAt))}`:`${t(labels.lastLoginAt)} ${t('暂无|None|なし')}`
+   const quotaSummary=hint(`${t(labels.used)} ${size(usedBytes)} / ${t(labels.quota)} ${size(quotaBytes)}${pctStr} · ${lastLoginStr}${r.email?' · '+String(r.email):''}${st==='pending_delete'&&r.deleteAfter?' · '+t(labels.deleteAfter)+' '+date(String(r.deleteAfter)):''}`)
    quotaSummary.classList.add('wrap')
    const effLp=(r.effectiveLinkPolicy&&typeof r.effectiveLinkPolicy==='object'?r.effectiveLinkPolicy:null) as Data|null
    const lpSummary=effLp?hint(formatEffectiveLinkPolicySummary(effLp)):null
@@ -2653,7 +2663,7 @@ function usersPanel(signal?:AbortSignal){
     )
    }
    more.append(summary,userIdentityBar(r,'userDetailsHead'),storageInfoBox,...(sessionsBox?[sessionsBox]:[]),facts(detailObj))
-   const headRow=h('div','row userCardHead',userAvatar(r,'userAvatar'),h('strong','wrap',uname),statusTag,roleTag,groupBadge,lpBlockedTag,lpExTag,batchTag,curTag)
+   const headRow=h('div','row userCardHead',userAvatar(r,'userAvatar'),h('strong','wrap',uname),statusTag,roleTag,totpTag,groupBadge,lpBlockedTag,lpExTag,batchTag,curTag)
    const cardEl=card(
     headRow,
     quotaSummary,
@@ -2717,6 +2727,8 @@ function usersPanel(signal?:AbortSignal){
   if(q)params.q=q
   if(statusFilter)params.status=statusFilter
   if(roleFilter)params.role=roleFilter
+  if(totpFilter)params.totp=totpFilter
+  if(usageFilter)params.usage=usageFilter
   try{
    const data=await api('/admin/users'+query(params),'GET',undefined,signal)
    if(signal?.aborted||gen!==reqGen)return
