@@ -173,3 +173,95 @@ func TestRemoteStagingFullAndSmallBufferRetryAfter(t *testing.T) {
 		t.Fatalf("small-file buffer full expected 503 busy + Retry-After>0, got %d hdr=%q body=%s", bufRes.Code, bufRes.Header().Get("Retry-After"), bufRes.Body.String())
 	}
 }
+
+func TestPoolNoSingleFitVsCapacityBoundary(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	superCookie := seedUserSession(d, "fit-sup", "superadmin", 64<<20)
+	siteCookie := seedUserSession(d, "fit-site", "user", 64<<20)
+	pinCookie := seedUserSession(d, "fit-pin", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	prevStat := statPoolFS
+	t.Cleanup(func() { statPoolFS = prevStat })
+
+	const poolB = "fit-b"
+	const poolBName = "Fit Pool SecretName"
+	d.addPool(poolB, poolBName, 4096, 1)
+	d.rows("update pools set budget=4096 where id='default'")
+
+	// Distinct filesystems: default (4096 writable, dev=301) + fit-b (4096 writable, dev=302) = 8192 combined, neither >= 6000.
+	defaultWritable := int64(1 << 20)
+	statPoolFS = func(path string) (fsStats, error) {
+		if filepath.Base(path) == poolB {
+			return fsStats{dev: 302, free: 100 << 20, rawWritable: 1 << 20}, nil
+		}
+		return fsStats{dev: 301, free: 100 << 20, rawWritable: defaultWritable}, nil
+	}
+
+	// 1. POOL-06.2: multi-pool combined writable (8192) >= 6000, no single pool fits -> 507 pool_no_single_fit, zero uploads created, zero pool leak.
+	tusSplit := callDrive("POST", "/api/upload/tus", siteCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "6000",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "split-6000.bin"}),
+	})
+	tusSplitBody := decodeJSON(t, tusSplit)
+	if tusSplit.Code != 507 || tusSplitBody.s("code") != "pool_no_single_fit" {
+		t.Fatalf("multi-pool split tus expected 507 pool_no_single_fit, got %d %s", tusSplit.Code, tusSplit.Body.String())
+	}
+	if strings.Contains(tusSplit.Body.String(), poolB) || strings.Contains(tusSplit.Body.String(), poolBName) {
+		t.Fatalf("pool_no_single_fit leaked pool identity: %s", tusSplit.Body.String())
+	}
+	if got := d.one("select count(*) n from uploads where uid='fit-site'").n("n"); got != 0 {
+		t.Fatalf("rejected pool_no_single_fit must not create upload session, got %d", got)
+	}
+
+	mpSplitBody, mpSplitCT := multipartBody(t, "", "split-6000.txt", bytes.Repeat([]byte("S"), 6000))
+	mpSplit := callDrive("POST", "/api/v1/files", siteCookie, mpSplitBody, map[string]string{"Content-Type": mpSplitCT})
+	if mpSplit.Code != 507 || decodeJSON(t, mpSplit).s("code") != "pool_no_single_fit" {
+		t.Fatalf("multi-pool split multipart expected 507 pool_no_single_fit, got %d %s", mpSplit.Code, mpSplit.Body.String())
+	}
+
+	// 2. Total combined writable (8192) < 9000 -> preserves 507 capacity.
+	tusOverAll := callDrive("POST", "/api/upload/tus", siteCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "9000",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "over-all-9000.bin"}),
+	})
+	if tusOverAll.Code != 507 || decodeJSON(t, tusOverAll).s("code") != "capacity" {
+		t.Fatalf("upload exceeding combined multi-pool writable expected 507 capacity, got %d %s", tusOverAll.Code, tusOverAll.Body.String())
+	}
+
+	// 3. Pinned single pool with allowOverflow=false stays 507 capacity (never counts unallowed default pool).
+	if r := callDrive("PATCH", "/api/v1/admin/users/fit-pin", superCookie, strings.NewReader(fmt.Sprintf(`{"poolRule":{"poolIds":[%q],"allowOverflow":false}}`, poolB)), jsonHdr); r.Code != 200 {
+		t.Fatalf("pin fit-pin to fit-b: %d %s", r.Code, r.Body.String())
+	}
+	pinBody, pinCT := multipartBody(t, "", "pin-6000.txt", bytes.Repeat([]byte("P"), 6000))
+	pinRes := callDrive("POST", "/api/v1/files", pinCookie, pinBody, map[string]string{"Content-Type": pinCT})
+	if pinRes.Code != 507 || decodeJSON(t, pinRes).s("code") != "capacity" {
+		t.Fatalf("pinned single pool without overflow expected 507 capacity, got %d %s", pinRes.Code, pinRes.Body.String())
+	}
+
+	// 4. Pinned pool with allowOverflow=true considers both fit-b and site default -> 507 pool_no_single_fit.
+	if r := callDrive("PATCH", "/api/v1/admin/users/fit-pin", superCookie, strings.NewReader(fmt.Sprintf(`{"poolRule":{"poolIds":[%q],"allowOverflow":true}}`, poolB)), jsonHdr); r.Code != 200 {
+		t.Fatalf("enable allowOverflow for fit-pin: %d %s", r.Code, r.Body.String())
+	}
+	pinOvBody, pinOvCT := multipartBody(t, "", "pin-ov-6000.txt", bytes.Repeat([]byte("O"), 6000))
+	pinOvRes := callDrive("POST", "/api/v1/files", pinCookie, pinOvBody, map[string]string{"Content-Type": pinOvCT})
+	if pinOvRes.Code != 507 || decodeJSON(t, pinOvRes).s("code") != "pool_no_single_fit" {
+		t.Fatalf("pinned pool with allowOverflow and combined 8192>=6000 expected 507 pool_no_single_fit, got %d %s", pinOvRes.Code, pinOvRes.Body.String())
+	}
+
+	// 5. Same-FS capacity group clamping: default (4096) + fit-c (4096) sharing dev=301 with rawWritable=5000 < 6000 must NOT double-count -> 507 capacity.
+	const poolC = "fit-c"
+	d.addPool(poolC, "Fit Same FS Pool", 4096, 1)
+	d.rows("update pools set status='readonly' where id=$1", poolB)
+	defaultWritable = 5000
+	sameFSRes := callDrive("POST", "/api/upload/tus", siteCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "6000",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "same-fs-6000.bin"}),
+	})
+	if sameFSRes.Code != 507 || decodeJSON(t, sameFSRes).s("code") != "capacity" {
+		t.Fatalf("same-FS clamped writable (5000<6000) expected 507 capacity, got %d %s", sameFSRes.Code, sameFSRes.Body.String())
+	}
+}

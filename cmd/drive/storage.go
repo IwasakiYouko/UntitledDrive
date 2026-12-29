@@ -804,10 +804,43 @@ func pickWeightedPool(candidates []*poolEval) string {
 	return candidates[len(candidates)-1].id
 }
 
+func combinedWritableFor(pools map[string]*poolEval, summary M) int64 {
+	groupCap := map[string]int64{}
+	if rawGroups, ok := summary["capacityGroups"].([]M); ok {
+		for _, g := range rawGroups {
+			if gid := g.s("id"); gid != "" {
+				groupCap[gid] = g.n("writable")
+			}
+		}
+	}
+	byGroup := map[string]int64{}
+	var total int64
+	for _, ev := range pools {
+		if ev == nil || !ev.hasRawLimit || ev.rawWriteLimit <= 0 {
+			continue
+		}
+		if ev.hasStorageFS && ev.capacityGroup != "" {
+			byGroup[ev.capacityGroup] += ev.rawWriteLimit
+		} else {
+			total += ev.rawWriteLimit
+		}
+	}
+	for gid, sum := range byGroup {
+		if capVal, ok := groupCap[gid]; ok && capVal < sum {
+			sum = capVal
+		}
+		if sum > 0 {
+			total += sum
+		}
+	}
+	return total
+}
+
 func (d *db) chooseForUpload(owner string, n int64, streaming bool) string {
 	d.checkPool("default", false)
-	items, _, evals := d.snapshotPools()
+	items, summary, evals := d.snapshotPools()
 	rule := d.resolvePoolRule(owner)
+	consideredCapPools := map[string]*poolEval{}
 
 	pickFrom := func(candidateIDs []string) (chosen string, sawCapacity bool, sawStagingFull bool) {
 		var candSet map[string]bool
@@ -852,6 +885,9 @@ func (d *db) chooseForUpload(owner string, n int64, streaming bool) string {
 				sawStagingFull = true
 			} else {
 				sawCapacity = true
+				if n > 0 && ev.hasRawLimit && ev.rawWriteLimit > 0 {
+					consideredCapPools[pid] = ev
+				}
 			}
 		}
 		if len(eligible) > 0 {
@@ -878,6 +914,9 @@ func (d *db) chooseForUpload(owner string, n int64, streaming bool) string {
 			failRetryAfter(503, "pool_staging_full", "服务器正在处理较多文件，请稍后重试", 30)
 		}
 		if sawCapacity {
+			if n > 0 && len(consideredCapPools) >= 2 && combinedWritableFor(consideredCapPools, summary) >= n {
+				fail(507, "pool_no_single_fit", "没有能放下这个文件的存储空间，请联系管理员；清理你的文件不一定能解决")
+			}
 			fail(507, "capacity", "存储池空间不足")
 		}
 		fail(503, "pool_unavailable", "当前没有可用的存储池")
