@@ -3,9 +3,14 @@ package main
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1562,4 +1567,347 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 	if postSubFiles["pub-sub-box/only-direct-off.txt"] != "direct-off-content" || postSubFiles["pub-sub-box/sub-ok/sub-healthy.txt"] != "sub-healthy-content" || len(postSubFiles) != 2 {
 		t.Fatalf("post-recovery pub-sub-box ZIP entries mismatch: %v", postSubFiles)
 	}
+}
+
+type shortBlobReader struct {
+	blobReader
+	remain int64
+}
+
+func (s *shortBlobReader) Read(p []byte) (int, error) {
+	if s.remain <= 0 {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > s.remain {
+		p = p[:s.remain]
+	}
+	n, err := s.blobReader.Read(p)
+	s.remain -= int64(n)
+	return n, err
+}
+
+type corruptBlobReader struct {
+	blobReader
+	flipped bool
+}
+
+func (c *corruptBlobReader) Read(p []byte) (int, error) {
+	n, err := c.blobReader.Read(p)
+	if n > 0 && !c.flipped {
+		p[0] ^= 0xff
+		c.flipped = true
+	}
+	return n, err
+}
+
+func TestPublicFolderBundleMidStreamFailuresAndAbort(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	superCookie := seedUserSession(d, "bm-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "bm-u", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	// Pool name sorts after "default" so bundle(f)'s pool-sorted manifest streams
+	// the 8 KiB file on "default" first (flushing HTTP 200 headers over TCP), then
+	// streams the second file on "zz-bm-off" mid-response.
+	const poolOff = "zz-bm-off"
+	const offName = "SecretMidStreamOfflinePool"
+	d.addPool(poolOff, offName, 0, 1)
+
+	mkDir := callDrive("POST", "/api/v1/folders", userCookie, strings.NewReader(`{"parentId":"","name":"bmid"}`), jsonHdr)
+	if mkDir.Code != 200 && mkDir.Code != 201 {
+		t.Fatalf("create bmid folder: %d %s", mkDir.Code, mkDir.Body.String())
+	}
+	dirID := decodeJSON(t, mkDir).s("id")
+
+	uploadTo := func(pid, name string, data []byte) string {
+		t.Helper()
+		if r := callDrive("PUT", "/api/v1/admin/pool-rules/user/bm-u", superCookie,
+			strings.NewReader(fmt.Sprintf(`{"poolIds":[%q],"allowOverflow":false}`, pid)), jsonHdr); r.Code != 200 {
+			t.Fatalf("pin bm-u to %s: %d %s", pid, r.Code, r.Body.String())
+		}
+		body, ct := multipartBody(t, dirID, name, data)
+		up := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+		if up.Code != 200 && up.Code != 201 {
+			t.Fatalf("upload %s on %s: %d %s", name, pid, up.Code, up.Body.String())
+		}
+		return decodeJSON(t, up).s("id")
+	}
+	payload1 := bytes.Repeat([]byte("A"), 16384)
+	payload2 := bytes.Repeat([]byte("B"), 64)
+	_ = uploadTo("default", "01-default.bin", payload1)
+	f2ID := uploadTo(poolOff, "02-second.bin", payload2)
+
+	lnkRec := callDrive("POST", "/api/v1/links", userCookie, strings.NewReader(jsonStr(M{"fileId": dirID})), jsonHdr)
+	if lnkRec.Code != 200 && lnkRec.Code != 201 {
+		t.Fatalf("create public link: %d %s", lnkRec.Code, lnkRec.Body.String())
+	}
+	lnkObj := decodeJSON(t, lnkRec)
+	linkID := lnkObj.s("id")
+	pubTok := lnkObj.s("token")
+
+	sentBytes, err := bulk.ReadFile(poolOff + "/.drive")
+	if err != nil {
+		t.Fatalf("read %s sentinel: %v", poolOff, err)
+	}
+	restoreSentinel := func() {
+		if _, statErr := bulk.Lstat(poolOff + "/.drive"); os.IsNotExist(statErr) {
+			_ = os.WriteFile(filepath.Join(bulk.Name(), poolOff, ".drive"), sentBytes, 0600)
+		}
+	}
+	t.Cleanup(restoreSentinel)
+
+	origManifestHook := beforeBundleManifestQuery
+	origFileHook := beforeBundleFileCopy
+	origOpenHook := afterBundleOpenFile
+	t.Cleanup(func() {
+		beforeBundleManifestQuery = origManifestHook
+		beforeBundleFileCopy = origFileHook
+		afterBundleOpenFile = origOpenHook
+		d.rows(`update settings set vals=vals || '{"monthlyBytes":0}'::jsonb where section='links'`)
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(serve))
+	defer srv.Close()
+	t.Setenv("DRIVE_ORIGIN", srv.URL)
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
+	assertBundleSlotsIdle := func(label string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			bundleMu.Lock()
+			a, tks := bundleActive, len(bundleTickets)
+			bundleMu.Unlock()
+			if a == 0 && tks == 0 {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		bundleMu.Lock()
+		a, tks := bundleActive, len(bundleTickets)
+		bundleMu.Unlock()
+		t.Fatalf("%s expected idle bundle slots, got active=%d tickets=%d", label, a, tks)
+	}
+
+	assertNoLeak := func(label, raw string) {
+		t.Helper()
+		for _, secret := range []string{poolOff, offName, `"pool"`, `"blob"`} {
+			if strings.Contains(raw, secret) {
+				t.Fatalf("%s leaked internal pool detail %q: %s", label, secret, raw)
+			}
+		}
+	}
+
+	// Measure baseline healthy ZIP length & verify exact bytes first.
+	baseResp, err := client.Get(srv.URL + "/api/v1/public/" + pubTok + "/download")
+	if err != nil {
+		t.Fatalf("baseline ZIP GET failed: %v", err)
+	}
+	baseZIP, err := io.ReadAll(baseResp.Body)
+	_ = baseResp.Body.Close()
+	if err != nil || baseResp.StatusCode != 200 {
+		t.Fatalf("baseline ZIP expected 200 clean EOF, got status=%d err=%v", baseResp.StatusCode, err)
+	}
+	fullZipLen := len(baseZIP)
+	if zr, zerr := zip.NewReader(bytes.NewReader(baseZIP), int64(fullZipLen)); zerr != nil || len(zr.File) != 3 {
+		t.Fatalf("baseline ZIP invalid (len=%d err=%v)", fullZipLen, zerr)
+	}
+	assertBundleSlotsIdle("baseline")
+
+	// 1. HEAD parity during non-default pool outage returns 503 pool_unavailable (not 200).
+	if err := bulk.Remove(poolOff + "/.drive"); err != nil {
+		t.Fatalf("remove sentinel for HEAD check: %v", err)
+	}
+	headRec := callDrive("HEAD", "/api/v1/public/"+pubTok+"/download", "", nil, nil)
+	if headRec.Code != 503 {
+		t.Fatalf("HEAD public folder ZIP during outage expected 503, got %d", headRec.Code)
+	}
+	restoreSentinel()
+
+	// 2. Post-preflight / pre-200 open failure: ?queue=1 issues ready ticket, then pool goes
+	//    offline before bundle(f) opens files -> HTTP 503 JSON, 0 downloads/visits charged,
+	//    SSE emitted started at claim (distinct from completion), and slot released cleanly.
+	dlBefore := d.one("select downloads from links where id=$1", linkID).n("downloads")
+	visBefore := d.one("select count(*) n from visits where link=$1 and action='download'", linkID).n("n")
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	sseReq, err := http.NewRequestWithContext(sseCtx, "GET", srv.URL+"/api/v1/public/"+pubTok+"/download?queue=1", nil)
+	if err != nil {
+		t.Fatalf("build SSE request: %v", err)
+	}
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseResp, err := client.Do(sseReq)
+	if err != nil || sseResp.StatusCode != 200 {
+		t.Fatalf("SSE preflight expected 200, got resp=%v err=%v", sseResp, err)
+	}
+	defer sseResp.Body.Close()
+
+	evCh := make(chan [2]string, 8)
+	go func() {
+		defer close(evCh)
+		sc := bufio.NewScanner(sseResp.Body)
+		var evName string
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "event:") {
+				evName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			} else if strings.HasPrefix(line, "data:") {
+				evCh <- [2]string{evName, strings.TrimSpace(strings.TrimPrefix(line, "data:"))}
+			}
+		}
+	}()
+	var ticket string
+	waitUntil := time.After(4 * time.Second)
+	for ticket == "" {
+		select {
+		case ev, ok := <-evCh:
+			if !ok {
+				t.Fatal("SSE closed before ready event")
+			}
+			if ev[0] == "ready" {
+				ticket = M(decode([]byte(ev[1])).(map[string]any)).s("ticket")
+			}
+		case <-waitUntil:
+			t.Fatal("timed out waiting for SSE ready event")
+		}
+	}
+
+	removedInManifest := false
+	beforeBundleManifestQuery = func(rid string) {
+		if rid == dirID && !removedInManifest {
+			removedInManifest = true
+			_ = bulk.Remove(poolOff + "/.drive")
+		}
+	}
+	claimResp, err := client.Get(srv.URL + "/api/v1/public/" + pubTok + "/download?bundleTicket=" + url.QueryEscape(ticket))
+	beforeBundleManifestQuery = nil
+	if err != nil {
+		t.Fatalf("post-preflight claim GET failed: %v", err)
+	}
+	claimBody, _ := io.ReadAll(claimResp.Body)
+	_ = claimResp.Body.Close()
+	if claimResp.StatusCode != 503 {
+		t.Fatalf("post-preflight pre-200 open failure expected 503 JSON, got %d %s", claimResp.StatusCode, string(claimBody))
+	}
+	assertNoLeak("post-preflight 503", string(claimBody))
+	if dlAfter := d.one("select downloads from links where id=$1", linkID).n("downloads"); dlAfter != dlBefore {
+		t.Fatalf("pre-200 503 rollback must not increment downloads (before=%d after=%d)", dlBefore, dlAfter)
+	}
+	if visAfter := d.one("select count(*) n from visits where link=$1 and action='download'", linkID).n("n"); visAfter != visBefore {
+		t.Fatalf("pre-200 503 rollback must not record download visit (before=%d after=%d)", visBefore, visAfter)
+	}
+	sawStarted := false
+	startedTimer := time.After(3 * time.Second)
+	for !sawStarted {
+		select {
+		case ev, ok := <-evCh:
+			if !ok {
+				t.Fatal("SSE closed before started event")
+			}
+			if ev[0] == "started" {
+				sawStarted = true
+			}
+		case <-startedTimer:
+			t.Fatal("timed out waiting for SSE started event on ticket claim")
+		}
+	}
+	sseCancel()
+	restoreSentinel()
+	assertBundleSlotsIdle("post-preflight 503")
+
+	assertMidStreamAbort := func(label string) {
+		t.Helper()
+		resp, err := client.Get(srv.URL + "/api/v1/public/" + pubTok + "/download")
+		if err != nil {
+			t.Fatalf("%s GET failed before headers: %v", label, err)
+		}
+		partial, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "application/zip" {
+			t.Fatalf("%s expected 200 application/zip before mid-stream failure, got %d %q", label, resp.StatusCode, resp.Header.Get("Content-Type"))
+		}
+		if readErr == nil {
+			t.Fatalf("%s expected HTTP transport abort error (no clean chunked EOF), got nil (len=%d)", label, len(partial))
+		}
+		if len(partial) == 0 {
+			t.Fatalf("%s expected partial bytes flushed before abort", label)
+		}
+		if _, zerr := zip.NewReader(bytes.NewReader(partial), int64(len(partial))); zerr == nil {
+			t.Fatalf("%s partial aborted response must NOT parse as a valid ZIP archive", label)
+		}
+		assertBundleSlotsIdle(label)
+	}
+
+	// 3. Post-200 mid-stream open failure: file #1 flushes under 200 ZIP, then pool goes offline before file #2 opens.
+	beforeBundleFileCopy = func(_ context.Context, isPublic bool, fileID string) {
+		if isPublic && fileID == f2ID {
+			_ = bulk.Remove(poolOff + "/.drive")
+		}
+	}
+	assertMidStreamAbort("post-200 mid-stream open failure")
+	beforeBundleFileCopy = nil
+	restoreSentinel()
+
+	// 4. Post-200 mid-stream true short read: file #2 yields only half its declared bytes + io.EOF.
+	afterBundleOpenFile = func(fileID string, src blobReader) blobReader {
+		if fileID == f2ID {
+			return &shortBlobReader{blobReader: src, remain: int64(len(payload2) / 2)}
+		}
+		return src
+	}
+	assertMidStreamAbort("post-200 mid-stream short read")
+	afterBundleOpenFile = nil
+
+	// 5. Post-200 mid-stream same-size byte corruption: file #2 returns same length with flipped byte (SHA-256 mismatch).
+	afterBundleOpenFile = func(fileID string, src blobReader) blobReader {
+		if fileID == f2ID {
+			return &corruptBlobReader{blobReader: src}
+		}
+		return src
+	}
+	assertMidStreamAbort("post-200 mid-stream byte corruption")
+	afterBundleOpenFile = nil
+
+	// 6. Post-200 z.Close() write failure: monthlyBytes allows file bodies through, then rejects
+	//    Central Directory / EOCD write inside z.Close().
+	usedTraffic := d.one("select coalesce(sum(bytes),0) n from traffic where owner='bm-u'").n("n")
+	capBytes := usedTraffic + int64(fullZipLen) - 30
+	d.rows(fmt.Sprintf(`update settings set vals=vals || '{"monthlyBytes":%d}'::jsonb where section='links'`, capBytes))
+	assertMidStreamAbort("post-200 z.Close write failure")
+	d.rows(`update settings set vals=vals || '{"monthlyBytes":0}'::jsonb where section='links'`)
+
+	// 7. Recovery: healthy download returns 200, clean EOF, and exact bytes for both files.
+	recResp, err := client.Get(srv.URL + "/api/v1/public/" + pubTok + "/download")
+	if err != nil {
+		t.Fatalf("recovery ZIP GET failed: %v", err)
+	}
+	recZIP, err := io.ReadAll(recResp.Body)
+	_ = recResp.Body.Close()
+	if err != nil || recResp.StatusCode != 200 {
+		t.Fatalf("recovery ZIP expected 200 clean EOF, got status=%d err=%v", recResp.StatusCode, err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(recZIP), int64(len(recZIP)))
+	if err != nil {
+		t.Fatalf("recovery ZIP invalid: %v", err)
+	}
+	gotEntries := map[string][]byte{}
+	for _, zf := range zr.File {
+		if zf.FileInfo().IsDir() {
+			continue
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			t.Fatalf("open recovery entry %s: %v", zf.Name, err)
+		}
+		data, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatalf("read recovery entry %s: %v", zf.Name, err)
+		}
+		gotEntries[zf.Name] = data
+	}
+	if len(gotEntries) != 2 || !bytes.Equal(gotEntries["bmid/01-default.bin"], payload1) || !bytes.Equal(gotEntries["bmid/02-second.bin"], payload2) {
+		t.Fatalf("recovery ZIP contents mismatch: keys=%d len1=%d len2=%d", len(gotEntries), len(gotEntries["bmid/01-default.bin"]), len(gotEntries["bmid/02-second.bin"]))
+	}
+	assertBundleSlotsIdle("recovery")
 }

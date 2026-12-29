@@ -147,7 +147,7 @@ export function downloadFolderBundle(apiPath:string,filename:string,folderName:s
     download(base+appendQueryParam(apiPath,'bundleTicket',ticket),dlName)
    }else if(ev==='started'){
     started=true;finished=true
-    statusEl.textContent=t('打包下载已开始：不支持断点续传，请保持网络稳定。|Folder ZIP download started: resuming is not supported; please keep your connection stable.|フォルダZIPダウンロードを開始しました：再開非対応のため通信を安定させてください。')
+    statusEl.textContent=t('打包下载已交由浏览器开始（不代表已完成）：不支持断点续传，请保持网络稳定；若途中中断或失败，请以浏览器下载结果为准并重新发起打包。|Folder ZIP download handed off to your browser (not yet completed): resuming is not supported; keep your connection stable. If interrupted, check your browser’s download status and start a new ZIP download.|フォルダZIPダウンロードをブラウザへ引き継ぎました（完了ではありません）：再開非対応のため通信を安定させてください。途中で中断・失敗した場合はブラウザのダウンロード状況を確認し、再度ZIPダウンロードを開始してください。')
     cancelBtn.hidden=true
     closeBtn.hidden=false
     closeBtn.focus()

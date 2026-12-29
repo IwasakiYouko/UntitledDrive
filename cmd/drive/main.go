@@ -430,6 +430,9 @@ func serve(w http.ResponseWriter, r *http.Request) {
 	}()
 	defer func() {
 		if x := recover(); x != nil {
+			if x == http.ErrAbortHandler {
+				panic(http.ErrAbortHandler)
+			}
 			for _, f := range c.rollback {
 				f()
 			}
@@ -597,10 +600,12 @@ func serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if c.after != nil {
+		defer func() {
+			if c.live != nil {
+				c.live.bill(c.live.pending)
+			}
+		}()
 		c.after()
-		if c.live != nil {
-			c.live.bill(c.live.pending)
-		}
 		return
 	}
 	if result == nil {

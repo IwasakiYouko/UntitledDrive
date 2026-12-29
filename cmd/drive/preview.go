@@ -5,10 +5,12 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"image"
 	"image/color"
 	_ "image/gif"
@@ -55,6 +57,7 @@ var (
 	bundleQueue               []*bundleWaiter
 	bundleTickets             = map[string]*bundleTicket{}
 	beforeBundleFileCopy      func(ctx context.Context, isPublic bool, fileID string)
+	afterBundleOpenFile       func(fileID string, src blobReader) blobReader
 	onBundleScanResult        func(rootID string, res bundleScanResult)
 	beforeBundleManifestQuery func(rootID string)
 )
@@ -1233,9 +1236,51 @@ func (c *request) copyBundleFile(w io.Writer, m M) (err error) {
 		}
 	}()
 	src := c.open(m)
+	if afterBundleOpenFile != nil {
+		src = afterBundleOpenFile(m.s("id"), src)
+	}
 	defer src.Close()
-	_, err = io.Copy(w, src)
-	return err
+	expectedSize := src.Size()
+	if m.has("size") && m["size"] != nil && m.s("size") != "" {
+		if want := m.n("size"); want >= 0 && want != expectedSize {
+			return io.ErrUnexpectedEOF
+		}
+	}
+	expectedHash := m.s("hash")
+	var h hash.Hash
+	dst := w
+	if expectedHash != "" {
+		h = sha256.New()
+		dst = io.MultiWriter(w, h)
+	}
+	n, err := io.Copy(dst, io.LimitReader(src, expectedSize+1))
+	if err != nil {
+		return err
+	}
+	if n != expectedSize {
+		return io.ErrUnexpectedEOF
+	}
+	if h != nil && fmt.Sprintf("%x", h.Sum(nil)) != expectedHash {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
+func (c *request) finishBundleStream(z *zip.Writer, ok bool) {
+	if ok {
+		if err := z.Close(); err != nil {
+			ok = false
+		}
+	}
+	if ok {
+		if fl, isFlusher := c.w.(http.Flusher); isFlusher {
+			fl.Flush()
+		}
+		return
+	}
+	if c.r != nil && c.r.Context().Value(http.ServerContextKey) != nil {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func (c *request) stream(f M, op string, public bool) any {
@@ -1762,6 +1807,7 @@ func (c *request) bundle(f M) any {
 		failBundleTooLarge(scan.fileCount, scan.totalBytes, maxF, maxB, scan.exceeded, scan.stoppedEarly)
 	}
 	if c.r.Method == "HEAD" {
+		c.db.checkBundleSubtreeAvailable([]string{f.s("id")})
 		c.w.Header().Set("Content-Type", "application/zip")
 		c.w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": f.s("name") + ".zip"}))
 		c.after = func() { c.w.WriteHeader(http.StatusOK) }
@@ -1877,12 +1923,7 @@ func (c *request) bundle(f M) any {
 				}
 			}
 		}
-		if ok {
-			_ = z.Close()
-		}
-		if fl, isFlusher := c.w.(http.Flusher); isFlusher {
-			fl.Flush()
-		}
+		c.finishBundleStream(z, ok)
 	}
 	return nil
 }
@@ -2010,12 +2051,7 @@ func (c *request) multiBundle(ids []string) any {
 				}
 			}
 		}
-		if ok {
-			_ = z.Close()
-		}
-		if fl, isFlusher := c.w.(http.Flusher); isFlusher {
-			fl.Flush()
-		}
+		c.finishBundleStream(z, ok)
 	}
 	return nil
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -1062,8 +1063,11 @@ func (w *liveResponse) send(buf []byte) (int, error) {
 				fl.Flush()
 			}
 		}
-		if e != nil || sent != n {
+		if e != nil {
 			return total, e
+		}
+		if sent != n {
+			return total, io.ErrShortWrite
 		}
 		buf = buf[n:]
 	}
