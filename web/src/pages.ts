@@ -618,23 +618,37 @@ export function openPageVersionModal(slug:string,version:number,initialLang:Page
  dlg.classList.add('legalModal')
  dlg.dataset.customFocus='1'
  dlg.append(row(btn('关闭并返回|Close and return|閉じて戻る',()=>dlg.close(),'end primary')))
+ let reqCtrl:AbortController|null=null
  dlg.addEventListener('close',()=>{
+  reqCtrl?.abort();reqCtrl=null
   if(trigger?.isConnected){trigger.focus({preventScroll:true});return}
   const openDialogs=document.querySelectorAll('dialog[open]')
   const topDialog=openDialogs[openDialogs.length-1]
   topDialog?.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
  },{once:true})
- body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
- void api(`/pages/${slug}/versions/${version}`).then(r=>{
-  if(!dlg.open)return
-  vData=r
-  render()
- }).catch(e=>{
-  if(dlg.open){
+ const loadVersion=async(fromRetry=false)=>{
+  reqCtrl?.abort()
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
+  body.setAttribute('aria-busy','true')
+  body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
+   const r=await api(`/pages/${slug}/versions/${version}`,'GET',undefined,ctrl.signal)
+   if(ctrl.signal.aborted||!dlg.open)return
+   vData=r
+   render()
+   if(fromRetry&&body.isConnected)body.focus({preventScroll:true})
+  }catch(e){
+   if(ctrl.signal.aborted||!dlg.open||(e instanceof DOMException&&e.name==='AbortError'))return
    body.setAttribute('aria-busy','false')
-   body.replaceChildren(h('p','error wrap',message(e)))
+   const errEl=h('p','error wrap',message(e))
+   errEl.role='alert'
+   const retryBtn=btn('重试|Retry|再試行',()=>{void loadVersion(true)},'outline')
+   body.replaceChildren(errEl,retryBtn)
+   if(fromRetry&&retryBtn.isConnected)retryBtn.focus({preventScroll:true})
   }
- })
+ }
+ void loadVersion(false)
 }
 export function legalHistorySection(slug:string,data:Data|null,getLang:()=>PageLang,signal?:AbortSignal):HTMLElement|null{
  if(slug!=='privacy'&&slug!=='terms')return null
@@ -973,6 +987,7 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
     const pic=img(info.previewUrl,opts.circular?'avatarLgImg customLogo':'avatarLgImg')
     pic.alt=info.previewAlt||t('服务端当前图像预览|Current server image preview|サーバー上の現在の画像プレビュー')
     const loadErr=h('small','error wrap')
+    loadErr.role='alert'
     loadErr.hidden=true
     pic.onerror=()=>{
      pic.hidden=true

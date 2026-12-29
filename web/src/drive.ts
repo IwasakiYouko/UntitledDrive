@@ -636,11 +636,18 @@ function destination(items:Entry[],action:string,label:string,opener?:HTMLElemen
  }
  void browse(activeRoot,false)
 }
-function openActivity(x:Entry){
+function openActivity(x:Entry,opener?:HTMLElement|null,onCloseFallback?:()=>void){
  const listBox=div(),moreBox=row()
  const dlg=modal(activityLabel,h('strong','wrap',x.name),listBox,moreBox)
  let nextBefore='',loaded=0,reqCtrl:AbortController|null=null
- dlg.addEventListener('close',()=>{reqCtrl?.abort();reqCtrl=null})
+ if(opener||onCloseFallback)dlg.dataset.customFocus='1'
+ dlg.addEventListener('close',()=>{
+  reqCtrl?.abort();reqCtrl=null
+  if((opener||onCloseFallback)&&!document.querySelector('dialog[open]')){
+   if(opener?.isConnected){opener.focus({preventScroll:true});return}
+   onCloseFallback?.()
+  }
+ },{once:true})
  const fetchPage=async(append:boolean,fromUser=false)=>{
   reqCtrl?.abort()
   const ctrl=new AbortController()
@@ -777,13 +784,29 @@ function versionDeletePrompt(name:string,vNum:number,created:string,bytes?:numbe
  if(l==='ja')return `「${name}」の履歴バージョン #${vNum}${when}${sz?`（${sz}）`:''}を完全に削除しますか？この操作は取り消せず、使用中の容量が解放されます。`
  return `确定永久删除「${name}」的历史版本 #${vNum}${when}${sz?`（${sz}）`:''} 吗？删除后无法恢复，并释放该版本占用的配额空间。`
 }
-function versions(x:Entry,opener?:HTMLElement|null,onChanged?:()=>void){
+function versionRestoredToast(vNum:number):string{
+ const l=lang()
+ if(l==='en')return `Restored version #${vNum} as the new current version`
+ if(l==='ja')return `履歴バージョン #${vNum} を新しい現在バージョンとして復元しました`
+ return `已将历史版本 #${vNum} 还原为新的当前版本`
+}
+function versionDeletedToast(vNum:number):string{
+ const l=lang()
+ if(l==='en')return `Permanently deleted version #${vNum} and freed quota`
+ if(l==='ja')return `履歴バージョン #${vNum} を完全に削除し、容量を解放しました`
+ return `已永久删除历史版本 #${vNum} 并释放配额`
+}
+function versions(x:Entry,opener?:HTMLElement|null,onChanged?:()=>void,onCloseFallback?:()=>void){
  const box=div(),d=modal(labels.versions,h('strong','wrap',x.name),box),path=filePath(x.id)+'/versions'
  const canWriteVer=x.permission!=='read'
- if(opener){
+ const restoreFocusAfterClose=()=>{
+  if(opener?.isConnected){opener.focus({preventScroll:true});return}
+  onCloseFallback?.()
+ }
+ if(opener||onCloseFallback){
   d.dataset.customFocus='1'
   d.addEventListener('close',()=>{
-   if(opener.isConnected&&!document.querySelector('dialog[open]'))opener.focus({preventScroll:true})
+   if(!document.querySelector('dialog[open]'))restoreFocusAfterClose()
   },{once:true})
  }
  void load(box,async()=>{
@@ -799,8 +822,14 @@ function versions(x:Entry,opener?:HTMLElement|null,onChanged?:()=>void){
  const when=v.createdAt?date(String(v.createdAt)):''
  const vLabel=`#${vNum}${when?' · '+when:''}`
  const cmp=versionCompareSummary(v,curVer)
- const act=(label:string,promptText:string,fn:Action,cls='',aria?:string)=>{
-  const b=btn(label,()=>ask(label,promptText,async()=>{await fn();d.close();onChanged?.();await refresh();notifySpaceAndFilesChanged()}),cls)
+ const act=(label:string,promptText:string,fn:Action,doneMsg:string,cls='',aria?:string)=>{
+  const b=btn(label,()=>ask(label,promptText,async()=>{
+   await fn()
+   d.close()
+   if(onChanged){onChanged();toast(doneMsg)}
+   else await refresh()
+   notifySpaceAndFilesChanged()
+  },restoreFocusAfterClose),cls)
   if(aria)b.setAttribute('aria-label',aria)
   return b
  }
@@ -817,8 +846,8 @@ function versions(x:Entry,opener?:HTMLElement|null,onChanged?:()=>void){
  }
  if(canWriteVer&&!v.current){
   acts.push(
-   act(restore,versionRestorePrompt(x.name,vNum,when),()=>post(pathV+'/restore'),'outline',`${t(restore)} ${vLabel}`),
-   act(remove,versionDeletePrompt(x.name,vNum,when,typeof v.size==='number'?v.size:undefined),()=>del(pathV),'danger',`${t(remove)} ${vLabel}`)
+   act(restore,versionRestorePrompt(x.name,vNum,when),()=>post(pathV+'/restore'),versionRestoredToast(vNum),'outline',`${t(restore)} ${vLabel}`),
+   act(remove,versionDeletePrompt(x.name,vNum,when,typeof v.size==='number'?v.size:undefined),()=>del(pathV),versionDeletedToast(vNum),'danger',`${t(remove)} ${vLabel}`)
   )
  }
  const head=row(
@@ -848,8 +877,21 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  type DetailBundle={detail?:Entry;versions?:Data[];versionsErr?:boolean;activities?:Data[];activitiesMore?:boolean;activitiesErr?:boolean}
  const detailCache=new Map<string,DetailBundle>()
  let detailGen=0,detailCtrl:AbortController|null=null,detailLoadingKey=''
+ let pendingPaneRetry:{section:'versions'|'activities';key:string}|null=null
+ const focusInspectorAnchor=(sec:'versions'|'activities',entryId:string)=>{
+  if(inspect&&!pane.hidden){
+   const targetBtn=pane.querySelector<HTMLElement>(`[data-pane-focus="${sec}"]`)||pane.querySelector<HTMLElement>('.end.icon')
+   if(targetBtn?.isConnected){targetBtn.focus({preventScroll:true});return}
+  }
+  focusEntry(entryId,'name',true)
+ }
+ const onVersionsUpdated=(entryId:string)=>{
+  clearDetails()
+  scheduleSilentRefresh({reason:'version',opaque:true})
+  if(inspect&&!pane.hidden&&focus?.id===entryId)renderPane()
+ }
  const detailKey=(x:Entry)=>`${x.id}:${x.versionId||''}:${x.updatedAt||''}:${x.parentId||''}:${x.name}:${x.permission||''}:${x.shareRootId||''}:${x.shareCount||0}:${x.shareNote||''}:${x.deletedAt||''}:${x.deletedByName||''}:${x.deletedByOther?1:x.deletedBySelf?2:0}`
- const clearDetails=()=>{detailGen++;detailCtrl?.abort();detailCtrl=null;detailLoadingKey='';detailCache.clear()}
+ const clearDetails=()=>{detailGen++;detailCtrl?.abort();detailCtrl=null;detailLoadingKey='';pendingPaneRetry=null;detailCache.clear()}
  const isReadOnlyDir=()=>home&&currentFolder?.permission==='read'
  const isSharedEntry=(y:Entry)=>Boolean((y.permission&&y.permission!=='owner')||y.shareRootId)
  const isSharedRoot=(y:Entry)=>Boolean(isSharedEntry(y)&&y.shareRootId&&y.id===y.shareRootId)
@@ -1147,10 +1189,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }))
  if(!home&&page!=='shared')out.push(btn('打开所在文件夹|Show folder|場所を開く',()=>x.shareRootId&&!x.parentId?go('shared'):openFolder(x.parentId)))
  if(x.kind==='file'){
-  const verBtn=btn(labels.versions,()=>versions(x,verBtn,clearDetails))
+  const verBtn=btn(labels.versions,()=>versions(x,verBtn,()=>onVersionsUpdated(x.id),()=>focusEntry(x.id,'name',true)))
   out.push(verBtn)
  }
- out.push(btn(activityLabel,()=>openActivity(x)))
+ out.push(btn(activityLabel,()=>openActivity(x,null,()=>focusEntry(x.id,'name',true))))
  }
  if(writable)out.push(danger(remove,'delete'))
  return out
@@ -1420,6 +1462,13 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    return
   }
   const prevScroll=pane.scrollTop
+  const hadDialog=Boolean(document.querySelector('dialog[open]'))
+  const activeInPane=!hadDialog&&document.activeElement instanceof HTMLElement&&pane.contains(document.activeElement)?document.activeElement:null
+  const prevPaneFocusKey=activeInPane?.dataset.paneFocus||''
+  const prevPaneRetryKey=activeInPane?.dataset.paneRetry||''
+  const prevPaneClose=Boolean(activeInPane?.classList.contains('end')&&activeInPane?.classList.contains('icon'))
+  const prevPaneAria=activeInPane?.getAttribute('aria-label')||''
+  const prevPaneText=activeInPane?.textContent||''
   const key=detailKey(target)
   const bundle=detailCache.get(key)
   const enriched=bundle?.detail
@@ -1456,7 +1505,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     h('code','hashCode',hashVal)
    )
   })():null
-  const reloadPane=()=>{detailCache.delete(key);detailLoadingKey='';loadDetail(target);renderPane()}
+  const reloadPane=(sec?:'versions'|'activities')=>{
+   pendingPaneRetry=sec?{section:sec,key}:null
+   detailCache.delete(key);detailLoadingKey='';loadDetail(target);renderPane()
+  }
   const extraSections:HTMLElement[]=[]
   if(!trash&&isSharedTarget){
    extraSections.push(buildShareInfoSection({
@@ -1480,13 +1532,18 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(!trash&&target.kind==='file'){
    const verList=bundle?.versions
    const verCount=verList?` (${verList.length})`:''
-   const allVerBtn=btn('查看全部|View all|すべて表示',()=>versions(target,allVerBtn,clearDetails),'outline end')
+   const allVerBtn=btn('查看全部|View all|すべて表示',()=>versions(target,allVerBtn,()=>onVersionsUpdated(target.id),()=>focusInspectorAnchor('versions',target.id)),'outline end')
+   allVerBtn.dataset.paneFocus='versions'
    const verHead=row(h('strong','',t(labels.versions)+verCount),allVerBtn)
    const verBody=h('div','stack detailList')
    if(isLoading){
     verBody.append(hint('加载中…|Loading…|読み込み中…'))
    }else if(bundle?.versionsErr){
-    verBody.append(row(hint('未能加载版本列表|Could not load versions|バージョン一覧を読み込めませんでした'),btn(retry,reloadPane,'outline')))
+    const verErr=h('p','error wrap',t('未能加载版本列表|Could not load versions|バージョン一覧を読み込めませんでした'))
+    verErr.role='alert'
+    const verRetry=btn(retry,()=>reloadPane('versions'),'outline')
+    verRetry.dataset.paneRetry='versions'
+    verBody.append(row(verErr,verRetry))
    }else if(!verList?.length){
     verBody.append(hint(empty))
    }else{
@@ -1508,9 +1565,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      dlBtn.setAttribute('aria-label',`${t(downloadText)} ${vLabel}`)
      const vActs:HTMLButtonElement[]=[prevBtn,dlBtn]
      if(canWriteVer&&!v.current){
-      const rstBtn=btn(restore,()=>ask(restore,versionRestorePrompt(target.name,vNum,when),async()=>{await post(baseVerPath+'/'+id(vKey)+'/restore');clearDetails();await refresh();notifySpaceAndFilesChanged()}),'outline')
+      const rstBtn=btn(restore,()=>ask(restore,versionRestorePrompt(target.name,vNum,when),async()=>{await post(baseVerPath+'/'+id(vKey)+'/restore');onVersionsUpdated(target.id);toast(versionRestoredToast(vNum));notifySpaceAndFilesChanged()},()=>focusInspectorAnchor('versions',target.id)),'outline')
       rstBtn.setAttribute('aria-label',`${t(restore)} ${vLabel}`)
-      const delBtn=btn(remove,()=>ask(remove,versionDeletePrompt(target.name,vNum,when,typeof v.size==='number'?v.size:undefined),async()=>{await del(baseVerPath+'/'+id(vKey));clearDetails();await refresh();notifySpaceAndFilesChanged()}),'danger')
+      const delBtn=btn(remove,()=>ask(remove,versionDeletePrompt(target.name,vNum,when,typeof v.size==='number'?v.size:undefined),async()=>{await del(baseVerPath+'/'+id(vKey));onVersionsUpdated(target.id);toast(versionDeletedToast(vNum));notifySpaceAndFilesChanged()},()=>focusInspectorAnchor('versions',target.id)),'danger')
       delBtn.setAttribute('aria-label',`${t(remove)} ${vLabel}`)
       vActs.push(rstBtn,delBtn)
      }
@@ -1525,12 +1582,18 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   if(!trash){
    const actList=bundle?.activities
-   const actHead=row(h('strong','',t('最近活动|Recent activity|最近のアクティビティ')),btn('查看全部|View all|すべて表示',()=>openActivity(target),'outline end'))
+   const allActBtn=btn('查看全部|View all|すべて表示',()=>openActivity(target,allActBtn,()=>focusInspectorAnchor('activities',target.id)),'outline end')
+   allActBtn.dataset.paneFocus='activities'
+   const actHead=row(h('strong','',t('最近活动|Recent activity|最近のアクティビティ')),allActBtn)
    const actBody=h('div','stack detailList')
    if(isLoading){
     actBody.append(hint('加载中…|Loading…|読み込み中…'))
    }else if(bundle?.activitiesErr){
-    actBody.append(row(hint('未能加载最近活动|Could not load recent activity|最近のアクティビティを読み込めませんでした'),btn(retry,reloadPane,'outline')))
+    const actErr=h('p','error wrap',t('未能加载最近活动|Could not load recent activity|最近のアクティビティを読み込めませんでした'))
+    actErr.role='alert'
+    const actRetry=btn(retry,()=>reloadPane('activities'),'outline')
+    actRetry.dataset.paneRetry='activities'
+    actBody.append(row(actErr,actRetry))
    }else if(!actList?.length){
     actBody.append(hint(empty))
    }else{
@@ -1555,6 +1618,23 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    ...extraSections
   )
   pane.scrollTop=prevScroll
+  if(pendingPaneRetry&&pendingPaneRetry.key!==key)pendingPaneRetry=null
+  if(!hadDialog){
+   if(pendingPaneRetry&&pendingPaneRetry.key===key&&!isLoading){
+    const sec=pendingPaneRetry.section
+    pendingPaneRetry=null
+    const targetEl=pane.querySelector<HTMLElement>(`[data-pane-retry="${sec}"]`)||pane.querySelector<HTMLElement>(`[data-pane-focus="${sec}"]`)||pane.querySelector<HTMLElement>('.end.icon')
+    targetEl?.focus({preventScroll:true})
+   }else if(activeInPane){
+    const targetEl=(prevPaneFocusKey?pane.querySelector<HTMLElement>(`[data-pane-focus="${prevPaneFocusKey}"]`):null)
+     ||(prevPaneRetryKey?(pane.querySelector<HTMLElement>(`[data-pane-retry="${prevPaneRetryKey}"]`)||pane.querySelector<HTMLElement>(`[data-pane-focus="${prevPaneRetryKey}"]`)):null)
+     ||(prevPaneClose?pane.querySelector<HTMLElement>('.end.icon'):null)
+     ||(prevPaneAria?Array.from(pane.querySelectorAll<HTMLElement>('button,a')).find(b=>b.getAttribute('aria-label')===prevPaneAria):null)
+     ||(prevPaneText?Array.from(pane.querySelectorAll<HTMLElement>('button,a')).find(b=>b.textContent===prevPaneText):null)
+     ||pane.querySelector<HTMLElement>('.end.icon')
+    targetEl?.focus({preventScroll:true})
+   }
+  }
  }
  let renderState:{shown:string[];selecting:boolean;target:Entry|undefined;heading:HTMLElement|null}={shown:[],selecting:false,target:undefined,heading:null}
  const getVirtualMetrics=()=>{

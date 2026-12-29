@@ -456,8 +456,12 @@ export function modal(label:string,...kids:Child[]){
  }
  document.body.append(d);d.showModal();return d
 }
-export function ask(label:string,details:string,action:Action){
- const d=modal(label,h('p','wrap',details),row(btn('取消|Cancel|キャンセル',()=>d.close(),'outline'),btn(label,async()=>{await action();d.close()},'danger')))
+export function ask(label:string,details:string,action:Action,afterConfirm?:()=>void){
+ let confirmed=false
+ const d=modal(label,h('p','wrap',details),row(btn('取消|Cancel|キャンセル',()=>d.close(),'outline'),btn(label,async()=>{await action();confirmed=true;if(afterConfirm)d.dataset.customFocus='1';d.close()},'danger')))
+ if(afterConfirm){
+  d.addEventListener('close',()=>{if(confirmed&&!document.querySelector('dialog[open]'))afterConfirm()},{once:true})
+ }
 }
 export function isUncertainResponse(e:unknown){
  return !(e instanceof ApiError)||e.status===502||e.status===504
@@ -564,16 +568,29 @@ export function confirmAssetAction(opts:{
  return d
 }
 export async function load(el:HTMLElement,fn:()=>Promise<Child[]>){
- el.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
- try{const kids=await fn();el.replaceChildren(...kids.filter((x):x is Node|string=>!!x))}
- catch(e){
-  el.replaceChildren(
-   h('div','error',message(e)),
-   isChunkLoadError(e)
-    ?row(btn(refreshPageLabel,()=>location.reload(),'primary'),btn(retry,()=>load(el,fn),'outline'))
-    :btn(retry,()=>load(el,fn))
-  )
+ const run=async(fromRetry=false)=>{
+  el.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
+   const kids=await fn()
+   el.replaceChildren(...kids.filter((x):x is Node|string=>!!x))
+   if(fromRetry){
+    const target=el.querySelector<HTMLElement>('button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex]:not([tabindex="-1"])')
+    target?.focus({preventScroll:true})
+   }
+  }catch(e){
+   const errEl=h('div','error',message(e))
+   errEl.role='alert'
+   const retryBtn=btn(retry,()=>void run(true),isChunkLoadError(e)?'outline':'')
+   el.replaceChildren(
+    errEl,
+    isChunkLoadError(e)
+     ?row(btn(refreshPageLabel,()=>location.reload(),'primary'),retryBtn)
+     :retryBtn
+   )
+   if(fromRetry&&retryBtn.isConnected)retryBtn.focus({preventScroll:true})
+  }
  }
+ await run(false)
 }
 const statusNames:Data={
  queued:'排队中|Queued|待機中',done:'完成|Done|完了',failed:'失败|Failed|失敗',cancelled:'已取消|Cancelled|中止済み',paused:'已暂停|Paused|一時停止',running:'进行中|Running|実行中',

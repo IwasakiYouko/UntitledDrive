@@ -178,7 +178,11 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  }else await success()
  }
  if(name===login){
- if(token==='failed')box.append(hint('快捷登录未完成，请重试或使用密码。|Sign-in failed. Retry or use your password.|外部ログインに失敗しました。再試行するかパスワードを使用してください。'))
+ if(token==='failed'){
+  const errEl=h('div','error',t('快捷登录未完成，请重试或使用密码。|Sign-in failed. Retry or use your password.|外部ログインに失敗しました。再試行するかパスワードを使用してください。'))
+  errEl.role='alert'
+  box.append(errEl)
+ }
  if(localOnly)box.append(h('p','envNotice wrap',t('当前为本地密码登录模式，已隐藏快捷登录入口；若账号已开启二次验证，输入密码后仍须完成验证。|Local password sign-in mode: third-party sign-in options are hidden. Two-step verification still applies if enabled.|ローカルパスワードログインモードです。外部ログインは非表示ですが、二段階認証が有効なアカウントでは引き続き確認が必要です。')))
  box.append(title(login),topErrorForm(login,async v=>finish(await verified('login','/login',v)),field(labels.username,user,true),password(),field('记住我|Remember me|ログイン状態を保持する',input('remember','checkbox',true))),row(state.site.emailReset&&link(forgot,'forgot'),!localOnly&&state.site.emailLogin&&link(otp,'code'),state.site.registration&&link(reg,'register')))
  if(!localOnly){
@@ -573,10 +577,12 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
    if(signal?.aborted)return []
    const errTitle=title('无法继续首次登录注册|Unable to continue first-time registration|初回登録を続行できません')
    errTitle.tabIndex=-1
+   const errEl=h('div','error',message(e))
+   errEl.role='alert'
    queueMicrotask(()=>{if(errTitle.isConnected)errTitle.focus({preventScroll:true})})
    return [
     errTitle,
-    hint(message(e)),
+    errEl,
     row(link(login,'login','primary'))
    ]
   }
