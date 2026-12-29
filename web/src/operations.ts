@@ -813,12 +813,18 @@ export function backups(signal?:AbortSignal){
  summary.setAttribute('role','status')
  summary.setAttribute('aria-live','polite')
  let activeFilters:Data={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,disposed=false
- signal?.addEventListener('abort',()=>{disposed=true;reqSeq++},{once:true})
+ let reqCtrl:AbortController|null=null
+ let policyCtrl:AbortController|null=null
+ signal?.addEventListener('abort',()=>{disposed=true;reqSeq++;reqCtrl?.abort();reqCtrl=null;policyCtrl?.abort();policyCtrl=null},{once:true})
 
  const loadAuditPolicy=(refocus=false)=>{
+  if(disposed)return
+  policyCtrl?.abort()
+  const ctrl=new AbortController()
+  policyCtrl=ctrl
   void load(policyHost,async()=>{
-   const res=await api('/admin/settings/audit','GET',undefined,signal)
-   if(disposed)return []
+   const res=await api('/admin/settings/audit','GET',undefined,ctrl.signal)
+   if(disposed||ctrl.signal.aborted)return []
    const version=Number(res.version||1)
    const vals=(res.values&&typeof res.values==='object'?res.values:{}) as Data
    const curDays=Number(vals.retentionDays||365)
@@ -851,10 +857,10 @@ export function backups(signal?:AbortSignal){
    const heading=title('审计日志保留与隐私策略|Audit retention & privacy policy|監査ログの保持・プライバシー設定')
    heading.tabIndex=-1
    if(refocus){
-    queueMicrotask(()=>{if(!disposed&&!document.querySelector('dialog[open]')&&heading.isConnected)heading.focus({preventScroll:true})})
+    queueMicrotask(()=>{if(!disposed&&!ctrl.signal.aborted&&!document.querySelector('dialog[open]')&&heading.isConnected)heading.focus({preventScroll:true})})
    }
    return [card(heading,f)]
-  })
+  },ctrl.signal)
  }
 
  const moreBtn=btn('加载更多|Load more|さらに読み込む',()=>void loadPage(true),'outline')
@@ -892,8 +898,9 @@ export function backups(signal?:AbortSignal){
 
  let refreshBtnRef:HTMLButtonElement|null=null
  let resetBtnRef:HTMLButtonElement|null=null
- const render=()=>{
+ const render=(restoreFocus=false)=>{
   const hadFocusInTable=table.contains(document.activeElement)
+  const canFocus=restoreFocus&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||table.contains(document.activeElement))
   const filterCount=Object.keys(activeFilters).length
   const filterSuffix=filterCount>0?` · ${t('已启用筛选|Active filters|絞り込み中')} ${filterCount}`:''
   summary.textContent=t('已加载审计记录|Loaded audit records|読み込み済み監査ログ')+' · '+items.length+(hasMore?'+':'')+filterSuffix
@@ -939,33 +946,45 @@ export function backups(signal?:AbortSignal){
    })
    return card(row(h('strong','wrap',String(r.action||'')),resTag,h('span','end muted',whenText)),metaRow,details)
   }):[card(hint(filterCount>0?'当前筛选条件下暂无匹配的审计记录。|No audit records match the current filters.|現在の絞り込み条件に一致する監査ログはありません。':empty))]))
-  if(hadFocusInTable&&!document.querySelector('dialog[open]')){
+  if((hadFocusInTable||canFocus)&&!document.querySelector('dialog[open]')){
    ;(table.querySelector<HTMLElement>('summary,button:not(:disabled)')||resetBtnRef||refreshBtnRef)?.focus({preventScroll:true})
   }
  }
 
- const loadPage=async(append:boolean)=>{
+ const loadPage=async(append:boolean,fromRetry=false)=>{
   if(disposed||(append&&(loadingMore||!hasMore||!nextBefore)))return
   const seq=++reqSeq
+  reqCtrl?.abort()
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
   if(append){loadingMore=true;moreBtn.disabled=true}
-  else table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  else{loadingMore=false;moreBtn.disabled=false;table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))}
   try{
    const params:Record<string,string>={...activeFilters,limit:'50'}
    if(append)params.before=nextBefore
-   const res=await api('/admin/audit'+query(params),'GET',undefined,signal)
-   if(disposed||seq!==reqSeq)return
+   const res=await api('/admin/audit'+query(params),'GET',undefined,ctrl.signal)
+   if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
    const rows:Data[]=Array.isArray(res.items)?res.items:[]
    items=append?[...items,...rows]:rows
    hasMore=res.hasMore===true
    nextBefore=String(res.nextBefore||'')
    loadingMore=false
-   render()
+   render(fromRetry)
   }catch(e){
-   if(disposed||seq!==reqSeq)return
+   if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
    loadingMore=false
    moreBtn.disabled=false
-   if(!append)table.replaceChildren(h('div','error',message(e)),btn('重试|Retry|再試行',()=>void loadPage(false)))
-   else fail(e)
+   if(!append){
+    const errEl=h('div','error',message(e))
+    errEl.setAttribute('role','alert')
+    const retryBtn=btn('重试|Retry|再試行',()=>void loadPage(false,true),'outline')
+    table.replaceChildren(errEl,retryBtn)
+    if(fromRetry&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||table.contains(document.activeElement))){
+     retryBtn.focus({preventScroll:true})
+    }
+   }else fail(e)
+  }finally{
+   if(reqCtrl===ctrl)reqCtrl=null
   }
  }
 
@@ -1031,10 +1050,11 @@ export function adminVisits(signal?:AbortSignal){
  summary.setAttribute('role','status')
  summary.setAttribute('aria-live','polite')
  let activeFilters:Data={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,disposed=false
+ let reqCtrl:AbortController|null=null
  let latestPeak:Data|null=null,latestGeoStatus:Data|null=null,latestGeoSummary:Data[]=[]
  let refreshBtnRef:HTMLButtonElement|null=null
  let resetBtnRef:HTMLButtonElement|null=null
- signal?.addEventListener('abort',()=>{disposed=true;reqSeq++},{once:true})
+ signal?.addEventListener('abort',()=>{disposed=true;reqSeq++;reqCtrl?.abort();reqCtrl=null},{once:true})
  const moreBtn=btn('加载更多|Load more|さらに読み込む',()=>void loadPage(true),'outline')
  moreBtn.hidden=true
  pager.append(moreBtn)
@@ -1080,8 +1100,9 @@ export function adminVisits(signal?:AbortSignal){
 
   insightsHost.replaceChildren(card(peakBlock,geoBlock))
  }
- const render=()=>{
+ const render=(restoreFocus=false)=>{
   const hadFocusInTable=table.contains(document.activeElement)
+  const canFocus=restoreFocus&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||table.contains(document.activeElement))
   renderInsights()
   summary.textContent=t('已加载访问记录|Loaded visit records|読み込み済みアクセス記録')+' · '+items.length+(hasMore?'+':'')
   moreBtn.hidden=!hasMore
@@ -1090,20 +1111,23 @@ export function adminVisits(signal?:AbortSignal){
    row(h('strong','wrap',statusName(String(r.action||''))+(r.fileName?' · '+String(r.fileName):'')),hint(date(r.createdAt))),
    facts({linkId:r.linkId,fileId:r.fileId||undefined,fileName:r.fileName||undefined,ownerId:r.ownerId||undefined,ownerUsername:r.ownerUsername||undefined,ip:r.ip||'—',region:String(r.region||'unknown'),agent:r.agent||'—'})
   )):[hint(empty)]))
-  if(hadFocusInTable&&!document.querySelector('dialog[open]')){
+  if((hadFocusInTable||canFocus)&&!document.querySelector('dialog[open]')){
    ;(resetBtnRef||refreshBtnRef)?.focus({preventScroll:true})
   }
  }
- const loadPage=async(append:boolean)=>{
+ const loadPage=async(append:boolean,fromRetry=false)=>{
   if(disposed||(append&&(loadingMore||!hasMore||!nextBefore)))return
   const seq=++reqSeq
+  reqCtrl?.abort()
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
   if(append){loadingMore=true;moreBtn.disabled=true}
-  else table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  else{loadingMore=false;moreBtn.disabled=false;table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))}
   try{
    const params:Data={...activeFilters,limit:50}
    if(append)params.before=nextBefore
-   const res=await api('/admin/visits'+query(params),'GET',undefined,signal)
-   if(disposed||seq!==reqSeq)return
+   const res=await api('/admin/visits'+query(params),'GET',undefined,ctrl.signal)
+   if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
    const pageRows:Data[]=Array.isArray(res.items)?res.items:[]
    items=append?[...items,...pageRows]:pageRows
    hasMore=res.hasMore===true
@@ -1114,13 +1138,22 @@ export function adminVisits(signal?:AbortSignal){
     latestGeoSummary=Array.isArray(res.geoSummary)?res.geoSummary:[]
    }
    loadingMore=false
-   render()
+   render(fromRetry)
   }catch(e){
-   if(disposed||seq!==reqSeq)return
+   if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
    loadingMore=false
    moreBtn.disabled=false
-   if(!append)table.replaceChildren(h('div','error',message(e)),btn('重试|Retry|再試行',()=>void loadPage(false)))
-   else fail(e)
+   if(!append){
+    const errEl=h('div','error',message(e))
+    errEl.setAttribute('role','alert')
+    const retryBtn=btn('重试|Retry|再試行',()=>void loadPage(false,true),'outline')
+    table.replaceChildren(errEl,retryBtn)
+    if(fromRetry&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||table.contains(document.activeElement))){
+     retryBtn.focus({preventScroll:true})
+    }
+   }else fail(e)
+  }finally{
+   if(reqCtrl===ctrl)reqCtrl=null
   }
  }
  const actionChoices:Data={'':'全部|All|すべて',view:'打开分享|Opened|閲覧',preview:'预览|Preview|プレビュー',playback:'播放|Playback|再生',download:'下载|Download|ダウンロード',password_failed:'密码错误|Wrong password|パスワード誤り'}
@@ -1271,14 +1304,18 @@ export function smtpPanel(signal?:AbortSignal){
  const statusHost=div(),logsTable=div(),logsSummary=hint(''),logsPager=row()
  logsSummary.setAttribute('role','status')
  logsSummary.setAttribute('aria-live','polite')
- let activeFilters:Record<string,string>={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,disposed=false
+ let activeFilters:Record<string,string>={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,statusSeq=0,loadingMore=false,disposed=false
+ let reqCtrl:AbortController|null=null
+ let statusCtrl:AbortController|null=null
  let lastTestFeedback:{ok:boolean;msg:string}|null=null
  let refreshLogsBtnRef:HTMLButtonElement|null=null
  let resetLogsBtnRef:HTMLButtonElement|null=null
- signal?.addEventListener('abort',()=>{disposed=true;reqSeq++},{once:true})
+ signal?.addEventListener('abort',()=>{disposed=true;reqSeq++;statusSeq++;reqCtrl?.abort();reqCtrl=null;statusCtrl?.abort();statusCtrl=null},{once:true})
 
  const restoreSmtpFocus=(focusKey?:'send'|'refresh')=>{
   if(!focusKey||disposed||!statusHost.isConnected||document.querySelector('dialog[open]'))return
+  const active=document.activeElement
+  if(active&&active!==document.body&&active.isConnected&&!statusHost.contains(active))return
   const target=statusHost.querySelector<HTMLElement>(`[data-smtp-focus="${focusKey}"]:not(:disabled)`)
    ||statusHost.querySelector<HTMLElement>('[data-smtp-focus]:not(:disabled),button:not(:disabled)')
   if(target?.isConnected)target.focus({preventScroll:true})
@@ -1411,17 +1448,32 @@ export function smtpPanel(signal?:AbortSignal){
   if(focusKey)queueMicrotask(()=>restoreSmtpFocus(focusKey))
  }
 
- const loadStatus=async(focusKey?:'send'|'refresh')=>{
+ const loadStatus=async(focusKey?:'send'|'refresh',fromRetry=false)=>{
+  if(disposed)return
+  const seq=++statusSeq
+  statusCtrl?.abort()
+  const ctrl=new AbortController()
+  statusCtrl=ctrl
   try{
-   const res=await api('/admin/settings/smtp','GET',undefined,signal)
-   if(disposed)return
+   const res=await api('/admin/settings/smtp','GET',undefined,ctrl.signal)
+   if(disposed||ctrl.signal.aborted||seq!==statusSeq)return
    const st=(res.smtpStatus&&typeof res.smtpStatus==='object'?res.smtpStatus:{}) as Data
    renderStatus(st,focusKey)
   }catch(e){
-   if(disposed)return
-   const retryBtn=btn('重试|Retry|再試行',()=>void loadStatus('refresh'),'outline')
-   statusHost.replaceChildren(card(h('div','error',message(e)),retryBtn))
-   if(focusKey)queueMicrotask(()=>{if(retryBtn.isConnected&&!document.querySelector('dialog[open]'))retryBtn.focus({preventScroll:true})})
+   if(disposed||ctrl.signal.aborted||seq!==statusSeq)return
+   const errEl=h('div','error',message(e))
+   errEl.setAttribute('role','alert')
+   const retryBtn=btn('重试|Retry|再試行',()=>void loadStatus('refresh',true),'outline')
+   statusHost.replaceChildren(card(errEl,retryBtn))
+   if((focusKey||fromRetry)&&!document.querySelector('dialog[open]')){
+    queueMicrotask(()=>{
+     if(!disposed&&seq===statusSeq&&retryBtn.isConnected&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||statusHost.contains(document.activeElement))){
+      retryBtn.focus({preventScroll:true})
+     }
+    })
+   }
+  }finally{
+   if(statusCtrl===ctrl)statusCtrl=null
   }
  }
 
@@ -1429,8 +1481,9 @@ export function smtpPanel(signal?:AbortSignal){
  moreBtn.hidden=true
  logsPager.append(moreBtn)
 
- const renderLogs=()=>{
+ const renderLogs=(restoreFocus=false)=>{
   const hadFocusInLogs=logsTable.contains(document.activeElement)
+  const canFocus=restoreFocus&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||logsTable.contains(document.activeElement))
   logsSummary.textContent=t('已加载发送记录|Loaded send logs|読み込み済み送信履歴')+' · '+items.length+(hasMore?'+':'')
   moreBtn.hidden=!hasMore
   moreBtn.disabled=loadingMore
@@ -1451,33 +1504,45 @@ export function smtpPanel(signal?:AbortSignal){
     meta
    )
   }):[card(hint(empty))]))
-  if(hadFocusInLogs&&!document.querySelector('dialog[open]')){
+  if((hadFocusInLogs||canFocus)&&!document.querySelector('dialog[open]')){
    ;(resetLogsBtnRef||refreshLogsBtnRef)?.focus({preventScroll:true})
   }
  }
 
- const loadLogs=async(append:boolean)=>{
+ const loadLogs=async(append:boolean,fromRetry=false)=>{
   if(disposed||(append&&(loadingMore||!hasMore||!nextBefore)))return
   const seq=++reqSeq
+  reqCtrl?.abort()
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
   if(append){loadingMore=true;moreBtn.disabled=true}
-  else logsTable.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  else{loadingMore=false;moreBtn.disabled=false;logsTable.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))}
   try{
    const params:Record<string,string>={...activeFilters,limit:'50'}
    if(append)params.before=nextBefore
-   const res=await api('/admin/smtp/logs'+query(params),'GET',undefined,signal)
-   if(disposed||seq!==reqSeq)return
+   const res=await api('/admin/smtp/logs'+query(params),'GET',undefined,ctrl.signal)
+   if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
    const rows:Data[]=Array.isArray(res.items)?res.items:[]
    items=append?[...items,...rows]:rows
    hasMore=res.hasMore===true
    nextBefore=String(res.nextBefore||'')
    loadingMore=false
-   renderLogs()
+   renderLogs(fromRetry)
   }catch(e){
-   if(disposed||seq!==reqSeq)return
+   if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
    loadingMore=false
    moreBtn.disabled=false
-   if(!append)logsTable.replaceChildren(h('div','error',message(e)),btn('重试|Retry|再試行',()=>void loadLogs(false),'outline'))
-   else fail(e)
+   if(!append){
+    const errEl=h('div','error',message(e))
+    errEl.setAttribute('role','alert')
+    const retryBtn=btn('重试|Retry|再試行',()=>void loadLogs(false,true),'outline')
+    logsTable.replaceChildren(errEl,retryBtn)
+    if(fromRetry&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||logsTable.contains(document.activeElement))){
+     retryBtn.focus({preventScroll:true})
+    }
+   }else fail(e)
+  }finally{
+   if(reqCtrl===ctrl)reqCtrl=null
   }
  }
 
@@ -1533,21 +1598,32 @@ export function transfers(poolId=''){
  summary.setAttribute('role','status')
  summary.setAttribute('aria-live','polite')
  filter.setAttribute('aria-label',t('按传输状态筛选|Filter transfers by status|転送ステータスで絞り込み'))
- const ctrl=new AbortController()
- const update=()=>load(results,async()=>{
-  const res=await api('/admin/transfers'+query({poolId}),'GET',undefined,ctrl.signal)
-  const items:Data[]=Array.isArray(res?.items)?res.items:[]
-  const rows=items.filter(x=>!filter.value||x.status===filter.value)
-  const over24=rows.filter(x=>x.failedOver24h===true).length
-  summary.textContent=`${t('已加载传输记录|Loaded transfer records|読み込み済み転送記録')} · ${rows.length}`+(over24>0?` · ${t('失败状态超 24 小时（按最近失败更新）|Failed >24h (last failed update)|失敗状態24時間超（最終失敗更新基準）')} ${over24}`:'')
-  return rows.length?rows.map(r=>card(
-   r.failedOver24h===true?h('span','stateTag bad','! '+t('失败状态超 24 小时（按最近失败更新，待转存保留未删）|Failed >24h (since last failed update; staged data kept)|失敗状態24時間超（最終失敗更新基準・一時データ保持）')):null,
-   facts(r)
-  )):[hint(empty)]
- })
+ let reqSeq=0
+ let reqCtrl:AbortController|null=null
+ let closed=false
+ const update=()=>{
+  if(closed)return
+  const seq=++reqSeq
+  reqCtrl?.abort()
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
+  const wantStatus=filter.value
+  void load(results,async()=>{
+   const res=await api('/admin/transfers'+query({poolId}),'GET',undefined,ctrl.signal)
+   if(closed||ctrl.signal.aborted||seq!==reqSeq)return []
+   const items:Data[]=Array.isArray(res?.items)?res.items:[]
+   const rows=items.filter(x=>!wantStatus||x.status===wantStatus)
+   const over24=rows.filter(x=>x.failedOver24h===true).length
+   summary.textContent=`${t('已加载传输记录|Loaded transfer records|読み込み済み転送記録')} · ${rows.length}`+(over24>0?` · ${t('失败状态超 24 小时（按最近失败更新）|Failed >24h (last failed update)|失敗状態24時間超（最終失敗更新基準）')} ${over24}`:'')
+   return rows.length?rows.map(r=>card(
+    r.failedOver24h===true?h('span','stateTag bad','! '+t('失败状态超 24 小时（按最近失败更新，待转存保留未删）|Failed >24h (since last failed update; staged data kept)|失敗状態24時間超（最終失敗更新基準・一時データ保持）')):null,
+    facts(r)
+   )):[hint(empty)]
+  },ctrl.signal)
+ }
  filter.onchange=update
  const d=modal(transfersLabel,hint('按最近更新显示最多 500 条。|Up to 500 latest updates.|最新500件を表示します。'),row(filter,btn('刷新|Refresh|更新',update,'outline')),summary,results)
- d.addEventListener('close',()=>ctrl.abort(),{once:true})
+ d.addEventListener('close',()=>{closed=true;reqSeq++;reqCtrl?.abort();reqCtrl=null},{once:true})
  d.append(row(btn(closeText,()=>d.close(),'end outline')))
  void update()
 }

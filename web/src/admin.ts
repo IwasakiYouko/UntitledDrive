@@ -1185,7 +1185,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  const box=div()
  const path='/admin/settings/'+key
  void load(box,async()=>{
- const res=await api(path)
+ const res=await api(path,'GET',undefined,signal)
  if(signal?.aborted)return []
  const {version,values}=res
  const bs=(key==='backup'&&res.backupStatus&&typeof res.backupStatus==='object'?res.backupStatus:null) as Data|null
@@ -1757,7 +1757,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
   })
  }
  return [card(secHeading,...topNotices,f),providersExtra,captcha?.checks]
- })
+ },signal)
  return box
 }
 function userStatusBadge(stRaw:unknown){
@@ -1895,13 +1895,20 @@ function buildPoolCheckboxes(pools:Data[],selectedIds:string[],disabled:boolean)
 }
 function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknown}){
  const host=div()
+ let reloadCtrl:AbortController|null=null
+ signal?.addEventListener('abort',()=>{reloadCtrl?.abort();reloadCtrl=null},{once:true})
  const reload=(focusHeading=false)=>{
+  if(signal?.aborted)return
+  reloadCtrl?.abort()
+  const reqCtrl=new AbortController()
+  reloadCtrl=reqCtrl
+  const reqSignal=reqCtrl.signal
   void load(host,async()=>{
    const [rulesData,groupsData]=await Promise.all([
-    api('/admin/pool-rules','GET',undefined,signal),
-    api('/admin/groups','GET',undefined,signal)
+    api('/admin/pool-rules','GET',undefined,reqSignal),
+    api('/admin/groups','GET',undefined,reqSignal)
    ])
-   if(signal?.aborted)return []
+   if(reqSignal.aborted||signal?.aborted)return []
    const canEdit=Boolean(rulesData?.canEdit===true&&root())
    const poolsList:Data[]=Array.isArray(rulesData?.pools)?rulesData.pools:[]
    const siteRule=(rulesData?.site&&typeof rulesData.site==='object'?rulesData.site:{poolIds:[],poolNames:[]}) as Data
@@ -1913,7 +1920,7 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
    const rulesHeading=h('h3','',t('用户组与存储池分配规则|Storage user groups & pool routing rules|保存先ユーザーグループと割り当てルール'))
    rulesHeading.tabIndex=-1
    rulesHeading.dataset.poolRulesHeading='1'
-   if(focusHeading)queueMicrotask(()=>{if(rulesHeading.isConnected&&!document.querySelector('dialog[open]'))rulesHeading.focus({preventScroll:true})})
+   if(focusHeading)queueMicrotask(()=>{if(!reqSignal.aborted&&!signal?.aborted&&rulesHeading.isConnected&&!document.querySelector('dialog[open]'))rulesHeading.focus({preventScroll:true})})
    const introCard=card(
     row(rulesHeading,!canEdit&&h('span','stateTag unknown',t('只读查看|Read-only|閲覧のみ'))),
     hint('新上传文件的落盘优先级：用户指定 > 用户组指定 > 全站默认（以文件所有者为准，共享文件夹中由他人上传的文件同样遵循所有者规则）；档内剔除只读、不可用或容量不足的池后按权重选择（默认自动按当前可写容量）。|New uploads follow strict precedence: User rule > Group rule > Site default (evaluated by file owner, including uploads by others into shared folders). Unwritable or full pools are excluded and remaining pools in the matched tier are selected by weight (defaulting to current writable capacity).|新規アップロードは「ユーザー指定 > グループ指定 > サイト既定」の優先順（共有フォルダでも所有者基準）で保存先を選びます。書き込み不可・容量不足のプールを除き重み（既定は現在の書き込み可能容量）に応じて振り分けます。'),
@@ -2126,13 +2133,17 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
    )
 
    return [introCard,siteCard,groupsCard,userRulesCard]
-  })
+  },reqSignal)
  }
  reload()
  return host
 }
 function openPoolRulesModal(signal?:AbortSignal,onChanged?:()=>unknown){
- const d=modal('存储用户组与分配规则|Storage groups & pool rules|保存先グループと割り当てルール',poolRulesAndGroupsCard(signal,{onChanged}))
+ const ctrl=new AbortController()
+ const onParentAbort=()=>ctrl.abort()
+ signal?.addEventListener('abort',onParentAbort,{once:true})
+ const d=modal('存储用户组与分配规则|Storage groups & pool rules|保存先グループと割り当てルール',poolRulesAndGroupsCard(ctrl.signal,{onChanged}))
+ d.addEventListener('close',()=>{signal?.removeEventListener('abort',onParentAbort);ctrl.abort()},{once:true})
  d.append(row(btn(closeText,()=>d.close(),'end outline')))
  return d
 }
@@ -2397,6 +2408,9 @@ function usersPanel(signal?:AbortSignal){
  const chosen=new Set<string>()
  const pageSize=20
  let q='',statusFilter='',roleFilter='',totpFilter='',usageFilter='',page=1,total=0,hasMore=false,pendingCount=0,pendingDeleteCount=0,reqGen=0,debounceTimer=0
+ let reqCtrl:AbortController|null=null
+ const rowCtrls=new Set<AbortController>()
+ const abortRowCtrls=()=>{for(const c of rowCtrls)c.abort();rowCtrls.clear()}
  let openUserId=''
  let pendingFocus:{uid:string;action:string}|null=null
 
@@ -2411,20 +2425,26 @@ function usersPanel(signal?:AbortSignal){
  ops.append(btn('存储用户组与规则|Storage groups & rules|保存先グループとルール',()=>openPoolRulesModal(signal,()=>fetchPage(false)),'outline'))
  ops.append(btn(add,()=>editUser(undefined,createdId=>{if(createdId)scheduleRestoreFocus(createdId,'summary');return fetchPage(false)}),'primary'),link(adminPages.invites,'admin/invites','outline'))
 
- const tabAll=btn('全部|All|すべて',()=>{if(statusFilter!==''){statusFilter='';page=1;void fetchPage(true)}},'outline')
- const tabPending=btn('待审核|Pending|承認待ち',()=>{if(statusFilter!=='pending'){statusFilter='pending';page=1;void fetchPage(true)}},'outline')
- const tabActive=btn('正常|Active|有効',()=>{if(statusFilter!=='active'){statusFilter='active';page=1;void fetchPage(true)}},'outline')
- const tabDisabled=btn('已停用|Disabled|無効',()=>{if(statusFilter!=='disabled'){statusFilter='disabled';page=1;void fetchPage(true)}},'outline')
- const tabPendingDelete=btn('待删除|Pending deletion|削除待ち',()=>{if(statusFilter!=='pending_delete'){statusFilter='pending_delete';page=1;void fetchPage(true)}},'outline')
+ const switchFilter=(resetPage=true)=>{
+  clearTimeout(debounceTimer)
+  if(resetPage)page=1
+  updateTabStates()
+  void fetchPage(true)
+ }
+ const tabAll=btn('全部|All|すべて',()=>{if(statusFilter!==''){statusFilter='';switchFilter(true)}},'outline')
+ const tabPending=btn('待审核|Pending|承認待ち',()=>{if(statusFilter!=='pending'){statusFilter='pending';switchFilter(true)}},'outline')
+ const tabActive=btn('正常|Active|有効',()=>{if(statusFilter!=='active'){statusFilter='active';switchFilter(true)}},'outline')
+ const tabDisabled=btn('已停用|Disabled|無効',()=>{if(statusFilter!=='disabled'){statusFilter='disabled';switchFilter(true)}},'outline')
+ const tabPendingDelete=btn('待删除|Pending deletion|削除待ち',()=>{if(statusFilter!=='pending_delete'){statusFilter='pending_delete';switchFilter(true)}},'outline')
  const roleSel=select('roleFilter',{'':'全部角色|All roles|すべての権限',user:roles.user,admin:roles.admin,superadmin:roles.superadmin},'')
  roleSel.setAttribute('aria-label',t('按角色筛选|Filter by role|権限で絞り込み'))
- roleSel.onchange=()=>{roleFilter=roleSel.value;page=1;void fetchPage(true)}
+ roleSel.onchange=()=>{roleFilter=roleSel.value;switchFilter(true)}
  const totpSel=select('totpFilter',{'':'全部二次验证|All 2FA states|二段階認証：すべて',enabled:'已开启二次验证|2FA enabled|二段階認証あり',disabled:'未开启二次验证|2FA not enabled|二段階認証なし'},'')
  totpSel.setAttribute('aria-label',t('按二次验证状态筛选|Filter by two-step verification|二段階認証状態で絞り込み'))
- totpSel.onchange=()=>{totpFilter=totpSel.value;page=1;void fetchPage(true)}
+ totpSel.onchange=()=>{totpFilter=totpSel.value;switchFilter(true)}
  const usageSel=select('usageFilter',{'':'全部空间使用率|All space usage|使用率：すべて',critical:'≥ 95%（警示）|≥ 95% (critical)|95% 以上（警告）',high:'≥ 80%（偏高）|≥ 80% (high)|80% 以上（高）',normal:'< 80%（正常）|< 80% (normal)|80% 未満（通常）',unlimited:'不限配额|Unlimited quota|無制限'},'')
  usageSel.setAttribute('aria-label',t('按空间使用率筛选|Filter by space usage|容量使用率で絞り込み'))
- usageSel.onchange=()=>{usageFilter=usageSel.value;page=1;void fetchPage(true)}
+ usageSel.onchange=()=>{usageFilter=usageSel.value;switchFilter(true)}
 
  const searchInput=input('q','search','')
  searchInput.maxLength=100
@@ -2448,7 +2468,7 @@ function usersPanel(signal?:AbortSignal){
  },{signal})
  const searchForm=h('form','row userSearchForm',searchInput,btn('搜索|Search|検索',runSearch,'outline'))
  searchForm.onsubmit=ev=>{ev.preventDefault();if(searchIme.guard())return;runSearch()}
- signal?.addEventListener('abort',()=>clearTimeout(debounceTimer),{once:true})
+ signal?.addEventListener('abort',()=>{clearTimeout(debounceTimer);reqGen++;reqCtrl?.abort();reqCtrl=null;abortRowCtrls()},{once:true})
 
  const tabsRow=h('div','row userTabs',tabAll,tabPending,tabActive,tabDisabled,tabPendingDelete)
  const filterRow=h('div','row userFilters',searchForm,roleSel,totpSel,usageSel)
@@ -2527,9 +2547,9 @@ function usersPanel(signal?:AbortSignal){
 
  const renderPager=()=>{
   const totalPages=Math.max(1,Math.ceil(total/pageSize))
-  const prevBtn=btn('上一页|Previous|前のページ',()=>{if(page>1){page--;void fetchPage(true)}},'outline')
+  const prevBtn=btn('上一页|Previous|前のページ',()=>{if(page>1){clearTimeout(debounceTimer);page--;void fetchPage(true)}},'outline')
   prevBtn.disabled=page<=1
-  const nextBtn=btn('下一页|Next|次のページ',()=>{if(hasMore){page++;void fetchPage(true)}},'outline')
+  const nextBtn=btn('下一页|Next|次のページ',()=>{if(hasMore){clearTimeout(debounceTimer);page++;void fetchPage(true)}},'outline')
   nextBtn.disabled=!hasMore
   const curLang=lang()
   const pageText=curLang==='en'
@@ -2570,6 +2590,7 @@ function usersPanel(signal?:AbortSignal){
  }
 
  const renderRows=(rows:Data[])=>{
+  abortRowCtrls()
   updateTabStates()
   syncBatchPermBtn()
   renderPager()
@@ -2785,15 +2806,20 @@ function usersPanel(signal?:AbortSignal){
    let loadUserSessions:((force?:boolean)=>Promise<void>)|null=null
    const extraHost=div(hint('展开详情后加载已绑定第三方身份与最近活动。|Linked identities and recent activity load when details expand.|詳細を展開すると連携アカウントと最近のアクティビティを読み込みます。'))
    let extraGen=0,extraLoaded=false
+   let extraCtrl:AbortController|null=null
    let loadUserExtra:((force?:boolean)=>Promise<void>)|null=null
    const extraRefreshBtn=btn('刷新|Refresh|更新',()=>loadUserExtra?.(true),'outline')
    loadUserExtra=async(force=false)=>{
     if(!force&&extraLoaded)return
     const g=++extraGen
+    if(extraCtrl){extraCtrl.abort();rowCtrls.delete(extraCtrl)}
+    const ctrl=new AbortController()
+    extraCtrl=ctrl
+    rowCtrls.add(ctrl)
     extraHost.replaceChildren(h('p','muted',t('正在加载身份与活动…|Loading identities & activity…|読み込み中…')))
     try{
-     const det=await api(item,'GET',undefined,signal)
-     if(signal?.aborted||g!==extraGen)return
+     const det=await api(item,'GET',undefined,ctrl.signal)
+     if(signal?.aborted||ctrl.signal.aborted||g!==extraGen||!extraHost.isConnected)return
      extraLoaded=true
      const idents:Data[]=Array.isArray(det?.identities)?det.identities:[]
      const acts:Data[]=Array.isArray(det?.recentActivity)?det.recentActivity:[]
@@ -2814,8 +2840,13 @@ function usersPanel(signal?:AbortSignal){
       h('div','stack',h('strong','',t('最近活动（近 10 条，只读）|Recent activity (latest 10, read-only)|最近のアクティビティ（直近10件・読み取り専用）')),...actNodes)
      )
     }catch(e){
-     if(signal?.aborted||g!==extraGen)return
-     extraHost.replaceChildren(h('p','error wrap',message(e)))
+     if(signal?.aborted||ctrl.signal.aborted||g!==extraGen||!extraHost.isConnected)return
+     const errP=h('p','error wrap',message(e))
+     errP.setAttribute('role','alert')
+     extraHost.replaceChildren(errP)
+    }finally{
+     rowCtrls.delete(ctrl)
+     if(extraCtrl===ctrl)extraCtrl=null
     }
    }
    const extraBox=card(
@@ -2825,14 +2856,19 @@ function usersPanel(signal?:AbortSignal){
    if(canManage){
     const sessionsList=div(hint('展开详情后加载活跃会话。|Active sessions load when details expand.|詳細を展開するとアクティブなセッションを読み込みます。'))
     let sessGen=0,sessLoaded=false
+    let sessCtrl:AbortController|null=null
     const sessRefreshBtn=btn('刷新会话|Refresh sessions|セッション更新',()=>loadUserSessions?.(true),'outline')
     loadUserSessions=async(force=false)=>{
      if(!force&&sessLoaded)return
      const g=++sessGen
+     if(sessCtrl){sessCtrl.abort();rowCtrls.delete(sessCtrl)}
+     const ctrl=new AbortController()
+     sessCtrl=ctrl
+     rowCtrls.add(ctrl)
      sessionsList.replaceChildren(h('p','muted',t('正在加载活跃会话…|Loading active sessions…|アクティブなセッションを読み込み中…')))
      try{
-      const data=await api(item+'/sessions','GET',undefined,signal)
-      if(signal?.aborted||g!==sessGen)return
+      const data=await api(item+'/sessions','GET',undefined,ctrl.signal)
+      if(signal?.aborted||ctrl.signal.aborted||g!==sessGen||!sessionsList.isConnected)return
       sessLoaded=true
       const geoAvail=Boolean(data?.geoStatus?.available===true)
       const geoHint=hint(geoAvail
@@ -2857,8 +2893,13 @@ function usersPanel(signal?:AbortSignal){
        return card(facts(s),row(revokeOne))
       }))
      }catch(e){
-      if(signal?.aborted||g!==sessGen)return
-      sessionsList.replaceChildren(h('p','error wrap',message(e)))
+      if(signal?.aborted||ctrl.signal.aborted||g!==sessGen||!sessionsList.isConnected)return
+      const errP=h('p','error wrap',message(e))
+      errP.setAttribute('role','alert')
+      sessionsList.replaceChildren(errP)
+     }finally{
+      rowCtrls.delete(ctrl)
+      if(sessCtrl===ctrl)sessCtrl=null
      }
     }
     sessionsBox=card(
@@ -2926,8 +2967,11 @@ function usersPanel(signal?:AbortSignal){
   }
  }
 
- const fetchPage=async(showLoading:boolean)=>{
+ const fetchPage=async(showLoading:boolean,fromRetry=false)=>{
   const gen=++reqGen
+  reqCtrl?.abort()
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
   if(showLoading)table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   const params:Record<string,string>={page:String(page),limit:String(pageSize)}
   if(q)params.q=q
@@ -2936,8 +2980,8 @@ function usersPanel(signal?:AbortSignal){
   if(totpFilter)params.totp=totpFilter
   if(usageFilter)params.usage=usageFilter
   try{
-   const data=await api('/admin/users'+query(params),'GET',undefined,signal)
-   if(signal?.aborted||gen!==reqGen)return
+   const data=await api('/admin/users'+query(params),'GET',undefined,ctrl.signal)
+   if(signal?.aborted||ctrl.signal.aborted||gen!==reqGen)return
    const rows:Data[]=Array.isArray(data.items)?data.items:[]
    total=typeof data.total==='number'?data.total:rows.length
    hasMore=!!data.hasMore
@@ -2945,7 +2989,7 @@ function usersPanel(signal?:AbortSignal){
    pendingDeleteCount=typeof data.pendingDeleteCount==='number'?data.pendingDeleteCount:0
    if(page>1&&rows.length===0&&total>0){
     page=Math.max(1,Math.ceil(total/pageSize))
-    void fetchPage(showLoading)
+    void fetchPage(showLoading,fromRetry)
     return
    }
    const scrollHost=box.closest<HTMLElement>('.scroll')
@@ -2954,6 +2998,7 @@ function usersPanel(signal?:AbortSignal){
    if(savedScroll!==null&&scrollHost)scrollHost.scrollTop=savedScroll
    const focusReq=pendingFocus
    pendingFocus=null
+   const canRecoverFocus=fromRetry&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||table.contains(document.activeElement))
    if(focusReq){
     const openDlg=document.querySelector<HTMLDialogElement>('dialog[open]')
     if(openDlg){
@@ -2961,12 +3006,23 @@ function usersPanel(signal?:AbortSignal){
     }else{
      queueMicrotask(()=>{if(!signal?.aborted)restoreUserFocus(focusReq.uid,focusReq.action,true)})
     }
-   }else if(activeAdminUserId&&!document.querySelector('dialog[open]')&&document.activeElement===document.body){
+   }else if(activeAdminUserId&&!document.querySelector('dialog[open]')&&(document.activeElement===document.body||canRecoverFocus)){
     restoreUserFocus(activeAdminUserId,'summary',true)
+   }else if(canRecoverFocus){
+    const target=table.querySelector<HTMLElement>('.userDetails > summary,button:not(:disabled)')||tabsRow.querySelector<HTMLElement>('[aria-pressed="true"]')||searchInput
+    target?.focus({preventScroll:true})
    }
   }catch(e){
-   if(signal?.aborted||gen!==reqGen)return
-   table.replaceChildren(h('div','error',message(e)),btn(retry,()=>fetchPage(true)))
+   if(signal?.aborted||ctrl.signal.aborted||gen!==reqGen)return
+   const errEl=h('div','error',message(e))
+   errEl.setAttribute('role','alert')
+   const retryBtn=btn(retry,()=>void fetchPage(true,true),'outline')
+   table.replaceChildren(errEl,retryBtn)
+   if(fromRetry&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||table.contains(document.activeElement))){
+    retryBtn.focus({preventScroll:true})
+   }
+  }finally{
+   if(reqCtrl===ctrl)reqCtrl=null
   }
  }
 
@@ -3525,7 +3581,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
  void reloadJobs(false)
  return div(ops,box)
 }
-function records(key:string){
+function records(key:string,signal?:AbortSignal){
  const path='/admin/'+key,box=div(),ops=row()
  const run=async(fn:Action)=>{
  const r=await fn() as Data
@@ -3651,16 +3707,17 @@ function records(key:string){
  let payload:Data|null=null
  let poolJobs:Data[]=[]
  if(key==='pools'){
-  const res=await Promise.all([api(path),list('/admin/jobs').catch(()=>[] as Data[])])
+  const res=await Promise.all([api(path,'GET',undefined,signal),list('/admin/jobs',signal).catch(()=>[] as Data[])])
   payload=res[0]
   poolJobs=res[1]
  }else if(key==='links'){
-  payload=await api(path)
+  payload=await api(path,'GET',undefined,signal)
  }
- const rows:Data[]=(key==='pools'||key==='links')?(Array.isArray(payload?.items)?payload.items:[]):await list(path)
+ const rows:Data[]=(key==='pools'||key==='links')?(Array.isArray(payload?.items)?payload.items:[]):await list(path,signal)
+ if(signal?.aborted)return []
  const activePoolJobs=poolJobs.filter(j=>(j.kind==='migrate'||j.kind==='replicate')&&!['done','cancelled'].includes(String(j.status||'')))
  const table=div(),filter=input('q','search')
- const filterIme=trackIme(filter)
+ const filterIme=trackIme(filter,signal)
  filter.placeholder=t(key==='links'?'按文件名、所有者或备注搜索|Search by file, owner, or note|ファイル・所有者・メモで検索':'筛选|Filter|絞り込み')
  filter.setAttribute('aria-label',t(key==='links'?'搜索分享链接（文件名、所有者、备注）|Search share links (file, owner, note)|共有リンクを検索（ファイル・所有者・メモ）':'筛选列表|Filter list|一覧を絞り込み'))
  const linkStatusFilter=key==='links'?select('linkStatus',{
@@ -3980,7 +4037,7 @@ function records(key:string){
   const wantPool=pendingPoolFocus
   pendingPoolFocus=null
   const restorePoolFocus=()=>{
-   if(!box.isConnected)return
+   if(signal?.aborted||!box.isConnected)return
    const openDlg=document.querySelector<HTMLDialogElement>('dialog[open]')
    if(openDlg){
     openDlg.addEventListener('close',()=>{queueMicrotask(restorePoolFocus)},{once:true})
@@ -4006,7 +4063,7 @@ function records(key:string){
  render()
  const filterCtrl=linkStatusFilter?row(linkStatusFilter,filter):filter
  return [key==='pools'&&payload?.summary?poolSummaryCard(payload.summary):null,key==='links'&&payload?.trafficSummary?linkTrafficCard(payload.trafficSummary):null,filterCtrl,table]
- })
+ },signal)
  return div(ops,box)
 }
 function officialRepoCards(signal?:AbortSignal){
@@ -4424,7 +4481,16 @@ function publishing(signal?:AbortSignal){
  let pageDirty=false
  registerUnsavedGuard(()=>pageDirty,signal)
  const navBtns:Record<string,HTMLButtonElement>={}
+ let showSeq=0
+ let showCtrl:AbortController|null=null
+ signal?.addEventListener('abort',()=>{showSeq++;showCtrl?.abort();showCtrl=null},{once:true})
  const show=(slug:string,focusKey?:string)=>{
+  if(signal?.aborted)return
+  const seq=++showSeq
+  showCtrl?.abort()
+  const reqCtrl=new AbortController()
+  showCtrl=reqCtrl
+  const reqSignal=reqCtrl.signal
   activeSlug=slug
   pageDirty=false
   for(const k of Object.keys(navBtns)){
@@ -4433,7 +4499,8 @@ function publishing(signal?:AbortSignal){
   }
   void load(box,async()=>{
    const path='/admin/pages/'+slug
-   const [{openPageVersionModal,renderPublicSitePage},data]=await Promise.all([lazyChunk(()=>import('./pages')),api(path) as Promise<Data>])
+   const [{openPageVersionModal,renderPublicSitePage},data]=await Promise.all([lazyChunk(()=>import('./pages')),api(path,'GET',undefined,reqSignal) as Promise<Data>])
+   if(reqSignal.aborted||signal?.aborted||seq!==showSeq)return []
    const canEdit=root()
    const pubTitles=(data.titles&&typeof data.titles==='object'?data.titles:{}) as Data
    const pubBodies=(data.bodies&&typeof data.bodies==='object'?data.bodies:{}) as Data
@@ -4798,7 +4865,7 @@ function publishing(signal?:AbortSignal){
    if(focusKey){
     const want=focusKey
     const restorePubFocus=()=>{
-     if(signal?.aborted||!box.isConnected)return
+     if(reqSignal.aborted||signal?.aborted||seq!==showSeq||!box.isConnected)return
      const openDlg=document.querySelector<HTMLDialogElement>('dialog[open]')
      if(openDlg){
       openDlg.addEventListener('close',()=>{queueMicrotask(restorePubFocus)},{once:true})
@@ -4838,7 +4905,7 @@ function publishing(signal?:AbortSignal){
     ),
     historyBox
    ]
-  })
+  },reqSignal)
  }
  for(const k of Object.keys(pages)){
   navBtns[k]=btn(pages[k],()=>{
@@ -4987,7 +5054,8 @@ function historyPanel(signal?:AbortSignal){
  summary.setAttribute('role','status')
  summary.setAttribute('aria-live','polite')
  let sectionFilter='',items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,disposed=false
- signal?.addEventListener('abort',()=>{disposed=true;reqSeq++},{once:true})
+ let reqCtrl:AbortController|null=null
+ signal?.addEventListener('abort',()=>{disposed=true;reqSeq++;reqCtrl?.abort();reqCtrl=null},{once:true})
 
  const secSel=select('section',{'':'全部设置项|All sections|すべての項目',...settingSectionNames},'')
  secSel.setAttribute('aria-label',t('按设置项筛选|Filter by section|設定項目で絞り込み'))
@@ -5004,8 +5072,9 @@ function historyPanel(signal?:AbortSignal){
  moreBtn.hidden=true
  pager.append(moreBtn)
 
- const render=()=>{
+ const render=(restoreFocus=false)=>{
   const hadFocusInTable=table.contains(document.activeElement)
+  const canFocus=restoreFocus&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||table.contains(document.activeElement))
   clearSecBtn.hidden=!sectionFilter
   const secSuffix=sectionFilter?` · ${t(settingSectionNames[sectionFilter]||sectionFilter)}`:''
   summary.textContent=t('已加载设置历史|Loaded settings history|読み込み済み設定履歴')+' · '+items.length+(hasMore?'+':'')+secSuffix
@@ -5035,34 +5104,46 @@ function historyPanel(signal?:AbortSignal){
     row(reviewBtn)
    )
   }):[card(hint(sectionFilter?'该设置项暂无历史记录。|No history entries for this section yet.|この設定項目の履歴はまだありません。':empty))]))
-  if(hadFocusInTable&&!document.querySelector('dialog[open]')){
+  if((hadFocusInTable||canFocus)&&!document.querySelector('dialog[open]')){
    ;(table.querySelector<HTMLElement>('button:not(:disabled)')||secSel).focus({preventScroll:true})
   }
  }
 
- const loadPage=async(append:boolean)=>{
+ const loadPage=async(append:boolean,fromRetry=false)=>{
   if(disposed||(append&&(loadingMore||!hasMore||!nextBefore)))return
   const seq=++reqSeq
+  reqCtrl?.abort()
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
   if(append){loadingMore=true;moreBtn.disabled=true}
-  else table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  else{loadingMore=false;moreBtn.disabled=false;table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))}
   try{
    const params:Record<string,string>={limit:'30'}
    if(sectionFilter)params.section=sectionFilter
    if(append)params.before=nextBefore
-   const res=await api('/admin/history'+query(params),'GET',undefined,signal)
-   if(disposed||seq!==reqSeq)return
+   const res=await api('/admin/history'+query(params),'GET',undefined,ctrl.signal)
+   if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
    const rows:Data[]=Array.isArray(res.items)?res.items:[]
    items=append?[...items,...rows]:rows
    hasMore=res.hasMore===true
    nextBefore=String(res.nextBefore||'')
    loadingMore=false
-   render()
+   render(fromRetry)
   }catch(e){
-   if(disposed||seq!==reqSeq)return
+   if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
    loadingMore=false
    moreBtn.disabled=false
-   if(!append)table.replaceChildren(h('div','error',message(e)),btn(retry,()=>void loadPage(false)))
-   else fail(e)
+   if(!append){
+    const errEl=h('div','error',message(e))
+    errEl.setAttribute('role','alert')
+    const retryBtn=btn(retry,()=>void loadPage(false,true),'outline')
+    table.replaceChildren(errEl,retryBtn)
+    if(fromRetry&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||table.contains(document.activeElement))){
+     retryBtn.focus({preventScroll:true})
+    }
+   }else fail(e)
+  }finally{
+   if(reqCtrl===ctrl)reqCtrl=null
   }
  }
 
@@ -5538,7 +5619,7 @@ export function admin(key:string,signal?:AbortSignal){
  if(key==='users')main.append(usersPanel(signal))
  if(key==='history')main.append(historyPanel(signal))
  if(key==='jobs')main.append(jobsRecords(signal,fn=>{refreshView=fn}))
- if(['links','pools','invites'].includes(key))main.append(records(key))
+ if(['links','pools','invites'].includes(key))main.append(records(key,signal))
  if(key==='pools')main.append(poolRulesAndGroupsCard(signal))
  if(key==='links')main.append(adminVisits(signal))
  if(key==='site')main.append(lazyMount(async s=>(await lazyChunk(()=>import('./pages'))).siteLogoCard(root(),s),signal))

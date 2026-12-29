@@ -451,6 +451,9 @@ function verifyEmailView(user:User,signal?:AbortSignal){
  const goReturn=()=>{clearVerifyReturn();go(returnTo)}
  let showForm=!(user.verified&&user.email)
  let userOpenedForm=false
+ let emailTouched=false
+ let meSeq=0
+ let meCtrl:AbortController|null=null
  let renderedFormKey=''
  let justVerifiedEmail=''
  let reauthReturnTarget:'send'|'submit'|'email'|null=null
@@ -473,7 +476,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
   if(which==='code'||which==='both')codeEl.setAttribute('aria-invalid','true')
   else codeEl.removeAttribute('aria-invalid')
  }
- emailEl.addEventListener('input',()=>{if(emailEl.getAttribute('aria-invalid')==='true')emailEl.removeAttribute('aria-invalid')})
+ emailEl.addEventListener('input',()=>{emailTouched=true;if(emailEl.getAttribute('aria-invalid')==='true')emailEl.removeAttribute('aria-invalid')})
  codeEl.addEventListener('input',()=>{if(codeEl.getAttribute('aria-invalid')==='true')codeEl.removeAttribute('aria-invalid')})
  const statusMsg=h('div','verifyBanner')
  const errBox=h('div','error formErrorTop');errBox.role='alert'
@@ -525,7 +528,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
  }
 
  let verifyCooldownEnd=0,verifyCooldownTimer=0
- signal?.addEventListener('abort',()=>{if(verifyCooldownTimer){clearInterval(verifyCooldownTimer);verifyCooldownTimer=0}},{once:true})
+ signal?.addEventListener('abort',()=>{meSeq++;meCtrl?.abort();meCtrl=null;if(verifyCooldownTimer){clearInterval(verifyCooldownTimer);verifyCooldownTimer=0}},{once:true})
  const renderForm=(force=false,focusAfter:'none'|'return'|'email'='none')=>{
   const cur=state.user
   const smtpOff=cur?.emailVerificationAvailable===false
@@ -652,6 +655,9 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    try{
     await post('/email/verify',{email:target,code:codeVal})
     if(signal?.aborted)return
+    meSeq++
+    meCtrl?.abort()
+    meCtrl=null
     const fresh=await api<User>('/me','GET',undefined,signal)
     if(signal?.aborted)return
     if(state.user&&fresh.id===uid){
@@ -731,20 +737,27 @@ function verifyEmailView(user:User,signal?:AbortSignal){
  },{signal})
 
  const refreshStatusBtn:HTMLButtonElement=btn('刷新状态|Refresh status|状態を更新',async()=>{
+  const seq=++meSeq
+  meCtrl?.abort()
+  const ctrl=new AbortController()
+  meCtrl=ctrl
   try{
-   const fresh=await api<User>('/me','GET',undefined,signal)
-   if(signal?.aborted||state.user?.id!==uid||fresh.id!==uid)return
+   const fresh=await api<User>('/me','GET',undefined,ctrl.signal)
+   if(signal?.aborted||ctrl.signal.aborted||seq!==meSeq||state.user?.id!==uid||fresh.id!==uid)return
    Object.assign(state.user,fresh)
    if(typeof fresh.unreadNotifications==='number')notifyUnreadChanged(uid,fresh.unreadNotifications)
-   if(!emailEl.value&&fresh.email)emailEl.value=fresh.email
+   if(!emailTouched&&!emailEl.value&&fresh.email)emailEl.value=fresh.email
    renderBanner();renderForm()
    const msg=t('邮箱验证状态已更新|Email verification status refreshed|メール確認状態を更新しました')
    announceVerify(msg)
    toast(msg)
    if(refreshStatusBtn.isConnected)refreshStatusBtn.focus({preventScroll:true})
   }catch(e){
+   if(signal?.aborted||ctrl.signal.aborted||seq!==meSeq)return
    if(e instanceof ApiError&&e.status===401){stopMiniPlayers();state.user=undefined;renderBanner();renderForm();return}
    fail(e)
+  }finally{
+   if(meCtrl===ctrl)meCtrl=null
   }
  },'outline')
  const topRow=row(
@@ -755,16 +768,21 @@ function verifyEmailView(user:User,signal?:AbortSignal){
  renderBanner()
  renderForm()
  // Refresh live /me state on entry so recentAuth & emailVerificationAvailable reflect current server state.
- void api<User>('/me','GET',undefined,signal).then(fresh=>{
-  if(signal?.aborted||state.user?.id!==uid||fresh.id!==uid)return
+ const initSeq=++meSeq
+ const initCtrl=new AbortController()
+ meCtrl=initCtrl
+ void api<User>('/me','GET',undefined,initCtrl.signal).then(fresh=>{
+  if(signal?.aborted||initCtrl.signal.aborted||initSeq!==meSeq||state.user?.id!==uid||fresh.id!==uid)return
   Object.assign(state.user,fresh)
   if(typeof fresh.unreadNotifications==='number')notifyUnreadChanged(uid,fresh.unreadNotifications)
-  if(!emailEl.value&&fresh.email)emailEl.value=fresh.email
+  if(!emailTouched&&!emailEl.value&&fresh.email)emailEl.value=fresh.email
   if(fresh.verified&&fresh.email&&!justVerifiedEmail&&showForm&&!userOpenedForm&&!codeEl.value)showForm=false
   renderBanner();renderForm()
  }).catch(e=>{
-  if(signal?.aborted)return
+  if(signal?.aborted||initCtrl.signal.aborted||initSeq!==meSeq)return
   if(e instanceof ApiError&&e.status===401){stopMiniPlayers();state.user=undefined;renderBanner();renderForm()}
+ }).finally(()=>{
+  if(meCtrl===initCtrl)meCtrl=null
  })
  return box
 }
@@ -778,6 +796,8 @@ function notificationsView(user:User,signal?:AbortSignal){
  let hasMore=false
  let nextBefore=''
  let reqGen=0
+ let reqCtrl:AbortController|null=null
+ signal?.addEventListener('abort',()=>{reqGen++;reqCtrl?.abort();reqCtrl=null},{once:true})
 
  const summaryText=h('strong','')
  const notifLive=h('span','srOnly')
@@ -810,8 +830,8 @@ function notificationsView(user:User,signal?:AbortSignal){
   if(signal?.aborted||state.user?.id!==uid)return
   renderSyncTag()
  },{signal})
- const allBtn=btn('全部|All|すべて',()=>{if(filter!=='all'){filter='all';void fetchPage(false)}},'outline')
- const unreadBtn=btn('仅未读|Unread only|未読のみ',()=>{if(filter!=='unread'){filter='unread';void fetchPage(false)}},'outline')
+ const allBtn=btn('全部|All|すべて',()=>{if(filter!=='all'){filter='all';updateControls();void fetchPage(false)}},'outline')
+ const unreadBtn=btn('仅未读|Unread only|未読のみ',()=>{if(filter!=='unread'){filter='unread';updateControls();void fetchPage(false)}},'outline')
  const markAllBtn=btn('全部标为已读|Mark all read|すべて既読',async()=>{
   const r=await patch('/notifications/all',{read:true})
   if(signal?.aborted||state.user?.id!==uid)return
@@ -853,7 +873,7 @@ function notificationsView(user:User,signal?:AbortSignal){
   if(!items.length){
    if(filter==='unread'&&unread>0){
     const loadRemBtn=btn('加载剩余未读|Load remaining unread|残りの未読を読み込む',()=>fetchPage(false,false,true),'primary')
-    const viewAllBtn=btn('查看全部通知|View all notifications|すべての通知を表示',()=>{filter='all';void fetchPage(false).then(()=>{if(!signal?.aborted&&!document.querySelector('dialog[open]'))allBtn.focus({preventScroll:true})})},'outline')
+    const viewAllBtn=btn('查看全部通知|View all notifications|すべての通知を表示',()=>{filter='all';updateControls();void fetchPage(false).then(()=>{if(!signal?.aborted&&!document.querySelector('dialog[open]'))allBtn.focus({preventScroll:true})})},'outline')
     listHost.replaceChildren(card(
      hint(`${t('当前页未读已处理完，仍有未读通知|This page is cleared; remaining unread notifications|このページの未読は処理済みです（残り未読）')}：${unread}`),
      row(loadRemBtn,viewAllBtn)
@@ -861,7 +881,7 @@ function notificationsView(user:User,signal?:AbortSignal){
     if(shouldRestoreFocus)loadRemBtn.focus({preventScroll:true})
     return
    }
-   const viewAllBtn=filter==='unread'?btn('查看全部通知|View all notifications|すべての通知を表示',()=>{filter='all';void fetchPage(false).then(()=>{if(!signal?.aborted&&!document.querySelector('dialog[open]'))allBtn.focus({preventScroll:true})})},'outline'):null
+   const viewAllBtn=filter==='unread'?btn('查看全部通知|View all notifications|すべての通知を表示',()=>{filter='all';updateControls();void fetchPage(false).then(()=>{if(!signal?.aborted&&!document.querySelector('dialog[open]'))allBtn.focus({preventScroll:true})})},'outline'):null
    listHost.replaceChildren(card(
     hint(filter==='unread'
      ?'当前没有未读通知。|You have no unread notifications.|未読の通知はありません。'
@@ -973,13 +993,16 @@ function notificationsView(user:User,signal?:AbortSignal){
 
  const fetchPage=async(append:boolean,silent=false,restoreFocus=false)=>{
   const gen=++reqGen
+  reqCtrl?.abort()
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
   if(!append&&!silent)listHost.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   const params:Record<string,string>={limit:String(pageSize)}
   if(filter==='unread')params.unread='true'
   if(append&&nextBefore)params.before=nextBefore
   try{
-   const data=await api('/notifications'+query(params),'GET',undefined,signal)
-   if(signal?.aborted||gen!==reqGen||state.user?.id!==uid)return
+   const data=await api('/notifications'+query(params),'GET',undefined,ctrl.signal)
+   if(signal?.aborted||ctrl.signal.aborted||gen!==reqGen||state.user?.id!==uid)return
    const batch:Data[]=Array.isArray(data.items)?data.items:[]
    let firstNewId=''
    if(append){
@@ -1003,7 +1026,7 @@ function notificationsView(user:User,signal?:AbortSignal){
    nextBefore=typeof data.nextBefore==='string'?data.nextBefore:''
    renderList(restoreFocus?(append?{kind:'firstNew',id:firstNewId}:{kind:'listStart'}):undefined)
   }catch(e){
-   if(signal?.aborted||gen!==reqGen)return
+   if(signal?.aborted||ctrl.signal.aborted||gen!==reqGen)return
    if(!append&&!silent){
     const errEl=h('div','error',message(e))
     errEl.setAttribute('role','alert')
@@ -1011,6 +1034,8 @@ function notificationsView(user:User,signal?:AbortSignal){
     listHost.replaceChildren(errEl,retryBtn)
     if(restoreFocus&&!document.querySelector('dialog[open]'))retryBtn.focus({preventScroll:true})
    }else if(!silent)fail(e)
+  }finally{
+   if(reqCtrl===ctrl)reqCtrl=null
   }
  }
 
@@ -1767,40 +1792,51 @@ export function account(page:string,signal?:AbortSignal){
  sessionsLive.setAttribute('aria-live','polite')
  const kickOthersBtn=btn('退出其他设备|Sign out other devices|他の端末からログアウト',()=>kick('others',t('确定让其他所有已登录设备立即下线？当前设备会话将保持登录。|Sign out all other devices immediately? Your current session will remain signed in.|現在の端末を除くすべてのログイン済み端末を即時ログアウトしますか？現在のセッションは維持されます。')),'outline')
  kickOthersBtn.dataset.settingsFocus='sessions-others'
- const refreshSessions=(manual=false)=>void load(sessions,async()=>{
-  const r=await api('/sessions')
-  const geoAvail=Boolean(r?.geoStatus?.available===true)
-  sessionsGeo.replaceChildren(
-   row(
-    geoAvail
-     ?h('span','stateTag poolTag','✓ '+t('已接入离线地区库|Offline GeoIP active|オフライン地域DB有効'))
-     :h('span','stateTag unknown poolTag','? '+t('离线地区库：未配置（如实显示未知）|Offline region lookup: not configured (shown as Unknown)|オフライン地域DB：未設定（不明表示）'))
-   ),
-   hint(geoAvail
-    ?'设备大致地区由服务器离线 IP 库推算，不访问外部定位服务。|Approximate session region is derived from the server offline IP database without external lookups.|端末のおおよその地域はサーバー内のオフラインIPデータベースで算出され、外部サービスへ送信しません。'
-    :'当前尚未接入离线 IP 地区库，绝不联网查询外部定位服务、不编造归属地，也不额外记录登录 IP 明细；各会话地区均如实显示为「未知」。|No offline IP region database is configured yet. External geo lookups, fabricated locations, and extra login IP logging are strictly avoided; session region is shown as Unknown.|オフラインIP地域データベースは未導入のため、外部API参照・推測表示・追加IP記録は行いません。各セッションの地域は「不明」と表示されます。')
-  )
-  const items:Data[]=Array.isArray(r?.items)?r.items:[]
-  const otherCount=items.filter(s=>!s.current).length
-  kickOthersBtn.disabled=otherCount===0
-  kickOthersBtn.setAttribute('aria-disabled',String(otherCount===0))
-  if(manual){
-   const msg=t('登录设备列表已更新|Active sessions refreshed|ログイン端末一覧を更新しました')
-   sessionsLive.textContent=''
-   queueMicrotask(()=>{if(!signal?.aborted)sessionsLive.textContent=msg})
-   toast(msg)
-  }
-  const signOutDevice='下线此设备|Sign out device|この端末をログアウト'
-  return items.map(s=>{
-   const devDesc=[String(s.agent||'').trim(),s.lastSeen?date(String(s.lastSeen)):''].filter(Boolean).join(' · ')||String(s.id||'')
-   let kickBtn:HTMLButtonElement|null=null
-   if(!s.current){
-    kickBtn=btn(signOutDevice,()=>kick(id(s.id),`${devDesc} · ${t('确定结束该设备的登录会话？|End the sign-in session on this device?|この端末のログインセッションを終了しますか？')}`),'danger')
-    kickBtn.setAttribute('aria-label',`${t(signOutDevice)}：${devDesc}`)
+ let sessionsSeq=0
+ let sessionsCtrl:AbortController|null=null
+ signal?.addEventListener('abort',()=>{sessionsSeq++;sessionsCtrl?.abort();sessionsCtrl=null},{once:true})
+ const refreshSessions=(manual=false)=>{
+  if(signal?.aborted)return
+  const seq=++sessionsSeq
+  sessionsCtrl?.abort()
+  const ctrl=new AbortController()
+  sessionsCtrl=ctrl
+  void load(sessions,async()=>{
+   const r=await api('/sessions','GET',undefined,ctrl.signal)
+   if(signal?.aborted||ctrl.signal.aborted||seq!==sessionsSeq||state.user?.id!==user.id)return []
+   const geoAvail=Boolean(r?.geoStatus?.available===true)
+   sessionsGeo.replaceChildren(
+    row(
+     geoAvail
+      ?h('span','stateTag poolTag','✓ '+t('已接入离线地区库|Offline GeoIP active|オフライン地域DB有効'))
+      :h('span','stateTag unknown poolTag','? '+t('离线地区库：未配置（如实显示未知）|Offline region lookup: not configured (shown as Unknown)|オフライン地域DB：未設定（不明表示）'))
+    ),
+    hint(geoAvail
+     ?'设备大致地区由服务器离线 IP 库推算，不访问外部定位服务。|Approximate session region is derived from the server offline IP database without external lookups.|端末のおおよその地域はサーバー内のオフラインIPデータベースで算出され、外部サービスへ送信しません。'
+     :'当前尚未接入离线 IP 地区库，绝不联网查询外部定位服务、不编造归属地，也不额外记录登录 IP 明细；各会话地区均如实显示为「未知」。|No offline IP region database is configured yet. External geo lookups, fabricated locations, and extra login IP logging are strictly avoided; session region is shown as Unknown.|オフラインIP地域データベースは未導入のため、外部API参照・推測表示・追加IP記録は行いません。各セッションの地域は「不明」と表示されます。')
+   )
+   const items:Data[]=Array.isArray(r?.items)?r.items:[]
+   const otherCount=items.filter(s=>!s.current).length
+   kickOthersBtn.disabled=otherCount===0
+   kickOthersBtn.setAttribute('aria-disabled',String(otherCount===0))
+   if(manual){
+    const msg=t('登录设备列表已更新|Active sessions refreshed|ログイン端末一覧を更新しました')
+    sessionsLive.textContent=''
+    queueMicrotask(()=>{if(!signal?.aborted&&!ctrl.signal.aborted&&seq===sessionsSeq)sessionsLive.textContent=msg})
+    toast(msg)
    }
-   return card(facts(s),kickBtn)
-  })
- })
+   const signOutDevice='下线此设备|Sign out device|この端末をログアウト'
+   return items.map(s=>{
+    const devDesc=[String(s.agent||'').trim(),s.lastSeen?date(String(s.lastSeen)):''].filter(Boolean).join(' · ')||String(s.id||'')
+    let kickBtn:HTMLButtonElement|null=null
+    if(!s.current){
+     kickBtn=btn(signOutDevice,()=>kick(id(s.id),`${devDesc} · ${t('确定结束该设备的登录会话？|End the sign-in session on this device?|この端末のログインセッションを終了しますか？')}`),'danger')
+     kickBtn.setAttribute('aria-label',`${t(signOutDevice)}：${devDesc}`)
+    }
+    return card(facts(s),kickBtn)
+   })
+  },ctrl.signal)
+ }
  const sessionsRefreshBtn=btn('刷新|Refresh|更新',()=>refreshSessions(true),'outline')
  sessionsRefreshBtn.dataset.settingsFocus='sessions-refresh'
  sessionsRefreshBtn.setAttribute('aria-label',t('刷新登录设备列表|Refresh active sessions|ログイン端末一覧を更新'))
@@ -2055,6 +2091,7 @@ export function account(page:string,signal?:AbortSignal){
  if(savedTz!=='auto'&&!tzSet.has(savedTz)){commonTzs.unshift(savedTz);tzSet.add(savedTz)}
  for(const tz of commonTzs)tzSel.add(new Option(tz,tz))
  tzSel.value=savedTz
+ const termsConsentEl=h('span','wrap',formatTermsConsent(user))
  let curTz=savedTz
  tzSel.onchange=async()=>{
   const nextTz=tzSel.value||'auto'
@@ -2062,17 +2099,22 @@ export function account(page:string,signal?:AbortSignal){
   tzSel.disabled=true
   try{
    const updated=await patch('/me',{preferences:{timezone:nextTz}})
+   if(signal?.aborted||state.user?.id!==user.id)return
    if(updated&&typeof updated==='object')Object.assign(user,updated)
    else user.preferences={...(user.preferences||{}),timezone:nextTz}
    curTz=nextTz
-   pendingSettingsFocus='profile-tz'
+   termsConsentEl.textContent=formatTermsConsent(user)
+   refreshSessions(false)
    toast(t('已保存时区偏好|Timezone preference saved|タイムゾーン設定を保存しました'))
-   state.refresh()
   }catch(e){
+   if(signal?.aborted||state.user?.id!==user.id)return
    tzSel.value=prevTz
    fail(e)
   }finally{
    tzSel.disabled=false
+   if(!signal?.aborted&&tzSel.isConnected&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected)){
+    tzSel.focus({preventScroll:true})
+   }
   }
  }
  const notifPrefLive=h('span','srOnly')
@@ -2124,7 +2166,7 @@ export function account(page:string,signal?:AbortSignal){
  displayNameEl.dataset.settingsFocus='profile-display-name'
  displayNameEl.addEventListener('input',()=>{displayNameDirty=displayNameEl.value!==String(user.displayName||'')})
  registerUnsavedGuard(()=>displayNameDirty,signal)
- box.append(card(appearance(),customSchemeFallbackNotice(),field('时区（IANA，跨设备同步）|Timezone (IANA, synced across devices)|タイムゾーン（IANA・端末間で同期）',tzSel),avatarBox,topErrorForm(save,async v=>{await patch('/me',v);displayNameDirty=false;Object.assign(user,v);pendingSettingsFocus='profile-display-name';await refresh()},field(labels.displayName,displayNameEl,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),h('span','wrap',formatTermsConsent(user)),link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
+ box.append(card(appearance(),customSchemeFallbackNotice(),field('时区（IANA，跨设备同步）|Timezone (IANA, synced across devices)|タイムゾーン（IANA・端末間で同期）',tzSel),avatarBox,topErrorForm(save,async v=>{await patch('/me',v);displayNameDirty=false;Object.assign(user,v);pendingSettingsFocus='profile-display-name';await refresh()},field(labels.displayName,displayNameEl,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),termsConsentEl,link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
  card(row(title(security),totpStatusBadge),totpPolicyNotice,totpInfo,totpButtons,passwordBlock),
  card(...notifCardKids),
  card(title(session),sessionsLive,sessionsGeo,row(sessionsRefreshBtn,kickOthersBtn),sessions))
@@ -2135,7 +2177,8 @@ export function account(page:string,signal?:AbortSignal){
  providersHeading.dataset.settingsFocus='linked-section'
  box.append(card(providersHeading,providers))
  void load(providers,async()=>{
- const bound=await list('/identities')
+ const bound=await list('/identities',signal)
+ if(signal?.aborted)return []
  const options=(state.site.providers||[]).filter((p:Data)=>!bound.some(x=>x.provider===p.id||x.provider==='wechat-union'&&p.id.startsWith('wechat')))
  const unbind='解除绑定|Unlink|連携解除'
  return [...bound.map(p=>{
@@ -2145,7 +2188,7 @@ export function account(page:string,signal?:AbortSignal){
   return row(pName,unbindBtn)
  }),
  ...options.map((p:Data)=>btn(t('绑定|Link|連携')+' '+providerName(p.id,p.name),()=>oauth(p.id,true))),!options.length&&!bound.length&&hint('暂无可用方式|No providers enabled|利用できるサービスはありません')]
- })
+ },signal)
  }
  if(pendingSettingsFocus){
   const want=pendingSettingsFocus

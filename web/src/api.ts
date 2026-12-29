@@ -108,7 +108,7 @@ export function idempotencyKey():string{
 export const post=<T=Data>(path:string,body:unknown={},headers:Record<string,string>={})=>api<T>(path,'POST',body,undefined,headers)
 export const patch=(path:string,body:unknown,headers:Record<string,string>={})=>api(path,'PATCH',body,undefined,headers)
 export const del=(path:string)=>api(path,'DELETE')
-export const list=async(path:string):Promise<Data[]>=> (await api(path)).items
+export const list=async(path:string,signal?:AbortSignal):Promise<Data[]>=> (await api(path,'GET',undefined,signal)).items
 export const files=(parentId='',filters:Record<string,string>={},signal?:AbortSignal)=>api<Listing>('/files'+query({parentId,...filters}),'GET',undefined,signal)
 export const folder=(parentId:string,name:string)=>post<Entry>('/folders',{parentId,name})
 export const content=(item:Entry,kind='preview')=>base+filePath(item.id)+'/'+kind
