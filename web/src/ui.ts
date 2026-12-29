@@ -1030,6 +1030,24 @@ export function announcementBanner():HTMLElement|null{
  el.append(h('div','siteAnnouncementMain',badge,msgEl),ops)
  return el
 }
+export function validateEntryName(raw:string,opts?:{preserveWhitespace?:boolean}):string{
+ const name=opts?.preserveWhitespace?raw:raw.trim()
+ if(!name)return t('请输入名称。|Please enter a name.|名前を入力してください。')
+ if(opts?.preserveWhitespace&&name.trim()!==name)return t('名称首尾不能包含空格或空白字符。|Name cannot start or end with whitespace.|名前の先頭または末尾に空白は使用できません。')
+ if(name==='.'||name==='..')return t('名称不能为 . 或 ..。|Name cannot be . or ..|名前に . または .. は指定できません。')
+ if(/[\\/]/.test(name))return t('名称不能包含路径分隔符 / 或 \\。|Name cannot contain path separators / or \\.|名前にパス区切り文字（/ または \\）は含められません。')
+ if(/[\u0000-\u001f\u007f-\u009f]/.test(name))return t('名称不能包含控制字符或换行符。|Name cannot contain control or newline characters.|名前に制御文字や改行は含められません。')
+ const utf8Len=new TextEncoder().encode(name).length
+ if(utf8Len>255){
+  const l=lang()
+  return l==='en'
+   ?`Name is too long (${utf8Len} UTF-8 bytes; maximum is 255 bytes).`
+   :l==='ja'
+   ?`名前が長すぎます（UTF-8 で ${utf8Len} バイト・上限 255 バイト）。`
+   :`名称过长（当前 UTF-8 长度 ${utf8Len} 字节，上限 255 字节）。`
+ }
+ return ''
+}
 export function validateDisplayNameInput(raw:string,allowEmpty=false):{value:string;error?:string}{
  const value=raw.trim()
  if(!value){

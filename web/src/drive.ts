@@ -8,7 +8,7 @@ import {
   field, img, title, hint, t, lang, state, toast, actionToast, fail, message, modal,
   ask, facts, date, size, footer, pref, prefs, labels,
   save, remove, retry, closeText, empty, done, refresh,
-  views, category, downloadText, lazyChunk, notifSync, isCursorId, cursorGreater, fileReasonPriority, imeEvent, trackIme, entryLocation, copyStrict, statusName, type Action, type Child
+  views, category, downloadText, lazyChunk, notifSync, isCursorId, cursorGreater, fileReasonPriority, imeEvent, trackIme, entryLocation, copyStrict, statusName, validateEntryName, type Action, type Child
 } from './ui'
 
 import type {AudioPlaylistLoader} from './media'
@@ -117,25 +117,8 @@ function showFileBatchFailures(actionLabel:string,okCount:number,failed:Data[],n
  }
  closeBtn.focus({preventScroll:true})
 }
-const entryNameRulesHint='不能包含 / 或 \\、不可为 . 或 ..，且 UTF-8 长度不超过 255 字节。|Cannot contain / or \\, cannot be . or .., and must not exceed 255 UTF-8 bytes.|/ や \\ は使用不可、. や .. は指定不可、UTF-8 で 255 バイト以内にしてください。'
+const entryNameRulesHint='不能包含 /、\\ 或控制字符，不可为 . 或 ..，且 UTF-8 长度不超过 255 字节（首尾空白将自动去除）。|Cannot contain /, \\, or control characters, cannot be . or .., and must not exceed 255 UTF-8 bytes (leading/trailing spaces are trimmed).|/・\\・制御文字および .・.. は不可、UTF-8 で 255 バイト以内（前後の空白は除去されます）。'
 let entryNameHintSeq=0
-function validateEntryName(raw:string):string{
- const name=raw.trim()
- if(!name)return t('请输入名称。|Please enter a name.|名前を入力してください。')
- if(name==='.'||name==='..')return t('名称不能为 . 或 ..。|Name cannot be . or ..|名前に . または .. は指定できません。')
- if(/[\\/]/.test(name))return t('名称不能包含路径分隔符 / 或 \\。|Name cannot contain path separators / or \\.|名前にパス区切り文字（/ または \\）は含められません。')
- if(/[\u0000-\u001f\u007f-\u009f]/.test(name))return t('名称不能包含控制字符或换行符。|Name cannot contain control or newline characters.|名前に制御文字や改行は含められません。')
- const utf8Len=new TextEncoder().encode(name).length
- if(utf8Len>255){
-  const l=lang()
-  return l==='en'
-   ?`Name is too long (${utf8Len} UTF-8 bytes; maximum is 255 bytes).`
-   :l==='ja'
-   ?`名前が長すぎます（UTF-8 で ${utf8Len} バイト・上限 255 バイト）。`
-   :`名称过长（当前 UTF-8 长度 ${utf8Len} 字节，上限 255 字节）。`
- }
- return ''
-}
 interface BatchMutationContext{
  signal:AbortSignal
  onRefresh:(clearIds?:string[],exitSelectIfEmpty?:boolean)=>void

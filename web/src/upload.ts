@@ -2,7 +2,7 @@
 import {folder, multipart, response, id, ApiError, type Entry, type Data} from './api'
 import {
   h, div, row, btn, go, input, title, hint, t, lang, state, toast,
-  modal, size, closeText, retry, done, message, notifSync, type Action
+  modal, size, closeText, retry, done, message, notifSync, validateEntryName, type Action
 } from './ui'
 
 function readHeaderEncodedName(r:Response,headerName:string):string{
@@ -1554,6 +1554,37 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     }else setStatus(pausedText)
     replaceOps(resumeBtn,makeCancelBtn())
    })
+   const segs=file.webkitRelativePath?file.webkitRelativePath.split('/').slice(0,-1):[]
+   let invalidNameErr=''
+   for(const seg of segs){
+    const segErr=validateEntryName(seg,{preserveWhitespace:true})
+    if(segErr){
+     const l=lang()
+     invalidNameErr=l==='en'
+      ?`Folder name "${seg}" is invalid: ${segErr} Rename it locally before uploading.`
+      :l==='ja'
+      ?`フォルダ名「${seg}」が無効です：${segErr} 端末側で名前を変更してから再アップロードしてください。`
+      :`文件夹名称「${seg}」不符合规则：${segErr}请在本地重命名后再上传。`
+     break
+    }
+   }
+   if(!invalidNameErr){
+    const fileErr=validateEntryName(file.name,{preserveWhitespace:true})
+    if(fileErr){
+     const l=lang()
+     invalidNameErr=l==='en'
+      ?`Invalid file name: ${fileErr} Rename the file locally before uploading.`
+      :l==='ja'
+      ?`ファイル名が無効です：${fileErr} 端末側で名前を変更してから再アップロードしてください。`
+      :`文件名不符合规则：${fileErr}请在本地重命名后再上传。`
+    }
+   }
+   if(invalidNameErr){
+    running=false;controller=null;waitingOnline=false;onlinePrompted=false;directUncertain=false
+    setStatus('! '+invalidNameErr,true)
+    replaceOps(makeCancelBtn())
+    return
+   }
    replaceOps(pauseBtn,makeCancelBtn())
    let maybeCompleted=false
    let directSent=false

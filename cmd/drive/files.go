@@ -1374,18 +1374,29 @@ func safeRenameNode(orig, kind string, i int) string {
 	}
 	stem := strings.TrimSuffix(orig, ext)
 	suffix := fmt.Sprintf(" (%d)", i)
+	trimStem := func(s string, maxBytes int) string {
+		for len(s) > maxBytes {
+			_, sz := utf8.DecodeLastRuneInString(s)
+			if sz <= 0 {
+				break
+			}
+			s = s[:len(s)-sz]
+		}
+		return s
+	}
 	maxStem := 255 - len(ext) - len(suffix)
 	if maxStem < 1 {
 		ext = ""
 		stem = orig
 		maxStem = 255 - len(suffix)
 	}
-	for len(stem) > maxStem {
-		_, sz := utf8.DecodeLastRuneInString(stem)
-		if sz <= 0 {
-			break
-		}
-		stem = stem[:len(stem)-sz]
+	stem = trimStem(stem, maxStem)
+	if stem == "" && ext != "" {
+		ext = ""
+		stem = trimStem(orig, 255-len(suffix))
+	}
+	if stem == "" {
+		stem = "file"
 	}
 	return stem + suffix + ext
 }
@@ -1434,18 +1445,26 @@ func conflictCopyName(orig, displayName string, ts time.Time, seq int) string {
 	} else {
 		suffix = fmt.Sprintf(" (冲突副本 %s %s %d)", actor, tsStr, seq+1)
 	}
+	trimStem := func(s string, maxBytes int) string {
+		for len(s) > maxBytes {
+			_, sz := utf8.DecodeLastRuneInString(s)
+			if sz <= 0 {
+				break
+			}
+			s = s[:len(s)-sz]
+		}
+		return s
+	}
 	maxStem := 255 - len(ext) - len(suffix)
 	if maxStem < 1 {
 		ext = ""
 		stem = orig
 		maxStem = 255 - len(suffix)
 	}
-	for len(stem) > maxStem {
-		_, sz := utf8.DecodeLastRuneInString(stem)
-		if sz <= 0 {
-			break
-		}
-		stem = stem[:len(stem)-sz]
+	stem = trimStem(stem, maxStem)
+	if stem == "" && ext != "" {
+		ext = ""
+		stem = trimStem(orig, 255-len(suffix))
 	}
 	if stem == "" {
 		stem = "file"

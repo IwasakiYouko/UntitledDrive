@@ -1187,6 +1187,7 @@ func (c *request) reserve(parent, name, conflict string, n int64) M {
 }
 func (c *request) reserveFor(parent, name, conflict string, n int64, streaming bool) M {
 	checkConflictMode(conflict)
+	name = nameOK(name)
 	f := c.folder(parent)
 	writable(f)
 	owner := f.s("ownerId")

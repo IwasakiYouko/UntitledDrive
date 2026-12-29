@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestFileWriteConflictIfMatchAndConflictCopy(t *testing.T) {
@@ -249,6 +250,22 @@ func TestFileWriteConflictIfMatchAndConflictCopy(t *testing.T) {
 	longCC := conflictCopyName(longName, "阳子", fixedTime, 0)
 	if len(longCC) > 255 || !strings.HasSuffix(longCC, ".pdf") {
 		t.Fatalf("long conflict copy name exceeded 255B or lost extension: len=%d %q", len(longCC), longCC)
+	}
+	// Multibyte stem smaller than 1 rune when ext consumes ~248B: must never emit leading space or >255B.
+	extEdge := "😀." + strings.Repeat("a", 247)
+	if got := safeRenameNode(extEdge, "file", 1); len(got) > 255 || !utf8.ValidString(got) || nameOK(got) != got {
+		t.Fatalf("safeRenameNode multibyte ext-edge invalid: len=%d %q", len(got), got)
+	}
+	if got := conflictCopyName(extEdge, "阳子", fixedTime, 0); len(got) > 255 || !utf8.ValidString(got) || nameOK(got) != got {
+		t.Fatalf("conflictCopyName multibyte ext-edge invalid: len=%d %q", len(got), got)
+	}
+	exact255 := strings.Repeat("中", 85)
+	if nameOK(exact255) != exact255 {
+		t.Fatalf("exact 255 UTF-8 byte CJK name must pass nameOK")
+	}
+	over256 := strings.Repeat("中", 84) + ".txt"
+	if r := callDrive("POST", "/api/v1/folders", cookieA, jsonPayload(M{"parentId": "", "name": over256}), jsonHdr); r.Code != 400 {
+		t.Fatalf("256 UTF-8 byte CJK+ext folder name expected 400 (no silent truncation), got %d %s", r.Code, r.Body.String())
 	}
 }
 
