@@ -290,16 +290,27 @@ func TestRemoteStagingAccountingLifecycleAndConcurrency(t *testing.T) {
 	})
 
 	const wdPool = "stgl-wd"
+	const wdPool2 = "stgl-wd2"
+	carolCookie := seedUserSession(d, "stgl-carol", "user", 64<<20)
 	profiles = map[string]profile{
-		"wd-life": {Driver: "webdav", URL: "https://127.0.0.1:8498/store", User: "u", Secret: "s", Approved: true},
+		"wd-life":  {Driver: "webdav", URL: "https://127.0.0.1:8498/store", User: "u", Secret: "s", Approved: true},
+		"wd-life2": {Driver: "webdav", URL: "https://127.0.0.1:8497/store", User: "u", Secret: "s", Approved: true},
 	}
 	d.addPool(wdPool, "Lifecycle WebDAV", 1<<20, 1)
 	d.rows("update pools set driver='webdav',profile='wd-life',endpoint_id=$1 where id=$2", profiles["wd-life"].identity(), wdPool)
+	d.addPool(wdPool2, "Lifecycle WebDAV 2", 1<<20, 1)
+	d.rows("update pools set driver='webdav',profile='wd-life2',endpoint_id=$1 where id=$2", profiles["wd-life2"].identity(), wdPool2)
 	wdMarker := d.one("select marker from pools where id=$1", wdPool).s("marker")
 
-	// Pin stgl-bob strictly to wdPool (allowOverflow=false).
+	// Pin stgl-alice strictly to default (source file must stay local), stgl-bob to wdPool, and stgl-carol to wdPool2.
+	if r := callDrive("PATCH", "/api/v1/admin/users/stgl-alice", superCookie, strings.NewReader(`{"poolRule":{"poolIds":["default"],"allowOverflow":false}}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("pin stgl-alice to default pool: %d %s", r.Code, r.Body.String())
+	}
 	if r := callDrive("PATCH", "/api/v1/admin/users/stgl-bob", superCookie, strings.NewReader(fmt.Sprintf(`{"poolRule":{"poolIds":[%q],"allowOverflow":false}}`, wdPool)), jsonHdr); r.Code != 200 {
 		t.Fatalf("pin stgl-bob to remote pool: %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("PATCH", "/api/v1/admin/users/stgl-carol", superCookie, strings.NewReader(fmt.Sprintf(`{"poolRule":{"poolIds":[%q],"allowOverflow":false}}`, wdPool2)), jsonHdr); r.Code != 200 {
+		t.Fatalf("pin stgl-carol to second remote pool: %d %s", r.Code, r.Body.String())
 	}
 
 	getPoolState := func() (M, M) {
@@ -337,9 +348,15 @@ func TestRemoteStagingAccountingLifecycleAndConcurrency(t *testing.T) {
 		t.Fatalf("upload src600: %d %s", srcRec.Code, srcRec.Body.String())
 	}
 	srcFileID := decodeJSON(t, srcRec).s("id")
+	if gotPool := d.one("select b.pool from versions v join blobs b on b.id=v.blob where v.file=$1 order by v.created desc limit 1", srcFileID).s("pool"); gotPool != "default" {
+		t.Fatalf("src600.bin expected on default pool, got %q", gotPool)
+	}
 
-	// Synthetic remote staging budget = 1000 B.
+	// Synthetic remote staging budget = 1000 B (shared globally across wdPool and wdPool2).
 	remoteStagingBudget = 1000
+	if _, sumInit := getPoolState(); jsonInt64(t, sumInit, "remoteStagingUsed") != 0 {
+		t.Fatalf("initial remoteStagingUsed expected 0, got %v", sumInit)
+	}
 
 	// Stage 1 + Stage 2: Cross-owner copy (600 B) + concurrent tus upload (400 B) share 1000 B budget cleanly.
 	cpRec := callDrive("POST", "/api/v1/files/"+srcFileID+"/copy", aliceCookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"conflict":"rename"}`, bobFolder)), jsonHdr)
@@ -395,7 +412,7 @@ func TestRemoteStagingAccountingLifecycleAndConcurrency(t *testing.T) {
 		t.Fatalf("after concurrent reservation expected copy=600 upload=400 used=1000, got item=%v sum=%v", wdItem, sum)
 	}
 
-	// Extra 100 B upload must be rejected 503 pool_staging_full + Retry-After (zero over-allocation).
+	// Extra 100 B upload on wdPool AND on second remote pool wdPool2 must both be rejected 503 pool_staging_full + Retry-After (shared global budget, zero over-allocation).
 	tusOver := callDrive("POST", "/api/upload/tus", bobCookie, nil, map[string]string{
 		"Tus-Resumable":   "1.0.0",
 		"Upload-Length":   "100",
@@ -403,6 +420,14 @@ func TestRemoteStagingAccountingLifecycleAndConcurrency(t *testing.T) {
 	})
 	if tusOver.Code != 503 || decodeJSON(t, tusOver).s("code") != "pool_staging_full" || tusOver.Header().Get("Retry-After") == "" {
 		t.Fatalf("excess 100 B tus expected 503 pool_staging_full + Retry-After, got %d hdr=%q %s", tusOver.Code, tusOver.Header().Get("Retry-After"), tusOver.Body.String())
+	}
+	tusOtherRemote := callDrive("POST", "/api/upload/tus", carolCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "100",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "carol-over100.bin"}),
+	})
+	if tusOtherRemote.Code != 503 || decodeJSON(t, tusOtherRemote).s("code") != "pool_staging_full" || tusOtherRemote.Header().Get("Retry-After") == "" {
+		t.Fatalf("cross-remote-pool 100 B tus under full global budget expected 503 pool_staging_full + Retry-After, got %d hdr=%q %s", tusOtherRemote.Code, tusOtherRemote.Header().Get("Retry-After"), tusOtherRemote.Body.String())
 	}
 
 	// Complete 400 B tus upload while copy is still in Phase 2: atomic handoff uploadReserved(400) -> pendingStagingBytes(400), zero double-count.
@@ -594,8 +619,69 @@ func TestRemoteStagingAccountingLifecycleAndConcurrency(t *testing.T) {
 		t.Fatalf("after DELETE tus expected used=%d, got %d", expectedAfterDone, jsonInt64(t, sum, "remoteStagingUsed"))
 	}
 
-	// Streaming multipart (ContentLength=-1) exceeding remaining staging returns 503 pool_staging_full + Retry-After (not 507 capacity) and leaks 0 bytes.
+	// Cross-remote-pool concurrency: bob (wdPool) and carol (wdPool2) race simultaneously for the exact remaining global staging budget (remAvail).
+	// Under pg_advisory_xact_lock(915277), strictly one gets 201 and the other gets 503 pool_staging_full + Retry-After (zero over-allocation).
 	remAvail := remoteStagingBudget - expectedAfterDone
+	type raceOutcome struct {
+		cookie string
+		code   int
+		loc    string
+		ra     string
+		body   string
+	}
+	raceStart := make(chan struct{})
+	raceCh := make(chan raceOutcome, 2)
+	for _, tc := range []struct {
+		cookie string
+		name   string
+	}{
+		{bobCookie, "race-wd1.bin"},
+		{carolCookie, "race-wd2.bin"},
+	} {
+		tc := tc
+		go func() {
+			<-raceStart
+			rec := callDrive("POST", "/api/upload/tus", tc.cookie, nil, map[string]string{
+				"Tus-Resumable":   "1.0.0",
+				"Upload-Length":   strconv.FormatInt(remAvail, 10),
+				"Upload-Metadata": tusMeta(map[string]string{"filename": tc.name}),
+			})
+			raceCh <- raceOutcome{
+				cookie: tc.cookie,
+				code:   rec.Code,
+				loc:    rec.Header().Get("Location"),
+				ra:     rec.Header().Get("Retry-After"),
+				body:   rec.Body.String(),
+			}
+		}()
+	}
+	close(raceStart)
+	r1, r2 := <-raceCh, <-raceCh
+	var won, lost raceOutcome
+	switch {
+	case r1.code == 201 && r2.code == 503:
+		won, lost = r1, r2
+	case r2.code == 201 && r1.code == 503:
+		won, lost = r2, r1
+	default:
+		t.Fatalf("cross-remote-pool concurrent race expected exactly one 201 and one 503, got r1=(%d %s) r2=(%d %s)", r1.code, r1.body, r2.code, r2.body)
+	}
+	if !strings.Contains(lost.body, `"pool_staging_full"`) || strings.TrimSpace(lost.ra) == "" {
+		t.Fatalf("cross-remote-pool loser expected pool_staging_full + Retry-After, got hdr=%q body=%s", lost.ra, lost.body)
+	}
+	_, sum = getPoolState()
+	if jsonInt64(t, sum, "remoteStagingUsed") != remoteStagingBudget {
+		t.Fatalf("after cross-remote-pool race expected remoteStagingUsed=%d, got %d", remoteStagingBudget, jsonInt64(t, sum, "remoteStagingUsed"))
+	}
+	if delWin := callDrive("DELETE", won.loc, won.cookie, nil, map[string]string{"Tus-Resumable": "1.0.0"}); delWin.Code != 204 {
+		t.Fatalf("DELETE cross-remote-pool winner expected 204, got %d %s", delWin.Code, delWin.Body.String())
+	}
+	_, sum = getPoolState()
+	if jsonInt64(t, sum, "remoteStagingUsed") != expectedAfterDone {
+		t.Fatalf("after releasing cross-remote-pool winner expected used=%d, got %d", expectedAfterDone, jsonInt64(t, sum, "remoteStagingUsed"))
+	}
+
+	// Streaming multipart (ContentLength=-1) exceeding remaining staging returns 503 pool_staging_full + Retry-After (not 507 capacity) and leaks 0 bytes.
 	streamBuf, streamCT := multipartBody(t, "", "stream-over.bin", bytes.Repeat([]byte("Z"), int(remAvail+100)))
 	streamRec := callDrive("POST", "/api/v1/files", bobCookie, struct{ io.Reader }{streamBuf}, map[string]string{"Content-Type": streamCT})
 	raStream, raErr := strconv.Atoi(strings.TrimSpace(streamRec.Header().Get("Retry-After")))
