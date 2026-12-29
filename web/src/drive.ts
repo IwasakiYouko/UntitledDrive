@@ -2961,7 +2961,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   loadMoreCtrl?.abort();loadMoreCtrl=null
   resetFilterTail()
   hideStaleNotice()
-  refreshErrCount=0;unsatisfiedCursorRetries=0;needsOnlineRefresh=false;needsLoadMoreResume=false;offlineDuringFetch=false
+  refreshErrCount=0;unsatisfiedCursorRetries=0;needsOnlineRefresh=false;needsLoadMoreResume=false;offlineDuringFetch=false;offlineDuringRefresh=false
   const preFetchAcks=pendingRefresh?pendingRefresh.acks:[]
   pendingRefresh=null
   pageCursor='';pageHasMore=false;loadingMore=false;loadMoreErr=''
@@ -3119,6 +3119,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    return
   }
   refreshInFlight=true
+  offlineDuringRefresh=false
   cancelRefreshTimers()
   loadMoreCtrl?.abort();loadMoreCtrl=null;loadingMore=false
   filterCtrl?.abort();filterCtrl=null;filterLoading=false
@@ -3471,7 +3472,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   ask(leaveShareLabel,leaveShareConfirm(rootName,subName),async()=>{
    leavingCurrentShare=true
    cancelRefreshTimers()
-   refreshCtrl?.abort();refreshCtrl=null;refreshInFlight=false
+   refreshCtrl?.abort();refreshCtrl=null;refreshInFlight=false;offlineDuringRefresh=false
    loadMoreCtrl?.abort();loadMoreCtrl=null;loadingMore=false
    try{
     await leaveShare(rootId,cf.shareId,signal)
@@ -3590,7 +3591,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  observer.observe(area);signal.addEventListener('abort',()=>observer.disconnect())
  }
  window.addEventListener('fileschanged',ev=>{
-  const d=(ev as CustomEvent<{uid?:string;remote?:boolean;resync?:boolean;reason?:string;source?:string;targetCursor?:string;parentId?:string;handled?:boolean;ack?:(ok:boolean,appliedCursor?:string)=>void}>).detail
+  const d=(ev as CustomEvent<{uid?:string;remote?:boolean;resync?:boolean;reason?:string;source?:string;targetCursor?:string;opaque?:boolean;parentId?:string;handled?:boolean;ack?:(ok:boolean,appliedCursor?:string)=>void}>).detail
   if(d?.uid&&d.uid!==state.user?.id)return
   if(d)d.handled=true
   if(!d?.remote&&state.user?.id)notifSync.broadcastFilesChanged(state.user.id)
@@ -3599,7 +3600,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    reason:d?.reason||'',
    resync:Boolean(d?.resync),
    targetCursor:typeof d?.targetCursor==='string'?d.targetCursor:'',
-   opaque:!d?.remote,
+   opaque:!d?.remote||Boolean(d?.opaque),
    ack:d?.ack
   })
  },{signal})

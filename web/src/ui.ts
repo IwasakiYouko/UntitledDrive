@@ -1322,7 +1322,7 @@ function createNotificationSync(){
  let changeReqCtrl:AbortController|null=null
  let probeReqCtrl:AbortController|null=null
  let authReqCtrl:AbortController|null=null
- let pendingFileSync:{reason:string;resync:boolean;source:'sse'|'tab'|'poll';targetCursor:string;force?:boolean}|null=null
+ let pendingFileSync:{reason:string;resync:boolean;source:'sse'|'tab'|'poll';targetCursor:string;force?:boolean;opaque?:boolean}|null=null
  let listenersBound=false
 
  const abortInflightSync=()=>{
@@ -1355,7 +1355,7 @@ function createNotificationSync(){
    window.dispatchEvent(new CustomEvent('notificationschanged',{detail:{uid,sync:true,refreshList:true,source}}))
   }
  }
- const dispatchFilesChanged=(uid:string,detail:{remote:boolean;resync:boolean;reason:string;source:'sse'|'tab'|'poll';targetCursor?:string})=>{
+ const dispatchFilesChanged=(uid:string,detail:{remote:boolean;resync:boolean;reason:string;source:'sse'|'tab'|'poll';targetCursor?:string;opaque?:boolean})=>{
   if(!uid||uid!==activeUid||state.user?.id!==uid)return
   const targetCursor=isCursorId(detail.targetCursor)?detail.targetCursor:''
   let settled=false
@@ -1383,16 +1383,17 @@ function createNotificationSync(){
    }
    if(targetCursor)advanceChangeCursor(targetCursor)
   }
-  const payload={uid,remote:detail.remote,resync:detail.resync,reason:detail.reason,source:detail.source,targetCursor,handled:false,ack}
+  const payload={uid,remote:detail.remote,resync:detail.resync,reason:detail.reason,source:detail.source,targetCursor,opaque:Boolean(detail.opaque),handled:false,ack}
   window.dispatchEvent(new CustomEvent('fileschanged',{detail:payload}))
   if(!payload.handled)ack(true)
  }
  const scheduleFileSync=(uid:string,reason:string,resync:boolean,source:'sse'|'tab'|'poll',targetCursor='',force=false)=>{
   if(!uid||uid!==activeUid||state.user?.id!==uid)return
   const cleanCursor=isCursorId(targetCursor)?targetCursor:''
+  const isOpaque=!cleanCursor&&!resync
   if(cleanCursor&&cursorGreater(cleanCursor,lastQueuedChangeId))lastQueuedChangeId=cleanCursor
   if(!pendingFileSync){
-   pendingFileSync={reason:reason||'change',resync,source,targetCursor:cleanCursor,force}
+   pendingFileSync={reason:reason||'change',resync,source,targetCursor:cleanCursor,force,opaque:isOpaque}
   }else{
    if(resync&&!pendingFileSync.resync){
     pendingFileSync.resync=true
@@ -1402,6 +1403,7 @@ function createNotificationSync(){
     if(cleanCursor&&cursorGreater(cleanCursor,pendingFileSync.targetCursor))pendingFileSync.targetCursor=cleanCursor
    }
    if(force)pendingFileSync.force=true
+   if(isOpaque)pendingFileSync.opaque=true
    if(fileReasonPriority(reason)>fileReasonPriority(pendingFileSync.reason))pendingFileSync.reason=reason
    pendingFileSync.source=source
   }
@@ -1410,7 +1412,7 @@ function createNotificationSync(){
    if(fileCoalesceTimer){clearTimeout(fileCoalesceTimer);fileCoalesceTimer=0}
    const next=pendingFileSync
    pendingFileSync=null
-   dispatchFilesChanged(uid,{remote:true,resync:next.resync,reason:next.reason,source:next.source,targetCursor:next.targetCursor})
+   dispatchFilesChanged(uid,{remote:true,resync:next.resync,reason:next.reason,source:next.source,targetCursor:next.targetCursor,opaque:next.opaque})
    return
   }
   if(fileCoalesceTimer)return
@@ -1419,8 +1421,8 @@ function createNotificationSync(){
    const next=pendingFileSync
    pendingFileSync=null
    if(!next)return
-   if(!next.force&&!next.resync&&next.reason!=='revoke'&&next.reason!=='share'&&next.targetCursor&&!cursorGreater(next.targetCursor,lastChangeId))return
-   dispatchFilesChanged(uid,{remote:true,resync:next.resync,reason:next.reason,source:next.source,targetCursor:next.targetCursor})
+   if(!next.force&&!next.opaque&&!next.resync&&next.reason!=='revoke'&&next.reason!=='share'&&next.targetCursor&&!cursorGreater(next.targetCursor,lastChangeId))return
+   dispatchFilesChanged(uid,{remote:true,resync:next.resync,reason:next.reason,source:next.source,targetCursor:next.targetCursor,opaque:next.opaque})
   },200)
  }
  const advanceChangeCursor=(raw:unknown):boolean=>{
