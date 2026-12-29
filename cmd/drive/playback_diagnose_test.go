@@ -11657,3 +11657,88 @@ func TestPublicLinkSiteThrottleOneMBPerSecLoopback(t *testing.T) {
 		t.Fatalf("public folder ZIP leaked bundle slot after completion: active=%d queue=%d", ga, gq)
 	}
 }
+
+func TestTranscodeCacheEvictionRequeuesAndVersionInvalidation(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupSharedDriveFixture(t)
+	cookieUser := seedUserSession(d, "tce-u", "user", 64<<20)
+	cookieSuper := seedUserSession(d, "tce-sup", "superadmin", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	d.rows(`update settings set vals=vals||'{"transcode":true,"height":1080}'::jsonb where section='media'`)
+
+	origRunner := transcodeRunner
+	t.Cleanup(func() { transcodeRunner = origRunner })
+	transcodeRunner = func(ctx context.Context, input, output, mode string, height int64) {
+		must(os.WriteFile(output, []byte(fmt.Sprintf("mp4-%dp-%s", height, filepath.Base(input))), 0600))
+	}
+
+	b1, ct1 := multipartBody(t, "", "ep1.mkv", []byte("episode1-hevc-v1-bytes"))
+	up1 := callDrive("POST", "/api/v1/files", cookieUser, b1, map[string]string{"Content-Type": ct1})
+	if up1.Code != 200 {
+		t.Fatalf("upload v1: %d %s", up1.Code, up1.Body.String())
+	}
+	f1 := decodeJSON(t, up1)
+	fileID, v1ID := f1.s("id"), f1.s("versionId")
+
+	// 1. Enqueue & finish v1 transcode -> 200 cache hit.
+	q1 := callDrive("GET", "/api/v1/files/"+fileID+"/preview?mode=transcode", cookieUser, nil, nil)
+	if q1.Code != 503 || decodeJSON(t, q1).s("status") != "queued" {
+		t.Fatalf("initial v1 transcode expected 503 queued, got %d %s", q1.Code, q1.Body.String())
+	}
+	if !runOneTranscodeJob(d) {
+		t.Fatal("expected transcode worker to process v1")
+	}
+	hit1 := callDrive("GET", "/api/v1/files/"+fileID+"/preview?mode=transcode", cookieUser, nil, nil)
+	if hit1.Code != 200 || !strings.HasPrefix(hit1.Body.String(), "mp4-1080p-") {
+		t.Fatalf("v1 transcode cache hit failed: %d %q", hit1.Code, hit1.Body.String())
+	}
+
+	// 2. Evict media cache (clearMediaCache) -> direct derived() call (simulating TOCTOU miss) MUST re-queue
+	//    via queueVideo (returning jobId + status=queued + versionId) instead of panicking with bare 503!
+	if clr := callDrive("POST", "/api/v1/admin/media/cache/clear", cookieSuper, strings.NewReader(`{"category":"media"}`), jsonHdr); clr.Code != 200 {
+		t.Fatalf("clear media cache: %d %s", clr.Code, clr.Body.String())
+	}
+	rowV1 := d.one(`select t.id,t.name,t.blob,t.pool,t.hash,t.size,t.version_id "versionId" from tree t where t.id=$1`, fileID)
+	reqMiss := &request{
+		db:     d,
+		r:      httptest.NewRequest("GET", "/api/v1/files/"+fileID+"/preview?mode=transcode", nil),
+		w:      httptest.NewRecorder(),
+		method: "GET",
+		status: 200,
+		uid:    "tce-u",
+		sid:    "tce-sid",
+		role:   "user",
+	}
+	resAny := reqMiss.derived(rowV1, d.open(rowV1), "transcode", ".mp4", "video/mp4", d.settings("media"))
+	resMap, ok := resAny.(M)
+	if !ok || reqMiss.status != 503 || resMap.s("code") != "transcoding" || resMap.s("status") != "queued" || resMap.s("jobId") == "" || resMap.s("versionId") != v1ID {
+		t.Fatalf("derived() transcode cache miss must atomically re-queue, got status=%d res=%#v", reqMiss.status, resAny)
+	}
+	if !runOneTranscodeJob(d) {
+		t.Fatal("expected transcode worker to rebuild evicted v1")
+	}
+	hitAfterEvict := callDrive("GET", "/api/v1/files/"+fileID+"/preview?mode=transcode", cookieUser, nil, nil)
+	if hitAfterEvict.Code != 200 {
+		t.Fatalf("rebuilt v1 preview expected 200, got %d %s", hitAfterEvict.Code, hitAfterEvict.Body.String())
+	}
+
+	// 3. Changing media.height (1080 -> 720) invalidates the cached 1080p key and queues a new 720p transcode.
+	d.rows(`update settings set vals=vals||'{"height":720}'::jsonb where section='media'`)
+	q720 := callDrive("GET", "/api/v1/files/"+fileID+"/preview?mode=transcode", cookieUser, nil, nil)
+	if q720.Code != 503 {
+		t.Fatalf("after height change expected 503 queued for 720p, got %d %q", q720.Code, q720.Body.String())
+	}
+	q720Body := decodeJSON(t, q720)
+	if q720Body.s("status") != "queued" || q720Body.s("jobId") == resMap.s("jobId") {
+		t.Fatalf("height change must queue a distinct 720p job, got %v", q720Body)
+	}
+	if !runOneTranscodeJob(d) {
+		t.Fatal("expected worker to build 720p derivative")
+	}
+	hit720 := callDrive("GET", "/api/v1/files/"+fileID+"/preview?mode=transcode", cookieUser, nil, nil)
+	if hit720.Code != 200 || !strings.HasPrefix(hit720.Body.String(), "mp4-720p-") {
+		t.Fatalf("720p preview mismatch: %d %q", hit720.Code, hit720.Body.String())
+	}
+}

@@ -198,8 +198,10 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  const isMD=/\.md$/i.test(name)
  let renderMD=isMD
  const ctrl=new AbortController()
+ let reqCtrl:AbortController|null=null
+ let reqSeq=0
  const dialog=body.closest('dialog')
- const abort=()=>ctrl.abort()
+ const abort=()=>{ctrl.abort();reqCtrl?.abort();reqCtrl=null}
  dialog?.addEventListener('close',abort,{once:true})
  opts?.signal?.addEventListener('abort',abort,{once:true})
  function show(buffer:ArrayBuffer,partial:boolean){
@@ -220,26 +222,34 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  render()
  }
  const run=async()=>{
+  if(ctrl.signal.aborted)return
+  reqCtrl?.abort()
+  const rc=new AbortController()
+  reqCtrl=rc
+  const seq=++reqSeq
   body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   try{
-   const r=await response(path.slice(base.length),'GET',undefined,{Range:'bytes=0-524287'},ctrl.signal)
+   const r=await response(path.slice(base.length),'GET',undefined,{Range:'bytes=0-524287'},rc.signal)
+   if(ctrl.signal.aborted||rc.signal.aborted||seq!==reqSeq)return
    const ct=(r.headers.get('Content-Type')||'').split(';')[0].trim().toLowerCase()
    if(opts?.onNonText&&ct&&!ct.startsWith('text/')&&ct!=='application/json'&&ct!=='application/xml'){
     await r.body?.cancel().catch(()=>{})
-    if(!ctrl.signal.aborted)opts.onNonText()
+    if(!ctrl.signal.aborted&&!rc.signal.aborted&&seq===reqSeq)opts.onNonText()
     return
    }
    const count=Number(r.headers.get('Content-Range')?.split('/')[1]||r.headers.get('Content-Length'))
    const buffer=await (await r.blob()).slice(0,524288).arrayBuffer()
-   if(ctrl.signal.aborted)return
+   if(ctrl.signal.aborted||rc.signal.aborted||seq!==reqSeq)return
    show(buffer,count>buffer.byteLength)
   }catch(e){
-   if(ctrl.signal.aborted)return
+   if(ctrl.signal.aborted||rc.signal.aborted||seq!==reqSeq)return
    if(opts?.onNonText&&e instanceof ApiError&&(e.code==='transcoding'||e.code==='transcode_disabled'||e.code==='probe'||e.status===415)){
     opts.onNonText()
     return
    }
    body.replaceChildren(h('div','error',message(e)),btn(retry,()=>void run()))
+  }finally{
+   if(reqCtrl===rc)reqCtrl=null
   }
  }
  void run()
@@ -437,11 +447,22 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  let starting=false,renewing=false,renewBlocking=false,resumeAfterRenew=false,revoked=false,disposed=false,ticketErrorRetries=0
  let loadedOnce=false,hasLoadedMetadata=false,internalPause=false,autoTriedFallback=false
  let internalSeekTarget:number|null=null
- let runCtrl:AbortController|null=null,renewCtrl:AbortController|null=null,authCtrl:AbortController|null=null
+ let runCtrl:AbortController|null=null,renewCtrl:AbortController|null=null,authCtrl:AbortController|null=null,errCtrl:AbortController|null=null
+ let infoDlg:HTMLDialogElement|null=null,infoCtrl:AbortController|null=null
  let subItems:SubtitleTrackItem[]=[],subSelect:HTMLSelectElement|null=null
  let subListCtrl:AbortController|null=null,subCtrl:AbortController|null=null
  let activeTrackEl:HTMLTrackElement|null=null,activeSubUrl='',activeSubId='',desiredSubId=''
  let internalTrackChange=false
+ const closeInfoModal=()=>{
+  infoCtrl?.abort();infoCtrl=null
+  const dlg=infoDlg;infoDlg=null
+  if(dlg?.open)dlg.close()
+ }
+ const updateVideoPoster=(ver:string)=>{
+  if(!isPublic&&player instanceof HTMLVideoElement){
+   player.poster=ver?param(src('thumbnail'),'v',ver):src('thumbnail')
+  }
+ }
 
  const applyActiveSubtitle=()=>{
   if(!desiredSubId||activeSubId!==desiredSubId||!activeTrackEl?.track)return
@@ -572,6 +593,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   if(!nextVer||opts?.isPinnedVersion)return false
   if(!observedVersionId){
    observedVersionId=nextVer
+   updateVideoPoster(nextVer)
    const nextKey=makeFileKey(nextVer)
    if(nextKey&&nextKey!==activeFileKey){
     activeFileKey=nextKey
@@ -585,8 +607,12 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   if(nextVer===observedVersionId)return false
   if(midPlayback)flushResume(true)
   observedVersionId=nextVer
+  observedJobId=''
+  autoTriedFallback=false
   activeFileKey=makeFileKey(nextVer)
   versionChangedNotice=true
+  updateVideoPoster(nextVer)
+  closeInfoModal()
   if(desiredSubId||activeTrackEl){
    clearSubtitle()
    if(subSelect)subSelect.value=''
@@ -623,11 +649,16 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    resumePromptHandled=true
    pendingSavedResume=0
    const curDur=knownDuration(player)
-   if(curDur>0&&at>=curDur){
+   if(curDur>0&&isResumeOutOfBounds(at,curDur)){
     resumeTime=0
     clearSavedResume(activeFileKey)
-    if(Number.isFinite(player.currentTime)&&player.currentTime>=curDur)safeSeek(0,true)
-    setStatusText(outOfRangeText())
+    if(at>=curDur){
+     if(Number.isFinite(player.currentTime)&&player.currentTime>=curDur)safeSeek(0,true)
+     setStatusText(outOfRangeText())
+    }else{
+     if(Number.isFinite(player.currentTime)&&player.currentTime>0)safeSeek(0,true)
+     clearStatus()
+    }
     return
    }
    resumeTime=at
@@ -711,6 +742,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   runCtrl?.abort();runCtrl=null
   renewCtrl?.abort();renewCtrl=null
   authCtrl?.abort();authCtrl=null
+  errCtrl?.abort();errCtrl=null
   delete status.dataset.resumePromptAt
   starting=false;renewing=false;renewBlocking=false;resumeAfterRenew=false;loadedOnce=false;hasLoadedMetadata=false;activeMetaSeq=0;activeMetaUrl='';internalSeekTarget=null
  }
@@ -730,6 +762,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   sequence++
   abortPending()
   pendingRestoreTime=0
+  closeInfoModal()
   subListCtrl?.abort();subListCtrl=null
   clearSubtitle()
   if(subSelect)subSelect.value=''
@@ -873,6 +906,12 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   player.onerror=async()=>{
    if(disposed||revoked||version!==sequence||!expectedUrl||currentUrl!==expectedUrl)return
    clearAuthTimer()
+   errCtrl?.abort()
+   const ec=new AbortController()
+   errCtrl=ec
+   const onRunAbort=()=>ec.abort()
+   ctrl?.signal.addEventListener('abort',onRunAbort,{once:true})
+   const stale=()=>disposed||revoked||version!==sequence||currentUrl!==expectedUrl||errCtrl!==ec||ec.signal.aborted||Boolean(ctrl?.signal.aborted)
    let reason=t(!nativeHLS&&kind==='video'
     ?'当前浏览器不支持原生 HLS，且此模式无法播放；请切换下方 MP4 转封装 / 转换音轨 / 完整转码或仅音频模式。|Native HLS is not supported in this browser and this playback mode failed. Switch to MP4 remux, audio-track conversion, transcode, or audio-only below.|このブラウザはネイティブ HLS 非対応のため、別のモード（MP4 再多重化・音声変換・再エンコード・音声のみ）へ切り替えてください。'
     :'此浏览器无法播放，请切换转换方式。|Choose another playback mode.|再生方式を変更してください。')
@@ -881,144 +920,150 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    let preferred:string[]|undefined
    let allowRetry=true
    try{
-    const probe=await response(expectedUrl.slice(base.length),'GET',undefined,{Range:'bytes=0-0'},ctrl?.signal)
-    probeContentType=(probe.headers.get('Content-Type')||'').split(';')[0].trim().toLowerCase()
-    await probe.body?.cancel()
-   }catch(e){
-    httpFailed=true
-    if(disposed||version!==sequence||currentUrl!==expectedUrl||ctrl?.signal.aborted)return
-    if(isAuthLoss(e)){stopOnAuthLoss(e);return}
-    if(e instanceof ApiError&&e.status===403&&e.code==='ticket_expired'){
-     if(ticketErrorRetries<1){
-      ticketErrorRetries++
-      if(renewing){if(!player.paused)resumeAfterRenew=true;return}
-      void renewTicket(!player.paused)
-      return
-     }
-     nextRenewAt=0
-     clearRenewTimer()
-     player.pause()
-     reason=t('播放凭证连续失效，请检查设备时间后重试。|Playback ticket keeps expiring. Check your clock and retry.|再生チケットの失効が続いています。時刻を確認して再試行してください。')
-    }else{
-     reason=message(e)
-     if(e instanceof ApiError&&e.code==='transcoding'){
-      const respVer=typeof e.data?.versionId==='string'?e.data.versionId:''
-      const respJobId=typeof e.data?.jobId==='string'?e.data.jobId:''
-      let nextAttempt=attempt
-      if(!opts?.isPinnedVersion&&respVer&&respVer!==observedVersionId){
-       if(syncObservedVersion(respVer,false))nextAttempt=0
-      }else if(!opts?.isPinnedVersion&&respJobId&&observedJobId&&respJobId!==observedJobId){
-       versionChangedNotice=true
-       resumeTime=0;pendingRestoreTime=0;pendingSavedResume=0;resumePromptHandled=true
-       nextAttempt=0
-      }
-      if(respJobId)observedJobId=respJobId
-      if(['queued','running'].includes(e.jobStatus||'')&&nextAttempt<120){
-       const waitActions:HTMLElement[]=[]
-       if(Object.hasOwn(modeLabels,'audio'))waitActions.push(btn(modeLabels.audio,()=>switchToMode('audio'),'outline'))
-       if(!opts?.previewOnly&&opts?.onDownload)waitActions.push(btn('下载查看|Download|ダウンロード',opts.onDownload,'outline'))
-       const waitText=versionChangedNotice
-        ?'检测到文件已更新为新版本，正在为最新版本后台转码（720p MP4；旧版本任务不会覆盖当前版本），完成后将自动播放。|A newer file version was detected. Converting the latest version in the background (720p MP4; older jobs will not replace it). Playback will start automatically once ready.|新しいバージョンを検出しました。最新版をバックグラウンドで再エンコード中（720p MP4・旧タスクは上書きしません）です。完了後に自動再生します。'
-        :opts?.isHistoricalVersion
-         ?'正在后台转码所选历史版本（720p MP4，不影响当前版本），完成后将自动播放。|Converting the selected historical version in the background (720p MP4; does not affect the current version). Playback will start automatically once ready.|選択した履歴バージョンをバックグラウンドで再エンコード中（720p MP4・最新版には影響しません）です。完了後に自動再生します。'
-         :'视频正在后台转码（720p MP4），完成后将自动播放。|Converting video in background (720p MP4). Playback will start automatically once ready.|バックグラウンドで再エンコード中（720p MP4）です。完了後に自動再生します。'
-       status.replaceChildren(
-        h('p','wrap',t(waitText)),
-        ...(waitActions.length?[h('div','row mediaActions',...waitActions)]:[])
-       )
-       retryTimer=window.setTimeout(()=>{if(!disposed&&version===sequence&&player.isConnected)void start(nextAttempt+1)},5000)
+    try{
+     const probe=await response(expectedUrl.slice(base.length),'GET',undefined,{Range:'bytes=0-0'},ec.signal)
+     probeContentType=(probe.headers.get('Content-Type')||'').split(';')[0].trim().toLowerCase()
+     await probe.body?.cancel()
+    }catch(e){
+     httpFailed=true
+     if(stale())return
+     if(isAuthLoss(e)){stopOnAuthLoss(e);return}
+     if(e instanceof ApiError&&e.status===403&&e.code==='ticket_expired'){
+      if(ticketErrorRetries<1){
+       ticketErrorRetries++
+       if(renewing){if(!player.paused)resumeAfterRenew=true;return}
+       void renewTicket(!player.paused)
        return
       }
-      if(e.jobStatus==='paused'){
-       reason=t('该版本的视频转码任务已被管理员暂停，请等待恢复，或切换仅音频 / 下载查看。|Transcoding for this video version is paused by an administrator. Wait for it to resume, or switch to audio-only / download.|このバージョンの動画再エンコードは管理者により一時停止中です。再開を待つか、音声のみ・ダウンロードをご利用ください。')
-      }else if(e.jobStatus==='cancelled'){
-       reason=t('该版本的视频转码任务已被取消，可点击重试重新排队，或切换仅音频 / 下载查看。|Transcoding for this video version was cancelled. Click Retry to queue again, or switch to audio-only / download.|このバージョンの動画再エンコードは中止されました。再試行で再登録するか、音声のみ・ダウンロードをご利用ください。')
-      }else if(e.jobStatus==='failed'){
-       const limitReason=conversionLimitReason(e)
-       if(limitReason){
-        const msg=conversionLimitMessage(limitReason,0,'transcode',Boolean(opts?.previewOnly))
-        reason=`${msg.headline} ${msg.guide}`
-       }else{
-        const jobErr=typeof e.data?.jobError==='string'?e.data.jobError.trim():''
-        if(jobErr){
-         const l=lang()
-         reason=l==='en'?`Conversion failed (${jobErr}). Ask an administrator to check or retry the job, or try audio-only / download.`
-          :l==='ja'?`変換に失敗しました（${jobErr}）。管理者に確認・再試行を依頼するか、音声のみ・ダウンロードをご利用ください。`
-          :`转码失败（${jobErr}），请联系管理员核实或重试任务，或切换仅音频 / 下载查看。`
+      nextRenewAt=0
+      clearRenewTimer()
+      player.pause()
+      reason=t('播放凭证连续失效，请检查设备时间后重试。|Playback ticket keeps expiring. Check your clock and retry.|再生チケットの失効が続いています。時刻を確認して再試行してください。')
+     }else{
+      reason=message(e)
+      if(e instanceof ApiError&&e.code==='transcoding'){
+       const respVer=typeof e.data?.versionId==='string'?e.data.versionId:''
+       const respJobId=typeof e.data?.jobId==='string'?e.data.jobId:''
+       let nextAttempt=attempt
+       if(!opts?.isPinnedVersion&&respVer&&respVer!==observedVersionId){
+        if(syncObservedVersion(respVer,false))nextAttempt=0
+       }else if(!opts?.isPinnedVersion&&respJobId&&observedJobId&&respJobId!==observedJobId){
+        versionChangedNotice=true
+        resumeTime=0;pendingRestoreTime=0;pendingSavedResume=0;resumePromptHandled=true
+        nextAttempt=0
+       }
+       if(respJobId)observedJobId=respJobId
+       if(['queued','running'].includes(e.jobStatus||'')&&nextAttempt<120){
+        const waitActions:HTMLElement[]=[]
+        if(Object.hasOwn(modeLabels,'audio'))waitActions.push(btn(modeLabels.audio,()=>switchToMode('audio'),'outline'))
+        if(!opts?.previewOnly&&opts?.onDownload)waitActions.push(btn('下载查看|Download|ダウンロード',opts.onDownload,'outline'))
+        const waitText=versionChangedNotice
+         ?'检测到文件已更新为新版本，正在为最新版本后台转码（720p MP4；旧版本任务不会覆盖当前版本），完成后将自动播放。|A newer file version was detected. Converting the latest version in the background (720p MP4; older jobs will not replace it). Playback will start automatically once ready.|新しいバージョンを検出しました。最新版をバックグラウンドで再エンコード中（720p MP4・旧タスクは上書きしません）です。完了後に自動再生します。'
+         :opts?.isHistoricalVersion
+          ?'正在后台转码所选历史版本（720p MP4，不影响当前版本），完成后将自动播放。|Converting the selected historical version in the background (720p MP4; does not affect the current version). Playback will start automatically once ready.|選択した履歴バージョンをバックグラウンドで再エンコード中（720p MP4・最新版には影響しません）です。完了後に自動再生します。'
+          :'视频正在后台转码（720p MP4），完成后将自动播放。|Converting video in background (720p MP4). Playback will start automatically once ready.|バックグラウンドで再エンコード中（720p MP4）です。完了後に自動再生します。'
+        status.replaceChildren(
+         h('p','wrap',t(waitText)),
+         ...(waitActions.length?[h('div','row mediaActions',...waitActions)]:[])
+        )
+        clearTimeout(retryTimer)
+        retryTimer=window.setTimeout(()=>{if(!disposed&&!revoked&&version===sequence&&player.isConnected)void start(nextAttempt+1)},5000)
+        return
+       }
+       if(e.jobStatus==='paused'){
+        reason=t('该版本的视频转码任务已被管理员暂停，请等待恢复，或切换仅音频 / 下载查看。|Transcoding for this video version is paused by an administrator. Wait for it to resume, or switch to audio-only / download.|このバージョンの動画再エンコードは管理者により一時停止中です。再開を待つか、音声のみ・ダウンロードをご利用ください。')
+       }else if(e.jobStatus==='cancelled'){
+        reason=t('该版本的视频转码任务已被取消，可点击重试重新排队，或切换仅音频 / 下载查看。|Transcoding for this video version was cancelled. Click Retry to queue again, or switch to audio-only / download.|このバージョンの動画再エンコードは中止されました。再試行で再登録するか、音声のみ・ダウンロードをご利用ください。')
+       }else if(e.jobStatus==='failed'){
+        const limitReason=conversionLimitReason(e)
+        if(limitReason){
+         const msg=conversionLimitMessage(limitReason,0,'transcode',Boolean(opts?.previewOnly))
+         reason=`${msg.headline} ${msg.guide}`
         }else{
-         reason=t('转码失败，请联系管理员重试任务，或切换仅音频 / 下载查看。|Conversion failed. Ask an administrator to retry, or try audio-only / download.|変換に失敗しました。管理者に再試行を依頼するか、音声のみ・ダウンロードをご利用ください。')
+         const jobErr=typeof e.data?.jobError==='string'?e.data.jobError.trim():''
+         if(jobErr){
+          const l=lang()
+          reason=l==='en'?`Conversion failed (${jobErr}). Ask an administrator to check or retry the job, or try audio-only / download.`
+           :l==='ja'?`変換に失敗しました（${jobErr}）。管理者に確認・再試行を依頼するか、音声のみ・ダウンロードをご利用ください。`
+           :`转码失败（${jobErr}），请联系管理员核实或重试任务，或切换仅音频 / 下载查看。`
+         }else{
+          reason=t('转码失败，请联系管理员重试任务，或切换仅音频 / 下载查看。|Conversion failed. Ask an administrator to retry, or try audio-only / download.|変換に失敗しました。管理者に再試行を依頼するか、音声のみ・ダウンロードをご利用ください。')
+         }
         }
        }
-      }
-      preferred=['audio']
-     }else if(e instanceof ApiError&&e.code==='conversion'&&conversionLimitReason(e)){
-      const limitReason=conversionLimitReason(e) as 'tmp_limit_exceeded'|'cache_limit_exceeded'
-      const limitBytes=typeof e.data?.limitBytes==='number'&&e.data.limitBytes>0?e.data.limitBytes:0
-      const msg=conversionLimitMessage(limitReason,limitBytes,'media',Boolean(opts?.previewOnly))
-      reason=`${msg.headline} ${msg.guide}`
-      preferred=['audio']
-      allowRetry=limitReason==='tmp_limit_exceeded'
-     }else if(e instanceof ApiError&&e.code==='transcode_disabled'){
-      reason=t('该视频编码需要完整转码，管理员尚未开启完整转码；可改用仅音频或下载查看。|This video codec requires full transcoding, which is disabled by the administrator. Try audio-only or download the file.|この動画コーデックは再エンコードが必要ですが管理者が無効にしています。音声のみまたはダウンロードをご利用ください。')
-      preferred=['audio']
-      allowRetry=false
-     }else if(mode==='remux'){
-      preferred=['audio-track','transcode','audio']
-     }else if(mode==='audio-track'){
-      preferred=['transcode','audio']
-     }else if(mode==='transcode'){
-      preferred=['audio']
-     }
-    }
-   }
-   if(!httpFailed&&!disposed&&!revoked&&version===sequence&&currentUrl===expectedUrl){
-    if(probeContentType.startsWith('text/')){
-     reason=t('该文件为纯文本内容，不是可播放的媒体流。|This file is plain text rather than a playable media stream.|このファイルはプレーンテキストであり、再生可能なメディアストリームではありません。')
-     preferred=[]
-     allowRetry=false
-    }else if(kind==='audio'&&mode===''&&!autoTriedFallback){
-     autoTriedFallback=true
-     switchToMode('audio',t('浏览器无法直接播放该音频格式，已自动切换为 AAC（M4A）…|Direct audio playback failed; switching to AAC (M4A)…|直接再生できないため AAC（M4A）へ自動切替中…'))
-     return
-    }else if(kind==='video'&&mode===''&&!isPublic){
-     try{
-      const info=await api<{streams?:Array<Record<string,string>>}>(src('media').slice(base.length),'GET',undefined,ctrl?.signal)
-      if(disposed||revoked||version!==sequence||currentUrl!==expectedUrl||ctrl?.signal.aborted)return
-      const streams=Array.isArray(info.streams)?info.streams:[]
-      const vid=(streams.find(s=>s.codec_type==='video')?.codec_name||'').toLowerCase()
-      const aud=(streams.find(s=>s.codec_type==='audio')?.codec_name||'').toLowerCase()
-      if((vid==='hevc'||vid==='h265')&&!browserCanDecodeHEVC(player)){
-       reason=t('当前浏览器不支持直接解码 HEVC（H.265）视频，需要完整转码或下载查看。|This browser cannot decode HEVC (H.265) directly. Use Transcode or download the file.|このブラウザは HEVC（H.265）を直接再生できません。再エンコードするかダウンロードしてください。')
-       preferred=['transcode','audio']
+       preferred=['audio']
+      }else if(e instanceof ApiError&&e.code==='conversion'&&conversionLimitReason(e)){
+       const limitReason=conversionLimitReason(e) as 'tmp_limit_exceeded'|'cache_limit_exceeded'
+       const limitBytes=typeof e.data?.limitBytes==='number'&&e.data.limitBytes>0?e.data.limitBytes:0
+       const msg=conversionLimitMessage(limitReason,limitBytes,'media',Boolean(opts?.previewOnly))
+       reason=`${msg.headline} ${msg.guide}`
+       preferred=['audio']
+       allowRetry=limitReason==='tmp_limit_exceeded'
+      }else if(e instanceof ApiError&&e.code==='transcode_disabled'){
+       reason=t('该视频编码需要完整转码，管理员尚未开启完整转码；可改用仅音频或下载查看。|This video codec requires full transcoding, which is disabled by the administrator. Try audio-only or download the file.|この動画コーデックは再エンコードが必要ですが管理者が無効にしています。音声のみまたはダウンロードをご利用ください。')
+       preferred=['audio']
        allowRetry=false
-      }else if(vid==='h264'&&aud&&aud!=='aac'&&!autoTriedFallback){
-       autoTriedFallback=true
-       switchToMode('audio-track',t('直出音轨不兼容，已自动切换为转换音轨（MP4）…|Incompatible audio track; automatically switching to Convert audio track (MP4)…|音声トラック非互換のため音声変換（MP4）へ自動切替中…'))
-       return
-      }else if(vid==='h264'&&(!aud||aud==='aac')&&!autoTriedFallback){
-       autoTriedFallback=true
-       switchToMode('remux',t('直出封装不兼容，已自动切换为仅转封装（MP4）…|Container not natively playable; automatically switching to Remux (MP4)…|コンテナ非互換のため再多重化（MP4）へ自動切替中…'))
-       return
-      }else if(vid){
-       reason=t(`当前浏览器无法直接解码视频编码（${vid}${aud?' / '+aud:''}），请切换下方转换方式或下载查看。|This browser cannot directly decode (${vid}${aud?' / '+aud:''}). Switch playback mode or download.|このブラウザは（${vid}${aud?' / '+aud:''}）を直接再生できません。下の再生方式へ切替またはダウンロードしてください。`)
-       preferred=['remux','audio-track','transcode','audio']
+      }else if(mode==='remux'){
+       preferred=['audio-track','transcode','audio']
+      }else if(mode==='audio-track'){
+       preferred=['transcode','audio']
+      }else if(mode==='transcode'){
+       preferred=['audio']
       }
-     }catch(me){
-      if(disposed||version!==sequence||currentUrl!==expectedUrl||ctrl?.signal.aborted)return
-      if(isAuthLoss(me)){stopOnAuthLoss(me);return}
      }
     }
-   }
-   if(!disposed&&!revoked&&version===sequence&&currentUrl===expectedUrl){
-    nextRenewAt=0;clearRenewTimer();player.pause()
-    renderFailure(reason,mode,restart,preferred,allowRetry)
+    if(!httpFailed&&!stale()){
+     if(probeContentType.startsWith('text/')){
+      reason=t('该文件为纯文本内容，不是可播放的媒体流。|This file is plain text rather than a playable media stream.|このファイルはプレーンテキストであり、再生可能なメディアストリームではありません。')
+      preferred=[]
+      allowRetry=false
+     }else if(kind==='audio'&&mode===''&&!autoTriedFallback){
+      autoTriedFallback=true
+      switchToMode('audio',t('浏览器无法直接播放该音频格式，已自动切换为 AAC（M4A）…|Direct audio playback failed; switching to AAC (M4A)…|直接再生できないため AAC（M4A）へ自動切替中…'))
+      return
+     }else if(kind==='video'&&mode===''&&!isPublic){
+      try{
+       const info=await api<{streams?:Array<Record<string,string>>}>(src('media').slice(base.length),'GET',undefined,ec.signal)
+       if(stale())return
+       const streams=Array.isArray(info.streams)?info.streams:[]
+       const vid=(streams.find(s=>s.codec_type==='video')?.codec_name||'').toLowerCase()
+       const aud=(streams.find(s=>s.codec_type==='audio')?.codec_name||'').toLowerCase()
+       if((vid==='hevc'||vid==='h265')&&!browserCanDecodeHEVC(player)){
+        reason=t('当前浏览器不支持直接解码 HEVC（H.265）视频，需要完整转码或下载查看。|This browser cannot decode HEVC (H.265) directly. Use Transcode or download the file.|このブラウザは HEVC（H.265）を直接再生できません。再エンコードするかダウンロードしてください。')
+        preferred=['transcode','audio']
+        allowRetry=false
+       }else if(vid==='h264'&&aud&&aud!=='aac'&&!autoTriedFallback){
+        autoTriedFallback=true
+        switchToMode('audio-track',t('直出音轨不兼容，已自动切换为转换音轨（MP4）…|Incompatible audio track; automatically switching to Convert audio track (MP4)…|音声トラック非互換のため音声変換（MP4）へ自動切替中…'))
+        return
+       }else if(vid==='h264'&&(!aud||aud==='aac')&&!autoTriedFallback){
+        autoTriedFallback=true
+        switchToMode('remux',t('直出封装不兼容，已自动切换为仅转封装（MP4）…|Container not natively playable; automatically switching to Remux (MP4)…|コンテナ非互換のため再多重化（MP4）へ自動切替中…'))
+        return
+       }else if(vid){
+        reason=t(`当前浏览器无法直接解码视频编码（${vid}${aud?' / '+aud:''}），请切换下方转换方式或下载查看。|This browser cannot directly decode (${vid}${aud?' / '+aud:''}). Switch playback mode or download.|このブラウザは（${vid}${aud?' / '+aud:''}）を直接再生できません。下の再生方式へ切替またはダウンロードしてください。`)
+        preferred=['remux','audio-track','transcode','audio']
+       }
+      }catch(me){
+       if(stale())return
+       if(isAuthLoss(me)){stopOnAuthLoss(me);return}
+      }
+     }
+    }
+    if(!stale()){
+     nextRenewAt=0;clearRenewTimer();player.pause()
+     renderFailure(reason,mode,restart,preferred,allowRetry)
+    }
+   }finally{
+    ctrl?.signal.removeEventListener('abort',onRunAbort)
+    if(errCtrl===ec)errCtrl=null
    }
   }
  }
 
  async function renewTicket(fromResume:boolean){
   if(disposed||revoked||starting||renewing||!player.isConnected)return
-  const version=sequence
+  const startSeq=sequence
   const activeMode=modes.value
   renewing=true
   renewBlocking=fromResume
@@ -1036,7 +1081,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   }
   try{
    const next=await fetchTicket(activeMode,ctrl.signal)
-   if(disposed||revoked||version!==sequence||renewCtrl!==ctrl||ctrl.signal.aborted||modes.value!==activeMode)return
+   if(disposed||revoked||startSeq!==sequence||renewCtrl!==ctrl||ctrl.signal.aborted||modes.value!==activeMode)return
    if(!hasPendingPrompt()&&hasLoadedMetadata&&pendingRestoreTime<=0&&activeMetaSeq===sequence&&activeMetaUrl===currentUrl&&Number.isFinite(player.currentTime)&&player.currentTime>0){
     const dur=knownDuration(player)
     if(dur<=0||player.currentTime<dur)resumeTime=player.currentTime
@@ -1045,6 +1090,12 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    const rate=player.playbackRate
    const shouldPlay=fromResume||resumeAfterRenew||(!player.paused&&!player.ended)
    resumeAfterRenew=false
+   clearTimeout(retryTimer);retryTimer=0
+   runCtrl?.abort()
+   errCtrl?.abort();errCtrl=null
+   authCtrl?.abort();authCtrl=null
+   runCtrl=new AbortController()
+   const version=++sequence
    currentUrl=next.url
    const expectedUrl=currentUrl
    expires=next.expires
@@ -1080,7 +1131,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    if(shouldPlay)void player.play().catch(()=>{})
    else scheduleRenew()
   }catch(e){
-   if(disposed||version!==sequence||renewCtrl!==ctrl||ctrl.signal.aborted)return
+   if(disposed||startSeq!==sequence||renewCtrl!==ctrl||ctrl.signal.aborted)return
    if(isAuthLoss(e)){stopOnAuthLoss(e);return}
    renewFailures++
    const now=Date.now()
@@ -1202,9 +1253,10 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    pendingRestoreTime=0
    if(target<dur){
     if(!Number.isFinite(player.currentTime)||player.currentTime<5){
-     if(!safeSeek(target,true)){
+     if(!safeSeek(target,true)||player.ended||(Number.isFinite(player.currentTime)&&player.currentTime>=dur)){
       resumeTime=0
       clearSavedResume(activeFileKey)
+      if(Number.isFinite(player.currentTime)&&player.currentTime>0)safeSeek(0,true)
       setStatusText(outOfRangeText())
      }
     }
@@ -1223,15 +1275,17 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  const onTimeUpdate=()=>{
   if(disposed||revoked||starting||renewing||!hasLoadedMetadata||!currentUrl||activeMetaSeq!==sequence||activeMetaUrl!==currentUrl)return
   if(!hasPendingPrompt()&&Number.isFinite(player.currentTime)&&player.currentTime>0){
+   const dur=knownDuration(player)
    if(pendingRestoreTime>0){
-    if(player.currentTime>=5){
+    if(dur>0&&player.currentTime>=5){
      pendingRestoreTime=0
-     resumeTime=player.currentTime
-     resumePromptHandled=true
-     flushResume(false)
+     if(player.currentTime<dur){
+      resumeTime=player.currentTime
+      resumePromptHandled=true
+      flushResume(false)
+     }
     }
    }else{
-    const dur=knownDuration(player)
     if(dur<=0||player.currentTime<dur){
      resumeTime=player.currentTime
      if(resumeTime>=5)resumePromptHandled=true
@@ -1381,6 +1435,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   sequence++
   abortPending()
   pendingRestoreTime=0
+  closeInfoModal()
   subListCtrl?.abort();subListCtrl=null
   clearSubtitle()
   if(dialog){
@@ -1470,16 +1525,33 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  if(!isPublic){
  const info='媒体信息|Media details|メディア情報'
  tools.append(btn(info,()=>{
+ if(disposed||revoked)return
+ closeInfoModal()
  const view=div()
- const infoDlg=modal(info,view)
- infoDlg.append(row(btn(closeText,()=>infoDlg.close(),'end outline')))
- void load(view,async()=>{
- const data=await api(src('media').slice(base.length))
- const seconds=Number(data.format?.duration)
- return [hint(data.format?.format_name||'—'),Number.isFinite(seconds)&&hint(Math.round(seconds)+' s'),...(data.streams||[]).map((stream:Record<string,string>)=>card(title(stream.codec_name||'—'),hint(stream.width?stream.width+' × '+stream.height:stream.channels?stream.channels+' '+t('声道|channels|チャンネル'):stream.codec_type)))]
- })
+ const dlg=modal(info,view)
+ dlg.append(row(btn(closeText,()=>dlg.close(),'end outline')))
+ infoDlg=dlg
+ const loadInfo=async()=>{
+  infoCtrl?.abort()
+  const ic=new AbortController()
+  infoCtrl=ic
+  view.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
+   const data=await api(src('media').slice(base.length),'GET',undefined,ic.signal)
+   if(disposed||revoked||infoCtrl!==ic||ic.signal.aborted||!dlg.open)return
+   const seconds=Number(data.format?.duration)
+   view.replaceChildren(...[hint(data.format?.format_name||'—'),Number.isFinite(seconds)&&hint(Math.round(seconds)+' s'),...(data.streams||[]).map((stream:Record<string,string>)=>card(title(stream.codec_name||'—'),hint(stream.width?stream.width+' × '+stream.height:stream.channels?stream.channels+' '+t('声道|channels|チャンネル'):stream.codec_type)))].filter((x):x is HTMLElement=>!!x))
+  }catch(e){
+   if(disposed||revoked||infoCtrl!==ic||ic.signal.aborted||!dlg.open)return
+   view.replaceChildren(h('div','error',message(e)),btn(retry,()=>void loadInfo(),'outline'))
+  }finally{
+   if(infoCtrl===ic)infoCtrl=null
+  }
+ }
+ dlg.addEventListener('close',()=>{if(infoDlg===dlg){infoDlg=null;infoCtrl?.abort();infoCtrl=null}},{once:true})
+ void loadInfo()
  },'outline'))
- if(player instanceof HTMLVideoElement)player.poster=src('thumbnail')
+ updateVideoPoster(observedVersionId)
  }
  if(kind==='video'){
   if(canPiP())tools.append(btn('画中画|PiP|ピクチャインピクチャ',togglePiP,'outline','切换画中画（P）|Toggle Picture-in-Picture (P)|ピクチャインピクチャ切替（P）'))

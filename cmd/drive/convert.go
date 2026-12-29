@@ -1448,7 +1448,7 @@ func pruneMediaCacheAfterRelease() {
 	defer d.close()
 	d.pruneMediaCacheIfWritable()
 }
-func (c *request) derived(f M, src blobReader, mode, extension, typ string, settings M) {
+func (c *request) derived(f M, src blobReader, mode, extension, typ string, settings M) any {
 	defer src.Close()
 	c.checkPool("default", false)
 	dir := filepath.Join(bulk.Name(), "default", "derivatives")
@@ -1486,7 +1486,8 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 	generated := false
 	if os.IsNotExist(e) {
 		if mode == "transcode" {
-			fail(503, "transcoding", "需要重新转换")
+			c.checkPool("default", true)
+			return c.queueVideo(f, settings)
 		}
 		ctx, cancel := context.WithTimeout(c.r.Context(), 15*time.Minute)
 		defer cancel()
@@ -1558,6 +1559,7 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 		defer cleanup()
 		http.ServeContent(c.guarded(c.w, f.s("id")), c.r, "preview"+extension, time.Time{}, file)
 	}
+	return nil
 }
 func looksLikeMPEGTS(r io.ReadSeeker) bool {
 	if r == nil {
@@ -1656,22 +1658,12 @@ func (c *request) converted(f M, src blobReader, op string) (bool, any) {
 			mode = "remux"
 		}
 	}
-	if mode == "transcode" {
-		if !cfg.b("transcode") {
-			src.Close()
-			fail(415, "transcode_disabled", "管理员尚未开启完整转码")
-		}
-		if !exists(filepath.Join(derivatives(), digest(f.s("hash")+"transcode"+cfg.s("height"))+".mp4")) {
-			src.Close()
-			c.checkPool("default", false)
-			c.checkPool("default", true)
-			return true, c.queueVideo(f, cfg)
-		}
+	if mode == "transcode" && !cfg.b("transcode") {
+		src.Close()
+		fail(415, "transcode_disabled", "管理员尚未开启完整转码")
 	}
 	if mode == "audio" {
-		c.derived(f, src, mode, ".m4a", "audio/mp4", cfg)
-	} else {
-		c.derived(f, src, mode, ".mp4", "video/mp4", cfg)
+		return true, c.derived(f, src, mode, ".m4a", "audio/mp4", cfg)
 	}
-	return true, nil
+	return true, c.derived(f, src, mode, ".mp4", "video/mp4", cfg)
 }

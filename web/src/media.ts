@@ -388,7 +388,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   d.dataset.customFocus='1'
   d.close()
   const idx=Math.max(0,all.indexOf(cur))
-  preview(all[(idx+n+all.length)%all.length],all,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:fromControl})
+  preview(all[(idx+n+all.length)%all.length],all,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:fromControl,playlist:navOpts?.playlist})
  }
  let prevBtn:HTMLButtonElement|null=null,nextBtn:HTMLButtonElement|null=null
  const pureInSiteAudio=!publicPath&&!isPinnedVersion&&kind==='audio'&&all.every(y=>category(y)==='audio')&&(all.length>1||Boolean(navOpts?.playlist?.hasMore()))
@@ -507,6 +507,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      const playlistCtrl=new AbortController()
      let playlistExhausted=!playlist||!playlist.hasMore()
      let loadingMoreTracks=false
+     let moreTracksPromise:Promise<{added:number;hasMore:boolean;failed:boolean}>|null=null
      let playlistErr=''
      let stepGen=0
      const hasMoreTracks=():boolean=>Boolean(playlist&&!playlistExhausted&&playlist.hasMore())
@@ -649,64 +650,76 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      orderSelect.onchange=()=>setPlayOrder(orderSelect.value as AudioPlayOrder)
      async function fetchMoreTracks(interactive:boolean):Promise<{added:number;hasMore:boolean;failed:boolean}>{
       if(mediaCleaned||!playlist||!hasMoreTracks())return {added:0,hasMore:false,failed:false}
+      if(moreTracksPromise){
+       const existing=await moreTracksPromise
+       if(interactive&&existing.failed&&!mediaCleaned&&playlistErr){
+        toast(t('无法加载后续目录曲目：|Could not load more folder tracks: |以降のフォルダ曲を読み込めませんでした：')+playlistErr,true)
+       }
+       return existing
+      }
       loadingMoreTracks=true
       playlistErr=''
       syncQueueUI?.()
-      try{
-       const res=await playlist.loadNext(playlistCtrl.signal)
-       if(mediaCleaned||playlistCtrl.signal.aborted)return {added:0,hasMore:false,failed:false}
-       if(!res.hasMore)playlistExhausted=true
-       const songIds=new Set(songs.map(y=>y.id))
-       const allIds=new Set(all.map(y=>y.id))
-       const addedIndices:number[]=[]
-       for(const it of res.added){
-        if(!songIds.has(it.id)){
-         songIds.add(it.id)
-         const nextIndex=songs.push(it)-1
-         addedIndices.push(nextIndex)
-        }
-        if(!allIds.has(it.id)){
-         allIds.add(it.id)
-         all.push(it)
-        }
-       }
-       if(addedIndices.length>0&&playOrder==='shuffle'){
-        const curIdx=Math.max(0,songs.indexOf(cur))
-        if(shuffleOrder.length<songs.length-addedIndices.length){
-         rebuildShuffle(curIdx)
-        }else{
-         for(let i=addedIndices.length-1;i>0;i--){
-          const j=Math.floor(Math.random()*(i+1))
-          const tmp=addedIndices[i];addedIndices[i]=addedIndices[j];addedIndices[j]=tmp
+      const task=(async()=>{
+       try{
+        const res=await playlist.loadNext(playlistCtrl.signal)
+        if(mediaCleaned||playlistCtrl.signal.aborted)return {added:0,hasMore:false,failed:false}
+        if(!res.hasMore)playlistExhausted=true
+        const songIds=new Set(songs.map(y=>y.id))
+        const allIds=new Set(all.map(y=>y.id))
+        const addedIndices:number[]=[]
+        for(const it of res.added){
+         if(!songIds.has(it.id)){
+          songIds.add(it.id)
+          const nextIndex=songs.push(it)-1
+          addedIndices.push(nextIndex)
          }
-         const curPos=shuffleOrder.indexOf(curIdx)
-         if(curPos<0)rebuildShuffle(curIdx)
-         else shuffleOrder.push(...addedIndices)
+         if(!allIds.has(it.id)){
+          allIds.add(it.id)
+          all.push(it)
+         }
         }
+        if(addedIndices.length>0&&playOrder==='shuffle'){
+         const curIdx=Math.max(0,songs.indexOf(cur))
+         if(shuffleOrder.length<songs.length-addedIndices.length){
+          rebuildShuffle(curIdx)
+         }else{
+          for(let i=addedIndices.length-1;i>0;i--){
+           const j=Math.floor(Math.random()*(i+1))
+           const tmp=addedIndices[i];addedIndices[i]=addedIndices[j];addedIndices[j]=tmp
+          }
+          const curPos=shuffleOrder.indexOf(curIdx)
+          if(curPos<0)rebuildShuffle(curIdx)
+          else shuffleOrder.push(...addedIndices)
+         }
+        }
+        if(h2){h2.textContent=headingFor(cur);h2.title=cur.name}
+        syncNavButtons()
+        syncMiniLabel()
+        syncQueueUI?.()
+        syncMediaSession(true)
+        return {added:addedIndices.length,hasMore:hasMoreTracks(),failed:false}
+       }catch(e){
+        if(mediaCleaned||playlistCtrl.signal.aborted)return {added:0,hasMore:false,failed:false}
+        if(e instanceof DOMException&&e.name==='AbortError')return {added:0,hasMore:false,failed:false}
+        if(e instanceof ApiError&&(e.status===401||e.status===403||e.status===404)){
+         playlistExhausted=true
+        }
+        playlistErr=message(e)
+        syncNavButtons()
+        syncMiniLabel()
+        syncQueueUI?.()
+        syncMediaSession(true)
+        if(interactive)toast(t('无法加载后续目录曲目：|Could not load more folder tracks: |以降のフォルダ曲を読み込めませんでした：')+playlistErr,true)
+        return {added:0,hasMore:hasMoreTracks(),failed:true}
+       }finally{
+        if(moreTracksPromise===task)moreTracksPromise=null
+        loadingMoreTracks=false
+        if(!mediaCleaned)syncQueueUI?.()
        }
-       if(h2){h2.textContent=headingFor(cur);h2.title=cur.name}
-       syncNavButtons()
-       syncMiniLabel()
-       syncQueueUI?.()
-       syncMediaSession(true)
-       return {added:addedIndices.length,hasMore:hasMoreTracks(),failed:false}
-      }catch(e){
-       if(mediaCleaned||playlistCtrl.signal.aborted)return {added:0,hasMore:false,failed:false}
-       if(e instanceof DOMException&&e.name==='AbortError')return {added:0,hasMore:false,failed:false}
-       if(e instanceof ApiError&&(e.status===401||e.status===403||e.status===404)){
-        playlistExhausted=true
-       }
-       playlistErr=message(e)
-       syncNavButtons()
-       syncMiniLabel()
-       syncQueueUI?.()
-       syncMediaSession(true)
-       if(interactive)toast(t('无法加载后续目录曲目：|Could not load more folder tracks: |以降のフォルダ曲を読み込めませんでした：')+playlistErr,true)
-       return {added:0,hasMore:hasMoreTracks(),failed:true}
-      }finally{
-       loadingMoreTracks=false
-       if(!mediaCleaned)syncQueueUI?.()
-      }
+      })()
+      moreTracksPromise=task
+      return task
      }
      function onTrackEnded():void{
       if(mediaCleaned||!player.isConnected)return
@@ -2069,9 +2082,18 @@ export function shares(signal?:AbortSignal){
 }
 export function publicView(token:string){
  const key='/public/'+id(token),box=div(),stack:string[]=[]
- const browse=(parent=''):Promise<void>=>load(box,async()=>{
+ let browseCtrl:AbortController|null=null
+ let browseSeq=0
+ const browse=async(parent='',nextStack?:string[]):Promise<void>=>{
+  browseCtrl?.abort()
+  const ctrl=new AbortController()
+  browseCtrl=ctrl
+  const seq=++browseSeq
+  box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   try{
-   const r=await api(key+query({parentId:parent}))
+   const r=await api(key+query({parentId:parent}),'GET',undefined,ctrl.signal)
+   if(seq!==browseSeq||ctrl.signal.aborted)return
+   if(nextStack){stack.length=0;stack.push(...nextStack)}
    const all:Entry[]=r.file.kind==='file'?[r.file]:r.items||[]
    const offInfo=r.officePreview&&typeof r.officePreview==='object'?r.officePreview:undefined
    const hasOffice=all.some(y=>y.kind==='file'&&category(y)==='office')
@@ -2085,8 +2107,8 @@ export function publicView(token:string){
     :null
    const entries=all.map(x=>{
     const openBtn=btn((x.kind==='folder'?'▰ ':'')+x.name,()=>{
-     if(x.kind==='folder'){stack.push(parent);return browse(x.id)}
-     preview(x,all.filter(y=>y.kind==='file'),key,r.previewOnly,()=>void browse(parent),offInfo,{
+     if(x.kind==='folder'){void browse(x.id,[...stack,parent]);return}
+     preview(x,all.filter(y=>y.kind==='file'),key,r.previewOnly,()=>void browse(parent,[...stack]),offInfo,{
       onExit:last=>{
        for(const el of box.querySelectorAll<HTMLButtonElement>('[data-pub-entry-id]')){
         if(el.dataset.pubEntryId===last.id){el.scrollIntoView({block:'nearest'});el.focus({preventScroll:true});return}
@@ -2097,19 +2119,24 @@ export function publicView(token:string){
     openBtn.dataset.pubEntryId=x.id
     return row(openBtn,!r.previewOnly&&btn(downloadText,()=>x.kind==='folder'?void downloadFolderBundle(key+'/download'+query({fileId:x.id}),x.name+'.zip',x.name):download(base+key+'/download'+query({fileId:x.id}),x.name),'end outline',x.kind==='folder'?'打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）':''))
    })
-   const folderTools=r.file.kind==='folder'&&!r.previewOnly?row(parent&&btn(back,()=>browse(stack.pop())),btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>void downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）')):parent&&btn(back,()=>browse(stack.pop()))
-   return [h('h2','wrap',r.file.name),r.note&&renderNote(String(r.note)),r.expiresAt&&hint(`${t(labels.expiresAt)}: ${date(r.expiresAt)}`),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),officeNotice,folderTools,...(entries.length?entries:[hint(empty)]),hint('访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。')]
+   const goBack=()=>{
+    const prev=stack.length?stack[stack.length-1]:''
+    void browse(prev,stack.slice(0,-1))
+   }
+   const folderTools=r.file.kind==='folder'&&!r.previewOnly?row(parent&&btn(back,goBack),btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>void downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）')):parent&&btn(back,goBack)
+   box.replaceChildren(...[h('h2','wrap',r.file.name),r.note&&renderNote(String(r.note)),r.expiresAt&&hint(`${t(labels.expiresAt)}: ${date(r.expiresAt)}`),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),officeNotice,folderTools,...(entries.length?entries:[hint(empty)]),hint('访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。')].filter((x):x is Node|string=>!!x))
   }catch(e){
+   if(seq!==browseSeq||ctrl.signal.aborted)return
    if(e instanceof ApiError&&e.code==='password_required'){
     const lockAlert=h('p','error snapAlert wrap')
     lockAlert.role='alert'
     lockAlert.hidden=true
-    return [lockAlert,form('打开分享|Unlock|共有を開く',async v=>{
+    box.replaceChildren(lockAlert,form('打开分享|Unlock|共有を開く',async v=>{
      lockAlert.hidden=true
      try{
       const {verified}=await lazyChunk(()=>import('./auth'))
       await verified('unlock',key+'/unlock',v)
-      await browse()
+      await browse('',[])
      }catch(err){
       // LNK-04 / LNK-04.1: failure #20 activates the 15-min lock & notifies owner (still returns 403);
       // attempt #21 is the first request returning HTTP 423 share_locked, displaying wait minutes here.
@@ -2127,10 +2154,13 @@ export function publicView(token:string){
       }
       throw err
      }
-    },itemField('password','password','',true))]
+    },itemField('password','password','',true)))
+    return
    }
-   throw e
+   box.replaceChildren(h('div','error',message(e)),btn(retry,()=>void browse(parent,nextStack)))
+  }finally{
+   if(browseCtrl===ctrl)browseCtrl=null
   }
- })
- void browse();return box
+ }
+ void browse('',[]);return box
 }
