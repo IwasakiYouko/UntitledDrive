@@ -124,7 +124,8 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   syncCtrl=ctrl
   try{
    const data=await api('/space','GET',undefined,ctrl.signal)
-   if(signal.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==syncSeq)return
+   const curUser=state.user
+   if(signal.aborted||ctrl.signal.aborted||!curUser||curUser.id!==uid||mySeq!==syncSeq)return
    if(!canApplySpaceSync(uid,spaceSeq))return
    markSpaceSyncApplied(uid,spaceSeq)
    needsOnlineSync=false
@@ -132,16 +133,19 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
    const nextUsed=numOrNull(data.used)
    const nextQuota=numOrNull(data.quota)
    const nextRes=numOrNull(data.reserved)
-   if(nextUsed!==null)me.used=nextUsed
-   if(nextQuota!==null)me.quota=nextQuota
-   if(nextRes!==null)me.reserved=nextRes
+   if(nextUsed!==null)curUser.used=nextUsed
+   if(nextQuota!==null)curUser.quota=nextQuota
+   if(nextRes!==null)curUser.reserved=nextRes
+   else delete curUser.reserved
    renderUsage(nextUsed,nextQuota,nextRes)
   }catch(e){
-   if(signal.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==syncSeq)return
+   const curUser=state.user
+   if(signal.aborted||ctrl.signal.aborted||!curUser||curUser.id!==uid||mySeq!==syncSeq)return
    if(e instanceof DOMException&&e.name==='AbortError')return
+   if(e instanceof ApiError&&e.status===401)return
    needsOnlineSync=true
    syncFailed=true
-   renderUsage(me.used,me.quota,me.reserved)
+   renderUsage(curUser.used,curUser.quota,curUser.reserved)
   }finally{
    if(syncCtrl===ctrl)syncCtrl=null
   }
@@ -158,24 +162,27 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  }
  const onSpaceEvent=(ev:Event)=>{
   const d=(ev as CustomEvent<{uid?:string;used?:number;quota?:number;reserved?:number;seq?:number;source?:string}>).detail
-  if(d?.uid&&(d.uid!==uid||state.user?.id!==uid))return
+  const curUser=state.user
+  if(signal.aborted||!curUser||curUser.id!==uid)return
+  if(d?.uid&&d.uid!==uid)return
+  const fromAuthoritativeView=d?.source==='space'||d?.source==='uploads'
   const evUsed=numOrNull(d?.used)
   const evQuota=numOrNull(d?.quota)
-  if(evUsed!==null&&evQuota!==null){
+  const evRes=numOrNull(d?.reserved)
+  if((evUsed!==null&&evQuota!==null)||fromAuthoritativeView){
    if(typeof d?.seq==='number'&&!canApplySpaceSync(uid,d.seq))return
    if(typeof d?.seq==='number')markSpaceSyncApplied(uid,d.seq)
    syncSeq++
    cancelPendingSync()
    needsOnlineSync=false
    syncFailed=false
-   const evRes=numOrNull(d?.reserved)
-   me.used=evUsed
-   me.quota=evQuota
-   if(evRes!==null)me.reserved=evRes
-   renderUsage(me.used,me.quota,me.reserved)
+   if(evUsed!==null)curUser.used=evUsed
+   if(evQuota!==null)curUser.quota=evQuota
+   if(evRes!==null)curUser.reserved=evRes
+   else if(d&&'reserved' in d)delete curUser.reserved
+   renderUsage(evUsed!==null?evUsed:(fromAuthoritativeView?null:curUser.used),evQuota!==null?evQuota:(fromAuthoritativeView?null:curUser.quota),evRes!==null?evRes:(d&&'reserved' in d?null:curUser.reserved))
    return
   }
-  if(d?.source==='space'||d?.source==='uploads')return
   scheduleSync()
  }
  window.addEventListener('fileschanged',onSpaceEvent,{signal})
@@ -203,6 +210,9 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   needsOnlineSync=false
   scheduleSync()
  },{signal})
+ if(page!=='space'&&page!=='uploads'&&(numOrNull(me.used)===null||numOrNull(me.quota)===null||numOrNull(me.reserved)===null)){
+  scheduleSync()
+ }
  }
  const search=input('q','search');search.placeholder=t('搜索全部文件（/ 或 Ctrl+K）…|Search all files (/ or Ctrl+K)…|すべてのファイルを検索（/ または Ctrl+K）…')
  search.setAttribute('aria-label',t('搜索全部文件|Search all files|すべてのファイルを検索'))

@@ -1331,6 +1331,7 @@ function spaceView(user:User,signal?:AbortSignal){
    if(used!==null)user.used=used
    if(quota!==null)user.quota=quota
    if(reserved!==null)user.reserved=reserved
+   else delete user.reserved
    window.dispatchEvent(new CustomEvent('spacechanged',{detail:{uid,used:used??undefined,quota:quota??undefined,reserved:reserved??undefined,seq:mySpaceSeq,source:'space'}}))
 
   const rawCategories:Data[]=Array.isArray(data.categories)?data.categories:[]
@@ -1828,6 +1829,7 @@ function uploadsView(user:User,signal?:AbortSignal){
     if(sUsed!==null)user.used=sUsed
     if(sQuota!==null)user.quota=sQuota
     if(sReserved!==null)user.reserved=sReserved
+    else delete user.reserved
     window.dispatchEvent(new CustomEvent('spacechanged',{detail:{uid,used:sUsed??undefined,quota:sQuota??undefined,reserved:sReserved??undefined,seq:mySpaceSeq,source:'uploads'}}))
    }
    const summaryMetrics=spaceData?h('div','spaceMetrics',
