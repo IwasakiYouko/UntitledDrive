@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -50,6 +51,24 @@ func sharedFixturePsql(sql string) (string, error) {
 		"-tA", "-v", "ON_ERROR_STOP=1", "-c", sql)
 }
 
+func sharedFixtureTempBase() string {
+	st, err := os.Stat("/dev/shm")
+	if err != nil || !st.IsDir() {
+		return "/tmp"
+	}
+	var sf syscall.Statfs_t
+	if err := syscall.Statfs("/dev/shm", &sf); err != nil || sf.Bsize <= 0 {
+		return "/tmp"
+	}
+	bsize := int64(sf.Bsize)
+	avail := int64(sf.Bavail) * bsize
+	reserve := int64(sf.Blocks/10) * bsize
+	if avail-reserve >= 512<<20 {
+		return "/dev/shm"
+	}
+	return "/tmp"
+}
+
 func initSharedFixtureCluster() {
 	sharedFixtureOnce.Do(func() {
 		out, err := exec.Command("pg_config", "--bindir").Output()
@@ -58,7 +77,11 @@ func initSharedFixtureCluster() {
 			return
 		}
 		pgBin := strings.TrimSpace(string(out))
-		root, err := os.MkdirTemp("/tmp", "drive-pg-shared-")
+		baseDir := sharedFixtureTempBase()
+		root, err := os.MkdirTemp(baseDir, "drive-pg-shared-")
+		if err != nil && baseDir != "/tmp" {
+			root, err = os.MkdirTemp("/tmp", "drive-pg-shared-")
+		}
 		if err != nil {
 			sharedFixtureErr = err
 			return
@@ -218,7 +241,16 @@ func setupSharedDriveFixture(t *testing.T) (string, *db) {
 		_, _ = sharedFixturePsql("DROP DATABASE IF EXISTS " + dbName + " WITH (FORCE)")
 	})
 
-	root := t.TempDir()
+	var root string
+	if baseDir := sharedFixtureTempBase(); baseDir != "/tmp" {
+		if dir, err := os.MkdirTemp(baseDir, "drive-test-"); err == nil {
+			root = dir
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		}
+	}
+	if root == "" {
+		root = t.TempDir()
+	}
 	for _, dir := range []string{"state", "bulk"} {
 		if err := copyFixtureTree(filepath.Join(sharedFixtureRoot, "drive_tpl", dir), filepath.Join(root, "postgres", dir)); err != nil {
 			t.Fatal(err)
