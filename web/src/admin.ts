@@ -13,6 +13,7 @@ import {transfers,transfersLabel,verification,audit,adminVisits,backups,backupDi
 export {adminPages}
 const openPermissions=(uids:string[],opts?:{subject?:HTMLElement;onDone?:()=>unknown})=>lazyChunk(()=>import('./access')).then(m=>m.permissions(uids,opts))
 const root=()=>state.user?.role==='superadmin'
+const smtpEnabled=()=>typeof state.user?.emailVerificationAvailable==='boolean'?state.user.emailVerificationAvailable:Boolean(state.site.emailReset)
 const roles={user:'用户|User|ユーザー',admin:'管理员|Administrator|管理者',superadmin:'超级管理员|Super admin|最高管理者'}
 const policies:Data={...settingLabels,shareByName:'允许按用户名共享|Share by username|ユーザー名で共有',attack:'加强验证|Enhanced verification|認証を強化',mode:'验证方式|Method|認証方法',enabled:'启用|Enable|有効',approval:'注册需要审核|Require approval|承認制',adminIdle:'管理员闲置超时（分钟）|Admin idle timeout (min)|管理者タイムアウト（分）',defaultQuota:'默认配额|Default quota|既定容量',trashDays:'回收站保留天数|Trash retention (days)|ゴミ箱保持日数',maxVersions:'保留版本数|Version limit|バージョン数',workers:'并行任务数|Workers|並列数',defaultDays:'默认有效天数|Default lifetime (days)|有効日数',maxDays:'最大有效天数|Maximum lifetime (days)|最大日数',allowPermanent:'允许永久链接|Allow permanent links|無期限リンク',locale:'备用语言|Fallback language|代替言語',theme:'默认主题|Theme|テーマ',transcode:'转码|Transcoding|変換',welcome:'欢迎语|Welcome|挨拶',announcement:'公告|Announcement|お知らせ',copyright:'版权信息|Copyright|著作権',mascot:'显示看板娘|Show mascot|キャラクター表示'}
 type ByteUnit='B'|'KiB'|'MiB'|'GiB'|'TiB'|'KB'|'MB'|'GB'|'TB'
@@ -1607,8 +1608,11 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
   }
  }
  const updated=await patch(path,{version,values:v,...(shortenExisting?{shortenExisting:true}:{})})
- if(key==='site'||key==='auth'){
+ if(key==='site'||key==='auth'||key==='smtp'){
   try{state.site=await api('/site')}catch{if(key==='site')Object.assign(state.site,updated.values)}
+ }
+ if(key==='smtp'&&state.user){
+  state.user.emailVerificationAvailable=updated?.values?.enabled===true
  }
  if(key==='links'&&shortenExisting){
   const cnt=Number(updated.shortenedCount||0)
@@ -2163,7 +2167,7 @@ function openIssueResetLinkModal(r:Data,item:string,onDone:()=>unknown){
  reasonEl.maxLength=200
  reasonEl.required=true
  reasonEl.placeholder=t('例如：用户遗忘密码并核实身份后协助重设|e.g., User forgot password after identity verification|例：本人確認後のパスワード再設定支援')
- const canEmail=Boolean(r.verified&&r.email&&state.site.emailReset)
+ const canEmail=Boolean(r.verified&&r.email&&smtpEnabled())
  const sendEmailEl=canEmail?input('sendEmail','checkbox',false):null
  const unbindHost=div()
  let unbindSel:HTMLSelectElement|null=null
@@ -2226,7 +2230,6 @@ function editUser(u?:Data,onDone?:(createdId?:string)=>unknown){
   zeroHint:'配额为 0 B 时用户仅可浏览/删除，不能上传新文件|At 0 B quota the user can browse/delete only and cannot upload|0 B の場合、閲覧・削除のみで新規アップロードはできません'
  })
  const dnInput=input('displayName','text',u?.displayName||'')
- dnInput.maxLength=40
  dnInput.placeholder=t(u?'1–40 字符|1–40 chars|1〜40文字':'选填（1–40 字符，留空使用用户名）|Optional (1–40 chars; defaults to username)|任意（1〜40文字・空欄はユーザー名）')
  const d:HTMLDialogElement=modal(u?edit:add,u&&userIdentityBar(u),!u&&hint('管理员不会设置用户密码；创建后将自动签发一次性「设置密码」链接（24 小时有效），请复制并通过安全渠道发给用户。|Administrators do not set user passwords. Creating an account issues a one-time 24-hour password setup link to copy and share securely.|管理者はパスワードを設定しません。作成後に24時間有効な1回限りのパスワード設定リンクが発行されます。'),topErrorForm(save,async v=>{
   const q=quotaCtrl.read()
@@ -3629,7 +3632,7 @@ function records(key:string,signal?:AbortSignal){
   emailInput.placeholder='alice@example.com'
   const domainInput=input('domain','text')
   domainInput.placeholder='example.com'
-  const smtpReady=Boolean(state.site.emailReset)
+  const smtpReady=smtpEnabled()
   const defaultMailLang=normalizeLangCode(state.site.locale)
   const sendEmailInput=smtpReady?input('sendEmail','checkbox',false):null
   const mailLangSelect=smtpReady?select('mailLang',{zh:'简体中文',en:'English',ja:'日本語'},defaultMailLang):null

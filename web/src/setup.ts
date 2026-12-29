@@ -5,7 +5,7 @@ import {proxyDiagnostics, type ProxyDiagSummary} from './proxy'
 import {
  appearance, back, brand, btn, card, div, facts, field, form, go, h, hint,
  img, input, labels, lang, logo, message, modal, row, size,
- state, statusName, syncTheme, t, title, saveProxyWarn, readProxyWarn, clearProxyWarn, type Child
+ state, statusName, syncTheme, t, title, validateDisplayNameInput, saveProxyWarn, readProxyWarn, clearProxyWarn, type Child
 } from './ui'
 export {saveProxyWarn, readProxyWarn, clearProxyWarn}
 
@@ -939,6 +939,7 @@ export function setup(token:string,signal?:AbortSignal){
   }
   let tokenEl:HTMLInputElement|null=null
   let userEl:HTMLInputElement|null=null
+  let displayEl:HTMLInputElement|null=null
   let passEl:HTMLInputElement|null=null
   let confirmEl:HTMLInputElement|null=null
   let siteEl:HTMLInputElement|null=null
@@ -993,9 +994,9 @@ export function setup(token:string,signal?:AbortSignal){
    }
    const uEl=input('username','text',runtime.username||'');uEl.autocomplete='username';uEl.maxLength=64
    const emEl=input('email','email',runtime.email||'');emEl.autocomplete='email'
-   const dnEl=input('displayName','text',runtime.displayName||'');dnEl.maxLength=80
+   const dnEl=input('displayName','text',runtime.displayName||'');dnEl.autocomplete='name';dnEl.placeholder=t('选填（1–40 字符，留空使用用户名）|Optional (1–40 chars; defaults to username)|任意（1〜40文字・空欄はユーザー名）')
    const password=input('password','password',runtime.password||''),confirm=input('confirm','password',runtime.confirm??runtime.password??'')
-   userEl=uEl;passEl=password;confirmEl=confirm
+   userEl=uEl;displayEl=dnEl;passEl=password;confirmEl=confirm
    password.autocomplete=confirm.autocomplete='new-password'
    password.minLength=10;password.maxLength=128;confirm.minLength=10;confirm.maxLength=128
    const meter=h('meter');meter.max=4
@@ -1393,10 +1394,12 @@ export function setup(token:string,signal?:AbortSignal){
    if(i===1){
     const uname=String(v.username||'').trim()
     const emailVal=String(v.email||'').trim()
-    const displayVal=String(v.displayName||'').trim()
+    const dnCheck=validateDisplayNameInput(String(v.displayName||''),true)
+    const displayVal=dnCheck.value
     const pw=String(v.password||''),cf=String(v.confirm||'')
     Object.assign(runtime,{username:uname,email:emailVal,displayName:displayVal,password:pw,confirm:cf})
     if(!usernameRe.test(uname))failField(userEl,t('用户名需为 1 至 64 个字母、数字、下划线、点或连字符。|Username must be 1–64 letters, numbers, underscores, dots, or hyphens.|ユーザー名は1～64文字の英数字・_・.・-で入力してください。'))
+    if(dnCheck.error)failField(displayEl,dnCheck.error)
     const chk=checkAdminPassword(pw,uname,emailVal,displayVal)
     if(!chk.ok)failField(passEl,t('密码需为 10 至 128 个字符，且不得与用户名/邮箱/显示名称相同或使用常见弱密码。|Use 10–128 characters, distinct from username/email/display name, and avoid common weak passwords.|10～128文字で、ユーザー名・メール・表示名と異なる安全なパスワードを設定してください。'))
     if(pw!==cf)failField(confirmEl,t('两次输入的密码不一致|Passwords do not match|確認用パスワードが一致しません'))

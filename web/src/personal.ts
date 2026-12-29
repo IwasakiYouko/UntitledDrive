@@ -2075,7 +2075,8 @@ export function account(page:string,signal?:AbortSignal){
    )
   })()
  const displayNameEl=input('displayName','text',user.displayName||user.username)
- displayNameEl.maxLength=40
+ displayNameEl.autocomplete='name'
+ displayNameEl.placeholder=t('1–40 字符|1–40 chars|1〜40文字')
  const detectedTz=(()=>{try{return Intl.DateTimeFormat().resolvedOptions().timeZone||''}catch{return ''}})()
  const savedTz=typeof user.preferences?.timezone==='string'&&user.preferences.timezone?user.preferences.timezone:'auto'
  const tzSel=h('select')

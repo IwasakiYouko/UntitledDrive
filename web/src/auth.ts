@@ -399,7 +399,6 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  }
  const displayNameInput=register?input('displayName','text'):null
  if(displayNameInput){
-  displayNameInput.maxLength=40
   displayNameInput.autocomplete='name'
   displayNameInput.placeholder=t('选填（1–40 字符，留空使用用户名）|Optional (1–40 chars; defaults to username)|任意（1〜40文字・空欄はユーザー名）')
  }
@@ -778,7 +777,8 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
   unameEl.autocomplete='username'
   unameEl.maxLength=64
   const dnameEl=input('displayName','text',String(info.nickname||''))
-  dnameEl.maxLength=40
+  dnameEl.autocomplete='name'
+  dnameEl.placeholder=t('选填（1–40 字符，留空使用用户名）|Optional (1–40 chars; defaults to username)|任意（1〜40文字・空欄はユーザー名）')
   const welcomeForm=topErrorForm('确认创建账号|Confirm & create account|確認してアカウント作成',async v=>{
    if(pendingTermsUpdate){
     renderTermsState(true)
