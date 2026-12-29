@@ -278,6 +278,8 @@ interface BatchMutationContext{
  isStaleView?:()=>boolean
  startMove?:()=>boolean
  endMove?:()=>void
+ startCopy?:()=>boolean
+ endCopy?:()=>void
  startDelete?:()=>boolean
  endDelete?:()=>void
 }
@@ -578,10 +580,13 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  return !allClean&&canModal?failureModal:null
 }
 async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,conflictMode='rename',targetOwnerId='',ctx?:BatchMutationContext):Promise<(()=>void)|null>{
+ const snapXs=snapshotEntries(xs)
+ if(!snapXs.length)return null
+ if(ctx?.startCopy&&!ctx.startCopy())return null
  const uncertainCopyMsg=t('未收到服务器完整响应，无法确认复制请求是否已受理或完成（未自动重试）；已触发刷新，请先核实目标目录及空间用量后再决定是否重新复制。|Did not receive a complete server response; it is uncertain whether the copy request was accepted or completed (nothing will be re-sent automatically). A refresh has been triggered—verify the target folder and quota before copying again.|サーバーから完全な応答を受信できなかったため、コピーが受付または完了したか確認できません（自動再送は行いません）。一覧と容量を更新して保存先フォルダを確認してから再操作をご判断ください。')
  let res:{succeeded?:string[];failed?:Data[];results?:Data[];copyJobs?:Data[]}
  try{
-  res=await post<{succeeded?:string[];failed?:Data[];results?:Data[];copyJobs?:Data[]}>('/files/batch',{action:'copy',partial:true,conflict:conflictMode,ids:xs.map(y=>y.id),parentId:targetParentId})
+  res=await post<{succeeded?:string[];failed?:Data[];results?:Data[];copyJobs?:Data[]}>('/files/batch',{action:'copy',partial:true,conflict:conflictMode,ids:snapXs.map(y=>y.id),parentId:targetParentId})
  }catch(e){
   if(e instanceof ApiError&&e.status===401)return null
   if(e instanceof ApiError&&e.status===507&&e.code==='quota'){
@@ -622,12 +627,20 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
    toast(uncertainCopyMsg,true)
    return null
   }
-  throw e
+  if(e instanceof ApiError&&(e.status===403||e.status===404||e.status===409||e.status>=500)){
+   if(ctx)ctx.onRefresh(undefined,false)
+   else state.refresh()
+   notifySpaceAndFilesChanged()
+  }
+  toast(message(e),true)
+  return null
+ }finally{
+  ctx?.endCopy?.()
  }
- const parsed=parseBatchReceipt(res,xs)
+ const parsed=parseBatchReceipt(res,snapXs)
  const {validProtocol,okIds,failed,unaccounted}=parsed
  const rawCopyJobs=res&&typeof res==='object'&&Array.isArray(res.copyJobs)?res.copyJobs:[]
- if(!validProtocol||(okIds.length===0&&failed.length===0&&rawCopyJobs.length===0&&xs.length>0)){
+ if(!validProtocol||(okIds.length===0&&failed.length===0&&rawCopyJobs.length===0&&snapXs.length>0)){
   if(ctx)ctx.onRefresh(undefined,false)
   else state.refresh()
   notifySpaceAndFilesChanged()
@@ -639,7 +652,7 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   ?res.results.filter(r=>r&&typeof r==='object'&&(!r.sourceId||okIdSet.has(String(r.sourceId))))
   :[]
  const okCount=okIds.length
- const names=entryNameMap(xs)
+ const names=entryNameMap(snapXs)
  if(ctx)ctx.onRefresh(okIds,failed.length===0&&unaccounted.length===0)
  else state.refresh()
  notifySpaceAndFilesChanged()
@@ -671,7 +684,7 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
     :`已受理 ${asyncResults.length} 项后台物理复制至「${targetLabel}」（尚未完成；目标配额已预占，完成后自动显示）。`)
  }
  if(copiedResults.length===1&&!asyncResults.length&&!overwrittenResults.length&&!skippedResults.length&&!failed.length&&!unaccounted.length){
-  const nm=String(copiedResults[0].name||xs[0]?.name||'')
+  const nm=String(copiedResults[0].name||snapXs[0]?.name||'')
   parts.push(l==='en'?`Copied "${nm}" to "${targetLabel}".`:l==='ja'?`「${nm}」を「${targetLabel}」へコピーしました。`:`已将「${nm}」复制至「${targetLabel}」。`)
  }else if(copiedResults.length>0){
   parts.push(l==='en'?`Copied ${copiedResults.length} item(s) to "${targetLabel}".`:l==='ja'?`${copiedResults.length} 件を「${targetLabel}」へコピーしました。`:`已复制 ${copiedResults.length} 项至「${targetLabel}」。`)
@@ -682,12 +695,17 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   parts.push(l==='en'?`${renamedResults.length} auto-renamed.`:l==='ja'?`${renamedResults.length} 件を自動改名しました。`:`其中 ${renamedResults.length} 项因同名已自动重命名。`)
  }
  if(overwrittenResults.length===1&&!copiedResults.length&&!asyncResults.length){
-  parts.push(l==='en'?`Overwrote "${String(overwrittenResults[0].name||xs[0]?.name||'')}" in "${targetLabel}" as a new version.`:l==='ja'?`「${targetLabel}」内の「${String(overwrittenResults[0].name||xs[0]?.name||'')}」を新版として上書きしました。`:`已将「${String(overwrittenResults[0].name||xs[0]?.name||'')}」覆盖至「${targetLabel}」并生成新版本。`)
+  parts.push(l==='en'?`Overwrote "${String(overwrittenResults[0].name||snapXs[0]?.name||'')}" in "${targetLabel}" as a new version.`:l==='ja'?`「${targetLabel}」内の「${String(overwrittenResults[0].name||snapXs[0]?.name||'')}」を新版として上書きしました。`:`已将「${String(overwrittenResults[0].name||snapXs[0]?.name||'')}」覆盖至「${targetLabel}」并生成新版本。`)
  }else if(overwrittenResults.length>0){
   parts.push(l==='en'?`${overwrittenResults.length} overwritten as new version(s).`:l==='ja'?`${overwrittenResults.length} 件を新版として上書きしました。`:`${overwrittenResults.length} 个同名文件已覆盖生成新版本。`)
  }
  if(skippedResults.length>0){
   parts.push(l==='en'?`${skippedResults.length} skipped due to same name.`:l==='ja'?`${skippedResults.length} 件を同名のためスキップしました。`:`${skippedResults.length} 项因同名已跳过。`)
+ }
+ if(!parts.length&&okCount>0){
+  parts.push(rawCopyJobs.length>0
+   ?(l==='en'?`Accepted ${okCount} item(s) for background copy to "${targetLabel}" (not finished yet; verify destination folder once completed).`:l==='ja'?`${okCount} 件の「${targetLabel}」へのバックグラウンドコピーを受け付けました（未完了・完了後に保存先をご確認ください）。`:`已受理 ${okCount} 项后台复制至「${targetLabel}」（尚未完成，请以目标目录最终状态为准）。`)
+   :(l==='en'?`Copied ${okCount} item(s) to "${targetLabel}".`:l==='ja'?`${okCount} 件を「${targetLabel}」へコピーしました。`:`已复制 ${okCount} 项至「${targetLabel}」。`))
  }
  if(failed.length>0){
   parts.push(l==='en'?`${failed.length} failed.`:l==='ja'?`${failed.length} 件失敗しました。`:`${failed.length} 项复制失败。`)
@@ -1712,6 +1730,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  copyBanner.setAttribute('role','status')
  copyBanner.hidden=true
  const activeCopyJobIds=new Set<string>()
+ let lastCopyJobsSig=''
  const cancellingCopyJobs=new Set<string>()
  const incompleteBanner=h('div','envNotice searchWarn')
  incompleteBanner.setAttribute('role','status')
@@ -2022,6 +2041,16 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   return true
  }
  const endDeleteOp=()=>{deleteOpInFlight=false}
+ let copyOpInFlight=false
+ const startCopyOp=()=>{
+  if(copyOpInFlight){
+   toast(t('正在提交复制请求，请等待当前复制完成。|Copy request is already in progress; wait for it to finish.|コピーを実行中です。完了までお待ちください。'),true)
+   return false
+  }
+  copyOpInFlight=true
+  return true
+ }
+ const endCopyOp=()=>{copyOpInFlight=false}
  const makeMutCtx=():BatchMutationContext=>{
   const snapSel=selGen,snapView=filterViewGen
   return {
@@ -2031,6 +2060,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    isStaleView:()=>signal.aborted||!table.isConnected||selGen!==snapSel||filterViewGen!==snapView,
    startMove:startMoveOp,
    endMove:endMoveOp,
+   startCopy:startCopyOp,
+   endCopy:endCopyOp,
    startDelete:startDeleteOp,
    endDelete:endDeleteOp
   }
@@ -2576,7 +2607,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(one&&(!x.permission||x.permission==='owner')&&!x.shareRootId){const shareBtn:HTMLButtonElement=btn(shareText,()=>openShare(x,()=>scheduleSilentRefresh({reason:'share',opaque:true}),{opener:shareBtn,onClose:()=>focusEntry(x.id,'name',true),signal}));out.push(shareBtn)}
  if(one&&writable){const renBtn:HTMLButtonElement=btn(rename,()=>renameItem(x,renBtn,makeMutCtx()));out.push(renBtn)}
  if(writable&&sameScope){const mvBtn:HTMLButtonElement=btn(move,()=>{if(moveOpInFlight){startMoveOp();return}destination(xs,'move',move,mvBtn,makeMutCtx())});out.push(mvBtn)}
- const cpBtn:HTMLButtonElement=btn(duplicate,()=>destination(xs,'copy',duplicate,cpBtn,makeMutCtx()))
+ const cpBtn:HTMLButtonElement=btn(duplicate,()=>{if(copyOpInFlight){startCopyOp();return}destination(xs,'copy',duplicate,cpBtn,makeMutCtx())})
  out.push(cpBtn,btn(fav?'取消收藏|Unfavorite|解除':views.favorites,()=>act(fav?'unfavorite':'favorite')))
  if(more&&one){
  out.push(btn(detail,()=>{
@@ -4213,9 +4244,19 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const renderCopyBanner=(rawJobs:CopyJobSummary[]|undefined,opts?:{announceCompletion?:boolean})=>{
   const activeCopyJobs:CopyJobSummary[]=home&&Array.isArray(rawJobs)?rawJobs:[]
   const hadActive=activeCopyJobIds.size>0
+  const prevSig=lastCopyJobsSig
   activeCopyJobIds.clear()
   for(const cj of activeCopyJobs){
    if(cj?.id)activeCopyJobIds.add(cj.id)
+  }
+  const nextSig=activeCopyJobs
+   .map(cj=>`${String(cj?.id||'')}:${String(cj?.status||'')}:${Number(cj?.doneItems||0)}:${Number(cj?.skippedItems||0)}:${Number(cj?.failedItems||0)}:${Number(cj?.remainingItems||0)}:${Number(cj?.reservedBytes||0)}`)
+   .join('|')
+  lastCopyJobsSig=nextSig
+  const shouldSyncSpace=Boolean((hadActive&&!activeCopyJobs.length)||(activeCopyJobs.length>0&&nextSig!==prevSig))
+  if(shouldSyncSpace&&!signal.aborted){
+   const uid=state.user?.id
+   window.dispatchEvent(new CustomEvent('spacechanged',{detail:uid?{uid}:{}}))
   }
   if(activeCopyJobs.length){
    const l=lang()
@@ -5515,7 +5556,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  window.addEventListener('online',retryIfUnmounted,{signal})
  window.addEventListener('pageshow',ev=>{if(ev.persisted)retryIfUnmounted()},{signal})
  document.addEventListener('visibilitychange',()=>{
-  if(document.hidden||signal.aborted||(typeof navigator!=='undefined'&&navigator.onLine===false))return
+  if(document.hidden){
+   if(!signal.aborted&&activeCopyJobIds.size>0)needsOnlineRefresh=true
+   return
+  }
+  if(signal.aborted||(typeof navigator!=='undefined'&&navigator.onLine===false))return
   if((!mountedOnce||!table.isConnected)&&!initialLoading){void fetchFiles();return}
   if(needsOnlineRefresh&&!refreshInFlight&&!initialLoading){
    const nextReason=needsOnlineRefreshReason||'change'

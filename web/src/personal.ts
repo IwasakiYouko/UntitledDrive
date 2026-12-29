@@ -1731,6 +1731,13 @@ function spaceView(user:User,signal?:AbortSignal){
   needsOnlineRefresh=false
   scheduleSpaceRefresh()
  },{signal})
+ document.addEventListener('visibilitychange',()=>{
+  if(document.hidden||signal?.aborted||state.user?.id!==uid)return
+  if(typeof navigator!=='undefined'&&navigator.onLine===false)return
+  if(!needsOnlineRefresh&&mountedOnce)return
+  needsOnlineRefresh=false
+  scheduleSpaceRefresh()
+ },{signal})
  void refreshSpace(true)
  return box
 }

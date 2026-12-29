@@ -197,6 +197,12 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   needsOnlineSync=false
   scheduleSync()
  },{signal})
+ document.addEventListener('visibilitychange',()=>{
+  if(document.hidden||signal.aborted||state.user?.id!==uid||!needsOnlineSync)return
+  if(typeof navigator!=='undefined'&&navigator.onLine===false)return
+  needsOnlineSync=false
+  scheduleSync()
+ },{signal})
  }
  const search=input('q','search');search.placeholder=t('搜索全部文件（/ 或 Ctrl+K）…|Search all files (/ or Ctrl+K)…|すべてのファイルを検索（/ または Ctrl+K）…')
  search.setAttribute('aria-label',t('搜索全部文件|Search all files|すべてのファイルを検索'))
