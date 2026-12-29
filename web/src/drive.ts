@@ -2378,13 +2378,21 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     const matched=visible.find(y=>y.id===wantFocus)
     if(matched){
      focus=matched
-     inspect=true
-     draw()
-     queueMicrotask(()=>{
-      if(signal.aborted||gen!==listGen)return
-      focusEntry(matched.id,'name',true)
-      entryRow(matched.id)?.scrollIntoView({block:'nearest'})
-     })
+     if(!matchMedia('(min-width:1280px)').matches){
+      openInspector(null,true)
+      queueMicrotask(()=>{
+       if(signal.aborted||gen!==listGen)return
+       entryRow(matched.id)?.scrollIntoView({block:'nearest'})
+      })
+     }else{
+      inspect=true
+      draw()
+      queueMicrotask(()=>{
+       if(signal.aborted||gen!==listGen)return
+       focusEntry(matched.id,'name',true)
+       entryRow(matched.id)?.scrollIntoView({block:'nearest'})
+      })
+     }
     }else if(home&&pageHasMore){
      const targetId=wantFocus
      void api<Entry>(filePath(targetId),'GET',undefined,signal).then(fetched=>{
@@ -2392,8 +2400,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
       if(fetched&&fetched.id===targetId&&(fetched.parentId||'')===parent){
        focus=fetched
        openInspector(null,!matchMedia('(min-width:1280px)').matches)
+      }else{
+       toast(t('未能定位到目标文件，可能已被移动或删除。|Could not locate the target file; it may have been moved or removed.|対象ファイルが見つかりませんでした。移動または削除された可能性があります。'))
       }
-     }).catch(()=>{})
+     }).catch(()=>{
+      if(signal.aborted||gen!==listGen)return
+      toast(t('未能定位到目标文件，可能已被移动或删除。|Could not locate the target file; it may have been moved or removed.|対象ファイルが見つかりませんでした。移動または削除された可能性があります。'))
+     })
+    }else if(home&&!filter.value.trim()&&!type.value){
+     toast(t('未能定位到目标文件，可能已被移动或删除。|Could not locate the target file; it may have been moved or removed.|対象ファイルが見つかりませんでした。移動または削除された可能性があります。'))
     }
    }
    const appliedCursor=isCursorId(r.changeCursor)?String(r.changeCursor):''

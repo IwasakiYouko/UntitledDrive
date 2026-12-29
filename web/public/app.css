@@ -541,6 +541,7 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
 .spaceMetricCard{padding:10px 12px;border:var(--line);border-radius:var(--r-ctl);background:var(--surface-sunken);gap:4px}
 .spaceGroups{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
 .spaceGroupRow{padding:10px 12px;border:var(--line);border-radius:var(--r-ctl);background:var(--surface-sunken);gap:6px}
+.spaceGroupRow button{min-height:44px}
 .spaceGroupMeta{align-items:baseline;gap:6px 12px}
 .spaceGroupBar{height:6px}
 .byteField{gap:6px}
@@ -629,6 +630,7 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
  .viewer>.row:last-child select{max-width:100%}
  .spaceMetrics{grid-template-columns:repeat(2,minmax(0,1fr))}
  .spaceDonutLayout{grid-template-columns:1fr}
+ .spaceDonutRow .end,.spaceGroupMeta .end,.spaceGroupRow .end{margin-left:0}
  .qrBox{width:min(220px,100%);padding:10px}
  .recoveryGrid{grid-template-columns:1fr}
  .notifBar .end{margin-left:0}
@@ -699,7 +701,7 @@ kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);lin
  .stateTag.bad{border:2px solid Highlight}
  .stateTag.unknown{border:1px dashed CanvasText}
  .navBadge{border:1px solid Highlight;background:Highlight;color:HighlightText;forced-color-adjust:none}
- .termsUpdateBanner,.legalBuiltinCard,.shareNoteBox,.shareNoteBanner,.siteReadOnlyBox,.peakCard,.roleExBox,.providerCard,.cacheCatCard,.manualKeyBox,.totpSummary{border:1px solid CanvasText}
+ .termsUpdateBanner,.legalBuiltinCard,.shareNoteBox,.shareNoteBanner,.siteReadOnlyBox,.peakCard,.roleExBox,.providerCard,.cacheCatCard,.manualKeyBox,.totpSummary,.spaceMetricCard,.spaceGroupRow,.spaceDonutRow,.donutSwatch{border:1px solid CanvasText}
  .termsUpdateBanner.warn{border:2px solid CanvasText;border-left:5px solid Highlight}
  .termsUpdateBanner.ready{border:2px solid Highlight;border-left-width:5px}
  .legalDiffAdd{border-left:4px solid Highlight}

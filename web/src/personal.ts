@@ -922,17 +922,29 @@ function jumpToSpaceFile(parentId:string,fileId:string){
 }
 function spaceView(user:User,signal?:AbortSignal){
  const uid=user.id
- const box=div()
+ const spaceLive=h('span','srOnly')
+ spaceLive.setAttribute('aria-live','polite')
+ const contentHost=div()
+ const box=div(spaceLive,contentHost)
+ const announceSpace=(msg:string)=>{spaceLive.textContent='';queueMicrotask(()=>{if(!signal?.aborted)spaceLive.textContent=msg})}
+ const tagSpace=(el:HTMLElement|null,key:string,ariaLabel?:string)=>{
+  if(!el)return null
+  el.dataset.spaceAction=key
+  if(ariaLabel)el.setAttribute('aria-label',ariaLabel)
+  return el
+ }
  let fetchSeq=0,refreshTimer=0,reqCtrl:AbortController|null=null,mountedOnce=false,needsOnlineRefresh=false
  const clearRefreshTimer=()=>{if(refreshTimer){clearTimeout(refreshTimer);refreshTimer=0}}
  const abortReq=()=>{if(reqCtrl){reqCtrl.abort();reqCtrl=null}}
  signal?.addEventListener('abort',()=>{fetchSeq++;clearRefreshTimer();abortReq()},{once:true})
- const refreshSpace=async(showLoading=!mountedOnce)=>{
+ const refreshSpace=async(showLoading=!mountedOnce,manual=false)=>{
   if(signal?.aborted||state.user?.id!==uid)return
   if(typeof navigator!=='undefined'&&navigator.onLine===false){
    needsOnlineRefresh=true
    if(!mountedOnce){
-    box.replaceChildren(h('div','error',message(new TypeError())),btn(retry,()=>void refreshSpace(true)))
+    contentHost.replaceChildren(h('div','error',message(new TypeError())),tagSpace(btn(retry,()=>void refreshSpace(true,true)),'retry'))
+   }else if(manual){
+    toast(message(new TypeError()),true)
    }
    return
   }
@@ -941,11 +953,14 @@ function spaceView(user:User,signal?:AbortSignal){
   const mySeq=++fetchSeq
   const ctrl=new AbortController()
   reqCtrl=ctrl
-  if(showLoading)box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  if(showLoading)contentHost.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   try{
    const data=await api('/space','GET',undefined,ctrl.signal)
    if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return
    needsOnlineRefresh=false
+   const activeEl=document.activeElement
+   const restoreKey=activeEl instanceof HTMLElement&&contentHost.contains(activeEl)?(activeEl.dataset.spaceAction||''):''
+   const hadFocusInside=activeEl instanceof HTMLElement&&contentHost.contains(activeEl)
    const used=numOrNull(data.used)
    const quota=numOrNull(data.quota)
    const active=numOrNull(data.active)
@@ -1006,19 +1021,22 @@ function spaceView(user:User,signal?:AbortSignal){
   ]
   const metricsGrid=h('div','spaceMetrics',...metricsData.map(([lbl,val])=>h('div','spaceMetricCard stack',h('small','muted',t(lbl)),h('strong','wrap',val))))
   const topVer=rawVersioned[0]
+  const topVerName=topVer?String(topVer.path||topVer.name||''):''
   const cleanVersionsBtn=versions&&versions>0&&topVer?.id
-   ?btn('清理历史版本|Clean up versions|履歴バージョンを整理',()=>jumpToSpaceFile(String(topVer.parentId||''),String(topVer.id)),'outline')
+   ?tagSpace(btn('清理历史版本|Clean up versions|履歴バージョンを整理',()=>jumpToSpaceFile(String(topVer.parentId||''),String(topVer.id)),'outline'),'clean-versions-top',topVerName?`${t('清理历史版本|Clean up versions|履歴バージョンを整理')}：${topVerName}`:undefined)
    :null
+  const refreshBtn=tagSpace(btn('刷新|Refresh|更新',()=>void refreshSpace(false,true),'outline'),'refresh',t('刷新空间分析|Refresh storage analysis|ストレージ分析を更新'))
   const summaryCard=card(
    h('div','row spaceHead',h('h2','',`${fmtBytesOrUnknown(used)} / ${fmtBytesOrUnknown(quota)}`),badge),
    bar,
    metricsGrid,
    hint('配额口径：已计入配额 = 当前有效文件 + 历史版本 + 回收站；在途上传预占独立扣除可用额度，不计入已用文件。缩略图、预览缓存与服务端备份不计入个人配额。|Quota accounting: Counted used = active files + historical versions + trash; upload reservations deduct separately from available allowance without inflating used bytes. Thumbnails, preview cache, and server backups do not count toward personal quota.|容量基準：使用済み＝有効ファイル＋履歴バージョン＋ゴミ箱（アップロード予約は利用可能残量から別途差し引かれます）。サムネイル・プレビューキャッシュ・バックアップは個人容量に含まれません。'),
    row(
-    link('查看大文件|Large files|大容量ファイル','large','outline'),
-    link(labels.trash,'trash','outline'),
+    refreshBtn,
+    tagSpace(link('查看大文件|Large files|大容量ファイル','large','outline'),'large'),
+    tagSpace(link(labels.trash,'trash','outline'),'trash'),
     cleanVersionsBtn,
-    reserved&&reserved>0?link('查看本人未完成上传|View my unfinished uploads|自分の未完了アップロード','uploads','outline'):null
+    reserved&&reserved>0?tagSpace(link('查看本人未完成上传|View my unfinished uploads|自分の未完了アップロード','uploads','outline'),'uploads'):null
    )
   )
 
@@ -1104,7 +1122,7 @@ function spaceView(user:User,signal?:AbortSignal){
    swatch.style.setProperty('--swatch',s.colorVar)
    swatch.setAttribute('aria-hidden','true')
    const detailText=(s.count!==null?fmtFileCount(s.count)+' · ':'')+size(s.bytes)+' ('+pct+')'
-   const cleanBtn=s.onClean?btn('去清理|Clean up|整理する',s.onClean,'outline'):null
+   const cleanBtn=s.onClean?tagSpace(btn('去清理|Clean up|整理する',s.onClean,'outline'),`donut:${s.key}`,`${t('去清理|Clean up|整理する')}：${t(s.label)}`):null
    legendList.append(h('li','spaceDonutRow row',
     swatch,
     h('strong','wrap',t(s.label)),
@@ -1120,7 +1138,7 @@ function spaceView(user:User,signal?:AbortSignal){
     h('p','wrap',copyReserved&&copyReserved>0
      ?`${t('另存在途任务预占|Additional in-flight reservations|別途進行中タスクの予約')}：${size(reserved)}（${t('上传预占|Upload|アップロード')} ${size(uploadReserved??Math.max(0,reserved-copyReserved))} · ${t('跨所有者复制预占|Cross-owner copy|所有者間コピー')} ${size(copyReserved)}）${t('；已从可用额度扣除，未计入上方已用环形图。跨所有者复制预占随文件完成自动结算，失败或取消时立即释放。|; deducted from available allowance separately from counted used bytes. Cross-owner copy reservations settle as items finish and release immediately on failure or cancellation.|；利用可能残量から控除され、上の使用済みグラフとは別枠です。所有者間コピーの予約は完了時に精算され、失敗・中止時は直ちに解放されます。')}`
      :`${t('另存在途上传预占|Additional in-flight upload reservations|別途アップロード予約')}：${size(reserved)}${t('（已从可用额度扣除，未计入上方已用环形图；仅可取消由您本人发起的未完成上传，若包含他人向您共享文件夹发起的上传，将在其完成、取消或过期后释放）| (deducted from available allowance, separate from counted used chart; you can only cancel unfinished uploads started by your account—any uploads into folders you shared release once they finish, cancel, or expire)|（利用可能残量から控除・上の使用済みグラフとは別枠。ご自身が開始した未完了アップロードのみ中止でき、共有フォルダへの他者のアップロードは完了・中止・期限切れ後に解放されます）')}`),
-    row(link('查看本人未完成上传|View my unfinished uploads|自分の未完了アップロード','uploads','outline'))
+    row(tagSpace(link('查看本人未完成上传|View my unfinished uploads|自分の未完了アップロード','uploads','outline'),'uploads-notice'))
    ):null
   )
 
@@ -1136,6 +1154,7 @@ function spaceView(user:User,signal?:AbortSignal){
    for(const f of data.folders as Data[]){
     const fSize=numOrNull(f.size)
     const fid=String(f.id||'')
+    const folderLabel=String(f.path||f.name||t('未命名文件夹|Untitled folder|名称未設定フォルダ'))
     const shareText=baseTotal>0&&fSize!==null
      ?(fSize>0&&fSize/baseTotal<0.001?'<0.1%':((fSize/baseTotal)*100).toFixed(1)+'%')
      :(fSize===0?'0%':t('未知|Unknown|不明'))
@@ -1146,10 +1165,10 @@ function spaceView(user:User,signal?:AbortSignal){
     const overlapTag=f.ancestorListed===true
      ?h('span','stateTag unknown',t('含于上级排行目录（不重复累计）|Nested in listed parent (not additive)|上位フォルダに包含（重複計上不可）'))
      :null
-    const openBtn=fid?btn('去清理|Clean up|整理する',()=>go('files/'+id(fid)),'outline'):null
+    const openBtn=fid?tagSpace(btn('去清理|Clean up|整理する',()=>go('files/'+id(fid)),'outline'),`folder:${fid}`,`${t('去清理|Clean up|整理する')}：${folderLabel}`):null
     const li=h('li','spaceGroupRow stack',
      h('div','row spaceGroupMeta',
-      h('strong','wrap',String(f.path||f.name||t('未命名文件夹|Untitled folder|名称未設定フォルダ'))),
+      h('strong','wrap',folderLabel),
       overlapTag,
       h('span','end muted',`${fmtFileCount(f.fileCount)} · ${fmtBytesOrUnknown(fSize)} (${t('占有效文件|of active|有効比')} ${shareText})`),
       openBtn
@@ -1179,6 +1198,7 @@ function spaceView(user:User,signal?:AbortSignal){
     const fSize=numOrNull(f.size)
     const fid=String(f.id||'')
     const pid=String(f.parentId||'')
+    const fileLabel=String(f.path||f.name||'')
     const vCount=numOrNull(f.versionCount)||0
     const vBytes=numOrNull(f.versionsBytes)||0
     const shareText=baseTotal>0&&fSize!==null
@@ -1191,10 +1211,10 @@ function spaceView(user:User,signal?:AbortSignal){
     const verTag=vCount>1&&vBytes>0
      ?h('span','stateTag warn',`${t('另含历史版本|Plus older versions|旧履歴含む')} +${size(vBytes)} (${vCount-1})`)
      :null
-    const cleanBtn=fid?btn('去清理|Clean up|整理する',()=>jumpToSpaceFile(pid,fid),'outline'):null
+    const cleanBtn=fid?tagSpace(btn('去清理|Clean up|整理する',()=>jumpToSpaceFile(pid,fid),'outline'),`file:${fid}`,`${t('去清理|Clean up|整理する')}：${fileLabel}`):null
     ol.append(h('li','spaceGroupRow stack',
      h('div','row spaceGroupMeta',
-      h('strong','wrap',String(f.path||f.name||'')),
+      h('strong','wrap',fileLabel),
       verTag,
       h('span','end muted',`${fmtBytesOrUnknown(fSize)} (${shareText})`),
       cleanBtn
@@ -1207,11 +1227,15 @@ function spaceView(user:User,signal?:AbortSignal){
   const versionedHost=rawVersioned.length?div(
    h('strong','',t('历史版本占用靠前的文件（最多 20 个）|Files using the most historical version space (top 20)|履歴バージョン容量上位ファイル（最大20件）')),
    hint('包含全部仍在保留中的历史版本（含策略调整或超过按天保留期后仍留存、尚未被新写入覆盖或手动删除的旧版），均实时计入个人配额；点击「去清理版本」打开文件详情即可预览、还原或手动删除单个旧版本并立即释放配额。|Includes all retained historical versions—including older versions still kept after policy changes or past a day-retention window until overwritten or manually deleted—all counted toward your quota. Click Clean versions to open Details and preview, restore, or manually delete old versions to free quota immediately.|ポリシー変更後や保持日数経過後も上書き・手動削除されるまで残っている旧版を含め、保持中の全履歴バージョンが個人容量に計上されます。「履歴を整理」から詳細を開いて個別に削除すると容量が即時解放されます。'),
-   h('ul','spaceGroups',...rawVersioned.map(vf=>h('li','spaceGroupRow row',
-    h('strong','wrap',String(vf.path||vf.name||'')),
-    h('span','end muted',`${Number(vf.versionCount||1)-1} ${t('个旧版本|older version(s)|件の旧版')} · ${size(Number(vf.versionsBytes||0))}`),
-    btn('去清理版本|Clean versions|履歴を整理',()=>jumpToSpaceFile(String(vf.parentId||''),String(vf.id||'')),'outline')
-   )))
+   h('ul','spaceGroups',...rawVersioned.map(vf=>{
+    const vfId=String(vf.id||'')
+    const vfLabel=String(vf.path||vf.name||'')
+    return h('li','spaceGroupRow row',
+     h('strong','wrap',vfLabel),
+     h('span','end muted',`${Number(vf.versionCount||1)-1} ${t('个旧版本|older version(s)|件の旧版')} · ${size(Number(vf.versionsBytes||0))}`),
+     tagSpace(btn('去清理版本|Clean versions|履歴を整理',()=>jumpToSpaceFile(String(vf.parentId||''),vfId),'outline'),`ver:${vfId}`,`${t('去清理版本|Clean versions|履歴を整理')}：${vfLabel}`)
+    )
+   }))
   ):(versions&&versions>0?div(
    hint('当前历史版本占用均计入个人配额（含策略调整或超过按天保留期后仍留存的旧版）；可前往对应文件详情或回收站手动清理不需要的旧版本。|All retained historical versions count toward your quota (including versions kept after policy changes or past a day window); open file details or Trash to manually clean up unneeded versions.|保持中の全履歴バージョン（設定変更後や保持日数経過後に残る旧版を含む）が個人容量に計上されます。不要な旧版はファイル詳細またはゴミ箱から手動で削除できます。')
   ):null)
@@ -1258,13 +1282,30 @@ function spaceView(user:User,signal?:AbortSignal){
   )
 
   mountedOnce=true
-  box.replaceChildren(summaryCard,donutCard,foldersCard,largestFilesCard,groupsCard)
+  contentHost.replaceChildren(summaryCard,donutCard,foldersCard,largestFilesCard,groupsCard)
+  if(hadFocusInside&&!document.querySelector('dialog[open]')){
+   let target:HTMLElement|null=null
+   if(restoreKey){
+    for(const el of contentHost.querySelectorAll<HTMLElement>('[data-space-action]')){
+     if(el.dataset.spaceAction===restoreKey){target=el;break}
+    }
+   }
+   if(!target&&refreshBtn?.isConnected)target=refreshBtn
+   target?.focus({preventScroll:true})
+  }
+  if(manual){
+   const msg=t('空间分析已更新|Storage analysis updated|ストレージ分析を更新しました')
+   announceSpace(msg)
+   toast(msg)
+  }
   }catch(e){
    if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return
    if(e instanceof DOMException&&e.name==='AbortError')return
    if(e instanceof TypeError||(typeof navigator!=='undefined'&&navigator.onLine===false))needsOnlineRefresh=true
    if(!mountedOnce){
-    box.replaceChildren(h('div','error',message(e)),btn(retry,()=>void refreshSpace(true)))
+    contentHost.replaceChildren(h('div','error',message(e)),tagSpace(btn(retry,()=>void refreshSpace(true,true)),'retry'))
+   }else if(manual){
+    toast(message(e),true)
    }
   }finally{
    if(reqCtrl===ctrl)reqCtrl=null
