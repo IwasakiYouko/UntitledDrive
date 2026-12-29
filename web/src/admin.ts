@@ -3548,7 +3548,6 @@ function mediaCacheCard(signal?:AbortSignal){
  let fetchCtrl:AbortController|null=null
  let clearing=false
  signal?.addEventListener('abort',()=>{usageGen++;fetchCtrl?.abort();fetchCtrl=null;refreshing=false},{once:true})
- const optNonNeg=(n:unknown):number|null=>finiteNonNeg(n)?n:null
  const optNonNegInt=(n:unknown):number|null=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=0?n:null
  const fmtFiles=(n:number|null)=>n===null?t(unknownCap):`${n} ${t('个文件|files|件')}`
  const fmtBin=(n:number|null)=>n===null?t(unknownCap):size(n)
@@ -3596,42 +3595,42 @@ function mediaCacheCard(signal?:AbortSignal){
   if(!rawCats)return false
   if(category==='all'){
    const tf=optNonNegInt(usage.totalFiles)
-   const tb=optNonNeg(usage.totalBytes)
+   const tb=optNonNegInt(usage.totalBytes)
    if(tf===null||tb===null||tf<=0)return false
    for(const cm of catMeta){
     const info=rawCats[cm.key]&&typeof rawCats[cm.key]==='object'&&!Array.isArray(rawCats[cm.key])?rawCats[cm.key] as Data:null
-    if(!info||optNonNegInt(info.files)===null||optNonNeg(info.bytes)===null)return false
+    if(!info||optNonNegInt(info.files)===null||optNonNegInt(info.bytes)===null)return false
    }
    return true
   }
   const info=rawCats[category]&&typeof rawCats[category]==='object'&&!Array.isArray(rawCats[category])?rawCats[category] as Data:null
   if(!info)return false
   const cf=optNonNegInt(info.files)
-  const cb=optNonNeg(info.bytes)
+  const cb=optNonNegInt(info.bytes)
   return cf!==null&&cb!==null&&cf>0
  }
 
  const renderUsage=(usage:Data,restoreFocusKey?:string|null)=>{
-  const totalBytes=optNonNeg(usage.totalBytes)
+  const totalBytes=optNonNegInt(usage.totalBytes)
   const totalFiles=optNonNegInt(usage.totalFiles)
-  const inUseBytes=optNonNeg(usage.inUseBytes)
+  const inUseBytes=optNonNegInt(usage.inUseBytes)
   const inUseFiles=optNonNegInt(usage.inUseFiles)
-  const budget=optNonNeg(usage.budget)
-  const triggerBytes=optNonNeg(usage.triggerBytes)
+  const budget=optNonNegInt(usage.budget)
+  const triggerBytes=optNonNegInt(usage.triggerBytes)
   const overTrigger=usage.overTrigger===true
   const overBudget=usage.overBudget===true||(budget!==null&&totalBytes!==null&&totalBytes>budget)
   const rawBuckets=usage.buckets&&typeof usage.buckets==='object'&&!Array.isArray(usage.buckets)?usage.buckets as Data:null
   const rawCats=usage.categories&&typeof usage.categories==='object'&&!Array.isArray(usage.categories)?usage.categories as Data:null
   const activeTemp=optNonNegInt(usage.activeTempCount)
-  const activeTempBytes=optNonNeg(usage.activeTempBytes)
+  const activeTempBytes=optNonNegInt(usage.activeTempBytes)
   const otherFiles=optNonNegInt(usage.otherFiles)
-  const otherBytes=optNonNeg(usage.otherBytes)
-  let hasMissingStats=totalBytes===null||totalFiles===null||rawCats===null||rawBuckets===null||Object.keys(rawBuckets).length===0
+  const otherBytes=optNonNegInt(usage.otherBytes)
+  let hasMissingStats=totalBytes===null||budget===null||totalFiles===null||rawCats===null||rawBuckets===null||Object.keys(rawBuckets).length===0
 
   let bar:HTMLProgressElement|null=null
-  if(totalBytes!==null){
+  if(totalBytes!==null&&budget!==null){
    bar=h('progress')
-   if(budget!==null&&budget>0){
+   if(budget>0){
     bar.max=budget
     bar.value=Math.min(totalBytes,budget)
    }else{
@@ -3657,7 +3656,7 @@ function mediaCacheCard(signal?:AbortSignal){
      const resObj=res&&typeof res==='object'&&!Array.isArray(res)?res as Data:null
      const st=resObj?.status==='completed'||resObj?.status==='partial'?String(resObj.status):''
      const rf=resObj?optNonNegInt(resObj.removedFiles):null
-     const rb=resObj?optNonNeg(resObj.removedBytes):null
+     const rb=resObj?optNonNegInt(resObj.removedBytes):null
      const sk=resObj?optNonNegInt(resObj.skippedInUse):null
      if(st==='partial'&&rf!==null&&rb!==null&&sk!==null){
       lastClearResult={
@@ -3722,7 +3721,7 @@ function mediaCacheCard(signal?:AbortSignal){
 
   const grid=h('div','cacheGrid',...catMeta.map(cm=>{
    const info=rawCats&&rawCats[cm.key]&&typeof rawCats[cm.key]==='object'&&!Array.isArray(rawCats[cm.key])?rawCats[cm.key] as Data:null
-   const cb=info?optNonNeg(info.bytes):null
+   const cb=info?optNonNegInt(info.bytes):null
    const cf=info?optNonNegInt(info.files):null
    const catMissing=cb===null||cf===null
    if(catMissing)hasMissingStats=true
@@ -3788,12 +3787,13 @@ function mediaCacheCard(signal?:AbortSignal){
   ]
   const bucketCards=rawBuckets&&Object.keys(rawBuckets).length?h('div','cacheGrid',...bucketMeta.map(bm=>{
    const bi=rawBuckets[bm.key]&&typeof rawBuckets[bm.key]==='object'&&!Array.isArray(rawBuckets[bm.key])?rawBuckets[bm.key] as Data:null
-   const usedB=bi?optNonNeg(bi.bytes):null
-   const limB=bi?optNonNeg(bi.limit):null
-   const trigB=bi?optNonNeg(bi.triggerBytes):null
-   const inUseB=bi?optNonNeg(bi.inUseBytes):null
+   const usedB=bi?optNonNegInt(bi.bytes):null
+   const limB=bi?optNonNegInt(bi.limit):null
+   const trigB=bi&&bm.key!=='tmp'?optNonNegInt(bi.triggerBytes):null
+   const inUsePresent=Boolean(bi&&bm.key!=='tmp'&&bi.inUseBytes!==undefined)
+   const inUseB=inUsePresent?optNonNegInt(bi!.inUseBytes):null
    const tmpEntries=bm.key==='tmp'&&bi?optNonNegInt(bi.entries):null
-   const bucketMissing=usedB===null||limB===null||(bm.key==='tmp'?tmpEntries===null:trigB===null)
+   const bucketMissing=!bi||usedB===null||limB===null||(bm.key==='tmp'?tmpEntries===null:(trigB===null||(inUsePresent&&inUseB===null)))
    if(bucketMissing)hasMissingStats=true
    const isOverLim=bi?.overLimit===true
    const isOverTrig=bi?.overTrigger===true
@@ -3803,18 +3803,19 @@ function mediaCacheCard(signal?:AbortSignal){
     bBar.max=limB>0?limB:1
     bBar.value=limB>0?Math.min(usedB,limB):(usedB>0?1:0)
    }
-   const badge=isOverLim
+   const stateBadge=isOverLim
     ?h('span','stateTag bad poolTag',t('已超上限|Over limit|上限超過'))
     :isOverTrig&&bm.key!=='tmp'
      ?h('span','stateTag warn poolTag',t('超过 90% 触发整理|Above 90% trigger|90%超・整理対象'))
-     :bucketMissing
-      ?h('span','stateTag unknown poolTag',t('统计暂不可用|Stats unavailable|統計取得不可'))
-      :null
+     :null
+   const missBadge=bucketMissing
+    ?h('span','stateTag unknown poolTag',t('统计暂不可用|Stats unavailable|統計取得不可'))
+    :null
    const detail=bm.key==='tmp'
     ?(tmpEntries===null?`${t('临时项|Temp entries|一時項目')}：${t(unknownCap)}`:`${tmpEntries} ${t('个临时项|temp entries|一時項目')}`)
-    :`${t('90% 触发线|90% trigger|90%しきい値')}：${fmtDec(trigB)}${inUseB!==null&&inUseB>0?` · ${t('活跃受保护|Active protected|使用中保護')}：${size(inUseB)}`:''}`
+    :`${t('90% 触发线|90% trigger|90%しきい値')}：${fmtDec(trigB)}${inUseB!==null&&inUseB>0?` · ${t('活跃受保护|Active protected|使用中保護')}：${size(inUseB)}`:(inUsePresent&&inUseB===null?` · ${t('活跃受保护|Active protected|使用中保護')}：${t(unknownCap)}`:'')}`
    return h('div','cacheCatCard stack',
-    row(h('strong','wrap',t(bm.label)),badge),
+    row(h('strong','wrap',t(bm.label)),stateBadge,missBadge),
     row(h('span','muted',`${fmtDec(usedB)} / ${fmtDec(limB)}`),h('small','end muted',detail)),
     bBar,
     hint(bm.note)
@@ -3829,11 +3830,11 @@ function mediaCacheCard(signal?:AbortSignal){
   if(triggerBytes!==null&&budget!==null)boundaryParts.push(`${t('总上限 90% 触发线|Overall 90% trigger|総上限90%しきい値')}：${size(triggerBytes)}`)
   if(inUseFiles!==null&&inUseFiles>0)boundaryParts.push(`${t('正在播放/转换中受保护|Protected in-use|使用中・保護')}：${inUseFiles} ${t('个文件|files|件')}（${fmtBin(inUseBytes)}）`)
   if(activeTemp!==null&&activeTemp>0)boundaryParts.push(`${t('正在转换/临时项（清理自动跳过）|Active temp entries (always skipped)|変換中一時項目（自動スキップ）')}：${activeTemp}（${fmtBin(activeTempBytes)}）`)
-  if(otherFiles!==null&&otherFiles>0)boundaryParts.push(`${t('目录内未识别条目（不自动删除）|Unrecognized entries (never auto-deleted)|未識別項目（自動削除対象外）')}：${otherFiles}${otherBytes!==null&&otherBytes>0?`（${size(otherBytes)}）`:''}`)
+  if(otherFiles!==null&&otherFiles>0)boundaryParts.push(`${t('目录内未识别条目（不自动删除）|Unrecognized entries (never auto-deleted)|未識別項目（自動削除対象外）')}：${otherFiles}${otherBytes!==null&&otherBytes>0?`（${size(otherBytes)}）`:(usage.otherBytes!==undefined&&otherBytes===null?`（${t(unknownCap)}）`:'')}`)
 
   const refreshBtn=btn('刷新占用|Refresh usage|使用量を更新',()=>void refreshUsage(true,'refresh'),'outline')
   refreshBtn.dataset.cacheAction='refresh'
-  const topMissingBadge=(totalBytes===null||totalFiles===null)?h('span','stateTag unknown poolTag',t('统计暂不可用|Stats unavailable|統計取得不可')):null
+  const topMissingBadge=(totalBytes===null||budget===null||totalFiles===null)?h('span','stateTag unknown poolTag',t('统计暂不可用|Stats unavailable|統計取得不可')):null
   host.replaceChildren(card(
    row(
     title('预览缓存占用与清理|Preview cache usage & cleanup|プレビューキャッシュ使用量と整理'),
