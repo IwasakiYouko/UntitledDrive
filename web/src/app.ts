@@ -408,16 +408,37 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  profileBtn.setAttribute('aria-label',profileLabel)
  profileBtn.append(userAvatar(me))
  let folderReadOnly=false
+ let folderTargetId=''
+ let folderTargetLabel=''
+ let uploadMenuSeq=0
  const uploadTitle='上传文件|Upload files|ファイルをアップロード'
  const uploadReadOnlyTitle='当前共享文件夹为只读，无法上传|This shared folder is read-only; uploads are disabled|この共有フォルダは読み取り専用のためアップロードできません'
  const uploadBtn=!isAdmin?btn('↑ 上传|↑ Upload|↑ アップロード',()=>{
   if(folderReadOnly){toast(t(uploadReadOnlyTitle),true);return}
-  void lazyChunk(()=>import('./upload')).then(um=>um.uploadMenu(page==='files'?arg:'',()=>{void lazyChunk(()=>import('./drive')).then(dm=>dm.create(page==='files'?arg:'')).catch(fail)})).catch(fail)
+  const seq=++uploadMenuSeq
+  const targetParent=page==='files'?arg:''
+  void lazyChunk(()=>import('./upload')).then(um=>{
+   if(seq!==uploadMenuSeq||signal.aborted||folderReadOnly||state.user?.id!==uid)return
+   const targetLabel=targetParent?(folderTargetId===targetParent?folderTargetLabel:''):t(views.files)
+   um.uploadMenu(targetParent,()=>{
+    if(signal.aborted||folderReadOnly||state.user?.id!==uid)return
+    void lazyChunk(()=>import('./drive')).then(dm=>{
+     if(signal.aborted||folderReadOnly||state.user?.id!==uid)return
+     dm.create(targetParent)
+    }).catch(fail)
+   },targetLabel)
+  }).catch(e=>{
+   if(seq!==uploadMenuSeq||signal.aborted)return
+   fail(e)
+  })
  },'primary',uploadTitle):null
  if(uploadBtn){
   window.addEventListener('drivefolderstate',ev=>{
-   const writable=(ev as CustomEvent<{writable?:boolean}>).detail?.writable!==false
+   const det=(ev as CustomEvent<{writable?:boolean;parentId?:string;targetLabel?:string}>).detail
+   const writable=det?.writable!==false
    folderReadOnly=!writable
+   folderTargetId=typeof det?.parentId==='string'?det.parentId:''
+   folderTargetLabel=typeof det?.targetLabel==='string'?det.targetLabel:''
    uploadBtn.hidden=folderReadOnly
    uploadBtn.disabled=folderReadOnly
    uploadBtn.setAttribute('aria-disabled',String(folderReadOnly))

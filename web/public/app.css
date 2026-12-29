@@ -266,6 +266,7 @@ footer button{font-size:12px;color:var(--text-2)}
 .taskItem.isError{border-color:var(--danger);border-left:4px solid var(--danger);background:var(--danger-surface)}
 .taskItem.isUncertain{border-color:var(--warning);border-left:4px dashed var(--warning);background:var(--warning-surface)}
 .taskName{display:block;overflow-wrap:anywhere;line-height:1.4}
+.taskTarget{display:block;font-size:12px;line-height:1.35;color:var(--text-2);overflow-wrap:anywhere}
 .taskError{color:var(--danger);font-weight:500}
 .taskUncertain{color:var(--text);font-weight:500}
 .taskOps{gap:8px}

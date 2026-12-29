@@ -60,8 +60,25 @@ const openShare=(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|null;onC
 }
 const openFolderDownload=(apiPath:string,filename:string,folderName:string,signal?:AbortSignal)=>lazyChunk(()=>import('./media')).then(m=>m.downloadFolderBundle(apiPath,filename,folderName,undefined,{signal})).catch(fail)
 const openMultiDownload=(ids:string[],filename:string,titleLabel:string,signal?:AbortSignal)=>lazyChunk(()=>import('./media')).then(m=>m.downloadMultiBundle(ids,filename,titleLabel,{signal})).catch(fail)
-const pickFiles=(parent:string)=>{void lazyChunk(()=>import('./upload')).then(m=>m.pick(parent)).catch(fail)}
-const enqueueFiles=(parent:string,batch:File[])=>{void lazyChunk(()=>import('./upload')).then(m=>m.enqueue(parent,batch)).catch(fail)}
+let pickOpenSeq=0
+const pickFiles=(parent:string,targetLabel='',opts?:{signal?:AbortSignal;blocked?:()=>boolean})=>{
+ const seq=++pickOpenSeq
+ void lazyChunk(()=>import('./upload')).then(m=>{
+  if(seq!==pickOpenSeq||opts?.signal?.aborted||opts?.blocked?.())return
+  m.pick(parent,false,false,targetLabel)
+ }).catch(e=>{
+  if(seq!==pickOpenSeq||opts?.signal?.aborted)return
+  fail(e)
+ })
+}
+const enqueueFiles=(parent:string,batch:File[],targetLabel='')=>{
+ if(!batch.length)return
+ const expectedUid=state.user?.id||''
+ void lazyChunk(()=>import('./upload')).then(m=>{
+  if(expectedUid&&state.user?.id!==expectedUid)return
+  m.enqueue(parent,batch,'',true,targetLabel)
+ }).catch(fail)
+}
 const newFolder='新建文件夹|New folder|新規フォルダ',rename='重命名|Rename|名前変更',restore='还原|Restore|復元',purge='彻底删除|Delete forever|完全に削除',detail='详情|Details|詳細',shareText='分享|Share|共有',move='移动到|Move to|移動先',duplicate='复制到|Copy to|コピー先',activityLabel='活动|Activity|履歴'
 const unavailLabel='暂时不可用|Temporarily unavailable|一時的に利用不可'
 const unavailToast='该文件当前暂时不可用，无法打开、预览或下载，其他文件不受影响。|This file is temporarily unavailable and cannot be opened, previewed, or downloaded; other files are unaffected.|このファイルは現在一時的に利用できないため、開く・プレビュー・ダウンロードはできません（他のファイルには影響しません）。'
@@ -1938,8 +1955,23 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const staleNoticeBar=h('div','envNotice searchWarn staleNotice')
  staleNoticeBar.setAttribute('role','status')
  staleNoticeBar.hidden=true
- const emitFolderState=()=>window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:!isReadOnlyDir()}}))
- signal.addEventListener('abort',()=>window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:true}})))
+ const currentUploadTargetLabel=():string=>{
+  if(!home||!parent)return t(views.files)
+  const rel=currentCrumbs.map(c=>c.name).filter(Boolean)
+  const rootTxt=t(currentFolder?.shareRootId?views.shared:views.files)
+  if(rel.length)return rootTxt+' / '+rel.join(' / ')
+  if(currentFolder?.name)return rootTxt+' / '+currentFolder.name
+  return ''
+ }
+ const folderDropTargetLabel=(target:Entry):string=>{
+  const isShared=Boolean(target.shareRootId||currentFolder?.shareRootId)
+  const rootTxt=t(isShared?views.shared:views.files)
+  const rel=currentCrumbs.map(c=>c.name).filter(Boolean)
+  const parts=target.name?[...rel,target.name]:rel
+  return parts.length?rootTxt+' / '+parts.join(' / '):rootTxt
+ }
+ const emitFolderState=()=>window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:!isReadOnlyDir(),parentId:home?parent:'',targetLabel:home?currentUploadTargetLabel():''}}))
+ signal.addEventListener('abort',()=>window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:true,parentId:'',targetLabel:''}})))
  const table=h('div','table'),pagerBar=h('div','row listPager'),tools=row(),status=h('div','status'),filter=input('filter','search'),crumb=row(),toolbar=row()
  pagerBar.hidden=true
  const topSpacer=h('div','vSpacer'),bottomSpacer=h('div','vSpacer')
@@ -3883,7 +3915,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      confirmDragMove(liveDragged,liveTarget,dragSnap.openerId)
      return
     }
-    enqueueFiles(liveTarget.id,Array.from(e.dataTransfer?.files||[]))
+    enqueueFiles(liveTarget.id,Array.from(e.dataTransfer?.files||[]),folderDropTargetLabel(liveTarget))
    }
   }
   el.oncontextmenu=e=>{
@@ -3984,7 +4016,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
       ?hint('30 天内上传、修改或打开的文件会显示在这里。|Files uploaded, modified, or opened in the last 30 days appear here.|過去 30 日間にアップロード・変更・閲覧したファイルがここに表示されます。')
       :null)
     const emptyNewBtn:HTMLButtonElement=btn(newFolder,()=>create(parent,emptyNewBtn,makeMutCtx()),'outline')
-    table.replaceChildren(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(emptyTitle),emptySub,home&&!items.length&&(isReadOnlyDir()?hint(readOnlyDirText):row(btn('上传文件|Upload files|アップロード',()=>pickFiles(parent),'primary'),emptyNewBtn))))
+    table.replaceChildren(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(emptyTitle),emptySub,home&&!items.length&&(isReadOnlyDir()?hint(readOnlyDirText):row(btn('上传文件|Upload files|アップロード',()=>pickFiles(parent,currentUploadTargetLabel(),{signal,blocked:isReadOnlyDir}),'primary'),emptyNewBtn))))
    }
    return
   }
@@ -5141,7 +5173,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     currentFolder=undefined
     clearDetails()
     if(home){
-     window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:false}}))
+     window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:false,parentId:parent,targetLabel:''}}))
     }
     renderPane()
    }
@@ -5920,12 +5952,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   e.preventDefault();area.classList.remove('drop')
   if(e.dataTransfer?.getData('application/x-drive-ids')){activeDrag=null;return}
   if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}
-  enqueueFiles(parent,Array.from(e.dataTransfer?.files||[]))
+  enqueueFiles(parent,Array.from(e.dataTransfer?.files||[]),currentUploadTargetLabel())
  }
  window.addEventListener('paste',e=>{
   if(!e.clipboardData?.files.length||document.querySelector('dialog'))return
   if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}
-  enqueueFiles(parent,Array.from(e.clipboardData.files))
+  enqueueFiles(parent,Array.from(e.clipboardData.files),currentUploadTargetLabel())
  },{signal})
  }
  const winIme=trackIme(window,signal)

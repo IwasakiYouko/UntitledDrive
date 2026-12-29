@@ -1905,7 +1905,12 @@ function uploadsView(user:User,signal?:AbortSignal){
     const errBox=h('p','error snapAlert wrap',prevErr)
     errBox.setAttribute('role','alert')
     errBox.hidden=!prevErr
+    const hasParentField=typeof r.parentId==='string'
+    const destHint=hasParentField
+     ?hint(`${t('目标位置|Destination|保存先')}：${r.parentId?t('指定文件夹|Selected folder|指定フォルダ'):t(views.files)}`)
+     :null
     const meta=h('div','row poolFacts',
+     destHint,
      hint(`${t('任务大小|Upload size|アップロードサイズ')}：${size(total)}`),
      hint(`${t('服务端已收|Server received|サーバー受信済み')}：${size(off)}`),
      r.expires?hint(`${t(labels.expires)}：${date(String(r.expires))}`):null,

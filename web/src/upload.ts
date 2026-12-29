@@ -2,7 +2,7 @@
 import {folder, multipart, response, id, ApiError, type Entry, type Data} from './api'
 import {
   h, div, row, btn, go, input, title, hint, t, lang, state, toast,
-  modal, size, closeText, retry, done, message, notifSync, validateEntryName, type Action
+  modal, size, closeText, retry, done, message, notifSync, validateEntryName, views, type Action
 } from './ui'
 
 function readHeaderEncodedName(r:Response,headerName:string):string{
@@ -22,6 +22,18 @@ function openCompletedFile(fileId:string,parentId?:string){
 }
 function openTargetFolder(parentId:string){
  go(parentId?'files/'+id(parentId):'files')
+}
+const selectedFolderFallback='指定文件夹|Selected folder|指定フォルダ'
+function resolveTaskDestination(parentId:string,targetLabel?:string):string{
+ const clean=(targetLabel||'').trim()
+ if(clean)return clean
+ return parentId?t(selectedFolderFallback):t(views.files)
+}
+function formatDestinationText(label:string):string{
+ const l=lang()
+ if(l==='en')return `Destination: ${label}`
+ if(l==='ja')return `保存先：${label}`
+ return `目标位置：${label}`
 }
 function savedAsMessage(fileName:string):string{
  const l=lang()
@@ -174,7 +186,8 @@ function syncDuplicateTaskLabels(){
   }
   const prog=r.querySelector<HTMLProgressElement>('progress')
   if(prog)prog.setAttribute('aria-label',`${t('上传进度|Upload progress|アップロード進捗')} · ${display}`)
-  r.setAttribute('aria-label',display)
+  const targetTxt=r.dataset.taskTarget||''
+  r.setAttribute('aria-label',targetTxt?`${display} · ${targetTxt}`:display)
   for(const b of r.querySelectorAll<HTMLButtonElement>('button[data-base-label]')){
    const base=b.dataset.baseLabel||''
    if(base)b.setAttribute('aria-label',`${base} · ${display}`)
@@ -725,6 +738,13 @@ function showRecoveredReceipt(label:string,probed:SessionProbe,showToast=true){
  line.dataset.taskName=baseName
  const heading=h('strong','taskName',baseName)
  heading.title=baseName
+ const destEl=typeof probed.parentId==='string'?h('small','muted taskTarget'):null
+ if(destEl&&typeof probed.parentId==='string'){
+  const destText=formatDestinationText(resolveTaskDestination(probed.parentId,''))
+  destEl.textContent=destText
+  destEl.title=destText
+  line.dataset.taskTarget=destText
+ }
  const ops=row()
  ops.classList.add('taskOps')
  const msg=probed.conflictCopy?conflictCopyMessage(actualName):recoveredCompletedMessage(actualName)
@@ -741,7 +761,7 @@ function showRecoveredReceipt(label:string,probed:SessionProbe,showToast=true){
   ops.append(viewBtn)
  }
  ops.append(btn('×',()=>removeTaskItem(line),'icon',closeText))
- line.append(heading,status,ops)
+ line.append(heading,...(destEl?[destEl]:[]),status,ops)
  line.dataset.taskState='done'
  tasks.append(line)
  syncDuplicateTaskLabels()
@@ -1022,11 +1042,11 @@ function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false):
  }
  return {kind:'other',text:message(e)}
 }
-export function pick(parent:string,dir=false,camera=false){
+export function pick(parent:string,dir=false,camera=false,targetLabel=''){
  const el=input('files','file');el.multiple=!camera
  if(dir)el.setAttribute('webkitdirectory','')
  if(camera){el.accept='image/*';el.capture='environment'}
- el.onchange=()=>enqueue(parent,Array.from(el.files||[]));el.click()
+ el.onchange=()=>enqueue(parent,Array.from(el.files||[]),'',true,targetLabel);el.click()
 }
 export function resumeTransfer(record:Data,opts?:{allowAbandonCancel?:boolean}){
  const rid=String(record.id||'')
@@ -1109,7 +1129,7 @@ function ensureTasksHost(){
  syncQueueToggle(false)
  syncQueueSummary()
 }
-export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
+export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,targetLabel=''){
  if(!batch.length||!state.user)return
  if(resumeId){
   if(pendingCancels.has(resumeId)){
@@ -1149,6 +1169,16 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   line.dataset.taskState='queued'
   const heading=h('strong','taskName',baseName)
   heading.title=baseName
+  let currentDestLabel=resolveTaskDestination(parent,targetLabel)
+  const targetEl=h('small','muted taskTarget')
+  const setTaskDestination=(dest:string)=>{
+   currentDestLabel=dest
+   const full=formatDestinationText(dest)
+   targetEl.textContent=full
+   targetEl.title=full
+   line.dataset.taskTarget=full
+  }
+  setTaskDestination(currentDestLabel)
   const bar=h('progress'),ops=row()
   ops.classList.add('taskOps')
   bar.max=1;bar.value=0
@@ -1157,7 +1187,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   const status=hint('等待上传|Queued|待機中')
   status.setAttribute('role','status')
   status.setAttribute('aria-live','polite')
-  line.append(heading,bar,status,ops)
+  line.append(heading,targetEl,bar,status,ops)
   tasks.append(line)
   const currentLabel=()=>heading.textContent||baseName
   const taskBtn=(label:string,action:Action,cls='')=>{
@@ -1381,6 +1411,9 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     heading.textContent=display
     heading.title=display
    }
+   if(info.parentId!==undefined&&info.parentId!==targetParentId){
+    setTaskDestination(info.parentId?t(selectedFolderFallback):t(views.files))
+   }
    activeTasks.delete(ctl)
    bar.remove()
    const opsNodes:HTMLElement[]=[]
@@ -1441,7 +1474,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     setOpsDisabled(true)
     return run()
    },'primary')
-   d=modal('确认重新上传|Confirm upload again|再アップロードの確認',h('p','wrap',bodyText),row(cancelDlgBtn,openBtn,proceedBtn))
+   d=modal('确认重新上传|Confirm upload again|再アップロードの確認',h('small','muted wrap',formatDestinationText(currentDestLabel)),h('p','wrap',bodyText),row(cancelDlgBtn,openBtn,proceedBtn))
    d.dataset.customFocus='1'
    d.addEventListener('close',()=>{
     if(!openedFolder&&alive(seq)&&!running&&!document.querySelector('dialog[open]')&&openerBtn.isConnected&&!openerBtn.disabled){
@@ -1993,7 +2026,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       const rawOff=r.headers.get('Upload-Offset')
       const createdOffset=rawOff!==null?parseOffset(r,file.size):Number(data.offset??0)
       if(seq!==runSeq||completedDone||cancelled||cancelling||cancelPending||epoch!==queueEpoch||state.user!==owner||!line.isConnected){
-       const keepForInactive=seq!==runSeq&&!completedDone&&!cancelled&&!cancelling&&!cancelPending&&!running&&(paused||waitingOnline)&&!session&&epoch===queueEpoch&&state.user===owner&&line.isConnected
+       const keepForInactive=runSeq===seq+1&&!completedDone&&!cancelled&&!cancelling&&!cancelPending&&!running&&(paused||waitingOnline)&&!session&&epoch===queueEpoch&&state.user===owner&&line.isConnected
        if(keepForInactive&&createdId){
         if(createdOffset===file.size&&createdFileId){
          const cc=readConflictCopyFromResponse(r)
@@ -2399,8 +2432,16 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   }
  })()
 }
-export function uploadMenu(parent:string,create:Action){
+export function uploadMenu(parent:string,create:Action,targetLabel=''){
  const d=modal('上传|Upload|アップロード')
  const choose=(fn:Action)=>()=>{d.close();return fn()}
- d.append(btn(upload,choose(()=>pick(parent))),btn('上传文件夹|Upload folder|フォルダをアップロード',choose(()=>pick(parent,true))),btn('拍照上传|Camera|カメラ',choose(()=>pick(parent,false,true))),btn('新建文件夹|New folder|新規フォルダ',choose(create)))
+ const cleanTarget=targetLabel.trim()
+ const menuTarget=cleanTarget||(parent?t('当前文件夹|Current folder|現在のフォルダ'):t(views.files))
+ d.append(
+  h('small','muted wrap',formatDestinationText(menuTarget)),
+  btn(upload,choose(()=>pick(parent,false,false,cleanTarget))),
+  btn('上传文件夹|Upload folder|フォルダをアップロード',choose(()=>pick(parent,true,false,cleanTarget))),
+  btn('拍照上传|Camera|カメラ',choose(()=>pick(parent,false,true,cleanTarget))),
+  btn('新建文件夹|New folder|新規フォルダ',choose(create))
+ )
 }
