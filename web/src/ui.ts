@@ -398,7 +398,7 @@ function buildForm(label:string,submit:(v:Data)=>unknown,topError:boolean,kids:C
  if(topError){
   f.addEventListener('input',ev=>{
    const el=ev.target
-   if(el instanceof HTMLElement&&el.getAttribute('aria-invalid')==='true')el.removeAttribute('aria-invalid')
+   if(el instanceof HTMLElement&&el.getAttribute('aria-invalid')==='true'&&el.dataset.liveInvalid!=='1')el.removeAttribute('aria-invalid')
   })
  }
  const shakeErrorFields=(e:unknown)=>{

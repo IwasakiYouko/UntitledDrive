@@ -190,6 +190,77 @@ function showFileBatchFailures(actionLabel:string,okCount:number,failed:Data[],n
 }
 const entryNameRulesHint='不能包含 /、\\ 或控制字符，不可为 . 或 ..，且 UTF-8 长度不超过 255 字节（首尾空白将自动去除）。|Cannot contain /, \\, or control characters, cannot be . or .., and must not exceed 255 UTF-8 bytes (leading/trailing spaces are trimmed).|/・\\・制御文字および .・.. は不可、UTF-8 で 255 バイト以内（前後の空白は除去されます）。'
 let entryNameHintSeq=0
+const entryNameUtf8Encoder=new TextEncoder()
+function attachEntryNameField(e:HTMLInputElement){
+ const seq=++entryNameHintSeq
+ const ruleEl=hint(entryNameRulesHint)
+ ruleEl.id=`name-rule-${seq}`
+ const meterEl=h('small','muted wrap')
+ meterEl.id=`name-meter-${seq}`
+ const liveErrEl=h('p','error wrap')
+ liveErrEl.id=`name-err-${seq}`
+ liveErrEl.role='alert'
+ liveErrEl.hidden=true
+ e.autocomplete='off'
+ e.setAttribute('aria-describedby',`${ruleEl.id} ${meterEl.id} ${liveErrEl.id}`)
+ const fieldIme=trackIme(e)
+ const sync=(showError:boolean)=>{
+  const raw=e.value
+  const trimmed=raw.trim()
+  const bytes=entryNameUtf8Encoder.encode(trimmed).length
+  const l=lang()
+  meterEl.textContent=l==='en'
+   ?`Current length: ${bytes} / 255 UTF-8 bytes`
+   :l==='ja'
+    ?`現在の長さ：${bytes} / 255 バイト（UTF-8）`
+    :`当前 UTF-8 长度：${bytes} / 255 字节`
+  meterEl.className=bytes>255?'error wrap':'muted wrap'
+  if(!showError){
+   delete e.dataset.liveInvalid
+   return
+  }
+  const topErr=e.form?.querySelector<HTMLElement>('.formErrorTop')
+  if(topErr&&topErr.textContent)topErr.textContent=''
+  if(!trimmed){
+   liveErrEl.textContent=''
+   liveErrEl.hidden=true
+   delete e.dataset.liveInvalid
+   e.removeAttribute('aria-invalid')
+   return
+  }
+  const errMsg=validateEntryName(raw)
+  if(errMsg){
+   liveErrEl.textContent=errMsg
+   liveErrEl.hidden=false
+   e.dataset.liveInvalid='1'
+   e.setAttribute('aria-invalid','true')
+  }else{
+   liveErrEl.textContent=''
+   liveErrEl.hidden=true
+   delete e.dataset.liveInvalid
+   e.removeAttribute('aria-invalid')
+  }
+ }
+ const clearLiveError=()=>{
+  liveErrEl.textContent=''
+  liveErrEl.hidden=true
+  delete e.dataset.liveInvalid
+ }
+ e.addEventListener('input',ev=>{
+  if(fieldIme.active||(ev instanceof InputEvent&&ev.isComposing))return
+  sync(true)
+ })
+ e.addEventListener('compositionend',()=>{
+  sync(true)
+ })
+ e.addEventListener('paste',()=>{
+  queueMicrotask(()=>{
+   if(!fieldIme.active&&e.isConnected)sync(true)
+  })
+ })
+ sync(false)
+ return {ruleEl,meterEl,liveErrEl,sync,clearLiveError}
+}
 interface BatchMutationContext{
  signal:AbortSignal
  onRefresh:(clearIds?:string[],exitSelectIfEmpty?:boolean)=>void
@@ -210,17 +281,13 @@ function attachModalFocusReturn(d:HTMLDialogElement,opener?:HTMLElement|null,sig
 function renameItem(x:Entry,opener?:HTMLElement|null,ctx?:BatchMutationContext){
  const oldName=x.name
  const e=input('name','text',oldName)
- e.autocomplete='off'
- const hintId=`name-rule-${++entryNameHintSeq}`
- const ruleEl=hint(entryNameRulesHint)
- ruleEl.id=hintId
- e.setAttribute('aria-describedby',hintId)
- e.addEventListener('input',()=>{e.removeAttribute('aria-invalid')})
+ const nameField=attachEntryNameField(e)
  const refreshAfter=(clearIds?:string[])=>{if(ctx)ctx.onRefresh(clearIds,false);else state.refresh()}
- const d=modal(rename,topErrorForm(save,async v=>{
+ const formEl=topErrorForm(save,async v=>{
+  nameField.clearLiveError()
   const nextName=String(v.name||'').trim()
   const nameErr=validateEntryName(nextName)
-  if(nameErr){e.focus({preventScroll:true});throw Error(nameErr)}
+  if(nameErr){nameField.sync(false);e.focus({preventScroll:true});throw Error(nameErr)}
   if(nextName===oldName){d.close();return}
   let updated:Entry
   try{
@@ -245,7 +312,8 @@ function renameItem(x:Entry,opener?:HTMLElement|null,ctx?:BatchMutationContext){
     return
    }
    if(err instanceof ApiError&&err.status===409)refreshAfter()
-   if(!ctx?.signal.aborted&&d.open)e.focus({preventScroll:true})
+   if(ctx?.signal.aborted||!d.open)return
+   e.focus({preventScroll:true})
    throw err
   }
   if(d.open)d.close()
@@ -272,13 +340,16 @@ function renameItem(x:Entry,opener?:HTMLElement|null,ctx?:BatchMutationContext){
     throw err
    }
   },5000)
- },field(labels.name,e,true),ruleEl))
+ },field(labels.name,e,true),nameField.liveErrEl,nameField.meterEl,nameField.ruleEl)
+ formEl.noValidate=true
+ const d=modal(rename,formEl)
  if(ctx){
   const closeOnAbort=()=>{if(d.open)d.close()}
   ctx.signal.addEventListener('abort',closeOnAbort,{once:true})
   d.addEventListener('close',()=>ctx.signal.removeEventListener('abort',closeOnAbort),{once:true})
  }
  attachModalFocusReturn(d,opener,ctx?.signal,ctx?.onFocusReturn)
+ e.focus({preventScroll:true})
  const dot=x.kind==='file'?oldName.lastIndexOf('.'):-1
  if(dot>0)e.setSelectionRange(0,dot)
  else e.select()
@@ -746,22 +817,18 @@ function showPurgeBatchResult(snapXs:Entry[],okIds:string[],failed:Data[],unacco
 }
 export const create=(parent:string,opener?:HTMLElement|null,ctx?:BatchMutationContext)=>{
  const e=input('name','text','')
- e.autocomplete='off'
- const hintId=`name-rule-${++entryNameHintSeq}`
- const ruleEl=hint(entryNameRulesHint)
- ruleEl.id=hintId
- e.setAttribute('aria-describedby',hintId)
- e.addEventListener('input',()=>{e.removeAttribute('aria-invalid')})
+ const nameField=attachEntryNameField(e)
  const refreshAfter=()=>{
   if(ctx){ctx.onRefresh();return}
   const ev=new CustomEvent<{uid?:string;reason?:string;parentId?:string;handled?:boolean}>('fileschanged',{detail:{uid:state.user?.id,reason:'change',parentId:parent}})
   window.dispatchEvent(ev)
   if(!ev.detail.handled)state.refresh()
  }
- const d=modal(newFolder,topErrorForm(save,async v=>{
+ const formEl=topErrorForm(save,async v=>{
+  nameField.clearLiveError()
   const nextName=String(v.name||'').trim()
   const nameErr=validateEntryName(nextName)
-  if(nameErr){e.focus({preventScroll:true});throw Error(nameErr)}
+  if(nameErr){nameField.sync(false);e.focus({preventScroll:true});throw Error(nameErr)}
   try{
    await folder(parent,nextName)
    if(d.open)d.close()
@@ -770,9 +837,11 @@ export const create=(parent:string,opener?:HTMLElement|null,ctx?:BatchMutationCo
   }catch(err){
    if(err instanceof ApiError&&err.status===409&&typeof err.data?.suggestedName==='string'&&err.data.suggestedName){
     refreshAfter()
+    if(ctx?.signal.aborted||!d.open)return
     const sug=err.data.suggestedName
     e.value=sug
-    if(!ctx?.signal.aborted&&d.open){e.focus({preventScroll:true});e.select()}
+    nameField.sync(false)
+    e.focus({preventScroll:true});e.select()
     const l=lang()
     throw Error(l==='en'
      ?`A folder with this name already exists. Suggested name "${sug}" has been filled in—submit again or edit.`
@@ -781,16 +850,20 @@ export const create=(parent:string,opener?:HTMLElement|null,ctx?:BatchMutationCo
       :`同名项目已存在，已自动填入建议名称「${sug}」，可直接保存或修改。`)
    }
    if(err instanceof ApiError&&err.status===409)refreshAfter()
-   if(!ctx?.signal.aborted&&d.open)e.focus({preventScroll:true})
+   if(ctx?.signal.aborted||!d.open)return
+   e.focus({preventScroll:true})
    throw err
   }
- },field(labels.name,e,true),ruleEl))
+ },field(labels.name,e,true),nameField.liveErrEl,nameField.meterEl,nameField.ruleEl)
+ formEl.noValidate=true
+ const d=modal(newFolder,formEl)
  if(ctx){
   const closeOnAbort=()=>{if(d.open)d.close()}
   ctx.signal.addEventListener('abort',closeOnAbort,{once:true})
   d.addEventListener('close',()=>ctx.signal.removeEventListener('abort',closeOnAbort),{once:true})
  }
  attachModalFocusReturn(d,opener,ctx?.signal,ctx?.onFocusReturn)
+ e.focus({preventScroll:true})
  e.select()
 }
 function describeEntries(xs:Entry[]){
