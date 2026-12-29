@@ -51,7 +51,8 @@ func TestDoc06Doc07ZipArchiveTraversalAndCompressionRatioBomb(t *testing.T) {
 		t.Fatalf("archive list expected 200, got %d %s", arch.Code, arch.Body.String())
 	}
 	seen := map[string]bool{}
-	for _, raw := range decodeJSON(t, arch).a("items") {
+	items, _ := decodeJSON(t, arch)["items"].([]any)
+	for _, raw := range items {
 		if m, ok := raw.(map[string]any); ok {
 			if name, ok := m["name"].(string); ok {
 				seen[name] = true
