@@ -1487,9 +1487,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  let pressTimer=0,pressX=0,pressY=0,pressActive=false,pressEl:HTMLElement|null=null
  let pressPointerId:number|null=null,longPressPointerId:number|null=null,longPressId=''
  let suppressClickId='',suppressClickUntil=0,multiOriginId='',touchMode=false,selectMode=false
+ let suppressOpenAfterExitUntil=0,suppressOpenAfterExitAnyTap=false
  let selGen=0,filterViewGen=0
  const isSelecting=()=>selectMode||selected.size>0
  const clearSuppressedClick=()=>{suppressClickId='';suppressClickUntil=0}
+ const clearSuppressedExitOpen=()=>{suppressOpenAfterExitUntil=0;suppressOpenAfterExitAnyTap=false}
  const cancelPress=()=>{
   if(pressTimer){clearTimeout(pressTimer);pressTimer=0}
   pressActive=false;pressPointerId=null
@@ -1499,6 +1501,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   cancelPress()
   longPressPointerId=null;longPressId=''
   clearSuppressedClick()
+  clearSuppressedExitOpen()
  }
  const entryRow=(entryId:string)=>{
   for(const node of table.children){
@@ -1543,6 +1546,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const targetId=restoreId||focus?.id||multiOriginId||[...selected][0]?.id||''
   selGen++
   selectMode=false;selected.clear();multiOriginId=''
+  suppressOpenAfterExitUntil=Date.now()+400
+  suppressOpenAfterExitAnyTap=isMobile()||touchMode
   announce(t('已退出多选|Exited selection|選択を終了しました'))
   draw()
   if(hadExplicit&&enterSelectBtn.isConnected&&!enterSelectBtn.hidden&&!enterSelectBtn.disabled){enterSelectBtn.focus({preventScroll:true});return}
@@ -3082,8 +3087,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    draw()
   }
   el.ondblclick=e=>{
-   if(e.target instanceof Element&&e.target.closest('[data-row-action],.rowCheck,input'))return
+   if(e.target instanceof Element&&e.target.closest('[data-row-action],.rowCheck,input,button'))return
    if(isMobile()||touchMode||selectMode)return
+   if(suppressOpenAfterExitUntil){
+    if(Date.now()<suppressOpenAfterExitUntil){clearSuppressedExitOpen();return}
+    clearSuppressedExitOpen()
+   }
    open(x)
   }
   if(home&&!isReadOnlyDir()&&canModify(x)){
@@ -4842,6 +4851,19 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  void fetchFiles()
  table.addEventListener('click',e=>{
+  if(suppressOpenAfterExitUntil){
+   if(Date.now()>=suppressOpenAfterExitUntil){
+    clearSuppressedExitOpen()
+   }else if(e.detail===0){
+    clearSuppressedExitOpen()
+   }else if(!isSelecting()&&!(e.target instanceof Element&&e.target.closest('[data-row-action],.rowCheck,input'))){
+    const exitRow=e.target instanceof Element?e.target.closest<HTMLElement>('.fileRow'):null
+    if(exitRow&&(e.detail>=2||suppressOpenAfterExitAnyTap||isMobile()||touchMode)){
+     e.preventDefault();e.stopPropagation()
+     return
+    }
+   }
+  }
   if(!suppressClickUntil)return
   if(Date.now()>=suppressClickUntil){clearSuppressedClick();return}
   if(e.detail===0||('pointerType' in e&&e.pointerType!==''&&e.pointerType!=='touch')){clearSuppressedClick();return}
@@ -5016,12 +5038,17 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const winIme=trackIme(window,signal)
  window.addEventListener('keydown',e=>{
  clearSuppressedClick()
+ clearSuppressedExitOpen()
  if(winIme.guard(e))return
  if(document.querySelector('dialog'))return
  const elTarget=e.target instanceof Element?e.target:null
  if(elTarget?.closest('input:not([name="selected"]),textarea,select,[contenteditable]'))return
  const rowEl=elTarget?.closest<HTMLElement>('.fileRow')
  const rowIdx=rowEl?.dataset.entryId?visible.findIndex(y=>y.id===rowEl.dataset.entryId):-1
+ if(rowIdx>=0&&e.repeat&&(e.key==='Enter'||e.key===' ')&&!elTarget?.closest('[data-row-action],input:not([name="selected"])')){
+  e.preventDefault()
+  return
+ }
  if((e.key==='F10'&&e.shiftKey)||e.key==='ContextMenu'){
   const item=rowIdx>=0?visible[rowIdx]:focus||[...selected][0]
   if(!item)return
@@ -5047,7 +5074,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   focusEntry(visible[next].id)
   return
  }
- if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key===' '&&rowIdx>=0&&!elTarget?.closest('[data-row-action],input')){
+ if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.repeat&&e.key===' '&&rowIdx>=0&&!elTarget?.closest('[data-row-action],input')){
   e.preventDefault()
   toggleSelection(visible[rowIdx],rowIdx,'name')
   return
@@ -5103,7 +5130,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  const xs=selected.size?[...selected]:rowIdx>=0?[visible[rowIdx]]:focus?[focus]:[]
  if(!xs.length)return
- if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='Enter'&&!elTarget?.closest('button,input')){e.preventDefault();if(selectMode&&rowIdx>=0)toggleSelection(visible[rowIdx],rowIdx,'check');else open(xs[0]);return}
+ if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.repeat&&e.key==='Enter'&&!elTarget?.closest('button,input')){
+  e.preventDefault()
+  if(selectMode||(isSelecting()&&(isMobile()||touchMode))){
+   if(rowIdx>=0)toggleSelection(visible[rowIdx],rowIdx,(isMobile()||touchMode)?'name':'check')
+   return
+  }
+  open(xs[0])
+  return
+ }
  const favShortcut=!e.ctrlKey&&!e.metaKey&&!e.altKey&&(e.key==='s'||e.key==='S')
  const label=!e.ctrlKey&&!e.metaKey&&!e.altKey?({F2:rename,Delete:trash?purge:remove} as Data)[e.key]:undefined
  if(favShortcut||label){
