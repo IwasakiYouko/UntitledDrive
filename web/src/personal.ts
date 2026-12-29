@@ -1745,8 +1745,54 @@ export function account(page:string,signal?:AbortSignal){
    tzSel.disabled=false
   }
  }
+ const notifPrefLive=h('span','srOnly')
+ notifPrefLive.setAttribute('aria-live','polite')
+ const buildNotifToggle=(prefKey:'notifShare'|'notifLink'|'notifAdmin',label:string,desc:string)=>{
+  const cb=input(prefKey,'checkbox',user.preferences?.[prefKey]!==false)
+  const descEl=h('small','muted wrap',t(desc))
+  const descId=`notif-pref-${prefKey}`
+  descEl.id=descId
+  cb.setAttribute('aria-describedby',descId)
+  cb.onchange=async()=>{
+   const nextVal=cb.checked
+   const prevVal=user.preferences?.[prefKey]
+   cb.disabled=true
+   try{
+    const updated=await patch('/me',{preferences:{[prefKey]:nextVal}})
+    if(updated&&typeof updated==='object')Object.assign(user,updated)
+    else user.preferences={...(user.preferences||{}),[prefKey]:nextVal}
+    const statusTxt=`${t(label)}：${t(nextVal?'已开启|Enabled|有効':'已关闭|Disabled|無効')}`
+    notifPrefLive.textContent=''
+    queueMicrotask(()=>{notifPrefLive.textContent=statusTxt})
+    toast(statusTxt)
+   }catch(e){
+    cb.checked=prevVal!==false
+    fail(e)
+   }finally{
+    cb.disabled=false
+   }
+  }
+  return h('div','stack',field(label,cb),descEl)
+ }
+ const secNotifCb=input('notifSecurity','checkbox',true)
+ secNotifCb.disabled=true
+ secNotifCb.setAttribute('aria-describedby','notif-pref-security')
+ const secNotifDesc=h('small','muted wrap',t('包含新设备登录、密码/邮箱/二次验证变更、登录与分享密码锁定、灾备与存储异常等安全告警，始终开启且不可关闭。|Includes new-device sign-ins, password/email/2FA changes, sign-in & share-password lockouts, and disaster-recovery alerts. Always enabled and cannot be turned off.|新端末ログイン・パスワード／メール／二段階認証変更・ログイン／共有パスワードロック・災害復旧アラートを含みます。常時オンで無効化できません。'))
+ secNotifDesc.id='notif-pref-security'
+ const notifCardKids:Child[]=[
+  title('站内通知偏好|In-app notifications|サイト内通知設定'),
+  hint('控制通知中心接收的站内通知分类；网站公告仅显示在顶部横幅且不受此处影响（邮件通知分类开关未在本版提供）。|Controls which in-app notification categories appear in Notifications; site announcements appear in the top banner separately.|通知センターで受け取るカテゴリを設定します（サイトお知らせは上部バナーに表示されます）。'),
+  notifPrefLive,
+  h('div','stack',row(field('账号安全与重要告警|Account security & critical alerts|セキュリティと重要アラート',secNotifCb),h('span','stateTag',t('始终开启|Always on|常時オン'))),secNotifDesc),
+  buildNotifToggle('notifShare','站内共享动态|In-site sharing activity|サイト内共有の動き','他人向您共享文件夹或成员退出共享时的站内提醒。|In-app notices when someone shares a folder with you or leaves a shared folder.|フォルダが共有された時やメンバーが退出した時の通知。'),
+  buildNotifToggle('notifLink','分享链接提醒|Share link reminders|共有リンクのお知らせ','分享链接即将到期或因全站规则收紧同步缩短有效期时的提醒（分享密码锁定属于安全类，始终开启）。|Reminders when a share link nears expiry or is shortened by site policy (share-password lockouts are security alerts and always stay on).|共有リンクの期限間近やサイト規則による短縮のお知らせ（パスワードロック通知はセキュリティ扱いのため常時オン）。'),
+  ...(user.role==='admin'||user.role==='superadmin'
+   ?[buildNotifToggle('notifAdmin','后台待审核与运维任务|Admin reviews & operational notices|管理審査・運用タスク','新用户注册待审核、后台任务完成及站点页面内置正文更新提示（灾备与安全告警始终开启）。|Notices for pending registrations, operational jobs, and standard legal-page updates (disaster-recovery and security alerts always stay on).|登録承認待ち・運用タスク完了・規約標準文面の更新通知（災害復旧やセキュリティ警告は常時オン）。')]
+   :[])
+ ]
  box.append(card(appearance(),customSchemeFallbackNotice(),field('时区（IANA，跨设备同步）|Timezone (IANA, synced across devices)|タイムゾーン（IANA・端末間で同期）',tzSel),avatarBox,form(save,async v=>{await patch('/me',v);Object.assign(user,v);await refresh()},field(labels.displayName,displayNameEl,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),h('span','wrap',formatTermsConsent(user)),link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
  card(row(title(security),totpStatusBadge),totpPolicyNotice,totpInfo,totpButtons,passwordBlock),
+ card(...notifCardKids),
  card(title(session),sessionsGeo,btn('退出其他设备|Sign out other devices|他の端末からログアウト',()=>kick('others')),sessions))
  if(user.role==='user'){
  const providers=div()

@@ -440,9 +440,61 @@ func (h *notificationHub) evict(sig evictSignal) {
 	}
 }
 
+func notificationCategory(text string) string {
+	head := text
+	if idx := strings.IndexByte(head, '\n'); idx >= 0 {
+		head = head[:idx]
+	}
+	for _, kw := range []string{
+		"新设备登录", "密码", "二次验证", "恢复码", "邮箱", "下线", "授权已撤销",
+		"登录失败", "暂时锁定", "删除计划", "协议访问规则", "注册申请已通过", "快捷登录",
+		"欢迎加入", "存储与灾备", "备份", "灾备", "快照", "存储池", "对账",
+		"降低保护", "危险", "官方仓库", "安全设置", "管理员已撤销你的分享链接",
+	} {
+		if strings.Contains(head, kw) {
+			return "security"
+		}
+	}
+	for _, kw := range []string{"退出共享", "共享了文件夹", "共享文件夹"} {
+		if strings.Contains(head, kw) {
+			return "share"
+		}
+	}
+	for _, kw := range []string{"分享链接", "我的分享"} {
+		if strings.Contains(head, kw) {
+			return "link"
+		}
+	}
+	for _, kw := range []string{"等待审核", "导入", "迁移任务", "复制任务", "默认正文", "站点页面", "服务条款", "隐私政策"} {
+		if strings.Contains(head, kw) {
+			return "admin"
+		}
+	}
+	return "security"
+}
+
+func notifPrefKeyForCategory(cat string) string {
+	switch cat {
+	case "share":
+		return "notifShare"
+	case "link":
+		return "notifLink"
+	case "admin":
+		return "notifAdmin"
+	default:
+		return ""
+	}
+}
+
 func (d *db) notify(uid, text string) {
 	if uid == "" {
 		return
+	}
+	if prefKey := notifPrefKeyForCategory(notificationCategory(text)); prefKey != "" {
+		u := d.one("select coalesce(preferences->>$2,'true')<>'false' enabled from users where id=$1", uid, prefKey)
+		if u != nil && !u.b("enabled") {
+			return
+		}
 	}
 	row := d.one("insert into notifications(uid,message) values($1,$2) returning id", uid, text)
 	var lid int64
@@ -453,11 +505,20 @@ func (d *db) notify(uid, text string) {
 }
 
 func (d *db) notifyRole(role, text string) {
+	prefKey := notifPrefKeyForCategory(notificationCategory(text))
 	switch role {
 	case "superadmin":
-		d.rows("insert into notifications(uid,message) select id,$1 from users where role='superadmin' and status='active'", text)
+		if prefKey != "" {
+			d.rows("insert into notifications(uid,message) select id,$1 from users where role='superadmin' and status='active' and coalesce(preferences->>$2,'true')<>'false'", text, prefKey)
+		} else {
+			d.rows("insert into notifications(uid,message) select id,$1 from users where role='superadmin' and status='active'", text)
+		}
 	case "admin+":
-		d.rows("insert into notifications(uid,message) select id,$1 from users where role in ('admin','superadmin') and status='active'", text)
+		if prefKey != "" {
+			d.rows("insert into notifications(uid,message) select id,$1 from users where role in ('admin','superadmin') and status='active' and coalesce(preferences->>$2,'true')<>'false'", text, prefKey)
+		} else {
+			d.rows("insert into notifications(uid,message) select id,$1 from users where role in ('admin','superadmin') and status='active'", text)
+		}
 	default:
 		return
 	}
@@ -465,7 +526,11 @@ func (d *db) notifyRole(role, text string) {
 }
 
 func (d *db) notifyAllUsers(text string) {
-	d.rows("insert into notifications(uid,message) select id,$1 from users", text)
+	if prefKey := notifPrefKeyForCategory(notificationCategory(text)); prefKey != "" {
+		d.rows("insert into notifications(uid,message) select id,$1 from users where coalesce(preferences->>$2,'true')<>'false'", text, prefKey)
+	} else {
+		d.rows("insert into notifications(uid,message) select id,$1 from users", text)
+	}
 	d.pendingNotifs = append(d.pendingNotifs, notifSignal{all: true, reason: "new"})
 }
 

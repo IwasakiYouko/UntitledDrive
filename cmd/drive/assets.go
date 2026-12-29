@@ -151,6 +151,19 @@ func validatePreferences(v map[string]any) {
 			v[k] = validateLanguagePref(raw)
 			continue
 		}
+		if k == "notifSecurity" {
+			b, ok := raw.(bool)
+			if !ok || !b {
+				bad()
+			}
+			continue
+		}
+		if k == "notifShare" || k == "notifLink" || k == "notifAdmin" {
+			if _, ok := raw.(bool); !ok {
+				bad()
+			}
+			continue
+		}
 		switch x := raw.(type) {
 		case string:
 			if len(x) > 256 || strings.HasPrefix(strings.ToLower(strings.TrimSpace(x)), "data:") {
