@@ -170,6 +170,9 @@ func (c *request) setUploadResultHeaders(result M) {
 		return
 	}
 	c.w.Header().Set("Upload-File-Id", result.s("id"))
+	if name := result.s("name"); name != "" {
+		c.w.Header().Set("Upload-File-Name", url.PathEscape(name))
+	}
 	if result.b("conflictCopy") {
 		c.w.Header().Set("Upload-Conflict-Copy", "1")
 		c.w.Header().Set("Upload-Conflict-Name", url.PathEscape(result.s("name")))
@@ -192,19 +195,29 @@ func (c *request) receipt(key string) any {
 	if x.s("file") == "" {
 		fail(410, "expired", "上传已过期或取消，请重新上传")
 	}
-	f := c.node(x.s("file"), false)
+	node := clean(c.node(x.s("file"), false))
 	c.uploadHeaders(x)
 	c.w.Header().Set("Upload-File-Id", x.s("file"))
+	if name := node.s("name"); name != "" {
+		c.w.Header().Set("Upload-File-Name", url.PathEscape(name))
+	}
 	if x.b("conflict_copy") {
 		c.w.Header().Set("Upload-Conflict-Copy", "1")
-		c.w.Header().Set("Upload-Conflict-Name", url.PathEscape(f.s("name")))
+		c.w.Header().Set("Upload-Conflict-Name", url.PathEscape(node.s("name")))
 	}
 	switch {
 	case c.method == "GET" && c.path == "/uploads/"+key:
-		out := M{"offset": x.n("pos"), "fileId": x.s("file")}
+		out := M{
+			"offset":   x.n("pos"),
+			"fileId":   x.s("file"),
+			"name":     node.s("name"),
+			"parentId": node.s("parentId"),
+		}
+		if sr := node.s("shareRootId"); sr != "" {
+			out["shareRootId"] = sr
+		}
 		if x.b("conflict_copy") {
 			out["conflictCopy"] = true
-			out["name"] = f.s("name")
 			if orig := x.s("conflict_original_name"); orig != "" {
 				out["conflictOriginalName"] = orig
 			}
@@ -216,8 +229,7 @@ func (c *request) receipt(key string) any {
 	case c.method == "PATCH" && c.r.ContentLength == 0 && c.r.Header.Get("Upload-Offset") == x.s("size"):
 		return nil
 	case c.method == "POST" && c.path == "/uploads/"+key+"/complete":
-		if f.s("versionId") == x.s("version") {
-			node := clean(f)
+		if node.s("versionId") == x.s("version") {
 			if x.b("conflict_copy") {
 				node["conflictCopy"] = true
 				if orig := x.s("conflict_original_name"); orig != "" {

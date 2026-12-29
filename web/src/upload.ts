@@ -1,15 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {folder, multipart, response, id, ApiError, type Entry, type Data} from './api'
 import {
-  h, div, row, btn, input, title, hint, t, lang, state, toast,
+  h, div, row, btn, go, input, title, hint, t, lang, state, toast,
   modal, size, closeText, retry, done, message, notifSync, type Action
 } from './ui'
 
+function readHeaderEncodedName(r:Response,headerName:string):string{
+ const raw=(r.headers.get(headerName)||'').trim()
+ if(!raw)return ''
+ try{return decodeURIComponent(raw)}catch{return raw}
+}
 function readConflictCopyFromResponse(r:Response):{conflictCopy:boolean;conflictCopyName:string}{
  if(r.headers.get('Upload-Conflict-Copy')!=='1')return {conflictCopy:false,conflictCopyName:''}
- const raw=(r.headers.get('Upload-Conflict-Name')||'').trim()
- if(!raw)return {conflictCopy:true,conflictCopyName:''}
- try{return {conflictCopy:true,conflictCopyName:decodeURIComponent(raw)}}catch{return {conflictCopy:true,conflictCopyName:raw}}
+ return {conflictCopy:true,conflictCopyName:readHeaderEncodedName(r,'Upload-Conflict-Name')}
+}
+function openCompletedFile(fileId:string,parentId?:string){
+ if(fileId){
+  try{sessionStorage.setItem('drive.focusFile',fileId)}catch{}
+ }
+ go(parentId?'files/'+id(parentId):'files')
+}
+function savedAsMessage(fileName:string):string{
+ const l=lang()
+ if(l==='en')return `Saved as "${fileName}".`
+ if(l==='ja')return `「${fileName}」として保存しました。`
+ return `已保存为「${fileName}」。`
 }
 function conflictCopyMessage(savedName:string):string{
  const l=lang()
@@ -66,6 +81,9 @@ export type CancelUploadResult={
  error?:unknown
  fromConflict?:boolean
  alreadyGone?:boolean
+ fileId?:string
+ fileName?:string
+ parentId?:string
  conflictCopy?:boolean
  conflictCopyName?:string
  message:string
@@ -295,6 +313,8 @@ type SessionProbe={
  offset:number
  length:number|null
  fileId:string
+ fileName:string
+ parentId?:string
  completed:boolean
  conflictCopy:boolean
  conflictCopyName:string
@@ -327,8 +347,11 @@ async function inspectUploadResponse(r:Response,fromGet:boolean,expectedSize?:nu
  const maxOffset=expectedSize!==undefined?expectedSize:(length??Number.MAX_SAFE_INTEGER)
  const offset=parseOffset(r,maxOffset)
  const hdrFileId=(r.headers.get('Upload-File-Id')||'').trim()
+ const hdrFileName=readHeaderEncodedName(r,'Upload-File-Name')
  const hdrCC=readConflictCopyFromResponse(r)
  let bodyFileId=''
+ let bodyFileName=''
+ let bodyParentId:string|undefined
  let bodyOffset:number|null=null
  let bodyConflictCopy=false
  let bodyConflictName=''
@@ -337,10 +360,12 @@ async function inspectUploadResponse(r:Response,fromGet:boolean,expectedSize?:nu
   const data=await r.json().catch(()=>null) as Data|null
   if(data&&typeof data==='object'){
    if(typeof data.fileId==='string')bodyFileId=data.fileId.trim()
+   if(typeof data.name==='string')bodyFileName=data.name.trim()
+   if(typeof data.parentId==='string')bodyParentId=data.parentId
    if(typeof data.offset==='number'&&Number.isSafeInteger(data.offset)&&data.offset>=0)bodyOffset=data.offset
    if(data.conflictCopy===true){
     bodyConflictCopy=true
-    if(typeof data.name==='string')bodyConflictName=data.name.trim()
+    if(bodyFileName)bodyConflictName=bodyFileName
    }
   }
   if(bodyOffset!==null&&bodyOffset!==offset)bodyMismatch=true
@@ -351,8 +376,10 @@ async function inspectUploadResponse(r:Response,fromGet:boolean,expectedSize?:nu
  const sizeMatches=targetSize!==null&&offset===targetSize&&(length===null||length===targetSize)
  const completed=!bodyMismatch&&fileId!==''&&length!==null&&sizeMatches
  const conflictCopy=completed&&(hdrCC.conflictCopy||bodyConflictCopy)
- const conflictCopyName=conflictCopy?(bodyConflictName||hdrCC.conflictCopyName):''
- return {offset,length,fileId,completed,conflictCopy,conflictCopyName}
+ const conflictCopyName=conflictCopy?(bodyConflictName||hdrCC.conflictCopyName||bodyFileName||hdrFileName):''
+ const fileName=completed?(conflictCopyName||bodyFileName||hdrFileName):''
+ const parentId=completed?bodyParentId:undefined
+ return {offset,length,fileId,fileName,parentId,completed,conflictCopy,conflictCopyName}
 }
 async function probeUploadSession(
  path:string,
@@ -377,7 +404,7 @@ async function probeUploadSession(
  try{
   const r=await response(path,'HEAD',undefined,headers,signal)
   const probed=await inspectUploadResponse(r,false,expectedSize)
-  if(probed.completed&&!probed.conflictCopyName&&!signal?.aborted){
+  if(probed.completed&&(!probed.fileName||probed.parentId===undefined)&&!signal?.aborted){
    try{
     const gr=await response(path,'GET',undefined,headers,signal)
     const getProbed=await inspectUploadResponse(gr,true,expectedSize)
@@ -468,12 +495,16 @@ async function deleteOrVerifyUpload(path:string,tus:boolean,expectedSize?:number
    try{
     const probed=await probeUploadSession(path,tus,expectedSize,undefined,true)
     if(probed.completed){
+     const actualName=(probed.conflictCopy?probed.conflictCopyName:'')||probed.fileName
      return {
       outcome:'completed',
       offset:probed.offset,
+      fileId:probed.fileId,
+      fileName:probed.fileName,
+      parentId:probed.parentId,
       conflictCopy:probed.conflictCopy,
       conflictCopyName:probed.conflictCopyName,
-      message:probed.conflictCopy?conflictCopyMessage(probed.conflictCopyName):t(completedToastText)
+      message:probed.conflictCopy?conflictCopyMessage(actualName):(actualName?recoveredCompletedMessage(actualName):t(completedToastText))
      }
     }
     return {outcome:'unconfirmed',offset:probed.offset,error:delErr,fromConflict:true,message:cancelFailureText(delErr,true)}
@@ -512,14 +543,21 @@ export function cancelUploadSession(opts:{id:string;tus:boolean;size?:number;nam
    dropUploadTask(uid)
    window.dispatchEvent(new Event('spacechanged'))
   }else if(res.outcome==='completed'){
-   const stampName=readStamp(uid)?.name||''
+   const stampName=readStamp(uid)?.name||opts.name||''
    forgetUpload(uid)
    dropUploadTask(uid)
-   if(res.conflictCopy){
-    showRecoveredReceipt(stampName,{offset:res.offset??0,length:null,fileId:'',completed:true,conflictCopy:true,conflictCopyName:res.conflictCopyName||''},false)
-   }
+   showRecoveredReceipt(stampName,{
+    offset:res.offset??0,
+    length:null,
+    fileId:res.fileId||'',
+    fileName:res.fileName||'',
+    parentId:res.parentId,
+    completed:true,
+    conflictCopy:Boolean(res.conflictCopy),
+    conflictCopyName:res.conflictCopyName||''
+   },false)
    if(!opts.silent)toast(res.message)
-   window.dispatchEvent(new Event('fileschanged'))
+   notifyUploadFilesChanged(starterUid,res.parentId)
   }else{
    markCancelPending(uid,{uid:starterUid,name:opts.name,size:expectedSize,tus:opts.tus})
    if(!opts.silent)toast(res.message,true)
@@ -534,7 +572,8 @@ function showRecoveredReceipt(label:string,probed:SessionProbe,showToast=true){
  if(!state.user)return
  ensureTasksHost()
  const taskNo=++taskSeq
- const baseName=label||probed.conflictCopyName||t('已完成上传|Completed upload|完了したアップロード')
+ const actualName=(probed.conflictCopy?probed.conflictCopyName:'')||probed.fileName||label
+ const baseName=actualName||t('已完成上传|Completed upload|完了したアップロード')
  const line=div()
  line.classList.add('taskItem')
  line.tabIndex=-1
@@ -544,11 +583,19 @@ function showRecoveredReceipt(label:string,probed:SessionProbe,showToast=true){
  heading.title=baseName
  const ops=row()
  ops.classList.add('taskOps')
- const msg=probed.conflictCopy?conflictCopyMessage(probed.conflictCopyName):recoveredCompletedMessage(label)
+ const msg=probed.conflictCopy?conflictCopyMessage(actualName):recoveredCompletedMessage(actualName)
  const status=hint('')
  status.textContent=(probed.conflictCopy?'! ':'✓ ')+msg
  status.setAttribute('role','status')
  status.setAttribute('aria-live','polite')
+ if(probed.fileId&&probed.parentId!==undefined){
+  const viewLabel='查看文件|View file|ファイルを表示'
+  const viewBtn=btn(viewLabel,()=>openCompletedFile(probed.fileId,probed.parentId),'outline')
+  const baseView=t(viewLabel)
+  viewBtn.dataset.baseLabel=baseView
+  viewBtn.setAttribute('aria-label',`${baseView} · ${baseName}`)
+  ops.append(viewBtn)
+ }
  ops.append(btn('×',()=>removeTaskItem(line),'icon',closeText))
  line.append(heading,status,ops)
  tasks.append(line)
@@ -599,7 +646,7 @@ export async function reconcilePendingUploadReceipts(
     if(probed.completed){
      forgetUpload(uploadId)
      showRecoveredReceipt(stamp.name||'',probed)
-     notifyUploadFilesChanged(uid)
+     notifyUploadFilesChanged(uid,probed.parentId)
      return true
     }
     return false
@@ -643,7 +690,7 @@ function waitRetryText(sec:number,step:number):string{
  if(lang()==='ja')return `↻ 接続またはストレージが一時的に利用できません。${sec}秒後にサーバー位置を確認して再試行します（${step}/${maxRetries}）…`
  return `↻ 网络或存储暂时不可用，将在 ${sec} 秒后核对服务端进度并重试（${step}/${maxRetries}）…`
 }
-function describeUploadError(e:unknown,hasSession:boolean):{text:string;kind:'expired'|'auth'|'capacity'|'conflict'|'transient'|'other'}{
+function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false):{text:string;kind:'expired'|'auth'|'capacity'|'conflict'|'transient'|'other'}{
  if(e instanceof ApiError){
   if(e.status===410){
    return {
@@ -746,7 +793,9 @@ function describeUploadError(e:unknown,hasSession:boolean):{text:string;kind:'ex
    return {
     kind:'transient',
     text:t(hasSession
-     ?'网络、服务或存储暂时不可用。恢复后点击重试将先核对服务端进度（若会话仍有效则继续上传，过期则需重新上传），也可取消本次上传。|Network, service, or storage is temporarily unavailable. Retrying checks server progress first (continues if the session is still valid; otherwise upload again), or cancel now.|ネットワーク・サービスまたはストレージが一時的に利用できません。再試行時にサーバー位置を確認し、有効なセッションであれば続行します（期限切れの場合は再アップロードが必要です）。中止することもできます。'
+     ?(maybeCompleted
+      ?'网络、服务或存储暂时不可用，最后一段可能已完成。恢复后点击“重试”将先核对服务端完成回执（已完成则直接确认，不会重复上传；未完成则续传），也可取消本次上传。|Network, service, or storage is temporarily unavailable; the final part may already be saved on the server. Click Retry to check the completion receipt first (confirms without re-uploading if already saved, or resumes otherwise), or cancel now.|ネットワーク・サービスまたはストレージが一時的に利用できません（最終パートは完了済みの可能性があります）。「再試行」で先に完了レシートを確認し、保存済みなら再送信せず確定します（未完了なら再開、中止も可能）。'
+      :'网络、服务或存储暂时不可用。恢复后点击重试将先核对服务端进度（若会话仍有效则继续上传，过期则需重新上传），也可取消本次上传。|Network, service, or storage is temporarily unavailable. Retrying checks server progress first (continues if the session is still valid; otherwise upload again), or cancel now.|ネットワーク・サービスまたはストレージが一時的に利用できません。再試行時にサーバー位置を確認し、有効なセッションであれば続行します（期限切れの場合は再アップロードが必要です）。中止することもできます。')
      :'网络、服务或存储暂时不可用，请稍后重试。|Network, service, or storage is temporarily unavailable. Retry later.|ネットワーク・サービスまたはストレージが一時的に利用できません。しばらくしてから再試行してください。')
    }
   }
@@ -755,7 +804,9 @@ function describeUploadError(e:unknown,hasSession:boolean):{text:string;kind:'ex
   return {
    kind:'transient',
    text:t(hasSession
-    ?'网络连接中断。恢复后点击重试将先核对服务端进度（若会话仍有效则继续上传，过期则需重新上传），也可取消本次上传。|Connection interrupted. Retrying checks server progress first (continues if the session is still valid; otherwise upload again), or cancel now.|接続が中断されました。復旧後に再試行するとサーバー位置を確認し、有効なセッションであれば続行します（期限切れの場合は再アップロードが必要です）。中止することもできます。'
+    ?(maybeCompleted
+     ?'网络连接中断，最后一段可能已完成。恢复后点击“重试”将先核对服务端完成回执（已完成则直接确认，不会重复上传；未完成则续传），也可取消本次上传。|Connection interrupted; the final part may already be saved on the server. Click Retry after reconnecting to check the completion receipt first (confirms without re-uploading if already saved, or resumes otherwise), or cancel now.|接続が中断されました（最終パートはサーバー側で完了済みの可能性があります）。復旧後に「再試行」を押すと先に完了レシートを確認し、保存済みなら再送信せず確定します（未完了なら再開、中止も可能）。'
+     :'网络连接中断。恢复后点击重试将先核对服务端进度（若会话仍有效则继续上传，过期则需重新上传），也可取消本次上传。|Connection interrupted. Retrying checks server progress first (continues if the session is still valid; otherwise upload again), or cancel now.|接続が中断されました。復旧後に再試行するとサーバー位置を確認し、有効なセッションであれば続行します（期限切れの場合は再アップロードが必要です）。中止することもできます。')
     :'网络连接中断，请检查网络后重试。|Connection interrupted. Check your network and retry.|接続が中断されました。ネットワークを確認して再試行してください。')
   }
  }
@@ -1015,16 +1066,56 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    activeTasks.delete(ctl)
    removeTaskItem(line)
   }
+  const dirPrefix=file.webkitRelativePath.includes('/')?file.webkitRelativePath.slice(0,file.webkitRelativePath.lastIndexOf('/')+1):''
+  const completeTaskUI=(info:{
+   fileId:string
+   fileName:string
+   parentId?:string
+   conflictCopy:boolean
+   conflictCopyName:string
+   recovered:boolean
+  },showToast=true)=>{
+   const actualName=(info.conflictCopy?info.conflictCopyName:'')||info.fileName||file.name
+   if(actualName&&actualName!==file.name){
+    const display=dirPrefix+actualName
+    line.dataset.taskName=display
+    heading.textContent=display
+    heading.title=display
+   }
+   activeTasks.delete(ctl)
+   bar.remove()
+   const opsNodes:HTMLElement[]=[]
+   if(info.fileId&&info.parentId!==undefined){
+    opsNodes.push(taskBtn('查看文件|View file|ファイルを表示',()=>openCompletedFile(info.fileId,info.parentId),'outline'))
+   }
+   opsNodes.push(btn('×',()=>removeTaskItem(line),'icon',closeText))
+   if(info.conflictCopy){
+    const ccMsg=conflictCopyMessage(actualName)
+    setStatus('! '+ccMsg)
+    if(showToast)toast(ccMsg)
+   }else if(info.recovered){
+    const recMsg=recoveredCompletedMessage(actualName)
+    setStatus('✓ '+recMsg)
+    if(showToast)toast(recMsg)
+   }else if(actualName&&actualName!==file.name){
+    setStatus('✓ '+savedAsMessage(actualName))
+   }else{
+    setStatus('✓ '+t(done))
+   }
+   replaceOps(...opsNodes)
+   syncDuplicateTaskLabels()
+   notifyUploadFilesChanged(owner?.id,info.parentId)
+  }
 
-  async function alignOffset(seq:number,signal:AbortSignal):Promise<{offset:number;completed:boolean;conflictCopy:boolean;conflictCopyName:string}>{
+  async function alignOffset(seq:number,signal:AbortSignal):Promise<SessionProbe>{
    const probed=await probeUploadSession(session,isTus,file.size,signal,false)
    if(!alive(seq))throw new DOMException('Aborted','AbortError')
    lastOffset=probed.offset
    if(probed.completed){
-    return {offset:file.size,completed:true,conflictCopy:probed.conflictCopy,conflictCopyName:probed.conflictCopyName}
+    return {...probed,offset:file.size}
    }
    if(file.size>0)report(probed.offset/file.size)
-   return {offset:probed.offset,completed:false,conflictCopy:false,conflictCopyName:''}
+   return probed
   }
 
   function renderRecoveryActions(seq:number,info:{kind:'expired'|'auth'|'capacity'|'conflict'|'transient'|'other'},err:unknown){
@@ -1063,15 +1154,14 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
        if(!alive(seq)||cancelling)return
        if(res.outcome==='completed'){
         cancelled=true;forget();session='';lastOffset=0
-        activeTasks.delete(ctl);bar.remove()
-        if(res.conflictCopy){
-         setStatus('! '+res.message)
-         toast(res.message)
-        }else{
-         setStatus('✓ '+t(done))
-        }
-        replaceOps(btn('×',()=>removeTaskItem(line),'icon',closeText))
-        notifyUploadFilesChanged(owner?.id,parent)
+        completeTaskUI({
+         fileId:res.fileId||'',
+         fileName:res.fileName||'',
+         parentId:res.parentId!==undefined?res.parentId:parent,
+         conflictCopy:Boolean(res.conflictCopy),
+         conflictCopyName:res.conflictCopyName||'',
+         recovered:true
+        },true)
         return
        }
        if(res.outcome==='unconfirmed'){
@@ -1148,15 +1238,14 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     if(res.outcome==='completed'){
      cancelled=true;cancelling=false;cancelPending=false;cancelWaitingOnline=false
      forget();session='';lastOffset=0
-     if(res.conflictCopy){
-      activeTasks.delete(ctl);bar.remove()
-      setStatus('! '+res.message)
-      replaceOps(btn('×',()=>removeTaskItem(line),'icon',closeText))
-     }else{
-      cleanupTask()
-     }
-     if(!silent)toast(res.message)
-     notifyUploadFilesChanged(owner?.id,parent)
+     completeTaskUI({
+      fileId:res.fileId||'',
+      fileName:res.fileName||'',
+      parentId:res.parentId!==undefined?res.parentId:parent,
+      conflictCopy:Boolean(res.conflictCopy),
+      conflictCopyName:res.conflictCopyName||'',
+      recovered:true
+     },!silent)
      return res
     }
     cancelling=false;cancelled=false;running=false;paused=true;waitingOnline=false;cancelPending=true;onlinePrompted=false
@@ -1219,17 +1308,14 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     if(probed.completed){
      forget();session='';lastOffset=file.size;waitingOnline=false;retryNotBefore=0
      clearWaitTimer();clearBackoffWaiter()
-     activeTasks.delete(ctl)
-     bar.remove()
-     if(probed.conflictCopy){
-      const ccMsg=conflictCopyMessage(probed.conflictCopyName)
-      setStatus('! '+ccMsg)
-      toast(ccMsg)
-     }else{
-      setStatus('✓ '+t(done))
-     }
-     replaceOps(btn('×',()=>removeTaskItem(line),'icon',closeText))
-     notifyUploadFilesChanged(owner?.id,parent)
+     completeTaskUI({
+      fileId:probed.fileId,
+      fileName:probed.fileName,
+      parentId:probed.parentId!==undefined?probed.parentId:parent,
+      conflictCopy:probed.conflictCopy,
+      conflictCopyName:probed.conflictCopyName,
+      recovered:true
+     },true)
      return
     }
     if(probed.offset>lastOffset){
@@ -1346,20 +1432,48 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     replaceOps(resumeBtn,makeCancelBtn())
    })
    replaceOps(pauseBtn,makeCancelBtn())
+   let maybeCompleted=false
    try{
     const parentId=await resolve(file)
     if(!alive(seq))return
+    let savedFileId=''
+    let savedFileName=''
+    let savedParentId:string|undefined=parentId
     let conflictCopy=false
     let conflictCopyName=''
+    let recoveredFromReceipt=false
     const applyConflictCopy=(flag:boolean,savedName:string)=>{
      if(flag){
       conflictCopy=true
       if(savedName)conflictCopyName=savedName
      }
     }
+    const applyCompletedMeta=(meta:{fileId?:string;fileName?:string;parentId?:string;conflictCopy?:boolean;conflictCopyName?:string;recovered?:boolean})=>{
+     if(meta.fileId)savedFileId=meta.fileId
+     if(meta.fileName)savedFileName=meta.fileName
+     if(meta.parentId!==undefined)savedParentId=meta.parentId
+     if(meta.conflictCopy)applyConflictCopy(true,meta.conflictCopyName||meta.fileName||'')
+     if(meta.recovered)recoveredFromReceipt=true
+    }
+    const applyProbeCompleted=(probed:SessionProbe,recovered:boolean)=>{
+     applyCompletedMeta({
+      fileId:probed.fileId,
+      fileName:probed.fileName,
+      parentId:probed.parentId,
+      conflictCopy:probed.conflictCopy,
+      conflictCopyName:probed.conflictCopyName,
+      recovered
+     })
+    }
     if(!session&&file.size<=smallLimit){
      const uploaded=await multipart(file,parentId,conflict,v=>{if(alive(seq))report(v)},signal,conflict==='overwrite'?matchVersion:'')
-     if(uploaded?.conflictCopy)applyConflictCopy(true,typeof uploaded.name==='string'?uploaded.name:'')
+     applyCompletedMeta({
+      fileId:typeof uploaded?.id==='string'?uploaded.id:'',
+      fileName:typeof uploaded?.name==='string'?uploaded.name:'',
+      parentId:typeof uploaded?.parentId==='string'?uploaded.parentId:parentId,
+      conflictCopy:Boolean(uploaded?.conflictCopy),
+      conflictCopyName:uploaded?.conflictCopy&&typeof uploaded?.name==='string'?uploaded.name:''
+     })
     }else{
      let offset=0,completed=false
      if(!session){
@@ -1386,10 +1500,17 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       offset=rawOff!==null?parseOffset(r,file.size):Number(data.offset??0)
       lastOffset=offset
       saveStamp(createdId,file,true)
-      if(offset===file.size&&(r.headers.get('Upload-File-Id')||'').trim()){
+      const createdFileId=(r.headers.get('Upload-File-Id')||'').trim()
+      if(offset===file.size&&createdFileId){
        completed=true
        const cc=readConflictCopyFromResponse(r)
-       applyConflictCopy(cc.conflictCopy,cc.conflictCopyName)
+       applyCompletedMeta({
+        fileId:createdFileId,
+        fileName:readHeaderEncodedName(r,'Upload-File-Name')||cc.conflictCopyName,
+        parentId,
+        conflictCopy:cc.conflictCopy,
+        conflictCopyName:cc.conflictCopyName
+       })
       }
       if(!alive(seq)){
        if(waitingOnline&&!paused&&!cancelled&&!cancelling&&!cancelPending)interruptedByPageHide=true
@@ -1400,7 +1521,9 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       const synced=await alignOffset(seq,signal)
       if(!alive(seq))return
       offset=synced.offset;completed=synced.completed
-      applyConflictCopy(synced.conflictCopy,synced.conflictCopyName)
+      if(synced.completed){
+       applyProbeCompleted(synced,true)
+      }
      }
      let retries=0
      let needAlign=false
@@ -1412,7 +1535,11 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
         if(!alive(seq))return
         retryNotBefore=0
         offset=synced.offset;completed=synced.completed
-        applyConflictCopy(synced.conflictCopy,synced.conflictCopyName)
+        if(synced.completed){
+         applyProbeCompleted(synced,true)
+        }else{
+         maybeCompleted=false
+        }
         needAlign=false
         if(completed||offset>=file.size)break
        }catch(headErr){
@@ -1446,17 +1573,27 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       const chunk=file.slice(offset,end)
       const checksum=isTus?await sha1Header(chunk):{}
       if(!alive(seq))return
+      const isFinalAutoComplete=isTus&&end===file.size
+      maybeCompleted=isFinalAutoComplete
       try{
        const r=await response(session,'PATCH',chunk,{...tusHeader(),'Upload-Offset':String(offset),'Content-Type':'application/offset+octet-stream',...checksum},signal)
        if(!alive(seq))return
+       maybeCompleted=false
        retries=0;retryNotBefore=0
        const position=parseOffset(r,file.size)
        if(position!==end)throw Error(t('上传位置不一致，请重试|Upload offset mismatch. Retry.|転送位置が一致しません'))
        offset=position;lastOffset=offset;report(offset/file.size)
-       if(offset===file.size&&(r.headers.get('Upload-File-Id')||'').trim()){
+       const doneFileId=(r.headers.get('Upload-File-Id')||'').trim()
+       if(offset===file.size&&doneFileId){
         completed=true
         const cc=readConflictCopyFromResponse(r)
-        applyConflictCopy(cc.conflictCopy,cc.conflictCopyName)
+        applyCompletedMeta({
+         fileId:doneFileId,
+         fileName:readHeaderEncodedName(r,'Upload-File-Name')||cc.conflictCopyName,
+         parentId,
+         conflictCopy:cc.conflictCopy,
+         conflictCopyName:cc.conflictCopyName
+        })
        }
       }catch(err){
        if(!alive(seq))return
@@ -1465,10 +1602,11 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
         const synced=await alignOffset(seq,signal)
         if(!alive(seq))return
         if(synced.completed){
-         offset=file.size;completed=true
-         applyConflictCopy(synced.conflictCopy,synced.conflictCopyName)
+         offset=file.size;completed=true;maybeCompleted=false
+         applyProbeCompleted(synced,true)
          break
         }
+        maybeCompleted=false
         if(synced.offset!==offset){offset=synced.offset;continue}
         if(end<file.size&&retries<maxRetries){
          const wait=retryWaitMs(err,retries,retryNotBefore)
@@ -1485,6 +1623,27 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
          continue
         }
         throw err
+       }
+       if(isFinalAutoComplete&&isUncertainOutcome(err)&&!isOffline()&&Date.now()>=retryNotBefore){
+        try{
+         setStatus('↻ '+t('正在核对服务端完成回执…|Checking server completion receipt…|サーバーの完了レシートを確認中…'))
+         const synced=await alignOffset(seq,signal)
+         if(!alive(seq))return
+         if(synced.completed){
+          offset=file.size;completed=true;maybeCompleted=false
+          applyProbeCompleted(synced,true)
+          break
+         }
+         maybeCompleted=false
+         if(synced.offset!==offset){offset=synced.offset}
+        }catch(probeErr){
+         if(!alive(seq))return
+         noteRetryAfter(probeErr)
+         if(probeErr instanceof ApiError&&(probeErr.status===410||probeErr.status===401||probeErr.status===403||isNonTransient503(probeErr))){
+          maybeCompleted=false
+          throw probeErr
+         }
+        }
        }
        if(isAutoRetryableError(err)){
         if(isOffline()){
@@ -1514,28 +1673,45 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      }
      if(!alive(seq))return
      if(!completed){
+      maybeCompleted=true
       try{
        const compRes=await response(session+'/complete','POST',{},tusHeader(),signal)
        if(!alive(seq))return
+       maybeCompleted=false
        const hdrCC=readConflictCopyFromResponse(compRes)
-       applyConflictCopy(hdrCC.conflictCopy,hdrCC.conflictCopyName)
+       const hdrFileId=(compRes.headers.get('Upload-File-Id')||'').trim()
+       const hdrFileName=readHeaderEncodedName(compRes,'Upload-File-Name')
        const compData=await compRes.json().catch(()=>null) as Data|null
-       if(compData?.conflictCopy)applyConflictCopy(true,typeof compData.name==='string'?compData.name:'')
+       applyCompletedMeta({
+        fileId:(typeof compData?.id==='string'?compData.id:'')||hdrFileId,
+        fileName:(typeof compData?.name==='string'?compData.name:'')||hdrFileName,
+        parentId:typeof compData?.parentId==='string'?compData.parentId:parentId,
+        conflictCopy:Boolean(compData?.conflictCopy||hdrCC.conflictCopy),
+        conflictCopyName:(compData?.conflictCopy&&typeof compData?.name==='string'?compData.name:'')||hdrCC.conflictCopyName
+       })
       }catch(compErr){
        if(!alive(seq))return
        noteRetryAfter(compErr)
-       if(isUncertainOutcome(compErr)&&Date.now()>=retryNotBefore){
+       const canProbeReceipt=(isUncertainOutcome(compErr)||(compErr instanceof ApiError&&compErr.status===409))&&!isOffline()&&Date.now()>=retryNotBefore
+       if(canProbeReceipt){
         try{
+         setStatus('↻ '+t('正在核对服务端完成回执…|Checking server completion receipt…|サーバーの完了レシートを確認中…'))
          const synced=await alignOffset(seq,signal)
          if(!alive(seq))return
          if(synced.completed){
-          completed=true
-          applyConflictCopy(synced.conflictCopy,synced.conflictCopyName)
-         }else throw compErr
+          completed=true;maybeCompleted=false
+          applyProbeCompleted(synced,true)
+         }else{
+          maybeCompleted=false
+          throw compErr
+         }
         }catch(headErr){
          if(!alive(seq))return
          noteRetryAfter(headErr)
-         if(headErr instanceof ApiError&&(headErr.status===410||headErr.status===401||headErr.status===403||isNonTransient503(headErr)))throw headErr
+         if(headErr instanceof ApiError&&(headErr.status===410||headErr.status===401||headErr.status===403||isNonTransient503(headErr))){
+          maybeCompleted=false
+          throw headErr
+         }
          throw compErr
         }
        }else throw compErr
@@ -1548,17 +1724,14 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     running=false;controller=null;retryNotBefore=0
     clearWaitTimer()
     clearBackoffWaiter()
-    activeTasks.delete(ctl)
-    bar.remove()
-    if(conflictCopy){
-     const ccMsg=conflictCopyMessage(conflictCopyName)
-     setStatus('! '+ccMsg)
-     toast(ccMsg)
-    }else{
-     setStatus('✓ '+t(done))
-    }
-    replaceOps(btn('×',()=>removeTaskItem(line),'icon',closeText))
-    notifyUploadFilesChanged(owner?.id,parent)
+    completeTaskUI({
+     fileId:savedFileId,
+     fileName:savedFileName,
+     parentId:savedParentId,
+     conflictCopy,
+     conflictCopyName,
+     recovered:recoveredFromReceipt
+    },true)
    }catch(e){
     if(seq===runSeq){running=false;controller=null;clearBackoffWaiter()}
     if(!alive(seq))return
@@ -1570,7 +1743,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      if(ck)conflictKind=ck
     }
     if(e instanceof ApiError&&e.status===410){forget();session='';lastOffset=0;retryNotBefore=0}
-    const info=describeUploadError(e,!!session)
+    const info=describeUploadError(e,!!session,maybeCompleted)
     waitingOnline=info.kind==='transient'
     onlinePrompted=false
     setStatus('! '+info.text,true)

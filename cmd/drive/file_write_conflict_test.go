@@ -433,10 +433,11 @@ func TestTusConflictCopyReceiptRecoveryAndNoFilenameGuessing(t *testing.T) {
 		t.Fatalf("idempotent POST /complete mismatch: hdr=%v body=%v", compReplay.Header(), compData)
 	}
 
-	// Recovery path E: DELETE on completed receipt returns 409 WITHOUT leaking Upload-Conflict-* headers.
+	// Recovery path E: DELETE on completed receipt returns 409 WITHOUT leaking Upload-File-* or Upload-Conflict-* headers.
 	delCompleted := callDrive("DELETE", locB, cookieA, nil, map[string]string{"Tus-Resumable": "1.0.0"})
 	if delCompleted.Code != 409 ||
 		delCompleted.Header().Get("Upload-File-Id") != "" ||
+		delCompleted.Header().Get("Upload-File-Name") != "" ||
 		delCompleted.Header().Get("Upload-Conflict-Copy") != "" ||
 		delCompleted.Header().Get("Upload-Conflict-Name") != "" {
 		t.Fatalf("DELETE completed receipt expected clean 409 without leaked headers, got %d hdr=%v", delCompleted.Code, delCompleted.Header())
@@ -500,8 +501,14 @@ func TestTusConflictCopyReceiptRecoveryAndNoFilenameGuessing(t *testing.T) {
 	}
 	getLook := callDrive("GET", locLook, cookieA, nil, map[string]string{"Tus-Resumable": "1.0.0"})
 	getLookData := decodeJSON(t, getLook)
-	if getLook.Code != 200 || getLookData.b("conflictCopy") || getLookData.s("fileId") != lookID || getLook.Header().Get("Upload-Conflict-Copy") != "" {
-		t.Fatalf("lookalike GET receipt falsely flagged conflict copy: %d body=%v hdr=%v", getLook.Code, getLookData, getLook.Header())
+	lookHdrName, err := url.PathUnescape(getLook.Header().Get("Upload-File-Name"))
+	if err != nil {
+		t.Fatalf("unescape lookalike Upload-File-Name: %v", err)
+	}
+	if getLook.Code != 200 || getLookData.b("conflictCopy") || getLookData.s("fileId") != lookID ||
+		getLookData.s("name") != lookalikeName || getLookData.s("parentId") != "" || lookHdrName != lookalikeName ||
+		getLook.Header().Get("Upload-Conflict-Copy") != "" {
+		t.Fatalf("lookalike GET receipt mismatch: %d body=%v hdr=%v", getLook.Code, getLookData, getLook.Header())
 	}
 	compLook := callDrive("POST", "/api/v1/uploads/"+idLook+"/complete", cookieA, strings.NewReader("{}"), jsonHdr)
 	compLookData := decodeJSON(t, compLook)
@@ -522,8 +529,135 @@ func TestTusConflictCopyReceiptRecoveryAndNoFilenameGuessing(t *testing.T) {
 	}
 	getClean := callDrive("GET", "/api/v1/uploads/"+idClean, cookieA, nil, nil)
 	getCleanData := decodeJSON(t, getClean)
-	if getClean.Code != 200 || getCleanData.s("fileId") != origID || getCleanData.b("conflictCopy") || getClean.Header().Get("Upload-Conflict-Copy") != "" {
-		t.Fatalf("clean matching overwrite receipt falsely flagged conflict copy: %d body=%v hdr=%v", getClean.Code, getCleanData, getClean.Header())
+	if getClean.Code != 200 || getCleanData.s("fileId") != origID || getCleanData.s("name") != "report.txt" || getCleanData.s("parentId") != "" || getCleanData.b("conflictCopy") || getClean.Header().Get("Upload-Conflict-Copy") != "" {
+		t.Fatalf("clean matching overwrite receipt mismatch: %d body=%v hdr=%v", getClean.Code, getCleanData, getClean.Header())
+	}
+
+	// 5. Auto-renamed tus upload (conflict=rename) in subfolder: receipt returns actual saved filename & parentId
+	// without duplicate version or double quota across repeated HEAD/GET/0-byte PATCH/POST /complete replays.
+	mkSub := callDrive("POST", "/api/v1/folders", cookieA, strings.NewReader(`{"parentId":"","name":"SubDocs"}`), jsonHdr)
+	if mkSub.Code != 200 {
+		t.Fatalf("mkdir SubDocs: %d %s", mkSub.Code, mkSub.Body.String())
+	}
+	subID := decodeJSON(t, mkSub).s("id")
+	subSeedBody, subSeedCT := multipartBody(t, subID, "plan.txt", []byte("existing-plan-in-subfolder"))
+	if sr := callDrive("POST", "/api/v1/files", cookieA, subSeedBody, map[string]string{"Content-Type": subSeedCT}); sr.Code != 200 {
+		t.Fatalf("seed SubDocs/plan.txt: %d %s", sr.Code, sr.Body.String())
+	}
+	renData := []byte("auto-renamed-tus-payload-after-lost-response")
+	renCreate := callDrive("POST", "/api/upload/tus", cookieA, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   fmt.Sprintf("%d", len(renData)),
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "plan.txt", "parentId": subID, "conflict": "rename"}),
+	})
+	if renCreate.Code != 201 {
+		t.Fatalf("rename tus create failed: %d %s", renCreate.Code, renCreate.Body.String())
+	}
+	renLoc := renCreate.Header().Get("Location")
+	renUpID := decodeJSON(t, renCreate).s("id")
+	renPatch := callDrive("PATCH", renLoc, cookieA, bytes.NewReader(renData), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+	})
+	renFileID := renPatch.Header().Get("Upload-File-Id")
+	renPatchName, err := url.PathUnescape(renPatch.Header().Get("Upload-File-Name"))
+	if err != nil {
+		t.Fatalf("unescape rename Upload-File-Name: %v", err)
+	}
+	if renPatch.Code != 204 || renFileID == "" || renPatchName != "plan (1).txt" || renPatch.Header().Get("Upload-Conflict-Copy") != "" {
+		t.Fatalf("auto-rename PATCH mismatch: code=%d hdr=%v name=%q", renPatch.Code, renPatch.Header(), renPatchName)
+	}
+	usedAfterRen := d.user("f7r-a").n("used")
+	for _, target := range []string{renLoc, "/api/v1/uploads/" + renUpID} {
+		hdrs := map[string]string{}
+		if strings.HasPrefix(target, "/api/upload/tus/") {
+			hdrs["Tus-Resumable"] = "1.0.0"
+		}
+		gr := callDrive("GET", target, cookieA, nil, hdrs)
+		if gr.Code != 200 {
+			t.Fatalf("GET auto-rename receipt %s: %d %s", target, gr.Code, gr.Body.String())
+		}
+		gd := decodeJSON(t, gr)
+		hdrName, err := url.PathUnescape(gr.Header().Get("Upload-File-Name"))
+		if err != nil {
+			t.Fatalf("unescape GET Upload-File-Name on %s: %v", target, err)
+		}
+		if gd.s("fileId") != renFileID || gd.s("name") != "plan (1).txt" || gd.s("parentId") != subID || gd.b("conflictCopy") || hdrName != "plan (1).txt" {
+			t.Fatalf("GET auto-rename receipt %s mismatch: body=%v hdr=%v", target, gd, gr.Header())
+		}
+	}
+	if rp := callDrive("PATCH", renLoc, cookieA, nil, map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": fmt.Sprintf("%d", len(renData)),
+		"Content-Type":  "application/offset+octet-stream",
+	}); rp.Code != 204 || rp.Header().Get("Upload-File-Id") != renFileID {
+		t.Fatalf("0-byte PATCH replay on renamed receipt failed: %d hdr=%v", rp.Code, rp.Header())
+	}
+	if rc := callDrive("POST", "/api/v1/uploads/"+renUpID+"/complete", cookieA, strings.NewReader("{}"), jsonHdr); rc.Code != 200 || decodeJSON(t, rc).s("id") != renFileID {
+		t.Fatalf("POST /complete replay on renamed receipt failed: %d %s", rc.Code, rc.Body.String())
+	}
+	if vCnt := d.one("select count(*) n from versions where file=$1", renFileID).n("n"); vCnt != 1 {
+		t.Fatalf("expected exactly 1 version on renamed file after receipt replays, got %d", vCnt)
+	}
+	if gotUsed := d.user("f7r-a").n("used"); gotUsed != usedAfterRen {
+		t.Fatalf("quota changed across receipt replays: before=%d after=%d", usedAfterRen, gotUsed)
+	}
+
+	// 6. Shared-folder upload receipt scopes parentId/shareRootId safely (never exposing ancestor above share root)
+	// and remains recoverable via GET even after another user overwrites the file to a newer version (POST /complete -> 409).
+	cookieB := seedUserSession(d, "f7r-b", "user", 64<<20)
+	mkPriv := callDrive("POST", "/api/v1/folders", cookieA, strings.NewReader(`{"parentId":"","name":"PrivateAncestor"}`), jsonHdr)
+	if mkPriv.Code != 200 {
+		t.Fatalf("mkdir PrivateAncestor: %d %s", mkPriv.Code, mkPriv.Body.String())
+	}
+	privID := decodeJSON(t, mkPriv).s("id")
+	mkShared := callDrive("POST", "/api/v1/folders", cookieA, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":"SharedTeam"}`, privID)), jsonHdr)
+	if mkShared.Code != 200 {
+		t.Fatalf("mkdir SharedTeam: %d %s", mkShared.Code, mkShared.Body.String())
+	}
+	sharedID := decodeJSON(t, mkShared).s("id")
+	d.rows("insert into shares(id,file,uid,permission) values('sh-f7r',$1,'f7r-b','write')", sharedID)
+
+	shPayload := []byte("sharee-upload-lost-response-body")
+	shCreate := callDrive("POST", "/api/upload/tus", cookieB, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   fmt.Sprintf("%d", len(shPayload)),
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "team-note.txt", "parentId": sharedID}),
+	})
+	if shCreate.Code != 201 {
+		t.Fatalf("sharee tus create: %d %s", shCreate.Code, shCreate.Body.String())
+	}
+	shLoc := shCreate.Header().Get("Location")
+	shUpID := decodeJSON(t, shCreate).s("id")
+	shPatch := callDrive("PATCH", shLoc, cookieB, bytes.NewReader(shPayload), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+	})
+	shFileID := shPatch.Header().Get("Upload-File-Id")
+	if shPatch.Code != 204 || shFileID == "" {
+		t.Fatalf("sharee tus patch: %d hdr=%v", shPatch.Code, shPatch.Header())
+	}
+	// Owner overwrites team-note.txt to a newer version before sharee recovers the receipt.
+	owBody, owCT := multipartBody(t, sharedID, "team-note.txt", []byte("owner-newer-version-after-sharee-upload"))
+	if owRec := callDrive("POST", "/api/v1/files?conflict=overwrite", cookieA, owBody, map[string]string{"Content-Type": owCT}); owRec.Code != 200 {
+		t.Fatalf("owner overwrite team-note.txt: %d %s", owRec.Code, owRec.Body.String())
+	}
+	ownerUsedAfterOW := d.user("f7r-a").n("used")
+	if staleComp := callDrive("POST", "/api/v1/uploads/"+shUpID+"/complete", cookieB, strings.NewReader("{}"), jsonHdr); staleComp.Code != 409 {
+		t.Fatalf("expected 409 on POST /complete after newer version, got %d %s", staleComp.Code, staleComp.Body.String())
+	}
+	shGet := callDrive("GET", shLoc, cookieB, nil, map[string]string{"Tus-Resumable": "1.0.0"})
+	if shGet.Code != 200 {
+		t.Fatalf("sharee GET receipt after newer version failed: %d %s", shGet.Code, shGet.Body.String())
+	}
+	shGetData := decodeJSON(t, shGet)
+	if shGetData.s("fileId") != shFileID || shGetData.s("name") != "team-note.txt" || shGetData.s("parentId") != sharedID || shGetData.s("shareRootId") != sharedID || strings.Contains(shGet.Body.String(), privID) || strings.Contains(shGet.Body.String(), "PrivateAncestor") {
+		t.Fatalf("sharee GET receipt scope/data mismatch: body=%v raw=%s", shGetData, shGet.Body.String())
+	}
+	if d.user("f7r-a").n("used") != ownerUsedAfterOW {
+		t.Fatalf("owner quota changed on sharee receipt recovery: before=%d after=%d", ownerUsedAfterOW, d.user("f7r-a").n("used"))
 	}
 }
 

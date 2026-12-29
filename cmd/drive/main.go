@@ -436,6 +436,7 @@ func serve(w http.ResponseWriter, r *http.Request) {
 			w.Header().Del("Upload-Length")
 			w.Header().Del("Upload-Expires")
 			w.Header().Del("Upload-File-Id")
+			w.Header().Del("Upload-File-Name")
 			w.Header().Del("Upload-Conflict-Copy")
 			w.Header().Del("Upload-Conflict-Name")
 			w.Header().Del("Location")

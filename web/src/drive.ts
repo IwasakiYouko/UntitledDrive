@@ -2105,6 +2105,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
       focusEntry(matched.id,'name',true)
       entryRow(matched.id)?.scrollIntoView({block:'nearest'})
      })
+    }else if(home&&pageHasMore){
+     const targetId=wantFocus
+     void api<Entry>(filePath(targetId),'GET',undefined,signal).then(fetched=>{
+      if(signal.aborted||gen!==listGen)return
+      if(fetched&&fetched.id===targetId&&(fetched.parentId||'')===parent){
+       focus=fetched
+       openInspector(null,!matchMedia('(min-width:1280px)').matches)
+      }
+     }).catch(()=>{})
     }
    }
    const appliedCursor=isCursorId(r.changeCursor)?String(r.changeCursor):''
