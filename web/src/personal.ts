@@ -7,7 +7,7 @@ import {
   title, hint, t, lang, state, toast, fail, message, load, modal, ask, confirmAssetAction, copyStrict, facts,
   size, date, appearance, customSchemeFallbackNotice, userAvatar, safeAssetURL, labels, save, retry, remove, done, empty, back, refresh,
   views, sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin,
-  notifyUnreadChanged, notifSync, lazyChunk, lazyMount, stopMiniPlayers, type NotifSyncMode, type Child
+  notifyUnreadChanged, notifSync, lazyChunk, lazyMount, stopMiniPlayers, registerUnsavedGuard, type NotifSyncMode, type Child
 } from './ui'
 
 import {password, attachPasswordMeter, oauth, providerName, verified} from './auth'
@@ -1790,7 +1790,10 @@ export function account(page:string,signal?:AbortSignal){
    ?[buildNotifToggle('notifAdmin','后台待审核与运维任务|Admin reviews & operational notices|管理審査・運用タスク','新用户注册待审核、后台任务完成及站点页面内置正文更新提示（灾备与安全告警始终开启）。|Notices for pending registrations, operational jobs, and standard legal-page updates (disaster-recovery and security alerts always stay on).|登録承認待ち・運用タスク完了・規約標準文面の更新通知（災害復旧やセキュリティ警告は常時オン）。')]
    :[])
  ]
- box.append(card(appearance(),customSchemeFallbackNotice(),field('时区（IANA，跨设备同步）|Timezone (IANA, synced across devices)|タイムゾーン（IANA・端末間で同期）',tzSel),avatarBox,form(save,async v=>{await patch('/me',v);Object.assign(user,v);await refresh()},field(labels.displayName,displayNameEl,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),h('span','wrap',formatTermsConsent(user)),link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
+ let displayNameDirty=false
+ displayNameEl.addEventListener('input',()=>{displayNameDirty=displayNameEl.value!==String(user.displayName||'')})
+ registerUnsavedGuard(()=>displayNameDirty,signal)
+ box.append(card(appearance(),customSchemeFallbackNotice(),field('时区（IANA，跨设备同步）|Timezone (IANA, synced across devices)|タイムゾーン（IANA・端末間で同期）',tzSel),avatarBox,form(save,async v=>{await patch('/me',v);displayNameDirty=false;Object.assign(user,v);await refresh()},field(labels.displayName,displayNameEl,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),h('span','wrap',formatTermsConsent(user)),link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
  card(row(title(security),totpStatusBadge),totpPolicyNotice,totpInfo,totpButtons,passwordBlock),
  card(...notifCardKids),
  card(title(session),sessionsGeo,btn('退出其他设备|Sign out other devices|他の端末からログアウト',()=>kick('others')),sessions))

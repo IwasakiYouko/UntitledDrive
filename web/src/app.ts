@@ -6,7 +6,7 @@ import {
   field, title, hint, t, lang, state, toast, fail, message, load, modal, size,
   appearance, customSchemeFallbackNotice, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
   announcementBanner, verifyEmailBanner, colors, normalizeLangCode, views, sections, adminPages,
-  clearVerifyReturn, savePostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync,
+  clearVerifyReturn, savePostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync, confirmLeaveIfUnsaved,
   hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry,
   imeEvent, trackIme, entryLocation, stopMiniPlayers, classifyErrorPage, statusStateCard, type PageLang
 } from './ui'
@@ -369,10 +369,13 @@ export function mount(root:HTMLElement){
  let ctrl=new AbortController(),ready=false
  let setupMod:typeof import('./setup')|null=null
  let reconciledUploadUid=''
+ let committedHash=location.hash
+ let revertingHash=false
  function route(){
  ctrl.abort();ctrl=new AbortController()
  const signal=ctrl.signal
  if(ready)stopMiniPlayers(state.user?.id||'')
+ committedHash=location.hash
  document.querySelectorAll('dialog').forEach(d=>d.close())
  const rawHash=location.hash.slice(1)
  const [rawPath,rawHashQuery='']=(rawHash||location.pathname).split('?')
@@ -781,14 +784,24 @@ export function mount(root:HTMLElement){
   }
   clearSessionAndGoLogin(false)
  }}
+ const onHashChange=()=>{
+  if(revertingHash){revertingHash=false;return}
+  if(location.hash!==committedHash&&!confirmLeaveIfUnsaved()){
+   try{history.replaceState(null,'',committedHash||(location.pathname+location.search))}
+   catch{revertingHash=true;location.hash=committedHash}
+   return
+  }
+  committedHash=location.hash
+  route()
+ }
  const online=()=>toast(t(navigator.onLine?'已连接|Online|オンライン':'网络已断开|Offline|オフライン'))
  const onReauth=()=>{void lazyChunk(()=>import('./personal')).then(m=>m.reauth()).catch(fail)}
  const onPageShow=(ev:PageTransitionEvent)=>{if(ev.persisted)syncTheme()}
- window.addEventListener('hashchange',route)
+ window.addEventListener('hashchange',onHashChange)
  window.addEventListener('expired',expired)
  window.addEventListener('online',online);window.addEventListener('offline',online)
  window.addEventListener('reauth',onReauth)
  window.addEventListener('pageshow',onPageShow)
  route()
- return ()=>{notifSync.stop();window.removeEventListener('themechange',colors);ctrl.abort();window.removeEventListener('hashchange',route);window.removeEventListener('expired',expired);window.removeEventListener('reauth',onReauth);window.removeEventListener('online',online);window.removeEventListener('offline',online);window.removeEventListener('pageshow',onPageShow)}
+ return ()=>{notifSync.stop();window.removeEventListener('themechange',colors);ctrl.abort();window.removeEventListener('hashchange',onHashChange);window.removeEventListener('expired',expired);window.removeEventListener('reauth',onReauth);window.removeEventListener('online',online);window.removeEventListener('offline',online);window.removeEventListener('pageshow',onPageShow)}
 }

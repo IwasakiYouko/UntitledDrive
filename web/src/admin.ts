@@ -5,7 +5,7 @@ import {
   itemField, title, hint, t, lang, state, toast, fail, load, modal, ask, confirmAssetAction, message,
   copy, facts, date, size, pages, labels, statusName, closeText, save, remove, back, empty,
   retry, done, refresh, userAvatar, adminPages, normalizeLangCode,
-  saveProxyWarn, readProxyWarn, clearProxyWarn, hasSetupOutcomeHint,
+  saveProxyWarn, readProxyWarn, clearProxyWarn, hasSetupOutcomeHint, registerUnsavedGuard, confirmLeaveIfUnsaved,
   lazyChunk, lazyMount, type PageLang, type Child, type Action
 } from './ui'
 
@@ -1148,11 +1148,12 @@ function officeStatusCard(st:Data){
  )
 }
 
-function settings(key:string,onSaved?:()=>void){
+function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  const box=div()
  const path='/admin/settings/'+key
  void load(box,async()=>{
  const res=await api(path)
+ if(signal?.aborted)return []
  const {version,values}=res
  const bs=(key==='backup'&&res.backupStatus&&typeof res.backupStatus==='object'?res.backupStatus:null) as Data|null
  const offSt=(key==='media'&&res.officeStatus&&typeof res.officeStatus==='object'?res.officeStatus:null) as Data|null
@@ -1483,6 +1484,7 @@ function settings(key:string,onSaved?:()=>void){
    hint('默认不勾选（仅影响新建分享）。勾选后，对超出对应角色新最长期限或不再允许永久的存量有效链接，有效期将缩短为「从现在起算的新上限」并发送站内通知；本选项仅对本次保存生效，不写入长期设置。|Unchecked by default (affects new shares only). When checked, existing active links exceeding their owner role’s new max lifetime or disallowed permanent status are shortened to now + new limit with an in-app notice. Applies to this save only.|既定はオフ（新規作成のみ影響）。オンにすると新しい上限を超える既存の有効リンクを現在時刻＋新上限へ短縮し站内通知します（今回の保存のみ適用）。')
   )
  }
+ let formDirty=false
  const f=form('保存并立即生效|Save and apply|保存して適用',async v=>{
  if(key==='site'){
   for(const k of multilingual){
@@ -1569,9 +1571,13 @@ function settings(key:string,onSaved?:()=>void){
    ?t('灾备设置已保存并生效（尚未生成新快照，请等待定时任务或点击「立即备份」查看结果）。|Backup settings saved and applied (no new snapshot completed yet; wait for schedule or click Back up now).|バックアップ設定を保存・適用しました（スナップショットはまだ完了していません。定期実行を待つか「今すぐバックアップ」を実行してください）。')
    :t('灾备设置已保存并生效。|Backup settings saved and applied.|バックアップ設定を保存・適用しました。'))
  }
+ formDirty=false
  await refresh()
  onSaved?.()
  },...controls)
+ f.addEventListener('input',()=>{formDirty=true})
+ f.addEventListener('change',()=>{formDirty=true})
+ registerUnsavedGuard(()=>formDirty,signal)
  if(key==='site'){
   const previewBody=div()
   const dirtyTag=h('span','stateTag warn poolTag',t('预览 · 尚未保存|Preview · unsaved|プレビュー・未保存'))
@@ -1611,6 +1617,7 @@ function settings(key:string,onSaved?:()=>void){
    if(annStartEl)annStartEl.value=isoToLocalInput(values.announcementStart)
    if(annEndEl)annEndEl.value=isoToLocalInput(values.announcementEnd)
    brandEditor?.resetDraft()
+   formDirty=false
    isDirty=false
    updatePreview(false)
    toast(t('已放弃未保存的草稿改动|Unsaved draft changes discarded|未保存の下書きを破棄しました'))
@@ -4132,14 +4139,17 @@ function officialRepoCards(signal?:AbortSignal){
  return wrapper
 }
 
-function publishing(){
+function publishing(signal?:AbortSignal){
  const box=div(),nav=row()
  const langs:PageLang[]=['zh','en','ja']
  const langLabels:Record<PageLang,string>={zh:'简体中文',en:'English',ja:'日本語'}
  let activeSlug='about'
+ let pageDirty=false
+ registerUnsavedGuard(()=>pageDirty,signal)
  const navBtns:Record<string,HTMLButtonElement>={}
  const show=(slug:string)=>{
   activeSlug=slug
+  pageDirty=false
   for(const k of Object.keys(navBtns)){
    navBtns[k].className=k===slug?'primary':'outline'
    navBtns[k].setAttribute('aria-pressed',String(k===slug))
@@ -4235,6 +4245,7 @@ function publishing(){
     canEdit&&btn('将历史原文复制到当前编辑语言|Copy legacy text into current editing language|現在の編集言語へ原文を複製',()=>{
      if(data.legacyTitle)editTitles[editLang]=String(data.legacyTitle)
      if(data.legacyBody)editBodies[editLang]=String(data.legacyBody)
+     pageDirty=true
      syncEditorInputs();renderPreview()
     },'outline')
    ):null
@@ -4296,8 +4307,8 @@ function publishing(){
     titleInput.placeholder=t(pages[slug])+' ('+langLabels[editLang]+')'
     bodyInput.value=editBodies[editLang]
    }
-   titleInput.oninput=()=>{editTitles[editLang]=titleInput.value;renderPreview()}
-   bodyInput.oninput=()=>{editBodies[editLang]=bodyInput.value;renderPreview()}
+   titleInput.oninput=()=>{editTitles[editLang]=titleInput.value;pageDirty=true;renderPreview()}
+   bodyInput.oninput=()=>{editBodies[editLang]=bodyInput.value;pageDirty=true;renderPreview()}
 
    const notifyCb=input('notify','checkbox',false)
    const publishModeSel=supportsSchedule?select('publishMode',{
@@ -4324,12 +4335,14 @@ function publishing(){
     errBox.textContent=''
     try{
      await patch(path,collectPayload())
+     pageDirty=false
      toast(t('草稿已保存（公开页面未变更）|Draft saved (public page unchanged)|下書きを保存しました（公開ページは未変更）'))
      show(activeSlug)
     }catch(e){errBox.textContent=message(e)}
    },'outline')
    const discardDraftBtn=srvDraft?btn('丢弃草稿|Discard draft|下書きを破棄',()=>ask('丢弃草稿|Discard draft|下書きを破棄',t('仅删除未发布草稿，不影响当前已公开页面或已安排的定时版本。|Deletes the unpublished draft only; live and scheduled versions stay unchanged.|未公開の下書きのみ削除し、公開中・予約済みの版は変更しません。'),async()=>{
     await del(path+'/draft')
+    pageDirty=false
     toast(t(done))
     show(activeSlug)
    }),'outline'):null
@@ -4361,6 +4374,7 @@ function publishing(){
     }
     try{
      await api(path,'PUT',{...payload,version:Number(data.version||0),notify:notifyCb.checked,...(adoptBuiltinRev?{adoptBuiltinRevision:adoptBuiltinRev}:{}),...(effectiveAt?{effectiveAt}:{})})
+     pageDirty=false
      if(!effectiveAt&&notifyCb.checked&&state.user?.id)window.dispatchEvent(new CustomEvent('notificationschanged',{detail:{uid:state.user.id,sync:true}}))
      toast(t(effectiveAt?'定时生效版本已安排（到期前公开页仍显示现行版本）|Scheduled release saved (live page remains unchanged until effective time)|発効予約を登録しました（発効前は現行版が表示されます）':'页面已发布生效|Page published|ページを公開しました'))
      show(activeSlug)
@@ -4450,6 +4464,7 @@ function publishing(){
        syncEditorInputs()
       }
       adoptBuiltinRev=curRev
+      pageDirty=true
       cancelAdoptBtn.hidden=false
       syncAdoptBanner()
       renderPreview()
@@ -4518,7 +4533,11 @@ function publishing(){
   })
  }
  for(const k of Object.keys(pages)){
-  navBtns[k]=btn(pages[k],()=>show(k),'outline')
+  navBtns[k]=btn(pages[k],()=>{
+   if(k===activeSlug)return
+   if(!confirmLeaveIfUnsaved())return
+   show(k)
+  },'outline')
   nav.append(navBtns[k])
  }
  show('about')
@@ -5148,14 +5167,14 @@ export function admin(key:string,signal?:AbortSignal){
   mediaCacheRefresh=()=>{void mc.refresh()}
   main.append(mc.el)
  }
- if(['auth','storage','media','performance','captcha','site','providers','smtp','access'].includes(key)||key==='links'&&root())main.append(settings(key,key==='media'?mediaCacheRefresh:undefined))
- if(key==='storage')main.append(link(adminPages.pools,'admin/pools','outline'),settings('backup'),backups(signal))
+ if(['auth','storage','media','performance','captcha','site','providers','smtp','access'].includes(key)||key==='links'&&root())main.append(settings(key,key==='media'?mediaCacheRefresh:undefined,signal))
+ if(key==='storage')main.append(link(adminPages.pools,'admin/pools','outline'),settings('backup',undefined,signal),backups(signal))
  if(key==='site'){
  main.append(lazyMount(async ()=>(await lazyChunk(()=>import('./proxy'))).proxyDiagnostics('/admin/diagnose',undefined,saveProxyWarn,signal),signal))
  main.append(officialRepoCards(signal))
  main.append(link(adminPages.pages,'admin/pages','outline'))
  }
- if(key==='pages')main.append(publishing())
+ if(key==='pages')main.append(publishing(signal))
  if(key==='smtp')main.append(smtpPanel(signal))
  return main
 }

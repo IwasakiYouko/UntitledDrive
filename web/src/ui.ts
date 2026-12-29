@@ -250,7 +250,38 @@ export const btn=(label:string,action:Action,cls='',tooltip='')=>{
  }
  return b
 }
-export const go=(path:string)=>{if(location.hash==='#/'+path)state.refresh();else location.hash='/'+path}
+const unsavedGuards=new Set<()=>boolean>()
+export function hasUnsavedChanges():boolean{
+ for(const fn of unsavedGuards){
+  try{if(fn())return true}catch{}
+ }
+ return false
+}
+export function confirmLeaveIfUnsaved():boolean{
+ if(!hasUnsavedChanges())return true
+ return window.confirm(t('当前页面有尚未保存的改动，确定离开吗？未保存的草稿将会丢失。|You have unsaved changes on this page. Leave anyway and discard them?|未保存の変更があります。このまま移動して破棄しますか？'))
+}
+export function registerUnsavedGuard(isDirty:()=>boolean,signal?:AbortSignal){
+ unsavedGuards.add(isDirty)
+ const onBeforeUnload=(e:BeforeUnloadEvent)=>{
+  if(isDirty()){e.preventDefault();e.returnValue=''}
+ }
+ window.addEventListener('beforeunload',onBeforeUnload)
+ const dispose=()=>{
+  unsavedGuards.delete(isDirty)
+  window.removeEventListener('beforeunload',onBeforeUnload)
+ }
+ signal?.addEventListener('abort',dispose,{once:true})
+ return dispose
+}
+export const go=(path:string)=>{
+ if(location.hash==='#/'+path){
+  if(!confirmLeaveIfUnsaved())return
+  state.refresh()
+ }else{
+  location.hash='/'+path
+ }
+}
 export const link=(s:string,path:string,cls='')=>btn(s,()=>go(path),cls)
 export function input(name:string,type='text',value:any=''){
  const e=h('input');e.type=type;e.name=name
