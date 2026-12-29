@@ -9,6 +9,7 @@ import {
   validateDisplayNameInput, lazyChunk, lazyMount, type PageLang, type Child, type Action
 } from './ui'
 
+import {backupDirHint,backupSameDiskNotice,backupSeparationUnknownNotice,backupSeparateFsNotice} from './backup_notices'
 export {adminPages}
 const transfersLabel='远端传输|Remote transfers|リモート転送'
 const openPermissions=(uids:string[],opts?:{subject?:HTMLElement;onDone?:()=>unknown;signal?:AbortSignal})=>lazyChunk(()=>import('./access')).then(m=>m.permissions(uids,opts))
@@ -1339,20 +1340,20 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
   }
   if(bs&&bs.dirReady===false){
    if(values.enabled===true){
-    const dirAlert=h('p','error snapAlert wrap',t('! 定期备份已开启，但独立备份目录当前不可用：|! Scheduled backups are enabled, but the backup directory is unavailable: |! 定期バックアップは有効ですがバックアップ先が利用できません：')+opsMod.backupDirHint(String(bs.dirCode||'')))
+    const dirAlert=h('p','error snapAlert wrap',t('! 定期备份已开启，但独立备份目录当前不可用：|! Scheduled backups are enabled, but the backup directory is unavailable: |! 定期バックアップは有効ですがバックアップ先が利用できません：')+backupDirHint(String(bs.dirCode||'')))
     dirAlert.role='alert'
     topNotices.push(dirAlert)
    }else{
-    const dirWarn=h('p','envNotice wrap',opsMod.backupDirHint(String(bs.dirCode||'')))
+    const dirWarn=h('p','envNotice wrap',backupDirHint(String(bs.dirCode||'')))
     topNotices.push(dirWarn)
    }
   }else if(bs&&bs.sameDisk===true){
-   topNotices.push(h('p','envNotice wrap',opsMod.backupSameDiskNotice(bs)))
+   topNotices.push(h('p','envNotice wrap',backupSameDiskNotice(bs)))
   }
   if(bs&&bs.dirReady===true&&(bs.sameDiskUnknown===true||bs.dirCode==='stat_failed')){
-   topNotices.push(h('p','envNotice wrap',opsMod.backupSeparationUnknownNotice(bs)))
+   topNotices.push(h('p','envNotice wrap',backupSeparationUnknownNotice(bs)))
   }else if(bs&&bs.dirReady===true&&bs.sameDisk!==true&&bs.dirCode==='separate_fs'){
-   topNotices.push(hint(opsMod.backupSeparateFsNotice()))
+   topNotices.push(hint(backupSeparateFsNotice()))
   }
   if(values.enabled===true&&bs){
    const latest=(bs.latest&&typeof bs.latest==='object'?bs.latest:null) as Data|null
@@ -6022,14 +6023,6 @@ export function admin(key:string,signal?:AbortSignal){
      data.risk?.locked||0,data.risk?.credentialAbuse24h||0,jobBacklog,legalUpdates,repoNotice,showChecklist
     ])
     if(!dashLoaded||nextAlertsSig!==lastAlertsSig){
-     const needBackupHints=data.backup===true&&bs&&(bs.dirReady===false||bs.sameDisk===true||(bs.dirReady===true&&(bs.sameDiskUnknown===true||bs.dirCode==='stat_failed')))
-     let opsHints:Pick<typeof import('./operations'),'backupDirHint'|'backupSameDiskNotice'|'backupSeparationUnknownNotice'>|null=null
-     if(needBackupHints){
-      try{
-       opsHints=await lazyChunk(()=>import('./operations'))
-       if(signal?.aborted||ctrl.signal.aborted||mySeq!==dashSeq)return
-      }catch{}
-     }
      lastAlertsSig=nextAlertsSig
      const banners:Child[]=[]
      if(data.backup===false&&!drRiskDismissed){
@@ -6049,7 +6042,7 @@ export function admin(key:string,signal?:AbortSignal){
       const lastMs=Date.parse(String(data.lastBackup?.created||''))
       const latestFailed=latest?.status==='failed'&&(!data.lastBackup||!Number.isFinite(latestMs)||!Number.isFinite(lastMs)||latestMs>=lastMs)
       if(bs.dirReady===false){
-       const dirAlert=h('p','error snapAlert wrap',t('! 定期备份已开启，但独立备份目录当前不可用：|! Scheduled backups are enabled, but the backup directory is unavailable: |! 定期バックアップは有効ですがバックアップ先が利用できません：')+(opsHints?opsHints.backupDirHint(String(bs.dirCode||'')):t('请前往「存储与灾备」查看详情。|Open Storage and recovery for details.|「ストレージと復旧」で詳細を確認してください。')))
+       const dirAlert=h('p','error snapAlert wrap',t('! 定期备份已开启，但独立备份目录当前不可用：|! Scheduled backups are enabled, but the backup directory is unavailable: |! 定期バックアップは有効ですがバックアップ先が利用できません：')+backupDirHint(String(bs.dirCode||'')))
        dirAlert.role='alert'
        banners.push(card(dirAlert,root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
       }
@@ -6065,10 +6058,10 @@ export function admin(key:string,signal?:AbortSignal){
        banners.push(card(h('p','envNotice wrap',notice),root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
       }
       if(bs.sameDisk===true){
-       banners.push(card(h('p','envNotice wrap',opsHints?opsHints.backupSameDiskNotice(bs):t('! 备份目录与程序或存储池位于同一文件系统，请前往「存储与灾备」查看详情。|! Backup directory shares a filesystem with state or a pool; open Storage and recovery for details.|! バックアップ先が同一ファイルシステムにあります。「ストレージと復旧」で詳細を確認してください。'))))
+       banners.push(card(h('p','envNotice wrap',backupSameDiskNotice(bs))))
       }
       if(bs.dirReady===true&&(bs.sameDiskUnknown===true||bs.dirCode==='stat_failed')){
-       banners.push(card(h('p','envNotice wrap',opsHints?opsHints.backupSeparationUnknownNotice(bs):t('! 备份分盘状态未确认，请前往「存储与灾备」并在宿主机核实挂载。|! Backup filesystem separation is unconfirmed; open Storage and recovery and verify host mounts.|! バックアップの分離状態が未確認です。「ストレージと復旧」とホスト側マウントを確認してください。'))))
+       banners.push(card(h('p','envNotice wrap',backupSeparationUnknownNotice(bs))))
       }
      }
      if(proxyWarn){
