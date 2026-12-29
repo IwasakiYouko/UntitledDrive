@@ -1346,6 +1346,7 @@ function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
  noteInput.maxLength=500
  const expiry=revoked?null:buildExpiryPicker(pol,{mode:'edit',currentExpiresAt:r.expiresAt||''})
  const capInput=revoked?null:input('maxDownloads','number',Number(r.maxDownloads||0))
+ if(capInput){capInput.min='0';capInput.max='100000';capInput.step='1'}
  const excl=revoked?null:bindPreviewDirectExclusion((r.kind||'file')==='file',!!r.previewOnly,!!r.direct)
  const pwInput=revoked?null:input('newPassword','password')
  if(pwInput){
@@ -1370,7 +1371,13 @@ function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
     payload.password=pwInput.value
    }
    expiry?.apply(payload)
-   payload.maxDownloads=capInput&&capInput.value!==''?Math.max(0,Number(capInput.value)):0
+   if(capInput&&capInput.value!==''){
+   const n=Number(capInput.value)
+   if(!Number.isSafeInteger(n)||n<0||n>100000)throw Error(t('访问次数上限须为 0（不限）或 1 至 100000 之间的整数|Max downloads must be 0 (unlimited) or an integer between 1 and 100000|ダウンロード上限は 0（無制限）または 1〜100000 の整数で指定してください'))
+   payload.maxDownloads=n
+  }else{
+   payload.maxDownloads=0
+  }
    payload.previewOnly=!!excl?.previewCb.checked
    if(excl?.directCb)payload.direct=!!excl.directCb.checked
   }
@@ -1609,6 +1616,7 @@ export function share(x:Entry,onChanged?:()=>void){
   const noteInput=input('note','text')
   noteInput.maxLength=500
   const capInput=input('maxDownloads','number')
+  capInput.min='0';capInput.max='100000';capInput.step='1'
   const summaryEl=h('p','summaryNote')
   const updateSummary=()=>{
    summaryEl.textContent=describeRuleSummary({
@@ -1630,7 +1638,11 @@ export function share(x:Entry,onChanged?:()=>void){
    const payload:Data={fileId:x.id}
    if(v.password)payload.password=String(v.password)
    if(v.note)payload.note=String(v.note)
-   if(capInput.value!=='')payload.maxDownloads=Math.max(0,Number(capInput.value))
+   if(capInput.value!==''){
+    const n=Number(capInput.value)
+    if(!Number.isSafeInteger(n)||n<0||n>100000)throw Error(t('访问次数上限须为 0（不限）或 1 至 100000 之间的整数|Max downloads must be 0 (unlimited) or an integer between 1 and 100000|ダウンロード上限は 0（無制限）または 1〜100000 の整数で指定してください'))
+    payload.maxDownloads=n
+   }
    payload.previewOnly=!!excl.previewCb.checked
    if(excl.directCb)payload.direct=!!excl.directCb.checked
    expiry.apply(payload)

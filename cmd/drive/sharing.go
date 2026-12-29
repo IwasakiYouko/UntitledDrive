@@ -834,8 +834,8 @@ func (c *request) shares(p []string) any {
 			bad()
 		}
 		capVal := m.n("maxDownloads")
-		if capVal < 0 {
-			bad()
+		if capVal < 0 || capVal > 100000 {
+			fail(400, "invalid", "访问次数上限须为 0（不限）或 1 至 100000 之间的整数")
 		}
 		if pw := m.s("password"); pw != "" {
 			n := utf8.RuneCountInString(pw)
@@ -926,8 +926,8 @@ func (c *request) shares(p []string) any {
 		capVal := cur.n("maxDownloads")
 		if m.has("maxDownloads") {
 			capVal = m.n("maxDownloads")
-			if capVal < 0 {
-				bad()
+			if capVal < 0 || capVal > 100000 {
+				fail(400, "invalid", "访问次数上限须为 0（不限）或 1 至 100000 之间的整数")
 			}
 		}
 		previewVal := cur.b("previewOnly")
