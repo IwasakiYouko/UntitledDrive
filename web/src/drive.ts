@@ -330,6 +330,7 @@ function renameItem(x:Entry,opener?:HTMLElement|null,ctx?:BatchMutationContext){
   }
   if(d.open)d.close()
   refreshAfter()
+  if(state.user?.id)notifSync.broadcastFilesChanged(state.user.id)
   const l=lang()
   const msg=l==='en'?`Renamed "${oldName}" to "${updated.name}".`:l==='ja'?`「${oldName}」を「${updated.name}」に変更しました。`:`已将「${oldName}」重命名为「${updated.name}」。`
   actionToast(msg,'撤销|Undo|元に戻す',async()=>{
@@ -342,6 +343,7 @@ function renameItem(x:Entry,opener?:HTMLElement|null,ctx?:BatchMutationContext){
      expectedVersionId:updated.versionId||''
     },updated.versionId?{'If-Match':'"'+updated.versionId+'"'}:{})
     refreshAfter()
+    if(state.user?.id)notifSync.broadcastFilesChanged(state.user.id)
     toast(l==='en'?`Undid rename; restored "${oldName}".`:l==='ja'?`名前変更を取り消し、「${oldName}」に戻しました。`:`已撤销重命名，已恢复为「${oldName}」。`)
    }catch(err){
     refreshAfter()
@@ -1730,7 +1732,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  type PendingRefresh={reason:string;resync:boolean;targetCursor:string;hasOpaque:boolean;acks:RefreshAckEntry[]}
  let refreshInFlight=false,refreshCtrl:AbortController|null=null,fetchCtrl:AbortController|null=null
  let pendingRefresh:PendingRefresh|null=null
- let refreshTimer=0,refreshRetryTimer=0,refreshErrCount=0,unsatisfiedCursorRetries=0,needsOnlineRefresh=false,needsOnlineRefreshReason='',needsFilterResume=false,needsLoadMoreResume=false,offlineDuringFetch=false,offlineDuringRefresh=false,offlineDuringLoadMore=false,offlineDuringFilter=false
+ let refreshTimer=0,refreshRetryTimer=0,refreshErrCount=0,unsatisfiedCursorRetries=0,needsOnlineRefresh=false,needsOnlineRefreshReason='',inFlightRefreshReason='',needsFilterResume=false,needsLoadMoreResume=false,offlineDuringFetch=false,offlineDuringRefresh=false,offlineDuringLoadMore=false,offlineDuringFilter=false
  let pageCursor='',pageHasMore=false,loadingMore=false,loadMoreErr=''
  let loadMoreCtrl:AbortController|null=null
  let pendingPagerFocus=false,deferPagerFocus=false,pendingBlankFilterRetryFocus=false
@@ -4641,7 +4643,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   abortLoadMore(true)
   resetFilterTail()
   hideStaleNotice()
-  refreshErrCount=0;unsatisfiedCursorRetries=0;needsOnlineRefresh=false;needsOnlineRefreshReason='';offlineDuringFetch=false;offlineDuringRefresh=false
+  refreshErrCount=0;unsatisfiedCursorRetries=0;needsOnlineRefresh=false;needsOnlineRefreshReason='';inFlightRefreshReason='';offlineDuringFetch=false;offlineDuringRefresh=false
   const preFetchAcks=pendingRefresh?pendingRefresh.acks:[]
   pendingRefresh=null
   pageCursor='';pageHasMore=false
@@ -4805,6 +4807,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    return
   }
   refreshInFlight=true
+  inFlightRefreshReason=req.reason
   offlineDuringRefresh=false
   cancelRefreshTimers()
   const preemptedLoadMore=Boolean(loadMoreCtrl||loadingMore)
@@ -5129,6 +5132,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(refreshCtrl===ctrl){
     refreshCtrl=null
     refreshInFlight=false
+    inFlightRefreshReason=''
     offlineDuringRefresh=false
    }
    if(!refreshInFlight&&!signal.aborted&&gen===listGen){
@@ -5178,7 +5182,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    leavingCurrentShare=true
    cancelRefreshTimers()
    fetchCtrl?.abort();fetchCtrl=null;initialLoading=false;offlineDuringFetch=false
-   refreshCtrl?.abort();refreshCtrl=null;refreshInFlight=false;offlineDuringRefresh=false
+   refreshCtrl?.abort();refreshCtrl=null;refreshInFlight=false;inFlightRefreshReason='';offlineDuringRefresh=false
    loadMoreCtrl?.abort();loadMoreCtrl=null;loadingMore=false;offlineDuringLoadMore=false
    filterCtrl?.abort();filterCtrl=null;filterLoading=false;offlineDuringFilter=false
    if(filterTimer){clearTimeout(filterTimer);filterTimer=0}
@@ -5383,6 +5387,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const staleCtrl=refreshCtrl
    refreshCtrl=null
    refreshInFlight=false
+   inFlightRefreshReason=''
    listGen++
    staleCtrl.abort()
    needsOnlineRefresh=true
@@ -5450,7 +5455,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  window.addEventListener('offline',()=>{
   if(signal.aborted)return
   if(fetchCtrl||initialLoading)offlineDuringFetch=true
-  if(refreshCtrl||refreshInFlight)offlineDuringRefresh=true
+  if(refreshCtrl||refreshInFlight){
+   offlineDuringRefresh=true
+   if(fileReasonPriority(inFlightRefreshReason)>fileReasonPriority(needsOnlineRefreshReason))needsOnlineRefreshReason=inFlightRefreshReason
+  }
   if(detailCtrl)offlineDuringDetail=true
   if(loadMoreCtrl||loadingMore)offlineDuringLoadMore=true
   if(filterCtrl||filterLoading)offlineDuringFilter=true
@@ -5476,12 +5484,13 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    fetchCtrl?.abort();fetchCtrl=null;initialLoading=false
   }
   if(refreshCtrl||refreshInFlight||pendingRefresh){
+   if(fileReasonPriority(inFlightRefreshReason)>fileReasonPriority(needsOnlineRefreshReason))needsOnlineRefreshReason=inFlightRefreshReason
    if(pendingRefresh&&fileReasonPriority(pendingRefresh.reason)>fileReasonPriority(needsOnlineRefreshReason))needsOnlineRefreshReason=pendingRefresh.reason
    const dropped=pendingRefresh?.acks||[]
    pendingRefresh=null
    flushAckEntries(dropped,false)
    listGen++
-   refreshCtrl?.abort();refreshCtrl=null;refreshInFlight=false
+   refreshCtrl?.abort();refreshCtrl=null;refreshInFlight=false;inFlightRefreshReason=''
    needsOnlineRefresh=true
    refreshErrCount=0
   }
@@ -5505,6 +5514,17 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  },{signal})
  window.addEventListener('online',retryIfUnmounted,{signal})
  window.addEventListener('pageshow',ev=>{if(ev.persisted)retryIfUnmounted()},{signal})
+ document.addEventListener('visibilitychange',()=>{
+  if(document.hidden||signal.aborted||(typeof navigator!=='undefined'&&navigator.onLine===false))return
+  if((!mountedOnce||!table.isConnected)&&!initialLoading){void fetchFiles();return}
+  if(needsOnlineRefresh&&!refreshInFlight&&!initialLoading){
+   const nextReason=needsOnlineRefreshReason||'change'
+   needsOnlineRefresh=false
+   needsOnlineRefreshReason=''
+   refreshErrCount=0
+   scheduleSilentRefresh({reason:nextReason,resync:true,opaque:true,immediate:true})
+  }
+ },{signal})
  if(home){
  area.ondragover=e=>{
   e.preventDefault()
