@@ -1093,3 +1093,216 @@ func TestPoolFsckCrossPoolPackAndReadonlyRules(t *testing.T) {
 		t.Fatalf("fsck after restoring pack metadata expected 0 failures, got %+v", rep)
 	}
 }
+
+func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	superCookie := seedUserSession(d, "fu-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "fu-u", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	prevProfiles := profiles
+	t.Cleanup(func() { profiles = prevProfiles })
+
+	const (
+		poolRO   = "fu-ro"
+		poolOff  = "fu-off"
+		poolRem  = "fu-rem"
+		roName   = "SecretReadonlyPoolName"
+		offName  = "SecretOfflinePoolName"
+		remName  = "SecretRemotePoolName"
+		remURL   = "https://127.0.0.1:8498/secret-endpoint"
+	)
+	profiles = map[string]profile{
+		"fu-wd": {Driver: "webdav", URL: remURL, User: "u", Secret: "s", Approved: true},
+	}
+	d.addPool(poolRO, roName, 0, 1)
+	d.addPool(poolOff, offName, 0, 1)
+	d.addPool(poolRem, remName, 1<<20, 1)
+	d.rows("update pools set driver='webdav',profile='fu-wd',endpoint_id=$1 where id=$2", profiles["fu-wd"].identity(), poolRem)
+
+	// Create a shared folder to test both GET /files pagination and GET /public/{token}.
+	mkDir := callDrive("POST", "/api/v1/folders", userCookie, strings.NewReader(`{"parentId":"","name":"pub-box"}`), jsonHdr)
+	if mkDir.Code != 200 && mkDir.Code != 201 {
+		t.Fatalf("create folder: %d %s", mkDir.Code, mkDir.Body.String())
+	}
+	dirID := decodeJSON(t, mkDir).s("id")
+
+	uploadPinned := func(pid, name, content string) (fileID, blobID string) {
+		t.Helper()
+		if r := callDrive("PUT", "/api/v1/admin/pool-rules/user/fu-u", superCookie,
+			strings.NewReader(fmt.Sprintf(`{"poolIds":[%q],"allowOverflow":false}`, pid)), jsonHdr); r.Code != 200 {
+			t.Fatalf("pin fu-u to %s: %d %s", pid, r.Code, r.Body.String())
+		}
+		body, ct := multipartBody(t, dirID, name, []byte(content))
+		up := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+		if up.Code != 200 && up.Code != 201 {
+			t.Fatalf("upload %s on %s: %d %s", name, pid, up.Code, up.Body.String())
+		}
+		fid := decodeJSON(t, up).s("id")
+		bid := d.one("select blob from tree where id=$1", fid).s("blob")
+		return fid, bid
+	}
+
+	fDefID, _ := uploadPinned("default", "01-default.txt", "default-content")
+	fROID, _ := uploadPinned(poolRO, "02-readonly.txt", "readonly-content")
+	fRepID, bRep := uploadPinned(poolOff, "03-replicated.txt", "replicated-content")
+	fRemRepID, bRemRep := uploadPinned(poolOff, "04-remote-replica.txt", "remote-replica-content")
+	fUnavailID, _ := uploadPinned(poolOff, "05-unavailable.txt", "unavailable-content")
+
+	// Switch poolRO to readonly: readable files MUST NOT be marked unavailable (POOL-09).
+	if r := callDrive("PATCH", "/api/v1/admin/pools/"+poolRO, superCookie, strings.NewReader(`{"status":"readonly","reason":"audit check"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("set poolRO readonly: %d %s", r.Code, r.Body.String())
+	}
+
+	// Seed verified local replica on default for fRepID, and lagging (queued) remote replica on poolRem for fRemRepID.
+	d.rows("insert into replicas(blob,pool) values($1,'default')", bRep)
+	d.rows("insert into replicas(blob,pool) values($1,$2)", bRemRep, poolRem)
+	d.rows("insert into transfers(pool,object,remote_name,status) values($1,$2,'rem-rep-1','queued')", poolRem, bRemRep)
+
+	// Share folder publicly (LNK-01 / POOL-16).
+	lnkRec := callDrive("POST", "/api/v1/links", userCookie, strings.NewReader(jsonStr(M{"fileId": dirID})), jsonHdr)
+	if lnkRec.Code != 200 && lnkRec.Code != 201 {
+		t.Fatalf("create public link: %d %s", lnkRec.Code, lnkRec.Body.String())
+	}
+	pubTok := decodeJSON(t, lnkRec).s("token")
+
+	assertNoPoolLeak := func(label, raw string) {
+		t.Helper()
+		for _, secret := range []string{poolRO, poolOff, poolRem, roName, offName, remName, remURL, `"pool"`, `"blob"`, `"poolId"`, `"poolName"`} {
+			if strings.Contains(raw, secret) {
+				t.Fatalf("%s leaked internal pool detail %q in body: %s", label, secret, raw)
+			}
+		}
+	}
+
+	// 1. Before outage: all 5 files readable (including readonly poolRO); no unavailable flags or pool leaks.
+	preRec := callDrive("GET", "/api/v1/files?parentId="+dirID+"&limit=10", userCookie, nil, nil)
+	if preRec.Code != 200 {
+		t.Fatalf("pre-outage browse: %d %s", preRec.Code, preRec.Body.String())
+	}
+	assertNoPoolLeak("pre-outage browse", preRec.Body.String())
+	for _, raw := range decodeJSON(t, preRec)["items"].([]any) {
+		it := M(raw.(map[string]any))
+		if it.b("unavailable") {
+			t.Fatalf("healthy/readonly item %s must not be marked unavailable: %v", it.s("name"), it)
+		}
+	}
+
+	// 2. Take poolOff offline by removing its .drive sentinel (preserve bytes to restore cleanly).
+	sentBytes, err := bulk.ReadFile(poolOff + "/.drive")
+	if err != nil {
+		t.Fatalf("read poolOff sentinel: %v", err)
+	}
+	if err := bulk.Remove(poolOff + "/.drive"); err != nil {
+		t.Fatalf("remove poolOff sentinel: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, statErr := bulk.Lstat(poolOff + "/.drive"); os.IsNotExist(statErr) {
+			_ = os.WriteFile(filepath.Join(bulk.Name(), poolOff, ".drive"), sentBytes, 0600)
+		}
+	})
+
+	// Paginate 2 items per page (POOL-16 + FILE-01 cursor pagination unaffected).
+	gotByID := map[string]M{}
+	cursor := ""
+	pages := 0
+	for {
+		pages++
+		if pages > 10 {
+			t.Fatal("pagination loop exceeded bound")
+		}
+		path := "/api/v1/files?parentId=" + dirID + "&limit=2&sort=name&order=asc"
+		if cursor != "" {
+			path += "&cursor=" + cursor
+		}
+		rec := callDrive("GET", path, userCookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("outage browse page %d: %d %s", pages, rec.Code, rec.Body.String())
+		}
+		assertNoPoolLeak(fmt.Sprintf("outage browse page %d", pages), rec.Body.String())
+		res := decodeJSON(t, rec)
+		for _, raw := range res["items"].([]any) {
+			it := M(raw.(map[string]any))
+			gotByID[it.s("id")] = it
+		}
+		if !res.b("hasMore") {
+			break
+		}
+		cursor = res.s("nextCursor")
+		if cursor == "" {
+			t.Fatalf("page %d reported hasMore=true without nextCursor", pages)
+		}
+	}
+	if len(gotByID) != 5 || pages != 3 {
+		t.Fatalf("expected 5 items across 3 pages (2+2+1), got %d items in %d pages", len(gotByID), pages)
+	}
+	if gotByID[fDefID].b("unavailable") {
+		t.Fatalf("default pool file must stay available: %v", gotByID[fDefID])
+	}
+	if gotByID[fROID].b("unavailable") {
+		t.Fatalf("readonly pool file must stay readable (not unavailable): %v", gotByID[fROID])
+	}
+	if gotByID[fRepID].b("unavailable") {
+		t.Fatalf("file with verified local replica on healthy default must stay readable: %v", gotByID[fRepID])
+	}
+	if !gotByID[fRemRepID].b("unavailable") {
+		t.Fatalf("file with only lagging/unconfirmed remote replica must be marked unavailable: %v", gotByID[fRemRepID])
+	}
+	if !gotByID[fUnavailID].b("unavailable") {
+		t.Fatalf("file on offline pool with no replica must be marked unavailable: %v", gotByID[fUnavailID])
+	}
+
+	// File detail, version list, and public share listing all reflect unavailable without leaking pool details.
+	detRec := callDrive("GET", "/api/v1/files/"+fUnavailID, userCookie, nil, nil)
+	if detRec.Code != 200 || !decodeJSON(t, detRec).b("unavailable") {
+		t.Fatalf("detail of unavailable file expected 200 unavailable=true, got %d %s", detRec.Code, detRec.Body.String())
+	}
+	assertNoPoolLeak("file detail", detRec.Body.String())
+
+	verRec := callDrive("GET", "/api/v1/files/"+fUnavailID+"/versions", userCookie, nil, nil)
+	if verRec.Code != 200 {
+		t.Fatalf("versions of unavailable file: %d %s", verRec.Code, verRec.Body.String())
+	}
+	assertNoPoolLeak("file versions", verRec.Body.String())
+	verItems := decodeJSON(t, verRec)["items"].([]any)
+	if len(verItems) == 0 || !M(verItems[0].(map[string]any)).b("unavailable") {
+		t.Fatalf("version row on offline pool expected unavailable=true, got %v", verItems)
+	}
+
+	pubRec := callDrive("GET", "/api/v1/public/"+pubTok, "", nil, nil)
+	if pubRec.Code != 200 {
+		t.Fatalf("public share browse during non-default outage: %d %s", pubRec.Code, pubRec.Body.String())
+	}
+	assertNoPoolLeak("public share browse", pubRec.Body.String())
+	pubByID := map[string]M{}
+	for _, raw := range decodeJSON(t, pubRec)["items"].([]any) {
+		it := M(raw.(map[string]any))
+		pubByID[it.s("id")] = it
+	}
+	if pubByID[fROID].b("unavailable") || pubByID[fRepID].b("unavailable") || !pubByID[fUnavailID].b("unavailable") || !pubByID[fRemRepID].b("unavailable") {
+		t.Fatalf("public share availability mismatch: ro=%v rep=%v remRep=%v unavail=%v",
+			pubByID[fROID].b("unavailable"), pubByID[fRepID].b("unavailable"), pubByID[fRemRepID].b("unavailable"), pubByID[fUnavailID].b("unavailable"))
+	}
+
+	// Metadata rename still works while file content pool is offline (POOL-08).
+	renRec := callDrive("PATCH", "/api/v1/files/"+fUnavailID, userCookie, strings.NewReader(`{"name":"05-unavailable-renamed.txt"}`), jsonHdr)
+	if renRec.Code != 200 {
+		t.Fatalf("rename unavailable file expected 200, got %d %s", renRec.Code, renRec.Body.String())
+	}
+
+	// 3. Confirm remote replica (transfers.status='done') -> fRemRepID becomes readable while fUnavailID remains unavailable.
+	d.rows("update transfers set status='done',updated=now() where pool=$1 and object=$2", poolRem, bRemRep)
+	remDoneDet := callDrive("GET", "/api/v1/files/"+fRemRepID, userCookie, nil, nil)
+	if remDoneDet.Code != 200 || decodeJSON(t, remDoneDet).b("unavailable") {
+		t.Fatalf("confirmed remote replica must clear unavailable flag, got %d %s", remDoneDet.Code, remDoneDet.Body.String())
+	}
+
+	// 4. Restore poolOff sentinel -> fUnavailID immediately recovers to available.
+	if err := os.WriteFile(filepath.Join(bulk.Name(), poolOff, ".drive"), sentBytes, 0600); err != nil {
+		t.Fatalf("restore poolOff sentinel: %v", err)
+	}
+	postDet := callDrive("GET", "/api/v1/files/"+fUnavailID, userCookie, nil, nil)
+	if postDet.Code != 200 || decodeJSON(t, postDet).b("unavailable") {
+		t.Fatalf("restored pool must clear unavailable flag, got %d %s", postDet.Code, postDet.Body.String())
+	}
+}

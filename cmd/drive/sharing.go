@@ -1196,7 +1196,7 @@ func (c *request) public(p []string) any {
 		var items []M
 		if f.s("kind") == "folder" {
 			if q != "" {
-				items = c.rows(`select t.id,t.name,t.kind,coalesce(t.size,0) size,t.updated "updatedAt",t.version_id "versionId",
+				items = c.rows(`select t.id,t.name,t.kind,coalesce(t.size,0) size,t.updated "updatedAt",t.version_id "versionId",t.blob,t.pool,
 					coalesce((
 						select string_agg(a.name,'/' order by p.ord)
 						from unnest(t.ids) with ordinality as p(aid,ord)
@@ -1209,12 +1209,19 @@ func (c *request) public(p []string) any {
 					order by (t.kind='folder') desc, lower(t.name) `+dirOrder+`, t.id `+dirOrder+`
 					limit 500`, target, q)
 			} else {
-				items = c.rows(`select id,name,kind,coalesce(size,0) size,updated "updatedAt",version_id "versionId"
+				items = c.rows(`select id,name,kind,coalesce(size,0) size,updated "updatedAt",version_id "versionId",blob,pool
 					from tree where parent=$1 and not trashed
 					order by (kind='folder') desc, lower(name) `+dirOrder+`, id `+dirOrder, target)
 			}
 		} else {
 			items = []M{}
+		}
+		allRows := make([]M, 0, 1+len(items))
+		allRows = append(allRows, f)
+		allRows = append(allRows, items...)
+		c.db.annotateContentAvailability(allRows, func(m M) bool { return m.s("kind") == "file" })
+		for _, it := range items {
+			clean(it)
 		}
 		out := M{
 			"file":          clean(f),

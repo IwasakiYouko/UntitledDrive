@@ -246,6 +246,168 @@ func (d *db) checkInFlightPool(pid string) {
 	}
 }
 
+type poolReadEntry struct {
+	driver       string
+	sentinelOK   bool
+	readable     bool
+	remoteOnline bool
+}
+
+func localStagingBlobExists(pid, blob string) bool {
+	if bulk == nil || pid == "" || blob == "" {
+		return false
+	}
+	info, err := bulk.Lstat(pid + "/" + blob)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func (d *db) loadPoolReadState() map[string]poolReadEntry {
+	rows := d.rows(`select p.id,p.status,p.driver,p.marker,
+		exists(select 1 from remote_health h where h.endpoint=p.endpoint_id and h.halted) halted,
+		(p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id)) node_ok
+		from pools p`)
+	out := make(map[string]poolReadEntry, len(rows))
+	for _, r := range rows {
+		pid := r.s("id")
+		st := r.s("status")
+		drv := r.s("driver")
+		statusOK := st == "active" || st == "readonly"
+		sentinelOK := bulk != nil && poolSentinelMatches(pid, r.s("marker"))
+		if drv == "local" {
+			mountOK := !localPoolMountLost(pid)
+			out[pid] = poolReadEntry{
+				driver:     drv,
+				sentinelOK: sentinelOK,
+				readable:   statusOK && sentinelOK && mountOK,
+			}
+			continue
+		}
+		remoteOnline := statusOK && sentinelOK && !r.b("halted") && r.b("node_ok") && d.replicaAuthorized(pid, drv)
+		out[pid] = poolReadEntry{
+			driver:       drv,
+			sentinelOK:   sentinelOK,
+			readable:     remoteOnline,
+			remoteOnline: remoteOnline,
+		}
+	}
+	return out
+}
+
+// annotateContentAvailability sets unavailable=true on file/version rows whose content
+// cannot currently be read from their primary pool or any verified healthy replica
+// (POOL-08 / POOL-12 / POOL-16), without leaking pool IDs, names, or addresses and
+// with O(1) fast-path exit when all pools are readable.
+func (d *db) annotateContentAvailability(rows []M, isFileRow func(M) bool) {
+	if len(rows) == 0 {
+		return
+	}
+	states := d.loadPoolReadState()
+	defSt, hasDef := states["default"]
+	if !hasDef || !defSt.readable {
+		for _, m := range rows {
+			if isFileRow(m) {
+				m["unavailable"] = true
+			}
+		}
+		return
+	}
+	allReadable := true
+	for _, st := range states {
+		if !st.readable {
+			allReadable = false
+			break
+		}
+	}
+	if allReadable {
+		return
+	}
+	type candidate struct {
+		idx  int
+		pool string
+		blob string
+	}
+	candidates := make([]candidate, 0)
+	seenBlobs := map[string]bool{}
+	blobIDs := make([]string, 0)
+	for i, m := range rows {
+		if !isFileRow(m) {
+			continue
+		}
+		pid, blob := m.s("pool"), m.s("blob")
+		if pid == "" || blob == "" {
+			continue
+		}
+		st, known := states[pid]
+		if known && st.readable {
+			continue
+		}
+		if known && st.driver != "local" && st.sentinelOK && localStagingBlobExists(pid, blob) {
+			continue
+		}
+		candidates = append(candidates, candidate{idx: i, pool: pid, blob: blob})
+		if !seenBlobs[blob] {
+			seenBlobs[blob] = true
+			blobIDs = append(blobIDs, blob)
+		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	readableReplicas := map[string]map[string]bool{}
+	for _, rep := range d.rows(`select r.blob,r.pool,p.driver,
+		exists(select 1 from transfers t where t.pool=r.pool and t.object=r.blob and t.status='done') remote_done
+		from replicas r
+		join pools p on p.id=r.pool
+		where r.blob in (select jsonb_array_elements_text($1::jsonb))
+		  and p.status in ('active','readonly')
+		  and (
+			r.keep_until is null
+			or r.keep_until>now()
+			or exists(
+				select 1 from blobs b join pools bp on bp.id=b.pool
+				where b.id=r.blob and bp.driver<>'local'
+				  and not exists(select 1 from transfers t where t.pool=b.pool and t.object=b.id and t.status='done')
+			)
+		  )
+		  and not exists(select 1 from remote_health h where h.endpoint=p.endpoint_id and h.halted)
+		  and (p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id))`, jsonStr(blobIDs)) {
+		bID := rep.s("blob")
+		rpid := rep.s("pool")
+		drv := rep.s("driver")
+		rst, ok := states[rpid]
+		if !ok {
+			continue
+		}
+		canRead := false
+		if drv == "local" {
+			canRead = rst.readable
+		} else {
+			canRead = rst.sentinelOK && ((rst.remoteOnline && rep.b("remote_done")) || localStagingBlobExists(rpid, bID))
+		}
+		if !canRead {
+			continue
+		}
+		if readableReplicas[bID] == nil {
+			readableReplicas[bID] = map[string]bool{}
+		}
+		readableReplicas[bID][rpid] = true
+	}
+	for _, cand := range candidates {
+		hasHealthyReplica := false
+		if cand.pool != "default" {
+			for rpid := range readableReplicas[cand.blob] {
+				if rpid != cand.pool {
+					hasHealthyReplica = true
+					break
+				}
+			}
+		}
+		if !hasHealthyReplica {
+			rows[cand.idx]["unavailable"] = true
+		}
+	}
+}
+
 const poolSQL = `select id,name,status,driver,budget,weight,weight_mode "weightMode",(select coalesce(sum(dead),0) from packs where pool=p.id) "deadBytes",coalesce((select reason from remote_health h where h.endpoint=p.endpoint_id and halted),case when p.driver='node' and not exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id) then 'revoked' end) "suspendedReason",(select count(*) from transfers t where t.pool=p.id and t.status='queued') pending,(select count(*) from transfers t where t.pool=p.id and t.status='failed') failed,created "createdAt",
  (select coalesce(sum(size),0) from blobs b where pool=p.id or exists(select from replicas r where r.blob=b.id and r.pool=p.id)) used,
  (select coalesce(sum(size),0) from uploads where pool=p.id and expires>now() and deadline>now()) "uploadReserved",

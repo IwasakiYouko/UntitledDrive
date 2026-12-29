@@ -738,6 +738,11 @@ func (c *request) browse() M {
 			rows = c.rows(visible+where+" order by "+order+",t.id"+suffix, args...)
 		}
 	}
+	if view != "trash" && len(rows) > 0 {
+		c.rows("reset role")
+		c.db.annotateContentAvailability(rows, func(m M) bool { return m.s("kind") == "file" })
+		c.restrictBrowse()
+	}
 	ownedFolders := []string{}
 	rowDeletedBy := make([]string, len(rows))
 	needDeleters := map[string]bool{}
@@ -1256,6 +1261,9 @@ func (c *request) fileDetail(id string) M {
 	kind := f.s("kind")
 	verID := f.s("versionId")
 	blobID := f.s("blob")
+	if kind == "file" {
+		c.db.annotateContentAvailability([]M{f}, func(M) bool { return true })
+	}
 	node := clean(f)
 	if kind != "file" {
 		delete(node, "hash")
@@ -1995,7 +2003,13 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 func (c *request) versions(file, version, op string) any {
 	f := c.node(file, false)
 	if c.method == "GET" {
-		return list(c.rows(`select v.id,v.author,coalesce(nullif(u.display_name,''),u.username,'') "authorName",v.created "createdAt",b.size,b.hash,v.id=$2 "current" from versions v join blobs b on v.blob=b.id left join users u on u.id=v.author where v.file=$1 order by seq desc`, file, f.s("versionId")))
+		vrows := c.rows(`select v.id,v.author,coalesce(nullif(u.display_name,''),u.username,'') "authorName",v.created "createdAt",b.size,b.hash,b.id blob,b.pool,v.id=$2 "current" from versions v join blobs b on v.blob=b.id left join users u on u.id=v.author where v.file=$1 order by seq desc`, file, f.s("versionId"))
+		c.db.annotateContentAvailability(vrows, func(M) bool { return true })
+		for _, vr := range vrows {
+			delete(vr, "blob")
+			delete(vr, "pool")
+		}
+		return list(vrows)
 	}
 	writable(f)
 	v := require(c.one("select blob from versions where file=$1 and id=$2", file, version))

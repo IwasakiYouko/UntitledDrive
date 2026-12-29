@@ -30,6 +30,9 @@ const openMultiDownload=(ids:string[],filename:string,titleLabel:string)=>lazyCh
 const pickFiles=(parent:string)=>{void lazyChunk(()=>import('./upload')).then(m=>m.pick(parent)).catch(fail)}
 const enqueueFiles=(parent:string,batch:File[])=>{void lazyChunk(()=>import('./upload')).then(m=>m.enqueue(parent,batch)).catch(fail)}
 const newFolder='新建文件夹|New folder|新規フォルダ',rename='重命名|Rename|名前変更',restore='还原|Restore|復元',purge='彻底删除|Delete forever|完全に削除',detail='详情|Details|詳細',shareText='分享|Share|共有',move='移动到|Move to|移動先',duplicate='复制到|Copy to|コピー先',activityLabel='活动|Activity|履歴'
+const unavailLabel='暂时不可用|Temporarily unavailable|一時的に利用不可'
+const unavailToast='该文件当前暂时不可用，无法打开、预览或下载，其他文件不受影响。|This file is temporarily unavailable and cannot be opened, previewed, or downloaded; other files are unaffected.|このファイルは現在一時的に利用できないため、開く・プレビュー・ダウンロードはできません（他のファイルには影響しません）。'
+const unavailDetailText='! 该文件内容当前暂时不可用，暂不能打开、预览或下载；其他文件及改名、移动、删除操作不受影响，请稍后重试或联系管理员。|! This file’s content is temporarily unavailable and cannot be opened, previewed, or downloaded. Other files and rename, move, or delete actions remain available; try again later or contact an administrator.|! このファイルの内容は現在一時的に利用できないため、開く・プレビュー・ダウンロードはできません。他のファイルや名前変更・移動・削除は引き続き利用できます。時間をおいて再試行するか管理者へご連絡ください。'
 const readOnlyDirText='当前共享文件夹为只读，无法新建、上传或修改。|This shared folder is read-only; creating, uploading, and modifying are disabled.|この共有フォルダは読み取り専用のため、作成・アップロード・変更はできません。'
 function formatMediaDuration(ms:number):string{
  if(!Number.isFinite(ms)||ms<=0)return ''
@@ -834,10 +837,15 @@ function versions(x:Entry,opener?:HTMLElement|null,onChanged?:()=>void,onCloseFa
   return b
  }
  const verFacts:Data={size:v.size,authorName:v.authorName||v.author||null,createdAt:v.createdAt,hash:v.hash||null}
+ const verUnavail=v.unavailable===true
  const prevBtn=btn('预览|Preview|プレビュー',()=>openPreview({...x,previewVersion:key,previewVersionIsHistorical:!v.current},[]),'outline')
  prevBtn.setAttribute('aria-label',`${t('预览|Preview|プレビュー')} ${vLabel}`)
  const dlBtn=btn(downloadText,()=>download(content(x,'download')+query({versionId:key}),x.name),'outline')
  dlBtn.setAttribute('aria-label',`${t(downloadText)} ${vLabel}`)
+ if(verUnavail){
+  prevBtn.disabled=true;prevBtn.setAttribute('aria-disabled','true');prevBtn.title=t(unavailToast)
+  dlBtn.disabled=true;dlBtn.setAttribute('aria-disabled','true');dlBtn.title=t(unavailToast)
+ }
  const acts:HTMLButtonElement[]=[prevBtn,dlBtn]
  if(v.hash){
   const cpBtn:HTMLButtonElement=btn('复制 SHA-256|Copy SHA-256|SHA-256 をコピー',()=>copyStrict(String(v.hash),'已复制 SHA-256|SHA-256 copied|SHA-256 をコピーしました',false,()=>{if(d.open&&cpBtn.isConnected)cpBtn.focus({preventScroll:true})}),'outline')
@@ -853,6 +861,7 @@ function versions(x:Entry,opener?:HTMLElement|null,onChanged?:()=>void,onCloseFa
  const head=row(
   h('strong','',`#${vNum}`),
   v.current?h('span','stateTag poolTag','✓ '+t('当前版本|Current version|現在のバージョン')):null,
+  verUnavail?h('span','stateTag bad poolTag','! '+t(unavailLabel)):null,
   cmp?h('small','muted wrap',cmp):null
  )
  return card(head,facts(verFacts),row(...acts))
@@ -890,7 +899,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   scheduleSilentRefresh({reason:'version',opaque:true})
   if(inspect&&!pane.hidden&&focus?.id===entryId)renderPane()
  }
- const detailKey=(x:Entry)=>`${x.id}:${x.versionId||''}:${x.updatedAt||''}:${x.parentId||''}:${x.name}:${x.permission||''}:${x.shareRootId||''}:${x.shareCount||0}:${x.shareNote||''}:${x.deletedAt||''}:${x.deletedByName||''}:${x.deletedByOther?1:x.deletedBySelf?2:0}`
+ const detailKey=(x:Entry)=>`${x.id}:${x.versionId||''}:${x.updatedAt||''}:${x.parentId||''}:${x.name}:${x.permission||''}:${x.shareRootId||''}:${x.shareCount||0}:${x.shareNote||''}:${x.deletedAt||''}:${x.deletedByName||''}:${x.deletedByOther?1:x.deletedBySelf?2:0}:${x.unavailable?1:0}`
+ const isUnavailFile=(y:Entry)=>!trash&&y.kind==='file'&&y.unavailable===true
  const clearDetails=()=>{detailGen++;detailCtrl?.abort();detailCtrl=null;detailLoadingKey='';pendingPaneRetry=null;detailCache.clear()}
  const isReadOnlyDir=()=>home&&currentFolder?.permission==='read'
  const isSharedEntry=(y:Entry)=>Boolean((y.permission&&y.permission!=='owner')||y.shareRootId)
@@ -1086,7 +1096,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
       for(const it of (r.items||[])){
        if(snapSeen.has(it.id))continue
        snapSeen.add(it.id)
-       if(it.kind==='file'&&category(it)==='audio'&&(!snapNeedle||it.name.toLowerCase().includes(snapNeedle))){
+       if(it.kind==='file'&&!it.unavailable&&category(it)==='audio'&&(!snapNeedle||it.name.toLowerCase().includes(snapNeedle))){
         added.push(it)
        }
       }
@@ -1102,9 +1112,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  function open(x:Entry){
   if(trash){menu(x);return}
   if(x.kind==='folder'){openFolder(x.id);return}
+  if(isUnavailFile(x)){toast(t(unavailToast),true);return}
   const hasTailAudio=home&&category(x)==='audio'&&(filterText&&filterChecked&&!filterErr?Boolean(filterHasMore&&filterCursor):Boolean(pageHasMore&&pageCursor))
   const folderPlaylist=hasTailAudio?createFolderAudioLoader():undefined
-  openPreview(x,visible.filter(y=>y.kind==='file'),lastEntry=>{
+  openPreview(x,visible.filter(y=>y.kind==='file'&&!isUnavailFile(y)),lastEntry=>{
    if(signal.aborted||document.querySelector('dialog[open]'))return
    const live=visible.find(y=>y.id===lastEntry.id)
    if(live){
@@ -1154,8 +1165,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(trash)return [btn(restore,()=>ask(restore,source,()=>trashRestore(xs))),...(xs.every(y=>!y.permission||y.permission==='owner')?[danger(purge,'purge')]:[])]
  const fav=xs.every(y=>y.favorite),writable=page!=='shared'&&xs.every(canModify)
  const sameScope=xs.every(y=>(y.shareRootId||'')===(xs[0].shareRootId||'')&&(y.ownerId||'')===(xs[0].ownerId||''))
- const out=[btn(one?downloadText:'打包下载|Download ZIP|ZIPダウンロード',()=>{
+ const dlActionBtn=btn(one?downloadText:'打包下载|Download ZIP|ZIPダウンロード',()=>{
   if(one){
+   if(isUnavailFile(x)){toast(t(unavailToast),true);return}
    if(x.kind==='file')download(content(x,'download'),x.name)
    else void openFolderDownload(filePath(x.id)+'/download',x.name+'.zip',x.name)
    return
@@ -1166,7 +1178,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   const zipName=`${xs[0].name} (${xs.length}).zip`
   void openMultiDownload(xs.map(y=>y.id),zipName,source)
- },'',one?'':'打包下载所选项（ZIP 流，不支持断点续传）|Download selected items as ZIP stream (resuming not supported)|選択項目をZIPストリームでダウンロード（再開非対応）')]
+ },'',one?(isUnavailFile(x)?unavailToast:''):'打包下载所选项（ZIP 流，不支持断点续传）|Download selected items as ZIP stream (resuming not supported)|選択項目をZIPストリームでダウンロード（再開非対応）')
+ if((one&&isUnavailFile(x))||(!one&&xs.every(isUnavailFile))){
+  dlActionBtn.disabled=true
+  dlActionBtn.setAttribute('aria-disabled','true')
+ }
+ const out=[dlActionBtn]
  if(one&&isSharedRoot(x)){
  if(x.permission==='write')out.push(btn(sharedTrashLabel,()=>go('trash/'+id(x.id))))
  out.push(btn(leaveShareLabel,()=>ask(leaveShareLabel,leaveShareConfirm(x.name),async()=>{
@@ -1176,7 +1193,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  else await refresh()
  }),'danger'))
  }
- if(one&&more)out.unshift(btn('打开|Open|開く',()=>open(x)))
+ if(one&&more){
+  const openBtn=btn('打开|Open|開く',()=>open(x),'',isUnavailFile(x)?unavailToast:'')
+  if(isUnavailFile(x)){openBtn.disabled=true;openBtn.setAttribute('aria-disabled','true')}
+  out.unshift(openBtn)
+ }
  if(one&&(!x.permission||x.permission==='owner')&&!x.shareRootId){const shareBtn:HTMLButtonElement=btn(shareText,()=>openShare(x,()=>scheduleSilentRefresh({reason:'share',opaque:true}),{opener:shareBtn,onClose:()=>focusEntry(x.id,'name',true)}));out.push(shareBtn)}
  if(one&&writable){const renBtn:HTMLButtonElement=btn(rename,()=>renameItem(x,renBtn));out.push(renBtn)}
  if(writable&&sameScope){const mvBtn:HTMLButtonElement=btn(move,()=>destination(xs,'move',move,mvBtn));out.push(mvBtn)}
@@ -1227,7 +1248,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   :''
  const shMenuNote=!trash&&isSharedEntry(x)&&typeof x.shareNote==='string'&&x.shareNote.trim()?x.shareNote.trim():''
  const shMenuNoteEl=shMenuNote?(()=>{const p=h('p','shareNoteBox wrap');p.append(h('strong','',t('附言：|Note: |メモ：')),document.createTextNode(shMenuNote));return p})():null
- const d=modal(detail,h('strong','wrap',x.name),...(shMenuLine?[h('p','muted wrap',shMenuLine)]:[]),...(shMenuNoteEl?[shMenuNoteEl]:[]),...(locNote?[h('p','muted wrap',t('位置：|Location: |場所：')+locNote)]:[]),...(delNote?[h('p','muted wrap',delNote)]:[]))
+ const unavailMenuEl=isUnavailFile(x)?(()=>{const p=h('p','error snapAlert wrap',t(unavailDetailText));p.role='alert';return p})():null
+ const d=modal(detail,h('strong','wrap',x.name),...(unavailMenuEl?[unavailMenuEl]:[]),...(shMenuLine?[h('p','muted wrap',shMenuLine)]:[]),...(shMenuNoteEl?[shMenuNoteEl]:[]),...(locNote?[h('p','muted wrap',t('位置：|Location: |場所：')+locNote)]:[]),...(delNote?[h('p','muted wrap',delNote)]:[]))
  d.addEventListener('close',()=>{
   if(openedInspector)return
   if(focusAfterClose){focusEntry(x.id,focusAfterClose,true);return}
@@ -1559,10 +1581,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      const vLabel=`#${vNum}${when?' · '+when:''}`
      const cmp=versionCompareSummary(v,curVer)
      const metaText=[`#${vNum}`,size(typeof v.size==='number'?v.size:undefined),vAuthor,when].filter(Boolean).join(' · ')
+     const verUnavail=v.unavailable===true
      const prevBtn=btn('预览|Preview|プレビュー',()=>openPreview({...target,previewVersion:vKey,previewVersionIsHistorical:!v.current},[]),'outline')
      prevBtn.setAttribute('aria-label',`${t('预览|Preview|プレビュー')} ${vLabel}`)
      const dlBtn=btn(downloadText,()=>download(content(target,'download')+query({versionId:vKey}),target.name),'outline')
      dlBtn.setAttribute('aria-label',`${t(downloadText)} ${vLabel}`)
+     if(verUnavail){
+      prevBtn.disabled=true;prevBtn.setAttribute('aria-disabled','true');prevBtn.title=t(unavailToast)
+      dlBtn.disabled=true;dlBtn.setAttribute('aria-disabled','true');dlBtn.title=t(unavailToast)
+     }
      const vActs:HTMLButtonElement[]=[prevBtn,dlBtn]
      if(canWriteVer&&!v.current){
       const rstBtn=btn(restore,()=>ask(restore,versionRestorePrompt(target.name,vNum,when),async()=>{await post(baseVerPath+'/'+id(vKey)+'/restore');onVersionsUpdated(target.id);toast(versionRestoredToast(vNum));notifySpaceAndFilesChanged()},()=>focusInspectorAnchor('versions',target.id)),'outline')
@@ -1572,7 +1599,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
       vActs.push(rstBtn,delBtn)
      }
      verBody.append(h('div','stack detailSubItem',
-      row(v.current?h('span','detailBadge',t('当前|Current|現在')):null,h('small','muted wrap',metaText)),
+      row(v.current?h('span','detailBadge',t('当前|Current|現在')):null,verUnavail?h('span','stateTag bad poolTag','! '+t(unavailLabel)):null,h('small','muted wrap',metaText)),
       cmp?h('small','muted wrap',cmp):null,
       row(...vActs)
      ))
@@ -1608,11 +1635,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }
    extraSections.push(h('section','stack detailSection',actHead,actBody))
   }
+  const targetUnavailable=!trash&&target.kind==='file'&&(enriched?.unavailable===true||target.unavailable===true)
+  const effectiveTarget=targetUnavailable&&!target.unavailable?{...target,unavailable:true}:target
+  const paneUnavailAlert=targetUnavailable?(()=>{const p=h('p','error snapAlert wrap',t(unavailDetailText));p.role='alert';return p})():null
   pane.replaceChildren(
    row(title(detail),btn('×',()=>closeInspector(),'end icon',closeText)),
    h('div','sample',icon(target)),
    h('h3','wrap',target.name),
-   row(...actions([target])),
+   ...(paneUnavailAlert?[paneUnavailAlert]:[]),
+   row(...actions([effectiveTarget])),
    facts(paneFacts),
    ...(hashBlock?[hashBlock]:[]),
    ...extraSections
@@ -1712,20 +1743,22 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const shNote=page==='shared'&&typeof x.shareNote==='string'&&x.shareNote.trim()?x.shareNote.trim():''
   const delPhrase=trashDeleterPhrase(x)
   const shBadge=sharedMarkBadge(x)
+  const unavailFile=isUnavailFile(x)
+  const unavailBadge=unavailFile?h('span','stateTag bad poolTag','! '+t(unavailLabel)):null
   const name=btn('',()=>{
    if(isSelecting()&&(isMobile()||touchMode)){toggleSelection(x,i,'name');return}
    open(x)
-  },'filename');name.title=[x.name,loc,shNote?t('附言：|Note: |メモ：')+shNote:'',delPhrase].filter(Boolean).join(' — ')
+  },'filename');name.title=[x.name,unavailFile?t(unavailLabel):'',loc,shNote?t('附言：|Note: |メモ：')+shNote:'',delPhrase].filter(Boolean).join(' — ')
   if(mobilePicking){
    name.setAttribute('aria-pressed',isSelected?'true':'false')
-   name.setAttribute('aria-label',x.name+(loc?' · '+loc:'')+(shNote?' · '+t('附言：|Note: |メモ：')+shNote:'')+(delPhrase?' · '+delPhrase:'')+' · '+t(isSelected?'已选中，点按取消选择|Selected, tap to deselect|選択中、タップで解除':'未选中，点按选择|Not selected, tap to select|未選択、タップで選択'))
+   name.setAttribute('aria-label',x.name+(unavailFile?' · '+t(unavailLabel):'')+(loc?' · '+loc:'')+(shNote?' · '+t('附言：|Note: |メモ：')+shNote:'')+(delPhrase?' · '+delPhrase:'')+' · '+t(isSelected?'已选中，点按取消选择|Selected, tap to deselect|選択中、タップで解除':'未选中，点按选择|Not selected, tap to select|未選択、タップで選択'))
   }
   const pathMeta=loc?h('small','muted ellipsis entryPath',h('span','srOnly',t('位置：|Location: |場所：')),loc):null
   const noteMeta=shNote?h('small','muted ellipsis shareNoteLine',t('附言：|Note: |メモ：')+shNote):null
   const gridDeleter=delPhrase?(()=>{const tag=h('span','sharedMark trashDeleterTag',delPhrase);tag.title=delPhrase;return h('small','trashDeleterGrid',tag)})():null
   const mobDel=delPhrase?h('span','sharedMark trashDeleterMob',delPhrase):null
   const mobileMeta=h('small','mobile muted',isSelected?h('span','selectChip','✓ '+t('已选|Selected|選択中')):null,mobDel,caption)
-  const nameLine=shBadge?h('span','nameLine',h('span','ellipsis',(x.favorite?'★ ':'')+x.name),shBadge):h('span','ellipsis',(x.favorite?'★ ':'')+x.name)
+  const nameLine=(shBadge||unavailBadge)?h('span','nameLine',h('span','ellipsis',(x.favorite?'★ ':'')+x.name),unavailBadge,shBadge):h('span','ellipsis',(x.favorite?'★ ':'')+x.name)
   const srSelected=isSelected&&!mobilePicking?h('span','srOnly',' · '+t('已选中|Selected|選択中')):null
   name.append(nameLine,...(srSelected?[srSelected]:[]),...(pathMeta?[pathMeta]:[]),...(noteMeta?[noteMeta]:[]),...(gridDeleter?[gridDeleter]:[]),mobileMeta)
   const moreBtn=btn('•••',()=>menu(x,moreBtn),'icon rowAction',detail)

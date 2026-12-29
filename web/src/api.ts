@@ -28,6 +28,7 @@ export interface Entry extends Data {
   ownerName?:string; sharedAt?:string; shareId?:string; shareNote?:string
   shareCount?:number; inheritedShare?:boolean; activeLinkCount?:number; sharedWithMe?:boolean; shareScope?:'root'|'inherited'
   mediaInfo?:MediaInfo
+  unavailable?:boolean
   conflictCopy?:boolean; conflictOriginalName?:string; conflictOriginalId?:string
 }
 export interface CopyJobSummary {

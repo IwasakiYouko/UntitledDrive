@@ -2375,9 +2375,12 @@ export function publicView(token:string){
    const metaLine=hint(metaParts.join(' · '))
    metaLine.classList.add('wrap')
    const entries=all.map(x=>{
+    const isUnavail=x.kind==='file'&&x.unavailable===true
+    const unavailHint=t('该文件当前暂时不可用，无法打开、预览或下载。|This file is temporarily unavailable and cannot be opened, previewed, or downloaded.|このファイルは現在一時的に利用できないため、開く・プレビュー・ダウンロードはできません。')
     const openBtn=btn((x.kind==='folder'?'▰ ':'')+x.name,()=>{
+     if(isUnavail){toast(unavailHint,true);return}
      if(x.kind==='folder'){searchQuery='';void browse(x.id,[...stack,parent],'heading');return}
-     preview(x,all.filter(y=>y.kind==='file'),key,r.previewOnly,()=>void browse(parent,[...stack],'heading'),offInfo,{
+     preview(x,all.filter(y=>y.kind==='file'&&y.unavailable!==true),key,r.previewOnly,()=>void browse(parent,[...stack],'heading'),offInfo,{
       onExit:last=>{
        for(const el of box.querySelectorAll<HTMLButtonElement>('[data-pub-entry-id]')){
         if(el.dataset.pubEntryId===last.id){el.scrollIntoView({block:'nearest'});el.focus({preventScroll:true});return}
@@ -2386,14 +2389,25 @@ export function publicView(token:string){
      })
     })
     openBtn.dataset.pubEntryId=x.id
+    if(isUnavail){
+     openBtn.disabled=true
+     openBtn.setAttribute('aria-disabled','true')
+     openBtn.title=unavailHint
+    }
+    const unavailTag=isUnavail?h('span','stateTag bad poolTag','! '+t('暂时不可用|Temporarily unavailable|一時的に利用不可')):null
     const sizeTag=x.kind==='file'&&typeof x.size==='number'?h('small','muted',size(x.size)):null
     const pathTag=searchQuery&&x.path?h('small','muted wrap','/'+String(x.path)):null
     const dlBtn=!r.previewOnly?(()=>{
      const b=btn(downloadText,()=>x.kind==='folder'?void downloadFolderBundle(key+'/download'+query({fileId:x.id}),x.name+'.zip',x.name):download(base+key+'/download'+query({fileId:x.id}),x.name),'end outline',x.kind==='folder'?'打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）':'')
-     b.setAttribute('aria-label',`${t(x.kind==='folder'?'打包下载|Download folder (.zip)|フォルダをZIPダウンロード':downloadText)}：${x.name}`)
+     b.setAttribute('aria-label',`${t(x.kind==='folder'?'打包下载|Download folder (.zip)|フォルダをZIPダウンロード':downloadText)}：${x.name}${isUnavail?'（'+t('暂时不可用|Temporarily unavailable|一時的に利用不可')+'）':''}`)
+     if(isUnavail){
+      b.disabled=true
+      b.setAttribute('aria-disabled','true')
+      b.title=unavailHint
+     }
      return b
     })():null
-    return row(openBtn,sizeTag,pathTag,dlBtn)
+    return row(openBtn,unavailTag,sizeTag,pathTag,dlBtn)
    })
    const goBack=()=>{
     searchQuery=''
