@@ -43,7 +43,7 @@ func (d *db) optionalSettings(s string) M {
 	return v
 }
 
-const userFields = `id,username,display_name "displayName",role,status,email,verified,quota,coalesce(pool,'') "poolId",preferences,link_policy "linkPolicyOverride",totp<>'' totp,avatar_id<>'' "hasAvatar",case when avatar_id<>'' then '/api/v1/users/'||id||'/avatar?v='||avatar_id else '' end "avatarUrl",accepted_terms_version "acceptedTermsVersion",accepted_terms_at "acceptedTermsAt",accepted_terms_lang "acceptedTermsLang",created "createdAt",(select coalesce(sum(b.size),0) from files f join versions v on v.file=f.id join blobs b on v.blob=b.id where f.owner=users.id) used`
+const userFields = `id,username,display_name "displayName",role,status,email,verified,quota,coalesce(pool,'') "poolId",preferences,link_policy "linkPolicyOverride",password<>'' "hasPassword",totp<>'' totp,avatar_id<>'' "hasAvatar",case when avatar_id<>'' then '/api/v1/users/'||id||'/avatar?v='||avatar_id else '' end "avatarUrl",accepted_terms_version "acceptedTermsVersion",accepted_terms_at "acceptedTermsAt",accepted_terms_lang "acceptedTermsLang",created "createdAt",(select coalesce(sum(b.size),0) from files f join versions v on v.file=f.id join blobs b on v.blob=b.id where f.owner=users.id) used`
 
 func (d *db) user(uid string) M {
 	return require(d.one("select "+userFields+" from users where id=$1", uid))
@@ -1363,21 +1363,29 @@ func (c *request) auth() any {
 		c.rows("update users set display_name=coalesce(nullif($2,''),display_name),preferences=preferences||$3::jsonb where id=$1", c.uid, m.s("displayName"), jsonStr(prefs))
 		return sanitizeSelfUser(c.user(c.uid))
 	case "POST /me/password":
-		a := c.getAttempt(c.uid)
-		if time.Now().Before(a.next) {
-			fail(429, "locked", "密码验证暂时锁定，请稍后再试")
-		}
-		limit("password", 16)
-		curPwd := m.s("password")
+		curRow := c.one("select password,email from users where id=$1", c.uid)
+		isFirstSet := curRow != nil && curRow.s("password") == ""
 		newPwd := m.s("newPassword")
-		curRow := c.one("select password from users where id=$1", c.uid)
-		if curRow == nil || !verify(curPwd, curRow.s("password")) {
-			c.failedLogin(c.uid, c.uid)
-			fail(403, "invalid_password", "当前密码错误")
-		}
-		c.rows("delete from login_attempts where subject=$1", c.uid)
-		if newPwd == curPwd {
-			fail(400, "password_same", "新密码不能与当前密码相同")
+		if isFirstSet {
+			c.recent()
+			if strings.TrimSpace(curRow.s("email")) == "" {
+				fail(400, "email_required", "请先为账号添加邮箱后再设置密码")
+			}
+		} else {
+			a := c.getAttempt(c.uid)
+			if time.Now().Before(a.next) {
+				fail(429, "locked", "密码验证暂时锁定，请稍后再试")
+			}
+			limit("password", 16)
+			curPwd := m.s("password")
+			if curRow == nil || !verify(curPwd, curRow.s("password")) {
+				c.failedLogin(c.uid, c.uid)
+				fail(403, "invalid_password", "当前密码错误")
+			}
+			c.rows("delete from login_attempts where subject=$1", c.uid)
+			if newPwd == curPwd {
+				fail(400, "password_same", "新密码不能与当前密码相同")
+			}
 		}
 		u := c.user(c.uid)
 		hashed := password(newPwd, u)
@@ -1404,15 +1412,28 @@ func (c *request) auth() any {
 		c.set("drive", newTok, rotAge)
 		c.sid = newSID
 		c.queueEvictOtherSessions(c.uid, newSID, "auth_changed")
-		c.audit("password-change", c.uid)
-		c.notify(c.uid, "账号密码已修改，其他登录设备已全部下线")
+		if isFirstSet {
+			c.audit("password-set", c.uid)
+			c.notify(c.uid, "已为账号设置本地密码，现在可使用邮箱和密码登录；其他登录设备已全部下线")
+		} else {
+			c.audit("password-change", c.uid)
+			c.notify(c.uid, "账号密码已修改，其他登录设备已全部下线")
+		}
 		return nil
 	case "POST /reauth":
-		c.checkPassword(m.s("password"))
+		uReauth := c.one("select password,totp from users where id=$1", c.uid)
 		var usedRecovery bool
 		var remaining int64
-		if c.user(c.uid).b("totp") {
+		if uReauth != nil && uReauth.s("password") == "" {
+			if uReauth.s("totp") == "" {
+				fail(403, "reauth_method_required", "当前账号尚未设置本地密码或二次验证，请重新登录第三方账号以刷新近期身份验证")
+			}
 			usedRecovery, remaining = c.second(c.uid, m.s("code"))
+		} else {
+			c.checkPassword(m.s("password"))
+			if uReauth != nil && uReauth.s("totp") != "" {
+				usedRecovery, remaining = c.second(c.uid, m.s("code"))
+			}
 		}
 		c.rows("update sessions set renewed=now() where id=$1", c.sid)
 		if usedRecovery {

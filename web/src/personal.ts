@@ -16,6 +16,15 @@ const session='登录设备|Sessions|セッション',security='二次验证|Two
 let activeReauth:HTMLDialogElement|null=null
 export function reauth(){
  if(activeReauth?.open)return
+ const noPwd=state.user?.hasPassword===false
+ if(noPwd&&!state.user?.totp){
+  const d=modal(reauthLabel,
+   h('p','envNotice wrap',t('当前账号尚未设置本地密码或二次验证。如需刷新 10 分钟近期身份验证窗口，请重新使用第三方账号登录；若需要设置本地密码，请先确认账号已添加邮箱后再操作。|This account does not have a local password or two-step verification yet. Sign in again with your linked third-party account to refresh the 10-minute verification window.|このアカウントにはローカルパスワードも二段階認証も未設定です。10分間の本人確認を更新するには、連携済みの外部アカウントで再ログインしてください。'))
+  )
+  activeReauth=d
+  d.addEventListener('close',()=>{if(activeReauth===d)activeReauth=null},{once:true})
+  return
+ }
  const d=modal(reauthLabel,form(reauthLabel,async v=>{
   await post('/reauth',v)
   if(state.user){
@@ -33,7 +42,7 @@ export function reauth(){
   d.close()
   window.dispatchEvent(new CustomEvent('reauthdone'))
   toast(t('身份验证已通过（10 分钟内有效），可继续当前操作。|Identity verified (valid for 10 minutes). You can continue your action.|本人確認が完了しました（10分間有効）。操作を続行してください。'))
- },password(),state.user?.totp&&itemField('code','text','',true)))
+ },!noPwd&&password(),(noPwd||state.user?.totp)&&field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',input('code'),true)))
  activeReauth=d
  d.addEventListener('close',()=>{if(activeReauth===d)activeReauth=null},{once:true})
 }
@@ -1587,16 +1596,42 @@ export function account(page:string,signal?:AbortSignal){
    ?(policyRequired?disableLockedBtn:btn('关闭验证|Disable|無効化',()=>confirmDisableTotp(user),'danger'))
    :btn(policyRequired?'立即开启二次验证|Enable two-step verification|今すぐ二段階認証を有効化':'开启验证|Enable|有効化',()=>enroll(signal),'primary')
  )
- const pwForm:HTMLFormElement=form('修改密码|Change password|パスワード変更',async v=>{
-  if(v.newPassword!==v.confirmPassword)throw Error(t('两次输入的新密码不一致|New passwords do not match|新しいパスワードが一致しません'))
-  if(v.newPassword===v.password)throw Error(t('新密码不能与当前密码相同|New password must differ from current password|新しいパスワードは現在のパスワードと異なるものを指定してください'))
-  await notifSync.withSessionRotation(()=>post('/me/password',{password:v.password,newPassword:v.newPassword}))
-  pwForm.reset()
-  toast(t('密码已修改，当前会话已刷新并保留，其他登录设备已全部下线。|Password changed. Your current session was refreshed and kept; all other devices were signed out.|パスワードを変更しました。現在のセッションは更新して維持され、他の端末はすべてログアウトしました。'))
-  await refresh()
- },password(),field('新密码|New password|新しいパスワード',input('newPassword','password'),true),field('确认新密码|Confirm new password|新しいパスワード（確認）',input('confirmPassword','password'),true))
+ const passwordBlock:Child=user.hasPassword===false
+  ?(!user.email
+   ?div(
+    h('p','envNotice wrap',t('当前账号尚未设置本地密码，且未绑定邮箱。请先添加并验证邮箱，再设置本地密码（设置后可使用邮箱 + 密码登录）；若站点未开启邮件服务，请联系管理员在后台设置邮箱并签发一次性设密链接。|This account has no local password or email yet. Add and verify an email address first before setting a local password (so you can sign in with email and password). If email service is disabled, ask an administrator to set your email and issue a one-time setup link.|ローカルパスワードとメールアドレスが未設定です。先にメールアドレスを追加・確認してからローカルパスワードを設定してください（メールサービスが無効な場合は管理者へ依頼してください）。')),
+    row(btn('添加 / 验证邮箱|Add / verify email|メールを追加・確認',()=>{saveVerifyReturn('settings');go('verify')},'primary'))
+   )
+   :(()=>{
+    const setPwForm:HTMLFormElement=form('设置本地密码|Set local password|ローカルパスワードを設定',async v=>{
+     if(v.newPassword!==v.confirmPassword)throw Error(t('两次输入的新密码不一致|New passwords do not match|新しいパスワードが一致しません'))
+     await notifSync.withSessionRotation(()=>post('/me/password',{newPassword:v.newPassword}))
+     setPwForm.reset()
+     user.hasPassword=true
+     toast(t('本地密码已设置，现在可使用邮箱和密码登录；其他登录设备已全部下线。|Local password set. You can now sign in with email and password; all other devices were signed out.|ローカルパスワードを設定しました。メールとパスワードでログインでき、他の端末はすべてログアウトしました。'))
+     await refresh()
+    },field('新密码|New password|新しいパスワード',input('newPassword','password'),true),field('确认新密码|Confirm new password|新しいパスワード（確認）',input('confirmPassword','password'),true))
+    return div(
+     hint('当前账号尚未设置本地密码。完成 10 分钟内近期身份验证后即可为账号设置密码，设置后可使用邮箱 + 密码登录，当前会话保留、其他设备会全部下线。|This account does not have a local password yet. With recent authentication (within 10 minutes), you can set a password to sign in with email and password; your current session is kept and other devices are signed out.|ローカルパスワードは未設定です。10分以内の本人確認が有効な状態でパスワードを設定するとメール＋パスワードでログイン可能になり、現在のセッション以外はログアウトされます。'),
+     setPwForm
+    )
+   })())
+  :(()=>{
+   const pwForm:HTMLFormElement=form('修改密码|Change password|パスワード変更',async v=>{
+    if(v.newPassword!==v.confirmPassword)throw Error(t('两次输入的新密码不一致|New passwords do not match|新しいパスワードが一致しません'))
+    if(v.newPassword===v.password)throw Error(t('新密码不能与当前密码相同|New password must differ from current password|新しいパスワードは現在のパスワードと異なるものを指定してください'))
+    await notifSync.withSessionRotation(()=>post('/me/password',{password:v.password,newPassword:v.newPassword}))
+    pwForm.reset()
+    toast(t('密码已修改，当前会话已刷新并保留，其他登录设备已全部下线。|Password changed. Your current session was refreshed and kept; all other devices were signed out.|パスワードを変更しました。現在のセッションは更新して維持され、他の端末はすべてログアウトしました。'))
+    await refresh()
+   },password(),field('新密码|New password|新しいパスワード',input('newPassword','password'),true),field('确认新密码|Confirm new password|新しいパスワード（確認）',input('confirmPassword','password'),true))
+   return div(
+    hint('修改密码后，当前会话将换发新凭证并保持登录，其他设备的会话会全部下线。|Changing your password rotates your current session and signs out all other devices.|パスワード変更後、現在のセッションは新しい認証情報で維持され、他の端末はすべてログアウトします。'),
+    pwForm
+   )
+  })()
  box.append(card(appearance(),avatarBox,form(save,async v=>{await patch('/me',v);Object.assign(user,v);await refresh()},itemField('displayName','text',user.displayName||user.username,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),h('span','wrap',formatTermsConsent(user)),link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
- card(row(title(security),totpStatusBadge),totpPolicyNotice,totpInfo,totpButtons,hint('修改密码后，当前会话将换发新凭证并保持登录，其他设备的会话会全部下线。|Changing your password rotates your current session and signs out all other devices.|パスワード変更後、現在のセッションは新しい認証情報で維持され、他の端末はすべてログアウトします。'),pwForm),
+ card(row(title(security),totpStatusBadge),totpPolicyNotice,totpInfo,totpButtons,passwordBlock),
  card(title(session),sessionsGeo,btn('退出其他设备|Sign out other devices|他の端末からログアウト',()=>kick('others')),sessions))
  if(user.role==='user'){
  const providers=div()
