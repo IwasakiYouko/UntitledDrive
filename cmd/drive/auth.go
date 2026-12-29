@@ -1322,23 +1322,49 @@ func (c *request) auth() any {
 		}
 		return res
 	case "POST /login/totp":
-		x := require(c.one("delete from challenges where digest=$1 and purpose='totp' and expires>now() returning subject,payload", digest(m.s("challengeId"))))
-		usedRecovery, remaining := c.second(x.s("subject"), m.s("code"))
+		chDigest := digest(m.s("challengeId"))
+		x := c.one("select subject,payload from challenges where digest=$1 and purpose='totp' and expires>now()", chDigest)
+		if x == nil {
+			fail(410, "totp_challenge_expired", "二次验证已过期或已作废，请重新登录")
+		}
+		uid := x.s("subject")
+		failKey := "totp-ch:" + chDigest
+		usedRecovery, remaining, ok := c.trySecond(uid, m.s("code"))
+		if !ok {
+			count := c.getAttempt(failKey).count + 1
+			if count >= 5 {
+				c.rows("delete from challenges where digest=$1 and purpose='totp'", chDigest)
+				c.rows("delete from login_attempts where subject=$1", failKey)
+				c.failedLogin(uid, uid)
+				fail(403, "totp_challenge_invalidated", "二次验证连续错误 5 次，本次登录已作废，请重新输入第一因素登录")
+			}
+			nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+			untilStr := time.Now().Add(5 * time.Minute).UTC().Format(time.RFC3339Nano)
+			c.rows("insert into login_attempts(subject,failures,until_at,next_at) values($1,$2,$3,$4) on conflict(subject) do update set failures=excluded.failures,until_at=excluded.until_at,next_at=excluded.next_at",
+				failKey, count, untilStr, nowStr)
+			c.rows("COMMIT")
+			rem := 5 - count
+			failExtra(403, "forbidden", fmt.Sprintf("验证码错误，本次登录还可重试 %d 次", rem), M{"attemptsRemaining": rem})
+		}
+		if c.one("delete from challenges where digest=$1 and purpose='totp' and expires>now() returning subject", chDigest) == nil {
+			fail(410, "totp_challenge_expired", "二次验证已过期或已作废，请重新登录")
+		}
+		c.rows("delete from login_attempts where subject=$1", failKey)
 		rawPayload := fallback(x.s("payload"), "password")
 		remember := true
 		if strings.HasSuffix(rawPayload, "|session") {
 			remember = false
 			rawPayload = fallback(strings.TrimSuffix(rawPayload, "|session"), "password")
 		}
-		u := c.startSessionWithRemember(x.s("subject"), rawPayload, true, remember)
+		u := c.startSessionWithRemember(uid, rawPayload, true, remember)
 		u["recoveryCodesRemaining"] = remaining
 		if usedRecovery {
 			u["recoveryUsed"] = true
-			c.audit("totp-recovery-use", x.s("subject"))
+			c.audit("totp-recovery-use", uid)
 			if remaining < 3 {
-				c.notify(x.s("subject"), fmt.Sprintf("登录时使用了一次性恢复码，当前仅剩 %d 个，请尽快在个人设置中重新生成", remaining))
+				c.notify(uid, fmt.Sprintf("登录时使用了一次性恢复码，当前仅剩 %d 个，请尽快在个人设置中重新生成", remaining))
 			} else {
-				c.notify(x.s("subject"), fmt.Sprintf("登录时使用了一次性恢复码，当前剩余 %d 个", remaining))
+				c.notify(uid, fmt.Sprintf("登录时使用了一次性恢复码，当前剩余 %d 个", remaining))
 			}
 		}
 		return u
@@ -1593,18 +1619,51 @@ func (c *request) auth() any {
 			conflict()
 		}
 		secret := id()[:32]
-		c.rows("insert into challenges values($1,'enroll',$2,$3,now()+interval '10 minutes') on conflict(digest) do update set payload=excluded.payload,expires=excluded.expires", digest(c.sid), c.uid, seal(secret))
+		enrollDigest := digest(c.sid)
+		c.rows("insert into challenges values($1,'enroll',$2,$3,now()+interval '10 minutes') on conflict(digest) do update set payload=excluded.payload,expires=excluded.expires", enrollDigest, c.uid, seal(secret))
+		c.rows("delete from login_attempts where subject=$1", "totp-enroll:"+enrollDigest)
 		return M{
 			"secret": secret,
 			"uri":    "otpauth://totp/UntitledDrive:" + url.PathEscape(u.s("username")) + "?secret=" + secret + "&issuer=UntitledDrive&algorithm=SHA1&digits=6&period=30",
 		}
 	case "POST /totp/confirm":
 		c.recent()
-		if c.user(c.uid).b("totp") {
+		u := c.user(c.uid)
+		if u.b("totp") {
 			conflict()
 		}
-		x := require(c.one("delete from challenges where digest=$1 and purpose='enroll' and expires>now() returning payload", digest(c.sid)))
-		step := totp(unseal(x.s("payload")), strings.TrimSpace(m.s("code")))
+		enrollDigest := digest(c.sid)
+		x := require(c.one("select payload from challenges where digest=$1 and purpose='enroll' and expires>now()", enrollDigest))
+		oldSecret := unseal(x.s("payload"))
+		failKey := "totp-enroll:" + enrollDigest
+		step, ok := verifyTotpCode(oldSecret, strings.TrimSpace(m.s("code")))
+		if !ok {
+			count := c.getAttempt(failKey).count + 1
+			if count >= 5 {
+				newSecret := id()[:32]
+				for newSecret == oldSecret {
+					newSecret = id()[:32]
+				}
+				c.rows("update challenges set payload=$2,expires=now()+interval '10 minutes' where digest=$1 and purpose='enroll'", enrollDigest, seal(newSecret))
+				c.rows("delete from login_attempts where subject=$1", failKey)
+				c.rows("COMMIT")
+				newURI := "otpauth://totp/UntitledDrive:" + url.PathEscape(u.s("username")) + "?secret=" + newSecret + "&issuer=UntitledDrive&algorithm=SHA1&digits=6&period=30"
+				failExtra(403, "totp_secret_regenerated", "验证码连续错误 5 次，已重新生成新的绑定密钥，请重新添加验证器后再试", M{
+					"secret":      newSecret,
+					"uri":         newURI,
+					"regenerated": true,
+				})
+			}
+			nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+			untilStr := time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339Nano)
+			c.rows("insert into login_attempts(subject,failures,until_at,next_at) values($1,$2,$3,$4) on conflict(subject) do update set failures=excluded.failures,until_at=excluded.until_at,next_at=excluded.next_at",
+				failKey, count, untilStr, nowStr)
+			c.rows("COMMIT")
+			rem := 5 - count
+			failExtra(403, "forbidden", fmt.Sprintf("验证码错误，再错 %d 次将重新生成密钥", rem), M{"attemptsRemaining": rem})
+		}
+		require(c.one("delete from challenges where digest=$1 and purpose='enroll' and expires>now() returning payload", enrollDigest))
+		c.rows("delete from login_attempts where subject=$1", failKey)
 		codes, hashes := generateRecoveryCodes()
 		c.rows("update users set totp=$2,last_step=$3,recovery=$4 where id=$1", c.uid, x.s("payload"), step, jsonStr(hashes))
 		wasSetup := c.one("delete from challenges where digest=$1 and purpose='totp-setup' returning subject", totpSetupDigest(c.sid)) != nil
@@ -1779,11 +1838,11 @@ func (c *request) resetPassword(uid, p string) {
 	c.audit("password-reset", uid)
 	c.notify(uid, "账号密码已重置，所有登录设备均已下线")
 }
-func totp(secret, code string) int64 {
+func verifyTotpCode(secret, code string) (int64, bool) {
 	limit("otp", 12)
 	key, e := base32.StdEncoding.DecodeString(secret)
 	if e != nil || len(key) == 0 {
-		deny()
+		return 0, false
 	}
 	for i := int64(-1); i <= 1; i++ {
 		t := time.Now().Unix()/30 + i
@@ -1792,11 +1851,17 @@ func totp(secret, code string) int64 {
 		s := h.Sum(nil)
 		n := binary.BigEndian.Uint32(s[s[19]&15:]) & 0x7fffffff
 		if hmac.Equal([]byte(code), []byte(fmt.Sprintf("%06d", n%1000000))) {
-			return t
+			return t, true
 		}
 	}
-	deny()
-	return 0
+	return 0, false
+}
+func totp(secret, code string) int64 {
+	step, ok := verifyTotpCode(secret, code)
+	if !ok {
+		deny()
+	}
+	return step
 }
 func (d *db) recoveryCodesRemaining(uid string) int64 {
 	return d.one("select case when totp<>'' then jsonb_array_length(recovery) else 0 end n from users where id=$1", uid).n("n")
@@ -1828,9 +1893,12 @@ func generateRecoveryCodes() ([]string, []string) {
 	}
 	return codes, hashes
 }
-func (c *request) second(uid, code string) (bool, int64) {
+func (c *request) trySecond(uid, code string) (bool, int64, bool) {
 	trimmed := strings.TrimSpace(code)
 	x := c.one("select totp from users where id=$1", uid)
+	if x == nil || x.s("totp") == "" {
+		return false, 0, false
+	}
 	if len(trimmed) > 6 {
 		limit("recovery", 10)
 		norm := normalizeRecoveryCode(trimmed)
@@ -1839,13 +1907,23 @@ func (c *request) second(uid, code string) (bool, int64) {
 			row = c.one("update users set recovery=recovery-$2::text where id=$1 and totp<>'' and recovery ? $2 returning jsonb_array_length(recovery) remaining", uid, digest(trimmed))
 		}
 		if row == nil {
-			deny()
+			return false, 0, false
 		}
-		return true, row.n("remaining")
+		return true, row.n("remaining"), true
 	}
-	step := totp(unseal(x.s("totp")), trimmed)
+	step, ok := verifyTotpCode(unseal(x.s("totp")), trimmed)
+	if !ok {
+		return false, 0, false
+	}
 	if c.one("update users set last_step=$2 where id=$1 and last_step<$2 returning id", uid, step) == nil {
+		return false, 0, false
+	}
+	return false, c.recoveryCodesRemaining(uid), true
+}
+func (c *request) second(uid, code string) (bool, int64) {
+	usedRecovery, remaining, ok := c.trySecond(uid, code)
+	if !ok {
 		deny()
 	}
-	return false, c.recoveryCodesRemaining(uid)
+	return usedRecovery, remaining
 }

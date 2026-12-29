@@ -111,7 +111,17 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   const codeInput=input('code')
   codeInput.autocomplete='one-time-code'
   box.replaceChildren(title('二次验证|Two-step verification|二段階認証'),form(login,async v=>{
-   const res=await post('/login/totp',{...v,challengeId:data.challengeId})
+   let res:Data
+   try{
+    res=await post('/login/totp',{...v,challengeId:data.challengeId})
+   }catch(e){
+    if(e instanceof ApiError&&(e.code==='totp_challenge_invalidated'||e.code==='totp_challenge_expired'||e.status===410||e.status===404)){
+     toast(message(e),true)
+     state.refresh()
+     return
+    }
+    throw e
+   }
    await success()
    if(res?.recoveryUsed){
     const rem=typeof res.recoveryCodesRemaining==='number'&&Number.isFinite(res.recoveryCodesRemaining)?Math.max(0,Math.trunc(res.recoveryCodesRemaining)):0

@@ -101,13 +101,20 @@ export async function enroll(signal?:AbortSignal,onCompleted?:()=>void){
  const {renderQR}=await lazyChunk(()=>import('./qr'))
  if(signal?.aborted)return
  const qrSlot=h('div','qrBox')
- const svg=renderQR(uri,t('二次验证绑定二维码|Two-step verification setup QR code|二段階認証セットアップ用QRコード'))
- if(svg){
-  qrSlot.append(svg)
- }else{
-  qrSlot.append(h('p','muted wrap',t('无法生成二维码，请使用下方 Base32 密钥手动添加到验证器。|Unable to generate QR code. Add the Base32 key below manually in your authenticator app.|QRコードを生成できませんでした。下のBase32キーを認証アプリに手動入力してください。')))
- }
  const secretEl=h('code','wrap secretCode',secret)
+ const renderEnrollmentKey=(nextSecret:string,nextUri:string)=>{
+  secret=nextSecret
+  uri=nextUri
+  secretEl.textContent=nextSecret
+  qrSlot.replaceChildren()
+  const svg=renderQR(nextUri,t('二次验证绑定二维码|Two-step verification setup QR code|二段階認証セットアップ用QRコード'))
+  if(svg){
+   qrSlot.append(svg)
+  }else{
+   qrSlot.append(h('p','muted wrap',t('无法生成二维码，请使用下方 Base32 密钥手动添加到验证器。|Unable to generate QR code. Add the Base32 key below manually in your authenticator app.|QRコードを生成できませんでした。下のBase32キーを認証アプリに手動入力してください。')))
+  }
+ }
+ renderEnrollmentKey(secret,uri)
  const manualBox=h('div','stack manualKeyBox',
   h('strong','',t('手动添加备用方式（Base32 密钥）|Manual backup (Base32 key)|手動入力用バックアップ（Base32キー）')),
   secretEl,
@@ -122,7 +129,17 @@ export async function enroll(signal?:AbortSignal,onCompleted?:()=>void){
  codeEl.placeholder='000000'
  const confirmForm=form('确认并开启二次验证|Verify & enable|確認して有効化',async v=>{
   const code=String(v.code||'').trim()
-  const r=await post('/totp/confirm',{code})
+  let r:Data
+  try{
+   r=await post('/totp/confirm',{code})
+  }catch(e){
+   if(e instanceof ApiError&&e.code==='totp_secret_regenerated'&&typeof e.data?.secret==='string'&&typeof e.data?.uri==='string'){
+    renderEnrollmentKey(e.data.secret,e.data.uri)
+    codeEl.value=''
+    codeEl.focus()
+   }
+   throw e
+  }
   const codes=Array.isArray(r.recoveryCodes)?r.recoveryCodes.map(String):[]
   if(state.user){
    state.user.totp=true

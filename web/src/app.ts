@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {glyph} from './icons'
-import {api, post, files, id, base, type Data, type Entry, type User} from './api'
+import {api, post, files, id, base, ApiError, type Data, type Entry, type User} from './api'
 import {
   h, div, row, card, btn, link, go, form, input, select,
   field, title, hint, img, t, lang, state, toast, fail, message, load, modal, size,
@@ -389,7 +389,14 @@ export function mount(root:HTMLElement){
   challenge?.remove()
   const result:Record<string,any>=challenge?{challengeId:challenge.content}:await api(path)
   if(result.challengeId)return [title('二次验证|Two-step verification|二段階認証'),form('登录|Sign in|ログイン',async v=>{
-  await post('/login/totp',{...v,challengeId:result.challengeId});location.replace('/')
+  try{
+   await post('/login/totp',{...v,challengeId:result.challengeId});location.replace('/')
+  }catch(e){
+   if(e instanceof ApiError&&(e.code==='totp_challenge_invalidated'||e.code==='totp_challenge_expired'||e.status===410||e.status===404)){
+    toast(message(e),true);go('login');return
+   }
+   throw e
+  }
   },field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',input('code'),true))]
   if(result.oauthRegister){location.replace('/#/oauth-welcome');return []}
   const safeCbRet=result.returnTo?sanitizeInternalReturnRoute(String(result.returnTo)):''
@@ -676,6 +683,18 @@ export function mount(root:HTMLElement){
    const userInput=input('username','text',prevUser.username)
    userInput.autocomplete='username'
    let dlg:HTMLDialogElement|null=null
+   const renderPasswordStep=()=>{
+    box.replaceChildren(
+     h('p','envNotice wrap',descText),
+     form('重新登录并继续|Sign in and continue|再ログインして続行',async v=>{
+      await completeRelogin(await authMod.verified('login','/login',v))
+     },
+      field('用户名或邮箱|Username or email|ユーザー名またはメール',userInput,true),
+      authMod.password(),
+      field('记住我|Remember me|ログイン状態を保持する',input('remember','checkbox',true))
+     )
+    )
+   }
    const completeRelogin=async(data:Data)=>{
     if(data?.challengeId){
      const codeInput=input('code')
@@ -683,7 +702,17 @@ export function mount(root:HTMLElement){
      box.replaceChildren(
       h('p','envNotice wrap',t('请输入二次验证码以完成重新登录。|Enter your two-step verification code to finish signing in.|二段階認証コードを入力して再ログインを完了してください。')),
       form('确认登录|Verify & sign in|認証してログイン',async v=>{
-       await post('/login/totp',{...v,challengeId:data.challengeId})
+       try{
+        await post('/login/totp',{...v,challengeId:data.challengeId})
+       }catch(e){
+        if(e instanceof ApiError&&(e.code==='totp_challenge_invalidated'||e.code==='totp_challenge_expired'||e.status===410||e.status===404)){
+         toast(message(e),true)
+         renderPasswordStep()
+         userInput.focus()
+         return
+        }
+        throw e
+       }
        await completeRelogin({})
       },field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',codeInput,true))
      )
@@ -702,16 +731,7 @@ export function mount(root:HTMLElement){
      route()
     }
    }
-   box.append(
-    h('p','envNotice wrap',descText),
-    form('重新登录并继续|Sign in and continue|再ログインして続行',async v=>{
-     await completeRelogin(await authMod.verified('login','/login',v))
-    },
-     field('用户名或邮箱|Username or email|ユーザー名またはメール',userInput,true),
-     authMod.password(),
-     field('记住我|Remember me|ログイン状態を保持する',input('remember','checkbox',true))
-    )
-   )
+   renderPasswordStep()
    dlg=modal(
     '为了安全，请重新登录|For your security, please sign in again|安全のため再ログインしてください',
     box,
