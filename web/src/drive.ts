@@ -2567,12 +2567,18 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const clearTrashLabel='清空回收站|Empty trash|ゴミ箱を空にする'
  const clearTrashBtn=trash&&!parent?btn(clearTrashLabel,()=>{
   const ownedItems=items.filter(y=>!y.permission||y.permission==='owner')
-  const ownedCount=ownedItems.length
   const hasShared=items.some(y=>Boolean(y.shareRootId)||(y.permission&&y.permission!=='owner'))
-  const l=lang()
-  const detailMsg=hasShared
-   ?(l==='en'?`This permanently deletes all ${ownedCount} item(s) in your personal trash and cannot be undone. Items you deleted in others’ shared folders are not affected.`:l==='ja'?`ご自身のゴミ箱内の ${ownedCount} 件をすべて完全に削除します（元に戻せません）。他人の共有フォルダ内で削除した項目には影響しません。`:`将彻底删除您本人回收站中的全部 ${ownedCount} 个项目，此操作不可恢复；您在他人共享文件夹中删除的项目不受影响。`)
-   :(l==='en'?`This permanently deletes all ${ownedCount} item(s) in your trash and cannot be undone.`:l==='ja'?`ゴミ箱内の ${ownedCount} 件をすべて完全に削除します（元に戻せません）。`:`将彻底删除您本人回收站中的全部 ${ownedCount} 个项目，此操作不可恢复。`)
+  const isFiltered=Boolean(filterText.trim()||type.value)
+  const parts:string[]=[
+   t('将彻底删除您本人回收站中的全部项目（含已移入回收站的文件夹内所有内容），此操作不可恢复。|This permanently deletes all items in your personal trash (including all contents inside trashed folders) and cannot be undone.|ご自身のゴミ箱内のすべての項目（ゴミ箱に入れたフォルダ内の全内容を含む）を完全に削除します。この操作は元に戻せません。')
+  ]
+  if(isFiltered){
+   parts.push(t('注意：清空将删除您本人回收站的全部内容，不仅限于当前筛选显示的项目。|Note: emptying deletes your entire personal trash, not only the currently filtered items.|注意：現在の絞り込み表示に関係なく、ご自身のゴミ箱全体が空になります。'))
+  }
+  if(hasShared){
+   parts.push(t('您在他人共享文件夹中删除的项目不受影响。|Items you deleted in others’ shared folders are not affected.|他人の共有フォルダ内で削除した項目には影響しません。'))
+  }
+  const detailMsg=parts.join(' ')
   const ctx=makeMutCtx()
   ask(clearTrashLabel,detailMsg,async()=>{
    const ownedIds=ownedItems.map(y=>y.id)
