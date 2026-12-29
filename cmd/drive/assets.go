@@ -46,6 +46,29 @@ func (d *db) assetSchema() {
 	}
 }
 
+var ianaTimezoneRe = regexp.MustCompile(`^(?:UTC|Etc/GMT(?:[+-][0-9]{1,2})?|[A-Za-z][A-Za-z0-9_+-]{0,20}(?:/[A-Za-z0-9_+-]{1,32}){1,2})$`)
+
+func validateTimezonePref(raw any) string {
+	if raw == nil {
+		return "auto"
+	}
+	s, ok := raw.(string)
+	if !ok {
+		fail(400, "invalid_timezone", "时区须为标准 IANA 时区名称或 auto")
+	}
+	tz := strings.TrimSpace(s)
+	if tz == "" || tz == "auto" {
+		return "auto"
+	}
+	if len(tz) > 64 || strings.EqualFold(tz, "local") || strings.Contains(tz, "..") || !ianaTimezoneRe.MatchString(tz) {
+		fail(400, "invalid_timezone", "时区名称无效，请使用标准 IANA 时区（如 Asia/Shanghai、UTC）")
+	}
+	if _, err := time.LoadLocation(tz); err != nil {
+		fail(400, "invalid_timezone", "未识别的 IANA 时区名称，请检查后重试")
+	}
+	return tz
+}
+
 func validatePreferences(v map[string]any) {
 	if len(v) > 32 {
 		bad()
@@ -53,6 +76,10 @@ func validatePreferences(v map[string]any) {
 	for k, raw := range v {
 		if len(k) == 0 || len(k) > 64 || prefBlockedKeys.MatchString(k) {
 			bad()
+		}
+		if k == "timezone" {
+			v[k] = validateTimezonePref(raw)
+			continue
 		}
 		switch x := raw.(type) {
 		case string:

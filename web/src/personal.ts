@@ -1638,7 +1638,40 @@ export function account(page:string,signal?:AbortSignal){
   })()
  const displayNameEl=input('displayName','text',user.displayName||user.username)
  displayNameEl.maxLength=40
- box.append(card(appearance(),avatarBox,form(save,async v=>{await patch('/me',v);Object.assign(user,v);await refresh()},field(labels.displayName,displayNameEl,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),h('span','wrap',formatTermsConsent(user)),link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
+ const detectedTz=(()=>{try{return Intl.DateTimeFormat().resolvedOptions().timeZone||''}catch{return ''}})()
+ const savedTz=typeof user.preferences?.timezone==='string'&&user.preferences.timezone?user.preferences.timezone:'auto'
+ const tzSel=h('select')
+ tzSel.name='timezone'
+ tzSel.setAttribute('aria-label',t('时区|Timezone|タイムゾーン'))
+ tzSel.add(new Option(detectedTz
+  ?t(`自动（跟随浏览器：${detectedTz}）|Auto (browser: ${detectedTz})|自動（ブラウザ：${detectedTz}）`)
+  :t('自动（跟随浏览器）|Auto (follow browser)|自動（ブラウザに従う）'),'auto'))
+ const commonTzs=['UTC','Asia/Shanghai','Asia/Tokyo','Asia/Hong_Kong','Asia/Taipei','Asia/Singapore','Asia/Seoul','Asia/Bangkok','Asia/Kolkata','Asia/Dubai','Europe/London','Europe/Paris','Europe/Berlin','Europe/Moscow','America/New_York','America/Chicago','America/Denver','America/Los_Angeles','America/Toronto','America/Sao_Paulo','Australia/Sydney','Pacific/Auckland']
+ const tzSet=new Set(commonTzs)
+ if(detectedTz&&!tzSet.has(detectedTz)){commonTzs.unshift(detectedTz);tzSet.add(detectedTz)}
+ if(savedTz!=='auto'&&!tzSet.has(savedTz)){commonTzs.unshift(savedTz);tzSet.add(savedTz)}
+ for(const tz of commonTzs)tzSel.add(new Option(tz,tz))
+ tzSel.value=savedTz
+ let curTz=savedTz
+ tzSel.onchange=async()=>{
+  const nextTz=tzSel.value||'auto'
+  const prevTz=curTz
+  tzSel.disabled=true
+  try{
+   const updated=await patch('/me',{preferences:{timezone:nextTz}})
+   if(updated&&typeof updated==='object')Object.assign(user,updated)
+   else user.preferences={...(user.preferences||{}),timezone:nextTz}
+   curTz=nextTz
+   toast(t('已保存时区偏好|Timezone preference saved|タイムゾーン設定を保存しました'))
+   state.refresh()
+  }catch(e){
+   tzSel.value=prevTz
+   fail(e)
+  }finally{
+   tzSel.disabled=false
+  }
+ }
+ box.append(card(appearance(),field('时区（IANA，跨设备同步）|Timezone (IANA, synced across devices)|タイムゾーン（IANA・端末間で同期）',tzSel),avatarBox,form(save,async v=>{await patch('/me',v);Object.assign(user,v);await refresh()},field(labels.displayName,displayNameEl,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),h('span','wrap',formatTermsConsent(user)),link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
  card(row(title(security),totpStatusBadge),totpPolicyNotice,totpInfo,totpButtons,passwordBlock),
  card(title(session),sessionsGeo,btn('退出其他设备|Sign out other devices|他の端末からログアウト',()=>kick('others')),sessions))
  if(user.role==='user'){

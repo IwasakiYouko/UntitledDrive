@@ -12,7 +12,23 @@ export const size=(n:number|undefined)=>{
  const i=Math.max(0,Math.min(4,Math.floor(Math.log2(n)/10)))
  return Number((n/1024**i).toFixed(1))+' '+['B','KB','MB','GB','TB'][i]
 }
-export const date=(s:string)=>s?new Date(s).toLocaleString(lang(),{dateStyle:'medium',timeStyle:'short'}):'—'
+export function activeTimezone():string|undefined{
+ const raw=state.user?.preferences?.timezone
+ if(typeof raw!=='string'||!raw||raw==='auto')return undefined
+ try{
+  Intl.DateTimeFormat(undefined,{timeZone:raw})
+  return raw
+ }catch{return undefined}
+}
+export const date=(s:string)=>{
+ if(!s)return '—'
+ const tz=activeTimezone()
+ try{
+  return new Date(s).toLocaleString(lang(),{dateStyle:'medium',timeStyle:'short',...(tz?{timeZone:tz}:{})})
+ }catch{
+  return new Date(s).toLocaleString(lang(),{dateStyle:'medium',timeStyle:'short'})
+ }
+}
 export type Child=Node|string|false|null|undefined
 export function h<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',...kids:Child[]){
  const el=document.createElement(tag);el.className=cls
