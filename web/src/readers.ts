@@ -85,15 +85,16 @@ export interface DocumentViewOptions{
 }
 
 function canRecoverPreviewFocus(dialog:HTMLDialogElement|null,body:HTMLElement):boolean{
+ const isDisabledActive=(el:Element|null)=>el instanceof HTMLButtonElement||el instanceof HTMLSelectElement||el instanceof HTMLInputElement?el.disabled:false
  if(dialog){
   if(!dialog.open)return false
   const openDialogs=document.querySelectorAll('dialog[open]')
   if(openDialogs[openDialogs.length-1]!==dialog)return false
   const active=document.activeElement
-  return !active||active===document.body||!active.isConnected||active===dialog||body.contains(active)
+  return !active||active===document.body||!active.isConnected||active===dialog||body.contains(active)||isDisabledActive(active)
  }
  const active=document.activeElement
- return body.isConnected&&(!active||active===document.body||!active.isConnected||body.contains(active))
+ return body.isConnected&&(!active||active===document.body||!active.isConnected||body.contains(active)||isDisabledActive(active))
 }
 
 export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,path:string,opts?:DocumentViewOptions){
@@ -853,9 +854,9 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  let internalSeekTarget:number|null=null,internalSeekIsResume=false
  let runCtrl:AbortController|null=null,renewCtrl:AbortController|null=null,authCtrl:AbortController|null=null,errCtrl:AbortController|null=null
  let infoDlg:HTMLDialogElement|null=null,infoCtrl:AbortController|null=null,helpDlg:HTMLDialogElement|null=null
- let subItems:SubtitleTrackItem[]=[],subSelect:HTMLSelectElement|null=null
+ let subItems:SubtitleTrackItem[]=[],subSelect:HTMLSelectElement|null=null,subRetryBtn:HTMLButtonElement|null=null
  let subListCtrl:AbortController|null=null,subCtrl:AbortController|null=null
- let subSeq=0,subListSeq=0,trackLoadPending=false
+ let subSeq=0,subListSeq=0,trackLoadPending=false,subListFailed=false
  let activeTrackEl:HTMLTrackElement|null=null,activeSubUrl='',activeSubId='',desiredSubId=''
  let internalTrackChange=false
  const dialogKeyCtrl=new AbortController()
@@ -876,9 +877,17 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  }
 
  const applyActiveSubtitle=()=>{
-  if(disposed||revoked||!desiredSubId||activeSubId!==desiredSubId||!activeTrackEl?.track)return
+  const trackEl=activeTrackEl
+  const tr=trackEl?.track
+  if(disposed||revoked||!desiredSubId||activeSubId!==desiredSubId||!trackEl||!tr)return
+  if(trackEl.readyState===3){
+   clearSubtitle()
+   if(subSelect)subSelect.value=''
+   return
+  }
+  if(trackEl.readyState===2)trackLoadPending=false
   internalTrackChange=true
-  try{activeTrackEl.track.mode='showing'}finally{internalTrackChange=false}
+  try{tr.mode='showing'}finally{internalTrackChange=false}
  }
 
  const clearSubtitleTrack=()=>{
@@ -887,6 +896,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   try{
    for(let i=0;i<player.textTracks.length;i++)player.textTracks[i].mode='disabled'
    activeTrackEl?.remove();activeTrackEl=null
+   player.querySelectorAll('track').forEach(el=>el.remove())
   }finally{
    internalTrackChange=false
   }
@@ -904,13 +914,19 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  const disableSubtitleControls=()=>{
   subListSeq++
   subListCtrl?.abort();subListCtrl=null
+  subListFailed=false
   clearSubtitle()
   subItems=[]
   if(subSelect){subSelect.value='';subSelect.disabled=true}
+  if(subRetryBtn){subRetryBtn.disabled=true;subRetryBtn.remove();subRetryBtn=null}
  }
 
  const onTextTrackChange=()=>{
-  if(disposed||revoked||starting||renewing||internalTrackChange||trackLoadPending||!hasLoadedMetadata||!desiredSubId||!activeTrackEl)return
+  if(disposed||revoked||internalTrackChange||!isCurrentMetaReady()||!desiredSubId||!activeTrackEl)return
+  if(trackLoadPending){
+   if(activeTrackEl.readyState!==2)return
+   trackLoadPending=false
+  }
   const tr=activeTrackEl.track
   if(tr&&tr.mode!=='showing'){
    clearSubtitle()
@@ -932,6 +948,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   const mySubSeq=++subSeq
   desiredSubId=subId
   subCtrl?.abort()
+  clearSubtitleTrack()
   const ctrl=new AbortController()
   subCtrl=ctrl
   try{
@@ -948,27 +965,37 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    tr.label=item.label?`${item.label} (${(item.format||'vtt').toUpperCase()})`:item.name
    tr.src=activeSubUrl
    trackLoadPending=true
-   tr.addEventListener('load',()=>{
+   let loadedAnnounced=false
+   const markTrackLoaded=()=>{
     if(disposed||revoked||mySubSeq!==subSeq||activeTrackEl!==tr||desiredSubId!==subId)return
     trackLoadPending=false
     applyActiveSubtitle()
-   },{once:true})
-   tr.addEventListener('error',()=>{
+    if(!loadedAnnounced){
+     loadedAnnounced=true
+     announce(t('已加载字幕：|Subtitle loaded: |字幕を読み込みました：')+item.name)
+    }
+   }
+   const markTrackParseError=()=>{
     if(disposed||revoked||mySubSeq!==subSeq||activeTrackEl!==tr||desiredSubId!==subId)return
     clearSubtitle()
     if(subSelect)subSelect.value=''
     const errMsg=t('无法解析所选字幕文件。|Could not parse the selected subtitle track.|選択した字幕ファイルを解析できませんでした。')
     toast(errMsg,true)
     announce(errMsg)
-   },{once:true})
+   }
+   tr.addEventListener('load',markTrackLoaded,{once:true})
+   tr.addEventListener('error',markTrackParseError,{once:true})
    player.append(tr)
    activeTrackEl=tr
    activeSubId=subId
    applyActiveSubtitle()
-   queueMicrotask(()=>{if(mySubSeq===subSeq&&activeTrackEl===tr&&tr.readyState>=2)trackLoadPending=false})
-   announce(t('已加载字幕：|Subtitle loaded: |字幕を読み込みました：')+item.name)
+   queueMicrotask(()=>{
+    if(disposed||revoked||mySubSeq!==subSeq||activeTrackEl!==tr||desiredSubId!==subId)return
+    if(tr.readyState===2)markTrackLoaded()
+    else if(tr.readyState===3)markTrackParseError()
+   })
   }catch(e){
-   if(disposed||mySubSeq!==subSeq||subCtrl!==ctrl||ctrl.signal.aborted||desiredSubId!==subId)return
+   if(disposed||revoked||mySubSeq!==subSeq||subCtrl!==ctrl||ctrl.signal.aborted||desiredSubId!==subId)return
    if(isSubtitleAuthLoss(e)){clearSubtitle();if(subSelect)subSelect.value='';stopOnAuthLoss(e);return}
    clearSubtitle()
    if(subSelect)subSelect.value=''
@@ -981,6 +1008,90 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   }finally{
    if(subCtrl===ctrl)subCtrl=null
   }
+ }
+
+ const loadSubtitleList=(fromRetry=false)=>{
+  if(disposed||revoked||kind!=='video')return
+  const hadRetryFocus=Boolean(subRetryBtn&&document.activeElement===subRetryBtn)
+  const myListSeq=++subListSeq
+  subListCtrl?.abort()
+  const listCtrl=new AbortController()
+  subListCtrl=listCtrl
+  subListFailed=false
+  if(subRetryBtn){
+   subRetryBtn.disabled=true
+   subRetryBtn.textContent=t('正在加载字幕…|Loading subtitles…|字幕を読み込み中…')
+  }
+  const canMoveFocus=()=>hadRetryFocus&&(!document.activeElement||document.activeElement===document.body||document.activeElement===subRetryBtn)
+  void api<{items?:SubtitleTrackItem[]}>(src('subtitles').slice(base.length),'GET',undefined,listCtrl.signal).then(res=>{
+   if(disposed||revoked||myListSeq!==subListSeq||subListCtrl!==listCtrl||listCtrl.signal.aborted)return
+   const items=Array.isArray(res?.items)?res.items:[]
+   if(!items.length){
+    subItems=[]
+    const shouldFocus=canMoveFocus()
+    subRetryBtn?.remove();subRetryBtn=null
+    if(fromRetry){
+     announce(t('当前目录无匹配的同名字幕|No matching external subtitles|同名の外部字幕はありません'))
+     if(shouldFocus)focusPlayerAfterResumeAction()
+    }
+    return
+   }
+   subItems=items
+   const sel=h('select')
+   sel.name='subtitle'
+   sel.add(new Option(t('关闭字幕|Subtitles off|字幕オフ'),''))
+   for(const it of items){
+    const fmt=(it.format||'vtt').toUpperCase()
+    sel.add(new Option(it.label?`${it.label} (${fmt})`:`${it.name} (${fmt})`,it.id))
+   }
+   sel.value=''
+   sel.setAttribute('aria-label',t('外挂字幕|External subtitles|外部字幕'))
+   sel.onchange=()=>{if(!disposed&&!revoked)void loadSubtitle(sel.value)}
+   subSelect=sel
+   const shouldFocus=canMoveFocus()
+   if(subRetryBtn){
+    subRetryBtn.replaceWith(sel)
+    subRetryBtn=null
+   }else{
+    tools.append(sel)
+   }
+   if(fromRetry){
+    announce(t('已加载外挂字幕列表|External subtitles list loaded|外部字幕一覧を読み込みました'))
+    if(shouldFocus)sel.focus({preventScroll:true})
+   }
+  }).catch(e=>{
+   if(disposed||revoked||myListSeq!==subListSeq||subListCtrl!==listCtrl||listCtrl.signal.aborted)return
+   if(isSubtitleAuthLoss(e)){stopOnAuthLoss(e);return}
+   if(e instanceof ApiError&&e.status===404){
+    const shouldFocus=canMoveFocus()
+    subRetryBtn?.remove();subRetryBtn=null
+    if(fromRetry){
+     announce(t('当前目录无匹配的同名字幕|No matching external subtitles|同名の外部字幕はありません'))
+     if(shouldFocus)focusPlayerAfterResumeAction()
+    }
+    return
+   }
+   subListFailed=true
+   const errMsg=t('未能加载外挂字幕列表：|Could not load external subtitles: |外部字幕一覧を読み込めませんでした：')+message(e)
+   const shouldFocus=canMoveFocus()
+   if(!subRetryBtn){
+    const rb=btn('重试字幕|Retry subtitles|字幕を再読込',()=>loadSubtitleList(true),'outline')
+    rb.setAttribute('aria-label',errMsg)
+    rb.title=errMsg
+    subRetryBtn=rb
+    tools.append(rb)
+   }else{
+    subRetryBtn.disabled=false
+    subRetryBtn.textContent=t('重试字幕|Retry subtitles|字幕を再読込')
+    subRetryBtn.setAttribute('aria-label',errMsg)
+    subRetryBtn.title=errMsg
+   }
+   if(fromRetry){
+    toast(errMsg,true)
+    announce(errMsg)
+    if(shouldFocus)subRetryBtn?.focus({preventScroll:true})
+   }
+  }).finally(()=>{if(subListCtrl===listCtrl)subListCtrl=null})
  }
 
  const clearStatus=()=>{
@@ -1452,6 +1563,9 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
         if(syncObservedVersion(respVer,false))nextAttempt=0
        }else if(!opts?.isPinnedVersion&&respJobId&&observedJobId&&respJobId!==observedJobId){
         versionChangedNotice=true
+        closeInfoModal()
+        clearSubtitle()
+        if(subSelect)subSelect.value=''
         resumeTime=0;pendingRestoreTime=0;pendingSavedResume=0;resumePromptHandled=true
         nextAttempt=0
        }
@@ -1954,6 +2068,11 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     announce(t('正在加载字幕列表…|Loading subtitles…|字幕一覧を読み込み中…'))
     return
    }
+   if(subListFailed){
+    announce(t('正在重新加载外挂字幕列表…|Retrying external subtitles list…|外部字幕一覧を再読込中…'))
+    loadSubtitleList(true)
+    return
+   }
    if(!subSelect||subSelect.disabled||!subItems.length){
     announce(t('当前目录无匹配的同名字幕|No matching external subtitles|同名の外部字幕はありません'))
     return
@@ -2135,30 +2254,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  }
  if(kind==='video'){
   if(canPiP())tools.append(btn('画中画|PiP|ピクチャインピクチャ',togglePiP,'outline','切换画中画（P）|Toggle Picture-in-Picture (P)|ピクチャインピクチャ切替（P）'))
-  const myListSeq=++subListSeq
-  const listCtrl=new AbortController()
-  subListCtrl=listCtrl
-  void api<{items?:SubtitleTrackItem[]}>(src('subtitles').slice(base.length),'GET',undefined,listCtrl.signal).then(res=>{
-   if(disposed||revoked||myListSeq!==subListSeq||subListCtrl!==listCtrl||listCtrl.signal.aborted)return
-   const items=Array.isArray(res?.items)?res.items:[]
-   if(!items.length)return
-   subItems=items
-   const sel=h('select')
-   sel.name='subtitle'
-   sel.add(new Option(t('关闭字幕|Subtitles off|字幕オフ'),''))
-   for(const it of items){
-    const fmt=(it.format||'vtt').toUpperCase()
-    sel.add(new Option(it.label?`${it.label} (${fmt})`:`${it.name} (${fmt})`,it.id))
-   }
-   sel.value=''
-   sel.setAttribute('aria-label',t('外挂字幕|External subtitles|外部字幕'))
-   sel.onchange=()=>{if(!disposed&&!revoked)void loadSubtitle(sel.value)}
-   subSelect=sel
-   tools.append(sel)
-  }).catch(e=>{
-   if(disposed||myListSeq!==subListSeq||subListCtrl!==listCtrl||listCtrl.signal.aborted)return
-   if(isSubtitleAuthLoss(e))stopOnAuthLoss(e)
-  }).finally(()=>{if(subListCtrl===listCtrl)subListCtrl=null})
+  loadSubtitleList(false)
  }
  tools.append(btn('快捷键|Shortcuts|ショートカット',openShortcutHelp,'outline','播放器快捷键说明（?）|Player keyboard shortcuts (?)|プレーヤーショートカット（?）'))
  body.prepend(status);body.append(srLive);tools.append(modes);void start()
