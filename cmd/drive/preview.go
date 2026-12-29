@@ -716,6 +716,7 @@ func (c *request) runBundlePreflight(p []string) bundlePreflightInfo {
 			if scan.exceeded != "" {
 				failBundleTooLarge(scan.fileCount, scan.totalBytes, maxF, maxB, scan.exceeded, scan.stoppedEarly)
 			}
+			c.db.checkBundleSubtreeAvailable([]string{f.s("id")})
 			info = bundlePreflightInfo{
 				isFolder:   true,
 				isPublic:   false,
@@ -766,6 +767,7 @@ func (c *request) runBundlePreflight(p []string) bundlePreflightInfo {
 		if scan.exceeded != "" {
 			failBundleTooLarge(scan.fileCount, scan.totalBytes, maxF, maxB, scan.exceeded, scan.stoppedEarly)
 		}
+		c.db.checkBundleSubtreeAvailable([]string{f.s("id")})
 		vk := c.shareVisitorKey()
 		info = bundlePreflightInfo{
 			isFolder:    true,
@@ -918,6 +920,11 @@ func (c *request) runMultiBundlePreflight(ids []string) bundlePreflightInfo {
 		if scan.exceeded != "" {
 			failBundleTooLarge(scan.fileCount, scan.totalBytes, maxF, maxB, scan.exceeded, scan.stoppedEarly)
 		}
+		rootIDs := make([]string, 0, len(topRoots))
+		for _, r := range topRoots {
+			rootIDs = append(rootIDs, r.s("id"))
+		}
+		c.db.checkBundleSubtreeAvailable(rootIDs)
 		info = bundlePreflightInfo{
 			isFolder:   true,
 			isPublic:   false,

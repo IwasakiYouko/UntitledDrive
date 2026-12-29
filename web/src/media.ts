@@ -2419,11 +2419,13 @@ export function publicView(token:string){
    let searchInputEl:HTMLInputElement|null=null
    let sortBtnEl:HTMLButtonElement|null=null
    const hasUnavailable=all.some(y=>y.kind==='file'&&y.unavailable===true)
-   const allUnavailable=all.length>0&&all.every(y=>y.kind==='file'&&y.unavailable===true)
+   const allUnavailable=!searchQuery&&!r.hasMore&&all.length>0&&all.every(y=>y.kind==='file'&&y.unavailable===true)
    const pubUnavailNotice=hasUnavailable?(()=>{
     const noticeText=r.file.kind==='file'
      ?'! 该文件当前暂时不可用，暂不能打开、预览或下载；请稍后刷新状态或联系分享者。|! This file is temporarily unavailable and cannot be opened, previewed, or downloaded. Refresh status later or contact the sharer.|! このファイルは現在一時的に利用できないため、開く・プレビュー・ダウンロードはできません。後で状態を更新するか共有元へご連絡ください。'
-     :'! 部分文件当前暂时不可用，暂不能打开、预览或下载，其他文件不受影响；请稍后刷新状态或联系分享者。|! Some files are temporarily unavailable and cannot be opened, previewed, or downloaded; other files are unaffected. Refresh status later or contact the sharer.|! 一部のファイルは現在一時的に利用できないため、開く・プレビュー・ダウンロードはできません（他のファイルには影響しません）。後で状態を更新するか共有元へご連絡ください。'
+     :allUnavailable
+      ?'! 当前文件夹内全部文件暂时不可用，暂不能打开、预览或下载；请稍后刷新状态或联系分享者。|! All files in this folder are temporarily unavailable and cannot be opened, previewed, or downloaded. Refresh status later or contact the sharer.|! このフォルダ内の全ファイルが一時的に利用できないため、開く・プレビュー・ダウンロードはできません。後で状態を更新するか共有元へご連絡ください。'
+      :'! 部分文件当前暂时不可用，暂不能打开、预览或下载，其他文件不受影响；请稍后刷新状态或联系分享者。|! Some files are temporarily unavailable and cannot be opened, previewed, or downloaded; other files are unaffected. Refresh status later or contact the sharer.|! 一部のファイルは現在一時的に利用できないため、開く・プレビュー・ダウンロードはできません（他のファイルには影響しません）。後で状態を更新するか共有元へご連絡ください。'
     const refBtn=btn('刷新状态|Refresh status|状態を更新',()=>void browse(parent,[...stack],'refresh'),'outline')
     refBtn.dataset.pubRefresh='1'
     const n=h('div','envNotice stack',h('p','wrap',t(noticeText)),row(refBtn))
@@ -2456,9 +2458,11 @@ export function publicView(token:string){
     const zipBtn=!r.previewOnly&&!searchQuery?(()=>{
      const zb=btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>void downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）')
      if(allUnavailable){
+      const unavailZipText=t('当前文件夹内全部文件暂时不可用，无法打包下载。|All files in this folder are temporarily unavailable and cannot be downloaded as ZIP.|このフォルダ内の全ファイルが一時的に利用できないためZIPダウンロードできません。')
       zb.disabled=true
       zb.setAttribute('aria-disabled','true')
-      zb.title=t('当前文件夹内全部文件暂时不可用，无法打包下载。|All files in this folder are temporarily unavailable and cannot be downloaded as ZIP.|このフォルダ内の全ファイルが一時的に利用できないためZIPダウンロードできません。')
+      zb.title=unavailZipText
+      zb.setAttribute('aria-label',`${t('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード')}（${t('暂时不可用|Temporarily unavailable|一時的に利用不可')}）`)
      }
      return zb
     })():null

@@ -2,6 +2,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"fmt"
 	"io"
@@ -1204,6 +1205,64 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 	}
 	pubTok := decodeJSON(t, lnkRec).s("token")
 
+	// Also seed a second shared folder whose direct file is on poolOff while a subdirectory
+	// holds a readable file on default, verifying subdir ZIP stays readable during outage
+	// while whole-folder ZIP (direct + ?queue=1 preflight) fails 503 all-or-nothing.
+	mkSubBox := callDrive("POST", "/api/v1/folders", userCookie, strings.NewReader(`{"parentId":"","name":"pub-sub-box"}`), jsonHdr)
+	if mkSubBox.Code != 200 && mkSubBox.Code != 201 {
+		t.Fatalf("create pub-sub-box: %d %s", mkSubBox.Code, mkSubBox.Body.String())
+	}
+	subBoxID := decodeJSON(t, mkSubBox).s("id")
+	mkSubOK := callDrive("POST", "/api/v1/folders", userCookie, strings.NewReader(jsonStr(M{"parentId": subBoxID, "name": "sub-ok"})), jsonHdr)
+	if mkSubOK.Code != 200 && mkSubOK.Code != 201 {
+		t.Fatalf("create sub-ok: %d %s", mkSubOK.Code, mkSubOK.Body.String())
+	}
+	subOKID := decodeJSON(t, mkSubOK).s("id")
+	uploadInDir := func(pid, targetDir, name, content string) string {
+		t.Helper()
+		if r := callDrive("PUT", "/api/v1/admin/pool-rules/user/fu-u", superCookie,
+			strings.NewReader(fmt.Sprintf(`{"poolIds":[%q],"allowOverflow":false}`, pid)), jsonHdr); r.Code != 200 {
+			t.Fatalf("pin fu-u to %s: %d %s", pid, r.Code, r.Body.String())
+		}
+		body, ct := multipartBody(t, targetDir, name, []byte(content))
+		up := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+		if up.Code != 200 && up.Code != 201 {
+			t.Fatalf("upload %s on %s: %d %s", name, pid, up.Code, up.Body.String())
+		}
+		return decodeJSON(t, up).s("id")
+	}
+	fDirectOffID := uploadInDir(poolOff, subBoxID, "only-direct-off.txt", "direct-off-content")
+	_ = uploadInDir("default", subOKID, "sub-healthy.txt", "sub-healthy-content")
+	lnkSubRec := callDrive("POST", "/api/v1/links", userCookie, strings.NewReader(jsonStr(M{"fileId": subBoxID})), jsonHdr)
+	if lnkSubRec.Code != 200 && lnkSubRec.Code != 201 {
+		t.Fatalf("create pub-sub-box link: %d %s", lnkSubRec.Code, lnkSubRec.Body.String())
+	}
+	pubSubTok := decodeJSON(t, lnkSubRec).s("token")
+	readZipEntries := func(label string, raw []byte) map[string]string {
+		t.Helper()
+		zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+		if err != nil {
+			t.Fatalf("%s invalid zip: %v", label, err)
+		}
+		out := make(map[string]string, len(zr.File))
+		for _, zf := range zr.File {
+			if zf.FileInfo().IsDir() {
+				continue
+			}
+			rc, err := zf.Open()
+			if err != nil {
+				t.Fatalf("%s open zip entry %s: %v", label, zf.Name, err)
+			}
+			data, err := io.ReadAll(rc)
+			_ = rc.Close()
+			if err != nil {
+				t.Fatalf("%s read zip entry %s: %v", label, zf.Name, err)
+			}
+			out[zf.Name] = string(data)
+		}
+		return out
+	}
+
 	assertNoPoolLeak := func(label, raw string) {
 		t.Helper()
 		for _, secret := range []string{poolRO, poolOff, poolRem, poolRemUnauth, roName, offName, remName, remUnauthName, remURL, remUnauthURL, `"pool"`, `"blob"`, `"poolId"`, `"poolName"`} {
@@ -1347,6 +1406,46 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 	if pubUn := callDrive("GET", "/api/v1/public/"+pubTok+"/download?fileId="+fUnavailID, "", nil, nil); pubUn.Code != 503 {
 		t.Fatalf("public unavailable download expected 503, got %d %s", pubUn.Code, pubUn.Body.String())
 	}
+	// Mixed public folder ZIP (available + unavailable items): both direct ZIP and ?queue=1 preflight
+	// fail 503 all-or-nothing without leaking pool details or falsely emitting ready/started.
+	if pubMixZip := callDrive("GET", "/api/v1/public/"+pubTok+"/download", "", nil, nil); pubMixZip.Code != 503 {
+		t.Fatalf("mixed public folder direct ZIP expected 503 all-or-nothing, got %d %s", pubMixZip.Code, pubMixZip.Body.String())
+	} else {
+		assertNoPoolLeak("mixed public folder direct ZIP", pubMixZip.Body.String())
+	}
+	if pubMixQ := callDrive("GET", "/api/v1/public/"+pubTok+"/download?queue=1", "", nil, map[string]string{"Accept": "text/event-stream"}); pubMixQ.Code != 503 || decodeJSON(t, pubMixQ).s("code") != "pool_unavailable" {
+		t.Fatalf("mixed public folder ?queue=1 preflight expected 503 pool_unavailable, got %d %s", pubMixQ.Code, pubMixQ.Body.String())
+	} else {
+		assertNoPoolLeak("mixed public folder ?queue=1 preflight", pubMixQ.Body.String())
+	}
+	// Folder with unavailable direct file + readable subdirectory: listing exposes subdir as folder
+	// (not unavailable), subdir ZIP succeeds 200 with exact bytes, while whole-root ZIP fails 503.
+	pubSubBrowse := callDrive("GET", "/api/v1/public/"+pubSubTok, "", nil, nil)
+	if pubSubBrowse.Code != 200 {
+		t.Fatalf("pub-sub-box browse: %d %s", pubSubBrowse.Code, pubSubBrowse.Body.String())
+	}
+	assertNoPoolLeak("pub-sub-box browse", pubSubBrowse.Body.String())
+	pubSubByID := map[string]M{}
+	for _, raw := range decodeJSON(t, pubSubBrowse)["items"].([]any) {
+		it := M(raw.(map[string]any))
+		pubSubByID[it.s("id")] = it
+	}
+	if !pubSubByID[fDirectOffID].b("unavailable") || pubSubByID[subOKID].s("kind") != "folder" || pubSubByID[subOKID].b("unavailable") {
+		t.Fatalf("pub-sub-box availability mismatch: direct=%v sub=%v", pubSubByID[fDirectOffID], pubSubByID[subOKID])
+	}
+	subZip := callDrive("GET", "/api/v1/public/"+pubSubTok+"/download?fileId="+subOKID, "", nil, nil)
+	if subZip.Code != 200 {
+		t.Fatalf("readable subdir ZIP during outage expected 200, got %d %s", subZip.Code, subZip.Body.String())
+	}
+	subZipFiles := readZipEntries("readable subdir ZIP during outage", subZip.Body.Bytes())
+	if subZipFiles["sub-ok/sub-healthy.txt"] != "sub-healthy-content" || len(subZipFiles) != 1 {
+		t.Fatalf("readable subdir ZIP entries mismatch: %v", subZipFiles)
+	}
+	if rootZipFail := callDrive("GET", "/api/v1/public/"+pubSubTok+"/download?queue=1", "", nil, map[string]string{"Accept": "text/event-stream"}); rootZipFail.Code != 503 || decodeJSON(t, rootZipFail).s("code") != "pool_unavailable" {
+		t.Fatalf("pub-sub-box root ?queue=1 preflight expected 503 pool_unavailable, got %d %s", rootZipFail.Code, rootZipFail.Body.String())
+	} else {
+		assertNoPoolLeak("pub-sub-box root ?queue=1", rootZipFail.Body.String())
+	}
 
 	// Metadata rename still works while file content pool is offline (POOL-08).
 	renRec := callDrive("PATCH", "/api/v1/files/"+fUnavailID, userCookie, strings.NewReader(`{"name":"05-unavailable-renamed.txt"}`), jsonHdr)
@@ -1454,5 +1553,13 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 	}
 	if dlRemRec := callDrive("GET", "/api/v1/files/"+fRemEvictID+"/download", userCookie, nil, nil); dlRemRec.Code != 200 || dlRemRec.Body.String() != "remote-evicted-content" {
 		t.Fatalf("post-recovery unhalted remote fetch expected 200 remote-evicted-content, got %d %q", dlRemRec.Code, dlRemRec.Body.String())
+	}
+	postSubZip := callDrive("GET", "/api/v1/public/"+pubSubTok+"/download", "", nil, nil)
+	if postSubZip.Code != 200 {
+		t.Fatalf("post-recovery pub-sub-box ZIP expected 200, got %d %s", postSubZip.Code, postSubZip.Body.String())
+	}
+	postSubFiles := readZipEntries("post-recovery pub-sub-box ZIP", postSubZip.Body.Bytes())
+	if postSubFiles["pub-sub-box/only-direct-off.txt"] != "direct-off-content" || postSubFiles["pub-sub-box/sub-ok/sub-healthy.txt"] != "sub-healthy-content" || len(postSubFiles) != 2 {
+		t.Fatalf("post-recovery pub-sub-box ZIP entries mismatch: %v", postSubFiles)
 	}
 }

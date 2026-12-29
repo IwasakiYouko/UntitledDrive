@@ -430,6 +430,55 @@ func (d *db) annotateContentAvailability(rows []M, isFileRow func(M) bool) {
 	}
 }
 
+// checkBundleSubtreeAvailable mirrors bundle/multiBundle's all-or-nothing open() check
+// during read-only ?queue=1 preflight: O(1) zero-subtree-query fast path when all pools
+// are readable, and exact annotateContentAvailability parity (healthy replicas, readonly
+// pools, local staging) when any pool is degraded so the queue modal fails 503 cleanly
+// instead of issuing a ticket and falsely emitting started.
+func (d *db) checkBundleSubtreeAvailable(rootIDs []string) {
+	if len(rootIDs) == 0 {
+		return
+	}
+	states := d.loadPoolReadState()
+	defSt, hasDef := states["default"]
+	if !hasDef || !defSt.readable {
+		fail(503, "pool_unavailable", "存储池不可用")
+	}
+	unhealthy := make([]string, 0)
+	for pid, st := range states {
+		if !st.readable {
+			unhealthy = append(unhealthy, pid)
+		}
+	}
+	if len(unhealthy) == 0 {
+		return
+	}
+	rows := d.rows(`with recursive sub as (
+		select f.id, f.kind
+		from files f
+		where f.id in (select jsonb_array_elements_text($1::jsonb)) and f.deleted is null
+		union all
+		select f.id, f.kind
+		from files f
+		join sub s on f.parent=s.id
+		where f.deleted is null
+	)
+	select distinct b.pool, b.id as blob
+	from sub s
+	left join lateral (select blob from versions where file=s.id order by seq desc limit 1) v on s.kind='file'
+	join blobs b on b.id=v.blob
+	where s.kind='file' and b.pool in (select jsonb_array_elements_text($2::jsonb))`, jsonStr(rootIDs), jsonStr(unhealthy))
+	if len(rows) == 0 {
+		return
+	}
+	d.annotateContentAvailability(rows, func(M) bool { return true })
+	for _, m := range rows {
+		if m.b("unavailable") {
+			fail(503, "pool_unavailable", "存储池不可用")
+		}
+	}
+}
+
 const poolSQL = `select id,name,status,driver,budget,weight,weight_mode "weightMode",(select coalesce(sum(dead),0) from packs where pool=p.id) "deadBytes",coalesce((select reason from remote_health h where h.endpoint=p.endpoint_id and halted),case when p.driver='node' and not exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id) then 'revoked' end) "suspendedReason",(select count(*) from transfers t where t.pool=p.id and t.status='queued') pending,(select count(*) from transfers t where t.pool=p.id and t.status='failed') failed,created "createdAt",
  (select coalesce(sum(size),0) from blobs b where pool=p.id or exists(select from replicas r where r.blob=b.id and r.pool=p.id)) used,
  (select coalesce(sum(size),0) from uploads where pool=p.id and expires>now() and deadline>now()) "uploadReserved",
