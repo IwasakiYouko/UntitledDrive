@@ -1022,7 +1022,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   scheduleSilentRefresh({reason:'version',opaque:true,immediate:true})
   if(inspect&&!pane.hidden&&focus?.id===entryId)renderPane()
  }
- const detailKey=(x:Entry)=>`${x.id}:${x.versionId||''}:${x.size??''}:${x.updatedAt||''}:${x.parentId||''}:${x.name}:${x.permission||''}:${x.shareRootId||''}:${x.shareCount||0}:${x.shareNote||''}:${x.deletedAt||''}:${x.deletedByName||''}:${x.deletedByOther?1:x.deletedBySelf?2:0}:${x.unavailable?1:0}`
+ const detailKey=(x:Entry)=>`${x.id}:${x.versionId||''}:${x.size??''}:${x.updatedAt||''}:${x.parentId||''}:${x.name}:${x.permission||''}:${x.shareRootId||''}:${x.shareId||''}:${x.shareCount||0}:${x.shareNote||''}:${x.deletedAt||''}:${x.deletedByName||''}:${x.deletedByOther?1:x.deletedBySelf?2:0}:${x.unavailable?1:0}`
  const isUnavailFile=(y:Entry)=>!trash&&y.kind==='file'&&y.unavailable===true
  const clearDetails=()=>{abortDetailFetch();pendingPaneRetry=null;detailCache.clear()}
  const isReadOnlyDir=()=>home&&currentFolder?.permission==='read'
@@ -1089,7 +1089,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  type PendingRefresh={reason:string;resync:boolean;targetCursor:string;hasOpaque:boolean;acks:RefreshAckEntry[]}
  let refreshInFlight=false,refreshCtrl:AbortController|null=null,fetchCtrl:AbortController|null=null
  let pendingRefresh:PendingRefresh|null=null
- let refreshTimer=0,refreshRetryTimer=0,refreshErrCount=0,unsatisfiedCursorRetries=0,needsOnlineRefresh=false,needsFilterResume=false,needsLoadMoreResume=false,offlineDuringFetch=false,offlineDuringRefresh=false
+ let refreshTimer=0,refreshRetryTimer=0,refreshErrCount=0,unsatisfiedCursorRetries=0,needsOnlineRefresh=false,needsOnlineRefreshReason='',needsFilterResume=false,needsLoadMoreResume=false,offlineDuringFetch=false,offlineDuringRefresh=false
  let pageCursor='',pageHasMore=false,loadingMore=false,loadMoreErr=''
  let loadMoreCtrl:AbortController|null=null
  let filterExtra:Entry[]=[],filterCursor='',filterHasMore=false,filterLoading=false,filterErr='',filterChecked=false
@@ -1411,18 +1411,25 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(one&&isSharedRoot(x)){
  if(x.permission==='write')out.push(btn(sharedTrashLabel,()=>go('trash/'+id(x.id))))
  out.push(btn(leaveShareLabel,()=>{
+  if(home&&parent===x.id&&currentFolder){leaveCurrentShare(currentFolder);return}
   const ctx=makeMutCtx()
-  let navigatedAway=false
   ask(leaveShareLabel,leaveShareConfirm(x.name),async()=>{
    const sid=detailCache.get(detailKey(x))?.detail?.shareId||x.shareId
-   await leaveShare(x.id,sid,signal)
+   try{
+    await leaveShare(x.id,sid,signal)
+   }catch(err){
+    if(err instanceof ApiError&&(err.status===403||err.status===404)){
+     scheduleSilentRefresh({reason:'revoke',resync:true,opaque:true,immediate:true})
+    }
+    throw err
+   }
    if(signal.aborted)return
    const l=lang()
    toast(l==='en'?`Left shared folder "${x.name}".`:l==='ja'?`共有フォルダ「${x.name}」から退出しました。`:`已退出共享文件夹「${x.name}」。`)
-   if(home&&parent===x.id){navigatedAway=true;go('shared')}
-   else ctx.onRefresh([x.id],true)
+   ctx.onRefresh([x.id],true)
+   scheduleSilentRefresh({reason:'revoke',resync:true,opaque:true,immediate:true})
   },()=>{
-   if(!navigatedAway&&!signal.aborted&&!ctx.isStaleView?.())focusAfterListAction()
+   if(!signal.aborted&&!ctx.isStaleView?.())focusAfterListAction()
   })
  },'danger'))
  }
@@ -1619,6 +1626,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    detailLoadingKey=''
    const live=items.find(y=>y.id===targetId)||filterExtra.find(y=>y.id===targetId)||(focus?.id===targetId?focus:undefined)
    if(!live||detailKey(live)!==key)return
+   if(dRes.status==='rejected'&&dRes.reason instanceof ApiError&&(dRes.reason.status===403||dRes.reason.status===404)){
+    detailCache.delete(key)
+    scheduleSilentRefresh({reason:'revoke',resync:true,opaque:true,immediate:true})
+    return
+   }
    const prevBundle=background?detailCache.get(key):undefined
    const bundle:DetailBundle={fetchedAt:Date.now()}
    if(dRes.status==='fulfilled')bundle.detail=dRes.value
@@ -1639,6 +1651,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }
    let finalKey=key
    let listChanged=false
+   let folderShareDrift=false
    if(dRes.status==='fulfilled'){
     const fresh=dRes.value
     if(live.kind==='file'){
@@ -1662,10 +1675,30 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     if(typeof fresh.versionId==='string'&&fresh.versionId!==(live.versionId||'')){
      live.versionId=fresh.versionId
     }
+    if(typeof fresh.permission==='string'&&fresh.permission&&(live.permission||'')!==fresh.permission){
+     live.permission=fresh.permission
+     listChanged=true
+     if(home&&currentFolder?.shareRootId&&(live.shareRootId||'')===(currentFolder.shareRootId||'')&&currentFolder.permission!==fresh.permission)folderShareDrift=true
+    }
+    if(fresh.sharedWithMe===true||fresh.permission==='owner'){
+     const nextShareRoot=typeof fresh.shareRootId==='string'&&fresh.shareRootId?fresh.shareRootId:undefined
+     if((live.shareRootId||'')!==(nextShareRoot||'')){
+      live.shareRootId=nextShareRoot
+      listChanged=true
+      if(home&&currentFolder?.shareRootId)folderShareDrift=true
+     }
+    }
+    if(typeof fresh.shareId==='string'&&fresh.shareId&&(live.shareId||'')!==fresh.shareId){
+     live.shareId=fresh.shareId
+     listChanged=true
+    }
     finalKey=detailKey(live)
     if(finalKey!==key)detailCache.delete(key)
    }
    detailCache.set(finalKey,bundle)
+   if(folderShareDrift){
+    scheduleSilentRefresh({reason:'share',resync:true,opaque:true,immediate:true})
+   }
    if(listChanged){
     const hadDlg=Boolean(document.querySelector('dialog[open]'))
     const act=document.activeElement instanceof HTMLElement?document.activeElement:null
@@ -1862,7 +1895,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }else if(!verList?.length){
     verBody.append(hint(empty))
    }else{
-    const canWriteVer=target.permission!=='read'
+    const canWriteVer=(enriched?.permission||target.permission)!=='read'
     const baseVerPath=filePath(target.id)+'/versions'
     const curVer=verList.find(item=>item.current)
     for(let idx=0;idx<Math.min(verList.length,3);idx++){
@@ -1933,7 +1966,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    extraSections.push(actSec)
   }
   const targetUnavailable=!trash&&target.kind==='file'&&(enriched?enriched.unavailable===true:target.unavailable===true)
-  const effectiveTarget=target.kind==='file'&&Boolean(target.unavailable)!==targetUnavailable?{...target,unavailable:targetUnavailable}:target
+  const effectivePerm=enriched?.permission||target.permission
+  const effectiveShareRoot=enriched&&(enriched.sharedWithMe===true||enriched.permission==='owner')?(enriched.shareRootId||undefined):target.shareRootId
+  const effectiveShareId=enriched?.shareId||target.shareId
+  const effectiveTarget=(
+   (target.kind==='file'&&Boolean(target.unavailable)!==targetUnavailable)
+   ||(target.permission||'')!==(effectivePerm||'')
+   ||(target.shareRootId||'')!==(effectiveShareRoot||'')
+   ||(target.shareId||'')!==(effectiveShareId||'')
+  )?{...target,unavailable:target.kind==='file'?targetUnavailable:target.unavailable,permission:effectivePerm,shareRootId:effectiveShareRoot,shareId:effectiveShareId}:target
   const paneUnavailAlert=targetUnavailable?(()=>{
    const box=h('div','error snapAlert stack')
    const msg=h('p','wrap',t(unavailDetailText))
@@ -2678,7 +2719,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     :t('原共享路径已变更或结束；当前目录仍通过其他有效共享路径访问，已同步更新路径与权限。|The previous share path changed or ended. This folder remains accessible through another active share; path and permissions have been updated.|以前の共有経路が変更または終了しました。別の有効な共有経路でアクセス継続中（経路と権限を更新済み）。')
   }else if(permChanged){
    if(nextFolder.permission==='read'){
-    msg=t('当前共享文件夹权限已变为只读，新建、上传、编辑与删除操作已停用。|This shared folder is now read-only; creating, uploading, editing, and deleting have been disabled.|この共有フォルダは読み取り専用に変更されました。作成・アップロード・編集・削除は無効になりました。')
+    msg=trash
+     ?t('当前共享文件夹权限已变为只读，无法查看或自行还原已删除项目。|This shared folder is now read-only; viewing or restoring deleted items is disabled.|この共有フォルダは読み取り専用に変更されました。削除済み項目の閲覧・復元は無効になりました。')
+     :t('当前共享文件夹权限已变为只读，新建、上传、编辑与删除操作已停用。|This shared folder is now read-only; creating, uploading, editing, and deleting have been disabled.|この共有フォルダは読み取り専用に変更されました。作成・アップロード・編集・削除は無効になりました。')
    }else if(nextFolder.permission==='write'){
     msg=t('当前共享文件夹权限已更新为读写。|This shared folder now grants read & write access.|この共有フォルダの権限が読み書き可能に更新されました。')
    }
@@ -2686,6 +2729,109 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(!msg)return
   toast(msg,nextFolder.permission==='read')
   announce(msg)
+ }
+ const captureShareChromeFocus=()=>{
+  const activeEl=document.activeElement instanceof HTMLElement?document.activeElement:null
+  const focusBanner=Boolean(activeEl&&readonlyBanner.contains(activeEl))
+  const focusNewFolder=Boolean(newFolderBtn&&activeEl===newFolderBtn)
+  const focusCrumb=Boolean(activeEl&&crumb.contains(activeEl))
+  const focusTools=Boolean(activeEl&&activeEl!==filter&&tools.contains(activeEl))
+  const focusPane=Boolean(activeEl&&pane.contains(activeEl))
+  return {
+   focusBanner,
+   bannerLabel:focusBanner?(activeEl?.textContent||''):'',
+   focusNewFolder,
+   focusCrumb,
+   crumbHref:focusCrumb?(activeEl?.getAttribute('href')||''):'',
+   focusTools,
+   toolKind:focusTools?(activeEl?.classList.contains('enterSelect')?'enter':activeEl?.classList.contains('exitSelect')?'exit':activeEl?.classList.contains('selectAll')?'all':'btn'):'',
+   toolLabel:focusTools?(activeEl?.textContent||''):'',
+   focusPane,
+   paneEntryId:pane.dataset.entryId||'',
+   paneFocusKey:focusPane?(activeEl?.dataset.paneFocus||''):'',
+   paneRetryKey:focusPane?(activeEl?.dataset.paneRetry||''):'',
+   paneSection:focusPane?(activeEl?.closest<HTMLElement>('[data-pane-section]')?.dataset.paneSection||''):'',
+   paneClose:focusPane&&Boolean(activeEl?.classList.contains('end')&&activeEl?.classList.contains('icon')),
+   paneAria:focusPane?(activeEl?.getAttribute('aria-label')||''):'',
+   paneLabel:focusPane?(activeEl?.textContent||''):''
+  }
+ }
+ const restoreShareChromeFocus=(snap:ReturnType<typeof captureShareChromeFocus>)=>{
+  if(document.querySelector('dialog'))return
+  if(snap.focusNewFolder&&(!newFolderBtn||newFolderBtn.hidden||newFolderBtn.disabled)){
+   ;(crumb.querySelector<HTMLElement>('a')||filter)?.focus({preventScroll:true})
+  }else if(snap.focusBanner){
+   const m=snap.bannerLabel?Array.from(readonlyBanner.querySelectorAll<HTMLElement>('button:not(:disabled)')).find(b=>b.textContent===snap.bannerLabel):null
+   ;(m||readonlyBanner.querySelector<HTMLElement>('button:not(:disabled)')||crumb.querySelector<HTMLElement>('a')||filter)?.focus({preventScroll:true})
+  }else if(snap.focusCrumb){
+   const m=snap.crumbHref?Array.from(crumb.querySelectorAll<HTMLElement>('a')).find(a=>a.getAttribute('href')===snap.crumbHref):null
+   ;(m||crumb.querySelector<HTMLElement>('a')||filter)?.focus({preventScroll:true})
+  }else if(snap.focusTools){
+   if(isSelecting()){
+    const m=snap.toolKind==='exit'?tools.querySelector<HTMLElement>('.exitSelect'):snap.toolKind==='all'?tools.querySelector<HTMLElement>('.selectAll'):Array.from(tools.querySelectorAll<HTMLElement>('button:not(:disabled)')).find(b=>b.textContent===snap.toolLabel)
+    ;(m||tools.querySelector<HTMLElement>('.exitSelect')||filter)?.focus({preventScroll:true})
+   }else if(snap.toolKind==='enter'&&enterSelectBtn.isConnected&&!enterSelectBtn.hidden){
+    enterSelectBtn.focus({preventScroll:true})
+   }else if(filter.isConnected){
+    filter.focus({preventScroll:true})
+   }
+  }else if(snap.focusPane){
+   if(!pane.hidden&&snap.paneEntryId&&focus?.id===snap.paneEntryId){
+    const m=(snap.paneFocusKey?pane.querySelector<HTMLElement>(`[data-pane-focus="${snap.paneFocusKey}"]`):null)
+     ||(snap.paneRetryKey?(pane.querySelector<HTMLElement>(`[data-pane-retry="${snap.paneRetryKey}"]`)||pane.querySelector<HTMLElement>(`[data-pane-focus="${snap.paneRetryKey}"]`)):null)
+     ||(snap.paneClose?pane.querySelector<HTMLElement>('.end.icon'):null)
+     ||(snap.paneAria?(Array.from(pane.querySelectorAll<HTMLElement>('button:not(:disabled),a')).find(b=>b.getAttribute('aria-label')===snap.paneAria)||(snap.paneSection?pane.querySelector<HTMLElement>(`[data-pane-focus="${snap.paneSection}"]`):null)):null)
+     ||(!snap.paneAria&&snap.paneLabel?Array.from(pane.querySelectorAll<HTMLElement>('button:not(:disabled),a')).find(b=>b.textContent===snap.paneLabel):null)
+    ;(m||pane.querySelector<HTMLElement>('.end.icon')||filter)?.focus({preventScroll:true})
+   }else if(!pane.hidden&&!snap.paneEntryId&&!focus){
+    const m=snap.paneClose?pane.querySelector<HTMLElement>('.end.icon'):(snap.paneLabel?Array.from(pane.querySelectorAll<HTMLElement>('button:not(:disabled),a')).find(b=>b.textContent===snap.paneLabel):null)
+    ;(m||pane.querySelector<HTMLElement>('.end.icon')||filter)?.focus({preventScroll:true})
+   }else if(filter.isConnected){
+    filter.focus({preventScroll:true})
+   }
+  }
+ }
+ const syncShareStateFromPage=(r:Listing,freshItems?:Entry[])=>{
+  const prevFolder=currentFolder
+  if(!r.current)return {changed:false,prevFolder}
+  const nextFolder=r.current
+  const permChanged=(prevFolder?.permission||'')!==(nextFolder.permission||'')
+  const rootChanged=(prevFolder?.shareRootId||'')!==(nextFolder.shareRootId||'')
+  const shareIdChanged=(prevFolder?.shareId||'')!==(nextFolder.shareId||'')
+  const metaChanged=permChanged||rootChanged||shareIdChanged
+   ||(prevFolder?.ownerName||'')!==(nextFolder.ownerName||'')
+   ||(prevFolder?.shareNote||'')!==(nextFolder.shareNote||'')
+   ||(prevFolder?.sharedAt||'')!==(nextFolder.sharedAt||'')
+  if(!metaChanged)return {changed:false,prevFolder}
+  const prevRoot=prevFolder?.shareRootId||''
+  currentFolder=nextFolder
+  if(Array.isArray(r.breadcrumbs))currentCrumbs=r.breadcrumbs
+  syncFolderChrome(items)
+  renderBreadcrumbs(Array.isArray(r.breadcrumbs)?r.breadcrumbs:currentCrumbs)
+  const shareChanged=permChanged||rootChanged||shareIdChanged
+  if(shareChanged){
+   const freshById=new Map<string,Entry>()
+   for(const fi of freshItems||[])freshById.set(fi.id,fi)
+   const nextPerm=nextFolder.permission
+   const nextRoot=nextFolder.shareRootId||undefined
+   const patchEntry=(it:Entry)=>{
+    const fresh=freshById.get(it.id)
+    if(fresh){
+     if(fresh.permission)it.permission=fresh.permission
+     it.shareRootId=fresh.shareRootId||undefined
+     if(fresh.shareId)it.shareId=fresh.shareId
+     return
+    }
+    if(!it.shareRootId||it.shareRootId===prevRoot){
+     if(nextPerm)it.permission=nextPerm
+     it.shareRootId=nextRoot
+    }
+   }
+   for(const it of items)patchEntry(it)
+   for(const it of filterExtra)patchEntry(it)
+   clearDetails()
+  }
+  return {changed:shareChanged,prevFolder}
  }
  const emitFolderListUpdated=()=>{
   if(!home||signal.aborted)return
@@ -2842,11 +2988,13 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const r=await files(parent,{sort:reqSort,order:reqDesc?'desc':'asc',filter:reqFilter,limit:String(FOLDER_PAGE_SIZE),cursor:reqCursor},ctrl.signal)
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen||seq!==filterSeq||reqFilter!==filterText||reqSort!==sort.value||reqDesc!==desc)return
    const scrollTop=area.scrollTop,scrollLeft=area.scrollLeft
+   const chromeSnap=captureShareChromeFocus()
    const seen=new Set<string>(items.map(y=>y.id))
    for(const y of filterExtra)seen.add(y.id)
    for(const it of (r.items||[])){
     if(!seen.has(it.id)){seen.add(it.id);filterExtra.push(it)}
    }
+   const shareSync=syncShareStateFromPage(r,r.items)
    filterHasMore=Boolean(r.hasMore&&r.nextCursor)
    filterCursor=filterHasMore?String(r.nextCursor):''
    filterChecked=true
@@ -2855,12 +3003,16 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(append)filterViewGen++
    preserveTableFocus(()=>{
     apply(true)
-    if(append){
+    if(append||shareSync.changed){
      area.scrollTop=scrollTop
      area.scrollLeft=scrollLeft
      renderVirtualRows(true)
     }
    })
+   if(shareSync.changed){
+    announceShareTransition(shareSync.prevFolder,currentFolder)
+    restoreShareChromeFocus(chromeSnap)
+   }
    emitFolderListUpdated()
    renderPager()
   }catch(e){
@@ -2905,10 +3057,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const r=await files(parent,folderParams(reqCursor),ctrl.signal)
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen||reqSort!==sort.value||reqDesc!==desc)return
    const scrollTop=area.scrollTop,scrollLeft=area.scrollLeft
+   const chromeSnap=captureShareChromeFocus()
    const seen=new Set(items.map(y=>y.id))
    for(const it of (r.items||[])){
     if(!seen.has(it.id)){seen.add(it.id);items.push(it)}
    }
+   const shareSync=syncShareStateFromPage(r,r.items)
    pageHasMore=Boolean(r.hasMore&&r.nextCursor)
    pageCursor=pageHasMore?String(r.nextCursor):''
    loadingMore=false
@@ -2919,6 +3073,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     area.scrollLeft=scrollLeft
     renderVirtualRows(true)
    })
+   if(shareSync.changed){
+    announceShareTransition(shareSync.prevFolder,currentFolder)
+    restoreShareChromeFocus(chromeSnap)
+   }
    emitFolderListUpdated()
    renderPager()
   }catch(e){
@@ -2961,7 +3119,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   loadMoreCtrl?.abort();loadMoreCtrl=null
   resetFilterTail()
   hideStaleNotice()
-  refreshErrCount=0;unsatisfiedCursorRetries=0;needsOnlineRefresh=false;needsLoadMoreResume=false;offlineDuringFetch=false;offlineDuringRefresh=false
+  refreshErrCount=0;unsatisfiedCursorRetries=0;needsOnlineRefresh=false;needsOnlineRefreshReason='';needsLoadMoreResume=false;offlineDuringFetch=false;offlineDuringRefresh=false
   const preFetchAcks=pendingRefresh?pendingRefresh.acks:[]
   pendingRefresh=null
   pageCursor='';pageHasMore=false;loadingMore=false;loadMoreErr=''
@@ -3073,9 +3231,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen)return
    if(e instanceof DOMException&&e.name==='AbortError')return
    const accessDenied=e instanceof ApiError&&(e.status===403||e.status===404)
-   if(home&&parent&&accessDenied){
+   if(parent&&accessDenied){
+    items=[];visible=[]
+    selected.clear();selectMode=false;multiOriginId='';focus=undefined
     currentFolder=undefined
-    window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:false}}))
+    clearDetails()
+    if(home){
+     window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:false}}))
+    }
+    renderPane()
    }
    const navFallback=parent&&accessDenied
     ?(trash?[btn(views.shared,()=>go('shared'),'outline'),btn(labels.trash,()=>go('trash'),'outline')]:home?[btn(views.shared,()=>go('shared'),'outline'),btn(views.files,()=>go('files'),'outline')]:[])
@@ -3168,33 +3332,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     }
    }
    if(wouldLoseDeepState){
-    const prevFolder=currentFolder
-    const prevRO=isReadOnlyDir()
-    const prevRoot=currentFolder?.shareRootId||''
-    const activeDeep=document.activeElement instanceof HTMLElement?document.activeElement:null
-    const deepFocusBanner=Boolean(activeDeep&&readonlyBanner.contains(activeDeep))
-    const deepBannerLabel=deepFocusBanner?(activeDeep?.textContent||''):''
-    const deepFocusNewFolder=Boolean(newFolderBtn&&activeDeep===newFolderBtn)
-    const deepFocusCrumb=Boolean(activeDeep&&crumb.contains(activeDeep))
-    const deepCrumbHref=deepFocusCrumb?(activeDeep?.getAttribute('href')||''):''
-    currentFolder=firstPage.current
-    currentCrumbs=firstPage.breadcrumbs||[]
-    syncFolderChrome(items)
-    renderBreadcrumbs(firstPage.breadcrumbs)
-    const shareChanged=prevRO!==isReadOnlyDir()||prevRoot!==(currentFolder?.shareRootId||'')
-    if(shareChanged&&currentFolder){
-     const nextPerm=currentFolder.permission
-     const nextRoot=currentFolder.shareRootId
-     for(const it of items){
-      if(nextPerm)it.permission=nextPerm
-      if(nextRoot)it.shareRootId=nextRoot
-     }
-     for(const it of filterExtra){
-      if(nextPerm)it.permission=nextPerm
-      if(nextRoot)it.shareRootId=nextRoot
-     }
-     clearDetails()
-    }
+    const deepChromeSnap=captureShareChromeFocus()
+    const shareSync=syncShareStateFromPage(firstPage,firstPage.items)
+    const shareChanged=shareSync.changed
     const noticeMsg=loadedPages>SILENT_REFRESH_MAX_PAGES
      ?'当前目录有新变动；您已加载超过 50 页且正位于较深位置或已选较深项目，为保留当前位置与选择，暂未自动截断刷新。|This folder has new changes. More than 50 pages are loaded and your position or selection is beyond page 50, so automatic refresh was paused to keep your place.|このフォルダに新しい変更があります。50ページ超を読み込み中で深い位置を閲覧・選択中のため、位置と選択を保持するよう自動更新を一時停止しました。'
      :'当前目录有新变动；当前筛选已加载大量后续匹配且正位于较深位置或已选较深项目，为保留当前位置与选择，暂未自动截断刷新。|This folder has new changes. Many filtered matches are loaded and your position or selection is deep in the list, so automatic refresh was paused to keep your place.|このフォルダに新しい変更があります。絞り込み結果の深い位置を閲覧・選択中のため、位置と選択を保持するよう自動更新を一時停止しました。'
@@ -3216,18 +3356,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      draw()
      area.scrollTop=st;area.scrollLeft=sl
      renderVirtualRows(true)
-     announceShareTransition(prevFolder,currentFolder)
-     if(!document.querySelector('dialog')){
-      if(deepFocusNewFolder&&(!newFolderBtn||newFolderBtn.hidden||newFolderBtn.disabled)){
-       ;(crumb.querySelector<HTMLElement>('a')||filter)?.focus({preventScroll:true})
-      }else if(deepFocusBanner){
-       const m=deepBannerLabel?Array.from(readonlyBanner.querySelectorAll<HTMLElement>('button:not(:disabled)')).find(b=>b.textContent===deepBannerLabel):null
-       ;(m||readonlyBanner.querySelector<HTMLElement>('button:not(:disabled)')||crumb.querySelector<HTMLElement>('a')||filter)?.focus({preventScroll:true})
-      }else if(deepFocusCrumb){
-       const m=deepCrumbHref?Array.from(crumb.querySelectorAll<HTMLElement>('a')).find(a=>a.getAttribute('href')===deepCrumbHref):null
-       ;(m||crumb.querySelector<HTMLElement>('a')||filter)?.focus({preventScroll:true})
-      }
-     }
+     announceShareTransition(shareSync.prevFolder,currentFolder)
+     restoreShareChromeFocus(deepChromeSnap)
     }
     // Deliberately do NOT advance change cursor: items were NOT refreshed, so unprocessed cursor must not be skipped.
     pausedDeep=true
@@ -3402,6 +3532,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    acksSettled=true
    refreshErrCount=0
    needsOnlineRefresh=false
+   needsOnlineRefreshReason=''
    flushAckEntries(satisfied,true,appliedCursor)
    if(state.user?.id&&r.changeCursor!=null)notifSync.noteListingCursor(state.user.id,r.changeCursor,false)
    if(unsatisfied.length){
@@ -3439,6 +3570,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     if(transientErr&&mountedOnce&&table.isConnected){
      if(typeof navigator!=='undefined'&&navigator.onLine===false){
       needsOnlineRefresh=true
+      if(fileReasonPriority(req.reason)>fileReasonPriority(needsOnlineRefreshReason))needsOnlineRefreshReason=req.reason
      }else if(refreshErrCount<3&&!refreshRetryTimer){
       const delay=1500*(2**refreshErrCount)
       refreshErrCount++
@@ -3449,6 +3581,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
       },delay)
      }else if(refreshErrCount>=3){
       needsOnlineRefresh=true
+      if(fileReasonPriority(req.reason)>fileReasonPriority(needsOnlineRefreshReason))needsOnlineRefreshReason=req.reason
      }
     }else if(pendingRefresh){
      drainPendingIfReady(false)
@@ -3465,28 +3598,46 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
  }
  function leaveCurrentShare(cf:NonNullable<Listing['current']>){
+  if(leavingCurrentShare)return
   const rootId=cf.shareRootId||cf.id
   const rootName=shareRootNameFor(cf)
   const subName=cf.id!==rootId?cf.name:undefined
   let navigatedAway=false
   ask(leaveShareLabel,leaveShareConfirm(rootName,subName),async()=>{
+   if(leavingCurrentShare||signal.aborted)return
    leavingCurrentShare=true
    cancelRefreshTimers()
+   fetchCtrl?.abort();fetchCtrl=null;initialLoading=false;offlineDuringFetch=false
    refreshCtrl?.abort();refreshCtrl=null;refreshInFlight=false;offlineDuringRefresh=false
    loadMoreCtrl?.abort();loadMoreCtrl=null;loadingMore=false
+   filterCtrl?.abort();filterCtrl=null;filterLoading=false
+   if(filterTimer){clearTimeout(filterTimer);filterTimer=0}
+   const leaveGen=++listGen
+   let probeTransientErr=false
    try{
-    await leaveShare(rootId,cf.shareId,signal)
-    if(signal.aborted)return
+    try{
+     await leaveShare(rootId,cf.shareId,signal)
+    }catch(err){
+     if(err instanceof ApiError&&(err.status===403||err.status===404)){
+      mergePendingRefresh({reason:'revoke',resync:true,opaque:true})
+     }
+     throw err
+    }
+    if(signal.aborted||leaveGen!==listGen)return
     const l=lang()
     try{
+     const scrollTop=area.scrollTop,scrollLeft=area.scrollLeft,paneScroll=pane.scrollTop,paneEntryId=pane.dataset.entryId||''
      const probe=await files(parent,folderParams(),signal)
-     if(signal.aborted)return
-     const gen=++listGen
-     const applied=await applyListing(probe,true,signal,gen,undefined,{suppressShareNotice:true})
-     if(!applied||signal.aborted||gen!==listGen)return
+     if(signal.aborted||leaveGen!==listGen)return
+     const applied=await applyListing(probe,true,signal,leaveGen,undefined,{suppressShareNotice:true})
+     if(!applied||signal.aborted||leaveGen!==listGen)return
+     area.scrollTop=scrollTop
+     area.scrollLeft=scrollLeft
+     pane.scrollTop=paneEntryId&&(focus?.id||'')===paneEntryId?paneScroll:0
      renderVirtualRows(true)
      renderPager()
      if(state.user?.id&&probe.changeCursor!=null)notifSync.noteListingCursor(state.user.id,probe.changeCursor,false)
+     if(isFilterTailActive()&&!filterChecked&&!filterLoading&&!filterErr&&!filterTimer)scheduleFilterTail()
      const stillRO=probe.current?.permission==='read'
      const msg=stillRO
       ?(l==='en'?`Left share "${rootName}". This folder remains accessible through another active share (Read-only); path and permissions have been updated.`:l==='ja'?`「${rootName}」の共有から退出しました。別の有効な共有経路により閲覧のみ継続できます（経路と権限を更新済み）。`:`已退出「${rootName}」的共享；当前目录仍通过其他有效共享路径可访问（只读），已同步更新路径与操作权限。`)
@@ -3494,15 +3645,44 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      toast(msg)
      announce(msg)
     }catch(err){
-     if(signal.aborted||(err instanceof DOMException&&err.name==='AbortError'))return
-     const msg=l==='en'?`Left shared folder "${rootName}".`:l==='ja'?`共有フォルダ「${rootName}」から退出しました。`:`已退出共享文件夹「${rootName}」。`
-     toast(msg)
-     navigatedAway=true
-     go('shared')
+     if(signal.aborted||leaveGen!==listGen||(err instanceof DOMException&&err.name==='AbortError'))return
+     if(err instanceof ApiError&&(err.status===403||err.status===404)){
+      const msg=l==='en'?`Left shared folder "${rootName}".`:l==='ja'?`共有フォルダ「${rootName}」から退出しました。`:`已退出共享文件夹「${rootName}」。`
+      toast(msg)
+      announce(msg)
+      navigatedAway=true
+      go('shared')
+      return
+     }
+     if(err instanceof ApiError&&err.status===401)return
+     const warnMsg=l==='en'
+      ?`Left share "${rootName}", but verifying remaining folder access failed due to a network or server error. Refresh or wait for reconnection to confirm access.`
+      :l==='ja'
+       ?`「${rootName}」の共有から退出しましたが、ネットワークまたはサーバーエラーにより残り権限の確認に失敗しました。更新または再接続後に最新状態を確認してください。`
+       :`已退出「${rootName}」的共享，但因网络或服务异常暂未能核实当前目录的剩余访问权限，请稍后刷新或待网络恢复后确认。`
+     toast(warnMsg,true)
+     announce(warnMsg)
+     probeTransientErr=true
     }
    }finally{
     leavingCurrentShare=false
-    if(!navigatedAway&&!signal.aborted&&pendingRefresh)queueMicrotask(()=>drainPendingIfReady(false))
+    if(!navigatedAway&&!signal.aborted){
+     if(probeTransientErr){
+      mergePendingRefresh({reason:'revoke',resync:true,opaque:true})
+      if(typeof navigator!=='undefined'&&navigator.onLine===false){
+       needsOnlineRefresh=true
+       if(fileReasonPriority('revoke')>fileReasonPriority(needsOnlineRefreshReason))needsOnlineRefreshReason='revoke'
+      }else if(!refreshRetryTimer){
+       refreshErrCount=Math.max(refreshErrCount,1)
+       refreshRetryTimer=window.setTimeout(()=>{
+        refreshRetryTimer=0
+        drainPendingIfReady(true)
+       },1500)
+      }
+     }else if(pendingRefresh){
+      queueMicrotask(()=>drainPendingIfReady(false))
+     }
+    }
    }
   },()=>{
    if(navigatedAway||signal.aborted||document.querySelector('dialog[open]'))return
@@ -3626,8 +3806,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   if((!mountedOnce||!table.isConnected)&&!initialLoading){void fetchFiles();return}
   if(needsOnlineRefresh){
+   const nextReason=needsOnlineRefreshReason||'change'
    needsOnlineRefresh=false
-   scheduleSilentRefresh({reason:'change',opaque:true})
+   needsOnlineRefreshReason=''
+   scheduleSilentRefresh({reason:nextReason,resync:true,opaque:true,immediate:true})
    return
   }
   if(isFilterTailActive()&&(filterErr||needsFilterResume)&&!filterLoading&&!refreshInFlight&&!pendingRefresh){needsFilterResume=false;filterErr='';renderPager();void fetchFilterTail(filterChecked)}
@@ -3638,6 +3820,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(fetchCtrl||initialLoading)offlineDuringFetch=true
   if(refreshCtrl||refreshInFlight)offlineDuringRefresh=true
   if(refreshTimer||refreshRetryTimer||pendingRefresh){
+   if(pendingRefresh&&fileReasonPriority(pendingRefresh.reason)>fileReasonPriority(needsOnlineRefreshReason))needsOnlineRefreshReason=pendingRefresh.reason
    cancelRefreshTimers()
    needsOnlineRefresh=true
   }
@@ -3653,6 +3836,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    fetchCtrl?.abort();fetchCtrl=null;initialLoading=false
   }
   if(refreshCtrl||refreshInFlight||pendingRefresh){
+   if(pendingRefresh&&fileReasonPriority(pendingRefresh.reason)>fileReasonPriority(needsOnlineRefreshReason))needsOnlineRefreshReason=pendingRefresh.reason
    const dropped=pendingRefresh?.acks||[]
    pendingRefresh=null
    flushAckEntries(dropped,false)
