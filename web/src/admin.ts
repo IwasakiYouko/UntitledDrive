@@ -1256,9 +1256,12 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
   ))
  }
  if(key==='backup'){
+  if(!values||typeof values!=='object'||typeof values.enabled!=='boolean'){
+   throw Error(t('灾备设置响应缺少开启状态字段，已禁用保存以防误关闭灾备；请重试加载。|Backup settings response is missing the enabled state; saving is blocked to prevent turning off backups. Please retry.|災害復旧設定の有効状態フィールドが不足しているため保存を停止しました。再試行してください。'))
+  }
   let drRiskDismissed=false
   try{drRiskDismissed=sessionStorage.getItem('drive.admin.drRisk.hide')==='1'}catch{}
-  if(values.enabled!==true&&!drRiskDismissed){
+  if(values.enabled===false&&!drRiskDismissed){
    const risk=h('p','error snapAlert wrap',t('! 灾备备份未开启：误删或数据库损坏可能无法恢复。请配置独立的 0700 备份目录并开启定期备份。|! Disaster recovery backups are disabled: accidental deletion or database loss may be unrecoverable. Configure an isolated 0700 backup directory and enable scheduled backups.|! 災害復旧バックアップが無効です。誤削除や障害時に復旧できない可能性があります。独立した0700の保存先を設定して定期バックアップを有効にしてください。'))
    risk.role='alert'
    const riskBox=card(
@@ -1273,6 +1276,11 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
     },'outline'))
    )
    topNotices.push(riskBox)
+  }
+  if(!bs||typeof bs.dirReady!=='boolean'){
+   const unkNotice=h('p','envNotice wrap',t('备份目录与快照状态摘要暂缺（未知），请勿据此视为无快照或目录正常，请刷新核实。|Backup directory and snapshot status summary is unavailable (unknown). Do not assume no snapshots exist or the directory is healthy; refresh to verify.|バックアップ先とスナップショット状態の要約が取得できません（不明）。スナップショットなし・正常とはみなさず更新して確認してください。'))
+   unkNotice.setAttribute('role','status')
+   topNotices.push(unkNotice)
   }
   if(bs&&bs.dirReady===false){
    if(values.enabled===true){

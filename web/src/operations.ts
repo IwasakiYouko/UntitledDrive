@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {supported} from './channels'
 import {api,id,list,patch,post,query,response,type Data} from './api'
-import {btn,card,closeText,copyStrict,date,div,empty,facts,fail,field,topErrorForm,h,hint,input,labels,lang,link,load,message,modal,row,select,size,state,statusName,t,title,toast,type Child} from './ui'
+import {btn,card,closeText,copyStrict,date,div,empty,facts,fail,field,topErrorForm,h,hint,input,isUncertainResponse,labels,lang,link,load,message,modal,row,select,size,state,statusName,t,title,toast,type Child} from './ui'
 
 const backupPath='/admin/backup'
 export const limits:Record<string,[number,number]>={
@@ -255,17 +255,26 @@ export function backups(signal?:AbortSignal){
  autoBar.setAttribute('role','region')
  autoBar.setAttribute('aria-label',t('自动刷新控制|Auto-refresh controls|自動更新コントロール'))
  autoBar.hidden=true
- let timer=0,disposed=false,loadedOnce=false,autoPaused=false,requestSeq=0
+ let timer=0,disposed=false,loadedOnce=false,autoPaused=false,requestSeq=0,startInFlight=false
  let fetchCtrl:AbortController|null=null,fetchIsAuto=false
  let lastSyncedAt:number|null=null,syncFailed=false,syncError=''
+ let lastBackupStatus:Data|null=null
  let syncOpenModal:(()=>void)|null=null
  let activeModal:HTMLDialogElement|null=null
  let selectedId='',snapshots:Data[]=[],lastGuideKey='',lastListKey='',lastDirAlertKey=''
+ const verifyingIds=new Set<string>()
  const renderDirAlert=(bs:Data|null)=>{
-  const nextKey=bs&&bs.dirReady===false?`${bs.enabled===true?'1':'0'}:${String(bs.dirCode||'')}`:''
+  const statusUnknown=!bs||typeof bs.enabled!=='boolean'||typeof bs.dirReady!=='boolean'
+  const nextKey=statusUnknown?'unknown':bs.dirReady===false?`err:${bs.enabled?'1':'0'}:${String(bs.dirCode||'')}`:'ok'
   if(nextKey===lastDirAlertKey)return
   lastDirAlertKey=nextKey
-  if(!bs||bs.dirReady!==false){dirAlertHost.replaceChildren();return}
+  if(statusUnknown){
+   const note=h('p','envNotice wrap',t('灾备开启状态或独立备份目录状态暂不可知（响应字段缺失），请勿据此视为未开启或目录正常，请刷新核实。|Backup schedule or directory status is unavailable (missing status fields). Do not assume backups are off or the directory is healthy; refresh to verify.|災害復旧の有効状態または独立バックアップ先の状態が不明です（応答項目不足）。無効や正常とはみなさず更新して確認してください。'))
+   note.setAttribute('role','status')
+   dirAlertHost.replaceChildren(note)
+   return
+  }
+  if(bs.dirReady!==false){dirAlertHost.replaceChildren();return}
   const msg=bs.enabled===true
    ?t('! 定期备份已开启，但独立备份目录当前不可用，新建备份将失败：|! Scheduled backups are enabled, but the backup directory is currently unavailable and new snapshots will fail: |! 定期バックアップは有効ですがバックアップ先が利用できず、新規バックアップは失敗します：')+backupDirHint(String(bs.dirCode||''))+t('（已有的「可用」快照记录仍保留，恢复请以实际备份介质与服务器命令校验为准。）| (Existing Ready snapshot records are preserved; verify actual backup media via server CLI before restoring.)|（既存の「利用可能」記録は保持されます。復元時は実メディアとサーバーコマンドで検証してください。）')
    :t('! 独立备份目录当前不可用：|! Backup directory is currently unavailable: |! 独立バックアップ先が現在利用できません：')+backupDirHint(String(bs.dirCode||''))
@@ -342,7 +351,9 @@ export function backups(signal?:AbortSignal){
   const c=snapshots.find(x=>String(x.id)===selectedId)
   return c?'sel:'+snapKey(c):'missing:'+selectedId
  }
- const listKey=()=>snapshots.length?'items:'+snapshots.map(r=>snapKey(r)+':'+(r.status==='ready'&&selectedId===String(r.id)?'1':'0')).join('|'):'empty'
+ const listKey=()=>snapshots.length
+  ?'items:'+snapshots.map(r=>snapKey(r)+':'+(r.status==='ready'&&selectedId===String(r.id)?'1':'0')+':'+(verifyingIds.has(String(r.id||''))?'1':'0')).join('|')
+  :'empty:'+(lastBackupStatus&&typeof lastBackupStatus.enabled==='boolean'?(lastBackupStatus.enabled?'on':'off'):'unk')+':'+(lastBackupStatus&&typeof lastBackupStatus.dirReady==='boolean'?(lastBackupStatus.dirReady?'ok':'bad'):'unk')
  const recoveryHints=()=>[
   hint('请让服务器管理员在全新空实例上校验并恢复此快照。恢复后共享链接会失效，邮件和第三方登录需要重新开启。|Ask the server administrator to verify and restore this snapshot on an empty instance. Links expire and email and external sign-in must be re-enabled.|新しい空の環境で管理者が検証・復元してください。共有リンクは無効になり、メールと外部ログインの再設定が必要です。'),
   hint('需要空数据库和空文件目录。请事先保管原主密钥，恢复后检查文件一致性。|Use an empty database and file directory. Keep the original master key separately and check file consistency after recovery.|空のデータベースと保存先が必要です。元のマスターキーを別に保管し、復旧後に整合性を確認してください。')
@@ -397,7 +408,10 @@ export function backups(signal?:AbortSignal){
   return null
  }
  const snapBadge=(st:string)=>{
-  const label=t(states[st]||st)
+  if(!st||!Object.hasOwn(states,st)){
+   return h('span','stateTag warn poolTag','? '+(st||t('未知|Unknown|不明')))
+  }
+  const label=t(states[st])
   if(st==='ready')return h('span','stateTag poolTag','✓ '+label)
   if(st==='failed')return h('span','stateTag bad poolTag','! '+label)
   return h('span','stateTag warn poolTag','↻ '+label)
@@ -521,7 +535,12 @@ export function backups(signal?:AbortSignal){
   const focusedRole=(activeEl?.dataset.snapRole as 'pick'|'verify'|'recovery'|undefined)||'pick'
   const canRestoreFocus=!document.querySelector('dialog[open]')
   if(!snapshots.length){
-   listBox.replaceChildren(hint('暂无备份快照记录。若已配置独立备份目录并开启定期备份，后台将按计划生成快照，也可点击上方「立即备份」立即排队。|No snapshots yet. Once a separate backup directory is configured and scheduled backups are enabled, snapshots will run automatically or via Back up now.|スナップショットはまだありません。独立バックアップ先を設定して定期バックアップを有効にすると自動実行され、「今すぐバックアップ」でもキュー投入できます。'))
+   const emptyMsg=lastBackupStatus?.enabled===true&&lastBackupStatus?.dirReady===true
+    ?'暂无备份快照记录。定期备份已开启，后台将按计划生成快照，也可点击上方「立即备份」立即排队。|No snapshots yet. Scheduled backups are enabled and will run on schedule, or click Back up now to queue one.|スナップショットはまだありません。定期バックアップが有効なため予定どおり実行され、「今すぐバックアップ」でキュー投入もできます。'
+    :lastBackupStatus?.enabled===false
+     ?'暂无备份快照记录（定期备份当前未开启；如已配置独立备份目录，也可点击上方「立即备份」手动排队一次）。|No snapshots yet (scheduled backups are currently off; if an isolated backup directory is configured, you can still click Back up now to queue a manual snapshot).|スナップショットはまだありません（定期バックアップは現在無効です。独立バックアップ先が設定済みなら「今すぐバックアップ」で手動キュー投入できます）。'
+     :'暂无备份快照记录（请结合上方目录与状态提示核对灾备配置，勿将未知状态视为未开启或目录正常）。|No snapshots yet (check the directory and status notices above rather than assuming backups are off or healthy).|スナップショットはまだありません（上の状態案内を確認してください。不明状態を無効や正常とはみなさないでください）。'
+   listBox.replaceChildren(hint(emptyMsg))
    if(focusedId&&canRestoreFocus)(guide.querySelector<HTMLElement>('[data-guide-role]')||refreshBtn).focus({preventScroll:true})
    return
   }
@@ -533,8 +552,8 @@ export function backups(signal?:AbortSignal){
    }
   }
   const nodes=snapshots.map(r=>{
-   const sid=String(r.id),ready=r.status==='ready',isSelected=ready&&selectedId===sid
-   const cardSig=snapKey(r)+':'+(isSelected?'1':'0')
+   const sid=String(r.id),ready=r.status==='ready',isSelected=ready&&selectedId===sid,isVerifying=verifyingIds.has(sid)
+   const cardSig=snapKey(r)+':'+(isSelected?'1':'0')+':'+(isVerifying?'1':'0')
    const reused=existingCards.get(sid)
    if(reused&&reused.dataset.snapSig===cardSig)return reused
    const pick=btn(isSelected?'✓ 已选用于恢复说明|✓ Selected for recovery|✓ 復旧手順用に選択中':'○ 选择查看恢复说明|○ Select for recovery|○ 復旧手順用に選択',()=>{if(!ready)return;selectSnapshot(sid)},'snapPick '+(isSelected?'selected':'outline'))
@@ -551,20 +570,31 @@ export function backups(signal?:AbortSignal){
     const next=e.key==='Home'?0:e.key==='End'?picks.length-1:(idx+(e.key==='ArrowDown'||e.key==='ArrowRight'?1:-1)+picks.length)%picks.length
     picks[next]?.focus()
    })
-   const verify=btn('校验|Verify|検証',async()=>{
+   const verify=btn(isVerifying?'校验中…|Verifying…|検証中…':'校验|Verify|検証',async()=>{
+    if(disposed||verifyingIds.has(sid))return
+    verifyingIds.add(sid)
+    renderList(true)
     try{
      const result=await post(backupPath+'/'+id(sid)+'/verify')
-     if(!result.verified)throw Error(t('校验未通过|Verification failed|検証失敗'))
-     toast(t('校验通过|Verified|検証済み')+' · '+size(result.size))
+     if(disposed||!area.isConnected)return
+     if(!result||typeof result!=='object'||result.verified!==true)throw Error(t('校验未通过|Verification failed|検証失敗'))
+     const szText=typeof result.size==='number'&&Number.isFinite(result.size)&&result.size>=0?' · '+size(result.size):''
+     toast(t('校验通过|Verified|検証済み')+szText)
+     verifyingIds.delete(sid)
+     renderList(true)
      await update(false)
      if(!disposed&&area.isConnected&&!document.querySelector('dialog[open]')&&(document.activeElement===document.body||document.activeElement===null||document.activeElement===verify)){
       if(!focusSnapshot(sid,'verify',true))refreshBtn.focus({preventScroll:true})
      }
     }catch(e){
+     verifyingIds.delete(sid)
+     if(disposed||!area.isConnected)return
+     renderList(true)
      void update(false)
      throw e
     }
    },'outline')
+   if(isVerifying)verify.disabled=true
    verify.dataset.snapRole='verify'
    verify.setAttribute('aria-label',`${t('校验|Verify|検証')}：${date(r.createdAt)}`)
    verify.addEventListener('click',e=>e.stopPropagation())
@@ -678,7 +708,9 @@ export function backups(signal?:AbortSignal){
     r.verifiedAt?hint(t('上次校验|Last verified|最終検証')+' · '+date(r.verifiedAt)):ready&&hint('尚未记录校验时间|Not yet verified|未検証'),
     !ready&&hint(r.status==='failed'
      ?'该快照备份失败，暂不可用于恢复。|This snapshot failed and cannot be used for recovery.|このスナップショットは失敗したため復旧には使用できません。'
-     :'该快照尚未完成校验，变为「可用」后才可用于恢复。|This snapshot is not ready yet; it can be selected for recovery once Ready.|このスナップショットは未完了です。「利用可能」になると復旧用に選択できます。'),
+     :r.status==='queued'||r.status==='running'
+      ?'该快照尚未完成校验，变为「可用」后才可用于恢复。|This snapshot is not ready yet; it can be selected for recovery once Ready.|このスナップショットは未完了です。「利用可能」になると復旧用に選択できます。'
+      :'该快照状态未知，暂不可用于恢复，请刷新核实。|This snapshot status is unknown and cannot be used for recovery; refresh to verify.|このスナップショットの状態は不明のため復旧には使用できません。更新して確認してください。'),
     r.error&&h('p','error',String(r.error)),
     ready&&row(pick,verify,recovery)
    )
@@ -713,7 +745,10 @@ export function backups(signal?:AbortSignal){
  }
  const update=async(isAuto=false,announceManual=false):Promise<void>=>{
   if(disposed)return
-  if(isAuto&&autoPaused)return
+  if(isAuto&&(autoPaused||(fetchCtrl&&!fetchIsAuto)||startInFlight||verifyingIds.size>0)){
+   if(!autoPaused)schedulePoll()
+   return
+  }
   clearTimer()
   const seq=++requestSeq
   const reqStartedAt=Date.now()
@@ -724,21 +759,27 @@ export function backups(signal?:AbortSignal){
   if(!loadedOnce){
    lastListKey=''
    syncInfo.hidden=true
+   guide.hidden=true
    listBox.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   }
   try{
    const res=await api<{items?:Data[];backupStatus?:Data}>(backupPath,'GET',undefined,ctrl.signal)
-   const items=Array.isArray(res?.items)?res.items:[]
-   const liveBs=(res?.backupStatus&&typeof res.backupStatus==='object'?res.backupStatus:null) as Data|null
    if(disposed||!area.isConnected||ctrl.signal.aborted)return
    if(seq!==requestSeq)return
    if(isAuto&&autoPaused)return
+   if(!res||typeof res!=='object'||!Array.isArray(res.items)){
+    throw Error(t('备份快照列表返回格式异常，请稍后重试。|Invalid snapshots response. Please retry.|スナップショット一覧の応答形式が不正です。再試行してください。'))
+   }
+   const items=res.items
+   const liveBs=(res.backupStatus&&typeof res.backupStatus==='object'?res.backupStatus:null) as Data|null
    const prevById=new Map<string,string>()
    for(const x of snapshots)prevById.set(String(x.id),String(x.status||''))
    const prevSig=lastListKey
    const wasLoaded=loadedOnce
    snapshots=items
+   lastBackupStatus=liveBs
    loadedOnce=true
+   guide.hidden=false
    lastSyncedAt=reqStartedAt
    syncFailed=false
    syncError=''
@@ -777,8 +818,13 @@ export function backups(signal?:AbortSignal){
    if(disposed||seq!==requestSeq||ctrl.signal.aborted)return
    if(!loadedOnce){
     lastListKey=''
+    lastDirAlertKey=''
+    dirAlertHost.replaceChildren()
     syncInfo.hidden=true
-    listBox.replaceChildren(h('div','error',message(e)),btn('重试|Retry|再試行',async()=>{
+    guide.hidden=true
+    const errEl=h('div','error',message(e))
+    errEl.setAttribute('role','alert')
+    listBox.replaceChildren(errEl,btn('重试|Retry|再試行',async()=>{
      await update(false)
      if(!disposed&&area.isConnected&&!document.querySelector('dialog[open]')&&(document.activeElement===document.body||document.activeElement===null||!document.activeElement.isConnected)){
       ;(listBox.querySelector<HTMLElement>('[data-snap-role="pick"],button:not(:disabled)')||refreshBtn).focus({preventScroll:true})
@@ -804,22 +850,36 @@ export function backups(signal?:AbortSignal){
   }
  }
  const start=btn('立即备份|Back up now|今すぐバックアップ',async()=>{
+  if(disposed||startInFlight)return
+  startInFlight=true
+  clearTimer()
   try{
    const result=await post(backupPath)
-   if(!result.id||!result.status)throw Error(t('无法确认备份状态|Unknown backup status|状態不明'))
-   toast(result.status==='queued'||result.status==='running'
+   if(disposed||!area.isConnected)return
+   const snapId=typeof result?.id==='string'?result.id.trim():''
+   const st=typeof result?.status==='string'?result.status.trim():''
+   if(!snapId||!st)throw Error(t('无法确认备份任务是否已排队，请刷新下方快照列表核实后再决定是否重试。|Could not confirm whether the backup job was queued; refresh the snapshot list before retrying.|バックアップがキュー投入されたか確認できません。下の一覧を更新して確認してから再試行してください。'))
+   toast(st==='queued'||st==='running'
     ?t('备份任务已加入后台队列（尚未完成校验），请在下方列表等待状态变为「可用」。|Backup job queued (not completed or verified yet). Watch the list below until status becomes Ready.|バックアップをキューに追加しました（未完了・未検証）。下の一覧で「利用可能」になるまでお待ちください。')
-    :t(states[result.status]||result.status))
+    :`${t('备份请求已受理（尚未确认完成校验），当前返回状态：|Backup request accepted (completion/verification not confirmed yet); returned status: |バックアップ要求を受理しました（完了・検証は未確認）。応答状態：')}${t(states[st]||st)}`)
+   startInFlight=false
    await update(false)
   }catch(e){
+   startInFlight=false
+   if(disposed||!area.isConnected)return
    void update(false)
+   if(isUncertainResponse(e)){
+    throw Error(t('未收到服务器完整响应，无法确认「立即备份」是否已排队；正在刷新列表，请先核实再决定是否重试以免重复排队。|Did not receive a complete server response, so it is uncertain whether the backup was queued. Refreshing the list—check before retrying to avoid duplicate jobs.|サーバーから完全な応答を受信できなかったため、バックアップがキュー投入されたか確認できません。一覧を更新して確認してから再試行してください。'))
+   }
    throw e
+  }finally{
+   startInFlight=false
   }
  },'primary')
  const refreshBtn=btn('刷新|Refresh|更新',()=>update(false,true),'outline')
- signal?.addEventListener('abort',()=>{disposed=true;syncOpenModal=null;if(activeModal?.open)activeModal.close();activeModal=null;clearTimer();requestSeq++;fetchCtrl?.abort();fetchCtrl=null})
+ signal?.addEventListener('abort',()=>{disposed=true;syncOpenModal=null;if(activeModal?.open)activeModal.close();activeModal=null;clearTimer();requestSeq++;fetchCtrl?.abort();fetchCtrl=null;verifyingIds.clear()},{once:true})
+ guide.hidden=true
  area.append(dirAlertHost,autoBar,syncInfo,srLive,listBox,guide)
- renderGuide(true)
  void update(false)
  return card(title('备份记录|Snapshots|バックアップ履歴'),row(start,refreshBtn),area)
 }
