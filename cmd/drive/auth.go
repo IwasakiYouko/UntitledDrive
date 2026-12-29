@@ -147,13 +147,17 @@ func (c *request) createWithTermsQuota(role, status string, termsVer *int64, ter
 			bad()
 		}
 	}
+	displayName := name
+	if rawDN := strings.TrimSpace(m.s("displayName")); rawDN != "" {
+		displayName = validateDisplayName(rawDN)
+	}
 	uid := id()
 	if termsVer != nil {
 		c.rows("insert into users(id,username,display_name,password,email,role,status,quota,accepted_terms_version,accepted_terms_at,accepted_terms_lang) values($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),$10)",
-			uid, name, fallback(m.s("displayName"), name), password(m.s("password"), m), email, role, status, quota, *termsVer, termsLang)
+			uid, name, displayName, password(m.s("password"), m), email, role, status, quota, *termsVer, termsLang)
 	} else {
 		c.rows("insert into users(id,username,display_name,password,email,role,status,quota) values($1,$2,$3,$4,$5,$6,$7,$8)",
-			uid, name, fallback(m.s("displayName"), name), password(m.s("password"), m), email, role, status, quota)
+			uid, name, displayName, password(m.s("password"), m), email, role, status, quota)
 	}
 	c.audit("create", uid)
 	return c.user(uid)
@@ -1206,6 +1210,36 @@ func (c *request) auth() any {
 	a := c.settings("auth")
 	site := c.settings("site")
 	key := c.method + " " + c.path
+	if c.method == "GET" && strings.HasPrefix(c.path, "/invite/") {
+		tok := strings.TrimPrefix(c.path, "/invite/")
+		if tok == "" || strings.Contains(tok, "/") {
+			bad()
+		}
+		limit("peek-token:"+c.peerKey(), 60)
+		_, invMeta, ok := c.peekInvite(tok)
+		if !ok {
+			fail(410, "invite_invalid", "邀请无效或已过期")
+		}
+		out := M{"valid": true}
+		if invMeta.Email != "" {
+			out["email"] = invMeta.Email
+		}
+		if invMeta.Domain != "" {
+			out["domain"] = invMeta.Domain
+		}
+		return out
+	}
+	if c.method == "GET" && strings.HasPrefix(c.path, "/reset/") {
+		tok := strings.TrimPrefix(c.path, "/reset/")
+		if tok == "" || strings.Contains(tok, "/") {
+			bad()
+		}
+		limit("peek-token:"+c.peerKey(), 60)
+		if c.one("select subject from challenges where digest=$1 and purpose='reset-token' and expires>now()", digest(tok)) == nil {
+			fail(410, "reset_link_expired", "重置链接已失效或已使用，请联系管理员重新签发")
+		}
+		return M{"valid": true}
+	}
 	switch key {
 	case "GET /captcha":
 		return c.challenge()

@@ -358,6 +358,14 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
    renderTermsState(false)
   }).catch(()=>{})
  }
+ const displayNameInput=register?input('displayName','text'):null
+ if(displayNameInput){
+  displayNameInput.maxLength=40
+  displayNameInput.autocomplete='name'
+  displayNameInput.placeholder=t('选填（1–40 字符，留空使用用户名）|Optional (1–40 chars; defaults to username)|任意（1〜40文字・空欄はユーザー名）')
+ }
+ const inviteConstraintHint=h('p','envNotice wrap')
+ inviteConstraintHint.hidden=true
  const pwField=(reset||register)?password():null
  const pwInputEl=pwField?pwField.querySelector<HTMLInputElement>('input[name="password"]'):null
  if(pwInputEl)pwInputEl.autocomplete='new-password'
@@ -365,8 +373,8 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  if(confirmInputEl)confirmInputEl.autocomplete='new-password'
  const pwMeterBox=pwInputEl?attachPasswordMeter(pwInputEl,{
   confirmInput:confirmInputEl||undefined,
-  getRefs:()=>[user.value,email.value,state.user?.username||'',state.user?.displayName||'',state.user?.email||''],
-  watchInputs:[user,email]
+  getRefs:()=>[user.value,displayNameInput?.value||'',email.value,state.user?.username||'',state.user?.displayName||'',state.user?.email||''],
+  watchInputs:[user,email,...(displayNameInput?[displayNameInput]:[])]
  }):null
  const authForm=form(reset?'重置密码|Reset password|再設定':name,async v=>{
  if(code)return finish(await post('/login/code',v))
@@ -402,37 +410,86 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   }
   throw e
  }
- },register&&field(labels.username,user,true),!(reset&&token)&&field(labels.email,email,!register),!register&&!token&&row(itemField('code','text','',true),send),pwField,pwMeterBox,confirmInputEl&&field(reset?'确认新密码|Confirm new password|新しいパスワード（確認）':'确认密码|Confirm password|パスワードの確認',confirmInputEl,true),consentNote,upcomingNote,termsBanner)
+ },register&&field(labels.username,user,true),displayNameInput&&field(labels.displayName,displayNameInput),!(reset&&token)&&field(labels.email,email,!register),inviteConstraintHint,!register&&!token&&row(itemField('code','text','',true),send),pwField,pwMeterBox,confirmInputEl&&field(reset?'确认新密码|Confirm new password|新しいパスワード（確認）':'确认密码|Confirm password|パスワードの確認',confirmInputEl,true),consentNote,upcomingNote,termsBanner)
  if(register){
   submitBtn=authForm.querySelector<HTMLButtonElement>('button[type="submit"],button:not([type])')
   syncSubmitDescribedBy()
   authForm.addEventListener('input',()=>{formTouched=true},{once:true})
  }
- box.append(title(name),authForm)
- if(register){
-  const availProviders=Array.isArray(state.site.providers)?state.site.providers:[]
-  const inWeChat=/micromessenger/i.test(navigator.userAgent)
-  if(token&&availProviders.length){
-   const provBox=renderProviderButtons(availProviders,{
-    action:'invite',
-    divider:'或使用以下方式接受邀请|Or accept invite with|または外部アカウントで招待を受ける',
-    onPick:p=>oauth(p,false,token),
-    inWeChat,
-    signal
-   })
-   if(provBox)box.append(provBox,hint('已有本站账号请先登录，再到个人设置中绑定快捷登录，避免创建重复账号。|Already have an account on this site? Sign in first and link it in Settings to avoid creating a duplicate account.|すでにアカウントをお持ちの方は先にログインし、設定から連携してください（重複アカウント防止）。'))
-  }else if(!token&&state.site.registration&&state.site.oauthAutoRegister&&availProviders.length){
-   const provBox=renderProviderButtons(availProviders,{
-    action:'register',
-    divider:'或使用以下方式注册新账号|Or create an account with|または外部アカウントで新規登録',
-    onPick:p=>oauth(p,false),
-    inWeChat,
-    signal
-   })
-   if(provBox)box.append(provBox,hint('第三方首次登录将进入欢迎确认页并创建全新普通用户账号（绝不自动合并已有账号，不导入第三方头像）。已有账号请先使用本地账号登录再绑定。|First-time third-party sign-in opens a welcome screen to create a new standard account (never auto-merged with existing accounts; no third-party avatar imported). If you already have an account, sign in locally first.|初回の外部ログインでは歓迎確認画面から新規一般アカウントを作成します（既存アカウントの自動統合・外部アバター取込なし）。既存アカウントをお持ちの方は先にローカルログインしてください。'))
+ const mountFormBody=()=>{
+  const kids:Child[]=[title(name),authForm]
+  if(register){
+   const availProviders=Array.isArray(state.site.providers)?state.site.providers:[]
+   const inWeChat=/micromessenger/i.test(navigator.userAgent)
+   if(token&&availProviders.length){
+    const provBox=renderProviderButtons(availProviders,{
+     action:'invite',
+     divider:'或使用以下方式接受邀请|Or accept invite with|または外部アカウントで招待を受ける',
+     onPick:p=>oauth(p,false,token),
+     inWeChat,
+     signal
+    })
+    if(provBox)kids.push(provBox,hint('已有本站账号请先登录，再到个人设置中绑定快捷登录，避免创建重复账号。|Already have an account on this site? Sign in first and link it in Settings to avoid creating a duplicate account.|すでにアカウントをお持ちの方は先にログインし、設定から連携してください（重複アカウント防止）。'))
+   }else if(!token&&state.site.registration&&state.site.oauthAutoRegister&&availProviders.length){
+    const provBox=renderProviderButtons(availProviders,{
+     action:'register',
+     divider:'或使用以下方式注册新账号|Or create an account with|または外部アカウントで新規登録',
+     onPick:p=>oauth(p,false),
+     inWeChat,
+     signal
+    })
+    if(provBox)kids.push(provBox,hint('第三方首次登录将进入欢迎确认页并创建全新普通用户账号（绝不自动合并已有账号，不导入第三方头像）。已有账号请先使用本地账号登录再绑定。|First-time third-party sign-in opens a welcome screen to create a new standard account (never auto-merged with existing accounts; no third-party avatar imported). If you already have an account, sign in locally first.|初回の外部ログインでは歓迎確認画面から新規一般アカウントを作成します（既存アカウントの自動統合・外部アバター取込なし）。既存アカウントをお持ちの方は先にローカルログインしてください。'))
+   }
   }
+  kids.push(link(back,'login'))
+  box.replaceChildren(...kids.filter((k):k is Node|string=>!!k))
  }
- box.append(link(back,'login'))
+ if(token&&(register||reset)){
+  const checkToken=async()=>{
+   box.replaceChildren(h('div','loading',t('正在核验链接有效性…|Checking link validity…|リンクの有効性を確認中…')))
+   try{
+    const info=await api((register?'/invite/':'/reset/')+id(token),'GET',undefined,signal)
+    if(signal?.aborted)return
+    if(register){
+     const lockedEmail=typeof info.email==='string'?info.email.trim():''
+     const restrictedDom=typeof info.domain==='string'?info.domain.trim():''
+     if(lockedEmail){
+      email.value=lockedEmail
+      email.readOnly=true
+      email.required=true
+      inviteConstraintHint.textContent=t('此邀请链接已限定为上述邮箱注册（不可修改）。|This invitation is locked to the email address above.|この招待リンクは上記のメールアドレス専用です（変更不可）。')
+      inviteConstraintHint.hidden=false
+     }else if(restrictedDom){
+      email.required=true
+      const l=lang()
+      inviteConstraintHint.textContent=l==='en'
+       ?`This invitation is restricted to @${restrictedDom} email addresses.`
+       :l==='ja'
+        ?`この招待リンクは @${restrictedDom} のメールアドレス専用です。`
+        :`此邀请链接仅限 @${restrictedDom} 域名邮箱注册。`
+      inviteConstraintHint.hidden=false
+     }
+    }
+    mountFormBody()
+   }catch(e){
+    if(signal?.aborted)return
+    if(e instanceof ApiError&&(e.status===410||e.status===404)){
+     const invTitle=register
+      ?'邀请无效或已过期|Invitation invalid or expired|招待リンクが無効または期限切れです'
+      :'重置链接已失效|Reset link unavailable|リセットリンクは無効です'
+     const invDesc=register
+      ?'此邀请链接无效、已过期、已被撤销或已用尽，请联系管理员重新获取。|This invitation link is invalid, expired, revoked, or already used. Contact an administrator for a new one.|この招待リンクは無効・期限切れ・取り消し済み、または利用上限に達しています。管理者へお問い合わせください。'
+      :'重置链接已失效或已使用，请联系管理员重新签发。|This reset link has expired or was already used. Contact an administrator for a new one.|このリセットリンクは期限切れまたは使用済みです。管理者に再発行をご依頼ください。'
+     box.replaceChildren(title(invTitle),hint(invDesc),link(login,'login','primary'))
+     return
+    }
+    box.replaceChildren(h('div','error',message(e)),row(btn('重试|Retry|再試行',()=>void checkToken(),'primary'),link(login,'login','outline')))
+   }
+  }
+  void checkToken()
+ }else{
+  mountFormBody()
+ }
  }
  return guest(box)
 }

@@ -619,7 +619,7 @@ func (c *request) route() any {
 			failTotpSetupRequired()
 		}
 		return c.oauth(p)
-	case "setup", "site", "pages", "login", "register", "reset", "email", "captcha":
+	case "setup", "site", "pages", "login", "register", "invite", "reset", "email", "captcha":
 		return c.auth()
 	case "public", "d":
 		return c.public(p)
