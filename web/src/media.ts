@@ -1983,7 +1983,7 @@ function makeSelectableShareUrlField(url:string,ariaLabel:string,opts?:{initialE
  const urlField=h('textarea','qrUrlText')
  urlField.readOnly=true
  urlField.spellcheck=false
- urlField.rows=2
+ urlField.rows=3
  urlField.value=url
  urlField.setAttribute('aria-label',ariaLabel)
  const alertEl=h('p','envNotice wrap')
@@ -2228,7 +2228,8 @@ async function buildShareQRBlock(webURL:string,opts:{protectedLink:boolean;hasDi
  if(svg){
   qrSlot.append(svg)
  }else{
-  qrSlot.append(h('p','muted wrap',t('当前网页链接过长，无法生成二维码，请直接复制下方链接。|This web link is too long to encode as a QR code. Copy the link below instead.|URLが長すぎるためQRコードを生成できません。下のリンクをコピーしてください。')))
+  qrSlot.classList.add('qrFallback')
+  qrSlot.append(h('p','wrap',t('当前网页链接过长，无法生成二维码，请直接复制下方链接。|This web link is too long to encode as a QR code. Copy the link below instead.|URLが長すぎるためQRコードを生成できません。下のリンクをコピーしてください。')))
  }
  const notes=h('div','stack qrNotes',
   hint('二维码仅包含网页分享链接（在本地生成，不经第三方服务）。|QR code encodes the web share link only (generated locally without external services).|QRコードには共有ページURLのみが含まれます（端末内でローカル生成され外部送信されません）。'),
@@ -2237,6 +2238,52 @@ async function buildShareQRBlock(webURL:string,opts:{protectedLink:boolean;hasDi
  )
  const el=h('div','stack qrBlock',qrSlot,notes)
  return {el,clear(){qrSlot.replaceChildren()}}
+}
+const retryQRLabel='重试生成二维码|Retry QR code|QRコードを再生成'
+async function mountShareQR(
+ qrMount:HTMLElement,
+ webURL:string,
+ opts:{protectedLink:boolean;hasDirect:boolean},
+ isStillActive:()=>boolean,
+ onRegisterClear:(fn:(()=>void)|null)=>void,
+ alertRole:'alert'|'status'='status',
+ onRetrySuccessFocus?:()=>void
+):Promise<boolean>{
+ if(!isStillActive())return false
+ onRegisterClear(null)
+ qrMount.replaceChildren(h('p','muted wrap',t('正在本地生成二维码…|Generating QR code locally…|QRコードをローカル生成中…')))
+ try{
+  const qr=await buildShareQRBlock(webURL,opts)
+  if(!isStillActive()){qr.clear();return false}
+  onRegisterClear(()=>{qr.clear();qrMount.replaceChildren()})
+  qrMount.replaceChildren(qr.el)
+  return true
+ }catch(err){
+  if(!isStillActive())return false
+  onRegisterClear(()=>{qrMount.replaceChildren()})
+  const chunkErr=isChunkLoadError(err)
+  const msgEl=h('p','wrap',t(chunkErr
+   ?'二维码模块加载失败（可能已断网或站点已更新）；下方分享链接仍可直接复制或全选，无需重新创建分享。|The QR code module failed to load (you may be offline or the site was updated). The share link below remains ready to copy or select—no need to create a new share.|QRコードモジュールの読み込みに失敗しました（オフラインまたはサイト更新の可能性があります）。下の共有リンクはそのままコピー・選択でき、共有を再作成する必要はありません。'
+   :'二维码暂无法生成；下方分享链接仍可直接复制或全选，无需重新创建分享。|Unable to render the QR code right now. The share link below remains ready to copy or select—no need to create a new share.|現在QRコードを生成できません。下の共有リンクはそのままコピー・選択でき、共有を再作成する必要はありません。'))
+  const retryQrBtn:HTMLButtonElement=btn(retryQRLabel,async()=>{
+   const wasFocused=document.activeElement===retryQrBtn
+   const ok=await mountShareQR(qrMount,webURL,opts,isStillActive,onRegisterClear,alertRole,onRetrySuccessFocus)
+   if(!isStillActive()||!wasFocused)return
+   if(document.activeElement!==document.body&&document.activeElement!==null)return
+   if(ok){
+    onRetrySuccessFocus?.()
+   }else{
+    const nextRetry=qrMount.querySelector<HTMLButtonElement>('button:not(:disabled)')
+    nextRetry?.focus({preventScroll:true})
+   }
+  },'outline')
+  const ops=row(retryQrBtn,chunkErr&&btn(refreshPageLabel,()=>location.reload(),'outline'))
+  ops.classList.add('qrActions')
+  const notice=h('div','envNotice stack',msgEl,ops)
+  notice.setAttribute('role',alertRole)
+  qrMount.replaceChildren(notice)
+  return false
+ }
 }
 function openLinkQRModal(r:Data,onInvalidated:()=>void,parentSignal?:AbortSignal){
  if(parentSignal?.aborted)return
@@ -2284,11 +2331,11 @@ function openLinkQRModal(r:Data,onInvalidated:()=>void,parentSignal?:AbortSignal
    const url=localURL(raw)
    currentUrl=url
    const hasDirect=!!(res.direct&&!res.previewOnly&&res.directUrl)
-   const qr=await buildShareQRBlock(url,{protectedLink:!!r.protected,hasDirect})
-   if(closed||!d.open||ctrl.signal.aborted||parentSignal?.aborted){qr.clear();return}
    const itemTitle=String(r.fileName||r.name||'')
    const urlField=makeSelectableShareUrlField(url,itemTitle?`${t('网页分享链接|Web share link|共有ページリンク')}：${itemTitle}`:t('网页分享链接|Web share link|共有ページリンク'))
-   activeClear=()=>{qr.clear();urlField.clear()}
+   const qrMount=h('div','stack')
+   let qrClear:(()=>void)|null=null
+   activeClear=()=>{qrClear?.();qrClear=null;urlField.clear()}
    const isQrActive=()=>!closed&&d.open&&!ctrl.signal.aborted&&!parentSignal?.aborted&&currentUrl===url
    const copyBtn:HTMLButtonElement=btn(copyWebLabel,async()=>{
     const ok=await copyStrict(url,'已复制网页链接|Share link copied|共有リンクをコピーしました',true,undefined,{signal:ctrl.signal,isActive:isQrActive})
@@ -2301,26 +2348,19 @@ function openLinkQRModal(r:Data,onInvalidated:()=>void,parentSignal?:AbortSignal
    ops.classList.add('qrActions')
    body.replaceChildren(
     h('strong','wrap',itemTitle),
-    qr.el,
+    qrMount,
     h('div','stack qrUrlRow',h('small','muted',t('网页分享链接|Web share link|共有ページリンク')),urlField.field,urlField.alertEl),
     ...(hasDirect?[hint('如需文件直链，请关闭后使用列表中的「复制直链」按钮单独获取。|To copy the direct file link, use "Copy direct link" in the list.|直接リンクは一覧の「直接リンクをコピー」から個別に取得してください。')]:[]),
     ops
    )
-   if(d.open)copyBtn.focus({preventScroll:true})
+   if(isQrActive()){
+    const openDialogs=document.querySelectorAll('dialog[open]')
+    if(openDialogs[openDialogs.length-1]===d)copyBtn.focus({preventScroll:true})
+   }
+   await mountShareQR(qrMount,url,{protectedLink:!!r.protected,hasDirect},isQrActive,fn=>{qrClear=fn},'alert',()=>{if(isQrActive()&&copyBtn.isConnected&&!copyBtn.disabled)copyBtn.focus({preventScroll:true})})
   }catch(e){
    if(closed||!d.open||ctrl.signal.aborted||parentSignal?.aborted||(e instanceof DOMException&&e.name==='AbortError'))return
    wipe()
-   if(isChunkLoadError(e)){
-    const errEl=h('div','error',message(e))
-    errEl.role='alert'
-    const reloadBtn=btn(refreshPageLabel,()=>location.reload(),'primary')
-    body.replaceChildren(
-     errEl,
-     row(reloadBtn,btn(closeText,()=>d.close(),'outline'))
-    )
-    if(d.open)reloadBtn.focus({preventScroll:true})
-    return
-   }
    if(e instanceof ApiError&&(e.status===410||e.status===404||e.status===422||['gone','limit','link_unrecoverable'].includes(e.code))){
     const text=e.code==='link_unrecoverable'
      ?'无法取回原链接（密文缺失或不可恢复），无法生成二维码，请重新创建分享链接。|Original link cannot be recovered; cannot generate QR code. Create a new share link.|元のリンクを取得できないためQRコードを生成できません。新しく共有リンクを作成してください。'
@@ -2612,17 +2652,13 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
    const directURL=r.directUrl?localURL(r.directUrl):''
    const autoCopied=webURL?await copyStrict(webURL,'已创建并复制网页链接|Created and copied share link|リンクを作成してコピーしました',true,undefined,{signal:ctrl.signal,isActive:isCreatedActive}):false
    if(!isCreatedActive())return
-   let qr:Awaited<ReturnType<typeof buildShareQRBlock>>|null=null
-   let qrFailed=false
-   if(webURL){
-    try{qr=await buildShareQRBlock(webURL,{protectedLink:hasPassword,hasDirect:!!directURL})}
-    catch{qrFailed=true}
-   }
-   if(!isCreatedActive()){qr?.clear();return}
+   const qrMount=webURL?h('div','stack'):null
+   let qrClear:(()=>void)|null=null
    const webField=webURL?makeSelectableShareUrlField(webURL,`${t('网页分享链接|Web share link|共有ページリンク')}：${x.name}`):null
    const directField=directURL?makeSelectableShareUrlField(directURL,`${t('文件直链|Direct file link|直接リンク')}：${x.name}`):null
    clearCreated=()=>{
-    qr?.clear()
+    qrClear?.()
+    qrClear=null
     webField?.clear()
     directField?.clear()
    }
@@ -2665,8 +2701,7 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
     copyNotice,
     webURL&&webField&&card(
      h('strong','',t('网页分享链接与二维码|Web share link & QR code|共有ページリンクとQRコード')),
-     qr?.el,
-     qrFailed&&hint('二维码模块暂不可用，请直接复制下方网页分享链接。|QR code module is temporarily unavailable; copy the web share link below.|QRコード生成モジュールを一時的に読み込めませんでした。下の共有リンクをコピーしてください。'),
+     qrMount,
      webField.field,
      webField.alertEl,
      webOps
@@ -2682,6 +2717,9 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
    box.replaceChildren(linksOut)
    const openDialogs=document.querySelectorAll('dialog[open]')
    if(isCreatedActive()&&openDialogs[openDialogs.length-1]===d)(copyWebBtn||copyDirectBtn||closeCreatedBtn).focus({preventScroll:true})
+   if(webURL&&qrMount){
+    void mountShareQR(qrMount,webURL,{protectedLink:hasPassword,hasDirect:!!directURL},isCreatedActive,fn=>{qrClear=fn},'status',()=>{const tBtn=copyWebBtn||copyDirectBtn||closeCreatedBtn;if(isCreatedActive()&&tBtn.isConnected&&!tBtn.disabled)tBtn.focus({preventScroll:true})})
+   }
   },
    summaryEl,
    field('访问密码（可选，4–64 位）|Password (optional, 4–64 chars)|パスワード（任意・4〜64文字）',pwInput),

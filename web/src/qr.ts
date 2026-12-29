@@ -416,6 +416,7 @@ export function renderQR(text:string,ariaLabel:string):SVGSVGElement|null{
   const ns='http://www.w3.org/2000/svg'
   const svg=document.createElementNS(ns,'svg')
   svg.setAttribute('viewBox',`0 0 ${dim} ${dim}`)
+  svg.setAttribute('preserveAspectRatio','xMidYMid meet')
   svg.setAttribute('class','qrSvg')
   svg.setAttribute('role','img')
   svg.setAttribute('aria-label',ariaLabel)

@@ -43,7 +43,7 @@ input[type=checkbox]{width:18px;height:18px;min-height:0;margin:0;flex:none;curs
 .card,dialog,.tasks,.player,.suggest:not(:empty){border:var(--line);border-radius:var(--r-panel);background:var(--surface);padding:24px;gap:18px}
 dialog,.tasks,.player,.suggest:not(:empty){box-shadow:var(--shadow-2);background:var(--overlay)}
 dialog{width:min(480px,95vw);max-height:90dvh;color:var(--text);animation:appear var(--t-dialog) var(--ease)}
-dialog:not(.viewer){overflow:auto}
+dialog:not(.viewer){overflow:auto;overscroll-behavior:contain}
 dialog:not(.viewer)>*{flex-shrink:0}
 dialog::backdrop{background:var(--scrim)}
 dialog .stack{gap:10px}
@@ -604,14 +604,18 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
 .spaceDonutRow{padding:8px 10px;border:var(--line);border-radius:var(--r-ctl);background:var(--surface-sunken);align-items:center;gap:8px}
 .spaceDonutRow button{min-height:44px}
 .donutSwatch{width:24px;height:24px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:500;color:#fff;background:var(--swatch,var(--primary));flex:none}
-.qrBlock{align-items:center;gap:10px}
-.qrBox{display:flex;align-items:center;justify-content:center;padding:12px;border:1px solid var(--border-strong);border-radius:12px;background:#ffffff;color:#000000;width:min(248px,100%);margin:0 auto}
-.qrSvg{display:block;width:100%;max-width:220px;height:auto;stroke:none;fill:none;shape-rendering:crispEdges}
+.qrBlock{width:100%;align-items:center;gap:10px}
+.qrBox{display:flex;align-items:center;justify-content:center;padding:12px;border:1px solid var(--border-strong);border-radius:12px;background:#ffffff;color:#000000;width:min(248px,100%);max-width:100%;margin:0 auto}
+.qrBox:has(.qrSvg){aspect-ratio:1;flex:none}
+.qrBox.qrFallback{width:100%;background:var(--surface-sunken);color:var(--text)}
+.qrSvg{display:block;width:100%;height:100%;aspect-ratio:1;max-width:220px;max-height:220px;stroke:none;fill:none;shape-rendering:crispEdges}
 .qrSvg rect{fill:#ffffff;stroke:none}
 .qrSvg path{fill:#000000;stroke:none}
 .qrNotes{width:100%;gap:6px}
-.qrUrlRow{gap:4px}
+.qrUrlRow{width:100%;gap:4px}
 .qrUrlText,.secretCode{display:block;padding:10px 12px;border:var(--line);border-radius:var(--r-ctl);background:var(--surface-sunken);font:500 13px/1.5 var(--font-mono);word-break:break-all;user-select:all}
+textarea.qrUrlText{user-select:text;overflow-wrap:anywhere;resize:vertical}
+.qrActions{width:100%;gap:8px}
 .qrActions button,.totpActions button,.manualKeyBox button{min-height:44px}
 .manualKeyBox,.totpSummary{padding:12px 14px;border:var(--line);border-radius:var(--r-ctl);background:var(--surface-sunken);gap:8px}
 .recoveryGrid{list-style:decimal inside;margin:0;padding:12px 14px;border:var(--line);border-radius:var(--r-ctl);background:var(--surface-sunken);display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 14px}
@@ -642,7 +646,9 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
  .spaceMetrics{grid-template-columns:repeat(2,minmax(0,1fr))}
  .spaceDonutLayout{grid-template-columns:1fr}
  .spaceDonutRow .end,.spaceGroupMeta .end,.spaceGroupRow .end,.archiveRow .end{margin-left:0}
- .qrBox{width:min(220px,100%);padding:10px}
+ .qrBox:has(.qrSvg){width:min(220px,56dvh,100%);padding:10px}
+ dialog.shareDlg,dialog.shareQrDlg{max-height:calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));padding-bottom:calc(16px + env(safe-area-inset-bottom))}
+ dialog.shareDlg .card{padding:12px;gap:12px}
  .recoveryGrid{grid-template-columns:1fr}
  .notifBar .end{margin-left:0}
  .cacheGrid,.providerGrid,.smtpStatsGrid{grid-template-columns:1fr}
@@ -668,6 +674,11 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
  .viewer>.row:last-child select{max-width:min(220px,60vw)}
  .cropDialog{padding:10px 14px;gap:8px}
  .cropFrame{width:min(160px,44dvh,100%)}
+ dialog.shareDlg,dialog.shareQrDlg{padding:12px 14px;gap:10px;max-height:94dvh}
+ dialog.shareDlg .card{padding:12px;gap:10px}
+ .qrBlock{gap:6px}
+ .qrBox:has(.qrSvg){width:min(200px,50dvh,100%);padding:8px}
+ textarea.qrUrlText{min-height:56px}
  .player{padding:6px 10px;gap:6px}
  .player button{min-height:44px;width:44px}
  .tasks{max-height:calc(100dvh - 84px - env(safe-area-inset-bottom))}
@@ -689,6 +700,8 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
  .scroll,.card,dialog,.center{padding:12px}
  .bottom button{font-size:11px;padding:6px 2px}
  .legalModal{width:min(760px,98vw)}
+ .qrBox:has(.qrSvg){width:min(204px,56dvh,100%);padding:8px}
+ .qrActions button{flex:1 1 auto}
  .pager{justify-content:center}
 }
 kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);line-height:1.4;padding:2px 6px;border-radius:var(--r-xs);background:var(--surface-sunken);border:1px solid var(--border-strong);color:var(--text);white-space:nowrap}
@@ -732,7 +745,9 @@ kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);lin
  .cropFrame.circle::after{border:3px solid Highlight;outline:2px solid Canvas;outline-offset:-5px;forced-color-adjust:none}
  .cropFrame:has(.cropCanvas:focus-visible){outline:3px solid Highlight;outline-offset:2px}
  .cropCanvas:focus-visible{outline:3px solid Highlight;outline-offset:-3px}
- .brandPreviewRow,.envNotice,.siteAnnouncement,.brandMini,.brandMiniImg.customLogo,.avatarLgImg.customLogo,.avatarChip,.snapGuide,.autoBar,.envCheckItem,.pwRules,textarea[readonly]{border:1px solid CanvasText}
+ .brandPreviewRow,.envNotice,.siteAnnouncement,.brandMini,.brandMiniImg.customLogo,.avatarLgImg.customLogo,.avatarChip,.snapGuide,.autoBar,.envCheckItem,.pwRules,textarea[readonly],.qrBox.qrFallback{border:1px solid CanvasText}
+ .qrBox:has(.qrSvg){background:#ffffff;color:#000000;border:2px solid CanvasText;forced-color-adjust:none}
+ .qrSvg{forced-color-adjust:none}
  .siteAnnouncement.important{border:2px solid CanvasText;border-left:5px solid Highlight}
  .envCheckItem.unknown{border:1px dashed CanvasText}
  .steps li.current{border:2px solid Highlight;border-left-width:5px;background:Highlight;color:HighlightText;forced-color-adjust:none}
