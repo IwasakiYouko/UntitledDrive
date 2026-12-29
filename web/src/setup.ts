@@ -547,6 +547,26 @@ export async function queueFirstBackupIfNone():Promise<{queued:boolean; ready:bo
   return {queued:false,ready:false,error:message(e)}
  }
 }
+function isPlainObj(v:unknown):v is Data{return Boolean(v&&typeof v==='object'&&!Array.isArray(v))}
+const validSnapshotStatuses=new Set(['queued','running','ready','failed'])
+function parseSnapshotsPayload(raw:unknown):Data[]|null{
+ if(!isPlainObj(raw)||!Array.isArray(raw.items))return null
+ for(const item of raw.items){
+  if(!isPlainObj(item)||typeof item.status!=='string'||!validSnapshotStatuses.has(item.status))return null
+ }
+ return raw.items as Data[]
+}
+function validAuthValues(raw:unknown):Data|null{
+ if(!isPlainObj(raw)||!isPlainObj(raw.values))return null
+ if(typeof raw.values.registration!=='boolean'||typeof raw.values.approval!=='boolean')return null
+ return raw.values
+}
+function validBackupValues(raw:unknown,needSchedule:boolean):Data|null{
+ if(!isPlainObj(raw)||!isPlainObj(raw.values))return null
+ if(typeof raw.values.enabled!=='boolean')return null
+ if(needSchedule&&(typeof raw.values.intervalHours!=='number'||!Number.isSafeInteger(raw.values.intervalHours)||typeof raw.values.retainDays!=='number'||!Number.isSafeInteger(raw.values.retainDays)))return null
+ return raw.values
+}
 export function setup(token:string,signal?:AbortSignal){
  const fromUrlToken=!!token&&!completionState
  if(fromUrlToken){
@@ -561,17 +581,24 @@ export function setup(token:string,signal?:AbortSignal){
  stepLive.setAttribute('aria-live','polite')
  stepLive.setAttribute('aria-atomic','true')
  let stepCtrl:AbortController|null=null
+ let reconcileCtrl:AbortController|null=null
+ let reconcileSeq=0
+ let reconciling=false
+ let reconcileAutoAttemptedFor:SetupOutcome|null=null
+ let reconcileSettingsErr=''
+ let reconcileBackupErr=''
  let envCheckSeq=0
  let announceSeq=0
  let setupErrSeq=0
  const stopStep=()=>{envCheckSeq++;if(stepCtrl){stepCtrl.abort();stepCtrl=null}}
+ const stopReconcile=()=>{reconcileSeq++;if(reconcileCtrl){reconcileCtrl.abort();reconcileCtrl=null};reconciling=false}
  const announceStatus=(msg:string)=>{
   if(!msg||!main.isConnected||signal?.aborted)return
   const seq=++announceSeq
   stepLive.textContent=''
   window.setTimeout(()=>{if(seq===announceSeq&&main.isConnected&&!signal?.aborted)stepLive.textContent=msg},50)
  }
- signal?.addEventListener('abort',()=>{announceSeq++;stopStep()},{once:true})
+ signal?.addEventListener('abort',()=>{announceSeq++;stopStep();stopReconcile()},{once:true})
  const count=hint(''),bar=h('progress');bar.max=7
  bar.setAttribute('aria-label',t('安装进度|Setup progress|セットアップ進捗'))
  const rail=h('aside','setupRail stack',logo(),steps,count,bar)
@@ -713,12 +740,110 @@ export function setup(token:string,signal?:AbortSignal){
   forgetInstallation()
   state.refresh()
  }
- function renderCompletion(moveFocus=false){
+ async function runReadOnlyReconcile(out:SetupOutcome,fromRetry=false,focusActOnFail=''){
+  if(state.user?.role!=='superadmin'||signal?.aborted||completionState!==out)return
+  stopReconcile()
+  const seq=++reconcileSeq
+  const ctrl=new AbortController()
+  reconcileCtrl=ctrl
+  reconciling=true
+  if(fromRetry)renderCompletion(false)
+  try{
+   const [authRes,bkRes,snapRes]=await Promise.allSettled([
+    api('/admin/settings/auth','GET',undefined,ctrl.signal),
+    api('/admin/settings/backup','GET',undefined,ctrl.signal),
+    api('/admin/backup','GET',undefined,ctrl.signal)
+   ])
+   if(seq!==reconcileSeq||ctrl.signal.aborted||signal?.aborted||!main.isConnected||completionState!==out)return
+   const badFmt=t('服务器返回字段缺失或格式异常，请重新核对状态。|Server response was missing required fields or malformed; re-check status.|サーバー応答の必須項目が不足しているか形式が不正です。状態を再確認してください。')
+   let authVals:Data|null=null
+   let bkVals:Data|null=null
+   const settingsErrs:string[]=[]
+   if(authRes.status==='rejected'){
+    settingsErrs.push(t(stages[4])+'：'+message(authRes.reason))
+   }else{
+    authVals=validAuthValues(authRes.value)
+    if(!authVals)settingsErrs.push(t(stages[4])+'：'+badFmt)
+   }
+   if(bkRes.status==='rejected'){
+    settingsErrs.push(t(stages[5])+'：'+message(bkRes.reason))
+   }else{
+    bkVals=validBackupValues(bkRes.value,out.desiredBackup.enabled)
+    if(!bkVals)settingsErrs.push(t(stages[5])+'：'+badFmt)
+   }
+   const settingsOk=Boolean(authVals&&bkVals)
+   if(settingsOk){
+    const remain:FailedSetting[]=[]
+    if(Object.entries(out.desiredAuth).some(([k,v])=>authVals![k]!==v)){
+     const prevErr=out.failedSettings.find(x=>x.section==='auth')?.error
+     remain.push({section:'auth',values:out.desiredAuth,error:prevErr||t('与向导所选安全默认值不一致，请重试应用或在后台核对|Does not yet match wizard security choices; retry or review in Administration|ウィザードの選択と一致していません。再適用または管理画面で確認してください')})
+    }
+    const backupTargets:Data=out.desiredBackup.enabled?out.desiredBackup:{enabled:false}
+    if(Object.entries(backupTargets).some(([k,v])=>bkVals![k]!==v)){
+     const prevErr=out.failedSettings.find(x=>x.section==='backup')?.error
+     remain.push({section:'backup',values:backupTargets,error:prevErr||t('与向导所选备份计划不一致，请重试应用或在后台核对|Does not yet match wizard backup schedule; retry or review in Administration|ウィザードのバックアップ設定と一致していません。再適用または管理画面で確認してください')})
+    }
+    out.failedSettings=remain
+    out.backupEnabled=bkVals!.enabled===true
+    out.alreadyInstalled=false
+    out.loginFailed=false
+    reconcileSettingsErr=''
+   }else{
+    reconcileSettingsErr=settingsErrs.join(' · ')
+   }
+   let snapOk=false
+   if(snapRes.status==='rejected'){
+    reconcileBackupErr=message(snapRes.reason)
+   }else{
+    const snaps=parseSnapshotsPayload(snapRes.value)
+    if(!snaps){
+     reconcileBackupErr=badFmt
+    }else{
+     snapOk=true
+     reconcileBackupErr=''
+     const readySnap=snaps.find(s=>s.status==='ready')
+     const activeSnap=!readySnap?snaps.find(s=>s.status==='queued'||s.status==='running'):undefined
+     const failedSnap=!readySnap&&!activeSnap&&snaps[0]?.status==='failed'?snaps[0]:null
+     out.backupReadySnapshot=Boolean(readySnap)
+     out.backupQueued=Boolean(activeSnap)
+     if(readySnap?.id)out.backupSnapshotId=String(readySnap.id)
+     else if(activeSnap?.id)out.backupSnapshotId=String(activeSnap.id)
+     else if(failedSnap?.id)out.backupSnapshotId=String(failedSnap.id)
+     else delete out.backupSnapshotId
+     if(failedSnap){
+      out.firstBackupError=String(failedSnap.error||t('首份备份执行失败，请在「存储与灾备」查看详情|First backup failed; inspect details in Storage and recovery|初回バックアップに失敗しました。「ストレージと復旧」で確認してください'))
+     }else if(out.backupReadySnapshot||out.backupQueued){
+      delete out.firstBackupError
+     }
+    }
+   }
+   if(settingsOk&&!out.backupEnabled)reconcileBackupErr=''
+   out.reconciled=settingsOk&&(!out.backupEnabled||snapOk)
+   if(settingsOk||snapOk)saveOutcome(out)
+   reconciling=false
+   const nextFocusAct=fromRetry&&!out.reconciled?focusActOnFail:''
+   renderCompletion(false,nextFocusAct)
+   if(fromRetry){
+    if(out.reconciled){
+     announceStatus(t('已重新核对服务器状态。|Server status re-checked.|サーバー状態を再確認しました。'))
+    }else{
+     announceStatus(t('状态核对未完全成功，已保留此前已确认结果。|Status re-check did not fully succeed; previously confirmed results were kept.|状態の再確認を完了できませんでした。確認済みの結果は保持しています。'))
+    }
+   }
+  }finally{
+   if(reconcileCtrl===ctrl){
+    reconcileCtrl=null
+    reconciling=false
+   }
+  }
+ }
+ function renderCompletion(moveFocus=false,focusAct=''){
   stopStep()
-  const out=completionState!
+  const out=completionState
+  if(!out)return
   const prevActive=document.activeElement instanceof HTMLElement?document.activeElement:null
   const prevInBox=!!(prevActive&&box.contains(prevActive))
-  const prevAct=prevInBox?(prevActive!.dataset.setupAct||''):''
+  const prevAct=focusAct||(prevInBox?(prevActive!.dataset.setupAct||''):'')
   const tagAct=<T extends HTMLElement>(el:T,act:string):T=>{el.dataset.setupAct=act;return el}
   main.classList.add('bookend')
   const stepLabel='7 / 7 · '+t(stages[6])
@@ -743,48 +868,44 @@ export function setup(token:string,signal?:AbortSignal){
     }
     if(main.isConnected)applyFocus()
     else queueMicrotask(applyFocus)
-   }else if(prevInBox){
+   }else if(focusAct||prevInBox){
     const target=prevAct?box.querySelector<HTMLElement>(`[data-setup-act="${prevAct}"]`):null
     if(target&&!(target as HTMLButtonElement).disabled)target.focus({preventScroll:true})
     else heading.focus({preventScroll:true})
    }
   }
-  if(!out.reconciled&&state.user?.role==='superadmin'){
-   out.reconciled=true
-   void (async()=>{
-    try{
-     const [authCfg,bkCfg,snaps]=await Promise.all([api('/admin/settings/auth','GET',undefined,signal),api('/admin/settings/backup','GET',undefined,signal),list('/admin/backup').catch(()=>[] as Data[])])
-     if(!main.isConnected||signal?.aborted||completionState!==out)return
-     const remain:FailedSetting[]=[]
-     if(Object.entries(out.desiredAuth).some(([k,v])=>authCfg.values?.[k]!==v)){
-      const prevErr=out.failedSettings.find(x=>x.section==='auth')?.error
-      remain.push({section:'auth',values:out.desiredAuth,error:prevErr||t('与向导所选安全默认值不一致，请重试应用或在后台核对|Does not yet match wizard security choices; retry or review in Administration|ウィザードの選択と一致していません。再適用または管理画面で確認してください')})
-     }
-     const backupTargets:Data=out.desiredBackup.enabled?out.desiredBackup:{enabled:false}
-     if(Object.entries(backupTargets).some(([k,v])=>bkCfg.values?.[k]!==v)){
-      const prevErr=out.failedSettings.find(x=>x.section==='backup')?.error
-      remain.push({section:'backup',values:backupTargets,error:prevErr||t('与向导所选备份计划不一致，请重试应用或在后台核对|Does not yet match wizard backup schedule; retry or review in Administration|ウィザードのバックアップ設定と一致していません。再適用または管理画面で確認してください')})
-     }
-     out.failedSettings=remain
-     out.backupEnabled=bkCfg.values?.enabled===true
-     out.backupReadySnapshot=snaps.some(s=>s.status==='ready')
-     out.backupQueued=!out.backupReadySnapshot&&snaps.some(s=>s.status==='queued'||s.status==='running')
-     const failedSnap=snaps[0]?.status==='failed'?snaps[0]:null
-     if(failedSnap&&!out.backupReadySnapshot)out.firstBackupError=String(failedSnap.error||t('首份备份执行失败，请在「存储与灾备」查看详情|First backup failed; inspect details in Storage and recovery|初回バックアップに失敗しました。「ストレージと復旧」で確認してください'))
-     else if(out.backupReadySnapshot||out.backupQueued)delete out.firstBackupError
-     out.alreadyInstalled=false
-     out.loginFailed=false
-     saveOutcome(out)
-     renderCompletion(false)
-    }catch{}
-   })()
+  if(!out.reconciled&&state.user?.role==='superadmin'&&reconcileAutoAttemptedFor!==out){
+   reconcileAutoAttemptedFor=out
+   void runReadOnlyReconcile(out,false)
   }
+  const makeRecheckBtn=(act:'recheck-status'|'recheck-backup',label:string)=>{
+   const b=tagAct(btn(reconciling?'正在核对状态…|Checking status…|状態を確認中…':label,()=>{void runReadOnlyReconcile(out,true,act)},'outline'),act)
+   if(reconciling)b.disabled=true
+   return b
+  }
+  const settingsReconcileCard=reconcileSettingsErr&&state.user?.role==='superadmin'
+   ?(()=>{
+    const errEl=h('p','error snapAlert wrap',reconcileSettingsErr)
+    errEl.role='alert'
+    return card(
+     h('strong','error',t('! 暂未能核对当前服务器设置状态（已保留此前已确认的安装结果）|! Could not verify current server settings (previously confirmed setup result preserved)|! 現在のサーバー設定状態を確認できませんでした（確認済みのセットアップ結果は保持）')),
+     errEl,
+     hint('重新核对仅读取当前服务器状态，不会重复提交安装或触发备份。|Re-checking only reads current server status; it will not re-submit setup or trigger a backup.|再確認は現在のサーバー状態を読み取るのみで、セットアップの再送信やバックアップ起動は行いません。'),
+     row(makeRecheckBtn('recheck-status','重新核对状态|Re-check status|状態を再確認'))
+    )
+   })()
+   :null
+  const reconcilingHint=reconciling&&!reconcileSettingsErr&&!reconcileBackupErr&&state.user?.role==='superadmin'
+   ?hint('正在核对当前服务器设置与备份状态…|Checking current server settings and backup status…|現在のサーバー設定とバックアップ状態を確認中…')
+   :null
   if(out.alreadyInstalled){
    const heading=title('系统已完成安装|Installation already completed|セットアップは完了済みです')
    const items:Child[]=[
     state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),
     heading,
     hint('安装向导已永久关闭（不会重复创建管理员）。如果刚刚已提交过安装表单，请登录并在管理后台核对或一键补应用安全默认值与备份计划。|The setup wizard is permanently closed (no duplicate administrator will be created). If you just submitted setup, sign in to verify or apply your security and backup choices in Administration.|セットアップウィザードは閉じられました（管理者は重複作成されません）。送信直後の場合はログインして管理画面で設定を確認・適用してください。'),
+    reconcilingHint,
+    settingsReconcileCard,
     tagAct(navBtn(state.user?'进入管理后台核对设置|Open administration to verify|管理画面で設定を確認':'前往登录|Sign in|ログインへ',state.user?'admin/dashboard':'login','primary'),'open-primary')
    ]
    finishCompletionRender(heading,items.filter((x):x is Node=>x instanceof Node))
@@ -797,6 +918,8 @@ export function setup(token:string,signal?:AbortSignal){
     heading,
     hint('安装向导已永久关闭（不会重复创建管理员），但自动登录未完成，安全默认值与备份计划尚未自动应用。请手动登录后进入管理后台，仪表盘将按服务器真实状态提示您重试应用未生效设置。|Setup is complete and the wizard is permanently closed (no duplicate administrator will be created), but automatic sign-in did not finish so security and backup choices were not applied yet. Sign in manually to review and apply them on the Dashboard.|セットアップは完了しました（管理者は重複作成されません）が自動ログインできなかったため、セキュリティとバックアップ設定はまだ適用されていません。手動ログイン後、管理画面から再適用できます。'),
     out.loginError?h('p','error snapAlert',out.loginError):null,
+    reconcilingHint,
+    settingsReconcileCard,
     tagAct(navBtn('前往登录并进入后台|Sign in to administration|管理画面へログイン','admin/dashboard','primary'),'open-login')
    ]
    finishCompletionRender(heading,items.filter((x):x is Node=>x instanceof Node))
@@ -806,24 +929,32 @@ export function setup(token:string,signal?:AbortSignal){
   const kids:Child[]=[
    state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),
    heading,
-   hint('超级管理员账号已创建并已登录（未强制开启二次验证，可随时在「个人设置」中自愿开启）。|Administrator created and signed in (two-step verification is optional and can be enabled anytime in Settings).|最高管理者を作成してログインしました（二段階認証は任意で、個人設定からいつでも有効にできます）。')
+   hint('超级管理员账号已创建并已登录（未强制开启二次验证，可随时在「个人设置」中自愿开启）。|Administrator created and signed in (two-step verification is optional and can be enabled anytime in Settings).|最高管理者を作成してログインしました（二段階認証は任意で、個人設定からいつでも有効にできます）。'),
+   reconcilingHint,
+   settingsReconcileCard
   ]
   if(out.failedSettings.length){
    const retryBtn=tagAct(btn('重试应用未生效设置|Retry failed settings|失敗した設定を再適用',async()=>{
+    stopReconcile()
     const remain=await applySettingsBatch(out.failedSettings.map(({section,values})=>({section,values})))
+    if(!main.isConnected||signal?.aborted||completionState!==out)return
     const backupStillFailed=remain.some(x=>x.section==='backup')
     if(!backupStillFailed&&out.failedSettings.some(x=>x.section==='backup'&&x.values.enabled===true)){
      out.backupEnabled=true
      const q=await queueFirstBackupIfNone()
+     if(!main.isConnected||signal?.aborted||completionState!==out)return
      out.backupQueued=q.queued
      out.backupReadySnapshot=q.ready
      if(q.id)out.backupSnapshotId=q.id
      if(q.error)out.firstBackupError=q.error
      else delete out.firstBackupError
+     reconcileBackupErr=''
     }
     out.failedSettings=remain
+    if(!remain.length)reconcileSettingsErr=''
     saveOutcome(out)
-    try{state.site=await api('/setup')}catch{}
+    try{const st=await api('/setup','GET',undefined,signal);if(!signal?.aborted)state.site=st}catch{}
+    if(!main.isConnected||signal?.aborted||completionState!==out)return
     renderCompletion(false)
    },'outline'),'retry-settings')
    kids.push(card(
@@ -838,6 +969,16 @@ export function setup(token:string,signal?:AbortSignal){
     row(retryBtn)
    ))
   }
+  const snapshotRefreshWarn=reconcileBackupErr&&state.user?.role==='superadmin'
+   ?(()=>{
+    const el=h('p','error snapAlert wrap',t('! 刷新最新备份快照状态失败（已保留此前已确认状态，重新核对仅读取状态且不会触发备份）：|! Could not refresh latest backup snapshot status (previously confirmed state preserved; re-checking is read-only and will not trigger a backup): |! 最新のバックアップスナップショット状態の更新に失敗しました（確認済みの状態は保持され、再確認は読み取り専用でバックアップは実行しません）：')+reconcileBackupErr)
+    el.role='alert'
+    return el
+   })()
+   :null
+  const recheckBackupBtn=reconcileBackupErr&&state.user?.role==='superadmin'
+   ?makeRecheckBtn('recheck-backup','重新核对备份状态|Re-check backup status|バックアップ状態を再確認')
+   :null
   if(!out.backupEnabled){
    const risk=h('p','error snapAlert wrap',t('! 灾备备份当前未开启：误删或数据库损坏可能无法恢复。管理后台仪表盘（A1）与「存储与灾备」（A6）将持续显示风险提示，配置独立备份目录后可随时开启。|! Scheduled backups are currently off: accidental deletion or database loss may be unrecoverable. Both Dashboard (A1) and Storage and recovery (A6) will keep showing a risk warning until enabled.|! 定期バックアップは現在無効です。誤削除や障害時に復旧できない可能性があります。管理画面のダッシュボード（A1）と「ストレージと復旧」（A6）で引き続き警告が表示されます。'))
    risk.role='alert'
@@ -846,27 +987,46 @@ export function setup(token:string,signal?:AbortSignal){
    kids.push(card(
     h('strong','',t('✓ 定期备份已开启，已存在可用快照|✓ Scheduled backups enabled; a ready snapshot exists|✓ 定期バックアップ有効・利用可能なスナップショットあり')),
     hint('请前往「存储与灾备」查看快照校验时间与恢复说明，并另行妥善保管主密钥。|Review verification time and recovery instructions in Storage and recovery, and keep the master key safely backed up separately.|「ストレージと復旧」で検証日時と復旧手順を確認し、マスターキーは別に保管してください。'),
-    tagAct(navBtn('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline'),'open-storage')
+    snapshotRefreshWarn,
+    row(recheckBackupBtn,tagAct(navBtn('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline'),'open-storage'))
    ))
   }else if(out.firstBackupError){
    const errNote=h('p','error snapAlert wrap',t('! 定期备份计划已保存生效，但首份快照未能加入队列或执行失败（安装已完成）：|! Backup schedule was saved, but queueing or running the first snapshot failed (setup is complete): |! 定期バックアップ設定は保存されましたが、初回スナップショットのキュー投入または実行に失敗しました：')+out.firstBackupError)
    errNote.role='alert'
    const retryFirst=tagAct(btn('重试排队首份备份|Retry queueing first backup|初回バックアップを再投入',async()=>{
+    stopReconcile()
     const q=await queueFirstBackupIfNone()
+    if(!main.isConnected||signal?.aborted||completionState!==out)return
     out.backupQueued=q.queued
     out.backupReadySnapshot=q.ready
     if(q.id)out.backupSnapshotId=q.id
     if(q.error)out.firstBackupError=q.error
     else delete out.firstBackupError
+    reconcileBackupErr=''
     saveOutcome(out)
     renderCompletion(false)
    },'outline'),'retry-first-backup')
-   kids.push(card(errNote,row(retryFirst,tagAct(navBtn('前往存储与灾备排查|Inspect in Storage and recovery|ストレージと復旧で確認','admin/storage','outline'),'open-storage'))))
+   kids.push(card(errNote,snapshotRefreshWarn,row(retryFirst,recheckBackupBtn,tagAct(navBtn('前往存储与灾备排查|Inspect in Storage and recovery|ストレージと復旧で確認','admin/storage','outline'),'open-storage'))))
   }else if(out.backupQueued){
    kids.push(card(
     h('strong','',t('定期备份计划已保存生效 · 首份快照已排队（尚未完成校验）|Backup schedule saved · First snapshot queued (not completed yet)|定期バックアップ設定を保存 · 初回スナップショット待機中（未完了）')),
     hint('已保存设置并排队首份后台备份任务，但快照尚未完成落盘与校验（请勿视为已备份成功）。请前往「存储与灾备」观察状态变为「可用」。|The schedule is saved and the first snapshot is queued in the background, but it is not completed or verified yet. Open Storage and recovery to confirm it reaches Ready.|設定は保存され初回タスクをキュー投入しましたが、まだ完了・検証されていません。「ストレージと復旧」で「利用可能」になることを確認してください。'),
-    tagAct(navBtn('查看首份备份进展|Track first backup progress|初回バックアップの進捗を見る','admin/storage','outline'),'open-storage')
+    snapshotRefreshWarn,
+    row(recheckBackupBtn,tagAct(navBtn('查看首份备份进展|Track first backup progress|初回バックアップの進捗を見る','admin/storage','outline'),'open-storage'))
+   ))
+  }else if(reconcileBackupErr){
+   const unknownNote=h('p','error snapAlert wrap',t('! 暂未能获取备份快照状态，当前无法确认首份快照是否已排队或已可用（不会将其视为无快照）。重新核对仅读取状态，不会触发新的备份：|! Could not load backup snapshot status, so whether the first snapshot is queued or ready cannot be confirmed yet (not treated as an empty list). Re-checking only reads status and will not trigger a new backup: |! バックアップスナップショットの状態を取得できなかったため、初回スナップショットが待機中か利用可能かを確認できません（未作成とはみなしません）。再確認は状態の読み取りのみで新しいバックアップは実行しません：')+reconcileBackupErr)
+   unknownNote.role='alert'
+   kids.push(card(
+    h('strong','error',t('定期备份计划已保存生效 · 快照状态暂不可用|Backup schedule saved · Snapshot status unavailable|定期バックアップ設定を保存 · スナップショット状態を取得できません')),
+    unknownNote,
+    row(recheckBackupBtn,tagAct(navBtn('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline'),'open-storage'))
+   ))
+  }else if(reconciling&&!out.reconciled){
+   kids.push(card(
+    h('strong','',t('定期备份计划已保存生效 · 正在核对快照状态…|Backup schedule saved · Checking snapshot status…|定期バックアップ設定を保存 · スナップショット状態を確認中…')),
+    hint('正在读取当前备份快照状态，不会重复提交安装或触发新的备份。|Reading current backup snapshot status without re-submitting setup or triggering a new backup.|現在のバックアップスナップショット状態を読み取り中です（セットアップ再送信や新規バックアップは行いません）。'),
+    tagAct(navBtn('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline'),'open-storage')
    ))
   }else{
    kids.push(card(
