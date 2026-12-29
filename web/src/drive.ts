@@ -96,16 +96,23 @@ function fileBatchFailureReason(f:Data):string{
  if(f?.code)return message(new ApiError(Number(f.status||400),{code:String(f.code),message:String(f.message||'')}))
  return String(f?.message||t('操作失败|Operation failed|操作に失敗しました'))
 }
-function showFileBatchFailures(actionLabel:string,okCount:number,failed:Data[],names:Map<string,string>,onClose?:()=>void,opts?:{signal?:AbortSignal;note?:string;unconfirmed?:Entry[];reasonFn?:(f:Data)=>string}){
+function showFileBatchFailures(actionLabel:string,okCount:number,failed:Data[],names:Map<string,string>,onClose?:()=>void,opts?:{signal?:AbortSignal;note?:string;unconfirmed?:Entry[];reasonFn?:(f:Data)=>string;queuedCount?:number}){
  const unconfirmed=opts?.unconfirmed||[]
+ const queuedCount=typeof opts?.queuedCount==='number'&&opts.queuedCount>0?opts.queuedCount:0
  if(!failed.length&&!unconfirmed.length)return
  const l=lang()
  const maxShown=50
  const reasonOf=opts?.reasonFn||fileBatchFailureReason
- const summaryParts:string[]=[
-  l==='en'?`Succeeded: ${okCount}`:l==='ja'?`成功 ${okCount} 件`:`成功 ${okCount} 项`,
-  l==='en'?`Failed: ${failed.length}`:l==='ja'?`失敗 ${failed.length} 件`:`失败 ${failed.length} 项`
- ]
+ const summaryParts:string[]=[]
+ if(queuedCount>0){
+  if(okCount>0){
+   summaryParts.push(l==='en'?`Completed: ${okCount}`:l==='ja'?`完了 ${okCount} 件`:`已完成 ${okCount} 项`)
+  }
+  summaryParts.push(l==='en'?`Queued for background copy: ${queuedCount}`:l==='ja'?`バックグラウンドコピー受付 ${queuedCount} 件`:`已受理后台复制 ${queuedCount} 项（完成后显示）`)
+ }else{
+  summaryParts.push(l==='en'?`Succeeded: ${okCount}`:l==='ja'?`成功 ${okCount} 件`:`成功 ${okCount} 项`)
+ }
+ summaryParts.push(l==='en'?`Failed: ${failed.length}`:l==='ja'?`失敗 ${failed.length} 件`:`失败 ${failed.length} 项`)
  if(unconfirmed.length>0){
   summaryParts.push(l==='en'?`Unconfirmed: ${unconfirmed.length}`:l==='ja'?`結果未確認 ${unconfirmed.length} 件`:`结果未知 ${unconfirmed.length} 项`)
  }
@@ -348,11 +355,21 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  },5000,failed.length>0)
  return null
 }
+function isUncertainCopyResponse(e:unknown):boolean{
+ if(isUncertainResponse(e))return true
+ if(e instanceof ApiError){
+  if(e.status===0||(e.status>=200&&e.status<300))return true
+  if(e.status===503)return !e.code||e.code==='database'||e.code==='commit_uncertain'
+ }
+ return false
+}
 async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,conflictMode='rename',targetOwnerId='',ctx?:BatchMutationContext):Promise<(()=>void)|null>{
+ const uncertainCopyMsg=t('未收到服务器完整响应，无法确认复制请求是否已受理或完成（未自动重试）；已触发刷新，请先核实目标目录及空间用量后再决定是否重新复制。|Did not receive a complete server response; it is uncertain whether the copy request was accepted or completed (nothing will be re-sent automatically). A refresh has been triggered—verify the target folder and quota before copying again.|サーバーから完全な応答を受信できなかったため、コピーが受付または完了したか確認できません（自動再送は行いません）。一覧と容量を更新して保存先フォルダを確認してから再操作をご判断ください。')
  let res:{succeeded?:string[];failed?:Data[];results?:Data[];copyJobs?:Data[]}
  try{
   res=await post<{succeeded?:string[];failed?:Data[];results?:Data[];copyJobs?:Data[]}>('/files/batch',{action:'copy',partial:true,conflict:conflictMode,ids:xs.map(y=>y.id),parentId:targetParentId})
  }catch(e){
+  if(e instanceof ApiError&&e.status===401)return null
   if(e instanceof ApiError&&e.status===507&&e.code==='quota'){
    notifySpaceAndFilesChanged()
    const isOtherOwner=Boolean(targetOwnerId&&state.user?.id&&targetOwnerId!==state.user.id)
@@ -366,30 +383,57 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
    toast(t('服务器存储暂无足够可写空间，整批复制已取消（非个人配额问题，清理个人文件不一定能解决），请联系管理员处理。|Server storage does not have enough writable space; the copy batch was rejected (not your personal quota—deleting your files may not help). Contact an administrator.|サーバーのストレージに十分な空き容量がないため一括コピーは受付されませんでした（個人容量の問題ではなく、ファイル削除では解決しない場合があります）。管理者へご連絡ください。'),true)
    return null
   }
-  if(e instanceof ApiError&&e.status===503&&(e.code==='readonly'||e.code==='pool_unavailable'||e.code==='offline'||e.code==='mount'||e.code==='authorization_required'||e.code==='profile'||e.code==='pool_staging_full')){
+  if(e instanceof ApiError&&e.status===503&&(e.code==='readonly'||e.code==='pool_unavailable'||e.code==='offline'||e.code==='mount'||e.code==='authorization_required'||e.code==='profile'||e.code==='pool_staging_full'||e.code==='busy')){
    notifySpaceAndFilesChanged()
-   toast(t(e.code==='readonly'
-    ?'服务器存储当前为只读状态，暂时无法复制，请联系管理员处理。|Server storage is currently read-only and cannot accept copies. Contact an administrator.|サーバーのストレージは現在読み取り専用のためコピーできません。管理者へご連絡ください。'
+   const waitSec=e.retryAfterMs!==undefined&&e.retryAfterMs>0?Math.ceil(e.retryAfterMs/1000):0
+   const l=lang()
+   const msg=e.code==='readonly'
+    ?t('服务器存储当前为只读状态，暂时无法复制，请联系管理员处理。|Server storage is currently read-only and cannot accept copies. Contact an administrator.|サーバーのストレージは現在読み取り専用のためコピーできません。管理者へご連絡ください。')
     :e.code==='pool_staging_full'
-     ?'服务器正在处理较多文件，请稍后重试复制。|The server is busy processing files. Try copying again shortly.|サーバーが多くのファイルを処理しています。しばらくしてからコピーを再試行してください。'
-     :'服务器存储暂时不可用，复制未能开始，请稍后重试或联系管理员。|Server storage is temporarily unavailable so copying could not start. Retry later or contact an administrator.|サーバーのストレージが一時的に利用できないためコピーを開始できませんでした。後で再試行するか管理者へご連絡ください。'),true)
+     ?(waitSec>0
+      ?(l==='en'?`The server is busy processing files; copying was not started. Try again after ${waitSec}s.`:l==='ja'?`サーバーが多くのファイルを処理しているためコピーを開始できませんでした。${waitSec}秒後に再試行してください。`:`服务器正在处理较多文件，复制未能开始，请在 ${waitSec} 秒后重试。`)
+      :t('服务器正在处理较多文件，复制未能开始，请稍后重试。|The server is busy processing files; copying was not started. Try again shortly.|サーバーが多くのファイルを処理しているためコピーを開始できませんでした。しばらくしてから再試行してください。'))
+    :e.code==='busy'
+     ?(waitSec>0
+      ?(l==='en'?`The server is busy; copying was not started. Try again after ${waitSec}s.`:l==='ja'?`サーバーが混み合っているためコピーを開始できませんでした。${waitSec}秒後に再試行してください。`:`服务器暂时繁忙，复制未能开始，请在 ${waitSec} 秒后重试。`)
+      :t('服务器暂时繁忙，复制未能开始，请稍后重试。|The server is busy; copying was not started. Try again shortly.|サーバーが混み合っているためコピーを開始できませんでした。しばらくしてから再試行してください。'))
+     :t('服务器存储暂时不可用，复制未能开始，请稍后重试或联系管理员。|Server storage is temporarily unavailable so copying could not start. Retry later or contact an administrator.|サーバーのストレージが一時的に利用できないためコピーを開始できませんでした。後で再試行するか管理者へご連絡ください。')
+   toast(msg,true)
+   return null
+  }
+  if(isUncertainCopyResponse(e)){
+   if(ctx)ctx.onRefresh(undefined,false)
+   else state.refresh()
+   notifySpaceAndFilesChanged()
+   toast(uncertainCopyMsg,true)
    return null
   }
   throw e
  }
- const okIds=Array.isArray(res.succeeded)?res.succeeded:[]
- const okResults=Array.isArray(res.results)?res.results:[]
- const okCount=Math.max(okIds.length,okResults.length)
- const failed=Array.isArray(res.failed)?res.failed:[]
+ const parsed=parseBatchReceipt(res,xs)
+ const {validProtocol,okIds,failed,unaccounted}=parsed
+ const rawCopyJobs=res&&typeof res==='object'&&Array.isArray(res.copyJobs)?res.copyJobs:[]
+ if(!validProtocol||(okIds.length===0&&failed.length===0&&rawCopyJobs.length===0&&xs.length>0)){
+  if(ctx)ctx.onRefresh(undefined,false)
+  else state.refresh()
+  notifySpaceAndFilesChanged()
+  toast(uncertainCopyMsg,true)
+  return null
+ }
+ const okIdSet=new Set(okIds)
+ const okResults=Array.isArray(res.results)
+  ?res.results.filter(r=>r&&typeof r==='object'&&(!r.sourceId||okIdSet.has(String(r.sourceId))))
+  :[]
+ const okCount=okIds.length
  const names=entryNameMap(xs)
- if(ctx)ctx.onRefresh(okIds,failed.length===0)
+ if(ctx)ctx.onRefresh(okIds,failed.length===0&&unaccounted.length===0)
  else state.refresh()
  notifySpaceAndFilesChanged()
  const l=lang()
  const canModal=!ctx?.signal.aborted&&!ctx?.isStaleView?.()&&!document.querySelector('dialog[open]')
- if(!okCount){
+ if(!okCount&&!unaccounted.length){
   if(failed.length>1){
-   if(canModal)return ()=>showFileBatchFailures(duplicate,0,failed,names,ctx?.onFocusReturn)
+   if(canModal)return ()=>showFileBatchFailures(duplicate,0,failed,names,ctx?.onFocusReturn,{signal:ctx?.signal})
    toast(l==='en'?`${failed.length} item(s) failed to copy.`:l==='ja'?`${failed.length} 件のコピーに失敗しました。`:`${failed.length} 项复制失败。`,true)
    return null
   }
@@ -403,15 +447,16 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  const overwrittenResults=okResults.filter(r=>r.overwritten===true&&r.async!==true)
  const copiedResults=okResults.filter(r=>r.skipped!==true&&r.overwritten!==true&&r.async!==true)
  const renamedResults=copiedResults.filter(r=>Boolean(r.renamedFrom))
+ const syncOkCount=Math.max(0,okCount-asyncResults.length)
  const parts:string[]=[]
  if(asyncResults.length>0){
   parts.push(l==='en'
-   ?`Queued background physical copy of ${asyncResults.length} item(s) to "${targetLabel}" (destination quota reserved; items appear once finished).`
+   ?`Accepted ${asyncResults.length} item(s) for background physical copy to "${targetLabel}" (not finished yet; destination quota reserved, items will appear once completed).`
    :l==='ja'
-    ?`${asyncResults.length} 件を「${targetLabel}」へバックグラウンド複製キューに追加しました（保存先の容量を予約済み・完了後に表示されます）。`
-    :`已提交 ${asyncResults.length} 项后台物理复制至「${targetLabel}」（目标配额已预占，完成后自动显示）。`)
+    ?`${asyncResults.length} 件の「${targetLabel}」へのバックグラウンド物理コピーを受け付けました（未完了・保存先容量を予約済み、完了後に表示されます）。`
+    :`已受理 ${asyncResults.length} 项后台物理复制至「${targetLabel}」（尚未完成；目标配额已预占，完成后自动显示）。`)
  }
- if(copiedResults.length===1&&!asyncResults.length&&!overwrittenResults.length&&!skippedResults.length&&!failed.length){
+ if(copiedResults.length===1&&!asyncResults.length&&!overwrittenResults.length&&!skippedResults.length&&!failed.length&&!unaccounted.length){
   const nm=String(copiedResults[0].name||xs[0]?.name||'')
   parts.push(l==='en'?`Copied "${nm}" to "${targetLabel}".`:l==='ja'?`「${nm}」を「${targetLabel}」へコピーしました。`:`已将「${nm}」复制至「${targetLabel}」。`)
  }else if(copiedResults.length>0){
@@ -433,8 +478,13 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  if(failed.length>0){
   parts.push(l==='en'?`${failed.length} failed.`:l==='ja'?`${failed.length} 件失敗しました。`:`${failed.length} 项复制失败。`)
  }
- toast(parts.join(' '),failed.length>0)
- if(failed.length>0&&canModal)return ()=>showFileBatchFailures(duplicate,okCount,failed,names,ctx?.onFocusReturn)
+ if(unaccounted.length>0){
+  parts.push(l==='en'?`${unaccounted.length} unconfirmed (not retried; verify target folder).`:l==='ja'?`${unaccounted.length} 件は結果未確認です（自動再送なし・保存先を確認）。`:`${unaccounted.length} 项结果未知（未自动重试，请核实目标目录）。`)
+ }
+ toast(parts.join(' '),failed.length>0||unaccounted.length>0)
+ if((failed.length>0||unaccounted.length>0)&&canModal){
+  return ()=>showFileBatchFailures(duplicate,syncOkCount,failed,names,ctx?.onFocusReturn,{signal:ctx?.signal,queuedCount:asyncResults.length,unconfirmed:unaccounted})
+ }
  return null
 }
 function trashGuardSpec(y:Entry){
@@ -657,7 +707,7 @@ function destination(items:Entry[],action:string,label:string,opener?:HTMLElemen
  }
  attachModalFocusReturn(d,opener,ctx?.signal,ctx?.onFocusReturn)
  let activeRoot=isSharedMove?shareRoot:''
- let browseGen=0,browseCtrl:AbortController|null=null
+ let browseGen=0,browseCtrl:AbortController|null=null,submitted=false
  let curKey='',curFolderEntries:Entry[]=[],curNextCursor='',curHasMoreFolders=false,loadingMoreFolders=false,moreFoldersErr=''
  let curTargetReadOnly=false,curTargetLabel='',curTargetOwnerId='',curCrumbs:Entry[]=[]
  d.addEventListener('close',()=>{browseGen++;browseCtrl?.abort();browseCtrl=null})
@@ -683,7 +733,8 @@ function destination(items:Entry[],action:string,label:string,opener?:HTMLElemen
       ?[btn(views.files,()=>void browse('',false,'nav')),...curCrumbs.map(x=>btn('› '+x.name,()=>void browse(x.id,false,'nav')))]
       :[...(activeRoot===SHARED_PICKER_ROOT?[btn('与我共享|Shared with me|共有された項目',()=>void browse(SHARED_PICKER_ROOT,false,'nav'))]:[]),...curCrumbs.map((x,idx)=>btn(((idx||activeRoot===SHARED_PICKER_ROOT)?'› ':'')+x.name,()=>void browse(x.id,false,'nav')))])]
   const confirmBtn=btn(label,async()=>{
-   if(inSharedList)return
+   if(inSharedList||curTargetReadOnly||submitted)return
+   submitted=true
    const conflictMode=conflictSelect.value||'rename'
    d.close()
    const openResult=action==='move'
@@ -1149,6 +1200,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const copyBanner=h('div','envNotice stack')
  copyBanner.setAttribute('role','status')
  copyBanner.hidden=true
+ const activeCopyJobIds=new Set<string>()
+ const cancellingCopyJobs=new Set<string>()
  const incompleteBanner=h('div','envNotice searchWarn')
  incompleteBanner.setAttribute('role','status')
  incompleteBanner.hidden=true
@@ -3344,6 +3397,129 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   return {changed:shareChanged,prevFolder}
  }
+ const triggerCopyViewAndSpaceRefresh=()=>{
+  notifySpaceAndFilesChanged()
+  if(signal.aborted){
+   if(state.user?.id)window.dispatchEvent(new CustomEvent('fileschanged',{detail:{uid:state.user.id,reason:'change',resync:true}}))
+   return
+  }
+  if(mountedOnce&&table.isConnected)scheduleSilentRefresh({reason:'change',resync:true,opaque:true,immediate:true})
+  else void fetchFilesFn?.()
+ }
+ const renderCopyBanner=(rawJobs:CopyJobSummary[]|undefined,opts?:{announceCompletion?:boolean})=>{
+  const activeCopyJobs:CopyJobSummary[]=home&&Array.isArray(rawJobs)?rawJobs:[]
+  const hadActive=activeCopyJobIds.size>0
+  activeCopyJobIds.clear()
+  for(const cj of activeCopyJobs){
+   if(cj?.id)activeCopyJobIds.add(cj.id)
+  }
+  if(activeCopyJobs.length){
+   const l=lang()
+   const rowsEl=activeCopyJobs.map(cj=>{
+    const names=Array.isArray(cj.itemNames)&&cj.itemNames.length?cj.itemNames.join(l==='en'?', ':'、'):''
+    const stateLabel=cj.status==='paused'
+     ?'复制已暂停|Copy paused|コピー一時停止'
+     :cj.status==='queued'
+      ?'等待复制|Copy queued|コピー待機中'
+      :'复制中|Copying|コピー中'
+    const stateTag=h('span','stateTag warn',t(stateLabel))
+    const skippedCnt=typeof cj.skippedItems==='number'&&cj.skippedItems>0?cj.skippedItems:0
+    const failedCnt=typeof cj.failedItems==='number'&&cj.failedItems>0?cj.failedItems:0
+    const detailParts:string[]=[
+     l==='en'
+      ?`${cj.doneItems}/${cj.totalItems} item(s) completed, ${cj.remainingItems} remaining`
+      :l==='ja'
+       ?`${cj.doneItems}/${cj.totalItems} 件完了・残り ${cj.remainingItems} 件`
+       :`已完成 ${cj.doneItems}/${cj.totalItems} 项，剩余 ${cj.remainingItems} 项`
+    ]
+    if(skippedCnt>0){
+     detailParts.push(l==='en'?`${skippedCnt} skipped`:l==='ja'?`スキップ ${skippedCnt} 件`:`已跳过 ${skippedCnt} 项`)
+    }
+    if(failedCnt>0){
+     detailParts.push(l==='en'?`${failedCnt} failed`:l==='ja'?`失敗 ${failedCnt} 件`:`失败 ${failedCnt} 项`)
+    }
+    if(cj.reservedBytes>0){
+     detailParts.push(l==='en'?`Reserved ${size(cj.reservedBytes)}`:l==='ja'?`予約 ${size(cj.reservedBytes)}`:`预占 ${size(cj.reservedBytes)}`)
+    }
+    const summaryText=detailParts.join(' · ')+(names?(l==='en'?` (${names})`:`（${names}）`):'')
+    const refreshBtn=btn('刷新|Refresh|更新',()=>{
+     const uid=state.user?.id
+     window.dispatchEvent(new CustomEvent('spacechanged',{detail:uid?{uid}:{}}))
+     if(mountedOnce&&table.isConnected)scheduleSilentRefresh({reason:'change',resync:true,opaque:true,immediate:true})
+     else void fetchFilesFn?.()
+    },'outline')
+    refreshBtn.dataset.copyJobId=cj.id
+    refreshBtn.dataset.copyBtn='refresh'
+    let cancelBtn:HTMLButtonElement|null=null
+    if(cj.canCancel){
+     const cb=btn('取消复制|Cancel copy|コピーを中止',()=>{
+      if(cancellingCopyJobs.has(cj.id))return
+      ask('取消后台复制|Cancel background copy|バックグラウンドコピーを中止',t('取消后已复制完成的文件将保留，未完成项目的配额预占会立即释放。|Already-copied files remain intact, and unused quota reservations for remaining items will be released immediately.|コピー済みのファイルは保持され、未完了項目の予約容量は直ちに解放されます。'),async()=>{
+       if(cancellingCopyJobs.has(cj.id))return
+       cancellingCopyJobs.add(cj.id)
+       if(cb.isConnected)cb.disabled=true
+       try{
+        const res=await post<{id?:string;status?:string;releasedBytes?:number;doneItems?:number}>('/files/copy-jobs/'+id(cj.id)+'/cancel')
+        triggerCopyViewAndSpaceRefresh()
+        const doneN=typeof res?.doneItems==='number'&&Number.isFinite(res.doneItems)&&res.doneItems>0?Math.trunc(res.doneItems):0
+        const relB=typeof res?.releasedBytes==='number'&&Number.isFinite(res.releasedBytes)&&res.releasedBytes>0?res.releasedBytes:0
+        const cl=lang()
+        const doneMsg=doneN>0&&relB>0
+         ?(cl==='en'?`Background copy cancelled: kept ${doneN} completed item(s) and released ${size(relB)} unused reservation.`:cl==='ja'?`バックグラウンドコピーを中止しました：完了済み ${doneN} 件を保持し、未使用の予約容量 ${size(relB)} を解放しました。`:`已取消后台复制：已保留已完成 ${doneN} 项，并释放未用预占 ${size(relB)}。`)
+         :relB>0
+          ?(cl==='en'?`Background copy cancelled and released ${size(relB)} unused reservation.`:cl==='ja'?`バックグラウンドコピーを中止し、未使用の予約容量 ${size(relB)} を解放しました。`:`已取消后台复制并释放未用预占 ${size(relB)}。`)
+          :doneN>0
+           ?(cl==='en'?`Background copy cancelled; kept ${doneN} completed item(s).`:cl==='ja'?`バックグラウンドコピーを中止しました（完了済み ${doneN} 件を保持）。`:`已取消后台复制（已保留已完成 ${doneN} 项）。`)
+           :t('已取消后台复制并释放未用预占。|Background copy cancelled and unused reservation released.|バックグラウンドコピーを中止し、未使用の予約容量を解放しました。')
+        toast(doneMsg)
+       }catch(err){
+        if(err instanceof ApiError&&err.status===401)return
+        if(err instanceof ApiError&&err.status===409){
+         triggerCopyViewAndSpaceRefresh()
+         toast(t('该后台复制任务已完成或已取消，已刷新目录与空间用量。|This background copy job has already finished or been cancelled; refreshed the folder and space usage.|このバックグラウンドコピーはすでに完了または中止済みです。フォルダ一覧と容量を更新しました。'))
+         return
+        }
+        if(err instanceof ApiError&&err.status===404){
+         triggerCopyViewAndSpaceRefresh()
+         toast(t('未找到该复制任务，已刷新最新状态。|This copy job was not found; refreshed to the latest status.|このコピータスクが見つかりませんでした。最新状態に更新しました。'))
+         return
+        }
+        if(isUncertainCopyResponse(err)){
+         triggerCopyViewAndSpaceRefresh()
+         toast(t('未收到服务器完整响应，无法确认取消是否已生效（未自动重试）；已触发刷新，请核实目录状态与空间用量。|Did not receive a complete server response; it is uncertain whether cancellation took effect (not retried automatically). A refresh has been triggered—verify the folder and space usage.|サーバーから完全な応答を受信できなかったため、中止が反映されたか確認できません（自動再試行なし）。一覧と容量を更新して状態を確認してください。'),true)
+         return
+        }
+        throw err
+       }finally{
+        cancellingCopyJobs.delete(cj.id)
+        for(const liveBtn of copyBanner.querySelectorAll<HTMLButtonElement>('button[data-copy-btn="cancel"]')){
+         if(liveBtn.dataset.copyJobId===cj.id)liveBtn.disabled=false
+        }
+       }
+      },()=>{
+       if(signal.aborted||document.querySelector('dialog[open]'))return
+       const nextCopyBtn=!copyBanner.hidden?copyBanner.querySelector<HTMLElement>('button:not(:disabled)'):null
+       if(nextCopyBtn)nextCopyBtn.focus({preventScroll:true})
+       else focusAfterListAction()
+      })
+     },'outline')
+     cb.dataset.copyJobId=cj.id
+     cb.dataset.copyBtn='cancel'
+     if(cancellingCopyJobs.has(cj.id))cb.disabled=true
+     cancelBtn=cb
+    }
+    return h('div','row',stateTag,h('span','wrap',summaryText),refreshBtn,cancelBtn)
+   })
+   copyBanner.replaceChildren(...rowsEl)
+   copyBanner.hidden=false
+  }else{
+   copyBanner.hidden=true
+   copyBanner.replaceChildren()
+   if(hadActive&&opts?.announceCompletion){
+    announce(t('当前目录的后台复制任务已结束，目录与空间用量已同步更新。|Background copy tasks in this folder have ended; the folder listing and space usage have been updated.|このフォルダのバックグラウンドコピーが終了し、一覧と容量を更新しました。'))
+   }
+  }
+ }
  const emitFolderListUpdated=()=>{
   if(!home||signal.aborted)return
   const combined=filterExtra.length?[...items,...filterExtra]:items
@@ -3394,31 +3570,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }else{
    clearDetails()
   }
-  const activeCopyJobs:CopyJobSummary[]=home&&Array.isArray(r.copyJobs)?r.copyJobs:[]
-  if(activeCopyJobs.length){
-   const l=lang()
-   const rowsEl=activeCopyJobs.map(cj=>{
-    const names=Array.isArray(cj.itemNames)&&cj.itemNames.length?cj.itemNames.join(l==='en'?', ':'、'):''
-    const stateTag=h('span','stateTag warn',t(cj.status==='paused'?'复制已暂停|Copy paused|コピー一時停止':'复制中|Copying|コピー中'))
-    const summaryText=l==='en'
-     ?`${cj.doneItems}/${cj.totalItems} item(s) completed, ${cj.remainingItems} remaining${cj.reservedBytes>0?` · Reserved ${size(cj.reservedBytes)}`:''}${names?` (${names})`:''}`
-     :l==='ja'
-      ?`${cj.doneItems}/${cj.totalItems} 件完了・残り ${cj.remainingItems} 件${cj.reservedBytes>0?`・予約 ${size(cj.reservedBytes)}`:''}${names?`（${names}）`:''}`
-      :`已完成 ${cj.doneItems}/${cj.totalItems} 项，剩余 ${cj.remainingItems} 项${cj.reservedBytes>0?` · 预占 ${size(cj.reservedBytes)}`:''}${names?`（${names}）`:''}`
-    const cancelBtn=cj.canCancel?btn('取消复制|Cancel copy|コピーを中止',()=>ask('取消后台复制|Cancel background copy|バックグラウンドコピーを中止',t('取消后已复制完成的文件将保留，未完成项目的配额预占会立即释放。|Already-copied files remain intact, and unused quota reservations for remaining items will be released immediately.|コピー済みのファイルは保持され、未完了項目の予約容量は直ちに解放されます。'),async()=>{
-     await post('/files/copy-jobs/'+id(cj.id)+'/cancel')
-     await refresh()
-     notifySpaceAndFilesChanged()
-     toast(t('已取消后台复制并释放未用预占。|Background copy cancelled and unused reservation released.|バックグラウンドコピーを中止し、未使用の予約容量を解放しました。'))
-    }),'outline'):null
-    return h('div','row',stateTag,h('span','wrap',summaryText),btn('刷新|Refresh|更新',()=>void fetchFilesFn?.(),'outline'),cancelBtn)
-   })
-   copyBanner.replaceChildren(...rowsEl)
-   copyBanner.hidden=false
-  }else{
-   copyBanner.hidden=true
-   copyBanner.replaceChildren()
-  }
+  renderCopyBanner(r.copyJobs,{announceCompletion:preserve})
   searchIncomplete=Boolean(search&&(r.incomplete||r.timedOut))
   if(searchIncomplete){
    const warnMsg=items.length
@@ -3850,6 +4002,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      ?'当前目录有新变动；您已加载超过 50 页且正位于较深位置或已选较深项目，为保留当前位置与选择，暂未自动截断刷新。|This folder has new changes. More than 50 pages are loaded and your position or selection is beyond page 50, so automatic refresh was paused to keep your place.|このフォルダに新しい変更があります。50ページ超を読み込み中で深い位置を閲覧・選択中のため、位置と選択を保持するよう自動更新を一時停止しました。'
      :'当前目录有新变动；当前筛选已加载大量后续匹配且正位于较深位置或已选较深项目，为保留当前位置与选择，暂未自动截断刷新。|This folder has new changes. Many filtered matches are loaded and your position or selection is deep in the list, so automatic refresh was paused to keep your place.|このフォルダに新しい変更があります。絞り込み結果の深い位置を閲覧・選択中のため、位置と選択を保持するよう自動更新を一時停止しました。'
     const prevTop=table.isConnected?table.offsetTop:0
+    const deepActiveEl=document.activeElement instanceof HTMLElement?document.activeElement:null
+    const deepInCopyBanner=Boolean(deepActiveEl&&copyBanner.contains(deepActiveEl))
+    const deepCopyJobId=deepInCopyBanner?(deepActiveEl?.dataset.copyJobId||''):''
+    const deepCopyBtn=deepInCopyBanner?(deepActiveEl?.dataset.copyBtn||''):''
+    renderCopyBanner(firstPage.copyJobs,{announceCompletion:true})
     staleNoticeBar.hidden=false
     staleNoticeBar.replaceChildren(
      h('span','wrap',t(noticeMsg)),
@@ -3861,6 +4018,14 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     if(table.isConnected&&area.scrollTop>0){
      const delta=table.offsetTop-prevTop
      if(delta)area.scrollTop=Math.max(0,area.scrollTop+delta)
+    }
+    if(deepInCopyBanner&&!document.querySelector('dialog[open]')){
+     const matchCopy=!copyBanner.hidden&&deepCopyJobId&&deepCopyBtn
+      ?Array.from(copyBanner.querySelectorAll<HTMLElement>('button:not(:disabled)')).find(b=>b.dataset.copyJobId===deepCopyJobId&&b.dataset.copyBtn===deepCopyBtn)
+      :null
+     const nextCopy=matchCopy||(!copyBanner.hidden?copyBanner.querySelector<HTMLElement>('button:not(:disabled)'):null)
+     if(nextCopy)nextCopy.focus({preventScroll:true})
+     else focusAfterListAction()
     }
     if(shareChanged){
      const st=area.scrollTop,sl=area.scrollLeft
@@ -3947,6 +4112,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const crumbHref=focusInCrumb?(activeEl?.getAttribute('href')||''):''
    const focusInBanner=Boolean(activeEl&&readonlyBanner.contains(activeEl))
    const bannerBtnLabel=focusInBanner?(activeEl?.textContent||''):''
+   const focusInCopyBanner=Boolean(activeEl&&copyBanner.contains(activeEl))
+   const copyFocusJobId=focusInCopyBanner?(activeEl?.dataset.copyJobId||''):''
+   const copyFocusBtnKind=focusInCopyBanner?(activeEl?.dataset.copyBtn||''):''
    const focusOnNewFolder=Boolean(newFolderBtn&&activeEl===newFolderBtn)
    const applied=await applyListing(r,true,ctrl.signal,gen,filterText===reqFilterForTail?refreshedFilterTail:undefined)
    if(!applied||signal.aborted||ctrl.signal.aborted||gen!==listGen||!table.isConnected)return
@@ -4011,6 +4179,13 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     }else if(focusInBanner){
      const match=bannerBtnLabel?Array.from(readonlyBanner.querySelectorAll<HTMLElement>('button:not(:disabled)')).find(b=>b.textContent===bannerBtnLabel):null
      ;(match||readonlyBanner.querySelector<HTMLElement>('button:not(:disabled)')||crumb.querySelector<HTMLElement>('a')||filter)?.focus({preventScroll:true})
+    }else if(focusInCopyBanner){
+     const matchCopy=!copyBanner.hidden&&copyFocusJobId&&copyFocusBtnKind
+      ?Array.from(copyBanner.querySelectorAll<HTMLElement>('button:not(:disabled)')).find(b=>b.dataset.copyJobId===copyFocusJobId&&b.dataset.copyBtn===copyFocusBtnKind)
+      :null
+     const nextCopy=matchCopy||(!copyBanner.hidden?copyBanner.querySelector<HTMLElement>('button:not(:disabled)'):null)
+     if(nextCopy)nextCopy.focus({preventScroll:true})
+     else focusAfterListAction()
     }else if(focusInCrumb){
      const match=crumbHref?Array.from(crumb.querySelectorAll<HTMLElement>('a')).find(a=>a.getAttribute('href')===crumbHref):null
      const nextCrumb=match||crumb.querySelector<HTMLElement>('a')
@@ -4330,6 +4505,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(signal.aborted)return
   if(fetchCtrl||initialLoading)offlineDuringFetch=true
   if(refreshCtrl||refreshInFlight)offlineDuringRefresh=true
+  if(activeCopyJobIds.size>0)needsOnlineRefresh=true
   if(refreshTimer||refreshRetryTimer||pendingRefresh){
    if(pendingRefresh&&fileReasonPriority(pendingRefresh.reason)>fileReasonPriority(needsOnlineRefreshReason))needsOnlineRefreshReason=pendingRefresh.reason
    cancelRefreshTimers()
@@ -4342,6 +4518,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   offlineDuringRefresh=false
   cancelPress()
   cancelRefreshTimers()
+  if(activeCopyJobIds.size>0)needsOnlineRefresh=true
   if(fetchCtrl||initialLoading){
    listGen++
    fetchCtrl?.abort();fetchCtrl=null;initialLoading=false
