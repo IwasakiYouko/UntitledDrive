@@ -1246,8 +1246,22 @@ export function lazyMount(loader:(signal?:AbortSignal)=>Promise<HTMLElement>,sig
  run()
  return box
 }
-export function notifyUnreadChanged(uid:string,unread:number,extra?:{type?:'read'|'read_all'|'sync';itemId?:string;refreshList?:boolean;source?:'local'|'sse'|'tab'|'poll'}){
+let notifReqSeq=0
+const notifAppliedSeq=new Map<string,number>()
+export const nextNotifSyncSeq=()=>++notifReqSeq
+export const canApplyNotifSync=(uid:string,seq:number)=>seq>=(notifAppliedSeq.get(uid)||0)
+export const markNotifSyncApplied=(uid:string,seq:number)=>{
+ const prev=notifAppliedSeq.get(uid)||0
+ if(seq>prev)notifAppliedSeq.set(uid,seq)
+}
+export function notifyUnreadChanged(uid:string,unread:number,extra?:{type?:'read'|'read_all'|'read_sync'|'sync';itemId?:string;refreshList?:boolean;seq?:number;source?:'local'|'sse'|'tab'|'poll'}){
  if(!uid||state.user?.id!==uid)return
+ if(typeof extra?.seq==='number'){
+  if(!canApplyNotifSync(uid,extra.seq))return
+  markNotifSyncApplied(uid,extra.seq)
+ }else{
+  markNotifSyncApplied(uid,nextNotifSyncSeq())
+ }
  const clean=Number.isFinite(unread)&&unread>0?Math.floor(unread):0
  state.user.unreadNotifications=clean
  window.dispatchEvent(new CustomEvent('notificationschanged',{detail:{uid,unread:clean,...extra}}))
@@ -1426,6 +1440,7 @@ function createNotificationSync(){
   if(checkingAuth||!expectedUid||expectedUid!==activeUid)return
   checkingAuth=true
   const myGen=syncGen
+  const nSeq=nextNotifSyncSeq()
   if(authReqCtrl){authReqCtrl.abort();authReqCtrl=null}
   const ctrl=new AbortController()
   authReqCtrl=ctrl
@@ -1445,7 +1460,7 @@ function createNotificationSync(){
     state.refresh()
     return
    }
-   if(typeof fresh.unreadNotifications==='number')notifyUnreadChanged(expectedUid,fresh.unreadNotifications)
+   if(typeof fresh.unreadNotifications==='number')notifyUnreadChanged(expectedUid,fresh.unreadNotifications,{seq:nSeq})
    if(!es&&!pageHidden&&!pollTimer&&!reconnectTimer){
     connectSSE()
    }
@@ -1463,6 +1478,7 @@ function createNotificationSync(){
  const probeUnreadOnce=async(expectedUid:string,refreshList:boolean):Promise<boolean>=>{
   if(!expectedUid||expectedUid!==activeUid||state.user?.id!==expectedUid)return false
   const myGen=syncGen
+  const nSeq=nextNotifSyncSeq()
   if(probeReqCtrl){probeReqCtrl.abort();probeReqCtrl=null}
   const ctrl=new AbortController()
   probeReqCtrl=ctrl
@@ -1474,8 +1490,8 @@ function createNotificationSync(){
    const changed=Boolean(topId&&topId!==lastKnownId)
    if(topId&&/^\d+$/.test(topId))lastKnownId=topId
    if(typeof r.unread==='number'){
-    if(refreshList||changed)notifyUnreadChanged(expectedUid,r.unread,{refreshList:true,source:'poll'})
-    else notifyUnreadChanged(expectedUid,r.unread,{source:'poll'})
+    if(refreshList||changed)notifyUnreadChanged(expectedUid,r.unread,{refreshList:true,seq:nSeq,source:'poll'})
+    else notifyUnreadChanged(expectedUid,r.unread,{seq:nSeq,source:'poll'})
    }
    return true
   }catch(e){
@@ -1698,7 +1714,7 @@ function createNotificationSync(){
     lastKnownId=d.latestId
    }
    if(d.reason==='read'&&typeof d.unread==='number'){
-    notifyUnreadChanged(myUid,d.unread,{refreshList:true,source:'sse'})
+    notifyUnreadChanged(myUid,d.unread,{type:'read_sync',refreshList:true,source:'sse'})
     return
    }
    scheduleCoalescedRefresh(myUid,'sse')

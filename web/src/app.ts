@@ -9,7 +9,8 @@ import {
   clearVerifyReturn, savePostLogin, clearPostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync, confirmLeaveIfUnsaved,
   hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry,
   imeEvent, trackIme, entryLocation, stopMiniPlayers, classifyErrorPage, statusStateCard,
-  nextSpaceSyncSeq, canApplySpaceSync, markSpaceSyncApplied, type PageLang
+  nextSpaceSyncSeq, canApplySpaceSync, markSpaceSyncApplied,
+  nextNotifSyncSeq, canApplyNotifSync, markNotifSyncApplied, type PageLang
 } from './ui'
 
 const management='管理后台|Administration|管理画面',logout='退出登录|Sign out|ログアウト'
@@ -351,18 +352,36 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   bell.setAttribute('aria-label',fullLabel)
  }
  setUnread(Number(me.unreadNotifications||0))
+ let unreadReqGen=0
+ let unreadCtrl:AbortController|null=null
+ const abortUnreadSync=()=>{if(unreadCtrl){unreadCtrl.abort();unreadCtrl=null}}
+ signal.addEventListener('abort',()=>{unreadReqGen++;abortUnreadSync()},{once:true})
  const syncUnread=async()=>{
+  if(signal.aborted||state.user?.id!==uid)return
+  const myGen=++unreadReqGen
+  abortUnreadSync()
+  const ctrl=new AbortController()
+  unreadCtrl=ctrl
+  const nSeq=nextNotifSyncSeq()
   try{
-   const r=await api('/notifications?limit=1','GET',undefined,signal)
-   if(signal.aborted||state.user?.id!==uid)return
-   if(typeof r.unread==='number')setUnread(r.unread)
-  }catch{}
+   const r=await api('/notifications?limit=1','GET',undefined,ctrl.signal)
+   if(signal.aborted||ctrl.signal.aborted||state.user?.id!==uid||myGen!==unreadReqGen)return
+   if(typeof r.unread==='number'&&canApplyNotifSync(uid,nSeq)){
+    markNotifSyncApplied(uid,nSeq)
+    setUnread(r.unread)
+   }
+  }catch{}finally{
+   if(unreadCtrl===ctrl)unreadCtrl=null
+  }
  }
  window.addEventListener('notificationschanged',ev=>{
   const d=(ev as CustomEvent<{uid?:string;unread?:number;sync?:boolean}>).detail
   if(!d||d.uid!==uid||state.user?.id!==uid)return
-  if(typeof d.unread==='number')setUnread(d.unread)
-  else if(d.sync&&page!=='notifications')void syncUnread()
+  if(typeof d.unread==='number'){
+   unreadReqGen++
+   abortUnreadSync()
+   setUnread(d.unread)
+  }else if(d.sync&&page!=='notifications')void syncUnread()
  },{signal})
  if(page!=='notifications')void syncUnread()
  const profileLabel=(me.displayName||me.username)+' · '+t(sections.settings)
