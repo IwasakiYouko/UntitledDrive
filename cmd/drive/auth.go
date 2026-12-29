@@ -305,9 +305,14 @@ func (c *request) startSessionWithRemember(uid, method string, second, remember 
 		c.auditWith("login-new-device", uid, "success", M{"browser": browser, "os": osName})
 		if u.b("verified") && validEmailFormat(u.s("email")) && c.settings("smtp").b("enabled") {
 			toEmail := strings.TrimSpace(u.s("email"))
-			msg := fmt.Sprintf("您的账号检测到新设备登录（%s / %s）。如非本人操作，请立即修改密码并在个人设置中注销其他设备。", browser, osName)
+			brand, logo := c.siteBrandAndLogo()
+			rm := renderMailTemplate(mailKindSecurity, c.mailLangForUser(uid), brand, mailTemplateParams{
+				SecurityEvent: "new_device",
+				DeviceBrowser: browser,
+				DeviceOS:      osName,
+			}, logo != nil)
 			c.onCommit = append(c.onCommit, func() {
-				sendSecurityNoticeBestEffort(toEmail, msg, uid)
+				sendSecurityNoticeMIMEBestEffort(toEmail, rm, logo, uid)
 			})
 		}
 	} else {

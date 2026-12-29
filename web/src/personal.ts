@@ -4,7 +4,7 @@ import {attachImageCropPicker, formatTermsConsent, type CropVerifyResult} from '
 import {api, post, patch, del, list, response, id, query, base, ApiError, type Data, type User} from './api'
 import {
   h, div, row, card, btn, link, go, form, input, field, itemField,
-  title, hint, t, state, toast, fail, message, load, modal, ask, confirmAssetAction, copyStrict, facts,
+  title, hint, t, lang, state, toast, fail, message, load, modal, ask, confirmAssetAction, copyStrict, facts,
   size, date, appearance, userAvatar, safeAssetURL, labels, save, retry, remove, done, empty, back, refresh,
   views, sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin,
   notifyUnreadChanged, notifSync, lazyChunk, lazyMount, stopMiniPlayers, type NotifSyncMode, type Child
@@ -477,7 +477,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
     return
    }
    try{
-    await verified('email','/email/send',{email:target,purpose:'verify'})
+    await verified('email','/email/send',{email:target,purpose:'verify',lang:lang()})
     if(signal?.aborted||state.user?.id!==uid)return
     infoBox.hidden=false
     infoBox.textContent=t('验证码已发送（10 分钟内有效），请查收邮件并在下方输入 6 位验证码后手动提交确认。|Verification code sent (valid for 10 minutes). Check your inbox and submit the 6-digit code below.|確認コードを送信しました（10分間有効）。メールを確認し、下の入力欄に6桁コードを入力して確定してください。')

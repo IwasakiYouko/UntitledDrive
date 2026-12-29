@@ -1111,8 +1111,10 @@ func (c *request) manageUser(key, op, sub string) any {
 				c.notify(key, "管理员已修改您的账号邮箱，新邮箱当前为未验证状态")
 				if u.b("verified") && validEmailFormat(oldEmail) && c.settings("smtp").b("enabled") {
 					actor := c.uid
+					brand, logo := c.siteBrandAndLogo()
+					rm := renderMailTemplate(mailKindSecurity, c.mailLangForUser(key), brand, mailTemplateParams{SecurityEvent: "admin_email_updated"}, logo != nil)
 					c.onCommit = append(c.onCommit, func() {
-						sendSecurityNoticeBestEffort(oldEmail, "管理员已修改您账号绑定的邮箱。如非本人申请或存在疑问，请联系管理员。", actor)
+						sendSecurityNoticeMIMEBestEffort(oldEmail, rm, logo, actor)
 					})
 				}
 			}
@@ -1172,8 +1174,10 @@ func (c *request) manageUser(key, op, sub string) any {
 			c.notify(key, "您的账号注册申请已通过管理员审核，现在可以正常登录使用")
 			if approvedEmail := strings.TrimSpace(u.s("email")); validEmailFormat(approvedEmail) && c.settings("smtp").b("enabled") {
 				actor := c.uid
+				brand, logo := c.siteBrandAndLogo()
+				rm := renderMailTemplate(mailKindSecurity, c.mailLangForUser(key), brand, mailTemplateParams{SecurityEvent: "account_approved"}, logo != nil)
 				c.onCommit = append(c.onCommit, func() {
-					sendSecurityNoticeBestEffort(approvedEmail, "您的账号注册申请已通过管理员审核，现在可以正常登录使用。", actor)
+					sendSecurityNoticeMIMEBestEffort(approvedEmail, rm, logo, actor)
 				})
 			}
 			out := c.user(key)
@@ -1277,7 +1281,9 @@ func (c *request) manageUser(key, op, sub string) any {
 				summary["unbindProvider"] = unbindProvider
 			}
 			if sendEmail {
-				sendLogged(targetEmail, "管理员已为您签发一次性密码重置链接（15 分钟内有效）："+resetURL, "reset", c.uid)
+				brand, logo := c.siteBrandAndLogo()
+				rm := renderMailTemplate(mailKindResetLink, c.mailLangForUser(key), brand, mailTemplateParams{URL: resetURL, ValidMinutes: 15}, logo != nil)
+				sendLoggedMIME(targetEmail, rm, logo, "reset", c.uid)
 				summary["emailed"] = true
 			}
 			c.auditWith("password-reset-issue", key, "success", summary)
@@ -1295,8 +1301,10 @@ func (c *request) manageUser(key, op, sub string) any {
 			if u.b("verified") && validEmailFormat(u.s("email")) && c.settings("smtp").b("enabled") {
 				toEmail := strings.TrimSpace(u.s("email"))
 				actor := c.uid
+				brand, logo := c.siteBrandAndLogo()
+				rm := renderMailTemplate(mailKindSecurity, c.mailLangForUser(key), brand, mailTemplateParams{SecurityEvent: "admin_clear_totp"}, logo != nil)
 				c.onCommit = append(c.onCommit, func() {
-					sendSecurityNoticeBestEffort(toEmail, "管理员已重置您的账号二次验证并下线全部设备。如非本人申请，请立即联系管理员。", actor)
+					sendSecurityNoticeMIMEBestEffort(toEmail, rm, logo, actor)
 				})
 			}
 		case "revoke":

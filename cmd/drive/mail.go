@@ -102,7 +102,7 @@ func recordMailLog(to, purpose, status, errCode, actor string, durationMs int64)
 	d.rows("COMMIT")
 }
 
-func sendSMTP(to, msg string) (durationMs int64, errCode string, userMsg string) {
+func sendSMTPMIME(to string, rm renderedMail, logo *mailInlineLogo) (durationMs int64, errCode string, userMsg string) {
 	start := time.Now()
 	addr, from := os.Getenv("DRIVE_SMTP"), strings.TrimSpace(os.Getenv("DRIVE_FROM"))
 	host, port, e := net.SplitHostPort(addr)
@@ -131,7 +131,8 @@ func sendSMTP(to, msg string) (durationMs int64, errCode string, userMsg string)
 	if e != nil {
 		return elapsed(), "smtp_delivery_failed", "邮件发送失败"
 	}
-	if _, e = fmt.Fprintf(w, "From: %s\r\nTo: %s\r\nSubject: UntitledDrive\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s\r\n", from, to, msg); e != nil {
+	raw := buildMIMEMessage(from, to, rm, logo)
+	if _, e = w.Write(raw); e != nil {
 		_ = w.Close()
 		return elapsed(), "smtp_delivery_failed", "邮件发送失败"
 	}
@@ -144,9 +145,14 @@ func sendSMTP(to, msg string) (durationMs int64, errCode string, userMsg string)
 	return elapsed(), "", ""
 }
 
-func sendLogged(to, msg, purpose, actor string) int64 {
+func sendSMTP(to, msg string) (durationMs int64, errCode string, userMsg string) {
+	rm := renderMailTemplate(mailKindSecurity, "zh", "UntitledDrive", mailTemplateParams{CustomDetail: msg}, false)
+	return sendSMTPMIME(to, rm, nil)
+}
+
+func sendLoggedMIME(to string, rm renderedMail, logo *mailInlineLogo, purpose, actor string) int64 {
 	address(to)
-	dur, errCode, userMsg := sendSMTP(to, msg)
+	dur, errCode, userMsg := sendSMTPMIME(to, rm, logo)
 	if errCode != "" {
 		recordMailLog(to, purpose, "failed", errCode, actor, dur)
 		fail(503, "smtp", userMsg)
@@ -155,16 +161,26 @@ func sendLogged(to, msg, purpose, actor string) int64 {
 	return dur
 }
 
-func sendSecurityNoticeBestEffort(to, msg, actor string) {
+func sendLogged(to, msg, purpose, actor string) int64 {
+	rm := renderMailTemplate(mailKindSecurity, "zh", "UntitledDrive", mailTemplateParams{CustomDetail: msg}, false)
+	return sendLoggedMIME(to, rm, nil, purpose, actor)
+}
+
+func sendSecurityNoticeMIMEBestEffort(to string, rm renderedMail, logo *mailInlineLogo, actor string) {
 	if !validEmailFormat(to) {
 		return
 	}
-	dur, errCode, _ := sendSMTP(to, msg)
+	dur, errCode, _ := sendSMTPMIME(to, rm, logo)
 	if errCode != "" {
 		recordMailLog(to, "security", "failed", errCode, actor, dur)
 		return
 	}
 	recordMailLog(to, "security", "sent", "", actor, dur)
+}
+
+func sendSecurityNoticeBestEffort(to, msg, actor string) {
+	rm := renderMailTemplate(mailKindSecurity, "zh", "UntitledDrive", mailTemplateParams{CustomDetail: msg}, false)
+	sendSecurityNoticeMIMEBestEffort(to, rm, nil, actor)
 }
 
 func send(to, msg string) {
@@ -224,7 +240,9 @@ func (c *request) testSMTP() M {
 		fail(400, "self_email_missing", "当前操作者账号尚未设置合规邮箱，请先为本人账号配置有效邮箱后再发送测试邮件")
 	}
 	limit("smtp-test:"+c.uid, 5)
-	dur := sendLogged(ownEmail, "UntitledDrive 通用 SMTP 测试邮件（仅发往当前操作者本人邮箱）。", "test", c.uid)
+	brand, logo := c.siteBrandAndLogo()
+	rm := renderMailTemplate(mailKindSecurity, c.mailLangForUser(c.uid), brand, mailTemplateParams{SecurityEvent: "smtp_test"}, logo != nil)
+	dur := sendLoggedMIME(ownEmail, rm, logo, "test", c.uid)
 	masked := maskEmail(ownEmail)
 	c.auditWith("smtp-test", masked, "success", M{
 		"channel":    "smtp",
@@ -428,7 +446,13 @@ func (c *request) mail() any {
 		recordQuotaWindow(emDayKey, 24*time.Hour)
 		recordQuotaWindow(ipHourKey, time.Hour)
 		recordQuotaWindow(uidDayKey, 24*time.Hour)
-		sendLogged(email, purpose+" 验证码 "+code+"，10 分钟内有效。", purpose, uid)
+		brand, logo := c.siteBrandAndLogo()
+		rm := renderMailTemplate(mailKindOTP, c.mailLangForUser(uid), brand, mailTemplateParams{
+			OTPPurpose:   purpose,
+			Code:         code,
+			ValidMinutes: 10,
+		}, logo != nil)
+		sendLoggedMIME(email, rm, logo, purpose, uid)
 		return nil
 	}
 	limit("verify:"+uid, 12)
@@ -480,8 +504,10 @@ func (c *request) mail() any {
 				c.rows("delete from sessions where uid=$1 and id<>$2", uid, c.sid)
 				c.queueEvictOtherSessions(uid, c.sid, "auth_changed")
 				c.notify(uid, "账号绑定邮箱已更换，其他登录设备已全部下线；如非本人操作请联系管理员")
+				brand, logo := c.siteBrandAndLogo()
+				rm := renderMailTemplate(mailKindSecurity, c.mailLangForUser(uid), brand, mailTemplateParams{SecurityEvent: "email_changed"}, logo != nil)
 				c.onCommit = append(c.onCommit, func() {
-					sendSecurityNoticeBestEffort(oldEmail, "您的账号绑定邮箱已更换。如非本人操作，请联系管理员。", uid)
+					sendSecurityNoticeMIMEBestEffort(oldEmail, rm, logo, uid)
 				})
 			}
 		}

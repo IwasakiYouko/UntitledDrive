@@ -103,7 +103,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  user.autocomplete='username'
  const send=btn('发送验证码|Send code|コード送信',async()=>{
  if(!email.value||!email.reportValidity()){email.focus();return}
- await verified('email','/email/send',{email:email.value,purpose:code?'login':'reset'})
+ await verified('email','/email/send',{email:email.value,purpose:code?'login':'reset',lang:lang()})
  toast(t('如果该邮箱已绑定账号并通过验证，您将收到一封验证码邮件。|If this email is verified on an account, a verification code has been sent.|このメールアドレスが認証済みアカウントに登録されている場合、確認コードを送信しました。'))
  })
  const finish=async(data:Data)=>{
