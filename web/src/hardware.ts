@@ -118,6 +118,7 @@ export function hardwarePanel(opts:HardwarePanelOptions){
  let pollSeq=0
  let pollCtrl:AbortController|null=null
  let announceSeq=0
+ let benchGen=0
  let lastBenchStatus=String(view.benchmark?.status||'idle')
  let lastRenderSig=''
  let disposed=false
@@ -148,9 +149,12 @@ export function hardwarePanel(opts:HardwarePanelOptions){
   const recId=String(view.recommended?.profileId||PROFILE_CONSERVATIVE)
   return recId===PROFILE_TARGET?PROFILE_TARGET:PROFILE_CONSERVATIVE
  }
+ const explicitProfile=()=>{
+  return userPicked&&(selectedId===PROFILE_TARGET||selectedId===PROFILE_CONSERVATIVE)?selectedId:''
+ }
 
  const notify=()=>{
-  opts.onStateChange?.(view,{profileId:effectiveProfile(),benchSkipped:skipped})
+  opts.onStateChange?.(view,{profileId:explicitProfile(),benchSkipped:skipped})
  }
 
  const pollOnce=async(manual=false)=>{
@@ -166,14 +170,13 @@ export function hardwarePanel(opts:HardwarePanelOptions){
     :await (await response('/admin/hardware','GET',undefined,{},ctrl.signal)).json()
    if(disposed||!host.isConnected||ctrl.signal.aborted||mySeq!==pollSeq)return
    const prevSt=lastBenchStatus
+   benchGen++
    view=fresh
    const st=String(view.benchmark?.status||'idle')
    lastBenchStatus=st
    if(st==='completed'||st==='failed'||st==='cancelled'){
     if(st==='completed')skipped=false
-    if(!userPicked){
-     selectedId=String(view.recommended?.profileId||PROFILE_CONSERVATIVE)
-    }
+    if(!userPicked)selectedId=''
     notify()
    }
    render(manual)
@@ -213,7 +216,9 @@ export function hardwarePanel(opts:HardwarePanelOptions){
 
  const startBench=async()=>{
   skipped=false
+  selectedId=''
   userPicked=false
+  benchGen++
   clearPoll()
   abortPoll()
   const mySeq=++pollSeq
@@ -222,6 +227,7 @@ export function hardwarePanel(opts:HardwarePanelOptions){
     ?await (await response('/setup/benchmark','POST',{token:opts.headers?opts.headers()['X-Setup-Token']||'' :''},opts.headers?opts.headers():{},opts.signal)).json()
     :await post('/admin/hardware/benchmark')
    if(disposed||!host.isConnected||mySeq!==pollSeq)return
+   benchGen++
    view={...view,benchmark:res.benchmark,targets:res.targets||view.targets,recommended:res.recommended||view.recommended}
    lastBenchStatus=String(view.benchmark?.status||'idle')
    notify()
@@ -243,6 +249,7 @@ export function hardwarePanel(opts:HardwarePanelOptions){
  }
 
  const cancelBench=async()=>{
+  benchGen++
   clearPoll()
   abortPoll()
   const mySeq=++pollSeq
@@ -250,9 +257,11 @@ export function hardwarePanel(opts:HardwarePanelOptions){
    ?await (await response('/setup/benchmark','DELETE',undefined,opts.headers?opts.headers():{},opts.signal)).json()
    :await (await response('/admin/hardware/benchmark','DELETE',undefined,{},opts.signal)).json()
   if(disposed||!host.isConnected||mySeq!==pollSeq)return
+  benchGen++
   view={...view,benchmark:res.benchmark}
   lastBenchStatus=String(view.benchmark?.status||'cancelled')
-  selectedId=PROFILE_CONSERVATIVE
+  selectedId=''
+  userPicked=false
   notify()
   await pollOnce(false)
   restoreControlFocus(['start','refresh'])
@@ -372,7 +381,6 @@ export function hardwarePanel(opts:HardwarePanelOptions){
       skipped?'✓ 已跳过基准测试（按检测/保守默认）|✓ Benchmark skipped|✓ 計測をスキップ済み':'跳过基准测试|Skip benchmark|計測をスキップ',
       ()=>{
        skipped=true
-       if(!selectedId)selectedId=String(rec.profileId||PROFILE_CONSERVATIVE)
        notify()
        render(true)
        restoreControlFocus(['skip','start'])
@@ -532,17 +540,31 @@ export function hardwarePanel(opts:HardwarePanelOptions){
  render(true)
  return {
   el:host,
-  update:(nextView:Data,nextSel?:{profileId?:string; benchSkipped?:boolean})=>{
+  update:(nextView:Data,nextSel?:{profileId?:string; benchSkipped?:boolean},updateOpts?:{preserveBenchmark?:boolean})=>{
+   const fresh=nextView&&typeof nextView==='object'?nextView:{}
+   if(updateOpts?.preserveBenchmark){
+    view={
+     ...fresh,
+     ...(view.benchmark!==undefined?{benchmark:view.benchmark}:{}),
+     ...(view.recommended!==undefined?{recommended:view.recommended}:{}),
+     ...(Array.isArray(view.targets)&&view.targets.length?{targets:view.targets}:{})
+    }
+    if(nextSel?.profileId!==undefined){selectedId=nextSel.profileId;userPicked=!!nextSel.profileId}
+    if(nextSel?.benchSkipped!==undefined)skipped=nextSel.benchSkipped
+    render(true)
+    return
+   }
    pollSeq++
    clearPoll()
    abortPoll()
-   view=nextView&&typeof nextView==='object'?nextView:{}
+   view=fresh
    lastBenchStatus=String(view.benchmark?.status||'idle')
    if(nextSel?.profileId!==undefined){selectedId=nextSel.profileId;userPicked=!!nextSel.profileId}
    if(nextSel?.benchSkipped!==undefined)skipped=nextSel.benchSkipped
    render(true)
   },
-  selected:()=>({profileId:effectiveProfile(),benchSkipped:skipped}),
+  selected:()=>({profileId:explicitProfile(),benchSkipped:skipped}),
+  benchGen:()=>benchGen,
   isRunning:()=>String(view.benchmark?.status||'')==='running',
   destroy:()=>{disposed=true;pollSeq++;announceSeq++;clearPoll();abortPoll()}
  }

@@ -4461,7 +4461,7 @@ export function admin(key:string,signal?:AbortSignal){
  if(['auth','storage','media','performance','captcha','site','providers','smtp','access'].includes(key)||key==='links'&&root())main.append(settings(key,key==='media'?mediaCacheRefresh:undefined))
  if(key==='storage')main.append(link(adminPages.pools,'admin/pools','outline'),settings('backup'),backups(signal))
  if(key==='site'){
- main.append(lazyMount(async ()=>(await lazyChunk(()=>import('./proxy'))).proxyDiagnostics('/admin/diagnose',undefined,saveProxyWarn),signal))
+ main.append(lazyMount(async ()=>(await lazyChunk(()=>import('./proxy'))).proxyDiagnostics('/admin/diagnose',undefined,saveProxyWarn,signal),signal))
  main.append(officialRepoCards(signal))
  main.append(link(adminPages.pages,'admin/pages','outline'))
  }

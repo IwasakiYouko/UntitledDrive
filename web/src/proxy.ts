@@ -302,17 +302,19 @@ async function probeAll(basePath:string,headers:Record<string,string>,signal:Abo
  return out
 }
 
-export function proxyDiagnostics(basePath:string,getHeaders?:()=>Record<string,string>,onDone?:(summary:ProxyDiagSummary)=>void){
+export function proxyDiagnostics(basePath:string,getHeaders?:()=>Record<string,string>,onDone?:(summary:ProxyDiagSummary)=>void,outerSignal?:AbortSignal){
  const results=div()
  let ctrl:AbortController|null=null
+ outerSignal?.addEventListener('abort',()=>{ctrl?.abort();ctrl=null},{once:true})
  const run=async()=>{
+  if(outerSignal?.aborted)return
   ctrl?.abort()
   ctrl=new AbortController()
   const signal=ctrl.signal
   results.replaceChildren(h('div','loading',t('正在运行反向代理诊断…|Running reverse-proxy diagnostics…|リバースプロキシ診断を実行中…')))
   try{
    const items=await probeAll(basePath,getHeaders?getHeaders():{},signal)
-   if(signal.aborted)return
+   if(signal.aborted||outerSignal?.aborted||!results.isConnected)return
    const failed=items.filter(x=>x.state==='fail')
    onDone?.({failCount:failed.length,failedNames:failed.map(x=>x.name)})
    results.replaceChildren(...items.map(item=>card(
@@ -321,7 +323,7 @@ export function proxyDiagnostics(basePath:string,getHeaders?:()=>Record<string,s
     item.extra&&facts(item.extra)
    )))
   }catch(e){
-   if(!signal.aborted)results.replaceChildren(h('p','error',message(e)))
+   if(!signal.aborted&&!outerSignal?.aborted&&results.isConnected)results.replaceChildren(h('p','error',message(e)))
   }
  }
 
