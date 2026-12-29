@@ -1093,7 +1093,8 @@ function linkTrafficCard(summary:Data){
  return card(...kids)
 }
 function providersCatalogPanel(res:Data,enabledGetter:()=>boolean,authMod:{providerName:(k:string,fallback?:string)=>string;renderProviderButtons:(providers:Data[],opts?:{preview?:boolean;onPick?:(providerId:string)=>unknown;divider?:string;action?:'login'|'register'|'invite';inWeChat?:boolean;signal?:AbortSignal})=>HTMLElement|null}){
- const items:Data[]=Array.isArray(res.providerCatalog)?res.providerCatalog:[]
+ const hasCatalog=Array.isArray(res.providerCatalog)
+ const items:Data[]=hasCatalog?res.providerCatalog:[]
  const groups:Array<{key:string; title:string}>=[
   {key:'generic',title:'通用 OAuth2 / OIDC|Generic OAuth2 / OIDC|汎用 OAuth2 / OIDC'},
   {key:'domestic',title:'境内提供方（服务端配置）|Domestic providers (server-configured)|国内プロバイダー（サーバー設定）'},
@@ -1121,9 +1122,12 @@ function providersCatalogPanel(res:Data,enabledGetter:()=>boolean,authMod:{provi
 
  const regStatusText=()=>{
   const gOn=enabledGetter()
-  const pubReg=res.publicRegistration===true
-  const autoReg=res.oauthAutoRegister===true
   if(!gOn)return t('快捷登录当前已关闭（邀请与自动建号均不可用）。|Third-party sign-in is disabled (both invite and auto-registration are inactive).|外部ログインは現在無効です（招待登録・自動作成とも利用不可）。')
+  if(typeof res.publicRegistration!=='boolean'||typeof res.oauthAutoRegister!=='boolean'){
+   return t('! 注册联动状态未知（响应缺少公开注册或第三方自动建号字段），请刷新核实。|! Registration linkage status is unknown (response omitted publicRegistration or oauthAutoRegister); refresh to verify.|! 登録連携状態が不明です（公開登録または自動作成フィールドが欠落しています）。更新して確認してください。')
+  }
+  const pubReg=res.publicRegistration
+  const autoReg=res.oauthAutoRegister
   if(pubReg&&autoReg)return t('当前生效：已同时开启「公开注册」与「第三方首次登录自动建号」，未绑定普通用户首次登录可经欢迎确认页同意条款并通过人机验证后创建新账号（不自动合并已有账号，遵守注册审核与普通用户二次验证要求）。|Active: both Public registration and Auto-register on first third-party sign-in are ON. Unbound standard users can confirm details, accept Terms, and pass verification on the welcome screen to create a new account (never auto-merged; respects approval and two-step verification rules).|現在の適用：「公開登録」と「初回外部ログイン時の自動アカウント作成」がともに有効です。未連携の一般ユーザーは歓迎画面で規約同意と認証を経て新規作成できます（自動統合なし・承認制と二段階認証設定を遵守）。')
   if(autoReg&&!pubReg)return t('当前生效：已在「登录与账号」开启「第三方首次登录自动建号」，但「公开注册」处于关闭状态，当前仍保持邀请制（仅持有有效邀请链接的访客可使用快捷登录注册）。|Active: Auto-register on first third-party sign-in is enabled in Sign-in policy, but Public registration is OFF, so invite-only access remains enforced (only visitors with a valid invite link can register via third-party sign-in).|現在の適用：「ログイン設定」で自動作成が有効ですが「公開登録」が無効のため招待制が維持されます（有効な招待リンクを持つ訪問者のみ外部アカウントで登録可能）。')
   return t('当前生效：仅限已绑定普通用户登录或持有效邀请链接注册；未绑定访客直接登录将提示先用本地账号绑定。如需开放公开首次登录自动建号，请在「登录与账号」同时开启「公开注册」与「第三方首次登录自动建号」。|Active: linked standard users and valid invite links only; unbound visitors are asked to sign in locally first and link in Settings. To allow public sign-up, enable both Public registration and Auto-register on first third-party sign-in under Sign-in policy.|現在の適用：連携済み一般ユーザーおよび有効な招待リンクのみ対象です。未連携の訪問者には先にローカルログインして連携するよう案内します。公開自動作成を行う場合は「ログイン設定」で公開登録と自動作成の両方を有効にしてください。')
@@ -1137,6 +1141,13 @@ function providersCatalogPanel(res:Data,enabledGetter:()=>boolean,authMod:{provi
    envBtns[k].className=envMode===k?'primary':'outline'
    envBtns[k].setAttribute('aria-pressed',String(envMode===k))
   }
+  if(!hasCatalog){
+   const miss=h('p','envNotice wrap',t('? 快捷登录渠道清单数据缺失（状态未知），请刷新重试。|? Third-party provider catalog is missing (status unknown); refresh to retry.|? 外部ログインチャネル一覧が欠落しています（状態不明）。更新して再試行してください。'))
+   miss.role='alert'
+   listHost.replaceChildren(card(miss))
+   previewHost.replaceChildren(div(h('div','providerPreviewFrame stack',h('p','muted providerPreviewEmpty',t('? 渠道清单暂不可用，无法生成登录页按钮预览。|? Provider catalog unavailable; cannot preview sign-in buttons.|? チャネル一覧を取得できないためプレビューを表示できません。')))))
+   return
+  }
   const groupCards:HTMLElement[]=[]
   for(const g of groups){
    const gItems=items.filter(x=>String(x.group||'')===g.key)
@@ -1145,16 +1156,19 @@ function providersCatalogPanel(res:Data,enabledGetter:()=>boolean,authMod:{provi
     h('strong','',t(g.title)),
     ...gItems.map(p=>{
      const pid=String(p.id||'')
-     const cfg=p.configured===true
+     const cfgKnown=Object.hasOwn(p,'configured')&&typeof p.configured==='boolean'
+     const cfg=cfgKnown&&p.configured===true
      const active=globalOn&&cfg
-     const statusBadge=active
-      ?h('span','stateTag poolTag','● '+t('已启用（未实测）|Enabled (unverified)|有効（未検証）'))
-      :cfg
-       ?h('span','stateTag warn poolTag','○ '+t('已配置未启用|Configured (disabled)|設定済み・無効'))
-       :h('span','stateTag unknown poolTag','— '+t('未配置|Not configured|未設定'))
+     const statusBadge=!cfgKnown
+      ?h('span','stateTag unknown poolTag','? '+t('状态未知|Status unknown|状態不明'))
+      :active
+       ?h('span','stateTag poolTag','● '+t('已启用（未实测）|Enabled (unverified)|有効（未検証）'))
+       :cfg
+        ?h('span','stateTag warn poolTag','○ '+t('已配置未启用|Configured (disabled)|設定済み・無効'))
+        :h('span','stateTag unknown poolTag','— '+t('未配置|Not configured|未設定'))
      const verBadge=h('span','stateTag warn poolTag','! '+t('真机验证：未验证|Real-device test: Unverified|実機検証：未検証'))
-     const envs:string[]=Array.isArray(p.environments)?p.environments.map(String):['desktop','mobile','wechat_in']
-     const envSummary=envs.map(e=>t(envLabels[e]||e)).join(' / ')
+     const envsValid=Array.isArray(p.environments)
+     const envSummary=envsValid?(p.environments as unknown[]).map(e=>t(envLabels[String(e)]||String(e))).join(' / '):t('未知|Unknown|不明')
      const cbPath=String(p.callbackPath||('/api/v1/auth/'+pid+'/callback'))
      const provDisplay=authMod.providerName(pid,String(p.name||''))
      const cbCopyBtn:HTMLButtonElement=btn('复制|Copy|コピー',()=>copyStrict(location.origin+cbPath,'已复制回调地址|Callback URL copied|コールバックURLをコピーしました',false,()=>{if(cbCopyBtn.isConnected)cbCopyBtn.focus({preventScroll:true})}),'outline')
@@ -1180,9 +1194,8 @@ function providersCatalogPanel(res:Data,enabledGetter:()=>boolean,authMod:{provi
   listHost.replaceChildren(...groupCards)
 
   const visibleForEnv=items.filter(p=>{
-   if(!globalOn||p.configured!==true)return false
-   const envs:string[]=Array.isArray(p.environments)?p.environments.map(String):['desktop','mobile','wechat_in']
-   return envs.includes(envMode)
+   if(!globalOn||p.configured!==true||!Array.isArray(p.environments))return false
+   return (p.environments as unknown[]).map(String).includes(envMode)
   }).map(p=>({...p,enabled:true}))
   const renderedBtns=authMod.renderProviderButtons(visibleForEnv,{preview:true,action:'login',inWeChat:envMode==='wechat_in'})
   previewHost.replaceChildren(
@@ -1384,6 +1397,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  if(key==='smtp')controls.push(hint('启用邮件前须先在服务器配置本地回环 SMTP 中继（DRIVE_SMTP 与 DRIVE_FROM）。关闭邮件将停用邮箱验证码登录、邮箱验证与找回发信。|Configure the local loopback SMTP relay (DRIVE_SMTP and DRIVE_FROM) on the server before enabling. Disabling turns off email sign-in, verification, and reset emails.|有効化前にサーバー側でローカルSMTPリレー（DRIVE_SMTP・DRIVE_FROM）を設定してください。無効化するとメールログイン・確認・再設定メールが停止します。'))
  if(key==='media')controls.push(hint('关闭「将办公文档隔离转换为 PDF」将在 5 秒内生效；开启仅表示允许尝试隔离转换，绝不代表当前实例已通过转换验证。|Disabling Office preview takes effect within 5 seconds. Enabling only permits isolated conversion attempts and does not guarantee this instance is runtime-verified.|Office プレビューの無効化は5秒以内に反映されます。有効化は隔離変換の試行を許可するだけで、動作検証済みを示すものではありません。'))
  const brandEditor=key==='site'?(await lazyChunk(()=>import('./pages'))).branding(values):null
+ if(signal?.aborted)return []
  if(brandEditor)controls.push(brandEditor.el)
  const byteFields:Record<string,ReturnType<typeof createByteControl>>={}
  if(key==='auth'){
@@ -1909,6 +1923,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  let providersExtra:HTMLElement|null=null
  if(key==='providers'){
   const authMod=await lazyChunk(()=>import('./auth'))
+  if(signal?.aborted)return []
   const pv=providersCatalogPanel(res,()=>providersToggleEl?providersToggleEl.checked:values.enabled===true,authMod)
   providersExtra=pv.el
   providersToggleEl?.addEventListener('change',()=>pv.sync())
