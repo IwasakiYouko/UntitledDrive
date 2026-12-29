@@ -68,6 +68,7 @@ const errors:Data={
  already_signed_in:'你当前已登录，使用邀请注册新账号前请先退出登录|You are already signed in. Sign out first to register a new account with this invite.|現在ログイン中です。この招待で新規登録するには先にログアウトしてください。',
  last_login_method:'这是你唯一的登录方式，无法解绑；请先绑定其他登录方式或联系管理员协助|This is your only sign-in method and cannot be unlinked. Link another method or contact an administrator first.|唯一のログイン方法のため連携解除できません。先に別の方法を連携するか管理者へご連絡ください。',
  last_superadmin:'系统至少须保留一位可用的超级管理员|The system must retain at least one active super administrator|システムには有効な最高管理者が少なくとも1人必要です',
+ email_in_use:'邮箱已被使用|This email address is already in use|このメールアドレスは既に使用されています',
  not_found:'找不到该项目|Item not found|項目が見つかりません',
  invalid_target:'不能将文件夹移动或复制到自身或其子文件夹中，也不能将文件覆盖复制到自身|Cannot move or copy a folder into itself or its subfolder, or overwrite a file onto itself|フォルダを自身や配下のフォルダへ移動・コピーしたり、ファイルを自身へ上書きコピーしたりはできません',
  conflict:'名称重复或内容已变更，请刷新后重试。|Duplicate name or changed content. Refresh and retry.|名前の重複または内容の変更です。更新して再試行してください。',

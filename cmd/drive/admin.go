@@ -882,6 +882,9 @@ func (c *request) manageUser(key, op string) any {
 					bad()
 				}
 			}
+			if m.s("password") == "" {
+				return c.createManagedUserWithoutPassword(role)
+			}
 			return c.create(role, "active")
 		}
 		bad()

@@ -55,6 +55,57 @@ func password(p string, u M) string {
 	}
 	return passwordOp(p, "")
 }
+func (c *request) createManagedUserWithoutPassword(role string) M {
+	m := c.data
+	email := strings.ToLower(strings.TrimSpace(m.s("email")))
+	address(email)
+	if c.one("select id from users where email<>'' and lower(email)=lower($1)", email) != nil {
+		fail(400, "email_in_use", "邮箱已被使用")
+	}
+	name := strings.TrimSpace(m.s("username"))
+	if name == "" {
+		local, _, _ := strings.Cut(email, "@")
+		var clean strings.Builder
+		for _, r := range local {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' {
+				clean.WriteRune(r)
+			}
+			if clean.Len() >= 48 {
+				break
+			}
+		}
+		baseName := clean.String()
+		if baseName == "" {
+			baseName = "user"
+		}
+		name = baseName
+		if c.one("select id from users where lower(username)=lower($1)", name) != nil {
+			name = baseName + "-" + id()[:6]
+		}
+	}
+	if !regexp.MustCompile(`^[\pL\pN_.-]{1,64}$`).MatchString(name) {
+		bad()
+	}
+	quota := c.settings("auth").n("defaultQuota")
+	if m.has("quota") {
+		quota = m.n("quota")
+		if quota < 0 {
+			bad()
+		}
+	}
+	uid := id()
+	c.rows("insert into users(id,username,display_name,password,email,verified,role,status,quota) values($1,$2,$3,'',$4,false,$5,'active',$6)",
+		uid, name, fallback(strings.TrimSpace(m.s("displayName")), name), email, role, quota)
+	setupTok := id()
+	c.rows("insert into challenges(digest,purpose,subject,expires) values($1,'reset-token',$2,now()+interval '24 hours')", digest(setupTok), uid)
+	c.auditWith("admin-create-user", uid, "success", M{"role": role})
+	u := c.user(uid)
+	u["setupToken"] = setupTok
+	u["setupUrl"] = publicOrigin() + "/reset?token=" + setupTok
+	u["setupExpiresIn"] = int64(86400)
+	return u
+}
+
 func (c *request) create(role, status string) M {
 	return c.createWithTerms(role, status, nil, "")
 }
@@ -1128,7 +1179,14 @@ func (c *request) auth() any {
 		return u
 	case "POST /login":
 		limit("login", 24)
-		u := c.one("select id,password from users where lower(username)=lower($1) or (verified and lower(email)=lower($1))", m.s("username"))
+		ident := strings.TrimSpace(m.s("username"))
+		cands := c.rows(`select id,password,username,verified from users
+			where lower(username)=lower($1) or (email<>'' and lower(email)=lower($1))
+			order by (lower(username)=lower($1)) desc, verified desc limit 2`, ident)
+		var u M
+		if len(cands) == 1 || (len(cands) > 1 && (strings.EqualFold(cands[0].s("username"), ident) || cands[0].b("verified"))) {
+			u = cands[0]
+		}
 		account := fallback(u.s("id"), "unknown")
 		a := c.getAttempt(account)
 		if time.Now().Before(a.next) {

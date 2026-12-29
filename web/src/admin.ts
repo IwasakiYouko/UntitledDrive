@@ -1928,7 +1928,7 @@ function editUser(u?:Data,onDone?:()=>unknown){
   emptyHint:'留空将按站点默认配额创建；填写 0 表示 0 B（禁止新写入）|Leave blank to use site default quota; enter 0 for 0 B (no upload allowance)|空欄はサイト既定容量を適用、0 は 0 B（書き込み不可）',
   zeroHint:'配额为 0 B 时用户仅可浏览/删除，不能上传新文件|At 0 B quota the user can browse/delete only and cannot upload|0 B の場合、閲覧・削除のみで新規アップロードはできません'
  })
- const d=modal(u?edit:add,u&&userIdentityBar(u),form(save,async v=>{
+ const d:HTMLDialogElement=modal(u?edit:add,u&&userIdentityBar(u),!u&&hint('管理员不会设置用户密码；创建后将自动签发一次性「设置密码」链接（24 小时有效），请复制并通过安全渠道发给用户。|Administrators do not set user passwords. Creating an account issues a one-time 24-hour password setup link to copy and share securely.|管理者はパスワードを設定しません。作成後に24時間有効な1回限りのパスワード設定リンクが発行されます。'),form(save,async v=>{
   const q=quotaCtrl.read()
   if(u){
    if(q.changed&&q.value!==null&&q.value!==Number(u.quota??0))v.quota=q.value
@@ -1937,12 +1937,23 @@ function editUser(u?:Data,onDone?:()=>unknown){
    if(v.displayName===u.displayName)delete v.displayName
    if(!Object.keys(v).length){d.close();return}
    await patch(path,v)
+   d.close();await doneAction()
   }else{
    if(q.value!==null)v.quota=q.value
-   await post(path,v)
+   if(!String(v.username||'').trim())delete v.username
+   const created=await post(path,v) as Data
+   d.close();await doneAction()
+   if(created?.setupUrl){
+    const setupLink=localURL(created.setupUrl)
+    const out:HTMLDialogElement=modal('账号已创建 · 设置密码链接|Account created · Password setup link|アカウント作成完了・パスワード設定リンク',
+     userIdentityBar(created),
+     hint('该链接 24 小时内一次性有效；用户打开设置密码后即可使用邮箱和密码登录。|Valid once for 24 hours. After setting a password, the user can sign in with their email and password.|このリンクは24時間・1回限り有効です。パスワード設定後、メールアドレスとパスワードでログインできます。'),
+     h('p','wrap',setupLink),
+     row(btn('复制|Copy|コピー',()=>copy(setupLink),'primary'),btn(closeText,()=>out.close(),'outline'))
+    )
+   }
   }
-  d.close();await doneAction()
- },!u&&itemField('username','text','',true),!u&&itemField('password','password','',true),!u&&itemField('email','email'),itemField('displayName','text',u?.displayName),quotaCtrl.el,u&&field(labels.status,select('status',{active:'正常|Active|有効',pending:'待审核|Pending|承認待ち',disabled:'已停用|Disabled|無効'},u.status)),!u&&root()&&field(labels.role,select('role',{user:roles.user,admin:roles.admin}))))
+ },!u&&itemField('email','email','',true),!u&&itemField('username','text','',false),itemField('displayName','text',u?.displayName),quotaCtrl.el,u&&field(labels.status,select('status',{active:'正常|Active|有効',pending:'待审核|Pending|承認待ち',disabled:'已停用|Disabled|無効'},u.status)),!u&&root()&&field(labels.role,select('role',{user:roles.user,admin:roles.admin}))))
  if(u&&root()){
   d.append(form(save,async v=>{await patch(path,v);d.close();await doneAction()},field(labels.role,select('role',roles,u.role))))
   const poolHost=div();d.append(poolHost)
