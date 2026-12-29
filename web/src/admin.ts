@@ -1315,8 +1315,18 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  if(key==='media'&&offSt){
   topNotices.push(officeStatusCard(offSt))
  }
+ if(key==='captcha'){
+  const badVer=typeof version!=='number'||!Number.isSafeInteger(version)||version<1
+  const badVals=!values||typeof values!=='object'||Array.isArray(values)||typeof values.mode!=='string'
+  const badRoutes=Object.hasOwn(values||{},'routes')&&(!values.routes||typeof values.routes!=='object'||Array.isArray(values.routes))
+  const badAttack=Object.hasOwn(values||{},'attack')&&typeof values.attack!=='boolean'
+  if(badVer||badVals||badRoutes||badAttack){
+   throw Error(t('人机验证设置返回缺失或格式异常，请重试加载。|Captcha settings response is missing or invalid; please retry.|認証設定の応答が欠落または不正です。再試行してください。'))
+  }
+ }
  const controls:Child[]=[]
- const captcha=key==='captcha'?await verification(values.routes):undefined
+ const captcha=key==='captcha'?await verification(values.routes,signal):undefined
+ if(signal?.aborted)return []
  if(captcha)controls.push(
   captcha.routesBox,
   hint('修改立即生效。开启「受攻击模式」将对登录启用更强人机验证并收紧注册/发码限额；关闭受攻击模式或切回更低强度渠道会降低防护，并记录设置历史与审计，超级管理员可随时回滚。|Changes apply immediately. Enabling Attack mode strengthens sign-in verification and tightens registration/email limits; disabling Attack mode or lowering channel strength reduces protection and is logged in Settings history and Audit log for superadmin rollback.|変更は即時反映されます。攻撃モードを有効にするとログイン認証が強化され登録・メール送信制限が引き締められます。解除や強度引き下げは設定履歴と監査ログに記録され、いつでもロールバックできます。')

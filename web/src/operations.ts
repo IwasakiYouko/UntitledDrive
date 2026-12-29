@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {supported} from './channels'
-import {ApiError,api,id,list,patch,post,query,response,type Data} from './api'
+import {ApiError,api,id,patch,post,query,response,type Data} from './api'
 import {btn,card,closeText,copyStrict,date,div,empty,facts,fail,field,topErrorForm,h,hint,input,isUncertainResponse,labels,lang,link,load,message,modal,row,select,size,state,statusName,t,title,toast,type Child} from './ui'
 
 const backupPath='/admin/backup'
@@ -1511,8 +1511,15 @@ const captchaProviderNames:Record<string,string>={
  aliyun:'阿里云验证码|Alibaba Cloud Captcha|Alibaba Cloud Captcha',
  geetest:'极验 GeeTest|GeeTest|GeeTest'
 }
-export async function verification(routes:Data={}){
- const providers=await list('/admin/captcha')
+export async function verification(routes:Data={},signal?:AbortSignal){
+ const routeMap:Data=routes&&typeof routes==='object'&&!Array.isArray(routes)?routes:{}
+ const res=await api('/admin/captcha','GET',undefined,signal)
+ if(signal?.aborted)return {routesBox:div(),checks:div(),apply:()=>{}}
+ if(!res||typeof res!=='object'||!Array.isArray(res.items)){
+  throw Error(t('人机验证渠道列表返回格式异常，请重试加载。|Captcha provider list response is invalid; please retry.|認証チャネル一覧の応答形式が不正です。再試行してください。'))
+ }
+ const providers:Data[]=res.items.filter((x:unknown)=>Boolean(x&&typeof x==='object'&&typeof (x as Data).id==='string'&&(x as Data).id.trim()))
+ const cfgState=(p?:Data):'yes'|'no'|'unknown'=>p&&Object.hasOwn(p,'configured')&&typeof p.configured==='boolean'?(p.configured?'yes':'no'):'unknown'
  const local='内置·计算验证（默认，不连接第三方）|Built-in local verification (default, no third-party calls)|内蔵ローカル認証（既定・外部通信なし）'
  const providerLabel=(pid:string)=>captchaProviderNames[pid]?t(captchaProviderNames[pid]):pid
  const routesBox=card(
@@ -1524,24 +1531,32 @@ export async function verification(routes:Data={}){
  const renderPreview=()=>{
   const nodes:HTMLElement[]=[]
   for(const [scene,label] of Object.entries(scenes)){
-   const cur=sceneSelects[scene]?.value||routes[scene]||'local'
+   const cur=sceneSelects[scene]?.value||routeMap[scene]||'local'
    const prov=providers.find(p=>p.id===cur)
    const isLocal=cur==='local'
-   const ready=isLocal||Boolean(prov?.configured&&supported(cur))
+   const st=cfgState(prov)
    const badge=isLocal
     ?h('span','stateTag poolTag','✓ '+t('内置默认|Built-in default|内蔵既定'))
-    :ready
-     ?h('span','stateTag poolTag','✓ '+t('已配置|Configured|設定済み'))
-     :h('span','stateTag warn poolTag','! '+t('组件缺失或未配置|Missing component or unconfigured|部品なし／未設定'))
+    :st==='unknown'
+     ?h('span','stateTag unknown poolTag','? '+t('状态未知|Status unknown|状態不明'))
+     :st==='yes'&&supported(cur)
+      ?h('span','stateTag poolTag','✓ '+t('已配置|Configured|設定済み'))
+      :st==='yes'
+       ?h('span','stateTag warn poolTag','! '+t('缺少前端组件|Missing component|部品なし'))
+       :h('span','stateTag warn poolTag','! '+t('未配置|Not configured|未設定'))
    nodes.push(h('li','row',h('strong','',t(label)),h('span','wrap',providerLabel(cur)),badge))
   }
   previewList.replaceChildren(...nodes)
  }
  for(const [scene,label] of Object.entries(scenes)){
-  const selected=routes[scene]||'local'
+  const selected=String(routeMap[scene]||'local')
   const choices:Data={local}
-  for(const p of providers)if(p.configured&&supported(p.id))choices[p.id]=providerLabel(p.id)
-  if(!choices[selected])choices[selected]=providerLabel(selected)+' · '+t('缺少组件|Component missing|部品なし')
+  for(const p of providers)if(cfgState(p)==='yes'&&supported(p.id))choices[p.id]=providerLabel(p.id)
+  if(!choices[selected]){
+   const st=cfgState(providers.find(p=>p.id===selected))
+   const suffix=st==='unknown'?'状态未知|Status unknown|状態不明':st==='no'?'未配置|Not configured|未設定':'缺少组件|Component missing|部品なし'
+   choices[selected]=providerLabel(selected)+' · '+t(suffix)
+  }
   const sel=select('scene.'+scene,choices,selected)
   sel.addEventListener('change',renderPreview)
   sceneSelects[scene]=sel
@@ -1562,28 +1577,64 @@ export async function verification(routes:Data={}){
    h('small','muted wrap',t('无需外网或密钥，全新安装默认兜底渠道。|No external network or keys required; default fallback on fresh installs.|外部通信・鍵不要。新規インストール時の既定チャネルです。'))
   )
  )
+ let activePanel:HTMLDialogElement|null=null
+ let testCtrl:AbortController|null=null
+ signal?.addEventListener('abort',()=>{
+  testCtrl?.abort();testCtrl=null
+  if(activePanel?.open)activePanel.close()
+  activePanel=null
+ },{once:true})
  for(const p of providers.filter(p=>!['image','local'].includes(p.id))){
+  const st=cfgState(p)
   const hasWidget=supported(p.id)
-  const badge=p.configured
-   ?(hasWidget
-     ?h('span','stateTag poolTag','✓ '+t('服务器已配置且组件就绪|Configured & ready|設定済み・利用可能'))
-     :h('span','stateTag warn poolTag','! '+t('服务器已配置但缺少前端组件|Configured, frontend widget missing|設定済み・フロント部品未導入')))
-   :h('span','stateTag unknown poolTag',t('未配置|Not configured|未設定'))
+  const badge=st==='unknown'
+   ?h('span','stateTag unknown poolTag','? '+t('状态未知|Status unknown|状態不明'))
+   :st==='yes'
+    ?(hasWidget
+      ?h('span','stateTag poolTag','✓ '+t('服务器已配置且组件就绪|Configured & ready|設定済み・利用可能'))
+      :h('span','stateTag warn poolTag','! '+t('服务器已配置但缺少前端组件|Configured, frontend widget missing|設定済み・フロント部品未導入')))
+    :h('span','stateTag unknown poolTag',t('未配置|Not configured|未設定'))
   const line=row(h('strong','',providerLabel(p.id)),badge)
-  if(p.configured){
+  if(st==='yes'){
    const testBtn:HTMLButtonElement=btn('测试|Test|テスト',()=>{
+    if(signal?.aborted)return
+    if(activePanel?.open)activePanel.close()
     const token=input('token','password');token.autocomplete='off'
     const extra=p.id==='tencent'?['randstr']:p.id==='geetest'?['lotNumber','captchaOutput','genTime']:[]
+    const extraInputs=extra.map(k=>{const el=input(k,'password');el.autocomplete='off';return el})
     const panel=modal(providerLabel(p.id),hint('提交厂商提供的单次测试响应。请勿输入密钥。|Use a single-use test response from the provider. Never enter private keys.|使い捨てテスト応答を入力します。秘密鍵は入力しないでください。'),
      topErrorForm('提交测试|Run test|テストを実行',async v=>{
+      if(signal?.aborted||!panel.open)return
       token.value=''
-      const result=await post('/admin/captcha/'+id(p.id)+'/test',v)
+      for(const ei of extraInputs)ei.value=''
+      testCtrl?.abort()
+      const ctrl=new AbortController()
+      testCtrl=ctrl
+      let result:Data
+      try{
+       result=await api('/admin/captcha/'+id(p.id)+'/test','POST',v,ctrl.signal)
+      }catch(e){
+       if(signal?.aborted||ctrl.signal.aborted||!panel.open)return
+       if(isUncertainResponse(e)){
+        throw Error(t('未收到服务器完整响应，本次验证测试结果未知（不代表已通过或未通过）；单次测试响应可能已失效，请重新获取后再测试。|Incomplete server response; test outcome is unknown (neither verified nor confirmed failed). Single-use response may have been consumed; obtain a fresh one before retrying.|完全な応答を受信できずテスト結果は不明です（成功・失敗ともに未確認）。使い捨て応答が消費済みの可能性があるため再取得して再試行してください。'))
+       }
+       throw e
+      }finally{
+       if(testCtrl===ctrl)testCtrl=null
+      }
+      if(signal?.aborted||ctrl.signal.aborted||!panel.open)return
+      if(!result||typeof result!=='object'||typeof result.ok!=='boolean'){
+       throw Error(t('服务器未返回有效的验证结果，本次测试结果未知（不代表已通过）；请核实后端日志后再试。|Server did not return a valid verification result; outcome is unknown (not verified). Check server logs before retrying.|有効な検証結果が返されずテスト結果は不明です（成功ではありません）。サーバーログを確認して再試行してください。'))
+      }
       if(result.ok!==true)throw Error(t('验证未通过|Verification failed|認証失敗'))
       panel.close();toast(t('验证通过|Verified|認証成功'))
-     },field('测试响应|Test response|テスト応答',token,true),...extra.map(k=>field(k,input(k,'password'),true))))
+     },field('测试响应|Test response|テスト応答',token,true),...extra.map((k,i)=>field(k,extraInputs[i],true))))
+    activePanel=panel
     panel.dataset.customFocus='1'
     panel.addEventListener('close',()=>{
-     if(testBtn.isConnected&&!document.querySelector('dialog[open]'))testBtn.focus({preventScroll:true})
+     testCtrl?.abort();testCtrl=null
+     if(activePanel===panel)activePanel=null
+     if(!signal?.aborted&&testBtn.isConnected&&!document.querySelector('dialog[open]'))testBtn.focus({preventScroll:true})
     },{once:true})
    },'outline')
    testBtn.setAttribute('aria-label',`${t('测试|Test|テスト')}：${providerLabel(p.id)}`)
