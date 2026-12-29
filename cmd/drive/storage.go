@@ -248,9 +248,9 @@ func (d *db) checkInFlightPool(pid string) {
 
 const poolSQL = `select id,name,status,driver,budget,weight,weight_mode "weightMode",(select coalesce(sum(dead),0) from packs where pool=p.id) "deadBytes",coalesce((select reason from remote_health h where h.endpoint=p.endpoint_id and halted),case when p.driver='node' and not exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id) then 'revoked' end) "suspendedReason",(select count(*) from transfers t where t.pool=p.id and t.status='queued') pending,(select count(*) from transfers t where t.pool=p.id and t.status='failed') failed,created "createdAt",
  (select coalesce(sum(size),0) from blobs b where pool=p.id or exists(select from replicas r where r.blob=b.id and r.pool=p.id)) used,
- (select coalesce(sum(size),0) from uploads where pool=p.id and expires>now()) "uploadReserved",
+ (select coalesce(sum(size),0) from uploads where pool=p.id and expires>now() and deadline>now()) "uploadReserved",
  (select coalesce(sum(ci.reserved_bytes),0) from copy_items ci join jobs j on j.id=ci.job where ci.dest_pool=p.id and ci.status='running' and not ci.settled and j.kind='copy' and j.status not in ('done','cancelled','failed')) "copyReserved",
- ((select coalesce(sum(size),0) from uploads where pool=p.id and expires>now()) + (select coalesce(sum(ci.reserved_bytes),0) from copy_items ci join jobs j on j.id=ci.job where ci.dest_pool=p.id and ci.status='running' and not ci.settled and j.kind='copy' and j.status not in ('done','cancelled','failed'))) reserved from pools p`
+ ((select coalesce(sum(size),0) from uploads where pool=p.id and expires>now() and deadline>now()) + (select coalesce(sum(ci.reserved_bytes),0) from copy_items ci join jobs j on j.id=ci.job where ci.dest_pool=p.id and ci.status='running' and not ci.settled and j.kind='copy' and j.status not in ('done','cancelled','failed'))) reserved from pools p`
 
 type fsStats struct {
 	dev         uint64
@@ -311,7 +311,6 @@ type poolEval struct {
 	copyReserved        int64
 	reserved            int64
 	unwritten           int64
-	queuedBytes         int64
 	pendingStagingBytes int64
 	suspendedReason     string
 	effectiveStatus     string
@@ -374,10 +373,9 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 		(select count(*) from transfers t where t.pool=p.id and t.status='failed') failed,
 		p.created "createdAt",
 		(select coalesce(sum(size),0) from blobs b where pool=p.id or exists(select from replicas r where r.blob=b.id and r.pool=p.id)) used,
-		(select coalesce(sum(size),0) from uploads where pool=p.id and expires>now()) "uploadReserved",
+		(select coalesce(sum(size),0) from uploads where pool=p.id and expires>now() and deadline>now()) "uploadReserved",
 		(select coalesce(sum(ci.reserved_bytes),0) from copy_items ci join jobs j on j.id=ci.job where ci.dest_pool=p.id and ci.status='running' and not ci.settled and j.kind='copy' and j.status not in ('done','cancelled','failed')) "copyReserved",
-		(select coalesce(sum(size-pos),0) from uploads where pool=p.id and expires>now()) unwritten,
-		(select coalesce(sum(b.size),0) from transfers t join blobs b on b.id=t.object where t.pool=p.id and t.status='queued') queued_bytes,
+		(select coalesce(sum(size-pos),0) from uploads where pool=p.id and expires>now() and deadline>now()) unwritten,
 		(select coalesce(sum(b.size),0) from transfers t join blobs b on b.id=t.object where t.pool=p.id and t.status in ('queued','failed')) pending_staging_bytes
 		from pools p order by p.created,p.id`)
 
@@ -398,11 +396,9 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 		r["copyReserved"] = copyReserved
 		r["reserved"] = reserved
 		unwritten := r.n("unwritten")
-		queuedBytes := r.n("queued_bytes")
 		pendingStagingBytes := r.n("pending_staging_bytes")
 		delete(r, "marker")
 		delete(r, "unwritten")
-		delete(r, "queued_bytes")
 		delete(r, "pending_staging_bytes")
 
 		ev := &poolEval{
@@ -419,7 +415,6 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 			copyReserved:        copyReserved,
 			reserved:            reserved,
 			unwritten:           unwritten,
-			queuedBytes:         queuedBytes,
 			pendingStagingBytes: pendingStagingBytes,
 			suspendedReason:     r.s("suspendedReason"),
 			effectiveStatus:     "active",
@@ -531,7 +526,7 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 			g.copyReserved += ev.copyReserved
 			g.reserved += ev.reserved
 			if ev.driver != "local" && (!ev.stagingOK || ev.stagingFS.dev != ev.storageFS.dev) {
-				g.unwrittenReserved += ev.reserved + ev.queuedBytes
+				g.unwrittenReserved += ev.reserved + ev.pendingStagingBytes
 			}
 			if ev.healthyForWrite {
 				g.activeCount++
@@ -944,7 +939,7 @@ func (c *request) reserveFor(parent, name, conflict string, n int64, streaming b
 	if n < 0 {
 		bad()
 	}
-	if c.one("select count(*) n from uploads where uid=$1 and expires>now()", c.uid).n("n") >= 20 {
+	if c.one("select count(*) n from uploads where uid=$1 and expires>now() and deadline>now()", c.uid).n("n") >= 20 {
 		fail(429, "uploads", "未完成上传已达上限")
 	}
 	c.quota(owner, n)
@@ -999,7 +994,14 @@ func (c *request) multipart() any {
 	owner := u.s("owner")
 	user := c.user(owner)
 	userLeft := user.n("quota") - user.n("used") - c.reservedQuota(owner)
-	poolLeft := c.poolWriteLimit(u.s("pool"))
+	_, _, evals := c.snapshotPools()
+	ev := evals[u.s("pool")]
+	poolLeft := int64(0)
+	poolStagingLimited := false
+	if ev != nil && ev.hasRawLimit {
+		poolLeft = ev.rawWriteLimit
+		poolStagingLimited = ev.driver != "local" && ev.hasOwnLimit && ev.ownLimit > ev.rawWriteLimit
+	}
 	if userLeft < 0 {
 		if owner != c.uid {
 			fail(507, "quota", "目标文件夹所有者空间不足")
@@ -1007,12 +1009,17 @@ func (c *request) multipart() any {
 		fail(507, "quota", "空间不足，可在空间分析中清理")
 	}
 	if poolLeft < 0 {
+		if poolStagingLimited {
+			failRetryAfter(503, "pool_staging_full", "服务器正在处理较多文件，请稍后重试", 30)
+		}
 		fail(507, "capacity", "存储池空间不足")
 	}
 	limit := min(userLeft, poolLeft)
 	overflowCode := "capacity"
 	if userLeft <= poolLeft {
 		overflowCode = "quota"
+	} else if poolStagingLimited {
+		overflowCode = "pool_staging_full"
 	}
 	n := c.appendPartWithOverflow(u, p, limit, overflowCode)
 	u["size"] = n
@@ -1140,7 +1147,7 @@ func (d *db) runStorageMaintenance() {
 	d.cleanExpiredNotifications()
 	d.cleanExpiredChanges()
 	d.rows("delete from files where deleted<now()-make_interval(days=>$1)", d.settings("storage").n("trashDays"))
-	d.rows("delete from uploads where expires<=now(); delete from upload_receipts where expires<=now()")
+	d.rows("delete from uploads where expires<=now() or deadline<=now(); delete from upload_receipts where expires<=now()")
 	d.cleanStaging()
 	d.expireReplicas()
 	d.rows("delete from blobs b where not exists(select from versions where blob=b.id) and not exists(select from replicas where blob=b.id)")

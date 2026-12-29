@@ -176,6 +176,9 @@ func (c *request) pools(p []string) any {
 					canReuseAll = counts.n("total") > 0 && counts.n("missing") == 0
 				}
 				if !canReuseAll {
+					if ev.unavailableReason == "staging_full" {
+						failRetryAfter(503, "pool_staging_full", "服务器正在处理较多文件，请稍后重试", 30)
+					}
 					fail(507, "capacity", "目标存储池可用空间不足")
 				}
 			}
@@ -708,8 +711,13 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 }
 
 func jobFailureMessage(v any) string {
-	p, ok := v.(problem)
-	if !ok {
+	var p problem
+	switch x := v.(type) {
+	case problem:
+		p = x
+	case problemDetail:
+		p = x.problem
+	default:
 		return "复制或校验失败"
 	}
 	switch p.code {
@@ -719,6 +727,8 @@ func jobFailureMessage(v any) string {
 		return "存储池离线或哨兵标识不符，请检查存储挂载后重试"
 	case "pool_unavailable":
 		return "目标存储池当前不可用，请检查状态后重试"
+	case "pool_staging_full":
+		return "远端暂存空间已满，请等待现有转存释放空间后重试任务"
 	case "capacity":
 		return "目标存储池可用空间或预算不足，请扩容或释放空间后重试"
 	case "authorization_required":
@@ -928,7 +938,7 @@ func (d *db) runJob() {
 	}()
 	d.checkPool("default", false)
 	d.checkPool(dest, true)
-	_, _, evals := d.snapshotPools()
+	_, summary, evals := d.snapshotPools()
 	ev := evals[dest]
 	if ev == nil || !ev.healthyForWrite {
 		failPoolUnavailableReason(ev)
@@ -974,6 +984,9 @@ func (d *db) runJob() {
 						fail(507, "capacity", "目标存储池可用空间或预算不足")
 					}
 				} else if !ev.canFit(b.n("size")) {
+					if ev.remoteStagingBlocked(b.n("size")) {
+						failRetryAfter(503, "pool_staging_full", "服务器正在处理较多文件，请稍后重试", 30)
+					}
 					fail(507, "capacity", "目标存储池可用空间或预算不足")
 				}
 				if ev.driver == "local" && existingPackEntry != nil {
@@ -992,7 +1005,13 @@ func (d *db) runJob() {
 		}
 		if !hasReplica {
 			needBudget := b.n("size") + extraDead
-			if !ev.canFit(b.n("size")) || (ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < needBudget) {
+			if !ev.canFit(b.n("size")) {
+				if ev.remoteStagingBlocked(b.n("size")) {
+					failRetryAfter(503, "pool_staging_full", "服务器正在处理较多文件，请稍后重试", 30)
+				}
+				fail(507, "capacity", "目标存储池可用空间或预算不足")
+			}
+			if ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < needBudget {
 				fail(507, "capacity", "目标存储池可用空间或预算不足")
 			}
 		} else {
@@ -1001,6 +1020,16 @@ func (d *db) runJob() {
 			}
 			if ev.hasStorageFS && ev.storageFS.rawWritable < b.n("size") {
 				fail(507, "capacity", "目标存储池可用空间不足")
+			}
+			if ev.driver != "local" && j.s("kind") == "migrate" {
+				tr := d.one("select status from transfers where pool=$1 and object=$2", dest, blob)
+				alreadyStaged := tr != nil && (tr.s("status") == "queued" || tr.s("status") == "failed")
+				if !alreadyStaged {
+					if (remoteStagingBudget > 0 && remoteStagingBudget-summary.n("remoteStagingUsed") < b.n("size")) ||
+						(ev.stagingOK && ev.stagingFS.rawWritable < b.n("size")) {
+						failRetryAfter(503, "pool_staging_full", "服务器正在处理较多文件，请稍后重试", 30)
+					}
+				}
 			}
 		}
 		src := d.open(M{"pool": source, "blob": blob, "hash": b.s("hash"), "size": b.n("size")})

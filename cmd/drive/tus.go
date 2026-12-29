@@ -288,6 +288,8 @@ func (c *request) appendPartWithOverflow(u M, src io.Reader, limit int64, overfl
 			fail(507, "quota", "空间不足，可在空间分析中清理")
 		case "capacity":
 			fail(507, "capacity", "存储池空间不足")
+		case "pool_staging_full":
+			failRetryAfter(503, "pool_staging_full", "服务器正在处理较多文件，请稍后重试", 30)
 		default:
 			fail(413, "too_large", "上传超出限制")
 		}
@@ -308,7 +310,7 @@ func (c *request) appendPartWithOverflow(u M, src io.Reader, limit int64, overfl
 		must(e)
 	}
 	if limit < 0 {
-		if overflowCode == "quota" {
+		if overflowCode == "quota" || overflowCode == "pool_staging_full" {
 			failOverflow()
 		}
 		fail(507, "capacity", "可用空间不足")

@@ -121,7 +121,7 @@ func removeCopyPoolFile(pid, driver, marker, rel string) {
 }
 
 func (d *db) uploadReservedQuota(uid string) int64 {
-	return d.one("select coalesce(sum(size),0) n from uploads where owner=$1 and expires>now()", uid).n("n")
+	return d.one("select coalesce(sum(size),0) n from uploads where owner=$1 and expires>now() and deadline>now()", uid).n("n")
 }
 
 func (d *db) copyReservedQuota(uid string) int64 {
@@ -1461,7 +1461,7 @@ func (d *db) commitCopiedFilePhase(work *claimedCopyWork, tmpBase, tmpRel string
 		}
 
 		d.checkPool(work.destPool, true)
-		_, _, evals := d.snapshotPools()
+		_, summary, evals := d.snapshotPools()
 		ev := evals[work.destPool]
 		if ev == nil || !ev.healthyForWrite {
 			failPoolUnavailableReason(ev)
@@ -1473,6 +1473,17 @@ func (d *db) commitCopiedFilePhase(work *claimedCopyWork, tmpBase, tmpRel string
 		}
 		if ev.hasStorageFS && ev.storageFS.rawWritable < 0 {
 			fail(507, "capacity", "目标存储池可用空间不足，已清理临时文件并释放预占")
+		}
+		if ev.driver != "local" {
+			if ev.stagingOK && ev.stagingFS.rawWritable < 0 {
+				failRetryAfter(503, "pool_staging_full", "服务器正在处理较多文件，请稍后重试", 30)
+			}
+			if remoteStagingBudget > 0 {
+				otherRemoteStagingUsed := max(int64(0), summary.n("remoteStagingUsed")-ownPoolReserved)
+				if otherRemoteStagingUsed+work.srcSize > remoteStagingBudget {
+					failRetryAfter(503, "pool_staging_full", "服务器正在处理较多文件，请稍后重试", 30)
+				}
+			}
 		}
 
 		newBlobID := id()

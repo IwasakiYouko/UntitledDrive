@@ -4,11 +4,14 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestRemoteStagingFullAndSmallBufferRetryAfter(t *testing.T) {
@@ -263,5 +266,394 @@ func TestPoolNoSingleFitVsCapacityBoundary(t *testing.T) {
 	})
 	if sameFSRes.Code != 507 || decodeJSON(t, sameFSRes).s("code") != "capacity" {
 		t.Fatalf("same-FS clamped writable (5000<6000) expected 507 capacity, got %d %s", sameFSRes.Code, sameFSRes.Body.String())
+	}
+}
+
+func TestRemoteStagingAccountingLifecycleAndConcurrency(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	superCookie := seedUserSession(d, "stgl-sup", "superadmin", 64<<20)
+	aliceCookie := seedUserSession(d, "stgl-alice", "user", 64<<20)
+	bobCookie := seedUserSession(d, "stgl-bob", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	prevProfiles := profiles
+	prevStagingBudget := remoteStagingBudget
+	prevExec := remoteExec
+	prevBeforeCommit := copyBeforeCommitHook
+	prevStat := statPoolFS
+	t.Cleanup(func() {
+		profiles = prevProfiles
+		remoteStagingBudget = prevStagingBudget
+		remoteExec = prevExec
+		copyBeforeCommitHook = prevBeforeCommit
+		statPoolFS = prevStat
+	})
+
+	const wdPool = "stgl-wd"
+	profiles = map[string]profile{
+		"wd-life": {Driver: "webdav", URL: "https://127.0.0.1:8498/store", User: "u", Secret: "s", Approved: true},
+	}
+	d.addPool(wdPool, "Lifecycle WebDAV", 1<<20, 1)
+	d.rows("update pools set driver='webdav',profile='wd-life',endpoint_id=$1 where id=$2", profiles["wd-life"].identity(), wdPool)
+	wdMarker := d.one("select marker from pools where id=$1", wdPool).s("marker")
+
+	// Pin stgl-bob strictly to wdPool (allowOverflow=false).
+	if r := callDrive("PATCH", "/api/v1/admin/users/stgl-bob", superCookie, strings.NewReader(fmt.Sprintf(`{"poolRule":{"poolIds":[%q],"allowOverflow":false}}`, wdPool)), jsonHdr); r.Code != 200 {
+		t.Fatalf("pin stgl-bob to remote pool: %d %s", r.Code, r.Body.String())
+	}
+
+	getPoolState := func() (M, M) {
+		rec := callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET /admin/pools: %d %s", rec.Code, rec.Body.String())
+		}
+		res := decodeJSON(t, rec)
+		var wdItem M
+		for _, raw := range res["items"].([]any) {
+			it := M(raw.(map[string]any))
+			if it.s("id") == wdPool {
+				wdItem = it
+				break
+			}
+		}
+		if wdItem == nil {
+			t.Fatalf("remote pool %s missing from /admin/pools", wdPool)
+		}
+		return wdItem, M(res["summary"].(map[string]any))
+	}
+
+	// Create shared folder owned by bob (pinned to wdPool) and writable by alice (on default).
+	mkRec := callDrive("POST", "/api/v1/folders", bobCookie, strings.NewReader(`{"parentId":"","name":"BobRemoteShare"}`), jsonHdr)
+	if mkRec.Code != 200 {
+		t.Fatalf("mkdir BobRemoteShare: %d %s", mkRec.Code, mkRec.Body.String())
+	}
+	bobFolder := decodeJSON(t, mkRec).s("id")
+	d.rows("insert into shares(id,file,uid,permission) values('sh-stgl-b2a',$1,'stgl-alice','write')", bobFolder)
+
+	// Alice uploads a 600 B source file on default pool.
+	srcBody, srcCT := multipartBody(t, "", "src600.bin", bytes.Repeat([]byte("A"), 600))
+	srcRec := callDrive("POST", "/api/v1/files", aliceCookie, srcBody, map[string]string{"Content-Type": srcCT})
+	if srcRec.Code != 200 {
+		t.Fatalf("upload src600: %d %s", srcRec.Code, srcRec.Body.String())
+	}
+	srcFileID := decodeJSON(t, srcRec).s("id")
+
+	// Synthetic remote staging budget = 1000 B.
+	remoteStagingBudget = 1000
+
+	// Stage 1 + Stage 2: Cross-owner copy (600 B) + concurrent tus upload (400 B) share 1000 B budget cleanly.
+	cpRec := callDrive("POST", "/api/v1/files/"+srcFileID+"/copy", aliceCookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"conflict":"rename"}`, bobFolder)), jsonHdr)
+	if cpRec.Code != 202 {
+		t.Fatalf("admit cross-owner copy expected 202, got %d %s", cpRec.Code, cpRec.Body.String())
+	}
+
+	copyPaused := make(chan struct{})
+	copyRelease := make(chan struct{})
+	var pauseOnce sync.Once
+	copyBeforeCommitHook = func(item M, tmpRel string) {
+		pauseOnce.Do(func() {
+			close(copyPaused)
+			<-copyRelease
+		})
+	}
+	copyDone := make(chan error, 1)
+	go func() {
+		wd := connect()
+		defer wd.close()
+		defer func() {
+			if r := recover(); r != nil {
+				copyDone <- fmt.Errorf("runCopyJob panic: %v", r)
+			}
+		}()
+		wd.runCopyJob()
+		copyDone <- nil
+	}()
+
+	select {
+	case <-copyPaused:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for copy Phase 2 pause")
+	}
+
+	// Copy Phase 1 bound dest_pool=wdPool (copyReserved=600, remoteStagingUsed=600, remaining=400).
+	wdItem, sum := getPoolState()
+	if jsonInt64(t, wdItem, "copyReserved") != 600 || jsonInt64(t, wdItem, "uploadReserved") != 0 || jsonInt64(t, sum, "remoteStagingUsed") != 600 {
+		t.Fatalf("during copy Phase 2 expected copyReserved=600 uploadReserved=0 remoteStagingUsed=600, got item=%v sum=%v", wdItem, sum)
+	}
+
+	// Concurrent 400 B tus upload fits remaining 400 B -> total 1000 B (exact budget).
+	tus400 := callDrive("POST", "/api/upload/tus", bobCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "400",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "bob400.bin"}),
+	})
+	if tus400.Code != 201 {
+		t.Fatalf("concurrent 400 B tus expected 201, got %d %s", tus400.Code, tus400.Body.String())
+	}
+	wdItem, sum = getPoolState()
+	if jsonInt64(t, wdItem, "copyReserved") != 600 || jsonInt64(t, wdItem, "uploadReserved") != 400 || jsonInt64(t, sum, "remoteStagingUsed") != 1000 {
+		t.Fatalf("after concurrent reservation expected copy=600 upload=400 used=1000, got item=%v sum=%v", wdItem, sum)
+	}
+
+	// Extra 100 B upload must be rejected 503 pool_staging_full + Retry-After (zero over-allocation).
+	tusOver := callDrive("POST", "/api/upload/tus", bobCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "100",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "over100.bin"}),
+	})
+	if tusOver.Code != 503 || decodeJSON(t, tusOver).s("code") != "pool_staging_full" || tusOver.Header().Get("Retry-After") == "" {
+		t.Fatalf("excess 100 B tus expected 503 pool_staging_full + Retry-After, got %d hdr=%q %s", tusOver.Code, tusOver.Header().Get("Retry-After"), tusOver.Body.String())
+	}
+
+	// Complete 400 B tus upload while copy is still in Phase 2: atomic handoff uploadReserved(400) -> pendingStagingBytes(400), zero double-count.
+	patch400 := callDrive("PATCH", tus400.Header().Get("Location"), bobCookie, bytes.NewReader(bytes.Repeat([]byte("B"), 400)), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+	})
+	if patch400.Code != 204 || patch400.Header().Get("Upload-File-Id") == "" {
+		t.Fatalf("tus 400 B complete failed: %d %s", patch400.Code, patch400.Body.String())
+	}
+	wdItem, sum = getPoolState()
+	if jsonInt64(t, wdItem, "uploadReserved") != 0 || jsonInt64(t, wdItem, "copyReserved") != 600 || jsonInt64(t, wdItem, "pending") != 1 || jsonInt64(t, sum, "remoteStagingUsed") != 1000 {
+		t.Fatalf("after tus handoff expected upload=0 copy=600 pending=1 used=1000, got item=%v sum=%v", wdItem, sum)
+	}
+
+	// Release copy Phase 3 commit while remaining=0 (ownPoolReserved=600 properly excluded): atomic handoff copyReserved(600) -> pendingStagingBytes(600).
+	copyBeforeCommitHook = nil
+	close(copyRelease)
+	if err := <-copyDone; err != nil {
+		t.Fatal(err)
+	}
+	wdItem, sum = getPoolState()
+	if jsonInt64(t, wdItem, "copyReserved") != 0 || jsonInt64(t, wdItem, "uploadReserved") != 0 || jsonInt64(t, wdItem, "pending") != 2 || jsonInt64(t, sum, "remoteStagingUsed") != 1000 {
+		t.Fatalf("after copy commit handoff expected copy=0 upload=0 pending=2 used=1000, got item=%v sum=%v", wdItem, sum)
+	}
+
+	// Stage 4: Failure & retries (attempts 0->1->2->3 failed) + admin manual retry ('failed'->'queued') keep remoteStagingUsed=1000 continuously.
+	var mu sync.Mutex
+	store := map[string][]byte{"drive-" + wdPool: []byte(wdMarker)}
+	failPut := true
+	var blockPut bool
+	putStarted := make(chan string, 1)
+	putRelease := make(chan struct{})
+
+	remoteExec = func(p profile, op, key string, src *os.File, dst io.Writer) (string, int) {
+		switch op {
+		case "GET":
+			mu.Lock()
+			data, ok := store[key]
+			mu.Unlock()
+			if !ok {
+				return "404", 0
+			}
+			_, _ = dst.Write(data)
+			return "200", 0
+		case "PUT":
+			mu.Lock()
+			shouldFail := failPut
+			shouldBlock := blockPut
+			mu.Unlock()
+			if shouldBlock {
+				select {
+				case putStarted <- key:
+				default:
+				}
+				<-putRelease
+			}
+			if shouldFail {
+				return "500", 0
+			}
+			data, err := io.ReadAll(src)
+			if err != nil {
+				return "500", 0
+			}
+			mu.Lock()
+			store[key] = data
+			mu.Unlock()
+			return "201", 0
+		default:
+			return "204", 0
+		}
+	}
+
+	runPushOnce := func() error {
+		td := connect()
+		defer td.close()
+		var outErr error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					outErr = fmt.Errorf("push panic: %v", r)
+				}
+			}()
+			td.rows("begin")
+			td.push()
+			td.rows("commit")
+		}()
+		return outErr
+	}
+
+	// Drive one object through 3 consecutive PUT failures -> status='failed'.
+	firstObj := d.one("select object from transfers where pool=$1 and status='queued' order by retry_at,object limit 1", wdPool).s("object")
+	d.rows("update transfers set retry_at=now()+interval '1 hour' where pool=$1 and object<>$2", wdPool, firstObj)
+	for attempt := 1; attempt <= 3; attempt++ {
+		d.rows("update transfers set retry_at=now()-interval '1 second' where pool=$1 and object=$2", wdPool, firstObj)
+		if err := runPushOnce(); err != nil {
+			t.Fatalf("push failure attempt %d: %v", attempt, err)
+		}
+		_, sum = getPoolState()
+		if jsonInt64(t, sum, "remoteStagingUsed") != 1000 {
+			t.Fatalf("attempt %d failure must keep remoteStagingUsed=1000, got %d", attempt, jsonInt64(t, sum, "remoteStagingUsed"))
+		}
+	}
+	if st := d.one("select status,attempts from transfers where pool=$1 and object=$2", wdPool, firstObj); st.s("status") != "failed" || st.n("attempts") != 3 {
+		t.Fatalf("expected transfer status=failed attempts=3, got %v", st)
+	}
+
+	// Admin manual retry ('failed' -> 'queued') keeps remoteStagingUsed=1000 with zero gap.
+	// Allow probeRemote inside /retry to succeed during probe, then enable blocking PUT for active transfer test.
+	mu.Lock()
+	failPut = false
+	mu.Unlock()
+	retryRec := callDrive("POST", "/api/v1/admin/pools/"+wdPool+"/retry", superCookie, strings.NewReader(`{}`), jsonHdr)
+	if retryRec.Code != 204 {
+		t.Fatalf("admin pool retry failed: %d %s", retryRec.Code, retryRec.Body.String())
+	}
+	wdItem, sum = getPoolState()
+	if jsonInt64(t, wdItem, "pending") != 2 || jsonInt64(t, wdItem, "failed") != 0 || jsonInt64(t, sum, "remoteStagingUsed") != 1000 {
+		t.Fatalf("after admin retry expected pending=2 failed=0 used=1000, got item=%v sum=%v", wdItem, sum)
+	}
+
+	// Stage 3 + Stage 5: Active transfer in flight keeps remoteStagingUsed=1000 until COMMIT sets status='done'.
+	firstSize := d.one("select size from blobs where id=$1", firstObj).n("size")
+	d.rows("update transfers set retry_at=now()-interval '1 second' where pool=$1 and object=$2", wdPool, firstObj)
+	d.rows("update transfers set retry_at=now()+interval '1 hour' where pool=$1 and object<>$2", wdPool, firstObj)
+	mu.Lock()
+	blockPut = true
+	mu.Unlock()
+
+	pushDone := make(chan error, 1)
+	go func() {
+		pushDone <- runPushOnce()
+	}()
+
+	select {
+	case <-putStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for in-flight PUT")
+	}
+
+	// While PUT is actively transferring in flight, remoteStagingUsed MUST still equal 1000 and reject new remote uploads.
+	_, sum = getPoolState()
+	if jsonInt64(t, sum, "remoteStagingUsed") != 1000 {
+		t.Fatalf("while transfer is in flight expected remoteStagingUsed=1000, got %d", jsonInt64(t, sum, "remoteStagingUsed"))
+	}
+	inFlightReject := callDrive("POST", "/api/upload/tus", bobCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "100",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "inflight-over.bin"}),
+	})
+	if inFlightReject.Code != 503 || decodeJSON(t, inFlightReject).s("code") != "pool_staging_full" {
+		t.Fatalf("in-flight upload exceeding budget expected 503 pool_staging_full, got %d %s", inFlightReject.Code, inFlightReject.Body.String())
+	}
+
+	// Release in-flight PUT -> readback verifies -> COMMIT sets status='done' -> remoteStagingUsed drops by exact firstSize.
+	mu.Lock()
+	blockPut = false
+	mu.Unlock()
+	close(putRelease)
+	if err := <-pushDone; err != nil {
+		t.Fatalf("in-flight push completion failed: %v", err)
+	}
+	expectedAfterDone := 1000 - firstSize
+	wdItem, sum = getPoolState()
+	if jsonInt64(t, wdItem, "pending") != 1 || jsonInt64(t, sum, "remoteStagingUsed") != expectedAfterDone {
+		t.Fatalf("after push COMMIT expected pending=1 remoteStagingUsed=%d, got item=%v sum=%v", expectedAfterDone, wdItem, sum)
+	}
+
+	// Stage 5 cancel release: creating a 300 B tus upload adds 300 B, DELETE immediately releases 300 B.
+	tusCancel := callDrive("POST", "/api/upload/tus", bobCookie, nil, map[string]string{
+		"Tus-Resumable":   "1.0.0",
+		"Upload-Length":   "300",
+		"Upload-Metadata": tusMeta(map[string]string{"filename": "cancel300.bin"}),
+	})
+	if tusCancel.Code != 201 {
+		t.Fatalf("create cancel300 tus expected 201, got %d %s", tusCancel.Code, tusCancel.Body.String())
+	}
+	_, sum = getPoolState()
+	if jsonInt64(t, sum, "remoteStagingUsed") != expectedAfterDone+300 {
+		t.Fatalf("after cancel300 create expected used=%d, got %d", expectedAfterDone+300, jsonInt64(t, sum, "remoteStagingUsed"))
+	}
+	delRec := callDrive("DELETE", tusCancel.Header().Get("Location"), bobCookie, nil, map[string]string{"Tus-Resumable": "1.0.0"})
+	if delRec.Code != 204 {
+		t.Fatalf("DELETE tus expected 204, got %d %s", delRec.Code, delRec.Body.String())
+	}
+	_, sum = getPoolState()
+	if jsonInt64(t, sum, "remoteStagingUsed") != expectedAfterDone {
+		t.Fatalf("after DELETE tus expected used=%d, got %d", expectedAfterDone, jsonInt64(t, sum, "remoteStagingUsed"))
+	}
+
+	// Streaming multipart (ContentLength=-1) exceeding remaining staging returns 503 pool_staging_full + Retry-After (not 507 capacity) and leaks 0 bytes.
+	remAvail := remoteStagingBudget - expectedAfterDone
+	streamBuf, streamCT := multipartBody(t, "", "stream-over.bin", bytes.Repeat([]byte("Z"), int(remAvail+100)))
+	streamRec := callDrive("POST", "/api/v1/files", bobCookie, struct{ io.Reader }{streamBuf}, map[string]string{"Content-Type": streamCT})
+	raStream, raErr := strconv.Atoi(strings.TrimSpace(streamRec.Header().Get("Retry-After")))
+	if streamRec.Code != 503 || decodeJSON(t, streamRec).s("code") != "pool_staging_full" || raErr != nil || raStream <= 0 {
+		t.Fatalf("streaming multipart over staging expected 503 pool_staging_full + Retry-After>0, got %d hdr=%q %s", streamRec.Code, streamRec.Header().Get("Retry-After"), streamRec.Body.String())
+	}
+	_, sum = getPoolState()
+	if jsonInt64(t, sum, "remoteStagingUsed") != expectedAfterDone {
+		t.Fatalf("rejected streaming multipart must not leak remoteStagingUsed, expected %d got %d", expectedAfterDone, jsonInt64(t, sum, "remoteStagingUsed"))
+	}
+
+	// Migrate re-queue guard: re-queuing a previously 'done' remote transfer when remote staging is full fails cleanly without exceeding budget.
+	remoteStagingBudget = expectedAfterDone // remaining = 0
+	srcBlobID := d.one("select blob from versions where file=$1 order by created desc limit 1", srcFileID).s("blob")
+	d.rows("insert into replicas(blob,pool) values($1,$2) on conflict do nothing", srcBlobID, wdPool)
+	d.rows("update transfers set status='done',remote_name='missing-remote-obj' where pool=$1 and object=$2", wdPool, srcBlobID)
+	migJobID := id()
+	d.rows("insert into jobs(id,kind,source,target,status,tracked) values($1,'migrate','default',$2,'queued',true)", migJobID, wdPool)
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+	migRow := d.one("select status,error from jobs where id=$1", migJobID)
+	if migRow.s("status") != "failed" || !strings.Contains(migRow.s("error"), "暂存") {
+		t.Fatalf("migrate re-queue under full remote staging expected failed with staging error, got %v", migRow)
+	}
+	if trSt := d.one("select status from transfers where pool=$1 and object=$2", wdPool, srcBlobID).s("status"); trSt != "done" {
+		t.Fatalf("blocked migrate must not flip done transfer back to queued, got %q", trSt)
+	}
+	_, sum = getPoolState()
+	if jsonInt64(t, sum, "remoteStagingUsed") != expectedAfterDone {
+		t.Fatalf("blocked migrate must keep remoteStagingUsed=%d, got %d", expectedAfterDone, jsonInt64(t, sum, "remoteStagingUsed"))
+	}
+
+	// SMB remote pool with a 'failed' transfer must still count pendingStagingBytes in capacityGroup unwrittenReserved (zero under-count).
+	const smbPool = "stgl-smb"
+	const smbMount = "/mnt/stgl-fake-smb"
+	profiles["smb-life"] = profile{Driver: "smb", Mount: smbMount, Approved: true}
+	d.addPool(smbPool, "Lifecycle SMB", 1<<20, 1)
+	d.rows("update pools set driver='smb',profile='smb-life',endpoint_id=$1 where id=$2", profiles["smb-life"].identity(), smbPool)
+	statPoolFS = func(path string) (fsStats, error) {
+		if path == smbMount {
+			return fsStats{dev: 901, fsType: 0xff534d42, free: 100 << 20, rawWritable: 2000}, nil
+		}
+		return fsStats{dev: 900, fsType: 0xef53, free: 100 << 20, rawWritable: 100 << 20}, nil
+	}
+	const smbBlob = "stgl-smb-failed"
+	d.rows("insert into blobs values($1,$2,500,$3)", smbBlob, smbPool, strings.Repeat("c", 64))
+	d.rows("update transfers set status='failed',attempts=3 where pool=$1 and object=$2", smbPool, smbBlob)
+	_, sum = getPoolState()
+	var smbGroup M
+	for _, raw := range sum["capacityGroups"].([]any) {
+		gm := M(raw.(map[string]any))
+		if gm.s("id") == "fs:901" {
+			smbGroup = gm
+			break
+		}
+	}
+	if smbGroup == nil || jsonInt64(t, smbGroup, "unwrittenReserved") != 500 || jsonInt64(t, smbGroup, "writable") != 1500 {
+		t.Fatalf("SMB failed transfer must count in unwrittenReserved=500 writable=1500, got %v", smbGroup)
 	}
 }
