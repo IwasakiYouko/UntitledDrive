@@ -3486,6 +3486,7 @@ export function publicView(token:string,signal?:AbortSignal){
   syncSortBtn:(order:'asc'|'desc')=>void
  }
  const key='/public/'+id(token),box=div()
+ const onlyNodes=(...xs:(Node|false|null|undefined)[]):Node[]=>xs.filter((x):x is Node=>Boolean(x))
  let browseCtrl:AbortController|null=null
  let browseSeq=0
  let pubSearchErrSeq=0
@@ -3833,7 +3834,7 @@ export function publicView(token:string,signal?:AbortSignal){
      :(folderShell=createFolderShell(currentParent,currentQuery,currentOrder))
     headingEl=shell.headingEl
     headingEl.textContent=rootName
-    shell.metaSlot.replaceChildren(...[metaLine,noteEl,previewOnlyHint].filter((x):x is HTMLElement=>Boolean(x)))
+    shell.metaSlot.replaceChildren(...onlyNodes(metaLine,noteEl,previewOnlyHint))
     shell.crumbSlot.replaceChildren(...(crumbNav?[crumbNav]:[]))
     shell.crumbSlot.hidden=!crumbNav
     shell.backBtn.hidden=!currentParent
@@ -3851,7 +3852,7 @@ export function publicView(token:string,signal?:AbortSignal){
     })():null
     shell.zipSlot.replaceChildren(...(zipBtn?[zipBtn]:[]))
     shell.zipSlot.hidden=!zipBtn
-    shell.listSlot.replaceChildren(...[officeNotice,pubUnavailNotice,...(entries.length?entries:[hint(currentQuery?'当前分享内未找到匹配文件。|No matching files in this share.|この共有内に一致するファイルはありません。':empty)])].filter((x):x is HTMLElement=>Boolean(x)))
+    shell.listSlot.replaceChildren(...onlyNodes(officeNotice,pubUnavailNotice,...(entries.length?entries:[hint(currentQuery?'当前分享内未找到匹配文件。|No matching files in this share.|この共有内に一致するファイルはありません。':empty)])))
     shell.syncClearBtn()
     searchInputEl=shell.searchEl
     sortBtnEl=shell.sortBtn
@@ -3874,7 +3875,7 @@ export function publicView(token:string,signal?:AbortSignal){
     const folderTools=currentParent?div(crumbNav,row(btn(back,goBack))):null
     headingEl=h('h2','wrap',rootName)
     headingEl.tabIndex=-1
-    box.replaceChildren(...[headingEl,metaLine,noteEl,previewOnlyHint,officeNotice,pubUnavailNotice,folderTools,...(entries.length?entries:[hint(empty)]),hint(publicPrivacyNotice)].filter((x):x is HTMLElement=>Boolean(x)))
+    box.replaceChildren(...onlyNodes(headingEl,metaLine,noteEl,previewOnlyHint,officeNotice,pubUnavailNotice,folderTools,...(entries.length?entries:[hint(empty)]),hint(publicPrivacyNotice)))
    }
    if(canFocusBox()){
     const userEditingSearch=Boolean(folderShell&&(document.activeElement===folderShell.searchEl||folderShell.searchIme.active))
@@ -4002,7 +4003,7 @@ export function publicView(token:string,signal?:AbortSignal){
     const errEl=h('div','error wrap',t('无法打开该子目录：该目录可能已被删除、移动，或分享链接已失效。|Unable to open this subfolder: it may have been moved or deleted, or the share link may no longer be valid.|このサブフォルダを開けません。移動・削除されたか、共有リンクが無効になった可能性があります。'))
     errEl.role='alert'
     const ops=row(backParentBtn,backRootBtn,retryBtn)
-    box.replaceChildren(...[errCrumbs,errEl,ops,hint(publicPrivacyNotice)].filter((x):x is HTMLElement=>Boolean(x)))
+    box.replaceChildren(...onlyNodes(errCrumbs,errEl,ops,hint(publicPrivacyNotice)))
     const focusEl=backParentBtn||backRootBtn||retryBtn
     if(req.focusKind&&focusEl.isConnected&&canFocusBox())focusEl.focus({preventScroll:true})
     return
@@ -4010,7 +4011,7 @@ export function publicView(token:string,signal?:AbortSignal){
    const tempBanner=h('p','envNotice wrap',t('网络暂时断开或服务繁忙，分享链接本身可能仍然有效；请检查网络连接后重试。|Network temporarily disconnected or server busy. The share link itself may still be valid—check your connection and retry.|一時的なネットワーク切断または通信エラーです。共有リンク自体は有効な可能性があります。接続を確認して再試行してください。'))
    const errEl=h('div','error wrap',message(e));errEl.role='alert'
    const ops=row(retryBtn,clearSearchRetryBtn,backParentBtn,backRootBtn)
-   box.replaceChildren(...[errCrumbs,tempBanner,errEl,ops,hint(publicPrivacyNotice)].filter((x):x is HTMLElement=>Boolean(x)))
+   box.replaceChildren(...onlyNodes(errCrumbs,tempBanner,errEl,ops,hint(publicPrivacyNotice)))
    if(req.focusKind&&retryBtn.isConnected&&canFocusBox())retryBtn.focus({preventScroll:true})
   }finally{
    if(browseCtrl===ctrl){
