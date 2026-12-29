@@ -2026,7 +2026,7 @@ function tierWeightFallbackText(poolIds:string[],allPools:Data[],allowAllWhenEmp
    hasManual=true
   }else{
    hasAuto=true
-   if(!(typeof p.effectiveWeightBytes==='number'&&p.effectiveWeightBytes>0))hasUnknownAuto=true
+   if(!(typeof p.effectiveWeightBytes==='number'&&Number.isSafeInteger(p.effectiveWeightBytes)&&p.effectiveWeightBytes>0))hasUnknownAuto=true
   }
  }
  if(!hasAuto||(!hasManual&&!hasUnknownAuto))return ''
@@ -4679,50 +4679,279 @@ function records(key:string,signal?:AbortSignal){
   retryTransBtn.setAttribute('aria-label',`${t('重试远端传输|Retry transfers|転送を再試行')}：${poolLabel}`)
   bar.append(retryTransBtn)
  }
- const hasActiveMigrateBlock=activePoolJobs.some(j=>(j.kind==='migrate'||j.kind==='replicate')&&(j.source===r.id||j.target===r.id))
- if(rows.length>1){
-  const isWritableTarget=(x:Data)=>typeof x.canWrite==='boolean'?x.canWrite:x.status==='active'&&!x.suspendedReason
-  const isFullLocalMigrateCandidate=(x:Data)=>!isWritableTarget(x)&&x.driver==='local'&&x.status==='active'&&x.effectiveStatus==='full'&&(x.unavailableReason==='over_budget'||x.unavailableReason==='disk_full')&&!x.suspendedReason&&x.sentinelOk!==false&&x.mountStatus!=='mount_lost'
-  const writableTargets=rows.filter(x=>x!==r&&isWritableTarget(x))
-  const fullLocalMigrateTargets=rows.filter(x=>x!==r&&isFullLocalMigrateCandidate(x))
-  for(const op of ['migrate','replicate']){
+ const poolDisplayLabel=(x:Data)=>{
+  const pid=String(x.id||'').trim()
+  const nm=String(x.name||pid||t(unknownCap)).trim()
+  return pid&&nm!==pid?`${nm} (${pid})`:nm
+ }
+ const isWritableTarget=(x:Data)=>typeof x.canWrite==='boolean'?x.canWrite:x.status==='active'&&!x.suspendedReason
+ const isFullLocalMigrateCandidate=(x:Data)=>!isWritableTarget(x)&&x.driver==='local'&&x.status==='active'&&x.effectiveStatus==='full'&&(x.unavailableReason==='over_budget'||x.unavailableReason==='disk_full')&&!x.suspendedReason&&x.sentinelOk!==false&&x.mountStatus!=='mount_lost'
+ const computePoolOpTargets=(sourceId:string,op:'migrate'|'replicate',allPools:Data[],allJobs:Data[])=>{
+  const byId=new Map<string,Data>()
+  for(const p of allPools){
+   const pid=typeof p.id==='string'?p.id.trim():''
+   if(pid)byId.set(pid,p)
+  }
+  const src=byId.get(sourceId)||null
+  const activeJobs=allJobs.filter(j=>(j.kind==='migrate'||j.kind==='replicate')&&!['done','cancelled'].includes(String(j.status||'')))
+  const srcMigrateBlocked=activeJobs.some(j=>(j.kind==='migrate'||j.kind==='replicate')&&(j.source===sourceId||j.target===sourceId))
+  const otherPools=Array.from(byId.values()).filter(x=>String(x.id)!==sourceId)
+  const writable=otherPools.filter(isWritableTarget)
+  const fullLocal=otherPools.filter(isFullLocalMigrateCandidate)
+  const candidates=op==='migrate'?[...writable,...fullLocal]:writable
+  const targets=op==='migrate'&&srcMigrateBlocked
+   ?[]
+   :candidates.filter(x=>{
+     if(op==='migrate')return !activeJobs.some(j=>j.kind==='migrate'&&j.source===x.id)
+     return !activeJobs.some(j=>(j.kind==='replicate'&&j.source===sourceId&&j.target===x.id)||(j.kind==='migrate'&&(j.source===sourceId||j.target===sourceId||j.source===x.id)))
+    })
+  const explainIneligible=(tid:string):string=>{
+   const cur=byId.get(tid)
+   if(!cur)return t('已不在存储池列表中|no longer present in the storage pool list|ストレージプール一覧から消えています')
+   if(op==='migrate'&&activeJobs.some(j=>j.kind==='migrate'&&j.source===tid)){
+    return t('存在冲突的活跃迁移任务|has a conflicting active migration job|競合する稼働中移行タスクがあります')
+   }
+   if(op==='replicate'&&activeJobs.some(j=>(j.kind==='replicate'&&j.source===sourceId&&j.target===tid)||(j.kind==='migrate'&&(j.source===sourceId||j.target===sourceId||j.source===tid)))){
+    return t('存在冲突的活跃迁移或复制任务|has a conflicting active migration or replication job|競合する稼働中移行・複製タスクがあります')
+   }
+   const eff=poolEffectiveStatus(cur)
+   const reasonPart=cur.unavailableReason&&cur.unavailableReason!==cur.effectiveStatus?`（${statusName(String(cur.unavailableReason))}）`:''
+   return `${t('状态已变更为|status changed to|状態が変更されました：')} ${statusName(eff)}${reasonPart}`
+  }
+  return {byId,src,srcMigrateBlocked,writable,fullLocal,targets,explainIneligible}
+ }
+ const sourceId=typeof r.id==='string'?r.id.trim():''
+ const initOpEvalMigrate=sourceId?computePoolOpTargets(sourceId,'migrate',rows,activePoolJobs):null
+ const initOpEvalReplicate=sourceId?computePoolOpTargets(sourceId,'replicate',rows,activePoolJobs):null
+ const hasActiveMigrateBlock=Boolean(initOpEvalMigrate?.srcMigrateBlocked)
+ if(sourceId&&rows.length>1){
+  for(const op of ['migrate','replicate'] as const){
    const label=op==='migrate'?'迁移|Migrate|移行':'复制|Replicate|複製'
    if(op==='migrate'&&hasActiveMigrateBlock)continue
-   const poolTargets=op==='migrate'?[...writableTargets,...fullLocalMigrateTargets]:writableTargets
-   const targets=poolTargets.filter(x=>{
-    if(op==='migrate')return !activePoolJobs.some(j=>j.kind==='migrate'&&j.source===x.id)
-    return !activePoolJobs.some(j=>(j.kind==='replicate'&&j.source===r.id&&j.target===x.id)||(j.kind==='migrate'&&(j.source===r.id||j.target===r.id||j.source===x.id)))
-   })
-   if(targets.length){
+   const initEval=op==='migrate'?initOpEvalMigrate!:initOpEvalReplicate!
+   if(initEval.targets.length){
     const opBtn=btn(label,()=>{
      const guide=op==='migrate'
       ?'提交后仅将迁移任务加入后台队列（独立操作，需 10 分钟内近期身份验证），并非立即完成；源池将先保留至少 7 天副本，请在「后台任务」查看真实进展。建议先将源池设为只读并解除用户指定池，避免迁出期间落入新写入。|Submitting queues a background migration job (an independent operation requiring recent authentication within 10 minutes; not instant completion). Source copies are retained for at least 7 days; check Jobs for real progress. Set the source read-only and unpin users first to prevent new writes.|送信するとバックグラウンド移行キューに入ります（独立操作のため10分以内の本人確認が必要・即時完了ではありません）。移行元コピーは最低7日間保持されます。進捗は「タスク」で確認してください。新規書き込み防止のため移行元を読み取り専用にすることを推奨します。'
       :'提交后仅将复制任务加入后台队列，并非立即完成；将在目标池建立经校验的额外副本，源池数据不变，请在「后台任务」查看真实进展。|Submitting queues a background replication job (not instant completion). Verified replicas will be created on the target while source data stays intact; check Jobs for real progress.|送信するとバックグラウンド複製キューに入ります（即時完了ではありません）。移行先に検証済みコピーを作成し移行元は保持されます。進捗は「タスク」で確認してください。'
-     const fullLocalNote=op==='migrate'&&targets.some(isFullLocalMigrateCandidate)
-      ?hint('已满本地池仅在服务端核实源池全部对象均已有可复用保留副本时才可能接受迁回；若包含需新增空间的对象，提交后服务端会返回空间不足错误。|A full local pool can only accept migration if the server verifies every source object already has a reusable retained copy; if new space is needed, the server rejects the request for insufficient space.|容量上限に達したローカルプールは、移行元の全対象に再利用可能な保持コピーがあるとサーバーが確認した場合のみ受付可能です。追加容量が必要な場合は送信後に容量不足エラーが返されます。')
-      :null
      const queuedToast=op==='migrate'
       ?'迁移任务已加入后台队列（尚未完成），请在「后台任务」查看真实进展。|Migration job queued (not finished yet). Open Jobs to track real progress.|移行タスクをキューに追加しました（未完了）。「タスク」で進捗を確認してください。'
       :'复制任务已加入后台队列（尚未完成），请在「后台任务」查看真实进展。|Replication job queued (not finished yet). Open Jobs to track real progress.|複製タスクをキューに追加しました（未完了）。「タスク」で進捗を確認してください。'
-     const optMap=Object.fromEntries(targets.map(x=>{
+     let curSource:Data=r
+     let curTargets:Data[]=[...initEval.targets]
+     let curById=new Map<string,Data>(initEval.byId)
+     let selectedTargetId=String(curTargets[0]?.id||'')
+     let selectedTargetLabel=curTargets[0]?poolDisplayLabel(curTargets[0]):''
+     let sourceBlockedMsg=''
+     let targetWarnMsg=''
+     let refreshErrMsg=''
+     let refreshingTargets=false
+     let submitting=false
+     let submitted=false
+     let closed=false
+     let refreshSeq=0
+     let refreshCtrl:AbortController|null=null
+     let dialog:HTMLDialogElement|null=null
+     const sel=select('targetId',{})
+     const fullLocalWrap=div()
+     const alertBox=h('p','error snapAlert wrap')
+     alertBox.setAttribute('role','alert')
+     alertBox.hidden=true
+     const summaryBox=h('p','envNotice wrap')
+     summaryBox.setAttribute('role','status')
+     summaryBox.setAttribute('aria-live','polite')
+     let submitBtn:HTMLButtonElement|null=null
+     let refreshTargetsBtn:HTMLButtonElement|null=null
+     const optionTextFor=(x:Data)=>{
       const capNote=isFullLocalMigrateCandidate(x)
        ?statusName(String(x.unavailableReason||x.effectiveStatus))+' · '+t('是否可复用已有副本由服务端核验|Server verifies retained-copy reuse|既存コピーの再利用可否はサーバーで確認')
        :t(labels.writable)+' '+formatPoolWritable(x)
-      return [x.id,String(x.name||x.id)+' · '+capNote]
-     }))
-     const dialog=modal(label,hint(poolLabel),hint(guide),fullLocalNote,topErrorForm(op==='migrate'?'提交迁移任务|Queue migration|移行をキューに追加':'提交复制任务|Queue replication|複製をキューに追加',async v=>{
-      await post(item+'/'+op,v)
-      pendingPoolFocus=String(r.id||'')
-      dialog.close()
-      state.refresh()
-      queueMicrotask(()=>toast(t(queuedToast)))
-     },field('目标存储池|Target pool|移行先プール',select('targetId',optMap),true)))
+      return `${poolDisplayLabel(x)} · ${capNote}`
+     }
+     const syncSubmitState=()=>{
+      const validSel=Boolean(selectedTargetId)&&sel.value===selectedTargetId&&curTargets.some(x=>String(x.id)===selectedTargetId)
+      const disabledNow=closed||submitting||submitted||refreshingTargets||Boolean(sourceBlockedMsg)||!validSel
+      if(submitBtn){
+       submitBtn.disabled=disabledNow
+       if(disabledNow)submitBtn.setAttribute('aria-disabled','true')
+       else submitBtn.removeAttribute('aria-disabled')
+      }
+      if(refreshTargetsBtn)refreshTargetsBtn.disabled=closed||submitting||submitted||refreshingTargets
+      sel.disabled=closed||submitting||submitted||refreshingTargets||!curTargets.length
+     }
+     const renderSummaryAndAlerts=()=>{
+      const selectedObj=selectedTargetId?curTargets.find(x=>String(x.id)===selectedTargetId)||null:null
+      const srcSummary=`${t(labels.sourceName)}：${poolDisplayLabel(curSource)}`
+      const dstSummary=selectedObj
+       ?`${t(labels.targetName)}：${poolDisplayLabel(selectedObj)} · ${statusName(poolEffectiveStatus(selectedObj))} · ${t(labels.writable)} ${formatPoolWritable(selectedObj)}`
+       :`${t(labels.targetName)}：${t('尚未选择有效目标存储池（已阻止提交）|No valid target pool selected (submission blocked)|有効な移行先プールが未選択です（送信停止）')}`
+      summaryBox.textContent=`${t('确认摘要|Confirmation summary|確認サマリー')}：${srcSummary} → ${dstSummary}`
+      const activeAlert=sourceBlockedMsg||refreshErrMsg||targetWarnMsg
+      alertBox.textContent=activeAlert
+      alertBox.hidden=!activeAlert
+      if(op==='migrate'&&curTargets.some(isFullLocalMigrateCandidate)){
+       fullLocalWrap.replaceChildren(hint('已满本地池仅在服务端核实源池全部对象均已有可复用保留副本时才可能接受迁回；若包含需新增空间的对象，提交后服务端会返回空间不足错误。|A full local pool can only accept migration if the server verifies every source object already has a reusable retained copy; if new space is needed, the server rejects the request for insufficient space.|容量上限に達したローカルプールは、移行元の全対象に再利用可能な保持コピーがあるとサーバーが確認した場合のみ受付可能です。追加容量が必要な場合は送信後に容量不足エラーが返されます。'))
+      }else{
+       fullLocalWrap.replaceChildren()
+      }
+      syncSubmitState()
+     }
+     const rebuildSelectOptions=()=>{
+      sel.replaceChildren()
+      if(!selectedTargetId||!curTargets.length){
+       const ph=new Option(
+        curTargets.length
+         ?t('— 请重新选择目标存储池 —|— Select a target pool —|— 移行先プールを再選択 —')
+         :t('— 当前无符合条件的目标存储池 —|— No eligible target pools —|— 条件を満たす移行先プールなし —'),
+        '',false,false
+       )
+       ph.disabled=true
+       sel.add(ph)
+      }
+      for(const x of curTargets){
+       const tid=String(x.id)
+       sel.add(new Option(optionTextFor(x),tid,false,false))
+      }
+      sel.value=selectedTargetId
+      renderSummaryAndAlerts()
+     }
+     sel.onchange=()=>{
+      if(submitting||submitted||refreshingTargets)return
+      const nextId=sel.value
+      const matched=curTargets.find(x=>String(x.id)===nextId)||null
+      if(matched){
+       selectedTargetId=String(matched.id)
+       selectedTargetLabel=poolDisplayLabel(matched)
+       targetWarnMsg=''
+       refreshErrMsg=''
+       sel.removeAttribute('aria-invalid')
+       rebuildSelectOptions()
+      }else{
+       selectedTargetId=''
+       selectedTargetLabel=''
+       renderSummaryAndAlerts()
+      }
+     }
+     const refreshTargets=async()=>{
+      if(closed||submitting||submitted||signal?.aborted)return
+      const mySeq=++refreshSeq
+      refreshCtrl?.abort()
+      const ctrl=new AbortController()
+      refreshCtrl=ctrl
+      refreshingTargets=true
+      syncSubmitState()
+      try{
+       const [poolsPayload,jobsRes]=await Promise.all([
+        api('/admin/pools','GET',undefined,ctrl.signal),
+        list('/admin/jobs',ctrl.signal).catch(()=>null as Data[]|null)
+       ])
+       if(closed||signal?.aborted||ctrl.signal.aborted||mySeq!==refreshSeq||!dialog?.open)return
+       if(!isPlainObj(poolsPayload)||!Array.isArray(poolsPayload.items)){
+        throw Error(t('存储池列表返回格式异常，暂无法核实最新目标状态。|Invalid storage pools response; could not verify target availability.|ストレージプール一覧の応答形式が不正なため最新の状態を確認できませんでした。'))
+       }
+       if(jobsRes===null){
+        sourceBlockedMsg=t('后台任务列表刷新失败，暂无法核验迁移/复制冲突，已暂停提交；请重试刷新目标。|Failed to refresh background jobs, so migration/replication conflicts cannot be verified; submission is paused. Refresh targets to retry.|バックグラウンドタスクの更新に失敗したため競合を確認できません。送信を一時停止していますので再更新してください。')
+        refreshErrMsg=''
+        refreshingTargets=false
+        renderSummaryAndAlerts()
+        return
+       }
+       refreshErrMsg=''
+       const freshPools=poolsPayload.items.filter(isPlainObj)
+       const nextEval=computePoolOpTargets(sourceId,op,freshPools,jobsRes)
+       curById=nextEval.byId
+       if(nextEval.src)curSource=nextEval.src
+       curTargets=nextEval.targets
+       sourceBlockedMsg=!nextEval.src
+        ?t('来源存储池已不在最新列表中，暂无法提交操作。|The source pool is no longer in the latest pool list; submission is blocked.|移行元プールが最新一覧に見つからないため送信できません。')
+        :(op==='migrate'&&nextEval.srcMigrateBlocked
+         ?t('来源存储池已存在活跃的迁移或复制任务，暂无法重复发起迁移。|The source pool already has an active migration or replication job; cannot queue another migration.|移行元プールで既に移行・複製タスクが稼働中のため重複起動できません。')
+         :'')
+       const prevId=selectedTargetId
+       const prevLabel=prevId?(curById.has(prevId)?poolDisplayLabel(curById.get(prevId)!):(selectedTargetLabel||prevId)):''
+       if(prevId){
+        const stillEligible=curTargets.find(x=>String(x.id)===prevId)||null
+        if(stillEligible){
+         selectedTargetId=String(stillEligible.id)
+         selectedTargetLabel=poolDisplayLabel(stillEligible)
+         targetWarnMsg=''
+        }else{
+         const why=nextEval.explainIneligible(prevId)
+         selectedTargetId=''
+         selectedTargetLabel=''
+         targetWarnMsg=curTargets.length
+          ?t('原选目标 %p 已变更（%r），不再符合目标条件；未自动切换至其他存储池，请重新选择并核对确认摘要后再提交。|Previously selected target %p changed (%r) and is no longer eligible; selection was NOT switched automatically. Choose a valid target and verify the summary before submitting.|選択していた移行先 %p は変更されたため（%r）条件を満たさなくなりました。他のプールへ自動切替は行っていません。再選択して確認サマリーを確認してください。').replace('%p',prevLabel).replace('%r',why)
+          :t('原选目标 %p 已变更（%r），且当前无其他符合条件的目标存储池，已阻止提交。|Previously selected target %p changed (%r), and no eligible target pools remain; submission is blocked.|選択していた移行先 %p は変更され（%r）、他に条件を満たす移行先プールがないため送信を停止しています。').replace('%p',prevLabel).replace('%r',why)
+        }
+       }else if(!curTargets.length){
+        targetWarnMsg=t('当前无符合条件的目标存储池，已阻止提交。|No eligible target pools are currently available; submission is blocked.|条件を満たす移行先プールがないため送信を停止しています。')
+       }
+       refreshingTargets=false
+       rebuildSelectOptions()
+       if(selectedTargetId===''&&curTargets.length&&sel.isConnected)sel.focus({preventScroll:true})
+      }catch(e){
+       if(closed||signal?.aborted||ctrl.signal.aborted||mySeq!==refreshSeq||!dialog?.open)return
+       refreshingTargets=false
+       refreshErrMsg=t('刷新目标列表失败（保留当前选项未自动替换）：|Failed to refresh targets (current selection kept without auto-switching): |移行先一覧の更新に失敗しました（現在の選択は自動切替せず保持）：')+message(e)
+       renderSummaryAndAlerts()
+      }finally{
+       if(refreshCtrl===ctrl)refreshCtrl=null
+      }
+     }
+     refreshTargetsBtn=btn('刷新目标列表|Refresh targets|移行先を更新',()=>void refreshTargets(),'outline')
+     refreshTargetsBtn.type='button'
+     const formEl=topErrorForm(op==='migrate'?'提交迁移任务|Queue migration|移行をキューに追加':'提交复制任务|Queue replication|複製をキューに追加',async()=>{
+      if(closed||signal?.aborted||!dialog?.open||submitted||submitting)return
+      if(refreshingTargets){
+       throw Error(t('正在刷新目标存储池状态，请稍候完成后再核对提交。|Target pool status is refreshing; wait for it to finish and verify before submitting.|移行先プールの状態を更新中です。完了後に確認してから送信してください。'))
+      }
+      if(sourceBlockedMsg)throw Error(sourceBlockedMsg)
+      const chosenId=selectedTargetId
+      const chosenObj=chosenId?curTargets.find(x=>String(x.id)===chosenId)||null:null
+      if(!chosenId||!chosenObj||sel.value!==chosenId){
+       sel.setAttribute('aria-invalid','true')
+       if(sel.isConnected&&!sel.disabled)sel.focus({preventScroll:true})
+       throw Error(t('请先选择一个当前符合条件的目标存储池并核对确认摘要。|Select an eligible target pool and verify the confirmation summary first.|条件を満たす移行先プールを選択し、確認サマリーを確認してください。'))
+      }
+      submitting=true
+      syncSubmitState()
+      try{
+       await post(item+'/'+op,{targetId:chosenId})
+       submitted=true
+       if(closed||signal?.aborted||!dialog?.open)return
+       pendingPoolFocus=sourceId
+       dialog.close()
+       state.refresh()
+       queueMicrotask(()=>toast(t(queuedToast)))
+      }finally{
+       submitting=false
+       queueMicrotask(syncSubmitState)
+      }
+     },row(refreshTargetsBtn),field('目标存储池|Target pool|移行先プール',sel,true),summaryBox,alertBox)
+     submitBtn=formEl.querySelector<HTMLButtonElement>('button[type="submit"]')
+     rebuildSelectOptions()
+     dialog=modal(label,hint(poolDisplayLabel(r)),hint(guide),fullLocalWrap,formEl)
+     const onAbort=()=>{
+      closed=true
+      refreshSeq++
+      refreshCtrl?.abort()
+      refreshCtrl=null
+      if(dialog?.open)dialog.close()
+     }
+     signal?.addEventListener('abort',onAbort,{once:true})
+     dialog.addEventListener('close',()=>{
+      closed=true
+      refreshSeq++
+      refreshCtrl?.abort()
+      refreshCtrl=null
+      signal?.removeEventListener('abort',onAbort)
+     },{once:true})
     },'outline')
     opBtn.setAttribute('aria-label',`${t(label)}：${poolLabel}`)
     bar.append(opBtn)
    }
   }
-  if(!writableTargets.length&&!fullLocalMigrateTargets.length&&!hasActiveMigrateBlock){
+  if(!initOpEvalMigrate!.writable.length&&!initOpEvalMigrate!.fullLocal.length&&!hasActiveMigrateBlock){
    bar.append(hint('当前无健康可写的其他目标池，暂无法发起迁移或复制。|No other healthy writable pool is available as a migration/replication target.|現在、移行・複製先にできる正常な書き込み可能プールがありません。'))
   }
  }
