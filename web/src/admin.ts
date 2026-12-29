@@ -425,6 +425,13 @@ function jobActionButtons(j:Data,onUpdated:()=>void):HTMLElement[]{
   }
   return baseLabel
  }
+ const jobCtx=isTranscode
+  ?`${statusName('transcode')} · ${String(j.fileName||j.source||j.id)}`
+  :isProbe
+   ?`${statusName('probe')} · ${String(j.fileName||j.source||j.id)}`
+   :isCopy
+    ?`${t('跨所有者复制|Cross-owner copy|所有者間コピー')} · ${String(j.actorUsername||j.source)} → ${String(j.destOwnerUsername||j.target)}`
+    :`${statusName(String(j.kind||''))} · ${String(j.sourceName||j.source)} → ${String(j.targetName||j.target)}`
  const act=(name:string,op:string,cls='')=>{
   const b=btn(name,()=>ask(name,labelFor(op),async()=>{
    await post(item+'/'+op)
@@ -432,6 +439,7 @@ function jobActionButtons(j:Data,onUpdated:()=>void):HTMLElement[]{
    queueMicrotask(()=>toast(t(jobOpToast[op]||done)))
   }),cls)
   b.dataset.jobRole=op
+  b.setAttribute('aria-label',`${t(name)}：${jobCtx}`)
   return b
  }
  const allowQueue=(!isTranscode&&!isProbe&&!isCopy)||j.canRetry!==false
@@ -3139,6 +3147,7 @@ async function editPool(p?:Data){
   const body:Data={name:v.name,budget:v.budget,status:v.status,weightMode:wmSel.value}
   if(wmSel.value==='manual')body.weight=Number(v.weight)
   await patch('/admin/pools/'+id(p.id),body)
+  pendingPoolFocus=String(p.id||'')
   d?.close();await refresh()
  }
  d=modal(adminPages.pools,...editHints,topErrorForm(save,async v=>{
@@ -3245,6 +3254,7 @@ async function editPool(p?:Data){
 const nodeLabel='节点登记|Node enrollments|ノード登録'
 let activeAdminUserId='',activeAdminViewerId=''
 let pendingSectionFocus:string|null=null
+let pendingPoolFocus:string|null=null
 function nodeEnrollments(){
  const area=div(),d=modal(nodeLabel,hint('仅限服务器已配置的独立节点。一次性登记码 15 分钟内有效，请核对证书指纹后再批准；撤销后阻断新的远端访问与转存，不保证中止在途传输，本地已有副本仍可读取。|Only server-configured node profiles can enroll. One-time codes expire in 15 minutes; verify the certificate fingerprint before approving. Revocation blocks new remote access and transfers, does not abort in-flight transfers, and existing local copies remain readable.|サーバー設定済みのノードのみ登録できます。ワンタイムコードは15分間有効です。証明書フィンガープリントを確認して承認してください。取消は新規のリモートアクセスと転送を遮断します（実行中の転送中断は保証せず、ローカルの既存コピーは引き続き読み取り可能です）。'),area)
  const update=():Promise<void>=>load(area,async()=>{
@@ -3277,6 +3287,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
  const filter=input('q','search')
  filter.placeholder=t('筛选|Filter|絞り込み')
  filter.setAttribute('aria-label',t('筛选后台任务|Filter background jobs|バックグラウンドタスクを絞り込み'))
+ const filterIme=trackIme(filter,signal)
  let initKind=''
  try{
   initKind=sessionStorage.getItem('drive.admin.jobs.kind')||''
@@ -3314,6 +3325,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
  let rows:Data[]=[]
  let loadedOnce=false,reqSeq=0,announceSeq=0
  let reqCtrl:AbortController|null=null
+ let pendingJobFocus:{id:string;role:string}|null=null
  const openIds=new Set<string>()
  const announceJobs=(msg:string)=>{
   if(!msg||signal?.aborted||!box.isConnected)return
@@ -3321,13 +3333,32 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   jobsLive.textContent=''
   window.setTimeout(()=>{if(!signal?.aborted&&s===announceSeq&&box.isConnected)jobsLive.textContent=msg},50)
  }
+ const restoreJobCardFocus=(targetId:string,targetRole:string)=>{
+  if(signal?.aborted||!box.isConnected)return
+  const openDlg=document.querySelector<HTMLDialogElement>('dialog[open]')
+  if(openDlg){
+   openDlg.addEventListener('close',()=>{queueMicrotask(()=>restoreJobCardFocus(targetId,targetRole))},{once:true})
+   return
+  }
+  let targetCard:HTMLElement|null=null
+  for(const ch of Array.from(table.children)){
+   if(ch instanceof HTMLElement&&ch.dataset.jobId===targetId){targetCard=ch;break}
+  }
+  const target=(targetCard&&(targetRole?targetCard.querySelector<HTMLElement>(`[data-job-role="${targetRole}"]:not(:disabled)`):null))
+   ||(targetCard&&targetCard.querySelector<HTMLElement>('summary,button:not(:disabled)'))
+   ||table.querySelector<HTMLElement>('summary,button:not(:disabled)')
+   ||filter
+  if(target.isConnected)target.focus({preventScroll:true})
+ }
  signal?.addEventListener('abort',()=>{reqSeq++;announceSeq++;reqCtrl?.abort();reqCtrl=null},{once:true})
  const renderJobs=()=>{
   const activeEl=document.activeElement instanceof HTMLElement?document.activeElement:null
   const activeCard=activeEl&&table.contains(activeEl)?activeEl.closest<HTMLElement>('[data-job-id]'):null
-  const focusedId=activeCard?.dataset.jobId||''
-  const focusedRole=activeEl?.dataset.jobRole||(activeEl?.tagName==='SUMMARY'?'summary':'')
-  const canRestoreFocus=Boolean(focusedId)&&!document.querySelector('dialog[open]')
+  const pending=pendingJobFocus
+  pendingJobFocus=null
+  const focusedId=pending?.id||activeCard?.dataset.jobId||''
+  const focusedRole=pending?.role||activeEl?.dataset.jobRole||(activeEl?.tagName==='SUMMARY'?'summary':'')
+  const canRestoreFocus=Boolean(focusedId)&&(Boolean(pending)||!document.querySelector('dialog[open]'))
   const existing=new Map<string,HTMLElement>()
   for(const ch of Array.from(table.children)){
    if(ch instanceof HTMLElement&&ch.dataset.jobId)existing.set(ch.dataset.jobId,ch)
@@ -3342,7 +3373,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   })
   if(!matched.length){
    table.replaceChildren(hint(empty))
-   if(canRestoreFocus&&filter.isConnected)filter.focus({preventScroll:true})
+   if(canRestoreFocus)restoreJobCardFocus('', '')
    return
   }
   const nodes=matched.map(r=>{
@@ -3351,7 +3382,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    if(reused&&reused.dataset.jobSig===sig)return reused
    const bar=row()
    if(root()&&!['done','cancelled'].includes(String(r.status||''))){
-    bar.append(...jobActionButtons(r,()=>{void reloadJobs(false)}))
+    bar.append(...jobActionButtons(r,()=>{pendingJobFocus={id:jid,role:'summary'};void reloadJobs(false)}))
    }
    const more=h('details')
    const summary=h('summary','',t('详情|Details|詳細'))
@@ -3378,19 +3409,12 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   for(let i=0;i<nodes.length;i++){
    if(table.children[i]!==nodes[i])table.insertBefore(nodes[i],table.children[i]||null)
   }
-  if(canRestoreFocus&&!(document.activeElement instanceof Node&&table.contains(document.activeElement))){
-   let targetCard:HTMLElement|null=null
-   for(const ch of Array.from(table.children)){
-    if(ch instanceof HTMLElement&&ch.dataset.jobId===focusedId){targetCard=ch;break}
-   }
-   const target=(targetCard&&(focusedRole?targetCard.querySelector<HTMLElement>(`[data-job-role="${focusedRole}"]:not(:disabled)`):null))
-    ||(targetCard&&targetCard.querySelector<HTMLElement>('summary,button:not(:disabled)'))
-    ||table.querySelector<HTMLElement>('summary,button:not(:disabled)')
-    ||filter
-   target.focus({preventScroll:true})
+  if(canRestoreFocus&&(Boolean(pending)||!(document.activeElement instanceof Node&&table.contains(document.activeElement)))){
+   restoreJobCardFocus(focusedId,focusedRole)
   }
  }
- filter.oninput=renderJobs
+ filter.oninput=()=>{if(!filterIme.guard())renderJobs()}
+ filter.addEventListener('compositionend',()=>renderJobs(),{signal})
  kindFilter.onchange=renderJobs
  statusFilter.onchange=renderJobs
  const reloadJobs=async(manual=false)=>{
@@ -3553,7 +3577,12 @@ function records(key:string){
    )
   )
  },'primary'))
- if(key==='pools'&&root())ops.append(btn('刷新|Refresh|更新',()=>state.refresh(),'outline'),link(adminPages.jobs,'admin/jobs','outline'),btn(transfersLabel,()=>transfers(),'outline'),btn(nodeLabel,()=>nodeEnrollments(),'outline'),btn(add,()=>editPool(),'primary'),btn('驱动|Drivers|ドライバー',async()=>{const d=modal(labels.driver,...(await list('/admin/drivers')).map(facts));d.append(row(btn(closeText,()=>d.close(),'end outline')))},'outline'))
+ let poolRefreshBtn:HTMLButtonElement|null=null
+ if(key==='pools'&&root()){
+  poolRefreshBtn=btn('刷新|Refresh|更新',()=>{pendingPoolFocus='refresh';state.refresh()},'outline')
+  poolRefreshBtn.dataset.poolAction='refresh'
+  ops.append(poolRefreshBtn,link(adminPages.jobs,'admin/jobs','outline'),btn(transfersLabel,()=>transfers(),'outline'),btn(nodeLabel,()=>nodeEnrollments(),'outline'),btn(add,()=>editPool(),'primary'),btn('驱动|Drivers|ドライバー',async()=>{const d=modal(labels.driver,...(await list('/admin/drivers')).map(facts));d.append(row(btn(closeText,()=>d.close(),'end outline')))},'outline'))
+ }
  if(key==='jobs'&&root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>transfers()))
  void load(box,async()=>{
  let payload:Data|null=null
@@ -3568,6 +3597,7 @@ function records(key:string){
  const rows:Data[]=(key==='pools'||key==='links')?(Array.isArray(payload?.items)?payload.items:[]):await list(path)
  const activePoolJobs=poolJobs.filter(j=>(j.kind==='migrate'||j.kind==='replicate')&&!['done','cancelled'].includes(String(j.status||'')))
  const table=div(),filter=input('q','search')
+ const filterIme=trackIme(filter)
  filter.placeholder=t(key==='links'?'按文件名、所有者或备注搜索|Search by file, owner, or note|ファイル・所有者・メモで検索':'筛选|Filter|絞り込み')
  filter.setAttribute('aria-label',t(key==='links'?'搜索分享链接（文件名、所有者、备注）|Search share links (file, owner, note)|共有リンクを検索（ファイル・所有者・メモ）':'筛选列表|Filter list|一覧を絞り込み'))
  const linkStatusFilter=key==='links'?select('linkStatus',{
@@ -3633,7 +3663,12 @@ function records(key:string){
  bar.append(...jobActionButtons(r,state.refresh))
  }
  if(key==='pools'&&root()){
- bar.append(btn(transfersLabel,()=>transfers(r.id),'outline'),btn(edit,()=>editPool(r),'outline'),btn('检测|Probe|確認',async()=>{
+ const poolLabel=String(r.name||r.id)
+ const poolTransferBtn=btn(transfersLabel,()=>transfers(r.id),'outline')
+ poolTransferBtn.setAttribute('aria-label',`${t(transfersLabel)}：${poolLabel}`)
+ const poolEditBtn=btn(edit,()=>editPool(r),'outline')
+ poolEditBtn.setAttribute('aria-label',`${t(edit)}：${poolLabel}`)
+ const poolProbeBtn=btn('检测|Probe|確認',async()=>{
   const res=await post(item+'/probe')
   const notes:Child[]=[]
   const ms=String(res.mountStatus||'')
@@ -3653,21 +3688,27 @@ function records(key:string){
     :'当前池所在文件系统实际可写容量为 0 B（已扣除 10% 磁盘安全预留及在途未写预占），仍不能接受新写入；受保留期与小文件打包影响，删除文件不会立即腾出空间。|Actual writable capacity on this pool’s filesystem is 0 B (after the 10% disk safety reserve and in-flight unwritten reservations), so new writes remain blocked. Deleting files does not free space immediately due to retention windows and small-file packing.|このプールのファイルシステムで実際の書き込み可能容量が 0 B（10% 安全予備・未書き込み予約を控除済み）のため新規書き込みはできません。保持期間や小ファイルパックによりファイル削除では直ちに空きません。'))
   }
   const pd=modal('存储池检测结果|Pool probe result|ストレージプール確認結果',
-   h('strong','wrap',String(r.name||r.id)+' · BULK_DIR/'+String(r.id)),
+   h('strong','wrap',poolLabel+' · BULK_DIR/'+String(r.id)),
    facts(res),
    ...notes
   )
   pd.append(row(btn(closeText,()=>pd.close(),'end outline')))
- },'outline'))
+ },'outline')
+ poolProbeBtn.setAttribute('aria-label',`${t('检测|Probe|確認')}：${poolLabel}`)
+ bar.append(poolTransferBtn,poolEditBtn,poolProbeBtn)
  if(r.suspendedReason==='revoked')bar.append(hint('节点未审批或已撤销，请在节点登记中完成审批。|Node unapproved or revoked. Complete enrollment approval in Node enrollments.|ノードが未承認または取消済みです。ノード登録から承認してください。'))
- else if(r.failed>0||r.suspendedReason)bar.append(btn('重试远端传输|Retry transfers|転送を再試行',async()=>{
- const path=item+'/retry'
- try{await run(()=>post(path))}
- catch(e){
- if(!(e instanceof ApiError)||e.code!=='confirmation')throw e
- ask(retry,confirmRetry,()=>run(()=>post(path,{confirm:true})))
+ else if(r.failed>0||r.suspendedReason){
+  const retryTransBtn=btn('重试远端传输|Retry transfers|転送を再試行',async()=>{
+   const path=item+'/retry'
+   try{pendingPoolFocus=String(r.id||'');await run(()=>post(path))}
+   catch(e){
+    if(!(e instanceof ApiError)||e.code!=='confirmation')throw e
+    ask(retry,confirmRetry,()=>{pendingPoolFocus=String(r.id||'');return run(()=>post(path,{confirm:true}))})
+   }
+  },'outline')
+  retryTransBtn.setAttribute('aria-label',`${t('重试远端传输|Retry transfers|転送を再試行')}：${poolLabel}`)
+  bar.append(retryTransBtn)
  }
- },'outline'))
  const hasActiveMigrateBlock=activePoolJobs.some(j=>(j.kind==='migrate'||j.kind==='replicate')&&(j.source===r.id||j.target===r.id))
  if(rows.length>1){
   const isWritableTarget=(x:Data)=>typeof x.canWrite==='boolean'?x.canWrite:x.status==='active'&&!x.suspendedReason
@@ -3683,7 +3724,7 @@ function records(key:string){
     return !activePoolJobs.some(j=>(j.kind==='replicate'&&j.source===r.id&&j.target===x.id)||(j.kind==='migrate'&&(j.source===r.id||j.target===r.id||j.source===x.id)))
    })
    if(targets.length){
-    bar.append(btn(label,()=>{
+    const opBtn=btn(label,()=>{
      const guide=op==='migrate'
       ?'提交后仅将迁移任务加入后台队列，并非立即完成；源池将先保留至少 7 天副本，请在「后台任务」查看真实进展。建议先将源池设为只读并解除用户指定池，避免迁出期间落入新写入。|Submitting queues a background migration job (not instant completion). Source copies are retained for at least 7 days; check Jobs for real progress. Set the source read-only and unpin users first to prevent new writes.|送信するとバックグラウンド移行キューに入ります（即時完了ではありません）。移行元コピーは最低7日間保持されます。進捗は「タスク」で確認してください。新規書き込み防止のため移行元を読み取り専用にすることを推奨します。'
       :'提交后仅将复制任务加入后台队列，并非立即完成；将在目标池建立经校验的额外副本，源池数据不变，请在「后台任务」查看真实进展。|Submitting queues a background replication job (not instant completion). Verified replicas will be created on the target while source data stays intact; check Jobs for real progress.|送信するとバックグラウンド複製キューに入ります（即時完了ではありません）。移行先に検証済みコピーを作成し移行元は保持されます。進捗は「タスク」で確認してください。'
@@ -3699,13 +3740,16 @@ function records(key:string){
        :(typeof x.writable==='number'?t(labels.writable)+' '+size(x.writable):t(labels.budgetRemaining)+' '+capSize(x.budgetRemaining)+' · '+t('物理剩余未知|physical free unknown|物理空き不明'))
       return [x.id,String(x.name||x.id)+' · '+capNote]
      }))
-     const dialog=modal(label,hint(String(r.name||r.id)),hint(guide),fullLocalNote,topErrorForm(op==='migrate'?'提交迁移任务|Queue migration|移行をキューに追加':'提交复制任务|Queue replication|複製をキューに追加',async v=>{
+     const dialog=modal(label,hint(poolLabel),hint(guide),fullLocalNote,topErrorForm(op==='migrate'?'提交迁移任务|Queue migration|移行をキューに追加':'提交复制任务|Queue replication|複製をキューに追加',async v=>{
       await post(item+'/'+op,v)
+      pendingPoolFocus=String(r.id||'')
       dialog.close()
       state.refresh()
       queueMicrotask(()=>toast(t(queuedToast)))
      },field('目标存储池|Target pool|移行先プール',select('targetId',optMap),true)))
-    },'outline'))
+    },'outline')
+    opBtn.setAttribute('aria-label',`${t(label)}：${poolLabel}`)
+    bar.append(opBtn)
    }
   }
   if(!writableTargets.length&&!fullLocalMigrateTargets.length&&!hasActiveMigrateBlock){
@@ -3715,23 +3759,29 @@ function records(key:string){
  if(r.id!=='default'){
   const retireObj=r.retire&&typeof r.retire==='object'?r.retire as Data:null
   if(retireObj&&retireObj.ready===false){
-   bar.append(btn('退池阻塞说明|Why blocked|削除不可の理由',()=>showRetireBlockedModal(r,retireObj),'outline'))
+   const blkBtn=btn('退池阻塞说明|Why blocked|削除不可の理由',()=>showRetireBlockedModal(r,retireObj),'outline')
+   blkBtn.setAttribute('aria-label',`${t('退池阻塞说明|Why blocked|削除不可の理由')}：${poolLabel}`)
+   bar.append(blkBtn)
   }else{
-   bar.append(btn('退池删除|Retire pool|プールを削除',()=>ask('退池删除|Retire pool|プールを削除',String(r.name||r.id)+' — '+t('服务端将在写锁内复核所有引用、副本、上传、任务、在途复制、垃圾与包文件锁；仅在提交成功后清理已知空包与哨兵，不自动删除未知文件。|The server re-verifies all references, replicas, uploads, jobs, in-flight copies, garbage, and pack locks before retiring. Known empty packs and sentinel are removed only after commit; unknown files are never auto-deleted.|削除前にサーバー側ロック内で全参照・コピー・アップロード・タスク・進行中コピー・ゴミ・パックロックを再確認します。既知の空パックとマーカーのみコミット後に整理され、不明ファイルは自動削除されません。'),async()=>{
+   const retireBtn=btn('退池删除|Retire pool|プールを削除',()=>ask('退池删除|Retire pool|プールを削除',poolLabel+' — '+t('服务端将在写锁内复核所有引用、副本、上传、任务、在途复制、垃圾与包文件锁；仅在提交成功后清理已知空包与哨兵，不自动删除未知文件。|The server re-verifies all references, replicas, uploads, jobs, in-flight copies, garbage, and pack locks before retiring. Known empty packs and sentinel are removed only after commit; unknown files are never auto-deleted.|削除前にサーバー側ロック内で全参照・コピー・アップロード・タスク・進行中コピー・ゴミ・パックロックを再確認します。既知の空パックとマーカーのみコミット後に整理され、不明ファイルは自動削除されません。'),async()=>{
     try{
      await del(item)
+     pendingPoolFocus='refresh'
      state.refresh()
      queueMicrotask(()=>toast(t('存储池已退池|Storage pool retired|ストレージプールを削除しました')))
     }catch(e){
      if(e instanceof ApiError&&e.status===409&&e.data?.retire&&typeof e.data.retire==='object'){
       const lockRetire=e.data.retire as Data
+      pendingPoolFocus=String(r.id||'')
       state.refresh()
       queueMicrotask(()=>showRetireBlockedModal(r,lockRetire))
       return
      }
      throw e
     }
-   }),'danger'))
+   }),'danger')
+   retireBtn.setAttribute('aria-label',`${t('退池删除|Retire pool|プールを削除')}：${poolLabel}`)
+   bar.append(retireBtn)
   }
  }
  }
@@ -3749,13 +3799,18 @@ function records(key:string){
   poolSentinelBadge(r),
   Boolean(r.unavailableReason&&r.unavailableReason!==r.effectiveStatus)&&hint(statusName(String(r.unavailableReason)))
  ):null
- const poolIdRow=key==='pools'?h('div','row poolIdRow',
-  h('small','muted',t(labels.poolId)+'：'),
-  h('code','wrap',String(r.id||'')),
-  h('small','muted',t(labels.bulkRelativePath)+'：'),
-  h('code','wrap','BULK_DIR/'+String(r.id||'')),
-  btn('复制编号|Copy ID|IDコピー',()=>copy(String(r.id||'')),'outline')
- ):null
+ const poolIdRow=key==='pools'?(()=>{
+  const poolName=String(r.name||r.id)
+  const copyIdBtn:HTMLButtonElement=btn('复制编号|Copy ID|IDコピー',()=>copyStrict(String(r.id||''),'已复制存储池编号|Pool ID copied|プールIDをコピーしました',false,()=>{if(copyIdBtn.isConnected)copyIdBtn.focus({preventScroll:true})}),'outline')
+  copyIdBtn.setAttribute('aria-label',`${t('复制编号|Copy ID|IDコピー')}：${poolName}`)
+  return h('div','row poolIdRow',
+   h('small','muted',t(labels.poolId)+'：'),
+   h('code','wrap',String(r.id||'')),
+   h('small','muted',t(labels.bulkRelativePath)+'：'),
+   h('code','wrap','BULK_DIR/'+String(r.id||'')),
+   copyIdBtn
+  )
+ })():null
  const poolMountNote=key==='pools'?poolMountNotice(r):null
  const poolMeta=key==='pools'?h('div','row poolFacts',
   hint(t(labels.writable)+'：'+formatPoolWritable(r)),
@@ -3791,6 +3846,7 @@ function records(key:string){
   bar,
   more
  )
+ if(key==='pools')cardEl.dataset.poolId=uid
  if(key==='users'){
  cardEl.classList.add('userCard')
  if(isCurrentUser){cardEl.classList.add('current');summary.setAttribute('aria-current','true')}
@@ -3826,8 +3882,32 @@ function records(key:string){
    }
   }
  }
+ if(key==='pools'&&pendingPoolFocus){
+  const wantPool=pendingPoolFocus
+  pendingPoolFocus=null
+  const restorePoolFocus=()=>{
+   if(!box.isConnected)return
+   const openDlg=document.querySelector<HTMLDialogElement>('dialog[open]')
+   if(openDlg){
+    openDlg.addEventListener('close',()=>{queueMicrotask(restorePoolFocus)},{once:true})
+    return
+   }
+   if(wantPool==='refresh'){
+    if(poolRefreshBtn?.isConnected)poolRefreshBtn.focus({preventScroll:true})
+    return
+   }
+   let matchedPool:HTMLElement|null=null
+   for(const el of table.children){
+    if(el instanceof HTMLElement&&el.dataset.poolId===wantPool){matchedPool=el;break}
+   }
+   const target=matchedPool?.querySelector<HTMLElement>('button:not(:disabled),summary')||poolRefreshBtn
+   if(target?.isConnected)target.focus({preventScroll:true})
+  }
+  queueMicrotask(restorePoolFocus)
  }
- filter.oninput=render
+ }
+ filter.oninput=()=>{if(!filterIme.guard())render()}
+ filter.addEventListener('compositionend',()=>render())
  if(linkStatusFilter)linkStatusFilter.onchange=render
  render()
  const filterCtrl=linkStatusFilter?row(linkStatusFilter,filter):filter
