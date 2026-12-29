@@ -21,46 +21,110 @@ function formatDecimalBytes(n:number){
  while(v>=1000&&i<units.length-1){v/=1000;i++}
  return `${i===0?Math.round(v):Number(v.toFixed(2))} ${units[i]}`
 }
-export function downloadFolderBundle(apiPath:string,filename:string,folderName:string,postBody?:Data):Promise<void>{
+let bundleSessionSeq=0
+let supersedeBundle:(()=>void)|null=null
+export function downloadFolderBundle(apiPath:string,filename:string,folderName:string,postBody?:Data,opts?:{signal?:AbortSignal;onAccessLost?:()=>void}):Promise<void>{
+ if(opts?.signal?.aborted)return Promise.resolve()
+ supersedeBundle?.()
+ const mySeq=++bundleSessionSeq
+ const initHash=location.hash
+ const isPublic=apiPath.startsWith('/public/')
+ const origOpener=document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null
  return new Promise<void>(resolve=>{
-  let settled=false,started=false,finished=false
+  let settled=false,handedOff=false,started=false,finished=false,cancelled=false,closedByNav=false,accessLost=false,cancelNotified=false
   let activeReader:{cancel():Promise<void>}|null=null
   const finish=()=>{if(!settled){settled=true;resolve()}}
   const ctrl=new AbortController()
+  const isDead=()=>cancelled||ctrl.signal.aborted||mySeq!==bundleSessionSeq||Boolean(opts?.signal?.aborted)
   const abortQueue=()=>{
    ctrl.abort()
    if(activeReader){const rd=activeReader;activeReader=null;void rd.cancel().catch(()=>{})}
   }
+  const notifyCancelled=()=>{
+   if(cancelNotified)return
+   cancelNotified=true
+   toast(t('已取消打包下载排队。|ZIP download queue cancelled.|ZIPダウンロードの待機をキャンセルしました。'))
+  }
   const meta=h('p','muted wrap',t('正在检查打包内容并获取下载槽位…|Checking folder contents and requesting a ZIP slot…|フォルダ内容を確認してスロットを取得しています…'))
   meta.setAttribute('aria-live','polite')
-  const statusEl=h('p','wrap','')
+  const statusEl=h('p','wrap',t('阶段：排队等待中（尚未开始下载）|Stage: Queuing (download has not started yet)|状態：待機中（ダウンロード未開始）'))
   statusEl.setAttribute('role','status')
   statusEl.setAttribute('aria-live','polite')
   const errEl=h('p','error wrap','')
   errEl.role='alert'
   errEl.hidden=true
-  const noticeEl=hint('打包下载（ZIP 流）不支持断点续传，开始后请保持网络稳定。|Folder ZIP download streams directly without resume support; please keep your connection stable once started.|フォルダZIPダウンロードは再開（レジューム）非対応です。開始後は通信を安定した状態に保ってください。')
-  const cancelBtn=btn('取消排队|Cancel|キャンセル',()=>{abortQueue();d.close()},'outline')
-  const closeBtn=btn(closeText,()=>d.close(),'primary')
+  const noticeEl=hint('打包下载（ZIP 流）不支持断点续传；交由浏览器开始后不代表下载已完成，请保持网络稳定并以浏览器下载记录为准。|Folder ZIP download streams directly without resume support. Handoff to your browser does not mean the download has finished; keep your connection stable and check your browser’s downloads list.|フォルダZIPダウンロードは再開（レジューム）非対応です。ブラウザへの引き継ぎは完了を意味しないため、通信を安定させブラウザのダウンロード一覧で完了をご確認ください。')
+  const cancelBtn=btn('取消排队|Cancel|キャンセル',()=>{
+   if(!handedOff&&!started&&!finished){
+    cancelled=true
+    finished=true
+    abortQueue()
+    notifyCancelled()
+   }
+   if(d.open)d.close()
+  },'outline')
+  const closeBtn=btn(closeText,()=>{if(d.open)d.close()},'primary')
   closeBtn.hidden=true
   const d=modal('打包下载|Folder ZIP download|フォルダZIPダウンロード',h('strong','wrap',folderName),meta,statusEl,errEl,noticeEl,row(cancelBtn,closeBtn))
-  const onLeave=()=>{if(!started){abortQueue();d.close()}}
+  d.dataset.customFocus='1'
+  const focusIfTop=(el:HTMLElement)=>{
+   if(!d.open||isDead()||!el.isConnected||(el as HTMLButtonElement).disabled)return
+   const openDialogs=document.querySelectorAll('dialog[open]')
+   if(openDialogs[openDialogs.length-1]===d)el.focus({preventScroll:true})
+  }
+  const leaveOrSupersede=(isSupersede:boolean)=>{
+   closedByNav=true
+   if(!handedOff&&!started){
+    cancelled=true
+    finished=true
+   }
+   abortQueue()
+   if(d.open)d.close()
+   if(isSupersede)finish()
+  }
+  const mySupersede=()=>leaveOrSupersede(true)
+  supersedeBundle=mySupersede
+  const onLeave=()=>leaveOrSupersede(false)
   window.addEventListener('hashchange',onLeave)
   window.addEventListener('pagehide',onLeave)
+  opts?.signal?.addEventListener('abort',onLeave,{once:true})
   d.addEventListener('close',()=>{
    window.removeEventListener('hashchange',onLeave)
    window.removeEventListener('pagehide',onLeave)
-   if(!started)abortQueue()
+   opts?.signal?.removeEventListener('abort',onLeave)
+   if(supersedeBundle===mySupersede)supersedeBundle=null
+   if(!handedOff&&!started&&!finished){
+    cancelled=true
+    finished=true
+    abortQueue()
+    if(!closedByNav&&mySeq===bundleSessionSeq&&!opts?.signal?.aborted&&location.hash===initHash){
+     notifyCancelled()
+    }
+   }else if(!started){
+    abortQueue()
+   }
    finish()
-  })
+   if(closedByNav||location.hash!==initHash||mySeq!==bundleSessionSeq||opts?.signal?.aborted||document.querySelector('dialog[open]'))return
+   if(accessLost&&opts?.onAccessLost){
+    opts.onAccessLost()
+    return
+   }
+   const active=document.activeElement
+   if(origOpener?.isConnected&&!(origOpener as HTMLButtonElement).disabled&&(!active||active===document.body||!active.isConnected)){
+    origOpener.focus({preventScroll:true})
+   }
+  },{once:true})
   const showError=(msg:string)=>{
+   if(isDead()||finished)return
    finished=true
+   if(!d.open)return
    errEl.textContent=msg
    errEl.hidden=false
    statusEl.textContent=''
    cancelBtn.hidden=true
+   cancelBtn.disabled=true
    closeBtn.hidden=false
-   closeBtn.focus()
+   focusIfTop(closeBtn)
   }
   const formatQueue=(q:Data)=>{
    const pos=Number(q.position||1),qLen=Number(q.queueLength||pos),active=Number(q.activeGlobal||0),maxG=Number(q.maxGlobal||3),l=lang()
@@ -100,57 +164,86 @@ export function downloadFolderBundle(apiPath:string,filename:string,folderName:s
     const early=Boolean(e.data?.stoppedEarly)
     const l=lang()
     const limBytes=formatDecimalBytes(mb)
+    const subjectZh=postBody?'所选打包内容':'文件夹内'
+    const subjectEn=postBody?'Selected items':'Folder'
+    const subjectJa=postBody?'選択項目':'フォルダ内'
     const curPart=fc!==null&&tb!==null
      ?(early
       ?(l==='en'?` (stopped scanning early at ≥${fc.toLocaleString()} file(s), ≥${formatDecimalBytes(tb)})`
        :l==='ja'?`（少なくとも ${fc.toLocaleString()} 件・${formatDecimalBytes(tb)} を検出した時点で走査を停止）`
        :`（已遍历至少 ${fc.toLocaleString()} 个文件、${formatDecimalBytes(tb)} 即提前停止）`)
-      :(l==='en'?` (this folder has ${fc.toLocaleString()} file(s), ${formatDecimalBytes(tb)})`
+      :(l==='en'?` (${postBody?'selection':'this folder'} has ${fc.toLocaleString()} file(s), ${formatDecimalBytes(tb)})`
        :l==='ja'?`（対象：${fc.toLocaleString()} 件・${formatDecimalBytes(tb)}）`
        :`（本次含 ${fc.toLocaleString()} 个文件、${formatDecimalBytes(tb)}）`))
      :''
     if(exceeded==='files'){
      return l==='en'
-      ?`Folder file count exceeds the current single-archive limit (max ${mf.toLocaleString()} file(s), ${limBytes})${curPart}. Please download in smaller batches.`
+      ?`${subjectEn} file count exceeds the current single-archive limit (max ${mf.toLocaleString()} file(s), ${limBytes})${curPart}. Please download in smaller batches.`
       :l==='ja'
-      ?`フォルダ内のファイル数が1回あたりの上限（最大 ${mf.toLocaleString()} 件・${limBytes}）を超えています${curPart}。分割してダウンロードしてください。`
-      :`文件夹内文件数超出当前单次打包上限（最多 ${mf.toLocaleString()} 个文件、${limBytes}）${curPart}，请分批下载。`
+      ?`${subjectJa}のファイル数が1回あたりの上限（最大 ${mf.toLocaleString()} 件・${limBytes}）を超えています${curPart}。分割してダウンロードしてください。`
+      :`${subjectZh}文件数超出当前单次打包上限（最多 ${mf.toLocaleString()} 个文件、${limBytes}）${curPart}，请分批下载。`
     }
     if(exceeded==='bytes'){
      return l==='en'
-      ?`Folder total size exceeds the current single-archive limit (max ${mf.toLocaleString()} file(s), ${limBytes})${curPart}. Please download in smaller batches.`
+      ?`${subjectEn} total size exceeds the current single-archive limit (max ${mf.toLocaleString()} file(s), ${limBytes})${curPart}. Please download in smaller batches.`
       :l==='ja'
-      ?`フォルダの合計サイズが1回あたりの上限（最大 ${mf.toLocaleString()} 件・${limBytes}）を超えています${curPart}。分割してダウンロードしてください。`
-      :`文件夹总大小超出当前单次打包上限（最多 ${mf.toLocaleString()} 个文件、${limBytes}）${curPart}，请分批下载。`
+      ?`${subjectJa}の合計サイズが1回あたりの上限（最大 ${mf.toLocaleString()} 件・${limBytes}）を超えています${curPart}。分割してダウンロードしてください。`
+      :`${subjectZh}总大小超出当前单次打包上限（最多 ${mf.toLocaleString()} 个文件、${limBytes}）${curPart}，请分批下载。`
     }
     return l==='en'
-     ?`Folder ZIP download exceeds the current single-archive limit (max ${mf.toLocaleString()} file(s) and ${limBytes})${curPart}. Please download in smaller batches.`
+     ?`ZIP download exceeds the current single-archive limit (max ${mf.toLocaleString()} file(s) and ${limBytes})${curPart}. Please download in smaller batches.`
      :l==='ja'
-     ?`フォルダZIPダウンロードが現在の1回あたりの上限（最大 ${mf.toLocaleString()} 件・${limBytes}）を超えています${curPart}。分割してダウンロードしてください。`
+     ?`ZIPダウンロードが現在の1回あたりの上限（最大 ${mf.toLocaleString()} 件・${limBytes}）を超えています${curPart}。分割してダウンロードしてください。`
      :`打包下载超出当前单次上限（最多 ${mf.toLocaleString()} 个文件且不超过 ${limBytes}）${curPart}，请分批下载。`
+   }
+   if(e instanceof ApiError){
+    if(e.status===401){
+     accessLost=true
+     if(!isPublic)window.dispatchEvent(new Event('expired'))
+     return t('登录状态已失效，请重新登录后重试打包下载。|Your session has expired. Sign in again and retry the ZIP download.|ログイン状態が期限切れです。再度ログインしてからZIPダウンロードをお試しください。')
+    }
+    if(isPublic&&(e.status===403||e.status===404||e.status===410||e.code==='password_required'||e.code==='gone'||e.code==='limit')){
+     if(e.code!=='referer_forbidden')accessLost=true
+     return message(e)
+    }
+    if(!isPublic&&(e.status===403||e.status===404||e.status===410)&&(!e.code||e.code==='not_found'||e.code==='forbidden'||e.code==='denied'||e.code==='gone')){
+     accessLost=true
+     return t(postBody
+      ?'部分所选项目已不存在、已移入回收站或访问权限已取消，无法打包下载；请刷新列表后重新选择。|One or more selected items no longer exist, were moved to Trash, or access was revoked. Refresh the list and select again.|選択した項目の一部が存在しないか、ゴミ箱へ移動またはアクセス権が取り消されたためZIPダウンロードできません。一覧を更新して再選択してください。'
+      :'目标文件夹已不存在、已移入回收站或访问权限已取消，无法打包下载。|This folder no longer exists, was moved to Trash, or access was revoked.|対象フォルダが存在しないか、ゴミ箱へ移動またはアクセス権が取り消されたためZIPダウンロードできません。')
+    }
    }
    return message(e)
   }
   const handleEvent=(ev:string,raw:string)=>{
+   if(isDead()||finished)return
    let payload:Data={}
    try{payload=raw?JSON.parse(raw):{}}catch{payload={}}
    if(ev==='info'){
-    meta.textContent=formatSummary(payload)
+    if(d.open)meta.textContent=formatSummary(payload)
    }else if(ev==='queue'){
-    statusEl.textContent=formatQueue(payload)
+    if(d.open&&!handedOff)statusEl.textContent=formatQueue(payload)
    }else if(ev==='ready'){
+    if(!d.open||handedOff)return
     if(typeof payload.fileCount==='number'||typeof payload.totalBytes==='number')meta.textContent=formatSummary(payload)
     const ticket=String(payload.ticket||'')
     if(!ticket){showError(t('未能获取下载凭证，请重试。|Failed to obtain download ticket. Please try again.|ダウンロード資格情報を取得できませんでした。再試行してください。'));return}
-    statusEl.textContent=t('槽位已就绪，正在启动浏览器下载…|Slot ready — starting browser download…|スロット確保済み、ブラウザのダウンロードを開始しています…')
+    handedOff=true
+    cancelBtn.hidden=true
+    cancelBtn.disabled=true
+    closeBtn.hidden=false
+    statusEl.textContent=t('槽位已就绪，正在交由浏览器发起下载（不代表已完成）…|Slot ready — handing off download to your browser (not yet completed)…|スロット確保済み。ブラウザへダウンロードを引き継いでいます（完了ではありません）…')
     const dlName=postBody&&typeof payload.folderName==='string'&&payload.folderName.endsWith('.zip')?payload.folderName:filename
     download(base+appendQueryParam(apiPath,'bundleTicket',ticket),dlName)
    }else if(ev==='started'){
     started=true;finished=true
-    statusEl.textContent=t('打包下载已交由浏览器开始（不代表已完成）：不支持断点续传，请保持网络稳定；若途中中断或失败，请以浏览器下载结果为准并重新发起打包。|Folder ZIP download handed off to your browser (not yet completed): resuming is not supported; keep your connection stable. If interrupted, check your browser’s download status and start a new ZIP download.|フォルダZIPダウンロードをブラウザへ引き継ぎました（完了ではありません）：再開非対応のため通信を安定させてください。途中で中断・失敗した場合はブラウザのダウンロード状況を確認し、再度ZIPダウンロードを開始してください。')
-    cancelBtn.hidden=true
-    closeBtn.hidden=false
-    closeBtn.focus()
+    if(d.open){
+     statusEl.textContent=t('打包下载已交由浏览器开始（不代表下载已完成）：不支持断点续传，请保持网络稳定；实际进度与完成状态请以浏览器下载记录为准，若途中中断或失败，请重新发起打包。|Folder ZIP download handed off to your browser (not yet completed): resuming is not supported; keep your connection stable and check your browser’s downloads list for completion. If interrupted, start a new ZIP download.|フォルダZIPダウンロードをブラウザへ引き継ぎました（完了ではありません）：再開非対応のため通信を安定させ、完了状況はブラウザのダウンロード一覧でご確認ください。途中で中断した場合は再度開始してください。')
+     cancelBtn.hidden=true
+     cancelBtn.disabled=true
+     closeBtn.hidden=false
+     focusIfTop(closeBtn)
+    }
     finish()
    }else if(ev==='error'){
     showError(formatBundleErr(new ApiError(Number(payload.status||0),payload)))
@@ -159,25 +252,30 @@ export function downloadFolderBundle(apiPath:string,filename:string,folderName:s
   void (async()=>{
    try{
     const r=await response(appendQueryParam(apiPath,'queue','1'),postBody?'POST':'GET',postBody,{Accept:'text/event-stream'},ctrl.signal)
+    if(isDead()||!d.open){void r.body?.cancel?.().catch(()=>{});return}
     if(!r.body){
      if(postBody){
       showError(t('当前浏览器暂不支持流式排队，请更新浏览器后重试。|Streaming queue is unavailable in this browser. Please update and try again.|このブラウザでは待機ストリームを利用できません。'))
       return
      }
-     started=true;finished=true
+     if(isDead()||!d.open||handedOff)return
+     handedOff=true;started=true;finished=true
      download(base+apiPath,filename)
-     d.close()
+     if(d.open)d.close()
      return
     }
     const reader=r.body.getReader(),dec=new TextDecoder()
     activeReader=reader
-    if(ctrl.signal.aborted){abortQueue();return}
+    if(isDead()||!d.open){abortQueue();return}
     let buf=''
     while(true){
+     if(isDead()||finished)break
      const {done:eof,value}=await reader.read()
+     if(isDead()||finished)break
      if(value)buf+=dec.decode(value,{stream:true}).replace(/\r\n/g,'\n')
      let idx=buf.indexOf('\n\n')
      while(idx>=0){
+      if(isDead()||finished)break
       const block=buf.slice(0,idx)
       buf=buf.slice(idx+2)
       let ev='',dataLines:string[]=[]
@@ -192,19 +290,31 @@ export function downloadFolderBundle(apiPath:string,filename:string,folderName:s
      if(eof)break
     }
     if(activeReader===reader)activeReader=null
-    if(!finished&&!ctrl.signal.aborted){
-     showError(t('排队连接已中断，请重试。|Queue connection closed unexpectedly. Please try again.|待機接続が切断されました。再試行してください。'))
+    if(!finished&&!isDead()){
+     if(handedOff){
+      finished=true
+      if(d.open){
+       statusEl.textContent=t('已交由浏览器发起下载（未收到服务端开始确认，不代表已完成），请以浏览器下载记录为准；若未开始下载请重试。|Download request was handed off to your browser without a server start confirmation (does not mean completed). Check your browser’s downloads list or retry if it did not start.|ブラウザへダウンロードを引き継ぎました（開始確認は未受信・完了ではありません）。ブラウザのダウンロード一覧をご確認のうえ、開始されていない場合は再試行してください。')
+       cancelBtn.hidden=true
+       cancelBtn.disabled=true
+       closeBtn.hidden=false
+       focusIfTop(closeBtn)
+      }
+      finish()
+     }else{
+      showError(t('排队连接已中断，请重试。|Queue connection closed unexpectedly. Please try again.|待機接続が切断されました。再試行してください。'))
+     }
     }
    }catch(e){
     activeReader=null
-    if(ctrl.signal.aborted)return
+    if(isDead()||finished)return
     showError(formatBundleErr(e))
    }
   })()
  })
 }
-export function downloadMultiBundle(ids:string[],filename:string,titleLabel:string):Promise<void>{
- return downloadFolderBundle('/files/download',filename,titleLabel,{ids})
+export function downloadMultiBundle(ids:string[],filename:string,titleLabel:string,opts?:{signal?:AbortSignal;onAccessLost?:()=>void}):Promise<void>{
+ return downloadFolderBundle('/files/download',filename,titleLabel,{ids},opts)
 }
 const unavailable='无法预览此文件|Preview unavailable|プレビューできません',permission={read:'只读|Read only|読み取り',write:'读写|Read and write|読み書き'}
 const copyWebLabel='复制网页链接|Copy web link|共有リンクをコピー'
@@ -439,12 +549,13 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  if(navOpts?.initialFocus){
   queueMicrotask(()=>{if(d.open)viewerLive.textContent=headingFor(cur)})
  }
+ const viewerIme=trackIme(d,liveViewCtrl.signal)
  d.onkeydown=e=>{
-  if(e.isComposing||e.keyCode===229||e.ctrlKey||e.metaKey||e.altKey)return
+  if(liveAccessLost||e.repeat||viewerIme.guard(e)||e.isComposing||e.keyCode===229||e.ctrlKey||e.metaKey||e.altKey)return
   const openDialogs=document.querySelectorAll('dialog[open]')
   if(openDialogs[openDialogs.length-1]!==d)return
   const el=e.target instanceof Element?e.target:null
-  if(el?.closest('input,textarea,select,[contenteditable="true"]'))return
+  if(el?.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"])'))return
   if(all.length<=1&&!pureInSiteAudio)return
   if(d.dataset.mediaActive==='1'){
    if((e.shiftKey&&e.key==='ArrowRight')||(!e.shiftKey&&e.key==='PageDown')){e.preventDefault();step(1,'key')}
@@ -1435,6 +1546,11 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      if(!publicPath){
       stopActivePreview=(reasonMsg:string)=>{
        cleanupMedia()
+       speed.hidden=true;speed.disabled=true
+       for(const ctrlEl of tools.querySelectorAll<HTMLButtonElement|HTMLSelectElement>('button,select')){
+        ctrlEl.hidden=true
+        ctrlEl.disabled=true
+       }
        if(!d.open)return
        const errP=h('p','wrap',reasonMsg)
        errP.setAttribute('role','alert')
@@ -3065,7 +3181,7 @@ export function publicView(token:string,signal?:AbortSignal){
     const sizeTag=x.kind==='file'&&typeof x.size==='number'?h('small','muted',size(x.size)):null
     const pathTag=searchQuery&&x.path?h('small','muted wrap','/'+String(x.path)):null
     const dlBtn=!r.previewOnly?(()=>{
-     const b=btn(downloadText,()=>x.kind==='folder'?void downloadFolderBundle(key+'/download'+query({fileId:x.id}),x.name+'.zip',x.name):download(base+key+'/download'+query({fileId:x.id}),x.name),'end outline',x.kind==='folder'?'打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）':'')
+     const b=btn(downloadText,()=>x.kind==='folder'?downloadFolderBundle(key+'/download'+query({fileId:x.id}),x.name+'.zip',x.name,undefined,{signal,onAccessLost:()=>{if(!signal?.aborted&&box.isConnected)void browse(parent,[...stack],'heading')}}):download(base+key+'/download'+query({fileId:x.id}),x.name),'end outline',x.kind==='folder'?'打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）':'')
      b.setAttribute('aria-label',`${t(x.kind==='folder'?'打包下载|Download folder (.zip)|フォルダをZIPダウンロード':downloadText)}：${x.name}${isUnavail?'（'+t('暂时不可用|Temporarily unavailable|一時的に利用不可')+'）':''}`)
      if(isUnavail){
       b.disabled=true
@@ -3131,7 +3247,7 @@ export function publicView(token:string,signal?:AbortSignal){
     const searchBtn=btn('搜索|Search|検索',runSearch,'outline')
     const clearSearchBtn=searchQuery?btn('清空|Clear|クリア',()=>{searchQuery='';void browse(parent,[...stack],'heading')},'outline'):null
     const zipBtn=!r.previewOnly&&!searchQuery?(()=>{
-     const zb=btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>void downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）')
+     const zb=btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name,undefined,{signal,onAccessLost:()=>{if(!signal?.aborted&&box.isConnected)void browse(parent,[...stack],'heading')}}),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）')
      if(allUnavailable){
       const unavailZipText=t('当前文件夹内全部文件暂时不可用，无法打包下载。|All files in this folder are temporarily unavailable and cannot be downloaded as ZIP.|このフォルダ内の全ファイルが一時的に利用できないためZIPダウンロードできません。')
       zb.disabled=true

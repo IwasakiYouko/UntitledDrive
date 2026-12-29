@@ -25,8 +25,8 @@ const notifySpaceAndFilesChanged=()=>{
  if(state.user?.id)notifSync.broadcastFilesChanged(state.user.id)
 }
 const openShare=(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|null;onClose?:()=>void})=>{void lazyChunk(()=>import('./media')).then(m=>m.share(x,onChanged,opts)).catch(fail)}
-const openFolderDownload=(apiPath:string,filename:string,folderName:string)=>lazyChunk(()=>import('./media')).then(m=>m.downloadFolderBundle(apiPath,filename,folderName)).catch(fail)
-const openMultiDownload=(ids:string[],filename:string,titleLabel:string)=>lazyChunk(()=>import('./media')).then(m=>m.downloadMultiBundle(ids,filename,titleLabel)).catch(fail)
+const openFolderDownload=(apiPath:string,filename:string,folderName:string,signal?:AbortSignal)=>lazyChunk(()=>import('./media')).then(m=>m.downloadFolderBundle(apiPath,filename,folderName,undefined,{signal})).catch(fail)
+const openMultiDownload=(ids:string[],filename:string,titleLabel:string,signal?:AbortSignal)=>lazyChunk(()=>import('./media')).then(m=>m.downloadMultiBundle(ids,filename,titleLabel,{signal})).catch(fail)
 const pickFiles=(parent:string)=>{void lazyChunk(()=>import('./upload')).then(m=>m.pick(parent)).catch(fail)}
 const enqueueFiles=(parent:string,batch:File[])=>{void lazyChunk(()=>import('./upload')).then(m=>m.enqueue(parent,batch)).catch(fail)}
 const newFolder='新建文件夹|New folder|新規フォルダ',rename='重命名|Rename|名前変更',restore='还原|Restore|復元',purge='彻底删除|Delete forever|完全に削除',detail='详情|Details|詳細',shareText='分享|Share|共有',move='移动到|Move to|移動先',duplicate='复制到|Copy to|コピー先',activityLabel='活动|Activity|履歴'
@@ -1392,16 +1392,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const dlActionBtn=btn(one?downloadText:'打包下载|Download ZIP|ZIPダウンロード',()=>{
   if(one){
    if(isUnavailFile(x)){toast(t(unavailToast),true);return}
-   if(x.kind==='file')download(content(x,'download'),x.name)
-   else void openFolderDownload(filePath(x.id)+'/download',x.name+'.zip',x.name)
-   return
+   if(x.kind==='file'){download(content(x,'download'),x.name);return}
+   return openFolderDownload(filePath(x.id)+'/download',x.name+'.zip',x.name,signal)
   }
   if(xs.length>1000){
    toast(t('单次多选打包下载最多选择 1000 项，请分批下载|Multi-select ZIP download supports up to 1,000 items at a time. Please download in smaller batches.|一括ZIPダウンロードは1回あたり最大1,000項目までです。分割してダウンロードしてください。'),true)
    return
   }
   const zipName=`${xs[0].name} (${xs.length}).zip`
-  void openMultiDownload(xs.map(y=>y.id),zipName,source)
+  return openMultiDownload(xs.map(y=>y.id),zipName,source,signal)
  },'',one?(isUnavailFile(x)?unavailToast:''):'打包下载所选项（ZIP 流，不支持断点续传）|Download selected items as ZIP stream (resuming not supported)|選択項目をZIPストリームでダウンロード（再開非対応）')
  if((one&&isUnavailFile(x))||(!one&&xs.every(isUnavailFile))){
   dlActionBtn.disabled=true

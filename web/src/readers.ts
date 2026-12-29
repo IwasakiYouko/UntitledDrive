@@ -852,14 +852,21 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  let loadedOnce=false,hasLoadedMetadata=false,internalPause=false,autoTriedFallback=false,focusAfterStatusAction=false
  let internalSeekTarget:number|null=null
  let runCtrl:AbortController|null=null,renewCtrl:AbortController|null=null,authCtrl:AbortController|null=null,errCtrl:AbortController|null=null
- let infoDlg:HTMLDialogElement|null=null,infoCtrl:AbortController|null=null
+ let infoDlg:HTMLDialogElement|null=null,infoCtrl:AbortController|null=null,helpDlg:HTMLDialogElement|null=null
  let subItems:SubtitleTrackItem[]=[],subSelect:HTMLSelectElement|null=null
  let subListCtrl:AbortController|null=null,subCtrl:AbortController|null=null
+ let subSeq=0,subListSeq=0,trackLoadPending=false
  let activeTrackEl:HTMLTrackElement|null=null,activeSubUrl='',activeSubId='',desiredSubId=''
  let internalTrackChange=false
+ const dialogKeyCtrl=new AbortController()
+ const playerIme=dialog?trackIme(dialog,dialogKeyCtrl.signal):null
  const closeInfoModal=()=>{
   infoCtrl?.abort();infoCtrl=null
   const dlg=infoDlg;infoDlg=null
+  if(dlg?.open)dlg.close()
+ }
+ const closeHelpModal=()=>{
+  const dlg=helpDlg;helpDlg=null
   if(dlg?.open)dlg.close()
  }
  const updateVideoPoster=(ver:string)=>{
@@ -869,12 +876,13 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  }
 
  const applyActiveSubtitle=()=>{
-  if(!desiredSubId||activeSubId!==desiredSubId||!activeTrackEl?.track)return
+  if(disposed||revoked||!desiredSubId||activeSubId!==desiredSubId||!activeTrackEl?.track)return
   internalTrackChange=true
   try{activeTrackEl.track.mode='showing'}finally{internalTrackChange=false}
  }
 
  const clearSubtitleTrack=()=>{
+  trackLoadPending=false
   internalTrackChange=true
   try{
    for(let i=0;i<player.textTracks.length;i++)player.textTracks[i].mode='disabled'
@@ -887,13 +895,22 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  }
 
  const clearSubtitle=()=>{
+  subSeq++
   desiredSubId=''
   subCtrl?.abort();subCtrl=null
   clearSubtitleTrack()
  }
 
+ const disableSubtitleControls=()=>{
+  subListSeq++
+  subListCtrl?.abort();subListCtrl=null
+  clearSubtitle()
+  subItems=[]
+  if(subSelect){subSelect.value='';subSelect.disabled=true}
+ }
+
  const onTextTrackChange=()=>{
-  if(disposed||revoked||starting||renewing||internalTrackChange||!hasLoadedMetadata||!desiredSubId||!activeTrackEl)return
+  if(disposed||revoked||starting||renewing||internalTrackChange||trackLoadPending||!hasLoadedMetadata||!desiredSubId||!activeTrackEl)return
   const tr=activeTrackEl.track
   if(tr&&tr.mode!=='showing'){
    clearSubtitle()
@@ -912,6 +929,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   }
   const item=subItems.find(it=>it.id===subId)
   if(!item){clearSubtitle();if(subSelect)subSelect.value='';return}
+  const mySubSeq=++subSeq
   desiredSubId=subId
   subCtrl?.abort()
   const ctrl=new AbortController()
@@ -920,7 +938,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    const subUrl=param(src('subtitle'),'subtitleId',subId).slice(base.length)
    const r=await response(subUrl,'GET',undefined,{},ctrl.signal)
    const vttText=await r.text()
-   if(disposed||revoked||subCtrl!==ctrl||ctrl.signal.aborted||desiredSubId!==subId)return
+   if(disposed||revoked||mySubSeq!==subSeq||subCtrl!==ctrl||ctrl.signal.aborted||desiredSubId!==subId)return
    if(!vttText.trimStart().startsWith('WEBVTT'))throw Error(t('字幕内容格式无效|Invalid subtitle content|字幕データの形式が無効です'))
    clearSubtitleTrack()
    const blob=new Blob([vttText],{type:'text/vtt; charset=utf-8'})
@@ -929,14 +947,28 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    tr.kind='subtitles'
    tr.label=item.label?`${item.label} (${(item.format||'vtt').toUpperCase()})`:item.name
    tr.src=activeSubUrl
-   tr.addEventListener('load',()=>{if(!disposed&&!revoked&&activeTrackEl===tr&&desiredSubId===subId)applyActiveSubtitle()},{once:true})
+   trackLoadPending=true
+   tr.addEventListener('load',()=>{
+    if(disposed||revoked||mySubSeq!==subSeq||activeTrackEl!==tr||desiredSubId!==subId)return
+    trackLoadPending=false
+    applyActiveSubtitle()
+   },{once:true})
+   tr.addEventListener('error',()=>{
+    if(disposed||revoked||mySubSeq!==subSeq||activeTrackEl!==tr||desiredSubId!==subId)return
+    clearSubtitle()
+    if(subSelect)subSelect.value=''
+    const errMsg=t('无法解析所选字幕文件。|Could not parse the selected subtitle track.|選択した字幕ファイルを解析できませんでした。')
+    toast(errMsg,true)
+    announce(errMsg)
+   },{once:true})
    player.append(tr)
    activeTrackEl=tr
    activeSubId=subId
    applyActiveSubtitle()
+   queueMicrotask(()=>{if(mySubSeq===subSeq&&activeTrackEl===tr&&tr.readyState>=2)trackLoadPending=false})
    announce(t('已加载字幕：|Subtitle loaded: |字幕を読み込みました：')+item.name)
   }catch(e){
-   if(disposed||subCtrl!==ctrl||ctrl.signal.aborted||desiredSubId!==subId)return
+   if(disposed||mySubSeq!==subSeq||subCtrl!==ctrl||ctrl.signal.aborted||desiredSubId!==subId)return
    if(isSubtitleAuthLoss(e)){clearSubtitle();if(subSelect)subSelect.value='';stopOnAuthLoss(e);return}
    clearSubtitle()
    if(subSelect)subSelect.value=''
@@ -1019,10 +1051,8 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   versionChangedNotice=true
   updateVideoPoster(nextVer)
   closeInfoModal()
-  if(desiredSubId||activeTrackEl){
-   clearSubtitle()
-   if(subSelect)subSelect.value=''
-  }
+  clearSubtitle()
+  if(subSelect)subSelect.value=''
   resumeTime=0
   pendingRestoreTime=0
   pendingSavedResume=readSavedResume(activeFileKey)
@@ -1171,9 +1201,9 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   abortPending()
   pendingRestoreTime=0
   closeInfoModal()
-  subListCtrl?.abort();subListCtrl=null
-  clearSubtitle()
-  if(subSelect)subSelect.value=''
+  closeHelpModal()
+  disableSubtitleControls()
+  modes.disabled=true
   if(document.pictureInPictureElement===player){
    void document.exitPictureInPicture?.().catch(()=>{})
   }
@@ -1749,6 +1779,8 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   }
  }
  const openShortcutHelp=()=>{
+  if(disposed||revoked)return
+  if(helpDlg?.open){helpDlg.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true});return}
   const rows:[string,string][]=[
    ['Space / K','播放或暂停|Play / Pause|再生・一時停止'],
    ['← / →','后退或快进 5 秒|Seek −5 s / +5 s|5秒戻す・進める'],
@@ -1764,11 +1796,13 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    ['Shift + ← / → / PageUp / PageDown','切换上一个或下一个文件|Previous / next file|前・次のファイルへ移動'],
    ['?','打开本快捷键说明|Show this shortcuts guide|このショートカット一覧を表示']
   ]
-  const helpDlg=modal('播放器快捷键|Player keyboard shortcuts|プレーヤーショートカット',
+  const dlg=modal('播放器快捷键|Player keyboard shortcuts|プレーヤーショートカット',
    hint('快捷键仅在播放器弹窗内生效，不会干扰输入框、下拉菜单、中文/日文输入法选字或全局快捷键；焦点位于原生音视频控件内时，空格与方向键由浏览器原生控件直接响应。|Shortcuts work only inside the active player dialog and never interfere with form inputs, IME composition, or global shortcuts. When focus is inside native audio/video controls, Space and arrow keys are handled directly by the browser controls.|ショートカットはプレーヤーダイアログ内でのみ有効で、入力欄・日本語/中国語変換・グローバル操作を妨げません。ネイティブの音声・動画コントロールにフォーカスがある間は、スペースと矢印キーはブラウザ標準コントロールで直接操作されます。'),
    div(...rows.map(([k,desc])=>row(h('kbd','',k),h('span','wrap',t(desc)))))
   )
-  helpDlg.append(row(btn(closeText,()=>helpDlg.close(),'end outline')))
+  dlg.append(row(btn(closeText,()=>dlg.close(),'end outline')))
+  helpDlg=dlg
+  dlg.addEventListener('close',()=>{if(helpDlg===dlg)helpDlg=null},{once:true})
  }
  const speeds=[0.5,1,1.5,2]
  const stepSpeed=(dir:-1|1)=>{
@@ -1790,10 +1824,10 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   if(disposed||revoked||!dialog||!body.contains(player))return
   const openDialogs=document.querySelectorAll('dialog[open]')
   if(openDialogs[openDialogs.length-1]!==dialog)return
-  if(e.isComposing||e.keyCode===229)return
+  if(playerIme?.guard(e)||e.isComposing||e.keyCode===229)return
   if(e.ctrlKey||e.metaKey||e.altKey)return
   const el=e.target instanceof Element?e.target:null
-  if(el?.closest('input,textarea,select,[contenteditable="true"]'))return
+  if(el?.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"])'))return
   const onControl=Boolean(el?.closest('button,a,summary'))
   if(onControl&&(e.key===' '||e.key==='Enter'))return
   const onMedia=Boolean(el?.closest('audio,video'))
@@ -1802,6 +1836,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   const lower=e.key.toLowerCase()
   if(!e.shiftKey&&(e.key===' '||lower==='k')){
    e.preventDefault()
+   if(e.repeat)return
    if(player.paused){void player.play().catch(()=>{});announce(t('继续播放|Playing|再生中'))}
    else{player.pause();announce(t('已暂停|Paused|一時停止'))}
   }else if(!e.shiftKey&&e.key==='ArrowLeft'){
@@ -1825,6 +1860,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    announce(`${t('音量|Volume|音量')} ${Math.round(nextVol*100)}%`)
   }else if(!e.shiftKey&&lower==='m'){
    e.preventDefault()
+   if(e.repeat)return
    player.muted=!player.muted
    announce(t(player.muted?'已静音|Muted|ミュート':'已取消静音|Unmuted|ミュート解除'))
   }else if(e.key==='<'||(e.key===','&&e.shiftKey)){
@@ -1833,13 +1869,21 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    e.preventDefault();stepSpeed(1)
   }else if(!e.shiftKey&&lower==='f'&&kind==='video'){
    e.preventDefault()
+   if(e.repeat)return
    if(document.fullscreenElement){void document.exitFullscreen().catch(()=>{})}
    else{void player.requestFullscreen?.().catch(()=>{})}
   }else if(!e.shiftKey&&lower==='p'&&canPiP()){
-   e.preventDefault();togglePiP()
+   e.preventDefault()
+   if(e.repeat)return
+   togglePiP()
   }else if(!e.shiftKey&&lower==='c'&&kind==='video'){
    e.preventDefault()
-   if(!subSelect||!subItems.length){
+   if(e.repeat)return
+   if(subListCtrl){
+    announce(t('正在加载字幕列表…|Loading subtitles…|字幕一覧を読み込み中…'))
+    return
+   }
+   if(!subSelect||subSelect.disabled||!subItems.length){
     announce(t('当前目录无匹配的同名字幕|No matching external subtitles|同名の外部字幕はありません'))
     return
    }
@@ -1849,7 +1893,9 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    subSelect.value=nextId
    void loadSubtitle(nextId)
   }else if(e.key==='?'){
-   e.preventDefault();openShortcutHelp()
+   e.preventDefault()
+   if(e.repeat)return
+   openShortcutHelp()
   }
  }
  if(dialog)dialog.addEventListener('keydown',onPlayerKeyDown)
@@ -1874,8 +1920,10 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   abortPending()
   pendingRestoreTime=0
   closeInfoModal()
-  subListCtrl?.abort();subListCtrl=null
-  clearSubtitle()
+  closeHelpModal()
+  disableSubtitleControls()
+  modes.disabled=true
+  dialogKeyCtrl.abort()
   if(dialog){
    dialog.removeEventListener('keydown',onPlayerKeyDown)
    dialog.removeEventListener('close',onDialogClose)
@@ -2013,10 +2061,11 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  }
  if(kind==='video'){
   if(canPiP())tools.append(btn('画中画|PiP|ピクチャインピクチャ',togglePiP,'outline','切换画中画（P）|Toggle Picture-in-Picture (P)|ピクチャインピクチャ切替（P）'))
+  const myListSeq=++subListSeq
   const listCtrl=new AbortController()
   subListCtrl=listCtrl
   void api<{items?:SubtitleTrackItem[]}>(src('subtitles').slice(base.length),'GET',undefined,listCtrl.signal).then(res=>{
-   if(disposed||revoked||subListCtrl!==listCtrl||listCtrl.signal.aborted)return
+   if(disposed||revoked||myListSeq!==subListSeq||subListCtrl!==listCtrl||listCtrl.signal.aborted)return
    const items=Array.isArray(res?.items)?res.items:[]
    if(!items.length)return
    subItems=items
@@ -2033,7 +2082,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    subSelect=sel
    tools.append(sel)
   }).catch(e=>{
-   if(disposed||subListCtrl!==listCtrl||listCtrl.signal.aborted)return
+   if(disposed||myListSeq!==subListSeq||subListCtrl!==listCtrl||listCtrl.signal.aborted)return
    if(isSubtitleAuthLoss(e))stopOnAuthLoss(e)
   }).finally(()=>{if(subListCtrl===listCtrl)subListCtrl=null})
  }
