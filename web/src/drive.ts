@@ -1516,11 +1516,20 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     rowEl=entryRow(entryId)
    }
   }
-  const selector=kind==='check'?'input[name="selected"]':kind==='more'?'[data-row-action]':'.filename'
+  const effectiveKind=kind==='check'&&isMobile()&&!isSelecting()?'name':kind
+  const selector=effectiveKind==='check'?'input[name="selected"]':effectiveKind==='more'?'[data-row-action]':'.filename'
   const targetEl=rowEl?.querySelector<HTMLElement>(selector)||table.querySelector<HTMLElement>('.filename')||filter
   targetEl?.focus(preventScroll?{preventScroll:true}:undefined)
  }
  const announce=(text:string)=>{live.textContent='';queueMicrotask(()=>{live.textContent=text})}
+ const announceItemSelection=(x:Entry,picked:boolean)=>{
+  const l=lang()
+  announce(l==='en'
+   ?`${picked?'Selected':'Deselected'} ${x.name}, ${selected.size} selected`
+   :l==='ja'
+    ?`${x.name} ${picked?'を選択しました':'の選択を解除しました'}（計 ${selected.size} 件選択中）`
+    :`${picked?'已选中':'已取消选择'} ${x.name}，共 ${selected.size} 项已选`)
+ }
  const enterSelectBtn=btn('多选|Select|選択',()=>{
   if(!visible.length)return
   selGen++
@@ -1536,17 +1545,23 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   selectMode=false;selected.clear();multiOriginId=''
   announce(t('已退出多选|Exited selection|選択を終了しました'))
   draw()
-  if(hadExplicit&&enterSelectBtn.isConnected&&!enterSelectBtn.hidden){enterSelectBtn.focus({preventScroll:true});return}
-  if(targetId)focusEntry(targetId,'name',true)
-  else if(enterSelectBtn.isConnected&&!enterSelectBtn.hidden)enterSelectBtn.focus({preventScroll:true})
+  if(hadExplicit&&enterSelectBtn.isConnected&&!enterSelectBtn.hidden&&!enterSelectBtn.disabled){enterSelectBtn.focus({preventScroll:true});return}
+  if(targetId&&visible.some(y=>y.id===targetId)){
+   focusEntry(targetId,'name',true)
+   entryRow(targetId)?.scrollIntoView({block:'nearest'})
+   return
+  }
+  if(enterSelectBtn.isConnected&&!enterSelectBtn.hidden&&!enterSelectBtn.disabled){enterSelectBtn.focus({preventScroll:true});return}
+  if(filter.isConnected)filter.focus({preventScroll:true})
  }
  const toggleSelection=(x:Entry,i:number,focusKind:'name'|'check'='name')=>{
   selGen++
-  if(selected.has(x))selected.delete(x)
-  else{if(!selected.size)multiOriginId=x.id;selected.add(x)}
+  const picked=!selected.has(x)
+  if(picked){if(!selected.size)multiOriginId=x.id;selected.add(x)}
+  else selected.delete(x)
   focus=x;anchor=i
   if(!selected.size&&!selectMode){exitMultiSelect(x.id);return}
-  announce(selected.size+' '+t('项已选|selected|件選択中'))
+  announceItemSelection(x,picked)
   draw()
   focusEntry(x.id,focusKind,true)
  }
@@ -2994,8 +3009,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   confirmBtn.focus({preventScroll:true})
  }
  const buildEntryRow=(x:Entry,i:number,shown:string[],selecting:boolean,target:Entry|undefined)=>{
-  const isSelected=selected.has(x),isCurrent=target===x,mobilePicking=selecting&&(isMobile()||touchMode)
-  const cb=input('selected','checkbox',isSelected);cb.setAttribute('aria-label',t('选择|Select|選択')+' '+x.name)
+  const isSelected=selected.has(x),isCurrent=target===x,tapPicking=selectMode||(selecting&&(isMobile()||touchMode))
+  const kindPrefix=x.kind==='folder'?t('文件夹|Folder|フォルダ')+' ':''
+  const cb=input('selected','checkbox',isSelected);cb.setAttribute('aria-label',t('选择|Select|選択')+' '+kindPrefix+x.name)
   const cbWrap=wrapCheck(cb)
   const caption=page==='shared'
    ?[x.ownerName,permLabel(x.permission),date(x.sharedAt||x.updatedAt)].filter(Boolean).join(' · ')
@@ -3007,12 +3023,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const unavailFile=isUnavailFile(x)
   const unavailBadge=unavailFile?h('span','stateTag bad poolTag','! '+t(unavailLabel)):null
   const name=btn('',()=>{
-   if(isSelecting()&&(isMobile()||touchMode)){toggleSelection(x,i,'name');return}
+   if((isSelecting()&&(isMobile()||touchMode))||selectMode){toggleSelection(x,i,'name');return}
    open(x)
   },'filename');name.title=[x.name,unavailFile?t(unavailLabel):'',loc,shNote?t('附言：|Note: |メモ：')+shNote:'',delPhrase].filter(Boolean).join(' — ')
-  if(mobilePicking){
+  if(tapPicking){
    name.setAttribute('aria-pressed',isSelected?'true':'false')
-   name.setAttribute('aria-label',x.name+(unavailFile?' · '+t(unavailLabel):'')+(loc?' · '+loc:'')+(shNote?' · '+t('附言：|Note: |メモ：')+shNote:'')+(delPhrase?' · '+delPhrase:'')+' · '+t(isSelected?'已选中，点按取消选择|Selected, tap to deselect|選択中、タップで解除':'未选中，点按选择|Not selected, tap to select|未選択、タップで選択'))
+   name.setAttribute('aria-label',kindPrefix+x.name+(unavailFile?' · '+t(unavailLabel):'')+(loc?' · '+loc:'')+(shNote?' · '+t('附言：|Note: |メモ：')+shNote:'')+(delPhrase?' · '+delPhrase:'')+' · '+t(isSelected?'已选中，点按取消选择|Selected, tap to deselect|選択中、タップで解除':'未选中，点按选择|Not selected, tap to select|未選択、タップで選択'))
   }
   const pathMeta=loc?h('small','muted ellipsis entryPath',h('span','srOnly',t('位置：|Location: |場所：')),loc):null
   const noteMeta=shNote?h('small','muted ellipsis shareNoteLine',t('附言：|Note: |メモ：')+shNote):null
@@ -3020,7 +3036,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const mobDel=delPhrase?h('span','sharedMark trashDeleterMob',delPhrase):null
   const mobileMeta=h('small','mobile muted',isSelected?h('span','selectChip','✓ '+t('已选|Selected|選択中')):null,mobDel,caption)
   const nameLine=(shBadge||unavailBadge)?h('span','nameLine',h('span','ellipsis',(x.favorite?'★ ':'')+x.name),unavailBadge,shBadge):h('span','ellipsis',(x.favorite?'★ ':'')+x.name)
-  const srSelected=isSelected&&!mobilePicking?h('span','srOnly',' · '+t('已选中|Selected|選択中')):null
+  const srSelected=isSelected&&!tapPicking?h('span','srOnly',' · '+t('已选中|Selected|選択中')):null
   name.append(nameLine,...(srSelected?[srSelected]:[]),...(pathMeta?[pathMeta]:[]),...(noteMeta?[noteMeta]:[]),...(gridDeleter?[gridDeleter]:[]),mobileMeta)
   const moreBtn=btn('•••',()=>menu(x,moreBtn),'icon rowAction',detail)
   moreBtn.dataset.rowAction='1'
@@ -3046,9 +3062,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     const pid=pressPointerId;pressPointerId=null
     if(pressEl){pressEl.classList.remove('pressing');pressEl=null}
     longPressPointerId=pid;longPressId=x.id
+    selGen++
     if(!selected.size)multiOriginId=x.id
     selected.add(x);focus=x;anchor=i
-    announce(selected.size+' '+t('项已选|selected|件選択中'))
+    announceItemSelection(x,true)
     draw()
     focusEntry(x.id,'name',true)
    },480)
@@ -3066,7 +3083,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   el.ondblclick=e=>{
    if(e.target instanceof Element&&e.target.closest('[data-row-action],.rowCheck,input'))return
-   if(isMobile()||touchMode)return
+   if(isMobile()||touchMode||selectMode)return
    open(x)
   }
   if(home&&!isReadOnlyDir()&&canModify(x)){
@@ -3278,7 +3295,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    renderState.heading?.querySelector<HTMLElement>('input[name="all"]')?.focus({preventScroll:true})
   }else if(keepId){
    const kept=entryRow(keepId)
-   const sel=keepKind==='check'?'input[name="selected"]':keepKind==='more'?'[data-row-action]':'.filename'
+   const effectiveKeepKind=keepKind==='check'&&isMobile()&&!isSelecting()?'name':keepKind
+   const sel=effectiveKeepKind==='check'?'input[name="selected"]':effectiveKeepKind==='more'?'[data-row-action]':'.filename'
    kept?.querySelector<HTMLElement>(sel)?.focus({preventScroll:true})
   }
  }
@@ -5085,7 +5103,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  const xs=selected.size?[...selected]:rowIdx>=0?[visible[rowIdx]]:focus?[focus]:[]
  if(!xs.length)return
- if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='Enter'&&!elTarget?.closest('button,input')){e.preventDefault();open(xs[0]);return}
+ if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='Enter'&&!elTarget?.closest('button,input')){e.preventDefault();if(selectMode&&rowIdx>=0)toggleSelection(visible[rowIdx],rowIdx,'check');else open(xs[0]);return}
  const favShortcut=!e.ctrlKey&&!e.metaKey&&!e.altKey&&(e.key==='s'||e.key==='S')
  const label=!e.ctrlKey&&!e.metaKey&&!e.altKey?({F2:rename,Delete:trash?purge:remove} as Data)[e.key]:undefined
  if(favShortcut||label){
