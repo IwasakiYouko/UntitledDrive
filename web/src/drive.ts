@@ -514,12 +514,12 @@ function destination(items:Entry[],action:string,label:string,opener?:HTMLElemen
  let curKey='',curFolderEntries:Entry[]=[],curNextCursor='',curHasMoreFolders=false,loadingMoreFolders=false,moreFoldersErr=''
  let curTargetReadOnly=false,curTargetLabel='',curTargetOwnerId='',curCrumbs:Entry[]=[]
  d.addEventListener('close',()=>{browseGen++;browseCtrl?.abort();browseCtrl=null})
- const renderDestBox=()=>{
+ const renderDestBox=(focusKind?:'nav'|'pager')=>{
   const inSharedList=curKey===SHARED_PICKER_ROOT
   const isCrossOwnerTarget=isCopy&&!inSharedList&&Boolean(curTargetOwnerId)&&items.some(y=>Boolean(y.ownerId)&&y.ownerId!==curTargetOwnerId)
   const makeRootTab=(lbl:string,target:string)=>{
    const on=activeRoot===target
-   const b=btn(lbl,()=>{activeRoot=target;void browse(target,false)},on?'primary':'outline')
+   const b=btn(lbl,()=>{activeRoot=target;void browse(target,false,'nav')},on?'primary':'outline')
    b.setAttribute('aria-pressed',String(on))
    return b
   }
@@ -529,12 +529,12 @@ function destination(items:Entry[],action:string,label:string,opener?:HTMLElemen
    ...(canCopyToCurrentShare?[makeRootTab('当前共享目录|Current shared folder|現在の共有フォルダ',shareRoot)]:[])
   )]:[]
   const rootNav=isSharedMove
-   ?[hint('仅限当前共享目录范围内移动（不可混入个人目录）|Move is restricted to this shared folder scope|移動先はこの共有フォルダ内に限定されます'),...curCrumbs.map((x,idx)=>btn((idx?'› ':'')+x.name,()=>void browse(x.id,false)))]
+   ?[hint('仅限当前共享目录范围内移动（不可混入个人目录）|Move is restricted to this shared folder scope|移動先はこの共有フォルダ内に限定されます'),...curCrumbs.map((x,idx)=>btn((idx?'› ':'')+x.name,()=>void browse(x.id,false,'nav')))]
    :[...rootTabs,...(inSharedList
      ?[hint('请选择一个具有读写权限的共享文件夹作为复制目标。|Choose a writable shared folder as the copy destination.|コピー先となる書き込み可能な共有フォルダを選択してください。')]
      :activeRoot===''
-      ?[btn(views.files,()=>void browse('',false)),...curCrumbs.map(x=>btn('› '+x.name,()=>void browse(x.id,false)))]
-      :[...(activeRoot===SHARED_PICKER_ROOT?[btn('与我共享|Shared with me|共有された項目',()=>void browse(SHARED_PICKER_ROOT,false))]:[]),...curCrumbs.map((x,idx)=>btn(((idx||activeRoot===SHARED_PICKER_ROOT)?'› ':'')+x.name,()=>void browse(x.id,false)))])]
+      ?[btn(views.files,()=>void browse('',false,'nav')),...curCrumbs.map(x=>btn('› '+x.name,()=>void browse(x.id,false,'nav')))]
+      :[...(activeRoot===SHARED_PICKER_ROOT?[btn('与我共享|Shared with me|共有された項目',()=>void browse(SHARED_PICKER_ROOT,false,'nav'))]:[]),...curCrumbs.map((x,idx)=>btn(((idx||activeRoot===SHARED_PICKER_ROOT)?'› ':'')+x.name,()=>void browse(x.id,false,'nav')))])]
   const confirmBtn=btn(label,async()=>{
    if(inSharedList)return
    const conflictMode=conflictSelect.value||'rename'
@@ -544,15 +544,18 @@ function destination(items:Entry[],action:string,label:string,opener?:HTMLElemen
   },'primary')
   if(curTargetReadOnly||inSharedList)confirmBtn.disabled=true
   let pagerNode:HTMLElement|null=null
+  let pagerBtn:HTMLButtonElement|null=null
   if(loadingMoreFolders){
    pagerNode=h('div','row destPager',h('small','muted',t('正在加载更多文件夹…|Loading more folders…|さらにフォルダを読み込み中…')))
   }else if(moreFoldersErr){
    const errEl=h('small','error wrap',moreFoldersErr);errEl.role='alert'
-   pagerNode=h('div','row destPager',errEl,btn(retry,()=>void browse(curKey,true),'outline'))
+   pagerBtn=btn(retry,()=>void browse(curKey,true,'pager'),'outline')
+   pagerNode=h('div','row destPager',errEl,pagerBtn)
   }else if(curHasMoreFolders){
-   pagerNode=h('div','row destPager',btn('加载更多文件夹|Load more folders|さらにフォルダを読み込む',()=>void browse(curKey,true),'outline'))
+   pagerBtn=btn('加载更多文件夹|Load more folders|さらにフォルダを読み込む',()=>void browse(curKey,true,'pager'),'outline')
+   pagerNode=h('div','row destPager',pagerBtn)
   }
-  const folderBtns=curFolderEntries.filter(x=>x.kind==='folder'&&!items.some(y=>y.id===x.id)).map(x=>btn('▰ '+x.name+(x.ownerName?' · '+x.ownerName:''),()=>void browse(x.id,false),'outline'))
+  const folderBtns=curFolderEntries.filter(x=>x.kind==='folder'&&!items.some(y=>y.id===x.id)).map(x=>btn('▰ '+x.name+(x.ownerName?' · '+x.ownerName:''),()=>void browse(x.id,false,'nav'),'outline'))
   const kids:Node[]=[
    ...rootNav,
    ...(isCrossOwnerTarget?[hint('跨所有者复制将由后台执行物理复制并预占目标所有者配额，完成前会在目标目录显示「复制中」。|Cross-owner copy runs in the background as a physical copy, reserving destination owner quota and showing "Copying" until finished.|異なる所有者へのコピーはバックグラウンドで物理複製され、保存先所有者の容量を予約して完了まで「コピー中」と表示されます。')]:[]),
@@ -562,8 +565,13 @@ function destination(items:Entry[],action:string,label:string,opener?:HTMLElemen
    confirmBtn
   ]
   box.replaceChildren(...kids)
+  if(focusKind==='pager'){
+   ;(pagerBtn||(!confirmBtn.disabled?confirmBtn:folderBtns[folderBtns.length-1])||box.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
+  }else if(focusKind==='nav'){
+   ;(folderBtns[0]||(!confirmBtn.disabled?confirmBtn:null)||box.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
+  }
  }
- const browse=async(key:string,append=false):Promise<void>=>{
+ const browse=async(key:string,append=false,focusKind?:'nav'|'pager'|'retry'):Promise<void>=>{
   if(append&&(!curHasMoreFolders||!curNextCursor||loadingMoreFolders))return
   const gen=append?browseGen:++browseGen
   browseCtrl?.abort()
@@ -588,7 +596,7 @@ function destination(items:Entry[],action:string,label:string,opener?:HTMLElemen
     curHasMoreFolders=false
     curNextCursor=''
     loadingMoreFolders=false
-    renderDestBox()
+    renderDestBox(focusKind==='retry'?'nav':focusKind)
     return
    }
    const params:Record<string,string>={sort:'name',order:'asc',limit:String(FOLDER_PAGE_SIZE)}
@@ -610,17 +618,20 @@ function destination(items:Entry[],action:string,label:string,opener?:HTMLElemen
    curHasMoreFolders=Boolean(r.hasMore&&r.nextCursor&&last&&last.kind==='folder')
    curNextCursor=curHasMoreFolders?String(r.nextCursor):''
    loadingMoreFolders=false
-   renderDestBox()
+   renderDestBox(focusKind==='retry'?'nav':focusKind)
   }catch(e){
    if(gen!==browseGen||ctrl.signal.aborted||!d.open)return
    if(e instanceof DOMException&&e.name==='AbortError')return
    if(append){
     loadingMoreFolders=false
     moreFoldersErr=message(e)
-    renderDestBox()
+    renderDestBox(focusKind==='pager'?'pager':undefined)
     return
    }
-   box.replaceChildren(h('div','error',message(e)),btn(retry,()=>void browse(key,false)))
+   const errEl=h('div','error',message(e));errEl.role='alert'
+   const retryBtn=btn(retry,()=>void browse(key,false,'retry'))
+   box.replaceChildren(errEl,retryBtn)
+   if(focusKind==='retry'||focusKind==='nav')retryBtn.focus({preventScroll:true})
   }
  }
  void browse(activeRoot,false)
@@ -630,7 +641,7 @@ function openActivity(x:Entry){
  const dlg=modal(activityLabel,h('strong','wrap',x.name),listBox,moreBox)
  let nextBefore='',loaded=0,reqCtrl:AbortController|null=null
  dlg.addEventListener('close',()=>{reqCtrl?.abort();reqCtrl=null})
- const fetchPage=async(append:boolean)=>{
+ const fetchPage=async(append:boolean,fromUser=false)=>{
   reqCtrl?.abort()
   const ctrl=new AbortController()
   reqCtrl=ctrl
@@ -652,14 +663,26 @@ function openActivity(x:Entry){
     for(const item of rows)listBox.append(card(facts({action:item.action,actorName:item.actorName||item.actor||null,createdAt:item.createdAt})))
    }
    nextBefore=r.hasMore&&r.nextBefore?String(r.nextBefore):''
-   moreBox.replaceChildren(...(nextBefore?[btn('加载更多|Load more|さらに読み込む',()=>fetchPage(true),'outline')]:[]))
+   const moreBtn=nextBefore?btn('加载更多|Load more|さらに読み込む',()=>void fetchPage(true,true),'outline'):null
+   moreBox.replaceChildren(...(moreBtn?[moreBtn]:[]))
+   if(fromUser){
+    ;(moreBtn||dlg.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
+   }
   }catch(e){
    if(ctrl.signal.aborted||!dlg.open||(e instanceof DOMException&&e.name==='AbortError'))return
-   if(!loaded)listBox.replaceChildren(h('div','error',message(e)),btn(retry,()=>fetchPage(false)))
-   else moreBox.replaceChildren(h('div','error',message(e)),btn(retry,()=>fetchPage(true),'outline'))
+   const errEl=h('div','error',message(e));errEl.role='alert'
+   if(!loaded){
+    const retryBtn=btn(retry,()=>void fetchPage(false,true))
+    listBox.replaceChildren(errEl,retryBtn)
+    if(fromUser)retryBtn.focus({preventScroll:true})
+   }else{
+    const retryBtn=btn(retry,()=>void fetchPage(true,true),'outline')
+    moreBox.replaceChildren(errEl,retryBtn)
+    if(fromUser)retryBtn.focus({preventScroll:true})
+   }
   }
  }
- void fetchPage(false)
+ void fetchPage(false,false)
 }
 function trashMove(xs:Entry[]){
  return (async()=>{
@@ -788,7 +811,7 @@ function versions(x:Entry,opener?:HTMLElement|null,onChanged?:()=>void){
  dlBtn.setAttribute('aria-label',`${t(downloadText)} ${vLabel}`)
  const acts:HTMLButtonElement[]=[prevBtn,dlBtn]
  if(v.hash){
-  const cpBtn=btn('复制 SHA-256|Copy SHA-256|SHA-256 をコピー',()=>copyStrict(String(v.hash),'已复制 SHA-256|SHA-256 copied|SHA-256 をコピーしました'),'outline')
+  const cpBtn:HTMLButtonElement=btn('复制 SHA-256|Copy SHA-256|SHA-256 をコピー',()=>copyStrict(String(v.hash),'已复制 SHA-256|SHA-256 copied|SHA-256 をコピーしました',false,()=>{if(d.open&&cpBtn.isConnected)cpBtn.focus({preventScroll:true})}),'outline')
   cpBtn.setAttribute('aria-label',`${t('复制 SHA-256|Copy SHA-256|SHA-256 をコピー')} ${vLabel}`)
   acts.push(cpBtn)
  }
@@ -1426,10 +1449,13 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    shareStatus:shareTxt||null,
    linkStatus:linkTxt||null
   }
-  const hashBlock=hashVal?h('div','stack hashBox',
-   row(h('small','muted','SHA-256'),btn('复制|Copy|コピー',()=>copyStrict(hashVal,'已复制 SHA-256|SHA-256 copied|SHA-256 をコピーしました'),'outline end','复制文件 SHA-256 哈希|Copy file SHA-256 hash|ファイルの SHA-256 ハッシュをコピー')),
-   h('code','hashCode',hashVal)
-  ):null
+  const hashBlock=hashVal?(()=>{
+   const cpHashBtn:HTMLButtonElement=btn('复制|Copy|コピー',()=>copyStrict(hashVal,'已复制 SHA-256|SHA-256 copied|SHA-256 をコピーしました',false,()=>{if(cpHashBtn.isConnected)cpHashBtn.focus({preventScroll:true})}),'outline end','复制文件 SHA-256 哈希|Copy file SHA-256 hash|ファイルの SHA-256 ハッシュをコピー')
+   return h('div','stack hashBox',
+    row(h('small','muted','SHA-256'),cpHashBtn),
+    h('code','hashCode',hashVal)
+   )
+  })():null
   const reloadPane=()=>{detailCache.delete(key);detailLoadingKey='';loadDetail(target);renderPane()}
   const extraSections:HTMLElement[]=[]
   if(!trash&&isSharedTarget){
@@ -1789,11 +1815,24 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  renderRowsFn=renderVirtualRows
  let loadMorePageFn:(()=>Promise<void>)|null=null
+ let pendingPagerFocus=false
+ const restorePagerFocus=(btnEl?:HTMLButtonElement|null)=>{
+  if(!pendingPagerFocus)return
+  pendingPagerFocus=false
+  if(document.querySelector('dialog[open]'))return
+  const act=document.activeElement
+  if(act&&act!==document.body&&!pagerBar.contains(act))return
+  if(btnEl?.isConnected){btnEl.focus({preventScroll:true});return}
+  const lastRow=table.querySelector<HTMLElement>('.entry:last-of-type .filename')
+  if(lastRow?.isConnected){lastRow.focus({preventScroll:true});return}
+  if(filter.isConnected)filter.focus({preventScroll:true})
+ }
  const renderPager=()=>{
   if(isFilterTailActive()){
    if(!visible.length){
     pagerBar.hidden=true
     pagerBar.replaceChildren()
+    restorePagerFocus(null)
     return
    }
    if(isFilterTailPending()){
@@ -1807,7 +1846,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     pagerBar.hidden=false
     const e=h('span','error wrap',t('检索后续匹配项失败：|Failed to search remaining matches: |後続の一致検索に失敗しました：')+filterErr)
     e.role='alert'
-    pagerBar.replaceChildren(e,btn(retry,()=>void fetchFilterTailFn?.(filterChecked),'outline'))
+    const retryBtn=btn(retry,()=>{pendingPagerFocus=true;void fetchFilterTailFn?.(filterChecked)},'outline')
+    pagerBar.replaceChildren(e,retryBtn)
+    restorePagerFocus(retryBtn)
     return
    }
    if(filterHasMore&&filterCursor){
@@ -1818,16 +1859,20 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      :l==='ja'
       ?`${visible.length} 件の一致を表示中（このフォルダにさらに一致があります）。`
       :`已找到 ${visible.length} 个匹配项，目录后续分页还有更多匹配。`
-    pagerBar.replaceChildren(h('span','muted wrap',infoText),btn('加载更多匹配项|Load more matches|さらに一致を読み込む',()=>void fetchFilterTailFn?.(true),'outline'))
+    const moreBtn=btn('加载更多匹配项|Load more matches|さらに一致を読み込む',()=>{pendingPagerFocus=true;void fetchFilterTailFn?.(true)},'outline')
+    pagerBar.replaceChildren(h('span','muted wrap',infoText),moreBtn)
+    restorePagerFocus(moreBtn)
     return
    }
    pagerBar.hidden=true
    pagerBar.replaceChildren()
+   restorePagerFocus(null)
    return
   }
   if(!home||(!loadingMore&&!loadMoreErr&&!pageHasMore)){
    pagerBar.hidden=true
    pagerBar.replaceChildren()
+   restorePagerFocus(null)
    return
   }
   pagerBar.hidden=false
@@ -1840,7 +1885,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(loadMoreErr){
    const e=h('span','error wrap',t('加载更多失败：|Failed to load more: |追加読み込みに失敗しました：')+loadMoreErr)
    e.role='alert'
-   pagerBar.replaceChildren(e,btn(retry,()=>void loadMorePageFn?.(),'outline'))
+   const retryBtn=btn(retry,()=>{pendingPagerFocus=true;void loadMorePageFn?.()},'outline')
+   pagerBar.replaceChildren(e,retryBtn)
+   restorePagerFocus(retryBtn)
    return
   }
   const l=lang()
@@ -1849,7 +1896,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    :l==='ja'
     ?`${items.length} 件を読み込み済み（このフォルダにさらに項目があります）。`
     :`已加载 ${items.length} 项，目录还有更多内容。`
-  pagerBar.replaceChildren(h('span','muted wrap',infoText),btn('加载更多|Load more|さらに読み込む',()=>void loadMorePageFn?.(),'outline'))
+  const moreBtn=btn('加载更多|Load more|さらに読み込む',()=>{pendingPagerFocus=true;void loadMorePageFn?.()},'outline')
+  pagerBar.replaceChildren(h('span','muted wrap',infoText),moreBtn)
+  restorePagerFocus(moreBtn)
  }
  const maybePrefetch=()=>{
   if(!home||initialLoading||refreshInFlight||signal.aborted)return
@@ -2343,7 +2392,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
  }
  loadMorePageFn=loadMorePage
- const fetchFiles=async()=>{
+ const fetchFiles=async(fromRetry=false)=>{
   if(signal.aborted)return
   const gen=++listGen
   cancelRefreshTimers()
@@ -2374,6 +2423,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    let wantFocus=''
    try{wantFocus=sessionStorage.getItem('drive.focusFile')||'';if(wantFocus)sessionStorage.removeItem('drive.focusFile')}catch{}
    if(!wantFocus&&refocusEl&&refocusEl.isConnected)refocusEl.focus({preventScroll:true})
+   else if(!wantFocus&&fromRetry){
+    ;(table.querySelector<HTMLElement>('.entry .filename')||toolbar.querySelector<HTMLElement>('button:not(:disabled),a,input,select'))?.focus({preventScroll:true})
+   }
    if(wantFocus){
     const matched=visible.find(y=>y.id===wantFocus)
     if(matched){
@@ -2426,7 +2478,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen)return
    if(e instanceof DOMException&&e.name==='AbortError')return
    const navFallback=trash&&parent&&e instanceof ApiError&&(e.status===403||e.status===404)?[btn(views.shared,()=>go('shared'),'outline'),btn(labels.trash,()=>go('trash'),'outline')]:[]
-   area.replaceChildren(h('div','error',message(e)),row(btn(retry,()=>fetchFiles()),...navFallback))
+   const errEl=h('div','error',message(e));errEl.role='alert'
+   const retryBtn=btn(retry,()=>void fetchFiles(true))
+   area.replaceChildren(errEl,row(retryBtn,...navFallback))
+   if(fromRetry&&retryBtn.isConnected)retryBtn.focus({preventScroll:true})
   }finally{
    if(!settledPreAcks)flushAckEntries(preFetchAcks,false)
    if(fetchCtrl===ctrl){

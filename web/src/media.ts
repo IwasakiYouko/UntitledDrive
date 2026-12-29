@@ -7,7 +7,7 @@ import {
   h, div, row, card, btn, go, topErrorForm, input, select,
   field, itemField, img, title, hint, t, lang, state, toast, fail, message, load, modal, ask,
   copyStrict, facts, date, size, pref, prefs, labels, save, retry, back, closeText,
-  empty, done, userAvatar, category, downloadText, lazyChunk, isChunkLoadError, refreshPageLabel, stopMiniPlayers, type Action
+  empty, done, userAvatar, category, downloadText, lazyChunk, isChunkLoadError, refreshPageLabel, stopMiniPlayers, trackIme, type Action
 } from './ui'
 
 export {category, downloadText}
@@ -2282,7 +2282,10 @@ export function shares(signal?:AbortSignal){
    if(seq!==loadSeq||ctrl.signal.aborted||signal?.aborted)return
    batchBar.hidden=true
    createNotice.hidden=true
-   box.replaceChildren(h('div','error',message(e)),btn(retry,()=>void show(internal,true)))
+   const errEl=h('div','error',message(e));errEl.role='alert'
+   const retryBtn=btn(retry,()=>void show(internal,true))
+   box.replaceChildren(errEl,retryBtn)
+   if(manual&&retryBtn.isConnected)retryBtn.focus({preventScroll:true})
   }
  }
  filter.onchange=()=>{
@@ -2323,7 +2326,7 @@ export function publicView(token:string){
  let sortOrder:'asc'|'desc'='asc'
  let searchQuery=''
  const publicPrivacyNotice='访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。'
- const browse=async(parent='',nextStack?:string[]):Promise<void>=>{
+ const browse=async(parent='',nextStack?:string[],focusKind?:'heading'|'search'|'sort'|'retry'):Promise<void>=>{
   browseCtrl?.abort()
   const ctrl=new AbortController()
   browseCtrl=ctrl
@@ -2358,8 +2361,8 @@ export function publicView(token:string){
    metaLine.classList.add('wrap')
    const entries=all.map(x=>{
     const openBtn=btn((x.kind==='folder'?'▰ ':'')+x.name,()=>{
-     if(x.kind==='folder'){searchQuery='';void browse(x.id,[...stack,parent]);return}
-     preview(x,all.filter(y=>y.kind==='file'),key,r.previewOnly,()=>void browse(parent,[...stack]),offInfo,{
+     if(x.kind==='folder'){searchQuery='';void browse(x.id,[...stack,parent],'heading');return}
+     preview(x,all.filter(y=>y.kind==='file'),key,r.previewOnly,()=>void browse(parent,[...stack],'heading'),offInfo,{
       onExit:last=>{
        for(const el of box.querySelectorAll<HTMLButtonElement>('[data-pub-entry-id]')){
         if(el.dataset.pubEntryId===last.id){el.scrollIntoView({block:'nearest'});el.focus({preventScroll:true});return}
@@ -2370,37 +2373,44 @@ export function publicView(token:string){
     openBtn.dataset.pubEntryId=x.id
     const sizeTag=x.kind==='file'&&typeof x.size==='number'?h('small','muted',size(x.size)):null
     const pathTag=searchQuery&&x.path?h('small','muted wrap','/'+String(x.path)):null
-    return row(openBtn,sizeTag,pathTag,!r.previewOnly&&btn(downloadText,()=>x.kind==='folder'?void downloadFolderBundle(key+'/download'+query({fileId:x.id}),x.name+'.zip',x.name):download(base+key+'/download'+query({fileId:x.id}),x.name),'end outline',x.kind==='folder'?'打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）':''))
+    const dlBtn=!r.previewOnly?(()=>{
+     const b=btn(downloadText,()=>x.kind==='folder'?void downloadFolderBundle(key+'/download'+query({fileId:x.id}),x.name+'.zip',x.name):download(base+key+'/download'+query({fileId:x.id}),x.name),'end outline',x.kind==='folder'?'打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）':'')
+     b.setAttribute('aria-label',`${t(x.kind==='folder'?'打包下载|Download folder (.zip)|フォルダをZIPダウンロード':downloadText)}：${x.name}`)
+     return b
+    })():null
+    return row(openBtn,sizeTag,pathTag,dlBtn)
    })
    const goBack=()=>{
     searchQuery=''
     const prev=stack.length?stack[stack.length-1]:''
-    void browse(prev,stack.slice(0,-1))
+    void browse(prev,stack.slice(0,-1),'heading')
    }
    let folderTools:HTMLElement|null=null
+   let searchInputEl:HTMLInputElement|null=null
+   let sortBtnEl:HTMLButtonElement|null=null
    if(r.file.kind==='folder'){
     const searchEl=input('q','search',searchQuery)
     searchEl.placeholder=t('搜索当前链接内文件名…|Search files in this share…|この共有内のファイル名を検索…')
     searchEl.setAttribute('aria-label',searchEl.placeholder)
     searchEl.maxLength=100
-    let searchComposing=false
-    searchEl.addEventListener('compositionstart',()=>{searchComposing=true})
-    searchEl.addEventListener('compositionend',()=>{searchComposing=false})
+    searchInputEl=searchEl
+    const searchIme=trackIme(searchEl)
     const runSearch=()=>{
      searchQuery=searchEl.value.trim()
-     void browse(parent,[...stack])
+     void browse(parent,[...stack],'search')
     }
     searchEl.addEventListener('keydown',ev=>{
-     if(ev.key==='Enter'&&!searchComposing&&!ev.isComposing&&ev.keyCode!==229){ev.preventDefault();runSearch()}
+     if(ev.key==='Enter'&&!searchIme.guard(ev)){ev.preventDefault();runSearch()}
     })
     const sortBtn=btn(
      sortOrder==='asc'?'名称 A→Z|Name A→Z|名前 A→Z':'名称 Z→A|Name Z→A|名前 Z→A',
-     ()=>{sortOrder=sortOrder==='asc'?'desc':'asc';void browse(parent,[...stack])},
+     ()=>{sortOrder=sortOrder==='asc'?'desc':'asc';void browse(parent,[...stack],'sort')},
      'outline',
      '切换名称排序方向|Toggle name sort order|名前順を切替'
     )
+    sortBtnEl=sortBtn
     const searchBtn=btn('搜索|Search|検索',runSearch,'outline')
-    const clearSearchBtn=searchQuery?btn('清空|Clear|クリア',()=>{searchQuery='';void browse(parent,[...stack])},'outline'):null
+    const clearSearchBtn=searchQuery?btn('清空|Clear|クリア',()=>{searchQuery='';void browse(parent,[...stack],'heading')},'outline'):null
     const zipBtn=!r.previewOnly&&!searchQuery?btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>void downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）'):null
     folderTools=div(
      row(parent&&btn(back,goBack),sortBtn,zipBtn),
@@ -2409,7 +2419,12 @@ export function publicView(token:string){
    }else if(parent){
     folderTools=row(btn(back,goBack))
    }
-   box.replaceChildren(...[h('h2','wrap',r.file.name),metaLine,r.note&&renderNote(String(r.note)),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),officeNotice,folderTools,...(entries.length?entries:[hint(searchQuery?'当前分享内未找到匹配文件。|No matching files in this share.|この共有内に一致するファイルはありません。':empty)]),hint(publicPrivacyNotice)].filter((x):x is Node|string=>!!x))
+   const headingEl=h('h2','wrap',r.file.name)
+   headingEl.tabIndex=-1
+   box.replaceChildren(...[headingEl,metaLine,r.note&&renderNote(String(r.note)),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),officeNotice,folderTools,...(entries.length?entries:[hint(searchQuery?'当前分享内未找到匹配文件。|No matching files in this share.|この共有内に一致するファイルはありません。':empty)]),hint(publicPrivacyNotice)].filter((x):x is Node|string=>!!x))
+   if(focusKind==='search'&&searchInputEl?.isConnected)searchInputEl.focus({preventScroll:true})
+   else if(focusKind==='sort'&&sortBtnEl?.isConnected)sortBtnEl.focus({preventScroll:true})
+   else if(focusKind==='heading'||focusKind==='retry')headingEl.focus({preventScroll:true})
   }catch(e){
    if(seq!==browseSeq||ctrl.signal.aborted)return
    if(e instanceof ApiError&&e.code==='password_required'){
@@ -2421,7 +2436,7 @@ export function publicView(token:string){
      try{
       const {verified}=await lazyChunk(()=>import('./auth'))
       await verified('unlock',key+'/unlock',v)
-      await browse('',[])
+      await browse('',[],'heading')
      }catch(err){
       // LNK-04 / LNK-04.1: failure #20 activates the 15-min lock & notifies owner (still returns 403);
       // attempt #21 is the first request returning HTTP 423 share_locked, displaying wait minutes here.
@@ -2440,6 +2455,7 @@ export function publicView(token:string){
       throw err
      }
     },itemField('password','password','',true)),hint(publicPrivacyNotice))
+    box.querySelector<HTMLInputElement>('input[name="password"]')?.focus({preventScroll:true})
     return
    }
    if(e instanceof ApiError&&(e.status===410||e.status===404)){
@@ -2462,10 +2478,16 @@ export function publicView(token:string){
     const visual=state.site.mascot!==false
      ?img('/brand/yoko-full.webp','smallMascot')
      :(()=>{const ic=h('span','pubStateIcon',isExpired?'⏱':e.status===410?'✕':'?');ic.setAttribute('aria-hidden','true');return ic})()
-    box.replaceChildren(h('div','blank stack pubStateBox',visual,title(heading),hint(detailText)))
+    const stHeading=title(heading)
+    stHeading.tabIndex=-1
+    box.replaceChildren(h('div','blank stack pubStateBox',visual,stHeading,hint(detailText)))
+    if(focusKind)stHeading.focus({preventScroll:true})
     return
    }
-   box.replaceChildren(h('div','error',message(e)),btn(retry,()=>void browse(parent,nextStack)))
+   const errEl=h('div','error',message(e));errEl.role='alert'
+   const retryBtn=btn(retry,()=>void browse(parent,nextStack,'retry'))
+   box.replaceChildren(errEl,retryBtn)
+   if(focusKind==='retry'&&retryBtn.isConnected)retryBtn.focus({preventScroll:true})
   }finally{
    if(browseCtrl===ctrl)browseCtrl=null
   }
