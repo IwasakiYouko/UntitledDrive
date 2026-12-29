@@ -581,7 +581,7 @@ function isDirectUploadUncertain(e:unknown):boolean{
  if(e.status===503)return !e.code||e.code==='database'||e.code==='commit_uncertain'
  return false
 }
-function directUncertainText(cause:unknown):string{
+function directUncertainText(cause:unknown,waitSecOverride?:number):string{
  const l=lang()
  if(cause==='pagehide'){
   if(l==='en')return 'Outcome unknown: leaving the page interrupted this upload request, so the file may already be saved. Check the target folder first; manually uploading again may create a duplicate/conflict copy or use extra space.'
@@ -593,7 +593,7 @@ function directUncertainText(cause:unknown):string{
   if(l==='ja')return '結果不明：送信中の小容量ファイルアップロードを中断したため、ファイルはすでに保存されている可能性があります。先に保存先フォルダを確認してください。手動で再アップロードすると重複・競合コピーの作成や追加の容量消費につながる場合があります。'
   return '结果未知：中止进行中的小文件直传请求后，文件可能已保存到服务器。建议先查看目标目录确认；若手动重新上传，可能产生重复副本、冲突副本或额外占用空间。'
  }
- const waitSec=cause instanceof ApiError&&cause.retryAfterMs!==undefined&&cause.retryAfterMs>0?Math.ceil(cause.retryAfterMs/1000):0
+ const waitSec=waitSecOverride!==undefined?waitSecOverride:(cause instanceof ApiError&&cause.retryAfterMs!==undefined&&cause.retryAfterMs>0?Math.ceil(cause.retryAfterMs/1000):0)
  if(waitSec>0){
   if(l==='en')return `Outcome unknown: no valid response was received, so the file may already be saved. Check the target folder first; if not saved, wait ${waitSec}s before manually uploading again (re-uploading may create a duplicate/conflict copy or use extra space).`
   if(l==='ja')return `結果不明：サーバーから有効な応答を受信できず、ファイルはすでに保存されている可能性があります。先に保存先フォルダを確認し、未保存の場合は${waitSec}秒後に手動で再アップロードしてください（重複・競合コピーや追加の容量消費が発生する場合があります）。`
@@ -614,7 +614,7 @@ function directUncertainRestoredText(fromWait=false):string{
  if(l==='ja')return 'ネットワークが復旧しましたが、先ほどのアップロード結果は依然不明です（すでに保存済みの可能性があります）。先に保存先フォルダを確認し、未保存の場合のみ手動で「再アップロード」を押してください（重複や追加容量消費を防ぐため）。'
  return '网络已恢复，但此前上传结果仍未知（文件可能已保存）。建议先查看目标目录确认；如确未保存再手动点击“重新上传”，以免产生重复副本、冲突副本或额外占用空间。'
 }
-function cancelFailureText(e:unknown,fromConflict=false):string{
+function cancelFailureText(e:unknown,fromConflict=false,waitSecOverride?:number):string{
  if(e instanceof ApiError&&e.status===401){
   return t('登录状态已失效，请重新登录后再试。|Session expired. Sign in again and retry.|ログイン期限が切れました。再ログインしてください。')
  }
@@ -627,10 +627,10 @@ function cancelFailureText(e:unknown,fromConflict=false):string{
  if(fromConflict||(e instanceof ApiError&&e.status===409)){
   return t(unconfirmedCancelText)
  }
- if(e instanceof TypeError||isOffline()){
+ const waitSec=waitSecOverride!==undefined?waitSecOverride:(e instanceof ApiError&&e.retryAfterMs!==undefined&&e.retryAfterMs>0?Math.ceil(e.retryAfterMs/1000):0)
+ if(e instanceof TypeError||(isOffline()&&waitSec<=0)){
   return t('当前网络已断开或连接中断，已停止本地上传，但服务端尚未确认取消（可能仍占预留）；网络恢复后请点击「重试取消」或刷新未完成上传列表核实。|Network disconnected or interrupted. Local upload stopped, but the server has not confirmed cancellation yet (reservation may still be held). Click "Retry cancel" after reconnecting or refresh unfinished uploads to verify.|ネットワークが切断または中断されました。ローカル送信は停止しましたが、サーバー側の中止はまだ確認できていません（予約容量が残る場合があります）。復旧後に「中止を再試行」を押すか未完了アップロード一覧を更新して確認してください。')
  }
- const waitSec=e instanceof ApiError&&e.retryAfterMs!==undefined&&e.retryAfterMs>0?Math.ceil(e.retryAfterMs/1000):0
  if(waitSec>0){
   const l=lang()
   if(l==='en')return `Server is busy and could not confirm cancellation yet. Wait ${waitSec}s, then click "Retry cancel" or refresh to verify.`
@@ -848,7 +848,9 @@ export async function reconcilePendingUploadReceipts(
 }
 function retryWaitMs(e:unknown,attempt:number,notBefore:number):number{
  const base=1000*2**attempt
- const ra=e instanceof ApiError&&e.retryAfterMs!==undefined?e.retryAfterMs:0
+ const ra=e instanceof ApiError&&e.retryAfterMs!==undefined
+  ?(e.retryAfterUntil!==undefined?Math.max(0,e.retryAfterUntil-Date.now()):e.retryAfterMs)
+  :0
  const rem=Math.max(0,notBefore-Date.now())
  return Math.max(base,ra,rem)
 }
@@ -880,7 +882,7 @@ function waitRetryText(sec:number,step:number,e?:unknown):string{
  if(l==='ja')return `↻ 接続またはストレージが一時的に利用できません。${sec}秒後にサーバー位置を確認して再試行します（${step}/${maxRetries}）…`
  return `↻ 网络或存储暂时不可用，将在 ${sec} 秒后核对服务端进度并重试（${step}/${maxRetries}）…`
 }
-function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false):{text:string;kind:'expired'|'auth'|'capacity'|'conflict'|'transient'|'other'}{
+function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false,waitSecOverride?:number):{text:string;kind:'expired'|'auth'|'capacity'|'conflict'|'transient'|'other'}{
  if(e instanceof ApiError){
   if(e.status===410){
    return {
@@ -974,28 +976,49 @@ function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false):
    return {kind:'conflict',text:t('目标文件版本已被其他窗口或设备修改，请重试或选择保留两份/覆盖。|Target file version changed elsewhere. Retry or choose Keep both / Replace.|対象ファイルのバージョンが変更されています。再試行するか、両方残す／上書きを選択してください。')}
   }
   if(e.status===502||e.status===504||e.status===503||e.status===429||e.status===460){
-   const waitSec=e.retryAfterMs!==undefined&&e.retryAfterMs>0?Math.ceil(e.retryAfterMs/1000):0
+   const waitSec=waitSecOverride!==undefined?waitSecOverride:(e.retryAfterMs!==undefined&&e.retryAfterMs>0?Math.ceil(e.retryAfterMs/1000):0)
    if(e.status===503&&e.code==='pool_staging_full'){
     const l=lang()
+    const verifyFirst=hasSession&&maybeCompleted
+    const tail=hasSession
+     ?(verifyFirst
+      ?(l==='en'?' (final part may already be saved; "Verify & continue" checks the completion receipt first without re-uploading)'
+       :l==='ja'?'（最終パートは保存済みの可能性があります。「確認して続行」で完了レシートを先に確認し、再送信せず確定します）'
+       :'（最后一段可能已保存，届时“核实并继续”将先核对完成回执，已完成则直接确认不重复上传）')
+      :(l==='en'?' (your progress is kept and server offset will be checked first)'
+       :l==='ja'?'（アップロード済みの進捗は保持され、サーバー位置を確認して続行します）'
+       :'（已上传进度已保留，重试将先核对服务端进度）'))
+     :''
     const msg=waitSec>0
      ?(l==='en'
-      ?`The server is busy processing files. Retry after ${waitSec}s${hasSession?' (your progress is kept and server offset will be checked first)':''}.`
+      ?`The server is busy processing files. ${verifyFirst?'Verify & continue':'Retry'} after ${waitSec}s${tail}.`
       :l==='ja'
-       ?`サーバーが多くのファイルを処理しています。${waitSec}秒後に再試行してください${hasSession?'（アップロード済みの進捗は保持され、サーバー位置を確認して続行します）':''}。`
-       :`服务器正在处理较多文件，请在 ${waitSec} 秒后点击重试${hasSession?'（已上传进度已保留，重试将先核对服务端进度）':''}。`)
+       ?`サーバーが多くのファイルを処理しています。${waitSec}秒後に${verifyFirst?'「確認して続行」を押してください':'再試行してください'}${tail}。`
+       :`服务器正在处理较多文件，请在 ${waitSec} 秒后点击${verifyFirst?'“核实并继续”':'重试'}${tail}。`)
      :(l==='en'
-      ?`The server is busy processing files. Click Retry shortly${hasSession?' (your progress is kept and server offset will be checked first)':''}.`
+      ?`The server is busy processing files. Click ${verifyFirst?'"Verify & continue"':'Retry'} shortly${tail}.`
       :l==='ja'
-       ?`サーバーが多くのファイルを処理しています。しばらくしてから再試行してください${hasSession?'（アップロード済みの進捗は保持され、サーバー位置を確認して続行します）':''}。`
-       :`服务器正在处理较多文件，请稍后点击重试${hasSession?'（已上传进度已保留，重试将先核对服务端进度）':''}。`)
+       ?`サーバーが多くのファイルを処理しています。しばらくしてから${verifyFirst?'「確認して続行」を押してください':'再試行してください'}${tail}。`
+       :`服务器正在处理较多文件，请稍后点击${verifyFirst?'“核实并继续”':'重试'}${tail}。`)
     return {kind:'transient',text:msg}
    }
    if(waitSec>0){
-    const msg=lang()==='en'
-     ?`Server or storage is busy. Retry after ${waitSec}s${hasSession?' (if the session is still valid it will check server progress first)':''}.`
-     :lang()==='ja'
-      ?`サーバーまたはストレージが混み合っています。${waitSec}秒後に再試行してください${hasSession?'（セッションが有効であればサーバー位置を確認して続行を試みます）':''}。`
-      :`服务或存储暂时繁忙，请在 ${waitSec} 秒后尝试重试${hasSession?'（若会话仍有效将先核对服务端进度）':''}。`
+    const l=lang()
+    const verifyFirst=hasSession&&maybeCompleted
+    const tail=hasSession
+     ?(verifyFirst
+      ?(l==='en'?' (final part may already be saved; "Verify & continue" checks the completion receipt first without re-uploading)'
+       :l==='ja'?'（最終パートは保存済みの可能性があります。「確認して続行」で先に完了レシートを確認します）'
+       :'（最后一段可能已保存，届时“核实并继续”将先核对完成回执，不重复上传）')
+      :(l==='en'?' (if the session is still valid it will check server progress first)'
+       :l==='ja'?'（セッションが有効であればサーバー位置を確認して続行を試みます）'
+       :'（若会话仍有效将先核对服务端进度）'))
+     :''
+    const msg=l==='en'
+     ?`Server or storage is busy. ${verifyFirst?'Verify & continue':'Retry'} after ${waitSec}s${tail}.`
+     :l==='ja'
+      ?`サーバーまたはストレージが混み合っています。${waitSec}秒後に${verifyFirst?'「確認して続行」を押してください':'再試行してください'}${tail}。`
+      :`服务或存储暂时繁忙，请在 ${waitSec} 秒后${verifyFirst?'点击“核实并继续”':'尝试重试'}${tail}。`
     return {kind:'transient',text:msg}
    }
    if(e.status===503&&!e.code&&!maybeCompleted){
@@ -1304,7 +1327,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
       finish()
       return
      }
-     if(isOffline())return
+     if(fromOnline&&isOffline())return
      const wakeTarget=fromOnline?retryNotBefore:Math.max(waitUntil,retryNotBefore)
      if(wakeTarget<=Date.now()){
       finish()
@@ -1330,30 +1353,41 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   }
   const noteRetryAfter=(e:unknown)=>{
    if(e instanceof ApiError&&e.retryAfterMs!==undefined&&e.retryAfterMs>0){
-    retryNotBefore=Math.max(retryNotBefore,Date.now()+e.retryAfterMs)
+    const until=e.retryAfterUntil!==undefined?e.retryAfterUntil:Date.now()+e.retryAfterMs
+    retryNotBefore=Math.max(retryNotBefore,until)
    }
   }
-  const gateRetryButton=(b:HTMLButtonElement,seq:number,onReady?:()=>void,onTick?:(remSec:number)=>void)=>{
+  const currentRetryWaitSec=():number=>{
+   const rem=retryNotBefore-Date.now()
+   return rem>0?Math.max(1,Math.ceil(rem/1000)):0
+  }
+  const waitElapsedText=(isSessionReceiptCheck:boolean):string=>t(session
+   ?(isSessionReceiptCheck
+    ?'↻ 等待时间已到，可点击“核实并继续”先核对服务端完成回执（已完成则直接确认，不会重复上传）。|↻ Wait elapsed. Click "Verify & continue" to check the server completion receipt first (confirms without re-uploading if saved).|↻ 待機時間が経過しました。「確認して続行」で先に完了レシートを確認できます（保存済みなら再送信せず確定）。'
+    :'↻ 等待时间已到，可点击“重试”核对服务端进度并尝试继续上传。|↻ Wait elapsed. Click Retry to check server progress and try to continue.|↻ 待機時間が経過しました。「再試行」でサーバー位置を確認し続行を試みられます。')
+   :'↻ 等待时间已到，可点击“重试”。|↻ Wait elapsed. Click Retry.|↻ 待機時間が経過しました。「再試行」できます。')
+  const gateRetryButton=(b:HTMLButtonElement,seq:number,onReady?:()=>void,onTick?:(remSec:number)=>void):number=>{
    clearWaitTimer()
    const baseText=b.dataset.baseLabel||b.textContent||''
    const rem0=retryNotBefore-Date.now()
-   if(rem0<=0)return
+   if(rem0<=0)return 0
    const restoreLabel=()=>{if(baseText)b.textContent=baseText}
-   const step=(fromTimer:boolean)=>{
+   let syncFn:(()=>void)|null=null
+   const step=(fromTimer:boolean):number=>{
     if(waitTimer!==null){clearTimeout(waitTimer);waitTimer=null}
     if(!alive(seq)||running||cancelling||resolving||(fromTimer&&!b.isConnected)){
-     syncWaitGate=null
+     if(syncWaitGate===syncFn)syncWaitGate=null
      restoreLabel()
-     return
+     return 0
     }
     const rem=retryNotBefore-Date.now()
     if(rem<=0){
-     syncWaitGate=null
+     if(syncWaitGate===syncFn)syncWaitGate=null
      b.disabled=false
      restoreLabel()
      if(!isOffline())sawOffline=false
      onReady?.()
-     return
+     return 0
     }
     const remSec=Math.max(1,Math.ceil(rem/1000))
     b.disabled=true
@@ -1361,9 +1395,11 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     if(fromTimer)onTick?.(remSec)
     const nextDelay=Math.min(rem,(rem%1000)||1000)
     waitTimer=window.setTimeout(()=>step(true),Math.max(50,nextDelay))
+    return remSec
    }
-   syncWaitGate=()=>step(true)
-   step(false)
+   syncFn=()=>{step(true)}
+   syncWaitGate=syncFn
+   return step(false)
   }
 
   const replaceOps=(...nodes:HTMLElement[])=>{
@@ -1483,8 +1519,17 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    },{once:true})
   }
 
-  function renderRecoveryActions(seq:number,info:{kind:'expired'|'auth'|'capacity'|'conflict'|'transient'|'uncertain'|'other'},err:unknown,isSessionReceiptCheck=false){
+  function renderRecoveryActions(
+   seq:number,
+   info:{kind:'expired'|'auth'|'capacity'|'conflict'|'transient'|'uncertain'|'other'},
+   err:unknown,
+   isSessionReceiptCheck=false,
+   onWaitTick?:(remSec:number)=>void,
+   onWaitReady?:()=>void
+  ):number{
+   clearWaitTimer()
    const actions:HTMLElement[]=[]
+   let gatedSec=0
    if(info.kind==='uncertain'){
     actions.push(taskBtn('查看目标目录|Open target folder|保存先フォルダを開く',()=>{
      notifyUploadFilesAndSpaceChanged(owner?.id,targetParentId)
@@ -1506,17 +1551,18 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
      setOpsDisabled(true)
      return run()
     },info.kind==='uncertain'?'outline':'')
-    gateRetryButton(retryBtn,seq,()=>{
+    gatedSec=gateRetryButton(retryBtn,seq,()=>{
+     if(onWaitReady){
+      onWaitReady()
+      return
+     }
      if(info.kind==='uncertain'){
       setStatus('? '+directUncertainRestoredText(true),false,'polite',true)
       return
      }
-     setStatus(t(session
-      ?(isSessionReceiptCheck
-       ?'↻ 等待时间已到，可点击“核实并继续”先核对服务端完成回执（已完成则直接确认，不会重复上传）。|↻ Wait elapsed. Click "Verify & continue" to check the server completion receipt first (confirms without re-uploading if saved).|↻ 待機時間が経過しました。「確認して続行」で先に完了レシートを確認できます（保存済みなら再送信せず確定）。'
-       :'↻ 等待时间已到，可点击“重试”核对服务端进度并尝试继续上传。|↻ Wait elapsed. Click Retry to check server progress and try to continue.|↻ 待機時間が経過しました。「再試行」でサーバー位置を確認し続行を試みられます。')
-      :'↻ 等待时间已到，可点击“重试”。|↻ Wait elapsed. Click Retry.|↻ 待機時間が経過しました。「再試行」できます。'),false,'polite',isSessionReceiptCheck)
-    })
+     if(info.kind!=='transient')return
+     setStatus(waitElapsedText(isSessionReceiptCheck),false,'polite',isSessionReceiptCheck)
+    },onWaitTick)
     actions.push(retryBtn)
    }
    if(info.kind==='conflict'){
@@ -1565,11 +1611,21 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
          }
         }
         noteRetryAfter(res.error)
+        const waitSec=currentRetryWaitSec()
+        const hasCancelWait=waitSec>0&&!(res.error instanceof ApiError&&(res.error.status===401||res.error.status===403||isNonTransient503(res.error)||res.error.status===409))&&!(res.error instanceof TypeError)
         waitingOnline=isTransientRetryHint(res.error)
         sawOffline=isOffline()||res.error instanceof TypeError
-        setStatus('! '+res.message,true)
+        setStatus('! '+(hasCancelWait?cancelFailureText(res.error,!!res.fromConflict,waitSec):res.message),true)
         setTaskRowState(line,'error')
-        renderRecoveryActions(rSeq,{kind:'conflict'},res.error)
+        const gated=renderRecoveryActions(
+         rSeq,
+         {kind:'conflict'},
+         res.error,
+         false,
+         hasCancelWait?s=>setStatus('! '+cancelFailureText(res.error,!!res.fromConflict,s),true,'off'):undefined,
+         hasCancelWait?()=>setStatus('! '+cancelFailureText(res.error,!!res.fromConflict,0),true,'polite'):undefined
+        )
+        if(hasCancelWait&&gated===0)setStatus('! '+cancelFailureText(res.error,!!res.fromConflict,0),true,'polite')
         return
        }
        forget();session='';lastOffset=0
@@ -1590,18 +1646,21 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     actions.push(makeCancelBtn())
    }
    replaceOps(...actions)
+   return gatedSec
   }
 
-  function renderCancelPendingActions(seq:number,err:unknown){
+  function renderCancelPendingActions(seq:number,err:unknown,onWaitTick?:(remSec:number)=>void,notifyReady=true):number{
+   clearWaitTimer()
    if(err instanceof ApiError&&err.status===401){
     replaceOps()
-    return
+    return 0
    }
    const retryCancelBtn=taskBtn(retryCancelLabel,()=>{if(alive(seq)&&Date.now()>=retryNotBefore)return cancelTask(false)},'danger')
-   gateRetryButton(retryCancelBtn,seq,()=>{
+   const gatedSec=gateRetryButton(retryCancelBtn,seq,notifyReady?()=>{
     setStatus(t('↻ 等待时间已到，可点击「重试取消」向服务端确认取消并核实状态。|↻ Wait elapsed. Click "Retry cancel" to confirm cancellation with the server and verify status.|↻ 待機時間が経過しました。「中止を再試行」でサーバーへ中止を確認できます。'))
-   })
+   }:undefined,onWaitTick)
    replaceOps(retryCancelBtn)
+   return gatedSec
   }
 
   function cancelTask(silent=false):Promise<CancelUploadResult>{
@@ -1669,11 +1728,21 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     }
     retryNotBefore=0
     noteRetryAfter(res.error)
+    const waitSec=currentRetryWaitSec()
+    const hasCancelWait=waitSec>0&&!(res.error instanceof ApiError&&(res.error.status===401||res.error.status===403||isNonTransient503(res.error)||res.error.status===409))&&!(res.error instanceof TypeError)
     cancelWaitingOnline=isTransientRetryHint(res.error)||isOffline()
     sawOffline=isOffline()||res.error instanceof TypeError
-    setStatus('! '+res.message,true)
+    setStatus('! '+(hasCancelWait?cancelFailureText(res.error,!!res.fromConflict,waitSec):res.message),true)
     setTaskRowState(line,'cancel_pending')
-    renderCancelPendingActions(cSeq,res.error)
+    const gated=renderCancelPendingActions(
+     cSeq,
+     res.error,
+     hasCancelWait?s=>setStatus('! '+cancelFailureText(res.error,!!res.fromConflict,s),true,'off'):undefined,
+     hasCancelWait
+    )
+    if(hasCancelWait&&gated===0){
+     setStatus(t('↻ 等待时间已到，可点击「重试取消」向服务端确认取消并核实状态。|↻ Wait elapsed. Click "Retry cancel" to confirm cancellation with the server and verify status.|↻ 待機時間が経過しました。「中止を再試行」でサーバーへ中止を確認できます。'))
+    }
     return res
    })()
    cancelPromise=work
@@ -1691,7 +1760,8 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     sawOffline=true
     onlinePrompted=false
     if(cancelPending)cancelWaitingOnline=true
-    if(running&&waitingForNetwork&&wakeWaiter)wakeWaiter(false)
+    if(running&&wakeWaiter)wakeWaiter(false)
+    else if(!running)syncWaitGate?.()
     return
    }
    if(running){
@@ -1801,9 +1871,17 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     }
     if(e instanceof ApiError&&e.retryAfterMs!==undefined&&e.retryAfterMs>0){
      noteRetryAfter(e)
-     const info=describeUploadError(e,true,wasSessionUncertain)
+     const waitSec=currentRetryWaitSec()
+     const info=describeUploadError(e,true,wasSessionUncertain,waitSec)
      setStatus((wasSessionUncertain?'? ':'! ')+info.text,!wasSessionUncertain,'polite',wasSessionUncertain)
-     renderRecoveryActions(probeSeq,info,e,wasSessionUncertain)
+     const onWaitTick=info.kind==='transient'
+      ?(s:number)=>{
+        const next=describeUploadError(e,true,wasSessionUncertain,s)
+        setStatus((wasSessionUncertain?'? ':'! ')+next.text,!wasSessionUncertain,'off',wasSessionUncertain)
+       }
+      :undefined
+     const gated=renderRecoveryActions(probeSeq,info,e,wasSessionUncertain,onWaitTick)
+     if(waitSec>0&&gated===0&&info.kind==='transient')setStatus(waitElapsedText(wasSessionUncertain),false,'polite',wasSessionUncertain)
     }
    })
   }
@@ -1910,11 +1988,8 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     const pct=file.size>0?Math.floor((lastOffset/file.size)*100)+'% · ':''
     const pausedText='⏸ '+t('已暂停|Paused|一時停止')+' · '+pct+size(file.size)
     const resumeBtn=taskBtn('继续|Resume|再開',()=>{if(alive(pauseSeq)&&Date.now()>=retryNotBefore)return run()})
-    const remSec=Math.ceil((retryNotBefore-Date.now())/1000)
-    if(remSec>0){
-     setStatus(pausedText+' · '+pausedWaitSuffix(remSec))
-     gateRetryButton(resumeBtn,pauseSeq,()=>setStatus(pausedText),s=>setStatus(pausedText+' · '+pausedWaitSuffix(s),false,'off'))
-    }else setStatus(pausedText)
+    const gatedSec=gateRetryButton(resumeBtn,pauseSeq,()=>setStatus(pausedText),s=>setStatus(pausedText+' · '+pausedWaitSuffix(s),false,'off'))
+    setStatus(gatedSec>0?pausedText+' · '+pausedWaitSuffix(gatedSec):pausedText)
     setTaskRowState(line,'paused')
     replaceOps(resumeBtn,makeCancelBtn())
    })
@@ -2338,14 +2413,17 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
       directUncertainNeedsRefresh=false
       notifyUploadFilesAndSpaceChanged(owner?.id,targetParentId)
      }
-     setStatus('? '+directUncertainText(e),false,'assertive',true)
+     const waitSec=currentRetryWaitSec()
+     setStatus('? '+directUncertainText(e,waitSec),false,'assertive',true)
      setTaskRowState(line,'uncertain')
-     renderRecoveryActions(seq,{kind:'uncertain'},e)
+     const gated=renderRecoveryActions(seq,{kind:'uncertain'},e,false,waitSec>0?s=>setStatus('? '+directUncertainText(e,s),false,'off',true):undefined)
+     if(waitSec>0&&gated===0)setStatus('? '+directUncertainRestoredText(true),false,'polite',true)
      return
     }
     directUncertain=false
     directUncertainNeedsRefresh=false
-    const info=describeUploadError(e,!!session,maybeCompleted)
+    const waitSec=currentRetryWaitSec()
+    const info=describeUploadError(e,!!session,maybeCompleted,waitSec)
     waitingOnline=info.kind==='transient'
     onlinePrompted=false
     sawOffline=isOffline()||e instanceof TypeError
@@ -2353,7 +2431,14 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     sessionUncertain=isSessionUncertain
     setStatus((isSessionUncertain?'? ':'! ')+info.text,!isSessionUncertain,'assertive',isSessionUncertain)
     setTaskRowState(line,isSessionUncertain?'uncertain':'error')
-    renderRecoveryActions(seq,info,e,isSessionUncertain)
+    const onWaitTick=info.kind==='transient'
+     ?(s:number)=>{
+       const next=describeUploadError(e,!!session,isSessionUncertain,s)
+       setStatus((isSessionUncertain?'? ':'! ')+next.text,!isSessionUncertain,'off',isSessionUncertain)
+      }
+     :undefined
+    const gated=renderRecoveryActions(seq,info,e,isSessionUncertain,onWaitTick)
+    if(waitSec>0&&gated===0&&info.kind==='transient')setStatus(waitElapsedText(isSessionUncertain),false,'polite',isSessionUncertain)
    }
   }
   return {

@@ -50,7 +50,10 @@ export const filePath=(key:string)=>'/files/'+id(key)
 function parseRetryAfter(raw:string|null):number|undefined{
   if(!raw)return undefined
   const s=raw.trim()
-  if(/^\d+$/.test(s))return Number(s)*1000
+  if(/^\d+$/.test(s)){
+    const ms=Number(s)*1000
+    return Number.isFinite(ms)?ms:undefined
+  }
   const at=Date.parse(s)
   if(Number.isFinite(at))return Math.max(0,at-Date.now())
   return undefined
@@ -61,13 +64,16 @@ export class ApiError extends Error {
   data:Data
   jobStatus?:string
   retryAfterMs?:number
+  retryAfterUntil?:number
   constructor(status:number,data:Data,retryAfter?:string|null){
     super(data.message||('HTTP '+status))
     this.status=status
     this.code=data.code
     this.data=data||{}
     if(data.code==='transcoding')this.jobStatus=data.status
-    this.retryAfterMs=parseRetryAfter(retryAfter??null)
+    const raMs=parseRetryAfter(retryAfter??null)
+    this.retryAfterMs=raMs
+    if(raMs!==undefined&&raMs>0)this.retryAfterUntil=Date.now()+raMs
   }
 }
 export async function response(path:string,method='GET',body?:unknown,headers:Record<string,string>={},signal?:AbortSignal){
