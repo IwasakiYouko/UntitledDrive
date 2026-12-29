@@ -749,7 +749,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  }else if(isTS||kind==='video'||kind==='audio'||kind==='pdf'||kind==='office'||kind==='text'||isZip){
   body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   void lazyChunk(()=>import('./readers')).then(({archiveView,documentView,mediaControls,param,textView})=>{
-   if(!d.open)return
+   if(!d.open||liveAccessLost||liveViewCtrl.signal.aborted)return
    body.replaceChildren()
    if(isTS){
     const modeTools=row()
@@ -816,6 +816,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      let playlistErr=''
      let stepGen=0
      const unavailableTracks=new Map<string,{reason:string;permanent:boolean}>()
+     const latestTrackVersions=new Map<string,string>()
      const trackTempUnavailMsg='该文件当前存储暂时不可用，无法播放；可稍后重试或切换其他曲目。|This track’s storage is temporarily unavailable. Retry later or switch to another track.|この曲の保存先が一時的に利用できません。後で再試行するか別の曲へ切り替えてください。'
      const trackGoneMsg='原文件已不存在、已移入回收站或共享访问权限已取消，无法继续播放。|This track no longer exists, was moved to Trash, or share access was revoked.|この曲は存在しないか、ゴミ箱へ移動または共有アクセス権が取り消されました。'
      const trackMissingInDirMsg='该曲目已不在当前目录中（可能已移动或删除）。|This track is no longer in this folder (it may have been moved or deleted).|この曲は現在のフォルダに見つかりません（移動または削除された可能性があります）。'
@@ -1042,7 +1043,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       return task
      }
      function onTrackEnded():void{
-      if(mediaCleaned||!player.isConnected)return
+      if(mediaCleaned||!player.isConnected||!player.ended)return
       if(playOrder==='loop-one'){
        try{player.currentTime=0}catch{}
        void player.play().catch(()=>{})
@@ -1125,6 +1126,19 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       clearLiveNotice()
       player.removeEventListener('ended',onTrackEnded)
       disposeMedia?.();disposeMedia=null
+      const prevTrack=cur
+      if(prevTrack&&prevTrack!==nextEntry){
+       const pendingPrevVer=latestTrackVersions.get(prevTrack.id)
+       if(pendingPrevVer){
+        prevTrack.versionId=pendingPrevVer
+        latestTrackVersions.delete(prevTrack.id)
+       }
+      }
+      const pendingNextVer=latestTrackVersions.get(nextEntry.id)
+      if(pendingNextVer&&!nextEntry.previewVersion){
+       nextEntry.versionId=pendingNextVer
+       latestTrackVersions.delete(nextEntry.id)
+      }
       const track=nextEntry
       cur=track
       const knownUnavail=unavailableTracks.get(track.id)
@@ -1268,13 +1282,25 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       for(const it of detail.items)byId.set(it.id,it)
       let changed=false
       let curWentUnavail=false
+      let curVersionDrifted=false
       for(const y of songs){
        const fresh=byId.get(y.id)
        if(fresh){
         if(fresh.name&&fresh.name!==y.name){y.name=fresh.name;changed=true}
         if(fresh.permission!==y.permission){y.permission=fresh.permission;changed=true}
         if(fresh.shareRootId!==y.shareRootId){y.shareRootId=fresh.shareRootId;changed=true}
-        if(fresh.versionId&&fresh.versionId!==y.versionId){y.versionId=fresh.versionId;changed=true}
+        if(fresh.versionId&&fresh.versionId!==y.versionId){
+         if(y===cur){
+          if(!isPinnedVersion){
+           latestTrackVersions.set(y.id,fresh.versionId)
+           curVersionDrifted=true
+          }
+         }else{
+          y.versionId=fresh.versionId
+          latestTrackVersions.delete(y.id)
+          changed=true
+         }
+        }
         const isUnavail=fresh.unavailable===true
         if(isUnavail!==Boolean(y.unavailable)){y.unavailable=isUnavail;changed=true}
         if(isUnavail){
@@ -1296,8 +1322,9 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       }
       if(curWentUnavail){
        markCurrentUnavailable(t(trackTempUnavailMsg),false,false)
-      }else if(changed){
-       syncTrackUI(false)
+      }else{
+       if(changed)syncTrackUI(false)
+       if(curVersionDrifted&&!liveAccessLost)void verifyCurrentAccess()
       }
      }
      window.addEventListener('folderlistupdated',onFolderListUpdated)
@@ -1704,7 +1731,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        }
       },'outline'))
       player.onended=()=>{
-       if(mediaCleaned||!d.open||!body.contains(player))return
+       if(mediaCleaned||!d.open||!body.contains(player)||!player.ended)return
        const openDialogs=document.querySelectorAll('dialog[open]')
        if(openDialogs[openDialogs.length-1]!==d)return
        if(songs.length>1){detachPubState();cleanupMedia();stepping=true;d.dataset.customFocus='1';d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key'})}
@@ -1718,7 +1745,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    else if(kind==='text')textView(body,tools,src('preview'),x.name,{previewOnly,isPublic:!!publicPath,onAuthLost,signal:liveViewCtrl.signal,...(isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:{})})
    else if(isZip)archiveView(body,src,{readOnly:!!publicPath||previewOnly,previewOnly,isPublic:!!publicPath,onAuthLost,signal:liveViewCtrl.signal})
   },e=>{
-   if(d.open){
+   if(d.open&&!liveAccessLost&&!liveViewCtrl.signal.aborted){
     const errEl=h('div','error',message(e))
     errEl.role='alert'
     const reloadBtn=btn(refreshPageLabel,()=>location.reload(),'primary')
