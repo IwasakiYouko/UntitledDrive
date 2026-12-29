@@ -2,7 +2,7 @@
 import {ApiError,localURL, api, post, patch, del, list, id, query, type Data} from './api'
 import {
   h, div, row, card, btn, link, go, topErrorForm, input, select, field,
-  itemField, title, hint, t, lang, state, toast, fail, load, modal, ask, confirmAssetAction, message,
+  itemField, title, hint, t, lang, state, toast, fail, load, modal, ask, confirmAssetAction, isUncertainResponse, message,
   copyStrict, trackIme, facts, date, size, pages, labels, statusName, closeText, save, remove, back, empty,
   retry, done, refresh, userAvatar, adminPages, normalizeLangCode, syncTheme, colors,
   saveProxyWarn, readProxyWarn, clearProxyWarn, hasSetupOutcomeHint, registerUnsavedGuard, confirmLeaveIfUnsaved,
@@ -3538,7 +3538,27 @@ function usersPanel(signal?:AbortSignal){
 }
 function mediaCacheCard(signal?:AbortSignal){
  const host=div()
- let lastResult=''
+ type CacheResultTone='ok'|'partial'|'uncertain'|'error'
+ let lastResult:{text:string;tone:CacheResultTone;kind:'clear'|'refresh'}|null=null
+ let lastUsage:Data|null=null
+ let usageGen=0
+ let fetchCtrl:AbortController|null=null
+ let clearing=false
+ signal?.addEventListener('abort',()=>{usageGen++;fetchCtrl?.abort();fetchCtrl=null},{once:true})
+ const optNonNeg=(n:unknown):number|null=>finiteNonNeg(n)?n:null
+ const optNonNegInt=(n:unknown):number|null=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=0?n:null
+ const fmtFiles=(n:number|null)=>n===null?t(unknownCap):`${n} ${t('个文件|files|件')}`
+ const fmtBin=(n:number|null)=>n===null?t(unknownCap):size(n)
+ const fmtDec=(n:number|null)=>n===null?t(unknownCap):formatDecimalSize(n)
+ const focusCacheControl=(key?:string|null)=>{
+  if(!key||signal?.aborted||!host.isConnected||document.querySelector('dialog[open]'))return
+  const act=document.activeElement instanceof HTMLElement?document.activeElement:null
+  if(act&&act!==document.body&&act.isConnected&&!host.contains(act))return
+  const target=host.querySelector<HTMLElement>(`[data-cache-action="${key}"]:not(:disabled)`)
+   ||host.querySelector<HTMLElement>('[data-cache-action="refresh"]:not(:disabled)')
+   ||host.querySelector<HTMLElement>('[data-cache-action="retry"]:not(:disabled)')
+  target?.focus({preventScroll:true})
+ }
  const catMeta:Array<{key:'thumbnail'|'office'|'media'|'hls'; label:string; note:string}>=[
   {
    key:'thumbnail',
@@ -3562,64 +3582,157 @@ function mediaCacheCard(signal?:AbortSignal){
   }
  ]
 
- const renderUsage=(usage:Data)=>{
-  const totalBytes=Number(usage.totalBytes||0)
-  const totalFiles=Number(usage.totalFiles||0)
-  const inUseBytes=Number(usage.inUseBytes||0)
-  const inUseFiles=Number(usage.inUseFiles||0)
-  const budget=typeof usage.budget==='number'&&Number.isFinite(usage.budget)?usage.budget:null
-  const triggerBytes=typeof usage.triggerBytes==='number'&&Number.isFinite(usage.triggerBytes)?usage.triggerBytes:null
+ const renderUsage=(usage:Data,restoreFocusKey?:string|null)=>{
+  const totalBytes=optNonNeg(usage.totalBytes)
+  const totalFiles=optNonNegInt(usage.totalFiles)
+  const inUseBytes=optNonNeg(usage.inUseBytes)
+  const inUseFiles=optNonNegInt(usage.inUseFiles)
+  const budget=optNonNeg(usage.budget)
+  const triggerBytes=optNonNeg(usage.triggerBytes)
   const overTrigger=usage.overTrigger===true
-  const overBudget=usage.overBudget===true||(budget!==null&&totalBytes>budget)
-  const buckets=(usage.buckets&&typeof usage.buckets==='object'?usage.buckets:{}) as Data
-  const cats=(usage.categories&&typeof usage.categories==='object'?usage.categories:{}) as Data
-  const activeTemp=Number(usage.activeTempCount||0)
-  const activeTempBytes=Number(usage.activeTempBytes||0)
-  const otherFiles=Number(usage.otherFiles||0)
-  const otherBytes=Number(usage.otherBytes||0)
+  const overBudget=usage.overBudget===true||(budget!==null&&totalBytes!==null&&totalBytes>budget)
+  const rawBuckets=usage.buckets&&typeof usage.buckets==='object'&&!Array.isArray(usage.buckets)?usage.buckets as Data:null
+  const rawCats=usage.categories&&typeof usage.categories==='object'&&!Array.isArray(usage.categories)?usage.categories as Data:null
+  const activeTemp=optNonNegInt(usage.activeTempCount)
+  const activeTempBytes=optNonNeg(usage.activeTempBytes)
+  const otherFiles=optNonNegInt(usage.otherFiles)
+  const otherBytes=optNonNeg(usage.otherBytes)
+  let hasMissingStats=totalBytes===null||totalFiles===null||rawCats===null||rawBuckets===null||Object.keys(rawBuckets).length===0
 
-  const bar=h('progress')
-  if(budget!==null&&budget>0){
-   bar.max=budget
-   bar.value=Math.min(totalBytes,budget)
-  }else{
-   bar.max=1
-   bar.value=totalBytes>0?1:0
+  let bar:HTMLProgressElement|null=null
+  if(totalBytes!==null){
+   bar=h('progress')
+   if(budget!==null&&budget>0){
+    bar.max=budget
+    bar.value=Math.min(totalBytes,budget)
+   }else{
+    bar.max=1
+    bar.value=totalBytes>0?1:0
+   }
   }
 
   const doClear=(category:'all'|'thumbnail'|'office'|'media'|'hls',label:string)=>{
+   if(clearing||signal?.aborted)return
    const warnText=t('清理仅删除 BULK_DIR/default/derivatives/ 下匹配白名单的可再生成缓存文件，绝不触碰原文件、历史版本、在途上传、备份快照或远端仅存副本。正在流式读取或转换中的文件及临时目录将自动跳过保护；清理直接同步执行并记入审计日志。|Clearing removes only allowlisted regenerable cache files under BULK_DIR/default/derivatives/. Originals, versions, in-flight uploads, backups, and remote-only copies are never touched. Files actively streamed or being converted and temp folders are skipped and protected; runs synchronously and writes an audit entry.|BULK_DIR/default/derivatives/ 内の再生成可能な許可リスト対象キャッシュのみ削除します。元ファイル・履歴・アップロード・バックアップ・リモート原本には一切触れません。使用中や変換中のファイルは保護スキップされ、監査ログに記録されます。')
+   let nextFocus:string=category
    ask('清空缓存|Clear cache|キャッシュを消去',`${t(label)} — ${warnText}`,async()=>{
-    const res=await post('/admin/media/cache/clear',{category})
-    if(signal?.aborted)return
-    const rf=Number(res.removedFiles||0),rb=Number(res.removedBytes||0),sk=Number(res.skippedInUse||0)
-    lastResult=res.status==='partial'
-     ?`${t('部分清理完成|Partial cleanup completed|一部クリーンアップ完了')}：${t('已删|removed|削除')} ${rf} ${t('个文件|files|件')}（${size(rb)}），${t('已保护跳过正在使用|protected in-use skipped|使用中のため保護スキップ')} ${sk} ${t('个|files|件')}`
-     :`${t('清理完成|Cleanup completed|クリーンアップ完了')}：${t('已删|removed|削除')} ${rf} ${t('个文件|files|件')}（${size(rb)}）`
-    toast(lastResult)
-    if(res.usage&&typeof res.usage==='object')renderUsage(res.usage as Data)
-    else void refreshUsage()
-   })
+    if(clearing||signal?.aborted)return
+    clearing=true
+    try{
+     const res=await api('/admin/media/cache/clear','POST',{category},signal)
+     if(signal?.aborted||!host.isConnected)return
+     const resObj=res&&typeof res==='object'&&!Array.isArray(res)?res as Data:null
+     const st=resObj?.status==='completed'||resObj?.status==='partial'?String(resObj.status):''
+     const rf=resObj?optNonNegInt(resObj.removedFiles):null
+     const rb=resObj?optNonNeg(resObj.removedBytes):null
+     const sk=resObj?optNonNegInt(resObj.skippedInUse):null
+     if(st==='partial'&&rf!==null&&rb!==null&&sk!==null){
+      lastResult={
+       tone:'partial',
+       kind:'clear',
+       text:`${t('部分清理完成|Partial cleanup completed|一部クリーンアップ完了')}（${t(label)}）：${t('已删|removed|削除')} ${rf} ${t('个文件|files|件')}（${size(rb)}），${t('已保护跳过正在使用|protected in-use skipped|使用中のため保護スキップ')} ${sk} ${t('个|files|件')}`
+      }
+      toast(lastResult.text)
+     }else if(st==='completed'&&rf!==null&&rb!==null){
+      lastResult={
+       tone:'ok',
+       kind:'clear',
+       text:`${t('清理完成|Cleanup completed|クリーンアップ完了')}（${t(label)}）：${t('已删|removed|削除')} ${rf} ${t('个文件|files|件')}（${size(rb)}）`
+      }
+      toast(lastResult.text)
+     }else{
+      lastResult={
+       tone:'uncertain',
+       kind:'clear',
+       text:`${t('已收到清理响应，但结果明细不完整，无法确认实际清理数量；请刷新占用核实，切勿盲目重复清理。|Cleanup returned an incomplete summary; unable to confirm how many files were removed. Refresh usage to verify before retrying.|クリーンアップ応答の結果明細が不完全なため削除数を確認できません。使用量を更新して確認してから再実行してください。')}（${t(label)}）`
+      }
+      toast(lastResult.text,true)
+     }
+     const nextUsage=resObj?.usage&&typeof resObj.usage==='object'&&!Array.isArray(resObj.usage)?resObj.usage as Data:null
+     clearing=false
+     if(nextUsage){
+      usageGen++
+      fetchCtrl?.abort();fetchCtrl=null
+      lastUsage=nextUsage
+      renderUsage(nextUsage)
+     }else{
+      if(lastUsage)renderUsage(lastUsage)
+      void refreshUsage(false,nextFocus)
+     }
+    }catch(e){
+     clearing=false
+     if(signal?.aborted||!host.isConnected)return
+     if(isUncertainResponse(e)){
+      nextFocus='refresh'
+      lastResult={
+       tone:'uncertain',
+       kind:'clear',
+       text:`${t('未收到服务器完整响应，无法确认该次缓存清理是否已完成；正在刷新占用，请先核实再决定是否重试，切勿盲目重复清理。|Did not receive a complete server response, so it is uncertain whether cache cleanup completed. Refreshing usage—verify before retrying.|サーバーから完全な応答を受信できなかったためキャッシュ消去の完了を確認できません。使用量を再取得して確認してから再試行してください。')}（${t(label)}）`
+      }
+      toast(lastResult.text,true)
+      if(lastUsage)renderUsage(lastUsage)
+      void refreshUsage(false,'refresh')
+      return
+     }
+     lastResult={
+      tone:'error',
+      kind:'clear',
+      text:`${t('清理失败|Cleanup failed|クリーンアップに失敗しました')}（${t(label)}）：${message(e)}`
+     }
+     if(lastUsage)renderUsage(lastUsage)
+     throw e
+    }finally{
+     clearing=false
+    }
+   },()=>{focusCacheControl(nextFocus)})
   }
 
   const grid=h('div','cacheGrid',...catMeta.map(cm=>{
-   const info=(cats[cm.key]&&typeof cats[cm.key]==='object'?cats[cm.key]:{}) as Data
-   const cb=Number(info.bytes||0),cf=Number(info.files||0)
+   const info=rawCats&&rawCats[cm.key]&&typeof rawCats[cm.key]==='object'&&!Array.isArray(rawCats[cm.key])?rawCats[cm.key] as Data:null
+   const cb=info?optNonNeg(info.bytes):null
+   const cf=info?optNonNegInt(info.files):null
+   const catMissing=cb===null||cf===null
+   if(catMissing)hasMissingStats=true
    const clearOne=root()?btn('清空此类|Clear category|この種別を消去',()=>doClear(cm.key,cm.label),'outline'):null
-   if(clearOne&&cf===0)clearOne.disabled=true
+   if(clearOne){
+    clearOne.dataset.cacheAction=cm.key
+    clearOne.setAttribute('aria-label',`${t('清空此类|Clear category|この種別を消去')}：${t(cm.label)}`)
+    if(clearing||cf===0)clearOne.disabled=true
+   }
    return h('div','cacheCatCard stack',
-    row(h('strong','wrap',t(cm.label)),h('span','end muted',`${cf} ${t('个文件|files|件')} · ${size(cb)}`)),
+    row(
+     h('strong','wrap',t(cm.label)),
+     catMissing?h('span','stateTag unknown poolTag',t('统计未知|Stats unknown|統計不明')):null,
+     h('span','end muted',`${fmtFiles(cf)} · ${fmtBin(cb)}`)
+    ),
     hint(cm.note),
     clearOne?row(clearOne):null
    )
   }))
 
   const clearAllBtn=root()?btn('清空全部可再生缓存|Clear all regenerable cache|再生成キャッシュをすべて消去',()=>doClear('all','全部可再生预览缓存|All regenerable preview cache|すべての再生成キャッシュ'),'danger'):null
-  if(clearAllBtn&&totalFiles===0)clearAllBtn.disabled=true
+  if(clearAllBtn){
+   clearAllBtn.dataset.cacheAction='all'
+   if(clearing||totalFiles===0)clearAllBtn.disabled=true
+  }
 
-  const resultNote=lastResult?h('p','envNotice wrap',lastResult):null
+  const resultNote=lastResult?(()=>{
+   if(lastResult.tone==='error'){
+    const p=h('p','error snapAlert wrap',lastResult.text)
+    p.setAttribute('role','alert')
+    return p
+   }
+   const badge=lastResult.tone==='uncertain'
+    ?h('span','stateTag unknown poolTag',t('结果未知|Result unknown|結果不明'))
+    :lastResult.tone==='partial'
+     ?h('span','stateTag warn poolTag',t('部分完成|Partial|一部完了'))
+     :h('span','stateTag poolTag','✓ '+t('已完成|Completed|完了'))
+   const p=h('div','envNotice row wrap',badge,h('span','wrap',lastResult.text))
+   p.setAttribute('role',lastResult.tone==='uncertain'?'alert':'status')
+   return p
+  })():null
   const overNote=(overBudget||overTrigger)
-   ?h('p','envNotice wrap',inUseFiles>0
+   ?h('p','envNotice wrap',inUseFiles!==null&&inUseFiles>0
     ?t('当前预览缓存占用已超过上限或 90% 自动整理阈值（因存在正在播放或转换中的受保护文件）。播放与转换释放后，系统将仅按最少必要范围自动淘汰最久未访问的闲置缓存。|Preview cache usage is above the limit or 90% auto-eviction trigger because active streams or conversions are lock-protected. Once released, only the minimum oldest idle entries needed to return to ≤90% will be reclaimed.|使用中または変換中の保護ファイルがあるため上限または90%自動整理しきい値を超えています。解放後、90%以下に戻る必要最小限の最古未使用ファイルのみ自動回収されます。')
     :t('当前预览缓存占用已超过上限或 90% 自动整理阈值；系统将在后台例行维护时按最久未访问顺序最少必要回收至 ≤90%，或可由超级管理员立即手动清理。|Preview cache usage exceeds the limit or 90% trigger; background maintenance will minimally reclaim oldest idle entries back to ≤90%, or a super admin can clear them now.|上限または90%しきい値を超えています。バックグラウンド処理で90%以下に戻る必要最小限の古い未使用ファイルが自動回収されるか、最高管理者が手動消去できます。'))
    :null
@@ -3629,72 +3742,118 @@ function mediaCacheCard(signal?:AbortSignal){
    {key:'hls',label:'HLS 与音视频播放缓存上限（MED-09，默认 100 GB）|HLS & media playback cap (MED-09, default 100 GB)|HLS・動画再生上限（MED-09・既定 100 GB）',note:'合并计入 HLS（.m3u8/.ts 成对保护）与渐进播放/转码派生物（.mp4/.m4a）；超 90% 按最久未访问淘汰。|Shared by HLS pairs (.m3u8/.ts) and .mp4/.m4a playback derivatives; LRU eviction triggers above 90%.|HLS（.m3u8/.ts ペア）および .mp4/.m4a 派生物の共通上限。90%超で最古項目から回収。'},
    {key:'tmp',label:'处理临时目录 tmp/ 上限（MED-09，默认 50 GB）|Temp workspace tmp/ cap (MED-09, default 50 GB)|処理一時領域 tmp/ 上限（MED-09・既定 50 GB）',note:'仅计 HDD 上的转换临时项（tmp-*/.src-*），不参与自动淘汰、绝不改写到 SSD；单任务超限即失败并清理。|Measures HDD temp work items (tmp-*/.src-*); never auto-evicted while active and never falls back to SSD.|HDD の変換一時項目（tmp-*/.src-*）のみ計測。処理中は自動削除せず SSD へも退避しません。'}
   ]
-  const bucketCards=Object.keys(buckets).length?h('div','cacheGrid',...bucketMeta.map(bm=>{
-   const bi=(buckets[bm.key]&&typeof buckets[bm.key]==='object'?buckets[bm.key]:{}) as Data
-   const usedB=Number(bi.bytes||0)
-   const limB=Number(bi.limit||0)
-   const trigB=Number(bi.triggerBytes||0)
-   const inUseB=Number(bi.inUseBytes||0)
-   const isOverLim=bi.overLimit===true
-   const isOverTrig=bi.overTrigger===true
-   const bBar=h('progress')
-   bBar.max=limB>0?limB:1
-   bBar.value=limB>0?Math.min(usedB,limB):(usedB>0?1:0)
+  const bucketCards=rawBuckets&&Object.keys(rawBuckets).length?h('div','cacheGrid',...bucketMeta.map(bm=>{
+   const bi=rawBuckets[bm.key]&&typeof rawBuckets[bm.key]==='object'&&!Array.isArray(rawBuckets[bm.key])?rawBuckets[bm.key] as Data:null
+   const usedB=bi?optNonNeg(bi.bytes):null
+   const limB=bi?optNonNeg(bi.limit):null
+   const trigB=bi?optNonNeg(bi.triggerBytes):null
+   const inUseB=bi?optNonNeg(bi.inUseBytes):null
+   const tmpEntries=bm.key==='tmp'&&bi?optNonNegInt(bi.entries):null
+   const bucketMissing=usedB===null||limB===null||(bm.key==='tmp'?tmpEntries===null:trigB===null)
+   if(bucketMissing)hasMissingStats=true
+   const isOverLim=bi?.overLimit===true
+   const isOverTrig=bi?.overTrigger===true
+   let bBar:HTMLProgressElement|null=null
+   if(usedB!==null&&limB!==null){
+    bBar=h('progress')
+    bBar.max=limB>0?limB:1
+    bBar.value=limB>0?Math.min(usedB,limB):(usedB>0?1:0)
+   }
    const badge=isOverLim
     ?h('span','stateTag bad poolTag',t('已超上限|Over limit|上限超過'))
     :isOverTrig&&bm.key!=='tmp'
      ?h('span','stateTag warn poolTag',t('超过 90% 触发整理|Above 90% trigger|90%超・整理対象'))
-     :null
+     :bucketMissing
+      ?h('span','stateTag unknown poolTag',t('统计暂不可用|Stats unavailable|統計取得不可'))
+      :null
    const detail=bm.key==='tmp'
-    ?`${Number(bi.entries||0)} ${t('个临时项|temp entries|一時項目')}`
-    :`${t('90% 触发线|90% trigger|90%しきい値')}：${formatDecimalSize(trigB)}${inUseB>0?` · ${t('活跃受保护|Active protected|使用中保護')}：${size(inUseB)}`:''}`
+    ?(tmpEntries===null?`${t('临时项|Temp entries|一時項目')}：${t(unknownCap)}`:`${tmpEntries} ${t('个临时项|temp entries|一時項目')}`)
+    :`${t('90% 触发线|90% trigger|90%しきい値')}：${fmtDec(trigB)}${inUseB!==null&&inUseB>0?` · ${t('活跃受保护|Active protected|使用中保護')}：${size(inUseB)}`:''}`
    return h('div','cacheCatCard stack',
     row(h('strong','wrap',t(bm.label)),badge),
-    row(h('span','muted',`${formatDecimalSize(usedB)} / ${formatDecimalSize(limB)}`),h('small','end muted',detail)),
+    row(h('span','muted',`${fmtDec(usedB)} / ${fmtDec(limB)}`),h('small','end muted',detail)),
     bBar,
     hint(bm.note)
    )
   })):null
+  const missingNote=hasMissingStats?(()=>{
+   const p=h('p','envNotice wrap',t('部分预览缓存占用统计字段缺失或暂不可用，已如实显示为「未知」（不会按 0 处理）；请点击「刷新占用」核实。|Some preview cache usage fields are missing or unavailable and are shown as Unknown (never treated as 0). Click Refresh usage to verify.|一部のプレビューキャッシュ統計が欠落または取得不可のため「不明」と表示しています（0 とはみなしません）。「使用量を更新」で確認してください。'))
+   p.setAttribute('role','status')
+   return p
+  })():null
   const boundaryParts:string[]=[]
   if(triggerBytes!==null&&budget!==null)boundaryParts.push(`${t('总上限 90% 触发线|Overall 90% trigger|総上限90%しきい値')}：${size(triggerBytes)}`)
-  if(inUseFiles>0)boundaryParts.push(`${t('正在播放/转换中受保护|Protected in-use|使用中・保護')}：${inUseFiles} ${t('个文件|files|件')}（${size(inUseBytes)}）`)
-  if(activeTemp>0)boundaryParts.push(`${t('正在转换/临时项（清理自动跳过）|Active temp entries (always skipped)|変換中一時項目（自動スキップ）')}：${activeTemp}（${size(activeTempBytes)}）`)
-  if(otherFiles>0)boundaryParts.push(`${t('目录内未识别条目（不自动删除）|Unrecognized entries (never auto-deleted)|未識別項目（自動削除対象外）')}：${otherFiles}${otherBytes>0?`（${size(otherBytes)}）`:''}`)
+  if(inUseFiles!==null&&inUseFiles>0)boundaryParts.push(`${t('正在播放/转换中受保护|Protected in-use|使用中・保護')}：${inUseFiles} ${t('个文件|files|件')}（${fmtBin(inUseBytes)}）`)
+  if(activeTemp!==null&&activeTemp>0)boundaryParts.push(`${t('正在转换/临时项（清理自动跳过）|Active temp entries (always skipped)|変換中一時項目（自動スキップ）')}：${activeTemp}（${fmtBin(activeTempBytes)}）`)
+  if(otherFiles!==null&&otherFiles>0)boundaryParts.push(`${t('目录内未识别条目（不自动删除）|Unrecognized entries (never auto-deleted)|未識別項目（自動削除対象外）')}：${otherFiles}${otherBytes!==null&&otherBytes>0?`（${size(otherBytes)}）`:''}`)
 
+  const refreshBtn=btn('刷新占用|Refresh usage|使用量を更新',()=>void refreshUsage(true,'refresh'),'outline')
+  refreshBtn.dataset.cacheAction='refresh'
+  const topMissingBadge=(totalBytes===null||totalFiles===null)?h('span','stateTag unknown poolTag',t('统计暂不可用|Stats unavailable|統計取得不可')):null
   host.replaceChildren(card(
    row(
     title('预览缓存占用与清理|Preview cache usage & cleanup|プレビューキャッシュ使用量と整理'),
-    h('span','end muted',`${size(totalBytes)} / ${budget===null?t(unknownCap):size(budget)}（${totalFiles} ${t('个文件|files|件')}）`)
+    topMissingBadge,
+    h('span','end muted',`${fmtBin(totalBytes)} / ${fmtBin(budget)}（${fmtFiles(totalFiles)}）`)
    ),
    bar,
    hint('口径区分：此处统计的均为 BULK_DIR/default/derivatives/ 下可再生成的预览派生物，不计入用户个人配额；清理不会删除原文件、历史版本、在途上传、灾备快照或远端仅存副本。已打开的流与转换任务受文件锁保护；各分类超过自身 90% 触发线时仅回收本类最久未访问闲置文件至 ≤90%（不误清其他分类），同时保留兼容旧总上限约束。|Scope: measures regenerable preview derivatives under BULK_DIR/default/derivatives/ only (separate from user quotas). Clearing never touches originals, versions, uploads, backups, or remote-only copies. Active streams/conversions are lock-protected; each category evicts only its own oldest idle files down to ≤90% when exceeding 90%, while keeping legacy overall cap enforcement.|対象範囲：BULK_DIR/default/derivatives/ 内の再生成可能な派生物のみ計測（ユーザー容量とは別枠）。元ファイル・履歴・アップロード・バックアップ・リモート原本は対象外です。各種別が90%超の際は当該種別の最古未使用ファイルのみ90%以下まで回収し、旧総上限も維持されます。'),
+   missingNote,
    overNote,
    resultNote,
    bucketCards,
    grid,
    boundaryParts.length?hint(boundaryParts.join(' · ')):null,
    row(
-    btn('刷新占用|Refresh usage|使用量を更新',()=>refreshUsage(),'outline'),
+    refreshBtn,
     clearAllBtn,
     !root()?hint('仅超级管理员可执行缓存清理。|Only super admins can clear preview cache.|キャッシュ消去は最高管理者のみ実行できます。'):null
    )
   ))
+  focusCacheControl(restoreFocusKey)
  }
 
- const refreshUsage=async()=>{
+ const refreshUsage=async(manual=false,focusAfter?:string|null)=>{
+  if(signal?.aborted)return
+  const gen=++usageGen
+  fetchCtrl?.abort()
+  const ctrl=new AbortController()
+  fetchCtrl=ctrl
+  const onParentAbort=()=>ctrl.abort()
+  signal?.addEventListener('abort',onParentAbort,{once:true})
   try{
-   const usage=await api('/admin/media/cache','GET',undefined,signal)
-   if(signal?.aborted)return
-   renderUsage(usage)
+   const usage=await api('/admin/media/cache','GET',undefined,ctrl.signal)
+   if(signal?.aborted||ctrl.signal.aborted||gen!==usageGen||!host.isConnected)return
+   if(!usage||typeof usage!=='object'||Array.isArray(usage)){
+    throw Error(t('预览缓存统计返回格式异常，暂无法确认占用。|Invalid preview cache usage response; occupancy could not be verified.|プレビューキャッシュ使用量の応答形式が不正なため確認できませんでした。'))
+   }
+   if(lastResult?.kind==='refresh')lastResult=null
+   lastUsage=usage as Data
+   renderUsage(lastUsage,focusAfter)
   }catch(e){
-   if(signal?.aborted)return
-   host.replaceChildren(card(title('预览缓存占用与清理|Preview cache usage & cleanup|プレビューキャッシュ使用量と整理'),h('div','error',message(e)),btn(retry,()=>refreshUsage())))
+   if(signal?.aborted||ctrl.signal.aborted||gen!==usageGen||!host.isConnected)return
+   if(lastUsage){
+    const errText=t('刷新预览缓存占用失败，以下仍为上次成功获取的数据，请重试核实：|Failed to refresh preview cache usage; values below are from the last successful load. Retry to verify: |プレビューキャッシュ使用量の更新に失敗しました（以下は前回取得時の値です）。再試行してください：')+message(e)
+    lastResult={tone:'error',kind:'refresh',text:errText}
+    if(manual)toast(errText,true)
+    renderUsage(lastUsage,focusAfter)
+    return
+   }
+   const errEl=h('div','error',message(e))
+   errEl.setAttribute('role','alert')
+   const retryBtn=btn(retry,()=>void refreshUsage(true,'retry'),'outline')
+   retryBtn.dataset.cacheAction='retry'
+   host.replaceChildren(card(title('预览缓存占用与清理|Preview cache usage & cleanup|プレビューキャッシュ使用量と整理'),errEl,row(retryBtn)))
+   focusCacheControl(focusAfter)
+  }finally{
+   signal?.removeEventListener('abort',onParentAbort)
+   if(fetchCtrl===ctrl)fetchCtrl=null
   }
  }
 
  host.replaceChildren(card(h('div','loading',t('加载中…|Loading…|読み込み中…'))))
- void refreshUsage()
- return {el:host,refresh:refreshUsage}
+ void refreshUsage(false)
+ return {el:host,refresh:()=>refreshUsage(false)}
 }
 const confirmRetry='此远端曾拒绝授权。请在服务器上核对凭据后再确认重试。|Access was rejected. Check credentials on the server before retrying.|認証が拒否されました。サーバーで認証情報を確認してから再試行してください。'
 async function editPool(p?:Data,signal?:AbortSignal){
