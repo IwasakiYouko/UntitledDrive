@@ -374,7 +374,10 @@ function buildForm(label:string,submit:(v:Data)=>unknown,topError:boolean,kids:C
  b.disabled=true;err.textContent='';errActions.hidden=true;errActions.replaceChildren()
  try{await submit(v)}catch(e){
   err.textContent=message(e)
-  if(topError)shakeErrorFields(e)
+  if(topError){
+   shakeErrorFields(e)
+   err.scrollIntoView({block:'nearest'})
+  }
   if(isChunkLoadError(e)){
    errActions.replaceChildren(btn(refreshPageLabel,()=>location.reload(),'outline'))
    errActions.hidden=false

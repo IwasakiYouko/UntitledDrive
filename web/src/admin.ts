@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {ApiError,localURL, api, post, patch, del, list, id, query, type Data} from './api'
 import {
-  h, div, row, card, btn, link, go, form, input, select, field,
+  h, div, row, card, btn, link, go, form, topErrorForm, input, select, field,
   itemField, title, hint, t, lang, state, toast, fail, load, modal, ask, confirmAssetAction, message,
-  copy, facts, date, size, pages, labels, statusName, closeText, save, remove, back, empty,
+  copy, copyStrict, trackIme, facts, date, size, pages, labels, statusName, closeText, save, remove, back, empty,
   retry, done, refresh, userAvatar, adminPages, normalizeLangCode,
   saveProxyWarn, readProxyWarn, clearProxyWarn, hasSetupOutcomeHint, registerUnsavedGuard, confirmLeaveIfUnsaved,
   lazyChunk, lazyMount, type PageLang, type Child, type Action
@@ -1979,7 +1979,7 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
     const nameIn=input('name','text','')
     nameIn.maxLength=40
     nameIn.placeholder=t('输入存储用户组名称（1–40 字）|Enter storage group name (1–40 chars)|グループ名を入力（1〜40文字）')
-    groupsBody.append(form('新建存储用户组|Create storage group|保存先グループを作成',async v=>{
+    groupsBody.append(topErrorForm('新建存储用户组|Create storage group|保存先グループを作成',async v=>{
      await post('/admin/groups',{name:String(v.name||'')})
      toast(t('已创建存储用户组|Storage group created|保存先グループを作成しました'))
      await afterMutate()
@@ -2014,7 +2014,7 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
       btn('设置存储池规则|Configure pool rule|保存先ルールを設定',()=>openGroupRuleModal(g),'outline'),
       btn('改名|Rename|名前変更',()=>{
        const rnIn=input('name','text',gname);rnIn.maxLength=40
-       const rd=modal('重命名存储用户组|Rename storage group|グループ名を変更',form(save,async v=>{
+       const rd=modal('重命名存储用户组|Rename storage group|グループ名を変更',topErrorForm(save,async v=>{
         await patch('/admin/groups/'+id(gid),{name:String(v.name||'')})
         rd.close()
         toast(t('已重命名存储用户组|Storage group renamed|グループ名を変更しました'))
@@ -2114,7 +2114,7 @@ function openIssueResetLinkModal(r:Data,item:string,onDone:()=>unknown){
  d=modal('签发密码重置链接|Issue password reset link|パスワードリセットリンクを発行',
   userIdentityBar(r),
   hint('签发一次性重置链接（15 分钟有效）；同一用户此前未使用的重置链接将立即失效，重置完成后会注销其全部设备会话并记入审计日志。|Issues a one-time reset link valid for 15 minutes. Any previous unused link for this user is invalidated; completing the reset signs out all devices and writes an audit record.|15分間有効な1回限りのリセットリンクを発行します。未使用の旧リンクは無効となり、再設定完了後に全端末がログアウトされ監査ログに記録されます。'),
-  form('签发重置链接|Issue reset link|リンクを発行',async v=>{
+  topErrorForm('签发重置链接|Issue reset link|リンクを発行',async v=>{
    const reason=String(v.reason||'').trim()
    if(!reason)throw Error(t('请填写签发原因|Please provide a reason|発行理由を入力してください'))
    if([...reason].length>200)throw Error(t('签发原因不能超过 200 个字符|Reason cannot exceed 200 characters|発行理由は200文字以内で入力してください'))
@@ -2127,14 +2127,15 @@ function openIssueResetLinkModal(r:Data,item:string,onDone:()=>unknown){
    if(res?.url){
     const linkURL=localURL(res.url)
     let out:HTMLDialogElement|null=null
+    const copyResetBtn:HTMLButtonElement=btn('复制|Copy|コピー',()=>copyStrict(linkURL,'已复制重置链接|Reset link copied|リセットリンクをコピーしました',false,()=>{if(out?.open&&copyResetBtn.isConnected)copyResetBtn.focus({preventScroll:true})}),'primary')
     out=modal('密码重置链接已签发|Password reset link issued|パスワードリセットリンクを発行しました',
      userIdentityBar(r),
      hint(res.emailed
       ?'该链接已同步发送至用户已验证邮箱，15 分钟内一次性有效；您也可以复制下方链接备用。|This link was sent to the user’s verified email and is valid once for 15 minutes. You can also copy it below.|このリンクは確認済みメールへ送信されました（15分間・1回限り有効）。下からコピーもできます。'
       :'该链接 15 分钟内一次性有效，请通过安全渠道交付给用户。|This link is valid once for 15 minutes. Deliver it to the user via a trusted channel.|このリンクは15分間・1回限り有効です。安全な経路でユーザーにお渡しください。'),
      res.unboundProvider?h('p','envNotice wrap',`${t('已同时解绑第三方身份|Also unlinked third-party identity|同時に解除した外部連携')}：${String(res.unboundProvider)}`):null,
-     h('p','wrap',linkURL),
-     row(btn('复制|Copy|コピー',()=>copy(linkURL),'primary'),btn(closeText,()=>out?.close(),'outline'))
+     h('code','wrap qrUrlText',linkURL),
+     row(copyResetBtn,btn(closeText,()=>out?.close(),'outline'))
     )
    }
   },
@@ -2156,9 +2157,9 @@ function openIssueResetLinkModal(r:Data,item:string,onDone:()=>unknown){
   unbindHost.replaceChildren(field('同时解绑已丢失的第三方身份（可选）|Also unlink a lost third-party identity (optional)|紛失した外部連携を同時に解除（任意）',unbindSel))
  }).catch(()=>{})
 }
-function editUser(u?:Data,onDone?:()=>unknown){
+function editUser(u?:Data,onDone?:(createdId?:string)=>unknown){
  const path='/admin/users'+(u?'/'+id(u.id):'')
- const doneAction=async()=>{if(onDone)await onDone();else await refresh()}
+ const doneAction=async(createdId?:string)=>{if(onDone)await onDone(createdId);else await refresh()}
  const quotaCtrl=createByteControl({
   label:labels.quota,
   initialBytes:u?Number(u.quota??0):null,
@@ -2167,7 +2168,7 @@ function editUser(u?:Data,onDone?:()=>unknown){
   emptyHint:'留空将按站点默认配额创建；填写 0 表示 0 B（禁止新写入）|Leave blank to use site default quota; enter 0 for 0 B (no upload allowance)|空欄はサイト既定容量を適用、0 は 0 B（書き込み不可）',
   zeroHint:'配额为 0 B 时用户仅可浏览/删除，不能上传新文件|At 0 B quota the user can browse/delete only and cannot upload|0 B の場合、閲覧・削除のみで新規アップロードはできません'
  })
- const d:HTMLDialogElement=modal(u?edit:add,u&&userIdentityBar(u),!u&&hint('管理员不会设置用户密码；创建后将自动签发一次性「设置密码」链接（24 小时有效），请复制并通过安全渠道发给用户。|Administrators do not set user passwords. Creating an account issues a one-time 24-hour password setup link to copy and share securely.|管理者はパスワードを設定しません。作成後に24時間有効な1回限りのパスワード設定リンクが発行されます。'),form(save,async v=>{
+ const d:HTMLDialogElement=modal(u?edit:add,u&&userIdentityBar(u),!u&&hint('管理员不会设置用户密码；创建后将自动签发一次性「设置密码」链接（24 小时有效），请复制并通过安全渠道发给用户。|Administrators do not set user passwords. Creating an account issues a one-time 24-hour password setup link to copy and share securely.|管理者はパスワードを設定しません。作成後に24時間有効な1回限りのパスワード設定リンクが発行されます。'),topErrorForm(save,async v=>{
   const q=quotaCtrl.read()
   if(u){
    if(q.changed&&q.value!==null&&q.value!==Number(u.quota??0))v.quota=q.value
@@ -2185,20 +2186,23 @@ function editUser(u?:Data,onDone?:()=>unknown){
    if(q.value!==null)v.quota=q.value
    if(!String(v.username||'').trim())delete v.username
    const created=await post(path,v) as Data
-   d.close();await doneAction()
+   const createdId=created?.id?String(created.id):undefined
+   d.close();await doneAction(createdId)
    if(created?.setupUrl){
     const setupLink=localURL(created.setupUrl)
-    const out:HTMLDialogElement=modal('账号已创建 · 设置密码链接|Account created · Password setup link|アカウント作成完了・パスワード設定リンク',
+    let out:HTMLDialogElement
+    const copySetupBtn:HTMLButtonElement=btn('复制|Copy|コピー',()=>copyStrict(setupLink,'已复制设置密码链接|Setup link copied|設定リンクをコピーしました',false,()=>{if(out.open&&copySetupBtn.isConnected)copySetupBtn.focus({preventScroll:true})}),'primary')
+    out=modal('账号已创建 · 设置密码链接|Account created · Password setup link|アカウント作成完了・パスワード設定リンク',
      userIdentityBar(created),
      hint('该链接 24 小时内一次性有效；用户打开设置密码后即可使用邮箱和密码登录。|Valid once for 24 hours. After setting a password, the user can sign in with their email and password.|このリンクは24時間・1回限り有効です。パスワード設定後、メールアドレスとパスワードでログインできます。'),
-     h('p','wrap',setupLink),
-     row(btn('复制|Copy|コピー',()=>copy(setupLink),'primary'),btn(closeText,()=>out.close(),'outline'))
+     h('code','wrap qrUrlText',setupLink),
+     row(copySetupBtn,btn(closeText,()=>out.close(),'outline'))
     )
    }
   }
  },itemField('email','email',u?.email||'',!u),u&&hint('修改他人邮箱须通过 10 分钟内近期验证；新邮箱将标记为未验证，原已验证邮箱会收到安全通知；留空或不变则不修改。|Changing a user’s email requires recent authentication; the new email is marked unverified and any previous verified email is notified. Leave unchanged to keep the current email.|他ユーザーのメール変更には直近の本人確認が必要です。新しいメールは未確認となり、旧確認済みメールへ通知されます。'),!u&&itemField('username','text','',false),itemField('displayName','text',u?.displayName),quotaCtrl.el,u&&field(labels.status,select('status',{active:'正常|Active|有効',pending:'待审核|Pending|承認待ち',disabled:'已停用|Disabled|無効'},u.status)),!u&&root()&&field(labels.role,select('role',{user:roles.user,admin:roles.admin}))))
  if(u&&root()){
-  d.append(form(save,async v=>{await patch(path,v);d.close();await doneAction()},field(labels.role,select('role',roles,u.role))))
+  d.append(topErrorForm(save,async v=>{await patch(path,v);d.close();await doneAction()},field(labels.role,select('role',roles,u.role))))
   const poolHost=div();d.append(poolHost)
   void load(poolHost,async()=>{
    const [rulesData,groupsData]=await Promise.all([api('/admin/pool-rules'),api('/admin/groups')])
@@ -2229,9 +2233,10 @@ function editUser(u?:Data,onDone?:()=>unknown){
    for(const cb of picker.inputs)cb.onchange=syncOv
    ovCb.onchange=syncOv
    syncOv()
-   const prErr=h('div','error');prErr.role='alert'
+   const prErr=h('div','error formErrorTop');prErr.role='alert'
    return [card(
     h('strong','',t('用户组与存储位置（仅超级管理员）|Storage group & pool assignment (superadmin only)|保存先グループと割り当て（最高管理者のみ）')),
+    prErr,
     h('p','muted wrap',formatPoolRuleSummary(pr,String(u.groupName||''))),
     h('p','muted wrap',`${t('各池占用|Usage by pool|プール別使用量')}：${formatPoolUsageList(u.poolUsage)}`),
     hint(poolGroupHintText),
@@ -2242,7 +2247,6 @@ function editUser(u?:Data,onDone?:()=>unknown){
     field('个人指定池写不下或不可用时改用全站默认（显式溢出）|Fall back to site default if personal pools cannot accept writes (explicit overflow)|個別指定プールへ書き込めない場合はサイト既定へフォールバック（明示的オーバーフロー）',ovCb),
     ovWarn,
     hint(poolRuleNewOnlyText),
-    prErr,
     row(
      btn('保存存储分配|Save storage assignment|保存先設定を保存',async()=>{
       prErr.textContent=''
@@ -2251,7 +2255,7 @@ function editUser(u?:Data,onDone?:()=>unknown){
        await patch(path,{groupId:groupSel.value,poolRule:{poolIds:ids,allowOverflow:ids.length>0&&ovCb.checked}})
        toast(t('已保存用户组与存储池分配（仅影响新上传）|Saved storage group and pool assignment (new uploads only)|グループと保存先設定を保存しました（新規アップロードのみ適用）'))
        d.close();await doneAction()
-      }catch(e){prErr.textContent=message(e)}
+      }catch(e){prErr.textContent=message(e);prErr.scrollIntoView({block:'nearest'})}
      },'primary'),
      initDirect.length>0&&btn('清除个人指定|Clear personal override|個別指定を解除',async()=>{
       prErr.textContent=''
@@ -2259,7 +2263,7 @@ function editUser(u?:Data,onDone?:()=>unknown){
        await patch(path,{groupId:groupSel.value,poolRule:null})
        toast(t('已清除个人存储池指定，恢复继承用户组或全站默认|Cleared personal pool override; restored inheritance|個別指定を解除し継承へ戻しました'))
        d.close();await doneAction()
-      }catch(e){prErr.textContent=message(e)}
+      }catch(e){prErr.textContent=message(e);prErr.scrollIntoView({block:'nearest'})}
      },'outline')
     )
    )]
@@ -2276,6 +2280,7 @@ function editUser(u?:Data,onDone?:()=>unknown){
   const maxEl=input('userLinkMaxDays','number',ov.maxDays!=null?Number(ov.maxDays):'')
   maxEl.min='1';maxEl.max='3650'
   maxEl.placeholder=t('留空继承角色或全站规则|Blank = inherit role/site|空欄＝権限別・サイト既定を継承')
+  maxEl.addEventListener('input',()=>{if(maxEl.getAttribute('aria-invalid')==='true')maxEl.removeAttribute('aria-invalid')})
   const initPerm=ov.allowPermanent===true?'allow':ov.allowPermanent===false?'deny':'inherit'
   const permEl=select('userLinkAllowPermanent',{
    inherit:'继承角色或全站规则|Inherit role or site rule|権限別またはサイト既定を継承',
@@ -2283,19 +2288,20 @@ function editUser(u?:Data,onDone?:()=>unknown){
    deny:'禁止永久链接|Disallow permanent links|無期限リンクを禁止'
   },initPerm)
   const shortenUserCb=input('userLinkShorten','checkbox',false)
-  const lpErr=h('div','error');lpErr.role='alert'
+  const lpErr=h('div','error formErrorTop');lpErr.role='alert'
   const lpCard=card(
    h('strong','',t('单用户分享例外（仅超级管理员）|Per-user share exception (superadmin only)|個別ユーザー共有例外（最高管理者のみ）')),
+   lpErr,
    hint('新建分享开关按「单用户例外 > 全站设置」生效（关闭仅阻止新建公开链接，不自动失效已有链接，也不影响站内文件夹共享）；有效期与永久链接按「单用户例外 > 角色例外 > 全站规则」逐项独立生效，留空或选「继承」即跟随上级规则。|Link creation follows per-user > site (disabling blocks new public links only; existing links and in-site folder sharing are unaffected). Lifetime and permanent rules follow per-user > role > site independently; blank or Inherit follows the parent rule.|新規作成許可は「個別例外 > サイト既定」（オフにしても既存リンクやフォルダ共有には影響しません）、有効期限・無期限は「個別例外 > 権限別 > サイト既定」で項目ごとに適用されます。'),
    eff?hint(formatEffectiveLinkPolicySummary(eff)):null,
    field('新建公开分享链接权限|Create public share links|公開共有リンクの作成許可',createEl),
    field('个人最长有效天数（1–3650，留空继承）|Per-user max lifetime (days, 1–3650; blank = inherit)|個別最大日数（1〜3650・空欄で継承）',maxEl),
    field('个人永久链接规则|Per-user permanent link rule|個別無期限リンクルール',permEl),
    field('收紧时同时缩短该用户超出新上限的存量有效链接（并通知本人）|When tightening, shorten this user’s active links exceeding the new limit (notifies user)|厳格化時にこのユーザーの既存有効リンクも短縮する（本人へ通知）',shortenUserCb),
-   lpErr,
    row(
     btn('保存分享例外|Save share exception|共有例外を保存',async()=>{
      lpErr.textContent=''
+     maxEl.removeAttribute('aria-invalid')
      const nextOv:Data={}
      if(createEl.value==='allow')nextOv.allowCreate=true
      else if(createEl.value==='deny')nextOv.allowCreate=false
@@ -2303,7 +2309,10 @@ function editUser(u?:Data,onDone?:()=>unknown){
      if(rawMax!==''){
       const n=Number(rawMax)
       if(!Number.isSafeInteger(n)||n<1||n>3650){
+       maxEl.setAttribute('aria-invalid','true')
        lpErr.textContent=t('个人最长有效天数须为 1 至 3650 之间的整数。|Per-user max lifetime must be an integer between 1 and 3650.|個別最大日数は 1〜3650 の整数で指定してください。')
+       lpErr.scrollIntoView({block:'nearest'})
+       maxEl.focus({preventScroll:true})
        return
       }
       nextOv.maxDays=n
@@ -2354,7 +2363,7 @@ function usersPanel(signal?:AbortSignal){
  }
  if(batchPermBtn)ops.append(batchPermBtn)
  ops.append(btn('存储用户组与规则|Storage groups & rules|保存先グループとルール',()=>openPoolRulesModal(signal,()=>fetchPage(false)),'outline'))
- ops.append(btn(add,()=>editUser(undefined,()=>fetchPage(false)),'primary'),link(adminPages.invites,'admin/invites','outline'))
+ ops.append(btn(add,()=>editUser(undefined,createdId=>{if(createdId)scheduleRestoreFocus(createdId,'summary');return fetchPage(false)}),'primary'),link(adminPages.invites,'admin/invites','outline'))
 
  const tabAll=btn('全部|All|すべて',()=>{if(statusFilter!==''){statusFilter='';page=1;void fetchPage(true)}},'outline')
  const tabPending=btn('待审核|Pending|承認待ち',()=>{if(statusFilter!=='pending'){statusFilter='pending';page=1;void fetchPage(true)}},'outline')
@@ -2375,6 +2384,7 @@ function usersPanel(signal?:AbortSignal){
  searchInput.maxLength=100
  searchInput.placeholder=t('按用户名、显示名称或邮箱搜索…|Search username, display name, or email…|ユーザー名・表示名・メールで検索…')
  searchInput.setAttribute('aria-label',t('搜索用户|Search users|ユーザーを検索'))
+ const searchIme=trackIme(searchInput,signal)
  const runSearch=()=>{
   clearTimeout(debounceTimer)
   const next=searchInput.value.trim()
@@ -2382,11 +2392,16 @@ function usersPanel(signal?:AbortSignal){
   void fetchPage(true)
  }
  searchInput.oninput=()=>{
+  if(searchIme.guard())return
   clearTimeout(debounceTimer)
   debounceTimer=window.setTimeout(runSearch,260)
  }
+ searchInput.addEventListener('compositionend',()=>{
+  clearTimeout(debounceTimer)
+  debounceTimer=window.setTimeout(runSearch,260)
+ },{signal})
  const searchForm=h('form','row userSearchForm',searchInput,btn('搜索|Search|検索',runSearch,'outline'))
- searchForm.onsubmit=ev=>{ev.preventDefault();runSearch()}
+ searchForm.onsubmit=ev=>{ev.preventDefault();if(searchIme.guard())return;runSearch()}
  signal?.addEventListener('abort',()=>clearTimeout(debounceTimer),{once:true})
 
  const tabsRow=h('div','row userTabs',tabAll,tabPending,tabActive,tabDisabled,tabPendingDelete)
@@ -2535,6 +2550,7 @@ function usersPanel(signal?:AbortSignal){
    const command=(name:string,op:string,fn:Action=()=>post(item+'/'+op),cls='',actionKey=op||'delete')=>{
     const b=btn(name,()=>{markCurrentUser(uid);ask(name,r.username||r.id,()=>runOp(fn,actionKey))},cls)
     b.dataset.userAction=actionKey
+    b.setAttribute('aria-label',`${t(name)}：${String(r.username||r.id)}`)
     return b
    }
    const uname=String(r.username||r.id)
@@ -2564,18 +2580,22 @@ function usersPanel(signal?:AbortSignal){
      return openPermissions([r.id],{subject:userIdentityBar(r),onDone:()=>{scheduleRestoreFocus(uid,'permissions');return fetchPage(false)}})
     })
     permBtn.dataset.userAction='permissions'
+    permBtn.setAttribute('aria-label',`${t('协议权限|Permissions|権限')}：${uname}`)
     bar.append(markWrap,permBtn)
    }
    if(canManage&&r.status==='pending'){
     const approveBtn=btn('通过审核|Approve|承認',()=>{markCurrentUser(uid);reviewUser(r,'approve')},'primary')
     approveBtn.dataset.userAction='approve'
+    approveBtn.setAttribute('aria-label',`${t('通过审核|Approve|承認')}：${uname}`)
     const rejectBtn=btn('拒绝申请|Reject|却下',()=>{markCurrentUser(uid);reviewUser(r,'reject')},'danger')
     rejectBtn.dataset.userAction='reject'
+    rejectBtn.setAttribute('aria-label',`${t('拒绝申请|Reject|却下')}：${uname}`)
     bar.append(approveBtn,rejectBtn)
    }
    if(canManage){
     const editBtn=btn(edit,()=>{markCurrentUser(uid);editUser(r,()=>{scheduleRestoreFocus(uid,'edit');return fetchPage(false)})},'outline')
     editBtn.dataset.userAction='edit'
+    editBtn.setAttribute('aria-label',`${t(edit)}：${uname}`)
     const issueResetLink=()=>{
      markCurrentUser(uid)
      openIssueResetLinkModal(r,item,async()=>{
@@ -2585,6 +2605,7 @@ function usersPanel(signal?:AbortSignal){
     }
     const resetLinkBtn=btn('密码重置链接|Reset link|リセットリンク',issueResetLink)
     resetLinkBtn.dataset.userAction='reset'
+    resetLinkBtn.setAttribute('aria-label',`${t('密码重置链接|Reset link|リセットリンク')}：${uname}`)
     bar.append(
      editBtn,
      command('解锁|Unlock|ロック解除','unlock'),
@@ -2610,6 +2631,7 @@ function usersPanel(signal?:AbortSignal){
       })
      })
      clearAvatarBtn.dataset.userAction='avatar'
+     clearAvatarBtn.setAttribute('aria-label',`${t('清除头像|Clear avatar|アバターを削除')}：${uname}`)
      bar.append(clearAvatarBtn)
     }
     if(root()&&r.totp)bar.append(command('清除二次验证|Reset 2FA|二段階認証を解除','clear-totp'))
@@ -2628,6 +2650,7 @@ function usersPanel(signal?:AbortSignal){
       )
      },'primary')
      cancelDelBtn.dataset.userAction='cancel-delete'
+     cancelDelBtn.setAttribute('aria-label',`${t('撤销删除|Undo deletion|削除を取り消す')}：${uname}`)
      bar.append(cancelDelBtn)
     }else if(r.status==='active'||r.status==='disabled'){
      const schedDelBtn=btn('计划删除（7 天）|Schedule delete (7d)|削除予定（7日間）',()=>{
@@ -2646,7 +2669,7 @@ function usersPanel(signal?:AbortSignal){
       dlg=modal('计划删除账号（7 天冷静期）|Schedule account deletion (7-day grace)|アカウント削除予定（7日間猶予）',
        userIdentityBar(r),
        h('p','envNotice wrap',t('操作需 10 分钟内近期身份验证。提交后账号进入「待删除」状态 7 天：立即注销全部会话、公开分享链接返回 410、站内共享对他人不可见，文件暂保留并可随时撤销删除；不会立即物理清空文件。|Requires recent authentication (10-min window). Moves the account to Pending deletion for 7 days: signs out all sessions immediately, returns 410 for public links, hides in-site shares, and keeps files restorable until purged.|直近の本人確認が必要です。7日間の削除待ち状態へ移行し、全セッションを即時終了、公開リンクは410、サイト内共有は非表示になります（期間中はいつでも取り消し可能）。')),
-       form('确认进入 7 天待删除|Confirm 7-day pending deletion|7日間の削除待ちへ移行',async v=>{
+       topErrorForm('确认进入 7 天待删除|Confirm 7-day pending deletion|7日間の削除待ちへ移行',async v=>{
         const given=String(v.confirm||'').trim()
         const expect=targetEmail||uname
         if(given.toLowerCase()!==expect.toLowerCase())throw Error(t('输入的确认标识不匹配|Confirmation does not match|確認入力が一致しません'))
@@ -2662,6 +2685,7 @@ function usersPanel(signal?:AbortSignal){
       )
      },'danger')
      schedDelBtn.dataset.userAction='schedule-delete'
+     schedDelBtn.setAttribute('aria-label',`${t('计划删除（7 天）|Schedule delete (7d)|削除予定（7日間）')}：${uname}`)
      bar.append(schedDelBtn)
     }
    }
@@ -3442,7 +3466,7 @@ function records(key:string){
   }
   const d:HTMLDialogElement=modal('新建邀请链接|Create invitation link|招待リンクを作成',
    hint('可设置有效期（1–720 小时，默认 7 天）、可用次数（1–100，默认 1）、限定精确邮箱或邮箱域名（二选一）及初始配额；邀请仅可创建普通用户。|Configure lifetime (1–720 h, default 7 d), max uses (1–100, default 1), optional exact email or domain (mutually exclusive), and initial quota. Invitations always create standard users.|有効期間（1〜720時間・既定7日）、利用上限（1〜100回・既定1回）、限定メールアドレスまたはドメイン（いずれか一方）、初期容量を設定できます。招待で作成されるのは一般ユーザーのみです。'),
-   form('生成邀请链接|Generate invite link|招待リンクを発行',async v=>{
+   topErrorForm('生成邀请链接|Generate invite link|招待リンクを発行',async v=>{
     const body:Data={
      expiresHours:Number(v.expiresHours||168),
      maxUses:Number(v.maxUses||1)
@@ -3467,6 +3491,7 @@ function records(key:string){
      const qrSlot=h('div','qrBlock stack')
      qrSlot.hidden=true
      let qrRendered=false
+     let out:HTMLDialogElement
      const qrBtn:HTMLButtonElement=btn('显示二维码|Show QR code|QRコードを表示',async()=>{
       if(!qrSlot.hidden){
        qrSlot.hidden=true
@@ -3493,11 +3518,12 @@ function records(key:string){
       qrBtn.setAttribute('aria-expanded','true')
      },'outline')
      qrBtn.setAttribute('aria-expanded','false')
-     const out:HTMLDialogElement=modal(adminPages.invites,
-      h('p','wrap',inviteURL),
+     const copyInviteBtn:HTMLButtonElement=btn('复制|Copy|コピー',()=>copyStrict(inviteURL,'已复制邀请链接|Invite link copied|招待リンクをコピーしました',false,()=>{if(out.open&&copyInviteBtn.isConnected)copyInviteBtn.focus({preventScroll:true})}),'primary')
+     out=modal(adminPages.invites,
+      h('code','wrap qrUrlText',inviteURL),
       facts({maxUses:res.maxUses,expiresHours:res.expiresHours,email:res.email||undefined,domain:res.domain||undefined,quota:res.quota,emailed:res.emailed?true:undefined,mailLang:res.emailed?res.mailLang:undefined}),
       qrSlot,
-      row(btn('复制|Copy|コピー',()=>copy(inviteURL),'primary'),qrBtn,btn(closeText,()=>out.close(),'outline'))
+      row(copyInviteBtn,qrBtn,btn(closeText,()=>out.close(),'outline'))
      )
      out.addEventListener('close',()=>{qrSlot.replaceChildren()},{once:true})
     }
