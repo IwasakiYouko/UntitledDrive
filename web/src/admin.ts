@@ -399,11 +399,15 @@ function jobActionButtons(j:Data,onUpdated:()=>void):HTMLElement[]{
   }
   return baseLabel
  }
- const act=(name:string,op:string,cls='')=>btn(name,()=>ask(name,labelFor(op),async()=>{
-  await post(item+'/'+op)
-  onUpdated()
-  queueMicrotask(()=>toast(t(jobOpToast[op]||done)))
- }),cls)
+ const act=(name:string,op:string,cls='')=>{
+  const b=btn(name,()=>ask(name,labelFor(op),async()=>{
+   await post(item+'/'+op)
+   onUpdated()
+   queueMicrotask(()=>toast(t(jobOpToast[op]||done)))
+  }),cls)
+  b.dataset.jobRole=op
+  return b
+ }
  const allowQueue=(!isTranscode&&!isProbe&&!isCopy)||j.canRetry!==false
  if(j.status==='failed'){
   if(allowQueue)out.push(act('重新排队重试|Retry job|再試行','retry','primary'))
@@ -2780,6 +2784,137 @@ function nodeEnrollments(){
  void update()
  return d
 }
+function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void>)=>void){
+ const path='/admin/jobs',box=div(),ops=row()
+ if(root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>transfers()))
+ const filter=input('q','search')
+ filter.placeholder=t('筛选|Filter|絞り込み')
+ const jobsLive=h('span','srOnly')
+ jobsLive.setAttribute('role','status')
+ jobsLive.setAttribute('aria-live','polite')
+ jobsLive.setAttribute('aria-atomic','true')
+ const table=div()
+ let rows:Data[]=[]
+ let loadedOnce=false,reqSeq=0,announceSeq=0
+ let reqCtrl:AbortController|null=null
+ const openIds=new Set<string>()
+ const announceJobs=(msg:string)=>{
+  if(!msg||signal?.aborted||!box.isConnected)return
+  const s=++announceSeq
+  jobsLive.textContent=''
+  window.setTimeout(()=>{if(!signal?.aborted&&s===announceSeq&&box.isConnected)jobsLive.textContent=msg},50)
+ }
+ signal?.addEventListener('abort',()=>{reqSeq++;announceSeq++;reqCtrl?.abort();reqCtrl=null},{once:true})
+ const renderJobs=()=>{
+  const activeEl=document.activeElement instanceof HTMLElement?document.activeElement:null
+  const activeCard=activeEl&&table.contains(activeEl)?activeEl.closest<HTMLElement>('[data-job-id]'):null
+  const focusedId=activeCard?.dataset.jobId||''
+  const focusedRole=activeEl?.dataset.jobRole||(activeEl?.tagName==='SUMMARY'?'summary':'')
+  const canRestoreFocus=Boolean(focusedId)&&!document.querySelector('dialog[open]')
+  const existing=new Map<string,HTMLElement>()
+  for(const ch of Array.from(table.children)){
+   if(ch instanceof HTMLElement&&ch.dataset.jobId)existing.set(ch.dataset.jobId,ch)
+  }
+  const needle=filter.value.toLowerCase()
+  const matched=rows.filter(x=>Object.values(x).join(' ').toLowerCase().includes(needle))
+  if(!matched.length){
+   table.replaceChildren(hint(empty))
+   if(canRestoreFocus&&filter.isConnected)filter.focus({preventScroll:true})
+   return
+  }
+  const nodes=matched.map(r=>{
+   const jid=String(r.id||''),sig=JSON.stringify(r)
+   const reused=existing.get(jid)
+   if(reused&&reused.dataset.jobSig===sig)return reused
+   const bar=row()
+   if(root()&&!['done','cancelled'].includes(String(r.status||''))){
+    bar.append(...jobActionButtons(r,()=>{void reloadJobs(false)}))
+   }
+   const more=h('details')
+   const summary=h('summary','',t('详情|Details|詳細'))
+   summary.dataset.jobRole='summary'
+   more.append(summary,facts(r))
+   more.open=openIds.has(jid)
+   more.addEventListener('toggle',()=>{if(more.open)openIds.add(jid);else openIds.delete(jid)})
+   more.addEventListener('keydown',e=>{
+    if(e.key==='Escape'&&more.open){e.preventDefault();e.stopPropagation();more.open=false;summary.focus({preventScroll:true})}
+   })
+   const jobBlock=r.kind==='transcode'?transcodeJobProgress(r):r.kind==='probe'?probeJobProgress(r):r.kind==='copy'?copyJobProgress(r):poolJobProgress(r,false)
+   const cardEl=card(
+    jobBlock?null:row(h('strong','wrap',String(statusName(String(r.kind||''))||r.id)),hint(statusName(r.status||date(r.createdAt||r.created)))),
+    jobBlock,
+    bar,
+    more
+   )
+   cardEl.dataset.jobId=jid
+   cardEl.dataset.jobSig=sig
+   return cardEl
+  })
+  const keepSet=new Set<Node>(nodes)
+  for(const ch of Array.from(table.children)){if(!keepSet.has(ch))ch.remove()}
+  for(let i=0;i<nodes.length;i++){
+   if(table.children[i]!==nodes[i])table.insertBefore(nodes[i],table.children[i]||null)
+  }
+  if(canRestoreFocus&&!(document.activeElement instanceof Node&&table.contains(document.activeElement))){
+   let targetCard:HTMLElement|null=null
+   for(const ch of Array.from(table.children)){
+    if(ch instanceof HTMLElement&&ch.dataset.jobId===focusedId){targetCard=ch;break}
+   }
+   const target=(targetCard&&(focusedRole?targetCard.querySelector<HTMLElement>(`[data-job-role="${focusedRole}"]:not(:disabled)`):null))
+    ||(targetCard&&targetCard.querySelector<HTMLElement>('summary,button:not(:disabled)'))
+    ||table.querySelector<HTMLElement>('summary,button:not(:disabled)')
+    ||filter
+   target.focus({preventScroll:true})
+  }
+ }
+ filter.oninput=renderJobs
+ const reloadJobs=async(manual=false)=>{
+  if(signal?.aborted)return
+  reqCtrl?.abort()
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
+  const mySeq=++reqSeq
+  if(!loadedOnce)box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
+   const res=await api<{items?:Data[]}>(path,'GET',undefined,ctrl.signal)
+   if(signal?.aborted||ctrl.signal.aborted||mySeq!==reqSeq)return
+   rows=Array.isArray(res?.items)?res.items:[]
+   const liveIds=new Set(rows.map(r=>String(r.id||'')))
+   for(const oid of Array.from(openIds))if(!liveIds.has(oid))openIds.delete(oid)
+   if(!loadedOnce){
+    loadedOnce=true
+    box.replaceChildren(jobsLive,filter,table)
+   }
+   renderJobs()
+   if(manual){
+    const msg=rows.length
+     ?`${t('后台任务已刷新|Background jobs refreshed|バックグラウンドタスクを更新しました')}（${rows.length} ${t('条|items|件')}）`
+     :t('后台任务已刷新，暂无任务|Background jobs refreshed; no jobs|バックグラウンドタスクを更新しました（項目なし）')
+    toast(msg)
+    announceJobs(msg)
+   }
+  }catch(e){
+   if(signal?.aborted||ctrl.signal.aborted||mySeq!==reqSeq)return
+   if(!loadedOnce){
+    box.replaceChildren(h('div','error',message(e)),btn(retry,async()=>{
+     await reloadJobs(true)
+     if(!signal?.aborted&&box.isConnected&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected)){
+      ;(table.querySelector<HTMLElement>('summary,button:not(:disabled)')||filter).focus({preventScroll:true})
+     }
+    },'outline'))
+   }else if(manual){
+    const errMsg=t('刷新任务失败：|Failed to refresh jobs: |タスクの更新に失敗しました：')+message(e)
+    toast(errMsg,true)
+    announceJobs(errMsg)
+   }
+  }finally{
+   if(reqCtrl===ctrl)reqCtrl=null
+  }
+ }
+ onRegisterRefresh?.(()=>reloadJobs(true))
+ void reloadJobs(false)
+ return div(ops,box)
+}
 function records(key:string){
  const path='/admin/'+key,box=div(),ops=row()
  const run=async(fn:Action)=>{
@@ -4000,215 +4135,39 @@ export function admin(key:string,signal?:AbortSignal){
  const main=div()
  if(key==='access'&&!root())return lazyMount(async ()=>(await lazyChunk(()=>import('./access'))).accessOverview(),signal)
  if(!root()&&!['dashboard','users','invites','links','media','site','audit','jobs','pages'].includes(key))return hint('需要超级管理员权限|Super admin required|最高管理者権限が必要です')
- main.append(row(btn('刷新|Refresh|更新',state.refresh),btn('重新验证|Verify identity|再認証',()=>{void lazyChunk(()=>import('./personal')).then(m=>m.reauth()).catch(fail)})))
+ let refreshView:()=>unknown=state.refresh
+ const topRefreshBtn=btn('刷新|Refresh|更新',()=>refreshView())
+ main.append(row(topRefreshBtn,btn('重新验证|Verify identity|再認証',()=>{void lazyChunk(()=>import('./personal')).then(m=>m.reauth()).catch(fail)})))
  if(key==='dashboard'){
  main.append(row(...['users','jobs','audit',...(root()?['storage']:[])].map(k=>link(adminPages[k],'admin/'+k,'outline'))))
  }
  if(key==='dashboard'||key==='performance'){
  const alerts=div(),stats=h('div','metrics'),hwHost=div()
+ const dashLive=h('span','srOnly')
+ dashLive.setAttribute('role','status')
+ dashLive.setAttribute('aria-live','polite')
+ dashLive.setAttribute('aria-atomic','true')
  let hwCtrl:AbortController|null=null
- signal?.addEventListener('abort',()=>{hwCtrl?.abort();hwCtrl=null},{once:true})
- if(key==='dashboard')main.append(alerts)
+ let dashCtrl:AbortController|null=null
+ let dashSeq=0,dashAnnounceSeq=0,dashLoaded=false,lastAlertsSig=''
+ const announceDash=(msg:string)=>{
+  if(!msg||signal?.aborted||!main.isConnected)return
+  const s=++dashAnnounceSeq
+  dashLive.textContent=''
+  window.setTimeout(()=>{if(!signal?.aborted&&s===dashAnnounceSeq&&main.isConnected)dashLive.textContent=msg},50)
+ }
+ const dismissAlertCard=(removedEl:HTMLElement)=>{
+  const hadFocus=removedEl.contains(document.activeElement)
+  removedEl.remove()
+  if(hadFocus&&!signal?.aborted&&!document.querySelector('dialog[open]')){
+   ;(alerts.querySelector<HTMLElement>('button:not(:disabled)')||topRefreshBtn).focus({preventScroll:true})
+  }
+ }
+ signal?.addEventListener('abort',()=>{dashSeq++;dashAnnounceSeq++;dashCtrl?.abort();dashCtrl=null;hwCtrl?.abort();hwCtrl=null},{once:true})
+ if(key==='dashboard')main.append(dashLive,alerts)
  main.append(stats)
  if(key==='performance')main.append(hwHost)
- void load(stats,async()=>{
-  const data=await api('/admin/'+(key==='dashboard'?key:'hardware'))
-  if(key==='performance'){
-   const {hardwarePanel}=await lazyChunk(()=>import('./hardware'))
-   if(signal?.aborted)return []
-   hwCtrl?.abort()
-   hwCtrl=new AbortController()
-   if(signal?.aborted)hwCtrl.abort()
-   const panel=hardwarePanel({
-    mode:'admin',
-    canControl:root(),
-    initialData:data,
-    signal:hwCtrl.signal,
-    onApplyProfile:async(profileId,restoreDefaults)=>{
-     await post('/admin/hardware/profile',{profileId,restoreDefaults})
-     await refresh()
-    }
-   })
-   hwHost.replaceChildren(panel.el)
-  }
-  if(key==='dashboard'){
-   const banners:Child[]=[]
-   const bs=(data.backupStatus&&typeof data.backupStatus==='object'?data.backupStatus:null) as Data|null
-   if(data.backup===false){
-    const risk=h('p','error snapAlert wrap',t('! 灾备备份未开启：误删或数据库损坏可能无法恢复，请尽快配置独立备份目录并开启定期备份。|! Disaster recovery backups are disabled: accidental deletion or database loss may be unrecoverable. Configure a separate backup directory and enable scheduled backups.|! 災害復旧バックアップが無効です。誤削除や障害時に復旧できない可能性があります。独立した保存先を設定し定期バックアップを有効にしてください。'))
-    risk.role='alert'
-    banners.push(card(risk,root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
-   }else if(data.backup===true&&bs){
-    const latest=(bs.latest&&typeof bs.latest==='object'?bs.latest:null) as Data|null
-    const latestMs=Date.parse(String(latest?.createdAt||''))
-    const lastMs=Date.parse(String(data.lastBackup?.created||''))
-    const latestFailed=latest?.status==='failed'&&(!data.lastBackup||!Number.isFinite(latestMs)||!Number.isFinite(lastMs)||latestMs>=lastMs)
-    if(bs.dirReady===false){
-     const dirAlert=h('p','error snapAlert wrap',t('! 定期备份已开启，但独立备份目录当前不可用：|! Scheduled backups are enabled, but the backup directory is unavailable: |! 定期バックアップは有効ですがバックアップ先が利用できません：')+backupDirHint(String(bs.dirCode||'')))
-     dirAlert.role='alert'
-     banners.push(card(dirAlert,root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
-    }
-    if(latestFailed){
-     const failAlert=h('p','error snapAlert wrap',t('! 最近一次备份失败：|! Latest backup failed: |! 直近のバックアップに失敗しました：')+String(latest?.error||t('校验或备份失败|Backup or verification failed|バックアップまたは検証に失敗')))
-     failAlert.role='alert'
-     banners.push(card(failAlert,root()&&link('前往存储与灾备排查|Inspect in Storage and recovery|ストレージと復旧で確認','admin/storage','outline')))
-    }
-    if(bs.dirReady!==false&&!latestFailed&&!data.lastBackup){
-     const notice=Number(bs.queued||0)>0
-      ?t('定期备份已开启，首份备份快照正在后台排队或执行中（尚未完成校验），请勿视为已备份成功。|Scheduled backups are enabled; the first snapshot is queued or running in the background (not completed or verified yet).|定期バックアップは有効で、初回スナップショットが待機または実行中です（まだ完了・検証されていません）。')
-      :t('定期备份计划已保存生效，但尚未生成任何可用快照（后台将按间隔执行，也可前往「存储与灾备」点击「立即备份」）。|Backup schedule is saved and active, but no ready snapshot exists yet (runs on schedule, or click Back up now in Storage and recovery).|定期バックアップ設定は有効ですが、利用可能なスナップショットはまだありません。「ストレージと復旧」で「今すぐバックアップ」を実行できます。')
-     banners.push(card(h('p','envNotice wrap',notice),root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
-    }
-    if(bs.sameDisk===true){
-     banners.push(card(h('p','envNotice wrap',backupSameDiskNotice(bs))))
-    }
-    if(bs.dirReady===true&&(bs.sameDiskUnknown===true||bs.dirCode==='stat_failed')){
-     banners.push(card(h('p','envNotice wrap',backupSeparationUnknownNotice(bs))))
-    }
-   }
-   const proxyWarn=readProxyWarn()
-   if(proxyWarn){
-    const pwCard=card(
-     h('strong','error',t('! 反向代理诊断存在失败项|! Reverse-proxy diagnostics reported failures|! リバースプロキシ診断に失敗項目があります')),
-     hint(t('上次诊断失败项：|Last failed checks: |前回の失敗項目：')+proxyWarn.failedNames.map(t).join(' · ')),
-     row(
-      link('前往站点与代理重新诊断|Re-run diagnostics in Site and proxy|サイトとプロキシで再診断','admin/site','outline'),
-      btn('收起|Dismiss|閉じる',()=>{clearProxyWarn();pwCard.remove()},'outline')
-     )
-    )
-    banners.push(pwCard)
-   }
-   if(root()&&hasSetupOutcomeHint()){
-    const syncHost=div()
-    banners.push(syncHost)
-    void (async()=>{
-     try{
-      const {readPendingSetupSync,clearPendingSetupSync,applySettingsBatch,queueFirstBackupIfNone}=await lazyChunk(()=>import('./setup'))
-      const pendingSync=readPendingSetupSync()
-      if(!pendingSync){syncHost.remove();return}
-      const [authCfg,bkCfg,snaps]=await Promise.all([api('/admin/settings/auth'),api('/admin/settings/backup'),list('/admin/backup').catch(()=>[] as Data[])])
-      if(!syncHost.isConnected)return
-      const diffs:Array<{section:'auth'|'backup'; values:Data}>=[]
-      if(Object.entries(pendingSync.desiredAuth).some(([k,v])=>authCfg.values?.[k]!==v))diffs.push({section:'auth',values:pendingSync.desiredAuth})
-      const bkTarget:Data=pendingSync.desiredBackup.enabled?pendingSync.desiredBackup:{enabled:false}
-      if(Object.entries(bkTarget).some(([k,v])=>bkCfg.values?.[k]!==v))diffs.push({section:'backup',values:bkTarget})
-      const needQueue=pendingSync.desiredBackup.enabled&&!diffs.some(d=>d.section==='backup')&&!snaps.length&&!!pendingSync.firstBackupError
-      if(!diffs.length&&!needQueue){
-       clearPendingSetupSync()
-       syncHost.remove()
-       return
-      }
-      const describeDiff=(d:{section:'auth'|'backup'; values:Data})=>{
-       if(d.section==='auth'){
-        return t(adminPages.auth)+'：'+t(labels.registration)+' '+t(d.values.registration?'开启|On|有効':'关闭|Off|無効')+' · '+t(policies.approval)+' '+t(d.values.approval?'是|Yes|はい':'否|No|いいえ')
-       }
-       if(!d.values.enabled)return t(adminPages.storage)+'：'+t('暂不开启定期备份|Scheduled backups off|定期バックアップ無効')
-       return t(adminPages.storage)+'：'+t('开启定期备份|Scheduled backups on|定期バックアップ有効')+' · '+t(settingLabels.intervalHours)+' '+String(d.values.intervalHours)+' · '+t(settingLabels.retainDays)+' '+String(d.values.retainDays)
-      }
-      const alertBox=h('p','error snapAlert wrap',t('! 检测到安装向导所选设置尚未全部生效（系统已完成安装，无需重复创建管理员）：|! Some choices from the setup wizard are not applied yet (setup is complete; no duplicate admin needed): |! セットアップウィザードで選んだ設定の一部が未適用です（セットアップ自体は完了済み）：'))
-      alertBox.role='alert'
-      syncHost.replaceChildren(card(
-       alertBox,
-       ...diffs.map(d=>hint(describeDiff(d))),
-       needQueue&&pendingSync.firstBackupError?h('p','error wrap',pendingSync.firstBackupError):null,
-       row(
-        btn('重试应用向导设置|Retry applying wizard settings|ウィザード設定を再適用',async()=>{
-         const remain=diffs.length?await applySettingsBatch(diffs):[]
-         let qErr='',qQueued=false,qReady=false
-         if(pendingSync.desiredBackup.enabled&&!remain.some(x=>x.section==='backup')){
-          const q=await queueFirstBackupIfNone()
-          qErr=q.error||''
-          qQueued=q.queued
-          qReady=q.ready
-         }
-         if(!remain.length&&!qErr){
-          clearPendingSetupSync()
-          toast(t(qReady
-           ?'向导设置已应用（服务器已存在可用快照）。|Wizard settings applied (a ready snapshot already exists).|ウィザード設定を適用しました（利用可能なスナップショットあり）。'
-           :qQueued
-            ?'向导设置已应用，首份备份已加入后台队列（尚未完成校验）。|Wizard settings applied and first backup queued (not completed or verified yet).|設定を適用し初回バックアップをキュー投入しました（未完了・未検証）。'
-            :'向导设置已应用。|Wizard settings applied.|ウィザード設定を適用しました。'))
-         }else{
-          toast(remain[0]?.error||qErr,true)
-         }
-         await refresh()
-        },'primary'),
-        btn('不再提示|Dismiss|今後表示しない',()=>{clearPendingSetupSync();syncHost.remove()},'outline')
-       )
-      ))
-     }catch{}
-    })()
-   }
-   const poolList:Data[]=Array.isArray(data.pools)?data.pools:[]
-   const troubled=poolList.filter(p=>p.suspendedReason||p.failed>0||(p.canWrite===false&&p.effectiveStatus!=='readonly')||(p.effectiveStatus&&p.effectiveStatus!=='active'&&p.effectiveStatus!=='readonly'))
-   if(troubled.length){
-    banners.push(card(
-     h('strong','error',t('存储池存在异常或不可写|Storage pool attention required|ストレージプールに異常または書き込み不可があります')),
-     ...troubled.map(p=>{
-      const why=p.unavailableReason||p.suspendedReason||poolEffectiveStatus(p)
-      return row(h('strong','wrap',String(p.name||p.id)),hint(why?statusName(String(why)):String(p.failed)+' '+t('项失败|failed|件失敗')))
-     }),
-     root()&&link('查看存储池|Inspect storage pools|ストレージプールを確認','admin/pools','outline')
-    ))
-   }
-   if(data.risk?.locked>0){
-    banners.push(card(
-     row(h('strong','',t('当前存在暂时锁定账号|Accounts currently locked|ロック中のアカウントがあります')),h('span','error',String(data.risk.locked))),
-     link('查看审计日志|View audit log|監査ログを確認','admin/audit','outline')
-    ))
-   }
-   const legalUpdates:string[]=root()&&Array.isArray(data.legalBuiltinUpdates)?data.legalBuiltinUpdates.map(String):[]
-   if(legalUpdates.length){
-    const names=legalUpdates.map(s=>t(pages[s]||s)).join(' / ')
-    const luNotice=h('p','wrap',t('软件更新后，默认正文有了新版本。网站上已发布的内容没有改变，请查看差异后决定是否更新。|The latest software update includes new standard text. Your published pages haven’t changed. Review the differences, then decide whether to update.|ソフトウェアの更新で、標準の文面が新しくなりました。公開中の内容は変わっていません。違いを確認してから、更新するかどうかを決めてください。'))
-    luNotice.role='status'
-    banners.push(card(
-     row(h('strong','',t('站点页面有新的默认正文|New standard legal text available|サイトページに新しい標準文面があります')),h('span','stateTag warn',names)),
-     luNotice,
-     link('前往站点页面查看差异|Review differences in Site pages|サイトページで差分を確認','admin/pages','outline')
-    ))
-   }
-   const repoNotice=(root()&&data.repoSyncNotice&&typeof data.repoSyncNotice==='object'?data.repoSyncNotice:null) as Data|null
-   if(repoNotice){
-    if(repoNotice.identityMismatch===true){
-     banners.push(card(
-      row(h('strong','error',t('官方仓库身份核对不通过|Official repository identity check failed|公式リポジトリの確認に失敗しました')),h('span','stateTag bad',t('已停用同步与更新|Sync & updates paused|同期・更新停止'))),
-      hint(String(repoNotice.identityError||'已停用关于正文刷新与更新检查；已发布页面与当前运行版本不受影响。')),
-      link('前往站点与代理重新核对|Review in Site & Proxy|サイトとプロキシで確認','admin/site','outline')
-     ))
-    }else{
-     const parts:string[]=[]
-     if(repoNotice.updateAvailableTag)parts.push(t(`发现新版本 ${String(repoNotice.updateAvailableTag)}|New version ${String(repoNotice.updateAvailableTag)} available|新バージョン ${String(repoNotice.updateAvailableTag)} あり`))
-     if(repoNotice.aboutPendingCommit)parts.push(t('官方 ABOUT.md 有待预览内容|Official ABOUT.md update pending preview|公式 ABOUT.md に未公開の更新あり'))
-     if(parts.length){
-      banners.push(card(
-       row(h('strong','',t('官方仓库与版本提示|Official repository & version notice|公式リポジトリ・バージョン通知')),h('span','stateTag warn',parts.join(' · '))),
-       hint('仅提示与预览，不会自动发布关于正文或自动下载安装更新。|Notices and previews only; never auto-publishes About copy or auto-installs updates.|通知とプレビューのみです。自動公開・自動インストールは行いません。'),
-       link('前往站点与代理查看|Open Site & Proxy|サイトとプロキシを開く','admin/site','outline')
-      ))
-     }
-    }
-   }
-   let checklistDismissed=false
-   try{checklistDismissed=sessionStorage.getItem('drive.admin.checklist.hide')==='1'}catch{}
-   if(!checklistDismissed&&Number(data.users||0)<=1&&Number(data.files||0)===0){
-    const nextCard=card(
-     row(
-      h('strong','',t('接下来可以做什么|Next steps after setup|初期設定の次にできること')),
-      btn('收起|Dismiss|閉じる',()=>{try{sessionStorage.setItem('drive.admin.checklist.hide','1')}catch{};nextCard.remove()},'end outline')
-     ),
-     hint('系统已就绪，您可以按需完成以下常用初始化事项：|Your drive is ready. You can continue with these common first steps:|システムは利用可能です。必要に応じて次の初期設定を行ってください。'),
-     row(
-      root()&&link('配置邮件渠道|Configure email|メール設定','admin/smtp','outline'),
-      link('邀请用户|Invite users|ユーザーを招待','admin/invites','outline'),
-      root()&&link('设置默认配额|Default quota|既定の容量','admin/auth','outline'),
-      link('上传第一个文件|Upload first file|最初のファイルをアップロード','files','primary')
-     )
-    )
-    banners.push(nextCard)
-   }
-   alerts.replaceChildren(...banners.filter((x):x is Node=>x instanceof Node))
-  }
+ const buildMetrics=(data:Data)=>{
   const skipMetric=new Set(['backupStatus','officeStatus','detection','targets','benchmark','profiles','recommended','applied','runtimeEffect','memorySource','benchSkipped','selectedProfile','legalBuiltinUpdates','repoSyncNotice'])
   return Object.entries(data).filter(([k])=>!skipMetric.has(k)).map(([k,v])=>{
    if(k==='poolSummary'&&v&&typeof v==='object'){
@@ -4227,12 +4186,269 @@ export function admin(key:string,signal?:AbortSignal){
    }
    return card(hint(adminPages[k]||labels[k]||k),typeof v==='object'&&v?facts(v):h('h2','wrap',['free','used','heap','memoryTotal','memoryAvailable'].includes(k)?size(v):typeof v==='boolean'?t(v?'开启|Enabled|有効':'关闭|Off|無効'):v==null?'—':String(v)))
   })
- })
+ }
+ if(key==='performance'){
+  void load(stats,async()=>{
+   const data=await api('/admin/hardware','GET',undefined,signal)
+   if(signal?.aborted)return []
+   const {hardwarePanel}=await lazyChunk(()=>import('./hardware'))
+   if(signal?.aborted)return []
+   hwCtrl?.abort()
+   hwCtrl=new AbortController()
+   if(signal?.aborted)hwCtrl.abort()
+   const panel=hardwarePanel({
+    mode:'admin',
+    canControl:root(),
+    initialData:data,
+    signal:hwCtrl.signal,
+    onApplyProfile:async(profileId,restoreDefaults)=>{
+     await post('/admin/hardware/profile',{profileId,restoreDefaults})
+     await refresh()
+    }
+   })
+   hwHost.replaceChildren(panel.el)
+   return buildMetrics(data)
+  })
+ }else{
+  const loadDashboard=async(manual=false)=>{
+   if(signal?.aborted)return
+   dashCtrl?.abort()
+   const ctrl=new AbortController()
+   dashCtrl=ctrl
+   const mySeq=++dashSeq
+   if(!dashLoaded)stats.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+   try{
+    const data=await api('/admin/dashboard','GET',undefined,ctrl.signal)
+    if(signal?.aborted||ctrl.signal.aborted||mySeq!==dashSeq)return
+    const bs=(data.backupStatus&&typeof data.backupStatus==='object'?data.backupStatus:null) as Data|null
+    const proxyWarn=readProxyWarn()
+    const poolList:Data[]=Array.isArray(data.pools)?data.pools:[]
+    const troubled=poolList.filter(p=>p.suspendedReason||p.failed>0||(p.canWrite===false&&p.effectiveStatus!=='readonly')||(p.effectiveStatus&&p.effectiveStatus!=='active'&&p.effectiveStatus!=='readonly'))
+    const legalUpdates:string[]=root()&&Array.isArray(data.legalBuiltinUpdates)?data.legalBuiltinUpdates.map(String):[]
+    const repoNotice=(root()&&data.repoSyncNotice&&typeof data.repoSyncNotice==='object'?data.repoSyncNotice:null) as Data|null
+    let checklistDismissed=false
+    try{checklistDismissed=sessionStorage.getItem('drive.admin.checklist.hide')==='1'}catch{}
+    const showChecklist=!checklistDismissed&&Number(data.users||0)<=1&&Number(data.files||0)===0
+    const nextAlertsSig=JSON.stringify([
+     data.backup,bs,data.lastBackup,proxyWarn,root()&&hasSetupOutcomeHint(),
+     troubled.map(p=>[p.id,p.name,p.unavailableReason,p.suspendedReason,p.effectiveStatus,p.failed]),
+     data.risk?.locked||0,legalUpdates,repoNotice,showChecklist
+    ])
+    if(!dashLoaded||nextAlertsSig!==lastAlertsSig){
+     lastAlertsSig=nextAlertsSig
+     const banners:Child[]=[]
+     if(data.backup===false){
+      const risk=h('p','error snapAlert wrap',t('! 灾备备份未开启：误删或数据库损坏可能无法恢复，请尽快配置独立备份目录并开启定期备份。|! Disaster recovery backups are disabled: accidental deletion or database loss may be unrecoverable. Configure a separate backup directory and enable scheduled backups.|! 災害復旧バックアップが無効です。誤削除や障害時に復旧できない可能性があります。独立した保存先を設定し定期バックアップを有効にしてください。'))
+      risk.role='alert'
+      banners.push(card(risk,root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
+     }else if(data.backup===true&&bs){
+      const latest=(bs.latest&&typeof bs.latest==='object'?bs.latest:null) as Data|null
+      const latestMs=Date.parse(String(latest?.createdAt||''))
+      const lastMs=Date.parse(String(data.lastBackup?.created||''))
+      const latestFailed=latest?.status==='failed'&&(!data.lastBackup||!Number.isFinite(latestMs)||!Number.isFinite(lastMs)||latestMs>=lastMs)
+      if(bs.dirReady===false){
+       const dirAlert=h('p','error snapAlert wrap',t('! 定期备份已开启，但独立备份目录当前不可用：|! Scheduled backups are enabled, but the backup directory is unavailable: |! 定期バックアップは有効ですがバックアップ先が利用できません：')+backupDirHint(String(bs.dirCode||'')))
+       dirAlert.role='alert'
+       banners.push(card(dirAlert,root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
+      }
+      if(latestFailed){
+       const failAlert=h('p','error snapAlert wrap',t('! 最近一次备份失败：|! Latest backup failed: |! 直近のバックアップに失敗しました：')+String(latest?.error||t('校验或备份失败|Backup or verification failed|バックアップまたは検証に失敗')))
+       failAlert.role='alert'
+       banners.push(card(failAlert,root()&&link('前往存储与灾备排查|Inspect in Storage and recovery|ストレージと復旧で確認','admin/storage','outline')))
+      }
+      if(bs.dirReady!==false&&!latestFailed&&!data.lastBackup){
+       const notice=Number(bs.queued||0)>0
+        ?t('定期备份已开启，首份备份快照正在后台排队或执行中（尚未完成校验），请勿视为已备份成功。|Scheduled backups are enabled; the first snapshot is queued or running in the background (not completed or verified yet).|定期バックアップは有効で、初回スナップショットが待機または実行中です（まだ完了・検証されていません）。')
+        :t('定期备份计划已保存生效，但尚未生成任何可用快照（后台将按间隔执行，也可前往「存储与灾备」点击「立即备份」）。|Backup schedule is saved and active, but no ready snapshot exists yet (runs on schedule, or click Back up now in Storage and recovery).|定期バックアップ設定は有効ですが、利用可能なスナップショットはまだありません。「ストレージと復旧」で「今すぐバックアップ」を実行できます。')
+       banners.push(card(h('p','envNotice wrap',notice),root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
+      }
+      if(bs.sameDisk===true){
+       banners.push(card(h('p','envNotice wrap',backupSameDiskNotice(bs))))
+      }
+      if(bs.dirReady===true&&(bs.sameDiskUnknown===true||bs.dirCode==='stat_failed')){
+       banners.push(card(h('p','envNotice wrap',backupSeparationUnknownNotice(bs))))
+      }
+     }
+     if(proxyWarn){
+      const pwCard=card(
+       h('strong','error',t('! 反向代理诊断存在失败项|! Reverse-proxy diagnostics reported failures|! リバースプロキシ診断に失敗項目があります')),
+       hint(t('上次诊断失败项：|Last failed checks: |前回の失敗項目：')+proxyWarn.failedNames.map(t).join(' · ')),
+       row(
+        link('前往站点与代理重新诊断|Re-run diagnostics in Site and proxy|サイトとプロキシで再診断','admin/site','outline'),
+        btn('收起|Dismiss|閉じる',()=>{clearProxyWarn();lastAlertsSig='';dismissAlertCard(pwCard)},'outline')
+       )
+      )
+      banners.push(pwCard)
+     }
+     if(root()&&hasSetupOutcomeHint()){
+      const syncHost=div()
+      banners.push(syncHost)
+      void (async()=>{
+       try{
+        const {readPendingSetupSync,clearPendingSetupSync,applySettingsBatch,queueFirstBackupIfNone}=await lazyChunk(()=>import('./setup'))
+        if(signal?.aborted||ctrl.signal.aborted||mySeq!==dashSeq)return
+        const pendingSync=readPendingSetupSync()
+        if(!pendingSync){syncHost.remove();return}
+        const [authCfg,bkCfg,snapsRes]=await Promise.all([
+         api('/admin/settings/auth','GET',undefined,ctrl.signal),
+         api('/admin/settings/backup','GET',undefined,ctrl.signal),
+         api<{items?:Data[]}>('/admin/backup','GET',undefined,ctrl.signal).catch(()=>({items:[] as Data[]}))
+        ])
+        if(signal?.aborted||ctrl.signal.aborted||mySeq!==dashSeq||!syncHost.isConnected)return
+        const snaps=Array.isArray(snapsRes?.items)?snapsRes.items:[]
+        const diffs:Array<{section:'auth'|'backup'; values:Data}>=[]
+        if(Object.entries(pendingSync.desiredAuth).some(([k,v])=>authCfg.values?.[k]!==v))diffs.push({section:'auth',values:pendingSync.desiredAuth})
+        const bkTarget:Data=pendingSync.desiredBackup.enabled?pendingSync.desiredBackup:{enabled:false}
+        if(Object.entries(bkTarget).some(([k,v])=>bkCfg.values?.[k]!==v))diffs.push({section:'backup',values:bkTarget})
+        const needQueue=pendingSync.desiredBackup.enabled&&!diffs.some(d=>d.section==='backup')&&!snaps.length&&!!pendingSync.firstBackupError
+        if(!diffs.length&&!needQueue){
+         clearPendingSetupSync()
+         syncHost.remove()
+         return
+        }
+        const describeDiff=(d:{section:'auth'|'backup'; values:Data})=>{
+         if(d.section==='auth'){
+          return t(adminPages.auth)+'：'+t(labels.registration)+' '+t(d.values.registration?'开启|On|有効':'关闭|Off|無効')+' · '+t(policies.approval)+' '+t(d.values.approval?'是|Yes|はい':'否|No|いいえ')
+         }
+         if(!d.values.enabled)return t(adminPages.storage)+'：'+t('暂不开启定期备份|Scheduled backups off|定期バックアップ無効')
+         return t(adminPages.storage)+'：'+t('开启定期备份|Scheduled backups on|定期バックアップ有効')+' · '+t(settingLabels.intervalHours)+' '+String(d.values.intervalHours)+' · '+t(settingLabels.retainDays)+' '+String(d.values.retainDays)
+        }
+        const alertBox=h('p','error snapAlert wrap',t('! 检测到安装向导所选设置尚未全部生效（系统已完成安装，无需重复创建管理员）：|! Some choices from the setup wizard are not applied yet (setup is complete; no duplicate admin needed): |! セットアップウィザードで選んだ設定の一部が未適用です（セットアップ自体は完了済み）：'))
+        alertBox.role='alert'
+        syncHost.replaceChildren(card(
+         alertBox,
+         ...diffs.map(d=>hint(describeDiff(d))),
+         needQueue&&pendingSync.firstBackupError?h('p','error wrap',pendingSync.firstBackupError):null,
+         row(
+          btn('重试应用向导设置|Retry applying wizard settings|ウィザード設定を再適用',async()=>{
+           const remain=diffs.length?await applySettingsBatch(diffs):[]
+           let qErr='',qQueued=false,qReady=false
+           if(pendingSync.desiredBackup.enabled&&!remain.some(x=>x.section==='backup')){
+            const q=await queueFirstBackupIfNone()
+            qErr=q.error||''
+            qQueued=q.queued
+            qReady=q.ready
+           }
+           if(!remain.length&&!qErr){
+            clearPendingSetupSync()
+            toast(t(qReady
+             ?'向导设置已应用（服务器已存在可用快照）。|Wizard settings applied (a ready snapshot already exists).|ウィザード設定を適用しました（利用可能なスナップショットあり）。'
+             :qQueued
+              ?'向导设置已应用，首份备份已加入后台队列（尚未完成校验）。|Wizard settings applied and first backup queued (not completed or verified yet).|設定を適用し初回バックアップをキュー投入しました（未完了・未検証）。'
+              :'向导设置已应用。|Wizard settings applied.|ウィザード設定を適用しました。'))
+           }else{
+            toast(remain[0]?.error||qErr,true)
+           }
+           await refresh()
+          },'primary'),
+          btn('不再提示|Dismiss|今後表示しない',()=>{clearPendingSetupSync();lastAlertsSig='';dismissAlertCard(syncHost)},'outline')
+         )
+        ))
+       }catch{}
+      })()
+     }
+     if(troubled.length){
+      banners.push(card(
+       h('strong','error',t('存储池存在异常或不可写|Storage pool attention required|ストレージプールに異常または書き込み不可があります')),
+       ...troubled.map(p=>{
+        const why=p.unavailableReason||p.suspendedReason||poolEffectiveStatus(p)
+        return row(h('strong','wrap',String(p.name||p.id)),hint(why?statusName(String(why)):String(p.failed)+' '+t('项失败|failed|件失敗')))
+       }),
+       root()&&link('查看存储池|Inspect storage pools|ストレージプールを確認','admin/pools','outline')
+      ))
+     }
+     if(data.risk?.locked>0){
+      banners.push(card(
+       row(h('strong','',t('当前存在暂时锁定账号|Accounts currently locked|ロック中のアカウントがあります')),h('span','error',String(data.risk.locked))),
+       link('查看审计日志|View audit log|監査ログを確認','admin/audit','outline')
+      ))
+     }
+     if(legalUpdates.length){
+      const names=legalUpdates.map(s=>t(pages[s]||s)).join(' / ')
+      const luNotice=h('p','wrap',t('软件更新后，默认正文有了新版本。网站上已发布的内容没有改变，请查看差异后决定是否更新。|The latest software update includes new standard text. Your published pages haven’t changed. Review the differences, then decide whether to update.|ソフトウェアの更新で、標準の文面が新しくなりました。公開中の内容は変わっていません。違いを確認してから、更新するかどうかを決めてください。'))
+      luNotice.role='status'
+      banners.push(card(
+       row(h('strong','',t('站点页面有新的默认正文|New standard legal text available|サイトページに新しい標準文面があります')),h('span','stateTag warn',names)),
+       luNotice,
+       link('前往站点页面查看差异|Review differences in Site pages|サイトページで差分を確認','admin/pages','outline')
+      ))
+     }
+     if(repoNotice){
+      if(repoNotice.identityMismatch===true){
+       banners.push(card(
+        row(h('strong','error',t('官方仓库身份核对不通过|Official repository identity check failed|公式リポジトリの確認に失敗しました')),h('span','stateTag bad',t('已停用同步与更新|Sync & updates paused|同期・更新停止'))),
+        hint(String(repoNotice.identityError||'已停用关于正文刷新与更新检查；已发布页面与当前运行版本不受影响。')),
+        link('前往站点与代理重新核对|Review in Site & Proxy|サイトとプロキシで確認','admin/site','outline')
+       ))
+      }else{
+       const parts:string[]=[]
+       if(repoNotice.updateAvailableTag)parts.push(t(`发现新版本 ${String(repoNotice.updateAvailableTag)}|New version ${String(repoNotice.updateAvailableTag)} available|新バージョン ${String(repoNotice.updateAvailableTag)} あり`))
+       if(repoNotice.aboutPendingCommit)parts.push(t('官方 ABOUT.md 有待预览内容|Official ABOUT.md update pending preview|公式 ABOUT.md に未公開の更新あり'))
+       if(parts.length){
+        banners.push(card(
+         row(h('strong','',t('官方仓库与版本提示|Official repository & version notice|公式リポジトリ・バージョン通知')),h('span','stateTag warn',parts.join(' · '))),
+         hint('仅提示与预览，不会自动发布关于正文或自动下载安装更新。|Notices and previews only; never auto-publishes About copy or auto-installs updates.|通知とプレビューのみです。自動公開・自動インストールは行いません。'),
+         link('前往站点与代理查看|Open Site & Proxy|サイトとプロキシを開く','admin/site','outline')
+        ))
+       }
+      }
+     }
+     if(showChecklist){
+      const nextCard=card(
+       row(
+        h('strong','',t('接下来可以做什么|Next steps after setup|初期設定の次にできること')),
+        btn('收起|Dismiss|閉じる',()=>{try{sessionStorage.setItem('drive.admin.checklist.hide','1')}catch{};lastAlertsSig='';dismissAlertCard(nextCard)},'end outline')
+       ),
+       hint('系统已就绪，您可以按需完成以下常用初始化事项：|Your drive is ready. You can continue with these common first steps:|システムは利用可能です。必要に応じて次の初期設定を行ってください。'),
+       row(
+        root()&&link('配置邮件渠道|Configure email|メール設定','admin/smtp','outline'),
+        link('邀请用户|Invite users|ユーザーを招待','admin/invites','outline'),
+        root()&&link('设置默认配额|Default quota|既定の容量','admin/auth','outline'),
+        link('上传第一个文件|Upload first file|最初のファイルをアップロード','files','primary')
+       )
+      )
+      banners.push(nextCard)
+     }
+     const alertFocusIn=alerts.contains(document.activeElement)
+     alerts.replaceChildren(...banners.filter((x):x is Node=>x instanceof Node))
+     if(alertFocusIn&&!alerts.contains(document.activeElement)&&!document.querySelector('dialog[open]')){
+      ;(alerts.querySelector<HTMLElement>('button:not(:disabled)')||topRefreshBtn).focus({preventScroll:true})
+     }
+    }
+    dashLoaded=true
+    stats.replaceChildren(...buildMetrics(data))
+    if(manual){
+     const msg=t('仪表盘状态已刷新|Dashboard refreshed|ダッシュボードを更新しました')
+     toast(msg)
+     announceDash(msg)
+    }
+   }catch(e){
+    if(signal?.aborted||ctrl.signal.aborted||mySeq!==dashSeq)return
+    if(!dashLoaded){
+     stats.replaceChildren(h('div','error',message(e)),btn(retry,async()=>{
+      await loadDashboard(true)
+      if(!signal?.aborted&&main.isConnected&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected)){
+       topRefreshBtn.focus({preventScroll:true})
+      }
+     },'outline'))
+    }else if(manual){
+     const errMsg=t('刷新仪表盘失败：|Failed to refresh dashboard: |ダッシュボードの更新に失敗しました：')+message(e)
+     toast(errMsg,true)
+     announceDash(errMsg)
+    }
+   }finally{
+    if(dashCtrl===ctrl)dashCtrl=null
+   }
+  }
+  refreshView=()=>loadDashboard(true)
+  void loadDashboard(false)
+ }
  }
  if(key==='audit')main.append(audit(signal))
  if(key==='users')main.append(usersPanel(signal))
  if(key==='history')main.append(historyPanel(signal))
- if(['links','jobs','pools','invites'].includes(key))main.append(records(key))
+ if(key==='jobs')main.append(jobsRecords(signal,fn=>{refreshView=fn}))
+ if(['links','pools','invites'].includes(key))main.append(records(key))
  if(key==='pools')main.append(poolRulesAndGroupsCard(signal))
  if(key==='links')main.append(adminVisits(signal))
  if(key==='site')main.append(lazyMount(async s=>(await lazyChunk(()=>import('./pages'))).siteLogoCard(root(),s),signal))
