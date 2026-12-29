@@ -2,9 +2,14 @@
 package main
 
 import (
+	"bytes"
 	_ "embed"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/csv"
 	"fmt"
+	"image/jpeg"
+	"image/png"
 	"net"
 	"net/http"
 	"net/netip"
@@ -1396,6 +1401,82 @@ func validateSiteLocalizedMap(raw any, maxRunes int) M {
 	return out
 }
 
+func validateSiteBackgroundDataURL(bg string) {
+	if len(bg) > 900000 || !siteBackgroundPattern.MatchString(bg) {
+		bad()
+	}
+	comma := strings.IndexByte(bg, ',')
+	if comma < 0 {
+		bad()
+	}
+	raw, err := base64.StdEncoding.DecodeString(bg[comma+1:])
+	if err != nil || len(raw) < 16 || len(raw) > 10<<20 {
+		fail(400, "invalid", "登录背景图片内容损坏或超出大小限制")
+	}
+	checkBGDims := func(w, h int) {
+		if w < 1280 || w > maxAssetDim || h <= 0 || h > maxAssetDim || int64(w)*int64(h) > maxAssetPixels {
+			fail(400, "invalid", "登录背景图片宽度须至少 1280 px 且任一边不超过 8000 px")
+		}
+	}
+	switch {
+	case bytes.HasPrefix(raw, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}):
+		// Walk PNG chunk framing without allocating pixels to reject APNG animations and truncated/corrupt files.
+		off := 8
+		sawIDAT, sawIEND := false, false
+		for off+12 <= len(raw) {
+			clen := int(binary.BigEndian.Uint32(raw[off : off+4]))
+			ctype := string(raw[off+4 : off+8])
+			next := off + 12 + clen
+			if clen < 0 || next > len(raw) {
+				fail(400, "invalid", "登录背景 PNG 图片已损坏")
+			}
+			if ctype == "acTL" {
+				fail(400, "invalid", "登录背景不支持动态图片")
+			}
+			if ctype == "IDAT" {
+				sawIDAT = true
+			}
+			if ctype == "IEND" {
+				sawIEND = true
+				break
+			}
+			off = next
+		}
+		if !sawIDAT || !sawIEND {
+			fail(400, "invalid", "登录背景 PNG 图片已损坏")
+		}
+		cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
+			fail(400, "invalid", "登录背景 PNG 图片已损坏")
+		}
+		checkBGDims(cfg.Width, cfg.Height)
+	case len(raw) >= 4 && raw[0] == 0xff && raw[1] == 0xd8 && raw[2] == 0xff:
+		if !bytes.Contains(raw[max(0, len(raw)-64):], []byte{0xff, 0xd9}) {
+			fail(400, "invalid", "登录背景 JPEG 图片已损坏")
+		}
+		cfg, err := jpeg.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
+			fail(400, "invalid", "登录背景 JPEG 图片已损坏")
+		}
+		checkBGDims(cfg.Width, cfg.Height)
+	case len(raw) >= 25 && string(raw[:4]) == "RIFF" && string(raw[8:12]) == "WEBP":
+		riffSize := int(binary.LittleEndian.Uint32(raw[4:8])) + 8
+		if riffSize > len(raw)+1 || riffSize < 25 {
+			fail(400, "invalid", "登录背景 WebP 图片已损坏")
+		}
+		if string(raw[12:16]) == "VP8X" && (raw[20]&0x02) != 0 {
+			fail(400, "invalid", "登录背景不支持动态 WebP 图片")
+		}
+		w, h, ok := webpDimensions(raw)
+		if !ok {
+			fail(400, "invalid", "登录背景 WebP 图片已损坏")
+		}
+		checkBGDims(w, h)
+	default:
+		fail(400, "invalid", "登录背景仅支持静态 PNG、JPEG 或 WebP 图片（不接受 SVG 或动图）")
+	}
+}
+
 func validateSiteSettings(v M) {
 	for k := range v {
 		if !isKnownSiteKey(k) || isSensitiveSettingKey(k) {
@@ -1502,8 +1583,11 @@ func validateSiteSettings(v M) {
 	}
 	if v.has("background") {
 		bg, ok := v["background"].(string)
-		if !ok || (bg != "" && (len(bg) > 900000 || !siteBackgroundPattern.MatchString(bg))) {
+		if !ok {
 			bad()
+		}
+		if bg != "" {
+			validateSiteBackgroundDataURL(bg)
 		}
 	}
 }

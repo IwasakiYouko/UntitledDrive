@@ -1495,8 +1495,17 @@ func (c *request) auth() any {
 		createdUser := c.createWithTermsQuota("user", status, &termsVer, termsLang, inviteQuota)
 		if status == "pending" {
 			c.notifyRole("admin+", fmt.Sprintf("新用户「%s」已提交注册，等待审核", createdUser.s("username")))
+			return sanitizeSelfUser(createdUser)
 		}
-		return sanitizeSelfUser(createdUser)
+		// ACC-02 / ACC-02.3: active registration rotates any prior session and auto-signs in cleanly
+		// without emitting a spurious new-device login alarm for the registering device.
+		if c.sid != "" {
+			c.rows("delete from sessions where id=$1", c.sid)
+		}
+		fp, browser, osName := c.loginDeviceFingerprint(createdUser.s("id"))
+		c.rows(`insert into known_devices(uid,fingerprint,browser,os) values($1,$2,$3,$4) on conflict(uid,fingerprint) do nothing`,
+			createdUser.s("id"), fp, browser, osName)
+		return c.startSessionWithRemember(createdUser.s("id"), "password", false, true)
 	case "POST /reset", "POST /email/send", "POST /email/verify", "POST /login/code":
 		return c.mail()
 	case "POST /logout":

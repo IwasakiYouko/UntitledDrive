@@ -394,6 +394,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  }
  try{
   const r=await verified(register?'register':'reset',register?'/register':'/reset',v)
+  if(register&&r?.status==='active'){await success();return}
   box.replaceChildren(title(r.status==='pending'?'等待管理员审核|Pending approval|承認待ち':done),link(login,'login'))
  }catch(e){
   if(register&&e instanceof ApiError&&e.status===409&&e.code==='terms_updated'){
