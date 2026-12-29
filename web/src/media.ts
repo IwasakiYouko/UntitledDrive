@@ -1363,14 +1363,13 @@ async function fetchAndCopyLink(linkId:string,which:'web'|'direct',onInvalidated
 function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
  const revoked=!!r.revokedAt
  const noteInput=input('note','text',r.note||'')
- noteInput.maxLength=500
  const expiry=revoked?null:buildExpiryPicker(pol,{mode:'edit',currentExpiresAt:r.expiresAt||''})
  const capInput=revoked?null:input('maxDownloads','number',Number(r.maxDownloads||0))
  if(capInput){capInput.min='0';capInput.max='100000';capInput.step='1'}
  const excl=revoked?null:bindPreviewDirectExclusion((r.kind||'file')==='file',!!r.previewOnly,!!r.direct)
  const pwInput=revoked?null:input('newPassword','password')
  if(pwInput){
-  pwInput.minLength=4;pwInput.maxLength=64;pwInput.autocomplete='new-password'
+  pwInput.autocomplete='new-password'
   pwInput.placeholder=t(r.protected?'留空保持当前密码（4–64 位）|Leave blank to keep current password (4–64 chars)|空欄で現在のパスワードを維持（4〜64文字）':'留空不设密码（4–64 位）|Leave blank for no password (4–64 chars)|空欄でパスワードなし（4〜64文字）')
  }
  const clearPwCb=!revoked&&r.protected?input('clearPassword','checkbox',false):null
@@ -1406,7 +1405,9 @@ function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
  }
  updateSummary()
  const d=modal(editLabel,topErrorForm(save,async v=>{
-  const payload:Data={note:String(v.note||'')}
+  const noteStr=String(v.note||'')
+  if(countUnicodeChars(noteStr)>500)throw Error(t('备注不能超过 500 个字符|Note cannot exceed 500 characters|メモは500文字以内で入力してください'))
+  const payload:Data={note:noteStr}
   if(!revoked){
    if(clearPwCb?.checked){
     payload.clearPassword=true
@@ -1712,9 +1713,7 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
   const expiry=buildExpiryPicker(pol,{mode:'create'})
   const excl=bindPreviewDirectExclusion(x.kind==='file')
   const pwInput=input('password','password')
-  pwInput.minLength=4;pwInput.maxLength=64
   const noteInput=input('note','text')
-  noteInput.maxLength=500
   const capInput=input('maxDownloads','number')
   capInput.min='0';capInput.max='100000';capInput.step='1'
   const summaryEl=h('p','summaryNote')
@@ -1739,8 +1738,17 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
   updateSummary()
   const createForm=topErrorForm('创建分享链接|Create share link|共有リンクを作成',async v=>{
    const payload:Data={fileId:x.id}
-   if(v.password)payload.password=String(v.password)
-   if(v.note)payload.note=String(v.note)
+   if(v.password){
+    const pwStr=String(v.password)
+    const pwChars=countUnicodeChars(pwStr)
+    if(pwChars<4||pwChars>64)throw Error(t('分享密码长度需为 4–64 个字符|Share password must be 4–64 characters|共有パスワードは4〜64文字で入力してください'))
+    payload.password=pwStr
+   }
+   if(v.note){
+    const noteStr=String(v.note)
+    if(countUnicodeChars(noteStr)>500)throw Error(t('备注不能超过 500 个字符|Note cannot exceed 500 characters|メモは500文字以内で入力してください'))
+    payload.note=noteStr
+   }
    if(capInput.value!==''){
     const n=Number(capInput.value)
     if(!Number.isSafeInteger(n)||n<0||n>100000)throw Error(t('访问次数上限须为 0（不限）或 1 至 100000 之间的整数|Max downloads must be 0 (unlimited) or an integer between 1 and 100000|ダウンロード上限は 0（無制限）または 1〜100000 の整数で指定してください'))
@@ -2451,13 +2459,22 @@ export function publicView(token:string,signal?:AbortSignal){
     const searchEl=input('q','search',searchQuery)
     searchEl.placeholder=t('搜索当前链接内文件名…|Search files in this share…|この共有内のファイル名を検索…')
     searchEl.setAttribute('aria-label',searchEl.placeholder)
-    searchEl.maxLength=100
     searchInputEl=searchEl
     const searchIme=trackIme(searchEl)
     const runSearch=()=>{
-     searchQuery=searchEl.value.trim()
+     const next=searchEl.value.trim()
+     if(countUnicodeChars(next)>100){
+      searchEl.setAttribute('aria-invalid','true')
+      toast(t('搜索关键词不能超过 100 个字符|Search query cannot exceed 100 characters|検索キーワードは100文字以内で入力してください'),true)
+      return
+     }
+     searchEl.removeAttribute('aria-invalid')
+     searchQuery=next
      void browse(parent,[...stack],'search')
     }
+    searchEl.addEventListener('input',()=>{
+     if(countUnicodeChars(searchEl.value.trim())<=100)searchEl.removeAttribute('aria-invalid')
+    })
     searchEl.addEventListener('keydown',ev=>{
      if(ev.key==='Enter'&&!searchIme.guard(ev)){ev.preventDefault();runSearch()}
     })

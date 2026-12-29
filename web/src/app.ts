@@ -145,7 +145,6 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  const search=input('q','search');search.placeholder=t('搜索全部文件（/ 或 Ctrl+K）…|Search all files (/ or Ctrl+K)…|すべてのファイルを検索（/ または Ctrl+K）…')
  search.setAttribute('aria-label',t('搜索全部文件|Search all files|すべてのファイルを検索'))
  if(page==='search')search.value=arg
- search.maxLength=100
  const parent=page==='files'?arg:scope
  const scopeSelect=select('scope',{'':'全部|All|すべて',[parent||'-']:'此文件夹|This folder|このフォルダ'},scope)
  scopeSelect.setAttribute('aria-label',t('搜索范围|Search scope|検索範囲'))
@@ -171,6 +170,14 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   if(timer){clearTimeout(timer);timer=0}
   if(suggestCtrl){suggestCtrl.abort();suggestCtrl=null}
   suggest.replaceChildren()
+  if(q&&Array.from(q).length>100){
+   search.setAttribute('aria-invalid','true')
+   const warn=h('small','muted suggestWarn',t('搜索关键词不能超过 100 个字符|Search query cannot exceed 100 characters|検索キーワードは100文字以内で入力してください'))
+   warn.setAttribute('role','status')
+   suggest.replaceChildren(warn)
+   return
+  }
+  search.removeAttribute('aria-invalid')
   if(q)timer=window.setTimeout(async()=>{
    if(signal.aborted||v!==version)return
    timer=0
@@ -198,6 +205,12 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   if(searchIme.guard())return
   const q=search.value.trim()
   if(!q)return
+  if(Array.from(q).length>100){
+   search.setAttribute('aria-invalid','true')
+   toast(t('搜索关键词不能超过 100 个字符|Search query cannot exceed 100 characters|検索キーワードは100文字以内で入力してください'),true)
+   return
+  }
+  search.removeAttribute('aria-invalid')
   cancelPendingSuggest(true)
   go(searchPath(q))
  }

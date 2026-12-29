@@ -160,7 +160,7 @@ function readProgress():{data:Progress; restored:boolean}{
    return {data:initial,restored:false}
   }
   initial.step=saved.step
-  if(typeof saved.siteName==='string')initial.siteName=saved.siteName.trim().slice(0,80)
+  if(typeof saved.siteName==='string')initial.siteName=Array.from(saved.siteName.trim()).slice(0,80).join('')
   if(typeof saved.registration==='boolean')initial.registration=saved.registration
   if(typeof saved.approval==='boolean')initial.approval=saved.approval
   if(typeof saved.backup==='boolean')initial.backup=saved.backup
@@ -582,7 +582,7 @@ export function setup(token:string,signal?:AbortSignal){
   // Only an explicit allowlist of primitive, non-secret choices survives a same-tab reload.
   const {step,siteName,registration,approval,backup,intervalHours,retainDays,hardwareProfile,benchSkipped}=progress
   try{
-   sessionStorage.setItem(progressSlot,JSON.stringify({step,siteName:siteName.trim().slice(0,80),registration,approval,backup,intervalHours,retainDays,hardwareProfile:validHwProfile(hardwareProfile),benchSkipped:!!benchSkipped,expires:Date.now()+3600000}))
+   sessionStorage.setItem(progressSlot,JSON.stringify({step,siteName:Array.from(siteName.trim()).slice(0,80).join(''),registration,approval,backup,intervalHours,retainDays,hardwareProfile:validHwProfile(hardwareProfile),benchSkipped:!!benchSkipped,expires:Date.now()+3600000}))
    return true
   }catch{return false}
  }
@@ -624,7 +624,7 @@ export function setup(token:string,signal?:AbortSignal){
     token:tok,
     step:clampedStep,
     version,
-    siteName:progress.siteName.trim().slice(0,80),
+    siteName:Array.from(progress.siteName.trim()).slice(0,80).join(''),
     registration:!!progress.registration,
     approval:!!progress.approval,
     backup:!!progress.backup,
@@ -670,7 +670,7 @@ export function setup(token:string,signal?:AbortSignal){
   if(srv&&typeof srv==='object'&&Number.isInteger(srv.step)&&srv.step>=0&&srv.step<=5){
    progress.step=srv.step
    runtime.progressVersion=typeof srv.version==='number'&&Number.isInteger(srv.version)&&srv.version>=0?srv.version:0
-   progress.siteName=typeof srv.siteName==='string'?srv.siteName.trim().slice(0,80):''
+   progress.siteName=typeof srv.siteName==='string'?Array.from(srv.siteName.trim()).slice(0,80).join(''):''
    runtime.siteName=progress.siteName
    progress.registration=!!srv.registration
    progress.approval=srv.approval!==false
@@ -992,13 +992,12 @@ export function setup(token:string,signal?:AbortSignal){
      btn('丢弃已保存进度并重新开始|Discard saved progress and start over|保存済み進捗を破棄して最初から',discardAllProgress,'outline')
     ))
    }
-   const uEl=input('username','text',runtime.username||'');uEl.autocomplete='username';uEl.maxLength=64
+   const uEl=input('username','text',runtime.username||'');uEl.autocomplete='username'
    const emEl=input('email','email',runtime.email||'');emEl.autocomplete='email'
    const dnEl=input('displayName','text',runtime.displayName||'');dnEl.autocomplete='name';dnEl.placeholder=t('选填（1–40 字符，留空使用用户名）|Optional (1–40 chars; defaults to username)|任意（1〜40文字・空欄はユーザー名）')
    const password=input('password','password',runtime.password||''),confirm=input('confirm','password',runtime.confirm??runtime.password??'')
    userEl=uEl;displayEl=dnEl;passEl=password;confirmEl=confirm
    password.autocomplete=confirm.autocomplete='new-password'
-   password.minLength=10;password.maxLength=128;confirm.minLength=10;confirm.maxLength=128
    const meter=h('meter');meter.max=4
    const rLen=h('li'),rSame=h('li'),rWeak=h('li'),rMatch=h('li')
    const rulesList=h('ul','pwRules',rLen,rSame,rWeak,rMatch)
@@ -1037,9 +1036,9 @@ export function setup(token:string,signal?:AbortSignal){
    )
   }
   if(i===2){
-   const site=input('siteName','text',runtime.siteName||progress.siteName||brand());site.maxLength=80
+   const site=input('siteName','text',runtime.siteName||progress.siteName||brand())
    siteEl=site
-   site.oninput=()=>{runtime.siteName=progress.siteName=site.value.trim().slice(0,80);persist();scheduleServerSave()}
+   site.oninput=()=>{const sn=site.value.trim();runtime.siteName=progress.siteName=sn;if(Array.from(sn).length<=80){persist();scheduleServerSave()}}
    const detectedHeaders=div(hint('正在读取当前请求来源与转发头…|Reading current request origin and forwarded headers…|リクエスト元と転送ヘッダーを取得中…'))
    if(runtime.token){
     void response('/setup/diagnose?check=headers','GET',undefined,{'X-Setup-Token':String(runtime.token)},stepSig)
@@ -1458,8 +1457,9 @@ export function setup(token:string,signal?:AbortSignal){
     return
    }
    if(i===2){
-    const sn=String(v.siteName||'').trim().slice(0,80)
+    const sn=String(v.siteName||'').trim()
     if(!sn)failField(siteEl,t('请输入站点名称|Enter a site name|サイト名を入力してください'))
+    if(Array.from(sn).length>80)failField(siteEl,t('站点名称不能超过 80 个字符|Site name cannot exceed 80 characters|サイト名は 80 文字以内で入力してください'))
     runtime.siteName=progress.siteName=sn
    }
    if(i===3){

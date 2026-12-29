@@ -723,7 +723,7 @@ export function syncBrandIcons(){
  if(touch)touch.href=safeAssetURL(state.site.touchIconUrl,'/api/v1/site/logo')||defaultTouchIcon
 }
 export function userAvatar(person:{displayName?:string;username?:string;avatarUrl?:string},cls=''){
- const initial=(person.displayName||person.username||'?').slice(0,1)
+ const initial=Array.from(person.displayName||person.username||'?')[0]||'?'
  const wrap=h('span',('avatarChip '+cls).trim())
  const url=safeAssetURL(person.avatarUrl,'/api/v1/users/')||safeAssetURL(person.avatarUrl,'/api/v1/me/avatar')
  if(url){

@@ -1380,7 +1380,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  const type=typeof v==='boolean'?'checkbox':typeof v==='number'?'number':'text'
  const el=k==='mode'?select(k,{local:'内置计算验证|Local verification|内蔵認証'}):k==='locale'?select(k,{'zh-CN':'简体中文',en:'English',ja:'日本語'},String(v)):k==='theme'?select(k,{system:'自动|Auto|自動',light:'浅色|Light|ライト',dark:'深色|Dark|ダーク',black:'纯黑|Black|黒'},String(v)):input(k,type,v)
  if(key==='providers'&&k==='enabled'&&el instanceof HTMLInputElement)providersToggleEl=el
- if(key==='site'&&k==='siteName'&&el instanceof HTMLInputElement){el.maxLength=80;siteNameEl=el}
+ if(key==='site'&&k==='siteName'&&el instanceof HTMLInputElement){siteNameEl=el}
  if(key==='site'&&k==='mascot'&&el instanceof HTMLInputElement)mascotEl=el
  if(key==='site'&&k==='locale'&&el instanceof HTMLSelectElement)localeEl=el
  if(limits[k]&&el instanceof HTMLInputElement){el.min=String(limits[k][0]);el.max=String(limits[k][1])}
@@ -1499,7 +1499,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
   )
  }
  for(const locale of ['zh','en','ja'] as PageLang[]){
- const text=h('textarea');text.maxLength=k==='welcome'?80:200;text.name=k+'.'+locale;text.value=values[k]?.[locale]||''
+ const text=h('textarea');text.name=k+'.'+locale;text.value=values[k]?.[locale]||''
  langMap[locale]=text
  const langName=locale==='zh'?'简体中文':locale==='en'?'English':'日本語'
  group.append(field(langName,text))
@@ -2031,13 +2031,19 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
     )
    }
 
+   const validateGroupNameInput=(raw:string)=>{
+    const s=raw.trim()
+    const n=Array.from(s).length
+    if(n<1||n>40)throw Error(t('存储用户组名称长度须为 1 至 40 个字符|Storage group name must be 1 to 40 characters|保存先グループ名は 1〜40 文字で入力してください'))
+    if(/[\u0000-\u001f\u007f-\u009f]/.test(s))throw Error(t('存储用户组名称不能包含控制字符|Storage group name cannot contain control characters|保存先グループ名に制御文字は使用できません'))
+    return s
+   }
    const groupsBody=div()
    if(canEdit){
     const nameIn=input('name','text','')
-    nameIn.maxLength=40
     nameIn.placeholder=t('输入存储用户组名称（1–40 字）|Enter storage group name (1–40 chars)|グループ名を入力（1〜40文字）')
     groupsBody.append(topErrorForm('新建存储用户组|Create storage group|保存先グループを作成',async v=>{
-     await post('/admin/groups',{name:String(v.name||'')})
+     await post('/admin/groups',{name:validateGroupNameInput(String(v.name||''))})
      toast(t('已创建存储用户组|Storage group created|保存先グループを作成しました'))
      await afterMutate()
     },field('用户组名称|Group name|グループ名',nameIn,true)))
@@ -2070,9 +2076,9 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
      const gOps=canEdit?row(
       btn('设置存储池规则|Configure pool rule|保存先ルールを設定',()=>openGroupRuleModal(g),'outline'),
       btn('改名|Rename|名前変更',()=>{
-       const rnIn=input('name','text',gname);rnIn.maxLength=40
+       const rnIn=input('name','text',gname)
        const rd=modal('重命名存储用户组|Rename storage group|グループ名を変更',topErrorForm(save,async v=>{
-        await patch('/admin/groups/'+id(gid),{name:String(v.name||'')})
+        await patch('/admin/groups/'+id(gid),{name:validateGroupNameInput(String(v.name||''))})
         rd.close()
         toast(t('已重命名存储用户组|Storage group renamed|グループ名を変更しました'))
         await afterMutate()
@@ -2164,7 +2170,6 @@ function openIssueResetLinkModal(r:Data,item:string,onDone:()=>unknown){
  const reasonEl=h('textarea')
  reasonEl.name='reason'
  reasonEl.rows=3
- reasonEl.maxLength=200
  reasonEl.required=true
  reasonEl.placeholder=t('例如：用户遗忘密码并核实身份后协助重设|e.g., User forgot password after identity verification|例：本人確認後のパスワード再設定支援')
  const canEmail=Boolean(r.verified&&r.email&&smtpEnabled())
@@ -2465,13 +2470,18 @@ function usersPanel(signal?:AbortSignal){
  usageSel.onchange=()=>{usageFilter=usageSel.value;switchFilter(true)}
 
  const searchInput=input('q','search','')
- searchInput.maxLength=100
  searchInput.placeholder=t('按用户名、显示名称或邮箱搜索…|Search username, display name, or email…|ユーザー名・表示名・メールで検索…')
  searchInput.setAttribute('aria-label',t('搜索用户|Search users|ユーザーを検索'))
  const searchIme=trackIme(searchInput,signal)
  const runSearch=()=>{
   clearTimeout(debounceTimer)
   const next=searchInput.value.trim()
+  if(Array.from(next).length>100){
+   searchInput.setAttribute('aria-invalid','true')
+   toast(t('搜索关键词不能超过 100 个字符|Search query cannot exceed 100 characters|検索キーワードは100文字以内で入力してください'),true)
+   return
+  }
+  searchInput.removeAttribute('aria-invalid')
   if(next!==q){q=next;page=1}
   void fetchPage(true)
  }
@@ -2755,7 +2765,6 @@ function usersPanel(signal?:AbortSignal){
       confirmEl.autocomplete='off'
       confirmEl.placeholder=targetEmail||uname
       const reasonEl=input('reason','text','')
-      reasonEl.maxLength=200
       let dlg:HTMLDialogElement|null=null
       dlg=modal('计划删除账号（7 天冷静期）|Schedule account deletion (7-day grace)|アカウント削除予定（7日間猶予）',
        userIdentityBar(r),
@@ -2766,6 +2775,7 @@ function usersPanel(signal?:AbortSignal){
         if(given.toLowerCase()!==expect.toLowerCase())throw Error(t('输入的确认标识不匹配|Confirmation does not match|確認入力が一致しません'))
         const payload:Data=targetEmail?{confirmEmail:given}:{confirmUsername:given}
         const reason=String(v.reason||'').trim()
+        if(Array.from(reason).length>200)throw Error(t('删除原因不能超过 200 个字符|Reason cannot exceed 200 characters|理由は200文字以内で入力してください'))
         if(reason)payload.reason=reason
         await post(item+'/schedule-delete',payload)
         dlg?.close()
@@ -3255,7 +3265,6 @@ async function editPool(p?:Data){
  const isDefaultActive=p.id==='default'&&p.status==='active'
  const statusSel=isDefaultActive?null:select('status',{active:'读写|Active|有効',readonly:'只读|Read only|読み取り'},p.status)
  const roReasonIn=input('reason','text','')
- roReasonIn.maxLength=200
  roReasonIn.placeholder=t('请填写设为只读的原因（例如：磁盘排查、准备迁出退池）|Enter reason for read-only mode (e.g., disk check or preparing retirement)|読み取り専用にする理由を入力（例：ディスク点検・退避準備）')
  const roReasonField=field('设为只读的原因|Reason for read-only mode|読み取り専用の理由',roReasonIn,true)
  const roImmediateHint=hint('设为只读将立即生效：停止新上传、副本与迁入，原有文件可读可迁出；用户仍可删除文件，但物理清理推迟至恢复读写后执行（在途已预占上传仍可完成）。|Read-only takes effect immediately: blocks new uploads, replicas, and incoming migrations while existing files remain readable and migratable out. Users can still delete files, with physical cleanup deferred until writes are restored (already-reserved uploads can finish).|読み取り専用は即時反映され、新規アップロード・複製・移行受入を停止します（既存ファイルの閲覧・移行元からの搬出は継続、物理削除は書き込み再開まで延期、予約済みアップロードは完了可能）。')
@@ -3275,6 +3284,8 @@ async function editPool(p?:Data){
   if(!isDefaultActive&&p.status==='active'&&nextStatus==='readonly'){
    const reason=String(v.reason||'').trim()
    if(!reason)throw Error(t('将非默认池设为只读时须填写原因|A reason is required when setting a pool to read-only|読み取り専用へ変更する理由を入力してください'))
+   if(Array.from(reason).length>200)throw Error(t('设为只读的原因不能超过 200 个字符|Reason cannot exceed 200 characters|読み取り専用の理由は200文字以内で入力してください'))
+   if(/[\u0000-\u001f\u007f-\u009f]/.test(reason))throw Error(t('设为只读的原因不能包含控制字符|Reason cannot contain control characters|読み取り専用の理由に制御文字は使用できません'))
    body.reason=reason
   }
   await patch('/admin/pools/'+id(p.id),body)
@@ -4653,10 +4664,9 @@ function publishing(signal?:AbortSignal){
    }
 
    const titleInput=input('pageTitle','text')
-   titleInput.maxLength=120
    titleInput.dataset.pubFocus='title'
    const bodyInput=h('textarea')
-   bodyInput.name='pageBody';bodyInput.rows=12;bodyInput.maxLength=5000
+   bodyInput.name='pageBody';bodyInput.rows=12
    const editBtns:Record<PageLang,HTMLButtonElement>={
     zh:btn('简体中文',()=>{editLang='zh';previewLang='zh';syncEditorInputs();renderPreview()},'outline'),
     en:btn('English',()=>{editLang='en';previewLang='en';syncEditorInputs();renderPreview()},'outline'),
@@ -4672,7 +4682,7 @@ function publishing(signal?:AbortSignal){
     bodyInput.value=editBodies[editLang]
    }
    titleInput.oninput=()=>{titleInput.removeAttribute('aria-invalid');editTitles[editLang]=titleInput.value;pageDirty=true;renderPreview()}
-   bodyInput.oninput=()=>{editBodies[editLang]=bodyInput.value;pageDirty=true;renderPreview()}
+   bodyInput.oninput=()=>{bodyInput.removeAttribute('aria-invalid');editBodies[editLang]=bodyInput.value;pageDirty=true;renderPreview()}
 
    const notifyCb=input('notify','checkbox',false)
    const publishModeSel=supportsSchedule?select('publishMode',{
@@ -4691,6 +4701,7 @@ function publishing(signal?:AbortSignal){
    const errBox=h('div','error formErrorTop');errBox.role='alert';errBox.hidden=true
    const showPubErr=(msg:string,badEl?:HTMLElement|null)=>{
     titleInput.removeAttribute('aria-invalid')
+    bodyInput.removeAttribute('aria-invalid')
     effInput?.removeAttribute('aria-invalid')
     errBox.textContent=msg
     errBox.hidden=!msg
@@ -4705,8 +4716,26 @@ function publishing(signal?:AbortSignal){
     }
     return {titles:titlesOut,bodies:bodiesOut}
    }
+   const validatePageDraft=():boolean=>{
+    for(const l of langs){
+     const ttl=editTitles[l].trim()
+     if(Array.from(ttl).length>120){
+      if(editLang!==l){editLang=l;previewLang=l;syncEditorInputs();renderPreview()}
+      showPubErr(`${langLabels[l]}：${t('页面标题不能超过 120 个字符。|Page title cannot exceed 120 characters.|タイトルは 120 文字以内で入力してください。')}`,titleInput)
+      return false
+     }
+     const body=editBodies[l]
+     if(body.trim()&&Array.from(body).length>5000){
+      if(editLang!==l){editLang=l;previewLang=l;syncEditorInputs();renderPreview()}
+      showPubErr(`${langLabels[l]}：${t('页面正文不能超过 5000 个字符。|Page body cannot exceed 5000 characters.|本文は 5000 文字以内で入力してください。')}`,bodyInput)
+      return false
+     }
+    }
+    return true
+   }
    const saveDraftBtn=btn('保存草稿（不公开）|Save draft (private)|下書き保存（非公開）',async()=>{
     showPubErr('')
+    if(!validatePageDraft())return
     try{
      await patch(path,collectPayload())
      pageDirty=false
@@ -4727,6 +4756,7 @@ function publishing(signal?:AbortSignal){
      showPubErr(t('当前已有待生效的计划版本，请先在上方取消定时生效后再发布或重新安排。|A scheduled version is already pending; cancel it above before publishing or rescheduling.|発効予定の版がすでにあります。上で取り消してから公開または再予約してください。'))
      return
     }
+    if(!validatePageDraft())return
     const payload=collectPayload()
     if(!Object.keys(payload.titles).length){
      showPubErr(t('请至少为一种语言填写页面标题。|Enter a page title in at least one language.|少なくとも1つの言語でタイトルを入力してください。'),titleInput)

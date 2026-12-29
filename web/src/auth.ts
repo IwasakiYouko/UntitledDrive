@@ -66,15 +66,10 @@ export function attachPasswordMeter(pwInput:HTMLInputElement,opts:{confirmInput?
  listEl.id='pw-rules-'+(++authConsentSeq)
  const prevDesc=pwInput.getAttribute('aria-describedby')
  pwInput.setAttribute('aria-describedby',prevDesc?prevDesc+' '+listEl.id:listEl.id)
- const initMin=siteMinPasswordLength()
- pwInput.minLength=initMin;pwInput.maxLength=128
- if(opts.confirmInput){opts.confirmInput.minLength=initMin;opts.confirmInput.maxLength=128}
  const strengthNames=['未输入|Not entered|未入力','弱|Weak|弱い','一般|Fair|普通','较强|Good|良好','强|Strong|強い']
  const sync=()=>{
   const pw=pwInput.value
   const minLen=siteMinPasswordLength()
-  pwInput.minLength=minLen
-  if(opts.confirmInput)opts.confirmInput.minLength=minLen
   const chk=checkPasswordPolicy(pw,opts.getRefs(),opts.confirmInput?opts.confirmInput.value:undefined,minLen)
   meter.value=chk.score
   const sIdx=pw?Math.max(1,chk.score):0
@@ -815,7 +810,6 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
 
   const unameEl=input('username','text',String(info.suggestedUsername||''))
   unameEl.autocomplete='username'
-  unameEl.maxLength=64
   const dnameEl=input('displayName','text',String(info.nickname||''))
   dnameEl.autocomplete='name'
   dnameEl.placeholder=t('选填（1–40 字符，留空使用用户名）|Optional (1–40 chars; defaults to username)|任意（1〜40文字・空欄はユーザー名）')

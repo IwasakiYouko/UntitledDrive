@@ -134,6 +134,22 @@ export function parseEmailDomainsText(raw:string):string[]{
     }
    }
   }
+  if(section==='site'){
+   if(typeof v.siteName==='string'){
+    const sn=v.siteName.trim()
+    if(!sn||Array.from(sn).length>80)throw Error(t('站点名称长度须为 1 至 80 个字符。|Site name must be 1 to 80 characters.|サイト名は 1〜80 文字で入力してください。'))
+   }
+   for(const [k,maxR,lbl] of [['welcome',80,'欢迎语|Welcome|歓迎文'],['announcement',200,'公告|Announcement|お知らせ'],['copyright',200,'版权信息|Copyright|著作権']] as const){
+    const obj=v[k]
+    if(obj&&typeof obj==='object'){
+     for(const val of Object.values(obj as Data)){
+      if(typeof val==='string'&&Array.from(val).length>maxR){
+       throw Error(`${t(lbl)}：${t(`不能超过 ${maxR} 个字符|cannot exceed ${maxR} characters|${maxR} 文字以内で入力してください`)}`)
+      }
+     }
+    }
+   }
+  }
   if(section==='storage'&&v.versionDays!==undefined&&(!Number.isSafeInteger(v.versionDays)||v.versionDays<0||v.versionDays>365))throw Error(t('按天保留版本天数须为 0 至 365 之间的整数（0 表示关闭）。|Days to retain all versions must be an integer between 0 and 365 (0 = off).|指定日数内の全バージョン保持は 0〜365 の整数で指定してください（0 は無効）。'))
   if(section==='media'&&typeof v.officeMaxBytes==='number'&&(v.officeMaxBytes<1048576||v.officeMaxBytes>268435456))throw Error(t('Office 在线预览上限须在 1 MiB 至 256 MiB 之间。|Office preview size limit must be between 1 MiB and 256 MiB.|Office プレビュー上限は 1 MiB ～ 256 MiB の範囲で指定してください。'))
   for(const n of Object.values(v))if(typeof n==='number'&&!Number.isSafeInteger(n))throw Error(t('请使用有效整数。|Enter a valid integer.|有効な整数を入力してください。'))
