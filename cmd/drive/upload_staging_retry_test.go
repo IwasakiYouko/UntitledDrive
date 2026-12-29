@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1910,4 +1911,297 @@ func TestPublicFolderBundleMidStreamFailuresAndAbort(t *testing.T) {
 		t.Fatalf("recovery ZIP contents mismatch: keys=%d len1=%d len2=%d", len(gotEntries), len(gotEntries["bmid/01-default.bin"]), len(gotEntries["bmid/02-second.bin"]))
 	}
 	assertBundleSlotsIdle("recovery")
+}
+
+type countingBlobReader struct {
+	blobReader
+	readBytes int64
+}
+
+func (c *countingBlobReader) Read(p []byte) (int, error) {
+	n, err := c.blobReader.Read(p)
+	c.readBytes += int64(n)
+	return n, err
+}
+
+type failAfterBlobReader struct {
+	blobReader
+	remain int64
+	err    error
+}
+
+func (f *failAfterBlobReader) Read(p []byte) (int, error) {
+	if f.remain <= 0 {
+		return 0, f.err
+	}
+	if int64(len(p)) > f.remain {
+		p = p[:f.remain]
+	}
+	n, err := f.blobReader.Read(p)
+	f.remain -= int64(n)
+	return n, err
+}
+
+type corruptAtOffsetBlobReader struct {
+	blobReader
+	pos       int64
+	corruptAt int64
+}
+
+func (c *corruptAtOffsetBlobReader) Seek(offset int64, whence int) (int64, error) {
+	p, err := c.blobReader.Seek(offset, whence)
+	if err == nil {
+		c.pos = p
+	}
+	return p, err
+}
+
+func (c *corruptAtOffsetBlobReader) Read(p []byte) (int, error) {
+	n, err := c.blobReader.Read(p)
+	if n > 0 && c.corruptAt >= c.pos && c.corruptAt < c.pos+int64(n) {
+		p[c.corruptAt-c.pos] ^= 0xff
+	}
+	c.pos += int64(n)
+	return n, err
+}
+
+func TestSingleFileDownloadShortReadRangeZeroByteAndIntegrity(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	superCookie := seedUserSession(d, "sf-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "sf-u", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	const poolOff = "zz-sf-off"
+	d.addPool(poolOff, "SecretSingleFilePool", 0, 1)
+
+	uploadTo := func(pid, name string, data []byte) string {
+		t.Helper()
+		if r := callDrive("PUT", "/api/v1/admin/pool-rules/user/sf-u", superCookie,
+			strings.NewReader(fmt.Sprintf(`{"poolIds":[%q],"allowOverflow":false}`, pid)), jsonHdr); r.Code != 200 {
+			t.Fatalf("pin sf-u to %s: %d %s", pid, r.Code, r.Body.String())
+		}
+		body, ct := multipartBody(t, "", name, data)
+		up := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+		if up.Code != 200 && up.Code != 201 {
+			t.Fatalf("upload %s on %s: %d %s", name, pid, up.Code, up.Body.String())
+		}
+		return decodeJSON(t, up).s("id")
+	}
+
+	// 40 KiB exceeds io.CopyN's 32 KiB buffer so full 200 & large-Range 206 flush headers + initial bytes before mid-stream faults.
+	payload := make([]byte, 40960)
+	for i := range payload {
+		payload[i] = byte((i*37 + 11) & 0xff)
+	}
+	fMainID := uploadTo(poolOff, "stream-40k.bin", payload)
+	fZeroID := uploadTo("default", "empty-0b.txt", nil)
+
+	mkLink := func(fid string) (string, string) {
+		t.Helper()
+		r := callDrive("POST", "/api/v1/links", userCookie, strings.NewReader(jsonStr(M{"fileId": fid})), jsonHdr)
+		if r.Code != 200 && r.Code != 201 {
+			t.Fatalf("create link for %s: %d %s", fid, r.Code, r.Body.String())
+		}
+		obj := decodeJSON(t, r)
+		return obj.s("id"), obj.s("token")
+	}
+	mainLinkID, mainTok := mkLink(fMainID)
+	_, zeroTok := mkLink(fZeroID)
+
+	sentBytes, err := bulk.ReadFile(poolOff + "/.drive")
+	if err != nil {
+		t.Fatalf("read %s sentinel: %v", poolOff, err)
+	}
+	restoreSentinel := func() {
+		if _, statErr := bulk.Lstat(poolOff + "/.drive"); os.IsNotExist(statErr) {
+			_ = os.WriteFile(filepath.Join(bulk.Name(), poolOff, ".drive"), sentBytes, 0600)
+		}
+	}
+	t.Cleanup(restoreSentinel)
+
+	origHook := afterFileStreamOpen
+	t.Cleanup(func() { afterFileStreamOpen = origHook })
+
+	srv := httptest.NewServer(http.HandlerFunc(serve))
+	defer srv.Close()
+	t.Setenv("DRIVE_ORIGIN", srv.URL)
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
+	doReq := func(method, path, cookie, rng string) (*http.Response, []byte, error) {
+		t.Helper()
+		req, err := http.NewRequest(method, srv.URL+path, nil)
+		if err != nil {
+			t.Fatalf("new request %s %s: %v", method, path, err)
+		}
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: "drive", Value: cookie})
+		}
+		if rng != "" {
+			req.Header.Set("Range", rng)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		data, rerr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, data, rerr
+	}
+
+	// 1. Pre-response open failure: pool offline returns 503 JSON for both in-site and public, and public rolls back downloads/visits.
+	dlBefore := d.one("select downloads from links where id=$1", mainLinkID).n("downloads")
+	visBefore := d.one("select count(*) n from visits where link=$1 and action='download'", mainLinkID).n("n")
+	if err := bulk.Remove(poolOff + "/.drive"); err != nil {
+		t.Fatalf("remove sentinel: %v", err)
+	}
+	for _, tc := range []struct {
+		label, path, cookie string
+	}{
+		{"in-site pre-response 503", "/api/v1/files/" + fMainID + "/download", userCookie},
+		{"public pre-response 503", "/api/v1/public/" + mainTok + "/download", ""},
+	} {
+		resp, body, rerr := doReq("GET", tc.path, tc.cookie, "")
+		if rerr != nil || resp.StatusCode != 503 {
+			t.Fatalf("%s expected 503 JSON, got status=%v err=%v body=%s", tc.label, resp, rerr, string(body))
+		}
+	}
+	if dlAfter := d.one("select downloads from links where id=$1", mainLinkID).n("downloads"); dlAfter != dlBefore {
+		t.Fatalf("pre-response 503 must roll back downloads (before=%d after=%d)", dlBefore, dlAfter)
+	}
+	if visAfter := d.one("select count(*) n from visits where link=$1 and action='download'", mainLinkID).n("n"); visAfter != visBefore {
+		t.Fatalf("pre-response 503 must roll back download visits (before=%d after=%d)", visBefore, visAfter)
+	}
+	restoreSentinel()
+
+	// 2. HEAD reads 0 file bytes and returns exact Content-Length + ETag (both in-site and public).
+	for _, tc := range []struct {
+		label, path, cookie string
+	}{
+		{"in-site HEAD", "/api/v1/files/" + fMainID + "/download", userCookie},
+		{"public HEAD", "/api/v1/public/" + mainTok + "/download", ""},
+	} {
+		var counter *countingBlobReader
+		afterFileStreamOpen = func(fid string, src blobReader) blobReader {
+			if fid == fMainID {
+				counter = &countingBlobReader{blobReader: src}
+				return counter
+			}
+			return src
+		}
+		resp, body, rerr := doReq("HEAD", tc.path, tc.cookie, "")
+		afterFileStreamOpen = nil
+		if rerr != nil || resp.StatusCode != 200 || resp.Header.Get("Content-Length") != strconv.Itoa(len(payload)) || len(body) != 0 {
+			t.Fatalf("%s expected 200 CL=%d empty body, got status=%d cl=%q len=%d err=%v", tc.label, len(payload), resp.StatusCode, resp.Header.Get("Content-Length"), len(body), rerr)
+		}
+		if counter == nil || counter.readBytes != 0 {
+			t.Fatalf("%s must read 0 file bytes, got %+v", tc.label, counter)
+		}
+	}
+
+	// 3. Zero-byte file: normal GET and Range: bytes=0-0 both return 200 CL=0 cleanly on in-site and public.
+	for _, tc := range []struct {
+		label, path, cookie, rng string
+	}{
+		{"in-site 0-byte GET", "/api/v1/files/" + fZeroID + "/download", userCookie, ""},
+		{"in-site 0-byte Range", "/api/v1/files/" + fZeroID + "/download", userCookie, "bytes=0-0"},
+		{"public 0-byte GET", "/api/v1/public/" + zeroTok + "/download", "", ""},
+		{"public 0-byte Range", "/api/v1/public/" + zeroTok + "/download", "", "bytes=0-0"},
+	} {
+		resp, body, rerr := doReq("GET", tc.path, tc.cookie, tc.rng)
+		if rerr != nil || resp.StatusCode != 200 || resp.Header.Get("Content-Length") != "0" || len(body) != 0 {
+			t.Fatalf("%s expected 200 CL=0 empty body, got status=%d cl=%q len=%d err=%v", tc.label, resp.StatusCode, resp.Header.Get("Content-Length"), len(body), rerr)
+		}
+	}
+
+	// 4. Valid Range 206 reads ONLY the requested slice (never full-file reads or whole-file hash checks),
+	//    even when bytes outside the slice would mismatch the whole-file hash.
+	for _, tc := range []struct {
+		label, path, cookie string
+	}{
+		{"in-site Range 206", "/api/v1/files/" + fMainID + "/download", userCookie},
+		{"public Range 206", "/api/v1/public/" + mainTok + "/download", ""},
+	} {
+		var counter *countingBlobReader
+		afterFileStreamOpen = func(fid string, src blobReader) blobReader {
+			if fid == fMainID {
+				counter = &countingBlobReader{blobReader: &corruptAtOffsetBlobReader{blobReader: src, corruptAt: 35000}}
+				return counter
+			}
+			return src
+		}
+		resp, body, rerr := doReq("GET", tc.path, tc.cookie, "bytes=100-199")
+		afterFileStreamOpen = nil
+		if rerr != nil || resp.StatusCode != 206 || resp.Header.Get("Content-Range") != "bytes 100-199/40960" || !bytes.Equal(body, payload[100:200]) {
+			t.Fatalf("%s expected 206 exact 100-byte slice, got status=%d cr=%q len=%d err=%v", tc.label, resp.StatusCode, resp.Header.Get("Content-Range"), len(body), rerr)
+		}
+		if counter == nil || counter.readBytes != 100 {
+			t.Fatalf("%s must read only 100 slice bytes (no extra full read), got %+v", tc.label, counter)
+		}
+	}
+
+	// 5. Post-response mid-stream faults on BOTH full 200 and large Range 206 (in-site and public):
+	//    short read, read error, and full-200 tail byte corruption all abort the HTTP stream instead of clean EOF.
+	for _, tc := range []struct {
+		label, path, cookie, rng string
+		wantStatus               int
+		wrap                     func(blobReader) blobReader
+	}{
+		{
+			label: "in-site full-200 short read", path: "/api/v1/files/" + fMainID + "/download", cookie: userCookie, wantStatus: 200,
+			wrap: func(s blobReader) blobReader { return &shortBlobReader{blobReader: s, remain: 33000} },
+		},
+		{
+			label: "public full-200 short read", path: "/api/v1/public/" + mainTok + "/download", cookie: "", wantStatus: 200,
+			wrap: func(s blobReader) blobReader { return &shortBlobReader{blobReader: s, remain: 33000} },
+		},
+		{
+			label: "public full-200 mid-stream read error", path: "/api/v1/public/" + mainTok + "/download", cookie: "", wantStatus: 200,
+			wrap: func(s blobReader) blobReader {
+				return &failAfterBlobReader{blobReader: s, remain: 33000, err: errors.New("injected disk read error")}
+			},
+		},
+		{
+			label: "public full-200 same-size tail corruption", path: "/api/v1/public/" + mainTok + "/download", cookie: "", wantStatus: 200,
+			wrap: func(s blobReader) blobReader { return &corruptAtOffsetBlobReader{blobReader: s, corruptAt: 35000} },
+		},
+		{
+			label: "in-site full-200 same-size tail corruption", path: "/api/v1/files/" + fMainID + "/download", cookie: userCookie, wantStatus: 200,
+			wrap: func(s blobReader) blobReader { return &corruptAtOffsetBlobReader{blobReader: s, corruptAt: 35000} },
+		},
+		{
+			label: "public Range-206 short read inside slice", path: "/api/v1/public/" + mainTok + "/download", cookie: "", rng: "bytes=0-36863", wantStatus: 206,
+			wrap: func(s blobReader) blobReader { return &shortBlobReader{blobReader: s, remain: 33000} },
+		},
+	} {
+		afterFileStreamOpen = func(fid string, src blobReader) blobReader {
+			if fid == fMainID {
+				return tc.wrap(src)
+			}
+			return src
+		}
+		resp, body, rerr := doReq("GET", tc.path, tc.cookie, tc.rng)
+		afterFileStreamOpen = nil
+		if resp == nil || resp.StatusCode != tc.wantStatus {
+			t.Fatalf("%s expected status %d before mid-stream abort, got resp=%v err=%v", tc.label, tc.wantStatus, resp, rerr)
+		}
+		if rerr == nil {
+			t.Fatalf("%s expected client transport error on mid-stream fault, got clean EOF (len=%d)", tc.label, len(body))
+		}
+		if len(body) >= len(payload) {
+			t.Fatalf("%s aborted response must not deliver full %d bytes, got %d", tc.label, len(payload), len(body))
+		}
+	}
+
+	// 6. Healthy full 200 downloads succeed cleanly with exact bytes on both in-site and public paths.
+	for _, tc := range []struct {
+		label, path, cookie string
+	}{
+		{"in-site healthy full-200", "/api/v1/files/" + fMainID + "/download", userCookie},
+		{"public healthy full-200", "/api/v1/public/" + mainTok + "/download", ""},
+	} {
+		resp, body, rerr := doReq("GET", tc.path, tc.cookie, "")
+		if rerr != nil || resp.StatusCode != 200 || !bytes.Equal(body, payload) {
+			t.Fatalf("%s expected 200 exact 40 KiB payload, got status=%d len=%d err=%v", tc.label, resp.StatusCode, len(body), rerr)
+		}
+	}
 }

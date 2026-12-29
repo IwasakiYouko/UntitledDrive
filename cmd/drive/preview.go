@@ -17,6 +17,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"log"
 	"math"
 	"mime"
 	"net/http"
@@ -58,6 +59,7 @@ var (
 	bundleTickets             = map[string]*bundleTicket{}
 	beforeBundleFileCopy      func(ctx context.Context, isPublic bool, fileID string)
 	afterBundleOpenFile       func(fileID string, src blobReader) blobReader
+	afterFileStreamOpen       func(fileID string, src blobReader) blobReader
 	onBundleScanResult        func(rootID string, res bundleScanResult)
 	beforeBundleManifestQuery func(rootID string)
 )
@@ -1283,6 +1285,114 @@ func (c *request) finishBundleStream(z *zip.Writer, ok bool) {
 	}
 }
 
+type singleFileGuardWriter struct {
+	http.ResponseWriter
+	method       string
+	expectedSize int64
+	expectedHash string
+	status       int
+	contentLen   int64
+	hasCL        bool
+	verifyFull   bool
+	h            hash.Hash
+	seen         int64
+	written      int64
+	corrupt      bool
+	writeErr     error
+}
+
+func (g *singleFileGuardWriter) WriteHeader(code int) {
+	if g.status == 0 {
+		g.status = code
+		if rawCL := g.ResponseWriter.Header().Get("Content-Length"); rawCL != "" {
+			if n, err := strconv.ParseInt(rawCL, 10, 64); err == nil && n >= 0 {
+				g.contentLen = n
+				g.hasCL = true
+			}
+		}
+		if g.method == "GET" && code == http.StatusOK &&
+			g.hasCL && g.contentLen == g.expectedSize && g.expectedSize > 0 &&
+			g.expectedHash != "" &&
+			g.ResponseWriter.Header().Get("Content-Range") == "" &&
+			g.ResponseWriter.Header().Get("Content-Encoding") == "" {
+			g.verifyFull = true
+			g.h = sha256.New()
+		}
+	}
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *singleFileGuardWriter) Write(b []byte) (int, error) {
+	if g.status == 0 {
+		g.WriteHeader(http.StatusOK)
+	}
+	if !g.verifyFull {
+		n, err := g.ResponseWriter.Write(b)
+		g.written += int64(n)
+		if err != nil {
+			g.writeErr = err
+		}
+		return n, err
+	}
+	if g.corrupt {
+		return 0, io.ErrUnexpectedEOF
+	}
+	if len(b) == 0 {
+		return 0, nil
+	}
+	nextSeen := g.seen + int64(len(b))
+	if nextSeen > g.expectedSize {
+		g.corrupt = true
+		return 0, io.ErrUnexpectedEOF
+	}
+	if nextSeen < g.expectedSize {
+		_, _ = g.h.Write(b)
+		n, err := g.ResponseWriter.Write(b)
+		g.seen += int64(n)
+		g.written += int64(n)
+		if err != nil {
+			g.writeErr = err
+		}
+		return n, err
+	}
+	// Final chunk completing expectedSize bytes on a full 200 GET: verify full SHA-256
+	// before writing the tail so corrupted content cannot complete Content-Length cleanly.
+	_, _ = g.h.Write(b)
+	if fmt.Sprintf("%x", g.h.Sum(nil)) != g.expectedHash {
+		g.corrupt = true
+		return 0, io.ErrUnexpectedEOF
+	}
+	n, err := g.ResponseWriter.Write(b)
+	g.seen += int64(n)
+	g.written += int64(n)
+	if err != nil {
+		g.writeErr = err
+	}
+	return n, err
+}
+
+func (c *request) serveSingleFile(w http.ResponseWriter, f M, name string, mod time.Time, src blobReader) {
+	gw := &singleFileGuardWriter{
+		ResponseWriter: c.guarded(w, f.s("id")),
+		method:         c.r.Method,
+		expectedSize:   src.Size(),
+		expectedHash:   f.s("hash"),
+	}
+	http.ServeContent(gw, c.r, name, mod, src)
+	if gw.corrupt {
+		log.Printf("ALARM single-file stream integrity mismatch request_id=%s", c.reqID)
+		if c.r != nil && c.r.Context().Value(http.ServerContextKey) != nil {
+			panic(http.ErrAbortHandler)
+		}
+		return
+	}
+	if c.r.Method != "HEAD" && (gw.status == http.StatusOK || gw.status == http.StatusPartialContent) && gw.hasCL && gw.written < gw.contentLen {
+		if c.r != nil && c.r.Context().Value(http.ServerContextKey) != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}
+}
+
 func (c *request) stream(f M, op string, public bool) any {
 	if op != "download" && op != "preview" && op != "archive" && op != "thumbnail" && op != "media" && op != "playback" {
 		missing()
@@ -1308,6 +1418,9 @@ func (c *request) stream(f M, op string, public bool) any {
 		return res
 	}
 	src := c.open(f)
+	if afterFileStreamOpen != nil {
+		src = afterFileStreamOpen(f.s("id"), src)
+	}
 	c.rollback = append(c.rollback, func() { src.Close() })
 	if handled, result := c.converted(f, src, op); handled {
 		return result
@@ -1383,9 +1496,9 @@ func (c *request) stream(f M, op string, public bool) any {
 	if op == "preview" && (videoExt.MatchString(ext) || audioExt.MatchString(ext)) {
 		releaseFG := acquireForegroundPlaybackStream()
 		c.onExit = append(c.onExit, releaseFG)
-		c.after = func() { defer releaseFG(); defer src.Close(); http.ServeContent(c.guarded(w, f.s("id")), c.r, name, t, src) }
+		c.after = func() { defer releaseFG(); defer src.Close(); c.serveSingleFile(w, f, name, t, src) }
 	} else {
-		c.after = func() { defer src.Close(); http.ServeContent(c.guarded(w, f.s("id")), c.r, name, t, src) }
+		c.after = func() { defer src.Close(); c.serveSingleFile(w, f, name, t, src) }
 	}
 	return nil
 }
