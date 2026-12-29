@@ -81,6 +81,7 @@ export interface DocumentViewOptions{
  officePreview?:OfficePreviewInfo
  onDownload?:()=>void
  onAuthLost?:()=>void
+ signal?:AbortSignal
 }
 
 function canRecoverPreviewFocus(dialog:HTMLDialogElement|null,body:HTMLElement):boolean{
@@ -109,7 +110,9 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
    activeFrame=null
   }
  }
- dialog.addEventListener('close',()=>{disposed=true;reqSeq++;ctrl?.abort();ctrl=null;releaseFrame();revokeURL()},{once:true})
+ const disposeView=()=>{disposed=true;reqSeq++;ctrl?.abort();ctrl=null;releaseFrame();revokeURL()}
+ dialog.addEventListener('close',disposeView,{once:true})
+ opts?.signal?.addEventListener('abort',disposeView,{once:true})
  const run=async()=>{
   if(disposed||!dialog.open)return
   ctrl?.abort()
@@ -607,12 +610,14 @@ export interface ArchiveViewOptions{
  previewOnly?:boolean
  isPublic?:boolean
  onAuthLost?:()=>void
+ signal?:AbortSignal
 }
 
 export function archiveView(body:HTMLElement,src:(action:string)=>string,opts?:ArchiveViewOptions){
  const ctrl=new AbortController()
  const dialog=body.closest('dialog')
  dialog?.addEventListener('close',()=>ctrl.abort(),{once:true})
+ opts?.signal?.addEventListener('abort',()=>ctrl.abort(),{once:true})
  const readOnly=!!opts?.readOnly||!!opts?.previewOnly||!!opts?.isPublic
  void load(body,async()=>{
  let r:{items?:Array<{name:string;size:number;modifiedAt?:string}>}
@@ -1199,7 +1204,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   const stopP=h('p','wrap',stopMsg)
   stopP.setAttribute('role','alert')
   status.replaceChildren(stopP,...(extra.length?[h('div','row mediaActions',...extra)]:[]))
-  if(focusAfterStatusAction&&dialog?.open&&body.contains(player)){
+  if(dialog?.open&&body.contains(player)&&(focusAfterStatusAction||canRecoverPreviewFocus(dialog,body))){
    focusAfterStatusAction=false
    ;(extra[0]||dialog.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
   }

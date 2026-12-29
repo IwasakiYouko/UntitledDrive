@@ -358,16 +358,36 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  const viewerLive=h('span','srOnly')
  viewerLive.setAttribute('aria-live','polite')
  viewerLive.setAttribute('aria-atomic','true')
+ const liveNotice=h('div','envNotice row viewerNotice')
+ liveNotice.setAttribute('role','status')
+ liveNotice.hidden=true
  const body=h('div','stage'),tools=row()
  tools.setAttribute('role','toolbar')
  tools.setAttribute('aria-label',t('预览操作|Preview controls|プレビュー操作'))
- const d=modal('预览|Preview|プレビュー',publicNotice,versionNotice,viewerLive,body,tools)
+ const d=modal('预览|Preview|プレビュー',publicNotice,versionNotice,liveNotice,viewerLive,body,tools)
  d.classList.add('viewer')
  const h2=d.querySelector('h2')
  if(h2){h2.textContent=headingText;h2.title=x.name}
  let stepping=false
  let minimizing=false
+ let liveAccessLost=false
  let inPlaceAudioStep:((n:number,fromControl?:'prev'|'next'|'key')=>boolean)|null=null
+ let activeMiniOpen=():boolean=>false
+ let stopActivePreview:((reasonMsg:string)=>void)|null=null
+ const liveViewCtrl=new AbortController()
+ let liveCheckCtrl:AbortController|null=null
+ let liveCheckTimer=0
+ let liveCheckSeq=0
+ let liveDetached=false
+ const clearLiveNotice=()=>{liveNotice.hidden=true;liveNotice.replaceChildren()}
+ const detachLiveWatch=()=>{
+  if(liveDetached)return
+  liveDetached=true
+  liveCheckSeq++
+  if(liveCheckTimer){clearTimeout(liveCheckTimer);liveCheckTimer=0}
+  liveCheckCtrl?.abort();liveCheckCtrl=null
+  window.removeEventListener('fileschanged',onFilesChanged)
+ }
  d.dataset.customFocus='1'
  const restoreExitFocus=()=>{
   if(stepping||minimizing)return
@@ -383,7 +403,13 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    focusVisibleFallback()
   }
  }
- d.addEventListener('close',()=>{restoreExitFocus()})
+ d.addEventListener('close',()=>{
+  if(!minimizing&&!activeMiniOpen()){
+   detachLiveWatch()
+   liveViewCtrl.abort()
+  }
+  restoreExitFocus()
+ })
  const step=(n:number,fromControl?:'prev'|'next'|'key')=>{
   if(inPlaceAudioStep&&inPlaceAudioStep(n,fromControl))return
   stepping=true
@@ -421,12 +447,106 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   else if(e.key==='ArrowLeft')step(-1,'key')
  }
  const canShareEntry=(entry:Entry)=>!publicPath&&(!entry.permission||entry.permission==='owner')&&!entry.shareRootId
- if(!previewOnly)tools.append(btn(downloadText,()=>download(trackSrc(cur,'download'),cur.name),'outline'))
+ let downloadBtn:HTMLButtonElement|null=null
+ if(!previewOnly){
+  downloadBtn=btn(downloadText,()=>download(trackSrc(cur,'download'),cur.name),'outline')
+  tools.append(downloadBtn)
+ }
  let shareBtn:HTMLButtonElement|null=null
  if(!publicPath){
   shareBtn=btn('分享|Share|共有',()=>share(cur),'outline')
   shareBtn.hidden=!canShareEntry(cur)
   tools.append(shareBtn)
+ }
+ const reloadLatestVersion=(fresh:Entry)=>{
+  const updated:Entry={...cur,...fresh}
+  const idx=all.indexOf(cur)
+  if(idx>=0)all[idx]=updated
+  stepping=true
+  detachLiveWatch()
+  liveViewCtrl.abort()
+  d.dataset.customFocus='1'
+  d.close()
+  preview(updated,all,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,playlist:navOpts?.playlist,opener:origOpener})
+ }
+ const showRevokedPreview=(reasonMsg:string)=>{
+  if(liveAccessLost)return
+  liveAccessLost=true
+  detachLiveWatch()
+  clearLiveNotice()
+  liveViewCtrl.abort()
+  if(downloadBtn){downloadBtn.hidden=true;downloadBtn.disabled=true}
+  if(shareBtn){shareBtn.hidden=true;shareBtn.disabled=true}
+  if(stopActivePreview){
+   stopActivePreview(reasonMsg)
+   return
+  }
+  if(!d.open)return
+  const errP=h('p','wrap',reasonMsg)
+  errP.setAttribute('role','alert')
+  body.replaceChildren(h('div','stack mediaStatus',h('strong','wrap',cur.name),errP))
+  const openDialogs=document.querySelectorAll('dialog[open]')
+  const active=document.activeElement
+  if(openDialogs[openDialogs.length-1]===d&&(!active||active===document.body||!active.isConnected||active===d||body.contains(active))){
+   d.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
+  }
+ }
+ const verifyCurrentAccess=async()=>{
+  if(publicPath||liveDetached||liveAccessLost||(!d.open&&!activeMiniOpen()))return
+  const target=cur
+  const targetId=target.id
+  const seq=++liveCheckSeq
+  liveCheckCtrl?.abort()
+  const ctrl=new AbortController()
+  liveCheckCtrl=ctrl
+  try{
+   const fresh=await api<Entry>(filePath(targetId),'GET',undefined,ctrl.signal)
+   if(liveDetached||liveAccessLost||ctrl.signal.aborted||seq!==liveCheckSeq||cur.id!==targetId)return
+   cur.permission=fresh.permission
+   cur.shareRootId=fresh.shareRootId
+   if(fresh.name&&fresh.name!==cur.name){
+    cur.name=fresh.name
+    if(h2){h2.textContent=headingFor(cur);h2.title=cur.name}
+   }
+   if(shareBtn)shareBtn.hidden=!canShareEntry(cur)
+   const pinned=Boolean(!publicPath&&cur.previewVersion)
+   if(!pinned&&fresh.versionId&&cur.versionId&&fresh.versionId!==cur.versionId){
+    const msg=t('检测到该文件已更新为新版本；当前预览仍显示打开时的版本。|A newer version of this file is available; preview still shows the version opened earlier.|このファイルの新しいバージョンが保存されました（現在は開いた時点のバージョンを表示中です）。')
+    liveNotice.replaceChildren(
+     h('span','wrap',msg),
+     btn('加载最新版本|Load latest version|最新版を読み込む',()=>reloadLatestVersion(fresh),'outline')
+    )
+    liveNotice.hidden=false
+   }
+  }catch(e){
+   if(liveDetached||liveAccessLost||ctrl.signal.aborted||seq!==liveCheckSeq||cur.id!==targetId)return
+   if(e instanceof ApiError&&(e.status===403||e.status===404||e.status===410)){
+    const msg=t(isPinnedVersion
+     ?'所选文件版本已移除、原文件已移入回收站或共享访问权限已取消，已停止预览。|The selected version was removed, the file was moved to Trash, or share access was revoked. Preview stopped.|選択したバージョンが削除されたか、ファイルがゴミ箱へ移動または共有アクセス権が取り消されたためプレビューを停止しました。'
+     :'原文件已不存在、已移入回收站或共享访问权限已取消，已停止预览。|This file no longer exists, was moved to Trash, or share access was revoked. Preview stopped.|ファイルが存在しないか、ゴミ箱へ移動または共有アクセス権が取り消されたためプレビューを停止しました。')
+    showRevokedPreview(msg)
+   }
+  }finally{
+   if(liveCheckCtrl===ctrl)liveCheckCtrl=null
+  }
+ }
+ function onFilesChanged(ev:Event){
+  if(publicPath||liveDetached||liveAccessLost||(!d.open&&!activeMiniOpen()))return
+  const detail=(ev as CustomEvent<{uid?:string;reason?:string;resync?:boolean}>).detail
+  if(detail?.uid&&detail.uid!==state.user?.id)return
+  if(liveCheckTimer){clearTimeout(liveCheckTimer);liveCheckTimer=0}
+  const urgent=detail?.reason==='revoke'||detail?.resync===true
+  if(urgent){
+   void verifyCurrentAccess()
+   return
+  }
+  liveCheckTimer=window.setTimeout(()=>{
+   liveCheckTimer=0
+   void verifyCurrentAccess()
+  },400)
+ }
+ if(!publicPath){
+  window.addEventListener('fileschanged',onFilesChanged)
  }
  const error=(extra?:string)=>{
   const meta=x.kind==='file'&&Number.isFinite(Number(x.size))?size(x.size):''
@@ -441,8 +561,10 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  }
  if(!isTS&&kind==='image'){
   const image=img(src('preview'));image.alt=x.name
-  image.onerror=()=>{if(d.open)error('当前浏览器暂无法直接显示此图片格式，可下载查看。|This browser cannot display this image format directly. Download to view.|このブラウザではこの画像形式を直接表示できません。ダウンロードしてご確認ください。')}
-  d.addEventListener('close',()=>{image.onerror=null;image.removeAttribute('src')},{once:true})
+  image.onerror=()=>{if(d.open&&!liveAccessLost)error('当前浏览器暂无法直接显示此图片格式，可下载查看。|This browser cannot display this image format directly. Download to view.|このブラウザではこの画像形式を直接表示できません。ダウンロードしてご確認ください。')}
+  const clearImage=()=>{image.onerror=null;image.removeAttribute('src')}
+  d.addEventListener('close',clearImage,{once:true})
+  liveViewCtrl.signal.addEventListener('abort',clearImage,{once:true})
   body.append(image)
   let zoom=1,angle=0
   function update(){image.style.transform='scale('+zoom+') rotate('+angle+'deg)'}
@@ -498,6 +620,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      cleanup=()=>{disposeMedia();player.pause()}
     }
     d.addEventListener('close',()=>{cleanup?.();cleanup=null},{once:true})
+    liveViewCtrl.signal.addEventListener('abort',()=>{cleanup?.();cleanup=null;switchBtn.hidden=true;switchBtn.disabled=true;modeTools.replaceChildren()},{once:true})
     openText(false)
    }else if(kind==='video'||kind==='audio'){
     stopMiniPlayers()
@@ -745,6 +868,10 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      function mountTrack(nextEntry:Entry,announceChange=false):void{
       if(mediaCleaned)return
       stepGen++
+      liveCheckSeq++
+      if(liveCheckTimer){clearTimeout(liveCheckTimer);liveCheckTimer=0}
+      liveCheckCtrl?.abort();liveCheckCtrl=null
+      clearLiveNotice()
       player.removeEventListener('ended',onTrackEnded)
       disposeMedia?.();disposeMedia=null
       for(const node of [...body.childNodes])if(node!==player)node.remove()
@@ -842,9 +969,31 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        return false
       }
      }
+     activeMiniOpen=()=>!mediaCleaned&&isMinimized&&Boolean(miniBar?.isConnected)
+     stopActivePreview=(reasonMsg:string)=>{
+      const miniEl=miniBar
+      const hadMiniFocus=Boolean(miniEl&&miniEl.contains(document.activeElement))
+      cleanupMedia()
+      if(miniEl){
+       miniEl.remove()
+       toast(reasonMsg,true)
+       if(hadMiniFocus)restoreExitFocus()
+       return
+      }
+      if(!d.open)return
+      const errP=h('p','wrap',reasonMsg)
+      errP.setAttribute('role','alert')
+      body.replaceChildren(h('div','stack mediaStatus',h('strong','wrap',cur.name),errP))
+      const openDialogs=document.querySelectorAll('dialog[open]')
+      const active=document.activeElement
+      if(openDialogs[openDialogs.length-1]===d&&(!active||active===document.body||!active.isConnected||active===d||body.contains(active))){
+       d.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
+      }
+     }
      const cleanupMedia=():void=>{
       if(mediaCleaned)return
       mediaCleaned=true
+      detachLiveWatch()
       stepGen++
       miniAnnounceSeq++
       playlistCtrl.abort()
@@ -1071,7 +1220,21 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       ...mediaOpts,
       onSpeedChange:r=>{if(!mediaCleaned){speed.value=String(r);player.defaultPlaybackRate=r;void prefs({speed:String(r)}).catch(fail)}}
      })
-     const cleanupMedia=()=>{if(mediaCleaned)return;mediaCleaned=true;player.onended=null;disposeMedia()}
+     const cleanupMedia=()=>{if(mediaCleaned)return;mediaCleaned=true;detachLiveWatch();player.onended=null;disposeMedia()}
+     if(!publicPath){
+      stopActivePreview=(reasonMsg:string)=>{
+       cleanupMedia()
+       if(!d.open)return
+       const errP=h('p','wrap',reasonMsg)
+       errP.setAttribute('role','alert')
+       body.replaceChildren(h('div','stack mediaStatus',h('strong','wrap',cur.name),errP))
+       const openDialogs=document.querySelectorAll('dialog[open]')
+       const active=document.activeElement
+       if(openDialogs[openDialogs.length-1]===d&&(!active||active===document.body||!active.isConnected||active===d||body.contains(active))){
+        d.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
+       }
+      }
+     }
      speed.onchange=()=>{if(mediaCleaned||!player.isConnected)return;const rate=Number(speed.value)||1;player.defaultPlaybackRate=rate;player.playbackRate=rate;void prefs({speed:speed.value}).catch(fail)}
      tools.append(speed)
      if(kind==='audio'){
@@ -1181,9 +1344,9 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       d.addEventListener('close',()=>{if(body.contains(player)){cleanupMedia();player.pause()}})
      }
     }
-   }else if(kind==='pdf'||kind==='office')documentView(body,d,x,src('preview'),{isOffice:kind==='office',isPublic:!!publicPath,previewOnly,officePreview:offInfo,onDownload:previewOnly?undefined:()=>download(src('download'),x.name),onAuthLost})
-   else if(kind==='text')textView(body,tools,src('preview'),x.name,{previewOnly,isPublic:!!publicPath,onAuthLost,...(isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:{})})
-   else if(isZip)archiveView(body,src,{readOnly:!!publicPath||previewOnly,previewOnly,isPublic:!!publicPath,onAuthLost})
+   }else if(kind==='pdf'||kind==='office')documentView(body,d,x,src('preview'),{isOffice:kind==='office',isPublic:!!publicPath,previewOnly,officePreview:offInfo,onDownload:previewOnly?undefined:()=>download(src('download'),x.name),onAuthLost,signal:liveViewCtrl.signal})
+   else if(kind==='text')textView(body,tools,src('preview'),x.name,{previewOnly,isPublic:!!publicPath,onAuthLost,signal:liveViewCtrl.signal,...(isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:{})})
+   else if(isZip)archiveView(body,src,{readOnly:!!publicPath||previewOnly,previewOnly,isPublic:!!publicPath,onAuthLost,signal:liveViewCtrl.signal})
   },e=>{
    if(d.open){
     const errEl=h('div','error',message(e))
@@ -1595,6 +1758,7 @@ function linkCopyButtons(r:Data,onInvalidated:()=>void,itemLabel?:string,focusPr
 }
 
 export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|null;onClose?:()=>void}){
+ document.querySelectorAll<HTMLDialogElement>('dialog.shareDlg[open]').forEach(old=>old.close())
  const bindReturnFocus=(d:HTMLDialogElement)=>{
   if(!opts?.opener&&!opts?.onClose)return
   d.dataset.customFocus='1'
@@ -1607,10 +1771,14 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
   },{once:true})
  }
  if((x.permission&&x.permission!=='owner')||Boolean(x.shareRootId)){
+  const dlgCtrl=new AbortController()
   const box=div(),d=modal('共享信息|Share info|共有情報',h('strong','wrap',x.name),box)
+  d.classList.add('shareDlg')
+  d.addEventListener('close',()=>{dlgCtrl.abort()},{once:true})
   bindReturnFocus(d)
   void load(box,async()=>{
-   const info=await api<Entry>(filePath(x.id))
+   const info=await api<Entry>(filePath(x.id),'GET',undefined,dlgCtrl.signal)
+   if(!d.open||dlgCtrl.signal.aborted)return []
    const perm=String(info.permission||x.permission||'read')
    const permText=t(perm==='write'?permission.write:permission.read)
    const scopeText=t(info.shareScope==='root'
@@ -1628,34 +1796,58 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
     const sid=String(info.shareId)
     const leaveLabel='退出共享|Leave share|共有から退出'
     const leaveConfirm=lang()==='en'
-     ?`Leave shared folder "${x.name}"? You will lose access to it; the original folder remains unaffected and the owner will be notified.`
+     ?`Leave shared folder "${x.name}"? This removes that share (if another valid share path still covers it, access follows the remaining share); the original folder remains unaffected and the owner will be notified.`
      :lang()==='ja'
-      ?`共有フォルダ「${x.name}」から退出しますか？アクセス権は失われますが、元のフォルダには影響せず、所有者に通知されます。`
-      :`确定退出共享文件夹「${x.name}」？退出后将无法再访问该文件夹，不影响原文件夹内容，所有者将收到通知。`
+      ?`共有フォルダ「${x.name}」から退出しますか？この共有が解除されます（別の有効な共有経路が残る場合は残りの共有に従います）。元のフォルダには影響せず、所有者に通知されます。`
+      :`确定退出共享文件夹「${x.name}」？退出后将取消该共享关系（若仍有其他有效共享路径，将自动同步为剩余路径与权限），不影响原文件夹内容，所有者将收到通知。`
     kids.push(row(btn(leaveLabel,()=>ask(leaveLabel,leaveConfirm,async()=>{
-     await del('/shares/'+id(sid))
+     await api('/shares/'+id(sid),'DELETE',undefined,dlgCtrl.signal)
+     if(dlgCtrl.signal.aborted)return
      toast(t(done))
      onChanged?.()
-     window.dispatchEvent(new Event('fileschanged'))
-     d.close()
+     window.dispatchEvent(new CustomEvent('fileschanged',{detail:{uid:state.user?.id,reason:'revoke',resync:true}}))
+     if(d.open)d.close()
     }),'danger'),btn(closeText,()=>d.close(),'outline')))
    }else{
     kids.push(row(btn(closeText,()=>d.close(),'primary')))
    }
    return kids
-  })
+  },dlgCtrl.signal)
   return
  }
+ const dlgCtrl=new AbortController()
+ let tabCtrl:AbortController|null=null
+ let tabSeq=0
  const box=div(),d=modal('分享|Share|共有',h('strong','wrap',x.name),box)
+ d.classList.add('shareDlg')
  bindReturnFocus(d)
  let clearCreated:(()=>void)|null=null
  let linksTabBtn:HTMLButtonElement|null=null
  let membersTabBtn:HTMLButtonElement|null=null
- const focusDialogContent=(fallbackTab:HTMLButtonElement|null)=>{
-  if(!d.open)return
+ type ShareFocusTarget=boolean|{memberId?:string;memberIndex?:number;linkId?:string}
+ const focusDialogContent=(fallbackTab:HTMLButtonElement|null,targetSpec?:ShareFocusTarget)=>{
+  if(!d.open||dlgCtrl.signal.aborted)return
   const openDialogs=document.querySelectorAll('dialog[open]')
   if(openDialogs[openDialogs.length-1]!==d)return
-  const target=box.querySelector<HTMLElement>('input:not(:disabled),select:not(:disabled),textarea:not(:disabled),button:not(:disabled)')||fallbackTab||d.querySelector<HTMLElement>('button:not(:disabled)')
+  let target:HTMLElement|null=null
+  if(targetSpec&&typeof targetSpec==='object'){
+   if(targetSpec.memberId){
+    const rowEl=Array.from(box.querySelectorAll<HTMLElement>('[data-member-id]')).find(el=>el.dataset.memberId===targetSpec.memberId)
+    target=rowEl?.querySelector<HTMLElement>('select:not(:disabled),button:not(:disabled)')||null
+   }else if(typeof targetSpec.memberIndex==='number'){
+    const memberRows=Array.from(box.querySelectorAll<HTMLElement>('[data-member-id]'))
+    if(memberRows.length){
+     const rowEl=memberRows[Math.max(0,Math.min(memberRows.length-1,targetSpec.memberIndex))]
+     target=rowEl?.querySelector<HTMLElement>('select:not(:disabled),button:not(:disabled)')||null
+    }
+   }else if(targetSpec.linkId){
+    const rowEl=Array.from(box.querySelectorAll<HTMLElement>('[data-link-id]')).find(el=>el.dataset.linkId===targetSpec.linkId)
+    target=rowEl?.querySelector<HTMLElement>('button:not(:disabled)')||null
+   }
+  }
+  if(!target){
+   target=box.querySelector<HTMLElement>('input:not(:disabled),select:not(:disabled),textarea:not(:disabled),button:not(:disabled)')||fallbackTab||d.querySelector<HTMLElement>('button:not(:disabled)')
+  }
   target?.focus({preventScroll:true})
  }
  const syncDialogTabs=(membersActive:boolean)=>{
@@ -1669,12 +1861,27 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
   }
  }
  const purgeCreated=()=>{clearCreated?.();clearCreated=null}
- d.addEventListener('close',()=>{purgeCreated();box.replaceChildren()},{once:true})
- const showLinks=(refocus=false)=>{
+ d.addEventListener('close',()=>{
+  tabSeq++
+  tabCtrl?.abort();tabCtrl=null
+  dlgCtrl.abort()
+  purgeCreated()
+  box.replaceChildren()
+ },{once:true})
+ const showLinks=(refocus:ShareFocusTarget=false)=>{
+  if(!d.open||dlgCtrl.signal.aborted)return
+  const mySeq=++tabSeq
+  tabCtrl?.abort()
+  const ctrl=new AbortController()
+  tabCtrl=ctrl
   syncDialogTabs(false)
   purgeCreated()
   void load(box,async()=>{
-  const existingRes=await api('/links'+query({fileId:x.id})).catch(()=>({items:[],policy:state.user?.linkPolicy}))
+  const existingRes=await api('/links'+query({fileId:x.id}),'GET',undefined,ctrl.signal).catch(err=>{
+   if(ctrl.signal.aborted||dlgCtrl.signal.aborted||(err instanceof DOMException&&err.name==='AbortError'))throw err
+   return {items:[],policy:state.user?.linkPolicy}
+  })
+  if(!d.open||dlgCtrl.signal.aborted||ctrl.signal.aborted||mySeq!==tabSeq)return []
   const pol=normalizePolicy(existingRes.policy)
   if(state.user)state.user.linkPolicy=pol
   const existing:Data[]=existingRes.items||[]
@@ -1684,20 +1891,23 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
   }else{
    for(let idx=0;idx<existing.length;idx++){
     const r=existing[idx]
+    const lid=String(r.id)
     const st=linkState(r)
     const summary=r.expiresAt?`${t(labels.expiresAt)}: ${date(r.expiresAt)}`:t('永久有效|No expiry|無期限')
     const linkCtx=`#${idx+1} · ${summary}`
-    const editBtn=btn(editLabel,()=>editLinkModal(r,pol,()=>showLinks(true)),'outline')
+    const editBtn=btn(editLabel,()=>editLinkModal(r,pol,()=>{if(d.open&&!dlgCtrl.signal.aborted)showLinks({linkId:lid})}),'outline')
     editBtn.setAttribute('aria-label',`${t(editLabel)}：${linkCtx}`)
-    const visitsBtn=btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(String(r.id)),'outline')
+    const visitsBtn=btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(lid),'outline')
     visitsBtn.setAttribute('aria-label',`${t('访问记录|Visits|アクセス履歴')}：${linkCtx}`)
-    const ops=row(...linkCopyButtons(r,()=>showLinks(true),linkCtx),editBtn,visitsBtn)
+    const ops=row(...linkCopyButtons(r,()=>{if(d.open&&!dlgCtrl.signal.aborted)showLinks({linkId:lid})},linkCtx),editBtn,visitsBtn)
     if(!r.revokedAt){
-     const revBtn=btn(revoke,()=>ask(revoke,x.name,async()=>{await del('/links/'+id(r.id));showLinks(true)}),'danger')
+     const revBtn=btn(revoke,()=>ask(revoke,x.name,async()=>{await api('/links/'+id(lid),'DELETE',undefined,dlgCtrl.signal)},()=>{if(d.open&&!dlgCtrl.signal.aborted)showLinks({linkId:lid})}),'danger')
      revBtn.setAttribute('aria-label',`${t(revoke)}：${linkCtx}`)
      ops.append(revBtn)
     }
-    listSection.append(h('div','stack shareItem',row(h('strong','',summary),linkStatusBadge(st)),r.note&&renderNote(String(r.note)),ops))
+    const itemEl=h('div','stack shareItem',row(h('strong','',summary),linkStatusBadge(st)),r.note&&renderNote(String(r.note)),ops)
+    itemEl.dataset.linkId=lid
+    listSection.append(itemEl)
    }
   }
   if(pol.allowCreate===false){
@@ -1761,8 +1971,9 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
    const hasPassword=!!payload.password
    let r:Data
    try{
-    r=await post('/links',payload)
+    r=await api('/links','POST',payload,ctrl.signal)
    }catch(e){
+    if(!d.open||dlgCtrl.signal.aborted||ctrl.signal.aborted||mySeq!==tabSeq)return
     if(e instanceof ApiError&&e.code==='link_create_disabled'){
      const scope=typeof e.data?.scope==='string'?e.data.scope:'site'
      toast(linkCreateDisabledMessage(scope),true)
@@ -1771,11 +1982,12 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
     }
     throw e
    }
+   if(!d.open||dlgCtrl.signal.aborted||ctrl.signal.aborted||mySeq!==tabSeq)return
    const webURL=r.url?localURL(r.url):''
    const directURL=r.directUrl?localURL(r.directUrl):''
    const autoCopied=webURL?await copyStrict(webURL,'已创建并复制网页链接|Created and copied share link|リンクを作成してコピーしました',true):false
    const qr=webURL?await buildShareQRBlock(webURL,{protectedLink:hasPassword,hasDirect:!!directURL}):null
-   if(!d.open){qr?.clear();return}
+   if(!d.open||dlgCtrl.signal.aborted||ctrl.signal.aborted||mySeq!==tabSeq){qr?.clear();return}
    const webUrlEl=webURL?h('code','wrap qrUrlText',webURL):null
    const directUrlEl=directURL?h('code','wrap qrUrlText',directURL):null
    clearCreated=()=>{
@@ -1823,17 +2035,23 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
    excl.el
   )
   return [createForm,listSection]
-  }).then(()=>{if(refocus)focusDialogContent(linksTabBtn)})
+  },ctrl.signal).then(()=>{if(refocus&&d.open&&!dlgCtrl.signal.aborted&&!ctrl.signal.aborted&&mySeq===tabSeq)focusDialogContent(linksTabBtn,refocus)})
  }
- const showMembers=(refocus=false)=>{
+ const showMembers=(refocus:ShareFocusTarget=false)=>{
+  if(!d.open||dlgCtrl.signal.aborted)return
+  const mySeq=++tabSeq
+  tabCtrl?.abort()
+  const ctrl=new AbortController()
+  tabCtrl=ctrl
   syncDialogTabs(true)
   purgeCreated()
   void load(box,async()=>{
-  const allShares=await list('/shares')
+  const allShares=await list('/shares',ctrl.signal)
+  if(!d.open||dlgCtrl.signal.aborted||ctrl.signal.aborted||mySeq!==tabSeq)return []
   const members=allShares.filter(v=>v.fileId===x.id&&v.ownerId===state.user?.id)
   const emitShareChange=()=>{
    onChanged?.()
-   window.dispatchEvent(new Event('fileschanged'))
+   window.dispatchEvent(new CustomEvent('fileschanged',{detail:{uid:state.user?.id,reason:'share'}}))
   }
   const noteInput=document.createElement('textarea')
   noteInput.name='note'
@@ -1887,25 +2105,29 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
     pendingSig=sig
    }
    const reqKey=pendingKey
+   let created:Data|null=null
    try{
-    await post('/shares',payload,{'Idempotency-Key':reqKey})
+    created=await api('/shares','POST',payload,ctrl.signal,{'Idempotency-Key':reqKey})
     if(pendingKey===reqKey)resetPendingKey()
    }catch(e){
     if(e instanceof ApiError&&e.status>=400&&e.status<500&&pendingKey===reqKey)resetPendingKey()
     throw e
    }
+   if(!d.open||dlgCtrl.signal.aborted||ctrl.signal.aborted||mySeq!==tabSeq)return
    toast(t(done))
    emitShareChange()
-   showMembers(true)
+   showMembers(created?.id?{memberId:String(created.id)}:true)
   },field('完整邮箱（或站点允许的用户名）|Full email (or allowed username)|メールアドレス（または許可されたユーザー名）',targetInput,true),field(labels.permission,permInput),field('附言（可选，最多 200 字，纯文本）|Note (optional, max 200 chars, plain text)|メモ（任意・200文字以内・プレーンテキスト）',noteInput),noteCount)
   const revokeNotice=hint('修改权限或撤销共享后将立即生效；对方已下载到本地设备的内容无法收回。|Permission changes and revocations take effect promptly; content already downloaded to the recipient’s device cannot be recalled.|権限変更や共有の取り消しは速やかに反映されますが、相手が端末へダウンロード済みの内容は回収できません。')
   const listSection=h('section','stack shareSection',h('h3','',t('已共享成员|Shared members|共有メンバー')),revokeNotice)
   if(!members.length){
    listSection.append(hint('暂未与站内用户共享|Not shared with any users yet|共有メンバーはまだいません'))
   }else{
-   for(const m of members){
+   for(let mIdx=0;mIdx<members.length;mIdx++){
+    const m=members[mIdx]
+    const mid=String(m.id)
     const permSelect=select('permission',permission,m.permission)
-    const key='/shares/'+id(m.id)
+    const key='/shares/'+id(mid)
     const peer={username:m.username,displayName:m.userDisplayName,avatarUrl:m.userAvatarUrl}
     const peerName=String(m.userDisplayName||m.username||'')
     permSelect.setAttribute('aria-label',`${peerName} · ${t(labels.permission)}`)
@@ -1914,19 +2136,32 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
      :lang()==='ja'
       ?`「${peerName}」の共有アクセスを取り消しますか？このフォルダへのアクセスは停止されますが、端末へダウンロード済みの内容は回収できません。`
       :`确定撤销「${peerName}」对该文件夹的站内共享？撤销后对方将无法继续访问，但已下载到对方设备的内容无法收回。`
-    const saveMemberBtn=btn(save,async()=>{await patch(key,{permission:permSelect.value});toast(t(done));emitShareChange();showMembers(true)},'outline')
+    const saveMemberBtn=btn(save,async()=>{
+     await api(key,'PATCH',{permission:permSelect.value},ctrl.signal)
+     if(!d.open||dlgCtrl.signal.aborted||ctrl.signal.aborted||mySeq!==tabSeq)return
+     toast(t(done))
+     emitShareChange()
+     showMembers({memberId:mid})
+    },'outline')
     saveMemberBtn.setAttribute('aria-label',`${t(save)}：${peerName}`)
-    const revokeMemberBtn=btn(revoke,()=>ask(revoke,revokeConfirm,async()=>{await del(key);toast(t(done));emitShareChange();showMembers(true)}),'danger')
+    const revokeMemberBtn=btn(revoke,()=>ask(revoke,revokeConfirm,async()=>{
+     await api(key,'DELETE',undefined,dlgCtrl.signal)
+     if(dlgCtrl.signal.aborted)return
+     toast(t(done))
+     emitShareChange()
+    },()=>{if(d.open&&!dlgCtrl.signal.aborted&&mySeq===tabSeq)showMembers({memberIndex:mIdx})}),'danger')
     revokeMemberBtn.setAttribute('aria-label',`${t(revoke)}：${peerName}`)
-    listSection.append(h('div','stack shareItem',
+    const itemEl=h('div','stack shareItem',
      row(userAvatar(peer,'userAvatar'),h('strong','wrap',peerName),m.userDisplayName&&m.username&&m.userDisplayName!==m.username&&h('small','muted','@'+m.username),m.createdAt&&h('small','muted end',`${t(labels.sharedAt)}：${date(m.createdAt)}`)),
      typeof m.note==='string'&&m.note.trim()?renderPlainShareNote(m.note):null,
      row(permSelect,saveMemberBtn,revokeMemberBtn)
-    ))
+    )
+    itemEl.dataset.memberId=mid
+    listSection.append(itemEl)
    }
   }
   return [addForm,listSection]
-  }).then(()=>{if(refocus)focusDialogContent(membersTabBtn)})
+  },ctrl.signal).then(()=>{if(refocus&&d.open&&!dlgCtrl.signal.aborted&&!ctrl.signal.aborted&&mySeq===tabSeq)focusDialogContent(membersTabBtn,refocus)})
  }
  if(x.kind==='folder'){
   const internal='站内共享|Share with users|ユーザーと共有'
