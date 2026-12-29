@@ -1080,28 +1080,51 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const pickableCols=['size','updatedAt','kind','createdAt','permission']
  const widths:Data={size:85,updatedAt:145,deletedAt:145,deletedByName:140,createdAt:145,kind:85,permission:85,ownerName:120,sharedAt:145}
  const defaults=['size','updatedAt']
- const stored=pref('columns')
- let chosen:string[]=Array.isArray(stored)?stored.filter(k=>pickableCols.includes(k)):defaults.slice()
+ const storedRaw=state.user?.preferences?.columns
+ let chosen:string[]=Array.isArray(storedRaw)?storedRaw.map(String).filter((k,idx,arr)=>pickableCols.includes(k)&&arr.indexOf(k)===idx):defaults.slice()
  function columns(){
  const box=div()
- const update=()=>{
- void prefs({columns:[...chosen]}).catch(fail);draw();render()
+ const colLive=h('span','srOnly');colLive.setAttribute('aria-live','polite');colLive.setAttribute('aria-atomic','true')
+ const update=(focusTarget?:{k:string;act:'cb'|'up'|'down'},note?:string)=>{
+  const prev=chosen.slice()
+  draw();render(focusTarget)
+  if(note){colLive.textContent='';queueMicrotask(()=>{colLive.textContent=note})}
+  void prefs({columns:[...chosen]}).catch(e=>{chosen=prev;draw();render(focusTarget);fail(e)})
  }
- const render=()=>{
- box.replaceChildren()
- for(const k of [...chosen,...pickableCols.filter(k=>!chosen.includes(k))]){
- const cb=input(k,'checkbox',chosen.includes(k)),i=chosen.indexOf(k)
- cb.onchange=()=>{chosen=cb.checked?[...chosen,k]:chosen.filter(c=>c!==k);update()}
- const move=(j:number)=>{chosen.splice(i,1);chosen.splice(j,0,k);update()}
- box.append(row(
-  field(cols[k],cb),
-  i>0&&btn('↑',()=>move(i-1),'end icon',`${t(cols[k])} · ${t('上移|Move up|上へ移動')}`),
-  i>=0&&i<chosen.length-1&&btn('↓',()=>move(i+1),'icon',`${t(cols[k])} · ${t('下移|Move down|下へ移動')}`)
- ))
- }
+ const render=(focusTarget?:{k:string;act:'cb'|'up'|'down'})=>{
+  box.replaceChildren()
+  const ordered=[...chosen,...pickableCols.filter(k=>!chosen.includes(k))]
+  for(const k of ordered){
+   const cb=input(k,'checkbox',chosen.includes(k)),i=chosen.indexOf(k)
+   cb.dataset.colKey=k
+   cb.onchange=()=>{
+    const colName=t(cols[k])
+    chosen=cb.checked?[...chosen,k]:chosen.filter(c=>c!==k)
+    update({k,act:'cb'},`${colName}：${t(cb.checked?'已显示|shown|表示':'已隐藏|hidden|非表示')}`)
+   }
+   const move=(j:number,dir:'up'|'down')=>{
+    chosen.splice(i,1);chosen.splice(j,0,k)
+    update({k,act:dir},`${t(cols[k])} · ${t(dir==='up'?'已上移|moved up|上へ移動':'已下移|moved down|下へ移動')}`)
+   }
+   const upBtn=i>0?btn('↑',()=>move(i-1,'up'),'end icon',`${t(cols[k])} · ${t('上移|Move up|上へ移動')}`):null
+   if(upBtn){upBtn.dataset.colKey=k;upBtn.dataset.colMove='up'}
+   const downBtn=i>=0&&i<chosen.length-1?btn('↓',()=>move(i+1,'down'),'icon',`${t(cols[k])} · ${t('下移|Move down|下へ移動')}`):null
+   if(downBtn){downBtn.dataset.colKey=k;downBtn.dataset.colMove='down'}
+   box.append(row(field(cols[k],cb),upBtn,downBtn))
+  }
+  if(focusTarget){
+   const {k,act}=focusTarget
+   const target=act==='cb'
+    ?box.querySelector<HTMLElement>(`input[data-col-key="${k}"]`)
+    :(box.querySelector<HTMLElement>(`button[data-col-key="${k}"][data-col-move="${act}"]`)
+     ||box.querySelector<HTMLElement>(`button[data-col-key="${k}"]`)
+     ||box.querySelector<HTMLElement>(`input[data-col-key="${k}"]`))
+   target?.focus({preventScroll:true})
+  }
  }
  render()
- modal('列设置|Columns|列の設定',hint('始终显示名称和操作|Name and actions are always visible|名前と操作は常に表示'),box,btn('恢复默认|Reset|初期化',()=>{chosen=defaults.slice();update()}))
+ const resetBtn=btn('恢复默认|Reset|初期化',()=>{chosen=defaults.slice();update(undefined,t('已恢复默认列设置|Restored default columns|既定の列設定に戻しました'))},'outline')
+ const d=modal('列设置|Columns|列の設定',hint('始终显示名称和操作；修改将按账号保存，刷新后保持。|Name and actions are always visible; settings are saved to your account across refreshes.|名前と操作は常に表示されます。設定はアカウントに保存され再読み込み後も維持されます。'),colLive,box,row(resetBtn,btn(closeText,()=>d.close(),'end primary')))
  }
  const kindLabels:Data={folder:'文件夹|Folder|フォルダ',image:views.images,audio:views.audio,video:views.videos,office:views.documents,pdf:'PDF|PDF|PDF',text:views.documents,zip:views.archives,other:'其他|Other|その他'}
  const permLabel=(p?:string)=>t(({read:'只读|Read|読取',write:'读写|Write|書込',owner:'所有者|Owner|所有者'} as Data)[p||'owner']||'—')
