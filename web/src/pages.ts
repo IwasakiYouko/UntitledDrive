@@ -795,7 +795,19 @@ export function branding(values:Data){
  const preview=img('','bgPreview');preview.hidden=!background
  if(background)preview.src=background
  const file=input('','file');file.accept='image/png,image/webp,image/jpeg'
- const clear=()=>{background='';preview.hidden=true;file.value=''}
+ const el=div()
+ const notifyDraft=()=>{el.dispatchEvent(new Event('input',{bubbles:true}))}
+ const clear=()=>{background='';preview.hidden=true;file.value='';notifyDraft()}
+ const resetColor=()=>{use.checked=false;primary.value='#b23f73';updateColorReport();notifyDraft()}
+ const resetDraft=()=>{
+  background=values.background||''
+  preview.hidden=!background
+  preview.src=background||''
+  file.value=''
+  use.checked=!!values.primary
+  primary.value=values.primary||'#b23f73'
+  updateColorReport()
+ }
  file.onchange=async()=>{
  const source=file.files?.[0];if(!source)return
  try{
@@ -808,10 +820,18 @@ export function branding(values:Data){
  const data=canvas.toDataURL('image/webp',.8)
  if(data.length>900000)throw Error(t('图片过大，请先压缩|Compress this image first|画像を圧縮してください'))
  preview.src=background=data;preview.hidden=false
+ notifyDraft()
  }catch(e){fail(e);file.value=''}
  }
- const el=div(field('登录背景|Login background|ログイン背景',file),preview,btn('恢复默认背景|Reset background|背景をリセット',clear),field('启用站点配色|Enable site color|サイト配色',use),field('站点主色|Site primary color|サイトメインカラー',primary),colorReport)
- return {el,read:()=>({background,primary:use.checked?primary.value:'',custom:undefined})}
+ el.append(
+  field('登录背景|Login background|ログイン背景',file),
+  preview,
+  row(btn('恢复默认背景|Reset background|背景をリセット',clear,'outline')),
+  field('启用站点配色|Enable site color|サイト配色',use),
+  row(field('站点主色|Site primary color|サイトメインカラー',primary),btn('恢复默认配色|Reset default color|既定配色に戻す',resetColor,'outline')),
+  colorReport
+ )
+ return {el,read:()=>({background,primary:use.checked?primary.value:'',custom:undefined}),resetDraft}
 }
 const clamp=(v:number,min:number,max:number)=>Math.max(min,Math.min(max,v))
 const assetTypes=['image/png','image/jpeg','image/webp']

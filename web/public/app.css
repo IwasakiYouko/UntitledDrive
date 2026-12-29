@@ -412,6 +412,7 @@ body:has(.player) .tasks{bottom:calc(168px + env(safe-area-inset-bottom));max-he
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 @media(min-width:800px){.table:not(.grid) .fileRow{grid-template-columns:var(--layout)}}
 .bgPreview{max-width:100%;max-height:210px;object-fit:contain}
+.sitePreviewMobile{max-width:340px;padding:12px;border-radius:var(--r-ctl);border:1px dashed var(--border-strong);background:var(--surface-sunken)}
 .cropDialog{overflow:auto}
 .cropDialog>*{flex-shrink:0}
 .cropDialog .row h2{min-width:0;overflow-wrap:anywhere}

@@ -1577,12 +1577,45 @@ function settings(key:string,onSaved?:()=>void){
   const dirtyTag=h('span','stateTag warn poolTag',t('预览 · 尚未保存|Preview · unsaved|プレビュー・未保存'))
   dirtyTag.hidden=true
   let previewLang:PageLang=normalizeLangCode(lang())
+  let previewViewport:'desktop'|'mobile'='desktop'
   let isDirty=false
   const prevBtns:Record<PageLang,HTMLButtonElement>={
    zh:btn('简体中文',()=>{previewLang='zh';updatePreview(false)},'outline'),
    en:btn('English',()=>{previewLang='en';updatePreview(false)},'outline'),
    ja:btn('日本語',()=>{previewLang='ja';updatePreview(false)},'outline')
   }
+  const vpBtns:Record<'desktop'|'mobile',HTMLButtonElement>={
+   desktop:btn('桌面预览|Desktop|デスクトップ',()=>{previewViewport='desktop';updatePreview(false)},'outline'),
+   mobile:btn('手机预览|Mobile|モバイル',()=>{previewViewport='mobile';updatePreview(false)},'outline')
+  }
+  const discardBtn=btn('放弃改动|Discard changes|変更を破棄',()=>{
+   if(siteNameEl)siteNameEl.value=String(values.siteName||'阳子云空间')
+   if(mascotEl)mascotEl.checked=values.mascot!==false
+   if(localeEl)localeEl.value=String(values.locale||'zh-CN')
+   const themeSel=f.querySelector<HTMLSelectElement>('select[name="theme"]')
+   if(themeSel)themeSel.value=String(values.theme||'system')
+   for(const k of multilingual){
+    const lm=multiTextEls[k]
+    if(!lm)continue
+    for(const l of ['zh','en','ja'] as PageLang[])lm[l].value=String(values[k]?.[l]||'')
+   }
+   if(annEnabledEl){
+    const hasAnn=['zh','en','ja'].some(l=>Boolean(String(values.announcement?.[l]||'').trim()))
+    annEnabledEl.checked=values.announcementEnabled!==undefined?Boolean(values.announcementEnabled):hasAnn
+   }
+   if(annLevelEl)annLevelEl.value=values.announcementLevel==='important'?'important':'info'
+   if(annScopeEl){
+    annScopeEl.value=values.announcementScope==='public'?'public':'logged_in'
+    annScopeEl.dispatchEvent(new Event('change',{bubbles:false}))
+   }
+   if(annStartEl)annStartEl.value=isoToLocalInput(values.announcementStart)
+   if(annEndEl)annEndEl.value=isoToLocalInput(values.announcementEnd)
+   brandEditor?.resetDraft()
+   isDirty=false
+   updatePreview(false)
+   toast(t('已放弃未保存的草稿改动|Unsaved draft changes discarded|未保存の下書きを破棄しました'))
+  },'outline')
+  discardBtn.hidden=true
   const resolveDraft=(map:Record<PageLang,HTMLTextAreaElement>|undefined,fb:PageLang)=>{
    if(!map)return {text:'',usedLang:''}
    const order:PageLang[]=[]
@@ -1596,16 +1629,23 @@ function settings(key:string,onSaved?:()=>void){
   const updatePreview=(markDirty:boolean)=>{
    if(markDirty)isDirty=true
    dirtyTag.hidden=!isDirty
+   discardBtn.hidden=!isDirty
    for(const l of ['zh','en','ja'] as PageLang[]){
     prevBtns[l].className=previewLang===l?'primary':'outline'
     prevBtns[l].setAttribute('aria-pressed',String(previewLang===l))
    }
+   for(const vp of ['desktop','mobile'] as const){
+    vpBtns[vp].className=previewViewport===vp?'primary':'outline'
+    vpBtns[vp].setAttribute('aria-pressed',String(previewViewport===vp))
+   }
+   previewBody.classList.toggle('sitePreviewMobile',previewViewport==='mobile')
    const fb=normalizeLangCode(localeEl?localeEl.value:values.locale)
    const sn=(siteNameEl?.value||'').trim()||'阳子云空间'
    const showMascot=mascotEl?mascotEl.checked:values.mascot!==false
    const wRes=resolveDraft(multiTextEls.welcome,fb)
    const aRes=resolveDraft(multiTextEls.announcement,fb)
    const cRes=resolveDraft(multiTextEls.copyright,fb)
+   const brandDraft=brandEditor?brandEditor.read():{background:values.background||'',primary:values.primary||''}
    const makePreviewLine=(lbl:string,r:{text:string;usedLang:string},emptyText:string)=>{
     const valEl=h('span','wrap',r.text||t(emptyText))
     if(r.usedLang)valEl.lang=r.usedLang==='zh'?'zh-CN':r.usedLang
@@ -1616,16 +1656,23 @@ function settings(key:string,onSaved?:()=>void){
    const annLvl=annLevelEl?.value==='important'?'important':'info'
    const annScp=annScopeEl?.value==='public'?'public':'logged_in'
    const annMetaTag=annOn?` [${t(annLvl==='important'?'重要|Important|重要':'普通|Normal|通常')} · ${t(annScp==='public'?'含访客页|Public|公開含む':'仅登录后|Signed-in|ログイン後')}]`:''
+   const welcomeEmpty=previewViewport==='mobile'
+    ?'（未自定义时手机端不显示默认欢迎语）|(default welcome hidden on mobile)|（未設定時はモバイルで非表示）'
+    :'（使用出厂默认欢迎语）|(uses default welcome text)|（既定の歓迎文を表示）'
    previewBody.replaceChildren(
     row(h('strong','word',sn),h('span','stateTag '+(showMascot?'poolTag':'warn poolTag'),showMascot?t('显示看板娘|Mascot visible|マスコット表示'):t('隐藏看板娘|Mascot hidden|マスコット非表示'))),
-    makePreviewLine(policies.welcome,wRes,'（使用出厂默认欢迎语）|(uses default welcome text)|（既定の歓迎文を表示）'),
+    makePreviewLine(policies.welcome,wRes,welcomeEmpty),
     makePreviewLine(policies.announcement,annOn?{text:aRes.text?aRes.text+annMetaTag:'',usedLang:aRes.usedLang}:{text:'',usedLang:''},annOn?'（已开启但三语均为空，保存前请至少填写一种语言）|(enabled but blank; add text before saving)|（有効ですが未入力です）':'（已关闭，不显示公告）|(disabled; hidden)|（無効・非表示）'),
-    makePreviewLine(policies.copyright,cRes,'（未填写，不显示页脚版权）|(blank; hidden)|（未入力・非表示）')
+    makePreviewLine(policies.copyright,cRes,'（未填写，不显示页脚版权）|(blank; hidden)|（未入力・非表示）'),
+    row(
+     h('small','muted',`${t('登录背景|Login background|ログイン背景')}：${brandDraft.background?t('自定义背景图（纯黑模式不显示）|Custom image (hidden in Pure Black)|カスタム背景（純黒時は非表示）'):t('默认渐变|Default gradient|既定グラデーション')}`),
+     h('small','muted',`${t('站点配色|Site color|サイト配色')}：${brandDraft.primary?String(brandDraft.primary):t('未启用（仅樱粉/蔚蓝）|Disabled (Sakura/Azure only)|無効（桜色・青のみ）')}`)
+    )
    )
   }
   const previewCard=card(
-   row(h('strong','',t('站点文案实时预览（切换预览语言不改变界面语言）|Live site copy preview (switching preview language keeps UI language)|サイト文言リアルタイムプレビュー（UI言語は変更しません）')),dirtyTag),
-   row(prevBtns.zh,prevBtns.en,prevBtns.ja),
+   row(h('strong','',t('站点文案实时预览（切换预览语言不改变界面语言）|Live site copy preview (switching preview language keeps UI language)|サイト文言リアルタイムプレビュー（UI言語は変更しません）')),dirtyTag,discardBtn),
+   row(prevBtns.zh,prevBtns.en,prevBtns.ja,vpBtns.desktop,vpBtns.mobile),
    previewBody
   )
   previewCard.classList.add('sitePreviewCard')
