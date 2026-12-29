@@ -2,6 +2,7 @@
 package main
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	_ "embed"
 	"fmt"
@@ -377,20 +378,93 @@ func (c *request) mail() any {
 		deny()
 	}
 	prefix := purpose + ":" + uid + ":" + email + ":"
+	otpDigest := digest("otp:" + purpose + ":" + uid)
 	if c.path == "/email/send" {
-		limit("send:"+uid, 1)
+		idemKey := strings.TrimSpace(c.r.Header.Get("Idempotency-Key"))
+		if len(idemKey) > 128 {
+			bad()
+		}
+		var idemDigest string
+		if idemKey != "" {
+			idemDigest = digest("otp-idem:" + purpose + ":" + uid + ":" + email + ":" + idemKey)
+			if c.one("select digest from challenges where digest=$1 and purpose='otp-idem' and expires>now()", idemDigest) != nil {
+				return nil
+			}
+		}
+		emailHash := digest("email:" + email)
+		coolKey := "otp-cool:" + emailHash
+		emHourKey := "otp-em-h:" + emailHash
+		emDayKey := "otp-em-d:" + emailHash
+		ipHourKey := "otp-ip-h:" + c.peerKey()
+		uidDayKey := "otp-uid-d:" + uid
+		if c.getAttempt(coolKey).count >= 1 {
+			fail(429, "limited", "验证码发送过于频繁，请 60 秒后再试")
+		}
+		if c.getAttempt(emHourKey).count >= 5 || c.getAttempt(emDayKey).count >= 10 || c.getAttempt(ipHourKey).count >= 10 || c.getAttempt(uidDayKey).count >= 20 {
+			fail(429, "limited", "验证码发送次数已达上限，请稍后再试")
+		}
 		n, e := rand.Int(rand.Reader, big.NewInt(1000000))
 		must(e)
 		code := fmt.Sprintf("%06d", n.Int64())
 		c.rows("delete from challenges where subject=$1 and purpose=$2", uid, purpose)
-		c.rows("insert into challenges(digest,purpose,subject,expires) values($1,$2,$3,now()+interval '10 minutes')", digest(prefix+code), purpose, uid)
+		c.rows("delete from login_attempts where subject=$1", "otp-fail:"+purpose+":"+otpDigest)
+		c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,$2,$3,$4,now()+interval '10 minutes')",
+			otpDigest, purpose, uid, seal(digest(prefix+code)))
+		if idemDigest != "" {
+			c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'otp-idem',$2,'',now()+interval '5 minutes') on conflict(digest) do update set expires=excluded.expires",
+				idemDigest, uid)
+		}
+		nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+		recordQuotaWindow := func(subj string, dur time.Duration) {
+			untilStr := time.Now().Add(dur).UTC().Format(time.RFC3339Nano)
+			c.rows(`insert into login_attempts(subject,failures,until_at,next_at) values($1,1,$2,$3)
+				on conflict(subject) do update set
+					failures=case when login_attempts.until_at<=now() then 1 else login_attempts.failures+1 end,
+					until_at=case when login_attempts.until_at<=now() then excluded.until_at else login_attempts.until_at end,
+					next_at=excluded.next_at`, subj, untilStr, nowStr)
+		}
+		recordQuotaWindow(coolKey, 60*time.Second)
+		recordQuotaWindow(emHourKey, time.Hour)
+		recordQuotaWindow(emDayKey, 24*time.Hour)
+		recordQuotaWindow(ipHourKey, time.Hour)
+		recordQuotaWindow(uidDayKey, 24*time.Hour)
 		sendLogged(email, purpose+" 验证码 "+code+"，10 分钟内有效。", purpose, uid)
 		return nil
 	}
-	limit("verify:"+uid, 6)
-	if c.one("delete from challenges where digest=$1 and purpose=$2 and subject=$3 and expires>now() returning subject", digest(prefix+m.s("code")), purpose, uid) == nil {
+	limit("verify:"+uid, 12)
+	x := c.one("select digest,payload from challenges where purpose=$1 and subject=$2 and expires>now() order by created desc limit 1", purpose, uid)
+	if x == nil {
 		deny()
 	}
+	codeHash := digest(prefix + strings.TrimSpace(m.s("code")))
+	matched := false
+	if payload := x.s("payload"); payload != "" {
+		expected := unseal(payload)
+		matched = expected != "" && hmac.Equal([]byte(expected), []byte(codeHash))
+	} else {
+		matched = hmac.Equal([]byte(x.s("digest")), []byte(codeHash))
+	}
+	failKey := "otp-fail:" + purpose + ":" + x.s("digest")
+	if !matched {
+		count := c.getAttempt(failKey).count + 1
+		if count >= 5 {
+			c.rows("delete from challenges where digest=$1 and purpose=$2", x.s("digest"), purpose)
+			c.rows("delete from login_attempts where subject=$1", failKey)
+			c.rows("COMMIT")
+			fail(403, "otp_invalidated", "验证码连续错误 5 次已作废，请重新获取验证码")
+		}
+		nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+		untilStr := time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339Nano)
+		c.rows("insert into login_attempts(subject,failures,until_at,next_at) values($1,$2,$3,$4) on conflict(subject) do update set failures=excluded.failures,until_at=excluded.until_at,next_at=excluded.next_at",
+			failKey, count, untilStr, nowStr)
+		c.rows("COMMIT")
+		rem := 5 - count
+		failExtra(403, "forbidden", fmt.Sprintf("验证码错误，还可重试 %d 次", rem), M{"attemptsRemaining": rem})
+	}
+	if c.one("delete from challenges where digest=$1 and purpose=$2 and subject=$3 and expires>now() returning subject", x.s("digest"), purpose, uid) == nil {
+		deny()
+	}
+	c.rows("delete from login_attempts where subject=$1", failKey)
 	switch purpose {
 	case "login":
 		return c.login(uid, "email")

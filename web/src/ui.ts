@@ -81,6 +81,7 @@ const errors:Data={
  totp_challenge_expired:'二次验证已过期或已作废，请返回重新登录|Two-step verification expired or was invalidated. Sign in again.|二段階認証が期限切れまたは無効になりました。もう一度ログインしてください。',
  totp_challenge_invalidated:'二次验证连续错误 5 次，本次登录已作废，请重新输入第一因素登录|Too many invalid codes (5). This sign-in attempt was invalidated; sign in again from the first step.|確認コードを5回連続で間違えたため、このログインは無効になりました。最初からログインし直してください。',
  totp_secret_regenerated:'验证码连续错误 5 次，已自动重新生成新密钥，请重新添加验证器后再试|Too many invalid codes (5). A new secret key was generated; add the new key to your authenticator and retry.|確認コードを5回連続で間違えたため、新しいシークレットキーを再生成しました。認証アプリに再登録してからお試しください。',
+ otp_invalidated:'验证码连续错误 5 次已作废，请重新获取验证码|Verification code invalidated after 5 failed attempts. Request a new code.|確認コードを5回連続で間違えたため無効になりました。新しいコードを再送信してください。',
  unbound:'这个第三方账号还没有绑定到本站账号。已有账号请先登录并在个人设置中绑定；没有账号请使用邀请链接|This third-party account is not linked yet. Sign in to an existing account to link it in Settings, or use an invite link.|この外部アカウントはまだ連携されていません。既存アカウントでログインして設定から連携するか、招待リンクをご利用ください。',
  admin_local_only:'管理员不能使用快捷登录，请使用本地账号和密码登录|Administrators cannot use third-party sign-in. Sign in with your local username and password.|管理者は外部ログインを利用できません。ローカルのアカウントとパスワードでログインしてください。',
  oauth_register_expired:'首次登录注册会话已过期或已完成，请重新发起快捷登录|First-time sign-in registration session expired or already completed. Start third-party sign-in again.|初回ログイン登録セッションが期限切れまたは完了しています。もう一度外部ログインを開始してください。',
