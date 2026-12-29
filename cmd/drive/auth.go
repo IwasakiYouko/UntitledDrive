@@ -67,6 +67,14 @@ func password(p string, u M) string {
 	validatePasswordPolicy(p, u)
 	return passwordOp(p, "")
 }
+func (c *request) hashPassword(p string, u M) string {
+	minLen := defaultMinPasswordLength
+	if c != nil && c.db != nil {
+		minLen = authMinPasswordLength(c.optionalSettings("auth"))
+	}
+	validatePasswordPolicyWithMin(p, u, minLen)
+	return passwordOp(p, "")
+}
 func (c *request) createManagedUserWithoutPassword(role string) M {
 	m := c.data
 	email := strings.ToLower(strings.TrimSpace(m.s("email")))
@@ -154,10 +162,10 @@ func (c *request) createWithTermsQuota(role, status string, termsVer *int64, ter
 	uid := id()
 	if termsVer != nil {
 		c.rows("insert into users(id,username,display_name,password,email,role,status,quota,accepted_terms_version,accepted_terms_at,accepted_terms_lang) values($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),$10)",
-			uid, name, displayName, password(m.s("password"), m), email, role, status, quota, *termsVer, termsLang)
+			uid, name, displayName, c.hashPassword(m.s("password"), m), email, role, status, quota, *termsVer, termsLang)
 	} else {
 		c.rows("insert into users(id,username,display_name,password,email,role,status,quota) values($1,$2,$3,$4,$5,$6,$7,$8)",
-			uid, name, displayName, password(m.s("password"), m), email, role, status, quota)
+			uid, name, displayName, c.hashPassword(m.s("password"), m), email, role, status, quota)
 	}
 	c.audit("create", uid)
 	return c.user(uid)
@@ -1261,7 +1269,9 @@ func (c *request) auth() any {
 		}
 		smtpOn := c.settings("smtp").b("enabled")
 		site["emailLogin"] = a.b("emailLogin") && smtpOn
-		site["emailReset"] = smtpOn
+		site["emailReset"] = smtpOn && authEmailResetEnabled(a)
+		site["minPasswordLength"] = authMinPasswordLength(a)
+		site["shareByName"] = a.b("shareByName")
 		site["termsVersion"] = c.currentEffectiveTermsVersion()
 		site["officePreview"] = officePublicAvailability(c.optionalSettings("media"))
 		site["detectedLanguage"] = detectedSiteLocale(c.r.Header.Get("Accept-Language"), site.s("locale"))
@@ -1593,7 +1603,7 @@ func (c *request) auth() any {
 			}
 		}
 		u := c.user(c.uid)
-		hashed := password(newPwd, u)
+		hashed := c.hashPassword(newPwd, u)
 		hadTotpSetup := c.one("select 1 x from challenges where digest=$1 and purpose='totp-setup' and subject=$2 and expires>now()", totpSetupDigest(c.sid), c.uid) != nil
 		newSID := id()
 		newTok := id()
@@ -1905,7 +1915,7 @@ func (c *request) revokeOthers() {
 	c.queueEvictOtherSessions(c.uid, c.sid, "session_revoked")
 }
 func (c *request) resetPassword(uid, p string) {
-	c.rows("update users set password=$2 where id=$1", uid, password(p, c.user(uid)))
+	c.rows("update users set password=$2 where id=$1", uid, c.hashPassword(p, c.user(uid)))
 	c.rows("delete from sessions where uid=$1", uid)
 	c.rows("delete from challenges where subject=$1", uid)
 	c.rows("delete from login_attempts where subject=$1", uid)

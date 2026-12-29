@@ -2,10 +2,54 @@
 package main
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"unicode/utf8"
 )
+
+const (
+	defaultMinPasswordLength         = 10
+	maxConfigurableMinPasswordLength = 64
+)
+
+func authMinPasswordLength(authCfg M) int {
+	if authCfg == nil || !authCfg.has("minPasswordLength") {
+		return defaultMinPasswordLength
+	}
+	if n, ok := parseNonNegativeSettingInt(authCfg["minPasswordLength"]); ok && n >= defaultMinPasswordLength && n <= maxConfigurableMinPasswordLength {
+		return int(n)
+	}
+	return defaultMinPasswordLength
+}
+
+func authEmailResetEnabled(authCfg M) bool {
+	if authCfg == nil || !authCfg.has("emailReset") {
+		return true
+	}
+	return authCfg.b("emailReset")
+}
+
+func applyDefaultAuthSettings(raw map[string]any) {
+	if raw == nil {
+		return
+	}
+	if _, ok := raw["requireUserTotp"]; !ok {
+		raw["requireUserTotp"] = false
+	}
+	if _, ok := raw["oauthAutoRegister"]; !ok {
+		raw["oauthAutoRegister"] = false
+	}
+	if _, ok := raw["shareByName"]; !ok {
+		raw["shareByName"] = false
+	}
+	if _, ok := raw["emailReset"]; !ok {
+		raw["emailReset"] = true
+	}
+	if _, ok := raw["minPasswordLength"]; !ok {
+		raw["minPasswordLength"] = int64(defaultMinPasswordLength)
+	}
+}
 
 var commonWeakPasswords = map[string]struct{}{
 	"password12":    {},
@@ -95,9 +139,16 @@ func isCommonWeakPassword(p string) bool {
 }
 
 func validatePasswordPolicy(p string, u M) {
+	validatePasswordPolicyWithMin(p, u, defaultMinPasswordLength)
+}
+
+func validatePasswordPolicyWithMin(p string, u M, minLen int) {
+	if minLen < defaultMinPasswordLength || minLen > maxConfigurableMinPasswordLength {
+		minLen = defaultMinPasswordLength
+	}
 	n := utf8.RuneCountInString(p)
-	if n < 10 || n > 128 {
-		fail(400, "password", "密码长度须为 10 至 128 个字符（按 Unicode 字符计，不强制字符种类）")
+	if n < minLen || n > 128 {
+		fail(400, "password", fmt.Sprintf("密码长度须为 %d 至 128 个字符（按 Unicode 字符计，不强制字符种类）", minLen))
 	}
 	trimmed := strings.TrimSpace(p)
 	if u != nil {

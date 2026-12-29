@@ -1162,7 +1162,8 @@ function settings(key:string,onSaved?:()=>void){
  const siteEditableSet=key==='site'
   ?new Set<string>(Array.isArray(res.editableKeys)?res.editableKeys.map(String):(root()?['siteName','mascot','welcome','announcement','announcementEnabled','announcementLevel','announcementScope','announcementStart','announcementEnd','copyright','background','primary','locale','theme']:['siteName','mascot','welcome','announcement','announcementEnabled','announcementLevel','announcementScope','announcementStart','announcementEnd','copyright','background','primary']))
   :null
- const data=key==='auth'?{shareByName:false,...values}:key==='providers'?{enabled:false,...values}:key==='captcha'?{attack:false,...values}:key==='site'?{mascot:true,...values}:key==='links'?{allowCreate:true,bytesPerSecond:0,monthlyBytes:0,blockHotlink:false,refererWhitelist:[],visitDays:90,truncateIp:false,remindDays:1,bundleMaxFiles:100000,bundleMaxBytes:50000000000,...values}:key==='storage'?{maxVersions:10,versionDays:0,trashDays:30,uploadDays:7,packMiB:4,...values}:values
+ const data=key==='auth'?{minPasswordLength:10,emailReset:true,shareByName:false,...values}:key==='providers'?{enabled:false,...values}:key==='captcha'?{attack:false,...values}:key==='site'?{mascot:true,...values}:key==='links'?{allowCreate:true,bytesPerSecond:0,monthlyBytes:0,blockHotlink:false,refererWhitelist:[],visitDays:90,truncateIp:false,remindDays:1,bundleMaxFiles:100000,bundleMaxBytes:50000000000,...values}:key==='storage'?{maxVersions:10,versionDays:0,trashDays:30,uploadDays:7,packMiB:4,...values}:values
+ const authSmtpEnabled=key==='auth'?res.smtpEnabled!==false:true
  const topNotices:Child[]=[]
  if(key==='site'&&!root()){
   const roLocale=String(values.locale||'zh-CN')
@@ -1330,6 +1331,7 @@ function settings(key:string,onSaved?:()=>void){
  if(key==='site'&&k==='locale'&&el instanceof HTMLSelectElement)localeEl=el
  if(limits[k]&&el instanceof HTMLInputElement){el.min=String(limits[k][0]);el.max=String(limits[k][1])}
  if(key==='backup'&&k==='enabled'&&bs&&bs.dirReady===false&&values.enabled!==true&&el instanceof HTMLInputElement)el.disabled=true
+ if(key==='auth'&&k==='emailReset'&&!authSmtpEnabled&&el instanceof HTMLInputElement)el.disabled=true
  if(key==='site'&&(k==='siteName'||k==='mascot')){
   const resetBtn=btn('恢复默认|Reset default|既定に戻す',()=>{
    if(k==='siteName'&&siteNameEl)siteNameEl.value='阳子云空间'
@@ -1379,6 +1381,17 @@ function settings(key:string,onSaved?:()=>void){
   }
   if(key==='auth'&&k==='oauthAutoRegister'){
    controls.push(hint('默认关闭，开启将通知全体超级管理员。仅在同时开启「公开注册」与「快捷登录」总开关时，允许未绑定的第三方账号经首次欢迎页确认用户名、同意《服务条款》并通过人机验证后创建全新普通用户（不绕过邀请制，遵守注册审核与普通用户强制二次验证，不自动合并已有同名或同邮箱账号，不导入第三方头像，也不占用账号邮箱）。持有效邀请链接的访客可在邀请页直接使用已启用的快捷登录注册；管理员仍仅限本地密码登录。|Disabled by default; enabling notifies all super administrators. Only takes effect for public sign-up when both Public registration and Identity providers are enabled: unbound third-party sign-ins go through a welcome confirmation screen with Terms consent and verification (never bypasses invites, honors registration approval and mandatory standard-user two-step verification, never auto-merges existing accounts, and never imports third-party avatars or sets the account email). Visitors with a valid invite link can register directly using enabled providers; administrators remain local-password only.|既定は無効（有効化時は全最高管理者へ通知）。「公開登録」と「外部ログイン」がともに有効な場合のみ、未連携の初回外部ログインを歓迎・規約同意・認証画面経由で新規一般ユーザー作成へ進めます（招待制は維持され、承認制・一般ユーザー必須の二段階認証に従います。既存アカウントの自動統合や外部アバター・メールの自動登録は行いません）。有効な招待リンクを持つ訪問者は招待ページから利用でき、管理者は引き続きローカルログイン専用です。'))
+  }
+  if(key==='auth'&&k==='minPasswordLength'){
+   controls.push(hint('按 Unicode 字符计数，可在 10 至 64 之间提高下限（默认 10、上限 128），不强制字符种类组合；仅作用于新注册、修改或重设密码，不影响已有登录会话。|Counted by Unicode characters. You may raise the minimum between 10 and 64 (default 10, max 128) without forcing character classes; applies to new registrations, password changes, and resets without disrupting existing sessions.|Unicode文字数でカウントされ、最小値を10〜64の間で引き上げ可能です（既定10・最大128・文字種混在は不要）。新規登録・パスワード変更・再設定時に適用されます。'))
+  }
+  if(key==='auth'&&k==='shareByName'){
+   controls.push(hint('默认关闭以防枚举站内账号。关闭时站内共享仅接受对方的完整已验证邮箱；开启后允许按用户名匹配活跃账号。|Disabled by default to prevent account enumeration. When off, in-site folder sharing requires the recipient’s exact verified email; when on, active usernames are also accepted.|アカウント列挙を防ぐため既定は無効です。オフの場合は相手の確認済みメールアドレス完全一致のみ、オンにするとユーザー名でも指定できます。'))
+  }
+  if(key==='auth'&&k==='emailReset'){
+   controls.push(hint(authSmtpEnabled
+    ?'关闭后登录页将隐藏「忘记密码」入口并拒绝自助邮箱找回请求；管理员在用户管理中签发的一次性重置链接仍可正常使用。|When disabled, Forgot password is hidden on the sign-in page and self-service email resets are rejected; admin-issued one-time reset links continue to work.|オフにするとログイン画面から「パスワードを忘れた」が非表示になり、メール再設定リクエストも拒否されます（管理者発行の使い捨てリセットリンクは引き続き利用可能です）。'
+    :'当前站点尚未启用邮件渠道（SMTP），自助找回密码已置灰不可用；请先在「邮件服务」中启用并测试 SMTP。|Email service (SMTP) is disabled on this site, so self-service password reset is unavailable. Enable and test SMTP in Email settings first.|現在メールサービス（SMTP）が無効のため、セルフサービス再設定は利用できません。先にメール設定でSMTPを有効化してください。'))
   }
  }
  }
@@ -1523,6 +1536,9 @@ function settings(key:string,onSaved?:()=>void){
   if(emailDomainsEl){
    v.emailDomains=parseEmailDomainsText(emailDomainsEl.value)
   }
+  if(!authSmtpEnabled){
+   v.emailReset=values.emailReset!==undefined?Boolean(values.emailReset):true
+  }
  }
  for(const [bk,ctrl] of Object.entries(byteFields)){
   const r=ctrl.read()
@@ -1537,8 +1553,8 @@ function settings(key:string,onSaved?:()=>void){
   }
  }
  const updated=await patch(path,{version,values:v,...(shortenExisting?{shortenExisting:true}:{})})
- if(key==='site'){
-  try{state.site=await api('/site')}catch{Object.assign(state.site,updated.values)}
+ if(key==='site'||key==='auth'){
+  try{state.site=await api('/site')}catch{if(key==='site')Object.assign(state.site,updated.values)}
  }
  if(key==='links'&&shortenExisting){
   const cnt=Number(updated.shortenedCount||0)

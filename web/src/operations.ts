@@ -5,7 +5,7 @@ import {btn,card,closeText,copyStrict,date,div,empty,facts,fail,field,form,h,hin
 
 const backupPath='/admin/backup'
 export const limits:Record<string,[number,number]>={
- workers:[1,8],adminIdle:[10,120],loginChallenge:[1,50],loginLock:[1,50],lockMinutes:[1,1440],maxVersions:[1,100],versionDays:[0,365],
+ workers:[1,8],adminIdle:[10,120],minPasswordLength:[10,64],loginChallenge:[1,50],loginLock:[1,50],lockMinutes:[1,1440],maxVersions:[1,100],versionDays:[0,365],
  trashDays:[1,365],uploadDays:[1,30],packMiB:[1,16],defaultDays:[1,3650],maxDays:[1,3650],remindDays:[0,30],visitDays:[1,365],bundleMaxFiles:[1,9007199254740991],retentionDays:[90,1095],height:[144,2160],intervalHours:[1,168],retainDays:[1,365]
 }
 export const settingLabels={
@@ -29,6 +29,8 @@ export const settingLabels={
  loginLock:'触发锁定的失败次数|Failures before lockout|ロックまでの失敗回数',
  lockMinutes:'锁定时长（分钟）|Lockout (minutes)|ロック時間（分）',
  requireUserTotp:'普通用户强制开启二次验证|Require two-step verification for standard users|一般ユーザーに二段階認証を必須にする',
+ minPasswordLength:'密码最小长度（10–64 字符）|Minimum password length (10–64 chars)|パスワード最小文字数（10〜64文字）',
+ emailReset:'允许通过已验证邮箱自助找回密码|Allow self-service password reset via verified email|確認済みメールによるパスワード再設定を許可',
  emailDomains:'公开注册允许的邮箱域名白名单（可选，每行一个域名）|Allowed email domains for public registration (optional, one per line)|公開登録で許可するメールドメイン（任意・1行1件）',
  oauthAutoRegister:'第三方首次登录自动建号|Auto-register on first third-party sign-in|初回外部ログイン時の自動アカウント作成',
  office:'将办公文档隔离转换为 PDF|Convert Office files to PDF in isolation|隔離環境で文書をPDFに変換',

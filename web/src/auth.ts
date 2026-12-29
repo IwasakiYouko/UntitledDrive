@@ -30,10 +30,15 @@ function isUniformOrSeq(pw:string):boolean{
  }
  return same||asc||desc
 }
-export function checkPasswordPolicy(pw:string,refs:string[]=[],confirm?:string){
+export function siteMinPasswordLength():number{
+ const raw=Number(state.site?.minPasswordLength)
+ return Number.isInteger(raw)&&raw>=10&&raw<=64?raw:10
+}
+export function checkPasswordPolicy(pw:string,refs:string[]=[],confirm?:string,minLen=siteMinPasswordLength()){
+ const effMin=Number.isInteger(minLen)&&minLen>=10&&minLen<=64?minLen:10
  const chars=Array.from(pw)
  const len=chars.length
- const lenOk=len>=10&&len<=128
+ const lenOk=len>=effMin&&len<=128
  const norm=pw.trim().toLowerCase()
  const blockedRefs=new Set<string>()
  for(const raw of refs){
@@ -47,11 +52,11 @@ export function checkPasswordPolicy(pw:string,refs:string[]=[],confirm?:string){
  const notWeak=Boolean(pw)&&!commonWeakPwSet.has(norm)&&!isUniformOrSeq(norm)&&!commonWeakPwRe.test(norm)
  const matchOk=confirm===undefined?true:(Boolean(pw)&&pw===confirm)
  let score=0
- if(len>=10&&notWeak&&notSame){
-  score=1+Number(len>=14)+Number(len>=18||(/[^a-zA-Z0-9]/.test(pw)&&/[0-9]/.test(pw)))+Number(len>=20||(/[a-z]/.test(pw)&&/[A-Z]/.test(pw)&&/[0-9]/.test(pw)&&/[^a-zA-Z0-9]/.test(pw)))
+ if(lenOk&&notWeak&&notSame){
+  score=1+Number(len>=Math.max(effMin+4,14))+Number(len>=Math.max(effMin+8,18)||(/[^a-zA-Z0-9]/.test(pw)&&/[0-9]/.test(pw)))+Number(len>=Math.max(effMin+10,20)||(/[a-z]/.test(pw)&&/[A-Z]/.test(pw)&&/[0-9]/.test(pw)&&/[^a-zA-Z0-9]/.test(pw)))
   if(score>4)score=4
  }
- return {len,lenOk,notSame,notWeak,matchOk,score}
+ return {len,minLen:effMin,lenOk,notSame,notWeak,matchOk,score}
 }
 export function attachPasswordMeter(pwInput:HTMLInputElement,opts:{confirmInput?:HTMLInputElement;getRefs:()=>string[];watchInputs?:HTMLInputElement[]}){
  const meter=h('meter');meter.min=0;meter.max=4;meter.low=2;meter.high=3;meter.optimum=4
@@ -61,17 +66,21 @@ export function attachPasswordMeter(pwInput:HTMLInputElement,opts:{confirmInput?
  listEl.id='pw-rules-'+(++authConsentSeq)
  const prevDesc=pwInput.getAttribute('aria-describedby')
  pwInput.setAttribute('aria-describedby',prevDesc?prevDesc+' '+listEl.id:listEl.id)
- pwInput.minLength=10;pwInput.maxLength=128
- if(opts.confirmInput){opts.confirmInput.minLength=10;opts.confirmInput.maxLength=128}
+ const initMin=siteMinPasswordLength()
+ pwInput.minLength=initMin;pwInput.maxLength=128
+ if(opts.confirmInput){opts.confirmInput.minLength=initMin;opts.confirmInput.maxLength=128}
  const strengthNames=['未输入|Not entered|未入力','弱|Weak|弱い','一般|Fair|普通','较强|Good|良好','强|Strong|強い']
  const sync=()=>{
   const pw=pwInput.value
-  const chk=checkPasswordPolicy(pw,opts.getRefs(),opts.confirmInput?opts.confirmInput.value:undefined)
+  const minLen=siteMinPasswordLength()
+  pwInput.minLength=minLen
+  if(opts.confirmInput)opts.confirmInput.minLength=minLen
+  const chk=checkPasswordPolicy(pw,opts.getRefs(),opts.confirmInput?opts.confirmInput.value:undefined,minLen)
   meter.value=chk.score
   const sIdx=pw?Math.max(1,chk.score):0
   scoreLabel.textContent=`${t('密码强度|Strength|強度')}：${t(strengthNames[sIdx])}（${chk.len}/128）`
   const mark=(li:HTMLElement,ok:boolean,txt:string)=>{li.className=ok?'ok':'';li.textContent=(ok?'✓ ':'○ ')+t(txt)}
-  mark(rLen,chk.lenOk,'长度 10–128 个字符（不强制字符种类组合）|10–128 characters (no forced character mix)|10〜128文字（文字種の組み合わせは必須ではありません）')
+  mark(rLen,chk.lenOk,`长度 ${chk.minLen}–128 个字符（不强制字符种类组合）|${chk.minLen}–128 characters (no forced character mix)|${chk.minLen}〜128文字（文字種の組み合わせは必須ではありません）`)
   mark(rSame,Boolean(pw)&&chk.notSame,'不与用户名、显示名称或邮箱相同|Different from username, display name, and email|ユーザー名・表示名・メールと異なること')
   mark(rWeak,chk.notWeak,'不使用常见弱密码或纯连续/重复字符|Not a common weak, repeated, or sequential password|一般的な弱いパスワード・連続/同一文字ではないこと')
   if(rMatch)mark(rMatch,chk.matchOk,'两次输入的密码一致|Confirmation matches password|確認用パスワードが一致')

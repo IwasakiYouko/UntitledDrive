@@ -1732,6 +1732,9 @@ export function share(x:Entry,onChanged?:()=>void){
     :`${n} / ${MAX_SHARE_NOTE_CHARS}`
   }
   const targetInput=input('username')
+  targetInput.placeholder=t(state.site.shareByName
+   ?'输入对方完整邮箱或用户名|Enter recipient’s exact email or username|相手のメールアドレスまたはユーザー名を入力'
+   :'输入对方完整已验证邮箱|Enter recipient’s exact verified email|相手の確認済みメールアドレスを入力')
   const permInput=select('permission',permission)
   let pendingKey=''
   let pendingSig=''

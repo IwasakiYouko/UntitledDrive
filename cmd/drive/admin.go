@@ -206,13 +206,9 @@ func (c *request) admin(p []string) any {
 				result["backupStatus"] = c.backupStatusSummary()
 			}
 			if key == "auth" {
+				result["smtpEnabled"] = c.settings("smtp").b("enabled")
 				if raw, ok := result["values"].(map[string]any); ok {
-					if _, hasReq := raw["requireUserTotp"]; !hasReq {
-						raw["requireUserTotp"] = false
-					}
-					if _, hasAuto := raw["oauthAutoRegister"]; !hasAuto {
-						raw["oauthAutoRegister"] = false
-					}
+					applyDefaultAuthSettings(raw)
 				}
 			}
 			if key == "links" {
@@ -306,12 +302,7 @@ func (c *request) admin(p []string) any {
 			saved := c.save(key, vals, m.n("version"))
 			if key == "auth" {
 				if raw, ok := saved["values"].(map[string]any); ok {
-					if _, hasReq := raw["requireUserTotp"]; !hasReq {
-						raw["requireUserTotp"] = false
-					}
-					if _, hasAuto := raw["oauthAutoRegister"]; !hasAuto {
-						raw["oauthAutoRegister"] = false
-					}
+					applyDefaultAuthSettings(raw)
 				}
 			}
 			if key == "links" {
@@ -639,6 +630,22 @@ func (c *request) validateSettings(section string, v M, existing M) M {
 		if v.has("oauthAutoRegister") {
 			if _, ok := v["oauthAutoRegister"].(bool); !ok {
 				bad()
+			}
+		}
+		if v.has("shareByName") {
+			if _, ok := v["shareByName"].(bool); !ok {
+				bad()
+			}
+		}
+		if v.has("emailReset") {
+			if _, ok := v["emailReset"].(bool); !ok {
+				bad()
+			}
+		}
+		if v.has("minPasswordLength") {
+			n, ok := parseNonNegativeSettingInt(v["minPasswordLength"])
+			if !ok || n < defaultMinPasswordLength || n > maxConfigurableMinPasswordLength {
+				fail(400, "invalid", "密码最小长度须为 10 至 64 之间的整数")
 			}
 		}
 		if v.has("emailDomains") {

@@ -443,6 +443,9 @@ func (c *request) mail() any {
 	if purpose == "login" && !c.settings("auth").b("emailLogin") {
 		missing()
 	}
+	if purpose == "reset" && !authEmailResetEnabled(c.settings("auth")) {
+		missing()
+	}
 	if c.path == "/reset" {
 		c.proof("reset")
 	}

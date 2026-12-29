@@ -1132,6 +1132,22 @@ func policyCheck(section string, v M) {
 				bad()
 			}
 		}
+		if v.has("shareByName") {
+			if _, ok := v["shareByName"].(bool); !ok {
+				bad()
+			}
+		}
+		if v.has("emailReset") {
+			if _, ok := v["emailReset"].(bool); !ok {
+				bad()
+			}
+		}
+		if v.has("minPasswordLength") {
+			n, ok := parseNonNegativeSettingInt(v["minPasswordLength"])
+			if !ok || n < defaultMinPasswordLength || n > maxConfigurableMinPasswordLength {
+				fail(400, "invalid", "密码最小长度须为 10 至 64 之间的整数")
+			}
+		}
 		if v.has("emailDomains") {
 			if _, ok := validateAllowedEmailDomains(v["emailDomains"]); !ok {
 				fail(400, "invalid", "公开注册允许的邮箱域名每项须为有效域名（例如 example.com，不含通配符或路径，最多 100 项）")
