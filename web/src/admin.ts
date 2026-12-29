@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {ApiError,localURL, api, post, patch, del, list, id, query, type Data} from './api'
 import {
-  h, div, row, card, btn, link, go, form, topErrorForm, input, select, field,
+  h, div, row, card, btn, link, go, topErrorForm, input, select, field,
   itemField, title, hint, t, lang, state, toast, fail, load, modal, ask, confirmAssetAction, message,
   copy, copyStrict, trackIme, facts, date, size, pages, labels, statusName, closeText, save, remove, back, empty,
   retry, done, refresh, userAvatar, adminPages, normalizeLangCode,
@@ -1504,7 +1504,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
   )
  }
  let formDirty=false
- const f=form('保存并立即生效|Save and apply|保存して適用',async v=>{
+ const f=topErrorForm('保存并立即生效|Save and apply|保存して適用',async v=>{
  if(key==='site'){
   for(const k of multilingual){
    if(siteEditableSet&&!siteEditableSet.has(k))continue
@@ -1591,6 +1591,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
    :t('灾备设置已保存并生效。|Backup settings saved and applied.|バックアップ設定を保存・適用しました。'))
  }
  formDirty=false
+ pendingSectionFocus=key
  await refresh()
  onSaved?.()
  },...controls)
@@ -1705,7 +1706,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
   f.addEventListener('input',()=>updatePreview(true))
   f.addEventListener('change',()=>updatePreview(true))
   updatePreview(false)
-  f.prepend(previewCard)
+  topNotices.push(previewCard)
  }
  let providersExtra:HTMLElement|null=null
  if(key==='providers'){
@@ -1714,7 +1715,15 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
   providersExtra=pv.el
   providersToggleEl?.addEventListener('change',()=>pv.sync())
  }
- return [card(title(label),...topNotices,f),providersExtra,captcha?.checks]
+ const secHeading=title(label)
+ secHeading.tabIndex=-1
+ if(pendingSectionFocus===key){
+  pendingSectionFocus=null
+  queueMicrotask(()=>{
+   if(!signal?.aborted&&!document.querySelector('dialog[open]')&&secHeading.isConnected)secHeading.focus({preventScroll:true})
+  })
+ }
+ return [card(secHeading,...topNotices,f),providersExtra,captcha?.checks]
  })
  return box
 }
@@ -3132,7 +3141,7 @@ async function editPool(p?:Data){
   await patch('/admin/pools/'+id(p.id),body)
   d?.close();await refresh()
  }
- d=modal(adminPages.pools,...editHints,form(save,async v=>{
+ d=modal(adminPages.pools,...editHints,topErrorForm(save,async v=>{
   if(p.status==='readonly'&&v.status==='active'&&p.driver==='local'&&p.id!=='default'&&ms==='same_fs_as_bulk'){
    ask('确认以同盘多池启用读写|Confirm enabling on BULK_DIR filesystem|同一ファイルシステムでの有効化確認',
     t('该池当前仍与默认存储根（BULK_DIR）共用同一文件系统（same_fs_as_bulk）。若您原本计划接入第二块独立硬盘，请点击「取消」并先完成宿主机挂载、移动 .drive 与重建 drive 容器；仅在确认作为合法同盘多池启用读写时才继续（服务端仍将校验哨兵与实际写入权限）。|This pool still shares the BULK_DIR filesystem (same_fs_as_bulk). If you intended to attach a second HDD, click Cancel and complete host mount, .drive move, and drive recreation first. Continue only to enable it as a same-disk pool (the server will still verify sentinel and write permissions).|このプールは現在も BULK_DIR と同一ファイルシステム（same_fs_as_bulk）を共有しています。2台目の独立HDDを接続する予定だった場合はキャンセルし、ホストマウント・.drive移動・drive再作成を完了してください。同一ディスクの複数プールとして有効化する場合のみ続行してください（サーバー側でマーカーと実書き込み検証を実施します）。'),
@@ -3194,7 +3203,7 @@ async function editPool(p?:Data){
  }
  const stepTitle=title(steps[n])
  stepTitle.tabIndex=-1
- box.replaceChildren(hint((n+1)+' / 5'),stepTitle,form(n===4?steps[4]:'下一步|Next|次へ',async v=>{
+ box.replaceChildren(hint((n+1)+' / 5'),stepTitle,topErrorForm(n===4?steps[4]:'下一步|Next|次へ',async v=>{
  if(n===2&&remote&&v.budget<1)throw Error(t('请输入有效的远端预算|Enter a positive budget|正の容量を入力してください'))
  Object.assign(draft,v)
  if(n===3){
@@ -3219,11 +3228,13 @@ async function editPool(p?:Data){
  if(!remote&&draft.status==='readonly'&&created?.id){
   const newId=String(created.id)
   queueMicrotask(()=>{
-   const doneDlg=modal('已创建只读本地池（待接入独立卷）|Read-only local pool created|読み取り専用ローカルプール作成完了',
+   let doneDlg:HTMLDialogElement
+   const copyPoolIdBtn:HTMLButtonElement=btn('复制池编号|Copy pool ID|プールIDをコピー',()=>copyStrict(newId,'已复制池编号|Pool ID copied|プールIDをコピーしました',false,()=>{if(doneDlg.open&&copyPoolIdBtn.isConnected)copyPoolIdBtn.focus({preventScroll:true})}),'primary')
+   doneDlg=modal('已创建只读本地池（待接入独立卷）|Read-only local pool created|読み取り専用ローカルプール作成完了',
     hint('服务端已分配池编号，且当前为只读（不承接新写入）。请按 deploy/README.md 将该池 .drive 移至第二块硬盘并在 compose.override.yml 中绑定挂载至容器内对应路径后重建 drive，再核对挂载身份与执行「检测」。|Pool ID assigned in read-only mode (no new writes). Follow deploy/README.md to move .drive onto the second disk, bind-mount the container path in compose.override.yml, recreate drive, then verify mount identity and run Probe.|プールIDが読み取り専用で割り当てられました。deploy/README.md に沿って .drive を2台目のディスクへ移動し compose.override.yml でバインドマウント、drive 再作成後にマウント種別と「確認」を検証してください。'),
-    h('code','wrap','BULK_DIR/'+newId)
+    h('code','wrap qrUrlText','BULK_DIR/'+newId),
+    row(copyPoolIdBtn,btn(closeText,()=>doneDlg.close(),'end outline'))
    )
-   doneDlg.append(row(btn('复制池编号|Copy pool ID|プールIDをコピー',()=>copy(newId),'primary'),btn(closeText,()=>doneDlg.close(),'end outline')))
   })
  }
  },...fields),n>0?btn(back,()=>show(n-1,true),'outline'):'')
@@ -3233,15 +3244,19 @@ async function editPool(p?:Data){
 }
 const nodeLabel='节点登记|Node enrollments|ノード登録'
 let activeAdminUserId='',activeAdminViewerId=''
+let pendingSectionFocus:string|null=null
 function nodeEnrollments(){
  const area=div(),d=modal(nodeLabel,hint('仅限服务器已配置的独立节点。一次性登记码 15 分钟内有效，请核对证书指纹后再批准；撤销后阻断新的远端访问与转存，不保证中止在途传输，本地已有副本仍可读取。|Only server-configured node profiles can enroll. One-time codes expire in 15 minutes; verify the certificate fingerprint before approving. Revocation blocks new remote access and transfers, does not abort in-flight transfers, and existing local copies remain readable.|サーバー設定済みのノードのみ登録できます。ワンタイムコードは15分間有効です。証明書フィンガープリントを確認して承認してください。取消は新規のリモートアクセスと転送を遮断します（実行中の転送中断は保証せず、ローカルの既存コピーは引き続き読み取り可能です）。'),area)
  const update=():Promise<void>=>load(area,async()=>{
   const [rows,drivers]=await Promise.all([list('/admin/nodes'),list('/admin/drivers')])
   const nodeProfiles=drivers.filter(x=>x.driver==='node'&&typeof x.id==='string'&&x.id.startsWith('profile-'))
   const opts=Object.fromEntries(nodeProfiles.map(x=>[String(x.id).slice(8),String(x.name||x.id)]))
-  const issue=Object.keys(opts).length?card(form('签发一次性登记码|Issue enrollment code|登録コードを発行',async v=>{
+  const issue=Object.keys(opts).length?card(topErrorForm('签发一次性登记码|Issue enrollment code|登録コードを発行',async v=>{
    const res=await post('/admin/nodes',v)
-   modal(nodeLabel,hint('请仅在目标节点配置时使用此一次性登记码，关闭后不再显示。|Use this one-time code on the node. It will not be shown again.|このワンタイムコードは再表示されません。'),h('code','wrap',String(res.code||'')),btn('复制|Copy|コピー',()=>copy(String(res.code||''))))
+   const codeStr=String(res.code||'')
+   let codeDlg:HTMLDialogElement
+   const copyCodeBtn:HTMLButtonElement=btn('复制|Copy|コピー',()=>copyStrict(codeStr,'已复制登记码|Enrollment code copied|登録コードをコピーしました',false,()=>{if(codeDlg.open&&copyCodeBtn.isConnected)copyCodeBtn.focus({preventScroll:true})}),'primary')
+   codeDlg=modal(nodeLabel,hint('请仅在目标节点配置时使用此一次性登记码，关闭后不再显示。|Use this one-time code on the node. It will not be shown again.|このワンタイムコードは再表示されません。'),h('code','wrap qrUrlText',codeStr),row(copyCodeBtn,btn(closeText,()=>codeDlg.close(),'outline')))
    await update()
   },field(labels.profile,select('profile',opts),true))):hint('服务器尚未配置节点类型存储配置。|No node storage profiles configured on the server.|ノード用の設定がありません。')
   const items=rows.length?rows.map(r=>{
@@ -3684,7 +3699,7 @@ function records(key:string){
        :(typeof x.writable==='number'?t(labels.writable)+' '+size(x.writable):t(labels.budgetRemaining)+' '+capSize(x.budgetRemaining)+' · '+t('物理剩余未知|physical free unknown|物理空き不明'))
       return [x.id,String(x.name||x.id)+' · '+capNote]
      }))
-     const dialog=modal(label,hint(String(r.name||r.id)),hint(guide),fullLocalNote,form(op==='migrate'?'提交迁移任务|Queue migration|移行をキューに追加':'提交复制任务|Queue replication|複製をキューに追加',async v=>{
+     const dialog=modal(label,hint(String(r.name||r.id)),hint(guide),fullLocalNote,topErrorForm(op==='migrate'?'提交迁移任务|Queue migration|移行をキューに追加':'提交复制任务|Queue replication|複製をキューに追加',async v=>{
       await post(item+'/'+op,v)
       dialog.close()
       state.refresh()

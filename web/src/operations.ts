@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {supported} from './channels'
 import {api,id,list,patch,post,query,response,type Data} from './api'
-import {btn,card,closeText,copyStrict,date,div,empty,facts,fail,field,form,topErrorForm,h,hint,input,labels,lang,link,load,message,modal,row,select,size,state,statusName,t,title,toast,type Child} from './ui'
+import {btn,card,closeText,copyStrict,date,div,empty,facts,fail,field,topErrorForm,h,hint,input,labels,lang,link,load,message,modal,row,select,size,state,statusName,t,title,toast,type Child} from './ui'
 
 const backupPath='/admin/backup'
 export const limits:Record<string,[number,number]>={
@@ -813,7 +813,7 @@ export function backups(signal?:AbortSignal){
  let activeFilters:Data={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,disposed=false
  signal?.addEventListener('abort',()=>{disposed=true;reqSeq++},{once:true})
 
- const loadAuditPolicy=()=>{
+ const loadAuditPolicy=(refocus=false)=>{
   void load(policyHost,async()=>{
    const res=await api('/admin/settings/audit','GET',undefined,signal)
    if(disposed)return []
@@ -831,7 +831,7 @@ export function backups(signal?:AbortSignal){
    const daysEl=input('retentionDays','number',curDays)
    daysEl.min='90';daysEl.max='1095'
    const truncEl=input('truncateIp','checkbox',curTrunc)
-   const f=form('保存并立即生效|Save and apply|保存して適用',async v=>{
+   const f=topErrorForm('保存并立即生效|Save and apply|保存して適用',async v=>{
     const nextDays=Number(v.retentionDays)
     if(!Number.isSafeInteger(nextDays)||nextDays<90||nextDays>1095){
      throw Error(t('审计日志保留天数须为 90 至 1095 之间的整数。|Audit retention must be an integer between 90 and 1095 days.|監査ログの保持日数は90〜1095の整数で指定してください。'))
@@ -840,13 +840,18 @@ export function backups(signal?:AbortSignal){
     toast(nextDays<curDays
      ?t('保留期限已缩短并立即生效（已通知全部超级管理员；超期历史记录将在下次定时清理时移除，保存本身不会立即删库）。|Retention shortened and applied (super admins notified; records beyond the new window will be removed on the next scheduled cleanup, not during save).|保持期間を短縮・適用しました（全最高管理者へ通知済み。超過記録は次回定期整理で削除されます）。')
      :t('审计保留与隐私策略已保存并同步至隐私页。|Audit retention & privacy policy saved and synced to the Privacy page.|監査保持・プライバシー設定を保存しプライバシーページへ反映しました。'))
-    loadAuditPolicy()
+    loadAuditPolicy(true)
    },
     field('审计日志保留天数（90–1095 天，默认 365 天）|Audit retention days (90–1095, default 365)|監査ログ保持日数（90〜1095日・既定365日）',daysEl,true),
     field('截断新审计记录的来源 IP（IPv4 仅存前三段 /24，IPv6 仅存前 48 位 /48）|Truncate source IP on new audit records (IPv4 /24, IPv6 /48)|新規監査記録の接続元IPを短縮（IPv4 /24・IPv6 /48）',truncEl),
     hint('注意：缩短保留天数属于危险设置，保存一次即生效并通知全部超级管理员；保存时不会立刻删除历史审计，超出新期限的记录由后台定时任务自动清理且清理后不可恢复。来源 IP 默认取直连地址（仅显式启用站内回环代理信任时采信 127.0.0.1/::1 的单值规范化 X-Forwarded-For，不信任外部或未批准代理头），截断仅对后续新记录生效，绝不改写既有只追加记录。|Note: shortening retention is a high-risk setting that applies immediately and notifies all super admins; records beyond the new window are removed by the next scheduled cleanup (never on save) and cannot be recovered once purged. Source IP uses the direct peer by default (accepting single normalized X-Forwarded-For from 127.0.0.1/::1 only when in-stack local proxy trust is enabled; external/unapproved proxy headers are ignored), and truncation affects new records only without altering existing append-only logs.|注意：保持日数の短縮は即時適用され全最高管理者へ通知されます（保存時に即削除せず次回定期整理で削除・復元不可）。IPは既定で直接接続元を使用し、内部ローカルプロキシ信頼有効時のみ 127.0.0.1/::1 の単一正規化 X-Forwarded-For を採用（外部・未承認ヘッダは無視）、短縮は新規記録のみ適用されます。')
    )
-   return [card(title('审计日志保留与隐私策略|Audit retention & privacy policy|監査ログの保持・プライバシー設定'),f)]
+   const heading=title('审计日志保留与隐私策略|Audit retention & privacy policy|監査ログの保持・プライバシー設定')
+   heading.tabIndex=-1
+   if(refocus){
+    queueMicrotask(()=>{if(!disposed&&!document.querySelector('dialog[open]')&&heading.isConnected)heading.focus({preventScroll:true})})
+   }
+   return [card(heading,f)]
   })
  }
 
@@ -1109,7 +1114,7 @@ export function adminVisits(signal?:AbortSignal){
   }
  }
  const actionChoices:Data={'':'全部|All|すべて',view:'打开分享|Opened|閲覧',preview:'预览|Preview|プレビュー',playback:'播放|Playback|再生',download:'下载|Download|ダウンロード',password_failed:'密码错误|Wrong password|パスワード誤り'}
- const search=form('查询|Search|検索',async values=>{
+ const search=topErrorForm('查询|Search|検索',async values=>{
   if(values.from&&values.to&&values.from>=values.to)throw Error(t('结束时间须晚于开始时间|End must be after start|終了日時を確認してください'))
   const next:Data={}
   for(const k of ['linkId','ownerId','action']){
@@ -1124,7 +1129,10 @@ export function adminVisits(signal?:AbortSignal){
   row(field(labels.linkId,input('linkId')),field(labels.ownerId,input('ownerId')),field(labels.action,select('action',actionChoices,''))),
   row(field('起始时间|From|開始',input('from','datetime-local')),field('截止时间（不含）|Until (exclusive)|終了（含まない）',input('to','datetime-local')))
  )
- controls.append(btn('刷新|Refresh|更新',()=>{nextBefore='';hasMore=false;void loadPage(false)},'outline'))
+ controls.append(
+  btn('刷新|Refresh|更新',()=>{nextBefore='';hasMore=false;void loadPage(false)},'outline'),
+  btn('清空筛选|Reset filters|条件をクリア',()=>{search.reset();activeFilters={};nextBefore='';hasMore=false;void loadPage(false)},'outline')
+ )
  if(state.user?.role==='superadmin'){
   controls.append(btn('导出查询结果（CSV，最多一万条）|Export CSV (up to 10,000 rows)|CSV出力（最大1万件）',async()=>{
    const data=await response('/admin/visits/export'+query(activeFilters))
@@ -1413,7 +1421,7 @@ export function smtpPanel(signal?:AbortSignal){
 
  const statusChoices:Data={'':'全部结果|All statuses|すべて',sent:'已送达|Sent|送信済み',failed:'失败|Failed|失敗'}
  const purposeChoices:Data={'':'全部用途|All purposes|すべて',test:'测试邮件|Test email|テストメール',login:'邮箱登录|Email sign-in|メールログイン',reset:'重设密码|Password reset|パスワード再設定',verify:'邮箱验证|Email verification|メール確認',invite:'邀请邮件|Invitation email|招待メール',security:'安全通知|Security notice|セキュリティ通知'}
- const filterForm=form('查询|Search|検索',async v=>{
+ const filterForm=topErrorForm('查询|Search|検索',async v=>{
   if(v.from&&v.to&&v.from>=v.to)throw Error(t('结束时间须晚于开始时间|End must be after start|終了日時を確認してください'))
   const next:Record<string,string>={}
   if(v.status)next.status=String(v.status)

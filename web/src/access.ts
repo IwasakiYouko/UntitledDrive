@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {api,patch,id,list,type Data} from './api'
-import {btn,link,facts,card,div,field,form,h,hint,input,load,modal,row,select,t,title,refresh,save,empty,back} from './ui'
+import {btn,link,facts,card,div,field,topErrorForm,h,hint,input,load,modal,row,select,t,title,refresh,save,empty,back} from './ui'
 
 const directions:Data={device:'设备访问|Device access|デバイスアクセス',external:'外部存储|External storage|外部ストレージ'}
 const decisions:Data={inherit:'继承站点设置|Use site default|既定に従う',allow:'允许|Allow|許可',deny:'禁止|Deny|拒否'}
@@ -27,7 +27,7 @@ export function permissions(ids:string[],opts?:{subject?:HTMLElement;onDone?:()=
  const list=keys(grid)
  if(!list.length)return [hint(empty)]
  const preview=div()
- const editor=form('预览变更|Review changes|変更を確認',v=>{
+ const editor=topErrorForm('预览变更|Review changes|変更を確認',v=>{
  const rules=Object.fromEntries(list.filter(k=>v[k]&&v[k]!==grid[k].decision).map(k=>[k,v[k]]))
  if(!Object.keys(rules).length)throw Error(t('没有变更|No changes|変更なし'))
  const expires=Date.now()+600000
@@ -42,7 +42,8 @@ export function permissions(ids:string[],opts?:{subject?:HTMLElement;onDone?:()=
  preview.replaceChildren(hint(t('涉及账号数|Accounts affected|対象人数')+' · '+ids.length),
  ...Object.entries(rules).map(([k,decision])=>row(description(k),t(decisions[decision]))),
  hint('预览有效期 10 分钟。允许规则不会开启未开放的协议。|Valid for 10 minutes. Allow rules cannot activate unavailable protocols.|10分間有効です。未承認のプロトコルは許可しても使用できません。'),
- row(btn(back,()=>{editor.hidden=false;preview.replaceChildren()}),submit))
+ row(btn(back,()=>{editor.hidden=false;preview.replaceChildren();editor.querySelector<HTMLElement>('select,button')?.focus({preventScroll:true})},'outline'),submit))
+ submit.focus({preventScroll:true})
  },...list.map(k=>{
  const cell=grid[k]
  return div(field(description(k),select(k,single?decisions:{'':mixed,...decisions},single?cell.decision:'')),single&&hint(status(cell)))
@@ -120,7 +121,7 @@ function defaults(grid:Data,version:number){
  tabBtns.push(tabBtn)
  nav.append(tabBtn)
  const opts=keys(grid,dir)
- const f=form('保存默认权限|Save defaults|既定権限を保存',async v=>{
+ const f=topErrorForm('保存默认权限|Save defaults|既定権限を保存',async v=>{
  const values:Data={}
  for(const k of opts){
  const c=grid[k]
@@ -181,7 +182,7 @@ function connectionSteps(grid:Data){
  '对方可记录访问活动。|The provider can log access.|接続先でアクセスが記録される場合があります。',
  '外部修改会影响原文件。|Changes affect the originals.|変更は元のファイルに反映されます。',
  '删除的文件不会进入本网盘的回收站。|Deleted items do not enter this drive’s trash.|削除してもこのドライブのゴミ箱には入りません。']
- function show(n:number):void{
+ function show(n:number,moveFocus=false):void{
  const choices=select('protocol',Object.fromEntries(protocols.map(k=>[k,protocol(k)])),key)
  choices.onchange=()=>{key=choices.value}
  const content=[
@@ -191,7 +192,10 @@ function connectionSteps(grid:Data){
  div(...notices.map((s,i)=>field(s,input('accept'+i,'checkbox'),true))),
  div(title(protocol(key)),hint(status(grid[key])),hint('本次检查未创建连接。|This check does not create a connection.|接続は作成されていません。'))
  ][n]
- box.replaceChildren(hint((n+1)+' / 5'),title(steps[n]),n===4?div(content,btn('关闭|Close|閉じる',()=>d.close())):form('下一步|Next|次へ',()=>show(n+1),content),n?btn(back,()=>show(n-1)):'')
+ const stepTitle=title(steps[n])
+ stepTitle.tabIndex=-1
+ box.replaceChildren(hint((n+1)+' / 5'),stepTitle,n===4?div(content,btn('关闭|Close|閉じる',()=>d.close(),'primary')):topErrorForm('下一步|Next|次へ',()=>show(n+1,true),content),n?btn(back,()=>show(n-1,true),'outline'):'')
+ if(moveFocus){d.scrollTop=0;stepTitle.focus({preventScroll:true})}
  }
  show(0)
 }
