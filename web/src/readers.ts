@@ -189,15 +189,131 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
  void run()
 }
 
+const CSV_MAX_ROWS=1000
+
+function detectTextEncoding(buffer:ArrayBuffer,partial:boolean):'utf-8'|'gb18030'|'shift_jis'|'utf-16le'|'utf-16be'{
+ const bytes=new Uint8Array(buffer)
+ const len=bytes.length
+ if(len===0)return 'utf-8'
+ if(len>=3&&bytes[0]===0xef&&bytes[1]===0xbb&&bytes[2]===0xbf)return 'utf-8'
+ if(len>=2&&bytes[0]===0xff&&bytes[1]===0xfe)return 'utf-16le'
+ if(len>=2&&bytes[0]===0xfe&&bytes[1]===0xff)return 'utf-16be'
+ const sampleLen=Math.min(len,4096)
+ if(sampleLen>=4){
+  const pairs=Math.floor(sampleLen/2)
+  let evenZero=0,oddZero=0
+  for(let i=0;i<pairs*2;i+=2){
+   if(bytes[i]===0)evenZero++
+   if(bytes[i+1]===0)oddZero++
+  }
+  if(oddZero/pairs>=0.25&&evenZero/pairs<0.05)return 'utf-16le'
+  if(evenZero/pairs>=0.25&&oddZero/pairs<0.05)return 'utf-16be'
+ }
+ let utf8End=len
+ if(partial&&utf8End>0){
+  let start=Math.max(0,utf8End-3)
+  for(let i=utf8End-1;i>=start;i--){
+   const b=bytes[i]
+   if((b&0xc0)!==0x80){
+    const expected=b>=0xf0&&b<=0xf4?4:b>=0xe0&&b<=0xef?3:b>=0xc2&&b<=0xdf?2:1
+    if(utf8End-i<expected)utf8End=i
+    break
+   }
+  }
+ }
+ try{
+  new TextDecoder('utf-8',{fatal:true}).decode(utf8End===len?bytes:bytes.subarray(0,utf8End))
+  return 'utf-8'
+ }catch{}
+ const sjSample=bytes.subarray(0,Math.min(len,65536))
+ let sjText=''
+ try{
+  sjText=new TextDecoder('shift_jis',{fatal:true}).decode(sjSample)
+ }catch{
+  if((len>65536||partial)&&sjSample.length>1){
+   try{sjText=new TextDecoder('shift_jis',{fatal:true}).decode(sjSample.subarray(0,sjSample.length-1))}catch{}
+  }
+ }
+ if(sjText){
+  let kana=0
+  for(let i=0;i<sjText.length;i++){
+   const ch=sjText.charCodeAt(i)
+   if((ch>=0x3040&&ch<=0x30ff)||(ch>=0xff66&&ch<=0xff9f))kana++
+  }
+  if(kana>=2||(lang()==='ja'&&kana>=1))return 'shift_jis'
+ }
+ return 'gb18030'
+}
+
+function parseCSV(text:string,maxRows:number):{rows:string[][];truncated:boolean}{
+ const rows:string[][]=[]
+ let row:string[]=[]
+ let cell=''
+ let inQuotes=false
+ let truncated=false
+ const pushRow=()=>{
+  row.push(cell)
+  rows.push(row)
+  row=[]
+  cell=''
+ }
+ for(let i=0;i<text.length;i++){
+  const ch=text[i]
+  if(inQuotes){
+   if(ch==='"'){
+    if(i+1<text.length&&text[i+1]==='"'){cell+='"';i++}
+    else inQuotes=false
+   }else{
+    cell+=ch
+   }
+   continue
+  }
+  if(rows.length>=maxRows){
+   if((ch==='\r'||ch==='\n')&&cell===''&&row.length===0){
+    const next=ch==='\r'&&i+1<text.length&&text[i+1]==='\n'?i+2:i+1
+    if(next>=text.length)break
+   }
+   truncated=true
+   break
+  }
+  if(ch==='"'&&cell===''){
+   inQuotes=true
+   continue
+  }
+  if(ch===','){
+   row.push(cell)
+   cell=''
+   continue
+  }
+  if(ch==='\r'||ch==='\n'){
+   if(ch==='\r'&&i+1<text.length&&text[i+1]==='\n')i++
+   pushRow()
+   continue
+  }
+  cell+=ch
+ }
+ if(!truncated&&(cell!==''||row.length>0)){
+  if(rows.length>=maxRows)truncated=true
+  else pushRow()
+ }
+ if(!truncated&&rows.length>1){
+  const last=rows[rows.length-1]
+  if(last.length===1&&last[0]==='')rows.pop()
+ }
+ return {rows,truncated}
+}
+
 export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:string,opts?:{notice?:string;onNonText?:()=>void;signal?:AbortSignal}){
- const coding=select('encoding',{'utf-8':'UTF-8',gb18030:'GB18030',shift_jis:'Shift JIS','utf-16le':'UTF-16LE'})
+ const coding=select('encoding',{'utf-8':'UTF-8',gb18030:'GB18030',shift_jis:'Shift JIS','utf-16le':'UTF-16LE','utf-16be':'UTF-16BE'})
  coding.setAttribute('aria-label',t('文本编码|Text encoding|文字コード'))
  const find=input('query','search')
  find.placeholder=t('在文本中查找|Find in text|テキストを検索')
  find.setAttribute('aria-label',t('在文本中查找|Find in text|テキストを検索'))
  const area=div();area.className='reading'
  const isMD=/\.md$/i.test(name)
+ const isCSV=/\.csv$/i.test(name)
  let renderMD=isMD
+ let renderCSV=isCSV
  const ctrl=new AbortController()
  let reqCtrl:AbortController|null=null
  let reqSeq=0
@@ -207,10 +323,64 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  opts?.signal?.addEventListener('abort',abort,{once:true})
  function show(buffer:ArrayBuffer,partial:boolean){
  if(ctrl.signal.aborted)return
+ coding.value=detectTextEncoding(buffer,partial)
  body.replaceChildren(area)
+ let mdToggle:HTMLButtonElement|null=null
+ let csvToggle:HTMLButtonElement|null=null
+ const syncToggles=()=>{
+  if(mdToggle)mdToggle.setAttribute('aria-pressed',String(renderMD))
+  if(csvToggle)csvToggle.setAttribute('aria-pressed',String(renderCSV))
+ }
  const render=()=>{
- const text=new TextDecoder(coding.value).decode(buffer)
+ syncToggles()
+ let text=''
+ try{text=new TextDecoder(coding.value).decode(buffer)}
+ catch{text=new TextDecoder('utf-8').decode(buffer)}
  const q=find.value.toLocaleLowerCase()
+ if(isCSV&&renderCSV){
+  const parsed=parseCSV(text,CSV_MAX_ROWS)
+  const notices:HTMLElement[]=[]
+  if(opts?.notice)notices.push(hint(opts.notice))
+  if(partial)notices.push(hint('仅显示前 512 KB|Showing first 512 KB|先頭512 KBを表示'))
+  if(parsed.truncated)notices.push(hint('CSV 表格仅展示前 1,000 行；如需查看完整内容请下载。|CSV table shows the first 1,000 rows; download the file for the full dataset.|CSV テーブルは先頭 1,000 行のみ表示しています。全データはダウンロードしてご確認ください。'))
+  if(!parsed.rows.length){
+   area.replaceChildren(...notices,hint(empty))
+   return
+  }
+  const headRow=parsed.rows[0]
+  const dataRows=parsed.rows.slice(1)
+  const shownRows=q?dataRows.filter(r=>r.some(cell=>cell.toLocaleLowerCase().includes(q))):dataRows
+  if(q)notices.push(hint(shownRows.length+' '+t('行|rows|行')))
+  let colCount=Math.max(headRow.length,1)
+  for(const r of shownRows)if(r.length>colCount)colCount=r.length
+  const table=h('table','mdTable csvTable')
+  const thead=document.createElement('thead')
+  const htr=document.createElement('tr')
+  for(let c=0;c<colCount;c++){
+   const th=document.createElement('th')
+   th.scope='col'
+   th.textContent=headRow[c]??''
+   htr.append(th)
+  }
+  thead.append(htr)
+  const tbody=document.createElement('tbody')
+  for(const r of shownRows){
+   const tr=document.createElement('tr')
+   for(let c=0;c<colCount;c++){
+    const td=document.createElement('td')
+    td.textContent=r[c]??''
+    tr.append(td)
+   }
+   tbody.append(tr)
+  }
+  table.append(thead,tbody)
+  const wrap=h('div','tableScroll',table)
+  wrap.tabIndex=0
+  wrap.setAttribute('role','region')
+  wrap.setAttribute('aria-label',t('CSV 表格预览（支持横向滚动）|CSV table preview (horizontally scrollable)|CSV テーブルプレビュー（横スクロール対応）'))
+  area.replaceChildren(...notices,wrap)
+  return
+ }
  const lines=text.split(/\r?\n/)
  const matches=q?lines.filter(s=>s.toLocaleLowerCase().includes(q)):lines
  const result=renderMD&&!q?markdown(text):h('pre','wrap',matches.join('\n'))
@@ -219,7 +389,14 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  coding.onchange=render
  find.oninput=render
  tools.append(coding,find)
- if(isMD)tools.append(btn('原文 / 排版|Source / Rendered|原文 / 表示',()=>{renderMD=!renderMD;render()}))
+ if(isMD){
+  mdToggle=btn('原文 / 排版|Source / Rendered|原文 / 表示',()=>{renderMD=!renderMD;render()})
+  tools.append(mdToggle)
+ }
+ if(isCSV){
+  csvToggle=btn('表格 / 原文|Table / Source|表 / 原文',()=>{renderCSV=!renderCSV;render()})
+  tools.append(csvToggle)
+ }
  render()
  }
  const run=async()=>{
