@@ -292,7 +292,30 @@ export interface AudioPlaylistLoader{
  loadNext(signal?:AbortSignal):Promise<{added:Entry[];hasMore:boolean}>
 }
 
+function isVisibleFocusable(el:HTMLElement):boolean{
+ if(!el.isConnected||el.hidden||el.closest('[hidden],[inert]'))return false
+ if((el as HTMLButtonElement).disabled)return false
+ return el.getClientRects().length>0
+}
+function focusVisibleFallback():void{
+ const selectors=[
+  'dialog[open]:last-of-type button:not(:disabled)',
+  'dialog[open]:last-of-type [tabindex]:not([tabindex="-1"])',
+  '.explorer .filename',
+  '.explorer button:not(:disabled),.explorer input:not(:disabled),.explorer select:not(:disabled)',
+  '.scroll button:not(:disabled),.scroll a[href],.scroll input:not(:disabled),.scroll select:not(:disabled)',
+  'main button:not(:disabled),main a[href],main input:not(:disabled),main select:not(:disabled)',
+  '.top button:not(:disabled),.top a[href],.top input:not(:disabled)'
+ ]
+ for(const sel of selectors){
+  for(const el of document.querySelectorAll<HTMLElement>(sel)){
+   if(isVisibleFocusable(el)){el.focus({preventScroll:true});return}
+  }
+ }
+}
+const playbackStateLabel=(paused:boolean):string=>t(paused?'已暂停|Paused|一時停止':'正在播放|Playing|再生中')
 export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void,officePreview?:{enabled?:boolean;state?:string;maxBytes?:number},navOpts?:{onExit?:(lastEntry:Entry)=>void;initialFocus?:'prev'|'next'|'key';playlist?:AudioPlaylistLoader}){
+ const origOpener=document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null
  document.querySelectorAll<HTMLDialogElement>('dialog.viewer[open]').forEach(old=>old.close())
  let cur=x
  const offInfo=officePreview||(!publicPath&&state.site?.officePreview&&typeof state.site.officePreview==='object'?state.site.officePreview:undefined)
@@ -343,11 +366,22 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  const h2=d.querySelector('h2')
  if(h2){h2.textContent=headingText;h2.title=x.name}
  let stepping=false
+ let minimizing=false
  let inPlaceAudioStep:((n:number,fromControl?:'prev'|'next'|'key')=>boolean)|null=null
- if(navOpts?.onExit){
-  d.dataset.customFocus='1'
-  d.addEventListener('close',()=>{if(!stepping)navOpts.onExit?.(cur)})
+ d.dataset.customFocus='1'
+ const restoreExitFocus=()=>{
+  if(stepping||minimizing)return
+  if(navOpts?.onExit&&!document.querySelector('dialog[open]')){
+   navOpts.onExit(cur)
+  }else if(origOpener?.isConnected){
+   origOpener.focus({preventScroll:true})
+  }
+  const active=document.activeElement
+  if(!active||active===document.body||!active.isConnected){
+   focusVisibleFallback()
+  }
  }
+ d.addEventListener('close',()=>{restoreExitFocus()})
  const step=(n:number,fromControl?:'prev'|'next'|'key')=>{
   if(inPlaceAudioStep&&inPlaceAudioStep(n,fromControl))return
   stepping=true
@@ -483,10 +517,12 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      let playOrder:AudioPlayOrder='sequential'
      let shuffleOrder:number[]=[]
      let isMinimized=false
-     let miniBar:HTMLElement|null=null,miniTitleEl:HTMLElement|null=null
+     let miniBar:HTMLElement|null=null,miniTitleEl:HTMLElement|null=null,miniStateEl:HTMLElement|null=null,miniLiveEl:HTMLElement|null=null
      let miniPrevBtn:HTMLButtonElement|null=null,miniNextBtn:HTMLButtonElement|null=null
+     let miniAnnounceSeq=0
      let openQueueDlg:HTMLDialogElement|null=null
      let syncQueueUI:(()=>void)|null=null
+     let announceQueue:((msg:string)=>void)|null=null
      let disposeMedia:(()=>void)|null=null
      const allOrderLabels:Record<AudioPlayOrder,string>={
       sequential:'顺序播放|Sequential|順番再生',
@@ -545,18 +581,41 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       try{ms.setActionHandler('previoustrack',canNavigateTracks()?()=>{if(!mediaCleaned)void stepSong(-1,d.open,false)}:null)}catch{}
       try{ms.setActionHandler('nexttrack',canNavigateTracks()?()=>{if(!mediaCleaned)void stepSong(1,d.open,false)}:null)}catch{}
      }
-     const onSessionPlay=():void=>{if(!mediaCleaned&&typeof navigator!=='undefined'&&'mediaSession' in navigator){try{navigator.mediaSession.playbackState='playing'}catch{}}}
-     const onSessionPause=():void=>{if(!mediaCleaned&&typeof navigator!=='undefined'&&'mediaSession' in navigator){try{navigator.mediaSession.playbackState='paused'}catch{}}}
+     const onSessionPlay=():void=>{
+      if(mediaCleaned)return
+      if(typeof navigator!=='undefined'&&'mediaSession' in navigator){try{navigator.mediaSession.playbackState='playing'}catch{}}
+      syncMiniLabel()
+      syncQueueUI?.()
+     }
+     const onSessionPause=():void=>{
+      if(mediaCleaned)return
+      if(typeof navigator!=='undefined'&&'mediaSession' in navigator){try{navigator.mediaSession.playbackState='paused'}catch{}}
+      syncMiniLabel()
+      syncQueueUI?.()
+     }
      player.addEventListener('play',onSessionPlay)
      player.addEventListener('pause',onSessionPause)
-     function syncMiniLabel():void{
-      if(!miniBar||!miniTitleEl)return
-      miniTitleEl.textContent=cur.name
-      miniTitleEl.title=cur.name
+     const announceMini=(msg:string):void=>{
+      if(!miniLiveEl||!miniBar?.isConnected||!msg)return
+      const seq=++miniAnnounceSeq
+      miniLiveEl.textContent=''
+      window.setTimeout(()=>{if(seq===miniAnnounceSeq&&miniLiveEl&&miniBar?.isConnected&&!mediaCleaned)miniLiveEl.textContent=msg},60)
+     }
+     const miniPosSuffix=():string=>{
       const idx=songs.indexOf(cur)
       const moreMark=hasMoreTracks()?'+':''
-      const pos=(songs.length>1||hasMoreTracks())&&idx>=0?` (${idx+1} / ${songs.length}${moreMark})`:''
-      miniBar.setAttribute('aria-label',`${t('迷你音频播放器|Mini audio player|ミニオーディオプレーヤー')} · ${cur.name}${pos} · ${t(allOrderLabels[playOrder])}`)
+      return (songs.length>1||hasMoreTracks())&&idx>=0?` (${idx+1} / ${songs.length}${moreMark})`:''
+     }
+     function syncMiniLabel():void{
+      if(!miniBar||!miniTitleEl)return
+      const stateTxt=playbackStateLabel(player.paused)
+      miniTitleEl.textContent=cur.name
+      miniTitleEl.title=cur.name
+      if(miniStateEl){
+       miniStateEl.textContent=(player.paused?'⏸ ':'▶ ')+stateTxt
+       miniStateEl.className=player.paused?'playerState':'playerState playing'
+      }
+      miniBar.setAttribute('aria-label',`${t('迷你音频播放器|Mini audio player|ミニオーディオプレーヤー')} · ${stateTxt} · ${cur.name}${miniPosSuffix()} · ${t(allOrderLabels[playOrder])}`)
      }
      function syncTrackUI(announceChange:boolean):void{
       const nextHeading=headingFor(cur)
@@ -567,9 +626,15 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       syncMiniLabel()
       syncQueueUI?.()
       syncMediaSession(true)
-      if(announceChange&&d.open){
-       viewerLive.textContent=''
-       queueMicrotask(()=>{if(d.open&&!mediaCleaned)viewerLive.textContent=nextHeading})
+      if(announceChange){
+       if(openQueueDlg?.open&&announceQueue){
+        announceQueue(`${playbackStateLabel(player.paused)} · ${cur.name}${miniPosSuffix()}`)
+       }else if(d.open){
+        viewerLive.textContent=''
+        queueMicrotask(()=>{if(d.open&&!mediaCleaned)viewerLive.textContent=nextHeading})
+       }else if(miniBar?.isConnected){
+        announceMini(`${playbackStateLabel(player.paused)} · ${cur.name}${miniPosSuffix()}`)
+       }
       }
      }
      function setPlayOrder(next:AudioPlayOrder):void{
@@ -650,7 +715,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        void player.play().catch(()=>{})
        return
       }
-      if(canNavigateTracks())void stepSong(1,d.open,true)
+      if(canNavigateTracks())void stepSong(1,true,true)
      }
      function mountTrack(nextEntry:Entry,announceChange=false):void{
       if(mediaCleaned)return
@@ -756,15 +821,16 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       if(mediaCleaned)return
       mediaCleaned=true
       stepGen++
+      miniAnnounceSeq++
       playlistCtrl.abort()
       isMinimized=false
-      miniBar=null;miniTitleEl=null;miniPrevBtn=null;miniNextBtn=null
+      miniBar=null;miniTitleEl=null;miniStateEl=null;miniLiveEl=null;miniPrevBtn=null;miniNextBtn=null
       player.removeEventListener('ended',onTrackEnded)
       player.removeEventListener('play',onSessionPlay)
       player.removeEventListener('pause',onSessionPause)
       syncMediaSession(false)
       openQueueDlg?.close()
-      openQueueDlg=null;syncQueueUI=null
+      openQueueDlg=null;syncQueueUI=null;announceQueue=null
       disposeMedia?.();disposeMedia=null
      }
      speed.onchange=()=>{
@@ -782,14 +848,44 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       qOrder.setAttribute('aria-label',t('播放顺序|Playback order|再生順'))
       buildOrderOptions(qOrder)
       const metaEl=h('small','muted wrap')
+      const qLive=h('span','srOnly')
+      qLive.setAttribute('role','status')
+      qLive.setAttribute('aria-live','polite')
+      qLive.setAttribute('aria-atomic','true')
+      let qAnnounceSeq=0
+      const announceInQueue=(msg:string):void=>{
+       if(!q.open||!msg)return
+       const seq=++qAnnounceSeq
+       qLive.textContent=''
+       window.setTimeout(()=>{if(seq===qAnnounceSeq&&q.open&&!mediaCleaned)qLive.textContent=msg},60)
+      }
       const listEl=h('div','stack queueList')
       const moreRow=h('div','row queueMoreRow')
       moreRow.hidden=true
       let q:HTMLDialogElement
-      const renderedBtns=new Map<string,HTMLButtonElement>()
-      const ensureSongBtn=(y:Entry):HTMLButtonElement=>{
+      const closeQueueBtn=btn(closeText,()=>q.close(),'end outline')
+      const loadMoreFromQueue=async():Promise<void>=>{
+       const prevLen=songs.length
+       const r=await fetchMoreTracks(true)
+       if(mediaCleaned||!q.open)return
+       if(r.added>0){
+        const l=lang()
+        announceInQueue(l==='en'?`Loaded ${r.added} more track(s)`:l==='ja'?`${r.added} 曲を追加読み込みしました`:`已加载后续 ${r.added} 首曲目`)
+       }
+       const activeEl=document.activeElement
+       if(!activeEl||!q.contains(activeEl)){
+        const firstNew=r.added>0&&songs[prevLen]?renderedBtns.get(songs[prevLen].id)?.btn:null
+        const nextMore=moreRow.querySelector<HTMLButtonElement>('button:not(:disabled)')
+        ;(firstNew||nextMore||renderedBtns.get(cur.id)?.btn||closeQueueBtn).focus({preventScroll:true})
+       }
+      }
+      const renderedBtns=new Map<string,{btn:HTMLButtonElement;nameEl:HTMLElement;stateEl:HTMLElement}>()
+      const ensureSongBtn=(y:Entry)=>{
        const existing=renderedBtns.get(y.id)
        if(existing)return existing
+       const nameEl=h('span','queueItemName',y.name)
+       const stateEl=h('span','queueItemState')
+       stateEl.hidden=true
        const b=btn('',()=>{
         q.close()
         if(mediaCleaned)return
@@ -797,10 +893,12 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
          if(player.paused)void player.play().catch(()=>{})
          return
         }
-        mountTrack(y,d.open)
+        mountTrack(y,true)
        },'outline queueItem')
-       renderedBtns.set(y.id,b)
-       return b
+       b.append(nameEl,stateEl)
+       const rec={btn:b,nameEl,stateEl}
+       renderedBtns.set(y.id,rec)
+       return rec
       }
       const refreshQueue=():void=>{
        const idx=songs.indexOf(cur)
@@ -813,28 +911,62 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        const moreNote=more
         ?(l==='en'?' (more folder items not yet loaded)':l==='ja'?'（未読込のフォルダ項目あり）':'（目录仍有更多未加载项）')
         :''
-       metaEl.textContent=`${posLabel}${moreNote} · ${t(allOrderLabels[playOrder])}`
+       const playTxt=playbackStateLabel(player.paused)
+       metaEl.textContent=`${posLabel}${moreNote} · ${playTxt} · ${t(allOrderLabels[playOrder])}`
        const nodes:HTMLButtonElement[]=[]
-       for(const y of songs){
-        const b=ensureSongBtn(y)
+       const stateBadge=(player.paused?'⏸ ':'▶ ')+playTxt
+       for(let i=0;i<songs.length;i++){
+        const y=songs[i]
+        const rec=ensureSongBtn(y)
         const active=y===cur
-        b.className=active?'primary queueItem':'outline queueItem'
-        b.textContent=(active?'▶ ':'')+y.name
-        if(active)b.setAttribute('aria-current','true')
-        else b.removeAttribute('aria-current')
-        nodes.push(b)
+        rec.btn.className=active?'primary queueItem':'outline queueItem'
+        if(rec.nameEl.textContent!==y.name)rec.nameEl.textContent=y.name
+        rec.stateEl.hidden=!active
+        if(active){
+         rec.stateEl.textContent=stateBadge
+         rec.btn.setAttribute('aria-current','true')
+         rec.btn.setAttribute('aria-label',`${i+1} / ${songs.length}${more?'+':''} · ${y.name} · ${t('当前曲目|Current track|現在の曲')} · ${playTxt}`)
+        }else{
+         rec.stateEl.textContent=''
+         rec.btn.removeAttribute('aria-current')
+         rec.btn.setAttribute('aria-label',`${i+1} / ${songs.length}${more?'+':''} · ${y.name}`)
+        }
+        nodes.push(rec.btn)
        }
-       listEl.replaceChildren(...nodes)
+       const existingCount=listEl.childElementCount
+       let prefixMatches=existingCount<=nodes.length
+       if(prefixMatches){
+        for(let i=0;i<existingCount;i++){
+         if(listEl.children[i]!==nodes[i]){prefixMatches=false;break}
+        }
+       }
+       if(prefixMatches){
+        if(nodes.length>existingCount)listEl.append(...nodes.slice(existingCount))
+       }else{
+        listEl.replaceChildren(...nodes)
+       }
        if(more||loadingMoreTracks||playlistErr){
         moreRow.hidden=false
         if(loadingMoreTracks){
-         moreRow.replaceChildren(h('small','muted',t('正在加载后续曲目…|Loading more tracks…|さらに曲を読み込み中…')))
+         const loadingBtn=moreRow.querySelector<HTMLButtonElement>('button')
+         if(loadingBtn&&document.activeElement===loadingBtn){
+          loadingBtn.disabled=true
+          loadingBtn.textContent=t('正在加载后续曲目…|Loading more tracks…|さらに曲を読み込み中…')
+         }else{
+          moreRow.replaceChildren(h('small','muted',t('正在加载后续曲目…|Loading more tracks…|さらに曲を読み込み中…')))
+         }
         }else if(playlistErr){
          const errSpan=h('small','error wrap',playlistErr)
          errSpan.role='alert'
-         moreRow.replaceChildren(errSpan,...(more?[btn(retry,()=>void fetchMoreTracks(true),'outline')]:[]))
+         moreRow.replaceChildren(errSpan,...(more?[btn(retry,()=>void loadMoreFromQueue(),'outline')]:[]))
         }else if(more){
-         moreRow.replaceChildren(btn('加载更多曲目|Load more tracks|さらに曲を読み込む',()=>void fetchMoreTracks(true),'outline'))
+         const curBtn=moreRow.querySelector<HTMLButtonElement>('button')
+         const loadLabel=t('加载更多曲目|Load more tracks|さらに曲を読み込む')
+         if(moreRow.childElementCount===1&&curBtn&&!curBtn.disabled&&curBtn.textContent===loadLabel){
+          // keep existing button instance to preserve keyboard focus
+         }else{
+          moreRow.replaceChildren(btn('加载更多曲目|Load more tracks|さらに曲を読み込む',()=>void loadMoreFromQueue(),'outline'))
+         }
         }
        }else{
         moreRow.hidden=true
@@ -842,16 +974,27 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        }
       }
       qOrder.onchange=()=>setPlayOrder(qOrder.value as AudioPlayOrder)
-      q=modal('播放列表|Queue|再生リスト',row(metaEl,qOrder),listEl,moreRow,row(btn(closeText,()=>q.close(),'end outline')))
+      q=modal('播放列表|Queue|再生リスト',qLive,row(metaEl,qOrder),listEl,moreRow,row(closeQueueBtn))
       openQueueDlg=q
       syncQueueUI=refreshQueue
+      announceQueue=announceInQueue
       refreshQueue()
-      q.addEventListener('close',()=>{if(openQueueDlg===q){openQueueDlg=null;syncQueueUI=null}},{once:true})
+      const activeRec=renderedBtns.get(cur.id)
+      if(activeRec){
+       activeRec.btn.scrollIntoView({block:'nearest'})
+       activeRec.btn.focus({preventScroll:true})
+      }
+      q.addEventListener('close',()=>{qAnnounceSeq++;if(openQueueDlg===q){openQueueDlg=null;syncQueueUI=null;announceQueue=null}},{once:true})
      }
      const mini=()=>{
       if(mediaCleaned||(isMinimized&&miniBar?.isConnected))return
       stopMiniPlayers()
-      const closeMini=btn('×',()=>{cleanupMedia();bar.remove()},'icon miniClose','关闭播放器|Close player|プレーヤーを閉じる')
+      const closeMini=btn('×',()=>{
+       const hadFocus=bar.contains(document.activeElement)
+       cleanupMedia()
+       bar.remove()
+       if(hadFocus)restoreExitFocus()
+      },'icon miniClose','关闭播放器|Close player|プレーヤーを閉じる')
       const expandBtn=btn('↗',()=>{
        if(mediaCleaned)return
        stepping=false
@@ -861,7 +1004,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        if(liveNode)body.insertBefore(player,liveNode)
        else body.append(player)
        bar.remove()
-       miniBar=null;miniTitleEl=null;miniPrevBtn=null;miniNextBtn=null
+       miniBar=null;miniTitleEl=null;miniStateEl=null;miniLiveEl=null;miniPrevBtn=null;miniNextBtn=null
        document.querySelectorAll<HTMLDialogElement>('dialog.viewer[open]').forEach(old=>{if(old!==d)old.close()})
        document.body.append(d)
        d.showModal()
@@ -870,21 +1013,30 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        ;(closeDlgBtn||player).focus({preventScroll:true})
       },'icon','展开播放器|Expand player|プレーヤーを拡大')
       const queueMini=btn('☰',openQueue,'icon','播放列表|Queue|再生リスト')
-      const prevMini=btn('‹',()=>void stepSong(-1,false,false),'icon','上一首|Previous track|前の曲')
-      const nextMini=btn('›',()=>void stepSong(1,false,false),'icon','下一首|Next track|次の曲')
+      const prevMini=btn('‹',()=>void stepSong(-1,true,false),'icon','上一首|Previous track|前の曲')
+      const nextMini=btn('›',()=>void stepSong(1,true,false),'icon','下一首|Next track|次の曲')
       miniPrevBtn=prevMini;miniNextBtn=nextMini
       const ctrls=h('div','row playerCtrls',prevMini,nextMini,queueMini,expandBtn,closeMini)
+      const stateEl=h('span','playerState')
       const titleEl=h('span','ellipsis playerTitle',cur.name)
-      const head=h('div','row playerHead',titleEl,ctrls)
+      const head=h('div','row playerHead',stateEl,titleEl,ctrls)
+      const liveEl=h('span','srOnly')
+      liveEl.setAttribute('role','status')
+      liveEl.setAttribute('aria-live','polite')
+      liveEl.setAttribute('aria-atomic','true')
       const wasPlaying=!player.paused&&!player.ended
-      const bar=h('div','row player',head,player)
+      const bar=h('div','row player',head,player,liveEl)
       bar.setAttribute('role','region')
       if(ownerUid)bar.dataset.ownerUid=ownerUid
-      miniBar=bar;miniTitleEl=titleEl;isMinimized=true
+      miniBar=bar;miniTitleEl=titleEl;miniStateEl=stateEl;miniLiveEl=liveEl;isMinimized=true
       syncNavButtons()
       syncMiniLabel()
+      minimizing=true
       document.body.append(bar);d.close()
+      minimizing=false
       if(wasPlaying&&player.paused)void player.play().catch(()=>{})
+      expandBtn.focus({preventScroll:true})
+      announceMini(`${t('已最小化播放器|Player minimized|プレーヤーを最小化しました')} · ${cur.name}${miniPosSuffix()}`)
      }
      tools.append(orderSelect,btn('最小化|Minimize|最小化',mini,'outline'),btn('播放列表|Queue|再生リスト',openQueue,'outline'))
      mountTrack(x,false)
@@ -899,47 +1051,110 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      tools.append(speed)
      if(kind==='audio'){
       const songs=all.filter(y=>category(y)==='audio')
+      let pubMiniBar:HTMLElement|null=null,pubMiniStateEl:HTMLElement|null=null
+      let syncPubQueue:(()=>void)|null=null
+      const syncPubMini=():void=>{
+       if(!pubMiniBar||!pubMiniStateEl)return
+       const stateTxt=playbackStateLabel(player.paused)
+       pubMiniStateEl.textContent=(player.paused?'⏸ ':'▶ ')+stateTxt
+       pubMiniStateEl.className=player.paused?'playerState':'playerState playing'
+       pubMiniBar.setAttribute('aria-label',`${t('迷你音频播放器|Mini audio player|ミニオーディオプレーヤー')} · ${stateTxt} · ${x.name}`)
+      }
+      const onPubState=():void=>{if(!mediaCleaned){syncPubMini();syncPubQueue?.()}}
+      player.addEventListener('play',onPubState)
+      player.addEventListener('pause',onPubState)
+      const detachPubState=()=>{player.removeEventListener('play',onPubState);player.removeEventListener('pause',onPubState);pubMiniBar=null;pubMiniStateEl=null;syncPubQueue=null}
       const mini=()=>{
        stopMiniPlayers()
        let onPublicLeave:(()=>void)|null=null
        const detachPublicLeave=()=>{if(onPublicLeave){window.removeEventListener('hashchange',onPublicLeave);onPublicLeave=null}}
-       const closeMini=btn('×',()=>{detachPublicLeave();cleanupMedia();bar.remove()},'icon miniClose','关闭播放器|Close player|プレーヤーを閉じる')
+       const closeMini=btn('×',()=>{
+        const hadFocus=bar.contains(document.activeElement)
+        detachPublicLeave();detachPubState();cleanupMedia();bar.remove()
+        if(hadFocus)restoreExitFocus()
+       },'icon miniClose','关闭播放器|Close player|プレーヤーを閉じる')
        const expandBtn=btn('↗',()=>{
         detachPublicLeave()
         stepping=false
         const wasPlaying=!player.paused&&!player.ended
         body.append(player)
         bar.remove()
+        pubMiniBar=null;pubMiniStateEl=null
         document.body.append(d)
         d.showModal()
         if(wasPlaying&&player.paused)void player.play().catch(()=>{})
         const closeDlgBtn=d.querySelector<HTMLButtonElement>('.row:first-child button')
         ;(closeDlgBtn||player).focus({preventScroll:true})
        },'icon','展开播放器|Expand player|プレーヤーを拡大')
-       const head=h('div','row playerHead',h('span','ellipsis playerTitle',x.name),expandBtn,closeMini)
+       const stateEl=h('span','playerState')
+       const titleEl=h('span','ellipsis playerTitle',x.name)
+       titleEl.title=x.name
+       const head=h('div','row playerHead',stateEl,titleEl,expandBtn,closeMini)
+       const liveEl=h('span','srOnly')
+       liveEl.setAttribute('role','status')
+       liveEl.setAttribute('aria-live','polite')
+       liveEl.setAttribute('aria-atomic','true')
        const wasPlaying=!player.paused&&!player.ended
-       const bar=h('div','row player',head,player)
+       const bar=h('div','row player',head,player,liveEl)
        bar.setAttribute('role','region')
-       bar.setAttribute('aria-label',`${t('迷你音频播放器|Mini audio player|ミニオーディオプレーヤー')} · ${x.name}`)
+       pubMiniBar=bar;pubMiniStateEl=stateEl
+       syncPubMini()
        if(publicPath){
-        onPublicLeave=()=>{detachPublicLeave();cleanupMedia();bar.remove()}
+        onPublicLeave=()=>{detachPublicLeave();detachPubState();cleanupMedia();bar.remove()}
         window.addEventListener('hashchange',onPublicLeave,{once:true})
        }
+       minimizing=true
        document.body.append(bar);d.close()
+       minimizing=false
        if(wasPlaying&&player.paused)void player.play().catch(()=>{})
+       expandBtn.focus({preventScroll:true})
+       window.setTimeout(()=>{if(bar.isConnected&&!mediaCleaned)liveEl.textContent=`${t('已最小化播放器|Player minimized|プレーヤーを最小化しました')} · ${x.name}`},60)
       }
       tools.append(btn('最小化|Minimize|最小化',mini,'outline'),btn('播放列表|Queue|再生リスト',()=>{
-       const q=modal('播放列表|Queue|再生リスト')
-       for(const y of songs)q.append(btn(y.name,()=>{q.close();cleanupMedia();player.closest('.player')?.remove();stepping=true;d.dataset.customFocus='1';d.close();preview(y,songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key'})},'outline'))
+       const listEl=h('div','stack queueList')
+       const q=modal('播放列表|Queue|再生リスト',listEl,row(btn(closeText,()=>q.close(),'end outline')))
+       let activeBtn:HTMLButtonElement|null=null
+       let activeStateEl:HTMLElement|null=null
+       let activeIdx=-1
+       const refreshPubActive=():void=>{
+        if(!activeBtn||!activeStateEl||activeIdx<0)return
+        const playTxt=playbackStateLabel(player.paused)
+        activeStateEl.textContent=(player.paused?'⏸ ':'▶ ')+playTxt
+        activeBtn.setAttribute('aria-label',`${activeIdx+1} / ${songs.length} · ${x.name} · ${t('当前曲目|Current track|現在の曲')} · ${playTxt}`)
+       }
+       songs.forEach((y,i)=>{
+        const active=y===x
+        const b=btn('',()=>{q.close();detachPubState();cleanupMedia();player.closest('.player')?.remove();stepping=true;d.dataset.customFocus='1';d.close();preview(y,songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key'})},active?'primary queueItem':'outline queueItem')
+        const stateEl=active?h('span','queueItemState'):null
+        b.append(h('span','queueItemName',y.name))
+        if(stateEl)b.append(stateEl)
+        if(active){
+         b.setAttribute('aria-current','true')
+         activeBtn=b;activeStateEl=stateEl;activeIdx=i
+        }else{
+         b.setAttribute('aria-label',`${i+1} / ${songs.length} · ${y.name}`)
+        }
+        listEl.append(b)
+       })
+       refreshPubActive()
+       syncPubQueue=refreshPubActive
+       q.addEventListener('close',()=>{if(syncPubQueue===refreshPubActive)syncPubQueue=null},{once:true})
+       const focusTarget=activeBtn as HTMLButtonElement|null
+       if(focusTarget){
+        focusTarget.scrollIntoView({block:'nearest'})
+        focusTarget.focus({preventScroll:true})
+       }
       },'outline'))
       player.onended=()=>{
        if(mediaCleaned||!d.open||!body.contains(player))return
        const openDialogs=document.querySelectorAll('dialog[open]')
        if(openDialogs[openDialogs.length-1]!==d)return
-       if(songs.length>1){cleanupMedia();stepping=true;d.dataset.customFocus='1';d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key'})}
+       if(songs.length>1){detachPubState();cleanupMedia();stepping=true;d.dataset.customFocus='1';d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key'})}
       }
+      d.addEventListener('close',()=>{if(body.contains(player)){detachPubState();cleanupMedia();player.pause()}})
+     }else{
+      d.addEventListener('close',()=>{if(body.contains(player)){cleanupMedia();player.pause()}})
      }
-     d.addEventListener('close',()=>{if(body.contains(player)){cleanupMedia();player.pause()}})
     }
    }else if(kind==='pdf'||kind==='office')documentView(body,d,x,src('preview'),{isOffice:kind==='office',isPublic:!!publicPath,previewOnly,officePreview:offInfo,onDownload:previewOnly?undefined:()=>download(src('download'),x.name),onAuthLost})
    else if(kind==='text')textView(body,tools,src('preview'),x.name,isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:undefined)

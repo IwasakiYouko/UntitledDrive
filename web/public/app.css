@@ -258,13 +258,18 @@ body:has(.tasks:not(.mini)) .explorer,body:has(.tasks:not(.mini)) .scroll{paddin
 body:has(.player) .explorer,body:has(.player) .scroll{padding-bottom:108px;scroll-padding-bottom:108px}
 body:has(.player) .tasks{bottom:calc(96px + env(safe-area-inset-bottom));max-height:min(55vh,calc(100dvh - 120px))}
 .player{left:16px;right:16px;max-width:min(1120px,calc(100vw - 32px));margin-inline:auto;align-items:center;gap:8px;padding:8px 12px;flex-wrap:nowrap}
-.playerHead{flex:0 1 380px;min-width:0;flex-wrap:nowrap;gap:6px}
+.playerHead{flex:0 1 420px;min-width:0;flex-wrap:nowrap;gap:6px}
+.playerState{flex:none;display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:var(--r-pill);border:1px solid var(--border-strong);background:var(--surface-sunken);color:var(--text-2);font-size:12px;font-weight:500;line-height:1.4;white-space:nowrap}
+.playerState.playing{border-color:var(--primary);background:var(--selected);color:var(--primary)}
 .playerCtrls{flex:0 0 auto;flex-wrap:nowrap;gap:4px;margin-left:auto}
 .playerTitle{flex:1;min-width:0}
 .player audio{flex:1 1 260px;min-width:220px;max-width:100%}
 .mediaToolGroup{gap:inherit}
 .queueList{gap:8px}
-.queueItem{width:100%;text-align:left;min-height:44px}
+.queueItem{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left;min-height:44px;overflow-wrap:anywhere}
+.queueItem[aria-current="true"]{border:2px solid var(--primary);font-weight:500}
+.queueItemName{flex:1;min-width:0;overflow-wrap:anywhere}
+.queueItemState{flex:none;font-size:12px;font-weight:500;white-space:nowrap;padding:1px 6px;border-radius:var(--r-pill);border:1px solid currentColor}
 .queueMoreRow{align-items:center;justify-content:space-between;gap:8px;padding-top:4px}
 .queueMoreRow button{min-height:44px}
 .toast{left:50%;right:auto;transform:translateX(-50%);border:var(--line);background:var(--overlay);padding:14px 22px;box-shadow:var(--shadow-2);border-radius:12px;width:max-content;max-width:min(560px,calc(100vw - 16px));overflow-wrap:anywhere;z-index:12}
@@ -639,7 +644,10 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
  .tools.selecting{border:2px solid Highlight}
  .active,.sidebar .active{border-left:4px solid Highlight;outline:1px solid Highlight;outline-offset:-1px}
  .bottom .active{border-top:3px solid Highlight}
- .outline,.tools.selecting button,.taskOps button,.tasksHead button,.listPager button,.staleNotice button,.readonlyBar button,.toastBtn{border:1px solid ButtonBorder}
+ .outline,.tools.selecting button,.taskOps button,.tasksHead button,.listPager button,.staleNotice button,.readonlyBar button,.toastBtn,.playerCtrls button,.playerHead button,.queueItem,.queueMoreRow button{border:1px solid ButtonBorder}
+ .queueItem[aria-current="true"]{border:2px solid Highlight;border-left-width:5px;background:Highlight;color:HighlightText;forced-color-adjust:none}
+ .playerState{border:1px solid CanvasText}
+ .playerState.playing{border-color:Highlight;background:Highlight;color:HighlightText;forced-color-adjust:none}
  button:disabled{opacity:1;color:GrayText;border-color:GrayText}
  .tasks,dialog,.player,.toast,.staleNotice{border:2px solid CanvasText}
  .taskItem{border:1px solid CanvasText}
