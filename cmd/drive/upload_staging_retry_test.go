@@ -1104,16 +1104,20 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 	t.Cleanup(func() { profiles = prevProfiles })
 
 	const (
-		poolRO   = "fu-ro"
-		poolOff  = "fu-off"
-		poolRem  = "fu-rem"
-		roName   = "SecretReadonlyPoolName"
-		offName  = "SecretOfflinePoolName"
-		remName  = "SecretRemotePoolName"
-		remURL   = "https://127.0.0.1:8498/secret-endpoint"
+		poolRO         = "fu-ro"
+		poolOff        = "fu-off"
+		poolRem        = "fu-rem"
+		poolRemUnauth  = "fu-rem-unauth"
+		roName         = "SecretReadonlyPoolName"
+		offName        = "SecretOfflinePoolName"
+		remName        = "SecretRemotePoolName"
+		remUnauthName  = "SecretUnauthRemotePoolName"
+		remURL         = "https://127.0.0.1:8498/secret-endpoint"
+		remUnauthURL   = "https://127.0.0.1:8499/secret-unauth"
 	)
 	profiles = map[string]profile{
-		"fu-wd": {Driver: "webdav", URL: remURL, User: "u", Secret: "s", Approved: true},
+		"fu-wd":        {Driver: "webdav", URL: remURL, User: "u", Secret: "s", Approved: true},
+		"fu-wd-unauth": {Driver: "webdav", URL: remUnauthURL, User: "u", Secret: "s", Approved: false},
 	}
 	d.addPool(poolRO, roName, 0, 1)
 	d.addPool(poolOff, offName, 0, 1)
@@ -1147,17 +1151,30 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 	fROID, _ := uploadPinned(poolRO, "02-readonly.txt", "readonly-content")
 	fRepID, bRep := uploadPinned(poolOff, "03-replicated.txt", "replicated-content")
 	fRemRepID, bRemRep := uploadPinned(poolOff, "04-remote-replica.txt", "remote-replica-content")
-	fUnavailID, _ := uploadPinned(poolOff, "05-unavailable.txt", "unavailable-content")
+	fUnavailID, bUnavail := uploadPinned(poolOff, "05-unavailable.txt", "unavailable-content")
+	fRemStageID, _ := uploadPinned(poolRem, "06-remote-staged.txt", "remote-staged-content")
+	fRemEvictID, bRemEvict := uploadPinned(poolRem, "07-remote-evicted.txt", "remote-evicted-content")
+	// Simulate fRemEvictID already synced remotely and evicted from local staging.
+	d.rows("update transfers set status='done',updated=now() where pool=$1 and object=$2", poolRem, bRemEvict)
+	if err := bulk.Remove(poolRem + "/" + bRemEvict); err != nil {
+		t.Fatalf("evict local staging for fRemEvictID: %v", err)
+	}
 
 	// Switch poolRO to readonly: readable files MUST NOT be marked unavailable (POOL-09).
 	if r := callDrive("PATCH", "/api/v1/admin/pools/"+poolRO, superCookie, strings.NewReader(`{"status":"readonly","reason":"audit check"}`), jsonHdr); r.Code != 200 {
 		t.Fatalf("set poolRO readonly: %d %s", r.Code, r.Body.String())
 	}
 
-	// Seed verified local replica on default for fRepID, and lagging (queued) remote replica on poolRem for fRemRepID.
+	// Seed verified local replica on default (with real bytes so actual failover download succeeds),
+	// and lagging (queued) remote replica on poolRem for fRemRepID (trigger replicate_remote auto-enqueues transfers as queued).
+	if err := os.WriteFile(filepath.Join(bulk.Name(), "default", bRep), []byte("replicated-content"), 0600); err != nil {
+		t.Fatalf("write verified local replica bytes on default: %v", err)
+	}
 	d.rows("insert into replicas(blob,pool) values($1,'default')", bRep)
 	d.rows("insert into replicas(blob,pool) values($1,$2)", bRemRep, poolRem)
-	d.rows("insert into transfers(pool,object,remote_name,status) values($1,$2,'rem-rep-1','queued')", poolRem, bRemRep)
+	if tr := d.one("select status from transfers where pool=$1 and object=$2", poolRem, bRemRep); tr == nil || tr.s("status") != "queued" {
+		t.Fatalf("expected trigger replicate_remote to enqueue queued transfer for remote replica, got %v", tr)
+	}
 
 	// Share folder publicly (LNK-01 / POOL-16).
 	lnkRec := callDrive("POST", "/api/v1/links", userCookie, strings.NewReader(jsonStr(M{"fileId": dirID})), jsonHdr)
@@ -1168,7 +1185,7 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 
 	assertNoPoolLeak := func(label, raw string) {
 		t.Helper()
-		for _, secret := range []string{poolRO, poolOff, poolRem, roName, offName, remName, remURL, `"pool"`, `"blob"`, `"poolId"`, `"poolName"`} {
+		for _, secret := range []string{poolRO, poolOff, poolRem, poolRemUnauth, roName, offName, remName, remUnauthName, remURL, remUnauthURL, `"pool"`, `"blob"`, `"poolId"`, `"poolName"`} {
 			if strings.Contains(raw, secret) {
 				t.Fatalf("%s leaked internal pool detail %q in body: %s", label, secret, raw)
 			}
@@ -1233,8 +1250,8 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 			t.Fatalf("page %d reported hasMore=true without nextCursor", pages)
 		}
 	}
-	if len(gotByID) != 5 || pages != 3 {
-		t.Fatalf("expected 5 items across 3 pages (2+2+1), got %d items in %d pages", len(gotByID), pages)
+	if len(gotByID) != 7 || pages != 4 {
+		t.Fatalf("expected 7 items across 4 pages (2+2+2+1), got %d items in %d pages", len(gotByID), pages)
 	}
 	if gotByID[fDefID].b("unavailable") {
 		t.Fatalf("default pool file must stay available: %v", gotByID[fDefID])
@@ -1250,6 +1267,19 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 	}
 	if !gotByID[fUnavailID].b("unavailable") {
 		t.Fatalf("file on offline pool with no replica must be marked unavailable: %v", gotByID[fUnavailID])
+	}
+	if gotByID[fRemStageID].b("unavailable") || gotByID[fRemEvictID].b("unavailable") {
+		t.Fatalf("files on online remote pool must stay available before halt: staged=%v evicted=%v", gotByID[fRemStageID], gotByID[fRemEvictID])
+	}
+	// Verify actual read path parity: readonly pool and verified local replica download 200; unavailable fails 503.
+	if dlRO := callDrive("GET", "/api/v1/files/"+fROID+"/download", userCookie, nil, nil); dlRO.Code != 200 || dlRO.Body.String() != "readonly-content" {
+		t.Fatalf("readonly pool download expected 200 readonly-content, got %d %q", dlRO.Code, dlRO.Body.String())
+	}
+	if dlRep := callDrive("GET", "/api/v1/files/"+fRepID+"/download", userCookie, nil, nil); dlRep.Code != 200 || dlRep.Body.String() != "replicated-content" {
+		t.Fatalf("verified local replica failover download expected 200 replicated-content, got %d %q", dlRep.Code, dlRep.Body.String())
+	}
+	if dlUnavail := callDrive("GET", "/api/v1/files/"+fUnavailID+"/download", userCookie, nil, nil); dlUnavail.Code != 503 {
+		t.Fatalf("unavailable file download expected 503, got %d %s", dlUnavail.Code, dlUnavail.Body.String())
 	}
 
 	// File detail, version list, and public share listing all reflect unavailable without leaking pool details.
@@ -1297,7 +1327,40 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 		t.Fatalf("confirmed remote replica must clear unavailable flag, got %d %s", remDoneDet.Code, remDoneDet.Body.String())
 	}
 
-	// 4. Restore poolOff sentinel -> fUnavailID immediately recovers to available.
+	// 4. Primary remote pool halted (POOL-13.2 local staging vs evicted):
+	//    fRemStageID stays available & downloads 200 from local staging; fRemEvictID is marked unavailable & downloads 503.
+	d.rows("insert into remote_health(endpoint,halted,reason) values($1,true,'authorization') on conflict(endpoint) do update set halted=true,reason='authorization',updated=now()", profiles["fu-wd"].identity())
+	stDet := callDrive("GET", "/api/v1/files/"+fRemStageID, userCookie, nil, nil)
+	if stDet.Code != 200 || decodeJSON(t, stDet).b("unavailable") {
+		t.Fatalf("halted primary remote file with local staging must stay available, got %d %s", stDet.Code, stDet.Body.String())
+	}
+	if dlSt := callDrive("GET", "/api/v1/files/"+fRemStageID+"/download", userCookie, nil, nil); dlSt.Code != 200 || dlSt.Body.String() != "remote-staged-content" {
+		t.Fatalf("halted primary remote local staging download expected 200, got %d %q", dlSt.Code, dlSt.Body.String())
+	}
+	evDet := callDrive("GET", "/api/v1/files/"+fRemEvictID, userCookie, nil, nil)
+	if evDet.Code != 200 || !decodeJSON(t, evDet).b("unavailable") {
+		t.Fatalf("halted primary remote file without local staging must be marked unavailable, got %d %s", evDet.Code, evDet.Body.String())
+	}
+	if dlEv := callDrive("GET", "/api/v1/files/"+fRemEvictID+"/download", userCookie, nil, nil); dlEv.Code != 503 {
+		t.Fatalf("halted primary remote evicted file download expected 503, got %d %s", dlEv.Code, dlEv.Body.String())
+	}
+
+	// 5. Unauthorized remote replica WITH local staging bytes on disk must NOT clear unavailable (parity with d.open replicaAuthorized gate).
+	d.addPool(poolRemUnauth, remUnauthName, 1<<20, 1)
+	d.rows("update pools set driver='webdav',profile='fu-wd-unauth',endpoint_id=$1 where id=$2", profiles["fu-wd-unauth"].identity(), poolRemUnauth)
+	if err := os.WriteFile(filepath.Join(bulk.Name(), poolRemUnauth, bUnavail), []byte("unavailable-content"), 0600); err != nil {
+		t.Fatalf("write staging bytes on unauthorized remote replica pool: %v", err)
+	}
+	d.rows("insert into replicas(blob,pool) values($1,$2)", bUnavail, poolRemUnauth)
+	unauthRepDet := callDrive("GET", "/api/v1/files/"+fUnavailID, userCookie, nil, nil)
+	if unauthRepDet.Code != 200 || !decodeJSON(t, unauthRepDet).b("unavailable") {
+		t.Fatalf("unauthorized remote replica with local staging must stay unavailable, got %d %s", unauthRepDet.Code, unauthRepDet.Body.String())
+	}
+	if dlUnauth := callDrive("GET", "/api/v1/files/"+fUnavailID+"/download", userCookie, nil, nil); dlUnauth.Code != 503 {
+		t.Fatalf("unauthorized remote replica failover download must fail 503, got %d %s", dlUnauth.Code, dlUnauth.Body.String())
+	}
+
+	// 6. Restore poolOff sentinel -> fUnavailID immediately recovers to available.
 	if err := os.WriteFile(filepath.Join(bulk.Name(), poolOff, ".drive"), sentBytes, 0600); err != nil {
 		t.Fatalf("restore poolOff sentinel: %v", err)
 	}

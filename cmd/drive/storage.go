@@ -261,8 +261,30 @@ func localStagingBlobExists(pid, blob string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
+func remoteProfileAuthorized(drv, profName, endpointID string) (ok bool) {
+	if drv == "local" {
+		return true
+	}
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	p, exists := profiles[profName]
+	if !exists || !p.Approved || p.Driver != drv || p.identity() != endpointID {
+		return false
+	}
+	if p.Driver == "smb" || p.Driver == "nfs" {
+		mfs, err := statPoolFS(p.Mount)
+		if err != nil || !mountMagicOK(p.Driver, mfs.fsType) {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *db) loadPoolReadState() map[string]poolReadEntry {
-	rows := d.rows(`select p.id,p.status,p.driver,p.marker,
+	rows := d.rows(`select p.id,p.status,p.driver,p.profile,p.endpoint_id,p.marker,
 		exists(select 1 from remote_health h where h.endpoint=p.endpoint_id and h.halted) halted,
 		(p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id)) node_ok
 		from pools p`)
@@ -282,7 +304,7 @@ func (d *db) loadPoolReadState() map[string]poolReadEntry {
 			}
 			continue
 		}
-		remoteOnline := statusOK && sentinelOK && !r.b("halted") && r.b("node_ok") && d.replicaAuthorized(pid, drv)
+		remoteOnline := statusOK && sentinelOK && !r.b("halted") && r.b("node_ok") && remoteProfileAuthorized(drv, r.s("profile"), r.s("endpoint_id"))
 		out[pid] = poolReadEntry{
 			driver:       drv,
 			sentinelOK:   sentinelOK,
@@ -382,7 +404,7 @@ func (d *db) annotateContentAvailability(rows []M, isFileRow func(M) bool) {
 		if drv == "local" {
 			canRead = rst.readable
 		} else {
-			canRead = rst.sentinelOK && ((rst.remoteOnline && rep.b("remote_done")) || localStagingBlobExists(rpid, bID))
+			canRead = rst.remoteOnline && (rep.b("remote_done") || localStagingBlobExists(rpid, bID))
 		}
 		if !canRead {
 			continue
