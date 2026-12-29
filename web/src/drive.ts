@@ -1276,7 +1276,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const w=table.clientWidth||area.clientWidth||760
   if(grid){
    const gap=mob?8:14
-   const cols=mob?2:Math.max(1,Math.floor((w+14)/204))
+   const cols=mob?(matchMedia('(max-width:359px)').matches?1:2):Math.max(1,Math.floor((w+14)/204))
    const rowStride=measuredGridRowH>60?measuredGridRowH:(mob?168:214)
    return {cols,gap,rowStride}
   }
@@ -1509,10 +1509,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(sliceNodes.length){
    if(!grid){
     const h0=sliceNodes[0].getBoundingClientRect().height
-    if(h0>=44&&h0<=180)measuredListRowH=Math.round(h0)
+    if(h0>=44&&h0<=320)measuredListRowH=Math.round(h0)
    }else if(sliceNodes.length>win.cols&&sliceNodes[win.cols].offsetTop>sliceNodes[0].offsetTop){
     const stride=sliceNodes[win.cols].offsetTop-sliceNodes[0].offsetTop
-    if(stride>=100&&stride<=420)measuredGridRowH=Math.round(stride)
+    if(stride>=100&&stride<=640)measuredGridRowH=Math.round(stride)
    }
   }
   if(keepAll){

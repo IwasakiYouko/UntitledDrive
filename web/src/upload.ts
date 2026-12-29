@@ -91,8 +91,13 @@ function syncDuplicateTaskLabels(){
   const name=r.dataset.taskName||''
   const tid=r.dataset.taskId||''
   const display=(counts.get(name)||0)>1&&tid?`${name} #${tid}`:name
-  const heading=r.querySelector<HTMLElement>('strong.ellipsis')
-  if(heading&&heading.textContent!==display)heading.textContent=display
+  const heading=r.querySelector<HTMLElement>('.taskName')
+  if(heading){
+   if(heading.textContent!==display)heading.textContent=display
+   heading.title=display
+  }
+  const prog=r.querySelector<HTMLProgressElement>('progress')
+  if(prog)prog.setAttribute('aria-label',`${t('上传进度|Upload progress|アップロード進捗')} · ${display}`)
   r.setAttribute('aria-label',display)
   for(const b of r.querySelectorAll<HTMLButtonElement>('button[data-base-label]')){
    const base=b.dataset.baseLabel||''
@@ -111,9 +116,28 @@ function findActiveTask(uploadId:string):TaskControl|undefined{
 
 function syncQueueToggle(mini:boolean){
  if(!toggleQueueBtn)return
+ toggleQueueBtn.textContent=mini?'+':'−'
  toggleQueueBtn.setAttribute('aria-expanded',String(!mini))
  toggleQueueBtn.title=t(mini?'展开上传队列|Expand upload queue|アップロードキューを展開':'收起上传队列|Minimize upload queue|アップロードキューを折りたたむ')
  toggleQueueBtn.setAttribute('aria-label',toggleQueueBtn.title)
+}
+
+function removeTaskItem(line:HTMLElement){
+ const hadFocus=line.contains(document.activeElement)
+ const nextEl=line.nextElementSibling instanceof HTMLElement&&line.nextElementSibling.classList.contains('taskItem')?line.nextElementSibling:null
+ const prevEl=line.previousElementSibling instanceof HTMLElement&&line.previousElementSibling.classList.contains('taskItem')?line.previousElementSibling:null
+ const neighbor=nextEl||prevEl
+ line.remove()
+ pruneTasksBox()
+ syncDuplicateTaskLabels()
+ if(hadFocus){
+  if(tasks.isConnected){
+   const target=neighbor?.querySelector<HTMLElement>('button:not(:disabled)')||neighbor||toggleQueueBtn
+   target?.focus({preventScroll:true})
+  }else{
+   document.querySelector<HTMLElement>('.explorer button:not(:disabled),.scroll button:not(:disabled),.top button:not(:disabled)')?.focus({preventScroll:true})
+  }
+ }
 }
 
 function pruneTasksBox(){
@@ -516,14 +540,16 @@ function showRecoveredReceipt(label:string,probed:SessionProbe,showToast=true){
  line.tabIndex=-1
  line.dataset.taskId=String(taskNo)
  line.dataset.taskName=baseName
- const heading=h('strong','ellipsis',baseName)
+ const heading=h('strong','taskName',baseName)
+ heading.title=baseName
  const ops=row()
+ ops.classList.add('taskOps')
  const msg=probed.conflictCopy?conflictCopyMessage(probed.conflictCopyName):recoveredCompletedMessage(label)
  const status=hint('')
  status.textContent=(probed.conflictCopy?'! ':'✓ ')+msg
  status.setAttribute('role','status')
  status.setAttribute('aria-live','polite')
- ops.append(btn('×',()=>{line.remove();pruneTasksBox();syncDuplicateTaskLabels()},'icon',closeText))
+ ops.append(btn('×',()=>removeTaskItem(line),'icon',closeText))
  line.append(heading,status,ops)
  tasks.append(line)
  syncDuplicateTaskLabels()
@@ -799,7 +825,9 @@ function ensureTasksHost(){
    if(!tasks.querySelector('progress')){tasks.replaceChildren();tasks.remove();toggleQueueBtn=null}
    else{tasks.classList.add('mini');syncQueueToggle(true)}
   },'icon',closeText)
-  tasks.append(row(title(upload),toggleBtn,closeAll))
+  const head=row(title(upload),toggleBtn,closeAll)
+  head.classList.add('tasksHead')
+  tasks.append(head)
  }
  document.body.append(tasks)
  tasks.classList.remove('mini')
@@ -842,9 +870,13 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   line.tabIndex=-1
   line.dataset.taskId=String(taskNo)
   line.dataset.taskName=baseName
-  const heading=h('strong','ellipsis',baseName)
+  const heading=h('strong','taskName',baseName)
+  heading.title=baseName
   const bar=h('progress'),ops=row()
+  ops.classList.add('taskOps')
   bar.max=1;bar.value=0
+  bar.setAttribute('aria-label',`${t('上传进度|Upload progress|アップロード進捗')} · ${baseName}`)
+  bar.setAttribute('aria-valuetext','0%')
   const status=hint('等待上传|Queued|待機中')
   status.setAttribute('role','status')
   status.setAttribute('aria-live','polite')
@@ -949,24 +981,39 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   const uploadId=()=>session?decodeURIComponent(session.split('/').pop()||''):''
   const tusHeader=():Record<string,string>=>tusHeadersFor(isTus)
   const forget=()=>{const k=uploadId();if(k)forgetUpload(k)}
-  const setStatus=(text:string,isErr=false)=>{
+  const setStatus=(text:string,isErr=false,live:'polite'|'assertive'|'off'=isErr?'assertive':'polite')=>{
    status.textContent=text
    status.classList.toggle('taskError',isErr)
-   status.setAttribute('role',isErr?'alert':'status')
+   line.classList.toggle('isError',isErr)
+   if(live==='off'){
+    status.removeAttribute('role')
+    status.setAttribute('aria-live','off')
+   }else{
+    status.setAttribute('role',isErr?'alert':'status')
+    status.setAttribute('aria-live',live)
+   }
+  }
+  const replaceOps=(...nodes:HTMLElement[])=>{
+   const hadFocus=ops.contains(document.activeElement)
+   ops.replaceChildren(...nodes)
+   if(hadFocus){
+    const nextFocus=ops.querySelector<HTMLElement>('button:not(:disabled)')||line
+    nextFocus.focus({preventScroll:true})
+   }
   }
   const setOpsDisabled=(disabled:boolean)=>{
    for(const b of ops.querySelectorAll('button'))b.disabled=disabled
   }
   const report=(v:number)=>{
    const clamped=Math.max(0,Math.min(1,Number.isFinite(v)?v:0))
+   const pct=Math.floor(clamped*100)
    bar.value=clamped
-   setStatus('↑ '+Math.floor(clamped*100)+'% · '+size(file.size))
+   bar.setAttribute('aria-valuetext',`${pct}%`)
+   setStatus('↑ '+pct+'% · '+size(file.size),false,'off')
   }
   const cleanupTask=()=>{
    activeTasks.delete(ctl)
-   line.remove()
-   pruneTasksBox()
-   syncDuplicateTaskLabels()
+   removeTaskItem(line)
   }
 
   async function alignOffset(seq:number,signal:AbortSignal):Promise<{offset:number;completed:boolean;conflictCopy:boolean;conflictCopyName:string}>{
@@ -1023,7 +1070,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
         }else{
          setStatus('✓ '+t(done))
         }
-        ops.replaceChildren(btn('×',()=>{line.remove();pruneTasksBox();syncDuplicateTaskLabels()},'icon',closeText))
+        replaceOps(btn('×',()=>removeTaskItem(line),'icon',closeText))
         notifyUploadFilesChanged(owner?.id,parent)
         return
        }
@@ -1049,19 +1096,19 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     }
    }
    actions.push(makeCancelBtn())
-   ops.replaceChildren(...actions)
+   replaceOps(...actions)
   }
 
   function renderCancelPendingActions(seq:number,err:unknown){
    if(err instanceof ApiError&&err.status===401){
-    ops.replaceChildren()
+    replaceOps()
     return
    }
    const retryCancelBtn=taskBtn(retryCancelLabel,()=>{if(alive(seq))return cancelTask(false)},'danger')
    gateRetryButton(retryCancelBtn,seq,()=>{
     setStatus(t('↻ 等待时间已到，可点击「重试取消」向服务端确认取消并核实状态。|↻ Wait elapsed. Click "Retry cancel" to confirm cancellation with the server and verify status.|↻ 待機時間が経過しました。「中止を再試行」でサーバーへ中止を確認できます。'))
    })
-   ops.replaceChildren(retryCancelBtn)
+   replaceOps(retryCancelBtn)
   }
 
   function cancelTask(silent=false):Promise<CancelUploadResult>{
@@ -1104,7 +1151,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      if(res.conflictCopy){
       activeTasks.delete(ctl);bar.remove()
       setStatus('! '+res.message)
-      ops.replaceChildren(btn('×',()=>{line.remove();pruneTasksBox();syncDuplicateTaskLabels()},'icon',closeText))
+      replaceOps(btn('×',()=>removeTaskItem(line),'icon',closeText))
      }else{
       cleanupTask()
      }
@@ -1181,13 +1228,17 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      }else{
       setStatus('✓ '+t(done))
      }
-     ops.replaceChildren(btn('×',()=>{line.remove();pruneTasksBox();syncDuplicateTaskLabels()},'icon',closeText))
+     replaceOps(btn('×',()=>removeTaskItem(line),'icon',closeText))
      notifyUploadFilesChanged(owner?.id,parent)
      return
     }
     if(probed.offset>lastOffset){
      lastOffset=probed.offset
-     if(file.size>0)bar.value=Math.max(0,Math.min(1,probed.offset/file.size))
+     if(file.size>0){
+      const ratio=Math.max(0,Math.min(1,probed.offset/file.size))
+      bar.value=ratio
+      bar.setAttribute('aria-valuetext',`${Math.floor(ratio*100)}%`)
+     }
     }
    }).catch(e=>{
     if(pageShowProbeCtrl===ctrl){pageShowProbeCtrl=null;pageShowProbing=false}
@@ -1224,7 +1275,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     clearBackoffWaiter()
     controller?.abort();controller=null
     activeTasks.delete(ctl)
-    if(removeUI){line.remove();pruneTasksBox();syncDuplicateTaskLabels()}
+    if(removeUI)removeTaskItem(line)
    },
    cancel:cancelTask,
    onOnline:()=>{notifyNetworkRestored(true);reconcileInterruptedOnRestore()},
@@ -1261,7 +1312,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   activeTasks.add(ctl)
 
   const makeCancelBtn=()=>taskBtn('取消|Cancel|キャンセル',()=>cancelTask(false))
-  ops.replaceChildren(makeCancelBtn())
+  replaceOps(makeCancelBtn())
 
   async function run(){
    if(running||cancelling||cancelPending||resolving||cancelled||epoch!==queueEpoch||state.user!==owner||!line.isConnected||Date.now()<retryNotBefore)return
@@ -1281,7 +1332,9 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     clearWaitTimer()
     clearBackoffWaiter()
     controller?.abort();controller=null;running=false
-    bar.value=file.size>0?Math.max(0,Math.min(1,lastOffset/file.size)):0
+    const pausedRatio=file.size>0?Math.max(0,Math.min(1,lastOffset/file.size)):0
+    bar.value=pausedRatio
+    bar.setAttribute('aria-valuetext',`${Math.floor(pausedRatio*100)}%`)
     const pct=file.size>0?Math.floor((lastOffset/file.size)*100)+'% · ':''
     const pausedText='⏸ '+t('已暂停|Paused|一時停止')+' · '+pct+size(file.size)
     const resumeBtn=taskBtn('继续|Resume|再開',()=>{if(alive(pauseSeq))return run()})
@@ -1290,9 +1343,9 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      setStatus(pausedText+' · '+t(`请等待 ${remSec} 秒后再继续|Wait ${remSec}s before resuming|${remSec}秒待ってから再開してください`))
      gateRetryButton(resumeBtn,pauseSeq,()=>setStatus(pausedText))
     }else setStatus(pausedText)
-    ops.replaceChildren(resumeBtn,makeCancelBtn())
+    replaceOps(resumeBtn,makeCancelBtn())
    })
-   ops.replaceChildren(pauseBtn,makeCancelBtn())
+   replaceOps(pauseBtn,makeCancelBtn())
    try{
     const parentId=await resolve(file)
     if(!alive(seq))return
@@ -1504,7 +1557,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     }else{
      setStatus('✓ '+t(done))
     }
-    ops.replaceChildren(btn('×',()=>{line.remove();pruneTasksBox();syncDuplicateTaskLabels()},'icon',closeText))
+    replaceOps(btn('×',()=>removeTaskItem(line),'icon',closeText))
     notifyUploadFilesChanged(owner?.id,parent)
    }catch(e){
     if(seq===runSeq){running=false;controller=null;clearBackoffWaiter()}
