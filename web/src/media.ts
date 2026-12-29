@@ -2097,10 +2097,29 @@ export function shares(signal?:AbortSignal){
  void show(false)
  return div(row(linksTab,usersTab,filter,reloadBtn),createNotice,batchBar,box)
 }
+function formatPublicRemaining(expiresAt?:string):string{
+ const l=lang()
+ if(!expiresAt)return l==='en'?'No expiry':l==='ja'?'無期限':'永久有效'
+ const ms=Date.parse(expiresAt)-Date.now()
+ if(!Number.isFinite(ms))return date(expiresAt)
+ if(ms<=0)return l==='en'?'Expired':l==='ja'?'期限切れ':'已过期'
+ const totalMin=Math.max(1,Math.ceil(ms/60000))
+ const days=Math.floor(totalMin/1440)
+ const hours=Math.floor((totalMin%1440)/60)
+ const mins=totalMin%60
+ const rem=days>0
+  ?(l==='en'?`${days}d ${hours}h left`:l==='ja'?`残り ${days} 日 ${hours} 時間`:`剩余 ${days} 天 ${hours} 小时`)
+  :hours>0
+   ?(l==='en'?`${hours}h ${mins}m left`:l==='ja'?`残り ${hours} 時間 ${mins} 分`:`剩余 ${hours} 小时 ${mins} 分钟`)
+   :(l==='en'?`${mins}m left`:l==='ja'?`残り ${mins} 分`:`剩余 ${mins} 分钟`)
+ return `${rem} (${date(expiresAt)})`
+}
 export function publicView(token:string){
  const key='/public/'+id(token),box=div(),stack:string[]=[]
  let browseCtrl:AbortController|null=null
  let browseSeq=0
+ let sortOrder:'asc'|'desc'='asc'
+ let searchQuery=''
  const browse=async(parent='',nextStack?:string[]):Promise<void>=>{
   browseCtrl?.abort()
   const ctrl=new AbortController()
@@ -2108,7 +2127,9 @@ export function publicView(token:string){
   const seq=++browseSeq
   box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   try{
-   const r=await api(key+query({parentId:parent}),'GET',undefined,ctrl.signal)
+   const params:Record<string,string>={parentId:parent,order:sortOrder}
+   if(searchQuery)params.q=searchQuery
+   const r=await api(key+query(params),'GET',undefined,ctrl.signal)
    if(seq!==browseSeq||ctrl.signal.aborted)return
    if(nextStack){stack.length=0;stack.push(...nextStack)}
    const all:Entry[]=r.file.kind==='file'?[r.file]:r.items||[]
@@ -2122,9 +2143,19 @@ export function publicView(token:string){
        ?'站点未开启 Office 文档在线预览，您可以直接下载原文件到本地查看。|Office online preview is turned off on this site. Download the original file to view it locally.|このサイトでは Office 文書のオンラインプレビューが無効です。元ファイルをダウンロードしてご覧ください。'
        :'当前站点暂不支持 Office 文档在线预览，您可以直接下载原文件到本地查看。|Office online preview is currently unavailable on this site. Download the original file to view it locally.|このサイトでは現在 Office 文書のオンラインプレビューを利用できません。元ファイルをダウンロードしてご覧ください。'))
     :null
+   const metaParts:string[]=[]
+   if(typeof r.sharerName==='string'&&r.sharerName.trim()){
+    metaParts.push(`${t('分享者|Shared by|共有者')}：${r.sharerName.trim()}`)
+   }
+   if(r.file.kind==='file'&&typeof r.file.size==='number'){
+    metaParts.push(`${t(labels.size)}：${size(r.file.size)}`)
+   }
+   metaParts.push(`${t(labels.expiresAt)}：${formatPublicRemaining(r.expiresAt?String(r.expiresAt):undefined)}`)
+   const metaLine=hint(metaParts.join(' · '))
+   metaLine.classList.add('wrap')
    const entries=all.map(x=>{
     const openBtn=btn((x.kind==='folder'?'▰ ':'')+x.name,()=>{
-     if(x.kind==='folder'){void browse(x.id,[...stack,parent]);return}
+     if(x.kind==='folder'){searchQuery='';void browse(x.id,[...stack,parent]);return}
      preview(x,all.filter(y=>y.kind==='file'),key,r.previewOnly,()=>void browse(parent,[...stack]),offInfo,{
       onExit:last=>{
        for(const el of box.querySelectorAll<HTMLButtonElement>('[data-pub-entry-id]')){
@@ -2134,14 +2165,48 @@ export function publicView(token:string){
      })
     })
     openBtn.dataset.pubEntryId=x.id
-    return row(openBtn,!r.previewOnly&&btn(downloadText,()=>x.kind==='folder'?void downloadFolderBundle(key+'/download'+query({fileId:x.id}),x.name+'.zip',x.name):download(base+key+'/download'+query({fileId:x.id}),x.name),'end outline',x.kind==='folder'?'打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）':''))
+    const sizeTag=x.kind==='file'&&typeof x.size==='number'?h('small','muted',size(x.size)):null
+    const pathTag=searchQuery&&x.path?h('small','muted wrap','/'+String(x.path)):null
+    return row(openBtn,sizeTag,pathTag,!r.previewOnly&&btn(downloadText,()=>x.kind==='folder'?void downloadFolderBundle(key+'/download'+query({fileId:x.id}),x.name+'.zip',x.name):download(base+key+'/download'+query({fileId:x.id}),x.name),'end outline',x.kind==='folder'?'打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）':''))
    })
    const goBack=()=>{
+    searchQuery=''
     const prev=stack.length?stack[stack.length-1]:''
     void browse(prev,stack.slice(0,-1))
    }
-   const folderTools=r.file.kind==='folder'&&!r.previewOnly?row(parent&&btn(back,goBack),btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>void downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）')):parent&&btn(back,goBack)
-   box.replaceChildren(...[h('h2','wrap',r.file.name),r.note&&renderNote(String(r.note)),r.expiresAt&&hint(`${t(labels.expiresAt)}: ${date(r.expiresAt)}`),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),officeNotice,folderTools,...(entries.length?entries:[hint(empty)]),hint('访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。')].filter((x):x is Node|string=>!!x))
+   let folderTools:HTMLElement|null=null
+   if(r.file.kind==='folder'){
+    const searchEl=input('q','search',searchQuery)
+    searchEl.placeholder=t('搜索当前链接内文件名…|Search files in this share…|この共有内のファイル名を検索…')
+    searchEl.setAttribute('aria-label',searchEl.placeholder)
+    searchEl.maxLength=100
+    let searchComposing=false
+    searchEl.addEventListener('compositionstart',()=>{searchComposing=true})
+    searchEl.addEventListener('compositionend',()=>{searchComposing=false})
+    const runSearch=()=>{
+     searchQuery=searchEl.value.trim()
+     void browse(parent,[...stack])
+    }
+    searchEl.addEventListener('keydown',ev=>{
+     if(ev.key==='Enter'&&!searchComposing&&!ev.isComposing&&ev.keyCode!==229){ev.preventDefault();runSearch()}
+    })
+    const sortBtn=btn(
+     sortOrder==='asc'?'名称 A→Z|Name A→Z|名前 A→Z':'名称 Z→A|Name Z→A|名前 Z→A',
+     ()=>{sortOrder=sortOrder==='asc'?'desc':'asc';void browse(parent,[...stack])},
+     'outline',
+     '切换名称排序方向|Toggle name sort order|名前順を切替'
+    )
+    const searchBtn=btn('搜索|Search|検索',runSearch,'outline')
+    const clearSearchBtn=searchQuery?btn('清空|Clear|クリア',()=>{searchQuery='';void browse(parent,[...stack])},'outline'):null
+    const zipBtn=!r.previewOnly&&!searchQuery?btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>void downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）'):null
+    folderTools=div(
+     row(parent&&btn(back,goBack),sortBtn,zipBtn),
+     row(searchEl,searchBtn,clearSearchBtn)
+    )
+   }else if(parent){
+    folderTools=row(btn(back,goBack))
+   }
+   box.replaceChildren(...[h('h2','wrap',r.file.name),metaLine,r.note&&renderNote(String(r.note)),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),officeNotice,folderTools,...(entries.length?entries:[hint(searchQuery?'当前分享内未找到匹配文件。|No matching files in this share.|この共有内に一致するファイルはありません。':empty)]),hint('访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。')].filter((x):x is Node|string=>!!x))
   }catch(e){
    if(seq!==browseSeq||ctrl.signal.aborted)return
    if(e instanceof ApiError&&e.code==='password_required'){

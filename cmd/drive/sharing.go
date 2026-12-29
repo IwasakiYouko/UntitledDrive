@@ -1101,7 +1101,7 @@ func (c *request) tryLinkBatchItem(itemID, act string, hasDays bool, addDays int
 	return out, nil
 }
 func (c *request) public(p []string) any {
-	l := require(c.one("select l.*,t.owner file_owner,t.name file_name,u.status owner_status,l.expires<=now() expired from links l join tree t on t.id=l.file join users u on u.id=t.owner where l.token=$1 and not t.trashed", digest(p[1])))
+	l := require(c.one("select l.*,t.owner file_owner,t.name file_name,u.status owner_status,coalesce(nullif(u.display_name,''),u.username,'') sharer_name,l.expires<=now() expired from links l join tree t on t.id=l.file join users u on u.id=t.owner where l.token=$1 and not t.trashed", digest(p[1])))
 	if l.b("expired") || l.has("revoked") || l.has("hidden_at") || l.s("owner_status") != "active" {
 		fail(410, "gone", "链接已失效")
 	}
@@ -1174,7 +1174,50 @@ func (c *request) public(p []string) any {
 		c.recordVisit(l.s("id"), f.s("id"), f.s("name"), l.s("file_owner"), visitOp)
 	}
 	if op == "" {
-		return M{"file": clean(f), "previewOnly": l.b("preview"), "note": l.s("note"), "expiresAt": l.s("expires"), "officePreview": officePublicAvailability(c.optionalSettings("media")), "items": c.rows(`select id,name,kind,coalesce(size,0) size,updated "updatedAt",version_id "versionId" from tree where parent=$1 and not trashed`, target)}
+		dirOrder := "asc"
+		if c.q("order") == "desc" {
+			dirOrder = "desc"
+		}
+		q := strings.TrimSpace(c.q("q"))
+		if utf8.RuneCountInString(q) > 100 {
+			bad()
+		}
+		var items []M
+		if f.s("kind") == "folder" {
+			if q != "" {
+				items = c.rows(`select t.id,t.name,t.kind,coalesce(t.size,0) size,t.updated "updatedAt",t.version_id "versionId",
+					coalesce((
+						select string_agg(a.name,'/' order by p.ord)
+						from unnest(t.ids) with ordinality as p(aid,ord)
+						join files a on a.id=p.aid
+						where p.ord<cardinality(t.ids)
+							and p.ord>array_position(t.ids,$1)
+					),'') "path"
+					from tree t
+					where $1=any(t.ids) and t.id<>$1 and not t.trashed and strpos(lower(t.name),lower($2))>0
+					order by (t.kind='folder') desc, lower(t.name) `+dirOrder+`, t.id `+dirOrder+`
+					limit 500`, target, q)
+			} else {
+				items = c.rows(`select id,name,kind,coalesce(size,0) size,updated "updatedAt",version_id "versionId"
+					from tree where parent=$1 and not trashed
+					order by (kind='folder') desc, lower(name) `+dirOrder+`, id `+dirOrder, target)
+			}
+		} else {
+			items = []M{}
+		}
+		out := M{
+			"file":          clean(f),
+			"sharerName":    l.s("sharer_name"),
+			"previewOnly":   l.b("preview"),
+			"note":          l.s("note"),
+			"expiresAt":     l.s("expires"),
+			"officePreview": officePublicAvailability(c.optionalSettings("media")),
+			"items":         items,
+		}
+		if q != "" {
+			out["query"] = q
+		}
+		return out
 	}
 	c.link = l.s("id")
 	c.linkOwner = l.s("file_owner")
