@@ -1824,21 +1824,29 @@ function uploadsView(user:User,signal?:AbortSignal){
    const sQuota=spaceData?numOrNull(spaceData.quota):null
    const sReserved=spaceData?numOrNull(spaceData.reserved):null
    const sAvail=spaceData?numOrNull(spaceData.available):null
-   if(spaceData&&canApplySpaceSync(uid,mySpaceSeq)){
+   const spaceFresh=Boolean(spaceData&&canApplySpaceSync(uid,mySpaceSeq))
+   if(spaceData&&!spaceFresh){
+    if(mountedOnce){
+     scheduleUploadsRefresh()
+     return 'aborted'
+    }
+   }else if(spaceFresh){
     markSpaceSyncApplied(uid,mySpaceSeq)
     if(sUsed!==null)user.used=sUsed
     if(sQuota!==null)user.quota=sQuota
     if(sReserved!==null)user.reserved=sReserved
     else delete user.reserved
     window.dispatchEvent(new CustomEvent('spacechanged',{detail:{uid,used:sUsed??undefined,quota:sQuota??undefined,reserved:sReserved??undefined,seq:mySpaceSeq,source:'uploads'}}))
+   }else{
+    needsOnlineRefresh=true
    }
-   const summaryMetrics=spaceData?h('div','spaceMetrics',
+   const summaryMetrics=spaceFresh?h('div','spaceMetrics',
     ...([
      ['本人配额在途预占|Reservations on your quota|ご自身の容量の予約',fmtBytesOrUnknown(sReserved)],
      ['本人当前可用额度|Your available allowance|ご自身の利用可能残量',fmtBytesOrUnknown(sAvail)],
      ['本人已计入配额|Your counted used|ご自身の容量計上合計',`${fmtBytesOrUnknown(sUsed)} / ${fmtBytesOrUnknown(sQuota)}`]
     ] as Array<[string,string]>).map(([lbl,val])=>h('div','spaceMetricCard stack',h('small','muted',t(lbl)),h('strong','wrap',val)))
-   ):null
+   ):(!spaceData?h('p','envNotice wrap',t('空间配额统计暂时获取失败，当前仅显示未完成上传列表；请点击「刷新」重试（不会自行推算额度）。|Could not fetch space quota stats right now; showing unfinished uploads only. Click Refresh to retry (quotas are never estimated locally).|容量統計を取得できなかったため未完了アップロード一覧のみ表示しています。「更新」で再試行してください（ローカルで残量を推測しません）。')):null)
    const refreshBtn=btn('刷新|Refresh|更新',()=>{pendingFocusKey='refresh';void fetchUploads({showLoading:false,notifyError:true,manual:true})},'outline')
    refreshBtn.dataset.uploadFocus='refresh'
    refreshBtn.setAttribute('aria-label',t('刷新未完成上传列表|Refresh unfinished uploads|未完了アップロード一覧を更新'))
@@ -1863,7 +1871,7 @@ function uploadsView(user:User,signal?:AbortSignal){
      summaryCard,
      card(
       hint('当前没有由您发起的未完成上传。|No unfinished uploads started by your account.|現在、未完了のアップロードはありません。'),
-      sReserved&&sReserved>0
+      spaceFresh&&sReserved&&sReserved>0
        ?h('p','envNotice wrap',`${t('当前您的个人配额仍有在途上传预占|Your personal quota still has in-flight upload reservations|ご自身の容量には別途アップロード予約が残っています')}：${size(sReserved)}${t('（可能来自他人向您共享文件夹发起的上传或其他尚未结束的会话；此处不显示他人任务且无法代为取消，待其完成、取消或过期后自动释放）。| (which may come from uploads into folders you shared or other active sessions; others’ uploads are not shown and cannot be cancelled here, and release once finished, cancelled, or expired).|（共有フォルダへの他者のアップロードや他の進行中セッションによる場合があります。他者のタスクは表示されず中止もできませんが、完了・中止・期限切れ後に自動解放されます）。')}`)
        :null
      )
@@ -1871,6 +1879,7 @@ function uploadsView(user:User,signal?:AbortSignal){
     mountedOnce=true
     contentHost.replaceChildren(...emptyKids.filter((x):x is Node|string=>!!x))
     restoreUploadsFocus()
+    if(spaceData&&!spaceFresh)scheduleUploadsRefresh()
     if(opts?.manual){
      const msg=t('未完成上传列表已更新|Unfinished uploads updated|未完了アップロード一覧を更新しました')
      announceUploads(msg)
@@ -2023,6 +2032,7 @@ function uploadsView(user:User,signal?:AbortSignal){
    mountedOnce=true
    contentHost.replaceChildren(summaryCard,...cards)
    restoreUploadsFocus()
+   if(spaceData&&!spaceFresh)scheduleUploadsRefresh()
    if(opts?.manual){
     const msg=t('未完成上传列表已更新|Unfinished uploads updated|未完了アップロード一覧を更新しました')
     announceUploads(msg)
@@ -2032,7 +2042,7 @@ function uploadsView(user:User,signal?:AbortSignal){
   }catch(e){
    if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return 'aborted'
    if(e instanceof DOMException&&e.name==='AbortError')return 'aborted'
-   if(e instanceof TypeError||(typeof navigator!=='undefined'&&navigator.onLine===false))needsOnlineRefresh=true
+   if(!(e instanceof ApiError&&e.status===401))needsOnlineRefresh=true
    if(!mountedOnce){
     const errEl=h('div','error',message(e))
     errEl.setAttribute('role','alert')
@@ -2089,6 +2099,14 @@ function uploadsView(user:User,signal?:AbortSignal){
  },{signal})
  window.addEventListener('online',()=>{
   if(signal?.aborted||state.user?.id!==uid)return
+  if(activeCancels>0){pendingRefreshAfterCancel=true;needsOnlineRefresh=true;return}
+  if(typeof navigator!=='undefined'&&navigator.onLine===false)return
+  if(!needsOnlineRefresh&&mountedOnce)return
+  needsOnlineRefresh=false
+  scheduleUploadsRefresh()
+ },{signal})
+ document.addEventListener('visibilitychange',()=>{
+  if(document.hidden||signal?.aborted||state.user?.id!==uid)return
   if(activeCancels>0){pendingRefreshAfterCancel=true;needsOnlineRefresh=true;return}
   if(typeof navigator!=='undefined'&&navigator.onLine===false)return
   if(!needsOnlineRefresh&&mountedOnce)return

@@ -57,9 +57,13 @@ function notifyUploadFilesChanged(uid?:string,parentId?:string){
  window.dispatchEvent(new CustomEvent('fileschanged',{detail}))
  if(!detail.handled&&uid)notifSync.broadcastFilesChanged(uid)
 }
-function notifyUploadSpaceChanged(uid?:string){
+function notifyUploadSpaceChanged(uid?:string,broadcastCrossTab=true){
  window.dispatchEvent(new CustomEvent('spacechanged',{detail:uid?{uid}:{}}))
- if(uid)notifSync.broadcastSpaceChanged(uid)
+ if(broadcastCrossTab&&uid)notifSync.broadcastSpaceChanged(uid)
+}
+function notifyUploadFilesAndSpaceChanged(uid?:string,parentId?:string){
+ notifyUploadFilesChanged(uid,parentId)
+ notifyUploadSpaceChanged(uid,false)
 }
 function notifyUploadStateChanged(uid?:string,uploadId?:string){
  window.dispatchEvent(new CustomEvent('uploadstatechanged',{detail:{uid:uid||state.user?.id||'',id:uploadId||''}}))
@@ -697,8 +701,7 @@ export function cancelUploadSession(opts:{id:string;tus:boolean;size?:number;nam
     conflictCopyName:res.conflictCopyName||''
    },false)
    if(!opts.silent)toast(res.message)
-   notifyUploadFilesChanged(starterUid,res.parentId)
-   notifyUploadSpaceChanged(starterUid)
+   notifyUploadFilesAndSpaceChanged(starterUid,res.parentId)
   }else{
    markCancelPending(uid,{uid:starterUid,name:opts.name,size:expectedSize,tus:opts.tus})
    if(!opts.silent)toast(res.message,true)
@@ -789,8 +792,7 @@ export async function reconcilePendingUploadReceipts(
     if(probed.completed){
      forgetUpload(uploadId)
      showRecoveredReceipt(stamp.name||'',probed)
-     notifyUploadFilesChanged(uid,probed.parentId)
-     notifyUploadSpaceChanged(uid)
+     notifyUploadFilesAndSpaceChanged(uid,probed.parentId)
      return true
     }
     return false
@@ -798,6 +800,7 @@ export async function reconcilePendingUploadReceipts(
     if(e instanceof DOMException&&e.name==='AbortError')throw e
     if(state.user?.id===uid&&epoch===queueEpoch&&e instanceof ApiError&&(e.status===410||(e.status===404&&stamp.uid===uid))){
      forgetUpload(uploadId)
+     notifyUploadSpaceChanged(uid)
     }else if(!(e instanceof ApiError&&(e.status===401||e.status===403))){
      hadTransientError=true
     }
@@ -1401,8 +1404,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    setTaskRowState(line,'done')
    replaceOps(...opsNodes)
    syncDuplicateTaskLabels()
-   notifyUploadFilesChanged(owner?.id,info.parentId)
-   notifyUploadSpaceChanged(owner?.id)
+   notifyUploadFilesAndSpaceChanged(owner?.id,info.parentId)
   }
 
   async function alignOffset(seq:number,signal:AbortSignal):Promise<SessionProbe>{
@@ -1429,8 +1431,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    const openBtn=btn('查看目标目录|Open target folder|保存先フォルダを開く',()=>{
     openedFolder=true
     if(d.open)d.close()
-    notifyUploadFilesChanged(owner?.id,targetParentId)
-    notifyUploadSpaceChanged(owner?.id)
+    notifyUploadFilesAndSpaceChanged(owner?.id,targetParentId)
     openTargetFolder(targetParentId)
    },'outline')
    const cancelDlgBtn=btn('取消|Cancel|キャンセル',()=>{if(d.open)d.close()},'outline')
@@ -1453,8 +1454,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    const actions:HTMLElement[]=[]
    if(info.kind==='uncertain'){
     actions.push(taskBtn('查看目标目录|Open target folder|保存先フォルダを開く',()=>{
-     notifyUploadFilesChanged(owner?.id,targetParentId)
-     notifyUploadSpaceChanged(owner?.id)
+     notifyUploadFilesAndSpaceChanged(owner?.id,targetParentId)
      openTargetFolder(targetParentId)
     },'primary'))
    }
@@ -1540,6 +1540,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
         return
        }
        forget();session='';lastOffset=0
+       notifyUploadSpaceChanged(owner?.id)
       }
       if(!alive(seq)||cancelling)return
       conflict=k
@@ -1596,6 +1597,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      if(uid&&(res.outcome==='cancelled'||res.outcome==='completed')){
       const st=readStamp(uid)
       if(st&&(!st.uid||st.uid===owner?.id))forgetUpload(uid)
+     }
+     if(state.user===owner&&epoch===queueEpoch){
+      if(res.outcome==='cancelled'&&hadSession)notifyUploadSpaceChanged(owner?.id)
+      else if(res.outcome==='completed')notifyUploadFilesAndSpaceChanged(owner?.id,res.parentId!==undefined?res.parentId:targetParentId)
      }
      return res
     }
@@ -1672,8 +1677,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    }
    if(directUncertain&&!session&&directUncertainNeedsRefresh&&!paused){
     directUncertainNeedsRefresh=false
-    notifyUploadFilesChanged(owner?.id,targetParentId)
-    notifyUploadSpaceChanged(owner?.id)
+    notifyUploadFilesAndSpaceChanged(owner?.id,targetParentId)
    }
    if(paused){
     if(Date.now()>=retryNotBefore)sawOffline=false
@@ -1859,8 +1863,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       directUncertainNeedsRefresh=true
      }else{
       directUncertainNeedsRefresh=false
-      notifyUploadFilesChanged(owner?.id,targetParentId)
-      notifyUploadSpaceChanged(owner?.id)
+      notifyUploadFilesAndSpaceChanged(owner?.id,targetParentId)
      }
      setStatus('? '+directUncertainText('pause'),false,'assertive',true)
      setTaskRowState(line,'uncertain')
@@ -1917,6 +1920,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    replaceOps(pauseBtn,makeCancelBtn())
    let maybeCompleted=false
    let directSent=false
+   let sessionRequested=false
    try{
     const parentId=await resolve(file)
     if(!alive(seq))return
@@ -1960,7 +1964,12 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      }finally{
       if(seq===runSeq)directInFlight=false
      }
-     if(!alive(seq))return
+     if(!alive(seq)){
+      if(uploaded?.id&&state.user===owner&&epoch===queueEpoch){
+       notifyUploadFilesAndSpaceChanged(owner?.id,typeof uploaded.parentId==='string'?uploaded.parentId:parentId)
+      }
+      return
+     }
      applyCompletedMeta({
       fileId:typeof uploaded?.id==='string'?uploaded.id:'',
       fileName:typeof uploaded?.name==='string'?uploaded.name:'',
@@ -2005,10 +2014,14 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
         }
         return
        }
-       if(createdId&&state.user===owner&&epoch===queueEpoch&&!(createdOffset===file.size&&createdFileId)){
-        saveStamp(createdId,file,true)
-        markCancelPending(createdId,{uid:owner?.id,name:file.name,size:file.size,tus:true})
-        void cancelUploadSession({id:createdId,tus:true,size:file.size,name:file.name,silent:false})
+       if(createdId&&state.user===owner&&epoch===queueEpoch){
+        if(createdOffset===file.size&&createdFileId){
+         notifyUploadFilesAndSpaceChanged(owner?.id,parentId)
+        }else{
+         saveStamp(createdId,file,true)
+         markCancelPending(createdId,{uid:owner?.id,name:file.name,size:file.size,tus:true})
+         void cancelUploadSession({id:createdId,tus:true,size:file.size,name:file.name,silent:false})
+        }
        }
        return
       }
@@ -2031,6 +2044,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
        notifyUploadSpaceChanged(owner?.id)
       }
      }else{
+      sessionRequested=true
       setStatus('↻ '+t('正在核对服务端进度…|Checking server offset…|サーバー位置を確認中…'))
       const synced=await alignOffset(seq,signal)
       if(!alive(seq))return
@@ -2091,6 +2105,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       const isFinalAutoComplete=isTus&&end===file.size
       maybeCompleted=isFinalAutoComplete
       try{
+       sessionRequested=true
        const r=await response(session,'PATCH',chunk,{...tusHeader(),'Upload-Offset':String(offset),'Content-Type':'application/offset+octet-stream',...checksum},signal)
        if(!alive(seq))return
        maybeCompleted=false
@@ -2192,6 +2207,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      if(!completed){
       maybeCompleted=true
       try{
+       sessionRequested=true
        const compRes=await response(session+'/complete','POST',{},tusHeader(),signal)
        if(!alive(seq))return
        const hdrCC=readConflictCopyFromResponse(compRes)
@@ -2264,7 +2280,20 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      if(cv)matchVersion=cv
      if(ck)conflictKind=ck
     }
-    if(e instanceof ApiError&&e.status===410){forget();session='';lastOffset=0;retryNotBefore=0}
+    if(e instanceof ApiError&&e.status===410){
+     const hadSess=!!session
+     forget();session='';lastOffset=0;retryNotBefore=0
+     if(hadSess)notifyUploadSpaceChanged(owner?.id)
+    }
+    if(session&&sessionRequested&&e instanceof ApiError&&e.status===404){
+     forget();session='';lastOffset=0;retryNotBefore=0
+     waitingOnline=false;onlinePrompted=false;sawOffline=false;directUncertain=false;directUncertainNeedsRefresh=false;sessionUncertain=false
+     setStatus(t('⏸ 原上传会话已不在服务端（可能已在其他页面取消或已过期），可点击“重新上传”从头开始，或取消关闭此任务。|⏸ The original upload session is no longer on the server (it may have been cancelled elsewhere or expired). Click "Upload again" to start a new upload, or cancel to dismiss.|⏸ 元のアップロードセッションはサーバー上に存在しません（他で中止されたか期限切れの可能性があります）。「再アップロード」からやり直すか、中止して閉じてください。'))
+     setTaskRowState(line,'error')
+     renderRecoveryActions(seq,{kind:'expired'},e)
+     notifyUploadSpaceChanged(owner?.id)
+     return
+    }
     if(directSent&&!session&&isDirectUploadUncertain(e)){
      directUncertain=true
      waitingOnline=true
@@ -2274,8 +2303,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       directUncertainNeedsRefresh=true
      }else{
       directUncertainNeedsRefresh=false
-      notifyUploadFilesChanged(owner?.id,targetParentId)
-      notifyUploadSpaceChanged(owner?.id)
+      notifyUploadFilesAndSpaceChanged(owner?.id,targetParentId)
      }
      setStatus('? '+directUncertainText(e),false,'assertive',true)
      setTaskRowState(line,'uncertain')
