@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 func (d *db) checkFsckPool(pid, driver string) (ok bool) {
@@ -388,6 +390,216 @@ func maintenance(args []string) {
 		fail(503, "commit_uncertain", "数据库提交结果不明，已保留本次写入磁盘的文件以防误删，请先核查数据库状态并执行 drive fsck --pool default")
 	}
 }
+type importNameIssue struct {
+	Path      string `json:"path"`
+	Suggested string `json:"suggested"`
+	Reason    string `json:"reason"`
+}
+
+type importPreflightReport struct {
+	Files               int               `json:"files"`
+	TotalBytes          int64             `json:"totalBytes"`
+	QuotaAvailable      int64             `json:"quotaAvailable"`
+	QuotaOK             bool              `json:"quotaOk"`
+	HDDBytesAvailable   int64             `json:"hddBytesAvailable"`
+	HDDOK               bool              `json:"hddOk"`
+	NameConflicts       []string          `json:"nameConflicts"`
+	IllegalNames        []importNameIssue `json:"illegalNames"`
+	OutOfBoundsSymlinks []string          `json:"outOfBoundsSymlinks"`
+	SkippedNonRegular   []string          `json:"skippedNonRegular"`
+	entries             []string
+}
+
+func sanitizeImportName(name string) (string, bool, string) {
+	orig := name
+	reasons := []string{}
+	if !utf8.ValidString(name) {
+		name = strings.ToValidUTF8(name, "_")
+		reasons = append(reasons, "invalid_utf8")
+	}
+	if strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		var b strings.Builder
+		b.Grow(len(name))
+		for _, r := range name {
+			if !unicode.IsControl(r) {
+				b.WriteRune(r)
+			}
+		}
+		name = b.String()
+		reasons = append(reasons, "control_chars")
+	}
+	if strings.ContainsAny(name, "/\\") {
+		name = strings.NewReplacer("/", "_", "\\", "_").Replace(name)
+		reasons = append(reasons, "path_separator")
+	}
+	if trimmed := strings.TrimSpace(name); trimmed != name {
+		name = trimmed
+		reasons = append(reasons, "surrounding_whitespace")
+	}
+	if name == "" || name == "." || name == ".." {
+		name = "unnamed"
+		reasons = append(reasons, "reserved_name")
+	}
+	if len(name) > 255 {
+		ext := path.Ext(name)
+		if len(ext) > 32 || len(ext) == len(name) {
+			ext = ""
+		}
+		maxStem := 255 - len(ext)
+		stem := name[:len(name)-len(ext)]
+		for len(stem) > maxStem {
+			_, sz := utf8.DecodeLastRuneInString(stem)
+			stem = stem[:len(stem)-sz]
+		}
+		stem = strings.TrimSpace(stem)
+		if stem == "" {
+			stem = "unnamed"
+		}
+		name = stem + ext
+		reasons = append(reasons, "too_long")
+	}
+	if name == orig && len(reasons) == 0 {
+		return name, false, ""
+	}
+	return name, true, strings.Join(reasons, ",")
+}
+
+func withinResolvedDir(baseDir, candidate string) bool {
+	if candidate == baseDir {
+		return true
+	}
+	return strings.HasPrefix(candidate, baseDir+string(os.PathSeparator))
+}
+
+// preflightImport performs a strictly read-only IMP-01/IMP-02 scan under the
+// whitelisted IMPORT_MOUNT root, checking symlink escape bounds, CR-16 name
+// legality, destination conflicts, user quota, and HDD free space without
+// writing any database rows or storage files.
+func (c *request) preflightImport(resolvedMountDir string, root *os.Root, fromRel, targetParentID string) importPreflightReport {
+	rep := importPreflightReport{
+		NameConflicts:       []string{},
+		IllegalNames:        []importNameIssue{},
+		OutOfBoundsSymlinks: []string{},
+		SkippedNonRegular:   []string{},
+	}
+	folderCache := map[string]string{"": targetParentID}
+	lookupChild := func(parentID, name string) M {
+		return c.one("select id,kind from files where owner=$1 and coalesce(parent,'')=$2 and name=$3 and deleted is null", c.uid, parentID, name)
+	}
+	seenTargets := map[string]bool{}
+	must(fs.WalkDir(root.FS(), fromRel, func(n string, d fs.DirEntry, e error) error {
+		if e != nil {
+			return e
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			absEntry := filepath.Join(resolvedMountDir, filepath.FromSlash(n))
+			resolved, err := filepath.EvalSymlinks(absEntry)
+			if err != nil || !withinResolvedDir(resolvedMountDir, resolved) {
+				rep.OutOfBoundsSymlinks = append(rep.OutOfBoundsSymlinks, n)
+			} else {
+				rep.SkippedNonRegular = append(rep.SkippedNonRegular, n)
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			rep.SkippedNonRegular = append(rep.SkippedNonRegular, n)
+			return nil
+		}
+		rel := n
+		if fromRel != "." {
+			if n == fromRel {
+				rel = path.Base(n)
+			} else {
+				rel = strings.TrimPrefix(n, fromRel+"/")
+			}
+		}
+		parts := strings.Split(rel, "/")
+		cleanParts := make([]string, len(parts))
+		var changedReasons []string
+		for i, seg := range parts {
+			cleanSeg, changed, reason := sanitizeImportName(seg)
+			cleanParts[i] = cleanSeg
+			if changed {
+				changedReasons = append(changedReasons, reason)
+			}
+		}
+		cleanRel := strings.Join(cleanParts, "/")
+		if len(changedReasons) > 0 {
+			rep.IllegalNames = append(rep.IllegalNames, importNameIssue{
+				Path:      rel,
+				Suggested: cleanRel,
+				Reason:    strings.Join(changedReasons, ";"),
+			})
+		}
+		if seenTargets[cleanRel] {
+			rep.NameConflicts = append(rep.NameConflicts, rel)
+		} else {
+			seenTargets[cleanRel] = true
+			// Walk existing DB folder chain read-only to detect destination conflicts.
+			curParent := targetParentID
+			pathKey := ""
+			missingAncestor := false
+			conflictFound := false
+			for i := 0; i < len(cleanParts)-1; i++ {
+				seg := cleanParts[i]
+				nextKey := seg
+				if pathKey != "" {
+					nextKey = pathKey + "/" + seg
+				}
+				if cached, ok := folderCache[nextKey]; ok {
+					if cached == "" {
+						missingAncestor = true
+						break
+					}
+					curParent = cached
+					pathKey = nextKey
+					continue
+				}
+				node := lookupChild(curParent, seg)
+				if node == nil {
+					folderCache[nextKey] = ""
+					missingAncestor = true
+					break
+				}
+				if node.s("kind") != "folder" {
+					conflictFound = true
+					break
+				}
+				curParent = node.s("id")
+				folderCache[nextKey] = curParent
+				pathKey = nextKey
+			}
+			if !conflictFound && !missingAncestor {
+				if existing := lookupChild(curParent, cleanParts[len(cleanParts)-1]); existing != nil {
+					conflictFound = true
+				}
+			}
+			if conflictFound {
+				rep.NameConflicts = append(rep.NameConflicts, rel)
+			}
+		}
+		rep.Files++
+		rep.TotalBytes += info.Size()
+		rep.entries = append(rep.entries, n)
+		return nil
+	}))
+	u := c.user(c.uid)
+	quotaAvail := max(int64(0), u.n("quota")-u.n("used")-c.reservedQuota(c.uid))
+	hddAvail := free()
+	rep.QuotaAvailable = quotaAvail
+	rep.QuotaOK = rep.TotalBytes <= quotaAvail
+	rep.HDDBytesAvailable = hddAvail
+	rep.HDDOK = rep.TotalBytes <= hddAvail
+	return rep
+}
+
 func (c *request) importFiles(args []string) {
 	f := flag.NewFlagSet("import", flag.ExitOnError)
 	from := f.String("from", ".", "source")
@@ -419,36 +631,23 @@ func (c *request) importFiles(args []string) {
 			parent = require(c.one("select id from tree where owner=$1 and coalesce(parent,'')=$2 and name=$3 and kind='folder' and not trashed", c.uid, parent, nameOK(part))).s("id")
 		}
 	}
-	var total int64
-	var names []string
-	must(fs.WalkDir(root.FS(), *from, func(n string, d fs.DirEntry, e error) error {
-		if e != nil {
-			return e
-		}
-		if d.IsDir() {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			fmt.Printf("skip %q\n", n)
-			return nil
-		}
-		total += info.Size()
-		names = append(names, n)
-		return nil
-	}))
-	c.quota(c.uid, total)
-	if total > free() {
-		conflict()
-	}
-	fmt.Println("files", len(names), "bytes", total)
+	rep := c.preflightImport(dir, root, *from, parent)
 	if *dry {
+		fmt.Println(jsonStr(rep))
 		return
 	}
-	for _, n := range names {
+	for _, sym := range rep.OutOfBoundsSymlinks {
+		fmt.Printf("skip out-of-bounds symlink %q\n", sym)
+	}
+	for _, sk := range rep.SkippedNonRegular {
+		fmt.Printf("skip non-regular %q\n", sk)
+	}
+	c.quota(c.uid, rep.TotalBytes)
+	if rep.TotalBytes > free() {
+		conflict()
+	}
+	fmt.Println("files", rep.Files, "bytes", rep.TotalBytes)
+	for _, n := range rep.entries {
 		par := parent
 		relative := strings.TrimPrefix(n, *from+"/")
 		if n == *from {
