@@ -2864,8 +2864,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		facts := M(dbChk["facts"].(map[string]any))
 		if dbChk.s("status") != "pass" || dbChk.s("code") != "ok" ||
 			jsonInt64(t, facts, "schemaVersion") != 4 ||
-			jsonInt64(t, facts, "storageRevision") != 26 ||
-			jsonInt64(t, facts, "expectedStorageRevision") != 26 {
+			jsonInt64(t, facts, "storageRevision") != 27 ||
+			jsonInt64(t, facts, "expectedStorageRevision") != 27 {
 			t.Fatalf("unexpected database setup check: %v", dbChk)
 		}
 		if p, ok := catchProblem(func() {
