@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {h, lang, pref, state, t, img, field, input, div, row, card, title, btn, hint, modal, confirmAssetAction, isUncertainResponse, toast, fail, message, refresh, brand, link, date, pages, defaultBrandLogo, defaultFavicon, safeAssetURL, siteLogoSrc, syncBrandIcons, normalizeLangCode, siteText, colors, type PageLang, type Child} from './ui'
+import {h, lang, pref, state, t, img, field, input, div, row, card, title, btn, hint, modal, confirmAssetAction, isUncertainResponse, toast, fail, message, refresh, brand, link, date, pages, defaultBrandLogo, defaultFavicon, safeAssetURL, siteLogoSrc, syncBrandIcons, normalizeLangCode, siteText, colors, lazyChunk, retry, type PageLang, type Child} from './ui'
 import {api, response, type Data} from './api'
 import {frontendRuntimeNotices, mitLicenseText} from './notices'
 
@@ -371,6 +371,36 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
    :readLang==='ja'
    ?`${licFull}（${lic}）`
    :`${licFull} (${lic})`
+  const agplDetails=h('details','legalHistoryDetails')
+  const agplSummary=h('summary','',L('查看 AGPL-3.0-only 许可证全文（本地离线原文）|View AGPL-3.0-only license text (offline verbatim)|AGPL-3.0-only ライセンス全文を表示（オフライン原文）'))
+  const agplBody=h('div','stack')
+  agplDetails.append(agplSummary,agplBody)
+  let agplLoaded=false,agplLoading=false
+  const loadAgplText=()=>{
+   if(agplLoaded||agplLoading)return
+   agplLoading=true
+   agplBody.replaceChildren(h('div','loading',L('加载中…|Loading…|読み込み中…')))
+   void lazyChunk(()=>import('./license-agpl3')).then(m=>{
+    agplLoading=false
+    agplLoaded=true
+    const pre=h('pre','wrap',m.agpl3LicenseText)
+    pre.lang='en'
+    pre.tabIndex=0
+    pre.setAttribute('role','region')
+    pre.setAttribute('aria-label',L('AGPL-3.0-only 许可证原文|AGPL-3.0-only verbatim license text|AGPL-3.0-only ライセンス原文'))
+    agplBody.replaceChildren(
+     h('p','muted wrap',L('以下为随程序内置的 GNU Affero General Public License v3.0 英文原文（未翻译、离线可读，仅适用第 3 版即 AGPL-3.0-only）。|Verbatim GNU Affero General Public License v3.0 text bundled offline (untranslated; applies strictly as version 3 only, AGPL-3.0-only).|以下はプログラムに同梱された GNU Affero General Public License v3.0 の英語原文です（翻訳なし・オフライン閲覧可・第3版のみ適用 AGPL-3.0-only）。')),
+     pre
+    )
+   },e=>{
+    agplLoading=false
+    agplBody.replaceChildren(h('p','error wrap',message(e)),row(btn(retry,loadAgplText,'outline')))
+   })
+  }
+  agplDetails.addEventListener('toggle',()=>{if(agplDetails.open)loadAgplText()})
+  agplDetails.addEventListener('keydown',ev=>{
+   if(ev.key==='Escape'&&agplDetails.open){ev.preventDefault();ev.stopPropagation();agplDetails.open=false;agplSummary.focus({preventScroll:true})}
+  })
 
   // LEG-06: Version/build is shown ONLY to authenticated users (backend omits it for visitors);
   // cached update status is shown ONLY to superadmins (never triggers outbound network when viewing /about).
@@ -398,7 +428,7 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
    hasVersion?h('li','',L('当前版本：|Running version: |現在のバージョン：'),h('strong','',versionText)):null,
    updSummary?h('li','',L('更新提示状态（仅超级管理员可见，基于本地缓存，浏览本页不联网）：|Update notice status (superadmin only, cached locally; viewing never connects): |更新状態（最高管理者のみ・ローカルキャッシュ表示）：'),h('span','wrap',formatUpdateSummary(updSummary)),' ',link(L('前往站点与代理查看|Manage in Site & Proxy|サイトとプロキシで確認'),'admin/site','outline')):null,
    h('li','',L('官方项目（GitHub，仅在点击时打开，本页不主动联网）：|Official project (GitHub; opened only on click, never fetched automatically): |公式プロジェクト（GitHub・クリック時のみ開き自動接続しません）：'),repoLink),
-   h('li','',L('软件许可证：|Software license: |ソフトウェアライセンス：'),h('strong','',licDisplay)),
+   h('li','',L('软件许可证：|Software license: |ソフトウェアライセンス：'),h('strong','',licDisplay),agplDetails),
    h('li','',L('内置字体许可（本地离线可读）：|Bundled font notice (offline local files): |同梱フォントのライセンス（オフライン閲覧可）：'),fontNoticeLink,' · ',fontOflLink),
    h('li','',L('前端随包运行时许可（本地离线原文）：|Bundled frontend runtime licenses (offline original text): |同梱フロントエンドランタイムのライセンス（オフライン原文）：'),runtimeDetails),
    h('li','',L('运营主体状态：|Site operator status: |サイト運営者情報：'),data.operatorConfigured?link(L(pages.operator),'operator','outline'):h('span','muted',L('站点运营者尚未填写|Not yet provided by the site operator|サイト運営者による記載がありません')))
