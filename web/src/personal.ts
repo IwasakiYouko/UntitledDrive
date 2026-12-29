@@ -473,6 +473,12 @@ function verifyEmailView(user:User,signal?:AbortSignal){
  let userOpenedForm=false
  let renderedFormKey=''
  let justVerifiedEmail=''
+ let reauthReturnTarget:'send'|'submit'|'email'|null=null
+ let activeSendBtn:HTMLButtonElement|null=null
+ let activeSubmitBtn:HTMLButtonElement|null=null
+ const verifyLive=h('span','srOnly')
+ verifyLive.setAttribute('aria-live','polite')
+ const announceVerify=(msg:string)=>{verifyLive.textContent='';queueMicrotask(()=>{if(!signal?.aborted)verifyLive.textContent=msg})}
  const emailEl=input('email','email',user.email||'')
  emailEl.autocomplete='email'
  emailEl.placeholder='name@example.com'
@@ -481,9 +487,17 @@ function verifyEmailView(user:User,signal?:AbortSignal){
  codeEl.maxLength=6
  codeEl.autocomplete='one-time-code'
  codeEl.placeholder=t('6 位数字验证码|6-digit verification code|6桁の確認コード')
+ const setVerifyInvalid=(which:'none'|'email'|'code'|'both')=>{
+  if(which==='email'||which==='both')emailEl.setAttribute('aria-invalid','true')
+  else emailEl.removeAttribute('aria-invalid')
+  if(which==='code'||which==='both')codeEl.setAttribute('aria-invalid','true')
+  else codeEl.removeAttribute('aria-invalid')
+ }
+ emailEl.addEventListener('input',()=>{if(emailEl.getAttribute('aria-invalid')==='true')emailEl.removeAttribute('aria-invalid')})
+ codeEl.addEventListener('input',()=>{if(codeEl.getAttribute('aria-invalid')==='true')codeEl.removeAttribute('aria-invalid')})
  const statusMsg=h('div','verifyBanner')
- const errBox=h('div','error');errBox.role='alert'
- const infoBox=h('p','envNotice wrap');infoBox.hidden=true
+ const errBox=h('div','error formErrorTop');errBox.role='alert'
+ const infoBox=h('p','envNotice wrap');infoBox.hidden=true;infoBox.role='status';infoBox.setAttribute('aria-live','polite')
  const formHost=div()
 
  const renderBanner=()=>{
@@ -512,9 +526,13 @@ function verifyEmailView(user:User,signal?:AbortSignal){
   if(cur.emailVerificationAvailable===false){
    kids.push(h('p','error snapAlert wrap',t('站点当前未开启邮件服务，暂无法发送或完成邮箱验证码校验。请联系管理员开启邮件服务后重试。|Email service is currently disabled on this site. Verification codes cannot be sent or confirmed until an administrator enables SMTP.|このサイトでは現在メールサービスが無効のため、確認コードの送信・検証はできません。管理者に有効化を依頼してください。')))
   }else if(cur.recentAuth===false){
+   const bannerReauthBtn:HTMLButtonElement=btn('先重新验证身份|Verify identity now|先に本人確認を行う',()=>{
+    reauthReturnTarget=emailEl.value.trim()?'send':'email'
+    reauth(bannerReauthBtn)
+   },'primary')
    kids.push(card(
     h('p','wrap',t('! 需要近期身份验证：发送验证码与确认邮箱均要求 10 分钟内重新验证密码（及二次验证）。完成验证后将留在当前页面，保留已填内容与返回位置。|! Recent authentication required: sending and confirming email codes requires verifying your password (and two-step code if enabled) within the last 10 minutes. You will stay on this page with your inputs and return location preserved.|! 直近の本人確認が必要です。コード送信と確認には10分以内のパスワード確認（設定済みの場合は二段階認証も）が必要です。入力内容と戻り先を保持したままこのページに留まります。')),
-    row(btn('先重新验证身份|Verify identity now|先に本人確認を行う',()=>reauth(),'primary'))
+    row(bannerReauthBtn)
    ))
   }else if(cur.recentAuth===true){
    kids.push(hint('✓ 近期身份验证有效（10 分钟内有效），可直接发送并确认验证码。|✓ Recent authentication is active (10-minute window). You can send and confirm a verification code.|✓ 直近の本人確認は有効です（10分間）。そのまま確認コードを送信・検証できます。'))
@@ -524,19 +542,21 @@ function verifyEmailView(user:User,signal?:AbortSignal){
 
  let verifyCooldownEnd=0,verifyCooldownTimer=0
  signal?.addEventListener('abort',()=>{if(verifyCooldownTimer){clearInterval(verifyCooldownTimer);verifyCooldownTimer=0}},{once:true})
- const renderForm=(force=false)=>{
+ const renderForm=(force=false,focusAfter:'none'|'return'|'email'='none')=>{
   const cur=state.user
   const smtpOff=cur?.emailVerificationAvailable===false
   const key=!cur||cur.id!==uid?'unauth':(!showForm&&cur.verified&&cur.email?'verified':`form:${smtpOff}`)
   if(!force&&key===renderedFormKey)return
   renderedFormKey=key
   if(verifyCooldownTimer){clearInterval(verifyCooldownTimer);verifyCooldownTimer=0}
+  activeSendBtn=null
+  activeSubmitBtn=null
   if(!cur||cur.id!==uid){formHost.replaceChildren();return}
   if(!showForm&&cur.verified&&cur.email){
-   formHost.replaceChildren(row(
-    btn(returnRouteLabel(returnTo),goReturn,'primary'),
-    btn('验证或更换其他邮箱|Verify or change email|別のメールを確認・変更',()=>{userOpenedForm=true;showForm=true;renderForm()},'outline')
-   ))
+   const returnBtn=btn(returnRouteLabel(returnTo),goReturn,'primary')
+   const changeBtn=btn('验证或更换其他邮箱|Verify or change email|別のメールを確認・変更',()=>{userOpenedForm=true;showForm=true;renderForm(false,'email')},'outline')
+   formHost.replaceChildren(h('div','row verifyActions',returnBtn,changeBtn))
+   if(focusAfter==='return'&&returnBtn.isConnected)returnBtn.focus({preventScroll:true})
    return
   }
   const sendLabel='发送验证码|Send code|コード送信'
@@ -559,15 +579,16 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    verifyCooldownTimer=window.setInterval(syncVerifyCooldown,500)
    queueMicrotask(syncVerifyCooldown)
   }
-  const sendBtn=btn(sendLabel,async()=>{
+  const sendBtn:HTMLButtonElement=btn(sendLabel,async()=>{
    if(Date.now()<verifyCooldownEnd)return
-   errBox.textContent='';infoBox.hidden=true
+   errBox.textContent='';infoBox.hidden=true;setVerifyInvalid('none')
    const target=emailEl.value.trim()
    emailEl.value=target
-   if(!target||!emailEl.reportValidity()){emailEl.focus();return}
+   if(!target||!emailEl.reportValidity()){setVerifyInvalid('email');emailEl.focus();return}
    if(state.user?.recentAuth===false){
     errBox.textContent=t('请先完成近期身份验证后再发送验证码。|Complete recent identity verification before sending a code.|先に本人確認を完了してから確認コードを送信してください。')
-    reauth()
+    reauthReturnTarget='send'
+    reauth(sendBtn)
     return
    }
    try{
@@ -588,6 +609,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
     }
     if(e instanceof ApiError&&e.code==='reauth'){
      if(state.user&&state.user.id===uid)state.user.recentAuth=false
+     reauthReturnTarget='send'
      renderBanner()
      errBox.textContent=t('需要重新验证身份（10 分钟内有效），请在弹出的窗口验证后重试发送。|Recent authentication is required (10-minute window). Complete verification in the dialog and retry.|本人確認が必要です（10分間有効）。表示された画面で確認後に再送信してください。')
      return
@@ -597,9 +619,11 @@ function verifyEmailView(user:User,signal?:AbortSignal){
      renderBanner();renderForm()
      return
     }
+    if(e instanceof ApiError&&(e.code==='conflict'||e.code==='email_in_use'||e.code==='invalid'))setVerifyInvalid('email')
     errBox.textContent=message(e)
    }
   },'outline')
+  activeSendBtn=sendBtn
   if(smtpOff)sendBtn.disabled=true
   else if(verifyCooldownEnd>Date.now()){
    verifyCooldownTimer=window.setInterval(syncVerifyCooldown,500)
@@ -609,29 +633,32 @@ function verifyEmailView(user:User,signal?:AbortSignal){
   const submitBtn=h('button','primary',t('确认验证邮箱|Confirm email|メールアドレスを確認'))
   submitBtn.type='submit'
   if(smtpOff)submitBtn.disabled=true
+  activeSubmitBtn=submitBtn
   const f=h('form','stack',
-   field(labels.email,emailEl,true),
-   row(field(labels.code,codeEl,true),sendBtn),
-   hint('请手动点击「确认验证邮箱」提交，不会在输入满 6 位时自动提交。|Submit manually with Confirm email; entering 6 digits does not auto-submit.|6桁入力しても自動送信されません。「メールアドレスを確認」を押して確定してください。'),
-   infoBox,
    errBox,
+   infoBox,
+   field(labels.email,emailEl,true),
+   h('div','row verifyCodeRow',field(labels.code,codeEl,true),sendBtn),
+   hint('请手动点击「确认验证邮箱」提交，不会在输入满 6 位时自动提交。|Submit manually with Confirm email; entering 6 digits does not auto-submit.|6桁入力しても自動送信されません。「メールアドレスを確認」を押して確定してください。'),
    h('div','row verifyActions',submitBtn,btn(returnRouteLabel(returnTo),goReturn,'outline'))
   )
   f.onsubmit=async ev=>{
    ev.preventDefault()
    if(submitBtn.disabled)return
-   errBox.textContent='';infoBox.hidden=true
+   errBox.textContent='';infoBox.hidden=true;setVerifyInvalid('none')
    const target=emailEl.value.trim(),codeVal=codeEl.value.trim()
    emailEl.value=target;codeEl.value=codeVal
-   if(!target||!emailEl.reportValidity()){emailEl.focus();return}
+   if(!target||!emailEl.reportValidity()){setVerifyInvalid('email');emailEl.focus();return}
    if(!codeVal){
+    setVerifyInvalid('code')
     errBox.textContent=t('请输入 6 位邮箱验证码。|Enter the 6-digit email verification code.|6桁の確認コードを入力してください。')
     codeEl.focus()
     return
    }
    if(state.user?.recentAuth===false){
     errBox.textContent=t('请先完成近期身份验证后再提交确认。|Complete recent identity verification before confirming.|先に本人確認を完了してから確定してください。')
-    reauth()
+    reauthReturnTarget='submit'
+    reauth(submitBtn)
     return
    }
    submitBtn.disabled=true
@@ -650,7 +677,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
      showForm=false
      toast(t('邮箱已验证并已与服务端状态同步|Email verified and synced with server|メールアドレスを確認しサーバー状態を更新しました'))
      renderBanner()
-     renderForm()
+     renderForm(false,'return')
     }else{
      errBox.textContent=t('服务端尚未返回已验证状态，请刷新后重试。|The server has not confirmed verified status yet. Refresh and retry.|サーバーで確認済み状態が反映されませんでした。更新して再試行してください。')
     }
@@ -664,16 +691,21 @@ function verifyEmailView(user:User,signal?:AbortSignal){
     }
     if(e instanceof ApiError&&e.code==='reauth'){
      if(state.user&&state.user.id===uid)state.user.recentAuth=false
+     reauthReturnTarget='submit'
      renderBanner()
      errBox.textContent=t('近期身份验证已过期，请先完成弹出窗口中的身份验证，再点击确认（输入内容已保留）。|Recent authentication expired. Verify your identity in the dialog, then confirm again (your inputs are kept).|本人確認の有効期限が切れました。表示された画面で確認後に再度確定してください（入力は保持されています）。')
      return
     }
     if(e instanceof ApiError&&e.code==='forbidden'){
+     setVerifyInvalid('code')
      errBox.textContent=t('验证码错误、已过期或与所填邮箱不匹配，请核对后重试或重新发送。|Verification code is invalid, expired, or does not match this email. Check and retry or send a new code.|確認コードが誤っているか期限切れ、またはメールアドレスと一致しません。確認するか再送信してください。')
+     codeEl.focus({preventScroll:true})
      return
     }
-    if(e instanceof ApiError&&e.code==='conflict'){
+    if(e instanceof ApiError&&(e.code==='conflict'||e.code==='email_in_use')){
+     setVerifyInvalid('email')
      errBox.textContent=t('该邮箱不可用，请更换其他邮箱。|This email address is unavailable. Please use a different email.|このメールアドレスは使用できません。別のアドレスを指定してください。')
+     emailEl.focus({preventScroll:true})
      return
     }
     if(e instanceof ApiError&&e.code==='smtp'){
@@ -687,31 +719,52 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    }
   }
   formHost.replaceChildren(f)
+  if(focusAfter==='email'&&emailEl.isConnected)emailEl.focus({preventScroll:true})
  }
 
  window.addEventListener('reauthdone',()=>{
   if(signal?.aborted||state.user?.id!==uid)return
   errBox.textContent=''
+  setVerifyInvalid('none')
   renderBanner()
+  const want=reauthReturnTarget
+  reauthReturnTarget=null
+  queueMicrotask(()=>{
+   if(signal?.aborted||document.querySelector('dialog[open]'))return
+   if(want==='submit'&&codeEl.value.trim()&&activeSubmitBtn?.isConnected&&!activeSubmitBtn.disabled){
+    activeSubmitBtn.focus({preventScroll:true});return
+   }
+   if(want==='send'&&activeSendBtn?.isConnected&&!activeSendBtn.disabled){
+    activeSendBtn.focus({preventScroll:true});return
+   }
+   if(emailEl.isConnected&&!emailEl.value.trim()){emailEl.focus({preventScroll:true});return}
+   if(activeSendBtn?.isConnected&&!activeSendBtn.disabled){activeSendBtn.focus({preventScroll:true});return}
+   if(codeEl.isConnected)codeEl.focus({preventScroll:true})
+  })
  },{signal})
 
+ const refreshStatusBtn:HTMLButtonElement=btn('刷新状态|Refresh status|状態を更新',async()=>{
+  try{
+   const fresh=await api<User>('/me','GET',undefined,signal)
+   if(signal?.aborted||state.user?.id!==uid||fresh.id!==uid)return
+   Object.assign(state.user,fresh)
+   if(typeof fresh.unreadNotifications==='number')notifyUnreadChanged(uid,fresh.unreadNotifications)
+   if(!emailEl.value&&fresh.email)emailEl.value=fresh.email
+   renderBanner();renderForm()
+   const msg=t('邮箱验证状态已更新|Email verification status refreshed|メール確認状態を更新しました')
+   announceVerify(msg)
+   toast(msg)
+   if(refreshStatusBtn.isConnected)refreshStatusBtn.focus({preventScroll:true})
+  }catch(e){
+   if(e instanceof ApiError&&e.status===401){stopMiniPlayers();state.user=undefined;renderBanner();renderForm();return}
+   fail(e)
+  }
+ },'outline')
  const topRow=row(
   btn('← '+returnRouteLabel(returnTo),goReturn,'outline'),
-  btn('刷新状态|Refresh status|状態を更新',async()=>{
-   try{
-    const fresh=await api<User>('/me','GET',undefined,signal)
-    if(signal?.aborted||state.user?.id!==uid||fresh.id!==uid)return
-    Object.assign(state.user,fresh)
-    if(typeof fresh.unreadNotifications==='number')notifyUnreadChanged(uid,fresh.unreadNotifications)
-    if(!emailEl.value&&fresh.email)emailEl.value=fresh.email
-    renderBanner();renderForm()
-   }catch(e){
-    if(e instanceof ApiError&&e.status===401){stopMiniPlayers();state.user=undefined;renderBanner();renderForm();return}
-    fail(e)
-   }
-  },'outline')
+  refreshStatusBtn
  )
- box.append(card(topRow,statusMsg,formHost))
+ box.append(verifyLive,card(topRow,statusMsg,formHost))
  renderBanner()
  renderForm()
  // Refresh live /me state on entry so recentAuth & emailVerificationAvailable reflect current server state.
