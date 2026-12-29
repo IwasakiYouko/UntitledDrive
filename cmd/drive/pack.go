@@ -25,7 +25,6 @@ const (
 	packHeaderSize   = 64
 	packMaxBytes     = int64(1 << 30)
 	packVersion      = uint32(1)
-	batchMaxBuffer   = int64(128_000_000)
 	batchFlushBytes  = int64(8 << 20)
 	batchFlushWindow = 50 * time.Millisecond
 	batchMaxItems    = 64
@@ -33,7 +32,8 @@ const (
 )
 
 var (
-	patching   sync.Map
+	batchMaxBuffer = int64(128_000_000)
+	patching       sync.Map
 	packMagic  = [4]byte{'U', 'D', 'P', 'K'}
 	castagnoli = crc32.MakeTable(crc32.Castagnoli)
 )
@@ -866,7 +866,7 @@ func (c *request) batchUpload() bool {
 	cost := int64(len(data)) + batchOverhead
 	smallBatcher.start()
 	if !smallBatcher.acquire(cost) {
-		fail(503, "busy", "上传缓冲已满，请稍后再试")
+		failRetryAfter(503, "busy", "上传缓冲已满，请稍后再试", 5)
 	}
 	defer smallBatcher.release(cost)
 	item := &batchItem{

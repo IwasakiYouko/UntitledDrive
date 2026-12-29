@@ -725,9 +725,20 @@ function retryWaitMs(e:unknown,attempt:number,notBefore:number):number{
  const rem=Math.max(0,notBefore-Date.now())
  return Math.max(base,ra,rem)
 }
-function waitRetryText(sec:number,step:number):string{
- if(lang()==='en')return `↻ Connection or storage temporarily unavailable. Checking server offset and retrying in ${sec}s (${step}/${maxRetries})…`
- if(lang()==='ja')return `↻ 接続またはストレージが一時的に利用できません。${sec}秒後にサーバー位置を確認して再試行します（${step}/${maxRetries}）…`
+function waitRetryText(sec:number,step:number,e?:unknown):string{
+ const l=lang()
+ if(e instanceof ApiError&&e.status===503&&e.code==='pool_staging_full'){
+  if(l==='en')return `↻ The server is busy processing files. Retrying automatically in ${sec}s (${step}/${maxRetries})…`
+  if(l==='ja')return `↻ サーバーが多くのファイルを処理しています。${sec}秒後に自動で再試行します（${step}/${maxRetries}）…`
+  return `↻ 服务器正在处理较多文件，将在 ${sec} 秒后自动重试（${step}/${maxRetries}）…`
+ }
+ if(e instanceof ApiError&&e.status===503&&e.code==='busy'){
+  if(l==='en')return `↻ Server is busy. Retrying automatically in ${sec}s (${step}/${maxRetries})…`
+  if(l==='ja')return `↻ サーバーが混み合っています。${sec}秒後に自動で再試行します（${step}/${maxRetries}）…`
+  return `↻ 服务器繁忙，将在 ${sec} 秒后自动重试（${step}/${maxRetries}）…`
+ }
+ if(l==='en')return `↻ Connection or storage temporarily unavailable. Checking server offset and retrying in ${sec}s (${step}/${maxRetries})…`
+ if(l==='ja')return `↻ 接続またはストレージが一時的に利用できません。${sec}秒後にサーバー位置を確認して再試行します（${step}/${maxRetries}）…`
  return `↻ 网络或存储暂时不可用，将在 ${sec} 秒后核对服务端进度并重试（${step}/${maxRetries}）…`
 }
 function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false):{text:string;kind:'expired'|'auth'|'capacity'|'conflict'|'transient'|'other'}{
@@ -825,6 +836,21 @@ function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false):
   }
   if(e.status===502||e.status===504||e.status===503||e.status===429||e.status===460){
    const waitSec=e.retryAfterMs!==undefined&&e.retryAfterMs>0?Math.ceil(e.retryAfterMs/1000):0
+   if(e.status===503&&e.code==='pool_staging_full'){
+    const l=lang()
+    const msg=waitSec>0
+     ?(l==='en'
+      ?`The server is busy processing files. Retry after ${waitSec}s${hasSession?' (your progress is kept and server offset will be checked first)':''}.`
+      :l==='ja'
+       ?`サーバーが多くのファイルを処理しています。${waitSec}秒後に再試行してください${hasSession?'（アップロード済みの進捗は保持され、サーバー位置を確認して続行します）':''}。`
+       :`服务器正在处理较多文件，请在 ${waitSec} 秒后点击重试${hasSession?'（已上传进度已保留，重试将先核对服务端进度）':''}。`)
+     :(l==='en'
+      ?`The server is busy processing files. Click Retry shortly${hasSession?' (your progress is kept and server offset will be checked first)':''}.`
+      :l==='ja'
+       ?`サーバーが多くのファイルを処理しています。しばらくしてから再試行してください${hasSession?'（アップロード済みの進捗は保持され、サーバー位置を確認して続行します）':''}。`
+       :`服务器正在处理较多文件，请稍后点击重试${hasSession?'（已上传进度已保留，重试将先核对服务端进度）':''}。`)
+    return {kind:'transient',text:msg}
+   }
    if(waitSec>0){
     const msg=lang()==='en'
      ?`Server or storage is busy. Retry after ${waitSec}s${hasSession?' (if the session is still valid it will check server progress first)':''}.`
@@ -839,12 +865,6 @@ function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false):
      text:t(hasSession
       ?'服务或存储当前暂时不可用（未能确认具体原因）。请稍后或联系管理员确认后再尝试重试（若会话仍有效将尝试继续，过期则需重新上传），也可先取消本次上传。|Service or storage is currently unavailable (exact reason unavailable). Retry later or after confirming with an administrator (if the session is still valid it will try to continue; otherwise upload again), or cancel now.|サービスまたはストレージが現在利用できません（詳細不明）。後で、または管理者に確認してから再試行してください（有効なセッションであれば続行を試み、期限切れの場合は再アップロードが必要です）。中止することもできます。'
       :'服务或存储当前暂时不可用（未能确认具体原因），请稍后重试或联系管理员确认。|Service or storage is currently unavailable (exact reason unavailable). Retry later or contact an administrator.|サービスまたはストレージが現在利用できません（詳細不明）。後で再試行するか管理者に確認してください。')
-    }
-   }
-   if(e.status===503&&e.code==='pool_staging_full'){
-    return {
-     kind:'transient',
-     text:t('服务器正在处理较多文件，稍后自动重试。|The server is busy processing files. Retrying automatically.|サーバーが多くのファイルを処理しています。しばらくすると自動で再試行します。')
     }
    }
    if(e.status===503&&(e.code==='pool_unavailable'||e.code==='offline'||e.code==='mount'||e.code==='upload_storage'||e.code==='storage')){
@@ -1656,7 +1676,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
          if(retries<maxRetries){
           const wait=retryWaitMs(headErr,retries,retryNotBefore)
           retries++
-          setStatus(waitRetryText(Math.max(1,Math.ceil(wait/1000)),retries))
+          setStatus(waitRetryText(Math.max(1,Math.ceil(wait/1000)),retries,headErr))
           await waitBackoff(wait,signal,false)
           if(!alive(seq))return
           if(isOffline()){
@@ -1712,7 +1732,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
         if(end<file.size&&retries<maxRetries){
          const wait=retryWaitMs(err,retries,retryNotBefore)
          retries++
-         setStatus(waitRetryText(Math.max(1,Math.ceil(wait/1000)),retries))
+         setStatus(waitRetryText(Math.max(1,Math.ceil(wait/1000)),retries,err))
          await waitBackoff(wait,signal,false)
          if(!alive(seq))return
          if(isOffline()){
@@ -1757,7 +1777,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
         if(retries<maxRetries){
          const wait=retryWaitMs(err,retries,retryNotBefore)
          retries++
-         setStatus(waitRetryText(Math.max(1,Math.ceil(wait/1000)),retries))
+         setStatus(waitRetryText(Math.max(1,Math.ceil(wait/1000)),retries,err))
          await waitBackoff(wait,signal,false)
          if(!alive(seq))return
          if(isOffline()){

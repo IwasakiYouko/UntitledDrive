@@ -295,41 +295,53 @@ func mountMagicOK(driver string, fsType int64) bool {
 	}
 }
 
+var remoteStagingBudget = int64(200_000_000_000)
+
 type poolEval struct {
-	id                string
-	name              string
-	status            string
-	driver            string
-	budget            int64
-	weight            int64
-	weightMode        string
-	used              int64
-	deadBytes         int64
-	uploadReserved    int64
-	copyReserved      int64
-	reserved          int64
-	unwritten         int64
-	queuedBytes       int64
-	suspendedReason   string
-	effectiveStatus   string
-	unavailableReason string
-	capacitySource    string
-	capacityGroup     string
-	sentinelOK        bool
-	mountStatus       string
-	healthyForWrite   bool
-	canWrite          bool
-	hasStorageFS      bool
-	storageFS         fsStats
-	stagingOK         bool
-	stagingFS         fsStats
-	hasRawLimit       bool
-	rawWriteLimit     int64
-	item              M
+	id                  string
+	name                string
+	status              string
+	driver              string
+	budget              int64
+	weight              int64
+	weightMode          string
+	used                int64
+	deadBytes           int64
+	uploadReserved      int64
+	copyReserved        int64
+	reserved            int64
+	unwritten           int64
+	queuedBytes         int64
+	pendingStagingBytes int64
+	suspendedReason     string
+	effectiveStatus     string
+	unavailableReason   string
+	capacitySource      string
+	capacityGroup       string
+	sentinelOK          bool
+	mountStatus         string
+	healthyForWrite     bool
+	canWrite            bool
+	hasStorageFS        bool
+	storageFS           fsStats
+	stagingOK           bool
+	stagingFS           fsStats
+	hasOwnLimit         bool
+	ownLimit            int64
+	hasRawLimit         bool
+	rawWriteLimit       int64
+	item                M
 }
 
 func (e *poolEval) canFit(n int64) bool {
 	return e != nil && e.healthyForWrite && e.hasRawLimit && e.rawWriteLimit >= n
+}
+
+func (e *poolEval) remoteStagingBlocked(n int64) bool {
+	if e == nil || !e.healthyForWrite || e.driver == "local" || e.canFit(n) {
+		return false
+	}
+	return e.hasOwnLimit && e.ownLimit >= n
 }
 
 type capGroupState struct {
@@ -365,7 +377,8 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 		(select coalesce(sum(size),0) from uploads where pool=p.id and expires>now()) "uploadReserved",
 		(select coalesce(sum(ci.reserved_bytes),0) from copy_items ci join jobs j on j.id=ci.job where ci.dest_pool=p.id and ci.status='running' and not ci.settled and j.kind='copy' and j.status not in ('done','cancelled','failed')) "copyReserved",
 		(select coalesce(sum(size-pos),0) from uploads where pool=p.id and expires>now()) unwritten,
-		(select coalesce(sum(b.size),0) from transfers t join blobs b on b.id=t.object where t.pool=p.id and t.status='queued') queued_bytes
+		(select coalesce(sum(b.size),0) from transfers t join blobs b on b.id=t.object where t.pool=p.id and t.status='queued') queued_bytes,
+		(select coalesce(sum(b.size),0) from transfers t join blobs b on b.id=t.object where t.pool=p.id and t.status in ('queued','failed')) pending_staging_bytes
 		from pools p order by p.created,p.id`)
 
 	evals := make([]*poolEval, 0, len(rows))
@@ -386,30 +399,33 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 		r["reserved"] = reserved
 		unwritten := r.n("unwritten")
 		queuedBytes := r.n("queued_bytes")
+		pendingStagingBytes := r.n("pending_staging_bytes")
 		delete(r, "marker")
 		delete(r, "unwritten")
 		delete(r, "queued_bytes")
+		delete(r, "pending_staging_bytes")
 
 		ev := &poolEval{
-			id:              pid,
-			name:            r.s("name"),
-			status:          r.s("status"),
-			driver:          r.s("driver"),
-			budget:          r.n("budget"),
-			weight:          r.n("weight"),
-			weightMode:      fallback(r.s("weightMode"), "auto"),
-			used:            r.n("used"),
-			deadBytes:       r.n("deadBytes"),
-			uploadReserved:  uploadReserved,
-			copyReserved:    copyReserved,
-			reserved:        reserved,
-			unwritten:       unwritten,
-			queuedBytes:     queuedBytes,
-			suspendedReason: r.s("suspendedReason"),
-			effectiveStatus: "active",
-			capacitySource:  "unknown",
-			mountStatus:     "unknown",
-			item:            r,
+			id:                  pid,
+			name:                r.s("name"),
+			status:              r.s("status"),
+			driver:              r.s("driver"),
+			budget:              r.n("budget"),
+			weight:              r.n("weight"),
+			weightMode:          fallback(r.s("weightMode"), "auto"),
+			used:                r.n("used"),
+			deadBytes:           r.n("deadBytes"),
+			uploadReserved:      uploadReserved,
+			copyReserved:        copyReserved,
+			reserved:            reserved,
+			unwritten:           unwritten,
+			queuedBytes:         queuedBytes,
+			pendingStagingBytes: pendingStagingBytes,
+			suspendedReason:     r.s("suspendedReason"),
+			effectiveStatus:     "active",
+			capacitySource:      "unknown",
+			mountStatus:         "unknown",
+			item:                r,
 		}
 
 		markerOK := poolSentinelMatches(pid, marker)
@@ -547,6 +563,14 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 	}
 	sort.Slice(groupList, func(i, j int) bool { return groupList[i].dev < groupList[j].dev })
 
+	var remoteStagingUsed int64
+	for _, ev := range evals {
+		if ev.driver != "local" {
+			remoteStagingUsed += ev.pendingStagingBytes + ev.uploadReserved + ev.copyReserved
+		}
+	}
+	remoteStagingRemaining := remoteStagingBudget - remoteStagingUsed
+
 	items := make([]M, 0, len(evals))
 	unknownCapacityPools := 0
 	writablePools := 0
@@ -574,12 +598,24 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 					ev.hasRawLimit = true
 				}
 			}
-			capMin(g.rawCeiling)
-			if ev.budget > 0 {
-				capMin(rawBudget)
+			capOwn := func(v int64) {
+				if !ev.hasOwnLimit || v < ev.ownLimit {
+					ev.ownLimit = v
+					ev.hasOwnLimit = true
+				}
+				capMin(v)
 			}
-			if ev.driver != "local" && ev.stagingOK {
-				capMin(ev.stagingFS.rawWritable - stagingUnwritten[ev.stagingFS.dev])
+			capOwn(g.rawCeiling)
+			if ev.budget > 0 {
+				capOwn(rawBudget)
+			}
+			if ev.driver != "local" {
+				if ev.stagingOK {
+					capMin(ev.stagingFS.rawWritable - stagingUnwritten[ev.stagingFS.dev])
+				}
+				if remoteStagingBudget > 0 {
+					capMin(remoteStagingRemaining)
+				}
 			}
 
 			if ev.healthyForWrite {
@@ -587,6 +623,8 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 					ev.effectiveStatus = "full"
 					if ev.budget > 0 && rawBudget <= 0 {
 						ev.unavailableReason = "over_budget"
+					} else if ev.driver != "local" && ev.hasOwnLimit && ev.ownLimit > 0 {
+						ev.unavailableReason = "staging_full"
 					} else {
 						ev.unavailableReason = "disk_full"
 					}
@@ -600,8 +638,13 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 			}
 		} else if ev.capacitySource == "budget" {
 			unknownCapacityPools++
-			stagingAvail := ev.stagingFS.rawWritable - stagingUnwritten[ev.stagingFS.dev]
-			ev.rawWriteLimit = min(rawBudget, stagingAvail)
+			ev.ownLimit = rawBudget
+			ev.hasOwnLimit = true
+			stagingCap := ev.stagingFS.rawWritable - stagingUnwritten[ev.stagingFS.dev]
+			if remoteStagingBudget > 0 && remoteStagingRemaining < stagingCap {
+				stagingCap = remoteStagingRemaining
+			}
+			ev.rawWriteLimit = min(rawBudget, stagingCap)
 			ev.hasRawLimit = true
 			if ev.healthyForWrite {
 				if ev.rawWriteLimit <= 0 {
@@ -609,7 +652,7 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 					if rawBudget <= 0 {
 						ev.unavailableReason = "over_budget"
 					} else {
-						ev.unavailableReason = "disk_full"
+						ev.unavailableReason = "staging_full"
 					}
 					writable = int64(0)
 				} else {
@@ -685,6 +728,8 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 		"unknownCapacityPools": unknownCapacityPools,
 		"totalPools":           len(items),
 		"writablePools":        writablePools,
+		"remoteStagingUsed":    remoteStagingUsed,
+		"remoteStagingBudget":  remoteStagingBudget,
 	}
 	return items, summary, byID
 }
@@ -764,7 +809,7 @@ func (d *db) chooseForUpload(owner string, n int64, streaming bool) string {
 	items, _, evals := d.snapshotPools()
 	rule := d.resolvePoolRule(owner)
 
-	pickFrom := func(candidateIDs []string) (chosen string, sawCapacity bool) {
+	pickFrom := func(candidateIDs []string) (chosen string, sawCapacity bool, sawStagingFull bool) {
 		var candSet map[string]bool
 		if len(candidateIDs) > 0 {
 			candSet = make(map[string]bool, len(candidateIDs))
@@ -792,33 +837,45 @@ func (d *db) chooseForUpload(owner string, n int64, streaming bool) string {
 					zeroFit = append(zeroFit, ev)
 					continue
 				}
-				sawCapacity = true
+				if ev.remoteStagingBlocked(1) {
+					sawStagingFull = true
+				} else {
+					sawCapacity = true
+				}
 				continue
 			}
 			if ev.canFit(n) {
 				eligible = append(eligible, ev)
 				continue
 			}
-			sawCapacity = true
+			if ev.remoteStagingBlocked(n) {
+				sawStagingFull = true
+			} else {
+				sawCapacity = true
+			}
 		}
 		if len(eligible) > 0 {
-			return pickWeightedPool(eligible), false
+			return pickWeightedPool(eligible), false, false
 		}
 		if len(zeroFit) > 0 {
-			return pickWeightedPool(zeroFit), false
+			return pickWeightedPool(zeroFit), false, false
 		}
-		return "", sawCapacity
+		return "", sawCapacity, sawStagingFull
 	}
 
-	if chosen, sawCapacity := pickFrom(rule.primaryPoolIDs); chosen != "" {
+	if chosen, sawCapacity, sawStagingFull := pickFrom(rule.primaryPoolIDs); chosen != "" {
 		return chosen
 	} else {
 		if (rule.source == "user" || rule.source == "group") && rule.allowOverflow {
-			if fbChosen, fbSawCap := pickFrom(rule.sitePoolIDs); fbChosen != "" {
+			if fbChosen, fbSawCap, fbSawStaging := pickFrom(rule.sitePoolIDs); fbChosen != "" {
 				return fbChosen
 			} else {
 				sawCapacity = sawCapacity || fbSawCap
+				sawStagingFull = sawStagingFull || fbSawStaging
 			}
+		}
+		if sawStagingFull {
+			failRetryAfter(503, "pool_staging_full", "服务器正在处理较多文件，请稍后重试", 30)
 		}
 		if sawCapacity {
 			fail(507, "capacity", "存储池空间不足")

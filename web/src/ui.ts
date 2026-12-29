@@ -584,7 +584,7 @@ const statusNames:Data={
  unavailable:'不可用|Unavailable|利用不可',pending_auth:'待授权|Authorization required|認証待ち',full:'容量已满|Full|容量上限',
  offline:'离线或标识不符|Offline or marker mismatch|オフラインまたは識別子不一致',mount:'挂载异常或独立挂载已丢失|Mount unavailable or lost|マウント異常または喪失',
  profile:'远端配置不可用|Remote profile unavailable|接続先設定が利用不可',storage:'存储读取或写入异常|Storage read/write failed|ストレージ読み書きエラー',
- over_budget:'已达预算上限|Budget exhausted|予算上限に到達',disk_full:'可用磁盘空间不足|Disk writable space full|ディスク空き容量不足',
+ over_budget:'已达预算上限|Budget exhausted|予算上限に到達',staging_full:'远端暂存已满（仅暂停新远端写入）|Remote staging full (new remote writes paused)|リモート一時領域が満杯（新規リモート書込を一時停止）',disk_full:'可用磁盘空间不足|Disk writable space full|ディスク空き容量不足',
  filesystem:'文件系统实测|Filesystem measured|ファイルシステム実測',budget:'仅预算上限（物理剩余未知）|Budget only (physical free unknown)|予算上限のみ（物理空き不明）',
  default_root:'默认存储根下（无法单凭容器证明物理硬盘）|Under BULK_DIR root (physical disk unverified)|BULK_DIR 配下（物理ディスク種別は未証明）',
  separate_fs:'独立文件系统挂载点（设备号不同于存储根，非物理单盘证明）|Distinct filesystem mount (different st.Dev; not physical-disk proof)|独立ファイルシステムマウント（BULK_DIRと異なるst.Dev・物理単盤証明ではない）',

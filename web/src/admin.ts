@@ -285,6 +285,9 @@ function poolCapacityNotice(p:Data):HTMLElement|null{
   }
   return h('p','envNotice wrap',msg)
  }
+ if(reason==='staging_full'){
+  return h('p','envNotice wrap',t('远端写入暂存预算或暂存盘空间已满，仅暂停新的远端写入（本地池写入不受影响）；待转存内容不会被自动删除，请等待后台转存完成、在「转存记录」处理失败项或扩容本地暂存空间。|Remote staging budget or staging disk space is full. Only new remote writes are paused (local pools are unaffected). Pending transfer data is never auto-deleted; wait for transfers to finish, retry failed transfers, or expand local staging space.|リモート書き込み用の一時領域予算またはディスク空きが満杯のため、新規リモート書き込みのみ一時停止中です（ローカルプールへの書き込みには影響しません）。転送待ちデータは自動削除されません。転送完了を待つか、失敗項目を再試行または一時領域を拡張してください。'))
+ }
  if(reason==='disk_full'||st==='full'){
   const msg=p.capacitySource==='budget'
    ?t('该远端池本地暂存目录所在磁盘实际可写空间不足（已扣除 10% 磁盘安全预留及在途未写预占），当前不可写入新数据；删除文件不会立即腾出空间，请扩容本地暂存所在磁盘或等待在途上传与传输结束。|Actual writable space on the local staging disk for this remote pool is exhausted (after the 10% disk safety reserve and in-flight unwritten reservations), so new writes are blocked. Deleting files does not free space immediately; expand the staging disk or wait for active uploads/transfers to finish.|このリモートプールのローカル一時領域ディスクで実際の書き込み可能容量が不足しています（10% 安全予備と未書き込み予約を控除済み）。ファイル削除では直ちに空きません。一時領域ディスクを拡張するか進行中のアップロード・転送完了を待ってください。')

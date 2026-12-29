@@ -112,11 +112,13 @@ type problem struct {
 
 type problemDetail struct {
 	problem
-	extra M
+	extra         M
+	retryAfterSec int
 }
 
-func fail(n int, c, s string)             { panic(problem{n, c, s}) }
-func failExtra(n int, c, s string, e M)   { panic(problemDetail{problem: problem{n, c, s}, extra: e}) }
+func fail(n int, c, s string)                   { panic(problem{n, c, s}) }
+func failExtra(n int, c, s string, e M)         { panic(problemDetail{problem: problem{n, c, s}, extra: e}) }
+func failRetryAfter(n int, c, s string, sec int) { panic(problemDetail{problem: problem{n, c, s}, retryAfterSec: sec}) }
 func bad()                    { fail(400, "invalid", "参数不正确") }
 func deny()                   { fail(403, "forbidden", "没有操作权限") }
 func missing()                { fail(404, "not_found", "未找到资源") }
@@ -434,12 +436,14 @@ func serve(w http.ResponseWriter, r *http.Request) {
 			var p problem
 			var extra M
 			var errReqID string
+			var retryAfterSec int
 			switch v := x.(type) {
 			case problem:
 				p = v
 			case problemDetail:
 				p = v.problem
 				extra = v.extra
+				retryAfterSec = v.retryAfterSec
 			default:
 				errReqID = c.reqID
 				log.Printf("error request_id=%s type=%T", errReqID, x)
@@ -463,6 +467,9 @@ func serve(w http.ResponseWriter, r *http.Request) {
 			w.Header().Del("Upload-Conflict-Copy")
 			w.Header().Del("Upload-Conflict-Name")
 			w.Header().Del("Location")
+			if retryAfterSec > 0 && w.Header().Get("Retry-After") == "" {
+				w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
+			}
 			w.WriteHeader(p.status)
 			body := M{"code": p.code, "message": p.msg}
 			if errReqID != "" {
@@ -555,7 +562,7 @@ func serve(w http.ResponseWriter, r *http.Request) {
 	case slots <- struct{}{}:
 		defer func() { <-slots }()
 	default:
-		fail(503, "busy", "请稍后再试")
+		failRetryAfter(503, "busy", "请稍后再试", 5)
 	}
 	if c.batchUpload() {
 		return
