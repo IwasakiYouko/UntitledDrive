@@ -1179,10 +1179,23 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
   ))
  }
  if(key==='backup'){
-  if(values.enabled!==true){
+  let drRiskDismissed=false
+  try{drRiskDismissed=sessionStorage.getItem('drive.admin.drRisk.hide')==='1'}catch{}
+  if(values.enabled!==true&&!drRiskDismissed){
    const risk=h('p','error snapAlert wrap',t('! 灾备备份未开启：误删或数据库损坏可能无法恢复。请配置独立的 0700 备份目录并开启定期备份。|! Disaster recovery backups are disabled: accidental deletion or database loss may be unrecoverable. Configure an isolated 0700 backup directory and enable scheduled backups.|! 災害復旧バックアップが無効です。誤削除や障害時に復旧できない可能性があります。独立した0700の保存先を設定して定期バックアップを有効にしてください。'))
    risk.role='alert'
-   topNotices.push(risk)
+   const riskBox=card(
+    risk,
+    row(btn('收起|Dismiss|閉じる',()=>{
+     try{sessionStorage.setItem('drive.admin.drRisk.hide','1')}catch{}
+     const hadFocus=riskBox.contains(document.activeElement)
+     riskBox.remove()
+     if(hadFocus&&!document.querySelector('dialog[open]')){
+      box.querySelector<HTMLElement>('input:not(:disabled),button:not(:disabled),select:not(:disabled)')?.focus({preventScroll:true})
+     }
+    },'outline'))
+   )
+   topNotices.push(riskBox)
   }
   if(bs&&bs.dirReady===false){
    if(values.enabled===true){
@@ -1222,7 +1235,10 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  if(captcha)controls.push(captcha.routesBox)
  if(key==='auth')controls.push(hint('修改立即生效。放宽失败阈值、开启公开注册、开启「第三方首次登录自动建号」或关闭「普通用户强制开启二次验证」会降低防护，超级管理员可随时在设置历史中回滚。强制二次验证仅适用于普通用户，管理员与超级管理员不受此约束。|Changes apply immediately. Relaxing lockout thresholds, enabling public registration or third-party auto-registration, or turning off standard-user mandatory two-step verification lowers protection; super admins can roll back anytime in Settings history. Mandatory two-step verification applies only to standard users; administrators are always exempt.|変更は即時反映されます。制限緩和・公開登録や初回外部自動作成の有効化・一般ユーザー二段階認証必須化の解除は保護を弱めますが、変更履歴から戻せます。二段階認証の必須化は一般ユーザーのみ対象で、管理者は対象外です。'))
  if(key==='storage')controls.push(hint('修改立即生效。缩短回收站天数将在下次后台清理时生效；调整保留版本数或按天保留天数不会在后台追溯扫删未改动文件的存量旧版本，仅在后续写入新版本（覆盖或还原）时按新规则整理，已清理数据不会自动恢复。|Changes apply immediately. Shorter trash retention takes effect on the next background cleanup. Changing version count or day limits never retroactively sweeps untouched files in the background—retention applies only when a new version is written (overwrite or restore). Purged data cannot be automatically restored.|変更は即時反映されます。ゴミ箱保持日数の短縮は次回クリーンアップ時に適用されます。バージョン数や保持日数を変更しても未変更ファイルの既存履歴をバックグラウンドで遡及削除せず、次回の新バージョン作成時（上書き・復元）にのみ整理されます。削除済みデータは自動復元されません。'))
- if(key==='backup')controls.push(hint('请先配置独立备份目录。保存设置仅生效计划，不代表快照已完成；自动清理会保留最新可用快照。|Configure a separate backup directory. Saving applies the schedule only and does not mean a snapshot succeeded; cleanup preserves the latest ready snapshot.|独立した保存先が必要です。保存は設定の適用のみでありバックアップ完了を意味しません。最新の有効スナップショットは保持されます。'))
+ if(key==='backup')controls.push(
+  h('p','envNotice wrap',t('开启前说明：独立 0700 备份目录（DRIVE_BACKUP）需预留至少首份基础备份 × 2 及按保留期增长的空间。本地灾备可防范误删、文件覆盖与数据库损坏，但无法防范 VPS / 宿主机整机丢失（整机损毁需在服务器外另存异地副本与主密钥）。|Before enabling: your isolated 0700 backup directory (DRIVE_BACKUP) should reserve at least 2× the initial base backup plus retention growth. Local disaster recovery protects against accidental deletion, overwrites, and database corruption, but cannot protect against whole-VPS / host loss (keep off-site copies and the master key separately).|有効化前の案内：独立した0700のバックアップ先（DRIVE_BACKUP）には初回ベースバックアップの2倍以上＋保持期間分の空き容量が必要です。誤削除・上書き・DB破損には備えられますが、VPS／ホスト丸ごとの喪失は防げません（オフサイト複製とマスターキーの別保管が必要です）。')),
+  hint('保存设置仅生效计划，不代表快照已完成，也不会立即删除已有可用快照；缩短保留期后，超出新期限的旧快照会在下一次日常清理中删除且清理后调回天数不可找回（自动清理始终保留最新 1 份可用快照）。|Saving applies the schedule only—it does not mean a snapshot completed and never immediately deletes existing ready snapshots. Shortening retention removes older snapshots on the next routine cleanup, after which raising retention again cannot restore purged snapshots (cleanup always keeps the latest ready snapshot).|保存は計画の適用のみであり、完了を意味せず既存の有効スナップショットも即時削除されません。保持日数を短縮すると超過分は次回の定期整理で削除され、後から日数を戻しても復元できません（最新の有効スナップショット1件は常に保持されます）。')
+ )
  if(key==='links')controls.push(hint('访问或下载会计入次数，流量与速度设为 0 表示不限。单次打包下载上限（默认 100,000 个文件与十进制 50 GB）保存后立即对站内、公开、直链及排队递补复核生效（并发仍保持每用户 1 个、全站 3 个并排队，不因调整上限改变）。普通分享过期后保留记录 30 天按实际过期时间清理（延长后仍有效的链接不会误清，用户主动移除不重置期限）；访问记录按每条访问时间独立保留（默认 90 天），开启 IP 截断后仅保存 IPv4 前三段（/24）或 IPv6 前 48 位（/48），且仅对新记录生效。|Visits and downloads count toward limits; 0 means unlimited. Single-archive ZIP bundle caps (default 100,000 files and decimal 50 GB) apply immediately to authenticated, public, direct, and queued pre-output re-checks (concurrency remains 1 per user / 3 global). Expired links are cleaned up 30 days after actual expiry (extended links are safe; user removal never resets expiry). Visit records follow their own retention days (default 90); IP truncation stores IPv4 /24 or IPv6 /48 for new visits only.|閲覧・ダウンロードを集計し、0は無制限です。1回あたりのZIP梱包上限（既定10万件・10進50 GB）は保存後ただちにログイン・公開・直接・待機昇格前チェックへ反映されます（同時実行上限はユーザー1・全站3で不変）。期限切れリンクは実際の失効から30日後に整理され、アクセス記録は各日時基準で独立保持（既定90日）、IP短縮は新規記録のみ適用されます。'))
  if(key==='providers')controls.push(hint('总开关控制是否启用服务端已配置的快捷登录方式；停用时将立即注销通过第三方快捷登录建立的会话。密钥与端点仅在服务器管理，不经浏览器配置。|Master switch for server-configured providers. Disabling immediately signs out third-party sessions. Credentials and endpoints are managed on the server only.|サーバー設定済みの外部ログインを一括制御します。無効化すると外部ログインのセッションは即時終了します。鍵はサーバーのみで管理します。'))
  if(key==='smtp')controls.push(hint('启用邮件前须先在服务器配置本地回环 SMTP 中继（DRIVE_SMTP 与 DRIVE_FROM）。关闭邮件将停用邮箱验证码登录、邮箱验证与找回发信。|Configure the local loopback SMTP relay (DRIVE_SMTP and DRIVE_FROM) on the server before enabling. Disabling turns off email sign-in, verification, and reset emails.|有効化前にサーバー側でローカルSMTPリレー（DRIVE_SMTP・DRIVE_FROM）を設定してください。無効化するとメールログイン・確認・再設定メールが停止します。'))
@@ -4846,9 +4862,33 @@ export function admin(key:string,signal?:AbortSignal){
    row(link('查看审计日志|View audit log|監査ログを確認','admin/audit','outline'))
   )
  }
+ const lastBackupCard=(raw:unknown,data:Data)=>{
+  const snap=raw&&typeof raw==='object'&&Object.keys(raw as Data).length>0?(raw as Data):null
+  const bs=(data.backupStatus&&typeof data.backupStatus==='object'?data.backupStatus:null) as Data|null
+  const tag=snap
+   ?(snap.verified
+     ?h('span','stateTag poolTag',t('✓ 已校验|✓ Verified|✓ 検証済み'))
+     :h('span','stateTag warn poolTag',t('已就绪 · 未校验|Ready · unverified|利用可能・未検証')))
+   :(data.backup===true&&Number(bs?.queued||0)>0
+     ?h('span','stateTag warn poolTag',t('↻ 排队/运行中|↻ Queued / running|↻ 待機・実行中'))
+     :h('span','stateTag unknown poolTag',t('暂无可用快照|No ready snapshot|有効スナップショットなし')))
+  const details=snap
+   ?hint(`${t('生成时间|Created|作成日時')}：${date(snap.created)} · ${t(labels.size)}：${size(snap.size)} · ${t('上次校验|Last verified|最終検証')}：${snap.verified?date(snap.verified):t('尚未记录校验时间|Not yet verified|未検証')}`)
+   :hint(data.backup===true
+     ?'定期备份已开启，尚无状态为「可用」的已完成快照；实际恢复请以服务器命令校验为准。|Scheduled backups are enabled, with no Ready snapshot yet. Always verify via server CLI before restoring.|定期バックアップは有効ですが、利用可能なスナップショットはまだありません。復元前はサーバーコマンドで検証してください。'
+     :'灾备备份当前未开启；启用前请配置独立的 0700 备份目录并另行异地保管主密钥。|Disaster recovery backups are off. Configure an isolated 0700 backup directory and store the master key off-site before enabling.|災害復旧バックアップは無効です。有効化前に独立した0700保存先を設定しマスターキーを別に保管してください。')
+  return card(
+   row(h('strong','',t(labels.lastBackup)),tag),
+   details,
+   root()&&row(link('查看备份与快照|View backups & snapshots|バックアップとスナップショットを見る','admin/storage','outline'))
+  )
+ }
  const buildMetrics=(data:Data)=>{
   const skipMetric=new Set(['backupStatus','officeStatus','detection','targets','benchmark','profiles','recommended','applied','runtimeEffect','memorySource','benchSkipped','selectedProfile','legalBuiltinUpdates','repoSyncNotice'])
   return Object.entries(data).filter(([k])=>!skipMetric.has(k)).map(([k,v])=>{
+   if(k==='lastBackup'){
+    return lastBackupCard(v,data)
+   }
    if(k==='poolSummary'&&v&&typeof v==='object'){
     return poolSummaryCard(v as Data)
    }
