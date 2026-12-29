@@ -96,25 +96,56 @@ function fileBatchFailureReason(f:Data):string{
  if(f?.code)return message(new ApiError(Number(f.status||400),{code:String(f.code),message:String(f.message||'')}))
  return String(f?.message||t('操作失败|Operation failed|操作に失敗しました'))
 }
-function showFileBatchFailures(actionLabel:string,okCount:number,failed:Data[],names:Map<string,string>,onClose?:()=>void){
- if(!failed.length)return
+function showFileBatchFailures(actionLabel:string,okCount:number,failed:Data[],names:Map<string,string>,onClose?:()=>void,opts?:{signal?:AbortSignal;note?:string;unconfirmed?:Entry[];reasonFn?:(f:Data)=>string}){
+ const unconfirmed=opts?.unconfirmed||[]
+ if(!failed.length&&!unconfirmed.length)return
  const l=lang()
  const maxShown=50
- const listEl=h('ul','batchResultList')
- for(const f of failed.slice(0,maxShown)){
-  const fid=String(f?.id||'')
-  const label=names.get(fid)||fid||t('未知项目|Unknown item|不明な項目')
-  listEl.append(h('li','wrap',`${label}：${fileBatchFailureReason(f)}`))
+ const reasonOf=opts?.reasonFn||fileBatchFailureReason
+ const summaryParts:string[]=[
+  l==='en'?`Succeeded: ${okCount}`:l==='ja'?`成功 ${okCount} 件`:`成功 ${okCount} 项`,
+  l==='en'?`Failed: ${failed.length}`:l==='ja'?`失敗 ${failed.length} 件`:`失败 ${failed.length} 项`
+ ]
+ if(unconfirmed.length>0){
+  summaryParts.push(l==='en'?`Unconfirmed: ${unconfirmed.length}`:l==='ja'?`結果未確認 ${unconfirmed.length} 件`:`结果未知 ${unconfirmed.length} 项`)
  }
- const moreHint=failed.length>maxShown
-  ?hint(l==='en'?`Showing the first ${maxShown} of ${failed.length} failed items.`:l==='ja'?`失敗 ${failed.length} 件のうち先頭 ${maxShown} 件を表示しています。`:`仅展示前 ${maxShown} 条失败项（共 ${failed.length} 项失败）。`)
-  :null
- const summary=l==='en'?`Succeeded: ${okCount}, Failed: ${failed.length}`:l==='ja'?`成功 ${okCount} 件・失敗 ${failed.length} 件`:`成功 ${okCount} 项，失败 ${failed.length} 项`
+ const bodyNodes:Child[]=[h('strong','wrap',summaryParts.join(l==='en'?', ':'，'))]
+ if(opts?.note)bodyNodes.push(h('p','muted wrap',opts.note))
+ if(failed.length>0){
+  const listEl=h('ul','batchResultList')
+  for(const f of failed.slice(0,maxShown)){
+   const fid=String(f?.id||'')
+   const label=names.get(fid)||fid||t('未知项目|Unknown item|不明な項目')
+   listEl.append(h('li','wrap',`${label}：${reasonOf(f)}`))
+  }
+  const moreHint=failed.length>maxShown
+   ?hint(l==='en'?`Showing the first ${maxShown} of ${failed.length} failed items.`:l==='ja'?`失敗 ${failed.length} 件のうち先頭 ${maxShown} 件を表示しています。`:`仅展示前 ${maxShown} 条失败项（共 ${failed.length} 项失败）。`)
+   :null
+  bodyNodes.push(listEl,moreHint)
+ }
+ if(unconfirmed.length>0){
+  const unkList=h('ul','batchResultList')
+  for(const item of unconfirmed.slice(0,maxShown))unkList.append(h('li','wrap',item.name))
+  const unkMore=unconfirmed.length>maxShown
+   ?hint(l==='en'?`Showing the first ${maxShown} of ${unconfirmed.length} unconfirmed items.`:l==='ja'?`未確認 ${unconfirmed.length} 件のうち先頭 ${maxShown} 件を表示しています。`:`仅展示前 ${maxShown} 条结果未知项（共 ${unconfirmed.length} 项）。`)
+   :null
+  bodyNodes.push(h('section','stack detailSection',
+   h('strong','wrap',t('未收到确认回执（结果未知，未自动重试，请刷新核实）：|No confirmation received (outcome uncertain; not retried automatically—refresh to verify):|確認応答なし（結果未確認・自動再試行なし。更新して確認してください）：')),
+   unkList,
+   unkMore
+  ))
+ }
  const closeBtn=btn(closeText,()=>d.close(),'primary')
- const d=modal(actionLabel,h('strong','',summary),listEl,moreHint,closeBtn)
- if(onClose){
-  d.dataset.customFocus='1'
-  d.addEventListener('close',()=>{if(!document.querySelector('dialog[open]'))onClose()},{once:true})
+ const d=modal(actionLabel,...bodyNodes,closeBtn)
+ const sig=opts?.signal
+ const closeOnAbort=()=>{if(d.open)d.close()}
+ if(sig)sig.addEventListener('abort',closeOnAbort,{once:true})
+ if(onClose||sig){
+  if(onClose)d.dataset.customFocus='1'
+  d.addEventListener('close',()=>{
+   if(sig)sig.removeEventListener('abort',closeOnAbort)
+   if(onClose&&!sig?.aborted&&!document.querySelector('dialog[open]'))onClose()
+  },{once:true})
  }
  closeBtn.focus({preventScroll:true})
 }
@@ -416,53 +447,58 @@ function trashGuardSpec(y:Entry){
   expectedVersionId:String(y.versionId||'')
  }
 }
-async function trashRestore(xs:Entry[],ctx?:BatchMutationContext):Promise<(()=>void)|null>{
- const res=await post<{succeeded?:string[];failed?:Data[];results?:Data[]}>('/files/batch',{action:'restore',partial:true,conflict:'rename',items:xs.map(trashGuardSpec)})
- const okIds=Array.isArray(res.succeeded)?res.succeeded:[]
- const okResults=Array.isArray(res.results)?res.results:[]
- const okCount=Math.max(okIds.length,okResults.length)
- const failed=Array.isArray(res.failed)?res.failed:[]
- const names=entryNameMap(xs)
- if(ctx)ctx.onRefresh(okIds,failed.length===0)
- else state.refresh()
- notifySpaceAndFilesChanged()
- const l=lang()
- const anyModified=failed.some(f=>f?.code==='modified')
- const stale=Boolean(ctx?.signal.aborted)
- if(!okCount){
-  if(failed.length>1){
-   if(!stale)return ()=>showFileBatchFailures(restore,0,failed,names,ctx?.onFocusReturn)
-   toast(l==='en'?`${failed.length} item(s) failed to restore.`:l==='ja'?`${failed.length} 件の復元に失敗しました。`:`${failed.length} 项还原失败。`,true)
-   return null
+function parseBatchReceipt(res:unknown,snapXs:Entry[]){
+ const seenIds=new Set(snapXs.map(y=>y.id))
+ const validProtocol=Boolean(res&&typeof res==='object'&&Array.isArray((res as Data).succeeded)&&Array.isArray((res as Data).failed))
+ if(!validProtocol){
+  return {validProtocol:false,okIds:[] as string[],failed:[] as Data[],failedIds:[] as string[],unaccounted:snapXs.slice(),results:[] as Data[]}
+ }
+ const rawOk=(res as Data).succeeded as unknown[]
+ const rawFailed=(res as Data).failed as unknown[]
+ const rawResults=Array.isArray((res as Data).results)?((res as Data).results as unknown[]):[]
+ const okSet=new Set<string>()
+ for(const item of rawOk){
+  if(typeof item==='string'&&seenIds.has(item))okSet.add(item)
+ }
+ const failIdSet=new Set<string>()
+ const failById=new Map<string,Data>()
+ const extraFailed:Data[]=[]
+ for(const item of rawFailed){
+  if(item&&typeof item==='object'){
+   const rec=item as Data
+   const fid=typeof rec.id==='string'?rec.id:''
+   if(fid&&seenIds.has(fid)){
+    failIdSet.add(fid)
+    if(!failById.has(fid))failById.set(fid,rec)
+   }else{
+    extraFailed.push(rec)
+   }
   }
-  const reason=anyModified
-   ?t('未能还原：所选回收站项目已在其他设备还原、更新或重新移入回收站，列表已刷新。|Could not restore: selected trash item(s) were restored, updated, or re-trashed elsewhere. The list has been refreshed.|復元できませんでした：選択したゴミ箱の項目は別端末で復元・更新・再削除されています。一覧を更新しました。')
-   :(failed[0]?fileBatchFailureReason(failed[0]):t('未能还原所选项目|Could not restore selected items|選択項目を復元できませんでした'))
-  toast(reason,true)
-  return null
  }
- const renamed=okResults.filter(r=>Boolean(r.renamedFrom))
- const fallbacks=okResults.filter(r=>r.restoredToFallback===true)
- const notes:string[]=[]
- if(renamed.length===1&&okCount===1){
-  notes.push(l==='en'?`Auto-renamed to "${String(renamed[0].name)}" due to name conflict.`:l==='ja'?`同名競合のため「${String(renamed[0].name)}」に自動改名しました。`:`因存在同名冲突，已自动重命名为「${String(renamed[0].name)}」。`)
- }else if(renamed.length>0){
-  notes.push(l==='en'?`${renamed.length} item(s) auto-renamed due to name conflicts.`:l==='ja'?`${renamed.length} 件を同名競合のため自動改名しました。`:`其中 ${renamed.length} 项因同名冲突已自动重命名。`)
+ // Never relax a conflicting receipt (same ID in both succeeded and failed) into success:
+ // classify conflicting IDs as unaccounted/unconfirmed so they remain retained for review.
+ for(const fid of [...okSet]){
+  if(failIdSet.has(fid)){
+   okSet.delete(fid)
+   failIdSet.delete(fid)
+   failById.delete(fid)
+  }
  }
- if(fallbacks.length>0){
-  notes.push(l==='en'?`${fallbacks.length} item(s) restored to root/shared root because original folder no longer exists.`:l==='ja'?`元のフォルダがないため ${fallbacks.length} 件をルートまたは共有ルートへ復元しました。`:`其中 ${fallbacks.length} 项因原目录不存在，已还原至根目录或共享根目录。`)
+ const okIds=[...okSet]
+ const failed=[...failById.values(),...extraFailed]
+ const failedIds=[...failIdSet]
+ const unaccounted=snapXs.filter(y=>!okSet.has(y.id)&&!failIdSet.has(y.id))
+ const results:Data[]=[]
+ for(const r of rawResults){
+  if(r&&typeof r==='object'){
+   const rec=r as Data
+   const rid=typeof rec.id==='string'?rec.id:''
+   if(!rid||okSet.has(rid))results.push(rec)
+  }
  }
- if(failed.length>0){
-  notes.push(anyModified
-   ?(l==='en'?`${failed.length} item(s) skipped because their trash state or content changed elsewhere.`:l==='ja'?`${failed.length} 件は別端末で状態または内容が変更されたためスキップされました。`:`另有 ${failed.length} 项因回收站状态或内容已在其他设备变更而跳过。`)
-   :(l==='en'?`${failed.length} item(s) failed to restore.`:l==='ja'?`${failed.length} 件の復元に失敗しました。`:`另有 ${failed.length} 项还原失败。`))
- }
- const head=l==='en'?`Restored ${okCount} item(s).`:l==='ja'?`${okCount} 件を復元しました。`:`已还原 ${okCount} 项。`
- toast(notes.length?head+' '+notes.join(' '):head,failed.length>0)
- if(failed.length>0&&!stale)return ()=>showFileBatchFailures(restore,okCount,failed,names,ctx?.onFocusReturn)
- return null
+ return {validProtocol:true,okIds,failed,failedIds,unaccounted,results}
 }
-function trashPurgeFailureReason(f:Data):string{
+function trashGuardFailureReason(f:Data):string{
  if(f?.code==='modified'){
   return t('已在其他设备还原、更新或重新移入回收站，已保留最新内容，请核对后再确认|Restored, updated, or re-trashed elsewhere; latest content kept—review before confirming again|別端末で復元・更新・再削除されたため最新の内容を保持しました。確認のうえ再操作してください')
  }
@@ -485,7 +521,7 @@ function showPurgeBatchResult(snapXs:Entry[],okIds:string[],failed:Data[],unacco
   for(const f of failed.slice(0,maxShown)){
    const fid=String(f?.id||'')
    const label=names.get(fid)||fid||t('未知项目|Unknown item|不明な項目')
-   failList.append(h('li','wrap',`${label}：${trashPurgeFailureReason(f)}`))
+   failList.append(h('li','wrap',`${label}：${trashGuardFailureReason(f)}`))
   }
   const failMore=failed.length>maxShown
    ?hint(l==='en'?`Showing the first ${maxShown} of ${failed.length} failed items.`:l==='ja'?`失敗 ${failed.length} 件のうち先頭 ${maxShown} 件を表示しています。`:`仅展示前 ${maxShown} 条失败项（共 ${failed.length} 项失败）。`)
@@ -1095,7 +1131,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     :`确定退出共享文件夹「${folderName}」？退出后将取消该共享关系（若仍有其他有效共享路径，将自动同步为剩余路径与权限），不影响原文件夹及其中内容，所有者将收到通知。`
  }
  let leavingCurrentShare=false
- let purgeInFlight=false
+ let trashOpInFlight:''|'purge'|'restore'=''
  const leaveShare=async(folderId:string,shareId?:string,reqSignal?:AbortSignal)=>{
   let sid=shareId||''
   if(!sid){
@@ -1379,7 +1415,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    else if(!ctx.isStaleView?.())focusAfterListAction()
   })
  }
- const focusAfterPurge=(retainedIds:string[],removedIds:string[],ctx:BatchMutationContext)=>{
+ const focusAfterTrashBatch=(retainedIds:string[],removedIds:string[],ctx:BatchMutationContext)=>{
   if(signal.aborted||document.querySelector('dialog[open]')||ctx.isStaleView?.())return
   for(const rid of retainedIds){
    const matched=visible.find(y=>y.id===rid)
@@ -1403,18 +1439,224 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   focusAfterListAction()
  }
- const confirmTrashPurge=(xs:Entry[])=>{
-  if(purgeInFlight){
-   toast(t('正在执行彻底删除，请等待当前操作完成。|Permanent deletion is already in progress; wait for it to finish.|完全削除を実行中です。完了までお待ちください。'),true)
-   return
-  }
-  const snapXs:Entry[]=[]
-  const seenIds=new Set<string>()
+ const trashBusyNotice=()=>toast(t(trashOpInFlight==='restore'
+  ?'正在执行还原，请等待当前操作完成。|Restore is already in progress; wait for it to finish.|復元を実行中です。完了までお待ちください。'
+  :'正在执行彻底删除，请等待当前操作完成。|Permanent deletion is already in progress; wait for it to finish.|完全削除を実行中です。完了までお待ちください。'),true)
+ const snapshotBatchEntries=(xs:Entry[])=>{
+  const snap:Entry[]=[]
+  const seen=new Set<string>()
   for(const item of xs){
-   if(!item?.id||seenIds.has(item.id))continue
-   seenIds.add(item.id)
-   snapXs.push({...item})
+   if(!item?.id||seen.has(item.id))continue
+   seen.add(item.id)
+   snap.push({...item})
   }
+  return snap
+ }
+ const confirmTrashRestore=(xs:Entry[])=>{
+  if(trashOpInFlight){trashBusyNotice();return}
+  const snapXs=snapshotBatchEntries(xs)
+  if(!snapXs.length)return
+  const ctx=makeMutCtx()
+  const openerEl=document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null
+  const l=lang()
+  const statusEl=h('p','muted wrap')
+  statusEl.setAttribute('role','status')
+  statusEl.hidden=true
+  const errEl=h('div','error wrap')
+  errEl.role='alert'
+  errEl.hidden=true
+  let submitting=false,submittedOnce=false,doneAction=false,authExpired=false
+  let openResult:(()=>void)|null=null
+  let postCloseRetained:string[]=[],postCloseRemoved:string[]=[]
+  let d:HTMLDialogElement
+  let headerCloseBtn:HTMLButtonElement|null=null
+  const cancelBtn=btn('取消|Cancel|キャンセル',()=>{
+   if(submitting)return
+   if(d.open)d.close()
+  },'outline')
+  const verifyCloseBtn=btn('刷新列表核实|Refresh list to verify|一覧を更新して確認',()=>{
+   if(submitting)return
+   ctx.onRefresh(undefined,false)
+   notifySpaceAndFilesChanged()
+   doneAction=true
+   if(d.open)d.close()
+  },'primary')
+  verifyCloseBtn.hidden=true
+  const showDialogAlert=(msgText:string)=>{
+   confirmBtn.disabled=true
+   confirmBtn.hidden=true
+   confirmBtn.remove()
+   verifyCloseBtn.hidden=false
+   cancelBtn.textContent=t(closeText)
+   errEl.textContent=msgText
+   errEl.hidden=false
+   queueMicrotask(()=>{if(d.open&&!submitting)verifyCloseBtn.focus({preventScroll:true})})
+  }
+  const uncertainMsg=t('未收到服务器完整响应，无法确认哪些项目已完成还原（不会自动重发）。已触发刷新，请核实回收站列表后再决定后续操作。|Did not receive a complete server response; it is uncertain which items were restored (nothing will be re-sent automatically). A refresh has been triggered—verify Trash before taking further action.|サーバーから完全な応答を受信できなかったため、復元が完了した項目を確認できません（自動再送は行いません）。一覧を更新して状態を確認してから次の操作をご判断ください。')
+  const confirmBtn=btn(restore,async()=>{
+   if(submitting||submittedOnce||trashOpInFlight||!d.open||signal.aborted)return
+   submitting=true
+   submittedOnce=true
+   trashOpInFlight='restore'
+   confirmBtn.disabled=true
+   cancelBtn.disabled=true
+   if(headerCloseBtn)headerCloseBtn.disabled=true
+   errEl.hidden=true;errEl.textContent=''
+   statusEl.textContent=t('正在还原，请稍候…|Restoring, please wait…|復元しています。しばらくお待ちください…')
+   statusEl.hidden=false
+   try{
+    const res=await post('/files/batch',{action:'restore',partial:true,conflict:'rename',items:snapXs.map(trashGuardSpec)})
+    const parsed=parseBatchReceipt(res,snapXs)
+    const {validProtocol,okIds,failed,failedIds,unaccounted,results:okResults}=parsed
+    if(!validProtocol||(okIds.length===0&&failed.length===0)){
+     ctx.onRefresh(undefined,false)
+     notifySpaceAndFilesChanged()
+     if(signal.aborted||!d.open){
+      toast(uncertainMsg,true)
+      return
+     }
+     showDialogAlert(uncertainMsg)
+     return
+    }
+    const allSucceeded=okIds.length===snapXs.length&&failed.length===0&&unaccounted.length===0
+    ctx.onRefresh(okIds,allSucceeded)
+    notifySpaceAndFilesChanged()
+    const stale=Boolean(signal.aborted||ctx.isStaleView?.())
+    const retainedIds=[...failedIds,...unaccounted.map(y=>y.id)]
+    const anyModified=failed.some(f=>f?.code==='modified')
+    if(!okIds.length&&!unaccounted.length){
+     if(failed.length===1&&snapXs.length===1){
+      toast(trashGuardFailureReason(failed[0]),true)
+      postCloseRetained=retainedIds
+      doneAction=true
+      if(d.open)d.close()
+      return
+     }
+     const failMsg=l==='en'?`${failed.length} item(s) failed to restore (kept in Trash).`:l==='ja'?`${failed.length} 件の復元に失敗しました（ゴミ箱に保持）。`:`${failed.length} 项还原失败（已保留在回收站中）。`
+     toast(failMsg,true)
+     postCloseRetained=retainedIds
+     if(!stale){
+      openResult=()=>showFileBatchFailures(restore,0,failed,entryNameMap(snapXs),()=>focusAfterTrashBatch(retainedIds,[],ctx),{
+       signal,
+       reasonFn:trashGuardFailureReason,
+       note:t('未能还原的项目已保留在回收站列表中（原选中的失败项仍保持选中），请核实后再操作。|Items that failed to restore remain in Trash (and stay selected) so you can review them.|復元できなかった項目はゴミ箱に残ります（選択も維持されます）。確認してから再操作してください。')
+      })
+     }
+     doneAction=true
+     if(d.open)d.close()
+     return
+    }
+    const renamed=okResults.filter(r=>Boolean(r.renamedFrom))
+    const fallbacks=okResults.filter(r=>r.restoredToFallback===true)
+    const notes:string[]=[]
+    if(renamed.length===1&&okIds.length===1){
+     notes.push(l==='en'?`Auto-renamed to "${String(renamed[0].name)}" due to name conflict.`:l==='ja'?`同名競合のため「${String(renamed[0].name)}」に自動改名しました。`:`因存在同名冲突，已自动重命名为「${String(renamed[0].name)}」。`)
+    }else if(renamed.length>0){
+     notes.push(l==='en'?`${renamed.length} item(s) auto-renamed due to name conflicts.`:l==='ja'?`${renamed.length} 件を同名競合のため自動改名しました。`:`其中 ${renamed.length} 项因同名冲突已自动重命名。`)
+    }
+    if(fallbacks.length>0){
+     notes.push(l==='en'?`${fallbacks.length} item(s) restored to root/shared root because original folder no longer exists.`:l==='ja'?`元のフォルダがないため ${fallbacks.length} 件をルートまたは共有ルートへ復元しました。`:`其中 ${fallbacks.length} 项因原目录不存在，已还原至根目录或共享根目录。`)
+    }
+    if(failed.length>0){
+     notes.push(anyModified
+      ?(l==='en'?`${failed.length} item(s) skipped because their trash state or content changed elsewhere.`:l==='ja'?`${failed.length} 件は別端末で状態または内容が変更されたためスキップされました。`:`另有 ${failed.length} 项因回收站状态或内容已在其他设备变更而跳过。`)
+      :(l==='en'?`${failed.length} item(s) failed to restore.`:l==='ja'?`${failed.length} 件の復元に失敗しました。`:`另有 ${failed.length} 项还原失败。`))
+    }
+    if(unaccounted.length>0){
+     notes.push(l==='en'?`${unaccounted.length} item(s) unconfirmed (not retried; verify Trash).`:l==='ja'?`${unaccounted.length} 件は結果未確認です（自動再試行なし・一覧を確認）。`:`另有 ${unaccounted.length} 项结果未知（未自动重试，请核实回收站）。`)
+    }
+    const head=okIds.length>0
+     ?(l==='en'?`Restored ${okIds.length} item(s).`:l==='ja'?`${okIds.length} 件を復元しました。`:`已还原 ${okIds.length} 项。`)
+     :(l==='en'?`Restore incomplete.`:l==='ja'?`復元が完了しませんでした。`:`未能全部完成还原。`)
+    toast(notes.length?head+' '+notes.join(' '):head,!allSucceeded)
+    postCloseRetained=retainedIds
+    postCloseRemoved=okIds
+    if(!allSucceeded&&!stale){
+     const modalNotes:string[]=[]
+     if(renamed.length>0){
+      modalNotes.push(renamed.length===1&&okIds.length===1
+       ?(l==='en'?`Auto-renamed to "${String(renamed[0].name)}" due to name conflict.`:l==='ja'?`同名競合のため「${String(renamed[0].name)}」に自動改名しました。`:`已还原项中 1 项因同名冲突自动重命名为「${String(renamed[0].name)}」。`)
+       :(l==='en'?`${renamed.length} restored item(s) auto-renamed due to name conflicts.`:l==='ja'?`復元済みのうち ${renamed.length} 件を同名競合のため自動改名しました。`:`已还原项中 ${renamed.length} 项因同名冲突已自动重命名。`))
+     }
+     if(fallbacks.length>0){
+      modalNotes.push(l==='en'?`${fallbacks.length} restored item(s) placed in root/shared root because original folder no longer exists.`:l==='ja'?`元のフォルダがないため ${fallbacks.length} 件をルートまたは共有ルートへ復元しました。`:`已还原项中 ${fallbacks.length} 项因原目录不存在已还原至根目录或共享根目录。`)
+     }
+     modalNotes.push(t('未还原或结果未知的项目已保留在回收站列表中（原选中的未还原项仍保持选中），请核实后再操作。|Items not restored or unconfirmed remain in Trash (and stay selected) so you can review them.|未復元または結果未確認の項目はゴミ箱に残ります（選択も維持されます）。確認してから再操作してください。'))
+     openResult=()=>showFileBatchFailures(restore,okIds.length,failed,entryNameMap(snapXs),()=>focusAfterTrashBatch(retainedIds,okIds,ctx),{
+      signal,
+      note:modalNotes.join(' '),
+      unconfirmed:unaccounted,
+      reasonFn:trashGuardFailureReason
+     })
+    }
+    doneAction=true
+    if(d.open)d.close()
+   }catch(err){
+    if(err instanceof ApiError&&err.status===401){
+     authExpired=true
+     if(d.open)d.close()
+     return
+    }
+    if(isUncertainResponse(err)){
+     ctx.onRefresh(undefined,false)
+     notifySpaceAndFilesChanged()
+     if(signal.aborted||!d.open){
+      toast(uncertainMsg,true)
+      return
+     }
+     showDialogAlert(uncertainMsg)
+     return
+    }
+    if(err instanceof ApiError&&(err.status===403||err.status===404||err.status===409||err.status>=500)){
+     ctx.onRefresh(undefined,false)
+     notifySpaceAndFilesChanged()
+    }
+    const errText=message(err)+t('（未自动重试，请刷新列表核实后再决定是否重新操作。）| (Not retried automatically; refresh the list to verify before retrying.)|（自動再試行は行いません。一覧を更新して確認してから再操作をご判断ください。）')
+    if(signal.aborted||!d.open){
+     toast(errText,true)
+     return
+    }
+    showDialogAlert(errText)
+   }finally{
+    submitting=false
+    trashOpInFlight=''
+    statusEl.hidden=true
+    if(d.open){
+     cancelBtn.disabled=false
+     if(headerCloseBtn)headerCloseBtn.disabled=false
+     if(submittedOnce)confirmBtn.disabled=true
+    }
+   }
+  },'primary')
+  d=modal(restore,h('p','wrap',describeEntries(snapXs)),hint('将还原至原位置；若原目录已不存在将还原至根目录或共享根目录，遇同名项将自动重命名保留现有文件。|Items restore to their original location (or root/shared root if missing); same-name collisions are auto-renamed to keep existing files.|元の場所（欠損時はルートまたは共有ルート）へ復元します。同名競合時は既存ファイルを残して自動改名します。'),statusEl,errEl,row(cancelBtn,verifyCloseBtn,confirmBtn))
+  d.dataset.customFocus='1'
+  headerCloseBtn=d.querySelector<HTMLButtonElement>('.end.icon')
+  d.addEventListener('cancel',ev=>{if(submitting)ev.preventDefault()})
+  const closeOnAbort=()=>{if(d.open)d.close()}
+  signal.addEventListener('abort',closeOnAbort,{once:true})
+  d.addEventListener('close',()=>{
+   signal.removeEventListener('abort',closeOnAbort)
+   if(signal.aborted||authExpired)return
+   if(openResult){
+    const fn=openResult
+    openResult=null
+    if(!ctx.isStaleView?.())fn()
+    return
+   }
+   if(doneAction){
+    focusAfterTrashBatch(postCloseRetained,postCloseRemoved,ctx)
+    return
+   }
+   if(openerEl?.isConnected&&!(openerEl as HTMLButtonElement).disabled){
+    openerEl.focus({preventScroll:true})
+    return
+   }
+   if(!ctx.isStaleView?.())focusAfterListAction()
+  },{once:true})
+ }
+ const confirmTrashPurge=(xs:Entry[])=>{
+  if(trashOpInFlight){trashBusyNotice();return}
+  const snapXs=snapshotBatchEntries(xs)
   if(!snapXs.length)return
   const ctx=makeMutCtx()
   const openerEl=document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null
@@ -1483,10 +1725,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   const uncertainMsg=t('未收到服务器完整响应，无法确认彻底删除是否已生效（不会自动重发）。已触发刷新，请核实回收站列表后再决定后续操作。|Did not receive a complete server response; it is uncertain whether permanent deletion took effect (nothing will be re-sent automatically). A refresh has been triggered—verify the Trash list before taking further action.|サーバーから完全な応答を受信できなかったため、完全削除が反映されたか確認できません（自動再送は行いません）。一覧を更新して状態を確認してから次の操作を判断してください。')
   const confirmBtn=btn(purge,async()=>{
-   if(submitting||submittedOnce||purgeInFlight||!d.open||signal.aborted)return
+   if(submitting||submittedOnce||trashOpInFlight||!d.open||signal.aborted)return
    submitting=true
    submittedOnce=true
-   purgeInFlight=true
+   trashOpInFlight='purge'
    confirmBtn.disabled=true
    cancelBtn.disabled=true
    if(headerCloseBtn)headerCloseBtn.disabled=true
@@ -1494,27 +1736,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    statusEl.textContent=t('正在彻底删除，请稍候（请勿重复提交）…|Permanently deleting, please wait…|完全に削除しています。しばらくお待ちください…')
    statusEl.hidden=false
    try{
-    const res=await post<{succeeded?:unknown;failed?:unknown}>('/files/batch',{action:'purge',partial:true,items:snapXs.map(trashGuardSpec)})
-    const validProtocol=Boolean(res&&typeof res==='object'&&Array.isArray(res.succeeded)&&Array.isArray(res.failed))
-    const rawOk=validProtocol?(res.succeeded as unknown[]):[]
-    const rawFailed=validProtocol?(res.failed as unknown[]):[]
-    const okSet=new Set<string>()
-    for(const item of rawOk){
-     if(typeof item==='string'&&seenIds.has(item))okSet.add(item)
-    }
-    const okIds=[...okSet]
-    const failed:Data[]=[]
-    const failedIdSet=new Set<string>()
-    for(const item of rawFailed){
-     if(item&&typeof item==='object'){
-      const rec=item as Data
-      const fid=typeof rec.id==='string'?rec.id:''
-      if(fid&&okSet.has(fid))continue
-      if(fid)failedIdSet.add(fid)
-      failed.push(rec)
-     }
-    }
-    const unaccounted=snapXs.filter(y=>!okSet.has(y.id)&&!failedIdSet.has(y.id))
+    const res=await post('/files/batch',{action:'purge',partial:true,items:snapXs.map(trashGuardSpec)})
+    const {validProtocol,okIds,failed,failedIds,unaccounted}=parseBatchReceipt(res,snapXs)
     if(!validProtocol||(okIds.length===0&&failed.length===0)){
      ctx.onRefresh(undefined,false)
      notifySpaceAndFilesChanged()
@@ -1529,7 +1752,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     ctx.onRefresh(okIds,allSucceeded)
     notifySpaceAndFilesChanged()
     const stale=Boolean(signal.aborted||ctx.isStaleView?.())
-    const retainedIds=[...failedIdSet,...unaccounted.map(y=>y.id)]
+    const retainedIds=[...failedIds,...unaccounted.map(y=>y.id)]
     if(allSucceeded){
      toast(snapXs.length===1
       ?(l==='en'?`Permanently deleted "${snapXs[0].name}".`:l==='ja'?`「${snapXs[0].name}」を完全に削除しました。`:`已彻底删除「${snapXs[0].name}」。`)
@@ -1540,7 +1763,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      return
     }
     if(snapXs.length===1&&okIds.length===0&&failed.length===1&&unaccounted.length===0){
-     toast(trashPurgeFailureReason(failed[0]),true)
+     toast(trashGuardFailureReason(failed[0]),true)
      postCloseRetained=retainedIds
      doneAction=true
      if(d.open)d.close()
@@ -1557,7 +1780,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     postCloseRetained=retainedIds
     postCloseRemoved=okIds
     if(!stale){
-     openResult=()=>showPurgeBatchResult(snapXs,okIds,failed,unaccounted,signal,()=>focusAfterPurge(retainedIds,okIds,ctx))
+     openResult=()=>showPurgeBatchResult(snapXs,okIds,failed,unaccounted,signal,()=>focusAfterTrashBatch(retainedIds,okIds,ctx))
     }
     doneAction=true
     if(d.open)d.close()
@@ -1589,7 +1812,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     showDialogAlert(errText)
    }finally{
     submitting=false
-    purgeInFlight=false
+    trashOpInFlight=''
     statusEl.hidden=true
     if(d.open){
      cancelBtn.disabled=false
@@ -1614,7 +1837,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     return
    }
    if(doneAction){
-    focusAfterPurge(postCloseRetained,postCloseRemoved,ctx)
+    focusAfterTrashBatch(postCloseRetained,postCloseRemoved,ctx)
     return
    }
    if(openerEl?.isConnected&&!(openerEl as HTMLButtonElement).disabled){
@@ -1675,7 +1898,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   else if(k==='purge')confirmTrashPurge(xs)
   else ask(s,source,()=>act(k))
  },'danger')
- if(trash)return [btn(restore,()=>runConfirmedBatchAction(restore,source,ctx=>trashRestore(xs,ctx))),...(xs.every(y=>!y.permission||y.permission==='owner')?[danger(purge,'purge')]:[])]
+ if(trash)return [btn(restore,()=>confirmTrashRestore(xs)),...(xs.every(y=>!y.permission||y.permission==='owner')?[danger(purge,'purge')]:[])]
  const fav=xs.every(y=>y.favorite),writable=page!=='shared'&&xs.every(canModify)
  const sameScope=xs.every(y=>(y.shareRootId||'')===(xs[0].shareRootId||'')&&(y.ownerId||'')===(xs[0].ownerId||''))
  const dlActionBtn=btn(one?downloadText:'打包下载|Download ZIP|ZIPダウンロード',()=>{
