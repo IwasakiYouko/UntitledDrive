@@ -21,8 +21,9 @@ const BATCH_SELECT_MAX=1000
 const FOLDER_FILTER_MAX_BYTES=255
 const openPreview=(x:Entry,all:Entry[],onExit?:(lastEntry:Entry)=>void,playlist?:AudioPlaylistLoader)=>{void lazyChunk(()=>import('./media')).then(m=>m.preview(x,all,'',false,undefined,undefined,(onExit||playlist)?{onExit,playlist}:undefined)).catch(fail)}
 const notifySpaceAndFilesChanged=()=>{
- window.dispatchEvent(new Event('spacechanged'))
- if(state.user?.id)notifSync.broadcastFilesChanged(state.user.id)
+ const uid=state.user?.id
+ window.dispatchEvent(new CustomEvent('spacechanged',{detail:uid?{uid}:{}}))
+ if(uid)notifSync.broadcastFilesChanged(uid)
 }
 const openShare=(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|null;onClose?:()=>void})=>{void lazyChunk(()=>import('./media')).then(m=>m.share(x,onChanged,opts)).catch(fail)}
 const openFolderDownload=(apiPath:string,filename:string,folderName:string,signal?:AbortSignal)=>lazyChunk(()=>import('./media')).then(m=>m.downloadFolderBundle(apiPath,filename,folderName,undefined,{signal})).catch(fail)

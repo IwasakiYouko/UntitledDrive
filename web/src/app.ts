@@ -8,7 +8,8 @@ import {
   announcementBanner, verifyEmailBanner, colors, normalizeLangCode, views, sections, adminPages,
   clearVerifyReturn, savePostLogin, clearPostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync, confirmLeaveIfUnsaved,
   hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry,
-  imeEvent, trackIme, entryLocation, stopMiniPlayers, classifyErrorPage, statusStateCard, type PageLang
+  imeEvent, trackIme, entryLocation, stopMiniPlayers, classifyErrorPage, statusStateCard,
+  nextSpaceSyncSeq, canApplySpaceSync, markSpaceSyncApplied, type PageLang
 } from './ui'
 
 const management='管理后台|Administration|管理画面',logout='退出登录|Sign out|ログアウト'
@@ -46,29 +47,63 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  if(!isAdmin){
  const ring=h('span','ring')
  const usage=link('','space','capacity')
+ let syncFailed=false
+ const numOrNull=(v:unknown):number|null=>typeof v==='number'&&Number.isFinite(v)&&v>=0?v:null
+ const fmtKnown=(v:number|null)=>v===null?t('未知|Unknown|不明'):size(v)
  const renderUsage=(usedVal:unknown,quotaVal:unknown,reservedVal:unknown)=>{
-  const u=typeof usedVal==='number'&&Number.isFinite(usedVal)?usedVal:0
-  const q=typeof quotaVal==='number'&&Number.isFinite(quotaVal)?quotaVal:0
-  const res=typeof reservedVal==='number'&&Number.isFinite(reservedVal)&&reservedVal>0?reservedVal:0
-  const ratio=q>0?u/q:(u>0?1:0)
-  const over=q>0?u>q:u>0
-  const level=over||ratio>=0.95?'danger':ratio>=0.8?'warn':''
+  const u=numOrNull(usedVal)
+  const q=numOrNull(quotaVal)
+  const res=numOrNull(reservedVal)
+  const resSuffix=res!==null&&res>0?' · '+t('预占|Reserved|予約')+' '+size(res):''
+  const sub=`${fmtKnown(u)} / ${fmtKnown(q)}${resSuffix}`
+  let level=''
+  let ringPct=0
+  let pctStr=''
+  let alertTxt=''
+  let statusCls=''
+  if(u===null||q===null){
+   level=''
+   ringPct=0
+   alertTxt=syncFailed
+    ?t('! 容量刷新失败，数据暂未知|! Space refresh failed (unknown)|! 容量の更新に失敗（不明）')
+    :t('容量未知|Quota unknown|容量不明')
+   statusCls=syncFailed?'warn':'muted'
+  }else if(q===0){
+   const over=u>0
+   level=over?'danger':'warn'
+   ringPct=over?100:0
+   pctStr=over?'>100%':''
+   alertTxt=over
+    ?t('! 已超出配额，请清理|! Over quota · Clean up|! 容量超過・整理する')
+    :t('配额为 0 B|0 B quota|容量上限 0 B')
+   statusCls=level
+  }else{
+   const ratio=u/q
+   const over=u>q
+   level=over||ratio>=0.95?'danger':ratio>=0.8?'warn':''
+   ringPct=Math.min(100,ratio*100)
+   pctStr=u>0&&ratio<0.001?'<0.1%':`${Math.min(999,ratio*100).toFixed(0)}%`
+   alertTxt=over
+    ?t('! 已超出配额，请清理|! Over quota · Clean up|! 容量超過・整理する')
+    :ratio>=0.95
+     ?t('! 即将满额，点击清理|! Almost full · Clean up|! 容量逼迫・整理する')
+     :ratio>=0.8
+      ?t('! 空间偏紧|! Running low|! 残り少なめ')
+      :''
+   statusCls=level
+  }
+  if(syncFailed&&u!==null&&q!==null){
+   const failNote=t('刷新失败（显示上次数据）|Refresh failed (cached)|更新失敗（前回値）')
+   alertTxt=alertTxt?`${alertTxt} · ${failNote}`:`! ${failNote}`
+   if(!statusCls)statusCls='warn'
+  }
   ring.className='ring'+(level?' '+level:'')
   usage.className='capacity'+(level?' '+level:'')
-  ring.style.setProperty('--used',Math.min(100,ratio*100)+'%')
-  const sub=size(usedVal as number|undefined)+' / '+size(quotaVal as number|undefined)+(res>0?' · '+t('预留|Reserved|予約')+' '+size(res):'')
-  const alertTxt=over
-   ?t('! 已超出配额，请清理|! Over quota · Clean up|! 容量超過・整理する')
-   :ratio>=0.95
-    ?t('! 即将满额，点击清理|! Almost full · Clean up|! 容量逼迫・整理する')
-    :ratio>=0.8
-     ?t('! 空间偏紧|! Running low|! 残り少なめ')
-     :''
-  const pctStr=q>0?`${Math.min(999,ratio*100).toFixed(0)}%`:(u>0?'>100%':'0%')
-  const ariaTxt=t(views.space)+'：'+sub+(q>0||u>0?` (${pctStr})`:'')+(alertTxt?' · '+alertTxt:'')
+  ring.style.setProperty('--used',ringPct+'%')
+  const ariaTxt=t(views.space)+'：'+sub+(pctStr?` (${pctStr})`:'')+(alertTxt?' · '+alertTxt:'')
   usage.title=ariaTxt
   usage.setAttribute('aria-label',ariaTxt)
-  usage.replaceChildren(ring,div(h('strong','',t(views.space)),hint(sub),alertTxt?h('small','capacityStatus '+level,alertTxt):null))
+  usage.replaceChildren(ring,div(h('strong','',t(views.space)),hint(sub),alertTxt?h('small','capacityStatus '+statusCls,alertTxt):null))
  }
  renderUsage(me.used,me.quota,me.reserved)
  nav.append(usage)
@@ -83,17 +118,29 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineSync=true;return}
   cancelPendingSync()
   const mySeq=++syncSeq
+  const spaceSeq=nextSpaceSyncSeq()
   const ctrl=new AbortController()
   syncCtrl=ctrl
   try{
    const data=await api('/space','GET',undefined,ctrl.signal)
    if(signal.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==syncSeq)return
+   if(!canApplySpaceSync(uid,spaceSeq))return
+   markSpaceSyncApplied(uid,spaceSeq)
    needsOnlineSync=false
-   Object.assign(me,{used:data.used,quota:data.quota,reserved:data.reserved})
-   renderUsage(data.used,data.quota,data.reserved)
+   syncFailed=false
+   const nextUsed=numOrNull(data.used)
+   const nextQuota=numOrNull(data.quota)
+   const nextRes=numOrNull(data.reserved)
+   if(nextUsed!==null)me.used=nextUsed
+   if(nextQuota!==null)me.quota=nextQuota
+   if(nextRes!==null)me.reserved=nextRes
+   renderUsage(nextUsed,nextQuota,nextRes)
   }catch(e){
    if(signal.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==syncSeq)return
-   if(e instanceof TypeError||(typeof navigator!=='undefined'&&navigator.onLine===false))needsOnlineSync=true
+   if(e instanceof DOMException&&e.name==='AbortError')return
+   needsOnlineSync=true
+   syncFailed=true
+   renderUsage(me.used,me.quota,me.reserved)
   }finally{
    if(syncCtrl===ctrl)syncCtrl=null
   }
@@ -109,13 +156,21 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   },150)
  }
  const onSpaceEvent=(ev:Event)=>{
-  const d=(ev as CustomEvent<{uid?:string;used?:number;quota?:number;reserved?:number;source?:string}>).detail
+  const d=(ev as CustomEvent<{uid?:string;used?:number;quota?:number;reserved?:number;seq?:number;source?:string}>).detail
   if(d?.uid&&(d.uid!==uid||state.user?.id!==uid))return
-  if(typeof d?.used==='number'&&typeof d?.quota==='number'){
+  const evUsed=numOrNull(d?.used)
+  const evQuota=numOrNull(d?.quota)
+  if(evUsed!==null&&evQuota!==null){
+   if(typeof d?.seq==='number'&&!canApplySpaceSync(uid,d.seq))return
+   if(typeof d?.seq==='number')markSpaceSyncApplied(uid,d.seq)
    syncSeq++
    cancelPendingSync()
    needsOnlineSync=false
-   Object.assign(me,{used:d.used,quota:d.quota,reserved:typeof d.reserved==='number'?d.reserved:me.reserved})
+   syncFailed=false
+   const evRes=numOrNull(d?.reserved)
+   me.used=evUsed
+   me.quota=evQuota
+   if(evRes!==null)me.reserved=evRes
    renderUsage(me.used,me.quota,me.reserved)
    return
   }

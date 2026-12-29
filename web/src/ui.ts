@@ -2015,3 +2015,11 @@ function createNotificationSync(){
  }
 }
 export const notifSync=createNotificationSync()
+let spaceReqSeq=0
+const spaceAppliedSeq=new Map<string,number>()
+export const nextSpaceSyncSeq=()=>++spaceReqSeq
+export const canApplySpaceSync=(uid:string,seq:number)=>seq>=(spaceAppliedSeq.get(uid)||0)
+export const markSpaceSyncApplied=(uid:string,seq:number)=>{
+ const prev=spaceAppliedSeq.get(uid)||0
+ if(seq>prev)spaceAppliedSeq.set(uid,seq)
+}
