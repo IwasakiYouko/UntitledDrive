@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -44,6 +45,20 @@ func (d *db) optionalSettings(s string) M {
 }
 
 const userFields = `id,username,display_name "displayName",role,status,email,verified,quota,coalesce(pool,'') "poolId",preferences,link_policy "linkPolicyOverride",password<>'' "hasPassword",totp<>'' totp,avatar_id<>'' "hasAvatar",case when avatar_id<>'' then '/api/v1/users/'||id||'/avatar?v='||avatar_id else '' end "avatarUrl",accepted_terms_version "acceptedTermsVersion",accepted_terms_at "acceptedTermsAt",accepted_terms_lang "acceptedTermsLang",delete_after "deleteAfter",status_changed_at "statusChangedAt",created "createdAt",(select coalesce(sum(b.size),0) from files f join versions v on v.file=f.id join blobs b on v.blob=b.id where f.owner=users.id) used`
+
+func validateDisplayName(raw string) string {
+	s := strings.TrimSpace(raw)
+	n := utf8.RuneCountInString(s)
+	if n < 1 || n > 40 {
+		fail(400, "invalid", "显示名称长度须为 1 至 40 个字符")
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			fail(400, "invalid", "显示名称不能包含控制字符")
+		}
+	}
+	return s
+}
 
 func (d *db) user(uid string) M {
 	return require(d.one("select "+userFields+" from users where id=$1", uid))
@@ -1282,7 +1297,11 @@ func (c *request) auth() any {
 		account := fallback(u.s("id"), "unknown")
 		a := c.getAttempt(account)
 		if time.Now().Before(a.next) {
-			fail(429, "locked", "密码登录暂时锁定")
+			rem := time.Until(a.next)
+			secs := max(int64(1), int64((rem+time.Second-1)/time.Second))
+			mins := max(int64(1), int64((rem+time.Minute-1)/time.Minute))
+			c.w.Header().Set("Retry-After", fmt.Sprintf("%d", secs))
+			failExtra(429, "locked", fmt.Sprintf("密码登录暂时锁定，请 %d 分钟后再试", mins), M{"retryAfterSeconds": secs, "retryAfterMinutes": mins})
 		}
 		if a.count >= int(c.settings("auth").n("loginChallenge")) || c.getAttempt(c.peerKey()).count >= 10 || c.settings("captcha").b("attack") {
 			c.proof("login")
@@ -1441,7 +1460,11 @@ func (c *request) auth() any {
 			validatePreferences(v)
 			prefs = v
 		}
-		c.rows("update users set display_name=coalesce(nullif($2,''),display_name),preferences=preferences||$3::jsonb where id=$1", c.uid, m.s("displayName"), jsonStr(prefs))
+		nextDisplayName := ""
+		if m.has("displayName") {
+			nextDisplayName = validateDisplayName(m.s("displayName"))
+		}
+		c.rows("update users set display_name=coalesce(nullif($2,''),display_name),preferences=preferences||$3::jsonb where id=$1", c.uid, nextDisplayName, jsonStr(prefs))
 		return sanitizeSelfUser(c.user(c.uid))
 	case "POST /me/password":
 		curRow := c.one("select password,email from users where id=$1", c.uid)

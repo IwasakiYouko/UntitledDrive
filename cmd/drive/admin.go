@@ -1003,8 +1003,8 @@ func (c *request) manageUser(key, op string) any {
 			}
 			c.rows("update users set quota=$2 where id=$1", key, m.n("quota"))
 		}
-		if m.s("displayName") != "" {
-			c.rows("update users set display_name=$2 where id=$1", key, m.s("displayName"))
+		if m.has("displayName") {
+			c.rows("update users set display_name=$2 where id=$1", key, validateDisplayName(m.s("displayName")))
 		}
 		if m.has("email") {
 			c.recent()
@@ -1198,8 +1198,19 @@ func (c *request) manageUser(key, op string) any {
 		case "clear-totp":
 			c.super()
 			c.recent()
-			c.rows("update users set totp='',recovery='[]' where id=$1", key)
+			c.rows("update users set totp='',last_step=-1,recovery='[]' where id=$1", key)
+			c.audit("admin-clear-totp", key)
+			c.notify(key, "管理员已重置您的账号二次验证并下线全部设备，请确认安全并按需重新开启")
+			if u.b("verified") && validEmailFormat(u.s("email")) && c.settings("smtp").b("enabled") {
+				toEmail := strings.TrimSpace(u.s("email"))
+				actor := c.uid
+				c.onCommit = append(c.onCommit, func() {
+					sendSecurityNoticeBestEffort(toEmail, "管理员已重置您的账号二次验证并下线全部设备。如非本人申请，请立即联系管理员。", actor)
+				})
+			}
 		case "revoke":
+			c.audit("admin-revoke-sessions", key)
+			c.notify(key, "管理员已强制下线您的全部登录设备")
 		default:
 			bad()
 		}

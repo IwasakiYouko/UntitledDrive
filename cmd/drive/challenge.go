@@ -160,6 +160,15 @@ func (c *request) failedLogin(k, uid string) {
 				if uid != "" {
 					c.notify(uid, "密码登录失败次数过多，已暂时锁定")
 					c.audit("login-lock", uid)
+					if a.count == int(cfg.n("loginLock")) && c.settings("smtp").b("enabled") {
+						if uRow := c.one("select email,verified from users where id=$1", uid); uRow != nil && uRow.b("verified") && validEmailFormat(uRow.s("email")) {
+							toEmail := strings.TrimSpace(uRow.s("email"))
+							c.onExit = append(c.onExit, func() {
+								defer func() { _ = recover() }()
+								sendSecurityNoticeBestEffort(toEmail, "您的账号因多次密码登录失败已暂时锁定。如非本人操作，请在解锁后修改密码并开启二次验证。", uid)
+							})
+						}
+					}
 				}
 			}
 		} else {
