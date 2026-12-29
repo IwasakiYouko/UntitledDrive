@@ -8,7 +8,8 @@ import {
   size, date, appearance, customSchemeFallbackNotice, userAvatar, safeAssetURL, labels, save, retry, empty, back, refresh,
   views, sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin,
   notifyUnreadChanged, notifSync, validateDisplayNameInput, lazyChunk, lazyMount, stopMiniPlayers, registerUnsavedGuard,
-  nextSpaceSyncSeq, canApplySpaceSync, markSpaceSyncApplied, type NotifSyncMode, type Child
+  nextSpaceSyncSeq, canApplySpaceSync, markSpaceSyncApplied,
+  nextNotifSyncSeq, canApplyNotifSync, markNotifSyncApplied, type NotifSyncMode, type Child
 } from './ui'
 
 import {password, attachPasswordMeter, oauth, providerName, verified} from './auth'
@@ -824,12 +825,19 @@ function notificationsView(user:User,signal?:AbortSignal){
  const box=div()
  let filter:'all'|'unread'='all'
  let items:Data[]=[]
- let unread=typeof user.unreadNotifications==='number'?user.unreadNotifications:0
+ let unread=typeof user.unreadNotifications==='number'&&Number.isFinite(user.unreadNotifications)&&user.unreadNotifications>0?Math.floor(user.unreadNotifications):0
  let hasMore=false
  let nextBefore=''
  let reqGen=0
  let reqCtrl:AbortController|null=null
- signal?.addEventListener('abort',()=>{reqGen++;reqCtrl?.abort();reqCtrl=null},{once:true})
+ let activeReads=0
+ let loadingFresh=false
+ let hasRenderedList=false
+ let pendingSilentRefresh=false
+ let lastLocalReadUnread:number|null=null
+ let lastLocalReadAt=0
+ const abortListReq=()=>{reqGen++;if(reqCtrl){reqCtrl.abort();reqCtrl=null}}
+ signal?.addEventListener('abort',()=>{abortListReq()},{once:true})
 
  const summaryText=h('strong','')
  const notifLive=h('span','srOnly')
@@ -862,24 +870,59 @@ function notificationsView(user:User,signal?:AbortSignal){
   if(signal?.aborted||state.user?.id!==uid)return
   renderSyncTag()
  },{signal})
- const allBtn=btn('全部|All|すべて',()=>{if(filter!=='all'){filter='all';updateControls();void fetchPage(false)}},'outline')
- const unreadBtn=btn('仅未读|Unread only|未読のみ',()=>{if(filter!=='unread'){filter='unread';updateControls();void fetchPage(false)}},'outline')
- const markAllBtn=btn('全部标为已读|Mark all read|すべて既読',async()=>{
-  const r=await patch('/notifications/all',{read:true})
-  if(signal?.aborted||state.user?.id!==uid)return
-  const nextUnread=typeof r.unread==='number'?r.unread:0
-  unread=nextUnread
-  notifyUnreadChanged(uid,nextUnread,{type:'read_all',source:'local'})
-  notifSync.broadcastRead(uid,nextUnread)
-  if(filter==='unread'){
-   items=[];hasMore=false;nextBefore=''
-  }else{
-   items=items.map(it=>({...it,read:true}))
+ const flushDeferredRefresh=()=>{
+  if(activeReads===0&&!loadingFresh&&pendingSilentRefresh&&!signal?.aborted&&state.user?.id===uid){
+   pendingSilentRefresh=false
+   void fetchPage(false,hasRenderedList)
   }
-  const doneMsg=t('已将全部通知标为已读|All notifications marked read|すべての通知を既読にしました')
-  toast(doneMsg)
-  announceNotif(doneMsg)
-  renderList({kind:'markAll'})
+ }
+ const switchFilter=(next:'all'|'unread',restoreFocus=false)=>{
+  if(filter===next)return
+  filter=next
+  items=[];hasMore=false;nextBefore=''
+  pendingSilentRefresh=false
+  updateControls()
+  void fetchPage(false,false,restoreFocus)
+ }
+ const allBtn=btn('全部|All|すべて',()=>switchFilter('all',false),'outline')
+ const unreadBtn=btn('仅未读|Unread only|未読のみ',()=>switchFilter('unread',false),'outline')
+ const markAllBtn=btn('全部标为已读|Mark all read|すべて既読',async()=>{
+  const startFilter=filter
+  const nSeq=nextNotifSyncSeq()
+  abortListReq()
+  activeReads++
+  try{
+   const r=await patch('/notifications/all',{read:true})
+   if(signal?.aborted||state.user?.id!==uid)return
+   const rawUnread=typeof r.unread==='number'&&Number.isFinite(r.unread)?Math.max(0,Math.floor(r.unread)):0
+   const appliedSeq=canApplyNotifSync(uid,nSeq)
+   if(appliedSeq){
+    unread=rawUnread
+    lastLocalReadUnread=rawUnread
+    lastLocalReadAt=Date.now()
+    notifyUnreadChanged(uid,rawUnread,{type:'read_all',seq:nSeq,source:'local'})
+    notifSync.broadcastRead(uid,rawUnread)
+   }else{
+    pendingSilentRefresh=true
+   }
+   const doneMsg=t('已将全部通知标为已读|All notifications marked read|すべての通知を既読にしました')
+   toast(doneMsg)
+   announceNotif(doneMsg)
+   if(loadingFresh||filter!==startFilter){
+    updateControls()
+    pendingSilentRefresh=true
+    return
+   }
+   if(filter==='unread'){
+    items=[];hasMore=false;nextBefore=''
+   }else{
+    items=items.map(it=>({...it,read:true}))
+   }
+   renderList({kind:'markAll'})
+  }finally{
+   activeReads--
+   flushDeferredRefresh()
+  }
  },'outline')
  const reloadBtn=btn('刷新|Refresh|更新',()=>fetchPage(false),'outline')
  const bar=h('div','row notifBar',row(summaryText,syncTag),h('div','row end',allBtn,unreadBtn,markAllBtn,reloadBtn))
@@ -899,13 +942,22 @@ function notificationsView(user:User,signal?:AbortSignal){
 
  type NotifFocusPlan={kind:'afterRemove';index:number}|{kind:'item';id:string}|{kind:'markAll'}|{kind:'firstNew';id:string}|{kind:'listStart'}
  const renderList=(focusPlan?:NotifFocusPlan)=>{
-  const hadFocusInList=listHost.contains(document.activeElement)
-  const shouldRestoreFocus=Boolean(focusPlan||hadFocusInList)&&!document.querySelector('dialog[open]')
+  hasRenderedList=true
+  const activeEl=document.activeElement instanceof HTMLElement?document.activeElement:null
+  const hadFocusInList=Boolean(activeEl&&listHost.contains(activeEl))
+  const hadFocusOnMarkAll=activeEl===markAllBtn
+  const focusFree=!activeEl||activeEl===document.body||!activeEl.isConnected
+  const canFocusHere=!document.querySelector('dialog[open]')&&(hadFocusInList||focusFree||(focusPlan?.kind==='markAll'&&hadFocusOnMarkAll))
+  const prevCardEls=Array.from(listHost.querySelectorAll<HTMLElement>('.notifCard'))
+  const activeCardId=hadFocusInList?(activeEl?.closest<HTMLElement>('.notifCard')?.dataset.notifId||''):''
+  const activeRole=hadFocusInList?(activeEl?.dataset.notifRole||''):''
+  const activeCardIdx=activeCardId?prevCardEls.findIndex(el=>el.dataset.notifId===activeCardId):-1
+  const shouldRestoreFocus=canFocusHere&&Boolean(focusPlan||hadFocusInList)
   updateControls()
   if(!items.length){
    if(filter==='unread'&&unread>0){
     const loadRemBtn=btn('加载剩余未读|Load remaining unread|残りの未読を読み込む',()=>fetchPage(false,false,true),'primary')
-    const viewAllBtn=btn('查看全部通知|View all notifications|すべての通知を表示',()=>{filter='all';updateControls();void fetchPage(false).then(()=>{if(!signal?.aborted&&!document.querySelector('dialog[open]'))allBtn.focus({preventScroll:true})})},'outline')
+    const viewAllBtn=btn('查看全部通知|View all notifications|すべての通知を表示',()=>switchFilter('all',true),'outline')
     listHost.replaceChildren(card(
      hint(`${t('当前页未读已处理完，仍有未读通知|This page is cleared; remaining unread notifications|このページの未読は処理済みです（残り未読）')}：${unread}`),
      row(loadRemBtn,viewAllBtn)
@@ -913,7 +965,7 @@ function notificationsView(user:User,signal?:AbortSignal){
     if(shouldRestoreFocus)loadRemBtn.focus({preventScroll:true})
     return
    }
-   const viewAllBtn=filter==='unread'?btn('查看全部通知|View all notifications|すべての通知を表示',()=>{filter='all';updateControls();void fetchPage(false).then(()=>{if(!signal?.aborted&&!document.querySelector('dialog[open]'))allBtn.focus({preventScroll:true})})},'outline'):null
+   const viewAllBtn=filter==='unread'?btn('查看全部通知|View all notifications|すべての通知を表示',()=>switchFilter('all',true),'outline'):null
    listHost.replaceChildren(card(
     hint(filter==='unread'
      ?'当前没有未读通知。|You have no unread notifications.|未読の通知はありません。'
@@ -968,25 +1020,53 @@ function notificationsView(user:User,signal?:AbortSignal){
    const head=row(typeTag,tag,h('small','muted',whenText))
    const body=h('p','wrap',msgText)
    const gotoBtn=cls.route&&cls.action?btn(cls.action,()=>go(cls.route!),'outline'):null
-   if(gotoBtn)gotoBtn.setAttribute('aria-label',`${t(cls.action!)} · ${t(cls.label)} · ${whenText}`)
+   if(gotoBtn){
+    gotoBtn.dataset.notifRole='goto'
+    gotoBtn.setAttribute('aria-label',`${t(cls.action!)} · ${t(cls.label)} · ${whenText}`)
+   }
    const markBtn=!isRead&&itemId?btn('标为已读|Mark read|既読にする',async()=>{
-    const res=await patch('/notifications/'+id(itemId),{read:true})
-    if(signal?.aborted||state.user?.id!==uid)return
-    if(typeof res.unread==='number'){
-     unread=res.unread
-     notifyUnreadChanged(uid,res.unread,{type:'read',itemId,source:'local'})
-     notifSync.broadcastRead(uid,res.unread,itemId)
-    }
-    announceNotif(t('通知已标为已读|Notification marked read|通知を既読にしました'))
-    if(filter==='unread'){
-     items=items.filter(x=>String(x.id||'')!==itemId)
-     renderList({kind:'afterRemove',index:idx})
-    }else{
-     items=items.map(x=>String(x.id||'')===itemId?{...x,read:true}:x)
-     renderList({kind:'item',id:itemId})
+    const startFilter=filter
+    const nSeq=nextNotifSyncSeq()
+    abortListReq()
+    activeReads++
+    try{
+     const res=await patch('/notifications/'+id(itemId),{read:true})
+     if(signal?.aborted||state.user?.id!==uid)return
+     if(typeof res.unread==='number'&&Number.isFinite(res.unread)){
+      const cleanUnread=Math.max(0,Math.floor(res.unread))
+      if(canApplyNotifSync(uid,nSeq)){
+       unread=cleanUnread
+       lastLocalReadUnread=cleanUnread
+       lastLocalReadAt=Date.now()
+       notifyUnreadChanged(uid,cleanUnread,{type:'read',itemId,seq:nSeq,source:'local'})
+       notifSync.broadcastRead(uid,cleanUnread,itemId)
+      }else{
+       pendingSilentRefresh=true
+      }
+     }
+     announceNotif(t('通知已标为已读|Notification marked read|通知を既読にしました'))
+     if(loadingFresh||filter!==startFilter){
+      updateControls()
+      pendingSilentRefresh=true
+      return
+     }
+     if(filter==='unread'){
+      const curIdx=items.findIndex(x=>String(x.id||'')===itemId)
+      items=items.filter(x=>String(x.id||'')!==itemId)
+      renderList({kind:'afterRemove',index:curIdx>=0?curIdx:idx})
+     }else{
+      items=items.map(x=>String(x.id||'')===itemId?{...x,read:true}:x)
+      renderList({kind:'item',id:itemId})
+     }
+    }finally{
+     activeReads--
+     flushDeferredRefresh()
     }
    },'outline'):null
-   if(markBtn)markBtn.setAttribute('aria-label',`${t('标为已读|Mark read|既読にする')} · ${t(cls.label)} · ${whenText}`)
+   if(markBtn){
+    markBtn.dataset.notifRole='mark'
+    markBtn.setAttribute('aria-label',`${t('标为已读|Mark read|既読にする')} · ${t(cls.label)} · ${whenText}`)
+   }
    const actions=(markBtn||gotoBtn)?row(gotoBtn,markBtn):null
    const c=card(head,body,actions)
    c.classList.add('notifCard')
@@ -997,6 +1077,7 @@ function notificationsView(user:User,signal?:AbortSignal){
   if(hasMore&&nextBefore){
    const moreBtn=btn('加载更多|Load more|さらに読み込む',()=>fetchPage(true,false,true),'outline')
    moreBtn.dataset.notifMore='1'
+   moreBtn.dataset.notifRole='more'
    nodes.push(row(moreBtn))
   }else{
    nodes.push(hint('已显示全部记录|All notifications loaded|すべての通知を表示しました'))
@@ -1017,6 +1098,22 @@ function notificationsView(user:User,signal?:AbortSignal){
     ;(newCard?.querySelector<HTMLElement>('button:not(:disabled)')||moreEl||reloadBtn).focus({preventScroll:true})
    }else if(focusPlan?.kind==='markAll'){
     ;(markAllBtn.disabled?reloadBtn:markAllBtn).focus({preventScroll:true})
+   }else if(focusPlan?.kind==='listStart'){
+    ;(listHost.querySelector<HTMLElement>('button:not(:disabled)')||allBtn||reloadBtn).focus({preventScroll:true})
+   }else if(activeRole==='more'){
+    const moreEl=listHost.querySelector<HTMLElement>('[data-notif-more]')
+    ;(moreEl||cardEls[cardEls.length-1]?.querySelector<HTMLElement>('button:not(:disabled)')||reloadBtn).focus({preventScroll:true})
+   }else if(activeCardId){
+    const sameCard=cardEls.find(el=>el.dataset.notifId===activeCardId)
+    if(sameCard){
+     const sameRoleBtn=activeRole?sameCard.querySelector<HTMLElement>(`[data-notif-role="${activeRole}"]:not(:disabled)`):null
+     ;(sameRoleBtn||sameCard.querySelector<HTMLElement>('button:not(:disabled)')||reloadBtn).focus({preventScroll:true})
+    }else if(activeCardIdx>=0&&cardEls.length){
+     const neighbor=cardEls[Math.min(activeCardIdx,cardEls.length-1)]
+     ;(neighbor?.querySelector<HTMLElement>('button:not(:disabled)')||allBtn||reloadBtn).focus({preventScroll:true})
+    }else{
+     ;(listHost.querySelector<HTMLElement>('button:not(:disabled)')||allBtn||reloadBtn).focus({preventScroll:true})
+    }
    }else{
     ;(listHost.querySelector<HTMLElement>('button:not(:disabled)')||reloadBtn).focus({preventScroll:true})
    }
@@ -1024,17 +1121,31 @@ function notificationsView(user:User,signal?:AbortSignal){
  }
 
  const fetchPage=async(append:boolean,silent=false,restoreFocus=false)=>{
+  if(signal?.aborted||state.user?.id!==uid)return
+  const reqFilter=filter
   const gen=++reqGen
   reqCtrl?.abort()
   const ctrl=new AbortController()
   reqCtrl=ctrl
-  if(!append&&!silent)listHost.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
-  const params:Record<string,string>={limit:String(pageSize)}
-  if(filter==='unread')params.unread='true'
+  const nSeq=nextNotifSyncSeq()
+  if(!append&&!silent){
+   loadingFresh=true
+   hasRenderedList=false
+   listHost.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  }
+  const reqLimit=!append&&silent&&items.length>pageSize?Math.min(200,items.length):pageSize
+  const params:Record<string,string>={limit:String(reqLimit)}
+  if(reqFilter==='unread')params.unread='true'
   if(append&&nextBefore)params.before=nextBefore
   try{
    const data=await api('/notifications'+query(params),'GET',undefined,ctrl.signal)
-   if(signal?.aborted||ctrl.signal.aborted||gen!==reqGen||state.user?.id!==uid)return
+   if(signal?.aborted||ctrl.signal.aborted||gen!==reqGen||reqFilter!==filter||state.user?.id!==uid)return
+   if(!append&&!silent)loadingFresh=false
+   if(!canApplyNotifSync(uid,nSeq)){
+    pendingSilentRefresh=true
+    flushDeferredRefresh()
+    return
+   }
    const batch:Data[]=Array.isArray(data.items)?data.items:[]
    let firstNewId=''
    if(append){
@@ -1050,21 +1161,28 @@ function notificationsView(user:User,signal?:AbortSignal){
    }else{
     items=batch
    }
-   if(typeof data.unread==='number'){
-    unread=data.unread
-    notifyUnreadChanged(uid,data.unread)
+   if(typeof data.unread==='number'&&Number.isFinite(data.unread)){
+    const cleanUnread=Math.max(0,Math.floor(data.unread))
+    unread=cleanUnread
+    notifyUnreadChanged(uid,cleanUnread,{seq:nSeq,source:'local'})
+   }else{
+    markNotifSyncApplied(uid,nSeq)
    }
    hasMore=!!data.hasMore
    nextBefore=typeof data.nextBefore==='string'?data.nextBefore:''
    renderList(restoreFocus?(append?{kind:'firstNew',id:firstNewId}:{kind:'listStart'}):undefined)
+   flushDeferredRefresh()
   }catch(e){
-   if(signal?.aborted||ctrl.signal.aborted||gen!==reqGen)return
+   if(signal?.aborted||ctrl.signal.aborted||gen!==reqGen||reqFilter!==filter)return
+   if(!append&&!silent)loadingFresh=false
    if(!append&&!silent){
     const errEl=h('div','error',message(e))
     errEl.setAttribute('role','alert')
     const retryBtn=btn('重试|Retry|再試行',()=>fetchPage(false,false,true),'outline')
     listHost.replaceChildren(errEl,retryBtn)
-    if(restoreFocus&&!document.querySelector('dialog[open]'))retryBtn.focus({preventScroll:true})
+    const active=document.activeElement
+    const focusFree=!active||active===document.body||!active.isConnected||listHost.contains(active)
+    if(restoreFocus&&focusFree&&!document.querySelector('dialog[open]'))retryBtn.focus({preventScroll:true})
    }else if(!silent)fail(e)
   }finally{
    if(reqCtrl===ctrl)reqCtrl=null
@@ -1075,24 +1193,45 @@ function notificationsView(user:User,signal?:AbortSignal){
   const d=(ev as CustomEvent<{uid?:string;unread?:number;type?:string;itemId?:string;refreshList?:boolean;source?:string}>).detail
   if(signal?.aborted||!d||d.uid!==uid||state.user?.id!==uid)return
   if(d.source==='local')return
+  const prevUnread=unread
+  if(typeof d.unread==='number'&&Number.isFinite(d.unread)){
+   unread=Math.max(0,Math.floor(d.unread))
+  }
+  if(loadingFresh){
+   updateControls()
+   if(d.refreshList||d.type==='read'||d.type==='read_all')pendingSilentRefresh=true
+   return
+  }
   if(d.type==='read'&&d.itemId){
-   if(typeof d.unread==='number')unread=d.unread
+   if(activeReads===0)abortListReq()
+   else pendingSilentRefresh=true
    if(filter==='unread')items=items.filter(x=>String(x.id||'')!==d.itemId)
    else items=items.map(x=>String(x.id||'')===d.itemId?{...x,read:true}:x)
    renderList()
    return
   }
   if(d.type==='read_all'){
-   if(typeof d.unread==='number')unread=d.unread
+   if(activeReads===0)abortListReq()
+   else pendingSilentRefresh=true
    if(filter==='unread'){items=[];hasMore=false;nextBefore=''}
    else items=items.map(x=>({...x,read:true}))
    renderList()
    return
   }
   if(d.refreshList){
-   if(typeof d.unread==='number')unread=d.unread
+   if(d.source==='sse'&&d.type==='read_sync'&&lastLocalReadUnread!==null&&unread===lastLocalReadUnread&&prevUnread===unread&&Date.now()-lastLocalReadAt<2500){
+    updateControls()
+    return
+   }
+   if(activeReads>0){
+    updateControls()
+    pendingSilentRefresh=true
+    return
+   }
    void fetchPage(false,true)
+   return
   }
+  updateControls()
  },{signal})
 
  updateControls()
