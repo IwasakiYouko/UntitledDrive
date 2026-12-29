@@ -83,6 +83,7 @@ summary{padding:11px 10px;min-height:44px;line-height:22px;border-radius:var(--r
 .userDetails>summary{font-weight:500}
 .userDetails[open]>summary{background:var(--surface-sunken);border:var(--line)}
 .userDetails>button{margin-top:10px;align-self:flex-start}
+.userDetailsFoot{margin-top:10px;align-items:center}
 .autoBar{padding:8px 12px;border:var(--line);border-radius:var(--r-ctl);background:var(--surface-sunken);justify-content:space-between}
 .autoBar button,.snapPick{min-height:44px}
 .snapCard{cursor:default}
@@ -722,6 +723,8 @@ kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);lin
  .selectChip,.stateTag.currentTag,.primary,.snapPick.selected{border:1px solid Highlight;background:Highlight;color:HighlightText;forced-color-adjust:none}
  .snapCard.selected,.userCard.current,.linkCard.selected,.notifCard.unread{border:2px solid Highlight;border-left-width:5px}
  .userCard.batchSelected:not(.current){border:2px dashed Highlight}
+ .userModalContext,.userDetailsHead{border:1px solid CanvasText;border-left:4px solid Highlight}
+ .userDetails[open]>summary{border:1px solid Highlight}
  .stateTag,.detailBadge,.sharedMark,kbd,.statusIconWrap{border:1px solid CanvasText}
  .stateTag.bad{border:2px solid Highlight}
  .stateTag.unknown{border:1px dashed CanvasText}

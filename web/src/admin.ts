@@ -1976,12 +1976,14 @@ function userStatusBadge(stRaw:unknown){
 function userIdentityBar(u:Data,extraCls='userModalContext'){
  const uname=String(u.username||u.id||'')
  const dname=String(u.displayName||'').trim()
+ const email=String(u.email||'').trim()
  const nameNode=dname&&dname!==uname
   ?h('span','wrap',h('strong','',uname),' ',h('small','muted',`（${dname}）`))
   :h('strong','wrap',uname)
  return h('div','row '+extraCls,
   userAvatar(u,'userAvatar'),
   nameNode,
+  email&&email!==uname?h('small','muted wrap',email):null,
   userStatusBadge(u.status),
   h('span','stateTag unknown poolTag',statusName(String(u.role||'user')))
  )
@@ -2937,7 +2939,8 @@ function usersPanel(signal?:AbortSignal){
  const rowCtrls=new Set<AbortController>()
  const abortRowCtrls=()=>{for(const c of rowCtrls)c.abort();rowCtrls.clear()}
  let openUserId=''
- let pendingFocus:{uid:string;action:string}|null=null
+ let pendingFocus:{uid:string;action:string;markCurrent?:boolean}|null=null
+ let pendingPagerFocus:'prev'|'next'|null=null
 
  const ops=row()
  const batchPermBase='批量协议权限|Batch permissions|権限の一括変更'
@@ -2948,10 +2951,12 @@ function usersPanel(signal?:AbortSignal){
  }
  if(batchPermBtn)ops.append(batchPermBtn)
  ops.append(btn('存储用户组与规则|Storage groups & rules|保存先グループとルール',()=>openPoolRulesModal(signal,()=>fetchPage(false)),'outline'))
- ops.append(btn(add,()=>editUser(undefined,createdId=>{if(createdId)scheduleRestoreFocus(createdId,'summary');return fetchPage(false)},signal),'primary'),link(adminPages.invites,'admin/invites','outline'))
+ ops.append(btn(add,()=>editUser(undefined,createdId=>{if(createdId)scheduleRestoreFocus(createdId,'summary',true);return fetchPage(false)},signal),'primary'),link(adminPages.invites,'admin/invites','outline'))
 
  const switchFilter=(resetPage=true)=>{
   clearTimeout(debounceTimer)
+  pendingFocus=null
+  pendingPagerFocus=null
   if(resetPage)page=1
   updateTabStates()
   void fetchPage(true)
@@ -2984,6 +2989,8 @@ function usersPanel(signal?:AbortSignal){
    return
   }
   searchInput.removeAttribute('aria-invalid')
+  pendingFocus=null
+  pendingPagerFocus=null
   if(next!==q){q=next;page=1}
   void fetchPage(true)
  }
@@ -3055,31 +3062,43 @@ function usersPanel(signal?:AbortSignal){
   activeAdminUserId=uid
   syncCurrentUser()
  }
- const scheduleRestoreFocus=(uid:string,action='summary')=>{pendingFocus={uid,action}}
- const restoreUserFocus=(uid:string,action='summary',preventScroll=true)=>{
+ const scheduleRestoreFocus=(uid:string,action='summary',markCurrent=false)=>{pendingFocus={uid,action,markCurrent}}
+ const focusNeutralListControl=(preventScroll=true)=>{
+  const fallback=tabsRow.querySelector<HTMLElement>('[aria-pressed="true"]')||searchInput
+  fallback?.focus(preventScroll?{preventScroll:true}:undefined)
+ }
+ const restoreUserFocus=(uid:string,action='summary',preventScroll=true,announceMissing=false,markCurrent=false)=>{
   if(signal?.aborted)return
   const openDlg=document.querySelector<HTMLDialogElement>('dialog[open]')
   if(openDlg){
-   openDlg.addEventListener('close',()=>{queueMicrotask(()=>{if(!signal?.aborted)restoreUserFocus(uid,action,preventScroll)})},{once:true})
+   openDlg.addEventListener('close',()=>{queueMicrotask(()=>{if(!signal?.aborted)restoreUserFocus(uid,action,preventScroll,announceMissing,markCurrent)})},{once:true})
    return
   }
   let matchedCard:HTMLElement|null=null
   for(const el of table.children){
    if(el instanceof HTMLElement&&el.dataset.userId===uid){matchedCard=el;break}
   }
-  const targetEl=matchedCard?.querySelector<HTMLElement>(`[data-user-action="${action}"]`)
-   ||matchedCard?.querySelector<HTMLElement>('.userDetails > summary')
-   ||table.querySelector<HTMLElement>('.userDetails > summary')
-   ||tabsRow.querySelector<HTMLElement>('[aria-pressed="true"]')
-   ||searchInput
-  targetEl?.focus(preventScroll?{preventScroll:true}:undefined)
+  if(matchedCard){
+   if(markCurrent){activeAdminUserId=uid;syncCurrentUser()}
+   const targetEl=matchedCard.querySelector<HTMLElement>(`[data-user-action="${action}"]:not(:disabled)`)
+    ||matchedCard.querySelector<HTMLElement>('.userDetails > summary')
+   targetEl?.focus(preventScroll?{preventScroll:true}:undefined)
+   matchedCard.scrollIntoView({block:'nearest'})
+   return
+  }
+  focusNeutralListControl(preventScroll)
+  if(announceMissing){
+   announce(t('原操作的用户已不在当前列表视图中，焦点已返回当前筛选标签。|The target user is no longer in the current list view; focus moved to the active filter tab.|対象ユーザーは現在の一覧に表示されていないため、現在の絞り込みタブへフォーカスを戻しました。'))
+  }
  }
 
  const renderPager=()=>{
   const totalPages=Math.max(1,Math.ceil(total/pageSize))
-  const prevBtn=btn('上一页|Previous|前のページ',()=>{if(page>1){clearTimeout(debounceTimer);page--;void fetchPage(true)}},'outline')
+  const prevBtn=btn('上一页|Previous|前のページ',()=>{if(page>1){clearTimeout(debounceTimer);pendingFocus=null;pendingPagerFocus='prev';page--;void fetchPage(true)}},'outline')
+  prevBtn.dataset.pagerDir='prev'
   prevBtn.disabled=page<=1
-  const nextBtn=btn('下一页|Next|次のページ',()=>{if(hasMore){clearTimeout(debounceTimer);page++;void fetchPage(true)}},'outline')
+  const nextBtn=btn('下一页|Next|次のページ',()=>{if(hasMore){clearTimeout(debounceTimer);pendingFocus=null;pendingPagerFocus='next';page++;void fetchPage(true)}},'outline')
+  nextBtn.dataset.pagerDir='next'
   nextBtn.disabled=!hasMore
   const curLang=lang()
   const pageText=curLang==='en'
@@ -3466,9 +3485,12 @@ function usersPanel(signal?:AbortSignal){
     if(loadUserSessions)void loadUserSessions(false)
    }
    const collapse=btn('收起详情|Close details|詳細を閉じる',()=>{more.open=false;summary.focus({preventScroll:true})},'outline')
-   more.append(collapse)
+   collapse.setAttribute('aria-label',`${t('收起详情|Close details|詳細を閉じる')}：${uname}`)
+   const footEmail=String(r.email||'').trim()
+   const footLabel=footEmail&&footEmail!==uname?`${uname} · ${footEmail}`:uname
+   more.append(h('div','row userDetailsFoot',collapse,h('small','muted wrap',footLabel)))
    more.addEventListener('toggle',()=>{
-    if(more.dataset.restoring==='1'){delete more.dataset.restoring;return}
+    if(more.dataset.restoring==='1'){delete more.dataset.restoring;if(more.open)return}
     if(more.open){
      delete more.dataset.autoClose
      const scrollHost=box.closest<HTMLElement>('.scroll')
@@ -3491,7 +3513,7 @@ function usersPanel(signal?:AbortSignal){
      if(openUserId===uid)openUserId=''
      markCurrentUser(uid)
      announce(`${t('已收起用户详情|Collapsed user details|ユーザー詳細を閉じました')}：${uname}`)
-     if(document.activeElement===document.body||more.contains(document.activeElement)){
+     if(cardEl.isConnected&&(document.activeElement===document.body||more.contains(document.activeElement))){
       summary.focus({preventScroll:true})
       cardEl.scrollIntoView({block:'nearest'})
      }
@@ -3535,22 +3557,30 @@ function usersPanel(signal?:AbortSignal){
    if(savedScroll!==null&&scrollHost)scrollHost.scrollTop=savedScroll
    const focusReq=pendingFocus
    pendingFocus=null
+   const pagerFocus=pendingPagerFocus
+   pendingPagerFocus=null
+   const hasActiveInRows=Boolean(activeAdminUserId&&rows.some(r=>String(r.id)===activeAdminUserId))
    const canRecoverFocus=fromRetry&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||table.contains(document.activeElement))
    if(focusReq){
     const openDlg=document.querySelector<HTMLDialogElement>('dialog[open]')
     if(openDlg){
-     openDlg.addEventListener('close',()=>{queueMicrotask(()=>{if(!signal?.aborted)restoreUserFocus(focusReq.uid,focusReq.action,true)})},{once:true})
+     openDlg.addEventListener('close',()=>{queueMicrotask(()=>{if(!signal?.aborted)restoreUserFocus(focusReq.uid,focusReq.action,true,true,focusReq.markCurrent)})},{once:true})
     }else{
-     queueMicrotask(()=>{if(!signal?.aborted)restoreUserFocus(focusReq.uid,focusReq.action,true)})
+     queueMicrotask(()=>{if(!signal?.aborted)restoreUserFocus(focusReq.uid,focusReq.action,true,true,focusReq.markCurrent)})
     }
-   }else if(activeAdminUserId&&!document.querySelector('dialog[open]')&&(document.activeElement===document.body||canRecoverFocus)){
+   }else if(pagerFocus&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||pager.contains(document.activeElement))){
+    const pagerBtn=pager.querySelector<HTMLElement>(`[data-pager-dir="${pagerFocus}"]:not(:disabled)`)
+     ||pager.querySelector<HTMLElement>('button:not(:disabled)')
+    if(pagerBtn)pagerBtn.focus({preventScroll:true})
+    else focusNeutralListControl(true)
+   }else if(hasActiveInRows&&!document.querySelector('dialog[open]')&&(document.activeElement===document.body||canRecoverFocus)){
     restoreUserFocus(activeAdminUserId,'summary',true)
    }else if(canRecoverFocus){
-    const target=table.querySelector<HTMLElement>('.userDetails > summary,button:not(:disabled)')||tabsRow.querySelector<HTMLElement>('[aria-pressed="true"]')||searchInput
-    target?.focus({preventScroll:true})
+    focusNeutralListControl(true)
    }
   }catch(e){
    if(signal?.aborted||ctrl.signal.aborted||gen!==reqGen)return
+   pendingPagerFocus=null
    const errEl=h('div','error',message(e))
    errEl.setAttribute('role','alert')
    const retryBtn=btn(retry,()=>void fetchPage(true,true),'outline')
