@@ -6,7 +6,7 @@ import {
   field, title, hint, img, t, lang, state, toast, fail, message, load, modal, size,
   appearance, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
   siteText, colors, normalizeLangCode, views, sections, adminPages,
-  clearVerifyReturn, savePostLogin, consumePostLogin, notifSync,
+  clearVerifyReturn, savePostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync,
   hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry,
   imeEvent, trackIme, entryLocation, stopMiniPlayers, type PageLang
 } from './ui'
@@ -368,13 +368,14 @@ export function mount(root:HTMLElement){
  const rawHash=location.hash.slice(1)
  const [rawPath,rawHashQuery='']=(rawHash||location.pathname).split('?')
  const paths=rawPath.replace(/^\//,'').split('/')
- let page=paths[0]||'files',arg='',scope='',localOnly=false
+ let page=paths[0]||'files',arg='',scope='',localOnly=false,rawReturnTo=''
  try{
   const qs=new URLSearchParams(rawHash?rawHashQuery:location.search)
   const searchQs=new URLSearchParams(location.search)
   if(page==='search')scope=decodeURIComponent(paths[2]||'')
   arg=decodeURIComponent(paths[1]||qs.get(page==='register'?'invite':'token')||'')
   localOnly=qs.get('local')==='1'||searchQs.get('local')==='1'
+  rawReturnTo=qs.get('returnTo')||qs.get('next')||searchQs.get('returnTo')||searchQs.get('next')||''
  }catch{}
  const challenge=document.querySelector<HTMLMetaElement>('meta[name=drive-challenge]')
  if(challenge||/^\/api\/v1\/auth\/(oauth2|oidc|wechat|wechat-in|qq|alipay)\/callback$/.test(location.pathname)){
@@ -391,7 +392,8 @@ export function mount(root:HTMLElement){
   await post('/login/totp',{...v,challengeId:result.challengeId});location.replace('/')
   },field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',input('code'),true))]
   if(result.oauthRegister){location.replace('/#/oauth-welcome');return []}
-  location.replace(result.provider?'/#/settings':'/')
+  const safeCbRet=result.returnTo?sanitizeInternalReturnRoute(String(result.returnTo)):''
+  location.replace(result.provider?'/#/settings':(safeCbRet?'/#/'+safeCbRet:'/'))
   return []
   }catch(e){return [hint(message(e)),link(back,'login')]}
   })
@@ -570,6 +572,13 @@ export function mount(root:HTMLElement){
   return
  }
  if(!state.user||page==='reset'||page==='invite'){
+ if(!state.user){
+  if(rawReturnTo){
+   savePostLogin(rawReturnTo)
+  }else if(rawPath&&!(page==='files'&&!arg)){
+   savePostLogin(rawPath)
+  }
+ }
  reconciledUploadUid=''
  notifSync.stop()
  root.replaceChildren(lazyMount(async s=>(await lazyChunk(()=>import('./auth'))).authScreen(page,arg,async()=>{
@@ -623,7 +632,10 @@ export function mount(root:HTMLElement){
    if(done&&state.user?.id===curUid)reconciledUploadUid=curUid
   }).catch(()=>{})
  }
- if(page==='admin'&&!Object.hasOwn(adminPages,arg))arg='dashboard'
+ if(page==='admin'){
+  if(state.user.role!=='admin'&&state.user.role!=='superadmin'){page='files';arg=''}
+  else if(!Object.hasOwn(adminPages,arg))arg='dashboard'
+ }
  if(['login','register','forgot','code','oauth-welcome'].includes(page))page='files'
  root.replaceChildren(shell(page,arg,signal,scope))
  }

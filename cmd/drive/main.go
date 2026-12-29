@@ -568,6 +568,8 @@ func serve(w http.ResponseWriter, r *http.Request) {
 				target = "/#/oauth-welcome"
 			} else if data.s("provider") != "" {
 				target = "/#/settings"
+			} else if safeRet := sanitizeInternalReturnPath(data.s("returnTo"), data.s("role") != "user"); safeRet != "" {
+				target = safeRet
 			}
 		}
 		http.Redirect(w, r, publicOrigin()+target, 303)

@@ -731,19 +731,44 @@ export function category(x:Entry){
  return 'other'
 }
 const verifyReturnKey='drive.verify.return',postLoginKey='drive.postLogin'
-const safeInternalRoute=(p:string)=>/^(settings|files|notifications|space|links|recent|favorites|trash|shared|uploads|verify)$/.test(p)?p:''
+const verifyReturnTopRe=/^(settings|files|notifications|space|links|recent|favorites|trash|shared|uploads|verify)$/
+export function sanitizeInternalReturnRoute(raw:string):string{
+ const s=String(raw||'').trim()
+ if(!s||s.length>512||/[\x00-\x1f\x7f\\]/.test(s))return ''
+ const low=s.toLowerCase()
+ if(low.startsWith('//')||low.includes('://')||/^[a-z][a-z0-9+.-]*:/i.test(s)||low.startsWith('%2f%2f')||low.startsWith('/%2f'))return ''
+ try{
+  const parsed=new URL(s,'https://drive.invalid')
+  if(parsed.origin!=='https://drive.invalid'||parsed.username||parsed.password)return ''
+ }catch{return ''}
+ let clean=s.split('?')[0]
+ if(clean.startsWith('/#/'))clean=clean.slice(3)
+ else if(clean.startsWith('#/'))clean=clean.slice(2)
+ else if(clean.startsWith('/'))clean=clean.slice(1)
+ else if(clean.startsWith('#'))clean=clean.slice(1)
+ clean=clean.replace(/\/+$/,'')
+ if(!clean||clean.startsWith('/')||clean.includes('//')||clean.includes(':'))return ''
+ const segs=clean.split('/')
+ if(segs.some(seg=>!seg||seg==='.'||seg==='..'||seg.includes('@')))return ''
+ if(segs.length===1&&verifyReturnTopRe.test(segs[0]))return segs[0]
+ if(segs.length===2&&segs[0]==='files')return `files/${segs[1]}`
+ if((segs.length===2||segs.length===3)&&segs[0]==='search')return segs.join('/')
+ if(segs.length===2&&segs[0]==='admin'&&Object.hasOwn(adminPages,segs[1]))return `admin/${segs[1]}`
+ return ''
+}
+const safeVerifyRoute=(p:string)=>verifyReturnTopRe.test(p)?p:''
 export function saveVerifyReturn(path='settings'){
- const safe=safeInternalRoute(path)||'settings'
+ const safe=safeVerifyRoute(path)||'settings'
  try{sessionStorage.setItem(verifyReturnKey,safe)}catch{}
 }
 export function readVerifyReturn(){
- try{return safeInternalRoute(sessionStorage.getItem(verifyReturnKey)||'')||'settings'}catch{return 'settings'}
+ try{return safeVerifyRoute(sessionStorage.getItem(verifyReturnKey)||'')||'settings'}catch{return 'settings'}
 }
 export function clearVerifyReturn(){
  try{sessionStorage.removeItem(verifyReturnKey)}catch{}
 }
 export function savePostLogin(path:string){
- const safe=safeInternalRoute(path)
+ const safe=sanitizeInternalReturnRoute(path)
  if(!safe)return
  try{sessionStorage.setItem(postLoginKey,safe)}catch{}
 }
@@ -751,7 +776,7 @@ export function consumePostLogin(){
  try{
   const raw=sessionStorage.getItem(postLoginKey)||''
   sessionStorage.removeItem(postLoginKey)
-  return safeInternalRoute(raw)
+  return sanitizeInternalReturnRoute(raw)
  }catch{return ''}
 }
 const setupDraftSlot='drive.setup.v1',setupOutcomeSlot='drive.setup.outcome.v1',setupProxyWarnSlot='drive.setup.proxy.v1'

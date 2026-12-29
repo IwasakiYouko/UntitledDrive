@@ -136,7 +136,8 @@ func (c *request) oauth(p []string) any {
 		}
 		state, verifier := id(), id()
 		proof := sha256.Sum256([]byte(verifier))
-		statePayload := seal(jsonStr(M{"key": key, "verifier": verifier, "invite": inviteTok}))
+		retTo := sanitizeInternalReturnPath(c.data.s("returnTo"), false)
+		statePayload := seal(jsonStr(M{"key": key, "verifier": verifier, "invite": inviteTok, "returnTo": retTo}))
 		c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'oauth2',$2,$3,now()+interval '5 minutes')", digest(state), bind, statePayload)
 		c.set("oauth", state, 300)
 		query := url.Values{"response_type": {"code"}, "client_id": {client}, "redirect_uri": {callback}, "state": {state}, "code_challenge": {codec.EncodeToString(proof[:])}, "code_challenge_method": {"S256"}}
@@ -155,7 +156,7 @@ func (c *request) oauth(p []string) any {
 	}
 	x := require(c.one("delete from challenges where digest=$1 and purpose='oauth2' and expires>now() returning subject,payload", digest(state)))
 	payload := unseal(x.s("payload"))
-	var verifier, inviteTok string
+	var verifier, inviteTok, retTo string
 	if strings.HasPrefix(payload, "{") {
 		pm, ok := decode([]byte(payload)).(map[string]any)
 		if !ok || M(pm).s("key") != key || M(pm).s("verifier") == "" {
@@ -163,6 +164,7 @@ func (c *request) oauth(p []string) any {
 		}
 		verifier = M(pm).s("verifier")
 		inviteTok = M(pm).s("invite")
+		retTo = sanitizeInternalReturnPath(M(pm).s("returnTo"), false)
 	} else {
 		if !strings.HasPrefix(payload, key) {
 			deny()
@@ -205,7 +207,13 @@ func (c *request) oauth(p []string) any {
 			}
 		}
 	}
-	return c.identity(protocol(), digest(key+subject), bind, inviteTok, nickname)
+	out := c.identity(protocol(), digest(key+subject), bind, inviteTok, nickname)
+	if retTo != "" {
+		if om, ok := out.(M); ok && !om.b("oauthRegister") && om.s("provider") == "" {
+			om["returnTo"] = retTo
+		}
+	}
+	return out
 }
 
 var oauthUsernamePattern = regexp.MustCompile(`^[\pL\pN_.-]{1,64}$`)

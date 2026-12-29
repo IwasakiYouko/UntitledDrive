@@ -318,7 +318,8 @@ func (c *request) vendorOAuth(k, op string, v vendor) any {
 			c.validateOAuthInviteStart(inviteTok)
 		}
 		state, nonce := id(), id()
-		statePayload := seal(jsonStr(M{"nonce": nonce, "invite": inviteTok}))
+		retTo := sanitizeInternalReturnPath(c.data.s("returnTo"), false)
+		statePayload := seal(jsonStr(M{"nonce": nonce, "invite": inviteTok, "returnTo": retTo}))
 		c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,$2,$3,$4,now()+interval '5 minutes')", digest(state), scope, bind, statePayload)
 		c.set("oauth", state, 300)
 		return M{"url": v.authorize(k, redirect, state, nonce)}
@@ -341,17 +342,25 @@ func (c *request) vendorOAuth(k, op string, v vendor) any {
 	c.set("oauth", "", -1)
 	nonce := x.s("payload")
 	inviteTok := ""
+	retTo := ""
 	if raw := unseal(x.s("payload")); strings.HasPrefix(raw, "{") {
 		if pm, ok := decode([]byte(raw)).(map[string]any); ok {
 			nonce = M(pm).s("nonce")
 			inviteTok = M(pm).s("invite")
+			retTo = sanitizeInternalReturnPath(M(pm).s("returnTo"), false)
 		}
 	}
 	label, subject := c.vendorSubject(v, k, code, redirect, nonce)
 	if label == "wechat-union" {
 		scope = "wechat-union"
 	}
-	return c.identity(label, digest(scope+subject), bind, inviteTok, "")
+	out := c.identity(label, digest(scope+subject), bind, inviteTok, "")
+	if retTo != "" {
+		if om, ok := out.(M); ok && !om.b("oauthRegister") && om.s("provider") == "" {
+			om["returnTo"] = retTo
+		}
+	}
+	return out
 }
 
 // A notification has its own signature, audience and replay check.

@@ -1107,6 +1107,80 @@ func (c *request) setupEnvReport(tok string) M {
 		"progress":        prog,
 	}
 }
+var allowedReturnTopRoutes = map[string]bool{
+	"files": true, "recent": true, "favorites": true, "shared": true,
+	"trash": true, "links": true, "space": true, "uploads": true,
+	"notifications": true, "settings": true, "verify": true,
+}
+
+var allowedReturnAdminRoutes = map[string]bool{
+	"dashboard": true, "users": true, "invites": true, "links": true,
+	"auth": true, "storage": true, "media": true, "site": true,
+	"pages": true, "backup": true, "audit": true, "jobs": true,
+	"access": true, "providers": true, "smtp": true, "captcha": true,
+	"performance": true, "hardware": true, "history": true, "nodes": true,
+}
+
+// sanitizeInternalReturnPath enforces AUTH-01.3 / IDP-05.3: only allowlisted
+// intra-site relative routes are accepted; external URLs, protocol-relative URLs,
+// non-HTTP schemes, control characters, path traversal, and auth-loop routes return "".
+func sanitizeInternalReturnPath(raw string, allowAdmin bool) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 512 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x1f || s[i] == 0x7f || s[i] == '\\' {
+			return ""
+		}
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "//") || strings.Contains(low, "://") ||
+		strings.HasPrefix(low, "javascript:") || strings.HasPrefix(low, "data:") || strings.HasPrefix(low, "vbscript:") ||
+		strings.HasPrefix(low, "%2f%2f") || strings.HasPrefix(low, "/%2f") {
+		return ""
+	}
+	if u, err := url.Parse(s); err != nil || u.Scheme != "" || u.Host != "" || u.User != nil {
+		return ""
+	}
+	if idx := strings.IndexByte(s, '?'); idx >= 0 {
+		s = s[:idx]
+	}
+	switch {
+	case strings.HasPrefix(s, "/#/"):
+		s = s[3:]
+	case strings.HasPrefix(s, "#/"):
+		s = s[2:]
+	case strings.HasPrefix(s, "/"):
+		s = s[1:]
+	case strings.HasPrefix(s, "#"):
+		s = s[1:]
+	}
+	s = strings.TrimSuffix(s, "/")
+	if s == "" || strings.HasPrefix(s, "/") || strings.Contains(s, "//") || strings.Contains(s, ":") {
+		return ""
+	}
+	segs := strings.Split(s, "/")
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "@") {
+			return ""
+		}
+	}
+	if len(segs) == 1 && allowedReturnTopRoutes[segs[0]] {
+		return "/#/" + segs[0]
+	}
+	if len(segs) == 2 && segs[0] == "files" {
+		return "/#/files/" + segs[1]
+	}
+	if (len(segs) == 2 || len(segs) == 3) && segs[0] == "search" {
+		return "/#/" + strings.Join(segs, "/")
+	}
+	if len(segs) == 2 && segs[0] == "admin" && allowAdmin && allowedReturnAdminRoutes[segs[1]] {
+		return "/#/admin/" + segs[1]
+	}
+	return ""
+}
+
 func (c *request) auth() any {
 	m := c.data
 	a := c.settings("auth")
@@ -1222,7 +1296,12 @@ func (c *request) auth() any {
 		if m.has("remember") {
 			remember = m.b("remember")
 		}
-		return c.startSessionWithRemember(u.s("id"), "password", false, remember)
+		res := c.startSessionWithRemember(u.s("id"), "password", false, remember)
+		if m.has("returnTo") && !res.has("challengeId") {
+			safeRet := sanitizeInternalReturnPath(m.s("returnTo"), res.s("role") != "user")
+			res["redirect"] = fallback(safeRet, "/#/files")
+		}
+		return res
 	case "POST /login/totp":
 		x := require(c.one("delete from challenges where digest=$1 and purpose='totp' and expires>now() returning subject,payload", digest(m.s("challengeId"))))
 		usedRecovery, remaining := c.second(x.s("subject"), m.s("code"))
