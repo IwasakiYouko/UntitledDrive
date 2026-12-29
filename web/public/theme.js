@@ -46,9 +46,10 @@
     }
     d.lang = normLang(lang) || driveAutoLang(cur && cur.fallbackLanguage)
     d.dataset.scheme = scheme === 'azure' ? 'azure' : 'sakura'
-    d.dataset.mode = ['light', 'dark', 'black'].includes(mode)
+    var effMode = ['light', 'dark', 'black'].includes(mode)
       ? mode
-      : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+      : (!mode && cur && ['light', 'dark', 'black'].includes(cur.defaultMode) ? cur.defaultMode : '')
+    d.dataset.mode = effMode || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
     dispatchEvent(new Event('themechange'))
   }
   window.driveAutoLang = driveAutoLang

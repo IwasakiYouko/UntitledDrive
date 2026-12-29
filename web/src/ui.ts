@@ -755,7 +755,7 @@ export const footer=(showCopyright=!state.user)=>{
 }
 export function syncTheme(){
  const fn=(window as any).driveTheme
- if(typeof fn==='function')fn({user:state.user?(state.user.preferences||{}):null,fallbackLanguage:String(state.site?.locale||'')})
+ if(typeof fn==='function')fn({user:state.user?(state.user.preferences||{}):null,fallbackLanguage:String(state.site?.locale||''),defaultMode:String(state.site?.theme||'')})
 }
 function autoLangLabel(){
  const fn=(window as any).driveAutoLang
@@ -825,11 +825,22 @@ export async function prefs(values:Data){
  }catch{}
  syncTheme()
 }
+export function customSchemeFallbackNotice():HTMLElement|null{
+ if(pref('scheme','sakura')!=='custom'||state.site.primary)return null
+ const el=h('p','envNotice wrap',t('管理员已停用站点配色，当前已改用全站默认配色（若日后重新启用，您原先的「站点配色」选择将自动恢复；您也可手动切换为樱粉或蔚蓝）。|Site color has been disabled by the administrator, so the site default scheme is active (your Site color preference will restore automatically if re-enabled, or you can manually pick Sakura or Azure).|サイト配色は管理者により無効化されたため、現在はサイト既定の配色を使用しています（再有効化時に元の設定が自動復元されます。桜色・青へ手動で切り替えることもできます）。'))
+ el.role='status'
+ return el
+}
 export function appearance(){
  const box=row()
+ const rawScheme=pref('scheme','sakura')
+ const customDisabled=rawScheme==='custom'&&!state.site.primary
+ const siteDefMode=['light','dark','black'].includes(String(state.site?.theme||''))?String(state.site.theme):'auto'
+ const rawMode=pref('mode','')
  for(const [k,opts] of Object.entries({language:{auto:autoLangLabel(),zh:'简体中文',en:'English',ja:'日本語'},scheme:{sakura:'樱粉|Sakura|桜色',azure:'蔚蓝|Azure|青',...(state.site.primary?{custom:'站点配色|Site color|サイト配色'}:{})},mode:{auto:'跟随系统|System|システム',light:'浅色|Light|ライト',dark:'深色|Dark|ダーク',black:'纯黑|Black|黒'}})){
- const e=select(k,opts,pref(k,Object.keys(opts)[0]));e.setAttribute('aria-label',t(prefAria[k]||k))
- e.onchange=()=>prefs({[k]:e.value}).catch(fail).finally(()=>{if(k==='language')state.refresh()})
+ const val=k==='scheme'?(customDisabled?'sakura':rawScheme):k==='mode'?(rawMode||siteDefMode):pref(k,Object.keys(opts)[0])
+ const e=select(k,opts,val);e.setAttribute('aria-label',t(prefAria[k]||k))
+ e.onchange=()=>prefs({[k]:e.value}).catch(fail).finally(()=>{if(k==='language'||(k==='scheme'&&customDisabled))state.refresh()})
  box.append(e)
  };return box
 }

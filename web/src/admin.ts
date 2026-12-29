@@ -4662,20 +4662,31 @@ export function admin(key:string,signal?:AbortSignal){
     const legalUpdates:string[]=root()&&Array.isArray(data.legalBuiltinUpdates)?data.legalBuiltinUpdates.map(String):[]
     const repoNotice=(root()&&data.repoSyncNotice&&typeof data.repoSyncNotice==='object'?data.repoSyncNotice:null) as Data|null
     let checklistDismissed=false
-    try{checklistDismissed=sessionStorage.getItem('drive.admin.checklist.hide')==='1'}catch{}
+    let drRiskDismissed=false
+    try{
+     checklistDismissed=sessionStorage.getItem('drive.admin.checklist.hide')==='1'
+     drRiskDismissed=sessionStorage.getItem('drive.admin.drRisk.hide')==='1'
+    }catch{}
     const showChecklist=!checklistDismissed&&Number(data.users||0)<=1&&Number(data.files||0)===0
     const nextAlertsSig=JSON.stringify([
-     data.backup,bs,data.lastBackup,proxyWarn,root()&&hasSetupOutcomeHint(),
+     data.backup,drRiskDismissed,bs,data.lastBackup,proxyWarn,root()&&hasSetupOutcomeHint(),
      troubled.map(p=>[p.id,p.name,p.unavailableReason,p.suspendedReason,p.effectiveStatus,p.failed]),
      data.risk?.locked||0,legalUpdates,repoNotice,showChecklist
     ])
     if(!dashLoaded||nextAlertsSig!==lastAlertsSig){
      lastAlertsSig=nextAlertsSig
      const banners:Child[]=[]
-     if(data.backup===false){
+     if(data.backup===false&&!drRiskDismissed){
       const risk=h('p','error snapAlert wrap',t('! 灾备备份未开启：误删或数据库损坏可能无法恢复，请尽快配置独立备份目录并开启定期备份。|! Disaster recovery backups are disabled: accidental deletion or database loss may be unrecoverable. Configure a separate backup directory and enable scheduled backups.|! 災害復旧バックアップが無効です。誤削除や障害時に復旧できない可能性があります。独立した保存先を設定し定期バックアップを有効にしてください。'))
       risk.role='alert'
-      banners.push(card(risk,root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
+      const riskCard=card(
+       risk,
+       row(
+        root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline'),
+        btn('收起|Dismiss|閉じる',()=>{try{sessionStorage.setItem('drive.admin.drRisk.hide','1')}catch{};lastAlertsSig='';dismissAlertCard(riskCard)},'outline')
+       )
+      )
+      banners.push(riskCard)
      }else if(data.backup===true&&bs){
       const latest=(bs.latest&&typeof bs.latest==='object'?bs.latest:null) as Data|null
       const latestMs=Date.parse(String(latest?.createdAt||''))

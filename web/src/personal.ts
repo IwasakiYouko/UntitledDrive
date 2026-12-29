@@ -5,7 +5,7 @@ import {api, post, patch, del, list, response, id, query, base, ApiError, type D
 import {
   h, div, row, card, btn, link, go, form, input, field, itemField,
   title, hint, t, lang, state, toast, fail, message, load, modal, ask, confirmAssetAction, copyStrict, facts,
-  size, date, appearance, userAvatar, safeAssetURL, labels, save, retry, remove, done, empty, back, refresh,
+  size, date, appearance, customSchemeFallbackNotice, userAvatar, safeAssetURL, labels, save, retry, remove, done, empty, back, refresh,
   views, sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin,
   notifyUnreadChanged, notifSync, lazyChunk, lazyMount, stopMiniPlayers, type NotifSyncMode, type Child
 } from './ui'
@@ -1745,7 +1745,7 @@ export function account(page:string,signal?:AbortSignal){
    tzSel.disabled=false
   }
  }
- box.append(card(appearance(),field('时区（IANA，跨设备同步）|Timezone (IANA, synced across devices)|タイムゾーン（IANA・端末間で同期）',tzSel),avatarBox,form(save,async v=>{await patch('/me',v);Object.assign(user,v);await refresh()},field(labels.displayName,displayNameEl,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),h('span','wrap',formatTermsConsent(user)),link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
+ box.append(card(appearance(),customSchemeFallbackNotice(),field('时区（IANA，跨设备同步）|Timezone (IANA, synced across devices)|タイムゾーン（IANA・端末間で同期）',tzSel),avatarBox,form(save,async v=>{await patch('/me',v);Object.assign(user,v);await refresh()},field(labels.displayName,displayNameEl,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),h('span','wrap',formatTermsConsent(user)),link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
  card(row(title(security),totpStatusBadge),totpPolicyNotice,totpInfo,totpButtons,passwordBlock),
  card(title(session),sessionsGeo,btn('退出其他设备|Sign out other devices|他の端末からログアウト',()=>kick('others')),sessions))
  if(user.role==='user'){

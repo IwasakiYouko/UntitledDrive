@@ -4,7 +4,7 @@ import {api, post, files, id, base, ApiError, type Data, type Entry, type User} 
 import {
   h, div, row, card, btn, link, go, form, input, select,
   field, title, hint, t, lang, state, toast, fail, message, load, modal, size,
-  appearance, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
+  appearance, customSchemeFallbackNotice, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
   announcementBanner, verifyEmailBanner, colors, normalizeLangCode, views, sections, adminPages,
   clearVerifyReturn, savePostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync,
   hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry,
@@ -238,14 +238,14 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
    search.focus()
   }
  },{signal})
- const userMenu=()=>modal(sections.settings,logo(),row(userAvatar(me,'avatarLg'),hint(me.displayName||me.username)),appearance(),link(sections.settings,'settings'),link(pages.about,'about'),manager&&link(management,'admin/dashboard'),btn(logout,async()=>{
+ const userMenu=()=>modal(sections.settings,logo(),row(userAvatar(me,'avatarLg'),hint(me.displayName||me.username)),appearance(),customSchemeFallbackNotice(),link(sections.settings,'settings'),link(pages.about,'about'),manager&&link(management,'admin/dashboard'),btn(logout,async()=>{
   await post('/logout')
   stopMiniPlayers()
   notifSync.broadcastLogout(uid)
   notifSync.stop()
   state.user=undefined
   clearVerifyReturn()
-  try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.postLogin')}catch{}
+  try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.postLogin');sessionStorage.removeItem('drive.admin.drRisk.hide')}catch{}
   location.replace('/')
  },'danger'))
  const bell=link('','notifications','icon bellBtn')
@@ -595,6 +595,7 @@ export function mount(root:HTMLElement){
      notifSync.stop()
      state.user=undefined
      clearVerifyReturn()
+     try{sessionStorage.removeItem('drive.admin.drRisk.hide')}catch{}
      ready=false
      route()
     },'primary'),
@@ -615,6 +616,7 @@ export function mount(root:HTMLElement){
  notifSync.stop()
  root.replaceChildren(lazyMount(async s=>(await lazyChunk(()=>import('./auth'))).authScreen(page,arg,async()=>{
  ready=false;state.user=undefined
+ try{sessionStorage.removeItem('drive.admin.drRisk.hide')}catch{}
  const dest=consumePostLogin()
  if(dest)go(dest)
  else if(['login','forgot','code','register','reset','invite'].includes(page))go('files')
@@ -648,7 +650,7 @@ export function mount(root:HTMLElement){
      notifSync.stop()
      state.user=undefined
      clearVerifyReturn()
-     try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.postLogin')}catch{}
+     try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.postLogin');sessionStorage.removeItem('drive.admin.drRisk.hide')}catch{}
      location.replace('/')
     },'outline')
    ),
@@ -684,7 +686,7 @@ export function mount(root:HTMLElement){
   stopMiniPlayers()
   document.querySelectorAll('.player,.tasks,.toast').forEach(el=>el.remove())
   state.user=undefined;clearVerifyReturn()
-  try{sessionStorage.removeItem('drive.notice')}catch{}
+  try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.admin.drRisk.hide')}catch{}
   syncTheme();ready=false;route()
  }
  let idleReloginOpen=false
