@@ -1160,9 +1160,44 @@ func (c *request) auth() any {
 		c.rows("update users set display_name=coalesce(nullif($2,''),display_name),preferences=preferences||$3::jsonb where id=$1", c.uid, m.s("displayName"), jsonStr(prefs))
 		return sanitizeSelfUser(c.user(c.uid))
 	case "POST /me/password":
-		c.checkPassword(m.s("password"))
-		c.resetPassword(c.uid, m.s("newPassword"))
-		c.set("drive", "", -1)
+		a := c.getAttempt(c.uid)
+		if time.Now().Before(a.next) {
+			fail(429, "locked", "密码验证暂时锁定，请稍后再试")
+		}
+		limit("password", 16)
+		curPwd := m.s("password")
+		newPwd := m.s("newPassword")
+		curRow := c.one("select password from users where id=$1", c.uid)
+		if curRow == nil || !verify(curPwd, curRow.s("password")) {
+			c.failedLogin(c.uid, c.uid)
+			fail(403, "invalid_password", "当前密码错误")
+		}
+		c.rows("delete from login_attempts where subject=$1", c.uid)
+		if newPwd == curPwd {
+			fail(400, "password_same", "新密码不能与当前密码相同")
+		}
+		u := c.user(c.uid)
+		hashed := password(newPwd, u)
+		hadTotpSetup := c.one("select 1 x from challenges where digest=$1 and purpose='totp-setup' and subject=$2 and expires>now()", totpSetupDigest(c.sid), c.uid) != nil
+		newSID := id()
+		newTok := id()
+		c.rows("update users set password=$2 where id=$1", c.uid, hashed)
+		inserted := c.one(`insert into sessions(id,digest,uid,agent,method,created,seen,renewed,expires)
+			select $1,$2,uid,agent,method,now(),now(),now(),expires from sessions where id=$3 and uid=$4 returning id`,
+			newSID, digest(newTok), c.sid, c.uid)
+		if inserted == nil {
+			fail(401, "unauthorized", "请重新登录")
+		}
+		c.rows("delete from sessions where uid=$1 and id<>$2", c.uid, newSID)
+		c.rows("delete from challenges where subject=$1", c.uid)
+		if hadTotpSetup {
+			c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'totp-setup',$2,'',now()+interval '7 days') on conflict(digest) do update set expires=excluded.expires", totpSetupDigest(newSID), c.uid)
+		}
+		c.set("drive", newTok, 604800)
+		c.sid = newSID
+		c.queueEvictOtherSessions(c.uid, newSID, "auth_changed")
+		c.audit("password-change", c.uid)
+		c.notify(c.uid, "账号密码已修改，其他登录设备已全部下线")
 		return nil
 	case "POST /reauth":
 		c.checkPassword(m.s("password"))
@@ -1406,7 +1441,10 @@ func (c *request) resetPassword(uid, p string) {
 	c.rows("update users set password=$2 where id=$1", uid, password(p, c.user(uid)))
 	c.rows("delete from sessions where uid=$1", uid)
 	c.rows("delete from challenges where subject=$1", uid)
-	c.queueEvictUser(uid, "session_revoked")
+	c.rows("delete from login_attempts where subject=$1", uid)
+	c.queueEvictUser(uid, "auth_changed")
+	c.audit("password-reset", uid)
+	c.notify(uid, "账号密码已重置，所有登录设备均已下线")
 }
 func totp(secret, code string) int64 {
 	limit("otp", 12)

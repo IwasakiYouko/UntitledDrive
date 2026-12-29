@@ -267,6 +267,10 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  }
  const authForm=form(reset?'重置密码|Reset password|再設定':name,async v=>{
  if(code)return finish(await post('/login/code',v))
+ if(reset){
+  if(v.password!==v.confirmPassword)throw Error(t('两次输入的新密码不一致|New passwords do not match|新しいパスワードが一致しません'))
+  delete v.confirmPassword
+ }
  if(token&&(register||reset))v[register?'invite':'token']=token
  if(register){
   formTouched=true
@@ -295,7 +299,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   }
   throw e
  }
- },register&&field(labels.username,user,true),!(reset&&token)&&field(labels.email,email,!register),!register&&!token&&row(itemField('code','text','',true),send),(reset||register)&&password(),consentNote,upcomingNote,termsBanner)
+ },register&&field(labels.username,user,true),!(reset&&token)&&field(labels.email,email,!register),!register&&!token&&row(itemField('code','text','',true),send),(reset||register)&&password(),reset&&field('确认新密码|Confirm new password|新しいパスワード（確認）',input('confirmPassword','password'),true),consentNote,upcomingNote,termsBanner)
  if(register){
   submitBtn=authForm.querySelector<HTMLButtonElement>('button[type="submit"],button:not([type])')
   syncSubmitDescribedBy()

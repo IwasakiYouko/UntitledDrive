@@ -1587,8 +1587,16 @@ export function account(page:string,signal?:AbortSignal){
    ?(policyRequired?disableLockedBtn:btn('关闭验证|Disable|無効化',()=>confirmDisableTotp(user),'danger'))
    :btn(policyRequired?'立即开启二次验证|Enable two-step verification|今すぐ二段階認証を有効化':'开启验证|Enable|有効化',()=>enroll(signal),'primary')
  )
+ const pwForm:HTMLFormElement=form('修改密码|Change password|パスワード変更',async v=>{
+  if(v.newPassword!==v.confirmPassword)throw Error(t('两次输入的新密码不一致|New passwords do not match|新しいパスワードが一致しません'))
+  if(v.newPassword===v.password)throw Error(t('新密码不能与当前密码相同|New password must differ from current password|新しいパスワードは現在のパスワードと異なるものを指定してください'))
+  await notifSync.withSessionRotation(()=>post('/me/password',{password:v.password,newPassword:v.newPassword}))
+  pwForm.reset()
+  toast(t('密码已修改，当前会话已刷新并保留，其他登录设备已全部下线。|Password changed. Your current session was refreshed and kept; all other devices were signed out.|パスワードを変更しました。現在のセッションは更新して維持され、他の端末はすべてログアウトしました。'))
+  await refresh()
+ },password(),field('新密码|New password|新しいパスワード',input('newPassword','password'),true),field('确认新密码|Confirm new password|新しいパスワード（確認）',input('confirmPassword','password'),true))
  box.append(card(appearance(),avatarBox,form(save,async v=>{await patch('/me',v);Object.assign(user,v);await refresh()},itemField('displayName','text',user.displayName||user.username,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),h('span','wrap',formatTermsConsent(user)),link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
- card(row(title(security),totpStatusBadge),totpPolicyNotice,totpInfo,totpButtons,form('修改密码|Change password|パスワード変更',async v=>{await post('/me/password',v);stopMiniPlayers();location.replace('/')},password(),field('新密码|New password|新しいパスワード',input('newPassword','password'),true))),
+ card(row(title(security),totpStatusBadge),totpPolicyNotice,totpInfo,totpButtons,hint('修改密码后，当前会话将换发新凭证并保持登录，其他设备的会话会全部下线。|Changing your password rotates your current session and signs out all other devices.|パスワード変更後、現在のセッションは新しい認証情報で維持され、他の端末はすべてログアウトします。'),pwForm),
  card(title(session),sessionsGeo,btn('退出其他设备|Sign out other devices|他の端末からログアウト',()=>kick('others')),sessions))
  if(user.role==='user'){
  const providers=div()

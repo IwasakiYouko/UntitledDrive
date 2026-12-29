@@ -2310,11 +2310,44 @@ function usersPanel(signal?:AbortSignal){
    if(canManage){
     const editBtn=btn(edit,()=>{markCurrentUser(uid);editUser(r,()=>{scheduleRestoreFocus(uid,'edit');return fetchPage(false)})},'outline')
     editBtn.dataset.userAction='edit'
+    const issueResetLink=()=>{
+     markCurrentUser(uid)
+     const reasonEl=h('textarea')
+     reasonEl.name='reason'
+     reasonEl.rows=3
+     reasonEl.maxLength=200
+     reasonEl.required=true
+     reasonEl.placeholder=t('例如：用户遗忘密码并核实身份后协助重设|e.g., User forgot password after identity verification|例：本人確認後のパスワード再設定支援')
+     const d:HTMLDialogElement=modal('签发密码重置链接|Issue password reset link|パスワードリセットリンクを発行',
+      userIdentityBar(r),
+      hint('签发一次性重置链接（15 分钟有效）；同一用户此前未使用的重置链接将立即失效，重置完成后会注销其全部设备会话并记入审计日志。|Issues a one-time reset link valid for 15 minutes. Any previous unused link for this user is invalidated; completing the reset signs out all devices and writes an audit record.|15分間有効な1回限りのリセットリンクを発行します。未使用の旧リンクは無効となり、再設定完了後に全端末がログアウトされ監査ログに記録されます。'),
+      form('签发重置链接|Issue reset link|リンクを発行',async v=>{
+       const reason=String(v.reason||'').trim()
+       if(!reason)throw Error(t('请填写签发原因|Please provide a reason|発行理由を入力してください'))
+       if([...reason].length>200)throw Error(t('签发原因不能超过 200 个字符|Reason cannot exceed 200 characters|発行理由は200文字以内で入力してください'))
+       const res=await post(item+'/reset',{reason}) as Data
+       d.close()
+       scheduleRestoreFocus(uid,'reset')
+       await fetchPage(false)
+       if(res?.url){
+        const linkURL=localURL(res.url)
+        const out:HTMLDialogElement=modal('密码重置链接已签发|Password reset link issued|パスワードリセットリンクを発行しました',
+         userIdentityBar(r),
+         hint('该链接 15 分钟内一次性有效，请通过安全渠道交付给用户。|This link is valid once for 15 minutes. Deliver it to the user via a trusted channel.|このリンクは15分間・1回限り有効です。安全な経路でユーザーにお渡しください。'),
+         h('p','wrap',linkURL),
+         row(btn('复制|Copy|コピー',()=>copy(linkURL),'primary'),btn(closeText,()=>out.close(),'outline'))
+        )
+       }
+      },field('签发原因（必填，≤200 字）|Reason (required, ≤200 chars)|発行理由（必須・200文字以内）',reasonEl,true))
+     )
+    }
+    const resetLinkBtn=btn('密码重置链接|Reset link|リセットリンク',issueResetLink)
+    resetLinkBtn.dataset.userAction='reset'
     bar.append(
      editBtn,
      command('解锁|Unlock|ロック解除','unlock'),
      command('下线|Sign out|ログアウト','revoke'),
-     command('密码重置链接|Reset link|リセットリンク','reset')
+     resetLinkBtn
     )
     if(r.hasAvatar){
      const clearAvatarBtn=btn('清除头像|Clear avatar|アバターを削除',()=>{
@@ -3006,7 +3039,35 @@ function records(key:string){
  bar.append(markWrap,btn('协议权限|Permissions|権限',()=>{markCurrentUser(uid);return openPermissions([r.id])}))
  }
  if(key==='users'&&state.user!.id!==r.id&&(root()||r.role==='user')){
- bar.append(btn(edit,()=>{markCurrentUser(uid);editUser(r)},'outline'),command('解锁|Unlock|ロック解除','unlock'),command('下线|Sign out|ログアウト','revoke'),command('密码重置链接|Reset link|リセットリンク','reset'))
+ bar.append(btn(edit,()=>{markCurrentUser(uid);editUser(r)},'outline'),command('解锁|Unlock|ロック解除','unlock'),command('下线|Sign out|ログアウト','revoke'),btn('密码重置链接|Reset link|リセットリンク',()=>{
+  markCurrentUser(uid)
+  const reasonEl=h('textarea')
+  reasonEl.name='reason'
+  reasonEl.rows=3
+  reasonEl.maxLength=200
+  reasonEl.required=true
+  const d:HTMLDialogElement=modal('签发密码重置链接|Issue password reset link|パスワードリセットリンクを発行',
+   userIdentityBar(r),
+   hint('签发一次性重置链接（15 分钟有效）；同一用户此前未使用的重置链接将立即失效。|Issues a one-time reset link valid for 15 minutes. Any previous unused link for this user is invalidated.|15分間有効な1回限りのリセットリンクを発行します。未使用の旧リンクは無効になります。'),
+   form('签发重置链接|Issue reset link|リンクを発行',async v=>{
+    const reason=String(v.reason||'').trim()
+    if(!reason)throw Error(t('请填写签发原因|Please provide a reason|発行理由を入力してください'))
+    if([...reason].length>200)throw Error(t('签发原因不能超过 200 个字符|Reason cannot exceed 200 characters|発行理由は200文字以内で入力してください'))
+    const res=await post(item+'/reset',{reason}) as Data
+    d.close()
+    await refresh()
+    if(res?.url){
+     const linkURL=localURL(res.url)
+     const out:HTMLDialogElement=modal('密码重置链接已签发|Password reset link issued|パスワードリセットリンクを発行しました',
+      userIdentityBar(r),
+      hint('该链接 15 分钟内一次性有效，请通过安全渠道交付给用户。|This link is valid once for 15 minutes. Deliver it to the user via a trusted channel.|このリンクは15分間・1回限り有効です。安全な経路でユーザーにお渡しください。'),
+      h('p','wrap',linkURL),
+      row(btn('复制|Copy|コピー',()=>copy(linkURL),'primary'),btn(closeText,()=>out.close(),'outline'))
+     )
+    }
+   },field('签发原因（必填，≤200 字）|Reason (required, ≤200 chars)|発行理由（必須・200文字以内）',reasonEl,true))
+  )
+ }))
  if(r.hasAvatar)bar.append(command('清除头像|Clear avatar|アバターを削除','avatar',()=>del(item+'/avatar')))
  if(root()&&r.totp)bar.append(command('清除二次验证|Reset 2FA|二段階認証を解除','clear-totp'))
  erase()

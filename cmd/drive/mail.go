@@ -307,7 +307,10 @@ func (c *request) mail() any {
 		c.proof("reset")
 	}
 	if c.path == "/reset" && m.s("token") != "" {
-		x := require(c.one("delete from challenges where digest=$1 and purpose='reset-token' and expires>now() returning subject", digest(m.s("token"))))
+		x := c.one("delete from challenges where digest=$1 and purpose='reset-token' and expires>now() returning subject", digest(m.s("token")))
+		if x == nil {
+			fail(410, "reset_link_expired", "重置链接已失效或已使用，请联系管理员重新签发")
+		}
 		c.resetPassword(x.s("subject"), m.s("password"))
 		return nil
 	}

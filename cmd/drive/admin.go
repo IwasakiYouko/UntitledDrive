@@ -1056,9 +1056,19 @@ func (c *request) manageUser(key, op string) any {
 			return nil
 		case "reset":
 			c.recent()
+			reason := strings.TrimSpace(m.s("reason"))
+			if utf8.RuneCountInString(reason) > 200 {
+				fail(400, "invalid", "签发原因不能超过 200 个字符")
+			}
 			t := id()
-			c.rows("insert into challenges(digest,purpose,subject,expires) values($1,'reset-token',$2,now()+interval '30 minutes')", digest(t), key)
-			return M{"token": t, "url": publicOrigin() + "/reset?token=" + t}
+			c.rows("delete from challenges where subject=$1 and purpose='reset-token'", key)
+			c.rows("insert into challenges(digest,purpose,subject,expires) values($1,'reset-token',$2,now()+interval '15 minutes')", digest(t), key)
+			summary := M{"expiresMinutes": 15}
+			if reason != "" {
+				summary["reason"] = reason
+			}
+			c.auditWith("password-reset-issue", key, "success", summary)
+			return M{"token": t, "url": publicOrigin() + "/reset?token=" + t, "expiresIn": 900}
 		case "clear-totp":
 			c.super()
 			c.recent()

@@ -50,6 +50,9 @@ export function actionToast(s:string,actionLabel:string,onAction:Action,ms=5000,
 const errors:Data={
  invalid:'请检查输入内容|Check the supplied values|入力内容を確認してください',
  password:'请使用 10 到 128 个字符的强密码。|Use a strong password of 10–128 characters.|10～128文字の強いパスワードを使用してください。',
+ invalid_password:'当前密码错误|Current password is incorrect|現在のパスワードが正しくありません',
+ password_same:'新密码不能与当前密码相同|New password must differ from current password|新しいパスワードは現在のパスワードと異なるものを指定してください',
+ reset_link_expired:'重置链接已失效或已使用，请联系管理员重新签发|This reset link has expired or was already used. Contact an administrator for a new one.|このリセットリンクは期限切れまたは使用済みです。管理者に再発行をご依頼ください。',
  credentials:'用户名或密码错误|Incorrect username or password|ユーザー名またはパスワードが違います',
  unauthorized:'请重新登录|Sign in again|再ログインしてください',
  forbidden:'没有操作权限|Access denied|操作権限がありません',
@@ -1000,6 +1003,9 @@ function createNotificationSync(){
     return
    }
    if(typeof fresh.unreadNotifications==='number')notifyUnreadChanged(expectedUid,fresh.unreadNotifications)
+   if(!es&&!pageHidden&&!pollTimer&&!reconnectTimer){
+    connectSSE()
+   }
   }catch(e){
    if(myGen!==syncGen||ctrl.signal.aborted)return
    if(e instanceof ApiError&&e.status===401){
@@ -1505,6 +1511,18 @@ function createNotificationSync(){
    connectSSE()
   },
   stop,
+  async withSessionRotation<T>(fn:()=>Promise<T>):Promise<T>{
+   const prevUid=activeUid
+   closeES()
+   clearTimers()
+   try{
+    return await fn()
+   }finally{
+    if(prevUid&&activeUid===prevUid&&state.user?.id===prevUid&&!pageHidden){
+     connectSSE()
+    }
+   }
+  },
   getMode():NotifSyncMode{return mode},
   noteListingCursor(uid:string,rawCursor:unknown,fromInitial=false){
    if(!uid||uid!==activeUid||state.user?.id!==uid)return
