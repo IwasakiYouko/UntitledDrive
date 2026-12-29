@@ -278,6 +278,8 @@ interface BatchMutationContext{
  isStaleView?:()=>boolean
  startMove?:()=>boolean
  endMove?:()=>void
+ startDelete?:()=>boolean
+ endDelete?:()=>void
 }
 function attachModalFocusReturn(d:HTMLDialogElement,opener?:HTMLElement|null,signal?:AbortSignal,fallbackFocus?:()=>void){
  if(!opener&&!fallbackFocus)return
@@ -749,11 +751,12 @@ function parseBatchReceipt(res:unknown,snapXs:Entry[]){
  const failedIds=[...failIdSet]
  const unaccounted=snapXs.filter(y=>!okSet.has(y.id)&&!failIdSet.has(y.id))
  const results:Data[]=[]
+ const seenResultIds=new Set<string>()
  for(const r of rawResults){
   if(r&&typeof r==='object'){
    const rec=r as Data
    const rid=typeof rec.id==='string'?rec.id:''
-   if(!rid||okSet.has(rid))results.push(rec)
+   if(rid&&okSet.has(rid)&&!seenResultIds.has(rid)){seenResultIds.add(rid);results.push(rec)}
   }
  }
  return {validProtocol:true,okIds,failed,failedIds,unaccounted,results}
@@ -1114,27 +1117,76 @@ function openActivity(x:Entry,opener?:HTMLElement|null,onCloseFallback?:()=>void
 }
 function trashMove(xs:Entry[],ctx?:BatchMutationContext):Promise<(()=>void)|null>{
  return (async()=>{
-  const batchItems=xs.map(y=>({
+  const snapXs=snapshotEntries(xs)
+  if(!snapXs.length)return null
+  if(ctx?.startDelete&&!ctx.startDelete())return null
+  const uncertainDeleteMsg=t('未收到服务器完整响应，无法确认哪些项目已移入回收站（未自动重试）；已触发刷新，请核实目录与回收站列表后再决定后续操作。|Did not receive a complete server response; it is uncertain which items were moved to trash (nothing will be re-sent automatically). A refresh has been triggered—verify the folder and Trash before taking further action.|サーバーから完全な応答を受信できなかったため、ゴミ箱へ移動できた項目を確認できません（自動再送は行いません）。一覧とゴミ箱を更新して確認してから次の操作をご判断ください。')
+  const batchItems=snapXs.map(y=>({
    id:y.id,
    expectedParentId:y.parentId||'',
    expectedName:y.name,
    expectedUpdatedAt:y.updatedAt||'',
    expectedVersionId:y.versionId||''
   }))
-  const res=await post<{succeeded?:string[];failed?:Data[];revokedLinks?:number;results?:Data[]}>('/files/batch',{action:'delete',items:batchItems,partial:true})
-  const okIds=Array.isArray(res.succeeded)?res.succeeded:[]
-  const okResults=Array.isArray(res.results)?res.results:[]
-  const failed=Array.isArray(res.failed)?res.failed:[]
-  const names=entryNameMap(xs)
+  let res:{succeeded?:string[];failed?:Data[];revokedLinks?:number;results?:Data[]}
+  try{
+   res=await post<{succeeded?:string[];failed?:Data[];revokedLinks?:number;results?:Data[]}>('/files/batch',{action:'delete',items:batchItems,partial:true})
+  }catch(e){
+   if(e instanceof ApiError&&e.status===401)return null
+   if(isUncertainCopyResponse(e)){
+    if(ctx)ctx.onRefresh(undefined,false)
+    else state.refresh()
+    notifySpaceAndFilesChanged()
+    toast(uncertainDeleteMsg,true)
+    return null
+   }
+   if(e instanceof ApiError&&e.status===503&&e.code==='readonly'){
+    if(ctx)ctx.onRefresh(undefined,false)
+    else state.refresh()
+    notifySpaceAndFilesChanged()
+    toast(t('服务器存储当前为只读状态，暂时无法移入回收站，请联系管理员处理。|Server storage is currently read-only and cannot move items to trash. Contact an administrator.|サーバーのストレージは現在読み取り専用のためゴミ箱へ移動できません。管理者へご連絡ください。'),true)
+    return null
+   }
+   if(e instanceof ApiError&&(e.status===403||e.status===404||e.status===409||e.status>=500)){
+    if(ctx)ctx.onRefresh(undefined,false)
+    else state.refresh()
+    notifySpaceAndFilesChanged()
+   }
+   toast(message(e),true)
+   return null
+  }finally{
+   ctx?.endDelete?.()
+  }
+  const parsed=parseBatchReceipt(res,snapXs)
+  const {validProtocol,okIds,failed,unaccounted,results:okResults}=parsed
+  if(!validProtocol||(okIds.length===0&&failed.length===0&&snapXs.length>0)){
+   if(ctx)ctx.onRefresh(undefined,false)
+   else state.refresh()
+   notifySpaceAndFilesChanged()
+   toast(uncertainDeleteMsg,true)
+   return null
+  }
+  const names=entryNameMap(snapXs)
   const revokedLinks=Number(res.revokedLinks||0)
-  if(ctx)ctx.onRefresh(okIds,failed.length===0)
+  const allClean=failed.length===0&&unaccounted.length===0
+  if(ctx)ctx.onRefresh(okIds,allClean)
   else state.refresh()
   notifySpaceAndFilesChanged()
   const l=lang()
-  const stale=Boolean(ctx?.signal.aborted)
+  const stale=Boolean(ctx?.signal.aborted||ctx?.isStaleView?.())
+  const failureModal=()=>showFileBatchFailures(remove,okIds.length,failed,names,ctx?.onFocusReturn,{signal:ctx?.signal,unconfirmed:unaccounted})
   if(!okIds.length){
+   if(unaccounted.length>0){
+    const msg=l==='en'
+     ?`Could not confirm moving ${unaccounted.length} item(s) to trash${failed.length?` (${failed.length} failed)`:''}; not retried automatically—verify the list.`
+     :l==='ja'
+      ?`${unaccounted.length} 件のゴミ箱移動結果を確認できませんでした${failed.length?`（${failed.length} 件失敗）`:''}（自動再送なし・一覧を確認してください）。`
+      :`有 ${unaccounted.length} 项移入回收站结果未知${failed.length?`（另有 ${failed.length} 项失败）`:''}，未自动重试，请核实列表。`
+    toast(msg,true)
+    return !stale?failureModal:null
+   }
    if(failed.length>1){
-    if(!stale)return ()=>showFileBatchFailures(remove,0,failed,names,ctx?.onFocusReturn)
+    if(!stale)return failureModal
     toast(l==='en'?`${failed.length} item(s) failed to move to trash.`:l==='ja'?`${failed.length} 件をゴミ箱へ移動できませんでした。`:`${failed.length} 项未能移入回收站。`,true)
     return null
    }
@@ -1150,35 +1202,78 @@ function trashMove(xs:Entry[],ctx?:BatchMutationContext):Promise<(()=>void)|null
    ?(anyModified
     ?(l==='en'?`Moved ${okIds.length} item(s) to trash; ${failed.length} skipped because they were renamed, moved, or updated elsewhere (undo restores succeeded items only).`:l==='ja'?`${okIds.length} 件をゴミ箱へ移動しました。${failed.length} 件は名前変更・移動・更新済みのためスキップされました（元に戻すは成功分のみ復元）。`:`已将 ${okIds.length} 项移入回收站，${failed.length} 项因已在其他位置改名、移动或更新而跳过（撤销仅恢复本次成功项）。`)
     :(l==='en'?`Moved ${okIds.length} item(s) to trash, ${failed.length} failed (undo restores succeeded items only).`:l==='ja'?`${okIds.length} 件をゴミ箱へ移動、${failed.length} 件失敗（元に戻すは成功分のみ復元）。`:`已将 ${okIds.length} 项移入回收站，${failed.length} 项失败（撤销仅恢复本次成功项）。`))
-   :(xs.length===1?(l==='en'?`Moved "${xs[0].name}" to trash.`:l==='ja'?`「${xs[0].name}」をゴミ箱へ移動しました。`:`已将「${xs[0].name}」移入回收站。`):(l==='en'?`Moved ${okIds.length} items to trash.`:l==='ja'?`${okIds.length} 件をゴミ箱へ移動しました。`:`已将 ${okIds.length} 项移入回收站。`))
+   :(snapXs.length===1&&!unaccounted.length?(l==='en'?`Moved "${snapXs[0].name}" to trash.`:l==='ja'?`「${snapXs[0].name}」をゴミ箱へ移動しました。`:`已将「${snapXs[0].name}」移入回收站。`):(l==='en'?`Moved ${okIds.length} item(s) to trash.`:l==='ja'?`${okIds.length} 件をゴミ箱へ移動しました。`:`已将 ${okIds.length} 项移入回收站。`))
+  if(unaccounted.length>0){
+   text+=l==='en'
+    ?` ${unaccounted.length} unconfirmed (not retried; undo restores confirmed items only).`
+    :l==='ja'
+     ?` ほかに ${unaccounted.length} 件は結果未確認です（自動再送なし・元に戻すは確認済み分のみ復元）。`
+     :` 另有 ${unaccounted.length} 项结果未知（未自动重试，撤销仅恢复本次已确认项）。`
+  }
   if(revokedLinks>0){
    text+=l==='en'?` ${revokedLinks} share link(s) revoked (undo will not restore links).`:l==='ja'?` 共有リンク ${revokedLinks} 件を失効しました（復元してもリンクは戻りません）。`:` 已撤销 ${revokedLinks} 个关联分享链接（撤销删除不会恢复链接）。`
   }
+  const resultById=new Map<string,Data>()
+  for(const r of okResults){
+   if(typeof r.id==='string'&&r.id)resultById.set(r.id,r)
+  }
+  let undoSubmitted=false
   actionToast(text,'撤销|Undo|元に戻す',async()=>{
-   const undoItems=okResults.length
-    ?okResults.map(r=>({
-      id:String(r.id||''),
-      expectedParentId:String(r.parentId||''),
-      expectedName:String(r.name||''),
-      expectedDeletedAt:String(r.deletedAt||''),
-      expectedVersionId:String(r.versionId||'')
-     }))
-    :okIds.map(idStr=>({id:idStr}))
-   const undoRes=await post<{succeeded?:string[];failed?:Data[]}>('/files/batch',{action:'restore',partial:true,undo:true,items:undoItems})
-   const restored=Array.isArray(undoRes.succeeded)?undoRes.succeeded:[]
-   const undoFailed=Array.isArray(undoRes.failed)?undoRes.failed:[]
-   if(ctx)ctx.onRefresh(restored,undoFailed.length===0)
+   if(undoSubmitted)return
+   undoSubmitted=true
+   const undoItems=okIds.map(idStr=>{
+    const r=resultById.get(idStr)
+    if(!r)return {id:idStr}
+    return {
+     id:idStr,
+     expectedParentId:String(r.parentId||''),
+     expectedName:String(r.name||''),
+     expectedDeletedAt:String(r.deletedAt||''),
+     expectedVersionId:String(r.versionId||'')
+    }
+   })
+   const undoSnapEntries:Entry[]=okIds.map(idStr=>({id:idStr,name:names.get(idStr)||idStr,kind:'file',size:0,updatedAt:''}))
+   const uncertainUndoMsg=t('未收到服务器完整响应，无法确认撤销删除是否已生效（未自动重试）；已触发刷新，请核实目录与回收站列表。|Did not receive a complete server response; it is uncertain whether Undo delete succeeded (not retried automatically). A refresh has been triggered—verify the folder and Trash.|サーバーから完全な応答を受信できなかったため、削除の取り消しが反映されたか確認できません（自動再送は行いません）。一覧とゴミ箱を更新して確認してください。')
+   let undoRes:{succeeded?:string[];failed?:Data[]}
+   try{
+    undoRes=await post<{succeeded?:string[];failed?:Data[]}>('/files/batch',{action:'restore',partial:true,undo:true,items:undoItems})
+   }catch(err){
+    if(err instanceof ApiError&&err.status===401)return
+    if(ctx)ctx.onRefresh(undefined,false)
+    else state.refresh()
+    notifySpaceAndFilesChanged()
+    toast(isUncertainCopyResponse(err)?uncertainUndoMsg:message(err),true)
+    return
+   }
+   const undoParsed=parseBatchReceipt(undoRes,undoSnapEntries)
+   const {validProtocol:undoValid,okIds:restored,failed:undoFailed,unaccounted:undoUnconfirmed}=undoParsed
+   if(!undoValid||(restored.length===0&&undoFailed.length===0&&undoSnapEntries.length>0)){
+    if(ctx)ctx.onRefresh(undefined,false)
+    else state.refresh()
+    notifySpaceAndFilesChanged()
+    toast(uncertainUndoMsg,true)
+    return
+   }
+   if(ctx)ctx.onRefresh(restored,undoFailed.length===0&&undoUnconfirmed.length===0)
    else state.refresh()
    notifySpaceAndFilesChanged()
-   if(!undoFailed.length){
+   if(!undoFailed.length&&!undoUnconfirmed.length){
     const msg=revokedLinks>0
      ?(l==='en'?`Restored ${restored.length} item(s). Previously revoked share links remain inactive.`:l==='ja'?`${restored.length} 件を復元しました。失効した共有リンクは自動復活しません。`:`已撤销删除并恢复 ${restored.length} 项；原分享链接已失效不会自动恢复。`)
      :(l==='en'?`Restored ${restored.length} item(s).`:l==='ja'?`${restored.length} 件を復元しました。`:`已撤销删除，共恢复 ${restored.length} 项。`)
     toast(msg)
+   }else if(!ctx?.signal.aborted&&!ctx?.isStaleView?.()&&!document.querySelector('dialog[open]')){
+    showFileBatchFailures('撤销删除结果|Undo delete results|削除取り消し結果',restored.length,undoFailed,names,ctx?.onFocusReturn,{signal:ctx?.signal,unconfirmed:undoUnconfirmed})
+   }else if(restored.length===0&&undoFailed.length===1&&!undoUnconfirmed.length){
+    toast(fileBatchFailureReason(undoFailed[0]),true)
    }else{
-    showFileBatchFailures('撤销删除结果|Undo delete results|削除取り消し結果',restored.length,undoFailed,names,ctx&&!ctx.signal.aborted?ctx.onFocusReturn:undefined)
+    toast(l==='en'
+     ?`Undo delete: ${restored.length} restored, ${undoFailed.length} failed${undoUnconfirmed.length?`, ${undoUnconfirmed.length} unconfirmed`:''}.`
+     :l==='ja'
+      ?`削除取り消し：復元 ${restored.length} 件、失敗 ${undoFailed.length} 件${undoUnconfirmed.length?`、未確認 ${undoUnconfirmed.length} 件`:''}。`
+      :`撤销删除：恢复 ${restored.length} 项，失败 ${undoFailed.length} 项${undoUnconfirmed.length?`，结果未知 ${undoUnconfirmed.length} 项`:''}。`,true)
    }
-  },5000,failed.length>0)
+  },5000,!allClean,()=>{if(!ctx?.signal.aborted&&!ctx?.isStaleView?.())ctx?.onFocusReturn?.()})
   return null
  })()
 }
@@ -1734,6 +1829,16 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   return true
  }
  const endMoveOp=()=>{moveOpInFlight=false}
+ let deleteOpInFlight=false
+ const startDeleteOp=()=>{
+  if(deleteOpInFlight){
+   toast(t('正在移入回收站，请等待当前操作完成。|Moving to trash is already in progress; wait for it to finish.|ゴミ箱への移動を実行中です。完了までお待ちください。'),true)
+   return false
+  }
+  deleteOpInFlight=true
+  return true
+ }
+ const endDeleteOp=()=>{deleteOpInFlight=false}
  const makeMutCtx=():BatchMutationContext=>{
   const snapSel=selGen,snapView=filterViewGen
   return {
@@ -1742,7 +1847,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    onFocusReturn:focusAfterListAction,
    isStaleView:()=>signal.aborted||!table.isConnected||selGen!==snapSel||filterViewGen!==snapView,
    startMove:startMoveOp,
-   endMove:endMoveOp
+   endMove:endMoveOp,
+   startDelete:startDeleteOp,
+   endDelete:endDeleteOp
   }
  }
  const runConfirmedBatchAction=(label:string,detailsText:string,run:(ctx:BatchMutationContext)=>Promise<(()=>void)|null>)=>{
@@ -1750,7 +1857,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   let openResult:(()=>void)|null=null
   ask(label,detailsText,async()=>{openResult=await run(ctx)},()=>{
    if(signal.aborted)return
-   if(openResult){const fn=openResult;openResult=null;fn()}
+   if(openResult&&!ctx.isStaleView?.()){const fn=openResult;openResult=null;fn()}
    else if(!ctx.isStaleView?.())focusAfterListAction()
   })
  }
@@ -1927,7 +2034,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      if(d.open)d.close()
      return
     }
-    if(isUncertainResponse(err)){
+    if(isUncertainCopyResponse(err)){
      ctx.onRefresh(undefined,false)
      notifySpaceAndFilesChanged()
      if(signal.aborted||!d.open){
@@ -2120,7 +2227,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      if(d.open)d.close()
      return
     }
-    if(isUncertainResponse(err)){
+    if(isUncertainCopyResponse(err)){
      ctx.onRefresh(undefined,false)
      notifySpaceAndFilesChanged()
      if(signal.aborted||!d.open){
@@ -2224,8 +2331,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  notifySpaceAndFilesChanged()
  }
  const danger=(s:string,k:string)=>btn(s,()=>{
-  if(k==='delete')runConfirmedBatchAction(s,source,ctx=>trashMove(xs,ctx))
-  else if(k==='purge')confirmTrashPurge(xs)
+  if(k==='delete'){
+   if(deleteOpInFlight){startDeleteOp();return}
+   const snapXs=snapshotEntries(xs)
+   if(!snapXs.length)return
+   runConfirmedBatchAction(s,describeEntries(snapXs),ctx=>trashMove(snapXs,ctx))
+  }else if(k==='purge')confirmTrashPurge(xs)
   else ask(s,source,()=>act(k))
  },'danger')
  if(trash)return [btn(restore,()=>confirmTrashRestore(xs)),...(xs.every(y=>!y.permission||y.permission==='owner')?[danger(purge,'purge')]:[])]
