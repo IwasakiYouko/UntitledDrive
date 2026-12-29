@@ -2600,3 +2600,155 @@ func TestPlaybackHLSAndDerivedStreamShortReadRangeAndAbort(t *testing.T) {
 		assertMediaSlotsIdle(tc.label)
 	}
 }
+
+func TestSubtitleAndZipEntryDirectOutputShortReadAndGuard(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	userCookie := seedUserSession(d, "subg-u", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	mkDir := callDrive("POST", "/api/v1/folders", userCookie, strings.NewReader(`{"parentId":"","name":"MediaSubDir"}`), jsonHdr)
+	if mkDir.Code != 200 && mkDir.Code != 201 {
+		t.Fatalf("mkdir MediaSubDir: %d %s", mkDir.Code, mkDir.Body.String())
+	}
+	dirID := decodeJSON(t, mkDir).s("id")
+
+	upload := func(parent, name string, data []byte) string {
+		t.Helper()
+		body, ct := multipartBody(t, parent, name, data)
+		up := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+		if up.Code != 200 && up.Code != 201 {
+			t.Fatalf("upload %s: %d %s", name, up.Code, up.Body.String())
+		}
+		return decodeJSON(t, up).s("id")
+	}
+
+	vidID := upload(dirID, "demo.mp4", []byte("synthetic-mp4"))
+	srtRaw := []byte("1\r\n00:00:01,000 --> 00:00:03,500\r\nHello subtitle guard\r\n\r\n")
+	subID := upload(dirID, "demo.srt", srtRaw)
+
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	entryData := []byte("zip-entry-content-with-exact-length")
+	ew, err := zw.Create("notes/hello.txt")
+	if err != nil {
+		t.Fatalf("zip create entry: %v", err)
+	}
+	if _, err := ew.Write(entryData); err != nil {
+		t.Fatalf("zip write entry: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	zipID := upload(dirID, "pack.zip", zipBuf.Bytes())
+
+	lkRec := callDrive("POST", "/api/v1/links", userCookie, strings.NewReader(jsonStr(M{"fileId": dirID})), jsonHdr)
+	if lkRec.Code != 200 && lkRec.Code != 201 {
+		t.Fatalf("create folder link: %d %s", lkRec.Code, lkRec.Body.String())
+	}
+	folderTok := decodeJSON(t, lkRec).s("token")
+
+	origHook := afterFileStreamOpen
+	t.Cleanup(func() { afterFileStreamOpen = origHook })
+
+	srv := httptest.NewServer(http.HandlerFunc(serve))
+	defer srv.Close()
+	t.Setenv("DRIVE_ORIGIN", srv.URL)
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
+	doReq := func(method, p, cookie string) (*http.Response, []byte, error) {
+		t.Helper()
+		req, err := http.NewRequest(method, srv.URL+p, nil)
+		if err != nil {
+			t.Fatalf("new req %s %s: %v", method, p, err)
+		}
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: "drive", Value: cookie})
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		data, rerr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, data, rerr
+	}
+
+	inSiteSub := "/api/v1/files/" + vidID + "/subtitle?subtitleId=" + url.QueryEscape(subID)
+	publicSub := "/api/v1/public/" + folderTok + "/subtitle?fileId=" + url.QueryEscape(vidID) + "&subtitleId=" + url.QueryEscape(subID)
+
+	// 1. Pre-header short read and same-size corruption on subtitle blob return 503 storage (both in-site and public).
+	for _, tc := range []struct {
+		label, path, cookie string
+		wrap                func(blobReader) blobReader
+	}{
+		{"in-site subtitle short read", inSiteSub, userCookie, func(s blobReader) blobReader { return &shortBlobReader{blobReader: s, remain: int64(len(srtRaw) / 2)} }},
+		{"public subtitle short read", publicSub, "", func(s blobReader) blobReader { return &shortBlobReader{blobReader: s, remain: int64(len(srtRaw) / 2)} }},
+		{"in-site subtitle same-size corruption", inSiteSub, userCookie, func(s blobReader) blobReader { return &corruptBlobReader{blobReader: s} }},
+		{"public subtitle same-size corruption", publicSub, "", func(s blobReader) blobReader { return &corruptBlobReader{blobReader: s} }},
+	} {
+		afterFileStreamOpen = func(fid string, src blobReader) blobReader {
+			if fid == subID {
+				return tc.wrap(src)
+			}
+			return src
+		}
+		resp, body, rerr := doReq("GET", tc.path, tc.cookie)
+		afterFileStreamOpen = nil
+		if rerr != nil || resp.StatusCode != 503 {
+			t.Fatalf("%s expected 503 storage, got resp=%v err=%v body=%s", tc.label, resp, rerr, string(body))
+		}
+	}
+
+	// 2. Healthy subtitle HEAD + GET return exact Content-Length & WebVTT, and public subtitle bills traffic + aborts on monthlyBytes cutoff.
+	var pubSubLen int64
+	for _, tc := range []struct {
+		label, path, cookie string
+		destLen             *int64
+	}{
+		{"in-site subtitle", inSiteSub, userCookie, nil},
+		{"public subtitle", publicSub, "", &pubSubLen},
+	} {
+		resp, body, err := doReq("GET", tc.path, tc.cookie)
+		if err != nil || resp.StatusCode != 200 || !strings.HasPrefix(string(body), "WEBVTT\n\n") || !strings.Contains(string(body), "Hello subtitle guard") {
+			t.Fatalf("%s GET expected 200 VTT, got resp=%v err=%v body=%q", tc.label, resp, err, string(body))
+		}
+		if resp.Header.Get("Content-Length") != strconv.Itoa(len(body)) {
+			t.Fatalf("%s GET expected CL=%d, got %q", tc.label, len(body), resp.Header.Get("Content-Length"))
+		}
+		if tc.destLen != nil {
+			*tc.destLen = int64(len(body))
+		}
+		hResp, hBody, hErr := doReq("HEAD", tc.path, tc.cookie)
+		if hErr != nil || hResp.StatusCode != 200 || hResp.Header.Get("Content-Length") != strconv.Itoa(len(body)) || len(hBody) != 0 {
+			t.Fatalf("%s HEAD expected 200 CL=%d empty body, got resp=%v len=%d err=%v", tc.label, len(body), hResp, len(hBody), hErr)
+		}
+	}
+
+	var usedTraffic int64
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		usedTraffic = d.one("select coalesce(sum(bytes),0) n from traffic where owner='subg-u'").n("n")
+		if usedTraffic >= pubSubLen || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if usedTraffic < pubSubLen {
+		t.Fatalf("public subtitle GET must bill traffic via c.guarded (got=%d want>=%d)", usedTraffic, pubSubLen)
+	}
+	d.rows(fmt.Sprintf(`update settings set vals=vals || '{"monthlyBytes":%d}'::jsonb where section='links'`, usedTraffic+5))
+	if resp, body, err := doReq("GET", publicSub, ""); err == nil {
+		t.Fatalf("public subtitle exceeding monthlyBytes must abort via guarded writer, got status=%d len=%d", resp.StatusCode, len(body))
+	}
+	d.rows(`update settings set vals=vals || '{"monthlyBytes":0}'::jsonb where section='links'`)
+
+	// 3. In-site ZIP entry direct download sets exact Content-Length and supports HEAD + GET cleanly.
+	zipEntryPath := "/api/v1/files/" + zipID + "/preview?entry=" + url.QueryEscape("notes/hello.txt")
+	zhResp, zhBody, zhErr := doReq("HEAD", zipEntryPath, userCookie)
+	if zhErr != nil || zhResp.StatusCode != 200 || zhResp.Header.Get("Content-Length") != strconv.Itoa(len(entryData)) || len(zhBody) != 0 {
+		t.Fatalf("ZIP entry HEAD expected 200 CL=%d empty body, got resp=%v len=%d err=%v", len(entryData), zhResp, len(zhBody), zhErr)
+	}
+	zgResp, zgBody, zgErr := doReq("GET", zipEntryPath, userCookie)
+	if zgErr != nil || zgResp.StatusCode != 200 || zgResp.Header.Get("Content-Length") != strconv.Itoa(len(entryData)) || !bytes.Equal(zgBody, entryData) {
+		t.Fatalf("ZIP entry GET expected 200 exact bytes, got resp=%v len=%d err=%v", zgResp, len(zgBody), zgErr)
+	}
+}

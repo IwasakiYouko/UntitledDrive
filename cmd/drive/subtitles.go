@@ -3,12 +3,15 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"io"
+	"log"
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -389,6 +392,9 @@ func convertSubtitleToVTT(raw []byte, format string) (string, string) {
 
 func (c *request) serveSubtitle(sub M, format string) any {
 	src := c.open(sub)
+	if afterFileStreamOpen != nil {
+		src = afterFileStreamOpen(sub.s("id"), src)
+	}
 	defer src.Close()
 	if src.Size() > maxSubtitleBytes {
 		fail(413, "too_large", "字幕文件超出 5 MiB 大小限制")
@@ -398,17 +404,19 @@ func (c *request) serveSubtitle(sub M, format string) any {
 	if int64(len(raw)) > maxSubtitleBytes {
 		fail(413, "too_large", "字幕文件超出 5 MiB 大小限制")
 	}
+	if int64(len(raw)) != src.Size() {
+		fail(503, "storage", "字幕文件读取不完整")
+	}
+	if expected := sub.s("hash"); expected != "" && fmt.Sprintf("%x", sha256.Sum256(raw)) != expected {
+		log.Printf("ALARM subtitle integrity mismatch request_id=%s", c.reqID)
+		fail(503, "storage", "字幕文件校验失败")
+	}
 	vtt, enc := convertSubtitleToVTT(raw, format)
+	payload := []byte(vtt)
 	c.w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
 	c.w.Header().Set("Content-Disposition", "inline")
 	c.w.Header().Set("X-Subtitle-Encoding", enc)
-	c.w.Header().Set("Content-Length", fmt.Sprintf("%d", len(vtt)))
-	c.after = func() {
-		if c.r.Method == "HEAD" {
-			c.w.WriteHeader(200)
-			return
-		}
-		_, _ = c.w.Write([]byte(vtt))
-	}
+	c.w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	c.after = func() { c.serveGuardedBytes(c.w, sub.s("id"), payload) }
 	return nil
 }

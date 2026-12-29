@@ -1484,9 +1484,13 @@ func (c *request) stream(f M, op string, public bool) any {
 				if len(data) > 64<<20 || (a.CompressedSize64 > 0 && uint64(len(data)) > 1<<20 && uint64(len(data))/a.CompressedSize64 > 100) {
 					bad()
 				}
+				if uint64(len(data)) != a.UncompressedSize64 {
+					fail(503, "storage", "压缩包条目读取不完整")
+				}
 				w.Header().Set("Content-Type", "application/octet-stream")
 				w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(a.Name)}))
-				c.after = func() { w.Write(data) }
+				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+				c.after = func() { c.serveGuardedBytes(w, f.s("id"), data) }
 				return nil
 			}
 		}
