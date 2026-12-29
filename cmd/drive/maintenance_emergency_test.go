@@ -40,7 +40,7 @@ func TestMaintenanceEmergencyCommands(t *testing.T) {
 	if r := callDrive("GET", "/api/v1/me", oidcCookie, nil, nil); r.Code != 401 {
 		t.Fatalf("safe-mode disabling providers must revoke non-local session, got %d", r.Code)
 	}
-	ch := callDrive("GET", "/api/v1/challenge?scene=login", "", nil, nil)
+	ch := callDrive("GET", "/api/v1/captcha?scene=login", "", nil, nil)
 	if ch.Code != 200 || decodeJSON(t, ch).n("bits") != 16 {
 		t.Fatalf("INS-09.2 built-in PoW challenge expected 200 bits=16 after safe-mode, got %d %s", ch.Code, ch.Body.String())
 	}
