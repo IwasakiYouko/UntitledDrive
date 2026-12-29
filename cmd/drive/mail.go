@@ -368,7 +368,7 @@ func (c *request) mail() any {
 	}
 	limit("mail", 20)
 	if purpose == "verify" && c.one("select id from users where id<>$1 and email<>'' and lower(email)=lower($2)", uid, email) != nil {
-		fail(409, "email_unavailable", "该邮箱不可用")
+		fail(409, "conflict", "该邮箱不可用")
 	}
 	if uid == "" || purpose == "login" && u.s("role") != "user" {
 		if c.path == "/email/send" {

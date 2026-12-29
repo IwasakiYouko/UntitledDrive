@@ -32,14 +32,14 @@ func TestEmailUniquenessAdminEditAndRecoveryResetLink(t *testing.T) {
 		t.Fatalf("lost oauth session must be active before unbind, got %d", r.Code)
 	}
 
-	// 1. ACC-06 & ACC-12: Self-service email send/verify rejects another user's email (even unverified!) with 409 email_unavailable.
+	// 1. ACC-06 & ACC-12: Self-service email send/verify rejects another user's email (even unverified!) with 409 conflict ("该邮箱不可用").
 	seedSceneProof(d, "email", "em-dup-send")
-	if r := callDrive("POST", "/api/v1/email/send", u1Tok, jsonPayload(M{"email": "TAKEN-UNV@example.test", "purpose": "verify", "nonce": "em-dup-send", "answer": "0"}), jsonHdr); r.Code != 409 || decodeJSON(t, r).s("code") != "email_unavailable" {
-		t.Fatalf("ACC-06 /email/send duplicate email expected 409 email_unavailable, got %d %s", r.Code, r.Body.String())
+	if r := callDrive("POST", "/api/v1/email/send", u1Tok, jsonPayload(M{"email": "TAKEN-UNV@example.test", "purpose": "verify", "nonce": "em-dup-send", "answer": "0"}), jsonHdr); r.Code != 409 || decodeJSON(t, r).s("code") != "conflict" {
+		t.Fatalf("ACC-06 /email/send duplicate email expected 409 conflict, got %d %s", r.Code, r.Body.String())
 	}
 	d.rows("insert into challenges(digest,purpose,subject,expires) values($1,'verify','u-em-1',now()+interval '10 minutes')", digest("verify:u-em-1:taken-unv@example.test:123456"))
-	if r := callDrive("POST", "/api/v1/email/verify", u1Tok, jsonPayload(M{"email": "taken-unv@example.test", "code": "123456"}), jsonHdr); r.Code != 409 || decodeJSON(t, r).s("code") != "email_unavailable" {
-		t.Fatalf("ACC-06 /email/verify duplicate email expected 409 email_unavailable, got %d %s", r.Code, r.Body.String())
+	if r := callDrive("POST", "/api/v1/email/verify", u1Tok, jsonPayload(M{"email": "taken-unv@example.test", "code": "123456"}), jsonHdr); r.Code != 409 || decodeJSON(t, r).s("code") != "conflict" {
+		t.Fatalf("ACC-06 /email/verify duplicate email expected 409 conflict, got %d %s", r.Code, r.Body.String())
 	}
 
 	// 2. ACC-12 L440: Admin editing another user's email requires CR-06 recent auth, checks uniqueness,
