@@ -371,7 +371,7 @@ type request struct {
 	*db
 	r                                  *http.Request
 	w                                  http.ResponseWriter
-	uid, sid, role, path, method, link, linkOwner string
+	uid, sid, role, path, method, reqID, link, linkOwner string
 	idleExpired                                   bool
 	idleMinutes                                   int64
 	data                                          M
@@ -406,18 +406,21 @@ var slots = make(chan struct{}, 16)
 func publicOrigin() string { return fallback(os.Getenv("DRIVE_ORIGIN"), origin) }
 func serve(w http.ResponseWriter, r *http.Request) {
 	reqStart := time.Now()
+	reqID := newRequestID()
 	mw := &metricsResponseWriter{ResponseWriter: w}
 	w = mw
-	defer func() {
-		recordHTTPMetric(r.URL.Path, mw.status, time.Since(reqStart))
-	}()
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox; frame-ancestors 'none'")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
-	c := &request{r: r, w: w, method: r.Method, path: strings.TrimPrefix(r.URL.Path, "/api/v1"), data: M{}, status: 200}
+	c := &request{r: r, w: w, method: r.Method, path: strings.TrimPrefix(r.URL.Path, "/api/v1"), reqID: reqID, data: M{}, status: 200}
+	defer func() {
+		dur := time.Since(reqStart)
+		recordHTTPMetric(r.URL.Path, mw.status, dur)
+		recordAppLog(r.Method, r.URL.Path, reqID, c.uid, mw.status, dur)
+	}()
 	defer func() {
 		for i := len(c.onExit) - 1; i >= 0; i-- {
 			c.onExit[i]()
@@ -430,7 +433,7 @@ func serve(w http.ResponseWriter, r *http.Request) {
 			}
 			var p problem
 			var extra M
-			var reqID string
+			var errReqID string
 			switch v := x.(type) {
 			case problem:
 				p = v
@@ -438,21 +441,15 @@ func serve(w http.ResponseWriter, r *http.Request) {
 				p = v.problem
 				extra = v.extra
 			default:
-				reqID = id()
-				if len(reqID) > 12 {
-					reqID = reqID[:12]
-				}
-				log.Printf("error request_id=%s type=%T", reqID, x)
+				errReqID = c.reqID
+				log.Printf("error request_id=%s type=%T", errReqID, x)
 				p = problem{500, "server", "服务器错误"}
 			}
-			if p.status >= 500 && reqID == "" {
-				reqID = id()
-				if len(reqID) > 12 {
-					reqID = reqID[:12]
-				}
+			if p.status >= 500 && errReqID == "" {
+				errReqID = c.reqID
 			}
-			if reqID != "" {
-				w.Header().Set("X-Request-Id", reqID)
+			if errReqID != "" {
+				w.Header().Set("X-Request-Id", errReqID)
 			}
 			w.Header().Del("Set-Cookie")
 			if p.code == "admin_idle_expired" {
@@ -468,8 +465,8 @@ func serve(w http.ResponseWriter, r *http.Request) {
 			w.Header().Del("Location")
 			w.WriteHeader(p.status)
 			body := M{"code": p.code, "message": p.msg}
-			if reqID != "" {
-				body["requestId"] = reqID
+			if errReqID != "" {
+				body["requestId"] = errReqID
 			}
 			for k, v := range extra {
 				body[k] = v
