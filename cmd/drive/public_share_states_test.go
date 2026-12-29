@@ -49,8 +49,8 @@ func TestPublicShareExpired410Missing404AndUnlockPersistence(t *testing.T) {
 		"password": "SharePassword123!",
 	}), jsonHdr))
 	pwTok := pwLink.s("token")
-	if locked := callDrive("GET", "/api/v1/public/"+pwTok, "", nil, nil); locked.Code != 401 || decodeJSON(t, locked).s("code") != "password_required" {
-		t.Fatalf("locked share expected 401 password_required, got %d %s", locked.Code, locked.Body.String())
+	if locked := callDrive("GET", "/api/v1/public/"+pwTok, "", nil, nil); locked.Code != 403 || decodeJSON(t, locked).s("code") != "password_required" {
+		t.Fatalf("locked share expected 403 password_required, got %d %s", locked.Code, locked.Body.String())
 	}
 	unlockRec := callDrive("POST", "/api/v1/public/"+pwTok+"/unlock", "", jsonPayload(M{"password": "SharePassword123!"}), jsonHdr)
 	if unlockRec.Code != 204 {
