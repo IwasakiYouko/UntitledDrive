@@ -8,40 +8,6 @@ export const limits:Record<string,[number,number]>={
  workers:[1,8],adminIdle:[10,120],minPasswordLength:[10,64],loginChallenge:[1,50],loginLock:[1,50],lockMinutes:[1,1440],maxVersions:[1,100],versionDays:[0,365],
  trashDays:[1,365],uploadDays:[1,30],packMiB:[1,16],defaultDays:[1,3650],maxDays:[1,3650],remindDays:[0,30],visitDays:[1,365],bundleMaxFiles:[1,9007199254740991],retentionDays:[90,1095],height:[144,2160],intervalHours:[1,168],retainDays:[1,365]
 }
-export const settingLabels={
- versionDays:'按天保留全部版本（天，0 关闭）|Retain all versions within N days (0 = off)|指定日数内の全バージョン保持（日・0 は無効）',
- uploadDays:'未完成上传最长保留天数|Upload session limit (days)|未完了アップロード保持日数',
- packMiB:'小文件打包阈值（MiB）|Small-file pack threshold (MiB)|小ファイル梱包しきい値（MiB）',
- intervalHours:'备份间隔（小时）|Backup interval (hours)|バックアップ間隔（時間）',
- retainDays:'保留天数|Retention (days)|保持日数',
- monthlyBytes:'按所有者月流量上限（0 不限）|Per-owner monthly traffic limit (0 = unlimited)|所有者ごとの月間転送量上限（0 は無制限）',
- bytesPerSecond:'全站单连接限速（0 不限）|Site-wide per-connection speed limit (0 = unlimited)|サイト全体の接続速度上限（0 は無制限）',
- blockHotlink:'阻止外站引用（白名单留空时仅允许本站来源）|Block hotlinks (same-origin only when whitelist is empty)|外部サイトからの参照を禁止（ホワイトリスト空欄時は自サイトのみ）',
- refererWhitelist:'公开链接 Referer 白名单（可选，每行一个来源）|Public link Referer whitelist (optional, one origin per line)|公開リンクの Referer ホワイトリスト（任意・1行1件）',
- visitDays:'访问记录保留天数|Visit log retention (days)|アクセス記録の保持日数',
- allowCreate:'允许创建分享链接（全站默认）|Allow creating share links (site default)|共有リンクの作成を許可（サイト既定）',
- bundleMaxFiles:'单次打包文件数上限（默认 100,000）|Max files per ZIP bundle (default 100,000)|1回のZIP梱包ファイル数上限（既定 100,000）',
- bundleMaxBytes:'单次打包总大小上限（十进制，默认 50 GB）|Max total size per ZIP bundle (decimal, default 50 GB)|1回のZIP梱包総サイズ上限（10進、既定 50 GB）',
- remindDays:'到期前站内提醒天数（0 关闭，出厂 1 天）|Expiry reminder lead time (days; 0 = off, default 1)|期限前リマインダー日数（0 で無効・既定 1 日）',
- roleExceptions:'按角色有效期例外|Role lifetime exceptions|権限別の有効期限例外',
- truncateIp:'截断访问 IP（IPv4 仅存前三段 / IPv6 仅存前 48 位）|Truncate visit IP (IPv4 /24, IPv6 /48)|アクセスIPを短縮保存（IPv4 /24・IPv6 /48）',
- loginChallenge:'触发验证的失败次数|Failures before challenge|認証が必要になる失敗回数',
- loginLock:'触发锁定的失败次数|Failures before lockout|ロックまでの失敗回数',
- lockMinutes:'锁定时长（分钟）|Lockout (minutes)|ロック時間（分）',
- requireUserTotp:'普通用户强制开启二次验证|Require two-step verification for standard users|一般ユーザーに二段階認証を必須にする',
- minPasswordLength:'密码最小长度（10–64 字符）|Minimum password length (10–64 chars)|パスワード最小文字数（10〜64文字）',
- emailReset:'允许通过已验证邮箱自助找回密码|Allow self-service password reset via verified email|確認済みメールによるパスワード再設定を許可',
- emailDomains:'公开注册允许的邮箱域名白名单（可选，每行一个域名）|Allowed email domains for public registration (optional, one per line)|公開登録で許可するメールドメイン（任意・1行1件）',
- oauthAutoRegister:'第三方首次登录自动建号|Auto-register on first third-party sign-in|初回外部ログイン時の自動アカウント作成',
- office:'将办公文档隔离转换为 PDF|Convert Office files to PDF in isolation|隔離環境で文書をPDFに変換',
- officeMaxBytes:'Office 在线预览大小上限（默认 100 MiB）|Office preview max file size (default 100 MiB)|Office プレビュー上限サイズ（既定 100 MiB）',
- height:'视频转码高度（像素）|Video height (pixels)|動画の高さ（ピクセル）',
- cacheBytes:'预览缓存总上限（兼容旧总限额）|Total preview cache cap (legacy overall limit)|プレビューキャッシュ総上限（旧総上限互換）',
- thumbnailCacheBytes:'缩略图缓存上限（默认 30 GB）|Thumbnail cache limit (default 30 GB)|サムネイルキャッシュ上限（既定 30 GB）',
- officeCacheBytes:'文档预览缓存上限（默认 30 GB）|Document preview cache limit (default 30 GB)|文書プレビューキャッシュ上限（既定 30 GB）',
- hlsCacheBytes:'HLS 与音视频播放缓存上限（默认 100 GB）|HLS & media playback cache limit (default 100 GB)|HLS・動画再生キャッシュ上限（既定 100 GB）',
- tmpCacheBytes:'处理临时目录 tmp/ 上限（默认 50 GB）|Temp workspace tmp/ limit (default 50 GB)|処理用一時領域 tmp/ 上限（既定 50 GB）'
-}
 export const maxRefererWhitelistEntries=200
 export function normalizeRefererOrigin(raw:string):string|null{
  const s=raw.trim()

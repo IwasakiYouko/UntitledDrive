@@ -9,13 +9,48 @@ import {
   validateDisplayNameInput, lazyChunk, lazyMount, type PageLang, type Child, type Action
 } from './ui'
 
-import {transfers,transfersLabel,verification,audit,adminVisits,backups,backupDirHint,backupSameDiskNotice,backupSeparationUnknownNotice,backupSeparateFsNotice,smtpPanel, checkPolicy, limits, settingLabels, parseRefererWhitelistText, parseEmailDomainsText} from './operations'
 export {adminPages}
+const transfersLabel='远端传输|Remote transfers|リモート転送'
 const openPermissions=(uids:string[],opts?:{subject?:HTMLElement;onDone?:()=>unknown;signal?:AbortSignal})=>lazyChunk(()=>import('./access')).then(m=>m.permissions(uids,opts))
+const openTransfers=(poolId='',opts?:{poolName?:string;signal?:AbortSignal})=>{void lazyChunk(()=>import('./operations')).then(m=>{if(!opts?.signal?.aborted)m.transfers(poolId,opts)}).catch(fail)}
 const root=()=>state.user?.role==='superadmin'
 const smtpEnabled=()=>typeof state.user?.emailVerificationAvailable==='boolean'?state.user.emailVerificationAvailable:Boolean(state.site.emailReset)
 const roles={user:'用户|User|ユーザー',admin:'管理员|Administrator|管理者',superadmin:'超级管理员|Super admin|最高管理者'}
-const policies:Data={...settingLabels,shareByName:'允许按用户名共享|Share by username|ユーザー名で共有',attack:'加强验证|Enhanced verification|認証を強化',mode:'验证方式|Method|認証方法',enabled:'启用|Enable|有効',approval:'注册需要审核|Require approval|承認制',adminIdle:'管理员闲置超时（分钟）|Admin idle timeout (min)|管理者タイムアウト（分）',defaultQuota:'默认配额|Default quota|既定容量',trashDays:'回收站保留天数|Trash retention (days)|ゴミ箱保持日数',maxVersions:'保留版本数|Version limit|バージョン数',workers:'并行任务数|Workers|並列数',defaultDays:'默认有效天数|Default lifetime (days)|有効日数',maxDays:'最大有效天数|Maximum lifetime (days)|最大日数',allowPermanent:'允许永久链接|Allow permanent links|無期限リンク',locale:'备用语言|Fallback language|代替言語',theme:'默认主题|Theme|テーマ',transcode:'转码|Transcoding|変換',welcome:'欢迎语|Welcome|挨拶',announcement:'公告|Announcement|お知らせ',copyright:'版权信息|Copyright|著作権',mascot:'显示看板娘|Show mascot|キャラクター表示'}
+const policies:Data={
+ versionDays:'按天保留全部版本（天，0 关闭）|Retain all versions within N days (0 = off)|指定日数内の全バージョン保持（日・0 は無効）',
+ uploadDays:'未完成上传最长保留天数|Upload session limit (days)|未完了アップロード保持日数',
+ packMiB:'小文件打包阈值（MiB）|Small-file pack threshold (MiB)|小ファイル梱包しきい値（MiB）',
+ intervalHours:'备份间隔（小时）|Backup interval (hours)|バックアップ間隔（時間）',
+ retainDays:'保留天数|Retention (days)|保持日数',
+ monthlyBytes:'按所有者月流量上限（0 不限）|Per-owner monthly traffic limit (0 = unlimited)|所有者ごとの月間転送量上限（0 は無制限）',
+ bytesPerSecond:'全站单连接限速（0 不限）|Site-wide per-connection speed limit (0 = unlimited)|サイト全体の接続速度上限（0 は無制限）',
+ blockHotlink:'阻止外站引用（白名单留空时仅允许本站来源）|Block hotlinks (same-origin only when whitelist is empty)|外部サイトからの参照を禁止（ホワイトリスト空欄時は自サイトのみ）',
+ refererWhitelist:'公开链接 Referer 白名单（可选，每行一个来源）|Public link Referer whitelist (optional, one origin per line)|公開リンクの Referer ホワイトリスト（任意・1行1件）',
+ visitDays:'访问记录保留天数|Visit log retention (days)|アクセス記録の保持日数',
+ allowCreate:'允许创建分享链接（全站默认）|Allow creating share links (site default)|共有リンクの作成を許可（サイト既定）',
+ bundleMaxFiles:'单次打包文件数上限（默认 100,000）|Max files per ZIP bundle (default 100,000)|1回のZIP梱包ファイル数上限（既定 100,000）',
+ bundleMaxBytes:'单次打包总大小上限（十进制，默认 50 GB）|Max total size per ZIP bundle (decimal, default 50 GB)|1回のZIP梱包総サイズ上限（10進、既定 50 GB）',
+ remindDays:'到期前站内提醒天数（0 关闭，出厂 1 天）|Expiry reminder lead time (days; 0 = off, default 1)|期限前リマインダー日数（0 で無効・既定 1 日）',
+ roleExceptions:'按角色有效期例外|Role lifetime exceptions|権限別の有効期限例外',
+ truncateIp:'截断访问 IP（IPv4 仅存前三段 /24，IPv6 仅存前 48 位 /48）|Truncate visit IP (IPv4 /24, IPv6 /48)|アクセスIPを短縮保存（IPv4 /24・IPv6 /48）',
+ loginChallenge:'触发验证的失败次数|Failures before challenge|認証が必要になる失敗回数',
+ loginLock:'触发锁定的失败次数|Failures before lockout|ロックまでの失敗回数',
+ lockMinutes:'锁定时长（分钟）|Lockout (minutes)|ロック時間（分）',
+ requireUserTotp:'普通用户强制开启二次验证|Require two-step verification for standard users|一般ユーザーに二段階認証を必須にする',
+ minPasswordLength:'密码最小长度（10–64 字符）|Minimum password length (10–64 chars)|パスワード最小文字数（10〜64文字）',
+ emailReset:'允许通过已验证邮箱自助找回密码|Allow self-service password reset via verified email|確認済みメールによるパスワード再設定を許可',
+ emailDomains:'公开注册允许的邮箱域名白名单（可选，每行一个域名）|Allowed email domains for public registration (optional, one per line)|公開登録で許可するメールドメイン（任意・1行1件）',
+ oauthAutoRegister:'第三方首次登录自动建号|Auto-register on first third-party sign-in|初回外部ログイン時の自動アカウント作成',
+ office:'将办公文档隔离转换为 PDF|Convert Office files to PDF in isolation|隔離環境で文書をPDFに変換',
+ officeMaxBytes:'Office 在线预览大小上限（默认 100 MiB）|Office preview max file size (default 100 MiB)|Office プレビュー上限サイズ（既定 100 MiB）',
+ height:'视频转码高度（像素）|Video height (pixels)|動画の高さ（ピクセル）',
+ cacheBytes:'预览缓存总上限（兼容旧总限额）|Total preview cache cap (legacy overall limit)|プレビューキャッシュ総上限（旧総上限互換）',
+ thumbnailCacheBytes:'缩略图缓存上限（默认 30 GB）|Thumbnail cache limit (default 30 GB)|サムネイルキャッシュ上限（既定 30 GB）',
+ officeCacheBytes:'文档预览缓存上限（默认 30 GB）|Document preview cache limit (default 30 GB)|文書プレビューキャッシュ上限（既定 30 GB）',
+ hlsCacheBytes:'HLS 与音视频播放缓存上限（默认 100 GB）|HLS & media playback cache limit (default 100 GB)|HLS・動画再生キャッシュ上限（既定 100 GB）',
+ tmpCacheBytes:'处理临时目录 tmp/ 上限（默认 50 GB）|Temp workspace tmp/ limit (default 50 GB)|処理用一時領域 tmp/ 上限（既定 50 GB）',
+ shareByName:'允许按用户名共享|Share by username|ユーザー名で共有',attack:'加强验证|Enhanced verification|認証を強化',mode:'验证方式|Method|認証方法',enabled:'启用|Enable|有効',approval:'注册需要审核|Require approval|承認制',adminIdle:'管理员闲置超时（分钟）|Admin idle timeout (min)|管理者タイムアウト（分）',defaultQuota:'默认配额|Default quota|既定容量',trashDays:'回收站保留天数|Trash retention (days)|ゴミ箱保持日数',maxVersions:'保留版本数|Version limit|バージョン数',workers:'并行任务数|Workers|並列数',defaultDays:'默认有效天数|Default lifetime (days)|有効日数',maxDays:'最大有效天数|Maximum lifetime (days)|最大日数',allowPermanent:'允许永久链接|Allow permanent links|無期限リンク',locale:'备用语言|Fallback language|代替言語',theme:'默认主题|Theme|テーマ',transcode:'转码|Transcoding|変換',welcome:'欢迎语|Welcome|挨拶',announcement:'公告|Announcement|お知らせ',copyright:'版权信息|Copyright|著作権',mascot:'显示看板娘|Show mascot|キャラクター表示'
+}
 type ByteUnit='B'|'KiB'|'MiB'|'GiB'|'TiB'|'KB'|'MB'|'GB'|'TB'
 const byteUnitFactors:Record<ByteUnit,bigint>={B:1n,KiB:1024n,MiB:1048576n,GiB:1073741824n,TiB:1099511627776n,KB:1000n,MB:1000000n,GB:1000000000n,TB:1000000000000n}
 const binaryUnitOrder:ByteUnit[]=['TiB','GiB','MiB','KiB','B']
@@ -666,7 +701,7 @@ function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
   const showTransfers=remFailed>0||remUnverified>0||otherFailed>0||isRemoteTarget
   if(root()&&(showTransfers||!compact)){
    box.append(row(
-    showTransfers&&btn(transfersLabel,()=>transfers(String(j.target||''),{poolName:dstLabel,signal}),'outline'),
+    showTransfers&&btn(transfersLabel,()=>openTransfers(String(j.target||''),{poolName:dstLabel,signal}),'outline'),
     !compact&&link('前往存储池处理目标|Open storage pools|ストレージプールへ','admin/pools','outline')
    ))
   }
@@ -845,7 +880,7 @@ function retireBlockerEntries(pool:Data,retire:Data,onNav?:()=>void,onRefresh?:(
    const text=l==='en'?`${total} remote transfer record(s) remain (queued ${qCnt}, failed ${fCnt}, synced ${dCnt}). Resolve failed/queued transfers and wait for confirmed remote deletion after references clear; no force-clear exists.`
     :l==='ja'?`リモート転送記録が ${total} 件残っています（待機 ${qCnt}・失敗 ${fCnt}・同期済 ${dCnt}）。失敗／待機を解消し、参照解除後の同期削除完了を待ってください（強制消込なし）。`
     :`仍有 ${total} 条远端转存记录（待传 ${qCnt}、失败 ${fCnt}、已同步 ${dCnt}）。请处理失败/在途传输，并待引用解除后经远端同步删除确认清空（无强制清账入口）。`
-   listOut.push({text,actions:[btn(transfersLabel,()=>transfers(String(pool.id||''),{poolName:String(pool.name||pool.id||''),signal}),'outline')]})
+   listOut.push({text,actions:[btn(transfersLabel,()=>openTransfers(String(pool.id||''),{poolName:String(pool.name||pool.id||''),signal}),'outline')]})
   }else if(code==='packed_staging'){
    const n=Number(retire.packedStaging||0)
    listOut.push({
@@ -1229,13 +1264,20 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  const box=div()
  const path='/admin/settings/'+key
  void load(box,async()=>{
- const res=await api(path,'GET',undefined,signal)
+ if(key==='access'){
+  const res=await api(path,'GET',undefined,signal)
+  if(signal?.aborted)return []
+  const {version,values}=res
+  const accMod=await lazyChunk(()=>import('./access'))
+  if(signal?.aborted)return []
+  return [accMod.accessPolicy(values,version,signal)]
+ }
+ const [res,opsMod]=await Promise.all([api(path,'GET',undefined,signal),lazyChunk(()=>import('./operations'))])
  if(signal?.aborted)return []
  const {version,values}=res
  const bs=(key==='backup'&&res.backupStatus&&typeof res.backupStatus==='object'?res.backupStatus:null) as Data|null
  const offSt=(key==='media'&&res.officeStatus&&typeof res.officeStatus==='object'?res.officeStatus:null) as Data|null
  const label=key==='backup'?'灾备|Recovery|災害復旧':adminPages[key]
- if(key==='access')return [(await lazyChunk(()=>import('./access'))).accessPolicy(values,version,signal)]
  if(!root()&&key!=='site')return [...(offSt?[officeStatusCard(offSt)]:[]),card(title(label),facts(values))]
  const siteEditableSet=key==='site'
   ?new Set<string>(Array.isArray(res.editableKeys)?res.editableKeys.map(String):(root()?['siteName','mascot','welcome','announcement','announcementEnabled','announcementLevel','announcementScope','announcementStart','announcementEnd','copyright','background','primary','locale','theme']:['siteName','mascot','welcome','announcement','announcementEnabled','announcementLevel','announcementScope','announcementStart','announcementEnd','copyright','background','primary']))
@@ -1284,20 +1326,20 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
   }
   if(bs&&bs.dirReady===false){
    if(values.enabled===true){
-    const dirAlert=h('p','error snapAlert wrap',t('! 定期备份已开启，但独立备份目录当前不可用：|! Scheduled backups are enabled, but the backup directory is unavailable: |! 定期バックアップは有効ですがバックアップ先が利用できません：')+backupDirHint(String(bs.dirCode||'')))
+    const dirAlert=h('p','error snapAlert wrap',t('! 定期备份已开启，但独立备份目录当前不可用：|! Scheduled backups are enabled, but the backup directory is unavailable: |! 定期バックアップは有効ですがバックアップ先が利用できません：')+opsMod.backupDirHint(String(bs.dirCode||'')))
     dirAlert.role='alert'
     topNotices.push(dirAlert)
    }else{
-    const dirWarn=h('p','envNotice wrap',backupDirHint(String(bs.dirCode||'')))
+    const dirWarn=h('p','envNotice wrap',opsMod.backupDirHint(String(bs.dirCode||'')))
     topNotices.push(dirWarn)
    }
   }else if(bs&&bs.sameDisk===true){
-   topNotices.push(h('p','envNotice wrap',backupSameDiskNotice(bs)))
+   topNotices.push(h('p','envNotice wrap',opsMod.backupSameDiskNotice(bs)))
   }
   if(bs&&bs.dirReady===true&&(bs.sameDiskUnknown===true||bs.dirCode==='stat_failed')){
-   topNotices.push(h('p','envNotice wrap',backupSeparationUnknownNotice(bs)))
+   topNotices.push(h('p','envNotice wrap',opsMod.backupSeparationUnknownNotice(bs)))
   }else if(bs&&bs.dirReady===true&&bs.sameDisk!==true&&bs.dirCode==='separate_fs'){
-   topNotices.push(hint(backupSeparateFsNotice()))
+   topNotices.push(hint(opsMod.backupSeparateFsNotice()))
   }
   if(values.enabled===true&&bs){
    const latest=(bs.latest&&typeof bs.latest==='object'?bs.latest:null) as Data|null
@@ -1325,7 +1367,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
   }
  }
  const controls:Child[]=[]
- const captcha=key==='captcha'?await verification(values.routes,signal):undefined
+ const captcha=key==='captcha'?await opsMod.verification(values.routes,signal):undefined
  if(signal?.aborted)return []
  if(captcha)controls.push(
   captcha.routesBox,
@@ -1444,7 +1486,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  if(key==='site'&&k==='siteName'&&el instanceof HTMLInputElement){siteNameEl=el}
  if(key==='site'&&k==='mascot'&&el instanceof HTMLInputElement)mascotEl=el
  if(key==='site'&&k==='locale'&&el instanceof HTMLSelectElement)localeEl=el
- if(limits[k]&&el instanceof HTMLInputElement){el.min=String(limits[k][0]);el.max=String(limits[k][1])}
+ if(opsMod.limits[k]&&el instanceof HTMLInputElement){el.min=String(opsMod.limits[k][0]);el.max=String(opsMod.limits[k][1])}
  if(key==='backup'&&k==='enabled'&&bs&&bs.dirReady===false&&values.enabled!==true&&el instanceof HTMLInputElement)el.disabled=true
  if(key==='auth'&&k==='emailReset'&&!authSmtpEnabled&&el instanceof HTMLInputElement)el.disabled=true
  if(key==='site'&&(k==='siteName'||k==='mascot')){
@@ -1630,7 +1672,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
   delete v._refererWhitelistText
   shortenExisting=!!shortenExistingEl?.checked
   if(refererWhitelistEl){
-   v.refererWhitelist=parseRefererWhitelistText(refererWhitelistEl.value)
+   v.refererWhitelist=opsMod.parseRefererWhitelistText(refererWhitelistEl.value)
   }
   const nextRoleEx:Data={}
   for(const rk of ['admin','superadmin'] as const){
@@ -1650,7 +1692,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  if(key==='auth'){
   delete v._emailDomainsText
   if(emailDomainsEl){
-   v.emailDomains=parseEmailDomainsText(emailDomainsEl.value)
+   v.emailDomains=opsMod.parseEmailDomainsText(emailDomainsEl.value)
   }
   if(!authSmtpEnabled){
    v.emailReset=values.emailReset!==undefined?Boolean(values.emailReset):true
@@ -1661,7 +1703,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
   v[bk]=r.changed&&r.value!==null?r.value:(values[bk]??data[bk])
  }
  captcha?.apply(v)
- checkPolicy(key,v)
+ opsMod.checkPolicy(key,v)
  if(brandEditor)Object.assign(v,brandEditor.read())
  if(siteEditableSet){
   for(const pk of Object.keys(v)){
@@ -3875,7 +3917,7 @@ function nodeEnrollments(signal?:AbortSignal){
 }
 function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void>)=>void){
  const path='/admin/jobs',box=div(),ops=row()
- if(root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>transfers('',{signal})))
+ if(root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>openTransfers('',{signal})))
  const filter=input('q','search')
  filter.placeholder=t('筛选|Filter|絞り込み')
  filter.setAttribute('aria-label',t('筛选后台任务|Filter background jobs|バックグラウンドタスクを絞り込み'))
@@ -4191,7 +4233,7 @@ function records(key:string,signal?:AbortSignal){
  if(key==='pools'&&root()){
   poolRefreshBtn=btn('刷新|Refresh|更新',()=>{if(!confirmLeaveIfUnsaved())return;pendingPoolFocus='refresh';state.refresh()},'outline')
   poolRefreshBtn.dataset.poolAction='refresh'
-  ops.append(poolRefreshBtn,link(adminPages.jobs,'admin/jobs','outline'),btn(transfersLabel,()=>transfers('',{signal}),'outline'),btn(nodeLabel,()=>nodeEnrollments(signal),'outline'),btn(add,()=>editPool(undefined,signal),'primary'),btn('驱动|Drivers|ドライバー',async()=>{
+  ops.append(poolRefreshBtn,link(adminPages.jobs,'admin/jobs','outline'),btn(transfersLabel,()=>openTransfers('',{signal}),'outline'),btn(nodeLabel,()=>nodeEnrollments(signal),'outline'),btn(add,()=>editPool(undefined,signal),'primary'),btn('驱动|Drivers|ドライバー',async()=>{
    if(signal?.aborted)return
    const drivers=await list('/admin/drivers',signal)
    if(signal?.aborted)return
@@ -4202,7 +4244,7 @@ function records(key:string,signal?:AbortSignal){
    d.append(row(btn(closeText,()=>d.close(),'end outline')))
   },'outline'))
  }
- if(key==='jobs'&&root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>transfers('',{signal})))
+ if(key==='jobs'&&root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>openTransfers('',{signal})))
  void load(box,async()=>{
  let payload:Data|null=null
  let poolJobs:Data[]=[]
@@ -4291,7 +4333,7 @@ function records(key:string,signal?:AbortSignal){
  }
  if(key==='pools'&&root()){
  const poolLabel=String(r.name||r.id)
- const poolTransferBtn=btn(transfersLabel,()=>transfers(String(r.id||''),{poolName:poolLabel,signal}),'outline')
+ const poolTransferBtn=btn(transfersLabel,()=>openTransfers(String(r.id||''),{poolName:poolLabel,signal}),'outline')
  poolTransferBtn.setAttribute('aria-label',`${t(transfersLabel)}：${poolLabel}`)
  const poolEditBtn=btn(edit,()=>editPool(r,signal),'outline')
  poolEditBtn.setAttribute('aria-label',`${t(edit)}：${poolLabel}`)
@@ -5965,6 +6007,14 @@ export function admin(key:string,signal?:AbortSignal){
      data.risk?.locked||0,data.risk?.credentialAbuse24h||0,jobBacklog,legalUpdates,repoNotice,showChecklist
     ])
     if(!dashLoaded||nextAlertsSig!==lastAlertsSig){
+     const needBackupHints=data.backup===true&&bs&&(bs.dirReady===false||bs.sameDisk===true||(bs.dirReady===true&&(bs.sameDiskUnknown===true||bs.dirCode==='stat_failed')))
+     let opsHints:Pick<typeof import('./operations'),'backupDirHint'|'backupSameDiskNotice'|'backupSeparationUnknownNotice'>|null=null
+     if(needBackupHints){
+      try{
+       opsHints=await lazyChunk(()=>import('./operations'))
+       if(signal?.aborted||ctrl.signal.aborted||mySeq!==dashSeq)return
+      }catch{}
+     }
      lastAlertsSig=nextAlertsSig
      const banners:Child[]=[]
      if(data.backup===false&&!drRiskDismissed){
@@ -5984,7 +6034,7 @@ export function admin(key:string,signal?:AbortSignal){
       const lastMs=Date.parse(String(data.lastBackup?.created||''))
       const latestFailed=latest?.status==='failed'&&(!data.lastBackup||!Number.isFinite(latestMs)||!Number.isFinite(lastMs)||latestMs>=lastMs)
       if(bs.dirReady===false){
-       const dirAlert=h('p','error snapAlert wrap',t('! 定期备份已开启，但独立备份目录当前不可用：|! Scheduled backups are enabled, but the backup directory is unavailable: |! 定期バックアップは有効ですがバックアップ先が利用できません：')+backupDirHint(String(bs.dirCode||'')))
+       const dirAlert=h('p','error snapAlert wrap',t('! 定期备份已开启，但独立备份目录当前不可用：|! Scheduled backups are enabled, but the backup directory is unavailable: |! 定期バックアップは有効ですがバックアップ先が利用できません：')+(opsHints?opsHints.backupDirHint(String(bs.dirCode||'')):t('请前往「存储与灾备」查看详情。|Open Storage and recovery for details.|「ストレージと復旧」で詳細を確認してください。')))
        dirAlert.role='alert'
        banners.push(card(dirAlert,root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
       }
@@ -6000,10 +6050,10 @@ export function admin(key:string,signal?:AbortSignal){
        banners.push(card(h('p','envNotice wrap',notice),root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline')))
       }
       if(bs.sameDisk===true){
-       banners.push(card(h('p','envNotice wrap',backupSameDiskNotice(bs))))
+       banners.push(card(h('p','envNotice wrap',opsHints?opsHints.backupSameDiskNotice(bs):t('! 备份目录与程序或存储池位于同一文件系统，请前往「存储与灾备」查看详情。|! Backup directory shares a filesystem with state or a pool; open Storage and recovery for details.|! バックアップ先が同一ファイルシステムにあります。「ストレージと復旧」で詳細を確認してください。'))))
       }
       if(bs.dirReady===true&&(bs.sameDiskUnknown===true||bs.dirCode==='stat_failed')){
-       banners.push(card(h('p','envNotice wrap',backupSeparationUnknownNotice(bs))))
+       banners.push(card(h('p','envNotice wrap',opsHints?opsHints.backupSeparationUnknownNotice(bs):t('! 备份分盘状态未确认，请前往「存储与灾备」并在宿主机核实挂载。|! Backup filesystem separation is unconfirmed; open Storage and recovery and verify host mounts.|! バックアップの分離状態が未確認です。「ストレージと復旧」とホスト側マウントを確認してください。'))))
       }
      }
      if(proxyWarn){
@@ -6048,7 +6098,7 @@ export function admin(key:string,signal?:AbortSignal){
           return t(adminPages.auth)+'：'+t(labels.registration)+' '+t(d.values.registration?'开启|On|有効':'关闭|Off|無効')+' · '+t(policies.approval)+' '+t(d.values.approval?'是|Yes|はい':'否|No|いいえ')
          }
          if(!d.values.enabled)return t(adminPages.storage)+'：'+t('暂不开启定期备份|Scheduled backups off|定期バックアップ無効')
-         return t(adminPages.storage)+'：'+t('开启定期备份|Scheduled backups on|定期バックアップ有効')+' · '+t(settingLabels.intervalHours)+' '+String(d.values.intervalHours)+' · '+t(settingLabels.retainDays)+' '+String(d.values.retainDays)
+         return t(adminPages.storage)+'：'+t('开启定期备份|Scheduled backups on|定期バックアップ有効')+' · '+t(policies.intervalHours)+' '+String(d.values.intervalHours)+' · '+t(policies.retainDays)+' '+String(d.values.retainDays)
         }
         const alertBox=h('p','error snapAlert wrap',t('! 检测到安装向导所选设置尚未全部生效（系统已完成安装，无需重复创建管理员）：|! Some choices from the setup wizard are not applied yet (setup is complete; no duplicate admin needed): |! セットアップウィザードで選んだ設定の一部が未適用です（セットアップ自体は完了済み）：'))
         alertBox.role='alert'
@@ -6203,13 +6253,13 @@ export function admin(key:string,signal?:AbortSignal){
   void loadDashboard(false)
  }
  }
- if(key==='audit')main.append(audit(signal))
+ if(key==='audit')main.append(lazyMount(async s=>(await lazyChunk(()=>import('./operations'))).audit(s),signal))
  if(key==='users')main.append(usersPanel(signal))
  if(key==='history')main.append(historyPanel(signal))
  if(key==='jobs')main.append(jobsRecords(signal,fn=>{refreshView=fn}))
  if(['links','pools','invites'].includes(key))main.append(records(key,signal))
  if(key==='pools')main.append(poolRulesAndGroupsCard(signal))
- if(key==='links')main.append(adminVisits(signal))
+ if(key==='links')main.append(lazyMount(async s=>(await lazyChunk(()=>import('./operations'))).adminVisits(s),signal))
  if(key==='site')main.append(lazyMount(async s=>(await lazyChunk(()=>import('./pages'))).siteLogoCard(root(),s),signal))
  let mediaCacheRefresh:(()=>void)|undefined
  if(key==='media'){
@@ -6218,13 +6268,13 @@ export function admin(key:string,signal?:AbortSignal){
   main.append(mc.el)
  }
  if(['auth','storage','media','performance','captcha','site','providers','smtp','access'].includes(key)||key==='links'&&root())main.append(settings(key,key==='media'?mediaCacheRefresh:undefined,signal))
- if(key==='storage')main.append(link(adminPages.pools,'admin/pools','outline'),settings('backup',undefined,signal),backups(signal))
+ if(key==='storage')main.append(link(adminPages.pools,'admin/pools','outline'),settings('backup',undefined,signal),lazyMount(async s=>(await lazyChunk(()=>import('./operations'))).backups(s),signal))
  if(key==='site'){
  main.append(lazyMount(async ()=>(await lazyChunk(()=>import('./proxy'))).proxyDiagnostics('/admin/diagnose',undefined,saveProxyWarn,signal),signal))
  main.append(officialRepoCards(signal))
  main.append(link(adminPages.pages,'admin/pages','outline'))
  }
  if(key==='pages')main.append(publishing(signal))
- if(key==='smtp')main.append(smtpPanel(signal))
+ if(key==='smtp')main.append(lazyMount(async s=>(await lazyChunk(()=>import('./operations'))).smtpPanel(s),signal))
  return main
 }
