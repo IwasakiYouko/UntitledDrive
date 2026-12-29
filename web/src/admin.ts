@@ -6823,8 +6823,10 @@ export function admin(key:string,signal?:AbortSignal){
  if(key==='dashboard')main.append(dashLive,alerts)
  main.append(stats)
  if(key==='performance')main.append(hwHost)
- const formatQueueWait=(sec:number)=>{
-  if(!Number.isFinite(sec)||sec<=0)return '—'
+ const optDashInt=(v:unknown):number|null=>finiteNonNeg(v)?v:null
+ const fmtDashInt=(v:number|null)=>v===null?t(unknownCap):String(v)
+ const formatQueueWait=(sec:number|null,allowZero=false)=>{
+  if(sec===null||!Number.isFinite(sec)||sec<0||(!allowZero&&sec===0))return '—'
   const s=Math.floor(sec)
   if(s<60)return lang()==='en'?`${s}s`:lang()==='ja'?`${s}秒`:`${s} 秒`
   const mins=Math.floor(s/60)
@@ -6832,59 +6834,128 @@ export function admin(key:string,signal?:AbortSignal){
   const hrs=Math.floor(mins/60),rem=mins%60
   return lang()==='en'?`${hrs}h ${rem}m`:lang()==='ja'?`${hrs}時間${rem}分`:`${hrs} 小时 ${rem} 分钟`
  }
- const formatJobMs=(ms:number)=>{
-  if(!Number.isFinite(ms)||ms<=0)return '—'
+ const formatJobMs=(ms:number|null,samples:'yes'|'no'|'unknown')=>{
+  if(ms===null)return t(unknownCap)
+  if(ms===0){
+   if(samples==='no')return '—'
+   if(samples==='unknown')return t(unknownCap)
+  }
   if(ms<1000)return `${Math.round(ms)} ms`
   return `${(ms/1000).toFixed(1)} s`
  }
+ const jobQueueUnavailableCard=()=>{
+  const note=h('p','envNotice wrap',t('任务队列统计暂不可用（缺少或格式异常的统计字段），未按 0 或空闲显示；请刷新核实。|Job queue summary is unavailable (missing or malformed fields) and is not shown as 0 or idle. Refresh to verify.|タスクキュー統計が取得できません（欠落または形式不正のため 0 や待機なしとは表示しません）。更新して確認してください。'))
+  note.setAttribute('role','status')
+  return card(
+   row(h('strong','',t('任务队列|Job queue|タスクキュー')),h('span','stateTag unknown',t('统计暂不可用|Stats unavailable|統計取得不可'))),
+   note,
+   row(link('查看与筛选后台任务|View & filter jobs|タスク一覧・絞り込み','admin/jobs','outline'))
+  )
+ }
  const jobQueueCard=(summary:Data)=>{
-  const q=Number(summary.queued||0),run=Number(summary.running||0),s24=Number(summary.succeeded24h||0),f24=Number(summary.failed24h||0)
-  const oldestSec=Number(summary.oldestQueuedSeconds||0)
-  const backlog=summary.backlogAlert===true||oldestSec>1800
-  const byKind:Data[]=Array.isArray(summary.byKind)?summary.byKind:[]
+  const q=optDashInt(summary.queued),run=optDashInt(summary.running),s24=optDashInt(summary.succeeded24h),f24=optDashInt(summary.failed24h)
+  const oldestSec=optDashInt(summary.oldestQueuedSeconds)
+  const hasBacklogFlag=typeof summary.backlogAlert==='boolean'
+  const backlog=summary.backlogAlert===true||(oldestSec!==null&&oldestSec>1800)
+  const hasByKind=Array.isArray(summary.byKind)
+  const rawByKind:unknown[]=hasByKind?summary.byKind:[]
+  const byKind:Data[]=rawByKind.filter(isPlainObj)
+  const badByKindCount=rawByKind.length-byKind.length
+  let hasMissingStats=q===null||run===null||s24===null||f24===null||oldestSec===null||!hasBacklogFlag||!hasByKind||badByKindCount>0
+  const kindRows:Child[]=!hasByKind
+   ?[hint(t('按类型任务统计暂不可用（缺少 byKind 字段），未按无记录处理。|Per-kind job stats are unavailable (missing byKind field) and are not treated as empty.|種別ごとのタスク統計が取得できません（byKind 欠落のため履歴なしとはみなしません）。'))]
+   :byKind.length
+    ?byKind.map(k=>{
+      const kindId=typeof k.kind==='string'?k.kind.trim():''
+      const kq=optDashInt(k.queued),kr=optDashInt(k.running),ks=optDashInt(k.succeeded24h),kf=optDashInt(k.failed24h)
+      const kAvg=optDashInt(k.avgMs24h),kP95=optDashInt(k.p95Ms24h),kOld=optDashInt(k.oldestQueuedSeconds)
+      if(!kindId||kq===null||kr===null||ks===null||kf===null||kAvg===null||kP95===null||kOld===null)hasMissingStats=true
+      const sampleState:'yes'|'no'|'unknown'=(ks!==null&&ks>0)||(kf!==null&&kf>0)
+       ?'yes'
+       :(ks===0&&kf===0?'no':'unknown')
+      const kindCtrl=kindId
+       ?btn(statusName(kindId)||kindId,()=>{
+         try{sessionStorage.setItem('drive.admin.jobs.kind',kindId)}catch{}
+         go('admin/jobs')
+        },'outline')
+       :h('span','stateTag unknown',t('未知类型|Unknown kind|不明な種別'))
+      const kOldPart=kOld===null
+       ?' · '+t('最老|oldest|最長')+' '+t(unknownCap)
+       :(kOld>0
+        ?' · '+t('最老|oldest|最長')+' '+formatQueueWait(kOld,true)
+        :(kq!==null&&kq>0?' · '+t('最老|oldest|最長')+' '+formatQueueWait(0,true):''))
+      return row(
+       kindCtrl,
+       hint(`${t('排队|Queued|待機')} ${fmtDashInt(kq)} · ${t('运行|Running|実行')} ${fmtDashInt(kr)} · ${t('24h|24h|24h')} ${fmtDashInt(ks)}/${fmtDashInt(kf)} · ${t('均值/p95|avg/p95|平均/p95')} ${formatJobMs(kAvg,sampleState)}/${formatJobMs(kP95,sampleState)}${kOldPart}`)
+      )
+     })
+    :(badByKindCount>0?[]:[hint(t('暂无后台任务记录|No background jobs recorded yet|バックグラウンドタスク履歴はありません'))])
   const headTag=backlog
    ?h('span','stateTag bad',t('! 排队积压 >30 分钟|! Queue backlog >30 min|! 待機遅延 30分超'))
-   :q>0||run>0
-    ?h('span','stateTag',`${t('排队|Queued|待機')} ${q} · ${t('运行|Running|実行')} ${run}`)
-    :h('span','stateTag unknown',t('队列空闲|Queue idle|待機なし'))
+   :(q!==null&&q>0)||(run!==null&&run>0)
+    ?h('span','stateTag',`${t('排队|Queued|待機')} ${fmtDashInt(q)} · ${t('运行|Running|実行')} ${fmtDashInt(run)}`)
+    :(q===0&&run===0&&!hasMissingStats
+     ?h('span','stateTag unknown',t('队列空闲|Queue idle|待機なし'))
+     :h('span','stateTag unknown',t('统计暂不可用|Stats unavailable|統計取得不可')))
+  const oldestTxt=oldestSec===null
+   ?t(unknownCap)
+   :(oldestSec>0
+    ?formatQueueWait(oldestSec,true)
+    :(q===0?'—':(q!==null&&q>0?formatQueueWait(0,true):t(unknownCap))))
   const totals=hint(
-   `${t('排队中|Queued|待機中')} ${q} · ${t('进行中|Running|実行中')} ${run} · ${t('24h 成功/失败|24h done/failed|24時間 成功/失敗')} ${s24}/${f24} · ${t('最老排队|Oldest queued|最長待機')} ${q>0?formatQueueWait(oldestSec):'—'}`
+   `${t('排队中|Queued|待機中')} ${fmtDashInt(q)} · ${t('进行中|Running|実行中')} ${fmtDashInt(run)} · ${t('24h 成功/失败|24h done/failed|24時間 成功/失敗')} ${fmtDashInt(s24)}/${fmtDashInt(f24)} · ${t('最老排队|Oldest queued|最長待機')} ${oldestTxt}`
   )
-  const kindRows=byKind.length
-   ?byKind.map(k=>{
-     const kindId=String(k.kind||'')
-     const kq=Number(k.queued||0),kr=Number(k.running||0),ks=Number(k.succeeded24h||0),kf=Number(k.failed24h||0)
-     const kAvg=Number(k.avgMs24h||0),kP95=Number(k.p95Ms24h||0),kOld=Number(k.oldestQueuedSeconds||0)
-     const openKindBtn=btn(statusName(kindId)||kindId,()=>{
-      try{sessionStorage.setItem('drive.admin.jobs.kind',kindId)}catch{}
-      go('admin/jobs')
-     },'outline')
-     return row(
-      openKindBtn,
-      hint(`${t('排队|Queued|待機')} ${kq} · ${t('运行|Running|実行')} ${kr} · ${t('24h|24h|24h')} ${ks}/${kf} · ${t('均值/p95|avg/p95|平均/p95')} ${formatJobMs(kAvg)}/${formatJobMs(kP95)}${kq>0?' · '+t('最老|oldest|最長')+' '+formatQueueWait(kOld):''}`)
-     )
-    })
-   :[hint(t('暂无后台任务记录|No background jobs recorded yet|バックグラウンドタスク履歴はありません'))]
+  const missBadge=hasMissingStats&&(backlog||(q!==null&&q>0)||(run!==null&&run>0))
+   ?h('span','stateTag unknown',t('部分统计暂不可用|Partial stats unavailable|一部統計取得不可'))
+   :null
+  const missNote=hasMissingStats?(()=>{
+   const p=h('p','envNotice wrap',t('部分任务队列统计字段缺失或格式异常，已如实显示为「未知」（不会按 0 或空闲处理）；请刷新核实。|Some job queue fields are missing or invalid and are shown as Unknown (never treated as 0 or idle). Refresh to verify.|一部のタスクキュー統計が欠落または不正なため「不明」と表示しています（0 や待機なしとはみなしません）。更新して確認してください。'))
+   p.setAttribute('role','status')
+   return p
+  })():null
   return card(
-   row(h('strong','',t('任务队列|Job queue|タスクキュー')),headTag),
+   row(h('strong','',t('任务队列|Job queue|タスクキュー')),headTag,missBadge),
    totals,
+   missNote,
    ...kindRows,
    row(link('查看与筛选后台任务|View & filter jobs|タスク一覧・絞り込み','admin/jobs','outline'))
   )
  }
- const securityEventsCard=(risk:Data)=>{
-  const locked=Number(risk.locked||0)
-  const failed24=Number(risk.failedLogins24h||0)
-  const locks24=Number(risk.locks24h||0)
-  const abuse24=Number(risk.credentialAbuse24h||0)
-  const tag=abuse24>0
-   ?h('span','stateTag bad',t('! 存在撞库告警|! Credential stuffing alert|! 不正試行アラート'))
-   :locked>0||locks24>0
-    ?h('span','stateTag warn',t('存在登录锁定|Login lockouts active|ログインロックあり'))
-    :h('span','stateTag unknown',t('24h 无异常锁定|No 24h lockouts|24時間ロックなし'))
+ const securityEventsUnavailableCard=()=>{
+  const note=h('p','envNotice wrap',t('安全事件统计暂不可用（缺少或格式异常的统计字段），未按 0 或无异常显示；请刷新核实。|Security event summary is unavailable (missing or malformed fields) and is not shown as 0 or clear. Refresh to verify.|セキュリティイベント統計が取得できません（欠落または形式不正のため 0 や異常なしとは表示しません）。更新して確認してください。'))
+  note.setAttribute('role','status')
   return card(
-   row(h('strong','',t('安全事件（近 24 小时）|Security events (24h)|セキュリティイベント（24時間）')),tag),
-   hint(`${t('当前锁定账号|Currently locked|現在ロック中')} ${locked} · ${t('24h 登录失败|24h failed sign-ins|24時間ログイン失敗')} ${failed24} · ${t('24h 锁定次数|24h lockouts|24時間ロック件数')} ${locks24} · ${t('24h 撞库告警|24h stuffing alerts|24時間不正試行アラート')} ${abuse24}`),
+   row(h('strong','',t('安全事件（近 24 小时）|Security events (24h)|セキュリティイベント（24時間）')),h('span','stateTag unknown',t('统计暂不可用|Stats unavailable|統計取得不可'))),
+   note,
+   row(link('查看审计日志|View audit log|監査ログを確認','admin/audit','outline'))
+  )
+ }
+ const securityEventsCard=(risk:Data)=>{
+  const locked=optDashInt(risk.locked)
+  const failed24=optDashInt(risk.failedLogins24h)
+  const locks24=optDashInt(risk.locks24h)
+  const abuse24=optDashInt(risk.credentialAbuse24h)
+  const hasMissing=locked===null||failed24===null||locks24===null||abuse24===null
+  const hasAlert=(abuse24!==null&&abuse24>0)||(locked!==null&&locked>0)||(locks24!==null&&locks24>0)
+  const tag=abuse24!==null&&abuse24>0
+   ?h('span','stateTag bad',t('! 存在撞库告警|! Credential stuffing alert|! 不正試行アラート'))
+   :(locked!==null&&locked>0)||(locks24!==null&&locks24>0)
+    ?h('span','stateTag warn',t('存在登录锁定|Login lockouts active|ログインロックあり'))
+    :(!hasMissing
+     ?h('span','stateTag unknown',t('24h 无异常锁定|No 24h lockouts|24時間ロックなし'))
+     :h('span','stateTag unknown',t('统计暂不可用|Stats unavailable|統計取得不可')))
+  const missBadge=hasMissing&&hasAlert
+   ?h('span','stateTag unknown',t('部分统计暂不可用|Partial stats unavailable|一部統計取得不可'))
+   :null
+  const missNote=hasMissing?(()=>{
+   const p=h('p','envNotice wrap',t('部分安全事件统计字段缺失或格式异常，已如实显示为「未知」（不会按 0 或无异常锁定处理）；请刷新核实。|Some security event fields are missing or invalid and are shown as Unknown (never treated as 0 or clear). Refresh to verify.|一部のセキュリティイベント統計が欠落または不正なため「不明」と表示しています（0 や異常なしとはみなしません）。更新して確認してください。'))
+   p.setAttribute('role','status')
+   return p
+  })():null
+  return card(
+   row(h('strong','',t('安全事件（近 24 小时）|Security events (24h)|セキュリティイベント（24時間）')),tag,missBadge),
+   hint(`${t('当前锁定账号|Currently locked|現在ロック中')} ${fmtDashInt(locked)} · ${t('24h 登录失败|24h failed sign-ins|24時間ログイン失敗')} ${fmtDashInt(failed24)} · ${t('24h 锁定次数|24h lockouts|24時間ロック件数')} ${fmtDashInt(locks24)} · ${t('24h 撞库告警|24h stuffing alerts|24時間不正試行アラート')} ${fmtDashInt(abuse24)}`),
+   missNote,
    row(link('查看审计日志|View audit log|監査ログを確認','admin/audit','outline'))
   )
  }
@@ -6909,20 +6980,20 @@ export function admin(key:string,signal?:AbortSignal){
    root()&&row(link('查看备份与快照|View backups & snapshots|バックアップとスナップショットを見る','admin/storage','outline'))
   )
  }
- const buildMetrics=(data:Data)=>{
+ const buildMetrics=(data:Data,isDashboard=false)=>{
   const skipMetric=new Set(['backupStatus','officeStatus','detection','targets','benchmark','profiles','recommended','applied','runtimeEffect','memorySource','benchSkipped','selectedProfile','legalBuiltinUpdates','repoSyncNotice'])
-  return Object.entries(data).filter(([k])=>!skipMetric.has(k)).map(([k,v])=>{
+  const out=Object.entries(data).filter(([k])=>!skipMetric.has(k)).map(([k,v])=>{
    if(k==='lastBackup'){
     return lastBackupCard(v,data)
    }
    if(k==='poolSummary'){
     return isPlainObj(v)?poolSummaryCard(v):poolSummaryUnavailableCard()
    }
-   if(k==='jobSummary'&&v&&typeof v==='object'){
-    return jobQueueCard(v as Data)
+   if(k==='jobSummary'){
+    return isPlainObj(v)?jobQueueCard(v):jobQueueUnavailableCard()
    }
-   if(k==='risk'&&v&&typeof v==='object'){
-    return securityEventsCard(v as Data)
+   if(k==='risk'){
+    return isPlainObj(v)?securityEventsCard(v):securityEventsUnavailableCard()
    }
    if(k==='pools'){
     if(!Array.isArray(v)){
@@ -6946,6 +7017,11 @@ export function admin(key:string,signal?:AbortSignal){
    }
    return card(hint(adminPages[k]||labels[k]||k),typeof v==='object'&&v?facts(v):h('h2','wrap',['free','used','heap','memoryTotal','memoryAvailable'].includes(k)?size(v):typeof v==='boolean'?t(v?'开启|Enabled|有効':'关闭|Off|無効'):v==null?'—':String(v)))
   })
+  if(isDashboard){
+   if(!Object.prototype.hasOwnProperty.call(data,'jobSummary'))out.push(jobQueueUnavailableCard())
+   if(!Object.prototype.hasOwnProperty.call(data,'risk'))out.push(securityEventsUnavailableCard())
+  }
+  return out
  }
  if(key==='performance'){
   void load(stats,async()=>{
@@ -7008,13 +7084,17 @@ export function admin(key:string,signal?:AbortSignal){
      drRiskDismissed=sessionStorage.getItem('drive.admin.drRisk.hide')==='1'
     }catch{}
     const showChecklist=!checklistDismissed&&Number(data.users||0)<=1&&Number(data.files||0)===0
-    const jobSum=(data.jobSummary&&typeof data.jobSummary==='object'?data.jobSummary:null) as Data|null
-    const jobBacklog=jobSum?.backlogAlert===true||Number(jobSum?.oldestQueuedSeconds||0)>1800
+    const jobSum=isPlainObj(data.jobSummary)?data.jobSummary:null
+    const riskObj=isPlainObj(data.risk)?data.risk:null
+    const riskLocked=riskObj?optDashInt(riskObj.locked):null
+    const riskAbuse24=riskObj?optDashInt(riskObj.credentialAbuse24h):null
+    const jobOldestSec=jobSum?optDashInt(jobSum.oldestQueuedSeconds):null
+    const jobBacklog=jobSum?.backlogAlert===true||(jobOldestSec!==null&&jobOldestSec>1800)
     const nextAlertsSig=JSON.stringify([
      data.backup,drRiskDismissed,bs,data.lastBackup,proxyWarn,root()&&hasSetupOutcomeHint(),
      troubled.map(p=>[p.id,p.name,p.unavailableReason,p.suspendedReason,p.effectiveStatus,p.failed,p.failedOver24h,p.oldestFailedAt||'']),
      failedOver24hTotal,oldestFailedTransferAt,
-     data.risk?.locked||0,data.risk?.credentialAbuse24h||0,jobBacklog,legalUpdates,repoNotice,showChecklist
+     riskLocked,riskAbuse24,jobBacklog,jobOldestSec,legalUpdates,repoNotice,showChecklist
     ])
     if(!dashLoaded||nextAlertsSig!==lastAlertsSig){
      lastAlertsSig=nextAlertsSig
@@ -7270,19 +7350,19 @@ export function admin(key:string,signal?:AbortSignal){
       staleAlert.role='alert'
       banners.push(card(staleAlert,root()&&link('前往存储池排查|Inspect in Storage pools|ストレージプールで確認','admin/pools','outline')))
      }
-     if(data.risk?.locked>0){
+     if(riskLocked!==null&&riskLocked>0){
       banners.push(card(
-       row(h('strong','',t('当前存在暂时锁定账号|Accounts currently locked|ロック中のアカウントがあります')),h('span','error',String(data.risk.locked))),
+       row(h('strong','',t('当前存在暂时锁定账号|Accounts currently locked|ロック中のアカウントがあります')),h('span','error',String(riskLocked))),
        link('查看审计日志|View audit log|監査ログを確認','admin/audit','outline')
       ))
      }
-     if(Number(data.risk?.credentialAbuse24h||0)>0){
-      const abuseAlert=h('p','error snapAlert wrap',t('! 最近 24 小时检测到疑似撞库/高频暴力尝试告警：|! Suspected credential-stuffing alerts in the last 24 hours: |! 過去24時間に不正ログイン試行（クレデンシャルスタッフィング疑い）を検出：')+String(data.risk.credentialAbuse24h)+t(' 次，请前往审计日志与人机验证排查。| event(s). Review Audit log and Verification settings.| 件。監査ログと認証設定を確認してください。'))
+     if(riskAbuse24!==null&&riskAbuse24>0){
+      const abuseAlert=h('p','error snapAlert wrap',t('! 最近 24 小时检测到疑似撞库/高频暴力尝试告警：|! Suspected credential-stuffing alerts in the last 24 hours: |! 過去24時間に不正ログイン試行（クレデンシャルスタッフィング疑い）を検出：')+String(riskAbuse24)+t(' 次，请前往审计日志与人机验证排查。| event(s). Review Audit log and Verification settings.| 件。監査ログと認証設定を確認してください。'))
       abuseAlert.role='alert'
       banners.push(card(abuseAlert,row(link('查看审计日志|View audit log|監査ログを確認','admin/audit','outline'),root()&&link('前往人机验证|Open Verification|認証設定へ','admin/captcha','outline'))))
      }
      if(jobBacklog){
-      const waitTxt=formatQueueWait(Number(jobSum?.oldestQueuedSeconds||0))
+      const waitTxt=jobOldestSec!==null?formatQueueWait(jobOldestSec,true):t(unknownCap)
       const backlogAlert=h('p','error snapAlert wrap',t('! 后台任务队列积压超过 30 分钟（当前最老排队：|! Background job queue backlog exceeds 30 minutes (oldest queued: |! バックグラウンドタスクの待機が30分を超えています（最長待機：')+waitTxt+t('），请前往后台任务排查。|). Inspect in Jobs.|）。タスク一覧で確認してください。'))
       backlogAlert.role='alert'
       banners.push(card(backlogAlert,link('前往后台任务排查|Inspect in Jobs|タスク一覧で確認','admin/jobs','outline')))
@@ -7340,7 +7420,7 @@ export function admin(key:string,signal?:AbortSignal){
      }
     }
     dashLoaded=true
-    stats.replaceChildren(...buildMetrics(data))
+    stats.replaceChildren(...buildMetrics(data,true))
     if(manual){
      const msg=t('仪表盘状态已刷新|Dashboard refreshed|ダッシュボードを更新しました')
      toast(msg)
