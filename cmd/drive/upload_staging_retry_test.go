@@ -2752,3 +2752,405 @@ func TestSubtitleAndZipEntryDirectOutputShortReadAndGuard(t *testing.T) {
 		t.Fatalf("ZIP entry GET expected 200 exact bytes, got resp=%v len=%d err=%v", zgResp, len(zgBody), zgErr)
 	}
 }
+
+func TestMultiBundleUniqueClaimFailAndMidStreamShareRevokeSlotRelease(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	cookieA := seedUserSession(d, "mbu-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "mbu-b", "user", 64<<20)
+	d.rows("update users set display_name='共享主甲',email='mbu-a@example.test',verified=true where id='mbu-a'")
+	d.rows("update users set display_name='多选乙',email='mbu-b@example.test',verified=true where id='mbu-b'")
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	mkdir := func(cookie, parentID, name string) string {
+		t.Helper()
+		rec := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parentID, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("mkdir %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	upload := func(cookie, parentID, name string, data []byte) string {
+		t.Helper()
+		buf, ct := multipartBody(t, parentID, name, data)
+		rec := callDrive("POST", "/api/v1/files", cookie, buf, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	shareFolder := func(folderID, email, perm string) string {
+		t.Helper()
+		rec := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":%q,"permission":%q}`, folderID, email, perm)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("share %s: %d %s", folderID, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+
+	assertBundleIdle := func(label string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			bundleMu.Lock()
+			act, keys, qlen, tks := bundleActive, len(bundleByKey), len(bundleQueue), len(bundleTickets)
+			bundleMu.Unlock()
+			if act == 0 && keys == 0 && qlen == 0 && tks == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s leaked bundle slots: active=%d keys=%d queue=%d tickets=%d", label, act, keys, qlen, tks)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	// Two 40 KiB files in separate shared roots so file #1 flushes 200 ZIP headers + bytes before file #2 is checked.
+	p1 := make([]byte, 40960)
+	p2 := make([]byte, 40960)
+	for i := range p1 {
+		p1[i] = byte((i*19 + 5) & 0xff)
+		p2[i] = byte((i*23 + 9) & 0xff)
+	}
+	dir1 := mkdir(cookieA, "", "MBShare1")
+	dir2 := mkdir(cookieA, "", "MBShare2")
+	f1ID := upload(cookieA, dir1, "one-40k.bin", p1)
+	f2ID := upload(cookieA, dir2, "two-40k.bin", p2)
+	sh1ID := shareFolder(dir1, "mbu-b@example.test", "read")
+	sh2ID := shareFolder(dir2, "mbu-b@example.test", "read")
+
+	srv := httptest.NewServer(http.HandlerFunc(serve))
+	defer srv.Close()
+	t.Setenv("DRIVE_ORIGIN", srv.URL)
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
+	// 1. Multi-select SSE ticket claimed AFTER one selected root was revoked between ready and claim -> 404 + zero slot leak.
+	qBody := fmt.Sprintf(`{"ids":[%q,%q]}`, f1ID, f2ID)
+	qCtx, qCancel := context.WithCancel(context.Background())
+	defer qCancel()
+	qReq, err := http.NewRequestWithContext(qCtx, "POST", srv.URL+"/api/v1/files/download?queue=1", strings.NewReader(qBody))
+	if err != nil {
+		t.Fatalf("new SSE req: %v", err)
+	}
+	qReq.Header.Set("Origin", srv.URL)
+	qReq.Header.Set("Content-Type", "application/json")
+	qReq.Header.Set("Accept", "text/event-stream")
+	qReq.AddCookie(&http.Cookie{Name: "drive", Value: cookieB})
+	sseResp, err := client.Do(qReq)
+	if err != nil || sseResp.StatusCode != 200 {
+		t.Fatalf("multi SSE expected 200, got resp=%v err=%v", sseResp, err)
+	}
+	ticketCh := make(chan string, 1)
+	sseDone := make(chan struct{})
+	go func() {
+		defer close(sseDone)
+		defer sseResp.Body.Close()
+		sc := bufio.NewScanner(sseResp.Body)
+		var curEvent string
+		for sc.Scan() {
+			ln := sc.Text()
+			if strings.HasPrefix(ln, "event:") {
+				curEvent = strings.TrimSpace(strings.TrimPrefix(ln, "event:"))
+			} else if strings.HasPrefix(ln, "data:") && curEvent == "ready" {
+				var out M
+				if json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(ln, "data:"))), &out) == nil && out.s("ticket") != "" {
+					ticketCh <- out.s("ticket")
+					<-qCtx.Done()
+					return
+				}
+			}
+		}
+	}()
+	var ticket string
+	select {
+	case ticket = <-ticketCh:
+	case <-time.After(5 * time.Second):
+		qCancel()
+		<-sseDone
+		t.Fatal("timed out waiting for multi-bundle ready ticket")
+	}
+	// Revoke Share2 before B claims the ticket -> claim must return 404 and release slot via c.onExit.
+	if r := callDrive("DELETE", "/api/v1/shares/"+sh2ID, cookieA, nil, nil); r.Code != 204 {
+		qCancel()
+		<-sseDone
+		t.Fatalf("revoke sh2 before claim: %d", r.Code)
+	}
+	claimReq, _ := http.NewRequest("GET", srv.URL+"/api/v1/files/download?bundleTicket="+url.QueryEscape(ticket), nil)
+	claimReq.AddCookie(&http.Cookie{Name: "drive", Value: cookieB})
+	claimResp, err := client.Do(claimReq)
+	if err != nil {
+		qCancel()
+		<-sseDone
+		t.Fatalf("claim request transport error: %v", err)
+	}
+	_, _ = io.ReadAll(claimResp.Body)
+	_ = claimResp.Body.Close()
+	qCancel()
+	<-sseDone
+	if claimResp.StatusCode != 404 {
+		t.Fatalf("claiming multi-bundle ticket after share revocation expected 404, got %d", claimResp.StatusCode)
+	}
+	assertBundleIdle("claimed multi-ticket 404")
+
+	// Re-grant Share2 for mid-stream revocation test.
+	sh2ID = shareFolder(dir2, "mbu-b@example.test", "read")
+
+	// 2. Post-200 mid-stream share revocation on root #2 after root #1 flushes 40 KiB -> client sees transport error (aborted ZIP) + zero slot leak.
+	origHook := beforeBundleFileCopy
+	t.Cleanup(func() { beforeBundleFileCopy = origHook })
+	var revokedOnce sync.Once
+	revokedShare := ""
+	beforeBundleFileCopy = func(_ context.Context, isPublic bool, fileID string) {
+		if !isPublic && (fileID == f1ID || fileID == f2ID) {
+			revokedOnce.Do(func() {
+				if fileID == f1ID {
+					revokedShare = sh2ID
+					d.rows("delete from shares where id=$1", sh2ID)
+				} else {
+					revokedShare = sh1ID
+					d.rows("delete from shares where id=$1", sh1ID)
+				}
+			})
+		}
+	}
+	dlReq, _ := http.NewRequest("POST", srv.URL+"/api/v1/files/download", strings.NewReader(qBody))
+	dlReq.Header.Set("Origin", srv.URL)
+	dlReq.Header.Set("Content-Type", "application/json")
+	dlReq.AddCookie(&http.Cookie{Name: "drive", Value: cookieB})
+	dlResp, err := client.Do(dlReq)
+	if err != nil {
+		t.Fatalf("mid-stream multiBundle initial response failed: %v", err)
+	}
+	dlBody, dlReadErr := io.ReadAll(dlResp.Body)
+	_ = dlResp.Body.Close()
+	beforeBundleFileCopy = nil
+	if dlResp.StatusCode != 200 {
+		t.Fatalf("mid-stream multiBundle expected 200 before abort, got %d", dlResp.StatusCode)
+	}
+	if dlReadErr == nil {
+		if _, zerr := zip.NewReader(bytes.NewReader(dlBody), int64(len(dlBody))); zerr == nil {
+			t.Fatalf("mid-stream revoked multiBundle must abort instead of producing valid truncated ZIP (%d bytes)", len(dlBody))
+		}
+		t.Fatalf("mid-stream revoked multiBundle expected client transport error, got clean EOF (%d bytes)", len(dlBody))
+	}
+	assertBundleIdle("mid-stream share revoke abort")
+
+	// 3. Recovery after re-granting revoked share returns 200 clean ZIP with both exact 40 KiB files and zero slot leak.
+	if revokedShare == sh1ID {
+		_ = shareFolder(dir1, "mbu-b@example.test", "read")
+	} else {
+		_ = shareFolder(dir2, "mbu-b@example.test", "read")
+	}
+	recReq, _ := http.NewRequest("POST", srv.URL+"/api/v1/files/download", strings.NewReader(qBody))
+	recReq.Header.Set("Origin", srv.URL)
+	recReq.Header.Set("Content-Type", "application/json")
+	recReq.AddCookie(&http.Cookie{Name: "drive", Value: cookieB})
+	recResp, err := client.Do(recReq)
+	if err != nil {
+		t.Fatalf("recovery multiBundle failed: %v", err)
+	}
+	recBody, recErr := io.ReadAll(recResp.Body)
+	_ = recResp.Body.Close()
+	if recErr != nil || recResp.StatusCode != 200 {
+		t.Fatalf("recovery multiBundle expected 200 clean EOF, got status=%d err=%v", recResp.StatusCode, recErr)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(recBody), int64(len(recBody)))
+	if err != nil || len(zr.File) != 2 {
+		t.Fatalf("recovery multiBundle invalid ZIP: err=%v files=%d", err, len(zr.File))
+	}
+	assertBundleIdle("recovery multiBundle")
+}
+
+func TestShareeBatchRestoreFallbackReDeleteAndStaleGuard(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	cookieA := seedUserSession(d, "sbr-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "sbr-b", "user", 64<<20)
+	d.rows("update users set display_name='主甲',email='sbr-a@example.test',verified=true where id='sbr-a'")
+	d.rows("update users set display_name='协作乙',email='sbr-b@example.test',verified=true where id='sbr-b'")
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	mkdir := func(cookie, parentID, name string) string {
+		t.Helper()
+		rec := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parentID, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("mkdir %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	upload := func(cookie, parentID, name, body string) string {
+		t.Helper()
+		buf, ct := multipartBody(t, parentID, name, []byte(body))
+		rec := callDrive("POST", "/api/v1/files", cookie, buf, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+
+	teamDocs := mkdir(cookieA, "", "TeamBatchTrash")
+	subA := mkdir(cookieA, teamDocs, "SubA")
+	f1ID := upload(cookieA, subA, "f1.txt", "f1-bytes")
+	f2ID := upload(cookieA, subA, "f2.txt", "f2-bytes")
+	f3ID := upload(cookieA, subA, "f3.txt", "f3-bytes")
+	ownerOnlyID := upload(cookieA, teamDocs, "owner-only.txt", "owner-only-bytes")
+
+	if r := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"sbr-b@example.test","permission":"write"}`, teamDocs)), jsonHdr); r.Code != 200 {
+		t.Fatalf("share TeamBatchTrash to B: %d %s", r.Code, r.Body.String())
+	}
+
+	// B deletes f1, f2, f3; A deletes owner-only.txt and then trashes SubA so f1..f3's original parent is gone.
+	for _, fid := range []string{f1ID, f2ID, f3ID} {
+		if r := callDrive("DELETE", "/api/v1/files/"+fid, cookieB, nil, nil); r.Code != 204 {
+			t.Fatalf("B delete %s: %d", fid, r.Code)
+		}
+	}
+	for _, fid := range []string{ownerOnlyID, subA} {
+		if r := callDrive("DELETE", "/api/v1/files/"+fid, cookieA, nil, nil); r.Code != 204 {
+			t.Fatalf("A delete %s: %d", fid, r.Code)
+		}
+	}
+
+	trashMap := func(cookie, scope string) map[string]M {
+		t.Helper()
+		q := "/api/v1/files?view=trash"
+		if scope != "" {
+			q += "&parentId=" + url.QueryEscape(scope)
+		}
+		rec := callDrive("GET", q, cookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("trash list %s: %d %s", q, rec.Code, rec.Body.String())
+		}
+		out := map[string]M{}
+		for _, raw := range decodeJSON(t, rec)["items"].([]any) {
+			it := M(raw.(map[string]any))
+			out[it.s("id")] = it
+		}
+		return out
+	}
+
+	bTrash := trashMap(cookieB, teamDocs)
+	f1Trash, f2Trash, f3Trash := bTrash[f1ID], bTrash[f2ID], bTrash[f3ID]
+	if f1Trash == nil || f2Trash == nil || f3Trash == nil || bTrash[ownerOnlyID] != nil {
+		t.Fatalf("B scoped trash expected f1..f3 only, got %v", bTrash)
+	}
+
+	// 1. Mixed partial batch restore: f1 succeeds with fallback to TeamBatchTrash, owner-only fails 404, f2 with stale deletedAt fails 409 modified.
+	batchBody := jsonStr(M{
+		"action":   "restore",
+		"partial":  true,
+		"conflict": "rename",
+		"items": []M{
+			{"id": f1ID, "expectedParentId": f1Trash.s("parentId"), "expectedName": f1Trash.s("name"), "expectedDeletedAt": f1Trash.s("deletedAt"), "expectedUpdatedAt": f1Trash.s("updatedAt"), "expectedVersionId": f1Trash.s("versionId")},
+			{"id": ownerOnlyID},
+			{"id": f2ID, "expectedParentId": f2Trash.s("parentId"), "expectedName": f2Trash.s("name"), "expectedDeletedAt": "2000-01-01T00:00:00Z", "expectedUpdatedAt": f2Trash.s("updatedAt"), "expectedVersionId": f2Trash.s("versionId")},
+		},
+	})
+	brRec := callDrive("POST", "/api/v1/files/batch", cookieB, strings.NewReader(batchBody), jsonHdr)
+	if brRec.Code != 200 {
+		t.Fatalf("mixed batch restore failed: %d %s", brRec.Code, brRec.Body.String())
+	}
+	br := decodeJSON(t, brRec)
+	succ := br["succeeded"].([]any)
+	resArr := br["results"].([]any)
+	failedArr := br["failed"].([]any)
+	if len(succ) != 1 || fmt.Sprint(succ[0]) != f1ID || len(resArr) != 1 || len(failedArr) != 2 {
+		t.Fatalf("unexpected mixed batch restore outcome: %v", br)
+	}
+	f1Res := M(resArr[0].(map[string]any))
+	if f1Res.s("parentId") != teamDocs || !f1Res.b("restoredToFallback") {
+		t.Fatalf("f1 expected fallback restore to TeamBatchTrash, got %v", f1Res)
+	}
+	failCodes := map[string]string{}
+	for _, raw := range failedArr {
+		fm := M(raw.(map[string]any))
+		failCodes[fm.s("id")] = fm.s("code")
+	}
+	if failCodes[ownerOnlyID] != "not_found" || failCodes[f2ID] != "modified" {
+		t.Fatalf("unexpected per-item failure codes: %v", failCodes)
+	}
+	if dbDelBy := d.one("select coalesce(deleted_by,'') v from files where id=$1", f1ID).s("v"); dbDelBy != "" {
+		t.Fatalf("restored f1 must clear deleted_by, got %q", dbDelBy)
+	}
+	if afterTrash := trashMap(cookieB, teamDocs); afterTrash[f1ID] != nil || afterTrash[f2ID] == nil || afterTrash[f3ID] == nil {
+		t.Fatalf("after partial restore, f1 must leave trash while f2/f3 remain, got %v", afterTrash)
+	}
+
+	// 2. B immediately re-deletes restored f1 (at fallback parent TeamBatchTrash) via guarded batch delete, then undoes delete, then re-deletes again.
+	delBody := jsonStr(M{
+		"action":  "delete",
+		"partial": true,
+		"items": []M{
+			{"id": f1ID, "expectedParentId": f1Res.s("parentId"), "expectedName": f1Res.s("name"), "expectedUpdatedAt": f1Res.s("updatedAt"), "expectedVersionId": f1Res.s("versionId")},
+		},
+	})
+	delRec := callDrive("POST", "/api/v1/files/batch", cookieB, strings.NewReader(delBody), jsonHdr)
+	if delRec.Code != 200 {
+		t.Fatalf("B re-delete f1 failed: %d %s", delRec.Code, delRec.Body.String())
+	}
+	delRes := decodeJSON(t, delRec)["results"].([]any)
+	if len(delRes) != 1 {
+		t.Fatalf("B re-delete expected 1 result, got %v", delRes)
+	}
+	delMeta := M(delRes[0].(map[string]any))
+	if delMeta.s("parentId") != teamDocs || delMeta.s("deletedAt") == "" || delMeta.s("deletedAt") == f1Trash.s("deletedAt") {
+		t.Fatalf("re-delete meta expected parent=%s and fresh deletedAt, got %v", teamDocs, delMeta)
+	}
+	aTrash := trashMap(cookieA, "")
+	if aTrash[f1ID] == nil || aTrash[f1ID].s("deletedByName") != "协作乙" || !aTrash[f1ID].b("deletedByOther") {
+		t.Fatalf("owner trash must attribute re-deleted f1 to 协作乙, got %v", aTrash[f1ID])
+	}
+
+	// Undo restore via delete meta succeeds and clears deleted_by.
+	undoBody := jsonStr(M{
+		"action":  "restore",
+		"partial": true,
+		"undo":    true,
+		"items": []M{
+			{"id": f1ID, "expectedParentId": delMeta.s("parentId"), "expectedName": delMeta.s("name"), "expectedDeletedAt": delMeta.s("deletedAt"), "expectedVersionId": delMeta.s("versionId")},
+		},
+	})
+	undoRec := callDrive("POST", "/api/v1/files/batch", cookieB, strings.NewReader(undoBody), jsonHdr)
+	if undoRec.Code != 200 || len(decodeJSON(t, undoRec)["succeeded"].([]any)) != 1 {
+		t.Fatalf("B undo restore f1 failed: %d %s", undoRec.Code, undoRec.Body.String())
+	}
+	// Third delete + stale undo replay must fail 409 modified.
+	if r := callDrive("DELETE", "/api/v1/files/"+f1ID, cookieB, nil, nil); r.Code != 204 {
+		t.Fatalf("B third delete f1 failed: %d", r.Code)
+	}
+	staleReplay := callDrive("POST", "/api/v1/files/batch", cookieB, strings.NewReader(undoBody), jsonHdr)
+	if staleReplay.Code != 200 {
+		t.Fatalf("stale undo batch expected 200 partial envelope, got %d", staleReplay.Code)
+	}
+	staleFailed := decodeJSON(t, staleReplay)["failed"].([]any)
+	if len(staleFailed) != 1 || M(staleFailed[0].(map[string]any)).s("code") != "modified" {
+		t.Fatalf("replaying stale deletedAt guard after re-delete expected code=modified, got %v", staleFailed)
+	}
+
+	// 3. Undo-mode restore on f3 while SubA is trashed must fail 409 parent_missing (no silent fallback in undo mode),
+	//    whereas normal trash restore (conflict=rename) succeeds with restoredToFallback=true.
+	undoMissingBody := jsonStr(M{
+		"action":  "restore",
+		"partial": true,
+		"undo":    true,
+		"items": []M{
+			{"id": f3ID, "expectedParentId": f3Trash.s("parentId"), "expectedName": f3Trash.s("name"), "expectedDeletedAt": f3Trash.s("deletedAt"), "expectedVersionId": f3Trash.s("versionId")},
+		},
+	})
+	umRec := callDrive("POST", "/api/v1/files/batch", cookieB, strings.NewReader(undoMissingBody), jsonHdr)
+	umFailed := decodeJSON(t, umRec)["failed"].([]any)
+	if len(umFailed) != 1 || M(umFailed[0].(map[string]any)).s("code") != "parent_missing" {
+		t.Fatalf("undo restore with trashed parent expected parent_missing, got %v", umFailed)
+	}
+	normF3Body := jsonStr(M{
+		"action":   "restore",
+		"partial":  true,
+		"conflict": "rename",
+		"items": []M{
+			{"id": f3ID, "expectedParentId": f3Trash.s("parentId"), "expectedName": f3Trash.s("name"), "expectedDeletedAt": f3Trash.s("deletedAt"), "expectedUpdatedAt": f3Trash.s("updatedAt"), "expectedVersionId": f3Trash.s("versionId")},
+		},
+	})
+	nf3Rec := callDrive("POST", "/api/v1/files/batch", cookieB, strings.NewReader(normF3Body), jsonHdr)
+	nf3Res := decodeJSON(t, nf3Rec)["results"].([]any)
+	if len(nf3Res) != 1 || !M(nf3Res[0].(map[string]any)).b("restoredToFallback") || M(nf3Res[0].(map[string]any)).s("parentId") != teamDocs {
+		t.Fatalf("normal trash restore of f3 expected fallback to TeamBatchTrash, got %v", nf3Res)
+	}
+}
