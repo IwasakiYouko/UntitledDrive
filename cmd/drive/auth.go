@@ -172,15 +172,24 @@ func (c *request) loginDeviceFingerprint(uid string) (fp, browser, osName string
 	return digest("device:" + uid + ":" + browser + ":" + osName + ":" + netPrefix), browser, osName
 }
 
-func (c *request) login(uid, method string) M { return c.startSession(uid, method, false) }
+func (c *request) login(uid, method string) M {
+	return c.startSessionWithRemember(uid, method, false, true)
+}
 func (c *request) startSession(uid, method string, second bool) M {
+	return c.startSessionWithRemember(uid, method, second, true)
+}
+func (c *request) startSessionWithRemember(uid, method string, second, remember bool) M {
 	u := c.user(uid)
 	if u.s("status") != "active" {
 		deny()
 	}
 	if u.b("totp") && !second {
 		t := id()
-		c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'totp',$2,$3,now()+interval '5 minutes')", digest(t), uid, method)
+		payload := method
+		if !remember {
+			payload = method + "|session"
+		}
+		c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'totp',$2,$3,now()+interval '5 minutes')", digest(t), uid, payload)
 		c.status = 202
 		return M{"challengeId": t}
 	}
@@ -190,13 +199,19 @@ func (c *request) startSession(uid, method string, second bool) M {
 	if c.sid != "" {
 		c.rows("delete from challenges where digest=$1 and purpose='totp-setup'", totpSetupDigest(c.sid))
 	}
-	c.rows("insert into sessions(id,digest,uid,agent,method,expires) values($1,$2,$3,left($4,200),$5,now()+interval '7 days')", sid, digest(t), uid, c.r.UserAgent(), method)
+	expExpr := "now()+interval '7 days'"
+	cookieAge := 604800
+	if !remember {
+		expExpr = "now()+interval '24 hours'"
+		cookieAge = 0
+	}
+	c.rows("insert into sessions(id,digest,uid,agent,method,expires) values($1,$2,$3,left($4,200),$5,"+expExpr+")", sid, digest(t), uid, c.r.UserAgent(), method)
 	reqPolicy := c.db.userTotpPolicyRequired(u.s("role"))
 	needSetup := reqPolicy && !u.b("totp")
 	if needSetup {
-		c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'totp-setup',$2,'',now()+interval '7 days') on conflict(digest) do update set expires=excluded.expires", totpSetupDigest(sid), uid)
+		c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'totp-setup',$2,'',"+expExpr+") on conflict(digest) do update set expires=excluded.expires", totpSetupDigest(sid), uid)
 	}
-	c.set("drive", t, 604800)
+	c.set("drive", t, cookieAge)
 	c.uid = uid
 	c.sid = sid
 	c.role = u.s("role")
@@ -1127,11 +1142,21 @@ func (c *request) auth() any {
 			fail(401, "credentials", "用户名或密码错误")
 		}
 		c.rows("delete from login_attempts where subject=$1", account)
-		return c.login(u.s("id"), "password")
+		remember := true
+		if m.has("remember") {
+			remember = m.b("remember")
+		}
+		return c.startSessionWithRemember(u.s("id"), "password", false, remember)
 	case "POST /login/totp":
 		x := require(c.one("delete from challenges where digest=$1 and purpose='totp' and expires>now() returning subject,payload", digest(m.s("challengeId"))))
 		usedRecovery, remaining := c.second(x.s("subject"), m.s("code"))
-		u := c.startSession(x.s("subject"), fallback(x.s("payload"), "password"), true)
+		rawPayload := fallback(x.s("payload"), "password")
+		remember := true
+		if strings.HasSuffix(rawPayload, "|session") {
+			remember = false
+			rawPayload = fallback(strings.TrimSuffix(rawPayload, "|session"), "password")
+		}
+		u := c.startSessionWithRemember(x.s("subject"), rawPayload, true, remember)
 		u["recoveryCodesRemaining"] = remaining
 		if usedRecovery {
 			u["recoveryUsed"] = true
@@ -1254,7 +1279,8 @@ func (c *request) auth() any {
 		newTok := id()
 		c.rows("update users set password=$2 where id=$1", c.uid, hashed)
 		inserted := c.one(`insert into sessions(id,digest,uid,agent,method,created,seen,renewed,expires)
-			select $1,$2,uid,agent,method,now(),now(),now(),expires from sessions where id=$3 and uid=$4 returning id`,
+			select $1,$2,uid,agent,method,created,now(),now(),expires from sessions where id=$3 and uid=$4
+			returning id, (expires - created) > interval '25 hours' persistent`,
 			newSID, digest(newTok), c.sid, c.uid)
 		if inserted == nil {
 			fail(401, "unauthorized", "请重新登录")
@@ -1264,7 +1290,11 @@ func (c *request) auth() any {
 		if hadTotpSetup {
 			c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'totp-setup',$2,'',now()+interval '7 days') on conflict(digest) do update set expires=excluded.expires", totpSetupDigest(newSID), c.uid)
 		}
-		c.set("drive", newTok, 604800)
+		rotAge := 0
+		if inserted.b("persistent") {
+			rotAge = 604800
+		}
+		c.set("drive", newTok, rotAge)
 		c.sid = newSID
 		c.queueEvictOtherSessions(c.uid, newSID, "auth_changed")
 		c.audit("password-change", c.uid)

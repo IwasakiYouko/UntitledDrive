@@ -253,7 +253,7 @@ func maintenance(args []string) {
 		provRow := require(d.one("select version from settings where section='providers'"))
 		c.save("providers", M{"enabled": false}, provRow.n("version"))
 		d.rows("delete from sessions where method not in ('password','email','totp')")
-		d.rows("delete from challenges where (purpose='totp' and payload not in ('password','email','')) or purpose='oauth-register'")
+		d.rows("delete from challenges where (purpose='totp' and split_part(payload,'|',1) not in ('password','email','')) or purpose='oauth-register'")
 		c.audit("auth-disable-idp", "all")
 		output = "已停用全部第三方快捷登录并注销非本地登录会话"
 	case "settings":

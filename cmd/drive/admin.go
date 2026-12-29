@@ -780,7 +780,7 @@ func (c *request) save(section string, v M, version int64) M {
 	oldVals := c.settings(section)
 	v = c.validateSettings(section, v, oldVals)
 	if section == "providers" && !v.b("enabled") {
-		c.rows("delete from sessions where method not in ('password','email','totp');delete from challenges where purpose='totp' and payload not in ('password','email','');delete from challenges where purpose='oauth-register'")
+		c.rows("delete from sessions where method not in ('password','email','totp');delete from challenges where (purpose='totp' and split_part(payload,'|',1) not in ('password','email','')) or purpose='oauth-register'")
 		c.queueEvictNonLocalSessions("session_revoked")
 	}
 	if c.one("insert into history(section,actor,version,vals,after_vals,ip) select section,$2,version,vals,$4::jsonb,$5 from settings where section=$1 and version=$3 returning id", section, c.uid, version, jsonStr(v), c.auditIP()) == nil {
