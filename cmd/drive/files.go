@@ -635,8 +635,40 @@ func (c *request) browse() M {
 			where += " and strpos(lower(name),lower($2))>0"
 			args = append(args, q)
 			if parent != "" {
-				where += " and $3=any(t.ids) and t.id<>$3"
+				pIdx := len(args) + 1
+				where += fmt.Sprintf(" and $%d=any(t.ids) and t.id<>$%d", pIdx, pIdx)
 				args = append(args, parent)
+			}
+			switch strings.TrimSpace(c.q("type")) {
+			case "":
+			case "folder":
+				where += " and t.kind='folder'"
+			case "image":
+				pIdx := len(args) + 1
+				where += fmt.Sprintf(" and t.kind='file' and t.name ~* $%d", pIdx)
+				args = append(args, "[.]("+catImagesExt+")$")
+			case "video":
+				pIdx := len(args) + 1
+				where += fmt.Sprintf(" and t.kind='file' and t.name ~* $%d", pIdx)
+				args = append(args, "[.]("+catVideosExt+")$")
+			case "audio":
+				pIdx := len(args) + 1
+				where += fmt.Sprintf(" and t.kind='file' and t.name ~* $%d", pIdx)
+				args = append(args, "[.]("+catAudioExt+")$")
+			case "doc":
+				pIdx := len(args) + 1
+				where += fmt.Sprintf(" and t.kind='file' and t.name ~* $%d", pIdx)
+				args = append(args, "[.]("+catDocsViewExt+")$")
+			case "zip":
+				pIdx := len(args) + 1
+				where += fmt.Sprintf(" and t.kind='file' and t.name ~* $%d", pIdx)
+				args = append(args, "[.]("+catArchivesExt+")$")
+			case "other":
+				pIdx := len(args) + 1
+				where += fmt.Sprintf(" and t.kind='file' and t.name !~* $%d", pIdx)
+				args = append(args, "[.]("+catAllKnownExt+")$")
+			default:
+				bad()
 			}
 		} else {
 			switch view {

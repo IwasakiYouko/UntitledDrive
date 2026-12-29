@@ -665,6 +665,7 @@ function versions(x:Entry){
 }
 export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const parent=page==='files'||page==='trash'?arg:scope,trash=page==='trash',home=page==='files',search=page==='search'
+ let activeParent=parent
  const area=h('section','explorer'),pane=h('aside','inspector stack'),wrap=h('div','workspace',area,pane)
  pane.setAttribute('aria-label',t(detail))
  let inspect=matchMedia('(min-width:1280px)').matches
@@ -835,7 +836,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  sort.setAttribute('aria-label',t('排序方式|Sort by|並び替え'))
  const type=select('type',{'':'全部类型|All types|全種類',folder:'文件夹|Folder|フォルダ',image:views.images,audio:views.audio,video:views.videos,doc:views.documents,zip:views.archives,other:'其他|Other|その他'})
  type.setAttribute('aria-label',t('按类型筛选|Filter by type|種類で絞り込み'))
- type.onchange=()=>apply()
+ type.onchange=()=>{if(search){area.scrollTop=0;void fetchFilesFn?.()}else apply()}
+ const searchScope=search&&scope?select('searchScope',{[scope]:'当前文件夹及子文件夹|Current folder & subfolders|このフォルダと配下','':'全部文件|All files|すべてのファイル'},scope):null
+ if(searchScope){
+  searchScope.setAttribute('aria-label',t('搜索范围|Search scope|検索範囲'))
+  searchScope.onchange=()=>{activeParent=searchScope.value;area.scrollTop=0;void fetchFilesFn?.()}
+ }
  let desc=(page==='favorites'||page==='shared'||trash||page==='large')?true:(pref('order',home?'asc':'desc')==='desc'),grid=pref('layout',page==='images'||page==='videos'?'grid':'list')==='grid'
  const savePref=(k:string,v:string)=>prefs({[k]:v}).catch(fail)
  filter.placeholder=t('筛选当前列表|Filter this list|一覧を絞り込む')
@@ -1839,6 +1845,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  syncViewBtn(viewBtn)
  toolbar.className='row toolbar';tools.className='row tools';crumb.className='row crumbs'
  toolbar.append(crumb,sort,arrow,viewBtn,inspectBtn)
+ if(searchScope)toolbar.append(searchScope)
  if(search)toolbar.append(type)
  if(page==='recent'){sort.hidden=true;arrow.hidden=true}
  const newFolderBtn=home?btn('＋',()=>{if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}create(parent)},'icon',newFolder):null
@@ -1990,10 +1997,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    for(const c of r.breadcrumbs||[])if(c.id)crumb.append('›',link(c.name,'files/'+id(c.id)))
    crumb.append('›',h('strong','',t(labels.trash)))
   }else{
-   crumb.replaceChildren(link(inSharedDir?views.shared:root,inSharedDir?'shared':home?'files':arg?page+'/'+id(arg):page))
+   crumb.replaceChildren(link(inSharedDir?views.shared:root,inSharedDir?'shared':home?'files':arg?(page+'/'+id(arg)+(activeParent?'/'+id(activeParent):'')):page))
    for(const c of r.breadcrumbs||[])if(c.id)crumb.append('›',link(c.name,'files/'+id(c.id)))
    if(fallbackName)crumb.append('›',h('strong','',fallbackName))
-   if(search)crumb.append(arg)
+   if(search)crumb.append('›',h('strong','',arg))
   }
   apply(preserve)
   return true
@@ -2029,7 +2036,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    flushAckEntries(covered.acks,true,appliedCursor)
   }
  }
- const folderParams=(cursor=''):Record<string,string>=>home?{sort:sort.value,order:desc?'desc':'asc',limit:String(FOLDER_PAGE_SIZE),...(cursor?{cursor}:{})}:filters
+ const folderParams=(cursor=''):Record<string,string>=>home?{sort:sort.value,order:desc?'desc':'asc',limit:String(FOLDER_PAGE_SIZE),...(cursor?{cursor}:{})}:search?{...filters,...(type.value?{type:type.value}:{})}:filters
  signal.addEventListener('abort',()=>{clearDetails();resetFilterTail();cancelRefreshTimers();listGen++;const dropped=pendingRefresh?.acks||[];pendingRefresh=null;flushAckEntries(dropped,false);refreshCtrl?.abort();refreshCtrl=null;fetchCtrl?.abort();fetchCtrl=null;loadMoreCtrl?.abort();loadMoreCtrl=null})
  const fetchFilterTail=async(append:boolean)=>{
   if(!isFilterTailActive()||initialLoading||refreshInFlight||signal.aborted)return
@@ -2168,9 +2175,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   fetchCtrl=ctrl
   initialLoading=true
   let settledPreAcks=false
+  const refocusEl=document.activeElement===type?type:(searchScope&&document.activeElement===searchScope?searchScope:null)
   area.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   try{
-   const r=await files(parent,folderParams(),ctrl.signal)
+   const r=await files(activeParent,folderParams(),ctrl.signal)
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen)return
    const applied=await applyListing(r,false,ctrl.signal,gen)
    if(!applied||signal.aborted||ctrl.signal.aborted||gen!==listGen)return
@@ -2180,6 +2188,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    renderPager()
    let wantFocus=''
    try{wantFocus=sessionStorage.getItem('drive.focusFile')||'';if(wantFocus)sessionStorage.removeItem('drive.focusFile')}catch{}
+   if(!wantFocus&&refocusEl&&refocusEl.isConnected)refocusEl.focus({preventScroll:true})
    if(wantFocus){
     const matched=visible.find(y=>y.id===wantFocus)
     if(matched){
@@ -2265,7 +2274,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const loadedPages=home?Math.max(1,Math.ceil(items.length/FOLDER_PAGE_SIZE)):1
    const capItems=SILENT_REFRESH_MAX_PAGES*FOLDER_PAGE_SIZE
    const filterCapItems=SILENT_REFRESH_FILTER_MAX_PAGES*FOLDER_PAGE_SIZE
-   const firstPage=await files(parent,folderParams(),ctrl.signal)
+   const firstPage=await files(activeParent,folderParams(),ctrl.signal)
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen||!table.isConnected)return
    let wouldLoseDeepState=false
    if(home&&(loadedPages>SILENT_REFRESH_MAX_PAGES||(Boolean(filterText)&&filterExtra.length>filterCapItems))){
