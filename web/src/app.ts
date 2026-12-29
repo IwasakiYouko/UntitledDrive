@@ -6,7 +6,7 @@ import {
   field, title, hint, t, lang, state, toast, fail, message, load, modal, size,
   appearance, customSchemeFallbackNotice, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
   announcementBanner, verifyEmailBanner, colors, normalizeLangCode, views, sections, adminPages,
-  clearVerifyReturn, savePostLogin, clearPostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync, confirmLeaveIfUnsaved,
+  clearVerifyReturn, savePostLogin, clearPostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync, confirmLeaveIfUnsaved, clearUnsavedGuards,
   hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry, refreshPageLabel,
   imeEvent, trackIme, entryLocation, stopMiniPlayers, classifyErrorPage, statusStateCard,
   nextSpaceSyncSeq, canApplySpaceSync, markSpaceSyncApplied,
@@ -324,7 +324,9 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   }
  },{signal})
  const userMenu=()=>modal(sections.settings,logo(),row(userAvatar(me,'avatarLg'),hint(me.displayName||me.username)),appearance(),customSchemeFallbackNotice(),link(sections.settings,'settings'),link(pages.about,'about'),manager&&link(management,'admin/dashboard'),btn(logout,async()=>{
+  if(!confirmLeaveIfUnsaved())return
   await post('/logout')
+  clearUnsavedGuards()
   stopMiniPlayers()
   notifSync.broadcastLogout(uid)
   notifSync.stop()

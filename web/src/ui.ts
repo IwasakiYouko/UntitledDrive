@@ -293,25 +293,42 @@ export const btn=(label:string,action:Action,cls='',tooltip='')=>{
  return b
 }
 const unsavedGuards=new Set<()=>boolean>()
+let beforeUnloadBound=false
+const onBeforeUnload=(e:BeforeUnloadEvent)=>{
+ if(hasUnsavedChanges()){e.preventDefault();e.returnValue=''}
+}
 export function hasUnsavedChanges():boolean{
  for(const fn of unsavedGuards){
   try{if(fn())return true}catch{}
  }
  return false
 }
+export function syncUnsavedBeforeUnload(){
+ const dirty=hasUnsavedChanges()
+ if(dirty&&!beforeUnloadBound){
+  window.addEventListener('beforeunload',onBeforeUnload)
+  beforeUnloadBound=true
+ }else if(!dirty&&beforeUnloadBound){
+  window.removeEventListener('beforeunload',onBeforeUnload)
+  beforeUnloadBound=false
+ }
+}
+export function clearUnsavedGuards(){
+ unsavedGuards.clear()
+ syncUnsavedBeforeUnload()
+}
 export function confirmLeaveIfUnsaved():boolean{
  if(!hasUnsavedChanges())return true
  return window.confirm(t('当前页面有尚未保存的改动，确定离开吗？未保存的草稿将会丢失。|You have unsaved changes on this page. Leave anyway and discard them?|未保存の変更があります。このまま移動して破棄しますか？'))
 }
 export function registerUnsavedGuard(isDirty:()=>boolean,signal?:AbortSignal){
+ if(signal?.aborted)return ()=>{}
  unsavedGuards.add(isDirty)
- const onBeforeUnload=(e:BeforeUnloadEvent)=>{
-  if(isDirty()){e.preventDefault();e.returnValue=''}
- }
- window.addEventListener('beforeunload',onBeforeUnload)
+ syncUnsavedBeforeUnload()
  const dispose=()=>{
   unsavedGuards.delete(isDirty)
-  window.removeEventListener('beforeunload',onBeforeUnload)
+  signal?.removeEventListener('abort',dispose)
+  syncUnsavedBeforeUnload()
  }
  signal?.addEventListener('abort',dispose,{once:true})
  return dispose
@@ -954,7 +971,19 @@ export function appearance(){
  for(const [k,opts] of Object.entries({language:{auto:autoLangLabel(),zh:'简体中文',en:'English',ja:'日本語'},scheme:{sakura:'樱粉|Sakura|桜色',azure:'蔚蓝|Azure|青',...(state.site.primary?{custom:'站点配色|Site color|サイト配色'}:{})},mode:{auto:'跟随系统|System|システム',light:'浅色|Light|ライト',dark:'深色|Dark|ダーク',black:'纯黑|Black|黒'}})){
  const val=k==='scheme'?(customDisabled?'sakura':rawScheme):k==='mode'?(rawMode||siteDefMode):pref(k,Object.keys(opts)[0])
  const e=select(k,opts,val);e.setAttribute('aria-label',t(prefAria[k]||k))
- e.onchange=()=>prefs({[k]:e.value}).catch(fail).finally(()=>{if(k==='language'||(k==='scheme'&&customDisabled))state.refresh()})
+ let prevVal=e.value
+ e.onchange=()=>{
+  const willRefresh=k==='language'||(k==='scheme'&&customDisabled)
+  const nextVal=e.value
+  if(willRefresh&&!confirmLeaveIfUnsaved()){e.value=prevVal;return}
+  void prefs({[k]:nextVal}).then(()=>{
+   prevVal=nextVal
+   if(willRefresh)state.refresh()
+  },err=>{
+   e.value=prevVal
+   fail(err)
+  })
+ }
  box.append(e)
  };return box
 }

@@ -7,7 +7,7 @@ import {
   title, hint, t, lang, state, toast, fail, message, load, modal, ask, confirmAssetAction, copyStrict, facts,
   size, date, appearance, customSchemeFallbackNotice, userAvatar, safeAssetURL, labels, save, retry, empty, back, refresh,
   views, sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin,
-  notifyUnreadChanged, notifSync, validateDisplayNameInput, lazyChunk, lazyMount, stopMiniPlayers, registerUnsavedGuard,
+  notifyUnreadChanged, notifSync, validateDisplayNameInput, lazyChunk, lazyMount, stopMiniPlayers, registerUnsavedGuard, syncUnsavedBeforeUnload,
   nextSpaceSyncSeq, canApplySpaceSync, markSpaceSyncApplied,
   nextNotifSyncSeq, canApplyNotifSync, markNotifSyncApplied, type NotifSyncMode, type Child
 } from './ui'
@@ -2483,13 +2483,13 @@ export function account(page:string,signal?:AbortSignal){
  ]
  let displayNameDirty=false
  displayNameEl.dataset.settingsFocus='profile-display-name'
- displayNameEl.addEventListener('input',()=>{displayNameDirty=displayNameEl.value!==String(user.displayName||'')})
+ displayNameEl.addEventListener('input',()=>{displayNameDirty=displayNameEl.value!==String(user.displayName||'');syncUnsavedBeforeUnload()})
  registerUnsavedGuard(()=>displayNameDirty,signal)
  box.append(card(appearance(),customSchemeFallbackNotice(),field('时区（IANA，跨设备同步）|Timezone (IANA, synced across devices)|タイムゾーン（IANA・端末間で同期）',tzSel),avatarBox,topErrorForm(save,async v=>{
   const dn=validateDisplayNameInput(String(v.displayName||''),false)
   if(dn.error)throw Error(dn.error)
   const updated=await patch('/me',{displayName:dn.value})
-  displayNameDirty=false
+  displayNameDirty=false;syncUnsavedBeforeUnload()
   if(signal?.aborted||state.user?.id!==user.id)return
   if(updated&&typeof updated==='object')Object.assign(user,updated)
   else user.displayName=dn.value
