@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-var tables = []string{"settings", "site_assets", "users", "user_groups", "user_group_members", "identities", "pages", "page_versions", "page_builtin_state", "repo_sync_state", "about_snapshots", "history", "audit", "mail_logs", "notifications", "files", "blobs", "versions", "media_metadata", "favorites", "recent", "shares", "links", "visits", "changes", "protocol_rules", "traffic"}
+var tables = []string{"settings", "site_assets", "users", "user_groups", "user_group_members", "identities", "known_devices", "pages", "page_versions", "page_builtin_state", "repo_sync_state", "about_snapshots", "history", "audit", "mail_logs", "notifications", "files", "blobs", "versions", "media_metadata", "favorites", "recent", "shares", "links", "visits", "changes", "protocol_rules", "traffic"}
 
 type snapshotRow struct {
 	Table string
@@ -614,6 +614,12 @@ func inspectSnapshotAssets(key string, insert func(snapshotRow), out string) (in
 			if !m.has("updated") || m["updated"] == nil || m.s("updated") == "" {
 				m["updated"] = time.Now().UTC().Format(time.RFC3339)
 			}
+		case "known_devices":
+			for _, col := range []string{"browser", "os"} {
+				if !m.has(col) || m[col] == nil {
+					m[col] = ""
+				}
+			}
 		case "media_metadata":
 			for _, col := range []string{"container", "video_codec", "audio_codec"} {
 				if !m.has(col) || m[col] == nil {
@@ -742,6 +748,7 @@ func (d *db) restoreSnapshotWithRollback(key string) func() {
 		union all select id::text from history
 		union all select id::text from audit where not (actor='console' and action='dr-verify')
 		union all select provider from identities
+		union all select fingerprint from known_devices
 		union all select id::text from notifications
 		union all select id::text from changes
 		union all select protocol from protocol_rules

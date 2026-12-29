@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -116,6 +117,61 @@ func failTotpSetupRequired() {
 	fail(403, "totp_setup_required", "站点已要求普通用户开启二次验证，请先完成验证器绑定后再继续使用")
 }
 
+func parseUserAgentSummary(ua string) (browser, osName string) {
+	low := strings.ToLower(ua)
+	switch {
+	case strings.Contains(low, "micromessenger"):
+		browser = "WeChat"
+	case strings.Contains(low, "edg/") || strings.Contains(low, "edgios/") || strings.Contains(low, "edga/"):
+		browser = "Edge"
+	case strings.Contains(low, "opr/") || strings.Contains(low, "opera"):
+		browser = "Opera"
+	case strings.Contains(low, "firefox/") || strings.Contains(low, "fxios/"):
+		browser = "Firefox"
+	case strings.Contains(low, "chrome/") || strings.Contains(low, "crios/"):
+		browser = "Chrome"
+	case strings.Contains(low, "safari/"):
+		browser = "Safari"
+	case strings.Contains(low, "curl/"):
+		browser = "curl"
+	default:
+		browser = "未知浏览器"
+	}
+	switch {
+	case strings.Contains(low, "iphone") || strings.Contains(low, "ipad") || strings.Contains(low, "ipod"):
+		osName = "iOS"
+	case strings.Contains(low, "android"):
+		osName = "Android"
+	case strings.Contains(low, "windows"):
+		osName = "Windows"
+	case strings.Contains(low, "mac os x") || strings.Contains(low, "macintosh"):
+		osName = "macOS"
+	case strings.Contains(low, "linux"):
+		osName = "Linux"
+	default:
+		osName = "未知系统"
+	}
+	return browser, osName
+}
+
+func (c *request) loginDeviceFingerprint(uid string) (fp, browser, osName string) {
+	ua := ""
+	if c != nil && c.r != nil {
+		ua = c.r.UserAgent()
+	}
+	browser, osName = parseUserAgentSummary(ua)
+	netPrefix := "unknown"
+	if res := c.resolveClientIP(); res.effectiveOK {
+		ip := res.effective.Unmap()
+		if ip.Is4() {
+			netPrefix = netip.PrefixFrom(ip, 24).Masked().String()
+		} else {
+			netPrefix = netip.PrefixFrom(ip, 48).Masked().String()
+		}
+	}
+	return digest("device:" + uid + ":" + browser + ":" + osName + ":" + netPrefix), browser, osName
+}
+
 func (c *request) login(uid, method string) M { return c.startSession(uid, method, false) }
 func (c *request) startSession(uid, method string, second bool) M {
 	u := c.user(uid)
@@ -145,6 +201,21 @@ func (c *request) startSession(uid, method string, second bool) M {
 	c.sid = sid
 	c.role = u.s("role")
 	c.audit("login", uid)
+	fp, browser, osName := c.loginDeviceFingerprint(uid)
+	if inserted := c.one(`insert into known_devices(uid,fingerprint,browser,os) values($1,$2,$3,$4)
+		on conflict(uid,fingerprint) do nothing returning fingerprint`, uid, fp, browser, osName); inserted != nil {
+		c.notify(uid, fmt.Sprintf("检测到新设备登录（%s / %s），如非本人操作请立即修改密码并退出其他设备", browser, osName))
+		c.auditWith("login-new-device", uid, "success", M{"browser": browser, "os": osName})
+		if u.b("verified") && validEmailFormat(u.s("email")) && c.settings("smtp").b("enabled") {
+			toEmail := strings.TrimSpace(u.s("email"))
+			msg := fmt.Sprintf("您的账号检测到新设备登录（%s / %s）。如非本人操作，请立即修改密码并在个人设置中注销其他设备。", browser, osName)
+			c.onCommit = append(c.onCommit, func() {
+				sendSecurityNoticeBestEffort(toEmail, msg, uid)
+			})
+		}
+	} else {
+		c.rows("update known_devices set last_seen=now() where uid=$1 and fingerprint=$2", uid, fp)
+	}
 	u["totpRequired"] = reqPolicy
 	u["totpSetupRequired"] = needSetup
 	return sanitizeSelfUser(u)
