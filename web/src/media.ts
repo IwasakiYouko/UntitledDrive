@@ -660,6 +660,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       loadingMoreTracks=true
       playlistErr=''
       syncQueueUI?.()
+      let settled=false
       const task=(async()=>{
        try{
         const res=await playlist.loadNext(playlistCtrl.signal)
@@ -713,12 +714,13 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
         if(interactive)toast(t('无法加载后续目录曲目：|Could not load more folder tracks: |以降のフォルダ曲を読み込めませんでした：')+playlistErr,true)
         return {added:0,hasMore:hasMoreTracks(),failed:true}
        }finally{
-        if(moreTracksPromise===task)moreTracksPromise=null
+        settled=true
+        moreTracksPromise=null
         loadingMoreTracks=false
         if(!mediaCleaned)syncQueueUI?.()
        }
       })()
-      moreTracksPromise=task
+      if(!settled)moreTracksPromise=task
       return task
      }
      function onTrackEnded():void{
