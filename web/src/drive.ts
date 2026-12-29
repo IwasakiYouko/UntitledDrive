@@ -87,6 +87,16 @@ function mediaInfoFacts(m?:MediaInfo):Data|null{
  return Object.keys(res).length?res:null
 }
 const openFolder=(key='')=>go('files/'+id(key))
+function snapshotEntries(xs:Entry[]):Entry[]{
+ const snap:Entry[]=[]
+ const seen=new Set<string>()
+ for(const item of xs){
+  if(!item?.id||seen.has(item.id))continue
+  seen.add(item.id)
+  snap.push({...item})
+ }
+ return snap
+}
 function entryNameMap(xs:Entry[]):Map<string,string>{
  const m=new Map<string,string>()
  for(const y of xs)m.set(y.id,y.name)
@@ -163,6 +173,8 @@ interface BatchMutationContext{
  onRefresh:(clearIds?:string[],exitSelectIfEmpty?:boolean)=>void
  onFocusReturn:()=>void
  isStaleView?:()=>boolean
+ startMove?:()=>boolean
+ endMove?:()=>void
 }
 function attachModalFocusReturn(d:HTMLDialogElement,opener?:HTMLElement|null,signal?:AbortSignal,fallbackFocus?:()=>void){
  if(!opener&&!fallbackFocus)return
@@ -249,8 +261,20 @@ function renameItem(x:Entry,opener?:HTMLElement|null,ctx?:BatchMutationContext){
  if(dot>0)e.setSelectionRange(0,dot)
  else e.select()
 }
+function isUncertainCopyResponse(e:unknown):boolean{
+ if(isUncertainResponse(e))return true
+ if(e instanceof ApiError){
+  if(e.status===0||(e.status>=200&&e.status<300))return true
+  if(e.status===503)return !e.code||e.code==='database'||e.code==='commit_uncertain'
+ }
+ return false
+}
 async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,conflictMode='rename',ctx?:BatchMutationContext):Promise<(()=>void)|null>{
- const batchItems=xs.map(y=>({
+ const snapXs=snapshotEntries(xs)
+ if(!snapXs.length)return null
+ if(ctx?.startMove&&!ctx.startMove())return null
+ const uncertainMoveMsg=t('未收到服务器完整响应，无法确认哪些项目已完成移动（未自动重试）；已触发刷新，请核实目录列表后再决定是否重新移动。|Did not receive a complete server response; it is uncertain which items were moved (nothing will be re-sent automatically). A refresh has been triggered—verify the folder listing before moving again.|サーバーから完全な応答を受信できなかったため、移動が完了した項目を確認できません（自動再送は行いません）。一覧を更新して状態を確認してから再操作をご判断ください。')
+ const batchItems=snapXs.map(y=>({
   id:y.id,
   parentId:targetParentId,
   expectedParentId:y.parentId||'',
@@ -258,21 +282,67 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   expectedUpdatedAt:y.updatedAt||'',
   expectedVersionId:y.versionId||''
  }))
- const res=await post<{succeeded?:string[];failed?:Data[];revokedLinks?:number;results?:Data[]}>('/files/batch',{action:'move',partial:true,conflict:conflictMode,items:batchItems})
- const okIds=Array.isArray(res.succeeded)?res.succeeded:[]
- const okResults=Array.isArray(res.results)?res.results:[]
- const okCount=Math.max(okIds.length,okResults.length)
- const failed=Array.isArray(res.failed)?res.failed:[]
- const names=entryNameMap(xs)
+ let res:{succeeded?:string[];failed?:Data[];revokedLinks?:number;results?:Data[]}
+ try{
+  res=await post<{succeeded?:string[];failed?:Data[];revokedLinks?:number;results?:Data[]}>('/files/batch',{action:'move',partial:true,conflict:conflictMode,items:batchItems})
+ }catch(e){
+  if(e instanceof ApiError&&e.status===401)return null
+  if(isUncertainCopyResponse(e)){
+   if(ctx)ctx.onRefresh(undefined,false)
+   else state.refresh()
+   notifySpaceAndFilesChanged()
+   toast(uncertainMoveMsg,true)
+   return null
+  }
+  if(e instanceof ApiError&&e.status===503&&e.code==='readonly'){
+   if(ctx)ctx.onRefresh(undefined,false)
+   else state.refresh()
+   notifySpaceAndFilesChanged()
+   toast(t('服务器存储当前为只读状态，暂时无法移动，请联系管理员处理。|Server storage is currently read-only and cannot accept moves. Contact an administrator.|サーバーのストレージは現在読み取り専用のため移動できません。管理者へご連絡ください。'),true)
+   return null
+  }
+  if(e instanceof ApiError&&(e.status===403||e.status===404||e.status===409||e.status>=500)){
+   if(ctx)ctx.onRefresh(undefined,false)
+   else state.refresh()
+   notifySpaceAndFilesChanged()
+  }
+  toast(message(e),true)
+  return null
+ }finally{
+  ctx?.endMove?.()
+ }
+ const parsed=parseBatchReceipt(res,snapXs)
+ const {validProtocol,okIds,failed,unaccounted}=parsed
+ if(!validProtocol||(okIds.length===0&&failed.length===0&&snapXs.length>0)){
+  if(ctx)ctx.onRefresh(undefined,false)
+  else state.refresh()
+  notifySpaceAndFilesChanged()
+  toast(uncertainMoveMsg,true)
+  return null
+ }
+ const okIdSet=new Set(okIds)
+ const okResults=Array.isArray(res.results)
+  ?res.results.filter(r=>{
+   if(!r||typeof r!=='object')return false
+   const srcId=typeof r.sourceId==='string'?r.sourceId:''
+   if(srcId)return okIdSet.has(srcId)
+   const rid=typeof r.id==='string'?r.id:''
+   return !rid||okIdSet.has(rid)
+  })
+  :[]
+ const okCount=okIds.length
+ const names=entryNameMap(snapXs)
  const revokedLinks=Number(res.revokedLinks||0)
- if(ctx)ctx.onRefresh(okIds,failed.length===0)
+ const allClean=failed.length===0&&unaccounted.length===0
+ if(ctx)ctx.onRefresh(okIds,allClean)
  else state.refresh()
  notifySpaceAndFilesChanged()
  const l=lang()
- const canModal=!ctx?.signal.aborted&&!ctx?.isStaleView?.()&&!document.querySelector('dialog[open]')
- if(!okCount){
+ const canModal=!ctx?.signal.aborted&&!ctx?.isStaleView?.()
+ const failureModal=()=>showFileBatchFailures(move,okCount,failed,names,ctx?.onFocusReturn,{signal:ctx?.signal,unconfirmed:unaccounted})
+ if(!okCount&&!unaccounted.length){
   if(failed.length>1){
-   if(canModal)return ()=>showFileBatchFailures(move,0,failed,names,ctx?.onFocusReturn)
+   if(canModal)return failureModal
    toast(l==='en'?`${failed.length} item(s) failed to move.`:l==='ja'?`${failed.length} 件の移動に失敗しました。`:`${failed.length} 项移动失败。`,true)
    return null
   }
@@ -308,30 +378,41 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
    ?(l==='en'?`${failed.length} failed (undo reverts moved items only).`:l==='ja'?`${failed.length} 件失敗（元に戻すは通常移動分のみ戻します）。`:`${failed.length} 项失败（撤销仅恢复本次常规移动项）。`)
    :(l==='en'?`${failed.length} failed.`:l==='ja'?`${failed.length} 件失敗しました。`:`${failed.length} 项移动失败。`))
  }
+ if(unaccounted.length>0){
+  notes.push(l==='en'?`${unaccounted.length} unconfirmed (not retried; verify folder).`:l==='ja'?`${unaccounted.length} 件は結果未確認です（自動再送なし・一覧を確認）。`:`${unaccounted.length} 项结果未知（未自动重试，请核实目录）。`)
+ }
  if(!movedResults.length&&!overwrittenResults.length){
   if(skippedResults.length>0){
    const head=l==='en'?`Skipped ${skippedResults.length} same-name item(s) in "${targetLabel}".`:l==='ja'?`「${targetLabel}」内の同名項目 ${skippedResults.length} 件をスキップしました。`:`目标「${targetLabel}」已有同名项目，已跳过 ${skippedResults.length} 项。`
    const extra=notes.slice(1)
-   toast(extra.length?head+' '+extra.join(' '):head,failed.length>0)
-   return failed.length>0&&canModal?()=>showFileBatchFailures(move,okCount,failed,names,ctx?.onFocusReturn):null
+   toast(extra.length?head+' '+extra.join(' '):head,!allClean)
+   return !allClean&&canModal?failureModal:null
   }
-  toast(failed.length
-   ?(l==='en'?`${inPlaceResults.length} already in "${targetLabel}", ${failed.length} failed.`:l==='ja'?`${inPlaceResults.length} 件はすでに「${targetLabel}」内にあり、${failed.length} 件失敗しました。`:`${inPlaceResults.length} 项已在「${targetLabel}」中，${failed.length} 项移动失败。`)
-   :(l==='en'?`Selected items are already in "${targetLabel}".`:l==='ja'?`選択項目はすでに「${targetLabel}」内にあります。`:`所选项目已在「${targetLabel}」中。`),failed.length>0)
-  return failed.length>0&&canModal?()=>showFileBatchFailures(move,okCount,failed,names,ctx?.onFocusReturn):null
+  if(!okCount&&unaccounted.length>0){
+   toast(notes.join(' '),true)
+   return canModal?failureModal:null
+  }
+  const head=inPlaceResults.length>0
+   ?(l==='en'?`${inPlaceResults.length} already in "${targetLabel}".`:l==='ja'?`${inPlaceResults.length} 件はすでに「${targetLabel}」内にあります。`:`${inPlaceResults.length} 项已在「${targetLabel}」中。`)
+   :(l==='en'?`Moved ${okCount} item(s) to "${targetLabel}".`:l==='ja'?`${okCount} 件を「${targetLabel}」へ移動しました。`:`已移动 ${okCount} 项至「${targetLabel}」。`)
+  toast(notes.length?head+' '+notes.join(' '):head,!allClean)
+  return !allClean&&canModal?failureModal:null
  }
  if(!movedResults.length&&overwrittenResults.length>0){
   const head=overwrittenResults.length===1
-   ?(l==='en'?`Overwrote "${String(overwrittenResults[0].name||xs[0]?.name||'')}" in "${targetLabel}" as a new version.`:l==='ja'?`「${targetLabel}」内の「${String(overwrittenResults[0].name||xs[0]?.name||'')}」を新版として上書きしました。`:`已将「${String(overwrittenResults[0].name||xs[0]?.name||'')}」覆盖至「${targetLabel}」并生成新版本。`)
+   ?(l==='en'?`Overwrote "${String(overwrittenResults[0].name||snapXs[0]?.name||'')}" in "${targetLabel}" as a new version.`:l==='ja'?`「${targetLabel}」内の「${String(overwrittenResults[0].name||snapXs[0]?.name||'')}」を新版として上書きしました。`:`已将「${String(overwrittenResults[0].name||snapXs[0]?.name||'')}」覆盖至「${targetLabel}」并生成新版本。`)
    :(l==='en'?`Overwrote ${overwrittenResults.length} files in "${targetLabel}" as new versions.`:l==='ja'?`「${targetLabel}」内の ${overwrittenResults.length} 件を新版として上書きしました。`:`已将 ${overwrittenResults.length} 个同名文件覆盖至「${targetLabel}」并生成新版本。`)
-  toast(notes.length?head+' '+notes.join(' '):head,failed.length>0)
-  return failed.length>0&&canModal?()=>showFileBatchFailures(move,okCount,failed,names,ctx?.onFocusReturn):null
+  toast(notes.length?head+' '+notes.join(' '):head,!allClean)
+  return !allClean&&canModal?failureModal:null
  }
  const head=movedResults.length===1
-  ?(l==='en'?`Moved "${String(movedResults[0].name||xs[0]?.name||'')}" to "${targetLabel}".`:l==='ja'?`「${String(movedResults[0].name||xs[0]?.name||'')}」を「${targetLabel}」へ移動しました。`:`已将「${String(movedResults[0].name||xs[0]?.name||'')}」移动至「${targetLabel}」。`)
+  ?(l==='en'?`Moved "${String(movedResults[0].name||snapXs[0]?.name||'')}" to "${targetLabel}".`:l==='ja'?`「${String(movedResults[0].name||snapXs[0]?.name||'')}」を「${targetLabel}」へ移動しました。`:`已将「${String(movedResults[0].name||snapXs[0]?.name||'')}」移动至「${targetLabel}」。`)
   :(l==='en'?`Moved ${movedResults.length} items to "${targetLabel}".`:l==='ja'?`${movedResults.length} 件を「${targetLabel}」へ移動しました。`:`已将 ${movedResults.length} 项移动至「${targetLabel}」。`)
  const summary=notes.length?head+' '+notes.join(' '):head
+ let undoSubmitted=false
  actionToast(summary,'撤销|Undo|元に戻す',async()=>{
+  if(undoSubmitted)return
+  undoSubmitted=true
   const undoItems=movedResults.map(r=>({
    id:String(r.id||''),
    parentId:String(r.oldParentId||''),
@@ -341,27 +422,44 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
    expectedUpdatedAt:String(r.updatedAt||''),
    expectedVersionId:String(r.versionId||'')
   }))
-  const undoRes=await post<{succeeded?:string[];failed?:Data[]}>('/files/batch',{action:'move',partial:true,undo:true,items:undoItems})
-  const undone=Array.isArray(undoRes.succeeded)?undoRes.succeeded:[]
-  const undoFailed=Array.isArray(undoRes.failed)?undoRes.failed:[]
-  if(ctx)ctx.onRefresh(undone,undoFailed.length===0)
+  const undoSnapEntries:Entry[]=undoItems.map(u=>({id:u.id,name:names.get(u.id)||u.expectedName||u.id,kind:'file',size:0,updatedAt:''}))
+  const uncertainUndoMsg=t('未收到服务器完整响应，无法确认撤销移动是否已生效（未自动重试）；已触发刷新，请核实目录列表。|Did not receive a complete server response; it is uncertain whether Undo move succeeded (not retried automatically). A refresh has been triggered—verify the folder listing.|サーバーから完全な応答を受信できなかったため、移動の取り消しが反映されたか確認できません（自動再送は行いません）。一覧を更新して確認してください。')
+  let undoRes:{succeeded?:string[];failed?:Data[]}
+  try{
+   undoRes=await post<{succeeded?:string[];failed?:Data[]}>('/files/batch',{action:'move',partial:true,undo:true,items:undoItems})
+  }catch(err){
+   if(err instanceof ApiError&&err.status===401)return
+   if(ctx)ctx.onRefresh(undefined,false)
+   else state.refresh()
+   notifySpaceAndFilesChanged()
+   toast(isUncertainCopyResponse(err)?uncertainUndoMsg:message(err),true)
+   return
+  }
+  const undoParsed=parseBatchReceipt(undoRes,undoSnapEntries)
+  const {validProtocol:undoValid,okIds:undone,failed:undoFailed,unaccounted:undoUnconfirmed}=undoParsed
+  if(!undoValid||(undone.length===0&&undoFailed.length===0&&undoSnapEntries.length>0)){
+   if(ctx)ctx.onRefresh(undefined,false)
+   else state.refresh()
+   notifySpaceAndFilesChanged()
+   toast(uncertainUndoMsg,true)
+   return
+  }
+  if(ctx)ctx.onRefresh(undone,undoFailed.length===0&&undoUnconfirmed.length===0)
   else state.refresh()
   notifySpaceAndFilesChanged()
-  if(!undoFailed.length){
+  if(!undoFailed.length&&!undoUnconfirmed.length){
    toast(l==='en'?`Undid move for ${undone.length} item(s).`:l==='ja'?`${undone.length} 件の移動を取り消しました。`:`已撤销移动，共恢复 ${undone.length} 项至原位置。`)
+  }else if(!ctx?.signal.aborted&&!ctx?.isStaleView?.()&&!document.querySelector('dialog[open]')){
+   showFileBatchFailures('撤销移动结果|Undo move results|移動取り消し結果',undone.length,undoFailed,names,ctx?.onFocusReturn,{signal:ctx?.signal,unconfirmed:undoUnconfirmed})
   }else{
-   showFileBatchFailures('撤销移动结果|Undo move results|移動取り消し結果',undone.length,undoFailed,names,ctx&&!ctx.signal.aborted?ctx.onFocusReturn:undefined)
+   toast(l==='en'
+    ?`Undo move: ${undone.length} restored, ${undoFailed.length} failed${undoUnconfirmed.length?`, ${undoUnconfirmed.length} unconfirmed`:''}.`
+    :l==='ja'
+     ?`移動取り消し：復元 ${undone.length} 件、失敗 ${undoFailed.length} 件${undoUnconfirmed.length?`、未確認 ${undoUnconfirmed.length} 件`:''}。`
+     :`撤销移动：恢复 ${undone.length} 项，失败 ${undoFailed.length} 项${undoUnconfirmed.length?`，结果未知 ${undoUnconfirmed.length} 项`:''}。`,true)
   }
- },5000,failed.length>0)
- return null
-}
-function isUncertainCopyResponse(e:unknown):boolean{
- if(isUncertainResponse(e))return true
- if(e instanceof ApiError){
-  if(e.status===0||(e.status>=200&&e.status<300))return true
-  if(e.status===503)return !e.code||e.code==='database'||e.code==='commit_uncertain'
- }
- return false
+ },5000,!allClean)
+ return !allClean&&canModal?failureModal:null
 }
 async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,conflictMode='rename',targetOwnerId='',ctx?:BatchMutationContext):Promise<(()=>void)|null>{
  const uncertainCopyMsg=t('未收到服务器完整响应，无法确认复制请求是否已受理或完成（未自动重试）；已触发刷新，请先核实目标目录及空间用量后再决定是否重新复制。|Did not receive a complete server response; it is uncertain whether the copy request was accepted or completed (nothing will be re-sent automatically). A refresh has been triggered—verify the target folder and quota before copying again.|サーバーから完全な応答を受信できなかったため、コピーが受付または完了したか確認できません（自動再送は行いません）。一覧と容量を更新して保存先フォルダを確認してから再操作をご判断ください。')
@@ -681,7 +779,9 @@ function describeEntries(xs:Entry[]){
  const suffix=xs.length>3?t(' 等|…|ほか'):''
  return `${xs.length} ${t('项|items|件')}：${shown}${suffix}`
 }
-function destination(items:Entry[],action:string,label:string,opener?:HTMLElement|null,ctx?:BatchMutationContext){
+function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLElement|null,ctx?:BatchMutationContext){
+ const items=snapshotEntries(rawItems)
+ if(!items.length)return
  const shareRoot=items[0]?.shareRootId||''
  const isSharedMove=action==='move'&&!!shareRoot
  const isCopy=action==='copy'
@@ -1418,6 +1518,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const active=document.activeElement instanceof HTMLElement?document.activeElement:null
   if(active&&active!==document.body&&area.contains(active))return
   if(focus&&visible.some(y=>y.id===focus!.id)){focusEntry(focus.id,'name',true);return}
+  if(selected.size){
+   const kept=visible.find(y=>selected.has(y))
+   if(kept){focus=kept;anchor=visible.indexOf(kept);focusEntry(kept.id,'name',true);return}
+  }
   if(visible.length){
    const neighbor=visible[Math.max(0,Math.min(visible.length-1,anchor))]
    if(neighbor){focus=neighbor;anchor=visible.indexOf(neighbor);focusEntry(neighbor.id,'name',true);return}
@@ -1447,16 +1551,39 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     selChanged=true
    }
   }
-  if(selChanged&&mountedOnce)draw()
+  const hadFocusInTools=Boolean(document.activeElement&&tools.contains(document.activeElement))
+  if(selChanged&&mountedOnce){
+   draw()
+   if(hadFocusInTools&&!document.querySelector('dialog[open]')){
+    const actNow=document.activeElement
+    if(!actNow||actNow===document.body||!actNow.isConnected){
+     const nextTool=isSelecting()?tools.querySelector<HTMLElement>('button:not(:disabled)'):null
+     if(nextTool)nextTool.focus({preventScroll:true})
+     else focusAfterListAction()
+    }
+   }
+  }
   scheduleSilentRefresh({reason:'change',opaque:true,immediate:true})
  }
+ let moveOpInFlight=false
+ const startMoveOp=()=>{
+  if(moveOpInFlight){
+   toast(t('正在移动所选项目，请等待当前移动完成。|Move is already in progress; wait for it to finish.|移動を実行中です。完了までお待ちください。'),true)
+   return false
+  }
+  moveOpInFlight=true
+  return true
+ }
+ const endMoveOp=()=>{moveOpInFlight=false}
  const makeMutCtx=():BatchMutationContext=>{
   const snapSel=selGen,snapView=filterViewGen
   return {
    signal,
    onRefresh:(clearIds,exitSelectIfEmpty)=>refreshCurrentView(clearIds,exitSelectIfEmpty,snapSel,snapView),
    onFocusReturn:focusAfterListAction,
-   isStaleView:()=>signal.aborted||!table.isConnected||selGen!==snapSel||filterViewGen!==snapView
+   isStaleView:()=>signal.aborted||!table.isConnected||selGen!==snapSel||filterViewGen!==snapView,
+   startMove:startMoveOp,
+   endMove:endMoveOp
   }
  }
  const runConfirmedBatchAction=(label:string,detailsText:string,run:(ctx:BatchMutationContext)=>Promise<(()=>void)|null>)=>{
@@ -1495,16 +1622,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const trashBusyNotice=()=>toast(t(trashOpInFlight==='restore'
   ?'正在执行还原，请等待当前操作完成。|Restore is already in progress; wait for it to finish.|復元を実行中です。完了までお待ちください。'
   :'正在执行彻底删除，请等待当前操作完成。|Permanent deletion is already in progress; wait for it to finish.|完全削除を実行中です。完了までお待ちください。'),true)
- const snapshotBatchEntries=(xs:Entry[])=>{
-  const snap:Entry[]=[]
-  const seen=new Set<string>()
-  for(const item of xs){
-   if(!item?.id||seen.has(item.id))continue
-   seen.add(item.id)
-   snap.push({...item})
-  }
-  return snap
- }
+ const snapshotBatchEntries=snapshotEntries
  const confirmTrashRestore=(xs:Entry[])=>{
   if(trashOpInFlight){trashBusyNotice();return}
   const snapXs=snapshotBatchEntries(xs)
@@ -2004,7 +2122,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  if(one&&(!x.permission||x.permission==='owner')&&!x.shareRootId){const shareBtn:HTMLButtonElement=btn(shareText,()=>openShare(x,()=>scheduleSilentRefresh({reason:'share',opaque:true}),{opener:shareBtn,onClose:()=>focusEntry(x.id,'name',true)}));out.push(shareBtn)}
  if(one&&writable){const renBtn:HTMLButtonElement=btn(rename,()=>renameItem(x,renBtn,makeMutCtx()));out.push(renBtn)}
- if(writable&&sameScope){const mvBtn:HTMLButtonElement=btn(move,()=>destination(xs,'move',move,mvBtn,makeMutCtx()));out.push(mvBtn)}
+ if(writable&&sameScope){const mvBtn:HTMLButtonElement=btn(move,()=>{if(moveOpInFlight){startMoveOp();return}destination(xs,'move',move,mvBtn,makeMutCtx())});out.push(mvBtn)}
  const cpBtn:HTMLButtonElement=btn(duplicate,()=>destination(xs,'copy',duplicate,cpBtn,makeMutCtx()))
  out.push(cpBtn,btn(fav?'取消收藏|Unfavorite|解除':views.favorites,()=>act(fav?'unfavorite':'favorite')))
  if(more&&one){
@@ -2647,6 +2765,84 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   badge.append(vis,sr)
   return badge
  }
+ let activeDrag:{token:string;parent:string;entries:Entry[];openerId:string}|null=null
+ let dragTokenSeq=0
+ window.addEventListener('dragend',()=>{activeDrag=null;area.classList.remove('drop')},{signal})
+ signal.addEventListener('abort',()=>{activeDrag=null})
+ const dragSameScope=(list:Entry[],target:Entry)=>list.every(y=>(y.shareRootId||'')===(target.shareRootId||'')&&(y.ownerId||'')===(target.ownerId||''))
+ const confirmDragMove=(dragEntries:Entry[],targetFolder:Entry,openerId:string)=>{
+  if(signal.aborted||moveOpInFlight||document.querySelector('dialog[open]'))return
+  const snapDragged=snapshotEntries(dragEntries)
+  if(!snapDragged.length)return
+  const targetSnap={...targetFolder}
+  const ctx=makeMutCtx()
+  const l=lang()
+  const desc=describeEntries(snapDragged)
+  const promptText=l==='en'
+   ?`Move ${desc} into "${targetSnap.name}"? (Same-name items will be auto-renamed to keep both.)`
+   :l==='ja'
+    ?`${desc} を「${targetSnap.name}」へ移動しますか？（同名項目は自動改名して両方保持されます。）`
+    :`将 ${desc} 移动至「${targetSnap.name}」？（同名项目将自动改名以保留两份。）`
+  let confirmed=false,submitting=false
+  let openResult:(()=>void)|null=null
+  let headerCloseBtn:HTMLButtonElement|null=null
+  const cancelBtn=btn('取消|Cancel|キャンセル',()=>{if(!submitting&&d.open)d.close()},'outline')
+  const confirmBtn=btn(move,async()=>{
+   if(submitting||confirmed||signal.aborted||!d.open)return
+   if(isReadOnlyDir()){
+    toast(t(readOnlyDirText),true)
+    if(d.open)d.close()
+    return
+   }
+   const livePool=filterExtra.length?[...items,...filterExtra]:items
+   const liveTargetNow=livePool.find(y=>y.id===targetSnap.id)
+   if(!liveTargetNow||liveTargetNow.kind!=='folder'){
+    toast(t('目标文件夹已不存在或已变更，已取消移动；请刷新核实。|Target folder no longer exists or changed; move cancelled. Refresh to verify.|移動先フォルダが存在しないか変更されたため移動を中止しました。更新して確認してください。'),true)
+    if(d.open)d.close()
+    return
+   }
+   if(liveTargetNow.permission==='read'){
+    toast(t(readOnlyDirText),true)
+    if(d.open)d.close()
+    return
+   }
+   submitting=true
+   confirmBtn.disabled=true
+   cancelBtn.disabled=true
+   if(headerCloseBtn)headerCloseBtn.disabled=true
+   try{
+    openResult=await moveItems(snapDragged,liveTargetNow.id,liveTargetNow.name,'rename',ctx)
+    confirmed=true
+    if(d.open)d.close()
+   }finally{
+    submitting=false
+    if(d.open){
+     confirmBtn.disabled=false;cancelBtn.disabled=false
+     if(headerCloseBtn)headerCloseBtn.disabled=false
+    }
+   }
+  },'primary')
+  const d=modal(move,h('p','wrap',promptText),row(cancelBtn,confirmBtn))
+  headerCloseBtn=d.querySelector<HTMLButtonElement>('.end.icon')
+  d.dataset.customFocus='1'
+  d.addEventListener('cancel',e=>{if(submitting)e.preventDefault()})
+  const closeOnAbort=()=>{if(d.open)d.close()}
+  signal.addEventListener('abort',closeOnAbort,{once:true})
+  d.addEventListener('close',()=>{
+   signal.removeEventListener('abort',closeOnAbort)
+   if(signal.aborted||document.querySelector('dialog[open]'))return
+   if(confirmed&&openResult){
+    const fn=openResult;openResult=null;fn()
+    return
+   }
+   if(!confirmed){
+    if(targetSnap.id&&visible.some(y=>y.id===targetSnap.id)){focusEntry(targetSnap.id,'name',true);return}
+    if(openerId&&visible.some(y=>y.id===openerId)){focusEntry(openerId,'name',true);return}
+   }
+   if(!ctx.isStaleView?.())focusAfterListAction()
+  },{once:true})
+  confirmBtn.focus({preventScroll:true})
+ }
  const buildEntryRow=(x:Entry,i:number,shown:string[],selecting:boolean,target:Entry|undefined)=>{
   const isSelected=selected.has(x),isCurrent=target===x,mobilePicking=selecting&&(isMobile()||touchMode)
   const cb=input('selected','checkbox',isSelected);cb.setAttribute('aria-label',t('选择|Select|選択')+' '+x.name)
@@ -2726,22 +2922,93 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(home&&!isReadOnlyDir()&&canModify(x)){
    el.draggable=true
    el.ondragstart=e=>{
-    const entries=(selected.has(x)?[...selected]:[x]).filter(canModify)
-    if(!entries.length){e.preventDefault();return}
-    e.dataTransfer?.setData('application/x-drive-ids',JSON.stringify(entries.map(y=>y.id)))
+    if(signal.aborted||isReadOnlyDir()||!canModify(x)){e.preventDefault();return}
+    const rawEntries=(selected.has(x)?[...selected]:[x]).filter(canModify)
+    const snap=snapshotEntries(rawEntries)
+    if(!snap.length){e.preventDefault();return}
+    if(snap.length>BATCH_SELECT_MAX){
+     e.preventDefault()
+     toast(t('一次最多处理 1000 项，请减少选择|Up to 1,000 items can be processed at once. Reduce your selection.|一度に処理できるのは最大 1,000 件です。選択を減らしてください。'),true)
+     return
+    }
+    if(!dragSameScope(snap,snap[0])){
+     e.preventDefault()
+     toast(t('所选项目跨不同范围，无法一起拖动移动。|Selected items span different scopes and cannot be moved together.|選択項目が異なる範囲にまたがるため一緒に移動できません。'),true)
+     return
+    }
+    const token=String(++dragTokenSeq)
+    activeDrag={token,parent,entries:snap,openerId:x.id}
+    e.dataTransfer?.setData('application/x-drive-ids',JSON.stringify({token,ids:snap.map(y=>y.id)}))
+    if(e.dataTransfer)e.dataTransfer.effectAllowed='move'
    }
   }
-  if(home&&x.kind==='folder'&&x.permission!=='read'){
+  if(home&&x.kind==='folder'){
+   el.ondragover=e=>{
+    const dragPool=filterExtra.length?[...items,...filterExtra]:items
+    const liveTarget=dragPool.find(y=>y.id===x.id)
+    const blocked=signal.aborted||isReadOnlyDir()||!liveTarget||liveTarget.kind!=='folder'||liveTarget.permission==='read'||Boolean(activeDrag&&activeDrag.entries.some(y=>y.id===x.id))
+    if(blocked){
+     e.preventDefault();e.stopPropagation()
+     if(e.dataTransfer)e.dataTransfer.dropEffect='none'
+     area.classList.remove('drop')
+     return
+    }
+    e.preventDefault();e.stopPropagation()
+    if(e.dataTransfer)e.dataTransfer.dropEffect=activeDrag?'move':'copy'
+    area.classList.remove('drop')
+   }
    el.ondrop=e=>{
     e.preventDefault();e.stopPropagation();area.classList.remove('drop')
-    const ids=e.dataTransfer?.getData('application/x-drive-ids')
-    if(ids){
-     const values=JSON.parse(ids) as string[]
-     const dragPool=filterExtra.length?[...items,...filterExtra]:items
-     if(values.some(k=>k===x.id||!dragPool.some(y=>y.id===k)))return
-     const dragEntries=dragPool.filter(y=>values.includes(y.id))
-     runConfirmedBatchAction(move,x.name,ctx=>moveItems(dragEntries,x.id,x.name,'rename',ctx))
-    }else enqueueFiles(x.id,Array.from(e.dataTransfer?.files||[]))
+    if(signal.aborted)return
+    const dragSnap=activeDrag
+    activeDrag=null
+    if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}
+    const dragPool=filterExtra.length?[...items,...filterExtra]:items
+    const liveTarget=dragPool.find(y=>y.id===x.id)
+    if(!liveTarget||liveTarget.kind!=='folder'){
+     toast(t('目标文件夹已不存在或已变更，已取消操作，请刷新核实。|Target folder no longer exists or changed; action cancelled. Refresh to verify.|移動先フォルダが存在しないか変更されたため中止しました。更新して確認してください。'),true)
+     return
+    }
+    if(liveTarget.permission==='read'){toast(t(readOnlyDirText),true);return}
+    const rawIds=e.dataTransfer?.getData('application/x-drive-ids')
+    if(rawIds){
+     if(document.querySelector('dialog[open]'))return
+     if(moveOpInFlight){startMoveOp();return}
+     let parsedToken=''
+     let parsedIds:string[]=[]
+     try{
+      const parsed=JSON.parse(rawIds) as {token?:unknown;ids?:unknown}|unknown[]
+      if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed)&&typeof parsed.token==='string'&&Array.isArray(parsed.ids)){
+       parsedToken=parsed.token
+       parsedIds=parsed.ids.filter((k):k is string=>typeof k==='string'&&k.length>0)
+      }
+     }catch{return}
+     if(!dragSnap||!parsedToken||dragSnap.token!==parsedToken||dragSnap.parent!==parent||!parsedIds.length)return
+     const snapById=new Map<string,Entry>(dragSnap.entries.map(y=>[y.id,y]))
+     const orderedIds=Array.from(new Set(parsedIds)).filter(k=>snapById.has(k))
+     if(orderedIds.length!==dragSnap.entries.length)return
+     if(orderedIds.includes(liveTarget.id)){
+      toast(t('不能将文件夹移动到自身|Cannot move a folder into itself|フォルダを自身へ移動できません'),true)
+      return
+     }
+     const liveById=new Map<string,Entry>(dragPool.map(y=>[y.id,y]))
+     const liveDragged:Entry[]=[]
+     for(const k of orderedIds){
+      const liveItem=liveById.get(k)
+      if(!liveItem||!canModify(liveItem)||!dragSameScope([liveItem],liveTarget)){
+       toast(t('拖动期间目录、权限或项目状态已变化，为避免误操作已取消移动，请核对最新列表后重试。|Folder contents, permissions, or item state changed during the drag; move was cancelled to avoid unintended changes. Review the latest list and try again.|ドラッグ中に一覧・権限または項目状態が変化したため、誤操作防止のため移動を中止しました。最新一覧を確認してからやり直してください。'),true)
+       return
+      }
+      liveDragged.push(liveItem)
+     }
+     if(liveDragged.length>BATCH_SELECT_MAX){
+      toast(t('一次最多处理 1000 项，请减少选择|Up to 1,000 items can be processed at once. Reduce your selection.|一度に処理できるのは最大 1,000 件です。選択を減らしてください。'),true)
+      return
+     }
+     confirmDragMove(liveDragged,liveTarget,dragSnap.openerId)
+     return
+    }
+    enqueueFiles(liveTarget.id,Array.from(e.dataTransfer?.files||[]))
    }
   }
   el.oncontextmenu=e=>{
@@ -4554,6 +4821,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  area.ondragleave=()=>area.classList.remove('drop')
  area.ondrop=e=>{
   e.preventDefault();area.classList.remove('drop')
+  if(e.dataTransfer?.getData('application/x-drive-ids')){activeDrag=null;return}
   if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}
   enqueueFiles(parent,Array.from(e.dataTransfer?.files||[]))
  }
