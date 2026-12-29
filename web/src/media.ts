@@ -4,7 +4,7 @@ import {
   id, base, filePath, content, download, ApiError, type Entry, type Data, type LinkPolicy
 } from './api'
 import {
-  h, div, row, card, btn, go, form, input, select,
+  h, div, row, card, btn, go, form, topErrorForm, input, select,
   field, itemField, img, title, hint, t, lang, state, toast, fail, message, load, modal, ask,
   copyStrict, facts, date, size, pref, prefs, labels, save, retry, back, closeText,
   empty, done, userAvatar, category, downloadText, lazyChunk, isChunkLoadError, refreshPageLabel, stopMiniPlayers, type Action
@@ -465,6 +465,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      cleanup=()=>ctrl.abort()
      textView(body,modeTools,explicit?param(src('preview'),'mode','text'):src('preview'),x.name,{
       signal:ctrl.signal,
+      previewOnly,
       notice:'当前按纯文本（TypeScript）预览，不执行文件内容；若是 MPEG-TS 传输流，可切换为视频流播放。|Previewing as plain text (TypeScript); file content is never executed. Switch to video stream if this is an MPEG-TS transport stream.|プレーンテキスト（TypeScript）として表示中（実行しません）。MPEG-TS動画の場合は動画ストリームへ切替できます。',
       onNonText:explicit?undefined:()=>openVideo()
      })
@@ -1172,7 +1173,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      }
     }
    }else if(kind==='pdf'||kind==='office')documentView(body,d,x,src('preview'),{isOffice:kind==='office',isPublic:!!publicPath,previewOnly,officePreview:offInfo,onDownload:previewOnly?undefined:()=>download(src('download'),x.name),onAuthLost})
-   else if(kind==='text')textView(body,tools,src('preview'),x.name,isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:undefined)
+   else if(kind==='text')textView(body,tools,src('preview'),x.name,{previewOnly,...(isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:{})})
    else if(isZip)archiveView(body,src,{readOnly:!!publicPath||previewOnly,previewOnly,isPublic:!!publicPath,onAuthLost})
   },e=>{
    if(d.open)body.replaceChildren(h('div','error',message(e)),row(btn(refreshPageLabel,()=>location.reload(),'primary')))
@@ -2152,6 +2153,7 @@ export function publicView(token:string){
  let browseSeq=0
  let sortOrder:'asc'|'desc'='asc'
  let searchQuery=''
+ const publicPrivacyNotice='访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。'
  const browse=async(parent='',nextStack?:string[]):Promise<void>=>{
   browseCtrl?.abort()
   const ctrl=new AbortController()
@@ -2238,14 +2240,14 @@ export function publicView(token:string){
    }else if(parent){
     folderTools=row(btn(back,goBack))
    }
-   box.replaceChildren(...[h('h2','wrap',r.file.name),metaLine,r.note&&renderNote(String(r.note)),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),officeNotice,folderTools,...(entries.length?entries:[hint(searchQuery?'当前分享内未找到匹配文件。|No matching files in this share.|この共有内に一致するファイルはありません。':empty)]),hint('访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。')].filter((x):x is Node|string=>!!x))
+   box.replaceChildren(...[h('h2','wrap',r.file.name),metaLine,r.note&&renderNote(String(r.note)),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),officeNotice,folderTools,...(entries.length?entries:[hint(searchQuery?'当前分享内未找到匹配文件。|No matching files in this share.|この共有内に一致するファイルはありません。':empty)]),hint(publicPrivacyNotice)].filter((x):x is Node|string=>!!x))
   }catch(e){
    if(seq!==browseSeq||ctrl.signal.aborted)return
    if(e instanceof ApiError&&e.code==='password_required'){
     const lockAlert=h('p','error snapAlert wrap')
     lockAlert.role='alert'
     lockAlert.hidden=true
-    box.replaceChildren(lockAlert,form('打开分享|Unlock|共有を開く',async v=>{
+    box.replaceChildren(lockAlert,topErrorForm('打开分享|Unlock|共有を開く',async v=>{
      lockAlert.hidden=true
      try{
       const {verified}=await lazyChunk(()=>import('./auth'))
@@ -2268,7 +2270,7 @@ export function publicView(token:string){
       }
       throw err
      }
-    },itemField('password','password','',true)))
+    },itemField('password','password','',true)),hint(publicPrivacyNotice))
     return
    }
    if(e instanceof ApiError&&(e.status===410||e.status===404)){

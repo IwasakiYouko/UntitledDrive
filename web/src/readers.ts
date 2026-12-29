@@ -303,7 +303,7 @@ function parseCSV(text:string,maxRows:number):{rows:string[][];truncated:boolean
  return {rows,truncated}
 }
 
-export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:string,opts?:{notice?:string;onNonText?:()=>void;signal?:AbortSignal}){
+export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:string,opts?:{notice?:string;onNonText?:()=>void;signal?:AbortSignal;previewOnly?:boolean}){
  const coding=select('encoding',{'utf-8':'UTF-8',gb18030:'GB18030',shift_jis:'Shift JIS','utf-16le':'UTF-16LE','utf-16be':'UTF-16BE'})
  coding.setAttribute('aria-label',t('文本编码|Text encoding|文字コード'))
  const find=input('query','search')
@@ -321,7 +321,7 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  const abort=()=>{ctrl.abort();reqCtrl?.abort();reqCtrl=null}
  dialog?.addEventListener('close',abort,{once:true})
  opts?.signal?.addEventListener('abort',abort,{once:true})
- function show(buffer:ArrayBuffer,partial:boolean){
+ function show(buffer:ArrayBuffer,partial:boolean,totalBytes?:number){
  if(ctrl.signal.aborted)return
  coding.value=detectTextEncoding(buffer,partial)
  body.replaceChildren(area)
@@ -330,6 +330,19 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  const syncToggles=()=>{
   if(mdToggle)mdToggle.setAttribute('aria-pressed',String(renderMD))
   if(csvToggle)csvToggle.setAttribute('aria-pressed',String(renderCSV))
+ }
+ const partialNotice=()=>{
+  const hasTotal=typeof totalBytes==='number'&&Number.isFinite(totalBytes)&&totalBytes>buffer.byteLength
+  const totalTxt=hasTotal?size(totalBytes):''
+  const l=lang()
+  if(opts?.previewOnly){
+   return hasTotal
+    ?(l==='en'?`Showing first 512 KB (total file size ${totalTxt}); this share is preview-only with downloads disabled.`:l==='ja'?`先頭 512 KB のみ表示しています（ファイル合計 ${totalTxt}）。プレビュー専用のためダウンロードできません。`:`仅显示前 512 KB（文件总计 ${totalTxt}）；当前为仅预览模式，未开放下载。`)
+    :t('仅显示前 512 KB；当前为仅预览模式，未开放下载。|Showing first 512 KB; this share is preview-only with downloads disabled.|先頭 512 KB のみ表示しています。プレビュー専用のためダウンロードできません。')
+  }
+  return hasTotal
+   ?(l==='en'?`Showing first 512 KB (total file size ${totalTxt}); download the file to view the full content.`:l==='ja'?`先頭 512 KB のみ表示しています（ファイル合計 ${totalTxt}）。全文はダウンロードしてご確認ください。`:`仅显示前 512 KB（文件总计 ${totalTxt}）；如需查看完整内容请下载。`)
+   :t('仅显示前 512 KB；如需查看完整内容请下载。|Showing first 512 KB; download the file to view the full content.|先頭 512 KB のみ表示しています。全文はダウンロードしてご確認ください。')
  }
  const render=()=>{
  syncToggles()
@@ -341,8 +354,10 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
   const parsed=parseCSV(text,CSV_MAX_ROWS)
   const notices:HTMLElement[]=[]
   if(opts?.notice)notices.push(hint(opts.notice))
-  if(partial)notices.push(hint('仅显示前 512 KB|Showing first 512 KB|先頭512 KBを表示'))
-  if(parsed.truncated)notices.push(hint('CSV 表格仅展示前 1,000 行；如需查看完整内容请下载。|CSV table shows the first 1,000 rows; download the file for the full dataset.|CSV テーブルは先頭 1,000 行のみ表示しています。全データはダウンロードしてご確認ください。'))
+  if(partial)notices.push(h('p','muted wrap',partialNotice()))
+  if(parsed.truncated)notices.push(hint(opts?.previewOnly
+   ?'CSV 表格仅展示前 1,000 行；当前为仅预览模式，未开放下载。|CSV table shows the first 1,000 rows; this share is preview-only with downloads disabled.|CSV テーブルは先頭 1,000 行のみ表示しています。プレビュー専用のためダウンロードできません。'
+   :'CSV 表格仅展示前 1,000 行；如需查看完整内容请下载。|CSV table shows the first 1,000 rows; download the file for the full dataset.|CSV テーブルは先頭 1,000 行のみ表示しています。全データはダウンロードしてご確認ください。'))
   if(!parsed.rows.length){
    area.replaceChildren(...notices,hint(empty))
    return
@@ -384,7 +399,7 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  const lines=text.split(/\r?\n/)
  const matches=q?lines.filter(s=>s.toLocaleLowerCase().includes(q)):lines
  const result=renderMD&&!q?markdown(text):h('pre','wrap',matches.join('\n'))
- area.replaceChildren(...(opts?.notice?[hint(opts.notice)]:[]),...(partial?[hint('仅显示前 512 KB|Showing first 512 KB|先頭512 KBを表示')]:[]),...(q?[hint(matches.length+' '+t('行|lines|行'))]:[]),result)
+ area.replaceChildren(...(opts?.notice?[hint(opts.notice)]:[]),...(partial?[h('p','muted wrap',partialNotice())]:[]),...(q?[hint(matches.length+' '+t('行|lines|行'))]:[]),result)
  }
  coding.onchange=render
  find.oninput=render
@@ -418,7 +433,7 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
    const count=Number(r.headers.get('Content-Range')?.split('/')[1]||r.headers.get('Content-Length'))
    const buffer=await (await r.blob()).slice(0,524288).arrayBuffer()
    if(ctrl.signal.aborted||rc.signal.aborted||seq!==reqSeq)return
-   show(buffer,count>buffer.byteLength)
+   show(buffer,count>buffer.byteLength,Number.isFinite(count)&&count>0?count:undefined)
   }catch(e){
    if(ctrl.signal.aborted||rc.signal.aborted||seq!==reqSeq)return
    if(opts?.onNonText&&e instanceof ApiError&&(e.code==='transcoding'||e.code==='transcode_disabled'||e.code==='probe'||e.status===415)){
