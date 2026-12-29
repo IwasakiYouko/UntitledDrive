@@ -3825,7 +3825,7 @@ export function publicView(token:string,signal?:AbortSignal){
     const errEl=h('div','error wrap',t('无法打开该子目录：该目录可能已被删除、移动，或分享链接已失效。|Unable to open this subfolder: it may have been moved or deleted, or the share link may no longer be valid.|このサブフォルダを開けません。移動・削除されたか、共有リンクが無効になった可能性があります。'))
     errEl.role='alert'
     const ops=row(backParentBtn,backRootBtn,retryBtn)
-    box.replaceChildren(...[errCrumbs,errEl,ops,hint(publicPrivacyNotice)].filter((x):x is Node|string=>!!x))
+    box.replaceChildren(...[errCrumbs,errEl,ops,hint(publicPrivacyNotice)].filter((x):x is HTMLElement=>Boolean(x)))
     const focusEl=backParentBtn||backRootBtn||retryBtn
     if(req.focusKind&&focusEl.isConnected&&canFocusBox())focusEl.focus({preventScroll:true})
     return
@@ -3840,7 +3840,7 @@ export function publicView(token:string,signal?:AbortSignal){
     focusKind:'heading'
    }),'outline'):null
    const ops=row(retryBtn,clearSearchRetryBtn,backParentBtn,backRootBtn)
-   box.replaceChildren(...[errCrumbs,tempBanner,errEl,ops,hint(publicPrivacyNotice)].filter((x):x is Node|string=>!!x))
+   box.replaceChildren(...[errCrumbs,tempBanner,errEl,ops,hint(publicPrivacyNotice)].filter((x):x is HTMLElement=>Boolean(x)))
    if(req.focusKind&&retryBtn.isConnected&&canFocusBox())retryBtn.focus({preventScroll:true})
   }finally{
    if(browseCtrl===ctrl)browseCtrl=null
