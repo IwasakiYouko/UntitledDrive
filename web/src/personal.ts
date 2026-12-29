@@ -548,7 +548,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
      return
     }
     if(e instanceof ApiError&&e.code==='conflict'){
-     errBox.textContent=t('该邮箱已被其他账号验证绑定，请更换其他邮箱。|This email address is already verified by another account. Use a different email.|このメールアドレスは別のアカウントで確認済みです。別のアドレスを指定してください。')
+     errBox.textContent=t('该邮箱不可用，请更换其他邮箱。|This email address is unavailable. Please use a different email.|このメールアドレスは使用できません。別のアドレスを指定してください。')
      return
     }
     if(e instanceof ApiError&&e.code==='smtp'){

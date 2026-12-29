@@ -910,6 +910,9 @@ func (c *request) manageUser(key, op string) any {
 			if len(m) != 1 || !(m.s("role") == "admin" || m.s("role") == "user" || m.s("role") == "superadmin") {
 				bad()
 			}
+			if m.s("role") != "superadmin" {
+				c.guardLastActiveSuperadmin(u)
+			}
 			c.rows("update users set role=$2 where id=$1", key, m.s("role"))
 		}
 		if m.has("status") {
@@ -917,6 +920,9 @@ func (c *request) manageUser(key, op string) any {
 			case "active", "disabled", "pending":
 			default:
 				bad()
+			}
+			if m.s("status") != "active" {
+				c.guardLastActiveSuperadmin(u)
 			}
 			if m.has("expectedStatus") {
 				if c.one("update users set status=$2 where id=$1 and status=$3 returning id", key, m.s("status"), m.s("expectedStatus")) == nil {
@@ -1022,6 +1028,7 @@ func (c *request) manageUser(key, op string) any {
 			bad()
 		}
 		c.recent()
+		c.guardLastActiveSuperadmin(u)
 		oldAvatar := c.one("select avatar_id from users where id=$1", key).s("avatar_id")
 		c.rows("delete from users where id=$1", key)
 		c.queueEvictUser(key, "auth_changed")
@@ -1084,4 +1091,11 @@ func (c *request) manageUser(key, op string) any {
 	}
 	bad()
 	return nil
+}
+
+func (c *request) guardLastActiveSuperadmin(u M) {
+	if u.s("role") == "superadmin" && u.s("status") == "active" &&
+		c.one("select count(*) n from users where role='superadmin' and status='active' and id<>$1", u.s("id")).n("n") < 1 {
+		fail(409, "last_superadmin", "系统至少须保留一位可用的超级管理员")
+	}
 }

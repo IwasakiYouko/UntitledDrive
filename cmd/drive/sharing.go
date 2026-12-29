@@ -1101,8 +1101,8 @@ func (c *request) tryLinkBatchItem(itemID, act string, hasDays bool, addDays int
 	return out, nil
 }
 func (c *request) public(p []string) any {
-	l := require(c.one("select l.*,t.owner file_owner,t.name file_name,l.expires<=now() expired from links l join tree t on t.id=l.file join users u on u.id=t.owner where l.token=$1 and not t.trashed and u.status='active'", digest(p[1])))
-	if l.b("expired") || l.has("revoked") || l.has("hidden_at") {
+	l := require(c.one("select l.*,t.owner file_owner,t.name file_name,u.status owner_status,l.expires<=now() expired from links l join tree t on t.id=l.file join users u on u.id=t.owner where l.token=$1 and not t.trashed", digest(p[1])))
+	if l.b("expired") || l.has("revoked") || l.has("hidden_at") || l.s("owner_status") != "active" {
 		fail(410, "gone", "链接已失效")
 	}
 	op := p[2]

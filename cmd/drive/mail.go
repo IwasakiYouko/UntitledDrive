@@ -154,6 +154,18 @@ func sendLogged(to, msg, purpose, actor string) int64 {
 	return dur
 }
 
+func sendSecurityNoticeBestEffort(to, msg, actor string) {
+	if !validEmailFormat(to) {
+		return
+	}
+	dur, errCode, _ := sendSMTP(to, msg)
+	if errCode != "" {
+		recordMailLog(to, "security", "failed", errCode, actor, dur)
+		return
+	}
+	recordMailLog(to, "security", "sent", "", actor, dur)
+}
+
 func send(to, msg string) {
 	sendLogged(to, msg, "security", "")
 }
@@ -379,8 +391,20 @@ func (c *request) mail() any {
 	case "reset":
 		c.resetPassword(uid, m.s("password"))
 	case "verify":
+		prev := c.one("select email,verified from users where id=$1", uid)
 		c.rows("update users set email=$2,verified=true where id=$1", uid, email)
 		c.audit("email-verify", uid)
+		if prev != nil && prev.b("verified") {
+			oldEmail := strings.TrimSpace(prev.s("email"))
+			if oldEmail != "" && !strings.EqualFold(oldEmail, email) {
+				c.rows("delete from sessions where uid=$1 and id<>$2", uid, c.sid)
+				c.queueEvictOtherSessions(uid, c.sid, "auth_changed")
+				c.notify(uid, "账号绑定邮箱已更换，其他登录设备已全部下线；如非本人操作请联系管理员")
+				c.onCommit = append(c.onCommit, func() {
+					sendSecurityNoticeBestEffort(oldEmail, "您的账号绑定邮箱已更换。如非本人操作，请联系管理员。", uid)
+				})
+			}
+		}
 	}
 	return nil
 }
