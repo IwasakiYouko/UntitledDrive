@@ -91,7 +91,12 @@ func TestObs02StructuredAppLogRotationRedactionAndNoBodyLeak(t *testing.T) {
 	//    exact UID/status/result/duration_ms/request_id, and zero leakage of file contents, query strings,
 	//    tokens, passwords, or Accept-Language (OBS-02 / GLB-05 / LANG-02.5).
 	_, d := setupSharedDriveFixture(t)
+	stateTmp := t.TempDir()
+	t.Setenv("DRIVE_STATE", stateTmp)
 	t.Cleanup(defaultAppLog.Close)
+	if gotDir := resolvedAppLogDir(); gotDir != filepath.Join(stateTmp, "logs") {
+		t.Fatalf("resolvedAppLogDir() = %q, want %q", gotDir, filepath.Join(stateTmp, "logs"))
+	}
 	cookie := seedUserSession(d, "u-obs02", "user", 64<<20)
 
 	secretMarker := "OBS02_CONTENT_MARKER_NEVER_IN_LOG_987654321"
