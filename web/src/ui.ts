@@ -46,23 +46,35 @@ export function toast(s:string,bad=false){
  const el=h('div','toast'+(bad?' error':''),s);el.role=bad?'alert':'status';host.append(el)
  setTimeout(()=>el.remove(),bad?6500:3200)
 }
-export function actionToast(s:string,actionLabel:string,onAction:Action,ms=5000,bad=false){
+let actionToastSeq=0
+export function actionToast(s:string,actionLabel:string,onAction:Action,ms=5000,bad=false,onDismissFocus?:()=>void){
  let settled=false
- const el=h('div','toast toastAction'+(bad?' error':''),h('span','wrap',s))
+ const msgEl=h('span','wrap',s)
+ msgEl.id='action-toast-'+(++actionToastSeq)
+ const el=h('div','toast toastAction'+(bad?' error':''),msgEl)
  el.role=bad?'alert':'status'
- const timer=window.setTimeout(()=>el.remove(),ms)
+ const removeToast=(wasFocusedOverride=false)=>{
+  const wasFocused=wasFocusedOverride||el.contains(document.activeElement)
+  el.remove()
+  if(wasFocused&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected)){
+   onDismissFocus?.()
+  }
+ }
+ const timer=window.setTimeout(()=>removeToast(false),ms)
  const b=h('button','outline toastBtn',t(actionLabel))
  b.type='button'
+ b.setAttribute('aria-describedby',msgEl.id)
  b.onclick=async()=>{
   if(settled)return
   settled=true
   clearTimeout(timer)
+  const wasFocused=el.contains(document.activeElement)
   b.disabled=true
-  try{await onAction()}catch(e){fail(e)}finally{el.remove()}
+  try{await onAction()}catch(e){fail(e)}finally{removeToast(wasFocused)}
  }
  el.append(b)
  document.body.append(el)
- return ()=>{clearTimeout(timer);el.remove()}
+ return ()=>{clearTimeout(timer);removeToast(false)}
 }
 const errors:Data={
  invalid:'请检查输入内容|Check the supplied values|入力内容を確認してください',

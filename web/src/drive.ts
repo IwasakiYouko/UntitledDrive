@@ -430,7 +430,7 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
    const srcId=typeof r.sourceId==='string'?r.sourceId:''
    if(srcId)return okIdSet.has(srcId)
    const rid=typeof r.id==='string'?r.id:''
-   return !rid||okIdSet.has(rid)
+   return Boolean(rid&&okIdSet.has(rid))
   })
   :[]
  const okCount=okIds.length
@@ -455,8 +455,15 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  }
  const skippedResults=okResults.filter(r=>r.skipped===true)
  const overwrittenResults=okResults.filter(r=>r.overwritten===true)
- const movedResults=okResults.filter(r=>r.skipped!==true&&r.overwritten!==true&&String(r.oldParentId||'')!==String(r.parentId||''))
- const inPlaceResults=okResults.filter(r=>r.skipped!==true&&r.overwritten!==true&&String(r.oldParentId||'')===String(r.parentId||''))
+ const seenMovedIds=new Set<string>()
+ const movedResults=okResults.filter(r=>{
+  if(r.skipped===true||r.overwritten===true)return false
+  if(typeof r.id!=='string'||!r.id||!okIdSet.has(r.id)||seenMovedIds.has(r.id))return false
+  if(typeof r.oldParentId!=='string'||typeof r.parentId!=='string'||r.oldParentId===r.parentId)return false
+  seenMovedIds.add(r.id)
+  return true
+ })
+ const inPlaceResults=okResults.filter(r=>r.skipped!==true&&r.overwritten!==true&&typeof r.oldParentId==='string'&&typeof r.parentId==='string'&&r.oldParentId===r.parentId)
  const renamedResults=movedResults.filter(r=>Boolean(r.renamedFrom))
  const notes:string[]=[]
  if(renamedResults.length===1&&movedResults.length===1){
@@ -554,6 +561,8 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
    toast(l==='en'?`Undid move for ${undone.length} item(s).`:l==='ja'?`${undone.length} 件の移動を取り消しました。`:`已撤销移动，共恢复 ${undone.length} 项至原位置。`)
   }else if(!ctx?.signal.aborted&&!ctx?.isStaleView?.()&&!document.querySelector('dialog[open]')){
    showFileBatchFailures('撤销移动结果|Undo move results|移動取り消し結果',undone.length,undoFailed,names,ctx?.onFocusReturn,{signal:ctx?.signal,unconfirmed:undoUnconfirmed})
+  }else if(undone.length===0&&undoFailed.length===1&&!undoUnconfirmed.length){
+   toast(fileBatchFailureReason(undoFailed[0]),true)
   }else{
    toast(l==='en'
     ?`Undo move: ${undone.length} restored, ${undoFailed.length} failed${undoUnconfirmed.length?`, ${undoUnconfirmed.length} unconfirmed`:''}.`
@@ -561,7 +570,7 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
      ?`移動取り消し：復元 ${undone.length} 件、失敗 ${undoFailed.length} 件${undoUnconfirmed.length?`、未確認 ${undoUnconfirmed.length} 件`:''}。`
      :`撤销移动：恢复 ${undone.length} 项，失败 ${undoFailed.length} 项${undoUnconfirmed.length?`，结果未知 ${undoUnconfirmed.length} 项`:''}。`,true)
   }
- },5000,!allClean)
+ },5000,!allClean,()=>{if(!ctx?.signal.aborted&&!ctx?.isStaleView?.())ctx?.onFocusReturn?.()})
  return !allClean&&canModal?failureModal:null
 }
 async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,conflictMode='rename',targetOwnerId='',ctx?:BatchMutationContext):Promise<(()=>void)|null>{
