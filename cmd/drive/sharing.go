@@ -106,20 +106,28 @@ func (c *request) privacyRetention() M {
 	stor := c.settings("storage")
 	links := c.settings("links")
 	bk := c.settings("backup")
+	authCfg := c.settings("auth")
+	adminIdle := authCfg.n("adminIdle")
+	if adminIdle <= 0 {
+		adminIdle = 30
+	}
 	maxVersions, versionDays := storageVersionRetention(stor)
 	out := M{
-		"sessionDays":      int64(7),
-		"trashDays":        stor.n("trashDays"),
-		"maxVersions":      maxVersions,
-		"versionDays":      versionDays,
-		"expiredLinkDays":  int64(30),
-		"visitDays":        c.visitRetentionDays(),
-		"truncateVisitIp":  links.b("truncateIp"),
-		"auditDays":        c.auditRetentionDays(),
-		"truncateAuditIp":  c.auditTruncateIP(),
-		"mailLogDays":      int64(mailLogRetentionDays),
-		"notificationDays": int64(notificationRetentionDays),
-		"backupEnabled":    bk.b("enabled"),
+		"sessionDays":           int64(7),
+		"sessionShortHours":     int64(24),
+		"adminIdleMinutes":      adminIdle,
+		"trashDays":             stor.n("trashDays"),
+		"maxVersions":           maxVersions,
+		"versionDays":           versionDays,
+		"expiredLinkDays":       int64(30),
+		"visitDays":             c.visitRetentionDays(),
+		"truncateVisitIp":       links.b("truncateIp"),
+		"auditDays":             c.auditRetentionDays(),
+		"truncateAuditIp":       c.auditTruncateIP(),
+		"mailLogDays":           int64(mailLogRetentionDays),
+		"notificationDays":      int64(notificationRetentionDays),
+		"accountDeleteWaitDays": int64(7),
+		"backupEnabled":         bk.b("enabled"),
 	}
 	if bk.b("enabled") {
 		out["backupRetainDays"] = bk.n("retainDays")

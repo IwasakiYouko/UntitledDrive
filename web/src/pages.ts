@@ -474,15 +474,24 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
       ?`直近 ${maxVer} 件および ${verDays} 日以内の全バージョン`
       :`最近 ${maxVer} 个版本，且保留 ${verDays} 天内的全部版本`)
     :String(maxVer)
+   const sessDays=Number(ret.sessionDays??7)
+   const sessShortHrs=Number(ret.sessionShortHours??24)
+   const adminIdleMins=Number(ret.adminIdleMinutes??30)
+   const sessionText=readLang==='en'
+    ?`up to ${sessDays} day(s) with Remember me (${sessShortHrs} hours without); admin idle timeout ${adminIdleMins} minute(s)`
+    :readLang==='ja'
+     ?`ログイン状態保持で最大 ${sessDays} 日（未選択時は ${sessShortHrs} 時間）・管理画面アイドル期限 ${adminIdleMins} 分`
+     :`勾选记住我最长 ${sessDays} 天（未勾选 ${sessShortHrs} 小时）；后台空闲超时 ${adminIdleMins} 分钟`
    const rows:HTMLElement[]=[
-    h('li','',L('登录会话最长有效：|Login session max lifetime: |ログインセッション最大有効期間：')+daysText(ret.sessionDays??7)),
+    h('li','',L('登录会话保留与超时：|Login session lifetime & timeout: |ログインセッション期間・タイムアウト：')+sessionText),
     h('li','',L('回收站保留期限：|Trash retention: |ゴミ箱の保持期間：')+daysText(ret.trashDays??30)),
     h('li','',L('文件历史版本保留：|File version retention: |ファイル履歴バージョン保持：')+verRetentionText),
     h('li','',L('普通分享过期记录清理：|Expired share link cleanup: |期限切れ共有リンク記録の整理：')+daysText(ret.expiredLinkDays??30)),
     h('li','',L('分享访问记录保留期限：|Share visit log retention: |共有アクセス記録の保持期間：')+daysText(ret.visitDays??90)+' · '+L(ret.truncateVisitIp?'已开启 IP 截断（新记录 IPv4 仅存前三段 /24，IPv6 仅存前 48 位 /48）|IP truncation enabled (new records store IPv4 /24 or IPv6 /48 only)|IP短縮有効（新規記録はIPv4 /24・IPv6 /48のみ保存）':'未开启 IP 截断|IP truncation disabled|IP短縮無効')),
     h('li','',L('安全审计日志保留期限：|Security audit log retention: |セキュリティ監査ログの保持期間：')+daysText(ret.auditDays??365)+' · '+L(ret.truncateAuditIp?'已开启 IP 截断（新记录 IPv4 仅存前三段 /24，IPv6 仅存前 48 位 /48）|IP truncation enabled (new records store IPv4 /24 or IPv6 /48 only)|IP短縮有効（新規記録はIPv4 /24・IPv6 /48のみ保存）':'未开启 IP 截断|IP truncation disabled|IP短縮無効')),
     h('li','',L('邮件发送记录保留期限：|Email send log retention: |メール送信履歴の保持期間：')+daysText(ret.mailLogDays??90)+'（'+L('仅存脱敏邮箱、用途、渠道、结果与耗时，不含正文或验证码|stores masked email, purpose, channel, status, and duration only; no body or codes|マスク済みアドレス・用途・結果・所要時間のみ保存し本文・コードは非保存')+'）'),
-    h('li','',L('站内通知保留期限：|In-app notification retention: |サイト内通知の保持期間：')+daysText(ret.notificationDays??90))
+    h('li','',L('站内通知保留期限：|In-app notification retention: |サイト内通知の保持期間：')+daysText(ret.notificationDays??90)),
+    h('li','',L('账号删除等待期：|Account deletion waiting period: |アカウント削除待機期間：')+daysText(ret.accountDeleteWaitDays??7)+'（'+L('等待期内账号不可登录且分享失效，管理员可撤销删除，到期后清除|Account cannot sign in and shares are unavailable during the wait; admins may cancel deletion before purge|待機期間中はログインと共有が停止され、管理者が削除を取り消せます（期限後に完全削除）')+'）')
    ]
    if(ret.backupEnabled===true&&typeof ret.backupRetainDays==='number'){
     rows.push(h('li','',L('灾备快照与延迟清理保留期限：|Backup snapshot & deferred purge retention: |バックアップ・遅延削除の保持期間：')+daysText(ret.backupRetainDays)))
