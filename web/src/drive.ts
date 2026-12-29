@@ -47,7 +47,17 @@ const notifySpaceAndFilesChanged=()=>{
  window.dispatchEvent(new CustomEvent('spacechanged',{detail:uid?{uid}:{}}))
  if(uid)notifSync.broadcastFilesChanged(uid)
 }
-const openShare=(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|null;onClose?:()=>void})=>{void lazyChunk(()=>import('./media')).then(m=>m.share(x,onChanged,opts)).catch(fail)}
+let shareOpenSeq=0
+const openShare=(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|null;onClose?:()=>void;signal?:AbortSignal})=>{
+ const seq=++shareOpenSeq
+ void lazyChunk(()=>import('./media')).then(m=>{
+  if(seq!==shareOpenSeq||opts?.signal?.aborted)return
+  m.share(x,onChanged,opts)
+ }).catch(e=>{
+  if(seq!==shareOpenSeq||opts?.signal?.aborted)return
+  fail(e)
+ })
+}
 const openFolderDownload=(apiPath:string,filename:string,folderName:string,signal?:AbortSignal)=>lazyChunk(()=>import('./media')).then(m=>m.downloadFolderBundle(apiPath,filename,folderName,undefined,{signal})).catch(fail)
 const openMultiDownload=(ids:string[],filename:string,titleLabel:string,signal?:AbortSignal)=>lazyChunk(()=>import('./media')).then(m=>m.downloadMultiBundle(ids,filename,titleLabel,{signal})).catch(fail)
 const pickFiles=(parent:string)=>{void lazyChunk(()=>import('./upload')).then(m=>m.pick(parent)).catch(fail)}
@@ -2240,7 +2250,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(isUnavailFile(x)){openBtn.disabled=true;openBtn.setAttribute('aria-disabled','true')}
   out.unshift(openBtn)
  }
- if(one&&(!x.permission||x.permission==='owner')&&!x.shareRootId){const shareBtn:HTMLButtonElement=btn(shareText,()=>openShare(x,()=>scheduleSilentRefresh({reason:'share',opaque:true}),{opener:shareBtn,onClose:()=>focusEntry(x.id,'name',true)}));out.push(shareBtn)}
+ if(one&&(!x.permission||x.permission==='owner')&&!x.shareRootId){const shareBtn:HTMLButtonElement=btn(shareText,()=>openShare(x,()=>scheduleSilentRefresh({reason:'share',opaque:true}),{opener:shareBtn,onClose:()=>focusEntry(x.id,'name',true),signal}));out.push(shareBtn)}
  if(one&&writable){const renBtn:HTMLButtonElement=btn(rename,()=>renameItem(x,renBtn,makeMutCtx()));out.push(renBtn)}
  if(writable&&sameScope){const mvBtn:HTMLButtonElement=btn(move,()=>{if(moveOpInFlight){startMoveOp();return}destination(xs,'move',move,mvBtn,makeMutCtx())});out.push(mvBtn)}
  const cpBtn:HTMLButtonElement=btn(duplicate,()=>destination(xs,'copy',duplicate,cpBtn,makeMutCtx()))

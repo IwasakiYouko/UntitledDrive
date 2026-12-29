@@ -988,18 +988,25 @@ export function appearance(){
  };return box
 }
 let manualCopySeq=0
-export async function copyStrict(s:string,okText='已复制|Copied|コピーしました',silentFallback=false,onManualClose?:()=>void):Promise<boolean>{
- if(!s)return false
+export interface CopyStrictOptions{
+ signal?:AbortSignal
+ isActive?:()=>boolean
+}
+export async function copyStrict(s:string,okText='已复制|Copied|コピーしました',silentFallback=false,onManualClose?:()=>void,opts?:CopyStrictOptions):Promise<boolean>{
+ const isStale=()=>Boolean(opts?.signal?.aborted||(opts?.isActive&&!opts.isActive()))
+ if(!s||isStale())return false
  try{
-  if(!navigator.clipboard?.writeText)throw Error('clipboard unavailable')
+  if(typeof navigator==='undefined'||!navigator.clipboard?.writeText)throw Error('clipboard unavailable')
   await navigator.clipboard.writeText(s)
-  toast(t(okText))
+  if(!isStale())toast(t(okText))
   return true
  }catch{
-  if(!silentFallback){
+  if(!silentFallback&&!isStale()){
+   document.querySelectorAll<HTMLDialogElement>('dialog.manualCopyDlg[open]').forEach(old=>old.close())
    const tip=hint('浏览器未允许自动复制，请选中下方内容手动复制。|Automatic copy was blocked by the browser. Select and copy the text below.|自動コピーできませんでした。下の内容を選択して手動でコピーしてください。')
    tip.id='copy-manual-tip-'+(++manualCopySeq)
-   const e=h('textarea');e.readOnly=true;e.value=s
+   tip.setAttribute('role','status')
+   const e=h('textarea');e.readOnly=true;e.value=s;e.spellcheck=false
    e.rows=s.includes('\n')?Math.min(8,Math.max(3,s.split('\n').length)):2
    e.setAttribute('aria-label',t('待手动复制的内容|Text to copy manually|手動コピーする内容'))
    e.setAttribute('aria-describedby',tip.id)
@@ -1007,10 +1014,15 @@ export async function copyStrict(s:string,okText='已复制|Copied|コピーし�
    let d:HTMLDialogElement
    const closeBtn=btn(closeText,()=>d.close(),'end outline')
    d=modal('请手动复制|Copy manually|手動でコピー',tip,e,row(selectAllBtn,closeBtn))
-   if(onManualClose){
-    d.dataset.customFocus='1'
-    d.addEventListener('close',()=>{onManualClose()},{once:true})
-   }
+   d.classList.add('manualCopyDlg')
+   const closeOnAbort=()=>{if(d.open)d.close()}
+   opts?.signal?.addEventListener('abort',closeOnAbort,{once:true})
+   if(onManualClose)d.dataset.customFocus='1'
+   d.addEventListener('close',()=>{
+    opts?.signal?.removeEventListener('abort',closeOnAbort)
+    e.value=''
+    if(onManualClose&&!isStale()&&!document.querySelector('dialog[open]'))onManualClose()
+   },{once:true})
    e.focus({preventScroll:true})
    e.select()
   }

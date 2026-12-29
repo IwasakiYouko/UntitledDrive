@@ -1974,28 +1974,141 @@ function linkStatusBadge(st:ReturnType<typeof linkState>){
  const [label,cls]=map[st]
  return h('span',cls,t(label))
 }
-async function fetchAndCopyLink(linkId:string,which:'web'|'direct',onInvalidated?:()=>void,onManualClose?:()=>void){
- try{
-  const r=await post('/links/'+id(linkId)+'/copy')
-  const raw=which==='direct'?r.directUrl:r.url
-  if(!raw){
-   toast(t('该链接当前不可用此类型地址，请刷新后重试。|This URL type is not available for this link. Refresh and retry.|この種類のURLは利用できません。更新してください。'),true)
-   onInvalidated?.()
-   return
+const clipboardUnavailableHint='无法自动写入剪贴板（浏览器拒绝或当前环境不支持），当前链接已保留在下方，请选中后按 Ctrl/Cmd+C 手动复制。|Clipboard write was blocked or unavailable in this browser. The current link is kept below—select it and press Ctrl/Cmd+C to copy manually.|クリップボードへの書き込みが拒否されたか利用できません。下のリンクを選択し、Ctrl/Cmd+C で手動コピーしてください。'
+const selectLinkLabel='全选链接|Select link|リンクを選択'
+const retryCopyLabel='重试复制|Retry copy|再コピー'
+const dismissCopyLabel='隐藏提示|Dismiss|閉じる'
+let shareUrlFieldSeq=0
+function makeSelectableShareUrlField(url:string,ariaLabel:string,opts?:{initialError?:string}){
+ const urlField=h('textarea','qrUrlText')
+ urlField.readOnly=true
+ urlField.spellcheck=false
+ urlField.rows=2
+ urlField.value=url
+ urlField.setAttribute('aria-label',ariaLabel)
+ const alertEl=h('p','envNotice wrap')
+ alertEl.id='share-copy-err-'+(++shareUrlFieldSeq)
+ alertEl.setAttribute('role','alert')
+ if(opts?.initialError){
+  alertEl.textContent=opts.initialError
+  alertEl.hidden=false
+  urlField.setAttribute('aria-describedby',alertEl.id)
+ }else{
+  alertEl.hidden=true
+ }
+ const selectBtn=btn(selectLinkLabel,()=>{urlField.focus({preventScroll:true});urlField.select()},'outline')
+ const showCopyFailed=(msg?:string)=>{
+  const text=msg||t(clipboardUnavailableHint)
+  const sameVisible=!alertEl.hidden&&alertEl.textContent===text
+  alertEl.hidden=false
+  urlField.setAttribute('aria-describedby',alertEl.id)
+  if(sameVisible){
+   alertEl.textContent=''
+   queueMicrotask(()=>{if(alertEl.isConnected&&!alertEl.hidden)alertEl.textContent=text})
+  }else{
+   alertEl.textContent=text
   }
-  await copyStrict(localURL(raw),which==='direct'?'已复制直链|Direct link copied|直接リンクをコピーしました':'已复制网页链接|Share link copied|共有リンクをコピーしました',false,onManualClose)
- }catch(e){
-  if(e instanceof ApiError&&(e.status===410||e.status===404||e.status===422||['gone','limit','link_unrecoverable'].includes(e.code))){
-   const text=e.code==='link_unrecoverable'
-    ?'无法取回原链接（密文缺失或不可恢复），如需分享请重新创建链接。|Original link cannot be recovered. Create a new share link.|元のリンクを取得できません。新しく共有リンクを作成してください。'
-    :e.code==='limit'
-    ?'分享访问次数已用尽，当前不可复制（提高上限后可继续复制）。|Share download limit reached; cannot copy until limit is raised.|アクセス上限に達しているためコピーできません（上限を引き上げると再開できます）。'
-    :'链接已失效、已过期或已撤销，无法复制。|Link is expired, revoked, or unavailable and cannot be copied.|リンクは期限切れまたは失効済みのためコピーできません。'
-   toast(t(text),true)
-   onInvalidated?.()
-   return
+ }
+ const clearCopyFailed=()=>{
+  alertEl.textContent=''
+  alertEl.hidden=true
+  urlField.removeAttribute('aria-describedby')
+ }
+ const clear=()=>{
+  urlField.value=''
+  clearCopyFailed()
+ }
+ return {field:urlField,alertEl,selectBtn,showCopyFailed,clearCopyFailed,clear}
+}
+interface LinkCopySession{
+ copyLink:(linkId:string,which:'web'|'direct',slot:HTMLElement,triggerBtn:HTMLButtonElement,itemLabel?:string,onInvalidated?:()=>void)=>Promise<void>
+ cancel:()=>void
+}
+function createLinkCopySession(parentSignal?:AbortSignal):LinkCopySession{
+ let seq=0
+ let activeCtrl:AbortController|null=null
+ let clearActiveFallback:(()=>void)|null=null
+ const clearFallback=()=>{clearActiveFallback?.();clearActiveFallback=null}
+ const cancel=()=>{
+  seq++
+  activeCtrl?.abort()
+  activeCtrl=null
+  clearFallback()
+ }
+ parentSignal?.addEventListener('abort',cancel,{once:true})
+ return {
+  cancel,
+  async copyLink(linkId:string,which:'web'|'direct',slot:HTMLElement,triggerBtn:HTMLButtonElement,itemLabel?:string,onInvalidated?:()=>void){
+   if(parentSignal?.aborted||!slot.isConnected)return
+   const mySeq=++seq
+   activeCtrl?.abort()
+   clearFallback()
+   const ctrl=new AbortController()
+   activeCtrl=ctrl
+   const isStillActive=()=>mySeq===seq&&!ctrl.signal.aborted&&!parentSignal?.aborted&&slot.isConnected
+   const okText=which==='direct'?'已复制直链|Direct link copied|直接リンクをコピーしました':'已复制网页链接|Share link copied|共有リンクをコピーしました'
+   const typeLabel=t(which==='direct'?'文件直链|Direct file link|直接リンク':'网页分享链接|Web share link|共有ページリンク')
+   try{
+    const r=await api('/links/'+id(linkId)+'/copy','POST',{},ctrl.signal)
+    if(!isStillActive())return
+    const raw=which==='direct'?r.directUrl:r.url
+    if(!raw){
+     toast(t('该链接当前不可用此类型地址，请刷新后重试。|This URL type is not available for this link. Refresh and retry.|この種類のURLは利用できません。更新してください。'),true)
+     onInvalidated?.()
+     return
+    }
+    const targetUrl=localURL(raw)
+    const copied=await copyStrict(targetUrl,okText,true,undefined,{signal:ctrl.signal,isActive:isStillActive})
+    if(copied||!isStillActive())return
+    const fieldAria=itemLabel?`${typeLabel}：${itemLabel}`:typeLabel
+    const urlField=makeSelectableShareUrlField(targetUrl,fieldAria,{initialError:t(clipboardUnavailableHint)})
+    let panel:HTMLElement|null=null
+    const closeFallback=(refocusTrigger:boolean)=>{
+     urlField.clear()
+     slot.replaceChildren()
+     slot.hidden=true
+     if(clearActiveFallback===wipeOnly)clearActiveFallback=null
+     if(refocusTrigger&&!parentSignal?.aborted&&triggerBtn.isConnected&&!triggerBtn.disabled){
+      const openDialogs=document.querySelectorAll('dialog[open]')
+      const topDialog=openDialogs[openDialogs.length-1]||null
+      if(!topDialog||topDialog.contains(triggerBtn))triggerBtn.focus({preventScroll:true})
+     }
+    }
+    const wipeOnly=()=>closeFallback(false)
+    const retryBtn:HTMLButtonElement=btn(retryCopyLabel,async()=>{
+     const retryActive=()=>mySeq===seq&&!ctrl.signal.aborted&&!parentSignal?.aborted&&Boolean(panel?.isConnected)
+     if(!retryActive())return
+     const wasOnRetry=document.activeElement===retryBtn
+     const ok=await copyStrict(targetUrl,okText,true,undefined,{signal:ctrl.signal,isActive:retryActive})
+     if(!retryActive())return
+     if(ok){
+      const shouldRefocus=wasOnRetry&&(document.activeElement===retryBtn||document.activeElement===document.body||document.activeElement===null)
+      closeFallback(shouldRefocus)
+     }else{
+      urlField.showCopyFailed()
+     }
+    },'outline')
+    const dismissBtn=btn(dismissCopyLabel,()=>closeFallback(true),'outline')
+    const headLabel=itemLabel?`${typeLabel} · ${itemLabel}`:typeLabel
+    panel=h('div','stack qrUrlRow',h('small','muted wrap',headLabel),urlField.alertEl,urlField.field,row(urlField.selectBtn,retryBtn,dismissBtn))
+    slot.replaceChildren(panel)
+    slot.hidden=false
+    clearActiveFallback=wipeOnly
+   }catch(e){
+    if(!isStillActive()||(e instanceof DOMException&&e.name==='AbortError'))return
+    if(e instanceof ApiError&&(e.status===410||e.status===404||e.status===422||['gone','limit','link_unrecoverable'].includes(e.code))){
+     const text=e.code==='link_unrecoverable'
+      ?'无法取回原链接（密文缺失或不可恢复），如需分享请重新创建链接。|Original link cannot be recovered. Create a new share link.|元のリンクを取得できません。新しく共有リンクを作成してください。'
+      :e.code==='limit'
+      ?'分享访问次数已用尽，当前不可复制（提高上限后可继续复制）。|Share download limit reached; cannot copy until limit is raised.|アクセス上限に達しているためコピーできません（上限を引き上げると再開できます）。'
+      :'链接已失效、已过期或已撤销，无法复制。|Link is expired, revoked, or unavailable and cannot be copied.|リンクは期限切れまたは失効済みのためコピーできません。'
+     toast(t(text),true)
+     onInvalidated?.()
+     return
+    }
+    toast(t('暂时无法取回链接，请稍后重试。|Temporarily unable to retrieve the link. Please retry later.|一時的にリンクを取得できません。後で再試行してください。'),true)
+   }
   }
-  toast(t('暂时无法取回链接，请稍后重试。|Temporarily unable to retrieve the link. Please retry later.|一時的にリンクを取得できません。後で再試行してください。'),true)
  }
 }
 function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
@@ -2125,10 +2238,14 @@ async function buildShareQRBlock(webURL:string,opts:{protectedLink:boolean;hasDi
  const el=h('div','stack qrBlock',qrSlot,notes)
  return {el,clear(){qrSlot.replaceChildren()}}
 }
-function openLinkQRModal(r:Data,onInvalidated:()=>void){
+function openLinkQRModal(r:Data,onInvalidated:()=>void,parentSignal?:AbortSignal){
+ if(parentSignal?.aborted)return
+ document.querySelectorAll<HTMLDialogElement>('dialog.shareQrDlg[open]').forEach(old=>old.close())
  const body=div()
  const d=modal('网页分享二维码|Web share QR code|共有リンクのQRコード',body)
+ d.classList.add('shareQrDlg')
  let closed=false
+ let reqCtrl:AbortController|null=null
  let activeClear:(()=>void)|null=null
  let currentUrl=''
  const wipe=()=>{
@@ -2137,13 +2254,23 @@ function openLinkQRModal(r:Data,onInvalidated:()=>void){
   currentUrl=''
   body.replaceChildren()
  }
- d.addEventListener('close',()=>{closed=true;wipe()},{once:true})
+ const closeOnParentAbort=()=>{if(d.open)d.close()}
+ parentSignal?.addEventListener('abort',closeOnParentAbort,{once:true})
+ d.addEventListener('close',()=>{
+  closed=true
+  parentSignal?.removeEventListener('abort',closeOnParentAbort)
+  reqCtrl?.abort();reqCtrl=null
+  wipe()
+ },{once:true})
  const fetchFresh=async()=>{
+  reqCtrl?.abort()
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
   wipe()
   body.replaceChildren(h('div','loading',t('正在取回网页链接并本地生成二维码…|Retrieving web link and generating QR code locally…|共有リンクを取得しQRコードをローカル生成中…')))
   try{
-   const res=await post('/links/'+id(r.id)+'/copy')
-   if(closed||!d.open)return
+   const res=await api('/links/'+id(r.id)+'/copy','POST',{},ctrl.signal)
+   if(closed||!d.open||ctrl.signal.aborted||parentSignal?.aborted)return
    const raw=typeof res.url==='string'?res.url:''
    if(!raw){
     const errEl=h('div','error',t('当前无法取回有效的网页分享链接，请刷新后重试。|No valid web share URL is available for this link. Refresh and retry.|有効な共有ページURLを取得できません。更新して再試行してください。'))
@@ -2154,26 +2281,34 @@ function openLinkQRModal(r:Data,onInvalidated:()=>void){
     onInvalidated()
     return
    }
-   currentUrl=localURL(raw)
+   const url=localURL(raw)
+   currentUrl=url
    const hasDirect=!!(res.direct&&!res.previewOnly&&res.directUrl)
-   const qr=await buildShareQRBlock(currentUrl,{protectedLink:!!r.protected,hasDirect})
-   if(closed||!d.open){qr.clear();return}
-   activeClear=qr.clear
-   const urlEl=h('code','wrap qrUrlText',currentUrl)
-   const copyBtn:HTMLButtonElement=btn(copyWebLabel,()=>copyStrict(currentUrl,'已复制网页链接|Share link copied|共有リンクをコピーしました',false,()=>{if(d.open&&copyBtn.isConnected)copyBtn.focus({preventScroll:true})}),'primary')
+   const qr=await buildShareQRBlock(url,{protectedLink:!!r.protected,hasDirect})
+   if(closed||!d.open||ctrl.signal.aborted||parentSignal?.aborted){qr.clear();return}
+   const itemTitle=String(r.fileName||r.name||'')
+   const urlField=makeSelectableShareUrlField(url,itemTitle?`${t('网页分享链接|Web share link|共有ページリンク')}：${itemTitle}`:t('网页分享链接|Web share link|共有ページリンク'))
+   activeClear=()=>{qr.clear();urlField.clear()}
+   const isQrActive=()=>!closed&&d.open&&!ctrl.signal.aborted&&!parentSignal?.aborted&&currentUrl===url
+   const copyBtn:HTMLButtonElement=btn(copyWebLabel,async()=>{
+    const ok=await copyStrict(url,'已复制网页链接|Share link copied|共有リンクをコピーしました',true,undefined,{signal:ctrl.signal,isActive:isQrActive})
+    if(!isQrActive())return
+    if(ok)urlField.clearCopyFailed()
+    else urlField.showCopyFailed()
+   },'primary')
    const closeBtn=btn(closeText,()=>d.close(),'outline')
-   const ops=row(copyBtn,closeBtn)
+   const ops=row(copyBtn,urlField.selectBtn,closeBtn)
    ops.classList.add('qrActions')
    body.replaceChildren(
-    h('strong','wrap',String(r.fileName||r.name||'')),
+    h('strong','wrap',itemTitle),
     qr.el,
-    h('div','stack qrUrlRow',h('small','muted',t('网页分享链接|Web share link|共有ページリンク')),urlEl),
+    h('div','stack qrUrlRow',h('small','muted',t('网页分享链接|Web share link|共有ページリンク')),urlField.field,urlField.alertEl),
     ...(hasDirect?[hint('如需文件直链，请关闭后使用列表中的「复制直链」按钮单独获取。|To copy the direct file link, use "Copy direct link" in the list.|直接リンクは一覧の「直接リンクをコピー」から個別に取得してください。')]:[]),
     ops
    )
    if(d.open)copyBtn.focus({preventScroll:true})
   }catch(e){
-   if(closed||!d.open)return
+   if(closed||!d.open||ctrl.signal.aborted||parentSignal?.aborted||(e instanceof DOMException&&e.name==='AbortError'))return
    wipe()
    if(isChunkLoadError(e)){
     const errEl=h('div','error',message(e))
@@ -2212,19 +2347,19 @@ function openLinkQRModal(r:Data,onInvalidated:()=>void){
  }
  void fetchFresh()
 }
-function linkCopyButtons(r:Data,onInvalidated:()=>void,itemLabel?:string,focusPrefix?:string){
+function linkCopyButtons(r:Data,onInvalidated:()=>void,copySession:LinkCopySession,fallbackSlot:HTMLElement,itemLabel?:string,focusPrefix?:string,parentSignal?:AbortSignal){
  const out:HTMLElement[]=[]
  if(!r.copyable)return out
- const webBtn:HTMLButtonElement=btn(copyWebLabel,()=>fetchAndCopyLink(r.id,'web',onInvalidated,()=>{if(webBtn.isConnected)webBtn.focus({preventScroll:true})}),'outline')
+ const webBtn:HTMLButtonElement=btn(copyWebLabel,()=>copySession.copyLink(String(r.id),'web',fallbackSlot,webBtn,itemLabel,onInvalidated),'outline')
  if(itemLabel)webBtn.setAttribute('aria-label',`${t(copyWebLabel)}：${itemLabel}`)
  if(focusPrefix)webBtn.dataset.linkFocus=`${focusPrefix}:copyWeb`
  out.push(webBtn)
- const qrBtn=btn(qrWebLabel,()=>openLinkQRModal(r,onInvalidated),'outline')
+ const qrBtn=btn(qrWebLabel,()=>{copySession.cancel();openLinkQRModal(r,onInvalidated,parentSignal)},'outline')
  if(itemLabel)qrBtn.setAttribute('aria-label',`${t(qrWebLabel)}：${itemLabel}`)
  if(focusPrefix)qrBtn.dataset.linkFocus=`${focusPrefix}:qr`
  out.push(qrBtn)
  if(r.direct&&!r.previewOnly){
-  const directBtn:HTMLButtonElement=btn(copyDirectLabel,()=>fetchAndCopyLink(r.id,'direct',onInvalidated,()=>{if(directBtn.isConnected)directBtn.focus({preventScroll:true})}),'outline')
+  const directBtn:HTMLButtonElement=btn(copyDirectLabel,()=>copySession.copyLink(String(r.id),'direct',fallbackSlot,directBtn,itemLabel,onInvalidated),'outline')
   if(itemLabel)directBtn.setAttribute('aria-label',`${t(copyDirectLabel)}：${itemLabel}`)
   if(focusPrefix)directBtn.dataset.linkFocus=`${focusPrefix}:copyDirect`
   out.push(directBtn)
@@ -2232,12 +2367,20 @@ function linkCopyButtons(r:Data,onInvalidated:()=>void,itemLabel?:string,focusPr
  return out
 }
 
-export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|null;onClose?:()=>void}){
- document.querySelectorAll<HTMLDialogElement>('dialog.shareDlg[open]').forEach(old=>old.close())
+export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|null;onClose?:()=>void;signal?:AbortSignal}){
+ if(opts?.signal?.aborted)return
+ document.querySelectorAll<HTMLDialogElement>('dialog.shareDlg[open],dialog.shareQrDlg[open],dialog.manualCopyDlg[open]').forEach(old=>old.close())
+ const bindRouteAbort=(d:HTMLDialogElement)=>{
+  if(!opts?.signal)return
+  const closeOnAbort=()=>{if(d.open)d.close()}
+  opts.signal.addEventListener('abort',closeOnAbort,{once:true})
+  d.addEventListener('close',()=>{opts.signal?.removeEventListener('abort',closeOnAbort)},{once:true})
+ }
  const bindReturnFocus=(d:HTMLDialogElement)=>{
   if(!opts?.opener&&!opts?.onClose)return
   d.dataset.customFocus='1'
   d.addEventListener('close',()=>{
+   if(opts.signal?.aborted||document.querySelector('dialog[open]'))return
    if(opts.opener?.isConnected&&!(opts.opener as HTMLButtonElement).disabled){
     opts.opener.focus({preventScroll:true})
     return
@@ -2250,6 +2393,7 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
   const box=div(),d=modal('共享信息|Share info|共有情報',h('strong','wrap',x.name),box)
   d.classList.add('shareDlg')
   d.addEventListener('close',()=>{dlgCtrl.abort()},{once:true})
+  bindRouteAbort(d)
   bindReturnFocus(d)
   void load(box,async()=>{
    const info=await api<Entry>(filePath(x.id),'GET',undefined,dlgCtrl.signal)
@@ -2295,6 +2439,7 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
  let tabSeq=0
  const box=div(),d=modal('分享|Share|共有',h('strong','wrap',x.name),box)
  d.classList.add('shareDlg')
+ bindRouteAbort(d)
  bindReturnFocus(d)
  let clearCreated:(()=>void)|null=null
  let linksTabBtn:HTMLButtonElement|null=null
@@ -2360,6 +2505,7 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
   const pol=normalizePolicy(existingRes.policy)
   if(state.user)state.user.linkPolicy=pol
   const existing:Data[]=existingRes.items||[]
+  const linksCopySession=createLinkCopySession(ctrl.signal)
   const listSection=h('section','stack shareSection',h('h3','',t('此项目的已有链接|Existing links for this item|この項目の既存リンク')))
   if(!existing.length){
    listSection.append(hint('暂未创建分享链接|No share links yet|共有リンクはまだありません'))
@@ -2370,17 +2516,19 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
     const st=linkState(r)
     const summary=r.expiresAt?`${t(labels.expiresAt)}: ${date(r.expiresAt)}`:t('永久有效|No expiry|無期限')
     const linkCtx=`#${idx+1} · ${summary}`
+    const fallbackSlot=h('div','stack')
+    fallbackSlot.hidden=true
     const editBtn=btn(editLabel,()=>editLinkModal(r,pol,()=>{if(d.open&&!dlgCtrl.signal.aborted)showLinks({linkId:lid})}),'outline')
     editBtn.setAttribute('aria-label',`${t(editLabel)}：${linkCtx}`)
     const visitsBtn=btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(lid),'outline')
     visitsBtn.setAttribute('aria-label',`${t('访问记录|Visits|アクセス履歴')}：${linkCtx}`)
-    const ops=row(...linkCopyButtons(r,()=>{if(d.open&&!dlgCtrl.signal.aborted)showLinks({linkId:lid})},linkCtx),editBtn,visitsBtn)
+    const ops=row(...linkCopyButtons(r,()=>{if(d.open&&!dlgCtrl.signal.aborted)showLinks({linkId:lid})},linksCopySession,fallbackSlot,linkCtx,undefined,ctrl.signal),editBtn,visitsBtn)
     if(!r.revokedAt){
      const revBtn=btn(revoke,()=>ask(revoke,x.name,async()=>{await api('/links/'+id(lid),'DELETE',undefined,dlgCtrl.signal)},()=>{if(d.open&&!dlgCtrl.signal.aborted)showLinks({linkId:lid})}),'danger')
      revBtn.setAttribute('aria-label',`${t(revoke)}：${linkCtx}`)
      ops.append(revBtn)
     }
-    const itemEl=h('div','stack shareItem',row(h('strong','',summary),linkStatusBadge(st)),r.note&&renderNote(String(r.note)),ops)
+    const itemEl=h('div','stack shareItem',row(h('strong','',summary),linkStatusBadge(st)),r.note&&renderNote(String(r.note)),ops,fallbackSlot)
     itemEl.dataset.linkId=lid
     listSection.append(itemEl)
    }
@@ -2457,50 +2605,83 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
     }
     throw e
    }
-   if(!d.open||dlgCtrl.signal.aborted||ctrl.signal.aborted||mySeq!==tabSeq)return
+   const isCreatedActive=()=>d.open&&!dlgCtrl.signal.aborted&&!ctrl.signal.aborted&&mySeq===tabSeq
+   if(!isCreatedActive())return
+   linksCopySession.cancel()
    const webURL=r.url?localURL(r.url):''
    const directURL=r.directUrl?localURL(r.directUrl):''
-   const autoCopied=webURL?await copyStrict(webURL,'已创建并复制网页链接|Created and copied share link|リンクを作成してコピーしました',true):false
-   const qr=webURL?await buildShareQRBlock(webURL,{protectedLink:hasPassword,hasDirect:!!directURL}):null
-   if(!d.open||dlgCtrl.signal.aborted||ctrl.signal.aborted||mySeq!==tabSeq){qr?.clear();return}
-   const webUrlEl=webURL?h('code','wrap qrUrlText',webURL):null
-   const directUrlEl=directURL?h('code','wrap qrUrlText',directURL):null
+   const autoCopied=webURL?await copyStrict(webURL,'已创建并复制网页链接|Created and copied share link|リンクを作成してコピーしました',true,undefined,{signal:ctrl.signal,isActive:isCreatedActive}):false
+   if(!isCreatedActive())return
+   let qr:Awaited<ReturnType<typeof buildShareQRBlock>>|null=null
+   let qrFailed=false
+   if(webURL){
+    try{qr=await buildShareQRBlock(webURL,{protectedLink:hasPassword,hasDirect:!!directURL})}
+    catch{qrFailed=true}
+   }
+   if(!isCreatedActive()){qr?.clear();return}
+   const webField=webURL?makeSelectableShareUrlField(webURL,`${t('网页分享链接|Web share link|共有ページリンク')}：${x.name}`):null
+   const directField=directURL?makeSelectableShareUrlField(directURL,`${t('文件直链|Direct file link|直接リンク')}：${x.name}`):null
    clearCreated=()=>{
     qr?.clear()
-    if(webUrlEl)webUrlEl.textContent=''
-    if(directUrlEl)directUrlEl.textContent=''
+    webField?.clear()
+    directField?.clear()
    }
-   const copyWebBtn:HTMLButtonElement|null=webURL?btn(copyWebLabel,()=>copyStrict(webURL,'已复制网页链接|Share link copied|共有リンクをコピーしました',false,()=>{if(d.open&&copyWebBtn?.isConnected)copyWebBtn.focus({preventScroll:true})}),'primary'):null
-   const copyDirectBtn:HTMLButtonElement|null=directURL?btn(copyDirectLabel,()=>copyStrict(directURL,'已复制直链|Direct link copied|直接リンクをコピーしました',false,()=>{if(d.open&&copyDirectBtn?.isConnected)copyDirectBtn.focus({preventScroll:true})}),'outline'):null
-   const backLinksBtn=btn('返回列表|Back to links|一覧に戻る',()=>showLinks(true),'outline')
-   const closeCreatedBtn=btn(closeText,()=>d.close(),'primary')
-   const footerRow=row(backLinksBtn,closeCreatedBtn)
-   footerRow.classList.add('qrActions')
    const copyNotice=autoCopied
     ?hint('已自动复制网页链接，可扫码打开网页链接或分别复制网页/直链。|Web link copied. Scan the QR code for the web page, or copy the web/direct link below.|共有リンクをコピーしました。QRコードで共有ページを開くか、下から個別にコピーできます。')
     :(webURL
      ?h('p','envNotice wrap',t('链接已创建，但浏览器未允许自动复制到剪贴板；请点击下方按钮或直接选中链接手动复制，也可扫描二维码。|Link created, but the browser blocked automatic clipboard copy. Use the button or select the link below to copy manually, or scan the QR code.|リンクを作成しましたが、ブラウザにより自動コピーが制限されました。下のボタンまたはテキスト選択で手動コピーするか、QRコードをご利用ください。'))
      :hint('链接已创建，可在下方查看或复制链接。|Link created. View or copy the link below.|リンクを作成しました。下から確認またはコピーできます。'))
    if(!autoCopied&&webURL)copyNotice.setAttribute('role','status')
+   const copyWebBtn:HTMLButtonElement|null=webURL&&webField?btn(copyWebLabel,async()=>{
+    const ok=await copyStrict(webURL,'已复制网页链接|Share link copied|共有リンクをコピーしました',true,undefined,{signal:ctrl.signal,isActive:isCreatedActive})
+    if(!isCreatedActive())return
+    if(ok){
+     webField.clearCopyFailed()
+     if(!autoCopied){
+      copyNotice.className='muted wrap'
+      copyNotice.textContent=t('已复制网页链接，可扫码打开网页链接或分别复制网页/直链。|Web link copied. Scan the QR code for the web page, or copy the web/direct link below.|共有リンクをコピーしました。QRコードで共有ページを開くか、下から個別にコピーできます。')
+     }
+    }else{
+     webField.showCopyFailed()
+    }
+   },'primary'):null
+   const copyDirectBtn:HTMLButtonElement|null=directURL&&directField?btn(copyDirectLabel,async()=>{
+    const ok=await copyStrict(directURL,'已复制直链|Direct link copied|直接リンクをコピーしました',true,undefined,{signal:ctrl.signal,isActive:isCreatedActive})
+    if(!isCreatedActive())return
+    if(ok)directField.clearCopyFailed()
+    else directField.showCopyFailed()
+   },'outline'):null
+   const backLinksBtn=btn('返回列表|Back to links|一覧に戻る',()=>showLinks(true),'outline')
+   const closeCreatedBtn=btn(closeText,()=>d.close(),'primary')
+   const footerRow=row(backLinksBtn,closeCreatedBtn)
+   footerRow.classList.add('qrActions')
+   const webOps=webURL&&webField?row(copyWebBtn,webField.selectBtn):null
+   webOps?.classList.add('qrActions')
+   const directOps=directURL&&directField?row(copyDirectBtn,directField.selectBtn):null
+   directOps?.classList.add('qrActions')
    const linksOut=div(
     title(done),
     createdSummary&&h('p','summaryNote',createdSummary),
     copyNotice,
-    webURL&&card(
+    webURL&&webField&&card(
      h('strong','',t('网页分享链接与二维码|Web share link & QR code|共有ページリンクとQRコード')),
      qr?.el,
-     webUrlEl,
-     copyWebBtn
+     qrFailed&&hint('二维码模块暂不可用，请直接复制下方网页分享链接。|QR code module is temporarily unavailable; copy the web share link below.|QRコード生成モジュールを一時的に読み込めませんでした。下の共有リンクをコピーしてください。'),
+     webField.field,
+     webField.alertEl,
+     webOps
     ),
-    directURL&&card(
+    directURL&&directField&&card(
      h('strong','',t('文件直链（独立于上方网页二维码）|Direct file link (separate from web QR above)|直接リンク（上の共有ページQRとは別）')),
-     directUrlEl,
-     copyDirectBtn
+     directField.field,
+     directField.alertEl,
+     directOps
     ),
     footerRow
    )
    box.replaceChildren(linksOut)
-   if(d.open)(copyWebBtn||copyDirectBtn||closeCreatedBtn).focus({preventScroll:true})
+   const openDialogs=document.querySelectorAll('dialog[open]')
+   if(isCreatedActive()&&openDialogs[openDialogs.length-1]===d)(copyWebBtn||copyDirectBtn||closeCreatedBtn).focus({preventScroll:true})
   },
    summaryEl,
    field('访问密码（可选，4–64 位）|Password (optional, 4–64 chars)|パスワード（任意・4〜64文字）',pwInput),
@@ -2760,12 +2941,13 @@ export function shares(signal?:AbortSignal){
  const filter=select('status',{'':'全部|All|すべて',active:'生效中|Active|有効',soon:'即将过期|Expiring|期限間近',expired:'已过期/用尽|Expired / limit reached|期限切れ・上限',revoked:'已撤销|Revoked|失効'})
  filter.setAttribute('aria-label',t('按状态筛选|Filter by status|ステータスで絞り込み'))
  const selectedIds=new Set<string>()
+ const linksCopySession=createLinkCopySession(signal)
  let loadSeq=0,tabGen=0,filterGen=0,selGen=0,loadCtrl:AbortController|null=null,currentInternal=false
  let linksLoaded=false,linksLoading=false,linksLoadErr=false
  let latestRows:Data[]=[],latestVisible:Data[]=[],latestPolicy:LinkPolicy=normalizePolicy()
  let latestOwnedShareIds:string[]=[],latestReceivedShareIds:string[]=[]
  let pendingFocusKey:string|null=null
- signal?.addEventListener('abort',()=>{tabGen++;loadCtrl?.abort();loadCtrl=null},{once:true})
+ signal?.addEventListener('abort',()=>{tabGen++;loadCtrl?.abort();loadCtrl=null;linksCopySession.cancel()},{once:true})
  const rowNames=()=>{
   const m=new Map<string,string>()
   for(const r of latestRows)m.set(String(r.id),String(r.fileName||r.name||r.id))
@@ -2894,6 +3076,7 @@ export function shares(signal?:AbortSignal){
  }
  const renderLinksList=()=>{
   const listTabGen=tabGen
+  linksCopySession.cancel()
   latestVisible=latestRows.filter(r=>{
    if(!filter.value)return true
    const st=linkState(r)
@@ -2925,11 +3108,13 @@ export function shares(signal?:AbortSignal){
    }
    const cbBox=h('span','checkBox');cbBox.setAttribute('aria-hidden','true')
    const cbWrap=h('label','rowCheck inlineCheck',cb,cbBox)
+   const fallbackSlot=h('div','stack')
+   fallbackSlot.hidden=true
    const ops=row(...linkCopyButtons(r,()=>{
     if(signal?.aborted||currentInternal||tabGen!==listTabGen)return
     pendingFocusKey=`check:${rid}`
     void show(false)
-   },itemTitle,`act:${rid}`))
+   },linksCopySession,fallbackSlot,itemTitle,`act:${rid}`,signal))
    if(!r.revokedAt&&r.expiresAt&&st==='soon'){
     const quickDays=Math.min(latestPolicy.defaultDays,latestPolicy.maxDays)
     const qLabel=`一键延长 +${quickDays} 天|Quick extend +${quickDays}d|ワンクリック延長 +${quickDays}日`
@@ -3006,7 +3191,8 @@ export function shares(signal?:AbortSignal){
     h('div','row linkCardHead',cbWrap,h('h3','wrap',r.fileName||r.name||r.username),linkStatusBadge(st)),
     r.note&&renderNote(String(r.note)),
     facts(info),
-    ops
+    ops,
+    fallbackSlot
    )
    c.classList.add('linkCard')
    if(isSel)c.classList.add('selected')
@@ -3016,6 +3202,7 @@ export function shares(signal?:AbortSignal){
  }
  const show=async(internal:boolean,manual=false)=>{
   if(signal?.aborted)return
+  linksCopySession.cancel()
   if(internal!==currentInternal){
    tabGen++
    pendingFocusKey=null
