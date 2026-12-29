@@ -96,6 +96,7 @@ export type CancelUploadResult={
  message:string
 }
 
+type TaskRowState='queued'|'uploading'|'paused'|'cancelling'|'cancel_pending'|'uncertain'|'error'|'done'
 const activeTasks=new Set<TaskControl>()
 const pendingCancels=new Map<string,Promise<CancelUploadResult>>()
 const reconcilingUploads=new Map<string,Promise<boolean>>()
@@ -104,6 +105,49 @@ let queueEpoch=0
 let taskSeq=0
 let needsReceiptReconcile=false
 let toggleQueueBtn:HTMLButtonElement|null=null
+let queueSummaryEl:HTMLElement|null=null
+
+function syncQueueSummary(){
+ if(!tasks.isConnected&&!queueSummaryEl)return
+ const rows=Array.from(tasks.querySelectorAll<HTMLElement>('.taskItem'))
+ let active=0,queued=0,paused=0,doneCount=0,uncertainCount=0,cancelPendingCount=0,errCount=0
+ for(const r of rows){
+  const st=(r.dataset.taskState||'') as TaskRowState|''
+  if(st==='uploading'||st==='cancelling')active++
+  else if(st==='queued')queued++
+  else if(st==='paused')paused++
+  else if(st==='done')doneCount++
+  else if(st==='uncertain')uncertainCount++
+  else if(st==='cancel_pending')cancelPendingCount++
+  else if(st==='error')errCount++
+ }
+ const l=lang()
+ const total=rows.length
+ let summary=''
+ if(total>0&&doneCount===total){
+  summary=l==='en'?`All ${total} completed`:l==='ja'?`全 ${total} 件完了`:`全部已完成（${total} 项）`
+ }else if(total>0){
+  const parts:string[]=[]
+  if(active)parts.push(l==='en'?`${active} active`:l==='ja'?`処理中 ${active}`:`进行中 ${active}`)
+  if(queued)parts.push(l==='en'?`${queued} queued`:l==='ja'?`待機 ${queued}`:`等待 ${queued}`)
+  if(paused)parts.push(l==='en'?`${paused} paused`:l==='ja'?`一時停止 ${paused}`:`已暂停 ${paused}`)
+  if(doneCount)parts.push(l==='en'?`${doneCount} done`:l==='ja'?`完了 ${doneCount}`:`已完成 ${doneCount}`)
+  if(uncertainCount)parts.push(l==='en'?`${uncertainCount} unknown`:l==='ja'?`結果不明 ${uncertainCount}`:`结果未知 ${uncertainCount}`)
+  if(cancelPendingCount)parts.push(l==='en'?`${cancelPendingCount} cancel pending`:l==='ja'?`中止未確認 ${cancelPendingCount}`:`待确认取消 ${cancelPendingCount}`)
+  if(errCount)parts.push(l==='en'?`${errCount} failed`:l==='ja'?`失敗 ${errCount}`:`失败 ${errCount}`)
+  summary=parts.join(' · ')
+ }
+ if(queueSummaryEl){
+  queueSummaryEl.textContent=summary
+  queueSummaryEl.hidden=!summary
+ }
+ tasks.setAttribute('aria-label',summary?`${t(upload)} · ${summary}`:t(upload))
+}
+
+function setTaskRowState(line:HTMLElement,st:TaskRowState){
+ line.dataset.taskState=st
+ syncQueueSummary()
+}
 
 function syncDuplicateTaskLabels(){
  const rows=Array.from(tasks.querySelectorAll<HTMLElement>('.taskItem'))
@@ -145,10 +189,31 @@ function syncQueueToggle(mini:boolean){
  toggleQueueBtn.setAttribute('aria-expanded',String(!mini))
  toggleQueueBtn.title=t(mini?'展开上传队列|Expand upload queue|アップロードキューを展開':'收起上传队列|Minimize upload queue|アップロードキューを折りたたむ')
  toggleQueueBtn.setAttribute('aria-label',toggleQueueBtn.title)
+ if(mini&&tasks.contains(document.activeElement)&&!tasks.firstElementChild?.contains(document.activeElement)){
+  toggleQueueBtn.focus({preventScroll:true})
+ }
+}
+
+function isVisibleFocusable(el:HTMLElement):boolean{
+ if(!el.isConnected||el.hidden||el.closest('[hidden],[inert]'))return false
+ if((el as HTMLButtonElement).disabled)return false
+ return el.getClientRects().length>0
 }
 
 function focusFallbackAfterQueueRemoved(){
- document.querySelector<HTMLElement>('.explorer button:not(:disabled),.scroll button:not(:disabled),.top button:not(:disabled)')?.focus({preventScroll:true})
+ if(document.querySelector('dialog[open]'))return
+ const selectors=[
+  '.explorer .filename',
+  '.explorer button:not(:disabled)',
+  '.scroll button:not(:disabled),.scroll a[href],.scroll input:not(:disabled),.scroll select:not(:disabled)',
+  '.top button:not(:disabled),.top a[href]',
+  '.bottom button:not(:disabled)'
+ ]
+ for(const sel of selectors){
+  for(const el of document.querySelectorAll<HTMLElement>(sel)){
+   if(isVisibleFocusable(el)){el.focus({preventScroll:true});return}
+  }
+ }
 }
 
 function removeTaskItem(line:HTMLElement){
@@ -159,10 +224,15 @@ function removeTaskItem(line:HTMLElement){
  line.remove()
  pruneTasksBox()
  syncDuplicateTaskLabels()
- if(hadFocus){
+ syncQueueSummary()
+ if(hadFocus&&!document.querySelector('dialog[open]')){
   if(tasks.isConnected){
-   const target=neighbor?.querySelector<HTMLElement>('button:not(:disabled)')||neighbor||toggleQueueBtn
-   target?.focus({preventScroll:true})
+   if(tasks.classList.contains('mini')){
+    toggleQueueBtn?.focus({preventScroll:true})
+   }else{
+    const target=neighbor?.querySelector<HTMLElement>('button:not(:disabled)')||neighbor||toggleQueueBtn
+    target?.focus({preventScroll:true})
+   }
   }else{
    focusFallbackAfterQueueRemoved()
   }
@@ -174,6 +244,7 @@ function pruneTasksBox(){
   tasks.replaceChildren()
   tasks.remove()
   toggleQueueBtn=null
+  queueSummaryEl=null
  }
 }
 
@@ -187,6 +258,9 @@ function haltAllTasks(removeUI:boolean){
   tasks.replaceChildren()
   tasks.remove()
   toggleQueueBtn=null
+  queueSummaryEl=null
+ }else{
+  syncQueueSummary()
  }
 }
 
@@ -201,7 +275,7 @@ window.addEventListener('pagehide',ev=>{
 })
 window.addEventListener('pageshow',ev=>{
  if(!ev.persisted)return
- if(tasks.childElementCount>1&&activeTasks.size===0&&tasks.querySelector('progress')){
+ if(tasks.childElementCount>1&&activeTasks.size===0&&tasks.querySelector('.taskItem:not([data-task-state="done"])')){
   haltAllTasks(true)
  }
  for(const ctl of [...activeTasks])ctl.onPageShow()
@@ -470,8 +544,9 @@ function isTransientRetryHint(e:unknown):boolean{
  return e.status===503&&!!e.code&&transient503Codes.has(e.code)
 }
 function isUncertainOutcome(e:unknown):boolean{
- if(e instanceof TypeError)return true
+ if(e instanceof TypeError||e instanceof SyntaxError)return true
  if(!(e instanceof ApiError))return false
+ if(e.status>=200&&e.status<300)return true
  if(isNonTransient503(e))return false
  return e.status===502||e.status===503||e.status===504
 }
@@ -646,8 +721,10 @@ function showRecoveredReceipt(label:string,probed:SessionProbe,showToast=true){
  }
  ops.append(btn('×',()=>removeTaskItem(line),'icon',closeText))
  line.append(heading,status,ops)
+ line.dataset.taskState='done'
  tasks.append(line)
  syncDuplicateTaskLabels()
+ syncQueueSummary()
  if(showToast)toast(msg)
 }
 export async function reconcilePendingUploadReceipts(
@@ -867,7 +944,7 @@ function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false):
       :`服务或存储暂时繁忙，请在 ${waitSec} 秒后尝试重试${hasSession?'（若会话仍有效将先核对服务端进度）':''}。`
     return {kind:'transient',text:msg}
    }
-   if(e.status===503&&!e.code){
+   if(e.status===503&&!e.code&&!maybeCompleted){
     return {
      kind:'other',
      text:t(hasSession
@@ -891,6 +968,12 @@ function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false):
       :'网络、服务或存储暂时不可用。恢复后点击重试将先核对服务端进度（若会话仍有效则继续上传，过期则需重新上传），也可取消本次上传。|Network, service, or storage is temporarily unavailable. Retrying checks server progress first (continues if the session is still valid; otherwise upload again), or cancel now.|ネットワーク・サービスまたはストレージが一時的に利用できません。再試行時にサーバー位置を確認し、有効なセッションであれば続行します（期限切れの場合は再アップロードが必要です）。中止することもできます。')
      :'网络、服务或存储暂时不可用，请稍后重试。|Network, service, or storage is temporarily unavailable. Retry later.|ネットワーク・サービスまたはストレージが一時的に利用できません。しばらくしてから再試行してください。')
    }
+  }
+ }
+ if(hasSession&&maybeCompleted&&(e instanceof SyntaxError||(e instanceof ApiError&&e.status>=200&&e.status<300))){
+  return {
+   kind:'transient',
+   text:t('未收到服务端完整完成回执，文件可能已保存。点击“重试”将先核对服务端完成回执（已完成则直接确认，不会重复上传；未完成则续传），也可取消本次上传。|Did not receive a complete server confirmation receipt; the file may already be saved. Click Retry to check the completion receipt first (confirms without re-uploading if already saved, or resumes otherwise), or cancel now.|サーバーから完全な完了レシートを受信できませんでした（すでに保存済みの可能性があります）。「再試行」で先に完了レシートを確認し、保存済みなら再送信せず確定します（未完了なら再開、中止も可能）。')
   }
  }
  if(e instanceof TypeError){
@@ -962,24 +1045,35 @@ export function resumeTransfer(record:Data,opts?:{allowAbandonCancel?:boolean}){
 function ensureTasksHost(){
  tasks.setAttribute('aria-label',t(upload))
  if(!tasks.childElementCount){
+  const summaryEl=h('small','muted tasksSummary')
+  summaryEl.hidden=true
+  queueSummaryEl=summaryEl
+  const titleWrap=h('div','tasksTitleWrap',title(upload),summaryEl)
   const toggleBtn=btn('−',()=>syncQueueToggle(tasks.classList.toggle('mini')),'end icon','收起上传队列|Minimize upload queue|アップロードキューを折りたたむ')
   toggleQueueBtn=toggleBtn
   syncQueueToggle(false)
   const closeAll=btn('×',()=>{
-   if(!tasks.querySelector('progress')){
+   const hasPending=activeTasks.size>0||Boolean(tasks.querySelector('.taskItem:not([data-task-state="done"])'))
+   if(!hasPending){
     const hadFocus=tasks.contains(document.activeElement)
-    tasks.replaceChildren();tasks.remove();toggleQueueBtn=null
+    tasks.replaceChildren();tasks.remove();toggleQueueBtn=null;queueSummaryEl=null
     if(hadFocus)focusFallbackAfterQueueRemoved()
+   }else{
+    tasks.classList.add('mini')
+    syncQueueToggle(true)
+    if(tasks.contains(document.activeElement)&&document.activeElement!==toggleBtn){
+     toggleBtn.focus({preventScroll:true})
+    }
    }
-   else{tasks.classList.add('mini');syncQueueToggle(true)}
   },'icon',closeText)
-  const head=row(title(upload),toggleBtn,closeAll)
+  const head=row(titleWrap,toggleBtn,closeAll)
   head.classList.add('tasksHead')
   tasks.append(head)
  }
  document.body.append(tasks)
  tasks.classList.remove('mini')
  syncQueueToggle(false)
+ syncQueueSummary()
 }
 export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
  if(!batch.length||!state.user)return
@@ -1018,6 +1112,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   line.tabIndex=-1
   line.dataset.taskId=String(taskNo)
   line.dataset.taskName=baseName
+  line.dataset.taskState='queued'
   const heading=h('strong','taskName',baseName)
   heading.title=baseName
   const bar=h('progress'),ops=row()
@@ -1039,6 +1134,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    return b
   }
   syncDuplicateTaskLabels()
+  syncQueueSummary()
 
   let conflict=''
   let matchVersion=''
@@ -1046,7 +1142,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   let targetParentId=parent
   let session=resumeId?sessionPath(resumeId,resumeTus):''
   let isTus=resumeId?resumeTus:true
-  let paused=false,cancelled=false,cancelling=false,cancelPending=false,cancelWaitingOnline=false,resolving=false,running=false,waitingOnline=false,onlinePrompted=false,waitingForNetwork=false,started=false,interruptedByPageHide=false,pageShowProbing=false,directInFlight=false,directUncertain=false
+  let paused=false,cancelled=false,completedDone=false,cancelling=false,cancelPending=false,cancelWaitingOnline=false,resolving=false,running=false,waitingOnline=false,onlinePrompted=false,waitingForNetwork=false,started=false,interruptedByPageHide=false,pageShowProbing=false,directInFlight=false,directUncertain=false
   let lastOffset=0,runSeq=0,retryNotBefore=0
   let controller:AbortController|null=null
   let pageShowProbeCtrl:AbortController|null=null
@@ -1126,7 +1222,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    },rem)
   }
 
-  const alive=(seq=runSeq)=>!cancelled&&epoch===queueEpoch&&state.user===owner&&line.isConnected&&seq===runSeq
+  const alive=(seq=runSeq)=>!completedDone&&!cancelled&&epoch===queueEpoch&&state.user===owner&&line.isConnected&&seq===runSeq
   const uploadId=()=>session?decodeURIComponent(session.split('/').pop()||''):''
   const tusHeader=():Record<string,string>=>tusHeadersFor(isTus)
   const forget=()=>{const k=uploadId();if(k)forgetUpload(k)}
@@ -1147,7 +1243,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   const replaceOps=(...nodes:HTMLElement[])=>{
    const hadFocus=ops.contains(document.activeElement)
    ops.replaceChildren(...nodes)
-   if(hadFocus){
+   if(hadFocus&&!tasks.classList.contains('mini')&&!document.querySelector('dialog[open]')){
     const nextFocus=ops.querySelector<HTMLElement>('button:not(:disabled)')||line
     nextFocus.focus({preventScroll:true})
    }
@@ -1175,6 +1271,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    conflictCopyName:string
    recovered:boolean
   },showToast=true)=>{
+   if(completedDone)return
+   completedDone=true
+   running=false;cancelling=false;cancelPending=false;directInFlight=false;directUncertain=false
+   session=''
    const actualName=(info.conflictCopy?info.conflictCopyName:'')||info.fileName||file.name
    if(actualName&&actualName!==file.name){
     const display=dirPrefix+actualName
@@ -1202,6 +1302,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    }else{
     setStatus('✓ '+t(done))
    }
+   setTaskRowState(line,'done')
    replaceOps(...opsNodes)
    syncDuplicateTaskLabels()
    notifyUploadFilesChanged(owner?.id,info.parentId)
@@ -1252,6 +1353,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       if(oldId&&pendingCancels.has(oldId)){toast(t(cancellingBusyText));return}
       if(session){
        resolving=true;waitingOnline=false;clearWaitTimer();setOpsDisabled(true)
+       setTaskRowState(line,'cancelling')
        const delWork=deleteOrVerifyUpload(session,isTus,file.size)
        resolveDelete=delWork
        if(oldId)pendingCancels.set(oldId,delWork)
@@ -1268,7 +1370,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
         completeTaskUI({
          fileId:res.fileId||'',
          fileName:res.fileName||'',
-         parentId:res.parentId!==undefined?res.parentId:parent,
+         parentId:res.parentId!==undefined?res.parentId:targetParentId,
          conflictCopy:Boolean(res.conflictCopy),
          conflictCopyName:res.conflictCopyName||'',
          recovered:true
@@ -1279,11 +1381,16 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
         const rSeq=++runSeq
         if(typeof res.offset==='number'){
          lastOffset=res.offset
-         if(file.size>0)bar.value=Math.max(0,Math.min(1,res.offset/file.size))
+         if(file.size>0){
+          const ratio=Math.max(0,Math.min(1,res.offset/file.size))
+          bar.value=ratio
+          bar.setAttribute('aria-valuetext',`${Math.floor(ratio*100)}%`)
+         }
         }
         noteRetryAfter(res.error)
         waitingOnline=isTransientRetryHint(res.error)
         setStatus('! '+res.message,true)
+        setTaskRowState(line,'error')
         renderRecoveryActions(rSeq,{kind:'conflict'},res.error)
         return
        }
@@ -1314,6 +1421,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
 
   function cancelTask(silent=false):Promise<CancelUploadResult>{
    if(cancelPromise)return cancelPromise
+   if(completedDone)return Promise.resolve({outcome:'completed',message:t(completedToastText)})
    if(cancelled)return Promise.resolve({outcome:'cancelled',message:''})
    const uid=uploadId()
    const work=(async():Promise<CancelUploadResult>=>{
@@ -1323,6 +1431,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     clearWaitTimer()
     clearBackoffWaiter()
     setOpsDisabled(true)
+    setTaskRowState(line,'cancelling')
     controller?.abort();controller=null
     const hadSession=!!session
     let res:CancelUploadResult={outcome:'cancelled',message:''}
@@ -1352,7 +1461,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      completeTaskUI({
       fileId:res.fileId||'',
       fileName:res.fileName||'',
-      parentId:res.parentId!==undefined?res.parentId:parent,
+      parentId:res.parentId!==undefined?res.parentId:targetParentId,
       conflictCopy:Boolean(res.conflictCopy),
       conflictCopyName:res.conflictCopyName||'',
       recovered:true
@@ -1363,11 +1472,16 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     if(uid)markCancelPending(uid,{uid:owner?.id,name:file.name,size:file.size,tus:isTus})
     if(typeof res.offset==='number'){
      lastOffset=res.offset
-     if(file.size>0)bar.value=Math.max(0,Math.min(1,res.offset/file.size))
+     if(file.size>0){
+      const ratio=Math.max(0,Math.min(1,res.offset/file.size))
+      bar.value=ratio
+      bar.setAttribute('aria-valuetext',`${Math.floor(ratio*100)}%`)
+     }
     }
     noteRetryAfter(res.error)
     cancelWaitingOnline=isTransientRetryHint(res.error)||isOffline()
     setStatus('! '+res.message,true)
+    setTaskRowState(line,'cancel_pending')
     renderCancelPendingActions(cSeq,res.error)
     return res
    })()
@@ -1426,7 +1540,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      completeTaskUI({
       fileId:probed.fileId,
       fileName:probed.fileName,
-      parentId:probed.parentId!==undefined?probed.parentId:parent,
+      parentId:probed.parentId!==undefined?probed.parentId:targetParentId,
       conflictCopy:probed.conflictCopy,
       conflictCopyName:probed.conflictCopyName,
       recovered:true
@@ -1450,6 +1564,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      forget();session='';lastOffset=0;waitingOnline=false;retryNotBefore=0
      const info=describeUploadError(e,false)
      setStatus('! '+info.text,true)
+     setTaskRowState(line,'error')
      renderRecoveryActions(probeSeq,info,e)
      notifyUploadSpaceChanged(owner?.id)
      return
@@ -1458,6 +1573,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      interruptedByPageHide=false
      forget();session='';lastOffset=0;waitingOnline=false;retryNotBefore=0
      setStatus(t('⏸ 原上传会话已不在服务端（可能已在其他页面取消或已过期），可点击“重新上传”从头开始，或取消关闭此任务。|⏸ The original upload session is no longer on the server (it may have been cancelled elsewhere or expired). Click "Upload again" to start a new upload, or cancel to dismiss.|⏸ 元のアップロードセッションはサーバー上に存在しません（他で中止されたか期限切れの可能性があります）。「再アップロード」からやり直すか、中止して閉じてください。'))
+     setTaskRowState(line,'error')
      renderRecoveryActions(probeSeq,{kind:'expired'},e)
      notifyUploadSpaceChanged(owner?.id)
      return
@@ -1507,12 +1623,14 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     if(wasDirectInFlight){
      directUncertain=true
      setStatus('? '+directUncertainText('pagehide'),false,'assertive',true)
+     setTaskRowState(line,'uncertain')
      renderRecoveryActions(hSeq,{kind:'uncertain'},new TypeError())
      return
     }
     setStatus(t(session
      ?'⏸ 离开页面时已中断当前上传；返回后点击“重试”将先核对服务端进度再继续，也可取消。|⏸ Upload interrupted when leaving the page. Click Retry to check server progress and continue, or cancel.|⏸ ページを離れたためアップロードを中断しました。「再試行」でサーバー位置を確認して続行するか、中止してください。'
      :'⏸ 离开页面时已中断当前上传，返回后可点击“重试”或取消。|⏸ Upload interrupted when leaving the page. Click Retry or cancel.|⏸ ページを離れたためアップロードを中断しました。「再試行」または中止できます。'))
+    setTaskRowState(line,'paused')
     renderRecoveryActions(hSeq,{kind:'transient'},new TypeError())
    },
    sessionId:uploadId,
@@ -1524,13 +1642,14 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   replaceOps(makeCancelBtn())
 
   async function run(){
-   if(running||cancelling||cancelPending||resolving||cancelled||epoch!==queueEpoch||state.user!==owner||!line.isConnected||Date.now()<retryNotBefore)return
+   if(completedDone||running||cancelling||cancelPending||resolving||cancelled||epoch!==queueEpoch||state.user!==owner||!line.isConnected||Date.now()<retryNotBefore)return
    started=true
    interruptedByPageHide=false
    abortPageShowProbe()
    clearWaitTimer()
    clearBackoffWaiter()
    running=true;paused=false;waitingOnline=false;onlinePrompted=false;directInFlight=false;directUncertain=false
+   setTaskRowState(line,'uploading')
    const seq=++runSeq
    controller=new AbortController()
    const signal=controller.signal
@@ -1552,6 +1671,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      setStatus(pausedText+' · '+t(`请等待 ${remSec} 秒后再继续|Wait ${remSec}s before resuming|${remSec}秒待ってから再開してください`))
      gateRetryButton(resumeBtn,pauseSeq,()=>setStatus(pausedText))
     }else setStatus(pausedText)
+    setTaskRowState(line,'paused')
     replaceOps(resumeBtn,makeCancelBtn())
    })
    const segs=file.webkitRelativePath?file.webkitRelativePath.split('/').slice(0,-1):[]
@@ -1582,6 +1702,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    if(invalidNameErr){
     running=false;controller=null;waitingOnline=false;onlinePrompted=false;directUncertain=false
     setStatus('! '+invalidNameErr,true)
+    setTaskRowState(line,'error')
     replaceOps(makeCancelBtn())
     return
    }
@@ -1650,8 +1771,32 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       const data=await r.json().catch(()=>({})) as Data
       const loc=r.headers.get('Location')?.split('/').pop()||''
       const createdId=String(data.id||(loc?decodeURIComponent(loc):''))
-      if(cancelled||cancelling||cancelPending||epoch!==queueEpoch||state.user!==owner||!line.isConnected){
-       if(createdId&&state.user===owner&&epoch===queueEpoch){
+      const createdFileId=(r.headers.get('Upload-File-Id')||'').trim()
+      const rawOff=r.headers.get('Upload-Offset')
+      const createdOffset=rawOff!==null?parseOffset(r,file.size):Number(data.offset??0)
+      if(seq!==runSeq||completedDone||cancelled||cancelling||cancelPending||epoch!==queueEpoch||state.user!==owner||!line.isConnected){
+       const keepForInactive=seq!==runSeq&&!completedDone&&!cancelled&&!cancelling&&!cancelPending&&!running&&(paused||waitingOnline)&&!session&&epoch===queueEpoch&&state.user===owner&&line.isConnected
+       if(keepForInactive&&createdId){
+        if(createdOffset===file.size&&createdFileId){
+         const cc=readConflictCopyFromResponse(r)
+         completeTaskUI({
+          fileId:createdFileId,
+          fileName:readHeaderEncodedName(r,'Upload-File-Name')||cc.conflictCopyName,
+          parentId,
+          conflictCopy:cc.conflictCopy,
+          conflictCopyName:cc.conflictCopyName,
+          recovered:false
+         },true)
+        }else{
+         session=sessionPath(createdId,true)
+         lastOffset=createdOffset
+         saveStamp(createdId,file,true)
+         if(waitingOnline&&!paused)interruptedByPageHide=true
+         notifyUploadSpaceChanged(owner?.id)
+        }
+        return
+       }
+       if(createdId&&state.user===owner&&epoch===queueEpoch&&!(createdOffset===file.size&&createdFileId)){
         saveStamp(createdId,file,true)
         markCancelPending(createdId,{uid:owner?.id,name:file.name,size:file.size,tus:true})
         void cancelUploadSession({id:createdId,tus:true,size:file.size,name:file.name,silent:false})
@@ -1660,11 +1805,9 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       }
       if(!createdId)throw Error(t('无法创建上传会话|Failed to start upload|アップロードを開始できません'))
       session=sessionPath(createdId,true)
-      const rawOff=r.headers.get('Upload-Offset')
-      offset=rawOff!==null?parseOffset(r,file.size):Number(data.offset??0)
+      offset=createdOffset
       lastOffset=offset
       saveStamp(createdId,file,true)
-      const createdFileId=(r.headers.get('Upload-File-Id')||'').trim()
       if(offset===file.size&&createdFileId){
        completed=true
        const cc=readConflictCopyFromResponse(r)
@@ -1677,10 +1820,6 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
        })
       }else{
        notifyUploadSpaceChanged(owner?.id)
-      }
-      if(!alive(seq)){
-       if(waitingOnline&&!paused&&!cancelled&&!cancelling&&!cancelPending)interruptedByPageHide=true
-       return
       }
      }else{
       setStatus('↻ '+t('正在核对服务端进度…|Checking server offset…|サーバー位置を確認中…'))
@@ -1843,13 +1982,18 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
       try{
        const compRes=await response(session+'/complete','POST',{},tusHeader(),signal)
        if(!alive(seq))return
-       maybeCompleted=false
        const hdrCC=readConflictCopyFromResponse(compRes)
        const hdrFileId=(compRes.headers.get('Upload-File-Id')||'').trim()
        const hdrFileName=readHeaderEncodedName(compRes,'Upload-File-Name')
        const compData=await compRes.json().catch(()=>null) as Data|null
+       if(!alive(seq))return
+       const resolvedFileId=(typeof compData?.id==='string'?compData.id.trim():'')||hdrFileId
+       if(!resolvedFileId){
+        throw new ApiError(compRes.status,{})
+       }
+       maybeCompleted=false
        applyCompletedMeta({
-        fileId:(typeof compData?.id==='string'?compData.id:'')||hdrFileId,
+        fileId:resolvedFileId,
         fileName:(typeof compData?.name==='string'?compData.name:'')||hdrFileName,
         parentId:typeof compData?.parentId==='string'?compData.parentId:parentId,
         conflictCopy:Boolean(compData?.conflictCopy||hdrCC.conflictCopy),
@@ -1914,6 +2058,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      waitingOnline=true
      onlinePrompted=false
      setStatus('? '+directUncertainText(e),false,'assertive',true)
+     setTaskRowState(line,'uncertain')
      renderRecoveryActions(seq,{kind:'uncertain'},e)
      return
     }
@@ -1921,7 +2066,9 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     const info=describeUploadError(e,!!session,maybeCompleted)
     waitingOnline=info.kind==='transient'
     onlinePrompted=false
-    setStatus('! '+info.text,true)
+    const isSessionUncertain=!!session&&maybeCompleted&&isDirectUploadUncertain(e)
+    setStatus((isSessionUncertain?'? ':'! ')+info.text,!isSessionUncertain,'assertive',isSessionUncertain)
+    setTaskRowState(line,isSessionUncertain?'uncertain':'error')
     renderRecoveryActions(seq,info,e)
    }
   }
