@@ -883,28 +883,101 @@ export function backups(signal?:AbortSignal){
  void update(false)
  return card(title('备份记录|Snapshots|バックアップ履歴'),row(start,refreshBtn),area)
 }
- export function audit(signal?:AbortSignal){
+function parseFilterTimeRange(fromRaw:string,toRaw:string,out:Record<string,string>):string{
+ if(fromRaw&&toRaw&&fromRaw>=toRaw)return '结束时间须晚于开始时间|End must be after start|終了日時を確認してください'
+ for(const [k,raw] of [['from',fromRaw],['to',toRaw]] as const){
+  if(raw){
+   const d=new Date(raw)
+   if(Number.isNaN(d.getTime()))return '时间格式无效|Invalid date/time|日時形式が不正です'
+   out[k]=d.toISOString()
+  }
+ }
+ return ''
+}
+function makeScopeTracker(opts:{
+ scopeLabel:string
+ dirtyMsg:string
+ keys:readonly string[]
+ readForm:()=>{filters:Record<string,string>;err:string}
+ formatScope:(f:Record<string,string>)=>string
+}){
+ const scopeNote=h('p','muted wrap')
+ const dirtyWarn=h('p','envNotice wrap',t(opts.dirtyMsg))
+ dirtyWarn.role='status'
+ dirtyWarn.hidden=true
+ const sync=(active:Record<string,string>)=>{
+  scopeNote.textContent=`${t(opts.scopeLabel)}：${opts.formatScope(active)}`
+  const cur=opts.readForm()
+  dirtyWarn.hidden=!cur.err&&opts.keys.every(k=>(cur.filters[k]||'')===(active[k]||''))
+ }
+ return {scopeNote,dirtyWarn,sync}
+}
+function makeCsvExportAction(opts:{
+ path:string
+ filename:string
+ getFilters:()=>Record<string,string>
+ isDisposed:()=>boolean
+ onDone?:(res:Response)=>void
+}){
+ let exporting=false
+ let ctrl:AbortController|null=null
+ const abort=()=>{ctrl?.abort();ctrl=null}
+ const button=btn('导出查询结果（CSV，最多一万条）|Export CSV (up to 10,000 rows)|CSV出力（最大1万件）',async()=>{
+  if(opts.isDisposed()||exporting)return
+  abort()
+  const cur=new AbortController()
+  ctrl=cur;exporting=true;button.disabled=true
+  try{
+   const data=await response(opts.path+query({...opts.getFilters()}),'GET',undefined,{},cur.signal)
+   if(opts.isDisposed()||cur.signal.aborted)return
+   if(!data.headers.get('content-type')?.includes('text/csv'))throw Error(t('未收到导出文件|No export file|出力できません'))
+   const blob=await data.blob()
+   if(opts.isDisposed()||cur.signal.aborted)return
+   const a=h('a');a.href=URL.createObjectURL(blob);a.download=opts.filename
+   a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)
+   opts.onDone?.(data)
+  }catch(e){
+   if(opts.isDisposed()||cur.signal.aborted)return
+   throw e
+  }finally{
+   if(ctrl===cur)ctrl=null
+   exporting=false
+   button.disabled=false
+  }
+ },'outline')
+ return {button,abort}
+}
+
+export function audit(signal?:AbortSignal){
  const isSuper=state.user?.role==='superadmin'
  const table=div(),summary=hint(''),controls=row(),pager=row(),policyHost=div()
  summary.setAttribute('role','status')
  summary.setAttribute('aria-live','polite')
- let activeFilters:Data={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,disposed=false
+ let activeFilters:Record<string,string>={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,policySeq=0,loadingMore=false,disposed=false
  let reqCtrl:AbortController|null=null
  let policyCtrl:AbortController|null=null
- signal?.addEventListener('abort',()=>{disposed=true;reqSeq++;reqCtrl?.abort();reqCtrl=null;policyCtrl?.abort();policyCtrl=null},{once:true})
+ let abortExport:(()=>void)|null=null
+ signal?.addEventListener('abort',()=>{disposed=true;reqSeq++;policySeq++;reqCtrl?.abort();reqCtrl=null;policyCtrl?.abort();policyCtrl=null;abortExport?.()},{once:true})
 
  const loadAuditPolicy=(refocus=false)=>{
   if(disposed)return
+  const seq=++policySeq
   policyCtrl?.abort()
   const ctrl=new AbortController()
   policyCtrl=ctrl
   void load(policyHost,async()=>{
    const res=await api('/admin/settings/audit','GET',undefined,ctrl.signal)
-   if(disposed||ctrl.signal.aborted)return []
-   const version=Number(res.version||1)
-   const vals=(res.values&&typeof res.values==='object'?res.values:{}) as Data
-   const curDays=Number(vals.retentionDays||365)
-   const curTrunc=vals.truncateIp===true
+   if(disposed||ctrl.signal.aborted||seq!==policySeq)return []
+   const validVer=typeof res?.version==='number'&&Number.isSafeInteger(res.version)&&res.version>=1
+   const rawVals=res?.values&&typeof res.values==='object'&&!Array.isArray(res.values)?res.values as Data:null
+   const validDays=Boolean(rawVals&&Object.hasOwn(rawVals,'retentionDays')&&typeof rawVals.retentionDays==='number'&&Number.isSafeInteger(rawVals.retentionDays)&&rawVals.retentionDays>=90&&rawVals.retentionDays<=1095)
+   const validTrunc=Boolean(rawVals&&Object.hasOwn(rawVals,'truncateIp')&&typeof rawVals.truncateIp==='boolean')
+   if(!validVer||!validDays||!validTrunc){
+    throw Error(t('审计策略返回缺失或格式异常，已阻止编辑以防提交默认值；请点击重试。|Audit policy response is missing or invalid; editing blocked to prevent submitting defaults. Click Retry.|監査ポリシーの応答が欠落または不正のため既定値の誤送信を防ぎ編集を停止しました。再試行してください。'))
+   }
+   const version=res.version as number
+   const curDays=rawVals!.retentionDays as number
+   const curTrunc=rawVals!.truncateIp as boolean
    if(!isSuper){
     return [card(
      title('审计日志保留与隐私策略|Audit retention & privacy policy|監査ログの保持・プライバシー設定'),
@@ -916,11 +989,21 @@ export function backups(signal?:AbortSignal){
    daysEl.min='90';daysEl.max='1095'
    const truncEl=input('truncateIp','checkbox',curTrunc)
    const f=topErrorForm('保存并立即生效|Save and apply|保存して適用',async v=>{
+    if(disposed||seq!==policySeq)return
     const nextDays=Number(v.retentionDays)
     if(!Number.isSafeInteger(nextDays)||nextDays<90||nextDays>1095){
      throw Error(t('审计日志保留天数须为 90 至 1095 之间的整数。|Audit retention must be an integer between 90 and 1095 days.|監査ログの保持日数は90〜1095の整数で指定してください。'))
     }
-    await patch('/admin/settings/audit',{version,values:{retentionDays:nextDays,truncateIp:!!v.truncateIp}})
+    try{
+     await patch('/admin/settings/audit',{version,values:{retentionDays:nextDays,truncateIp:!!v.truncateIp}})
+    }catch(e){
+     if(disposed||seq!==policySeq)return
+     if(isUncertainResponse(e)){
+      throw Error(t('未收到完整响应，无法确认策略是否已保存；当前输入已保留，请刷新核实后再决定是否重试。|Incomplete response; save outcome is unknown. Your input is preserved—refresh to verify before retrying.|完全な応答を受信できず保存結果が未確認です。入力は保持されているため更新して確認後に再試行してください。'))
+     }
+     throw e
+    }
+    if(disposed||seq!==policySeq)return
     toast(nextDays<curDays
      ?t('保留期限已缩短并立即生效（已通知全部超级管理员；超期历史记录将在下次定时清理时移除，保存本身不会立即删库）。|Retention shortened and applied (super admins notified; records beyond the new window will be removed on the next scheduled cleanup, not during save).|保持期間を短縮・適用しました（全最高管理者へ通知済み。超過記録は次回定期整理で削除されます）。')
      :t('审计保留与隐私策略已保存并同步至隐私页。|Audit retention & privacy policy saved and synced to the Privacy page.|監査保持・プライバシー設定を保存しプライバシーページへ反映しました。'))
@@ -933,7 +1016,7 @@ export function backups(signal?:AbortSignal){
    const heading=title('审计日志保留与隐私策略|Audit retention & privacy policy|監査ログの保持・プライバシー設定')
    heading.tabIndex=-1
    if(refocus){
-    queueMicrotask(()=>{if(!disposed&&!ctrl.signal.aborted&&!document.querySelector('dialog[open]')&&heading.isConnected)heading.focus({preventScroll:true})})
+    queueMicrotask(()=>{if(!disposed&&!ctrl.signal.aborted&&seq===policySeq&&!document.querySelector('dialog[open]')&&heading.isConnected)heading.focus({preventScroll:true})})
    }
    return [card(heading,f)]
   },ctrl.signal)
@@ -1055,7 +1138,7 @@ export function backups(signal?:AbortSignal){
    if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
    const prevLen=append?items.length:0
    if(!res||typeof res!=='object'||!Array.isArray(res.items)){
-    throw Error(t('邮件发送记录返回格式异常，请稍后重试。|Invalid email send logs response. Please retry.|メール送信履歴の応答形式が不正です。再試行してください。'))
+    throw Error(t('审计记录返回格式异常，请稍后重试。|Invalid audit records response. Please retry.|監査ログの応答形式が不正です。再試行してください。'))
    }
    const rows:Data[]=res.items
    items=append?[...items,...rows]:rows
@@ -1087,23 +1170,49 @@ export function backups(signal?:AbortSignal){
   }
  }
 
- const resultChoices:Data={'':'全部结果|All results|すべての結果',success:'成功|Success|成功',failure:'失败|Failure|失敗',unknown:'未知（旧记录）|Unknown (legacy)|不明（旧記録）'}
- const search=topErrorForm('查询|Search|検索',async values=>{
-  if(values.from&&values.to&&values.from>=values.to)throw Error(t('结束时间须晚于开始时间|End must be after start|終了日時を確認してください'))
-  const next:Record<string,string>={}
-  for(const k of ['actor','ip','action','target','result']){
-   const val=String(values[k]||'').trim()
-   if(val)next[k]=val
+ const resultChoices:Record<string,string>={'':'全部结果|All results|すべての結果',success:'成功|Success|成功',failure:'失败|Failure|失敗',unknown:'未知（旧记录）|Unknown (legacy)|不明（旧記録）'}
+ const actorIn=input('actor'),ipIn=input('ip'),resSel=select('result',resultChoices,''),actIn=input('action'),tgtIn=input('target'),fromIn=input('from','datetime-local'),toIn=input('to','datetime-local')
+ const readFormFilters=()=>{
+  const filters:Record<string,string>={}
+  for(const [k,el] of [['actor',actorIn],['ip',ipIn],['action',actIn],['target',tgtIn],['result',resSel]] as const){
+   const v=el.value.trim()
+   if(v)filters[k]=v
   }
-  for(const k of ['from','to'])if(values[k])next[k]=new Date(values[k]).toISOString()
+  const err=parseFilterTimeRange(fromIn.value,toIn.value,filters)
+  return {filters,err}
+ }
+ const scope=makeScopeTracker({
+  scopeLabel:'已应用条件（列表 / CSV 共用）|Applied scope (list / CSV)|適用条件（一覧・CSV共通）',
+  dirtyMsg:'! 筛选已改但未应用，列表/CSV仍按上方已应用条件。|! Unapplied filter edits; list and CSV still use the applied scope above.|! 未適用の絞り込み変更あり。一覧・CSVは上の適用条件のままです。',
+  keys:['actor','ip','action','target','result','from','to'],
+  readForm:readFormFilters,
+  formatScope:f=>{
+   const parts:string[]=[]
+   if(f.actor)parts.push(`${t(labels.actor)}=${f.actor}`)
+   if(f.ip)parts.push(`${t(labels.ip)}=${f.ip}`)
+   if(f.result)parts.push(`${t(labels.result)}=${t(resultChoices[f.result]||f.result)}`)
+   if(f.action)parts.push(`${t(labels.action)}=${f.action}`)
+   if(f.target)parts.push(`${t(labels.target)}=${f.target}`)
+   if(f.from)parts.push(`${t('起|From|開始')}=${date(f.from)}`)
+   if(f.to)parts.push(`${t('止|Until|終了')}=${date(f.to)}`)
+   return parts.length?parts.join(' · '):t('全部记录|All records|全件')
+  }
+ })
+ const search=topErrorForm('查询|Search|検索',async()=>{
+  const {filters:next,err}=readFormFilters()
+  if(err)throw Error(t(err))
   activeFilters=next
+  abortExport?.()
   nextBefore='';hasMore=false
+  scope.sync(activeFilters)
   await loadPage(false)
  },
-  row(field('操作人（ID 或名称）|Actor (ID or name)|実行者（ID・名前）',input('actor')),field('来源 IP|Source IP|接続元IP',input('ip')),field(labels.result,select('result',resultChoices,''))),
-  row(field('操作动作|Action|操作',input('action')),field('目标对象|Target|対象',input('target'))),
-  row(field('起始时间|From|開始',input('from','datetime-local')),field('截止时间（不含）|Until (exclusive)|終了（含まない）',input('to','datetime-local')))
+  row(field('操作人（ID 或名称）|Actor (ID or name)|実行者（ID・名前）',actorIn),field('来源 IP|Source IP|接続元IP',ipIn),field(labels.result,resSel)),
+  row(field('操作动作|Action|操作',actIn),field('目标对象|Target|対象',tgtIn)),
+  row(field('起始时间|From|開始',fromIn),field('截止时间（不含）|Until (exclusive)|終了（含まない）',toIn))
  )
+ search.addEventListener('input',()=>scope.sync(activeFilters))
+ search.addEventListener('change',()=>scope.sync(activeFilters))
  refreshBtnRef=btn('刷新|Refresh|更新',()=>{nextBefore='';hasMore=false;void loadPage(false)},'outline')
  resetBtnRef=btn('清空筛选|Reset filters|条件をクリア',()=>{
   search.reset()
@@ -1111,32 +1220,39 @@ export function backups(signal?:AbortSignal){
   const errEl=search.querySelector<HTMLElement>('[role="alert"]')
   if(errEl)errEl.textContent=''
   activeFilters={}
+  abortExport?.()
   nextBefore='';hasMore=false
+  scope.sync(activeFilters)
   void loadPage(false)
   resetBtnRef?.focus({preventScroll:true})
  },'outline')
  controls.append(refreshBtnRef,resetBtnRef)
  if(isSuper){
-  controls.append(btn('导出查询结果（CSV，最多一万条）|Export CSV (up to 10,000 rows)|CSV出力（最大1万件）',async()=>{
-   const data=await response('/admin/audit/export'+query(activeFilters))
-   if(!data.headers.get('content-type')?.includes('text/csv'))throw Error(t('未收到导出文件|No export file|出力できません'))
-   const truncated=data.headers.get('x-export-truncated')==='true'
-   const exportedCount=data.headers.get('x-export-count')||'10000'
-   const a=h('a');a.href=URL.createObjectURL(await data.blob());a.download='audit.csv'
-   a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)
-   if(truncated){
-    toast(t(`已导出前 ${exportedCount} 条审计记录，但仍有更多匹配记录未包含；请缩小时间范围或增加筛选条件后分批导出（本次导出已写入审计记录）|Exported the first ${exportedCount} audit records, but more matching entries remain; narrow the time range or filters to export in batches (export logged).|先頭 ${exportedCount} 件の監査ログを出力しましたが、一致する記録がさらに残っています。期間や条件を絞り込んで分割出力してください（出力操作は監査記録済み）。`),true)
-   }else{
-    toast(t('审计日志已导出（本次导出已写入审计记录）|Audit CSV exported (export action logged)|監査ログを出力しました（出力操作も監査記録済み）'))
+  const exp=makeCsvExportAction({
+   path:'/admin/audit/export',
+   filename:'audit.csv',
+   getFilters:()=>activeFilters,
+   isDisposed:()=>disposed,
+   onDone:data=>{
+    const truncated=data.headers.get('x-export-truncated')==='true'
+    const exportedCount=data.headers.get('x-export-count')||'10000'
+    if(truncated){
+     toast(t(`已导出前 ${exportedCount} 条审计记录，但仍有更多匹配记录未包含；请缩小时间范围或增加筛选条件后分批导出（本次导出已写入审计记录）|Exported the first ${exportedCount} audit records, but more matching entries remain; narrow the time range or filters to export in batches (export logged).|先頭 ${exportedCount} 件の監査ログを出力しましたが、一致する記録がさらに残っています。期間や条件を絞り込んで分割出力してください（出力操作は監査記録済み）。`),true)
+    }else{
+     toast(t('审计日志已导出（本次导出已写入审计记录）|Audit CSV exported (export action logged)|監査ログを出力しました（出力操作も監査記録済み）'))
+    }
    }
-  },'outline'))
+  })
+  abortExport=exp.abort
+  controls.append(exp.button)
  }
+ scope.sync(activeFilters)
  loadAuditPolicy()
  void loadPage(false)
  return div(
   card(
    hint('审计日志为只追加记录：后台不提供修改或删除单条审计的入口与接口；旧记录中未采集的角色、来源 IP 或结果均如实标示为「未知」，不会伪造。来源 IP 默认取直连地址，仅在显式启用站内回环代理信任时采信 127.0.0.1/::1 代理的单一规范化 X-Forwarded-For（拒收外部与多值头）。|Audit logs are strictly append-only: no admin edit or delete endpoint exists. Legacy entries lacking role, IP, or result are shown explicitly as Unknown rather than fabricated. Source IP defaults to the direct peer and accepts single normalized X-Forwarded-For from 127.0.0.1/::1 only when in-stack local proxy trust is enabled (external/multi-value headers are rejected).|監査ログは追記専用で、管理画面からの編集・削除機能はありません。旧記録にない権限・IP・結果は「不明」と表示され捏造されません。IPは既定で直接接続元を使用し、内部ローカルプロキシ信頼有効時のみ 127.0.0.1/::1 の単一正規化 X-Forwarded-For を採用します。'),
-   search,controls,summary
+   search,controls,scope.scopeNote,scope.dirtyWarn,summary
   ),
   table,
   pager,
@@ -1145,22 +1261,19 @@ export function backups(signal?:AbortSignal){
 }
 
 export function adminVisits(signal?:AbortSignal){
- const table=div(),insightsHost=div(),summary=hint(''),scopeNote=h('p','muted wrap'),controls=row(),pager=row()
+ const table=div(),insightsHost=div(),summary=hint(''),controls=row(),pager=row()
  summary.setAttribute('role','status')
  summary.setAttribute('aria-live','polite')
- const dirtyWarn=h('p','envNotice wrap',t('! 筛选已改但未应用，统计/列表/CSV仍按上方已应用条件。|! Unapplied filter edits; stats, list, and CSV still use the applied scope above.|! 未適用の絞り込み変更あり。統計・一覧・CSVは上の適用条件のままです。'))
- dirtyWarn.role='status'
- dirtyWarn.hidden=true
- let activeFilters:Record<string,string>={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,loaded=false,exporting=false,disposed=false
+ let activeFilters:Record<string,string>={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,loaded=false,disposed=false
  let reqCtrl:AbortController|null=null
- let exportCtrl:AbortController|null=null
+ let abortExport:(()=>void)|null=null
  let latestPeak:Data|null=null,latestGeoStatus:Data|null=null,latestGeoSummary:Data[]|null=null
  let refreshBtnRef:HTMLButtonElement|null=null
  let resetBtnRef:HTMLButtonElement|null=null
- signal?.addEventListener('abort',()=>{disposed=true;reqSeq++;reqCtrl?.abort();reqCtrl=null;exportCtrl?.abort();exportCtrl=null},{once:true})
+ signal?.addEventListener('abort',()=>{disposed=true;reqSeq++;reqCtrl?.abort();reqCtrl=null;abortExport?.()},{once:true})
  const finiteCount=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&v>=0
  const missingStatEl=(label:string)=>{
-  const el=h('p','envNotice wrap',`? ${t(label)}（${t('未知，非 0 条，请刷新重试|unknown, not zero; refresh to retry|不明・0件ではありません。更新して再試行')}）`)
+  const el=h('p','envNotice wrap',`? ${t(label)}（${t('统计暂不可用，请刷新重试|statistics unavailable; refresh to retry|統計は現在利用できません。更新して再試行')}）`)
   el.role='alert'
   return el
  }
@@ -1217,7 +1330,7 @@ export function adminVisits(signal?:AbortSignal){
     ?h('div','row poolFacts',...latestGeoSummary!.map(g=>h('span','stateTag unknown',`${statusName(String(g?.region||'unknown'))}：${finiteCount(g?.count)?g.count:t('未知|Unknown|不明')}`)))
     :peakValid&&total===0
      ?hint('当前筛选条件下共有 0 条访问记录，无地区分布。|Zero matching visits; no region breakdown.|適用条件は 0 件のため地域分布はありません。')
-     :hint('地区列表为空且总计缺失，无法确认是否为 0 条。|Region list is empty and total is missing; cannot confirm zero.|地域一覧は空ですが総計欠落のため 0 件か未確認です。')
+     :hint('地区列表为空且总计暂不可用，无法确认实际条数。|Region list is empty and total count is unavailable; actual count cannot be confirmed.|地域一覧は空で総件数も取得できないため実件数を確認できません。')
   const geoHint=!geoStatusValid
    ?hint('响应缺少有效地区库状态，请刷新核实。|Response omitted valid region DB status; refresh to verify.|有効な地域DB状態が未返却です。更新して確認してください。')
    :geoAvail
@@ -1316,52 +1429,44 @@ export function adminVisits(signal?:AbortSignal){
  }
  const actionChoices:Record<string,string>={'':'全部|All|すべて',view:'打开分享|Opened|閲覧',preview:'预览|Preview|プレビュー',playback:'播放|Playback|再生',download:'下载|Download|ダウンロード',password_failed:'密码错误|Wrong password|パスワード誤り'}
  const linkIn=input('linkId'),ownerIn=input('ownerId'),actionSel=select('action',actionChoices,''),fromIn=input('from','datetime-local'),toIn=input('to','datetime-local')
- const filterKeys=['linkId','ownerId','action','from','to'] as const
- const readFormFilters=():{filters:Record<string,string>;err:string}=>{
-  const f:Record<string,string>={}
-  const lv=linkIn.value.trim(),ov=ownerIn.value.trim(),av=actionSel.value.trim()
-  if(lv)f.linkId=lv
-  if(ov)f.ownerId=ov
-  if(av)f.action=av
-  if(fromIn.value&&toIn.value&&fromIn.value>=toIn.value)return {filters:f,err:'结束时间须晚于开始时间|End must be after start|終了日時を確認してください'}
-  for(const [k,raw] of [['from',fromIn.value],['to',toIn.value]] as const){
-   if(raw){
-    const d=new Date(raw)
-    if(Number.isNaN(d.getTime()))return {filters:f,err:'时间格式无效|Invalid date/time|日時形式が不正です'}
-    f[k]=d.toISOString()
-   }
+ const readFormFilters=()=>{
+  const filters:Record<string,string>={}
+  for(const [k,el] of [['linkId',linkIn],['ownerId',ownerIn],['action',actionSel]] as const){
+   const v=el.value.trim()
+   if(v)filters[k]=v
   }
-  return {filters:f,err:''}
+  const err=parseFilterTimeRange(fromIn.value,toIn.value,filters)
+  return {filters,err}
  }
- const sameFilters=(a:Record<string,string>,b:Record<string,string>)=>filterKeys.every(k=>(a[k]||'')===(b[k]||''))
- const formatScope=(f:Record<string,string>)=>{
-  const parts:string[]=[]
-  if(f.linkId)parts.push(`${t(labels.linkId)}=${f.linkId}`)
-  if(f.ownerId)parts.push(`${t(labels.ownerId)}=${f.ownerId}`)
-  if(f.action)parts.push(`${t(labels.action)}=${t(actionChoices[f.action]||f.action)}`)
-  if(f.from)parts.push(`${t('起|From|開始')}=${date(f.from)}`)
-  if(f.to)parts.push(`${t('止|Until|終了')}=${date(f.to)}`)
-  return parts.length?parts.join(' · '):t('全部记录|All records|全件')
- }
- const syncScopeUI=()=>{
-  scopeNote.textContent=`${t('已应用条件（统计 / 列表 / CSV 共用）|Applied scope (stats / list / CSV)|適用条件（統計・一覧・CSV共通）')}：${formatScope(activeFilters)}`
-  const cur=readFormFilters()
-  dirtyWarn.hidden=!cur.err&&sameFilters(cur.filters,activeFilters)
- }
+ const scope=makeScopeTracker({
+  scopeLabel:'已应用条件（统计 / 列表 / CSV 共用）|Applied scope (stats / list / CSV)|適用条件（統計・一覧・CSV共通）',
+  dirtyMsg:'! 筛选已改但未应用，统计/列表/CSV仍按上方已应用条件。|! Unapplied filter edits; stats, list, and CSV still use the applied scope above.|! 未適用の絞り込み変更あり。統計・一覧・CSVは上の適用条件のままです。',
+  keys:['linkId','ownerId','action','from','to'],
+  readForm:readFormFilters,
+  formatScope:f=>{
+   const parts:string[]=[]
+   if(f.linkId)parts.push(`${t(labels.linkId)}=${f.linkId}`)
+   if(f.ownerId)parts.push(`${t(labels.ownerId)}=${f.ownerId}`)
+   if(f.action)parts.push(`${t(labels.action)}=${t(actionChoices[f.action]||f.action)}`)
+   if(f.from)parts.push(`${t('起|From|開始')}=${date(f.from)}`)
+   if(f.to)parts.push(`${t('止|Until|終了')}=${date(f.to)}`)
+   return parts.length?parts.join(' · '):t('全部记录|All records|全件')
+  }
+ })
  const search=topErrorForm('查询|Search|検索',async()=>{
   const {filters:next,err}=readFormFilters()
   if(err)throw Error(t(err))
   activeFilters=next
-  exportCtrl?.abort()
+  abortExport?.()
   nextBefore='';hasMore=false
-  syncScopeUI()
+  scope.sync(activeFilters)
   await loadPage(false)
  },
   row(field(labels.linkId,linkIn),field(labels.ownerId,ownerIn),field(labels.action,actionSel)),
   row(field('起始时间|From|開始',fromIn),field('截止时间（不含）|Until (exclusive)|終了（含まない）',toIn))
  )
- search.addEventListener('input',syncScopeUI)
- search.addEventListener('change',syncScopeUI)
+ search.addEventListener('input',()=>scope.sync(activeFilters))
+ search.addEventListener('change',()=>scope.sync(activeFilters))
  refreshBtnRef=btn('刷新|Refresh|更新',()=>{nextBefore='';hasMore=false;void loadPage(false)},'outline')
  resetBtnRef=btn('清空筛选|Reset filters|条件をクリア',()=>{
   search.reset()
@@ -1369,46 +1474,29 @@ export function adminVisits(signal?:AbortSignal){
   const errEl=search.querySelector<HTMLElement>('[role="alert"]')
   if(errEl)errEl.textContent=''
   activeFilters={}
-  exportCtrl?.abort()
+  abortExport?.()
   nextBefore='';hasMore=false
-  syncScopeUI()
+  scope.sync(activeFilters)
   void loadPage(false)
   resetBtnRef?.focus({preventScroll:true})
  },'outline')
  controls.append(refreshBtnRef,resetBtnRef)
  if(state.user?.role==='superadmin'){
-  const exportBtn=btn('导出查询结果（CSV，最多一万条）|Export CSV (up to 10,000 rows)|CSV出力（最大1万件）',async()=>{
-   if(disposed||exporting)return
-   exportCtrl?.abort()
-   const ctrl=new AbortController()
-   exportCtrl=ctrl
-   exporting=true
-   exportBtn.disabled=true
-   try{
-    const data=await response('/admin/visits/export'+query({...activeFilters}),'GET',undefined,{},ctrl.signal)
-    if(disposed||ctrl.signal.aborted)return
-    if(!data.headers.get('content-type')?.includes('text/csv'))throw Error(t('未收到导出文件|No export file|出力できません'))
-    const blob=await data.blob()
-    if(disposed||ctrl.signal.aborted)return
-    const a=h('a');a.href=URL.createObjectURL(blob);a.download='visits.csv'
-    a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)
-   }catch(e){
-    if(disposed||ctrl.signal.aborted)return
-    throw e
-   }finally{
-    if(exportCtrl===ctrl)exportCtrl=null
-    exporting=false
-    exportBtn.disabled=false
-   }
-  },'outline')
-  controls.append(exportBtn)
+  const exp=makeCsvExportAction({
+   path:'/admin/visits/export',
+   filename:'visits.csv',
+   getFilters:()=>activeFilters,
+   isDisposed:()=>disposed
+  })
+  abortExport=exp.abort
+  controls.append(exp.button)
  }
- syncScopeUI()
+ scope.sync(activeFilters)
  void loadPage(false)
  return div(card(
   title('全站访问记录|Site-wide visit records|サイト全体のアクセス記録'),
   hint('每条访问明细按访问时间保留（默认 90 天，可在下方分享设置调整），与普通分享过期 30 天清理分离，不受过期链接清理或文件清理级联影响。开启 IP 截断后仅对新记录生效（IPv4 仅存前三段 /24，IPv6 仅存前 48 位 /48）；未内置离线地区库，界面与 CSV 均如实显示「未知」。|Each visit record is retained by its own timestamp (default 90 days, configurable below) independently of the 30-day expired link cleanup and file purges. IP truncation applies to new visits only (IPv4 /24, IPv6 /48); no offline GeoIP database is bundled, so both UI and CSV show Unknown.|各アクセス記録はアクセス日時基準で保持され（既定90日・下で変更可）、期限切れリンクの30日後整理やファイル完全削除とは独立しています。IP短縮は新規記録のみ適用（IPv4 /24・IPv6 /48）され、オフライン地域DB未同梱のため画面・CSVとも「不明」表示です。'),
-  search,controls,scopeNote,dirtyWarn,summary
+  search,controls,scope.scopeNote,scope.dirtyWarn,summary
  ),insightsHost,table,pager)
 }
 
