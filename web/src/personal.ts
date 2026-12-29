@@ -997,8 +997,7 @@ function spaceView(user:User,signal?:AbortSignal){
  const contentHost=div()
  const box=div(spaceLive,contentHost)
  const announceSpace=(msg:string)=>{spaceLive.textContent='';queueMicrotask(()=>{if(!signal?.aborted)spaceLive.textContent=msg})}
- const tagSpace=(el:HTMLElement|null,key:string,ariaLabel?:string)=>{
-  if(!el)return null
+ const tagSpace=<T extends HTMLElement>(el:T,key:string,ariaLabel?:string):T=>{
   el.dataset.spaceAction=key
   if(ariaLabel)el.setAttribute('aria-label',ariaLabel)
   return el
