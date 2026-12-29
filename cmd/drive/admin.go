@@ -899,6 +899,7 @@ func (c *request) manageUser(key, op string) any {
 	u["effectiveLinkPolicy"] = effectiveLinkPolicyForUser(linksCfg, u.s("role"), u["linkPolicyOverride"])
 	c.enrichAdminUsersPoolInfo([]M{u})
 	if c.method == "GET" {
+		u["identities"] = c.rows(`select provider,created "createdAt" from identities where uid=$1 order by created asc`, key)
 		return u
 	}
 	if key == c.uid {
@@ -1000,6 +1001,26 @@ func (c *request) manageUser(key, op string) any {
 		if m.s("displayName") != "" {
 			c.rows("update users set display_name=$2 where id=$1", key, m.s("displayName"))
 		}
+		if m.has("email") {
+			c.recent()
+			newEmail := strings.ToLower(strings.TrimSpace(m.s("email")))
+			address(newEmail)
+			oldEmail := strings.TrimSpace(u.s("email"))
+			if !strings.EqualFold(oldEmail, newEmail) {
+				if c.one("select id from users where id<>$1 and email<>'' and lower(email)=lower($2)", key, newEmail) != nil {
+					fail(400, "email_in_use", "邮箱已被使用")
+				}
+				c.rows("update users set email=$2,verified=false where id=$1", key, newEmail)
+				c.auditWith("admin-user-email-update", key, "success", M{"verifiedReset": true})
+				c.notify(key, "管理员已修改您的账号邮箱，新邮箱当前为未验证状态")
+				if u.b("verified") && validEmailFormat(oldEmail) && c.settings("smtp").b("enabled") {
+					actor := c.uid
+					c.onCommit = append(c.onCommit, func() {
+						sendSecurityNoticeBestEffort(oldEmail, "管理员已修改您账号绑定的邮箱。如非本人申请或存在疑问，请联系管理员。", actor)
+					})
+				}
+			}
+		}
 		var shortenedLinks, ownersNotified int64
 		if m.has("linkPolicy") || m.has("linkPolicyOverride") {
 			c.super()
@@ -1082,15 +1103,48 @@ func (c *request) manageUser(key, op string) any {
 			if utf8.RuneCountInString(reason) > 200 {
 				fail(400, "invalid", "签发原因不能超过 200 个字符")
 			}
+			if !u.b("hasPassword") && strings.TrimSpace(u.s("email")) == "" {
+				fail(400, "email_required", "该账号尚无密码且未设置邮箱，请先在编辑用户中填写邮箱后再签发重置链接")
+			}
+			unbindProvider := strings.TrimSpace(m.s("unbindProvider"))
+			if unbindProvider != "" {
+				if c.one("delete from identities where uid=$1 and provider=$2 returning provider", key, unbindProvider) == nil {
+					fail(404, "not_found", "该用户未绑定指定的第三方身份")
+				}
+				c.detach(key, unbindProvider)
+				c.auditWith("unbind", key, "success", M{"provider": unbindProvider, "byAdmin": true})
+			}
+			sendEmail := m.b("sendEmail")
+			targetEmail := strings.TrimSpace(u.s("email"))
+			if sendEmail {
+				if !c.settings("smtp").b("enabled") {
+					fail(503, "smtp", "邮件未开启")
+				}
+				if !u.b("verified") || !validEmailFormat(targetEmail) {
+					fail(400, "email_unverified", "仅可发送到该用户的已验证邮箱")
+				}
+			}
 			t := id()
+			resetURL := publicOrigin() + "/reset?token=" + t
 			c.rows("delete from challenges where subject=$1 and purpose='reset-token'", key)
 			c.rows("insert into challenges(digest,purpose,subject,expires) values($1,'reset-token',$2,now()+interval '15 minutes')", digest(t), key)
 			summary := M{"expiresMinutes": 15}
 			if reason != "" {
 				summary["reason"] = reason
 			}
+			if unbindProvider != "" {
+				summary["unbindProvider"] = unbindProvider
+			}
+			if sendEmail {
+				sendLogged(targetEmail, "管理员已为您签发一次性密码重置链接（15 分钟内有效）："+resetURL, "reset", c.uid)
+				summary["emailed"] = true
+			}
 			c.auditWith("password-reset-issue", key, "success", summary)
-			return M{"token": t, "url": publicOrigin() + "/reset?token=" + t, "expiresIn": 900}
+			out := M{"token": t, "url": resetURL, "expiresIn": 900, "emailed": sendEmail}
+			if unbindProvider != "" {
+				out["unboundProvider"] = unbindProvider
+			}
+			return out
 		case "clear-totp":
 			c.super()
 			c.recent()
