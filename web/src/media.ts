@@ -3465,8 +3465,17 @@ export function publicView(token:string,signal?:AbortSignal){
   trail:PublicCrumb[]
   query:string
   order:'asc'|'desc'
+  historyMode?:'push'|'replace'|'none'
+  syncSearchInput?:boolean
   focusKind?:'heading'|'entry'|'search'|'sort'|'retry'|'refresh'
   focusEntryId?:string
+ }
+ interface PublicHistoryState{
+  token:string
+  parent:string
+  trail:PublicCrumb[]
+  query:string
+  order:'asc'|'desc'
  }
  interface PublicFolderShell{
   parent:string
@@ -3487,6 +3496,42 @@ export function publicView(token:string,signal?:AbortSignal){
  }
  const key='/public/'+id(token),box=div()
  const onlyNodes=(...xs:(Node|false|null|undefined)[]):Node[]=>xs.filter((x):x is Node=>Boolean(x))
+ const mountRouteKey=location.hash||(location.pathname+location.search)
+ const readPublicHistoryState=(raw:unknown):PublicHistoryState|null=>{
+  if(!raw||typeof raw!=='object')return null
+  const st=(raw as Data).publicShareBrowse
+  if(!st||typeof st!=='object')return null
+  const rec=st as Data
+  if(rec.token!==token||typeof rec.parent!=='string'||typeof rec.query!=='string')return null
+  if(rec.order!=='asc'&&rec.order!=='desc')return null
+  const trail:PublicCrumb[]=[]
+  if(Array.isArray(rec.trail)){
+   for(const item of rec.trail.slice(0,64)){
+    if(!item||typeof item!=='object')continue
+    const c=item as Data
+    if(typeof c.id==='string'&&typeof c.name==='string'){
+     trail.push({id:c.id,name:c.name,...(c.viaSearch===true?{viaSearch:true}:{})})
+    }
+   }
+  }
+  return {token,parent:rec.parent,trail,query:rec.query,order:rec.order}
+ }
+ const samePublicNavState=(a:Pick<PublicHistoryState,'parent'|'query'|'order'>,b:Pick<PublicHistoryState,'parent'|'query'|'order'>)=>
+  a.parent===b.parent&&a.query===b.query&&a.order===b.order
+ const syncHistory=(mode:'push'|'replace'|'none',snap:PublicHistoryState)=>{
+  if(mode==='none'||signal?.aborted||!box.isConnected)return
+  if((location.hash||(location.pathname+location.search))!==mountRouteKey)return
+  try{
+   const cur=readPublicHistoryState(history.state)
+   const effectiveMode=mode==='push'&&cur&&samePublicNavState(cur,snap)?'replace':mode
+   const baseState=history.state&&typeof history.state==='object'&&!Array.isArray(history.state)
+    ?{...(history.state as Record<string,unknown>)}
+    :{}
+   baseState.publicShareBrowse=snap
+   if(effectiveMode==='push')history.pushState(baseState,'',location.href)
+   else history.replaceState(baseState,'',location.href)
+  }catch{}
+ }
  let browseCtrl:AbortController|null=null
  let browseSeq=0
  let pubSearchErrSeq=0
@@ -3520,7 +3565,9 @@ export function publicView(token:string,signal?:AbortSignal){
      parent:c.id,
      trail:targetTrail,
      query:'',
-     order,
+     order:activeReq?activeReq.order:committed.order||order,
+     historyMode:'push',
+     syncSearchInput:true,
      focusKind:nextChildId?'entry':'heading',
      focusEntryId:nextChildId
     }))
@@ -3546,6 +3593,8 @@ export function publicView(token:string,signal?:AbortSignal){
     trail:prevTrail,
     query:'',
     order:curOrder,
+    historyMode:'push',
+    syncSearchInput:true,
     focusKind:committed.parent?'entry':'heading',
     focusEntryId:committed.parent||undefined
    })
@@ -3561,7 +3610,7 @@ export function publicView(token:string,signal?:AbortSignal){
     const nextOrder:'asc'|'desc'=curOrder==='asc'?'desc':'asc'
     const curQuery=activeReq&&activeReq.parent===parent?activeReq.query:committed.query
     syncSortBtn(nextOrder)
-    void browse({parent:committed.parent,trail:committed.trail,query:curQuery,order:nextOrder,focusKind:'sort'})
+    void browse({parent:committed.parent,trail:committed.trail,query:curQuery,order:nextOrder,historyMode:'replace',focusKind:'sort'})
    },
    'outline',
    '切换名称排序方向|Toggle name sort order|名前順を切替'
@@ -3603,7 +3652,7 @@ export function publicView(token:string,signal?:AbortSignal){
    }
    setSearchError('')
    const curOrder=activeReq&&activeReq.parent===parent?activeReq.order:committed.order
-   void browse({parent:committed.parent,trail:committed.trail,query:next,order:curOrder,focusKind:'search'})
+   void browse({parent:committed.parent,trail:committed.trail,query:next,order:curOrder,historyMode:'push',focusKind:'search'})
   }
   const clearSearch=()=>{
    searchIme.clearRecent()
@@ -3612,7 +3661,7 @@ export function publicView(token:string,signal?:AbortSignal){
    const hadActiveQuery=committed.query!==''||hasListError||Boolean(activeReq&&activeReq.parent===parent&&activeReq.query)
    const curOrder=activeReq&&activeReq.parent===parent?activeReq.order:committed.order
    if(hadActiveQuery){
-    void browse({parent:committed.parent,trail:committed.trail,query:'',order:curOrder,focusKind:'search'})
+    void browse({parent:committed.parent,trail:committed.trail,query:'',order:curOrder,historyMode:'push',syncSearchInput:true,focusKind:'search'})
    }else{
     syncClearBtn()
    }
@@ -3698,6 +3747,11 @@ export function publicView(token:string,signal?:AbortSignal){
   activeReq={...req,trail:reqTrail}
   const reuseShell=Boolean(folderShell&&folderShell.parent===req.parent&&folderShell.listSlot.isConnected)
   if(reuseShell&&folderShell){
+   if(req.syncSearchInput){
+    folderShell.searchIme.clearRecent()
+    folderShell.searchEl.value=req.query
+    folderShell.setSearchError('')
+   }
    folderShell.syncSortBtn(req.order)
    folderShell.syncClearBtn()
    folderShell.listSlot.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
@@ -3772,11 +3826,13 @@ export function publicView(token:string,signal?:AbortSignal){
        trail:[...currentTrail,{id:x.id,name:crumbName,viaSearch:Boolean(relPath)}],
        query:'',
        order:currentOrder,
+       historyMode:'push',
+       syncSearchInput:true,
        focusKind:'heading'
       })
       return
      }
-     preview(x,previewableFiles,key,r.previewOnly,()=>{if(!signal?.aborted&&box.isConnected)void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,focusKind:'heading'})},offInfo,{
+     preview(x,previewableFiles,key,r.previewOnly,()=>{if(!signal?.aborted&&box.isConnected)void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,historyMode:'none',focusKind:'heading'})},offInfo,{
       onExit:last=>{
        if(seq!==browseSeq||signal?.aborted||!box.isConnected)return
        for(const el of box.querySelectorAll<HTMLButtonElement>('[data-pub-entry-id]')){
@@ -3816,7 +3872,7 @@ export function publicView(token:string,signal?:AbortSignal){
      :allUnavailable
       ?'! 当前文件夹内全部文件暂时不可用，暂不能打开、预览或下载；请稍后刷新状态或联系分享者。|! All files in this folder are temporarily unavailable and cannot be opened, previewed, or downloaded. Refresh status later or contact the sharer.|! このフォルダ内の全ファイルが一時的に利用できないため、開く・プレビュー・ダウンロードはできません。後で状態を更新するか共有元へご連絡ください。'
       :'! 部分文件当前暂时不可用，暂不能打开、预览或下载，其他文件不受影响；请稍后刷新状态或联系分享者。|! Some files are temporarily unavailable and cannot be opened, previewed, or downloaded; other files are unaffected. Refresh status later or contact the sharer.|! 一部のファイルは現在一時的に利用できないため、開く・プレビュー・ダウンロードはできません（他のファイルには影響しません）。後で状態を更新するか共有元へご連絡ください。'
-    const refBtn=btn('刷新状态|Refresh status|状態を更新',()=>void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,focusKind:'refresh'}),'outline')
+    const refBtn=btn('刷新状态|Refresh status|状態を更新',()=>void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,historyMode:'replace',focusKind:'refresh'}),'outline')
     refBtn.dataset.pubRefresh='1'
     const n=h('div','envNotice stack',h('p','wrap',t(noticeText)),row(refBtn))
     n.setAttribute('role','status')
@@ -3829,6 +3885,7 @@ export function publicView(token:string,signal?:AbortSignal){
    let searchInputEl:HTMLInputElement|null=null
    let sortBtnEl:HTMLButtonElement|null=null
    if(r.file.kind==='folder'){
+    syncHistory(req.historyMode||'none',{token,parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder})
     const shell=folderShell&&folderShell.parent===currentParent&&folderShell.listSlot.isConnected
      ?folderShell
      :(folderShell=createFolderShell(currentParent,currentQuery,currentOrder))
@@ -3840,7 +3897,7 @@ export function publicView(token:string,signal?:AbortSignal){
     shell.backBtn.hidden=!currentParent
     shell.syncSortBtn(currentOrder)
     const zipBtn=!r.previewOnly&&!currentQuery?(()=>{
-     const zb=btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name,undefined,{signal,onAccessLost:()=>{if(!signal?.aborted&&box.isConnected)void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,focusKind:'heading'})}}),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）')
+     const zb=btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name,undefined,{signal,onAccessLost:()=>{if(!signal?.aborted&&box.isConnected)void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,historyMode:'none',focusKind:'heading'})}}),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）')
      if(allUnavailable){
       const unavailZipText=t('当前文件夹内全部文件暂时不可用，无法打包下载。|All files in this folder are temporarily unavailable and cannot be downloaded as ZIP.|このフォルダ内の全ファイルが一時的に利用できないためZIPダウンロードできません。')
       zb.disabled=true
@@ -3852,7 +3909,19 @@ export function publicView(token:string,signal?:AbortSignal){
     })():null
     shell.zipSlot.replaceChildren(...(zipBtn?[zipBtn]:[]))
     shell.zipSlot.hidden=!zipBtn
-    shell.listSlot.replaceChildren(...onlyNodes(officeNotice,pubUnavailNotice,...(entries.length?entries:[hint(currentQuery?'当前分享内未找到匹配文件。|No matching files in this share.|この共有内に一致するファイルはありません。':empty)])))
+    const searchStatusEl=currentQuery&&entries.length?(()=>{
+     const l=lang()
+     const capped=entries.length>=500
+     const summary=l==='en'
+      ?`Search results for "${currentQuery}" (${entries.length} shown${capped?', display cap reached':''}).`
+      :l==='ja'
+       ?`「${currentQuery}」の検索結果（${entries.length} 件表示${capped?'・表示上限に達しました':''}）。`
+       :`搜索「${currentQuery}」的结果（共显示 ${entries.length} 项${capped?'，已达单次展示上限 500 项':''}）。`
+     const p=h('p','muted wrap',summary)
+     p.setAttribute('role','status')
+     return p
+    })():null
+    shell.listSlot.replaceChildren(...onlyNodes(officeNotice,pubUnavailNotice,searchStatusEl,...(entries.length?entries:[hint(currentQuery?'当前分享内未找到匹配文件。|No matching files in this share.|この共有内に一致するファイルはありません。':empty)])))
     shell.syncClearBtn()
     searchInputEl=shell.searchEl
     sortBtnEl=shell.sortBtn
@@ -3868,6 +3937,8 @@ export function publicView(token:string,signal?:AbortSignal){
       trail:prevTrail,
       query:'',
       order:currentOrder,
+      historyMode:'push',
+      syncSearchInput:true,
       focusKind:currentParent?'entry':'heading',
       focusEntryId:currentParent||undefined
      })
@@ -3953,7 +4024,7 @@ export function publicView(token:string,signal?:AbortSignal){
     renderTerminalState(e,Boolean(req.focusKind))
     return
    }
-   const retryBtn=btn(retry,()=>void browse({...req,trail:reqTrail,focusKind:'retry'}),'primary')
+   const retryBtn=btn(retry,()=>void browse({...req,trail:reqTrail,syncSearchInput:true,focusKind:'retry'}),'primary')
    const clearSearchRetryBtn=req.query?btn('返回当前目录（清除搜索）|Clear search & open folder|検索をクリアして戻る',()=>{
     if(folderShell&&folderShell.parent===req.parent){
      folderShell.searchEl.value=''
@@ -3964,6 +4035,8 @@ export function publicView(token:string,signal?:AbortSignal){
      trail:reqTrail,
      query:'',
      order:req.order,
+     historyMode:'push',
+     syncSearchInput:true,
      focusKind:'heading'
     })
    },'outline'):null
@@ -3988,6 +4061,8 @@ export function publicView(token:string,signal?:AbortSignal){
     trail:errTrail.slice(0,-1),
     query:'',
     order:req.order,
+    historyMode:'push',
+    syncSearchInput:true,
     focusKind:'entry',
     focusEntryId:req.parent
    }),'outline'):null
@@ -3996,6 +4071,8 @@ export function publicView(token:string,signal?:AbortSignal){
     trail:[],
     query:'',
     order:req.order,
+    historyMode:'push',
+    syncSearchInput:true,
     focusKind:parentCrumb&&parentCrumb.id===''?'entry':'heading',
     focusEntryId:parentCrumb&&parentCrumb.id===''?req.parent:undefined
    }),'outline'):null
@@ -4021,5 +4098,29 @@ export function publicView(token:string,signal?:AbortSignal){
    }
   }
  }
- void browse({parent:'',trail:[],query:'',order:'asc'});return box
+ const onPopState=(ev:PopStateEvent)=>{
+  if(signal?.aborted||!box.isConnected)return
+  if((location.hash||(location.pathname+location.search))!==mountRouteKey)return
+  const st=readPublicHistoryState(ev.state)
+  if(!st)return
+  const prevParent=committed.parent
+  document.querySelectorAll<HTMLDialogElement>('dialog[open]').forEach(dlg=>dlg.close())
+  const returningToParent=Boolean(prevParent&&prevParent!==st.parent&&!st.query)
+  void browse({
+   parent:st.parent,
+   trail:st.trail,
+   query:st.query,
+   order:st.order,
+   historyMode:'none',
+   syncSearchInput:true,
+   focusKind:returningToParent?'entry':'heading',
+   focusEntryId:returningToParent?prevParent:undefined
+  })
+ }
+ if(signal)window.addEventListener('popstate',onPopState,{signal})
+ const initialHist=readPublicHistoryState(history.state)
+ void browse(initialHist
+  ?{parent:initialHist.parent,trail:initialHist.trail,query:initialHist.query,order:initialHist.order,historyMode:'replace'}
+  :{parent:'',trail:[],query:'',order:'asc',historyMode:'replace'})
+ return box
 }
