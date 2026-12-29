@@ -1089,7 +1089,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  type PendingRefresh={reason:string;resync:boolean;targetCursor:string;hasOpaque:boolean;acks:RefreshAckEntry[]}
  let refreshInFlight=false,refreshCtrl:AbortController|null=null,fetchCtrl:AbortController|null=null
  let pendingRefresh:PendingRefresh|null=null
- let refreshTimer=0,refreshRetryTimer=0,refreshErrCount=0,unsatisfiedCursorRetries=0,needsOnlineRefresh=false,needsFilterResume=false,needsLoadMoreResume=false
+ let refreshTimer=0,refreshRetryTimer=0,refreshErrCount=0,unsatisfiedCursorRetries=0,needsOnlineRefresh=false,needsFilterResume=false,needsLoadMoreResume=false,offlineDuringFetch=false,offlineDuringRefresh=false
  let pageCursor='',pageHasMore=false,loadingMore=false,loadMoreErr=''
  let loadMoreCtrl:AbortController|null=null
  let filterExtra:Entry[]=[],filterCursor='',filterHasMore=false,filterLoading=false,filterErr='',filterChecked=false
@@ -2961,7 +2961,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   loadMoreCtrl?.abort();loadMoreCtrl=null
   resetFilterTail()
   hideStaleNotice()
-  refreshErrCount=0;unsatisfiedCursorRetries=0;needsOnlineRefresh=false;needsLoadMoreResume=false
+  refreshErrCount=0;unsatisfiedCursorRetries=0;needsOnlineRefresh=false;needsLoadMoreResume=false;offlineDuringFetch=false
   const preFetchAcks=pendingRefresh?pendingRefresh.acks:[]
   pendingRefresh=null
   pageCursor='';pageHasMore=false;loadingMore=false;loadMoreErr=''
@@ -3090,6 +3090,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(fetchCtrl===ctrl){
     fetchCtrl=null
     initialLoading=false
+    offlineDuringFetch=false
     if(pendingRefresh&&!signal.aborted){
      if(mountedOnce)queueMicrotask(()=>{drainPendingIfReady(false)})
      else{
@@ -3431,6 +3432,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(refreshCtrl===ctrl){
     refreshCtrl=null
     refreshInFlight=false
+    offlineDuringRefresh=false
    }
    if(!refreshInFlight&&!signal.aborted&&gen===listGen){
     if(transientErr&&mountedOnce&&table.isConnected){
@@ -3444,6 +3446,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
        refreshRetryTimer=0
        drainPendingIfReady(true)
       },delay)
+     }else if(refreshErrCount>=3){
+      needsOnlineRefresh=true
      }
     }else if(pendingRefresh){
      drainPendingIfReady(false)
@@ -3601,18 +3605,46 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  },{signal})
  const retryIfUnmounted=()=>{
   if(signal.aborted||(typeof navigator!=='undefined'&&navigator.onLine===false))return
-  if(!mountedOnce&&!initialLoading){void fetchFiles();return}
+  refreshErrCount=0
+  if(offlineDuringFetch&&fetchCtrl){
+   offlineDuringFetch=false
+   const staleCtrl=fetchCtrl
+   fetchCtrl=null
+   initialLoading=false
+   listGen++
+   staleCtrl.abort()
+  }
+  if(offlineDuringRefresh&&refreshCtrl){
+   offlineDuringRefresh=false
+   const staleCtrl=refreshCtrl
+   refreshCtrl=null
+   refreshInFlight=false
+   listGen++
+   staleCtrl.abort()
+   needsOnlineRefresh=true
+  }
+  if((!mountedOnce||!table.isConnected)&&!initialLoading){void fetchFiles();return}
   if(needsOnlineRefresh){
    needsOnlineRefresh=false
-   refreshErrCount=0
    scheduleSilentRefresh({reason:'change',opaque:true})
    return
   }
   if(isFilterTailActive()&&(filterErr||needsFilterResume)&&!filterLoading&&!refreshInFlight&&!pendingRefresh){needsFilterResume=false;filterErr='';renderPager();void fetchFilterTail(filterChecked)}
   else if(home&&!filterText&&pageHasMore&&(loadMoreErr||needsLoadMoreResume)&&!loadingMore&&!refreshInFlight&&!pendingRefresh){needsLoadMoreResume=false;loadMoreErr='';renderPager();maybePrefetch()}
  }
+ window.addEventListener('offline',()=>{
+  if(signal.aborted)return
+  if(fetchCtrl||initialLoading)offlineDuringFetch=true
+  if(refreshCtrl||refreshInFlight)offlineDuringRefresh=true
+  if(refreshTimer||refreshRetryTimer||pendingRefresh){
+   cancelRefreshTimers()
+   needsOnlineRefresh=true
+  }
+ },{signal})
  window.addEventListener('pagehide',ev=>{
   if(!ev.persisted||signal.aborted)return
+  offlineDuringFetch=false
+  offlineDuringRefresh=false
   cancelPress()
   cancelRefreshTimers()
   if(fetchCtrl||initialLoading){
