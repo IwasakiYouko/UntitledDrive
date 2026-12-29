@@ -914,9 +914,11 @@ export function backups(signal?:AbortSignal){
 
  let refreshBtnRef:HTMLButtonElement|null=null
  let resetBtnRef:HTMLButtonElement|null=null
- const render=(restoreFocus=false)=>{
-  const hadFocusInTable=table.contains(document.activeElement)
-  const canFocus=restoreFocus&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||table.contains(document.activeElement))
+ const render=(restoreFocus=false,appendFocusStart:number|null=null)=>{
+  const activeEl=document.activeElement
+  const hadFocusInTable=table.contains(activeEl)
+  const focusFree=!activeEl||activeEl===document.body||!activeEl.isConnected
+  const canFocus=restoreFocus&&(focusFree||hadFocusInTable)
   const filterCount=Object.keys(activeFilters).length
   const filterSuffix=filterCount>0?` · ${t('已启用筛选|Active filters|絞り込み中')} ${filterCount}`:''
   summary.textContent=t('已加载审计记录|Loaded audit records|読み込み済み監査ログ')+' · '+items.length+(hasMore?'+':'')+filterSuffix
@@ -962,8 +964,13 @@ export function backups(signal?:AbortSignal){
    })
    return card(row(h('strong','wrap',String(r.action||'')),resTag,h('span','end muted',whenText)),metaRow,details)
   }):[card(hint(filterCount>0?'当前筛选条件下暂无匹配的审计记录。|No audit records match the current filters.|現在の絞り込み条件に一致する監査ログはありません。':empty))]))
-  if((hadFocusInTable||canFocus)&&!document.querySelector('dialog[open]')){
-   ;(table.querySelector<HTMLElement>('summary,button:not(:disabled)')||resetBtnRef||refreshBtnRef)?.focus({preventScroll:true})
+  if(!document.querySelector('dialog[open]')){
+   if(appendFocusStart!==null&&(focusFree||activeEl===moreBtn)){
+    const nextCard=table.children[appendFocusStart] as HTMLElement|undefined
+    ;(nextCard?.querySelector<HTMLElement>('summary,button:not(:disabled)')||(!moreBtn.hidden&&!moreBtn.disabled?moreBtn:null)||resetBtnRef||refreshBtnRef)?.focus({preventScroll:true})
+   }else if(hadFocusInTable||canFocus){
+    ;(table.querySelector<HTMLElement>('summary,button:not(:disabled)')||resetBtnRef||refreshBtnRef)?.focus({preventScroll:true})
+   }
   }
  }
 
@@ -973,24 +980,32 @@ export function backups(signal?:AbortSignal){
   reqCtrl?.abort()
   const ctrl=new AbortController()
   reqCtrl=ctrl
+  const hadFocusOnMore=append&&document.activeElement===moreBtn
   if(append){loadingMore=true;moreBtn.disabled=true}
-  else{loadingMore=false;moreBtn.disabled=false;table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))}
+  else{
+   items=[];nextBefore='';hasMore=false;loadingMore=false
+   moreBtn.hidden=true;moreBtn.disabled=false
+   summary.textContent=''
+   table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  }
   try{
    const params:Record<string,string>={...activeFilters,limit:'50'}
    if(append)params.before=nextBefore
    const res=await api('/admin/audit'+query(params),'GET',undefined,ctrl.signal)
    if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
+   const prevLen=append?items.length:0
    const rows:Data[]=Array.isArray(res.items)?res.items:[]
    items=append?[...items,...rows]:rows
    hasMore=res.hasMore===true
-   nextBefore=String(res.nextBefore||'')
+   nextBefore=hasMore?String(res.nextBefore||''):''
    loadingMore=false
-   render(fromRetry)
+   render(fromRetry,hadFocusOnMore?prevLen:null)
   }catch(e){
    if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
    loadingMore=false
    moreBtn.disabled=false
    if(!append){
+    moreBtn.hidden=true
     const errEl=h('div','error',message(e))
     errEl.setAttribute('role','alert')
     const retryBtn=btn('重试|Retry|再試行',()=>void loadPage(false,true),'outline')
@@ -998,7 +1013,12 @@ export function backups(signal?:AbortSignal){
     if(fromRetry&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||table.contains(document.activeElement))){
      retryBtn.focus({preventScroll:true})
     }
-   }else fail(e)
+   }else{
+    fail(e)
+    if(hadFocusOnMore&&!moreBtn.hidden&&!moreBtn.disabled&&moreBtn.isConnected&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected)){
+     moreBtn.focus({preventScroll:true})
+    }
+   }
   }finally{
    if(reqCtrl===ctrl)reqCtrl=null
   }
@@ -1116,19 +1136,27 @@ export function adminVisits(signal?:AbortSignal){
 
   insightsHost.replaceChildren(card(peakBlock,geoBlock))
  }
- const render=(restoreFocus=false)=>{
-  const hadFocusInTable=table.contains(document.activeElement)
-  const canFocus=restoreFocus&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||table.contains(document.activeElement))
+ const render=(restoreFocus=false,fromMore=false)=>{
+  const activeEl=document.activeElement
+  const hadFocusInTable=table.contains(activeEl)
+  const focusFree=!activeEl||activeEl===document.body||!activeEl.isConnected
+  const canFocus=restoreFocus&&(focusFree||hadFocusInTable)
   renderInsights()
-  summary.textContent=t('已加载访问记录|Loaded visit records|読み込み済みアクセス記録')+' · '+items.length+(hasMore?'+':'')
+  const filterCount=Object.keys(activeFilters).length
+  const filterSuffix=filterCount>0?` · ${t('已启用筛选|Active filters|絞り込み中')} ${filterCount}`:''
+  summary.textContent=t('已加载访问记录|Loaded visit records|読み込み済みアクセス記録')+' · '+items.length+(hasMore?'+':'')+filterSuffix
   moreBtn.hidden=!hasMore
   moreBtn.disabled=loadingMore
   table.replaceChildren(...(items.length?items.map(r=>card(
    row(h('strong','wrap',statusName(String(r.action||''))+(r.fileName?' · '+String(r.fileName):'')),hint(date(r.createdAt))),
    facts({linkId:r.linkId,fileId:r.fileId||undefined,fileName:r.fileName||undefined,ownerId:r.ownerId||undefined,ownerUsername:r.ownerUsername||undefined,ip:r.ip||'—',region:String(r.region||'unknown'),agent:r.agent||'—'})
-  )):[hint(empty)]))
-  if((hadFocusInTable||canFocus)&&!document.querySelector('dialog[open]')){
-   ;(resetBtnRef||refreshBtnRef)?.focus({preventScroll:true})
+  )):[hint(filterCount>0?'当前筛选条件下暂无匹配的访问记录。|No visit records match the current filters.|現在の絞り込み条件に一致するアクセス記録はありません。':empty)]))
+  if(!document.querySelector('dialog[open]')){
+   if(fromMore&&(focusFree||activeEl===moreBtn)){
+    ;((!moreBtn.hidden&&!moreBtn.disabled?moreBtn:null)||resetBtnRef||refreshBtnRef)?.focus({preventScroll:true})
+   }else if(hadFocusInTable||canFocus){
+    ;(resetBtnRef||refreshBtnRef)?.focus({preventScroll:true})
+   }
   }
  }
  const loadPage=async(append:boolean,fromRetry=false)=>{
@@ -1137,8 +1165,16 @@ export function adminVisits(signal?:AbortSignal){
   reqCtrl?.abort()
   const ctrl=new AbortController()
   reqCtrl=ctrl
+  const hadFocusOnMore=append&&document.activeElement===moreBtn
   if(append){loadingMore=true;moreBtn.disabled=true}
-  else{loadingMore=false;moreBtn.disabled=false;table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))}
+  else{
+   items=[];nextBefore='';hasMore=false;loadingMore=false
+   moreBtn.hidden=true;moreBtn.disabled=false
+   summary.textContent=''
+   latestPeak=null;latestGeoStatus=null;latestGeoSummary=[]
+   insightsHost.replaceChildren()
+   table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  }
   try{
    const params:Data={...activeFilters,limit:50}
    if(append)params.before=nextBefore
@@ -1147,19 +1183,20 @@ export function adminVisits(signal?:AbortSignal){
    const pageRows:Data[]=Array.isArray(res.items)?res.items:[]
    items=append?[...items,...pageRows]:pageRows
    hasMore=res.hasMore===true
-   nextBefore=String(res.nextBefore||'')
+   nextBefore=hasMore?String(res.nextBefore||''):''
    if(!append){
     latestPeak=(res.peakSummary&&typeof res.peakSummary==='object')?res.peakSummary as Data:null
     latestGeoStatus=(res.geoStatus&&typeof res.geoStatus==='object')?res.geoStatus as Data:null
     latestGeoSummary=Array.isArray(res.geoSummary)?res.geoSummary:[]
    }
    loadingMore=false
-   render(fromRetry)
+   render(fromRetry,hadFocusOnMore)
   }catch(e){
    if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
    loadingMore=false
    moreBtn.disabled=false
    if(!append){
+    moreBtn.hidden=true
     const errEl=h('div','error',message(e))
     errEl.setAttribute('role','alert')
     const retryBtn=btn('重试|Retry|再試行',()=>void loadPage(false,true),'outline')
@@ -1167,7 +1204,12 @@ export function adminVisits(signal?:AbortSignal){
     if(fromRetry&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||table.contains(document.activeElement))){
      retryBtn.focus({preventScroll:true})
     }
-   }else fail(e)
+   }else{
+    fail(e)
+    if(hadFocusOnMore&&!moreBtn.hidden&&!moreBtn.disabled&&moreBtn.isConnected&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected)){
+     moreBtn.focus({preventScroll:true})
+    }
+   }
   }finally{
    if(reqCtrl===ctrl)reqCtrl=null
   }
@@ -1497,10 +1539,14 @@ export function smtpPanel(signal?:AbortSignal){
  moreBtn.hidden=true
  logsPager.append(moreBtn)
 
- const renderLogs=(restoreFocus=false)=>{
-  const hadFocusInLogs=logsTable.contains(document.activeElement)
-  const canFocus=restoreFocus&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||logsTable.contains(document.activeElement))
-  logsSummary.textContent=t('已加载发送记录|Loaded send logs|読み込み済み送信履歴')+' · '+items.length+(hasMore?'+':'')
+ const renderLogs=(restoreFocus=false,fromMore=false)=>{
+  const activeEl=document.activeElement
+  const hadFocusInLogs=logsTable.contains(activeEl)
+  const focusFree=!activeEl||activeEl===document.body||!activeEl.isConnected
+  const canFocus=restoreFocus&&(focusFree||hadFocusInLogs)
+  const filterCount=Object.keys(activeFilters).length
+  const filterSuffix=filterCount>0?` · ${t('已启用筛选|Active filters|絞り込み中')} ${filterCount}`:''
+  logsSummary.textContent=t('已加载发送记录|Loaded send logs|読み込み済み送信履歴')+' · '+items.length+(hasMore?'+':'')+filterSuffix
   moreBtn.hidden=!hasMore
   moreBtn.disabled=loadingMore
   logsTable.replaceChildren(...(items.length?items.map(r=>{
@@ -1519,9 +1565,13 @@ export function smtpPanel(signal?:AbortSignal){
     row(h('strong','wrap',String(r.recipientMasked||'***')),stTag,h('span','end muted',date(String(r.createdAt||'')))),
     meta
    )
-  }):[card(hint(empty))]))
-  if((hadFocusInLogs||canFocus)&&!document.querySelector('dialog[open]')){
-   ;(resetLogsBtnRef||refreshLogsBtnRef)?.focus({preventScroll:true})
+  }):[card(hint(filterCount>0?'当前筛选条件下暂无匹配的邮件发送记录。|No email send logs match the current filters.|現在の絞り込み条件に一致する送信履歴はありません。':empty))]))
+  if(!document.querySelector('dialog[open]')){
+   if(fromMore&&(focusFree||activeEl===moreBtn)){
+    ;((!moreBtn.hidden&&!moreBtn.disabled?moreBtn:null)||resetLogsBtnRef||refreshLogsBtnRef)?.focus({preventScroll:true})
+   }else if(hadFocusInLogs||canFocus){
+    ;(resetLogsBtnRef||refreshLogsBtnRef)?.focus({preventScroll:true})
+   }
   }
  }
 
@@ -1531,8 +1581,14 @@ export function smtpPanel(signal?:AbortSignal){
   reqCtrl?.abort()
   const ctrl=new AbortController()
   reqCtrl=ctrl
+  const hadFocusOnMore=append&&document.activeElement===moreBtn
   if(append){loadingMore=true;moreBtn.disabled=true}
-  else{loadingMore=false;moreBtn.disabled=false;logsTable.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))}
+  else{
+   items=[];nextBefore='';hasMore=false;loadingMore=false
+   moreBtn.hidden=true;moreBtn.disabled=false
+   logsSummary.textContent=''
+   logsTable.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  }
   try{
    const params:Record<string,string>={...activeFilters,limit:'50'}
    if(append)params.before=nextBefore
@@ -1541,14 +1597,15 @@ export function smtpPanel(signal?:AbortSignal){
    const rows:Data[]=Array.isArray(res.items)?res.items:[]
    items=append?[...items,...rows]:rows
    hasMore=res.hasMore===true
-   nextBefore=String(res.nextBefore||'')
+   nextBefore=hasMore?String(res.nextBefore||''):''
    loadingMore=false
-   renderLogs(fromRetry)
+   renderLogs(fromRetry,hadFocusOnMore)
   }catch(e){
    if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
    loadingMore=false
    moreBtn.disabled=false
    if(!append){
+    moreBtn.hidden=true
     const errEl=h('div','error',message(e))
     errEl.setAttribute('role','alert')
     const retryBtn=btn('重试|Retry|再試行',()=>void loadLogs(false,true),'outline')
@@ -1556,7 +1613,12 @@ export function smtpPanel(signal?:AbortSignal){
     if(fromRetry&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||logsTable.contains(document.activeElement))){
      retryBtn.focus({preventScroll:true})
     }
-   }else fail(e)
+   }else{
+    fail(e)
+    if(hadFocusOnMore&&!moreBtn.hidden&&!moreBtn.disabled&&moreBtn.isConnected&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected)){
+     moreBtn.focus({preventScroll:true})
+    }
+   }
   }finally{
    if(reqCtrl===ctrl)reqCtrl=null
   }
@@ -1624,6 +1686,7 @@ export function transfers(poolId=''){
   const ctrl=new AbortController()
   reqCtrl=ctrl
   const wantStatus=filter.value
+  summary.textContent=''
   void load(results,async()=>{
    const res=await api('/admin/transfers'+query({poolId}),'GET',undefined,ctrl.signal)
    if(closed||ctrl.signal.aborted||seq!==reqSeq)return []

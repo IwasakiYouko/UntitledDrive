@@ -5164,7 +5164,7 @@ function historyPanel(signal?:AbortSignal){
  const secSel=select('section',{'':'全部设置项|All sections|すべての項目',...settingSectionNames},'')
  secSel.setAttribute('aria-label',t('按设置项筛选|Filter by section|設定項目で絞り込み'))
  const clearSecBtn=btn('清空筛选|Reset filter|条件をクリア',()=>{
-  sectionFilter='';secSel.value='';nextBefore='';hasMore=false
+  sectionFilter='';secSel.value='';clearSecBtn.hidden=true;nextBefore='';hasMore=false
   void loadPage(false)
   secSel.focus({preventScroll:true})
  },'outline')
@@ -5176,9 +5176,11 @@ function historyPanel(signal?:AbortSignal){
  moreBtn.hidden=true
  pager.append(moreBtn)
 
- const render=(restoreFocus=false)=>{
-  const hadFocusInTable=table.contains(document.activeElement)
-  const canFocus=restoreFocus&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||table.contains(document.activeElement))
+ const render=(restoreFocus=false,appendFocusStart:number|null=null)=>{
+  const activeEl=document.activeElement
+  const hadFocusInTable=table.contains(activeEl)
+  const focusFree=!activeEl||activeEl===document.body||!activeEl.isConnected
+  const canFocus=restoreFocus&&(focusFree||hadFocusInTable)
   clearSecBtn.hidden=!sectionFilter
   const secSuffix=sectionFilter?` · ${t(settingSectionNames[sectionFilter]||sectionFilter)}`:''
   summary.textContent=t('已加载设置历史|Loaded settings history|読み込み済み設定履歴')+' · '+items.length+(hasMore?'+':'')+secSuffix
@@ -5208,8 +5210,13 @@ function historyPanel(signal?:AbortSignal){
     row(reviewBtn)
    )
   }):[card(hint(sectionFilter?'该设置项暂无历史记录。|No history entries for this section yet.|この設定項目の履歴はまだありません。':empty))]))
-  if((hadFocusInTable||canFocus)&&!document.querySelector('dialog[open]')){
-   ;(table.querySelector<HTMLElement>('button:not(:disabled)')||secSel).focus({preventScroll:true})
+  if(!document.querySelector('dialog[open]')){
+   if(appendFocusStart!==null&&(focusFree||activeEl===moreBtn)){
+    const nextCard=table.children[appendFocusStart] as HTMLElement|undefined
+    ;(nextCard?.querySelector<HTMLElement>('button:not(:disabled)')||(!moreBtn.hidden&&!moreBtn.disabled?moreBtn:null)||refreshHistBtn||secSel).focus({preventScroll:true})
+   }else if(hadFocusInTable||canFocus){
+    ;(table.querySelector<HTMLElement>('button:not(:disabled)')||secSel).focus({preventScroll:true})
+   }
   }
  }
 
@@ -5219,25 +5226,33 @@ function historyPanel(signal?:AbortSignal){
   reqCtrl?.abort()
   const ctrl=new AbortController()
   reqCtrl=ctrl
+  const hadFocusOnMore=append&&document.activeElement===moreBtn
   if(append){loadingMore=true;moreBtn.disabled=true}
-  else{loadingMore=false;moreBtn.disabled=false;table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))}
+  else{
+   items=[];nextBefore='';hasMore=false;loadingMore=false
+   moreBtn.hidden=true;moreBtn.disabled=false
+   summary.textContent=''
+   table.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  }
   try{
    const params:Record<string,string>={limit:'30'}
    if(sectionFilter)params.section=sectionFilter
    if(append)params.before=nextBefore
    const res=await api('/admin/history'+query(params),'GET',undefined,ctrl.signal)
    if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
+   const prevLen=append?items.length:0
    const rows:Data[]=Array.isArray(res.items)?res.items:[]
    items=append?[...items,...rows]:rows
    hasMore=res.hasMore===true
-   nextBefore=String(res.nextBefore||'')
+   nextBefore=hasMore?String(res.nextBefore||''):''
    loadingMore=false
-   render(fromRetry)
+   render(fromRetry,hadFocusOnMore?prevLen:null)
   }catch(e){
    if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
    loadingMore=false
    moreBtn.disabled=false
    if(!append){
+    moreBtn.hidden=true
     const errEl=h('div','error',message(e))
     errEl.setAttribute('role','alert')
     const retryBtn=btn(retry,()=>void loadPage(false,true),'outline')
@@ -5245,7 +5260,12 @@ function historyPanel(signal?:AbortSignal){
     if(fromRetry&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||table.contains(document.activeElement))){
      retryBtn.focus({preventScroll:true})
     }
-   }else fail(e)
+   }else{
+    fail(e)
+    if(hadFocusOnMore&&!moreBtn.hidden&&!moreBtn.disabled&&moreBtn.isConnected&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected)){
+     moreBtn.focus({preventScroll:true})
+    }
+   }
   }finally{
    if(reqCtrl===ctrl)reqCtrl=null
   }
