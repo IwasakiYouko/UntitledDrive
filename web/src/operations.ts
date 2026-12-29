@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {supported} from './channels'
-import {api,id,list,patch,post,query,response,type Data} from './api'
+import {ApiError,api,id,list,patch,post,query,response,type Data} from './api'
 import {btn,card,closeText,copyStrict,date,div,empty,facts,fail,field,topErrorForm,h,hint,input,isUncertainResponse,labels,lang,link,load,message,modal,row,select,size,state,statusName,t,title,toast,type Child} from './ui'
 
 const backupPath='/admin/backup'
@@ -1054,7 +1054,10 @@ export function backups(signal?:AbortSignal){
    const res=await api('/admin/audit'+query(params),'GET',undefined,ctrl.signal)
    if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
    const prevLen=append?items.length:0
-   const rows:Data[]=Array.isArray(res.items)?res.items:[]
+   if(!res||typeof res!=='object'||!Array.isArray(res.items)){
+    throw Error(t('邮件发送记录返回格式异常，请稍后重试。|Invalid email send logs response. Please retry.|メール送信履歴の応答形式が不正です。再試行してください。'))
+   }
+   const rows:Data[]=res.items
    items=append?[...items,...rows]:rows
    hasMore=res.hasMore===true
    nextBefore=hasMore?String(res.nextBefore||''):''
@@ -1419,16 +1422,94 @@ export async function verification(routes:Data={}){
 }
 
 export function smtpPanel(signal?:AbortSignal){
+ type SmtpTestFeedback={kind:'accepted'|'unknown'|'failed';msg:string}
+ const smtpTestGuardKey='drive.admin.smtpTestLast'
  const statusHost=div(),logsTable=div(),logsSummary=hint(''),logsPager=row()
  logsSummary.setAttribute('role','status')
  logsSummary.setAttribute('aria-live','polite')
  let activeFilters:Record<string,string>={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,statusSeq=0,loadingMore=false,disposed=false
  let reqCtrl:AbortController|null=null
  let statusCtrl:AbortController|null=null
- let lastTestFeedback:{ok:boolean;msg:string}|null=null
+ let testInFlight=false,testSyncing=false,lastOwnValid=false,lastConfigured=false
+ let sendTestBtnRef:HTMLButtonElement|null=null
+ let feedbackHostRef:HTMLElement|null=null
+ let lastTestFeedback:SmtpTestFeedback|null=null
  let refreshLogsBtnRef:HTMLButtonElement|null=null
  let resetLogsBtnRef:HTMLButtonElement|null=null
  signal?.addEventListener('abort',()=>{disposed=true;reqSeq++;statusSeq++;reqCtrl?.abort();reqCtrl=null;statusCtrl?.abort();statusCtrl=null},{once:true})
+
+ const readSmtpTestGuard=():'inflight'|'unknown'|'accepted'|''=>{
+  const uid=String(state.user?.id||'')
+  if(!uid)return ''
+  try{
+   const raw=sessionStorage.getItem(smtpTestGuardKey)
+   if(!raw)return ''
+   const parsed=JSON.parse(raw)
+   const kind=parsed&&typeof parsed==='object'?parsed.kind:''
+   const at=Number(parsed?.at||0)
+   if(parsed?.uid!==uid||(kind!=='inflight'&&kind!=='unknown'&&kind!=='accepted')||!Number.isFinite(at)||at<=0||Date.now()-at>600000||at>Date.now()+60000){
+    sessionStorage.removeItem(smtpTestGuardKey)
+    return ''
+   }
+   return kind
+  }catch{
+   try{sessionStorage.removeItem(smtpTestGuardKey)}catch{}
+   return ''
+  }
+ }
+ const writeSmtpTestGuard=(kind:'inflight'|'unknown'|'accepted'|'',expectedUid?:string)=>{
+  const uid=String(state.user?.id||'')
+  if(expectedUid!==undefined&&uid!==expectedUid)return
+  try{
+   if(!kind||!uid)sessionStorage.removeItem(smtpTestGuardKey)
+   else sessionStorage.setItem(smtpTestGuardKey,JSON.stringify({uid,kind,at:Date.now()}))
+  }catch{}
+ }
+ const priorGuard=readSmtpTestGuard()
+ if(priorGuard==='inflight'||priorGuard==='unknown'){
+  lastTestFeedback={
+   kind:'unknown',
+   msg:t('刷新前曾发起测试邮件且未确认结果（本地 SMTP 中继可能已受理，也可能投递失败）。请先核对下方刷新后的发送记录与本人邮箱，再决定是否重新发送，避免重复发信。|A test email was requested before refresh without a confirmed result (the local SMTP relay may have accepted or failed it). Check the refreshed send logs below and your inbox before resending to avoid duplicates.|更新前に送信したテストメールの結果が未確認です（ローカルSMTPリレーが受理済みの場合も失敗の場合もあります）。下の送信履歴と受信箱を確認してから重複送信を避けて再試行してください。')
+  }
+  testSyncing=true
+ }else if(priorGuard==='accepted'){
+  lastTestFeedback={
+   kind:'accepted',
+   msg:t('刷新前最近一次测试邮件已由本地 SMTP 中继受理（不代表收件箱已确认收到）。请先核对下方发送记录与本人邮箱，确认未收到或确需复测后再重新发送，避免重复发信。|The most recent test email before refresh was accepted by the local SMTP relay (not confirmed received in inbox). Check the send logs below and your inbox before resending to avoid duplicates.|更新前の直近テストメールはローカルSMTPリレーに受理されています（着信完了の確認ではありません）。下の送信履歴と受信箱を確認してから重複送信を避けて再試行してください。')
+  }
+  testSyncing=true
+ }
+
+ const buildFeedbackNode=(fb:SmtpTestFeedback)=>{
+  if(fb.kind==='accepted'){
+   const el=h('div','envNotice wrap',h('span','stateTag poolTag','● '+t('中继已受理|Relay accepted|リレー受理済み')),' ',fb.msg)
+   el.role='status'
+   return el
+  }
+  if(fb.kind==='unknown'){
+   const el=h('div','envNotice wrap',h('span','stateTag unknown poolTag','? '+t('结果未知|Result unknown|結果不明')),' ',fb.msg)
+   el.role='alert'
+   return el
+  }
+  const el=h('div','error formErrorTop wrap',h('span','stateTag bad poolTag','✕ '+t('发送失败|Send failed|送信失敗')),' ',fb.msg)
+  el.role='alert'
+  return el
+ }
+ const syncFeedbackHost=()=>{
+  if(!feedbackHostRef)return
+  feedbackHostRef.replaceChildren(...(lastTestFeedback?[buildFeedbackNode(lastTestFeedback)]:[]))
+ }
+ const syncSendBtnState=()=>{
+  if(!sendTestBtnRef)return
+  sendTestBtnRef.disabled=testInFlight||testSyncing||!lastOwnValid||!lastConfigured
+  sendTestBtnRef.textContent=testInFlight
+   ?t('发送中…|Sending…|送信中…')
+   :testSyncing
+    ?t('正在核实记录…|Checking logs…|履歴を確認中…')
+    :lastTestFeedback?.kind==='unknown'
+     ?t('核实记录后重新发送|Resend after checking logs|履歴確認後に再送信')
+     :t('发送测试邮件到本人邮箱|Send test email to my account|自分のメールへテスト送信')
+ }
 
  const restoreSmtpFocus=(focusKey?:'send'|'refresh')=>{
   if(!focusKey||disposed||!statusHost.isConnected||document.querySelector('dialog[open]'))return
@@ -1458,8 +1539,8 @@ export function smtpPanel(signal?:AbortSignal){
    :h('span','stateTag warn poolTag','⊘ '+t('邮件功能未启用|Email disabled|メール無効'))
 
   const statsGrid=h('div','smtpStatsGrid',
-   h('div','spaceMetricCard stack',h('small','muted',t('今日发送（成功 / 失败）|Today (sent / failed)|本日（成功／失敗）')),h('strong','',`${Number(stats.todaySent||0)} / ${Number(stats.todayFailed||0)}（${t('共|Total|計')} ${Number(stats.todayTotal||0)}）`)),
-   h('div','spaceMetricCard stack',h('small','muted',t('本月发送（成功 / 失败）|This month (sent / failed)|今月（成功／失敗）')),h('strong','',`${Number(stats.monthSent||0)} / ${Number(stats.monthFailed||0)}（${t('共|Total|計')} ${Number(stats.monthTotal||0)}）`))
+   h('div','spaceMetricCard stack',h('small','muted',t('今日发送（中继受理 / 失败）|Today (relay accepted / failed)|本日（リレー受理／失敗）')),h('strong','',`${Number(stats.todaySent||0)} / ${Number(stats.todayFailed||0)}（${t('共|Total|計')} ${Number(stats.todayTotal||0)}）`)),
+   h('div','spaceMetricCard stack',h('small','muted',t('本月发送（中继受理 / 失败）|This month (relay accepted / failed)|今月（リレー受理／失敗）')),h('strong','',`${Number(stats.monthSent||0)} / ${Number(stats.monthFailed||0)}（${t('共|Total|計')} ${Number(stats.monthTotal||0)}）`))
   )
 
   const dnsSum=h('summary','',t('发信域名建议（SPF / DKIM / DMARC，不自动外联探测）|Deliverability guidance (SPF / DKIM / DMARC; no auto DNS probing)|送信ドメイン推奨設定（SPF / DKIM / DMARC・自動DNS照会なし）'))
@@ -1482,54 +1563,72 @@ export function smtpPanel(signal?:AbortSignal){
    dnsDet
   )
 
-  const testErr=h('div','error formErrorTop');testErr.role='alert';testErr.hidden=true
-  const testResult=h('p','envNotice wrap');testResult.role='status';testResult.hidden=true
-  if(lastTestFeedback){
-   if(lastTestFeedback.ok){
-    testResult.textContent=lastTestFeedback.msg
-    testResult.hidden=false
-   }else{
-    testErr.textContent=lastTestFeedback.msg
-    testErr.hidden=false
-   }
-  }
-  let sending=false
+  lastOwnValid=ownValid
+  lastConfigured=configured
+  const feedbackHost=div()
+  feedbackHostRef=feedbackHost
+  syncFeedbackHost()
   const sendTestBtn=btn('发送测试邮件到本人邮箱|Send test email to my account|自分のメールへテスト送信',async()=>{
-   if(sending||!ownValid)return
-   sending=true
-   sendTestBtn.disabled=true
+   if(disposed||testInFlight||testSyncing||!lastOwnValid||!lastConfigured)return
+   const reqUid=String(state.user?.id||'')
+   testInFlight=true
    lastTestFeedback=null
-   testErr.textContent='';testErr.hidden=true
-   testResult.hidden=true
+   writeSmtpTestGuard('inflight',reqUid)
+   syncFeedbackHost()
+   syncSendBtnState()
    try{
     const res=await post('/admin/smtp/test',{})
-    if(disposed)return
     if(res?.status==='sent'){
+     writeSmtpTestGuard('accepted',reqUid)
+     if(disposed)return
      const dur=typeof res.durationMs==='number'?` · ${res.durationMs} ms`:''
-     const okMsg=`${t('本地 SMTP 中继已确认接收并完成本次测试发送|Local SMTP relay accepted and completed test delivery|ローカルSMTPリレーでテスト送信が完了しました')}（${String(res.recipientMasked||'')} · SMTP${dur}）。${t('注：仅当远端/中继真实完成投递才会记为已送达，不会将排队或模拟发送记为送达。|Note: recorded as Sent only after real SMTP completion, never for queued or simulated sends.|注：実際のSMTP送信完了時のみ「送信済み」と記録します。')}`
-     lastTestFeedback={ok:true,msg:okMsg}
-     testResult.textContent=okMsg
-     testResult.hidden=false
-     toast(t('测试邮件已发送至本人邮箱|Test email sent to your account|自分のメールへテスト送信しました'))
+     const okMsg=`${t('本地 SMTP 中继已受理本次测试邮件|Local SMTP relay accepted the test email|ローカルSMTPリレーがテストメールを受理しました')}（${String(res.recipientMasked||'')} · SMTP${dur}）。${t('注意：这仅表示本机中继已完成接收，不代表收件箱已确认收到；请到本人邮箱核实实际收件并查看下方发送记录。|Note: this confirms local relay handoff only—not final inbox receipt. Check your mailbox and the send logs below to confirm delivery.|注：ローカルリレーによる受理のみを示し、受信箱への着信確認ではありません。ご自身のメールボックスと下の送信履歴をご確認ください。')}`
+     lastTestFeedback={kind:'accepted',msg:okMsg}
+     toast(t('本地 SMTP 中继已受理测试邮件，请查收本人邮箱确认实际收件|Local SMTP relay accepted the test email; check your inbox to confirm receipt|ローカルSMTPリレーがテストメールを受理しました。受信箱で着信を確認してください'))
     }else{
-     const errMsg=t('未收到已送达回执，请检查下方发送记录与中继日志。|No delivery receipt confirmed; check send logs and relay logs below.|送信完了を確認できませんでした。下の送信履歴を確認してください。')
-     lastTestFeedback={ok:false,msg:errMsg}
-     testErr.textContent=errMsg;testErr.hidden=false
+     writeSmtpTestGuard('unknown',reqUid)
+     if(disposed)return
+     const rawSt=typeof res?.status==='string'?res.status.trim():''
+     const unkMsg=rawSt
+      ?`${t('服务器返回状态「|Server returned status "|サーバー応答「')}${rawSt}${t('」，未确认本地 SMTP 中继已完成受理，不代表收件成功。请先核对下方刷新后的发送记录与本人邮箱，再决定是否重新发送。|", without confirmed local SMTP relay acceptance (not confirmed received). Check the refreshed send logs below and your inbox before resending.|」ではローカルSMTPリレーの受理を確認できません（着信確認ではありません）。下の送信履歴と受信箱を確認してから再送信をご判断ください。')}`
+      :t('未收到服务器有效状态回执，无法确认本地 SMTP 中继是否已受理或失败。请先核对下方刷新后的发送记录与本人邮箱，再决定是否重新发送。|No valid status receipt returned; relay acceptance or failure cannot be confirmed. Check the refreshed send logs below and your inbox before resending.|有効な応答ステータスが返されなかったため、リレー受理または失敗を確認できません。下の送信履歴と受信箱を確認してから再送信をご判断ください。')
+     lastTestFeedback={kind:'unknown',msg:unkMsg}
     }
    }catch(e){
-    if(disposed)return
-    const errMsg=message(e)
-    lastTestFeedback={ok:false,msg:errMsg}
-    testErr.textContent=errMsg;testErr.hidden=false
+    if(isUncertainResponse(e)){
+     writeSmtpTestGuard('unknown',reqUid)
+     if(disposed)return
+     const unkMsg=t('未收到服务器完整响应，本次测试邮件结果未知（本地 SMTP 中继可能已受理，也可能投递失败）。正在刷新下方发送记录，请先核实记录与本人邮箱后再决定是否重新发送，避免重复发信。|Did not receive a complete server response; the test email result is unknown (the local SMTP relay may have accepted it, or delivery may have failed). Refreshing send logs below—check the logs and your inbox before resending to avoid duplicates.|サーバーから完全な応答を受信できなかったため、テストメールの結果は不明です（ローカルSMTPリレーが受理済みの場合も失敗の場合もあります）。下の送信履歴と受信箱を確認してから重複送信を避けて再試行してください。')
+     lastTestFeedback={kind:'unknown',msg:unkMsg}
+    }else{
+     writeSmtpTestGuard('',reqUid)
+     if(disposed)return
+     const failMsg=e instanceof ApiError&&e.status===503
+      ?`${t('测试邮件投递失败|Test email delivery failed|テストメールの送信に失敗しました')}：${message(e)}（${t('已刷新下方发送记录，请查看错误类别排查本地中继后重试。|Send logs refreshed below; inspect the error category and relay before retrying.|下の送信履歴を更新しました。エラー種別を確認してから再試行してください。')}）`
+      :`${t('测试邮件请求失败（未投递）|Test email request failed (not delivered)|テストメール要求が失敗しました（未送信）')}：${message(e)}`
+     lastTestFeedback={kind:'failed',msg:failMsg}
+    }
    }finally{
-    sending=false
-    sendTestBtn.disabled=!ownValid||!configured
-    void loadStatus('send')
-    void loadLogs(false)
+    testInFlight=false
+    if(!disposed){
+     testSyncing=true
+     syncFeedbackHost()
+     syncSendBtnState()
+     try{
+      await Promise.allSettled([loadStatus(),loadLogs(false)])
+     }finally{
+      testSyncing=false
+      if(!disposed){
+       syncSendBtnState()
+       restoreSmtpFocus('send')
+      }
+     }
+    }
    }
   },'primary')
   sendTestBtn.dataset.smtpFocus='send'
-  if(!ownValid||!configured)sendTestBtn.disabled=true
+  sendTestBtnRef=sendTestBtn
+  syncSendBtnState()
 
   const testKids:Child[]=[
    title('发送测试邮件（仅限当前操作者本人）|Send test email (operator own email only)|テストメール送信（操作者本人のみ）'),
@@ -1560,7 +1659,7 @@ export function smtpPanel(signal?:AbortSignal){
   }
   const refreshStatusBtn=btn('刷新状态|Refresh status|状態を更新',()=>void loadStatus('refresh'),'outline')
   refreshStatusBtn.dataset.smtpFocus='refresh'
-  testKids.push(testErr,testResult,row(sendTestBtn,refreshStatusBtn))
+  testKids.push(feedbackHost,row(sendTestBtn,refreshStatusBtn))
 
   statusHost.replaceChildren(infoCard,card(...testKids))
   if(focusKey)queueMicrotask(()=>restoreSmtpFocus(focusKey))
@@ -1575,14 +1674,19 @@ export function smtpPanel(signal?:AbortSignal){
   try{
    const res=await api('/admin/settings/smtp','GET',undefined,ctrl.signal)
    if(disposed||ctrl.signal.aborted||seq!==statusSeq)return
-   const st=(res.smtpStatus&&typeof res.smtpStatus==='object'?res.smtpStatus:{}) as Data
+   if(!res||typeof res!=='object'||!res.smtpStatus||typeof res.smtpStatus!=='object'||typeof res.smtpStatus.configured!=='boolean'||typeof res.smtpStatus.enabled!=='boolean'||!res.smtpStatus.selfRecipient||typeof res.smtpStatus.selfRecipient!=='object'||typeof res.smtpStatus.selfRecipient.valid!=='boolean'||!res.smtpStatus.stats||typeof res.smtpStatus.stats!=='object'){
+    throw Error(t('SMTP 状态返回格式异常，请稍后重试。|Invalid SMTP status response. Please retry.|SMTP状態の応答形式が不正です。再試行してください。'))
+   }
+   const st=res.smtpStatus as Data
    renderStatus(st,focusKey)
   }catch(e){
    if(disposed||ctrl.signal.aborted||seq!==statusSeq)return
+   sendTestBtnRef=null
+   feedbackHostRef=null
    const errEl=h('div','error',message(e))
    errEl.setAttribute('role','alert')
    const retryBtn=btn('重试|Retry|再試行',()=>void loadStatus('refresh',true),'outline')
-   statusHost.replaceChildren(card(errEl,retryBtn))
+   statusHost.replaceChildren(card(...(lastTestFeedback?[buildFeedbackNode(lastTestFeedback)]:[]),errEl,retryBtn))
    if((focusKey||fromRetry)&&!document.querySelector('dialog[open]')){
     queueMicrotask(()=>{
      if(!disposed&&seq===statusSeq&&retryBtn.isConnected&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected||statusHost.contains(document.activeElement))){
@@ -1610,10 +1714,12 @@ export function smtpPanel(signal?:AbortSignal){
   moreBtn.hidden=!hasMore
   moreBtn.disabled=loadingMore
   logsTable.replaceChildren(...(items.length?items.map(r=>{
-   const ok=r.status==='sent'
-   const stTag=ok
-    ?h('span','stateTag poolTag','✓ '+statusName('sent'))
-    :h('span','stateTag bad poolTag','✕ '+statusName('failed'))
+   const stVal=String(r.status||'')
+   const stTag=stVal==='sent'
+    ?h('span','stateTag poolTag','✓ '+t('中继已受理|Relay accepted|リレー受理済み'))
+    :stVal==='failed'
+     ?h('span','stateTag bad poolTag','✕ '+statusName('failed'))
+     :h('span','stateTag unknown poolTag','? '+t('未知|Unknown|不明'))
    const meta=h('div','row mailLogMeta',
     h('small','muted',`${t(labels.purpose)}：${statusName(String(r.purpose||''))}`),
     h('small','muted',`${t(labels.channel)}：${String(r.channel||'smtp').toUpperCase()}`),
@@ -1654,7 +1760,10 @@ export function smtpPanel(signal?:AbortSignal){
    if(append)params.before=nextBefore
    const res=await api('/admin/smtp/logs'+query(params),'GET',undefined,ctrl.signal)
    if(disposed||ctrl.signal.aborted||seq!==reqSeq)return
-   const rows:Data[]=Array.isArray(res.items)?res.items:[]
+   if(!res||typeof res!=='object'||!Array.isArray(res.items)){
+    throw Error(t('邮件发送记录返回格式异常，请稍后重试。|Invalid email send logs response. Please retry.|メール送信履歴の応答形式が不正です。再試行してください。'))
+   }
+   const rows:Data[]=res.items
    items=append?[...items,...rows]:rows
    hasMore=res.hasMore===true
    nextBefore=hasMore?String(res.nextBefore||''):''
@@ -1684,7 +1793,7 @@ export function smtpPanel(signal?:AbortSignal){
   }
  }
 
- const statusChoices:Data={'':'全部结果|All statuses|すべて',sent:'已送达|Sent|送信済み',failed:'失败|Failed|失敗'}
+ const statusChoices:Data={'':'全部结果|All statuses|すべて',sent:'中继已受理|Relay accepted|リレー受理済み',failed:'失败|Failed|失敗'}
  const purposeChoices:Data={'':'全部用途|All purposes|すべて',test:'测试邮件|Test email|テストメール',login:'邮箱登录|Email sign-in|メールログイン',reset:'重设密码|Password reset|パスワード再設定',verify:'邮箱验证|Email verification|メール確認',invite:'邀请邮件|Invitation email|招待メール',security:'安全通知|Security notice|セキュリティ通知'}
  const filterForm=topErrorForm('查询|Search|検索',async v=>{
   if(v.from&&v.to&&v.from>=v.to)throw Error(t('结束时间须晚于开始时间|End must be after start|終了日時を確認してください'))
@@ -1714,7 +1823,12 @@ export function smtpPanel(signal?:AbortSignal){
 
  statusHost.replaceChildren(card(h('div','loading',t('加载中…|Loading…|読み込み中…'))))
  void loadStatus()
- void loadLogs(false)
+ void loadLogs(false).finally(()=>{
+  if(!disposed&&!testInFlight&&testSyncing){
+   testSyncing=false
+   syncSendBtnState()
+  }
+ })
 
  return div(
   statusHost,
