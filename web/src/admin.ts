@@ -1948,18 +1948,28 @@ function tierWeightFallbackText(poolIds:string[],allPools:Data[],allowAllWhenEmp
 function poolRuleSourceLabel(src:unknown){
  if(src==='user')return t('用户指定|User rule|ユーザー指定')
  if(src==='group')return t('用户组指定|Group rule|グループ指定')
- return t('全站默认|Site default|サイト既定')
+ if(src==='site')return t('全站默认|Site default|サイト既定')
+ return t('来源未知|Unknown source|適用元不明')
 }
-function formatPoolNamesOrAll(names:unknown){
- const arr=Array.isArray(names)?names.map(String).filter(Boolean):[]
- return arr.length?arr.join(' / '):t('全部可写存储池（按权重）|All writable pools (by weight)|すべての書き込み可能プール（重み順）')
+function formatPoolNamesOrAll(names:unknown,allowAllWhenEmpty=true){
+ if(!Array.isArray(names))return t(unknownCap)
+ const arr=names.map(String).filter(Boolean)
+ if(arr.length)return arr.join(' / ')
+ return allowAllWhenEmpty?t('全部可写存储池（按权重）|All writable pools (by weight)|すべての書き込み可能プール（重み順）'):t(unknownCap)
 }
 function formatPoolRuleSummary(rule?:Data|null,groupName=''){
- if(!rule||typeof rule!=='object')return t('生效存储规则：全站默认|Effective pool rule: Site default|適用保存先ルール：サイト既定')
- const src=String(rule.source||'site')
- const srcText=src==='group'&&groupName?`${poolRuleSourceLabel(src)}（${groupName}）`:poolRuleSourceLabel(src)
- const poolsText=formatPoolNamesOrAll(rule.poolNames)
- const ovText=src==='site'
+ if(!rule||typeof rule!=='object')return t('生效存储规则：未知（缺少规则字段，请刷新核实）|Effective storage rule: Unknown (missing rule data; refresh to verify)|適用保存先ルール：不明（ルール項目が不足しています。更新して確認してください）')
+ const rawSrc=typeof rule.source==='string'?rule.source.trim():''
+ if(rawSrc!=='user'&&rawSrc!=='group'&&rawSrc!=='site'){
+  return `${t('生效存储规则|Effective storage rule|適用保存先ルール')}：${t('来源未知（规则字段异常）|Unknown source (invalid rule data)|適用元不明（データ異常）')}`
+ }
+ const srcText=rawSrc==='group'
+  ?`${poolRuleSourceLabel('group')}（${groupName||t(unknownCap)}）`
+  :rawSrc==='user'
+   ?(groupName?`${poolRuleSourceLabel('user')}（${t('已覆盖所属组|overrides group|所属グループを上書き')}：${groupName}）`:poolRuleSourceLabel('user'))
+   :(groupName?`${poolRuleSourceLabel('site')}（${t('所属组未设规则，继承全站|group unset, inherits site|グループ未設定・サイト既定継承')}：${groupName}）`:`${poolRuleSourceLabel('site')}（${t('继承|inherited|継承')}）`)
+ const poolsText=formatPoolNamesOrAll(rule.poolNames,rawSrc==='site')
+ const ovText=rawSrc==='site'
   ?''
   :rule.allowOverflow===true
    ?' · '+t('写不下时改用全站默认|Overflow to site default: On|満杯時はサイト既定へ切替')
@@ -1967,16 +1977,20 @@ function formatPoolRuleSummary(rule?:Data|null,groupName=''){
  return `${t('生效存储规则|Effective storage rule|適用保存先ルール')}：${srcText} → ${poolsText}${ovText}`
 }
 function formatPoolUsageList(usage:unknown){
- const arr=Array.isArray(usage)?(usage as Data[]):[]
+ if(!Array.isArray(usage))return t(unknownCap)
+ const arr=usage as Data[]
  if(!arr.length)return t('暂无已存文件|No stored files yet|保存済みファイルなし')
- return arr.map(x=>`${String(x.poolName||x.poolId||'')}：${size(Number(x.bytes||0))}`).join(' · ')
+ return arr.map(x=>`${String(x.poolName||x.poolId||t(unknownCap))}：${capSize(x.bytes)}`).join(' · ')
 }
 function buildPoolCheckboxes(pools:Data[],selectedIds:string[],disabled:boolean){
  const picked=new Set(selectedIds)
  const wrap=h('div','stack')
  const inputs:HTMLInputElement[]=[]
+ const knownIds=new Set<string>()
  for(const p of pools){
   const pid=String(p.id||'')
+  if(!pid)continue
+  knownIds.add(pid)
   const cb=input('pool_'+pid,'checkbox',picked.has(pid))
   cb.value=pid
   cb.disabled=disabled
@@ -1990,18 +2004,51 @@ function buildPoolCheckboxes(pools:Data[],selectedIds:string[],disabled:boolean)
   const lbl=h('label','check',h('span','wrap',`${String(p.name||pid)}（${suffix}）`),cb)
   wrap.append(lbl)
  }
+ const missingIds=selectedIds.filter(pid=>pid&&!knownIds.has(pid))
+ if(missingIds.length){
+  const warn=h('p','error snapAlert wrap',`${t('当前规则包含未出现在存储池列表中的池编号（已阻止保存以防静默丢弃，请刷新核实）：|Current rule references pool ID(s) missing from the loaded pool list (saving blocked to prevent silent removal; refresh to verify): |現在のルールにプール一覧へ存在しないIDが含まれています（暗黙の欠落を防ぐため保存を停止しています・更新して確認してください）：')}${missingIds.join(', ')}`)
+  warn.role='alert'
+  wrap.append(warn)
+ }
  return {
   el:wrap,
   inputs,
+  missingIds,
   getSelected:()=>inputs.filter(c=>c.checked).map(c=>c.value)
  }
 }
+const samePoolIdSet=(a:string[],b:string[])=>{
+ const sa=Array.from(new Set(a.filter(Boolean))).sort()
+ const sb=Array.from(new Set(b.filter(Boolean))).sort()
+ return sa.length===sb.length&&sa.every((v,i)=>v===sb[i])
+}
 function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknown}){
  const host=div()
+ let reloadSeq=0
  let reloadCtrl:AbortController|null=null
- signal?.addEventListener('abort',()=>{reloadCtrl?.abort();reloadCtrl=null},{once:true})
+ let activeRuleDlg:HTMLDialogElement|null=null
+ let draftSiteIds:string[]|null=null
+ let lastServerSiteIds:string[]=[]
+ let draftNewGroupName=''
+ const hasSiteDraft=()=>draftSiteIds!==null&&!samePoolIdSet(draftSiteIds,lastServerSiteIds)
+ const hasAnyDraft=()=>hasSiteDraft()||draftNewGroupName.trim()!==''
+ registerUnsavedGuard(hasAnyDraft,signal)
+ signal?.addEventListener('abort',()=>{
+  reloadSeq++
+  reloadCtrl?.abort()
+  reloadCtrl=null
+  if(activeRuleDlg?.open)activeRuleDlg.close()
+  activeRuleDlg=null
+ },{once:true})
+ const trackModal=(dlg:HTMLDialogElement)=>{
+  if(activeRuleDlg&&activeRuleDlg!==dlg&&activeRuleDlg.open)activeRuleDlg.close()
+  activeRuleDlg=dlg
+  dlg.addEventListener('close',()=>{if(activeRuleDlg===dlg)activeRuleDlg=null},{once:true})
+  return dlg
+ }
  const reload=(focusHeading=false)=>{
   if(signal?.aborted)return
+  const mySeq=++reloadSeq
   reloadCtrl?.abort()
   const reqCtrl=new AbortController()
   reloadCtrl=reqCtrl
@@ -2011,21 +2058,38 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
     api('/admin/pool-rules','GET',undefined,reqSignal),
     api('/admin/groups','GET',undefined,reqSignal)
    ])
-   if(reqSignal.aborted||signal?.aborted)return []
-   const canEdit=Boolean(rulesData?.canEdit===true&&root())
-   const poolsList:Data[]=Array.isArray(rulesData?.pools)?rulesData.pools:[]
-   const siteRule=(rulesData?.site&&typeof rulesData.site==='object'?rulesData.site:{poolIds:[],poolNames:[]}) as Data
-   const siteHasRemote=Boolean(rulesData?.siteHasRemote===true)
-   const groupsList:Data[]=Array.isArray(groupsData?.items)?groupsData.items:[]
-   const userRules:Data[]=Array.isArray(rulesData?.users)?rulesData.users:[]
-   const afterMutate=async()=>{reload(true);if(opts?.onChanged)await opts.onChanged()}
+   if(reqSignal.aborted||signal?.aborted||mySeq!==reloadSeq)return []
+   const validRulesPayload=Boolean(
+    rulesData&&typeof rulesData==='object'
+    &&Array.isArray(rulesData.pools)
+    &&rulesData.site&&typeof rulesData.site==='object'&&Array.isArray(rulesData.site.poolIds)
+    &&Array.isArray(rulesData.users)
+   )
+   const validGroupsPayload=Boolean(groupsData&&typeof groupsData==='object'&&Array.isArray(groupsData.items))
+   if(!validRulesPayload||!validGroupsPayload){
+    throw Error(t('存储用户组或分配规则返回格式异常，已禁用保存以防误提交默认值；请点击重试重新加载。|Invalid storage groups or pool rules response. Saving is blocked to prevent submitting default values; click Retry to reload.|保存先グループまたはルールの応答形式が不正です。既定値の誤送信を防ぐため保存を停止しました。再試行してください。'))
+   }
+   const canEdit=Boolean(rulesData.canEdit===true&&root())
+   const poolsList:Data[]=rulesData.pools
+   const poolNameMap=Object.fromEntries(poolsList.map(p=>[String(p.id||''),String(p.name||p.id||'')]))
+   const knownPoolIds=new Set(poolsList.map(p=>String(p.id||'')).filter(Boolean))
+   const siteRule=rulesData.site as Data
+   const siteHasRemote=Boolean(rulesData.siteHasRemote===true)
+   const groupsList:Data[]=groupsData.items
+   const userRules:Data[]=rulesData.users
+   const afterMutate=async()=>{
+    if(signal?.aborted)return
+    reload(true)
+    if(opts?.onChanged)await opts.onChanged()
+   }
 
    const rulesHeading=h('h3','',t('用户组与存储池分配规则|Storage user groups & pool routing rules|保存先ユーザーグループと割り当てルール'))
    rulesHeading.tabIndex=-1
    rulesHeading.dataset.poolRulesHeading='1'
-   if(focusHeading)queueMicrotask(()=>{if(!reqSignal.aborted&&!signal?.aborted&&rulesHeading.isConnected&&!document.querySelector('dialog[open]'))rulesHeading.focus({preventScroll:true})})
+   if(focusHeading)queueMicrotask(()=>{if(!reqSignal.aborted&&!signal?.aborted&&mySeq===reloadSeq&&rulesHeading.isConnected&&!document.querySelector('dialog[open]'))rulesHeading.focus({preventScroll:true})})
+   const refreshRulesBtn=btn('刷新规则|Refresh rules|ルールを更新',()=>reload(false),'outline')
    const introCard=card(
-    row(rulesHeading,!canEdit&&h('span','stateTag unknown',t('只读查看|Read-only|閲覧のみ'))),
+    row(rulesHeading,!canEdit&&h('span','stateTag unknown',t('只读查看|Read-only|閲覧のみ')),refreshRulesBtn),
     hint('新上传文件的落盘优先级：用户指定 > 用户组指定 > 全站默认（以文件所有者为准，共享文件夹中由他人上传的文件同样遵循所有者规则）；档内剔除只读、不可用或容量不足的池后按权重选择（默认自动按当前可写容量）。|New uploads follow strict precedence: User rule > Group rule > Site default (evaluated by file owner, including uploads by others into shared folders). Unwritable or full pools are excluded and remaining pools in the matched tier are selected by weight (defaulting to current writable capacity).|新規アップロードは「ユーザー指定 > グループ指定 > サイト既定」の優先順（共有フォルダでも所有者基準）で保存先を選びます。書き込み不可・容量不足のプールを除き重み（既定は現在の書き込み可能容量）に応じて振り分けます。'),
     hint(poolWeightFallbackNote),
     hint(poolGroupHintText),
@@ -2034,39 +2098,100 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
    )
 
    // 1. Site default rule
-   const siteSelected:string[]=Array.isArray(siteRule.poolIds)?siteRule.poolIds.map(String):[]
-   const sitePicker=buildPoolCheckboxes(poolsList,siteSelected,!canEdit)
+   const siteSelected:string[]=siteRule.poolIds.map(String)
+   lastServerSiteIds=siteSelected
+   const sitePoolNames=Array.isArray(siteRule.poolNames)?siteRule.poolNames:siteSelected.map(pid=>poolNameMap[pid]||pid)
+   const siteEffectiveText=formatPoolNamesOrAll(sitePoolNames,true)
+   let droppedDraftIds:string[]=[]
+   let initialSiteChecked=siteSelected
+   if(draftSiteIds!==null){
+    const validDraft=draftSiteIds.filter(pid=>knownPoolIds.has(pid))
+    droppedDraftIds=draftSiteIds.filter(pid=>pid&&!knownPoolIds.has(pid))
+    if(samePoolIdSet(validDraft,siteSelected)&&!droppedDraftIds.length){
+     draftSiteIds=null
+    }else{
+     draftSiteIds=validDraft
+     initialSiteChecked=validDraft
+    }
+   }
+   const sitePicker=buildPoolCheckboxes(poolsList,initialSiteChecked,!canEdit)
+   const siteDraftTag=h('span','stateTag warn poolTag',t('未保存草稿|Unsaved draft|未保存の下書き'))
+   const siteDroppedWarn=droppedDraftIds.length?(()=>{
+    const w=h('p','envNotice wrap',`${t('刷新后以下此前勾选的存储池已不存在，已从未保存草稿中移除：|After refresh, previously checked pool(s) no longer exist and were removed from the unsaved draft: |更新後、選択済みだったプールが存在しないため未保存の下書きから除外しました：')}${droppedDraftIds.join(', ')}`)
+    w.setAttribute('role','alert')
+    return w
+   })():null
    const siteWeightNotice=h('p','envNotice wrap')
-   const syncSiteWeightNotice=()=>{
-    const msg=tierWeightFallbackText(sitePicker.getSelected(),poolsList,true)
+   let discardSiteBtn:HTMLButtonElement|null=null
+   const syncSiteDraftUI=()=>{
+    const picked=sitePicker.getSelected()
+    const dirty=!samePoolIdSet(picked,siteSelected)
+    draftSiteIds=dirty?picked:null
+    siteDraftTag.hidden=!dirty
+    if(discardSiteBtn)discardSiteBtn.hidden=!dirty
+    const msg=tierWeightFallbackText(picked,poolsList,true)
     siteWeightNotice.textContent=msg
     siteWeightNotice.hidden=!msg
    }
-   for(const cb of sitePicker.inputs)cb.onchange=syncSiteWeightNotice
-   syncSiteWeightNotice()
+   for(const cb of sitePicker.inputs)cb.onchange=syncSiteDraftUI
    const siteErr=h('div','error');siteErr.role='alert'
-   const siteOps=canEdit?row(
-    btn('保存全站默认规则|Save site default|サイト既定を保存',async()=>{
+   let siteBusy=false
+   let saveSiteBtn:HTMLButtonElement|null=null
+   let resetSiteBtn:HTMLButtonElement|null=null
+   const setSiteBusy=(b:boolean)=>{
+    siteBusy=b
+    if(saveSiteBtn)saveSiteBtn.disabled=b||sitePicker.missingIds.length>0
+    if(resetSiteBtn)resetSiteBtn.disabled=b
+    if(discardSiteBtn)discardSiteBtn.disabled=b
+   }
+   if(canEdit){
+    saveSiteBtn=btn('保存全站默认规则|Save site default|サイト既定を保存',async()=>{
+     if(siteBusy||signal?.aborted)return
+     if(sitePicker.missingIds.length>0){
+      siteErr.textContent=t('存在未识别的存储池编号，请先刷新规则后再保存。|Unrecognized pool IDs present; refresh rules before saving.|未認識のプールIDがあるため、先にルールを更新してから保存してください。')
+      return
+     }
      siteErr.textContent=''
+     setSiteBusy(true)
      try{
       await api('/admin/pool-rules/site','PUT',{poolIds:sitePicker.getSelected()})
+      if(signal?.aborted)return
+      draftSiteIds=null
       toast(t('已保存全站默认存储池规则（仅影响新上传）|Saved site default pool rule (new uploads only)|サイト既定の保存先ルールを保存しました（新規アップロードのみ適用）'))
       await afterMutate()
-     }catch(e){siteErr.textContent=message(e)}
-    },'primary'),
-    siteSelected.length>0&&btn('恢复全部存储池|Use all pools|すべてのプールを使用',async()=>{
+     }catch(e){if(!signal?.aborted)siteErr.textContent=message(e)}
+     finally{setSiteBusy(false)}
+    },'primary')
+    if(sitePicker.missingIds.length>0)saveSiteBtn.disabled=true
+    discardSiteBtn=btn('放弃草稿|Discard draft|下書きを破棄',()=>{
+     if(siteBusy)return
+     const sset=new Set(siteSelected)
+     for(const cb of sitePicker.inputs)cb.checked=sset.has(cb.value)
+     draftSiteIds=null
      siteErr.textContent=''
+     syncSiteDraftUI()
+    },'outline')
+    resetSiteBtn=siteSelected.length>0?btn('恢复全部存储池|Use all pools|すべてのプールを使用',async()=>{
+     if(siteBusy||signal?.aborted)return
+     siteErr.textContent=''
+     setSiteBusy(true)
      try{
       await api('/admin/pool-rules/site','PUT',{poolIds:[]})
+      if(signal?.aborted)return
+      draftSiteIds=null
       toast(t('全站默认已恢复为全部可写存储池|Site default reset to all writable pools|サイト既定を全書き込み可能プールへ戻しました'))
       await afterMutate()
-     }catch(e){siteErr.textContent=message(e)}
-    },'outline')
-   ):null
+     }catch(e){if(!signal?.aborted)siteErr.textContent=message(e)}
+     finally{setSiteBusy(false)}
+    },'outline'):null
+   }
+   syncSiteDraftUI()
+   const siteOps=canEdit?row(saveSiteBtn,discardSiteBtn,resetSiteBtn):null
    const siteCard=card(
-    h('h3','',t('全站默认存储池|Site default pools|サイト既定の保存先')),
-    h('p','muted wrap',`${t('当前生效|Currently active|現在の適用')}：${formatPoolNamesOrAll(siteRule.poolNames)}`),
+    row(h('h3','',t('全站默认存储池|Site default pools|サイト既定の保存先')),siteDraftTag),
+    h('p','muted wrap',`${t('当前生效（全站默认）|Currently active (site default)|現在の適用（サイト既定）')}：${siteEffectiveText}`),
     hint('未勾选任何存储池时，全站默认按权重使用全部健康可写存储池；勾选一个或多个存储池时，全站默认仅在这些池中选择。|Leave all unchecked to distribute across all healthy writable pools by weight, or select specific pools for the site default tier.|未選択の場合はすべての正常な書き込み可能プールから重みで選択します。指定した場合は選択プールのみが既定対象になります。'),
+    siteDroppedWarn,
     siteWeightNotice,
     sitePicker.el,
     siteErr,
@@ -2075,9 +2200,16 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
 
    // 2. Storage user groups & group rules
    const openGroupRuleModal=(g:Data)=>{
+    if(signal?.aborted)return
     const gid=String(g.id||'')
-    const curRule=(g.rule&&typeof g.rule==='object'?g.rule:null) as Data|null
-    const curIds:string[]=Array.isArray(curRule?.poolIds)?curRule.poolIds.map(String):[]
+    const gname=String(g.name||gid)
+    const rawRule=g.rule
+    if(rawRule!=null&&(typeof rawRule!=='object'||!Array.isArray((rawRule as Data).poolIds))){
+     toast(t('该用户组规则字段异常，已阻止编辑以防提交默认值；请先刷新规则。|Invalid group rule data; editing blocked to prevent submitting defaults. Refresh rules first.|グループルールのデータ異常により編集を停止しました。先にルールを更新してください。'),true)
+     return
+    }
+    const curRule=(rawRule&&typeof rawRule==='object'?rawRule:null) as Data|null
+    const curIds:string[]=curRule?curRule.poolIds.map(String):[]
     const picker=buildPoolCheckboxes(poolsList,curIds,false)
     const ovCb=input('allowOverflow','checkbox',curRule?.allowOverflow===true)
     const ovWarn=h('p','envNotice wrap',t(poolOverflowRemoteWarn))
@@ -2096,8 +2228,49 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
     ovCb.onchange=syncOv
     syncOv()
     const gErr=h('div','error');gErr.role='alert'
-    const dlg=modal('用户组存储规则|Group pool rule|グループ保存先ルール',
-     h('strong','wrap',String(g.name||gid)),
+    let groupBusy=false
+    let saveGroupBtn:HTMLButtonElement|null=null
+    let clearGroupBtn:HTMLButtonElement|null=null
+    const setGroupBusy=(b:boolean)=>{
+     groupBusy=b
+     if(saveGroupBtn)saveGroupBtn.disabled=b||picker.missingIds.length>0
+     if(clearGroupBtn)clearGroupBtn.disabled=b
+    }
+    let dlg:HTMLDialogElement|null=null
+    saveGroupBtn=btn(save,async()=>{
+     if(groupBusy||signal?.aborted||!dlg?.open)return
+     if(picker.missingIds.length>0){
+      gErr.textContent=t('存在未识别的存储池编号，请先刷新规则后再保存。|Unrecognized pool IDs present; refresh rules before saving.|未認識のプールIDがあるため、先にルールを更新してから保存してください。')
+      return
+     }
+     gErr.textContent=''
+     setGroupBusy(true)
+     try{
+      const ids=picker.getSelected()
+      await api('/admin/pool-rules/group/'+id(gid),'PUT',{poolIds:ids,allowOverflow:ids.length>0&&ovCb.checked})
+      if(signal?.aborted)return
+      dlg?.close()
+      toast(t('已保存用户组存储池规则|Saved group pool rule|グループの保存先ルールを保存しました'))
+      await afterMutate()
+     }catch(e){if(!signal?.aborted)gErr.textContent=message(e)}
+     finally{setGroupBusy(false)}
+    },'primary')
+    if(picker.missingIds.length>0)saveGroupBtn.disabled=true
+    clearGroupBtn=curIds.length>0?btn('清除组规则|Clear group rule|グループルールを解除',async()=>{
+     if(groupBusy||signal?.aborted||!dlg?.open)return
+     gErr.textContent=''
+     setGroupBusy(true)
+     try{
+      await api('/admin/pool-rules/group/'+id(gid),'PUT',{poolIds:[],allowOverflow:false})
+      if(signal?.aborted)return
+      dlg?.close()
+      toast(t('已清除用户组存储池规则（成员将继承全站默认）|Cleared group pool rule (members inherit site default)|グループルールを解除しました（サイト既定を継承）'))
+      await afterMutate()
+     }catch(e){if(!signal?.aborted)gErr.textContent=message(e)}
+     finally{setGroupBusy(false)}
+    },'outline'):null
+    dlg=trackModal(modal('用户组存储规则|Group pool rule|グループ保存先ルール',
+     h('strong','wrap',`${gname} (${gid})`),
      hint('勾选该用户组指定的存储池（留空保存即清除组规则，使成员继承全站默认）。默认不溢出：所选池写满或不可用时拒绝写入而不悄悄改投其他池。|Select pools for this group (leave all unchecked to clear the group rule and inherit site default). By default writes do not overflow to other pools when pinned pools are full or unavailable.|このグループに割り当てるプールを選択します（未選択で保存するとサイト既定を継承します）。既定ではオーバーフローしません。'),
      picker.el,
      gWeightNotice,
@@ -2106,28 +2279,11 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
      hint(poolRuleNewOnlyText),
      gErr,
      row(
-      btn(save,async()=>{
-       gErr.textContent=''
-       try{
-        const ids=picker.getSelected()
-        await api('/admin/pool-rules/group/'+id(gid),'PUT',{poolIds:ids,allowOverflow:ids.length>0&&ovCb.checked})
-        dlg.close()
-        toast(t('已保存用户组存储池规则|Saved group pool rule|グループの保存先ルールを保存しました'))
-        await afterMutate()
-       }catch(e){gErr.textContent=message(e)}
-      },'primary'),
-      curIds.length>0&&btn('清除组规则|Clear group rule|グループルールを解除',async()=>{
-       gErr.textContent=''
-       try{
-        await api('/admin/pool-rules/group/'+id(gid),'PUT',{poolIds:[],allowOverflow:false})
-        dlg.close()
-        toast(t('已清除用户组存储池规则（成员将继承全站默认）|Cleared group pool rule (members inherit site default)|グループルールを解除しました（サイト既定を継承）'))
-        await afterMutate()
-       }catch(e){gErr.textContent=message(e)}
-      },'outline'),
-      btn(closeText,()=>dlg.close(),'end outline')
+      saveGroupBtn,
+      clearGroupBtn,
+      btn(closeText,()=>dlg?.close(),'end outline')
      )
-    )
+    ))
    }
 
    const validateGroupNameInput=(raw:string)=>{
@@ -2139,10 +2295,14 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
    }
    const groupsBody=div()
    if(canEdit){
-    const nameIn=input('name','text','')
+    const nameIn=input('name','text',draftNewGroupName)
     nameIn.placeholder=t('输入存储用户组名称（1–40 字）|Enter storage group name (1–40 chars)|グループ名を入力（1〜40文字）')
+    nameIn.addEventListener('input',()=>{draftNewGroupName=nameIn.value})
     groupsBody.append(topErrorForm('新建存储用户组|Create storage group|保存先グループを作成',async v=>{
+     if(signal?.aborted)return
      await post('/admin/groups',{name:validateGroupNameInput(String(v.name||''))})
+     if(signal?.aborted)return
+     draftNewGroupName=''
      toast(t('已创建存储用户组|Storage group created|保存先グループを作成しました'))
      await afterMutate()
     },field('用户组名称|Group name|グループ名',nameIn,true)))
@@ -2153,50 +2313,72 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
     for(const g of groupsList){
      const gid=String(g.id||'')
      const gname=String(g.name||gid)
-     const mems:Data[]=Array.isArray(g.members)?g.members:[]
-     const gr=(g.rule&&typeof g.rule==='object'?g.rule:null) as Data|null
-     const gPoolIds:string[]=Array.isArray(gr?.poolIds)?gr.poolIds.map(String):[]
-     const poolNameMap=Object.fromEntries(poolsList.map(p=>[String(p.id),String(p.name||p.id)]))
-     const gRuleText=gPoolIds.length
-      ?`${gPoolIds.map(pid=>poolNameMap[pid]||pid).join(' / ')} · ${gr?.allowOverflow===true?t('允许溢出至全站默认|Overflow to site default: On|サイト既定へオーバーフロー可'):t('不溢出（默认）|No overflow (default)|オーバーフローなし（既定）')}`
-      :t('未单独指定（继承全站默认）|Not set (inherits site default)|未設定（サイト既定を継承）')
+     const hasMembersArr=Array.isArray(g.members)
+     const mems:Data[]=hasMembersArr?g.members:[]
+     const rawGr=g.rule
+     const invalidGroupRule=rawGr!=null&&(typeof rawGr!=='object'||!Array.isArray((rawGr as Data).poolIds))
+     const gr=(!invalidGroupRule&&rawGr&&typeof rawGr==='object'?rawGr:null) as Data|null
+     const gPoolIds:string[]=gr?gr.poolIds.map(String):[]
+     const gRuleBadge=invalidGroupRule
+      ?h('span','stateTag bad poolTag','! '+t('规则字段异常|Invalid rule data|ルール異常'))
+      :gPoolIds.length
+       ?h('span','stateTag poolTag',poolRuleSourceLabel('group'))
+       :h('span','stateTag unknown poolTag',t('继承全站默认|Inherits site default|サイト既定を継承'))
+     const gRuleText=invalidGroupRule
+      ?t('组规则字段异常（未知，已禁用保存，请刷新核实）|Invalid group rule data (unknown; saving disabled, refresh to verify)|グループルールが不正です（不明・保存無効・更新して確認してください）')
+      :gPoolIds.length
+       ?`${gPoolIds.map(pid=>poolNameMap[pid]||pid).join(' / ')} · ${gr?.allowOverflow===true?t('允许溢出至全站默认|Overflow to site default: On|サイト既定へオーバーフロー可'):t('不溢出（默认）|No overflow (default)|オーバーフローなし（既定）')}`
+       :`${t('未单独指定（继承全站默认）|Not set (inherits site default)|未設定（サイト既定を継承）')} → ${siteEffectiveText}`
      const memRow=row(
-      ...(mems.length
-       ?mems.map(mu=>row(
-        h('span','stateTag unknown poolTag',String(mu.displayName||mu.username||mu.id)),
-        canEdit&&btn('×',()=>ask('移出用户组|Remove from group|グループから外す',`${String(mu.username||mu.id)} ← ${gname}`,async()=>{
-         await del('/admin/groups/'+id(gid)+'/members/'+id(String(mu.id)))
-         toast(t('已移出存储用户组|Removed member from storage group|メンバーをグループから外しました'))
-         await afterMutate()
-        }),'icon',`${String(mu.displayName||mu.username||mu.id)} · ${t('移出用户组|Remove from group|グループから外す')}`)
-       ))
-       :[hint('暂无成员（可在「用户与配额」中编辑用户指定所属组）|No members yet (assign in Users and quotas)|メンバーなし（「ユーザーと容量」で割り当て可能）')])
+      ...(!hasMembersArr
+       ?[hint('成员列表缺失（未知，请刷新核实）|Member list unavailable (unknown; refresh to verify)|メンバー一覧が取得できません（不明・更新して確認）')]
+       :mems.length
+        ?mems.map(mu=>row(
+         h('span','stateTag unknown poolTag',String(mu.displayName||mu.username||mu.id)),
+         canEdit&&btn('×',()=>ask('移出用户组|Remove from group|グループから外す',`${String(mu.username||mu.id)} ← ${gname}`,async()=>{
+          if(signal?.aborted)return
+          await del('/admin/groups/'+id(gid)+'/members/'+id(String(mu.id)))
+          if(signal?.aborted)return
+          toast(t('已移出存储用户组|Removed member from storage group|メンバーをグループから外しました'))
+          await afterMutate()
+         }),'icon',`${String(mu.displayName||mu.username||mu.id)} · ${t('移出用户组|Remove from group|グループから外す')}`)
+        ))
+        :[hint('暂无成员（可在「用户与配额」中编辑用户指定所属组）|No members yet (assign in Users and quotas)|メンバーなし（「ユーザーと容量」で割り当て可能）')])
      )
+     const cfgRuleBtn=canEdit?btn('设置存储池规则|Configure pool rule|保存先ルールを設定',()=>openGroupRuleModal(g),'outline'):null
+     if(cfgRuleBtn&&invalidGroupRule)cfgRuleBtn.disabled=true
      const gOps=canEdit?row(
-      btn('设置存储池规则|Configure pool rule|保存先ルールを設定',()=>openGroupRuleModal(g),'outline'),
+      cfgRuleBtn,
       btn('改名|Rename|名前変更',()=>{
+       if(signal?.aborted)return
        const rnIn=input('name','text',gname)
-       const rd=modal('重命名存储用户组|Rename storage group|グループ名を変更',topErrorForm(save,async v=>{
+       const rd=trackModal(modal('重命名存储用户组|Rename storage group|グループ名を変更',h('strong','wrap',`${gname} (${gid})`),topErrorForm(save,async v=>{
+        if(signal?.aborted)return
         await patch('/admin/groups/'+id(gid),{name:validateGroupNameInput(String(v.name||''))})
+        if(signal?.aborted)return
         rd.close()
         toast(t('已重命名存储用户组|Storage group renamed|グループ名を変更しました'))
         await afterMutate()
-       },field('新名称|New name|新しい名前',rnIn,true)))
+       },field('新名称|New name|新しい名前',rnIn,true))))
       },'outline'),
       btn('删除用户组|Delete group|グループを削除',()=>ask(
        '删除存储用户组|Delete storage group|グループを削除',
-       `${gname}（${mems.length} ${t('名成员|member(s)|人のメンバー')}）— `+t('删除后该组及组规则将移除，组内成员将自动回到全站默认（个人直接指定的存储池规则保持不变），不影响已有文件。|Deleting removes this group and its group rule; members automatically fall back to site default (direct per-user rules remain unchanged) and existing files are unaffected.|削除するとグループとグループルールが削除され、メンバーは自動的にサイト既定へ戻ります（個別ユーザー指定と既存ファイルは維持されます）。'),
+       `${gname}（${hasMembersArr?`${mems.length} ${t('名成员|member(s)|人のメンバー')}`:t('成员数未知|member count unknown|メンバー数不明')}）— `+t('删除后该组及组规则将移除，组内成员将自动回到全站默认（个人直接指定的存储池规则保持不变），不影响已有文件。|Deleting removes this group and its group rule; members automatically fall back to site default (direct per-user rules remain unchanged) and existing files are unaffected.|削除するとグループとグループルールが削除され、メンバーは自動的にサイト既定へ戻ります（個別ユーザー指定と既存ファイルは維持されます）。'),
        async()=>{
+        if(signal?.aborted)return
         await del('/admin/groups/'+id(gid))
+        if(signal?.aborted)return
         toast(t('已删除存储用户组|Storage group deleted|グループを削除しました'))
         await afterMutate()
        }
       ),'danger')
      ):null
-     const gFallbackMsg=tierWeightFallbackText(gPoolIds,poolsList,false)
+     const gFallbackMsg=invalidGroupRule?'':tierWeightFallbackText(gPoolIds,poolsList,false)
+     const gRuleEl=h('p',invalidGroupRule?'error snapAlert wrap':'muted wrap',`${t('组存储规则|Group pool rule|グループルール')}：${gRuleText}`)
+     if(invalidGroupRule)gRuleEl.setAttribute('role','alert')
      groupsBody.append(card(
-      row(h('strong','wrap',gname),h('span','stateTag poolTag',`${mems.length} ${t('人|member(s)|人')}`)),
-      h('p','muted wrap',`${t('组存储规则|Group pool rule|グループルール')}：${gRuleText}`),
+      row(h('strong','wrap',gname),gRuleBadge,h('span','stateTag poolTag',hasMembersArr?`${mems.length} ${t('人|member(s)|人')}`:t(unknownCap))),
+      gRuleEl,
       gFallbackMsg&&h('p','envNotice wrap',gFallbackMsg),
       memRow,
       gOps
@@ -2215,22 +2397,30 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
     hint('单用户指定优先级高于用户组指定与全站默认；可在「用户与配额」中编辑任意用户的所属组与个人存储池规则。|Per-user rules take precedence over group rules and site default. Edit any user’s group or personal pool rule in Users and quotas.|個別ユーザー指定はグループ指定やサイト既定より優先されます。「ユーザーと容量」から任意のユーザーを編集できます。'),
     ...(userRules.length
      ?userRules.map(ur=>{
-      const urIds:string[]=Array.isArray(ur.poolIds)?ur.poolIds.map(String):[]
-      const urFallbackMsg=tierWeightFallbackText(urIds,poolsList,false)
+      const validUrIds=Array.isArray(ur.poolIds)
+      const urIds:string[]=validUrIds?ur.poolIds.map(String):[]
+      const urNames=Array.isArray(ur.poolNames)?ur.poolNames:(validUrIds?urIds.map(pid=>poolNameMap[pid]||pid):null)
+      const urFallbackMsg=validUrIds?tierWeightFallbackText(urIds,poolsList,false):''
+      const urTitle=ur.displayName&&ur.username&&ur.displayName!==ur.username?`${String(ur.displayName)} (@${String(ur.username)})`:String(ur.displayName||ur.username||ur.id)
       return card(
        row(
-        h('strong','wrap',String(ur.displayName||ur.username||ur.id)),
-        ur.groupName&&h('span','stateTag unknown poolTag',`${t('组|Group|グループ')}：${String(ur.groupName)}`),
-        h('span','stateTag poolTag',formatPoolNamesOrAll(ur.poolNames)),
-        ur.allowOverflow===true&&h('span','stateTag warn poolTag',t('允许溢出|Overflow on|オーバーフロー可'))
+        h('strong','wrap',urTitle),
+        h('span','stateTag poolTag',poolRuleSourceLabel('user')),
+        ur.groupName&&h('span','stateTag unknown poolTag',`${t('已覆盖所属组|Overrides group|上書き中のグループ')}：${String(ur.groupName)}`),
+        validUrIds
+         ?h('span','stateTag poolTag',formatPoolNamesOrAll(urNames,false))
+         :h('span','stateTag bad poolTag','! '+t('规则字段异常|Invalid rule data|ルール異常')),
+        validUrIds&&h('span',ur.allowOverflow===true?'stateTag warn poolTag':'stateTag unknown poolTag',ur.allowOverflow===true?t('允许溢出|Overflow on|オーバーフロー可'):t('不溢出（默认）|No overflow|オーバーフローなし'))
        ),
        urFallbackMsg&&h('p','envNotice wrap',urFallbackMsg),
-       canEdit&&row(
+       canEdit&&validUrIds&&row(
         btn('清除个人指定|Clear user override|個別指定を解除',()=>ask(
          '清除个人存储池指定|Clear per-user pool rule|個別指定を解除',
-         `${String(ur.username||ur.id)} — `+t('清除后将恢复继承所属用户组规则或全站默认（仅影响新上传）。|Clearing restores inheritance from the user’s group or site default (new uploads only).|解除すると所属グループまたはサイト既定を継承します（新規アップロードのみ適用）。'),
+         `${urTitle} — `+t('清除后将恢复继承所属用户组规则或全站默认（仅影响新上传）。|Clearing restores inheritance from the user’s group or site default (new uploads only).|解除すると所属グループまたはサイト既定を継承します（新規アップロードのみ適用）。'),
          async()=>{
+          if(signal?.aborted)return
           await api('/admin/pool-rules/user/'+id(String(ur.id)),'PUT',{poolIds:[],allowOverflow:false})
+          if(signal?.aborted)return
           toast(t('已清除该用户的个人存储池指定|Cleared per-user pool override|個別指定を解除しました'))
           await afterMutate()
          }
@@ -2248,12 +2438,14 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
  return host
 }
 function openPoolRulesModal(signal?:AbortSignal,onChanged?:()=>unknown){
+ if(signal?.aborted)return null
  const ctrl=new AbortController()
- const onParentAbort=()=>ctrl.abort()
+ let d:HTMLDialogElement|null=null
+ const onParentAbort=()=>{ctrl.abort();if(d?.open)d.close()}
  signal?.addEventListener('abort',onParentAbort,{once:true})
- const d=modal('存储用户组与分配规则|Storage groups & pool rules|保存先グループと割り当てルール',poolRulesAndGroupsCard(ctrl.signal,{onChanged}))
+ d=modal('存储用户组与分配规则|Storage groups & pool rules|保存先グループと割り当てルール',poolRulesAndGroupsCard(ctrl.signal,{onChanged}))
  d.addEventListener('close',()=>{signal?.removeEventListener('abort',onParentAbort);ctrl.abort()},{once:true})
- d.append(row(btn(closeText,()=>d.close(),'end outline')))
+ d.append(row(btn(closeText,()=>d?.close(),'end outline')))
  return d
 }
 function openIssueResetLinkModal(r:Data,item:string,onDone:()=>unknown){
@@ -2322,9 +2514,12 @@ function openIssueResetLinkModal(r:Data,item:string,onDone:()=>unknown){
   unbindHost.replaceChildren(field('同时解绑已丢失的第三方身份（可选）|Also unlink a lost third-party identity (optional)|紛失した外部連携を同時に解除（任意）',unbindSel))
  }).catch(()=>{})
 }
-function editUser(u?:Data,onDone?:(createdId?:string)=>unknown){
- const path='/admin/users'+(u?'/'+id(u.id):'')
+function editUser(u?:Data,onDone?:(createdId?:string)=>unknown,signal?:AbortSignal){
+ if(signal?.aborted)return
+ const targetUid=u?String(u.id||''):''
+ const path='/admin/users'+(u?'/'+id(targetUid):'')
  const doneAction=async(createdId?:string)=>{if(onDone)await onDone(createdId);else await refresh()}
+ const dlgCtrl=new AbortController()
  const quotaCtrl=createByteControl({
   label:labels.quota,
   initialBytes:u?Number(u.quota??0):null,
@@ -2380,25 +2575,88 @@ function editUser(u?:Data,onDone?:(createdId?:string)=>unknown){
    }
   }
  },itemField('email','email',u?.email||'',!u),u&&hint('修改他人邮箱须通过 10 分钟内近期验证；新邮箱将标记为未验证，原已验证邮箱会收到安全通知；留空或不变则不修改。|Changing a user’s email requires recent authentication; the new email is marked unverified and any previous verified email is notified. Leave unchanged to keep the current email.|他ユーザーのメール変更には直近の本人確認が必要です。新しいメールは未確認となり、旧確認済みメールへ通知されます。'),!u&&itemField('username','text','',false),field(labels.displayName,dnInput,Boolean(u)),quotaCtrl.el,u&&field(labels.status,select('status',{active:'正常|Active|有効',pending:'待审核|Pending|承認待ち',disabled:'已停用|Disabled|無効'},u.status)),!u&&root()&&field(labels.role,select('role',{user:roles.user,admin:roles.admin}))))
+ const onParentAbort=()=>{dlgCtrl.abort();if(d.open)d.close()}
+ signal?.addEventListener('abort',onParentAbort,{once:true})
+ d.addEventListener('close',()=>{signal?.removeEventListener('abort',onParentAbort);dlgCtrl.abort()},{once:true})
  if(u&&root()){
-  d.append(topErrorForm(save,async v=>{await patch(path,v);d.close();await doneAction()},field(labels.role,select('role',roles,u.role))))
+  const targetLabel=u.displayName&&u.username&&u.displayName!==u.username?`${String(u.displayName)} (@${String(u.username)})`:String(u.displayName||u.username||targetUid)
+  d.append(topErrorForm(save,async v=>{await patch(path,v);if(!dlgCtrl.signal.aborted){d.close();await doneAction()}},field(labels.role,select('role',roles,u.role))))
   const poolHost=div();d.append(poolHost)
   void load(poolHost,async()=>{
-   const [rulesData,groupsData]=await Promise.all([api('/admin/pool-rules'),api('/admin/groups')])
-   const poolsList:Data[]=Array.isArray(rulesData?.pools)?rulesData.pools:[]
-   const groupsList:Data[]=Array.isArray(groupsData?.items)?groupsData.items:[]
-   const siteHasRemote=Boolean(rulesData?.siteHasRemote===true)
-   const pr=(u.poolRule&&typeof u.poolRule==='object'?u.poolRule:null) as Data|null
-   const initDirect:string[]=Array.isArray(pr?.directPoolIds)?pr.directPoolIds.map(String):(u.poolId?[String(u.poolId)]:[])
-   const initGroupId=String(u.groupId||'')
+   const [rulesData,groupsData]=await Promise.all([
+    api('/admin/pool-rules','GET',undefined,dlgCtrl.signal),
+    api('/admin/groups','GET',undefined,dlgCtrl.signal)
+   ])
+   if(dlgCtrl.signal.aborted||!d.open)return []
+   const validRules=Boolean(
+    rulesData&&typeof rulesData==='object'
+    &&Array.isArray(rulesData.pools)
+    &&rulesData.site&&typeof rulesData.site==='object'&&Array.isArray(rulesData.site.poolIds)
+    &&Array.isArray(rulesData.users)
+   )
+   const validGroups=Boolean(
+    groupsData&&typeof groupsData==='object'&&Array.isArray(groupsData.items)
+    &&groupsData.items.every((g:unknown)=>Boolean(g&&typeof g==='object'&&Array.isArray((g as Data).members)))
+   )
+   if(!validRules||!validGroups){
+    throw Error(t('存储用户组或分配规则返回格式异常，已禁用保存以防误提交默认值；请重试加载。|Invalid storage groups or pool rules response; saving is blocked to prevent submitting defaults. Please retry.|保存先グループまたはルールの応答形式が不正なため保存を停止しました。再試行してください。'))
+   }
+   const poolsList:Data[]=rulesData.pools
+   const groupsList:Data[]=groupsData.items
+   const poolNameMap=Object.fromEntries(poolsList.map(p=>[String(p.id||''),String(p.name||p.id||'')]))
+   const siteRule=rulesData.site as Data
+   const sitePoolIds:string[]=siteRule.poolIds.map(String)
+   const sitePoolNames:string[]=Array.isArray(siteRule.poolNames)?siteRule.poolNames.map(String):sitePoolIds.map(pid=>poolNameMap[pid]||pid)
+   const siteHasRemote=Boolean(rulesData.siteHasRemote===true)
+   const freshGroup=groupsList.find(g=>Array.isArray(g.members)&&g.members.some((m:Data)=>String(m?.id||'')===targetUid))||null
+   if(freshGroup?.rule!=null&&(typeof freshGroup.rule!=='object'||!Array.isArray((freshGroup.rule as Data).poolIds))){
+    throw Error(t('所属用户组的存储规则字段异常，已禁用保存以防误提交默认值；请重试。|Invalid rule data on the user’s storage group; saving is blocked to prevent submitting defaults. Please retry.|所属グループのルールデータが不正なため保存を停止しました。再試行してください。'))
+   }
+   const freshUserRule=(rulesData.users as Data[]).find(ur=>String(ur?.id||'')===targetUid)||null
+   if(freshUserRule&&!Array.isArray(freshUserRule.poolIds)){
+    throw Error(t('该用户的存储规则字段异常，已禁用保存以防误提交默认值；请重试。|Invalid user pool rule data; saving is blocked to prevent submitting defaults. Please retry.|このユーザーの保存先ルールデータが不正なため保存を停止しました。再試行してください。'))
+   }
+   const initGroupId=freshGroup?String(freshGroup.id||''):''
+   const initGroupName=freshGroup?String(freshGroup.name||initGroupId):''
+   const initDirect:string[]=freshUserRule?freshUserRule.poolIds.map(String):[]
+   const initDirectOverflow=freshUserRule?.allowOverflow===true
+   const groupById=new Map<string,Data>()
+   for(const g of groupsList)groupById.set(String(g.id||''),g)
+   const resolveRuleFor=(gid:string,directIds:string[],directOv:boolean):{rule:Data;groupName:string}=>{
+    const grp=gid?groupById.get(gid)||null:null
+    const gname=grp?String(grp.name||gid):''
+    if(directIds.length>0){
+     return {
+      rule:{source:'user',poolIds:directIds,poolNames:directIds.map(pid=>poolNameMap[pid]||pid),allowOverflow:directOv},
+      groupName:gname
+     }
+    }
+    if(grp?.rule!=null&&(typeof grp.rule!=='object'||!Array.isArray((grp.rule as Data).poolIds))){
+     return {rule:{source:'unknown'},groupName:gname}
+    }
+    const gRule=grp?.rule&&typeof grp.rule==='object'&&Array.isArray((grp.rule as Data).poolIds)?(grp.rule as Data):null
+    const gIds:string[]=gRule?gRule.poolIds.map(String):[]
+    if(gIds.length>0){
+     return {
+      rule:{source:'group',poolIds:gIds,poolNames:gIds.map(pid=>poolNameMap[pid]||pid),allowOverflow:gRule?.allowOverflow===true},
+      groupName:gname
+     }
+    }
+    return {
+     rule:{source:'site',poolIds:sitePoolIds,poolNames:sitePoolNames,allowOverflow:false},
+     groupName:gname
+    }
+   }
+   const initialResolved=resolveRuleFor(initGroupId,initDirect,initDirectOverflow)
    const groupSel=h('select');groupSel.name='groupId'
-   groupSel.add(new Option(t('无用户组（跟随全站默认）|No group (site default)|グループなし（サイト既定）'),''))
+   groupSel.add(new Option(t('无用户组（未单独指定时继承全站默认）|No group (inherits site default if no personal rule)|グループなし（個別指定なしならサイト既定）'),''))
    for(const g of groupsList)groupSel.add(new Option(String(g.name||g.id),String(g.id)))
    groupSel.value=initGroupId
    const picker=buildPoolCheckboxes(poolsList,initDirect,false)
-   const ovCb=input('userPoolOverflow','checkbox',pr?.directAllowOverflow===true)
+   const ovCb=input('userPoolOverflow','checkbox',initDirectOverflow)
    const ovWarn=h('p','envNotice wrap',t(poolOverflowRemoteWarn))
    const uWeightNotice=h('p','envNotice wrap')
+   const previewLine=h('p','envNotice wrap')
    const syncOv=()=>{
     const pickedIds=picker.getSelected()
     const hasPicked=pickedIds.length>0
@@ -2408,15 +2666,65 @@ function editUser(u?:Data,onDone?:(createdId?:string)=>unknown){
     const wmsg=tierWeightFallbackText(pickedIds,poolsList,false)
     uWeightNotice.textContent=wmsg
     uWeightNotice.hidden=!wmsg
+    const changed=groupSel.value!==initGroupId||!samePoolIdSet(pickedIds,initDirect)||(hasPicked&&ovCb.checked)!==initDirectOverflow
+    if(changed){
+     const nextEff=resolveRuleFor(groupSel.value,pickedIds,hasPicked&&ovCb.checked)
+     previewLine.textContent=`${t('保存后将生效（草稿）|Preview after save (draft)|保存後の適用予定（下書き）')}：${formatPoolRuleSummary(nextEff.rule,nextEff.groupName)}`
+     previewLine.hidden=false
+    }else{
+     previewLine.textContent=''
+     previewLine.hidden=true
+    }
    }
+   groupSel.onchange=syncOv
    for(const cb of picker.inputs)cb.onchange=syncOv
    ovCb.onchange=syncOv
    syncOv()
    const prErr=h('div','error formErrorTop');prErr.role='alert'
+   let savingPool=false
+   let savePoolBtn:HTMLButtonElement|null=null
+   let clearPoolBtn:HTMLButtonElement|null=null
+   const setPoolBusy=(b:boolean)=>{
+    savingPool=b
+    if(savePoolBtn)savePoolBtn.disabled=b||picker.missingIds.length>0
+    if(clearPoolBtn)clearPoolBtn.disabled=b
+   }
+   savePoolBtn=btn('保存存储分配|Save storage assignment|保存先設定を保存',async()=>{
+    if(savingPool||dlgCtrl.signal.aborted||!d.open)return
+    if(picker.missingIds.length>0){
+     prErr.textContent=t('存在未识别的存储池编号，请关闭并刷新后再试。|Unrecognized pool IDs present; close and refresh before saving.|未認識のプールIDがあるため、閉じて更新してから保存してください。')
+     prErr.scrollIntoView({block:'nearest'})
+     return
+    }
+    prErr.textContent=''
+    setPoolBusy(true)
+    try{
+     const ids=picker.getSelected()
+     await patch(path,{groupId:groupSel.value,poolRule:{poolIds:ids,allowOverflow:ids.length>0&&ovCb.checked}})
+     if(dlgCtrl.signal.aborted)return
+     toast(t('已保存用户组与存储池分配（仅影响新上传）|Saved storage group and pool assignment (new uploads only)|グループと保存先設定を保存しました（新規アップロードのみ適用）'))
+     d.close();await doneAction()
+    }catch(e){if(!dlgCtrl.signal.aborted){prErr.textContent=message(e);prErr.scrollIntoView({block:'nearest'})}}
+    finally{setPoolBusy(false)}
+   },'primary')
+   if(picker.missingIds.length>0)savePoolBtn.disabled=true
+   clearPoolBtn=initDirect.length>0?btn('清除个人指定|Clear personal override|個別指定を解除',async()=>{
+    if(savingPool||dlgCtrl.signal.aborted||!d.open)return
+    prErr.textContent=''
+    setPoolBusy(true)
+    try{
+     await patch(path,{groupId:groupSel.value,poolRule:null})
+     if(dlgCtrl.signal.aborted)return
+     toast(t('已清除个人存储池指定，恢复继承用户组或全站默认|Cleared personal pool override; restored inheritance|個別指定を解除し継承へ戻しました'))
+     d.close();await doneAction()
+    }catch(e){if(!dlgCtrl.signal.aborted){prErr.textContent=message(e);prErr.scrollIntoView({block:'nearest'})}}
+    finally{setPoolBusy(false)}
+   },'outline'):null
    return [card(
-    h('strong','',t('用户组与存储位置（仅超级管理员）|Storage group & pool assignment (superadmin only)|保存先グループと割り当て（最高管理者のみ）')),
+    h('strong','wrap',`${t('用户组与存储位置（仅超级管理员）|Storage group & pool assignment (superadmin only)|保存先グループと割り当て（最高管理者のみ）')} · ${targetLabel}`),
     prErr,
-    h('p','muted wrap',formatPoolRuleSummary(pr,String(u.groupName||''))),
+    h('p','muted wrap',formatPoolRuleSummary(initialResolved.rule,initGroupName)),
+    previewLine,
     h('p','muted wrap',`${t('各池占用|Usage by pool|プール別使用量')}：${formatPoolUsageList(u.poolUsage)}`),
     hint(poolGroupHintText),
     field('所属存储用户组（每人最多 1 组）|Storage group (max 1 per user)|所属保存先グループ（最大1つ）',groupSel),
@@ -2426,27 +2734,9 @@ function editUser(u?:Data,onDone?:(createdId?:string)=>unknown){
     field('个人指定池写不下或不可用时改用全站默认（显式溢出）|Fall back to site default if personal pools cannot accept writes (explicit overflow)|個別指定プールへ書き込めない場合はサイト既定へフォールバック（明示的オーバーフロー）',ovCb),
     ovWarn,
     hint(poolRuleNewOnlyText),
-    row(
-     btn('保存存储分配|Save storage assignment|保存先設定を保存',async()=>{
-      prErr.textContent=''
-      try{
-       const ids=picker.getSelected()
-       await patch(path,{groupId:groupSel.value,poolRule:{poolIds:ids,allowOverflow:ids.length>0&&ovCb.checked}})
-       toast(t('已保存用户组与存储池分配（仅影响新上传）|Saved storage group and pool assignment (new uploads only)|グループと保存先設定を保存しました（新規アップロードのみ適用）'))
-       d.close();await doneAction()
-      }catch(e){prErr.textContent=message(e);prErr.scrollIntoView({block:'nearest'})}
-     },'primary'),
-     initDirect.length>0&&btn('清除个人指定|Clear personal override|個別指定を解除',async()=>{
-      prErr.textContent=''
-      try{
-       await patch(path,{groupId:groupSel.value,poolRule:null})
-       toast(t('已清除个人存储池指定，恢复继承用户组或全站默认|Cleared personal pool override; restored inheritance|個別指定を解除し継承へ戻しました'))
-       d.close();await doneAction()
-      }catch(e){prErr.textContent=message(e);prErr.scrollIntoView({block:'nearest'})}
-     },'outline')
-    )
+    row(savePoolBtn,clearPoolBtn)
    )]
-  })
+  },dlgCtrl.signal)
 
   const ov=(u.linkPolicyOverride&&typeof u.linkPolicyOverride==='object'?u.linkPolicyOverride:{}) as Data
   const eff=(u.effectiveLinkPolicy&&typeof u.effectiveLinkPolicy==='object'?u.effectiveLinkPolicy:null) as Data|null
@@ -2545,7 +2835,7 @@ function usersPanel(signal?:AbortSignal){
  }
  if(batchPermBtn)ops.append(batchPermBtn)
  ops.append(btn('存储用户组与规则|Storage groups & rules|保存先グループとルール',()=>openPoolRulesModal(signal,()=>fetchPage(false)),'outline'))
- ops.append(btn(add,()=>editUser(undefined,createdId=>{if(createdId)scheduleRestoreFocus(createdId,'summary');return fetchPage(false)}),'primary'),link(adminPages.invites,'admin/invites','outline'))
+ ops.append(btn(add,()=>editUser(undefined,createdId=>{if(createdId)scheduleRestoreFocus(createdId,'summary');return fetchPage(false)},signal),'primary'),link(adminPages.invites,'admin/invites','outline'))
 
  const switchFilter=(resetPage=true)=>{
   clearTimeout(debounceTimer)
@@ -2793,7 +3083,7 @@ function usersPanel(signal?:AbortSignal){
     bar.append(approveBtn,rejectBtn)
    }
    if(canManage){
-    const editBtn=btn(edit,()=>{markCurrentUser(uid);editUser(r,()=>{scheduleRestoreFocus(uid,'edit');return fetchPage(false)})},'outline')
+    const editBtn=btn(edit,()=>{markCurrentUser(uid);editUser(r,()=>{scheduleRestoreFocus(uid,'edit');return fetchPage(false)},signal)},'outline')
     editBtn.dataset.userAction='edit'
     editBtn.setAttribute('aria-label',`${t(edit)}：${uname}`)
     const issueResetLink=()=>{
@@ -2922,9 +3212,16 @@ function usersPanel(signal?:AbortSignal){
    summary.setAttribute('aria-label',`${t('详情|Details|詳細')} · ${uname}（${statusName(st)}）`)
    const detailObj:Data={...r,acceptedTermsVersion:typeof r.acceptedTermsVersion==='number'?r.acceptedTermsVersion:t('未记录（历史或管理员创建账号）|Not recorded (legacy or admin-created)|未記録（既存または管理者作成）')}
    delete detailObj.poolRule;delete detailObj.poolUsage;delete detailObj.groupId;delete detailObj.groupName;delete detailObj.poolId
+   const groupLabel=typeof r.groupName==='string'&&r.groupName
+    ?r.groupName
+    :(typeof r.groupId==='string'&&r.groupId
+      ?`${r.groupId}（${t('组名未知|group name unknown|グループ名不明')}）`
+      :(typeof r.groupId==='string'||typeof r.groupName==='string'
+        ?t('未加入任何用户组|Not in a group|グループ未所属')
+        :t(unknownCap)))
    const storageInfoBox=card(
     h('strong','',t('用户组与存储位置|Storage group & pool placement|保存先グループと配置')),
-    h('p','muted wrap',`${t('所属存储用户组|Storage group|所属グループ')}：${r.groupName?String(r.groupName):t('无（跟随全站默认）|None (site default)|なし（サイト既定）')}`),
+    h('p','muted wrap',`${t('所属存储用户组|Storage group|所属グループ')}：${groupLabel}`),
     h('p','muted wrap',formatPoolRuleSummary(userPoolRule,String(r.groupName||''))),
     h('p','muted wrap',`${t('各存储池占用|Storage usage by pool|プール別使用量')}：${formatPoolUsageList(r.poolUsage)}`),
     hint(poolRuleNewOnlyText)
@@ -3755,7 +4052,7 @@ function records(key:string,signal?:AbortSignal){
  }
  const chosen=new Set<string>()
  if(key==='users'&&root())ops.append(btn('批量协议权限|Batch permissions|権限の一括変更',()=>openPermissions([...chosen]),'outline'))
- if(key==='users')ops.append(btn(add,()=>editUser(),'primary'),link(adminPages.invites,'admin/invites','outline'))
+ if(key==='users')ops.append(btn(add,()=>editUser(undefined,undefined,signal),'primary'),link(adminPages.invites,'admin/invites','outline'))
  if(key==='invites')ops.append(btn(add,()=>{
   const quotaCtrl=createByteControl({
    label:labels.quota,
@@ -3869,7 +4166,7 @@ function records(key:string,signal?:AbortSignal){
   },{once:true})
  }
  if(key==='pools'&&root()){
-  poolRefreshBtn=btn('刷新|Refresh|更新',()=>{pendingPoolFocus='refresh';state.refresh()},'outline')
+  poolRefreshBtn=btn('刷新|Refresh|更新',()=>{if(!confirmLeaveIfUnsaved())return;pendingPoolFocus='refresh';state.refresh()},'outline')
   poolRefreshBtn.dataset.poolAction='refresh'
   ops.append(poolRefreshBtn,link(adminPages.jobs,'admin/jobs','outline'),btn(transfersLabel,()=>transfers('',{signal}),'outline'),btn(nodeLabel,()=>nodeEnrollments(signal),'outline'),btn(add,()=>editPool(undefined,signal),'primary'),btn('驱动|Drivers|ドライバー',async()=>{
    if(signal?.aborted)return
@@ -3955,7 +4252,7 @@ function records(key:string,signal?:AbortSignal){
  bar.append(markWrap,btn('协议权限|Permissions|権限',()=>{markCurrentUser(uid);return openPermissions([r.id])}))
  }
  if(key==='users'&&state.user!.id!==r.id&&(root()||r.role==='user')){
- bar.append(btn(edit,()=>{markCurrentUser(uid);editUser(r)},'outline'),command('解锁|Unlock|ロック解除','unlock'),command('下线|Sign out|ログアウト','revoke'),btn('密码重置链接|Reset link|リセットリンク',()=>{
+ bar.append(btn(edit,()=>{markCurrentUser(uid);editUser(r,undefined,signal)},'outline'),command('解锁|Unlock|ロック解除','unlock'),command('下线|Sign out|ログアウト','revoke'),btn('密码重置链接|Reset link|リセットリンク',()=>{
   markCurrentUser(uid)
   openIssueResetLinkModal(r,item,()=>refresh())
  }))
@@ -5429,7 +5726,7 @@ export function admin(key:string,signal?:AbortSignal){
  if(key==='access'&&!root())return lazyMount(async ()=>(await lazyChunk(()=>import('./access'))).accessOverview(signal),signal)
  if(!root()&&!['dashboard','users','invites','links','media','site','audit','jobs','pages'].includes(key))return hint('需要超级管理员权限|Super admin required|最高管理者権限が必要です')
  let refreshView:()=>unknown=state.refresh
- const topRefreshBtn=btn('刷新|Refresh|更新',()=>refreshView())
+ const topRefreshBtn=btn('刷新|Refresh|更新',()=>{if(refreshView===state.refresh&&!confirmLeaveIfUnsaved())return;return refreshView()})
  main.append(row(topRefreshBtn,btn('重新验证|Verify identity|再認証',()=>{void lazyChunk(()=>import('./personal')).then(m=>m.reauth()).catch(fail)})))
  if(key==='dashboard'){
  main.append(row(...['users','jobs','audit',...(root()?['storage']:[])].map(k=>link(adminPages[k],'admin/'+k,'outline'))))
