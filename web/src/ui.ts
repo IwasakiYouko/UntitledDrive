@@ -216,22 +216,50 @@ export class ChunkLoadError extends Error{
 }
 export const isChunkLoadError=(e:unknown):e is ChunkLoadError=>e instanceof ChunkLoadError
 export const refreshPageLabel='刷新页面|Refresh page|ページを再読み込み'
-function showChunkUpdateNotice(msg:string){
+export function showChunkLoadNotice(msg:string,opts?:{onRetry?:()=>void;signal?:AbortSignal;focusRetry?:boolean}){
+ if(opts?.signal?.aborted)return
  document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
- const host=document.querySelector('dialog[open]:last-of-type')||document.body
+ const openDlgs=document.querySelectorAll<HTMLDialogElement>('dialog[open]')
+ const host=openDlgs[openDlgs.length-1]||document.body
  const el=h('div','toast toastAction error chunkUpdateToast',h('span','wrap',msg))
  el.role='alert'
+ const closeNotice=()=>{
+  const hadFocus=el.contains(document.activeElement)
+  el.remove()
+  if(hadFocus){
+   const curDlgs=document.querySelectorAll<HTMLDialogElement>('dialog[open]')
+   const topDlg=curDlgs[curDlgs.length-1]
+   if(topDlg)topDlg.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
+   else document.querySelector<HTMLElement>('main button:not(:disabled),main a[href],main input:not(:disabled)')?.focus({preventScroll:true})
+  }
+ }
+ let retryBtn:HTMLButtonElement|null=null
+ if(opts?.onRetry){
+  retryBtn=h('button','primary toastBtn',t(retry))
+  retryBtn.type='button'
+  retryBtn.onclick=()=>{
+   el.remove()
+   opts.onRetry?.()
+  }
+  el.append(retryBtn)
+ }
  const reloadBtn=h('button','outline toastBtn',t(refreshPageLabel))
  reloadBtn.type='button'
  reloadBtn.onclick=()=>location.reload()
  const dismissBtn=h('button','outline toastBtn',t(closeText))
  dismissBtn.type='button'
- dismissBtn.onclick=()=>el.remove()
+ dismissBtn.onclick=closeNotice
  el.append(reloadBtn,dismissBtn)
+ if(opts?.signal){
+  opts.signal.addEventListener('abort',()=>el.remove(),{once:true})
+ }
  host.append(el)
+ if(opts?.focusRetry&&retryBtn?.isConnected){
+  retryBtn.focus({preventScroll:true})
+ }
 }
 export const fail=(e:unknown)=>{
- if(isChunkLoadError(e)){showChunkUpdateNotice(message(e));return}
+ if(isChunkLoadError(e)){showChunkLoadNotice(message(e));return}
  toast(message(e),true)
 }
 export type Action=()=>unknown
@@ -1215,22 +1243,27 @@ export function clearProxyWarn(){
 }
 export function lazyChunk<T>(loader:()=>Promise<T>):Promise<T>{
  return loader().catch(()=>{
-  throw new ChunkLoadError(t('网站已更新或页面脚本加载失败，请刷新页面后重试。|The site was updated or a page script failed to load. Please refresh the page.|サイトが更新されたか、スクリプトの読み込みに失敗しました。ページを再読み込みしてください。'))
+  const offline=typeof navigator!=='undefined'&&navigator.onLine===false
+  throw new ChunkLoadError(t(offline
+   ?'当前处于离线状态，无法加载页面组件；恢复网络后可重试，或刷新页面。|You appear to be offline and this page component could not load. Reconnect and retry, or refresh the page.|オフラインのためページコンポーネントを読み込めませんでした。ネットワーク回復後に再試行するか、ページを再読み込みしてください。'
+   :'页面组件加载失败（可能因网络波动或站点已更新），请重试；如仍失败请刷新页面。|Failed to load page component (network error or site update). Retry, or refresh the page if it persists.|ページコンポーネントを読み込めませんでした（通信エラーまたはサイト更新の可能性があります）。再試行しても解決しない場合はページを再読み込みしてください。'))
  })
 }
 export function lazyMount(loader:(signal?:AbortSignal)=>Promise<HTMLElement>,signal?:AbortSignal){
  const box=div(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+ let mountSeq=0
  const run=(fromRetry=false)=>{
+  const mySeq=++mountSeq
   box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   void loader(signal).then(el=>{
-   if(signal?.aborted)return
+   if(signal?.aborted||mySeq!==mountSeq)return
    box.replaceChildren(el)
    if(fromRetry&&box.isConnected&&!document.querySelector('dialog[open]')){
     const target=box.querySelector<HTMLElement>('button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex]:not([tabindex="-1"])')
     target?.focus({preventScroll:true})
    }
   },e=>{
-   if(signal?.aborted)return
+   if(signal?.aborted||mySeq!==mountSeq)return
    const errEl=h('div','error',message(e))
    errEl.role='alert'
    const retryBtn=btn(retry,()=>run(true),'outline')

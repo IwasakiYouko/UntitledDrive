@@ -8,7 +8,7 @@ import {
   field, img, title, hint, t, lang, state, toast, actionToast, fail, message, modal,
   ask, isUncertainResponse, facts, date, size, footer, pref, prefs, labels,
   save, remove, retry, closeText, empty, refresh,
-  views, category, downloadText, lazyChunk, notifSync, isCursorId, cursorGreater, fileReasonPriority, imeEvent, trackIme, entryLocation, copyStrict, statusName, validateEntryName, type Action, type Child
+  views, category, downloadText, lazyChunk, isChunkLoadError, showChunkLoadNotice, notifSync, isCursorId, cursorGreater, fileReasonPriority, imeEvent, trackIme, entryLocation, copyStrict, statusName, validateEntryName, type Action, type Child
 } from './ui'
 
 import type {AudioPlaylistLoader} from './media'
@@ -20,15 +20,26 @@ const SILENT_REFRESH_FILTER_MAX_PAGES=10
 const BATCH_SELECT_MAX=1000
 const FOLDER_FILTER_MAX_BYTES=255
 let previewOpenSeq=0
-const openPreview=(x:Entry,all:Entry[],onExit?:(lastEntry:Entry)=>void,playlist?:AudioPlaylistLoader,opts?:{signal?:AbortSignal;opener?:HTMLElement|null;isStillValid?:()=>boolean})=>{
+const openPreview=(x:Entry,all:Entry[],onExit?:(lastEntry:Entry)=>void,playlist?:AudioPlaylistLoader,opts?:{signal?:AbortSignal;opener?:HTMLElement|null;isStillValid?:()=>boolean},fromRetry=false)=>{
  const seq=++previewOpenSeq
  const snapAll=all.slice()
+ const canOpen=()=>seq===previewOpenSeq&&!opts?.signal?.aborted&&(!opts?.isStillValid||opts.isStillValid())
+ document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
  void lazyChunk(()=>import('./media')).then(m=>{
-  if(seq!==previewOpenSeq||opts?.signal?.aborted||(opts?.isStillValid&&!opts.isStillValid()))return
+  if(!canOpen())return
   const nav:(Parameters<typeof m.preview>[6])=(onExit||playlist||opts?.opener!==undefined)?{onExit,playlist,opener:opts?.opener}:undefined
   m.preview(x,snapAll,'',false,undefined,undefined,nav)
  }).catch(e=>{
-  if(seq===previewOpenSeq&&!opts?.signal?.aborted)fail(e)
+  if(!canOpen())return
+  if(isChunkLoadError(e)){
+   showChunkLoadNotice(message(e),{
+    signal:opts?.signal,
+    focusRetry:fromRetry,
+    onRetry:()=>{if(canOpen())openPreview(x,snapAll,onExit,playlist,opts,true)}
+   })
+   return
+  }
+  fail(e)
  })
 }
 const notifySpaceAndFilesChanged=()=>{
@@ -1547,7 +1558,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     }
    }
    if(filter.isConnected)filter.focus({preventScroll:true})
-  },folderPlaylist,{signal})
+  },folderPlaylist,{signal,isStillValid:()=>!signal.aborted&&!document.querySelector('dialog[open]')})
  }
  const focusAfterListAction=()=>{
   if(signal.aborted||document.querySelector('dialog[open]'))return

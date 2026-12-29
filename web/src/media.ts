@@ -764,10 +764,16 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   )
  }else if(isTS||kind==='video'||kind==='audio'||kind==='pdf'||kind==='office'||kind==='text'||isZip){
   if(!isTS&&(kind==='video'||kind==='audio'))stopMiniPlayers()
-  body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
-  void lazyChunk(()=>import('./readers')).then(({archiveView,documentView,mediaControls,param,textView})=>{
-   if(!d.open||liveAccessLost||liveViewCtrl.signal.aborted)return
-   body.replaceChildren()
+  let readersLoadSeq=0
+  let readersMounted=false
+  const loadReaders=(fromRetry=false)=>{
+   if(readersMounted||!d.open||liveAccessLost||liveViewCtrl.signal.aborted)return
+   const myLoadSeq=++readersLoadSeq
+   body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+   void lazyChunk(()=>import('./readers')).then(({archiveView,documentView,mediaControls,param,textView})=>{
+    if(readersMounted||myLoadSeq!==readersLoadSeq||!d.open||liveAccessLost||liveViewCtrl.signal.aborted)return
+    readersMounted=true
+    body.replaceChildren()
    if(isTS){
     const modeTools=row()
     let tsMode:'text'|'video'='text'
@@ -1805,20 +1811,30 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
     }
    }else if(kind==='pdf'||kind==='office')documentView(body,d,x,src('preview'),{isOffice:kind==='office',isPublic:!!publicPath,previewOnly,officePreview:offInfo,onDownload:previewOnly?undefined:()=>download(src('download'),x.name),onAuthLost,signal:liveViewCtrl.signal})
    else if(kind==='text')textView(body,tools,src('preview'),x.name,{previewOnly,isPublic:!!publicPath,onAuthLost,signal:liveViewCtrl.signal,...(isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:{})})
-   else if(isZip)archiveView(body,src,{readOnly:!!publicPath||previewOnly,previewOnly,isPublic:!!publicPath,onAuthLost,signal:liveViewCtrl.signal})
-  },e=>{
-   if(d.open&&!liveAccessLost&&!liveViewCtrl.signal.aborted){
+    else if(isZip)archiveView(body,src,{readOnly:!!publicPath||previewOnly,previewOnly,isPublic:!!publicPath,onAuthLost,signal:liveViewCtrl.signal})
+    if(fromRetry&&d.open&&!liveAccessLost){
+     const openDialogs=document.querySelectorAll('dialog[open]')
+     const active=document.activeElement
+     if(openDialogs[openDialogs.length-1]===d&&(!active||active===document.body||!active.isConnected||active===d)){
+      const nextFocus=body.querySelector<HTMLElement>('video,audio,iframe,input:not(:disabled),select:not(:disabled),button:not(:disabled)')||d.querySelector<HTMLElement>('button:not(:disabled)')
+      nextFocus?.focus({preventScroll:true})
+     }
+    }
+   },e=>{
+    if(readersMounted||myLoadSeq!==readersLoadSeq||!d.open||liveAccessLost||liveViewCtrl.signal.aborted)return
     const errEl=h('div','error',message(e))
     errEl.role='alert'
-    const reloadBtn=btn(refreshPageLabel,()=>location.reload(),'primary')
-    body.replaceChildren(errEl,row(reloadBtn))
+    const retryBtn=btn(retry,()=>loadReaders(true),'primary')
+    const reloadBtn=btn(refreshPageLabel,()=>location.reload(),'outline')
+    body.replaceChildren(errEl,row(retryBtn,reloadBtn))
     const openDialogs=document.querySelectorAll('dialog[open]')
     const active=document.activeElement
     if(openDialogs[openDialogs.length-1]===d&&(!active||active===document.body||!active.isConnected||active===d||body.contains(active))){
-     reloadBtn.focus({preventScroll:true})
+     retryBtn.focus({preventScroll:true})
     }
-   }
-  })
+   })
+  }
+  loadReaders(false)
  }else if(kind==='zip')error('暂仅支持在线预览 ZIP 压缩包目录，其他归档格式请下载查看。|Only ZIP directory preview is supported online; please download other archive formats to view.|オンラインでのディレクトリ閲覧は ZIP のみ対応しています。他の圧縮形式はダウンロードしてご確認ください。')
  else error()
 }
