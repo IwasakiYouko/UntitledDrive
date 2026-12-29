@@ -1101,7 +1101,11 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
 	prevProfiles := profiles
-	t.Cleanup(func() { profiles = prevProfiles })
+	prevExec := remoteExec
+	t.Cleanup(func() {
+		profiles = prevProfiles
+		remoteExec = prevExec
+	})
 
 	const (
 		poolRO         = "fu-ro"
@@ -1123,6 +1127,19 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 	d.addPool(poolOff, offName, 0, 1)
 	d.addPool(poolRem, remName, 1<<20, 1)
 	d.rows("update pools set driver='webdav',profile='fu-wd',endpoint_id=$1 where id=$2", profiles["fu-wd"].identity(), poolRem)
+	remMarker := d.one("select marker from pools where id=$1", poolRem).s("marker")
+	remoteObjects := map[string][]byte{
+		"drive-" + poolRem: []byte(remMarker),
+	}
+	remoteExec = func(p profile, op, key string, src *os.File, dst io.Writer) (string, int) {
+		if op == "GET" {
+			if data, ok := remoteObjects[key]; ok {
+				_, _ = dst.Write(data)
+				return "200", 0
+			}
+		}
+		return "404", 22
+	}
 
 	// Create a shared folder to test both GET /files pagination and GET /public/{token}.
 	mkDir := callDrive("POST", "/api/v1/folders", userCookie, strings.NewReader(`{"parentId":"","name":"pub-box"}`), jsonHdr)
@@ -1156,6 +1173,8 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 	fRemEvictID, bRemEvict := uploadPinned(poolRem, "07-remote-evicted.txt", "remote-evicted-content")
 	// Simulate fRemEvictID already synced remotely and evicted from local staging.
 	d.rows("update transfers set status='done',updated=now() where pool=$1 and object=$2", poolRem, bRemEvict)
+	evictRemoteKey := d.one("select remote_name from transfers where pool=$1 and object=$2", poolRem, bRemEvict).s("remote_name")
+	remoteObjects[evictRemoteKey] = []byte("remote-evicted-content")
 	if err := bulk.Remove(poolRem + "/" + bRemEvict); err != nil {
 		t.Fatalf("evict local staging for fRemEvictID: %v", err)
 	}
@@ -1172,9 +1191,11 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 	}
 	d.rows("insert into replicas(blob,pool) values($1,'default')", bRep)
 	d.rows("insert into replicas(blob,pool) values($1,$2)", bRemRep, poolRem)
-	if tr := d.one("select status from transfers where pool=$1 and object=$2", poolRem, bRemRep); tr == nil || tr.s("status") != "queued" {
-		t.Fatalf("expected trigger replicate_remote to enqueue queued transfer for remote replica, got %v", tr)
+	trRep := d.one("select status,remote_name from transfers where pool=$1 and object=$2", poolRem, bRemRep)
+	if trRep == nil || trRep.s("status") != "queued" || trRep.s("remote_name") == "" {
+		t.Fatalf("expected trigger replicate_remote to enqueue queued transfer for remote replica, got %v", trRep)
 	}
+	remoteObjects[trRep.s("remote_name")] = []byte("remote-replica-content")
 
 	// Share folder publicly (LNK-01 / POOL-16).
 	lnkRec := callDrive("POST", "/api/v1/links", userCookie, strings.NewReader(jsonStr(M{"fileId": dirID})), jsonHdr)
@@ -1271,12 +1292,15 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 	if gotByID[fRemStageID].b("unavailable") || gotByID[fRemEvictID].b("unavailable") {
 		t.Fatalf("files on online remote pool must stay available before halt: staged=%v evicted=%v", gotByID[fRemStageID], gotByID[fRemEvictID])
 	}
-	// Verify actual read path parity: readonly pool and verified local replica download 200; unavailable fails 503.
+	// Verify actual read path parity: readonly pool and verified local replica download 200 with exact bytes; lagging remote replica & unavailable fail 503.
 	if dlRO := callDrive("GET", "/api/v1/files/"+fROID+"/download", userCookie, nil, nil); dlRO.Code != 200 || dlRO.Body.String() != "readonly-content" {
 		t.Fatalf("readonly pool download expected 200 readonly-content, got %d %q", dlRO.Code, dlRO.Body.String())
 	}
 	if dlRep := callDrive("GET", "/api/v1/files/"+fRepID+"/download", userCookie, nil, nil); dlRep.Code != 200 || dlRep.Body.String() != "replicated-content" {
 		t.Fatalf("verified local replica failover download expected 200 replicated-content, got %d %q", dlRep.Code, dlRep.Body.String())
+	}
+	if dlLag := callDrive("GET", "/api/v1/files/"+fRemRepID+"/download", userCookie, nil, nil); dlLag.Code != 503 {
+		t.Fatalf("lagging remote replica download expected 503, got %d %s", dlLag.Code, dlLag.Body.String())
 	}
 	if dlUnavail := callDrive("GET", "/api/v1/files/"+fUnavailID+"/download", userCookie, nil, nil); dlUnavail.Code != 503 {
 		t.Fatalf("unavailable file download expected 503, got %d %s", dlUnavail.Code, dlUnavail.Body.String())
@@ -1313,6 +1337,16 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 		t.Fatalf("public share availability mismatch: ro=%v rep=%v remRep=%v unavail=%v",
 			pubByID[fROID].b("unavailable"), pubByID[fRepID].b("unavailable"), pubByID[fRemRepID].b("unavailable"), pubByID[fUnavailID].b("unavailable"))
 	}
+	// Public share actual download byte parity during outage: readonly & local replica 200 exact bytes; unavailable 503.
+	if pubRO := callDrive("GET", "/api/v1/public/"+pubTok+"/download?fileId="+fROID, "", nil, nil); pubRO.Code != 200 || pubRO.Body.String() != "readonly-content" {
+		t.Fatalf("public readonly download expected 200 readonly-content, got %d %q", pubRO.Code, pubRO.Body.String())
+	}
+	if pubRep := callDrive("GET", "/api/v1/public/"+pubTok+"/download?fileId="+fRepID, "", nil, nil); pubRep.Code != 200 || pubRep.Body.String() != "replicated-content" {
+		t.Fatalf("public local-replica failover download expected 200 replicated-content, got %d %q", pubRep.Code, pubRep.Body.String())
+	}
+	if pubUn := callDrive("GET", "/api/v1/public/"+pubTok+"/download?fileId="+fUnavailID, "", nil, nil); pubUn.Code != 503 {
+		t.Fatalf("public unavailable download expected 503, got %d %s", pubUn.Code, pubUn.Body.String())
+	}
 
 	// Metadata rename still works while file content pool is offline (POOL-08).
 	renRec := callDrive("PATCH", "/api/v1/files/"+fUnavailID, userCookie, strings.NewReader(`{"name":"05-unavailable-renamed.txt"}`), jsonHdr)
@@ -1320,11 +1354,17 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 		t.Fatalf("rename unavailable file expected 200, got %d %s", renRec.Code, renRec.Body.String())
 	}
 
-	// 3. Confirm remote replica (transfers.status='done') -> fRemRepID becomes readable while fUnavailID remains unavailable.
+	// 3. Confirm remote replica (transfers.status='done') -> fRemRepID clears unavailable on detail/list/public AND reads back exact bytes via mock remoteExec.
 	d.rows("update transfers set status='done',updated=now() where pool=$1 and object=$2", poolRem, bRemRep)
 	remDoneDet := callDrive("GET", "/api/v1/files/"+fRemRepID, userCookie, nil, nil)
 	if remDoneDet.Code != 200 || decodeJSON(t, remDoneDet).b("unavailable") {
 		t.Fatalf("confirmed remote replica must clear unavailable flag, got %d %s", remDoneDet.Code, remDoneDet.Body.String())
+	}
+	if dlRemRep := callDrive("GET", "/api/v1/files/"+fRemRepID+"/download", userCookie, nil, nil); dlRemRep.Code != 200 || dlRemRep.Body.String() != "remote-replica-content" {
+		t.Fatalf("confirmed remote replica failover download expected 200 remote-replica-content, got %d %q", dlRemRep.Code, dlRemRep.Body.String())
+	}
+	if pubRemRep := callDrive("GET", "/api/v1/public/"+pubTok+"/download?fileId="+fRemRepID, "", nil, nil); pubRemRep.Code != 200 || pubRemRep.Body.String() != "remote-replica-content" {
+		t.Fatalf("public confirmed remote replica failover download expected 200 remote-replica-content, got %d %q", pubRemRep.Code, pubRemRep.Body.String())
 	}
 
 	// 4. Primary remote pool halted (POOL-13.2 local staging vs evicted):
@@ -1360,12 +1400,59 @@ func TestFileListUnavailableMarkingAndReplicaFailover(t *testing.T) {
 		t.Fatalf("unauthorized remote replica failover download must fail 503, got %d %s", dlUnauth.Code, dlUnauth.Body.String())
 	}
 
-	// 6. Restore poolOff sentinel -> fUnavailID immediately recovers to available.
+	// 6. Restore poolOff sentinel & unhalt poolRem -> refresh on list/detail/versions/public clears all unavailable flags AND downloads return exact bytes.
 	if err := os.WriteFile(filepath.Join(bulk.Name(), poolOff, ".drive"), sentBytes, 0600); err != nil {
 		t.Fatalf("restore poolOff sentinel: %v", err)
 	}
+	d.rows("update remote_health set halted=false,reason='',updated=now() where endpoint=$1", profiles["fu-wd"].identity())
+
+	postList := callDrive("GET", "/api/v1/files?parentId="+dirID+"&limit=20", userCookie, nil, nil)
+	if postList.Code != 200 {
+		t.Fatalf("post-recovery list refresh: %d %s", postList.Code, postList.Body.String())
+	}
+	assertNoPoolLeak("post-recovery list", postList.Body.String())
+	postItems := decodeJSON(t, postList)["items"].([]any)
+	if len(postItems) != 7 {
+		t.Fatalf("post-recovery list expected 7 items, got %d", len(postItems))
+	}
+	for _, raw := range postItems {
+		it := M(raw.(map[string]any))
+		if it.b("unavailable") {
+			t.Fatalf("post-recovery list item %s must clear unavailable flag: %v", it.s("name"), it)
+		}
+	}
+
 	postDet := callDrive("GET", "/api/v1/files/"+fUnavailID, userCookie, nil, nil)
 	if postDet.Code != 200 || decodeJSON(t, postDet).b("unavailable") {
-		t.Fatalf("restored pool must clear unavailable flag, got %d %s", postDet.Code, postDet.Body.String())
+		t.Fatalf("restored pool must clear unavailable flag on detail, got %d %s", postDet.Code, postDet.Body.String())
+	}
+	postVer := callDrive("GET", "/api/v1/files/"+fUnavailID+"/versions", userCookie, nil, nil)
+	if postVer.Code != 200 {
+		t.Fatalf("post-recovery versions: %d %s", postVer.Code, postVer.Body.String())
+	}
+	for _, raw := range decodeJSON(t, postVer)["items"].([]any) {
+		if M(raw.(map[string]any)).b("unavailable") {
+			t.Fatalf("post-recovery version must clear unavailable flag: %v", raw)
+		}
+	}
+	postPub := callDrive("GET", "/api/v1/public/"+pubTok, "", nil, nil)
+	if postPub.Code != 200 {
+		t.Fatalf("post-recovery public share refresh: %d %s", postPub.Code, postPub.Body.String())
+	}
+	assertNoPoolLeak("post-recovery public share", postPub.Body.String())
+	for _, raw := range decodeJSON(t, postPub)["items"].([]any) {
+		if M(raw.(map[string]any)).b("unavailable") {
+			t.Fatalf("post-recovery public item must clear unavailable flag: %v", raw)
+		}
+	}
+
+	if dlRec := callDrive("GET", "/api/v1/files/"+fUnavailID+"/download", userCookie, nil, nil); dlRec.Code != 200 || dlRec.Body.String() != "unavailable-content" {
+		t.Fatalf("post-recovery local pool download expected 200 unavailable-content, got %d %q", dlRec.Code, dlRec.Body.String())
+	}
+	if dlPubRec := callDrive("GET", "/api/v1/public/"+pubTok+"/download?fileId="+fUnavailID, "", nil, nil); dlPubRec.Code != 200 || dlPubRec.Body.String() != "unavailable-content" {
+		t.Fatalf("post-recovery public download expected 200 unavailable-content, got %d %q", dlPubRec.Code, dlPubRec.Body.String())
+	}
+	if dlRemRec := callDrive("GET", "/api/v1/files/"+fRemEvictID+"/download", userCookie, nil, nil); dlRemRec.Code != 200 || dlRemRec.Body.String() != "remote-evicted-content" {
+		t.Fatalf("post-recovery unhalted remote fetch expected 200 remote-evicted-content, got %d %q", dlRemRec.Code, dlRemRec.Body.String())
 	}
 }
