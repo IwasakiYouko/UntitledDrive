@@ -7,7 +7,7 @@ import {
   title, hint, t, lang, state, toast, fail, message, load, modal, ask, confirmAssetAction, copyStrict, facts,
   size, date, appearance, customSchemeFallbackNotice, userAvatar, safeAssetURL, labels, save, retry, empty, back, refresh,
   views, sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin,
-  notifyUnreadChanged, notifSync, lazyChunk, lazyMount, stopMiniPlayers, registerUnsavedGuard, type NotifSyncMode, type Child
+  notifyUnreadChanged, notifSync, validateDisplayNameInput, lazyChunk, lazyMount, stopMiniPlayers, registerUnsavedGuard, type NotifSyncMode, type Child
 } from './ui'
 
 import {password, attachPasswordMeter, oauth, providerName, verified} from './auth'
@@ -2166,7 +2166,16 @@ export function account(page:string,signal?:AbortSignal){
  displayNameEl.dataset.settingsFocus='profile-display-name'
  displayNameEl.addEventListener('input',()=>{displayNameDirty=displayNameEl.value!==String(user.displayName||'')})
  registerUnsavedGuard(()=>displayNameDirty,signal)
- box.append(card(appearance(),customSchemeFallbackNotice(),field('时区（IANA，跨设备同步）|Timezone (IANA, synced across devices)|タイムゾーン（IANA・端末間で同期）',tzSel),avatarBox,topErrorForm(save,async v=>{await patch('/me',v);displayNameDirty=false;Object.assign(user,v);pendingSettingsFocus='profile-display-name';await refresh()},field(labels.displayName,displayNameEl,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),termsConsentEl,link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
+ box.append(card(appearance(),customSchemeFallbackNotice(),field('时区（IANA，跨设备同步）|Timezone (IANA, synced across devices)|タイムゾーン（IANA・端末間で同期）',tzSel),avatarBox,topErrorForm(save,async v=>{
+  const dn=validateDisplayNameInput(String(v.displayName||''),false)
+  if(dn.error)throw Error(dn.error)
+  const updated=await patch('/me',{displayName:dn.value})
+  displayNameDirty=false
+  if(updated&&typeof updated==='object')Object.assign(user,updated)
+  else user.displayName=dn.value
+  pendingSettingsFocus='profile-display-name'
+  await refresh()
+ },field(labels.displayName,displayNameEl,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),termsConsentEl,link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
  card(row(title(security),totpStatusBadge),totpPolicyNotice,totpInfo,totpButtons,passwordBlock),
  card(...notifCardKids),
  card(title(session),sessionsLive,sessionsGeo,row(sessionsRefreshBtn,kickOthersBtn),sessions))

@@ -1018,15 +1018,32 @@ export function announcementBanner():HTMLElement|null{
  el.append(h('div','siteAnnouncementMain',badge,msgEl),ops)
  return el
 }
+export function validateDisplayNameInput(raw:string,allowEmpty=false):{value:string;error?:string}{
+ const value=raw.trim()
+ if(!value){
+  if(allowEmpty)return {value:''}
+  return {value:'',error:t('显示名称长度须为 1 至 40 个字符|Display name must be 1 to 40 characters|表示名は 1〜40 文字で入力してください')}
+ }
+ if(Array.from(value).length>40){
+  return {value,error:t('显示名称长度须为 1 至 40 个字符|Display name must be 1 to 40 characters|表示名は 1〜40 文字で入力してください')}
+ }
+ if(/[\u0000-\u001f\u007f-\u009f]/.test(value)){
+  return {value,error:t('显示名称不能包含控制字符|Display name cannot contain control characters|表示名に制御文字は使用できません')}
+ }
+ return {value}
+}
 export function verifyEmailBanner(currentPage:string):HTMLElement|null{
  const u=state.user
  if(!u||!u.email||!u.email.trim()||u.verified)return null
- if(u.emailVerificationAvailable===false||!state.site.emailReset)return null
+ const canVerifyEmail=typeof u.emailVerificationAvailable==='boolean'?u.emailVerificationAvailable:Boolean(state.site.emailReset)
+ if(!canVerifyEmail)return null
  if(currentPage==='verify')return null
  const dismissKey=`${u.id}:${u.email.trim().toLowerCase()}`
  try{if(sessionStorage.getItem('drive.verifyBannerDismissed')===dismissKey)return null}catch{}
  const badge=h('span','stateTag warn',t('✉ 待验证邮箱|✉ Email unverified|✉ メール未確認'))
- const msg=h('p','siteAnnouncementText wrap',t('您的邮箱尚未验证，验证后可用于自助找回密码。|Your email address is not verified yet. Verify it to enable self-service password recovery.|メールアドレスが未確認です。確認するとパスワードの再設定に利用できます。'))
+ const msg=h('p','siteAnnouncementText wrap',t(state.site.emailReset
+  ?'您的邮箱尚未验证，验证后可用于自助找回密码。|Your email address is not verified yet. Verify it to enable self-service password recovery.|メールアドレスが未確認です。確認するとパスワードの再設定に利用できます。'
+  :'您的邮箱尚未验证，请及时验证以确认账号绑定邮箱。|Your email address is not verified yet. Verify it to confirm your account email.|メールアドレスが未確認です。アカウントのメールアドレス確認を完了してください。'))
  const verifyBtn=btn('请验证邮箱|Verify email|メールを確認',()=>{
   saveVerifyReturn(currentPage||'files')
   go('verify')

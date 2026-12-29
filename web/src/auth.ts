@@ -6,7 +6,7 @@ import {
   h, div, row, card, btn, link, go, topErrorForm, input, field, itemField,
   img, title, hint, t, lang, state, toast, fail, message, load, modal, facts, appearance,
   logo, brand, footer, labels, back, done, refresh, date,
-  siteTextInfo, announcementBanner, normalizeLangCode, lazyChunk, type PageLang, type Child, type Action
+  siteTextInfo, announcementBanner, normalizeLangCode, validateDisplayNameInput, lazyChunk, type PageLang, type Child, type Action
 } from './ui'
 
 const login='登录|Sign in|ログイン',reg='注册|Register|登録',forgot='忘记密码|Forgot password|パスワードを忘れた',otp='验证码登录|Email sign-in|コードでログイン'
@@ -404,7 +404,9 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   displayNameInput.placeholder=t('选填（1–40 字符，留空使用用户名）|Optional (1–40 chars; defaults to username)|任意（1〜40文字・空欄はユーザー名）')
  }
  const inviteConstraintHint=h('p','envNotice wrap')
+ inviteConstraintHint.id='invite-constraint-'+(++authConsentSeq)
  inviteConstraintHint.hidden=true
+ let lockedInviteEmail=''
  const pwField=(reset||register)?password():null
  const pwInputEl=pwField?pwField.querySelector<HTMLInputElement>('input[name="password"]'):null
  if(pwInputEl)pwInputEl.autocomplete='new-password'
@@ -428,6 +430,11 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
    renderTermsState(true)
    return
   }
+  const dn=validateDisplayNameInput(String(v.displayName||''),true)
+  if(dn.error)throw Error(dn.error)
+  if(dn.value)v.displayName=dn.value
+  else delete v.displayName
+  if(lockedInviteEmail)v.email=lockedInviteEmail
   if(acknowledgedTermsVer!==null)v.termsVersion=acknowledgedTermsVer
   v.termsLang=termsLangChoice||normalizeLangCode(lang())
  }
@@ -514,16 +521,26 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
     const info=await api((register?'/invite/':'/reset/')+id(token),'GET',undefined,signal)
     if(signal?.aborted)return
     if(register){
+     lockedInviteEmail=''
+     email.readOnly=false
+     email.removeAttribute('aria-readonly')
+     email.removeAttribute('aria-describedby')
+     inviteConstraintHint.hidden=true
+     inviteConstraintHint.textContent=''
      const lockedEmail=typeof info.email==='string'?info.email.trim():''
      const restrictedDom=typeof info.domain==='string'?info.domain.trim():''
      if(lockedEmail){
+      lockedInviteEmail=lockedEmail
       email.value=lockedEmail
       email.readOnly=true
+      email.setAttribute('aria-readonly','true')
+      email.setAttribute('aria-describedby',inviteConstraintHint.id)
       email.required=true
       inviteConstraintHint.textContent=t('此邀请链接已限定为上述邮箱注册（不可修改）。|This invitation is locked to the email address above.|この招待リンクは上記のメールアドレス専用です（変更不可）。')
       inviteConstraintHint.hidden=false
      }else if(restrictedDom){
       email.required=true
+      email.setAttribute('aria-describedby',inviteConstraintHint.id)
       const l=lang()
       inviteConstraintHint.textContent=l==='en'
        ?`This invitation is restricted to @${restrictedDom} email addresses.`
@@ -767,6 +784,10 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
     renderTermsState(true)
     return
    }
+   const dn=validateDisplayNameInput(String(v.displayName||''),true)
+   if(dn.error)throw Error(dn.error)
+   if(dn.value)v.displayName=dn.value
+   else delete v.displayName
    if(acknowledgedTermsVer!==null)v.termsVersion=acknowledgedTermsVer
    v.termsLang=termsLangChoice||normalizeLangCode(lang())
    try{

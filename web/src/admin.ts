@@ -6,7 +6,7 @@ import {
   copyStrict, trackIme, facts, date, size, pages, labels, statusName, closeText, save, remove, back, empty,
   retry, done, refresh, userAvatar, adminPages, normalizeLangCode,
   saveProxyWarn, readProxyWarn, clearProxyWarn, hasSetupOutcomeHint, registerUnsavedGuard, confirmLeaveIfUnsaved,
-  lazyChunk, lazyMount, type PageLang, type Child, type Action
+  validateDisplayNameInput, lazyChunk, lazyMount, type PageLang, type Child, type Action
 } from './ui'
 
 import {transfers,transfersLabel,verification,audit,adminVisits,backups,backupDirHint,backupSameDiskNotice,backupSeparationUnknownNotice,backupSeparateFsNotice,smtpPanel, checkPolicy, limits, settingLabels, parseRefererWhitelistText, parseEmailDomainsText} from './operations'
@@ -2225,13 +2225,24 @@ function editUser(u?:Data,onDone?:(createdId?:string)=>unknown){
   emptyHint:'留空将按站点默认配额创建；填写 0 表示 0 B（禁止新写入）|Leave blank to use site default quota; enter 0 for 0 B (no upload allowance)|空欄はサイト既定容量を適用、0 は 0 B（書き込み不可）',
   zeroHint:'配额为 0 B 时用户仅可浏览/删除，不能上传新文件|At 0 B quota the user can browse/delete only and cannot upload|0 B の場合、閲覧・削除のみで新規アップロードはできません'
  })
+ const dnInput=input('displayName','text',u?.displayName||'')
+ dnInput.maxLength=40
+ dnInput.placeholder=t(u?'1–40 字符|1–40 chars|1〜40文字':'选填（1–40 字符，留空使用用户名）|Optional (1–40 chars; defaults to username)|任意（1〜40文字・空欄はユーザー名）')
  const d:HTMLDialogElement=modal(u?edit:add,u&&userIdentityBar(u),!u&&hint('管理员不会设置用户密码；创建后将自动签发一次性「设置密码」链接（24 小时有效），请复制并通过安全渠道发给用户。|Administrators do not set user passwords. Creating an account issues a one-time 24-hour password setup link to copy and share securely.|管理者はパスワードを設定しません。作成後に24時間有効な1回限りのパスワード設定リンクが発行されます。'),topErrorForm(save,async v=>{
   const q=quotaCtrl.read()
   if(u){
    if(q.changed&&q.value!==null&&q.value!==Number(u.quota??0))v.quota=q.value
    if(v.status===u.status)delete v.status
    else v.expectedStatus=u.status
-   if(v.displayName===u.displayName)delete v.displayName
+   const rawDn=String(v.displayName||'')
+   const prevDn=String(u.displayName||'').trim()
+   if(rawDn.trim()===prevDn){
+    delete v.displayName
+   }else{
+    const dn=validateDisplayNameInput(rawDn,false)
+    if(dn.error)throw Error(dn.error)
+    v.displayName=dn.value
+   }
    const nextEmail=String(v.email||'').trim().toLowerCase()
    const prevEmail=String(u.email||'').trim().toLowerCase()
    if(!nextEmail||nextEmail===prevEmail)delete v.email
@@ -2242,6 +2253,10 @@ function editUser(u?:Data,onDone?:(createdId?:string)=>unknown){
   }else{
    if(q.value!==null)v.quota=q.value
    if(!String(v.username||'').trim())delete v.username
+   const dn=validateDisplayNameInput(String(v.displayName||''),true)
+   if(dn.error)throw Error(dn.error)
+   if(dn.value)v.displayName=dn.value
+   else delete v.displayName
    const created=await post(path,v) as Data
    const createdId=created?.id?String(created.id):undefined
    d.close();await doneAction(createdId)
@@ -2257,7 +2272,7 @@ function editUser(u?:Data,onDone?:(createdId?:string)=>unknown){
     )
    }
   }
- },itemField('email','email',u?.email||'',!u),u&&hint('修改他人邮箱须通过 10 分钟内近期验证；新邮箱将标记为未验证，原已验证邮箱会收到安全通知；留空或不变则不修改。|Changing a user’s email requires recent authentication; the new email is marked unverified and any previous verified email is notified. Leave unchanged to keep the current email.|他ユーザーのメール変更には直近の本人確認が必要です。新しいメールは未確認となり、旧確認済みメールへ通知されます。'),!u&&itemField('username','text','',false),itemField('displayName','text',u?.displayName),quotaCtrl.el,u&&field(labels.status,select('status',{active:'正常|Active|有効',pending:'待审核|Pending|承認待ち',disabled:'已停用|Disabled|無効'},u.status)),!u&&root()&&field(labels.role,select('role',{user:roles.user,admin:roles.admin}))))
+ },itemField('email','email',u?.email||'',!u),u&&hint('修改他人邮箱须通过 10 分钟内近期验证；新邮箱将标记为未验证，原已验证邮箱会收到安全通知；留空或不变则不修改。|Changing a user’s email requires recent authentication; the new email is marked unverified and any previous verified email is notified. Leave unchanged to keep the current email.|他ユーザーのメール変更には直近の本人確認が必要です。新しいメールは未確認となり、旧確認済みメールへ通知されます。'),!u&&itemField('username','text','',false),field(labels.displayName,dnInput,Boolean(u)),quotaCtrl.el,u&&field(labels.status,select('status',{active:'正常|Active|有効',pending:'待审核|Pending|承認待ち',disabled:'已停用|Disabled|無効'},u.status)),!u&&root()&&field(labels.role,select('role',{user:roles.user,admin:roles.admin}))))
  if(u&&root()){
   d.append(topErrorForm(save,async v=>{await patch(path,v);d.close();await doneAction()},field(labels.role,select('role',roles,u.role))))
   const poolHost=div();d.append(poolHost)

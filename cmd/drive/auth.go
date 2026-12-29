@@ -113,9 +113,13 @@ func (c *request) createManagedUserWithoutPassword(role string) M {
 			bad()
 		}
 	}
+	displayName := name
+	if rawDN := strings.TrimSpace(m.s("displayName")); rawDN != "" {
+		displayName = validateDisplayName(rawDN)
+	}
 	uid := id()
 	c.rows("insert into users(id,username,display_name,password,email,verified,role,status,quota) values($1,$2,$3,'',$4,false,$5,'active',$6)",
-		uid, name, fallback(strings.TrimSpace(m.s("displayName")), name), email, role, quota)
+		uid, name, displayName, email, role, quota)
 	setupTok := id()
 	c.rows("insert into challenges(digest,purpose,subject,expires) values($1,'reset-token',$2,now()+interval '24 hours')", digest(setupTok), uid)
 	c.auditWith("admin-create-user", uid, "success", M{"role": role})
