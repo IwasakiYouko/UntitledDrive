@@ -156,6 +156,9 @@ func (c *request) pools(p []string) any {
 			}
 			return res
 		case "replicate", "migrate":
+			if p[2] == "migrate" {
+				c.recent()
+			}
 			target := m.s("targetId")
 			if target == "" || target == key {
 				bad()
@@ -226,6 +229,7 @@ func (c *request) pools(p []string) any {
 		}
 		return c.one(poolSQL+" where id=$1", key)
 	case "DELETE":
+		c.recent()
 		if key == "default" {
 			failExtra(409, "conflict", "默认存储池永久受保护，禁止退池", M{"retire": c.poolRetireCheck(key)})
 		}

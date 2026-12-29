@@ -730,11 +730,21 @@ function retireBlockerEntries(pool:Data,retire:Data,onNav?:()=>void,onRefresh?:(
    })
   }else if(code==='pinned_rules'){
    const n=Number(retire.pinnedRules||0)
+   const jumpRulesBtn=btn('前往分配规则|Jump to allocation rules|割り当てルールへ移動',()=>{
+    onNav?.()
+    const heading=document.querySelector<HTMLElement>('[data-pool-rules-heading="1"]')
+    if(heading){
+     heading.scrollIntoView({block:'start'})
+     heading.focus({preventScroll:true})
+    }else{
+     go('admin/pools')
+    }
+   },'outline')
    listOut.push({
     text:l==='en'?`${n} site-default or user-group storage rule(s) still reference this pool. Remove this pool from those allocation rules first.`
      :l==='ja'?`サイト既定またはユーザーグループの保存先ルール ${n} 件がこのプールを参照しています。先に割り当てルールから除外してください。`
      :`有 ${n} 条全站默认或用户组存储分配规则仍引用此存储池，请先在「存储池」下方的分配规则中移除该池。`,
-    actions:[navLink(adminPages.pools,'admin/pools')]
+    actions:[jumpRulesBtn]
    })
   }else if(code==='uploads'){
    const n=Number(retire.uploads||0)
@@ -882,6 +892,7 @@ function showRetireBlockedModal(pool:Data,retire:Data){
  const policyNote=hint('系统不提供强制退池或未经批准的清账入口；请在完成上述前置条件后刷新再试。|Force retirement and unapproved ledger clearing are not permitted. Complete the steps above, refresh, and retry.|強制削除や未承認の強制消込は提供しません。上記を解消してから更新し再試行してください。')
  let refreshing=false
  let refreshBtn:HTMLButtonElement|null=null
+ let closeBtn:HTMLButtonElement|null=null
  const renderBody=(curPool:Data,curRetire:Data)=>{
   policyNote.hidden=curRetire.ready===true
   body.replaceChildren(retireReadinessBox(curPool,curRetire,true,()=>dlg?.close(),()=>{void recheck()}))
@@ -889,12 +900,14 @@ function showRetireBlockedModal(pool:Data,retire:Data){
  const recheck=async()=>{
   if(refreshing)return
   refreshing=true
+  let nowReady=false
   if(refreshBtn)refreshBtn.disabled=true
   try{
    const res=await api('/admin/pools')
    if(!dlg?.open)return
    const items:Data[]=Array.isArray(res?.items)?res.items:[]
    const fresh=items.find(x=>String(x.id||'')===String(pool.id||''))
+   pendingPoolFocus=fresh?String(pool.id||''):'refresh'
    state.refresh()
    if(!fresh){
     dlg?.close()
@@ -902,10 +915,11 @@ function showRetireBlockedModal(pool:Data,retire:Data){
     return
    }
    const nextRetire=fresh.retire&&typeof fresh.retire==='object'?fresh.retire as Data:{ready:false,blockers:[]}
+   nowReady=nextRetire.ready===true
    renderBody(fresh,nextRetire)
    statusLine.className='muted wrap'
    statusLine.setAttribute('role','status')
-   statusLine.textContent=nextRetire.ready===true
+   statusLine.textContent=nowReady
     ?t('退池阻塞已全部解除，可关闭此窗口并执行「退池删除」。|All retirement blockers have cleared. Close this dialog to run Retire pool.|退池の残存項目はすべて解消されました。このウィンドウを閉じて「プールを削除」を実行できます。')
     :t('已获取服务端最新退池检查结果。|Refreshed latest server retirement check.|サーバーから最新の退池チェック結果を取得しました。')
    statusLine.hidden=false
@@ -918,9 +932,14 @@ function showRetireBlockedModal(pool:Data,retire:Data){
   }finally{
    refreshing=false
    if(refreshBtn)refreshBtn.disabled=false
+   if(dlg?.open){
+    const target=nowReady&&closeBtn?.isConnected?closeBtn:refreshBtn
+    if(target?.isConnected&&!target.disabled)target.focus({preventScroll:true})
+   }
   }
  }
  refreshBtn=btn('刷新复核|Refresh|再確認',()=>{void recheck()},'outline')
+ closeBtn=btn(closeText,()=>dlg?.close(),'end outline')
  renderBody(pool,retire)
  dlg=modal('无法退池：存在阻塞项|Cannot retire pool: blockers remain|退池できません：残存項目あり',
   hint(String(pool.name||pool.id)),
@@ -928,7 +947,7 @@ function showRetireBlockedModal(pool:Data,retire:Data){
   statusLine,
   policyNote
  )
- dlg.append(row(refreshBtn,btn(closeText,()=>dlg?.close(),'end outline')))
+ dlg.append(row(refreshBtn,closeBtn))
  return dlg
 }
 function poolSummaryCard(summary:Data){
@@ -1891,8 +1910,11 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
    const userRules:Data[]=Array.isArray(rulesData?.users)?rulesData.users:[]
    const afterMutate=async()=>{reload();if(opts?.onChanged)await opts.onChanged()}
 
+   const rulesHeading=h('h3','',t('用户组与存储池分配规则|Storage user groups & pool routing rules|保存先ユーザーグループと割り当てルール'))
+   rulesHeading.tabIndex=-1
+   rulesHeading.dataset.poolRulesHeading='1'
    const introCard=card(
-    row(h('h3','',t('用户组与存储池分配规则|Storage user groups & pool routing rules|保存先ユーザーグループと割り当てルール')),!canEdit&&h('span','stateTag unknown',t('只读查看|Read-only|閲覧のみ'))),
+    row(rulesHeading,!canEdit&&h('span','stateTag unknown',t('只读查看|Read-only|閲覧のみ'))),
     hint('新上传文件的落盘优先级：用户指定 > 用户组指定 > 全站默认（以文件所有者为准，共享文件夹中由他人上传的文件同样遵循所有者规则）；档内剔除只读、不可用或容量不足的池后按权重选择（默认自动按当前可写容量）。|New uploads follow strict precedence: User rule > Group rule > Site default (evaluated by file owner, including uploads by others into shared folders). Unwritable or full pools are excluded and remaining pools in the matched tier are selected by weight (defaulting to current writable capacity).|新規アップロードは「ユーザー指定 > グループ指定 > サイト既定」の優先順（共有フォルダでも所有者基準）で保存先を選びます。書き込み不可・容量不足のプールを除き重み（既定は現在の書き込み可能容量）に応じて振り分けます。'),
     hint(poolWeightFallbackNote),
     hint(poolGroupHintText),
@@ -3744,7 +3766,7 @@ function records(key:string){
    if(targets.length){
     const opBtn=btn(label,()=>{
      const guide=op==='migrate'
-      ?'提交后仅将迁移任务加入后台队列，并非立即完成；源池将先保留至少 7 天副本，请在「后台任务」查看真实进展。建议先将源池设为只读并解除用户指定池，避免迁出期间落入新写入。|Submitting queues a background migration job (not instant completion). Source copies are retained for at least 7 days; check Jobs for real progress. Set the source read-only and unpin users first to prevent new writes.|送信するとバックグラウンド移行キューに入ります（即時完了ではありません）。移行元コピーは最低7日間保持されます。進捗は「タスク」で確認してください。新規書き込み防止のため移行元を読み取り専用にすることを推奨します。'
+      ?'提交后仅将迁移任务加入后台队列（独立操作，需 10 分钟内近期身份验证），并非立即完成；源池将先保留至少 7 天副本，请在「后台任务」查看真实进展。建议先将源池设为只读并解除用户指定池，避免迁出期间落入新写入。|Submitting queues a background migration job (an independent operation requiring recent authentication within 10 minutes; not instant completion). Source copies are retained for at least 7 days; check Jobs for real progress. Set the source read-only and unpin users first to prevent new writes.|送信するとバックグラウンド移行キューに入ります（独立操作のため10分以内の本人確認が必要・即時完了ではありません）。移行元コピーは最低7日間保持されます。進捗は「タスク」で確認してください。新規書き込み防止のため移行元を読み取り専用にすることを推奨します。'
       :'提交后仅将复制任务加入后台队列，并非立即完成；将在目标池建立经校验的额外副本，源池数据不变，请在「后台任务」查看真实进展。|Submitting queues a background replication job (not instant completion). Verified replicas will be created on the target while source data stays intact; check Jobs for real progress.|送信するとバックグラウンド複製キューに入ります（即時完了ではありません）。移行先に検証済みコピーを作成し移行元は保持されます。進捗は「タスク」で確認してください。'
      const fullLocalNote=op==='migrate'&&targets.some(isFullLocalMigrateCandidate)
       ?hint('已满本地池仅在服务端核实源池全部对象均已有可复用保留副本时才可能接受迁回；若包含需新增空间的对象，提交后服务端会返回空间不足错误。|A full local pool can only accept migration if the server verifies every source object already has a reusable retained copy; if new space is needed, the server rejects the request for insufficient space.|容量上限に達したローカルプールは、移行元の全対象に再利用可能な保持コピーがあるとサーバーが確認した場合のみ受付可能です。追加容量が必要な場合は送信後に容量不足エラーが返されます。')
@@ -3781,7 +3803,16 @@ function records(key:string){
    blkBtn.setAttribute('aria-label',`${t('退池阻塞说明|Why blocked|削除不可の理由')}：${poolLabel}`)
    bar.append(blkBtn)
   }else{
-   const retireBtn=btn('退池删除|Retire pool|プールを削除',()=>ask('退池删除|Retire pool|プールを削除',poolLabel+' — '+t('服务端将在写锁内复核所有引用、副本、上传、任务、在途复制、垃圾与包文件锁；仅在提交成功后清理已知空包与哨兵，不自动删除未知文件。|The server re-verifies all references, replicas, uploads, jobs, in-flight copies, garbage, and pack locks before retiring. Known empty packs and sentinel are removed only after commit; unknown files are never auto-deleted.|削除前にサーバー側ロック内で全参照・コピー・アップロード・タスク・進行中コピー・ゴミ・パックロックを再確認します。既知の空パックとマーカーのみコミット後に整理され、不明ファイルは自動削除されません。'),async()=>{
+   const emptyPacksCnt=Number(retireObj?.emptyPacks||0)
+   const emptyPacksNote=emptyPacksCnt>0
+    ?(lang()==='en'?` ${emptyPacksCnt} known empty pack file(s) will be removed after commit.`
+     :lang()==='ja'?` コミット後に既知の空パック ${emptyPacksCnt} 件を整理します。`
+     :` 提交成功后将清理 ${emptyPacksCnt} 个已知空包文件。`)
+    :''
+   const activeWarn=r.status==='active'
+    ?t(' 注意：该池当前仍处于「读写」状态，执行前可能仍有并发新写入到达，建议确认无需等待 GC 后先设为只读再退池。| Note: this pool is still Active (read-write) and may receive concurrent writes; consider switching it to Read-only first when not waiting on GC.| 注意：このプールはまだ「有効（読み書き可能）」のため並行書き込みが入る可能性があります。GC 待機が不要なら先に読み取り専用にすることを推奨します。')
+    :''
+   const retireBtn=btn('退池删除|Retire pool|プールを削除',()=>ask('退池删除|Retire pool|プールを削除',poolLabel+' — '+t('退池属于独立操作（需 10 分钟内近期身份验证）。服务端将在写锁内复核所有引用、副本、上传、任务、在途复制、垃圾与包文件锁；仅在提交成功后清理已知空包与哨兵，不自动删除未知文件。|Pool retirement is an independent operation requiring recent authentication (10-minute window). The server re-verifies all references, replicas, uploads, jobs, in-flight copies, garbage, and pack locks before retiring. Known empty packs and sentinel are removed only after commit; unknown files are never auto-deleted.|プール削除は独立操作のため10分以内の本人確認が必要です。削除前にサーバー側ロック内で全参照・コピー・アップロード・タスク・進行中コピー・ゴミ・パックロックを再確認します。既知の空パックとマーカーのみコミット後に整理され、不明ファイルは自動削除されません。')+emptyPacksNote+activeWarn,async()=>{
     try{
      await del(item)
      pendingPoolFocus='refresh'
@@ -3794,6 +3825,9 @@ function records(key:string){
       state.refresh()
       queueMicrotask(()=>showRetireBlockedModal(r,lockRetire))
       return
+     }
+     if(e instanceof ApiError&&e.code==='reauth'){
+      throw Error(t('退池需要 10 分钟内近期身份验证，请在弹出窗口完成验证后再重新点击「退池删除」。|Pool retirement requires recent authentication (10-minute window). Verify in the dialog, then click Retire pool again.|プール削除には10分以内の本人確認が必要です。表示された画面で確認後に再度「プールを削除」を押してください。'))
      }
      throw e
     }

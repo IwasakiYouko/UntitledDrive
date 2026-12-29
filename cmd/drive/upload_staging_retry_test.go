@@ -928,3 +928,52 @@ func TestRemoteTransferFailedOver24hAdminVisibility(t *testing.T) {
 		t.Fatalf("fresh failure after recovery must not trigger >24h alert, got %v", reFailSum)
 	}
 }
+
+func TestPoolMigrateAndRetireRequireRecentReauth(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	superCookie := seedUserSession(d, "pr-sup", "superadmin", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	const poolID = "pr-reauth"
+	d.addPool(poolID, "Reauth Local Pool", 4096, 1)
+
+	// 1. Expire recent authentication window (>10 min): independent migrate & retire MUST return 403 reauth.
+	d.rows("update sessions set renewed=now()-interval '15 minutes' where uid='pr-sup'")
+	migRec := callDrive("POST", "/api/v1/admin/pools/"+poolID+"/migrate", superCookie, strings.NewReader(`{"targetId":"default"}`), jsonHdr)
+	if migRec.Code != 403 || decodeJSON(t, migRec).s("code") != "reauth" {
+		t.Fatalf("stale-auth pool migrate expected 403 reauth, got %d %s", migRec.Code, migRec.Body.String())
+	}
+	if jobsCnt := d.one("select count(*) n from jobs where kind='migrate' and source=$1", poolID).n("n"); jobsCnt != 0 {
+		t.Fatalf("rejected migrate must not enqueue job, got %d", jobsCnt)
+	}
+
+	delRec := callDrive("DELETE", "/api/v1/admin/pools/"+poolID, superCookie, nil, nil)
+	if delRec.Code != 403 || decodeJSON(t, delRec).s("code") != "reauth" {
+		t.Fatalf("stale-auth pool retirement expected 403 reauth, got %d %s", delRec.Code, delRec.Body.String())
+	}
+	if d.one("select id from pools where id=$1", poolID) == nil {
+		t.Fatal("rejected stale-auth retirement must preserve pool")
+	}
+
+	// 2. Refresh recent auth (<10 min): empty pool shows retire.ready=true and retires cleanly (204).
+	d.rows("update sessions set renewed=now() where uid='pr-sup'")
+	poolsRes := decodeJSON(t, callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil))
+	var found M
+	for _, raw := range poolsRes["items"].([]any) {
+		it := M(raw.(map[string]any))
+		if it.s("id") == poolID {
+			found = it
+			break
+		}
+	}
+	if found == nil || !M(found["retire"].(map[string]any)).b("ready") {
+		t.Fatalf("expected empty pool retire.ready=true, got %v", found)
+	}
+	okDel := callDrive("DELETE", "/api/v1/admin/pools/"+poolID, superCookie, nil, nil)
+	if okDel.Code != 204 {
+		t.Fatalf("reauthenticated pool retirement expected 204, got %d %s", okDel.Code, okDel.Body.String())
+	}
+	if d.one("select id from pools where id=$1", poolID) != nil {
+		t.Fatal("retired pool row should be removed after 204")
+	}
+}
