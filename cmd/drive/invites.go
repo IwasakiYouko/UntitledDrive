@@ -117,6 +117,20 @@ func (c *request) createInvite() M {
 		}
 		quotaPtr = &q
 	}
+	sendEmail := m.b("sendEmail")
+	rawMailLang := strings.TrimSpace(m.s("mailLang"))
+	if rawMailLang != "" && normalizePageLang(rawMailLang) == "" {
+		bad()
+	}
+	mailLang := fallback(normalizePageLang(rawMailLang), fallback(normalizePageLang(c.optionalSettings("site").s("locale")), "zh"))
+	if sendEmail {
+		if email == "" {
+			fail(400, "email_required", "发送邀请邮件须先填写限定精确邮箱")
+		}
+		if !c.settings("smtp").b("enabled") {
+			fail(503, "smtp", "邮件渠道未开启")
+		}
+	}
 	meta := inviteMeta{
 		MaxUses:   maxUses,
 		Remaining: maxUses,
@@ -128,6 +142,7 @@ func (c *request) createInvite() M {
 	t, x := id(), id()
 	c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'invite',$2,$3,now()+make_interval(hours=>$4))",
 		digest(t), x, encodeInviteMeta(meta), expiresHours)
+	inviteURL := publicOrigin() + "/register?invite=" + t
 	auditSum := M{"expiresHours": expiresHours, "maxUses": maxUses}
 	if domain != "" {
 		auditSum["domain"] = domain
@@ -138,11 +153,18 @@ func (c *request) createInvite() M {
 	if quotaPtr != nil {
 		auditSum["quota"] = *quotaPtr
 	}
+	if sendEmail {
+		brand, logo := c.siteBrandAndLogo()
+		rm := renderMailTemplate(mailKindInvite, mailLang, brand, mailTemplateParams{URL: inviteURL, ValidHours: expiresHours}, logo != nil)
+		sendLoggedMIME(email, rm, logo, "invite", c.uid)
+		auditSum["emailed"] = true
+		auditSum["mailLang"] = mailLang
+	}
 	c.auditWith("invite-create", x, "success", auditSum)
 	out := M{
 		"id":           x,
 		"token":        t,
-		"url":          publicOrigin() + "/register?invite=" + t,
+		"url":          inviteURL,
 		"expiresHours": expiresHours,
 		"maxUses":      maxUses,
 		"remaining":    maxUses,
@@ -155,6 +177,10 @@ func (c *request) createInvite() M {
 	}
 	if quotaPtr != nil {
 		out["quota"] = *quotaPtr
+	}
+	if sendEmail {
+		out["emailed"] = true
+		out["mailLang"] = mailLang
 	}
 	return out
 }

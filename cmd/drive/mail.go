@@ -18,6 +18,9 @@ import (
 //go:embed migrations/mail_001.sql
 var mailMigration string
 
+//go:embed migrations/mail_002.sql
+var mailInvitePurposeMigration string
+
 const mailLogRetentionDays = 90
 
 func (d *db) mailSchema() {
@@ -82,7 +85,7 @@ func address(s string) {
 
 func recordMailLog(to, purpose, status, errCode, actor string, durationMs int64) {
 	switch purpose {
-	case "test", "login", "reset", "verify", "security":
+	case "test", "login", "reset", "verify", "security", "invite":
 	default:
 		purpose = "security"
 	}
@@ -270,7 +273,7 @@ func (c *request) adminMailLogs() M {
 	}
 	purpose := strings.TrimSpace(c.q("purpose"))
 	switch purpose {
-	case "", "test", "login", "reset", "verify", "security":
+	case "", "test", "login", "reset", "verify", "security", "invite":
 	default:
 		bad()
 	}

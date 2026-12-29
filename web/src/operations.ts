@@ -1292,7 +1292,7 @@ export function smtpPanel(signal?:AbortSignal){
  }
 
  const statusChoices:Data={'':'全部结果|All statuses|すべて',sent:'已送达|Sent|送信済み',failed:'失败|Failed|失敗'}
- const purposeChoices:Data={'':'全部用途|All purposes|すべて',test:'测试邮件|Test email|テストメール',login:'邮箱登录|Email sign-in|メールログイン',reset:'重设密码|Password reset|パスワード再設定',verify:'邮箱验证|Email verification|メール確認',security:'安全通知|Security notice|セキュリティ通知'}
+ const purposeChoices:Data={'':'全部用途|All purposes|すべて',test:'测试邮件|Test email|テストメール',login:'邮箱登录|Email sign-in|メールログイン',reset:'重设密码|Password reset|パスワード再設定',verify:'邮箱验证|Email verification|メール確認',invite:'邀请邮件|Invitation email|招待メール',security:'安全通知|Security notice|セキュリティ通知'}
  const filterForm=form('查询|Search|検索',async v=>{
   if(v.from&&v.to&&v.from>=v.to)throw Error(t('结束时间须晚于开始时间|End must be after start|終了日時を確認してください'))
   const next:Record<string,string>={}

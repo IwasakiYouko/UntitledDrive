@@ -81,6 +81,7 @@ var storageMigrations = []storageMigrationStep{
 	{rev: 26, apply: func(d *db) { d.rows(knownDevicesMigration) }},
 	{rev: 27, apply: func(d *db) { d.rows(userSoftDeleteMigration) }},
 	{rev: 28, apply: func(d *db) { d.rows(favoritesCreatedMigration) }},
+	{rev: 29, apply: func(d *db) { d.rows(mailInvitePurposeMigration) }},
 }
 
 func expectedStorageRevision() int64 {

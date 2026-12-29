@@ -3188,6 +3188,14 @@ function records(key:string){
   emailInput.placeholder='alice@example.com'
   const domainInput=input('domain','text')
   domainInput.placeholder='example.com'
+  const smtpReady=Boolean(state.site.emailReset)
+  const defaultMailLang=normalizeLangCode(state.site.locale)
+  const sendEmailInput=smtpReady?input('sendEmail','checkbox',false):null
+  const mailLangSelect=smtpReady?select('mailLang',{zh:'简体中文',en:'English',ja:'日本語'},defaultMailLang):null
+  if(sendEmailInput&&mailLangSelect){
+   mailLangSelect.disabled=true
+   sendEmailInput.onchange=()=>{mailLangSelect.disabled=!sendEmailInput.checked}
+  }
   const d:HTMLDialogElement=modal('新建邀请链接|Create invitation link|招待リンクを作成',
    hint('可设置有效期（1–720 小时，默认 7 天）、可用次数（1–100，默认 1）、限定精确邮箱或邮箱域名（二选一）及初始配额；邀请仅可创建普通用户。|Configure lifetime (1–720 h, default 7 d), max uses (1–100, default 1), optional exact email or domain (mutually exclusive), and initial quota. Invitations always create standard users.|有効期間（1〜720時間・既定7日）、利用上限（1〜100回・既定1回）、限定メールアドレスまたはドメイン（いずれか一方）、初期容量を設定できます。招待で作成されるのは一般ユーザーのみです。'),
    form('生成邀请链接|Generate invite link|招待リンクを発行',async v=>{
@@ -3200,6 +3208,11 @@ function records(key:string){
     if(em&&dom)throw Error(t('限定精确邮箱与限定邮箱域名不能同时设置|Cannot restrict both an exact email and a domain|メールアドレス指定とドメイン指定は同時に設定できません'))
     if(em)body.email=em
     if(dom)body.domain=dom
+    if(sendEmailInput&&v.sendEmail){
+     if(!em)throw Error(t('发送邀请邮件须先填写限定精确邮箱|An exact email address is required to send an invitation email|招待メールを送信するには限定メールアドレスを入力してください'))
+     body.sendEmail=true
+     body.mailLang=String(v.mailLang||defaultMailLang)
+    }
     const q=quotaCtrl.read()
     if(q.value!==null)body.quota=q.value
     const res=await post(path,body) as Data
@@ -3207,18 +3220,51 @@ function records(key:string){
     await refresh()
     if(res?.url){
      const inviteURL=localURL(res.url)
+     const qrSlot=h('div','qrBlock stack')
+     qrSlot.hidden=true
+     let qrRendered=false
+     const qrBtn=btn('显示二维码|Show QR code|QRコードを表示',async()=>{
+      if(!qrSlot.hidden){
+       qrSlot.hidden=true
+       qrBtn.textContent=t('显示二维码|Show QR code|QRコードを表示')
+       qrBtn.setAttribute('aria-expanded','false')
+       return
+      }
+      if(!qrRendered){
+       qrSlot.replaceChildren(h('div','loading',t('正在本地生成二维码…|Generating QR code locally…|QRコードをローカル生成中…')))
+       qrSlot.hidden=false
+       const {renderQR}=await lazyChunk(()=>import('./qr'))
+       if(!out.open)return
+       const svg=renderQR(inviteURL,t('邀请链接二维码|Invitation link QR code|招待リンクのQRコード'))
+       if(svg){
+        qrSlot.replaceChildren(h('div','qrBox',svg),hint('二维码仅包含邀请链接（在本地生成，不经第三方服务）。|QR code encodes the invitation link only (generated locally without external services).|QRコードには招待リンクのみが含まれます（端末内でローカル生成され外部送信されません）。'))
+       }else{
+        qrSlot.replaceChildren(hint('当前链接过长，无法生成二维码，请直接复制上方链接。|This link is too long to encode as a QR code; copy the link above instead.|URLが長すぎるためQRコードを生成できません。上のリンクをコピーしてください。'))
+       }
+       qrRendered=true
+      }else{
+       qrSlot.hidden=false
+      }
+      qrBtn.textContent=t('隐藏二维码|Hide QR code|QRコードを隠す')
+      qrBtn.setAttribute('aria-expanded','true')
+     },'outline')
+     qrBtn.setAttribute('aria-expanded','false')
      const out:HTMLDialogElement=modal(adminPages.invites,
       h('p','wrap',inviteURL),
-      facts({maxUses:res.maxUses,expiresHours:res.expiresHours,email:res.email||undefined,domain:res.domain||undefined,quota:res.quota}),
-      row(btn('复制|Copy|コピー',()=>copy(inviteURL),'primary'),btn(closeText,()=>out.close(),'outline'))
+      facts({maxUses:res.maxUses,expiresHours:res.expiresHours,email:res.email||undefined,domain:res.domain||undefined,quota:res.quota,emailed:res.emailed?true:undefined,mailLang:res.emailed?res.mailLang:undefined}),
+      qrSlot,
+      row(btn('复制|Copy|コピー',()=>copy(inviteURL),'primary'),qrBtn,btn(closeText,()=>out.close(),'outline'))
      )
+     out.addEventListener('close',()=>{qrSlot.replaceChildren()},{once:true})
     }
    },
     field('有效期（小时，1–720）|Lifetime (hours, 1–720)|有効期間（時間・1〜720）',hrsInput,true),
     field('可用次数（1–100）|Max uses (1–100)|利用上限回数（1〜100）',usesInput,true),
     field('限定精确邮箱（可选）|Restrict exact email (optional)|メールアドレス指定（任意）',emailInput),
     field('限定邮箱域名（可选，如 example.com）|Restrict email domain (optional, e.g. example.com)|ドメイン指定（任意・例: example.com）',domainInput),
-    quotaCtrl.el
+    quotaCtrl.el,
+    sendEmailInput&&field('同时发送邀请邮件（须填写限定精确邮箱）|Also send invitation email (requires exact email)|招待メールも送信する（限定メールアドレス必須）',sendEmailInput),
+    mailLangSelect&&field('邀请邮件语言（默认站点备用语言）|Invitation email language (defaults to site fallback)|招待メールの言語（既定：サイト代替言語）',mailLangSelect)
    )
   )
  },'primary'))
