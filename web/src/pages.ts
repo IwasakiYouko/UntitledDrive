@@ -225,7 +225,7 @@ function formatLocalTime(raw:unknown,readLang:PageLang):string{
  if(Number.isNaN(d.getTime()))return String(raw)
  return d.toLocaleString(readLang==='zh'?'zh-CN':readLang,{dateStyle:'medium',timeStyle:'short'})
 }
-export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opts?:{isPreview?:boolean;unavailable?:boolean;historical?:boolean}):{el:HTMLElement;ignoredCount:number}{
+export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opts?:{isPreview?:boolean;unavailable?:boolean;historical?:boolean;onRetry?:()=>void;retrying?:boolean;retryError?:string}):{el:HTMLElement;ignoredCount:number}{
  const L=(s:string)=>pickLang(readLang,s)
  const container=div()
  container.lang=readLang==='zh'?'zh-CN':readLang
@@ -236,8 +236,17 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
  let ignoredCount=0
 
  if(opts?.unavailable){
-  const n=h('p','envNotice wrap',L('站点信息暂时无法读取，当前显示程序内置的通用说明。|Site details are temporarily unavailable; showing built-in generic notices.|サイト情報を一時的に読み込めないため、組み込みの一般的な案内を表示しています。'))
-  n.role='status'
+  const noticeMsg=h('p','wrap',L('站点信息暂时无法读取，当前显示程序内置的通用说明。|Site details are temporarily unavailable; showing built-in generic notices.|サイト情報を一時的に読み込めないため、組み込みの一般的な案内を表示しています。'))
+  noticeMsg.role='status'
+  const errNote=opts.retryError?h('p','error wrap',opts.retryError):null
+  if(errNote)errNote.role='alert'
+  const retryBtn=opts.onRetry?btn(L(opts.retrying?'正在重试…|Retrying…|再試行中…':'重新读取|Retry|再試行'),opts.onRetry,'outline'):null
+  if(retryBtn){
+   retryBtn.dataset.pageRetry='1'
+   retryBtn.disabled=Boolean(opts.retrying)
+   if(opts.retrying)retryBtn.setAttribute('aria-busy','true')
+  }
+  const n=h('div','envNotice stack',noticeMsg,errNote,retryBtn?row(retryBtn):null)
   container.append(n)
  }
  if(opts?.isPreview){
@@ -317,9 +326,11 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
   const pUrl=String(fixed.projectUrl||'https://github.com/IwasakiYouko/UntitledDrive')
   const lic=String(fixed.license||'AGPL-3.0-only')
   const licFull=String(fixed.licenseFull||'GNU Affero General Public License v3.0 only')
-  const contactText=data.operatorConfigured
-   ?L('本站运营者（详见「运营者」页面）|the site operator (see the Operator page)|このサイトの運営者（「運営者」ページ参照）')
-   :L('邀请你使用本站的人|the person who invited you|このサイトに招待してくれた人')
+  const contactText=opts?.unavailable
+   ?L('本站运营者或邀请你使用本站的人|the site operator or the person who invited you|このサイトの運営者または招待してくれた人')
+   :data.operatorConfigured
+    ?L('本站运营者（详见「运营者」页面）|the site operator (see the Operator page)|このサイトの運営者（「運営者」ページ参照）')
+    :L('邀请你使用本站的人|the person who invited you|このサイトに招待してくれた人')
   const aboutVars={site:sName,contact:contactText}
   const bodiesMap=(data.bodies&&typeof data.bodies==='object'?data.bodies:{}) as Data
   const exactLangBody=typeof bodiesMap[readLang]==='string'&&bodiesMap[readLang].trim()?bodiesMap[readLang]:''
@@ -436,7 +447,11 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
    h('li','',L('软件许可证：|Software license: |ソフトウェアライセンス：'),h('strong','',licDisplay),agplDetails),
    h('li','',L('内置字体许可（本地离线可读）：|Bundled font notice (offline local files): |同梱フォントのライセンス（オフライン閲覧可）：'),fontNoticeLink,' · ',fontOflLink),
    h('li','',L('前端随包运行时许可（本地离线原文）：|Bundled frontend runtime licenses (offline original text): |同梱フロントエンドランタイムのライセンス（オフライン原文）：'),runtimeDetails),
-   h('li','',L('运营主体状态：|Site operator status: |サイト運営者情報：'),data.operatorConfigured?link(L(pages.operator),'operator','outline'):h('span','muted',L('站点运营者尚未填写|Not yet provided by the site operator|サイト運営者による記載がありません')))
+   h('li','',L('运营主体状态：|Site operator status: |サイト運営者情報：'),opts?.unavailable
+    ?h('span','muted',L('站点信息暂不可用，暂无法确认|Temporarily unavailable; cannot verify yet|サイト情報を読み込めないため確認できません'))
+    :data.operatorConfigured
+     ?link(L(pages.operator),'operator','outline')
+     :h('span','muted',L('站点运营者尚未填写|Not yet provided by the site operator|サイト運営者による記載がありません')))
   ]
 
   container.append(h('hr'),h('section','stack legalBox',
@@ -573,7 +588,11 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
  }
 
  // slug === 'operator'
- if(published&&resolved.body){
+ if(opts?.unavailable){
+  container.append(h('section','stack legalBox',
+   h('p','wrap',L('站点运营者信息暂时无法读取，请恢复网络后重试。|Site operator details are temporarily unavailable. Reconnect and retry.|サイト運営者情報を一時的に読み込めませんでした。接続回復後に再試行してください。'))
+  ))
+ }else if(published&&resolved.body){
   appendMarkdownBlock('',resolved.body,resolved.bodyLang,resolved.isFallback,resolved.isLegacy)
  }else{
   container.append(h('section','stack legalBox',
@@ -582,7 +601,22 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
  }
  return {el:container,ignoredCount}
 }
-export function openPageVersionModal(slug:string,version:number,initialLang:PageLang,trigger?:HTMLElement|null){
+function canFocusWithin(scope:HTMLElement,ownerDialog?:HTMLDialogElement|null){
+ if(!scope.isConnected)return false
+ const dlg=ownerDialog!==undefined?ownerDialog:scope.closest('dialog')
+ const openDialogs=document.querySelectorAll('dialog[open]')
+ const topDialog=openDialogs[openDialogs.length-1]||null
+ if(dlg){
+  if(!dlg.open||topDialog!==dlg)return false
+ }else if(topDialog){
+  return false
+ }
+ const active=document.activeElement
+ return !active||active===document.body||!active.isConnected||active===dlg||scope.contains(active)
+}
+export function openPageVersionModal(slug:string,version:number,initialLang:PageLang,trigger?:HTMLElement|null,signal?:AbortSignal){
+ if(signal?.aborted)return
+ document.querySelectorAll<HTMLDialogElement>('dialog.legalVersionModal[open]').forEach(d=>d.close())
  let readLang:PageLang=initialLang
  let vData:Data|null=null
  const body=div()
@@ -606,27 +640,47 @@ export function openPageVersionModal(slug:string,version:number,initialLang:Page
  }
  function render(){
   syncLangButtons()
-  if(!vData)return
+  const data=vData
+  if(!data)return
   body.setAttribute('aria-busy','false')
-  body.replaceChildren(renderPublicSitePage(slug,vData,readLang,{historical:true}).el)
+  body.replaceChildren(renderPublicSitePage(slug,data,readLang,{historical:true}).el)
  }
  syncLangButtons()
  const langBar=h('div','row legalLangBar',langBtns.zh,langBtns.en,langBtns.ja)
  langBar.setAttribute('role','group')
  langBar.setAttribute('aria-label',t('页内阅读语言（仅影响本弹窗，不改界面语言）|Reading language (this dialog only)|この画面の表示言語（UI設定は変更しません）'))
  const dlg=modal(`${t(pages[slug]||slug)} · v${version}`,langBar,body)
- dlg.classList.add('legalModal')
+ dlg.classList.add('legalModal','legalVersionModal')
  dlg.dataset.customFocus='1'
  dlg.append(row(btn('关闭并返回|Close and return|閉じて戻る',()=>dlg.close(),'end primary')))
+ let reqSeq=0
  let reqCtrl:AbortController|null=null
- dlg.addEventListener('close',()=>{
+ const onParentAbort=()=>{
+  reqSeq++
   reqCtrl?.abort();reqCtrl=null
-  if(trigger?.isConnected){trigger.focus({preventScroll:true});return}
+  if(dlg.open)dlg.close()
+ }
+ signal?.addEventListener('abort',onParentAbort,{once:true})
+ dlg.addEventListener('close',()=>{
+  signal?.removeEventListener('abort',onParentAbort)
+  reqSeq++
+  reqCtrl?.abort();reqCtrl=null
+  if(signal?.aborted)return
+  if(trigger?.isConnected&&!(trigger as HTMLButtonElement).disabled){trigger.focus({preventScroll:true});return}
   const openDialogs=document.querySelectorAll('dialog[open]')
   const topDialog=openDialogs[openDialogs.length-1]
-  topDialog?.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
+  if(topDialog){
+   topDialog.querySelector<HTMLElement>('button:not(:disabled),summary,[tabindex]:not([tabindex="-1"])')?.focus({preventScroll:true})
+   return
+  }
+  const active=document.activeElement
+  if(!active||active===document.body||!active.isConnected){
+   document.querySelector<HTMLElement>('main summary,main button:not(:disabled),main a[href]')?.focus({preventScroll:true})
+  }
  },{once:true})
  const loadVersion=async(fromRetry=false)=>{
+  if(signal?.aborted||!dlg.open)return
+  const mySeq=++reqSeq
   reqCtrl?.abort()
   const ctrl=new AbortController()
   reqCtrl=ctrl
@@ -634,18 +688,23 @@ export function openPageVersionModal(slug:string,version:number,initialLang:Page
   body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   try{
    const r=await api(`/pages/${slug}/versions/${version}`,'GET',undefined,ctrl.signal)
-   if(ctrl.signal.aborted||!dlg.open)return
+   if(ctrl.signal.aborted||signal?.aborted||!dlg.open||mySeq!==reqSeq)return
+   if(!r||typeof r!=='object'||Array.isArray(r)||(r.version!=null&&Number(r.version)!==version)){
+    throw new TypeError('invalid page version response')
+   }
    vData=r
    render()
-   if(fromRetry&&body.isConnected)body.focus({preventScroll:true})
+   if(fromRetry&&canFocusWithin(body,dlg))body.focus({preventScroll:true})
   }catch(e){
-   if(ctrl.signal.aborted||!dlg.open||(e instanceof DOMException&&e.name==='AbortError'))return
+   if(ctrl.signal.aborted||signal?.aborted||!dlg.open||mySeq!==reqSeq||(e instanceof DOMException&&e.name==='AbortError'))return
    body.setAttribute('aria-busy','false')
    const errEl=h('p','error wrap',message(e))
    errEl.role='alert'
    const retryBtn=btn('重试|Retry|再試行',()=>{void loadVersion(true)},'outline')
    body.replaceChildren(errEl,retryBtn)
-   if(fromRetry&&retryBtn.isConnected)retryBtn.focus({preventScroll:true})
+   if(fromRetry&&retryBtn.isConnected&&canFocusWithin(body,dlg))retryBtn.focus({preventScroll:true})
+  }finally{
+   if(reqCtrl===ctrl)reqCtrl=null
   }
  }
  void loadVersion(false)
@@ -654,52 +713,98 @@ export function legalHistorySection(slug:string,data:Data|null,getLang:()=>PageL
  if(slug!=='privacy'&&slug!=='terms')return null
  const count=Number(data?.historyCount||0)
  const details=h('details','legalHistoryDetails')
- const summary=h('summary','',t('查看旧版本|View earlier versions|以前の版を見る')+(count>0?` (${count})`:''))
+ const summary=h('summary','')
  const host=div()
  details.append(summary,host)
- let loaded=false
- const loadHistory=async(fromRetry=false)=>{
-  if(loaded)return
-  loaded=true
-  host.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
-  try{
-   const res=await api(`/pages/${slug}/history`,'GET',undefined,signal)
-   if(signal?.aborted)return
-   const items:Data[]=Array.isArray(res.items)?res.items:[]
-   if(!items.length){
-    host.replaceChildren(hint('尚无已发布历史版本（未到生效时间的计划版本与草稿不会在此显示）。|No published versions yet (unpublished drafts and future scheduled versions are hidden).|公開済みの履歴はまだありません（下書きや発効前の版は表示されません）。'))
-    if(fromRetry&&summary.isConnected)summary.focus({preventScroll:true})
-    return
-   }
-   const listEl=h('div','stack legalHistoryList')
-   let firstViewBtn:HTMLButtonElement|null=null
-   for(const item of items){
-    const v=Number(item.version||0)
-    const isCur=item.isCurrent===true
-    const eff=item.effectiveAt?formatLocalTime(item.effectiveAt,getLang()):''
-    const viewBtn=btn('查看此版本|View version|この版を見る',()=>{openPageVersionModal(slug,v,getLang(),viewBtn)},'outline')
-    viewBtn.setAttribute('aria-haspopup','dialog')
-    if(!firstViewBtn)firstViewBtn=viewBtn
-    listEl.append(h('div','row legalHistoryItem',
-     h('strong','',`v${v}`),
-     isCur?h('span','stateTag',t('当前生效|Current|現行')):'',
-     eff?h('small','muted wrap',t('生效于|Effective|発効')+' '+eff):'',
-     viewBtn
-    ))
-   }
-   host.replaceChildren(listEl)
-   if(fromRetry&&firstViewBtn?.isConnected)firstViewBtn.focus({preventScroll:true})
-  }catch(e){
-   if(signal?.aborted)return
-   loaded=false
-   const errEl=h('p','error wrap',message(e))
+ const L=(s:string)=>pickLang(getLang(),s)
+ const syncSummary=()=>{
+  summary.textContent=L('查看旧版本|View earlier versions|以前の版を見る')+(count>0?` (${count})`:'')
+ }
+ syncSummary()
+ let loaded=false,loading=false,reqSeq=0
+ let reqCtrl:AbortController|null=null
+ let items:Data[]|null=null
+ let loadErr:unknown=null
+ signal?.addEventListener('abort',()=>{
+  reqSeq++
+  reqCtrl?.abort();reqCtrl=null
+ },{once:true})
+ const renderHost=(focusMode:''|'retry-ok'|'retry-err'='')=>{
+  syncSummary()
+  if(loading){
+   host.replaceChildren(h('div','loading',L('加载中…|Loading…|読み込み中…')))
+   return
+  }
+  if(loadErr!==null){
+   const errEl=h('p','error wrap',message(loadErr))
    errEl.role='alert'
-   const retryBtn=btn('重试|Retry|再試行',()=>{void loadHistory(true)},'outline')
+   const retryBtn=btn(L('重试|Retry|再試行'),()=>{void loadHistory(true)},'outline')
    host.replaceChildren(errEl,retryBtn)
-   if(fromRetry&&retryBtn.isConnected)retryBtn.focus({preventScroll:true})
+   if(focusMode==='retry-err'&&retryBtn.isConnected&&canFocusWithin(host))retryBtn.focus({preventScroll:true})
+   return
+  }
+  const list=items
+  if(list===null)return
+  if(!list.length){
+   host.replaceChildren(h('p','muted',L('尚无已发布历史版本（未到生效时间的计划版本与草稿不会在此显示）。|No published versions yet (unpublished drafts and future scheduled versions are hidden).|公開済みの履歴はまだありません（下書きや発効前の版は表示されません）。')))
+   if(focusMode==='retry-ok'&&summary.isConnected&&canFocusWithin(details))summary.focus({preventScroll:true})
+   return
+  }
+  const listEl=h('div','stack legalHistoryList')
+  let firstViewBtn:HTMLButtonElement|null=null
+  for(const item of list){
+   const v=Number(item.version||0)
+   const isCur=item.isCurrent===true
+   const eff=item.effectiveAt?formatLocalTime(item.effectiveAt,getLang()):''
+   const viewBtn=btn(L('查看此版本|View version|この版を見る'),()=>{openPageVersionModal(slug,v,getLang(),viewBtn,signal)},'outline')
+   viewBtn.setAttribute('aria-haspopup','dialog')
+   viewBtn.setAttribute('aria-label',`${L('查看此版本|View version|この版を見る')} v${v}`)
+   if(!firstViewBtn)firstViewBtn=viewBtn
+   listEl.append(h('div','row legalHistoryItem',
+    h('strong','',`v${v}`),
+    isCur?h('span','stateTag',L('当前生效|Current|現行')):'',
+    eff?h('small','muted wrap',L('生效于|Effective|発効')+' '+eff):'',
+    viewBtn
+   ))
+  }
+  host.replaceChildren(listEl)
+  if(focusMode==='retry-ok'&&firstViewBtn?.isConnected&&canFocusWithin(host))firstViewBtn.focus({preventScroll:true})
+ }
+ const loadHistory=async(fromRetry=false)=>{
+  if(loaded||loading||signal?.aborted||!details.isConnected)return
+  const mySeq=++reqSeq
+  reqCtrl?.abort()
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
+  loading=true
+  loadErr=null
+  renderHost()
+  try{
+   const res=await api(`/pages/${slug}/history`,'GET',undefined,ctrl.signal)
+   if(ctrl.signal.aborted||signal?.aborted||!details.isConnected||mySeq!==reqSeq)return
+   if(!res||typeof res!=='object'||!Array.isArray(res.items)){
+    throw new TypeError('invalid page history response')
+   }
+   loading=false
+   loaded=true
+   items=res.items
+   loadErr=null
+   renderHost(fromRetry?'retry-ok':'')
+  }catch(e){
+   if(ctrl.signal.aborted||signal?.aborted||!details.isConnected||mySeq!==reqSeq||(e instanceof DOMException&&e.name==='AbortError'))return
+   loading=false
+   loaded=false
+   loadErr=e
+   renderHost(fromRetry?'retry-err':'')
+  }finally{
+   if(reqCtrl===ctrl)reqCtrl=null
   }
  }
- details.addEventListener('toggle',()=>{if(details.open)void loadHistory(false)})
+ details.addEventListener('toggle',()=>{if(details.open&&!loaded&&!loading)void loadHistory(false)})
+ details.addEventListener('pagelangchange',()=>{
+  syncSummary()
+  if(details.open||loaded||loading||loadErr!==null)renderHost()
+ })
  return details
 }
 export interface LegalModalInfo{
@@ -721,12 +826,23 @@ export function openLegalModal(
 ){
  if(document.querySelector('dialog.legalModal[open]'))return
  let readLang:PageLang=initialLang
- let pageData:Data|null=null,unavailable=false
- const body=div()
+ let pageData:Data|null=null,unavailable=false,retrying=false,retryErr=''
+ const contentSlot=div(),histSlot=div()
+ const body=div(contentSlot,histSlot)
  body.tabIndex=0
  body.setAttribute('role','region')
  body.setAttribute('aria-label',t(pages[slug]||slug))
  body.setAttribute('aria-busy','true')
+ const modalCtrl=new AbortController()
+ let reqSeq=0
+ let reqCtrl:AbortController|null=null
+ let histEl:HTMLElement|null=null
+ let histCtrl:AbortController|null=null
+ const disposeHistory=()=>{
+  if(histCtrl){histCtrl.abort();histCtrl=null}
+  histEl=null
+  histSlot.replaceChildren()
+ }
  const langBtns:Record<PageLang,HTMLButtonElement>={
   zh:btn('简体中文',()=>setLang('zh'),'outline'),
   en:btn('English',()=>setLang('en'),'outline'),
@@ -741,17 +857,39 @@ export function openLegalModal(
    langBtns[l].setAttribute('aria-pressed',String(readLang===l))
   }
  }
- const render=()=>{
+ const render=(rebuildHistory=false)=>{
   syncLangButtons()
-  body.setAttribute('aria-busy','false')
-  const rendered=renderPublicSitePage(slug,pageData||{slug,published:false,operatorConfigured:false},readLang,{unavailable})
-  const hist=unavailable?null:legalHistorySection(slug,pageData,()=>readLang)
-  body.replaceChildren(rendered.el,...(hist?[hist]:[]))
+  const data=pageData
+  if(!data)return
+  body.setAttribute('aria-busy',String(retrying))
+  const rendered=renderPublicSitePage(slug,data,readLang,{
+   unavailable,
+   onRetry:unavailable?()=>void loadModalPage(true):undefined,
+   retrying,
+   retryError:retryErr
+  })
+  contentSlot.replaceChildren(rendered.el)
+  if(rebuildHistory){
+   disposeHistory()
+   if(!unavailable){
+    const hc=new AbortController()
+    histCtrl=hc
+    const onModalAbort=()=>hc.abort()
+    modalCtrl.signal.addEventListener('abort',onModalAbort,{once:true})
+    hc.signal.addEventListener('abort',()=>modalCtrl.signal.removeEventListener('abort',onModalAbort),{once:true})
+    histEl=legalHistorySection(slug,data,()=>readLang,hc.signal)
+    if(histEl)histSlot.replaceChildren(histEl)
+   }
+  }else if(histEl){
+   histEl.dispatchEvent(new Event('pagelangchange'))
+  }
  }
  function setLang(next:PageLang){
   readLang=next
-  if(pageData&&!unavailable)opts?.onLangChange?.(readLang)
-  render()
+  syncLangButtons()
+  if(!pageData)return
+  if(!unavailable)opts?.onLangChange?.(readLang)
+  render(false)
  }
  syncLangButtons()
  const extLink=h('a','outline legalNewTab',t('在新标签打开 ↗|Open in new tab ↗|新しいタブで開く ↗'))
@@ -770,29 +908,64 @@ export function openLegalModal(
  dlg.dataset.customFocus='1'
  dlg.append(row(btn('关闭并返回|Close and return|閉じて戻る',()=>dlg.close(),'end primary')))
  dlg.addEventListener('close',()=>{
+  reqSeq++
+  reqCtrl?.abort();reqCtrl=null
+  disposeHistory()
+  modalCtrl.abort()
   if(opts?.onClose){opts.onClose();return}
-  if(trigger?.isConnected){trigger.focus({preventScroll:true});return}
+  if(trigger?.isConnected&&!(trigger as HTMLButtonElement).disabled){trigger.focus({preventScroll:true});return}
   const openDialogs=document.querySelectorAll('dialog[open]')
   const topDialog=openDialogs[openDialogs.length-1]
   topDialog?.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
  },{once:true})
- body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
- void api('/pages/'+slug).then(r=>{
-  if(!dlg.open)return
-  pageData=r;unavailable=false;render()
-  const published=r.published===true
-  const ver=published&&Number.isInteger(Number(r.version))&&Number(r.version)>=1?Number(r.version):0
-  opts?.onLoaded?.({
-   version:ver,
-   published,
-   effectiveAt:typeof r.effectiveAt==='string'?r.effectiveAt:'',
-   readLang,
-   upcoming:r.upcoming&&typeof r.upcoming==='object'?r.upcoming:undefined
-  })
- }).catch(()=>{
-  if(!dlg.open)return
-  pageData={slug,published:false,operatorConfigured:false};unavailable=true;render()
- })
+ const loadModalPage=async(fromRetry=false)=>{
+  if(modalCtrl.signal.aborted||!dlg.open)return
+  const mySeq=++reqSeq
+  reqCtrl?.abort()
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
+  const onModalAbort=()=>ctrl.abort()
+  modalCtrl.signal.addEventListener('abort',onModalAbort,{once:true})
+  if(fromRetry&&pageData){
+   retrying=true;retryErr=''
+   render(false)
+  }else{
+   retrying=false;retryErr=''
+   disposeHistory()
+   body.setAttribute('aria-busy','true')
+   contentSlot.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  }
+  try{
+   const r=await api('/pages/'+slug,'GET',undefined,ctrl.signal)
+   if(ctrl.signal.aborted||modalCtrl.signal.aborted||!dlg.open||mySeq!==reqSeq)return
+   if(!r||typeof r!=='object'||Array.isArray(r))throw new TypeError('invalid page response')
+   pageData=r;unavailable=false;retrying=false;retryErr=''
+   render(true)
+   const published=r.published===true
+   const ver=published&&Number.isInteger(Number(r.version))&&Number(r.version)>=1?Number(r.version):0
+   opts?.onLoaded?.({
+    version:ver,
+    published,
+    effectiveAt:typeof r.effectiveAt==='string'?r.effectiveAt:'',
+    readLang,
+    upcoming:r.upcoming&&typeof r.upcoming==='object'?r.upcoming:undefined
+   })
+   if(fromRetry&&canFocusWithin(body,dlg))body.focus({preventScroll:true})
+  }catch(e){
+   if(ctrl.signal.aborted||modalCtrl.signal.aborted||!dlg.open||mySeq!==reqSeq||(e instanceof DOMException&&e.name==='AbortError'))return
+   retrying=false
+   retryErr=fromRetry?message(e):''
+   pageData={slug,published:false,operatorConfigured:false};unavailable=true
+   render(true)
+   if(fromRetry&&canFocusWithin(body,dlg)){
+    contentSlot.querySelector<HTMLElement>('[data-page-retry="1"]')?.focus({preventScroll:true})
+   }
+  }finally{
+   modalCtrl.signal.removeEventListener('abort',onModalAbort)
+   if(reqCtrl===ctrl)reqCtrl=null
+  }
+ }
+ void loadModalPage(false)
 }
 function previewCustomPrimary(rawHex:string){
  const clean=rawHex.trim().toUpperCase()

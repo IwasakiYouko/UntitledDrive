@@ -7,10 +7,10 @@ import {
   appearance, customSchemeFallbackNotice, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
   announcementBanner, verifyEmailBanner, colors, normalizeLangCode, views, sections, adminPages,
   clearVerifyReturn, savePostLogin, clearPostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync, confirmLeaveIfUnsaved,
-  hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry,
+  hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry, refreshPageLabel,
   imeEvent, trackIme, entryLocation, stopMiniPlayers, classifyErrorPage, statusStateCard,
   nextSpaceSyncSeq, canApplySpaceSync, markSpaceSyncApplied,
-  nextNotifSyncSeq, canApplyNotifSync, markNotifSyncApplied, type PageLang
+  nextNotifSyncSeq, canApplyNotifSync, markNotifSyncApplied, type PageLang, type Child
 } from './ui'
 
 const management='管理后台|Administration|管理画面',logout='退出登录|Sign out|ログアウト'
@@ -560,56 +560,206 @@ export function mount(root:HTMLElement){
   const rawPubRet=sessionStorage.getItem('drive.publicReturn')||''
   if(/^s\/[A-Za-z0-9._~%-]+$/.test(rawPubRet))publicReturn=rawPubRet
  }catch{}
- const text=div(),shellCard=card(),bar=row()
+ const text=div(),contentSlot=div(),histSlot=div(),shellCard=card(),logoSlot=h('div','row'),bar=row(logoSlot,appearance())
+ text.tabIndex=-1
+ text.setAttribute('role','region')
+ text.setAttribute('aria-label',t(pages[page]||page))
  let readLang:PageLang=normalizeLangCode(lang())
- let pageData:Data|null=null,unavailable=false
+ let pageData:Data|null=null,unavailable=false,retrying=false,retryErr=''
  let pagesMod:typeof import('./pages')|null=null
+ let chunkErr:unknown=null
+ let histEl:HTMLElement|null=null
+ let histCtrl:AbortController|null=null
+ let loadSeq=0
+ let reqCtrl:AbortController|null=null
+ const disposeHistory=()=>{
+  if(histCtrl){histCtrl.abort();histCtrl=null}
+  histEl=null
+  histSlot.replaceChildren()
+ }
+ const abortInflight=()=>{
+  loadSeq++
+  if(reqCtrl){reqCtrl.abort();reqCtrl=null}
+ }
+ signal.addEventListener('abort',()=>{abortInflight();disposeHistory()},{once:true})
  const langBtns:Record<PageLang,HTMLButtonElement>={
   zh:btn('简体中文',()=>switchRead('zh'),'outline'),
   en:btn('English',()=>switchRead('en'),'outline'),
   ja:btn('日本語',()=>switchRead('ja'),'outline')
  }
- const renderPage=()=>{
+ langBtns.zh.lang='zh-CN'
+ langBtns.en.lang='en'
+ langBtns.ja.lang='ja'
+ const syncLangButtons=()=>{
   for(const l of ['zh','en','ja'] as PageLang[]){
    langBtns[l].className=readLang===l?'primary':'outline'
    langBtns[l].setAttribute('aria-pressed',String(readLang===l))
   }
-  if(!pagesMod)return h('div','loading',t('加载中…|Loading…|読み込み中…'))
-  const rendered=pagesMod.renderPublicSitePage(page,pageData||{slug:page,published:false,operatorConfigured:false},readLang,{unavailable})
-  const hist=unavailable?null:pagesMod.legalHistorySection(page,pageData,()=>readLang,signal)
-  text.replaceChildren(rendered.el,...(hist?[hist]:[]))
-  return rendered.el
  }
- const switchRead=(next:PageLang)=>{readLang=next;if(pagesMod)renderPage()}
+ const canFocusIn=(scope:HTMLElement)=>{
+  if(signal.aborted||!scope.isConnected)return false
+  if(document.querySelector('dialog[open]'))return false
+  const active=document.activeElement
+  return !active||active===document.body||!active.isConnected||scope.contains(active)
+ }
+ const pickPageLang=(l:PageLang,s:string)=>{
+  const parts=s.split('|')
+  return parts.length===3?parts[l==='en'?1:l==='ja'?2:0]:s
+ }
+ const renderAboutChunkFallback=()=>{
+  const L=(s:string)=>pickPageLang(readLang,s)
+  const pUrl='https://github.com/IwasakiYouko/UntitledDrive'
+  const repoA=h('a','',pUrl)
+  repoA.href=pUrl;repoA.rel='noopener noreferrer nofollow';repoA.target='_blank'
+  const arrow=h('span','',' ↗');arrow.setAttribute('aria-hidden','true')
+  const sr=h('span','srOnly',L('（在新窗口打开外部链接）| (opens external link in a new tab)|（外部リンクを新しいタブで開きます）'))
+  repoA.append(arrow,sr)
+  const sec=h('section','stack legalBox',
+   h('h1','',L(pages.about)),
+   h('p','muted wrap',L('页面组件暂未加载，以下显示基础软件信息；完整内置说明与离线许可原文将在恢复连接并重试后展示。|The page component could not be loaded yet; basic software details are shown below. Full built-in notices and offline license texts will appear after reconnecting and retrying.|ページコンポーネントを読み込めなかったため基本情報のみ表示しています。接続回復後に再試行すると組み込み案内とオフラインライセンス原文が表示されます。')),
+   h('ul','stack',
+    h('li','',L('站点名称：|Site name: |サイト名：'),h('strong','',brand())),
+    h('li','',L('所用软件：|Software: |使用ソフトウェア：'),h('strong','','UntitledDrive')),
+    h('li','',L('官方项目（GitHub，仅在点击时打开，本页不主动联网）：|Official project (GitHub; opened only on click, never fetched automatically): |公式プロジェクト（GitHub・クリック時のみ開き自動接続しません）：'),repoA),
+    h('li','',L('软件许可证：|Software license: |ソフトウェアライセンス：'),h('strong','','GNU Affero General Public License v3.0 only (AGPL-3.0-only)'))
+   ),
+   h('p','muted wrap',L('关于页默认不主动联网，且绝不向 GitHub 发送用户数据；任何升级均由站点运维在服务器手动完成。|The About page is offline by default and never sends user data to GitHub; upgrades are performed manually on the server.|概要ページは既定でオフラインであり、ユーザーデータを GitHub へ送信しません。アップグレードはサーバー上で手動実施します。'))
+  )
+  sec.lang=readLang==='zh'?'zh-CN':readLang
+  return sec
+ }
+ const renderChunkFailure=(focusRetry=false)=>{
+  syncLangButtons()
+  disposeHistory()
+  const errEl=h('div','error',message(chunkErr))
+  errEl.role='alert'
+  const retryBtn=btn(retry,()=>void loadPage(true),'outline')
+  retryBtn.dataset.pageRetry='1'
+  const kids:Child[]=[
+   errEl,
+   row(btn(refreshPageLabel,()=>location.reload(),'primary'),retryBtn),
+   page==='about'?renderAboutChunkFallback():null
+  ]
+  text.replaceChildren(...kids.filter((x):x is Node|string=>!!x))
+  if(focusRetry&&retryBtn.isConnected&&canFocusIn(text))retryBtn.focus({preventScroll:true})
+ }
+ const renderLoaded=(rebuildHistory=false)=>{
+  syncLangButtons()
+  const mod=pagesMod,data=pageData
+  if(!mod||!data)return
+  const rendered=mod.renderPublicSitePage(page,data,readLang,{
+   unavailable,
+   onRetry:unavailable?()=>void loadPage(true):undefined,
+   retrying,
+   retryError:retryErr
+  })
+  contentSlot.replaceChildren(rendered.el)
+  if(rebuildHistory){
+   disposeHistory()
+   if(!unavailable){
+    const hc=new AbortController()
+    histCtrl=hc
+    const onRouteAbort=()=>hc.abort()
+    signal.addEventListener('abort',onRouteAbort,{once:true})
+    hc.signal.addEventListener('abort',()=>signal.removeEventListener('abort',onRouteAbort),{once:true})
+    histEl=mod.legalHistorySection(page,data,()=>readLang,hc.signal)
+    if(histEl)histSlot.replaceChildren(histEl)
+   }
+  }else if(histEl){
+   histEl.dispatchEvent(new Event('pagelangchange'))
+  }
+  if(contentSlot.parentElement!==text||histSlot.parentElement!==text){
+   text.replaceChildren(contentSlot,histSlot)
+  }
+ }
+ const switchRead=(next:PageLang)=>{
+  readLang=next
+  syncLangButtons()
+  if(pagesMod&&pageData)renderLoaded(false)
+  else if(chunkErr)renderChunkFailure(false)
+ }
+ syncLangButtons()
  const readLangBar=h('div','row legalLangBar',h('small','muted',t('页内阅读语言（仅影响本页，不改界面语言）：|Reading language (this page only): |このページの表示言語（UI設定は変更しません）：')),langBtns.zh,langBtns.en,langBtns.ja)
- const mountShell=()=>{
-  bar.replaceChildren(logo(),appearance())
-  const backTarget=publicReturn||(state.user?'files':'login')
-  const backLabel=publicReturn?'返回分享页|Back to share|共有ページに戻る':back
-  shellCard.replaceChildren(bar,readLangBar,text,link(backLabel,backTarget,'outline'),footer(page==='about'||!state.user))
+ readLangBar.setAttribute('role','group')
+ readLangBar.setAttribute('aria-label',t('页内阅读语言（仅影响本页，不改界面语言）|Reading language (this page only)|このページの表示言語（UI設定は変更しません）'))
+ const backTarget=publicReturn||(state.user?'files':'login')
+ const backLabel=publicReturn?'返回分享页|Back to share|共有ページに戻る':back
+ const backLink=link(backLabel,backTarget,'outline')
+ const footerWrap=div()
+ const syncChrome=()=>{
+  document.title=`${t(pages[page]||page)} · ${brand()}`
+  logoSlot.replaceChildren(logo())
+  if(!footerWrap.contains(document.activeElement)||!footerWrap.childElementCount){
+   footerWrap.replaceChildren(footer(page==='about'||!state.user))
+  }
  }
+ shellCard.replaceChildren(bar,readLangBar,text,backLink,footerWrap)
  root.replaceChildren(h('main','center',shellCard))
- mountShell()
- void load(text,async()=>{
-  pagesMod=await lazyChunk(()=>import('./pages'))
-  if(signal.aborted)return []
-  if(!state.site?.siteName){
-   try{
-    const s=await api('/site')
-    if(signal.aborted)return []
-    state.site=s;colors();syncBrandIcons();mountShell()
-   }catch{}
-  }
+ syncChrome()
+ const loadPage=async(fromRetry=false)=>{
+  if(signal.aborted||!text.isConnected)return
+  const hadStaticPage=Boolean(pagesMod&&pageData)
+  abortInflight()
+  const mySeq=loadSeq
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
+  const onAbort=()=>ctrl.abort()
+  signal.addEventListener('abort',onAbort,{once:true})
   try{
-   const r=await api('/pages/'+page)
-   if(signal.aborted)return []
-   pageData=r;unavailable=false
-  }catch{
-   if(signal.aborted)return []
-   pageData={slug:page,published:false,operatorConfigured:false};unavailable=true
+   if(hadStaticPage&&fromRetry){
+    retrying=true;retryErr=''
+    renderLoaded(false)
+   }else{
+    chunkErr=null
+    retrying=false;retryErr=''
+    disposeHistory()
+    text.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+   }
+   if(!pagesMod){
+    try{
+     const mod=await lazyChunk(()=>import('./pages'))
+     if(signal.aborted||ctrl.signal.aborted||mySeq!==loadSeq||!text.isConnected)return
+     pagesMod=mod
+     chunkErr=null
+    }catch(e){
+     if(signal.aborted||ctrl.signal.aborted||mySeq!==loadSeq||!text.isConnected)return
+     chunkErr=e
+     renderChunkFailure(fromRetry)
+     return
+    }
+   }
+   if(!state.site?.siteName){
+    try{
+     const s=await api('/site','GET',undefined,ctrl.signal)
+     if(signal.aborted||ctrl.signal.aborted||mySeq!==loadSeq||!text.isConnected)return
+     if(s&&typeof s==='object'&&!Array.isArray(s)){
+      state.site=s;colors();syncBrandIcons();syncChrome()
+     }
+    }catch{}
+   }
+   try{
+    const r=await api('/pages/'+page,'GET',undefined,ctrl.signal)
+    if(signal.aborted||ctrl.signal.aborted||mySeq!==loadSeq||!text.isConnected)return
+    if(!r||typeof r!=='object'||Array.isArray(r))throw new TypeError('invalid page response')
+    pageData=r;unavailable=false;retrying=false;retryErr=''
+    renderLoaded(true)
+    if(fromRetry&&canFocusIn(text))text.focus({preventScroll:true})
+   }catch(e){
+    if(signal.aborted||ctrl.signal.aborted||mySeq!==loadSeq||!text.isConnected||(e instanceof DOMException&&e.name==='AbortError'))return
+    retrying=false
+    retryErr=fromRetry?message(e):''
+    pageData={slug:page,published:false,operatorConfigured:false};unavailable=true
+    renderLoaded(true)
+    if(fromRetry&&canFocusIn(text)){
+     text.querySelector<HTMLElement>('[data-page-retry="1"]')?.focus({preventScroll:true})
+    }
+   }
+  }finally{
+   signal.removeEventListener('abort',onAbort)
+   if(reqCtrl===ctrl)reqCtrl=null
   }
-  return [renderPage()]
- })
+ }
+ void loadPage(false)
  return
  }
  if(!ready){

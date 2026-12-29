@@ -5352,7 +5352,7 @@ function publishing(signal?:AbortSignal){
       const v=Number(item.version||0)
       const eff=item.effectiveAt?date(String(item.effectiveAt)):''
       const by=item.publishedByName?` · ${String(item.publishedByName)}`:''
-      const viewBtn=btn('查看版本|View version|表示',()=>openPageVersionModal(slug,v,previewLang,viewBtn),'outline')
+      const viewBtn=btn('查看版本|View version|表示',()=>openPageVersionModal(slug,v,previewLang,viewBtn,reqSignal),'outline')
       viewBtn.setAttribute('aria-label',`${t('查看版本|View version|表示')}：v${v}`)
       return h('div','row legalHistoryItem',
        h('strong','',`v${v}`),
