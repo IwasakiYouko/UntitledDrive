@@ -629,15 +629,98 @@ export function mount(root:HTMLElement){
  }
  state.refresh=route
  window.addEventListener('themechange',colors)
- const expired=()=>{if(state.user){
- reconciledUploadUid=''
- notifSync.stop()
- ctrl.abort()
- stopMiniPlayers()
- document.querySelectorAll('.player,.tasks,.toast').forEach(el=>el.remove())
- state.user=undefined;clearVerifyReturn()
- try{sessionStorage.removeItem('drive.notice')}catch{}
- syncTheme();ready=false;route()
+ const clearSessionAndGoLogin=(preserveRoute=false)=>{
+  if(preserveRoute){
+   const curRoute=location.hash.replace(/^#\/?/,'')
+   if(curRoute&&!/^(login|register|forgot|code|reset|setup|oauth-welcome)/.test(curRoute))savePostLogin(curRoute)
+  }
+  reconciledUploadUid=''
+  notifSync.stop()
+  ctrl.abort()
+  stopMiniPlayers()
+  document.querySelectorAll('.player,.tasks,.toast').forEach(el=>el.remove())
+  state.user=undefined;clearVerifyReturn()
+  try{sessionStorage.removeItem('drive.notice')}catch{}
+  syncTheme();ready=false;route()
+ }
+ let idleReloginOpen=false
+ const openAdminIdleRelogin=async(idleMins?:number)=>{
+  if(idleReloginOpen||!state.user)return
+  idleReloginOpen=true
+  const prevUser=state.user
+  const prevUid=prevUser.id
+  const mins=typeof idleMins==='number'&&idleMins>0?Math.trunc(idleMins):(typeof prevUser.adminIdleMinutes==='number'&&prevUser.adminIdleMinutes>0?Math.trunc(prevUser.adminIdleMinutes):30)
+  notifSync.stop()
+  try{
+   const authMod=await lazyChunk(()=>import('./auth'))
+   let resumed=false
+   const l=lang()
+   const descText=l==='en'
+    ?`Your admin session expired after ${mins} minutes of inactivity. Sign in here to stay on this page with unsaved settings drafts preserved.`
+    :l==='ja'
+    ?`管理セッションが ${mins} 分間の無操作により期限切れになりました。ここで再ログインすると、未保存の設定内容を保持したまま現在のページを続行できます。`
+    :`后台会话已空闲超过 ${mins} 分钟而过期。在此重新登录可留在当前页面并保留未保存的设置草稿。`
+   const box=div()
+   const userInput=input('username','text',prevUser.username)
+   userInput.autocomplete='username'
+   let dlg:HTMLDialogElement|null=null
+   const completeRelogin=async(data:Data)=>{
+    if(data?.challengeId){
+     const codeInput=input('code')
+     codeInput.autocomplete='one-time-code'
+     box.replaceChildren(
+      h('p','envNotice wrap',t('请输入二次验证码以完成重新登录。|Enter your two-step verification code to finish signing in.|二段階認証コードを入力して再ログインを完了してください。')),
+      form('确认登录|Verify & sign in|認証してログイン',async v=>{
+       await post('/login/totp',{...v,challengeId:data.challengeId})
+       await completeRelogin({})
+      },field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',codeInput,true))
+     )
+     codeInput.focus()
+     return
+    }
+    const fresh=await api<User>('/me')
+    resumed=true
+    state.user=fresh
+    notifSync.ensure(fresh.id,fresh.role||'user')
+    dlg?.close()
+    if(fresh.id===prevUid){
+     toast(t('已重新登录，当前页面未保存的内容已保留；请继续操作或再次点击保存。|Signed back in. Unsaved edits on this page were preserved; continue or click Save again.|再ログインしました。未保存の入力は保持されています。操作または保存を再実行してください。'))
+    }else{
+     ready=false
+     route()
+    }
+   }
+   box.append(
+    h('p','envNotice wrap',descText),
+    form('重新登录并继续|Sign in and continue|再ログインして続行',async v=>{
+     await completeRelogin(await authMod.verified('login','/login',v))
+    },
+     field('用户名或邮箱|Username or email|ユーザー名またはメール',userInput,true),
+     authMod.password(),
+     field('记住我|Remember me|ログイン状態を保持する',input('remember','checkbox',true))
+    )
+   )
+   dlg=modal(
+    '为了安全，请重新登录|For your security, please sign in again|安全のため再ログインしてください',
+    box,
+    row(btn('前往登录页|Go to sign-in page|ログイン画面へ',()=>dlg?.close(),'outline'))
+   )
+   dlg.addEventListener('close',()=>{
+    idleReloginOpen=false
+    if(!resumed)clearSessionAndGoLogin(true)
+   },{once:true})
+  }catch{
+   idleReloginOpen=false
+   clearSessionAndGoLogin(true)
+  }
+ }
+ const expired=(ev:Event)=>{if(state.user){
+  const detail=(ev as CustomEvent<{code?:string;idleMinutes?:number}>)?.detail
+  if(detail?.code==='admin_idle_expired'){
+   void openAdminIdleRelogin(detail.idleMinutes)
+   return
+  }
+  clearSessionAndGoLogin(false)
  }}
  const online=()=>toast(t(navigator.onLine?'已连接|Online|オンライン':'网络已断开|Offline|オフライン'))
  const onReauth=()=>{void lazyChunk(()=>import('./personal')).then(m=>m.reauth()).catch(fail)}

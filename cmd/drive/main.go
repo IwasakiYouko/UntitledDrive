@@ -372,7 +372,9 @@ type request struct {
 	r                                  *http.Request
 	w                                  http.ResponseWriter
 	uid, sid, role, path, method, link, linkOwner string
-	data                               M
+	idleExpired                                   bool
+	idleMinutes                                   int64
+	data                                          M
 	status                             int
 	after                              func()
 	rollback                           []func()
@@ -439,6 +441,9 @@ func serve(w http.ResponseWriter, r *http.Request) {
 				p = problem{500, "server", "服务器错误"}
 			}
 			w.Header().Del("Set-Cookie")
+			if p.code == "admin_idle_expired" {
+				c.set("drive", "", -1)
+			}
 			w.Header().Del("Upload-Offset")
 			w.Header().Del("Upload-Length")
 			w.Header().Del("Upload-Expires")
@@ -601,6 +606,9 @@ func (c *request) route() any {
 		return c.public(p)
 	}
 	if c.uid == "" {
+		if c.idleExpired {
+			failExtra(401, "admin_idle_expired", "后台会话因长时间未操作已过期，为了安全，请重新登录", M{"idleMinutes": c.idleMinutes})
+		}
 		fail(401, "unauthorized", "请先登录")
 	}
 	if c.isTotpSetupRestricted() {
@@ -643,9 +651,29 @@ func (c *request) route() any {
 
 func (c *request) session() {
 	if s := c.cookie("drive"); s != "" && c.path != "/auth/apple/notifications" {
-		m := c.one("update sessions s set seen=now() from users u where s.uid=u.id and u.status='active' and s.digest=$1 and expires>now() and (u.role='user' or seen>now()-make_interval(mins=> (select (vals->>'adminIdle')::int from settings where section='auth'))) returning s.uid,s.id,u.role", digest(s))
+		dg := digest(s)
+		m := c.one("update sessions s set seen=now() from users u where s.uid=u.id and u.status='active' and s.digest=$1 and expires>now() and (u.role='user' or seen>now()-make_interval(mins=> (select (vals->>'adminIdle')::int from settings where section='auth'))) returning s.uid,s.id,u.role", dg)
 		c.uid = m.s("uid")
 		c.sid = m.s("id")
 		c.role = m.s("role")
+		if c.uid == "" {
+			expired := c.one(`select s.id,(select (vals->>'adminIdle')::int from settings where section='auth') "idleMins"
+				from sessions s join users u on u.id=s.uid
+				where u.status='active' and u.role<>'user' and s.digest=$1 and s.expires>now()
+				and s.seen<=now()-make_interval(mins=> (select (vals->>'adminIdle')::int from settings where section='auth'))`, dg)
+			if expired != nil {
+				c.idleExpired = true
+				c.idleMinutes = expired.n("idleMins")
+				expiredID := expired.s("id")
+				c.onExit = append(c.onExit, func() {
+					defer func() { _ = recover() }()
+					d := connect()
+					defer d.close()
+					d.rows("BEGIN")
+					d.rows("delete from sessions where id=$1", expiredID)
+					d.rows("COMMIT")
+				})
+			}
+		}
 	}
 }

@@ -1343,6 +1343,9 @@ func (c *request) auth() any {
 		u["recoveryCodesRemaining"] = c.recoveryCodesRemaining(c.uid)
 		u["totpRequired"] = c.db.userTotpPolicyRequired(u.s("role"))
 		u["totpSetupRequired"] = c.isTotpSetupRestricted()
+		if u.s("role") != "user" {
+			u["adminIdleMinutes"] = c.settings("auth").n("adminIdle")
+		}
 		return sanitizeSelfUser(u)
 	case "GET /me/avatar":
 		return c.getUserAvatar(c.uid)
