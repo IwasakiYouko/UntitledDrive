@@ -755,7 +755,9 @@ export function facts(data:Data):HTMLElement{
        ?(v===0?t('关闭（仅按保留版本数）|Off (count limit only)|無効（バージョン数上限のみ）'):(lang()==='en'?`${v} day(s)`:lang()==='ja'?`${v} 日`:`${v} 天`))
        :k==='refererWhitelist'&&Array.isArray(v)
         ?(v.length?v.map(String).join(', '):t('不限（留空）|Empty (not restricted)|未設定（制限なし）'))
-        :null
+        :k==='budget'&&typeof v==='number'&&v===0&&typeof data.driver==='string'
+         ?(data.driver==='local'?t('不限预算（0 B）|No budget limit (0 B)|予算上限なし（0 B）'):t('未知|Unknown|不明'))
+         :null
  const value=fmtVal!==null?h('span','wrap',fmtVal):typeof v==='object'?facts(v):h('span','wrap',['role','status','kind','action','region','effectiveStatus','unavailableReason','suspendedReason','capacitySource','mountStatus','writeProbe','storage','memorySource','trustedProxyScope','sourceState','retryBlockedReason','weightMode','announcementLevel','announcementScope'].includes(k)?statusName(String(v)):typeof v==='boolean'?t(v?'是|Yes|はい':'否|No|いいえ'):/(At$|^verified$|^created$|^updated$|^expires$|^announcementStart$|^announcementEnd$)/.test(k)?date(v):/^(quota|defaultQuota|cacheBytes|used|size|trash|versions|budget|free|heap|total|bytes|currentMonthBytes|reserved|uploadReserved|copyReserved|deadBytes|physicalFree|writable|budgetRemaining|knownWritable|knownPhysicalFree|fsWritable|unwrittenReserved|remainingBytes|reservedBytes|totalBytes|memoryTotal|memoryAvailable|effectiveWeightBytes)$/.test(k)&&typeof v==='number'?size(v):String(v))
  box.append(row(h('small','muted',t(labels[k]||k)),value))
  };return box

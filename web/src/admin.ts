@@ -259,7 +259,8 @@ function createByteControl(opts:ByteControlOpts){
 }
 const edit='编辑|Edit|編集',add='添加|Add|追加',disabled='服务器尚未启用此功能|Unavailable on this server|このサーバーでは利用できません'
 const unknownCap='未知|Unknown|不明'
-const finiteNonNeg=(n:unknown):n is number=>typeof n==='number'&&Number.isFinite(n)&&n>=0
+const finiteNonNeg=(n:unknown):n is number=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=0
+const isPlainObj=(v:unknown):v is Data=>Boolean(v)&&typeof v==='object'&&!Array.isArray(v)
 const capSize=(n:unknown)=>finiteNonNeg(n)?size(n):t(unknownCap)
 const poolUsedLabel='文件与副本已用|Files & copies used|ファイル・コピー使用量'
 const poolReservedLabel='池级写入预占|Pool write reserved|プール書き込み予約'
@@ -286,10 +287,10 @@ function formatPoolBudgetPart(p:Data,inline=false):string{
    ?` · ${t(labels.budget)} ${size(p.budget)} · ${t(labels.budgetRemaining)} ${capSize(p.budgetRemaining)}`
    :` · ${t(labels.budget)}：${size(p.budget)} · ${t(labels.budgetRemaining)}：${capSize(p.budgetRemaining)}`
  }
- if(p.driver&&p.driver!=='local'){
+ if(p.driver!=='local'){
   return inline?` · ${t(labels.budget)} ${t(unknownCap)}`:` · ${t(labels.budget)}：${t(unknownCap)}`
  }
- return inline?'':t('（不限预算）| (No budget limit)|（予算上限なし）')
+ return t('（不限预算）| (No budget limit)|（予算上限なし）')
 }
 function poolEffectiveStatus(p:Data):string{
  const rawSt=String(p.effectiveStatus||p.status||'').trim()
@@ -303,7 +304,8 @@ function poolBadge(p:Data){
  return h('span',cls,prefix+statusName(st))
 }
 function formatPoolWritable(p:Data):string{
- if(p.canWrite===false){
+ const st=poolEffectiveStatus(p)
+ if(p.canWrite===false||(st!=='active'&&st!=='unknown')){
   return finiteNonNeg(p.writable)
    ?size(p.writable)+t('（不可写）| (Not writable)|（書き込み不可）')
    :t('不可写|Not writable|書き込み不可')
@@ -1023,9 +1025,21 @@ function showRetireBlockedModal(pool:Data,retire:Data){
  dlg.append(row(refreshBtn,closeBtn))
  return dlg
 }
+function poolSummaryUnavailableCard(){
+ const p=h('p','envNotice wrap',t('存储池容量汇总暂不可用（缺少或格式异常的汇总字段），各存储池信息仍按实际字段展示。|Pool capacity summary is unavailable (missing or malformed summary field); individual pools are still shown as reported.|プール容量サマリーが取得できません（サマリー欠落または形式不正）。各プールは取得済みフィールドのまま表示しています。'))
+ p.setAttribute('role','status')
+ return card(h('strong','',t(labels.poolSummary)),p)
+}
+function badPoolsNoticeEl(){
+ const el=h('p','envNotice wrap',t('部分存储池记录格式异常，已跳过异常项；其余正常存储池已如实展示。|Some storage pool records were malformed and skipped; remaining pools are shown accurately.|一部のストレージプール記録の形式が不正なため省略しました。残りのプールはそのまま表示しています。'))
+ el.setAttribute('role','status')
+ return el
+}
 function poolSummaryCard(summary:Data){
  const hasGroups=Array.isArray(summary.capacityGroups)
- const groups:Data[]=hasGroups?summary.capacityGroups:[]
+ const rawGroups:unknown[]=hasGroups?summary.capacityGroups:[]
+ const groups:Data[]=rawGroups.filter(isPlainObj)
+ const badGroupCount=rawGroups.length-groups.length
  const unk=finiteNonNeg(summary.unknownCapacityPools)?summary.unknownCapacityPools:0
  const hasTotalPools=finiteNonNeg(summary.totalPools)
  const hasWritablePools=finiteNonNeg(summary.writablePools)
@@ -1050,7 +1064,7 @@ function poolSummaryCard(summary:Data){
    const shared=Array.isArray(g.poolIds)&&g.poolIds.length>1
    const isBulk=Boolean(bulkGrp)&&String(g.id)===bulkGrp
    kids.push(row(
-    h('strong','wrap',String(g.id)),
+    h('strong','wrap',String(g.id||t(unknownCap))),
     h('span','wrap',names.join(' / ')),
     isBulk&&h('span','stateTag warn poolTag','◫ '+t('默认存储根容量组|BULK_DIR group|BULK_DIRグループ')),
     shared&&h('span','stateTag warn poolTag','≡ '+t('共用容量组（不重复累计）|Shared capacity group (counted once)|共有容量グループ（重複計上なし）')),
@@ -1060,8 +1074,13 @@ function poolSummaryCard(summary:Data){
   kids.push(hint('容量组按内核文件系统设备号（st.Dev）去重，仅反映挂载的文件系统边界，不代表已实测物理单盘隔离。|Capacity groups deduplicate by kernel st.Dev; they reflect mounted filesystem boundaries and do not by themselves prove separate physical hard drives.|容量グループはカーネルの st.Dev で重複排除されます。マウントされたファイルシステム境界を示すものであり、物理HDDの独立性そのものを証明するものではありません。'))
  }else if(!hasGroups){
   kids.push(hint('物理容量组信息暂不可用（未知），未计入已核实合计。|Physical capacity group information is unavailable (unknown) and excluded from verified totals.|物理容量グループの情報が取得できません（不明）。検証済み合計には含めていません。'))
- }else{
+ }else if(badGroupCount===0){
   kids.push(hint('尚无已核实物理文件系统的存储池。|No storage pools with verified physical filesystem capacity.|物理ファイルシステムを検証できたストレージプールはありません。'))
+ }
+ if(badGroupCount>0){
+  const badGrpNote=h('p','envNotice wrap',t('部分容量组记录格式异常，已跳过异常条目；其余有效容量组已如实展示。|Some capacity group records were malformed and skipped; remaining valid groups are shown accurately.|一部の容量グループ記録の形式が不正なため省略しました。残りの有効なグループはそのまま表示しています。'))
+  badGrpNote.setAttribute('role','status')
+  kids.push(badGrpNote)
  }
  if(summary.hasUnknownCapacity===true||unk>0){
   kids.push(hint(
@@ -1987,7 +2006,7 @@ function formatPoolWeightText(p:Data){
  const wm=p.weightMode==='manual'?'manual':'auto'
  const num=Math.max(1,Number(p.weight||1))
  if(wm==='manual')return `${t(labels.weight)}：${t('手动|Manual|手動')} ${num}`
- if(typeof p.effectiveWeightBytes==='number'&&p.effectiveWeightBytes>0){
+ if(typeof p.effectiveWeightBytes==='number'&&Number.isSafeInteger(p.effectiveWeightBytes)&&p.effectiveWeightBytes>0){
   return `${t(labels.weight)}：${t('自动（按当前可写 %s；回退备用值 %n）|Auto (writable %s; fallback %n)|自動（書き込み可能 %s・予備値 %n）').replace('%s',size(p.effectiveWeightBytes)).replace('%n',String(num))}`
  }
  if(p.canWrite===true&&p.writable==null){
@@ -3942,8 +3961,8 @@ async function editPool(p?:Data,signal?:AbortSignal){
  }
  const capSummaryParts=[
   t(labels.writable)+'：'+formatPoolWritable(p),
-  t(poolUsedLabel)+'：'+capSize(p.used),
-  finiteNonNeg(p.budget)&&p.budget>0?t(labels.budgetRemaining)+'：'+capSize(p.budgetRemaining):(!finiteNonNeg(p.budget)?t(labels.budget)+'：'+t(unknownCap):''),
+  t(labels.physicalFree)+'：'+capSize(p.physicalFree),
+  t(poolUsedLabel)+'：'+capSize(p.used)+formatPoolBudgetPart(p),
   finiteNonNeg(p.deadBytes)&&p.deadBytes>0?t(labels.deadBytes)+'：'+size(p.deadBytes):'',
   finiteNonNeg(p.reserved)&&p.reserved>0?formatPoolReservedFact(p):''
  ].filter(Boolean)
@@ -4495,7 +4514,9 @@ function records(key:string,signal?:AbortSignal){
  }else if(key==='links'){
   payload=await api(path,'GET',undefined,signal)
  }
- const rows:Data[]=(key==='pools'||key==='links')?(Array.isArray(payload?.items)?payload.items:[]):await list(path,signal)
+ const rawRows:unknown[]=(key==='pools'||key==='links')?(Array.isArray(payload?.items)?payload.items:[]):await list(path,signal)
+ const rows:Data[]=key==='pools'?rawRows.filter(isPlainObj):(rawRows as Data[])
+ const badPoolRowsCount=key==='pools'?rawRows.length-rows.length:0
  if(signal?.aborted)return []
  const activePoolJobs=poolJobs.filter(j=>(j.kind==='migrate'||j.kind==='replicate')&&!['done','cancelled'].includes(String(j.status||'')))
  const table=div(),filter=input('q','search')
@@ -4686,7 +4707,7 @@ function records(key:string,signal?:AbortSignal){
      const optMap=Object.fromEntries(targets.map(x=>{
       const capNote=isFullLocalMigrateCandidate(x)
        ?statusName(String(x.unavailableReason||x.effectiveStatus))+' · '+t('是否可复用已有副本由服务端核验|Server verifies retained-copy reuse|既存コピーの再利用可否はサーバーで確認')
-       :(typeof x.writable==='number'?t(labels.writable)+' '+size(x.writable):t(labels.budgetRemaining)+' '+capSize(x.budgetRemaining)+' · '+t('物理剩余未知|physical free unknown|物理空き不明'))
+       :t(labels.writable)+' '+formatPoolWritable(x)
       return [x.id,String(x.name||x.id)+' · '+capNote]
      }))
      const dialog=modal(label,hint(poolLabel),hint(guide),fullLocalNote,topErrorForm(op==='migrate'?'提交迁移任务|Queue migration|移行をキューに追加':'提交复制任务|Queue replication|複製をキューに追加',async v=>{
@@ -4754,7 +4775,7 @@ function records(key:string,signal?:AbortSignal){
  const tag=key==='users'?h('span','stateTag','▸ '+t('当前项|Current|選択中')):null
  if(tag)tag.hidden=!isCurrentUser
  const poolHead=key==='pools'?row(
-  h('strong','wrap',String(r.name||r.id)),
+  h('strong','wrap',String(r.name||r.id||t(unknownCap))),
   poolBadge(r),
   poolMountBadge(r),
   poolSentinelBadge(r),
@@ -4840,7 +4861,7 @@ function records(key:string,signal?:AbortSignal){
  }
  table.append(cardEl)
  }
- if(!table.children.length)table.append(hint(empty))
+ if(!table.children.length&&!(key==='pools'&&badPoolRowsCount>0&&!filter.value.trim()))table.append(hint(empty))
  if(key==='users'&&activeAdminUserId&&!document.querySelector('dialog')&&document.activeElement===document.body){
   for(const el of table.children){
    if(el instanceof HTMLElement&&el.dataset.userId===activeAdminUserId){
@@ -4883,7 +4904,12 @@ function records(key:string,signal?:AbortSignal){
   el.setAttribute('role','alert')
   return el
  })():null
- return [key==='pools'&&payload?.summary&&typeof payload.summary==='object'?poolSummaryCard(payload.summary):null,poolJobsNotice,key==='links'&&payload?.trafficSummary?linkTrafficCard(payload.trafficSummary):null,filterCtrl,table]
+ const rawPoolSummary=payload?.summary
+ const poolSummaryEl=key==='pools'
+  ?(isPlainObj(rawPoolSummary)?poolSummaryCard(rawPoolSummary):poolSummaryUnavailableCard())
+  :null
+ const badPoolsNotice=key==='pools'&&badPoolRowsCount>0?badPoolsNoticeEl():null
+ return [poolSummaryEl,badPoolsNotice,poolJobsNotice,key==='links'&&payload?.trafficSummary?linkTrafficCard(payload.trafficSummary):null,filterCtrl,table]
  },signal)
  return div(ops,box)
 }
@@ -6507,8 +6533,8 @@ export function admin(key:string,signal?:AbortSignal){
    if(k==='lastBackup'){
     return lastBackupCard(v,data)
    }
-   if(k==='poolSummary'&&v&&typeof v==='object'){
-    return poolSummaryCard(v as Data)
+   if(k==='poolSummary'){
+    return isPlainObj(v)?poolSummaryCard(v):poolSummaryUnavailableCard()
    }
    if(k==='jobSummary'&&v&&typeof v==='object'){
     return jobQueueCard(v as Data)
@@ -6516,15 +6542,24 @@ export function admin(key:string,signal?:AbortSignal){
    if(k==='risk'&&v&&typeof v==='object'){
     return securityEventsCard(v as Data)
    }
-   if(k==='pools'&&Array.isArray(v)){
+   if(k==='pools'){
+    if(!Array.isArray(v)){
+     const miss=h('p','envNotice wrap',t('存储池列表暂不可用（返回格式异常），请刷新核实。|Storage pools list is unavailable (malformed response); refresh to verify.|ストレージプール一覧が取得できません（応答形式不正）。更新して確認してください。'))
+     miss.setAttribute('role','status')
+     return card(hint(adminPages.pools),miss)
+    }
+    const validPools=v.filter(isPlainObj)
+    const badDashNote=v.length-validPools.length>0?badPoolsNoticeEl():null
     return card(
      hint(adminPages.pools),
-     ...(v.length?(v as Data[]).map(p=>row(
-      h('strong','wrap',String(p.name||p.id)),
+     badDashNote,
+     ...(validPools.length?validPools.map(p=>row(
+      h('strong','wrap',String(p.name||p.id||t(unknownCap))),
+      p.id?h('code','muted',String(p.id)):null,
       poolBadge(p),
       poolMountBadge(p),
-      hint((p.unavailableReason&&p.unavailableReason!==p.effectiveStatus?statusName(String(p.unavailableReason))+' · ':'')+t(labels.writable)+' '+formatPoolWritable(p)+' · '+t(poolUsedLabel)+' '+capSize(p.used)+formatPoolBudgetPart(p,true)+(finiteNonNeg(p.deadBytes)&&p.deadBytes>0?' · '+t(labels.deadBytes)+' '+size(p.deadBytes):'')+(finiteNonNeg(p.reserved)&&p.reserved>0?' · '+formatPoolReservedFact(p):''))
-     )):[hint(empty)])
+      hint((p.unavailableReason&&p.unavailableReason!==p.effectiveStatus?statusName(String(p.unavailableReason))+' · ':'')+t(labels.writable)+' '+formatPoolWritable(p)+' · '+t(labels.physicalFree)+' '+capSize(p.physicalFree)+' · '+t(poolUsedLabel)+' '+capSize(p.used)+formatPoolBudgetPart(p,true)+(finiteNonNeg(p.deadBytes)&&p.deadBytes>0?' · '+t(labels.deadBytes)+' '+size(p.deadBytes):'')+(finiteNonNeg(p.reserved)&&p.reserved>0?' · '+formatPoolReservedFact(p):''))
+     )):[badDashNote?null:hint(empty)])
     )
    }
    return card(hint(adminPages[k]||labels[k]||k),typeof v==='object'&&v?facts(v):h('h2','wrap',['free','used','heap','memoryTotal','memoryAvailable'].includes(k)?size(v):typeof v==='boolean'?t(v?'开启|Enabled|有効':'关闭|Off|無効'):v==null?'—':String(v)))
@@ -6565,7 +6600,7 @@ export function admin(key:string,signal?:AbortSignal){
     if(signal?.aborted||ctrl.signal.aborted||mySeq!==dashSeq)return
     const bs=(data.backupStatus&&typeof data.backupStatus==='object'?data.backupStatus:null) as Data|null
     const proxyWarn=readProxyWarn()
-    const poolList:Data[]=Array.isArray(data.pools)?data.pools:[]
+    const poolList:Data[]=Array.isArray(data.pools)?data.pools.filter(isPlainObj):[]
     const failedOver24hTotal=typeof data.poolSummary?.failedTransfersOver24h==='number'?Number(data.poolSummary.failedTransfersOver24h):poolList.reduce((acc,p)=>acc+Number(p.failedOver24h||0),0)
     const oldestFailedTransferAt=String(data.poolSummary?.oldestFailedTransferAt||'')||(()=>{
      let best=''
