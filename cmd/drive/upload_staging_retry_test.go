@@ -3154,3 +3154,179 @@ func TestShareeBatchRestoreFallbackReDeleteAndStaleGuard(t *testing.T) {
 		t.Fatalf("normal trash restore of f3 expected fallback to TeamBatchTrash, got %v", nf3Res)
 	}
 }
+
+type countingReadAtBlobReader struct {
+	blobReader
+	readAtBytes int64
+}
+
+func (c *countingReadAtBlobReader) ReadAt(p []byte, off int64) (int, error) {
+	n, err := c.blobReader.ReadAt(p, off)
+	c.readAtBytes += int64(n)
+	return n, err
+}
+
+type shortReadAtBlobReader struct {
+	blobReader
+}
+
+func (s *shortReadAtBlobReader) ReadAt(p []byte, off int64) (int, error) {
+	if len(p) <= 1 {
+		return 0, io.EOF
+	}
+	n, _ := s.blobReader.ReadAt(p[:len(p)/2], off)
+	return n, io.EOF
+}
+
+type failReadAtBlobReader struct {
+	blobReader
+	err error
+}
+
+func (f *failReadAtBlobReader) ReadAt(_ []byte, _ int64) (int, error) {
+	return 0, f.err
+}
+
+func TestArchiveListingReadInterruptionEmptyZipAndNoFullRead(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	cookie := seedUserSession(d, "arch-u", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	upload := func(name string, data []byte) string {
+		t.Helper()
+		buf, ct := multipartBody(t, "", name, data)
+		rec := callDrive("POST", "/api/v1/files", cookie, buf, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	mkLink := func(fid string) string {
+		t.Helper()
+		rec := callDrive("POST", "/api/v1/links", cookie, strings.NewReader(jsonStr(M{"fileId": fid})), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("create link %s: %d %s", fid, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("token")
+	}
+
+	// 1. Legitimate empty ZIP (22-byte EOCD, 0 entries).
+	var emptyBuf bytes.Buffer
+	ew := zip.NewWriter(&emptyBuf)
+	if err := ew.Close(); err != nil {
+		t.Fatalf("close empty zip: %v", err)
+	}
+	emptyID := upload("empty.zip", emptyBuf.Bytes())
+	emptyTok := mkLink(emptyID)
+
+	// 2. Large valid ZIP with 64 KiB Store payload so listing entries must read only EOCD + Central Directory, never full payload.
+	var bigBuf bytes.Buffer
+	bw := zip.NewWriter(&bigBuf)
+	hdr := &zip.FileHeader{Name: "docs/big-payload.bin", Method: zip.Store}
+	hdr.SetMode(0644)
+	w, err := bw.CreateHeader(hdr)
+	if err != nil {
+		t.Fatalf("create big zip entry: %v", err)
+	}
+	bigPayload := make([]byte, 65536)
+	for i := range bigPayload {
+		bigPayload[i] = byte((i*31 + 7) & 0xff)
+	}
+	if _, err := w.Write(bigPayload); err != nil {
+		t.Fatalf("write big zip entry: %v", err)
+	}
+	if err := bw.Close(); err != nil {
+		t.Fatalf("close big zip: %v", err)
+	}
+	bigID := upload("big.zip", bigBuf.Bytes())
+	bigTok := mkLink(bigID)
+
+	// 3. Genuine invalid / non-ZIP file.
+	badID := upload("not-a-zip.zip", []byte("plain text that is definitely not a zip archive"))
+	badTok := mkLink(badID)
+
+	origHook := afterFileStreamOpen
+	t.Cleanup(func() { afterFileStreamOpen = origHook })
+
+	// Legitimate empty ZIP returns 200 items:[] on both in-site and public endpoints.
+	for _, tc := range []struct {
+		label, path, ck string
+	}{
+		{"in-site empty zip", "/api/v1/files/" + emptyID + "/archive", cookie},
+		{"public empty zip", "/api/v1/public/" + emptyTok + "/archive", ""},
+	} {
+		rec := callDrive("GET", tc.path, tc.ck, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("%s expected 200, got %d %s", tc.label, rec.Code, rec.Body.String())
+		}
+		items, ok := decodeJSON(t, rec)["items"].([]any)
+		if !ok || len(items) != 0 {
+			t.Fatalf("%s expected empty items array, got %s", tc.label, rec.Body.String())
+		}
+	}
+
+	// Listing big.zip reads ONLY EOCD + Central Directory (far below 64 KiB payload) on both in-site and public.
+	for _, tc := range []struct {
+		label, path, ck string
+	}{
+		{"in-site big zip listing", "/api/v1/files/" + bigID + "/archive", cookie},
+		{"public big zip listing", "/api/v1/public/" + bigTok + "/archive", ""},
+	} {
+		var counter *countingReadAtBlobReader
+		afterFileStreamOpen = func(fid string, src blobReader) blobReader {
+			if fid == bigID {
+				counter = &countingReadAtBlobReader{blobReader: src}
+				return counter
+			}
+			return src
+		}
+		rec := callDrive("GET", tc.path, tc.ck, nil, nil)
+		afterFileStreamOpen = nil
+		if rec.Code != 200 {
+			t.Fatalf("%s expected 200, got %d %s", tc.label, rec.Code, rec.Body.String())
+		}
+		items := decodeJSON(t, rec)["items"].([]any)
+		if len(items) != 1 || M(items[0].(map[string]any)).s("name") != "docs/big-payload.bin" {
+			t.Fatalf("%s unexpected items: %v", tc.label, items)
+		}
+		if counter == nil || counter.readAtBytes == 0 || counter.readAtBytes >= int64(len(bigPayload)) {
+			t.Fatalf("%s must not read full 64 KiB file to list directory (readAtBytes=%+v)", tc.label, counter)
+		}
+	}
+
+	// Storage short read & ReadAt I/O error return 503 archive_read_interrupted (NEVER 200 empty or 400 invalid) on both in-site and public.
+	for _, tc := range []struct {
+		label, path, ck string
+		wrap            func(blobReader) blobReader
+	}{
+		{"in-site short ReadAt", "/api/v1/files/" + bigID + "/archive", cookie, func(s blobReader) blobReader { return &shortReadAtBlobReader{blobReader: s} }},
+		{"public short ReadAt", "/api/v1/public/" + bigTok + "/archive", "", func(s blobReader) blobReader { return &shortReadAtBlobReader{blobReader: s} }},
+		{"in-site ReadAt EIO", "/api/v1/files/" + bigID + "/archive", cookie, func(s blobReader) blobReader { return &failReadAtBlobReader{blobReader: s, err: errors.New("injected disk EIO")} }},
+		{"public ReadAt EIO", "/api/v1/public/" + bigTok + "/archive", "", func(s blobReader) blobReader { return &failReadAtBlobReader{blobReader: s, err: errors.New("injected disk EIO")} }},
+	} {
+		afterFileStreamOpen = func(fid string, src blobReader) blobReader {
+			if fid == bigID {
+				return tc.wrap(src)
+			}
+			return src
+		}
+		rec := callDrive("GET", tc.path, tc.ck, nil, nil)
+		afterFileStreamOpen = nil
+		if rec.Code != 503 || decodeJSON(t, rec).s("code") != "archive_read_interrupted" {
+			t.Fatalf("%s expected 503 archive_read_interrupted, got %d %s", tc.label, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Genuine non-ZIP file returns 400 invalid_archive on both in-site and public (distinct from 503 read interruption & 200 empty).
+	for _, tc := range []struct {
+		label, path, ck string
+	}{
+		{"in-site invalid zip", "/api/v1/files/" + badID + "/archive", cookie},
+		{"public invalid zip", "/api/v1/public/" + badTok + "/archive", ""},
+	} {
+		rec := callDrive("GET", tc.path, tc.ck, nil, nil)
+		if rec.Code != 400 || decodeJSON(t, rec).s("code") != "invalid_archive" {
+			t.Fatalf("%s expected 400 invalid_archive, got %d %s", tc.label, rec.Code, rec.Body.String())
+		}
+	}
+}

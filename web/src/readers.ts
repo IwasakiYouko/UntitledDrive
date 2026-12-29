@@ -497,15 +497,22 @@ export function archiveView(body:HTMLElement,src:(action:string)=>string,opts?:A
  try{
   r=await api<{items?:Array<{name:string;size:number;modifiedAt?:string}>}>(src('archive').slice(base.length),'GET',undefined,ctrl.signal)
  }catch(e){
+  if(ctrl.signal.aborted)return []
   if(opts?.isPublic&&e instanceof ApiError&&e.code==='password_required'){
    const st=h('div','mediaStatus stack',h('p','wrap',message(e)),h('div','row mediaActions',btn('重新验证分享密码|Unlock link again|パスワードを再入力',()=>{dialog?.close();opts.onAuthLost?.()},'outline')))
    st.setAttribute('role','alert')
    return [st]
   }
+  if(!(e instanceof ApiError)||(e.status===502||e.status===504)){
+   throw new ApiError(503,{code:'archive_read_interrupted',message:''})
+  }
   throw e
  }
  if(ctrl.signal.aborted)return []
- const entries=Array.isArray(r.items)?r.items:[]
+ if(!r||!Array.isArray(r.items)){
+  throw new ApiError(503,{code:'archive_read_interrupted',message:''})
+ }
+ const entries=r.items
  const box=div(),path=row(),filter=input('entry','search')
  path.classList.add('archivePath')
  filter.placeholder=t('查找压缩包内的文件|Search archive|アーカイブを検索')
@@ -558,7 +565,14 @@ export function archiveView(body:HTMLElement,src:(action:string)=>string,opts?:A
   return b
  })
  box.replaceChildren(...folderBtns,...items)
- if(!box.childElementCount)box.append(hint(empty))
+ if(!box.childElementCount){
+  const emptyText=!entries.length
+   ?'此压缩包为空，不包含可预览的文件。|This archive is empty and contains no previewable files.|このアーカイブは空で、プレビュー可能なファイルはありません。'
+   :filter.value
+    ?'未找到匹配的压缩包条目。|No matching entries found in this archive.|一致するアーカイブ項目が見つかりません。'
+    :empty
+  box.append(hint(emptyText))
+ }
  if(focusAfter==='dir'&&(!dialog||dialog.open)){
   const nextFocus=box.querySelector<HTMLElement>('button:not(:disabled)')||lastCrumb||filter
   nextFocus.focus({preventScroll:true})

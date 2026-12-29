@@ -1458,9 +1458,19 @@ func (c *request) stream(f M, op string, public bool) any {
 	}
 	if op == "archive" || c.q("entry") != "" {
 		defer src.Close()
-		z, e := zip.NewReader(src, src.Size())
-		if e != nil || len(z.File) > 10000 {
-			bad()
+		guard := &archiveReadAtGuard{r: src, size: src.Size()}
+		z, e := zip.NewReader(guard, src.Size())
+		if guard.ioErr != nil {
+			if c.r != nil && c.r.Context().Err() != nil {
+				fail(499, "cancelled", "请求已取消")
+			}
+			fail(503, "archive_read_interrupted", "读取压缩包目录时连接或存储中断，请稍后重试")
+		}
+		if e != nil {
+			fail(400, "invalid_archive", "无法解析该压缩包目录，文件可能不是有效的 ZIP 格式或已损坏")
+		}
+		if len(z.File) > 10000 {
+			fail(400, "archive_too_many_entries", "压缩包内条目超过 10,000 项，暂不支持在线预览目录")
 		}
 		items := []M{}
 		for _, a := range z.File {
@@ -1477,15 +1487,31 @@ func (c *request) stream(f M, op string, public bool) any {
 					bad()
 				}
 				r, e := a.Open()
-				must(e)
+				if e != nil {
+					if guard.ioErr != nil {
+						if c.r != nil && c.r.Context().Err() != nil {
+							fail(499, "cancelled", "请求已取消")
+						}
+						fail(503, "archive_read_interrupted", "读取压缩包条目时连接或存储中断，请稍后重试")
+					}
+					must(e)
+				}
 				defer r.Close()
 				data, e := io.ReadAll(io.LimitReader(r, (64<<20)+1))
-				must(e)
+				if e != nil {
+					if guard.ioErr != nil {
+						if c.r != nil && c.r.Context().Err() != nil {
+							fail(499, "cancelled", "请求已取消")
+						}
+						fail(503, "archive_read_interrupted", "读取压缩包条目时连接或存储中断，请稍后重试")
+					}
+					must(e)
+				}
 				if len(data) > 64<<20 || (a.CompressedSize64 > 0 && uint64(len(data)) > 1<<20 && uint64(len(data))/a.CompressedSize64 > 100) {
 					bad()
 				}
 				if uint64(len(data)) != a.UncompressedSize64 {
-					fail(503, "storage", "压缩包条目读取不完整")
+					fail(503, "archive_read_interrupted", "压缩包条目读取不完整，请稍后重试")
 				}
 				w.Header().Set("Content-Type", "application/octet-stream")
 				w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(a.Name)}))
@@ -1532,6 +1558,33 @@ func (c *request) stream(f M, op string, public bool) any {
 	}
 	return nil
 }
+type archiveReadAtGuard struct {
+	r     io.ReaderAt
+	size  int64
+	ioErr error
+}
+
+func (g *archiveReadAtGuard) ReadAt(p []byte, off int64) (int, error) {
+	n, err := g.r.ReadAt(p, off)
+	want := int64(len(p))
+	if off >= 0 && off < g.size && off+want > g.size {
+		want = g.size - off
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		if g.ioErr == nil {
+			g.ioErr = err
+		}
+		return n, err
+	}
+	if off >= 0 && off < g.size && int64(n) < want {
+		if g.ioErr == nil {
+			g.ioErr = io.ErrUnexpectedEOF
+		}
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
 func validEntry(s string) bool {
 	return s != "" && s != "." && !path.IsAbs(s) && path.Clean(s) == s && s != ".." && !strings.HasPrefix(s, "../") && !strings.Contains(s, "\\")
 }
