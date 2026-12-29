@@ -515,46 +515,110 @@ export function hardwarePanel(opts:HardwarePanelOptions){
    adminProfileActions.length?h('div','row envActions',...adminProfileActions):null
   )
 
+  const optNonNegInt=(n:unknown):number|null=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=0?n:null
+  const unknownText='未知|Unknown|不明'
   const fmtDec=(b:number)=>{
-   if(!Number.isFinite(b)||b<0)return '—'
+   if(!Number.isSafeInteger(b)||b<0)return t(unknownText)
    const u=['B','KB','MB','GB','TB']
    let v=b,i=0
    while(v>=1000&&i<u.length-1){v/=1000;i++}
    return `${i===0?Math.round(v):Number(v.toFixed(2))} ${u[i]}`
   }
-  const cu=(opts.mode==='admin'&&view.cacheUsage&&typeof view.cacheUsage==='object'?view.cacheUsage:null) as Data|null
-  const cuBuckets=(cu?.buckets&&typeof cu.buckets==='object'?cu.buckets:null) as Data|null
-  const cacheCard=cu&&cuBuckets?card(
-   row(
-    title('默认存储池衍生缓存与临时目录占用|Default pool derivative & temp cache usage|既定プールの派生・一時キャッシュ使用量'),
-    h('span','end muted',`${size(Number(cu.totalBytes||0))} / ${size(Number(cu.budget||0))}（${Number(cu.totalFiles||0)} ${t('个文件|files|件')}）`)
-   ),
-   hint('全部预览派生物与转换临时文件均位于默认存储池（BULK_DIR/default/derivatives/；按分盘部署约定应挂载于数据盘，实际物理介质请以宿主机挂载为准），不计入用户配额；各分类超过 90% 时仅淘汰本类最久未访问闲置文件至 ≤90%（上限请在「媒体与预览」调整）。|All preview derivatives and temp work files stay in the default pool (BULK_DIR/default/derivatives/, intended for the data volume by split-disk deployment convention; verify physical disk media on the host), separate from user quotas. Each category evicts only its own oldest idle files down to ≤90% when exceeding 90% (adjust caps in Media & Preview).|すべてのプレビュー派生物と一時ファイルは既定プール（BULK_DIR/default/derivatives/、分離構成の規約上はデータ用ディスクへマウント・実媒体はホストで確認）に配置されユーザー容量とは別枠です。各種別が90%超の際は当該種別の最古未使用項目のみ90%以下へ回収します（上限は「メディアとプレビュー」で変更）。'),
-   ...([
-    ['thumbnail','缩略图（.jpg，默认 30 GB）|Thumbnails (.jpg, default 30 GB)|サムネイル（.jpg・既定 30 GB）'],
-    ['office','文档预览（.pdf，默认 30 GB）|Document preview (.pdf, default 30 GB)|文書プレビュー（.pdf・既定 30 GB）'],
-    ['hls','HLS 与音视频播放（.m3u8/.ts/.mp4/.m4a，默认 100 GB）|HLS & media playback (.m3u8/.ts/.mp4/.m4a, default 100 GB)|HLS・動画再生（.m3u8/.ts/.mp4/.m4a・既定 100 GB）'],
-    ['tmp','处理临时目录 tmp/（tmp-*/.src-*，默认 50 GB）|Temp workspace tmp/ (tmp-*/.src-*, default 50 GB)|処理一時領域 tmp/（tmp-*/.src-*・既定 50 GB）']
-   ] as Array<[string,string]>).map(([k,lbl])=>{
-    const b=(cuBuckets[k]&&typeof cuBuckets[k]==='object'?cuBuckets[k]:{}) as Data
-    const usedB=Number(b.bytes||0),limB=Number(b.limit||0),trigB=Number(b.triggerBytes||0),inUseB=Number(b.inUseBytes||0)
-    const pBar=h('progress');pBar.max=limB>0?limB:1;pBar.value=limB>0?Math.min(usedB,limB):(usedB>0?1:0)
-    pBar.setAttribute('aria-label',t(lbl))
-    pBar.setAttribute('aria-valuetext',`${fmtDec(usedB)} / ${fmtDec(limB)}`)
-    const tag=b.overLimit===true
-     ?h('span','stateTag bad poolTag',t('已超上限|Over limit|上限超過'))
-     :b.overTrigger===true&&k!=='tmp'
-      ?h('span','stateTag warn poolTag',t('超过 90%|Above 90%|90%超'))
-      :null
-    return h('div','stack',
-     row(h('strong','wrap',t(lbl)),tag,h('span','end muted',`${fmtDec(usedB)} / ${fmtDec(limB)}`)),
-     pBar,
-     h('small','muted',k==='tmp'
-      ?`${Number(b.entries||0)} ${t('个临时项（不参与自动淘汰）|temp entries (never auto-evicted)|一時項目（自動回収対象外）')}`
-      :`${t('90% 触发线|90% trigger|90%しきい値')}：${fmtDec(trigB)}${inUseB>0?` · ${t('活跃受保护|Active protected|使用中保護')}：${size(inUseB)}`:''}`)
+  const fmtDecOpt=(b:number|null)=>b===null?t(unknownText):fmtDec(b)
+  const fmtBinOpt=(b:number|null)=>b===null?t(unknownText):size(b)
+  const fmtFilesOpt=(n:number|null)=>n===null?t(unknownText):`${n} ${t('个文件|files|件')}`
+  const cacheTitle='默认存储池衍生缓存与临时目录占用|Default pool derivative & temp cache usage|既定プールの派生・一時キャッシュ使用量'
+  const cacheScopeHint='全部预览派生物与转换临时文件均位于默认存储池（BULK_DIR/default/derivatives/；按分盘部署约定应挂载于数据盘，实际物理介质请以宿主机挂载为准），不计入用户配额；各分类超过 90% 时仅淘汰本类最久未访问闲置文件至 ≤90%（上限请在「媒体与预览」调整）。|All preview derivatives and temp work files stay in the default pool (BULK_DIR/default/derivatives/, intended for the data volume by split-disk deployment convention; verify physical disk media on the host), separate from user quotas. Each category evicts only its own oldest idle files down to ≤90% when exceeding 90% (adjust caps in Media & Preview).|すべてのプレビュー派生物と一時ファイルは既定プール（BULK_DIR/default/derivatives/、分離構成の規約上はデータ用ディスクへマウント・実媒体はホストで確認）に配置されユーザー容量とは別枠です。各種別が90%超の際は当該種別の最古未使用項目のみ90%以下へ回収します（上限は「メディアとプレビュー」で変更）。'
+  let cacheCard:HTMLElement|null=null
+  if(opts.mode==='admin'){
+   const rawCu=view.cacheUsage
+   if(rawCu===undefined||rawCu===null){
+    const note=h('p','envNotice wrap',t('当前未能获取默认存储池衍生缓存与临时目录占用统计（可能因存储目录不可读或暂未返回），不会按 0 显示；请稍后刷新检测核实。|Default pool derivative and temp cache usage is currently unavailable (the directory may be unreadable or omitted) and is not shown as 0. Refresh detection later to verify.|既定プールの派生・一時キャッシュ使用量は現在取得できません（0 とは表示しません）。後ほど検出を更新して確認してください。'))
+    note.setAttribute('role','status')
+    cacheCard=card(
+     row(title(cacheTitle),h('span','stateTag unknown poolTag',t('暂不可用|Unavailable|取得不可'))),
+     hint(cacheScopeHint),
+     note
     )
-   })
-  ):null
+   }else if(typeof rawCu!=='object'||Array.isArray(rawCu)){
+    const note=h('p','envNotice wrap',t('默认存储池缓存占用统计返回格式异常，已如实标示为不可用（不会按 0 显示）；请稍后刷新检测核实。|Cache usage response format is invalid and is shown as unavailable (never treated as 0). Refresh detection later to verify.|キャッシュ使用量の応答形式が不正なため取得不可として表示しています（0 とはみなしません）。後ほど検出を更新して確認してください。'))
+    note.setAttribute('role','status')
+    cacheCard=card(
+     row(title(cacheTitle),h('span','stateTag unknown poolTag',t('统计异常|Stats invalid|統計異常'))),
+     hint(cacheScopeHint),
+     note
+    )
+   }else{
+    const cu=rawCu as Data
+    const totalBytes=optNonNegInt(cu.totalBytes)
+    const budget=optNonNegInt(cu.budget)
+    const totalFiles=optNonNegInt(cu.totalFiles)
+    const rawBuckets=cu.buckets&&typeof cu.buckets==='object'&&!Array.isArray(cu.buckets)?cu.buckets as Data:null
+    const hasBuckets=Boolean(rawBuckets&&Object.keys(rawBuckets).length>0)
+    let hasMissingStats=totalBytes===null||budget===null||totalFiles===null||!hasBuckets
+    const bucketRows=hasBuckets?([
+     ['thumbnail','缩略图（.jpg，默认 30 GB）|Thumbnails (.jpg, default 30 GB)|サムネイル（.jpg・既定 30 GB）'],
+     ['office','文档预览（.pdf，默认 30 GB）|Document preview (.pdf, default 30 GB)|文書プレビュー（.pdf・既定 30 GB）'],
+     ['hls','HLS 与音视频播放（.m3u8/.ts/.mp4/.m4a，默认 100 GB）|HLS & media playback (.m3u8/.ts/.mp4/.m4a, default 100 GB)|HLS・動画再生（.m3u8/.ts/.mp4/.m4a・既定 100 GB）'],
+     ['tmp','处理临时目录 tmp/（tmp-*/.src-*，默认 50 GB）|Temp workspace tmp/ (tmp-*/.src-*, default 50 GB)|処理一時領域 tmp/（tmp-*/.src-*・既定 50 GB）']
+    ] as Array<[string,string]>).map(([k,lbl])=>{
+     const rawB=rawBuckets![k]
+     const b=rawB&&typeof rawB==='object'&&!Array.isArray(rawB)?rawB as Data:null
+     const usedB=b?optNonNegInt(b.bytes):null
+     const limB=b?optNonNegInt(b.limit):null
+     const trigB=b&&k!=='tmp'?optNonNegInt(b.triggerBytes):null
+     const inUsePresent=Boolean(b&&k!=='tmp'&&b.inUseBytes!==undefined)
+     const inUseB=inUsePresent?optNonNegInt(b!.inUseBytes):null
+     const entries=b&&k==='tmp'?optNonNegInt(b.entries):null
+     const bucketMissing=!b||usedB===null||limB===null||(k==='tmp'?entries===null:(trigB===null||(inUsePresent&&inUseB===null)))
+     if(bucketMissing)hasMissingStats=true
+     let pBar:HTMLProgressElement|null=null
+     if(usedB!==null&&limB!==null){
+      pBar=h('progress')
+      pBar.max=limB>0?limB:1
+      pBar.value=limB>0?Math.min(usedB,limB):(usedB>0?1:0)
+      pBar.setAttribute('aria-label',t(lbl))
+      pBar.setAttribute('aria-valuetext',`${fmtDec(usedB)} / ${fmtDec(limB)}`)
+     }
+     const stateBadge=b?.overLimit===true
+      ?h('span','stateTag bad poolTag',t('已超上限|Over limit|上限超過'))
+      :b?.overTrigger===true&&k!=='tmp'
+       ?h('span','stateTag warn poolTag',t('超过 90%|Above 90%|90%超'))
+       :null
+     const missBadge=bucketMissing
+      ?h('span','stateTag unknown poolTag',t('统计暂不可用|Stats unavailable|統計取得不可'))
+      :null
+     const subText=k==='tmp'
+      ?(entries===null
+       ?`${t('临时项|Temp entries|一時項目')}：${t(unknownText)}（${t('不参与自动淘汰|never auto-evicted|自動回収対象外')}）`
+       :`${entries} ${t('个临时项（不参与自动淘汰）|temp entries (never auto-evicted)|一時項目（自動回収対象外）')}`)
+      :`${t('90% 触发线|90% trigger|90%しきい値')}：${fmtDecOpt(trigB)}${inUseB!==null&&inUseB>0?` · ${t('活跃受保护|Active protected|使用中保護')}：${size(inUseB)}`:(inUsePresent&&inUseB===null?` · ${t('活跃受保护|Active protected|使用中保護')}：${t(unknownText)}`:'')}`
+     return h('div','stack',
+      row(h('strong','wrap',t(lbl)),stateBadge,missBadge,h('span','end muted',`${fmtDecOpt(usedB)} / ${fmtDecOpt(limB)}`)),
+      pBar,
+      h('small','muted',subText)
+     )
+    }):[]
+    const missingNote=hasMissingStats?(()=>{
+     const p=h('p','envNotice wrap',t('部分预览缓存占用统计字段缺失或格式异常，已如实显示为「未知」（不会按 0 或 0% 处理）；请稍后刷新检测核实。|Some preview cache usage fields are missing or invalid and are shown as Unknown (never treated as 0 or 0%). Refresh detection later to verify.|一部のプレビューキャッシュ統計が欠落または不正なため「不明」と表示しています（0 や 0% とはみなしません）。後ほど検出を更新して確認してください。'))
+     p.setAttribute('role','status')
+     return p
+    })():null
+    const topBadge=(totalBytes===null||budget===null||totalFiles===null||!hasBuckets)
+     ?h('span','stateTag unknown poolTag',t('统计暂不可用|Stats unavailable|統計取得不可'))
+     :null
+    cacheCard=card(
+     row(
+      title(cacheTitle),
+      topBadge,
+      h('span','end muted',`${fmtBinOpt(totalBytes)} / ${fmtBinOpt(budget)}（${fmtFilesOpt(totalFiles)}）`)
+     ),
+     hint(cacheScopeHint),
+     missingNote,
+     ...bucketRows
+    )
+   }
+  }
 
   contentHost.replaceChildren(detCard,benchCard,profCard,...(cacheCard?[cacheCard]:[]))
   if(canRestoreFocus){
