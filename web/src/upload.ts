@@ -143,6 +143,10 @@ function syncQueueToggle(mini:boolean){
  toggleQueueBtn.setAttribute('aria-label',toggleQueueBtn.title)
 }
 
+function focusFallbackAfterQueueRemoved(){
+ document.querySelector<HTMLElement>('.explorer button:not(:disabled),.scroll button:not(:disabled),.top button:not(:disabled)')?.focus({preventScroll:true})
+}
+
 function removeTaskItem(line:HTMLElement){
  const hadFocus=line.contains(document.activeElement)
  const nextEl=line.nextElementSibling instanceof HTMLElement&&line.nextElementSibling.classList.contains('taskItem')?line.nextElementSibling:null
@@ -156,7 +160,7 @@ function removeTaskItem(line:HTMLElement){
    const target=neighbor?.querySelector<HTMLElement>('button:not(:disabled)')||neighbor||toggleQueueBtn
    target?.focus({preventScroll:true})
   }else{
-   document.querySelector<HTMLElement>('.explorer button:not(:disabled),.scroll button:not(:disabled),.top button:not(:disabled)')?.focus({preventScroll:true})
+   focusFallbackAfterQueueRemoved()
   }
  }
 }
@@ -958,7 +962,11 @@ function ensureTasksHost(){
   toggleQueueBtn=toggleBtn
   syncQueueToggle(false)
   const closeAll=btn('×',()=>{
-   if(!tasks.querySelector('progress')){tasks.replaceChildren();tasks.remove();toggleQueueBtn=null}
+   if(!tasks.querySelector('progress')){
+    const hadFocus=tasks.contains(document.activeElement)
+    tasks.replaceChildren();tasks.remove();toggleQueueBtn=null
+    if(hadFocus)focusFallbackAfterQueueRemoved()
+   }
    else{tasks.classList.add('mini');syncQueueToggle(true)}
   },'icon',closeText)
   const head=row(title(upload),toggleBtn,closeAll)

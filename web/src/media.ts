@@ -428,10 +428,12 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  }
  const error=(extra?:string)=>{
   const meta=x.kind==='file'&&Number.isFinite(Number(x.size))?size(x.size):''
+  const errP=h('p','wrap',t(extra||unavailable))
+  errP.role='alert'
   body.replaceChildren(h('div','stack mediaStatus',
    h('strong','wrap',x.name),
    meta?h('small','muted',meta):null,
-   h('p','wrap',t(extra||unavailable)),
+   errP,
    !previewOnly?h('div','row mediaActions',btn(downloadText,()=>download(src('download'),x.name),'primary')):null
   ))
  }
@@ -1176,7 +1178,13 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    else if(kind==='text')textView(body,tools,src('preview'),x.name,{previewOnly,...(isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:{})})
    else if(isZip)archiveView(body,src,{readOnly:!!publicPath||previewOnly,previewOnly,isPublic:!!publicPath,onAuthLost})
   },e=>{
-   if(d.open)body.replaceChildren(h('div','error',message(e)),row(btn(refreshPageLabel,()=>location.reload(),'primary')))
+   if(d.open){
+    const errEl=h('div','error',message(e))
+    errEl.role='alert'
+    const reloadBtn=btn(refreshPageLabel,()=>location.reload(),'primary')
+    body.replaceChildren(errEl,row(reloadBtn))
+    reloadBtn.focus({preventScroll:true})
+   }
   })
  }else if(kind==='zip')error('暂仅支持在线预览 ZIP 压缩包目录，其他归档格式请下载查看。|Only ZIP directory preview is supported online; please download other archive formats to view.|オンラインでのディレクトリ閲覧は ZIP のみ対応しています。他の圧縮形式はダウンロードしてご確認ください。')
  else error()
@@ -1488,10 +1496,11 @@ function openLinkQRModal(r:Data,onInvalidated:()=>void){
    if(closed||!d.open)return
    const raw=typeof res.url==='string'?res.url:''
    if(!raw){
-    body.replaceChildren(
-     h('div','error',t('当前无法取回有效的网页分享链接，请刷新后重试。|No valid web share URL is available for this link. Refresh and retry.|有効な共有ページURLを取得できません。更新して再試行してください。')),
-     row(btn(closeText,()=>d.close(),'primary'))
-    )
+    const errEl=h('div','error',t('当前无法取回有效的网页分享链接，请刷新后重试。|No valid web share URL is available for this link. Refresh and retry.|有効な共有ページURLを取得できません。更新して再試行してください。'))
+    errEl.role='alert'
+    const closeErrBtn=btn(closeText,()=>d.close(),'primary')
+    body.replaceChildren(errEl,row(closeErrBtn))
+    if(d.open)closeErrBtn.focus({preventScroll:true})
     onInvalidated()
     return
    }
@@ -1517,9 +1526,11 @@ function openLinkQRModal(r:Data,onInvalidated:()=>void){
    if(closed||!d.open)return
    wipe()
    if(isChunkLoadError(e)){
+    const errEl=h('div','error',message(e))
+    errEl.role='alert'
     const reloadBtn=btn(refreshPageLabel,()=>location.reload(),'primary')
     body.replaceChildren(
-     h('div','error',message(e)),
+     errEl,
      row(reloadBtn,btn(closeText,()=>d.close(),'outline'))
     )
     if(d.open)reloadBtn.focus({preventScroll:true})
@@ -1531,15 +1542,19 @@ function openLinkQRModal(r:Data,onInvalidated:()=>void){
      :e.code==='limit'
      ?'分享访问次数已用尽，当前不可取回或生成二维码（提高上限后可恢复）。|Share download limit reached; cannot retrieve link or generate QR code until limit is raised.|アクセス上限に達しているため取得・QR表示できません（上限を引き上げると再開できます）。'
      :'链接已失效、已过期或已撤销，不会复用旧地址或生成二维码。|Link is expired, revoked, or unavailable; no stale link or QR code is shown.|リンクは期限切れまたは失効済みのため、旧URLやQRコードは表示しません。'
+    const errEl=h('div','error',t(text))
+    errEl.role='alert'
     const closeErrBtn=btn(closeText,()=>d.close(),'primary')
-    body.replaceChildren(h('div','error',t(text)),row(closeErrBtn))
+    body.replaceChildren(errEl,row(closeErrBtn))
     if(d.open)closeErrBtn.focus({preventScroll:true})
     onInvalidated()
     return
    }
+   const errEl=h('div','error',t('暂时无法取回链接，请稍后重试（未显示旧地址）。|Temporarily unable to retrieve the link (no stale URL shown). Please retry.|一時的にリンクを取得できませんでした（旧URLは表示していません）。再試行してください。'))
+   errEl.role='alert'
    const retryBtn=btn(retry,()=>void fetchFresh(),'primary')
    body.replaceChildren(
-    h('div','error',t('暂时无法取回链接，请稍后重试（未显示旧地址）。|Temporarily unable to retrieve the link (no stale URL shown). Please retry.|一時的にリンクを取得できませんでした（旧URLは表示していません）。再試行してください。')),
+    errEl,
     row(retryBtn,btn(closeText,()=>d.close(),'outline'))
    )
    if(d.open)retryBtn.focus({preventScroll:true})

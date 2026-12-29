@@ -1633,6 +1633,15 @@ function uploadsView(user:User,signal?:AbortSignal){
      resumeBtn.dataset.uploadFocus=`resume:${uploadId}`
      resumeBtn.setAttribute('aria-label',`${t(resumeLabel)}：${itemName}`)
     }
+    const focusAfterCancel=()=>{
+     if(signal?.aborted||state.user?.id!==uid||document.querySelector('dialog[open]'))return
+     let target:HTMLElement|null=null
+     for(const el of contentHost.querySelectorAll<HTMLElement>('[data-upload-focus]')){
+      if(el.dataset.uploadFocus===nextFocusKey&&!(el as HTMLButtonElement).disabled){target=el;break}
+     }
+     if(!target)target=contentHost.querySelector<HTMLElement>('[data-upload-focus^="cancel:"],[data-upload-focus="refresh"]')
+     if(target?.isConnected)target.focus({preventScroll:true})
+    }
     const cancelBtn=btn(cancelLabel,()=>ask(cancelTitle,cancelDetails,async()=>{
      errBox.hidden=true
      errBox.textContent=''
@@ -1663,7 +1672,7 @@ function uploadsView(user:User,signal?:AbortSignal){
      pendingFocusKey=nextFocusKey
      await fetchUploads({showLoading:false})
      queueMicrotask(()=>toast(note))
-    }),'danger')
+    },focusAfterCancel),'danger')
     cancelBtn.dataset.uploadFocus=`cancel:${uploadId}`
     cancelBtn.setAttribute('aria-label',`${t(cancelLabel)}：${itemName}`)
     const ops=pendingCancel?row(cancelBtn,resumeBtn):row(resumeBtn,cancelBtn)
@@ -1795,6 +1804,7 @@ export function account(page:string,signal?:AbortSignal){
  sessionsRefreshBtn.setAttribute('aria-label',t('刷新登录设备列表|Refresh active sessions|ログイン端末一覧を更新'))
  const kick=(key:string,details:string)=>ask(session,details,async()=>{
   await del('/sessions/'+key)
+ },()=>{
   pendingSettingsFocus=key==='others'?'sessions-refresh':'sessions-others'
   state.refresh()
   queueMicrotask(()=>toast(t(key==='others'?'已让其他登录设备下线，当前会话保持登录。|All other devices were signed out; your current session remains active.|他の端末をすべてログアウトしました（現在のセッションは維持されています）。':'已结束所选设备会话。|Selected device session ended.|選択した端末のセッションを終了しました。')))
@@ -2128,7 +2138,7 @@ export function account(page:string,signal?:AbortSignal){
  const unbind='解除绑定|Unlink|連携解除'
  return [...bound.map(p=>{
   const pName=providerName(p.provider)
-  const unbindBtn=btn(unbind,()=>ask(unbind,pName,async()=>{await del('/identities/'+id(p.provider));pendingSettingsFocus='linked-section';await refresh()}),'danger')
+  const unbindBtn=btn(unbind,()=>ask(unbind,pName,async()=>{await del('/identities/'+id(p.provider))},()=>{pendingSettingsFocus='linked-section';void refresh()}),'danger')
   unbindBtn.setAttribute('aria-label',`${t(unbind)}：${pName}`)
   return row(pName,unbindBtn)
  }),
