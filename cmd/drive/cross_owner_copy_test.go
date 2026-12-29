@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -1434,5 +1435,405 @@ func TestMultiPoolExceptionHandlingCopyStagingAndJobState(t *testing.T) {
 	jMigStill := d.one("select status,error from jobs where id=$1", migID)
 	if jMigStill.s("status") != "failed" || jMigStill.s("error") != jMigFail.s("error") {
 		t.Fatalf("409 pause must preserve failed status & error, got %v", jMigStill)
+	}
+}
+
+func TestCrossOwnerCopyMidJobReservationReleaseNotificationAndGuard(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupSharedDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	var clockMu sync.Mutex
+	fakeNow := time.Date(2026, 12, 29, 23, 0, 0, 0, time.UTC)
+	origNow := copyProgressNotifyNow
+	origInterval := copyProgressNotifyInterval
+	origChunkHook := copyChunkHook
+	copyProgressNotifyNow = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return fakeNow
+	}
+	copyProgressNotifyInterval = time.Second
+	advanceClock := func(delta time.Duration) {
+		clockMu.Lock()
+		fakeNow = fakeNow.Add(delta)
+		clockMu.Unlock()
+	}
+	resetThrottleMaps := func() {
+		activeCopyMu.Lock()
+		copyProgressNotifyLast = map[string]time.Time{}
+		copyProgressNotifyPending = map[string]bool{}
+		activeCopyMu.Unlock()
+	}
+	resetThrottleMaps()
+	t.Cleanup(func() {
+		copyProgressNotifyNow = origNow
+		copyProgressNotifyInterval = origInterval
+		copyChunkHook = origChunkHook
+		resetThrottleMaps()
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(serve))
+	defer srv.Close()
+	t.Setenv("DRIVE_ORIGIN", srv.URL)
+
+	cookieA := seedUserSession(d, "cmn-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "cmn-b", "user", 3000)
+	cookieC := seedUserSession(d, "cmn-c", "user", 64<<20)
+	d.rows("delete from changes")
+
+	mkdir := func(cookie, parentID, name string) string {
+		rec := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parentID, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("mkdir %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	upload := func(cookie, parentID, name string, payload []byte) M {
+		body, ct := multipartBody(t, parentID, name, payload)
+		rec := callDrive("POST", "/api/v1/files", cookie, body, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	getSpace := func(cookie string) M {
+		rec := callDrive("GET", "/api/v1/space", cookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET /space: %d %s", rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	getChanges := func(cookie, after string) M {
+		path := "/api/v1/changes"
+		if after != "" {
+			path += "?after=" + after
+		}
+		rec := callDrive("GET", path, cookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	runCopyTick := func() bool {
+		wd := connect()
+		defer wd.close()
+		return wd.runCopyJob()
+	}
+	drainSSE := func(ch <-chan testSSEFrame) {
+		for {
+			if _, ok := readSSEFrame(t, ch, 80*time.Millisecond); !ok {
+				return
+			}
+		}
+	}
+
+	teamB := mkdir(cookieB, "", "TeamB-Mid")
+	d.rows("insert into shares(id,file,uid,permission) values('sh-cmn-b2a',$1,'cmn-a','write')", teamB)
+
+	f1 := upload(cookieA, "", "skip1.txt", bytes.Repeat([]byte("1"), 300))
+	f2 := upload(cookieA, "", "skip2.txt", bytes.Repeat([]byte("2"), 400))
+	f3 := upload(cookieA, "", "skip3.txt", bytes.Repeat([]byte("3"), 500))
+	f4 := upload(cookieA, "", "keep4.txt", bytes.Repeat([]byte("4"), 600))
+
+	chA, _, cancelA := startSSEClient(t, srv.URL, "/api/v1/notifications/stream?files=1", cookieA, "")
+	defer cancelA()
+	if f, ok := readSSEFrame(t, chA, 3*time.Second); !ok || f.event != "ready" {
+		t.Fatalf("expected ready for cmn-a, got ok=%v frame=%+v", ok, f)
+	}
+	chB, _, cancelB := startSSEClient(t, srv.URL, "/api/v1/notifications/stream?files=1", cookieB, "")
+	defer cancelB()
+	if f, ok := readSSEFrame(t, chB, 3*time.Second); !ok || f.event != "ready" {
+		t.Fatalf("expected ready for cmn-b, got ok=%v frame=%+v", ok, f)
+	}
+	chC, _, cancelC := startSSEClient(t, srv.URL, "/api/v1/notifications/stream?files=1", cookieC, "")
+	defer cancelC()
+	if f, ok := readSSEFrame(t, chC, 3*time.Second); !ok || f.event != "ready" {
+		t.Fatalf("expected ready for cmn-c, got ok=%v frame=%+v", ok, f)
+	}
+
+	// 1. Mid-job skip releases reservation -> immediate SSE & /changes before terminal state;
+	// rapid subsequent skips within 1s cooldown are throttled (no storm); unrelated user receives nothing.
+	batchSkip := fmt.Sprintf(`{"action":"copy","partial":true,"conflict":"skip","parentId":%q,"ids":[%q,%q,%q,%q]}`,
+		teamB, f1.s("id"), f2.s("id"), f3.s("id"), f4.s("id"))
+	enqRec := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(batchSkip), jsonHdr)
+	if enqRec.Code != 200 {
+		t.Fatalf("enqueue skip batch: %d %s", enqRec.Code, enqRec.Body.String())
+	}
+	job1 := M(decodeJSON(t, enqRec)["copyJobs"].([]any)[0].(map[string]any)).s("id")
+	if evA, ok := readSSEFrame(t, chA, 2*time.Second); !ok || evA.event != "files" {
+		t.Fatalf("expected enqueue files SSE for cmn-a, got ok=%v frame=%+v", ok, evA)
+	}
+	if evB, ok := readSSEFrame(t, chB, 2*time.Second); !ok || evB.event != "files" {
+		t.Fatalf("expected enqueue files SSE for cmn-b, got ok=%v frame=%+v", ok, evB)
+	}
+	if leak, ok := readSSEFrame(t, chC, 120*time.Millisecond); ok {
+		t.Fatalf("unrelated user cmn-c leaked SSE on enqueue: %+v", leak)
+	}
+
+	// Seed colliding names so f1, f2, f3 skip in Phase 1 while f4 remains queued.
+	_ = upload(cookieB, teamB, "skip1.txt", bytes.Repeat([]byte("x"), 10))
+	_ = upload(cookieB, teamB, "skip2.txt", bytes.Repeat([]byte("y"), 10))
+	_ = upload(cookieB, teamB, "skip3.txt", bytes.Repeat([]byte("z"), 10))
+	drainSSE(chA)
+	drainSSE(chB)
+	drainSSE(chC)
+
+	curA0 := getChanges(cookieA, "").s("latest")
+	curB0 := getChanges(cookieB, "").s("latest")
+	curC0 := getChanges(cookieC, "").s("latest")
+
+	// Tick 1: f1 (300 B) skipped while f2/f3/f4 remain queued -> immediate mid-job notification!
+	if !runCopyTick() {
+		t.Fatal("expected more copy items after tick 1 skip")
+	}
+	if sp := getSpace(cookieB); sp.n("copyReserved") != 1500 || sp.n("reserved") != 1500 || sp.n("available") != 3000-30-1500 {
+		t.Fatalf("after tick 1 skip expected copyReserved=1500, got %v", sp)
+	}
+	evA1, ok := readSSEFrame(t, chA, 2*time.Second)
+	if !ok || evA1.event != "files" {
+		t.Fatalf("expected immediate mid-job SSE for active sharee cmn-a, got ok=%v frame=%+v", ok, evA1)
+	}
+	evB1, ok := readSSEFrame(t, chB, 2*time.Second)
+	if !ok || evB1.event != "files" {
+		t.Fatalf("expected immediate mid-job SSE for destOwner cmn-b, got ok=%v frame=%+v", ok, evB1)
+	}
+	for _, raw := range []string{evA1.data, evB1.data} {
+		if strings.Contains(raw, "skip1.txt") || strings.Contains(raw, job1) || strings.Contains(raw, "1500") || strings.Contains(raw, "3000") {
+			t.Fatalf("SSE files payload must not leak filename, jobId, or quota figures: %s", raw)
+		}
+	}
+	if leak, ok := readSSEFrame(t, chC, 120*time.Millisecond); ok {
+		t.Fatalf("unrelated user cmn-c leaked SSE on mid-job skip: %+v", leak)
+	}
+	chB1 := getChanges(cookieB, curB0)
+	chA1 := getChanges(cookieA, curA0)
+	if len(chB1["items"].([]any)) != 1 || M(chB1["items"].([]any)[0].(map[string]any)).s("action") != "copy-job" {
+		t.Fatalf("expected 1 copy-job change row for cmn-b after tick 1 skip, got %v", chB1)
+	}
+	if len(chA1["items"].([]any)) != 1 || getChanges(cookieC, curC0).s("latest") != curC0 {
+		t.Fatalf("expected 1 change for cmn-a and 0 for cmn-c, got a=%v c=%v", chA1, getChanges(cookieC, curC0))
+	}
+	// copy-job must stay hidden from file activity drawer.
+	actRec := callDrive("GET", "/api/v1/changes?fileId="+teamB, cookieB, nil, nil)
+	if actRec.Code != 200 {
+		t.Fatalf("GET /changes?fileId=TeamB: %d %s", actRec.Code, actRec.Body.String())
+	}
+	for _, raw := range decodeJSON(t, actRec)["items"].([]any) {
+		if M(raw.(map[string]any)).s("action") == "copy-job" {
+			t.Fatalf("copy-job must not appear in folder activity drawer: %v", raw)
+		}
+	}
+
+	// Tick 2 & Tick 3 within 1s cooldown: f2 (400 B) and f3 (500 B) release reservations in /space
+	// without emitting a per-item change/SSE storm!
+	curB1 := chB1.s("latest")
+	advanceClock(100 * time.Millisecond)
+	if !runCopyTick() {
+		t.Fatal("expected more copy items after tick 2 skip")
+	}
+	advanceClock(100 * time.Millisecond)
+	if !runCopyTick() {
+		t.Fatal("expected more copy items after tick 3 skip")
+	}
+	if sp := getSpace(cookieB); sp.n("copyReserved") != 600 || sp.n("available") != 3000-30-600 {
+		t.Fatalf("after ticks 2-3 expected copyReserved=600, got %v", sp)
+	}
+	if chBurst := getChanges(cookieB, curB1); len(chBurst["items"].([]any)) != 0 {
+		t.Fatalf("rapid consecutive skips inside cooldown must not emit per-item change storm, got %v", chBurst)
+	}
+	if ev, ok := readSSEFrame(t, chB, 120*time.Millisecond); ok {
+		t.Fatalf("rapid skips inside cooldown must not emit SSE burst for cmn-b: %+v", ev)
+	}
+	if ev, ok := readSSEFrame(t, chA, 120*time.Millisecond); ok {
+		t.Fatalf("rapid skips inside cooldown must not emit SSE burst for cmn-a: %+v", ev)
+	}
+	if !hasPendingCopyProgressNotify(job1) {
+		t.Fatal("expected deferred progress notify flag set during cooldown")
+	}
+
+	// Tick 4 (final item f4 succeeds within cooldown): terminal finalize emits exactly 1 copy-job row
+	// (no duplicate) and clears throttle map state.
+	advanceClock(100 * time.Millisecond)
+	if runCopyTick() {
+		t.Fatal("expected job1 finished on tick 4")
+	}
+	if sp := getSpace(cookieB); sp.n("copyReserved") != 0 || sp.n("used") != 630 {
+		t.Fatalf("after job1 terminal expected used=630 copyReserved=0, got %v", sp)
+	}
+	copyJobRows := 0
+	for _, raw := range getChanges(cookieB, curB1)["items"].([]any) {
+		if M(raw.(map[string]any)).s("action") == "copy-job" {
+			copyJobRows++
+		}
+	}
+	if copyJobRows != 1 {
+		t.Fatalf("terminal completion must emit exactly 1 copy-job row (no duplicate), got %d", copyJobRows)
+	}
+	activeCopyMu.Lock()
+	_, hasLast := copyProgressNotifyLast[job1]
+	_, hasPend := copyProgressNotifyPending[job1]
+	activeCopyMu.Unlock()
+	if hasLast || hasPend {
+		t.Fatalf("terminal job must clean up throttle state, got last=%v pending=%v", hasLast, hasPend)
+	}
+	drainSSE(chA)
+	drainSSE(chB)
+	drainSSE(chC)
+
+	// 2. Mid-job Phase 2 failure notifies immediately; after share revocation, mid-job Phase 1 failure
+	// still notifies destOwner while revoked actor & unrelated user receive nothing.
+	bad1 := upload(cookieA, "", "bad1.txt", bytes.Repeat([]byte("E"), 300))
+	mid2 := upload(cookieA, "", "mid2.txt", bytes.Repeat([]byte("M"), 400))
+	last3 := upload(cookieA, "", "last3.txt", bytes.Repeat([]byte("L"), 500))
+	batchFail := fmt.Sprintf(`{"action":"copy","partial":true,"conflict":"rename","parentId":%q,"ids":[%q,%q,%q]}`,
+		teamB, bad1.s("id"), mid2.s("id"), last3.s("id"))
+	enqFail := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(batchFail), jsonHdr)
+	if enqFail.Code != 200 {
+		t.Fatalf("enqueue fail batch: %d %s", enqFail.Code, enqFail.Body.String())
+	}
+	job2 := M(decodeJSON(t, enqFail)["copyJobs"].([]any)[0].(map[string]any)).s("id")
+	drainSSE(chA)
+	drainSSE(chB)
+	drainSSE(chC)
+
+	// Force Phase 2 disk-phase failure on bad1 (independent of small-file packing) while mid2 & last3 remain queued.
+	copyChunkHook = func(item M, _ string, _ int64) {
+		if item.s("src_id") == bad1.s("id") {
+			fail(500, "corrupt", "模拟阶段2读取校验失败")
+		}
+	}
+	curA2 := getChanges(cookieA, "").s("latest")
+	curB2 := getChanges(cookieB, "").s("latest")
+	if !runCopyTick() {
+		t.Fatal("expected mid2 & last3 remaining after bad1 Phase 2 failure")
+	}
+	copyChunkHook = nil
+	if sp := getSpace(cookieB); sp.n("copyReserved") != 900 {
+		t.Fatalf("after bad1 Phase 2 failure expected copyReserved=900, got %v", sp)
+	}
+	if evB2, ok := readSSEFrame(t, chB, 2*time.Second); !ok || evB2.event != "files" {
+		t.Fatalf("expected immediate SSE for destOwner cmn-b on Phase 2 failure, got ok=%v frame=%+v", ok, evB2)
+	}
+	if evA2, ok := readSSEFrame(t, chA, 2*time.Second); !ok || evA2.event != "files" {
+		t.Fatalf("expected immediate SSE for active sharee cmn-a on Phase 2 failure, got ok=%v frame=%+v", ok, evA2)
+	}
+	if leak, ok := readSSEFrame(t, chC, 120*time.Millisecond); ok {
+		t.Fatalf("unrelated cmn-c leaked SSE on Phase 2 failure: %+v", leak)
+	}
+	if len(getChanges(cookieB, curB2)["items"].([]any)) != 1 || len(getChanges(cookieA, curA2)["items"].([]any)) != 1 {
+		t.Fatalf("expected 1 mid-job failure change row for cmn-b and cmn-a")
+	}
+
+	// Revoke cmn-a's share to TeamB; advance clock past cooldown so mid2 Phase 1 failure emits mid-job notify.
+	revRec := callDrive("DELETE", "/api/v1/shares/sh-cmn-b2a", cookieB, nil, nil)
+	if revRec.Code != 204 {
+		t.Fatalf("revoke sh-cmn-b2a expected 204, got %d %s", revRec.Code, revRec.Body.String())
+	}
+	drainSSE(chA)
+	drainSSE(chB)
+	drainSSE(chC)
+	advanceClock(2 * time.Second)
+	curA3 := getChanges(cookieA, "").s("latest")
+	curB3 := getChanges(cookieB, "").s("latest")
+	curC3 := getChanges(cookieC, "").s("latest")
+	if !runCopyTick() {
+		t.Fatal("expected last3 remaining after mid2 Phase 1 failure")
+	}
+	if sp := getSpace(cookieB); sp.n("copyReserved") != 500 {
+		t.Fatalf("after mid2 failure expected copyReserved=500, got %v", sp)
+	}
+	if evB3, ok := readSSEFrame(t, chB, 2*time.Second); !ok || evB3.event != "files" {
+		t.Fatalf("destOwner cmn-b must still receive SSE after actor share revoked, got ok=%v frame=%+v", ok, evB3)
+	}
+	if leakA, ok := readSSEFrame(t, chA, 150*time.Millisecond); ok {
+		t.Fatalf("revoked actor cmn-a must not receive mid-job SSE: %+v", leakA)
+	}
+	if leakC, ok := readSSEFrame(t, chC, 120*time.Millisecond); ok {
+		t.Fatalf("unrelated cmn-c must not receive mid-job SSE: %+v", leakC)
+	}
+	if len(getChanges(cookieB, curB3)["items"].([]any)) != 1 {
+		t.Fatalf("expected 1 mid-job change row for destOwner cmn-b")
+	}
+	if getChanges(cookieA, curA3).s("latest") != curA3 || getChanges(cookieC, curC3).s("latest") != curC3 {
+		t.Fatalf("revoked actor & unrelated user must not see mid-job change in /changes")
+	}
+	// Terminal tick 3 (inside cooldown) must still finalize unthrottled and clean up throttle state.
+	advanceClock(100 * time.Millisecond)
+	if runCopyTick() {
+		t.Fatal("expected job2 finalized on tick 3")
+	}
+	if sp := getSpace(cookieB); sp.n("copyReserved") != 0 {
+		t.Fatalf("after job2 terminal expected copyReserved=0, got %v", sp)
+	}
+	activeCopyMu.Lock()
+	_, hasLast2 := copyProgressNotifyLast[job2]
+	_, hasPend2 := copyProgressNotifyPending[job2]
+	activeCopyMu.Unlock()
+	if hasLast2 || hasPend2 {
+		t.Fatalf("terminal job2 must clean up throttle state, got last=%v pending=%v", hasLast2, hasPend2)
+	}
+	drainSSE(chA)
+	drainSSE(chB)
+	drainSSE(chC)
+
+	// 3. Rollback safety: uncommitted mid-job notify discarded on rollback emits 0 DB rows, 0 SSE,
+	// and does not pollute throttle state; stale failRunningCopyItem after cancel emits 0 duplicates.
+	curB4 := getChanges(cookieB, "").s("latest")
+	rbDB := connect()
+	defer rbDB.close()
+	rbDB.rows("BEGIN")
+	rbDB.notifyCopyProgress("cmn-b", teamB, "cmn-a")
+	if len(rbDB.pendingChanges) == 0 {
+		t.Fatal("expected pendingChanges queued before rollback")
+	}
+	rbDB.discardNotifications()
+	if !rbDB.rollbackExplicit() {
+		t.Fatal("expected explicit rollback to succeed")
+	}
+	rbDB.flushNotifications()
+	if leakB, ok := readSSEFrame(t, chB, 120*time.Millisecond); ok {
+		t.Fatalf("rolled-back tx must not emit SSE: %+v", leakB)
+	}
+	if len(getChanges(cookieB, curB4)["items"].([]any)) != 0 {
+		t.Fatalf("rolled-back tx must not commit changes rows")
+	}
+	if !shouldEmitCopyProgressNotify("rb-job", fakeNow) {
+		t.Fatal("rolled-back tx must not pollute throttle state")
+	}
+
+	// Stale failRunningCopyItem on already-cancelled job must emit 0 duplicate notifications.
+	d.rows("insert into shares(id,file,uid,permission) values('sh-cmn-b2a-2',$1,'cmn-a','write')", teamB)
+	canSrc := upload(cookieA, "", "cancel-race.txt", bytes.Repeat([]byte("R"), 200))
+	enqCan := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(
+		fmt.Sprintf(`{"action":"copy","partial":true,"conflict":"rename","parentId":%q,"ids":[%q]}`, teamB, canSrc.s("id")),
+	), jsonHdr)
+	if enqCan.Code != 200 {
+		t.Fatalf("enqueue cancel-race batch: %d %s", enqCan.Code, enqCan.Body.String())
+	}
+	jobCan := M(decodeJSON(t, enqCan)["copyJobs"].([]any)[0].(map[string]any)).s("id")
+	canItem := d.one("select id from copy_items where job=$1", jobCan)
+	if canRec := callDrive("POST", "/api/v1/files/copy-jobs/"+jobCan+"/cancel", cookieB, strings.NewReader(`{}`), jsonHdr); canRec.Code != 200 {
+		t.Fatalf("cancel jobCan: %d %s", canRec.Code, canRec.Body.String())
+	}
+	drainSSE(chA)
+	drainSSE(chB)
+	curB5 := getChanges(cookieB, "").s("latest")
+	wd := connect()
+	defer wd.close()
+	wd.failRunningCopyItem(&claimedCopyWork{
+		jobID:         jobCan,
+		actor:         "cmn-a",
+		destOwner:     "cmn-b",
+		jobDestParent: teamB,
+		item:          M{"id": canItem.s("id")},
+	}, "stale worker error")
+	if len(getChanges(cookieB, curB5)["items"].([]any)) != 0 {
+		t.Fatalf("stale failRunningCopyItem after cancel must not emit duplicate change rows")
+	}
+	if leakB, ok := readSSEFrame(t, chB, 120*time.Millisecond); ok {
+		t.Fatalf("stale failRunningCopyItem after cancel must not emit duplicate SSE: %+v", leakB)
 	}
 }

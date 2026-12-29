@@ -13,7 +13,19 @@ import (
 	"time"
 )
 
-const copyWorkerAdvisoryLockID = 915283
+const (
+	copyWorkerAdvisoryLockID          = 915283
+	defaultCopyProgressNotifyInterval = time.Second
+)
+
+type copyNotifyOutcome int
+
+const (
+	copyNotifyNone copyNotifyOutcome = iota
+	copyNotifyEmitted
+	copyNotifyDeferred
+	copyNotifyFinished
+)
 
 var (
 	copyWake             = make(chan struct{}, 1)
@@ -22,11 +34,49 @@ var (
 	copyItemWriteHook    func(item M, tmpRel string)
 	copyBeforeCommitHook func(item M, tmpRel string)
 
-	activeCopyMu      sync.Mutex
-	activeCopyCancel  = map[string]context.CancelFunc{}
-	activeCopyJobPool = map[string]string{}
-	activeCopyPoolRef = map[string]int64{}
+	activeCopyMu               sync.Mutex
+	activeCopyCancel           = map[string]context.CancelFunc{}
+	activeCopyJobPool          = map[string]string{}
+	activeCopyPoolRef          = map[string]int64{}
+	copyProgressNotifyInterval = defaultCopyProgressNotifyInterval
+	copyProgressNotifyNow      = time.Now
+	copyProgressNotifyLast     = map[string]time.Time{}
+	copyProgressNotifyPending  = map[string]bool{}
 )
+
+func shouldEmitCopyProgressNotify(jobID string, now time.Time) bool {
+	activeCopyMu.Lock()
+	defer activeCopyMu.Unlock()
+	if copyProgressNotifyInterval <= 0 {
+		return true
+	}
+	last, ok := copyProgressNotifyLast[jobID]
+	return !ok || now.Sub(last) >= copyProgressNotifyInterval
+}
+
+func hasPendingCopyProgressNotify(jobID string) bool {
+	activeCopyMu.Lock()
+	defer activeCopyMu.Unlock()
+	return copyProgressNotifyPending[jobID]
+}
+
+func applyCopyNotifyOutcome(jobID string, outcome copyNotifyOutcome, now time.Time) {
+	if jobID == "" || outcome == copyNotifyNone {
+		return
+	}
+	activeCopyMu.Lock()
+	defer activeCopyMu.Unlock()
+	switch outcome {
+	case copyNotifyEmitted:
+		copyProgressNotifyLast[jobID] = now
+		delete(copyProgressNotifyPending, jobID)
+	case copyNotifyDeferred:
+		copyProgressNotifyPending[jobID] = true
+	case copyNotifyFinished:
+		delete(copyProgressNotifyLast, jobID)
+		delete(copyProgressNotifyPending, jobID)
+	}
+}
 
 func signalCopyWorker() {
 	select {
@@ -161,6 +211,14 @@ func (c *request) notifyCopyFolder(destOwner, destParent, actor string) {
 		extra = append(extra, c.shareesCovering(destParent)...)
 	}
 	c.change(destOwner, destParent, "copy-job", extra...)
+}
+
+// notifyCopyProgress emits a mid-job copy-job change strictly to the destination
+// owner and currently active sharees covering destParent (via c.change's built-in
+// shareesCovering check), never waking revoked actors or unrelated users.
+func (d *db) notifyCopyProgress(destOwner, destParent, actor string) {
+	rc := &request{db: d, uid: actor}
+	rc.change(destOwner, destParent, "copy-job")
 }
 
 type copyPlanRow struct {
@@ -690,7 +748,10 @@ func (c *request) cancelCopyJob(jobID string) (releasedBytes int64, doneItems in
 	c.rows("update jobs set status='cancelled',error='',updated=now() where id=$1", jobID)
 	c.rows("update copy_jobs set updated=now() where job=$1", jobID)
 	c.notifyCopyFolder(cj.s("dest_owner"), cj.s("dest_parent"), cj.s("actor"))
-	c.onCommit = append(c.onCommit, func() { signalCopyJobAbort(jobID) })
+	c.onCommit = append(c.onCommit, func() {
+		applyCopyNotifyOutcome(jobID, copyNotifyFinished, copyProgressNotifyNow())
+		signalCopyJobAbort(jobID)
+	})
 	return releasedBytes, doneItems
 }
 
@@ -702,7 +763,10 @@ func (c *request) pauseCopyJob(jobID string) {
 		where job=$1 and status='running' and not settled`, jobID)
 	c.rows("update copy_jobs set updated=now() where job=$1", jobID)
 	c.notifyCopyFolder(cj.s("dest_owner"), cj.s("dest_parent"), cj.s("actor"))
-	c.onCommit = append(c.onCommit, func() { signalCopyJobAbort(jobID) })
+	c.onCommit = append(c.onCommit, func() {
+		applyCopyNotifyOutcome(jobID, copyNotifyEmitted, copyProgressNotifyNow())
+		signalCopyJobAbort(jobID)
+	})
 }
 
 func (c *request) cancelUserCopyJob(jobID string) M {
@@ -764,7 +828,10 @@ func (c *request) retryCopyJob(jobID string) {
 		where job=$1 and status='failed'`, jobID)
 	c.rows("update copy_jobs set updated=now() where job=$1", jobID)
 	c.notifyCopyFolder(destOwner, destParent, actor)
-	c.onCommit = append(c.onCommit, signalCopyWorker)
+	c.onCommit = append(c.onCommit, func() {
+		applyCopyNotifyOutcome(jobID, copyNotifyFinished, copyProgressNotifyNow())
+		signalCopyWorker()
+	})
 }
 
 func (d *db) fillCopyJob(j M, userNames map[string]string) {
@@ -911,13 +978,13 @@ func (d *db) recoverInterruptedCopyJobs() {
 	if !d.one("select pg_try_advisory_xact_lock($1) ok", copyWorkerAdvisoryLockID).b("ok") {
 		return
 	}
-	d.recoverInterruptedCopyJobsLocked()
+	_ = d.recoverInterruptedCopyJobsLocked()
 }
 
 // recoverInterruptedCopyJobsLocked recovers stranded running copy rows when the caller
 // already holds copyWorkerAdvisoryLockID (session- or tx-scoped) and pg_advisory_xact_lock(915277).
 // Pure DB metadata recovery: never touches disk or already-settled/done items.
-func (d *db) recoverInterruptedCopyJobsLocked() {
+func (d *db) recoverInterruptedCopyJobsLocked() []string {
 	// Defensively settle any unsettled running items under already-terminal jobs so
 	// reservations can never remain permanently leaked.
 	d.rows(`update copy_items ci
@@ -944,6 +1011,7 @@ func (d *db) recoverInterruptedCopyJobsLocked() {
 		join copy_jobs cj on cj.job=j.id
 		where j.kind='copy' and j.status='running'
 		for update of j, cj`)
+	var finalized []string
 	for _, r := range stranded {
 		jobID := r.s("id")
 		if d.one("select id from copy_items where job=$1 and status='queued' and not settled limit 1", jobID) != nil {
@@ -951,8 +1019,10 @@ func (d *db) recoverInterruptedCopyJobsLocked() {
 			d.rows("update copy_jobs set updated=now() where job=$1", jobID)
 		} else {
 			d.finalizeCopyJob(jobID, r.s("actor"), r.s("dest_owner"), r.s("dest_parent"))
+			finalized = append(finalized, jobID)
 		}
 	}
+	return finalized
 }
 
 func (d *db) hasMoreQueuedCopyJobs() bool {
@@ -968,19 +1038,30 @@ func (d *db) copyItemStillRunning(jobID, itemID string) bool {
 		  and j.kind='copy' and j.status='running'`, itemID, jobID) != nil
 }
 
-func (d *db) advanceOrFinalizeCopyJobLocked(jobID, actor, destOwner, jobDestParent string) {
+func (d *db) advanceOrFinalizeCopyJobLocked(jobID, actor, destOwner, jobDestParent string, releasedBytes int64, alreadyNotified bool, now time.Time) copyNotifyOutcome {
 	j := d.one("select status from jobs where id=$1 and kind='copy' for update", jobID)
 	if j == nil || j.s("status") == "cancelled" || j.s("status") == "done" || j.s("status") == "paused" {
-		return
+		return copyNotifyNone
 	}
 	if d.one("select id from copy_items where job=$1 and status in ('queued','running') and not settled limit 1", jobID) == nil {
 		d.finalizeCopyJob(jobID, actor, destOwner, jobDestParent)
-		return
+		return copyNotifyFinished
 	}
 	if j.s("status") == "running" {
 		d.rows("update jobs set status='queued',updated=now() where id=$1", jobID)
 		d.rows("update copy_jobs set updated=now() where job=$1", jobID)
 	}
+	if alreadyNotified {
+		return copyNotifyEmitted
+	}
+	if releasedBytes > 0 {
+		if shouldEmitCopyProgressNotify(jobID, now) {
+			d.notifyCopyProgress(destOwner, jobDestParent, actor)
+			return copyNotifyEmitted
+		}
+		return copyNotifyDeferred
+	}
+	return copyNotifyNone
 }
 
 func (d *db) resolveCopyTargetAndCollision(rc *request, jobID, destOwner, conflictMode string, item M) (targetParent, finalName, overwriteTarget string, skipped bool) {
@@ -1083,11 +1164,13 @@ func (d *db) claimNextCopyWork() (work *claimedCopyWork, doneStep bool) {
 	inTx = true
 	defer func() {
 		if inTx {
+			d.discardNotifications()
 			_ = d.rollbackExplicit()
 		}
 	}()
+	now := copyProgressNotifyNow()
 	d.rows("select pg_advisory_xact_lock(915277)")
-	d.recoverInterruptedCopyJobsLocked()
+	recoveredFinalized := d.recoverInterruptedCopyJobsLocked()
 
 	j := d.one(`select j.id,j.status,j.done,cj.actor,cj.dest_owner,cj.dest_parent,cj.conflict
 		from jobs j
@@ -1099,6 +1182,9 @@ func (d *db) claimNextCopyWork() (work *claimedCopyWork, doneStep bool) {
 	if j == nil {
 		d.rows("COMMIT")
 		inTx = false
+		for _, fid := range recoveredFinalized {
+			applyCopyNotifyOutcome(fid, copyNotifyFinished, now)
+		}
 		d.flushNotifications()
 		return nil, false
 	}
@@ -1117,6 +1203,10 @@ func (d *db) claimNextCopyWork() (work *claimedCopyWork, doneStep bool) {
 		d.finalizeCopyJob(jobID, actor, destOwner, jobDestParent)
 		d.rows("COMMIT")
 		inTx = false
+		for _, fid := range recoveredFinalized {
+			applyCopyNotifyOutcome(fid, copyNotifyFinished, now)
+		}
+		applyCopyNotifyOutcome(jobID, copyNotifyFinished, now)
 		d.flushNotifications()
 		return nil, true
 	}
@@ -1127,6 +1217,8 @@ func (d *db) claimNextCopyWork() (work *claimedCopyWork, doneStep bool) {
 	changeLen := len(d.pendingChanges)
 	var claimErr any
 	var claimed *claimedCopyWork
+	var releasedBytes int64
+	alreadyNotified := false
 
 	func() {
 		defer func() {
@@ -1141,13 +1233,16 @@ func (d *db) claimNextCopyWork() (work *claimedCopyWork, doneStep bool) {
 		rc := &request{db: d, uid: actor}
 		targetParent, finalName, _, skipped := d.resolveCopyTargetAndCollision(rc, jobID, destOwner, conflictMode, item)
 		if skipped {
-			d.rows("update copy_items set status='skipped',settled=true,reserved_bytes=0,updated=now() where id=$1 and not settled", itemID)
+			if resRow := d.one("update copy_items set status='skipped',settled=true,reserved_bytes=0,updated=now() where id=$1 and not settled returning id", itemID); resRow != nil {
+				releasedBytes = item.n("reserved_bytes")
+			}
 			d.rows("update jobs set updated=now() where id=$1", jobID)
 			d.rows("update copy_jobs set updated=now() where job=$1", jobID)
 			return
 		}
 		if item.s("kind") == "folder" {
 			newFolderID := rc.newNode(destOwner, targetParent, finalName, "folder")
+			alreadyNotified = true
 			d.rows(`update copy_items
 				set status='done',settled=true,reserved_bytes=0,dest_file=$2,error='',updated=now()
 				where id=$1 and not settled`, itemID, newFolderID)
@@ -1203,22 +1298,38 @@ func (d *db) claimNextCopyWork() (work *claimedCopyWork, doneStep bool) {
 		d.rows("rollback to savepoint copy_claim_step")
 		d.rows("release savepoint copy_claim_step")
 		msg := copyFailureMessage(claimErr)
-		d.rows(`update copy_items
+		var failReleased int64
+		if resRow := d.one(`update copy_items
 			set status='failed',settled=true,reserved_bytes=0,dest_pool='',error=$2,updated=now()
-			where id=$1 and not settled`, itemID, msg)
-		d.advanceOrFinalizeCopyJobLocked(jobID, actor, destOwner, jobDestParent)
+			where id=$1 and not settled
+			returning id`, itemID, msg); resRow != nil {
+			failReleased = item.n("reserved_bytes")
+		}
+		outcome := d.advanceOrFinalizeCopyJobLocked(jobID, actor, destOwner, jobDestParent, failReleased, false, now)
 		d.rows("COMMIT")
 		inTx = false
+		for _, fid := range recoveredFinalized {
+			applyCopyNotifyOutcome(fid, copyNotifyFinished, now)
+		}
+		applyCopyNotifyOutcome(jobID, outcome, now)
 		d.flushNotifications()
 		return nil, true
 	}
 
 	d.rows("release savepoint copy_claim_step")
+	outcome := copyNotifyNone
 	if claimed == nil {
-		d.advanceOrFinalizeCopyJobLocked(jobID, actor, destOwner, jobDestParent)
+		outcome = d.advanceOrFinalizeCopyJobLocked(jobID, actor, destOwner, jobDestParent, releasedBytes, alreadyNotified, now)
+	} else if hasPendingCopyProgressNotify(jobID) && shouldEmitCopyProgressNotify(jobID, now) {
+		d.notifyCopyProgress(destOwner, jobDestParent, actor)
+		outcome = copyNotifyEmitted
 	}
 	d.rows("COMMIT")
 	inTx = false
+	for _, fid := range recoveredFinalized {
+		applyCopyNotifyOutcome(fid, copyNotifyFinished, now)
+	}
+	applyCopyNotifyOutcome(jobID, outcome, now)
 	d.flushNotifications()
 	return claimed, true
 }
@@ -1229,16 +1340,23 @@ func (d *db) failRunningCopyItem(work *claimedCopyWork, msg string) {
 	inTx = true
 	defer func() {
 		if inTx {
+			d.discardNotifications()
 			_ = d.rollbackExplicit()
 		}
 	}()
+	now := copyProgressNotifyNow()
 	d.rows("select pg_advisory_xact_lock(915277)")
-	d.rows(`update copy_items
-		set status='failed',settled=true,reserved_bytes=0,dest_pool='',error=$2,updated=now()
-		where id=$1 and status='running' and not settled`, work.item.s("id"), msg)
-	d.advanceOrFinalizeCopyJobLocked(work.jobID, work.actor, work.destOwner, work.jobDestParent)
+	var releasedBytes int64
+	if ci := d.one(`select reserved_bytes from copy_items where id=$1 and status='running' and not settled for update`, work.item.s("id")); ci != nil {
+		d.rows(`update copy_items
+			set status='failed',settled=true,reserved_bytes=0,dest_pool='',error=$2,updated=now()
+			where id=$1 and status='running' and not settled`, work.item.s("id"), msg)
+		releasedBytes = ci.n("reserved_bytes")
+	}
+	outcome := d.advanceOrFinalizeCopyJobLocked(work.jobID, work.actor, work.destOwner, work.jobDestParent, releasedBytes, false, now)
 	d.rows("COMMIT")
 	inTx = false
+	applyCopyNotifyOutcome(work.jobID, outcome, now)
 	d.flushNotifications()
 }
 
@@ -1399,10 +1517,12 @@ func (d *db) commitCopiedFilePhase(work *claimedCopyWork, tmpBase, tmpRel string
 			}
 		}
 		if inTx {
+			d.discardNotifications()
 			_ = d.rollbackExplicit()
 		}
 	}()
 
+	now := copyProgressNotifyNow()
 	d.rows("BEGIN")
 	inTx = true
 	d.rows("select pg_advisory_xact_lock(915277)")
@@ -1422,6 +1542,8 @@ func (d *db) commitCopiedFilePhase(work *claimedCopyWork, tmpBase, tmpRel string
 	notifLen := len(d.pendingNotifs)
 	changeLen := len(d.pendingChanges)
 	var commitErr any
+	var releasedBytes int64
+	alreadyNotified := false
 
 	func() {
 		defer func() {
@@ -1436,7 +1558,9 @@ func (d *db) commitCopiedFilePhase(work *claimedCopyWork, tmpBase, tmpRel string
 		rc := &request{db: d, uid: work.actor}
 		targetParent, finalName, overwriteTarget, skipped := d.resolveCopyTargetAndCollision(rc, work.jobID, work.destOwner, work.conflictMode, ci)
 		if skipped {
-			d.rows("update copy_items set status='skipped',settled=true,reserved_bytes=0,dest_pool='',updated=now() where id=$1 and status='running' and not settled", itemID)
+			if resRow := d.one("update copy_items set status='skipped',settled=true,reserved_bytes=0,dest_pool='',updated=now() where id=$1 and status='running' and not settled returning id", itemID); resRow != nil {
+				releasedBytes = ci.n("reserved_bytes")
+			}
 			d.rows("update jobs set updated=now() where id=$1", work.jobID)
 			d.rows("update copy_jobs set updated=now() where job=$1", work.jobID)
 			return
@@ -1505,10 +1629,12 @@ func (d *db) commitCopiedFilePhase(work *claimedCopyWork, tmpBase, tmpRel string
 			destFileID = overwriteTarget
 			newVerID = rc.version(destFileID, newBlobID)
 			rc.change(work.destOwner, destFileID, "overwrite", work.actor)
+			alreadyNotified = true
 		} else {
 			destFileID = rc.newNode(work.destOwner, targetParent, finalName, "file")
 			newVerID = rc.version(destFileID, newBlobID)
 			rc.change(work.destOwner, destFileID, "copy", work.actor)
+			alreadyNotified = true
 		}
 		if !rc.copyMediaMetadataForBlob(ci.s("src_version_id"), ci.s("src_blob"), destFileID, newVerID, newBlobID) {
 			rc.enqueueMediaProbe(destFileID, newVerID, finalName, work.srcSize)
@@ -1554,13 +1680,18 @@ func (d *db) commitCopiedFilePhase(work *claimedCopyWork, tmpBase, tmpRel string
 		d.rows("rollback to savepoint copy_commit_step")
 		d.rows("release savepoint copy_commit_step")
 		msg := copyFailureMessage(commitErr)
-		d.rows(`update copy_items
+		var failReleased int64
+		if resRow := d.one(`update copy_items
 			set status='failed',settled=true,reserved_bytes=0,dest_pool='',error=$2,updated=now()
-			where id=$1 and status='running' and not settled`, itemID, msg)
-		d.advanceOrFinalizeCopyJobLocked(work.jobID, work.actor, work.destOwner, work.jobDestParent)
+			where id=$1 and status='running' and not settled
+			returning id`, itemID, msg); resRow != nil {
+			failReleased = ci.n("reserved_bytes")
+		}
+		outcome := d.advanceOrFinalizeCopyJobLocked(work.jobID, work.actor, work.destOwner, work.jobDestParent, failReleased, false, now)
 		d.rows("COMMIT")
 		inTx = false
 		committedStep = true
+		applyCopyNotifyOutcome(work.jobID, outcome, now)
 		d.flushNotifications()
 		return
 	}
@@ -1571,10 +1702,11 @@ func (d *db) commitCopiedFilePhase(work *claimedCopyWork, tmpBase, tmpRel string
 		removeCopyPoolFile(work.destPool, work.destDriver, work.destMarker, tmpRel)
 		tmpRemoved = true
 	}
-	d.advanceOrFinalizeCopyJobLocked(work.jobID, work.actor, work.destOwner, work.jobDestParent)
+	outcome := d.advanceOrFinalizeCopyJobLocked(work.jobID, work.actor, work.destOwner, work.jobDestParent, releasedBytes, alreadyNotified, now)
 	d.rows("COMMIT")
 	inTx = false
 	committedStep = true
+	applyCopyNotifyOutcome(work.jobID, outcome, now)
 	d.flushNotifications()
 }
 
