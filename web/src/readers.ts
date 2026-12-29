@@ -194,6 +194,7 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  coding.setAttribute('aria-label',t('文本编码|Text encoding|文字コード'))
  const find=input('query','search')
  find.placeholder=t('在文本中查找|Find in text|テキストを検索')
+ find.setAttribute('aria-label',t('在文本中查找|Find in text|テキストを検索'))
  const area=div();area.className='reading'
  const isMD=/\.md$/i.test(name)
  let renderMD=isMD
@@ -281,6 +282,7 @@ export function archiveView(body:HTMLElement,src:(action:string)=>string,opts?:A
  const entries=Array.isArray(r.items)?r.items:[]
  const box=div(),path=row(),filter=input('entry','search')
  filter.placeholder=t('查找压缩包内的文件|Search archive|アーカイブを検索')
+ filter.setAttribute('aria-label',t('查找压缩包内的文件|Search archive|アーカイブを検索'))
  const noticeText=opts?.previewOnly
   ?'仅预览分享：仅可浏览 ZIP 目录结构，不提供单个条目或压缩包下载（无法阻止截图或录屏）。|Preview-only share: ZIP directory preview only; downloading entries or the archive is disabled (cannot prevent screenshots or recording).|プレビュー専用共有：ZIP内のディレクトリ構成のみ閲覧できます。個別ファイル・アーカイブのダウンロードは無効です（画面キャプチャは防げません）。'
   :opts?.isPublic

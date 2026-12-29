@@ -101,12 +101,24 @@ export function accessPolicy(grid:Data,version:number){
 }
 function defaults(grid:Data,version:number){
  const panel=div(),nav=row()
- for(const dir of Object.keys(directions)){
+ const dirEntries=Object.keys(directions)
+ const tabBtns:HTMLButtonElement[]=[]
+ const sectionsList:HTMLElement[]=[]
+ const selectDir=(activeIdx:number)=>{
+  tabBtns.forEach((b,idx)=>{
+   const on=idx===activeIdx
+   b.classList.toggle('active',on)
+   b.setAttribute('aria-pressed',String(on))
+  })
+  sectionsList.forEach((s,idx)=>{s.hidden=idx!==activeIdx})
+ }
+ dirEntries.forEach((dir,idx)=>{
  const section=div()
- section.hidden=dir!=='device'
- nav.append(btn(directions[dir],()=>{
- for(const sibling of panel.children)(sibling as HTMLElement).hidden=sibling!==section
- },'outline'))
+ section.hidden=idx!==0
+ sectionsList.push(section)
+ const tabBtn=btn(directions[dir],()=>selectDir(idx),'outline')
+ tabBtns.push(tabBtn)
+ nav.append(tabBtn)
  const opts=keys(grid,dir)
  const f=form('保存默认权限|Save defaults|既定権限を保存',async v=>{
  const values:Data={}
@@ -126,7 +138,8 @@ function defaults(grid:Data,version:number){
  }))
  section.append(f)
  panel.append(section)
- }
+ })
+ selectDir(0)
  return div(nav,hint('默认权限仅在服务端开放并启用相应协议后生效。|Defaults apply only to admitted, enabled protocols.|承認され有効なプロトコルにのみ適用されます。'),panel)
 }
 

@@ -208,7 +208,8 @@ function confirmSkipBackup():Promise<boolean>{
  })
 }
 function secretInputRow(el:HTMLInputElement){
- const toggle=btn('◉',()=>{el.type=el.type==='password'?'text':'password'},'icon','显示或隐藏内容|Show or hide value|表示切替')
+ const toggle=btn('◉',()=>{el.type=el.type==='password'?'text':'password';toggle.setAttribute('aria-pressed',String(el.type==='text'))},'icon','显示或隐藏内容|Show or hide value|表示切替')
+ toggle.setAttribute('aria-pressed','false')
  return row(el,toggle)
 }
 function leaveSetup(dest:string){

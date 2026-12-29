@@ -1296,6 +1296,7 @@ export function smtpPanel(signal?:AbortSignal){
 export const transfersLabel='远端传输|Remote transfers|リモート転送'
 export function transfers(poolId=''){
  const results=div(),filter=select('status',{'':'全部|All|すべて',queued:'等待传输|Queued|待機中',failed:'失败|Failed|失敗',done:'完成|Done|完了'})
+ filter.setAttribute('aria-label',t('按传输状态筛选|Filter transfers by status|転送ステータスで絞り込み'))
  const update=()=>load(results,async()=>{
  const items=await list('/admin/transfers'+query({poolId}))
  const rows=items.filter(x=>!filter.value||x.status===filter.value)

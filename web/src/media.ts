@@ -1771,6 +1771,7 @@ export function share(x:Entry,onChanged?:()=>void){
     const key='/shares/'+id(m.id)
     const peer={username:m.username,displayName:m.userDisplayName,avatarUrl:m.userAvatarUrl}
     const peerName=String(m.userDisplayName||m.username||'')
+    permSelect.setAttribute('aria-label',`${peerName} · ${t(labels.permission)}`)
     const revokeConfirm=lang()==='en'
      ?`Revoke in-site access for "${peerName}"? They will lose access to this folder, while content already downloaded to their device cannot be recalled.`
      :lang()==='ja'
@@ -1878,6 +1879,7 @@ export function shares(signal?:AbortSignal){
  createNotice.hidden=true
  createNotice.setAttribute('role','status')
  const filter=select('status',{'':'全部|All|すべて',active:'生效中|Active|有効',soon:'即将过期|Expiring|期限間近',expired:'已过期/用尽|Expired / limit reached|期限切れ・上限',revoked:'已撤销|Revoked|失効'})
+ filter.setAttribute('aria-label',t('按状态筛选|Filter by status|ステータスで絞り込み'))
  const selectedIds=new Set<string>()
  let loadSeq=0,loadCtrl:AbortController|null=null,currentInternal=false
  let latestRows:Data[]=[],latestVisible:Data[]=[],latestPolicy:LinkPolicy=normalizePolicy()
@@ -2010,6 +2012,7 @@ export function shares(signal?:AbortSignal){
      if(r.fileId)ops.append(btn(openLabel,()=>go('files/'+id(String(r.fileId))),'outline'))
      if(isOwner){
       const e=select('permission',permission,r.permission)
+      e.setAttribute('aria-label',`${folderName} · ${peerLabel} · ${t(labels.permission)}`)
       ops.append(e,btn(save,()=>run(()=>patch(key,{permission:e.value})),'outline'))
       const revokeConfirm=lang()==='en'
        ?`Revoke "${peerLabel}"'s access to "${folderName}"? Content already downloaded to their device cannot be recalled.`

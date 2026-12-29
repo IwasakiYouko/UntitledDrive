@@ -345,7 +345,7 @@ dialog.viewer>.viewerNotice{flex-shrink:0}
 .sidebar{display:none;position:fixed;z-index:5;inset:56px 18% 0 0;box-shadow:var(--shadow-2)}
 .sidebar.open{display:flex}
 .bottom{justify-content:space-around;align-items:center;min-height:64px;border-top:var(--line);background:var(--surface);padding-bottom:env(safe-area-inset-bottom)}
-.bottom button{padding:6px;flex:1}
+.bottom button{padding:6px 4px;flex:1;font-size:12px;line-height:1.25;white-space:normal}
 .bottom .active{box-shadow:inset 0 3px var(--primary)}
 button,input,select,.icon{min-height:44px}
 .icon{width:44px}
@@ -636,7 +636,11 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
  .tasks{max-height:calc(100dvh - 24px)}
 }
 @media(max-width:359px){
- .grid{grid-template-columns:1fr}
+ .grid,.spaceMetrics{grid-template-columns:1fr}
+ .scroll,.card,dialog,.center{padding:12px}
+ .bottom button{font-size:11px;padding:6px 2px}
+ .legalModal{width:min(760px,98vw)}
+ .pager{justify-content:center}
 }
 @media(forced-colors:active){
  :focus-visible{outline:2px solid Highlight;outline-offset:2px}
@@ -647,7 +651,18 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
  .fileRow.selected{border-left:4px solid Highlight;outline:2px solid Highlight;outline-offset:-2px}
  .grid .fileRow.selected{border:2px solid Highlight;border-left-width:5px}
  .selectChip,.stateTag.currentTag,.primary,.snapPick.selected{border:1px solid Highlight;background:Highlight;color:HighlightText;forced-color-adjust:none}
- .snapCard.selected{border:2px solid Highlight;border-left-width:5px}
+ .snapCard.selected,.userCard.current,.linkCard.selected,.notifCard.unread{border:2px solid Highlight;border-left-width:5px}
+ .userCard.batchSelected:not(.current){border:2px dashed Highlight}
+ .stateTag,.detailBadge,.sharedMark{border:1px solid CanvasText}
+ .stateTag.bad{border:2px solid Highlight}
+ .stateTag.unknown{border:1px dashed CanvasText}
+ .navBadge{border:1px solid Highlight;background:Highlight;color:HighlightText;forced-color-adjust:none}
+ .termsUpdateBanner,.legalBuiltinCard,.shareNoteBox,.shareNoteBanner,.siteReadOnlyBox,.peakCard,.roleExBox,.providerCard,.cacheCatCard,.manualKeyBox,.totpSummary{border:1px solid CanvasText}
+ .termsUpdateBanner.warn{border:2px solid CanvasText;border-left:5px solid Highlight}
+ .termsUpdateBanner.ready{border:2px solid Highlight;border-left-width:5px}
+ .legalDiffAdd{border-left:4px solid Highlight}
+ .legalDiffDel{border-left:4px dashed Highlight}
+ .capacity.warn,.capacity.danger{border-left:4px solid Highlight}
  .tools.selecting{border:2px solid Highlight}
  .active,.sidebar .active{border-left:4px solid Highlight;outline:1px solid Highlight;outline-offset:-1px}
  .bottom .active{border-top:3px solid Highlight}

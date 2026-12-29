@@ -407,10 +407,16 @@ function destination(items:Entry[],action:string,label:string){
  const renderDestBox=()=>{
   const inSharedList=curKey===SHARED_PICKER_ROOT
   const isCrossOwnerTarget=isCopy&&!inSharedList&&Boolean(curTargetOwnerId)&&items.some(y=>Boolean(y.ownerId)&&y.ownerId!==curTargetOwnerId)
+  const makeRootTab=(lbl:string,target:string)=>{
+   const on=activeRoot===target
+   const b=btn(lbl,()=>{activeRoot=target;void browse(target,false)},on?'primary':'outline')
+   b.setAttribute('aria-pressed',String(on))
+   return b
+  }
   const rootTabs=isCopy?[row(
-   btn(views.files,()=>{activeRoot='';void browse('',false)},activeRoot===''?'primary':'outline'),
-   btn('与我共享（可写）|Shared with me (writable)|共有フォルダ（書込可）',()=>{activeRoot=SHARED_PICKER_ROOT;void browse(SHARED_PICKER_ROOT,false)},activeRoot===SHARED_PICKER_ROOT?'primary':'outline'),
-   ...(canCopyToCurrentShare?[btn('当前共享目录|Current shared folder|現在の共有フォルダ',()=>{activeRoot=shareRoot;void browse(shareRoot,false)},activeRoot===shareRoot?'primary':'outline')]:[])
+   makeRootTab(views.files,''),
+   makeRootTab('与我共享（可写）|Shared with me (writable)|共有フォルダ（書込可）',SHARED_PICKER_ROOT),
+   ...(canCopyToCurrentShare?[makeRootTab('当前共享目录|Current shared folder|現在の共有フォルダ',shareRoot)]:[])
   )]:[]
   const rootNav=isSharedMove
    ?[hint('仅限当前共享目录范围内移动（不可混入个人目录）|Move is restricted to this shared folder scope|移動先はこの共有フォルダ内に限定されます'),...curCrumbs.map((x,idx)=>btn((idx?'› ':'')+x.name,()=>void browse(x.id,false)))]
@@ -797,11 +803,14 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   return label
  }
  const sort=select('sort',{...(search?{rank:'相关度|Relevance|関連度'}:{}),...(page==='shared'?{sharedAt:labels.sharedAt}:{}),...(trash?{deletedAt:labels.deletedAt}:{}),name:labels.name,size:labels.size,...(trash?{}:{updatedAt:labels.updatedAt})},search?'rank':page==='shared'?'sharedAt':trash?'deletedAt':page==='large'?'size':pref('sort',home?'name':'updatedAt'))
+ sort.setAttribute('aria-label',t('排序方式|Sort by|並び替え'))
  const type=select('type',{'':'全部类型|All types|全種類',folder:'文件夹|Folder|フォルダ',image:views.images,audio:views.audio,video:views.videos,doc:views.documents,zip:views.archives,other:'其他|Other|その他'})
+ type.setAttribute('aria-label',t('按类型筛选|Filter by type|種類で絞り込み'))
  type.onchange=()=>apply()
  let desc=pref('order',home?'asc':'desc')==='desc',grid=pref('layout',page==='images'||page==='videos'?'grid':'list')==='grid'
  const savePref=(k:string,v:string)=>prefs({[k]:v}).catch(fail)
  filter.placeholder=t('筛选当前列表|Filter this list|一覧を絞り込む')
+ filter.setAttribute('aria-label',t('筛选当前列表|Filter this list|一覧を絞り込む'))
  filter.maxLength=FOLDER_FILTER_MAX_BYTES
  const root=t(search?'搜索结果|Results|検索結果':page==='large'?'大文件|Large files|大容量ファイル':page==='other'?'其他文件|Other files|その他のファイル':views[page])
  function createFolderAudioLoader():AudioPlaylistLoader{
@@ -1004,7 +1013,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const cb=input(k,'checkbox',chosen.includes(k)),i=chosen.indexOf(k)
  cb.onchange=()=>{chosen=cb.checked?[...chosen,k]:chosen.filter(c=>c!==k);update()}
  const move=(j:number)=>{chosen.splice(i,1);chosen.splice(j,0,k);update()}
- box.append(row(field(cols[k],cb),i>0&&btn('↑',()=>move(i-1),'end icon'),i>=0&&i<chosen.length-1&&btn('↓',()=>move(i+1),'icon')))
+ box.append(row(
+  field(cols[k],cb),
+  i>0&&btn('↑',()=>move(i-1),'end icon',`${t(cols[k])} · ${t('上移|Move up|上へ移動')}`),
+  i>=0&&i<chosen.length-1&&btn('↓',()=>move(i+1),'icon',`${t(cols[k])} · ${t('下移|Move down|下へ移動')}`)
+ ))
  }
  }
  render()
@@ -1767,9 +1780,22 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   applyFilter()
  }
  sort.onchange=()=>{void savePref('sort',sort.value);if(home){area.scrollTop=0;void fetchFilesFn?.()}else apply()}
- const arrow=btn(desc?'↓':'↑',()=>{desc=!desc;arrow.textContent=desc?'↓':'↑';void savePref('order',desc?'desc':'asc');if(home){area.scrollTop=0;void fetchFilesFn?.()}else apply()})
+ const syncOrderBtn=(el:HTMLButtonElement)=>{
+  el.textContent=desc?'↓':'↑'
+  const tip=t(desc?'排序方向：降序（点击切换为升序）|Sort order: descending (switch to ascending)|並び順：降順（昇順に切替）':'排序方向：升序（点击切换为降序）|Sort order: ascending (switch to descending)|並び順：昇順（降順に切替）')
+  el.title=tip;el.setAttribute('aria-label',tip)
+ }
+ const arrow=btn(desc?'↓':'↑',()=>{desc=!desc;syncOrderBtn(arrow);void savePref('order',desc?'desc':'asc');if(home){area.scrollTop=0;void fetchFilesFn?.()}else apply()},'icon')
+ syncOrderBtn(arrow)
+ const syncViewBtn=(el:HTMLButtonElement)=>{
+  el.setAttribute('aria-pressed',String(grid))
+  const tip=t(grid?'当前网格视图（切换为列表视图）|Grid view (switch to list view)|グリッド表示（リスト表示へ切替）':'当前列表视图（切换为网格视图）|List view (switch to grid view)|リスト表示（グリッド表示へ切替）')
+  el.title=tip;el.setAttribute('aria-label',tip)
+ }
+ const viewBtn=btn('▦',()=>{grid=!grid;vStart=-1;vEnd=-1;syncViewBtn(viewBtn);void savePref('layout',grid?'grid':'list');draw()},'icon','视图|View|表示')
+ syncViewBtn(viewBtn)
  toolbar.className='row toolbar';tools.className='row tools';crumb.className='row crumbs'
- toolbar.append(crumb,sort,arrow,btn('▦',()=>{grid=!grid;vStart=-1;vEnd=-1;void savePref('layout',grid?'grid':'list');draw()},'icon','视图|View|表示'),inspectBtn)
+ toolbar.append(crumb,sort,arrow,viewBtn,inspectBtn)
  if(search)toolbar.append(type)
  if(page==='recent'){sort.hidden=true;arrow.hidden=true}
  const newFolderBtn=home?btn('＋',()=>{if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}create(parent)},'icon',newFolder):null

@@ -13,7 +13,9 @@ const login='登录|Sign in|ログイン',reg='注册|Register|登録',forgot='�
 let authConsentSeq=0
 export function password(name='password'){
  const e=input(name,'password');e.required=true
- return field(labels.password,row(e,btn('◉',()=>{e.type=e.type==='password'?'text':'password'},'icon','显示或隐藏密码|Show or hide password|表示切替')))
+ const toggle=btn('◉',()=>{e.type=e.type==='password'?'text':'password';toggle.setAttribute('aria-pressed',String(e.type==='text'))},'icon','显示或隐藏密码|Show or hide password|表示切替')
+ toggle.setAttribute('aria-pressed','false')
+ return field(labels.password,row(e,toggle))
 }
 export function guest(...kids:Child[]){
  const s=state.site

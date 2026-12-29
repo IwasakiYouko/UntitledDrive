@@ -85,6 +85,7 @@ interface ByteControlOpts{
  emptyHint?:string
  zeroHint?:string
 }
+let byteFieldSeq=0
 function createByteControl(opts:ByteControlOpts){
  const perSec=!!opts.perSecond
  const decimal=perSec||opts.unitSystem==='decimal'
@@ -97,24 +98,33 @@ function createByteControl(opts:ByteControlOpts){
  let parseError=''
  let unitSwitchedNote=false
 
+ const fieldId='byte-ctrl-'+(++byteFieldSeq)
+ const previewId=fieldId+'-preview'
+ const errId=fieldId+'-err'
  const numEl=h('input')
+ numEl.id=fieldId
  numEl.type='text'
  numEl.inputMode='decimal'
  numEl.autocomplete='off'
  numEl.placeholder=opts.allowEmpty?t('留空使用默认值|Leave blank for default|空欄で既定値'):opts.minBytes&&opts.minBytes>0?'1':'0'
+ numEl.setAttribute('aria-describedby',`${previewId} ${errId}`)
  const unitEl=h('select','byteUnit')
  unitEl.setAttribute('aria-label',t('显示与输入单位|Display and input unit|表示・入力単位'))
  for(const u of unitChoices)unitEl.add(new Option(byteUnitLabels[u]+(perSec?'/s':''),u))
  unitEl.value=unit
 
  const preview=h('small','muted wrap')
+ preview.id=previewId
  const errLine=h('small','error wrap')
+ errLine.id=errId
+ errLine.setAttribute('role','alert')
 
  const syncDisplay=(keepRawInput=false)=>{
   if(!keepRawInput){
    const formatted=formatBytesInUnit(exactBytes,unit)
    numEl.value=formatted.text
   }
+  numEl.setAttribute('aria-invalid',parseError?'true':'false')
   errLine.textContent=parseError
   if(parseError){
    preview.textContent=''
@@ -194,8 +204,10 @@ function createByteControl(opts:ByteControlOpts){
  }
 
  syncDisplay(false)
+ const labelEl=h('label','',t(opts.label))
+ labelEl.htmlFor=fieldId
  const el=h('div','field byteField',
-  h('span','',t(opts.label)),
+  labelEl,
   h('div','row byteRow',numEl,unitEl),
   preview,
   errLine
@@ -1821,7 +1833,7 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
          await del('/admin/groups/'+id(gid)+'/members/'+id(String(mu.id)))
          toast(t('已移出存储用户组|Removed member from storage group|メンバーをグループから外しました'))
          await afterMutate()
-        }),'icon','移出用户组|Remove from group|グループから外す')
+        }),'icon',`${String(mu.displayName||mu.username||mu.id)} · ${t('移出用户组|Remove from group|グループから外す')}`)
        ))
        :[hint('暂无成员（可在「用户与配额」中编辑用户指定所属组）|No members yet (assign in Users and quotas)|メンバーなし（「ユーザーと容量」で割り当て可能）')])
      )
@@ -2194,7 +2206,13 @@ function usersPanel(signal?:AbortSignal){
   prevBtn.disabled=page<=1
   const nextBtn=btn('下一页|Next|次のページ',()=>{if(hasMore){page++;void fetchPage(true)}},'outline')
   nextBtn.disabled=!hasMore
-  const info=h('small','muted',`${t('第|Page|')} ${page} / ${totalPages} ${t('页|pages|ページ')} · ${t('共|Total|合計')} ${total} ${t('人|users|人')}`)
+  const curLang=lang()
+  const pageText=curLang==='en'
+   ?`Page ${page} of ${totalPages} · ${total} ${total===1?'user':'users'}`
+   :curLang==='ja'
+    ?`${page} / ${totalPages} ページ · 合計 ${total} 人`
+    :`第 ${page} / ${totalPages} 页 · 共 ${total} 人`
+  const info=h('small','muted',pageText)
   pager.replaceChildren(prevBtn,info,nextBtn)
  }
 
@@ -2803,6 +2821,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
  if(root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>transfers()))
  const filter=input('q','search')
  filter.placeholder=t('筛选|Filter|絞り込み')
+ filter.setAttribute('aria-label',t('筛选后台任务|Filter background jobs|バックグラウンドタスクを絞り込み'))
  const jobsLive=h('span','srOnly')
  jobsLive.setAttribute('role','status')
  jobsLive.setAttribute('aria-live','polite')
@@ -2956,6 +2975,7 @@ function records(key:string){
  const activePoolJobs=poolJobs.filter(j=>(j.kind==='migrate'||j.kind==='replicate')&&!['done','cancelled'].includes(String(j.status||'')))
  const table=div(),filter=input('q','search')
  filter.placeholder=t('筛选|Filter|絞り込み')
+ filter.setAttribute('aria-label',t('筛选列表|Filter list|一覧を絞り込み'))
  const syncCurrentUser=()=>{
   if(key!=='users')return
   for(const el of table.children){
@@ -4391,7 +4411,7 @@ export function admin(key:string,signal?:AbortSignal){
       if(repoNotice.identityMismatch===true){
        banners.push(card(
         row(h('strong','error',t('官方仓库身份核对不通过|Official repository identity check failed|公式リポジトリの確認に失敗しました')),h('span','stateTag bad',t('已停用同步与更新|Sync & updates paused|同期・更新停止'))),
-        hint(String(repoNotice.identityError||'已停用关于正文刷新与更新检查；已发布页面与当前运行版本不受影响。')),
+        h('p','muted wrap',repoNotice.identityError?String(repoNotice.identityError):t('已停用关于正文刷新与更新检查；已发布页面与当前运行版本不受影响。|About refresh and update checks are paused; published pages and the running version are unaffected.|概要同期と更新確認を停止しています。公開中のページと稼働中のバージョンには影響しません。')),
         link('前往站点与代理重新核对|Review in Site & Proxy|サイトとプロキシで確認','admin/site','outline')
        ))
       }else{

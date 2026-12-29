@@ -38,7 +38,9 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  Object.entries(items as Data).forEach(([k,label])=>{
  if(isAdmin&&me.role!=='superadmin'&&!['dashboard','users','invites','links','media','site','audit','jobs','access','pages'].includes(k))return
  const b=link('',(isAdmin?'admin/':'')+k,k===key?'active':'')
- b.title=t(label);b.append(h('span','symbol',glyph(k)),h('span','navText',b.title));nav.append(b)
+ if(k===key)b.setAttribute('aria-current','page')
+ const sym=h('span','symbol',glyph(k));sym.setAttribute('aria-hidden','true')
+ b.title=t(label);b.setAttribute('aria-label',b.title);b.append(sym,h('span','navText',b.title));nav.append(b)
  })
  if(manager)nav.append(link(isAdmin?views.files:management,isAdmin?'files':'admin/dashboard','outline'))
  if(!isAdmin){
@@ -140,10 +142,12 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  },{signal})
  }
  const search=input('q','search');search.placeholder=t('搜索全部文件…|Search all files…|すべてのファイルを検索…')
+ search.setAttribute('aria-label',t('搜索全部文件|Search all files|すべてのファイルを検索'))
  if(page==='search')search.value=arg
  search.maxLength=100
  const parent=page==='files'?arg:scope
  const scopeSelect=select('scope',{'':'全部|All|すべて',[parent||'-']:'此文件夹|This folder|このフォルダ'},scope)
+ scopeSelect.setAttribute('aria-label',t('搜索范围|Search scope|検索範囲'))
  const searchPath=(q:string)=>'search/'+id(q)+(scopeSelect.value?'/'+id(scopeSelect.value):'')
  const searchBox=h('form','search',search,!!parent&&scopeSelect),suggest=div();suggest.classList.add('suggest');searchBox.append(suggest)
  let timer=0,version=0,suggestCtrl:AbortController|null=null,lastSuggestKey=scopeSelect.value+'\0'+search.value.trim()
@@ -323,7 +327,12 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   setNavOpen(false)
  },{signal})
  const top=h('header','row top',menuBtn,logo(),searchBox,uploadBtn,bell,profileBtn)
- const bottom=h('nav','bottom mobile',...['files','recent','links','settings'].map(k=>link(views[k]||sections[k],k,page===k?'active':'')))
+ const bottom=h('nav','bottom mobile',...['files','recent','links','settings'].map(k=>{
+  const b=link(views[k]||sections[k],k,page===k?'active':'')
+  if(page===k)b.setAttribute('aria-current','page')
+  return b
+ }))
+ bottom.setAttribute('aria-label',t('快捷导航|Quick navigation|クイックナビゲーション'))
  let body:HTMLElement
  if(isAdmin)body=lazyMount(async s=>(await lazyChunk(()=>import('./admin'))).admin(key,s),signal)
  else if(page==='links')body=lazyMount(async s=>(await lazyChunk(()=>import('./media'))).shares(s),signal)

@@ -742,7 +742,7 @@ export function branding(values:Data){
  preview.src=background=data;preview.hidden=false
  }catch(e){fail(e);file.value=''}
  }
- const el=div(field('登录背景|Login background|ログイン背景',file),preview,btn('恢复默认背景|Reset background|背景をリセット',clear),field('启用站点配色|Enable site color|サイト配色',use),primary)
+ const el=div(field('登录背景|Login background|ログイン背景',file),preview,btn('恢复默认背景|Reset background|背景をリセット',clear),field('启用站点配色|Enable site color|サイト配色',use),field('站点主色|Site primary color|サイトメインカラー',primary))
  return {el,read:()=>({background,primary:use.checked?primary.value:'',custom:undefined})}
 }
 const clamp=(v:number,min:number,max:number)=>Math.max(min,Math.min(max,v))
