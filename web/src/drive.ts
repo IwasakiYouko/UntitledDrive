@@ -673,25 +673,88 @@ function trashMove(xs:Entry[]){
   },5000,failed.length>0)
  })()
 }
-function versions(x:Entry){
+function versionCompareSummary(v:Data,cur?:Data):string{
+ if(v.current||!cur)return ''
+ if(v.hash&&cur.hash&&String(v.hash)===String(cur.hash)){
+  return t('与当前版本内容一致（SHA-256 相同）|Identical to current version (same SHA-256)|現在のバージョンと同一内容（SHA-256 一致）')
+ }
+ if(typeof v.size==='number'&&typeof cur.size==='number'){
+  const diff=v.size-cur.size
+  const l=lang()
+  if(diff===0)return t('与当前版本大小相同（内容不同）|Same size as current version (different content)|現在のバージョンと同サイズ（内容相違）')
+  if(diff>0)return l==='en'?`${size(diff)} larger than current`:l==='ja'?`現在より +${size(diff)} 大きい`:`比当前大 +${size(diff)}`
+  return l==='en'?`${size(-diff)} smaller than current`:l==='ja'?`現在より -${size(-diff)} 小さい`:`比当前小 -${size(-diff)}`
+ }
+ return ''
+}
+function versionRestorePrompt(name:string,vNum:number,created:string):string{
+ const l=lang()
+ const when=created?`（${created}）`:''
+ const whenEn=created?` (${created})`:''
+ if(l==='en')return `Restore "${name}" to version #${vNum}${whenEn}? This creates a new current version with that content without overwriting or deleting existing versions.`
+ if(l==='ja')return `「${name}」をバージョン #${vNum}${when}へ復元しますか？この履歴内容で新しい現在バージョンが作成され、既存の履歴は削除されません。`
+ return `确定将「${name}」还原到版本 #${vNum}${when} 吗？还原会以该历史内容生成一个全新的当前版本，原有历史版本不会被覆盖或删除。`
+}
+function versionDeletePrompt(name:string,vNum:number,created:string,bytes?:number):string{
+ const l=lang()
+ const when=created?`（${created}）`:''
+ const whenEn=created?` (${created})`:''
+ const sz=typeof bytes==='number'&&bytes>0?size(bytes):''
+ if(l==='en')return `Permanently delete historical version #${vNum}${whenEn} of "${name}"${sz?` (${sz})`:''}? This cannot be undone and immediately frees its quota space.`
+ if(l==='ja')return `「${name}」の履歴バージョン #${vNum}${when}${sz?`（${sz}）`:''}を完全に削除しますか？この操作は取り消せず、使用中の容量が解放されます。`
+ return `确定永久删除「${name}」的历史版本 #${vNum}${when}${sz?`（${sz}）`:''} 吗？删除后无法恢复，并释放该版本占用的配额空间。`
+}
+function versions(x:Entry,opener?:HTMLElement|null,onChanged?:()=>void){
  const box=div(),d=modal(labels.versions,h('strong','wrap',x.name),box),path=filePath(x.id)+'/versions'
  const canWriteVer=x.permission!=='read'
+ if(opener){
+  d.dataset.customFocus='1'
+  d.addEventListener('close',()=>{
+   if(opener.isConnected&&!document.querySelector('dialog[open]'))opener.focus({preventScroll:true})
+  },{once:true})
+ }
  void load(box,async()=>{
  const data=await list(path)
- return data.length?data.map(v=>{
+ if(!data.length)return [hint(empty)]
+ const curVer=data.find(item=>item.current)
+ const guide=hint(canWriteVer
+  ?'还原历史版本会生成一个新的当前版本，原有历史不会被覆盖；全部保留版本均计入配额。|Restoring a historical version creates a new current version without overwriting older versions; all retained versions count toward quota.|履歴を復元すると新しい現在バージョンが作成され、過去の履歴は上書きされません。保持中の全バージョンが容量に計上されます。'
+  :'您对当前文件仅有只读权限，可预览、下载历史版本或复制 SHA-256，无法还原或删除版本。|You have read-only access to this file: you can preview, download, or copy SHA-256 for historical versions, but cannot restore or delete them.|このファイルは閲覧のみ権限のため、履歴のプレビュー・ダウンロード・SHA-256 コピーのみ可能です（復元・削除不可）。')
+ return [guide,...data.map((v,idx)=>{
  const key=v.id||v.versionId,pathV=path+'/'+id(key)
- const act=(label:string,fn:Action,cls='')=>btn(label,()=>ask(label,x.name,async()=>{await fn();d.close();await refresh();notifySpaceAndFilesChanged()}),cls)
- const verFacts:Data={current:v.current,size:v.size,authorName:v.authorName||v.author||null,createdAt:v.createdAt,hash:v.hash||null}
- const acts:HTMLButtonElement[]=[
-  btn('预览|Preview|プレビュー',()=>openPreview({...x,previewVersion:key,previewVersionIsHistorical:!v.current},[]),'outline'),
-  btn(downloadText,()=>download(content(x,'download')+query({versionId:key}),x.name),'outline')
- ]
- if(v.hash)acts.push(btn('复制 SHA-256|Copy SHA-256|SHA-256 をコピー',()=>copyStrict(String(v.hash),'已复制 SHA-256|SHA-256 copied|SHA-256 をコピーしました'),'outline'))
- if(canWriteVer&&!v.current){
-  acts.push(act(restore,()=>post(pathV+'/restore'),'outline'),act(remove,()=>del(pathV),'danger'))
+ const vNum=data.length-idx
+ const when=v.createdAt?date(String(v.createdAt)):''
+ const vLabel=`#${vNum}${when?' · '+when:''}`
+ const cmp=versionCompareSummary(v,curVer)
+ const act=(label:string,promptText:string,fn:Action,cls='',aria?:string)=>{
+  const b=btn(label,()=>ask(label,promptText,async()=>{await fn();d.close();onChanged?.();await refresh();notifySpaceAndFilesChanged()}),cls)
+  if(aria)b.setAttribute('aria-label',aria)
+  return b
  }
- return card(facts(verFacts),row(...acts))
- }):[hint(empty)]
+ const verFacts:Data={size:v.size,authorName:v.authorName||v.author||null,createdAt:v.createdAt,hash:v.hash||null}
+ const prevBtn=btn('预览|Preview|プレビュー',()=>openPreview({...x,previewVersion:key,previewVersionIsHistorical:!v.current},[]),'outline')
+ prevBtn.setAttribute('aria-label',`${t('预览|Preview|プレビュー')} ${vLabel}`)
+ const dlBtn=btn(downloadText,()=>download(content(x,'download')+query({versionId:key}),x.name),'outline')
+ dlBtn.setAttribute('aria-label',`${t(downloadText)} ${vLabel}`)
+ const acts:HTMLButtonElement[]=[prevBtn,dlBtn]
+ if(v.hash){
+  const cpBtn=btn('复制 SHA-256|Copy SHA-256|SHA-256 をコピー',()=>copyStrict(String(v.hash),'已复制 SHA-256|SHA-256 copied|SHA-256 をコピーしました'),'outline')
+  cpBtn.setAttribute('aria-label',`${t('复制 SHA-256|Copy SHA-256|SHA-256 をコピー')} ${vLabel}`)
+  acts.push(cpBtn)
+ }
+ if(canWriteVer&&!v.current){
+  acts.push(
+   act(restore,versionRestorePrompt(x.name,vNum,when),()=>post(pathV+'/restore'),'outline',`${t(restore)} ${vLabel}`),
+   act(remove,versionDeletePrompt(x.name,vNum,when,typeof v.size==='number'?v.size:undefined),()=>del(pathV),'danger',`${t(remove)} ${vLabel}`)
+  )
+ }
+ const head=row(
+  h('strong','',`#${vNum}`),
+  v.current?h('span','stateTag poolTag','✓ '+t('当前版本|Current version|現在のバージョン')):null,
+  cmp?h('small','muted wrap',cmp):null
+ )
+ return card(head,facts(verFacts),row(...acts))
+ })]
  })
 }
 export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
@@ -1009,7 +1072,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   focus=x;openInspector(null,true)
  }))
  if(!home&&page!=='shared')out.push(btn('打开所在文件夹|Show folder|場所を開く',()=>x.shareRootId&&!x.parentId?go('shared'):openFolder(x.parentId)))
- if(x.kind==='file')out.push(btn(labels.versions,()=>versions(x)))
+ if(x.kind==='file'){
+  const verBtn=btn(labels.versions,()=>versions(x,verBtn,clearDetails))
+  out.push(verBtn)
+ }
  out.push(btn(activityLabel,()=>openActivity(x)))
  }
  if(writable)out.push(danger(remove,'delete'))
@@ -1337,7 +1403,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(!trash&&target.kind==='file'){
    const verList=bundle?.versions
    const verCount=verList?` (${verList.length})`:''
-   const verHead=row(h('strong','',t(labels.versions)+verCount),btn('查看全部|View all|すべて表示',()=>versions(target),'outline end'))
+   const allVerBtn=btn('查看全部|View all|すべて表示',()=>versions(target,allVerBtn,clearDetails),'outline end')
+   const verHead=row(h('strong','',t(labels.versions)+verCount),allVerBtn)
    const verBody=h('div','stack detailList')
    if(isLoading){
     verBody.append(hint('加载中…|Loading…|読み込み中…'))
@@ -1348,22 +1415,31 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }else{
     const canWriteVer=target.permission!=='read'
     const baseVerPath=filePath(target.id)+'/versions'
-    for(const v of verList.slice(0,3)){
+    const curVer=verList.find(item=>item.current)
+    for(let idx=0;idx<Math.min(verList.length,3);idx++){
+     const v=verList[idx]
+     const vNum=verList.length-idx
      const vKey=String(v.id||v.versionId||'')
      const vAuthor=String(v.authorName||v.author||'')
-     const metaText=[size(typeof v.size==='number'?v.size:undefined),vAuthor,date(String(v.createdAt||''))].filter(Boolean).join(' · ')
-     const vActs:HTMLButtonElement[]=[
-      btn('预览|Preview|プレビュー',()=>openPreview({...target,previewVersion:vKey,previewVersionIsHistorical:!v.current},[]),'outline'),
-      btn(downloadText,()=>download(content(target,'download')+query({versionId:vKey}),target.name),'outline')
-     ]
+     const when=v.createdAt?date(String(v.createdAt)):''
+     const vLabel=`#${vNum}${when?' · '+when:''}`
+     const cmp=versionCompareSummary(v,curVer)
+     const metaText=[`#${vNum}`,size(typeof v.size==='number'?v.size:undefined),vAuthor,when].filter(Boolean).join(' · ')
+     const prevBtn=btn('预览|Preview|プレビュー',()=>openPreview({...target,previewVersion:vKey,previewVersionIsHistorical:!v.current},[]),'outline')
+     prevBtn.setAttribute('aria-label',`${t('预览|Preview|プレビュー')} ${vLabel}`)
+     const dlBtn=btn(downloadText,()=>download(content(target,'download')+query({versionId:vKey}),target.name),'outline')
+     dlBtn.setAttribute('aria-label',`${t(downloadText)} ${vLabel}`)
+     const vActs:HTMLButtonElement[]=[prevBtn,dlBtn]
      if(canWriteVer&&!v.current){
-      vActs.push(
-       btn(restore,()=>ask(restore,target.name,async()=>{await post(baseVerPath+'/'+id(vKey)+'/restore');clearDetails();await refresh();notifySpaceAndFilesChanged()}),'outline'),
-       btn(remove,()=>ask(remove,target.name,async()=>{await del(baseVerPath+'/'+id(vKey));clearDetails();await refresh();notifySpaceAndFilesChanged()}),'danger')
-      )
+      const rstBtn=btn(restore,()=>ask(restore,versionRestorePrompt(target.name,vNum,when),async()=>{await post(baseVerPath+'/'+id(vKey)+'/restore');clearDetails();await refresh();notifySpaceAndFilesChanged()}),'outline')
+      rstBtn.setAttribute('aria-label',`${t(restore)} ${vLabel}`)
+      const delBtn=btn(remove,()=>ask(remove,versionDeletePrompt(target.name,vNum,when,typeof v.size==='number'?v.size:undefined),async()=>{await del(baseVerPath+'/'+id(vKey));clearDetails();await refresh();notifySpaceAndFilesChanged()}),'danger')
+      delBtn.setAttribute('aria-label',`${t(remove)} ${vLabel}`)
+      vActs.push(rstBtn,delBtn)
      }
      verBody.append(h('div','stack detailSubItem',
       row(v.current?h('span','detailBadge',t('当前|Current|現在')):null,h('small','muted wrap',metaText)),
+      cmp?h('small','muted wrap',cmp):null,
       row(...vActs)
      ))
     }
