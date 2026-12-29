@@ -5,7 +5,7 @@ import {api, post, patch, del, list, response, id, query, base, ApiError, type D
 import {
   h, div, row, card, btn, link, go, form, topErrorForm, input, field, itemField,
   title, hint, t, lang, state, toast, fail, message, load, modal, ask, confirmAssetAction, copyStrict, facts,
-  size, date, appearance, customSchemeFallbackNotice, userAvatar, safeAssetURL, labels, save, retry, remove, empty, back, refresh,
+  size, date, appearance, customSchemeFallbackNotice, userAvatar, safeAssetURL, labels, save, retry, empty, back, refresh,
   views, sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin,
   notifyUnreadChanged, notifSync, lazyChunk, lazyMount, stopMiniPlayers, registerUnsavedGuard, type NotifSyncMode, type Child
 } from './ui'
@@ -1420,19 +1420,24 @@ function spaceView(user:User,signal?:AbortSignal){
 }
 function uploadsView(user:User,signal?:AbortSignal){
  const uid=user.id
- const box=div()
+ const uploadsLive=h('span','srOnly')
+ uploadsLive.setAttribute('aria-live','polite')
+ const contentHost=div()
+ const box=div(uploadsLive,contentHost)
+ const announceUploads=(msg:string)=>{uploadsLive.textContent='';queueMicrotask(()=>{if(!signal?.aborted)uploadsLive.textContent=msg})}
  let fetchSeq=0,refreshTimer=0,reqCtrl:AbortController|null=null,mountedOnce=false,needsOnlineRefresh=false
  let cancellingHere=false
+ let pendingFocusKey:string|null=null
  const clearRefreshTimer=()=>{if(refreshTimer){clearTimeout(refreshTimer);refreshTimer=0}}
  const abortReq=()=>{if(reqCtrl){reqCtrl.abort();reqCtrl=null}}
  signal?.addEventListener('abort',()=>{fetchSeq++;clearRefreshTimer();abortReq()},{once:true})
- const fetchUploads=async(opts?:{showLoading?:boolean;notifyError?:boolean})=>{
+ const fetchUploads=async(opts?:{showLoading?:boolean;notifyError?:boolean;manual?:boolean})=>{
   if(signal?.aborted||state.user?.id!==uid)return
   const showLoading=opts?.showLoading??!mountedOnce
   if(typeof navigator!=='undefined'&&navigator.onLine===false){
    needsOnlineRefresh=true
    if(!mountedOnce){
-    box.replaceChildren(h('div','error',message(new TypeError())),btn(retry,()=>void fetchUploads({showLoading:true})))
+    contentHost.replaceChildren(h('div','error',message(new TypeError())),btn(retry,()=>void fetchUploads({showLoading:true,manual:true})))
    }else if(opts?.notifyError){
     toast(message(new TypeError()),true)
    }
@@ -1443,7 +1448,7 @@ function uploadsView(user:User,signal?:AbortSignal){
   const mySeq=++fetchSeq
   const ctrl=new AbortController()
   reqCtrl=ctrl
-  if(showLoading)box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  if(showLoading)contentHost.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   try{
    const [data,spaceData]=await Promise.all([
     api('/uploads','GET',undefined,ctrl.signal),
@@ -1451,6 +1456,10 @@ function uploadsView(user:User,signal?:AbortSignal){
    ])
    if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return
    needsOnlineRefresh=false
+   const activeEl=document.activeElement
+   const hadFocusInside=activeEl instanceof HTMLElement&&contentHost.contains(activeEl)
+   const restoreKey=pendingFocusKey||(hadFocusInside?(activeEl.dataset.uploadFocus||''):'')
+   pendingFocusKey=null
    const items:Data[]=Array.isArray(data.items)?data.items:[]
    const activeIds=new Set(items.map(r=>String(r.id||'')).filter(Boolean))
    void reconcilePendingUploadReceipts(uid,signal,{skipIds:activeIds,force:true}).catch(()=>{})
@@ -1471,15 +1480,32 @@ function uploadsView(user:User,signal?:AbortSignal){
      ['本人已计入配额|Your counted used|ご自身の容量計上合計',`${fmtBytesOrUnknown(sUsed)} / ${fmtBytesOrUnknown(sQuota)}`]
     ] as Array<[string,string]>).map(([lbl,val])=>h('div','spaceMetricCard stack',h('small','muted',t(lbl)),h('strong','wrap',val)))
    ):null
+   const refreshBtn=btn('刷新|Refresh|更新',()=>{pendingFocusKey='refresh';void fetchUploads({showLoading:false,notifyError:true,manual:true})},'outline')
+   refreshBtn.dataset.uploadFocus='refresh'
+   refreshBtn.setAttribute('aria-label',t('刷新未完成上传列表|Refresh unfinished uploads|未完了アップロード一覧を更新'))
+   const spaceLink=link(views.space,'space','outline')
+   spaceLink.dataset.uploadFocus='space'
    const summaryCard=card(
     row(
      h('strong','',t('由您发起的未完成上传|Unfinished uploads you started|ご自身が開始した未完了アップロード')),
-     btn('刷新|Refresh|更新',()=>fetchUploads({showLoading:false,notifyError:true}),'outline'),
-     link(views.space,'space','outline')
+     refreshBtn,
+     spaceLink
     ),
     summaryMetrics,
     hint('此处仅列出由您发起且尚未过期的未完成上传（不含他人向您共享文件夹发起的上传）。任务大小计入目标文件夹所有者的预留配额：上传至本人目录时取消会释放本人预留；上传至他人共享文件夹时，预留计入该文件夹所有者，取消不会增加您的个人可用额度。须经服务端确认后才会从列表移除并按真实返回刷新空间用量；若未能确认，将保留该记录及操作入口，不影响已完成的文件。|Lists only unfinished uploads started by your account that have not expired (uploads started by others in folders you shared are not shown and cannot be cancelled here). Each upload’s size reserves quota on the destination folder’s owner: cancelling releases your own reservation only for your own folders, whereas uploads to another user’s shared folder reserve that owner’s quota and cancelling them will not increase your personal available allowance. Items are removed and space usage refreshes only after server confirmation; unconfirmed failures keep the item and controls intact without affecting completed files.|ご自身が開始した未期限切れの未完了アップロードのみを表示します（共有フォルダへ他者が開始したアップロードは表示されず、ここから中止できません）。各タスクのサイズは保存先フォルダ所有者の予約容量に計上されるため、ご自身のフォルダ宛てでない場合（他者の共有フォルダへのアップロード）は中止してもご自身の利用可能残量は増えません。サーバー確認後にのみ一覧から削除して容量を再取得し、未確認の失敗時は項目と操作を残します（完了済みファイルには影響しません）。')
    )
+   const restoreUploadsFocus=()=>{
+    if(!restoreKey&&!hadFocusInside)return
+    if(document.querySelector('dialog[open]'))return
+    let target:HTMLElement|null=null
+    if(restoreKey){
+     for(const el of contentHost.querySelectorAll<HTMLElement>('[data-upload-focus]')){
+      if(el.dataset.uploadFocus===restoreKey&&!(el as HTMLButtonElement).disabled){target=el;break}
+     }
+    }
+    if(!target)target=contentHost.querySelector<HTMLElement>('[data-upload-focus^="cancel:"],[data-upload-focus="refresh"]')||refreshBtn
+    if(target?.isConnected)target.focus({preventScroll:true})
+   }
    if(!items.length){
     const emptyKids:Child[]=[
      summaryCard,
@@ -1491,10 +1517,20 @@ function uploadsView(user:User,signal?:AbortSignal){
      )
     ]
     mountedOnce=true
-    box.replaceChildren(...emptyKids.filter((x):x is Node|string=>!!x))
+    contentHost.replaceChildren(...emptyKids.filter((x):x is Node|string=>!!x))
+    restoreUploadsFocus()
+    if(opts?.manual){
+     const msg=t('未完成上传列表已更新|Unfinished uploads updated|未完了アップロード一覧を更新しました')
+     announceUploads(msg)
+     toast(msg)
+    }
     return
    }
-   const cards=items.map(r=>{
+   const cards=items.map((r,idx)=>{
+    const uploadId=String(r.id||'')
+    const itemName=String(r.name||uploadId)
+    const nextNeighbor=items[idx+1]||items[idx-1]
+    const nextFocusKey=nextNeighbor?.id?`cancel:${String(nextNeighbor.id)}`:'refresh'
     const total=typeof r.size==='number'&&Number.isFinite(r.size)&&r.size>=0?r.size:0
     const off=typeof r.offset==='number'&&Number.isFinite(r.offset)&&r.offset>=0?r.offset:0
     const pct=total>0?Math.min(100,Math.floor((off/total)*100)):0
@@ -1515,18 +1551,18 @@ function uploadsView(user:User,signal?:AbortSignal){
     )
     const cancelLabel=pendingCancel?'重试取消|Retry cancel|中止を再試行':'取消上传|Cancel upload|アップロードを中止'
     const cancelTitle=pendingCancel?'重试取消未完成上传|Retry cancelling unfinished upload|未完了アップロードの中止を再試行':'取消未完成上传|Cancel unfinished upload|未完了アップロードを中止'
-    const cancelDetails=`${String(r.name||r.id)} (${size(total)}) — ${t('将向服务端请求取消该未完成上传，并按服务端规则释放目标文件夹所有者对应的预留配额（仅当目标为本人目录时会释放您的个人预留；上传至他人共享文件夹时不会增加您的个人可用额度，且不影响已完成的文件）；须经服务端确认后才会从列表移除。|Requests server cancellation for this unfinished upload and releases the reservation on the destination folder owner’s quota (this increases your personal available space only when uploading to your own folder; uploads to another user’s shared folder do not change your personal allowance, and completed files are unaffected). Removed only after server confirmation.|サーバーへこの未完了アップロードの中止を要求し、保存先フォルダ所有者の予約容量を解放します（ご自身のフォルダ宛ての場合のみご自身の予約が解放され、他者の共有フォルダへのアップロードを中止してもご自身の利用可能残量は増えません。完了済みファイルには影響しません）。サーバー確認後に一覧から削除されます。')}`
+    const cancelDetails=`${itemName} (${size(total)}) — ${t('将向服务端请求取消该未完成上传，并按服务端规则释放目标文件夹所有者对应的预留配额（仅当目标为本人目录时会释放您的个人预留；上传至他人共享文件夹时不会增加您的个人可用额度，且不影响已完成的文件）；须经服务端确认后才会从列表移除。|Requests server cancellation for this unfinished upload and releases the reservation on the destination folder owner’s quota (this increases your personal available space only when uploading to your own folder; uploads to another user’s shared folder do not change your personal allowance, and completed files are unaffected). Removed only after server confirmation.|サーバーへこの未完了アップロードの中止を要求し、保存先フォルダ所有者の予約容量を解放します（ご自身のフォルダ宛ての場合のみご自身の予約が解放され、他者の共有フォルダへのアップロードを中止してもご自身の利用可能残量は増えません。完了済みファイルには影響しません）。サーバー確認後に一覧から削除されます。')}`
+    const resumeLabel=pendingCancel?'放弃取消并继续|Abandon cancel & resume|中止を取りやめて再開':'选择原文件并继续|Select original and resume|元のファイルで再開'
     const resumeBtn=canResume(r)
-     ?btn(
-       pendingCancel?'放弃取消并继续|Abandon cancel & resume|中止を取りやめて再開':'选择原文件并继续|Select original and resume|元のファイルで再開',
-       ()=>resumeTransfer(r),
-       'outline'
-      )
+     ?btn(resumeLabel,()=>resumeTransfer(r),'outline')
      :null
+    if(resumeBtn){
+     resumeBtn.dataset.uploadFocus=`resume:${uploadId}`
+     resumeBtn.setAttribute('aria-label',`${t(resumeLabel)}：${itemName}`)
+    }
     const cancelBtn=btn(cancelLabel,()=>ask(cancelTitle,cancelDetails,async()=>{
      errBox.hidden=true
      errBox.textContent=''
-     const uploadId=String(r.id||'')
      const res=await (async()=>{
       cancellingHere=true
       try{
@@ -1551,12 +1587,15 @@ function uploadsView(user:User,signal?:AbortSignal){
       :res.alreadyGone
        ?t('该未完成上传已不在服务端（此前已取消或已过期），列表与空间用量已按服务端最新状态更新。|This unfinished upload is no longer on the server (already cancelled or expired). List and space usage refreshed from server.|この未完了アップロードはサーバー上に存在しません（中止済みまたは期限切れ）。一覧と容量をサーバーの最新状態に更新しました。')
        :t('未完成上传已取消，列表与空间用量已按服务端最新状态更新。|Unfinished upload cancelled. List and space usage refreshed from server.|未完了アップロードを中止しました。一覧と容量をサーバーの最新状態に更新しました。')
+     pendingFocusKey=nextFocusKey
      await fetchUploads({showLoading:false})
      queueMicrotask(()=>toast(note))
     }),'danger')
+    cancelBtn.dataset.uploadFocus=`cancel:${uploadId}`
+    cancelBtn.setAttribute('aria-label',`${t(cancelLabel)}：${itemName}`)
     const ops=pendingCancel?row(cancelBtn,resumeBtn):row(resumeBtn,cancelBtn)
     return card(
-     row(h('strong','wrap',String(r.name||r.id)),pendingTag,pctTag),
+     row(h('strong','wrap',itemName),pendingTag,pctTag),
      pendingNotice,
      meta,
      errBox,
@@ -1564,13 +1603,19 @@ function uploadsView(user:User,signal?:AbortSignal){
     )
    })
    mountedOnce=true
-   box.replaceChildren(summaryCard,...cards)
+   contentHost.replaceChildren(summaryCard,...cards)
+   restoreUploadsFocus()
+   if(opts?.manual){
+    const msg=t('未完成上传列表已更新|Unfinished uploads updated|未完了アップロード一覧を更新しました')
+    announceUploads(msg)
+    toast(msg)
+   }
   }catch(e){
    if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return
    if(e instanceof DOMException&&e.name==='AbortError')return
    if(e instanceof TypeError||(typeof navigator!=='undefined'&&navigator.onLine===false))needsOnlineRefresh=true
    if(!mountedOnce){
-    box.replaceChildren(h('div','error',message(e)),btn(retry,()=>void fetchUploads({showLoading:true})))
+    contentHost.replaceChildren(h('div','error',message(e)),btn(retry,()=>void fetchUploads({showLoading:true,manual:true})))
    }else if(opts?.notifyError){
     toast(message(e),true)
    }
@@ -1630,8 +1675,11 @@ export function account(page:string,signal?:AbortSignal){
  if(page==='uploads')return uploadsView(user,signal)
  if(page==='settings'){
  const sessions=div(),sessionsGeo=div()
- const kick=(key:string)=>ask(session,t('结束会话？|End session?|ログアウトしますか？'),async()=>{await del('/sessions/'+key);await refresh()})
- void load(sessions,async()=>{
+ const sessionsLive=h('span','srOnly')
+ sessionsLive.setAttribute('aria-live','polite')
+ const kickOthersBtn=btn('退出其他设备|Sign out other devices|他の端末からログアウト',()=>kick('others',t('确定让其他所有已登录设备立即下线？当前设备会话将保持登录。|Sign out all other devices immediately? Your current session will remain signed in.|現在の端末を除くすべてのログイン済み端末を即時ログアウトしますか？現在のセッションは維持されます。')),'outline')
+ kickOthersBtn.dataset.settingsFocus='sessions-others'
+ const refreshSessions=(manual=false)=>void load(sessions,async()=>{
   const r=await api('/sessions')
   const geoAvail=Boolean(r?.geoStatus?.available===true)
   sessionsGeo.replaceChildren(
@@ -1645,8 +1693,36 @@ export function account(page:string,signal?:AbortSignal){
     :'当前尚未接入离线 IP 地区库，绝不联网查询外部定位服务、不编造归属地，也不额外记录登录 IP 明细；各会话地区均如实显示为「未知」。|No offline IP region database is configured yet. External geo lookups, fabricated locations, and extra login IP logging are strictly avoided; session region is shown as Unknown.|オフラインIP地域データベースは未導入のため、外部API参照・推測表示・追加IP記録は行いません。各セッションの地域は「不明」と表示されます。')
   )
   const items:Data[]=Array.isArray(r?.items)?r.items:[]
-  return items.map(s=>card(facts(s),!s.current&&btn(remove,()=>kick(id(s.id)),'danger')))
+  const otherCount=items.filter(s=>!s.current).length
+  kickOthersBtn.disabled=otherCount===0
+  kickOthersBtn.setAttribute('aria-disabled',String(otherCount===0))
+  if(manual){
+   const msg=t('登录设备列表已更新|Active sessions refreshed|ログイン端末一覧を更新しました')
+   sessionsLive.textContent=''
+   queueMicrotask(()=>{if(!signal?.aborted)sessionsLive.textContent=msg})
+   toast(msg)
+  }
+  const signOutDevice='下线此设备|Sign out device|この端末をログアウト'
+  return items.map(s=>{
+   const devDesc=[String(s.agent||'').trim(),s.lastSeen?date(String(s.lastSeen)):''].filter(Boolean).join(' · ')||String(s.id||'')
+   let kickBtn:HTMLButtonElement|null=null
+   if(!s.current){
+    kickBtn=btn(signOutDevice,()=>kick(id(s.id),`${devDesc} · ${t('确定结束该设备的登录会话？|End the sign-in session on this device?|この端末のログインセッションを終了しますか？')}`),'danger')
+    kickBtn.setAttribute('aria-label',`${t(signOutDevice)}：${devDesc}`)
+   }
+   return card(facts(s),kickBtn)
+  })
  })
+ const sessionsRefreshBtn=btn('刷新|Refresh|更新',()=>refreshSessions(true),'outline')
+ sessionsRefreshBtn.dataset.settingsFocus='sessions-refresh'
+ sessionsRefreshBtn.setAttribute('aria-label',t('刷新登录设备列表|Refresh active sessions|ログイン端末一覧を更新'))
+ const kick=(key:string,details:string)=>ask(session,details,async()=>{
+  await del('/sessions/'+key)
+  pendingSettingsFocus=key==='others'?'sessions-refresh':'sessions-others'
+  state.refresh()
+  queueMicrotask(()=>toast(t(key==='others'?'已让其他登录设备下线，当前会话保持登录。|All other devices were signed out; your current session remains active.|他の端末をすべてログアウトしました（現在のセッションは維持されています）。':'已结束所选设备会话。|Selected device session ended.|選択した端末のセッションを終了しました。')))
+ })
+ refreshSessions(false)
  let pendingServerUser:User|null=null
  let avatarBeforeSave={hasAvatar:Boolean(user.hasAvatar),avatarUrl:String(user.avatarUrl||'')}
  const syncMeAvatar=async(reqSignal:AbortSignal)=>{
@@ -1956,15 +2032,23 @@ export function account(page:string,signal?:AbortSignal){
  box.append(card(appearance(),customSchemeFallbackNotice(),field('时区（IANA，跨设备同步）|Timezone (IANA, synced across devices)|タイムゾーン（IANA・端末間で同期）',tzSel),avatarBox,form(save,async v=>{await patch('/me',v);displayNameDirty=false;Object.assign(user,v);await refresh()},field(labels.displayName,displayNameEl,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),h('span','wrap',formatTermsConsent(user)),link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
  card(row(title(security),totpStatusBadge),totpPolicyNotice,totpInfo,totpButtons,passwordBlock),
  card(...notifCardKids),
- card(title(session),sessionsGeo,btn('退出其他设备|Sign out other devices|他の端末からログアウト',()=>kick('others')),sessions))
+ card(title(session),sessionsLive,sessionsGeo,row(sessionsRefreshBtn,kickOthersBtn),sessions))
  if(user.role==='user'){
  const providers=div()
- box.append(card(title('快捷登录|Linked accounts|外部ログイン'),providers))
+ const providersHeading=title('快捷登录|Linked accounts|外部ログイン')
+ providersHeading.tabIndex=-1
+ providersHeading.dataset.settingsFocus='linked-section'
+ box.append(card(providersHeading,providers))
  void load(providers,async()=>{
  const bound=await list('/identities')
  const options=(state.site.providers||[]).filter((p:Data)=>!bound.some(x=>x.provider===p.id||x.provider==='wechat-union'&&p.id.startsWith('wechat')))
  const unbind='解除绑定|Unlink|連携解除'
- return [...bound.map(p=>row(providerName(p.provider),btn(unbind,()=>ask(unbind,providerName(p.provider),async()=>{await del('/identities/'+id(p.provider));await refresh()}),'danger'))),
+ return [...bound.map(p=>{
+  const pName=providerName(p.provider)
+  const unbindBtn=btn(unbind,()=>ask(unbind,pName,async()=>{await del('/identities/'+id(p.provider));pendingSettingsFocus='linked-section';await refresh()}),'danger')
+  unbindBtn.setAttribute('aria-label',`${t(unbind)}：${pName}`)
+  return row(pName,unbindBtn)
+ }),
  ...options.map((p:Data)=>btn(t('绑定|Link|連携')+' '+providerName(p.id,p.name),()=>oauth(p.id,true))),!options.length&&!bound.length&&hint('暂无可用方式|No providers enabled|利用できるサービスはありません')]
  })
  }
@@ -1978,6 +2062,7 @@ export function account(page:string,signal?:AbortSignal){
     if(el.dataset.settingsFocus===want&&!(el as HTMLButtonElement).disabled){target=el;break}
    }
    if(!target&&want.startsWith('totp-'))target=box.querySelector<HTMLElement>('.totpActions button:not(:disabled)')
+   if(!target&&want.startsWith('sessions-'))target=sessionsRefreshBtn.isConnected?sessionsRefreshBtn:null
    target?.focus({preventScroll:true})
   })
  }
