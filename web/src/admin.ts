@@ -2030,6 +2030,11 @@ const samePoolIdSet=(a:string[],b:string[])=>{
  const sb=Array.from(new Set(b.filter(Boolean))).sort()
  return sa.length===sb.length&&sa.every((v,i)=>v===sb[i])
 }
+function hasValidGroupRuleField(g:unknown):boolean{
+ if(!g||typeof g!=='object'||!Object.hasOwn(g,'rule'))return false
+ const r=(g as Data).rule
+ return r===null||(typeof r==='object'&&Array.isArray((r as Data).poolIds))
+}
 function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknown}){
  const host=div()
  let reloadSeq=0
@@ -2212,8 +2217,8 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
     const gid=String(g.id||'')
     const gname=String(g.name||gid)
     const rawRule=g.rule
-    if(rawRule!=null&&(typeof rawRule!=='object'||!Array.isArray((rawRule as Data).poolIds))){
-     toast(t('该用户组规则字段异常，已阻止编辑以防提交默认值；请先刷新规则。|Invalid group rule data; editing blocked to prevent submitting defaults. Refresh rules first.|グループルールのデータ異常により編集を停止しました。先にルールを更新してください。'),true)
+    if(!hasValidGroupRuleField(g)){
+     toast(t('该用户组规则字段异常或缺失，已阻止编辑以防提交默认值；请先刷新规则。|Missing or invalid group rule data; editing blocked to prevent submitting defaults. Refresh rules first.|グループルールのデータ欠落または異常により編集を停止しました。先にルールを更新してください。'),true)
      return
     }
     const curRule=(rawRule&&typeof rawRule==='object'?rawRule:null) as Data|null
@@ -2324,7 +2329,7 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
      const hasMembersArr=Array.isArray(g.members)
      const mems:Data[]=hasMembersArr?g.members:[]
      const rawGr=g.rule
-     const invalidGroupRule=rawGr!=null&&(typeof rawGr!=='object'||!Array.isArray((rawGr as Data).poolIds))
+     const invalidGroupRule=!hasValidGroupRuleField(g)
      const gr=(!invalidGroupRule&&rawGr&&typeof rawGr==='object'?rawGr:null) as Data|null
      const gPoolIds:string[]=gr?gr.poolIds.map(String):[]
      const gRuleBadge=invalidGroupRule
@@ -2617,8 +2622,8 @@ function editUser(u?:Data,onDone?:(createdId?:string)=>unknown,signal?:AbortSign
    const sitePoolNames:string[]=Array.isArray(siteRule.poolNames)?siteRule.poolNames.map(String):sitePoolIds.map(pid=>poolNameMap[pid]||pid)
    const siteHasRemote=Boolean(rulesData.siteHasRemote===true)
    const freshGroup=groupsList.find(g=>Array.isArray(g.members)&&g.members.some((m:Data)=>String(m?.id||'')===targetUid))||null
-   if(freshGroup?.rule!=null&&(typeof freshGroup.rule!=='object'||!Array.isArray((freshGroup.rule as Data).poolIds))){
-    throw Error(t('所属用户组的存储规则字段异常，已禁用保存以防误提交默认值；请重试。|Invalid rule data on the user’s storage group; saving is blocked to prevent submitting defaults. Please retry.|所属グループのルールデータが不正なため保存を停止しました。再試行してください。'))
+   if(freshGroup&&!hasValidGroupRuleField(freshGroup)){
+    throw Error(t('所属用户组的存储规则字段异常或缺失，已禁用保存以防误提交默认值；请重试。|Missing or invalid rule data on the user’s storage group; saving is blocked to prevent submitting defaults. Please retry.|所属グループのルールデータが欠落または不正なため保存を停止しました。再試行してください。'))
    }
    const freshUserRule=(rulesData.users as Data[]).find(ur=>String(ur?.id||'')===targetUid)||null
    if(freshUserRule&&!Array.isArray(freshUserRule.poolIds)){
@@ -2639,7 +2644,7 @@ function editUser(u?:Data,onDone?:(createdId?:string)=>unknown,signal?:AbortSign
       groupName:gname
      }
     }
-    if(grp?.rule!=null&&(typeof grp.rule!=='object'||!Array.isArray((grp.rule as Data).poolIds))){
+    if(grp&&!hasValidGroupRuleField(grp)){
      return {rule:{source:'unknown'},groupName:gname}
     }
     const gRule=grp?.rule&&typeof grp.rule==='object'&&Array.isArray((grp.rule as Data).poolIds)?(grp.rule as Data):null
