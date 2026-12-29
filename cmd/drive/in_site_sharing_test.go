@@ -1064,3 +1064,142 @@ func TestReadOnlyShareeShareInfoDetailAndForbiddenManageActions(t *testing.T) {
 		}
 	}
 }
+
+func TestNestedShareSubfolderPermissionDowngradeLeaveAndRevoke(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	cookieA := seedUserSession(d, "nshr-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "nshr-b", "user", 64<<20)
+	d.rows("update users set display_name='所有者甲',email='nshr-a@example.test',verified=true where id='nshr-a'")
+	d.rows("update users set display_name='成员乙',email='nshr-b@example.test',verified=true where id='nshr-b'")
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	mkFolder := func(cookie, parentID, name string) string {
+		rec := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parentID, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("mkdir %q failed: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	crumbIDs := func(res M) []string {
+		raw, _ := res["breadcrumbs"].([]any)
+		out := make([]string, 0, len(raw))
+		for _, item := range raw {
+			out = append(out, M(item.(map[string]any)).s("id"))
+		}
+		return out
+	}
+
+	secretTop := mkFolder(cookieA, "", "OwnerPrivateTop")
+	parentDir := mkFolder(cookieA, secretTop, "DeptRoot")
+	childDir := mkFolder(cookieA, parentDir, "ProjectChild")
+	subDir := mkFolder(cookieA, childDir, "SubLeaf")
+	bFile, ct := multipartBody(t, subDir, "note.txt", []byte("nested-share-note"))
+	upRec := callDrive("POST", "/api/v1/files", cookieA, bFile, map[string]string{"Content-Type": ct})
+	if upRec.Code != 200 {
+		t.Fatalf("upload note.txt failed: %d %s", upRec.Code, upRec.Body.String())
+	}
+
+	// Share DeptRoot (read) and nested DeptRoot/ProjectChild (write) with B.
+	shParentRec := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"nshr-b@example.test","permission":"read"}`, parentDir)), jsonHdr)
+	if shParentRec.Code != 200 {
+		t.Fatalf("share parent failed: %d %s", shParentRec.Code, shParentRec.Body.String())
+	}
+	shParentID := decodeJSON(t, shParentRec).s("id")
+
+	shChildRec := callDrive("POST", "/api/v1/shares", cookieA, strings.NewReader(fmt.Sprintf(`{"fileId":%q,"email":"nshr-b@example.test","permission":"write"}`, childDir)), jsonHdr)
+	if shChildRec.Code != 200 {
+		t.Fatalf("share child failed: %d %s", shChildRec.Code, shChildRec.Body.String())
+	}
+	shChildID := decodeJSON(t, shChildRec).s("id")
+
+	// 1. Browsing SubLeaf initially resolves through ProjectChild (write) without leaking OwnerPrivateTop.
+	b1Rec := callDrive("GET", "/api/v1/files?parentId="+subDir, cookieB, nil, nil)
+	if b1Rec.Code != 200 || strings.Contains(b1Rec.Body.String(), "OwnerPrivateTop") {
+		t.Fatalf("initial SubLeaf browse failed or leaked ancestor: %d %s", b1Rec.Code, b1Rec.Body.String())
+	}
+	b1 := decodeJSON(t, b1Rec)
+	cur1 := M(b1["current"].(map[string]any))
+	if cur1.s("permission") != "write" || cur1.s("shareRootId") != childDir || cur1.s("shareId") != shChildID {
+		t.Fatalf("expected active write share on ProjectChild, got %v", cur1)
+	}
+	if got := strings.Join(crumbIDs(b1), ","); got != childDir+","+subDir {
+		t.Fatalf("expected breadcrumbs [ProjectChild,SubLeaf], got %q", got)
+	}
+	curBeforeDowngrade := b1.s("changeCursor")
+
+	// 2. Owner downgrades ProjectChild share write -> read (SHR-04): SubLeaf stays accessible via DeptRoot (read),
+	// breadcrumbs expand to [DeptRoot,ProjectChild,SubLeaf], /changes advances with share-update, writes return 403.
+	if r := callDrive("PATCH", "/api/v1/shares/"+shChildID, cookieA, strings.NewReader(`{"permission":"read"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("downgrade child share failed: %d %s", r.Code, r.Body.String())
+	}
+	chgDown := decodeJSON(t, callDrive("GET", "/api/v1/changes?after="+curBeforeDowngrade, cookieB, nil, nil))
+	sawUpdate := false
+	for _, raw := range chgDown["items"].([]any) {
+		if M(raw.(map[string]any)).s("action") == "share-update" {
+			sawUpdate = true
+		}
+	}
+	if !sawUpdate {
+		t.Fatalf("expected share-update in B /changes after downgrade, got %v", chgDown)
+	}
+	b2Rec := callDrive("GET", "/api/v1/files?parentId="+subDir, cookieB, nil, nil)
+	if b2Rec.Code != 200 || strings.Contains(b2Rec.Body.String(), "OwnerPrivateTop") {
+		t.Fatalf("downgraded SubLeaf browse failed or leaked ancestor: %d %s", b2Rec.Code, b2Rec.Body.String())
+	}
+	b2 := decodeJSON(t, b2Rec)
+	cur2 := M(b2["current"].(map[string]any))
+	if cur2.s("permission") != "read" || cur2.s("shareRootId") != parentDir || cur2.s("shareId") != shParentID {
+		t.Fatalf("expected downgraded SubLeaf to fall back to DeptRoot read share, got %v", cur2)
+	}
+	if got := strings.Join(crumbIDs(b2), ","); got != parentDir+","+childDir+","+subDir {
+		t.Fatalf("expected breadcrumbs [DeptRoot,ProjectChild,SubLeaf], got %q", got)
+	}
+	if r := callDrive("POST", "/api/v1/folders", cookieB, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":"Blocked"}`, subDir)), jsonHdr); r.Code != 403 {
+		t.Fatalf("write after downgrade expected 403, got %d %s", r.Code, r.Body.String())
+	}
+
+	// 3. Re-upgrade ProjectChild to write, then B leaves ProjectChild share (SHR-08):
+	// SubLeaf MUST remain accessible (200) via remaining valid shared path DeptRoot (read), and view=shared still shows DeptRoot.
+	if r := callDrive("PATCH", "/api/v1/shares/"+shChildID, cookieA, strings.NewReader(`{"permission":"write"}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("re-upgrade child share failed: %d %s", r.Code, r.Body.String())
+	}
+	if r := callDrive("DELETE", "/api/v1/shares/"+shChildID, cookieB, nil, nil); r.Code != 204 {
+		t.Fatalf("B leave child share expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	b3Rec := callDrive("GET", "/api/v1/files?parentId="+subDir, cookieB, nil, nil)
+	if b3Rec.Code != 200 {
+		t.Fatalf("SubLeaf must stay accessible via remaining DeptRoot share, got %d %s", b3Rec.Code, b3Rec.Body.String())
+	}
+	b3 := decodeJSON(t, b3Rec)
+	cur3 := M(b3["current"].(map[string]any))
+	if cur3.s("permission") != "read" || cur3.s("shareRootId") != parentDir || cur3.s("shareId") != shParentID {
+		t.Fatalf("after leaving nested child share, expected remaining DeptRoot read share, got %v", cur3)
+	}
+	if got := strings.Join(crumbIDs(b3), ","); got != parentDir+","+childDir+","+subDir {
+		t.Fatalf("expected remaining breadcrumbs [DeptRoot,ProjectChild,SubLeaf], got %q", got)
+	}
+	shList := decodeJSON(t, callDrive("GET", "/api/v1/files?view=shared", cookieB, nil, nil))["items"].([]any)
+	if len(shList) != 1 || M(shList[0].(map[string]any)).s("id") != parentDir {
+		t.Fatalf("view=shared after leaving child share expected only DeptRoot, got %v", shList)
+	}
+	curBeforeTrash := b3.s("changeCursor")
+
+	// 4. Owner trashes DeptRoot (last remaining shared path): B receives opaque share-revoked marker and SubLeaf returns 404.
+	if r := callDrive("DELETE", "/api/v1/files/"+parentDir, cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("owner trash DeptRoot expected 204, got %d %s", r.Code, r.Body.String())
+	}
+	chgTrash := decodeJSON(t, callDrive("GET", "/api/v1/changes?after="+curBeforeTrash, cookieB, nil, nil))
+	sawRevoked := false
+	for _, raw := range chgTrash["items"].([]any) {
+		it := M(raw.(map[string]any))
+		if it.s("action") == "share-revoked" && it.s("fileId") == "" {
+			sawRevoked = true
+		}
+	}
+	if !sawRevoked {
+		t.Fatalf("expected opaque share-revoked marker when owner trashes shared root, got %v", chgTrash)
+	}
+	if r := callDrive("GET", "/api/v1/files?parentId="+subDir, cookieB, nil, nil); r.Code != 404 {
+		t.Fatalf("after last shared path trashed, SubLeaf expected 404, got %d %s", r.Code, r.Body.String())
+	}
+}

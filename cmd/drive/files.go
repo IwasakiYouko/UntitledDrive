@@ -1605,15 +1605,11 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 	switch act {
 	case "delete":
 		c.checkFileGuards(f, m, false)
-		covering := map[string]bool{}
-		for _, su := range c.shareesCovering(file) {
-			covering[su] = true
-		}
 		under := c.shareesUnder(file)
 		c.change(owner, file, act)
 		for _, su := range under {
-			if su != owner && !covering[su] {
-				c.change(su, "", "change")
+			if su != owner {
+				c.change(su, "", "share-revoked")
 			}
 		}
 		oldParent := f.s("parentId")
