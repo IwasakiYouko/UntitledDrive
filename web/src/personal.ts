@@ -2090,7 +2090,7 @@ function uploadsView(user:User,signal?:AbortSignal){
  return box
 }
 export function account(page:string,signal?:AbortSignal){
- if(page==='devices'||page==='connections')return lazyMount(async ()=>(await lazyChunk(()=>import('./access'))).connections(page),signal)
+ if(page==='devices'||page==='connections')return lazyMount(async ()=>(await lazyChunk(()=>import('./access'))).connections(page,signal),signal)
  const box=div(),user=state.user!
  if(page==='verify')return verifyEmailView(user,signal)
  if(page==='notifications')return notificationsView(user,signal)

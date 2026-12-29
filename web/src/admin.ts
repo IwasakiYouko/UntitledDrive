@@ -11,7 +11,7 @@ import {
 
 import {transfers,transfersLabel,verification,audit,adminVisits,backups,backupDirHint,backupSameDiskNotice,backupSeparationUnknownNotice,backupSeparateFsNotice,smtpPanel, checkPolicy, limits, settingLabels, parseRefererWhitelistText, parseEmailDomainsText} from './operations'
 export {adminPages}
-const openPermissions=(uids:string[],opts?:{subject?:HTMLElement;onDone?:()=>unknown})=>lazyChunk(()=>import('./access')).then(m=>m.permissions(uids,opts))
+const openPermissions=(uids:string[],opts?:{subject?:HTMLElement;onDone?:()=>unknown;signal?:AbortSignal})=>lazyChunk(()=>import('./access')).then(m=>m.permissions(uids,opts))
 const root=()=>state.user?.role==='superadmin'
 const smtpEnabled=()=>typeof state.user?.emailVerificationAvailable==='boolean'?state.user.emailVerificationAvailable:Boolean(state.site.emailReset)
 const roles={user:'用户|User|ユーザー',admin:'管理员|Administrator|管理者',superadmin:'超级管理员|Super admin|最高管理者'}
@@ -1192,7 +1192,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  const bs=(key==='backup'&&res.backupStatus&&typeof res.backupStatus==='object'?res.backupStatus:null) as Data|null
  const offSt=(key==='media'&&res.officeStatus&&typeof res.officeStatus==='object'?res.officeStatus:null) as Data|null
  const label=key==='backup'?'灾备|Recovery|災害復旧':adminPages[key]
- if(key==='access')return [(await lazyChunk(()=>import('./access'))).accessPolicy(values,version)]
+ if(key==='access')return [(await lazyChunk(()=>import('./access'))).accessPolicy(values,version,signal)]
  if(!root()&&key!=='site')return [...(offSt?[officeStatusCard(offSt)]:[]),card(title(label),facts(values))]
  const siteEditableSet=key==='site'
   ?new Set<string>(Array.isArray(res.editableKeys)?res.editableKeys.map(String):(root()?['siteName','mascot','welcome','announcement','announcementEnabled','announcementLevel','announcementScope','announcementStart','announcementEnd','copyright','background','primary','locale','theme']:['siteName','mascot','welcome','announcement','announcementEnabled','announcementLevel','announcementScope','announcementStart','announcementEnd','copyright','background','primary']))
@@ -5285,7 +5285,7 @@ function historyPanel(signal?:AbortSignal){
 }
 export function admin(key:string,signal?:AbortSignal){
  const main=div()
- if(key==='access'&&!root())return lazyMount(async ()=>(await lazyChunk(()=>import('./access'))).accessOverview(),signal)
+ if(key==='access'&&!root())return lazyMount(async ()=>(await lazyChunk(()=>import('./access'))).accessOverview(signal),signal)
  if(!root()&&!['dashboard','users','invites','links','media','site','audit','jobs','pages'].includes(key))return hint('需要超级管理员权限|Super admin required|最高管理者権限が必要です')
  let refreshView:()=>unknown=state.refresh
  const topRefreshBtn=btn('刷新|Refresh|更新',()=>refreshView())
