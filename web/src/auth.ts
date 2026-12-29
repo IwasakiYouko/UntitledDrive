@@ -189,6 +189,11 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   const providerBox=renderProviderButtons(Array.isArray(state.site.providers)?state.site.providers:[],{action:'login',onPick:p=>oauth(p),inWeChat:/micromessenger/i.test(navigator.userAgent),signal})
   if(providerBox)box.append(providerBox)
  }
+ }else if(page==='invite'&&!token){
+ const invHeading=title('邀请无效或已过期|Invitation invalid or expired|招待リンクが無効または期限切れです')
+ invHeading.tabIndex=-1
+ box.append(invHeading,hint('此邀请链接无效、已过期、已被撤销或已用尽，请联系管理员重新获取。|This invitation link is invalid, expired, revoked, or already used. Contact an administrator for a new one.|この招待リンクは無効・期限切れ・取り消し済み、または利用上限に達しています。管理者へお問い合わせください。'),row(link(login,'login','primary')))
+ queueMicrotask(()=>{if(!signal?.aborted&&invHeading.isConnected)invHeading.focus({preventScroll:true})})
  }else if(register&&!token&&!state.site.registration){
  box.append(title(reg),hint('当前站点未开放公开注册，请使用管理员提供的邀请链接注册或返回登录。|Public registration is disabled on this site. Use an invitation link from an administrator or return to sign in.|公開登録は無効です。管理者から発行された招待リンクを使用するか、ログイン画面へ戻ってください。'),row(link(login,'login','primary')))
  }else if(reset&&!token&&!state.site.emailReset){
@@ -539,11 +544,19 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   if(focusHeading){headingEl.tabIndex=-1;headingEl.focus({preventScroll:true})}
  }
  if(token&&(register||reset)){
+  let checkSeq=0
+  let checkCtrl:AbortController|null=null
+  signal?.addEventListener('abort',()=>{checkSeq++;checkCtrl?.abort();checkCtrl=null},{once:true})
   const checkToken=async(fromRetry=false)=>{
+   if(signal?.aborted)return
+   const seq=++checkSeq
+   checkCtrl?.abort()
+   const ctrl=new AbortController()
+   checkCtrl=ctrl
    box.replaceChildren(h('div','loading',t('正在核验链接有效性…|Checking link validity…|リンクの有効性を確認中…')))
    try{
-    const info=await api((register?'/invite/':'/reset/')+id(token),'GET',undefined,signal)
-    if(signal?.aborted)return
+    const info=await api((register?'/invite/':'/reset/')+id(token),'GET',undefined,ctrl.signal)
+    if(signal?.aborted||ctrl.signal.aborted||seq!==checkSeq)return
     if(register){
      lockedInviteEmail=''
      email.readOnly=false
@@ -576,7 +589,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
     }
     mountFormBody(fromRetry)
    }catch(e){
-    if(signal?.aborted)return
+    if(signal?.aborted||ctrl.signal.aborted||seq!==checkSeq)return
     if(e instanceof ApiError&&(e.status===410||e.status===404)){
      const invTitle=register
       ?'邀请无效或已过期|Invitation invalid or expired|招待リンクが無効または期限切れです'
@@ -595,6 +608,8 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
     const retryBtn=btn('重试|Retry|再試行',()=>void checkToken(true),'primary')
     box.replaceChildren(errEl,row(retryBtn,link(login,'login','outline')))
     if(fromRetry)retryBtn.focus({preventScroll:true})
+   }finally{
+    if(checkCtrl===ctrl)checkCtrl=null
    }
   }
   void checkToken(false)

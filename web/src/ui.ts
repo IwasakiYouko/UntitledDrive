@@ -285,8 +285,10 @@ export function registerUnsavedGuard(isDirty:()=>boolean,signal?:AbortSignal){
 export const go=(path:string)=>{
  if(location.hash==='#/'+path){
   if(!confirmLeaveIfUnsaved())return
+  if(location.pathname!=='/'||location.search)history.replaceState(null,'','/'+location.hash)
   state.refresh()
  }else{
+  if(location.pathname!=='/'||location.search)history.replaceState(null,'','/'+location.hash)
   location.hash='/'+path
  }
 }
@@ -1144,6 +1146,9 @@ export function savePostLogin(path:string){
  const safe=sanitizeInternalReturnRoute(path)
  if(!safe)return
  try{sessionStorage.setItem(postLoginKey,safe)}catch{}
+}
+export function clearPostLogin(){
+ try{sessionStorage.removeItem(postLoginKey)}catch{}
 }
 export function consumePostLogin(){
  try{

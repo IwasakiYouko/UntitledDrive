@@ -6,7 +6,7 @@ import {
   field, title, hint, t, lang, state, toast, fail, message, load, modal, size,
   appearance, customSchemeFallbackNotice, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
   announcementBanner, verifyEmailBanner, colors, normalizeLangCode, views, sections, adminPages,
-  clearVerifyReturn, savePostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync, confirmLeaveIfUnsaved,
+  clearVerifyReturn, savePostLogin, clearPostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync, confirmLeaveIfUnsaved,
   hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry,
   imeEvent, trackIme, entryLocation, stopMiniPlayers, classifyErrorPage, statusStateCard, type PageLang
 } from './ui'
@@ -261,7 +261,8 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   notifSync.stop()
   state.user=undefined
   clearVerifyReturn()
-  try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.postLogin');sessionStorage.removeItem('drive.admin.drRisk.hide')}catch{}
+  try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.admin.drRisk.hide')}catch{}
+  clearPostLogin()
   location.replace('/')
  },'danger'))
  const bell=link('','notifications','icon bellBtn')
@@ -413,7 +414,7 @@ export function mount(root:HTMLElement){
   const qs=new URLSearchParams(rawHash?rawHashQuery:location.search)
   const searchQs=new URLSearchParams(location.search)
   if(page==='search')scope=decodeURIComponent(paths[2]||'')
-  arg=decodeURIComponent(paths[1]||qs.get(page==='register'?'invite':'token')||'')
+  arg=decodeURIComponent(paths[1]||qs.get(page==='register'?'invite':'token')||(page==='invite'?qs.get('invite'):'')||'')
   localOnly=qs.get('local')==='1'||searchQs.get('local')==='1'
   rawReturnTo=qs.get('returnTo')||qs.get('next')||searchQs.get('returnTo')||searchQs.get('next')||''
  }catch{}
@@ -430,7 +431,9 @@ export function mount(root:HTMLElement){
   const result:Record<string,any>=challenge?{challengeId:challenge.content}:await api(path)
   if(result.challengeId)return [title('二次验证|Two-step verification|二段階認証'),topErrorForm('登录|Sign in|ログイン',async v=>{
   try{
-   await post('/login/totp',{...v,challengeId:result.challengeId});location.replace('/')
+   await post('/login/totp',{...v,challengeId:result.challengeId})
+   const dest=consumePostLogin()
+   location.replace(dest?'/#/'+dest:'/')
   }catch(e){
    if(e instanceof ApiError&&(e.code==='totp_challenge_invalidated'||e.code==='totp_challenge_expired'||e.status===410||e.status===404)){
     toast(message(e),true);go('login');return
@@ -440,7 +443,9 @@ export function mount(root:HTMLElement){
   },field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',input('code'),true))]
   if(result.oauthRegister){location.replace('/#/oauth-welcome');return []}
   const safeCbRet=result.returnTo?sanitizeInternalReturnRoute(String(result.returnTo)):''
-  location.replace(result.provider?'/#/settings':(safeCbRet?'/#/'+safeCbRet:'/'))
+  const dest=result.provider?'':(safeCbRet||consumePostLogin())
+  if(result.provider)clearPostLogin()
+  location.replace(result.provider?'/#/settings':(dest?'/#/'+dest:'/'))
   return []
   }catch(e){const errEl=h('div','error',message(e));errEl.setAttribute('role','alert');return [errEl,link(back,'login')]}
   })
@@ -623,7 +628,8 @@ export function mount(root:HTMLElement){
   },s),signal))
   return
  }
- if(state.user&&page==='invite'){
+ const isInviteEntry=(page==='invite'||page==='register')&&Boolean(arg)
+ if(state.user&&isInviteEntry){
   const who=state.user.displayName||state.user.username
   const l=lang()
   const msg=l==='en'
@@ -643,6 +649,7 @@ export function mount(root:HTMLElement){
      notifSync.stop()
      state.user=undefined
      clearVerifyReturn()
+     clearPostLogin()
      try{sessionStorage.removeItem('drive.admin.drRisk.hide')}catch{}
      ready=false
      route()
@@ -655,7 +662,9 @@ export function mount(root:HTMLElement){
  if(!state.user||page==='reset'||page==='invite'){
  if(!state.user){
   if(rawReturnTo){
-   savePostLogin(rawReturnTo)
+   const safeRet=sanitizeInternalReturnRoute(rawReturnTo)
+   if(safeRet)savePostLogin(safeRet)
+   else clearPostLogin()
   }else if(rawPath&&!(page==='files'&&!arg)){
    savePostLogin(rawPath)
   }
@@ -666,9 +675,16 @@ export function mount(root:HTMLElement){
  ready=false;state.user=undefined
  try{sessionStorage.removeItem('drive.admin.drRisk.hide')}catch{}
  const dest=consumePostLogin()
- if(dest)go(dest)
- else if(['login','forgot','code','register','reset','invite'].includes(page))go('files')
- else route()
+ if(page==='register'||page==='invite'){
+  go('files')
+ }else if(dest){
+  go(dest)
+ }else if(['login','forgot','code','reset'].includes(page)){
+  go('files')
+ }else{
+  if(location.pathname!=='/'||location.search)history.replaceState(null,'','/'+(location.hash||'#/files'))
+  route()
+ }
  },s,localOnly),signal));return
  }
  if(state.user.totpSetupRequired){
@@ -698,7 +714,8 @@ export function mount(root:HTMLElement){
      notifSync.stop()
      state.user=undefined
      clearVerifyReturn()
-     try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.postLogin');sessionStorage.removeItem('drive.admin.drRisk.hide')}catch{}
+     try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.admin.drRisk.hide')}catch{}
+  clearPostLogin()
      location.replace('/')
     },'outline')
    ),
@@ -727,6 +744,8 @@ export function mount(root:HTMLElement){
   if(preserveRoute){
    const curRoute=location.hash.replace(/^#\/?/,'')
    if(curRoute&&!/^(login|register|forgot|code|reset|setup|oauth-welcome)/.test(curRoute))savePostLogin(curRoute)
+  }else{
+   clearPostLogin()
   }
   reconciledUploadUid=''
   notifSync.stop()
