@@ -1371,6 +1371,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   player.onerror=null
   player.onloadedmetadata=null
   player.onloadeddata=null
+  delete player.dataset.reparentPause
   pauseInternally()
   player.removeAttribute('src')
   player.load()
@@ -1795,6 +1796,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
 
  const onPause=()=>{
   if(disposed||revoked)return
+  if(player.dataset.reparentPause==='1'){delete player.dataset.reparentPause;return}
   if(suppressNextPause){suppressNextPause=false;return}
   if(starting||!isCurrentMetaReady())return
   wantPlaying=false
@@ -1818,6 +1820,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   flushResume(true)
  }
  const onPlay=()=>{
+  delete player.dataset.reparentPause
   suppressNextPause=false
   if(disposed||revoked){pauseInternally();return}
   if(starting){pauseInternally();return}
@@ -2132,6 +2135,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   player.onerror=null
   player.onloadedmetadata=null
   player.onloadeddata=null
+  delete player.dataset.reparentPause
   pauseInternally()
   player.removeAttribute('src')
   player.load()

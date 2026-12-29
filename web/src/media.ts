@@ -424,6 +424,22 @@ function focusVisibleFallback():void{
  }
 }
 const playbackStateLabel=(paused:boolean):string=>t(paused?'已暂停|Paused|一時停止':'正在播放|Playing|再生中')
+function reparentAudio(el:HTMLMediaElement,moveFn:()=>void,canResume:()=>boolean,onSettled?:()=>void){
+ const wasPlaying=!el.paused&&!el.ended
+ if(wasPlaying)el.dataset.reparentPause='1'
+ else delete el.dataset.reparentPause
+ moveFn()
+ if(wasPlaying){
+  if(el.paused&&!el.ended&&canResume())void el.play().catch(()=>{})
+  queueMicrotask(()=>{
+   if(el.isConnected&&el.paused&&!el.ended&&canResume())void el.play().catch(()=>{})
+   window.setTimeout(()=>{
+    if(el.dataset.reparentPause==='1')delete el.dataset.reparentPause
+    onSettled?.()
+   },0)
+  })
+ }
+}
 export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void,officePreview?:{enabled?:boolean;state?:string;maxBytes?:number},navOpts?:{onExit?:(lastEntry:Entry)=>void;initialFocus?:'prev'|'next'|'key';playlist?:AudioPlaylistLoader;opener?:HTMLElement|null}){
  const origOpener=navOpts?.opener!==undefined?navOpts.opener:(document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null)
  document.querySelectorAll<HTMLDialogElement>('dialog.viewer[open]').forEach(old=>old.close())
@@ -747,6 +763,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    btn('1:1',()=>{zoom=1;angle=0;update()},'outline','恢复原始比例|Reset zoom and rotation|元のサイズに戻す')
   )
  }else if(isTS||kind==='video'||kind==='audio'||kind==='pdf'||kind==='office'||kind==='text'||isZip){
+  if(!isTS&&(kind==='video'||kind==='audio'))stopMiniPlayers()
   body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   void lazyChunk(()=>import('./readers')).then(({archiveView,documentView,mediaControls,param,textView})=>{
    if(!d.open||liveAccessLost||liveViewCtrl.signal.aborted)return
@@ -904,7 +921,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       syncQueueUI?.()
      }
      const onSessionPause=():void=>{
-      if(mediaCleaned)return
+      if(mediaCleaned||player.dataset.reparentPause==='1')return
       if(typeof navigator!=='undefined'&&'mediaSession' in navigator){try{navigator.mediaSession.playbackState='paused'}catch{}}
       syncMiniLabel()
       syncQueueUI?.()
@@ -1266,7 +1283,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      activeMiniOpen=()=>!mediaCleaned&&isMinimized&&Boolean(miniBar?.isConnected)
      onLiveMetaSync=(fresh:Entry)=>{
       if(mediaCleaned)return
-      if(fresh.unavailable!==true&&unavailableTracks.get(cur.id)?.permanent===false){
+      if(fresh.unavailable!==true&&unavailableTracks.get(cur.id)?.permanent===false&&Boolean(disposeMedia)){
        unavailableTracks.delete(cur.id)
        cur.unavailable=false
       }
@@ -1302,14 +1319,15 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
          }
         }
         const isUnavail=fresh.unavailable===true
-        if(isUnavail!==Boolean(y.unavailable)){y.unavailable=isUnavail;changed=true}
+        if(isUnavail!==Boolean(y.unavailable)&&(y!==cur||isUnavail||Boolean(disposeMedia))){y.unavailable=isUnavail;changed=true}
         if(isUnavail){
-         if(!unavailableTracks.has(y.id)){
+         const wasTracked=unavailableTracks.has(y.id)
+         if(!wasTracked){
           unavailableTracks.set(y.id,{reason:t(trackTempUnavailMsg),permanent:false})
           changed=true
          }
-         if(y===cur)curWentUnavail=true
-        }else if(unavailableTracks.get(y.id)?.permanent===false){
+         if(y===cur&&(!wasTracked||Boolean(disposeMedia)))curWentUnavail=true
+        }else if(unavailableTracks.get(y.id)?.permanent===false&&(y!==cur||Boolean(disposeMedia))){
          unavailableTracks.delete(y.id)
          changed=true
         }
@@ -1330,7 +1348,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      window.addEventListener('folderlistupdated',onFolderListUpdated)
      stopActivePreview=(reasonMsg:string)=>{
       const miniEl=miniBar
-      const hadMiniFocus=Boolean(miniEl&&miniEl.contains(document.activeElement))
+      const hadMiniFocus=Boolean(miniEl&&miniEl.contains(document.activeElement))||Boolean(openQueueDlg?.open&&openQueueDlg.contains(document.activeElement))
       cleanupMedia()
       if(miniEl){
        miniEl.remove()
@@ -1352,6 +1370,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       if(mediaCleaned)return
       mediaCleaned=true
       detachLiveWatch()
+      liveViewCtrl.abort()
       window.removeEventListener('folderlistupdated',onFolderListUpdated)
       stepGen++
       miniAnnounceSeq++
@@ -1547,32 +1566,37 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      }
      const mini=()=>{
       if(mediaCleaned||(isMinimized&&miniBar?.isConnected))return
+      openQueueDlg?.close()
       stopMiniPlayers()
       const closeMini=btn('×',()=>{
-       const hadFocus=bar.contains(document.activeElement)
+       const hadFocus=bar.contains(document.activeElement)||Boolean(openQueueDlg?.open&&openQueueDlg.contains(document.activeElement))
        cleanupMedia()
        bar.remove()
        if(hadFocus)restoreExitFocus()
       },'icon miniClose','关闭播放器|Close player|プレーヤーを閉じる')
       const expandBtn=btn('↗',()=>{
        if(mediaCleaned)return
+       openQueueDlg?.close()
        stepping=false
        isMinimized=false
-       const wasPlaying=!player.paused&&!player.ended
        const curUnavail=curUnavailable()
-       bar.remove()
        miniBar=null;miniTitleEl=null;miniStateEl=null;miniLiveEl=null;miniPrevBtn=null;miniNextBtn=null
        document.querySelectorAll<HTMLDialogElement>('dialog.viewer[open]').forEach(old=>{if(old!==d)old.close()})
        document.body.append(d)
        d.showModal()
        if(curUnavail&&!disposeMedia){
+        bar.remove()
         renderCurUnavailableBody(curUnavail.reason,curUnavail.permanent)
         return
        }
-       const liveNode=body.querySelector('.srOnly')
-       if(liveNode)body.insertBefore(player,liveNode)
-       else body.append(player)
-       if(wasPlaying&&player.paused&&!curUnavail)void player.play().catch(()=>{})
+       reparentAudio(player,()=>{
+        const liveNode=body.querySelector('.srOnly')
+        if(liveNode)body.insertBefore(player,liveNode)
+        else body.append(player)
+        bar.remove()
+       },()=>!mediaCleaned&&d.open&&!isMinimized&&!curUnavailable(),()=>{
+        if(!mediaCleaned)syncTrackUI(false)
+       })
        const closeDlgBtn=d.querySelector<HTMLButtonElement>('.row:first-child button')
        ;(closeDlgBtn||player).focus({preventScroll:true})
       },'icon','展开播放器|Expand player|プレーヤーを拡大')
@@ -1588,17 +1612,20 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       liveEl.setAttribute('role','status')
       liveEl.setAttribute('aria-live','polite')
       liveEl.setAttribute('aria-atomic','true')
-      const wasPlaying=!player.paused&&!player.ended
-      const bar=h('div','row player',head,player,liveEl)
+      const bar=h('div','row player',head,liveEl)
       bar.setAttribute('role','region')
       if(ownerUid)bar.dataset.ownerUid=ownerUid
       miniBar=bar;miniTitleEl=titleEl;miniStateEl=stateEl;miniLiveEl=liveEl;isMinimized=true
       syncNavButtons()
       syncMiniLabel()
-      minimizing=true
-      document.body.append(bar);d.close()
-      minimizing=false
-      if(wasPlaying&&player.paused)void player.play().catch(()=>{})
+      document.body.append(bar)
+      reparentAudio(player,()=>{
+       bar.insertBefore(player,liveEl)
+       minimizing=true
+       try{d.close()}finally{minimizing=false}
+      },()=>!mediaCleaned&&isMinimized&&Boolean(bar.isConnected)&&!curUnavailable(),()=>{
+       if(!mediaCleaned){syncMiniLabel();syncQueueUI?.()}
+      })
       expandBtn.focus({preventScroll:true})
       announceMini(`${t('已最小化播放器|Player minimized|プレーヤーを最小化しました')} · ${cur.name}${miniPosSuffix()}`)
      }
@@ -1637,7 +1664,11 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      if(kind==='audio'){
       const songs=all.filter(y=>category(y)==='audio')
       let pubMiniBar:HTMLElement|null=null,pubMiniStateEl:HTMLElement|null=null
+      let openPubQueueDlg:HTMLDialogElement|null=null
       let syncPubQueue:(()=>void)|null=null
+      let onPublicLeave:(()=>void)|null=null
+      const detachPublicLeave=()=>{if(onPublicLeave){window.removeEventListener('hashchange',onPublicLeave);onPublicLeave=null}}
+      activeMiniOpen=()=>!mediaCleaned&&Boolean(pubMiniBar?.isConnected)
       const syncPubMini=():void=>{
        if(!pubMiniBar||!pubMiniStateEl)return
        const stateTxt=playbackStateLabel(player.paused)
@@ -1645,29 +1676,43 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        pubMiniStateEl.className=player.paused?'playerState':'playerState playing'
        pubMiniBar.setAttribute('aria-label',`${t('迷你音频播放器|Mini audio player|ミニオーディオプレーヤー')} · ${stateTxt} · ${x.name}`)
       }
-      const onPubState=():void=>{if(!mediaCleaned){syncPubMini();syncPubQueue?.()}}
+      const onPubState=():void=>{if(!mediaCleaned&&player.dataset.reparentPause!=='1'){syncPubMini();syncPubQueue?.()}}
       player.addEventListener('play',onPubState)
       player.addEventListener('pause',onPubState)
-      const detachPubState=()=>{player.removeEventListener('play',onPubState);player.removeEventListener('pause',onPubState);pubMiniBar=null;pubMiniStateEl=null;syncPubQueue=null}
+      const detachPubState=()=>{
+       detachPublicLeave()
+       player.removeEventListener('play',onPubState)
+       player.removeEventListener('pause',onPubState)
+       openPubQueueDlg?.close()
+       openPubQueueDlg=null
+       pubMiniBar=null;pubMiniStateEl=null;syncPubQueue=null
+      }
       const mini=()=>{
+       if(mediaCleaned||pubMiniBar?.isConnected)return
+       openPubQueueDlg?.close()
        stopMiniPlayers()
-       let onPublicLeave:(()=>void)|null=null
-       const detachPublicLeave=()=>{if(onPublicLeave){window.removeEventListener('hashchange',onPublicLeave);onPublicLeave=null}}
        const closeMini=btn('×',()=>{
-        const hadFocus=bar.contains(document.activeElement)
-        detachPublicLeave();detachPubState();cleanupMedia();bar.remove()
+        const hadFocus=bar.contains(document.activeElement)||Boolean(openPubQueueDlg?.open&&openPubQueueDlg.contains(document.activeElement))
+        detachPubState();cleanupMedia();liveViewCtrl.abort();bar.remove()
         if(hadFocus)restoreExitFocus()
        },'icon miniClose','关闭播放器|Close player|プレーヤーを閉じる')
        const expandBtn=btn('↗',()=>{
+        if(mediaCleaned)return
         detachPublicLeave()
+        openPubQueueDlg?.close()
         stepping=false
-        const wasPlaying=!player.paused&&!player.ended
-        body.append(player)
-        bar.remove()
         pubMiniBar=null;pubMiniStateEl=null
+        document.querySelectorAll<HTMLDialogElement>('dialog.viewer[open]').forEach(old=>{if(old!==d)old.close()})
         document.body.append(d)
         d.showModal()
-        if(wasPlaying&&player.paused)void player.play().catch(()=>{})
+        reparentAudio(player,()=>{
+         const liveNode=body.querySelector('.srOnly')
+         if(liveNode)body.insertBefore(player,liveNode)
+         else body.append(player)
+         bar.remove()
+        },()=>!mediaCleaned&&d.open,()=>{
+         if(!mediaCleaned){syncPubMini();syncPubQueue?.()}
+        })
         const closeDlgBtn=d.querySelector<HTMLButtonElement>('.row:first-child button')
         ;(closeDlgBtn||player).focus({preventScroll:true})
        },'icon','展开播放器|Expand player|プレーヤーを拡大')
@@ -1679,25 +1724,31 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        liveEl.setAttribute('role','status')
        liveEl.setAttribute('aria-live','polite')
        liveEl.setAttribute('aria-atomic','true')
-       const wasPlaying=!player.paused&&!player.ended
-       const bar=h('div','row player',head,player,liveEl)
+       const bar=h('div','row player',head,liveEl)
        bar.setAttribute('role','region')
        pubMiniBar=bar;pubMiniStateEl=stateEl
        syncPubMini()
        if(publicPath){
-        onPublicLeave=()=>{detachPublicLeave();detachPubState();cleanupMedia();bar.remove()}
+        onPublicLeave=()=>{detachPubState();cleanupMedia();liveViewCtrl.abort();bar.remove()}
         window.addEventListener('hashchange',onPublicLeave,{once:true})
        }
-       minimizing=true
-       document.body.append(bar);d.close()
-       minimizing=false
-       if(wasPlaying&&player.paused)void player.play().catch(()=>{})
+       document.body.append(bar)
+       reparentAudio(player,()=>{
+        bar.insertBefore(player,liveEl)
+        minimizing=true
+        try{d.close()}finally{minimizing=false}
+       },()=>!mediaCleaned&&Boolean(bar.isConnected),()=>{
+        if(!mediaCleaned){syncPubMini();syncPubQueue?.()}
+       })
        expandBtn.focus({preventScroll:true})
        window.setTimeout(()=>{if(bar.isConnected&&!mediaCleaned)liveEl.textContent=`${t('已最小化播放器|Player minimized|プレーヤーを最小化しました')} · ${x.name}`},60)
       }
       tools.append(btn('最小化|Minimize|最小化',mini,'outline'),btn('播放列表|Queue|再生リスト',()=>{
+       if(mediaCleaned)return
+       openPubQueueDlg?.close()
        const listEl=h('div','stack queueList')
        const q=modal('播放列表|Queue|再生リスト',listEl,row(btn(closeText,()=>q.close(),'end outline')))
+       openPubQueueDlg=q
        let activeBtn:HTMLButtonElement|null=null
        let activeStateEl:HTMLElement|null=null
        let activeIdx=-1
@@ -1709,7 +1760,18 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        }
        songs.forEach((y,i)=>{
         const active=y===x
-        const b=btn('',()=>{q.close();detachPubState();cleanupMedia();player.closest('.player')?.remove();stepping=true;d.dataset.customFocus='1';d.close();preview(y,songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key'})},active?'primary queueItem':'outline queueItem')
+        const b=btn('',()=>{
+         q.close()
+         if(mediaCleaned)return
+         if(y===x){
+          if(player.paused)void player.play().catch(()=>{})
+          return
+         }
+         const oldMini=pubMiniBar||player.closest('.player')
+         detachPubState();cleanupMedia();liveViewCtrl.abort();oldMini?.remove()
+         stepping=true;d.dataset.customFocus='1';d.close()
+         preview(y,songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key',opener:origOpener})
+        },active?'primary queueItem':'outline queueItem')
         const stateEl=active?h('span','queueItemState'):null
         b.append(h('span','queueItemName',y.name))
         if(stateEl)b.append(stateEl)
@@ -1723,7 +1785,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        })
        refreshPubActive()
        syncPubQueue=refreshPubActive
-       q.addEventListener('close',()=>{if(syncPubQueue===refreshPubActive)syncPubQueue=null},{once:true})
+       q.addEventListener('close',()=>{if(openPubQueueDlg===q)openPubQueueDlg=null;if(syncPubQueue===refreshPubActive)syncPubQueue=null},{once:true})
        const focusTarget=activeBtn as HTMLButtonElement|null
        if(focusTarget){
         focusTarget.scrollIntoView({block:'nearest'})
@@ -1734,9 +1796,9 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        if(mediaCleaned||!d.open||!body.contains(player)||!player.ended)return
        const openDialogs=document.querySelectorAll('dialog[open]')
        if(openDialogs[openDialogs.length-1]!==d)return
-       if(songs.length>1){detachPubState();cleanupMedia();stepping=true;d.dataset.customFocus='1';d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key'})}
+       if(songs.length>1){detachPubState();cleanupMedia();liveViewCtrl.abort();stepping=true;d.dataset.customFocus='1';d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key',opener:origOpener})}
       }
-      d.addEventListener('close',()=>{if(body.contains(player)){detachPubState();cleanupMedia();player.pause()}})
+      d.addEventListener('close',()=>{if(!minimizing&&!activeMiniOpen()&&body.contains(player)){detachPubState();cleanupMedia();player.pause()}})
      }else{
       d.addEventListener('close',()=>{if(body.contains(player)){cleanupMedia();player.pause()}})
      }
