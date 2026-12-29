@@ -4,7 +4,7 @@ import {
   content, download, ApiError, type Entry, type Data, type Listing, type CopyJobSummary, type MediaInfo, type MediaTrackInfo
 } from './api'
 import {
-  h, div, row, card, btn, link, go, form, input, select,
+  h, div, row, card, btn, link, go, topErrorForm, input, select,
   field, img, title, hint, t, lang, state, toast, actionToast, fail, message, load, modal,
   ask, facts, date, size, footer, pref, prefs, labels,
   save, remove, retry, closeText, empty, refresh,
@@ -108,12 +108,46 @@ function showFileBatchFailures(actionLabel:string,okCount:number,failed:Data[],n
  const summary=l==='en'?`Succeeded: ${okCount}, Failed: ${failed.length}`:l==='ja'?`成功 ${okCount} 件・失敗 ${failed.length} 件`:`成功 ${okCount} 项，失败 ${failed.length} 项`
  const d=modal(actionLabel,h('strong','',summary),listEl,moreHint,btn(closeText,()=>d.close(),'primary'))
 }
-function renameItem(x:Entry){
+const entryNameRulesHint='不能包含 / 或 \\、不可为 . 或 ..，且 UTF-8 长度不超过 255 字节。|Cannot contain / or \\, cannot be . or .., and must not exceed 255 UTF-8 bytes.|/ や \\ は使用不可、. や .. は指定不可、UTF-8 で 255 バイト以内にしてください。'
+let entryNameHintSeq=0
+function validateEntryName(raw:string):string{
+ const name=raw.trim()
+ if(!name)return t('请输入名称。|Please enter a name.|名前を入力してください。')
+ if(name==='.'||name==='..')return t('名称不能为 . 或 ..。|Name cannot be . or ..|名前に . または .. は指定できません。')
+ if(/[\\/]/.test(name))return t('名称不能包含路径分隔符 / 或 \\。|Name cannot contain path separators / or \\.|名前にパス区切り文字（/ または \\）は含められません。')
+ if(/[\u0000-\u001f\u007f-\u009f]/.test(name))return t('名称不能包含控制字符或换行符。|Name cannot contain control or newline characters.|名前に制御文字や改行は含められません。')
+ const utf8Len=new TextEncoder().encode(name).length
+ if(utf8Len>255){
+  const l=lang()
+  return l==='en'
+   ?`Name is too long (${utf8Len} UTF-8 bytes; maximum is 255 bytes).`
+   :l==='ja'
+   ?`名前が長すぎます（UTF-8 で ${utf8Len} バイト・上限 255 バイト）。`
+   :`名称过长（当前 UTF-8 长度 ${utf8Len} 字节，上限 255 字节）。`
+ }
+ return ''
+}
+function attachModalFocusReturn(d:HTMLDialogElement,opener?:HTMLElement|null){
+ if(!opener)return
+ d.dataset.customFocus='1'
+ d.addEventListener('close',()=>{
+  if(opener.isConnected&&!document.querySelector('dialog[open]'))opener.focus({preventScroll:true})
+ },{once:true})
+}
+function renameItem(x:Entry,opener?:HTMLElement|null){
  const oldName=x.name
  const e=input('name','text',oldName)
- const d=modal(rename,form(save,async v=>{
+ e.autocomplete='off'
+ const hintId=`name-rule-${++entryNameHintSeq}`
+ const ruleEl=hint(entryNameRulesHint)
+ ruleEl.id=hintId
+ e.setAttribute('aria-describedby',hintId)
+ e.addEventListener('input',()=>{e.removeAttribute('aria-invalid')})
+ const d=modal(rename,topErrorForm(save,async v=>{
   const nextName=String(v.name||'').trim()
-  if(!nextName||nextName===oldName){d.close();return}
+  const nameErr=validateEntryName(nextName)
+  if(nameErr){e.focus({preventScroll:true});throw Error(nameErr)}
+  if(nextName===oldName){d.close();return}
   let updated:Entry
   try{
    updated=await patch(filePath(x.id),{
@@ -130,6 +164,7 @@ function renameItem(x:Entry){
     toast(t('该项目已被修改或重命名，已为您刷新列表；请确认最新状态后再重命名。|This item was modified or renamed elsewhere. The list has been refreshed—check the latest state before renaming again.|この項目は他で変更または改名されたため一覧を更新しました。最新状態を確認してから再度変更してください。'),true)
     return
    }
+   e.focus({preventScroll:true})
    throw err
   }
   d.close()
@@ -156,8 +191,11 @@ function renameItem(x:Entry){
     throw err
    }
   },5000)
- },field(labels.name,e,true)))
- e.select()
+ },field(labels.name,e,true),ruleEl))
+ attachModalFocusReturn(d,opener)
+ const dot=x.kind==='file'?oldName.lastIndexOf('.'):-1
+ if(dot>0)e.setSelectionRange(0,dot)
+ else e.select()
 }
 async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,conflictMode='rename'){
  const batchItems=xs.map(y=>({
@@ -407,11 +445,20 @@ async function trashPurge(xs:Entry[]){
   ?(l==='en'?`Permanently deleted "${xs[0].name}".`:l==='ja'?`「${xs[0].name}」を完全に削除しました。`:`已彻底删除「${xs[0].name}」。`)
   :(l==='en'?`Permanently deleted ${okIds.length} items.`:l==='ja'?`${okIds.length} 件を完全に削除しました。`:`已彻底删除 ${okIds.length} 项。`))
 }
-export const create=(parent:string)=>{
+export const create=(parent:string,opener?:HTMLElement|null)=>{
  const e=input('name','text','')
- const d=modal(newFolder,form(save,async v=>{
+ e.autocomplete='off'
+ const hintId=`name-rule-${++entryNameHintSeq}`
+ const ruleEl=hint(entryNameRulesHint)
+ ruleEl.id=hintId
+ e.setAttribute('aria-describedby',hintId)
+ e.addEventListener('input',()=>{e.removeAttribute('aria-invalid')})
+ const d=modal(newFolder,topErrorForm(save,async v=>{
+  const nextName=String(v.name||'').trim()
+  const nameErr=validateEntryName(nextName)
+  if(nameErr){e.focus({preventScroll:true});throw Error(nameErr)}
   try{
-   await folder(parent,String(v.name||'').trim())
+   await folder(parent,nextName)
    d.close()
    await refresh()
   }catch(err){
@@ -427,9 +474,11 @@ export const create=(parent:string)=>{
       ?`同名の項目が既に存在します。候補名「${sug}」を入力しました。そのまま保存するか編集してください。`
       :`同名项目已存在，已自动填入建议名称「${sug}」，可直接保存或修改。`)
    }
+   e.focus({preventScroll:true})
    throw err
   }
- },field(labels.name,e,true)))
+ },field(labels.name,e,true),ruleEl))
+ attachModalFocusReturn(d,opener)
  e.select()
 }
 function describeEntries(xs:Entry[]){
@@ -440,7 +489,7 @@ function describeEntries(xs:Entry[]){
  const suffix=xs.length>3?t(' 等|…|ほか'):''
  return `${xs.length} ${t('项|items|件')}：${shown}${suffix}`
 }
-function destination(items:Entry[],action:string,label:string){
+function destination(items:Entry[],action:string,label:string,opener?:HTMLElement|null){
  const shareRoot=items[0]?.shareRootId||''
  const isSharedMove=action==='move'&&!!shareRoot
  const isCopy=action==='copy'
@@ -459,6 +508,7 @@ function destination(items:Entry[],action:string,label:string){
  conflictSelect.onchange=syncConflictHint
  syncConflictHint()
  const box=div(),d=modal(label,items.length?h('p','muted wrap',describeEntries(items)):null,field('同名冲突处理|If name exists|同名競合時の処理',conflictSelect),conflictHint,box)
+ attachModalFocusReturn(d,opener)
  let activeRoot=isSharedMove?shareRoot:''
  let browseGen=0,browseCtrl:AbortController|null=null
  let curKey='',curFolderEntries:Entry[]=[],curNextCursor='',curHasMoreFolders=false,loadingMoreFolders=false,moreFoldersErr=''
@@ -1063,9 +1113,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  if(one&&more)out.unshift(btn('打开|Open|開く',()=>open(x)))
  if(one&&(!x.permission||x.permission==='owner')&&!x.shareRootId)out.push(btn(shareText,()=>openShare(x,()=>scheduleSilentRefresh({reason:'share',opaque:true}))))
- if(one&&writable)out.push(btn(rename,()=>renameItem(x)))
- if(writable&&sameScope)out.push(btn(move,()=>destination(xs,'move',move)))
- out.push(btn(duplicate,()=>destination(xs,'copy',duplicate)),btn(fav?'取消收藏|Unfavorite|解除':views.favorites,()=>act(fav?'unfavorite':'favorite')))
+ if(one&&writable){const renBtn:HTMLButtonElement=btn(rename,()=>renameItem(x,renBtn));out.push(renBtn)}
+ if(writable&&sameScope){const mvBtn:HTMLButtonElement=btn(move,()=>destination(xs,'move',move,mvBtn));out.push(mvBtn)}
+ const cpBtn:HTMLButtonElement=btn(duplicate,()=>destination(xs,'copy',duplicate,cpBtn))
+ out.push(cpBtn,btn(fav?'取消收藏|Unfavorite|解除':views.favorites,()=>act(fav?'unfavorite':'favorite')))
  if(more&&one){
  out.push(btn(detail,()=>{
   onInspect?.()
@@ -1694,7 +1745,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     }
    }else{
     const emptyTitle=home&&!items.length?'这里还没有文件|No files yet|ファイルはありません':(search&&!items.length?'未找到匹配的文件|No matching files found|一致するファイルが見つかりませんでした':empty)
-    table.replaceChildren(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(emptyTitle),home&&!items.length&&(isReadOnlyDir()?hint(readOnlyDirText):row(btn('上传文件|Upload files|アップロード',()=>pickFiles(parent),'primary'),btn(newFolder,()=>create(parent),'outline')))))
+    const emptyNewBtn:HTMLButtonElement=btn(newFolder,()=>create(parent,emptyNewBtn),'outline')
+    table.replaceChildren(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(emptyTitle),home&&!items.length&&(isReadOnlyDir()?hint(readOnlyDirText):row(btn('上传文件|Upload files|アップロード',()=>pickFiles(parent),'primary'),emptyNewBtn))))
    }
    return
   }
@@ -1981,7 +2033,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(searchScope)toolbar.append(searchScope)
  if(search)toolbar.append(type)
  if(page==='recent'){sort.hidden=true;arrow.hidden=true}
- const newFolderBtn=home?btn('＋',()=>{if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}create(parent)},'icon',newFolder):null
+ const newFolderBtn:HTMLButtonElement|null=home?btn('＋',()=>{if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}create(parent,newFolderBtn)},'icon',newFolder):null
  if(newFolderBtn)toolbar.append(newFolderBtn)
  const clearTrashLabel='清空回收站|Empty trash|ゴミ箱を空にする'
  const clearTrashBtn=trash&&!parent?btn(clearTrashLabel,()=>{
