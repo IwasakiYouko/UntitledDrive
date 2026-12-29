@@ -83,45 +83,78 @@ export interface DocumentViewOptions{
  onAuthLost?:()=>void
 }
 
+function canRecoverPreviewFocus(dialog:HTMLDialogElement|null,body:HTMLElement):boolean{
+ if(dialog){
+  if(!dialog.open)return false
+  const openDialogs=document.querySelectorAll('dialog[open]')
+  if(openDialogs[openDialogs.length-1]!==dialog)return false
+  const active=document.activeElement
+  return !active||active===document.body||!active.isConnected||active===dialog||body.contains(active)
+ }
+ const active=document.activeElement
+ return body.isConnected&&(!active||active===document.body||!active.isConnected||body.contains(active))
+}
+
 export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,path:string,opts?:DocumentViewOptions){
  let url=''
  let ctrl:AbortController|null=null
+ let activeFrame:HTMLIFrameElement|null=null
+ let reqSeq=0
  let disposed=false
  let focusAfterRun=false
  const revokeURL=()=>{if(url){URL.revokeObjectURL(url);url=''}}
- dialog.addEventListener('close',()=>{disposed=true;ctrl?.abort();ctrl=null;revokeURL()},{once:true})
+ const releaseFrame=()=>{
+  if(activeFrame){
+   try{activeFrame.src='about:blank'}catch{}
+   activeFrame=null
+  }
+ }
+ dialog.addEventListener('close',()=>{disposed=true;reqSeq++;ctrl?.abort();ctrl=null;releaseFrame();revokeURL()},{once:true})
  const run=async()=>{
-  if(disposed)return
+  if(disposed||!dialog.open)return
   ctrl?.abort()
   const cur=new AbortController()
   ctrl=cur
+  const seq=++reqSeq
+  releaseFrame()
   revokeURL()
   body.replaceChildren(h('div','loading',t(opts?.isOffice
    ?'正在准备文档预览…|Preparing document preview…|文書プレビューを準備中…'
    :'正在加载 PDF 文档…|Loading PDF document…|PDF を読み込み中…')))
   try{
    const result=await response(path.slice(base.length),'GET',undefined,{},cur.signal)
-   if(disposed||cur.signal.aborted)return
+   if(disposed||!dialog.open||cur.signal.aborted||ctrl!==cur||seq!==reqSeq)return
    if(result.headers.get('Content-Type')?.split(';')[0]?.trim().toLowerCase()!=='application/pdf'){
     throw Error(t('未能获取有效的 PDF 预览文件|Could not load a valid PDF preview|有効な PDF プレビューを取得できませんでした'))
    }
+   const clRaw=result.headers.get('Content-Length')
+   const cl=clRaw&&/^\d+$/.test(clRaw.trim())?Number(clRaw.trim()):NaN
    const blob=await result.blob()
-   if(disposed||cur.signal.aborted)return
+   if(disposed||!dialog.open||cur.signal.aborted||ctrl!==cur||seq!==reqSeq)return
+   if(Number.isFinite(cl)&&blob.size<cl){
+    throw new ApiError(503,{code:'preview_read_interrupted',message:''})
+   }
+   if(blob.size===0){
+    throw Error(t('未能获取有效的 PDF 预览文件|Could not load a valid PDF preview|有効な PDF プレビューを取得できませんでした'))
+   }
    url=URL.createObjectURL(blob)
    const frame=h('iframe')
    frame.title=x.name;frame.src=url
+   activeFrame=frame
    if(opts?.isOffice&&!opts?.isPublic){
     body.replaceChildren(h('p','viewerNotice wrap',t('预览效果可能与原文件略有不同。|Preview may differ slightly from the original file.|プレビューは元のファイルと若干異なる場合があります。')),frame)
    }else{
     body.replaceChildren(frame)
    }
-   if(focusAfterRun&&dialog.open){
+   if(focusAfterRun&&canRecoverPreviewFocus(dialog,body)){
     focusAfterRun=false
     dialog.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
+   }else{
+    focusAfterRun=false
    }
   }catch(e){
-   if(disposed||cur.signal.aborted)return
-   const shouldFocus=focusAfterRun&&dialog.open
+   if(disposed||!dialog.open||cur.signal.aborted||ctrl!==cur||seq!==reqSeq)return
+   const shouldFocus=focusAfterRun&&canRecoverPreviewFocus(dialog,body)
    focusAfterRun=false
    if(opts?.isPublic&&e instanceof ApiError&&e.code==='password_required'){
     const unlockBtn=btn('重新验证分享密码|Unlock link again|パスワードを再入力',()=>{dialog.close();opts.onAuthLost?.()},'outline')
@@ -145,7 +178,7 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
    const limitReason=conversionLimitReason(e)
    const limitBytes=e instanceof ApiError&&typeof e.data?.limitBytes==='number'&&e.data.limitBytes>0?e.data.limitBytes:0
    const storageDown=code==='offline'||code==='storage'||code==='mount'||code==='pool_unavailable'
-   const retryable=!code||code==='office_timeout'||code==='busy'||code==='office_conversion_failed'||code==='office_invalid_output'||storageDown||limitReason==='tmp_limit_exceeded'
+   const retryable=!code||code==='preview_read_interrupted'||code==='office_timeout'||code==='busy'||code==='office_conversion_failed'||code==='office_invalid_output'||storageDown||limitReason==='tmp_limit_exceeded'
    const maxBytes=e instanceof ApiError&&typeof e.data?.maxBytes==='number'&&e.data.maxBytes>0
     ?e.data.maxBytes
     :typeof opts?.officePreview?.maxBytes==='number'&&opts.officePreview.maxBytes>0
@@ -201,6 +234,8 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
    errBox.setAttribute('role','alert')
    body.replaceChildren(errBox)
    if(shouldFocus)(actions[actions.length-1]||dialog.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
+  }finally{
+   if(ctrl===cur)ctrl=null
   }
  }
  void run()
@@ -320,7 +355,50 @@ function parseCSV(text:string,maxRows:number):{rows:string[][];truncated:boolean
  return {rows,truncated}
 }
 
-export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:string,opts?:{notice?:string;onNonText?:()=>void;signal?:AbortSignal;previewOnly?:boolean}){
+const TEXT_PREVIEW_CAP=524288
+
+async function readBoundedPreview(r:Response,maxBytes:number,signal:AbortSignal):Promise<{buffer:ArrayBuffer;reachedCap:boolean}>{
+ if(!r.body){
+  const raw=await r.arrayBuffer()
+  if(raw.byteLength>maxBytes)return {buffer:raw.slice(0,maxBytes),reachedCap:true}
+  return {buffer:raw,reachedCap:false}
+ }
+ const reader=r.body.getReader()
+ const chunks:Uint8Array[]=[]
+ let total=0
+ let reachedCap=false
+ try{
+  while(true){
+   if(signal.aborted){
+    await reader.cancel().catch(()=>{})
+    throw new DOMException('Aborted','AbortError')
+   }
+   const {done:eof,value}=await reader.read()
+   if(eof)break
+   if(!value||!value.byteLength)continue
+   const remain=maxBytes-total
+   if(value.byteLength>remain){
+    if(remain>0){
+     chunks.push(value.subarray(0,remain))
+     total+=remain
+    }
+    reachedCap=true
+    await reader.cancel().catch(()=>{})
+    break
+   }
+   chunks.push(value)
+   total+=value.byteLength
+  }
+ }finally{
+  try{reader.releaseLock()}catch{}
+ }
+ const out=new Uint8Array(total)
+ let off=0
+ for(const c of chunks){out.set(c,off);off+=c.byteLength}
+ return {buffer:out.buffer,reachedCap}
+}
+
+export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:string,opts?:{notice?:string;onNonText?:()=>void;signal?:AbortSignal;previewOnly?:boolean;isPublic?:boolean;onAuthLost?:()=>void}){
  const coding=select('encoding',{'utf-8':'UTF-8',gb18030:'GB18030',shift_jis:'Shift JIS','utf-16le':'UTF-16LE','utf-16be':'UTF-16BE'})
  coding.setAttribute('aria-label',t('文本编码|Text encoding|文字コード'))
  const find=input('query','search')
@@ -341,7 +419,7 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  dialog?.addEventListener('close',abort,{once:true})
  opts?.signal?.addEventListener('abort',abort,{once:true})
  function show(buffer:ArrayBuffer,partial:boolean,totalBytes?:number){
- if(ctrl.signal.aborted)return
+ if(ctrl.signal.aborted||(dialog&&!dialog.open))return
  coding.value=detectTextEncoding(buffer,partial)
  body.replaceChildren(area)
  let mdToggle:HTMLButtonElement|null=null
@@ -415,6 +493,10 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
   area.replaceChildren(...notices,wrap)
   return
  }
+ if(buffer.byteLength===0&&!partial){
+  area.replaceChildren(...(opts?.notice?[hint(opts.notice)]:[]),hint('此文件为空|This file is empty|このファイルは空です'))
+  return
+ }
  const lines=text.split(/\r?\n/)
  const matches=q?lines.filter(s=>s.toLocaleLowerCase().includes(q)):lines
  const result=renderMD&&!q?markdown(text):h('pre','wrap',matches.join('\n'))
@@ -423,24 +505,26 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  coding.onchange=render
  find.oninput=()=>{if(!findIme.active)render()}
  find.addEventListener('compositionend',()=>render(),{signal:ctrl.signal})
- tools.append(coding,find)
- if(isMD){
+ if(!coding.isConnected)tools.append(coding,find)
+ if(isMD&&!mdToggle){
   mdToggle=btn('原文 / 排版|Source / Rendered|原文 / 表示',()=>{renderMD=!renderMD;render()})
   tools.append(mdToggle)
  }
- if(isCSV){
+ if(isCSV&&!csvToggle){
   csvToggle=btn('表格 / 原文|Table / Source|表 / 原文',()=>{renderCSV=!renderCSV;render()})
   tools.append(csvToggle)
  }
  render()
- if(focusAfterRetry&&(!dialog||dialog.open)){
+ if(focusAfterRetry&&canRecoverPreviewFocus(dialog,body)){
   focusAfterRetry=false
   if(find.isConnected)find.focus({preventScroll:true})
   else if(coding.isConnected)coding.focus({preventScroll:true})
+ }else{
+  focusAfterRetry=false
  }
  }
  const run=async()=>{
-  if(ctrl.signal.aborted)return
+  if(ctrl.signal.aborted||(dialog&&!dialog.open))return
   reqCtrl?.abort()
   const rc=new AbortController()
   reqCtrl=rc
@@ -448,31 +532,69 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
   body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   try{
    const r=await response(path.slice(base.length),'GET',undefined,{Range:'bytes=0-524287'},rc.signal)
-   if(ctrl.signal.aborted||rc.signal.aborted||seq!==reqSeq)return
+   if(ctrl.signal.aborted||rc.signal.aborted||seq!==reqSeq||(dialog&&!dialog.open))return
    const ct=(r.headers.get('Content-Type')||'').split(';')[0].trim().toLowerCase()
    if(opts?.onNonText&&ct&&!ct.startsWith('text/')&&ct!=='application/json'&&ct!=='application/xml'){
     await r.body?.cancel().catch(()=>{})
-    if(!ctrl.signal.aborted&&!rc.signal.aborted&&seq===reqSeq)opts.onNonText()
+    if(!ctrl.signal.aborted&&!rc.signal.aborted&&seq===reqSeq&&(!dialog||dialog.open))opts.onNonText()
     return
    }
-   const count=Number(r.headers.get('Content-Range')?.split('/')[1]||r.headers.get('Content-Length'))
-   const buffer=await (await r.blob()).slice(0,524288).arrayBuffer()
-   if(ctrl.signal.aborted||rc.signal.aborted||seq!==reqSeq)return
-   show(buffer,count>buffer.byteLength,Number.isFinite(count)&&count>0?count:undefined)
+   const {buffer,reachedCap}=await readBoundedPreview(r,TEXT_PREVIEW_CAP,rc.signal)
+   if(ctrl.signal.aborted||rc.signal.aborted||seq!==reqSeq||(dialog&&!dialog.open))return
+   const crRaw=r.headers.get('Content-Range')||''
+   const clRaw=r.headers.get('Content-Length')
+   const cl=clRaw&&/^\d+$/.test(clRaw.trim())?Number(clRaw.trim()):NaN
+   const totalHdrRaw=r.headers.get('X-Preview-Total-Bytes')
+   const totalHdr=totalHdrRaw&&/^\d+$/.test(totalHdrRaw.trim())?Number(totalHdrRaw.trim()):NaN
+   let totalBytes=Number.isFinite(totalHdr)?totalHdr:NaN
+   if(r.status===206){
+    const m=/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(crRaw.trim())
+    if(!m){
+     throw new ApiError(503,{code:'preview_read_interrupted',message:''})
+    }
+    const start=Number(m[1]),end=Number(m[2])
+    const expectedChunk=end-start+1
+    if(start!==0||end<0||buffer.byteLength<expectedChunk){
+     throw new ApiError(503,{code:'preview_read_interrupted',message:''})
+    }
+    if(!Number.isFinite(totalBytes)&&m[3]!=='*')totalBytes=Number(m[3])
+   }else{
+    if(Number.isFinite(cl)&&!reachedCap&&cl<=TEXT_PREVIEW_CAP&&buffer.byteLength<cl){
+     throw new ApiError(503,{code:'preview_read_interrupted',message:''})
+    }
+    if(!Number.isFinite(totalBytes)&&Number.isFinite(cl))totalBytes=cl
+   }
+   const partial=r.headers.get('X-Preview-Truncated')==='1'||reachedCap||(Number.isFinite(totalBytes)&&totalBytes>buffer.byteLength)
+   show(buffer,partial,Number.isFinite(totalBytes)&&totalBytes>0?totalBytes:undefined)
   }catch(e){
-   if(ctrl.signal.aborted||rc.signal.aborted||seq!==reqSeq)return
+   if(ctrl.signal.aborted||rc.signal.aborted||seq!==reqSeq||(dialog&&!dialog.open))return
+   const shouldFocus=focusAfterRetry&&canRecoverPreviewFocus(dialog,body)
+   focusAfterRetry=false
    if(opts?.onNonText&&e instanceof ApiError&&(e.code==='transcoding'||e.code==='transcode_disabled'||e.code==='probe'||e.status===415)){
     opts.onNonText()
     return
    }
-   const errEl=h('div','error',message(e))
+   if(opts?.isPublic&&e instanceof ApiError&&e.code==='password_required'){
+    const unlockBtn=btn('重新验证分享密码|Unlock link again|パスワードを再入力',()=>{dialog?.close();opts.onAuthLost?.()},'outline')
+    const st=h('div','mediaStatus stack',h('p','wrap',message(e)),h('div','row mediaActions',unlockBtn))
+    st.setAttribute('role','alert')
+    body.replaceChildren(st)
+    if(shouldFocus)unlockBtn.focus({preventScroll:true})
+    return
+   }
+   if(e instanceof ApiError&&(e.status===401||e.status===403||e.status===404||e.status===410||e.status===429)){
+    const st=h('div','mediaStatus stack',h('p','wrap',message(e)))
+    st.setAttribute('role','alert')
+    body.replaceChildren(st)
+    if(shouldFocus)dialog?.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
+    return
+   }
+   const shownErr=(!(e instanceof ApiError)||e.status===502||e.status===504)?new ApiError(503,{code:'preview_read_interrupted',message:''}):e
+   const errEl=h('div','error',message(shownErr))
    errEl.setAttribute('role','alert')
    const retryBtn=btn(retry,()=>{focusAfterRetry=true;void run()},'outline')
    body.replaceChildren(errEl,retryBtn)
-   if(focusAfterRetry&&(!dialog||dialog.open)){
-    focusAfterRetry=false
-    retryBtn.focus({preventScroll:true})
-   }
+   if(shouldFocus)retryBtn.focus({preventScroll:true})
   }finally{
    if(reqCtrl===rc)reqCtrl=null
   }
@@ -582,7 +704,7 @@ export function archiveView(body:HTMLElement,src:(action:string)=>string,opts?:A
  filter.addEventListener('compositionend',()=>show(curDir),{signal:ctrl.signal})
  show('')
  return [area]
- })
+ },ctrl.signal)
 }
 
 const RESUME_STORAGE_KEY='drive.playback.resume'

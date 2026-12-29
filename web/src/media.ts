@@ -314,8 +314,8 @@ function focusVisibleFallback():void{
  }
 }
 const playbackStateLabel=(paused:boolean):string=>t(paused?'已暂停|Paused|一時停止':'正在播放|Playing|再生中')
-export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void,officePreview?:{enabled?:boolean;state?:string;maxBytes?:number},navOpts?:{onExit?:(lastEntry:Entry)=>void;initialFocus?:'prev'|'next'|'key';playlist?:AudioPlaylistLoader}){
- const origOpener=document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null
+export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void,officePreview?:{enabled?:boolean;state?:string;maxBytes?:number},navOpts?:{onExit?:(lastEntry:Entry)=>void;initialFocus?:'prev'|'next'|'key';playlist?:AudioPlaylistLoader;opener?:HTMLElement|null}){
+ const origOpener=navOpts?.opener!==undefined?navOpts.opener:(document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null)
  document.querySelectorAll<HTMLDialogElement>('dialog.viewer[open]').forEach(old=>old.close())
  let cur=x
  const offInfo=officePreview||(!publicPath&&state.site?.officePreview&&typeof state.site.officePreview==='object'?state.site.officePreview:undefined)
@@ -373,7 +373,9 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   if(stepping||minimizing)return
   if(navOpts?.onExit&&!document.querySelector('dialog[open]')){
    navOpts.onExit(cur)
-  }else if(origOpener?.isConnected){
+  }
+  const afterExit=document.activeElement
+  if((!afterExit||afterExit===document.body||!afterExit.isConnected)&&origOpener?.isConnected&&!(origOpener as HTMLButtonElement).disabled&&!document.querySelector('dialog[open]')){
    origOpener.focus({preventScroll:true})
   }
   const active=document.activeElement
@@ -388,7 +390,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   d.dataset.customFocus='1'
   d.close()
   const idx=Math.max(0,all.indexOf(cur))
-  preview(all[(idx+n+all.length)%all.length],all,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:fromControl,playlist:navOpts?.playlist})
+  preview(all[(idx+n+all.length)%all.length],all,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:fromControl,playlist:navOpts?.playlist,opener:origOpener})
  }
  let prevBtn:HTMLButtonElement|null=null,nextBtn:HTMLButtonElement|null=null
  const pureInSiteAudio=!publicPath&&!isPinnedVersion&&kind==='audio'&&all.every(y=>category(y)==='audio')&&(all.length>1||Boolean(navOpts?.playlist?.hasMore()))
@@ -438,7 +440,10 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   ))
  }
  if(!isTS&&kind==='image'){
-  const image=img(src('preview'));image.alt=x.name;image.onerror=()=>error('当前浏览器暂无法直接显示此图片格式，可下载查看。|This browser cannot display this image format directly. Download to view.|このブラウザではこの画像形式を直接表示できません。ダウンロードしてご確認ください。');body.append(image)
+  const image=img(src('preview'));image.alt=x.name
+  image.onerror=()=>{if(d.open)error('当前浏览器暂无法直接显示此图片格式，可下载查看。|This browser cannot display this image format directly. Download to view.|このブラウザではこの画像形式を直接表示できません。ダウンロードしてご確認ください。')}
+  d.addEventListener('close',()=>{image.onerror=null;image.removeAttribute('src')},{once:true})
+  body.append(image)
   let zoom=1,angle=0
   function update(){image.style.transform='scale('+zoom+') rotate('+angle+'deg)'}
   tools.append(
@@ -468,6 +473,8 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      textView(body,modeTools,explicit?param(src('preview'),'mode','text'):src('preview'),x.name,{
       signal:ctrl.signal,
       previewOnly,
+      isPublic:!!publicPath,
+      onAuthLost,
       notice:'当前按纯文本（TypeScript）预览，不执行文件内容；若是 MPEG-TS 传输流，可切换为视频流播放。|Previewing as plain text (TypeScript); file content is never executed. Switch to video stream if this is an MPEG-TS transport stream.|プレーンテキスト（TypeScript）として表示中（実行しません）。MPEG-TS動画の場合は動画ストリームへ切替できます。',
       onNonText:explicit?undefined:()=>openVideo()
      })
@@ -1175,7 +1182,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      }
     }
    }else if(kind==='pdf'||kind==='office')documentView(body,d,x,src('preview'),{isOffice:kind==='office',isPublic:!!publicPath,previewOnly,officePreview:offInfo,onDownload:previewOnly?undefined:()=>download(src('download'),x.name),onAuthLost})
-   else if(kind==='text')textView(body,tools,src('preview'),x.name,{previewOnly,...(isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:{})})
+   else if(kind==='text')textView(body,tools,src('preview'),x.name,{previewOnly,isPublic:!!publicPath,onAuthLost,...(isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:{})})
    else if(isZip)archiveView(body,src,{readOnly:!!publicPath||previewOnly,previewOnly,isPublic:!!publicPath,onAuthLost})
   },e=>{
    if(d.open){
@@ -1183,7 +1190,11 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
     errEl.role='alert'
     const reloadBtn=btn(refreshPageLabel,()=>location.reload(),'primary')
     body.replaceChildren(errEl,row(reloadBtn))
-    reloadBtn.focus({preventScroll:true})
+    const openDialogs=document.querySelectorAll('dialog[open]')
+    const active=document.activeElement
+    if(openDialogs[openDialogs.length-1]===d&&(!active||active===document.body||!active.isConnected||active===d||body.contains(active))){
+     reloadBtn.focus({preventScroll:true})
+    }
    }
   })
  }else if(kind==='zip')error('暂仅支持在线预览 ZIP 压缩包目录，其他归档格式请下载查看。|Only ZIP directory preview is supported online; please download other archive formats to view.|オンラインでのディレクトリ閲覧は ZIP のみ対応しています。他の圧縮形式はダウンロードしてご確認ください。')
@@ -2334,14 +2345,17 @@ function formatPublicRemaining(expiresAt?:string):string{
    :(l==='en'?`${mins}m left`:l==='ja'?`残り ${mins} 分`:`剩余 ${mins} 分钟`)
  return `${rem} (${date(expiresAt)})`
 }
-export function publicView(token:string){
+export function publicView(token:string,signal?:AbortSignal){
  const key='/public/'+id(token),box=div(),stack:string[]=[]
  let browseCtrl:AbortController|null=null
  let browseSeq=0
  let sortOrder:'asc'|'desc'='asc'
  let searchQuery=''
+ signal?.addEventListener('abort',()=>{browseSeq++;browseCtrl?.abort();browseCtrl=null},{once:true})
+ const canFocusBox=()=>!signal?.aborted&&box.isConnected&&!document.querySelector('dialog[open]')
  const publicPrivacyNotice='访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。'
  const browse=async(parent='',nextStack?:string[],focusKind?:'heading'|'search'|'sort'|'retry'|'refresh'):Promise<void>=>{
+  if(signal?.aborted)return
   browseCtrl?.abort()
   const ctrl=new AbortController()
   browseCtrl=ctrl
@@ -2351,7 +2365,7 @@ export function publicView(token:string){
    const params:Record<string,string>={parentId:parent,order:sortOrder}
    if(searchQuery)params.q=searchQuery
    const r=await api(key+query(params),'GET',undefined,ctrl.signal)
-   if(seq!==browseSeq||ctrl.signal.aborted)return
+   if(seq!==browseSeq||ctrl.signal.aborted||signal?.aborted||!box.isConnected)return
    if(nextStack){stack.length=0;stack.push(...nextStack)}
    const all:Entry[]=r.file.kind==='file'?[r.file]:r.items||[]
    const offInfo=r.officePreview&&typeof r.officePreview==='object'?r.officePreview:undefined
@@ -2380,10 +2394,11 @@ export function publicView(token:string){
     const openBtn=btn((x.kind==='folder'?'▰ ':'')+x.name,()=>{
      if(isUnavail){toast(unavailHint,true);return}
      if(x.kind==='folder'){searchQuery='';void browse(x.id,[...stack,parent],'heading');return}
-     preview(x,all.filter(y=>y.kind==='file'&&y.unavailable!==true),key,r.previewOnly,()=>void browse(parent,[...stack],'heading'),offInfo,{
+     preview(x,all.filter(y=>y.kind==='file'&&y.unavailable!==true),key,r.previewOnly,()=>{if(!signal?.aborted&&box.isConnected)void browse(parent,[...stack],'heading')},offInfo,{
       onExit:last=>{
+       if(signal?.aborted||!box.isConnected)return
        for(const el of box.querySelectorAll<HTMLButtonElement>('[data-pub-entry-id]')){
-        if(el.dataset.pubEntryId===last.id){el.scrollIntoView({block:'nearest'});el.focus({preventScroll:true});return}
+        if(el.dataset.pubEntryId===last.id&&!el.disabled){el.scrollIntoView({block:'nearest'});el.focus({preventScroll:true});return}
        }
       }
      })
@@ -2476,20 +2491,22 @@ export function publicView(token:string){
    const headingEl=h('h2','wrap',r.file.name)
    headingEl.tabIndex=-1
    box.replaceChildren(...[headingEl,metaLine,r.note&&renderNote(String(r.note)),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),officeNotice,pubUnavailNotice,folderTools,...(entries.length?entries:[hint(searchQuery?'当前分享内未找到匹配文件。|No matching files in this share.|この共有内に一致するファイルはありません。':empty)]),hint(publicPrivacyNotice)].filter((x):x is Node|string=>!!x))
-   if(focusKind==='search'&&searchInputEl?.isConnected)searchInputEl.focus({preventScroll:true})
-   else if(focusKind==='sort'&&sortBtnEl?.isConnected)sortBtnEl.focus({preventScroll:true})
-   else if(focusKind==='refresh'){
-    if(hasUnavailable){
-     ;(box.querySelector<HTMLElement>('[data-pub-refresh="1"]')||headingEl).focus({preventScroll:true})
-     toast(t('已刷新状态：仍有文件暂时不可用|Status refreshed: some files are still unavailable|状態を更新しました：まだ一時的に利用できないファイルがあります'))
-    }else{
-     ;(box.querySelector<HTMLElement>('[data-pub-entry-id]:not(:disabled)')||headingEl).focus({preventScroll:true})
-     toast(t('已刷新状态：文件已恢复可用|Status refreshed: files are available again|状態を更新しました：ファイルが再び利用可能になりました'))
+   if(canFocusBox()){
+    if(focusKind==='search'&&searchInputEl?.isConnected)searchInputEl.focus({preventScroll:true})
+    else if(focusKind==='sort'&&sortBtnEl?.isConnected)sortBtnEl.focus({preventScroll:true})
+    else if(focusKind==='refresh'){
+     if(hasUnavailable){
+      ;(box.querySelector<HTMLElement>('[data-pub-refresh="1"]')||headingEl).focus({preventScroll:true})
+      toast(t('已刷新状态：仍有文件暂时不可用|Status refreshed: some files are still unavailable|状態を更新しました：まだ一時的に利用できないファイルがあります'))
+     }else{
+      ;(box.querySelector<HTMLElement>('[data-pub-entry-id]:not(:disabled)')||headingEl).focus({preventScroll:true})
+      toast(t('已刷新状态：文件已恢复可用|Status refreshed: files are available again|状態を更新しました：ファイルが再び利用可能になりました'))
+     }
     }
+    else if(focusKind==='heading'||focusKind==='retry')headingEl.focus({preventScroll:true})
    }
-   else if(focusKind==='heading'||focusKind==='retry')headingEl.focus({preventScroll:true})
   }catch(e){
-   if(seq!==browseSeq||ctrl.signal.aborted)return
+   if(seq!==browseSeq||ctrl.signal.aborted||signal?.aborted||!box.isConnected)return
    if(e instanceof ApiError&&e.code==='password_required'){
     const lockAlert=h('p','error snapAlert wrap')
     lockAlert.role='alert'
@@ -2518,7 +2535,7 @@ export function publicView(token:string){
       throw err
      }
     },itemField('password','password','',true)),hint(publicPrivacyNotice))
-    box.querySelector<HTMLInputElement>('input[name="password"]')?.focus({preventScroll:true})
+    if(canFocusBox())box.querySelector<HTMLInputElement>('input[name="password"]')?.focus({preventScroll:true})
     return
    }
    if(e instanceof ApiError&&(e.status===410||e.status===404)){
@@ -2544,13 +2561,13 @@ export function publicView(token:string){
     const stHeading=title(heading)
     stHeading.tabIndex=-1
     box.replaceChildren(h('div','blank stack pubStateBox',visual,stHeading,hint(detailText)))
-    if(focusKind)stHeading.focus({preventScroll:true})
+    if(focusKind&&canFocusBox())stHeading.focus({preventScroll:true})
     return
    }
    const errEl=h('div','error',message(e));errEl.role='alert'
    const retryBtn=btn(retry,()=>void browse(parent,nextStack,'retry'))
    box.replaceChildren(errEl,retryBtn)
-   if((focusKind==='retry'||focusKind==='refresh')&&retryBtn.isConnected)retryBtn.focus({preventScroll:true})
+   if((focusKind==='retry'||focusKind==='refresh')&&retryBtn.isConnected&&canFocusBox())retryBtn.focus({preventScroll:true})
   }finally{
    if(browseCtrl===ctrl)browseCtrl=null
   }

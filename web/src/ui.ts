@@ -177,6 +177,7 @@ const errors:Data={
  repo_mismatch:'官方仓库身份核对不通过，已停用关于同步与更新检查；请先点击「重新核对」确认仓库身份。|The official repository failed its identity check, so About sync and update checks are disabled until re-verification succeeds.|公式リポジトリの確認に失敗したため、概要同期と更新確認を停止しています。先に「再確認」を実行してください。',
  rate_limited:'GitHub 限制了请求次数，请稍后再试。|GitHub rate-limited requests. Try again after the cooldown window.|GitHub のリクエスト制限に達しました。時間をおいて再試行してください。',
  archive_read_interrupted:'读取压缩包目录时连接或存储中断，请稍后重试|Reading the archive directory was interrupted. Please try again.|アーカイブ一覧の読み込みが中断されました。しばらくしてから再試行してください。',
+ preview_read_interrupted:'读取预览内容时连接或存储中断，未完整加载，请重试|Reading the preview was interrupted before it finished. Please retry.|プレビューの読み込みが途中で中断されました。再試行してください。',
  invalid_archive:'无法解析该压缩包目录，文件可能不是有效的 ZIP 格式或已损坏|Unable to read this archive directory; the file may not be a valid ZIP archive or may be corrupted.|アーカイブ一覧を読み取れません。有効な ZIP 形式ではないか破損している可能性があります。',
  archive_too_many_entries:'压缩包内条目超过 10,000 项，暂不支持在线预览目录|This archive contains more than 10,000 entries and cannot be previewed online.|アーカイブ内の項目が 10,000 件を超えているためオンライン一覧表示に対応していません。',
  storage:'存储暂不可用|Storage unavailable|ストレージを利用できません',
@@ -570,17 +571,33 @@ export function confirmAssetAction(opts:{
  },{once:true})
  return d
 }
-export async function load(el:HTMLElement,fn:()=>Promise<Child[]>){
+export async function load(el:HTMLElement,fn:()=>Promise<Child[]>,signal?:AbortSignal){
+ const canFocus=()=>{
+  if(signal?.aborted||!el.isConnected)return false
+  const dlg=el.closest('dialog')
+  const openDialogs=document.querySelectorAll('dialog[open]')
+  const topDialog=openDialogs[openDialogs.length-1]||null
+  if(dlg){
+   if(!dlg.open||topDialog!==dlg)return false
+  }else if(topDialog){
+   return false
+  }
+  const active=document.activeElement
+  return !active||active===document.body||!active.isConnected||active===dlg||el.contains(active)
+ }
  const run=async(fromRetry=false)=>{
+  if(signal?.aborted||!el.isConnected)return
   el.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   try{
    const kids=await fn()
+   if(signal?.aborted||!el.isConnected)return
    el.replaceChildren(...kids.filter((x):x is Node|string=>!!x))
-   if(fromRetry){
+   if(fromRetry&&canFocus()){
     const target=el.querySelector<HTMLElement>('button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex]:not([tabindex="-1"])')
     target?.focus({preventScroll:true})
    }
   }catch(e){
+   if(signal?.aborted||!el.isConnected)return
    const errEl=h('div','error',message(e))
    errEl.role='alert'
    const retryBtn=btn(retry,()=>void run(true),isChunkLoadError(e)?'outline':'')
@@ -590,7 +607,7 @@ export async function load(el:HTMLElement,fn:()=>Promise<Child[]>){
      ?row(btn(refreshPageLabel,()=>location.reload(),'primary'),retryBtn)
      :retryBtn
    )
-   if(fromRetry&&retryBtn.isConnected)retryBtn.focus({preventScroll:true})
+   if(fromRetry&&retryBtn.isConnected&&canFocus())retryBtn.focus({preventScroll:true})
   }
  }
  await run(false)

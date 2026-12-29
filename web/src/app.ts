@@ -453,9 +453,13 @@ export function mount(root:HTMLElement){
  if(page==='s'||page==='public'){
  try{if(arg)sessionStorage.setItem('drive.publicReturn','s/'+id(arg))}catch{}
  const shell=card()
- const render=()=>{const ab=announcementBanner();shell.replaceChildren(logo(),appearance(),...(ab?[ab]:[]),lazyMount(async ()=>(await lazyChunk(()=>import('./media'))).publicView(arg),signal),footer(true))}
+ const render=()=>{
+  if(signal.aborted)return
+  const ab=announcementBanner()
+  shell.replaceChildren(logo(),appearance(),...(ab?[ab]:[]),lazyMount(async s=>(await lazyChunk(()=>import('./media'))).publicView(arg,s),signal),footer(true))
+ }
  root.replaceChildren(h('main','center',shell))
- void api('/site').then(site=>{state.site=site;colors();syncBrandIcons()}).catch(fail).finally(render)
+ void api('/site','GET',undefined,signal).then(site=>{if(signal.aborted)return;state.site=site;colors();syncBrandIcons()}).catch(e=>{if(!signal.aborted&&!(e instanceof DOMException&&e.name==='AbortError'))fail(e)}).finally(render)
  return
  }
  if(Object.hasOwn(pages,page)){
