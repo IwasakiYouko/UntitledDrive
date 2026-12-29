@@ -141,7 +141,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   scheduleSync()
  },{signal})
  }
- const search=input('q','search');search.placeholder=t('搜索全部文件…|Search all files…|すべてのファイルを検索…')
+ const search=input('q','search');search.placeholder=t('搜索全部文件（/ 或 Ctrl+K）…|Search all files (/ or Ctrl+K)…|すべてのファイルを検索（/ または Ctrl+K）…')
  search.setAttribute('aria-label',t('搜索全部文件|Search all files|すべてのファイルを検索'))
  if(page==='search')search.value=arg
  search.maxLength=100
@@ -228,7 +228,16 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
    search.blur()
   }
  }
- window.addEventListener('keydown',e=>{if(!appIme.guard(e)&&!document.querySelector('dialog[open]')&&(e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();search.focus()}},{signal})
+ window.addEventListener('keydown',e=>{
+  if(appIme.guard(e)||document.querySelector('dialog[open]'))return
+  if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();search.focus();return}
+  if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='/'){
+   const tgt=e.target instanceof Element?e.target:null
+   if(tgt?.closest('input,textarea,select,[contenteditable]'))return
+   e.preventDefault()
+   search.focus()
+  }
+ },{signal})
  const userMenu=()=>modal(sections.settings,logo(),row(userAvatar(me,'avatarLg'),hint(me.displayName||me.username)),appearance(),link(sections.settings,'settings'),link(pages.about,'about'),manager&&link(management,'admin/dashboard'),btn(logout,async()=>{
   await post('/logout')
   stopMiniPlayers()

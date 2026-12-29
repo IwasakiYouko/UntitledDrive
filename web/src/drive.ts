@@ -2750,7 +2750,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(focus){const keepId=focus.id;focus=undefined;draw();focusEntry(keepId)}
   return
  }
- if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='i'){if(inspect)closeInspector();else openInspector(document.activeElement instanceof HTMLElement?document.activeElement:null)}
+ if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&(e.key==='i'||e.key==='I')){if(inspect)closeInspector();else openInspector(document.activeElement instanceof HTMLElement?document.activeElement:null)}
  if(e.key.toLowerCase()==='a'&&(e.ctrlKey||e.metaKey)){
   e.preventDefault()
   if(!visible.length)return
@@ -2760,7 +2760,30 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   draw()
   return
  }
- if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='?')modal('快捷键|Shortcuts|ショートカット',hint('Ctrl K · '+t('搜索|Search|検索')),hint('Space / Shift+↑↓ · '+t('多选|Multi-select|複数選択')),hint('Shift+F10 · '+t(detail)),hint('Esc · '+t('退出多选|Exit selection|選択を終了')),hint('F2 · '+t(rename)),hint('I · '+t(detail)),hint('S · '+t(views.favorites)))
+ if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='?'){
+  e.preventDefault()
+  const rows:[string,string][]=[
+   ['Ctrl/⌘ + K / /','聚焦全盘搜索|Focus global search|全体検索にフォーカス'],
+   ['↑ / ↓ / Home / End','在列表中移动当前焦点|Move focus between items|項目間でフォーカスを移動'],
+   ['Enter','打开文件夹或预览当前文件|Open folder or preview file|フォルダを開く／ファイルをプレビュー'],
+   ['Space','勾选或取消勾选当前项（多选）|Toggle selection on focused item|フォーカス中項目の選択切替'],
+   ['Shift + ↑ / ↓ / Home / End','连续范围多选|Extend range selection|連続範囲を複数選択'],
+   ['Ctrl/⌘ + A','全选当前已加载项|Select all loaded items|読込済み項目をすべて選択'],
+   ['Esc','关闭详情面板、退出多选或清除焦点|Close details, exit multi-select, or clear focus|詳細を閉じる・選択解除・フォーカス解除'],
+   ['Shift + F10 / Menu','打开当前项操作菜单|Open item action menu|項目アクションメニューを開く'],
+   ['I','打开或关闭详情面板|Toggle details inspector|詳細パネルの表示切替'],
+   ['F2','重命名当前项|Rename focused item|選択中項目の名前を変更'],
+   ['S','收藏或取消收藏（支持多选）|Favorite or unfavorite (supports multi-select)|お気に入り登録・解除（複数選択可）'],
+   ['Delete','移入回收站（回收站中为彻底删除，需确认）|Move to trash (permanently delete in Trash with confirmation)|ゴミ箱へ移動（ゴミ箱では完全削除・確認あり）'],
+   ['?','打开本快捷键说明|Show this shortcuts guide|このショートカット一覧を表示']
+  ]
+  const helpDlg=modal('键盘快捷键|Keyboard shortcuts|キーボードショートカット',
+   hint('快捷键在文件列表内生效，不会干扰文本输入框、弹窗或中文/日文输入法选词；打开音视频播放器后可按 ? 查看播放器专属快捷键。|Shortcuts work in the file list without interfering with text inputs, dialogs, or Chinese/Japanese IME composition. Inside the media player, press ? for player-specific shortcuts.|ショートカットはファイル一覧で有効で、入力欄・ダイアログ・日本語/中国語変換を妨げません。メディアプレーヤー内では ? で専用ショートカット一覧を開けます。'),
+   h('div','stack shortcutList',...rows.map(([k,desc])=>h('div','row shortcutRow',h('kbd','',k),h('span','wrap',t(desc)))))
+  )
+  helpDlg.append(row(btn(closeText,()=>helpDlg.close(),'end outline')))
+  return
+ }
  const xs=selected.size?[...selected]:rowIdx>=0?[visible[rowIdx]]:focus?[focus]:[]
  if(!xs.length)return
  if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='Enter'&&!elTarget?.closest('button,input'))open(xs[0])
