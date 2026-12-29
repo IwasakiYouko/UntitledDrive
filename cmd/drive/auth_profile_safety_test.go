@@ -67,4 +67,11 @@ func TestAdminClearTotpNoticeLockCountdownAndDisplayNameBounds(t *testing.T) {
 	if locked.Code != 429 || lockedBody.s("code") != "locked" || lockedBody.n("retryAfterMinutes") < 1 || locked.Header().Get("Retry-After") == "" || !strings.Contains(lockedBody.s("message"), "分钟") {
 		t.Fatalf("AUTH-02 locked login expected 429 with remaining minutes & Retry-After, got %d hdr=%q body=%v", locked.Code, locked.Header().Get("Retry-After"), lockedBody)
 	}
+	tok2 := id()
+	d.rows("insert into sessions(id,digest,uid,method,agent,expires) values($1,$2,'u-ap-usr','password','test',now()+interval '1 hour')", id(), digest(tok2))
+	pwLocked := callDrive("POST", "/api/v1/me/password", seal(tok2), jsonPayload(M{"password": "ApStrong!2026", "newPassword": "NewApStrong!2026"}), jsonHdr)
+	pwLockedBody := decodeJSON(t, pwLocked)
+	if pwLocked.Code != 429 || pwLockedBody.s("code") != "locked" || pwLockedBody.n("retryAfterMinutes") < 1 || pwLocked.Header().Get("Retry-After") == "" || !strings.Contains(pwLockedBody.s("message"), "分钟") {
+		t.Fatalf("UI-06 locked /me/password expected 429 with remaining minutes & Retry-After, got %d hdr=%q body=%v", pwLocked.Code, pwLocked.Header().Get("Retry-After"), pwLockedBody)
+	}
 }

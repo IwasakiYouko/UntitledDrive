@@ -1589,7 +1589,11 @@ func (c *request) auth() any {
 		} else {
 			a := c.getAttempt(c.uid)
 			if time.Now().Before(a.next) {
-				fail(429, "locked", "密码验证暂时锁定，请稍后再试")
+				rem := time.Until(a.next)
+				secs := max(int64(1), int64((rem+time.Second-1)/time.Second))
+				mins := max(int64(1), int64((rem+time.Minute-1)/time.Minute))
+				c.w.Header().Set("Retry-After", fmt.Sprintf("%d", secs))
+				failExtra(429, "locked", fmt.Sprintf("密码验证暂时锁定，请 %d 分钟后再试", mins), M{"retryAfterSeconds": secs, "retryAfterMinutes": mins})
 			}
 			limit("password", 16)
 			curPwd := m.s("password")

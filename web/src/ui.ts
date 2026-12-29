@@ -181,6 +181,18 @@ const errors:Data={
 }
 export function message(e:unknown){
  const reqSuffix=(e instanceof ApiError&&e.status>=500&&typeof e.data?.requestId==='string'&&e.data.requestId)?` (${t('错误编号|Error ID|エラーID')}: ${e.data.requestId})`:''
+ if(e instanceof ApiError&&e.code==='locked'){
+  const rawMins=typeof e.data?.retryAfterMinutes==='number'&&Number.isFinite(e.data.retryAfterMinutes)&&e.data.retryAfterMinutes>0
+   ?Math.ceil(e.data.retryAfterMinutes)
+   :(typeof e.retryAfterMs==='number'&&Number.isFinite(e.retryAfterMs)&&e.retryAfterMs>0?Math.ceil(e.retryAfterMs/60000):0)
+  if(rawMins>0){
+   const l=lang()
+   if(l==='en')return `Temporarily locked. Try again in ${rawMins} minute${rawMins===1?'':'s'}.`+reqSuffix
+   if(l==='ja')return `一時ロック中です。${rawMins} 分後に再試行してください。`+reqSuffix
+   if(e.message&&/\d/.test(e.message))return e.message+reqSuffix
+   return `暂时锁定，请 ${rawMins} 分钟后再试`+reqSuffix
+  }
+ }
  if(e instanceof ApiError&&lang()!=='zh'&&Object.hasOwn(errors,e.code))return t(errors[e.code])+reqSuffix
  if(e instanceof ApiError&&e.status===501)return t('此服务尚未启用|Service unavailable|このサービスは無効です')
  return e instanceof Error&&!(e instanceof TypeError)?e.message+reqSuffix:t('无法连接服务器，请稍后重试|Cannot reach server. Try again.|サーバーに接続できません')
@@ -275,11 +287,11 @@ export function trackIme(el:EventTarget,signal?:AbortSignal){
   clearRecent(){endedAt=0}
  }
 }
-export function form(label:string,submit:(v:Data)=>unknown,...kids:Child[]){
- const b=h('button','primary',t(label)),err=h('div','error'),errActions=h('div','row')
+function buildForm(label:string,submit:(v:Data)=>unknown,topError:boolean,kids:Child[]){
+ const b=h('button','primary',t(label)),err=h('div',topError?'error formErrorTop':'error'),errActions=h('div','row')
  err.role='alert'
  errActions.hidden=true
- const f=h('form','stack',...kids,err,errActions,b)
+ const f=topError?h('form','stack',err,errActions,...kids,b):h('form','stack',...kids,err,errActions,b)
  const ime=trackIme(f)
  f.addEventListener('click',ev=>{
   if(ev.target instanceof Element&&ev.target.closest('button:not([type]),button[type="submit"],input[type="submit"]'))ime.clearRecent()
@@ -291,6 +303,33 @@ export function form(label:string,submit:(v:Data)=>unknown,...kids:Child[]){
    ime.clearRecent()
   }
  })
+ if(topError){
+  f.addEventListener('input',ev=>{
+   const el=ev.target
+   if(el instanceof HTMLElement&&el.getAttribute('aria-invalid')==='true')el.removeAttribute('aria-invalid')
+  })
+ }
+ const shakeErrorFields=(e:unknown)=>{
+  const allTextInputs=Array.from(f.querySelectorAll<HTMLInputElement|HTMLTextAreaElement>('input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not(:disabled),textarea:not(:disabled)')).filter(el=>el.offsetParent!==null)
+  let targets:HTMLElement[]=[]
+  if(e instanceof ApiError){
+   if(['password','invalid_password','password_same'].includes(e.code)){
+    targets=allTextInputs.filter(el=>['password','confirmPassword','newPassword'].includes(el.name))
+   }else if(['email_in_use','invite_email_mismatch','invite_domain_mismatch','email_required'].includes(e.code)){
+    targets=allTextInputs.filter(el=>el.name==='email')
+   }else if(['otp_invalidated','totp_challenge_invalidated'].includes(e.code)){
+    targets=allTextInputs.filter(el=>el.name==='code')
+   }
+  }
+  if(!targets.length)targets=allTextInputs
+  for(const el of targets){
+   el.setAttribute('aria-invalid','true')
+   el.classList.remove('fieldShake')
+   void el.offsetWidth
+   el.classList.add('fieldShake')
+   el.addEventListener('animationend',()=>el.classList.remove('fieldShake'),{once:true})
+  }
+ }
  f.onsubmit=async ev=>{
  ev.preventDefault();if(b.disabled||ime.guard())return
  const v:Data={}
@@ -298,15 +337,25 @@ export function form(label:string,submit:(v:Data)=>unknown,...kids:Child[]){
  if(!(el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el instanceof HTMLSelectElement)||!el.name||el.disabled||el instanceof HTMLInputElement&&el.type==='radio'&&!el.checked)continue
  v[el.name]=el.type==='checkbox'?(el as HTMLInputElement).checked:el.type==='number'&&el.value!==''?Number(el.value):el.value
  }
+ if(topError){
+  for(const el of f.querySelectorAll<HTMLElement>('[aria-invalid="true"]'))el.removeAttribute('aria-invalid')
+ }
  b.disabled=true;err.textContent='';errActions.hidden=true;errActions.replaceChildren()
  try{await submit(v)}catch(e){
   err.textContent=message(e)
+  if(topError)shakeErrorFields(e)
   if(isChunkLoadError(e)){
    errActions.replaceChildren(btn(refreshPageLabel,()=>location.reload(),'outline'))
    errActions.hidden=false
   }
  }finally{b.disabled=false}
  };return f
+}
+export function form(label:string,submit:(v:Data)=>unknown,...kids:Child[]){
+ return buildForm(label,submit,false,kids)
+}
+export function topErrorForm(label:string,submit:(v:Data)=>unknown,...kids:Child[]){
+ return buildForm(label,submit,true,kids)
 }
 export const closeText='关闭|Close|閉じる',save='保存|Save|保存',retry='重试|Retry|再試行',remove='删除|Delete|削除',empty='暂无内容|Nothing here yet|まだありません',done='操作成功|Done|完了',back='返回|Back|戻る'
 export function stopMiniPlayers(expectedUid?:string){

@@ -3,7 +3,7 @@ import type {LegalModalInfo} from './pages'
 import {glyph} from './icons'
 import {api, post, del, query, files, id, ApiError, type Data} from './api'
 import {
-  h, div, row, card, btn, link, go, form, input, field, itemField,
+  h, div, row, card, btn, link, go, form, topErrorForm, input, field, itemField,
   img, title, hint, t, lang, state, toast, fail, message, load, modal, facts, appearance,
   logo, brand, footer, labels, back, done, refresh, date,
   siteTextInfo, announcementBanner, normalizeLangCode, lazyChunk, type PageLang, type Child, type Action
@@ -151,7 +151,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  if(data?.challengeId){
   const codeInput=input('code')
   codeInput.autocomplete='one-time-code'
-  box.replaceChildren(title('二次验证|Two-step verification|二段階認証'),form(login,async v=>{
+  box.replaceChildren(title('二次验证|Two-step verification|二段階認証'),topErrorForm(login,async v=>{
    let res:Data
    try{
     res=await post('/login/totp',{...v,challengeId:data.challengeId})
@@ -177,7 +177,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  if(name===login){
  if(token==='failed')box.append(hint('快捷登录未完成，请重试或使用密码。|Sign-in failed. Retry or use your password.|外部ログインに失敗しました。再試行するかパスワードを使用してください。'))
  if(localOnly)box.append(h('p','envNotice wrap',t('当前为本地密码登录模式，已隐藏快捷登录入口；若账号已开启二次验证，输入密码后仍须完成验证。|Local password sign-in mode: third-party sign-in options are hidden. Two-step verification still applies if enabled.|ローカルパスワードログインモードです。外部ログインは非表示ですが、二段階認証が有効なアカウントでは引き続き確認が必要です。')))
- box.append(title(login),form(login,async v=>finish(await verified('login','/login',v)),field(labels.username,user,true),password(),field('记住我|Remember me|ログイン状態を保持する',input('remember','checkbox',true))),row(state.site.emailReset&&link(forgot,'forgot'),!localOnly&&state.site.emailLogin&&link(otp,'code'),state.site.registration&&link(reg,'register')))
+ box.append(title(login),topErrorForm(login,async v=>finish(await verified('login','/login',v)),field(labels.username,user,true),password(),field('记住我|Remember me|ログイン状態を保持する',input('remember','checkbox',true))),row(state.site.emailReset&&link(forgot,'forgot'),!localOnly&&state.site.emailLogin&&link(otp,'code'),state.site.registration&&link(reg,'register')))
  if(!localOnly){
   const providerBox=renderProviderButtons(Array.isArray(state.site.providers)?state.site.providers:[],{action:'login',onPick:p=>oauth(p),inWeChat:/micromessenger/i.test(navigator.userAgent),signal})
   if(providerBox)box.append(providerBox)
@@ -408,7 +408,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   getRefs:()=>[user.value,displayNameInput?.value||'',email.value,state.user?.username||'',state.user?.displayName||'',state.user?.email||''],
   watchInputs:[user,email,...(displayNameInput?[displayNameInput]:[])]
  }):null
- const authForm=form(reset?'重置密码|Reset password|再設定':name,async v=>{
+ const authForm=topErrorForm(reset?'重置密码|Reset password|再設定':name,async v=>{
  if(code)return finish(await post('/login/code',v))
  if(reset||register){
   if(v.password!==v.confirmPassword)throw Error(t('两次输入的密码不一致|Passwords do not match|パスワードが一致しません'))
@@ -735,7 +735,7 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
   unameEl.maxLength=64
   const dnameEl=input('displayName','text',String(info.nickname||''))
   dnameEl.maxLength=40
-  const welcomeForm=form('确认创建账号|Confirm & create account|確認してアカウント作成',async v=>{
+  const welcomeForm=topErrorForm('确认创建账号|Confirm & create account|確認してアカウント作成',async v=>{
    if(pendingTermsUpdate){
     renderTermsState(true)
     return
