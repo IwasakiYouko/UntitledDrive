@@ -793,15 +793,19 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
   const status=hint('')
   status.id='crop-status-'+seq
   const srLive=h('span','srOnly')
+  srLive.setAttribute('role','status')
   srLive.setAttribute('aria-live','polite')
   srLive.setAttribute('aria-atomic','true')
+  let announceSeq=0
   const announce=(text:string)=>{
+   const mySeq=++announceSeq
    srLive.textContent=''
-   queueMicrotask(()=>{if(!settled)srLive.textContent=text})
+   queueMicrotask(()=>{if(!settled&&mySeq===announceSeq)srLive.textContent=text})
   }
   canvas.width=previewSize;canvas.height=previewSize
   canvas.tabIndex=0
   canvas.setAttribute('role','img')
+  canvas.setAttribute('aria-keyshortcuts','ArrowLeft ArrowRight ArrowUp ArrowDown + - 0 Home')
   canvas.setAttribute('aria-label',t(opts.circular
    ?'圆形裁剪预览，可用方向键平移（Shift 微调）、加减键缩放、0 键复位|Circular crop preview. Use arrow keys to pan (Shift for fine steps), + or - to zoom, 0 to reset.|円形トリミングプレビュー。矢印キーで移動（Shiftで微調整）、+/-で拡大縮小、0でリセットできます。'
    :'方形裁剪预览，可用方向键平移（Shift 微调）、加减键缩放、0 键复位|Square crop preview. Use arrow keys to pan (Shift for fine steps), + or - to zoom, 0 to reset.|正方形トリミングプレビュー。矢印キーで移動（Shiftで微調整）、+/-で拡大縮小、0でリセットできます。'))
@@ -812,8 +816,11 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
   if(opts.showSitePreviews){
    const specs:[number,string][]=[[32,'顶栏|Top bar|ヘッダー'],[56,'登录页|Sign-in|ログイン'],[16,'标签图标|Favicon|ファビコン']]
    miniStrip=h('div','row brandPreviewRow')
+   miniStrip.setAttribute('role','group')
+   miniStrip.setAttribute('aria-label',t('站点标志预览尺寸|Site logo preview sizes|サイトロゴのプレビューサイズ'))
    for(const [sz,label] of specs){
     const c=h('canvas','brandMini');c.width=sz;c.height=sz;c.style.width=sz+'px';c.style.height=sz+'px'
+    c.setAttribute('aria-hidden','true')
     const mc=c.getContext('2d')
     if(mc)miniTargets.push({canvas:c,ctx:mc,size:sz})
     miniStrip.append(h('div','brandMiniItem',c,h('small','muted',t(label))))
@@ -929,6 +936,7 @@ export function openSquareCropper(bitmap:ImageBitmap,opts:SquareCropOptions,sign
   canvas.addEventListener('pointercancel',stopDrag)
   canvas.addEventListener('lostpointercapture',stopDrag)
   canvas.addEventListener('keydown',e=>{
+   if(e.ctrlKey||e.metaKey||e.altKey||e.isComposing)return
    const step=e.shiftKey?0.02:0.1
    if(e.key==='ArrowLeft'){e.preventDefault();panBy(-step,0)}
    else if(e.key==='ArrowRight'){e.preventDefault();panBy(step,0)}
@@ -1208,11 +1216,17 @@ export function attachImageCropPicker(opts:{
   opts.trigger.dataset.cropTrigger=opts.triggerKey
   if(pendingCropFocusKey===opts.triggerKey&&Date.now()-pendingCropFocusAt<5000){
    pendingCropFocusKey=''
-   queueMicrotask(()=>{
-    if(!opts.signal?.aborted&&opts.trigger.isConnected&&!document.querySelector('dialog[open]')){
+   const tryRestoreFocus=(triesLeft:number)=>{
+    if(opts.signal?.aborted||document.querySelector('dialog[open]'))return
+    const active=document.activeElement
+    if(active&&active!==document.body&&active.isConnected)return
+    if(opts.trigger.isConnected){
      opts.trigger.focus({preventScroll:true})
+     return
     }
-   })
+    if(triesLeft>0)window.setTimeout(()=>tryRestoreFocus(triesLeft-1),triesLeft>4?0:30)
+   }
+   queueMicrotask(()=>tryRestoreFocus(6))
   }
  }
  const file=input('','file')

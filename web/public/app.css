@@ -386,6 +386,7 @@ body:has(.player) .tasks{bottom:calc(168px + env(safe-area-inset-bottom));max-he
 .bgPreview{max-width:100%;max-height:210px;object-fit:contain}
 .cropDialog{overflow:auto}
 .cropDialog>*{flex-shrink:0}
+.cropDialog .row h2{min-width:0;overflow-wrap:anywhere}
 .cropBody{gap:14px}
 .cropControls{gap:10px}
 .cropFrame{position:relative;width:min(256px,100%);aspect-ratio:1;margin-inline:auto;border-radius:var(--r-ctl);overflow:hidden;border:2px solid var(--border-strong);background:var(--surface-sunken)}
@@ -398,8 +399,8 @@ body:has(.player) .tasks{bottom:calc(168px + env(safe-area-inset-bottom));max-he
 .cropDialog .icon{min-width:44px}
 .cropPad{gap:8px}
 .cropActions{justify-content:flex-end;gap:10px}
-.cropZoom{flex-wrap:nowrap}
-.cropZoom input[type=range]{flex:1;min-height:44px;padding:0;border:0;background:transparent}
+.cropZoom{flex-wrap:nowrap;gap:8px}
+.cropZoom input[type=range]{flex:1 1 80px;min-width:0;width:100%;min-height:44px;padding:0;border:0;background:transparent}
 [data-mode]:not([data-mode=black]) .customBg .hero{background:var(--login-bg) center/cover}
 .customBg .hero :is(h1,p){background:var(--surface);padding:10px 20px;border-radius:12px}
 article a{color:var(--primary)}
@@ -601,6 +602,8 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
  .cropDialog{padding:12px;gap:10px}
  .cropFrame{width:min(200px,100%,42dvh)}
  .cropBody{gap:10px}
+ .cropDialog .brandPreviewRow{gap:10px 14px}
+ .cropActions{gap:8px}
 }
 @media(max-height:500px){
  dialog.viewer{padding:6px 10px calc(6px + env(safe-area-inset-bottom));gap:6px}
@@ -644,10 +647,15 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
  .tools.selecting{border:2px solid Highlight}
  .active,.sidebar .active{border-left:4px solid Highlight;outline:1px solid Highlight;outline-offset:-1px}
  .bottom .active{border-top:3px solid Highlight}
- .outline,.tools.selecting button,.taskOps button,.tasksHead button,.listPager button,.staleNotice button,.readonlyBar button,.toastBtn,.playerCtrls button,.playerHead button,.queueItem,.queueMoreRow button{border:1px solid ButtonBorder}
+ .outline,dialog .icon,.tools.selecting button,.taskOps button,.tasksHead button,.listPager button,.staleNotice button,.readonlyBar button,.toastBtn,.playerCtrls button,.playerHead button,.queueItem,.queueMoreRow button{border:1px solid ButtonBorder}
  .queueItem[aria-current="true"]{border:2px solid Highlight;border-left-width:5px;background:Highlight;color:HighlightText;forced-color-adjust:none}
  .playerState{border:1px solid CanvasText}
  .playerState.playing{border-color:Highlight;background:Highlight;color:HighlightText;forced-color-adjust:none}
+ .cropFrame{border:2px solid CanvasText}
+ .cropFrame.circle::after{border:3px solid Highlight;outline:2px solid Canvas;outline-offset:-5px;forced-color-adjust:none}
+ .cropFrame:has(.cropCanvas:focus-visible){outline:3px solid Highlight;outline-offset:2px}
+ .cropCanvas:focus-visible{outline:3px solid Highlight;outline-offset:-3px}
+ .brandPreviewRow,.envNotice,.brandMini,.brandMiniImg.customLogo,.avatarLgImg.customLogo,.avatarChip{border:1px solid CanvasText}
  button:disabled{opacity:1;color:GrayText;border-color:GrayText}
  .tasks,dialog,.player,.toast,.staleNotice{border:2px solid CanvasText}
  .taskItem{border:1px solid CanvasText}
