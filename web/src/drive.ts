@@ -1320,6 +1320,154 @@ function versionDeletedToast(vNum:number):string{
  if(l==='ja')return `履歴バージョン #${vNum} を完全に削除し、容量を解放しました`
  return `已永久删除历史版本 #${vNum} 并释放配额`
 }
+let versionRestoreInFlight=false
+function confirmVersionRestore(opts:{
+ fileId:string
+ fileName:string
+ versionId:string
+ vNum:number
+ when:string
+ verSize?:number
+ verHash?:string
+ opener?:HTMLElement|null
+ signal?:AbortSignal
+ onRefresh?:()=>void
+ onSuccess?:()=>void
+ onAfterDoneFocus?:()=>void
+ onCancelFallbackFocus?:()=>void
+}){
+ if(opts.signal?.aborted)return
+ if(versionRestoreInFlight){
+  toast(t('正在还原历史版本，请等待当前操作完成。|A version restore is already in progress; wait for it to finish.|履歴バージョンの復元を実行中です。完了までお待ちください。'),true)
+  return
+ }
+ const snapFileId=String(opts.fileId||'').trim()
+ const snapVersionId=String(opts.versionId||'').trim()
+ if(!snapFileId||!snapVersionId)return
+ const snapFileName=opts.fileName
+ const snapNum=opts.vNum
+ const snapWhen=opts.when
+ const targetUrl=filePath(snapFileId)+'/versions/'+id(snapVersionId)+'/restore'
+ const metaParts=[
+  snapFileName,
+  `#${snapNum}`,
+  snapWhen,
+  typeof opts.verSize==='number'&&Number.isFinite(opts.verSize)?size(opts.verSize):'',
+  opts.verHash?`SHA-256 ${opts.verHash.slice(0,12)}…`:''
+ ].filter(Boolean)
+ const statusEl=h('p','muted wrap')
+ statusEl.setAttribute('role','status')
+ statusEl.hidden=true
+ const errEl=h('div','error wrap')
+ errEl.role='alert'
+ errEl.hidden=true
+ let submitting=false,submittedOnce=false,doneAction=false,authExpired=false
+ let dlg:HTMLDialogElement
+ let headerCloseBtn:HTMLButtonElement|null=null
+ const cancelBtn=btn('取消|Cancel|キャンセル',()=>{
+  if(submitting)return
+  if(dlg.open)dlg.close()
+ },'outline')
+ const verifyCloseBtn=btn('刷新列表核实|Refresh list to verify|一覧を更新して確認',()=>{
+  if(submitting)return
+  opts.onRefresh?.()
+  notifySpaceAndFilesChanged()
+  if(dlg.open)dlg.close()
+ },'primary')
+ verifyCloseBtn.hidden=true
+ const showDialogAlert=(msgText:string)=>{
+  confirmBtn.disabled=true
+  confirmBtn.hidden=true
+  confirmBtn.remove()
+  verifyCloseBtn.hidden=false
+  cancelBtn.textContent=t(closeText)
+  errEl.textContent=msgText
+  errEl.hidden=false
+  queueMicrotask(()=>{if(dlg.open&&!submitting)verifyCloseBtn.focus({preventScroll:true})})
+ }
+ const uncertainMsg=t('未收到服务器完整响应，无法确认该历史版本是否已完成还原（不会自动重试，避免生成重复版本）。已触发刷新，请核实版本列表后再决定是否重新操作。|Did not receive a complete server response; it is uncertain whether the historical version was restored (not retried automatically to avoid creating duplicate versions). A refresh has been triggered—verify the version list before trying again.|サーバーから完全な応答を受信できなかったため、履歴バージョンの復元が完了したか確認できません（重複バージョン防止のため自動再送は行いません）。一覧を更新して確認してから再操作をご判断ください。')
+ const confirmBtn=btn(restore,async()=>{
+  if(submitting||submittedOnce||versionRestoreInFlight||!dlg.open||opts.signal?.aborted)return
+  submitting=true
+  submittedOnce=true
+  versionRestoreInFlight=true
+  confirmBtn.disabled=true
+  cancelBtn.disabled=true
+  if(headerCloseBtn)headerCloseBtn.disabled=true
+  errEl.hidden=true;errEl.textContent=''
+  statusEl.textContent=t('正在还原历史版本，请稍候…|Restoring historical version, please wait…|履歴バージョンを復元しています。しばらくお待ちください…')
+  statusEl.hidden=false
+  try{
+   await post(targetUrl)
+   notifySpaceAndFilesChanged()
+   doneAction=true
+   if(dlg.open)dlg.close()
+   if(!opts.signal?.aborted){
+    opts.onSuccess?.()
+    opts.onAfterDoneFocus?.()
+   }
+  }catch(err){
+   if(err instanceof ApiError&&err.status===401){
+    authExpired=true
+    if(dlg.open)dlg.close()
+    return
+   }
+   if(isUncertainCopyResponse(err)){
+    opts.onRefresh?.()
+    notifySpaceAndFilesChanged()
+    if(opts.signal?.aborted||!dlg.open){
+     toast(uncertainMsg,true)
+     return
+    }
+    showDialogAlert(uncertainMsg)
+    return
+   }
+   if(err instanceof ApiError&&err.status===503&&err.code==='readonly'){
+    opts.onRefresh?.()
+    notifySpaceAndFilesChanged()
+    const roMsg=t('服务器存储当前为只读状态，暂时无法还原历史版本，请联系管理员处理。|Server storage is currently read-only and cannot restore versions. Contact an administrator.|サーバーのストレージは現在読み取り専用のため履歴バージョンを復元できません。管理者へご連絡ください。')
+    if(opts.signal?.aborted||!dlg.open){toast(roMsg,true);return}
+    showDialogAlert(roMsg)
+    return
+   }
+   if(err instanceof ApiError&&(err.status===403||err.status===404||err.status===409||err.status===507||err.status>=500)){
+    opts.onRefresh?.()
+    notifySpaceAndFilesChanged()
+   }
+   const errText=message(err)+t('（未自动重试，请刷新版本列表核实后再决定是否重新操作。）| (Not retried automatically; refresh the version list to verify before retrying.)|（自動再試行は行いません。バージョン一覧を更新して確認してから再操作をご判断ください。）')
+   if(opts.signal?.aborted||!dlg.open){
+    toast(errText,true)
+    return
+   }
+   showDialogAlert(errText)
+  }finally{
+   submitting=false
+   versionRestoreInFlight=false
+   statusEl.hidden=true
+   if(dlg.open){
+    cancelBtn.disabled=false
+    if(headerCloseBtn)headerCloseBtn.disabled=false
+    if(submittedOnce)confirmBtn.disabled=true
+   }
+  }
+ },'primary')
+ dlg=modal(restore,h('p','wrap',versionRestorePrompt(snapFileName,snapNum,snapWhen)),h('p','muted wrap',metaParts.join(' · ')),statusEl,errEl,row(cancelBtn,verifyCloseBtn,confirmBtn))
+ dlg.dataset.customFocus='1'
+ headerCloseBtn=dlg.querySelector<HTMLButtonElement>('.end.icon')
+ dlg.addEventListener('cancel',ev=>{if(submitting)ev.preventDefault()})
+ const onAbort=()=>{if(dlg.open)dlg.close()}
+ opts.signal?.addEventListener('abort',onAbort,{once:true})
+ dlg.addEventListener('close',()=>{
+  opts.signal?.removeEventListener('abort',onAbort)
+  if(opts.signal?.aborted||authExpired||doneAction)return
+  if(opts.opener?.isConnected&&!(opts.opener as HTMLButtonElement).disabled){
+   opts.opener.focus({preventScroll:true})
+   return
+  }
+  opts.onCancelFallbackFocus?.()
+ },{once:true})
+ confirmBtn.focus({preventScroll:true})
+}
 function versions(rawEntry:Entry,opener?:HTMLElement|null,onChanged?:()=>void,onCloseFallback?:()=>void,parentSignal?:AbortSignal){
  const x={...rawEntry}
  const box=div(),d=modal(labels.versions,h('strong','wrap',x.name),box),path=filePath(x.id)+'/versions'
@@ -1408,8 +1556,35 @@ function versions(rawEntry:Entry,opener?:HTMLElement|null,onChanged?:()=>void,on
      acts.push(cpBtn)
     }
     if(canWriteVer&&!v.current&&pathV){
+     const rstBtn:HTMLButtonElement=btn(restore,()=>confirmVersionRestore({
+      fileId:x.id,
+      fileName:x.name,
+      versionId:key,
+      vNum,
+      when,
+      verSize:typeof v.size==='number'&&Number.isFinite(v.size)?v.size:undefined,
+      verHash:v.hash?String(v.hash):undefined,
+      opener:rstBtn,
+      signal:modalCtrl.signal,
+      onRefresh:()=>{
+       onChanged?.()
+       if(d.open&&!parentSignal?.aborted)void renderVersions(false)
+      },
+      onSuccess:()=>{
+       if(d.open)d.close()
+       if(parentSignal?.aborted)return
+       if(onChanged){onChanged();toast(versionRestoredToast(vNum))}
+       else void refresh()
+      },
+      onAfterDoneFocus:restoreFocusAfterClose,
+      onCancelFallbackFocus:()=>{
+       if(!d.open||parentSignal?.aborted)return
+       ;(box.querySelector<HTMLElement>('button:not(:disabled)')||d.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
+      }
+     }),'outline')
+     rstBtn.setAttribute('aria-label',`${t(restore)} ${vLabel}`)
      acts.push(
-      act(restore,versionRestorePrompt(x.name,vNum,when),()=>post(pathV+'/restore'),versionRestoredToast(vNum),'outline',`${t(restore)} ${vLabel}`),
+      rstBtn,
       act(remove,versionDeletePrompt(x.name,vNum,when,typeof v.size==='number'?v.size:undefined),()=>del(pathV),versionDeletedToast(vNum),'danger',`${t(remove)} ${vLabel}`)
      )
     }
@@ -2890,7 +3065,33 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      }
      const vActs:HTMLButtonElement[]=[prevBtn,dlBtn]
      if(canWriteVer&&!v.current&&vKey){
-      const rstBtn=btn(restore,()=>ask(restore,versionRestorePrompt(targetSnap.name,vNum,when),async()=>{await post(baseVerPath+'/'+id(vKey)+'/restore');notifySpaceAndFilesChanged();if(!signal.aborted){onVersionsUpdated(targetSnap.id);toast(versionRestoredToast(vNum))}},()=>focusInspectorAnchor('versions',targetSnap.id)),'outline')
+      const rstBtn:HTMLButtonElement=btn(restore,()=>confirmVersionRestore({
+       fileId:targetSnap.id,
+       fileName:targetSnap.name,
+       versionId:vKey,
+       vNum,
+       when,
+       verSize:typeof v.size==='number'&&Number.isFinite(v.size)?v.size:undefined,
+       verHash:v.hash?String(v.hash):undefined,
+       opener:rstBtn,
+       signal,
+       onRefresh:()=>{if(!signal.aborted)onVersionsUpdated(targetSnap.id)},
+       onSuccess:()=>{
+        if(signal.aborted)return
+        onVersionsUpdated(targetSnap.id)
+        toast(versionRestoredToast(vNum))
+       },
+       onAfterDoneFocus:()=>{
+        if(!signal.aborted&&!document.querySelector('dialog[open]')&&focus?.id===targetSnap.id){
+         focusInspectorAnchor('versions',targetSnap.id)
+        }
+       },
+       onCancelFallbackFocus:()=>{
+        if(!signal.aborted&&!document.querySelector('dialog[open]')&&focus?.id===targetSnap.id){
+         focusInspectorAnchor('versions',targetSnap.id,vKey)
+        }
+       }
+      }),'outline')
       rstBtn.setAttribute('aria-label',`${t(restore)} ${vLabel}`)
       const delBtn=btn(remove,()=>ask(remove,versionDeletePrompt(targetSnap.name,vNum,when,typeof v.size==='number'?v.size:undefined),async()=>{await del(baseVerPath+'/'+id(vKey));notifySpaceAndFilesChanged();if(!signal.aborted){onVersionsUpdated(targetSnap.id);toast(versionDeletedToast(vNum))}},()=>focusInspectorAnchor('versions',targetSnap.id)),'danger')
       delBtn.setAttribute('aria-label',`${t(remove)} ${vLabel}`)
