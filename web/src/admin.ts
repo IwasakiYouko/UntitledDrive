@@ -3539,17 +3539,26 @@ function usersPanel(signal?:AbortSignal){
 function mediaCacheCard(signal?:AbortSignal){
  const host=div()
  type CacheResultTone='ok'|'partial'|'uncertain'|'error'
- let lastResult:{text:string;tone:CacheResultTone;kind:'clear'|'refresh'}|null=null
+ let lastClearResult:{text:string;tone:CacheResultTone}|null=null
+ let refreshErr=''
  let lastUsage:Data|null=null
+ let staleUsage=false
+ let refreshing=false
  let usageGen=0
  let fetchCtrl:AbortController|null=null
  let clearing=false
- signal?.addEventListener('abort',()=>{usageGen++;fetchCtrl?.abort();fetchCtrl=null},{once:true})
+ signal?.addEventListener('abort',()=>{usageGen++;fetchCtrl?.abort();fetchCtrl=null;refreshing=false},{once:true})
  const optNonNeg=(n:unknown):number|null=>finiteNonNeg(n)?n:null
  const optNonNegInt=(n:unknown):number|null=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=0?n:null
  const fmtFiles=(n:number|null)=>n===null?t(unknownCap):`${n} ${t('个文件|files|件')}`
  const fmtBin=(n:number|null)=>n===null?t(unknownCap):size(n)
  const fmtDec=(n:number|null)=>n===null?t(unknownCap):formatDecimalSize(n)
+ const lockClearButtons=()=>{
+  for(const b of host.querySelectorAll<HTMLButtonElement>('[data-cache-action]:not([data-cache-action="refresh"]):not([data-cache-action="retry"])')){
+   b.disabled=true
+   b.setAttribute('aria-disabled','true')
+  }
+ }
  const focusCacheControl=(key?:string|null)=>{
   if(!key||signal?.aborted||!host.isConnected||document.querySelector('dialog[open]'))return
   const act=document.activeElement instanceof HTMLElement?document.activeElement:null
@@ -3581,6 +3590,26 @@ function mediaCacheCard(signal?:AbortSignal){
    note:'单文件 HLS 播放列表与流分片，按成对方式检查占用后清理。|Single-file HLS playlists and streams, checked and cleared as pairs.|HLS プレイリストとストリームをペア単位で保護・整理します。'
   }
  ]
+ const canClearFromUsage=(usage:Data|null,category:'all'|'thumbnail'|'office'|'media'|'hls'):boolean=>{
+  if(!usage||clearing||refreshing||staleUsage)return false
+  const rawCats=usage.categories&&typeof usage.categories==='object'&&!Array.isArray(usage.categories)?usage.categories as Data:null
+  if(!rawCats)return false
+  if(category==='all'){
+   const tf=optNonNegInt(usage.totalFiles)
+   const tb=optNonNeg(usage.totalBytes)
+   if(tf===null||tb===null||tf<=0)return false
+   for(const cm of catMeta){
+    const info=rawCats[cm.key]&&typeof rawCats[cm.key]==='object'&&!Array.isArray(rawCats[cm.key])?rawCats[cm.key] as Data:null
+    if(!info||optNonNegInt(info.files)===null||optNonNeg(info.bytes)===null)return false
+   }
+   return true
+  }
+  const info=rawCats[category]&&typeof rawCats[category]==='object'&&!Array.isArray(rawCats[category])?rawCats[category] as Data:null
+  if(!info)return false
+  const cf=optNonNegInt(info.files)
+  const cb=optNonNeg(info.bytes)
+  return cf!==null&&cb!==null&&cf>0
+ }
 
  const renderUsage=(usage:Data,restoreFocusKey?:string|null)=>{
   const totalBytes=optNonNeg(usage.totalBytes)
@@ -3612,12 +3641,16 @@ function mediaCacheCard(signal?:AbortSignal){
   }
 
   const doClear=(category:'all'|'thumbnail'|'office'|'media'|'hls',label:string)=>{
-   if(clearing||signal?.aborted)return
+   if(signal?.aborted||!canClearFromUsage(lastUsage,category))return
    const warnText=t('清理仅删除 BULK_DIR/default/derivatives/ 下匹配白名单的可再生成缓存文件，绝不触碰原文件、历史版本、在途上传、备份快照或远端仅存副本。正在流式读取或转换中的文件及临时目录将自动跳过保护；清理直接同步执行并记入审计日志。|Clearing removes only allowlisted regenerable cache files under BULK_DIR/default/derivatives/. Originals, versions, in-flight uploads, backups, and remote-only copies are never touched. Files actively streamed or being converted and temp folders are skipped and protected; runs synchronously and writes an audit entry.|BULK_DIR/default/derivatives/ 内の再生成可能な許可リスト対象キャッシュのみ削除します。元ファイル・履歴・アップロード・バックアップ・リモート原本には一切触れません。使用中や変換中のファイルは保護スキップされ、監査ログに記録されます。')
    let nextFocus:string=category
    ask('清空缓存|Clear cache|キャッシュを消去',`${t(label)} — ${warnText}`,async()=>{
-    if(clearing||signal?.aborted)return
+    if(signal?.aborted)return
+    if(!canClearFromUsage(lastUsage,category)){
+     throw Error(t('当前缓存占用尚未刷新核实、统计不可用或为 0，已阻止提交清理，请先点击「刷新占用」核实。|Preview cache usage is unverified, unavailable, or zero; cleanup submission was blocked. Click Refresh usage to verify first.|プレビューキャッシュ使用量が未確認・取得不可または 0 のため消去を中止しました。先に「使用量を更新」で確認してください。'))
+    }
     clearing=true
+    lockClearButtons()
     try{
      const res=await api('/admin/media/cache/clear','POST',{category},signal)
      if(signal?.aborted||!host.isConnected)return
@@ -3627,56 +3660,56 @@ function mediaCacheCard(signal?:AbortSignal){
      const rb=resObj?optNonNeg(resObj.removedBytes):null
      const sk=resObj?optNonNegInt(resObj.skippedInUse):null
      if(st==='partial'&&rf!==null&&rb!==null&&sk!==null){
-      lastResult={
+      lastClearResult={
        tone:'partial',
-       kind:'clear',
        text:`${t('部分清理完成|Partial cleanup completed|一部クリーンアップ完了')}（${t(label)}）：${t('已删|removed|削除')} ${rf} ${t('个文件|files|件')}（${size(rb)}），${t('已保护跳过正在使用|protected in-use skipped|使用中のため保護スキップ')} ${sk} ${t('个|files|件')}`
       }
-      toast(lastResult.text)
+      toast(lastClearResult.text)
      }else if(st==='completed'&&rf!==null&&rb!==null){
-      lastResult={
+      lastClearResult={
        tone:'ok',
-       kind:'clear',
        text:`${t('清理完成|Cleanup completed|クリーンアップ完了')}（${t(label)}）：${t('已删|removed|削除')} ${rf} ${t('个文件|files|件')}（${size(rb)}）`
       }
-      toast(lastResult.text)
+      toast(lastClearResult.text)
      }else{
-      lastResult={
+      lastClearResult={
        tone:'uncertain',
-       kind:'clear',
        text:`${t('已收到清理响应，但结果明细不完整，无法确认实际清理数量；请刷新占用核实，切勿盲目重复清理。|Cleanup returned an incomplete summary; unable to confirm how many files were removed. Refresh usage to verify before retrying.|クリーンアップ応答の結果明細が不完全なため削除数を確認できません。使用量を更新して確認してから再実行してください。')}（${t(label)}）`
       }
-      toast(lastResult.text,true)
+      toast(lastClearResult.text,true)
      }
      const nextUsage=resObj?.usage&&typeof resObj.usage==='object'&&!Array.isArray(resObj.usage)?resObj.usage as Data:null
      clearing=false
      if(nextUsage){
       usageGen++
-      fetchCtrl?.abort();fetchCtrl=null
+      fetchCtrl?.abort();fetchCtrl=null;refreshing=false
+      staleUsage=false
+      refreshErr=''
       lastUsage=nextUsage
       renderUsage(nextUsage)
      }else{
+      nextFocus='refresh'
+      staleUsage=true
       if(lastUsage)renderUsage(lastUsage)
-      void refreshUsage(false,nextFocus)
+      void refreshUsage(false,'refresh')
      }
     }catch(e){
      clearing=false
      if(signal?.aborted||!host.isConnected)return
      if(isUncertainResponse(e)){
       nextFocus='refresh'
-      lastResult={
+      staleUsage=true
+      lastClearResult={
        tone:'uncertain',
-       kind:'clear',
-       text:`${t('未收到服务器完整响应，无法确认该次缓存清理是否已完成；正在刷新占用，请先核实再决定是否重试，切勿盲目重复清理。|Did not receive a complete server response, so it is uncertain whether cache cleanup completed. Refreshing usage—verify before retrying.|サーバーから完全な応答を受信できなかったためキャッシュ消去の完了を確認できません。使用量を再取得して確認してから再試行してください。')}（${t(label)}）`
+       text:`${t('未收到服务器完整响应，无法确认该次缓存清理是否已完成；请结合最新占用核实后再决定是否重试，切勿盲目重复清理。|Did not receive a complete server response, so it is uncertain whether cache cleanup completed. Verify the latest usage before retrying.|サーバーから完全な応答を受信できなかったためキャッシュ消去の完了を確認できません。最新の使用量を確認してから再試行してください。')}（${t(label)}）`
       }
-      toast(lastResult.text,true)
+      toast(lastClearResult.text,true)
       if(lastUsage)renderUsage(lastUsage)
       void refreshUsage(false,'refresh')
       return
      }
-     lastResult={
+     lastClearResult={
       tone:'error',
-      kind:'clear',
       text:`${t('清理失败|Cleanup failed|クリーンアップに失敗しました')}（${t(label)}）：${message(e)}`
      }
      if(lastUsage)renderUsage(lastUsage)
@@ -3697,7 +3730,10 @@ function mediaCacheCard(signal?:AbortSignal){
    if(clearOne){
     clearOne.dataset.cacheAction=cm.key
     clearOne.setAttribute('aria-label',`${t('清空此类|Clear category|この種別を消去')}：${t(cm.label)}`)
-    if(clearing||cf===0)clearOne.disabled=true
+    if(!canClearFromUsage(usage,cm.key)){
+     clearOne.disabled=true
+     clearOne.setAttribute('aria-disabled','true')
+    }
    }
    return h('div','cacheCatCard stack',
     row(
@@ -3713,22 +3749,30 @@ function mediaCacheCard(signal?:AbortSignal){
   const clearAllBtn=root()?btn('清空全部可再生缓存|Clear all regenerable cache|再生成キャッシュをすべて消去',()=>doClear('all','全部可再生预览缓存|All regenerable preview cache|すべての再生成キャッシュ'),'danger'):null
   if(clearAllBtn){
    clearAllBtn.dataset.cacheAction='all'
-   if(clearing||totalFiles===0)clearAllBtn.disabled=true
+   if(!canClearFromUsage(usage,'all')){
+    clearAllBtn.disabled=true
+    clearAllBtn.setAttribute('aria-disabled','true')
+   }
   }
 
-  const resultNote=lastResult?(()=>{
-   if(lastResult.tone==='error'){
-    const p=h('p','error snapAlert wrap',lastResult.text)
+  const resultNote=lastClearResult?(()=>{
+   if(lastClearResult.tone==='error'){
+    const p=h('p','error snapAlert wrap',lastClearResult.text)
     p.setAttribute('role','alert')
     return p
    }
-   const badge=lastResult.tone==='uncertain'
+   const badge=lastClearResult.tone==='uncertain'
     ?h('span','stateTag unknown poolTag',t('结果未知|Result unknown|結果不明'))
-    :lastResult.tone==='partial'
+    :lastClearResult.tone==='partial'
      ?h('span','stateTag warn poolTag',t('部分完成|Partial|一部完了'))
      :h('span','stateTag poolTag','✓ '+t('已完成|Completed|完了'))
-   const p=h('div','envNotice row wrap',badge,h('span','wrap',lastResult.text))
-   p.setAttribute('role',lastResult.tone==='uncertain'?'alert':'status')
+   const p=h('div','envNotice row wrap',badge,h('span','wrap',lastClearResult.text))
+   p.setAttribute('role',lastClearResult.tone==='uncertain'?'alert':'status')
+   return p
+  })():null
+  const refreshErrNote=refreshErr?(()=>{
+   const p=h('p','error snapAlert wrap',refreshErr)
+   p.setAttribute('role','alert')
    return p
   })():null
   const overNote=(overBudget||overTrigger)
@@ -3777,7 +3821,7 @@ function mediaCacheCard(signal?:AbortSignal){
    )
   })):null
   const missingNote=hasMissingStats?(()=>{
-   const p=h('p','envNotice wrap',t('部分预览缓存占用统计字段缺失或暂不可用，已如实显示为「未知」（不会按 0 处理）；请点击「刷新占用」核实。|Some preview cache usage fields are missing or unavailable and are shown as Unknown (never treated as 0). Click Refresh usage to verify.|一部のプレビューキャッシュ統計が欠落または取得不可のため「不明」と表示しています（0 とはみなしません）。「使用量を更新」で確認してください。'))
+   const p=h('p','envNotice wrap',t('部分预览缓存占用统计字段缺失或异常，已如实显示为「未知」（不会按 0 处理），并已暂停对应清空操作；请点击「刷新占用」核实。|Some preview cache usage fields are missing or invalid and are shown as Unknown (never treated as 0); affected clear actions are paused. Click Refresh usage to verify.|一部のプレビューキャッシュ統計が欠落または不正なため「不明」と表示し（0 とはみなしません）、対象の消去操作を一時停止しています。「使用量を更新」で確認してください。'))
    p.setAttribute('role','status')
    return p
   })():null
@@ -3801,6 +3845,7 @@ function mediaCacheCard(signal?:AbortSignal){
    missingNote,
    overNote,
    resultNote,
+   refreshErrNote,
    bucketCards,
    grid,
    boundaryParts.length?hint(boundaryParts.join(' · ')):null,
@@ -3819,6 +3864,8 @@ function mediaCacheCard(signal?:AbortSignal){
   fetchCtrl?.abort()
   const ctrl=new AbortController()
   fetchCtrl=ctrl
+  refreshing=true
+  if(lastUsage)lockClearButtons()
   const onParentAbort=()=>ctrl.abort()
   signal?.addEventListener('abort',onParentAbort,{once:true})
   try{
@@ -3827,14 +3874,18 @@ function mediaCacheCard(signal?:AbortSignal){
    if(!usage||typeof usage!=='object'||Array.isArray(usage)){
     throw Error(t('预览缓存统计返回格式异常，暂无法确认占用。|Invalid preview cache usage response; occupancy could not be verified.|プレビューキャッシュ使用量の応答形式が不正なため確認できませんでした。'))
    }
-   if(lastResult?.kind==='refresh')lastResult=null
+   refreshing=false
+   staleUsage=false
+   refreshErr=''
    lastUsage=usage as Data
    renderUsage(lastUsage,focusAfter)
   }catch(e){
    if(signal?.aborted||ctrl.signal.aborted||gen!==usageGen||!host.isConnected)return
+   refreshing=false
    if(lastUsage){
-    const errText=t('刷新预览缓存占用失败，以下仍为上次成功获取的数据，请重试核实：|Failed to refresh preview cache usage; values below are from the last successful load. Retry to verify: |プレビューキャッシュ使用量の更新に失敗しました（以下は前回取得時の値です）。再試行してください：')+message(e)
-    lastResult={tone:'error',kind:'refresh',text:errText}
+    staleUsage=true
+    const errText=t('刷新预览缓存占用失败，以下仍为上次成功获取的数据，清空操作已暂停；请先点击「刷新占用」核实：|Failed to refresh preview cache usage; values below are from the last successful load and clear actions are paused. Click Refresh usage to verify: |プレビューキャッシュ使用量の更新に失敗しました（以下は前回取得時の値のため消去操作を一時停止しています）。「使用量を更新」で確認してください：')+message(e)
+    refreshErr=errText
     if(manual)toast(errText,true)
     renderUsage(lastUsage,focusAfter)
     return
@@ -3847,7 +3898,7 @@ function mediaCacheCard(signal?:AbortSignal){
    focusCacheControl(focusAfter)
   }finally{
    signal?.removeEventListener('abort',onParentAbort)
-   if(fetchCtrl===ctrl)fetchCtrl=null
+   if(fetchCtrl===ctrl){fetchCtrl=null;refreshing=false}
   }
  }
 
