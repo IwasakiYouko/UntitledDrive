@@ -29,6 +29,7 @@ export const settingLabels={
  loginLock:'触发锁定的失败次数|Failures before lockout|ロックまでの失敗回数',
  lockMinutes:'锁定时长（分钟）|Lockout (minutes)|ロック時間（分）',
  requireUserTotp:'普通用户强制开启二次验证|Require two-step verification for standard users|一般ユーザーに二段階認証を必須にする',
+ emailDomains:'公开注册允许的邮箱域名白名单（可选，每行一个域名）|Allowed email domains for public registration (optional, one per line)|公開登録で許可するメールドメイン（任意・1行1件）',
  oauthAutoRegister:'第三方首次登录自动建号|Auto-register on first third-party sign-in|初回外部ログイン時の自動アカウント作成',
  office:'将办公文档隔离转换为 PDF|Convert Office files to PDF in isolation|隔離環境で文書をPDFに変換',
  officeMaxBytes:'Office 在线预览大小上限（默认 100 MiB）|Office preview max file size (default 100 MiB)|Office プレビュー上限サイズ（既定 100 MiB）',
@@ -62,8 +63,37 @@ export function normalizeRefererOrigin(raw:string):string|null{
 export function parseRefererWhitelistText(raw:string):string[]{
  return raw.split(/\r?\n/).map(s=>s.trim()).filter(Boolean)
 }
+export const maxEmailDomainWhitelistEntries=100
+const emailDomainRe=/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/
+export function normalizeEmailDomain(raw:string):string|null{
+ const d=raw.trim().toLowerCase().replace(/^@/,'')
+ if(!d||d.length>253||!emailDomainRe.test(d))return null
+ return d
+}
+export function parseEmailDomainsText(raw:string):string[]{
+ return raw.split(/\r?\n/).map(s=>s.trim()).filter(Boolean)
+}
  export function checkPolicy(section:string,v:Data){
   if(section==='auth'&&v.loginChallenge>v.loginLock)throw Error(t('触发验证的次数不能多于锁定次数。|Challenge before locking the account.|認証回数はロック回数以下にしてください。'))
+  if(section==='auth'&&v.emailDomains!==undefined){
+   if(!Array.isArray(v.emailDomains))throw Error(t('允许的邮箱域名白名单格式无效。|Allowed email domains must be a list.|許可するメールドメインの形式が無効です。'))
+   if(v.emailDomains.length>maxEmailDomainWhitelistEntries)throw Error(t(`邮箱域名白名单最多允许 ${maxEmailDomainWhitelistEntries} 条。|Allowed email domains support up to ${maxEmailDomainWhitelistEntries} entries.|許可するメールドメインは最大 ${maxEmailDomainWhitelistEntries} 件までです。`))
+   const seen=new Set<string>(),norm:string[]=[]
+   for(const item of v.emailDomains){
+    if(typeof item!=='string'){throw Error(t('每项须为有效域名（例如 example.com）。|Each entry must be a valid domain (e.g. example.com).|各行に有効なドメイン（例：example.com）を入力してください。'))}
+    const dom=normalizeEmailDomain(item)
+    if(!dom){
+     const l=lang()
+     throw Error(l==='en'
+      ?`Invalid email domain "${item}". Enter a plain domain such as example.com without wildcards or paths.`
+      :l==='ja'
+      ?`無効なメールドメイン「${item}」です。ワイルドカードやパスを含まないドメイン（例：example.com）を入力してください。`
+      :`邮箱域名格式无效：「${item}」。请填写纯域名（如 example.com），不支持通配符、协议或路径。`)
+    }
+    if(!seen.has(dom)){seen.add(dom);norm.push(dom)}
+   }
+   v.emailDomains=norm
+  }
   if(section==='links'){
    if(v.allowCreate!==undefined&&typeof v.allowCreate!=='boolean')throw Error(t('是否允许创建分享链接须为开关值。|Allow creating share links must be a boolean switch.|共有リンク作成許可はオン・オフで指定してください。'))
    if(v.blockHotlink!==undefined&&typeof v.blockHotlink!=='boolean')throw Error(t('阻止外站引用须为开关值。|Block hotlinks must be a boolean switch.|外部サイトからの参照禁止はオン・オフで指定してください。'))

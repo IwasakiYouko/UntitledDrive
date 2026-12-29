@@ -9,7 +9,7 @@ import {
   lazyChunk, lazyMount, type PageLang, type Child, type Action
 } from './ui'
 
-import {transfers,transfersLabel,verification,audit,adminVisits,backups,backupDirHint,backupSameDiskNotice,backupSeparationUnknownNotice,backupSeparateFsNotice,smtpPanel, checkPolicy, limits, settingLabels, parseRefererWhitelistText} from './operations'
+import {transfers,transfersLabel,verification,audit,adminVisits,backups,backupDirHint,backupSameDiskNotice,backupSeparationUnknownNotice,backupSeparateFsNotice,smtpPanel, checkPolicy, limits, settingLabels, parseRefererWhitelistText, parseEmailDomainsText} from './operations'
 export {adminPages}
 const openPermissions=(uids:string[],opts?:{subject?:HTMLElement;onDone?:()=>unknown})=>lazyChunk(()=>import('./access')).then(m=>m.permissions(uids,opts))
 const root=()=>state.user?.role==='superadmin'
@@ -1318,8 +1318,9 @@ function settings(key:string,onSaved?:()=>void){
  let mascotEl:HTMLInputElement|null=null
  let localeEl:HTMLSelectElement|null=null
  let refererWhitelistEl:HTMLTextAreaElement|null=null
+ let emailDomainsEl:HTMLTextAreaElement|null=null
  for(const [k,v] of Object.entries(data)){
- if(typeof v==='object'||['announcement','copyright','welcome','primary','background','defaultQuota','cacheBytes','thumbnailCacheBytes','officeCacheBytes','hlsCacheBytes','tmpCacheBytes','officeMaxBytes','bundleMaxBytes','bytesPerSecond','monthlyBytes','monthlyAction','refererWhitelist'].includes(k))continue
+ if(typeof v==='object'||['announcement','copyright','welcome','primary','background','defaultQuota','cacheBytes','thumbnailCacheBytes','officeCacheBytes','hlsCacheBytes','tmpCacheBytes','officeMaxBytes','bundleMaxBytes','bytesPerSecond','monthlyBytes','monthlyAction','refererWhitelist','emailDomains'].includes(k))continue
  if(siteEditableSet&&!siteEditableSet.has(k))continue
  const type=typeof v==='boolean'?'checkbox':typeof v==='number'?'number':'text'
  const el=k==='mode'?select(k,{local:'内置计算验证|Local verification|内蔵認証'}):k==='locale'?select(k,{'zh-CN':'简体中文',en:'English',ja:'日本語'},String(v)):k==='theme'?select(k,{system:'自动|Auto|自動',light:'浅色|Light|ライト',dark:'深色|Dark|ダーク',black:'纯黑|Black|黒'},String(v)):input(k,type,v)
@@ -1357,6 +1358,20 @@ function settings(key:string,onSaved?:()=>void){
    controls.push(
     field(policies.refererWhitelist,refererWhitelistEl),
     hint('留空时不额外限制来源（受上方开关控制）；填写至少一项后仅允许空 Referer（默认允许）、本站自身来源及所列精确来源（须含 http:// 或 https://，不支持通配符、路径或隐式子域匹配），其余外站来源返回 403。仅作用于公开分享链接（单文件、直链、预览及文件夹 ZIP 打包），不影响已登录用户的个人或共享文件下载。|Leave empty for no extra origin restriction (governed by the switch above). Adding one or more entries allows only empty Referer (allowed by default), this site’s own origin, and the exact listed http:// or https:// origins (no wildcards, paths, or implicit subdomain matching); other origins receive HTTP 403. Applies to public share links (single files, direct links, previews, and folder ZIP bundles) without affecting signed-in personal or shared downloads.|空欄の場合は追加制限なし（上のスイッチに従います）。1件以上設定すると空の Referer（既定で許可）・自サイト・指定した完全一致の http:// または https:// オリジンのみ許可し（ワイルドカード・パス・サブドメイン自動一致は非対応）、その他は 403 を返します。公開共有リンク（単体・直接・プレビュー・フォルダZIP）のみ対象で、ログイン済みユーザーのダウンロードには影響しません。')
+   )
+  }
+  if(key==='auth'&&k==='approval'){
+   emailDomainsEl=h('textarea')
+   emailDomainsEl.name='_emailDomainsText'
+   emailDomainsEl.rows=3
+   emailDomainsEl.spellcheck=false
+   emailDomainsEl.autocomplete='off'
+   emailDomainsEl.setAttribute('autocapitalize','off')
+   emailDomainsEl.placeholder=t('每行一个域名，例如 example.com|One domain per line, e.g. example.com|1行につき1件（例：example.com）')
+   emailDomainsEl.value=Array.isArray(data.emailDomains)?data.emailDomains.map(String).join('\n'):''
+   controls.push(
+    field(policies.emailDomains,emailDomainsEl),
+    hint('留空时不限制邮箱域名；填写后仅允许公开注册使用所列域名的邮箱（精确匹配、不区分大小写，不支持通配符）。邀请链接注册仍按邀请自身的邮箱或域名约束执行。|Leave empty to allow any email domain. When set, public registration requires an email matching one of the listed domains (exact, case-insensitive, no wildcards). Invited sign-ups continue following each invite’s own rules.|空欄の場合はドメイン制限なし。指定すると公開登録は記載ドメインのメールのみ許可されます（完全一致・大文字小文字区別なし・ワイルドカード非対応）。招待リンク登録は招待側の条件に従います。')
    )
   }
   if(key==='auth'&&k==='requireUserTotp'){
@@ -1447,6 +1462,12 @@ function settings(key:string,onSaved?:()=>void){
    if(Object.keys(entry).length)nextRoleEx[rk]=entry
   }
   v.roleExceptions=nextRoleEx
+ }
+ if(key==='auth'){
+  delete v._emailDomainsText
+  if(emailDomainsEl){
+   v.emailDomains=parseEmailDomainsText(emailDomainsEl.value)
+  }
  }
  for(const [bk,ctrl] of Object.entries(byteFields)){
   const r=ctrl.read()

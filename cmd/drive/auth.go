@@ -242,7 +242,14 @@ func (c *request) startSession(uid, method string, second bool) M {
 func (c *request) startSessionWithRemember(uid, method string, second, remember bool) M {
 	u := c.user(uid)
 	if u.s("status") != "active" {
-		deny()
+		switch u.s("status") {
+		case "pending":
+			fail(403, "account_pending", "账号正在等待管理员审核，审核通过后方可登录使用")
+		case "disabled":
+			fail(403, "account_disabled", "账号已停用，请联系管理员")
+		default:
+			deny()
+		}
 	}
 	if u.b("totp") && !second {
 		t := id()
@@ -1264,6 +1271,25 @@ func (c *request) auth() any {
 		} else {
 			if !a.b("registration") {
 				deny()
+			}
+			if allowedDomains := extractAllowedEmailDomains(a); len(allowedDomains) > 0 {
+				regEmail := strings.ToLower(strings.TrimSpace(m.s("email")))
+				if !validEmailFormat(regEmail) {
+					fail(403, "email_domain_not_allowed", "该站点已启用公开注册邮箱域名白名单，请填写允许域名下的有效邮箱")
+				}
+				_, dom, ok := strings.Cut(regEmail, "@")
+				matched := false
+				if ok {
+					for _, ad := range allowedDomains {
+						if strings.EqualFold(dom, ad) {
+							matched = true
+							break
+						}
+					}
+				}
+				if !matched {
+					fail(403, "email_domain_not_allowed", "该邮箱域名不在站点允许的公开注册白名单内")
+				}
 			}
 			if a.b("approval") {
 				status = "pending"

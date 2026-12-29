@@ -872,6 +872,59 @@ func extractRefererWhitelist(cfg M) []string {
 	return norm
 }
 
+const maxEmailDomainWhitelistEntries = 100
+
+func validateAllowedEmailDomains(raw any) ([]string, bool) {
+	if raw == nil {
+		return []string{}, true
+	}
+	var items []string
+	switch v := raw.(type) {
+	case []string:
+		items = v
+	case []any:
+		items = make([]string, 0, len(v))
+		for _, el := range v {
+			s, ok := el.(string)
+			if !ok {
+				return nil, false
+			}
+			items = append(items, s)
+		}
+	default:
+		return nil, false
+	}
+	if len(items) > maxEmailDomainWhitelistEntries {
+		return nil, false
+	}
+	out := make([]string, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	for _, rawItem := range items {
+		d := strings.ToLower(strings.TrimSpace(rawItem))
+		d = strings.TrimPrefix(d, "@")
+		if d == "" || len(d) > 253 || !inviteDomainRe.MatchString(d) {
+			return nil, false
+		}
+		if seen[d] {
+			continue
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	return out, true
+}
+
+func extractAllowedEmailDomains(cfg M) []string {
+	if cfg == nil || !cfg.has("emailDomains") || cfg["emailDomains"] == nil {
+		return []string{}
+	}
+	norm, ok := validateAllowedEmailDomains(cfg["emailDomains"])
+	if !ok {
+		return []string{}
+	}
+	return norm
+}
+
 func (c *request) checkPublicReferer(cfg M) {
 	if c.r == nil {
 		return
@@ -1068,6 +1121,11 @@ func policyCheck(section string, v M) {
 		if v.has("oauthAutoRegister") {
 			if _, ok := v["oauthAutoRegister"].(bool); !ok {
 				bad()
+			}
+		}
+		if v.has("emailDomains") {
+			if _, ok := validateAllowedEmailDomains(v["emailDomains"]); !ok {
+				fail(400, "invalid", "公开注册允许的邮箱域名每项须为有效域名（例如 example.com，不含通配符或路径，最多 100 项）")
 			}
 		}
 	case "links":

@@ -633,6 +633,13 @@ func (c *request) validateSettings(section string, v M, existing M) M {
 				bad()
 			}
 		}
+		if v.has("emailDomains") {
+			normDomains, ok := validateAllowedEmailDomains(v["emailDomains"])
+			if !ok {
+				fail(400, "invalid", "公开注册允许的邮箱域名每项须为有效域名（例如 example.com，不含通配符或路径，最多 100 项）")
+			}
+			v["emailDomains"] = normDomains
+		}
 	case "storage":
 		if v.has("packMiB") && (v.n("packMiB") < 1 || v.n("packMiB") > 16) || v.has("uploadDays") && (v.n("uploadDays") < 1 || v.n("uploadDays") > 30) {
 			bad()
@@ -1045,6 +1052,13 @@ func (c *request) manageUser(key, op string) any {
 			c.rows("delete from challenges where subject=$1", key)
 			c.queueEvictUser(key, "auth_changed")
 			c.audit("user-approve", key)
+			c.notify(key, "您的账号注册申请已通过管理员审核，现在可以正常登录使用")
+			if approvedEmail := strings.TrimSpace(u.s("email")); validEmailFormat(approvedEmail) && c.settings("smtp").b("enabled") {
+				actor := c.uid
+				c.onCommit = append(c.onCommit, func() {
+					sendSecurityNoticeBestEffort(approvedEmail, "您的账号注册申请已通过管理员审核，现在可以正常登录使用。", actor)
+				})
+			}
 			out := c.user(key)
 			out["decision"] = "approved"
 			return out
