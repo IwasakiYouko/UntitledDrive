@@ -2997,16 +2997,14 @@ func TestShareeBatchRestoreFallbackReDeleteAndStaleGuard(t *testing.T) {
 		t.Fatalf("share TeamBatchTrash to B: %d %s", r.Code, r.Body.String())
 	}
 
-	// B deletes f1, f2, f3; A deletes owner-only.txt and then trashes SubA so f1..f3's original parent is gone.
+	// B deletes f1, f2, f3; A deletes owner-only.txt while SubA is still live.
 	for _, fid := range []string{f1ID, f2ID, f3ID} {
 		if r := callDrive("DELETE", "/api/v1/files/"+fid, cookieB, nil, nil); r.Code != 204 {
 			t.Fatalf("B delete %s: %d", fid, r.Code)
 		}
 	}
-	for _, fid := range []string{ownerOnlyID, subA} {
-		if r := callDrive("DELETE", "/api/v1/files/"+fid, cookieA, nil, nil); r.Code != 204 {
-			t.Fatalf("A delete %s: %d", fid, r.Code)
-		}
+	if r := callDrive("DELETE", "/api/v1/files/"+ownerOnlyID, cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("A delete %s: %d", ownerOnlyID, r.Code)
 	}
 
 	trashMap := func(cookie, scope string) map[string]M {
@@ -3027,10 +3025,24 @@ func TestShareeBatchRestoreFallbackReDeleteAndStaleGuard(t *testing.T) {
 		return out
 	}
 
+	// Capture B's scoped trash snapshot while SubA is live: B sees f1..f3 (deletedBySelf) and never A's owner-only.txt.
 	bTrash := trashMap(cookieB, teamDocs)
 	f1Trash, f2Trash, f3Trash := bTrash[f1ID], bTrash[f2ID], bTrash[f3ID]
 	if f1Trash == nil || f2Trash == nil || f3Trash == nil || bTrash[ownerOnlyID] != nil {
 		t.Fatalf("B scoped trash expected f1..f3 only, got %v", bTrash)
+	}
+	if f1Trash.s("parentId") != subA || !f1Trash.b("deletedBySelf") {
+		t.Fatalf("B scoped trash f1 expected parentId=%s deletedBySelf=true, got %v", subA, f1Trash)
+	}
+
+	// A concurrently trashes SubA before B submits restore; under current rls_001.sql (pending EQ-09),
+	// GET /files?view=trash hides descendants of a deleted intermediate folder, while B's already-loaded
+	// restore request exercises fallback-to-share-root on POST /api/v1/files/batch.
+	if r := callDrive("DELETE", "/api/v1/files/"+subA, cookieA, nil, nil); r.Code != 204 {
+		t.Fatalf("A delete %s: %d", subA, r.Code)
+	}
+	if hiddenUnderRLS := trashMap(cookieB, teamDocs); len(hiddenUnderRLS) != 0 {
+		t.Fatalf("current rls_001.sql hides items under trashed SubA from scoped trash list, got %v", hiddenUnderRLS)
 	}
 
 	// 1. Mixed partial batch restore: f1 succeeds with fallback to TeamBatchTrash, owner-only fails 404, f2 with stale deletedAt fails 409 modified.
@@ -3067,11 +3079,29 @@ func TestShareeBatchRestoreFallbackReDeleteAndStaleGuard(t *testing.T) {
 	if failCodes[ownerOnlyID] != "not_found" || failCodes[f2ID] != "modified" {
 		t.Fatalf("unexpected per-item failure codes: %v", failCodes)
 	}
-	if dbDelBy := d.one("select coalesce(deleted_by,'') v from files where id=$1", f1ID).s("v"); dbDelBy != "" {
-		t.Fatalf("restored f1 must clear deleted_by, got %q", dbDelBy)
+	f1DB := d.one("select case when deleted is null then '' else 'del' end del,coalesce(parent,'') p,coalesce(deleted_by,'') db from files where id=$1", f1ID)
+	if f1DB.s("del") != "" || f1DB.s("p") != teamDocs || f1DB.s("db") != "" {
+		t.Fatalf("restored f1 expected live under TeamBatchTrash with cleared deleted_by, got %v", f1DB)
 	}
-	if afterTrash := trashMap(cookieB, teamDocs); afterTrash[f1ID] != nil || afterTrash[f2ID] == nil || afterTrash[f3ID] == nil {
-		t.Fatalf("after partial restore, f1 must leave trash while f2/f3 remain, got %v", afterTrash)
+	for _, remainID := range []string{f2ID, f3ID} {
+		row := d.one("select case when deleted is null then '' else 'del' end del,coalesce(deleted_by,'') db from files where id=$1", remainID)
+		if row.s("del") != "del" || row.s("db") != "sbr-b" {
+			t.Fatalf("unrestored %s must remain trashed with deleted_by=sbr-b, got %v", remainID, row)
+		}
+	}
+	liveRec := callDrive("GET", "/api/v1/files?parentId="+url.QueryEscape(teamDocs), cookieB, nil, nil)
+	if liveRec.Code != 200 {
+		t.Fatalf("list TeamBatchTrash after fallback restore: %d %s", liveRec.Code, liveRec.Body.String())
+	}
+	foundLiveF1 := false
+	for _, raw := range decodeJSON(t, liveRec)["items"].([]any) {
+		if M(raw.(map[string]any)).s("id") == f1ID {
+			foundLiveF1 = true
+			break
+		}
+	}
+	if !foundLiveF1 {
+		t.Fatalf("restored f1 must be visible in TeamBatchTrash listing")
 	}
 
 	// 2. B immediately re-deletes restored f1 (at fallback parent TeamBatchTrash) via guarded batch delete, then undoes delete, then re-deletes again.
@@ -3093,6 +3123,10 @@ func TestShareeBatchRestoreFallbackReDeleteAndStaleGuard(t *testing.T) {
 	delMeta := M(delRes[0].(map[string]any))
 	if delMeta.s("parentId") != teamDocs || delMeta.s("deletedAt") == "" || delMeta.s("deletedAt") == f1Trash.s("deletedAt") {
 		t.Fatalf("re-delete meta expected parent=%s and fresh deletedAt, got %v", teamDocs, delMeta)
+	}
+	bReDelTrash := trashMap(cookieB, teamDocs)
+	if bReDelTrash[f1ID] == nil || bReDelTrash[f1ID].s("parentId") != teamDocs || !bReDelTrash[f1ID].b("deletedBySelf") {
+		t.Fatalf("B scoped trash must list re-deleted f1 under live TeamBatchTrash with deletedBySelf=true, got %v", bReDelTrash[f1ID])
 	}
 	aTrash := trashMap(cookieA, "")
 	if aTrash[f1ID] == nil || aTrash[f1ID].s("deletedByName") != "协作乙" || !aTrash[f1ID].b("deletedByOther") {
@@ -3152,6 +3186,10 @@ func TestShareeBatchRestoreFallbackReDeleteAndStaleGuard(t *testing.T) {
 	nf3Res := decodeJSON(t, nf3Rec)["results"].([]any)
 	if len(nf3Res) != 1 || !M(nf3Res[0].(map[string]any)).b("restoredToFallback") || M(nf3Res[0].(map[string]any)).s("parentId") != teamDocs {
 		t.Fatalf("normal trash restore of f3 expected fallback to TeamBatchTrash, got %v", nf3Res)
+	}
+	f3DB := d.one("select case when deleted is null then '' else 'del' end del,coalesce(parent,'') p,coalesce(deleted_by,'') db from files where id=$1", f3ID)
+	if f3DB.s("del") != "" || f3DB.s("p") != teamDocs || f3DB.s("db") != "" {
+		t.Fatalf("restored f3 expected live under TeamBatchTrash with cleared deleted_by, got %v", f3DB)
 	}
 }
 
