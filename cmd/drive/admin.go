@@ -1089,6 +1089,10 @@ func (c *request) manageUser(key, op, sub string) any {
 			bad()
 		}
 		u["identities"] = c.rows(`select provider,created "createdAt" from identities where uid=$1 order by created asc`, key)
+		if c.role == "superadmin" || u.s("role") == "user" || key == c.uid {
+			u["recentActivity"] = c.rows(`select action,coalesce(result,'success') result,coalesce(ip,'') ip,created "createdAt"
+				from audit where actor=$1 or target=$1 order by created desc,id desc limit 10`, key)
+		}
 		return u
 	}
 	if key == c.uid {

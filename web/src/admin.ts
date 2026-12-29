@@ -2634,6 +2634,45 @@ function usersPanel(signal?:AbortSignal){
    )
    let sessionsBox:HTMLElement|null=null
    let loadUserSessions:((force?:boolean)=>Promise<void>)|null=null
+   const extraHost=div(hint('展开详情后加载已绑定第三方身份与最近活动。|Linked identities and recent activity load when details expand.|詳細を展開すると連携アカウントと最近のアクティビティを読み込みます。'))
+   let extraGen=0,extraLoaded=false
+   let loadUserExtra:((force?:boolean)=>Promise<void>)|null=null
+   const extraRefreshBtn=btn('刷新|Refresh|更新',()=>loadUserExtra?.(true),'outline')
+   loadUserExtra=async(force=false)=>{
+    if(!force&&extraLoaded)return
+    const g=++extraGen
+    extraHost.replaceChildren(h('p','muted',t('正在加载身份与活动…|Loading identities & activity…|読み込み中…')))
+    try{
+     const det=await api(item,'GET',undefined,signal)
+     if(signal?.aborted||g!==extraGen)return
+     extraLoaded=true
+     const idents:Data[]=Array.isArray(det?.identities)?det.identities:[]
+     const acts:Data[]=Array.isArray(det?.recentActivity)?det.recentActivity:[]
+     const identNodes=idents.length
+      ?idents.map(it=>row(h('span','stateTag poolTag',String(it.provider||'')),h('small','muted',it.createdAt?`${t('绑定于|Linked|連携日時')} ${date(String(it.createdAt))}`:'')))
+      :[hint('暂无绑定第三方身份。|No linked third-party identities.|連携済みの外部アカウントはありません。')]
+     const actNodes=acts.length
+      ?acts.map(a=>row(
+        h('span','stateTag unknown poolTag',statusName(String(a.action||''))),
+        h('span','stateTag'+(a.result==='failure'?' bad':' unknown')+' poolTag',statusName(String(a.result||'success'))),
+        h('small','muted wrap',`${a.createdAt?date(String(a.createdAt)):''}${a.ip?' · '+String(a.ip):''}`)
+       ))
+      :[hint(det?.recentActivity===undefined
+        ?'当前角色无权查看管理员账号的最近活动。|Your role cannot view recent activity for administrator accounts.|現在の権限では管理者アカウントの最近のアクティビティを表示できません。'
+        :'暂无最近活动记录。|No recent activity recorded.|最近のアクティビティはありません。')]
+     extraHost.replaceChildren(
+      h('div','stack',h('strong','',t('已绑定第三方身份（只读）|Linked third-party identities (read-only)|連携済み外部アカウント（読み取り専用）')),...identNodes),
+      h('div','stack',h('strong','',t('最近活动（近 10 条，只读）|Recent activity (latest 10, read-only)|最近のアクティビティ（直近10件・読み取り専用）')),...actNodes)
+     )
+    }catch(e){
+     if(signal?.aborted||g!==extraGen)return
+     extraHost.replaceChildren(h('p','error wrap',message(e)))
+    }
+   }
+   const extraBox=card(
+    row(h('strong','',t('第三方身份与最近活动|Linked identities & recent activity|連携アカウントと最近のアクティビティ')),extraRefreshBtn),
+    extraHost
+   )
    if(canManage){
     const sessionsList=div(hint('展开详情后加载活跃会话。|Active sessions load when details expand.|詳細を展開するとアクティブなセッションを読み込みます。'))
     let sessGen=0,sessLoaded=false
@@ -2678,7 +2717,7 @@ function usersPanel(signal?:AbortSignal){
      sessionsList
     )
    }
-   more.append(summary,userIdentityBar(r,'userDetailsHead'),storageInfoBox,...(sessionsBox?[sessionsBox]:[]),facts(detailObj))
+   more.append(summary,userIdentityBar(r,'userDetailsHead'),storageInfoBox,extraBox,...(sessionsBox?[sessionsBox]:[]),facts(detailObj))
    const headRow=h('div','row userCardHead',userAvatar(r,'userAvatar'),h('strong','wrap',uname),statusTag,roleTag,totpTag,groupBadge,lpBlockedTag,lpExTag,batchTag,curTag)
    const cardEl=card(
     headRow,
@@ -2696,6 +2735,7 @@ function usersPanel(signal?:AbortSignal){
    if(openUserId===uid){
     more.dataset.restoring='1'
     more.open=true
+    if(loadUserExtra)void loadUserExtra(false)
     if(loadUserSessions)void loadUserSessions(false)
    }
    const collapse=btn('收起详情|Close details|詳細を閉じる',()=>{more.open=false;summary.focus({preventScroll:true})},'outline')
@@ -2715,6 +2755,7 @@ function usersPanel(signal?:AbortSignal){
      }
      openUserId=uid
      markCurrentUser(uid)
+     if(loadUserExtra)void loadUserExtra(false)
      if(loadUserSessions)void loadUserSessions(false)
      announce(`${t('已展开用户详情|Expanded user details|ユーザー詳細を展開しました')}：${uname}（${statusName(st)}）`)
     }else if(more.dataset.autoClose==='1'){
