@@ -549,19 +549,19 @@ export async function queueFirstBackupIfNone():Promise<{queued:boolean; ready:bo
 }
 function isPlainObj(v:unknown):v is Data{return Boolean(v&&typeof v==='object'&&!Array.isArray(v))}
 const validSnapshotStatuses=new Set(['queued','running','ready','failed'])
-function parseSnapshotsPayload(raw:unknown):Data[]|null{
+export function parseSnapshotsPayload(raw:unknown):Data[]|null{
  if(!isPlainObj(raw)||!Array.isArray(raw.items))return null
  for(const item of raw.items){
   if(!isPlainObj(item)||typeof item.status!=='string'||!validSnapshotStatuses.has(item.status))return null
  }
  return raw.items as Data[]
 }
-function validAuthValues(raw:unknown):Data|null{
+export function validAuthValues(raw:unknown):Data|null{
  if(!isPlainObj(raw)||!isPlainObj(raw.values))return null
  if(typeof raw.values.registration!=='boolean'||typeof raw.values.approval!=='boolean')return null
  return raw.values
 }
-function validBackupValues(raw:unknown,needSchedule:boolean):Data|null{
+export function validBackupValues(raw:unknown,needSchedule:boolean):Data|null{
  if(!isPlainObj(raw)||!isPlainObj(raw.values))return null
  if(typeof raw.values.enabled!=='boolean')return null
  if(needSchedule&&(typeof raw.values.intervalHours!=='number'||!Number.isSafeInteger(raw.values.intervalHours)||typeof raw.values.retainDays!=='number'||!Number.isSafeInteger(raw.values.retainDays)))return null

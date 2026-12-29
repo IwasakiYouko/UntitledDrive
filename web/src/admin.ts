@@ -6212,7 +6212,9 @@ export function admin(key:string,signal?:AbortSignal){
  dashLive.setAttribute('aria-atomic','true')
  let hwCtrl:AbortController|null=null
  let dashCtrl:AbortController|null=null
- let dashSeq=0,dashAnnounceSeq=0,dashLoaded=false,lastAlertsSig=''
+ let setupSyncCtrl:AbortController|null=null
+ let dashSeq=0,setupSyncSeq=0,dashAnnounceSeq=0,dashLoaded=false,lastAlertsSig=''
+ const stopSetupSync=()=>{setupSyncSeq++;setupSyncCtrl?.abort();setupSyncCtrl=null}
  const announceDash=(msg:string)=>{
   if(!msg||signal?.aborted||!main.isConnected)return
   const s=++dashAnnounceSeq
@@ -6226,7 +6228,7 @@ export function admin(key:string,signal?:AbortSignal){
    ;(alerts.querySelector<HTMLElement>('button:not(:disabled)')||topRefreshBtn).focus({preventScroll:true})
   }
  }
- signal?.addEventListener('abort',()=>{dashSeq++;dashAnnounceSeq++;dashCtrl?.abort();dashCtrl=null;hwCtrl?.abort();hwCtrl=null},{once:true})
+ signal?.addEventListener('abort',()=>{dashSeq++;dashAnnounceSeq++;dashCtrl?.abort();dashCtrl=null;stopSetupSync();hwCtrl?.abort();hwCtrl=null},{once:true})
  if(key==='dashboard')main.append(dashLive,alerts)
  main.append(stats)
  if(key==='performance')main.append(hwHost)
@@ -6416,6 +6418,7 @@ export function admin(key:string,signal?:AbortSignal){
     ])
     if(!dashLoaded||nextAlertsSig!==lastAlertsSig){
      lastAlertsSig=nextAlertsSig
+     stopSetupSync()
      const banners:Child[]=[]
      if(data.backup===false&&!drRiskDismissed){
       const risk=h('p','error snapAlert wrap',t('! 灾备备份未开启：误删或数据库损坏可能无法恢复，请尽快配置独立备份目录并开启定期备份。|! Disaster recovery backups are disabled: accidental deletion or database loss may be unrecoverable. Configure a separate backup directory and enable scheduled backups.|! 災害復旧バックアップが無効です。誤削除や障害時に復旧できない可能性があります。独立した保存先を設定し定期バックアップを有効にしてください。'))
@@ -6470,27 +6473,74 @@ export function admin(key:string,signal?:AbortSignal){
      if(root()&&hasSetupOutcomeHint()){
       const syncHost=div()
       banners.push(syncHost)
-      void (async()=>{
+      const renderSyncHost=(cardNode:HTMLElement,manualCheck:boolean,hadFocus:boolean,announceMsg?:string)=>{
+       syncHost.replaceChildren(cardNode)
+       if(manualCheck&&!signal?.aborted&&!document.querySelector('dialog[open]')&&(hadFocus||!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected)){
+        ;(syncHost.querySelector<HTMLElement>('[data-setup-sync-act="recheck"]:not(:disabled)')||syncHost.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
+       }
+       if(announceMsg)announceDash(announceMsg)
+      }
+      const runSetupSyncCheck=async(manualCheck=false):Promise<void>=>{
+       if(signal?.aborted||(manualCheck&&!syncHost.isConnected))return
+       const hadFocus=manualCheck&&syncHost.contains(document.activeElement)
+       stopSetupSync()
+       const sCtrl=new AbortController()
+       setupSyncCtrl=sCtrl
+       const sSeq=++setupSyncSeq
+       const isStale=()=>Boolean(signal?.aborted||sCtrl.signal.aborted||sSeq!==setupSyncSeq||!syncHost.isConnected)
        try{
-        const {readPendingSetupSync,clearPendingSetupSync,applySettingsBatch,queueFirstBackupIfNone}=await lazyChunk(()=>import('./setup'))
-        if(signal?.aborted||ctrl.signal.aborted||mySeq!==dashSeq)return
+        const {
+         readPendingSetupSync,clearPendingSetupSync,applySettingsBatch,queueFirstBackupIfNone,
+         validAuthValues,validBackupValues,parseSnapshotsPayload
+        }=await lazyChunk(()=>import('./setup'))
+        if(isStale())return
         const pendingSync=readPendingSetupSync()
-        if(!pendingSync){syncHost.remove();return}
-        const [authCfg,bkCfg,snapsRes]=await Promise.all([
-         api('/admin/settings/auth','GET',undefined,ctrl.signal),
-         api('/admin/settings/backup','GET',undefined,ctrl.signal),
-         api<{items?:Data[]}>('/admin/backup','GET',undefined,ctrl.signal).catch(()=>({items:[] as Data[]}))
+        if(!pendingSync){
+         lastAlertsSig=''
+         dismissAlertCard(syncHost)
+         return
+        }
+        const [authRes,bkRes,snapRes]=await Promise.allSettled([
+         api('/admin/settings/auth','GET',undefined,sCtrl.signal),
+         api('/admin/settings/backup','GET',undefined,sCtrl.signal),
+         api('/admin/backup','GET',undefined,sCtrl.signal)
         ])
-        if(signal?.aborted||ctrl.signal.aborted||mySeq!==dashSeq||!syncHost.isConnected)return
-        const snaps=Array.isArray(snapsRes?.items)?snapsRes.items:[]
+        if(isStale())return
+        const badFmt=t('服务器返回字段缺失或格式异常，请重新核对状态。|Server response was missing required fields or malformed; re-check status.|サーバー応答の必須項目が不足しているか形式が不正です。状態を再確認してください。')
+        let authVals:Data|null=null,authErr=''
+        if(authRes.status==='rejected')authErr=message(authRes.reason)
+        else{authVals=validAuthValues(authRes.value);if(!authVals)authErr=badFmt}
+        let bkVals:Data|null=null,bkErr=''
+        if(bkRes.status==='rejected')bkErr=message(bkRes.reason)
+        else{bkVals=validBackupValues(bkRes.value,pendingSync.desiredBackup.enabled);if(!bkVals)bkErr=badFmt}
+        let snaps:Data[]|null=null,snapErr=''
+        if(snapRes.status==='rejected')snapErr=message(snapRes.reason)
+        else{snaps=parseSnapshotsPayload(snapRes.value);if(!snaps)snapErr=badFmt}
+        const settingsOk=Boolean(authVals&&bkVals)
+        const needSnapCheck=pendingSync.desiredBackup.enabled
+        const snapOk=snaps!==null
         const diffs:Array<{section:'auth'|'backup'; values:Data}>=[]
-        if(Object.entries(pendingSync.desiredAuth).some(([k,v])=>authCfg.values?.[k]!==v))diffs.push({section:'auth',values:pendingSync.desiredAuth})
+        if(authVals&&Object.entries(pendingSync.desiredAuth).some(([k,v])=>authVals![k]!==v)){
+         diffs.push({section:'auth',values:pendingSync.desiredAuth})
+        }
         const bkTarget:Data=pendingSync.desiredBackup.enabled?pendingSync.desiredBackup:{enabled:false}
-        if(Object.entries(bkTarget).some(([k,v])=>bkCfg.values?.[k]!==v))diffs.push({section:'backup',values:bkTarget})
-        const needQueue=pendingSync.desiredBackup.enabled&&!diffs.some(d=>d.section==='backup')&&!snaps.length&&!!pendingSync.firstBackupError
-        if(!diffs.length&&!needQueue){
+        if(bkVals&&Object.entries(bkTarget).some(([k,v])=>bkVals![k]!==v)){
+         diffs.push({section:'backup',values:bkTarget})
+        }
+        const hasReady=snaps?snaps.some(s=>s.status==='ready'):false
+        const hasQueued=snaps?(!hasReady&&snaps.some(s=>s.status==='queued'||s.status==='running')):false
+        const latestFailed=snaps&&!hasReady&&!hasQueued&&snaps[0]?.status==='failed'?snaps[0]:null
+        const emptySnaps=Boolean(snaps&&snaps.length===0)
+        const needQueue=settingsOk&&snapOk&&needSnapCheck&&!diffs.some(d=>d.section==='backup')&&emptySnaps&&!!pendingSync.firstBackupError
+        const hasBackupFailure=Boolean(latestFailed)||needQueue
+        const fullyVerified=settingsOk&&(!needSnapCheck||snapOk)
+        if(fullyVerified&&!diffs.length&&!hasBackupFailure){
          clearPendingSetupSync()
-         syncHost.remove()
+         lastAlertsSig=''
+         dismissAlertCard(syncHost)
+         if(manualCheck){
+          announceDash(t('已核对服务器状态：向导所选设置与备份状态均已确认生效。|Server status verified: wizard settings and backup state are confirmed.|サーバー状態を確認しました：ウィザードの設定とバックアップ状態は適用済みです。'))
+         }
          return
         }
         const describeDiff=(d:{section:'auth'|'backup'; values:Data})=>{
@@ -6500,39 +6550,104 @@ export function admin(key:string,signal?:AbortSignal){
          if(!d.values.enabled)return t(adminPages.storage)+'：'+t('暂不开启定期备份|Scheduled backups off|定期バックアップ無効')
          return t(adminPages.storage)+'：'+t('开启定期备份|Scheduled backups on|定期バックアップ有効')+' · '+t(policies.intervalHours)+' '+String(d.values.intervalHours)+' · '+t(policies.retainDays)+' '+String(d.values.retainDays)
         }
-        const alertBox=h('p','error snapAlert wrap',t('! 检测到安装向导所选设置尚未全部生效（系统已完成安装，无需重复创建管理员）：|! Some choices from the setup wizard are not applied yet (setup is complete; no duplicate admin needed): |! セットアップウィザードで選んだ設定の一部が未適用です（セットアップ自体は完了済み）：'))
+        const alertBox=h('p','error snapAlert wrap',t(diffs.length||hasBackupFailure
+         ?'! 检测到安装向导所选设置或首份备份尚未全部生效（系统已完成安装，无需重复创建管理员）：|! Some choices from the setup wizard or first backup are not complete yet (setup is complete; no duplicate admin needed): |! セットアップウィザードで選んだ設定または初回バックアップの一部が未完了です（セットアップ自体は完了済み）：'
+         :'! 暂未能完整核对安装向导所选设置或备份快照状态（已保留待核实提示，不会自动清除）：|! Could not fully verify setup wizard settings or backup snapshot status (pending notice preserved): |! ウィザード設定またはバックアップスナップショットの状態を完全に確認できませんでした（確認待ち通知は保持されます）：'))
         alertBox.role='alert'
-        syncHost.replaceChildren(card(
-         alertBox,
-         ...diffs.map(d=>hint(describeDiff(d))),
-         needQueue&&pendingSync.firstBackupError?h('p','error wrap',pendingSync.firstBackupError):null,
-         row(
-          btn('重试应用向导设置|Retry applying wizard settings|ウィザード設定を再適用',async()=>{
-           const remain=diffs.length?await applySettingsBatch(diffs):[]
-           let qErr='',qQueued=false,qReady=false
-           if(pendingSync.desiredBackup.enabled&&!remain.some(x=>x.section==='backup')){
-            const q=await queueFirstBackupIfNone()
-            qErr=q.error||''
-            qQueued=q.queued
-            qReady=q.ready
-           }
-           if(!remain.length&&!qErr){
-            clearPendingSetupSync()
-            toast(t(qReady
-             ?'向导设置已应用（服务器已存在可用快照）。|Wizard settings applied (a ready snapshot already exists).|ウィザード設定を適用しました（利用可能なスナップショットあり）。'
-             :qQueued
-              ?'向导设置已应用，首份备份已加入后台队列（尚未完成校验）。|Wizard settings applied and first backup queued (not completed or verified yet).|設定を適用し初回バックアップをキュー投入しました（未完了・未検証）。'
-              :'向导设置已应用。|Wizard settings applied.|ウィザード設定を適用しました。'))
-           }else{
-            toast(remain[0]?.error||qErr,true)
-           }
-           await refresh()
-          },'primary'),
-          btn('不再提示|Dismiss|今後表示しない',()=>{clearPendingSetupSync();lastAlertsSig='';dismissAlertCard(syncHost)},'outline')
-         )
-        ))
-       }catch{}
-      })()
+        const detailNodes:Child[]=[...diffs.map(d=>hint(describeDiff(d)))]
+        if(needSnapCheck&&snapOk){
+         if(hasReady){
+          detailNodes.push(hint('✓ 备份快照：服务器已存在可用快照（不会重复排队首份备份）。|✓ Backup snapshots: a ready snapshot already exists on the server (first backup will not be queued again).|✓ バックアップスナップショット：利用可能なスナップショットが既に存在します（再投入しません）。'))
+         }else if(hasQueued){
+          detailNodes.push(hint('↻ 备份快照：首份快照已在后台排队或执行中（尚未完成校验，不会重复排队）。|↻ Backup snapshots: a snapshot is already queued or running in the background (not verified yet; will not be queued again).|↻ バックアップスナップショット：待機中または実行中です（未検証・再投入しません）。'))
+         }else if(latestFailed){
+          detailNodes.push(h('p','error wrap',t('! 备份快照：最近一次备份失败（请在「存储与灾备」排查，不会自动重复排队）：|! Backup snapshots: latest backup failed (inspect in Storage and recovery; will not auto-queue again): |! バックアップスナップショット：直近のバックアップが失敗しました（「ストレージと復旧」で確認してください・自動再投入は行いません）：')+String(latestFailed.error||t('校验或备份失败|Backup or verification failed|バックアップまたは検証に失敗'))))
+         }else if(needQueue&&pendingSync.firstBackupError){
+          detailNodes.push(h('p','error wrap',t('! 备份快照：当前尚无快照记录，且此前首份备份排队失败：|! Backup snapshots: no snapshots exist yet and queueing the first backup previously failed: |! バックアップスナップショット：スナップショットはまだなく、前回の初回キュー投入に失敗しています：')+pendingSync.firstBackupError))
+         }else if(emptySnaps){
+          detailNodes.push(hint('备份快照：当前尚无快照记录（定期备份计划将按间隔执行）。|Backup snapshots: no snapshots yet (scheduled backups will run on schedule).|バックアップスナップショット：スナップショットはまだありません（定期設定に従い実行されます）。'))
+         }
+        }
+        const readErrs:string[]=[]
+        if(authErr)readErrs.push(t(adminPages.auth)+'：'+authErr)
+        if(bkErr)readErrs.push(t(adminPages.storage)+'（'+t('备份设置|Backup settings|バックアップ設定')+'）：'+bkErr)
+        if(needSnapCheck&&snapErr)readErrs.push(t('备份快照状态|Backup snapshot status|バックアップスナップショット状態')+'：'+snapErr+'（'+t('无法确认是否已有快照，未视为空列表且不会触发备份|Cannot confirm whether snapshots exist; not treated as empty and will not trigger backup|スナップショットの有無を確認できません。空一覧とみなさずバックアップも実行しません')+'）')
+        for(const line of readErrs)detailNodes.push(h('p','error wrap',line))
+        if(readErrs.length){
+         detailNodes.push(hint('「重新核对状态」仅读取当前配置与快照状态，不会重复提交安装或触发备份。|Re-check status only reads current settings and snapshots; it will not re-submit setup or trigger a backup.|「状態を再確認」は現在の設定とスナップショットを読み取るのみで、セットアップ再送信やバックアップ起動は行いません。'))
+        }
+        const recheckBtn=btn('重新核对状态|Re-check status|状態を再確認',()=>runSetupSyncCheck(true),'outline')
+        recheckBtn.dataset.setupSyncAct='recheck'
+        const applyBtn=(diffs.length||needQueue)?btn('重试应用向导设置|Retry applying wizard settings|ウィザード設定を再適用',async()=>{
+         stopSetupSync()
+         const remain=diffs.length?await applySettingsBatch(diffs):[]
+         if(signal?.aborted||!syncHost.isConnected)return
+         let qErr='',qQueued=false,qReady=false
+         const shouldQueueFirst=pendingSync.desiredBackup.enabled
+          &&!remain.some(x=>x.section==='backup')
+          &&(needQueue||(diffs.some(d=>d.section==='backup')&&snapOk&&!hasReady&&!hasQueued&&!latestFailed))
+         if(shouldQueueFirst){
+          const q=await queueFirstBackupIfNone()
+          if(signal?.aborted||!syncHost.isConnected)return
+          qErr=q.error||''
+          qQueued=q.queued
+          qReady=q.ready
+         }
+         if(!remain.length&&!qErr){
+          if(settingsOk&&(!needSnapCheck||(snapOk&&!latestFailed))){
+           clearPendingSetupSync()
+           toast(t(qReady
+            ?'向导设置已应用（服务器已存在可用快照）。|Wizard settings applied (a ready snapshot already exists).|ウィザード設定を適用しました（利用可能なスナップショットあり）。'
+            :qQueued
+             ?'向导设置已应用，首份备份已加入后台队列（尚未完成校验）。|Wizard settings applied and first backup queued (not completed or verified yet).|設定を適用し初回バックアップをキュー投入しました（未完了・未検証）。'
+             :'向导设置已应用。|Wizard settings applied.|ウィザード設定を適用しました。'))
+          }else{
+           toast(t('已应用已确认的待生效设置；其余配置或快照状态仍待核实，已保留提示。|Applied confirmed settings; remaining configuration or snapshot status still needs verification, so this notice is kept.|確認済みの設定を適用しました。残りの設定またはスナップショット状態の確認が必要なため通知を保持しています。'))
+          }
+         }else{
+          toast(remain[0]?.error||qErr,true)
+         }
+         if(signal?.aborted||!syncHost.isConnected)return
+         lastAlertsSig=''
+         await refresh()
+        },'primary'):null
+        const actionRow=row(
+         applyBtn,
+         recheckBtn,
+         latestFailed?link('前往存储与灾备排查|Inspect in Storage and recovery|ストレージと復旧で確認','admin/storage','outline'):null,
+         btn('不再提示|Dismiss|今後表示しない',()=>{stopSetupSync();clearPendingSetupSync();lastAlertsSig='';dismissAlertCard(syncHost)},'outline')
+        )
+        renderSyncHost(
+         card(alertBox,...detailNodes,actionRow),
+         manualCheck,
+         hadFocus,
+         manualCheck
+          ?t(readErrs.length
+           ?'状态核对未完全成功，已保留待核实提示与已知状态。|Status re-check did not fully succeed; pending notice and known status preserved.|状態の再確認を完了できませんでした。確認待ち通知と既知の状態を保持しています。'
+           :'已重新核对服务器状态，仍有待处理项。|Server status re-checked; pending items remain.|サーバー状態を再確認しました。未処理項目が残っています。')
+          :undefined
+        )
+       }catch(err){
+        if(isStale())return
+        const errAlert=h('p','error snapAlert wrap',t('! 暂未能核对安装向导待生效状态（已保留待核实提示，不会自动清除）：|! Could not check pending setup wizard status (pending notice preserved): |! セットアップウィザードの未適用状態を確認できませんでした（確認待ち通知は保持されます）：')+message(err))
+        errAlert.role='alert'
+        const recheckBtn=btn('重新核对状态|Re-check status|状態を再確認',()=>runSetupSyncCheck(true),'outline')
+        recheckBtn.dataset.setupSyncAct='recheck'
+        renderSyncHost(
+         card(
+          errAlert,
+          hint('「重新核对状态」仅读取当前状态，不会重复提交安装或触发备份。|Re-check status only reads current status; it will not re-submit setup or trigger a backup.|「状態を再確認」は現在の状態を読み取るのみで、セットアップ再送信やバックアップ起動は行いません。'),
+          row(recheckBtn)
+         ),
+         manualCheck,
+         hadFocus,
+         manualCheck?t('状态核对失败，已保留待核实提示。|Status re-check failed; pending notice preserved.|状態の再確認に失敗しました。確認待ち通知を保持しています。'):undefined
+        )
+       }finally{
+        if(setupSyncCtrl===sCtrl)setupSyncCtrl=null
+       }
+      }
+      void runSetupSyncCheck(false)
      }
      if(troubled.length){
       const poolAlertTitle=h('p','error snapAlert wrap',t('! 存储池存在异常或不可写|! Storage pool attention required|! ストレージプールに異常または書き込み不可があります'))
