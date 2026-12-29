@@ -618,7 +618,12 @@ export function openPageVersionModal(slug:string,version:number,initialLang:Page
  dlg.classList.add('legalModal')
  dlg.dataset.customFocus='1'
  dlg.append(row(btn('关闭并返回|Close and return|閉じて戻る',()=>dlg.close(),'end primary')))
- dlg.addEventListener('close',()=>{if(trigger?.isConnected)trigger.focus({preventScroll:true})},{once:true})
+ dlg.addEventListener('close',()=>{
+  if(trigger?.isConnected){trigger.focus({preventScroll:true});return}
+  const openDialogs=document.querySelectorAll('dialog[open]')
+  const topDialog=openDialogs[openDialogs.length-1]
+  topDialog?.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
+ },{once:true})
  body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
  void api(`/pages/${slug}/versions/${version}`).then(r=>{
   if(!dlg.open)return
@@ -639,7 +644,7 @@ export function legalHistorySection(slug:string,data:Data|null,getLang:()=>PageL
  const host=div()
  details.append(summary,host)
  let loaded=false
- const loadHistory=async()=>{
+ const loadHistory=async(fromRetry=false)=>{
   if(loaded)return
   loaded=true
   host.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
@@ -649,15 +654,18 @@ export function legalHistorySection(slug:string,data:Data|null,getLang:()=>PageL
    const items:Data[]=Array.isArray(res.items)?res.items:[]
    if(!items.length){
     host.replaceChildren(hint('尚无已发布历史版本（未到生效时间的计划版本与草稿不会在此显示）。|No published versions yet (unpublished drafts and future scheduled versions are hidden).|公開済みの履歴はまだありません（下書きや発効前の版は表示されません）。'))
+    if(fromRetry&&summary.isConnected)summary.focus({preventScroll:true})
     return
    }
    const listEl=h('div','stack legalHistoryList')
+   let firstViewBtn:HTMLButtonElement|null=null
    for(const item of items){
     const v=Number(item.version||0)
     const isCur=item.isCurrent===true
     const eff=item.effectiveAt?formatLocalTime(item.effectiveAt,getLang()):''
     const viewBtn=btn('查看此版本|View version|この版を見る',()=>{openPageVersionModal(slug,v,getLang(),viewBtn)},'outline')
     viewBtn.setAttribute('aria-haspopup','dialog')
+    if(!firstViewBtn)firstViewBtn=viewBtn
     listEl.append(h('div','row legalHistoryItem',
      h('strong','',`v${v}`),
      isCur?h('span','stateTag',t('当前生效|Current|現行')):'',
@@ -666,13 +674,18 @@ export function legalHistorySection(slug:string,data:Data|null,getLang:()=>PageL
     ))
    }
    host.replaceChildren(listEl)
+   if(fromRetry&&firstViewBtn?.isConnected)firstViewBtn.focus({preventScroll:true})
   }catch(e){
    if(signal?.aborted)return
    loaded=false
-   host.replaceChildren(h('p','error wrap',message(e)),btn('重试|Retry|再試行',()=>{void loadHistory()},'outline'))
+   const errEl=h('p','error wrap',message(e))
+   errEl.role='alert'
+   const retryBtn=btn('重试|Retry|再試行',()=>{void loadHistory(true)},'outline')
+   host.replaceChildren(errEl,retryBtn)
+   if(fromRetry&&retryBtn.isConnected)retryBtn.focus({preventScroll:true})
   }
  }
- details.addEventListener('toggle',()=>{if(details.open)void loadHistory()})
+ details.addEventListener('toggle',()=>{if(details.open)void loadHistory(false)})
  return details
 }
 export interface LegalModalInfo{
@@ -743,8 +756,11 @@ export function openLegalModal(
  dlg.dataset.customFocus='1'
  dlg.append(row(btn('关闭并返回|Close and return|閉じて戻る',()=>dlg.close(),'end primary')))
  dlg.addEventListener('close',()=>{
-  if(opts?.onClose)opts.onClose()
-  else if(trigger?.isConnected)trigger.focus({preventScroll:true})
+  if(opts?.onClose){opts.onClose();return}
+  if(trigger?.isConnected){trigger.focus({preventScroll:true});return}
+  const openDialogs=document.querySelectorAll('dialog[open]')
+  const topDialog=openDialogs[openDialogs.length-1]
+  topDialog?.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
  },{once:true})
  body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
  void api('/pages/'+slug).then(r=>{

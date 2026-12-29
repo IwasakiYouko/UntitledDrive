@@ -146,6 +146,8 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  await verified('email','/email/send',{email:email.value,purpose:code?'login':'reset',lang:lang()})
  startSendCooldown()
  toast(t('如果该邮箱已绑定账号并通过验证，您将收到一封验证码邮件。|If this email is verified on an account, a verification code has been sent.|このメールアドレスが認証済みアカウントに登録されている場合、確認コードを送信しました。'))
+ const codeEl=box.querySelector<HTMLInputElement>('input[name="code"]')
+ if(codeEl?.isConnected)codeEl.focus({preventScroll:true})
  })
  const finish=async(data:Data)=>{
  if(data?.challengeId){
@@ -172,6 +174,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
     queueMicrotask(()=>toast(t(warn),rem<3))
    }
   },field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',codeInput,true)),btn(back,()=>state.refresh()))
+  codeInput.focus({preventScroll:true})
  }else await success()
  }
  if(name===login){
@@ -435,14 +438,20 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
    return
   }
   if(reset){
+   const hEl=title('密码已重设，所有设备已退出，请重新登录|Password reset — all devices signed out|パスワードを再設定しました（全端末からログアウト）')
+   hEl.tabIndex=-1
    box.replaceChildren(
-    title('密码已重设，所有设备已退出，请重新登录|Password reset — all devices signed out|パスワードを再設定しました（全端末からログアウト）'),
+    hEl,
     hint('您的密码已更新，全部已登录设备均已安全退出，请使用新密码重新登录。|Your password has been updated and all signed-in devices have been logged out. Please sign in again with your new password.|パスワードを更新し、ログイン中の全端末からログアウトしました。新しいパスワードで再度ログインしてください。'),
     link(login,'login','primary')
    )
+   hEl.focus({preventScroll:true})
    return
   }
-  box.replaceChildren(title(r.status==='pending'?'等待管理员审核|Pending approval|承認待ち':done),link(login,'login'))
+  const doneHeading=title(r.status==='pending'?'等待管理员审核|Pending approval|承認待ち':done)
+  doneHeading.tabIndex=-1
+  box.replaceChildren(doneHeading,link(login,'login'))
+  doneHeading.focus({preventScroll:true})
  }catch(e){
   if(register&&e instanceof ApiError&&e.status===409&&e.code==='terms_updated'){
    const curVer=parseTermsVersion(e.data?.currentTermsVersion)
@@ -464,8 +473,9 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   syncSubmitDescribedBy()
   authForm.addEventListener('input',()=>{formTouched=true},{once:true})
  }
- const mountFormBody=()=>{
-  const kids:Child[]=[title(name),authForm]
+ const mountFormBody=(focusHeading=false)=>{
+  const headingEl=title(name)
+  const kids:Child[]=[headingEl,authForm]
   if(register){
    const availProviders=Array.isArray(state.site.providers)?state.site.providers:[]
    const inWeChat=/micromessenger/i.test(navigator.userAgent)
@@ -491,9 +501,10 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   }
   kids.push(link(back,'login'))
   box.replaceChildren(...kids.filter((k):k is Node|string=>!!k))
+  if(focusHeading){headingEl.tabIndex=-1;headingEl.focus({preventScroll:true})}
  }
  if(token&&(register||reset)){
-  const checkToken=async()=>{
+  const checkToken=async(fromRetry=false)=>{
    box.replaceChildren(h('div','loading',t('正在核验链接有效性…|Checking link validity…|リンクの有効性を確認中…')))
    try{
     const info=await api((register?'/invite/':'/reset/')+id(token),'GET',undefined,signal)
@@ -518,7 +529,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
       inviteConstraintHint.hidden=false
      }
     }
-    mountFormBody()
+    mountFormBody(fromRetry)
    }catch(e){
     if(signal?.aborted)return
     if(e instanceof ApiError&&(e.status===410||e.status===404)){
@@ -528,15 +539,22 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
      const invDesc=register
       ?'此邀请链接无效、已过期、已被撤销或已用尽，请联系管理员重新获取。|This invitation link is invalid, expired, revoked, or already used. Contact an administrator for a new one.|この招待リンクは無効・期限切れ・取り消し済み、または利用上限に達しています。管理者へお問い合わせください。'
       :'重置链接已失效或已使用，请联系管理员重新签发。|This reset link has expired or was already used. Contact an administrator for a new one.|このリセットリンクは期限切れまたは使用済みです。管理者に再発行をご依頼ください。'
-     box.replaceChildren(title(invTitle),hint(invDesc),link(login,'login','primary'))
+     const invHeading=title(invTitle)
+     invHeading.tabIndex=-1
+     box.replaceChildren(invHeading,hint(invDesc),link(login,'login','primary'))
+     invHeading.focus({preventScroll:true})
      return
     }
-    box.replaceChildren(h('div','error',message(e)),row(btn('重试|Retry|再試行',()=>void checkToken(),'primary'),link(login,'login','outline')))
+    const errEl=h('div','error',message(e))
+    errEl.role='alert'
+    const retryBtn=btn('重试|Retry|再試行',()=>void checkToken(true),'primary')
+    box.replaceChildren(errEl,row(retryBtn,link(login,'login','outline')))
+    if(fromRetry)retryBtn.focus({preventScroll:true})
    }
   }
-  void checkToken()
+  void checkToken(false)
  }else{
-  mountFormBody()
+  mountFormBody(false)
  }
  }
  return guest(box)
@@ -553,8 +571,11 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
    info=await api('/auth/pending','GET',undefined,signal)
   }catch(e){
    if(signal?.aborted)return []
+   const errTitle=title('无法继续首次登录注册|Unable to continue first-time registration|初回登録を続行できません')
+   errTitle.tabIndex=-1
+   queueMicrotask(()=>{if(errTitle.isConnected)errTitle.focus({preventScroll:true})})
    return [
-    title('无法继续首次登录注册|Unable to continue first-time registration|初回登録を続行できません'),
+    errTitle,
     hint(message(e)),
     row(link(login,'login','primary'))
    ]
@@ -745,11 +766,14 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
    try{
     const r=await verified('register','/auth/complete',v)
     if(r?.status==='pending'){
+     const pendHeading=title('等待管理员审核|Pending approval|承認待ち')
+     pendHeading.tabIndex=-1
      box.replaceChildren(
-      title('等待管理员审核|Pending approval|承認待ち'),
+      pendHeading,
       hint('您的新账号已创建并关联该快捷登录方式，正在等待管理员审核通过；审核通过后即可直接登录。|Your account has been created and linked, and is awaiting administrator approval. Once approved, sign in again with this provider.|アカウントが作成・連携され、管理者の承認待ちです。承認後に外部ログインでご利用いただけます。'),
       link(login,'login','primary')
      )
+     pendHeading.focus({preventScroll:true})
      return
     }
     await success()
