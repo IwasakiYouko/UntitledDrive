@@ -2341,7 +2341,7 @@ export function publicView(token:string){
  let sortOrder:'asc'|'desc'='asc'
  let searchQuery=''
  const publicPrivacyNotice='访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。'
- const browse=async(parent='',nextStack?:string[],focusKind?:'heading'|'search'|'sort'|'retry'):Promise<void>=>{
+ const browse=async(parent='',nextStack?:string[],focusKind?:'heading'|'search'|'sort'|'retry'|'refresh'):Promise<void>=>{
   browseCtrl?.abort()
   const ctrl=new AbortController()
   browseCtrl=ctrl
@@ -2392,6 +2392,7 @@ export function publicView(token:string){
     if(isUnavail){
      openBtn.disabled=true
      openBtn.setAttribute('aria-disabled','true')
+     openBtn.setAttribute('aria-label',`${x.name}（${t('暂时不可用|Temporarily unavailable|一時的に利用不可')}）`)
      openBtn.title=unavailHint
     }
     const unavailTag=isUnavail?h('span','stateTag bad poolTag','! '+t('暂时不可用|Temporarily unavailable|一時的に利用不可')):null
@@ -2417,6 +2418,18 @@ export function publicView(token:string){
    let folderTools:HTMLElement|null=null
    let searchInputEl:HTMLInputElement|null=null
    let sortBtnEl:HTMLButtonElement|null=null
+   const hasUnavailable=all.some(y=>y.kind==='file'&&y.unavailable===true)
+   const allUnavailable=all.length>0&&all.every(y=>y.kind==='file'&&y.unavailable===true)
+   const pubUnavailNotice=hasUnavailable?(()=>{
+    const noticeText=r.file.kind==='file'
+     ?'! 该文件当前暂时不可用，暂不能打开、预览或下载；请稍后刷新状态或联系分享者。|! This file is temporarily unavailable and cannot be opened, previewed, or downloaded. Refresh status later or contact the sharer.|! このファイルは現在一時的に利用できないため、開く・プレビュー・ダウンロードはできません。後で状態を更新するか共有元へご連絡ください。'
+     :'! 部分文件当前暂时不可用，暂不能打开、预览或下载，其他文件不受影响；请稍后刷新状态或联系分享者。|! Some files are temporarily unavailable and cannot be opened, previewed, or downloaded; other files are unaffected. Refresh status later or contact the sharer.|! 一部のファイルは現在一時的に利用できないため、開く・プレビュー・ダウンロードはできません（他のファイルには影響しません）。後で状態を更新するか共有元へご連絡ください。'
+    const refBtn=btn('刷新状态|Refresh status|状態を更新',()=>void browse(parent,[...stack],'refresh'),'outline')
+    refBtn.dataset.pubRefresh='1'
+    const n=h('div','envNotice stack',h('p','wrap',t(noticeText)),row(refBtn))
+    n.setAttribute('role','status')
+    return n
+   })():null
    if(r.file.kind==='folder'){
     const searchEl=input('q','search',searchQuery)
     searchEl.placeholder=t('搜索当前链接内文件名…|Search files in this share…|この共有内のファイル名を検索…')
@@ -2440,7 +2453,15 @@ export function publicView(token:string){
     sortBtnEl=sortBtn
     const searchBtn=btn('搜索|Search|検索',runSearch,'outline')
     const clearSearchBtn=searchQuery?btn('清空|Clear|クリア',()=>{searchQuery='';void browse(parent,[...stack],'heading')},'outline'):null
-    const zipBtn=!r.previewOnly&&!searchQuery?btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>void downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）'):null
+    const zipBtn=!r.previewOnly&&!searchQuery?(()=>{
+     const zb=btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>void downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）')
+     if(allUnavailable){
+      zb.disabled=true
+      zb.setAttribute('aria-disabled','true')
+      zb.title=t('当前文件夹内全部文件暂时不可用，无法打包下载。|All files in this folder are temporarily unavailable and cannot be downloaded as ZIP.|このフォルダ内の全ファイルが一時的に利用できないためZIPダウンロードできません。')
+     }
+     return zb
+    })():null
     folderTools=div(
      row(parent&&btn(back,goBack),sortBtn,zipBtn),
      row(searchEl,searchBtn,clearSearchBtn)
@@ -2450,9 +2471,18 @@ export function publicView(token:string){
    }
    const headingEl=h('h2','wrap',r.file.name)
    headingEl.tabIndex=-1
-   box.replaceChildren(...[headingEl,metaLine,r.note&&renderNote(String(r.note)),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),officeNotice,folderTools,...(entries.length?entries:[hint(searchQuery?'当前分享内未找到匹配文件。|No matching files in this share.|この共有内に一致するファイルはありません。':empty)]),hint(publicPrivacyNotice)].filter((x):x is Node|string=>!!x))
+   box.replaceChildren(...[headingEl,metaLine,r.note&&renderNote(String(r.note)),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),officeNotice,pubUnavailNotice,folderTools,...(entries.length?entries:[hint(searchQuery?'当前分享内未找到匹配文件。|No matching files in this share.|この共有内に一致するファイルはありません。':empty)]),hint(publicPrivacyNotice)].filter((x):x is Node|string=>!!x))
    if(focusKind==='search'&&searchInputEl?.isConnected)searchInputEl.focus({preventScroll:true})
    else if(focusKind==='sort'&&sortBtnEl?.isConnected)sortBtnEl.focus({preventScroll:true})
+   else if(focusKind==='refresh'){
+    if(hasUnavailable){
+     ;(box.querySelector<HTMLElement>('[data-pub-refresh="1"]')||headingEl).focus({preventScroll:true})
+     toast(t('已刷新状态：仍有文件暂时不可用|Status refreshed: some files are still unavailable|状態を更新しました：まだ一時的に利用できないファイルがあります'))
+    }else{
+     ;(box.querySelector<HTMLElement>('[data-pub-entry-id]:not(:disabled)')||headingEl).focus({preventScroll:true})
+     toast(t('已刷新状态：文件已恢复可用|Status refreshed: files are available again|状態を更新しました：ファイルが再び利用可能になりました'))
+    }
+   }
    else if(focusKind==='heading'||focusKind==='retry')headingEl.focus({preventScroll:true})
   }catch(e){
    if(seq!==browseSeq||ctrl.signal.aborted)return
@@ -2516,7 +2546,7 @@ export function publicView(token:string){
    const errEl=h('div','error',message(e));errEl.role='alert'
    const retryBtn=btn(retry,()=>void browse(parent,nextStack,'retry'))
    box.replaceChildren(errEl,retryBtn)
-   if(focusKind==='retry'&&retryBtn.isConnected)retryBtn.focus({preventScroll:true})
+   if((focusKind==='retry'||focusKind==='refresh')&&retryBtn.isConnected)retryBtn.focus({preventScroll:true})
   }finally{
    if(browseCtrl===ctrl)browseCtrl=null
   }

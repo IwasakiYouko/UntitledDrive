@@ -926,6 +926,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   notifySpaceAndFilesChanged()
  }
  let searchIncomplete=false
+ const unavailBanner=h('div','envNotice searchWarn')
+ unavailBanner.setAttribute('role','status')
+ unavailBanner.hidden=true
  const copyBanner=h('div','envNotice stack')
  copyBanner.setAttribute('role','status')
  copyBanner.hidden=true
@@ -957,7 +960,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  let vStart=-1,vEnd=-1,vCols=1,vGrid=false
  let scrollIntoViewFn:((idx:number)=>void)|null=null
  let renderRowsFn:((force:boolean)=>void)|null=null
- let fetchFilesFn:(()=>Promise<void>)|null=null
+ let fetchFilesFn:((fromRetry?:boolean,fromUnavailRefresh?:boolean)=>Promise<void>)|null=null
  let fetchFilterTailFn:((append:boolean)=>Promise<void>)|null=null
  const isFilterTailActive=()=>home&&Boolean(filterText)&&pageHasMore&&Boolean(pageCursor)
  const isFilterTailPending=()=>isFilterTailActive()&&(filterLoading||filterTimer!==0||(!filterChecked&&!filterErr))
@@ -1394,8 +1397,22 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }else{
     bundle.activitiesErr=true
    }
-   detailCache.set(key,bundle)
-   if(inspect&&focus&&detailKey(focus)===key)renderPane()
+   let finalKey=key
+   let unavailChanged=false
+   if(dRes.status==='fulfilled'&&x.kind==='file'){
+    const freshUnavail=dRes.value.unavailable===true
+    if(Boolean(x.unavailable)!==freshUnavail){
+     x.unavailable=freshUnavail?true:undefined
+     finalKey=detailKey(x)
+     unavailChanged=true
+    }
+   }
+   detailCache.set(finalKey,bundle)
+   if(unavailChanged){
+    draw()
+    return
+   }
+   if(inspect&&focus&&detailKey(focus)===finalKey)renderPane()
   })
  }
  const shareScopeText=(scope:'root'|'inherited')=>t(scope==='root'
@@ -1635,9 +1652,17 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }
    extraSections.push(h('section','stack detailSection',actHead,actBody))
   }
-  const targetUnavailable=!trash&&target.kind==='file'&&(enriched?.unavailable===true||target.unavailable===true)
-  const effectiveTarget=targetUnavailable&&!target.unavailable?{...target,unavailable:true}:target
-  const paneUnavailAlert=targetUnavailable?(()=>{const p=h('p','error snapAlert wrap',t(unavailDetailText));p.role='alert';return p})():null
+  const targetUnavailable=!trash&&target.kind==='file'&&(enriched?enriched.unavailable===true:target.unavailable===true)
+  const effectiveTarget=target.kind==='file'&&Boolean(target.unavailable)!==targetUnavailable?{...target,unavailable:targetUnavailable}:target
+  const paneUnavailAlert=targetUnavailable?(()=>{
+   const box=h('div','error snapAlert stack')
+   const msg=h('p','wrap',t(unavailDetailText))
+   msg.role='alert'
+   const refBtn=btn('刷新状态|Refresh status|状態を更新',()=>reloadPane(),'outline')
+   refBtn.dataset.paneFocus='unavailRefresh'
+   box.append(msg,row(refBtn))
+   return box
+  })():null
   pane.replaceChildren(
    row(title(detail),btn('×',()=>closeInspector(),'end icon',closeText)),
    h('div','sample',icon(target)),
@@ -2031,8 +2056,22 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const rowsBelow=totalRows-Math.ceil((viewTop+viewH)/rowStride)
   if(rowsBelow<=(grid?5:20))void loadMorePageFn?.()
  }
+ function syncUnavailBanner(){
+  const hasUnavail=!trash&&(items.some(isUnavailFile)||filterExtra.some(isUnavailFile))
+  if(!hasUnavail){
+   if(!unavailBanner.hidden){unavailBanner.hidden=true;unavailBanner.replaceChildren()}
+   return
+  }
+  unavailBanner.hidden=false
+  if(unavailBanner.childElementCount>0)return
+  const msg=h('span','wrap',t('! 部分文件当前暂时不可用，无法打开、预览或下载；其他文件及改名、移动、删除不受影响。存储恢复后请点击刷新状态。|! Some files are temporarily unavailable and cannot be opened, previewed, or downloaded; other files and rename, move, or delete actions remain available. Click Refresh status after storage recovers.|! 一部のファイルは現在一時的に利用できないため、開く・プレビュー・ダウンロードはできません（他のファイルや名前変更・移動・削除には影響しません）。ストレージ復旧後に「状態を更新」を押してください。'))
+  const refBtn=btn('刷新状态|Refresh status|状態を更新',()=>void fetchFilesFn?.(false,true),'outline')
+  refBtn.dataset.unavailRefresh='1'
+  unavailBanner.replaceChildren(msg,refBtn)
+ }
  function draw(){
  const target=focus,selecting=isSelecting()
+ syncUnavailBanner()
  pane.classList.toggle('selecting',selecting)
  renderPane()
  area.classList.toggle('selecting',selecting)
@@ -2505,7 +2544,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
  }
  loadMorePageFn=loadMorePage
- const fetchFiles=async(fromRetry=false)=>{
+ const fetchFiles=async(fromRetry=false,fromUnavailRefresh=false)=>{
   if(signal.aborted)return
   const gen=++listGen
   cancelRefreshTimers()
@@ -2530,13 +2569,21 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const applied=await applyListing(r,false,ctrl.signal,gen)
    if(!applied||signal.aborted||ctrl.signal.aborted||gen!==listGen)return
    mountedOnce=true
-   area.replaceChildren(toolbar,readonlyBanner,copyBanner,incompleteBanner,staleNoticeBar,tools,live,table,pagerBar,status,footer())
+   area.replaceChildren(toolbar,readonlyBanner,unavailBanner,copyBanner,incompleteBanner,staleNoticeBar,tools,live,table,pagerBar,status,footer())
    renderVirtualRows(true)
    renderPager()
    let wantFocus=''
    try{wantFocus=sessionStorage.getItem('drive.focusFile')||'';if(wantFocus)sessionStorage.removeItem('drive.focusFile')}catch{}
    if(!wantFocus&&refocusEl&&refocusEl.isConnected)refocusEl.focus({preventScroll:true})
-   else if(!wantFocus&&fromRetry){
+   else if(!wantFocus&&fromUnavailRefresh){
+    if(!unavailBanner.hidden){
+     unavailBanner.querySelector<HTMLElement>('[data-unavail-refresh="1"]')?.focus({preventScroll:true})
+     announce(t('已刷新状态：仍有部分文件暂时不可用|Status refreshed: some files are still unavailable|状態を更新しました：まだ一時的に利用できないファイルがあります'))
+    }else{
+     ;(table.querySelector<HTMLElement>('.entry .filename')||filter)?.focus({preventScroll:true})
+     announce(t('已刷新状态：文件已恢复可用|Status refreshed: files are available again|状態を更新しました：ファイルが再び利用可能になりました'))
+    }
+   }else if(!wantFocus&&fromRetry){
     ;(table.querySelector<HTMLElement>('.entry .filename')||toolbar.querySelector<HTMLElement>('button:not(:disabled),a,input,select'))?.focus({preventScroll:true})
    }
    if(wantFocus){
@@ -2594,7 +2641,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const errEl=h('div','error',message(e));errEl.role='alert'
    const retryBtn=btn(retry,()=>void fetchFiles(true))
    area.replaceChildren(errEl,row(retryBtn,...navFallback))
-   if(fromRetry&&retryBtn.isConnected)retryBtn.focus({preventScroll:true})
+   if((fromRetry||fromUnavailRefresh)&&retryBtn.isConnected)retryBtn.focus({preventScroll:true})
   }finally{
    if(!settledPreAcks)flushAckEntries(preFetchAcks,false)
    if(fetchCtrl===ctrl){
