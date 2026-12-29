@@ -76,37 +76,17 @@ function showRecoveryCodesModal(codes:string[],mode:'enable'|'regenerate',onDone
   setTimeout(()=>URL.revokeObjectURL(url),30000)
   toast(t('已开始下载恢复码文件，请妥善离线保管。|Recovery codes download started. Store the file safely offline.|復旧コードのダウンロードを開始しました。安全なオフライン環境に保管してください。'))
  }
- const printCodes=()=>{
-  if(!plainText)return
-  if(typeof window.print!=='function'){
-   toast(t('当前环境不支持直接打印，请使用「下载 .txt」或「复制全部恢复码」保存。|Direct printing is not supported here. Use Download .txt or Copy all codes instead.|この環境では直接印刷に対応していません。「テキスト保存」または「すべてコピー」をご利用ください。'),true)
-   return
-  }
-  const root=document.documentElement
-  const clearPrint=()=>root.classList.remove('printingRecovery')
-  root.classList.add('printingRecovery')
-  window.addEventListener('afterprint',clearPrint,{once:true})
-  try{
-   window.print()
-  }catch{
-   clearPrint()
-   toast(t('未能打开打印对话框，请使用「下载 .txt」或「复制全部恢复码」保存。|Could not open the print dialog. Use Download .txt or Copy all codes instead.|印刷ダイアログを開けませんでした。「テキスト保存」または「すべてコピー」をご利用ください。'),true)
-  }
- }
  let m:HTMLDialogElement
  const copyCodesBtn:HTMLButtonElement=btn('复制全部恢复码|Copy all codes|すべてコピー',()=>copyStrict(plainText,'已复制恢复码|Recovery codes copied|復旧コードをコピーしました',false,()=>{if(m.open&&copyCodesBtn.isConnected)copyCodesBtn.focus({preventScroll:true})}),'outline')
  const actions=row(
   copyCodesBtn,
   btn('下载 .txt|Download .txt|テキスト保存',saveTxt,'outline'),
-  btn('打印|Print|印刷',printCodes,'outline'),
   btn('我已妥善保存，关闭|I have saved them, close|保存しました（閉じる）',()=>m.close(),'primary')
  )
  actions.classList.add('totpActions')
  m=modal(mode==='regenerate'?'新的一次性恢复码|New recovery codes|新しい復旧コード':'请保存一次性恢复码|Save recovery codes|復旧コードを保存',notice,listEl,actions)
- m.classList.add('recoveryDialog')
  m.dataset.customFocus='1'
  m.addEventListener('close',()=>{
-  document.documentElement.classList.remove('printingRecovery')
   for(const u of blobURLs)URL.revokeObjectURL(u)
   blobURLs.length=0
   plainText=''
