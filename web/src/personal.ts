@@ -10,7 +10,7 @@ import {
   notifyUnreadChanged, notifSync, lazyChunk, lazyMount, stopMiniPlayers, type NotifSyncMode, type Child
 } from './ui'
 
-import {password, oauth, providerName, verified} from './auth'
+import {password, attachPasswordMeter, oauth, providerName, verified} from './auth'
 export {sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin, notifSync, type NotifSyncMode}
 const session='登录设备|Sessions|セッション',security='二次验证|Two-step verification|二段階認証',reauthLabel='重新验证|Verify identity|再認証'
 let activeReauth:HTMLDialogElement|null=null
@@ -1603,6 +1603,9 @@ export function account(page:string,signal?:AbortSignal){
     row(btn('添加 / 验证邮箱|Add / verify email|メールを追加・確認',()=>{saveVerifyReturn('settings');go('verify')},'primary'))
    )
    :(()=>{
+    const newPwEl=input('newPassword','password');newPwEl.autocomplete='new-password'
+    const confirmPwEl=input('confirmPassword','password');confirmPwEl.autocomplete='new-password'
+    const meterEl=attachPasswordMeter(newPwEl,{confirmInput:confirmPwEl,getRefs:()=>[user.username,user.displayName||'',user.email||'']})
     const setPwForm:HTMLFormElement=form('设置本地密码|Set local password|ローカルパスワードを設定',async v=>{
      if(v.newPassword!==v.confirmPassword)throw Error(t('两次输入的新密码不一致|New passwords do not match|新しいパスワードが一致しません'))
      await notifSync.withSessionRotation(()=>post('/me/password',{newPassword:v.newPassword}))
@@ -1610,13 +1613,16 @@ export function account(page:string,signal?:AbortSignal){
      user.hasPassword=true
      toast(t('本地密码已设置，现在可使用邮箱和密码登录；其他登录设备已全部下线。|Local password set. You can now sign in with email and password; all other devices were signed out.|ローカルパスワードを設定しました。メールとパスワードでログインでき、他の端末はすべてログアウトしました。'))
      await refresh()
-    },field('新密码|New password|新しいパスワード',input('newPassword','password'),true),field('确认新密码|Confirm new password|新しいパスワード（確認）',input('confirmPassword','password'),true))
+    },field('新密码|New password|新しいパスワード',newPwEl,true),meterEl,field('确认新密码|Confirm new password|新しいパスワード（確認）',confirmPwEl,true))
     return div(
      hint('当前账号尚未设置本地密码。完成 10 分钟内近期身份验证后即可为账号设置密码，设置后可使用邮箱 + 密码登录，当前会话保留、其他设备会全部下线。|This account does not have a local password yet. With recent authentication (within 10 minutes), you can set a password to sign in with email and password; your current session is kept and other devices are signed out.|ローカルパスワードは未設定です。10分以内の本人確認が有効な状態でパスワードを設定するとメール＋パスワードでログイン可能になり、現在のセッション以外はログアウトされます。'),
      setPwForm
     )
    })())
   :(()=>{
+   const newPwEl=input('newPassword','password');newPwEl.autocomplete='new-password'
+   const confirmPwEl=input('confirmPassword','password');confirmPwEl.autocomplete='new-password'
+   const meterEl=attachPasswordMeter(newPwEl,{confirmInput:confirmPwEl,getRefs:()=>[user.username,user.displayName||'',user.email||'']})
    const pwForm:HTMLFormElement=form('修改密码|Change password|パスワード変更',async v=>{
     if(v.newPassword!==v.confirmPassword)throw Error(t('两次输入的新密码不一致|New passwords do not match|新しいパスワードが一致しません'))
     if(v.newPassword===v.password)throw Error(t('新密码不能与当前密码相同|New password must differ from current password|新しいパスワードは現在のパスワードと異なるものを指定してください'))
@@ -1624,7 +1630,7 @@ export function account(page:string,signal?:AbortSignal){
     pwForm.reset()
     toast(t('密码已修改，当前会话已刷新并保留，其他登录设备已全部下线。|Password changed. Your current session was refreshed and kept; all other devices were signed out.|パスワードを変更しました。現在のセッションは更新して維持され、他の端末はすべてログアウトしました。'))
     await refresh()
-   },password(),field('新密码|New password|新しいパスワード',input('newPassword','password'),true),field('确认新密码|Confirm new password|新しいパスワード（確認）',input('confirmPassword','password'),true))
+   },password(),field('新密码|New password|新しいパスワード',newPwEl,true),meterEl,field('确认新密码|Confirm new password|新しいパスワード（確認）',confirmPwEl,true))
    return div(
     hint('修改密码后，当前会话将换发新凭证并保持登录，其他设备的会话会全部下线。|Changing your password rotates your current session and signs out all other devices.|パスワード変更後、現在のセッションは新しい認証情報で維持され、他の端末はすべてログアウトします。'),
     pwForm

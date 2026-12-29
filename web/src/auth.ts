@@ -11,6 +11,76 @@ import {
 
 const login='登录|Sign in|ログイン',reg='注册|Register|登録',forgot='忘记密码|Forgot password|パスワードを忘れた',otp='验证码登录|Email sign-in|コードでログイン'
 let authConsentSeq=0
+const commonWeakPwSet=new Set([
+ 'password12','password123','password1234','password12345','password123456','passw0rd12','passw0rd123','p@ssw0rd12','p@ssw0rd123',
+ '1234567890','12345678901','123456789012','0123456789','9876543210','qwertyuiop','qwerty1234','qwerty12345','qwerty123456',
+ '1q2w3e4r5t','1qaz2wsx3edc','zaq12wsx3edc','admin12345','admin123456','welcome123','welcome1234','letmein123',
+ 'iloveyou12','iloveyou123','iloveyou1234','changeme12','changeme123','abc1234567','abcd123456','untitleddrive','clouddrive'
+])
+const commonWeakPwRe=/^(?:password|passw0rd|p@ssw0rd|admin|qwerty|letmein|welcome|iloveyou|changeme|abc)[0-9!@#$%^&*._-]*$|^.?1234567890*$/i
+function isUniformOrSeq(pw:string):boolean{
+ const chars=Array.from(pw)
+ if(chars.length<2)return true
+ let same=true,asc=true,desc=true
+ for(let i=1;i<chars.length;i++){
+  const a=chars[i-1].codePointAt(0)||0,b=chars[i].codePointAt(0)||0
+  if(chars[i]!==chars[0])same=false
+  if(b!==a+1)asc=false
+  if(b!==a-1)desc=false
+ }
+ return same||asc||desc
+}
+export function checkPasswordPolicy(pw:string,refs:string[]=[],confirm?:string){
+ const chars=Array.from(pw)
+ const len=chars.length
+ const lenOk=len>=10&&len<=128
+ const norm=pw.trim().toLowerCase()
+ const blockedRefs=new Set<string>()
+ for(const raw of refs){
+  const s=String(raw||'').trim().toLowerCase()
+  if(!s)continue
+  blockedRefs.add(s)
+  const at=s.indexOf('@')
+  if(at>=4)blockedRefs.add(s.slice(0,at))
+ }
+ const notSame=!pw||(!blockedRefs.has(pw.toLowerCase())&&!blockedRefs.has(norm))
+ const notWeak=Boolean(pw)&&!commonWeakPwSet.has(norm)&&!isUniformOrSeq(norm)&&!commonWeakPwRe.test(norm)
+ const matchOk=confirm===undefined?true:(Boolean(pw)&&pw===confirm)
+ let score=0
+ if(len>=10&&notWeak&&notSame){
+  score=1+Number(len>=14)+Number(len>=18||(/[^a-zA-Z0-9]/.test(pw)&&/[0-9]/.test(pw)))+Number(len>=20||(/[a-z]/.test(pw)&&/[A-Z]/.test(pw)&&/[0-9]/.test(pw)&&/[^a-zA-Z0-9]/.test(pw)))
+  if(score>4)score=4
+ }
+ return {len,lenOk,notSame,notWeak,matchOk,score}
+}
+export function attachPasswordMeter(pwInput:HTMLInputElement,opts:{confirmInput?:HTMLInputElement;getRefs:()=>string[];watchInputs?:HTMLInputElement[]}){
+ const meter=h('meter');meter.min=0;meter.max=4;meter.low=2;meter.high=3;meter.optimum=4
+ const scoreLabel=h('small','muted')
+ const rLen=h('li'),rSame=h('li'),rWeak=h('li'),rMatch=opts.confirmInput?h('li'):null
+ const listEl=h('ul','pwRules',rLen,rSame,rWeak,rMatch)
+ listEl.id='pw-rules-'+(++authConsentSeq)
+ const prevDesc=pwInput.getAttribute('aria-describedby')
+ pwInput.setAttribute('aria-describedby',prevDesc?prevDesc+' '+listEl.id:listEl.id)
+ pwInput.minLength=10;pwInput.maxLength=128
+ if(opts.confirmInput){opts.confirmInput.minLength=10;opts.confirmInput.maxLength=128}
+ const strengthNames=['未输入|Not entered|未入力','弱|Weak|弱い','一般|Fair|普通','较强|Good|良好','强|Strong|強い']
+ const sync=()=>{
+  const pw=pwInput.value
+  const chk=checkPasswordPolicy(pw,opts.getRefs(),opts.confirmInput?opts.confirmInput.value:undefined)
+  meter.value=chk.score
+  const sIdx=pw?Math.max(1,chk.score):0
+  scoreLabel.textContent=`${t('密码强度|Strength|強度')}：${t(strengthNames[sIdx])}（${chk.len}/128）`
+  const mark=(li:HTMLElement,ok:boolean,txt:string)=>{li.className=ok?'ok':'';li.textContent=(ok?'✓ ':'○ ')+t(txt)}
+  mark(rLen,chk.lenOk,'长度 10–128 个字符（不强制字符种类组合）|10–128 characters (no forced character mix)|10〜128文字（文字種の組み合わせは必須ではありません）')
+  mark(rSame,Boolean(pw)&&chk.notSame,'不与用户名、显示名称或邮箱相同|Different from username, display name, and email|ユーザー名・表示名・メールと異なること')
+  mark(rWeak,chk.notWeak,'不使用常见弱密码或纯连续/重复字符|Not a common weak, repeated, or sequential password|一般的な弱いパスワード・連続/同一文字ではないこと')
+  if(rMatch)mark(rMatch,chk.matchOk,'两次输入的密码一致|Confirmation matches password|確認用パスワードが一致')
+ }
+ const watched=[pwInput,...(opts.confirmInput?[opts.confirmInput]:[]),...(opts.watchInputs||[])]
+ for(const el of watched)el.addEventListener('input',sync)
+ sync()
+ return h('div','stack',row(meter,scoreLabel),listEl)
+}
 export function password(name='password'){
  const e=input(name,'password');e.required=true
  const toggle=btn('◉',()=>{e.type=e.type==='password'?'text':'password';toggle.setAttribute('aria-pressed',String(e.type==='text'))},'icon','显示或隐藏密码|Show or hide password|表示切替')
@@ -269,10 +339,20 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
    renderTermsState(false)
   }).catch(()=>{})
  }
+ const pwField=(reset||register)?password():null
+ const pwInputEl=pwField?pwField.querySelector<HTMLInputElement>('input[name="password"]'):null
+ if(pwInputEl)pwInputEl.autocomplete='new-password'
+ const confirmInputEl=(reset||register)?input('confirmPassword','password'):null
+ if(confirmInputEl)confirmInputEl.autocomplete='new-password'
+ const pwMeterBox=pwInputEl?attachPasswordMeter(pwInputEl,{
+  confirmInput:confirmInputEl||undefined,
+  getRefs:()=>[user.value,email.value,state.user?.username||'',state.user?.displayName||'',state.user?.email||''],
+  watchInputs:[user,email]
+ }):null
  const authForm=form(reset?'重置密码|Reset password|再設定':name,async v=>{
  if(code)return finish(await post('/login/code',v))
- if(reset){
-  if(v.password!==v.confirmPassword)throw Error(t('两次输入的新密码不一致|New passwords do not match|新しいパスワードが一致しません'))
+ if(reset||register){
+  if(v.password!==v.confirmPassword)throw Error(t('两次输入的密码不一致|Passwords do not match|パスワードが一致しません'))
   delete v.confirmPassword
  }
  if(token&&(register||reset))v[register?'invite':'token']=token
@@ -303,7 +383,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   }
   throw e
  }
- },register&&field(labels.username,user,true),!(reset&&token)&&field(labels.email,email,!register),!register&&!token&&row(itemField('code','text','',true),send),(reset||register)&&password(),reset&&field('确认新密码|Confirm new password|新しいパスワード（確認）',input('confirmPassword','password'),true),consentNote,upcomingNote,termsBanner)
+ },register&&field(labels.username,user,true),!(reset&&token)&&field(labels.email,email,!register),!register&&!token&&row(itemField('code','text','',true),send),pwField,pwMeterBox,confirmInputEl&&field(reset?'确认新密码|Confirm new password|新しいパスワード（確認）':'确认密码|Confirm password|パスワードの確認',confirmInputEl,true),consentNote,upcomingNote,termsBanner)
  if(register){
   submitBtn=authForm.querySelector<HTMLButtonElement>('button[type="submit"],button:not([type])')
   syncSubmitDescribedBy()

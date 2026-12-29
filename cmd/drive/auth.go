@@ -49,10 +49,7 @@ func (d *db) user(uid string) M {
 	return require(d.one("select "+userFields+" from users where id=$1", uid))
 }
 func password(p string, u M) string {
-	n := utf8.RuneCountInString(p)
-	if n < 10 || n > 128 || strings.EqualFold(p, u.s("displayName")) || strings.EqualFold(p, u.s("username")) || strings.EqualFold(p, u.s("email")) || regexp.MustCompile("(?i)^(password[0-9]*|1234567890|qwertyuiop|(.){0,1}123456789)$").MatchString(p) {
-		fail(400, "password", "请使用 10 至 128 个字符的非弱密码")
-	}
+	validatePasswordPolicy(p, u)
 	return passwordOp(p, "")
 }
 func (c *request) createManagedUserWithoutPassword(role string) M {
