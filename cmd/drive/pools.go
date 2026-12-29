@@ -10,6 +10,8 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"unicode"
+	"unicode/utf8"
 )
 
 //go:embed migrations/jobs_001.sql
@@ -214,11 +216,32 @@ func (c *request) pools(p []string) any {
 		if x.s("status") != "active" && x.s("status") != "readonly" {
 			bad()
 		}
+		if key == "default" && prevStatus != "readonly" && x.s("status") == "readonly" {
+			fail(409, "conflict", "默认存储池不可手动设为只读")
+		}
+		reason := ""
+		if m.has("reason") && m["reason"] != nil {
+			raw, ok := m["reason"].(string)
+			if !ok {
+				bad()
+			}
+			reason = strings.TrimSpace(raw)
+			if utf8.RuneCountInString(reason) > 200 || strings.IndexFunc(reason, unicode.IsControl) >= 0 {
+				bad()
+			}
+		}
 		name := nameOK(x.s("name"))
 		if prevStatus != "active" && x.s("status") == "active" {
 			c.verifyPoolActivation(key, x.s("driver"))
 		}
 		c.rows("update pools set name=$2,budget=$3,weight=$4,weight_mode=$5,status=$6 where id=$1", key, name, x.n("budget"), weight, weightMode, x.s("status"))
+		if prevStatus != x.s("status") {
+			c.auditWith("pool-status-change", key, "success", M{
+				"from":   prevStatus,
+				"to":     x.s("status"),
+				"reason": reason,
+			})
+		}
 		if prevStatus == "active" && x.s("status") != "active" {
 			poolID := key
 			c.onCommit = append(c.onCommit, func() { signalCopyPoolAbort(poolID) })

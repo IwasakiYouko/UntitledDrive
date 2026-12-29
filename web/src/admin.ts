@@ -1895,7 +1895,7 @@ function buildPoolCheckboxes(pools:Data[],selectedIds:string[],disabled:boolean)
 }
 function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknown}){
  const host=div()
- const reload=()=>{
+ const reload=(focusHeading=false)=>{
   void load(host,async()=>{
    const [rulesData,groupsData]=await Promise.all([
     api('/admin/pool-rules','GET',undefined,signal),
@@ -1908,11 +1908,12 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
    const siteHasRemote=Boolean(rulesData?.siteHasRemote===true)
    const groupsList:Data[]=Array.isArray(groupsData?.items)?groupsData.items:[]
    const userRules:Data[]=Array.isArray(rulesData?.users)?rulesData.users:[]
-   const afterMutate=async()=>{reload();if(opts?.onChanged)await opts.onChanged()}
+   const afterMutate=async()=>{reload(true);if(opts?.onChanged)await opts.onChanged()}
 
    const rulesHeading=h('h3','',t('用户组与存储池分配规则|Storage user groups & pool routing rules|保存先ユーザーグループと割り当てルール'))
    rulesHeading.tabIndex=-1
    rulesHeading.dataset.poolRulesHeading='1'
+   if(focusHeading)queueMicrotask(()=>{if(rulesHeading.isConnected&&!document.querySelector('dialog[open]'))rulesHeading.focus({preventScroll:true})})
    const introCard=card(
     row(rulesHeading,!canEdit&&h('span','stateTag unknown',t('只读查看|Read-only|閲覧のみ'))),
     hint('新上传文件的落盘优先级：用户指定 > 用户组指定 > 全站默认（以文件所有者为准，共享文件夹中由他人上传的文件同样遵循所有者规则）；档内剔除只读、不可用或容量不足的池后按权重选择（默认自动按当前可写容量）。|New uploads follow strict precedence: User rule > Group rule > Site default (evaluated by file owner, including uploads by others into shared folders). Unwritable or full pools are excluded and remaining pools in the matched tier are selected by weight (defaulting to current writable capacity).|新規アップロードは「ユーザー指定 > グループ指定 > サイト既定」の優先順（共有フォルダでも所有者基準）で保存先を選びます。書き込み不可・容量不足のプールを除き重み（既定は現在の書き込み可能容量）に応じて振り分けます。'),
@@ -3177,9 +3178,31 @@ async function editPool(p?:Data){
  }
  wmSel.onchange=syncWeightEdit
  syncWeightEdit()
+ const isDefaultActive=p.id==='default'&&p.status==='active'
+ const statusSel=isDefaultActive?null:select('status',{active:'读写|Active|有効',readonly:'只读|Read only|読み取り'},p.status)
+ const roReasonIn=input('reason','text','')
+ roReasonIn.maxLength=200
+ roReasonIn.placeholder=t('请填写设为只读的原因（例如：磁盘排查、准备迁出退池）|Enter reason for read-only mode (e.g., disk check or preparing retirement)|読み取り専用にする理由を入力（例：ディスク点検・退避準備）')
+ const roReasonField=field('设为只读的原因|Reason for read-only mode|読み取り専用の理由',roReasonIn,true)
+ const roImmediateHint=hint('设为只读将立即生效：停止新上传、副本与迁入，原有文件可读可迁出；用户仍可删除文件，但物理清理推迟至恢复读写后执行（在途已预占上传仍可完成）。|Read-only takes effect immediately: blocks new uploads, replicas, and incoming migrations while existing files remain readable and migratable out. Users can still delete files, with physical cleanup deferred until writes are restored (already-reserved uploads can finish).|読み取り専用は即時反映され、新規アップロード・複製・移行受入を停止します（既存ファイルの閲覧・移行元からの搬出は継続、物理削除は書き込み再開まで延期、予約済みアップロードは完了可能）。')
+ const syncReadonlyReason=()=>{
+  const switchingToRO=Boolean(!isDefaultActive&&p.status==='active'&&statusSel&&statusSel.value==='readonly')
+  roReasonIn.disabled=!switchingToRO
+  roReasonIn.required=switchingToRO
+  roReasonField.hidden=!switchingToRO
+  roImmediateHint.hidden=!switchingToRO
+ }
+ if(statusSel)statusSel.onchange=syncReadonlyReason
+ syncReadonlyReason()
  const savePool=async(v:Data)=>{
-  const body:Data={name:v.name,budget:v.budget,status:v.status,weightMode:wmSel.value}
+  const nextStatus=isDefaultActive?'active':String(v.status||p.status||'active')
+  const body:Data={name:v.name,budget:v.budget,status:nextStatus,weightMode:wmSel.value}
   if(wmSel.value==='manual')body.weight=Number(v.weight)
+  if(!isDefaultActive&&p.status==='active'&&nextStatus==='readonly'){
+   const reason=String(v.reason||'').trim()
+   if(!reason)throw Error(t('将非默认池设为只读时须填写原因|A reason is required when setting a pool to read-only|読み取り専用へ変更する理由を入力してください'))
+   body.reason=reason
+  }
   await patch('/admin/pools/'+id(p.id),body)
   pendingPoolFocus=String(p.id||'')
   d?.close();await refresh()
@@ -3192,7 +3215,7 @@ async function editPool(p?:Data){
    return
   }
   await savePool(v)
- },itemField('name','text',p.name,true),itemField('budget','number',p.budget),hint('预算单位为字节（本地池 0 表示不限）。预算同时扣除文件与副本已用、打包暂未释放空间与池级写入预占（上传及正在写入此池的跨所有者复制）；删除或迁出小文件不会立即释放打包空间。|Budget in bytes (0 = no limit for local pools). Budget deducts files & copies used, unreleased pack space, and pool-level write reservations (uploads and active cross-owner copies); deleting or migrating small files does not free pack space immediately.|予算はバイト単位です（ローカルプールは 0 で上限なし）。予算からはファイル・コピー使用量・パック内未解放容量・プール書き込み予約（アップロードおよび実行中の所有者間コピー）が差し引かれ、小ファイルの削除や移行では直ちに空きません。'),field(labels.weightMode,wmSel),wField,wFallbackHint,hint(poolWeightFallbackNote),field(labels.status,select('status',{active:'读写|Active|有効',readonly:'只读|Read only|読み取り'},p.status))))
+ },itemField('name','text',p.name,true),itemField('budget','number',p.budget),hint('预算单位为字节（本地池 0 表示不限）。预算同时扣除文件与副本已用、打包暂未释放空间与池级写入预占（上传及正在写入此池的跨所有者复制）；删除或迁出小文件不会立即释放打包空间。|Budget in bytes (0 = no limit for local pools). Budget deducts files & copies used, unreleased pack space, and pool-level write reservations (uploads and active cross-owner copies); deleting or migrating small files does not free pack space immediately.|予算はバイト単位です（ローカルプールは 0 で上限なし）。予算からはファイル・コピー使用量・パック内未解放容量・プール書き込み予約（アップロードおよび実行中の所有者間コピー）が差し引かれ、小ファイルの削除や移行では直ちに空きません。'),field(labels.weightMode,wmSel),wField,wFallbackHint,hint(poolWeightFallbackNote),isDefaultActive?hint('默认存储池不可手动设为只读（POOL-09 仅适用于非默认存储池）。|The default pool cannot be manually set to read-only (POOL-09 applies only to non-default pools).|既定プールは手動で読み取り専用にできません（POOL-09 は非既定プールのみ対象です）。'):field(labels.status,statusSel!),roReasonField,roImmediateHint))
  return
  }
  const box=div(),d=modal(adminPages.pools,box),draft:Data={budget:0,weightMode:'auto',weight:1,status:'active'}
@@ -3721,6 +3744,19 @@ function records(key:string){
   }
   if(res.writeProbe==='skipped_readonly'){
    notes.push(hint('写入探测已按只读池规则跳过（未创建任何测试文件）。核对哨兵、挂载身份与容量无误后，请将池切为「读写」再执行一次「检测」验证实际写入权限。|Write probe skipped because the pool is read-only (no test file written). After confirming sentinel, mount identity, and capacity, switch to Active and run Probe again to verify real write permissions.|読み取り専用のため書き込みテストは省略されました（ファイル未作成）。マーカー・マウント種別・容量を確認後、「有効」へ切り替えて再度「確認」を実行し実書き込み権限を検証してください。'))
+  }
+  if(res.sentinelOk===false||ms==='mount_lost'||ms==='mount_invalid'){
+   const mWarn=h('p','error snapAlert wrap',t('! 哨兵缺失、不符或挂载异常：系统已阻止回落写入父文件系统，请核查宿主机实际挂载与 .drive 哨兵后再重试，切勿覆盖哨兵绕过校验。|! Missing/mismatched sentinel or invalid mount: fallback writes to the parent filesystem are blocked. Verify the host mount and .drive sentinel before retrying; never overwrite the sentinel to bypass checks.|! マーカー欠落・不一致またはマウント異常：親ファイルシステムへのフォールバック書き込みを遮断しています。ホストのマウントと .drive マーカーを確認してください（マーカーの上書き回避は不可）。'))
+   mWarn.role='alert'
+   notes.push(mWarn)
+  }else if(res.effectiveStatus==='pending_auth'){
+   const aWarn=h('p','error snapAlert wrap',t('! 远端授权或证书校验失败已暂停自动连接（避免触发锁定）；请在服务端核对凭据或证书后，使用「重试远端传输」确认恢复。|! Remote authorization or certificate verification failed and automatic retries are halted to prevent lockouts. Check credentials/certificates on the server, then confirm via Retry transfers.|! リモート認証または証明書検証に失敗し自動再接続を停止しています（ロックアウト防止）。サーバーで認証情報・証明書を確認してから「転送を再試行」で再開してください。'))
+   aWarn.role='alert'
+   notes.push(aWarn)
+  }else if(res.effectiveStatus==='unavailable'){
+   const uWarn=h('p','error snapAlert wrap',t('! 当前池不可写入或不可访问（非默认池故障已隔离，其他健康存储池不受影响）；请根据上方不可用原因排查连接、配置或磁盘状态。|! This pool is currently unavailable (non-default outages are isolated so other healthy pools remain unaffected). Check the unavailable reason above to inspect connectivity, profile, or disk health.|! このプールは現在利用できません（非既定プールの障害は隔離され、他の正常なプールには影響しません）。上記の理由を確認して接続・設定・ディスク状態を点検してください。'))
+   uWarn.role='alert'
+   notes.push(uWarn)
   }
   if(res.effectiveStatus==='full'){
    notes.push(hint(res.unavailableReason==='over_budget'
@@ -5380,8 +5416,10 @@ export function admin(key:string,signal?:AbortSignal){
       })()
      }
      if(troubled.length){
+      const poolAlertTitle=h('p','error snapAlert wrap',t('! 存储池存在异常或不可写|! Storage pool attention required|! ストレージプールに異常または書き込み不可があります'))
+      poolAlertTitle.role='alert'
       banners.push(card(
-       h('strong','error',t('存储池存在异常或不可写|Storage pool attention required|ストレージプールに異常または書き込み不可があります')),
+       poolAlertTitle,
        ...troubled.map(p=>{
         const parts:string[]=[]
         const why=p.unavailableReason||p.suspendedReason||(p.effectiveStatus&&p.effectiveStatus!=='active'?p.effectiveStatus:'')

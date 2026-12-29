@@ -977,3 +977,119 @@ func TestPoolMigrateAndRetireRequireRecentReauth(t *testing.T) {
 		t.Fatal("retired pool row should be removed after 204")
 	}
 }
+
+func TestPoolFsckCrossPoolPackAndReadonlyRules(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	superCookie := seedUserSession(d, "pf-sup", "superadmin", 64<<20)
+	userCookie := seedUserSession(d, "pf-u", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	const pool2 = "pf-local2"
+	d.addPool(pool2, "Local Pool Two", 0, 1)
+
+	// 1. POOL-09: default pool cannot be manually switched to readonly via PATCH /admin/pools/default.
+	defRO := callDrive("PATCH", "/api/v1/admin/pools/default", superCookie, strings.NewReader(`{"status":"readonly","reason":"manual test"}`), jsonHdr)
+	if defRO.Code != 409 {
+		t.Fatalf("PATCH default pool to readonly expected 409 conflict, got %d %s", defRO.Code, defRO.Body.String())
+	}
+	if st := d.one("select status from pools where id='default'").s("status"); st != "active" {
+		t.Fatalf("default pool must remain active after rejected readonly PATCH, got %q", st)
+	}
+
+	// Non-default pool rejects invalid control-char reason (400), accepts valid reason (200) and audits pool-status-change.
+	badReason := callDrive("PATCH", "/api/v1/admin/pools/"+pool2, superCookie, strings.NewReader(`{"status":"readonly","reason":"bad\nline"}`), jsonHdr)
+	if badReason.Code != 400 {
+		t.Fatalf("control-char readonly reason expected 400, got %d %s", badReason.Code, badReason.Body.String())
+	}
+	okRO := callDrive("PATCH", "/api/v1/admin/pools/"+pool2, superCookie, strings.NewReader(`{"status":"readonly","reason":"planned disk inspection"}`), jsonHdr)
+	if okRO.Code != 200 {
+		t.Fatalf("non-default pool readonly PATCH expected 200, got %d %s", okRO.Code, okRO.Body.String())
+	}
+	aud := d.one("select summary->>'from' frm, summary->>'to' dst, summary->>'reason' rsn from audit where action='pool-status-change' and target=$1 order by created desc limit 1", pool2)
+	if aud == nil || aud.s("frm") != "active" || aud.s("dst") != "readonly" || aud.s("rsn") != "planned disk inspection" {
+		t.Fatalf("expected pool-status-change audit with reason, got %v", aud)
+	}
+	// Restore pool2 to active for POOL-07 checks.
+	if actRec := callDrive("PATCH", "/api/v1/admin/pools/"+pool2, superCookie, strings.NewReader(`{"status":"active"}`), jsonHdr); actRec.Code != 200 {
+		t.Fatalf("restore pool2 active expected 200, got %d %s", actRec.Code, actRec.Body.String())
+	}
+
+	// 2. POOL-07.1: single file with two small packed versions across default and pool2; both versions download intact.
+	if r := callDrive("PUT", "/api/v1/admin/pool-rules/user/pf-u", superCookie, strings.NewReader(`{"poolIds":["default"],"allowOverflow":false}`), jsonHdr); r.Code != 200 {
+		t.Fatalf("pin pf-u to default: %d %s", r.Code, r.Body.String())
+	}
+	v1Data := bytes.Repeat([]byte("V1-DEFAULT-"), 30)
+	b1, ct1 := multipartBody(t, "", "multi-ver.txt", v1Data)
+	up1 := callDrive("POST", "/api/v1/files", userCookie, b1, map[string]string{"Content-Type": ct1})
+	if up1.Code != 200 && up1.Code != 201 {
+		t.Fatalf("upload v1 expected 200/201, got %d %s", up1.Code, up1.Body.String())
+	}
+	up1J := decodeJSON(t, up1)
+	fileID := up1J.s("id")
+	v1ID := up1J.s("versionId")
+
+	if r := callDrive("PUT", "/api/v1/admin/pool-rules/user/pf-u", superCookie, strings.NewReader(fmt.Sprintf(`{"poolIds":[%q],"allowOverflow":false}`, pool2)), jsonHdr); r.Code != 200 {
+		t.Fatalf("pin pf-u to pool2: %d %s", r.Code, r.Body.String())
+	}
+	v2Data := bytes.Repeat([]byte("V2-POOLTWO-"), 30)
+	b2, ct2 := multipartBody(t, "", "multi-ver.txt", v2Data)
+	up2 := callDrive("POST", "/api/v1/files?conflict=overwrite", userCookie, b2, map[string]string{"Content-Type": ct2})
+	if up2.Code != 200 && up2.Code != 201 {
+		t.Fatalf("overwrite v2 expected 200/201, got %d %s", up2.Code, up2.Body.String())
+	}
+	v2ID := decodeJSON(t, up2).s("versionId")
+
+	v1Row := d.one("select v.blob,b.pool from versions v join blobs b on b.id=v.blob where v.id=$1", v1ID)
+	v2Row := d.one("select v.blob,b.pool from versions v join blobs b on b.id=v.blob where v.id=$1", v2ID)
+	if v1Row.s("pool") != "default" || v2Row.s("pool") != pool2 {
+		t.Fatalf("expected versions on distinct pools (default & %s), got v1=%v v2=%v", pool2, v1Row, v2Row)
+	}
+	dl1 := callDrive("GET", "/api/v1/files/"+fileID+"/download?versionId="+v1ID, userCookie, nil, nil)
+	dl2 := callDrive("GET", "/api/v1/files/"+fileID+"/download?versionId="+v2ID, userCookie, nil, nil)
+	if dl1.Code != 200 || !bytes.Equal(dl1.Body.Bytes(), v1Data) {
+		t.Fatalf("v1 cross-pool download mismatch: code=%d len=%d", dl1.Code, dl1.Body.Len())
+	}
+	if dl2.Code != 200 || !bytes.Equal(dl2.Body.Bytes(), v2Data) {
+		t.Fatalf("v2 cross-pool download mismatch: code=%d len=%d", dl2.Code, dl2.Body.Len())
+	}
+
+	// Both packed entries exist on their own pools and healthy fsck passes with 0 failures.
+	pe1 := d.one("select pack,start_pos,length,crc from pack_entries where pool='default' and blob=$1", v1Row.s("blob"))
+	pe2 := d.one("select pack,start_pos,length,crc from pack_entries where pool=$1 and blob=$2", pool2, v2Row.s("blob"))
+	if pe1 == nil || pe2 == nil {
+		t.Fatalf("expected both small versions packed on their own pools: pe1=%v pe2=%v", pe1, pe2)
+	}
+	if rep := d.runFsckReport(""); rep.failed != 0 || rep.packViolations != 0 || rep.checked < 2 {
+		t.Fatalf("healthy dual-pool fsck expected 0 failures, got %+v", rep)
+	}
+
+	// 3. POOL-07.2(a): cross-pool pack entry (pe.pool <> packs.pool) must be detected by fsck (both full & --pool).
+	d.rows("insert into pack_entries(pool,blob,pack,start_pos,length,crc) values($1,$2,$3,$4,$5,$6)",
+		pool2, v1Row.s("blob"), pe1.s("pack"), int64(9999), int64(10), int64(0))
+	if rep := d.runFsckReport(pool2); rep.packViolations == 0 || rep.failed == 0 {
+		t.Fatalf("fsck --pool=%s must detect cross-pool pack entry, got %+v", pool2, rep)
+	}
+	if p, ok := catchProblem(func() { d.runFsck("") }); !ok || p.status != 503 || p.code != "fsck" {
+		t.Fatalf("runFsck on cross-pool pack expected 503 fsck, got ok=%v p=%+v", ok, p)
+	}
+	d.rows("delete from pack_entries where pool=$1 and blob=$2", pool2, v1Row.s("blob"))
+
+	// 4. POOL-07.2(b): same-pool pack entry pointing to a blob living exclusively on another pool must be detected.
+	d.rows("insert into pack_entries(pool,blob,pack,start_pos,length,crc) values('default',$1,$2,$3,$4,$5)",
+		v2Row.s("blob"), pe1.s("pack"), int64(100), int64(10), int64(0))
+	if rep := d.runFsckReport("default"); rep.packViolations != 1 || rep.failed != 1 {
+		t.Fatalf("fsck must detect exactly 1 cross-pool pack_entries ref, got %+v", rep)
+	}
+	d.rows("delete from pack_entries where pool='default' and blob=$1", v2Row.s("blob"))
+
+	// 5. POOL-07.2(c): out-of-bounds pack offset (start_pos + header + length > packs.bytes) must be detected.
+	origBytes := d.one("select bytes from packs where id=$1", pe2.s("pack")).n("bytes")
+	d.rows("update packs set bytes=$2 where id=$1", pe2.s("pack"), pe2.n("start_pos")+10)
+	if rep := d.runFsckReport(pool2); rep.packViolations == 0 || rep.failed == 0 {
+		t.Fatalf("fsck must detect out-of-bounds pack offset, got %+v", rep)
+	}
+	d.rows("update packs set bytes=$2 where id=$1", pe2.s("pack"), origBytes)
+	if rep := d.runFsckReport(""); rep.failed != 0 || rep.packViolations != 0 {
+		t.Fatalf("fsck after restoring pack metadata expected 0 failures, got %+v", rep)
+	}
+}

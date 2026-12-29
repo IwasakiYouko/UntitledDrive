@@ -38,6 +38,7 @@ func (d *db) checkFsckPool(pid, driver string) (ok bool) {
 type fsckSummary struct {
 	checked        int
 	failed         int
+	packViolations int
 	localOK        int
 	cacheSynced    int
 	cachePending   int
@@ -91,7 +92,41 @@ func (d *db) runFsckReport(pool string) fsckSummary {
 			out.localOK++
 		}
 	}
+	for _, row := range d.rows(`select pe.pool entry_pool,pk.pool pack_pool,pe.pack,pe.blob
+		from pack_entries pe join packs pk on pk.id=pe.pack
+		where pe.pool<>pk.pool and ($1='' or pe.pool=$1 or pk.pool=$1)
+		order by pe.pack,pe.pool,pe.blob`, pool) {
+		out.packViolations++
+		out.failed++
+		fmt.Println("cross_pool_pack", row.s("pack"), row.s("pack_pool"), row.s("entry_pool"), row.s("blob"))
+	}
+	for _, row := range d.rows(`select pe.pool entry_pool,pe.pack,pe.blob
+		from pack_entries pe
+		where ($1='' or pe.pool=$1)
+		  and not exists(select 1 from blobs b where b.id=pe.blob and b.pool=pe.pool)
+		  and not exists(select 1 from replicas r where r.blob=pe.blob and r.pool=pe.pool)
+		  and not exists(select 1 from garbage g where g.object=pe.blob and g.pool=pe.pool)
+		  and not exists(select 1 from packed_staging ps where ps.blob=pe.blob and ps.pool=pe.pool)
+		  and (exists(select 1 from blobs b2 where b2.id=pe.blob and b2.pool<>pe.pool)
+		    or exists(select 1 from replicas r2 where r2.blob=pe.blob and r2.pool<>pe.pool))
+		order by pe.pool,pe.pack,pe.blob`, pool) {
+		out.packViolations++
+		out.failed++
+		fmt.Println("cross_pool_pack_ref", row.s("entry_pool"), row.s("pack"), row.s("blob"))
+	}
+	for _, row := range d.rows(`select pe.pool,pe.pack,pe.blob
+		from pack_entries pe join packs pk on pk.id=pe.pack
+		where pe.pool=pk.pool and ($1='' or pe.pool=$1)
+		  and (pe.start_pos<0 or pe.length<0 or pe.start_pos+$2+pe.length>pk.bytes)
+		order by pe.pool,pe.pack,pe.start_pos`, pool, int64(packHeaderSize)) {
+		out.packViolations++
+		out.failed++
+		fmt.Println("pack_bounds", row.s("pool"), row.s("pack"), row.s("blob"))
+	}
 	fmt.Println("checked", out.checked, "failed", out.failed)
+	if out.packViolations > 0 {
+		fmt.Println("pack_violations", out.packViolations)
+	}
 	if out.hasRemote {
 		fmt.Printf("scope local=%d local_cache_only=%d local_cache_unconfirmed_remote=%d remote_readback=%d\n",
 			out.localOK, out.cacheSynced, out.cachePending, out.remoteReadback)
