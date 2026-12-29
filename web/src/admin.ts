@@ -3413,8 +3413,22 @@ function records(key:string){
  const rows:Data[]=(key==='pools'||key==='links')?(Array.isArray(payload?.items)?payload.items:[]):await list(path)
  const activePoolJobs=poolJobs.filter(j=>(j.kind==='migrate'||j.kind==='replicate')&&!['done','cancelled'].includes(String(j.status||'')))
  const table=div(),filter=input('q','search')
- filter.placeholder=t('筛选|Filter|絞り込み')
- filter.setAttribute('aria-label',t('筛选列表|Filter list|一覧を絞り込み'))
+ filter.placeholder=t(key==='links'?'按文件名、所有者或备注搜索|Search by file, owner, or note|ファイル・所有者・メモで検索':'筛选|Filter|絞り込み')
+ filter.setAttribute('aria-label',t(key==='links'?'搜索分享链接（文件名、所有者、备注）|Search share links (file, owner, note)|共有リンクを検索（ファイル・所有者・メモ）':'筛选列表|Filter list|一覧を絞り込み'))
+ const linkStatusFilter=key==='links'?select('linkStatus',{
+  '':'全部状态|All statuses|すべての状態',
+  active:'生效中|Active|有効',
+  expired:'已过期|Expired|期限切れ',
+  exhausted:'次数用尽|Limit reached|上限到達',
+  revoked:'已撤销|Revoked|失効済み'
+ },''):null
+ if(linkStatusFilter)linkStatusFilter.setAttribute('aria-label',t('按分享链接状态筛选|Filter share links by status|共有リンクの状態で絞り込み'))
+ const adminLinkState=(r:Data):'active'|'expired'|'exhausted'|'revoked'=>{
+  if(r.revokedAt)return 'revoked'
+  if(r.expiresAt&&Date.parse(String(r.expiresAt))<=Date.now())return 'expired'
+  if(Number(r.maxDownloads||0)>0&&Number(r.downloads||0)>=Number(r.maxDownloads))return 'exhausted'
+  return 'active'
+ }
  const syncCurrentUser=()=>{
   if(key!=='users')return
   for(const el of table.children){
@@ -3430,7 +3444,11 @@ function records(key:string){
  const markCurrentUser=(uid:string)=>{activeAdminUserId=uid;syncCurrentUser()}
  function render(){
  table.replaceChildren()
- for(const r of rows.filter(x=>Object.values(x).join(' ').toLowerCase().includes(filter.value.toLowerCase()))){
+ const wantLinkStatus=linkStatusFilter?.value||''
+ for(const r of rows.filter(x=>{
+  if(wantLinkStatus&&adminLinkState(x)!==wantLinkStatus)return false
+  return Object.values(x).join(' ').toLowerCase().includes(filter.value.toLowerCase())
+ })){
  const item=path+'/'+id(r.id),bar=row(),uid=String(r.id)
  const command=(name:string,op:string,fn:Action=()=>post(item+'/'+op))=>btn(name,()=>ask(name,r.username||r.name||r.section||r.id,()=>run(fn)))
  const erase=()=>bar.append(command(remove,'',()=>del(item)))
@@ -3597,8 +3615,17 @@ function records(key:string){
  const relatedJobs=key==='pools'?activePoolJobs.filter(j=>j.source===r.id||j.target===r.id).map(j=>poolJobProgress(j,true)):[]
  const poolRetireEl=key==='pools'&&r.retire&&typeof r.retire==='object'?retireReadinessBox(r,r.retire as Data):null
  const jobBlock=key==='jobs'?(r.kind==='transcode'?transcodeJobProgress(r):r.kind==='probe'?probeJobProgress(r):r.kind==='copy'?copyJobProgress(r):poolJobProgress(r,false)):null
+ const linkHead=key==='links'?(()=>{
+  const st=adminLinkState(r)
+  const stTag=h('span','stateTag'+(st==='revoked'?' bad':st==='expired'||st==='exhausted'?' warn':''),statusName(st))
+  const ownerTxt=r.ownerName&&r.ownerUsername&&r.ownerName!==r.ownerUsername?`${r.ownerName} (@${r.ownerUsername})`:String(r.ownerName||r.ownerUsername||r.ownerId||'—')
+  return div(
+   row(h('strong','wrap',String(r.name||r.id)),stTag),
+   hint(`${t(labels.ownerName)}：${ownerTxt} · ${t('访问|Visits|アクセス')} ${Number(r.visits||0)} · ${t('本月流量|This month|今月の転送')} ${size(Number(r.bytes||0))}${r.expiresAt?' · '+t(labels.expiresAt)+' '+date(String(r.expiresAt)):''}`)
+  )
+ })():null
  const cardEl=card(
-  poolHead||(jobBlock?null:row(key==='users'&&userAvatar(r,'userAvatar'),h('strong','wrap',String(r.username||r.name||r.action||r.section||statusName(String(r.kind||''))||r.id)),hint(statusName(r.status||r.role||date(r.createdAt||r.created))),tag)),
+  poolHead||linkHead||(jobBlock?null:row(key==='users'&&userAvatar(r,'userAvatar'),h('strong','wrap',String(r.username||r.name||r.action||r.section||statusName(String(r.kind||''))||r.id)),hint(statusName(r.status||r.role||date(r.createdAt||r.created))),tag)),
   jobBlock,
   poolIdRow,
   poolMountNote,
@@ -3645,7 +3672,11 @@ function records(key:string){
   }
  }
  }
- filter.oninput=render;render();return [key==='pools'&&payload?.summary?poolSummaryCard(payload.summary):null,key==='links'&&payload?.trafficSummary?linkTrafficCard(payload.trafficSummary):null,filter,table]
+ filter.oninput=render
+ if(linkStatusFilter)linkStatusFilter.onchange=render
+ render()
+ const filterCtrl=linkStatusFilter?row(linkStatusFilter,filter):filter
+ return [key==='pools'&&payload?.summary?poolSummaryCard(payload.summary):null,key==='links'&&payload?.trafficSummary?linkTrafficCard(payload.trafficSummary):null,filterCtrl,table]
  })
  return div(ops,box)
 }

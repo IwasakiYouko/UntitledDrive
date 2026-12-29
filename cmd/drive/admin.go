@@ -147,7 +147,27 @@ func (c *request) admin(p []string) any {
 		}
 	case "links":
 		if c.method == "GET" {
-			rows := c.rows(linkSQL + `,l.hidden_at "hiddenAt",(select count(*) from visits v where v.link=l.id) visits,coalesce((select bytes from traffic where link=l.id and month=date_trunc('month',now())::date),0) bytes from links l join tree t on l.file=t.id order by l.created desc`)
+			where := " where true"
+			args := []any{}
+			switch strings.TrimSpace(c.q("status")) {
+			case "":
+			case "active":
+				where += " and l.revoked is null and (l.expires is null or l.expires>now()) and (l.cap=0 or l.downloads<l.cap)"
+			case "expired":
+				where += " and l.revoked is null and l.expires is not null and l.expires<=now()"
+			case "exhausted":
+				where += " and l.revoked is null and (l.expires is null or l.expires>now()) and l.cap>0 and l.downloads>=l.cap"
+			case "revoked":
+				where += " and l.revoked is not null"
+			default:
+				bad()
+			}
+			if ow := strings.TrimSpace(c.q("owner")); ow != "" {
+				args = append(args, ow)
+				pIdx := len(args)
+				where += fmt.Sprintf(" and (strpos(lower(coalesce(ou.username,'')),lower($%d))>0 or strpos(lower(coalesce(ou.display_name,'')),lower($%d))>0)", pIdx, pIdx)
+			}
+			rows := c.rows(linkSQL+`,coalesce(ou.username,'') "ownerUsername",coalesce(nullif(ou.display_name,''),ou.username,'') "ownerName",l.hidden_at "hiddenAt",(select count(*) from visits v where v.link=l.id) visits,coalesce((select bytes from traffic where link=l.id and month=date_trunc('month',now())::date),0) bytes from links l join tree t on l.file=t.id left join users ou on ou.id=t.owner`+where+` order by l.created desc`, args...)
 			curBytes := c.one("select coalesce(sum(bytes),0) bytes from traffic where month=date_trunc('month',now())::date").n("bytes")
 			byMonth := c.rows(`select to_char(traffic.month,'YYYY-MM') as "month",coalesce(sum(bytes),0) bytes from traffic group by traffic.month order by traffic.month desc limit 12`)
 			byOwner := c.rows(`select coalesce(nullif(tr.owner,''),f.owner,'') "ownerId",coalesce(u.username,'') username,coalesce(sum(tr.bytes),0) bytes from traffic tr left join links l on l.id=tr.link left join files f on f.id=l.file left join users u on u.id=coalesce(nullif(tr.owner,''),f.owner) where tr.month=date_trunc('month',now())::date group by 1,2 order by bytes desc limit 100`)
