@@ -451,6 +451,10 @@ func serve(w http.ResponseWriter, r *http.Request) {
 	if "http://"+r.Host != os.Getenv("DRIVE_ORIGIN") && r.Host != strings.TrimPrefix(origin, "http://") && r.Host != strings.Replace(origin, "http://127.0.0.1", "localhost", 1) {
 		deny()
 	}
+	if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
+		serveHealthEndpoint(w, r)
+		return
+	}
 	if r.URL.Path == "/api/upload/tus" || strings.HasPrefix(r.URL.Path, "/api/upload/tus/") {
 		c.path = "/uploads" + strings.TrimPrefix(r.URL.Path, "/api/upload/tus")
 	} else if r.URL.Path == "/setup" || strings.HasPrefix(r.URL.Path, "/setup/") {
