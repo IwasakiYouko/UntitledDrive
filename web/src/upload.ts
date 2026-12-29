@@ -20,6 +20,9 @@ function openCompletedFile(fileId:string,parentId?:string){
  }
  go(parentId?'files/'+id(parentId):'files')
 }
+function openTargetFolder(parentId:string){
+ go(parentId?'files/'+id(parentId):'files')
+}
 function savedAsMessage(fileName:string):string{
  const l=lang()
  if(l==='en')return `Saved as "${fileName}".`
@@ -463,6 +466,43 @@ function isUncertainOutcome(e:unknown):boolean{
  if(!(e instanceof ApiError))return false
  if(isNonTransient503(e))return false
  return e.status===502||e.status===503||e.status===504
+}
+function isDirectUploadUncertain(e:unknown):boolean{
+ if(e instanceof TypeError)return true
+ if(!(e instanceof ApiError))return false
+ if(e.status===0)return true
+ if(e.status>=200&&e.status<300)return true
+ if(e.status===502||e.status===504)return true
+ if(e.status===503)return !e.code||e.code==='database'
+ return false
+}
+function directUncertainText(cause:unknown):string{
+ const l=lang()
+ if(cause==='pagehide'){
+  if(l==='en')return 'Outcome unknown: leaving the page interrupted this upload request, so the file may already be saved. Check the target folder first; manually uploading again may create a duplicate/conflict copy or use extra space.'
+  if(l==='ja')return '結果不明：ページ離脱により送信が中断され、ファイルはすでに保存されている可能性があります。先に保存先フォルダを確認してください。手動で再アップロードすると重複・競合コピーの作成や追加の容量消費につながる場合があります。'
+  return '结果未知：离开页面中断了此次上传请求，文件可能已保存。建议先查看目标目录确认；若手动重新上传，可能产生重复副本、冲突副本或额外占用空间。'
+ }
+ const waitSec=cause instanceof ApiError&&cause.retryAfterMs!==undefined&&cause.retryAfterMs>0?Math.ceil(cause.retryAfterMs/1000):0
+ if(waitSec>0){
+  if(l==='en')return `Outcome unknown: no valid response was received, so the file may already be saved. Check the target folder first; if not saved, wait ${waitSec}s before manually uploading again (re-uploading may create a duplicate/conflict copy or use extra space).`
+  if(l==='ja')return `結果不明：サーバーから有効な応答を受信できず、ファイルはすでに保存されている可能性があります。先に保存先フォルダを確認し、未保存の場合は${waitSec}秒後に手動で再アップロードしてください（重複・競合コピーや追加の容量消費が発生する場合があります）。`
+  return `结果未知：未收到服务器有效响应，文件可能已保存。建议先查看目标目录确认；如确未保存请在 ${waitSec} 秒后手动重新上传（重传可能产生重复副本、冲突副本或额外占用空间）。`
+ }
+ if(l==='en')return 'Outcome unknown: no valid response was received, so the file may already be saved. Check the target folder first; manually uploading again may create a duplicate/conflict copy or use extra space.'
+ if(l==='ja')return '結果不明：サーバーから有効な応答を受信できず、ファイルはすでに保存されている可能性があります。先に保存先フォルダを確認してください。手動で再アップロードすると重複・競合コピーの作成や追加の容量消費につながる場合があります。'
+ return '结果未知：未收到服务器有效响应，文件可能已保存。建议先查看目标目录确认；若手动重新上传，可能产生重复副本、冲突副本或额外占用空间。'
+}
+function directUncertainRestoredText(fromWait=false):string{
+ const l=lang()
+ if(fromWait){
+  if(l==='en')return 'Wait elapsed, but the previous upload outcome is still unknown (the file may already be saved). Check the target folder first; only click "Upload again" if it was not saved, to avoid duplicates or extra space usage.'
+  if(l==='ja')return '待機時間が経過しましたが、先ほどのアップロード結果は依然不明です（すでに保存済みの可能性があります）。先に保存先フォルダを確認し、未保存の場合のみ手動で「再アップロード」を押してください（重複や追加容量消費を防ぐため）。'
+  return '等待时间已到，但此前上传结果仍未知（文件可能已保存）。建议先查看目标目录确认；如确未保存再手动点击“重新上传”，以免产生重复副本、冲突副本或额外占用空间。'
+ }
+ if(l==='en')return 'Network restored, but the previous upload outcome is still unknown (the file may already be saved). Check the target folder first; only click "Upload again" if it was not saved, to avoid duplicates or extra space usage.'
+ if(l==='ja')return 'ネットワークが復旧しましたが、先ほどのアップロード結果は依然不明です（すでに保存済みの可能性があります）。先に保存先フォルダを確認し、未保存の場合のみ手動で「再アップロード」を押してください（重複や追加容量消費を防ぐため）。'
+ return '网络已恢复，但此前上传结果仍未知（文件可能已保存）。建议先查看目标目录确认；如确未保存再手动点击“重新上传”，以免产生重复副本、冲突副本或额外占用空间。'
 }
 function cancelFailureText(e:unknown,fromConflict=false):string{
  if(e instanceof ApiError&&e.status===401){
@@ -946,9 +986,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   let conflict=''
   let matchVersion=''
   let conflictKind=''
+  let targetParentId=parent
   let session=resumeId?sessionPath(resumeId,resumeTus):''
   let isTus=resumeId?resumeTus:true
-  let paused=false,cancelled=false,cancelling=false,cancelPending=false,cancelWaitingOnline=false,resolving=false,running=false,waitingOnline=false,onlinePrompted=false,waitingForNetwork=false,started=false,interruptedByPageHide=false,pageShowProbing=false
+  let paused=false,cancelled=false,cancelling=false,cancelPending=false,cancelWaitingOnline=false,resolving=false,running=false,waitingOnline=false,onlinePrompted=false,waitingForNetwork=false,started=false,interruptedByPageHide=false,pageShowProbing=false,directInFlight=false,directUncertain=false
   let lastOffset=0,runSeq=0,retryNotBefore=0
   let controller:AbortController|null=null
   let pageShowProbeCtrl:AbortController|null=null
@@ -1032,15 +1073,17 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
   const uploadId=()=>session?decodeURIComponent(session.split('/').pop()||''):''
   const tusHeader=():Record<string,string>=>tusHeadersFor(isTus)
   const forget=()=>{const k=uploadId();if(k)forgetUpload(k)}
-  const setStatus=(text:string,isErr=false,live:'polite'|'assertive'|'off'=isErr?'assertive':'polite')=>{
+  const setStatus=(text:string,isErr=false,live:'polite'|'assertive'|'off'=isErr?'assertive':'polite',isUncertain=false)=>{
    status.textContent=text
    status.classList.toggle('taskError',isErr)
+   status.classList.toggle('taskUncertain',isUncertain)
    line.classList.toggle('isError',isErr)
+   line.classList.toggle('isUncertain',isUncertain)
    if(live==='off'){
     status.removeAttribute('role')
     status.setAttribute('aria-live','off')
    }else{
-    status.setAttribute('role',isErr?'alert':'status')
+    status.setAttribute('role',(isErr||isUncertain)?'alert':'status')
     status.setAttribute('aria-live',live)
    }
   }
@@ -1118,12 +1161,23 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    return probed
   }
 
-  function renderRecoveryActions(seq:number,info:{kind:'expired'|'auth'|'capacity'|'conflict'|'transient'|'other'},err:unknown){
+  function renderRecoveryActions(seq:number,info:{kind:'expired'|'auth'|'capacity'|'conflict'|'transient'|'uncertain'|'other'},err:unknown){
    const actions:HTMLElement[]=[]
+   if(info.kind==='uncertain'){
+    actions.push(taskBtn('查看目标目录|Open target folder|保存先フォルダを開く',()=>openTargetFolder(targetParentId),'outline'))
+   }
    if(!(err instanceof ApiError&&err.status===401)){
-    const retryLabel=info.kind==='expired'?'重新上传|Upload again|再アップロード':retry
-    const retryBtn=taskBtn(retryLabel,()=>{if(alive(seq))return run()})
+    const retryLabel=(info.kind==='expired'||info.kind==='uncertain')?'重新上传|Upload again|再アップロード':retry
+    const retryBtn=taskBtn(retryLabel,()=>{
+     if(!alive(seq)||running||cancelling||cancelPending||resolving||Date.now()<retryNotBefore)return
+     setOpsDisabled(true)
+     return run()
+    })
     gateRetryButton(retryBtn,seq,()=>{
+     if(info.kind==='uncertain'){
+      setStatus('? '+directUncertainRestoredText(true),false,'polite',true)
+      return
+     }
      setStatus(t(session
       ?'↻ 等待时间已到，可点击“重试”核对服务端进度并尝试继续上传。|↻ Wait elapsed. Click Retry to check server progress and try to continue.|↻ 待機時間が経過しました。「再試行」でサーバー位置を確認し続行を試みられます。'
       :'↻ 等待时间已到，可点击“重试”。|↻ Wait elapsed. Click Retry.|↻ 待機時間が経過しました。「再試行」できます。'))
@@ -1206,7 +1260,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    if(cancelled)return Promise.resolve({outcome:'cancelled',message:''})
    const uid=uploadId()
    const work=(async():Promise<CancelUploadResult>=>{
-    cancelling=true;paused=true;waitingOnline=false;cancelWaitingOnline=false;onlinePrompted=false;running=false;interruptedByPageHide=false
+    cancelling=true;paused=true;waitingOnline=false;cancelWaitingOnline=false;onlinePrompted=false;running=false;interruptedByPageHide=false;directInFlight=false;directUncertain=false
     const cSeq=++runSeq
     abortPageShowProbe()
     clearWaitTimer()
@@ -1288,6 +1342,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    }
    if(paused||!waitingOnline||onlinePrompted||Date.now()<retryNotBefore)return
    onlinePrompted=true
+   if(directUncertain&&!session){
+    setStatus('? '+directUncertainRestoredText(false),false,'polite',true)
+    return
+   }
    setStatus(t(session
     ?'↻ 网络已恢复，点击“重试”将先核对服务端进度，若会话仍有效则继续上传。|↻ Network restored. Click Retry to check server progress and continue if the session is still valid.|↻ ネットワークが復旧しました。「再試行」でサーバー位置を確認し、セッションが有効であれば続行します。'
     :'↻ 网络已恢复，可点击“重试”继续上传。|↻ Network restored. Click Retry to upload.|↻ ネットワークが復旧しました。「再試行」で続行できます。'))
@@ -1355,7 +1413,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
 
   const ctl:TaskControl={
    abortLocal:(removeUI:boolean)=>{
-    cancelled=true;paused=true;waitingOnline=false;cancelPending=false;cancelWaitingOnline=false;onlinePrompted=false;running=false;interruptedByPageHide=false;runSeq++
+    cancelled=true;paused=true;waitingOnline=false;cancelPending=false;cancelWaitingOnline=false;onlinePrompted=false;running=false;interruptedByPageHide=false;directInFlight=false;directUncertain=false;runSeq++
     abortPageShowProbe()
     clearWaitTimer()
     clearBackoffWaiter()
@@ -1380,6 +1438,8 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      if(waitingOnline&&session)interruptedByPageHide=true
      return
     }
+    const wasDirectInFlight=directInFlight&&!session
+    directInFlight=false
     started=true
     const hSeq=++runSeq
     clearWaitTimer()
@@ -1387,6 +1447,12 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
     controller?.abort();controller=null;running=false
     waitingOnline=true;onlinePrompted=!isOffline()
     interruptedByPageHide=!!session
+    if(wasDirectInFlight){
+     directUncertain=true
+     setStatus('? '+directUncertainText('pagehide'),false,'assertive',true)
+     renderRecoveryActions(hSeq,{kind:'uncertain'},new TypeError())
+     return
+    }
     setStatus(t(session
      ?'⏸ 离开页面时已中断当前上传；返回后点击“重试”将先核对服务端进度再继续，也可取消。|⏸ Upload interrupted when leaving the page. Click Retry to check server progress and continue, or cancel.|⏸ ページを離れたためアップロードを中断しました。「再試行」でサーバー位置を確認して続行するか、中止してください。'
      :'⏸ 离开页面时已中断当前上传，返回后可点击“重试”或取消。|⏸ Upload interrupted when leaving the page. Click Retry or cancel.|⏸ ページを離れたためアップロードを中断しました。「再試行」または中止できます。'))
@@ -1407,13 +1473,13 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    abortPageShowProbe()
    clearWaitTimer()
    clearBackoffWaiter()
-   running=true;paused=false;waitingOnline=false;onlinePrompted=false
+   running=true;paused=false;waitingOnline=false;onlinePrompted=false;directInFlight=false;directUncertain=false
    const seq=++runSeq
    controller=new AbortController()
    const signal=controller.signal
    const pauseBtn=taskBtn('暂停|Pause|一時停止',()=>{
     if(!running||!alive(seq)||cancelling||resolving)return
-    paused=true;waitingOnline=false;onlinePrompted=false
+    paused=true;waitingOnline=false;onlinePrompted=false;directInFlight=false;directUncertain=false
     const pauseSeq=++runSeq
     clearWaitTimer()
     clearBackoffWaiter()
@@ -1433,9 +1499,11 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
    })
    replaceOps(pauseBtn,makeCancelBtn())
    let maybeCompleted=false
+   let directSent=false
    try{
     const parentId=await resolve(file)
     if(!alive(seq))return
+    targetParentId=parentId
     let savedFileId=''
     let savedFileName=''
     let savedParentId:string|undefined=parentId
@@ -1466,7 +1534,15 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      })
     }
     if(!session&&file.size<=smallLimit){
-     const uploaded=await multipart(file,parentId,conflict,v=>{if(alive(seq))report(v)},signal,conflict==='overwrite'?matchVersion:'')
+     if(isOffline())throw new TypeError()
+     directSent=true
+     directInFlight=true
+     let uploaded:Entry
+     try{
+      uploaded=await multipart(file,parentId,conflict,v=>{if(alive(seq))report(v)},signal,conflict==='overwrite'?matchVersion:'')
+     }finally{
+      directInFlight=false
+     }
      applyCompletedMeta({
       fileId:typeof uploaded?.id==='string'?uploaded.id:'',
       fileName:typeof uploaded?.name==='string'?uploaded.name:'',
@@ -1743,6 +1819,15 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      if(ck)conflictKind=ck
     }
     if(e instanceof ApiError&&e.status===410){forget();session='';lastOffset=0;retryNotBefore=0}
+    if(directSent&&!session&&isDirectUploadUncertain(e)){
+     directUncertain=true
+     waitingOnline=true
+     onlinePrompted=false
+     setStatus('? '+directUncertainText(e),false,'assertive',true)
+     renderRecoveryActions(seq,{kind:'uncertain'},e)
+     return
+    }
+    directUncertain=false
     const info=describeUploadError(e,!!session,maybeCompleted)
     waitingOnline=info.kind==='transient'
     onlinePrompted=false
