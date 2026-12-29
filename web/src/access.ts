@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {api,patch,id,list,type Data} from './api'
-import {btn,link,facts,card,div,field,topErrorForm,h,hint,input,load,modal,row,select,t,title,refresh,save,empty,back} from './ui'
+import {api,patch,id,type Data} from './api'
+import {btn,link,facts,card,div,field,topErrorForm,h,hint,input,load,message,modal,row,select,t,title,refresh,save,empty,back,closeText} from './ui'
 
 const directions:Data={device:'设备访问|Device access|デバイスアクセス',external:'外部存储|External storage|外部ストレージ'}
 const decisions:Data={inherit:'继承站点设置|Use site default|既定に従う',allow:'允许|Allow|許可',deny:'禁止|Deny|拒否'}
@@ -31,18 +31,33 @@ export function permissions(ids:string[],opts?:{subject?:HTMLElement;onDone?:()=
  const rules=Object.fromEntries(list.filter(k=>v[k]&&v[k]!==grid[k].decision).map(k=>[k,v[k]]))
  if(!Object.keys(rules).length)throw Error(t('没有变更|No changes|変更なし'))
  const expires=Date.now()+600000
+ const previewErr=h('div','error formErrorTop');previewErr.role='alert';previewErr.hidden=true
+ const showPreviewErr=(msg:string)=>{
+  previewErr.textContent=msg
+  previewErr.hidden=!msg
+  if(msg)previewErr.scrollIntoView({block:'nearest'})
+ }
  const submit=btn(save,async()=>{
- if(Date.now()>expires)throw Error(t('预览已过期，请重新预览。|Preview expired. Review again.|期限切れです。再確認してください。'))
- await patch(path,single?{rules}:{ids,rules})
- dialog.close()
- if(opts?.onDone)await opts.onDone()
- else await refresh()
+  showPreviewErr('')
+  if(Date.now()>expires){
+   showPreviewErr(t('预览已过期，请重新预览。|Preview expired. Review again.|期限切れです。再確認してください。'))
+   return
+  }
+  try{
+   await patch(path,single?{rules}:{ids,rules})
+   dialog.close()
+   if(opts?.onDone)await opts.onDone()
+   else await refresh()
+  }catch(e){showPreviewErr(message(e))}
  },'primary')
  editor.hidden=true
- preview.replaceChildren(hint(t('涉及账号数|Accounts affected|対象人数')+' · '+ids.length),
- ...Object.entries(rules).map(([k,decision])=>row(description(k),t(decisions[decision]))),
- hint('预览有效期 10 分钟。允许规则不会开启未开放的协议。|Valid for 10 minutes. Allow rules cannot activate unavailable protocols.|10分間有効です。未承認のプロトコルは許可しても使用できません。'),
- row(btn(back,()=>{editor.hidden=false;preview.replaceChildren();editor.querySelector<HTMLElement>('select,button')?.focus({preventScroll:true})},'outline'),submit))
+ preview.replaceChildren(
+  previewErr,
+  hint(t('涉及账号数|Accounts affected|対象人数')+' · '+ids.length),
+  ...Object.entries(rules).map(([k,decision])=>row(h('span','wrap',description(k)),h('strong','wrap',t(decisions[decision])))),
+  hint('预览有效期 10 分钟。允许规则不会开启未开放的协议。|Valid for 10 minutes. Allow rules cannot activate unavailable protocols.|10分間有効です。未承認のプロトコルは許可しても使用できません。'),
+  h('div','row legalLangBar',btn(back,()=>{editor.hidden=false;preview.replaceChildren();editor.querySelector<HTMLElement>('select,button')?.focus({preventScroll:true})},'outline'),submit,btn(closeText,()=>dialog.close(),'end outline'))
+ )
  submit.focus({preventScroll:true})
  },...list.map(k=>{
  const cell=grid[k]
@@ -63,35 +78,56 @@ export function accessOverview(){
  return panel
 }
 export function accessPolicy(grid:Data,version:number){
- const nav=row(),area=div(),rules=defaults(grid,version)
+ const nav=h('div','row legalLangBar'),area=div(),rules=defaults(grid,version)
  const tabs=[
  '协议|Protocols|プロトコル',
  '连接与凭据|Connections and credentials|接続と認証情報',
  '防爆破|Sign-in protection|ログイン保護',
  '外部目标|External targets|外部接続先'
  ]
+ let tabCtrl:AbortController|null=null
+ let tabSeq=0
  const selectTab=(index:number)=>{
+ if(tabCtrl){tabCtrl.abort();tabCtrl=null}
+ const mySeq=++tabSeq
  for(const [i,item] of Array.from(nav.children).entries()){
  item.classList.toggle('active',i===index)
  item.setAttribute('aria-pressed',String(i===index))
  }
  const body=div();area.replaceChildren(body)
  if(!index){body.append(rules);return}
+ const ctrl=new AbortController()
+ tabCtrl=ctrl
  void load(body,async()=>{
- if(index===1)return [
- hint('下列账号可单独设置协议权限。当前服务未开放全站凭据清单。|Manage protocol access per account. A site-wide credential list is unavailable.|アカウント別に権限を管理できます。サイト全体の認証情報一覧は利用できません。'),
- link('批量修改|Bulk edit|一括編集','admin/users'),
- ...(await list('/admin/users')).map(u=>row(h('strong','wrap',u.username),btn(ruleTitle,()=>permissions([u.id]))))]
+ if(index===1){
+  const res=await api('/admin/users','GET',undefined,ctrl.signal)
+  if(ctrl.signal.aborted||mySeq!==tabSeq)return []
+  const users:Data[]=Array.isArray(res?.items)?res.items:[]
+  return [
+   hint('下列账号可单独设置协议权限。当前服务未开放全站凭据清单。|Manage protocol access per account. A site-wide credential list is unavailable.|アカウント別に権限を管理できます。サイト全体の認証情報一覧は利用できません。'),
+   link('批量修改|Bulk edit|一括編集','admin/users'),
+   ...users.map(u=>{
+    const uname=String(u.username||u.id||'')
+    const permBtn=btn(ruleTitle,()=>permissions([u.id]),'outline')
+    permBtn.setAttribute('aria-label',`${t(ruleTitle)}：${uname}`)
+    return row(h('strong','wrap',uname),permBtn)
+   })
+  ]
+ }
  if(index===2){
- const {values}=await api('/admin/settings/auth')
- const risk=(await api('/admin/dashboard')).risk
+ const [{values},dash]=await Promise.all([api('/admin/settings/auth','GET',undefined,ctrl.signal),api('/admin/dashboard','GET',undefined,ctrl.signal)])
+ if(ctrl.signal.aborted||mySeq!==tabSeq)return []
+ const risk=dash.risk
  return [title('密码登录|Password sign-in|パスワードログイン'),facts(risk||{}),
  ...['loginChallenge','loginLock','lockMinutes'].map((k,i)=>row(hint(['验证阈值|Challenge threshold|認証しきい値','锁定阈值|Lockout threshold|ロックしきい値','锁定分钟数|Lockout minutes|ロック時間（分）'][i]),String(values[k]))),
  link('修改登录限制|Edit limits|制限を変更','admin/auth'),
  hint('远端拒绝授权后将暂停重试，请检查存储池状态。|Remote authorization failures suspend retries. Check pool status.|リモート認証が拒否されると再試行は停止します。プール状態を確認してください。'),
  link('查看存储池|Inspect pools|プールを確認','admin/pools')]
  }
- const profiles=(await list('/admin/drivers')).filter(p=>p.id?.startsWith('profile-'))
+ const drvRes=await api('/admin/drivers','GET',undefined,ctrl.signal)
+ if(ctrl.signal.aborted||mySeq!==tabSeq)return []
+ const drvItems:Data[]=Array.isArray(drvRes?.items)?drvRes.items:[]
+ const profiles=drvItems.filter(p=>p.id?.startsWith('profile-'))
  return [hint('这些目标供站点存储池使用。个人外部连接需另行开放。|These destinations are for site pools. Personal connections require separate access.|サイト用プールの接続先です。個人の外部接続には別の許可が必要です。'),
  ...(profiles.length?profiles.map(p=>card(title(p.name),hint(p.available?available:notReady))):[hint(empty)]),link('管理存储池|Manage pools|プール管理','admin/pools')]
  })
@@ -101,7 +137,7 @@ export function accessPolicy(grid:Data,version:number){
  return div(nav,area)
 }
 function defaults(grid:Data,version:number){
- const panel=div(),nav=row()
+ const panel=div(),nav=h('div','row legalLangBar')
  const dirEntries=Object.keys(directions)
  const tabBtns:HTMLButtonElement[]=[]
  const sectionsList:HTMLElement[]=[]
@@ -134,8 +170,11 @@ function defaults(grid:Data,version:number){
  const c=grid[k]
  const toggle=input(k+'.enabled','checkbox',c.enabled)
  toggle.disabled=!c.admitted
+ toggle.setAttribute('aria-label',`${t('启用|Enable|有効')}：${description(k)}`)
+ const defCb=input(k+'.default','checkbox',c.default)
+ defCb.setAttribute('aria-label',`${t('默认允许|Allow by default|既定で許可')}：${description(k)}`)
  return card(row(title(protocol(k)),hint(!c.admitted?notReady:c.enabled?available:closed)),
- row(field('启用|Enable|有効',toggle),field('默认允许|Allow by default|既定で許可',input(k+'.default','checkbox',c.default))))
+ row(field('启用|Enable|有効',toggle),field('默认允许|Allow by default|既定で許可',defCb)))
  }))
  section.append(f)
  panel.append(section)
@@ -147,7 +186,7 @@ function defaults(grid:Data,version:number){
 export function connections(page:string){
  const external=page==='connections',dir=external?'external':'device'
  const area=div()
- const show=()=>load(area,async()=>{
+ const show=(refocus=false)=>load(area,async()=>{
  const result=await api('/'+page)
  const grid=result.permissions||{}
  const options=keys(grid,dir)
@@ -157,10 +196,14 @@ export function connections(page:string){
  }))
  const items:Data[]=result.items||[]
  const cards=items.map(x=>card(h('strong','wrap',x.name||x.protocol),hint(x.revoked?'永久失效|Revoked permanently|失効済み':String(x.status||''))))
+ const refreshBtn=btn('刷新|Refresh|更新',()=>void show(true),'end outline')
+ if(refocus){
+  queueMicrotask(()=>{if(refreshBtn.isConnected&&!document.querySelector('dialog[open]'))refreshBtn.focus({preventScroll:true})})
+ }
  return [
  hint(external?'连接其他存储位置。外部文件由对方保管，不计入这里的容量。|Connect another storage service. Its files stay there and do not count toward your quota.|外部ファイルは接続先で管理され、ここの容量には含まれません。':'通过已授权的客户端访问网盘。请为每台设备使用单独的凭据。|Connect an authorized client. Use separate credentials for each device.|許可されたクライアントから接続します。端末ごとに別の認証情報を使ってください。'),
  !result.enabled&&hint('服务器尚未开放此功能，以下是当前协议权限。|The service is unavailable. Current permissions are shown below.|サービスは未公開です。現在の権限を表示します。'),
- row(title('连接方式|Protocols|接続方法'),btn('刷新|Refresh|更新',show,'end outline')),
+ row(title('连接方式|Protocols|接続方法'),refreshBtn),
  optionsBox,
  title(external?'我的连接|My connections|接続一覧':'凭据与令牌|Credentials and tokens|認証情報とトークン'),
  ...(cards.length?cards:[hint(empty)]),
@@ -192,9 +235,18 @@ function connectionSteps(grid:Data){
  div(...notices.map((s,i)=>field(s,input('accept'+i,'checkbox'),true))),
  div(title(protocol(key)),hint(status(grid[key])),hint('本次检查未创建连接。|This check does not create a connection.|接続は作成されていません。'))
  ][n]
+ const stepStatus=hint(`${n+1} / 5 · ${t(steps[n])}`)
+ stepStatus.setAttribute('role','status')
+ stepStatus.setAttribute('aria-live','polite')
  const stepTitle=title(steps[n])
  stepTitle.tabIndex=-1
- box.replaceChildren(hint((n+1)+' / 5'),stepTitle,n===4?div(content,btn('关闭|Close|閉じる',()=>d.close(),'primary')):topErrorForm('下一步|Next|次へ',()=>show(n+1,true),content),n?btn(back,()=>show(n-1,true),'outline'):'')
+ const navRow=n?h('div','row legalLangBar',btn(back,()=>show(n-1,true),'outline')):null
+ box.replaceChildren(
+  stepStatus,
+  stepTitle,
+  n===4?div(content,h('div','row legalLangBar',btn('关闭|Close|閉じる',()=>d.close(),'primary'))):topErrorForm('下一步|Next|次へ',()=>show(n+1,true),content),
+  ...(navRow?[navRow]:[])
+ )
  if(moveFocus){d.scrollTop=0;stepTitle.focus({preventScroll:true})}
  }
  show(0)

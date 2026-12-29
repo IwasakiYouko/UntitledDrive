@@ -399,10 +399,12 @@ export function hardwarePanel(opts:HardwarePanelOptions){
    }
   }
 
+  const benchErrEl=bench.error&&benchStatus!=='completed'?h('p','error snapAlert wrap',String(bench.error)):null
+  if(benchErrEl)benchErrEl.setAttribute('role','alert')
   const benchCard=card(
    row(title('可选磁盘基准测试|Optional disk benchmark|任意のディスクベンチマーク'),h('div','envCheckBadges',h('span',bBadgeCls,bBadgeTxt))),
    costNote,
-   bench.error&&benchStatus!=='completed'?h('p','error snapAlert wrap',String(bench.error)):null,
+   benchErrEl,
    resultEls.length?h('ul','envCheckList',...resultEls):null,
    benchActions.length?h('div','row envActions',...benchActions):null
   )
@@ -512,6 +514,8 @@ export function hardwarePanel(opts:HardwarePanelOptions){
     const b=(cuBuckets[k]&&typeof cuBuckets[k]==='object'?cuBuckets[k]:{}) as Data
     const usedB=Number(b.bytes||0),limB=Number(b.limit||0),trigB=Number(b.triggerBytes||0),inUseB=Number(b.inUseBytes||0)
     const pBar=h('progress');pBar.max=limB>0?limB:1;pBar.value=limB>0?Math.min(usedB,limB):(usedB>0?1:0)
+    pBar.setAttribute('aria-label',t(lbl))
+    pBar.setAttribute('aria-valuetext',`${fmtDec(usedB)} / ${fmtDec(limB)}`)
     const tag=b.overLimit===true
      ?h('span','stateTag bad poolTag',t('已超上限|Over limit|上限超過'))
      :b.overTrigger===true&&k!=='tmp'
@@ -529,10 +533,11 @@ export function hardwarePanel(opts:HardwarePanelOptions){
 
   contentHost.replaceChildren(detCard,benchCard,profCard,...(cacheCard?[cacheCard]:[]))
   if(canRestoreFocus){
-   let target=contentHost.querySelector<HTMLElement>(`[data-hw-focus="${focusKey}"]`)
-   if(!target&&focusKey==='cancel')target=contentHost.querySelector<HTMLElement>('[data-hw-focus="start"]')
-   if(!target&&focusKey==='start')target=contentHost.querySelector<HTMLElement>('[data-hw-focus="cancel"]')
-   if(target&&!(target as HTMLButtonElement).disabled)target.focus({preventScroll:true})
+   let target=contentHost.querySelector<HTMLElement>(`[data-hw-focus="${focusKey}"]:not(:disabled)`)
+   if(!target&&focusKey==='cancel')target=contentHost.querySelector<HTMLElement>('[data-hw-focus="start"]:not(:disabled),[data-hw-focus="refresh"]:not(:disabled)')
+   if(!target&&focusKey==='start')target=contentHost.querySelector<HTMLElement>('[data-hw-focus="cancel"]:not(:disabled),[data-hw-focus="refresh"]:not(:disabled)')
+   if(!target)target=contentHost.querySelector<HTMLElement>('[data-hw-focus]:not(:disabled)')
+   if(target&&target.isConnected)target.focus({preventScroll:true})
   }
   schedulePoll()
  }
