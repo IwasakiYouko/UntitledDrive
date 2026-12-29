@@ -550,6 +550,7 @@ export function backups(signal?:AbortSignal){
     }
    },'outline')
    verify.dataset.snapRole='verify'
+   verify.setAttribute('aria-label',`${t('校验|Verify|検証')}：${date(r.createdAt)}`)
    verify.addEventListener('click',e=>e.stopPropagation())
    const recovery=btn('恢复说明|Recovery instructions|復旧手順',()=>{
     const live=snapshots.find(x=>String(x.id)===sid)
@@ -653,6 +654,7 @@ export function backups(signal?:AbortSignal){
     },{once:true})
    },'outline')
    recovery.dataset.snapRole='recovery'
+   recovery.setAttribute('aria-label',`${t('恢复说明|Recovery instructions|復旧手順')}：${date(r.createdAt)}`)
    recovery.addEventListener('click',e=>e.stopPropagation())
    const selBadge=isSelected?h('span','stateTag','✓ '+t('已选|Selected|選択中')):null
    const snapCard=card(
@@ -1026,8 +1028,12 @@ export function backups(signal?:AbortSignal){
 
 export function adminVisits(signal?:AbortSignal){
  const table=div(),insightsHost=div(),summary=hint(''),controls=row(),pager=row()
+ summary.setAttribute('role','status')
+ summary.setAttribute('aria-live','polite')
  let activeFilters:Data={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,disposed=false
  let latestPeak:Data|null=null,latestGeoStatus:Data|null=null,latestGeoSummary:Data[]=[]
+ let refreshBtnRef:HTMLButtonElement|null=null
+ let resetBtnRef:HTMLButtonElement|null=null
  signal?.addEventListener('abort',()=>{disposed=true;reqSeq++},{once:true})
  const moreBtn=btn('加载更多|Load more|さらに読み込む',()=>void loadPage(true),'outline')
  moreBtn.hidden=true
@@ -1075,6 +1081,7 @@ export function adminVisits(signal?:AbortSignal){
   insightsHost.replaceChildren(card(peakBlock,geoBlock))
  }
  const render=()=>{
+  const hadFocusInTable=table.contains(document.activeElement)
   renderInsights()
   summary.textContent=t('已加载访问记录|Loaded visit records|読み込み済みアクセス記録')+' · '+items.length+(hasMore?'+':'')
   moreBtn.hidden=!hasMore
@@ -1083,6 +1090,9 @@ export function adminVisits(signal?:AbortSignal){
    row(h('strong','wrap',statusName(String(r.action||''))+(r.fileName?' · '+String(r.fileName):'')),hint(date(r.createdAt))),
    facts({linkId:r.linkId,fileId:r.fileId||undefined,fileName:r.fileName||undefined,ownerId:r.ownerId||undefined,ownerUsername:r.ownerUsername||undefined,ip:r.ip||'—',region:String(r.region||'unknown'),agent:r.agent||'—'})
   )):[hint(empty)]))
+  if(hadFocusInTable&&!document.querySelector('dialog[open]')){
+   ;(resetBtnRef||refreshBtnRef)?.focus({preventScroll:true})
+  }
  }
  const loadPage=async(append:boolean)=>{
   if(disposed||(append&&(loadingMore||!hasMore||!nextBefore)))return
@@ -1092,7 +1102,7 @@ export function adminVisits(signal?:AbortSignal){
   try{
    const params:Data={...activeFilters,limit:50}
    if(append)params.before=nextBefore
-   const res=await api('/admin/visits'+query(params))
+   const res=await api('/admin/visits'+query(params),'GET',undefined,signal)
    if(disposed||seq!==reqSeq)return
    const pageRows:Data[]=Array.isArray(res.items)?res.items:[]
    items=append?[...items,...pageRows]:pageRows
@@ -1129,10 +1139,18 @@ export function adminVisits(signal?:AbortSignal){
   row(field(labels.linkId,input('linkId')),field(labels.ownerId,input('ownerId')),field(labels.action,select('action',actionChoices,''))),
   row(field('起始时间|From|開始',input('from','datetime-local')),field('截止时间（不含）|Until (exclusive)|終了（含まない）',input('to','datetime-local')))
  )
- controls.append(
-  btn('刷新|Refresh|更新',()=>{nextBefore='';hasMore=false;void loadPage(false)},'outline'),
-  btn('清空筛选|Reset filters|条件をクリア',()=>{search.reset();activeFilters={};nextBefore='';hasMore=false;void loadPage(false)},'outline')
- )
+ refreshBtnRef=btn('刷新|Refresh|更新',()=>{nextBefore='';hasMore=false;void loadPage(false)},'outline')
+ resetBtnRef=btn('清空筛选|Reset filters|条件をクリア',()=>{
+  search.reset()
+  for(const el of search.querySelectorAll<HTMLElement>('[aria-invalid="true"]'))el.removeAttribute('aria-invalid')
+  const errEl=search.querySelector<HTMLElement>('[role="alert"]')
+  if(errEl)errEl.textContent=''
+  activeFilters={}
+  nextBefore='';hasMore=false
+  void loadPage(false)
+  resetBtnRef?.focus({preventScroll:true})
+ },'outline')
+ controls.append(refreshBtnRef,resetBtnRef)
  if(state.user?.role==='superadmin'){
   controls.append(btn('导出查询结果（CSV，最多一万条）|Export CSV (up to 10,000 rows)|CSV出力（最大1万件）',async()=>{
    const data=await response('/admin/visits/export'+query(activeFilters))
@@ -1235,6 +1253,7 @@ export async function verification(routes:Data={}){
      if(testBtn.isConnected&&!document.querySelector('dialog[open]'))testBtn.focus({preventScroll:true})
     },{once:true})
    },'outline')
+   testBtn.setAttribute('aria-label',`${t('测试|Test|テスト')}：${providerLabel(p.id)}`)
    line.append(testBtn)
   }
   checks.append(line)
@@ -1250,10 +1269,22 @@ export async function verification(routes:Data={}){
 
 export function smtpPanel(signal?:AbortSignal){
  const statusHost=div(),logsTable=div(),logsSummary=hint(''),logsPager=row()
+ logsSummary.setAttribute('role','status')
+ logsSummary.setAttribute('aria-live','polite')
  let activeFilters:Record<string,string>={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,disposed=false
+ let lastTestFeedback:{ok:boolean;msg:string}|null=null
+ let refreshLogsBtnRef:HTMLButtonElement|null=null
+ let resetLogsBtnRef:HTMLButtonElement|null=null
  signal?.addEventListener('abort',()=>{disposed=true;reqSeq++},{once:true})
 
- const renderStatus=(st:Data)=>{
+ const restoreSmtpFocus=(focusKey?:'send'|'refresh')=>{
+  if(!focusKey||disposed||!statusHost.isConnected||document.querySelector('dialog[open]'))return
+  const target=statusHost.querySelector<HTMLElement>(`[data-smtp-focus="${focusKey}"]:not(:disabled)`)
+   ||statusHost.querySelector<HTMLElement>('[data-smtp-focus]:not(:disabled),button:not(:disabled)')
+  if(target?.isConnected)target.focus({preventScroll:true})
+ }
+
+ const renderStatus=(st:Data,focusKey?:'send'|'refresh')=>{
   const configured=st.configured===true
   const enabled=st.enabled===true
   const fromMasked=String(st.fromMasked||'')
@@ -1276,6 +1307,14 @@ export function smtpPanel(signal?:AbortSignal){
    h('div','spaceMetricCard stack',h('small','muted',t('本月发送（成功 / 失败）|This month (sent / failed)|今月（成功／失敗）')),h('strong','',`${Number(stats.monthSent||0)} / ${Number(stats.monthFailed||0)}（${t('共|Total|計')} ${Number(stats.monthTotal||0)}）`))
   )
 
+  const dnsSum=h('summary','',t('发信域名建议（SPF / DKIM / DMARC，不自动外联探测）|Deliverability guidance (SPF / DKIM / DMARC; no auto DNS probing)|送信ドメイン推奨設定（SPF / DKIM / DMARC・自動DNS照会なし）'))
+  const dnsDet=h('details','userDetails',
+   dnsSum,
+   hint('请由域名管理员在 DNS 中为发件域配置 SPF、DKIM 与 DMARC 记录，并确保上游 SMTP 中继启用 STARTTLS 或隐式 TLS（禁用明文传输）。系统不会在后台自动发起外部 DNS 探测。|Configure SPF, DKIM, and DMARC records in DNS for your sender domain and enforce STARTTLS or implicit TLS on your upstream SMTP relay (plaintext prohibited). The server never performs automatic external DNS probes.|送信元ドメインに SPF / DKIM / DMARC を設定し、上流SMTPリレーで STARTTLS または暗黙的TLSを強制してください（平文不可）。自動的な外部DNS照会は行いません。')
+  )
+  dnsDet.addEventListener('keydown',ev=>{
+   if(ev.key==='Escape'&&dnsDet.open){ev.preventDefault();ev.stopPropagation();dnsDet.open=false;dnsSum.focus({preventScroll:true})}
+  })
   const infoCard=card(
    row(title('通用 SMTP 渠道状态|Generic SMTP channel status|汎用SMTPチャネル状態'),cfgTag,enTag),
    hint('首版仅支持通用 SMTP（D68，不含第三方邮件服务商专用适配器）。SMTP 主机、端口、TLS 与认证凭据仅在服务器环境变量/本地中继侧配置，浏览器不读取也不提交密码或明文配置。当前构建仅允许拨号本机回环 SMTP 中继（127.0.0.1），严禁明文直连外部邮件服务器。|First release supports generic SMTP only (D68; no vendor-specific email adapters). Relay host, port, TLS, and credentials are managed solely on the server; the browser never reads or submits secrets. This build dials a local loopback SMTP relay (127.0.0.1) only and prohibits plaintext external relays.|初版は汎用SMTPのみ対応（D68・専用ベンダーアダプタなし）。接続先・TLS・認証情報はサーバー側のみで管理しブラウザへ送信しません。本ビルドはローカルループバックSMTPリレー（127.0.0.1）のみ接続します。'),
@@ -1285,42 +1324,56 @@ export function smtpPanel(signal?:AbortSignal){
     h('small','muted',`${t(labels.mailLogDays)}：${retainDays} ${t('天|days|日')}`)
    ),
    statsGrid,
-   h('details','userDetails',
-    h('summary','',t('发信域名建议（SPF / DKIM / DMARC，不自动外联探测）|Deliverability guidance (SPF / DKIM / DMARC; no auto DNS probing)|送信ドメイン推奨設定（SPF / DKIM / DMARC・自動DNS照会なし）')),
-    hint('请由域名管理员在 DNS 中为发件域配置 SPF、DKIM 与 DMARC 记录，并确保上游 SMTP 中继启用 STARTTLS 或隐式 TLS（禁用明文传输）。系统不会在后台自动发起外部 DNS 探测。|Configure SPF, DKIM, and DMARC records in DNS for your sender domain and enforce STARTTLS or implicit TLS on your upstream SMTP relay (plaintext prohibited). The server never performs automatic external DNS probes.|送信元ドメインに SPF / DKIM / DMARC を設定し、上流SMTPリレーで STARTTLS または暗黙的TLSを強制してください（平文不可）。自動的な外部DNS照会は行いません。')
-   )
+   dnsDet
   )
 
-  const testErr=h('div','error');testErr.role='alert'
-  const testResult=h('p','envNotice wrap');testResult.hidden=true
+  const testErr=h('div','error formErrorTop');testErr.role='alert';testErr.hidden=true
+  const testResult=h('p','envNotice wrap');testResult.role='status';testResult.hidden=true
+  if(lastTestFeedback){
+   if(lastTestFeedback.ok){
+    testResult.textContent=lastTestFeedback.msg
+    testResult.hidden=false
+   }else{
+    testErr.textContent=lastTestFeedback.msg
+    testErr.hidden=false
+   }
+  }
   let sending=false
   const sendTestBtn=btn('发送测试邮件到本人邮箱|Send test email to my account|自分のメールへテスト送信',async()=>{
    if(sending||!ownValid)return
    sending=true
    sendTestBtn.disabled=true
-   testErr.textContent=''
+   lastTestFeedback=null
+   testErr.textContent='';testErr.hidden=true
    testResult.hidden=true
    try{
     const res=await post('/admin/smtp/test',{})
     if(disposed)return
     if(res?.status==='sent'){
      const dur=typeof res.durationMs==='number'?` · ${res.durationMs} ms`:''
-     testResult.textContent=`${t('本地 SMTP 中继已确认接收并完成本次测试发送|Local SMTP relay accepted and completed test delivery|ローカルSMTPリレーでテスト送信が完了しました')}（${String(res.recipientMasked||'')} · SMTP${dur}）。${t('注：仅当远端/中继真实完成投递才会记为已送达，不会将排队或模拟发送记为送达。|Note: recorded as Sent only after real SMTP completion, never for queued or simulated sends.|注：実際のSMTP送信完了時のみ「送信済み」と記録します。')}`
+     const okMsg=`${t('本地 SMTP 中继已确认接收并完成本次测试发送|Local SMTP relay accepted and completed test delivery|ローカルSMTPリレーでテスト送信が完了しました')}（${String(res.recipientMasked||'')} · SMTP${dur}）。${t('注：仅当远端/中继真实完成投递才会记为已送达，不会将排队或模拟发送记为送达。|Note: recorded as Sent only after real SMTP completion, never for queued or simulated sends.|注：実際のSMTP送信完了時のみ「送信済み」と記録します。')}`
+     lastTestFeedback={ok:true,msg:okMsg}
+     testResult.textContent=okMsg
      testResult.hidden=false
      toast(t('测试邮件已发送至本人邮箱|Test email sent to your account|自分のメールへテスト送信しました'))
     }else{
-     testErr.textContent=t('未收到已送达回执，请检查下方发送记录与中继日志。|No delivery receipt confirmed; check send logs and relay logs below.|送信完了を確認できませんでした。下の送信履歴を確認してください。')
+     const errMsg=t('未收到已送达回执，请检查下方发送记录与中继日志。|No delivery receipt confirmed; check send logs and relay logs below.|送信完了を確認できませんでした。下の送信履歴を確認してください。')
+     lastTestFeedback={ok:false,msg:errMsg}
+     testErr.textContent=errMsg;testErr.hidden=false
     }
    }catch(e){
     if(disposed)return
-    testErr.textContent=message(e)
+    const errMsg=message(e)
+    lastTestFeedback={ok:false,msg:errMsg}
+    testErr.textContent=errMsg;testErr.hidden=false
    }finally{
     sending=false
     sendTestBtn.disabled=!ownValid||!configured
-    void loadStatus()
+    void loadStatus('send')
     void loadLogs(false)
    }
   },'primary')
+  sendTestBtn.dataset.smtpFocus='send'
   if(!ownValid||!configured)sendTestBtn.disabled=true
 
   const testKids:Child[]=[
@@ -1350,20 +1403,25 @@ export function smtpPanel(signal?:AbortSignal){
     row(link('前往个人设置|Open personal settings|個人設定を開く','settings','outline'))
    )
   }
-  testKids.push(testResult,testErr,row(sendTestBtn,btn('刷新状态|Refresh status|状態を更新',()=>void loadStatus(),'outline')))
+  const refreshStatusBtn=btn('刷新状态|Refresh status|状態を更新',()=>void loadStatus('refresh'),'outline')
+  refreshStatusBtn.dataset.smtpFocus='refresh'
+  testKids.push(testErr,testResult,row(sendTestBtn,refreshStatusBtn))
 
   statusHost.replaceChildren(infoCard,card(...testKids))
+  if(focusKey)queueMicrotask(()=>restoreSmtpFocus(focusKey))
  }
 
- const loadStatus=async()=>{
+ const loadStatus=async(focusKey?:'send'|'refresh')=>{
   try{
    const res=await api('/admin/settings/smtp','GET',undefined,signal)
    if(disposed)return
    const st=(res.smtpStatus&&typeof res.smtpStatus==='object'?res.smtpStatus:{}) as Data
-   renderStatus(st)
+   renderStatus(st,focusKey)
   }catch(e){
    if(disposed)return
-   statusHost.replaceChildren(card(h('div','error',message(e)),btn('重试|Retry|再試行',()=>void loadStatus(),'outline')))
+   const retryBtn=btn('重试|Retry|再試行',()=>void loadStatus('refresh'),'outline')
+   statusHost.replaceChildren(card(h('div','error',message(e)),retryBtn))
+   if(focusKey)queueMicrotask(()=>{if(retryBtn.isConnected&&!document.querySelector('dialog[open]'))retryBtn.focus({preventScroll:true})})
   }
  }
 
@@ -1372,6 +1430,7 @@ export function smtpPanel(signal?:AbortSignal){
  logsPager.append(moreBtn)
 
  const renderLogs=()=>{
+  const hadFocusInLogs=logsTable.contains(document.activeElement)
   logsSummary.textContent=t('已加载发送记录|Loaded send logs|読み込み済み送信履歴')+' · '+items.length+(hasMore?'+':'')
   moreBtn.hidden=!hasMore
   moreBtn.disabled=loadingMore
@@ -1392,6 +1451,9 @@ export function smtpPanel(signal?:AbortSignal){
     meta
    )
   }):[card(hint(empty))]))
+  if(hadFocusInLogs&&!document.querySelector('dialog[open]')){
+   ;(resetLogsBtnRef||refreshLogsBtnRef)?.focus({preventScroll:true})
+  }
  }
 
  const loadLogs=async(append:boolean)=>{
@@ -1434,10 +1496,18 @@ export function smtpPanel(signal?:AbortSignal){
   row(field(labels.result,select('status',statusChoices,'')),field(labels.purpose,select('purpose',purposeChoices,''))),
   row(field('起始时间|From|開始',input('from','datetime-local')),field('截止时间（不含）|Until (exclusive)|終了（含まない）',input('to','datetime-local')))
  )
- const logControls=row(
-  btn('刷新记录|Refresh logs|履歴を更新',()=>{nextBefore='';hasMore=false;void loadLogs(false)},'outline'),
-  btn('清空筛选|Reset filters|条件をクリア',()=>{filterForm.reset();activeFilters={};nextBefore='';hasMore=false;void loadLogs(false)},'outline')
- )
+ refreshLogsBtnRef=btn('刷新记录|Refresh logs|履歴を更新',()=>{nextBefore='';hasMore=false;void loadLogs(false)},'outline')
+ resetLogsBtnRef=btn('清空筛选|Reset filters|条件をクリア',()=>{
+  filterForm.reset()
+  for(const el of filterForm.querySelectorAll<HTMLElement>('[aria-invalid="true"]'))el.removeAttribute('aria-invalid')
+  const errEl=filterForm.querySelector<HTMLElement>('[role="alert"]')
+  if(errEl)errEl.textContent=''
+  activeFilters={}
+  nextBefore='';hasMore=false
+  void loadLogs(false)
+  resetLogsBtnRef?.focus({preventScroll:true})
+ },'outline')
+ const logControls=row(refreshLogsBtnRef,resetLogsBtnRef)
 
  statusHost.replaceChildren(card(h('div','loading',t('加载中…|Loading…|読み込み中…'))))
  void loadStatus()
@@ -1459,15 +1529,21 @@ export function smtpPanel(signal?:AbortSignal){
 
 export const transfersLabel='远端传输|Remote transfers|リモート転送'
 export function transfers(poolId=''){
- const results=div(),filter=select('status',{'':'全部|All|すべて',queued:'等待传输|Queued|待機中',failed:'失败|Failed|失敗',done:'完成|Done|完了'})
+ const results=div(),summary=hint(''),filter=select('status',{'':'全部|All|すべて',queued:'等待传输|Queued|待機中',failed:'失败|Failed|失敗',done:'完成|Done|完了'})
+ summary.setAttribute('role','status')
+ summary.setAttribute('aria-live','polite')
  filter.setAttribute('aria-label',t('按传输状态筛选|Filter transfers by status|転送ステータスで絞り込み'))
+ const ctrl=new AbortController()
  const update=()=>load(results,async()=>{
- const items=await list('/admin/transfers'+query({poolId}))
- const rows=items.filter(x=>!filter.value||x.status===filter.value)
- return rows.length?rows.map(r=>card(facts(r))):[hint(empty)]
+  const res=await api('/admin/transfers'+query({poolId}),'GET',undefined,ctrl.signal)
+  const items:Data[]=Array.isArray(res?.items)?res.items:[]
+  const rows=items.filter(x=>!filter.value||x.status===filter.value)
+  summary.textContent=`${t('已加载传输记录|Loaded transfer records|読み込み済み転送記録')} · ${rows.length}`
+  return rows.length?rows.map(r=>card(facts(r))):[hint(empty)]
  })
  filter.onchange=update
- const d=modal(transfersLabel,hint('按最近更新显示最多 500 条。|Up to 500 latest updates.|最新500件を表示します。'),row(filter,btn('刷新|Refresh|更新',update,'outline')),results)
+ const d=modal(transfersLabel,hint('按最近更新显示最多 500 条。|Up to 500 latest updates.|最新500件を表示します。'),row(filter,btn('刷新|Refresh|更新',update,'outline')),summary,results)
+ d.addEventListener('close',()=>ctrl.abort(),{once:true})
  d.append(row(btn(closeText,()=>d.close(),'end outline')))
  void update()
 }

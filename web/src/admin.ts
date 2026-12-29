@@ -3,7 +3,7 @@ import {ApiError,localURL, api, post, patch, del, list, id, query, type Data} fr
 import {
   h, div, row, card, btn, link, go, topErrorForm, input, select, field,
   itemField, title, hint, t, lang, state, toast, fail, load, modal, ask, confirmAssetAction, message,
-  copy, copyStrict, trackIme, facts, date, size, pages, labels, statusName, closeText, save, remove, back, empty,
+  copyStrict, trackIme, facts, date, size, pages, labels, statusName, closeText, save, remove, back, empty,
   retry, done, refresh, userAvatar, adminPages, normalizeLangCode,
   saveProxyWarn, readProxyWarn, clearProxyWarn, hasSetupOutcomeHint, registerUnsavedGuard, confirmLeaveIfUnsaved,
   lazyChunk, lazyMount, type PageLang, type Child, type Action
@@ -1058,10 +1058,13 @@ function providersCatalogPanel(res:Data,enabledGetter:()=>boolean,authMod:{provi
      const envs:string[]=Array.isArray(p.environments)?p.environments.map(String):['desktop','mobile','wechat_in']
      const envSummary=envs.map(e=>t(envLabels[e]||e)).join(' / ')
      const cbPath=String(p.callbackPath||('/api/v1/auth/'+pid+'/callback'))
+     const provDisplay=authMod.providerName(pid,String(p.name||''))
+     const cbCopyBtn:HTMLButtonElement=btn('复制|Copy|コピー',()=>copyStrict(location.origin+cbPath,'已复制回调地址|Callback URL copied|コールバックURLをコピーしました',false,()=>{if(cbCopyBtn.isConnected)cbCopyBtn.focus({preventScroll:true})}),'outline')
+     cbCopyBtn.setAttribute('aria-label',`${t('复制|Copy|コピー')}：${provDisplay} ${t('回调地址|callback URL|コールバックURL')}`)
      const cbRow=h('div','row poolIdRow',
       h('small','muted',t('回调路径（只读）|Callback path (read-only)|コールバック経路（読み取り専用）')+'：'),
       h('code','wrap',cbPath),
-      btn('复制|Copy|コピー',()=>copy(location.origin+cbPath),'outline')
+      cbCopyBtn
      )
      const warnUnion=(pid==='wechat'||pid==='wechat-in')&&cfg&&p.wechatUnionConfigured===false
       ?h('p','envNotice wrap',t('未配置跨入口 Group（unionid 关联），微信扫码与微信内登录将被视为两个独立身份。|Cross-entry Group (unionid) is not configured; WeChat QR and WeChat in-app will map to separate identities.|Group（unionid連携）未設定のため、QRログインとWeChat内ログインは別ID扱いとなります。'))
@@ -2565,7 +2568,13 @@ function usersPanel(signal?:AbortSignal){
     const res=await fn() as Data
     scheduleRestoreFocus(uid,actionKey)
     await fetchPage(false)
-    if(res?.url)modal(adminPages.users,userIdentityBar(r),h('p','wrap',localURL(res.url)),btn('复制|Copy|コピー',()=>copy(localURL(res.url))))
+    if(res?.url){
+     const linkUrl=localURL(res.url)
+     const cpBtn:HTMLButtonElement=btn('复制|Copy|コピー',()=>copyStrict(linkUrl,'已复制一次性链接|One-time link copied|ワンタイムリンクをコピーしました',false,()=>{if(cpBtn.isConnected)cpBtn.focus({preventScroll:true})}),'primary')
+     cpBtn.setAttribute('aria-label',`${t('复制|Copy|コピー')}：${String(r.username||r.id)}`)
+     let linkDlg:HTMLDialogElement
+     linkDlg=modal(adminPages.users,userIdentityBar(r),h('p','wrap',linkUrl),row(cpBtn,btn(closeText,()=>linkDlg.close(),'end outline')))
+    }
    }
    const command=(name:string,op:string,fn:Action=()=>post(item+'/'+op),cls='',actionKey=op||'delete')=>{
     const b=btn(name,()=>{markCurrentUser(uid);ask(name,r.username||r.id,()=>runOp(fn,actionKey))},cls)
@@ -3476,7 +3485,13 @@ function records(key:string){
  const run=async(fn:Action)=>{
  const r=await fn() as Data
  await refresh()
- if(r?.url)modal(adminPages[key],h('p','wrap',localURL(r.url)),btn('复制|Copy|コピー',()=>copy(localURL(r.url))))
+ if(r?.url){
+  const linkUrl=localURL(r.url)
+  const cpBtn:HTMLButtonElement=btn('复制|Copy|コピー',()=>copyStrict(linkUrl,'已复制链接|Link copied|リンクをコピーしました',false,()=>{if(cpBtn.isConnected)cpBtn.focus({preventScroll:true})}),'primary')
+  cpBtn.setAttribute('aria-label',`${t('复制|Copy|コピー')}：${t(adminPages[key])}`)
+  let linkDlg:HTMLDialogElement
+  linkDlg=modal(adminPages[key],h('p','wrap',linkUrl),row(cpBtn,btn(closeText,()=>linkDlg.close(),'end outline')))
+ }
  }
  const chosen=new Set<string>()
  if(key==='users'&&root())ops.append(btn('批量协议权限|Batch permissions|権限の一括変更',()=>openPermissions([...chosen]),'outline'))
