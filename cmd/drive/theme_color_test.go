@@ -26,13 +26,18 @@ func TestCustomPrimaryThemeWCAGContrastBlackCapAndSiteAPI(t *testing.T) {
 		{"#B23F73", false}, // sakura primary
 		{"#2F5BD3", false}, // azure primary
 		{"#F59E0B", false}, // amber
+		{"#FFBF00", false}, // gold-amber (previously <4.5 on light hover #FFF0F6)
 	}
 
+	lightBg := rgbColor{0xFF, 0xF8, 0xFB}
 	lightSurface := rgbColor{0xFF, 0xFF, 0xFF}
 	lightSunken := rgbColor{0xFF, 0xF3, 0xF8}
+	lightHoverSurf := rgbColor{0xFF, 0xF0, 0xF6}
 	darkSurface := rgbColor{0x24, 0x1A, 0x21}
+	darkHoverSurf := rgbColor{0x2E, 0x1F, 0x28}
 	darkSelected := rgbColor{0x3A, 0x22, 0x30}
 	blackBg := rgbColor{0x00, 0x00, 0x00}
+	blackHoverSurf := rgbColor{0x14, 0x14, 0x14}
 	blackOverlay := rgbColor{0x16, 0x16, 0x16}
 	blackText := rgbColor{0xED, 0xED, 0xED}
 
@@ -49,26 +54,32 @@ func TestCustomPrimaryThemeWCAGContrastBlackCapAndSiteAPI(t *testing.T) {
 		blackM := M(pt["black"].(M))
 
 		lp, ok := parseHexRGB(lightM.s("primary"))
+		lh, _ := parseHexRGB(lightM.s("hover"))
+		lpr, _ := parseHexRGB(lightM.s("press"))
 		lop, _ := parseHexRGB(lightM.s("onPrimary"))
 		lsel, _ := parseHexRGB(lightM.s("selected"))
-		if !ok || contrastRatio(lp, lightSurface) < 4.5 || contrastRatio(lp, lightSunken) < 4.5 || contrastRatio(lp, lsel) < 4.5 || contrastRatio(lp, lop) < 4.5 {
+		if !ok || contrastRatio(lp, lightBg) < 4.5 || contrastRatio(lp, lightSurface) < 4.5 || contrastRatio(lp, lightSunken) < 4.5 || contrastRatio(lp, lightHoverSurf) < 4.5 || contrastRatio(lp, lsel) < 4.5 || contrastRatio(lp, lop) < 4.5 || contrastRatio(lh, lightHoverSurf) < 4.5 || contrastRatio(lh, lop) < 4.5 || contrastRatio(lpr, lightHoverSurf) < 4.5 || contrastRatio(lpr, lop) < 4.5 {
 			t.Fatalf("color %s light mode contrast below 4.5:1: %v", tc.hex, lightM)
 		}
 
 		dp, ok := parseHexRGB(darkM.s("primary"))
+		dh, _ := parseHexRGB(darkM.s("hover"))
+		dpr, _ := parseHexRGB(darkM.s("press"))
 		dop, _ := parseHexRGB(darkM.s("onPrimary"))
-		if !ok || contrastRatio(dp, darkSurface) < 4.5 || contrastRatio(dp, darkSelected) < 4.5 || contrastRatio(dp, dop) < 4.5 {
+		if !ok || contrastRatio(dp, darkSurface) < 4.5 || contrastRatio(dp, darkHoverSurf) < 4.5 || contrastRatio(dp, darkSelected) < 4.5 || contrastRatio(dp, dop) < 4.5 || contrastRatio(dh, darkSelected) < 4.5 || contrastRatio(dh, dop) < 4.5 || contrastRatio(dpr, darkSelected) < 4.5 || contrastRatio(dpr, dop) < 4.5 {
 			t.Fatalf("color %s dark mode contrast below 4.5:1: %v", tc.hex, darkM)
 		}
 
 		bp, ok := parseHexRGB(blackM.s("primary"))
+		bh, _ := parseHexRGB(blackM.s("hover"))
+		bpr, _ := parseHexRGB(blackM.s("press"))
 		bop, _ := parseHexRGB(blackM.s("onPrimary"))
 		bsel, okSel := parseHexRGB(blackM.s("selected"))
 		// THM-14.2: every black-mode fill surface MUST be <= #161616 on every channel.
 		if !ok || !okSel || bsel.R > 0x16 || bsel.G > 0x16 || bsel.B > 0x16 {
 			t.Fatalf("color %s black mode selected exceeded #161616 cap: %v", tc.hex, blackM)
 		}
-		if contrastRatio(bp, blackBg) < 4.5 || contrastRatio(bp, blackOverlay) < 4.5 || contrastRatio(bp, bsel) < 4.5 || contrastRatio(bp, bop) < 4.5 || contrastRatio(blackText, bsel) < 4.5 {
+		if contrastRatio(bp, blackBg) < 4.5 || contrastRatio(bp, blackHoverSurf) < 4.5 || contrastRatio(bp, blackOverlay) < 4.5 || contrastRatio(bp, bsel) < 4.5 || contrastRatio(bp, bop) < 4.5 || contrastRatio(bh, blackOverlay) < 4.5 || contrastRatio(bh, bop) < 4.5 || contrastRatio(bpr, blackOverlay) < 4.5 || contrastRatio(bpr, bop) < 4.5 || contrastRatio(blackText, bsel) < 4.5 {
 			t.Fatalf("color %s black mode contrast below 4.5:1: %v", tc.hex, blackM)
 		}
 	}

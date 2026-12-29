@@ -160,23 +160,27 @@ func computeCustomPrimaryTheme(rawHex string) (M, string) {
 	// Danger proximity check (red/orange-red danger zone, non-blocking warning per THM-14).
 	dangerClose := s >= 0.25 && (h <= 22.0 || h >= 340.0)
 
-	// 1. Light mode: surface #FFFFFF, surface-sunken #FFF3F8, onPrimary #FFFFFF, text #3A1F2E.
+	// 1. Light mode: bg #FFF8FB, surface #FFFFFF, surface-sunken #FFF3F8, hover #FFF0F6, onPrimary #FFFFFF, text #3A1F2E.
+	lightBg := rgbColor{0xFF, 0xF8, 0xFB}
 	lightSurface := rgbColor{0xFF, 0xFF, 0xFF}
 	lightSunken := rgbColor{0xFF, 0xF3, 0xF8}
+	lightHoverSurf := rgbColor{0xFF, 0xF0, 0xF6}
 	lightText := rgbColor{0x3A, 0x1F, 0x2E}
 	lightOnPrimary := rgbColor{0xFF, 0xFF, 0xFF}
 	lightSelected := mixRGB(lightSurface, hslToRGB(h, math.Min(s, 0.85), 0.50), 0.11)
 	lightOK := func(c rgbColor) bool {
 		return contrastRatio(c, lightOnPrimary) >= 4.5 &&
+			contrastRatio(c, lightBg) >= 4.5 &&
 			contrastRatio(c, lightSurface) >= 4.5 &&
 			contrastRatio(c, lightSunken) >= 4.5 &&
+			contrastRatio(c, lightHoverSurf) >= 4.5 &&
 			contrastRatio(c, lightSelected) >= 4.5 &&
 			contrastRatio(lightText, lightSelected) >= 4.5
 	}
 	lightPrimary := chosen
 	lightL := origL
 	if !lightOK(lightPrimary) {
-		lo, hi := 0.0, math.Min(origL, 0.55)
+		lo, hi := 0.0, origL
 		if !lightOK(hslToRGB(h, s, lo)) {
 			return nil, "light:primary/surface"
 		}
@@ -196,14 +200,15 @@ func computeCustomPrimaryTheme(rawHex string) (M, string) {
 	}
 	lightHover := hslToRGB(h, s, math.Max(0.0, lightL-0.05))
 	lightPress := hslToRGB(h, s, math.Max(0.0, lightL-0.10))
-	if contrastRatio(lightHover, lightOnPrimary) < 4.5 || contrastRatio(lightPress, lightOnPrimary) < 4.5 {
+	if !lightOK(lightHover) || !lightOK(lightPress) {
 		return nil, "light:primaryHover/onPrimary"
 	}
 
-	// 2. Dark mode: bg #1A1218, surface #241A21, overlay #2C2029, selected #3A2230, onPrimary #0B0B0D.
+	// 2. Dark mode: bg #1A1218, surface #241A21, overlay #2C2029, hover #2E1F28, selected #3A2230, onPrimary #0B0B0D.
 	darkBg := rgbColor{0x1A, 0x12, 0x18}
 	darkSurface := rgbColor{0x24, 0x1A, 0x21}
 	darkOverlay := rgbColor{0x2C, 0x20, 0x29}
+	darkHoverSurf := rgbColor{0x2E, 0x1F, 0x28}
 	darkSelected := rgbColor{0x3A, 0x22, 0x30}
 	darkOnPrimary := rgbColor{0x0B, 0x0B, 0x0D}
 	darkOK := func(c rgbColor) bool {
@@ -211,12 +216,13 @@ func computeCustomPrimaryTheme(rawHex string) (M, string) {
 			contrastRatio(c, darkBg) >= 4.5 &&
 			contrastRatio(c, darkSurface) >= 4.5 &&
 			contrastRatio(c, darkOverlay) >= 4.5 &&
+			contrastRatio(c, darkHoverSurf) >= 4.5 &&
 			contrastRatio(c, darkSelected) >= 4.5
 	}
 	darkPrimary := chosen
 	darkL := origL
 	if !darkOK(darkPrimary) {
-		lo, hi := math.Max(origL, 0.45), 0.96
+		lo, hi := math.Min(origL, 0.96), 0.96
 		if !darkOK(hslToRGB(h, s, hi)) {
 			return nil, "dark:primary/surface"
 		}
@@ -235,15 +241,19 @@ func computeCustomPrimaryTheme(rawHex string) (M, string) {
 		return nil, "dark:primary/surface"
 	}
 	darkHover := hslToRGB(h, s, math.Min(0.96, darkL+0.05))
-	darkPress := hslToRGB(h, s, math.Max(darkL-0.04, 0.50))
+	if !darkOK(darkHover) {
+		darkHover = darkPrimary
+	}
+	darkPress := hslToRGB(h, s, math.Max(darkL-0.04, 0.0))
 	if !darkOK(darkPress) {
 		darkPress = darkPrimary
 	}
 
-	// 3. Black (AMOLED) mode: bg #000000, surface #0D0D0D, overlay #161616, text #EDEDED, onPrimary #000000.
+	// 3. Black (AMOLED) mode: bg #000000, surface #0D0D0D, hover #141414, overlay #161616, text #EDEDED, onPrimary #000000.
 	// THM-14.2: every filled background surface in black mode MUST stay <= #161616 on every RGB channel.
 	blackBg := rgbColor{0x00, 0x00, 0x00}
 	blackSurface := rgbColor{0x0D, 0x0D, 0x0D}
+	blackHoverSurf := rgbColor{0x14, 0x14, 0x14}
 	blackOverlay := rgbColor{0x16, 0x16, 0x16}
 	blackText := rgbColor{0xED, 0xED, 0xED}
 	blackOnPrimary := rgbColor{0x00, 0x00, 0x00}
@@ -263,6 +273,7 @@ func computeCustomPrimaryTheme(rawHex string) (M, string) {
 		return contrastRatio(c, blackOnPrimary) >= 4.5 &&
 			contrastRatio(c, blackBg) >= 4.5 &&
 			contrastRatio(c, blackSurface) >= 4.5 &&
+			contrastRatio(c, blackHoverSurf) >= 4.5 &&
 			contrastRatio(c, blackOverlay) >= 4.5 &&
 			contrastRatio(c, blackSelected) >= 4.5 &&
 			contrastRatio(blackText, blackSelected) >= 4.5
@@ -270,7 +281,7 @@ func computeCustomPrimaryTheme(rawHex string) (M, string) {
 	blackPrimary := chosen
 	blackL := origL
 	if !blackOK(blackPrimary) {
-		lo, hi := math.Max(origL, 0.45), 0.96
+		lo, hi := math.Min(origL, 0.96), 0.96
 		if !blackOK(hslToRGB(h, s, hi)) {
 			return nil, "black:primary/surface"
 		}
@@ -289,7 +300,10 @@ func computeCustomPrimaryTheme(rawHex string) (M, string) {
 		return nil, "black:primary/surface"
 	}
 	blackHover := hslToRGB(h, s, math.Min(0.96, blackL+0.05))
-	blackPress := hslToRGB(h, s, math.Max(blackL-0.04, 0.50))
+	if !blackOK(blackHover) {
+		blackHover = blackPrimary
+	}
+	blackPress := hslToRGB(h, s, math.Max(blackL-0.04, 0.0))
 	if !blackOK(blackPress) {
 		blackPress = blackPrimary
 	}

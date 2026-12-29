@@ -822,17 +822,31 @@ function previewCustomPrimary(rawHex:string){
  const ref=hsl(h,Math.min(s,0.85),0.5)
  const mix=(a:[number,number,number],b:[number,number,number],t:number):[number,number,number]=>[Math.round(a[0]*(1-t)+b[0]*t),Math.round(a[1]*(1-t)+b[1]*t),Math.round(a[2]*(1-t)+b[2]*t)]
  const lSel=mix([255,255,255],ref,0.11)
- const lOK=(c:[number,number,number])=>cr(c,[255,255,255])>=4.5&&cr(c,[255,243,248])>=4.5&&cr(c,lSel)>=4.5
- let lCol=rgb
- if(!lOK(lCol)){let lo=0,hi=Math.min(origL,0.55);for(let i=0;i<24;i++){const mid=(lo+hi)/2;if(lOK(hsl(h,s,mid)))lo=mid;else hi=mid}lCol=hsl(h,s,lo)}
- const dOK=(c:[number,number,number])=>cr(c,[11,11,13])>=4.5&&cr(c,[36,26,33])>=4.5&&cr(c,[58,34,48])>=4.5
+ const lOK=(c:[number,number,number])=>cr(c,[255,255,255])>=4.5&&cr(c,[255,248,251])>=4.5&&cr(c,[255,243,248])>=4.5&&cr(c,[255,240,246])>=4.5&&cr(c,lSel)>=4.5&&cr([58,31,46],lSel)>=4.5
+ let lCol=rgb,lL=origL
+ if(!lOK(lCol)){let lo=0,hi=origL;for(let i=0;i<24;i++){const mid=(lo+hi)/2;if(lOK(hsl(h,s,mid)))lo=mid;else hi=mid}lL=lo;lCol=hsl(h,s,lL)}
+ const lHover=hsl(h,s,Math.max(0,lL-0.05)),lPress=hsl(h,s,Math.max(0,lL-0.10))
+ const dOK=(c:[number,number,number])=>cr(c,[11,11,13])>=4.5&&cr(c,[26,18,24])>=4.5&&cr(c,[36,26,33])>=4.5&&cr(c,[44,32,41])>=4.5&&cr(c,[46,31,40])>=4.5&&cr(c,[58,34,48])>=4.5
  let dCol=rgb
- if(!dOK(dCol)){let lo=Math.max(origL,0.45),hi=0.96;for(let i=0;i<24;i++){const mid=(lo+hi)/2;if(dOK(hsl(h,s,mid)))hi=mid;else lo=mid}dCol=hsl(h,s,hi)}
+ if(!dOK(dCol)){let lo=Math.min(origL,0.96),hi=0.96;for(let i=0;i<24;i++){const mid=(lo+hi)/2;if(dOK(hsl(h,s,mid)))hi=mid;else lo=mid}dCol=hsl(h,s,hi)}
  const bSel:[number,number,number]=[Math.min(22,Math.round(ref[0]*22/255)),Math.min(22,Math.round(ref[1]*22/255)),Math.min(22,Math.round(ref[2]*22/255))]
- const bOK=(c:[number,number,number])=>cr(c,[0,0,0])>=4.5&&cr(c,[22,22,22])>=4.5&&cr(c,bSel)>=4.5
+ const bOK=(c:[number,number,number])=>cr(c,[0,0,0])>=4.5&&cr(c,[13,13,13])>=4.5&&cr(c,[20,20,20])>=4.5&&cr(c,[22,22,22])>=4.5&&cr(c,bSel)>=4.5&&cr([237,237,237],bSel)>=4.5
  let bCol=rgb
- if(!bOK(bCol)){let lo=Math.max(origL,0.45),hi=0.96;for(let i=0;i<24;i++){const mid=(lo+hi)/2;if(bOK(hsl(h,s,mid)))hi=mid;else lo=mid}bCol=hsl(h,s,hi)}
- return {chosen:clean,dangerClose,light:toHex(lCol),dark:toHex(dCol),black:toHex(bCol),blackSelected:toHex(bSel)}
+ if(!bOK(bCol)){let lo=Math.min(origL,0.96),hi=0.96;for(let i=0;i<24;i++){const mid=(lo+hi)/2;if(bOK(hsl(h,s,mid)))hi=mid;else lo=mid}bCol=hsl(h,s,hi)}
+ const round1=(v:number)=>Math.round(v*10)/10
+ const ok=lOK(lCol)&&lOK(lHover)&&lOK(lPress)&&dOK(dCol)&&bOK(bCol)&&bSel.every(v=>v<=22)
+ return {
+  chosen:clean,
+  ok,
+  dangerClose,
+  light:toHex(lCol),
+  dark:toHex(dCol),
+  black:toHex(bCol),
+  blackSelected:toHex(bSel),
+  lightMin:round1(Math.min(cr(lCol,[255,255,255]),cr(lCol,[255,248,251]),cr(lCol,[255,243,248]),cr(lCol,[255,240,246]),cr(lCol,lSel))),
+  darkMin:round1(Math.min(cr(dCol,[11,11,13]),cr(dCol,[26,18,24]),cr(dCol,[36,26,33]),cr(dCol,[44,32,41]),cr(dCol,[46,31,40]),cr(dCol,[58,34,48]))),
+  blackMin:round1(Math.min(cr(bCol,[0,0,0]),cr(bCol,[13,13,13]),cr(bCol,[20,20,20]),cr(bCol,[22,22,22]),cr(bCol,bSel)))
+ }
 }
 export function branding(values:Data){
  const primary=input('primary','color',values.primary||'#b23f73')
@@ -846,8 +860,13 @@ export function branding(values:Data){
   const p=previewCustomPrimary(primary.value)
   if(!p){colorReport.replaceChildren();return}
   const rows:Child[]=[
-   hint(`${t('您选择的主色|Chosen color|選択色')}：${p.chosen} · ${t('浅色实际|Light actual|ライト実際')}：${p.light} · ${t('深色实际|Dark actual|ダーク実際')}：${p.dark} · ${t('纯黑实际|Black actual|純黒実際')}：${p.black}（${t('纯黑选中底色上限 ≤#161616|Black fill cap ≤#161616|純黒塗り上限 ≤#161616')}：${p.blackSelected}）。${t('保存时由服务端重新计算 WCAG 2.2 AA 对比度（文字 ≥4.5:1），固定状态色、文件类型色与纯黑背景不变。|The server recomputes WCAG 2.2 AA contrast (text ≥4.5:1) on save; status colors, file-type colors, and pure-black surfaces stay fixed.|保存時にサーバー側で WCAG 2.2 AA（文字 ≥4.5:1）を再計算します。状態色・ファイル種別色・純黒背景は固定です。')}`)
+   hint(`${t('您选择的主色|Chosen color|選択色')}：${p.chosen} · ${t('浅色实际|Light actual|ライト実際')}：${p.light} (${p.lightMin}:1) · ${t('深色实际|Dark actual|ダーク実際')}：${p.dark} (${p.darkMin}:1) · ${t('纯黑实际|Black actual|純黒実際')}：${p.black} (${p.blackMin}:1，${t('纯黑选中底色上限 ≤#161616|Black fill cap ≤#161616|純黒塗り上限 ≤#161616')}：${p.blackSelected})。${t('保存时由服务端重新计算 WCAG 2.2 AA 对比度（文字 ≥4.5:1），固定状态色、文件类型色与纯黑背景不变。|The server recomputes WCAG 2.2 AA contrast (text ≥4.5:1) on save; status colors, file-type colors, and pure-black surfaces stay fixed.|保存時にサーバー側で WCAG 2.2 AA（文字 ≥4.5:1）を再計算します。状態色・ファイル種別色・純黒背景は固定です。')}`)
   ]
+  if(!p.ok){
+   const errNote=h('p','error wrap',t('当前主色在自动调整深浅后仍无法同时满足浅色、深色与纯黑模式的 WCAG 2.2 AA 对比度（≥4.5:1）及纯黑填充上限（≤#161616），保存时将被服务端拒绝。|This primary color cannot satisfy WCAG 2.2 AA contrast (≥4.5:1) and the pure-black fill cap (≤#161616) across light, dark, and black modes even after adjustment; saving will be rejected by the server.|このメインカラーは明度調整後もライト・ダーク・純黒の WCAG 2.2 AA 対比（≥4.5:1）および純黒塗り上限（≤#161616）を満たせないため、保存時にサーバーで拒否されます。'))
+   errNote.role='alert'
+   rows.push(errNote)
+  }
   if(p.dangerClose){
    rows.push(h('p','envNotice wrap',t('提示：所选主色与危险警示色较为接近，请留意按钮与删除操作的区分（不阻止保存；界面状态仍通过图标与文字区分）。|Note: this color is close to the danger color—saving is still allowed, and states remain distinguished by icons and labels.|注意：選択色が危険・警告色に近い色相です（保存は可能です。状態はアイコンと文字でも区別されます）。')))
   }
