@@ -1232,7 +1232,10 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  }
  const controls:Child[]=[]
  const captcha=key==='captcha'?await verification(values.routes):undefined
- if(captcha)controls.push(captcha.routesBox)
+ if(captcha)controls.push(
+  captcha.routesBox,
+  hint('修改立即生效。开启「受攻击模式」将对登录启用更强人机验证并收紧注册/发码限额；关闭受攻击模式或切回更低强度渠道会降低防护，并记录设置历史与审计，超级管理员可随时回滚。|Changes apply immediately. Enabling Attack mode strengthens sign-in verification and tightens registration/email limits; disabling Attack mode or lowering channel strength reduces protection and is logged in Settings history and Audit log for superadmin rollback.|変更は即時反映されます。攻撃モードを有効にするとログイン認証が強化され登録・メール送信制限が引き締められます。解除や強度引き下げは設定履歴と監査ログに記録され、いつでもロールバックできます。')
+ )
  if(key==='auth')controls.push(hint('修改立即生效。放宽失败阈值、开启公开注册、开启「第三方首次登录自动建号」或关闭「普通用户强制开启二次验证」会降低防护，超级管理员可随时在设置历史中回滚。强制二次验证仅适用于普通用户，管理员与超级管理员不受此约束。|Changes apply immediately. Relaxing lockout thresholds, enabling public registration or third-party auto-registration, or turning off standard-user mandatory two-step verification lowers protection; super admins can roll back anytime in Settings history. Mandatory two-step verification applies only to standard users; administrators are always exempt.|変更は即時反映されます。制限緩和・公開登録や初回外部自動作成の有効化・一般ユーザー二段階認証必須化の解除は保護を弱めますが、変更履歴から戻せます。二段階認証の必須化は一般ユーザーのみ対象で、管理者は対象外です。'))
  if(key==='storage')controls.push(hint('修改立即生效。缩短回收站天数将在下次后台清理时生效；调整保留版本数或按天保留天数不会在后台追溯扫删未改动文件的存量旧版本，仅在后续写入新版本（覆盖或还原）时按新规则整理，已清理数据不会自动恢复。|Changes apply immediately. Shorter trash retention takes effect on the next background cleanup. Changing version count or day limits never retroactively sweeps untouched files in the background—retention applies only when a new version is written (overwrite or restore). Purged data cannot be automatically restored.|変更は即時反映されます。ゴミ箱保持日数の短縮は次回クリーンアップ時に適用されます。バージョン数や保持日数を変更しても未変更ファイルの既存履歴をバックグラウンドで遡及削除せず、次回の新バージョン作成時（上書き・復元）にのみ整理されます。削除済みデータは自動復元されません。'))
  if(key==='backup')controls.push(

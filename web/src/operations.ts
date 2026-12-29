@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {supported} from './channels'
 import {api,id,list,patch,post,query,response,type Data} from './api'
-import {btn,card,closeText,copyStrict,date,div,empty,facts,fail,field,form,h,hint,input,labels,lang,link,load,message,modal,row,select,size,state,statusName,t,title,toast,type Child} from './ui'
+import {btn,card,closeText,copyStrict,date,div,empty,facts,fail,field,form,topErrorForm,h,hint,input,labels,lang,link,load,message,modal,row,select,size,state,statusName,t,title,toast,type Child} from './ui'
 
 const backupPath='/admin/backup'
 export const limits:Record<string,[number,number]>={
@@ -1085,40 +1085,101 @@ export function adminVisits(signal?:AbortSignal){
 }
 
 const scenes:Data={login:'登录|Sign in|ログイン',register:'注册|Registration|登録',email:'发送邮件|Send email|メール送信',reset:'重置密码|Reset password|パスワード再設定',unlock:'访问加密分享|Unlock link|共有のロック解除'}
+const captchaProviderNames:Record<string,string>={
+ local:'内置·计算验证（PoW / 图形）|Built-in verification (PoW / image)|内蔵認証（計算検証／画像）',
+ turnstile:'Cloudflare Turnstile',
+ hcaptcha:'hCaptcha',
+ recaptcha:'Google reCAPTCHA',
+ friendly:'Friendly Captcha',
+ tencent:'腾讯云验证码|Tencent Captcha|Tencent Captcha',
+ aliyun:'阿里云验证码|Alibaba Cloud Captcha|Alibaba Cloud Captcha',
+ geetest:'极验 GeeTest|GeeTest|GeeTest'
+}
 export async function verification(routes:Data={}){
  const providers=await list('/admin/captcha')
- const local='本地图形或计算验证|Local image or automatic check|画像または自動認証'
- const routesBox=card(title('分场景验证|Verification by action|操作別認証'),
- hint('加强验证会关闭图形验证码。只有本机已加载且服务器已配置的渠道可选，请先测试。|Enhanced protection disables image challenges. Test configured channels with installed components before choosing them.|強化時は画像認証を使用できません。設定・導入済みの認証方法をテストしてから選択してください。'))
- for(const [scene,label] of Object.entries(scenes)){
- const selected=routes[scene]||'local'
- const choices:Data={local}
- for(const p of providers)if(p.configured&&supported(p.id))choices[p.id]=p.id
- if(!choices[selected])choices[selected]=selected+' · '+t('缺少组件|Component missing|部品なし')
- routesBox.append(field(label,select('scene.'+scene,choices,selected)))
+ const local='内置·计算验证（默认，不连接第三方）|Built-in local verification (default, no third-party calls)|内蔵ローカル認証（既定・外部通信なし）'
+ const providerLabel=(pid:string)=>captchaProviderNames[pid]?t(captchaProviderNames[pid]):pid
+ const routesBox=card(
+  title('分场景验证|Verification by action|操作別認証'),
+  hint('全新安装默认全部场景使用「内置·计算验证」（不连接外部服务）。开启受攻击模式后会停用图形验证码并加强登录防护；第三方渠道须先在服务器配置环境变量并通过下方测试后再选用。|Fresh installs default every action to built-in local verification (zero third-party calls). Attack mode disables image challenges and tightens sign-in protection; third-party providers must be configured on the server and tested below before use.|新規インストール時はすべての操作で内蔵ローカル認証が既定です（外部通信なし）。攻撃モード有効時は画像認証が無効化されます。外部プロバイダーはサーバー設定と下のテスト完了後に選択してください。')
+ )
+ const sceneSelects:Record<string,HTMLSelectElement>={}
+ const previewList=h('ul','stack')
+ const renderPreview=()=>{
+  const nodes:HTMLElement[]=[]
+  for(const [scene,label] of Object.entries(scenes)){
+   const cur=sceneSelects[scene]?.value||routes[scene]||'local'
+   const prov=providers.find(p=>p.id===cur)
+   const isLocal=cur==='local'
+   const ready=isLocal||Boolean(prov?.configured&&supported(cur))
+   const badge=isLocal
+    ?h('span','stateTag poolTag','✓ '+t('内置默认|Built-in default|内蔵既定'))
+    :ready
+     ?h('span','stateTag poolTag','✓ '+t('已配置|Configured|設定済み'))
+     :h('span','stateTag warn poolTag','! '+t('组件缺失或未配置|Missing component or unconfigured|部品なし／未設定'))
+   nodes.push(h('li','row',h('strong','',t(label)),h('span','wrap',providerLabel(cur)),badge))
+  }
+  previewList.replaceChildren(...nodes)
  }
- const checks=div()
+ for(const [scene,label] of Object.entries(scenes)){
+  const selected=routes[scene]||'local'
+  const choices:Data={local}
+  for(const p of providers)if(p.configured&&supported(p.id))choices[p.id]=providerLabel(p.id)
+  if(!choices[selected])choices[selected]=providerLabel(selected)+' · '+t('缺少组件|Component missing|部品なし')
+  const sel=select('scene.'+scene,choices,selected)
+  sel.addEventListener('change',renderPreview)
+  sceneSelects[scene]=sel
+  routesBox.append(field(label,sel))
+ }
+ renderPreview()
+ routesBox.append(h('div','siteReadOnlyBox stack',
+  h('strong','',t('当前草稿生效预览（只读）|Draft routing preview (read-only)|現在の下書きプレビュー（読み取り専用）')),
+  previewList
+ ))
+
+ const checks=card(
+  title('人机验证渠道清单与连通测试|Verification channels & testing|認証チャネル一覧とテスト'),
+  hint('渠道密钥仅在服务器环境变量管理，浏览器不展示或保存明文密钥；测试时请提交厂商生成的单次测试响应。|Channel secrets are managed only in server environment variables and are never shown or stored in the browser. Submit a single-use test response from the provider to verify.|秘密鍵はサーバー環境変数のみで管理され、ブラウザーには表示・保存されません。テストには提供元の使い捨て応答を使用してください。'),
+  row(
+   h('strong','',t(captchaProviderNames.local)),
+   h('span','stateTag poolTag','✓ '+t('内置可用|Built-in ready|内蔵利用可能')),
+   h('small','muted wrap',t('无需外网或密钥，全新安装默认兜底渠道。|No external network or keys required; default fallback on fresh installs.|外部通信・鍵不要。新規インストール時の既定チャネルです。'))
+  )
+ )
  for(const p of providers.filter(p=>!['image','local'].includes(p.id))){
- const line=row(h('strong','',p.id),hint(p.configured?'服务器已配置|Configured on server|サーバー設定済み':'未配置|Not configured|未設定'))
- if(p.configured)line.append(btn('测试|Test|テスト',()=>{
- const token=input('token','password');token.autocomplete='off'
- const extra=p.id==='tencent'?['randstr']:p.id==='geetest'?['lotNumber','captchaOutput','genTime']:[]
- const panel=modal(p.id,hint('提交厂商提供的单次测试响应。请勿输入密钥。|Use a single-use test response from the provider. Never enter private keys.|使い捨てテスト応答を入力します。秘密鍵は入力しないでください。'),
- form('提交测试|Run test|テストを実行',async v=>{
- token.value=''
- const result=await post('/admin/captcha/'+id(p.id)+'/test',v)
- if(result.ok!==true)throw Error(t('验证未通过|Verification failed|認証失敗'))
- panel.close();toast(t('验证通过|Verified|認証成功'))
- },field('测试响应|Test response|テスト応答',token,true),...extra.map(k=>field(k,input(k,'password'),true))))
- }))
- checks.append(line)
+  const hasWidget=supported(p.id)
+  const badge=p.configured
+   ?(hasWidget
+     ?h('span','stateTag poolTag','✓ '+t('服务器已配置且组件就绪|Configured & ready|設定済み・利用可能'))
+     :h('span','stateTag warn poolTag','! '+t('服务器已配置但缺少前端组件|Configured, frontend widget missing|設定済み・フロント部品未導入')))
+   :h('span','stateTag unknown poolTag',t('未配置|Not configured|未設定'))
+  const line=row(h('strong','',providerLabel(p.id)),badge)
+  if(p.configured){
+   const testBtn:HTMLButtonElement=btn('测试|Test|テスト',()=>{
+    const token=input('token','password');token.autocomplete='off'
+    const extra=p.id==='tencent'?['randstr']:p.id==='geetest'?['lotNumber','captchaOutput','genTime']:[]
+    const panel=modal(providerLabel(p.id),hint('提交厂商提供的单次测试响应。请勿输入密钥。|Use a single-use test response from the provider. Never enter private keys.|使い捨てテスト応答を入力します。秘密鍵は入力しないでください。'),
+     topErrorForm('提交测试|Run test|テストを実行',async v=>{
+      token.value=''
+      const result=await post('/admin/captcha/'+id(p.id)+'/test',v)
+      if(result.ok!==true)throw Error(t('验证未通过|Verification failed|認証失敗'))
+      panel.close();toast(t('验证通过|Verified|認証成功'))
+     },field('测试响应|Test response|テスト応答',token,true),...extra.map(k=>field(k,input(k,'password'),true))))
+    panel.dataset.customFocus='1'
+    panel.addEventListener('close',()=>{
+     if(testBtn.isConnected&&!document.querySelector('dialog[open]'))testBtn.focus({preventScroll:true})
+    },{once:true})
+   },'outline')
+   line.append(testBtn)
+  }
+  checks.append(line)
  }
  return {routesBox,checks,apply:(v:Data)=>{
- v.routes={}
- for(const scene of Object.keys(scenes)){
- v.routes[scene]=v['scene.'+scene]
- delete v['scene.'+scene]
- }
+  v.routes={}
+  for(const scene of Object.keys(scenes)){
+   v.routes[scene]=v['scene.'+scene]
+   delete v['scene.'+scene]
+  }
  }}
 }
 
