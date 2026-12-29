@@ -4755,7 +4755,7 @@ function records(key:string,signal?:AbortSignal){
      let targetWarnMsg=''
      let refreshErrMsg=''
      let uncertainAttempt:{targetId:string; targetLabel:string; preJobIds:Set<string>; preJobIdsReliable:boolean}|null=null
-     let uncertainTone:'alert'|'ok'='alert'
+     let uncertainCandidates:Data[]=[]
      let uncertainMsg=''
      let verifyingJobs=false
      let needListRefreshOnClose=false
@@ -4814,30 +4814,28 @@ function records(key:string,signal?:AbortSignal){
        const latestJobs=await list('/admin/jobs',ctrl.signal)
        if(closed||signal?.aborted||ctrl.signal.aborted||mySeq!==verifySeq||!dialog?.open)return
        const exactMatches=latestJobs.filter(j=>isPlainObj(j)&&j.kind===op&&j.source===sourceId&&j.target===attempt.targetId)
+       const srcLbl=poolDisplayLabel(curSource)
        if(attempt.preJobIdsReliable){
         const newMatches=exactMatches.filter(j=>typeof j.id==='string'&&j.id.trim()!==''&&!attempt.preJobIds.has(j.id.trim()))
+        uncertainCandidates=newMatches
         if(newMatches.length){
-         const hit=newMatches[0]
-         const jid=String(hit.id).trim()
-         const jst=String(hit.status||'queued')
-         submitted=true
          needListRefreshOnClose=true
-         uncertainTone='ok'
-         uncertainMsg=jst==='done'
-          ?t('已通过任务列表核实到本次新提交的任务（任务编号 %id，来源 %s → 目标 %d，当前状态：已完成），无需重复提交。|Verified your newly submitted job in the jobs list (Job ID %id, %s → %d, status: Completed). Do not re-submit.|タスク一覧で今回の新規タスクを確認しました（タスクID %id・%s → %d・状態：完了）。再送信は不要です。').replace('%id',jid).replace('%s',poolDisplayLabel(curSource)).replace('%d',attempt.targetLabel)
-          :t('已通过任务列表核实到本次新受理的任务（任务编号 %id，来源 %s → 目标 %d，当前状态：%st，尚未完成），无需重复提交；请在「后台任务」查看真实进展。|Verified your newly queued job in the jobs list (Job ID %id, %s → %d, status: %st, not yet finished). Do not re-submit; track progress in Jobs.|タスク一覧で今回の新規受付タスクを確認しました（タスクID %id・%s → %d・状態：%st・未完了）。再送信せず「タスク一覧」で進捗を確認してください。').replace('%id',jid).replace('%s',poolDisplayLabel(curSource)).replace('%d',attempt.targetLabel).replace('%st',statusName(jst))
+         uncertainMsg=newMatches.length===1
+          ?t('本次提交受理仍未确认：任务列表中出现 1 条可能相关的同类型同池任务（%s → %d）。因 /admin/jobs 无本次请求的唯一关联标识，且基线采集早于提交，无法排除并发管理员同池操作，不能推定为本次已受理；系统未自动重发且已保持防重提锁定，请结合下方编号、时间与状态核对。|Submission acceptance is still unconfirmed: 1 possibly related job for the same operation and pool IDs (%s → %d) appeared in the jobs list. Because /admin/jobs has no unique request correlation key and the baseline predates submission, concurrent admin actions cannot be ruled out and this cannot be treated as confirmed acceptance. Auto-resend is disabled and duplicate submission remains locked—inspect the ID, time, and status below.|今回の受付はまだ確定していません：タスク一覧に同一操作・同一プールID（%s → %d）の関連候補タスクが 1 件見つかりました。/admin/jobs にはリクエスト固有の識別子がなく基準取得も送信前のため、他管理者の並行操作を除外できず今回の受理確定とはみなせません。自動再送信は行わず重複送信ロックを維持しています。下のID・時刻・状態を確認してください。').replace('%s',srcLbl).replace('%d',attempt.targetLabel)
+          :t('本次提交受理仍未确认：任务列表中出现 %n 条可能相关的同类型同池任务（%s → %d）。因 /admin/jobs 无本次请求的唯一关联标识，无法确认哪条对应本次请求或是否来自并发管理员操作，不能推定本次已受理；系统未自动重发且已保持防重提锁定，请结合下方各任务编号、时间与状态核对。|Submission acceptance is still unconfirmed: %n possibly related jobs for the same operation and pool IDs (%s → %d) appeared in the jobs list. Because /admin/jobs has no unique request correlation key, none can be proven to belong to this request (concurrent admin actions cannot be ruled out). Auto-resend is disabled and duplicate submission remains locked—inspect each ID, time, and status below.|今回の受付はまだ確定していません：タスク一覧に同一操作・同一プールID（%s → %d）の関連候補タスクが %n 件見つかりました。/admin/jobs にはリクエスト固有の識別子がなく今回の送信分か他管理者の操作か判別できないため受理確定とはみなせません。自動再送信は行わず重複送信ロックを維持しています。各ID・時刻・状態を確認してください。').replace('%n',String(newMatches.length)).replace('%s',srcLbl).replace('%d',attempt.targetLabel)
         }else{
-         uncertainTone='alert'
-         uncertainMsg=t('已核查最新任务列表，暂未发现来源编号（%s）→ 目标编号（%d）的新增任务（已排除提交前既有任务及同名其他池）；若原请求仍在服务端处理中，请稍后再次核实或前往「后台任务」确认，切勿盲目重复提交。|Checked the latest jobs list: no new job was found for source ID (%s) → target ID (%d) (pre-existing jobs and same-named other pools excluded). If the request is still being processed on the server, verify again shortly or inspect Jobs before taking further action.|最新タスク一覧を確認しましたが、移行元ID（%s）→ 移行先ID（%d）の新規タスクはまだ見つかりませんでした（送信前の既存タスクおよび同名別プールは除外済み）。サーバー処理中の可能性があるため、時間をおいて再確認するか「タスク一覧」で確認してください。').replace('%s',sourceId).replace('%d',attempt.targetId)
+         uncertainMsg=t('本次提交受理仍未确认：当前未在任务列表中发现提交前快照之后新增的同类型同池任务（%s → %d，已排除提交前既有任务及同名其他池）；但原请求仍可能尚未落库或在服务端处理中，不能推定失败，系统未自动重发且已保持防重提锁定，请稍后重新核实或前往「后台任务」确认。|Submission acceptance is still unconfirmed: no new job for %s → %d was found beyond the pre-submit snapshot (pre-existing jobs and same-named other pools excluded). The request may still be processing on the server, so failure cannot be assumed. Auto-resend is disabled and duplicate submission remains locked—re-check shortly or inspect Jobs.|今回の受付はまだ確定していません：送信前スナップショット以降、%s → %d の新規タスクは一覧に見つかりませんでした（送信前タスクと同名別プールは除外済み）。サーバー処理中の可能性があるため失敗とはみなせません。自動再送信は行わず重複送信ロックを維持しています。時間をおいて再確認するか「タスク一覧」で確認してください。').replace('%s',srcLbl).replace('%d',attempt.targetLabel)
         }
        }else{
         const activeMatches=exactMatches.filter(j=>!['done','cancelled'].includes(String(j.status||'')))
-        uncertainTone='alert'
+        uncertainCandidates=activeMatches.length?activeMatches:exactMatches.slice(0,5)
         if(activeMatches.length){
-         const hit=activeMatches[0]
-         uncertainMsg=t('检测到来源编号（%s）→ 目标编号（%d）当前存在活跃任务（任务编号 %id，状态：%st）；因提交前未取得旧任务列表基线，无法单凭列表区分是否为本次新受理，请前往「后台任务」按编号与创建时间核实，切勿重复提交。|Found an active job for source ID (%s) → target ID (%d) (Job ID %id, status: %st). Because the pre-submit jobs baseline was unavailable, please check Jobs by ID and creation time to confirm whether it is from this submission; do not re-submit.|移行元ID（%s）→ 移行先ID（%d）で稼働中タスク（タスクID %id・状態：%st）を検出しましたが、送信前の基準一覧が未取得だったため今回の受付分か断定できません。「タスク一覧」で作成日時を確認し、重複送信は行わないでください。').replace('%s',sourceId).replace('%d',attempt.targetId).replace('%id',String(hit.id||t(unknownCap))).replace('%st',statusName(String(hit.status||'')))
+         needListRefreshOnClose=true
+         uncertainMsg=t('本次提交受理仍未确认：检测到 %s → %d 存在 %n 条可能相关的活跃任务；因提交前未取得任务列表基线且接口无本次请求唯一关联标识，不能推定为本次已受理。系统未自动重发且已保持防重提锁定，请结合下方编号、时间与状态前往「后台任务」核实。|Submission acceptance is still unconfirmed: found %n possibly related active job(s) for %s → %d. Because the pre-submit jobs baseline was unavailable and /admin/jobs has no unique request correlation key, this cannot be treated as confirmed acceptance. Auto-resend is disabled and duplicate submission remains locked—inspect IDs, timestamps, and statuses below or in Jobs.|今回の受付はまだ確定していません：%s → %d で関連候補の稼働中タスクを %n 件検出しました。送信前の基準一覧が未取得かつリクエスト固有の識別子もないため今回の受理確定とはみなせません。自動再送信は行わず重複送信ロックを維持しています。下のID・時刻・状態を確認してください。').replace('%s',srcLbl).replace('%d',attempt.targetLabel).replace('%n',String(activeMatches.length))
+        }else if(uncertainCandidates.length){
+         uncertainMsg=t('本次提交受理仍未确认：当前未发现 %s → %d 的活跃任务，下方列出最近 %n 条同类型同池记录供核对编号与时间；因提交前未取得基线且接口无本次请求唯一关联标识，不能推定本次失败或成功。系统未自动重发且已保持防重提锁定，请前往「后台任务」核实。|Submission acceptance is still unconfirmed: no active job found for %s → %d; the latest %n same-pool record(s) are listed below for ID/timestamp inspection. Because the pre-submit baseline was unavailable and /admin/jobs has no unique request correlation key, neither failure nor success can be assumed. Auto-resend is disabled and duplicate submission remains locked.|今回の受付はまだ確定していません：%s → %d の稼働中タスクは見つかりませんでした（確認用に直近 %n 件の同一プール記録を表示）。送信前の基準一覧が未取得かつリクエスト固有識別子もないため失敗・成功いずれも断定できません。自動再送信は行わず重複送信ロックを維持しています。').replace('%s',srcLbl).replace('%d',attempt.targetLabel).replace('%n',String(uncertainCandidates.length))
         }else{
-         uncertainMsg=t('最新任务列表中未发现来源编号（%s）→ 目标编号（%d）的活跃任务；因提交前未取得旧任务列表基线，请前往「后台任务」确认后再决定后续操作，切勿盲目重复提交。|No active job found for source ID (%s) → target ID (%d). Because the pre-submit jobs baseline was unavailable, inspect Jobs before taking further action; do not blindly re-submit.|最新タスク一覧で移行元ID（%s）→ 移行先ID（%d）の稼働中タスクは見つかりませんでした。送信前の基準一覧が未取得だったため、「タスク一覧」で確認してから判断してください。').replace('%s',sourceId).replace('%d',attempt.targetId)
+         uncertainMsg=t('本次提交受理仍未确认：当前未发现 %s → %d 的同类型同池任务；因提交前未取得任务列表基线且接口无本次请求唯一关联标识，不能推定本次失败或成功。系统未自动重发且已保持防重提锁定，请前往「后台任务」核实。|Submission acceptance is still unconfirmed: no matching job found for %s → %d. Because the pre-submit baseline was unavailable, neither failure nor success can be assumed. Auto-resend is disabled and duplicate submission remains locked—inspect Jobs to verify.|今回の受付はまだ確定していません：%s → %d の該当タスクは見つかりませんでした。送信前の基準一覧が未取得のため失敗・成功いずれも断定できません。自動再送信は行わず重複送信ロックを維持しています。「タスク一覧」で確認してください。').replace('%s',srcLbl).replace('%d',attempt.targetLabel)
         }
        }
        verifyingJobs=false
@@ -4845,8 +4843,8 @@ function records(key:string,signal?:AbortSignal){
       }catch(err){
        if(closed||signal?.aborted||ctrl.signal.aborted||mySeq!==verifySeq||!dialog?.open)return
        verifyingJobs=false
-       uncertainTone='alert'
-       uncertainMsg=t('核实任务列表失败（结果仍未确认，已继续暂停重复提交，请稍后重试核实）：|Failed to verify in jobs list (outcome still unconfirmed; duplicate submission remains paused; retry verification shortly): |タスク一覧での確認に失敗しました（結果未確定のため重複送信を停止中です。再確認してください）：')+message(err)
+       uncertainCandidates=[]
+       uncertainMsg=t('核实任务列表失败（本次提交受理仍未确认，已继续保持防重提锁定，请稍后重试核实）：|Failed to check jobs list (submission acceptance is still unconfirmed; duplicate submission remains locked; retry verification shortly): |タスク一覧の確認に失敗しました（今回の受付は未確定のまま重複送信ロックを維持しています。再確認してください）：')+message(err)
        renderSummaryAndAlerts()
       }finally{
        if(verifyCtrl===ctrl)verifyCtrl=null
@@ -4863,18 +4861,31 @@ function records(key:string,signal?:AbortSignal){
       alertBox.textContent=activeAlert
       alertBox.hidden=!activeAlert
       if(uncertainAttempt&&uncertainMsg){
+       const keepVerifyFocus=verifyBox.contains(document.activeElement)
        verifyBox.hidden=false
-       const msgEl=h('p',uncertainTone==='ok'?'envNotice wrap':'error snapAlert wrap',uncertainMsg)
-       msgEl.setAttribute('role',uncertainTone==='ok'?'status':'alert')
-       verifyJobsBtn=submitted?null:btn('核实任务列表|Verify in jobs list|タスク一覧で確認',()=>void verifyInJobsList(),'outline')
-       if(verifyJobsBtn)verifyJobsBtn.type='button'
+       const msgEl=h('p','error snapAlert wrap',uncertainMsg)
+       msgEl.setAttribute('role','alert')
+       const candList=uncertainCandidates.length?h('ul','envCheckList',...uncertainCandidates.map(j=>{
+        const jid=typeof j.id==='string'&&j.id.trim()?j.id.trim():t(unknownCap)
+        const jst=typeof j.status==='string'&&j.status.trim()?statusName(j.status.trim()):t(unknownCap)
+        const rawCr=j.createdAt||j.created
+        const rawUp=j.updatedAt||j.updated
+        const crTxt=rawCr?date(String(rawCr)):t(unknownCap)
+        const upTxt=rawUp&&String(rawUp)!==String(rawCr)?` · ${t(labels.updatedAt)}：${date(String(rawUp))}`:''
+        return h('li','envCheckItem stack unknown',
+         h('small','wrap',`${t('可能相关任务（非本次确认依据）|Possibly related job (not proof of this request)|関連候補タスク（今回確定の根拠ではありません）')} · ${t('任务编号|Job ID|タスクID')}：${jid} · ${t(labels.status)}：${jst} · ${t(labels.createdAt)}：${crTxt}${upTxt}`)
+        )
+       })):null
+       verifyJobsBtn=btn('核实任务列表|Verify in jobs list|タスク一覧で確認',()=>void verifyInJobsList(),'outline')
+       verifyJobsBtn.type='button'
        const openJobsBtn=btn('前往后台任务|Open Jobs|タスク一覧へ',()=>{
         needListRefreshOnClose=false
         dialog?.close()
         go('admin/jobs')
        },'outline')
        openJobsBtn.type='button'
-       verifyBox.replaceChildren(msgEl,row(verifyJobsBtn,openJobsBtn))
+       verifyBox.replaceChildren(msgEl,...(candList?[candList]:[]),row(verifyJobsBtn,openJobsBtn))
+       if(keepVerifyFocus&&!closed&&dialog?.open&&verifyJobsBtn.isConnected&&!verifyingJobs)verifyJobsBtn.focus({preventScroll:true})
       }else{
        verifyBox.hidden=true
        verifyJobsBtn=null
@@ -5018,7 +5029,7 @@ function records(key:string,signal?:AbortSignal){
       syncSubmitState()
       const enterUncertain=(reasonText:string)=>{
        uncertainAttempt={targetId:chosenId,targetLabel:chosenLabel,preJobIds,preJobIdsReliable}
-       uncertainTone='alert'
+       uncertainCandidates=[]
        uncertainMsg=reasonText
        if(closed||signal?.aborted||!dialog?.open){
         toast(reasonText,true)
