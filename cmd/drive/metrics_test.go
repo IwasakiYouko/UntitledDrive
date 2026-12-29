@@ -22,9 +22,13 @@ func TestMetricsEndpointAccessControlAndExposition(t *testing.T) {
 	dir, d := setupSharedDriveFixture(t)
 	t.Setenv("DRIVE_METRICS_TOKEN", "")
 
-	// Seed a secondary pool, a queued job, and trigger an API request so metrics have live values.
+	// Seed a secondary pool, a queued job, 24h security audit records, a ready verified snapshot,
+	// and trigger an API request so metrics have live values aligned with A1 dashboard.
 	d.addPool("pool-met", "内部指标测试盘", 1<<30, 1)
 	d.rows("insert into jobs(id,kind,source,target,status) values('job-met-1','probe','file-1','ver-1','queued')")
+	d.rows("insert into login_attempts(subject,failures,until_at,next_at) values('met-locked-user',5,now()+interval '15 minutes',now()+interval '15 minutes')")
+	d.rows("insert into audit(actor,action,target,ip) values('','authentication-failed','met-secret@example.test','198.51.100.7'),('','login-lock','met-secret@example.test','198.51.100.7'),('','suspected-credential-abuse','198.51.100.7','198.51.100.7')")
+	d.rows("insert into snapshots(id,status,created,size,verified) values('snap-met-ready','ready',now()-interval '10 minutes',4096,now()-interval '5 minutes'),('snap-met-q','queued',now(),0,null)")
 	if hz := callDrive("GET", "/healthz", "", nil, nil); hz.Code != 200 {
 		t.Fatalf("GET /healthz expected 200, got %d", hz.Code)
 	}
@@ -62,9 +66,19 @@ func TestMetricsEndpointAccessControlAndExposition(t *testing.T) {
 		`drive_http_requests_total{class="health",status_class="2xx"}`,
 		"drive_http_request_duration_seconds_count ",
 		`drive_jobs_count{kind="probe",status="queued"} 1`,
+		"drive_login_lockouts_active 1",
+		"drive_security_failed_logins_24h 1",
+		"drive_security_lockouts_24h 1",
+		"drive_security_credential_abuse_24h 1",
+		"drive_backup_enabled 0",
+		"drive_backup_snapshots_queued 1",
+		"drive_backup_last_ready_timestamp_seconds ",
+		"drive_backup_last_verified_timestamp_seconds ",
 		`drive_pool_up{pool="default",driver="local",status="active"} 1`,
 		`drive_pool_up{pool="pool-met",driver="local",status="active"} 1`,
 		`drive_pool_budget_bytes{pool="pool-met"} 1073741824`,
+		`drive_pool_upload_reserved_bytes{pool="pool-met"} 0`,
+		`drive_pool_copy_reserved_bytes{pool="pool-met"} 0`,
 		`drive_pool_fs_free_bytes{pool="default"}`,
 		"drive_go_goroutines ",
 	} {
@@ -72,8 +86,11 @@ func TestMetricsEndpointAccessControlAndExposition(t *testing.T) {
 			t.Fatalf("/metrics output missing expected metric %q:\n%s", want, body)
 		}
 	}
-	if strings.Contains(body, dir) || strings.Contains(body, "内部指标测试盘") {
-		t.Fatalf("/metrics must not leak host directory paths or pool display names")
+	if strings.Contains(body, "drive_backup_last_ready_timestamp_seconds 0\n") || strings.Contains(body, "drive_backup_last_verified_timestamp_seconds 0\n") {
+		t.Fatalf("/metrics expected positive ready/verified snapshot timestamps:\n%s", body)
+	}
+	if strings.Contains(body, dir) || strings.Contains(body, "内部指标测试盘") || strings.Contains(body, "met-secret@example.test") || strings.Contains(body, "198.51.100.7") {
+		t.Fatalf("/metrics must not leak host directory paths, pool display names, emails, or IP addresses")
 	}
 
 	// 5. Token mode: when DRIVE_METRICS_TOKEN is set, missing/wrong token -> 403; valid Bearer -> 200.

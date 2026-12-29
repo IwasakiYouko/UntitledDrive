@@ -233,7 +233,10 @@ func buildPrometheusMetrics() string {
 
 	dbUp := 0
 	var uploadsActive, uploadsReserved int64
-	var loginFailuresActive, remoteHalted int64
+	var loginFailuresActive, loginLockoutsActive, remoteHalted int64
+	var secFailed24h, secLocks24h, secAbuse24h int64
+	var backupEnabled int
+	var backupQueued, backupLastReady, backupLastVerified int64
 	var oldestQueuedSec int64
 	var jobRows, poolRows []M
 
@@ -258,6 +261,27 @@ func buildPrometheusMetrics() string {
 		}
 		if r := d.one("select count(*) n from login_attempts where until_at>now()"); r != nil {
 			loginFailuresActive = r.n("n")
+		}
+		if r := d.one(`select
+			(select count(*) from login_attempts where next_at>now()) locked,
+			(select count(*) from audit where action='authentication-failed' and created>=now()-interval '24 hours') "failed24h",
+			(select count(*) from audit where action='login-lock' and created>=now()-interval '24 hours') "locks24h",
+			(select count(*) from audit where action='suspected-credential-abuse' and created>=now()-interval '24 hours') "abuse24h"`); r != nil {
+			loginLockoutsActive = r.n("locked")
+			secFailed24h = r.n("failed24h")
+			secLocks24h = r.n("locks24h")
+			secAbuse24h = r.n("abuse24h")
+		}
+		if r := d.one("select coalesce((vals->>'enabled')::boolean, false) enabled from settings where section='backup'"); r != nil && r.b("enabled") {
+			backupEnabled = 1
+		}
+		if r := d.one(`select
+			(select count(*) from snapshots where status in ('queued','running')) queued,
+			(select coalesce(extract(epoch from max(created))::bigint, 0) from snapshots where status='ready') "lastReady",
+			(select coalesce(extract(epoch from max(verified))::bigint, 0) from snapshots where status='ready' and verified is not null) "lastVerified"`); r != nil {
+			backupQueued = r.n("queued")
+			backupLastReady = r.n("lastReady")
+			backupLastVerified = r.n("lastVerified")
 		}
 		if r := d.one("select count(*) n from remote_health where halted"); r != nil {
 			remoteHalted = r.n("n")
@@ -288,6 +312,38 @@ func buildPrometheusMetrics() string {
 		b.WriteString("# TYPE drive_login_failures_active gauge\n")
 		fmt.Fprintf(&b, "drive_login_failures_active %d\n", loginFailuresActive)
 
+		b.WriteString("# HELP drive_login_lockouts_active Accounts currently locked out from signing in.\n")
+		b.WriteString("# TYPE drive_login_lockouts_active gauge\n")
+		fmt.Fprintf(&b, "drive_login_lockouts_active %d\n", loginLockoutsActive)
+
+		b.WriteString("# HELP drive_security_failed_logins_24h Failed sign-in audit events in the last 24 hours.\n")
+		b.WriteString("# TYPE drive_security_failed_logins_24h gauge\n")
+		fmt.Fprintf(&b, "drive_security_failed_logins_24h %d\n", secFailed24h)
+
+		b.WriteString("# HELP drive_security_lockouts_24h Login lockout audit events in the last 24 hours.\n")
+		b.WriteString("# TYPE drive_security_lockouts_24h gauge\n")
+		fmt.Fprintf(&b, "drive_security_lockouts_24h %d\n", secLocks24h)
+
+		b.WriteString("# HELP drive_security_credential_abuse_24h Suspected credential-stuffing alerts in the last 24 hours.\n")
+		b.WriteString("# TYPE drive_security_credential_abuse_24h gauge\n")
+		fmt.Fprintf(&b, "drive_security_credential_abuse_24h %d\n", secAbuse24h)
+
+		b.WriteString("# HELP drive_backup_enabled Whether scheduled disaster-recovery backups are enabled (1=on, 0=off).\n")
+		b.WriteString("# TYPE drive_backup_enabled gauge\n")
+		fmt.Fprintf(&b, "drive_backup_enabled %d\n", backupEnabled)
+
+		b.WriteString("# HELP drive_backup_snapshots_queued Queued or running backup snapshot jobs.\n")
+		b.WriteString("# TYPE drive_backup_snapshots_queued gauge\n")
+		fmt.Fprintf(&b, "drive_backup_snapshots_queued %d\n", backupQueued)
+
+		b.WriteString("# HELP drive_backup_last_ready_timestamp_seconds Unix timestamp of the latest ready backup snapshot (0 if none).\n")
+		b.WriteString("# TYPE drive_backup_last_ready_timestamp_seconds gauge\n")
+		fmt.Fprintf(&b, "drive_backup_last_ready_timestamp_seconds %d\n", backupLastReady)
+
+		b.WriteString("# HELP drive_backup_last_verified_timestamp_seconds Unix timestamp of the latest verified ready backup snapshot (0 if none).\n")
+		b.WriteString("# TYPE drive_backup_last_verified_timestamp_seconds gauge\n")
+		fmt.Fprintf(&b, "drive_backup_last_verified_timestamp_seconds %d\n", backupLastVerified)
+
 		b.WriteString("# HELP drive_remote_endpoints_halted Remote storage endpoints currently halted by health protection.\n")
 		b.WriteString("# TYPE drive_remote_endpoints_halted gauge\n")
 		fmt.Fprintf(&b, "drive_remote_endpoints_halted %d\n", remoteHalted)
@@ -310,6 +366,10 @@ func buildPrometheusMetrics() string {
 		b.WriteString("# TYPE drive_pool_used_bytes gauge\n")
 		b.WriteString("# HELP drive_pool_reserved_bytes Upload and cross-owner copy reserved bytes in the pool.\n")
 		b.WriteString("# TYPE drive_pool_reserved_bytes gauge\n")
+		b.WriteString("# HELP drive_pool_upload_reserved_bytes Active upload session reserved bytes in the pool.\n")
+		b.WriteString("# TYPE drive_pool_upload_reserved_bytes gauge\n")
+		b.WriteString("# HELP drive_pool_copy_reserved_bytes Active cross-owner copy write reserved bytes in the pool.\n")
+		b.WriteString("# TYPE drive_pool_copy_reserved_bytes gauge\n")
 		b.WriteString("# HELP drive_pool_dead_bytes Uncompacted dead bytes in local pack files.\n")
 		b.WriteString("# TYPE drive_pool_dead_bytes gauge\n")
 		b.WriteString("# HELP drive_pool_transfers_queued Queued remote transfer tasks for the pool.\n")
@@ -331,6 +391,8 @@ func buildPrometheusMetrics() string {
 			fmt.Fprintf(&b, "drive_pool_budget_bytes{pool=\"%s\"} %d\n", pid, pr.n("budget"))
 			fmt.Fprintf(&b, "drive_pool_used_bytes{pool=\"%s\"} %d\n", pid, pr.n("used"))
 			fmt.Fprintf(&b, "drive_pool_reserved_bytes{pool=\"%s\"} %d\n", pid, pr.n("reserved"))
+			fmt.Fprintf(&b, "drive_pool_upload_reserved_bytes{pool=\"%s\"} %d\n", pid, pr.n("uploadReserved"))
+			fmt.Fprintf(&b, "drive_pool_copy_reserved_bytes{pool=\"%s\"} %d\n", pid, pr.n("copyReserved"))
 			fmt.Fprintf(&b, "drive_pool_dead_bytes{pool=\"%s\"} %d\n", pid, pr.n("deadBytes"))
 			fmt.Fprintf(&b, "drive_pool_transfers_queued{pool=\"%s\"} %d\n", pid, pr.n("pending"))
 			fmt.Fprintf(&b, "drive_pool_transfers_failed{pool=\"%s\"} %d\n", pid, pr.n("failed"))
