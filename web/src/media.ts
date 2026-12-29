@@ -1354,12 +1354,37 @@ function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
   pwInput.placeholder=t(r.protected?'留空保持当前密码（4–64 位）|Leave blank to keep current password (4–64 chars)|空欄で現在のパスワードを維持（4〜64文字）':'留空不设密码（4–64 位）|Leave blank for no password (4–64 chars)|空欄でパスワードなし（4〜64文字）')
  }
  const clearPwCb=!revoked&&r.protected?input('clearPassword','checkbox',false):null
+ const summaryEl=!revoked?h('p','summaryNote'):null
+ const updateSummary=()=>{
+  if(!summaryEl)return
+  const rawCap=capInput&&capInput.value!==''?Number(capInput.value):0
+  const safeCap=Number.isFinite(rawCap)&&rawCap>0?Math.trunc(rawCap):0
+  const hasPassword=clearPwCb?.checked?false:(pwInput&&pwInput.value.length>0?true:Boolean(r.protected))
+  summaryEl.textContent=describeRuleSummary({
+   hasPassword,
+   previewOnly:!!excl?.previewCb.checked,
+   direct:!!excl?.directCb?.checked,
+   cap:safeCap,
+   expiryText:expiry?expiry.summary():''
+  })
+ }
+ if(summaryEl){
+  summaryEl.setAttribute('aria-live','polite')
+  pwInput?.addEventListener('input',updateSummary)
+  capInput?.addEventListener('input',updateSummary)
+  expiry?.preset.addEventListener('change',updateSummary)
+  expiry?.dtInput.addEventListener('input',updateSummary)
+  excl?.previewCb.addEventListener('change',updateSummary)
+  excl?.directCb?.addEventListener('change',updateSummary)
+ }
  if(clearPwCb&&pwInput){
   clearPwCb.onchange=()=>{
    pwInput.disabled=clearPwCb.checked
    if(clearPwCb.checked)pwInput.value=''
+   updateSummary()
   }
  }
+ updateSummary()
  const d=modal(editLabel,form(save,async v=>{
   const payload:Data={note:String(v.note||'')}
   if(!revoked){
@@ -1387,6 +1412,7 @@ function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
   onSaved()
  },
   revoked&&hint('已撤销链接不可恢复或修改规则，仅可修改备注。|Revoked links cannot be re-enabled or changed; only the note can be edited.|失効済みリンクはルール変更できません（メモのみ編集可）。'),
+  summaryEl,
   !revoked&&hint(r.protected?'当前已设访问密码；修改或清除密码将立即使已解锁访客重新验证。|Password is currently set; changing or clearing it immediately invalidates existing unlock sessions.|現在パスワード設定済みです。変更・解除すると既存の認証状態は即時無効になります。':'当前未设访问密码；设置新密码后访客须验证密码方可访问。|No password is set; setting one requires visitors to unlock before viewing.|現在パスワード未設定です。設定すると閲覧にパスワードが必要になります。'),
   pwInput&&field(r.protected?'修改访问密码（可选）|Change password (optional)|パスワードを変更（任意）':'设置访问密码（可选）|Set password (optional)|パスワードを設定（任意）',pwInput),
   clearPwCb&&field('清除访问密码（改为无需密码）|Clear password (allow access without password)|パスワードを解除（パスワード不要にする）',clearPwCb),
@@ -1618,12 +1644,15 @@ export function share(x:Entry,onChanged?:()=>void){
   const capInput=input('maxDownloads','number')
   capInput.min='0';capInput.max='100000';capInput.step='1'
   const summaryEl=h('p','summaryNote')
+  summaryEl.setAttribute('aria-live','polite')
   const updateSummary=()=>{
+   const rawCap=capInput.value!==''?Number(capInput.value):0
+   const safeCap=Number.isFinite(rawCap)&&rawCap>0?Math.trunc(rawCap):0
    summaryEl.textContent=describeRuleSummary({
     hasPassword:pwInput.value.length>0,
     previewOnly:excl.previewCb.checked,
     direct:!!excl.directCb?.checked,
-    cap:capInput.value!==''?Math.max(0,Number(capInput.value)):0,
+    cap:safeCap,
     expiryText:expiry.summary()
    })
   }

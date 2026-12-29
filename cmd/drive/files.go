@@ -836,6 +836,40 @@ func (c *request) browse() M {
 			}
 		}
 	}
+	if view != "trash" && len(rows) > 0 {
+		rowIDs := make([]string, 0, len(rows))
+		for _, m := range rows {
+			if fid := m.s("id"); fid != "" {
+				rowIDs = append(rowIDs, fid)
+			}
+		}
+		if len(rowIDs) > 0 {
+			c.rows("reset role")
+			actorsByID := map[string][2]string{}
+			for _, a := range c.rows(`select
+				f.id,
+				coalesce(nullif(cu.display_name,''),cu.username,'') "createdByName",
+				coalesce(nullif(mu.display_name,''),mu.username,'') "updatedByName"
+				from files f
+				left join users cu on cu.id=f.author
+				left join lateral (select author from versions where file=f.id order by seq desc limit 1) lv on true
+				left join users mu on mu.id=coalesce(lv.author,f.author)
+				where f.id in (select jsonb_array_elements_text($1::jsonb))`, jsonStr(rowIDs)) {
+				actorsByID[a.s("id")] = [2]string{a.s("createdByName"), a.s("updatedByName")}
+			}
+			c.restrictBrowse()
+			for _, m := range rows {
+				if pair, ok := actorsByID[m.s("id")]; ok {
+					if pair[0] != "" {
+						m["createdByName"] = pair[0]
+					}
+					if pair[1] != "" {
+						m["updatedByName"] = pair[1]
+					}
+				}
+			}
+		}
+	}
 	res := M{"items": rows, "breadcrumbs": crumbs, "changeCursor": strconv.FormatInt(changeCursor, 10)}
 	if isNormalFolder {
 		res["hasMore"] = folderHasMore

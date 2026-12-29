@@ -1076,9 +1076,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if((kind==='image'||kind==='video')&&!trash){const thumb=img(content(x,'thumbnail'));thumb.loading='lazy';thumb.onerror=()=>thumb.remove();e.append(thumb)}
  return e
  }
- const cols:Data={size:labels.size,updatedAt:labels.updatedAt,deletedAt:labels.deletedAt,deletedByName:labels.deletedByName,kind:'类型|Type|種類',createdAt:labels.createdAt,permission:labels.permission,ownerName:labels.ownerName,sharedAt:labels.sharedAt}
- const pickableCols=['size','updatedAt','kind','createdAt','permission']
- const widths:Data={size:85,updatedAt:145,deletedAt:145,deletedByName:140,createdAt:145,kind:85,permission:85,ownerName:120,sharedAt:145}
+ const cols:Data={size:labels.size,updatedAt:labels.updatedAt,deletedAt:labels.deletedAt,deletedByName:labels.deletedByName,kind:labels.itemType,location:labels.location,createdAt:labels.createdAt,createdByName:labels.createdByName,updatedByName:labels.updatedByName,permission:labels.permission,ownerName:labels.ownerName,sharedAt:labels.sharedAt}
+ const pickableCols=['size','updatedAt','kind','location','createdAt','createdByName','updatedByName','permission']
+ const widths:Data={size:85,updatedAt:145,deletedAt:145,deletedByName:140,createdAt:145,createdByName:120,updatedByName:120,location:160,kind:85,permission:85,ownerName:120,sharedAt:145}
  const defaults=['size','updatedAt']
  const storedRaw=state.user?.preferences?.columns
  let chosen:string[]=Array.isArray(storedRaw)?storedRaw.map(String).filter((k,idx,arr)=>pickableCols.includes(k)&&arr.indexOf(k)===idx):defaults.slice()
@@ -1437,7 +1437,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const viewH=area.clientHeight||480
   area.scrollTop=Math.max(0,targetTop-Math.floor(viewH/3))
  }
- const column=(k:string,x:Entry)=>k==='size'?x.kind==='folder'?'—':size(x.size):k==='updatedAt'||k==='deletedAt'?date(x.deletedAt||x.updatedAt):k==='createdAt'?date(x.createdAt):k==='sharedAt'?date(x.sharedAt||x.updatedAt):k==='ownerName'?(x.ownerName||'—'):k==='deletedByName'?(trashDeleterPhrase(x)||(x.deletedBySelf&&x.deletedByName?t('我|Me|自分'):'—')):k==='permission'?permLabel(x.permission):t(kindLabels[category(x)]||category(x))
+ const column=(k:string,x:Entry)=>k==='size'?x.kind==='folder'?'—':size(x.size):k==='updatedAt'||k==='deletedAt'?date(x.deletedAt||x.updatedAt):k==='createdAt'?date(x.createdAt):k==='sharedAt'?date(x.sharedAt||x.updatedAt):k==='location'?(resolvedLocation(x)||'—'):k==='createdByName'?(x.createdByName||'—'):k==='updatedByName'?(x.updatedByName||'—'):k==='ownerName'?(x.ownerName||'—'):k==='deletedByName'?(trashDeleterPhrase(x)||(x.deletedBySelf&&x.deletedByName?t('我|Me|自分'):'—')):k==='permission'?permLabel(x.permission):t(kindLabels[category(x)]||category(x))
  const renderCol=(k:string,x:Entry)=>{
   if(k==='deletedByName'){
    const phrase=trashDeleterPhrase(x)
@@ -1451,7 +1451,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(x.deletedBySelf&&x.deletedByName)cell.title=String(x.deletedByName)
    return cell
   }
-  return h('span','desktop muted ellipsis',column(k,x))
+  const txt=column(k,x)
+  const cell=h('span','desktop muted ellipsis',txt)
+  if((k==='location'||k==='createdByName'||k==='updatedByName'||k==='ownerName')&&txt&&txt!=='—')cell.title=txt
+  return cell
  }
  const sharedMarkBadge=(x:Entry)=>{
   if(trash||x.kind!=='folder'||(x.permission&&x.permission!=='owner')||typeof x.shareCount!=='number'||x.shareCount<=0)return null
