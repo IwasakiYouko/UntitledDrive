@@ -1007,7 +1007,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(targetBtn?.isConnected){targetBtn.focus({preventScroll:true});return}
   }
   if(visible.some(y=>y.id===entryId)){focusEntry(entryId,'name',true);return}
-  if(focus&&visible.some(y=>y.id===focus.id)){focusEntry(focus.id,'name',true);return}
+  const curFocus=focus
+  if(curFocus&&visible.some(y=>y.id===curFocus.id)){focusEntry(curFocus.id,'name',true);return}
   if(filter.isConnected)filter.focus({preventScroll:true})
  }
  const onVersionsUpdated=(entryId:string)=>{
