@@ -61,23 +61,94 @@ const openShare=(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|null;onC
 const openFolderDownload=(apiPath:string,filename:string,folderName:string,signal?:AbortSignal)=>lazyChunk(()=>import('./media')).then(m=>m.downloadFolderBundle(apiPath,filename,folderName,undefined,{signal})).catch(fail)
 const openMultiDownload=(ids:string[],filename:string,titleLabel:string,signal?:AbortSignal)=>lazyChunk(()=>import('./media')).then(m=>m.downloadMultiBundle(ids,filename,titleLabel,{signal})).catch(fail)
 let pickOpenSeq=0
-const pickFiles=(parent:string,targetLabel='',opts?:{signal?:AbortSignal;blocked?:()=>boolean})=>{
- const seq=++pickOpenSeq
- void lazyChunk(()=>import('./upload')).then(m=>{
-  if(seq!==pickOpenSeq||opts?.signal?.aborted||opts?.blocked?.())return
-  m.pick(parent,false,false,targetLabel)
+let uploadModuleSeq=0
+const uploadDropChunkFailText=()=>t(typeof navigator!=='undefined'&&navigator.onLine===false
+ ?'当前处于离线状态，上传组件未能加载，本次拖入或粘贴的文件尚未开始上传；恢复网络后可点击「重试」加载上传组件，或刷新页面后重新选择或拖入文件。|You appear to be offline and the upload module could not load. The dropped or pasted files were not uploaded. Reconnect and click Retry to load the upload module, or refresh the page and add the files again.|オフラインのためアップロードモジュールを読み込めず、ドロップまたは貼り付けたファイルのアップロードは開始されていません。ネットワーク回復後に「再試行」でモジュールを読み込むか、ページを再読み込みして再度ファイルを追加してください。'
+ :'上传组件加载失败（可能因网络波动或站点已更新），本次拖入或粘贴的文件尚未开始上传；可点击「重试」重新加载上传组件，如仍失败请刷新页面后重新选择或拖入文件。|Failed to load the upload module (network error or site update). The dropped or pasted files were not uploaded. Click Retry to reload the upload module, or refresh the page and add the files again.|アップロードモジュールを読み込めませんでした（通信エラーまたはサイト更新の可能性があります）。ドロップまたは貼り付けたファイルのアップロードは開始されていません。「再試行」で再読み込みするか、解決しない場合はページを再読み込みして再度追加してください。')
+const retryUploadModuleLoad=(expectedUid:string,opts?:{signal?:AbortSignal;blocked?:()=>boolean},fromRetry=true)=>{
+ const seq=++uploadModuleSeq
+ const canRun=()=>seq===uploadModuleSeq&&!opts?.signal?.aborted&&!opts?.blocked?.()&&(!expectedUid||state.user?.id===expectedUid)
+ document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
+ void lazyChunk(()=>import('./upload')).then(()=>{
+  if(!canRun())return
+  toast(t('上传组件已就绪，请重新选择或拖入文件以开始上传。|Upload module is ready. Select or drop files again to start uploading.|アップロードモジュールの準備ができました。ファイルを選択またはドロップしてアップロードを開始してください。'))
  }).catch(e=>{
-  if(seq!==pickOpenSeq||opts?.signal?.aborted)return
+  if(!canRun())return
+  if(isChunkLoadError(e)){
+   showChunkLoadNotice(uploadDropChunkFailText(),{
+    signal:opts?.signal,
+    focusRetry:fromRetry,
+    onRetry:()=>{if(canRun())retryUploadModuleLoad(expectedUid,opts,true)}
+   })
+   return
+  }
   fail(e)
  })
 }
-const enqueueFiles=(parent:string,batch:File[],targetLabel='')=>{
+const pickFiles=(
+ parent:string,
+ targetLabel='',
+ opts?:{signal?:AbortSignal;blocked?:()=>boolean;opener?:HTMLButtonElement|null},
+ fromRetry=false
+)=>{
+ const expectedUid=state.user?.id||''
+ const seq=++pickOpenSeq
+ const canRun=()=>seq===pickOpenSeq&&!opts?.signal?.aborted&&!opts?.blocked?.()&&(!expectedUid||state.user?.id===expectedUid)
+ const opener=opts?.opener||null
+ const wasFocused=!fromRetry&&Boolean(opener&&document.activeElement===opener)
+ if(opener&&opener.isConnected){
+  opener.disabled=true
+  opener.setAttribute('aria-busy','true')
+  opener.setAttribute('aria-disabled','true')
+ }
+ document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
+ void lazyChunk(()=>import('./upload')).then(m=>{
+  if(!canRun())return
+  m.pick(parent,false,false,targetLabel)
+ }).catch(e=>{
+  if(!canRun())return
+  if(isChunkLoadError(e)){
+   showChunkLoadNotice(message(e),{
+    signal:opts?.signal,
+    focusRetry:fromRetry,
+    onRetry:()=>{if(canRun())pickFiles(parent,targetLabel,opts,true)}
+   })
+   return
+  }
+  fail(e)
+ }).finally(()=>{
+  if(seq===pickOpenSeq&&opener&&opener.isConnected){
+   const blocked=Boolean(opts?.blocked?.())
+   opener.disabled=blocked
+   opener.removeAttribute('aria-busy')
+   opener.setAttribute('aria-disabled',String(blocked))
+   if(wasFocused&&!fromRetry&&!blocked&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body)){
+    opener.focus({preventScroll:true})
+   }
+  }
+ })
+}
+const enqueueFiles=(parent:string,batch:File[],targetLabel='',opts?:{signal?:AbortSignal;blocked?:()=>boolean})=>{
  if(!batch.length)return
  const expectedUid=state.user?.id||''
+ const seq=++uploadModuleSeq
+ const canEnqueue=()=>!opts?.signal?.aborted&&!opts?.blocked?.()&&(!expectedUid||state.user?.id===expectedUid)
+ const canShowErr=()=>seq===uploadModuleSeq&&canEnqueue()
+ document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
  void lazyChunk(()=>import('./upload')).then(m=>{
-  if(expectedUid&&state.user?.id!==expectedUid)return
+  if(!canEnqueue())return
   m.enqueue(parent,batch,'',true,targetLabel)
- }).catch(fail)
+ }).catch(e=>{
+  if(!canShowErr())return
+  if(isChunkLoadError(e)){
+   showChunkLoadNotice(uploadDropChunkFailText(),{
+    signal:opts?.signal,
+    onRetry:()=>{if(canShowErr())retryUploadModuleLoad(expectedUid,opts,true)}
+   })
+   return
+  }
+  fail(e)
+ })
 }
 const newFolder='新建文件夹|New folder|新規フォルダ',rename='重命名|Rename|名前変更',restore='还原|Restore|復元',purge='彻底删除|Delete forever|完全に削除',detail='详情|Details|詳細',shareText='分享|Share|共有',move='移动到|Move to|移動先',duplicate='复制到|Copy to|コピー先',activityLabel='活动|Activity|履歴'
 const unavailLabel='暂时不可用|Temporarily unavailable|一時的に利用不可'
@@ -3915,7 +3986,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      confirmDragMove(liveDragged,liveTarget,dragSnap.openerId)
      return
     }
-    enqueueFiles(liveTarget.id,Array.from(e.dataTransfer?.files||[]),folderDropTargetLabel(liveTarget))
+    enqueueFiles(liveTarget.id,Array.from(e.dataTransfer?.files||[]),folderDropTargetLabel(liveTarget),{
+     signal,
+     blocked:()=>{
+      if(isReadOnlyDir())return true
+      const pool=filterExtra.length?[...items,...filterExtra]:items
+      const cur=pool.find(y=>y.id===liveTarget.id)
+      return !cur||cur.kind!=='folder'||cur.permission==='read'
+     }
+    })
    }
   }
   el.oncontextmenu=e=>{
@@ -4016,7 +4095,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
       ?hint('30 天内上传、修改或打开的文件会显示在这里。|Files uploaded, modified, or opened in the last 30 days appear here.|過去 30 日間にアップロード・変更・閲覧したファイルがここに表示されます。')
       :null)
     const emptyNewBtn:HTMLButtonElement=btn(newFolder,()=>create(parent,emptyNewBtn,makeMutCtx()),'outline')
-    table.replaceChildren(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(emptyTitle),emptySub,home&&!items.length&&(isReadOnlyDir()?hint(readOnlyDirText):row(btn('上传文件|Upload files|アップロード',()=>pickFiles(parent,currentUploadTargetLabel(),{signal,blocked:isReadOnlyDir}),'primary'),emptyNewBtn))))
+    const emptyUploadBtn:HTMLButtonElement=btn('上传文件|Upload files|アップロード',()=>pickFiles(parent,currentUploadTargetLabel(),{signal,blocked:isReadOnlyDir,opener:emptyUploadBtn}),'primary')
+    table.replaceChildren(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(emptyTitle),emptySub,home&&!items.length&&(isReadOnlyDir()?hint(readOnlyDirText):row(emptyUploadBtn,emptyNewBtn))))
    }
    return
   }
@@ -5952,12 +6032,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   e.preventDefault();area.classList.remove('drop')
   if(e.dataTransfer?.getData('application/x-drive-ids')){activeDrag=null;return}
   if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}
-  enqueueFiles(parent,Array.from(e.dataTransfer?.files||[]),currentUploadTargetLabel())
+  enqueueFiles(parent,Array.from(e.dataTransfer?.files||[]),currentUploadTargetLabel(),{signal,blocked:isReadOnlyDir})
  }
  window.addEventListener('paste',e=>{
   if(!e.clipboardData?.files.length||document.querySelector('dialog'))return
   if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}
-  enqueueFiles(parent,Array.from(e.clipboardData.files),currentUploadTargetLabel())
+  enqueueFiles(parent,Array.from(e.clipboardData.files),currentUploadTargetLabel(),{signal,blocked:isReadOnlyDir})
  },{signal})
  }
  const winIme=trackIme(window,signal)

@@ -7,7 +7,7 @@ import {
   appearance, customSchemeFallbackNotice, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
   announcementBanner, verifyEmailBanner, colors, normalizeLangCode, views, sections, adminPages,
   clearVerifyReturn, savePostLogin, clearPostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync, confirmLeaveIfUnsaved, clearUnsavedGuards,
-  hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry, refreshPageLabel,
+  hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, isChunkLoadError, showChunkLoadNotice, lazyMount, retry, refreshPageLabel,
   imeEvent, trackIme, entryLocation, stopMiniPlayers, classifyErrorPage, statusStateCard,
   nextSpaceSyncSeq, canApplySpaceSync, markSpaceSyncApplied,
   nextNotifSyncSeq, canApplyNotifSync, markNotifSyncApplied, type PageLang, type Child
@@ -411,27 +411,80 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  let folderTargetId=''
  let folderTargetLabel=''
  let uploadMenuSeq=0
+ let uploadLoading=false
  const uploadTitle='上传文件|Upload files|ファイルをアップロード'
  const uploadReadOnlyTitle='当前共享文件夹为只读，无法上传|This shared folder is read-only; uploads are disabled|この共有フォルダは読み取り専用のためアップロードできません'
- const uploadBtn=!isAdmin?btn('↑ 上传|↑ Upload|↑ アップロード',()=>{
+ let uploadBtn:HTMLButtonElement|null=null
+ const syncUploadBtn=()=>{
+  if(!uploadBtn)return
+  const disabled=folderReadOnly||uploadLoading
+  uploadBtn.hidden=folderReadOnly
+  uploadBtn.disabled=disabled
+  uploadBtn.setAttribute('aria-disabled',String(disabled))
+  if(uploadLoading)uploadBtn.setAttribute('aria-busy','true')
+  else uploadBtn.removeAttribute('aria-busy')
+  const tip=t(folderReadOnly?uploadReadOnlyTitle:uploadTitle)
+  uploadBtn.title=tip
+  uploadBtn.setAttribute('aria-label',tip)
+ }
+ const openUploadMenu=(fromRetry=false)=>{
+  if(signal.aborted||state.user?.id!==uid)return
   if(folderReadOnly){toast(t(uploadReadOnlyTitle),true);return}
+  if(uploadLoading)return
   const seq=++uploadMenuSeq
   const targetParent=page==='files'?arg:''
+  const canOpen=()=>seq===uploadMenuSeq&&!signal.aborted&&!folderReadOnly&&state.user?.id===uid
+  const wasFocused=!fromRetry&&Boolean(uploadBtn&&document.activeElement===uploadBtn)
+  uploadLoading=true
+  syncUploadBtn()
+  document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
   void lazyChunk(()=>import('./upload')).then(um=>{
-   if(seq!==uploadMenuSeq||signal.aborted||folderReadOnly||state.user?.id!==uid)return
+   if(!canOpen())return
    const targetLabel=targetParent?(folderTargetId===targetParent?folderTargetLabel:''):t(views.files)
    um.uploadMenu(targetParent,()=>{
-    if(signal.aborted||folderReadOnly||state.user?.id!==uid)return
-    void lazyChunk(()=>import('./drive')).then(dm=>{
+    const openCreate=(retryCreate=false)=>{
      if(signal.aborted||folderReadOnly||state.user?.id!==uid)return
-     dm.create(targetParent)
-    }).catch(fail)
+     document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
+     void lazyChunk(()=>import('./drive')).then(dm=>{
+      if(signal.aborted||folderReadOnly||state.user?.id!==uid)return
+      dm.create(targetParent)
+     }).catch(e=>{
+      if(signal.aborted||folderReadOnly||state.user?.id!==uid)return
+      if(isChunkLoadError(e)){
+       showChunkLoadNotice(message(e),{
+        signal,
+        focusRetry:retryCreate,
+        onRetry:()=>openCreate(true)
+       })
+       return
+      }
+      fail(e)
+     })
+    }
+    openCreate(false)
    },targetLabel)
   }).catch(e=>{
-   if(seq!==uploadMenuSeq||signal.aborted)return
+   if(!canOpen())return
+   if(isChunkLoadError(e)){
+    showChunkLoadNotice(message(e),{
+     signal,
+     focusRetry:fromRetry,
+     onRetry:()=>{if(canOpen())openUploadMenu(true)}
+    })
+    return
+   }
    fail(e)
+  }).finally(()=>{
+   if(seq===uploadMenuSeq){
+    uploadLoading=false
+    syncUploadBtn()
+    if(wasFocused&&!fromRetry&&uploadBtn?.isConnected&&!uploadBtn.disabled&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body)){
+     uploadBtn.focus({preventScroll:true})
+    }
+   }
   })
- },'primary',uploadTitle):null
+ }
+ uploadBtn=!isAdmin?btn('↑ 上传|↑ Upload|↑ アップロード',()=>openUploadMenu(false),'primary',uploadTitle):null
  if(uploadBtn){
   window.addEventListener('drivefolderstate',ev=>{
    const det=(ev as CustomEvent<{writable?:boolean;parentId?:string;targetLabel?:string}>).detail
@@ -439,12 +492,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
    folderReadOnly=!writable
    folderTargetId=typeof det?.parentId==='string'?det.parentId:''
    folderTargetLabel=typeof det?.targetLabel==='string'?det.targetLabel:''
-   uploadBtn.hidden=folderReadOnly
-   uploadBtn.disabled=folderReadOnly
-   uploadBtn.setAttribute('aria-disabled',String(folderReadOnly))
-   const tip=t(folderReadOnly?uploadReadOnlyTitle:uploadTitle)
-   uploadBtn.title=tip
-   uploadBtn.setAttribute('aria-label',tip)
+   syncUploadBtn()
   },{signal})
  }
  const navMenuLabel='导航菜单|Navigation menu|ナビゲーションメニュー'
