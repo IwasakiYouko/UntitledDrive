@@ -3459,14 +3459,55 @@ function formatPublicRemaining(expiresAt?:string):string{
  return `${rem} (${date(expiresAt)})`
 }
 export function publicView(token:string,signal?:AbortSignal){
- const key='/public/'+id(token),box=div(),stack:string[]=[]
+ interface PublicCrumb{id:string;name:string;viaSearch?:boolean}
+ interface PublicBrowseReq{
+  parent:string
+  trail:PublicCrumb[]
+  query:string
+  order:'asc'|'desc'
+  focusKind?:'heading'|'entry'|'search'|'sort'|'retry'|'refresh'
+  focusEntryId?:string
+ }
+ const key='/public/'+id(token),box=div()
  let browseCtrl:AbortController|null=null
  let browseSeq=0
- let sortOrder:'asc'|'desc'='asc'
- let searchQuery=''
+ let committed:{parent:string;trail:PublicCrumb[];query:string;order:'asc'|'desc'}={parent:'',trail:[],query:'',order:'asc'}
  signal?.addEventListener('abort',()=>{browseSeq++;browseCtrl?.abort();browseCtrl=null},{once:true})
  const canFocusBox=()=>!signal?.aborted&&box.isConnected&&!document.querySelector('dialog[open]')
  const publicPrivacyNotice='访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。'
+ const renderCrumbs=(crumbs:PublicCrumb[],order:'asc'|'desc',allowClickCurrent=false):HTMLElement|null=>{
+  if(crumbs.length<2)return null
+  const nav=h('nav','row')
+  nav.setAttribute('aria-label',t('当前目录路径|Current folder path|現在のフォルダ階層'))
+  for(let idx=0;idx<crumbs.length;idx++){
+   const c=crumbs[idx]
+   if(idx>0){
+    const sep=h('span','muted','/')
+    sep.setAttribute('aria-hidden','true')
+    nav.append(sep)
+   }
+   const isLast=idx===crumbs.length-1
+   if(isLast&&!allowClickCurrent){
+    const curEl=h('span','wrap',c.name)
+    curEl.setAttribute('aria-current','page')
+    nav.append(curEl)
+   }else{
+    const targetTrail=crumbs.slice(0,idx+1)
+    const nextChildId=crumbs[idx+1]?.id
+    const cBtn=btn('',()=>void browse({
+     parent:c.id,
+     trail:targetTrail,
+     query:'',
+     order,
+     focusKind:nextChildId?'entry':'heading',
+     focusEntryId:nextChildId
+    }))
+    cBtn.textContent=c.name
+    nav.append(cBtn)
+   }
+  }
+  return nav
+ }
  const renderTerminalState=(err:ApiError,focusHeading:boolean)=>{
   const isExpired=err.status===410&&err.data?.reason==='expired'
   const isLimit=err.status===410&&err.code==='limit'
@@ -3494,20 +3535,45 @@ export function publicView(token:string,signal?:AbortSignal){
   box.replaceChildren(stBox)
   if(focusHeading&&canFocusBox())stHeading.focus({preventScroll:true})
  }
- const browse=async(parent='',nextStack?:string[],focusKind?:'heading'|'search'|'sort'|'retry'|'refresh'):Promise<void>=>{
+ const browse=async(req:PublicBrowseReq):Promise<void>=>{
   if(signal?.aborted)return
   browseCtrl?.abort()
   const ctrl=new AbortController()
   browseCtrl=ctrl
   const seq=++browseSeq
+  const reqTrail=req.trail.map(c=>({...c}))
   box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   try{
-   const params:Record<string,string>={parentId:parent,order:sortOrder}
-   if(searchQuery)params.q=searchQuery
+   const params:Record<string,string>={parentId:req.parent,order:req.order}
+   if(req.query)params.q=req.query
    const r=await api(key+query(params),'GET',undefined,ctrl.signal)
    if(seq!==browseSeq||ctrl.signal.aborted||signal?.aborted||!box.isConnected)return
-   if(nextStack){stack.length=0;stack.push(...nextStack)}
-   const all:Entry[]=r.file.kind==='file'?[r.file]:r.items||[]
+   const rootName=String(r.file?.name||'')
+   let nextTrail:PublicCrumb[]
+   if(!req.parent){
+    nextTrail=[{id:'',name:rootName}]
+   }else if(reqTrail.length){
+    nextTrail=reqTrail.map((c,i)=>i===reqTrail.length-1&&!c.viaSearch&&rootName?{...c,name:rootName}:c)
+    if(nextTrail[nextTrail.length-1].id!==req.parent){
+     nextTrail.push({id:req.parent,name:rootName})
+    }
+   }else{
+    nextTrail=[{id:'',name:t('根目录|Root|ルート')},{id:req.parent,name:rootName}]
+   }
+   committed={parent:req.parent,trail:nextTrail,query:req.query,order:req.order}
+   const currentParent=req.parent
+   const currentTrail=nextTrail.map(c=>({...c}))
+   const currentQuery=req.query
+   const currentOrder=req.order
+   const rawAll:Entry[]=r.file.kind==='file'?[r.file]:(Array.isArray(r.items)?r.items:[])
+   const seenIds=new Set<string>()
+   const all:Entry[]=[]
+   for(const item of rawAll){
+    if(!item||typeof item.id!=='string'||seenIds.has(item.id))continue
+    seenIds.add(item.id)
+    all.push(item)
+   }
+   const previewableFiles=all.filter(y=>y.kind==='file'&&y.unavailable!==true)
    const offInfo=r.officePreview&&typeof r.officePreview==='object'?r.officePreview:undefined
    const hasOffice=all.some(y=>y.kind==='file'&&category(y)==='office')
    const offState=String(offInfo?.state||'')
@@ -3531,18 +3597,31 @@ export function publicView(token:string,signal?:AbortSignal){
    const entries=all.map(x=>{
     const isUnavail=x.kind==='file'&&x.unavailable===true
     const unavailHint=t('该文件当前暂时不可用，无法打开、预览或下载。|This file is temporarily unavailable and cannot be opened, previewed, or downloaded.|このファイルは現在一時的に利用できないため、開く・プレビュー・ダウンロードはできません。')
-    const openBtn=btn((x.kind==='folder'?'▰ ':'')+x.name,()=>{
+    const openBtn=btn('',()=>{
+     if(seq!==browseSeq||signal?.aborted||!box.isConnected)return
      if(isUnavail){toast(unavailHint,true);return}
-     if(x.kind==='folder'){searchQuery='';void browse(x.id,[...stack,parent],'heading');return}
-     preview(x,all.filter(y=>y.kind==='file'&&y.unavailable!==true),key,r.previewOnly,()=>{if(!signal?.aborted&&box.isConnected)void browse(parent,[...stack],'heading')},offInfo,{
+     if(x.kind==='folder'){
+      const relPath=currentQuery&&x.path?String(x.path):''
+      const crumbName=relPath?`${relPath} / ${x.name}`:x.name
+      void browse({
+       parent:x.id,
+       trail:[...currentTrail,{id:x.id,name:crumbName,viaSearch:Boolean(relPath)}],
+       query:'',
+       order:currentOrder,
+       focusKind:'heading'
+      })
+      return
+     }
+     preview(x,previewableFiles,key,r.previewOnly,()=>{if(!signal?.aborted&&box.isConnected)void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,focusKind:'heading'})},offInfo,{
       onExit:last=>{
-       if(signal?.aborted||!box.isConnected)return
+       if(seq!==browseSeq||signal?.aborted||!box.isConnected)return
        for(const el of box.querySelectorAll<HTMLButtonElement>('[data-pub-entry-id]')){
         if(el.dataset.pubEntryId===last.id&&!el.disabled){el.scrollIntoView({block:'nearest'});el.focus({preventScroll:true});return}
        }
       }
      })
     })
+    openBtn.textContent=(x.kind==='folder'?'▰ ':'')+x.name
     openBtn.dataset.pubEntryId=x.id
     if(isUnavail){
      openBtn.disabled=true
@@ -3552,9 +3631,9 @@ export function publicView(token:string,signal?:AbortSignal){
     }
     const unavailTag=isUnavail?h('span','stateTag bad poolTag','! '+t('暂时不可用|Temporarily unavailable|一時的に利用不可')):null
     const sizeTag=x.kind==='file'&&typeof x.size==='number'?h('small','muted',size(x.size)):null
-    const pathTag=searchQuery&&x.path?h('small','muted wrap','/'+String(x.path)):null
+    const pathTag=currentQuery&&x.path?h('small','muted wrap','/'+String(x.path)):null
     const dlBtn=!r.previewOnly?(()=>{
-     const b=btn(downloadText,()=>x.kind==='folder'?downloadFolderBundle(key+'/download'+query({fileId:x.id}),x.name+'.zip',x.name,undefined,{signal,onAccessLost:()=>{if(!signal?.aborted&&box.isConnected)void browse(parent,[...stack],'heading')}}):download(base+key+'/download'+query({fileId:x.id}),x.name),'end outline',x.kind==='folder'?'打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）':'')
+     const b=btn(downloadText,()=>x.kind==='folder'?downloadFolderBundle(key+'/download'+query({fileId:x.id}),x.name+'.zip',x.name,undefined,{signal,onAccessLost:()=>{if(!signal?.aborted&&box.isConnected)void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,focusKind:'heading'})}}):download(base+key+'/download'+query({fileId:x.id}),x.name),'end outline',x.kind==='folder'?'打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）':'')
      b.setAttribute('aria-label',`${t(x.kind==='folder'?'打包下载|Download folder (.zip)|フォルダをZIPダウンロード':downloadText)}：${x.name}${isUnavail?'（'+t('暂时不可用|Temporarily unavailable|一時的に利用不可')+'）':''}`)
      if(isUnavail){
       b.disabled=true
@@ -3566,29 +3645,38 @@ export function publicView(token:string,signal?:AbortSignal){
     return row(openBtn,unavailTag,sizeTag,pathTag,dlBtn)
    })
    const goBack=()=>{
-    searchQuery=''
-    const prev=stack.length?stack[stack.length-1]:''
-    void browse(prev,stack.slice(0,-1),'heading')
+    if(seq!==browseSeq||signal?.aborted||!box.isConnected)return
+    const prevTrail=currentTrail.length>1?currentTrail.slice(0,-1):[]
+    const prevParent=prevTrail.length?prevTrail[prevTrail.length-1].id:''
+    void browse({
+     parent:prevParent,
+     trail:prevTrail,
+     query:'',
+     order:currentOrder,
+     focusKind:currentParent?'entry':'heading',
+     focusEntryId:currentParent||undefined
+    })
    }
    let folderTools:HTMLElement|null=null
    let searchInputEl:HTMLInputElement|null=null
    let sortBtnEl:HTMLButtonElement|null=null
    const hasUnavailable=all.some(y=>y.kind==='file'&&y.unavailable===true)
-   const allUnavailable=!searchQuery&&!r.hasMore&&all.length>0&&all.every(y=>y.kind==='file'&&y.unavailable===true)
+   const allUnavailable=!currentQuery&&!r.hasMore&&all.length>0&&all.every(y=>y.kind==='file'&&y.unavailable===true)
    const pubUnavailNotice=hasUnavailable?(()=>{
     const noticeText=r.file.kind==='file'
      ?'! 该文件当前暂时不可用，暂不能打开、预览或下载；请稍后刷新状态或联系分享者。|! This file is temporarily unavailable and cannot be opened, previewed, or downloaded. Refresh status later or contact the sharer.|! このファイルは現在一時的に利用できないため、開く・プレビュー・ダウンロードはできません。後で状態を更新するか共有元へご連絡ください。'
      :allUnavailable
       ?'! 当前文件夹内全部文件暂时不可用，暂不能打开、预览或下载；请稍后刷新状态或联系分享者。|! All files in this folder are temporarily unavailable and cannot be opened, previewed, or downloaded. Refresh status later or contact the sharer.|! このフォルダ内の全ファイルが一時的に利用できないため、開く・プレビュー・ダウンロードはできません。後で状態を更新するか共有元へご連絡ください。'
       :'! 部分文件当前暂时不可用，暂不能打开、预览或下载，其他文件不受影响；请稍后刷新状态或联系分享者。|! Some files are temporarily unavailable and cannot be opened, previewed, or downloaded; other files are unaffected. Refresh status later or contact the sharer.|! 一部のファイルは現在一時的に利用できないため、開く・プレビュー・ダウンロードはできません（他のファイルには影響しません）。後で状態を更新するか共有元へご連絡ください。'
-    const refBtn=btn('刷新状态|Refresh status|状態を更新',()=>void browse(parent,[...stack],'refresh'),'outline')
+    const refBtn=btn('刷新状态|Refresh status|状態を更新',()=>void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,focusKind:'refresh'}),'outline')
     refBtn.dataset.pubRefresh='1'
     const n=h('div','envNotice stack',h('p','wrap',t(noticeText)),row(refBtn))
     n.setAttribute('role','status')
     return n
    })():null
+   const crumbNav=r.file.kind==='folder'?renderCrumbs(currentTrail,currentOrder):null
    if(r.file.kind==='folder'){
-    const searchEl=input('q','search',searchQuery)
+    const searchEl=input('q','search',currentQuery)
     searchEl.placeholder=t('搜索当前链接内文件名…|Search files in this share…|この共有内のファイル名を検索…')
     searchEl.setAttribute('aria-label',searchEl.placeholder)
     searchInputEl=searchEl
@@ -3601,8 +3689,7 @@ export function publicView(token:string,signal?:AbortSignal){
       return
      }
      searchEl.removeAttribute('aria-invalid')
-     searchQuery=next
-     void browse(parent,[...stack],'search')
+     void browse({parent:currentParent,trail:currentTrail,query:next,order:currentOrder,focusKind:'search'})
     }
     searchEl.addEventListener('input',()=>{
      if(countUnicodeChars(searchEl.value.trim())<=100)searchEl.removeAttribute('aria-invalid')
@@ -3611,16 +3698,16 @@ export function publicView(token:string,signal?:AbortSignal){
      if(ev.key==='Enter'&&!searchIme.guard(ev)){ev.preventDefault();runSearch()}
     })
     const sortBtn=btn(
-     sortOrder==='asc'?'名称 A→Z|Name A→Z|名前 A→Z':'名称 Z→A|Name Z→A|名前 Z→A',
-     ()=>{sortOrder=sortOrder==='asc'?'desc':'asc';void browse(parent,[...stack],'sort')},
+     currentOrder==='asc'?'名称 A→Z|Name A→Z|名前 A→Z':'名称 Z→A|Name Z→A|名前 Z→A',
+     ()=>void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder==='asc'?'desc':'asc',focusKind:'sort'}),
      'outline',
      '切换名称排序方向|Toggle name sort order|名前順を切替'
     )
     sortBtnEl=sortBtn
     const searchBtn=btn('搜索|Search|検索',runSearch,'outline')
-    const clearSearchBtn=searchQuery?btn('清空|Clear|クリア',()=>{searchQuery='';void browse(parent,[...stack],'heading')},'outline'):null
-    const zipBtn=!r.previewOnly&&!searchQuery?(()=>{
-     const zb=btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name,undefined,{signal,onAccessLost:()=>{if(!signal?.aborted&&box.isConnected)void browse(parent,[...stack],'heading')}}),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）')
+    const clearSearchBtn=currentQuery?btn('清空|Clear|クリア',()=>void browse({parent:currentParent,trail:currentTrail,query:'',order:currentOrder,focusKind:'heading'}),'outline'):null
+    const zipBtn=!r.previewOnly&&!currentQuery?(()=>{
+     const zb=btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name,undefined,{signal,onAccessLost:()=>{if(!signal?.aborted&&box.isConnected)void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,focusKind:'heading'})}}),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）')
      if(allUnavailable){
       const unavailZipText=t('当前文件夹内全部文件暂时不可用，无法打包下载。|All files in this folder are temporarily unavailable and cannot be downloaded as ZIP.|このフォルダ内の全ファイルが一時的に利用できないためZIPダウンロードできません。')
       zb.disabled=true
@@ -3631,19 +3718,28 @@ export function publicView(token:string,signal?:AbortSignal){
      return zb
     })():null
     folderTools=div(
-     row(parent&&btn(back,goBack),sortBtn,zipBtn),
+     crumbNav,
+     row(currentParent&&btn(back,goBack),sortBtn,zipBtn),
      row(searchEl,searchBtn,clearSearchBtn)
     )
-   }else if(parent){
-    folderTools=row(btn(back,goBack))
+   }else if(currentParent){
+    folderTools=div(crumbNav,row(btn(back,goBack)))
    }
    const headingEl=h('h2','wrap',r.file.name)
    headingEl.tabIndex=-1
-   box.replaceChildren(...[headingEl,metaLine,r.note&&renderNote(String(r.note)),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),officeNotice,pubUnavailNotice,folderTools,...(entries.length?entries:[hint(searchQuery?'当前分享内未找到匹配文件。|No matching files in this share.|この共有内に一致するファイルはありません。':empty)]),hint(publicPrivacyNotice)].filter((x):x is Node|string=>!!x))
+   box.replaceChildren(...[headingEl,metaLine,r.note&&renderNote(String(r.note)),r.previewOnly&&hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'),officeNotice,pubUnavailNotice,folderTools,...(entries.length?entries:[hint(currentQuery?'当前分享内未找到匹配文件。|No matching files in this share.|この共有内に一致するファイルはありません。':empty)]),hint(publicPrivacyNotice)].filter((x):x is Node|string=>!!x))
    if(canFocusBox()){
-    if(focusKind==='search'&&searchInputEl?.isConnected)searchInputEl.focus({preventScroll:true})
-    else if(focusKind==='sort'&&sortBtnEl?.isConnected)sortBtnEl.focus({preventScroll:true})
-    else if(focusKind==='refresh'){
+    if(req.focusKind==='search'&&searchInputEl?.isConnected)searchInputEl.focus({preventScroll:true})
+    else if(req.focusKind==='sort'&&sortBtnEl?.isConnected)sortBtnEl.focus({preventScroll:true})
+    else if(req.focusKind==='entry'&&req.focusEntryId){
+     let matched:HTMLButtonElement|null=null
+     for(const el of box.querySelectorAll<HTMLButtonElement>('[data-pub-entry-id]')){
+      if(el.dataset.pubEntryId===req.focusEntryId&&!el.disabled){matched=el;break}
+     }
+     if(matched){matched.scrollIntoView({block:'nearest'});matched.focus({preventScroll:true})}
+     else{headingEl.scrollIntoView({block:'nearest'});headingEl.focus({preventScroll:true})}
+    }
+    else if(req.focusKind==='refresh'){
      if(hasUnavailable){
       ;(box.querySelector<HTMLElement>('[data-pub-refresh="1"]')||headingEl).focus({preventScroll:true})
       toast(t('已刷新状态：仍有文件暂时不可用|Status refreshed: some files are still unavailable|状態を更新しました：まだ一時的に利用できないファイルがあります'))
@@ -3652,7 +3748,10 @@ export function publicView(token:string,signal?:AbortSignal){
       toast(t('已刷新状态：文件已恢复可用|Status refreshed: files are available again|状態を更新しました：ファイルが再び利用可能になりました'))
      }
     }
-    else if(focusKind==='heading'||focusKind==='retry')headingEl.focus({preventScroll:true})
+    else if(req.focusKind==='heading'||req.focusKind==='retry'){
+     headingEl.scrollIntoView({block:'nearest'})
+     headingEl.focus({preventScroll:true})
+    }
    }
   }catch(e){
    if(seq!==browseSeq||ctrl.signal.aborted||signal?.aborted||!box.isConnected)return
@@ -3667,7 +3766,7 @@ export function publicView(token:string,signal?:AbortSignal){
       if(seq!==browseSeq||signal?.aborted||!box.isConnected)return
       await verified('unlock',key+'/unlock',v)
       if(seq!==browseSeq||signal?.aborted||!box.isConnected)return
-      await browse('',[],'heading')
+      await browse({...req,trail:reqTrail,focusKind:'heading'})
      }catch(err){
       if(seq!==browseSeq||signal?.aborted||!box.isConnected)return
       if(err instanceof ApiError&&(err.status===410||err.status===404)){
@@ -3698,17 +3797,54 @@ export function publicView(token:string,signal?:AbortSignal){
     if(canFocusBox())box.querySelector<HTMLInputElement>('input[name="password"]')?.focus({preventScroll:true})
     return
    }
-   if(e instanceof ApiError&&(e.status===410||e.status===404)){
-    renderTerminalState(e,Boolean(focusKind))
+   if(e instanceof ApiError&&(e.status===410||(e.status===404&&!req.parent))){
+    renderTerminalState(e,Boolean(req.focusKind))
     return
    }
-   const errEl=h('div','error',message(e));errEl.role='alert'
-   const retryBtn=btn(retry,()=>void browse(parent,nextStack,'retry'))
-   box.replaceChildren(errEl,retryBtn)
-   if((focusKind==='retry'||focusKind==='refresh')&&retryBtn.isConnected&&canFocusBox())retryBtn.focus({preventScroll:true})
+   const errTrail=reqTrail.length?reqTrail:committed.trail
+   const errCrumbs=renderCrumbs(errTrail,req.order,true)
+   const parentCrumb=errTrail.length>1?errTrail[errTrail.length-2]:null
+   const backParentBtn=req.parent&&parentCrumb&&parentCrumb.id!==''?btn('返回上一级|Up one level|上のフォルダへ',()=>void browse({
+    parent:parentCrumb.id,
+    trail:errTrail.slice(0,-1),
+    query:'',
+    order:req.order,
+    focusKind:'entry',
+    focusEntryId:req.parent
+   }),'outline'):null
+   const backRootBtn=req.parent?btn('返回分享根目录|Back to share root|共有ルートへ戻る',()=>void browse({
+    parent:'',
+    trail:[],
+    query:'',
+    order:req.order,
+    focusKind:parentCrumb&&parentCrumb.id===''?'entry':'heading',
+    focusEntryId:parentCrumb&&parentCrumb.id===''?req.parent:undefined
+   }),'outline'):null
+   const retryBtn=btn(retry,()=>void browse({...req,trail:reqTrail,focusKind:'retry'}),'primary')
+   if(e instanceof ApiError&&e.status===404&&req.parent){
+    const errEl=h('div','error wrap',t('无法打开该子目录：该目录可能已被删除、移动，或分享链接已失效。|Unable to open this subfolder: it may have been moved or deleted, or the share link may no longer be valid.|このサブフォルダを開けません。移動・削除されたか、共有リンクが無効になった可能性があります。'))
+    errEl.role='alert'
+    const ops=row(backParentBtn,backRootBtn,retryBtn)
+    box.replaceChildren(...[errCrumbs,errEl,ops,hint(publicPrivacyNotice)].filter((x):x is Node|string=>!!x))
+    const focusEl=backParentBtn||backRootBtn||retryBtn
+    if(req.focusKind&&focusEl.isConnected&&canFocusBox())focusEl.focus({preventScroll:true})
+    return
+   }
+   const tempBanner=h('p','envNotice wrap',t('网络暂时断开或服务繁忙，分享链接本身可能仍然有效；请检查网络连接后重试。|Network temporarily disconnected or server busy. The share link itself may still be valid—check your connection and retry.|一時的なネットワーク切断または通信エラーです。共有リンク自体は有効な可能性があります。接続を確認して再試行してください。'))
+   const errEl=h('div','error wrap',message(e));errEl.role='alert'
+   const clearSearchRetryBtn=req.query?btn('返回当前目录（清除搜索）|Clear search & open folder|検索をクリアして戻る',()=>void browse({
+    parent:req.parent,
+    trail:reqTrail,
+    query:'',
+    order:req.order,
+    focusKind:'heading'
+   }),'outline'):null
+   const ops=row(retryBtn,clearSearchRetryBtn,backParentBtn,backRootBtn)
+   box.replaceChildren(...[errCrumbs,tempBanner,errEl,ops,hint(publicPrivacyNotice)].filter((x):x is Node|string=>!!x))
+   if(req.focusKind&&retryBtn.isConnected&&canFocusBox())retryBtn.focus({preventScroll:true})
   }finally{
    if(browseCtrl===ctrl)browseCtrl=null
   }
  }
- void browse('',[]);return box
+ void browse({parent:'',trail:[],query:'',order:'asc'});return box
 }
