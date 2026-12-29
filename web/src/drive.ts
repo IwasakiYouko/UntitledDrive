@@ -802,12 +802,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   label.addEventListener('click',e=>e.stopPropagation())
   return label
  }
- const sort=select('sort',{...(search?{rank:'相关度|Relevance|関連度'}:{}),...(page==='shared'?{sharedAt:labels.sharedAt}:{}),...(trash?{deletedAt:labels.deletedAt}:{}),name:labels.name,size:labels.size,...(trash?{}:{updatedAt:labels.updatedAt})},search?'rank':page==='shared'?'sharedAt':trash?'deletedAt':page==='large'?'size':pref('sort',home?'name':'updatedAt'))
+ const sort=select('sort',{...(search?{rank:'相关度|Relevance|関連度'}:{}),...(page==='favorites'?{favoritedAt:labels.favoritedAt}:{}),...(page==='shared'?{sharedAt:labels.sharedAt}:{}),...(trash?{deletedAt:labels.deletedAt}:{}),name:labels.name,size:labels.size,...(trash?{}:{updatedAt:labels.updatedAt})},search?'rank':page==='favorites'?'favoritedAt':page==='shared'?'sharedAt':trash?'deletedAt':page==='large'?'size':pref('sort',home?'name':'updatedAt'))
  sort.setAttribute('aria-label',t('排序方式|Sort by|並び替え'))
  const type=select('type',{'':'全部类型|All types|全種類',folder:'文件夹|Folder|フォルダ',image:views.images,audio:views.audio,video:views.videos,doc:views.documents,zip:views.archives,other:'其他|Other|その他'})
  type.setAttribute('aria-label',t('按类型筛选|Filter by type|種類で絞り込み'))
  type.onchange=()=>apply()
- let desc=pref('order',home?'asc':'desc')==='desc',grid=pref('layout',page==='images'||page==='videos'?'grid':'list')==='grid'
+ let desc=(page==='favorites'||page==='shared'||trash||page==='large')?true:(pref('order',home?'asc':'desc')==='desc'),grid=pref('layout',page==='images'||page==='videos'?'grid':'list')==='grid'
  const savePref=(k:string,v:string)=>prefs({[k]:v}).catch(fail)
  filter.placeholder=t('筛选当前列表|Filter this list|一覧を絞り込む')
  filter.setAttribute('aria-label',t('筛选当前列表|Filter this list|一覧を絞り込む'))
@@ -1724,7 +1724,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(!seen.has(x.id)&&matchEntry(x)){seen.add(x.id);visible.push(x)}
   }
  }
- if(!home&&page!=='recent'&&k!=='rank')visible.sort((a,b)=>Number(b.kind==='folder')-Number(a.kind==='folder')||(desc?-1:1)*(k==='size'?a.size-b.size:k==='sharedAt'?String(a.sharedAt||a.updatedAt||'').localeCompare(String(b.sharedAt||b.updatedAt||'')):k==='deletedAt'?String(a.deletedAt||a.updatedAt||'').localeCompare(String(b.deletedAt||b.updatedAt||'')):String(a[k]??'').localeCompare(String(b[k]??''),lang(),{numeric:true})))
+ if(!home&&page!=='recent'&&k!=='rank')visible.sort((a,b)=>(k==='favoritedAt'?0:Number(b.kind==='folder')-Number(a.kind==='folder'))||(desc?-1:1)*(k==='size'?a.size-b.size:k==='favoritedAt'?String(a.favoritedAt||a.updatedAt||'').localeCompare(String(b.favoritedAt||b.updatedAt||'')):k==='sharedAt'?String(a.sharedAt||a.updatedAt||'').localeCompare(String(b.sharedAt||b.updatedAt||'')):k==='deletedAt'?String(a.deletedAt||a.updatedAt||'').localeCompare(String(b.deletedAt||b.updatedAt||'')):String(a[k]??'').localeCompare(String(b[k]??''),lang(),{numeric:true})))
  selected.clear()
  if(preserve&&prevSelectedIds){
   for(const y of visible)if(prevSelectedIds.has(y.id))selected.add(y)
@@ -1779,7 +1779,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(filterIme.active||(ev instanceof InputEvent&&ev.isComposing))return
   applyFilter()
  }
- sort.onchange=()=>{void savePref('sort',sort.value);if(home){area.scrollTop=0;void fetchFilesFn?.()}else apply()}
+ sort.onchange=()=>{if(!['rank','favoritedAt','sharedAt','deletedAt'].includes(sort.value))void savePref('sort',sort.value);if(home){area.scrollTop=0;void fetchFilesFn?.()}else apply()}
  const syncOrderBtn=(el:HTMLButtonElement)=>{
   el.textContent=desc?'↓':'↑'
   const tip=t(desc?'排序方向：降序（点击切换为升序）|Sort order: descending (switch to ascending)|並び順：降順（昇順に切替）':'排序方向：升序（点击切换为降序）|Sort order: ascending (switch to descending)|並び順：昇順（降順に切替）')
@@ -2681,10 +2681,17 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const xs=selected.size?[...selected]:rowIdx>=0?[visible[rowIdx]]:focus?[focus]:[]
  if(!xs.length)return
  if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='Enter'&&!elTarget?.closest('button,input'))open(xs[0])
- const label=!e.ctrlKey&&!e.metaKey&&!e.altKey?({F2:rename,Delete:trash?purge:remove,s:views.favorites} as Data)[e.key]:undefined
- if(label){
+ const favShortcut=!e.ctrlKey&&!e.metaKey&&!e.altKey&&(e.key==='s'||e.key==='S')
+ const label=!e.ctrlKey&&!e.metaKey&&!e.altKey?({F2:rename,Delete:trash?purge:remove} as Data)[e.key]:undefined
+ if(favShortcut||label){
   if(xs.length>BATCH_SELECT_MAX){toast(t('一次最多处理 1000 项，请减少选择|Up to 1,000 items can be processed at once. Reduce your selection.|一度に処理できるのは最大 1,000 件です。選択を減らしてください。'),true);return}
-  actions(xs).find(b=>b.textContent===t(label))?.click()
+  const acts=actions(xs)
+  if(favShortcut){
+   const favBtn=acts.find(b=>b.textContent===t(views.favorites)||b.textContent===t('取消收藏|Unfavorite|解除'))
+   favBtn?.click()
+  }else if(label){
+   acts.find(b=>b.textContent===t(label))?.click()
+  }
  }
  },{signal})
  return wrap

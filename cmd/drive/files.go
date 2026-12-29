@@ -105,6 +105,14 @@ const visibleShared = `select t.id,t.owner "ownerId",coalesce(parent,'') "parent
  left join lateral (select file,permission from shares where file=any(t.ids) and uid=$1 order by permission desc,array_position(t.ids,file) limit 1) s on true
  where not trashed and t.owner<>$1 and s.file is not null and exists(select from users where id=t.owner and status='active') `
 
+const visibleFavorites = `select t.id,t.owner "ownerId",coalesce(parent,'') "parentId",name,kind,coalesce(size,0) size,t.created "createdAt",t.updated "updatedAt",deleted "deletedAt",version_id "versionId",hash,blob,pool,trashed,
+ true favorite,fav.created "favoritedAt",
+ case when owner=$1 then 'owner' else s.permission end permission,s.file scope
+ from tree t
+ join favorites fav on fav.uid=$1 and fav.file=t.id
+ left join lateral (select file,permission from shares where file=any(t.ids) and uid=$1 order by permission desc,array_position(t.ids,file) limit 1) s on true
+ where (owner=$1 or (s.file is not null and exists(select from users where id=t.owner and status='active'))) `
+
 const visibleTrash = `select t.id,t.owner "ownerId",coalesce(parent,'') "parentId",name,kind,coalesce(size,0) size,created "createdAt",updated "updatedAt",deleted "deletedAt",coalesce(t.deleted_by,'') "_deletedBy",version_id "versionId",hash,blob,pool,trashed,
  exists(select from favorites where uid=$1 and file=t.id) favorite,
  case when owner=$1 then 'owner' else s.permission end permission,s.file scope,
@@ -172,7 +180,10 @@ func nameOK(name string) string {
 	return name
 }
 func (c *request) touch(file string) {
-	c.rows("insert into recent(uid,file) values($1,$2) on conflict(uid,file) do update set seen=now()", c.uid, file)
+	if c.uid == "" || file == "" {
+		return
+	}
+	c.rows("insert into recent(uid,file,seen) values($1,$2,now()) on conflict(uid,file) do update set seen=now()", c.uid, file)
 }
 func (c *request) shareesCovering(file string) []string {
 	if file == "" {
@@ -636,7 +647,7 @@ func (c *request) browse() M {
 					args = append(args, parent)
 				}
 			case "favorites":
-				where += " and exists(select from favorites where uid=$1 and file=t.id)"
+				order = "coalesce(fav.created,t.updated) desc"
 			case "shared":
 				order = "sh.created desc,lower(name)"
 			case "recent":
@@ -667,6 +678,9 @@ func (c *request) browse() M {
 		if q == "" && view == "shared" {
 			sortCols["sharedAt"] = "sh.created"
 		}
+		if q == "" && view == "favorites" {
+			sortCols["favoritedAt"] = "coalesce(fav.created,t.updated)"
+		}
 		if q == "" && view == "trash" {
 			sortCols["deletedAt"] = "t.deleted"
 		}
@@ -680,6 +694,8 @@ func (c *request) browse() M {
 			rows, incomplete, timedOut = c.searchFiles(where, order, args)
 		} else if view == "shared" {
 			rows = c.rows(visibleShared+" order by "+order+",t.id", args...)
+		} else if view == "favorites" {
+			rows = c.rows(visibleFavorites+where+" order by "+order+",t.id", args...)
 		} else if view == "trash" {
 			rows = c.rows(visibleTrash+where+" order by "+order+",t.id", args...)
 		} else {
@@ -1459,7 +1475,7 @@ func (c *request) mutateItem(file, act string, m M) (any, int, M) {
 		favAct := "unfavorite"
 		if act == "favorite" || act == "edit" && m.b("favorite") {
 			favAct = "favorite"
-			c.rows("insert into favorites values($1,$2) on conflict do nothing", c.uid, file)
+			c.rows("insert into favorites(uid,file,created) values($1,$2,now()) on conflict(uid,file) do nothing", c.uid, file)
 		} else {
 			c.rows("delete from favorites where uid=$1 and file=$2", c.uid, file)
 		}

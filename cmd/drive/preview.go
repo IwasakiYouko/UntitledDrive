@@ -1235,7 +1235,7 @@ func (c *request) stream(f M, op string, public bool) any {
 	if op != "download" && op != "preview" && op != "archive" && op != "thumbnail" && op != "media" && op != "playback" {
 		missing()
 	}
-	if !public && (op == "preview" || op == "download") && c.r.Method == "GET" {
+	if !public && f.s("kind") == "file" && (op == "preview" || op == "download" || op == "playback") && c.r.Method == "GET" {
 		c.touch(f.s("id"))
 	}
 	if f.s("kind") == "folder" {
