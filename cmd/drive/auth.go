@@ -1226,6 +1226,7 @@ func (c *request) auth() any {
 		site["termsVersion"] = c.currentEffectiveTermsVersion()
 		site["officePreview"] = officePublicAvailability(c.optionalSettings("media"))
 		c.attachSiteLogo(site)
+		sanitizePublicSiteAnnouncement(site, c.uid != "")
 		return site
 	case "GET /setup/benchmark":
 		tok := fallback(c.r.Header.Get("X-Setup-Token"), c.q("token"))

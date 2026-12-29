@@ -533,11 +533,15 @@ const statusNames:Data={
  transcode_disabled:'完整转码已关闭|Full transcoding disabled|完全再エンコード無効',
  auto:'自动（按当前可写容量）|Auto (by current writable capacity)|自動（現在の書き込み可能容量）',
  manual:'手动数值权重|Manual numeric weight|手動数値重み',
+ info:'普通|Normal|通常',
+ important:'重要|Important|重要',
+ logged_in:'仅登录后|Signed-in users only|ログイン後のみ',
+ public:'含登录前与分享页|Signed-in, login & share pages|ログイン前・公開共有ページ含む',
  unknown:'未知|Unknown|不明'
 }
 export const statusName=(s:string)=>Object.hasOwn(statusNames,s)?t(statusNames[s]):s
 export const labels:Data={
- poolId:'存储池编号|Pool ID|プールID',groupName:'所属存储用户组|Storage group|保存先グループ',pinnedRules:'关联分配规则数|Referencing pool rules|参照中の割り当てルール数',allowOverflow:'允许溢出至全站默认|Allow overflow to site default|サイト既定へのオーバーフロー許可',weightMode:'权重模式|Weight mode|重みモード',effectiveWeightBytes:'当前自动权重（可写容量）|Effective auto weight (writable)|現在の自動重み（書き込み可能容量）',bulkRelativePath:'程序可见子目录|Program-visible subdir|プログラム可視サブディレクトリ',sentinelOk:'池哨兵（.drive）|Pool sentinel (.drive)|プールマーカー（.drive）',mountStatus:'挂载身份|Mount identity|マウント種別',sharedCapacityGroup:'共用容量组|Shared capacity group|共有容量グループ',writeProbe:'写入探测|Write probe|書き込み確認',objectId:'对象编号|Object ID|オブジェクトID',attempts:'尝试次数|Attempts|試行回数',retryAt:'重试时间|Retry at|再試行時刻',suspendedReason:'暂停原因|Suspension reason|停止理由',deadBytes:'打包暂未释放空间|Unreleased pack space|パック内未解放容量',sourceName:'来源存储池|Source pool|移行元プール',targetName:'目标存储池|Target pool|移行先プール',sourceState:'源文件版本状态|Source version state|元バージョン状態',versionId:'任务绑定版本|Target version ID|対象バージョンID',currentVersionId:'文件当前版本|Current file version ID|現在のバージョンID',versionCreatedAt:'版本创建时间|Version created|バージョン作成日時',matchedCurrentCount:'匹配当前版本数|Current version matches|最新版一致数',matchedHistoricalCount:'匹配历史版本数|Historical version matches|履歴版一致数',transcodeEnabled:'完整转码开关|Full transcoding enabled|再エンコード有効',configObsolete:'转码设置已变更|Transcode setting changed|変換設定変更済み',canRetry:'允许重试|Retryable|再試行可能',retryBlockedReason:'禁止重试原因|Retry blocked reason|再試行不可の理由',maxUses:'可用次数上限|Max uses|利用上限回数',domain:'限定邮箱域名|Allowed email domain|許可メールドメイン',expiresHours:'有效期（小时）|Lifetime (hours)|有効期間（時間）',emailed:'已发送邀请邮件|Invitation email sent|招待メール送信済み',mailLang:'邮件语言|Email language|メール言語',
+ poolId:'存储池编号|Pool ID|プールID',groupName:'所属存储用户组|Storage group|保存先グループ',pinnedRules:'关联分配规则数|Referencing pool rules|参照中の割り当てルール数',allowOverflow:'允许溢出至全站默认|Allow overflow to site default|サイト既定へのオーバーフロー許可',weightMode:'权重模式|Weight mode|重みモード',effectiveWeightBytes:'当前自动权重（可写容量）|Effective auto weight (writable)|現在の自動重み（書き込み可能容量）',bulkRelativePath:'程序可见子目录|Program-visible subdir|プログラム可視サブディレクトリ',sentinelOk:'池哨兵（.drive）|Pool sentinel (.drive)|プールマーカー（.drive）',mountStatus:'挂载身份|Mount identity|マウント種別',sharedCapacityGroup:'共用容量组|Shared capacity group|共有容量グループ',writeProbe:'写入探测|Write probe|書き込み確認',objectId:'对象编号|Object ID|オブジェクトID',attempts:'尝试次数|Attempts|試行回数',retryAt:'重试时间|Retry at|再試行時刻',suspendedReason:'暂停原因|Suspension reason|停止理由',deadBytes:'打包暂未释放空间|Unreleased pack space|パック内未解放容量',sourceName:'来源存储池|Source pool|移行元プール',targetName:'目标存储池|Target pool|移行先プール',sourceState:'源文件版本状态|Source version state|元バージョン状態',versionId:'任务绑定版本|Target version ID|対象バージョンID',currentVersionId:'文件当前版本|Current file version ID|現在のバージョンID',versionCreatedAt:'版本创建时间|Version created|バージョン作成日時',matchedCurrentCount:'匹配当前版本数|Current version matches|最新版一致数',matchedHistoricalCount:'匹配历史版本数|Historical version matches|履歴版一致数',transcodeEnabled:'完整转码开关|Full transcoding enabled|再エンコード有効',configObsolete:'转码设置已变更|Transcode setting changed|変換設定変更済み',canRetry:'允许重试|Retryable|再試行可能',retryBlockedReason:'禁止重试原因|Retry blocked reason|再試行不可の理由',maxUses:'可用次数上限|Max uses|利用上限回数',domain:'限定邮箱域名|Allowed email domain|許可メールドメイン',expiresHours:'有效期（小时）|Lifetime (hours)|有効期間（時間）',emailed:'已发送邀请邮件|Invitation email sent|招待メール送信済み',mailLang:'邮件语言|Email language|メール言語',announcementEnabled:'启用网站公告|Announcement enabled|お知らせ有効',announcementLevel:'公告级别|Announcement level|お知らせ重要度',announcementScope:'公告显示范围|Announcement audience|お知らせ表示範囲',announcementStart:'公告开始时间|Announcement start|お知らせ開始日時',announcementEnd:'公告结束时间|Announcement end|お知らせ終了日時',
 remaining:'当前剩余对象|Remaining objects|残りオブジェクト',remainingBytes:'当前剩余大小|Remaining size|残りサイズ',reservedBytes:'用户配额预占|User quota reserved|ユーザー容量予約',totalBytes:'总大小|Total size|合計サイズ',totalItems:'总项目数|Total items|総項目数',doneItems:'已完成项目|Completed items|完了項目数',failedItems:'失败项目|Failed items|失敗項目数',skippedItems:'跳过项目|Skipped items|スキップ項目数',cancelledItems:'已取消项目|Cancelled items|中止項目数',actorUsername:'发起人|Initiated by|実行ユーザー',destOwnerUsername:'目标所有者|Destination owner|保存先所有者',destFolderName:'目标文件夹|Destination folder|保存先フォルダ',remotePending:'本次远端待传|Job remote queued|本タスク転送待ち',remoteFailed:'本次远端失败|Job remote failed|本タスク転送失敗',remoteUnverified:'缺少完成依据|Unverified objects|完了根拠なし',trackedObjects:'已关联对象|Tracked objects|関連付け済み対象',targetPoolPending:'目标池全池待传|Target pool total queued|移行先プール全体待機',targetPoolFailed:'目标池全池失败|Target pool total failed|移行先プール全体失敗',done:'已处理对象|Processed objects|処理済みオブジェクト',effectiveStatus:'运行状态|Effective status|稼働状態',unavailableReason:'不可用原因|Unavailable reason|利用不可の理由',canWrite:'当前可写|Writable now|現在書き込み可能',physicalFree:'物理剩余|Physical free|物理空き容量',writable:'实际可写|Actual writable|実際の書き込み可能容量',budgetRemaining:'预算剩余|Budget remaining|予算残量',capacityGroup:'容量组|Capacity group|容量グループ',capacitySource:'容量来源|Capacity source|容量の算出元',poolSummary:'存储池容量汇总|Pool capacity summary|プール容量サマリー',knownWritable:'已核实可写合计|Verified writable total|検証済み書き込み可能合計',knownPhysicalFree:'已核实物理剩余|Verified physical free|検証済み物理空き容量',unwrittenReserved:'在途未写预占|Unwritten reserved|未書き込み予約容量',unknownCapacityPools:'物理容量未知池数|Unknown-capacity pools|物理容量不明のプール数',writablePools:'可写池数|Writable pools|書き込み可能プール数',totalPools:'池总数|Total pools|プール総数',profile:'配置名|Profile|プロファイル',endpoint:'节点地址|Endpoint|エンドポイント',nodeId:'节点编号|Node ID|ノードID',fingerprint:'证书指纹|Certificate fingerprint|証明書フィンガープリント',pin:'固定指纹|Pin|ピン',expires:'过期时间|Expires|有効期限',tus:'断点续传协议|Resumable tus|再開可能転送',step:'恢复步骤|Resume step|再開手順',clientIp:'生效来源 IP|Effective client IP|有効クライアントIP',remoteAddr:'直连地址|Direct peer|直接接続元',trustedProxyScope:'可信代理范围|Trusted proxy scope|信頼プロキシ範囲',clientIpFromProxy:'采用站内代理来源|Client IP from local proxy|内部代理の送信元を採用',host:'请求 Host|Request Host|リクエストHost',expectedOrigin:'预期源|Expected origin|想定オリジン',forwardedFor:'X-Forwarded-For',forwardedProto:'X-Forwarded-Proto',forwardedHost:'X-Forwarded-Host',tools:'可用工具|Tools|ツール',cpu:'CPU',arch:'架构|Architecture|アーキテクチャ',os:'操作系统|Operating system|OS',heap:'堆内存|Heap|ヒープ',goroutines:'协程数|Goroutines|ゴルーチン数',memoryTotal:'总内存|Total memory|総メモリ',memoryAvailable:'可用内存|Available memory|利用可能メモリ',memorySource:'内存来源|Memory source|メモリ取得元',hardwareProfile:'硬件档案|Hardware profile|ハードウェアプロファイル',
  bytes:'本月流量|Monthly traffic|今月の転送量',lastBackup:'最近备份|Latest backup|最新のバックアップ',locked:'暂时锁定|Locked|ロック中',risk:'登录风险|Sign-in risk|ログインリスク',traffic:'分享流量|Share traffic|共有転送量',pending:'待传输|Pending|転送待ち',failed:'失败|Failed|失敗',reserved:'池级写入预占（合计）|Pool write reserved (total)|プール書き込み予約（合計）',uploadReserved:'其中：上传预占|Incl. upload reserved|うちアップロード予約',copyReserved:'其中：复制写入预占|Incl. active copy write reserved|うちコピー書き込み予約',verified:'上次校验|Last verified|検証日時',created:'创建时间|Created|作成日時',source:'来源|Source|移行元',kind:'类型|Type|種類',error:'错误|Error|エラー',updated:'更新时间|Updated|更新日時',allowed:'生效权限|Effective access|有効な権限',available:'可用|Available|利用可能',firstRelease:'首版范围|First release|初版対象',
  
@@ -573,7 +577,7 @@ export function facts(data:Data):HTMLElement{
        :k==='refererWhitelist'&&Array.isArray(v)
         ?(v.length?v.map(String).join(', '):t('不限（留空）|Empty (not restricted)|未設定（制限なし）'))
         :null
- const value=fmtVal!==null?h('span','wrap',fmtVal):typeof v==='object'?facts(v):h('span','wrap',['role','status','kind','action','region','effectiveStatus','unavailableReason','suspendedReason','capacitySource','mountStatus','writeProbe','storage','memorySource','trustedProxyScope','sourceState','retryBlockedReason','weightMode'].includes(k)?statusName(String(v)):typeof v==='boolean'?t(v?'是|Yes|はい':'否|No|いいえ'):/(At$|^verified$|^created$|^updated$|^expires$)/.test(k)?date(v):/^(quota|defaultQuota|cacheBytes|used|size|trash|versions|budget|free|heap|total|bytes|currentMonthBytes|reserved|uploadReserved|copyReserved|deadBytes|physicalFree|writable|budgetRemaining|knownWritable|knownPhysicalFree|fsWritable|unwrittenReserved|remainingBytes|reservedBytes|totalBytes|memoryTotal|memoryAvailable|effectiveWeightBytes)$/.test(k)&&typeof v==='number'?size(v):String(v))
+ const value=fmtVal!==null?h('span','wrap',fmtVal):typeof v==='object'?facts(v):h('span','wrap',['role','status','kind','action','region','effectiveStatus','unavailableReason','suspendedReason','capacitySource','mountStatus','writeProbe','storage','memorySource','trustedProxyScope','sourceState','retryBlockedReason','weightMode','announcementLevel','announcementScope'].includes(k)?statusName(String(v)):typeof v==='boolean'?t(v?'是|Yes|はい':'否|No|いいえ'):/(At$|^verified$|^created$|^updated$|^expires$|^announcementStart$|^announcementEnd$)/.test(k)?date(v):/^(quota|defaultQuota|cacheBytes|used|size|trash|versions|budget|free|heap|total|bytes|currentMonthBytes|reserved|uploadReserved|copyReserved|deadBytes|physicalFree|writable|budgetRemaining|knownWritable|knownPhysicalFree|fsWritable|unwrittenReserved|remainingBytes|reservedBytes|totalBytes|memoryTotal|memoryAvailable|effectiveWeightBytes)$/.test(k)&&typeof v==='number'?size(v):String(v))
  box.append(row(h('small','muted',t(labels[k]||k)),value))
  };return box
 }
@@ -710,15 +714,64 @@ export function normalizeLangCode(raw:unknown):PageLang{
  if(s.startsWith('ja'))return 'ja'
  return 'zh'
 }
-export function siteText(k:string){
+export function siteTextInfo(k:string):{text:string;lang:PageLang|''}{
  const v=state.site[k]
- if(typeof v==='string')return v
- if(!v||typeof v!=='object')return ''
+ if(typeof v==='string')return {text:v,lang:''}
+ if(!v||typeof v!=='object')return {text:'',lang:''}
  const fb=normalizeLangCode(state.site?.locale)
  for(const l of [normalizeLangCode(lang()),fb,'zh','en','ja'] as PageLang[]){
-  if(v[l])return String(v[l])
+  if(v[l])return {text:String(v[l]),lang:l}
  }
- return ''
+ return {text:'',lang:''}
+}
+export function siteText(k:string){
+ return siteTextInfo(k).text
+}
+const guestDismissKey='drive.dismissedAnnouncement'
+export function announcementBanner():HTMLElement|null{
+ const info=siteTextInfo('announcement')
+ const text=info.text.trim()
+ if(!text)return null
+ const meta=(state.site.announcementMeta&&typeof state.site.announcementMeta==='object'?state.site.announcementMeta:{}) as Data
+ const level=meta.level==='important'?'important':'info'
+ const hash=typeof meta.hash==='string'&&meta.hash?meta.hash:level+':'+text
+ let dismissed=false
+ if(state.user){
+  dismissed=String(state.user.preferences?.dismissedAnnouncement||'')===hash
+ }else{
+  try{dismissed=localStorage.getItem(guestDismissKey)===hash}catch{}
+ }
+ if(dismissed)return null
+ const badge=h('span','stateTag '+(level==='important'?'warn':'unknown'),t(level==='important'?'⚠ 重要公告|⚠ Important notice|⚠ 重要なお知らせ':'ℹ 公告|ℹ Notice|ℹ お知らせ'))
+ const msgEl=h('p','siteAnnouncementText wrap',text)
+ if(info.lang)msgEl.lang=info.lang==='zh'?'zh-CN':info.lang
+ const collapsible=text.length>56||text.includes('\n')
+ if(collapsible)msgEl.classList.add('collapsed')
+ let expandBtn:HTMLButtonElement|null=null
+ if(collapsible){
+  expandBtn=btn('展开|Expand|展開',()=>{
+   const nowCollapsed=msgEl.classList.toggle('collapsed')
+   if(expandBtn){
+    expandBtn.textContent=t(nowCollapsed?'展开|Expand|展開':'收起|Collapse|折りたたむ')
+    expandBtn.setAttribute('aria-expanded',String(!nowCollapsed))
+   }
+  },'outline siteAnnouncementToggle')
+  expandBtn.setAttribute('aria-expanded','false')
+ }
+ const el=h('aside','siteAnnouncement'+(level==='important'?' important':''))
+ el.setAttribute('role','region')
+ el.setAttribute('aria-label',t('网站公告|Site announcement|サイトお知らせ'))
+ const closeBtn=btn('×',()=>{
+  el.remove()
+  if(state.user){
+   void prefs({dismissedAnnouncement:hash}).catch(fail)
+  }else{
+   try{localStorage.setItem(guestDismissKey,hash)}catch{}
+  }
+ },'icon siteAnnouncementClose','关闭公告|Dismiss announcement|お知らせを閉じる')
+ const ops=h('div','row siteAnnouncementOps',expandBtn,closeBtn)
+ el.append(h('div','siteAnnouncementMain',badge,msgEl),ops)
+ return el
 }
 export function colors(){
  const html=document.documentElement

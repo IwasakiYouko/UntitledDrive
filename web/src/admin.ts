@@ -1160,7 +1160,7 @@ function settings(key:string,onSaved?:()=>void){
  if(key==='access')return [(await lazyChunk(()=>import('./access'))).accessPolicy(values,version)]
  if(!root()&&key!=='site')return [...(offSt?[officeStatusCard(offSt)]:[]),card(title(label),facts(values))]
  const siteEditableSet=key==='site'
-  ?new Set<string>(Array.isArray(res.editableKeys)?res.editableKeys.map(String):(root()?['siteName','mascot','welcome','announcement','copyright','background','primary','locale','theme']:['siteName','mascot','welcome','announcement','copyright','background','primary']))
+  ?new Set<string>(Array.isArray(res.editableKeys)?res.editableKeys.map(String):(root()?['siteName','mascot','welcome','announcement','announcementEnabled','announcementLevel','announcementScope','announcementStart','announcementEnd','copyright','background','primary','locale','theme']:['siteName','mascot','welcome','announcement','announcementEnabled','announcementLevel','announcementScope','announcementStart','announcementEnd','copyright','background','primary']))
   :null
  const data=key==='auth'?{shareByName:false,...values}:key==='providers'?{enabled:false,...values}:key==='captcha'?{attack:false,...values}:key==='site'?{mascot:true,...values}:key==='links'?{allowCreate:true,bytesPerSecond:0,monthlyBytes:0,blockHotlink:false,refererWhitelist:[],visitDays:90,truncateIp:false,remindDays:1,bundleMaxFiles:100000,bundleMaxBytes:50000000000,...values}:key==='storage'?{maxVersions:10,versionDays:0,trashDays:30,uploadDays:7,packMiB:4,...values}:values
  const topNotices:Child[]=[]
@@ -1320,7 +1320,7 @@ function settings(key:string,onSaved?:()=>void){
  let refererWhitelistEl:HTMLTextAreaElement|null=null
  let emailDomainsEl:HTMLTextAreaElement|null=null
  for(const [k,v] of Object.entries(data)){
- if(typeof v==='object'||['announcement','copyright','welcome','primary','background','defaultQuota','cacheBytes','thumbnailCacheBytes','officeCacheBytes','hlsCacheBytes','tmpCacheBytes','officeMaxBytes','bundleMaxBytes','bytesPerSecond','monthlyBytes','monthlyAction','refererWhitelist','emailDomains'].includes(k))continue
+ if(typeof v==='object'||['announcement','announcementEnabled','announcementLevel','announcementScope','announcementStart','announcementEnd','copyright','welcome','primary','background','defaultQuota','cacheBytes','thumbnailCacheBytes','officeCacheBytes','hlsCacheBytes','tmpCacheBytes','officeMaxBytes','bundleMaxBytes','bytesPerSecond','monthlyBytes','monthlyAction','refererWhitelist','emailDomains'].includes(k))continue
  if(siteEditableSet&&!siteEditableSet.has(k))continue
  const type=typeof v==='boolean'?'checkbox':typeof v==='number'?'number':'text'
  const el=k==='mode'?select(k,{local:'内置计算验证|Local verification|内蔵認証'}):k==='locale'?select(k,{'zh-CN':'简体中文',en:'English',ja:'日本語'},String(v)):k==='theme'?select(k,{system:'自动|Auto|自動',light:'浅色|Light|ライト',dark:'深色|Dark|ダーク',black:'纯黑|Black|黒'},String(v)):input(k,type,v)
@@ -1384,6 +1384,18 @@ function settings(key:string,onSaved?:()=>void){
  }
  const multilingual=['welcome','announcement','copyright']
  const multiTextEls:Record<string,Record<PageLang,HTMLTextAreaElement>>={}
+ let annEnabledEl:HTMLInputElement|null=null
+ let annLevelEl:HTMLSelectElement|null=null
+ let annScopeEl:HTMLSelectElement|null=null
+ let annStartEl:HTMLInputElement|null=null
+ let annEndEl:HTMLInputElement|null=null
+ const isoToLocalInput=(raw:unknown)=>{
+  if(typeof raw!=='string'||!raw.trim())return ''
+  const dt=new Date(raw)
+  if(Number.isNaN(dt.getTime()))return ''
+  const pad=(n:number)=>String(n).padStart(2,'0')
+  return `${dt.getFullYear()}-${pad(dt.getMonth()+1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`
+ }
  if(key==='site')for(const k of multilingual){
  if(siteEditableSet&&!siteEditableSet.has(k))continue
  const group=h('details');group.open=true
@@ -1391,9 +1403,34 @@ function settings(key:string,onSaved?:()=>void){
  multiTextEls[k]=langMap
  const resetMulti=btn('恢复默认（清空三语草稿）|Reset default (clear draft)|既定に戻す（3言語クリア）',()=>{
   for(const l of ['zh','en','ja'] as PageLang[]){langMap[l].value=''}
+  if(k==='announcement'){
+   if(annEnabledEl)annEnabledEl.checked=false
+   if(annLevelEl)annLevelEl.value='info'
+   if(annScopeEl){annScopeEl.value='logged_in';annScopeEl.dispatchEvent(new Event('change',{bubbles:true}))}
+   if(annStartEl)annStartEl.value=''
+   if(annEndEl)annEndEl.value=''
+  }
   group.dispatchEvent(new Event('input',{bubbles:true}))
  },'outline')
  group.append(h('summary','',t(policies[k])),hint(k==='welcome'?'纯文本，每语种最多 80 字符（留空恢复默认欢迎语）；不解析 HTML 或 Markdown。|Plain text, up to 80 chars per language (blank uses default); HTML and Markdown are not interpreted.|プレーンテキスト・各言語80文字以内（空欄は既定文）。HTML・Markdownは解釈しません。':'纯文本，每语种最多 200 字符（三语均留空表示不显示）；不解析 HTML 或 Markdown。|Plain text, up to 200 chars per language (all blank hides it); HTML and Markdown are not interpreted.|プレーンテキスト・各言語200文字以内（全て空欄で非表示）。HTML・Markdownは解釈しません。'))
+ if(k==='announcement'){
+  const hasAnnText=['zh','en','ja'].some(l=>Boolean(String(values.announcement?.[l]||'').trim()))
+  const initEnabled=values.announcementEnabled!==undefined?Boolean(values.announcementEnabled):hasAnnText
+  annEnabledEl=input('announcementEnabled','checkbox',initEnabled)
+  annLevelEl=select('announcementLevel',{info:'普通|Normal|通常',important:'重要|Important|重要'},values.announcementLevel==='important'?'important':'info')
+  annScopeEl=select('announcementScope',{logged_in:'仅登录后（默认）|Signed-in users only (default)|ログイン後のみ（既定）',public:'登录前页面和分享页也显示|Also show on login & public share pages|ログイン前・公開共有ページにも表示'},values.announcementScope==='public'?'public':'logged_in')
+  const scopeWarn=h('p','envNotice wrap',t('提示：选择公开范围后，任何访客都能在登录前页面和公开分享页看到此公告。|Notice: with public scope enabled, any visitor can see this announcement on login and public share pages.|注意：公開範囲を有効にすると、ログイン前ページや公開共有ページのすべての訪問者に表示されます。'))
+  scopeWarn.hidden=annScopeEl.value!=='public'
+  annScopeEl.addEventListener('change',()=>{scopeWarn.hidden=annScopeEl!.value!=='public'})
+  annStartEl=input('announcementStart','datetime-local',isoToLocalInput(values.announcementStart))
+  annEndEl=input('announcementEnd','datetime-local',isoToLocalInput(values.announcementEnd))
+  group.append(
+   field('启用网站公告（不进入通知中心、不发邮件）|Enable site announcement (banner only; not sent to notifications or email)|サイトお知らせを有効化（バナーのみ・通知やメールは送信しません）',annEnabledEl),
+   row(field('公告级别|Level|重要度',annLevelEl),field('显示范围|Audience|表示範囲',annScopeEl)),
+   scopeWarn,
+   row(field('生效开始时间（可选，按服务器时间）|Start time (optional, server time)|開始日時（任意・サーバー時刻）',annStartEl),field('生效结束时间（可选，须晚于开始时间）|End time (optional, must be after start)|終了日時（任意・開始より後）',annEndEl))
+  )
+ }
  for(const locale of ['zh','en','ja'] as PageLang[]){
  const text=h('textarea');text.maxLength=k==='welcome'?80:200;text.name=k+'.'+locale;text.value=values[k]?.[locale]||''
  langMap[locale]=text
@@ -1439,6 +1476,24 @@ function settings(key:string,onSaved?:()=>void){
    if(siteEditableSet&&!siteEditableSet.has(k))continue
    v[k]={};for(const l of ['zh','en','ja']){v[k][l]=v[k+'.'+l];delete v[k+'.'+l]}
   }
+  if(annEnabledEl){
+   v.announcementEnabled=Boolean(annEnabledEl.checked)
+   v.announcementLevel=annLevelEl?.value==='important'?'important':'info'
+   v.announcementScope=annScopeEl?.value==='public'?'public':'logged_in'
+   const startRaw=(annStartEl?.value||'').trim()
+   const endRaw=(annEndEl?.value||'').trim()
+   const startISO=startRaw?new Date(startRaw).toISOString():''
+   const endISO=endRaw?new Date(endRaw).toISOString():''
+   if(startISO&&endISO&&new Date(endISO).getTime()<=new Date(startISO).getTime()){
+    throw Error(t('公告结束时间必须晚于开始时间|Announcement end time must be after start time|お知らせの終了日時は開始日時より後を指定してください'))
+   }
+   const anyAnn=['zh','en','ja'].some(l=>Boolean(String(v.announcement?.[l]||'').trim()))
+   if(v.announcementEnabled&&!anyAnn){
+    throw Error(t('开启公告时至少须填写一种语言的公告内容|Enter announcement text in at least one language when enabled|お知らせを有効にする場合は少なくとも1言語の内容を入力してください'))
+   }
+   v.announcementStart=startISO
+   v.announcementEnd=endISO
+  }
  }
  let shortenExisting=false
  if(key==='links'){
@@ -1482,7 +1537,9 @@ function settings(key:string,onSaved?:()=>void){
   }
  }
  const updated=await patch(path,{version,values:v,...(shortenExisting?{shortenExisting:true}:{})})
- if(key==='site')Object.assign(state.site,updated.values)
+ if(key==='site'){
+  try{state.site=await api('/site')}catch{Object.assign(state.site,updated.values)}
+ }
  if(key==='links'&&shortenExisting){
   const cnt=Number(updated.shortenedCount||0)
   const owners=Number(updated.ownersNotified||0)
@@ -1539,10 +1596,14 @@ function settings(key:string,onSaved?:()=>void){
     const fbNote=r.usedLang&&r.usedLang!==previewLang?`（${t('回退语言|Fallback|代替言語')}：${r.usedLang}）`:''
     return row(h('small','muted',t(lbl)+'：'),valEl,fbNote?h('small','muted',fbNote):null)
    }
+   const annOn=annEnabledEl?annEnabledEl.checked:Boolean(aRes.text)
+   const annLvl=annLevelEl?.value==='important'?'important':'info'
+   const annScp=annScopeEl?.value==='public'?'public':'logged_in'
+   const annMetaTag=annOn?` [${t(annLvl==='important'?'重要|Important|重要':'普通|Normal|通常')} · ${t(annScp==='public'?'含访客页|Public|公開含む':'仅登录后|Signed-in|ログイン後')}]`:''
    previewBody.replaceChildren(
     row(h('strong','word',sn),h('span','stateTag '+(showMascot?'poolTag':'warn poolTag'),showMascot?t('显示看板娘|Mascot visible|マスコット表示'):t('隐藏看板娘|Mascot hidden|マスコット非表示'))),
     makePreviewLine(policies.welcome,wRes,'（使用出厂默认欢迎语）|(uses default welcome text)|（既定の歓迎文を表示）'),
-    makePreviewLine(policies.announcement,aRes,'（未填写，不显示公告）|(blank; hidden)|（未入力・非表示）'),
+    makePreviewLine(policies.announcement,annOn?{text:aRes.text?aRes.text+annMetaTag:'',usedLang:aRes.usedLang}:{text:'',usedLang:''},annOn?'（已开启但三语均为空，保存前请至少填写一种语言）|(enabled but blank; add text before saving)|（有効ですが未入力です）':'（已关闭，不显示公告）|(disabled; hidden)|（無効・非表示）'),
     makePreviewLine(policies.copyright,cRes,'（未填写，不显示页脚版权）|(blank; hidden)|（未入力・非表示）')
    )
   }
@@ -3223,7 +3284,7 @@ function records(key:string){
      const qrSlot=h('div','qrBlock stack')
      qrSlot.hidden=true
      let qrRendered=false
-     const qrBtn=btn('显示二维码|Show QR code|QRコードを表示',async()=>{
+     const qrBtn:HTMLButtonElement=btn('显示二维码|Show QR code|QRコードを表示',async()=>{
       if(!qrSlot.hidden){
        qrSlot.hidden=true
        qrBtn.textContent=t('显示二维码|Show QR code|QRコードを表示')

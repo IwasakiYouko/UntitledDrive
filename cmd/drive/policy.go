@@ -1237,7 +1237,7 @@ var (
 
 func isSiteAdminEditableKey(k string) bool {
 	switch k {
-	case "siteName", "mascot", "welcome", "announcement", "copyright", "background", "primary":
+	case "siteName", "mascot", "welcome", "announcement", "announcementEnabled", "announcementLevel", "announcementScope", "announcementStart", "announcementEnd", "copyright", "background", "primary":
 		return true
 	}
 	return false
@@ -1252,11 +1252,115 @@ func isKnownSiteKey(k string) bool {
 }
 
 func siteEditableKeysForRole(role string) (editable []string, readOnly []string) {
-	editable = []string{"siteName", "mascot", "welcome", "announcement", "copyright", "background", "primary"}
+	editable = []string{"siteName", "mascot", "welcome", "announcement", "announcementEnabled", "announcementLevel", "announcementScope", "announcementStart", "announcementEnd", "copyright", "background", "primary"}
 	if role == "superadmin" {
 		return append(editable, "locale", "theme"), []string{}
 	}
 	return editable, []string{"locale", "theme"}
+}
+
+func siteLocalizedNonEmpty(raw any) bool {
+	var src map[string]any
+	switch x := raw.(type) {
+	case map[string]any:
+		src = x
+	case M:
+		src = map[string]any(x)
+	default:
+		return false
+	}
+	for _, k := range []string{"zh", "en", "ja"} {
+		if s, ok := src[k].(string); ok && strings.TrimSpace(s) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func parseSiteAnnouncementTime(raw any) (string, time.Time, bool) {
+	if raw == nil {
+		return "", time.Time{}, false
+	}
+	s, ok := raw.(string)
+	if !ok {
+		bad()
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", time.Time{}, false
+	}
+	ts, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		bad()
+	}
+	ts = ts.UTC()
+	return ts.Format(time.RFC3339), ts, true
+}
+
+func announcementVersionHash(ann M, level string) string {
+	payload := M{
+		"level": fallback(level, "info"),
+		"zh":    ann.s("zh"),
+		"en":    ann.s("en"),
+		"ja":    ann.s("ja"),
+	}
+	h := digest(jsonStr(payload))
+	if len(h) > 16 {
+		return h[:16]
+	}
+	return h
+}
+
+// sanitizePublicSiteAnnouncement enforces THM-12 audience scope ("logged_in" vs "public")
+// and server-time effective window [start, end) on GET /site and GET /setup.
+func sanitizePublicSiteAnnouncement(site M, signedIn bool) {
+	hasText := siteLocalizedNonEmpty(site["announcement"])
+	enabled := hasText
+	if site.has("announcementEnabled") {
+		enabled = site.b("announcementEnabled")
+	}
+	scope := strings.TrimSpace(site.s("announcementScope"))
+	if scope != "public" {
+		scope = "logged_in"
+	}
+	level := strings.TrimSpace(site.s("announcementLevel"))
+	if level != "important" {
+		level = "info"
+	}
+	rawStart := strings.TrimSpace(site.s("announcementStart"))
+	rawEnd := strings.TrimSpace(site.s("announcementEnd"))
+	for _, k := range []string{"announcementEnabled", "announcementLevel", "announcementScope", "announcementStart", "announcementEnd", "announcementMeta"} {
+		delete(site, k)
+	}
+	if !enabled || !hasText || (scope != "public" && !signedIn) {
+		delete(site, "announcement")
+		return
+	}
+	now := time.Now().UTC()
+	if rawStart != "" {
+		if st, err := time.Parse(time.RFC3339Nano, rawStart); err == nil && now.Before(st.UTC()) {
+			delete(site, "announcement")
+			return
+		}
+	}
+	if rawEnd != "" {
+		if et, err := time.Parse(time.RFC3339Nano, rawEnd); err == nil && !now.Before(et.UTC()) {
+			delete(site, "announcement")
+			return
+		}
+	}
+	annMap := M{}
+	switch x := site["announcement"].(type) {
+	case M:
+		annMap = x
+	case map[string]any:
+		annMap = M(x)
+	}
+	site["announcementMeta"] = M{
+		"level": level,
+		"scope": scope,
+		"hash":  announcementVersionHash(annMap, level),
+	}
 }
 
 func validateSiteLocalizedMap(raw any, maxRunes int) M {
@@ -1329,6 +1433,57 @@ func validateSiteSettings(v M) {
 	}
 	if v.has("announcement") {
 		v["announcement"] = validateSiteLocalizedMap(v["announcement"], 200)
+	}
+	if v.has("announcementEnabled") {
+		if _, ok := v["announcementEnabled"].(bool); !ok {
+			bad()
+		}
+	}
+	if v.has("announcementLevel") {
+		lv, ok := v["announcementLevel"].(string)
+		if !ok {
+			bad()
+		}
+		lv = strings.TrimSpace(lv)
+		if lv == "" {
+			lv = "info"
+		}
+		if lv != "info" && lv != "important" {
+			bad()
+		}
+		v["announcementLevel"] = lv
+	}
+	if v.has("announcementScope") {
+		sc, ok := v["announcementScope"].(string)
+		if !ok {
+			bad()
+		}
+		sc = strings.TrimSpace(sc)
+		if sc == "" {
+			sc = "logged_in"
+		}
+		if sc != "logged_in" && sc != "public" {
+			bad()
+		}
+		v["announcementScope"] = sc
+	}
+	var startT, endT time.Time
+	var hasStart, hasEnd bool
+	if v.has("announcementStart") {
+		var norm string
+		norm, startT, hasStart = parseSiteAnnouncementTime(v["announcementStart"])
+		v["announcementStart"] = norm
+	}
+	if v.has("announcementEnd") {
+		var norm string
+		norm, endT, hasEnd = parseSiteAnnouncementTime(v["announcementEnd"])
+		v["announcementEnd"] = norm
+	}
+	if hasStart && hasEnd && !endT.After(startT) {
+		fail(400, "invalid", "公告结束时间必须晚于开始时间")
+	}
+	if v.has("announcementEnabled") && v.b("announcementEnabled") && !siteLocalizedNonEmpty(v["announcement"]) {
+		fail(400, "invalid", "开启公告时至少须填写一种语言的公告内容")
 	}
 	if v.has("copyright") {
 		v["copyright"] = validateSiteLocalizedMap(v["copyright"], 200)

@@ -166,7 +166,18 @@ footer button{font-size:12px;color:var(--text-2)}
 .ring{display:block;width:40px;height:40px;flex:none;border-radius:50%;background:radial-gradient(closest-side,var(--ring-hole,var(--surface)) 72%,transparent 75%),conic-gradient(var(--ring-fill,var(--progress-fill)) var(--used),var(--track) 0)}
 .ring.warn{--ring-fill:var(--warning)}
 .ring.danger{--ring-fill:var(--danger)}
-.workspace,.explorer,.scroll,.inspector,.sidebar{min-height:0}
+.workspace,.explorer,.scroll,.inspector,.sidebar,.shellMain{min-height:0}
+.shellMain{display:flex;flex-direction:column;overflow:hidden}
+.shellMain>.workspace,.shellMain>.scroll{flex:1;min-height:0}
+.siteAnnouncement{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:10px 16px;border-bottom:1px solid var(--border-strong);background:var(--surface-sunken);color:var(--text);flex:none}
+.siteAnnouncement.important{border-bottom:2px solid var(--warning);border-left:4px solid var(--warning);background:var(--warning-surface)}
+.guestSide .siteAnnouncement,.center .siteAnnouncement{width:100%;border:1px solid var(--border-strong);border-radius:var(--r-ctl)}
+.guestSide .siteAnnouncement.important,.center .siteAnnouncement.important{border:1px solid var(--warning);border-left:4px solid var(--warning)}
+.siteAnnouncementMain{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 10px;flex:1;min-width:0}
+.siteAnnouncementText{margin:0;flex:1 1 200px;min-width:0;line-height:1.5;white-space:pre-line}
+.siteAnnouncementOps{flex:none;flex-wrap:nowrap;gap:4px}
+.siteAnnouncementToggle{display:none}
+.siteAnnouncementClose{min-width:36px;min-height:36px;padding:0}
 .workspace{display:flex;position:relative}
 .explorer,.scroll,.inspector{overflow:auto;overscroll-behavior:contain}
 .explorer{flex:1;background:var(--surface);padding:0 20px;display:flex;flex-direction:column;scroll-padding-top:52px;scroll-padding-bottom:24px}
@@ -466,6 +477,10 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
 .envActions button{min-height:44px}
 @media(max-width:639px){
  .envCheckBadges{margin-left:0}
+ .siteAnnouncement{padding:8px 10px;gap:6px}
+ .siteAnnouncementText.collapsed{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+ .siteAnnouncementToggle{display:inline-flex}
+ .siteAnnouncementClose{min-width:44px;min-height:44px}
 }
 @media(max-width:900px){
  .wizard{grid-template-columns:minmax(0,640px);gap:16px;padding:24px 16px;align-content:start}
@@ -676,7 +691,8 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
  .cropFrame.circle::after{border:3px solid Highlight;outline:2px solid Canvas;outline-offset:-5px;forced-color-adjust:none}
  .cropFrame:has(.cropCanvas:focus-visible){outline:3px solid Highlight;outline-offset:2px}
  .cropCanvas:focus-visible{outline:3px solid Highlight;outline-offset:-3px}
- .brandPreviewRow,.envNotice,.brandMini,.brandMiniImg.customLogo,.avatarLgImg.customLogo,.avatarChip,.snapGuide,.autoBar,.envCheckItem,.pwRules,textarea[readonly]{border:1px solid CanvasText}
+ .brandPreviewRow,.envNotice,.siteAnnouncement,.brandMini,.brandMiniImg.customLogo,.avatarLgImg.customLogo,.avatarChip,.snapGuide,.autoBar,.envCheckItem,.pwRules,textarea[readonly]{border:1px solid CanvasText}
+ .siteAnnouncement.important{border:2px solid CanvasText;border-left:5px solid Highlight}
  .envCheckItem.unknown{border:1px dashed CanvasText}
  .steps li.current{border:2px solid Highlight;border-left-width:5px;background:Highlight;color:HighlightText;forced-color-adjust:none}
  .steps li.complete button{border:1px solid ButtonBorder}

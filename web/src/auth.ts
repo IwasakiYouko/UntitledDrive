@@ -6,7 +6,7 @@ import {
   h, div, row, card, btn, link, go, form, input, field, itemField,
   img, title, hint, t, lang, state, toast, fail, message, load, modal, facts, appearance,
   logo, brand, footer, labels, back, done, refresh, date,
-  siteText, normalizeLangCode, lazyChunk, type PageLang, type Child, type Action
+  siteText, announcementBanner, normalizeLangCode, lazyChunk, type PageLang, type Child, type Action
 } from './ui'
 
 const login='登录|Sign in|ログイン',reg='注册|Register|登録',forgot='忘记密码|Forgot password|パスワードを忘れた',otp='验证码登录|Email sign-in|コードでログイン'
@@ -89,7 +89,7 @@ export function password(name='password'){
 }
 export function guest(...kids:Child[]){
  const s=state.site
- const page=h('main','guest',h('aside','hero',s.mascot!==false&&img('/brand/yoko-full.webp','mascot'),h('h1','word',brand()),h('p','',siteText('welcome')||t('你的文件，安全地放在这里。|A safe home for your files.|大切なファイルを安全に。'))),h('section','guestSide stack',appearance(),h('div','auth stack',logo(),...kids,footer())))
+ const page=h('main','guest',h('aside','hero',s.mascot!==false&&img('/brand/yoko-full.webp','mascot'),h('h1','word',brand()),h('p','',siteText('welcome')||t('你的文件，安全地放在这里。|A safe home for your files.|大切なファイルを安全に。'))),h('section','guestSide stack',appearance(),announcementBanner(),h('div','auth stack',logo(),...kids,footer())))
  if(/^data:image\/(webp|png|jpeg);base64,[A-Za-z0-9+/=]+$/.test(s.background)){
  page.classList.add('customBg')
  page.style.setProperty('--login-bg','url("'+s.background+'")')

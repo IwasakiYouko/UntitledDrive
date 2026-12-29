@@ -5,7 +5,7 @@ import {
   h, div, row, card, btn, link, go, form, input, select,
   field, title, hint, img, t, lang, state, toast, fail, message, load, modal, size,
   appearance, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
-  siteText, colors, normalizeLangCode, views, sections, adminPages,
+  announcementBanner, colors, normalizeLangCode, views, sections, adminPages,
   clearVerifyReturn, savePostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync,
   hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry,
   imeEvent, trackIme, entryLocation, stopMiniPlayers, type PageLang
@@ -350,11 +350,11 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
    })
   }
   mountDrive()
-  return h('main','shell',top,nav,slot,bottom)
+  return h('main','shell',top,nav,h('div','shellMain',announcementBanner(),slot),bottom)
  }
  else body=div(title('页面不存在|Page not found|ページがありません'),link(views.files,'files'))
  const heading=page==='verify'?'验证邮箱|Verify email|メール確認':(items[key]||'')
- return h('main','shell',top,nav,h('section','scroll',div(title(heading),body,footer())),bottom)
+ return h('main','shell',top,nav,h('div','shellMain',announcementBanner(),h('section','scroll',div(title(heading),body,footer()))),bottom)
 }
 export function mount(root:HTMLElement){
  let ctrl=new AbortController(),ready=false
@@ -412,7 +412,7 @@ export function mount(root:HTMLElement){
  if(page==='d'){location.replace(base+'/d/'+id(arg));return}
  if(page==='s'||page==='public'){
  const shell=card()
- const render=()=>shell.replaceChildren(logo(),appearance(),lazyMount(async ()=>(await lazyChunk(()=>import('./media'))).publicView(arg),signal),footer())
+ const render=()=>shell.replaceChildren(logo(),appearance(),announcementBanner(),lazyMount(async ()=>(await lazyChunk(()=>import('./media'))).publicView(arg),signal),footer())
  root.replaceChildren(h('main','center',shell))
  void api('/site').then(site=>{state.site=site;colors();syncBrandIcons()}).catch(fail).finally(render)
  return
@@ -491,11 +491,6 @@ export function mount(root:HTMLElement){
  document.title=brand()
  colors()
  syncBrandIcons()
- const notice=siteText('announcement')
- if(notice&&state.user&&sessionStorage.getItem('drive.notice')!==notice){
- const banner=modal('网站公告|Announcement|お知らせ',h('p','wrap',notice))
- banner.addEventListener('close',()=>sessionStorage.setItem('drive.notice',notice))
- }
  if(setupMod?.hasSetupCompletion()){
   if(!rawHash||page==='setup'){root.replaceChildren(setupMod.setup('',signal));return}
   setupMod.clearSetupCompletion()
