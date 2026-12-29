@@ -849,10 +849,14 @@ function previewCustomPrimary(rawHex:string){
  }
 }
 export function branding(values:Data){
+ const initBg=String(values.background||'')
+ const initPrimary=String(values.primary||'').trim().toUpperCase()
  const primary=input('primary','color',values.primary||'#b23f73')
  const use=input('custom','checkbox',!!values.primary)
+ primary.disabled=!use.checked
  const colorReport=div()
  const updateColorReport=()=>{
+  primary.disabled=!use.checked
   if(!use.checked){
    colorReport.replaceChildren(hint('未启用站点配色时，仅提供樱粉与蔚蓝两套预设；若停用已启用的站点配色，已选用户的偏好会保留并在重新启用后恢复。|When disabled, only Sakura and Azure presets are offered; existing users’ Site color preference is preserved and restored if re-enabled.|無効時は桜色・青のみ表示されます。無効化しても利用者の選択は保持され、再有効化時に復元されます。'))
    return
@@ -875,23 +879,34 @@ export function branding(values:Data){
  use.addEventListener('change',updateColorReport)
  primary.addEventListener('input',updateColorReport)
  updateColorReport()
- let background=values.background||''
+ let background=initBg
  const preview=img('','bgPreview');preview.hidden=!background
  if(background)preview.src=background
  const file=input('','file');file.accept='image/png,image/webp,image/jpeg'
+ file.addEventListener('change',ev=>{ev.stopPropagation()})
  const el=div()
  const notifyDraft=()=>{el.dispatchEvent(new Event('input',{bubbles:true}))}
  const clear=()=>{background='';preview.hidden=true;file.value='';notifyDraft()}
  const resetColor=()=>{use.checked=false;primary.value='#b23f73';updateColorReport();notifyDraft()}
  const resetDraft=()=>{
-  background=values.background||''
+  background=initBg
   preview.hidden=!background
   preview.src=background||''
   file.value=''
-  use.checked=!!values.primary
-  primary.value=values.primary||'#b23f73'
+  use.checked=!!initPrimary
+  primary.value=initPrimary||'#b23f73'
   updateColorReport()
  }
+ const isDirty=()=>{
+  const curPrimary=use.checked?primary.value.trim().toUpperCase():''
+  return background!==initBg||curPrimary!==initPrimary
+ }
+ const previewInfo=()=>({
+  enabled:use.checked,
+  persistedPrimary:initPrimary,
+  draftPrimary:use.checked?primary.value.trim().toUpperCase():'',
+  derived:use.checked?previewCustomPrimary(primary.value):null
+ })
  file.onchange=async()=>{
  const source=file.files?.[0];if(!source)return
  try{
@@ -915,7 +930,7 @@ export function branding(values:Data){
   row(field('站点主色|Site primary color|サイトメインカラー',primary),btn('恢复默认配色|Reset default color|既定配色に戻す',resetColor,'outline')),
   colorReport
  )
- return {el,read:()=>({background,primary:use.checked?primary.value:'',custom:undefined}),resetDraft}
+ return {el,read:()=>({background,primary:use.checked?primary.value:'',custom:undefined}),resetDraft,isDirty,previewInfo}
 }
 const clamp=(v:number,min:number,max:number)=>Math.max(min,Math.min(max,v))
 const assetTypes=['image/png','image/jpeg','image/webp']

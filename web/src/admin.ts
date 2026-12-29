@@ -4,7 +4,7 @@ import {
   h, div, row, card, btn, link, go, topErrorForm, input, select, field,
   itemField, title, hint, t, lang, state, toast, fail, load, modal, ask, confirmAssetAction, message,
   copyStrict, trackIme, facts, date, size, pages, labels, statusName, closeText, save, remove, back, empty,
-  retry, done, refresh, userAvatar, adminPages, normalizeLangCode,
+  retry, done, refresh, userAvatar, adminPages, normalizeLangCode, syncTheme, colors,
   saveProxyWarn, readProxyWarn, clearProxyWarn, hasSetupOutcomeHint, registerUnsavedGuard, confirmLeaveIfUnsaved,
   validateDisplayNameInput, lazyChunk, lazyMount, type PageLang, type Child, type Action
 } from './ui'
@@ -1609,7 +1609,15 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  }
  const updated=await patch(path,{version,values:v,...(shortenExisting?{shortenExisting:true}:{})})
  if(key==='site'||key==='auth'||key==='smtp'){
-  try{state.site=await api('/site')}catch{if(key==='site')Object.assign(state.site,updated.values)}
+  try{
+   state.site=await api('/site')
+  }catch{
+   if(key==='site'){
+    Object.assign(state.site,updated.values)
+    if(!updated?.values?.primary)delete state.site.primaryTheme
+   }
+  }
+  if(key==='site'){syncTheme();colors()}
  }
  if(key==='smtp'&&state.user){
   state.user.emailVerificationAvailable=updated?.values?.enabled===true
@@ -1628,14 +1636,55 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
    :t('灾备设置已保存并生效。|Backup settings saved and applied.|バックアップ設定を保存・適用しました。'))
  }
  formDirty=false
+ if(signal?.aborted)return
  pendingSectionFocus=key
  await refresh()
  onSaved?.()
  },...controls)
- f.addEventListener('input',()=>{formDirty=true})
- f.addEventListener('change',()=>{formDirty=true})
+ const secHeading=title(label)
+ secHeading.tabIndex=-1
  registerUnsavedGuard(()=>formDirty,signal)
+ if(key!=='site'){
+  f.addEventListener('input',()=>{formDirty=true})
+  f.addEventListener('change',()=>{formDirty=true})
+ }
  if(key==='site'){
+  const themeSel=f.querySelector<HTMLSelectElement>('select[name="theme"]')
+  const initSiteName=siteNameEl?siteNameEl.value:''
+  const initMascot=mascotEl?mascotEl.checked:true
+  const initLocale=localeEl?localeEl.value:''
+  const initTheme=themeSel?themeSel.value:''
+  const initMulti:Record<string,Record<PageLang,string>>={}
+  for(const k of multilingual){
+   const lm=multiTextEls[k]
+   if(!lm)continue
+   initMulti[k]={zh:lm.zh.value,en:lm.en.value,ja:lm.ja.value}
+  }
+  const initAnnEnabled=annEnabledEl?annEnabledEl.checked:false
+  const initAnnLevel=annLevelEl?annLevelEl.value:'info'
+  const initAnnScope=annScopeEl?annScopeEl.value:'logged_in'
+  const initAnnStart=annStartEl?annStartEl.value:''
+  const initAnnEnd=annEndEl?annEndEl.value:''
+  const computeSiteDirty=():boolean=>{
+   if(siteNameEl&&siteNameEl.value!==initSiteName)return true
+   if(mascotEl&&mascotEl.checked!==initMascot)return true
+   if(localeEl&&localeEl.value!==initLocale)return true
+   if(themeSel&&themeSel.value!==initTheme)return true
+   for(const k of multilingual){
+    const lm=multiTextEls[k]
+    if(!lm)continue
+    for(const l of ['zh','en','ja'] as PageLang[]){
+     if(lm[l].value!==initMulti[k][l])return true
+    }
+   }
+   if(annEnabledEl&&annEnabledEl.checked!==initAnnEnabled)return true
+   if(annLevelEl&&annLevelEl.value!==initAnnLevel)return true
+   if(annScopeEl&&annScopeEl.value!==initAnnScope)return true
+   if(annStartEl&&annStartEl.value!==initAnnStart)return true
+   if(annEndEl&&annEndEl.value!==initAnnEnd)return true
+   if(brandEditor&&brandEditor.isDirty())return true
+   return false
+  }
   const previewBody=div()
   const dirtyTag=h('span','stateTag warn poolTag',t('预览 · 尚未保存|Preview · unsaved|プレビュー・未保存'))
   dirtyTag.hidden=true
@@ -1643,41 +1692,41 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
   let previewViewport:'desktop'|'mobile'='desktop'
   let isDirty=false
   const prevBtns:Record<PageLang,HTMLButtonElement>={
-   zh:btn('简体中文',()=>{previewLang='zh';updatePreview(false)},'outline'),
-   en:btn('English',()=>{previewLang='en';updatePreview(false)},'outline'),
-   ja:btn('日本語',()=>{previewLang='ja';updatePreview(false)},'outline')
+   zh:btn('简体中文',()=>{previewLang='zh';updatePreview()},'outline'),
+   en:btn('English',()=>{previewLang='en';updatePreview()},'outline'),
+   ja:btn('日本語',()=>{previewLang='ja';updatePreview()},'outline')
   }
   const vpBtns:Record<'desktop'|'mobile',HTMLButtonElement>={
-   desktop:btn('桌面预览|Desktop|デスクトップ',()=>{previewViewport='desktop';updatePreview(false)},'outline'),
-   mobile:btn('手机预览|Mobile|モバイル',()=>{previewViewport='mobile';updatePreview(false)},'outline')
+   desktop:btn('桌面预览|Desktop|デスクトップ',()=>{previewViewport='desktop';updatePreview()},'outline'),
+   mobile:btn('手机预览|Mobile|モバイル',()=>{previewViewport='mobile';updatePreview()},'outline')
   }
   const discardBtn=btn('放弃改动|Discard changes|変更を破棄',()=>{
-   if(siteNameEl)siteNameEl.value=String(values.siteName||'阳子云空间')
-   if(mascotEl)mascotEl.checked=values.mascot!==false
-   if(localeEl)localeEl.value=String(values.locale||'zh-CN')
-   const themeSel=f.querySelector<HTMLSelectElement>('select[name="theme"]')
-   if(themeSel)themeSel.value=String(values.theme||'system')
+   if(siteNameEl)siteNameEl.value=initSiteName
+   if(mascotEl)mascotEl.checked=initMascot
+   if(localeEl)localeEl.value=initLocale
+   if(themeSel)themeSel.value=initTheme
    for(const k of multilingual){
     const lm=multiTextEls[k]
     if(!lm)continue
-    for(const l of ['zh','en','ja'] as PageLang[])lm[l].value=String(values[k]?.[l]||'')
+    for(const l of ['zh','en','ja'] as PageLang[])lm[l].value=initMulti[k][l]
    }
-   if(annEnabledEl){
-    const hasAnn=['zh','en','ja'].some(l=>Boolean(String(values.announcement?.[l]||'').trim()))
-    annEnabledEl.checked=values.announcementEnabled!==undefined?Boolean(values.announcementEnabled):hasAnn
-   }
-   if(annLevelEl)annLevelEl.value=values.announcementLevel==='important'?'important':'info'
+   if(annEnabledEl)annEnabledEl.checked=initAnnEnabled
+   if(annLevelEl)annLevelEl.value=initAnnLevel
    if(annScopeEl){
-    annScopeEl.value=values.announcementScope==='public'?'public':'logged_in'
+    annScopeEl.value=initAnnScope
     annScopeEl.dispatchEvent(new Event('change',{bubbles:false}))
    }
-   if(annStartEl)annStartEl.value=isoToLocalInput(values.announcementStart)
-   if(annEndEl)annEndEl.value=isoToLocalInput(values.announcementEnd)
+   if(annStartEl)annStartEl.value=initAnnStart
+   if(annEndEl)annEndEl.value=initAnnEnd
    brandEditor?.resetDraft()
+   const errTop=f.querySelector<HTMLElement>('.formErrorTop')
+   if(errTop)errTop.textContent=''
+   for(const badEl of f.querySelectorAll<HTMLElement>('[aria-invalid="true"]'))badEl.removeAttribute('aria-invalid')
    formDirty=false
    isDirty=false
-   updatePreview(false)
+   updatePreview()
    toast(t('已放弃未保存的草稿改动|Unsaved draft changes discarded|未保存の下書きを破棄しました'))
+   if(!signal?.aborted&&secHeading.isConnected)secHeading.focus({preventScroll:true})
   },'outline')
   discardBtn.hidden=true
   const resolveDraft=(map:Record<PageLang,HTMLTextAreaElement>|undefined,fb:PageLang)=>{
@@ -1690,8 +1739,9 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
    }
    return {text:'',usedLang:''}
   }
-  const updatePreview=(markDirty:boolean)=>{
-   if(markDirty)isDirty=true
+  const updatePreview=()=>{
+   isDirty=computeSiteDirty()
+   formDirty=isDirty
    dirtyTag.hidden=!isDirty
    discardBtn.hidden=!isDirty
    for(const l of ['zh','en','ja'] as PageLang[]){
@@ -1710,6 +1760,14 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
    const aRes=resolveDraft(multiTextEls.announcement,fb)
    const cRes=resolveDraft(multiTextEls.copyright,fb)
    const brandDraft=brandEditor?brandEditor.read():{background:values.background||'',primary:values.primary||''}
+   const colorInfo=brandEditor?.previewInfo()
+   const persistedColor=colorInfo?colorInfo.persistedPrimary:String(values.primary||'').trim().toUpperCase()
+   const draftColor=colorInfo?colorInfo.draftPrimary:String(brandDraft.primary||'').trim().toUpperCase()
+   const colorChanged=draftColor!==persistedColor
+   const colorText=(hex:string)=>hex||t('未启用（仅樱粉/蔚蓝）|Disabled (Sakura/Azure only)|無効（桜色・青のみ）')
+   const colorSummary=colorChanged
+    ?`${t('站点配色草稿（未保存，当前已保存：|Site color draft (unsaved; persisted: |サイト配色下書き（未保存・保存済み：')}${colorText(persistedColor)}${t('）|)|）')}：${colorText(draftColor)}${colorInfo?.derived?` (${colorInfo.derived.light} / ${colorInfo.derived.dark} / ${colorInfo.derived.black})`:''}`
+    :`${t('站点配色（已保存生效）|Site color (persisted)|サイト配色（保存済み・適用中）')}：${colorText(persistedColor)}`
    const makePreviewLine=(lbl:string,r:{text:string;usedLang:string},emptyText:string)=>{
     const valEl=h('span','wrap',r.text||t(emptyText))
     if(r.usedLang)valEl.lang=r.usedLang==='zh'?'zh-CN':r.usedLang
@@ -1730,19 +1788,19 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
     makePreviewLine(policies.copyright,cRes,'（未填写，不显示页脚版权）|(blank; hidden)|（未入力・非表示）'),
     row(
      h('small','muted',`${t('登录背景|Login background|ログイン背景')}：${brandDraft.background?t('自定义背景图（纯黑模式不显示）|Custom image (hidden in Pure Black)|カスタム背景（純黒時は非表示）'):t('默认渐变|Default gradient|既定グラデーション')}`),
-     h('small','muted',`${t('站点配色|Site color|サイト配色')}：${brandDraft.primary?String(brandDraft.primary):t('未启用（仅樱粉/蔚蓝）|Disabled (Sakura/Azure only)|無効（桜色・青のみ）')}`)
+     h('small','muted wrap',colorSummary)
     )
    )
   }
   const previewCard=card(
-   row(h('strong','',t('站点文案实时预览（切换预览语言不改变界面语言）|Live site copy preview (switching preview language keeps UI language)|サイト文言リアルタイムプレビュー（UI言語は変更しません）')),dirtyTag,discardBtn),
+   row(h('strong','',t('站点文案与配色预览（草稿不改变当前页面，保存后生效）|Live site draft preview (draft does not change live UI until saved)|サイト文言・配色プレビュー（下書きは保存後に適用）')),dirtyTag,discardBtn),
    row(prevBtns.zh,prevBtns.en,prevBtns.ja,vpBtns.desktop,vpBtns.mobile),
    previewBody
   )
   previewCard.classList.add('sitePreviewCard')
-  f.addEventListener('input',()=>updatePreview(true))
-  f.addEventListener('change',()=>updatePreview(true))
-  updatePreview(false)
+  f.addEventListener('input',()=>updatePreview())
+  f.addEventListener('change',()=>updatePreview())
+  updatePreview()
   topNotices.push(previewCard)
  }
  let providersExtra:HTMLElement|null=null
@@ -1752,8 +1810,6 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
   providersExtra=pv.el
   providersToggleEl?.addEventListener('change',()=>pv.sync())
  }
- const secHeading=title(label)
- secHeading.tabIndex=-1
  if(pendingSectionFocus===key){
   pendingSectionFocus=null
   queueMicrotask(()=>{
