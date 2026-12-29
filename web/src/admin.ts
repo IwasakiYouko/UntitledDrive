@@ -310,6 +310,20 @@ function formatPoolJobError(err:unknown):string{
  if(s.includes('远端授权或证书校验失败'))return t('远端授权或证书校验失败已暂停，请核对凭据并重试远端传输。|Paused due to remote authorization or certificate failure. Check credentials and retry remote transfers.|リモート認証または証明書検証に失敗し停止しました。認証情報を確認して転送を再試行してください。')
  if(s.includes('远端配置已变更'))return t('远端配置已变更或节点未获批/已撤销，请核对配置或节点审批。|Remote profile changed or node is unapproved/revoked. Verify configuration or node enrollment.|リモート設定変更またはノード未承認・取消済みです。設定またはノード承認を確認してください。')
  if(s.includes('校验失败，已保留原数据'))return t('源对象或目标副本校验失败，已保留原数据。|Integrity verification failed for source or target copy; original data is preserved.|移行元または移行先コピーの整合性検証に失敗しました（元データは保持されています）。')
+ if(s.includes('存储目录不可访问或不可写'))return t('存储目录不可访问或不可写，请检查磁盘挂载与权限后重试。|Storage directory is not accessible or writable. Check disk mounts and permissions before retrying.|ストレージディレクトリにアクセスまたは書き込みできません。マウントと権限を確認してから再試行してください。')
+ return s
+}
+function formatCopyJobError(err:unknown):string{
+ const s=String(err||'').trim()
+ if(!s)return t('跨所有者复制部分或全部失败，未用预占已释放|Cross-owner copy failed; unused reservations were released|所有者間コピーが失敗しました（未使用の予約容量は解放済み）')
+ if(s.includes('配额不足'))return t('目标文件夹所有者配额不足，已释放未用预占。|Destination owner quota is insufficient; unused reservations were released.|保存先所有者の容量上限に達したため中止しました（未使用の予約容量は解放済み）。')
+ if(s.includes('目标存储池可用空间或预算不足')||s.includes('目标存储池可用空间不足'))return t('目标存储池可用空间或预算不足，已清理临时文件并释放预占。|Target storage pool lacks writable space or budget; temp files were cleaned and reservations released.|保存先ストレージプールの空き容量または予算が不足しています（一時ファイル削除・予約解放済み）。')
+ if(s.includes('目标存储池只读')||s.includes('目标存储池状态已变更'))return t('目标存储池只读或状态已变更，已中止写入并释放预占。|Target storage pool became read-only or changed state; writes were aborted and reservations released.|保存先ストレージプールが読み取り専用になったか状態変更されたため中断しました（予約解放済み）。')
+ if(s.includes('源存储池暂不可用')||s.includes('源远端存储暂不可用'))return t('源存储池暂不可用或授权受限，无法读取源文件，已释放未用预占。|Source storage pool is unavailable or requires authorization; source could not be read and reservations were released.|コピー元のストレージプールが利用できないか認証制限中のため読み込めませんでした（予約解放済み）。')
+ if(s.includes('目标存储池暂不可用')||s.includes('目标远端存储暂不可用'))return t('目标存储池暂不可用或授权受限，已释放未用预占。|Target storage pool is unavailable or requires authorization; unused reservations were released.|保存先ストレージプールが利用できないか認証制限中のため中断しました（予約解放済み）。')
+ if(s.includes('已失去源文件读取权限')||s.includes('已停用'))return t('权限或账号状态已变更，已释放未用预占。|Access permissions or account status changed; unused reservations were released.|アクセス権限またはアカウント状態が変更されたため中断しました（予約解放済み）。')
+ if(s.includes('校验失败'))return t('文件完整性校验失败，已清理临时文件并释放预占。|File integrity verification failed; temp files were cleaned and reservations released.|ファイル整合性検証に失敗しました（一時ファイル削除・予約解放済み）。')
+ if(s.includes('源文件版本已变更')||s.includes('源文件大小与预占记录不一致')||s.includes('源文件数据已不存在'))return t('源文件版本已变更或已移除，已释放未用预占。|Source file version changed or was removed; unused reservations were released.|コピー元ファイルのバージョンが変更または削除されました（予約解放済み）。')
  return s
 }
 function poolMountBadge(p:Data){
@@ -530,7 +544,7 @@ function copyJobProgress(j:Data){
   box.append(hint('口径区分：此处为目标所有者的用户配额预占（覆盖本任务全部未完成项，暂停期间保持不释放）；仅当前正在写入某存储池的单项会占用该池的「池级写入预占」。|Scope note: this is the destination owner’s user quota reservation (covering all remaining items, kept while paused); only the file currently writing to a target pool holds that pool’s write reservation.|区分：ここは保存先所有者のユーザー容量予約（未完了項目全体・一時停止中も維持）です。現在プールへ書き込み中の項目のみが当該プールの「プール書き込み予約」を占有します。'))
  }
  if(st==='failed'){
-  const errBox=h('p','error snapAlert',String(j.error||t('跨所有者复制部分或全部失败，未用预占已释放|Cross-owner copy failed; unused reservations were released|所有者間コピーが失敗しました（未使用の予約容量は解放済み）')))
+  const errBox=h('p','error snapAlert',formatCopyJobError(j.error))
   errBox.setAttribute('role','alert')
   box.append(errBox)
  }

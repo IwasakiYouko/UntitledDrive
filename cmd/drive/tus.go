@@ -262,6 +262,23 @@ func uploadFile(u M) *os.File {
 }
 
 func (c *request) appendPart(u M, src io.Reader, limit int64) int64 {
+	return c.appendPartWithOverflow(u, src, limit, "")
+}
+
+func (c *request) appendPartWithOverflow(u M, src io.Reader, limit int64, overflowCode string) int64 {
+	failOverflow := func() {
+		switch overflowCode {
+		case "quota":
+			if u.s("owner") != "" && u.s("owner") != c.uid {
+				fail(507, "quota", "目标文件夹所有者空间不足")
+			}
+			fail(507, "quota", "空间不足，可在空间分析中清理")
+		case "capacity":
+			fail(507, "capacity", "存储池空间不足")
+		default:
+			fail(413, "too_large", "上传超出限制")
+		}
+	}
 	c.checkInFlightPool(u.s("pool"))
 	f := uploadFile(u)
 	defer f.Close()
@@ -278,6 +295,9 @@ func (c *request) appendPart(u M, src io.Reader, limit int64) int64 {
 		must(e)
 	}
 	if limit < 0 {
+		if overflowCode == "quota" {
+			failOverflow()
+		}
 		fail(507, "capacity", "可用空间不足")
 	}
 	if c.r != nil && c.method == "PATCH" && c.r.ContentLength > limit {
@@ -315,7 +335,7 @@ func (c *request) appendPart(u M, src io.Reader, limit int64) int64 {
 		if written == limit {
 			extra, err := io.CopyN(io.Discard, src, 1)
 			if extra != 0 {
-				fail(413, "too_large", "上传超出限制")
+				failOverflow()
 			}
 			if err != io.EOF {
 				must(err)

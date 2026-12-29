@@ -417,7 +417,7 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 		if sfs, serr := statPoolFS(filepath.Join(bulk.Name(), pid)); serr == nil {
 			ev.stagingOK = true
 			ev.stagingFS = sfs
-			stagingUnwritten[sfs.dev] += unwritten
+			stagingUnwritten[sfs.dev] += unwritten + copyReserved
 		}
 		switch ev.driver {
 		case "local":
@@ -902,8 +902,23 @@ func (c *request) multipart() any {
 	}
 	owner := u.s("owner")
 	user := c.user(owner)
-	limit := min(user.n("quota")-user.n("used")-c.reservedQuota(owner), c.poolWriteLimit(u.s("pool")))
-	n := c.appendPart(u, p, limit)
+	userLeft := user.n("quota") - user.n("used") - c.reservedQuota(owner)
+	poolLeft := c.poolWriteLimit(u.s("pool"))
+	if userLeft < 0 {
+		if owner != c.uid {
+			fail(507, "quota", "目标文件夹所有者空间不足")
+		}
+		fail(507, "quota", "空间不足，可在空间分析中清理")
+	}
+	if poolLeft < 0 {
+		fail(507, "capacity", "存储池空间不足")
+	}
+	limit := min(userLeft, poolLeft)
+	overflowCode := "capacity"
+	if userLeft <= poolLeft {
+		overflowCode = "quota"
+	}
+	n := c.appendPartWithOverflow(u, p, limit, overflowCode)
 	u["size"] = n
 	u["pos"] = n
 	return c.complete(u)

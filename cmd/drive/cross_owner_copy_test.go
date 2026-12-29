@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -1105,5 +1106,280 @@ func TestCrossOwnerCopyMultiPoolReadonlyRetireAndBudgetSettlement(t *testing.T) 
 	}
 	if delAfter := callDrive("DELETE", "/api/v1/admin/pools/"+poolC, superCookie, nil, nil); delAfter.Code != 204 {
 		t.Fatalf("retiring empty poolC after copy cleanup expected 204, got %d %s", delAfter.Code, delAfter.Body.String())
+	}
+}
+
+func TestMultiPoolExceptionHandlingCopyStagingAndJobState(t *testing.T) {
+	root, d := setupSharedDriveFixture(t)
+	bulkRoot := filepath.Join(root, "postgres", "bulk")
+	superCookie := seedUserSession(d, "mpe-sup", "superadmin", 64<<20)
+	cookieA := seedUserSession(d, "mpe-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "mpe-b", "user", 64<<20)
+	cookiePin := seedUserSession(d, "mpe-pin", "user", 64<<20)
+	cookieLow := seedUserSession(d, "mpe-low", "user", 1024)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	prevStat := statPoolFS
+	prevChunk := copyChunkSize
+	t.Cleanup(func() {
+		statPoolFS = prevStat
+		copyChunkSize = prevChunk
+		copyChunkHook = nil
+		copyItemWriteHook = nil
+		copyBeforeCommitHook = nil
+	})
+	copyChunkSize = 1024
+
+	// Create two unlimited-budget (budget=0) local pools on synthetic separate devices:
+	// poolSrc for source files, poolDst for target writes.
+	const (
+		poolSrc = "mpe-src"
+		poolDst = "mpe-dst"
+	)
+	d.addPool(poolSrc, "MPE Source Pool", 0, 1)
+	d.addPool(poolDst, "MPE Dest Pool", 0, 1)
+
+	dstRawWritable := int64(5000)
+	statPoolFS = func(path string) (fsStats, error) {
+		switch filepath.Base(path) {
+		case poolSrc:
+			return fsStats{dev: 301, free: 50 << 20, rawWritable: 40 << 20}, nil
+		case poolDst:
+			return fsStats{dev: 302, free: dstRawWritable + (10 << 20), rawWritable: dstRawWritable}, nil
+		default:
+			return fsStats{dev: 101, free: 50 << 20, rawWritable: 40 << 20}, nil
+		}
+	}
+
+	setUserPool := func(uid, pid string) {
+		t.Helper()
+		rec := callDrive("PATCH", "/api/v1/admin/users/"+uid, superCookie, strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, pid)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("pin %s to %s: %d %s", uid, pid, rec.Code, rec.Body.String())
+		}
+	}
+	getSpace := func(cookie string) M {
+		t.Helper()
+		rec := callDrive("GET", "/api/v1/space", cookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET /space: %d %s", rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	findPool := func(pid string) M {
+		t.Helper()
+		rec := callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET /admin/pools: %d %s", rec.Code, rec.Body.String())
+		}
+		return findPoolItem(t, decodeJSON(t, rec), pid)
+	}
+	runCopyTick := func() bool {
+		wd := connect()
+		defer wd.close()
+		return wd.runCopyJob()
+	}
+
+	setUserPool("mpe-a", poolSrc)
+	setUserPool("mpe-b", poolDst)
+	setUserPool("mpe-pin", poolDst)
+	setUserPool("mpe-low", poolDst)
+
+	mkB := callDrive("POST", "/api/v1/folders", cookieB, strings.NewReader(`{"parentId":"","name":"InboxB"}`), jsonHdr)
+	if mkB.Code != 200 {
+		t.Fatalf("mkdir InboxB: %d %s", mkB.Code, mkB.Body.String())
+	}
+	inboxB := decodeJSON(t, mkB).s("id")
+	d.rows("insert into shares(id,file,uid,permission) values('sh-mpe-b2a',$1,'mpe-a','write')", inboxB)
+
+	payload4k := bytes.Repeat([]byte("MPE-4K-DATA-0123"), 256) // 4096 bytes
+	upBody, upCT := multipartBody(t, "", "src4k.bin", payload4k)
+	upRec := callDrive("POST", "/api/v1/files", cookieA, upBody, map[string]string{"Content-Type": upCT})
+	if upRec.Code != 200 {
+		t.Fatalf("upload src4k: %d %s", upRec.Code, upRec.Body.String())
+	}
+	srcFileID := decodeJSON(t, upRec).s("id")
+
+	// 1. Cross-owner copy admission preflight: readonly, offline, and insufficient pool capacity
+	//    must reject immediately with zero jobs created and zero user quota reserved.
+	if ro := callDrive("PATCH", "/api/v1/admin/pools/"+poolDst, superCookie, strings.NewReader(`{"status":"readonly"}`), jsonHdr); ro.Code != 200 {
+		t.Fatalf("set poolDst readonly: %d %s", ro.Code, ro.Body.String())
+	}
+	copyBatchBody := fmt.Sprintf(`{"action":"copy","partial":true,"conflict":"rename","parentId":%q,"ids":[%q]}`, inboxB, srcFileID)
+	if roBatch := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(copyBatchBody), jsonHdr); roBatch.Code != 503 || decodeJSON(t, roBatch).s("code") != "pool_unavailable" {
+		t.Fatalf("batch copy to readonly pool expected 503 pool_unavailable, got %d %s", roBatch.Code, roBatch.Body.String())
+	}
+	if roSingle := callDrive("POST", "/api/v1/files/"+srcFileID+"/copy", cookieA, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"conflict":"rename"}`, inboxB)), jsonHdr); roSingle.Code != 503 || decodeJSON(t, roSingle).s("code") != "pool_unavailable" {
+		t.Fatalf("single copy to readonly pool expected 503 pool_unavailable, got %d %s", roSingle.Code, roSingle.Body.String())
+	}
+	if cnt := d.one("select count(*) n from jobs where kind='copy'").n("n"); cnt != 0 {
+		t.Fatalf("rejected readonly copy must create 0 jobs, got %d", cnt)
+	}
+	if sp := getSpace(cookieB); sp.n("reserved") != 0 {
+		t.Fatalf("rejected readonly copy must reserve 0 bytes, got %v", sp)
+	}
+
+	if act := callDrive("PATCH", "/api/v1/admin/pools/"+poolDst, superCookie, strings.NewReader(`{"status":"active"}`), jsonHdr); act.Code != 200 {
+		t.Fatalf("reactivate poolDst: %d %s", act.Code, act.Body.String())
+	}
+	dstSentinel := filepath.Join(bulkRoot, poolDst, ".drive")
+	origDstMarker, err := os.ReadFile(dstSentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(dstSentinel); err != nil {
+		t.Fatal(err)
+	}
+	offBatch := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(copyBatchBody), jsonHdr)
+	if err := os.WriteFile(dstSentinel, origDstMarker, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if offBatch.Code != 503 || decodeJSON(t, offBatch).s("code") != "pool_unavailable" {
+		t.Fatalf("batch copy to offline pool expected 503 pool_unavailable, got %d %s", offBatch.Code, offBatch.Body.String())
+	}
+
+	dstRawWritable = 2048
+	if capBatch := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(copyBatchBody), jsonHdr); capBatch.Code != 507 || decodeJSON(t, capBatch).s("code") != "capacity" {
+		t.Fatalf("batch copy exceeding pool writable expected 507 capacity, got %d %s", capBatch.Code, capBatch.Body.String())
+	}
+	if cnt := d.one("select count(*) n from jobs where kind='copy'").n("n"); cnt != 0 {
+		t.Fatalf("rejected capacity copy must create 0 jobs, got %d", cnt)
+	}
+
+	// 2. Unlimited-budget (budget=0) pool filesystem capacity MUST deduct active copyReserved
+	//    so competing uploads see reduced writable space and return 507 capacity while copy writes.
+	dstRawWritable = 5000
+	admit := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(copyBatchBody), jsonHdr)
+	if admit.Code != 200 {
+		t.Fatalf("admit copy on active poolDst: %d %s", admit.Code, admit.Body.String())
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	var chunks int
+	copyChunkHook = func(item M, tmpRel string, written int64) {
+		chunks++
+		if chunks == 1 {
+			close(entered)
+			<-release
+		}
+	}
+	go func() {
+		defer close(done)
+		_ = runCopyTick()
+	}()
+	select {
+	case <-entered:
+	case <-done:
+		t.Fatal("copy worker exited before chunk 1")
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for copy chunk 1")
+	}
+
+	// With budget=0 and rawWritable=5000, active copyReserved=4096 leaves writable=904 on poolDst!
+	dstItem := findPool(poolDst)
+	if dstItem.n("copyReserved") != 4096 || dstItem.n("writable") != 904 {
+		close(release)
+		t.Fatalf("unlimited-budget poolDst during active 4096B copy expected copyReserved=4096 writable=904, got %v", dstItem)
+	}
+	compB, compCT := multipartBody(t, "", "compete-fs.bin", bytes.Repeat([]byte("C"), 1500))
+	if compRec := callDrive("POST", "/api/v1/files", cookiePin, compB, map[string]string{"Content-Type": compCT}); compRec.Code != 507 || decodeJSON(t, compRec).s("code") != "capacity" {
+		close(release)
+		t.Fatalf("competing upload against unlimited-budget active copy expected 507 capacity, got %d %s", compRec.Code, compRec.Body.String())
+	}
+	close(release)
+	<-done
+	copyChunkHook = nil
+
+	if dstAfter := findPool(poolDst); dstAfter.n("copyReserved") != 0 || dstAfter.n("writable") != 5000 {
+		t.Fatalf("after copy finish expected copyReserved=0 writable=5000, got %v", dstAfter)
+	}
+
+	// 3. Streaming multipart (ContentLength<=0 -> c.multipart()) distinguishes 507 quota vs 507 capacity (never 413 too_large).
+	//    mpe-low has quota=1024 and poolDst writable=5000 -> 1500B streaming multipart must return 507 quota.
+	qBody, qCT := multipartBody(t, "", "stream-quota.bin", bytes.Repeat([]byte("Q"), 1500))
+	if qRec := callDrive("POST", "/api/v1/files", cookieLow, io.NopCloser(qBody), map[string]string{"Content-Type": qCT}); qRec.Code != 507 || decodeJSON(t, qRec).s("code") != "quota" {
+		t.Fatalf("streaming multipart over user quota expected 507 quota, got %d %s", qRec.Code, qRec.Body.String())
+	}
+	//    mpe-pin has quota=64MiB and poolDst writable=2048 -> 3000B streaming multipart must return 507 capacity.
+	dstRawWritable = 2048
+	cBody, cCT := multipartBody(t, "", "stream-cap.bin", bytes.Repeat([]byte("P"), 3000))
+	if cRec := callDrive("POST", "/api/v1/files", cookiePin, io.NopCloser(cBody), map[string]string{"Content-Type": cCT}); cRec.Code != 507 || decodeJSON(t, cRec).s("code") != "capacity" {
+		t.Fatalf("streaming multipart over pool capacity expected 507 capacity, got %d %s", cRec.Code, cRec.Body.String())
+	}
+	dstRawWritable = 5000
+
+	// 4. Source pool offline mid-copy fails with source-pool error (never blaming target pool), releases reservation,
+	//    and retry preflight rejects while target pool is readonly then succeeds once active.
+	admitSrcOff := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(copyBatchBody), jsonHdr)
+	if admitSrcOff.Code != 200 {
+		t.Fatalf("admit src-offline copy: %d %s", admitSrcOff.Code, admitSrcOff.Body.String())
+	}
+	srcOffJobID := M(decodeJSON(t, admitSrcOff)["copyJobs"].([]any)[0].(map[string]any)).s("id")
+
+	srcSentinel := filepath.Join(bulkRoot, poolSrc, ".drive")
+	origSrcMarker, err := os.ReadFile(srcSentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(srcSentinel); err != nil {
+		t.Fatal(err)
+	}
+	_ = runCopyTick()
+	if err := os.WriteFile(srcSentinel, origSrcMarker, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	jSrcFail := d.one("select status,error from jobs where id=$1", srcOffJobID)
+	if jSrcFail.s("status") != "failed" || !strings.Contains(jSrcFail.s("error"), "源存储池暂不可用") {
+		t.Fatalf("source pool outage during copy expected source-pool failure message, got %v", jSrcFail)
+	}
+	if sp := getSpace(cookieB); sp.n("reserved") != 0 {
+		t.Fatalf("source-offline copy failure must release reservation, got %v", sp)
+	}
+
+	// Retry copy job while poolDst is readonly -> rejected 503 pool_unavailable with 0 reservation; reactivate -> retry succeeds!
+	if ro := callDrive("PATCH", "/api/v1/admin/pools/"+poolDst, superCookie, strings.NewReader(`{"status":"readonly"}`), jsonHdr); ro.Code != 200 {
+		t.Fatalf("set poolDst readonly before retry: %d", ro.Code)
+	}
+	if retRO := callDrive("POST", "/api/v1/admin/jobs/"+srcOffJobID+"/retry", superCookie, strings.NewReader(`{}`), jsonHdr); retRO.Code != 503 || decodeJSON(t, retRO).s("code") != "pool_unavailable" {
+		t.Fatalf("retry copy job while target readonly expected 503 pool_unavailable, got %d %s", retRO.Code, retRO.Body.String())
+	}
+	if d.copyReservedQuota("mpe-b") != 0 {
+		t.Fatalf("rejected copy retry must hold 0 reserved, got %d", d.copyReservedQuota("mpe-b"))
+	}
+	if act := callDrive("PATCH", "/api/v1/admin/pools/"+poolDst, superCookie, strings.NewReader(`{"status":"active"}`), jsonHdr); act.Code != 200 {
+		t.Fatalf("reactivate poolDst before retry: %d", act.Code)
+	}
+	if retOK := callDrive("POST", "/api/v1/admin/jobs/"+srcOffJobID+"/retry", superCookie, strings.NewReader(`{}`), jsonHdr); retOK.Code != 200 || decodeJSON(t, retOK).s("status") != "queued" {
+		t.Fatalf("retry copy job after pool recovery failed: %d %s", retOK.Code, retOK.Body.String())
+	}
+	_ = runCopyTick()
+	if jDone := d.one("select status from jobs where id=$1", srcOffJobID); jDone.s("status") != "done" {
+		t.Fatalf("retried copy job expected done, got %v", jDone)
+	}
+
+	// 5. Pausing a failed migrate job must return 409 conflict without wiping its error or flipping status to paused.
+	migRec := callDrive("POST", "/api/v1/admin/pools/"+poolSrc+"/migrate", superCookie, strings.NewReader(fmt.Sprintf(`{"targetId":%q}`, poolDst)), jsonHdr)
+	if migRec.Code != 200 {
+		t.Fatalf("create migrate job: %d %s", migRec.Code, migRec.Body.String())
+	}
+	migID := decodeJSON(t, migRec).s("id")
+	if ro := callDrive("PATCH", "/api/v1/admin/pools/"+poolDst, superCookie, strings.NewReader(`{"status":"readonly"}`), jsonHdr); ro.Code != 200 {
+		t.Fatalf("set poolDst readonly for migrate fail: %d", ro.Code)
+	}
+	d.rows("begin")
+	d.runJob()
+	d.rows("commit")
+	jMigFail := d.one("select status,error from jobs where id=$1", migID)
+	if jMigFail.s("status") != "failed" || jMigFail.s("error") == "" {
+		t.Fatalf("expected failed migrate job, got %v", jMigFail)
+	}
+	if pauseFail := callDrive("POST", "/api/v1/admin/jobs/"+migID+"/pause", superCookie, strings.NewReader(`{}`), jsonHdr); pauseFail.Code != 409 {
+		t.Fatalf("pausing a failed migrate job expected 409 conflict, got %d %s", pauseFail.Code, pauseFail.Body.String())
+	}
+	jMigStill := d.one("select status,error from jobs where id=$1", migID)
+	if jMigStill.s("status") != "failed" || jMigStill.s("error") != jMigFail.s("error") {
+		t.Fatalf("409 pause must preserve failed status & error, got %v", jMigStill)
 	}
 }

@@ -342,12 +342,31 @@ func (c *request) enqueueCrossOwnerCopyGroup(destOwner, destParent, conflictMode
 	return jobID, totalItems, totalBytes
 }
 
+func (d *db) checkDestCopyPool(destOwner string, maxSingleFile int64, hasFiles bool) {
+	d.checkPool("default", false)
+	if !hasFiles {
+		return
+	}
+	_ = d.choose(destOwner, maxSingleFile)
+}
+
 func (c *request) admitSingleCrossOwnerCopy(fileID string, m M) (any, int, M) {
 	plan, skipMeta := c.planCrossOwnerCopy(fileID, m)
 	if skipMeta != nil {
 		return skipMeta, 0, skipMeta
 	}
 	c.checkDestQuota(plan.destOwner, plan.totalBytes)
+	var maxFile int64
+	hasFiles := false
+	for _, r := range plan.rows {
+		if r.kind == "file" {
+			hasFiles = true
+			if r.srcSize > maxFile {
+				maxFile = r.srcSize
+			}
+		}
+	}
+	c.checkDestCopyPool(plan.destOwner, maxFile, hasFiles)
 	jobID, totalItems, totalBytes := c.enqueueCrossOwnerCopyGroup(plan.destOwner, plan.destParent, plan.conflict, []*plannedCrossCopy{plan})
 	c.status = 202
 	res := M{
@@ -472,6 +491,9 @@ func (c *request) batchCopy(specs []batchCopySpec, partial bool) (any, bool) {
 	// any job or reservation; insufficient quota rejects the whole batch with 507 quota.
 	destOrder := []string{}
 	needByOwner := map[string]int64{}
+	maxCrossFileByOwner := map[string]int64{}
+	hasCrossFileByOwner := map[string]bool{}
+	hasCrossByOwner := map[string]bool{}
 	addNeed := func(owner string, n int64) {
 		if owner == "" {
 			return
@@ -487,12 +509,24 @@ func (c *request) batchCopy(specs []batchCopySpec, partial bool) (any, bool) {
 		}
 		if it.isCross && it.plan != nil {
 			addNeed(it.plan.destOwner, it.plan.totalBytes)
+			hasCrossByOwner[it.plan.destOwner] = true
+			for _, r := range it.plan.rows {
+				if r.kind == "file" {
+					hasCrossFileByOwner[it.plan.destOwner] = true
+					if r.srcSize > maxCrossFileByOwner[it.plan.destOwner] {
+						maxCrossFileByOwner[it.plan.destOwner] = r.srcSize
+					}
+				}
+			}
 		} else if !it.isCross {
 			addNeed(it.sameOwn, it.sameSize)
 		}
 	}
 	for _, owner := range destOrder {
 		c.checkDestQuota(owner, needByOwner[owner])
+		if hasCrossByOwner[owner] {
+			c.checkDestCopyPool(owner, maxCrossFileByOwner[owner], hasCrossFileByOwner[owner])
+		}
 	}
 
 	type groupKey struct {
@@ -710,7 +744,9 @@ func (c *request) retryCopyJob(jobID string) {
 		deny()
 	}
 	stats := c.one(`select count(*) cnt,
-		coalesce(sum(case when kind='file' then src_size else 0 end),0) bytes
+		count(*) filter(where kind='file') file_cnt,
+		coalesce(sum(case when kind='file' then src_size else 0 end),0) bytes,
+		coalesce(max(case when kind='file' then src_size else 0 end),0) max_file_bytes
 		from copy_items
 		where job=$1 and status='failed'`, jobID)
 	if stats == nil || stats.n("cnt") == 0 {
@@ -718,6 +754,7 @@ func (c *request) retryCopyJob(jobID string) {
 	}
 	needBytes := stats.n("bytes")
 	c.checkDestQuota(destOwner, needBytes)
+	c.checkDestCopyPool(destOwner, stats.n("max_file_bytes"), stats.n("file_cnt") > 0)
 	c.rows(`update copy_items
 		set status='queued',
 		    settled=false,
@@ -787,7 +824,30 @@ func (d *db) fillCopyJob(j M, userNames map[string]string) {
 	j["canRetry"] = st == "failed" && cj.n("failed_items") > 0
 }
 
+type copySourceError struct{ err any }
+
 func copyFailureMessage(v any) string {
+	if se, ok := v.(copySourceError); ok {
+		var sp problem
+		switch x := se.err.(type) {
+		case problem:
+			sp = x
+		case problemDetail:
+			sp = x.problem
+		}
+		switch sp.code {
+		case "offline", "mount", "pool_unavailable", "storage":
+			return "源存储池暂不可用，无法读取源文件，已释放未用预占"
+		case "authorization_required", "profile", "remote":
+			return "源远端存储暂不可用或授权受限，无法读取源文件，已释放未用预占"
+		case "corrupt", "integrity":
+			return "源文件读取校验失败，已清理临时文件并释放预占"
+		case "not_found":
+			return "源文件数据已不存在，已释放未用预占"
+		default:
+			return "源文件读取失败，已清理临时文件并释放预占"
+		}
+	}
 	var p problem
 	switch x := v.(type) {
 	case problem:
@@ -804,8 +864,12 @@ func copyFailureMessage(v any) string {
 		return "目标存储池可用空间或预算不足，已释放未用预占"
 	case "readonly":
 		return "目标存储池只读，已释放未用预占"
-	case "offline", "mount", "pool_unavailable":
+	case "offline", "mount", "pool_unavailable", "storage":
 		return "目标存储池暂不可用，已释放未用预占"
+	case "authorization_required", "profile", "remote":
+		return "目标远端存储暂不可用或授权受限，已释放未用预占"
+	case "corrupt", "integrity":
+		return "文件校验失败，已清理临时文件并释放预占"
 	case "not_found":
 		return "源文件或目标目录已不存在或已失去访问权限，已释放预占"
 	case "forbidden":
@@ -1214,13 +1278,22 @@ func (d *db) copyClaimedFileDiskPhase(work *claimedCopyWork) (tmpBase, tmpRel st
 		}
 	}()
 
+	d.checkPool("default", false)
 	d.checkPool(work.destPool, true)
-	src := d.open(M{
-		"pool": work.srcPool,
-		"blob": work.srcBlob,
-		"hash": work.srcHash,
-		"size": work.srcSize,
-	})
+	var src blobReader
+	func() {
+		defer func() {
+			if v := recover(); v != nil {
+				panic(copySourceError{err: v})
+			}
+		}()
+		src = d.open(M{
+			"pool": work.srcPool,
+			"blob": work.srcBlob,
+			"hash": work.srcHash,
+			"size": work.srcSize,
+		})
+	}()
 	defer src.Close()
 
 	tmpBase = ".copy-" + id()

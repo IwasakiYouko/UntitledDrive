@@ -236,6 +236,20 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
     :'个人配额空间不足，整批复制已取消；可在空间分析中清理。|Insufficient personal quota; the copy batch was rejected. Free up space in Space analysis.|個人容量が不足しているため一括コピーできませんでした。容量分析で整理してください。'),true)
    return
   }
+  if(e instanceof ApiError&&e.status===507&&(e.code==='capacity'||e.code==='pool_no_single_fit'||e.code==='pool_file_too_large')){
+   notifySpaceAndFilesChanged()
+   toast(t('服务器存储暂无足够可写空间，整批复制已取消（非个人配额问题，清理个人文件不一定能解决），请联系管理员处理。|Server storage does not have enough writable space; the copy batch was rejected (not your personal quota—deleting your files may not help). Contact an administrator.|サーバーのストレージに十分な空き容量がないため一括コピーは受付されませんでした（個人容量の問題ではなく、ファイル削除では解決しない場合があります）。管理者へご連絡ください。'),true)
+   return
+  }
+  if(e instanceof ApiError&&e.status===503&&(e.code==='readonly'||e.code==='pool_unavailable'||e.code==='offline'||e.code==='mount'||e.code==='authorization_required'||e.code==='profile'||e.code==='pool_staging_full')){
+   notifySpaceAndFilesChanged()
+   toast(t(e.code==='readonly'
+    ?'服务器存储当前为只读状态，暂时无法复制，请联系管理员处理。|Server storage is currently read-only and cannot accept copies. Contact an administrator.|サーバーのストレージは現在読み取り専用のためコピーできません。管理者へご連絡ください。'
+    :e.code==='pool_staging_full'
+     ?'服务器正在处理较多文件，请稍后重试复制。|The server is busy processing files. Try copying again shortly.|サーバーが多くのファイルを処理しています。しばらくしてからコピーを再試行してください。'
+     :'服务器存储暂时不可用，复制未能开始，请稍后重试或联系管理员。|Server storage is temporarily unavailable so copying could not start. Retry later or contact an administrator.|サーバーのストレージが一時的に利用できないためコピーを開始できませんでした。後で再試行するか管理者へご連絡ください。'),true)
+   return
+  }
   throw e
  }
  const okResults=Array.isArray(res.results)?res.results:[]
@@ -244,7 +258,10 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  notifySpaceAndFilesChanged()
  const l=lang()
  if(!okResults.length){
-  const reason=failed[0]?.message||t('未能复制所选项目|Could not copy selected items|選択項目をコピーできませんでした')
+  const f0=failed[0]
+  const reason=f0?.code
+   ?message(new ApiError(Number(f0.status||500),f0))
+   :(f0?.message||t('未能复制所选项目|Could not copy selected items|選択項目をコピーできませんでした'))
   toast(reason,true)
   return
  }

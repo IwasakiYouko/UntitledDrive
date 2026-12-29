@@ -305,7 +305,7 @@ async function sha1Header(chunk:Blob):Promise<Record<string,string>>{
  for(const b of new Uint8Array(digest))bin+=String.fromCharCode(b)
  return {'Upload-Checksum':'sha1 '+btoa(bin)}
 }
-const transient503Codes=new Set(['busy','offline','pool_unavailable','mount','upload_storage','storage','database'])
+const transient503Codes=new Set(['busy','offline','pool_unavailable','pool_staging_full','mount','upload_storage','storage','database'])
 const completedToastText='该文件已完成上传，已保留在网盘中。|This file had already finished uploading and was kept.|このファイルはすでにアップロード完了しており、保持されています。'
 const unconfirmedCancelText='未能取消也未能确认上传已完成，暂保留当前记录，请刷新核实或稍后重试取消。|Could not cancel or confirm completion. Keeping the local record for now; refresh to verify or retry cancelling later.|中止または完了を確認できませんでした。現在の記録を保持しています。更新して確認するか後で中止を再試行してください。'
 const cancellingBusyText='该上传正在取消或核实状态，请稍候。|This upload is being cancelled or verified. Please wait.|このアップロードを中止または確認中です。しばらくお待ちください。'
@@ -776,6 +776,25 @@ function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false):
      :'目标空间配额不足（若上传至他人共享文件夹，则受文件夹所有者配额限制）。如为个人空间，可彻底删除不需要的文件、清空回收站、清理历史版本或取消未完成上传后再尝试重试（仅移入回收站不会释放配额）。|Destination account quota is insufficient (for a shared folder, the folder owner’s quota applies). For your own space, permanently delete unneeded files, empty Trash, clear old versions, or cancel unfinished uploads before retrying (moving files to Trash alone does not free quota).|保存先アカウントの容量上限に達しています（共有フォルダの場合はフォルダ所有者の容量が適用されます）。ご自身の領域であれば、不要なファイルの完全削除・ゴミ箱を空にする・履歴バージョンの整理・未完了アップロードの中止を行ってから再試行してください（ゴミ箱へ移動しただけでは空きません）。')
    }
   }
+  if(e.status===507&&e.code==='pool_no_single_fit'){
+   return {
+    kind:'capacity',
+    text:t(hasSession
+     ?'没有能放下这个文件的存储空间（非您的个人配额问题），请联系管理员；清理您的文件不一定能解决。可先取消本次上传，或待管理员处理后再尝试重试（若会话仍有效将尝试继续，过期则需重新上传）。|There is no storage space large enough for this file (not your personal quota). Contact your administrator; deleting your files may not help. Cancel now or retry after an administrator resolves it (if the session is still valid it will try to continue; otherwise upload again).|このファイルが入る保存領域がありません（個人容量の問題ではありません）。管理者に連絡してください（ご自身のファイルを整理しても解決しない場合があります）。中止するか、管理者の対応後に再試行してください（セッションが有効であれば続行を試み、期限切れの場合は再アップロードが必要です）。'
+     :'没有能放下这个文件的存储空间，请联系管理员。清理你的文件不一定能解决。|There is no storage space large enough for this file. Contact your administrator. Deleting your files may not help.|このファイルが入る保存領域がありません。管理者に連絡してください。自分のファイルを整理しても解決しない場合があります。')
+   }
+  }
+  if(e.status===507&&e.code==='pool_file_too_large'){
+   const maxRaw=e.data?.maxBytes
+   const maxLabel=typeof maxRaw==='number'&&Number.isFinite(maxRaw)&&maxRaw>0?size(maxRaw):''
+   const l=lang()
+   const text=maxLabel
+    ?(l==='en'?`This file is larger than the current storage supports (${maxLabel}). Contact your administrator.`
+     :l==='ja'?`ファイルが、現在の保存先で扱えるサイズ（${maxLabel}）を超えています。管理者に連絡してください。`
+     :`文件超过当前存储支持的大小（${maxLabel}），请联系管理员。`)
+    :t('文件超过当前存储支持的大小限制，请联系管理员。|This file is larger than the current storage supports. Contact your administrator.|ファイルが現在の保存先で扱えるサイズ上限を超えています。管理者に連絡してください。')
+   return {kind:'capacity',text}
+  }
   if(e.status===507&&e.code==='capacity'){
    return {
     kind:'capacity',
@@ -820,6 +839,12 @@ function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false):
      text:t(hasSession
       ?'服务或存储当前暂时不可用（未能确认具体原因）。请稍后或联系管理员确认后再尝试重试（若会话仍有效将尝试继续，过期则需重新上传），也可先取消本次上传。|Service or storage is currently unavailable (exact reason unavailable). Retry later or after confirming with an administrator (if the session is still valid it will try to continue; otherwise upload again), or cancel now.|サービスまたはストレージが現在利用できません（詳細不明）。後で、または管理者に確認してから再試行してください（有効なセッションであれば続行を試み、期限切れの場合は再アップロードが必要です）。中止することもできます。'
       :'服务或存储当前暂时不可用（未能确认具体原因），请稍后重试或联系管理员确认。|Service or storage is currently unavailable (exact reason unavailable). Retry later or contact an administrator.|サービスまたはストレージが現在利用できません（詳細不明）。後で再試行するか管理者に確認してください。')
+    }
+   }
+   if(e.status===503&&e.code==='pool_staging_full'){
+    return {
+     kind:'transient',
+     text:t('服务器正在处理较多文件，稍后自动重试。|The server is busy processing files. Retrying automatically.|サーバーが多くのファイルを処理しています。しばらくすると自動で再試行します。')
     }
    }
    if(e.status===503&&(e.code==='pool_unavailable'||e.code==='offline'||e.code==='mount'||e.code==='upload_storage'||e.code==='storage')){

@@ -43,6 +43,9 @@ func (c *request) pools(p []string) any {
 		if p[2] == "resume" && job.s("status") != "paused" {
 			conflict()
 		}
+		if p[2] == "pause" && job.s("status") != "queued" && job.s("status") != "running" {
+			conflict()
+		}
 		if job.s("kind") == "copy" {
 			switch p[2] {
 			case "cancel":
@@ -52,9 +55,6 @@ func (c *request) pools(p []string) any {
 			case "retry":
 				c.retryCopyJob(key)
 			case "pause":
-				if job.s("status") != "queued" && job.s("status") != "running" {
-					conflict()
-				}
 				c.pauseCopyJob(key)
 			case "resume":
 				c.onCommit = append(c.onCommit, signalCopyWorker)
@@ -717,6 +717,8 @@ func jobFailureMessage(v any) string {
 		return "远端配置已变更或节点未获批/已撤销，请核对配置或节点审批"
 	case "mount":
 		return "存储挂载异常或独立挂载已丢失，请检查宿主机挂载后重试"
+	case "storage":
+		return "存储目录不可访问或不可写，请检查磁盘挂载与权限后重试"
 	case "corrupt", "integrity":
 		return "源对象或目标副本校验失败，已保留原数据"
 	default:
