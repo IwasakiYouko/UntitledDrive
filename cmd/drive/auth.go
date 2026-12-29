@@ -1505,7 +1505,11 @@ func (c *request) auth() any {
 		fp, browser, osName := c.loginDeviceFingerprint(createdUser.s("id"))
 		c.rows(`insert into known_devices(uid,fingerprint,browser,os) values($1,$2,$3,$4) on conflict(uid,fingerprint) do nothing`,
 			createdUser.s("id"), fp, browser, osName)
-		return c.startSessionWithRemember(createdUser.s("id"), "password", false, true)
+		res := c.startSessionWithRemember(createdUser.s("id"), "password", false, true)
+		if c.queueRegistrationVerifyOTP(createdUser.s("id"), createdUser.s("email"), termsLang) {
+			res["verificationEmailQueued"] = true
+		}
+		return res
 	case "POST /reset", "POST /email/send", "POST /email/verify", "POST /login/code":
 		return c.mail()
 	case "POST /logout":

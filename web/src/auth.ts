@@ -394,7 +394,14 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  }
  try{
   const r=await verified(register?'register':'reset',register?'/register':'/reset',v)
-  if(register&&r?.status==='active'){await success();return}
+  if(register&&r?.status==='active'){
+   const verQueued=Boolean(r.verificationEmailQueued)
+   await success()
+   if(verQueued){
+    queueMicrotask(()=>toast(t('注册成功，已向您的邮箱发送 6 位验证码，请通过页面顶部提示条完成邮箱验证。|Account created. A 6-digit verification code has been sent to your email — complete verification from the top banner.|登録が完了しました。メールアドレス宛に6桁の確認コードを送信しました。画面上部の案内バーから確認を完了してください。')))
+   }
+   return
+  }
   box.replaceChildren(title(r.status==='pending'?'等待管理员审核|Pending approval|承認待ち':done),link(login,'login'))
  }catch(e){
   if(register&&e instanceof ApiError&&e.status===409&&e.code==='terms_updated'){

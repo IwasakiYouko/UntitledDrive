@@ -169,16 +169,84 @@ func sendLogged(to, msg, purpose, actor string) int64 {
 	return sendLoggedMIME(to, rm, nil, purpose, actor)
 }
 
-func sendSecurityNoticeMIMEBestEffort(to string, rm renderedMail, logo *mailInlineLogo, actor string) {
+func sendPurposeMIMEBestEffort(to string, rm renderedMail, logo *mailInlineLogo, purpose, actor string) {
 	if !validEmailFormat(to) {
 		return
 	}
 	dur, errCode, _ := sendSMTPMIME(to, rm, logo)
 	if errCode != "" {
-		recordMailLog(to, "security", "failed", errCode, actor, dur)
+		recordMailLog(to, purpose, "failed", errCode, actor, dur)
 		return
 	}
-	recordMailLog(to, "security", "sent", "", actor, dur)
+	recordMailLog(to, purpose, "sent", "", actor, dur)
+}
+
+func sendSecurityNoticeMIMEBestEffort(to string, rm renderedMail, logo *mailInlineLogo, actor string) {
+	sendPurposeMIMEBestEffort(to, rm, logo, "security", actor)
+}
+
+// queueRegistrationVerifyOTP implements ACC-02: when SMTP is enabled and the newly activated user
+// provided a valid email, issue a 10-minute purpose='verify' OTP challenge and queue best-effort
+// delivery after commit using the "register" OTP template without ever blocking registration.
+func (c *request) queueRegistrationVerifyOTP(uid, rawEmail, reqLang string) bool {
+	if uid == "" || !c.settings("smtp").b("enabled") {
+		return false
+	}
+	email := strings.ToLower(strings.TrimSpace(rawEmail))
+	if !validEmailFormat(email) {
+		return false
+	}
+	emailHash := digest("email:" + email)
+	coolKey := "otp-cool:" + emailHash
+	emHourKey := "otp-em-h:" + emailHash
+	emDayKey := "otp-em-d:" + emailHash
+	ipHourKey := "otp-ip-h:" + c.peerKey()
+	uidDayKey := "otp-uid-d:" + uid
+	if c.getAttempt(coolKey).count >= 1 ||
+		c.getAttempt(emHourKey).count >= 5 ||
+		c.getAttempt(emDayKey).count >= 10 ||
+		c.getAttempt(ipHourKey).count >= 10 ||
+		c.getAttempt(uidDayKey).count >= 20 {
+		return false
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(1000000))
+	must(err)
+	code := fmt.Sprintf("%06d", n.Int64())
+	otpDigest := digest("otp:verify:" + uid)
+	prefix := "verify:" + uid + ":" + email + ":"
+	c.rows("delete from challenges where subject=$1 and purpose='verify'", uid)
+	c.rows("delete from login_attempts where subject=$1", "otp-fail:verify:"+otpDigest)
+	c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'verify',$2,$3,now()+interval '10 minutes')",
+		otpDigest, uid, seal(digest(prefix+code)))
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	recordQuotaWindow := func(subj string, dur time.Duration) {
+		untilStr := time.Now().Add(dur).UTC().Format(time.RFC3339Nano)
+		c.rows(`insert into login_attempts(subject,failures,until_at,next_at) values($1,1,$2,$3)
+			on conflict(subject) do update set
+				failures=case when login_attempts.until_at<=now() then 1 else login_attempts.failures+1 end,
+				until_at=case when login_attempts.until_at<=now() then excluded.until_at else login_attempts.until_at end,
+				next_at=excluded.next_at`, subj, untilStr, nowStr)
+	}
+	recordQuotaWindow(coolKey, 60*time.Second)
+	recordQuotaWindow(emHourKey, time.Hour)
+	recordQuotaWindow(emDayKey, 24*time.Hour)
+	recordQuotaWindow(ipHourKey, time.Hour)
+	recordQuotaWindow(uidDayKey, 24*time.Hour)
+	acceptLang := ""
+	if c.r != nil {
+		acceptLang = c.r.Header.Get("Accept-Language")
+	}
+	mailLang := resolveMailLang("", reqLang, acceptLang, c.settings("site").s("locale"))
+	brand, logo := c.siteBrandAndLogo()
+	rm := renderMailTemplate(mailKindOTP, mailLang, brand, mailTemplateParams{
+		OTPPurpose:   "register",
+		Code:         code,
+		ValidMinutes: 10,
+	}, logo != nil)
+	c.onCommit = append(c.onCommit, func() {
+		sendPurposeMIMEBestEffort(email, rm, logo, "verify", uid)
+	})
+	return true
 }
 
 func sendSecurityNoticeBestEffort(to, msg, actor string) {
