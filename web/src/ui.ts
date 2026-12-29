@@ -1191,7 +1191,7 @@ const pollFallbackMs=30000
 interface NotifCrossTabMessage{
  uid:string
  tabId:string
- type:'read'|'read_all'|'sync'|'logout'|'files'
+ type:'read'|'read_all'|'sync'|'logout'|'files'|'space'
  unread?:number
  itemId?:string
  ts:number
@@ -1610,6 +1610,9 @@ function createNotificationSync(){
    }else{
     changeCursorReady=true
     if(nextChangeId)advanceChangeCursor(nextChangeId)
+    if(wasDisconn){
+     window.dispatchEvent(new CustomEvent('spacechanged',{detail:{uid:myUid,remote:true,source:'sse'}}))
+    }
    }
   })
   stream.addEventListener('notification',ev=>{
@@ -1691,6 +1694,10 @@ function createNotificationSync(){
   }
   if(msg.type==='files'){
    scheduleFileSync(activeUid,'change',false,'tab')
+   return
+  }
+  if(msg.type==='space'){
+   window.dispatchEvent(new CustomEvent('spacechanged',{detail:{uid:activeUid,remote:true,source:'tab'}}))
    return
   }
   if(msg.type==='sync'){
@@ -1926,6 +1933,10 @@ function createNotificationSync(){
   broadcastFilesChanged(uid:string){
    if(!uid||state.user?.id!==uid)return
    emitCrossTab({uid,tabId:notifTabId,type:'files',ts:Date.now()})
+  },
+  broadcastSpaceChanged(uid:string){
+   if(!uid||state.user?.id!==uid)return
+   emitCrossTab({uid,tabId:notifTabId,type:'space',ts:Date.now()})
   },
   broadcastLogout(uid:string){
    if(!uid)return

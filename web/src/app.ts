@@ -100,6 +100,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  }
  const scheduleSync=()=>{
   if(signal.aborted||state.user?.id!==uid)return
+  if(syncCtrl){syncSeq++;syncCtrl.abort();syncCtrl=null}
   if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineSync=true;return}
   if(syncTimer)return
   syncTimer=window.setTimeout(()=>{

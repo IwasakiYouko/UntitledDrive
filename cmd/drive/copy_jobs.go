@@ -160,7 +160,7 @@ func (c *request) notifyCopyFolder(destOwner, destParent, actor string) {
 	if destParent != "" {
 		extra = append(extra, c.shareesCovering(destParent)...)
 	}
-	c.change(destOwner, "", "copy", extra...)
+	c.change(destOwner, destParent, "copy-job", extra...)
 }
 
 type copyPlanRow struct {

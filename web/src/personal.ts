@@ -1451,6 +1451,7 @@ function spaceView(user:User,signal?:AbortSignal){
  }
  const scheduleSpaceRefresh=()=>{
   if(signal?.aborted||state.user?.id!==uid)return
+  if(reqCtrl){fetchSeq++;abortReq()}
   if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineRefresh=true;return}
   if(refreshTimer)return
   refreshTimer=window.setTimeout(()=>{
@@ -1712,6 +1713,7 @@ function uploadsView(user:User,signal?:AbortSignal){
  const scheduleUploadsRefresh=()=>{
   if(signal?.aborted||state.user?.id!==uid)return
   if(cancellingHere){needsOnlineRefresh=true;return}
+  if(reqCtrl){fetchSeq++;abortReq()}
   if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineRefresh=true;return}
   if(refreshTimer)return
   refreshTimer=window.setTimeout(()=>{

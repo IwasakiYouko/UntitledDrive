@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -49,6 +50,24 @@ func TestCrossOwnerAsyncCopyQuotaReservationAndLifecycle(t *testing.T) {
 			t.Fatalf("GET /space: %d %s", rec.Code, rec.Body.String())
 		}
 		return decodeJSON(t, rec)
+	}
+	getChanges := func(cookie, after string) M {
+		path := "/api/v1/changes"
+		if after != "" {
+			path += "?after=" + after
+		}
+		rec := callDrive("GET", path, cookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	parseCursor := func(raw string) int64 {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			t.Fatalf("invalid changes cursor %q: %v", raw, err)
+		}
+		return v
 	}
 	runCopyTick := func() bool {
 		wd := connect()
@@ -179,8 +198,16 @@ func TestCrossOwnerAsyncCopyQuotaReservationAndLifecycle(t *testing.T) {
 		t.Fatalf("after 1st item settled expected used=300 reserved=400 available=300, got %v", spB)
 	}
 
+	curABeforeDone := getChanges(cookieA, "").s("latest")
+	curBBeforeDone := getChanges(cookieB, "").s("latest")
 	if more := runCopyTick(); more {
 		t.Fatal("expected no remaining copy work after 2nd item finalized job")
+	}
+	doneChangesA := getChanges(cookieA, curABeforeDone)
+	doneChangesB := getChanges(cookieB, curBBeforeDone)
+	if parseCursor(doneChangesA.s("latest")) <= parseCursor(curABeforeDone) || parseCursor(doneChangesB.s("latest")) <= parseCursor(curBBeforeDone) {
+		t.Fatalf("FILE-13 copy completion must advance reconnect /changes cursor for both sharee and owner (a:%s->%s b:%s->%s)",
+			curABeforeDone, doneChangesA.s("latest"), curBBeforeDone, doneChangesB.s("latest"))
 	}
 	spB = getSpace(cookieB)
 	if spB.n("used") != 700 || spB.n("reserved") != 0 || spB.n("copyReserved") != 0 || spB.n("available") != 300 {
@@ -352,7 +379,12 @@ func TestCrossOwnerAsyncCopyQuotaReservationAndLifecycle(t *testing.T) {
 	if unauthCan := callDrive("POST", "/api/v1/files/copy-jobs/"+canJobID+"/cancel", cookieC, strings.NewReader(`{}`), jsonHdr); unauthCan.Code != 404 {
 		t.Fatalf("unrelated user cancel expected 404, got %d %s", unauthCan.Code, unauthCan.Body.String())
 	}
-	// Destination owner co-b cancels mid-flight: releases 400 B immediately while preserving item 1!
+	// Destination owner co-b cancels mid-flight: releases 400 B immediately while preserving item 1,
+	// and advances FILE-13 /changes cursor for both owner and write sharee (without leaking to unrelated users
+	// or polluting folder activity history).
+	curABeforeCan := getChanges(cookieA, "").s("latest")
+	curBBeforeCan := getChanges(cookieB, "").s("latest")
+	curCBeforeCan := getChanges(cookieC, "").s("latest")
 	canRec := callDrive("POST", "/api/v1/files/copy-jobs/"+canJobID+"/cancel", cookieB, strings.NewReader(`{}`), jsonHdr)
 	if canRec.Code != 200 {
 		t.Fatalf("owner cancel copy job: %d %s", canRec.Code, canRec.Body.String())
@@ -360,6 +392,27 @@ func TestCrossOwnerAsyncCopyQuotaReservationAndLifecycle(t *testing.T) {
 	canObj := decodeJSON(t, canRec)
 	if canObj.s("status") != "cancelled" || canObj.n("releasedBytes") != 400 || canObj.n("doneItems") != 1 {
 		t.Fatalf("unexpected cancel response: %v", canObj)
+	}
+	canChangesA := getChanges(cookieA, curABeforeCan)
+	canChangesB := getChanges(cookieB, curBBeforeCan)
+	canChangesC := getChanges(cookieC, curCBeforeCan)
+	if parseCursor(canChangesA.s("latest")) <= parseCursor(curABeforeCan) || len(canChangesA["items"].([]any)) == 0 {
+		t.Fatalf("FILE-13 copy cancel must advance reconnect /changes cursor for sharee co-a (before=%s resp=%v)", curABeforeCan, canChangesA)
+	}
+	if parseCursor(canChangesB.s("latest")) <= parseCursor(curBBeforeCan) || len(canChangesB["items"].([]any)) == 0 {
+		t.Fatalf("FILE-13 copy cancel must advance reconnect /changes cursor for owner co-b (before=%s resp=%v)", curBBeforeCan, canChangesB)
+	}
+	if parseCursor(canChangesC.s("latest")) != parseCursor(curCBeforeCan) || len(canChangesC["items"].([]any)) != 0 {
+		t.Fatalf("FILE-13 copy cancel must not leak change cursor to unrelated user co-c (before=%s resp=%v)", curCBeforeCan, canChangesC)
+	}
+	actRec := callDrive("GET", "/api/v1/changes?fileId="+teamB, cookieB, nil, nil)
+	if actRec.Code != 200 {
+		t.Fatalf("GET folder activity /changes?fileId=teamB: %d %s", actRec.Code, actRec.Body.String())
+	}
+	for _, raw := range decodeJSON(t, actRec)["items"].([]any) {
+		if M(raw.(map[string]any)).s("action") == "copy-job" {
+			t.Fatalf("internal copy-job sync marker must not pollute folder activity drawer: %v", raw)
+		}
 	}
 	if spB = getSpace(cookieB); spB.n("used") != 2000 || spB.n("reserved") != 0 || spB.n("copyReserved") != 0 || spB.n("available") != 1000 {
 		t.Fatalf("after cancel expected used=2000 reserved=0 available=1000, got %v", spB)

@@ -222,7 +222,7 @@ func (c *request) shareesUnder(file string) []string {
 	return out
 }
 func (c *request) change(owner, file, action string, extraRecipients ...string) int64 {
-	if file != "" && action != "purge" && action != "delete" && action != "empty-trash" && !strings.HasPrefix(action, "share") {
+	if file != "" && action != "purge" && action != "delete" && action != "empty-trash" && action != "copy-job" && !strings.HasPrefix(action, "share") {
 		c.touch(file)
 	}
 	row := c.one("insert into changes(owner,file,actor,action) values($1,$2,$3,$4) returning id", owner, file, c.uid, action)
@@ -920,9 +920,9 @@ func (c *request) files(p []string) any {
 					bad()
 				}
 			}
-			extraCond := ""
+			extraCond := " and ch.action<>'copy-job'"
 			if f.s("ownerId") != c.uid {
-				extraCond = " and ch.action not in ('share','share-update','share-revoke','share-revoked')"
+				extraCond += " and ch.action not in ('share','share-update','share-revoke','share-revoked')"
 			}
 			rows := c.rows(`select ch.id::text,ch.file "fileId",ch.actor,coalesce(nullif(u.display_name,''),u.username,'') "actorName",ch.action,ch.created "createdAt" from changes ch left join users u on u.id=ch.actor where ch.file=$1 and ch.owner=$2`+extraCond+` and ($3::bigint=0 or ch.id<$3) order by ch.id desc limit $4`, fileID, f.s("ownerId"), before, lim+1)
 			hasMore := int64(len(rows)) > lim

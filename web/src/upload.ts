@@ -57,6 +57,10 @@ function notifyUploadFilesChanged(uid?:string,parentId?:string){
  window.dispatchEvent(new CustomEvent('fileschanged',{detail}))
  if(!detail.handled&&uid)notifSync.broadcastFilesChanged(uid)
 }
+function notifyUploadSpaceChanged(uid?:string){
+ window.dispatchEvent(new CustomEvent('spacechanged',{detail:uid?{uid}:{}}))
+ if(uid)notifSync.broadcastSpaceChanged(uid)
+}
 
 const tasks=h('aside','tasks stack')
 const upload='上传文件|Upload files|ファイルをアップロード'
@@ -585,7 +589,7 @@ export function cancelUploadSession(opts:{id:string;tus:boolean;size?:number;nam
   if(res.outcome==='cancelled'){
    forgetUpload(uid)
    dropUploadTask(uid)
-   window.dispatchEvent(new Event('spacechanged'))
+   notifyUploadSpaceChanged(starterUid)
   }else if(res.outcome==='completed'){
    const stampName=readStamp(uid)?.name||opts.name||''
    forgetUpload(uid)
@@ -1339,7 +1343,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      cancelled=true;cancelling=false;cancelPending=false;cancelWaitingOnline=false
      forget();session='';lastOffset=0
      cleanupTask()
-     if(hadSession)window.dispatchEvent(new Event('spacechanged'))
+     if(hadSession)notifyUploadSpaceChanged(owner?.id)
      return res
     }
     if(res.outcome==='completed'){
@@ -1447,7 +1451,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      const info=describeUploadError(e,false)
      setStatus('! '+info.text,true)
      renderRecoveryActions(probeSeq,info,e)
-     window.dispatchEvent(new Event('spacechanged'))
+     notifyUploadSpaceChanged(owner?.id)
      return
     }
     if(e instanceof ApiError&&e.status===404){
@@ -1455,7 +1459,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
      forget();session='';lastOffset=0;waitingOnline=false;retryNotBefore=0
      setStatus(t('⏸ 原上传会话已不在服务端（可能已在其他页面取消或已过期），可点击“重新上传”从头开始，或取消关闭此任务。|⏸ The original upload session is no longer on the server (it may have been cancelled elsewhere or expired). Click "Upload again" to start a new upload, or cancel to dismiss.|⏸ 元のアップロードセッションはサーバー上に存在しません（他で中止されたか期限切れの可能性があります）。「再アップロード」からやり直すか、中止して閉じてください。'))
      renderRecoveryActions(probeSeq,{kind:'expired'},e)
-     window.dispatchEvent(new Event('spacechanged'))
+     notifyUploadSpaceChanged(owner?.id)
      return
     }
     if(e instanceof ApiError&&(e.status===401||e.status===403)){
@@ -1640,6 +1644,8 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true){
         conflictCopy:cc.conflictCopy,
         conflictCopyName:cc.conflictCopyName
        })
+      }else{
+       notifyUploadSpaceChanged(owner?.id)
       }
       if(!alive(seq)){
        if(waitingOnline&&!paused&&!cancelled&&!cancelling&&!cancelPending)interruptedByPageHide=true
