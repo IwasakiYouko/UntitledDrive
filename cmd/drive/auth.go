@@ -1245,7 +1245,12 @@ func (c *request) auth() any {
 		return c.challenge()
 	case "GET /site/logo":
 		return c.getSiteLogo()
+	case "POST /site/language":
+		langVal := validateLanguagePref(m["language"])
+		setGuestLangCookie(c.w, langVal)
+		return M{"language": langVal}
 	case "GET /setup", "GET /site":
+		addVaryHeader(c.w.Header(), "Accept-Language", "Cookie")
 		c.ensureDuePagesActivated(false)
 		site["installed"] = c.one("select id from users limit 1") != nil
 		site["registration"] = a.b("registration")
@@ -1259,6 +1264,13 @@ func (c *request) auth() any {
 		site["emailReset"] = smtpOn
 		site["termsVersion"] = c.currentEffectiveTermsVersion()
 		site["officePreview"] = officePublicAvailability(c.optionalSettings("media"))
+		site["detectedLanguage"] = detectedSiteLocale(c.r.Header.Get("Accept-Language"), site.s("locale"))
+		if c.uid == "" {
+			if gl := readGuestLangCookie(c.r); gl != "" {
+				setGuestLangCookie(c.w, gl)
+				site["guestLanguage"] = gl
+			}
+		}
 		c.attachSiteLogo(site)
 		sanitizePublicSiteAnnouncement(site, c.uid != "")
 		if p := strings.TrimSpace(site.s("primary")); p != "" {

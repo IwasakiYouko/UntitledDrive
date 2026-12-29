@@ -4,8 +4,11 @@ package main
 import (
 	_ "embed"
 	"fmt"
+	"net/http"
 	"os"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -281,14 +284,105 @@ func pageSupportsHistoryAndSchedule(slug string) bool {
 	return slug == "privacy" || slug == "terms"
 }
 
-func parsePageLangFromAccept(header string) string {
-	for _, part := range strings.Split(header, ",") {
-		tag := strings.TrimSpace(strings.SplitN(part, ";", 2)[0])
-		if l := normalizePageLang(tag); l != "" {
-			return l
+var (
+	acceptLangTagRe = regexp.MustCompile(`^[A-Za-z]{1,8}(?:[-_][A-Za-z0-9]{1,8})*$`)
+	acceptLangQRe   = regexp.MustCompile(`^(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)$`)
+)
+
+func addVaryHeader(h http.Header, tokens ...string) {
+	if h == nil {
+		return
+	}
+	existing := map[string]bool{}
+	for _, raw := range h.Values("Vary") {
+		for _, part := range strings.Split(raw, ",") {
+			if tok := strings.ToLower(strings.TrimSpace(part)); tok != "" {
+				existing[tok] = true
+			}
 		}
 	}
-	return ""
+	for _, tok := range tokens {
+		low := strings.ToLower(strings.TrimSpace(tok))
+		if low != "" && !existing[low] {
+			h.Add("Vary", tok)
+			existing[low] = true
+		}
+	}
+}
+
+// parsePageLangFromAccept implements LANG-02 RFC 9110 Accept-Language negotiation:
+// case-insensitive zh*/en*/ja*, highest q-weight wins (ties keep earliest order),
+// q=0 entries are excluded, and wildcard '*' or malformed tags/weights are ignored.
+func parsePageLangFromAccept(header string) string {
+	bestLang := ""
+	bestQ := -1.0
+	for _, part := range strings.Split(header, ",") {
+		seg := strings.TrimSpace(part)
+		if seg == "" {
+			continue
+		}
+		fields := strings.Split(seg, ";")
+		tag := strings.TrimSpace(fields[0])
+		if tag == "" || tag == "*" || !acceptLangTagRe.MatchString(tag) {
+			continue
+		}
+		q := 1.0
+		malformed := false
+		for _, param := range fields[1:] {
+			p := strings.TrimSpace(param)
+			if p == "" {
+				continue
+			}
+			k, v, ok := strings.Cut(p, "=")
+			if !ok {
+				malformed = true
+				break
+			}
+			if strings.EqualFold(strings.TrimSpace(k), "q") {
+				qv := strings.TrimSpace(v)
+				if !acceptLangQRe.MatchString(qv) {
+					malformed = true
+					break
+				}
+				parsed, err := strconv.ParseFloat(qv, 64)
+				if err != nil || parsed < 0 || parsed > 1 {
+					malformed = true
+					break
+				}
+				q = parsed
+			}
+		}
+		if malformed || q <= 0 {
+			continue
+		}
+		if l := normalizePageLang(tag); l != "" && q > bestQ {
+			bestLang = l
+			bestQ = q
+		}
+	}
+	return bestLang
+}
+
+func detectedSiteLocale(acceptLang, fallbackLocale string) string {
+	toLocale := func(code string) string {
+		switch code {
+		case "ja":
+			return "ja"
+		case "en":
+			return "en"
+		case "zh":
+			return "zh-CN"
+		default:
+			return ""
+		}
+	}
+	if l := toLocale(parsePageLangFromAccept(acceptLang)); l != "" {
+		return l
+	}
+	if l := toLocale(normalizePageLang(fallbackLocale)); l != "" {
+		return l
+	}
+	return "zh-CN"
 }
 
 func (d *db) snapshotOperatorPublic() M {
@@ -441,6 +535,7 @@ func (d *db) currentEffectiveTermsVersion() int64 {
 }
 
 func (c *request) publicPages(rest string) any {
+	addVaryHeader(c.w.Header(), "Accept-Language", "Cookie")
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
 	if len(parts) == 1 {
 		return c.publicPage(parts[0])

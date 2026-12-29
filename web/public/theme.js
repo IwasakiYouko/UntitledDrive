@@ -15,6 +15,18 @@
     }
     return normLang(fallback) || 'zh-CN'
   }
+  function readGuestLangCookie() {
+    try {
+      var parts = document.cookie ? document.cookie.split(';') : []
+      for (var i = 0; i < parts.length; i++) {
+        var seg = parts[i].trim()
+        if (seg.indexOf('drive_lang=') === 0) {
+          return normLang(decodeURIComponent(seg.slice(11)))
+        }
+      }
+    } catch (e) {}
+    return ''
+  }
   function driveTheme(opts) {
     if (opts !== undefined) lastOpts = opts
     var cur = lastOpts
@@ -25,8 +37,9 @@
       mode = cur.user.mode || ''
       scheme = cur.user.scheme || ''
     } else {
+      lang = readGuestLangCookie()
       try {
-        lang = localStorage.getItem('drive.language') || ''
+        if (!lang) lang = localStorage.getItem('drive.language') || ''
         mode = localStorage.getItem('drive.mode') || ''
         scheme = localStorage.getItem('drive.scheme') || ''
       } catch (e) {}

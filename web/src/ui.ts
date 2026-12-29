@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {ApiError, api, base, id, patch, type Data, type Entry, type User} from './api'
+import {ApiError, api, base, id, patch, post, type Data, type Entry, type User} from './api'
 export const state:{user?:User;site:Data;refresh:()=>void}={site:{},refresh:()=>{}}
 export const lang=()=>document.documentElement.lang.slice(0,2)
 export const t=(s:string)=>{
@@ -640,12 +640,33 @@ const prefAria:Record<string,string>={
  scheme:'配色方案|Color scheme|配色',
  mode:'明暗模式|Appearance mode|表示モード'
 }
+function readGuestLangCookie():string{
+ try{
+  for(const part of (document.cookie||'').split(';')){
+   const seg=part.trim()
+   if(seg.startsWith('drive_lang=')){
+    const v=decodeURIComponent(seg.slice(11)).trim()
+    if(v==='zh-CN'||v==='zh')return 'zh'
+    if(v==='en'||v==='ja')return v
+   }
+  }
+ }catch{}
+ return ''
+}
 export function pref(k:string,fallback=''){
  if(state.user){
   const v=state.user.preferences?.[k]
-  return v!==undefined&&v!==''?String(v):fallback
+  const s=v!==undefined&&v!==''?String(v):fallback
+  return k==='language'&&s==='zh-CN'?'zh':s
  }
- try{return localStorage.getItem('drive.'+k)||fallback}catch{return fallback}
+ if(k==='language'){
+  const ck=readGuestLangCookie()
+  if(ck)return ck
+ }
+ try{
+  const stored=localStorage.getItem('drive.'+k)||fallback
+  return k==='language'&&stored==='zh-CN'?'zh':stored
+ }catch{return fallback}
 }
 export async function prefs(values:Data){
  if(state.user){
@@ -660,6 +681,16 @@ export async function prefs(values:Data){
    throw e
   }
   return
+ }
+ const prevLang='language' in values?pref('language','auto'):''
+ if('language' in values){
+  try{
+   await post('/site/language',{language:String(values.language||'auto')})
+  }catch(e){
+   try{localStorage.setItem('drive.language',prevLang||'auto')}catch{}
+   syncTheme()
+   throw e
+  }
  }
  try{
   for(const [k,v] of Object.entries(values))localStorage.setItem('drive.'+k,String(v))

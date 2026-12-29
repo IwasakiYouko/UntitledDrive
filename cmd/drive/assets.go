@@ -69,6 +69,57 @@ func validateTimezonePref(raw any) string {
 	return tz
 }
 
+const guestLangCookieName = "drive_lang"
+const guestLangCookieMaxAge = 365 * 24 * 3600
+
+func normalizeGuestLangCookieValue(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case "zh", "zh-CN":
+		return "zh-CN"
+	case "en":
+		return "en"
+	case "ja":
+		return "ja"
+	default:
+		return ""
+	}
+}
+
+func readGuestLangCookie(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	ck, err := r.Cookie(guestLangCookieName)
+	if err != nil {
+		return ""
+	}
+	return normalizeGuestLangCookieValue(ck.Value)
+}
+
+func setGuestLangCookie(w http.ResponseWriter, raw string) {
+	if w == nil {
+		return
+	}
+	norm := normalizeGuestLangCookieValue(raw)
+	if norm == "" {
+		http.SetCookie(w, &http.Cookie{
+			Name:     guestLangCookieName,
+			Value:    "",
+			Path:     "/",
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   -1,
+		})
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     guestLangCookieName,
+		Value:    norm,
+		Path:     "/",
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   guestLangCookieMaxAge,
+	})
+}
+
 func validateLanguagePref(raw any) string {
 	s, ok := raw.(string)
 	if !ok {
