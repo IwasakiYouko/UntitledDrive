@@ -7,7 +7,7 @@ import {
   h, div, row, card, btn, link, go, topErrorForm, input, select,
   field, img, title, hint, t, lang, state, toast, actionToast, fail, message, modal,
   ask, facts, date, size, footer, pref, prefs, labels,
-  save, remove, retry, closeText, empty, done, refresh,
+  save, remove, retry, closeText, empty, refresh,
   views, category, downloadText, lazyChunk, notifSync, isCursorId, cursorGreater, fileReasonPriority, imeEvent, trackIme, entryLocation, copyStrict, statusName, validateEntryName, type Action, type Child
 } from './ui'
 
@@ -471,11 +471,12 @@ async function trashPurge(xs:Entry[],ctx?:BatchMutationContext):Promise<(()=>voi
  notifySpaceAndFilesChanged()
  const l=lang()
  const anyModified=failed.some(f=>f?.code==='modified')
- const stale=Boolean(ctx?.signal.aborted)
+ const stale=Boolean(ctx?.signal.aborted||ctx?.isStaleView?.())
  if(!okIds.length){
   if(failed.length>1){
+   const msg=l==='en'?`${failed.length} item(s) failed to delete forever.`:l==='ja'?`${failed.length} 件の完全削除に失敗しました。`:`${failed.length} 项彻底删除失败。`
+   toast(msg,true)
    if(!stale)return ()=>showFileBatchFailures(purge,0,failed,names,ctx?.onFocusReturn)
-   toast(l==='en'?`${failed.length} item(s) failed to delete forever.`:l==='ja'?`${failed.length} 件の完全削除に失敗しました。`:`${failed.length} 项彻底删除失败。`,true)
    return null
   }
   const reason=anyModified
@@ -485,8 +486,8 @@ async function trashPurge(xs:Entry[],ctx?:BatchMutationContext):Promise<(()=>voi
   return null
  }
  if(failed.length){
-  if(!stale)return ()=>showFileBatchFailures(purge,okIds.length,failed,names,ctx?.onFocusReturn)
   toast(l==='en'?`Permanently deleted ${okIds.length} item(s), ${failed.length} failed.`:l==='ja'?`${okIds.length} 件を完全に削除、${failed.length} 件失敗しました。`:`已彻底删除 ${okIds.length} 项，另有 ${failed.length} 项失败。`,true)
+  if(!stale)return ()=>showFileBatchFailures(purge,okIds.length,failed,names,ctx?.onFocusReturn)
   return null
  }
  toast(xs.length===1
@@ -1025,25 +1026,40 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const clearDetails=()=>{abortDetailFetch();pendingPaneRetry=null;detailCache.clear()}
  const isReadOnlyDir=()=>home&&currentFolder?.permission==='read'
  const isSharedEntry=(y:Entry)=>Boolean((y.permission&&y.permission!=='owner')||y.shareRootId)
- const isSharedRoot=(y:Entry)=>Boolean(isSharedEntry(y)&&y.shareRootId&&y.id===y.shareRootId)
+ const isSharedRoot=(y:Entry)=>Boolean(isSharedEntry(y)&&((y.shareRootId&&y.id===y.shareRootId)||(page==='shared'&&Boolean(y.shareId))))
  const canModify=(y:Entry)=>y.permission!=='read'&&!(y.shareRootId&&y.id===y.shareRootId)
  const readonlyBanner=h('div','readonlyBar');readonlyBanner.hidden=true
  const sharedTrashLabel='回收站（我删除的）|Trash (deleted by me)|ゴミ箱（自分が削除）'
  const backToFolderLabel='返回文件夹|Back to folder|フォルダに戻る'
  const leaveShareLabel='退出共享|Leave share|共有から退出'
- const leaveShareConfirm=(folderName:string)=>lang()==='en'
-  ?`Leave shared folder "${folderName}"? You will lose access to it; the original folder and its files remain unaffected and the owner will be notified.`
-  :lang()==='ja'
-   ?`共有フォルダ「${folderName}」から退出しますか？アクセス権は失われますが、元のフォルダやファイルには影響せず、所有者に通知されます。`
-   :`确定退出共享文件夹「${folderName}」？退出后将无法再访问该文件夹，不影响原文件夹及其中内容，所有者将收到通知。`
- const leaveShare=async(folderId:string,shareId?:string)=>{
+ const shareRootNameFor=(cf:NonNullable<Listing['current']>)=>{
+  const rootId=cf.shareRootId||cf.id
+  return currentCrumbs.find(c=>c.id===rootId)?.name||currentCrumbs[0]?.name||cf.name
+ }
+ const leaveShareConfirm=(folderName:string,subfolderName?:string)=>{
+  const l=lang()
+  if(subfolderName){
+   return l==='en'
+    ?`Leave shared folder "${folderName}" (currently inside subfolder "${subfolderName}")? This removes that share (if another valid share path still covers this folder, access updates to the remaining share); the original folder and its files remain unaffected and the owner will be notified.`
+    :l==='ja'
+     ?`共有フォルダ「${folderName}」（現在サブフォルダ「${subfolderName}」を閲覧中）から退出しますか？この共有が解除されます（別の有効な共有経路が残る場合は残りの権限で継続アクセスします）。元のフォルダやファイルには影響せず、所有者に通知されます。`
+     :`确定退出共享文件夹「${folderName}」（当前位于子目录「${subfolderName}」）？退出后将取消该共享关系（若仍有其他有效共享路径，将自动同步为剩余路径与权限），不影响原文件夹及其中内容，所有者将收到通知。`
+  }
+  return l==='en'
+   ?`Leave shared folder "${folderName}"? This removes that share (if another valid share path still covers it, access follows the remaining share); the original folder and its files remain unaffected and the owner will be notified.`
+   :l==='ja'
+    ?`共有フォルダ「${folderName}」から退出しますか？この共有が解除されます（別の有効な共有経路が残る場合は残りの共有に従います）。元のフォルダやファイルには影響せず、所有者に通知されます。`
+    :`确定退出共享文件夹「${folderName}」？退出后将取消该共享关系（若仍有其他有效共享路径，将自动同步为剩余路径与权限），不影响原文件夹及其中内容，所有者将收到通知。`
+ }
+ let leavingCurrentShare=false
+ const leaveShare=async(folderId:string,shareId?:string,reqSignal?:AbortSignal)=>{
   let sid=shareId||''
   if(!sid){
-   const member=(await list('/shares')).find(v=>v.fileId===folderId&&v.userId===state.user?.id)
+   const member=(await list('/shares',reqSignal)).find(v=>v.fileId===folderId&&v.userId===state.user?.id)
    if(!member)throw Error(t('没有找到共享关系|Share not found|共有が見つかりません'))
    sid=String(member.id)
   }
-  await del('/shares/'+id(sid))
+  await api('/shares/'+id(sid),'DELETE',undefined,reqSignal)
   notifySpaceAndFilesChanged()
  }
  let searchIncomplete=false
@@ -1367,7 +1383,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  const danger=(s:string,k:string)=>btn(s,()=>{
   if(k==='delete')runConfirmedBatchAction(s,source,ctx=>trashMove(xs,ctx))
-  else if(k==='purge')runConfirmedBatchAction(s,source,ctx=>trashPurge(xs,ctx))
+  else if(k==='purge')runConfirmedBatchAction(s,`${source}\n${t('彻底删除后无法恢复。|Permanently deleted items cannot be recovered.|完全に削除した項目は元に戻せません。')}`,ctx=>trashPurge(xs,ctx))
   else ask(s,source,()=>act(k))
  },'danger')
  if(trash)return [btn(restore,()=>runConfirmedBatchAction(restore,source,ctx=>trashRestore(xs,ctx))),...(xs.every(y=>!y.permission||y.permission==='owner')?[danger(purge,'purge')]:[])]
@@ -1394,12 +1410,21 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const out=[dlActionBtn]
  if(one&&isSharedRoot(x)){
  if(x.permission==='write')out.push(btn(sharedTrashLabel,()=>go('trash/'+id(x.id))))
- out.push(btn(leaveShareLabel,()=>ask(leaveShareLabel,leaveShareConfirm(x.name),async()=>{
- const sid=detailCache.get(detailKey(x))?.detail?.shareId||x.shareId
- await leaveShare(x.id,sid)
- if(home&&parent===x.id)go('shared')
- else await refresh()
- }),'danger'))
+ out.push(btn(leaveShareLabel,()=>{
+  const ctx=makeMutCtx()
+  let navigatedAway=false
+  ask(leaveShareLabel,leaveShareConfirm(x.name),async()=>{
+   const sid=detailCache.get(detailKey(x))?.detail?.shareId||x.shareId
+   await leaveShare(x.id,sid,signal)
+   if(signal.aborted)return
+   const l=lang()
+   toast(l==='en'?`Left shared folder "${x.name}".`:l==='ja'?`共有フォルダ「${x.name}」から退出しました。`:`已退出共享文件夹「${x.name}」。`)
+   if(home&&parent===x.id){navigatedAway=true;go('shared')}
+   else ctx.onRefresh([x.id],true)
+  },()=>{
+   if(!navigatedAway&&!signal.aborted&&!ctx.isStaleView?.())focusAfterListAction()
+  })
+ },'danger'))
  }
  if(one&&more){
   const openBtn=btn('打开|Open|開く',()=>open(x),'',isUnavailFile(x)?unavailToast:'')
@@ -1731,10 +1756,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      scope:isRootDir?'root':'inherited',
      sharedAt:cf.sharedAt,
      shareNote:cf.shareNote,
-     onLeave:isRootDir&&cf.shareId?()=>ask(leaveShareLabel,leaveShareConfirm(cf.name),async()=>{
-      await leaveShare(cf.id,cf.shareId)
-      go('shared')
-     }):undefined
+     onLeave:cf.shareId?()=>leaveCurrentShare(cf):undefined
     })
     pane.replaceChildren(
      row(title(detail),closeBtn),
@@ -2544,12 +2566,21 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(newFolderBtn)toolbar.append(newFolderBtn)
  const clearTrashLabel='清空回收站|Empty trash|ゴミ箱を空にする'
  const clearTrashBtn=trash&&!parent?btn(clearTrashLabel,()=>{
+  const ownedItems=items.filter(y=>!y.permission||y.permission==='owner')
+  const ownedCount=ownedItems.length
   const hasShared=items.some(y=>Boolean(y.shareRootId)||(y.permission&&y.permission!=='owner'))
+  const l=lang()
   const detailMsg=hasShared
-   ?t('将彻底删除您本人回收站中的全部项目且不可恢复；您在他人共享文件夹中删除的项目不受影响。|This permanently deletes all items in your personal trash and cannot be undone. Items you deleted in others’ shared folders are not affected.|ご自身のゴミ箱内の項目をすべて完全に削除します（復元不可）。他人の共有フォルダ内で削除した項目には影響しません。')
-   :t(purge)
+   ?(l==='en'?`This permanently deletes all ${ownedCount} item(s) in your personal trash and cannot be undone. Items you deleted in others’ shared folders are not affected.`:l==='ja'?`ご自身のゴミ箱内の ${ownedCount} 件をすべて完全に削除します（元に戻せません）。他人の共有フォルダ内で削除した項目には影響しません。`:`将彻底删除您本人回收站中的全部 ${ownedCount} 个项目，此操作不可恢复；您在他人共享文件夹中删除的项目不受影响。`)
+   :(l==='en'?`This permanently deletes all ${ownedCount} item(s) in your trash and cannot be undone.`:l==='ja'?`ゴミ箱内の ${ownedCount} 件をすべて完全に削除します（元に戻せません）。`:`将彻底删除您本人回收站中的全部 ${ownedCount} 个项目，此操作不可恢复。`)
   const ctx=makeMutCtx()
-  ask(clearTrashLabel,detailMsg,async()=>{const ownedIds=items.filter(y=>!y.permission||y.permission==='owner').map(y=>y.id);await del('/trash');ctx.onRefresh(ownedIds,true);notifySpaceAndFilesChanged();toast(t(done))},focusAfterListAction)
+  ask(clearTrashLabel,detailMsg,async()=>{
+   const ownedIds=ownedItems.map(y=>y.id)
+   await del('/trash')
+   ctx.onRefresh(ownedIds,true)
+   notifySpaceAndFilesChanged()
+   toast(t(hasShared?'已清空您本人的回收站；您在他人共享文件夹中删除的项目未受影响。|Emptied your personal trash. Items you deleted in others’ shared folders were not affected.|ご自身のゴミ箱を空にしました（他人の共有フォルダ内で削除した項目は対象外です）。':'已清空回收站。|Trash emptied.|ゴミ箱を空にしました。'))
+  },()=>{if(!signal.aborted&&!ctx.isStaleView?.())focusAfterListAction()})
  },'danger'):null
  if(clearTrashBtn){clearTrashBtn.hidden=true;toolbar.append(clearTrashBtn)}
  const syncFolderChrome=(nextItems:Entry[])=>{
@@ -2596,12 +2627,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     const trashRoot=currentFolder.shareRootId||currentFolder.id
     barBtns.push(btn(sharedTrashLabel,()=>go('trash/'+id(trashRoot)),'outline'))
    }
-   if(currentFolder.id===currentFolder.shareRootId&&currentFolder.shareId){
+   if(currentFolder.shareId){
     const cf=currentFolder
-    barBtns.push(btn(leaveShareLabel,()=>ask(leaveShareLabel,leaveShareConfirm(cf.name),async()=>{
-     await leaveShare(cf.id,cf.shareId)
-     go('shared')
-    }),'outline'))
+    barBtns.push(btn(leaveShareLabel,()=>leaveCurrentShare(cf),'outline'))
    }
    const barInfo=h('div','stack shareBannerInfo',h('span','wrap',barMsg))
    if(typeof currentFolder.shareNote==='string'&&currentFolder.shareNote.trim()){
@@ -2618,13 +2646,49 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(newFolderBtn){newFolderBtn.hidden=isReadOnlyDir();newFolderBtn.disabled=isReadOnlyDir()}
   emitFolderState()
  }
- const applyListing=async(r:Listing,preserve:boolean,reqSignal?:AbortSignal,expectedGen?:number,refreshedFilterTail?:{extra:Entry[];hasMore:boolean;cursor:string;checked:boolean;err:string})=>{
+ const renderBreadcrumbs=(crumbs?:Entry[],fallbackName='')=>{
+  const inSharedDir=home&&Boolean(currentFolder?.shareRootId)
+  if(trash&&parent&&currentFolder){
+   const sharedTrash=Boolean(currentFolder.shareRootId)
+   crumb.replaceChildren(link(sharedTrash?views.shared:views.files,sharedTrash?'shared':'files'))
+   for(const c of crumbs||[])if(c.id)crumb.append('›',link(c.name,'files/'+id(c.id)))
+   crumb.append('›',h('strong','',t(labels.trash)))
+  }else{
+   crumb.replaceChildren(link(inSharedDir?views.shared:root,inSharedDir?'shared':home?'files':arg?(page+'/'+id(arg)+(activeParent?'/'+id(activeParent):'')):page))
+   for(const c of crumbs||[])if(c.id)crumb.append('›',link(c.name,'files/'+id(c.id)))
+   if(fallbackName)crumb.append('›',h('strong','',fallbackName))
+   if(search)crumb.append('›',h('strong','',arg))
+  }
+ }
+ const announceShareTransition=(prevFolder:Listing['current'],nextFolder:Listing['current'])=>{
+  if(!prevFolder||!nextFolder||prevFolder.id!==nextFolder.id)return
+  const permChanged=(prevFolder.permission||'')!==(nextFolder.permission||'')
+  const rootChanged=(prevFolder.shareRootId||'')!==(nextFolder.shareRootId||'')
+  if(!permChanged&&!rootChanged)return
+  let msg=''
+  if(rootChanged&&nextFolder.shareRootId){
+   msg=nextFolder.permission==='read'
+    ?t('原共享路径已变更或结束；当前目录仍通过其他有效共享路径访问，已同步更新路径并将权限切换为只读。|The previous share path changed or ended. This folder remains accessible through another active share; path updated and permissions are now read-only.|以前の共有経路が変更または終了しました。別の有効な共有経路でアクセス継続中（経路を更新し読み取り専用へ変更）。')
+    :t('原共享路径已变更或结束；当前目录仍通过其他有效共享路径访问，已同步更新路径与权限。|The previous share path changed or ended. This folder remains accessible through another active share; path and permissions have been updated.|以前の共有経路が変更または終了しました。別の有効な共有経路でアクセス継続中（経路と権限を更新済み）。')
+  }else if(permChanged){
+   if(nextFolder.permission==='read'){
+    msg=t('当前共享文件夹权限已变为只读，新建、上传、编辑与删除操作已停用。|This shared folder is now read-only; creating, uploading, editing, and deleting have been disabled.|この共有フォルダは読み取り専用に変更されました。作成・アップロード・編集・削除は無効になりました。')
+   }else if(nextFolder.permission==='write'){
+    msg=t('当前共享文件夹权限已更新为读写。|This shared folder now grants read & write access.|この共有フォルダの権限が読み書き可能に更新されました。')
+   }
+  }
+  if(!msg)return
+  toast(msg,nextFolder.permission==='read')
+  announce(msg)
+ }
+ const applyListing=async(r:Listing,preserve:boolean,reqSignal?:AbortSignal,expectedGen?:number,refreshedFilterTail?:{extra:Entry[];hasMore:boolean;cursor:string;checked:boolean;err:string},opts?:{suppressShareNotice?:boolean})=>{
   let fallbackName=''
   if(home&&parent&&!r.breadcrumbs?.some(x=>x.id===parent)){
    fallbackName=String((await api(filePath(parent),'GET',undefined,reqSignal)).name||'')
    if(reqSignal?.aborted||signal.aborted||(expectedGen!==undefined&&expectedGen!==listGen))return false
   }
   if(reqSignal?.aborted||signal.aborted||(expectedGen!==undefined&&expectedGen!==listGen))return false
+  const prevFolder=currentFolder
   currentFolder=r.current
   currentCrumbs=r.breadcrumbs||[]
   hideStaleNotice()
@@ -2693,19 +2757,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    incompleteBanner.hidden=true
    incompleteBanner.replaceChildren()
   }
-  const inSharedDir=home&&Boolean(currentFolder?.shareRootId)
-  if(trash&&parent&&currentFolder){
-   const sharedTrash=Boolean(currentFolder.shareRootId)
-   crumb.replaceChildren(link(sharedTrash?views.shared:views.files,sharedTrash?'shared':'files'))
-   for(const c of r.breadcrumbs||[])if(c.id)crumb.append('›',link(c.name,'files/'+id(c.id)))
-   crumb.append('›',h('strong','',t(labels.trash)))
-  }else{
-   crumb.replaceChildren(link(inSharedDir?views.shared:root,inSharedDir?'shared':home?'files':arg?(page+'/'+id(arg)+(activeParent?'/'+id(activeParent):'')):page))
-   for(const c of r.breadcrumbs||[])if(c.id)crumb.append('›',link(c.name,'files/'+id(c.id)))
-   if(fallbackName)crumb.append('›',h('strong','',fallbackName))
-   if(search)crumb.append('›',h('strong','',arg))
-  }
+  renderBreadcrumbs(r.breadcrumbs,fallbackName)
   apply(preserve)
+  if(preserve&&!opts?.suppressShareNotice)announceShareTransition(prevFolder,currentFolder)
   return true
  }
  const flushAckEntries=(entries:RefreshAckEntry[],ok:boolean,appliedCursor='')=>{for(const a of entries){try{a.fn(ok,appliedCursor||undefined)}catch{}}}
@@ -2964,7 +3018,14 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }catch(e){
    if(signal.aborted||ctrl.signal.aborted||gen!==listGen)return
    if(e instanceof DOMException&&e.name==='AbortError')return
-   const navFallback=trash&&parent&&e instanceof ApiError&&(e.status===403||e.status===404)?[btn(views.shared,()=>go('shared'),'outline'),btn(labels.trash,()=>go('trash'),'outline')]:[]
+   const accessDenied=e instanceof ApiError&&(e.status===403||e.status===404)
+   if(home&&parent&&accessDenied){
+    currentFolder=undefined
+    window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:false}}))
+   }
+   const navFallback=parent&&accessDenied
+    ?(trash?[btn(views.shared,()=>go('shared'),'outline'),btn(labels.trash,()=>go('trash'),'outline')]:home?[btn(views.shared,()=>go('shared'),'outline'),btn(views.files,()=>go('files'),'outline')]:[])
+    :[]
    const errEl=h('div','error',message(e));errEl.role='alert'
    const retryBtn=btn(retry,()=>void fetchFiles(true))
    if(search)area.replaceChildren(toolbar,errEl,row(retryBtn,...navFallback))
@@ -2991,7 +3052,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  fetchFilesFn=fetchFiles
  const runSilentRefresh=async(req:PendingRefresh)=>{
   if(signal.aborted){flushAckEntries(req.acks,false);return}
-  if(initialLoading||refreshInFlight){
+  if(initialLoading||refreshInFlight||leavingCurrentShare){
    mergePendingRefresh({reason:req.reason,resync:req.resync,targetCursor:req.targetCursor,opaque:req.hasOpaque})
    for(const a of req.acks)pendingRefresh?.acks.push(a)
    return
@@ -3051,10 +3112,33 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     }
    }
    if(wouldLoseDeepState){
+    const prevFolder=currentFolder
     const prevRO=isReadOnlyDir()
+    const prevRoot=currentFolder?.shareRootId||''
+    const activeDeep=document.activeElement instanceof HTMLElement?document.activeElement:null
+    const deepFocusBanner=Boolean(activeDeep&&readonlyBanner.contains(activeDeep))
+    const deepBannerLabel=deepFocusBanner?(activeDeep?.textContent||''):''
+    const deepFocusNewFolder=Boolean(newFolderBtn&&activeDeep===newFolderBtn)
+    const deepFocusCrumb=Boolean(activeDeep&&crumb.contains(activeDeep))
+    const deepCrumbHref=deepFocusCrumb?(activeDeep?.getAttribute('href')||''):''
     currentFolder=firstPage.current
     currentCrumbs=firstPage.breadcrumbs||[]
     syncFolderChrome(items)
+    renderBreadcrumbs(firstPage.breadcrumbs)
+    const shareChanged=prevRO!==isReadOnlyDir()||prevRoot!==(currentFolder?.shareRootId||'')
+    if(shareChanged&&currentFolder){
+     const nextPerm=currentFolder.permission
+     const nextRoot=currentFolder.shareRootId
+     for(const it of items){
+      if(nextPerm)it.permission=nextPerm
+      if(nextRoot)it.shareRootId=nextRoot
+     }
+     for(const it of filterExtra){
+      if(nextPerm)it.permission=nextPerm
+      if(nextRoot)it.shareRootId=nextRoot
+     }
+     clearDetails()
+    }
     const noticeMsg=loadedPages>SILENT_REFRESH_MAX_PAGES
      ?'当前目录有新变动；您已加载超过 50 页且正位于较深位置或已选较深项目，为保留当前位置与选择，暂未自动截断刷新。|This folder has new changes. More than 50 pages are loaded and your position or selection is beyond page 50, so automatic refresh was paused to keep your place.|このフォルダに新しい変更があります。50ページ超を読み込み中で深い位置を閲覧・選択中のため、位置と選択を保持するよう自動更新を一時停止しました。'
      :'当前目录有新变动；当前筛选已加载大量后续匹配且正位于较深位置或已选较深项目，为保留当前位置与选择，暂未自动截断刷新。|This folder has new changes. Many filtered matches are loaded and your position or selection is deep in the list, so automatic refresh was paused to keep your place.|このフォルダに新しい変更があります。絞り込み結果の深い位置を閲覧・選択中のため、位置と選択を保持するよう自動更新を一時停止しました。'
@@ -3071,11 +3155,23 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      const delta=table.offsetTop-prevTop
      if(delta)area.scrollTop=Math.max(0,area.scrollTop+delta)
     }
-    if(prevRO!==isReadOnlyDir()){
+    if(shareChanged){
      const st=area.scrollTop,sl=area.scrollLeft
      draw()
      area.scrollTop=st;area.scrollLeft=sl
      renderVirtualRows(true)
+     announceShareTransition(prevFolder,currentFolder)
+     if(!document.querySelector('dialog')){
+      if(deepFocusNewFolder&&(!newFolderBtn||newFolderBtn.hidden||newFolderBtn.disabled)){
+       ;(crumb.querySelector<HTMLElement>('a')||filter)?.focus({preventScroll:true})
+      }else if(deepFocusBanner){
+       const m=deepBannerLabel?Array.from(readonlyBanner.querySelectorAll<HTMLElement>('button:not(:disabled)')).find(b=>b.textContent===deepBannerLabel):null
+       ;(m||readonlyBanner.querySelector<HTMLElement>('button:not(:disabled)')||crumb.querySelector<HTMLElement>('a')||filter)?.focus({preventScroll:true})
+      }else if(deepFocusCrumb){
+       const m=deepCrumbHref?Array.from(crumb.querySelectorAll<HTMLElement>('a')).find(a=>a.getAttribute('href')===deepCrumbHref):null
+       ;(m||crumb.querySelector<HTMLElement>('a')||filter)?.focus({preventScroll:true})
+      }
+     }
     }
     // Deliberately do NOT advance change cursor: items were NOT refreshed, so unprocessed cursor must not be skipped.
     pausedDeep=true
@@ -3152,6 +3248,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const paneLabel=focusInPane?(activeEl?.textContent||''):''
    const focusInCrumb=Boolean(activeEl&&crumb.contains(activeEl))
    const crumbHref=focusInCrumb?(activeEl?.getAttribute('href')||''):''
+   const focusInBanner=Boolean(activeEl&&readonlyBanner.contains(activeEl))
+   const bannerBtnLabel=focusInBanner?(activeEl?.textContent||''):''
+   const focusOnNewFolder=Boolean(newFolderBtn&&activeEl===newFolderBtn)
    const applied=await applyListing(r,true,ctrl.signal,gen,filterText===reqFilterForTail?refreshedFilterTail:undefined)
    if(!applied||signal.aborted||ctrl.signal.aborted||gen!==listGen||!table.isConnected)return
    area.scrollTop=scrollTop
@@ -3206,6 +3305,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      }else if(filter.isConnected){
       filter.focus({preventScroll:true})
      }
+    }else if(focusOnNewFolder){
+     if(newFolderBtn&&newFolderBtn.isConnected&&!newFolderBtn.hidden&&!newFolderBtn.disabled){
+      if(document.activeElement!==newFolderBtn)newFolderBtn.focus({preventScroll:true})
+     }else{
+      ;(crumb.querySelector<HTMLElement>('a')||filter)?.focus({preventScroll:true})
+     }
+    }else if(focusInBanner){
+     const match=bannerBtnLabel?Array.from(readonlyBanner.querySelectorAll<HTMLElement>('button:not(:disabled)')).find(b=>b.textContent===bannerBtnLabel):null
+     ;(match||readonlyBanner.querySelector<HTMLElement>('button:not(:disabled)')||crumb.querySelector<HTMLElement>('a')||filter)?.focus({preventScroll:true})
     }else if(focusInCrumb){
      const match=crumbHref?Array.from(crumb.querySelectorAll<HTMLElement>('a')).find(a=>a.getAttribute('href')===crumbHref):null
      const nextCrumb=match||crumb.querySelector<HTMLElement>('a')
@@ -3260,7 +3368,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     flushAckEntries(req.acks,true)
     const wasShared=Boolean(currentFolder?.shareRootId)||req.reason==='revoke'
     toast(t(wasShared?'此共享文件夹的访问权限已被取消或已不可访问|Access to this shared folder was revoked or it is no longer available|この共有フォルダへのアクセス権が取り消されたか、利用できなくなりました':'当前文件夹已不存在或已不可访问|This folder is no longer available|このフォルダは存在しないか、利用できなくなりました'),true)
-    go(wasShared?'shared':'files')
+    go(wasShared?'shared':trash?'trash':'files')
     return
    }
    if(!(e instanceof ApiError&&e.status===401))transientErr=true
@@ -3297,8 +3405,56 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }
   }
  }
+ function leaveCurrentShare(cf:NonNullable<Listing['current']>){
+  const rootId=cf.shareRootId||cf.id
+  const rootName=shareRootNameFor(cf)
+  const subName=cf.id!==rootId?cf.name:undefined
+  let navigatedAway=false
+  ask(leaveShareLabel,leaveShareConfirm(rootName,subName),async()=>{
+   leavingCurrentShare=true
+   cancelRefreshTimers()
+   refreshCtrl?.abort();refreshCtrl=null;refreshInFlight=false
+   loadMoreCtrl?.abort();loadMoreCtrl=null;loadingMore=false
+   try{
+    await leaveShare(rootId,cf.shareId,signal)
+    if(signal.aborted)return
+    const l=lang()
+    try{
+     const probe=await files(parent,folderParams(),signal)
+     if(signal.aborted)return
+     const gen=++listGen
+     const applied=await applyListing(probe,true,signal,gen,undefined,{suppressShareNotice:true})
+     if(!applied||signal.aborted||gen!==listGen)return
+     renderVirtualRows(true)
+     renderPager()
+     if(state.user?.id&&probe.changeCursor!=null)notifSync.noteListingCursor(state.user.id,probe.changeCursor,false)
+     const stillRO=probe.current?.permission==='read'
+     const msg=stillRO
+      ?(l==='en'?`Left share "${rootName}". This folder remains accessible through another active share (Read-only); path and permissions have been updated.`:l==='ja'?`「${rootName}」の共有から退出しました。別の有効な共有経路により閲覧のみ継続できます（経路と権限を更新済み）。`:`已退出「${rootName}」的共享；当前目录仍通过其他有效共享路径可访问（只读），已同步更新路径与操作权限。`)
+      :(l==='en'?`Left share "${rootName}". This folder remains accessible through another active share; path and permissions have been updated.`:l==='ja'?`「${rootName}」の共有から退出しました。別の有効な共有経路で引き続きアクセスできます（経路と権限を更新済み）。`:`已退出「${rootName}」的共享；当前目录仍通过其他有效共享路径可访问，已同步更新路径与操作权限。`)
+     toast(msg)
+     announce(msg)
+    }catch(err){
+     if(signal.aborted||(err instanceof DOMException&&err.name==='AbortError'))return
+     const msg=l==='en'?`Left shared folder "${rootName}".`:l==='ja'?`共有フォルダ「${rootName}」から退出しました。`:`已退出共享文件夹「${rootName}」。`
+     toast(msg)
+     navigatedAway=true
+     go('shared')
+    }
+   }finally{
+    leavingCurrentShare=false
+    if(!navigatedAway&&!signal.aborted&&pendingRefresh)queueMicrotask(()=>drainPendingIfReady(false))
+   }
+  },()=>{
+   if(navigatedAway||signal.aborted||document.querySelector('dialog[open]'))return
+   const active=document.activeElement
+   if(!active||active===document.body||!active.isConnected){
+    ;(crumb.querySelector<HTMLElement>('a')||filter)?.focus({preventScroll:true})
+   }
+  })
+ }
  function drainPendingIfReady(immediate=false){
-  if(signal.aborted||initialLoading||refreshInFlight||!pendingRefresh)return
+  if(signal.aborted||initialLoading||refreshInFlight||leavingCurrentShare||!pendingRefresh)return
   if(!mountedOnce||!table.isConnected){
    void fetchFiles()
    return
