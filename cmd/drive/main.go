@@ -403,6 +403,12 @@ var slots = make(chan struct{}, 16)
 
 func publicOrigin() string { return fallback(os.Getenv("DRIVE_ORIGIN"), origin) }
 func serve(w http.ResponseWriter, r *http.Request) {
+	reqStart := time.Now()
+	mw := &metricsResponseWriter{ResponseWriter: w}
+	w = mw
+	defer func() {
+		recordHTTPMetric(r.URL.Path, mw.status, time.Since(reqStart))
+	}()
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -453,6 +459,10 @@ func serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 		serveHealthEndpoint(w, r)
+		return
+	}
+	if r.URL.Path == "/metrics" {
+		serveMetricsEndpoint(w, r)
 		return
 	}
 	if r.URL.Path == "/api/upload/tus" || strings.HasPrefix(r.URL.Path, "/api/upload/tus/") {
