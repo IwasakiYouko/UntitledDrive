@@ -95,7 +95,7 @@ func TestPublicRegistrationDomainWhitelistAndApprovalFlow(t *testing.T) {
 	}
 	// Pending account password login returns 403 account_pending without issuing cookie.
 	loginPend := callDrive("POST", "/api/v1/login", "", jsonPayload(M{"username": "pendcorp", "password": "ValidRegPwd!2026"}), jsonHdr)
-	if loginPend.Code != 403 || decodeJSON(t, loginPend).s("code") != "account_pending" || cookieVal(loginPend, "drive") != "" {
+	if loginPend.Code != 403 || decodeJSON(t, loginPend).s("code") != "account_pending" || extractDriveCookie(loginPend) != "" {
 		t.Fatalf("pending login expected 403 account_pending without cookie, got %d %s", loginPend.Code, loginPend.Body.String())
 	}
 
@@ -118,7 +118,7 @@ func TestPublicRegistrationDomainWhitelistAndApprovalFlow(t *testing.T) {
 	}
 	// Now approved user can log in normally.
 	loginActive := callDrive("POST", "/api/v1/login", "", jsonPayload(M{"username": "pendcorp", "password": "ValidRegPwd!2026"}), jsonHdr)
-	if loginActive.Code != 200 || cookieVal(loginActive, "drive") == "" {
+	if loginActive.Code != 200 || extractDriveCookie(loginActive) == "" {
 		t.Fatalf("approved user login expected 200 with cookie, got %d %s", loginActive.Code, loginActive.Body.String())
 	}
 

@@ -27,6 +27,10 @@ func TestEmailUniquenessAdminEditAndRecoveryResetLink(t *testing.T) {
 	d.rows("insert into identities(provider,subject,uid) values('oauth2','sub-lost-1','u-em-lost')")
 	lostOAuthTok := id()
 	d.rows("insert into sessions(id,digest,uid,agent,method,expires) values('s-lost-oa',$1,'u-em-lost','test','oauth2',now()+interval '7 days')", digest(lostOAuthTok))
+	lostOAuthCookie := seal(lostOAuthTok)
+	if r := callDrive("GET", "/api/v1/me", lostOAuthCookie, nil, nil); r.Code != 200 {
+		t.Fatalf("lost oauth session must be active before unbind, got %d", r.Code)
+	}
 
 	// 1. ACC-06 & ACC-12: Self-service email send/verify rejects another user's email (even unverified!) with 409 email_unavailable.
 	seedSceneProof(d, "email", "em-dup-send")
@@ -84,7 +88,7 @@ func TestEmailUniquenessAdminEditAndRecoveryResetLink(t *testing.T) {
 	if d.one("select provider from identities where uid='u-em-lost' and provider='oauth2'") != nil {
 		t.Fatal("lost oauth2 identity must be removed")
 	}
-	if r := callDrive("GET", "/api/v1/me", lostOAuthTok, nil, nil); r.Code != 401 {
+	if r := callDrive("GET", "/api/v1/me", lostOAuthCookie, nil, nil); r.Code != 401 {
 		t.Fatalf("session tied to unbound oauth2 identity must be detached, got %d", r.Code)
 	}
 	// Complete password setup via the issued 15-min token and sign in with email + password.
