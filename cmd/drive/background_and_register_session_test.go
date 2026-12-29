@@ -127,7 +127,7 @@ func TestLoginBackgroundStrictValidationAndRegisterSessionAutoLogin(t *testing.T
 	newCookie := ""
 	for _, sc := range regRec.Result().Cookies() {
 		if sc.Name == "drive" && sc.Value != "" {
-			newCookie = "drive=" + sc.Value
+			newCookie = sc.Value
 		}
 	}
 	if newCookie == "" {

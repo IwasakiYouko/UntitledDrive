@@ -65,12 +65,25 @@ func TestPublicShareExpired410Missing404AndUnlockPersistence(t *testing.T) {
 	if linkCookie == "" {
 		t.Fatal("unlock did not set link session cookie")
 	}
+	linkHeaders := map[string]string{"Cookie": linkCookie}
 	for _, slug := range []string{"privacy", "terms", "about"} {
-		if pRec := callDrive("GET", "/api/v1/pages/"+slug, linkCookie, nil, nil); pRec.Code != 200 {
+		pRec := callDrive("GET", "/api/v1/pages/"+slug, "", nil, linkHeaders)
+		if pRec.Code != 200 {
 			t.Fatalf("guest legal page %s expected 200, got %d %s", slug, pRec.Code, pRec.Body.String())
 		}
+		for _, sc := range pRec.Result().Cookies() {
+			if sc.Name == "link" {
+				t.Fatalf("guest legal page %s unexpectedly modified link cookie: %+v", slug, sc)
+			}
+		}
 	}
-	if backRec := callDrive("GET", "/api/v1/public/"+pwTok, linkCookie, nil, nil); backRec.Code != 200 {
+	backRec := callDrive("GET", "/api/v1/public/"+pwTok, "", nil, linkHeaders)
+	if backRec.Code != 200 {
 		t.Fatalf("returning to unlocked share after viewing legal pages expected 200, got %d %s", backRec.Code, backRec.Body.String())
+	}
+	backJSON := decodeJSON(t, backRec)
+	fileObj, _ := backJSON["file"].(map[string]any)
+	if fileObj == nil || fileObj["name"] != "guide.txt" {
+		t.Fatalf("returning to unlocked share expected file guide.txt, got %v", backJSON)
 	}
 }
