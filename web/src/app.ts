@@ -411,6 +411,7 @@ export function mount(root:HTMLElement){
  if(page==='login'&&arg==='code')page='code'
  if(page==='d'){location.replace(base+'/d/'+id(arg));return}
  if(page==='s'||page==='public'){
+ try{if(arg)sessionStorage.setItem('drive.publicReturn','s/'+id(arg))}catch{}
  const shell=card()
  const render=()=>{const ab=announcementBanner();shell.replaceChildren(logo(),appearance(),...(ab?[ab]:[]),lazyMount(async ()=>(await lazyChunk(()=>import('./media'))).publicView(arg),signal),footer())}
  root.replaceChildren(h('main','center',shell))
@@ -418,6 +419,11 @@ export function mount(root:HTMLElement){
  return
  }
  if(Object.hasOwn(pages,page)){
+ let publicReturn=''
+ try{
+  const rawPubRet=sessionStorage.getItem('drive.publicReturn')||''
+  if(/^s\/[A-Za-z0-9._~%-]+$/.test(rawPubRet))publicReturn=rawPubRet
+ }catch{}
  const text=div(),shellCard=card(),bar=row()
  let readLang:PageLang=normalizeLangCode(lang())
  let pageData:Data|null=null,unavailable=false
@@ -442,7 +448,9 @@ export function mount(root:HTMLElement){
  const readLangBar=h('div','row legalLangBar',h('small','muted',t('页内阅读语言（仅影响本页，不改界面语言）：|Reading language (this page only): |このページの表示言語（UI設定は変更しません）：')),langBtns.zh,langBtns.en,langBtns.ja)
  const mountShell=()=>{
   bar.replaceChildren(logo(),appearance())
-  shellCard.replaceChildren(bar,readLangBar,text,link(back,state.user?'files':'login','outline'),footer())
+  const backTarget=publicReturn||(state.user?'files':'login')
+  const backLabel=publicReturn?'返回分享页|Back to share|共有ページに戻る':back
+  shellCard.replaceChildren(bar,readLangBar,text,link(backLabel,backTarget,'outline'),footer())
  }
  root.replaceChildren(h('main','center',shellCard))
  mountShell()
@@ -469,6 +477,7 @@ export function mount(root:HTMLElement){
  return
  }
  if(!ready){
+ try{sessionStorage.removeItem('drive.publicReturn')}catch{}
  const pending=div();root.replaceChildren(pending);void load(pending,async()=>{
  const [site,me]=await Promise.all([api('/setup'),api<User>('/me').catch(e=>{if(e.status===401)return undefined;throw e})])
  if(signal.aborted)return []
@@ -491,6 +500,7 @@ export function mount(root:HTMLElement){
  document.title=brand()
  colors()
  syncBrandIcons()
+ try{sessionStorage.removeItem('drive.publicReturn')}catch{}
  if(setupMod?.hasSetupCompletion()){
   if(!rawHash||page==='setup'){root.replaceChildren(setupMod.setup('',signal));return}
   setupMod.clearSetupCompletion()

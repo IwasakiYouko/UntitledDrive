@@ -709,25 +709,53 @@ function notificationsView(user:User,signal?:AbortSignal){
    listHost.replaceChildren(card(
     hint(filter==='unread'
      ?'当前没有未读通知。|You have no unread notifications.|未読の通知はありません。'
-     :'暂无站内通知。系统公告或站点页面发布通知后会显示在这里。|No notifications yet. Site announcements and page updates will appear here.|通知はまだありません。サイト更新や重要なお知らせがここに表示されます。'),
+     :'暂无站内通知。站内共享、分享提醒、账号安全或管理事件发生后会显示在这里（网站公告显示在页面顶部，不进入通知中心）。|No notifications yet. In-site sharing, link alerts, account security, and admin events will appear here (site announcements appear in the top banner, not here).|通知はまだありません。共有・リンク通知・セキュリティ・管理イベントがここに表示されます（サイトお知らせは上部バナーに表示され、ここには入りません）。'),
     filter==='unread'?row(btn('查看全部通知|View all notifications|すべての通知を表示',()=>{filter='all';void fetchPage(false)},'outline')):null
    ))
    return
   }
+  const classifyNotif=(msg:string):{icon:string;label:string;route?:string;action?:string}=>{
+   const headLine=msg.split('\n')[0]||msg
+   if(/退出共享/.test(headLine)){
+    return {icon:'↩',label:'退出共享|Left share|共有から退出',route:'links',action:'查看共享管理|Manage shares|共有管理を開く'}
+   }
+   if(/共享了文件夹|共享文件夹/.test(headLine)){
+    return {icon:'⇄',label:'站内共享|In-site share|サイト内共有',route:'shared',action:'前往与我共享|Open Shared|共有フォルダを開く'}
+   }
+   if(/密码连续输错|暂时锁定.*分钟/.test(headLine)){
+    return {icon:'🔒',label:'分享锁定|Share locked|共有ロック',route:'links',action:'前往我的分享|Open My Links|共有リンクを開く'}
+   }
+   if(/我的分享|分享链接/.test(headLine)){
+    return {icon:'🔗',label:'分享提醒|Share link|共有リンク',route:'links',action:'前往我的分享|Open My Links|共有リンクを開く'}
+   }
+   if(/等待审核|注册申请/.test(headLine)){
+    const canReview=user.role==='admin'||user.role==='superadmin'
+    return {icon:'👤',label:'注册审核|Registration|登録審査',...(canReview?{route:'admin/users',action:'前往用户审核|Review users|ユーザー審査へ'}:{})}
+   }
+   if(/存储与灾备|备份|灾备|快照|存储池|对账/.test(headLine)){
+    return {icon:'⚠',label:'存储与灾备|Storage & recovery|ストレージと復旧',...(user.role==='superadmin'?{route:'admin/storage',action:'前往存储与灾备|Open storage & recovery|ストレージと復旧へ'}:{})}
+   }
+   if(/导入|迁移任务|复制任务/.test(headLine)){
+    return {icon:'📦',label:'后台任务|Background job|バックグラウンドタスク',...(user.role==='superadmin'?{route:'admin/jobs',action:'前往后台任务|Open Jobs|タスクを開く'}:{})}
+   }
+   if(/默认正文|站点页面|服务条款|隐私政策/.test(headLine)){
+    return {icon:'📄',label:'站点页面|Site pages|サイトページ',...(user.role==='superadmin'?{route:'admin/pages',action:'前往站点页面查看差异|Inspect in Site pages|サイトページで差分確認'}:{})}
+   }
+   if(/新设备登录|密码|二次验证|恢复码|邮箱|下线|授权已撤销|登录失败|删除计划|协议访问规则/.test(headLine)){
+    return {icon:'🛡',label:'账号安全|Account security|セキュリティ',route:'settings',action:'前往个人设置|Open Settings|個人設定を開く'}
+   }
+   return {icon:'🔔',label:'系统通知|System notice|通知'}
+  }
   const nodes:Child[]=items.map(r=>{
    const isRead=!!r.read
    const itemId=String(r.id||'')
-   const tag=h('span','stateTag'+(isRead?' unknown':''),t(isRead?'✓ 已读|✓ Read|✓ 既読':'● 未读|● Unread|● 未読'))
-   const head=row(tag,h('small','muted',date(String(r.createdAt||''))))
    const msgText=String(r.message||'')
-   const msgHead=msgText.split('\n')[0]||''
+   const cls=classifyNotif(msgText)
+   const typeTag=h('span','stateTag unknown notifTypeTag',`${cls.icon} ${t(cls.label)}`)
+   const tag=h('span','stateTag'+(isRead?' unknown':''),t(isRead?'✓ 已读|✓ Read|✓ 既読':'● 未读|● Unread|● 未読'))
+   const head=row(typeTag,tag,h('small','muted',date(String(r.createdAt||''))))
    const body=h('p','wrap',msgText)
-   let gotoBtn:HTMLButtonElement|null=null
-   if(/我的分享|分享链接/.test(msgHead))gotoBtn=btn('前往我的分享|Open My Links|共有リンクを開く',()=>go('links'),'outline')
-   else if(/共享了文件夹|共享文件夹/.test(msgHead))gotoBtn=btn('前往与我共享|Open Shared|共有フォルダを開く',()=>go('shared'),'outline')
-   else if(/等待审核/.test(msgHead)&&(user.role==='admin'||user.role==='superadmin'))gotoBtn=btn('前往用户审核|Review users|ユーザー審査へ',()=>go('admin/users'),'outline')
-   else if(/默认正文|站点页面/.test(msgHead)&&user.role==='superadmin')gotoBtn=btn('前往站点页面查看差异|Inspect in Site pages|サイトページで差分確認',()=>go('admin/pages'),'outline')
-   else if(/存储与灾备|备份/.test(msgHead)&&user.role==='superadmin')gotoBtn=btn('前往存储与灾备|Open storage & recovery|ストレージと復旧へ',()=>go('admin/storage'),'outline')
+   const gotoBtn=cls.route&&cls.action?btn(cls.action,()=>go(cls.route!),'outline'):null
    const markBtn=!isRead&&itemId?btn('标为已读|Mark read|既読にする',async()=>{
     const res=await patch('/notifications/'+id(itemId),{read:true})
     if(signal?.aborted||state.user?.id!==uid)return

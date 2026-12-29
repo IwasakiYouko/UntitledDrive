@@ -2239,6 +2239,29 @@ export function publicView(token:string){
     },itemField('password','password','',true)))
     return
    }
+   if(e instanceof ApiError&&(e.status===410||e.status===404)){
+    const isExpired=e.status===410&&e.data?.reason==='expired'
+    const isLimit=e.status===410&&e.code==='limit'
+    const heading=isExpired
+     ?'分享链接已过期|Share link expired|共有リンクの期限切れ'
+     :isLimit
+      ?'访问次数已用完|Access limit reached|アクセス上限到達'
+      :e.status===410
+       ?'分享链接已失效|Share link unavailable|共有リンクは無効です'
+       :'找不到分享内容|Share link not found|共有リンクが見つかりません'
+    const detailText=isExpired
+     ?'链接已过期，请联系分享者重新获取。|This link has expired. Contact the sharer for a new link.|リンクは期限切れです。共有元に再発行をご依頼ください。'
+     :isLimit
+      ?'分享访问次数已用完，请联系分享者重新获取。|This share link has reached its access limit. Contact the sharer for a new link.|この共有リンクのアクセス上限に達しました。共有元へお問い合わせください。'
+      :e.status===410
+       ?'此分享链接已失效或已被撤销，请联系分享者重新获取。|This share link is no longer valid or has been revoked. Contact the sharer for a new link.|この共有リンクは無効または取り消されました。共有元に再発行をご依頼ください。'
+       :'找不到此分享链接，可能已撤销、已删除或地址有误。|This share link could not be found. It may have been revoked, deleted, or mistyped.|この共有リンクは見つかりませんでした。取り消し・削除されたかURLに誤りがある可能性があります。'
+    const visual=state.site.mascot!==false
+     ?img('/brand/yoko-full.webp','smallMascot')
+     :(()=>{const ic=h('span','pubStateIcon',isExpired?'⏱':e.status===410?'✕':'?');ic.setAttribute('aria-hidden','true');return ic})()
+    box.replaceChildren(h('div','blank stack pubStateBox',visual,title(heading),hint(detailText)))
+    return
+   }
    box.replaceChildren(h('div','error',message(e)),btn(retry,()=>void browse(parent,nextStack)))
   }finally{
    if(browseCtrl===ctrl)browseCtrl=null

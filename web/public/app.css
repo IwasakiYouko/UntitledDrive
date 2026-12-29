@@ -514,7 +514,9 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
 .bellBtn{position:relative;display:inline-grid;place-items:center}
 .navBadge{position:absolute;top:2px;right:2px;min-width:18px;height:18px;padding:0 5px;border-radius:var(--r-pill);background:var(--danger);color:var(--on-primary);font-size:11px;font-weight:500;line-height:18px;text-align:center;pointer-events:none;border:1px solid var(--surface)}
 .notifBar{padding:10px 14px;border:var(--line);border-radius:var(--r-ctl);background:var(--surface-sunken);justify-content:space-between;gap:8px}
-.notifSyncTag{font-size:12px}
+.notifSyncTag,.notifTypeTag{font-size:12px}
+.pubStateBox{text-align:center;align-items:center;padding:24px 12px}
+.pubStateIcon{display:inline-grid;place-items:center;width:56px;height:56px;border-radius:50%;border:var(--line);background:var(--surface-sunken);color:var(--text-2);font-size:24px}
 .notifBar button,.notifCard button,.verifyActions button{min-height:44px}
 .legalBuiltinCard{border:1px solid var(--border-strong);border-left:4px solid var(--primary);background:var(--surface-sunken)}
 .legalBuiltinCard button{min-height:44px}
