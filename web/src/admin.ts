@@ -1570,7 +1570,9 @@ function settings(key:string,onSaved?:()=>void){
 }
 function userStatusBadge(stRaw:unknown){
  const st=String(stRaw||'active')
- return h('span','stateTag poolTag'+(st==='pending'?' warn':st==='disabled'?' bad':''),`${st==='active'?'●':st==='pending'?'!':'⊘'} ${statusName(st)}`)
+ const cls=st==='pending'?' warn':(st==='disabled'||st==='pending_delete')?' bad':''
+ const sym=st==='active'?'●':st==='pending'?'!':st==='pending_delete'?'⏱':'⊘'
+ return h('span','stateTag poolTag'+cls,`${sym} ${statusName(st)}`)
 }
 function userIdentityBar(u:Data,extraCls='userModalContext'){
  const uname=String(u.username||u.id||'')
@@ -2189,7 +2191,7 @@ function usersPanel(signal?:AbortSignal){
  const announce=(text:string)=>{live.textContent='';queueMicrotask(()=>{live.textContent=text})}
  const chosen=new Set<string>()
  const pageSize=20
- let q='',statusFilter='',roleFilter='',page=1,total=0,hasMore=false,pendingCount=0,reqGen=0,debounceTimer=0
+ let q='',statusFilter='',roleFilter='',page=1,total=0,hasMore=false,pendingCount=0,pendingDeleteCount=0,reqGen=0,debounceTimer=0
  let openUserId=''
  let pendingFocus:{uid:string;action:string}|null=null
 
@@ -2208,6 +2210,7 @@ function usersPanel(signal?:AbortSignal){
  const tabPending=btn('待审核|Pending|承認待ち',()=>{if(statusFilter!=='pending'){statusFilter='pending';page=1;void fetchPage(true)}},'outline')
  const tabActive=btn('正常|Active|有効',()=>{if(statusFilter!=='active'){statusFilter='active';page=1;void fetchPage(true)}},'outline')
  const tabDisabled=btn('已停用|Disabled|無効',()=>{if(statusFilter!=='disabled'){statusFilter='disabled';page=1;void fetchPage(true)}},'outline')
+ const tabPendingDelete=btn('待删除|Pending deletion|削除待ち',()=>{if(statusFilter!=='pending_delete'){statusFilter='pending_delete';page=1;void fetchPage(true)}},'outline')
  const roleSel=select('roleFilter',{'':'全部角色|All roles|すべての権限',user:roles.user,admin:roles.admin,superadmin:roles.superadmin},'')
  roleSel.setAttribute('aria-label',t('按角色筛选|Filter by role|権限で絞り込み'))
  roleSel.onchange=()=>{roleFilter=roleSel.value;page=1;void fetchPage(true)}
@@ -2230,14 +2233,17 @@ function usersPanel(signal?:AbortSignal){
  searchForm.onsubmit=ev=>{ev.preventDefault();runSearch()}
  signal?.addEventListener('abort',()=>clearTimeout(debounceTimer),{once:true})
 
- const tabsRow=h('div','row userTabs',tabAll,tabPending,tabActive,tabDisabled)
+ const tabsRow=h('div','row userTabs',tabAll,tabPending,tabActive,tabDisabled,tabPendingDelete)
  const filterRow=h('div','row userFilters',searchForm,roleSel)
 
  const updateTabStates=()=>{
   tabPending.textContent=pendingCount>0
    ?`${t('待审核|Pending|承認待ち')} (${pendingCount})`
    :t('待审核|Pending|承認待ち')
-  const pairs:Array<[HTMLButtonElement,string]>=[[tabAll,''],[tabPending,'pending'],[tabActive,'active'],[tabDisabled,'disabled']]
+  tabPendingDelete.textContent=pendingDeleteCount>0
+   ?`${t('待删除|Pending deletion|削除待ち')} (${pendingDeleteCount})`
+   :t('待删除|Pending deletion|削除待ち')
+  const pairs:Array<[HTMLButtonElement,string]>=[[tabAll,''],[tabPending,'pending'],[tabActive,'active'],[tabDisabled,'disabled'],[tabPendingDelete,'pending_delete']]
   for(const [b,val] of pairs){
    const on=statusFilter===val
    b.className=on?'primary':'outline'
@@ -2355,6 +2361,8 @@ function usersPanel(signal?:AbortSignal){
    openUserId=''
    table.append(card(hint(statusFilter==='pending'
     ?'当前没有待审核用户。|No pending users awaiting review.|承認待ちのユーザーはありません。'
+    :statusFilter==='pending_delete'
+    ?'当前没有待删除用户。|No users pending deletion.|削除待ちのユーザーはありません。'
     :empty)))
    return
   }
@@ -2449,12 +2457,57 @@ function usersPanel(signal?:AbortSignal){
      bar.append(clearAvatarBtn)
     }
     if(root()&&r.totp)bar.append(command('清除二次验证|Reset 2FA|二段階認証を解除','clear-totp'))
-    bar.append(command(remove,'',async()=>{
-     await del(item)
-     chosen.delete(r.id)
-     if(activeAdminUserId===uid)activeAdminUserId=''
-     if(openUserId===uid)openUserId=''
-    },'danger','delete'))
+    if(r.status==='pending_delete'){
+     const cancelDelBtn=btn('撤销删除|Undo deletion|削除を取り消す',()=>{
+      markCurrentUser(uid)
+      ask(
+       '撤销账号删除|Undo account deletion|アカウント削除の取り消し',
+       `${uname} — ${t('撤销后账号将恢复为「正常」，原有文件、站内共享及未过期的公开分享链接将恢复可用（已过期的链接保持过期）。|Restores the account to Active along with its files, in-site shares, and unexpired public links (expired links remain expired).|アカウントを有効に戻し、ファイル・サイト内共有・有効期限内の公開リンクを復元します（期限切れリンクはそのまま）。')}`,
+       async()=>{
+        await post(item+'/cancel-delete')
+        toast(`${t('已撤销删除并恢复账号|Account deletion cancelled|削除を取り消し復元しました')}：${uname}`)
+        scheduleRestoreFocus(uid,'cancel-delete')
+        await fetchPage(false)
+       }
+      )
+     },'primary')
+     cancelDelBtn.dataset.userAction='cancel-delete'
+     bar.append(cancelDelBtn)
+    }else if(r.status==='active'||r.status==='disabled'){
+     const schedDelBtn=btn('计划删除（7 天）|Schedule delete (7d)|削除予定（7日間）',()=>{
+      markCurrentUser(uid)
+      const targetEmail=String(r.email||'').trim()
+      const confirmLabel=targetEmail
+       ?`${t('请输入该用户邮箱以确认|Type user email to confirm|確認のためユーザーのメールを入力')}（${targetEmail}）`
+       :`${t('该用户未设邮箱，请输入用户名以确认|No email set; type username to confirm|メール未設定のためユーザー名を入力')}（${uname}）`
+      const confirmEl=input('confirm',targetEmail?'email':'text','')
+      confirmEl.required=true
+      confirmEl.autocomplete='off'
+      confirmEl.placeholder=targetEmail||uname
+      const reasonEl=input('reason','text','')
+      reasonEl.maxLength=200
+      let dlg:HTMLDialogElement|null=null
+      dlg=modal('计划删除账号（7 天冷静期）|Schedule account deletion (7-day grace)|アカウント削除予定（7日間猶予）',
+       userIdentityBar(r),
+       h('p','envNotice wrap',t('操作需 10 分钟内近期身份验证。提交后账号进入「待删除」状态 7 天：立即注销全部会话、公开分享链接返回 410、站内共享对他人不可见，文件暂保留并可随时撤销删除；不会立即物理清空文件。|Requires recent authentication (10-min window). Moves the account to Pending deletion for 7 days: signs out all sessions immediately, returns 410 for public links, hides in-site shares, and keeps files restorable until purged.|直近の本人確認が必要です。7日間の削除待ち状態へ移行し、全セッションを即時終了、公開リンクは410、サイト内共有は非表示になります（期間中はいつでも取り消し可能）。')),
+       form('确认进入 7 天待删除|Confirm 7-day pending deletion|7日間の削除待ちへ移行',async v=>{
+        const given=String(v.confirm||'').trim()
+        const expect=targetEmail||uname
+        if(given.toLowerCase()!==expect.toLowerCase())throw Error(t('输入的确认标识不匹配|Confirmation does not match|確認入力が一致しません'))
+        const payload:Data=targetEmail?{confirmEmail:given}:{confirmUsername:given}
+        const reason=String(v.reason||'').trim()
+        if(reason)payload.reason=reason
+        await post(item+'/schedule-delete',payload)
+        dlg?.close()
+        toast(`${t('已转入 7 天待删除状态|Moved to 7-day pending deletion|7日間の削除待ちへ移行しました')}：${uname}`)
+        scheduleRestoreFocus(uid,'schedule-delete')
+        await fetchPage(false)
+       },field(confirmLabel,confirmEl,true),field('删除原因（可选，≤200 字）|Reason (optional, ≤200 chars)|理由（任意・200文字以内）',reasonEl))
+      )
+     },'danger')
+     schedDelBtn.dataset.userAction='schedule-delete'
+     bar.append(schedDelBtn)
+    }
    }
    const st=String(r.status||'active')
    const statusTag=userStatusBadge(st)
@@ -2464,7 +2517,7 @@ function usersPanel(signal?:AbortSignal){
    const curTag=h('span','stateTag currentTag','▸ '+t(isViewingUser?'正在查看|Viewing|閲覧中':'当前项|Current|選択中'))
    curTag.dataset.currentTag='1'
    curTag.hidden=!isCurrentUser
-   const quotaSummary=hint(`${t(labels.used)} ${size(r.used)} / ${t(labels.quota)} ${size(r.quota)}${r.email?' · '+String(r.email):''}`)
+   const quotaSummary=hint(`${t(labels.used)} ${size(r.used)} / ${t(labels.quota)} ${size(r.quota)}${r.email?' · '+String(r.email):''}${st==='pending_delete'&&r.deleteAfter?' · '+t(labels.deleteAfter)+' '+date(String(r.deleteAfter)):''}`)
    quotaSummary.classList.add('wrap')
    const effLp=(r.effectiveLinkPolicy&&typeof r.effectiveLinkPolicy==='object'?r.effectiveLinkPolicy:null) as Data|null
    const lpSummary=effLp?hint(formatEffectiveLinkPolicySummary(effLp)):null
@@ -2562,6 +2615,7 @@ function usersPanel(signal?:AbortSignal){
    total=typeof data.total==='number'?data.total:rows.length
    hasMore=!!data.hasMore
    pendingCount=typeof data.pendingCount==='number'?data.pendingCount:0
+   pendingDeleteCount=typeof data.pendingDeleteCount==='number'?data.pendingDeleteCount:0
    if(page>1&&rows.length===0&&total>0){
     page=Math.max(1,Math.ceil(total/pageSize))
     void fetchPage(showLoading)

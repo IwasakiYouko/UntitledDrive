@@ -39,6 +39,9 @@ var copyPoolBindingMigration string
 //go:embed migrations/auth_001.sql
 var knownDevicesMigration string
 
+//go:embed migrations/auth_002.sql
+var userSoftDeleteMigration string
+
 type storageMigrationStep struct {
 	rev   int64
 	apply func(*db)
@@ -73,6 +76,7 @@ var storageMigrations = []storageMigrationStep{
 	{rev: 24, apply: func(d *db) { d.rows(copyJobsMigration) }},
 	{rev: 25, apply: func(d *db) { d.rows(copyPoolBindingMigration) }},
 	{rev: 26, apply: func(d *db) { d.rows(knownDevicesMigration) }},
+	{rev: 27, apply: func(d *db) { d.rows(userSoftDeleteMigration) }},
 }
 
 func expectedStorageRevision() int64 {

@@ -826,7 +826,7 @@ func (c *request) manageUser(key, op string) any {
 			}
 			status := c.q("status")
 			switch status {
-			case "", "active", "pending", "disabled":
+			case "", "active", "pending", "disabled", "pending_delete":
 			default:
 				bad()
 			}
@@ -870,13 +870,15 @@ func (c *request) manageUser(key, op string) any {
 			c.enrichAdminUsersPoolInfo(rows)
 			total := c.one("select count(*) n from users"+where, q, status, role).n("n")
 			pendingCount := c.one("select count(*) n from users where status='pending'").n("n")
+			pendingDeleteCount := c.one("select count(*) n from users where status='pending_delete'").n("n")
 			return M{
-				"items":        rows,
-				"total":        total,
-				"page":         page,
-				"limit":        lim,
-				"hasMore":      hasMore,
-				"pendingCount": pendingCount,
+				"items":              rows,
+				"total":              total,
+				"page":               page,
+				"limit":              lim,
+				"hasMore":            hasMore,
+				"pendingCount":       pendingCount,
+				"pendingDeleteCount": pendingDeleteCount,
 			}
 		}
 		if c.method == "POST" {
@@ -925,6 +927,9 @@ func (c *request) manageUser(key, op string) any {
 			c.rows("update users set role=$2 where id=$1", key, m.s("role"))
 		}
 		if m.has("status") {
+			if u.s("status") == "pending_delete" {
+				failExtra(409, "conflict", "该用户处于待删除状态，请使用「撤销删除」恢复账号", M{"status": u.s("status")})
+			}
 			switch m.s("status") {
 			case "active", "disabled", "pending":
 			default:
@@ -934,11 +939,11 @@ func (c *request) manageUser(key, op string) any {
 				c.guardLastActiveSuperadmin(u)
 			}
 			if m.has("expectedStatus") {
-				if c.one("update users set status=$2 where id=$1 and status=$3 returning id", key, m.s("status"), m.s("expectedStatus")) == nil {
+				if c.one("update users set status=$2,status_changed_at=now() where id=$1 and status=$3 returning id", key, m.s("status"), m.s("expectedStatus")) == nil {
 					failExtra(409, "conflict", "用户状态已变更，请刷新后重试", M{"status": u.s("status")})
 				}
 			} else {
-				c.rows("update users set status=$2 where id=$1", key, m.s("status"))
+				c.rows("update users set status=$2,status_changed_at=now() where id=$1", key, m.s("status"))
 			}
 		}
 		if m.has("status") || m.has("role") {
@@ -1066,7 +1071,7 @@ func (c *request) manageUser(key, op string) any {
 	case "POST":
 		switch op {
 		case "approve":
-			if c.one("update users set status='active' where id=$1 and status='pending' returning id", key) == nil {
+			if c.one("update users set status='active',status_changed_at=now() where id=$1 and status='pending' returning id", key) == nil {
 				failExtra(409, "conflict", "该用户状态已变更，不再处于待审核状态", M{"status": u.s("status")})
 			}
 			c.rows("delete from sessions where uid=$1", key)
@@ -1084,7 +1089,7 @@ func (c *request) manageUser(key, op string) any {
 			out["decision"] = "approved"
 			return out
 		case "reject":
-			if c.one("update users set status='disabled' where id=$1 and status='pending' returning id", key) == nil {
+			if c.one("update users set status='disabled',status_changed_at=now() where id=$1 and status='pending' returning id", key) == nil {
 				failExtra(409, "conflict", "该用户状态已变更，不再处于待审核状态", M{"status": u.s("status")})
 			}
 			c.rows("delete from sessions where uid=$1", key)
@@ -1094,6 +1099,51 @@ func (c *request) manageUser(key, op string) any {
 			out := c.user(key)
 			out["decision"] = "rejected"
 			return out
+		case "schedule-delete":
+			c.recent()
+			c.guardLastActiveSuperadmin(u)
+			curSt := u.s("status")
+			if curSt != "active" && curSt != "disabled" {
+				failExtra(409, "conflict", "仅正常或已停用账号可计划删除", M{"status": curSt})
+			}
+			targetEmail := strings.TrimSpace(u.s("email"))
+			confirmEmail := strings.TrimSpace(m.s("confirmEmail"))
+			confirmUsername := strings.TrimSpace(m.s("confirmUsername"))
+			if targetEmail != "" {
+				if !strings.EqualFold(confirmEmail, targetEmail) {
+					fail(400, "confirm_mismatch", "请输入该用户的完整邮箱地址以确认删除")
+				}
+			} else {
+				given := fallback(confirmUsername, confirmEmail)
+				if !strings.EqualFold(given, u.s("username")) {
+					fail(400, "confirm_mismatch", "该账号未设置邮箱，请输入其完整用户名以确认删除")
+				}
+			}
+			reason := strings.TrimSpace(m.s("reason"))
+			if utf8.RuneCountInString(reason) > 200 {
+				fail(400, "invalid", "操作原因不能超过 200 个字符")
+			}
+			if c.one("update users set status='pending_delete',delete_after=now()+interval '7 days',status_changed_at=now() where id=$1 and status in ('active','disabled') returning id", key) == nil {
+				failExtra(409, "conflict", "该用户状态已变更，请刷新后重试", M{"status": u.s("status")})
+			}
+			c.rows("delete from sessions where uid=$1", key)
+			c.rows("delete from challenges where subject=$1", key)
+			c.queueEvictUser(key, "auth_changed")
+			summary := M{"graceDays": 7, "previousStatus": curSt}
+			if reason != "" {
+				summary["reason"] = reason
+			}
+			c.auditWith("user-schedule-delete", key, "success", summary)
+			out := c.user(key)
+			out["graceDays"] = int64(7)
+			return out
+		case "cancel-delete":
+			if c.one("update users set status='active',delete_after=null,status_changed_at=now() where id=$1 and status='pending_delete' returning id", key) == nil {
+				failExtra(409, "conflict", "该用户当前不处于待删除状态", M{"status": u.s("status")})
+			}
+			c.audit("user-cancel-delete", key)
+			c.notify(key, "管理员已撤销您账号的删除计划，账号、原有文件及未过期的分享设置已恢复正常")
+			return c.user(key)
 		case "unlock":
 			c.rows("delete from login_attempts where subject=$1", key)
 			return nil
