@@ -962,14 +962,14 @@ export function adminVisits(signal?:AbortSignal){
 
   const geoTag=geoAvail
    ?h('span','stateTag poolTag','✓ '+t('已接入离线地区库|Offline GeoIP active|オフライン地域DB有効'))
-   :h('span','stateTag unknown poolTag','? '+t('离线地区库：未准入（如实显示未知）|Offline GeoIP: not admitted (shown as Unknown)|オフライン地域DB：未導入（不明表示）'))
+   :h('span','stateTag unknown poolTag','? '+t('离线地区库：未配置（如实显示未知）|Offline region lookup: not configured (shown as Unknown)|オフライン地域DB：未設定（不明表示）'))
   const geoList=latestGeoSummary.length
    ?h('div','row poolFacts',...latestGeoSummary.map(g=>h('span','stateTag unknown',`${statusName(String(g.region||'unknown'))}：${Number(g.count||0)}`)))
    :hint('暂无地区统计记录。|No region statistics yet.|地域統計はまだありません。')
   const geoBlock=h('div','stack peakCard',
    row(h('strong','',t('离线地区统计|Offline region statistics|オフライン地域統計')),geoTag),
    geoList,
-   hint('未准入第三方离线 IP 地区库（docs/dependency-licenses.md），绝不联网查询外部地区接口或编造归属地；界面与导出 CSV 均如实输出「未知」，保留既有 IP 截断隐私边界。|No third-party offline IP Geo database is admitted yet. External geo lookups and fabricated locations are strictly prohibited; both UI and CSV export report Unknown while preserving IP truncation settings.|オフラインIP地域DBは未導入のため、外部API参照や推測表示は一切行いません。画面・CSVともに「不明」と表示し、IP短縮設定を維持します。')
+   hint('当前未配置离线 IP 地区库，绝不联网查询外部地区接口或编造归属地；界面与导出 CSV 均如实输出「未知」，保留既有 IP 截断隐私边界。|No offline IP region database is configured. External geo lookups and fabricated locations are strictly avoided; both UI and CSV export report Unknown while preserving IP truncation settings.|オフラインIP地域DBは未設定のため、外部API参照や推測表示は一切行いません。画面・CSVともに「不明」と表示し、IP短縮設定を維持します。')
   )
 
   insightsHost.replaceChildren(card(peakBlock,geoBlock))

@@ -1404,7 +1404,7 @@ export function account(page:string,signal?:AbortSignal){
    row(
     geoAvail
      ?h('span','stateTag poolTag','✓ '+t('已接入离线地区库|Offline GeoIP active|オフライン地域DB有効'))
-     :h('span','stateTag unknown poolTag','? '+t('离线地区库：未准入（如实显示未知）|Offline GeoIP: not admitted (shown as Unknown)|オフライン地域DB：未導入（不明表示）'))
+     :h('span','stateTag unknown poolTag','? '+t('离线地区库：未配置（如实显示未知）|Offline region lookup: not configured (shown as Unknown)|オフライン地域DB：未設定（不明表示）'))
    ),
    hint(geoAvail
     ?'设备大致地区由服务器离线 IP 库推算，不访问外部定位服务。|Approximate session region is derived from the server offline IP database without external lookups.|端末のおおよその地域はサーバー内のオフラインIPデータベースで算出され、外部サービスへ送信しません。'
