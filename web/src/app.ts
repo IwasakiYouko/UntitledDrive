@@ -3,12 +3,12 @@ import {glyph} from './icons'
 import {api, post, files, id, base, ApiError, type Data, type Entry, type User} from './api'
 import {
   h, div, row, card, btn, link, go, form, input, select,
-  field, title, hint, img, t, lang, state, toast, fail, message, load, modal, size,
+  field, title, hint, t, lang, state, toast, fail, message, load, modal, size,
   appearance, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
   announcementBanner, verifyEmailBanner, colors, normalizeLangCode, views, sections, adminPages,
   clearVerifyReturn, savePostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync,
   hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry,
-  imeEvent, trackIme, entryLocation, stopMiniPlayers, type PageLang
+  imeEvent, trackIme, entryLocation, stopMiniPlayers, classifyErrorPage, statusStateCard, type PageLang
 } from './ui'
 
 const management='管理后台|Administration|管理画面',logout='退出登录|Sign out|ログアウト'
@@ -361,7 +361,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   mountDrive()
   return h('main','shell',top,nav,h('div','shellMain',verifyEmailBanner(page),announcementBanner(),slot),bottom)
  }
- else body=div(title('页面不存在|Page not found|ページがありません'),link(views.files,'files'))
+ else body=statusStateCard({kind:'404',standalone:false,onHome:()=>go('files'),homeLabel:views.files})
  const heading=page==='verify'?'验证邮箱|Verify email|メール確認':(items[key]||'')
  return h('main','shell',top,nav,h('div','shellMain',verifyEmailBanner(page),announcementBanner(),h('section','scroll',div(title(heading),body,footer()))),bottom)
 }
@@ -487,24 +487,38 @@ export function mount(root:HTMLElement){
  }
  if(!ready){
  try{sessionStorage.removeItem('drive.publicReturn')}catch{}
- const pending=div();root.replaceChildren(pending);void load(pending,async()=>{
- const [site,me]=await Promise.all([api('/setup'),api<User>('/me').catch(e=>{if(e.status===401)return undefined;throw e})])
- if(signal.aborted)return []
- state.site=site;state.user=me;ready=true
- if(state.site.installed){
-  clearSetupDraftStorage()
-  if(setupMod||hasSetupOutcomeHint()){
-   const sm=setupMod||await lazyChunk(()=>import('./setup'))
-   setupMod=sm
-   if(signal.aborted)return []
-   sm.forgetInstallation()
-   sm.restoreSetupOutcome()
+ const pending=h('main','center',h('div','loading',t('加载中…|Loading…|読み込み中…')))
+ root.replaceChildren(pending)
+ void (async()=>{
+  try{
+   const [site,me]=await Promise.all([api('/setup'),api<User>('/me').catch(e=>{if(e.status===401)return undefined;throw e})])
+   if(signal.aborted)return
+   state.site=site;state.user=me;ready=true
+   if(state.site.installed){
+    clearSetupDraftStorage()
+    if(setupMod||hasSetupOutcomeHint()){
+     const sm=setupMod||await lazyChunk(()=>import('./setup'))
+     setupMod=sm
+     if(signal.aborted)return
+     sm.forgetInstallation()
+     sm.restoreSetupOutcome()
+    }
+   }
+   syncTheme()
+   queueMicrotask(route)
+  }catch(e){
+   if(signal.aborted)return
+   const info=classifyErrorPage(e)
+   root.replaceChildren(h('main','center',statusStateCard({
+    kind:info.kind,
+    standalone:true,
+    requestId:info.requestId,
+    onRetry:()=>{ready=false;route()},
+    onHome:()=>{if(location.pathname!=='/'||location.search)history.replaceState(null,'','/');location.hash='#/files';ready=false;route()}
+   })))
   }
- }
- syncTheme()
- queueMicrotask(route)
- return [h('span')]
- });return
+ })()
+ return
  }
  document.title=brand()
  colors()
@@ -532,15 +546,12 @@ export function mount(root:HTMLElement){
    if(location.pathname!=='/'||location.search)history.replaceState(null,'','/')
    go(state.user?'files':'login')
   }
-  root.replaceChildren(h('main','center',card(
-   appearance(),
-   logo(),
-   state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),
-   title('页面不存在|Page not found|ページが見つかりません'),
-   hint('找不到所请求的页面或当前不可访问。|The requested page could not be found or is unavailable.|お探しのページが見つからないか、アクセスできません。'),
-   btn(state.user?'返回首页|Go to files|ホームへ':'前往登录|Go to sign in|ログインへ',exitHome,'primary'),
-   footer(true)
-  )))
+  root.replaceChildren(h('main','center',statusStateCard({
+   kind:'404',
+   standalone:true,
+   onHome:exitHome,
+   homeLabel:state.user?'返回首页|Go to files|ホームへ':'前往登录|Go to sign in|ログインへ'
+  })))
   return
  }
  if(!state.user&&page==='verify'){

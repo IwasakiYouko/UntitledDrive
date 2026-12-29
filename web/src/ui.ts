@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {ApiError, api, base, id, patch, post, type Data, type Entry, type User} from './api'
+import {glyph} from './icons'
 export const state:{user?:User;site:Data;refresh:()=>void}={site:{},refresh:()=>{}}
 export const lang=()=>document.documentElement.lang.slice(0,2)
 export const t=(s:string)=>{
@@ -612,6 +613,84 @@ export const logo=()=>{
  return row(img(src,src===defaultBrandLogo?'avatar':'avatar customLogo'),h('strong','word',brand()))
 }
 export const pages:Data={privacy:'隐私政策|Privacy|プライバシー',terms:'服务条款|Terms|利用規約',about:'关于|About|概要',operator:'运营者|Operator|運営者'}
+export type ErrorPageKind='404'|'403'|'500'|'503'|'file_unavailable'|'readonly'|'maintenance'
+export function classifyErrorPage(e:unknown):{kind:ErrorPageKind;requestId:string;detail:string}{
+ const requestId=e instanceof ApiError&&typeof e.data?.requestId==='string'?e.data.requestId.trim():''
+ if(e instanceof ApiError){
+  if(e.status===404)return {kind:'404',requestId,detail:''}
+  if(e.status===403)return {kind:'403',requestId,detail:''}
+  if(e.status===503){
+   if(e.code==='readonly')return {kind:'readonly',requestId,detail:''}
+   if(e.code==='pool_unavailable')return {kind:'file_unavailable',requestId,detail:''}
+   if(e.code==='maintenance')return {kind:'maintenance',requestId,detail:''}
+   return {kind:'503',requestId,detail:''}
+  }
+  if(e.status>=500)return {kind:'500',requestId,detail:''}
+ }
+ return {kind:'503',requestId,detail:''}
+}
+export function statusStateCard(opts:{
+ kind:ErrorPageKind
+ standalone?:boolean
+ detail?:string
+ requestId?:string
+ onHome?:()=>void
+ onRetry?:()=>void
+ homeLabel?:string
+}){
+ const copy:Record<ErrorPageKind,{title:string;body:string}>={
+  '404':{
+   title:'页面不存在或无权访问|Page not found or inaccessible|ページが見つからないかアクセスできません',
+   body:'找不到所请求的页面或当前无权访问，请检查地址或返回首页。|The requested page could not be found or you do not have access. Check the link or return home.|お探しのページが見つからないか、アクセス権限がありません。URLをご確認のうえホームへお戻りください。'
+  },
+  '403':{
+   title:'无权执行此操作|Access denied|アクセスが拒否されました',
+   body:'当前账号没有查看或操作此内容的权限；如需访问请联系管理员。|Your account does not have permission to view or perform this action. Contact an administrator if needed.|現在のアカウントにはこの操作の権限がありません。必要な場合は管理者にお問い合わせください。'
+  },
+  '500':{
+   title:'服务暂时遇到错误|Something went wrong|サーバーエラーが発生しました',
+   body:'服务器处理请求时发生内部错误，请稍后重试；若问题持续，请将下方错误编号提供给管理员排查。|The server encountered an internal error. Please try again later; if the issue persists, share the Error ID below with your administrator.|サーバーで内部エラーが発生しました。しばらくしてから再試行し、解消しない場合は下のエラーIDを管理者へお知らせください。'
+  },
+  '503':{
+   title:'服务或存储暂时不可用|Service or storage temporarily unavailable|サービスまたはストレージが一時的に利用できません',
+   body:'当前系统存储或后端服务暂时不可用，请稍后重试或联系管理员核查状态。|System storage or backend service is temporarily unavailable. Please try again later or contact an administrator.|現在ストレージまたはサーバーが一時的に利用できません。時間をおいて再試行するか管理者へお問い合わせください。'
+  },
+  'file_unavailable':{
+   title:'文件暂时不可用|File temporarily unavailable|ファイルが一時的に利用できません',
+   body:'该文件所在的存储位置当前不可访问，其他文件不受影响；请稍后重试或联系管理员。|This file is temporarily unavailable while other files remain accessible. Try again later or contact an administrator.|このファイルは現在一時的に利用できません（他のファイルには影響しません）。時間をおいて再試行するか管理者へご連絡ください。'
+  },
+  'readonly':{
+   title:'系统当前处于只读模式|System is in read-only mode|システムは現在読み取り専用モードです',
+   body:'存储暂时仅支持浏览与下载，写入操作已暂停；请待维护结束后重试或联系管理员。|Storage is currently read-only: browsing and downloads remain available, while writes are paused. Try again after maintenance or contact an administrator.|現在ストレージは読み取り専用です。閲覧・ダウンロードは可能ですが書き込みは一時停止しています。'
+  },
+  'maintenance':{
+   title:'系统维护中|Scheduled maintenance|システムメンテナンス中',
+   body:'站点正在进行系统维护，请稍后刷新重试；如需帮助请联系管理员。|The site is currently undergoing maintenance. Please refresh and try again later, or contact an administrator.|現在システムメンテナンスを実施しています。しばらくしてから再読み込みするか管理者へお問い合わせください。'
+  }
+ }
+ const meta=copy[opts.kind]||copy['500']
+ const visual=state.site.mascot!==false
+  ?img('/brand/yoko-full.webp','smallMascot')
+  :(()=>{const icon=glyph('alert');icon.classList.add('statusIcon');return h('div','statusIconWrap',icon)})()
+ const reqEl=opts.requestId
+  ?h('p','muted statusReqId wrap',`${t('错误编号|Error ID|エラーID')}：${opts.requestId}`)
+  :null
+ const actRow=row(
+  opts.onRetry&&btn(retry,opts.onRetry,'primary'),
+  opts.onHome&&btn(opts.homeLabel||'返回首页|Return home|ホームへ戻る',opts.onHome,opts.onRetry?'outline':'primary')
+ )
+ const kids:Child[]=[
+  opts.standalone&&appearance(),
+  opts.standalone&&logo(),
+  visual,
+  title(meta.title),
+  h('p','muted wrap',opts.detail||t(meta.body)),
+  reqEl,
+  actRow,
+  opts.standalone&&footer(true)
+ ]
+ return card(...kids)
+}
 export const footer=(showCopyright=!state.user)=>{
  const fb=String(state.site?.locale||'').slice(0,2)
  const cp=state.site?.copyright
