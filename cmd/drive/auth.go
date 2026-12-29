@@ -110,15 +110,25 @@ func (c *request) create(role, status string) M {
 	return c.createWithTerms(role, status, nil, "")
 }
 func (c *request) createWithTerms(role, status string, termsVer *int64, termsLang string) M {
+	return c.createWithTermsQuota(role, status, termsVer, termsLang, nil)
+}
+func (c *request) createWithTermsQuota(role, status string, termsVer *int64, termsLang string, quotaOverride *int64) M {
 	m := c.data
 	name := strings.TrimSpace(m.s("username"))
-	if m.s("email") != "" {
-		address(m.s("email"))
+	email := strings.ToLower(strings.TrimSpace(m.s("email")))
+	if email != "" {
+		address(email)
+		if c.path == "/register" && c.one("select id from users where email<>'' and lower(email)=lower($1)", email) != nil {
+			fail(409, "conflict", "无法使用此邮箱注册，请换一个或直接登录")
+		}
 	}
 	if !regexp.MustCompile(`^[\pL\pN_.-]{1,64}$`).MatchString(name) {
 		bad()
 	}
 	quota := c.settings("auth").n("defaultQuota")
+	if quotaOverride != nil && *quotaOverride >= 0 {
+		quota = *quotaOverride
+	}
 	if c.path == "/admin/users" && m.has("quota") {
 		quota = m.n("quota")
 		if quota < 0 {
@@ -128,10 +138,10 @@ func (c *request) createWithTerms(role, status string, termsVer *int64, termsLan
 	uid := id()
 	if termsVer != nil {
 		c.rows("insert into users(id,username,display_name,password,email,role,status,quota,accepted_terms_version,accepted_terms_at,accepted_terms_lang) values($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),$10)",
-			uid, name, fallback(m.s("displayName"), name), password(m.s("password"), m), m.s("email"), role, status, quota, *termsVer, termsLang)
+			uid, name, fallback(m.s("displayName"), name), password(m.s("password"), m), email, role, status, quota, *termsVer, termsLang)
 	} else {
 		c.rows("insert into users(id,username,display_name,password,email,role,status,quota) values($1,$2,$3,$4,$5,$6,$7,$8)",
-			uid, name, fallback(m.s("displayName"), name), password(m.s("password"), m), m.s("email"), role, status, quota)
+			uid, name, fallback(m.s("displayName"), name), password(m.s("password"), m), email, role, status, quota)
 	}
 	c.audit("create", uid)
 	return c.user(uid)
@@ -1241,8 +1251,14 @@ func (c *request) auth() any {
 		c.proof("register")
 		a = c.settings("auth")
 		status := "active"
+		var inviteQuota *int64
 		if inviteTok != "" {
-			require(c.one("select subject from challenges where digest=$1 and purpose='invite' and expires>now()", digest(inviteTok)))
+			_, invMeta, ok := c.peekInvite(inviteTok)
+			if !ok {
+				fail(404, "invite_invalid", "邀请无效或已过期")
+			}
+			validateInviteEmailConstraint(invMeta, m.s("email"))
+			inviteQuota = invMeta.Quota
 		} else {
 			if !a.b("registration") {
 				deny()
@@ -1261,7 +1277,12 @@ func (c *request) auth() any {
 			failTermsUpdated(hasSubmittedTermsVer, submittedTermsVer, termsVer, termsEff)
 		}
 		if inviteTok != "" {
-			require(c.one("delete from challenges where digest=$1 and purpose='invite' and expires>now() returning subject", digest(inviteTok)))
+			_, invMeta, ok := c.consumeInvite(inviteTok)
+			if !ok {
+				fail(409, "invite_invalid", "邀请无效或已过期")
+			}
+			validateInviteEmailConstraint(invMeta, m.s("email"))
+			inviteQuota = invMeta.Quota
 		}
 		termsLang := normalizePageLang(fallback(m.s("termsLang"), m.s("lang")))
 		if termsLang == "" && c.r != nil {
@@ -1270,7 +1291,7 @@ func (c *request) auth() any {
 		if termsLang == "" {
 			termsLang = fallback(normalizePageLang(site.s("locale")), "zh")
 		}
-		createdUser := c.createWithTerms("user", status, &termsVer, termsLang)
+		createdUser := c.createWithTermsQuota("user", status, &termsVer, termsLang, inviteQuota)
 		if status == "pending" {
 			c.notifyRole("admin+", fmt.Sprintf("新用户「%s」已提交注册，等待审核", createdUser.s("username")))
 		}

@@ -138,13 +138,11 @@ func (c *request) admin(p []string) any {
 	case "invites":
 		switch c.method {
 		case "GET":
-			return list(c.rows("select subject id,expires,created from challenges where purpose='invite' and expires>now()"))
+			return c.listInvites()
 		case "POST":
-			t, x := id(), id()
-			c.rows("insert into challenges(digest,purpose,subject,expires) values($1,'invite',$2,now()+interval '7 days')", digest(t), x)
-			return M{"id": x, "token": t, "url": publicOrigin() + "/register?invite=" + t}
+			return c.createInvite()
 		case "DELETE":
-			c.rows("delete from challenges where purpose='invite' and subject=$1", key)
+			c.revokeInvite(key)
 			return nil
 		}
 	case "links":

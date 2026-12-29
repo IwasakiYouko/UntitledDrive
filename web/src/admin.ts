@@ -3002,7 +3002,57 @@ function records(key:string){
  const chosen=new Set<string>()
  if(key==='users'&&root())ops.append(btn('批量协议权限|Batch permissions|権限の一括変更',()=>openPermissions([...chosen]),'outline'))
  if(key==='users')ops.append(btn(add,()=>editUser(),'primary'),link(adminPages.invites,'admin/invites','outline'))
- if(key==='invites')ops.append(btn(add,()=>run(()=>post(path)),'primary'))
+ if(key==='invites')ops.append(btn(add,()=>{
+  const quotaCtrl=createByteControl({
+   label:labels.quota,
+   initialBytes:null,
+   allowEmpty:true,
+   defaultUnit:'GiB',
+   emptyHint:'留空按站点默认配额；填写 0 表示 0 B|Leave blank for site default quota; enter 0 for 0 B|空欄はサイト既定容量、0 は 0 B',
+   zeroHint:'配额为 0 B 时用户仅可浏览/删除，不能上传|At 0 B the user can browse/delete only|0 B の場合アップロード不可'
+  })
+  const hrsInput=input('expiresHours','number',168)
+  hrsInput.min='1';hrsInput.max='720'
+  const usesInput=input('maxUses','number',1)
+  usesInput.min='1';usesInput.max='100'
+  const emailInput=input('email','email')
+  emailInput.placeholder='alice@example.com'
+  const domainInput=input('domain','text')
+  domainInput.placeholder='example.com'
+  const d:HTMLDialogElement=modal('新建邀请链接|Create invitation link|招待リンクを作成',
+   hint('可设置有效期（1–720 小时，默认 7 天）、可用次数（1–100，默认 1）、限定精确邮箱或邮箱域名（二选一）及初始配额；邀请仅可创建普通用户。|Configure lifetime (1–720 h, default 7 d), max uses (1–100, default 1), optional exact email or domain (mutually exclusive), and initial quota. Invitations always create standard users.|有効期間（1〜720時間・既定7日）、利用上限（1〜100回・既定1回）、限定メールアドレスまたはドメイン（いずれか一方）、初期容量を設定できます。招待で作成されるのは一般ユーザーのみです。'),
+   form('生成邀请链接|Generate invite link|招待リンクを発行',async v=>{
+    const body:Data={
+     expiresHours:Number(v.expiresHours||168),
+     maxUses:Number(v.maxUses||1)
+    }
+    const em=String(v.email||'').trim()
+    const dom=String(v.domain||'').trim()
+    if(em&&dom)throw Error(t('限定精确邮箱与限定邮箱域名不能同时设置|Cannot restrict both an exact email and a domain|メールアドレス指定とドメイン指定は同時に設定できません'))
+    if(em)body.email=em
+    if(dom)body.domain=dom
+    const q=quotaCtrl.read()
+    if(q.value!==null)body.quota=q.value
+    const res=await post(path,body) as Data
+    d.close()
+    await refresh()
+    if(res?.url){
+     const inviteURL=localURL(res.url)
+     const out:HTMLDialogElement=modal(adminPages.invites,
+      h('p','wrap',inviteURL),
+      facts({maxUses:res.maxUses,expiresHours:res.expiresHours,email:res.email||undefined,domain:res.domain||undefined,quota:res.quota}),
+      row(btn('复制|Copy|コピー',()=>copy(inviteURL),'primary'),btn(closeText,()=>out.close(),'outline'))
+     )
+    }
+   },
+    field('有效期（小时，1–720）|Lifetime (hours, 1–720)|有効期間（時間・1〜720）',hrsInput,true),
+    field('可用次数（1–100）|Max uses (1–100)|利用上限回数（1〜100）',usesInput,true),
+    field('限定精确邮箱（可选）|Restrict exact email (optional)|メールアドレス指定（任意）',emailInput),
+    field('限定邮箱域名（可选，如 example.com）|Restrict email domain (optional, e.g. example.com)|ドメイン指定（任意・例: example.com）',domainInput),
+    quotaCtrl.el
+   )
+  )
+ },'primary'))
  if(key==='pools'&&root())ops.append(btn('刷新|Refresh|更新',()=>state.refresh(),'outline'),link(adminPages.jobs,'admin/jobs','outline'),btn(transfersLabel,()=>transfers(),'outline'),btn(nodeLabel,()=>nodeEnrollments(),'outline'),btn(add,()=>editPool(),'primary'),btn('驱动|Drivers|ドライバー',async()=>{const d=modal(labels.driver,...(await list('/admin/drivers')).map(facts));d.append(row(btn(closeText,()=>d.close(),'end outline')))},'outline'))
  if(key==='jobs'&&root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>transfers()))
  void load(box,async()=>{

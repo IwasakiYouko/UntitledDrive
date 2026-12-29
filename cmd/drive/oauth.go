@@ -262,7 +262,7 @@ func (c *request) validateOAuthInviteStart(inviteTok string) {
 	if c.uid != "" {
 		fail(409, "already_signed_in", "你当前已登录，使用邀请注册新账号前请先退出登录")
 	}
-	if c.one("select subject from challenges where digest=$1 and purpose='invite' and expires>now()", digest(inviteTok)) == nil {
+	if _, _, ok := c.peekInvite(inviteTok); !ok {
 		fail(404, "not_found", "邀请链接无效或已过期")
 	}
 }
@@ -313,7 +313,7 @@ func (c *request) oauthPending() any {
 	invited := inviteTok != ""
 	a := c.settings("auth")
 	if invited {
-		if c.one("select subject from challenges where digest=$1 and purpose='invite' and expires>now()", digest(inviteTok)) == nil {
+		if _, _, ok := c.peekInvite(inviteTok); !ok {
 			fail(404, "not_found", "邀请链接无效或已过期")
 		}
 	} else if !a.b("registration") || !a.b("oauthAutoRegister") {
@@ -401,7 +401,7 @@ func (c *request) oauthComplete() any {
 	a := c.settings("auth")
 	status := "active"
 	if inviteTok != "" {
-		if c.one("select subject from challenges where digest=$1 and purpose='invite' and expires>now()", digest(inviteTok)) == nil {
+		if _, _, ok := c.peekInvite(inviteTok); !ok {
 			fail(404, "not_found", "邀请链接无效或已过期")
 		}
 	} else {
@@ -421,9 +421,17 @@ func (c *request) oauthComplete() any {
 	if c.one("select id from users where lower(username)=lower($1)", username) != nil {
 		fail(409, "conflict", "该用户名不可用，请更换其他用户名；如已有本站账号请取消后先用本地账号登录，再到个人设置中绑定快捷登录")
 	}
+	var invQuota *int64
+	invEmail := ""
 	if inviteTok != "" {
-		if c.one("delete from challenges where digest=$1 and purpose='invite' and expires>now() returning subject", digest(inviteTok)) == nil {
+		_, invMeta, ok := c.consumeInvite(inviteTok)
+		if !ok {
 			fail(409, "conflict", "邀请链接已失效或已被使用")
+		}
+		invQuota = invMeta.Quota
+		invEmail = invMeta.Email
+		if invEmail != "" && c.one("select id from users where email<>'' and lower(email)=lower($1)", invEmail) != nil {
+			fail(409, "conflict", "该邀请绑定的邮箱已被使用")
 		}
 	}
 	if c.one("delete from challenges where digest=$1 and purpose='oauth-register' and expires>now() returning subject", digest(regTok)) == nil {
@@ -437,12 +445,15 @@ func (c *request) oauthComplete() any {
 	if termsLang == "" {
 		termsLang = fallback(normalizePageLang(site.s("locale")), "zh")
 	}
-	// Third-party created accounts start without a local password (password="") and without populating
-	// users.email (ACC-12: never auto-verify or claim third-party email; never fetch third-party avatar).
+	// Third-party created accounts start without a local password (password="") and only populate
+	// users.email (unverified) when an invitation explicitly restricted an exact email (ACC-12).
 	uid := id()
 	quota := a.n("defaultQuota")
-	c.rows("insert into users(id,username,display_name,password,email,verified,role,status,quota,accepted_terms_version,accepted_terms_at,accepted_terms_lang) values($1,$2,$3,'','',false,'user',$4,$5,$6,now(),$7)",
-		uid, username, displayName, status, quota, termsVer, termsLang)
+	if invQuota != nil && *invQuota >= 0 {
+		quota = *invQuota
+	}
+	c.rows("insert into users(id,username,display_name,password,email,verified,role,status,quota,accepted_terms_version,accepted_terms_at,accepted_terms_lang) values($1,$2,$3,'',$4,false,'user',$5,$6,$7,now(),$8)",
+		uid, username, displayName, invEmail, status, quota, termsVer, termsLang)
 	c.rows("insert into identities(provider,subject,uid) values($1,$2,$3)", label, sub, uid)
 	c.set("oauth_reg", "", -1)
 	c.auditWith("oauth-register", uid, "success", M{
@@ -490,7 +501,7 @@ func (c *request) identity(label, sub, bind, inviteTok, nickname string) any {
 	invited := inviteTok != ""
 	a := c.settings("auth")
 	if invited {
-		if c.one("select subject from challenges where digest=$1 and purpose='invite' and expires>now()", digest(inviteTok)) == nil {
+		if _, _, ok := c.peekInvite(inviteTok); !ok {
 			fail(404, "not_found", "邀请链接无效或已过期")
 		}
 	} else if !a.b("registration") || !a.b("oauthAutoRegister") {
