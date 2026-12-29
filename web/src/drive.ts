@@ -24,7 +24,7 @@ const notifySpaceAndFilesChanged=()=>{
  window.dispatchEvent(new Event('spacechanged'))
  if(state.user?.id)notifSync.broadcastFilesChanged(state.user.id)
 }
-const openShare=(x:Entry,onChanged?:()=>void)=>{void lazyChunk(()=>import('./media')).then(m=>m.share(x,onChanged)).catch(fail)}
+const openShare=(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|null;onClose?:()=>void})=>{void lazyChunk(()=>import('./media')).then(m=>m.share(x,onChanged,opts)).catch(fail)}
 const openFolderDownload=(apiPath:string,filename:string,folderName:string)=>lazyChunk(()=>import('./media')).then(m=>m.downloadFolderBundle(apiPath,filename,folderName)).catch(fail)
 const openMultiDownload=(ids:string[],filename:string,titleLabel:string)=>lazyChunk(()=>import('./media')).then(m=>m.downloadMultiBundle(ids,filename,titleLabel)).catch(fail)
 const pickFiles=(parent:string)=>{void lazyChunk(()=>import('./upload')).then(m=>m.pick(parent)).catch(fail)}
@@ -1112,7 +1112,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }),'danger'))
  }
  if(one&&more)out.unshift(btn('打开|Open|開く',()=>open(x)))
- if(one&&(!x.permission||x.permission==='owner')&&!x.shareRootId)out.push(btn(shareText,()=>openShare(x,()=>scheduleSilentRefresh({reason:'share',opaque:true}))))
+ if(one&&(!x.permission||x.permission==='owner')&&!x.shareRootId){const shareBtn:HTMLButtonElement=btn(shareText,()=>openShare(x,()=>scheduleSilentRefresh({reason:'share',opaque:true}),{opener:shareBtn,onClose:()=>focusEntry(x.id,'name',true)}));out.push(shareBtn)}
  if(one&&writable){const renBtn:HTMLButtonElement=btn(rename,()=>renameItem(x,renBtn));out.push(renBtn)}
  if(writable&&sameScope){const mvBtn:HTMLButtonElement=btn(move,()=>destination(xs,'move',move,mvBtn));out.push(mvBtn)}
  const cpBtn:HTMLButtonElement=btn(duplicate,()=>destination(xs,'copy',duplicate,cpBtn))

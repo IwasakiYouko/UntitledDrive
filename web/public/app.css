@@ -314,6 +314,7 @@ body:has(.player) .tasks{bottom:calc(96px + env(safe-area-inset-bottom));max-hei
 .linkBatchBar{padding:10px 12px;border:var(--line);border-radius:var(--r-ctl);background:var(--surface-sunken);gap:8px}
 .linkBatchBar button{min-height:44px}
 .linkCard.selected{background:var(--selected);border-color:var(--primary);box-shadow:inset 4px 0 var(--primary)}
+.linkCard button{min-height:44px}
 .linkCardHead{align-items:center;gap:8px}
 .batchResultList{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:6px}
 .batchResultList li{overflow-wrap:anywhere;line-height:1.5}
@@ -701,7 +702,7 @@ kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);lin
  .stateTag.bad{border:2px solid Highlight}
  .stateTag.unknown{border:1px dashed CanvasText}
  .navBadge{border:1px solid Highlight;background:Highlight;color:HighlightText;forced-color-adjust:none}
- .termsUpdateBanner,.legalBuiltinCard,.shareNoteBox,.shareNoteBanner,.siteReadOnlyBox,.peakCard,.roleExBox,.providerCard,.cacheCatCard,.manualKeyBox,.totpSummary,.spaceMetricCard,.spaceGroupRow,.spaceDonutRow,.donutSwatch{border:1px solid CanvasText}
+ .termsUpdateBanner,.legalBuiltinCard,.shareNoteBox,.shareNoteBanner,.siteReadOnlyBox,.peakCard,.roleExBox,.providerCard,.cacheCatCard,.manualKeyBox,.totpSummary,.spaceMetricCard,.spaceGroupRow,.spaceDonutRow,.donutSwatch,.shareItem,.summaryNote,.linkBatchBar{border:1px solid CanvasText}
  .termsUpdateBanner.warn{border:2px solid CanvasText;border-left:5px solid Highlight}
  .termsUpdateBanner.ready{border:2px solid Highlight;border-left-width:5px}
  .legalDiffAdd{border-left:4px solid Highlight}

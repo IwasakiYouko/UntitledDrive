@@ -4,7 +4,7 @@ import {
   id, base, filePath, content, download, ApiError, type Entry, type Data, type LinkPolicy
 } from './api'
 import {
-  h, div, row, card, btn, go, form, topErrorForm, input, select,
+  h, div, row, card, btn, go, topErrorForm, input, select,
   field, itemField, img, title, hint, t, lang, state, toast, fail, message, load, modal, ask,
   copyStrict, facts, date, size, pref, prefs, labels, save, retry, back, closeText,
   empty, done, userAvatar, category, downloadText, lazyChunk, isChunkLoadError, refreshPageLabel, stopMiniPlayers, type Action
@@ -1317,7 +1317,7 @@ function linkStatusBadge(st:ReturnType<typeof linkState>){
  const [label,cls]=map[st]
  return h('span',cls,t(label))
 }
-async function fetchAndCopyLink(linkId:string,which:'web'|'direct',onInvalidated?:()=>void){
+async function fetchAndCopyLink(linkId:string,which:'web'|'direct',onInvalidated?:()=>void,onManualClose?:()=>void){
  try{
   const r=await post('/links/'+id(linkId)+'/copy')
   const raw=which==='direct'?r.directUrl:r.url
@@ -1326,7 +1326,7 @@ async function fetchAndCopyLink(linkId:string,which:'web'|'direct',onInvalidated
    onInvalidated?.()
    return
   }
-  await copyStrict(localURL(raw),which==='direct'?'已复制直链|Direct link copied|直接リンクをコピーしました':'已复制网页链接|Share link copied|共有リンクをコピーしました')
+  await copyStrict(localURL(raw),which==='direct'?'已复制直链|Direct link copied|直接リンクをコピーしました':'已复制网页链接|Share link copied|共有リンクをコピーしました',false,onManualClose)
  }catch(e){
   if(e instanceof ApiError&&(e.status===410||e.status===404||e.status===422||['gone','limit','link_unrecoverable'].includes(e.code))){
    const text=e.code==='link_unrecoverable'
@@ -1386,7 +1386,7 @@ function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
   }
  }
  updateSummary()
- const d=modal(editLabel,form(save,async v=>{
+ const d=modal(editLabel,topErrorForm(save,async v=>{
   const payload:Data={note:String(v.note||'')}
   if(!revoked){
    if(clearPwCb?.checked){
@@ -1501,10 +1501,9 @@ function openLinkQRModal(r:Data,onInvalidated:()=>void){
    if(closed||!d.open){qr.clear();return}
    activeClear=qr.clear
    const urlEl=h('code','wrap qrUrlText',currentUrl)
-   const ops=row(
-    btn(copyWebLabel,()=>copyStrict(currentUrl,'已复制网页链接|Share link copied|共有リンクをコピーしました'),'primary'),
-    btn(closeText,()=>d.close(),'outline')
-   )
+   const copyBtn:HTMLButtonElement=btn(copyWebLabel,()=>copyStrict(currentUrl,'已复制网页链接|Share link copied|共有リンクをコピーしました',false,()=>{if(d.open&&copyBtn.isConnected)copyBtn.focus({preventScroll:true})}),'primary')
+   const closeBtn=btn(closeText,()=>d.close(),'outline')
+   const ops=row(copyBtn,closeBtn)
    ops.classList.add('qrActions')
    body.replaceChildren(
     h('strong','wrap',String(r.fileName||r.name||'')),
@@ -1513,14 +1512,17 @@ function openLinkQRModal(r:Data,onInvalidated:()=>void){
     ...(hasDirect?[hint('如需文件直链，请关闭后使用列表中的「复制直链」按钮单独获取。|To copy the direct file link, use "Copy direct link" in the list.|直接リンクは一覧の「直接リンクをコピー」から個別に取得してください。')]:[]),
     ops
    )
+   if(d.open)copyBtn.focus({preventScroll:true})
   }catch(e){
    if(closed||!d.open)return
    wipe()
    if(isChunkLoadError(e)){
+    const reloadBtn=btn(refreshPageLabel,()=>location.reload(),'primary')
     body.replaceChildren(
      h('div','error',message(e)),
-     row(btn(refreshPageLabel,()=>location.reload(),'primary'),btn(closeText,()=>d.close(),'outline'))
+     row(reloadBtn,btn(closeText,()=>d.close(),'outline'))
     )
+    if(d.open)reloadBtn.focus({preventScroll:true})
     return
    }
    if(e instanceof ApiError&&(e.status===410||e.status===404||e.status===422||['gone','limit','link_unrecoverable'].includes(e.code))){
@@ -1529,30 +1531,57 @@ function openLinkQRModal(r:Data,onInvalidated:()=>void){
      :e.code==='limit'
      ?'分享访问次数已用尽，当前不可取回或生成二维码（提高上限后可恢复）。|Share download limit reached; cannot retrieve link or generate QR code until limit is raised.|アクセス上限に達しているため取得・QR表示できません（上限を引き上げると再開できます）。'
      :'链接已失效、已过期或已撤销，不会复用旧地址或生成二维码。|Link is expired, revoked, or unavailable; no stale link or QR code is shown.|リンクは期限切れまたは失効済みのため、旧URLやQRコードは表示しません。'
-    body.replaceChildren(h('div','error',t(text)),row(btn(closeText,()=>d.close(),'primary')))
+    const closeErrBtn=btn(closeText,()=>d.close(),'primary')
+    body.replaceChildren(h('div','error',t(text)),row(closeErrBtn))
+    if(d.open)closeErrBtn.focus({preventScroll:true})
     onInvalidated()
     return
    }
+   const retryBtn=btn(retry,()=>void fetchFresh(),'primary')
    body.replaceChildren(
     h('div','error',t('暂时无法取回链接，请稍后重试（未显示旧地址）。|Temporarily unable to retrieve the link (no stale URL shown). Please retry.|一時的にリンクを取得できませんでした（旧URLは表示していません）。再試行してください。')),
-    row(btn(retry,()=>void fetchFresh(),'primary'),btn(closeText,()=>d.close(),'outline'))
+    row(retryBtn,btn(closeText,()=>d.close(),'outline'))
    )
+   if(d.open)retryBtn.focus({preventScroll:true})
   }
  }
  void fetchFresh()
 }
-function linkCopyButtons(r:Data,onInvalidated:()=>void){
+function linkCopyButtons(r:Data,onInvalidated:()=>void,itemLabel?:string,focusPrefix?:string){
  const out:HTMLElement[]=[]
  if(!r.copyable)return out
- out.push(btn(copyWebLabel,()=>fetchAndCopyLink(r.id,'web',onInvalidated),'outline'))
- out.push(btn(qrWebLabel,()=>openLinkQRModal(r,onInvalidated),'outline'))
- if(r.direct&&!r.previewOnly)out.push(btn(copyDirectLabel,()=>fetchAndCopyLink(r.id,'direct',onInvalidated),'outline'))
+ const webBtn:HTMLButtonElement=btn(copyWebLabel,()=>fetchAndCopyLink(r.id,'web',onInvalidated,()=>{if(webBtn.isConnected)webBtn.focus({preventScroll:true})}),'outline')
+ if(itemLabel)webBtn.setAttribute('aria-label',`${t(copyWebLabel)}：${itemLabel}`)
+ if(focusPrefix)webBtn.dataset.linkFocus=`${focusPrefix}:copyWeb`
+ out.push(webBtn)
+ const qrBtn=btn(qrWebLabel,()=>openLinkQRModal(r,onInvalidated),'outline')
+ if(itemLabel)qrBtn.setAttribute('aria-label',`${t(qrWebLabel)}：${itemLabel}`)
+ if(focusPrefix)qrBtn.dataset.linkFocus=`${focusPrefix}:qr`
+ out.push(qrBtn)
+ if(r.direct&&!r.previewOnly){
+  const directBtn:HTMLButtonElement=btn(copyDirectLabel,()=>fetchAndCopyLink(r.id,'direct',onInvalidated,()=>{if(directBtn.isConnected)directBtn.focus({preventScroll:true})}),'outline')
+  if(itemLabel)directBtn.setAttribute('aria-label',`${t(copyDirectLabel)}：${itemLabel}`)
+  if(focusPrefix)directBtn.dataset.linkFocus=`${focusPrefix}:copyDirect`
+  out.push(directBtn)
+ }
  return out
 }
 
-export function share(x:Entry,onChanged?:()=>void){
+export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|null;onClose?:()=>void}){
+ const bindReturnFocus=(d:HTMLDialogElement)=>{
+  if(!opts?.opener&&!opts?.onClose)return
+  d.dataset.customFocus='1'
+  d.addEventListener('close',()=>{
+   if(opts.opener?.isConnected&&!(opts.opener as HTMLButtonElement).disabled){
+    opts.opener.focus({preventScroll:true})
+    return
+   }
+   opts.onClose?.()
+  },{once:true})
+ }
  if((x.permission&&x.permission!=='owner')||Boolean(x.shareRootId)){
   const box=div(),d=modal('共享信息|Share info|共有情報',h('strong','wrap',x.name),box)
+  bindReturnFocus(d)
   void load(box,async()=>{
    const info=await api<Entry>(filePath(x.id))
    const perm=String(info.permission||x.permission||'read')
@@ -1591,9 +1620,17 @@ export function share(x:Entry,onChanged?:()=>void){
   return
  }
  const box=div(),d=modal('分享|Share|共有',h('strong','wrap',x.name),box)
+ bindReturnFocus(d)
  let clearCreated:(()=>void)|null=null
  let linksTabBtn:HTMLButtonElement|null=null
  let membersTabBtn:HTMLButtonElement|null=null
+ const focusDialogContent=(fallbackTab:HTMLButtonElement|null)=>{
+  if(!d.open)return
+  const openDialogs=document.querySelectorAll('dialog[open]')
+  if(openDialogs[openDialogs.length-1]!==d)return
+  const target=box.querySelector<HTMLElement>('input:not(:disabled),select:not(:disabled),textarea:not(:disabled),button:not(:disabled)')||fallbackTab||d.querySelector<HTMLElement>('button:not(:disabled)')
+  target?.focus({preventScroll:true})
+ }
  const syncDialogTabs=(membersActive:boolean)=>{
   if(linksTabBtn){
    linksTabBtn.className=membersActive?'outline':'primary'
@@ -1606,7 +1643,7 @@ export function share(x:Entry,onChanged?:()=>void){
  }
  const purgeCreated=()=>{clearCreated?.();clearCreated=null}
  d.addEventListener('close',()=>{purgeCreated();box.replaceChildren()},{once:true})
- const showLinks=()=>{
+ const showLinks=(refocus=false)=>{
   syncDialogTabs(false)
   purgeCreated()
   void load(box,async()=>{
@@ -1618,11 +1655,21 @@ export function share(x:Entry,onChanged?:()=>void){
   if(!existing.length){
    listSection.append(hint('暂未创建分享链接|No share links yet|共有リンクはまだありません'))
   }else{
-   for(const r of existing){
+   for(let idx=0;idx<existing.length;idx++){
+    const r=existing[idx]
     const st=linkState(r)
-    const ops=row(...linkCopyButtons(r,showLinks),btn(editLabel,()=>editLinkModal(r,pol,showLinks),'outline'),btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(String(r.id)),'outline'))
-    if(!r.revokedAt)ops.append(btn(revoke,()=>ask(revoke,x.name,async()=>{await del('/links/'+id(r.id));showLinks()}),'danger'))
     const summary=r.expiresAt?`${t(labels.expiresAt)}: ${date(r.expiresAt)}`:t('永久有效|No expiry|無期限')
+    const linkCtx=`#${idx+1} · ${summary}`
+    const editBtn=btn(editLabel,()=>editLinkModal(r,pol,()=>showLinks(true)),'outline')
+    editBtn.setAttribute('aria-label',`${t(editLabel)}：${linkCtx}`)
+    const visitsBtn=btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(String(r.id)),'outline')
+    visitsBtn.setAttribute('aria-label',`${t('访问记录|Visits|アクセス履歴')}：${linkCtx}`)
+    const ops=row(...linkCopyButtons(r,()=>showLinks(true),linkCtx),editBtn,visitsBtn)
+    if(!r.revokedAt){
+     const revBtn=btn(revoke,()=>ask(revoke,x.name,async()=>{await del('/links/'+id(r.id));showLinks(true)}),'danger')
+     revBtn.setAttribute('aria-label',`${t(revoke)}：${linkCtx}`)
+     ops.append(revBtn)
+    }
     listSection.append(h('div','stack shareItem',row(h('strong','',summary),linkStatusBadge(st)),r.note&&renderNote(String(r.note)),ops))
    }
   }
@@ -1631,7 +1678,7 @@ export function share(x:Entry,onChanged?:()=>void){
    const disabledNotice=h('div','envNotice stack',
     h('strong','',t('当前无法新建公开分享链接|Creating public share links is disabled|公開共有リンクの作成は制限中です')),
     h('p','wrap',linkCreateDisabledMessage(scope)),
-    x.kind==='folder'&&row(btn('切换到站内共享|Switch to in-site sharing|ユーザーとの共有へ切替',()=>showMembers(),'outline'))
+    x.kind==='folder'&&row(btn('切换到站内共享|Switch to in-site sharing|ユーザーとの共有へ切替',()=>showMembers(true),'outline'))
    )
    disabledNotice.setAttribute('role','status')
    return [disabledNotice,listSection]
@@ -1664,7 +1711,7 @@ export function share(x:Entry,onChanged?:()=>void){
   excl.previewCb.addEventListener('change',updateSummary)
   excl.directCb?.addEventListener('change',updateSummary)
   updateSummary()
-  const createForm=form('创建分享链接|Create share link|共有リンクを作成',async v=>{
+  const createForm=topErrorForm('创建分享链接|Create share link|共有リンクを作成',async v=>{
    const payload:Data={fileId:x.id}
    if(v.password)payload.password=String(v.password)
    if(v.note)payload.note=String(v.note)
@@ -1685,7 +1732,7 @@ export function share(x:Entry,onChanged?:()=>void){
     if(e instanceof ApiError&&e.code==='link_create_disabled'){
      const scope=typeof e.data?.scope==='string'?e.data.scope:'site'
      toast(linkCreateDisabledMessage(scope),true)
-     showLinks()
+     showLinks(true)
      return
     }
     throw e
@@ -1702,26 +1749,37 @@ export function share(x:Entry,onChanged?:()=>void){
     if(webUrlEl)webUrlEl.textContent=''
     if(directUrlEl)directUrlEl.textContent=''
    }
-   const footerRow=row(btn('返回列表|Back to links|一覧に戻る',()=>showLinks(),'outline'),btn(closeText,()=>d.close(),'primary'))
+   const copyWebBtn:HTMLButtonElement|null=webURL?btn(copyWebLabel,()=>copyStrict(webURL,'已复制网页链接|Share link copied|共有リンクをコピーしました',false,()=>{if(d.open&&copyWebBtn?.isConnected)copyWebBtn.focus({preventScroll:true})}),'primary'):null
+   const copyDirectBtn:HTMLButtonElement|null=directURL?btn(copyDirectLabel,()=>copyStrict(directURL,'已复制直链|Direct link copied|直接リンクをコピーしました',false,()=>{if(d.open&&copyDirectBtn?.isConnected)copyDirectBtn.focus({preventScroll:true})}),'outline'):null
+   const backLinksBtn=btn('返回列表|Back to links|一覧に戻る',()=>showLinks(true),'outline')
+   const closeCreatedBtn=btn(closeText,()=>d.close(),'primary')
+   const footerRow=row(backLinksBtn,closeCreatedBtn)
    footerRow.classList.add('qrActions')
+   const copyNotice=autoCopied
+    ?hint('已自动复制网页链接，可扫码打开网页链接或分别复制网页/直链。|Web link copied. Scan the QR code for the web page, or copy the web/direct link below.|共有リンクをコピーしました。QRコードで共有ページを開くか、下から個別にコピーできます。')
+    :(webURL
+     ?h('p','envNotice wrap',t('链接已创建，但浏览器未允许自动复制到剪贴板；请点击下方按钮或直接选中链接手动复制，也可扫描二维码。|Link created, but the browser blocked automatic clipboard copy. Use the button or select the link below to copy manually, or scan the QR code.|リンクを作成しましたが、ブラウザにより自動コピーが制限されました。下のボタンまたはテキスト選択で手動コピーするか、QRコードをご利用ください。'))
+     :hint('链接已创建，可在下方查看或复制链接。|Link created. View or copy the link below.|リンクを作成しました。下から確認またはコピーできます。'))
+   if(!autoCopied&&webURL)copyNotice.setAttribute('role','status')
    const linksOut=div(
     title(done),
     createdSummary&&h('p','summaryNote',createdSummary),
-    hint(autoCopied?'已自动复制网页链接，可扫码打开网页链接或分别复制网页/直链。|Web link copied. Scan the QR code for the web page, or copy the web/direct link below.|共有リンクをコピーしました。QRコードで共有ページを開くか、下から個別にコピーできます。':'链接已创建，可扫描下方网页二维码或使用按钮复制网页链接与直链。|Link created. Scan the web QR code or copy the web/direct link below.|リンクを作成しました。下の共有ページQRコードをスキャンするか、ボタンでコピーしてください。'),
+    copyNotice,
     webURL&&card(
      h('strong','',t('网页分享链接与二维码|Web share link & QR code|共有ページリンクとQRコード')),
      qr?.el,
      webUrlEl,
-     btn(copyWebLabel,()=>copyStrict(webURL,'已复制网页链接|Share link copied|共有リンクをコピーしました'),'primary')
+     copyWebBtn
     ),
     directURL&&card(
      h('strong','',t('文件直链（独立于上方网页二维码）|Direct file link (separate from web QR above)|直接リンク（上の共有ページQRとは別）')),
      directUrlEl,
-     btn(copyDirectLabel,()=>copyStrict(directURL,'已复制直链|Direct link copied|直接リンクをコピーしました'),'outline')
+     copyDirectBtn
     ),
     footerRow
    )
    box.replaceChildren(linksOut)
+   if(d.open)(copyWebBtn||copyDirectBtn||closeCreatedBtn).focus({preventScroll:true})
   },
    summaryEl,
    field('访问密码（可选，4–64 位）|Password (optional, 4–64 chars)|パスワード（任意・4〜64文字）',pwInput),
@@ -1731,9 +1789,9 @@ export function share(x:Entry,onChanged?:()=>void){
    excl.el
   )
   return [createForm,listSection]
-  })
+  }).then(()=>{if(refocus)focusDialogContent(linksTabBtn)})
  }
- const showMembers=()=>{
+ const showMembers=(refocus=false)=>{
   syncDialogTabs(true)
   purgeCreated()
   void load(box,async()=>{
@@ -1773,7 +1831,7 @@ export function share(x:Entry,onChanged?:()=>void){
   permInput.addEventListener('change',resetPendingKey)
   noteInput.addEventListener('input',()=>{updateNoteCount();resetPendingKey()})
   updateNoteCount()
-  const addForm=form('添加成员|Add member|メンバーを追加',async v=>{
+  const addForm=topErrorForm('添加成员|Add member|メンバーを追加',async v=>{
    const payload:Data={fileId:x.id,permission:v.permission}
    const target=String(v.username||'').trim()
    if(target.includes('@'))payload.email=target;else payload.username=target
@@ -1804,7 +1862,7 @@ export function share(x:Entry,onChanged?:()=>void){
    }
    toast(t(done))
    emitShareChange()
-   showMembers()
+   showMembers(true)
   },field('完整邮箱（或站点允许的用户名）|Full email (or allowed username)|メールアドレス（または許可されたユーザー名）',targetInput,true),field(labels.permission,permInput),field('附言（可选，最多 200 字，纯文本）|Note (optional, max 200 chars, plain text)|メモ（任意・200文字以内・プレーンテキスト）',noteInput),noteCount)
   const revokeNotice=hint('修改权限或撤销共享后将立即生效；对方已下载到本地设备的内容无法收回。|Permission changes and revocations take effect promptly; content already downloaded to the recipient’s device cannot be recalled.|権限変更や共有の取り消しは速やかに反映されますが、相手が端末へダウンロード済みの内容は回収できません。')
   const listSection=h('section','stack shareSection',h('h3','',t('已共享成员|Shared members|共有メンバー')),revokeNotice)
@@ -1822,23 +1880,27 @@ export function share(x:Entry,onChanged?:()=>void){
      :lang()==='ja'
       ?`「${peerName}」の共有アクセスを取り消しますか？このフォルダへのアクセスは停止されますが、端末へダウンロード済みの内容は回収できません。`
       :`确定撤销「${peerName}」对该文件夹的站内共享？撤销后对方将无法继续访问，但已下载到对方设备的内容无法收回。`
+    const saveMemberBtn=btn(save,async()=>{await patch(key,{permission:permSelect.value});toast(t(done));emitShareChange();showMembers(true)},'outline')
+    saveMemberBtn.setAttribute('aria-label',`${t(save)}：${peerName}`)
+    const revokeMemberBtn=btn(revoke,()=>ask(revoke,revokeConfirm,async()=>{await del(key);toast(t(done));emitShareChange();showMembers(true)}),'danger')
+    revokeMemberBtn.setAttribute('aria-label',`${t(revoke)}：${peerName}`)
     listSection.append(h('div','stack shareItem',
      row(userAvatar(peer,'userAvatar'),h('strong','wrap',peerName),m.userDisplayName&&m.username&&m.userDisplayName!==m.username&&h('small','muted','@'+m.username),m.createdAt&&h('small','muted end',`${t(labels.sharedAt)}：${date(m.createdAt)}`)),
      typeof m.note==='string'&&m.note.trim()?renderPlainShareNote(m.note):null,
-     row(permSelect,btn(save,async()=>{await patch(key,{permission:permSelect.value});toast(t(done));emitShareChange();showMembers()},'outline'),btn(revoke,()=>ask(revoke,revokeConfirm,async()=>{await del(key);toast(t(done));emitShareChange();showMembers()}),'danger'))
+     row(permSelect,saveMemberBtn,revokeMemberBtn)
     ))
    }
   }
   return [addForm,listSection]
-  })
+  }).then(()=>{if(refocus)focusDialogContent(membersTabBtn)})
  }
  if(x.kind==='folder'){
   const internal='站内共享|Share with users|ユーザーと共有'
-  linksTabBtn=btn('分享链接|Link|リンク',showLinks,'primary')
-  membersTabBtn=btn(internal,showMembers,'outline')
+  linksTabBtn=btn('分享链接|Link|リンク',()=>showLinks(false),'primary')
+  membersTabBtn=btn(internal,()=>showMembers(false),'outline')
   d.insertBefore(row(linksTabBtn,membersTabBtn),box)
  }
- showLinks()
+ showLinks(false)
 }
 
 function batchFailureReason(f:Data):string{
@@ -1847,12 +1909,13 @@ function batchFailureReason(f:Data):string{
  }
  return String(f.message||f.code||'')
 }
-function showLinkBatchOutcome(actionLabel:string,res:Data,names:Map<string,string>){
+function showLinkBatchOutcome(actionLabel:string,res:Data,names:Map<string,string>,onClose?:()=>void){
  const okList:Data[]=Array.isArray(res.succeeded)?res.succeeded:[]
  const badList:Data[]=Array.isArray(res.failed)?res.failed:[]
  const l=lang()
  if(!badList.length){
   toast(l==='en'?`${t(actionLabel)}: ${okList.length} item(s) updated.`:l==='ja'?`${t(actionLabel)}：${okList.length} 件完了しました。`:`${t(actionLabel)}完成，共处理 ${okList.length} 项。`)
+  onClose?.()
   return
  }
  const listEl=h('ul','batchResultList')
@@ -1862,8 +1925,12 @@ function showLinkBatchOutcome(actionLabel:string,res:Data,names:Map<string,strin
  }
  const summary=l==='en'?`Succeeded: ${okList.length}, Failed: ${badList.length}`:l==='ja'?`成功 ${okList.length} 件・失敗 ${badList.length} 件`:`成功 ${okList.length} 项，失败 ${badList.length} 项`
  const d=modal(actionLabel,h('strong','',summary),listEl,btn(closeText,()=>d.close(),'primary'))
+ if(onClose){
+  d.dataset.customFocus='1'
+  d.addEventListener('close',()=>{onClose()},{once:true})
+ }
 }
-function openBatchExtendModal(ids:string[],pol:LinkPolicy,names:Map<string,string>,onDone:(okIds:string[])=>void){
+function openBatchExtendModal(ids:string[],pol:LinkPolicy,names:Map<string,string>,onDone:(okIds:string[])=>void,onOutcomeClose?:()=>void){
  const modeChoices:Data={}
  for(const d of [1,7,30]){
   if(d<=pol.maxDays)modeChoices['d'+d]=`延长 ${d} 天|Extend +${d} day${d>1?'s':''}|+${d} 日延長`
@@ -1889,7 +1956,7 @@ function openBatchExtendModal(ids:string[],pol:LinkPolicy,names:Map<string,strin
  }
  modeSelect.onchange=sync;sync()
  const titleText='批量延长有效期|Batch extend expiry|一括延長'
- const d=modal(titleText,form(save,async()=>{
+ const d=modal(titleText,topErrorForm(save,async()=>{
   const payload:Data={action:'extend',ids}
   const v=modeSelect.value
   if(v.startsWith('d')){
@@ -1908,7 +1975,7 @@ function openBatchExtendModal(ids:string[],pol:LinkPolicy,names:Map<string,strin
   d.close()
   const okIds=(Array.isArray(res.succeeded)?res.succeeded:[]).map((x:Data)=>String(x.id))
   onDone(okIds)
-  showLinkBatchOutcome(titleText,res,names)
+  showLinkBatchOutcome(titleText,res,names,onOutcomeClose)
  },
   hint(policyHintText(pol)),
   hint('每条链接在原到期时间（若已过期则从当前时间）基础上顺延；延长后超出最长期限、永久链接或已撤销项将逐条报错且不影响其他项。|Each link extends from its current expiry (or now if expired). Items exceeding the maximum lifetime, permanent links, or revoked links are reported individually without blocking others.|各リンクの現在期限（期限切れは現在時刻）から延長します。最大日数超過・無期限・失効済みの項目は個別に報告され、他項目の処理を妨げません。'),
@@ -1919,6 +1986,9 @@ function openBatchExtendModal(ids:string[],pol:LinkPolicy,names:Map<string,strin
 }
 
 export function shares(signal?:AbortSignal){
+ const statusLive=h('span','srOnly')
+ statusLive.setAttribute('aria-live','polite')
+ const announce=(msg:string)=>{statusLive.textContent='';queueMicrotask(()=>{if(!signal?.aborted)statusLive.textContent=msg})}
  const box=div(),batchBar=h('div','row linkBatchBar'),createNotice=h('div','envNotice stack')
  batchBar.hidden=true
  createNotice.hidden=true
@@ -1928,18 +1998,53 @@ export function shares(signal?:AbortSignal){
  const selectedIds=new Set<string>()
  let loadSeq=0,loadCtrl:AbortController|null=null,currentInternal=false
  let latestRows:Data[]=[],latestVisible:Data[]=[],latestPolicy:LinkPolicy=normalizePolicy()
+ let pendingFocusKey:string|null=null
  signal?.addEventListener('abort',()=>{loadCtrl?.abort();loadCtrl=null},{once:true})
  const rowNames=()=>{
   const m=new Map<string,string>()
   for(const r of latestRows)m.set(String(r.id),String(r.fileName||r.name||r.id))
   return m
  }
- const runBatchAction=async(action:'revoke'|'delete',ids:string[],label:string)=>{
+ const findFocusTarget=(key:string):HTMLElement|null=>{
+  for(const el of [batchBar,box]){
+   for(const node of el.querySelectorAll<HTMLElement>('[data-link-focus]')){
+    if(node.dataset.linkFocus===key&&!(node as HTMLButtonElement).disabled&&!node.hidden)return node
+   }
+  }
+  return null
+ }
+ const restoreFocus=(overrideKey?:string)=>{
+  const key=overrideKey||pendingFocusKey
+  if(!key||signal?.aborted||document.querySelector('dialog[open]'))return
+  pendingFocusKey=null
+  const exact=findFocusTarget(key)
+  if(exact&&exact.isConnected){exact.focus({preventScroll:true});return}
+  if(key==='reload'&&reloadBtn.isConnected){reloadBtn.focus({preventScroll:true});return}
+  if(key.startsWith('batch:')){
+   const batchFallback=batchBar.hidden?null:batchBar.querySelector<HTMLButtonElement>('button:not(:disabled)')
+   if(batchFallback?.isConnected){batchFallback.focus({preventScroll:true});return}
+  }
+  const listFallback=box.querySelector<HTMLElement>('input[name="linkSelected"]:not(:disabled),button:not(:disabled)')
+  if(listFallback?.isConnected){listFallback.focus({preventScroll:true});return}
+  const fallback=!currentInternal&&!filter.hidden&&filter.isConnected?filter:(currentInternal?usersTab:linksTab)
+  if(fallback.isConnected)fallback.focus({preventScroll:true})
+ }
+ const nextLinkFocusAfter=(removedIds:Set<string>):string=>{
+  const vis=latestVisible.map(r=>String(r.id))
+  const firstIdx=vis.findIndex(k=>removedIds.has(k))
+  if(firstIdx>=0){
+   for(let i=firstIdx+1;i<vis.length;i++)if(!removedIds.has(vis[i]))return `check:${vis[i]}`
+   for(let i=firstIdx-1;i>=0;i--)if(!removedIds.has(vis[i]))return `check:${vis[i]}`
+  }
+  return 'batch:pickAll'
+ }
+ const runBatchAction=async(action:'revoke'|'delete',ids:string[],label:string,focusKey:string)=>{
   const names=rowNames()
   const res=await post('/links/batch',{action,ids})
   for(const ok of (Array.isArray(res.succeeded)?res.succeeded:[]))selectedIds.delete(String(ok.id))
+  pendingFocusKey=focusKey
   void show(false)
-  showLinkBatchOutcome(label,res,names)
+  showLinkBatchOutcome(label,res,names,()=>restoreFocus(focusKey))
  }
  const syncBatchBar=()=>{
   if(currentInternal||!latestVisible.length){batchBar.hidden=true;return}
@@ -1951,20 +2056,28 @@ export function shares(signal?:AbortSignal){
    if(allPicked)visIds.forEach(k=>selectedIds.delete(k))
    else visIds.forEach(k=>selectedIds.add(k))
    renderLinksList()
-   batchBar.querySelector<HTMLButtonElement>('button')?.focus()
+   batchBar.querySelector<HTMLButtonElement>('button')?.focus({preventScroll:true})
   },'outline')
+  pickAllBtn.dataset.linkFocus='batch:pickAll'
   const countEl=h('small','muted',chosen.length+' '+t('项已选|selected|件選択中'))
   const extendBtn=btn('批量延长|Extend|一括延長',()=>{
-   openBatchExtendModal(chosen,latestPolicy,rowNames(),okIds=>{okIds.forEach(k=>selectedIds.delete(k));void show(false)})
+   const chosenIds=[...chosen]
+   openBatchExtendModal(chosenIds,latestPolicy,rowNames(),okIds=>{okIds.forEach(k=>selectedIds.delete(k));pendingFocusKey='batch:pickAll';void show(false)},()=>restoreFocus('batch:pickAll'))
   },'outline')
+  extendBtn.dataset.linkFocus='batch:extend'
   const revokeBtn=btn('批量撤销|Revoke selected|一括失効',()=>{
+   const chosenIds=[...chosen]
    const msg=t('确定撤销所选分享链接？撤销后链接立即失效并清除密文，保留历史记录与审计日志。|Revoke selected links? Access stops immediately and ciphertexts are cleared while keeping history records and audit logs.|選択した共有リンクを失効しますか？アクセスは即時停止し、履歴と監査ログは保持されます。')
-   ask('批量撤销|Revoke selected|一括失効',`${chosen.length} ${t('项|items|件')} · ${msg}`,()=>runBatchAction('revoke',chosen,'批量撤销|Revoke selected|一括失効'))
+   ask('批量撤销|Revoke selected|一括失効',`${chosenIds.length} ${t('项|items|件')} · ${msg}`,()=>runBatchAction('revoke',chosenIds,'批量撤销|Revoke selected|一括失効','batch:pickAll'))
   },'outline')
+  revokeBtn.dataset.linkFocus='batch:revoke'
   const removeBtn=btn(removeRecordLabel,()=>{
+   const chosenIds=[...chosen]
+   const focusAfter=nextLinkFocusAfter(new Set(chosenIds))
    const msg=t('仅从「我的分享」移除已撤销、已过期或次数已用尽的历史记录；生效中的链接将被拒绝且保持有效。移除后不可再复制、编辑或延长；后台访问与流量统计及审计日志仍按站点保留期限留存。|Removes only inactive historical records (revoked, expired, or exhausted) from My Links. Active links are rejected and stay active. Removed records cannot be copied, edited, or extended; admin visit/traffic statistics and audit logs remain per site retention policy.|失効済み・期限切れ・上限到達の履歴のみ「共有リンク」から削除します（有効なリンクは拒否され維持されます）。削除後はコピー・編集・延長できません。管理画面のアクセス・転送統計と監査ログは保持期間に従い保持されます。')
-   ask(removeRecordLabel,`${chosen.length} ${t('项|items|件')} · ${msg}`,()=>runBatchAction('delete',chosen,removeRecordLabel))
+   ask(removeRecordLabel,`${chosenIds.length} ${t('项|items|件')} · ${msg}`,()=>runBatchAction('delete',chosenIds,removeRecordLabel,focusAfter))
   },'danger')
+  removeBtn.dataset.linkFocus='batch:remove'
   extendBtn.disabled=!chosen.length
   revokeBtn.disabled=!chosen.length
   removeBtn.disabled=!chosen.length
@@ -1978,35 +2091,63 @@ export function shares(signal?:AbortSignal){
    return st===filter.value
   })
   syncBatchBar()
-  if(!latestVisible.length){box.replaceChildren(hint(empty));return}
+  if(!latestVisible.length){
+   box.replaceChildren(hint(empty))
+   restoreFocus()
+   return
+  }
   box.replaceChildren(...latestVisible.map(r=>{
    const key='/links/'+id(r.id),rid=String(r.id),st=linkState(r),inactive=st==='revoked'||st==='expired'||st==='exhausted'
+   const itemTitle=String(r.fileName||r.name||rid)
    const isSel=selectedIds.has(rid)
    const cb=input('linkSelected','checkbox',isSel)
    cb.className='checkInput'
    cb.dataset.linkCheck=rid
-   cb.setAttribute('aria-label',String(r.fileName||r.name||rid))
+   cb.dataset.linkFocus=`check:${rid}`
+   cb.setAttribute('aria-label',itemTitle)
    cb.onchange=()=>{
     if(cb.checked)selectedIds.add(rid);else selectedIds.delete(rid)
     renderLinksList()
     for(const el of box.querySelectorAll<HTMLInputElement>('input[name="linkSelected"]')){
-     if(el.dataset.linkCheck===rid){el.focus();break}
+     if(el.dataset.linkCheck===rid){el.focus({preventScroll:true});break}
     }
    }
    const cbBox=h('span','checkBox');cbBox.setAttribute('aria-hidden','true')
    const cbWrap=h('label','rowCheck inlineCheck',cb,cbBox)
-   const ops=row(...linkCopyButtons(r,()=>void show(false)))
+   const ops=row(...linkCopyButtons(r,()=>{pendingFocusKey=`check:${rid}`;void show(false)},itemTitle,`act:${rid}`))
    if(!r.revokedAt&&r.expiresAt&&st==='soon'){
     const quickDays=Math.min(latestPolicy.defaultDays,latestPolicy.maxDays)
-    ops.append(btn(`一键延长 +${quickDays} 天|Quick extend +${quickDays}d|ワンクリック延長 +${quickDays}日`,async()=>{
+    const qLabel=`一键延长 +${quickDays} 天|Quick extend +${quickDays}d|ワンクリック延長 +${quickDays}日`
+    const quickBtn=btn(qLabel,async()=>{
      const res=await post('/links/batch',{action:'extend',ids:[rid],days:quickDays})
+     pendingFocusKey=`check:${rid}`
      void show(false)
-     showLinkBatchOutcome('一键延长|Quick extend|ワンクリック延長',res,rowNames())
-    },'primary'))
+     showLinkBatchOutcome('一键延长|Quick extend|ワンクリック延長',res,rowNames(),()=>restoreFocus(`check:${rid}`))
+    },'primary')
+    quickBtn.setAttribute('aria-label',`${t(qLabel)}：${itemTitle}`)
+    quickBtn.dataset.linkFocus=`act:${rid}:quick`
+    ops.append(quickBtn)
    }
-   ops.append(btn(editLabel,()=>editLinkModal(r,latestPolicy,()=>void show(false)),'outline'),btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(rid),'outline'))
-   if(!r.revokedAt)ops.append(btn(revoke,()=>ask(revoke,`${r.name||r.fileName||''} · ${t('撤销后链接立即失效但保留记录与审计日志。|Revoking stops access immediately while preserving the record and audit log.|失効するとアクセスは即時停止し、履歴と監査ログは保持されます。')}`,async()=>{await del(key);void show(false)}),'danger'))
-   if(inactive)ops.append(btn(removeRecordLabel,()=>ask(removeRecordLabel,`${r.name||r.fileName||''} · ${t('将从「我的分享」移除该历史记录（不可再复制、编辑或延长），后台访问与流量统计及审计日志仍按站点保留期限留存。|Removes this historical link from My Links (cannot be copied, edited, or extended); admin visit/traffic statistics and audit logs are preserved per retention policy.|この履歴を「共有リンク」から削除します（再コピー・編集・延長不可）。管理画面の統計と監査ログは保持されます。')}`,()=>runBatchAction('delete',[rid],removeRecordLabel)),'outline'))
+   const editBtn=btn(editLabel,()=>editLinkModal(r,latestPolicy,()=>{pendingFocusKey=`act:${rid}:edit`;void show(false)}),'outline')
+   editBtn.setAttribute('aria-label',`${t(editLabel)}：${itemTitle}`)
+   editBtn.dataset.linkFocus=`act:${rid}:edit`
+   const visitsBtn=btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(rid),'outline')
+   visitsBtn.setAttribute('aria-label',`${t('访问记录|Visits|アクセス履歴')}：${itemTitle}`)
+   visitsBtn.dataset.linkFocus=`act:${rid}:visits`
+   ops.append(editBtn,visitsBtn)
+   if(!r.revokedAt){
+    const revBtn=btn(revoke,()=>ask(revoke,`${r.name||r.fileName||''} · ${t('撤销后链接立即失效但保留记录与审计日志。|Revoking stops access immediately while preserving the record and audit log.|失効するとアクセスは即時停止し、履歴と監査ログは保持されます。')}`,async()=>{await del(key);pendingFocusKey=`check:${rid}`;void show(false)}),'danger')
+    revBtn.setAttribute('aria-label',`${t(revoke)}：${itemTitle}`)
+    revBtn.dataset.linkFocus=`act:${rid}:revoke`
+    ops.append(revBtn)
+   }
+   if(inactive){
+    const focusAfter=nextLinkFocusAfter(new Set([rid]))
+    const delRecBtn=btn(removeRecordLabel,()=>ask(removeRecordLabel,`${r.name||r.fileName||''} · ${t('将从「我的分享」移除该历史记录（不可再复制、编辑或延长），后台访问与流量统计及审计日志仍按站点保留期限留存。|Removes this historical link from My Links (cannot be copied, edited, or extended); admin visit/traffic statistics and audit logs are preserved per retention policy.|この履歴を「共有リンク」から削除します（再コピー・編集・延長不可）。管理画面の統計と監査ログは保持されます。')}`,()=>runBatchAction('delete',[rid],removeRecordLabel,focusAfter)),'outline')
+    delRecBtn.setAttribute('aria-label',`${t(removeRecordLabel)}：${itemTitle}`)
+    delRecBtn.dataset.linkFocus=`act:${rid}:remove`
+    ops.append(delRecBtn)
+   }
    const info:Data={...r};delete info.note
    const c=card(
     h('div','row linkCardHead',cbWrap,h('h3','wrap',r.fileName||r.name||r.username),linkStatusBadge(st)),
@@ -2018,8 +2159,9 @@ export function shares(signal?:AbortSignal){
    if(isSel)c.classList.add('selected')
    return c
   }))
+  restoreFocus()
  }
- const show=async(internal:boolean)=>{
+ const show=async(internal:boolean,manual=false)=>{
   currentInternal=internal
   linksTab.className=internal?'outline':'primary'
   usersTab.className=internal?'primary':'outline'
@@ -2046,32 +2188,47 @@ export function shares(signal?:AbortSignal){
     const leaveLabel='退出共享|Leave share|共有から退出'
     const intro=hint('站内共享仅面向文件夹。调整权限或撤销后将尽快生效，对方已下载到设备的内容无法收回；退出共享不影响原文件夹及其中内容。|In-site sharing applies to folders only. Permission changes and revocations take effect promptly, though content already downloaded to another device cannot be recalled. Leaving a share does not affect the original folder.|サイト内共有はフォルダ単位で行います。権限変更や取り消しは速やかに反映されますが、端末へダウンロード済みの内容は回収できません。共有からの退出は元のフォルダに影響しません。')
     const renderCard=(r:Data,isOwner:boolean)=>{
-     const key=path+'/'+id(r.id),folderName=String(r.name||r.fileName||'')
+     const sid=String(r.id),key=path+'/'+id(r.id),folderName=String(r.name||r.fileName||'')
      const peer=isOwner
       ?{username:r.username,displayName:r.userDisplayName,avatarUrl:r.userAvatarUrl}
       :{username:r.ownerUsername,displayName:r.ownerDisplayName,avatarUrl:r.ownerAvatarUrl}
      const peerLabel=String(peer.displayName||peer.username||'')
      const peerSub=peer.displayName&&peer.username&&peer.displayName!==peer.username?` (@${peer.username})`:''
-     const run=async(fn:Action)=>{await fn();toast(t(done));window.dispatchEvent(new Event('fileschanged'));void show(true)}
+     const ctxLabel=peerLabel?`${folderName} · ${peerLabel}`:folderName
+     const run=async(fn:Action,focusAfter:string)=>{await fn();toast(t(done));window.dispatchEvent(new Event('fileschanged'));pendingFocusKey=focusAfter;void show(true)}
      const ops=row()
-     if(r.fileId)ops.append(btn(openLabel,()=>go('files/'+id(String(r.fileId))),'outline'))
+     if(r.fileId){
+      const openBtn=btn(openLabel,()=>go('files/'+id(String(r.fileId))),'outline')
+      openBtn.setAttribute('aria-label',`${t(openLabel)}：${ctxLabel}`)
+      openBtn.dataset.linkFocus=`share:${sid}:open`
+      ops.append(openBtn)
+     }
      if(isOwner){
       const e=select('permission',permission,r.permission)
       e.setAttribute('aria-label',`${folderName} · ${peerLabel} · ${t(labels.permission)}`)
-      ops.append(e,btn(save,()=>run(()=>patch(key,{permission:e.value})),'outline'))
+      const saveBtn=btn(save,()=>run(()=>patch(key,{permission:e.value}),`share:${sid}:save`),'outline')
+      saveBtn.setAttribute('aria-label',`${t(save)}：${ctxLabel}`)
+      saveBtn.dataset.linkFocus=`share:${sid}:save`
+      ops.append(e,saveBtn)
       const revokeConfirm=lang()==='en'
        ?`Revoke "${peerLabel}"'s access to "${folderName}"? Content already downloaded to their device cannot be recalled.`
        :lang()==='ja'
         ?`「${folderName}」に対する「${peerLabel}」の共有を取り消しますか？端末へダウンロード済みの内容は回収できません。`
         :`确定撤销「${peerLabel}」对「${folderName}」的站内共享？撤销后对方无法再访问，已下载到对方设备的内容无法收回。`
-      ops.append(btn(revoke,()=>ask(revoke,revokeConfirm,()=>run(()=>del(key))),'danger'))
+      const revBtn=btn(revoke,()=>ask(revoke,revokeConfirm,()=>run(()=>del(key),'share:list')),'danger')
+      revBtn.setAttribute('aria-label',`${t(revoke)}：${ctxLabel}`)
+      revBtn.dataset.linkFocus=`share:${sid}:revoke`
+      ops.append(revBtn)
      }else{
       const leaveConfirm=lang()==='en'
        ?`Leave shared folder "${folderName}"? You will lose access, while the original folder remains intact and the owner will be notified.`
        :lang()==='ja'
         ?`共有フォルダ「${folderName}」から退出しますか？アクセス権は失われますが、元のフォルダには影響せず、所有者に通知されます。`
         :`确定退出共享文件夹「${folderName}」？退出后将无法继续访问，不影响原文件夹内容，所有者将收到通知。`
-      ops.append(btn(leaveLabel,()=>ask(leaveLabel,leaveConfirm,()=>run(()=>del(key))),'danger'))
+      const lvBtn=btn(leaveLabel,()=>ask(leaveLabel,leaveConfirm,()=>run(()=>del(key),'share:list')),'danger')
+      lvBtn.setAttribute('aria-label',`${t(leaveLabel)}：${ctxLabel}`)
+      lvBtn.dataset.linkFocus=`share:${sid}:leave`
+      ops.append(lvBtn)
      }
      const meta=h('div','shareCardMeta',
       h('span','wrap',`${t(isOwner?'共享成员|Member|共有相手':'所有者|Owner|所有者')}：${peerLabel}${peerSub}`),
@@ -2087,6 +2244,8 @@ export function shares(signal?:AbortSignal){
     }
     if(!rows.length){
      box.replaceChildren(intro,hint(empty))
+     restoreFocus()
+     if(manual)announce(t('已刷新站内共享列表|In-site shares refreshed|サイト内共有を更新しました'))
      return
     }
     const sections:HTMLElement[]=[intro]
@@ -2097,6 +2256,8 @@ export function shares(signal?:AbortSignal){
      sections.push(h('section','stack shareManageSection',h('h3','',`${t('与我共享的文件夹|Folders shared with me|共有されたフォルダ')} (${received.length})`),...received.map(r=>renderCard(r,false))))
     }
     box.replaceChildren(...sections)
+    restoreFocus()
+    if(manual)announce(t('已刷新站内共享列表|In-site shares refreshed|サイト内共有を更新しました'))
     return
    }
    latestPolicy=normalizePolicy(resp.policy)
@@ -2116,19 +2277,27 @@ export function shares(signal?:AbortSignal){
    const existingIds=new Set(latestRows.map(r=>String(r.id)))
    for(const k of [...selectedIds])if(!existingIds.has(k))selectedIds.delete(k)
    renderLinksList()
+   if(manual)announce(t('已刷新分享链接列表|Share links refreshed|共有リンクを更新しました'))
   }catch(e){
    if(seq!==loadSeq||ctrl.signal.aborted||signal?.aborted)return
    batchBar.hidden=true
    createNotice.hidden=true
-   box.replaceChildren(h('div','error',message(e)),btn(retry,()=>void show(internal)))
+   box.replaceChildren(h('div','error',message(e)),btn(retry,()=>void show(internal,true)))
   }
  }
- filter.onchange=()=>{if(!currentInternal)renderLinksList()}
+ filter.onchange=()=>{
+  if(!currentInternal){
+   renderLinksList()
+   const n=latestVisible.length
+   const l=lang()
+   announce(l==='en'?`${n} share link(s) shown`:l==='ja'?`${n} 件の共有リンクを表示中`:`当前筛选显示 ${n} 条分享链接`)
+  }
+ }
  const linksTab=btn('分享链接|Links|リンク',()=>void show(false))
  const usersTab=btn('站内共享|Users|ユーザー',()=>void show(true))
- const reloadBtn=btn('刷新|Refresh|更新',()=>void show(currentInternal),'outline')
+ const reloadBtn=btn('刷新|Refresh|更新',()=>{pendingFocusKey='reload';void show(currentInternal,true)},'outline')
  void show(false)
- return div(row(linksTab,usersTab,filter,reloadBtn),createNotice,batchBar,box)
+ return div(statusLive,row(linksTab,usersTab,filter,reloadBtn),createNotice,batchBar,box)
 }
 function formatPublicRemaining(expiresAt?:string):string{
  const l=lang()
