@@ -132,11 +132,19 @@ export function multipart(file:File,parentId:string,conflict:string,progress:(va
       detach()
       if(signal.aborted){reject(new DOMException('Aborted','AbortError'));return}
       if(xhr.status===401)window.dispatchEvent(new Event('expired'))
-      if(xhr.status>=200&&xhr.status<300&&xhr.response?.id)resolve(xhr.response)
-      else reject(new ApiError(xhr.status,xhr.response||{},xhr.getResponseHeader('Retry-After')))
+      let body:Data|null=null
+      try{
+        const raw=xhr.response
+        if(raw&&typeof raw==='object'&&!Array.isArray(raw))body=raw as Data
+      }catch(parseErr){
+        if(xhr.status===0||(xhr.status>=200&&xhr.status<300)){reject(parseErr);return}
+      }
+      if(xhr.status>=200&&xhr.status<300&&typeof body?.id==='string'&&body.id.trim()!=='')resolve(body as Entry)
+      else reject(new ApiError(xhr.status,body||{},xhr.getResponseHeader('Retry-After')))
     }
     xhr.onerror=()=>{detach();reject(signal.aborted?new DOMException('Aborted','AbortError'):new TypeError())}
-    xhr.onabort=()=>{detach();reject(new DOMException('Aborted','AbortError'))}
+    xhr.ontimeout=()=>{detach();reject(signal.aborted?new DOMException('Aborted','AbortError'):new TypeError())}
+    xhr.onabort=()=>{detach();reject(signal.aborted?new DOMException('Aborted','AbortError'):new TypeError())}
     signal.addEventListener('abort',onAbort,{once:true})
     xhr.send(data)
   })

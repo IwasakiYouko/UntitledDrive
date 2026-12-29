@@ -468,7 +468,7 @@ function isUncertainOutcome(e:unknown):boolean{
  return e.status===502||e.status===503||e.status===504
 }
 function isDirectUploadUncertain(e:unknown):boolean{
- if(e instanceof TypeError)return true
+ if(e instanceof TypeError||e instanceof SyntaxError)return true
  if(!(e instanceof ApiError))return false
  if(e.status===0)return true
  if(e.status>=200&&e.status<300)return true

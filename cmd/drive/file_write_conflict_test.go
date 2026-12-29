@@ -659,6 +659,48 @@ func TestTusConflictCopyReceiptRecoveryAndNoFilenameGuessing(t *testing.T) {
 	if d.user("f7r-a").n("used") != ownerUsedAfterOW {
 		t.Fatalf("owner quota changed on sharee receipt recovery: before=%d after=%d", ownerUsedAfterOW, d.user("f7r-a").n("used"))
 	}
+
+	// 7. Upload-File-Name wire encoding & single-decode contract across direct PATCH, HEAD, GET JSON, and POST /complete
+	// for CJK (zh/ja), spaces, literal '+', literal '%2F', and 4-byte UTF-8 emoji.
+	specialName := "测试 仕様書 a+b note%2F2026 📄🎉.txt"
+	specialData := []byte("special-filename-wire-roundtrip")
+	specLoc, specUpID := createTus(specialName, specialData, "", "")
+	specPatch := callDrive("PATCH", specLoc, cookieA, bytes.NewReader(specialData), map[string]string{
+		"Tus-Resumable": "1.0.0",
+		"Upload-Offset": "0",
+		"Content-Type":  "application/offset+octet-stream",
+	})
+	specFileID := specPatch.Header().Get("Upload-File-Id")
+	specWire := specPatch.Header().Get("Upload-File-Name")
+	wantWire := url.PathEscape(specialName)
+	if specPatch.Code != 204 || specFileID == "" || specWire != wantWire ||
+		!strings.Contains(specWire, "%20") || !strings.Contains(specWire, "a+b") || !strings.Contains(specWire, "note%252F2026") ||
+		specPatch.Header().Get("Upload-Conflict-Copy") != "" {
+		t.Fatalf("special filename PATCH wire mismatch: code=%d wire=%q want=%q hdr=%v", specPatch.Code, specWire, wantWire, specPatch.Header())
+	}
+	specHead := callDrive("HEAD", specLoc, cookieA, nil, map[string]string{"Tus-Resumable": "1.0.0"})
+	if specHead.Code != 200 || specHead.Header().Get("Upload-File-Id") != specFileID || specHead.Header().Get("Upload-File-Name") != wantWire {
+		t.Fatalf("special filename HEAD mismatch: code=%d hdr=%v", specHead.Code, specHead.Header())
+	}
+	if decoded, err := url.PathUnescape(specHead.Header().Get("Upload-File-Name")); err != nil || decoded != specialName {
+		t.Fatalf("special filename single-decode mismatch: err=%v decoded=%q want=%q", err, decoded, specialName)
+	}
+	for _, target := range []string{specLoc, "/api/v1/uploads/" + specUpID} {
+		hdrs := map[string]string{}
+		if strings.HasPrefix(target, "/api/upload/tus/") {
+			hdrs["Tus-Resumable"] = "1.0.0"
+		}
+		gr := callDrive("GET", target, cookieA, nil, hdrs)
+		gd := decodeJSON(t, gr)
+		if gr.Code != 200 || gr.Header().Get("Upload-File-Name") != wantWire || gd.s("fileId") != specFileID || gd.s("name") != specialName || gd.b("conflictCopy") {
+			t.Fatalf("special filename GET %s mismatch: code=%d hdr=%v body=%v", target, gr.Code, gr.Header(), gd)
+		}
+	}
+	specComp := callDrive("POST", "/api/v1/uploads/"+specUpID+"/complete", cookieA, strings.NewReader("{}"), jsonHdr)
+	specCompData := decodeJSON(t, specComp)
+	if specComp.Code != 200 || specComp.Header().Get("Upload-File-Name") != wantWire || specCompData.s("id") != specFileID || specCompData.s("name") != specialName || specCompData.b("conflictCopy") {
+		t.Fatalf("special filename POST /complete mismatch: code=%d hdr=%v body=%v", specComp.Code, specComp.Header(), specCompData)
+	}
 }
 
 type syncHookReader struct {
