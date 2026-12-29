@@ -1142,8 +1142,9 @@ func (c *request) manageUser(key, op, sub string) any {
 			c.rows("update users set role=$2 where id=$1", key, m.s("role"))
 		}
 		if m.has("status") {
-			if u.s("status") == "pending_delete" {
-				failExtra(409, "conflict", "该用户处于待删除状态，请使用「撤销删除」恢复账号", M{"status": u.s("status")})
+			prevStatus := u.s("status")
+			if prevStatus == "pending_delete" {
+				failExtra(409, "conflict", "该用户处于待删除状态，请使用「撤销删除」恢复账号", M{"status": prevStatus})
 			}
 			switch m.s("status") {
 			case "active", "disabled", "pending":
@@ -1155,10 +1156,13 @@ func (c *request) manageUser(key, op, sub string) any {
 			}
 			if m.has("expectedStatus") {
 				if c.one("update users set status=$2,status_changed_at=now() where id=$1 and status=$3 returning id", key, m.s("status"), m.s("expectedStatus")) == nil {
-					failExtra(409, "conflict", "用户状态已变更，请刷新后重试", M{"status": u.s("status")})
+					failExtra(409, "conflict", "用户状态已变更，请刷新后重试", M{"status": prevStatus})
 				}
 			} else {
 				c.rows("update users set status=$2,status_changed_at=now() where id=$1", key, m.s("status"))
+			}
+			if (prevStatus == "active") != (m.s("status") == "active") {
+				c.notifyOwnerShareesStatus(key, m.s("status") == "active")
 			}
 		}
 		if m.has("status") || m.has("role") {
@@ -1348,6 +1352,9 @@ func (c *request) manageUser(key, op, sub string) any {
 			c.rows("delete from sessions where uid=$1", key)
 			c.rows("delete from challenges where subject=$1", key)
 			c.queueEvictUser(key, "auth_changed")
+			if curSt == "active" {
+				c.notifyOwnerShareesStatus(key, false)
+			}
 			summary := M{"graceDays": 7, "previousStatus": curSt}
 			if reason != "" {
 				summary["reason"] = reason
@@ -1360,6 +1367,7 @@ func (c *request) manageUser(key, op, sub string) any {
 			if c.one("update users set status='active',delete_after=null,status_changed_at=now() where id=$1 and status='pending_delete' returning id", key) == nil {
 				failExtra(409, "conflict", "该用户当前不处于待删除状态", M{"status": u.s("status")})
 			}
+			c.notifyOwnerShareesStatus(key, true)
 			c.audit("user-cancel-delete", key)
 			c.notify(key, "管理员已撤销您账号的删除计划，账号、原有文件及未过期的分享设置已恢复正常")
 			return c.user(key)
@@ -1450,5 +1458,24 @@ func (c *request) guardLastActiveSuperadmin(u M) {
 	if u.s("role") == "superadmin" && u.s("status") == "active" &&
 		c.one("select count(*) n from users where role='superadmin' and status='active' and id<>$1", u.s("id")).n("n") < 1 {
 		fail(409, "last_superadmin", "系统至少须保留一位可用的超级管理员")
+	}
+}
+
+// notifyOwnerShareesStatus pushes FILE-13 share-revoked / share signals to active sharees
+// when a folder owner's account transitions between active and disabled/pending_delete so
+// live and reconnecting tabs promptly drop hidden shares or restore them on recovery.
+func (c *request) notifyOwnerShareesStatus(ownerID string, active bool) {
+	act := "share-revoked"
+	if active {
+		act = "share"
+	}
+	for _, r := range c.rows(`select distinct s.uid
+		from shares s
+		join files f on f.id=s.file
+		join users u on u.id=s.uid and u.status='active'
+		where f.owner=$1 and f.deleted is null and s.uid<>$1`, ownerID) {
+		if su := r.s("uid"); su != "" {
+			c.change(su, "", act)
+		}
 	}
 }
