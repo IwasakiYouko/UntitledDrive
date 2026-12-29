@@ -2,7 +2,7 @@
 import {glyph} from './icons'
 import {api, post, files, id, base, ApiError, type Data, type Entry, type User} from './api'
 import {
-  h, div, row, card, btn, link, go, form, input, select,
+  h, div, row, card, btn, link, go, topErrorForm, input, select,
   field, title, hint, t, lang, state, toast, fail, message, load, modal, size,
   appearance, customSchemeFallbackNotice, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
   announcementBanner, verifyEmailBanner, colors, normalizeLangCode, views, sections, adminPages,
@@ -400,7 +400,7 @@ export function mount(root:HTMLElement){
   try{
   challenge?.remove()
   const result:Record<string,any>=challenge?{challengeId:challenge.content}:await api(path)
-  if(result.challengeId)return [title('二次验证|Two-step verification|二段階認証'),form('登录|Sign in|ログイン',async v=>{
+  if(result.challengeId)return [title('二次验证|Two-step verification|二段階認証'),topErrorForm('登录|Sign in|ログイン',async v=>{
   try{
    await post('/login/totp',{...v,challengeId:result.challengeId});location.replace('/')
   }catch(e){
@@ -716,7 +716,7 @@ export function mount(root:HTMLElement){
    const renderPasswordStep=()=>{
     box.replaceChildren(
      h('p','envNotice wrap',descText),
-     form('重新登录并继续|Sign in and continue|再ログインして続行',async v=>{
+     topErrorForm('重新登录并继续|Sign in and continue|再ログインして続行',async v=>{
       await completeRelogin(await authMod.verified('login','/login',v))
      },
       field('用户名或邮箱|Username or email|ユーザー名またはメール',userInput,true),
@@ -731,7 +731,7 @@ export function mount(root:HTMLElement){
      codeInput.autocomplete='one-time-code'
      box.replaceChildren(
       h('p','envNotice wrap',t('请输入二次验证码以完成重新登录。|Enter your two-step verification code to finish signing in.|二段階認証コードを入力して再ログインを完了してください。')),
-      form('确认登录|Verify & sign in|認証してログイン',async v=>{
+      topErrorForm('确认登录|Verify & sign in|認証してログイン',async v=>{
        try{
         await post('/login/totp',{...v,challengeId:data.challengeId})
        }catch(e){

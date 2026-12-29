@@ -3,7 +3,7 @@ import type {LegalModalInfo} from './pages'
 import {glyph} from './icons'
 import {api, post, del, query, files, id, ApiError, type Data} from './api'
 import {
-  h, div, row, card, btn, link, go, form, topErrorForm, input, field, itemField,
+  h, div, row, card, btn, link, go, topErrorForm, input, field, itemField,
   img, title, hint, t, lang, state, toast, fail, message, load, modal, facts, appearance,
   logo, brand, footer, labels, back, done, refresh, date,
   siteTextInfo, announcementBanner, normalizeLangCode, lazyChunk, type PageLang, type Child, type Action
@@ -833,7 +833,9 @@ export async function verified(scene:string,path:string,values:Data){
  d.addEventListener('close',cancel,{once:true})
  const choose=(value:string)=>{d.removeEventListener('close',cancel);resolve(value)}
  progress.hidden=true
- panel.append(form('验证|Verify|認証',()=>choose('verify'),img(image),field('输入图片中的字符|Enter the characters shown|画像の文字を入力',answer,true)),
+ const pic=img(image)
+ pic.alt=t('图形验证码|Verification challenge image|画像認証コード')
+ panel.append(topErrorForm('验证|Verify|認証',()=>choose('verify'),pic,field('输入图片中的字符|Enter the characters shown|画像の文字を入力',answer,true)),
  row(btn('换一张|New image|別の画像',()=>choose('retry')),btn('计算验证|Use automatic check|自動認証',()=>choose('auto'))))
  answer.focus()
  })

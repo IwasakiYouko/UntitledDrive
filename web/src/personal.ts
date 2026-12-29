@@ -3,7 +3,7 @@ import {canResume, isCancelPending, cancelUploadSession, reconcilePendingUploadR
 import {attachImageCropPicker, formatTermsConsent, type CropVerifyResult} from './pages'
 import {api, post, patch, del, list, response, id, query, base, ApiError, type Data, type User} from './api'
 import {
-  h, div, row, card, btn, link, go, form, topErrorForm, input, field, itemField,
+  h, div, row, card, btn, link, go, topErrorForm, input, field, itemField,
   title, hint, t, lang, state, toast, fail, message, load, modal, ask, confirmAssetAction, copyStrict, facts,
   size, date, appearance, customSchemeFallbackNotice, userAvatar, safeAssetURL, labels, save, retry, empty, back, refresh,
   views, sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin,
@@ -1969,11 +1969,12 @@ export function account(page:string,signal?:AbortSignal){
     const newPwEl=input('newPassword','password');newPwEl.autocomplete='new-password'
     const confirmPwEl=input('confirmPassword','password');confirmPwEl.autocomplete='new-password'
     const meterEl=attachPasswordMeter(newPwEl,{confirmInput:confirmPwEl,getRefs:()=>[user.username,user.displayName||'',user.email||'']})
-    const setPwForm:HTMLFormElement=form('设置本地密码|Set local password|ローカルパスワードを設定',async v=>{
+    const setPwForm:HTMLFormElement=topErrorForm('设置本地密码|Set local password|ローカルパスワードを設定',async v=>{
      if(v.newPassword!==v.confirmPassword)throw Error(t('两次输入的新密码不一致|New passwords do not match|新しいパスワードが一致しません'))
      await notifSync.withSessionRotation(()=>post('/me/password',{newPassword:v.newPassword}))
      setPwForm.reset()
      user.hasPassword=true
+     pendingSettingsFocus='totp-reauth'
      toast(t('本地密码已设置，现在可使用邮箱和密码登录；其他登录设备已全部下线。|Local password set. You can now sign in with email and password; all other devices were signed out.|ローカルパスワードを設定しました。メールとパスワードでログインでき、他の端末はすべてログアウトしました。'))
      await refresh()
     },field('新密码|New password|新しいパスワード',newPwEl,true),meterEl,field('确认新密码|Confirm new password|新しいパスワード（確認）',confirmPwEl,true))
@@ -1986,11 +1987,12 @@ export function account(page:string,signal?:AbortSignal){
    const newPwEl=input('newPassword','password');newPwEl.autocomplete='new-password'
    const confirmPwEl=input('confirmPassword','password');confirmPwEl.autocomplete='new-password'
    const meterEl=attachPasswordMeter(newPwEl,{confirmInput:confirmPwEl,getRefs:()=>[user.username,user.displayName||'',user.email||'']})
-   const pwForm:HTMLFormElement=form('修改密码|Change password|パスワード変更',async v=>{
+   const pwForm:HTMLFormElement=topErrorForm('修改密码|Change password|パスワード変更',async v=>{
     if(v.newPassword!==v.confirmPassword)throw Error(t('两次输入的新密码不一致|New passwords do not match|新しいパスワードが一致しません'))
     if(v.newPassword===v.password)throw Error(t('新密码不能与当前密码相同|New password must differ from current password|新しいパスワードは現在のパスワードと異なるものを指定してください'))
     await notifSync.withSessionRotation(()=>post('/me/password',{password:v.password,newPassword:v.newPassword}))
     pwForm.reset()
+    pendingSettingsFocus='totp-reauth'
     toast(t('密码已修改，当前会话已刷新并保留，其他登录设备已全部下线。|Password changed. Your current session was refreshed and kept; all other devices were signed out.|パスワードを変更しました。現在のセッションは更新して維持され、他の端末はすべてログアウトしました。'))
     await refresh()
    },password(),field('新密码|New password|新しいパスワード',newPwEl,true),meterEl,field('确认新密码|Confirm new password|新しいパスワード（確認）',confirmPwEl,true))
@@ -2080,9 +2082,10 @@ export function account(page:string,signal?:AbortSignal){
    :[])
  ]
  let displayNameDirty=false
+ displayNameEl.dataset.settingsFocus='profile-display-name'
  displayNameEl.addEventListener('input',()=>{displayNameDirty=displayNameEl.value!==String(user.displayName||'')})
  registerUnsavedGuard(()=>displayNameDirty,signal)
- box.append(card(appearance(),customSchemeFallbackNotice(),field('时区（IANA，跨设备同步）|Timezone (IANA, synced across devices)|タイムゾーン（IANA・端末間で同期）',tzSel),avatarBox,form(save,async v=>{await patch('/me',v);displayNameDirty=false;Object.assign(user,v);await refresh()},field(labels.displayName,displayNameEl,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),h('span','wrap',formatTermsConsent(user)),link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
+ box.append(card(appearance(),customSchemeFallbackNotice(),field('时区（IANA，跨设备同步）|Timezone (IANA, synced across devices)|タイムゾーン（IANA・端末間で同期）',tzSel),avatarBox,topErrorForm(save,async v=>{await patch('/me',v);displayNameDirty=false;Object.assign(user,v);pendingSettingsFocus='profile-display-name';await refresh()},field(labels.displayName,displayNameEl,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),h('span','wrap',formatTermsConsent(user)),link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
  card(row(title(security),totpStatusBadge),totpPolicyNotice,totpInfo,totpButtons,passwordBlock),
  card(...notifCardKids),
  card(title(session),sessionsLive,sessionsGeo,row(sessionsRefreshBtn,kickOthersBtn),sessions))
