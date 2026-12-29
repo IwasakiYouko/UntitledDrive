@@ -110,9 +110,32 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  const name=register?reg:reset?forgot:code?otp:login
  const email=input('email','email',state.user?.email),box=div(),user=input('username')
  user.autocomplete='username'
- const send=btn('发送验证码|Send code|コード送信',async()=>{
+ const sendLabel='发送验证码|Send code|コード送信'
+ let sendCooldownEnd=0,sendCooldownTimer=0
+ const syncSendCooldown=()=>{
+  const rem=Math.ceil((sendCooldownEnd-Date.now())/1000)
+  if(rem>0){
+   send.disabled=true
+   send.textContent=lang()==='en'?`Resend (${rem}s)`:lang()==='ja'?`再送信 (${rem}秒)`:`重新发送 (${rem}s)`
+  }else{
+   if(sendCooldownTimer){clearInterval(sendCooldownTimer);sendCooldownTimer=0}
+   sendCooldownEnd=0
+   send.disabled=false
+   send.textContent=t(sendLabel)
+  }
+ }
+ const startSendCooldown=()=>{
+  sendCooldownEnd=Date.now()+60000
+  if(sendCooldownTimer)clearInterval(sendCooldownTimer)
+  sendCooldownTimer=window.setInterval(syncSendCooldown,500)
+  queueMicrotask(syncSendCooldown)
+ }
+ signal?.addEventListener('abort',()=>{if(sendCooldownTimer){clearInterval(sendCooldownTimer);sendCooldownTimer=0}},{once:true})
+ const send=btn(sendLabel,async()=>{
+ if(Date.now()<sendCooldownEnd)return
  if(!email.value||!email.reportValidity()){email.focus();return}
  await verified('email','/email/send',{email:email.value,purpose:code?'login':'reset',lang:lang()})
+ startSendCooldown()
  toast(t('如果该邮箱已绑定账号并通过验证，您将收到一封验证码邮件。|If this email is verified on an account, a verification code has been sent.|このメールアドレスが認証済みアカウントに登録されている場合、確認コードを送信しました。'))
  })
  const finish=async(data:Data)=>{
@@ -400,6 +423,14 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
    if(verQueued){
     queueMicrotask(()=>toast(t('注册成功，已向您的邮箱发送 6 位验证码，请通过页面顶部提示条完成邮箱验证。|Account created. A 6-digit verification code has been sent to your email — complete verification from the top banner.|登録が完了しました。メールアドレス宛に6桁の確認コードを送信しました。画面上部の案内バーから確認を完了してください。')))
    }
+   return
+  }
+  if(reset){
+   box.replaceChildren(
+    title('密码已重设，所有设备已退出，请重新登录|Password reset — all devices signed out|パスワードを再設定しました（全端末からログアウト）'),
+    hint('您的密码已更新，全部已登录设备均已安全退出，请使用新密码重新登录。|Your password has been updated and all signed-in devices have been logged out. Please sign in again with your new password.|パスワードを更新し、ログイン中の全端末からログアウトしました。新しいパスワードで再度ログインしてください。'),
+    link(login,'login','primary')
+   )
    return
   }
   box.replaceChildren(title(r.status==='pending'?'等待管理员审核|Pending approval|承認待ち':done),link(login,'login'))

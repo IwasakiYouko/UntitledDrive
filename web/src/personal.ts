@@ -452,12 +452,15 @@ function verifyEmailView(user:User,signal?:AbortSignal){
   statusMsg.replaceChildren(...kids.filter((x):x is Node=>x instanceof Node))
  }
 
+ let verifyCooldownEnd=0,verifyCooldownTimer=0
+ signal?.addEventListener('abort',()=>{if(verifyCooldownTimer){clearInterval(verifyCooldownTimer);verifyCooldownTimer=0}},{once:true})
  const renderForm=(force=false)=>{
   const cur=state.user
   const smtpOff=cur?.emailVerificationAvailable===false
   const key=!cur||cur.id!==uid?'unauth':(!showForm&&cur.verified&&cur.email?'verified':`form:${smtpOff}`)
   if(!force&&key===renderedFormKey)return
   renderedFormKey=key
+  if(verifyCooldownTimer){clearInterval(verifyCooldownTimer);verifyCooldownTimer=0}
   if(!cur||cur.id!==uid){formHost.replaceChildren();return}
   if(!showForm&&cur.verified&&cur.email){
    formHost.replaceChildren(row(
@@ -466,7 +469,28 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    ))
    return
   }
-  const sendBtn=btn('发送验证码|Send code|コード送信',async()=>{
+  const sendLabel='发送验证码|Send code|コード送信'
+  const syncVerifyCooldown=()=>{
+   if(!sendBtn.isConnected){if(verifyCooldownTimer){clearInterval(verifyCooldownTimer);verifyCooldownTimer=0};return}
+   const rem=Math.ceil((verifyCooldownEnd-Date.now())/1000)
+   if(rem>0){
+    sendBtn.disabled=true
+    sendBtn.textContent=lang()==='en'?`Resend (${rem}s)`:lang()==='ja'?`再送信 (${rem}秒)`:`重新发送 (${rem}s)`
+   }else{
+    if(verifyCooldownTimer){clearInterval(verifyCooldownTimer);verifyCooldownTimer=0}
+    verifyCooldownEnd=0
+    sendBtn.disabled=smtpOff
+    sendBtn.textContent=t(sendLabel)
+   }
+  }
+  const startVerifyCooldown=()=>{
+   verifyCooldownEnd=Date.now()+60000
+   if(verifyCooldownTimer)clearInterval(verifyCooldownTimer)
+   verifyCooldownTimer=window.setInterval(syncVerifyCooldown,500)
+   queueMicrotask(syncVerifyCooldown)
+  }
+  const sendBtn=btn(sendLabel,async()=>{
+   if(Date.now()<verifyCooldownEnd)return
    errBox.textContent='';infoBox.hidden=true
    const target=emailEl.value.trim()
    emailEl.value=target
@@ -479,6 +503,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    try{
     await verified('email','/email/send',{email:target,purpose:'verify',lang:lang()})
     if(signal?.aborted||state.user?.id!==uid)return
+    startVerifyCooldown()
     infoBox.hidden=false
     infoBox.textContent=t('验证码已发送（10 分钟内有效），请查收邮件并在下方输入 6 位验证码后手动提交确认。|Verification code sent (valid for 10 minutes). Check your inbox and submit the 6-digit code below.|確認コードを送信しました（10分間有効）。メールを確認し、下の入力欄に6桁コードを入力して確定してください。')
     toast(t('验证码已发送|Code sent|送信しました'))
@@ -506,6 +531,10 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    }
   },'outline')
   if(smtpOff)sendBtn.disabled=true
+  else if(verifyCooldownEnd>Date.now()){
+   verifyCooldownTimer=window.setInterval(syncVerifyCooldown,500)
+   syncVerifyCooldown()
+  }
 
   const submitBtn=h('button','primary',t('确认验证邮箱|Confirm email|メールアドレスを確認'))
   submitBtn.type='submit'

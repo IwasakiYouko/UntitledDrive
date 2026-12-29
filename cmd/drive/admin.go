@@ -1028,6 +1028,9 @@ func (c *request) manageUser(key, op, sub string) any {
 	}
 	switch c.method {
 	case "PATCH":
+		if m.has("language") || m.has("preferences") {
+			fail(403, "forbidden", "管理员不能修改他人的界面语言或个人偏好设置")
+		}
 		if m.has("expectedStatus") && m.s("expectedStatus") != u.s("status") {
 			failExtra(409, "conflict", "用户状态已变更，请刷新后重试", M{"status": u.s("status")})
 		}

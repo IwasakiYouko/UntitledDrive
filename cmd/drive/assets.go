@@ -69,6 +69,21 @@ func validateTimezonePref(raw any) string {
 	return tz
 }
 
+func validateLanguagePref(raw any) string {
+	s, ok := raw.(string)
+	if !ok {
+		fail(400, "invalid", "界面语言参数格式无效")
+	}
+	s = strings.TrimSpace(s)
+	switch s {
+	case "auto", "zh", "zh-CN", "en", "ja":
+		return s
+	default:
+		fail(400, "invalid", "仅支持自动、简体中文、English 或 日本語")
+		return ""
+	}
+}
+
 func validatePreferences(v map[string]any) {
 	if len(v) > 32 {
 		bad()
@@ -79,6 +94,10 @@ func validatePreferences(v map[string]any) {
 		}
 		if k == "timezone" {
 			v[k] = validateTimezonePref(raw)
+			continue
+		}
+		if k == "language" {
+			v[k] = validateLanguagePref(raw)
 			continue
 		}
 		switch x := raw.(type) {
