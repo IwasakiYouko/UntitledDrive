@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -86,7 +87,11 @@ func (c *request) playback(f M, op string) (bool, any) {
 		c.w.Header().Set("X-Accel-Buffering", "no")
 		c.after = func() {
 			defer cleanup()
-			http.ServeContent(c.guarded(c.w, f.s("id")), c.r, "stream.ts", time.Time{}, file)
+			var rs io.ReadSeeker = file
+			if afterDerivativeStreamOpen != nil {
+				rs = afterDerivativeStreamOpen("hls", "stream.ts", rs)
+			}
+			c.serveGuardedReadSeeker(c.w, f.s("id"), "stream.ts", time.Time{}, rs)
 		}
 		return true, nil
 	}
@@ -175,9 +180,11 @@ func (c *request) playback(f M, op string) (bool, any) {
 	q.Set("part", "stream")
 	uri := c.r.URL.Path + "?" + q.Encode()
 	body := strings.ReplaceAll(string(data), "\nstream.ts", "\n"+uri)
+	payload := []byte(body)
 	c.w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	c.w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
 	c.w.Header().Set("X-Accel-Buffering", "no")
-	c.after = func() { c.w.Write([]byte(body)) }
+	c.after = func() { c.serveGuardedBytes(c.w, f.s("id"), payload) }
 	return true, nil
 }
 func exists(p string) bool { _, e := os.Stat(p); return e == nil }

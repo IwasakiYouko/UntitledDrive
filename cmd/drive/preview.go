@@ -60,6 +60,7 @@ var (
 	beforeBundleFileCopy      func(ctx context.Context, isPublic bool, fileID string)
 	afterBundleOpenFile       func(fileID string, src blobReader) blobReader
 	afterFileStreamOpen       func(fileID string, src blobReader) blobReader
+	afterDerivativeStreamOpen func(mode, name string, src io.ReadSeeker) io.ReadSeeker
 	onBundleScanResult        func(rootID string, res bundleScanResult)
 	beforeBundleManifestQuery func(rootID string)
 )
@@ -1390,6 +1391,31 @@ func (c *request) serveSingleFile(w http.ResponseWriter, f M, name string, mod t
 		if c.r != nil && c.r.Context().Value(http.ServerContextKey) != nil {
 			panic(http.ErrAbortHandler)
 		}
+	}
+}
+
+func (c *request) serveGuardedReadSeeker(w http.ResponseWriter, fileID, name string, mod time.Time, rs io.ReadSeeker) {
+	gw := &singleFileGuardWriter{
+		ResponseWriter: c.guarded(w, fileID),
+		method:         c.r.Method,
+	}
+	http.ServeContent(gw, c.r, name, mod, rs)
+	if c.r.Method != "HEAD" && (gw.status == http.StatusOK || gw.status == http.StatusPartialContent) && gw.hasCL && gw.written < gw.contentLen {
+		if c.r != nil && c.r.Context().Value(http.ServerContextKey) != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}
+}
+
+func (c *request) serveGuardedBytes(w http.ResponseWriter, fileID string, payload []byte) {
+	if c.r.Method == "HEAD" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	gw := c.guarded(w, fileID)
+	n, err := gw.Write(payload)
+	if (err != nil || n < len(payload)) && c.r != nil && c.r.Context().Value(http.ServerContextKey) != nil {
+		panic(http.ErrAbortHandler)
 	}
 }
 

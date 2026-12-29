@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -2203,5 +2204,399 @@ func TestSingleFileDownloadShortReadRangeZeroByteAndIntegrity(t *testing.T) {
 		if rerr != nil || resp.StatusCode != 200 || !bytes.Equal(body, payload) {
 			t.Fatalf("%s expected 200 exact 40 KiB payload, got status=%d len=%d err=%v", tc.label, resp.StatusCode, len(body), rerr)
 		}
+	}
+}
+
+type countingReadSeeker struct {
+	io.ReadSeeker
+	readBytes int64
+}
+
+func (c *countingReadSeeker) Read(p []byte) (int, error) {
+	n, err := c.ReadSeeker.Read(p)
+	c.readBytes += int64(n)
+	return n, err
+}
+
+type shortReadSeeker struct {
+	io.ReadSeeker
+	remain int64
+}
+
+func (s *shortReadSeeker) Read(p []byte) (int, error) {
+	if s.remain <= 0 {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > s.remain {
+		p = p[:s.remain]
+	}
+	n, err := s.ReadSeeker.Read(p)
+	s.remain -= int64(n)
+	return n, err
+}
+
+type failAfterReadSeeker struct {
+	io.ReadSeeker
+	remain int64
+	err    error
+}
+
+func (f *failAfterReadSeeker) Read(p []byte) (int, error) {
+	if f.remain <= 0 {
+		return 0, f.err
+	}
+	if int64(len(p)) > f.remain {
+		p = p[:f.remain]
+	}
+	n, err := f.ReadSeeker.Read(p)
+	f.remain -= int64(n)
+	return n, err
+}
+
+func TestPlaybackHLSAndDerivedStreamShortReadRangeAndAbort(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	userCookie := seedUserSession(d, "pb-u", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	d.rows(`update settings set vals=vals || '{"office":true}'::jsonb where section='media'`)
+
+	upload := func(name string, data []byte) string {
+		t.Helper()
+		body, ct := multipartBody(t, "", name, data)
+		up := callDrive("POST", "/api/v1/files", userCookie, body, map[string]string{"Content-Type": ct})
+		if up.Code != 200 && up.Code != 201 {
+			t.Fatalf("upload %s: %d %s", name, up.Code, up.Body.String())
+		}
+		return decodeJSON(t, up).s("id")
+	}
+
+	vidSrc := []byte("synthetic-mkv-source-for-cached-hls-and-remux")
+	docSrc := []byte("synthetic-docx-source-for-cached-office-pdf")
+	vidID := upload("clip.mkv", vidSrc)
+	docID := upload("report.docx", docSrc)
+
+	mkLink := func(fid string) string {
+		t.Helper()
+		r := callDrive("POST", "/api/v1/links", userCookie, strings.NewReader(jsonStr(M{"fileId": fid})), jsonHdr)
+		if r.Code != 200 && r.Code != 201 {
+			t.Fatalf("create link for %s: %d %s", fid, r.Code, r.Body.String())
+		}
+		return decodeJSON(t, r).s("token")
+	}
+	vidTok := mkLink(vidID)
+	docTok := mkLink(docID)
+
+	vidHash := d.one("select hash from tree where id=$1", vidID).s("hash")
+	docHash := d.one("select hash from tree where id=$1", docID).s("hash")
+	mediaCfg := d.settings("media")
+
+	hlsHash := digest(vidHash + "hls")
+	remuxHash := digest(vidHash + "remux" + mediaCfg.s("height") + ".mkv")
+	officeHash := digest(docHash + "office" + mediaCfg.s("height") + ".docx")
+
+	// 40 KiB exceeds io.CopyN's 32 KiB buffer so full 200 & large-Range 206 flush headers + initial bytes before mid-stream faults.
+	tsPayload := make([]byte, 40960)
+	mp4Payload := make([]byte, 40960)
+	pdfPayload := make([]byte, 40960)
+	for i := range tsPayload {
+		tsPayload[i] = byte((i*17 + 3) & 0xff)
+		mp4Payload[i] = byte((i*29 + 7) & 0xff)
+		pdfPayload[i] = byte((i*41 + 13) & 0xff)
+	}
+	m3u8Raw := "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:6\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:6.000000,\n#EXT-X-BYTERANGE:40960@0\nstream.ts\n#EXT-X-ENDLIST\n"
+
+	derivDir := ensureDefaultDerivativesDir()
+	trackedDerivNames := []string{hlsHash + ".m3u8", hlsHash + ".ts", remuxHash + ".mp4", officeHash + ".pdf"}
+
+	origHook := afterDerivativeStreamOpen
+	t.Cleanup(func() { afterDerivativeStreamOpen = origHook })
+
+	srv := httptest.NewServer(http.HandlerFunc(serve))
+	defer srv.Close()
+	t.Setenv("DRIVE_ORIGIN", srv.URL)
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
+	doReq := func(method, path, cookie string, hdr map[string]string) (*http.Response, []byte, error) {
+		t.Helper()
+		req, err := http.NewRequest(method, srv.URL+path, nil)
+		if err != nil {
+			t.Fatalf("new request %s %s: %v", method, path, err)
+		}
+		if cookie != "" {
+			req.AddCookie(&http.Cookie{Name: "drive", Value: cookie})
+		}
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		data, rerr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, data, rerr
+	}
+
+	assertMediaSlotsIdle := func(label string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			fg := mediaFGStreaming.Load()
+			active := ""
+			for _, name := range trackedDerivNames {
+				if isDerivativeActive(name) {
+					active = name
+					break
+				}
+			}
+			if fg == 0 && active == "" {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s leaked media playback slots: mediaFGStreaming=%d activeDeriv=%q", label, fg, active)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	getPlaybackURL := func(path, cookie string) string {
+		t.Helper()
+		resp, body, err := doReq("GET", path, cookie, nil)
+		if err != nil || resp.StatusCode != 200 {
+			t.Fatalf("playback ticket %s expected 200, got resp=%v err=%v body=%s", path, resp, err, string(body))
+		}
+		var out M
+		if err := json.Unmarshal(body, &out); err != nil || out.s("url") == "" {
+			t.Fatalf("playback ticket %s invalid JSON: %v %s", path, err, string(body))
+		}
+		return out.s("url")
+	}
+
+	inSiteHLSURL := getPlaybackURL("/api/v1/files/"+vidID+"/playback?mode=hls", userCookie)
+	publicHLSURL := getPlaybackURL("/api/v1/public/"+vidTok+"/playback?mode=hls", "")
+
+	// 1. Pre-response errors: missing HLS ticket returns 403 ticket_expired; missing cached .ts returns 404.
+	if resp, body, err := doReq("GET", "/api/v1/files/"+vidID+"/preview?mode=hls", userCookie, nil); err != nil || resp.StatusCode != 403 || resp.Header.Get("X-Playback-Error") != "ticket_expired" {
+		t.Fatalf("missing HLS ticket expected 403 ticket_expired, got resp=%v err=%v body=%s", resp, err, string(body))
+	}
+	if resp, body, err := doReq("GET", inSiteHLSURL+"&part=stream", userCookie, nil); err != nil || resp.StatusCode != 404 {
+		t.Fatalf("missing cached HLS .ts expected 404, got resp=%v err=%v body=%s", resp, err, string(body))
+	}
+	assertMediaSlotsIdle("missing cached .ts 404")
+
+	// Seed synthetic cached derivatives so no external ffmpeg/soffice processes are ever invoked.
+	if err := os.WriteFile(filepath.Join(derivDir, hlsHash+".m3u8"), []byte(m3u8Raw), 0600); err != nil {
+		t.Fatalf("write cached m3u8: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(derivDir, hlsHash+".ts"), tsPayload, 0600); err != nil {
+		t.Fatalf("write cached ts: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(derivDir, remuxHash+".mp4"), mp4Payload, 0600); err != nil {
+		t.Fatalf("write cached remux mp4: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(derivDir, officeHash+".pdf"), pdfPayload, 0600); err != nil {
+		t.Fatalf("write cached office pdf: %v", err)
+	}
+
+	// 2. HLS .m3u8 playlist: HEAD returns 200 + exact Content-Length + empty body; GET returns exact rewritten playlist;
+	//    public .m3u8 respects monthlyBytes via c.guarded and aborts instead of returning empty 200.
+	var inSiteTSURL, publicTSURL string
+	var publicM3U8Len int64
+	for _, tc := range []struct {
+		label, url, cookie string
+		destTS             *string
+		destLen            *int64
+	}{
+		{"in-site HLS m3u8", inSiteHLSURL, userCookie, &inSiteTSURL, nil},
+		{"public HLS m3u8", publicHLSURL, "", &publicTSURL, &publicM3U8Len},
+	} {
+		getResp, getBody, getErr := doReq("GET", tc.url, tc.cookie, nil)
+		if getErr != nil || getResp.StatusCode != 200 || getResp.Header.Get("Content-Type") != "application/vnd.apple.mpegurl" {
+			t.Fatalf("%s GET expected 200 m3u8, got resp=%v err=%v", tc.label, getResp, getErr)
+		}
+		if getResp.Header.Get("Content-Length") != strconv.Itoa(len(getBody)) {
+			t.Fatalf("%s GET expected Content-Length=%d, got %q", tc.label, len(getBody), getResp.Header.Get("Content-Length"))
+		}
+		if tc.destLen != nil {
+			*tc.destLen = int64(len(getBody))
+		}
+		var foundURI string
+		for _, ln := range strings.Split(string(getBody), "\n") {
+			if strings.Contains(ln, "part=stream") {
+				foundURI = strings.TrimSpace(ln)
+				break
+			}
+		}
+		if foundURI == "" {
+			t.Fatalf("%s GET missing rewritten part=stream URI in %q", tc.label, string(getBody))
+		}
+		*tc.destTS = foundURI
+
+		headResp, headBody, headErr := doReq("HEAD", tc.url, tc.cookie, nil)
+		if headErr != nil || headResp.StatusCode != 200 || headResp.Header.Get("Content-Length") != strconv.Itoa(len(getBody)) || len(headBody) != 0 {
+			t.Fatalf("%s HEAD expected 200 CL=%d empty body, got resp=%v len=%d err=%v", tc.label, len(getBody), headResp, len(headBody), headErr)
+		}
+	}
+
+	var usedTraffic int64
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		usedTraffic = d.one("select coalesce(sum(bytes),0) n from traffic where owner='pb-u'").n("n")
+		if usedTraffic >= publicM3U8Len || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if usedTraffic < publicM3U8Len {
+		t.Fatalf("public HLS m3u8 GET must bill traffic via c.guarded (got=%d want>=%d)", usedTraffic, publicM3U8Len)
+	}
+	d.rows(fmt.Sprintf(`update settings set vals=vals || '{"monthlyBytes":%d}'::jsonb where section='links'`, usedTraffic+10))
+	if resp, body, err := doReq("GET", publicHLSURL, "", nil); err == nil {
+		t.Fatalf("public HLS m3u8 exceeding monthlyBytes must abort via guarded writer, got status=%d len=%d", resp.StatusCode, len(body))
+	}
+	d.rows(`update settings set vals=vals || '{"monthlyBytes":0}'::jsonb where section='links'`)
+
+	remuxInSite := "/api/v1/files/" + vidID + "/preview?mode=remux"
+	remuxPublic := "/api/v1/public/" + vidTok + "/preview?mode=remux"
+	officeInSite := "/api/v1/files/" + docID + "/preview"
+	officePublic := "/api/v1/public/" + docTok + "/preview"
+
+	// 3. HEAD reads 0 bytes and valid Range 206 reads ONLY the requested slice (never full-file reads or hashing)
+	//    across HLS .ts byte-range, derived remux .mp4, and derived office .pdf.
+	for _, tc := range []struct {
+		label, path, cookie, mode, rng, wantCR string
+		wantSlice                              []byte
+		wantLen                                int64
+	}{
+		{"in-site HLS .ts Range 206", inSiteTSURL, userCookie, "hls", "bytes=200-399", "bytes 200-399/40960", tsPayload[200:400], 200},
+		{"public HLS .ts Range 206", publicTSURL, "", "hls", "bytes=200-399", "bytes 200-399/40960", tsPayload[200:400], 200},
+		{"in-site remux .mp4 Range 206", remuxInSite, userCookie, "remux", "bytes=512-1023", "bytes 512-1023/40960", mp4Payload[512:1024], 512},
+		{"public remux .mp4 Range 206", remuxPublic, "", "remux", "bytes=512-1023", "bytes 512-1023/40960", mp4Payload[512:1024], 512},
+		{"in-site office .pdf Range 206", officeInSite, userCookie, "office", "bytes=512-1023", "bytes 512-1023/40960", pdfPayload[512:1024], 512},
+		{"public office .pdf Range 206", officePublic, "", "office", "bytes=512-1023", "bytes 512-1023/40960", pdfPayload[512:1024], 512},
+	} {
+		var headCounter *countingReadSeeker
+		afterDerivativeStreamOpen = func(mode, _ string, rs io.ReadSeeker) io.ReadSeeker {
+			if mode == tc.mode {
+				headCounter = &countingReadSeeker{ReadSeeker: rs}
+				return headCounter
+			}
+			return rs
+		}
+		hResp, hBody, hErr := doReq("HEAD", tc.path, tc.cookie, nil)
+		afterDerivativeStreamOpen = nil
+		if hErr != nil || hResp.StatusCode != 200 || hResp.Header.Get("Content-Length") != "40960" || len(hBody) != 0 {
+			t.Fatalf("%s HEAD expected 200 CL=40960 empty body, got resp=%v len=%d err=%v", tc.label, hResp, len(hBody), hErr)
+		}
+		if headCounter == nil || headCounter.readBytes != 0 {
+			t.Fatalf("%s HEAD must read 0 derivative bytes, got %+v", tc.label, headCounter)
+		}
+
+		var rngCounter *countingReadSeeker
+		afterDerivativeStreamOpen = func(mode, _ string, rs io.ReadSeeker) io.ReadSeeker {
+			if mode == tc.mode {
+				rngCounter = &countingReadSeeker{ReadSeeker: rs}
+				return rngCounter
+			}
+			return rs
+		}
+		rResp, rBody, rErr := doReq("GET", tc.path, tc.cookie, map[string]string{"Range": tc.rng})
+		afterDerivativeStreamOpen = nil
+		if rErr != nil || rResp.StatusCode != 206 || rResp.Header.Get("Content-Range") != tc.wantCR || !bytes.Equal(rBody, tc.wantSlice) {
+			t.Fatalf("%s expected 206 exact slice, got resp=%v len=%d err=%v", tc.label, rResp, len(rBody), rErr)
+		}
+		if rngCounter == nil || rngCounter.readBytes != tc.wantLen {
+			t.Fatalf("%s must read exactly %d bytes (no extra full read), got %+v", tc.label, tc.wantLen, rngCounter)
+		}
+		assertMediaSlotsIdle(tc.label)
+	}
+
+	// 4. Conditional ETag 304 Not Modified on derived preview reads 0 bytes and never triggers false abort.
+	if resp, body, err := doReq("GET", remuxInSite, userCookie, map[string]string{"If-None-Match": fmt.Sprintf("%q", remuxHash)}); err != nil || resp.StatusCode != 304 || len(body) != 0 {
+		t.Fatalf("derived remux If-None-Match expected 304 empty body, got resp=%v len=%d err=%v", resp, len(body), err)
+	}
+	assertMediaSlotsIdle("derived 304")
+
+	// 5. Post-response mid-stream short read & read error on full 200 and large Range 206 across HLS .ts, remux .mp4, and office .pdf:
+	//    every fault aborts the HTTP stream (client sees transport error, not clean EOF) and releases all playback/derivative slots.
+	for _, tc := range []struct {
+		label, path, cookie, mode, rng string
+		wantStatus                     int
+		wantMaxBytes                   int
+		wrap                           func(io.ReadSeeker) io.ReadSeeker
+	}{
+		{
+			label: "in-site HLS .ts full-200 short read", path: inSiteTSURL, cookie: userCookie, mode: "hls", wantStatus: 200, wantMaxBytes: 40960,
+			wrap: func(rs io.ReadSeeker) io.ReadSeeker { return &shortReadSeeker{ReadSeeker: rs, remain: 33000} },
+		},
+		{
+			label: "public HLS .ts Range-206 short read", path: publicTSURL, cookie: "", mode: "hls", rng: "bytes=0-36863", wantStatus: 206, wantMaxBytes: 36864,
+			wrap: func(rs io.ReadSeeker) io.ReadSeeker { return &shortReadSeeker{ReadSeeker: rs, remain: 33000} },
+		},
+		{
+			label: "public HLS .ts Range-206 read error", path: publicTSURL, cookie: "", mode: "hls", rng: "bytes=0-36863", wantStatus: 206, wantMaxBytes: 36864,
+			wrap: func(rs io.ReadSeeker) io.ReadSeeker {
+				return &failAfterReadSeeker{ReadSeeker: rs, remain: 33000, err: errors.New("injected hls ts read error")}
+			},
+		},
+		{
+			label: "in-site remux .mp4 full-200 short read", path: remuxInSite, cookie: userCookie, mode: "remux", wantStatus: 200, wantMaxBytes: 40960,
+			wrap: func(rs io.ReadSeeker) io.ReadSeeker { return &shortReadSeeker{ReadSeeker: rs, remain: 33000} },
+		},
+		{
+			label: "public remux .mp4 Range-206 read error", path: remuxPublic, cookie: "", mode: "remux", rng: "bytes=0-36863", wantStatus: 206, wantMaxBytes: 36864,
+			wrap: func(rs io.ReadSeeker) io.ReadSeeker {
+				return &failAfterReadSeeker{ReadSeeker: rs, remain: 33000, err: errors.New("injected remux read error")}
+			},
+		},
+		{
+			label: "in-site office .pdf full-200 short read", path: officeInSite, cookie: userCookie, mode: "office", wantStatus: 200, wantMaxBytes: 40960,
+			wrap: func(rs io.ReadSeeker) io.ReadSeeker { return &shortReadSeeker{ReadSeeker: rs, remain: 33000} },
+		},
+		{
+			label: "public office .pdf Range-206 short read", path: officePublic, cookie: "", mode: "office", rng: "bytes=0-36863", wantStatus: 206, wantMaxBytes: 36864,
+			wrap: func(rs io.ReadSeeker) io.ReadSeeker { return &shortReadSeeker{ReadSeeker: rs, remain: 33000} },
+		},
+	} {
+		afterDerivativeStreamOpen = func(mode, _ string, rs io.ReadSeeker) io.ReadSeeker {
+			if mode == tc.mode {
+				return tc.wrap(rs)
+			}
+			return rs
+		}
+		var hdr map[string]string
+		if tc.rng != "" {
+			hdr = map[string]string{"Range": tc.rng}
+		}
+		resp, body, rerr := doReq("GET", tc.path, tc.cookie, hdr)
+		afterDerivativeStreamOpen = nil
+		if resp == nil || resp.StatusCode != tc.wantStatus {
+			t.Fatalf("%s expected status %d before mid-stream abort, got resp=%v err=%v", tc.label, tc.wantStatus, resp, rerr)
+		}
+		if rerr == nil {
+			t.Fatalf("%s expected client transport error on mid-stream fault, got clean EOF (len=%d)", tc.label, len(body))
+		}
+		if len(body) >= tc.wantMaxBytes {
+			t.Fatalf("%s aborted response must not deliver full %d bytes, got %d", tc.label, tc.wantMaxBytes, len(body))
+		}
+		assertMediaSlotsIdle(tc.label)
+	}
+
+	// 6. Healthy full-200 recovery returns exact 40 KiB bytes across HLS .ts, remux .mp4, and office .pdf.
+	for _, tc := range []struct {
+		label, path, cookie string
+		want                []byte
+	}{
+		{"in-site HLS .ts healthy 200", inSiteTSURL, userCookie, tsPayload},
+		{"public HLS .ts healthy 200", publicTSURL, "", tsPayload},
+		{"in-site remux .mp4 healthy 200", remuxInSite, userCookie, mp4Payload},
+		{"public remux .mp4 healthy 200", remuxPublic, "", mp4Payload},
+		{"in-site office .pdf healthy 200", officeInSite, userCookie, pdfPayload},
+		{"public office .pdf healthy 200", officePublic, "", pdfPayload},
+	} {
+		resp, body, rerr := doReq("GET", tc.path, tc.cookie, nil)
+		if rerr != nil || resp.StatusCode != 200 || !bytes.Equal(body, tc.want) {
+			t.Fatalf("%s expected 200 exact 40 KiB payload, got resp=%v len=%d err=%v", tc.label, resp, len(body), rerr)
+		}
+		assertMediaSlotsIdle(tc.label)
 	}
 }

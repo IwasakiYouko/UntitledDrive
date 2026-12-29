@@ -1557,7 +1557,11 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 	c.w.Header().Set("ETag", fmt.Sprintf("%q", hash))
 	c.after = func() {
 		defer cleanup()
-		http.ServeContent(c.guarded(c.w, f.s("id")), c.r, "preview"+extension, time.Time{}, file)
+		var rs io.ReadSeeker = file
+		if afterDerivativeStreamOpen != nil {
+			rs = afterDerivativeStreamOpen(mode, "preview"+extension, rs)
+		}
+		c.serveGuardedReadSeeker(c.w, f.s("id"), "preview"+extension, time.Time{}, rs)
 	}
 	return nil
 }
