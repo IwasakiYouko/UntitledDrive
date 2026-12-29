@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {h, lang, pref, state, t, img, field, input, div, row, card, title, btn, hint, modal, confirmAssetAction, isUncertainResponse, toast, fail, message, refresh, brand, link, date, pages, defaultBrandLogo, defaultFavicon, safeAssetURL, siteLogoSrc, syncBrandIcons, normalizeLangCode, siteText, colors, lazyChunk, retry, type PageLang, type Child} from './ui'
+import {h, lang, pref, state, t, img, field, input, div, row, card, title, btn, hint, modal, confirmAssetAction, isUncertainResponse, toast, fail, message, refresh, brand, link, date, pages, defaultBrandLogo, defaultFavicon, safeAssetURL, siteLogoSrc, syncBrandIcons, normalizeLangCode, siteText, colors, type PageLang, type Child} from './ui'
 import {api, response, type Data} from './api'
 import {frontendRuntimeNotices, mitLicenseText} from './notices'
+import {agpl3LicenseText} from './license-agpl3'
 
 declare const __DRIVE_FONT_NOTICE_HREF__:string|undefined
 declare const __DRIVE_FONT_OFL_HREF__:string|undefined
@@ -34,7 +35,16 @@ function resolveSafeRelativeRepoHref(href:string,repoBase?:string):string{
  }catch{}
  return ''
 }
-function inline(line:string,el:HTMLElement,stats:{ignored:number},vars?:Record<string,string>,opts?:{relativeRepoBase?:string}){
+function makeExternalLink(label:string,href:string,readLang?:PageLang){
+ const a=h('a','',label)
+ a.href=href;a.rel='noopener noreferrer nofollow';a.target='_blank'
+ const arrow=h('span','',' ↗')
+ arrow.setAttribute('aria-hidden','true')
+ const sr=h('span','srOnly',readLang?pickLang(readLang,'（在新窗口打开外部链接）| (opens external link in a new tab)|（外部リンクを新しいタブで開きます）'):t('（在新窗口打开外部链接）| (opens external link in a new tab)|（外部リンクを新しいタブで開きます）'))
+ a.append(arrow,sr)
+ return a
+}
+function inline(line:string,el:HTMLElement,stats:{ignored:number},vars?:Record<string,string>,opts?:{relativeRepoBase?:string;readLang?:PageLang}){
  if(/<\/?[a-z][^>]*>/i.test(line))stats.ignored++
  for(const part of line.split(/(!\[[^\]]*\]\([^)]+\)|\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|\*[^*\s][^*]*\*|`[^`]+`)/g)){
   if(!part)continue
@@ -48,9 +58,7 @@ function inline(line:string,el:HTMLElement,stats:{ignored:number},vars?:Record<s
   if(linkMatch){
    const label=applyPlainVars(linkMatch[1],vars),href=linkMatch[2].trim()
    if(/^https:\/\/[^\s]+$/i.test(href)){
-    const a=h('a','',label+' ↗')
-    a.href=href;a.rel='noopener noreferrer nofollow';a.target='_blank'
-    el.append(a)
+    el.append(makeExternalLink(label,href,opts?.readLang))
    }else if(/^mailto:[^\s@]+@[^\s@]+\.[^\s@]+$/i.test(href)){
     const a=h('a','',label);a.href=href;el.append(a)
    }else if(safeInternalPages.has(href)){
@@ -58,9 +66,7 @@ function inline(line:string,el:HTMLElement,stats:{ignored:number},vars?:Record<s
    }else{
     const relHref=resolveSafeRelativeRepoHref(href,opts?.relativeRepoBase)
     if(relHref){
-     const a=h('a','',label+' ↗')
-     a.href=relHref;a.rel='noopener noreferrer nofollow';a.target='_blank'
-     el.append(a)
+     el.append(makeExternalLink(label,relHref,opts?.readLang))
     }else{
      stats.ignored++
      el.append(label)
@@ -87,6 +93,8 @@ function isTableSepLine(line:string):boolean{
 export function markdownWithStats(source:string,contentLang?:PageLang,vars?:Record<string,string>,opts?:{relativeRepoBase?:string}):{el:HTMLElement;ignoredCount:number}{
  const article=h('article','wrap stack')
  if(contentLang)article.lang=contentLang==='zh'?'zh-CN':contentLang
+ const uiL:PageLang=contentLang||normalizeLangCode(lang())
+ const inlineOpts={...opts,readLang:uiL}
  const stats={ignored:0}
  const lines=source.split(/\r?\n/)
  let code:HTMLElement|undefined,ul:HTMLElement|undefined,ol:HTMLElement|undefined
@@ -95,7 +103,13 @@ export function markdownWithStats(source:string,contentLang?:PageLang,vars?:Reco
   if(line.startsWith('```')){
    ul=undefined;ol=undefined
    if(code)code=undefined
-   else{code=h('pre','wrap');code.tabIndex=0;article.append(code)}
+   else{
+    code=h('pre','codeScroll')
+    code.tabIndex=0
+    code.setAttribute('role','region')
+    code.setAttribute('aria-label',pickLang(uiL,'代码块（支持键盘横向滚动）|Code block (keyboard horizontally scrollable)|コードブロック（キーボード横スクロール対応）'))
+    article.append(code)
+   }
    continue
   }
   if(code){code.append(applyPlainVars(line,vars)+'\n');continue}
@@ -104,14 +118,14 @@ export function markdownWithStats(source:string,contentLang?:PageLang,vars?:Reco
    const headers=splitTableRow(line)
    const tbl=h('table','mdTable')
    const thead=h('thead'),trHead=h('tr')
-   for(const cell of headers){const th=h('th');inline(cell,th,stats,vars,opts);trHead.append(th)}
+   for(const cell of headers){const th=h('th');th.scope='col';inline(cell,th,stats,vars,inlineOpts);trHead.append(th)}
    thead.append(trHead)
    const tbody=h('tbody')
    i+=2
    while(i<lines.length&&lines[i].trim().startsWith('|')&&lines[i].includes('|')){
     const cells=splitTableRow(lines[i])
     const tr=h('tr')
-    for(let c=0;c<headers.length;c++){const td=h('td');inline(cells[c]||'',td,stats,vars,opts);tr.append(td)}
+    for(let c=0;c<headers.length;c++){const td=h('td');inline(cells[c]||'',td,stats,vars,inlineOpts);tr.append(td)}
     tbody.append(tr)
     i++
    }
@@ -119,29 +133,31 @@ export function markdownWithStats(source:string,contentLang?:PageLang,vars?:Reco
    tbl.append(thead,tbody)
    const wrap=h('div','tableScroll',tbl)
    wrap.tabIndex=0
+   wrap.setAttribute('role','region')
+   wrap.setAttribute('aria-label',pickLang(uiL,'表格（支持键盘左右滚动）|Table (keyboard horizontally scrollable)|表（キーボード横スクロール対応）'))
    article.append(wrap)
    continue
   }
   if(/^[-*] /.test(line)){
    ol=undefined
    if(!ul){ul=h('ul');article.append(ul)}
-   const li=h('li');inline(line.slice(2),li,stats,vars,opts);ul.append(li);continue
+   const li=h('li');inline(line.slice(2),li,stats,vars,inlineOpts);ul.append(li);continue
   }
   if(/^\d+\. /.test(line)){
    ul=undefined
    if(!ol){ol=h('ol');article.append(ol)}
-   const li=h('li');inline(line.replace(/^\d+\. /,''),li,stats,vars,opts);ol.append(li);continue
+   const li=h('li');inline(line.replace(/^\d+\. /,''),li,stats,vars,inlineOpts);ol.append(li);continue
   }
   ul=undefined;ol=undefined
   if(!line.trim())continue
   if(/^---+$/.test(line.trim())){article.append(h('hr'));continue}
   if(/^> ?/.test(line)){
-   const bq=h('blockquote');inline(line.replace(/^> ?/,''),bq,stats,vars,opts);article.append(bq);continue
+   const bq=h('blockquote');inline(line.replace(/^> ?/,''),bq,stats,vars,inlineOpts);article.append(bq);continue
   }
   const heading=/^(#{1,4}) /.exec(line)
   const level=heading?Math.min(4,heading[1].length+1):0
   const el=level?h(level===2?'h2':level===3?'h3':'h4'):h('p')
-  inline(line.slice(heading?.[0].length||0),el,stats,vars,opts);article.append(el)
+  inline(line.slice(heading?.[0].length||0),el,stats,vars,inlineOpts);article.append(el)
  }
  return {el:article,ignoredCount:stats.ignored}
 }
@@ -334,10 +350,7 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
     :`{site} 是一个用于存放和分享文件的自建云盘站点，可在电脑或手机浏览器登录继续使用。\n\n## 你可以在这里做什么\n- **存文件**：支持单个文件与文件夹上传，大文件断网后可在恢复连接时续传。\n- **直接打开看**：常见图片、文档、音频与视频大多可在浏览器中直接查看，无需先保存到本地。\n- **站内协作共享**：可将文件夹按只读或可写权限共享给站内其他成员。\n- **链接分享**：支持按需设置密码、有效期或访问次数，随时可撤销。\n- **找回误操作**：误删文件可在回收站保留期内还原，覆盖文件可查看历史版本。\n\n## 你的文件怎么管理\n文件由本站运营者存放与维护。回收站与历史版本仅保留有限时间，本站不承诺永不中断或永不丢失，重要文件请自行保留独立备份。数据记录与服务披露见[隐私政策](/privacy)，使用规则见[服务条款](/terms)。\n\n## 遇到问题找谁\n- **账号、空间、文件或分享问题**：请联系{contact}。\n- **软件本身的问题或建议**：可前往 [UntitledDrive 官方项目页面](${pUrl}) 反馈（公开页面，请勿发布密码、私人文件或分享链接）。\n\n## {site} 和 UntitledDrive 是什么关系\n{site} 由本站运营者独立运行与管理；UntitledDrive 是本站使用的开源软件，软件项目不保管本站的账号与文件。`
    appendMarkdownBlock(L('关于本站|About this site|このサイトについて'),builtinMd,readLang,false,false,aboutVars)
   }
-  const repoLink=h('a','',pUrl+' ↗')
-  repoLink.href=pUrl
-  repoLink.target='_blank'
-  repoLink.rel='noopener noreferrer nofollow'
+  const repoLink=makeExternalLink(pUrl,pUrl,readLang)
   const fontNoticeHref=typeof __DRIVE_FONT_NOTICE_HREF__==='string'&&__DRIVE_FONT_NOTICE_HREF__?__DRIVE_FONT_NOTICE_HREF__:'/fonts/NOTICE.txt'
   const fontOflHref=typeof __DRIVE_FONT_OFL_HREF__==='string'&&__DRIVE_FONT_OFL_HREF__?__DRIVE_FONT_OFL_HREF__:'/fonts/OFL.txt'
   const fontNoticeLink=h('a','',L('字体声明（NOTICE.txt）|Font notice (NOTICE.txt)|フォント表示（NOTICE.txt）'))
@@ -375,29 +388,21 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
   const agplSummary=h('summary','',L('查看 AGPL-3.0-only 许可证全文（本地离线原文）|View AGPL-3.0-only license text (offline verbatim)|AGPL-3.0-only ライセンス全文を表示（オフライン原文）'))
   const agplBody=h('div','stack')
   agplDetails.append(agplSummary,agplBody)
-  let agplLoaded=false,agplLoading=false
-  const loadAgplText=()=>{
-   if(agplLoaded||agplLoading)return
-   agplLoading=true
-   agplBody.replaceChildren(h('div','loading',L('加载中…|Loading…|読み込み中…')))
-   void lazyChunk(()=>import('./license-agpl3')).then(m=>{
-    agplLoading=false
-    agplLoaded=true
-    const pre=h('pre','wrap',m.agpl3LicenseText)
-    pre.lang='en'
-    pre.tabIndex=0
-    pre.setAttribute('role','region')
-    pre.setAttribute('aria-label',L('AGPL-3.0-only 许可证原文|AGPL-3.0-only verbatim license text|AGPL-3.0-only ライセンス原文'))
-    agplBody.replaceChildren(
-     h('p','muted wrap',L('以下为随程序内置的 GNU Affero General Public License v3.0 英文原文（未翻译、离线可读，仅适用第 3 版即 AGPL-3.0-only）。|Verbatim GNU Affero General Public License v3.0 text bundled offline (untranslated; applies strictly as version 3 only, AGPL-3.0-only).|以下はプログラムに同梱された GNU Affero General Public License v3.0 の英語原文です（翻訳なし・オフライン閲覧可・第3版のみ適用 AGPL-3.0-only）。')),
-     pre
-    )
-   },e=>{
-    agplLoading=false
-    agplBody.replaceChildren(h('p','error wrap',message(e)),row(btn(retry,loadAgplText,'outline')))
-   })
+  let agplMounted=false
+  const mountAgplText=()=>{
+   if(agplMounted)return
+   agplMounted=true
+   const pre=h('pre','wrap',agpl3LicenseText)
+   pre.lang='en'
+   pre.tabIndex=0
+   pre.setAttribute('role','region')
+   pre.setAttribute('aria-label',L('AGPL-3.0-only 许可证原文|AGPL-3.0-only verbatim license text|AGPL-3.0-only ライセンス原文'))
+   agplBody.replaceChildren(
+    h('p','muted wrap',L('以下为随程序内置的 GNU Affero General Public License v3.0 英文原文（未翻译、页面载入后断网亦可读，仅适用第 3 版即 AGPL-3.0-only）。|Verbatim GNU Affero General Public License v3.0 text bundled offline (untranslated, readable even after disconnecting; applies strictly as version 3 only, AGPL-3.0-only).|以下はプログラムに同梱された GNU Affero General Public License v3.0 の英語原文です（翻訳なし・オフライン閲覧可・第3版のみ適用 AGPL-3.0-only）。')),
+    pre
+   )
   }
-  agplDetails.addEventListener('toggle',()=>{if(agplDetails.open)loadAgplText()})
+  agplDetails.addEventListener('toggle',()=>{if(agplDetails.open)mountAgplText()})
   agplDetails.addEventListener('keydown',ev=>{
    if(ev.key==='Escape'&&agplDetails.open){ev.preventDefault();ev.stopPropagation();agplDetails.open=false;agplSummary.focus({preventScroll:true})}
   })
