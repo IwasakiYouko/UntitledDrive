@@ -1095,7 +1095,7 @@ func (c *request) serveBundleQueueSSE(p []string, pf bundlePreflightInfo) {
 	hdr.Set("Cache-Control", "private, no-cache, no-store, no-transform")
 	hdr.Set("X-Accel-Buffering", "no")
 	hdr.Set("X-Content-Type-Options", "nosniff")
-	hdr.Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	hdr.Set("Content-Security-Policy", "default-src 'none'; sandbox; frame-ancestors 'none'")
 	hdr.Set("Referrer-Policy", "no-referrer")
 	c.w.WriteHeader(http.StatusOK)
 
