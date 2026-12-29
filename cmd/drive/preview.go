@@ -1535,20 +1535,26 @@ func (c *request) stream(f M, op string, public bool) any {
 	ext := strings.ToLower(path.Ext(name))
 	typ := mime.TypeByExtension(ext)
 	disp := "attachment"
+	isTextPreview := false
 	if op == "preview" {
 		switch ext {
 		case ".txt", ".md", ".go", ".js", ".json", ".csv", ".log", ".xml", ".css", ".py", ".yaml", ".yml", ".ts", ".srt", ".html", ".svg":
 			typ = "text/plain; charset=utf-8"
+			isTextPreview = true
 		case ".pdf", ".bmp", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".mp4", ".webm", ".mov", ".ogg", ".mp3", ".flac", ".wav", ".m4a":
 		default:
 			fail(415, "unsupported", "暂不支持此预览格式")
 		}
 		disp = "inline"
 	}
+	t, _ := time.Parse(time.RFC3339Nano, f.s("updatedAt"))
+	if isTextPreview {
+		c.after = func() { defer src.Close(); c.serveTextPreview(w, f, name, t, src) }
+		return nil
+	}
 	w.Header().Set("Content-Type", fallback(typ, "application/octet-stream"))
 	w.Header().Set("Content-Disposition", mime.FormatMediaType(disp, map[string]string{"filename": name}))
 	w.Header().Set("ETag", fmt.Sprintf("%q", f.s("hash")))
-	t, _ := time.Parse(time.RFC3339Nano, f.s("updatedAt"))
 	if op == "preview" && (videoExt.MatchString(ext) || audioExt.MatchString(ext)) {
 		releaseFG := acquireForegroundPlaybackStream()
 		c.onExit = append(c.onExit, releaseFG)
@@ -1557,6 +1563,141 @@ func (c *request) stream(f M, op string, public bool) any {
 		c.after = func() { defer src.Close(); c.serveSingleFile(w, f, name, t, src) }
 	}
 	return nil
+}
+
+const (
+	textPreviewDefaultCap int64 = 512 << 10
+	textPreviewMaxCap     int64 = 5 << 20
+)
+
+func parseZeroPrefixRange(raw string) (int64, bool) {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "bytes=") {
+		return 0, false
+	}
+	spec := strings.TrimSpace(strings.TrimPrefix(s, "bytes="))
+	if strings.Contains(spec, ",") {
+		return 0, false
+	}
+	parts := strings.Split(spec, "-")
+	if len(parts) != 2 || strings.TrimSpace(parts[0]) != "0" {
+		return 0, false
+	}
+	endStr := strings.TrimSpace(parts[1])
+	if endStr == "" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(endStr, 10, 64)
+	if err != nil || n < 0 || n >= textPreviewMaxCap {
+		return 0, false
+	}
+	return n, true
+}
+
+func ifNoneMatchHits(header, etag string) bool {
+	if etag == "" || etag == `""` {
+		return false
+	}
+	for _, part := range strings.Split(header, ",") {
+		tok := strings.TrimSpace(part)
+		if tok == "*" || tok == etag || strings.TrimPrefix(tok, "W/") == etag {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *request) serveTextPreview(w http.ResponseWriter, f M, name string, mod time.Time, src blobReader) {
+	rawRange := strings.TrimSpace(c.r.Header.Get("Range"))
+	hasRange := rawRange != ""
+	capLimit := textPreviewDefaultCap
+	if hasRange {
+		reqEnd, ok := parseZeroPrefixRange(rawRange)
+		if !ok {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": name}))
+			w.Header().Set("ETag", fmt.Sprintf("%q", f.s("hash")))
+			c.serveSingleFile(w, f, name, mod, src)
+			return
+		}
+		capLimit = reqEnd + 1
+	}
+	etag := fmt.Sprintf("%q", f.s("hash"))
+	if inm := c.r.Header.Get("If-None-Match"); inm != "" && ifNoneMatchHits(inm, etag) {
+		w.Header().Set("ETag", etag)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	total := src.Size()
+	if total < 0 {
+		fail(503, "preview_read_interrupted", "读取预览内容时连接或存储中断，请稍后重试")
+	}
+	want := total
+	truncated := false
+	if want > capLimit {
+		want = capLimit
+		truncated = true
+	}
+	status := http.StatusOK
+	if hasRange && total > 0 {
+		status = http.StatusPartialContent
+	}
+	var buf []byte
+	if c.r.Method != "HEAD" && want > 0 {
+		if _, err := src.Seek(0, io.SeekStart); err != nil {
+			if c.r != nil && c.r.Context().Err() != nil {
+				fail(499, "cancelled", "请求已取消")
+			}
+			fail(503, "preview_read_interrupted", "读取预览内容时连接或存储中断，请稍后重试")
+		}
+		buf = make([]byte, want)
+		var off int64
+		for off < want {
+			if c.r != nil && c.r.Context().Err() != nil {
+				fail(499, "cancelled", "请求已取消")
+			}
+			end := off + 32<<10
+			if end > want {
+				end = want
+			}
+			n, err := io.ReadFull(src, buf[off:end])
+			off += int64(n)
+			if err != nil {
+				if c.r != nil && c.r.Context().Err() != nil {
+					fail(499, "cancelled", "请求已取消")
+				}
+				fail(503, "preview_read_interrupted", "读取预览内容时连接或存储中断，请稍后重试")
+			}
+		}
+		if !truncated && f.s("hash") != "" {
+			if fmt.Sprintf("%x", sha256.Sum256(buf)) != f.s("hash") {
+				fail(503, "corrupt", "文件内容校验失败")
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": name}))
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Accept-Ranges", "bytes")
+	if truncated {
+		w.Header().Set("X-Preview-Truncated", "1")
+	} else {
+		w.Header().Set("X-Preview-Truncated", "0")
+	}
+	w.Header().Set("X-Preview-Total-Bytes", strconv.FormatInt(total, 10))
+	w.Header().Set("Content-Length", strconv.FormatInt(want, 10))
+	if status == http.StatusPartialContent {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", want-1, total))
+	}
+	if !mod.IsZero() {
+		w.Header().Set("Last-Modified", mod.UTC().Format(http.TimeFormat))
+	}
+	if c.r.Method == "HEAD" || want == 0 {
+		w.WriteHeader(status)
+		return
+	}
+	w.WriteHeader(status)
+	c.serveGuardedBytes(w, f.s("id"), buf)
 }
 type archiveReadAtGuard struct {
 	r     io.ReaderAt

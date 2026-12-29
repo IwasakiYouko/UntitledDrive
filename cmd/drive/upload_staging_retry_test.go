@@ -3368,3 +3368,191 @@ func TestArchiveListingReadInterruptionEmptyZipAndNoFullRead(t *testing.T) {
 		}
 	}
 }
+
+type countingStreamBlobReader struct {
+	blobReader
+	readBytes int64
+	failAfter int64
+	failErr   error
+	shortCut  bool
+	flipByte  bool
+}
+
+func (r *countingStreamBlobReader) Read(p []byte) (int, error) {
+	if r.failAfter >= 0 && r.readBytes >= r.failAfter {
+		if r.shortCut {
+			return 0, io.EOF
+		}
+		return 0, r.failErr
+	}
+	req := p
+	if r.failAfter >= 0 && r.readBytes+int64(len(req)) > r.failAfter {
+		req = p[:r.failAfter-r.readBytes]
+	}
+	n, err := r.blobReader.Read(req)
+	if r.flipByte && n > 0 && r.readBytes == 0 {
+		req[0] ^= 0x01
+	}
+	r.readBytes += int64(n)
+	if err == nil && r.failAfter >= 0 && r.readBytes >= r.failAfter {
+		if r.shortCut {
+			return n, io.EOF
+		}
+		return n, r.failErr
+	}
+	return n, err
+}
+
+func TestTextPreviewCapZeroByteAndMidStreamInterruption(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	cookie := seedUserSession(d, "txtprev-u", "user", 64<<20)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	upload := func(name string, payload []byte) string {
+		t.Helper()
+		buf, ct := multipartBody(t, "", name, payload)
+		rec := callDrive("POST", "/api/v1/files", cookie, buf, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	mkLink := func(fid string) string {
+		t.Helper()
+		rec := callDrive("POST", "/api/v1/links", cookie, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, fid)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("link %s: %d %s", fid, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("token")
+	}
+
+	// 1. Oversized text file (600 KiB > 512 KiB preview cap), small CSV, and 0-byte Markdown file.
+	bigPayload := bytes.Repeat([]byte("line-0123456789abcdef\n"), 28000) // 616,000 B > 524,288 B
+	bigID := upload("large.log", bigPayload)
+	bigTok := mkLink(bigID)
+
+	smallPayload := []byte("colA,colB\n1,hello\n2,world\n")
+	smallID := upload("data.csv", smallPayload)
+	smallTok := mkLink(smallID)
+
+	emptyID := upload("empty.md", []byte{})
+	emptyTok := mkLink(emptyID)
+
+	origHook := afterFileStreamOpen
+	t.Cleanup(func() { afterFileStreamOpen = origHook })
+
+	rangeHdr := map[string]string{"Range": "bytes=0-524287"}
+
+	// Normal preview length cap (Range and non-Range) must read ONLY 524,288 bytes (never full 616,000 B) and set X-Preview-Truncated=1.
+	for _, tc := range []struct {
+		label, path, ck string
+		hdr             map[string]string
+		wantCode        int
+	}{
+		{"in-site ranged cap", "/api/v1/files/" + bigID + "/preview", cookie, rangeHdr, 206},
+		{"public ranged cap", "/api/v1/public/" + bigTok + "/preview", "", rangeHdr, 206},
+		{"public uncapped-req bounded", "/api/v1/public/" + bigTok + "/preview", "", nil, 200},
+	} {
+		var counter *countingStreamBlobReader
+		afterFileStreamOpen = func(fid string, src blobReader) blobReader {
+			if fid == bigID {
+				counter = &countingStreamBlobReader{blobReader: src, failAfter: -1}
+				return counter
+			}
+			return src
+		}
+		rec := callDrive("GET", tc.path, tc.ck, nil, tc.hdr)
+		afterFileStreamOpen = nil
+		if rec.Code != tc.wantCode {
+			t.Fatalf("%s expected %d, got %d %s", tc.label, tc.wantCode, rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("X-Preview-Truncated") != "1" || rec.Header().Get("X-Preview-Total-Bytes") != strconv.Itoa(len(bigPayload)) {
+			t.Fatalf("%s unexpected truncation headers: trunc=%q total=%q", tc.label, rec.Header().Get("X-Preview-Truncated"), rec.Header().Get("X-Preview-Total-Bytes"))
+		}
+		if rec.Body.Len() != 524288 || !bytes.Equal(rec.Body.Bytes(), bigPayload[:524288]) {
+			t.Fatalf("%s body mismatch: len=%d", tc.label, rec.Body.Len())
+		}
+		if counter == nil || counter.readBytes != 524288 {
+			t.Fatalf("%s must read exactly 524288 bytes without reading full file, got %+v", tc.label, counter)
+		}
+	}
+
+	// Mid-stream I/O error and short read inside preview window return 503 preview_read_interrupted (NEVER 200/206 partial text).
+	for _, tc := range []struct {
+		label, fid, path, ck string
+		hdr                  map[string]string
+		failAfter            int64
+		shortCut             bool
+	}{
+		{"in-site big EIO mid-window", bigID, "/api/v1/files/" + bigID + "/preview", cookie, rangeHdr, 4096, false},
+		{"public big short-read mid-window", bigID, "/api/v1/public/" + bigTok + "/preview", "", rangeHdr, 8192, true},
+		{"public big no-range EIO", bigID, "/api/v1/public/" + bigTok + "/preview", "", nil, 1024, false},
+		{"public small short-read", smallID, "/api/v1/public/" + smallTok + "/preview", "", rangeHdr, 10, true},
+	} {
+		afterFileStreamOpen = func(fid string, src blobReader) blobReader {
+			if fid == tc.fid {
+				return &countingStreamBlobReader{blobReader: src, failAfter: tc.failAfter, failErr: errors.New("injected read error"), shortCut: tc.shortCut}
+			}
+			return src
+		}
+		rec := callDrive("GET", tc.path, tc.ck, nil, tc.hdr)
+		afterFileStreamOpen = nil
+		if rec.Code != 503 || decodeJSON(t, rec).s("code") != "preview_read_interrupted" {
+			t.Fatalf("%s expected 503 preview_read_interrupted, got %d %s", tc.label, rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("X-Preview-Truncated") != "" {
+			t.Fatalf("%s failed preview must not emit X-Preview-Truncated, got %q", tc.label, rec.Header().Get("X-Preview-Truncated"))
+		}
+	}
+
+	// Complete small CSV preview: normal 206 with X-Preview-Truncated=0; HEAD reads 0 bytes; flipped byte triggers 503 corrupt.
+	{
+		var headCounter *countingStreamBlobReader
+		afterFileStreamOpen = func(fid string, src blobReader) blobReader {
+			if fid == smallID {
+				headCounter = &countingStreamBlobReader{blobReader: src, failAfter: -1}
+				return headCounter
+			}
+			return src
+		}
+		hRec := callDrive("HEAD", "/api/v1/public/"+smallTok+"/preview", "", nil, rangeHdr)
+		afterFileStreamOpen = nil
+		if hRec.Code != 206 || hRec.Header().Get("X-Preview-Truncated") != "0" || hRec.Body.Len() != 0 {
+			t.Fatalf("public small HEAD expected 206 trunc=0, got %d trunc=%q len=%d", hRec.Code, hRec.Header().Get("X-Preview-Truncated"), hRec.Body.Len())
+		}
+		if headCounter == nil || headCounter.readBytes != 0 {
+			t.Fatalf("HEAD preview must read 0 bytes, got %+v", headCounter)
+		}
+
+		gRec := callDrive("GET", "/api/v1/public/"+smallTok+"/preview", "", nil, rangeHdr)
+		if gRec.Code != 206 || gRec.Header().Get("X-Preview-Truncated") != "0" || !bytes.Equal(gRec.Body.Bytes(), smallPayload) {
+			t.Fatalf("public small GET expected 206 trunc=0 full payload, got %d trunc=%q", gRec.Code, gRec.Header().Get("X-Preview-Truncated"))
+		}
+
+		afterFileStreamOpen = func(fid string, src blobReader) blobReader {
+			if fid == smallID {
+				return &countingStreamBlobReader{blobReader: src, failAfter: -1, flipByte: true}
+			}
+			return src
+		}
+		cRec := callDrive("GET", "/api/v1/public/"+smallTok+"/preview", "", nil, rangeHdr)
+		afterFileStreamOpen = nil
+		if cRec.Code != 503 || decodeJSON(t, cRec).s("code") != "corrupt" {
+			t.Fatalf("corrupt small text preview expected 503 corrupt, got %d %s", cRec.Code, cRec.Body.String())
+		}
+	}
+
+	// 0-byte Markdown preview with Range: bytes=0-524287 succeeds with 200 (not 416), while /download keeps RFC 9110 416.
+	for _, tc := range []struct{ label, path, ck string }{
+		{"in-site empty md preview", "/api/v1/files/" + emptyID + "/preview", cookie},
+		{"public empty md preview", "/api/v1/public/" + emptyTok + "/preview", ""},
+	} {
+		rec := callDrive("GET", tc.path, tc.ck, nil, rangeHdr)
+		if rec.Code != 200 || rec.Body.Len() != 0 || rec.Header().Get("X-Preview-Truncated") != "0" || rec.Header().Get("X-Preview-Total-Bytes") != "0" {
+			t.Fatalf("%s expected 200 empty trunc=0, got %d len=%d trunc=%q", tc.label, rec.Code, rec.Body.Len(), rec.Header().Get("X-Preview-Truncated"))
+		}
+	}
+	if dl416 := callDrive("GET", "/api/v1/public/"+emptyTok+"/download", "", nil, rangeHdr); dl416.Code != 416 {
+		t.Fatalf("0-byte /download with Range must remain 416, got %d", dl416.Code)
+	}
+}
