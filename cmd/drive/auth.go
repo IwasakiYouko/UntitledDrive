@@ -1267,6 +1267,12 @@ func (c *request) auth() any {
 		site["installed"] = c.one("select id from users limit 1") != nil
 		site["registration"] = a.b("registration")
 		site["oauthAutoRegister"] = a.b("registration") && a.b("oauthAutoRegister")
+		if a.b("registration") {
+			site["registrationApproval"] = a.b("approval")
+			if doms := extractAllowedEmailDomains(a); len(doms) > 0 {
+				site["registrationEmailDomains"] = doms
+			}
+		}
 		site["providers"] = []M{}
 		if c.settings("providers").b("enabled") {
 			site["providers"] = providerOptions(c.r.UserAgent())

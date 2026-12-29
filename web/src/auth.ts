@@ -189,6 +189,8 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   const providerBox=renderProviderButtons(Array.isArray(state.site.providers)?state.site.providers:[],{action:'login',onPick:p=>oauth(p),inWeChat:/micromessenger/i.test(navigator.userAgent),signal})
   if(providerBox)box.append(providerBox)
  }
+ }else if(register&&!token&&!state.site.registration){
+ box.append(title(reg),hint('当前站点未开放公开注册，请使用管理员提供的邀请链接注册或返回登录。|Public registration is disabled on this site. Use an invitation link from an administrator or return to sign in.|公開登録は無効です。管理者から発行された招待リンクを使用するか、ログイン画面へ戻ってください。'),row(link(login,'login','primary')))
  }else if(reset&&!token&&!state.site.emailReset){
  box.append(title(forgot),hint('未启用邮件服务，自助找回密码不可用；如需重置密码请联系管理员获取一次性重置链接。|Email service is not enabled; self-service password reset is unavailable. Contact an administrator for a one-time reset link.|メールサービスが無効のため、セルフサービスでのパスワード再設定は利用できません。管理者に使い捨て再設定リンクの発行を依頼してください。'),row(link(login,'login')))
  }else if(code&&!state.site.emailLogin){
@@ -406,6 +408,24 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  inviteConstraintHint.id='invite-constraint-'+(++authConsentSeq)
  inviteConstraintHint.hidden=true
  let lockedInviteEmail=''
+ const pubEmailDomains=(register&&!token&&Array.isArray(state.site.registrationEmailDomains))
+  ?state.site.registrationEmailDomains.map((x:unknown)=>String(x||'').trim()).filter(Boolean)
+  :[]
+ if(pubEmailDomains.length){
+  email.required=true
+  email.setAttribute('aria-describedby',inviteConstraintHint.id)
+  const domList=pubEmailDomains.map((d:string)=>'@'+d).join(', ')
+  const l=lang()
+  inviteConstraintHint.textContent=l==='en'
+   ?`Public registration is restricted to email addresses under: ${domList}`
+   :l==='ja'
+    ?`公開登録は次のドメインのメールアドレス専用です：${domList}`
+    :`当前站点公开注册仅限以下域名邮箱：${domList}`
+  inviteConstraintHint.hidden=false
+ }
+ const pubApprovalHint=(register&&!token&&state.site.registrationApproval===true)
+  ?h('p','envNotice wrap',t('当前公开注册开启了管理员审核：提交后账号将进入待审核状态，审核通过后方可登录。|Admin approval is enabled for public registration: after submitting, your account will await approval before you can sign in.|公開登録は承認制です。送信後は管理者の承認完了後にログインできるようになります。'))
+  :null
  const pwField=(reset||register)?password():null
  const pwInputEl=pwField?pwField.querySelector<HTMLInputElement>('input[name="password"]'):null
  if(pwInputEl)pwInputEl.autocomplete='new-password'
@@ -458,9 +478,14 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
    hEl.focus({preventScroll:true})
    return
   }
-  const doneHeading=title(r.status==='pending'?'等待管理员审核|Pending approval|承認待ち':done)
+  const isPending=r?.status==='pending'
+  const doneHeading=title(isPending?'等待管理员审核|Pending approval|承認待ち':done)
   doneHeading.tabIndex=-1
-  box.replaceChildren(doneHeading,link(login,'login'))
+  box.replaceChildren(
+   doneHeading,
+   ...(isPending?[hint('注册已提交，正在等待管理员审核；审核通过前暂无法登录或上传文件，审核通过后即可使用账号密码登录。|Registration submitted and awaiting administrator approval. You cannot sign in or upload files until approved; once approved, sign in with your account and password.|登録を受け付けました。管理者の承認待ちです。承認されるまでログインやアップロードはできません。承認後にログインできます。')]:[]),
+   link(login,'login',isPending?'primary':'')
+  )
   doneHeading.focus({preventScroll:true})
  }catch(e){
   if(register&&e instanceof ApiError&&e.status===409&&e.code==='terms_updated'){
@@ -477,7 +502,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   }
   throw e
  }
- },register&&field(labels.username,user,true),displayNameInput&&field(labels.displayName,displayNameInput),!(reset&&token)&&field(labels.email,email,!register),inviteConstraintHint,!register&&!token&&row(itemField('code','text','',true),send),pwField,pwMeterBox,confirmInputEl&&field(reset?'确认新密码|Confirm new password|新しいパスワード（確認）':'确认密码|Confirm password|パスワードの確認',confirmInputEl,true),consentNote,upcomingNote,termsBanner)
+ },register&&field(labels.username,user,true),displayNameInput&&field(labels.displayName,displayNameInput),!(reset&&token)&&field(labels.email,email,!register),inviteConstraintHint,!register&&!token&&row(itemField('code','text','',true),send),pwField,pwMeterBox,confirmInputEl&&field(reset?'确认新密码|Confirm new password|新しいパスワード（確認）':'确认密码|Confirm password|パスワードの確認',confirmInputEl,true),pubApprovalHint,consentNote,upcomingNote,termsBanner)
  if(register){
   submitBtn=authForm.querySelector<HTMLButtonElement>('button[type="submit"],button:not([type])')
   syncSubmitDescribedBy()

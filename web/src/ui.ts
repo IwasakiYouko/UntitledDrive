@@ -94,6 +94,10 @@ const errors:Data={
  invite_invalid:'邀请无效或已过期|Invitation is invalid or expired|招待リンクが無効または期限切れです',
  invite_email_mismatch:'该邀请仅限指定邮箱使用|This invitation is restricted to a specific email address|この招待は指定されたメールアドレス専用です',
  invite_domain_mismatch:'该邀请仅限指定邮箱域名使用|This invitation is restricted to a specific email domain|この招待は指定されたメールドメイン専用です',
+ email_domain_not_allowed:'该邮箱域名不在站点允许的公开注册白名单内|This email domain is not on the site’s public registration allowlist|このメールドメインは公開登録の許可リストに含まれていません',
+ account_pending:'账号正在等待管理员审核，审核通过后方可登录使用|Your account is pending administrator approval. You can sign in once approved.|アカウントは管理者の承認待ちです。承認完了後にログインできます。',
+ account_disabled:'账号已停用，请联系管理员|This account is disabled. Please contact an administrator.|このアカウントは無効化されています。管理者にお問い合わせください。',
+ account_pending_delete:'账号已进入删除等待期，无法登录，请联系管理员|This account is scheduled for deletion and cannot sign in. Contact an administrator.|このアカウントは削除待ち期間中のためログインできません。管理者にお問い合わせください。',
  not_found:'找不到该项目|Item not found|項目が見つかりません',
  invalid_target:'不能将文件夹移动或复制到自身或其子文件夹中，也不能将文件覆盖复制到自身|Cannot move or copy a folder into itself or its subfolder, or overwrite a file onto itself|フォルダを自身や配下のフォルダへ移動・コピーしたり、ファイルを自身へ上書きコピーしたりはできません',
  conflict:'名称重复或内容已变更，请刷新后重试。|Duplicate name or changed content. Refresh and retry.|名前の重複または内容の変更です。更新して再試行してください。',
@@ -350,7 +354,7 @@ function buildForm(label:string,submit:(v:Data)=>unknown,topError:boolean,kids:C
   if(e instanceof ApiError){
    if(['password','invalid_password','password_same'].includes(e.code)){
     targets=allTextInputs.filter(el=>['password','confirmPassword','newPassword'].includes(el.name))
-   }else if(['email_in_use','invite_email_mismatch','invite_domain_mismatch','email_required'].includes(e.code)){
+   }else if(['email_in_use','invite_email_mismatch','invite_domain_mismatch','email_domain_not_allowed','email_required'].includes(e.code)){
     targets=allTextInputs.filter(el=>el.name==='email')
    }else if(['otp_invalidated','totp_challenge_invalidated'].includes(e.code)){
     targets=allTextInputs.filter(el=>el.name==='code')
