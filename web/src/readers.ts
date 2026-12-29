@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {ApiError,api,base,download,response,type Entry} from './api'
-import {btn,card,closeText,date,div,h,hint,input,lang,load,message,modal,row,select,size,t,title,toast,retry,empty} from './ui'
+import {btn,card,closeText,date,div,h,hint,input,lang,load,message,modal,row,select,size,t,title,toast,retry,empty,trackIme} from './ui'
 import {markdown} from './pages'
 
 export function param(path:string,k:string,value:string){
@@ -87,6 +87,7 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
  let url=''
  let ctrl:AbortController|null=null
  let disposed=false
+ let focusAfterRun=false
  const revokeURL=()=>{if(url){URL.revokeObjectURL(url);url=''}}
  dialog.addEventListener('close',()=>{disposed=true;ctrl?.abort();ctrl=null;revokeURL()},{once:true})
  const run=async()=>{
@@ -114,17 +115,30 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
    }else{
     body.replaceChildren(frame)
    }
+   if(focusAfterRun&&dialog.open){
+    focusAfterRun=false
+    dialog.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
+   }
   }catch(e){
    if(disposed||cur.signal.aborted)return
+   const shouldFocus=focusAfterRun&&dialog.open
+   focusAfterRun=false
    if(opts?.isPublic&&e instanceof ApiError&&e.code==='password_required'){
-    body.replaceChildren(h('div','mediaStatus stack',
+    const unlockBtn=btn('重新验证分享密码|Unlock link again|パスワードを再入力',()=>{dialog.close();opts.onAuthLost?.()},'outline')
+    const st=h('div','mediaStatus stack',
      h('p','wrap',message(e)),
-     h('div','row mediaActions',btn('重新验证分享密码|Unlock link again|パスワードを再入力',()=>{dialog.close();opts.onAuthLost?.()},'outline'))
-    ))
+     h('div','row mediaActions',unlockBtn)
+    )
+    st.setAttribute('role','alert')
+    body.replaceChildren(st)
+    if(shouldFocus)unlockBtn.focus({preventScroll:true})
     return
    }
    if(e instanceof ApiError&&(e.status===401||e.status===403||e.status===404||e.status===410||e.status===429)){
-    body.replaceChildren(h('div','mediaStatus stack',h('p','wrap',message(e))))
+    const st=h('div','mediaStatus stack',h('p','wrap',message(e)))
+    st.setAttribute('role','alert')
+    body.replaceChildren(st)
+    if(shouldFocus)dialog.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
     return
    }
    const code=e instanceof ApiError?e.code:''
@@ -174,16 +188,19 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
     actions.push(btn('下载原文件|Download file|ファイルをダウンロード',opts.onDownload,'primary'))
    }
    if(retryable){
-    actions.push(btn(retry,()=>void run(),'outline'))
+    actions.push(btn(retry,()=>{focusAfterRun=true;void run()},'outline'))
    }
    const meta=x.kind==='file'&&Number.isFinite(Number(x.size))?size(x.size):''
-   body.replaceChildren(h('div','mediaStatus stack',
+   const errBox=h('div','mediaStatus stack',
     h('strong','wrap',x.name),
     meta?h('small','muted',meta):null,
     h('p','wrap',headline),
     guide?h('p','muted wrap',guide):null,
     actions.length?h('div','row mediaActions',...actions):null
-   ))
+   )
+   errBox.setAttribute('role','alert')
+   body.replaceChildren(errBox)
+   if(shouldFocus)(actions[actions.length-1]||dialog.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
   }
  }
  void run()
@@ -317,6 +334,8 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  const ctrl=new AbortController()
  let reqCtrl:AbortController|null=null
  let reqSeq=0
+ let focusAfterRetry=false
+ const findIme=trackIme(find,ctrl.signal)
  const dialog=body.closest('dialog')
  const abort=()=>{ctrl.abort();reqCtrl?.abort();reqCtrl=null}
  dialog?.addEventListener('close',abort,{once:true})
@@ -402,7 +421,8 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  area.replaceChildren(...(opts?.notice?[hint(opts.notice)]:[]),...(partial?[h('p','muted wrap',partialNotice())]:[]),...(q?[hint(matches.length+' '+t('行|lines|行'))]:[]),result)
  }
  coding.onchange=render
- find.oninput=render
+ find.oninput=()=>{if(!findIme.active)render()}
+ find.addEventListener('compositionend',()=>render(),{signal:ctrl.signal})
  tools.append(coding,find)
  if(isMD){
   mdToggle=btn('原文 / 排版|Source / Rendered|原文 / 表示',()=>{renderMD=!renderMD;render()})
@@ -413,6 +433,11 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
   tools.append(csvToggle)
  }
  render()
+ if(focusAfterRetry&&(!dialog||dialog.open)){
+  focusAfterRetry=false
+  if(find.isConnected)find.focus({preventScroll:true})
+  else if(coding.isConnected)coding.focus({preventScroll:true})
+ }
  }
  const run=async()=>{
   if(ctrl.signal.aborted)return
@@ -440,7 +465,14 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
     opts.onNonText()
     return
    }
-   body.replaceChildren(h('div','error',message(e)),btn(retry,()=>void run()))
+   const errEl=h('div','error',message(e))
+   errEl.setAttribute('role','alert')
+   const retryBtn=btn(retry,()=>{focusAfterRetry=true;void run()},'outline')
+   body.replaceChildren(errEl,retryBtn)
+   if(focusAfterRetry&&(!dialog||dialog.open)){
+    focusAfterRetry=false
+    retryBtn.focus({preventScroll:true})
+   }
   }finally{
    if(reqCtrl===rc)reqCtrl=null
   }
@@ -466,15 +498,19 @@ export function archiveView(body:HTMLElement,src:(action:string)=>string,opts?:A
   r=await api<{items?:Array<{name:string;size:number;modifiedAt?:string}>}>(src('archive').slice(base.length),'GET',undefined,ctrl.signal)
  }catch(e){
   if(opts?.isPublic&&e instanceof ApiError&&e.code==='password_required'){
-   return [h('div','mediaStatus stack',h('p','wrap',message(e)),h('div','row mediaActions',btn('重新验证分享密码|Unlock link again|パスワードを再入力',()=>{dialog?.close();opts.onAuthLost?.()},'outline')))]
+   const st=h('div','mediaStatus stack',h('p','wrap',message(e)),h('div','row mediaActions',btn('重新验证分享密码|Unlock link again|パスワードを再入力',()=>{dialog?.close();opts.onAuthLost?.()},'outline')))
+   st.setAttribute('role','alert')
+   return [st]
   }
   throw e
  }
  if(ctrl.signal.aborted)return []
  const entries=Array.isArray(r.items)?r.items:[]
  const box=div(),path=row(),filter=input('entry','search')
+ path.classList.add('archivePath')
  filter.placeholder=t('查找压缩包内的文件|Search archive|アーカイブを検索')
  filter.setAttribute('aria-label',t('查找压缩包内的文件|Search archive|アーカイブを検索'))
+ const filterIme=trackIme(filter,ctrl.signal)
  const noticeText=opts?.previewOnly
   ?'仅预览分享：仅可浏览 ZIP 目录结构，不提供单个条目或压缩包下载（无法阻止截图或录屏）。|Preview-only share: ZIP directory preview only; downloading entries or the archive is disabled (cannot prevent screenshots or recording).|プレビュー専用共有：ZIP内のディレクトリ構成のみ閲覧できます。個別ファイル・アーカイブのダウンロードは無効です（画面キャプチャは防げません）。'
   :opts?.isPublic
@@ -482,14 +518,24 @@ export function archiveView(body:HTMLElement,src:(action:string)=>string,opts?:A
   :''
  const banner=noticeText?h('p','archiveBanner wrap',t(noticeText)):null
  const area=h('section','reading stack',banner,filter,path,box)
- function show(dir:string){
- path.replaceChildren(btn('ZIP',()=>{filter.value='';show('')}))
+ let curDir=''
+ function show(dir:string,focusAfter?:'dir'){
+ curDir=dir
+ const parts=dir.split('/').filter(Boolean)
+ const rootBtn=btn('ZIP',()=>{filter.value='';show('','dir')},'outline')
+ rootBtn.setAttribute('aria-label',t('压缩包根目录|Archive root|アーカイブのルート'))
+ if(!parts.length)rootBtn.setAttribute('aria-current','location')
+ path.replaceChildren(rootBtn)
  let prefix=''
- for(const part of dir.split('/').filter(Boolean)){
+ let lastCrumb:HTMLButtonElement=rootBtn
+ parts.forEach((part,idx)=>{
  prefix+=part+'/'
  const p=prefix
- path.append('›',btn(part,()=>show(p)))
- }
+ const crumbBtn=btn(part,()=>show(p,'dir'),'outline')
+ if(idx===parts.length-1)crumbBtn.setAttribute('aria-current','location')
+ lastCrumb=crumbBtn
+ path.append('›',crumbBtn)
+ })
  const folders=new Set<string>(),items:HTMLElement[]=[]
  for(const file of entries){
  if(!file.name.startsWith(dir))continue
@@ -499,13 +545,27 @@ export function archiveView(body:HTMLElement,src:(action:string)=>string,opts?:A
  else{
   const meta=size(file.size)+(file.modifiedAt?' · '+date(file.modifiedAt):'')
   if(readOnly)items.push(h('div','row archiveRow',h('span','wrap',rest),h('small','end muted',meta)))
-  else items.push(row(btn(rest,()=>download(param(src('download'),'entry',file.name),rest.split('/').pop())),h('small','end muted',meta)))
+  else{
+   const dlBtn=btn(rest,()=>download(param(src('download'),'entry',file.name),rest.split('/').pop()),'outline archiveItemBtn')
+   dlBtn.setAttribute('aria-label',`${t('下载压缩包内文件|Download archive entry|アーカイブ内ファイルをダウンロード')}：${rest}`)
+   items.push(h('div','row archiveRow',dlBtn,h('small','end muted',meta)))
+  }
  }
  }
- box.replaceChildren(...Array.from(folders).sort().map(k=>btn('▰ '+k,()=>show(dir+k+'/'))),...items)
+ const folderBtns=Array.from(folders).sort().map(k=>{
+  const b=btn('▰ '+k,()=>show(dir+k+'/','dir'),'outline archiveItemBtn')
+  b.setAttribute('aria-label',`${t('打开压缩包目录|Open archive folder|アーカイブ内フォルダを開く')}：${k}`)
+  return b
+ })
+ box.replaceChildren(...folderBtns,...items)
  if(!box.childElementCount)box.append(hint(empty))
- filter.oninput=()=>show(dir)
+ if(focusAfter==='dir'&&(!dialog||dialog.open)){
+  const nextFocus=box.querySelector<HTMLElement>('button:not(:disabled)')||lastCrumb||filter
+  nextFocus.focus({preventScroll:true})
  }
+ }
+ filter.oninput=()=>{if(!filterIme.active)show(curDir)}
+ filter.addEventListener('compositionend',()=>show(curDir),{signal:ctrl.signal})
  show('')
  return [area]
  })
@@ -639,7 +699,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  let sequence=0,activeMetaSeq=0,activeMetaUrl='',retryTimer=0,renewTimer=0,authTimer=0,lastAuthCheck=0
  let expires=0,nextRenewAt=0,renewFailures=0,currentUrl=''
  let starting=false,renewing=false,renewBlocking=false,resumeAfterRenew=false,revoked=false,disposed=false,ticketErrorRetries=0
- let loadedOnce=false,hasLoadedMetadata=false,internalPause=false,autoTriedFallback=false
+ let loadedOnce=false,hasLoadedMetadata=false,internalPause=false,autoTriedFallback=false,focusAfterStatusAction=false
  let internalSeekTarget:number|null=null
  let runCtrl:AbortController|null=null,renewCtrl:AbortController|null=null,authCtrl:AbortController|null=null,errCtrl:AbortController|null=null
  let infoDlg:HTMLDialogElement|null=null,infoCtrl:AbortController|null=null
@@ -1009,11 +1069,15 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   for(const m of candidates){
    if(seen.has(m))continue
    seen.add(m)
-   actions.push(btn(modeLabels[m],()=>switchToMode(m),'outline'))
+   actions.push(btn(modeLabels[m],()=>{focusAfterStatusAction=true;switchToMode(m)},'outline'))
   }
-  if(allowRetry)actions.push(btn(retry,restart,'outline'))
+  if(allowRetry)actions.push(btn(retry,()=>{focusAfterStatusAction=true;restart()},'outline'))
   if(!opts?.previewOnly&&opts?.onDownload)actions.push(btn('下载查看|Download|ダウンロード',opts.onDownload,'outline'))
   status.replaceChildren(h('p','wrap',reason),...(actions.length?[h('div','row mediaActions',...actions)]:[]))
+  if(focusAfterStatusAction&&dialog?.open&&body.contains(player)){
+   focusAfterStatusAction=false
+   ;(actions[0]||dialog.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
+  }
   if(!body.contains(player)&&player.closest('.player'))toast(reason,true)
  }
 
@@ -1695,6 +1759,11 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     player.playbackRate=rate
     applyActiveSubtitle()
     applyLoadedResume(version,expectedUrl)
+    if(focusAfterStatusAction&&dialog?.open&&body.contains(player)){
+     focusAfterStatusAction=false
+     player.focus({preventScroll:true})
+     if(document.activeElement!==player)dialog.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
+    }
     scheduleRenew()
    }
    player.onloadeddata=()=>{
@@ -1723,8 +1792,10 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  closeInfoModal()
  const view=div()
  const dlg=modal(info,view)
- dlg.append(row(btn(closeText,()=>dlg.close(),'end outline')))
+ const infoCloseBtn=btn(closeText,()=>dlg.close(),'end outline')
+ dlg.append(row(infoCloseBtn))
  infoDlg=dlg
+ let focusInfoRetry=false
  const loadInfo=async()=>{
   infoCtrl?.abort()
   const ic=new AbortController()
@@ -1735,9 +1806,20 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    if(disposed||revoked||infoCtrl!==ic||ic.signal.aborted||!dlg.open)return
    const seconds=Number(data.format?.duration)
    view.replaceChildren(...[hint(data.format?.format_name||'—'),Number.isFinite(seconds)&&hint(Math.round(seconds)+' s'),...(data.streams||[]).map((stream:Record<string,string>)=>card(title(stream.codec_name||'—'),hint(stream.width?stream.width+' × '+stream.height:stream.channels?stream.channels+' '+t('声道|channels|チャンネル'):stream.codec_type)))].filter((x):x is HTMLElement=>!!x))
+   if(focusInfoRetry&&dlg.open){
+    focusInfoRetry=false
+    infoCloseBtn.focus({preventScroll:true})
+   }
   }catch(e){
    if(disposed||revoked||infoCtrl!==ic||ic.signal.aborted||!dlg.open)return
-   view.replaceChildren(h('div','error',message(e)),btn(retry,()=>void loadInfo(),'outline'))
+   const errEl=h('div','error',message(e))
+   errEl.setAttribute('role','alert')
+   const retryBtn=btn(retry,()=>{focusInfoRetry=true;void loadInfo()},'outline')
+   view.replaceChildren(errEl,retryBtn)
+   if(focusInfoRetry&&dlg.open){
+    focusInfoRetry=false
+    retryBtn.focus({preventScroll:true})
+   }
   }finally{
    if(infoCtrl===ic)infoCtrl=null
   }

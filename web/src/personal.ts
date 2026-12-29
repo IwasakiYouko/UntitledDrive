@@ -483,8 +483,10 @@ function verifyEmailView(user:User,signal?:AbortSignal){
  const renderBanner=()=>{
   const cur=state.user
   if(!cur||cur.id!==uid){
+   const expAlert=h('p','error snapAlert wrap',t('登录状态已失效或账号已切换，请重新登录后再验证邮箱。|Your session expired or the account changed. Sign in again to verify your email.|ログイン状態が失効したかアカウントが切り替わりました。再ログインしてください。'))
+   expAlert.setAttribute('role','alert')
    statusMsg.replaceChildren(
-    h('p','error snapAlert wrap',t('登录状态已失效或账号已切换，请重新登录后再验证邮箱。|Your session expired or the account changed. Sign in again to verify your email.|ログイン状態が失効したかアカウントが切り替わりました。再ログインしてください。')),
+    expAlert,
     row(btn('重新登录|Sign in again|再ログイン',()=>{
      stopMiniPlayers()
      state.user=undefined
@@ -504,7 +506,9 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    kids.push(h('p','envNotice wrap',t('已由服务端确认验证完成：|Confirmed by server: |サーバーで確認が完了しました：')+justVerifiedEmail))
   }
   if(cur.emailVerificationAvailable===false){
-   kids.push(h('p','error snapAlert wrap',t('站点当前未开启邮件服务，暂无法发送或完成邮箱验证码校验。请联系管理员开启邮件服务后重试。|Email service is currently disabled on this site. Verification codes cannot be sent or confirmed until an administrator enables SMTP.|このサイトでは現在メールサービスが無効のため、確認コードの送信・検証はできません。管理者に有効化を依頼してください。')))
+   const smtpAlert=h('p','error snapAlert wrap',t('站点当前未开启邮件服务，暂无法发送或完成邮箱验证码校验。请联系管理员开启邮件服务后重试。|Email service is currently disabled on this site. Verification codes cannot be sent or confirmed until an administrator enables SMTP.|このサイトでは現在メールサービスが無効のため、確認コードの送信・検証はできません。管理者に有効化を依頼してください。'))
+   smtpAlert.setAttribute('role','alert')
+   kids.push(smtpAlert)
   }else if(cur.recentAuth===false){
    const bannerReauthBtn:HTMLButtonElement=btn('先重新验证身份|Verify identity now|先に本人確認を行う',()=>{
     reauthReturnTarget=emailEl.value.trim()?'send':'email'
@@ -599,7 +603,10 @@ function verifyEmailView(user:User,signal?:AbortSignal){
      renderBanner();renderForm()
      return
     }
-    if(e instanceof ApiError&&(e.code==='conflict'||e.code==='email_in_use'||e.code==='invalid'))setVerifyInvalid('email')
+    if(e instanceof ApiError&&(e.code==='conflict'||e.code==='email_in_use'||e.code==='invalid')){
+     setVerifyInvalid('email')
+     emailEl.focus({preventScroll:true})
+    }
     errBox.textContent=message(e)
    }
   },'outline')
@@ -838,14 +845,14 @@ function notificationsView(user:User,signal?:AbortSignal){
    :t('全部通知已读|All notifications read|未読通知はありません')
  }
 
- type NotifFocusPlan={kind:'afterRemove';index:number}|{kind:'item';id:string}|{kind:'markAll'}
+ type NotifFocusPlan={kind:'afterRemove';index:number}|{kind:'item';id:string}|{kind:'markAll'}|{kind:'firstNew';id:string}|{kind:'listStart'}
  const renderList=(focusPlan?:NotifFocusPlan)=>{
   const hadFocusInList=listHost.contains(document.activeElement)
   const shouldRestoreFocus=Boolean(focusPlan||hadFocusInList)&&!document.querySelector('dialog[open]')
   updateControls()
   if(!items.length){
    if(filter==='unread'&&unread>0){
-    const loadRemBtn=btn('加载剩余未读|Load remaining unread|残りの未読を読み込む',()=>fetchPage(false),'primary')
+    const loadRemBtn=btn('加载剩余未读|Load remaining unread|残りの未読を読み込む',()=>fetchPage(false,false,true),'primary')
     const viewAllBtn=btn('查看全部通知|View all notifications|すべての通知を表示',()=>{filter='all';void fetchPage(false).then(()=>{if(!signal?.aborted&&!document.querySelector('dialog[open]'))allBtn.focus({preventScroll:true})})},'outline')
     listHost.replaceChildren(card(
      hint(`${t('当前页未读已处理完，仍有未读通知|This page is cleared; remaining unread notifications|このページの未読は処理済みです（残り未読）')}：${unread}`),
@@ -936,7 +943,9 @@ function notificationsView(user:User,signal?:AbortSignal){
    return c
   })
   if(hasMore&&nextBefore){
-   nodes.push(row(btn('加载更多|Load more|さらに読み込む',()=>fetchPage(true),'outline')))
+   const moreBtn=btn('加载更多|Load more|さらに読み込む',()=>fetchPage(true,false,true),'outline')
+   moreBtn.dataset.notifMore='1'
+   nodes.push(row(moreBtn))
   }else{
    nodes.push(hint('已显示全部记录|All notifications loaded|すべての通知を表示しました'))
   }
@@ -950,6 +959,10 @@ function notificationsView(user:User,signal?:AbortSignal){
     const sameCard=cardEls.find(el=>el.dataset.notifId===focusPlan.id)
     const fallbackBtn=sameCard?.querySelector<HTMLElement>('button:not(:disabled)')||listHost.querySelector<HTMLElement>('button:not(:disabled)')||reloadBtn
     fallbackBtn.focus({preventScroll:true})
+   }else if(focusPlan?.kind==='firstNew'){
+    const newCard=focusPlan.id?cardEls.find(el=>el.dataset.notifId===focusPlan.id):undefined
+    const moreEl=listHost.querySelector<HTMLElement>('[data-notif-more]')
+    ;(newCard?.querySelector<HTMLElement>('button:not(:disabled)')||moreEl||reloadBtn).focus({preventScroll:true})
    }else if(focusPlan?.kind==='markAll'){
     ;(markAllBtn.disabled?reloadBtn:markAllBtn).focus({preventScroll:true})
    }else{
@@ -958,7 +971,7 @@ function notificationsView(user:User,signal?:AbortSignal){
   }
  }
 
- const fetchPage=async(append:boolean,silent=false)=>{
+ const fetchPage=async(append:boolean,silent=false,restoreFocus=false)=>{
   const gen=++reqGen
   if(!append&&!silent)listHost.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   const params:Record<string,string>={limit:String(pageSize)}
@@ -968,11 +981,16 @@ function notificationsView(user:User,signal?:AbortSignal){
    const data=await api('/notifications'+query(params),'GET',undefined,signal)
    if(signal?.aborted||gen!==reqGen||state.user?.id!==uid)return
    const batch:Data[]=Array.isArray(data.items)?data.items:[]
+   let firstNewId=''
    if(append){
     const seen=new Set(items.map(x=>String(x.id||'')))
     for(const rowItem of batch){
      const k=String(rowItem.id||'')
-     if(!k||!seen.has(k)){items.push(rowItem);if(k)seen.add(k)}
+     if(!k||!seen.has(k)){
+      if(!firstNewId&&k)firstNewId=k
+      items.push(rowItem)
+      if(k)seen.add(k)
+     }
     }
    }else{
     items=batch
@@ -983,11 +1001,16 @@ function notificationsView(user:User,signal?:AbortSignal){
    }
    hasMore=!!data.hasMore
    nextBefore=typeof data.nextBefore==='string'?data.nextBefore:''
-   renderList()
+   renderList(restoreFocus?(append?{kind:'firstNew',id:firstNewId}:{kind:'listStart'}):undefined)
   }catch(e){
    if(signal?.aborted||gen!==reqGen)return
-   if(!append&&!silent)listHost.replaceChildren(h('div','error',message(e)),btn('重试|Retry|再試行',()=>fetchPage(false)))
-   else if(!silent)fail(e)
+   if(!append&&!silent){
+    const errEl=h('div','error',message(e))
+    errEl.setAttribute('role','alert')
+    const retryBtn=btn('重试|Retry|再試行',()=>fetchPage(false,false,true),'outline')
+    listHost.replaceChildren(errEl,retryBtn)
+    if(restoreFocus&&!document.querySelector('dialog[open]'))retryBtn.focus({preventScroll:true})
+   }else if(!silent)fail(e)
   }
  }
 
@@ -1036,15 +1059,23 @@ function spaceView(user:User,signal?:AbortSignal){
   return el
  }
  let fetchSeq=0,refreshTimer=0,reqCtrl:AbortController|null=null,mountedOnce=false,needsOnlineRefresh=false
+ let pendingSpaceFocus:string|null=null
  const clearRefreshTimer=()=>{if(refreshTimer){clearTimeout(refreshTimer);refreshTimer=0}}
  const abortReq=()=>{if(reqCtrl){reqCtrl.abort();reqCtrl=null}}
  signal?.addEventListener('abort',()=>{fetchSeq++;clearRefreshTimer();abortReq()},{once:true})
  const refreshSpace=async(showLoading=!mountedOnce,manual=false)=>{
   if(signal?.aborted||state.user?.id!==uid)return
+  const activeBefore=document.activeElement
+  const hadBefore=activeBefore instanceof HTMLElement&&contentHost.contains(activeBefore)
+  if(hadBefore&&!pendingSpaceFocus)pendingSpaceFocus=activeBefore.dataset.spaceAction||'refresh'
   if(typeof navigator!=='undefined'&&navigator.onLine===false){
    needsOnlineRefresh=true
    if(!mountedOnce){
-    contentHost.replaceChildren(h('div','error',message(new TypeError())),tagSpace(btn(retry,()=>void refreshSpace(true,true)),'retry'))
+    const errEl=h('div','error',message(new TypeError()))
+    errEl.setAttribute('role','alert')
+    const retryBtn=tagSpace(btn(retry,()=>{pendingSpaceFocus='refresh';void refreshSpace(true,true)},'outline'),'retry')
+    contentHost.replaceChildren(errEl,retryBtn)
+    if(pendingSpaceFocus&&!document.querySelector('dialog[open]')){pendingSpaceFocus=null;retryBtn.focus({preventScroll:true})}
    }else if(manual){
     toast(message(new TypeError()),true)
    }
@@ -1061,8 +1092,9 @@ function spaceView(user:User,signal?:AbortSignal){
    if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return
    needsOnlineRefresh=false
    const activeEl=document.activeElement
-   const restoreKey=activeEl instanceof HTMLElement&&contentHost.contains(activeEl)?(activeEl.dataset.spaceAction||''):''
-   const hadFocusInside=activeEl instanceof HTMLElement&&contentHost.contains(activeEl)
+   const hadFocusInside=Boolean(pendingSpaceFocus)||(activeEl instanceof HTMLElement&&contentHost.contains(activeEl))
+   const restoreKey=pendingSpaceFocus||(activeEl instanceof HTMLElement&&contentHost.contains(activeEl)?(activeEl.dataset.spaceAction||''):'')
+   pendingSpaceFocus=null
    const used=numOrNull(data.used)
    const quota=numOrNull(data.quota)
    const active=numOrNull(data.active)
@@ -1405,7 +1437,11 @@ function spaceView(user:User,signal?:AbortSignal){
    if(e instanceof DOMException&&e.name==='AbortError')return
    if(e instanceof TypeError||(typeof navigator!=='undefined'&&navigator.onLine===false))needsOnlineRefresh=true
    if(!mountedOnce){
-    contentHost.replaceChildren(h('div','error',message(e)),tagSpace(btn(retry,()=>void refreshSpace(true,true)),'retry'))
+    const errEl=h('div','error',message(e))
+    errEl.setAttribute('role','alert')
+    const retryBtn=tagSpace(btn(retry,()=>{pendingSpaceFocus='refresh';void refreshSpace(true,true)},'outline'),'retry')
+    contentHost.replaceChildren(errEl,retryBtn)
+    if(pendingSpaceFocus&&!document.querySelector('dialog[open]')){pendingSpaceFocus=null;retryBtn.focus({preventScroll:true})}
    }else if(manual){
     toast(message(e),true)
    }
@@ -1470,7 +1506,11 @@ function uploadsView(user:User,signal?:AbortSignal){
   if(typeof navigator!=='undefined'&&navigator.onLine===false){
    needsOnlineRefresh=true
    if(!mountedOnce){
-    contentHost.replaceChildren(h('div','error',message(new TypeError())),btn(retry,()=>void fetchUploads({showLoading:true,manual:true})))
+    const errEl=h('div','error',message(new TypeError()))
+    errEl.setAttribute('role','alert')
+    const retryBtn=btn(retry,()=>{pendingFocusKey='refresh';void fetchUploads({showLoading:true,manual:true})},'outline')
+    contentHost.replaceChildren(errEl,retryBtn)
+    if(pendingFocusKey&&!document.querySelector('dialog[open]')){pendingFocusKey=null;retryBtn.focus({preventScroll:true})}
    }else if(opts?.notifyError){
     toast(message(new TypeError()),true)
    }
@@ -1648,7 +1688,11 @@ function uploadsView(user:User,signal?:AbortSignal){
    if(e instanceof DOMException&&e.name==='AbortError')return
    if(e instanceof TypeError||(typeof navigator!=='undefined'&&navigator.onLine===false))needsOnlineRefresh=true
    if(!mountedOnce){
-    contentHost.replaceChildren(h('div','error',message(e)),btn(retry,()=>void fetchUploads({showLoading:true,manual:true})))
+    const errEl=h('div','error',message(e))
+    errEl.setAttribute('role','alert')
+    const retryBtn=btn(retry,()=>{pendingFocusKey='refresh';void fetchUploads({showLoading:true,manual:true})},'outline')
+    contentHost.replaceChildren(errEl,retryBtn)
+    if(pendingFocusKey&&!document.querySelector('dialog[open]')){pendingFocusKey=null;retryBtn.focus({preventScroll:true})}
    }else if(opts?.notifyError){
     toast(message(e),true)
    }
@@ -1840,6 +1884,7 @@ export function account(page:string,signal?:AbortSignal){
     Object.assign(user,pendingServerUser)
     pendingServerUser=null
    }
+   pendingSettingsFocus='avatar-upload'
    state.refresh()
    if(outcome==='kept_server')toast(t('已同步并保留服务端当前头像（未重复提交）。|Synced and kept the current avatar on the server (nothing was re-submitted).|サーバー上の現在のアバターを同期して保持しました（再送信していません）。'))
    else if(outcome==='closed_synced')toast(t('已关闭裁剪弹窗，并同步显示服务端当前头像（未再次提交）。|Closed the crop dialog and synced the current avatar from the server (nothing was re-submitted).|トリミングを閉じ、サーバー上の現在のアバターを同期しました（再送信していません）。'))
@@ -1987,6 +2032,7 @@ export function account(page:string,signal?:AbortSignal){
  const savedTz=typeof user.preferences?.timezone==='string'&&user.preferences.timezone?user.preferences.timezone:'auto'
  const tzSel=h('select')
  tzSel.name='timezone'
+ tzSel.dataset.settingsFocus='profile-tz'
  tzSel.setAttribute('aria-label',t('时区|Timezone|タイムゾーン'))
  tzSel.add(new Option(detectedTz
   ?t(`自动（跟随浏览器：${detectedTz}）|Auto (browser: ${detectedTz})|自動（ブラウザ：${detectedTz}）`)
@@ -2007,6 +2053,7 @@ export function account(page:string,signal?:AbortSignal){
    if(updated&&typeof updated==='object')Object.assign(user,updated)
    else user.preferences={...(user.preferences||{}),timezone:nextTz}
    curTz=nextTz
+   pendingSettingsFocus='profile-tz'
    toast(t('已保存时区偏好|Timezone preference saved|タイムゾーン設定を保存しました'))
    state.refresh()
   }catch(e){

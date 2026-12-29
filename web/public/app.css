@@ -516,7 +516,9 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
 .mediaActions{gap:8px}
 .mediaActions button{min-height:44px}
 .archiveBanner{padding:10px 12px;border:1px solid var(--border-strong);border-radius:var(--r-ctl);font-size:13px}
-.archiveRow{padding:8px 10px;border-bottom:var(--line);min-height:44px}
+.archiveRow{padding:8px 10px;border-bottom:var(--line);min-height:44px;gap:8px;align-items:center}
+.archiveItemBtn{text-align:left;overflow-wrap:anywhere;min-height:44px;max-width:100%}
+.archivePath button{min-height:44px}
 .stage>p:empty{display:none}
 .bellBtn{position:relative;display:inline-grid;place-items:center}
 .navBadge{position:absolute;top:2px;right:2px;min-width:18px;height:18px;padding:0 5px;border-radius:var(--r-pill);background:var(--danger);color:var(--on-primary);font-size:11px;font-weight:500;line-height:18px;text-align:center;pointer-events:none;border:1px solid var(--surface)}
@@ -633,7 +635,7 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
  .viewer>.row:last-child select{max-width:100%}
  .spaceMetrics{grid-template-columns:repeat(2,minmax(0,1fr))}
  .spaceDonutLayout{grid-template-columns:1fr}
- .spaceDonutRow .end,.spaceGroupMeta .end,.spaceGroupRow .end{margin-left:0}
+ .spaceDonutRow .end,.spaceGroupMeta .end,.spaceGroupRow .end,.archiveRow .end{margin-left:0}
  .qrBox{width:min(220px,100%);padding:10px}
  .recoveryGrid{grid-template-columns:1fr}
  .notifBar .end{margin-left:0}
