@@ -27,12 +27,14 @@ func TestAdm04MinPasswordLengthShareByNameAndEmailResetToggle(t *testing.T) {
 	}
 	ver := authGet.n("version")
 
-	// 2. Reject invalid minPasswordLength (<10, >64, fractional, string) and non-bool shareByName/emailReset.
+	// 2. Reject invalid minPasswordLength (<10, >64, fractional, string), non-bool shareByName/emailReset,
+	// and confirm real secret/password keys remain strictly blocked by sensitiveSettingKeyPattern.
 	for _, badPatch := range []M{
 		{"minPasswordLength": 9},
 		{"minPasswordLength": 65},
 		{"minPasswordLength": 12.5},
 		{"minPasswordLength": "16"},
+		{"password": "must-never-be-stored"},
 		{"shareByName": "yes"},
 		{"emailReset": "no"},
 	} {

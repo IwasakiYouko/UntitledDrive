@@ -60,6 +60,10 @@ func (d *db) cleanExpiredAudit() {
 var sensitiveSettingKeyPattern = regexp.MustCompile(`(?i)(password|secret|token|key|credential|private|cookie|dsn|passphrase|apikey|api_key)`)
 
 func isSensitiveSettingKey(k string) bool {
+	// minPasswordLength is a non-secret numeric policy threshold (10..64, ADM-04), never a credential.
+	if k == "minPasswordLength" {
+		return false
+	}
 	return sensitiveSettingKeyPattern.MatchString(k)
 }
 
