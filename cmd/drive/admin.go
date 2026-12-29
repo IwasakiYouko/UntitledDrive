@@ -505,23 +505,31 @@ func (c *request) admin(p []string) any {
 			histRaw, _ := x["vals"].(map[string]any)
 			mergedRaw, changedKeys, preservedKeys, _ := buildRestoreTarget(section, curRaw, histRaw)
 			saved := c.save(section, mergedRaw, curVer)
-			c.auditWith("settings-restore", section, "success", M{
+			restoreSummary := M{
 				"section":       section,
 				"historyId":     key,
 				"fromVersion":   curVer,
 				"toVersion":     saved.n("version"),
 				"changedKeys":   changedKeys,
 				"preservedKeys": preservedKeys,
-			})
+			}
+			if warns, ok := saved["protectionWarnings"].([]string); ok && len(warns) > 0 {
+				restoreSummary["protectionWarnings"] = warns
+			}
+			c.auditWith("settings-restore", section, "success", restoreSummary)
 			rawSaved, _ := saved["values"].(map[string]any)
 			cleanSaved, _ := sanitizeSettingsMap(section, rawSaved)
-			return M{
+			resp := M{
 				"section":       section,
 				"version":       saved.n("version"),
 				"values":        cleanSaved,
 				"changedKeys":   changedKeys,
 				"preservedKeys": preservedKeys,
 			}
+			if warns, ok := saved["protectionWarnings"].([]string); ok && len(warns) > 0 {
+				resp["protectionWarnings"] = warns
+			}
+			return resp
 		}
 		bad()
 	case "site":
@@ -781,6 +789,63 @@ func (c *request) dryRunValidateSettings(section string, v M) (ok bool, msg stri
 	c.validateSettings(section, v, c.settings(section))
 	return true, "", ""
 }
+func detectLoweredProtections(section string, oldVals, newVals M) []string {
+	var warns []string
+	switch section {
+	case "auth":
+		if oldVals.b("requireUserTotp") && !newVals.b("requireUserTotp") {
+			warns = append(warns, "已关闭普通用户强制开启二次验证，此变更会降低账号防护；已开启验证器的用户设置与恢复码保持不变")
+		}
+		if !oldVals.b("oauthAutoRegister") && newVals.b("oauthAutoRegister") {
+			warns = append(warns, "已开启「第三方首次登录自动建号」（仅在公开注册与快捷登录同时开启时对未绑定普通用户生效；不自动合并已有账号，管理员仍仅限本地登录）")
+		}
+		if !oldVals.b("registration") && newVals.b("registration") {
+			warns = append(warns, "已开启公开注册，访客将可按站点规则提交注册")
+		}
+		if oldVals.b("approval") && !newVals.b("approval") {
+			warns = append(warns, "已关闭公开注册管理员审核，新注册账号将直接生效")
+		}
+		if !oldVals.b("emailLogin") && newVals.b("emailLogin") {
+			warns = append(warns, "已开启邮箱验证码登录（管理员账号仍默认禁用）")
+		}
+		if (oldVals.n("loginLock") > 0 && newVals.n("loginLock") > oldVals.n("loginLock")) ||
+			(oldVals.n("lockMinutes") > 0 && newVals.n("lockMinutes") > 0 && newVals.n("lockMinutes") < oldVals.n("lockMinutes")) {
+			warns = append(warns, "登录防爆破锁定阈值已放宽，账号防护强度降低")
+		}
+	case "audit":
+		if newVals.n("retentionDays") < oldVals.n("retentionDays") {
+			warns = append(warns, fmt.Sprintf("审计日志保留期限已从 %d 天缩短为 %d 天，超出新期限的记录将在下次定时清理时移除", oldVals.n("retentionDays"), newVals.n("retentionDays")))
+		}
+	case "backup":
+		if oldVals.b("enabled") && !newVals.b("enabled") {
+			warns = append(warns, "已关闭自动备份/灾备，此变更会降低数据恢复防护")
+		}
+		if oldVals.n("keepDays") > 0 && newVals.n("keepDays") > 0 && newVals.n("keepDays") < oldVals.n("keepDays") {
+			warns = append(warns, fmt.Sprintf("备份保留期限已从 %d 天缩短为 %d 天，超期快照将在下次日常清理时移除", oldVals.n("keepDays"), newVals.n("keepDays")))
+		}
+	case "links":
+		if !oldVals.b("allowPermanent") && newVals.b("allowPermanent") {
+			warns = append(warns, "已允许创建永久有效的公开分享链接")
+		}
+		if oldVals.n("maxDays") > 0 && newVals.n("maxDays") > oldVals.n("maxDays") {
+			warns = append(warns, fmt.Sprintf("公开分享链接最长期限已从 %d 天放宽至 %d 天", oldVals.n("maxDays"), newVals.n("maxDays")))
+		}
+		if oldVals.b("blockHotlink") && !newVals.b("blockHotlink") {
+			warns = append(warns, "已关闭公开链接外站引用拦截（防热链）")
+		}
+	case "storage":
+		if oldVals.n("trashDays") > 0 && newVals.n("trashDays") < oldVals.n("trashDays") {
+			warns = append(warns, fmt.Sprintf("回收站保留期限已从 %d 天缩短为 %d 天", oldVals.n("trashDays"), newVals.n("trashDays")))
+		}
+		if oldVals.n("maxVersions") > 0 && newVals.n("maxVersions") < oldVals.n("maxVersions") {
+			warns = append(warns, fmt.Sprintf("文件历史版本保留数量上限已从 %d 降为 %d", oldVals.n("maxVersions"), newVals.n("maxVersions")))
+		}
+		if oldVals.n("versionDays") > 0 && newVals.n("versionDays") < oldVals.n("versionDays") {
+			warns = append(warns, fmt.Sprintf("文件历史版本按天保留期限已从 %d 天缩短为 %d 天", oldVals.n("versionDays"), newVals.n("versionDays")))
+		}
+	}
+	return warns
+}
 func (c *request) save(section string, v M, version int64) M {
 	oldVals := c.settings(section)
 	v = c.validateSettings(section, v, oldVals)
@@ -805,14 +870,12 @@ func (c *request) save(section string, v M, version int64) M {
 	})
 	if section == "auth" && oldVals.b("requireUserTotp") && !v.b("requireUserTotp") {
 		c.rows("delete from challenges where purpose='totp-setup'")
-		c.notifyRole("superadmin", "已关闭普通用户强制开启二次验证，此变更会降低账号防护；已开启验证器的用户设置与恢复码保持不变")
 	}
-	if section == "auth" && !oldVals.b("oauthAutoRegister") && v.b("oauthAutoRegister") {
-		c.notifyRole("superadmin", "已开启「第三方首次登录自动建号」（仅在公开注册与快捷登录同时开启时对未绑定普通用户生效；不自动合并已有账号，管理员仍仅限本地登录）")
-	}
-	if section == "audit" && v.n("retentionDays") < oldVals.n("retentionDays") {
-		c.notifyRole("superadmin",
-			fmt.Sprintf("审计日志保留期限已从 %d 天缩短为 %d 天，超出新期限的记录将在下次定时清理时移除", oldVals.n("retentionDays"), v.n("retentionDays")))
+	if warns := detectLoweredProtections(section, oldVals, v); len(warns) > 0 {
+		for _, w := range warns {
+			c.notifyRole("superadmin", w)
+		}
+		saved["protectionWarnings"] = warns
 	}
 	return saved
 }
