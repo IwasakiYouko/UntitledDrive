@@ -1261,6 +1261,16 @@ func (c *request) auth() any {
 		site["officePreview"] = officePublicAvailability(c.optionalSettings("media"))
 		c.attachSiteLogo(site)
 		sanitizePublicSiteAnnouncement(site, c.uid != "")
+		if p := strings.TrimSpace(site.s("primary")); p != "" {
+			if pt, failedPair := computeCustomPrimaryTheme(p); failedPair == "" && pt != nil {
+				site["primaryTheme"] = pt
+			} else {
+				delete(site, "primary")
+				delete(site, "primaryTheme")
+			}
+		} else {
+			delete(site, "primaryTheme")
+		}
 		return site
 	case "GET /setup/benchmark":
 		tok := fallback(c.r.Header.Get("X-Setup-Token"), c.q("token"))

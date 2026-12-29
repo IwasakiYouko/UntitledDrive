@@ -720,9 +720,68 @@ export function openLegalModal(
   pageData={slug,published:false,operatorConfigured:false};unavailable=true;render()
  })
 }
+function previewCustomPrimary(rawHex:string){
+ const clean=rawHex.trim().toUpperCase()
+ if(!/^#[0-9A-F]{6}$/.test(clean))return null
+ const rgb:[number,number,number]=[parseInt(clean.slice(1,3),16),parseInt(clean.slice(3,5),16),parseInt(clean.slice(5,7),16)]
+ const lin=(v:number)=>{const s=v/255;return s<=0.04045?s/12.92:((s+0.055)/1.055)**2.4}
+ const lum=(c:[number,number,number])=>0.2126*lin(c[0])+0.7152*lin(c[1])+0.0722*lin(c[2])
+ const cr=(a:[number,number,number],b:[number,number,number])=>{const la=lum(a),lb=lum(b);return (Math.max(la,lb)+0.05)/(Math.min(la,lb)+0.05)}
+ const toHex=(c:[number,number,number])=>'#'+c.map(v=>v.toString(16).padStart(2,'0').toUpperCase()).join('')
+ const r=rgb[0]/255,g=rgb[1]/255,b=rgb[2]/255
+ const mx=Math.max(r,g,b),mn=Math.min(r,g,b),origL=(mx+mn)/2
+ let h=0,s=0
+ if(mx!==mn){
+  const d=mx-mn
+  s=origL>0.5?d/(2-mx-mn):d/(mx+mn)
+  h=(mx===r?(g-b)/d+(g<b?6:0):mx===g?(b-r)/d+2:(r-g)/d+4)*60
+ }
+ const hsl=(hh:number,ss:number,ll:number):[number,number,number]=>{
+  ss=Math.max(0,Math.min(1,ss));ll=Math.max(0,Math.min(1,ll))
+  if(ss===0){const v=Math.round(ll*255);return [v,v,v]}
+  const q=ll<0.5?ll*(1+ss):ll+ss-ll*ss,p=2*ll-q
+  const f=(t:number)=>{if(t<0)t+=1;if(t>1)t-=1;if(t<1/6)return p+(q-p)*6*t;if(t<0.5)return q;if(t<2/3)return p+(q-p)*(2/3-t)*6;return p}
+  const hk=((hh%360)+360)%360/360
+  return [Math.round(f(hk+1/3)*255),Math.round(f(hk)*255),Math.round(f(hk-1/3)*255)]
+ }
+ const dangerClose=s>=0.25&&(h<=22||h>=340)
+ const ref=hsl(h,Math.min(s,0.85),0.5)
+ const mix=(a:[number,number,number],b:[number,number,number],t:number):[number,number,number]=>[Math.round(a[0]*(1-t)+b[0]*t),Math.round(a[1]*(1-t)+b[1]*t),Math.round(a[2]*(1-t)+b[2]*t)]
+ const lSel=mix([255,255,255],ref,0.11)
+ const lOK=(c:[number,number,number])=>cr(c,[255,255,255])>=4.5&&cr(c,[255,243,248])>=4.5&&cr(c,lSel)>=4.5
+ let lCol=rgb
+ if(!lOK(lCol)){let lo=0,hi=Math.min(origL,0.55);for(let i=0;i<24;i++){const mid=(lo+hi)/2;if(lOK(hsl(h,s,mid)))lo=mid;else hi=mid}lCol=hsl(h,s,lo)}
+ const dOK=(c:[number,number,number])=>cr(c,[11,11,13])>=4.5&&cr(c,[36,26,33])>=4.5&&cr(c,[58,34,48])>=4.5
+ let dCol=rgb
+ if(!dOK(dCol)){let lo=Math.max(origL,0.45),hi=0.96;for(let i=0;i<24;i++){const mid=(lo+hi)/2;if(dOK(hsl(h,s,mid)))hi=mid;else lo=mid}dCol=hsl(h,s,hi)}
+ const bSel:[number,number,number]=[Math.min(22,Math.round(ref[0]*22/255)),Math.min(22,Math.round(ref[1]*22/255)),Math.min(22,Math.round(ref[2]*22/255))]
+ const bOK=(c:[number,number,number])=>cr(c,[0,0,0])>=4.5&&cr(c,[22,22,22])>=4.5&&cr(c,bSel)>=4.5
+ let bCol=rgb
+ if(!bOK(bCol)){let lo=Math.max(origL,0.45),hi=0.96;for(let i=0;i<24;i++){const mid=(lo+hi)/2;if(bOK(hsl(h,s,mid)))hi=mid;else lo=mid}bCol=hsl(h,s,hi)}
+ return {chosen:clean,dangerClose,light:toHex(lCol),dark:toHex(dCol),black:toHex(bCol),blackSelected:toHex(bSel)}
+}
 export function branding(values:Data){
  const primary=input('primary','color',values.primary||'#b23f73')
  const use=input('custom','checkbox',!!values.primary)
+ const colorReport=div()
+ const updateColorReport=()=>{
+  if(!use.checked){
+   colorReport.replaceChildren(hint('未启用站点配色时，仅提供樱粉与蔚蓝两套预设；若停用已启用的站点配色，已选用户的偏好会保留并在重新启用后恢复。|When disabled, only Sakura and Azure presets are offered; existing users’ Site color preference is preserved and restored if re-enabled.|無効時は桜色・青のみ表示されます。無効化しても利用者の選択は保持され、再有効化時に復元されます。'))
+   return
+  }
+  const p=previewCustomPrimary(primary.value)
+  if(!p){colorReport.replaceChildren();return}
+  const rows:Child[]=[
+   hint(`${t('您选择的主色|Chosen color|選択色')}：${p.chosen} · ${t('浅色实际|Light actual|ライト実際')}：${p.light} · ${t('深色实际|Dark actual|ダーク実際')}：${p.dark} · ${t('纯黑实际|Black actual|純黒実際')}：${p.black}（${t('纯黑选中底色上限 ≤#161616|Black fill cap ≤#161616|純黒塗り上限 ≤#161616')}：${p.blackSelected}）。${t('保存时由服务端重新计算 WCAG 2.2 AA 对比度（文字 ≥4.5:1），固定状态色、文件类型色与纯黑背景不变。|The server recomputes WCAG 2.2 AA contrast (text ≥4.5:1) on save; status colors, file-type colors, and pure-black surfaces stay fixed.|保存時にサーバー側で WCAG 2.2 AA（文字 ≥4.5:1）を再計算します。状態色・ファイル種別色・純黒背景は固定です。')}`)
+  ]
+  if(p.dangerClose){
+   rows.push(h('p','envNotice wrap',t('提示：所选主色与危险警示色较为接近，请留意按钮与删除操作的区分（不阻止保存；界面状态仍通过图标与文字区分）。|Note: this color is close to the danger color—saving is still allowed, and states remain distinguished by icons and labels.|注意：選択色が危険・警告色に近い色相です（保存は可能です。状態はアイコンと文字でも区別されます）。')))
+  }
+  colorReport.replaceChildren(...rows.filter((x):x is Node|string=>!!x))
+ }
+ use.addEventListener('change',updateColorReport)
+ primary.addEventListener('input',updateColorReport)
+ updateColorReport()
  let background=values.background||''
  const preview=img('','bgPreview');preview.hidden=!background
  if(background)preview.src=background
@@ -742,7 +801,7 @@ export function branding(values:Data){
  preview.src=background=data;preview.hidden=false
  }catch(e){fail(e);file.value=''}
  }
- const el=div(field('登录背景|Login background|ログイン背景',file),preview,btn('恢复默认背景|Reset background|背景をリセット',clear),field('启用站点配色|Enable site color|サイト配色',use),field('站点主色|Site primary color|サイトメインカラー',primary))
+ const el=div(field('登录背景|Login background|ログイン背景',file),preview,btn('恢复默认背景|Reset background|背景をリセット',clear),field('启用站点配色|Enable site color|サイト配色',use),field('站点主色|Site primary color|サイトメインカラー',primary),colorReport)
  return {el,read:()=>({background,primary:use.checked?primary.value:'',custom:undefined})}
 }
 const clamp=(v:number,min:number,max:number)=>Math.max(min,Math.min(max,v))

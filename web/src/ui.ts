@@ -774,17 +774,49 @@ export function announcementBanner():HTMLElement|null{
  el.append(h('div','siteAnnouncementMain',badge,msgEl),ops)
  return el
 }
+export function verifyEmailBanner(currentPage:string):HTMLElement|null{
+ const u=state.user
+ if(!u||!u.email||!u.email.trim()||u.verified)return null
+ if(u.emailVerificationAvailable===false||!state.site.emailReset)return null
+ if(currentPage==='verify')return null
+ const dismissKey=`${u.id}:${u.email.trim().toLowerCase()}`
+ try{if(sessionStorage.getItem('drive.verifyBannerDismissed')===dismissKey)return null}catch{}
+ const badge=h('span','stateTag warn',t('✉ 待验证邮箱|✉ Email unverified|✉ メール未確認'))
+ const msg=h('p','siteAnnouncementText wrap',t('您的邮箱尚未验证，验证后可用于自助找回密码。|Your email address is not verified yet. Verify it to enable self-service password recovery.|メールアドレスが未確認です。確認するとパスワードの再設定に利用できます。'))
+ const verifyBtn=btn('请验证邮箱|Verify email|メールを確認',()=>{
+  saveVerifyReturn(currentPage||'files')
+  go('verify')
+ },'outline')
+ const el=h('aside','siteAnnouncement important verifyEmailBanner')
+ el.setAttribute('role','region')
+ el.setAttribute('aria-label',t('邮箱验证提醒|Email verification reminder|メール確認のお知らせ'))
+ const closeBtn=btn('×',()=>{
+  el.remove()
+  try{sessionStorage.setItem('drive.verifyBannerDismissed',dismissKey)}catch{}
+ },'icon siteAnnouncementClose','本次暂不提醒|Dismiss for now|今は閉じる')
+ el.append(h('div','siteAnnouncementMain',badge,msg),h('div','row siteAnnouncementOps',verifyBtn,closeBtn))
+ return el
+}
 export function colors(){
  const html=document.documentElement
- const primary=state.site.primary
- const custom=pref('scheme','sakura')==='custom'&&/^#[a-f0-9]{6}$/i.test(primary)
- for(const name of ['primary','on-primary','brand','focus'])html.style.removeProperty('--'+name)
- if(!custom)return
- const rgb=[1,3,5].map(i=>parseInt(primary.slice(i,i+2),16))
- const light=html.dataset.mode==='light'
- const lum=()=>rgb.reduce((v,n,i)=>v+[.2126,.7152,.0722][i]*(n/255<=.04045?n/3294.6:((n/255+.055)/1.055)**2.4),0)
- while(light?lum()>.14:lum()<.42)for(let i=0;i<3;i++)rgb[i]=Math.max(0,Math.min(255,rgb[i]+(light?-4:4)))
- for(const name of ['primary','brand','focus'])html.style.setProperty('--'+name,'rgb('+rgb.join(',')+')')
+ const customVars=['primary','primary-hover','primary-press','on-primary','brand','focus','selected']
+ for(const name of customVars)html.style.removeProperty('--'+name)
+ const pt=state.site.primaryTheme
+ const active=pref('scheme','sakura')==='custom'&&Boolean(state.site.primary)&&pt&&typeof pt==='object'
+ if(!active)return
+ const mode=html.dataset.mode==='black'?'black':html.dataset.mode==='dark'?'dark':'light'
+ const m=pt[mode]
+ if(!m||typeof m!=='object')return
+ if(typeof m.primary==='string')html.style.setProperty('--primary',m.primary)
+ if(typeof m.hover==='string')html.style.setProperty('--primary-hover',m.hover)
+ if(typeof m.press==='string')html.style.setProperty('--primary-press',m.press)
+ if(typeof m.onPrimary==='string')html.style.setProperty('--on-primary',m.onPrimary)
+ if(typeof m.brand==='string')html.style.setProperty('--brand',m.brand)
+ if(typeof m.focus==='string')html.style.setProperty('--focus',m.focus)
+ if(typeof m.selected==='string')html.style.setProperty('--selected',m.selected)
+}
+if(typeof window!=='undefined'){
+ window.addEventListener('themechange',()=>{colors()})
 }
 export const views:Data={files:'我的文件|My files|マイファイル',recent:'最近|Recent|最近',favorites:'收藏|Favorites|お気に入り',shared:'与我共享|Shared with me|共有された項目',links:'我的分享|My links|共有リンク',images:'图片|Images|画像',videos:'视频|Videos|動画',audio:'音乐|Music|音楽',documents:'文档|Documents|文書',archives:'压缩包|Archives|圧縮ファイル',trash:labels.trash,space:'空间分析|Storage|ストレージ'}
 export const sections:Data={settings:'个人设置|Settings|個人設定',notifications:'通知中心|Notifications|通知',uploads:'未完成上传|Unfinished uploads|未完了アップロード',devices:'设备访问|Device access|デバイス',connections:'外部存储|External storage|外部ストレージ'}

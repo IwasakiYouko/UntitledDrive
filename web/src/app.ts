@@ -5,7 +5,7 @@ import {
   h, div, row, card, btn, link, go, form, input, select,
   field, title, hint, img, t, lang, state, toast, fail, message, load, modal, size,
   appearance, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
-  announcementBanner, colors, normalizeLangCode, views, sections, adminPages,
+  announcementBanner, verifyEmailBanner, colors, normalizeLangCode, views, sections, adminPages,
   clearVerifyReturn, savePostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync,
   hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, lazyMount, retry,
   imeEvent, trackIme, entryLocation, stopMiniPlayers, type PageLang
@@ -350,11 +350,11 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
    })
   }
   mountDrive()
-  return h('main','shell',top,nav,h('div','shellMain',announcementBanner(),slot),bottom)
+  return h('main','shell',top,nav,h('div','shellMain',verifyEmailBanner(page),announcementBanner(),slot),bottom)
  }
  else body=div(title('页面不存在|Page not found|ページがありません'),link(views.files,'files'))
  const heading=page==='verify'?'验证邮箱|Verify email|メール確認':(items[key]||'')
- return h('main','shell',top,nav,h('div','shellMain',announcementBanner(),h('section','scroll',div(title(heading),body,footer()))),bottom)
+ return h('main','shell',top,nav,h('div','shellMain',verifyEmailBanner(page),announcementBanner(),h('section','scroll',div(title(heading),body,footer()))),bottom)
 }
 export function mount(root:HTMLElement){
  let ctrl=new AbortController(),ready=false

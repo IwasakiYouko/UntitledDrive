@@ -1493,6 +1493,12 @@ func validateSiteSettings(v M) {
 		if !ok || (p != "" && !sitePrimaryColorPattern.MatchString(p)) {
 			bad()
 		}
+		if p != "" {
+			if _, failedPair := computeCustomPrimaryTheme(p); failedPair != "" {
+				failExtra(400, "invalid", "站点主色在自动调整深浅后仍无法满足 WCAG 2.2 AA 对比度要求", M{"failedPair": failedPair})
+			}
+			v["primary"] = strings.ToUpper(p)
+		}
 	}
 	if v.has("background") {
 		bg, ok := v["background"].(string)
