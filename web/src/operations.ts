@@ -1671,7 +1671,15 @@ export function smtpPanel(signal?:AbortSignal){
 }
 
 export const transfersLabel='远端传输|Remote transfers|リモート転送'
-export function transfers(poolId=''){
+export function transfers(poolId='',opts?:{poolName?:string;signal?:AbortSignal}){
+ const scopedPoolId=String(poolId||'').trim()
+ const scopedPoolName=String(opts?.poolName||'').trim()
+ const parentSignal=opts?.signal
+ if(parentSignal?.aborted)return
+ const scopeText=scopedPoolId
+  ?`${t('当前范围：单存储池|Scope: single pool|対象範囲：単一プール')} · ${scopedPoolName&&scopedPoolName!==scopedPoolId?`${scopedPoolName} (${scopedPoolId})`:scopedPoolId}`
+  :t('当前范围：全部存储池|Scope: all pools|対象範囲：すべてのストレージプール')
+ const scopeNote=h('p','muted wrap',scopeText)
  const results=div(),summary=hint(''),filter=select('status',{'':'全部|All|すべて',queued:'等待传输|Queued|待機中',failed:'失败|Failed|失敗',done:'完成|Done|完了'})
  summary.setAttribute('role','status')
  summary.setAttribute('aria-live','polite')
@@ -1680,7 +1688,7 @@ export function transfers(poolId=''){
  let reqCtrl:AbortController|null=null
  let closed=false
  const update=()=>{
-  if(closed)return
+  if(closed||parentSignal?.aborted)return
   const seq=++reqSeq
   reqCtrl?.abort()
   const ctrl=new AbortController()
@@ -1688,9 +1696,17 @@ export function transfers(poolId=''){
   const wantStatus=filter.value
   summary.textContent=''
   void load(results,async()=>{
-   const res=await api('/admin/transfers'+query({poolId}),'GET',undefined,ctrl.signal)
-   if(closed||ctrl.signal.aborted||seq!==reqSeq)return []
-   const items:Data[]=Array.isArray(res?.items)?res.items:[]
+   if(closed||parentSignal?.aborted||ctrl.signal.aborted||seq!==reqSeq)return []
+   summary.textContent=''
+   const res=await api('/admin/transfers'+query({poolId:scopedPoolId}),'GET',undefined,ctrl.signal)
+   if(closed||parentSignal?.aborted||ctrl.signal.aborted||seq!==reqSeq)return []
+   if(!res||typeof res!=='object'||!Array.isArray(res.items)){
+    throw Error(t('传输记录返回格式异常，请稍后重试。|Invalid transfer list response. Please retry.|転送記録の応答形式が不正です。再試行してください。'))
+   }
+   const items:Data[]=res.items
+   if(scopedPoolId&&items.some(x=>String(x?.poolId||'')!==scopedPoolId)){
+    throw Error(t('返回的传输记录与所选存储池不匹配，请刷新后重试。|Returned transfers do not match the selected pool. Refresh and retry.|返された転送記録が選択中のプールと一致しません。更新して再試行してください。'))
+   }
    const rows=items.filter(x=>!wantStatus||x.status===wantStatus)
    const over24=rows.filter(x=>x.failedOver24h===true).length
    summary.textContent=`${t('已加载传输记录|Loaded transfer records|読み込み済み転送記録')} · ${rows.length}`+(over24>0?` · ${t('失败状态超 24 小时（按最近失败更新）|Failed >24h (last failed update)|失敗状態24時間超（最終失敗更新基準）')} ${over24}`:'')
@@ -1701,8 +1717,16 @@ export function transfers(poolId=''){
   },ctrl.signal)
  }
  filter.onchange=update
- const d=modal(transfersLabel,hint('按最近更新显示最多 500 条。|Up to 500 latest updates.|最新500件を表示します。'),row(filter,btn('刷新|Refresh|更新',update,'outline')),summary,results)
- d.addEventListener('close',()=>{closed=true;reqSeq++;reqCtrl?.abort();reqCtrl=null},{once:true})
+ const d=modal(transfersLabel,scopeNote,hint('按最近更新显示最多 500 条。|Up to 500 latest updates.|最新500件を表示します。'),row(filter,btn('刷新|Refresh|更新',update,'outline')),summary,results)
+ const onParentAbort=()=>{
+  closed=true;reqSeq++;reqCtrl?.abort();reqCtrl=null
+  if(d.open)d.close()
+ }
+ parentSignal?.addEventListener('abort',onParentAbort,{once:true})
+ d.addEventListener('close',()=>{
+  parentSignal?.removeEventListener('abort',onParentAbort)
+  closed=true;reqSeq++;reqCtrl?.abort();reqCtrl=null
+ },{once:true})
  d.append(row(btn(closeText,()=>d.close(),'end outline')))
  void update()
 }

@@ -223,15 +223,17 @@ function createByteControl(opts:ByteControlOpts){
 }
 const edit='编辑|Edit|編集',add='添加|Add|追加',disabled='服务器尚未启用此功能|Unavailable on this server|このサーバーでは利用できません'
 const unknownCap='未知|Unknown|不明'
-const capSize=(n:unknown)=>typeof n==='number'&&Number.isFinite(n)?size(n):t(unknownCap)
+const finiteNonNeg=(n:unknown):n is number=>typeof n==='number'&&Number.isFinite(n)&&n>=0
+const capSize=(n:unknown)=>finiteNonNeg(n)?size(n):t(unknownCap)
 const poolUsedLabel='文件与副本已用|Files & copies used|ファイル・コピー使用量'
 const poolReservedLabel='池级写入预占|Pool write reserved|プール書き込み予約'
 function formatPoolReservedValue(p:Data):string{
- const total=typeof p.reserved==='number'&&Number.isFinite(p.reserved)?p.reserved:0
- const up=typeof p.uploadReserved==='number'&&Number.isFinite(p.uploadReserved)?p.uploadReserved:0
- const cp=typeof p.copyReserved==='number'&&Number.isFinite(p.copyReserved)?p.copyReserved:0
+ if(!finiteNonNeg(p.reserved))return t(unknownCap)
+ const total=p.reserved
+ const up=finiteNonNeg(p.uploadReserved)?p.uploadReserved:0
+ const cp=finiteNonNeg(p.copyReserved)?p.copyReserved:0
  if(cp>0){
-  const effUp=typeof p.uploadReserved==='number'&&Number.isFinite(p.uploadReserved)?up:Math.max(0,total-cp)
+  const effUp=finiteNonNeg(p.uploadReserved)?up:Math.max(0,total-cp)
   return `${size(total)}（${t('含上传|incl. upload|うちアップロード')} ${size(effUp)} · ${t('正在写入的跨所有者复制|active cross-owner copy|書込中の所有者間コピー')} ${size(cp)}）`
  }
  return size(total)
@@ -239,48 +241,63 @@ function formatPoolReservedValue(p:Data):string{
 function formatPoolReservedFact(p:Data):string{
  return `${t(poolReservedLabel)}：${formatPoolReservedValue(p)}`
 }
+function formatPoolBudgetPart(p:Data,inline=false):string{
+ if(!finiteNonNeg(p.budget)){
+  return inline?` · ${t(labels.budget)} ${t(unknownCap)}`:` · ${t(labels.budget)}：${t(unknownCap)}`
+ }
+ if(p.budget>0){
+  return inline
+   ?` · ${t(labels.budget)} ${size(p.budget)} · ${t(labels.budgetRemaining)} ${capSize(p.budgetRemaining)}`
+   :` · ${t(labels.budget)}：${size(p.budget)} · ${t(labels.budgetRemaining)}：${capSize(p.budgetRemaining)}`
+ }
+ if(p.driver&&p.driver!=='local'){
+  return inline?` · ${t(labels.budget)} ${t(unknownCap)}`:` · ${t(labels.budget)}：${t(unknownCap)}`
+ }
+ return inline?'':t('（不限预算）| (No budget limit)|（予算上限なし）')
+}
 function poolEffectiveStatus(p:Data):string{
- const rawSt=String(p.effectiveStatus||p.status||'active')
+ const rawSt=String(p.effectiveStatus||p.status||'').trim()
+ if(!rawSt)return p.canWrite===false?'unavailable':'unknown'
  return p.canWrite===false&&rawSt==='active'?'unavailable':rawSt
 }
 function poolBadge(p:Data){
  const st=poolEffectiveStatus(p)
- const prefix=st==='active'?'● ':st==='readonly'?'⊘ ':st==='full'?'▲ ':st==='pending_auth'?'! ':'✕ '
- const cls=st==='active'?'stateTag poolTag':st==='readonly'||st==='full'?'stateTag warn poolTag':'stateTag bad poolTag'
+ const prefix=st==='active'?'● ':st==='readonly'?'⊘ ':st==='full'?'▲ ':st==='pending_auth'?'! ':st==='unknown'?'? ':'✕ '
+ const cls=st==='active'?'stateTag poolTag':st==='readonly'||st==='full'||st==='unknown'?'stateTag warn poolTag':'stateTag bad poolTag'
  return h('span',cls,prefix+statusName(st))
 }
 function formatPoolWritable(p:Data):string{
  if(p.canWrite===false){
-  return typeof p.writable==='number'&&Number.isFinite(p.writable)
+  return finiteNonNeg(p.writable)
    ?size(p.writable)+t('（不可写）| (Not writable)|（書き込み不可）')
    :t('不可写|Not writable|書き込み不可')
  }
- if(typeof p.writable==='number'&&Number.isFinite(p.writable))return size(p.writable)
- if(p.canWrite===true&&p.capacitySource==='budget'&&typeof p.budgetRemaining==='number'&&Number.isFinite(p.budgetRemaining)){
+ if(finiteNonNeg(p.writable))return size(p.writable)
+ if(p.canWrite===true&&p.capacitySource==='budget'&&finiteNonNeg(p.budgetRemaining)){
   return `${t('按预算余量|By budget remaining|予算残量ベース')} ${size(p.budgetRemaining)}${t('（物理剩余未知）| (physical free unknown)|（物理空き不明）')}`
  }
  return capSize(p.writable)
 }
 function poolCapacityNotice(p:Data):HTMLElement|null{
- const used=typeof p.used==='number'&&Number.isFinite(p.used)?p.used:0
- const dead=typeof p.deadBytes==='number'&&Number.isFinite(p.deadBytes)?p.deadBytes:0
- const reserved=typeof p.reserved==='number'&&Number.isFinite(p.reserved)?p.reserved:0
- const budget=typeof p.budget==='number'&&Number.isFinite(p.budget)?p.budget:0
- const budgetRem=typeof p.budgetRemaining==='number'&&Number.isFinite(p.budgetRemaining)?p.budgetRemaining:null
- const writable=typeof p.writable==='number'&&Number.isFinite(p.writable)?p.writable:null
- const physFree=typeof p.physicalFree==='number'&&Number.isFinite(p.physicalFree)?p.physicalFree:null
+ const used=finiteNonNeg(p.used)?p.used:null
+ const dead=finiteNonNeg(p.deadBytes)?p.deadBytes:null
+ const reserved=finiteNonNeg(p.reserved)?p.reserved:null
+ const budget=finiteNonNeg(p.budget)?p.budget:null
+ const budgetRem=finiteNonNeg(p.budgetRemaining)?p.budgetRemaining:null
+ const writable=finiteNonNeg(p.writable)?p.writable:null
+ const physFree=finiteNonNeg(p.physicalFree)?p.physicalFree:null
  const reason=String(p.unavailableReason||'')
  const st=poolEffectiveStatus(p)
  const l=lang()
  if(reason==='over_budget'){
   const resText=formatPoolReservedValue(p)
   let msg=''
-  if(budget>0&&used<budget){
+  if(budget!==null&&budget>0&&used!==null&&used<budget){
    msg=l==='en'
-    ?`Why this pool is not writable even though files & copies used (${size(used)}) is below budget (${size(budget)}): pool budget deducts files & copies used + unreleased pack space (${size(dead)}) + pool-level write reservations (${resText}), leaving 0 B remaining (distinct from user quota reservations, which also cover queued or paused cross-owner copy items). Unreleased pack space is only reclaimed in the background after an entire small-file pack becomes empty—deleting or migrating small files does not free space immediately. Pool write reservations clear once uploads finish/cancel/expire or once actively writing cross-owner copies finish, cancel, or abort. To restore writes sooner, raise the pool budget (within available disk) or add another writable pool.`
+    ?`Why this pool is not writable even though files & copies used (${size(used)}) is below budget (${size(budget)}): pool budget deducts files & copies used + unreleased pack space (${capSize(dead)}) + pool-level write reservations (${resText}), leaving 0 B remaining (distinct from user quota reservations, which also cover queued or paused cross-owner copy items). Unreleased pack space is only reclaimed in the background after an entire small-file pack becomes empty—deleting or migrating small files does not free space immediately. Pool write reservations clear once uploads finish/cancel/expire or once actively writing cross-owner copies finish, cancel, or abort. To restore writes sooner, raise the pool budget (within available disk) or add another writable pool.`
     :l==='ja'
-     ?`ファイル・コピー使用量（${size(used)}）が予算上限（${size(budget)}）未満でも書き込めない理由：プール予算は「ファイル・コピー使用量＋パック内未解放容量（${size(dead)}）＋プール書き込み予約（${resText}）」を合算して差し引くため、予算残量が 0 B になっています（待機・一時停止中の所有者間コピーも含むユーザー容量予約とは別集計です）。パック内未解放容量はパック全体が空になってからバックグラウンドで回収されるため、小ファイルの削除や移行では直ちに空きません。プール書き込み予約はアップロードの完了・中止・期限切れ、または書き込み中の所有者間コピーの完了・中止・中断後に解放されます。早めに書き込みを再開するには、ディスク空き範囲内で予算を引き上げるか、別の書き込み可能プールを追加してください。`
-     :`为什么文件与副本已用（${size(used)}）未到预算上限（${size(budget)}）仍不可写：存储池预算按「文件与副本已用 + 打包暂未释放空间（${size(dead)}）+ 池级写入预占（${resText}）」合并扣减，当前预算剩余为 0 B（池级写入预占仅计入本池在途上传与正在写入此池的跨所有者复制，区别于覆盖排队/暂停项的用户配额预占）。打包暂未释放空间须等整个小文件包内全部对象清除后才由后台回收，删除或迁出小文件不会立即腾出空间；池级写入预占会在对应上传完成、取消或过期，或正在写入的跨所有者复制完成、取消或中止后释放。如需尽快恢复写入，请在磁盘剩余允许的范围内调高池预算，或新增其他可写存储池。`
+     ?`ファイル・コピー使用量（${size(used)}）が予算上限（${size(budget)}）未満でも書き込めない理由：プール予算は「ファイル・コピー使用量＋パック内未解放容量（${capSize(dead)}）＋プール書き込み予約（${resText}）」を合算して差し引くため、予算残量が 0 B になっています（待機・一時停止中の所有者間コピーも含むユーザー容量予約とは別集計です）。パック内未解放容量はパック全体が空になってからバックグラウンドで回収されるため、小ファイルの削除や移行では直ちに空きません。プール書き込み予約はアップロードの完了・中止・期限切れ、または書き込み中の所有者間コピーの完了・中止・中断後に解放されます。早めに書き込みを再開するには、ディスク空き範囲内で予算を引き上げるか、別の書き込み可能プールを追加してください。`
+     :`为什么文件与副本已用（${size(used)}）未到预算上限（${size(budget)}）仍不可写：存储池预算按「文件与副本已用 + 打包暂未释放空间（${capSize(dead)}）+ 池级写入预占（${resText}）」合并扣减，当前预算剩余为 0 B（池级写入预占仅计入本池在途上传与正在写入此池的跨所有者复制，区别于覆盖排队/暂停项的用户配额预占）。打包暂未释放空间须等整个小文件包内全部对象清除后才由后台回收，删除或迁出小文件不会立即腾出空间；池级写入预占会在对应上传完成、取消或过期，或正在写入的跨所有者复制完成、取消或中止后释放。如需尽快恢复写入，请在磁盘剩余允许的范围内调高池预算，或新增其他可写存储池。`
   }else{
    msg=t('该池已达预算上限，当前不可写入新数据。池预算同时计入文件与保留副本、打包暂未释放空间与池级写入预占（上传及正在写入此池的跨所有者复制，区别于用户配额预占）；受保留期与小文件打包机制限制，删除或迁出文件不会立即腾出空间。如需尽快恢复写入，请在磁盘剩余允许的范围内调高预算，或新增其他可写存储池。|This pool has reached its budget limit and cannot accept new writes. Pool budget counts files, retained copies, unreleased pack space, and pool-level write reservations (uploads and cross-owner copies actively writing to this pool, distinct from user quota reservations). Deleting or migrating files does not free space immediately due to retention windows and small-file packing. Raise the pool budget (within available disk) or add another writable pool to restore writes sooner.|このプールは予算上限に達しており新規書き込みできません。プール予算にはファイル・保持コピー・パック内未解放容量・プール書き込み予約（アップロードおよび本プールへ書き込み中の所有者間コピー、ユーザー容量予約とは別枠）が含まれます。保持期間や小ファイルパックの仕組みにより、削除や移行では直ちに空きません。ディスク余力の範囲内で予算を引き上げるか、別の書き込み可能プールを追加してください。')
   }
@@ -301,7 +318,7 @@ function poolCapacityNotice(p:Data):HTMLElement|null{
  }
  if(p.canWrite===true){
   const notes:string[]=[]
-  if(dead>0||reserved>0){
+  if((dead!==null&&dead>0)||(reserved!==null&&reserved>0)){
    notes.push(t('容量口径：池预算同时扣除文件与副本已用、打包暂未释放空间与池级写入预占（上传及正在写入此池的跨所有者复制，不含仅在排队/暂停中扣减目标用户的配额预占）；打包暂未释放空间须待整个小文件包清空后才由后台回收，删除或迁出小文件不会立即释放。|Capacity note: pool budget deducts files & copies used, unreleased pack space, and pool-level write reservations (uploads and cross-owner copies actively writing to this pool, distinct from user quota reservations held by queued/paused copies). Unreleased pack space is only reclaimed in the background when an entire small-file pack becomes empty—deleting or migrating small files does not free it immediately.|容量の計算：プール予算からはファイル・コピー使用量・パック内未解放容量・プール書き込み予約（アップロードおよび本プールへ書き込み中の所有者間コピー。待機・一時停止中のユーザー容量予約とは別枠）が差し引かれます。パック内未解放容量はパック全体が空になってからバックグラウンドで回収され、小ファイルの削除や移行では直ちに解放されません。'))
   }
   if(writable!==null&&budgetRem!==null&&writable<budgetRem){
@@ -574,7 +591,7 @@ function copyJobProgress(j:Data){
  }
  return box
 }
-function poolJobProgress(j:Data,compact=false){
+function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
  const kind=String(j.kind||'')
  if(kind!=='migrate'&&kind!=='replicate')return null
  const srcLabel=String(j.sourceName||j.source||'')
@@ -649,7 +666,7 @@ function poolJobProgress(j:Data,compact=false){
   const showTransfers=remFailed>0||remUnverified>0||otherFailed>0||isRemoteTarget
   if(root()&&(showTransfers||!compact)){
    box.append(row(
-    showTransfers&&btn(transfersLabel,()=>transfers(String(j.target||'')),'outline'),
+    showTransfers&&btn(transfersLabel,()=>transfers(String(j.target||''),{poolName:dstLabel,signal}),'outline'),
     !compact&&link('前往存储池处理目标|Open storage pools|ストレージプールへ','admin/pools','outline')
    ))
   }
@@ -659,7 +676,7 @@ function poolJobProgress(j:Data,compact=false){
  }
  return box
 }
-function retireBlockerEntries(pool:Data,retire:Data,onNav?:()=>void,onRefresh?:()=>void):{text:string;actions?:HTMLElement[]}[]{
+function retireBlockerEntries(pool:Data,retire:Data,onNav?:()=>void,onRefresh?:()=>void,signal?:AbortSignal):{text:string;actions?:HTMLElement[]}[]{
  const navLink=(label:string,dest:string)=>btn(label,()=>{
   onNav?.()
   if(location.hash==='#/'+dest)state.refresh()
@@ -828,7 +845,7 @@ function retireBlockerEntries(pool:Data,retire:Data,onNav?:()=>void,onRefresh?:(
    const text=l==='en'?`${total} remote transfer record(s) remain (queued ${qCnt}, failed ${fCnt}, synced ${dCnt}). Resolve failed/queued transfers and wait for confirmed remote deletion after references clear; no force-clear exists.`
     :l==='ja'?`リモート転送記録が ${total} 件残っています（待機 ${qCnt}・失敗 ${fCnt}・同期済 ${dCnt}）。失敗／待機を解消し、参照解除後の同期削除完了を待ってください（強制消込なし）。`
     :`仍有 ${total} 条远端转存记录（待传 ${qCnt}、失败 ${fCnt}、已同步 ${dCnt}）。请处理失败/在途传输，并待引用解除后经远端同步删除确认清空（无强制清账入口）。`
-   listOut.push({text,actions:[btn(transfersLabel,()=>transfers(String(pool.id||'')),'outline')]})
+   listOut.push({text,actions:[btn(transfersLabel,()=>transfers(String(pool.id||''),{poolName:String(pool.name||pool.id||''),signal}),'outline')]})
   }else if(code==='packed_staging'){
    const n=Number(retire.packedStaging||0)
    listOut.push({
@@ -853,10 +870,10 @@ function retireBlockerEntries(pool:Data,retire:Data,onNav?:()=>void,onRefresh?:(
  }
  return listOut
 }
-function retireReadinessBox(pool:Data,retire:Data,inModal=false,onNav?:()=>void,onRefresh?:()=>void){
+function retireReadinessBox(pool:Data,retire:Data,inModal=false,onNav?:()=>void,onRefresh?:()=>void,signal?:AbortSignal){
  const isDef=retire.isDefault===true
  const ready=retire.ready===true
- const entries=retireBlockerEntries(pool,retire,onNav,onRefresh)
+ const entries=retireBlockerEntries(pool,retire,onNav,onRefresh,signal)
  const badge=isDef
   ?h('span','stateTag warn poolTag','⊘ '+t('默认池禁止退池|Default pool protected|既定プールは削除不可'))
   :ready
@@ -885,6 +902,7 @@ function retireReadinessBox(pool:Data,retire:Data,inModal=false,onNav?:()=>void,
 }
 function showRetireBlockedModal(pool:Data,retire:Data){
  let dlg:HTMLDialogElement|null=null
+ const modalCtrl=new AbortController()
  const body=div()
  const statusLine=h('p','muted wrap')
  statusLine.setAttribute('role','status')
@@ -892,21 +910,29 @@ function showRetireBlockedModal(pool:Data,retire:Data){
  statusLine.hidden=true
  const policyNote=hint('系统不提供强制退池或未经批准的清账入口；请在完成上述前置条件后刷新再试。|Force retirement and unapproved ledger clearing are not permitted. Complete the steps above, refresh, and retry.|強制削除や未承認の強制消込は提供しません。上記を解消してから更新し再試行してください。')
  let refreshing=false
+ let closed=false
+ let reqCtrl:AbortController|null=null
  let refreshBtn:HTMLButtonElement|null=null
  let closeBtn:HTMLButtonElement|null=null
  const renderBody=(curPool:Data,curRetire:Data)=>{
   policyNote.hidden=curRetire.ready===true
-  body.replaceChildren(retireReadinessBox(curPool,curRetire,true,()=>dlg?.close(),()=>{void recheck()}))
+  body.replaceChildren(retireReadinessBox(curPool,curRetire,true,()=>dlg?.close(),()=>{void recheck()},modalCtrl.signal))
  }
  const recheck=async()=>{
-  if(refreshing)return
+  if(refreshing||closed||modalCtrl.signal.aborted)return
   refreshing=true
   let nowReady=false
+  reqCtrl?.abort()
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
   if(refreshBtn)refreshBtn.disabled=true
   try{
-   const res=await api('/admin/pools')
-   if(!dlg?.open)return
-   const items:Data[]=Array.isArray(res?.items)?res.items:[]
+   const res=await api('/admin/pools','GET',undefined,ctrl.signal)
+   if(closed||modalCtrl.signal.aborted||ctrl.signal.aborted||!dlg?.open)return
+   if(!res||typeof res!=='object'||!Array.isArray(res.items)){
+    throw Error(t('存储池列表返回格式异常，无法复核退池状态，请稍后重试。|Invalid storage pools response; cannot verify retirement readiness. Please retry.|ストレージプール一覧の応答形式が不正なため退池状態を再確認できません。再試行してください。'))
+   }
+   const items:Data[]=res.items
    const fresh=items.find(x=>String(x.id||'')===String(pool.id||''))
    pendingPoolFocus=fresh?String(pool.id||''):'refresh'
    state.refresh()
@@ -925,15 +951,16 @@ function showRetireBlockedModal(pool:Data,retire:Data){
     :t('已获取服务端最新退池检查结果。|Refreshed latest server retirement check.|サーバーから最新の退池チェック結果を取得しました。')
    statusLine.hidden=false
   }catch(e){
-   if(!dlg?.open)return
+   if(closed||modalCtrl.signal.aborted||ctrl.signal.aborted||!dlg?.open)return
    statusLine.className='error wrap'
    statusLine.setAttribute('role','alert')
    statusLine.textContent=message(e)
    statusLine.hidden=false
   }finally{
+   if(reqCtrl===ctrl)reqCtrl=null
    refreshing=false
    if(refreshBtn)refreshBtn.disabled=false
-   if(dlg?.open){
+   if(!closed&&!modalCtrl.signal.aborted&&dlg?.open){
     const target=nowReady&&closeBtn?.isConnected?closeBtn:refreshBtn
     if(target?.isConnected&&!target.disabled)target.focus({preventScroll:true})
    }
@@ -943,28 +970,40 @@ function showRetireBlockedModal(pool:Data,retire:Data){
  closeBtn=btn(closeText,()=>dlg?.close(),'end outline')
  renderBody(pool,retire)
  dlg=modal('无法退池：存在阻塞项|Cannot retire pool: blockers remain|退池できません：残存項目あり',
-  hint(String(pool.name||pool.id)),
+  hint(`${String(pool.name||pool.id)} (${String(pool.id||'')})`),
   body,
   statusLine,
   policyNote
  )
+ const onRouteChange=()=>{
+  closed=true;modalCtrl.abort();reqCtrl?.abort();reqCtrl=null
+  if(dlg?.open)dlg.close()
+ }
+ window.addEventListener('hashchange',onRouteChange,{once:true})
+ dlg.addEventListener('close',()=>{
+  window.removeEventListener('hashchange',onRouteChange)
+  closed=true;modalCtrl.abort();reqCtrl?.abort();reqCtrl=null
+ },{once:true})
  dlg.append(row(refreshBtn,closeBtn))
  return dlg
 }
 function poolSummaryCard(summary:Data){
- const groups:Data[]=Array.isArray(summary.capacityGroups)?summary.capacityGroups:[]
- const unk=Number(summary.unknownCapacityPools||0)
- const totalPools=Number(summary.totalPools??0)
- const writablePools=Number(summary.writablePools??0)
- const noWritable=totalPools>0&&writablePools===0
+ const hasGroups=Array.isArray(summary.capacityGroups)
+ const groups:Data[]=hasGroups?summary.capacityGroups:[]
+ const unk=finiteNonNeg(summary.unknownCapacityPools)?summary.unknownCapacityPools:0
+ const hasTotalPools=finiteNonNeg(summary.totalPools)
+ const hasWritablePools=finiteNonNeg(summary.writablePools)
+ const totalPools=hasTotalPools?summary.totalPools:0
+ const writablePools=hasWritablePools?summary.writablePools:0
+ const noWritable=hasTotalPools&&hasWritablePools&&totalPools>0&&writablePools===0
  const knownWritableText=noWritable
-  ?(typeof summary.knownWritable==='number'&&Number.isFinite(summary.knownWritable)?size(summary.knownWritable)+t('（不可写）| (Not writable)|（書き込み不可）'):t('不可写|Not writable|書き込み不可'))
+  ?(finiteNonNeg(summary.knownWritable)?size(summary.knownWritable)+t('（不可写）| (Not writable)|（書き込み不可）'):t('不可写|Not writable|書き込み不可'))
   :capSize(summary.knownWritable)
  const kids:Child[]=[
   row(
    h('strong','',t(labels.poolSummary)),
    h('span',noWritable?'stateTag bad poolTag':'poolMetric',t(labels.knownWritable)+'：'+knownWritableText),
-   h('span','muted',t(labels.writablePools)+' '+String(writablePools)+' / '+String(totalPools)),
+   h('span','muted',t(labels.writablePools)+' '+(hasWritablePools?String(writablePools):t(unknownCap))+' / '+(hasTotalPools?String(totalPools):t(unknownCap))),
    noWritable&&h('span','stateTag bad poolTag','▲ '+t('当前无可写池|No writable pools|書き込み可能プールなし'))
   )
  ]
@@ -979,20 +1018,24 @@ function poolSummaryCard(summary:Data){
     h('span','wrap',names.join(' / ')),
     isBulk&&h('span','stateTag warn poolTag','◫ '+t('默认存储根容量组|BULK_DIR group|BULK_DIRグループ')),
     shared&&h('span','stateTag warn poolTag','≡ '+t('共用容量组（不重复累计）|Shared capacity group (counted once)|共有容量グループ（重複計上なし）')),
-    hint(t(labels.writable)+' '+capSize(g.writable)+' · '+t(labels.physicalFree)+' '+capSize(g.physicalFree)+(g.unwrittenReserved>0?' · '+t(labels.unwrittenReserved)+' '+size(g.unwrittenReserved):'')+(g.copyReserved>0?' · '+t('池级复制写入预占|Pool copy write reserved|プールコピー書込予約')+' '+size(g.copyReserved):'')+(g.deadBytes>0?' · '+t(labels.deadBytes)+' '+size(g.deadBytes):''))
+    hint(t(labels.writable)+' '+capSize(g.writable)+' · '+t(labels.physicalFree)+' '+capSize(g.physicalFree)+(finiteNonNeg(g.unwrittenReserved)&&g.unwrittenReserved>0?' · '+t(labels.unwrittenReserved)+' '+size(g.unwrittenReserved):'')+(finiteNonNeg(g.copyReserved)&&g.copyReserved>0?' · '+t('池级复制写入预占|Pool copy write reserved|プールコピー書込予約')+' '+size(g.copyReserved):'')+(finiteNonNeg(g.deadBytes)&&g.deadBytes>0?' · '+t(labels.deadBytes)+' '+size(g.deadBytes):''))
    ))
   }
   kids.push(hint('容量组按内核文件系统设备号（st.Dev）去重，仅反映挂载的文件系统边界，不代表已实测物理单盘隔离。|Capacity groups deduplicate by kernel st.Dev; they reflect mounted filesystem boundaries and do not by themselves prove separate physical hard drives.|容量グループはカーネルの st.Dev で重複排除されます。マウントされたファイルシステム境界を示すものであり、物理HDDの独立性そのものを証明するものではありません。'))
+ }else if(!hasGroups){
+  kids.push(hint('物理容量组信息暂不可用（未知），未计入已核实合计。|Physical capacity group information is unavailable (unknown) and excluded from verified totals.|物理容量グループの情報が取得できません（不明）。検証済み合計には含めていません。'))
  }else{
   kids.push(hint('尚无已核实物理文件系统的存储池。|No storage pools with verified physical filesystem capacity.|物理ファイルシステムを検証できたストレージプールはありません。'))
  }
- if(summary.hasUnknownCapacity&&unk>0){
+ if(summary.hasUnknownCapacity===true||unk>0){
   kids.push(hint(
-   lang()==='en'
-    ?`Includes ${unk} pool(s) with unknown physical free space or unavailable status; excluded from verified totals and never grouped by matching numbers.`
-    :lang()==='ja'
-     ?`物理空き容量が不明または利用不可のプールが ${unk} 件あります。検証済み合計には含めず、同一容量による推測グルーピングも行いません。`
-     :`另含 ${unk} 个物理剩余空间未知或不可用的存储池，未计入已核实合计，也不按相同容量猜测分组。`
+   unk>0
+    ?(lang()==='en'
+      ?`Includes ${unk} pool(s) with unknown physical free space or unavailable status; excluded from verified totals and never grouped by matching numbers.`
+      :lang()==='ja'
+       ?`物理空き容量が不明または利用不可のプールが ${unk} 件あります。検証済み合計には含めず、同一容量による推測グルーピングも行いません。`
+       :`另含 ${unk} 个物理剩余空间未知或不可用的存储池，未计入已核实合计，也不按相同容量猜测分组。`)
+    :t('包含物理剩余空间未知或不可用的存储池，未计入已核实合计，也不按相同容量猜测分组。|Includes storage pool(s) with unknown physical free space or unavailable status; excluded from verified totals and never grouped by matching numbers.|物理空き容量が不明または利用不可のプールが含まれています。検証済み合計には含めず、同一容量による推測グルーピングも行いません。')
   ))
  }
  const el=card(...kids)
@@ -3276,12 +3319,20 @@ function mediaCacheCard(signal?:AbortSignal){
  return {el:host,refresh:refreshUsage}
 }
 const confirmRetry='此远端曾拒绝授权。请在服务器上核对凭据后再确认重试。|Access was rejected. Check credentials on the server before retrying.|認証が拒否されました。サーバーで認証情報を確認してから再試行してください。'
-async function editPool(p?:Data){
- const drivers=p?[]:await list('/admin/drivers')
+async function editPool(p?:Data,signal?:AbortSignal){
+ if(signal?.aborted)return
+ const drivers=p?[]:await list('/admin/drivers',signal)
+ if(signal?.aborted)return
  const choices=Object.fromEntries(drivers.filter(x=>x.available===true&&x.id).map(x=>[x.id||x.driver||x.name,x.name||x.driver||x.id]))
- if(!p&&!Object.keys(choices).length){modal(adminPages.pools,hint(disabled),...drivers.map(facts));return}
+ if(!p&&!Object.keys(choices).length){
+  const emptyDlg=modal(adminPages.pools,hint(disabled),...drivers.map(facts))
+  const onAbort=()=>{if(emptyDlg.open)emptyDlg.close()}
+  signal?.addEventListener('abort',onAbort,{once:true})
+  emptyDlg.addEventListener('close',()=>{signal?.removeEventListener('abort',onAbort)},{once:true})
+  return
+ }
  if(p){
- const editHints:Child[]=[]
+ const editHints:Child[]=[h('strong','wrap',`${String(p.name||p.id)} (${String(p.id||'')})`)]
  const ms=String(p.mountStatus||'')
  if(p.status==='readonly'){
   if(p.sentinelOk===false||ms==='mount_lost'||ms==='mount_invalid'){
@@ -3296,10 +3347,10 @@ async function editPool(p?:Data){
  }
  const capSummaryParts=[
   t(labels.writable)+'：'+formatPoolWritable(p),
-  t(poolUsedLabel)+'：'+size(p.used),
-  p.budget>0?t(labels.budgetRemaining)+'：'+capSize(p.budgetRemaining):'',
-  p.deadBytes>0?t(labels.deadBytes)+'：'+size(p.deadBytes):'',
-  p.reserved>0?formatPoolReservedFact(p):''
+  t(poolUsedLabel)+'：'+capSize(p.used),
+  finiteNonNeg(p.budget)&&p.budget>0?t(labels.budgetRemaining)+'：'+capSize(p.budgetRemaining):(!finiteNonNeg(p.budget)?t(labels.budget)+'：'+t(unknownCap):''),
+  finiteNonNeg(p.deadBytes)&&p.deadBytes>0?t(labels.deadBytes)+'：'+size(p.deadBytes):'',
+  finiteNonNeg(p.reserved)&&p.reserved>0?formatPoolReservedFact(p):''
  ].filter(Boolean)
  editHints.push(hint(capSummaryParts.join(' · ')))
  let d:HTMLDialogElement|null=null
@@ -3357,11 +3408,19 @@ async function editPool(p?:Data){
   }
   await savePool(v)
  },itemField('name','text',p.name,true),itemField('budget','number',p.budget),hint('预算单位为字节（本地池 0 表示不限）。预算同时扣除文件与副本已用、打包暂未释放空间与池级写入预占（上传及正在写入此池的跨所有者复制）；删除或迁出小文件不会立即释放打包空间。|Budget in bytes (0 = no limit for local pools). Budget deducts files & copies used, unreleased pack space, and pool-level write reservations (uploads and active cross-owner copies); deleting or migrating small files does not free pack space immediately.|予算はバイト単位です（ローカルプールは 0 で上限なし）。予算からはファイル・コピー使用量・パック内未解放容量・プール書き込み予約（アップロードおよび実行中の所有者間コピー）が差し引かれ、小ファイルの削除や移行では直ちに空きません。'),field(labels.weightMode,wmSel),wField,wFallbackHint,hint(poolWeightFallbackNote),isDefaultActive?hint('默认存储池不可手动设为只读（POOL-09 仅适用于非默认存储池）。|The default pool cannot be manually set to read-only (POOL-09 applies only to non-default pools).|既定プールは手動で読み取り専用にできません（POOL-09 は非既定プールのみ対象です）。'):field(labels.status,statusSel!),roReasonField,roImmediateHint))
+ const onEditAbort=()=>{if(d?.open)d.close()}
+ signal?.addEventListener('abort',onEditAbort,{once:true})
+ d.addEventListener('close',()=>{signal?.removeEventListener('abort',onEditAbort)},{once:true})
  return
  }
  const box=div(),d=modal(adminPages.pools,box),draft:Data={budget:0,weightMode:'auto',weight:1,status:'active'}
+ let stepCtrl:AbortController|null=null
+ const onWizardAbort=()=>{stepCtrl?.abort();stepCtrl=null;if(d.open)d.close()}
+ signal?.addEventListener('abort',onWizardAbort,{once:true})
+ d.addEventListener('close',()=>{signal?.removeEventListener('abort',onWizardAbort);stepCtrl?.abort();stepCtrl=null},{once:true})
  const steps=['存储类型|Driver|ドライバー','名称和位置|Name and location|名前と場所','容量与权重|Capacity and weight|容量と重み','检查可用空间|Check available space|空き容量の確認','确认启用|Enable pool|有効化']
  const show=(n:number,moveFocus=false):void=>{
+ stepCtrl?.abort();stepCtrl=null
  const fields:Child[]=[]
  const remote=draft.driver?.startsWith('profile-')
  if(!n)fields.push(field(labels.driver,select('driver',choices,draft.driver)))
@@ -3400,7 +3459,9 @@ async function editPool(p?:Data){
  if(!remote){
   fields.push(hint('此处可用空间仅反映默认存储根（BULK_DIR）当前所在文件系统；若选择只读待接入第二块独立硬盘，实际容量将在挂载并重建 drive 后按该池目录实测。|Free space shown here reflects BULK_DIR only. If creating a read-only pool for a second HDD, its actual capacity will be measured once mounted and drive is recreated.|ここでの空き容量は BULK_DIR のファイルシステムのみを示します。2台目のHDD向けに読み取り専用で作成した場合、実容量はマウントと drive 再作成後に実測されます。'))
  }
- void load(check,async()=>[facts(await api('/admin/hardware'))])
+ const ctrl=new AbortController()
+ stepCtrl=ctrl
+ void load(check,async()=>[facts(await api('/admin/hardware','GET',undefined,ctrl.signal))],ctrl.signal)
  }
  if(n===4){
   const summaryDraft:Data={...draft}
@@ -3453,10 +3514,22 @@ const nodeLabel='节点登记|Node enrollments|ノード登録'
 let activeAdminUserId='',activeAdminViewerId=''
 let pendingSectionFocus:string|null=null
 let pendingPoolFocus:string|null=null
-function nodeEnrollments(){
+function nodeEnrollments(signal?:AbortSignal){
+ if(signal?.aborted)return null
  const area=div(),d=modal(nodeLabel,hint('仅限服务器已配置的独立节点。一次性登记码 15 分钟内有效，请核对证书指纹后再批准；撤销后阻断新的远端访问与转存，不保证中止在途传输，本地已有副本仍可读取。|Only server-configured node profiles can enroll. One-time codes expire in 15 minutes; verify the certificate fingerprint before approving. Revocation blocks new remote access and transfers, does not abort in-flight transfers, and existing local copies remain readable.|サーバー設定済みのノードのみ登録できます。ワンタイムコードは15分間有効です。証明書フィンガープリントを確認して承認してください。取消は新規のリモートアクセスと転送を遮断します（実行中の転送中断は保証せず、ローカルの既存コピーは引き続き読み取り可能です）。'),area)
- const update=():Promise<void>=>load(area,async()=>{
-  const [rows,drivers]=await Promise.all([list('/admin/nodes'),list('/admin/drivers')])
+ let reqCtrl:AbortController|null=null
+ let closed=false
+ const onRouteChange=()=>{closed=true;reqCtrl?.abort();reqCtrl=null;if(d.open)d.close()}
+ window.addEventListener('hashchange',onRouteChange,{once:true})
+ d.addEventListener('close',()=>{window.removeEventListener('hashchange',onRouteChange);closed=true;reqCtrl?.abort();reqCtrl=null},{once:true})
+ const update=():Promise<void>=>{
+  if(closed)return Promise.resolve()
+  reqCtrl?.abort()
+  const ctrl=new AbortController()
+  reqCtrl=ctrl
+  return load(area,async()=>{
+  const [rows,drivers]=await Promise.all([list('/admin/nodes',ctrl.signal),list('/admin/drivers',ctrl.signal)])
+  if(closed||ctrl.signal.aborted)return []
   const nodeProfiles=drivers.filter(x=>x.driver==='node'&&typeof x.id==='string'&&x.id.startsWith('profile-'))
   const opts=Object.fromEntries(nodeProfiles.map(x=>[String(x.id).slice(8),String(x.name||x.id)]))
   const issue=Object.keys(opts).length?card(topErrorForm('签发一次性登记码|Issue enrollment code|登録コードを発行',async v=>{
@@ -3474,14 +3547,15 @@ function nodeEnrollments(){
    return card(row(h('strong','wrap',String(r.nodeId||r.profile)),hint(statusName(String(r.status||'')))),facts(r),ops)
   }):[hint(empty)]
   return [issue,row(btn('刷新|Refresh|更新',update,'outline')),...items]
- })
+  },ctrl.signal)
+ }
  d.append(row(btn(closeText,()=>d.close(),'end outline')))
  void update()
  return d
 }
 function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void>)=>void){
  const path='/admin/jobs',box=div(),ops=row()
- if(root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>transfers()))
+ if(root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>transfers('',{signal})))
  const filter=input('q','search')
  filter.placeholder=t('筛选|Filter|絞り込み')
  filter.setAttribute('aria-label',t('筛选后台任务|Filter background jobs|バックグラウンドタスクを絞り込み'))
@@ -3591,7 +3665,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    more.addEventListener('keydown',e=>{
     if(e.key==='Escape'&&more.open){e.preventDefault();e.stopPropagation();more.open=false;summary.focus({preventScroll:true})}
    })
-   const jobBlock=r.kind==='transcode'?transcodeJobProgress(r):r.kind==='probe'?probeJobProgress(r):r.kind==='copy'?copyJobProgress(r):poolJobProgress(r,false)
+   const jobBlock=r.kind==='transcode'?transcodeJobProgress(r):r.kind==='probe'?probeJobProgress(r):r.kind==='copy'?copyJobProgress(r):poolJobProgress(r,false,signal)
    const cardEl=card(
     jobBlock?null:row(h('strong','wrap',String(statusName(String(r.kind||''))||r.id)),hint(statusName(r.status||date(r.createdAt||r.created)))),
     jobBlock,
@@ -3782,19 +3856,47 @@ function records(key:string,signal?:AbortSignal){
   )
  },'primary'))
  let poolRefreshBtn:HTMLButtonElement|null=null
+ let probeSeq=0
+ let probeCtrl:AbortController|null=null
+ let activeProbeDlg:HTMLDialogElement|null=null
+ if(key==='pools'){
+  signal?.addEventListener('abort',()=>{
+   probeSeq++
+   probeCtrl?.abort()
+   probeCtrl=null
+   if(activeProbeDlg?.open)activeProbeDlg.close()
+   activeProbeDlg=null
+  },{once:true})
+ }
  if(key==='pools'&&root()){
   poolRefreshBtn=btn('刷新|Refresh|更新',()=>{pendingPoolFocus='refresh';state.refresh()},'outline')
   poolRefreshBtn.dataset.poolAction='refresh'
-  ops.append(poolRefreshBtn,link(adminPages.jobs,'admin/jobs','outline'),btn(transfersLabel,()=>transfers(),'outline'),btn(nodeLabel,()=>nodeEnrollments(),'outline'),btn(add,()=>editPool(),'primary'),btn('驱动|Drivers|ドライバー',async()=>{const d=modal(labels.driver,...(await list('/admin/drivers')).map(facts));d.append(row(btn(closeText,()=>d.close(),'end outline')))},'outline'))
+  ops.append(poolRefreshBtn,link(adminPages.jobs,'admin/jobs','outline'),btn(transfersLabel,()=>transfers('',{signal}),'outline'),btn(nodeLabel,()=>nodeEnrollments(signal),'outline'),btn(add,()=>editPool(undefined,signal),'primary'),btn('驱动|Drivers|ドライバー',async()=>{
+   if(signal?.aborted)return
+   const drivers=await list('/admin/drivers',signal)
+   if(signal?.aborted)return
+   const d=modal(labels.driver,...drivers.map(facts))
+   const onAbort=()=>{if(d.open)d.close()}
+   signal?.addEventListener('abort',onAbort,{once:true})
+   d.addEventListener('close',()=>{signal?.removeEventListener('abort',onAbort)},{once:true})
+   d.append(row(btn(closeText,()=>d.close(),'end outline')))
+  },'outline'))
  }
- if(key==='jobs'&&root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>transfers()))
+ if(key==='jobs'&&root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>transfers('',{signal})))
  void load(box,async()=>{
  let payload:Data|null=null
  let poolJobs:Data[]=[]
+ let poolJobsFailed=false
  if(key==='pools'){
-  const res=await Promise.all([api(path,'GET',undefined,signal),list('/admin/jobs',signal).catch(()=>[] as Data[])])
+  const res=await Promise.all([
+   api(path,'GET',undefined,signal),
+   list('/admin/jobs',signal).catch(()=>{poolJobsFailed=true;return [] as Data[]})
+  ])
   payload=res[0]
-  poolJobs=res[1]
+  if(!payload||typeof payload!=='object'||!Array.isArray(payload.items)){
+   throw Error(t('存储池列表返回格式异常，请稍后重试。|Invalid storage pools response. Please retry.|ストレージプール一覧の応答形式が不正です。再試行してください。'))
+  }
+  poolJobs=Array.isArray(res[1])?res[1]:[]
  }else if(key==='links'){
   payload=await api(path,'GET',undefined,signal)
  }
@@ -3869,14 +3971,38 @@ function records(key:string,signal?:AbortSignal){
  }
  if(key==='pools'&&root()){
  const poolLabel=String(r.name||r.id)
- const poolTransferBtn=btn(transfersLabel,()=>transfers(r.id),'outline')
+ const poolTransferBtn=btn(transfersLabel,()=>transfers(String(r.id||''),{poolName:poolLabel,signal}),'outline')
  poolTransferBtn.setAttribute('aria-label',`${t(transfersLabel)}：${poolLabel}`)
- const poolEditBtn=btn(edit,()=>editPool(r),'outline')
+ const poolEditBtn=btn(edit,()=>editPool(r,signal),'outline')
  poolEditBtn.setAttribute('aria-label',`${t(edit)}：${poolLabel}`)
  const poolProbeBtn=btn('检测|Probe|確認',async()=>{
-  const res=await post(item+'/probe')
+  if(signal?.aborted)return
+  const mySeq=++probeSeq
+  probeCtrl?.abort()
+  const ctrl=new AbortController()
+  probeCtrl=ctrl
+  if(activeProbeDlg?.open)activeProbeDlg.close()
+  let res:Data
+  try{
+   res=await api<Data>(item+'/probe','POST',{},ctrl.signal)
+  }catch(e){
+   if(signal?.aborted||ctrl.signal.aborted||mySeq!==probeSeq)return
+   throw e
+  }finally{
+   if(probeCtrl===ctrl)probeCtrl=null
+  }
+  if(signal?.aborted||ctrl.signal.aborted||mySeq!==probeSeq||!box.isConnected)return
+  if(!res||typeof res!=='object'){
+   throw Error(t('存储池检测返回格式异常，无法确认健康或容量状态。|Invalid pool probe response; pool health and capacity could not be verified.|ストレージプール確認の応答形式が不正なため、健全性と容量を確認できませんでした。'))
+  }
   const notes:Child[]=[]
   const ms=String(res.mountStatus||'')
+  const effSt=String(res.effectiveStatus||'').trim()
+  if(!effSt){
+   const incWarn=h('p','error snapAlert wrap',t('! 检测响应缺少运行状态或容量快照字段，不能视为健康或空闲，请刷新存储池列表核实。|! Probe response is missing effective status or capacity fields; do not treat this pool as healthy or free. Refresh Storage pools to verify.|! 確認応答に稼働状態または容量フィールドが不足しているため、正常・空きとはみなせません。プール一覧を更新して確認してください。'))
+   incWarn.role='alert'
+   notes.push(incWarn)
+  }
   if(ms==='separate_fs'){
    notes.push(hint('挂载核对：当前子目录设备号（st.Dev）不同于默认存储根，属于独立文件系统挂载点；容器无法单独证明物理单盘或磁盘介质，请由部署者在宿主机核对真实块设备与挂载。|Mount check: st.Dev differs from BULK_DIR, indicating a distinct filesystem mountpoint. The container cannot prove physical disk isolation on its own; verify the actual block device/mount on the host.|マウント確認：st.Dev が BULK_DIR と異なる独立ファイルシステムです。コンテナ単体では物理ディスクの独立性を証明できないため、ホスト側で実ディスクとマウントを確認してください。'))
   }else if(ms==='same_fs_as_bulk'){
@@ -3905,11 +4031,21 @@ function records(key:string,signal?:AbortSignal){
     ?'当前池已达预算上限，实际可写为 0 B（仍不能接受新写入）。文件系统写入探测仅验证目录权限，不代表池有剩余预算；池预算同时扣除文件与副本已用、打包暂未释放空间与池级写入预占（上传及正在写入此池的跨所有者复制），删除小文件不会立即释放空间。|This pool has reached its budget limit (0 B actual writable; new writes remain blocked). The filesystem write probe only checks directory permissions, not remaining pool budget. Pool budget deducts files/copies, unreleased pack space, and pool-level write reservations (uploads and active cross-owner copies), and deleting small files does not free space immediately.|このプールは予算上限に達しており実際の書き込み可能容量は 0 B（新規書き込み不可）です。書き込み確認はディレクトリ権限のみを検証し、予算残量を保証しません。予算からはファイル・コピー・パック内未解放容量・プール書き込み予約（アップロードおよび実行中の所有者間コピー）が差し引かれ、小ファイル削除では直ちに空きません。'
     :'当前池所在文件系统实际可写容量为 0 B（已扣除 10% 磁盘安全预留及在途未写预占），仍不能接受新写入；受保留期与小文件打包影响，删除文件不会立即腾出空间。|Actual writable capacity on this pool’s filesystem is 0 B (after the 10% disk safety reserve and in-flight unwritten reservations), so new writes remain blocked. Deleting files does not free space immediately due to retention windows and small-file packing.|このプールのファイルシステムで実際の書き込み可能容量が 0 B（10% 安全予備・未書き込み予約を控除済み）のため新規書き込みはできません。保持期間や小ファイルパックによりファイル削除では直ちに空きません。'))
   }
+  const probeBadge=poolBadge({effectiveStatus:effSt,status:effSt?res.status:undefined,canWrite:effSt==='active'&&res.status==='ready'?true:(effSt&&effSt!=='active'?false:undefined)})
+  const probeWritableText=effSt&&effSt!=='active'
+   ?(finiteNonNeg(res.writable)?size(res.writable)+t('（不可写）| (Not writable)|（書き込み不可）'):t('不可写|Not writable|書き込み不可'))
+   :capSize(res.writable)
+  const dirLabel=r.driver&&r.driver!=='local'
+   ?`${poolLabel} (${String(r.id||'')}) · ${t('本地暂存|Local staging|ローカル一時領域')} BULK_DIR/${String(r.id||'')}`
+   :`${poolLabel} (${String(r.id||'')}) · BULK_DIR/${String(r.id||'')}`
   const pd=modal('存储池检测结果|Pool probe result|ストレージプール確認結果',
-   h('strong','wrap',poolLabel+' · BULK_DIR/'+String(r.id)),
+   row(h('strong','wrap',dirLabel),probeBadge),
+   hint(`${t(labels.physicalFree)}：${capSize(res.free)} · ${t(labels.writable)}：${probeWritableText}`),
    facts(res),
    ...notes
   )
+  activeProbeDlg=pd
+  pd.addEventListener('close',()=>{if(activeProbeDlg===pd)activeProbeDlg=null},{once:true})
   pd.append(row(btn(closeText,()=>pd.close(),'end outline')))
  },'outline')
  poolProbeBtn.setAttribute('aria-label',`${t('检测|Probe|確認')}：${poolLabel}`)
@@ -4001,7 +4137,7 @@ function records(key:string,signal?:AbortSignal){
       const lockRetire=e.data.retire as Data
       pendingPoolFocus=String(r.id||'')
       state.refresh()
-      queueMicrotask(()=>showRetireBlockedModal(r,lockRetire))
+      queueMicrotask(()=>{if(location.hash==='#/admin/pools')showRetireBlockedModal(r,lockRetire)})
       return
      }
      if(e instanceof ApiError&&e.code==='reauth'){
@@ -4046,9 +4182,9 @@ function records(key:string,signal?:AbortSignal){
   hint(t(labels.writable)+'：'+formatPoolWritable(r)),
   h('p','muted wrap',formatPoolWeightText(r)),
   hint(t(labels.physicalFree)+'：'+capSize(r.physicalFree)),
-  hint(t(poolUsedLabel)+'：'+size(r.used)+(r.budget>0?' · '+t(labels.budget)+'：'+size(r.budget)+' · '+t(labels.budgetRemaining)+'：'+capSize(r.budgetRemaining):t('（不限预算）| (No budget limit)|（予算上限なし）'))),
-  r.deadBytes>0&&hint(t(labels.deadBytes)+'：'+size(r.deadBytes)),
-  r.reserved>0&&hint(formatPoolReservedFact(r)),
+  hint(t(poolUsedLabel)+'：'+capSize(r.used)+formatPoolBudgetPart(r)),
+  finiteNonNeg(r.deadBytes)&&r.deadBytes>0&&hint(t(labels.deadBytes)+'：'+size(r.deadBytes)),
+  finiteNonNeg(r.reserved)&&r.reserved>0&&hint(formatPoolReservedFact(r)),
   hint(t(labels.capacityGroup)+'：'+(r.capacityGroup?String(r.capacityGroup)+(r.sharedCapacityGroup?'（'+t('共用|shared|共有')+'）':''):t('未分组（物理容量未知）|Ungrouped (physical free unknown)|未グループ（物理空き不明）')))
  ):null
  const poolCapNote=key==='pools'?poolCapacityNotice(r):null
@@ -4057,9 +4193,9 @@ function records(key:string,signal?:AbortSignal){
   el.setAttribute('role','alert')
   return el
  })():null
- const relatedJobs=key==='pools'?activePoolJobs.filter(j=>j.source===r.id||j.target===r.id).map(j=>poolJobProgress(j,true)):[]
- const poolRetireEl=key==='pools'&&r.retire&&typeof r.retire==='object'?retireReadinessBox(r,r.retire as Data):null
- const jobBlock=key==='jobs'?(r.kind==='transcode'?transcodeJobProgress(r):r.kind==='probe'?probeJobProgress(r):r.kind==='copy'?copyJobProgress(r):poolJobProgress(r,false)):null
+ const relatedJobs=key==='pools'?activePoolJobs.filter(j=>j.source===r.id||j.target===r.id).map(j=>poolJobProgress(j,true,signal)):[]
+ const poolRetireEl=key==='pools'&&r.retire&&typeof r.retire==='object'?retireReadinessBox(r,r.retire as Data,false,undefined,undefined,signal):null
+ const jobBlock=key==='jobs'?(r.kind==='transcode'?transcodeJobProgress(r):r.kind==='probe'?probeJobProgress(r):r.kind==='copy'?copyJobProgress(r):poolJobProgress(r,false,signal)):null
  const linkHead=key==='links'?(()=>{
   const st=adminLinkState(r)
   const stTag=h('span','stateTag'+(st==='revoked'?' bad':st==='expired'||st==='exhausted'?' warn':''),statusName(st))
@@ -4147,7 +4283,12 @@ function records(key:string,signal?:AbortSignal){
  if(linkStatusFilter)linkStatusFilter.onchange=render
  render()
  const filterCtrl=linkStatusFilter?row(linkStatusFilter,filter):filter
- return [key==='pools'&&payload?.summary?poolSummaryCard(payload.summary):null,key==='links'&&payload?.trafficSummary?linkTrafficCard(payload.trafficSummary):null,filterCtrl,table]
+ const poolJobsNotice=key==='pools'&&poolJobsFailed?(()=>{
+  const el=h('p','envNotice wrap',t('后台任务列表暂未加载成功，各存储池下方的迁移/复制进度可能不完整；请点击「刷新」重试，切勿据此视为无活跃任务。|Background jobs failed to load, so active migration/replication progress under pools may be incomplete. Click Refresh to retry rather than assuming no active jobs.|バックグラウンドタスクの読み込みに失敗したため、各プール下の移行・複製進捗が表示されていない可能性があります。稼働中タスクなしとはみなさず「更新」で再試行してください。'))
+  el.setAttribute('role','alert')
+  return el
+ })():null
+ return [key==='pools'&&payload?.summary&&typeof payload.summary==='object'?poolSummaryCard(payload.summary):null,poolJobsNotice,key==='links'&&payload?.trafficSummary?linkTrafficCard(payload.trafficSummary):null,filterCtrl,table]
  },signal)
  return div(ops,box)
 }
@@ -5427,7 +5568,7 @@ export function admin(key:string,signal?:AbortSignal){
       h('strong','wrap',String(p.name||p.id)),
       poolBadge(p),
       poolMountBadge(p),
-      hint((p.unavailableReason&&p.unavailableReason!==p.effectiveStatus?statusName(String(p.unavailableReason))+' · ':'')+t(labels.writable)+' '+formatPoolWritable(p)+' · '+t(poolUsedLabel)+' '+size(p.used)+(p.budget>0?' · '+t(labels.budget)+' '+size(p.budget)+' · '+t(labels.budgetRemaining)+' '+capSize(p.budgetRemaining):'')+(p.deadBytes>0?' · '+t(labels.deadBytes)+' '+size(p.deadBytes):'')+(p.reserved>0?' · '+formatPoolReservedFact(p):''))
+      hint((p.unavailableReason&&p.unavailableReason!==p.effectiveStatus?statusName(String(p.unavailableReason))+' · ':'')+t(labels.writable)+' '+formatPoolWritable(p)+' · '+t(poolUsedLabel)+' '+capSize(p.used)+formatPoolBudgetPart(p,true)+(finiteNonNeg(p.deadBytes)&&p.deadBytes>0?' · '+t(labels.deadBytes)+' '+size(p.deadBytes):'')+(finiteNonNeg(p.reserved)&&p.reserved>0?' · '+formatPoolReservedFact(p):''))
      )):[hint(empty)])
     )
    }
@@ -5482,7 +5623,10 @@ export function admin(key:string,signal?:AbortSignal){
      }
      return best
     })()
-    const troubled=poolList.filter(p=>p.suspendedReason||p.failed>0||Number(p.failedOver24h||0)>0||(p.canWrite===false&&p.effectiveStatus!=='readonly')||(p.effectiveStatus&&p.effectiveStatus!=='active'&&p.effectiveStatus!=='readonly'))
+    const troubled=poolList.filter(p=>{
+     const eff=poolEffectiveStatus(p)
+     return p.suspendedReason||p.failed>0||Number(p.failedOver24h||0)>0||(p.canWrite===false&&eff!=='readonly')||(eff!=='active'&&eff!=='readonly')
+    })
     const legalUpdates:string[]=root()&&Array.isArray(data.legalBuiltinUpdates)?data.legalBuiltinUpdates.map(String):[]
     const repoNotice=(root()&&data.repoSyncNotice&&typeof data.repoSyncNotice==='object'?data.repoSyncNotice:null) as Data|null
     let checklistDismissed=false
