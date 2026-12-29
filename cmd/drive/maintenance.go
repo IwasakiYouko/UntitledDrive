@@ -214,7 +214,24 @@ func maintenance(args []string) {
 		if len(args) != 3 {
 			bad()
 		}
-		uid := require(d.one("select id from users where lower(email)=lower($1) and verified", args[2])).s("id")
+		targetEmail := strings.TrimSpace(args[2])
+		if targetEmail == "" {
+			bad()
+		}
+		matches := d.rows("select id,verified from users where lower(email)=lower($1) order by verified desc,created asc", targetEmail)
+		var uid string
+		for _, r := range matches {
+			if r.b("verified") {
+				uid = r.s("id")
+				break
+			}
+		}
+		if uid == "" && len(matches) == 1 {
+			uid = matches[0].s("id")
+		}
+		if uid == "" {
+			missing()
+		}
 		switch args[1] {
 		case "reset-2fa":
 			d.rows("update users set totp='',recovery='[]' where id=$1", uid)
@@ -222,24 +239,126 @@ func maintenance(args []string) {
 			d.rows("delete from challenges where subject=$1", uid)
 		case "issue-reset-link":
 			t := id()
-			d.rows("insert into challenges(digest,purpose,subject,expires) values($1,'reset-token',$2,now()+interval '30 minutes')", digest(t), uid)
+			d.rows("delete from challenges where subject=$1 and purpose='reset-token'", uid)
+			d.rows("insert into challenges(digest,purpose,subject,expires) values($1,'reset-token',$2,now()+interval '15 minutes')", digest(t), uid)
 			output = publicOrigin() + "/reset?token=" + t
 		default:
 			bad()
 		}
 		c.audit(args[1], uid)
-	case "settings":
-		if len(args) != 4 || args[1] != "rollback" || args[2] != "--to" {
+	case "auth":
+		if len(args) != 3 || args[1] != "disable-idp" || args[2] != "--all" {
 			bad()
 		}
-		x := require(d.one("select section,vals from history where id=$1", args[3]))
-		section := x.s("section")
-		curRow := require(d.one("select version,vals from settings where section=$1", section))
-		curRaw, _ := curRow["vals"].(map[string]any)
-		histRaw, _ := x["vals"].(map[string]any)
-		mergedRaw, _, _, _ := buildRestoreTarget(section, curRaw, histRaw)
-		c.save(section, mergedRaw, curRow.n("version"))
-		c.audit("rollback", section)
+		provRow := require(d.one("select version from settings where section='providers'"))
+		c.save("providers", M{"enabled": false}, provRow.n("version"))
+		d.rows("delete from sessions where method not in ('password','email','totp')")
+		d.rows("delete from challenges where (purpose='totp' and payload not in ('password','email','')) or purpose='oauth-register'")
+		c.audit("auth-disable-idp", "all")
+		output = "已停用全部第三方快捷登录并注销非本地登录会话"
+	case "settings":
+		switch {
+		case len(args) == 2 && args[1] == "safe-mode":
+			capRow := require(d.one("select version from settings where section='captcha'"))
+			safeCap := M{
+				"mode":   "local",
+				"attack": false,
+				"routes": M{
+					"login":    "local",
+					"email":    "local",
+					"register": "local",
+					"reset":    "local",
+					"unlock":   "local",
+				},
+			}
+			c.save("captcha", safeCap, capRow.n("version"))
+			if provRow := d.one("select version,vals from settings where section='providers'"); provRow != nil {
+				if provVals, ok := provRow["vals"].(map[string]any); ok && M(provVals).b("enabled") {
+					c.save("providers", M{"enabled": false}, provRow.n("version"))
+				}
+			}
+			c.audit("settings-safe-mode", "captcha")
+			output = "已进入安全模式：人机验证已恢复内置 PoW，受攻击模式与第三方快捷登录已关闭"
+		case len(args) == 4 && args[1] == "rollback" && args[2] == "--to":
+			x := require(d.one("select section,vals from history where id=$1", args[3]))
+			section := x.s("section")
+			curRow := require(d.one("select version,vals from settings where section=$1", section))
+			curRaw, _ := curRow["vals"].(map[string]any)
+			histRaw, _ := x["vals"].(map[string]any)
+			mergedRaw, _, _, _ := buildRestoreTarget(section, curRaw, histRaw)
+			c.save(section, mergedRaw, curRow.n("version"))
+			c.audit("rollback", section)
+		default:
+			bad()
+		}
+	case "storage":
+		if len(args) < 2 || args[1] != "reseal" {
+			bad()
+		}
+		f := flag.NewFlagSet("reseal", flag.ContinueOnError)
+		poolFlag := f.String("pool", "default", "local pool ID")
+		if err := f.Parse(args[2:]); err != nil || f.NArg() != 0 {
+			bad()
+		}
+		pid := strings.TrimSpace(*poolFlag)
+		if pid == "" {
+			pid = "default"
+		}
+		if !simple.MatchString(pid) {
+			bad()
+		}
+		p := require(d.one("select id,driver,marker from pools where id=$1", pid))
+		if p.s("driver") != "local" {
+			fail(400, "invalid", "仅本地存储池支持重签 .drive 哨兵")
+		}
+		pInfo, err := bulk.Lstat(pid)
+		if err != nil || !pInfo.IsDir() {
+			fail(503, "storage", "存储池目录不存在或不是目录，请先核查挂载后再执行 reseal")
+		}
+		sentinelPath := pid + "/.drive"
+		oldBytes, hadOld := []byte(nil), false
+		if b, rerr := bulk.ReadFile(sentinelPath); rerr == nil {
+			oldBytes = b
+			hadOld = true
+		}
+		newMarker := id()
+		tmpPath := pid + "/.drive.reseal." + id()
+		tf, err := bulk.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			fail(503, "storage", "无法写入临时哨兵文件")
+		}
+		if _, err := tf.WriteString(newMarker); err != nil {
+			_ = tf.Close()
+			_ = bulk.Remove(tmpPath)
+			fail(503, "storage", "写入哨兵文件失败")
+		}
+		if err := tf.Sync(); err != nil {
+			_ = tf.Close()
+			_ = bulk.Remove(tmpPath)
+			fail(503, "storage", "同步哨兵文件失败")
+		}
+		if err := tf.Close(); err != nil {
+			_ = bulk.Remove(tmpPath)
+			fail(503, "storage", "关闭哨兵文件失败")
+		}
+		if err := bulk.Rename(tmpPath, sentinelPath); err != nil {
+			_ = bulk.Remove(tmpPath)
+			fail(503, "storage", "替换哨兵文件失败")
+		}
+		c.rollback = append(c.rollback, func() {
+			if hadOld {
+				if rf, rerr := bulk.OpenFile(sentinelPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600); rerr == nil {
+					_, _ = rf.Write(oldBytes)
+					_ = rf.Sync()
+					_ = rf.Close()
+				}
+			} else {
+				_ = bulk.Remove(sentinelPath)
+			}
+		})
+		d.rows("update pools set marker=$2 where id=$1", pid, newMarker)
+		c.audit("storage-reseal", pid)
+		output = "已重签存储池哨兵: " + pid
 	case "import":
 		c.importFiles(args[1:])
 	default:
