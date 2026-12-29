@@ -434,8 +434,8 @@ body:has(.player) .tasks{bottom:calc(168px + env(safe-area-inset-bottom));max-he
 .customBg .hero :is(h1,p){background:var(--surface);padding:10px 20px;border-radius:12px}
 article a{color:var(--primary)}
 article pre{background:var(--surface-sunken);padding:16px;border-radius:8px;overflow:auto;max-width:100%}
-article pre.codeScroll{white-space:pre;overflow-x:auto}
-article pre:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+pre.codeScroll{white-space:pre;overflow-x:auto;max-width:100%}
+article pre:focus-visible,pre.codeScroll:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 article a{overflow-wrap:anywhere}
 article blockquote{margin:0;padding:8px 14px;border-left:3px solid var(--primary);background:var(--surface-sunken);border-radius:var(--r-ctl)}
 article hr{border:0;border-top:var(--line);width:100%}

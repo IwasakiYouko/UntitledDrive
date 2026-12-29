@@ -805,9 +805,11 @@ export function backups(signal?:AbortSignal){
  void update(false)
  return card(title('备份记录|Snapshots|バックアップ履歴'),row(start,refreshBtn),area)
 }
-export function audit(signal?:AbortSignal){
+ export function audit(signal?:AbortSignal){
  const isSuper=state.user?.role==='superadmin'
  const table=div(),summary=hint(''),controls=row(),pager=row(),policyHost=div()
+ summary.setAttribute('role','status')
+ summary.setAttribute('aria-live','polite')
  let activeFilters:Data={},items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,disposed=false
  signal?.addEventListener('abort',()=>{disposed=true;reqSeq++},{once:true})
 
@@ -852,8 +854,42 @@ export function audit(signal?:AbortSignal){
  moreBtn.hidden=true
  pager.append(moreBtn)
 
+ const fmtAuditVal=(v:unknown)=>v===null||v===undefined?'—':typeof v==='boolean'?t(v?'是|Yes|はい':'否|No|いいえ'):typeof v==='object'?JSON.stringify(v):String(v)===''?t('（空）|(empty)|（空）'):String(v)
+ const renderAuditDiff=(sumObj:Data):HTMLElement|null=>{
+  const pairs:[string,string,string][]=[
+   ['before','after','变更前后|Before / After|変更前後'],
+   ['old','new','变更前后|Before / After|変更前後'],
+   ['oldName','newName','名称|Name|名前'],
+   ['oldQuota','newQuota','配额|Quota|容量制限'],
+   ['oldStatus','newStatus','状态|Status|状態'],
+   ['oldRole','newRole','角色|Role|権限'],
+   ['from','to','变更前后|Before / After|変更前後']
+  ]
+  const rows:HTMLElement[]=[]
+  for(const [bk,ak,lbl] of pairs){
+   if(Object.hasOwn(sumObj,bk)||Object.hasOwn(sumObj,ak)){
+    const bVal=Object.hasOwn(sumObj,bk)?(bk.toLowerCase().includes('quota')&&typeof sumObj[bk]==='number'?size(sumObj[bk]):fmtAuditVal(sumObj[bk])):t('未记录|Not recorded|未記録')
+    const aVal=Object.hasOwn(sumObj,ak)?(ak.toLowerCase().includes('quota')&&typeof sumObj[ak]==='number'?size(sumObj[ak]):fmtAuditVal(sumObj[ak])):t('未记录|Not recorded|未記録')
+    rows.push(h('li','diffRow stack',
+     h('strong','wrap',t(lbl)),
+     h('div','diffBefore wrap',`− ${t('变更前|Before|変更前')}：${bVal}`),
+     h('div','diffAfter wrap',`+ ${t('变更后|After|変更後')}：${aVal}`)
+    ))
+   }
+  }
+  if(!rows.length)return null
+  const ul=h('ul','diffList',...rows)
+  ul.setAttribute('aria-label',t('审计变更前后对比|Audit before and after comparison|監査変更の前後比較'))
+  return ul
+ }
+
+ let refreshBtnRef:HTMLButtonElement|null=null
+ let resetBtnRef:HTMLButtonElement|null=null
  const render=()=>{
-  summary.textContent=t('已加载审计记录|Loaded audit records|読み込み済み監査ログ')+' · '+items.length+(hasMore?'+':'')
+  const hadFocusInTable=table.contains(document.activeElement)
+  const filterCount=Object.keys(activeFilters).length
+  const filterSuffix=filterCount>0?` · ${t('已启用筛选|Active filters|絞り込み中')} ${filterCount}`:''
+  summary.textContent=t('已加载审计记录|Loaded audit records|読み込み済み監査ログ')+' · '+items.length+(hasMore?'+':'')+filterSuffix
   moreBtn.hidden=!hasMore
   moreBtn.disabled=loadingMore
   table.replaceChildren(...(items.length?items.map(r=>{
@@ -866,6 +902,7 @@ export function audit(signal?:AbortSignal){
    const roleText=r.role?statusName(String(r.role)):t('未知|Unknown|不明')
    const ipText=r.ip?String(r.ip):t('未知 / 内部事件|Unknown / internal|不明・内部イベント')
    const actorText=r.actorName&&r.actor&&r.actorName!==r.actor?`${String(r.actorName)} (${String(r.actor)})`:String(r.actorName||r.actor||t('未知|Unknown|不明'))
+   const whenText=date(String(r.createdAt||''))
    const metaRow=h('div','row auditMeta',
     h('small','muted',`${t(labels.actor)}：${actorText}`),
     h('small','muted',`${t(labels.role)}：${roleText}`),
@@ -874,13 +911,30 @@ export function audit(signal?:AbortSignal){
    )
    const sumObj=r.summary&&typeof r.summary==='object'?r.summary as Data:{}
    const hasSum=Object.keys(sumObj).length>0
+   const diffEl=hasSum?renderAuditDiff(sumObj):null
+   let sumPre:HTMLElement|null=null
+   if(hasSum){
+    sumPre=h('pre','auditSummaryPre codeScroll',JSON.stringify(sumObj,null,2))
+    sumPre.tabIndex=0
+    sumPre.setAttribute('role','region')
+    sumPre.setAttribute('aria-label',t('审计非敏感摘要 JSON（支持键盘滚动）|Audit non-sensitive summary JSON (keyboard scrollable)|監査非機密概要 JSON（キーボードスクロール対応）'))
+   }
+   const detSummary=h('summary','',t('详情与摘要|Details & summary|詳細と概要'))
+   detSummary.setAttribute('aria-label',`${t('详情与摘要|Details & summary|詳細と概要')} · ${String(r.action||'')} · ${whenText}`)
    const details=h('details','userDetails',
-    h('summary','',t('详情与摘要|Details & summary|詳細と概要')),
+    detSummary,
     facts({actor:r.actor||t('未知|Unknown|不明'),actorName:r.actorName||undefined,role:r.role||t('未知|Unknown|不明'),ip:ipText,target:r.target||'—',result:resCode?statusName(resCode):t('未知|Unknown|不明')}),
-    hasSum?h('pre','auditSummaryPre wrap',JSON.stringify(sumObj,null,2)):hint('该记录无额外非敏感变更摘要（旧记录或基础事件）。|No additional non-sensitive change summary recorded (legacy or basic event).|追加の変更概要はありません（旧記録または基本イベント）。')
+    diffEl,
+    sumPre||hint('该记录无额外非敏感变更摘要（旧记录或基础事件）。|No additional non-sensitive change summary recorded (legacy or basic event).|追加の変更概要はありません（旧記録または基本イベント）。')
    )
-   return card(row(h('strong','wrap',String(r.action||'')),resTag,h('span','end muted',date(String(r.createdAt||'')))),metaRow,details)
-  }):[card(hint(empty))]))
+   details.addEventListener('keydown',ev=>{
+    if(ev.key==='Escape'&&details.open){ev.preventDefault();ev.stopPropagation();details.open=false;detSummary.focus({preventScroll:true})}
+   })
+   return card(row(h('strong','wrap',String(r.action||'')),resTag,h('span','end muted',whenText)),metaRow,details)
+  }):[card(hint(filterCount>0?'当前筛选条件下暂无匹配的审计记录。|No audit records match the current filters.|現在の絞り込み条件に一致する監査ログはありません。':empty))]))
+  if(hadFocusInTable&&!document.querySelector('dialog[open]')){
+   ;(table.querySelector<HTMLElement>('summary,button:not(:disabled)')||resetBtnRef||refreshBtnRef)?.focus({preventScroll:true})
+  }
  }
 
  const loadPage=async(append:boolean)=>{
@@ -909,7 +963,7 @@ export function audit(signal?:AbortSignal){
  }
 
  const resultChoices:Data={'':'全部结果|All results|すべての結果',success:'成功|Success|成功',failure:'失败|Failure|失敗',unknown:'未知（旧记录）|Unknown (legacy)|不明（旧記録）'}
- const search=form('查询|Search|検索',async values=>{
+ const search=topErrorForm('查询|Search|検索',async values=>{
   if(values.from&&values.to&&values.from>=values.to)throw Error(t('结束时间须晚于开始时间|End must be after start|終了日時を確認してください'))
   const next:Record<string,string>={}
   for(const k of ['actor','ip','action','target','result']){
@@ -925,15 +979,18 @@ export function audit(signal?:AbortSignal){
   row(field('操作动作|Action|操作',input('action')),field('目标对象|Target|対象',input('target'))),
   row(field('起始时间|From|開始',input('from','datetime-local')),field('截止时间（不含）|Until (exclusive)|終了（含まない）',input('to','datetime-local')))
  )
- controls.append(
-  btn('刷新|Refresh|更新',()=>{nextBefore='';hasMore=false;void loadPage(false)},'outline'),
-  btn('清空筛选|Reset filters|条件をクリア',()=>{
-   search.reset()
-   activeFilters={}
-   nextBefore='';hasMore=false
-   void loadPage(false)
-  },'outline')
- )
+ refreshBtnRef=btn('刷新|Refresh|更新',()=>{nextBefore='';hasMore=false;void loadPage(false)},'outline')
+ resetBtnRef=btn('清空筛选|Reset filters|条件をクリア',()=>{
+  search.reset()
+  for(const el of search.querySelectorAll<HTMLElement>('[aria-invalid="true"]'))el.removeAttribute('aria-invalid')
+  const errEl=search.querySelector<HTMLElement>('[role="alert"]')
+  if(errEl)errEl.textContent=''
+  activeFilters={}
+  nextBefore='';hasMore=false
+  void loadPage(false)
+  resetBtnRef?.focus({preventScroll:true})
+ },'outline')
+ controls.append(refreshBtnRef,resetBtnRef)
  if(isSuper){
   controls.append(btn('导出查询结果（CSV，最多一万条）|Export CSV (up to 10,000 rows)|CSV出力（最大1万件）',async()=>{
    const data=await response('/admin/audit/export'+query(activeFilters))

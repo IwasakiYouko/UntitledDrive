@@ -4587,6 +4587,7 @@ function formatSettingDiffVal(key:string,val:unknown,present:boolean){
 }
 function renderDiffEntries(diffs:Data[],beforeLabel:string,afterLabel:string){
  const ul=h('ul','diffList')
+ ul.setAttribute('aria-label',t('配置前后差异列表|Settings before and after diff list|設定の前後差分一覧'))
  for(const d of diffs){
   const k=String(d.key||'')
   const keyName=t(policies[k]||labels[k]||k)
@@ -4594,15 +4595,21 @@ function renderDiffEntries(diffs:Data[],beforeLabel:string,afterLabel:string){
   const afterStr=formatSettingDiffVal(k,d.after,d.hasAfter!==false)
   ul.append(h('li','diffRow stack',
    h('strong','wrap',`${keyName} (${k})`),
-   h('div','diffBefore wrap',`${t(beforeLabel)}：${beforeStr}`),
-   h('div','diffAfter wrap',`${t(afterLabel)}：${afterStr}`)
+   h('div','diffBefore wrap',`− ${t(beforeLabel)}：${beforeStr}`),
+   h('div','diffAfter wrap',`+ ${t(afterLabel)}：${afterStr}`)
   ))
  }
  return ul
 }
-function reviewHistoryRestore(historyId:string,onRestored:()=>unknown){
+function reviewHistoryRestore(historyId:string,onRestored:()=>unknown,opener?:HTMLElement|null){
  const area=div()
  const d=modal('查看设置差异与还原|Review settings diff & restore|設定差分の確認と復元',area)
+ if(opener){
+  d.dataset.customFocus='1'
+  d.addEventListener('close',()=>{
+   if(opener.isConnected&&!document.querySelector('dialog[open]'))opener.focus({preventScroll:true})
+  },{once:true})
+ }
  const loadPreview=()=>{
   void load(area,async()=>{
    const p=await api('/admin/history/'+id(historyId)) as Data
@@ -4688,42 +4695,60 @@ function reviewHistoryRestore(historyId:string,onRestored:()=>unknown){
 }
 function historyPanel(signal?:AbortSignal){
  const box=div(),table=div(),pager=row(),summary=hint('')
+ summary.setAttribute('role','status')
+ summary.setAttribute('aria-live','polite')
  let sectionFilter='',items:Data[]=[],hasMore=false,nextBefore='',reqSeq=0,loadingMore=false,disposed=false
  signal?.addEventListener('abort',()=>{disposed=true;reqSeq++},{once:true})
 
  const secSel=select('section',{'':'全部设置项|All sections|すべての項目',...settingSectionNames},'')
  secSel.setAttribute('aria-label',t('按设置项筛选|Filter by section|設定項目で絞り込み'))
- secSel.onchange=()=>{sectionFilter=secSel.value;nextBefore='';hasMore=false;void loadPage(false)}
+ const clearSecBtn=btn('清空筛选|Reset filter|条件をクリア',()=>{
+  sectionFilter='';secSel.value='';nextBefore='';hasMore=false
+  void loadPage(false)
+  secSel.focus({preventScroll:true})
+ },'outline')
+ clearSecBtn.hidden=true
+ secSel.onchange=()=>{sectionFilter=secSel.value;clearSecBtn.hidden=!sectionFilter;nextBefore='';hasMore=false;void loadPage(false)}
 
+ const refreshHistBtn=btn('刷新|Refresh|更新',()=>{nextBefore='';hasMore=false;void loadPage(false)},'outline')
  const moreBtn=btn('加载更多|Load more|さらに読み込む',()=>void loadPage(true),'outline')
  moreBtn.hidden=true
  pager.append(moreBtn)
 
  const render=()=>{
-  summary.textContent=t('已加载设置历史|Loaded settings history|読み込み済み設定履歴')+' · '+items.length+(hasMore?'+':'')
+  const hadFocusInTable=table.contains(document.activeElement)
+  clearSecBtn.hidden=!sectionFilter
+  const secSuffix=sectionFilter?` · ${t(settingSectionNames[sectionFilter]||sectionFilter)}`:''
+  summary.textContent=t('已加载设置历史|Loaded settings history|読み込み済み設定履歴')+' · '+items.length+(hasMore?'+':'')+secSuffix
   moreBtn.hidden=!hasMore
   moreBtn.disabled=loadingMore
   table.replaceChildren(...(items.length?items.map(r=>{
    const sec=String(r.section||'')
    const secLabel=t(settingSectionNames[sec]||sec)
+   const verNum=Number(r.version||0)
+   const whenText=date(String(r.createdAt||''))
    const keys:string[]=Array.isArray(r.changedKeys)?r.changedKeys.map(String):[]
    const changeHint=r.hasAfter
     ?(keys.length
       ?`${t('记录变更字段|Changed keys|変更項目')}：${keys.map(k=>t(policies[k]||labels[k]||k)).join('、')}`
       :t('非敏感字段无变化|No non-sensitive field changes|非機密項目の変更なし'))
     :t('旧记录无变更后快照（打开差异页可与当前生效值直接对比，不伪造前值）|Legacy entry without after-snapshot (open diff to compare against live settings; no synthetic before/after fabricated)|旧記録（変更後スナップショットなし。差分画面で現在値と比較できます）')
-   const reviewBtn=btn('查看差异与还原|Review diff & restore|差分確認と復元',()=>reviewHistoryRestore(String(r.id),()=>loadPage(false)),'outline')
+   const reviewBtn:HTMLButtonElement=btn('查看差异与还原|Review diff & restore|差分確認と復元',()=>reviewHistoryRestore(String(r.id),()=>loadPage(false),reviewBtn),'outline')
+   reviewBtn.setAttribute('aria-label',`${t('查看差异与还原|Review diff & restore|差分確認と復元')} · ${secLabel} v${verNum} · ${whenText}`)
    return card(
     row(
      h('strong','wrap',`${secLabel} (${sec})`),
-     h('span','stateTag poolTag',`v${Number(r.version||0)}`),
-     h('span','end muted',date(String(r.createdAt||'')))
+     h('span','stateTag poolTag',`v${verNum}`),
+     h('span','end muted',whenText)
     ),
     hint(`${t(labels.actor)}：${String(r.actorName||r.actor||t('未知|Unknown|不明'))} · ${t(labels.ip)}：${String(r.ip||t('未知|Unknown|不明'))}`),
     hint(changeHint),
     row(reviewBtn)
    )
-  }):[card(hint(empty))]))
+  }):[card(hint(sectionFilter?'该设置项暂无历史记录。|No history entries for this section yet.|この設定項目の履歴はまだありません。':empty))]))
+  if(hadFocusInTable&&!document.querySelector('dialog[open]')){
+   ;(table.querySelector<HTMLElement>('button:not(:disabled)')||secSel).focus({preventScroll:true})
+  }
  }
 
  const loadPage=async(append:boolean)=>{
@@ -4755,7 +4780,7 @@ function historyPanel(signal?:AbortSignal){
  box.append(
   card(
    hint('设置历史已取消盲还原：点击「查看差异与还原」核对历史快照、当前生效配置与拟还原差异（含保留的新增字段与现行校验结果）后再确认提交。敏感凭据不会出现在接口或页面中，也不会被脱敏占位符覆盖。|Blind restore is disabled: open Review diff & restore to inspect historical values, current live settings, preserved newer keys, and validation status before confirming. Sensitive secrets are never exposed or overwritten with placeholders.|盲目的な復元を廃止しました。「差分確認と復元」で履歴・現在値・復元差分とバリデーションを確認してから確定してください。機密情報は表示もプレースホルダ上書きもされません。'),
-   row(secSel,btn('刷新|Refresh|更新',()=>{nextBefore='';hasMore=false;void loadPage(false)},'outline')),
+   row(secSel,clearSecBtn,refreshHistBtn),
    summary
   ),
   table,
