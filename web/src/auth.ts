@@ -34,7 +34,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  const send=btn('发送验证码|Send code|コード送信',async()=>{
  if(!email.value||!email.reportValidity()){email.focus();return}
  await verified('email','/email/send',{email:email.value,purpose:code?'login':'reset'})
- toast(t('验证码已发送|Code sent|送信しました'))
+ toast(t('如果该邮箱已绑定账号并通过验证，您将收到一封验证码邮件。|If this email is verified on an account, a verification code has been sent.|このメールアドレスが認証済みアカウントに登録されている場合、確認コードを送信しました。'))
  })
  const finish=async(data:Data)=>{
  if(data?.challengeId){
@@ -56,11 +56,15 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  if(name===login){
  if(token==='failed')box.append(hint('快捷登录未完成，请重试或使用密码。|Sign-in failed. Retry or use your password.|外部ログインに失敗しました。再試行するかパスワードを使用してください。'))
  if(localOnly)box.append(h('p','envNotice wrap',t('当前为本地密码登录模式，已隐藏快捷登录入口；若账号已开启二次验证，输入密码后仍须完成验证。|Local password sign-in mode: third-party sign-in options are hidden. Two-step verification still applies if enabled.|ローカルパスワードログインモードです。外部ログインは非表示ですが、二段階認証が有効なアカウントでは引き続き確認が必要です。')))
- box.append(title(login),form(login,async v=>finish(await verified('login','/login',v)),field(labels.username,user,true),password(),field('记住我|Remember me|ログイン状態を保持する',input('remember','checkbox',true))),row(link(forgot,'forgot'),!localOnly&&state.site.emailLogin&&link(otp,'code'),state.site.registration&&link(reg,'register')))
+ box.append(title(login),form(login,async v=>finish(await verified('login','/login',v)),field(labels.username,user,true),password(),field('记住我|Remember me|ログイン状態を保持する',input('remember','checkbox',true))),row(state.site.emailReset&&link(forgot,'forgot'),!localOnly&&state.site.emailLogin&&link(otp,'code'),state.site.registration&&link(reg,'register')))
  if(!localOnly){
   const providerBox=renderProviderButtons(Array.isArray(state.site.providers)?state.site.providers:[],{action:'login',onPick:p=>oauth(p),inWeChat:/micromessenger/i.test(navigator.userAgent),signal})
   if(providerBox)box.append(providerBox)
  }
+ }else if(reset&&!token&&!state.site.emailReset){
+ box.append(title(forgot),hint('未启用邮件服务，自助找回密码不可用；如需重置密码请联系管理员获取一次性重置链接。|Email service is not enabled; self-service password reset is unavailable. Contact an administrator for a one-time reset link.|メールサービスが無効のため、セルフサービスでのパスワード再設定は利用できません。管理者に使い捨て再設定リンクの発行を依頼してください。'),row(link(login,'login')))
+ }else if(code&&!state.site.emailLogin){
+ box.append(title(otp),hint('邮箱验证码登录未开启。|Email sign-in is disabled.|メールコードログインは無効です。'),row(link(login,'login')))
  }else{
  const parseTermsVersion=(raw:unknown):number|null=>typeof raw==='number'&&Number.isInteger(raw)&&raw>=0?raw:null
  const termsVerLabel=(v:number)=>v===0

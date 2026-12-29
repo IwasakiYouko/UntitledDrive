@@ -1120,7 +1120,9 @@ func (c *request) auth() any {
 		if c.settings("providers").b("enabled") {
 			site["providers"] = providerOptions(c.r.UserAgent())
 		}
-		site["emailLogin"] = a.b("emailLogin") && c.settings("smtp").b("enabled")
+		smtpOn := c.settings("smtp").b("enabled")
+		site["emailLogin"] = a.b("emailLogin") && smtpOn
+		site["emailReset"] = smtpOn
 		site["termsVersion"] = c.currentEffectiveTermsVersion()
 		site["officePreview"] = officePublicAvailability(c.optionalSettings("media"))
 		c.attachSiteLogo(site)

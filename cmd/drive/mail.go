@@ -315,9 +315,6 @@ func (c *request) adminMailLogs() M {
 }
 func (c *request) mail() any {
 	m := c.data
-	if c.path == "/reset" && m.s("token") == "" {
-		c.proof("reset")
-	}
 	if c.path == "/reset" && m.s("token") != "" {
 		x := c.one("delete from challenges where digest=$1 and purpose='reset-token' and expires>now() returning subject", digest(m.s("token")))
 		if x == nil {
@@ -348,16 +345,22 @@ func (c *request) mail() any {
 		c.recent()
 	}
 	if !c.settings("smtp").b("enabled") {
-		fail(503, "smtp", "邮件未开启")
+		if purpose == "verify" {
+			fail(503, "smtp", "邮件未开启")
+		}
+		missing()
+	}
+	if purpose == "login" && !c.settings("auth").b("emailLogin") {
+		missing()
+	}
+	if c.path == "/reset" {
+		c.proof("reset")
 	}
 	if c.path == "/email/send" {
 		c.proof("email")
 	}
 	email := strings.ToLower(strings.TrimSpace(m.s("email")))
 	address(email)
-	if purpose == "login" && !c.settings("auth").b("emailLogin") {
-		deny()
-	}
 	u := c.one("select id,role from users where verified and lower(email)=$1 and status='active'", email)
 	uid := u.s("id")
 	if purpose == "verify" {
