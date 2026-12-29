@@ -2545,7 +2545,53 @@ function usersPanel(signal?:AbortSignal){
     h('p','muted wrap',`${t('各存储池占用|Storage usage by pool|プール別使用量')}：${formatPoolUsageList(r.poolUsage)}`),
     hint(poolRuleNewOnlyText)
    )
-   more.append(summary,userIdentityBar(r,'userDetailsHead'),storageInfoBox,facts(detailObj))
+   let sessionsBox:HTMLElement|null=null
+   let loadUserSessions:((force?:boolean)=>Promise<void>)|null=null
+   if(canManage){
+    const sessionsList=div(hint('展开详情后加载活跃会话。|Active sessions load when details expand.|詳細を展開するとアクティブなセッションを読み込みます。'))
+    let sessGen=0,sessLoaded=false
+    const sessRefreshBtn=btn('刷新会话|Refresh sessions|セッション更新',()=>loadUserSessions?.(true),'outline')
+    loadUserSessions=async(force=false)=>{
+     if(!force&&sessLoaded)return
+     const g=++sessGen
+     sessionsList.replaceChildren(h('p','muted',t('正在加载活跃会话…|Loading active sessions…|アクティブなセッションを読み込み中…')))
+     try{
+      const data=await api(item+'/sessions','GET',undefined,signal)
+      if(signal?.aborted||g!==sessGen)return
+      sessLoaded=true
+      const geoAvail=Boolean(data?.geoStatus?.available===true)
+      const geoHint=hint(geoAvail
+       ?'地区由服务器离线 IP 库推算，不访问外部服务。|Region is derived from the server offline IP database without external lookups.|地域はサーバー内のオフラインIPデータベースで算出されます。'
+       :'离线地区库未配置，地区如实显示为「未知」。|Offline region database is not configured; region is shown as Unknown.|オフライン地域DB未設定のため地域は「不明」と表示されます。')
+      const items:Data[]=Array.isArray(data?.items)?data.items:[]
+      if(!items.length){
+       sessionsList.replaceChildren(geoHint,hint('当前没有活跃会话。|No active sessions.|アクティブなセッションはありません。'))
+       return
+      }
+      sessionsList.replaceChildren(geoHint,...items.map(s=>{
+       const sid=String(s.id||'')
+       const revokeOne=btn('注销此设备|Revoke session|この端末をログアウト',()=>{
+        const desc=`${uname} · ${String(s.method||'')} ${String(s.agent||'')}`.trim()
+        ask('强制注销单个会话|Force sign out session|個別セッションを強制終了',desc,async()=>{
+         await del(item+'/sessions/'+id(sid))
+         toast(t('已强制下线该设备|Device signed out|端末をログアウトさせました'))
+         await loadUserSessions?.(true)
+         if(sessRefreshBtn.isConnected)sessRefreshBtn.focus({preventScroll:true})
+        })
+       },'danger')
+       return card(facts(s),row(revokeOne))
+      }))
+     }catch(e){
+      if(signal?.aborted||g!==sessGen)return
+      sessionsList.replaceChildren(h('p','error wrap',message(e)))
+     }
+    }
+    sessionsBox=card(
+     row(h('strong','',t('活跃登录会话|Active sessions|アクティブなセッション')),sessRefreshBtn),
+     sessionsList
+    )
+   }
+   more.append(summary,userIdentityBar(r,'userDetailsHead'),storageInfoBox,...(sessionsBox?[sessionsBox]:[]),facts(detailObj))
    const headRow=h('div','row userCardHead',userAvatar(r,'userAvatar'),h('strong','wrap',uname),statusTag,roleTag,groupBadge,lpBlockedTag,lpExTag,batchTag,curTag)
    const cardEl=card(
     headRow,
@@ -2563,6 +2609,7 @@ function usersPanel(signal?:AbortSignal){
    if(openUserId===uid){
     more.dataset.restoring='1'
     more.open=true
+    if(loadUserSessions)void loadUserSessions(false)
    }
    const collapse=btn('收起详情|Close details|詳細を閉じる',()=>{more.open=false;summary.focus({preventScroll:true})},'outline')
    more.append(collapse)
@@ -2581,6 +2628,7 @@ function usersPanel(signal?:AbortSignal){
      }
      openUserId=uid
      markCurrentUser(uid)
+     if(loadUserSessions)void loadUserSessions(false)
      announce(`${t('已展开用户详情|Expanded user details|ユーザー詳細を展開しました')}：${uname}（${statusName(st)}）`)
     }else if(more.dataset.autoClose==='1'){
      delete more.dataset.autoClose

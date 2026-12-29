@@ -134,7 +134,7 @@ func (c *request) admin(p []string) any {
 		if op == "permissions" {
 			return c.rules(key)
 		}
-		return c.manageUser(key, op)
+		return c.manageUser(key, op, p[3])
 	case "invites":
 		switch c.method {
 		case "GET":
@@ -816,7 +816,7 @@ func (c *request) save(section string, v M, version int64) M {
 	}
 	return saved
 }
-func (c *request) manageUser(key, op string) any {
+func (c *request) manageUser(key, op, sub string) any {
 	m := c.data
 	if key == "" {
 		if c.method == "GET" {
@@ -897,10 +897,38 @@ func (c *request) manageUser(key, op string) any {
 		bad()
 	}
 	u := c.user(key)
+	if op == "sessions" {
+		if key == c.uid {
+			deny()
+		}
+		if u.s("role") != "user" {
+			c.super()
+		}
+		switch {
+		case c.method == "GET" && sub == "":
+			return M{
+				"items": c.rows(`select id,method,agent,created "createdAt",seen "lastSeen",expires "expiresAt",'unknown'::text region
+					from sessions where uid=$1 and expires>now() order by seen desc,id asc`, key),
+				"geoStatus": offlineGeoStatus(),
+			}
+		case c.method == "DELETE" && sub != "":
+			require(c.one("delete from sessions where uid=$1 and id=$2 returning id", key, sub))
+			c.rows("delete from challenges where digest=$1 and purpose='totp-setup' and subject=$2", totpSetupDigest(sub), key)
+			c.queueEvictSession(sub, "session_revoked")
+			c.auditWith("admin-revoke-session", key, "success", M{"sessionId": sub})
+			c.notify(key, "管理员已强制下线您的一个登录设备")
+			return nil
+		default:
+			bad()
+		}
+	}
 	linksCfg := c.settings("links")
 	u["effectiveLinkPolicy"] = effectiveLinkPolicyForUser(linksCfg, u.s("role"), u["linkPolicyOverride"])
 	c.enrichAdminUsersPoolInfo([]M{u})
 	if c.method == "GET" {
+		if op != "" {
+			bad()
+		}
 		u["identities"] = c.rows(`select provider,created "createdAt" from identities where uid=$1 order by created asc`, key)
 		return u
 	}
