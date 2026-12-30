@@ -38,7 +38,7 @@ func TestLegacyPreV28SnapshotFavoritesRestoreAndOrdering(t *testing.T) {
 
 	// Build a synthetic pre-v28 snapshot manifest whose favorites rows omit the
 	// v28 `created` column (and users rows omit v27 delete_after/status_changed_at),
-	// with fixed, mutually distinct historical UTC timestamps strictly before now().
+	// with fixed, mutually distinct UTC timestamps.
 	const snapKey = "snapfav27"
 	snapDir := filepath.Join(backupDir, snapKey)
 	if err := os.MkdirAll(snapDir, 0700); err != nil {
@@ -241,32 +241,51 @@ func TestLegacyPreV28SnapshotFavoritesRestoreAndOrdering(t *testing.T) {
 		}
 	}
 
-	// 4. Favorite fav-file-fresh (oldest updated=2020-12-01) via official API so it receives a real created timestamp.
+	// 4. Favorite fav-file-fresh (oldest updated=2020-12-01) via official API so it enters favorites via
+	//    production write path, verify PATCH populated a real non-NULL created timestamp, then pin ONLY
+	//    this post-restore new favorite's created column to a fixed UTC timestamp (2021-02-20T00:00:00Z)
+	//    strictly between legacy fav-file-new (2021-03-10) and fav-dir-mid (2021-02-10). The 3 legacy
+	//    snapshot-restored rows remain untouched with created IS NULL.
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 	if rec := callDrive("PATCH", "/api/v1/files/fav-file-fresh", cookieU, jsonPayload(M{"favorite": true}), jsonHdr); rec.Code != 200 {
 		t.Fatalf("favorite fav-file-fresh expected 200, got %d %s", rec.Code, rec.Body.String())
 	}
+	freshRow := dDst.one("select created from favorites where uid='legfav-u' and file='fav-file-fresh'")
+	if freshRow == nil || freshRow.s("created") == "" {
+		t.Fatalf("PATCH favorite must populate non-NULL created timestamp, got %v", freshRow)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, freshRow.s("created")); err != nil {
+		t.Fatalf("PATCH favorite invalid RFC3339Nano created %q: %v", freshRow.s("created"), err)
+	}
+	const fixedFreshFavAt = "2021-02-20T00:00:00Z"
+	dDst.rows("update favorites set created=$1 where uid='legfav-u' and file='fav-file-fresh'", fixedFreshFavAt)
+	if n := dDst.one("select count(*) n from favorites where uid='legfav-u' and file<>'fav-file-fresh' and created is null").n("n"); n != 3 {
+		t.Fatalf("expected all 3 legacy snapshot-restored favorites to keep created IS NULL, got %d", n)
+	}
 
-	// 5. Mixed FILE-11 ordering (DESC default & explicit ASC):
-	//    Timestamped fav-file-fresh (fav.created=now() despite oldest updated=2020-12-01) sorts ahead of
-	//    all 3 legacy NULL-created favorites, which stay ordered by fallback updatedAt:
-	//    [fav-file-fresh, fav-file-new, fav-dir-mid, fav-file-old].
-	descItems := assertFavIDs("/api/v1/files?view=favorites", []string{"fav-file-fresh", "fav-file-new", "fav-dir-mid", "fav-file-old"})
-	freshFavAt := descItems[0].s("favoritedAt")
-	if freshFavAt == "" {
-		t.Fatalf("newly favorited item expected non-empty favoritedAt, got %v", descItems[0])
+	// 5. Clock-independent mixed FILE-11 ordering (DESC default & explicit ASC) across 4 fixed,
+	//    mutually distinct sort timestamps:
+	//      fav-file-new   : legacy created=NULL -> fallback updated 2021-03-10T00:00:00Z
+	//      fav-file-fresh : new favorite fixed created              2021-02-20T00:00:00Z (overrides oldest updated 2020-12-01)
+	//      fav-dir-mid    : legacy created=NULL -> fallback updated 2021-02-10T00:00:00Z
+	//      fav-file-old   : legacy created=NULL -> fallback updated 2021-01-10T00:00:00Z
+	descItems := assertFavIDs("/api/v1/files?view=favorites", []string{"fav-file-new", "fav-file-fresh", "fav-dir-mid", "fav-file-old"})
+	if descItems[1].s("favoritedAt") != fixedFreshFavAt {
+		t.Fatalf("DESC order fav-file-fresh expected favoritedAt=%q, got %v", fixedFreshFavAt, descItems[1])
 	}
-	if _, err := time.Parse(time.RFC3339Nano, freshFavAt); err != nil {
-		t.Fatalf("newly favorited item invalid RFC3339Nano favoritedAt %q: %v", freshFavAt, err)
-	}
-	for i := 1; i < len(descItems); i++ {
-		if descItems[i].has("favoritedAt") {
-			t.Fatalf("legacy restored item[%d] must still omit favoritedAt, got %v", i, descItems[i])
+	for _, idx := range []int{0, 2, 3} {
+		if descItems[idx].has("favoritedAt") {
+			t.Fatalf("DESC order legacy restored item[%d] must still omit favoritedAt, got %v", idx, descItems[idx])
 		}
 	}
 
-	ascItems := assertFavIDs("/api/v1/files?view=favorites&sort=favoritedAt&order=asc", []string{"fav-file-old", "fav-dir-mid", "fav-file-new", "fav-file-fresh"})
-	if ascItems[3].s("favoritedAt") != freshFavAt {
-		t.Fatalf("ASC order last item expected favoritedAt=%q, got %v", freshFavAt, ascItems[3])
+	ascItems := assertFavIDs("/api/v1/files?view=favorites&sort=favoritedAt&order=asc", []string{"fav-file-old", "fav-dir-mid", "fav-file-fresh", "fav-file-new"})
+	if ascItems[2].s("favoritedAt") != fixedFreshFavAt {
+		t.Fatalf("ASC order fav-file-fresh expected favoritedAt=%q, got %v", fixedFreshFavAt, ascItems[2])
+	}
+	for _, idx := range []int{0, 1, 3} {
+		if ascItems[idx].has("favoritedAt") {
+			t.Fatalf("ASC order legacy restored item[%d] must still omit favoritedAt, got %v", idx, ascItems[idx])
+		}
 	}
 }
