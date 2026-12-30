@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {ApiError, api, base, id, patch, post, type Data, type Entry, type User} from './api'
+import {ApiError, api, base, id, type Data, type Entry, type User} from './api'
 import {glyph} from './icons'
 export const state:{user?:User;site:Data;refresh:()=>void}={site:{},refresh:()=>{}}
 export const lang=()=>document.documentElement.lang.slice(0,2)
@@ -885,7 +885,7 @@ export function statusStateCard(opts:{
  ]
  return card(...kids)
 }
-export const footer=(showCopyright=!state.user)=>{
+export const footer=(showCopyright=!state.user,currentPage='')=>{
  const fb=String(state.site?.locale||'').slice(0,2)
  const cp=state.site?.copyright
  const cpOrder=[lang(),fb==='en'||fb==='ja'?fb:'zh','zh','en','ja']
@@ -896,7 +896,14 @@ export const footer=(showCopyright=!state.user)=>{
  }
  const cpEl=cpText.trim()&&showCopyright?h('small','muted footerCopyright wrap',cpText):null
  if(cpEl&&cpLang)cpEl.lang=cpLang==='zh'?'zh-CN':cpLang
- return h('footer','row',...['privacy','terms','about'].map(k=>link(pages[k],k)),cpEl)
+ return h('footer','row',...['privacy','terms','about'].map(k=>{
+  if(k===currentPage){
+   const cur=h('span','footerCurrent',t(pages[k]))
+   cur.setAttribute('aria-current','page')
+   return cur
+  }
+  return link(pages[k],k)
+ }),cpEl)
 }
 export function syncTheme(){
  const fn=(window as any).driveTheme
@@ -941,34 +948,120 @@ export function pref(k:string,fallback=''){
   return k==='language'&&stored==='zh-CN'?'zh':stored
  }catch{return fallback}
 }
-export async function prefs(values:Data){
+let guestLangSeq=0
+let guestLangCtrl:AbortController|null=null
+let guestLangBaseline:string|null=null
+let userPrefUid=''
+let userPrefCommitted:Data={}
+let userPrefPending=0
+const userPrefKeySeq=new Map<string,number>()
+let userLangSeq=0
+let userLangCtrl:AbortController|null=null
+export function abortPendingLangPref(){
+ guestLangSeq++
+ if(guestLangCtrl){guestLangCtrl.abort();guestLangCtrl=null}
+ guestLangBaseline=null
+ userLangSeq++
+ if(userLangCtrl){userLangCtrl.abort();userLangCtrl=null}
+}
+async function savePrefs(values:Data):Promise<boolean>{
  if(state.user){
-  const prev={...(state.user.preferences||{})}
-  state.user.preferences={...prev,...values}
+  const uid=state.user.id
+  const keys=Object.keys(values)
+  const isLangOnly=keys.length===1&&keys[0]==='language'
+  if(userPrefUid!==uid||userPrefPending===0){
+   userPrefUid=uid
+   userPrefCommitted={...(state.user.preferences||{})}
+  }
+  const myKeySeqs:Record<string,number>={}
+  for(const k of keys){
+   const nextSeq=(userPrefKeySeq.get(k)||0)+1
+   userPrefKeySeq.set(k,nextSeq)
+   myKeySeqs[k]=nextSeq
+  }
+  if(isLangOnly){
+   if(userLangCtrl)userLangCtrl.abort()
+   const ctrl=new AbortController()
+   userLangCtrl=ctrl
+   const myLangSeq=++userLangSeq
+   const nextPrefs={...(state.user.preferences||{}),language:values.language}
+   userPrefPending++
+   try{
+    await api('/me','PATCH',{preferences:nextPrefs},ctrl.signal)
+   }catch(e){
+    if(ctrl.signal.aborted||myLangSeq!==userLangSeq||state.user?.id!==uid||(e instanceof DOMException&&e.name==='AbortError'))return false
+    if(userPrefKeySeq.get('language')!==myKeySeqs.language)return false
+    syncTheme()
+    throw e
+   }finally{
+    userPrefPending=Math.max(0,userPrefPending-1)
+    if(userLangCtrl===ctrl)userLangCtrl=null
+   }
+   const curUser=state.user
+   if(ctrl.signal.aborted||myLangSeq!==userLangSeq||!curUser||curUser.id!==uid||userPrefKeySeq.get('language')!==myKeySeqs.language)return false
+   curUser.preferences={...(curUser.preferences||{}),language:values.language}
+   userPrefCommitted.language=values.language
+   syncTheme()
+   return true
+  }
+  state.user.preferences={...(state.user.preferences||{}),...values}
   syncTheme()
+  userPrefPending++
   try{
-   await patch('/me',{preferences:state.user.preferences})
+   await api('/me','PATCH',{preferences:state.user.preferences})
   }catch(e){
-   state.user.preferences=prev
+   const curUser=state.user
+   if(!curUser||curUser.id!==uid)return false
+   let anyLatest=false
+   const curPrefs={...(curUser.preferences||{})}
+   for(const k of keys){
+    if(userPrefKeySeq.get(k)!==myKeySeqs[k])continue
+    anyLatest=true
+    if(Object.hasOwn(userPrefCommitted,k))curPrefs[k]=userPrefCommitted[k]
+    else delete curPrefs[k]
+   }
+   if(!anyLatest)return false
+   curUser.preferences=curPrefs
    syncTheme()
    throw e
+  }finally{
+   userPrefPending=Math.max(0,userPrefPending-1)
   }
-  return
+  if(!state.user||state.user.id!==uid)return false
+  for(const k of keys){
+   if(userPrefKeySeq.get(k)===myKeySeqs[k])userPrefCommitted[k]=values[k]
+  }
+  return keys.every(k=>userPrefKeySeq.get(k)===myKeySeqs[k])
  }
- const prevLang='language' in values?pref('language','auto'):''
  if('language' in values){
+  if(guestLangBaseline===null)guestLangBaseline=pref('language','auto')
+  if(guestLangCtrl)guestLangCtrl.abort()
+  const ctrl=new AbortController()
+  guestLangCtrl=ctrl
+  const mySeq=++guestLangSeq
   try{
-   await post('/site/language',{language:String(values.language||'auto')})
+   await api('/site/language','POST',{language:String(values.language||'auto')},ctrl.signal)
   }catch(e){
-   try{localStorage.setItem('drive.language',prevLang||'auto')}catch{}
+   if(ctrl.signal.aborted||mySeq!==guestLangSeq||state.user||(e instanceof DOMException&&e.name==='AbortError'))return false
+   const restore=guestLangBaseline??'auto'
+   guestLangBaseline=null
+   try{localStorage.setItem('drive.language',restore)}catch{}
    syncTheme()
    throw e
+  }finally{
+   if(guestLangCtrl===ctrl)guestLangCtrl=null
   }
+  if(ctrl.signal.aborted||mySeq!==guestLangSeq||state.user)return false
+  guestLangBaseline=null
  }
  try{
   for(const [k,v] of Object.entries(values))localStorage.setItem('drive.'+k,String(v))
  }catch{}
  syncTheme()
+ return true
+}
+export async function prefs(values:Data):Promise<void>{
+ await savePrefs(values)
 }
 export function customSchemeFallbackNotice():HTMLElement|null{
  if(pref('scheme','sakura')!=='custom'||state.site.primary)return null
@@ -985,16 +1078,32 @@ export function appearance(){
  for(const [k,opts] of Object.entries({language:{auto:autoLangLabel(),zh:'简体中文',en:'English',ja:'日本語'},scheme:{sakura:'樱粉|Sakura|桜色',azure:'蔚蓝|Azure|青',...(state.site.primary?{custom:'站点配色|Site color|サイト配色'}:{})},mode:{auto:'跟随系统|System|システム',light:'浅色|Light|ライト',dark:'深色|Dark|ダーク',black:'纯黑|Black|黒'}})){
  const val=k==='scheme'?(customDisabled?'sakura':rawScheme):k==='mode'?(rawMode||siteDefMode):pref(k,Object.keys(opts)[0])
  const e=select(k,opts,val);e.setAttribute('aria-label',t(prefAria[k]||k))
- let prevVal=e.value
+ let prevVal=e.value,selSeq=0
  e.onchange=()=>{
   const willRefresh=k==='language'||(k==='scheme'&&customDisabled)
   const nextVal=e.value
   if(willRefresh&&!confirmLeaveIfUnsaved()){e.value=prevVal;return}
-  void prefs({[k]:nextVal}).then(()=>{
+  const mySel=++selSeq
+  const wasFocused=document.activeElement===e
+  void savePrefs({[k]:nextVal}).then(applied=>{
+   if(!applied||mySel!==selSeq)return
    prevVal=nextVal
-   if(willRefresh)state.refresh()
+   if(willRefresh&&e.isConnected){
+    const restoreSelectFocus=()=>{
+     if(document.querySelector('dialog[open]'))return
+     const active=document.activeElement
+     if(active&&active!==document.body&&active.isConnected)return
+     document.querySelector<HTMLElement>(`select[name="${k}"]`)?.focus({preventScroll:true})
+    }
+    state.refresh()
+    if(wasFocused){
+     restoreSelectFocus()
+     queueMicrotask(restoreSelectFocus)
+    }
+   }
   },err=>{
-   e.value=prevVal
+   if(mySel!==selSeq)return
+   if(e.isConnected)e.value=prevVal
    fail(err)
   })
  }

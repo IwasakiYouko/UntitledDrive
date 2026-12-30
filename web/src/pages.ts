@@ -629,6 +629,17 @@ function canFocusWithin(scope:HTMLElement,ownerDialog?:HTMLDialogElement|null){
  const active=document.activeElement
  return !active||active===document.body||!active.isConnected||active===dlg||scope.contains(active)
 }
+function markModalNewTabLink(a:HTMLAnchorElement,readLang:PageLang){
+ a.target='_blank'
+ a.rel='noopener'
+ if(!a.dataset.modalExtMarked){
+  a.dataset.modalExtMarked='1'
+  const arrow=h('span','',' ↗')
+  arrow.setAttribute('aria-hidden','true')
+  const sr=h('span','srOnly',pickLang(readLang,'（在新窗口打开）| (opens in a new tab)|（新しいタブで開きます）'))
+  a.append(arrow,sr)
+ }
+}
 export function openPageVersionModal(slug:string,version:number,initialLang:PageLang,trigger?:HTMLElement|null,signal?:AbortSignal){
  if(signal?.aborted)return
  document.querySelectorAll<HTMLDialogElement>('dialog.legalVersionModal[open]').forEach(d=>d.close())
@@ -658,7 +669,9 @@ export function openPageVersionModal(slug:string,version:number,initialLang:Page
   const data=vData
   if(!data)return
   body.setAttribute('aria-busy','false')
-  body.replaceChildren(renderPublicSitePage(slug,data,readLang,{historical:true}).el)
+  const renderedEl=renderPublicSitePage(slug,data,readLang,{historical:true}).el
+  renderedEl.querySelectorAll<HTMLAnchorElement>('a[href^="#/"]').forEach(a=>markModalNewTabLink(a,readLang))
+  body.replaceChildren(renderedEl)
  }
  syncLangButtons()
  const langBar=h('div','row legalLangBar',langBtns.zh,langBtns.en,langBtns.ja)
@@ -844,13 +857,14 @@ export function openLegalModal(
  }
 ){
  if(document.querySelector('dialog.legalModal[open]'))return
+ let curSlug:'terms'|'privacy'=slug
  let readLang:PageLang=initialLang
  let pageData:Data|null=null,unavailable=false,retrying=false,retryErr=''
  const contentSlot=div(),histSlot=div()
  const body=div(contentSlot,histSlot)
  body.tabIndex=0
  body.setAttribute('role','region')
- body.setAttribute('aria-label',t(pages[slug]||slug))
+ body.setAttribute('aria-label',t(pages[curSlug]||curSlug))
  body.setAttribute('aria-busy','true')
  const modalCtrl=new AbortController()
  let reqSeq=0
@@ -876,16 +890,61 @@ export function openLegalModal(
    langBtns[l].setAttribute('aria-pressed',String(readLang===l))
   }
  }
+ const extLink=h('a','outline legalNewTab',t('在新标签打开 ↗|Open in new tab ↗|新しいタブで開く ↗'))
+ extLink.target='_blank'
+ extLink.rel='noopener'
+ const langGroup=h('div','row',langBtns.zh,langBtns.en,langBtns.ja)
+ langGroup.setAttribute('role','group')
+ langGroup.setAttribute('aria-label',t('页内阅读语言（仅影响本弹窗，不改界面语言）|Reading language (this dialog only)|この画面の表示言語（UI設定は変更しません）'))
+ const langBar=h('div','row legalLangBar',langGroup,extLink)
+ const dlg=modal(pages[curSlug]||curSlug,langBar,body)
+ dlg.classList.add('legalModal')
+ dlg.dataset.customFocus='1'
+ dlg.append(row(btn('关闭并返回|Close and return|閉じて戻る',()=>dlg.close(),'end primary')))
+ const dlgHeading=dlg.querySelector<HTMLElement>('h2')
+ const syncModalMeta=()=>{
+  const label=t(pages[curSlug]||curSlug)
+  if(dlgHeading)dlgHeading.textContent=label
+  body.setAttribute('aria-label',label)
+  extLink.href='#/'+curSlug
+  extLink.setAttribute('aria-label',curSlug==='terms'
+   ?t('在新标签打开《服务条款》|Open Terms of Service in new tab|利用規約を新しいタブで開く')
+   :t('在新标签打开《隐私政策》|Open Privacy Policy in new tab|プライバシーポリシーを新しいタブで開く'))
+ }
+ syncModalMeta()
+ const switchDoc=(next:'terms'|'privacy')=>{
+  if(modalCtrl.signal.aborted||!dlg.open)return
+  if(next===curSlug){
+   if(canFocusWithin(body,dlg))body.focus({preventScroll:true})
+   return
+  }
+  curSlug=next
+  pageData=null;unavailable=false;retrying=false;retryErr=''
+  syncModalMeta()
+  void loadModalPage(false,true)
+ }
  const render=(rebuildHistory=false)=>{
   syncLangButtons()
   const data=pageData
   if(!data)return
   body.setAttribute('aria-busy',String(retrying))
-  const rendered=renderPublicSitePage(slug,data,readLang,{
+  const rendered=renderPublicSitePage(curSlug,data,readLang,{
    unavailable,
    onRetry:unavailable?()=>void loadModalPage(true):undefined,
    retrying,
    retryError:retryErr
+  })
+  rendered.el.querySelectorAll<HTMLAnchorElement>('a[href^="#/"]').forEach(a=>{
+   const target=a.getAttribute('href')?.slice(2)||''
+   if(target==='terms'||target==='privacy'){
+    a.addEventListener('click',ev=>{
+     if(ev.metaKey||ev.ctrlKey||ev.shiftKey||ev.altKey||ev.button!==0)return
+     ev.preventDefault()
+     switchDoc(target)
+    })
+   }else{
+    markModalNewTabLink(a,readLang)
+   }
   })
   contentSlot.replaceChildren(rendered.el)
   if(rebuildHistory){
@@ -896,7 +955,7 @@ export function openLegalModal(
     const onModalAbort=()=>hc.abort()
     modalCtrl.signal.addEventListener('abort',onModalAbort,{once:true})
     hc.signal.addEventListener('abort',()=>modalCtrl.signal.removeEventListener('abort',onModalAbort),{once:true})
-    histEl=legalHistorySection(slug,data,()=>readLang,hc.signal)
+    histEl=legalHistorySection(curSlug,data,()=>readLang,hc.signal)
     if(histEl)histSlot.replaceChildren(histEl)
    }
   }else if(histEl){
@@ -907,25 +966,10 @@ export function openLegalModal(
   readLang=next
   syncLangButtons()
   if(!pageData)return
-  if(!unavailable)opts?.onLangChange?.(readLang)
+  if(!unavailable&&curSlug===slug)opts?.onLangChange?.(readLang)
   render(false)
  }
  syncLangButtons()
- const extLink=h('a','outline legalNewTab',t('在新标签打开 ↗|Open in new tab ↗|新しいタブで開く ↗'))
- extLink.href='#/'+slug
- extLink.target='_blank'
- extLink.rel='noopener'
- extLink.setAttribute('aria-label',slug==='terms'
-  ?t('在新标签打开《服务条款》|Open Terms of Service in new tab|利用規約を新しいタブで開く')
-  :t('在新标签打开《隐私政策》|Open Privacy Policy in new tab|プライバシーポリシーを新しいタブで開く'))
- const langGroup=h('div','row',langBtns.zh,langBtns.en,langBtns.ja)
- langGroup.setAttribute('role','group')
- langGroup.setAttribute('aria-label',t('页内阅读语言（仅影响本弹窗，不改界面语言）|Reading language (this dialog only)|この画面の表示言語（UI設定は変更しません）'))
- const langBar=h('div','row legalLangBar',langGroup,extLink)
- const dlg=modal(pages[slug]||slug,langBar,body)
- dlg.classList.add('legalModal')
- dlg.dataset.customFocus='1'
- dlg.append(row(btn('关闭并返回|Close and return|閉じて戻る',()=>dlg.close(),'end primary')))
  dlg.addEventListener('close',()=>{
   reqSeq++
   reqCtrl?.abort();reqCtrl=null
@@ -937,9 +981,10 @@ export function openLegalModal(
   const topDialog=openDialogs[openDialogs.length-1]
   topDialog?.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
  },{once:true})
- const loadModalPage=async(fromRetry=false)=>{
+ const loadModalPage=async(fromRetry=false,focusBody=false)=>{
   if(modalCtrl.signal.aborted||!dlg.open)return
   const mySeq=++reqSeq
+  const reqSlug=curSlug
   reqCtrl?.abort()
   const ctrl=new AbortController()
   reqCtrl=ctrl
@@ -955,29 +1000,33 @@ export function openLegalModal(
    contentSlot.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   }
   try{
-   const r=await api('/pages/'+slug,'GET',undefined,ctrl.signal)
-   if(ctrl.signal.aborted||modalCtrl.signal.aborted||!dlg.open||mySeq!==reqSeq)return
-   if(!r||typeof r!=='object'||Array.isArray(r)||r.slug!==slug||typeof r.published!=='boolean')throw new TypeError('invalid page response')
+   const r=await api('/pages/'+reqSlug,'GET',undefined,ctrl.signal)
+   if(ctrl.signal.aborted||modalCtrl.signal.aborted||!dlg.open||mySeq!==reqSeq||reqSlug!==curSlug)return
+   if(!r||typeof r!=='object'||Array.isArray(r)||r.slug!==reqSlug||typeof r.published!=='boolean')throw new TypeError('invalid page response')
    pageData=r;unavailable=false;retrying=false;retryErr=''
    render(true)
    const published=r.published===true
    const ver=published&&Number.isInteger(Number(r.version))&&Number(r.version)>=1?Number(r.version):0
-   opts?.onLoaded?.({
-    version:ver,
-    published,
-    effectiveAt:typeof r.effectiveAt==='string'?r.effectiveAt:'',
-    readLang,
-    upcoming:r.upcoming&&typeof r.upcoming==='object'?r.upcoming:undefined
-   })
-   if(fromRetry&&canFocusWithin(body,dlg))body.focus({preventScroll:true})
+   if(reqSlug===slug){
+    opts?.onLoaded?.({
+     version:ver,
+     published,
+     effectiveAt:typeof r.effectiveAt==='string'?r.effectiveAt:'',
+     readLang,
+     upcoming:r.upcoming&&typeof r.upcoming==='object'?r.upcoming:undefined
+    })
+   }
+   if((fromRetry||focusBody)&&canFocusWithin(body,dlg))body.focus({preventScroll:true})
   }catch(e){
-   if(ctrl.signal.aborted||modalCtrl.signal.aborted||!dlg.open||mySeq!==reqSeq||(e instanceof DOMException&&e.name==='AbortError'))return
+   if(ctrl.signal.aborted||modalCtrl.signal.aborted||!dlg.open||mySeq!==reqSeq||reqSlug!==curSlug||(e instanceof DOMException&&e.name==='AbortError'))return
    retrying=false
    retryErr=fromRetry?message(e):''
-   pageData={slug,published:false,operatorConfigured:false};unavailable=true
+   pageData={slug:reqSlug,published:false,operatorConfigured:false};unavailable=true
    render(true)
    if(fromRetry&&canFocusWithin(body,dlg)){
     contentSlot.querySelector<HTMLElement>('[data-page-retry="1"]')?.focus({preventScroll:true})
+   }else if(focusBody&&canFocusWithin(body,dlg)){
+    body.focus({preventScroll:true})
    }
   }finally{
    modalCtrl.signal.removeEventListener('abort',onModalAbort)

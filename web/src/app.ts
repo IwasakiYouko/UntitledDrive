@@ -4,7 +4,7 @@ import {api, post, files, id, base, ApiError, type Data, type Entry, type User} 
 import {
   h, div, row, card, btn, link, go, topErrorForm, input, select,
   field, title, hint, t, lang, state, toast, fail, message, load, modal, size,
-  appearance, customSchemeFallbackNotice, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
+  appearance, abortPendingLangPref, customSchemeFallbackNotice, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
   announcementBanner, verifyEmailBanner, colors, normalizeLangCode, views, sections, adminPages,
   clearVerifyReturn, savePostLogin, clearPostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync, confirmLeaveIfUnsaved, clearUnsavedGuards,
   hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, isChunkLoadError, showChunkLoadNotice, lazyMount, retry, refreshPageLabel,
@@ -571,12 +571,16 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
 export function mount(root:HTMLElement){
  let ctrl=new AbortController(),ready=false
  let setupMod:typeof import('./setup')|null=null
+ let authMod:typeof import('./auth')|null=null
  let reconciledUploadUid=''
+ let legalReturnRoute=''
+ let pendingPageReadLang:{page:string;lang:PageLang}|null=null
  let committedHash=location.hash
  let revertingHash=false
  let focusAfterStartupRetry=false
  function route(){
  ctrl.abort();ctrl=new AbortController()
+ abortPendingLangPref()
  const signal=ctrl.signal
  if(ready)stopMiniPlayers(state.user?.id||'')
  committedHash=location.hash
@@ -631,7 +635,11 @@ export function mount(root:HTMLElement){
  if(page==='login'&&arg==='code')page='code'
  if(page==='d'){location.replace(base+'/d/'+id(arg));return}
  if(page==='s'||page==='public'){
- try{if(arg)sessionStorage.setItem('drive.publicReturn','s/'+id(arg))}catch{}
+ authMod?.clearAuthFormDraft()
+ if(arg){
+  legalReturnRoute='s/'+id(arg)
+  try{sessionStorage.setItem('drive.publicReturn','s/'+id(arg))}catch{}
+ }
  const shell=card()
  const render=()=>{
   if(signal.aborted)return
@@ -652,7 +660,10 @@ export function mount(root:HTMLElement){
  text.tabIndex=-1
  text.setAttribute('role','region')
  text.setAttribute('aria-label',t(pages[page]||page))
- let readLang:PageLang=normalizeLangCode(lang())
+ let userPickedReadLang=false
+ let readLang:PageLang=pendingPageReadLang&&pendingPageReadLang.page===page?pendingPageReadLang.lang:normalizeLangCode(lang())
+ if(pendingPageReadLang&&pendingPageReadLang.page===page)userPickedReadLang=true
+ pendingPageReadLang=null
  let pageData:Data|null=null,unavailable=false,retrying=false,retryErr=''
  let pagesMod:typeof import('./pages')|null=null
  let chunkErr:unknown=null
@@ -769,6 +780,7 @@ export function mount(root:HTMLElement){
   }
  }
  const switchRead=(next:PageLang)=>{
+  userPickedReadLang=true
   readLang=next
   syncLangButtons()
   if(pagesMod&&pageData)renderLoaded(false)
@@ -778,15 +790,25 @@ export function mount(root:HTMLElement){
  const readLangBar=h('div','row legalLangBar',h('small','muted',t('页内阅读语言（仅影响本页，不改界面语言）：|Reading language (this page only): |このページの表示言語（UI設定は変更しません）：')),langBtns.zh,langBtns.en,langBtns.ja)
  readLangBar.setAttribute('role','group')
  readLangBar.setAttribute('aria-label',t('页内阅读语言（仅影响本页，不改界面语言）|Reading language (this page only)|このページの表示言語（UI設定は変更しません）'))
- const backTarget=publicReturn||(state.user?'files':'login')
- const backLabel=publicReturn?'返回分享页|Back to share|共有ページに戻る':back
- const backLink=link(backLabel,backTarget,'outline')
+ const resolveBack=()=>{
+  const target=legalReturnRoute||publicReturn||(state.site?.installed===false?'setup':(state.user?'files':'login'))
+  const label=/^s\//.test(target)
+   ?'返回分享页|Back to share|共有ページに戻る'
+   :target==='setup'
+    ?'返回安装向导|Back to setup|セットアップに戻る'
+    :back
+  return {target,label}
+ }
+ const initBack=resolveBack()
+ const backLink=btn(initBack.label,()=>go(resolveBack().target),'outline')
  const footerWrap=div()
  const syncChrome=()=>{
+  const curBack=resolveBack()
+  backLink.textContent=t(curBack.label)
   document.title=`${t(pages[page]||page)} · ${brand()}`
   logoSlot.replaceChildren(logo())
   if(!footerWrap.contains(document.activeElement)||!footerWrap.childElementCount){
-   footerWrap.replaceChildren(footer(page==='about'||!state.user))
+   footerWrap.replaceChildren(footer(page==='about'||!state.user,page))
   }
  }
  shellCard.replaceChildren(bar,readLangBar,text,backLink,footerWrap)
@@ -833,12 +855,19 @@ export function mount(root:HTMLElement){
      return
     }
    }
-   if(!state.site?.siteName){
+   if(!state.site?.siteName||typeof state.site?.installed!=='boolean'){
     try{
      const s=await api('/site','GET',undefined,ctrl.signal)
      if(signal.aborted||ctrl.signal.aborted||mySeq!==loadSeq||!text.isConnected)return
      if(s&&typeof s==='object'&&!Array.isArray(s)){
-      state.site=s;colors();syncBrandIcons();syncChrome()
+      const prevUiLang=lang()
+      state.site=s;syncTheme();colors();syncBrandIcons()
+      if(lang()!==prevUiLang){
+       if(userPickedReadLang)pendingPageReadLang={page,lang:readLang}
+       state.refresh()
+       return
+      }
+      syncChrome()
      }
     }catch{}
    }
@@ -924,6 +953,8 @@ export function mount(root:HTMLElement){
   setupMod.clearSetupCompletion()
  }
  if(state.site.installed===false||page==='setup'&&!state.site.installed){
+  legalReturnRoute='setup'
+  authMod?.clearAuthFormDraft()
   stopMiniPlayers()
   notifSync.stop()
   root.replaceChildren(lazyMount(async s=>{
@@ -934,6 +965,8 @@ export function mount(root:HTMLElement){
   return
  }
  if(page==='setup'){
+  legalReturnRoute=''
+  authMod?.clearAuthFormDraft()
   setupMod?.forgetInstallation()
   clearSetupDraftStorage()
   if(location.search||location.hash.includes('?'))history.replaceState(null,'','/setup')
@@ -950,6 +983,8 @@ export function mount(root:HTMLElement){
   return
  }
  if(!state.user&&page==='verify'){
+ legalReturnRoute='verify'
+ authMod?.clearAuthFormDraft()
  root.replaceChildren(lazyMount(async ()=>(await lazyChunk(()=>import('./auth'))).guest(
   title('验证邮箱|Verify email|メール確認'),
   h('p','envNotice wrap',t('当前未登录。验证或更换邮箱须先登录对应账号，并通过近期身份验证。登录后将自动返回验证页面。|You are not signed in. Sign in to your account first to verify or change your email (recent authentication is required). You will return here after signing in.|ログインしていません。メールアドレスの確認・変更にはログインと直近の本人確認が必要です。ログイン後にこのページへ戻ります。')),
@@ -961,17 +996,24 @@ export function mount(root:HTMLElement){
  return
  }
  if(!state.user&&page==='oauth-welcome'){
+  legalReturnRoute='oauth-welcome'
   notifSync.stop()
-  root.replaceChildren(lazyMount(async s=>(await lazyChunk(()=>import('./auth'))).oauthWelcomeScreen(async()=>{
-   ready=false;state.user=undefined
-   const dest=consumePostLogin()
-   if(dest)go(dest)
-   else go('files')
-  },s),signal))
+  root.replaceChildren(lazyMount(async s=>{
+   const am=authMod||await lazyChunk(()=>import('./auth'))
+   authMod=am
+   return am.oauthWelcomeScreen(async()=>{
+    ready=false;state.user=undefined
+    const dest=consumePostLogin()
+    if(dest)go(dest)
+    else go('files')
+   },s)
+  },signal))
   return
  }
  const isInviteEntry=(page==='invite'||page==='register')&&Boolean(arg)
  if(state.user&&isInviteEntry){
+  legalReturnRoute=rawPath.replace(/^\//,'')+(rawHash&&rawHashQuery?'?'+rawHashQuery:'')
+  authMod?.clearAuthFormDraft()
   const who=state.user.displayName||state.user.username
   const l=lang()
   const msg=l==='en'
@@ -990,6 +1032,8 @@ export function mount(root:HTMLElement){
      if(outUid)notifSync.broadcastLogout(outUid)
      notifSync.stop()
      state.user=undefined
+     legalReturnRoute=''
+     authMod?.clearAuthFormDraft()
      clearVerifyReturn()
      clearPostLogin()
      try{sessionStorage.removeItem('drive.admin.drRisk.hide');sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
@@ -1011,25 +1055,33 @@ export function mount(root:HTMLElement){
    savePostLogin(rawPath)
   }
  }
+ const authRouteStr=rawPath.replace(/^\//,'')+(rawHash&&rawHashQuery?'?'+rawHashQuery:'')
+ legalReturnRoute=['login','register','forgot','code','reset','invite'].includes(page)?(authRouteStr||page):(localOnly?'login?local=1':'login')
  reconciledUploadUid=''
  notifSync.stop()
- root.replaceChildren(lazyMount(async s=>(await lazyChunk(()=>import('./auth'))).authScreen(page,arg,async()=>{
- ready=false;state.user=undefined
- try{sessionStorage.removeItem('drive.admin.drRisk.hide');sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
- const dest=consumePostLogin()
- if(page==='register'||page==='invite'){
-  go('files')
- }else if(dest){
-  go(dest)
- }else if(['login','forgot','code','reset'].includes(page)){
-  go('files')
- }else{
-  if(location.pathname!=='/'||location.search)history.replaceState(null,'','/'+(location.hash||'#/files'))
-  route()
- }
- },s,localOnly),signal));return
+ root.replaceChildren(lazyMount(async s=>{
+  const am=authMod||await lazyChunk(()=>import('./auth'))
+  authMod=am
+  return am.authScreen(page,arg,async()=>{
+  ready=false;state.user=undefined
+  try{sessionStorage.removeItem('drive.admin.drRisk.hide');sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
+  const dest=consumePostLogin()
+  if(page==='register'||page==='invite'){
+   go('files')
+  }else if(dest){
+   go(dest)
+  }else if(['login','forgot','code','reset'].includes(page)){
+   go('files')
+  }else{
+   if(location.pathname!=='/'||location.search)history.replaceState(null,'','/'+(location.hash||'#/files'))
+   route()
+  }
+  },s,localOnly)
+ },signal));return
  }
  if(state.user.totpSetupRequired){
+  legalReturnRoute=''
+  authMod?.clearAuthFormDraft()
   stopMiniPlayers()
   notifSync.stop()
   const setupCard=card(
@@ -1081,6 +1133,8 @@ export function mount(root:HTMLElement){
   try{sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
  }
  if(['login','register','forgot','code','oauth-welcome'].includes(page))page='files'
+ authMod?.clearAuthFormDraft()
+ legalReturnRoute=page==='admin'?'admin/'+arg:(arg?(page==='search'&&scope?`${page}/${id(arg)}/${id(scope)}`:`${page}/${id(arg)}`):page)
  root.replaceChildren(shell(page,arg,signal,scope))
  }
  state.refresh=route
@@ -1092,6 +1146,8 @@ export function mount(root:HTMLElement){
   }else{
    clearPostLogin()
   }
+  legalReturnRoute=''
+  authMod?.clearAuthFormDraft()
   reconciledUploadUid=''
   notifSync.stop()
   ctrl.abort()

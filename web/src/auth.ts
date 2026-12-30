@@ -3,14 +3,47 @@ import type {LegalModalInfo} from './pages'
 import {glyph} from './icons'
 import {api, post, del, query, files, id, ApiError, type Data} from './api'
 import {
-  h, div, row, card, btn, link, go, topErrorForm, input, field, itemField,
+  h, div, row, card, btn, link, go, topErrorForm, input, field,
   img, title, hint, t, lang, state, toast, fail, message, load, modal, facts, appearance,
   logo, brand, footer, labels, back, done, refresh, date,
-  siteTextInfo, announcementBanner, normalizeLangCode, validateDisplayNameInput, lazyChunk, type PageLang, type Child, type Action
+  siteTextInfo, announcementBanner, normalizeLangCode, validateDisplayNameInput, lazyChunk, isChunkLoadError, showChunkLoadNotice, type PageLang, type Child, type Action
 } from './ui'
 
 const login='登录|Sign in|ログイン',reg='注册|Register|登録',forgot='忘记密码|Forgot password|パスワードを忘れた',otp='验证码登录|Email sign-in|コードでログイン'
 let authConsentSeq=0
+interface AuthFormDraft{
+ key:string
+ draftUiLang?:PageLang
+ username?:string
+ displayName?:string
+ email?:string
+ code?:string
+ password?:string
+ confirmPassword?:string
+ remember?:boolean
+ formTouched?:boolean
+ acknowledgedTermsVer?:number|null
+ termsVerPinned?:boolean
+ termsLangChoice?:PageLang|null
+ pendingTermsUpdate?:{fromVer:number|null;toVer:number;effectiveAt:string}|null
+ reviewedTermsVer?:number|null
+}
+let activeAuthDraft:AuthFormDraft|null=null
+export function clearAuthFormDraft(keepKey?:string){
+ if(!activeAuthDraft)return
+ if(keepKey&&activeAuthDraft.key===keepKey)return
+ activeAuthDraft.password=''
+ activeAuthDraft.confirmPassword=''
+ activeAuthDraft.code=''
+ activeAuthDraft=null
+}
+function ensureAuthDraft(key:string):AuthFormDraft{
+ if(!activeAuthDraft||activeAuthDraft.key!==key){
+  clearAuthFormDraft()
+  activeAuthDraft={key}
+ }
+ return activeAuthDraft
+}
 const commonWeakPwSet=new Set([
  'password12','password123','password1234','password12345','password123456','passw0rd12','passw0rd123','p@ssw0rd12','p@ssw0rd123',
  '1234567890','12345678901','123456789012','0123456789','9876543210','qwertyuiop','qwerty1234','qwerty12345','qwerty123456',
@@ -112,8 +145,15 @@ export function guest(...kids:Child[]){
 export function authScreen(page:string,token:string,success:Action,signal?:AbortSignal,localOnly=false){
  const register=page==='register'||page==='invite',reset=page==='reset'||page==='forgot',code=page==='code'
  const name=register?reg:reset?forgot:code?otp:login
- const email=input('email','email',state.user?.email),box=div(),user=input('username')
+ const draftKind=register?'register':reset?'reset':code?'code':'login'
+ const draftKey=`${draftKind}:${token}`
+ clearAuthFormDraft(draftKey)
+ const savedDraft=activeAuthDraft&&activeAuthDraft.key===draftKey?activeAuthDraft:null
+ const saveDraft=(patch:Partial<AuthFormDraft>)=>{Object.assign(ensureAuthDraft(draftKey),{draftUiLang:normalizeLangCode(lang())},patch)}
+ const email=input('email','email',savedDraft?.email??state.user?.email),box=div(),user=input('username','text',savedDraft?.username||'')
  user.autocomplete='username'
+ user.addEventListener('input',()=>saveDraft({username:user.value}))
+ email.addEventListener('input',()=>saveDraft({email:email.value}))
  const sendLabel='发送验证码|Send code|コード送信'
  let sendCooldownEnd=0,sendCooldownTimer=0
  const syncSendCooldown=()=>{
@@ -160,6 +200,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
     }
     throw e
    }
+   clearAuthFormDraft()
    await success()
    if(res?.recoveryUsed){
     const rem=typeof res.recoveryCodesRemaining==='number'&&Number.isFinite(res.recoveryCodesRemaining)?Math.max(0,Math.trunc(res.recoveryCodesRemaining)):0
@@ -170,7 +211,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
    }
   },field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',codeInput,true)),btn(back,()=>state.refresh()))
   codeInput.focus({preventScroll:true})
- }else await success()
+ }else{clearAuthFormDraft();await success()}
  }
  if(name===login){
  if(token==='failed'){
@@ -179,7 +220,15 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   box.append(errEl)
  }
  if(localOnly)box.append(h('p','envNotice wrap',t('当前为本地密码登录模式，已隐藏快捷登录入口；若账号已开启二次验证，输入密码后仍须完成验证。|Local password sign-in mode: third-party sign-in options are hidden. Two-step verification still applies if enabled.|ローカルパスワードログインモードです。外部ログインは非表示ですが、二段階認証が有効なアカウントでは引き続き確認が必要です。')))
- box.append(title(login),topErrorForm(login,async v=>finish(await verified('login','/login',v)),field(labels.username,user,true),password(),field('记住我|Remember me|ログイン状態を保持する',input('remember','checkbox',true))),row(state.site.emailReset&&link(forgot,'forgot'),!localOnly&&state.site.emailLogin&&link(otp,'code'),state.site.registration&&link(reg,'register')))
+ const loginPwField=password()
+ const loginPwEl=loginPwField.querySelector<HTMLInputElement>('input[name="password"]')
+ if(loginPwEl){
+  if(savedDraft?.password)loginPwEl.value=savedDraft.password
+  loginPwEl.addEventListener('input',()=>saveDraft({password:loginPwEl.value}))
+ }
+ const rememberEl=input('remember','checkbox',savedDraft?.remember??true)
+ rememberEl.addEventListener('change',()=>saveDraft({remember:rememberEl.checked}))
+ box.append(title(login),topErrorForm(login,async v=>finish(await verified('login','/login',v)),field(labels.username,user,true),loginPwField,field('记住我|Remember me|ログイン状態を保持する',rememberEl)),row(state.site.emailReset&&link(forgot,'forgot'),!localOnly&&state.site.emailLogin&&link(otp,'code'),state.site.registration&&link(reg,'register')))
  if(!localOnly){
   const providerBox=renderProviderButtons(Array.isArray(state.site.providers)?state.site.providers:[],{action:'login',onPick:p=>oauth(p),inWeChat:/micromessenger/i.test(navigator.userAgent),signal})
   if(providerBox)box.append(providerBox)
@@ -200,15 +249,18 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  const termsVerLabel=(v:number)=>v===0
   ?t('内置通用提示（v0）|built-in generic notice (v0)|組み込み案内（v0）')
   :`v${v}`
- let acknowledgedTermsVer:number|null=register?parseTermsVersion(state.site.termsVersion):null
- let termsVerPinned=false
- let formTouched=false
- let termsLangChoice:PageLang|null=null
- let pendingTermsUpdate:{fromVer:number|null;toVer:number;effectiveAt:string}|null=null
- let reviewedTermsVer:number|null=null
+ const curLang=normalizeLangCode(lang())
+ let acknowledgedTermsVer:number|null=register?(savedDraft?.acknowledgedTermsVer!==undefined?savedDraft.acknowledgedTermsVer:parseTermsVersion(state.site.termsVersion)):null
+ let termsVerPinned=register?Boolean(savedDraft?.termsVerPinned):false
+ let formTouched=register?Boolean(savedDraft?.formTouched):false
+ let termsLangChoice:PageLang|null=register&&savedDraft?.draftUiLang===curLang?(savedDraft.termsLangChoice??null):null
+ let pendingTermsUpdate:{fromVer:number|null;toVer:number;effectiveAt:string}|null=register?(savedDraft?.pendingTermsUpdate??null):null
+ let reviewedTermsVer:number|null=register?(savedDraft?.reviewedTermsVer??null):null
  let upcomingTerms:{version:number;effectiveAt:string}|null=null
  let reviewCompletedInModal=false
- const curLang=normalizeLangCode(lang())
+ const syncTermsDraft=()=>{
+  if(register)saveDraft({formTouched,acknowledgedTermsVer,termsVerPinned,termsLangChoice,pendingTermsUpdate,reviewedTermsVer})
+ }
  const termsVerSpan=h('span','termsVerTag')
  const upcomingNote=register?h('p','muted wrap'):null
  if(upcomingNote)upcomingNote.hidden=true
@@ -308,7 +360,15 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   }
  }
  let openingLegal=false
- const openTermsDialog=(trigger:HTMLElement|null)=>{
+ const handleLegalChunkErr=(e:unknown,retryFn:()=>void,fromRetry:boolean)=>{
+  if(signal?.aborted)return
+  if(isChunkLoadError(e)){
+   showChunkLoadNotice(message(e),{signal,focusRetry:fromRetry,onRetry:retryFn})
+   return
+  }
+  fail(e)
+ }
+ const openTermsDialog=(trigger:HTMLElement|null,fromRetry=false)=>{
   if(openingLegal)return
   openingLegal=true
   reviewCompletedInModal=false
@@ -335,11 +395,13 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
       reviewedTermsVer=null
      }
     }
+    syncTermsDraft()
     renderTermsState(false)
    },
    onLangChange:(nextLang:PageLang)=>{
     if(signal?.aborted)return
     termsLangChoice=nextLang
+    syncTermsDraft()
    },
    onClose:()=>{
     if(signal?.aborted)return
@@ -351,7 +413,10 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
     }
    }
   })
-  }).catch(fail).finally(()=>{openingLegal=false})
+  }).catch(e=>{
+   openingLegal=false
+   handleLegalChunkErr(e,()=>openTermsDialog(trigger,true),fromRetry)
+  }).finally(()=>{openingLegal=false})
  }
  termsReviewBtn.onclick=()=>openTermsDialog(termsReviewBtn)
  const consentNote=register?(()=>{
@@ -362,11 +427,15 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   const privacyBtn=h('button','inlineLinkBtn',t('《隐私政策》|Privacy Policy|プライバシーポリシー'))
   privacyBtn.type='button'
   privacyBtn.setAttribute('aria-haspopup','dialog')
-  privacyBtn.onclick=()=>{
+  const openPrivacyDialog=(fromRetry=false)=>{
    if(openingLegal)return
    openingLegal=true
-   void lazyChunk(()=>import('./pages')).then(m=>{if(!signal?.aborted)m.openLegalModal('privacy',normalizeLangCode(lang()),privacyBtn)}).catch(fail).finally(()=>{openingLegal=false})
+   void lazyChunk(()=>import('./pages')).then(m=>{if(!signal?.aborted)m.openLegalModal('privacy',normalizeLangCode(lang()),privacyBtn)}).catch(e=>{
+    openingLegal=false
+    handleLegalChunkErr(e,()=>openPrivacyDialog(true),fromRetry)
+   }).finally(()=>{openingLegal=false})
   }
+  privacyBtn.onclick=()=>openPrivacyDialog(false)
   const note=curLang==='en'
    ?h('p','legalConsent wrap','By signing up, you agree to the ',termsBtn,termsVerSpan,' and confirm you have read the ',privacyBtn,'.')
    :curLang==='ja'
@@ -399,10 +468,11 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
    renderTermsState(false)
   }).catch(()=>{})
  }
- const displayNameInput=register?input('displayName','text'):null
+ const displayNameInput=register?input('displayName','text',savedDraft?.displayName||''):null
  if(displayNameInput){
   displayNameInput.autocomplete='name'
   displayNameInput.placeholder=t('选填（1–40 字符，留空使用用户名）|Optional (1–40 chars; defaults to username)|任意（1〜40文字・空欄はユーザー名）')
+  displayNameInput.addEventListener('input',()=>saveDraft({displayName:displayNameInput.value}))
  }
  const inviteConstraintHint=h('p','envNotice wrap')
  inviteConstraintHint.id='invite-constraint-'+(++authConsentSeq)
@@ -428,9 +498,18 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   :null
  const pwField=(reset||register)?password():null
  const pwInputEl=pwField?pwField.querySelector<HTMLInputElement>('input[name="password"]'):null
- if(pwInputEl)pwInputEl.autocomplete='new-password'
- const confirmInputEl=(reset||register)?input('confirmPassword','password'):null
- if(confirmInputEl)confirmInputEl.autocomplete='new-password'
+ if(pwInputEl){
+  pwInputEl.autocomplete='new-password'
+  if(savedDraft?.password)pwInputEl.value=savedDraft.password
+  pwInputEl.addEventListener('input',()=>saveDraft({password:pwInputEl.value}))
+ }
+ const confirmInputEl=(reset||register)?input('confirmPassword','password',savedDraft?.confirmPassword||''):null
+ if(confirmInputEl){
+  confirmInputEl.autocomplete='new-password'
+  confirmInputEl.addEventListener('input',()=>saveDraft({confirmPassword:confirmInputEl.value}))
+ }
+ const codeInputEl=!register&&!token?input('code','text',savedDraft?.code||''):null
+ if(codeInputEl)codeInputEl.addEventListener('input',()=>saveDraft({code:codeInputEl.value}))
  const pwMeterBox=pwInputEl?attachPasswordMeter(pwInputEl,{
   confirmInput:confirmInputEl||undefined,
   getRefs:()=>[user.value,displayNameInput?.value||'',email.value,state.user?.username||'',state.user?.displayName||'',state.user?.email||''],
@@ -459,6 +538,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  }
  try{
   const r=await verified(register?'register':'reset',register?'/register':'/reset',v)
+  clearAuthFormDraft()
   if(register&&r?.status==='active'){
    const verQueued=Boolean(r.verificationEmailQueued)
    await success()
@@ -496,17 +576,18 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
     state.site.termsVersion=curVer
     pendingTermsUpdate={fromVer:subVer,toVer:curVer,effectiveAt:effAt}
     reviewedTermsVer=null
+    syncTermsDraft()
     renderTermsState(true)
     return
    }
   }
   throw e
  }
- },register&&field(labels.username,user,true),displayNameInput&&field(labels.displayName,displayNameInput),!(reset&&token)&&field(labels.email,email,!register),inviteConstraintHint,!register&&!token&&row(itemField('code','text','',true),send),pwField,pwMeterBox,confirmInputEl&&field(reset?'确认新密码|Confirm new password|新しいパスワード（確認）':'确认密码|Confirm password|パスワードの確認',confirmInputEl,true),pubApprovalHint,consentNote,upcomingNote,termsBanner)
+ },register&&field(labels.username,user,true),displayNameInput&&field(labels.displayName,displayNameInput),!(reset&&token)&&field(labels.email,email,!register),inviteConstraintHint,codeInputEl&&row(field(labels.code,codeInputEl,true),send),pwField,pwMeterBox,confirmInputEl&&field(reset?'确认新密码|Confirm new password|新しいパスワード（確認）':'确认密码|Confirm password|パスワードの確認',confirmInputEl,true),pubApprovalHint,consentNote,upcomingNote,termsBanner)
  if(register){
   submitBtn=authForm.querySelector<HTMLButtonElement>('button[type="submit"],button:not([type])')
   syncSubmitDescribedBy()
-  authForm.addEventListener('input',()=>{formTouched=true},{once:true})
+  authForm.addEventListener('input',()=>{formTouched=true;syncTermsDraft()},{once:true})
  }
  const mountFormBody=(focusHeading=false)=>{
   const headingEl=title(name)
@@ -586,6 +667,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
    }catch(e){
     if(signal?.aborted||ctrl.signal.aborted||seq!==checkSeq)return
     if(e instanceof ApiError&&(e.status===410||e.status===404)){
+     clearAuthFormDraft()
      const invTitle=register
       ?'邀请无效或已过期|Invitation invalid or expired|招待リンクが無効または期限切れです'
       :'重置链接已失效|Reset link unavailable|リセットリンクは無効です'
@@ -615,6 +697,10 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  return guest(box)
 }
 export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
+ const draftKey='oauth-welcome'
+ clearAuthFormDraft(draftKey)
+ const savedDraft=activeAuthDraft&&activeAuthDraft.key===draftKey?activeAuthDraft:null
+ const saveDraft=(patch:Partial<AuthFormDraft>)=>{Object.assign(ensureAuthDraft(draftKey),{draftUiLang:normalizeLangCode(lang())},patch)}
  const box=div()
  const parseTermsVersion=(raw:unknown):number|null=>typeof raw==='number'&&Number.isInteger(raw)&&raw>=0?raw:null
  const termsVerLabel=(v:number)=>v===0
@@ -626,6 +712,7 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
    info=await api('/auth/pending','GET',undefined,signal)
   }catch(e){
    if(signal?.aborted)return []
+   clearAuthFormDraft()
    const errTitle=title('无法继续首次登录注册|Unable to continue first-time registration|初回登録を続行できません')
    errTitle.tabIndex=-1
    const errEl=h('div','error',message(e))
@@ -644,10 +731,13 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
   const approvalRequired=info.approvalRequired===true
   const requireTotp=info.requireUserTotp===true
   const curLang=normalizeLangCode(lang())
-  let acknowledgedTermsVer:number|null=parseTermsVersion(info.termsVersion)
-  let termsLangChoice:PageLang|null=null
-  let pendingTermsUpdate:{fromVer:number|null;toVer:number;effectiveAt:string}|null=null
-  let reviewedTermsVer:number|null=null
+  let acknowledgedTermsVer:number|null=savedDraft?.acknowledgedTermsVer!==undefined?savedDraft.acknowledgedTermsVer:parseTermsVersion(info.termsVersion)
+  let termsLangChoice:PageLang|null=savedDraft?.draftUiLang===curLang?(savedDraft.termsLangChoice??null):null
+  let pendingTermsUpdate:{fromVer:number|null;toVer:number;effectiveAt:string}|null=savedDraft?.pendingTermsUpdate??null
+  let reviewedTermsVer:number|null=savedDraft?.reviewedTermsVer??null
+  const syncWelcomeTermsDraft=()=>{
+   saveDraft({acknowledgedTermsVer,termsLangChoice,pendingTermsUpdate,reviewedTermsVer})
+  }
   let upcomingTerms:{version:number;effectiveAt:string}|null=
    info.upcomingTerms&&typeof info.upcomingTerms==='object'&&info.upcomingTerms.effectiveAt
     ?{version:Number(info.upcomingTerms.version||0),effectiveAt:String(info.upcomingTerms.effectiveAt)}
@@ -745,7 +835,15 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
    }
   }
   let openingLegal=false
-  const openTermsDialog=(trigger:HTMLElement|null)=>{
+  const handleLegalChunkErr=(e:unknown,retryFn:()=>void,fromRetry:boolean)=>{
+   if(signal?.aborted)return
+   if(isChunkLoadError(e)){
+    showChunkLoadNotice(message(e),{signal,focusRetry:fromRetry,onRetry:retryFn})
+    return
+   }
+   fail(e)
+  }
+  const openTermsDialog=(trigger:HTMLElement|null,fromRetry=false)=>{
    if(openingLegal)return
    openingLegal=true
    reviewCompletedInModal=false
@@ -771,9 +869,10 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
         reviewedTermsVer=null
        }
       }
+      syncWelcomeTermsDraft()
       renderTermsState(false)
      },
-     onLangChange:(nextLang:PageLang)=>{if(!signal?.aborted)termsLangChoice=nextLang},
+     onLangChange:(nextLang:PageLang)=>{if(!signal?.aborted){termsLangChoice=nextLang;syncWelcomeTermsDraft()}},
      onClose:()=>{
       if(signal?.aborted)return
       if(reviewCompletedInModal){
@@ -784,7 +883,10 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
       }
      }
     })
-   }).catch(fail).finally(()=>{openingLegal=false})
+   }).catch(e=>{
+    openingLegal=false
+    handleLegalChunkErr(e,()=>openTermsDialog(trigger,true),fromRetry)
+   }).finally(()=>{openingLegal=false})
   }
   termsReviewBtn.onclick=()=>openTermsDialog(termsReviewBtn)
   const termsBtn=h('button','inlineLinkBtn',t('《服务条款》|Terms of Service|利用規約'))
@@ -794,11 +896,15 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
   const privacyBtn=h('button','inlineLinkBtn',t('《隐私政策》|Privacy Policy|プライバシーポリシー'))
   privacyBtn.type='button'
   privacyBtn.setAttribute('aria-haspopup','dialog')
-  privacyBtn.onclick=()=>{
+  const openPrivacyDialog=(fromRetry=false)=>{
    if(openingLegal)return
    openingLegal=true
-   void lazyChunk(()=>import('./pages')).then(m=>{if(!signal?.aborted)m.openLegalModal('privacy',normalizeLangCode(lang()),privacyBtn)}).catch(fail).finally(()=>{openingLegal=false})
+   void lazyChunk(()=>import('./pages')).then(m=>{if(!signal?.aborted)m.openLegalModal('privacy',normalizeLangCode(lang()),privacyBtn)}).catch(e=>{
+    openingLegal=false
+    handleLegalChunkErr(e,()=>openPrivacyDialog(true),fromRetry)
+   }).finally(()=>{openingLegal=false})
   }
+  privacyBtn.onclick=()=>openPrivacyDialog(false)
   const consentNote=curLang==='en'
    ?h('p','legalConsent wrap','By creating an account, you agree to the ',termsBtn,termsVerSpan,' and confirm you have read the ',privacyBtn,'.')
    :curLang==='ja'
@@ -808,11 +914,13 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
   consentNoteId=consentNote.id
   renderTermsState(false)
 
-  const unameEl=input('username','text',String(info.suggestedUsername||''))
+  const unameEl=input('username','text',savedDraft?.username??String(info.suggestedUsername||''))
   unameEl.autocomplete='username'
-  const dnameEl=input('displayName','text',String(info.nickname||''))
+  unameEl.addEventListener('input',()=>saveDraft({username:unameEl.value}))
+  const dnameEl=input('displayName','text',savedDraft?.displayName??String(info.nickname||''))
   dnameEl.autocomplete='name'
   dnameEl.placeholder=t('选填（1–40 字符，留空使用用户名）|Optional (1–40 chars; defaults to username)|任意（1〜40文字・空欄はユーザー名）')
+  dnameEl.addEventListener('input',()=>saveDraft({displayName:dnameEl.value}))
   const welcomeForm=topErrorForm('确认创建账号|Confirm & create account|確認してアカウント作成',async v=>{
    if(pendingTermsUpdate){
     renderTermsState(true)
@@ -826,6 +934,7 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
    v.termsLang=termsLangChoice||normalizeLangCode(lang())
    try{
     const r=await verified('register','/auth/complete',v)
+    clearAuthFormDraft()
     if(r?.status==='pending'){
      const pendHeading=title('等待管理员审核|Pending approval|承認待ち')
      pendHeading.tabIndex=-1
@@ -847,6 +956,7 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
       state.site.termsVersion=curVer
       pendingTermsUpdate={fromVer:subVer,toVer:curVer,effectiveAt:effAt}
       reviewedTermsVer=null
+      syncWelcomeTermsDraft()
       renderTermsState(true)
       return
      }
@@ -863,6 +973,7 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
   welcomeSubmitBtn=welcomeForm.querySelector<HTMLButtonElement>('button[type="submit"],button:not([type])')
   syncWelcomeDescribedBy()
   const cancelBtn=btn('取消（改用已有账号登录）|Cancel (sign in with existing account)|キャンセル（既存アカウントでログイン）',async()=>{
+   clearAuthFormDraft()
    await del('/auth/pending').catch(()=>{})
    go('login')
   },'outline')
