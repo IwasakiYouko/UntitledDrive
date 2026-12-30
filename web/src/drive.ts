@@ -567,15 +567,28 @@ function attachModalFocusReturn(d:HTMLDialogElement,opener?:HTMLElement|null,sig
 }
 function renameItem(x:Entry,opener?:HTMLElement|null,ctx?:BatchMutationContext){
  const oldName=x.name
+ const snapUid=state.user?.id||''
  const e=input('name','text',oldName)
  const nameField=attachEntryNameField(e)
- const refreshAfter=(clearIds?:string[])=>{if(ctx)ctx.onRefresh(clearIds,false);else state.refresh()}
+ const refreshAfter=(clearIds?:string[],focusIds?:string[])=>{if(ctx)ctx.onRefresh(clearIds,false,focusIds);else state.refresh()}
+ let submitting=false,renamedOnce=false,authExpired=false,closedByRemoved=false
+ let renamedEntry:Entry|null=null
+ let d:HTMLDialogElement
+ let headerCloseBtn:HTMLButtonElement|null=null
+ let submitBtn:HTMLButtonElement|null=null
+ const cancelBtn=btn('取消|Cancel|キャンセル',()=>{
+  if(!submitting&&d.open)d.close()
+ },'outline')
  const formEl=topErrorForm(save,async v=>{
+  if(submitting||renamedOnce||!d.open||ctx?.signal.aborted)return
   nameField.clearLiveError()
   const nextName=String(v.name||'').trim()
   const nameErr=validateEntryName(nextName)
   if(nameErr){nameField.sync(false);e.focus({preventScroll:true});throw Error(nameErr)}
   if(nextName===oldName){d.close();return}
+  submitting=true
+  cancelBtn.disabled=true
+  if(headerCloseBtn)headerCloseBtn.disabled=true
   let updated:Entry
   try{
    updated=await patch(filePath(x.id),{
@@ -586,6 +599,16 @@ function renameItem(x:Entry,opener?:HTMLElement|null,ctx?:BatchMutationContext){
     expectedVersionId:x.versionId||''
    },x.versionId?{'If-Match':'"'+x.versionId+'"'}:{}) as Entry
   }catch(err){
+   if(err instanceof ApiError&&err.status===401){
+    authExpired=true
+    if(d.open)d.close()
+    return
+   }
+   if(snapUid&&state.user?.id!==snapUid){
+    authExpired=true
+    if(d.open)d.close()
+    return
+   }
    if(err instanceof ApiError&&err.status===409&&err.code==='modified'){
     if(d.open)d.close()
     refreshAfter()
@@ -593,6 +616,7 @@ function renameItem(x:Entry,opener?:HTMLElement|null,ctx?:BatchMutationContext){
     return
    }
    if(err instanceof ApiError&&(err.status===404||err.status===403)){
+    closedByRemoved=true
     if(d.open)d.close()
     refreshAfter([x.id])
     toast(message(err),true)
@@ -602,16 +626,33 @@ function renameItem(x:Entry,opener?:HTMLElement|null,ctx?:BatchMutationContext){
    if(ctx?.signal.aborted||!d.open)return
    e.focus({preventScroll:true})
    throw err
+  }finally{
+   submitting=false
+   if(d.open){
+    cancelBtn.disabled=false
+    if(headerCloseBtn)headerCloseBtn.disabled=false
+   }
   }
+  if(snapUid&&state.user?.id!==snapUid){
+   authExpired=true
+   if(d.open)d.close()
+   return
+  }
+  renamedOnce=true
+  renamedEntry=updated
+  if(submitBtn)submitBtn.dataset.keepDisabled='1'
+  const actualName=updated?.name||nextName
+  const focusId=updated?.id||x.id
+  const canUndoUi=()=>!ctx||(ctx.isViewActive?ctx.isViewActive():!ctx.signal.aborted)
+  refreshAfter(undefined,canUndoUi()&&focusId?[focusId]:undefined)
   if(d.open)d.close()
-  refreshAfter()
   if(state.user?.id)notifSync.broadcastFilesChanged(state.user.id)
   const l=lang()
-  const snapUid=state.user?.id||''
   const undoDeadline=Date.now()+UNDO_WINDOW_MS
-  const msg=l==='en'?`Renamed "${oldName}" to "${updated.name}".`:l==='ja'?`「${oldName}」を「${updated.name}」に変更しました。`:`已将「${oldName}」重命名为「${updated.name}」。`
+  const msg=l==='en'?`Renamed "${oldName}" to "${actualName}".`:l==='ja'?`「${oldName}」を「${actualName}」に変更しました。`:`已将「${oldName}」重命名为「${actualName}」。`
   let renameUndoSubmitted=false
   let renameEntry!:RecentUndoEntry
+  const uncertainRenameUndoMsg=t('未收到服务器完整响应，无法确认撤销重命名是否已生效（未自动重试）；已触发刷新，请核实目录列表。|Did not receive a complete server response; it is uncertain whether Undo rename succeeded (not retried automatically). A refresh has been triggered—verify the folder listing.|サーバーから完全な応答を受信できなかったため、名前変更の取り消しが反映されたか確認できません（自動再送は行いません）。一覧を更新して確認してください。')
   const runRenameUndo=async(source:'toast'|'key')=>{
    if(renameUndoSubmitted)return
    if(snapUid&&state.user?.id!==snapUid)return
@@ -629,18 +670,20 @@ function renameItem(x:Entry,opener?:HTMLElement|null,ctx?:BatchMutationContext){
     if(source!=='toast')dFn()
    }
    try{
-    await patch(filePath(updated.id),{
+    await patch(filePath(focusId),{
      name:oldName,
-     expectedName:updated.name,
+     expectedName:actualName,
      expectedParentId:updated.parentId||'',
      expectedUpdatedAt:updated.updatedAt||'',
      expectedVersionId:updated.versionId||''
     },updated.versionId?{'If-Match':'"'+updated.versionId+'"'}:{})
-    refreshAfter()
+    if(snapUid&&state.user?.id!==snapUid)return
+    refreshAfter(undefined,canUndoUi()&&focusId?[focusId]:undefined)
     if(state.user?.id)notifSync.broadcastFilesChanged(state.user.id)
     toast(l==='en'?`Undid rename; restored "${oldName}".`:l==='ja'?`名前変更を取り消し、「${oldName}」に戻しました。`:`已撤销重命名，已恢复为「${oldName}」。`)
    }catch(err){
     if(err instanceof ApiError&&err.status===401)return
+    if(snapUid&&state.user?.id!==snapUid)return
     refreshAfter()
     if(err instanceof ApiError&&err.status===409&&err.code==='modified'){
      toast(t('无法撤销：已被修改（项目已变更或移动）。|Can’t undo — it has been changed (modified or moved elsewhere).|変更されたため、元に戻せません（変更または移動されています）。'),true)
@@ -650,21 +693,36 @@ function renameItem(x:Entry,opener?:HTMLElement|null,ctx?:BatchMutationContext){
      toast(l==='en'?'Cannot undo rename: item was modified, moved, lost access, or conflicts with an existing name.':l==='ja'?'名前変更を取り消せません：変更・移動・権限変更または同名競合が発生しました。':'无法撤销重命名：项目已被修改、移动、权限变更或存在同名冲突。',true)
      return
     }
-    fail(err)
+    toast(isUncertainCopyResponse(err)?uncertainRenameUndoMsg:message(err),true)
    }
   }
   renameEntry=registerUndoEntry('rename',snapUid,undoDeadline,()=>runRenameUndo('key'))
-  const canUndoUi=()=>!ctx||(ctx.isViewActive?ctx.isViewActive():!ctx.signal.aborted)
   showManagedUndoToast(renameEntry,msg,()=>runRenameUndo('toast'),false,()=>{if(canUndoUi())ctx?.onFocusReturn?.()},{expiredMessage:undoExpiredGenericMsg()})
  },field(labels.name,e,true),nameField.liveErrEl,nameField.meterEl,nameField.ruleEl)
  formEl.noValidate=true
- const d=modal(rename,formEl)
- if(ctx){
-  const closeOnAbort=()=>{if(d.open)d.close()}
-  ctx.signal.addEventListener('abort',closeOnAbort,{once:true})
-  d.addEventListener('close',()=>ctx.signal.removeEventListener('abort',closeOnAbort),{once:true})
- }
- attachModalFocusReturn(d,opener,ctx?.signal,ctx?.onFocusReturn)
+ submitBtn=formEl.querySelector<HTMLButtonElement>('button.primary')
+ if(submitBtn)submitBtn.replaceWith(h('div','row destFooter',cancelBtn,submitBtn))
+ d=modal(rename,formEl)
+ d.dataset.customFocus='1'
+ headerCloseBtn=d.querySelector<HTMLButtonElement>('.end.icon')
+ d.addEventListener('cancel',ev=>{if(submitting)ev.preventDefault()})
+ const closeOnAbort=()=>{if(d.open)d.close()}
+ if(ctx)ctx.signal.addEventListener('abort',closeOnAbort,{once:true})
+ d.addEventListener('close',()=>{
+  if(ctx)ctx.signal.removeEventListener('abort',closeOnAbort)
+  if(ctx?.signal.aborted||authExpired||document.querySelector('dialog[open]'))return
+  if(renamedEntry){
+   ctx?.onFocusReturn?.()
+   return
+  }
+  if(closedByRemoved){
+   if(ctx?.onFocusAfterTrash)ctx.onFocusAfterTrash([],[x.id])
+   else ctx?.onFocusReturn?.()
+   return
+  }
+  if(opener?.isConnected&&!(opener as HTMLButtonElement).disabled){opener.focus({preventScroll:true});return}
+  ctx?.onFocusReturn?.()
+ },{once:true})
  e.focus({preventScroll:true})
  const dot=x.kind==='file'?oldName.lastIndexOf('.'):-1
  if(dot>0)e.setSelectionRange(0,dot)
@@ -1397,29 +1455,73 @@ function showPurgeBatchResult(snapXs:Entry[],okIds:string[],failed:Data[],unacco
  },{once:true})
  closeBtn.focus({preventScroll:true})
 }
-export const create=(parent:string,opener?:HTMLElement|null,ctx?:BatchMutationContext)=>{
+export const create=(parent:string,opener?:HTMLElement|null,ctx?:Partial<BatchMutationContext>,targetLabel?:string)=>{
+ const snapUid=state.user?.id||''
+ const abortSig=ctx?.signal
+ const locLabel=(targetLabel||'').trim()
+ const l0=lang()
+ const locLine=locLabel
+  ?h('p','muted wrap',l0==='en'?`Location: ${locLabel}`:l0==='ja'?`作成先：${locLabel}`:`新建位置：${locLabel}`)
+  :null
  const e=input('name','text','')
  const nameField=attachEntryNameField(e)
- const refreshAfter=()=>{
-  if(ctx){ctx.onRefresh();return}
-  const ev=new CustomEvent<{uid?:string;reason?:string;parentId?:string;handled?:boolean}>('fileschanged',{detail:{uid:state.user?.id,reason:'change',parentId:parent}})
+ const refreshAfter=(focusIds?:string[]):boolean=>{
+  if(ctx?.onRefresh){ctx.onRefresh(undefined,false,focusIds);return true}
+  const ev=new CustomEvent<{uid?:string;reason?:string;parentId?:string;focusIds?:string[];handled?:boolean;focusHandled?:boolean}>('fileschanged',{detail:{uid:snapUid||state.user?.id,reason:'change',parentId:parent,focusIds}})
   window.dispatchEvent(ev)
   if(!ev.detail.handled)state.refresh()
+  return Boolean(ev.detail.focusHandled)
  }
- const formEl=topErrorForm(save,async v=>{
+ let submitting=false,createdOnce=false,authExpired=false,handledInList=false
+ let createdEntry:Entry|null=null
+ let d:HTMLDialogElement
+ let headerCloseBtn:HTMLButtonElement|null=null
+ let submitBtn:HTMLButtonElement|null=null
+ const cancelBtn=btn('取消|Cancel|キャンセル',()=>{
+  if(!submitting&&d.open)d.close()
+ },'outline')
+ const formEl=topErrorForm('创建|Create|作成',async v=>{
+  if(submitting||createdOnce||!d.open||abortSig?.aborted)return
   nameField.clearLiveError()
   const nextName=String(v.name||'').trim()
   const nameErr=validateEntryName(nextName)
   if(nameErr){nameField.sync(false);e.focus({preventScroll:true});throw Error(nameErr)}
+  submitting=true
+  cancelBtn.disabled=true
+  if(headerCloseBtn)headerCloseBtn.disabled=true
   try{
-   await folder(parent,nextName)
+   const created=await folder(parent,nextName)
+   if(snapUid&&state.user?.id!==snapUid){
+    authExpired=true
+    if(d.open)d.close()
+    return
+   }
+   createdOnce=true
+   createdEntry=created
+   if(submitBtn)submitBtn.dataset.keepDisabled='1'
+   const actualName=created?.name||nextName
+   const canFocusList=!abortSig?.aborted&&(!ctx?.isViewActive||ctx.isViewActive())
+   handledInList=refreshAfter(canFocusList&&created?.id?[created.id]:undefined)
    if(d.open)d.close()
-   refreshAfter()
    if(state.user?.id)notifSync.broadcastFilesChanged(state.user.id)
+   const l=lang()
+   toast(locLabel
+    ?(l==='en'?`Created folder "${actualName}" in "${locLabel}".`:l==='ja'?`「${locLabel}」にフォルダ「${actualName}」を作成しました。`:`已在「${locLabel}」中新建文件夹「${actualName}」。`)
+    :(l==='en'?`Created folder "${actualName}".`:l==='ja'?`フォルダ「${actualName}」を作成しました。`:`已新建文件夹「${actualName}」。`))
   }catch(err){
+   if(err instanceof ApiError&&err.status===401){
+    authExpired=true
+    if(d.open)d.close()
+    return
+   }
+   if(snapUid&&state.user?.id!==snapUid){
+    authExpired=true
+    if(d.open)d.close()
+    return
+   }
    if(err instanceof ApiError&&err.status===409&&typeof err.data?.suggestedName==='string'&&err.data.suggestedName){
     refreshAfter()
-    if(ctx?.signal.aborted||!d.open)return
+    if(abortSig?.aborted||!d.open)return
     const sug=err.data.suggestedName
     e.value=sug
     nameField.sync(false)
@@ -1428,23 +1530,41 @@ export const create=(parent:string,opener?:HTMLElement|null,ctx?:BatchMutationCo
     throw Error(l==='en'
      ?`A folder with this name already exists. Suggested name "${sug}" has been filled in—submit again or edit.`
      :l==='ja'
-      ?`同名の項目が既に存在します。候補名「${sug}」を入力しました。そのまま保存するか編集してください。`
-      :`同名项目已存在，已自动填入建议名称「${sug}」，可直接保存或修改。`)
+      ?`同名の項目が既に存在します。候補名「${sug}」を入力しました。そのまま作成するか編集してください。`
+      :`同名项目已存在，已自动填入建议名称「${sug}」，可直接创建或修改。`)
    }
-   if(err instanceof ApiError&&err.status===409)refreshAfter()
-   if(ctx?.signal.aborted||!d.open)return
+   if((err instanceof ApiError&&(err.status===409||err.status===403||err.status===404))||isUncertainCopyResponse(err))refreshAfter()
+   if(abortSig?.aborted||!d.open)return
    e.focus({preventScroll:true})
    throw err
+  }finally{
+   submitting=false
+   if(d.open){
+    cancelBtn.disabled=false
+    if(headerCloseBtn)headerCloseBtn.disabled=false
+   }
   }
  },field(labels.name,e,true),nameField.liveErrEl,nameField.meterEl,nameField.ruleEl)
  formEl.noValidate=true
- const d=modal(newFolder,formEl)
- if(ctx){
-  const closeOnAbort=()=>{if(d.open)d.close()}
-  ctx.signal.addEventListener('abort',closeOnAbort,{once:true})
-  d.addEventListener('close',()=>ctx.signal.removeEventListener('abort',closeOnAbort),{once:true})
- }
- attachModalFocusReturn(d,opener,ctx?.signal,ctx?.onFocusReturn)
+ submitBtn=formEl.querySelector<HTMLButtonElement>('button.primary')
+ if(submitBtn)submitBtn.replaceWith(h('div','row destFooter',cancelBtn,submitBtn))
+ d=modal(newFolder,locLine,formEl)
+ d.dataset.customFocus='1'
+ headerCloseBtn=d.querySelector<HTMLButtonElement>('.end.icon')
+ d.addEventListener('cancel',ev=>{if(submitting)ev.preventDefault()})
+ const closeOnAbort=()=>{if(d.open)d.close()}
+ if(abortSig)abortSig.addEventListener('abort',closeOnAbort,{once:true})
+ d.addEventListener('close',()=>{
+  if(abortSig)abortSig.removeEventListener('abort',closeOnAbort)
+  if(abortSig?.aborted||authExpired||document.querySelector('dialog[open]'))return
+  if(createdEntry){
+   if(ctx?.onFocusReturn){ctx.onFocusReturn();return}
+   if(!handledInList&&opener?.isConnected&&!(opener as HTMLButtonElement).disabled){opener.focus({preventScroll:true})}
+   return
+  }
+  if(opener?.isConnected&&!(opener as HTMLButtonElement).disabled){opener.focus({preventScroll:true});return}
+  ctx?.onFocusReturn?.()
+ },{once:true})
  e.focus({preventScroll:true})
  e.select()
 }
@@ -1774,18 +1894,20 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
   const readyDest=browseLoadedOnce&&!browseLoading&&!browseErr&&!selInSharedList
   if(!readyDest||selReadOnly||submitting||submitted||creatingFolder||!d.open||ctx?.signal.aborted)return
   creatingFolder=true
+  const snapUid=state.user?.id||''
   const targetParent=selKey
   const targetName=selLabel||t(views.files)
+  const targetPathText=selPath.length?selPath.join(' › '):targetName
   const targetOwner=selOwnerId
   const targetWasCurRoot=targetParent===curKey
   const createBrowseGen=browseGen
   const createActiveRoot=activeRoot
   const l=lang()
   const locText=l==='en'
-   ?`Location: ${targetName}`
+   ?`Location: ${targetPathText}`
    :l==='ja'
-    ?`作成先：${targetName}`
-    :`新建位置：${targetName}`
+    ?`作成先：${targetPathText}`
+    :`新建位置：${targetPathText}`
   const nameInput=input('name','text','')
   const nameField=attachEntryNameField(nameInput)
   let createSubmitting=false,createdOnce=false,createAuthExpired=false,needsPickerRefreshOnClose=false
@@ -1807,6 +1929,11 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
    if(createHeaderCloseBtn)createHeaderCloseBtn.disabled=true
    try{
     const created=await folder(targetParent,nextName)
+    if(snapUid&&state.user?.id!==snapUid){
+     createAuthExpired=true
+     if(createDlg.open)createDlg.close()
+     return
+    }
     createdOnce=true
     createdEntry=created
     if(submitBtn)submitBtn.dataset.keepDisabled='1'
@@ -1816,6 +1943,11 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
     if(createDlg.open)createDlg.close()
    }catch(err){
     if(err instanceof ApiError&&err.status===401){
+     createAuthExpired=true
+     if(createDlg.open)createDlg.close()
+     return
+    }
+    if(snapUid&&state.user?.id!==snapUid){
      createAuthExpired=true
      if(createDlg.open)createDlg.close()
      return
@@ -5749,7 +5881,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
       :(page==='recent'&&!items.length
        ?hint('30 天内上传、修改或打开的文件会显示在这里。|Files uploaded, modified, or opened in the last 30 days appear here.|過去 30 日間にアップロード・変更・閲覧したファイルがここに表示されます。')
        :null))
-    const emptyNewBtn:HTMLButtonElement=btn(newFolder,()=>create(parent,emptyNewBtn,makeMutCtx()),'outline')
+    const emptyNewBtn:HTMLButtonElement=btn(newFolder,()=>create(parent,emptyNewBtn,makeMutCtx(),currentUploadTargetLabel()),'outline')
     const emptyUploadBtn:HTMLButtonElement=btn('上传文件|Upload files|アップロード',()=>pickFiles(parent,currentUploadTargetLabel(),{signal,blocked:isReadOnlyDir,opener:emptyUploadBtn}),'primary')
     table.replaceChildren(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(emptyTitle),emptySub,home&&!items.length&&(isReadOnlyDir()?hint(readOnlyDirText):row(emptyUploadBtn,emptyNewBtn))))
    }
@@ -6144,7 +6276,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(searchScope)toolbar.append(searchScope)
  if(search)toolbar.append(type)
  if(page==='recent'){sort.hidden=true;arrow.hidden=true}
- const newFolderBtn:HTMLButtonElement|null=home?btn('＋',()=>{if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}create(parent,newFolderBtn,makeMutCtx())},'icon',newFolder):null
+ const newFolderBtn:HTMLButtonElement|null=home?btn('＋',()=>{if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}create(parent,newFolderBtn,makeMutCtx(),currentUploadTargetLabel())},'icon',newFolder):null
  if(newFolderBtn)toolbar.append(newFolderBtn)
  const clearTrashLabel='清空回收站|Empty trash|ゴミ箱を空にする'
  const clearTrashBtn=trash&&!parent?btn(clearTrashLabel,()=>{
@@ -7780,11 +7912,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  window.addEventListener('fileschanged',ev=>{
   if(isViewStale())return
-  const d=(ev as CustomEvent<{uid?:string;remote?:boolean;resync?:boolean;reason?:string;source?:string;targetCursor?:string;opaque?:boolean;parentId?:string;handled?:boolean;ack?:(ok:boolean,appliedCursor?:string)=>void}>).detail
+  const d=(ev as CustomEvent<{uid?:string;remote?:boolean;resync?:boolean;reason?:string;source?:string;targetCursor?:string;opaque?:boolean;parentId?:string;focusIds?:string[];handled?:boolean;focusHandled?:boolean;ack?:(ok:boolean,appliedCursor?:string)=>void}>).detail
   if(d?.uid&&d.uid!==state.user?.id)return
   if(d)d.handled=true
   if(!d?.remote&&state.user?.id)notifSync.broadcastFilesChanged(state.user.id)
   if(!d?.remote&&home&&typeof d?.parentId==='string'&&d.parentId!==parent)return
+  if(!d?.remote&&home&&typeof d?.parentId==='string'&&d.parentId===parent&&Array.isArray(d?.focusIds)&&d.focusIds.length){
+   pendingRestoredFocusIds=d.focusIds.slice()
+   d.focusHandled=true
+  }
   scheduleSilentRefresh({
    reason:d?.reason||'',
    resync:Boolean(d?.resync),

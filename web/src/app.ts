@@ -471,7 +471,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
      document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
      void lazyChunk(()=>import('./drive')).then(dm=>{
       if(signal.aborted||folderReadOnly||state.user?.id!==uid)return
-      dm.create(targetParent)
+      dm.create(targetParent,uploadBtn,{signal},targetLabel)
      }).catch(e=>{
       if(signal.aborted||folderReadOnly||state.user?.id!==uid)return
       if(isChunkLoadError(e)){
