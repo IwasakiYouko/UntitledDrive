@@ -450,7 +450,8 @@ function buildPreviewUrl(entryId:string|null):string{
  else url.searchParams.delete('preview')
  return url.pathname+url.search+url.hash
 }
-export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void,officePreview?:{enabled?:boolean;state?:string;maxBytes?:number},navOpts?:{onExit?:(lastEntry:Entry)=>void;initialFocus?:'prev'|'next'|'key';playlist?:AudioPlaylistLoader;opener?:HTMLElement|null;historyToken?:string;historyPushed?:boolean;openedHash?:string;reuseExistingQuery?:boolean}){
+let pendingPublicPreviewPops=0
+export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void,officePreview?:{enabled?:boolean;state?:string;maxBytes?:number},navOpts?:{onExit?:(lastEntry:Entry)=>void;initialFocus?:'prev'|'next'|'key';playlist?:AudioPlaylistLoader;opener?:HTMLElement|null;historyToken?:string;historyPushed?:boolean;openedHash?:string;openedRouteKey?:string;reuseExistingQuery?:boolean}){
  const origOpener=navOpts?.opener!==undefined?navOpts.opener:(document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null)
  document.querySelectorAll<HTMLDialogElement>('dialog.viewer[open]').forEach(old=>old.close())
  let cur=x
@@ -577,7 +578,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  }
  d.dataset.customFocus='1'
  const restoreExitFocus=()=>{
-  if(stepping||activeMiniOpen()||(!publicPath&&location.hash!==openedHash))return
+  if(stepping||activeMiniOpen()||d.dataset.skipExitFocus==='1'||(!publicPath&&location.hash!==openedHash)||(publicPath&&(location.hash||(location.pathname+location.search))!==openedRouteKey))return
   const openDlgs=document.querySelectorAll<HTMLDialogElement>('dialog[open]')
   const topDlg=openDlgs.length?openDlgs[openDlgs.length-1]:null
   if(navOpts?.onExit&&!topDlg){
@@ -598,25 +599,50 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  }
  const pureInSiteAudio=!publicPath&&!isPinnedVersion&&kind==='audio'&&all.every(y=>category(y)==='audio')&&(all.length>1||Boolean(navOpts?.playlist?.hasMore()))
  const manageHistory=!publicPath&&!isPinnedVersion&&!pureInSiteAudio
+ const managePublicHistory=Boolean(publicPath)
+ const trackHistory=manageHistory||managePublicHistory
  let myHistoryToken=''
  let historyPushed=false
  let openedHash=navOpts?.openedHash??location.hash
+ let openedRouteKey=navOpts?.openedRouteKey??(location.hash||(location.pathname+location.search))
  let closedByPop=false
+ const readPreviewHistoryToken=()=>{
+  if(!history.state||typeof history.state!=='object')return ''
+  const st=history.state as {drivePreviewToken?:string;publicPreviewToken?:string}
+  return managePublicHistory?(st.publicPreviewToken||''):(st.drivePreviewToken||'')
+ }
  const onPreviewPopState=()=>{
   if(stepping||!d.open)return
-  if(history.state&&typeof history.state==='object'&&(history.state as {drivePreviewToken?:string}).drivePreviewToken===myHistoryToken)return
+  if(readPreviewHistoryToken()===myHistoryToken)return
   closedByPop=true
   d.close()
  }
- if(manageHistory){
+ if(trackHistory){
+  const writePublicPreviewState=(mode:'push'|'replace')=>{
+   const baseState=history.state&&typeof history.state==='object'&&!Array.isArray(history.state)
+    ?{...(history.state as Record<string,unknown>)}
+    :{}
+   baseState.publicPreviewToken=myHistoryToken
+   baseState.publicPreviewId=cur.id
+   if(mode==='push')history.pushState(baseState,'',location.href)
+   else history.replaceState(baseState,'',location.href)
+  }
   if(navOpts?.historyToken){
    myHistoryToken=navOpts.historyToken
    historyPushed=Boolean(navOpts.historyPushed)
-   try{history.replaceState({drivePreviewToken:myHistoryToken,drivePreviewId:cur.id},'',buildPreviewUrl(cur.id))}catch{}
+   if(managePublicHistory){
+    try{writePublicPreviewState('replace')}catch{}
+   }else{
+    try{history.replaceState({drivePreviewToken:myHistoryToken,drivePreviewId:cur.id},'',buildPreviewUrl(cur.id))}catch{}
+   }
   }else{
-   myHistoryToken='dp-'+(++previewHistorySeq)
+   myHistoryToken=(managePublicHistory?'pp-':'dp-')+(++previewHistorySeq)
    openedHash=location.hash
-   if(navOpts?.reuseExistingQuery){
+   openedRouteKey=location.hash||(location.pathname+location.search)
+   if(managePublicHistory){
+    historyPushed=true
+    try{writePublicPreviewState('push')}catch{historyPushed=false}
+   }else if(navOpts?.reuseExistingQuery){
     historyPushed=false
     try{history.replaceState({drivePreviewToken:myHistoryToken,drivePreviewId:cur.id},'',buildPreviewUrl(cur.id))}catch{}
    }else{
@@ -627,9 +653,24 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   window.addEventListener('popstate',onPreviewPopState)
  }
  const releasePreviewHistory=()=>{
-  if(!manageHistory)return
-  const curTok=history.state&&typeof history.state==='object'?(history.state as {drivePreviewToken?:string}).drivePreviewToken:''
-  if(curTok===myHistoryToken&&location.hash===openedHash){
+  if(!trackHistory)return
+  if(readPreviewHistoryToken()!==myHistoryToken)return
+  if(managePublicHistory){
+   if((location.hash||(location.pathname+location.search))!==openedRouteKey)return
+   if(historyPushed){
+    pendingPublicPreviewPops++
+    try{history.back()}catch{pendingPublicPreviewPops=Math.max(0,pendingPublicPreviewPops-1)}
+   }else{
+    const baseState=history.state&&typeof history.state==='object'&&!Array.isArray(history.state)
+     ?{...(history.state as Record<string,unknown>)}
+     :{}
+    delete baseState.publicPreviewToken
+    delete baseState.publicPreviewId
+    try{history.replaceState(baseState,'',location.href)}catch{}
+   }
+   return
+  }
+  if(location.hash===openedHash){
    if(historyPushed){
     try{history.back()}catch{}
    }else{
@@ -638,7 +679,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   }
  }
  d.addEventListener('close',()=>{
-  if(manageHistory)window.removeEventListener('popstate',onPreviewPopState)
+  if(trackHistory)window.removeEventListener('popstate',onPreviewPopState)
   if(minimizeClosePending>0){
    minimizeClosePending--
    if(!closedByPop)releasePreviewHistory()
@@ -677,7 +718,8 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    playlist:navOpts?.playlist,
    opener:origOpener,
    openedHash,
-   ...(manageHistory?{historyToken:myHistoryToken,historyPushed}:{})
+   openedRouteKey,
+   ...(trackHistory?{historyToken:myHistoryToken,historyPushed}:{})
   })
  }
  let prevBtn:HTMLButtonElement|null=null,nextBtn:HTMLButtonElement|null=null
@@ -746,7 +788,8 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    playlist:navOpts?.playlist,
    opener:origOpener,
    openedHash,
-   ...(manageHistory?{historyToken:myHistoryToken,historyPushed}:{})
+   openedRouteKey,
+   ...(trackHistory?{historyToken:myHistoryToken,historyPushed}:{})
   })
  }
  const showRevokedPreview=(reasonMsg:string)=>{
@@ -2132,7 +2175,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
          const oldMini=pubMiniBar||player.closest('.player')
          detachPubState();cleanupMedia();liveViewCtrl.abort();oldMini?.remove()
          stepping=true;d.dataset.customFocus='1';d.close()
-         preview(y,songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key',opener:origOpener})
+         preview(y,songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key',opener:origOpener,openedHash,openedRouteKey,...(trackHistory?{historyToken:myHistoryToken,historyPushed}:{})})
         },active?'primary queueItem':'outline queueItem')
         const stateEl=active?h('span','queueItemState'):null
         b.append(h('span','queueItemName',y.name))
@@ -2158,7 +2201,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        if(mediaCleaned||!d.open||!body.contains(player)||!player.ended)return
        const openDialogs=document.querySelectorAll('dialog[open]')
        if(openDialogs[openDialogs.length-1]!==d)return
-       if(songs.length>1){detachPubState();cleanupMedia();liveViewCtrl.abort();stepping=true;d.dataset.customFocus='1';d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key',opener:origOpener})}
+       if(songs.length>1){detachPubState();cleanupMedia();liveViewCtrl.abort();stepping=true;d.dataset.customFocus='1';d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key',opener:origOpener,openedHash,openedRouteKey,...(trackHistory?{historyToken:myHistoryToken,historyPushed}:{})})}
       }
       onDialogExitClose=()=>{if(body.contains(player)){detachPubState();cleanupMedia();player.pause()}}
      }else{
@@ -3999,6 +4042,8 @@ export function publicView(token:string,signal?:AbortSignal){
    const baseState=history.state&&typeof history.state==='object'&&!Array.isArray(history.state)
     ?{...(history.state as Record<string,unknown>)}
     :{}
+   delete baseState.publicPreviewToken
+   delete baseState.publicPreviewId
    baseState.publicShareBrowse=snap
    if(effectiveMode==='push')history.pushState(baseState,'',location.href)
    else history.replaceState(baseState,'',location.href)
@@ -4310,12 +4355,14 @@ export function publicView(token:string,signal?:AbortSignal){
       })
       return
      }
-     preview(x,previewableFiles,key,r.previewOnly,()=>{if(!signal?.aborted&&box.isConnected)void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,historyMode:'none',focusKind:'heading'})},offInfo,{
+     preview(x,previewableFiles,key,r.previewOnly,()=>{if(!signal?.aborted&&box.isConnected&&(location.hash||(location.pathname+location.search))===mountRouteKey)void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,historyMode:'none',focusKind:'heading'})},offInfo,{
       onExit:last=>{
-       if(seq!==browseSeq||signal?.aborted||!box.isConnected)return
+       if(seq!==browseSeq||signal?.aborted||!box.isConnected||document.querySelector('dialog[open]')||(location.hash||(location.pathname+location.search))!==mountRouteKey)return
        for(const el of box.querySelectorAll<HTMLButtonElement>('[data-pub-entry-id]')){
         if(el.dataset.pubEntryId===last.id&&!el.disabled){el.scrollIntoView({block:'nearest'});el.focus({preventScroll:true});return}
        }
+       const fallbackEl=box.querySelector<HTMLElement>('[data-pub-entry-id]:not(:disabled)')||folderShell?.headingEl||box.querySelector<HTMLElement>('h2')
+       if(fallbackEl?.isConnected){fallbackEl.scrollIntoView({block:'nearest'});fallbackEl.focus({preventScroll:true})}
       }
      })
     })
@@ -4585,8 +4632,14 @@ export function publicView(token:string,signal?:AbortSignal){
   if((location.hash||(location.pathname+location.search))!==mountRouteKey)return
   const st=readPublicHistoryState(ev.state)??(ev.state==null?{token,parent:'',trail:[],query:'',order:'asc' as const}:null)
   if(!st)return
+  if(pendingPublicPreviewPops>0){
+   pendingPublicPreviewPops--
+   if(activeReq||(samePublicNavState(committed,st)&&!failedReq))return
+  }
+  if(!activeReq&&!failedReq&&samePublicNavState(committed,st))return
   const prevParent=activeReq?.parent||failedReq?.parent||committed.parent
-  document.querySelectorAll<HTMLDialogElement>('dialog[open]').forEach(dlg=>dlg.close())
+  browseSeq++
+  document.querySelectorAll<HTMLDialogElement>('dialog[open]').forEach(dlg=>{dlg.dataset.skipExitFocus='1';dlg.close()})
   const returningToParent=Boolean(prevParent&&prevParent!==st.parent&&!st.query)
   void browse({
    parent:st.parent,
