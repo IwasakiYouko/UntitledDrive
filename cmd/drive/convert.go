@@ -852,30 +852,10 @@ func convertAudioCover(ctx context.Context, src, dest string, streamIndex int64)
 	}
 }
 func videoPosterSeekSeconds(durationMs int64) float64 {
-	if durationMs < 1000 {
+	if durationMs <= 0 {
 		return 0
 	}
 	return float64(durationMs) / 10000.0
-}
-func probeVideoDurationMs(ctx context.Context, src string) (durMs int64) {
-	if ctx.Err() != nil {
-		return 0
-	}
-	defer func() {
-		if v := recover(); v != nil {
-			if ctx.Err() != nil {
-				panic(v)
-			}
-			durMs = 0
-		}
-	}()
-	probeCtx, stop := context.WithTimeout(ctx, 5*time.Second)
-	defer stop()
-	parsed, ok := parseMediaProbeInfo(probeMedia(probeCtx, src))
-	if !ok || parsed.durationMs <= 0 {
-		return 0
-	}
-	return parsed.durationMs
 }
 func convertVideoPoster(ctx context.Context, src, dest string, durationMs int64) {
 	runAttempt := func(seekSec float64) bool {
@@ -887,7 +867,7 @@ func convertVideoPoster(ctx context.Context, src, dest string, durationMs int64)
 			"-threads", "1",
 		}
 		if seekSec > 0 {
-			args = append(args, "-ss", fmt.Sprintf("%.3f", seekSec))
+			args = append(args, "-ss", fmt.Sprintf("%.6f", seekSec))
 		}
 		args = append(args,
 			"-i", src,
@@ -1758,9 +1738,6 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 				}
 				mon := startTempBudgetMonitor(ctx, dir, work, stagedSrc, []string{tmp}, lim.tmp, effectiveOutputLimit(lim, bucket))
 				runMonitored(mon, "预览输出超出预览缓存上限", func() {
-					if durationMs <= 0 {
-						durationMs = probeVideoDurationMs(mon.ctx, inPath)
-					}
 					convertVideoPoster(mon.ctx, inPath, tmp, durationMs)
 				})
 			} else {

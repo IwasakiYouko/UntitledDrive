@@ -759,15 +759,18 @@ func TestAudioEmbeddedCoverMetadataAndNoVideoMisclassification(t *testing.T) {
 }
 
 func TestVideoPosterThumbnailAtTenPercentAndFallback(t *testing.T) {
-	// 1. Deterministic seek offset calculation (10% of known duration, 0 fallback for missing or <1s clips).
+	// 1. Deterministic seek offset calculation: any positive known duration seeks to 10% (no 1s threshold).
 	if got := videoPosterSeekSeconds(0); got != 0 {
 		t.Fatalf("videoPosterSeekSeconds(0) = %v, want 0", got)
 	}
 	if got := videoPosterSeekSeconds(-500); got != 0 {
 		t.Fatalf("videoPosterSeekSeconds(-500) = %v, want 0", got)
 	}
-	if got := videoPosterSeekSeconds(250); got != 0 {
-		t.Fatalf("videoPosterSeekSeconds(250) = %v, want 0", got)
+	if got := videoPosterSeekSeconds(250); got != 0.025 {
+		t.Fatalf("videoPosterSeekSeconds(250) = %v, want 0.025", got)
+	}
+	if got := videoPosterSeekSeconds(800); got != 0.08 {
+		t.Fatalf("videoPosterSeekSeconds(800) = %v, want 0.08", got)
 	}
 	if got := videoPosterSeekSeconds(10000); got != 1.0 {
 		t.Fatalf("videoPosterSeekSeconds(10000) = %v, want 1.0", got)
@@ -789,8 +792,9 @@ func TestVideoPosterThumbnailAtTenPercentAndFallback(t *testing.T) {
 	prevRunner := mediaProbeRunner
 	t.Cleanup(func() { mediaProbeRunner = prevRunner })
 
-	// Synthesize a 10s 64x48 H.264 MP4 (0..0.5s RED, 0.5..10.0s BLUE so 10%=1.0s is BLUE)
-	// plus a larger 128x128 GREEN attached_pic cover that -map 0:V:0 MUST ignore.
+	// Synthesize:
+	// (a) 10s 64x48 H.264 MP4 (0..0.5s RED, 0.5..10.0s BLUE so 10%=1.0s is BLUE) + 128x128 GREEN attached_pic;
+	// (b) 0.8s (<1s) 64x48 H.264 MP4 (0..0.04s RED, 0.04..0.80s BLUE, all-intra so 10%=0.08s is BLUE) + 128x128 GREEN attached_pic.
 	tmpDir := t.TempDir()
 	greenCoverPath := filepath.Join(tmpDir, "green-cover.jpg")
 	greenImg := image.NewRGBA(image.Rect(0, 0, 128, 128))
@@ -807,6 +811,7 @@ func TestVideoPosterThumbnailAtTenPercentAndFallback(t *testing.T) {
 		t.Fatalf("write green cover: %v", err)
 	}
 	videoPath := filepath.Join(tmpDir, "tenpct.mp4")
+	shortVideoPath := filepath.Join(tmpDir, "short.mp4")
 	ctx, stop := context.WithTimeout(context.Background(), 20*time.Second)
 	defer stop()
 	if out, err := command(ctx, "ffmpeg", "-v", "error",
@@ -820,24 +825,34 @@ func TestVideoPosterThumbnailAtTenPercentAndFallback(t *testing.T) {
 		"-threads", "1", "-movflags", "+faststart", videoPath).CombinedOutput(); err != nil {
 		t.Fatalf("synthesize tenpct.mp4 failed: %v (%s)", err, string(out))
 	}
+	if out, err := command(ctx, "ffmpeg", "-v", "error",
+		"-f", "lavfi", "-i", "color=c=0xE02020:size=64x48:duration=0.04:rate=25",
+		"-f", "lavfi", "-i", "color=c=0x2040E0:size=64x48:duration=0.76:rate=25",
+		"-i", greenCoverPath,
+		"-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+		"-map", "[v]", "-map", "2:v:0",
+		"-c:v:0", "libx264", "-preset", "ultrafast", "-g", "1", "-pix_fmt", "yuv420p",
+		"-c:v:1", "copy", "-disposition:v:1", "attached_pic",
+		"-threads", "1", "-movflags", "+faststart", shortVideoPath).CombinedOutput(); err != nil {
+		t.Fatalf("synthesize short.mp4 failed: %v (%s)", err, string(out))
+	}
 	rawVideo, err := os.ReadFile(videoPath)
 	if err != nil || len(rawVideo) == 0 {
 		t.Fatalf("read tenpct.mp4: %v len=%d", err, len(rawVideo))
 	}
-
-	body, ct := multipartBody(t, "", "tenpct.mp4", rawVideo)
-	upRec := callDrive("POST", "/api/v1/files", cookieA, body, map[string]string{"Content-Type": ct})
-	if upRec.Code != 200 {
-		t.Fatalf("upload tenpct.mp4: %d %s", upRec.Code, upRec.Body.String())
-	}
-	upNode := decodeJSON(t, upRec)
-
-	// Populate media_metadata with real ffprobe so GET /thumbnail uses known duration_ms (~10000ms).
-	mediaProbeRunner = probeMediaBackground
-	if !runOneMediaProbeJob(d) {
-		t.Fatal("expected runOneMediaProbeJob to probe tenpct.mp4")
+	rawShort, err := os.ReadFile(shortVideoPath)
+	if err != nil || len(rawShort) == 0 {
+		t.Fatalf("read short.mp4: %v len=%d", err, len(rawShort))
 	}
 
+	uploadVid := func(name string, payload []byte) M {
+		body, ct := multipartBody(t, "", name, payload)
+		rec := callDrive("POST", "/api/v1/files", cookieA, body, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
 	centerRGB := func(raw []byte) (r, g, b uint8, w, h int) {
 		decoded, derr := jpeg.Decode(bytes.NewReader(raw))
 		if derr != nil {
@@ -848,7 +863,12 @@ func TestVideoPosterThumbnailAtTenPercentAndFallback(t *testing.T) {
 		return c.R, c.G, c.B, bnd.Dx(), bnd.Dy()
 	}
 
-	// 2. GET /files/{id}/thumbnail extracts the 10% frame (BLUE 320x240, NOT frame-0 RED and NOT GREEN attached_pic).
+	// 2. Standard 10s video with known media_metadata.duration_ms -> 10% frame (BLUE 320x240, ignoring GREEN cover).
+	upNode := uploadVid("tenpct.mp4", rawVideo)
+	mediaProbeRunner = probeMediaBackground
+	if !runOneMediaProbeJob(d) {
+		t.Fatal("expected runOneMediaProbeJob to probe tenpct.mp4")
+	}
 	thumbRec := callDrive("GET", "/api/v1/files/"+upNode.s("id")+"/thumbnail", cookieA, nil, nil)
 	if thumbRec.Code != 200 {
 		t.Fatalf("GET /thumbnail tenpct.mp4 expected 200, got %d %s", thumbRec.Code, thumbRec.Body.String())
@@ -864,19 +884,53 @@ func TestVideoPosterThumbnailAtTenPercentAndFallback(t *testing.T) {
 		t.Fatalf("10%% video poster expected BLUE frame at 1.0s (not frame-0 RED or cover GREEN), got rgb=(%d,%d,%d)", r, g, b)
 	}
 
-	// 3. Fallback when duration is missing (0) returns frame-0 (RED 320x240, still ignoring GREEN attached_pic).
-	fallbackPath := filepath.Join(tmpDir, "fallback-zero.jpg")
-	convertVideoPoster(ctx, videoPath, fallbackPath, 0)
-	fbBytes, err := os.ReadFile(fallbackPath)
-	if err != nil {
-		t.Fatalf("read fallback-zero.jpg: %v", err)
+	// 3. Sub-1s video (~800ms) with known media_metadata.duration_ms -> still seeks to 10% (~0.08s BLUE, not RED or GREEN).
+	upShort := uploadVid("short.mp4", rawShort)
+	if !runOneMediaProbeJob(d) {
+		t.Fatal("expected runOneMediaProbeJob to probe short.mp4")
 	}
-	fr, fg, fb, fw, fh := centerRGB(fbBytes)
-	if fw != 320 || fh != 240 || !(int(fr) > int(fb)+60 && int(fr) > int(fg)+60) {
-		t.Fatalf("missing-duration fallback expected RED 320x240 frame 0, got %dx%d rgb=(%d,%d,%d)", fw, fh, fr, fg, fb)
+	shortMeta := d.one("select duration_ms from media_metadata where file_id=$1", upShort.s("id"))
+	if shortMeta == nil || shortMeta.n("duration_ms") <= 0 || shortMeta.n("duration_ms") >= 1000 {
+		t.Fatalf("short.mp4 expected known duration_ms in (0, 1000), got %v", shortMeta)
+	}
+	shortThumbRec := callDrive("GET", "/api/v1/files/"+upShort.s("id")+"/thumbnail", cookieA, nil, nil)
+	if shortThumbRec.Code != 200 {
+		t.Fatalf("GET /thumbnail short.mp4 expected 200, got %d %s", shortThumbRec.Code, shortThumbRec.Body.String())
+	}
+	if hct := shortThumbRec.Header().Get("Content-Type"); hct != "image/jpeg" {
+		t.Fatalf("GET /thumbnail short.mp4 expected image/jpeg, got %q", hct)
+	}
+	sr, sg, sb, sw, sh := centerRGB(shortThumbRec.Body.Bytes())
+	if sw != 320 || sh != 240 {
+		t.Fatalf("sub-1s video poster expected 320x240 (not square attached_pic), got %dx%d rgb=(%d,%d,%d)", sw, sh, sr, sg, sb)
+	}
+	if !(int(sb) > int(sr)+60 && int(sb) > int(sg)+60) {
+		t.Fatalf("sub-1s video poster expected BLUE frame at 10%% (~0.08s, not frame-0 RED or cover GREEN), got rgb=(%d,%d,%d)", sr, sg, sb)
 	}
 
-	// 4. Fallback when seek target is unseekable / past EOF still succeeds with real video frame (not GREEN cover).
+	// 4. Product HTTP path WITHOUT media_metadata (missing known duration): must NOT run ffprobe to discover 10s
+	// duration; falls back directly to frame 0 (RED 320x240) while still ignoring GREEN attached_pic.
+	// Uses distinct .mov extension so derivative cache key is independent of tenpct.mp4.
+	upUnprobed := uploadVid("unprobed.mov", rawVideo)
+	if d.one("select version_id from media_metadata where file_id=$1", upUnprobed.s("id")) != nil {
+		t.Fatal("unprobed.mov must have no media_metadata row before thumbnail request")
+	}
+	unprobedThumbRec := callDrive("GET", "/api/v1/files/"+upUnprobed.s("id")+"/thumbnail", cookieA, nil, nil)
+	if unprobedThumbRec.Code != 200 {
+		t.Fatalf("GET /thumbnail unprobed.mov expected 200, got %d %s", unprobedThumbRec.Code, unprobedThumbRec.Body.String())
+	}
+	if hct := unprobedThumbRec.Header().Get("Content-Type"); hct != "image/jpeg" {
+		t.Fatalf("GET /thumbnail unprobed.mov expected image/jpeg, got %q", hct)
+	}
+	ur, ug, ub, uw, uh := centerRGB(unprobedThumbRec.Body.Bytes())
+	if uw != 320 || uh != 240 {
+		t.Fatalf("unprobed missing-duration fallback expected 320x240 (not square attached_pic), got %dx%d rgb=(%d,%d,%d)", uw, uh, ur, ug, ub)
+	}
+	if !(int(ur) > int(ub)+60 && int(ur) > int(ug)+60) {
+		t.Fatalf("unprobed missing-duration fallback must NOT probe duration (got non-RED frame): rgb=(%d,%d,%d)", ur, ug, ub)
+	}
+
+	// 5. Fallback when seek target is unseekable / past EOF still succeeds with real video frame (not GREEN cover).
 	pastEOFPath := filepath.Join(tmpDir, "fallback-past-eof.jpg")
 	convertVideoPoster(ctx, videoPath, pastEOFPath, 9999999)
 	peBytes, err := os.ReadFile(pastEOFPath)
@@ -884,7 +938,7 @@ func TestVideoPosterThumbnailAtTenPercentAndFallback(t *testing.T) {
 		t.Fatalf("read fallback-past-eof.jpg: %v", err)
 	}
 	pr, pg, pb, pw, ph := centerRGB(peBytes)
-	if pw != 320 || ph != 240 || int(pg) > int(pr)+40 && int(pg) > int(pb)+40 {
+	if pw != 320 || ph != 240 || (int(pg) > int(pr)+40 && int(pg) > int(pb)+40) {
 		t.Fatalf("past-EOF fallback expected 320x240 non-cover video frame, got %dx%d rgb=(%d,%d,%d)", pw, ph, pr, pg, pb)
 	}
 }
