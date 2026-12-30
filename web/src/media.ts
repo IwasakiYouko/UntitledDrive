@@ -577,7 +577,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  }
  d.dataset.customFocus='1'
  const restoreExitFocus=()=>{
-  if(stepping||activeMiniOpen())return
+  if(stepping||activeMiniOpen()||(!publicPath&&location.hash!==openedHash))return
   const openDlgs=document.querySelectorAll<HTMLDialogElement>('dialog[open]')
   const topDlg=openDlgs.length?openDlgs[openDlgs.length-1]:null
   if(navOpts?.onExit&&!topDlg){
@@ -676,7 +676,8 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    initialFocus:fromControl,
    playlist:navOpts?.playlist,
    opener:origOpener,
-   ...(manageHistory?{historyToken:myHistoryToken,historyPushed,openedHash}:{})
+   openedHash,
+   ...(manageHistory?{historyToken:myHistoryToken,historyPushed}:{})
   })
  }
  let prevBtn:HTMLButtonElement|null=null,nextBtn:HTMLButtonElement|null=null
@@ -744,7 +745,8 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    onExit:navOpts?.onExit,
    playlist:navOpts?.playlist,
    opener:origOpener,
-   ...(manageHistory?{historyToken:myHistoryToken,historyPushed,openedHash}:{})
+   openedHash,
+   ...(manageHistory?{historyToken:myHistoryToken,historyPushed}:{})
   })
  }
  const showRevokedPreview=(reasonMsg:string)=>{
