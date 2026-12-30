@@ -288,4 +288,95 @@ func TestLegacyPreV28SnapshotFavoritesRestoreAndOrdering(t *testing.T) {
 			t.Fatalf("ASC order legacy restored item[%d] must still omit favoritedAt, got %v", idx, ascItems[idx])
 		}
 	}
+
+	// 6. Verify admin GET /api/v1/admin/users after formal pre-v27 users snapshot restore returns
+	//    both restored legacy accounts with all baseline-required compatibility fields (not merely HTTP 200).
+	t.Run("admin_users_after_prev27_restore", func(t *testing.T) {
+		tokSup := id()
+		dDst.rows("insert into sessions(id,digest,uid,method,agent,expires) values($1,$2,'legfav-sup','password','test',now()+interval '1 hour')", id(), digest(tokSup))
+		cookieSup := seal(tokSup)
+
+		rec := callDrive("GET", "/api/v1/admin/users", cookieSup, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET /api/v1/admin/users expected 200, got %d %s", rec.Code, rec.Body.String())
+		}
+		resp := decodeJSON(t, rec)
+		if resp.n("total") != 2 || resp.n("page") != 1 || resp.n("limit") != 50 || resp.b("hasMore") || resp.n("pendingCount") != 0 || resp.n("pendingDeleteCount") != 0 {
+			t.Fatalf("unexpected admin users pagination/counts after pre-v27 restore: %v", resp)
+		}
+		rawItems, ok := resp["items"].([]any)
+		if !ok || len(rawItems) != 2 {
+			t.Fatalf("expected 2 restored users in /admin/users, got %v", resp["items"])
+		}
+		// Default order: pending desc, created desc, id asc -> legfav-u (2020-01-02) before legfav-sup (2020-01-01).
+		gotU := M(rawItems[0].(map[string]any))
+		gotSup := M(rawItems[1].(map[string]any))
+		assertLegacyCompatUser := func(got M, wantID, wantUsername, wantDisplay, wantRole string, wantQuota, wantUsed int64) {
+			t.Helper()
+			if got.s("id") != wantID || got.s("username") != wantUsername || got.s("displayName") != wantDisplay ||
+				got.s("role") != wantRole || got.s("status") != "active" || got.s("email") != "" || got.b("verified") ||
+				got.n("quota") != wantQuota || got.n("used") != wantUsed {
+				t.Fatalf("restored user %s core fields mismatch: %v", wantID, got)
+			}
+			if !got.b("hasPassword") || got.b("totp") || got.has("password") || got.has("recovery") {
+				t.Fatalf("restored user %s auth/secret flags mismatch: %v", wantID, got)
+			}
+			if got.b("hasAvatar") || got.s("avatarUrl") != "" {
+				t.Fatalf("restored pre-v4 user %s expected empty avatar compat fields, got %v", wantID, got)
+			}
+			if got.has("acceptedTermsVersion") || got.has("acceptedTermsAt") || got.s("acceptedTermsLang") != "" {
+				t.Fatalf("restored pre-v14 user %s must not infer terms consent, got %v", wantID, got)
+			}
+			if got.has("deleteAfter") || got.has("statusChangedAt") {
+				t.Fatalf("restored pre-v27 user %s must omit NULL v27 timestamps, got %v", wantID, got)
+			}
+			lpo, ok := got["linkPolicyOverride"].(map[string]any)
+			if !ok || len(lpo) != 0 {
+				t.Fatalf("restored user %s expected empty linkPolicyOverride {}, got %v", wantID, got["linkPolicyOverride"])
+			}
+			elpRaw, ok := got["effectiveLinkPolicy"].(map[string]any)
+			if !ok {
+				t.Fatalf("restored user %s missing effectiveLinkPolicy: %v", wantID, got)
+			}
+			elp := M(elpRaw)
+			srcRaw, ok := elp["sources"].(map[string]any)
+			if !ok {
+				t.Fatalf("restored user %s missing effectiveLinkPolicy.sources: %v", wantID, elp)
+			}
+			src := M(srcRaw)
+			if !elp.b("allowCreate") || elp.n("defaultDays") != 7 || elp.n("maxDays") != 90 || elp.b("allowPermanent") ||
+				elp.b("roleException") || elp.b("userException") ||
+				src.s("allowCreate") != "site" || src.s("maxDays") != "site" || src.s("allowPermanent") != "site" {
+				t.Fatalf("restored user %s effectiveLinkPolicy compat mismatch: %v", wantID, elp)
+			}
+			if got.s("poolId") != "" || got.s("groupId") != "" || got.s("groupName") != "" {
+				t.Fatalf("restored user %s expected default site pool binding, got %v", wantID, got)
+			}
+			pr := M(got["poolRule"].(map[string]any))
+			if pr.s("source") != "site" || len(pr["poolIds"].([]any)) != 0 || len(pr["directPoolIds"].([]any)) != 0 {
+				t.Fatalf("restored user %s poolRule compat mismatch: %v", wantID, pr)
+			}
+			pu := got["poolUsage"].([]any)
+			if wantUsed > 0 {
+				if len(pu) != 1 || M(pu[0].(map[string]any)).s("poolId") != "default" || M(pu[0].(map[string]any)).n("bytes") != wantUsed {
+					t.Fatalf("restored user %s poolUsage mismatch: %v", wantID, pu)
+				}
+			} else if len(pu) != 0 {
+				t.Fatalf("restored user %s expected empty poolUsage, got %v", wantID, pu)
+			}
+		}
+		assertLegacyCompatUser(gotU, "legfav-u", "legfavu", "Legacy Fav User", "user", 67108864, expectedBytes)
+		assertLegacyCompatUser(gotSup, "legfav-sup", "legfavsup", "Legacy Fav Admin", "superadmin", 0, 0)
+
+		// Filter query over restored pre-v27 rows must succeed cleanly with exact match.
+		filtRec := callDrive("GET", "/api/v1/admin/users?status=active&role=user&q=legfavu", cookieSup, nil, nil)
+		if filtRec.Code != 200 {
+			t.Fatalf("filtered GET /api/v1/admin/users expected 200, got %d %s", filtRec.Code, filtRec.Body.String())
+		}
+		filtResp := decodeJSON(t, filtRec)
+		filtItems := filtResp["items"].([]any)
+		if filtResp.n("total") != 1 || len(filtItems) != 1 || M(filtItems[0].(map[string]any)).s("id") != "legfav-u" {
+			t.Fatalf("filtered /admin/users mismatch: %v", filtResp)
+		}
+	})
 }
