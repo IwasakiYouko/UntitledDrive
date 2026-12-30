@@ -81,6 +81,21 @@ function resolveTaskDestination(parentId:string,targetLabel?:string):string{
  if(clean)return clean
  return parentId?t(selectedFolderFallback):t(views.files)
 }
+function formatEntryLocation(entry:Entry):string{
+ const rootName=(entry.sharedWithMe||entry.shareRootId)?t(views.shared):t(views.files)
+ const segs=typeof entry.path==='string'&&entry.path?entry.path.split('/').filter(Boolean):[]
+ if(entry.kind==='folder'&&typeof entry.name==='string'&&entry.name)segs.push(entry.name)
+ return segs.length?`${rootName} / ${segs.join(' / ')}`:rootName
+}
+async function resolveVisibleEntryMeta(entryId:string):Promise<Entry|null>{
+ if(!entryId)return null
+ try{
+  const entry=await api<Entry>(filePath(entryId),'GET')
+  return entry&&typeof entry==='object'?entry:null
+ }catch{
+  return null
+ }
+}
 function formatDestinationText(label:string):string{
  const l=lang()
  if(l==='en')return `Destination: ${label}`
@@ -114,6 +129,15 @@ function recoveredCompletedMessage(fileName:string):string{
  if(l==='en')return 'This file already finished uploading and was saved (no need to upload again).'
  if(l==='ja')return 'このファイルはすでにアップロード完了して保存済みです（再アップロード不要）。'
  return '该文件已完成上传并保存（无需重复上传）。'
+}
+function recoveredRenamedMessage(fileName:string):string{
+ const l=lang()
+ if(fileName){
+  if(l==='en')return `Already finished uploading and auto-renamed to "${fileName}" (no need to upload again).`
+  if(l==='ja')return `すでにアップロード完了し、「${fileName}」へ自動改名して保存済みです（再アップロード不要）。`
+  return `已完成上传并因同名自动改名为「${fileName}」（无需重复上传）。`
+ }
+ return recoveredCompletedMessage('')
 }
 
 function notifyUploadFilesChanged(uid?:string,parentId?:string){
@@ -1001,9 +1025,14 @@ export function cancelUploadSession(opts:{id:string;tus:boolean;size?:number;nam
 function showRecoveredReceipt(label:string,probed:SessionProbe,showToast=true,expectedUid=''){
  if(!state.user||(expectedUid&&state.user.id!==expectedUid))return
  const ownerUid=expectedUid||state.user.id
+ const epoch=queueEpoch
  ensureTasksHost()
  const taskNo=++taskSeq
- const actualName=(probed.conflictCopy?probed.conflictCopyName:'')||probed.fileName||label
+ const resolvedConflictName=probed.conflictCopy
+  ?(probed.conflictCopyName||(probed.fileName&&probed.fileName!==label?probed.fileName:''))
+  :''
+ const wasAutoRenamed=!probed.conflictCopy&&Boolean(probed.fileName&&label&&probed.fileName!==label)
+ const actualName=resolvedConflictName||probed.fileName||label
  const baseName=actualName||t('已完成上传|Completed upload|完了したアップロード')
  const line=div()
  line.classList.add('taskItem')
@@ -1012,38 +1041,73 @@ function showRecoveredReceipt(label:string,probed:SessionProbe,showToast=true,ex
  line.dataset.taskName=baseName
  const heading=h('strong','taskName',baseName)
  heading.title=baseName
- const destEl=typeof probed.parentId==='string'?h('small','muted taskTarget'):null
- if(destEl&&typeof probed.parentId==='string'){
-  const destText=formatDestinationText(resolveTaskDestination(probed.parentId,''))
+ const destEl=h('small','muted taskTarget')
+ const applyDest=(destLabel:string)=>{
+  const destText=formatDestinationText(destLabel)
   destEl.textContent=destText
   destEl.title=destText
+  destEl.hidden=false
   line.dataset.taskTarget=destText
+ }
+ let liveParentId:string|undefined=probed.parentId
+ if(typeof liveParentId==='string'){
+  applyDest(resolveTaskDestination(liveParentId,''))
+ }else{
+  destEl.hidden=true
  }
  const ops=row()
  ops.classList.add('taskOps')
- const msg=probed.conflictCopy?conflictCopyMessage(actualName):recoveredCompletedMessage(actualName)
+ const msg=probed.conflictCopy
+  ?conflictCopyMessage(resolvedConflictName)
+  :(wasAutoRenamed?recoveredRenamedMessage(probed.fileName):recoveredCompletedMessage(actualName))
  const status=hint('')
  status.textContent=(probed.conflictCopy?'! ':'✓ ')+msg
  status.setAttribute('role','status')
  status.setAttribute('aria-live','polite')
- if(probed.fileId&&probed.parentId!==undefined){
+ const closeBtn=btn('×',()=>removeTaskItem(line),'icon',closeText)
+ let viewBtn:HTMLButtonElement|null=null
+ const ensureViewBtn=()=>{
+  if(viewBtn||!probed.fileId||liveParentId===undefined)return
   const viewLabel=probed.conflictCopy
    ?'查看冲突副本|View conflict copy|競合コピーを表示'
    :'查看文件|View file|ファイルを表示'
-  const viewBtn=btn(viewLabel,()=>openCompletedFile(probed.fileId,probed.parentId,ownerUid),'outline')
+  viewBtn=btn(viewLabel,()=>{if(liveParentId!==undefined)openCompletedFile(probed.fileId,liveParentId,ownerUid)},'outline')
   const baseView=t(viewLabel)
   viewBtn.dataset.baseLabel=baseView
-  viewBtn.setAttribute('aria-label',`${baseView} · ${baseName}`)
-  ops.append(viewBtn)
+  viewBtn.setAttribute('aria-label',`${baseView} · ${heading.textContent||baseName}`)
+  ops.insertBefore(viewBtn,closeBtn)
  }
- ops.append(btn('×',()=>removeTaskItem(line),'icon',closeText))
- line.append(heading,...(destEl?[destEl]:[]),status,ops)
+ ops.append(closeBtn)
+ ensureViewBtn()
+ line.append(heading,destEl,status,ops)
  if(probed.conflictCopy)line.dataset.taskConflictCopy='1'
+ else if(wasAutoRenamed)line.dataset.taskRenamed='1'
  line.dataset.taskState='done'
  tasks.append(line)
  syncDuplicateTaskLabels()
  syncQueueSummary()
  if(showToast)toast(msg)
+ if(probed.fileId&&(liveParentId===undefined||liveParentId!=='')){
+  void resolveVisibleEntryMeta(probed.fileId).then(entry=>{
+   if(!entry||!line.isConnected||epoch!==queueEpoch||state.user?.id!==ownerUid)return
+   applyDest(formatEntryLocation(entry))
+   if(typeof entry.parentId==='string')liveParentId=entry.parentId
+   if(typeof entry.name==='string'&&entry.name&&(!probed.fileName||(probed.conflictCopy&&!resolvedConflictName))){
+    line.dataset.taskName=entry.name
+    heading.textContent=entry.name
+    heading.title=entry.name
+    if(probed.conflictCopy){
+     status.textContent='! '+conflictCopyMessage(entry.name)
+    }else if(label&&entry.name!==label){
+     line.dataset.taskRenamed='1'
+     status.textContent='✓ '+recoveredRenamedMessage(entry.name)
+    }
+   }
+   ensureViewBtn()
+   syncDuplicateTaskLabels()
+   syncQueueSummary()
+  })
+ }
 }
 export async function reconcileUploadsWithServer(
  uid:string,
@@ -1224,8 +1288,14 @@ export async function verifyUploadRecord(
    dropUploadTask(uploadId)
    showRecoveredReceipt(stampName,probed,false,starterUid)
    notifyUploadFilesAndSpaceChanged(starterUid,probed.parentId)
-   const actualName=(probed.conflictCopy?probed.conflictCopyName:'')||probed.fileName||stampName
-   const msg=probed.conflictCopy?conflictCopyMessage(actualName):recoveredCompletedMessage(actualName)
+   const resolvedConflictName=probed.conflictCopy
+    ?(probed.conflictCopyName||(probed.fileName&&probed.fileName!==stampName?probed.fileName:''))
+    :''
+   const wasAutoRenamed=!probed.conflictCopy&&Boolean(probed.fileName&&stampName&&probed.fileName!==stampName)
+   const actualName=resolvedConflictName||probed.fileName||stampName
+   const msg=probed.conflictCopy
+    ?conflictCopyMessage(resolvedConflictName)
+    :(wasAutoRenamed?recoveredRenamedMessage(probed.fileName):recoveredCompletedMessage(actualName))
    return {outcome:'completed',offset:probed.offset,message:msg}
   }
   const l=lang()
@@ -1825,6 +1895,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   isQueued:()=>boolean
  }
  const rootDestLabel=resolveTaskDestination(parent,targetLabel)
+ const rootDestUpdaters:Array<(nextRoot:string)=>void>=[]
  const queue:BatchQueueItem[]=batch.map((file,batchIdx)=>{
   const taskNo=++taskSeq
   const baseName=file.webkitRelativePath||file.name
@@ -1838,6 +1909,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   const heading=h('strong','taskName',baseName)
   heading.title=baseName
   let currentDestLabel=relSubDirs.length?`${rootDestLabel} / ${relSubDirs.join(' / ')}`:rootDestLabel
+  let destMovedElsewhere=false
   const targetEl=h('small','muted taskTarget')
   const setTaskDestination=(dest:string)=>{
    currentDestLabel=dest
@@ -1847,6 +1919,11 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    line.dataset.taskTarget=full
   }
   setTaskDestination(currentDestLabel)
+  rootDestUpdaters.push(nextRoot=>{
+   if(destMovedElsewhere||!line.isConnected)return
+   setTaskDestination(relSubDirs.length?`${nextRoot} / ${relSubDirs.join(' / ')}`:nextRoot)
+   syncDuplicateTaskLabels()
+  })
   const bar=h('progress'),ops=row()
   ops.classList.add('taskOps')
   bar.max=1;bar.value=0
@@ -2131,12 +2208,15 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    clearWaitTimer()
    clearBackoffWaiter()
    setSession('')
+   const movedElsewhere=info.parentId!==undefined&&info.parentId!==targetParentId
+   if(movedElsewhere)destMovedElsewhere=true
+   const prefixForDisplay=movedElsewhere?'':dirPrefix
    const resolvedConflictName=info.conflictCopy
     ?(info.conflictCopyName||(info.fileName&&info.fileName!==file.name?info.fileName:''))
     :''
    const actualName=resolvedConflictName||info.fileName||file.name
-   const displayName=dirPrefix+actualName
-   const conflictCopyDisplayName=resolvedConflictName?dirPrefix+resolvedConflictName:''
+   const displayName=prefixForDisplay+actualName
+   const conflictCopyDisplayName=resolvedConflictName?prefixForDisplay+resolvedConflictName:''
    const wasAutoRenamed=!info.conflictCopy&&Boolean(actualName&&actualName!==file.name)
    const wasOverwritten=!info.conflictCopy&&!wasAutoRenamed&&overwriteTargeted
    completedRenamed=wasAutoRenamed
@@ -2152,14 +2232,15 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     delete line.dataset.taskRenamed
     delete line.dataset.taskConflictCopy
    }
-   if(actualName&&actualName!==file.name){
+   if(movedElsewhere||(actualName&&actualName!==file.name)){
     line.dataset.taskName=displayName
     heading.textContent=displayName
     heading.title=displayName
    }
    const finalParentId=info.parentId!==undefined?info.parentId:targetParentId
    invalidateFolderCache(finalParentId)
-   if(info.parentId!==undefined&&info.parentId!==targetParentId){
+   if(movedElsewhere&&info.parentId!==undefined){
+    targetParentId=info.parentId
     setTaskDestination(info.parentId?t(selectedFolderFallback):t(views.files))
    }
    activeTasks.delete(ctl)
@@ -2176,6 +2257,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     const ccMsg=conflictCopyMessage(conflictCopyDisplayName)
     setStatus('! '+ccMsg)
     if(showToast)toast(ccMsg)
+   }else if(info.recovered&&wasAutoRenamed){
+    const recMsg=recoveredRenamedMessage(displayName)
+    setStatus('✓ '+recMsg)
+    if(showToast)toast(recMsg)
    }else if(info.recovered){
     const recMsg=recoveredCompletedMessage(displayName)
     setStatus('✓ '+recMsg)
@@ -2191,6 +2276,13 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    replaceOps(...opsNodes)
    syncDuplicateTaskLabels()
    notifyUploadFilesAndSpaceChanged(owner?.id,info.parentId)
+   if(movedElsewhere&&info.fileId&&info.parentId){
+    void resolveVisibleEntryMeta(info.fileId).then(entry=>{
+     if(!entry||!line.isConnected||epoch!==queueEpoch||state.user!==owner)return
+     setTaskDestination(formatEntryLocation(entry))
+     syncDuplicateTaskLabels()
+    })
+   }
   }
   const completeSkippedUI=(reason:'file_conflict'|'folder_conflict'|'folder_create'='file_conflict')=>{
    if(completedDone||skippedDone||cancelled)return
@@ -3733,6 +3825,13 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    isQueued:()=>!started&&!completedDone&&!skippedDone&&!cancelled&&!cancelling&&line.isConnected&&line.dataset.taskState==='queued'
   }
  })
+ if(parent&&!targetLabel.trim()){
+  void resolveVisibleEntryMeta(parent).then(entry=>{
+   if(!entry||epoch!==queueEpoch||state.user!==owner)return
+   const loc=formatEntryLocation(entry)
+   for(const fn of rootDestUpdaters)fn(loc)
+  })
+ }
  void (async()=>{
   for(const item of queue){
    if(batchInterrupted||epoch!==queueEpoch||state.user!==owner)break
