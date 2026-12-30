@@ -8,7 +8,7 @@ import {
   field, img, title, hint, t, lang, state, toast, actionToast, fail, message, modal,
   ask, isUncertainResponse, facts, date, size, footer, pref, prefs, labels,
   save, remove, retry, closeText, empty, refresh,
-  views, category, downloadText, lazyChunk, isChunkLoadError, showChunkLoadNotice, notifSync, isCursorId, cursorGreater, fileReasonPriority, imeEvent, trackIme, entryLocation, copyStrict, statusName, validateEntryName, type Action, type Child
+  views, category, downloadText, lazyChunk, isChunkLoadError, isModuleExecError, showChunkLoadNotice, notifSync, isCursorId, cursorGreater, fileReasonPriority, imeEvent, trackIme, entryLocation, copyStrict, statusName, validateEntryName, type Action, type Child
 } from './ui'
 
 import type {AudioPlaylistLoader} from './media'
@@ -127,6 +127,10 @@ const retryUploadModuleLoad=(expectedUid:string,opts?:{signal?:AbortSignal;block
    })
    return
   }
+  if(isModuleExecError(e)){
+   showChunkLoadNotice(message(e),{signal:opts?.signal,focusRetry:fromRetry})
+   return
+  }
   fail(e)
  })
 }
@@ -170,6 +174,10 @@ const pickFiles=(
    })
    return
   }
+  if(isModuleExecError(e)){
+   showChunkLoadNotice(message(e),{signal:opts?.signal,focusRetry:fromRetry})
+   return
+  }
   fail(e)
  }).finally(()=>{
   if(seq===pickOpenSeq&&opener&&opener.isConnected){
@@ -200,6 +208,10 @@ const enqueueFiles=(parent:string,batch:File[],targetLabel='',opts?:{signal?:Abo
     signal:opts?.signal,
     onRetry:()=>{if(canShowErr())retryUploadModuleLoad(expectedUid,opts,true)}
    })
+   return
+  }
+  if(isModuleExecError(e)){
+   showChunkLoadNotice(message(e),{signal:opts?.signal})
    return
   }
   fail(e)

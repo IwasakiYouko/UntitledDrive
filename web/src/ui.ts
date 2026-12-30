@@ -295,15 +295,17 @@ export const btn=(label:string,action:Action,cls='',tooltip='')=>{
   busy=true
   const wasFocused=document.activeElement===b
   lastActivatedBtn=b;lastActivatedAt=Date.now()
+  let disabledByBtn=false
   try{
    const res=action()
    if(res&&(typeof res==='object'||typeof res==='function')&&typeof (res as PromiseLike<unknown>).then==='function'){
     b.disabled=true
+    disabledByBtn=true
     await res
    }
   }catch(e){fail(e)}finally{
    busy=false
-   b.disabled=false
+   if(disabledByBtn)b.disabled=false
    if(lastActivatedBtn===b)lastActivatedBtn=null
    const openDialogs=document.querySelectorAll('dialog[open]')
    const topDialog=openDialogs[openDialogs.length-1]||null

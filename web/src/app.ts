@@ -459,6 +459,10 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
        })
        return
       }
+      if(isModuleExecError(e)){
+       showChunkLoadNotice(message(e),{signal,focusRetry:retryCreate})
+       return
+      }
       fail(e)
      })
     }
@@ -472,6 +476,10 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
      focusRetry:fromRetry,
      onRetry:()=>{if(canOpen())openUploadMenu(true)}
     })
+    return
+   }
+   if(isModuleExecError(e)){
+    showChunkLoadNotice(message(e),{signal,focusRetry:fromRetry})
     return
    }
    fail(e)
@@ -719,7 +727,7 @@ export function mount(root:HTMLElement){
   const parts=s.split('|')
   return parts.length===3?parts[l==='en'?1:l==='ja'?2:0]:s
  }
- const renderAboutChunkFallback=()=>{
+ const renderAboutChunkFallback=(execErr=false)=>{
   const L=(s:string)=>pickPageLang(readLang,s)
   const pUrl='https://github.com/IwasakiYouko/UntitledDrive'
   const repoA=h('a','',pUrl)
@@ -730,7 +738,9 @@ export function mount(root:HTMLElement){
   const knownSiteName=typeof state.site?.siteName==='string'?state.site.siteName.trim():''
   const sec=h('section','stack legalBox',
    h('h1','',L(pages.about)),
-   h('p','muted wrap',L('页面组件暂未加载，以下显示基础软件信息；完整内置说明与离线许可原文将在恢复连接并重试后展示。|The page component could not be loaded yet; basic software details are shown below. Full built-in notices and offline license texts will appear after reconnecting and retrying.|ページコンポーネントを読み込めなかったため基本情報のみ表示しています。接続回復後に再試行すると組み込み案内とオフラインライセンス原文が表示されます。')),
+   h('p','muted wrap',L(execErr
+    ?'页面组件初始化失败，以下显示基础软件信息；请刷新页面以恢复完整内置说明与离线许可原文。|The page component failed to initialize; basic software details are shown below. Refresh the page to restore full built-in notices and offline license texts.|ページコンポーネントの初期化に失敗したため基本情報のみ表示しています。ページを再読み込みして組み込み案内とオフラインライセンス原文を表示してください。'
+    :'页面组件暂未加载，以下显示基础软件信息；完整内置说明与离线许可原文将在恢复连接并重试后展示。|The page component could not be loaded yet; basic software details are shown below. Full built-in notices and offline license texts will appear after reconnecting and retrying.|ページコンポーネントを読み込めなかったため基本情報のみ表示しています。接続回復後に再試行すると組み込み案内とオフラインライセンス原文が表示されます。')),
    h('ul','stack',
     h('li','',L('站点名称：|Site name: |サイト名：'),knownSiteName
      ?h('strong','',knownSiteName)
@@ -763,7 +773,7 @@ export function mount(root:HTMLElement){
    fallbackHeading,
    errEl,
    row(refreshBtn,retryBtn),
-   page==='about'?renderAboutChunkFallback():null
+   page==='about'?renderAboutChunkFallback(!canRetry):null
   ]
   text.replaceChildren(...kids.filter((x):x is Node|string=>!!x))
   const focusEl=retryBtn||refreshBtn
