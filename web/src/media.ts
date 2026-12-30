@@ -1243,10 +1243,11 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       })
       player.addEventListener('ended',onTrackEnded)
      }
+     const currentPlayOrder=():AudioPlayOrder=>playOrder
      const pickStepCandidate=(dir:-1|1):Entry|null=>{
       if(songs.length<=1)return null
       const idx=Math.max(0,songs.indexOf(cur))
-      if(playOrder==='shuffle'){
+      if(currentPlayOrder()==='shuffle'){
        if(shuffleOrder.length!==songs.length)rebuildShuffle(idx)
        let pos=shuffleOrder.indexOf(idx)
        if(pos<0){rebuildShuffle(idx);pos=0}
@@ -1259,9 +1260,9 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       if(mediaCleaned||!canNavigateTracks())return
       const myStep=++stepGen
       const startCur=cur
-      const staleStep=():boolean=>mediaCleaned||myStep!==stepGen||cur!==startCur||(fromEnded&&(!player.ended||playOrder==='loop-one'))
+      const staleStep=():boolean=>mediaCleaned||myStep!==stepGen||cur!==startCur||(fromEnded&&(!player.ended||currentPlayOrder()==='loop-one'))
       const curIdx=Math.max(0,songs.indexOf(cur))
-      if(playOrder==='shuffle'){
+      if(currentPlayOrder()==='shuffle'){
        if(shuffleOrder.length!==songs.length)rebuildShuffle(curIdx)
        let pos=shuffleOrder.indexOf(curIdx)
        if(pos<0){rebuildShuffle(curIdx);pos=0}
@@ -1291,7 +1292,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        if(hasMoreTracks()){
         const r=await fetchMoreTracks(true)
         if(staleStep()||r.failed)return
-        if(playOrder==='shuffle'){
+        if(currentPlayOrder()==='shuffle'){
          const nextTrack=pickStepCandidate(dir)
          if(nextTrack){mountTrack(nextTrack,announceChange);return}
         }
