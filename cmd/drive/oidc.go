@@ -9,10 +9,21 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
+
+type oidcClaimsResult struct {
+	Subject       string
+	Nickname      string
+	Email         string
+	EmailVerified bool
+	TenantID      string
+}
+
+var msTenantPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
 func protocol() string {
 	if os.Getenv("DRIVE_OIDC") == "1" {
@@ -44,6 +55,30 @@ func (c *request) discovery(base string) M {
 	m := c.metadata(base+"/.well-known/openid-configuration", false)
 	if m.s("issuer") != base {
 		deny()
+	}
+	for _, k := range []string{"authorization_endpoint", "token_endpoint", "jwks_uri"} {
+		u, e := url.Parse(m.s(k))
+		if e != nil || u.User != nil || u.Scheme+"://"+u.Host != base || u.RawQuery != "" || u.Fragment != "" {
+			deny()
+		}
+	}
+	return m
+}
+func (c *request) discoveryMicrosoft(base string) M {
+	m := c.metadata(base+"/.well-known/openid-configuration", false)
+	iss := m.s("issuer")
+	if iss == "" {
+		deny()
+	}
+	if iss != base {
+		if strings.Count(iss, "{tenantid}") != 1 {
+			deny()
+		}
+		probe := strings.Replace(iss, "{tenantid}", "tenant", 1)
+		u, e := url.Parse(probe)
+		if e != nil || u.User != nil || u.Scheme+"://"+u.Host != base || u.RawQuery != "" || u.Fragment != "" {
+			deny()
+		}
 	}
 	for _, k := range []string{"authorization_endpoint", "token_endpoint", "jwks_uri"} {
 		u, e := url.Parse(m.s(k))
@@ -105,7 +140,7 @@ func (c *request) verifiedClaims(token, jwks string) M {
 	}
 	return jwtPart(parts[1])
 }
-func (c *request) oidcIdentity(token, issuer, client, nonce, jwks string) (string, string) {
+func (c *request) verifyOIDCClaims(token, expectedIssuer, client, nonce, jwks string, microsoft bool, pinnedTenant string) oidcClaimsResult {
 	claims := c.verifiedClaims(token, jwks)
 	now := time.Now().Unix()
 	aud := claims["aud"] == client
@@ -116,18 +151,58 @@ func (c *request) oidcIdentity(token, issuer, client, nonce, jwks string) (strin
 			}
 		}
 	}
-	sub, ok := claims["sub"].(string)
-	if !ok || sub == "" || !aud || claims.has("azp") && claims["azp"] != client || claims["iss"] != issuer || claims["nonce"] != nonce || claims.n("exp") <= now || claims.n("iat") < now-300 || claims.n("iat") > now+300 || claims.n("nbf") > now+300 {
+	if !aud || claims.has("azp") && claims["azp"] != client || claims["nonce"] != nonce || claims.n("exp") <= now || claims.n("iat") < now-300 || claims.n("iat") > now+300 || claims.n("nbf") > now+300 {
 		deny()
 	}
-	nick := ""
-	for _, k := range []string{"name", "preferred_username", "nickname"} {
+	var res oidcClaimsResult
+	if microsoft {
+		tid := strings.TrimSpace(claims.s("tid"))
+		oid := strings.TrimSpace(claims.s("oid"))
+		if !msTenantPattern.MatchString(tid) || oid == "" {
+			deny()
+		}
+		if pinnedTenant != "" && !strings.EqualFold(pinnedTenant, "common") && !strings.EqualFold(pinnedTenant, "organizations") && !strings.EqualFold(pinnedTenant, "consumers") {
+			if !strings.EqualFold(tid, pinnedTenant) {
+				deny()
+			}
+		}
+		issWant := expectedIssuer
+		if strings.Contains(issWant, "{tenantid}") {
+			issWant = strings.Replace(issWant, "{tenantid}", tid, 1)
+		}
+		if claims["iss"] != issWant {
+			deny()
+		}
+		res.Subject = "ms:" + tid + ":" + oid
+		res.TenantID = tid
+		em := strings.ToLower(strings.TrimSpace(claims.s("email")))
+		if em != "" && validEmailFormat(em) && (claims.b("email_verified") || claims.b("xms_edov")) {
+			res.Email = em
+			res.EmailVerified = true
+		}
+	} else {
+		sub, ok := claims["sub"].(string)
+		if !ok || sub == "" || claims["iss"] != expectedIssuer {
+			deny()
+		}
+		res.Subject = sub
+		em := strings.ToLower(strings.TrimSpace(claims.s("email")))
+		if em != "" && validEmailFormat(em) && claims.b("email_verified") {
+			res.Email = em
+			res.EmailVerified = true
+		}
+	}
+	for _, k := range []string{"name", "preferred_username", "nickname", "given_name"} {
 		if s := strings.TrimSpace(claims.s(k)); s != "" {
-			nick = s
+			res.Nickname = s
 			break
 		}
 	}
-	return sub, nick
+	return res
+}
+func (c *request) oidcIdentity(token, issuer, client, nonce, jwks string) (string, string) {
+	res := c.verifyOIDCClaims(token, issuer, client, nonce, jwks, false, "")
+	return res.Subject, res.Nickname
 }
 func (c *request) oidcSubject(token, issuer, client, nonce, jwks string) string {
 	sub, _ := c.oidcIdentity(token, issuer, client, nonce, jwks)

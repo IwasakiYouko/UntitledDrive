@@ -41,8 +41,16 @@ func provider() (base, client string) {
 	}
 	return
 }
+// Test-only transport hook for ephemeral loopback HTTPS certificates in synthetic tests.
+// Production always uses a fresh standard http.Transport with system TLS verification.
+var oauthTransportFunc func() *http.Transport
+
 func exchangeBytes(r *http.Request) []byte {
-	client := http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	transport := &http.Transport{DisableKeepAlives: true}
+	if oauthTransportFunc != nil {
+		transport = oauthTransportFunc()
+	}
+	client := http.Client{Timeout: 5 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, e := client.Do(r)
 	if e != nil {
 		fail(503, "provider", "授权服务不可用")
@@ -103,9 +111,6 @@ func (c *request) oauth(p []string) any {
 	if p[0] == "auth" && p[1] == "complete" && p[2] == "" && c.method == "POST" {
 		return c.oauthComplete()
 	}
-	if !c.settings("providers").b("enabled") {
-		unavailable()
-	}
 	if v, ok := vendors[p[1]]; ok {
 		return c.vendorOAuth(p[1], p[2], v)
 	}
@@ -123,6 +128,9 @@ func (c *request) oauth(p []string) any {
 	}
 	key := digest(protocol() + "#" + base + "#" + client)
 	if c.method == "POST" && p[2] == "start" {
+		if !isProviderEffectivelyEnabled(protocol(), c.settings("providers")) {
+			unavailable()
+		}
 		bind := ""
 		inviteTok := strings.TrimSpace(c.data.s("invite"))
 		if c.data.b("bind") {
@@ -142,7 +150,7 @@ func (c *request) oauth(p []string) any {
 		c.set("oauth", state, 300)
 		query := url.Values{"response_type": {"code"}, "client_id": {client}, "redirect_uri": {callback}, "state": {state}, "code_challenge": {codec.EncodeToString(proof[:])}, "code_challenge_method": {"S256"}}
 		if metadata != nil {
-			query.Set("scope", "openid")
+			query.Set("scope", "openid profile email")
 			query.Set("nonce", digest(verifier))
 		}
 		return M{"url": authURL + "?" + query.Encode()}
@@ -156,15 +164,18 @@ func (c *request) oauth(p []string) any {
 	}
 	x := require(c.one("delete from challenges where digest=$1 and purpose='oauth2' and expires>now() returning subject,payload", digest(state)))
 	payload := unseal(x.s("payload"))
-	var verifier, inviteTok, retTo string
+	var verifier, inviteTok, retTo, mode, cfgDigest string
 	if strings.HasPrefix(payload, "{") {
 		pm, ok := decode([]byte(payload)).(map[string]any)
 		if !ok || M(pm).s("key") != key || M(pm).s("verifier") == "" {
 			deny()
 		}
-		verifier = M(pm).s("verifier")
-		inviteTok = M(pm).s("invite")
-		retTo = sanitizeInternalReturnPath(M(pm).s("returnTo"), false)
+		m := M(pm)
+		verifier = m.s("verifier")
+		inviteTok = m.s("invite")
+		retTo = sanitizeInternalReturnPath(m.s("returnTo"), false)
+		mode = m.s("mode")
+		cfgDigest = m.s("configDigest")
 	} else {
 		if !strings.HasPrefix(payload, key) {
 			deny()
@@ -172,10 +183,19 @@ func (c *request) oauth(p []string) any {
 		verifier = strings.TrimPrefix(payload, key)
 	}
 	bind := x.s("subject")
-	if bind != "" && (bind != c.sid || c.role != "user") {
-		deny()
-	}
 	c.set("oauth", "", -1)
+	if mode == "test" {
+		if bind != "test:"+c.sid || c.role != "superadmin" {
+			deny()
+		}
+	} else {
+		if !isProviderEffectivelyEnabled(protocol(), c.settings("providers")) {
+			unavailable()
+		}
+		if bind != "" && (bind != c.sid || c.role != "user") {
+			deny()
+		}
+	}
 	form := url.Values{"grant_type": {"authorization_code"}, "client_id": {client}, "code": {c.q("code")}, "redirect_uri": {callback}, "code_verifier": {verifier}}
 	req, e := http.NewRequestWithContext(c.r.Context(), "POST", tokenURL, strings.NewReader(form.Encode()))
 	must(e)
@@ -184,9 +204,14 @@ func (c *request) oauth(p []string) any {
 		req.SetBasicAuth(client, secret)
 	}
 	result := exchange(req)
-	var subject, nickname string
+	var ext externalIdentity
+	ext.Label = protocol()
 	if metadata != nil {
-		subject, nickname = c.oidcIdentity(result.s("id_token"), base, client, digest(verifier), metadata.s("jwks_uri"))
+		res := c.verifyOIDCClaims(result.s("id_token"), base, client, digest(verifier), metadata.s("jwks_uri"), false, "")
+		ext.Subject = res.Subject
+		ext.Nickname = res.Nickname
+		ext.Email = res.Email
+		ext.EmailVerified = res.EmailVerified
 	} else {
 		access, ok := result["access_token"].(string)
 		if !ok || access == "" || !strings.EqualFold(result.s("token_type"), "bearer") {
@@ -196,18 +221,32 @@ func (c *request) oauth(p []string) any {
 		must(e)
 		req.Header.Set("Authorization", "Bearer "+access)
 		info := exchange(req)
-		subject, ok = info[fallback(os.Getenv("DRIVE_OAUTH_SUB"), "sub")].(string)
+		subject, ok := info[fallback(os.Getenv("DRIVE_OAUTH_SUB"), "sub")].(string)
 		if !ok || subject == "" {
 			deny()
 		}
+		ext.Subject = subject
 		for _, k := range []string{"name", "preferred_username", "nickname", "login"} {
 			if s := strings.TrimSpace(info.s(k)); s != "" {
-				nickname = s
+				ext.Nickname = s
 				break
 			}
 		}
+		em := strings.ToLower(strings.TrimSpace(info.s("email")))
+		if em != "" && validEmailFormat(em) && info.b("email_verified") {
+			ext.Email = em
+			ext.EmailVerified = true
+		}
 	}
-	out := c.identity(protocol(), digest(key+subject), bind, inviteTok, nickname)
+	if mode == "test" {
+		return c.completeProviderTestLogin(protocol(), key, cfgDigest, ext)
+	}
+	if domains := providerEmailDomainWhitelist(protocol(), c.settings("providers")); len(domains) > 0 {
+		if !ext.EmailVerified || !emailMatchesProviderDomains(ext.Email, domains) {
+			fail(403, "email_domain_not_allowed", "该快捷登录账号的已验证邮箱不在本站允许的域名范围内")
+		}
+	}
+	out := c.identityWithProvider(protocol(), ext.Label, digest(key+ext.Subject), bind, inviteTok, ext.Nickname)
 	if retTo != "" {
 		if om, ok := out.(M); ok && !om.b("oauthRegister") && om.s("provider") == "" {
 			om["returnTo"] = retTo
@@ -304,11 +343,16 @@ func (c *request) oauthUpcomingTerms() M {
 }
 
 func (c *request) oauthPending() any {
-	if !c.settings("providers").b("enabled") {
+	provCfg := c.settings("providers")
+	if !provCfg.b("enabled") {
 		unavailable()
 	}
 	_, ticket := c.decodeOAuthPendingTicket()
 	label := ticket.s("provider")
+	provKey := fallback(ticket.s("providerKey"), label)
+	if !isProviderEffectivelyEnabled(provKey, provCfg) {
+		unavailable()
+	}
 	sub := ticket.s("sub")
 	inviteTok := ticket.s("invite")
 	nick := sanitizeOAuthNickname(ticket.s("nickname"))
@@ -324,7 +368,7 @@ func (c *request) oauthPending() any {
 		if _, _, ok := c.peekInvite(inviteTok); !ok {
 			fail(404, "not_found", "邀请链接无效或已过期")
 		}
-	} else if !a.b("registration") || !a.b("oauthAutoRegister") {
+	} else if !a.b("registration") || !a.b("oauthAutoRegister") || !isProviderAutoRegisterAllowed(provKey, provCfg) {
 		fail(403, "unbound", "这个第三方账号还没有绑定到本站账号。已有账号请先登录并在个人设置中绑定；没有账号请使用邀请链接")
 	}
 	c.ensureDuePagesActivated(false)
@@ -354,12 +398,17 @@ func (c *request) oauthCancelPending() any {
 }
 
 func (c *request) oauthComplete() any {
-	if !c.settings("providers").b("enabled") {
+	provCfgPre := c.settings("providers")
+	if !provCfgPre.b("enabled") {
 		unavailable()
 	}
 	m := c.data
 	regTok, ticket := c.decodeOAuthPendingTicket()
 	label := ticket.s("provider")
+	provKey := fallback(ticket.s("providerKey"), label)
+	if !isProviderEffectivelyEnabled(provKey, provCfgPre) {
+		unavailable()
+	}
 	sub := ticket.s("sub")
 	inviteTok := ticket.s("invite")
 	nick := sanitizeOAuthNickname(ticket.s("nickname"))
@@ -378,7 +427,7 @@ func (c *request) oauthComplete() any {
 	submittedTermsVer, hasSubmittedTermsVer := parseSubmittedTermsVersion(m)
 	if m.s("nonce") == "" {
 		aPre := c.settings("auth")
-		if inviteTok == "" && (!aPre.b("registration") || !aPre.b("oauthAutoRegister")) {
+		if inviteTok == "" && (!aPre.b("registration") || !aPre.b("oauthAutoRegister") || !isProviderAutoRegisterAllowed(provKey, provCfgPre)) {
 			fail(403, "unbound", "这个第三方账号还没有绑定到本站账号。已有账号请先登录并在个人设置中绑定；没有账号请使用邀请链接")
 		}
 		curVer, curEff := c.pendingEffectiveTermsInfo()
@@ -387,7 +436,8 @@ func (c *request) oauthComplete() any {
 		}
 	}
 	c.proof("register")
-	if !c.settings("providers").b("enabled") {
+	provCfg := c.settings("providers")
+	if !isProviderEffectivelyEnabled(provKey, provCfg) {
 		unavailable()
 	}
 	// Inside the write-locked commit transaction, first guard against concurrent completion/binding
@@ -413,7 +463,7 @@ func (c *request) oauthComplete() any {
 			fail(404, "not_found", "邀请链接无效或已过期")
 		}
 	} else {
-		if !a.b("registration") || !a.b("oauthAutoRegister") {
+		if !a.b("registration") || !a.b("oauthAutoRegister") || !isProviderAutoRegisterAllowed(provKey, provCfg) {
 			fail(403, "unbound", "这个第三方账号还没有绑定到本站账号。已有账号请先登录并在个人设置中绑定；没有账号请使用邀请链接")
 		}
 		if a.b("approval") {
@@ -480,6 +530,10 @@ func (c *request) oauthComplete() any {
 }
 
 func (c *request) identity(label, sub, bind, inviteTok, nickname string) any {
+	return c.identityWithProvider(label, label, sub, bind, inviteTok, nickname)
+}
+
+func (c *request) identityWithProvider(providerKey, label, sub, bind, inviteTok, nickname string) any {
 	if bind != "" {
 		c.recent()
 		if existing := c.one("select uid from identities where provider=$2 and subject=$1", sub, label); existing != nil {
@@ -508,16 +562,17 @@ func (c *request) identity(label, sub, bind, inviteTok, nickname string) any {
 	}
 	invited := inviteTok != ""
 	a := c.settings("auth")
+	provCfg := c.settings("providers")
 	if invited {
 		if _, _, ok := c.peekInvite(inviteTok); !ok {
 			fail(404, "not_found", "邀请链接无效或已过期")
 		}
-	} else if !a.b("registration") || !a.b("oauthAutoRegister") {
+	} else if !a.b("registration") || !a.b("oauthAutoRegister") || !isProviderAutoRegisterAllowed(providerKey, provCfg) {
 		fail(403, "unbound", "这个第三方账号还没有绑定到本站账号。已有账号请先登录并在个人设置中绑定；没有账号请使用邀请链接")
 	}
 	cleanNick := sanitizeOAuthNickname(nickname)
 	regTok := id()
-	regPayload := seal(jsonStr(M{"provider": label, "sub": sub, "nickname": cleanNick, "invite": inviteTok}))
+	regPayload := seal(jsonStr(M{"provider": label, "providerKey": providerKey, "sub": sub, "nickname": cleanNick, "invite": inviteTok}))
 	c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'oauth-register',$2,$3,now()+interval '10 minutes')", digest(regTok), label+":"+sub, regPayload)
 	c.set("oauth_reg", regTok, 600)
 	c.ensureDuePagesActivated(false)

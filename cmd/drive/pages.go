@@ -5,7 +5,6 @@ import (
 	_ "embed"
 	"fmt"
 	"net/http"
-	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -689,17 +688,7 @@ func resolveLocalizedPage(titles, bodies M, legacyTitle, legacyBody, reqLang, si
 }
 
 func (c *request) privacyServices() M {
-	oauthProviders := []string{}
-	if c.settings("providers").b("enabled") {
-		if os.Getenv("DRIVE_OAUTH_BASE") != "" {
-			oauthProviders = append(oauthProviders, protocol())
-		}
-		for _, k := range []string{"wechat", "wechat-in", "qq", "alipay", "apple"} {
-			if _, ok := vendors[k]; ok {
-				oauthProviders = append(oauthProviders, k)
-			}
-		}
-	}
+	oauthProviders := enabledProviderIDsForPrivacy(c.settings("providers"))
 	captchaSet := map[string]bool{}
 	if routes, ok := c.settings("captcha")["routes"].(map[string]any); ok {
 		for _, raw := range routes {

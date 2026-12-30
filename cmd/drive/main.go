@@ -15,6 +15,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -588,7 +589,9 @@ func serve(w http.ResponseWriter, r *http.Request) {
 	if c.status == http.StatusOK && strings.HasPrefix(c.path, "/auth/") && strings.HasSuffix(c.path, "/callback") && strings.Contains(r.Header.Get("Accept"), "text/html") {
 		target := "/#/files"
 		if data, ok := result.(M); ok {
-			if data.b("oauthRegister") {
+			if data.b("testLogin") {
+				target = "/#/admin/providers?tested=" + url.QueryEscape(data.s("provider"))
+			} else if data.b("oauthRegister") {
 				target = "/#/oauth-welcome"
 			} else if data.s("provider") != "" {
 				target = "/#/settings"

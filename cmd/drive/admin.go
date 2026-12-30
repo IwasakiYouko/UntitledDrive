@@ -149,6 +149,12 @@ func (c *request) admin(p []string) any {
 			return M{"ok": c.verifyCaptcha(key, "test", m.s("token"), v)}
 		}
 		bad()
+	case "providers":
+		c.super()
+		if c.method == "POST" && key != "" && op == "test" && p[3] == "start" {
+			return c.startProviderTestLogin(key)
+		}
+		bad()
 	case "permissions":
 		return c.rules("")
 	case "users":
@@ -232,13 +238,29 @@ func (c *request) admin(p []string) any {
 			}
 			if key == "providers" {
 				authCfg := c.settings("auth")
-				provEnabled := c.settings("providers").b("enabled")
-				result["providerCatalog"] = providerCatalog(provEnabled)
+				provCfg := c.settings("providers")
+				_, hasPerProvider := providerItemsMap(provCfg)
+				cat := providerCatalogWithSettings(provCfg, c.loadProviderTestRecords())
+				anyAllowReg := false
+				if provCfg.b("enabled") {
+					if !hasPerProvider {
+						anyAllowReg = true
+					} else {
+						for _, item := range cat {
+							if item.b("enabled") && item.b("allowRegister") {
+								anyAllowReg = true
+								break
+							}
+						}
+					}
+				}
+				result["providerCatalog"] = cat
+				result["perProviderMode"] = hasPerProvider
 				result["loopbackOnly"] = true
 				result["externalApproved"] = false
 				result["publicRegistration"] = authCfg.b("registration")
 				result["oauthAutoRegister"] = authCfg.b("oauthAutoRegister")
-				result["effectivePublicAutoRegister"] = provEnabled && authCfg.b("registration") && authCfg.b("oauthAutoRegister")
+				result["effectivePublicAutoRegister"] = provCfg.b("enabled") && authCfg.b("registration") && authCfg.b("oauthAutoRegister") && anyAllowReg
 			}
 			if key == "smtp" {
 				result["smtpStatus"] = c.smtpStatusPayload()
@@ -844,12 +866,7 @@ func (c *request) validateSettings(section string, v M, existing M) M {
 			unavailable()
 		}
 	case "providers":
-		if v.b("enabled") {
-			if len(vendors) == 0 {
-				provider()
-			}
-		}
-		v = M{"enabled": v.b("enabled")}
+		v = c.validateProviderSettings(v, oldVals)
 	case "media", "access", "backup", "audit":
 		c.super()
 	case "smtp":
@@ -935,15 +952,36 @@ func detectLoweredProtections(section string, oldVals, newVals M) []string {
 		if oldVals.n("versionDays") > 0 && newVals.n("versionDays") < oldVals.n("versionDays") {
 			warns = append(warns, fmt.Sprintf("文件历史版本按天保留期限已从 %d 天缩短为 %d 天", oldVals.n("versionDays"), newVals.n("versionDays")))
 		}
+	case "providers":
+		oldItems, _ := providerItemsMap(oldVals)
+		newItems, hasNew := providerItemsMap(newVals)
+		if hasNew {
+			for _, sp := range allProviderSpecs() {
+				ni := newItems[sp.ID]
+				oi := oldItems[sp.ID]
+				if ni != nil && ni.b("allowRegister") && (oi == nil || !oi.b("allowRegister")) {
+					warns = append(warns, fmt.Sprintf("已为快捷登录渠道「%s」开启「允许公开注册」（仍须与公开注册及第三方首次登录自动建号同时开启方生效）", sp.Name))
+				}
+			}
+		}
 	}
 	return warns
 }
 func (c *request) save(section string, v M, version int64) M {
 	oldVals := c.settings(section)
+	revokePerProvider := section == "providers" && v.b("revokeSessions")
 	v = c.validateSettings(section, v, oldVals)
-	if section == "providers" && !v.b("enabled") {
-		c.rows("delete from sessions where method not in ('password','email','totp');delete from challenges where (purpose='totp' and split_part(payload,'|',1) not in ('password','email','')) or purpose='oauth-register'")
-		c.queueEvictNonLocalSessions("session_revoked")
+	if section == "providers" {
+		if !v.b("enabled") {
+			c.rows("delete from sessions where method not in ('password','email','totp');delete from challenges where (purpose='totp' and split_part(payload,'|',1) not in ('password','email','')) or purpose='oauth-register'")
+			c.queueEvictNonLocalSessions("session_revoked")
+		} else if revokePerProvider {
+			for _, sp := range allProviderSpecs() {
+				if isProviderEffectivelyEnabled(sp.ID, oldVals) && !isProviderEffectivelyEnabled(sp.ID, v) {
+					c.detachProviderSessions(sp.ID, v)
+				}
+			}
+		}
 	}
 	if c.one("insert into history(section,actor,version,vals,after_vals,ip) select section,$2,version,vals,$4::jsonb,$5 from settings where section=$1 and version=$3 returning id", section, c.uid, version, jsonStr(v), c.auditIP()) == nil {
 		conflict()

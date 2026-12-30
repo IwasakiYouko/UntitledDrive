@@ -1266,17 +1266,16 @@ func (c *request) auth() any {
 		c.ensureDuePagesActivated(false)
 		site["installed"] = c.one("select id from users limit 1") != nil
 		site["registration"] = a.b("registration")
-		site["oauthAutoRegister"] = a.b("registration") && a.b("oauthAutoRegister")
+		provCfg := c.settings("providers")
+		siteProviders := providerOptionsWithSettings(c.r.UserAgent(), provCfg)
+		site["oauthAutoRegister"] = a.b("registration") && a.b("oauthAutoRegister") && anyProviderAllowsPublicRegister(provCfg, siteProviders)
 		if a.b("registration") {
 			site["registrationApproval"] = a.b("approval")
 			if doms := extractAllowedEmailDomains(a); len(doms) > 0 {
 				site["registrationEmailDomains"] = doms
 			}
 		}
-		site["providers"] = []M{}
-		if c.settings("providers").b("enabled") {
-			site["providers"] = providerOptions(c.r.UserAgent())
-		}
+		site["providers"] = siteProviders
 		smtpOn := c.settings("smtp").b("enabled")
 		site["emailLogin"] = a.b("emailLogin") && smtpOn
 		site["emailReset"] = smtpOn && authEmailResetEnabled(a)
