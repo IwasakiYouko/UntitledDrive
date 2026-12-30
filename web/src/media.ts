@@ -2194,31 +2194,135 @@ function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
   excl?.el
  ))
 }
-function openLinkVisitsModal(linkId:string){
- const key='/links/'+id(linkId),area=div(),geoStatusBox=div()
+function openLinkVisitsModal(linkId:string,opts?:{label?:string;signal?:AbortSignal}){
+ const parentSignal=opts?.signal
+ if(parentSignal?.aborted)return
+ const cleanId=String(linkId||'').trim()
+ if(!cleanId)return
+ for(const prev of Array.from(document.querySelectorAll<HTMLDialogElement>('dialog.linkVisitsDlg[open]'))){
+  prev.dataset.customFocus='1'
+  prev.close()
+ }
+ const key='/links/'+id(cleanId),area=div(),geoStatusBox=div()
+ const scopeLabel=String(opts?.label||'').trim()
+ const scopeNote=h('p','muted wrap',scopeLabel
+  ?`${t('当前分享|Current share|対象の共有')}：${scopeLabel} (${cleanId})`
+  :`${t('当前分享编号|Current share ID|対象の共有ID')}：${cleanId}`)
+ let closed=false
+ let listSeq=0
+ let listCtrl:AbortController|null=null
+ let exportSeq=0
+ let exportCtrl:AbortController|null=null
+ let exporting=false
+ let dlg:HTMLDialogElement|null=null
+ const isDead=()=>closed||Boolean(parentSignal?.aborted)||!dlg?.open
+ const abortExport=()=>{
+  exportSeq++
+  exportCtrl?.abort()
+  exportCtrl=null
+  exporting=false
+  exportBtn.disabled=false
+  exportBtn.removeAttribute('aria-busy')
+ }
+ const abortList=()=>{
+  listSeq++
+  listCtrl?.abort()
+  listCtrl=null
+ }
  const exportBtn=btn('导出 CSV|Export CSV|CSV出力',async()=>{
-  const data=await response(key+'/visits/export')
-  if(!data.headers.get('content-type')?.includes('text/csv'))throw Error(t('未收到导出文件|No export file|出力できません'))
-  const a=h('a');a.href=URL.createObjectURL(await data.blob());a.download='link-visits.csv'
-  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)
+  if(isDead()||exporting)return
+  abortExport()
+  const mySeq=++exportSeq
+  const ctrl=new AbortController()
+  exportCtrl=ctrl
+  exporting=true
+  exportBtn.disabled=true
+  exportBtn.setAttribute('aria-busy','true')
+  try{
+   const data=await response(key+'/visits/export','GET',undefined,{},ctrl.signal)
+   if(isDead()||ctrl.signal.aborted||mySeq!==exportSeq)return
+   const mediaType=(data.headers.get('content-type')||'').split(';')[0].trim().toLowerCase()
+   if(data.status!==200||mediaType!=='text/csv'){
+    throw Error(t('未收到有效的 CSV 导出文件，未保存响应内容。|Did not receive a valid CSV export file; response was not saved.|有効なCSVファイルを受信できなかったため保存しませんでした。'))
+   }
+   const blob=await data.blob()
+   if(isDead()||ctrl.signal.aborted||mySeq!==exportSeq)return
+   if(blob.size===0){
+    throw Error(t('收到的 CSV 导出内容为空，未保存文件，请重试。|Received an empty CSV export; nothing was saved. Please retry.|受信したCSVデータが空のため保存しませんでした。再試行してください。'))
+   }
+   const url=URL.createObjectURL(blob)
+   const a=h('a');a.href=url;a.download='link-visits.csv';a.rel='noopener';a.style.display='none'
+   document.body.append(a)
+   a.click()
+   a.remove()
+   setTimeout(()=>URL.revokeObjectURL(url),30000)
+   toast(t('该分享的访问记录 CSV 已导出（最多 10,000 条）|Share visit CSV exported (up to 10,000 rows)|この共有のアクセス記録 CSV を出力しました（最大 10,000 件）'))
+  }catch(e){
+   if(isDead()||ctrl.signal.aborted||mySeq!==exportSeq)return
+   throw e
+  }finally{
+   if(exportCtrl===ctrl){
+    exportCtrl=null
+    exporting=false
+    exportBtn.disabled=false
+    exportBtn.removeAttribute('aria-busy')
+   }
+  }
  },'outline')
- const refreshVisits=()=>void load(area,async()=>{
-  const r=await api(key+'/visits')
-  const geoAvail=Boolean(r?.geoStatus?.available===true)
-  geoStatusBox.replaceChildren(
-   geoAvail
-    ?h('span','stateTag poolTag','✓ '+t('已接入离线地区库|Offline GeoIP active|オフライン地域DB有効'))
-    :h('span','stateTag unknown poolTag','? '+t('离线地区库：未配置（如实显示未知）|Offline region lookup: not configured (shown as Unknown)|オフライン地域DB：未設定（不明表示）'))
-  )
-  const a:Data[]=Array.isArray(r?.items)?r.items:[]
-  return a.length?a.map(v=>card(facts(v))):[hint(empty)]
- })
- modal('访问记录|Visits|アクセス履歴',
+ const refreshVisits=()=>{
+  if(isDead())return
+  const mySeq=++listSeq
+  listCtrl?.abort()
+  const ctrl=new AbortController()
+  listCtrl=ctrl
+  geoStatusBox.replaceChildren()
+  void load(area,async()=>{
+   if(isDead()||ctrl.signal.aborted||mySeq!==listSeq)return []
+   const r:unknown=await api(key+'/visits','GET',undefined,ctrl.signal)
+   if(isDead()||ctrl.signal.aborted||mySeq!==listSeq)return []
+   if(!r||typeof r!=='object'||Array.isArray(r)||!Array.isArray((r as Data).items)){
+    throw Error(t('访问记录返回格式异常，请稍后重试。|Invalid visit records response. Please retry.|アクセス記録の応答形式が不正です。再試行してください。'))
+   }
+   const payload=r as Data
+   const rawItems:unknown[]=payload.items
+   if(rawItems.some(v=>!v||typeof v!=='object'||Array.isArray(v))){
+    throw Error(t('访问记录返回格式异常，请稍后重试。|Invalid visit records response. Please retry.|アクセス記録の応答形式が不正です。再試行してください。'))
+   }
+   const geoObj=payload.geoStatus&&typeof payload.geoStatus==='object'&&!Array.isArray(payload.geoStatus)?payload.geoStatus as Data:null
+   const geoValid=Boolean(geoObj&&typeof geoObj.available==='boolean')
+   geoStatusBox.replaceChildren(
+    !geoValid
+     ?h('span','stateTag unknown poolTag','? '+t('地区库状态未知|Region DB status unknown|地域DB状態不明'))
+     :geoObj!.available===true
+      ?h('span','stateTag poolTag','✓ '+t('已接入离线地区库|Offline GeoIP active|オフライン地域DB有効'))
+      :h('span','stateTag unknown poolTag','? '+t('离线地区库：未配置（如实显示未知）|Offline region lookup: not configured (shown as Unknown)|オフライン地域DB：未設定（不明表示）'))
+   )
+   const a=rawItems as Data[]
+   return a.length?a.map(v=>card(facts(v))):[hint(empty)]
+  },ctrl.signal)
+ }
+ dlg=modal('访问记录|Visits|アクセス履歴',
+  scopeNote,
   geoStatusBox,
   hint('显示最近最多 200 条记录，CSV 导出支持最多 10,000 条并与界面字段一致（按站点隐私设置保留及截断 IP；站点未配置离线地区库，地区均如实显示为「未知」，绝不联网查询外部定位服务）。|Shows up to 200 latest visits; CSV export includes up to 10,000 rows matching these fields (subject to site retention and IP truncation; offline region lookup is not configured, so region is shown as Unknown without external lookups).|最新200件を表示します。CSV出力は最大1万件で同一項目を出力します（保持期間・IP短縮に準拠。オフライン地域DB未設定のため外部参照せず地域は「不明」と表示されます）。'),
   row(btn('刷新|Refresh|更新',refreshVisits,'outline'),exportBtn),
   area
  )
+ dlg.classList.add('linkVisitsDlg')
+ dlg.append(row(btn(closeText,()=>dlg?.close(),'end outline')))
+ const onParentAbort=()=>{
+  closed=true
+  abortList()
+  abortExport()
+  if(dlg?.open)dlg.close()
+ }
+ parentSignal?.addEventListener('abort',onParentAbort,{once:true})
+ dlg.addEventListener('close',()=>{
+  parentSignal?.removeEventListener('abort',onParentAbort)
+  closed=true
+  abortList()
+  abortExport()
+ },{once:true})
  refreshVisits()
 }
 async function buildShareQRBlock(webURL:string,opts:{protectedLink:boolean;hasDirect:boolean}){
@@ -2560,7 +2664,7 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
     fallbackSlot.hidden=true
     const editBtn=btn(editLabel,()=>editLinkModal(r,pol,()=>{if(d.open&&!dlgCtrl.signal.aborted)showLinks({linkId:lid})}),'outline')
     editBtn.setAttribute('aria-label',`${t(editLabel)}：${linkCtx}`)
-    const visitsBtn=btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(lid),'outline')
+    const visitsBtn=btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(lid,{label:`${x.name} · ${linkCtx}`,signal:ctrl.signal}),'outline')
     visitsBtn.setAttribute('aria-label',`${t('访问记录|Visits|アクセス履歴')}：${linkCtx}`)
     const ops=row(...linkCopyButtons(r,()=>{if(d.open&&!dlgCtrl.signal.aborted)showLinks({linkId:lid})},linksCopySession,fallbackSlot,linkCtx,undefined,ctrl.signal),editBtn,visitsBtn)
     if(!r.revokedAt){
@@ -3186,7 +3290,7 @@ export function shares(signal?:AbortSignal){
    },'outline')
    editBtn.setAttribute('aria-label',`${t(editLabel)}：${itemTitle}`)
    editBtn.dataset.linkFocus=`act:${rid}:edit`
-   const visitsBtn=btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(rid),'outline')
+   const visitsBtn=btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(rid,{label:itemTitle,signal}),'outline')
    visitsBtn.setAttribute('aria-label',`${t('访问记录|Visits|アクセス履歴')}：${itemTitle}`)
    visitsBtn.dataset.linkFocus=`act:${rid}:visits`
    ops.append(editBtn,visitsBtn)
