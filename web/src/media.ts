@@ -457,6 +457,9 @@ interface PublicPreviewCloseExpectation{
 interface PublicShareHistorySession{
  routeKey:string
  onPreviewOpen:()=>void
+ hasPendingRelease:(previewToken:string)=>boolean
+ setDeferredPreviewCommit:(commit:()=>void)=>void
+ clearDeferredPreviewCommit:(commit:()=>void)=>void
  onPreviewReleaseStart:(previewToken:string,baseEntryId:string)=>void
  onPreviewReleaseAbort:(previewToken:string)=>void
 }
@@ -618,6 +621,8 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  const trackHistory=manageHistory||managePublicHistory
  let myHistoryToken=''
  let historyPushed=false
+ let historyCommitted=false
+ let deferredCommitFn:(()=>void)|null=null
  let openedHash=navOpts?.openedHash??location.hash
  let openedRouteKey=navOpts?.openedRouteKey??(location.hash||(location.pathname+location.search))
  let closedByPop=false
@@ -625,7 +630,8 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  const initHistTok=typeof initHistState?.publicPreviewToken==='string'?initHistState.publicPreviewToken:''
  const initHistInst=typeof initHistState?.publicShareInstance==='string'?initHistState.publicShareInstance:''
  const initHistBaseId=typeof initHistState?.publicPreviewBaseId==='string'?initHistState.publicPreviewBaseId:''
- const publicSessionId=managePublicHistory?(navOpts?.publicSessionId||(navOpts?.historyToken&&initHistTok===navOpts.historyToken?initHistInst:'')):''
+ const initPendingSess=managePublicHistory&&initHistInst&&initHistTok?publicShareSessions.get(initHistInst):undefined
+ const publicSessionId=managePublicHistory?(navOpts?.publicSessionId||(navOpts?.historyToken&&(initHistTok===navOpts.historyToken||Boolean(initPendingSess?.hasPendingRelease(initHistTok)))?initHistInst:'')):''
  let publicBaseEntryId=managePublicHistory&&navOpts?.historyToken&&initHistTok===navOpts.historyToken?initHistBaseId:''
  const readPreviewHistoryToken=()=>{
   if(!history.state||typeof history.state!=='object')return ''
@@ -649,13 +655,44 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    if(mode==='push')history.pushState(baseState,'',location.href)
    else history.replaceState(baseState,'',location.href)
   }
+  const deferPublicPreviewCommit=(pubSess:PublicShareHistorySession,baseId:string)=>{
+   publicBaseEntryId=baseId
+   historyPushed=false
+   historyCommitted=false
+   const commit=()=>{
+    if(deferredCommitFn!==commit)return
+    deferredCommitFn=null
+    if(!d.open||stepping||closedByPop)return
+    if((location.hash||(location.pathname+location.search))!==openedRouteKey)return
+    historyPushed=true
+    try{
+     writePublicPreviewState('push')
+     historyCommitted=true
+     window.addEventListener('popstate',onPreviewPopState)
+    }catch{
+     historyPushed=false
+     historyCommitted=false
+    }
+   }
+   deferredCommitFn=commit
+   pubSess.setDeferredPreviewCommit(commit)
+  }
   if(navOpts?.historyToken){
    myHistoryToken=navOpts.historyToken
    historyPushed=Boolean(navOpts.historyPushed)
    if(managePublicHistory){
-    try{writePublicPreviewState('replace')}catch{}
+    const pubSess=publicSessionId?publicShareSessions.get(publicSessionId):undefined
+    if(pubSess&&pubSess.routeKey===openedRouteKey&&initHistInst===publicSessionId&&initHistTok&&initHistBaseId&&pubSess.hasPendingRelease(initHistTok)){
+     deferPublicPreviewCommit(pubSess,initHistBaseId)
+    }else{
+     historyCommitted=true
+     try{writePublicPreviewState('replace')}catch{}
+     window.addEventListener('popstate',onPreviewPopState)
+    }
    }else{
+    historyCommitted=true
     try{history.replaceState({drivePreviewToken:myHistoryToken,drivePreviewId:cur.id},'',buildPreviewUrl(cur.id))}catch{}
+    window.addEventListener('popstate',onPreviewPopState)
    }
   }else{
    myHistoryToken=(managePublicHistory?'pp-':'dp-')+(++previewHistorySeq)
@@ -668,38 +705,54 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
     const curEntryId=typeof curState.publicShareEntryId==='string'?curState.publicShareEntryId:''
     const curPrevTok=typeof curState.publicPreviewToken==='string'?curState.publicPreviewToken:''
     const curPrevBaseId=typeof curState.publicPreviewBaseId==='string'?curState.publicPreviewBaseId:''
-    const reusePreviewEntry=Boolean(publicSessionId&&curInst===publicSessionId&&curPrevTok&&curPrevBaseId)
-    if(reusePreviewEntry){
-     publicBaseEntryId=curPrevBaseId
-    }else if(publicSessionId&&curInst===publicSessionId&&curEntryId&&!curPrevTok){
-     publicBaseEntryId=curEntryId
+    const waitingPriorRelease=Boolean(pubSess&&pubSess.routeKey===openedRouteKey&&publicSessionId&&curInst===publicSessionId&&curPrevTok&&curPrevBaseId&&pubSess.hasPendingRelease(curPrevTok))
+    if(waitingPriorRelease&&pubSess){
+     deferPublicPreviewCommit(pubSess,curPrevBaseId)
     }else{
-     publicBaseEntryId='pe-'+(++publicShareEntrySeq)
-     const baseEntryState=cloneHistoryStateObject(history.state)
-     delete baseEntryState.publicPreviewToken
-     delete baseEntryState.publicPreviewId
-     delete baseEntryState.publicPreviewBaseId
-     if(publicSessionId)baseEntryState.publicShareInstance=publicSessionId
-     baseEntryState.publicShareEntryId=publicBaseEntryId
-     try{history.replaceState(baseEntryState,'',location.href)}catch{}
+     const reusePreviewEntry=Boolean(publicSessionId&&curInst===publicSessionId&&curPrevTok&&curPrevBaseId)
+     if(reusePreviewEntry){
+      publicBaseEntryId=curPrevBaseId
+     }else if(publicSessionId&&curInst===publicSessionId&&curEntryId&&!curPrevTok){
+      publicBaseEntryId=curEntryId
+     }else{
+      publicBaseEntryId='pe-'+(++publicShareEntrySeq)
+      const baseEntryState=cloneHistoryStateObject(history.state)
+      delete baseEntryState.publicPreviewToken
+      delete baseEntryState.publicPreviewId
+      delete baseEntryState.publicPreviewBaseId
+      if(publicSessionId)baseEntryState.publicShareInstance=publicSessionId
+      baseEntryState.publicShareEntryId=publicBaseEntryId
+      try{history.replaceState(baseEntryState,'',location.href)}catch{}
+     }
+     if(pubSess&&pubSess.routeKey===openedRouteKey){
+      pubSess.onPreviewOpen()
+     }
+     historyPushed=true
+     try{
+      writePublicPreviewState(reusePreviewEntry?'replace':'push')
+      historyCommitted=true
+     }catch{
+      historyPushed=false
+      historyCommitted=false
+     }
+     window.addEventListener('popstate',onPreviewPopState)
     }
-    if(pubSess&&pubSess.routeKey===openedRouteKey){
-     pubSess.onPreviewOpen()
-    }
-    historyPushed=true
-    try{writePublicPreviewState(reusePreviewEntry?'replace':'push')}catch{historyPushed=false}
    }else if(navOpts?.reuseExistingQuery){
     historyPushed=false
+    historyCommitted=true
     try{history.replaceState({drivePreviewToken:myHistoryToken,drivePreviewId:cur.id},'',buildPreviewUrl(cur.id))}catch{}
+    window.addEventListener('popstate',onPreviewPopState)
    }else{
     historyPushed=true
+    historyCommitted=true
     try{history.pushState({drivePreviewToken:myHistoryToken,drivePreviewId:cur.id},'',buildPreviewUrl(cur.id))}catch{historyPushed=false}
+    window.addEventListener('popstate',onPreviewPopState)
    }
   }
-  window.addEventListener('popstate',onPreviewPopState)
  }
  const releasePreviewHistory=()=>{
   if(!trackHistory)return
+  if(managePublicHistory&&!historyCommitted)return
   if(readPreviewHistoryToken()!==myHistoryToken)return
   if(managePublicHistory){
    if((location.hash||(location.pathname+location.search))!==openedRouteKey)return
@@ -736,6 +789,12 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  }
  d.addEventListener('close',()=>{
   if(trackHistory)window.removeEventListener('popstate',onPreviewPopState)
+  if(deferredCommitFn){
+   const fn=deferredCommitFn
+   deferredCommitFn=null
+   const pubSess=publicSessionId?publicShareSessions.get(publicSessionId):undefined
+   pubSess?.clearDeferredPreviewCommit(fn)
+  }
   if(minimizeClosePending>0){
    minimizeClosePending--
    if(!closedByPop)releasePreviewHistory()
@@ -776,7 +835,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    openedHash,
    openedRouteKey,
    ...(publicSessionId?{publicSessionId}:{}),
-   ...(trackHistory?{historyToken:myHistoryToken,historyPushed}:{})
+   ...(trackHistory&&(!managePublicHistory||historyCommitted)?{historyToken:myHistoryToken,historyPushed}:{})
   })
  }
  let prevBtn:HTMLButtonElement|null=null,nextBtn:HTMLButtonElement|null=null
@@ -847,7 +906,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    openedHash,
    openedRouteKey,
    ...(publicSessionId?{publicSessionId}:{}),
-   ...(trackHistory?{historyToken:myHistoryToken,historyPushed}:{})
+   ...(trackHistory&&(!managePublicHistory||historyCommitted)?{historyToken:myHistoryToken,historyPushed}:{})
   })
  }
  const showRevokedPreview=(reasonMsg:string)=>{
@@ -4072,11 +4131,19 @@ export function publicView(token:string,signal?:AbortSignal){
  const mountRouteKey=location.hash||(location.pathname+location.search)
  const viewId='pv-'+(++publicShareViewSeq)
  let pendingPreviewClose:PublicPreviewCloseExpectation|null=null
+ let deferredPreviewCommit:(()=>void)|null=null
  if(signal){
   publicShareSessions.set(viewId,{
    routeKey:mountRouteKey,
-   onPreviewOpen:()=>{pendingPreviewClose=null},
+   onPreviewOpen:()=>{
+    pendingPreviewClose=null
+    deferredPreviewCommit=null
+   },
+   hasPendingRelease:(previewToken)=>Boolean(pendingPreviewClose&&pendingPreviewClose.previewToken===previewToken),
+   setDeferredPreviewCommit:(commit)=>{deferredPreviewCommit=commit},
+   clearDeferredPreviewCommit:(commit)=>{if(deferredPreviewCommit===commit)deferredPreviewCommit=null},
    onPreviewReleaseStart:(previewToken,baseEntryId)=>{
+    deferredPreviewCommit=null
     pendingPreviewClose={previewToken,baseEntryId}
    },
    onPreviewReleaseAbort:(previewToken)=>{
@@ -4131,7 +4198,7 @@ export function publicView(token:string,signal?:AbortSignal){
  let failedReq:PublicBrowseReq|null=null
  let folderShell:PublicFolderShell|null=null
  let committed:{parent:string;trail:PublicCrumb[];query:string;order:'asc'|'desc'}={parent:'',trail:[],query:'',order:'asc'}
- signal?.addEventListener('abort',()=>{browseSeq++;browseCtrl?.abort();browseCtrl=null;activeReq=null;failedReq=null;folderShell=null;pendingPreviewClose=null;publicShareSessions.delete(viewId)},{once:true})
+ signal?.addEventListener('abort',()=>{browseSeq++;browseCtrl?.abort();browseCtrl=null;activeReq=null;failedReq=null;folderShell=null;pendingPreviewClose=null;deferredPreviewCommit=null;publicShareSessions.delete(viewId)},{once:true})
  const canFocusBox=()=>!signal?.aborted&&box.isConnected&&!document.querySelector('dialog[open]')
  const publicPrivacyNotice='访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。'
  const renderCrumbs=(crumbs:PublicCrumb[],order:'asc'|'desc',allowClickCurrent=false):HTMLElement|null=>{
@@ -4707,18 +4774,25 @@ export function publicView(token:string,signal?:AbortSignal){
   if(signal?.aborted||!box.isConnected)return
   if((location.hash||(location.pathname+location.search))!==mountRouteKey){
    pendingPreviewClose=null
+   deferredPreviewCommit=null
    return
   }
   const rawState=ev.state&&typeof ev.state==='object'&&!Array.isArray(ev.state)?(ev.state as Record<string,unknown>):null
   if(pendingPreviewClose){
    const expected=pendingPreviewClose
+   const deferred=deferredPreviewCommit
    pendingPreviewClose=null
+   deferredPreviewCommit=null
    const evInst=typeof rawState?.publicShareInstance==='string'?rawState.publicShareInstance:''
    const evEntryId=typeof rawState?.publicShareEntryId==='string'?rawState.publicShareEntryId:''
    const evPreviewTok=typeof rawState?.publicPreviewToken==='string'?rawState.publicPreviewToken:''
    const matchedBase=evInst===viewId&&evEntryId===expected.baseEntryId&&!evPreviewTok
    const matchedPreview=evInst===viewId&&evPreviewTok===expected.previewToken
    if(matchedBase||matchedPreview){
+    if(matchedBase&&deferred){
+     deferred()
+     return
+    }
     if(!activeReq&&!failedReq&&folderShell){
      const evNav=readPublicHistoryState(ev.state)
      if(evNav&&!samePublicNavState(committed,evNav)){
