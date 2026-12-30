@@ -360,6 +360,567 @@ function parseCSV(text:string,maxRows:number):{rows:string[][];truncated:boolean
 }
 
 const TEXT_PREVIEW_CAP=524288
+const HIGHLIGHT_MAX_CHARS=131072
+const HIGHLIGHT_MAX_LINES=4000
+const HIGHLIGHT_MAX_TOKENS=20000
+
+type CodeLang=''|'js'|'go'|'py'|'json'|'css'|'markup'|'yaml'
+type HlClass='hl-kw'|'hl-str'|'hl-num'|'hl-com'|'hl-key'|'hl-tag'
+interface HlSpan{cls:HlClass;start:number;end:number}
+
+const JS_KW=new Set(['abstract','as','async','await','break','case','catch','class','const','continue','debugger','declare','default','delete','do','else','enum','export','extends','finally','for','from','function','if','implements','import','in','infer','instanceof','interface','keyof','let','namespace','new','of','override','package','private','protected','public','readonly','return','satisfies','static','super','switch','this','throw','try','type','typeof','var','void','while','with','yield'])
+const JS_LIT=new Set(['true','false','null','undefined','NaN','Infinity'])
+const JS_TYPES=new Set(['any','Array','bigint','boolean','Date','Error','Map','never','number','object','Omit','Partial','Pick','Promise','Readonly','Record','RegExp','Required','Set','string','symbol','unknown'])
+const GO_KW=new Set(['break','case','chan','const','continue','default','defer','else','fallthrough','for','func','go','goto','if','import','interface','map','package','range','return','select','struct','switch','type','var'])
+const GO_LIT=new Set(['true','false','iota','nil'])
+const GO_TYPES=new Set(['any','append','bool','byte','cap','clear','close','comparable','complex64','complex128','copy','delete','error','float32','float64','int','int8','int16','int32','int64','len','make','max','min','new','panic','recover','rune','string','uint','uint8','uint16','uint32','uint64','uintptr'])
+const PY_KW=new Set(['and','as','assert','async','await','break','case','class','continue','def','del','elif','else','except','finally','for','from','global','if','import','in','is','lambda','match','nonlocal','not','or','pass','raise','return','try','while','with','yield'])
+const PY_LIT=new Set(['True','False','None'])
+const PY_TYPES=new Set(['bool','bytes','classmethod','dict','Exception','float','int','KeyError','len','list','object','open','print','property','range','RuntimeError','set','staticmethod','str','super','tuple','TypeError','ValueError'])
+const YAML_KW=new Set(['true','false','null','yes','no','on','off','~'])
+
+function detectCodeLang(name:string):CodeLang{
+ const m=/\.([a-z0-9]+)$/i.exec(name)
+ if(!m)return ''
+ switch(m[1].toLowerCase()){
+  case 'js':case 'ts':return 'js'
+  case 'go':return 'go'
+  case 'py':return 'py'
+  case 'json':return 'json'
+  case 'css':return 'css'
+  case 'html':case 'xml':case 'svg':return 'markup'
+  case 'yaml':case 'yml':return 'yaml'
+  default:return ''
+ }
+}
+
+function isIdentStart(c:number){return (c>=65&&c<=90)||(c>=97&&c<=122)||c===95||c===36}
+function isIdentPart(c:number){return isIdentStart(c)||(c>=48&&c<=57)}
+function isDigit(c:number){return c>=48&&c<=57}
+function isHex(c:number){return isDigit(c)||(c>=65&&c<=70)||(c>=97&&c<=102)}
+function isHorizWs(c:number){return c===32||c===9}
+function isAnyWs(c:number){return c===32||c===9||c===10||c===13}
+
+function scanQuoted(src:string,start:number,quote:number,multiline:boolean):number{
+ let i=start+1
+ const n=src.length
+ while(i<n){
+  const c=src.charCodeAt(i)
+  if(c===92){i=Math.min(n,i+2);continue}
+  if(c===quote)return i+1
+  if(!multiline&&c===10)return i
+  i++
+ }
+ return n
+}
+
+function scanTripleQuoted(src:string,start:number,quote:number):number{
+ let i=start+3
+ const n=src.length
+ while(i<n){
+  const c=src.charCodeAt(i)
+  if(c===92){i=Math.min(n,i+2);continue}
+  if(c===quote&&i+2<n&&src.charCodeAt(i+1)===quote&&src.charCodeAt(i+2)===quote)return i+3
+  i++
+ }
+ return n
+}
+
+function scanNumber(src:string,start:number):number{
+ const n=src.length
+ let i=start
+ if(src.charCodeAt(i)===48&&i+1<n){
+  const nx=src.charCodeAt(i+1)
+  if(nx===120||nx===88){
+   i+=2
+   while(i<n&&(isHex(src.charCodeAt(i))||src.charCodeAt(i)===95))i++
+   return i
+  }
+  if(nx===98||nx===66||nx===111||nx===79){
+   i+=2
+   while(i<n&&(isDigit(src.charCodeAt(i))||src.charCodeAt(i)===95))i++
+   return i
+  }
+ }
+ while(i<n&&(isDigit(src.charCodeAt(i))||src.charCodeAt(i)===95))i++
+ if(i<n&&src.charCodeAt(i)===46&&i+1<n&&isDigit(src.charCodeAt(i+1))){
+  i++
+  while(i<n&&(isDigit(src.charCodeAt(i))||src.charCodeAt(i)===95))i++
+ }
+ if(i<n&&(src.charCodeAt(i)===101||src.charCodeAt(i)===69)){
+  let j=i+1
+  if(j<n&&(src.charCodeAt(j)===43||src.charCodeAt(j)===45))j++
+  if(j<n&&isDigit(src.charCodeAt(j))){
+   i=j
+   while(i<n&&(isDigit(src.charCodeAt(i))||src.charCodeAt(i)===95))i++
+  }
+ }
+ if(i<n&&(src.charCodeAt(i)===110||src.charCodeAt(i)===105))i++
+ return i
+}
+
+function tokenizeCode(src:string,langId:CodeLang):HlSpan[]|null{
+ if(!langId||src.length>HIGHLIGHT_MAX_CHARS)return null
+ const spans:HlSpan[]=[]
+ const n=src.length
+ const push=(cls:HlClass,start:number,end:number):boolean=>{
+  if(end<=start)return true
+  if(spans.length>=HIGHLIGHT_MAX_TOKENS)return false
+  spans.push({cls,start,end})
+  return true
+ }
+ if(langId==='js'||langId==='go'){
+  const kwSet=langId==='js'?JS_KW:GO_KW
+  const litSet=langId==='js'?JS_LIT:GO_LIT
+  const typeSet=langId==='js'?JS_TYPES:GO_TYPES
+  let i=0
+  while(i<n){
+   const prev=i
+   const c=src.charCodeAt(i)
+   if(c===47&&i+1<n){
+    const nx=src.charCodeAt(i+1)
+    if(nx===47){
+     let j=i+2
+     while(j<n&&src.charCodeAt(j)!==10)j++
+     if(!push('hl-com',i,j))return null
+     i=j;continue
+    }
+    if(nx===42){
+     const end=src.indexOf('*/',i+2)
+     const j=end>=0?end+2:n
+     if(!push('hl-com',i,j))return null
+     i=j;continue
+    }
+   }
+   if(c===34||c===39){
+    const j=scanQuoted(src,i,c,false)
+    if(!push('hl-str',i,j))return null
+    i=j;continue
+   }
+   if(c===96){
+    let j=i+1
+    if(langId==='go'){
+     const end=src.indexOf('`',j)
+     j=end>=0?end+1:n
+    }else{
+     j=scanQuoted(src,i,96,true)
+    }
+    if(!push('hl-str',i,j))return null
+    i=j;continue
+   }
+   if(langId==='js'&&c===64&&i+1<n&&isIdentStart(src.charCodeAt(i+1))){
+    let j=i+2
+    while(j<n&&(isIdentPart(src.charCodeAt(j))||src.charCodeAt(j)===46))j++
+    if(!push('hl-tag',i,j))return null
+    i=j;continue
+   }
+   if(isDigit(c)||(c===46&&i+1<n&&isDigit(src.charCodeAt(i+1)))){
+    const j=scanNumber(src,i)
+    if(!push('hl-num',i,j))return null
+    i=j;continue
+   }
+   if(isIdentStart(c)){
+    let j=i+1
+    while(j<n&&isIdentPart(src.charCodeAt(j)))j++
+    const word=src.slice(i,j)
+    if(kwSet.has(word)){if(!push('hl-kw',i,j))return null}
+    else if(litSet.has(word)){if(!push('hl-num',i,j))return null}
+    else if(typeSet.has(word)){if(!push('hl-tag',i,j))return null}
+    i=j;continue
+   }
+   i=prev+1
+  }
+  return spans
+ }
+ if(langId==='py'){
+  let i=0
+  let lineStart=true
+  while(i<n){
+   const prev=i
+   const c=src.charCodeAt(i)
+   if(c===10){lineStart=true;i++;continue}
+   if(isHorizWs(c)){i++;continue}
+   if(c===35){
+    let j=i+1
+    while(j<n&&src.charCodeAt(j)!==10)j++
+    if(!push('hl-com',i,j))return null
+    lineStart=false;i=j;continue
+   }
+   if(lineStart&&c===64&&i+1<n&&isIdentStart(src.charCodeAt(i+1))){
+    let j=i+2
+    while(j<n&&(isIdentPart(src.charCodeAt(j))||src.charCodeAt(j)===46))j++
+    if(!push('hl-tag',i,j))return null
+    lineStart=false;i=j;continue
+   }
+   lineStart=false
+   if(c===34||c===39){
+    const triple=i+2<n&&src.charCodeAt(i+1)===c&&src.charCodeAt(i+2)===c
+    const j=triple?scanTripleQuoted(src,i,c):scanQuoted(src,i,c,false)
+    if(!push('hl-str',i,j))return null
+    i=j;continue
+   }
+   if(isIdentStart(c)){
+    let qPos=i
+    while(qPos<n&&qPos-i<2&&'rRuUbBfF'.includes(src[qPos]))qPos++
+    if(qPos>i&&qPos<n&&(src.charCodeAt(qPos)===34||src.charCodeAt(qPos)===39)){
+     const q=src.charCodeAt(qPos)
+     const triple=qPos+2<n&&src.charCodeAt(qPos+1)===q&&src.charCodeAt(qPos+2)===q
+     const j=triple?scanTripleQuoted(src,qPos,q):scanQuoted(src,qPos,q,false)
+     if(!push('hl-str',i,j))return null
+     i=j;continue
+    }
+    let j=i+1
+    while(j<n&&isIdentPart(src.charCodeAt(j)))j++
+    const word=src.slice(i,j)
+    if(PY_KW.has(word)){if(!push('hl-kw',i,j))return null}
+    else if(PY_LIT.has(word)){if(!push('hl-num',i,j))return null}
+    else if(PY_TYPES.has(word)){if(!push('hl-tag',i,j))return null}
+    i=j;continue
+   }
+   if(isDigit(c)||(c===46&&i+1<n&&isDigit(src.charCodeAt(i+1)))){
+    const j=scanNumber(src,i)
+    if(!push('hl-num',i,j))return null
+    i=j;continue
+   }
+   i=prev+1
+  }
+  return spans
+ }
+ if(langId==='json'){
+  let i=0
+  while(i<n){
+   const prev=i
+   const c=src.charCodeAt(i)
+   if(c===34){
+    const j=scanQuoted(src,i,34,false)
+    let k=j
+    while(k<n&&isAnyWs(src.charCodeAt(k)))k++
+    const cls:HlClass=k<n&&src.charCodeAt(k)===58?'hl-key':'hl-str'
+    if(!push(cls,i,j))return null
+    i=j;continue
+   }
+   if(isDigit(c)||(c===45&&i+1<n&&isDigit(src.charCodeAt(i+1)))){
+    const j=scanNumber(src,c===45?i+1:i)
+    if(!push('hl-num',i,j))return null
+    i=j;continue
+   }
+   if(c===116&&src.startsWith('true',i)&&(i+4>=n||!isIdentPart(src.charCodeAt(i+4)))){
+    if(!push('hl-kw',i,i+4))return null
+    i+=4;continue
+   }
+   if(c===102&&src.startsWith('false',i)&&(i+5>=n||!isIdentPart(src.charCodeAt(i+5)))){
+    if(!push('hl-kw',i,i+5))return null
+    i+=5;continue
+   }
+   if(c===110&&src.startsWith('null',i)&&(i+4>=n||!isIdentPart(src.charCodeAt(i+4)))){
+    if(!push('hl-kw',i,i+4))return null
+    i+=4;continue
+   }
+   i=prev+1
+  }
+  return spans
+ }
+ if(langId==='css'){
+  let i=0
+  let depth=0
+  let inVal=false
+  const isCssIdent=(ch:number)=>isIdentPart(ch)||ch===45
+  while(i<n){
+   const prev=i
+   const c=src.charCodeAt(i)
+   if(c===47&&i+1<n&&src.charCodeAt(i+1)===42){
+    const end=src.indexOf('*/',i+2)
+    const j=end>=0?end+2:n
+    if(!push('hl-com',i,j))return null
+    i=j;continue
+   }
+   if(c===34||c===39){
+    const j=scanQuoted(src,i,c,false)
+    if(!push('hl-str',i,j))return null
+    i=j;continue
+   }
+   if(c===123){depth++;inVal=false;i++;continue}
+   if(c===125){if(depth>0)depth--;inVal=false;i++;continue}
+   if(c===59){inVal=false;i++;continue}
+   if(c===58&&depth>0&&!inVal){inVal=true;i++;continue}
+   if(c===64&&i+1<n&&isCssIdent(src.charCodeAt(i+1))){
+    let j=i+2
+    while(j<n&&isCssIdent(src.charCodeAt(j)))j++
+    if(!push('hl-kw',i,j))return null
+    i=j;continue
+   }
+   if(c===45&&i+2<n&&src.charCodeAt(i+1)===45&&isCssIdent(src.charCodeAt(i+2))){
+    let j=i+2
+    while(j<n&&isCssIdent(src.charCodeAt(j)))j++
+    if(!push('hl-tag',i,j))return null
+    i=j;continue
+   }
+   if(depth>0&&inVal){
+    if(c===35){
+     let j=i+1
+     while(j<n&&isHex(src.charCodeAt(j)))j++
+     const hl=j-(i+1)
+     if((hl===3||hl===4||hl===6||hl===8)&&(j>=n||!isCssIdent(src.charCodeAt(j)))){
+      if(!push('hl-num',i,j))return null
+      i=j;continue
+     }
+    }
+    if(isDigit(c)||((c===45||c===46)&&i+1<n&&isDigit(src.charCodeAt(i+1)))||(c===45&&i+2<n&&src.charCodeAt(i+1)===46&&isDigit(src.charCodeAt(i+2)))){
+     let j=scanNumber(src,c===45?i+1:i)
+     if(j<n&&src.charCodeAt(j)===37)j++
+     else while(j<n&&((src.charCodeAt(j)>=65&&src.charCodeAt(j)<=90)||(src.charCodeAt(j)>=97&&src.charCodeAt(j)<=122)))j++
+     if(!push('hl-num',i,j))return null
+     i=j;continue
+    }
+    if(c===33&&src.slice(i,i+10).toLowerCase()==='!important'&&(i+10>=n||!isCssIdent(src.charCodeAt(i+10)))){
+     if(!push('hl-kw',i,i+10))return null
+     i+=10;continue
+    }
+   }else if(depth>0&&!inVal&&(isIdentStart(c)||c===45)){
+    let j=i+1
+    while(j<n&&isCssIdent(src.charCodeAt(j)))j++
+    let k=j
+    while(k<n&&isHorizWs(src.charCodeAt(k)))k++
+    if(k<n&&src.charCodeAt(k)===58){
+     if(!push('hl-key',i,j))return null
+     i=j;continue
+    }
+    i=j;continue
+   }
+   i=prev+1
+  }
+  return spans
+ }
+ if(langId==='markup'){
+  let i=0
+  const isNameChar=(ch:number)=>isIdentPart(ch)||ch===45||ch===58||ch===46
+  while(i<n){
+   const prev=i
+   if(src.charCodeAt(i)!==60){
+    const nextLt=src.indexOf('<',i+1)
+    i=nextLt>=0?nextLt:n
+    continue
+   }
+   if(src.startsWith('<!--',i)){
+    const end=src.indexOf('-->',i+4)
+    const j=end>=0?end+3:n
+    if(!push('hl-com',i,j))return null
+    i=j;continue
+   }
+   if(src.startsWith('<![CDATA[',i)){
+    const end=src.indexOf(']]>',i+9)
+    const j=end>=0?end+3:n
+    if(!push('hl-str',i,j))return null
+    i=j;continue
+   }
+   if(i+1<n&&(src.charCodeAt(i+1)===33||src.charCodeAt(i+1)===63)){
+    const end=src.indexOf('>',i+2)
+    const j=end>=0?end+1:n
+    if(!push('hl-tag',i,j))return null
+    i=j;continue
+   }
+   let j=i+1
+   if(j<n&&src.charCodeAt(j)===47)j++
+   if(j<n&&((src.charCodeAt(j)>=65&&src.charCodeAt(j)<=90)||(src.charCodeAt(j)>=97&&src.charCodeAt(j)<=122))){
+    const tagStart=j
+    while(j<n&&isNameChar(src.charCodeAt(j)))j++
+    if(!push('hl-kw',tagStart,j))return null
+    while(j<n){
+     const tc=src.charCodeAt(j)
+     if(tc===62){j++;break}
+     if(tc===60)break
+     if(isAnyWs(tc)||tc===47){j++;continue}
+     if(tc===34||tc===39){
+      const endPos=src.indexOf(tc===34?'"':"'",j+1)
+      const endQ=endPos>=0?endPos+1:n
+      if(!push('hl-str',j,endQ))return null
+      j=endQ;continue
+     }
+     if(isNameChar(tc)){
+      const attrStart=j
+      while(j<n&&isNameChar(src.charCodeAt(j)))j++
+      if(!push('hl-key',attrStart,j))return null
+      while(j<n&&isAnyWs(src.charCodeAt(j)))j++
+      if(j<n&&src.charCodeAt(j)===61){
+       j++
+       while(j<n&&isAnyWs(src.charCodeAt(j)))j++
+       if(j<n&&(src.charCodeAt(j)===34||src.charCodeAt(j)===39)){
+        const endPos=src.indexOf(src.charCodeAt(j)===34?'"':"'",j+1)
+        const endQ=endPos>=0?endPos+1:n
+        if(!push('hl-str',j,endQ))return null
+        j=endQ
+       }else if(j<n&&src.charCodeAt(j)!==62&&src.charCodeAt(j)!==60){
+        const valStart=j
+        while(j<n&&!isAnyWs(src.charCodeAt(j))&&src.charCodeAt(j)!==62&&src.charCodeAt(j)!==60)j++
+        if(!push('hl-str',valStart,j))return null
+       }
+      }
+      continue
+     }
+     j++
+    }
+    i=j;continue
+   }
+   i=prev+1
+  }
+  return spans
+ }
+ // yaml
+ let i=0
+ while(i<n){
+  let lineEnd=src.indexOf('\n',i)
+  if(lineEnd<0)lineEnd=n
+  let p=i
+  while(p<lineEnd&&isHorizWs(src.charCodeAt(p)))p++
+  if(p<lineEnd){
+   const first=src.charCodeAt(p)
+   if(first===35){
+    if(!push('hl-com',p,lineEnd))return null
+    i=lineEnd<n?lineEnd+1:n;continue
+   }
+   if(p===i&&((src.startsWith('---',p)&&(p+3===lineEnd||isHorizWs(src.charCodeAt(p+3))))||(src.startsWith('...',p)&&(p+3===lineEnd||isHorizWs(src.charCodeAt(p+3)))))){
+    if(!push('hl-tag',p,p+3))return null
+    i=lineEnd<n?lineEnd+1:n;continue
+   }
+   // Skip optional YAML sequence dash prefix "- "
+   while(p+1<lineEnd&&src.charCodeAt(p)===45&&isHorizWs(src.charCodeAt(p+1))){
+    p+=2
+    while(p<lineEnd&&isHorizWs(src.charCodeAt(p)))p++
+   }
+   // Detect mapping key before ": " or ":\n"
+   let valStart=p
+   if(p<lineEnd&&(src.charCodeAt(p)===34||src.charCodeAt(p)===39)){
+    const q=src.charCodeAt(p)
+    let clamped=p+1
+    if(q===39){
+     while(clamped<lineEnd){
+      if(src.charCodeAt(clamped)===39){
+       if(clamped+1<lineEnd&&src.charCodeAt(clamped+1)===39){clamped+=2;continue}
+       clamped++;break
+      }
+      clamped++
+     }
+    }else{
+     clamped=Math.min(scanQuoted(src,p,34,false),lineEnd)
+    }
+    let afterQ=clamped
+    while(afterQ<lineEnd&&isHorizWs(src.charCodeAt(afterQ)))afterQ++
+    if(afterQ<lineEnd&&src.charCodeAt(afterQ)===58&&(afterQ+1===lineEnd||isHorizWs(src.charCodeAt(afterQ+1)))){
+     if(!push('hl-key',p,clamped))return null
+     valStart=afterQ+1
+    }
+   }else{
+    let colon=-1
+    for(let k=p;k<lineEnd;k++){
+     const ch=src.charCodeAt(k)
+     if(ch===35&&(k===p||isHorizWs(src.charCodeAt(k-1))))break
+     if(ch===58&&(k+1===lineEnd||isHorizWs(src.charCodeAt(k+1)))){colon=k;break}
+    }
+    if(colon>p){
+     let keyEnd=colon
+     while(keyEnd>p&&isHorizWs(src.charCodeAt(keyEnd-1)))keyEnd--
+     if(!push('hl-key',p,keyEnd))return null
+     valStart=colon+1
+    }
+   }
+   // Scan remainder of line for strings, comments, tags/anchors, keywords, numbers
+   let q=valStart
+   while(q<lineEnd){
+    const prevQ=q
+    const ch=src.charCodeAt(q)
+    if(isHorizWs(ch)){q++;continue}
+    if(ch===35&&(q===valStart||isHorizWs(src.charCodeAt(q-1)))){
+     if(!push('hl-com',q,lineEnd))return null
+     break
+    }
+    if(ch===34||ch===39){
+     let endQ=q+1
+     if(ch===39){
+      while(endQ<lineEnd){
+       if(src.charCodeAt(endQ)===39){
+        if(endQ+1<lineEnd&&src.charCodeAt(endQ+1)===39){endQ+=2;continue}
+        endQ++;break
+       }
+       endQ++
+      }
+     }else{
+      endQ=Math.min(scanQuoted(src,q,34,false),lineEnd)
+     }
+     if(!push('hl-str',q,endQ))return null
+     q=endQ;continue
+    }
+    if((ch===38||ch===42||ch===33)&&q+1<lineEnd&&!isHorizWs(src.charCodeAt(q+1))){
+     let endT=q+1
+     while(endT<lineEnd&&!isHorizWs(src.charCodeAt(endT))&&src.charCodeAt(endT)!==44&&src.charCodeAt(endT)!==93&&src.charCodeAt(endT)!==125)endT++
+     if(!push('hl-tag',q,endT))return null
+     q=endT;continue
+    }
+    // Check standalone token up to whitespace/delimiter
+    let tokEnd=q
+    while(tokEnd<lineEnd&&!isHorizWs(src.charCodeAt(tokEnd))&&src.charCodeAt(tokEnd)!==44&&src.charCodeAt(tokEnd)!==91&&src.charCodeAt(tokEnd)!==93&&src.charCodeAt(tokEnd)!==123&&src.charCodeAt(tokEnd)!==125)tokEnd++
+    if(tokEnd>q){
+     const tok=src.slice(q,tokEnd)
+     const low=tok.toLowerCase()
+     if(YAML_KW.has(low)){
+      if(!push('hl-kw',q,tokEnd))return null
+     }else if(/^-?(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e[+-]?\d+)?)$/i.test(tok)){
+      if(!push('hl-num',q,tokEnd))return null
+     }
+     q=tokEnd;continue
+    }
+    q=prevQ+1
+   }
+  }
+  i=lineEnd<n?lineEnd+1:n
+ }
+ return spans
+}
+
+function buildHighlightedFragment(src:string,spans:HlSpan[]):DocumentFragment{
+ const frag=document.createDocumentFragment()
+ let pos=0
+ for(const sp of spans){
+  if(sp.start>pos)frag.append(document.createTextNode(src.slice(pos,sp.start)))
+  const el=document.createElement('span')
+  el.className=sp.cls
+  el.textContent=src.slice(sp.start,sp.end)
+  frag.append(el)
+  pos=sp.end
+ }
+ if(pos<src.length)frag.append(document.createTextNode(src.slice(pos)))
+ return frag
+}
+
+function buildFilteredHighlightedFragment(src:string,lines:string[],spans:HlSpan[],matchedIdx:number[]):DocumentFragment{
+ const frag=document.createDocumentFragment()
+ let lineStart=0,mi=0,si=0,emitted=0
+ for(let li=0;li<lines.length&&mi<matchedIdx.length;li++){
+  const lineEnd=lineStart+lines[li].length
+  if(matchedIdx[mi]===li){
+   if(emitted>0)frag.append(document.createTextNode('\n'))
+   emitted++
+   mi++
+   while(si<spans.length&&spans[si].end<=lineStart)si++
+   let pos=lineStart
+   for(let j=si;j<spans.length&&spans[j].start<lineEnd;j++){
+    const sp=spans[j]
+    const s=sp.start>lineStart?sp.start:lineStart
+    const e=sp.end<lineEnd?sp.end:lineEnd
+    if(s>pos)frag.append(document.createTextNode(src.slice(pos,s)))
+    if(e>s){
+     const el=document.createElement('span')
+     el.className=sp.cls
+     el.textContent=src.slice(s,e)
+     frag.append(el)
+     pos=e
+    }
+   }
+   if(pos<lineEnd)frag.append(document.createTextNode(src.slice(pos,lineEnd)))
+  }
+  lineStart=lineEnd+1
+ }
+ return frag
+}
 
 async function readBoundedPreview(r:Response,maxBytes:number,signal:AbortSignal):Promise<{buffer:ArrayBuffer;reachedCap:boolean}>{
  if(!r.body){
@@ -411,6 +972,7 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  const area=div();area.className='reading'
  const isMD=/\.md$/i.test(name)
  const isCSV=/\.csv$/i.test(name)
+ const codeLang=detectCodeLang(name)
  let renderMD=isMD
  let renderCSV=isCSV
  let wordWrap=true
@@ -467,10 +1029,33 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
    ?(l==='en'?`Showing first 512 KB (total file size ${totalTxt}); download the file to view the full content.`:l==='ja'?`先頭 512 KB のみ表示しています（ファイル合計 ${totalTxt}）。全文はダウンロードしてご確認ください。`:`仅显示前 512 KB（文件总计 ${totalTxt}）；如需查看完整内容请下载。`)
    :t('仅显示前 512 KB；如需查看完整内容请下载。|Showing first 512 KB; download the file to view the full content.|先頭 512 KB のみ表示しています。全文はダウンロードしてご確認ください。')
  }
+ let cachedEnc=''
+ let cachedRaw=''
+ let cachedText=''
+ let cachedLines:string[]=[]
+ let cachedSpans:HlSpan[]|null=null
+ let cachedDowngraded=false
  const render=()=>{
- let text=''
- try{text=new TextDecoder(coding.value).decode(buffer)}
- catch{text=new TextDecoder('utf-8').decode(buffer)}
+ if(cachedEnc!==coding.value){
+  cachedEnc=coding.value
+  try{cachedRaw=new TextDecoder(coding.value).decode(buffer)}
+  catch{cachedRaw=new TextDecoder('utf-8').decode(buffer)}
+  cachedLines=cachedRaw.split(/\r?\n/)
+  cachedText=cachedLines.join('\n')
+  if(codeLang){
+   if(cachedText.length>HIGHLIGHT_MAX_CHARS||cachedLines.length>HIGHLIGHT_MAX_LINES){
+    cachedSpans=null
+    cachedDowngraded=true
+   }else{
+    cachedSpans=tokenizeCode(cachedText,codeLang)
+    cachedDowngraded=cachedSpans===null
+   }
+  }else{
+   cachedSpans=null
+   cachedDowngraded=false
+  }
+ }
+ const text=cachedRaw
  const q=find.value.toLocaleLowerCase()
  const showingPlainPre=!(isCSV&&renderCSV)&&!(buffer.byteLength===0&&!partial)&&!(renderMD&&!q)
  syncToggles(showingPlainPre)
@@ -524,13 +1109,23 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
   area.replaceChildren(...(opts?.notice?[hint(opts.notice)]:[]),hint('此文件为空|This file is empty|このファイルは空です'))
   return
  }
- const lines=text.split(/\r?\n/)
- const matches=q?lines.filter(s=>s.toLocaleLowerCase().includes(q)):lines
+ const matchedIdx:number[]=[]
+ if(q){
+  for(let li=0;li<cachedLines.length;li++){
+   if(cachedLines[li].toLocaleLowerCase().includes(q))matchedIdx.push(li)
+  }
+ }
  let result:HTMLElement
  if(renderMD&&!q){
   result=markdown(text)
  }else{
-  const pre=h('pre',wordWrap?'wrap':'codeScroll',matches.join('\n'))
+  const pre=h('pre',wordWrap?'wrap':'codeScroll')
+  if(cachedSpans){
+   if(q)pre.append(buildFilteredHighlightedFragment(cachedText,cachedLines,cachedSpans,matchedIdx))
+   else pre.append(buildHighlightedFragment(cachedText,cachedSpans))
+  }else{
+   pre.textContent=q?matchedIdx.map(li=>cachedLines[li]).join('\n'):cachedText
+  }
   if(!wordWrap){
    pre.tabIndex=0
    pre.setAttribute('role','region')
@@ -538,7 +1133,7 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
   }
   result=pre
  }
- area.replaceChildren(...(opts?.notice?[hint(opts.notice)]:[]),...(partial?[h('p','muted wrap',partialNotice())]:[]),...(q?[hint(matches.length+' '+t('行|lines|行'))]:[]),result)
+ area.replaceChildren(...(opts?.notice?[hint(opts.notice)]:[]),...(partial?[h('p','muted wrap',partialNotice())]:[]),...(cachedDowngraded&&!(renderMD&&!q)?[hint('文件较大，已以纯文本显示以保证浏览流畅。|Large code file; showing plain text to keep preview responsive.|ファイルが大きいため、快適に表示できるようプレーンテキストで表示しています。')]:[]),...(q?[hint(matchedIdx.length+' '+t('行|lines|行'))]:[]),result)
  }
  coding.onchange=render
  find.oninput=()=>{if(!findIme.active)render()}
