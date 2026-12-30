@@ -393,7 +393,7 @@ func TestLegacyPreV26AndV26SnapshotKnownDevicesRestore(t *testing.T) {
 	baseSettings := func(siteName string) []snapshotRow {
 		return []snapshotRow{
 			{Table: "settings", Row: json.RawMessage(fmt.Sprintf(`{"section":"site","version":1,"vals":{"siteName":%q,"locale":"zh-CN","theme":"system"}}`, siteName))},
-			{Table: "settings", Row: json.RawMessage(`{"section":"auth","version":1,"vals":{"registration":false,"approval":true,"emailLogin":false,"adminIdle":30,"defaultQuota":10737418240}}`)},
+			{Table: "settings", Row: json.RawMessage(`{"section":"auth","version":1,"vals":{"registration":false,"approval":true,"emailLogin":false,"adminIdle":30,"defaultQuota":10737418240,"loginChallenge":3,"loginLock":10,"lockMinutes":15}}`)},
 			{Table: "settings", Row: json.RawMessage(`{"section":"storage","version":1,"vals":{"maxVersions":10,"trashDays":30}}`)},
 			{Table: "settings", Row: json.RawMessage(`{"section":"links","version":1,"vals":{"defaultDays":7,"maxDays":90,"allowPermanent":false}}`)},
 			{Table: "settings", Row: json.RawMessage(`{"section":"performance","version":1,"vals":{"workers":1}}`)},

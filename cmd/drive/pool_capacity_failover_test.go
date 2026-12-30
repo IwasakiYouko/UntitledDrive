@@ -2775,6 +2775,7 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 	root, adminDB := setupDriveFixture(t)
 	adminDB.rows("create database upg_empty")
 	adminDB.rows("create database upg_v3")
+	adminDB.rows("create database upg_v17")
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
 	findCheck := func(t *testing.T, resp M, id string) M {
@@ -3244,6 +3245,244 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		}
 		if n := d3.one("select count(*) n from mail_logs where purpose='invite'").n("n"); n != 1 {
 			t.Fatalf("repeated restart lost or duplicated upgraded invite mail_logs row: %d", n)
+		}
+	})
+
+	// 3. Existing populated legacy v17 DB -> mid-upgrade failure in v18..v29 (at rev 27) -> full rollback -> clean retry to v29 -> idempotent restart.
+	t.Run("populated_v17_fail_at_v27_rollback_retry_and_idempotency", func(t *testing.T) {
+		savedBulk, savedBox, savedTok, savedHook := bulk, box, token, onStorageMigrationApply
+		defer func() {
+			clearObservedDefaultMount()
+			bulk, box, token, onStorageMigrationApply = savedBulk, savedBox, savedTok, savedHook
+		}()
+		v17State := filepath.Join(root, "upg-v17-state")
+		v17BulkDir := filepath.Join(root, "upg-v17-bulk")
+		for _, p := range []string{v17State, v17BulkDir} {
+			if err := os.MkdirAll(p, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		keyBytes := bytes.Repeat([]byte{0x47}, 32)
+		keyPath := filepath.Join(v17State, "master.key")
+		if err := os.WriteFile(keyPath, keyBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(keyPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("DRIVE_PG_DATABASE", "upg_v17")
+		t.Setenv("DRIVE_STATE", v17State)
+		v17BulkRoot, err := os.OpenRoot(v17BulkDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v17BulkRoot.Close()
+		bulk = v17BulkRoot
+
+		// Seed authentic populated legacy v17 DB (schema_version 1..4, storage_revision 1..17).
+		onStorageMigrationApply = nil
+		d17 := connect()
+		defer d17.close()
+		d17.rows("BEGIN")
+		d17.rows("CREATE SCHEMA drive; CREATE TABLE drive.schema_version(v int primary key)")
+		for i, step := range schemaMigrations {
+			d17.rows(step.sql)
+			d17.rows("insert into schema_version values($1)", int64(i+1))
+		}
+		d17.rows("insert into installation(key_id) values($1)", digest(string(keyBytes)))
+		d17.rows("CREATE TABLE drive.storage_revision(v int primary key)")
+		for rev := int64(1); rev <= 17; rev++ {
+			d17.applyStorageRevision(rev)
+		}
+		d17.addPool("default", "默认池", 0, 1)
+		d17.rows(`insert into users(id,username,display_name,password,role,quota,pool) values
+			('v17-sup','v17sup','V17 Super','invalid','superadmin',67108864,null),
+			('v17-usr','v17usr','V17 User','invalid','user',67108864,'default')`)
+		d17.rows(`insert into blobs(id,pool,size,hash) values('b17-1','default',128,'` + digest("v17-blob") + `')`)
+		d17.rows(`insert into files(id,owner,parent,name,kind,author,deleted,deleted_by) values
+			('f17-doc','v17-usr',null,'legacy-v17.txt','file','v17-usr',null,null)`)
+		d17.rows(`insert into versions(id,file,blob,author) values('ver17-1','f17-doc','b17-1','v17-usr')`)
+		d17.rows(`insert into favorites(uid,file) values('v17-usr','f17-doc')`)
+		d17.rows(`insert into upload_receipts(id,uid,size,file,version) values('rcpt17','v17-usr',128,'f17-doc','ver17-1')`)
+		d17.rows(`insert into shares(id,file,uid,permission) values('sh17','f17-doc','v17-sup','read')`)
+		d17.rows(`insert into mail_logs(recipient_masked,purpose,channel,status,duration_ms,error_code,actor)
+			values('ol***@example.test','security','smtp','sent',5,'','v17-sup')`)
+		d17.rows(`update settings set vals=jsonb_set(vals,'{maxDays}','45'::jsonb) where section='links'`)
+		d17.rows("COMMIT")
+
+		// A. Inject mid-upgrade failure at rev 27 (after v18..v26 ran inside the tx):
+		// verify rev 27 was genuinely reached before failing, and the entire tx rolled back cleanly.
+		token = ""
+		var failedAttemptApplied []int64
+		reachedFailRev := false
+		onStorageMigrationApply = func(rev int64) {
+			failedAttemptApplied = append(failedAttemptApplied, rev)
+			if rev == 27 {
+				reachedFailRev = true
+				fail(503, "database", "synthetic_v18_v29_mid_upgrade_failure")
+			}
+		}
+		if p, ok := catchProblem(func() {
+			runStartupBootstrap(v17State)
+		}); !ok || p.status != 503 || p.code != "database" {
+			t.Fatalf("v17->v29 failure at rev 27 expected 503 database, got ok=%v %+v", ok, p)
+		}
+		onStorageMigrationApply = nil
+
+		if !reachedFailRev {
+			t.Fatalf("failure injection never reached target rev 27; applied=%v", failedAttemptApplied)
+		}
+		wantFailedSeq := []int64{18, 19, 20, 21, 22, 23, 24, 25, 26, 27}
+		if len(failedAttemptApplied) != len(wantFailedSeq) {
+			t.Fatalf("expected failed attempt sequence %v, got %v", wantFailedSeq, failedAttemptApplied)
+		}
+		for i, wantRev := range wantFailedSeq {
+			if failedAttemptApplied[i] != wantRev {
+				t.Fatalf("failed attempt sequence mismatch at %d: got %v want %v", i, failedAttemptApplied, wantFailedSeq)
+			}
+		}
+
+		// Version ledger must remain strictly {1..17}.
+		if v := d17.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17}" {
+			t.Fatalf("rolled-back v17->v27 upgrade left partial storage_revision: %s", v)
+		}
+		// Actual tables & columns from v18..v28 must ALL be absent after rollback.
+		for _, tbl := range []string{"user_groups", "user_group_members", "pool_rules", "media_metadata", "copy_jobs", "copy_items", "known_devices"} {
+			if d17.one("select 1 x from information_schema.tables where table_schema='drive' and table_name=$1", tbl) != nil {
+				t.Fatalf("rolled-back v17->v27 upgrade leaked table drive.%s", tbl)
+			}
+		}
+		for _, tc := range [][2]string{
+			{"links", "speed_bytes"},
+			{"pools", "weight_mode"},
+			{"upload_receipts", "conflict_copy"},
+			{"shares", "note"},
+			{"users", "delete_after"},
+			{"users", "status_changed_at"},
+			{"favorites", "created"},
+		} {
+			if d17.one("select 1 x from information_schema.columns where table_schema='drive' and table_name=$1 and column_name=$2", tc[0], tc[1]) != nil {
+				t.Fatalf("rolled-back v17->v27 upgrade leaked column drive.%s.%s", tc[0], tc[1])
+			}
+		}
+		// Pre-existing v17 data, custom settings, v12 mail_logs constraint & bootstrap files must remain intact.
+		lnkRB := d17.one("select (vals->>'maxDays')::int max_days, vals->>'monthlyAction' is null no_ma from settings where section='links'")
+		if lnkRB == nil || lnkRB.n("max_days") != 45 || !lnkRB.b("no_ma") {
+			t.Fatalf("rolled-back v17->v27 upgrade mutated settings.links: %v", lnkRB)
+		}
+		if d17.one("select pool from users where id='v17-usr'").s("pool") != "default" ||
+			d17.one("select name from files where id='f17-doc'").s("name") != "legacy-v17.txt" ||
+			d17.one("select 1 x from favorites where uid='v17-usr' and file='f17-doc'") == nil ||
+			d17.one("select 1 x from upload_receipts where id='rcpt17'") == nil ||
+			d17.one("select 1 x from shares where id='sh17'") == nil ||
+			d17.one("select count(*) n from mail_logs where purpose='security'").n("n") != 1 {
+			t.Fatal("rolled-back v17->v27 upgrade lost or corrupted legacy v17 data")
+		}
+		d17.rows("BEGIN")
+		var preV29InviteSQLState string
+		pPreInvite, okPreInvite := catchProblem(func() {
+			defer func() { preV29InviteSQLState = d17.lastSQLState }()
+			d17.rows(`insert into mail_logs(recipient_masked,purpose,channel,status,duration_ms,error_code,actor)
+				values('in***@example.test','invite','smtp','sent',1,'','v17-sup')`)
+		})
+		d17.rows("ROLLBACK")
+		if !okPreInvite || pPreInvite.status != 400 || preV29InviteSQLState != "23514" {
+			t.Fatalf("rolled-back v17 DB must still enforce v12 mail_logs purpose check (reject 'invite' 23514), got ok=%v %+v state=%q",
+				okPreInvite, pPreInvite, preV29InviteSQLState)
+		}
+		if _, err := os.Stat(keyPath); err != nil {
+			t.Fatalf("rolled-back v17->v27 upgrade must keep master.key: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(v17BulkDir, "default", ".drive")); err != nil {
+			t.Fatalf("rolled-back v17->v27 upgrade must keep default/.drive: %v", err)
+		}
+
+		// B. Clean retry upgrades v17 -> v29 in strict ascending order 18..29 and preserves/backfills all legacy data.
+		var applied []int64
+		onStorageMigrationApply = func(rev int64) { applied = append(applied, rev) }
+		token = ""
+		runStartupBootstrap(v17State)
+		onStorageMigrationApply = nil
+
+		if len(applied) != 12 {
+			t.Fatalf("v17->v29 retry expected 12 applied revisions (18..29), got %v", applied)
+		}
+		for i, rev := range applied {
+			if rev != int64(i+18) {
+				t.Fatalf("v17->v29 retry order mismatch at %d: got %v", i, applied)
+			}
+		}
+		if token != "" {
+			t.Fatal("populated v17->v29 upgraded instance must not issue a setup token")
+		}
+		if v := d17.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29}" {
+			t.Fatalf("unexpected v17->v29 upgraded storage_revision: %s", v)
+		}
+		if lnkUp := d17.settings("links"); lnkUp.n("maxDays") != 45 || lnkUp.s("monthlyAction") != "reject" {
+			t.Fatalf("v18 upgrade must preserve maxDays=45 and add monthlyAction='reject', got %v", lnkUp)
+		}
+		if prRow := d17.one("select pool_ids::text pids, allow_overflow from pool_rules where scope='user' and scope_id='v17-usr'"); prRow == nil || prRow.s("pids") != `["default"]` || prRow.b("allow_overflow") {
+			t.Fatalf("v19 retry backfill failed for v17-usr: %v", prRow)
+		}
+		if d17.one("select 1 x from pool_rules where scope='user' and scope_id='v17-sup'") != nil {
+			t.Fatal("v19 retry must not fabricate pool_rule for v17-sup with null pool")
+		}
+		if defPool := d17.one("select weight, weight_mode from pools where id='default'"); defPool == nil || defPool.n("weight") != 1 || defPool.s("weight_mode") != "manual" {
+			t.Fatalf("v20 retry must preserve existing pool weight_mode='manual', got %v", defPool)
+		}
+		if d17.one("select 1 x from information_schema.columns where table_schema='drive' and table_name='links' and column_name='speed_bytes'") == nil ||
+			d17.one("select 1 x from information_schema.tables where table_schema='drive' and table_name='media_metadata'") == nil ||
+			d17.one("select 1 x from information_schema.tables where table_schema='drive' and table_name='copy_jobs'") == nil ||
+			d17.one("select 1 x from information_schema.columns where table_schema='drive' and table_name='copy_items' and column_name='dest_pool'") == nil ||
+			d17.one("select 1 x from information_schema.tables where table_schema='drive' and table_name='known_devices'") == nil {
+			t.Fatal("v17->v29 retry missing expected v18/v21/v24/v25/v26 tables or columns")
+		}
+		if rcpt := d17.one("select conflict_copy, conflict_original_name, conflict_original_id from upload_receipts where id='rcpt17'"); rcpt == nil || rcpt.b("conflict_copy") || rcpt.s("conflict_original_name") != "" || rcpt.s("conflict_original_id") != "" {
+			t.Fatalf("v22 retry legacy upload_receipts defaults mismatch: %v", rcpt)
+		}
+		if sh := d17.one("select note from shares where id='sh17'"); sh == nil || sh.s("note") != "" {
+			t.Fatalf("v23 retry legacy shares.note mismatch: %v", sh)
+		}
+		if u27 := d17.one("select delete_after is null da_null, status_changed_at is null sc_null from users where id='v17-usr'"); u27 == nil || !u27.b("da_null") || !u27.b("sc_null") {
+			t.Fatalf("v27 retry legacy users soft-delete columns must stay NULL: %v", u27)
+		}
+		favRow := d17.one("select created, created is not null has_created from favorites where uid='v17-usr' and file='f17-doc'")
+		if favRow == nil || !favRow.b("has_created") || favRow.s("created") == "" {
+			t.Fatalf("v28 retry must preserve legacy favorite and backfill created: %v", favRow)
+		}
+		favCreated := favRow.s("created")
+		// v29 on pre-committed v12 mail_logs table: existing row preserved, 'invite' writable, invalid rejected with 23514.
+		if insInv := d17.one(`insert into mail_logs(recipient_masked,purpose,channel,status,duration_ms,error_code,actor)
+			values('in***@example.test','invite','smtp','sent',2,'','v17-sup') returning purpose`); insInv == nil || insInv.s("purpose") != "invite" {
+			t.Fatalf("v29 retry failed to write 'invite' into upgraded v12 mail_logs: %v", insInv)
+		}
+		d17.rows("BEGIN")
+		var v29BadSQLState string
+		pV29Bad, okV29Bad := catchProblem(func() {
+			defer func() { v29BadSQLState = d17.lastSQLState }()
+			d17.rows(`insert into mail_logs(recipient_masked,purpose,channel,status,duration_ms,error_code,actor)
+				values('in***@example.test','invalid_purpose','smtp','sent',1,'','v17-sup')`)
+		})
+		d17.rows("ROLLBACK")
+		if !okV29Bad || pV29Bad.status != 400 || pV29Bad.code != "invalid" || v29BadSQLState != "23514" {
+			t.Fatalf("v29 retry mail_logs_purpose_check failed to reject invalid_purpose (23514): ok=%v %+v state=%q",
+				okV29Bad, pV29Bad, v29BadSQLState)
+		}
+
+		// C. Repeated restart after reaching v29 is strictly idempotent (zero re-applied migrations, no duplicates).
+		applied = nil
+		onStorageMigrationApply = func(rev int64) { applied = append(applied, rev) }
+		runStartupBootstrap(v17State)
+		onStorageMigrationApply = nil
+		if len(applied) != 0 {
+			t.Fatalf("v17->v29 repeated restart must apply 0 migrations, got %v", applied)
+		}
+		if d17.one("select count(*) n from pool_rules where scope='user'").n("n") != 1 ||
+			d17.one("select created from favorites where uid='v17-usr' and file='f17-doc'").s("created") != favCreated ||
+			d17.one("select count(*) n from mail_logs").n("n") != 2 ||
+			d17.one("select count(*) n from users").n("n") != 2 ||
+			d17.one("select count(*) n from files").n("n") != 1 {
+			t.Fatal("v17->v29 repeated restart mutated or duplicated upgraded rows")
 		}
 	})
 }
