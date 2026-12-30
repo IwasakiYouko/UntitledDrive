@@ -6,6 +6,9 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -494,5 +497,263 @@ func TestMediaProbeYieldsToForegroundPlayback(t *testing.T) {
 	}
 	if foregroundPlaybackBusy() || mediaFGStreaming.Load() != 0 {
 		t.Fatalf("foreground playback stream counter leaked after preview exit: busy=%v streaming=%d", foregroundPlaybackBusy(), mediaFGStreaming.Load())
+	}
+}
+
+func TestAudioEmbeddedCoverMetadataAndNoVideoMisclassification(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	cookieA := seedUserSession(d, "mp-audio", "user", 64<<20)
+
+	prevRunner := mediaProbeRunner
+	t.Cleanup(func() { mediaProbeRunner = prevRunner })
+
+	// 1. Minimal synthetic ffprobe payload: MP3 with attached_pic cover + format tags.
+	withCover := M{
+		"format": M{
+			"format_name": "mp3",
+			"duration":    "183.500",
+			"tags": M{
+				"title":  "Night Walk",
+				"artist": "Unit Artist",
+				"album":  "First Album",
+			},
+		},
+		"streams": []any{
+			map[string]any{"index": float64(0), "codec_type": "audio", "codec_name": "mp3", "channels": float64(2)},
+			map[string]any{
+				"index":       float64(1),
+				"codec_type":  "video",
+				"codec_name":  "mjpeg",
+				"width":       float64(300),
+				"height":      float64(300),
+				"disposition": map[string]any{"attached_pic": float64(1)},
+			},
+		},
+	}
+	if vid, aud := codecs(withCover); vid != "" || aud != "mp3" {
+		t.Fatalf("codecs(withCover) misclassified attached_pic as video: video=%q audio=%q", vid, aud)
+	}
+	parsedCover, ok := parseMediaProbeInfo(withCover)
+	if !ok || parsedCover.videoCodec != "" || parsedCover.width != 0 || parsedCover.height != 0 ||
+		parsedCover.audioCodec != "mp3" || parsedCover.durationMs != 183500 || len(parsedCover.audioTracks) != 1 {
+		t.Fatalf("parseMediaProbeInfo(withCover) unexpected result: ok=%v %+v", ok, parsedCover)
+	}
+	amCover := extractAudioMeta(withCover)
+	if amCover.s("title") != "Night Walk" || amCover.s("artist") != "Unit Artist" ||
+		amCover.s("album") != "First Album" || !amCover.b("hasCover") {
+		t.Fatalf("extractAudioMeta(withCover) unexpected: %v", amCover)
+	}
+	if idx, cw, ch, found := findAudioCoverStream(withCover); !found || idx != 1 || cw != 300 || ch != 300 {
+		t.Fatalf("findAudioCoverStream(withCover) unexpected: idx=%d w=%d h=%d found=%v", idx, cw, ch, found)
+	}
+	if bkt := derivativeModeBucket("cover"); bkt != "thumbnail" {
+		t.Fatalf("derivativeModeBucket(cover) expected thumbnail, got %q", bkt)
+	}
+
+	// End-to-end background probe -> media_metadata -> GET /files/{id} omits videoCodec/width/height.
+	uploadFile := func(name string, payload []byte) M {
+		body, ct := multipartBody(t, "", name, payload)
+		rec := callDrive("POST", "/api/v1/files", cookieA, body, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	synMP3 := uploadFile("cover-track.mp3", []byte("synthetic-mp3-with-attached-pic"))
+	mediaProbeRunner = func(ctx context.Context, src string) M { return withCover }
+	if !runOneMediaProbeJob(d) {
+		t.Fatal("expected runOneMediaProbeJob to execute synthetic mp3 probe")
+	}
+	detMP3 := decodeJSON(t, callDrive("GET", "/api/v1/files/"+synMP3.s("id"), cookieA, nil, nil))
+	miMap, ok := detMP3["mediaInfo"].(map[string]any)
+	if !ok {
+		t.Fatalf("cover-track.mp3 detail missing mediaInfo: %v", detMP3)
+	}
+	miMP3 := M(miMap)
+	if miMP3.s("audioCodec") != "mp3" || miMP3.n("durationMs") != 183500 ||
+		miMP3.has("videoCodec") || miMP3.has("width") || miMP3.has("height") {
+		t.Fatalf("cover-track.mp3 mediaInfo must not classify attached_pic as video: %v", miMP3)
+	}
+
+	// 2. Ogg/Vorbis stream-tag fallback (TITLE/ALBUM_ARTIST/ALBUM) + oversized cover guard (>8000x8000).
+	oggBomb := M{
+		"format": M{"format_name": "ogg", "duration": "42.0"},
+		"streams": []any{
+			map[string]any{
+				"index": float64(0), "codec_type": "audio", "codec_name": "vorbis", "channels": float64(2),
+				"tags": map[string]any{"TITLE": "Stream Title", "ALBUM_ARTIST": "Album Artist", "ALBUM": "Stream Album"},
+			},
+			map[string]any{
+				"index": float64(1), "codec_type": "video", "codec_name": "png",
+				"width": float64(9000), "height": float64(9000),
+				"disposition": map[string]any{"attached_pic": float64(1)},
+			},
+		},
+	}
+	if vid, aud := codecs(oggBomb); vid != "" || aud != "vorbis" {
+		t.Fatalf("codecs(oggBomb) unexpected: video=%q audio=%q", vid, aud)
+	}
+	amBomb := extractAudioMeta(oggBomb)
+	if amBomb.s("title") != "Stream Title" || amBomb.s("artist") != "Album Artist" ||
+		amBomb.s("album") != "Stream Album" || amBomb.b("hasCover") {
+		t.Fatalf("extractAudioMeta(oggBomb) expected tags with hasCover=false (oversized guard), got %v", amBomb)
+	}
+
+	// 3. No-cover audio fallback.
+	noCover := M{
+		"format": M{
+			"format_name": "flac",
+			"duration":    "95.0",
+			"tags":        M{"title": "Solo Track"},
+		},
+		"streams": []any{
+			map[string]any{"index": float64(0), "codec_type": "audio", "codec_name": "flac", "channels": float64(2)},
+		},
+	}
+	if vid, aud := codecs(noCover); vid != "" || aud != "flac" {
+		t.Fatalf("codecs(noCover) unexpected: video=%q audio=%q", vid, aud)
+	}
+	parsedNoCover, ok := parseMediaProbeInfo(noCover)
+	if !ok || parsedNoCover.videoCodec != "" || parsedNoCover.width != 0 || parsedNoCover.height != 0 || parsedNoCover.audioCodec != "flac" {
+		t.Fatalf("parseMediaProbeInfo(noCover) unexpected: ok=%v %+v", ok, parsedNoCover)
+	}
+	amNoCover := extractAudioMeta(noCover)
+	if amNoCover.s("title") != "Solo Track" || amNoCover.has("artist") || amNoCover.has("album") || amNoCover.b("hasCover") {
+		t.Fatalf("extractAudioMeta(noCover) unexpected: %v", amNoCover)
+	}
+	if _, _, _, found := findAudioCoverStream(noCover); found {
+		t.Fatal("findAudioCoverStream(noCover) expected found=false")
+	}
+
+	// 4. Real ffprobe/ffmpeg cover extraction & no-cover 404 via existing isolated fixture (no committed media samples).
+	if _, e1 := exec.LookPath("ffmpeg"); e1 != nil {
+		t.Log("ffmpeg not installed; skipping real JPEG cover extraction sub-check")
+		return
+	}
+	if _, e2 := exec.LookPath("ffprobe"); e2 != nil {
+		t.Log("ffprobe not installed; skipping real JPEG cover extraction sub-check")
+		return
+	}
+	tmpDir := t.TempDir()
+	coverSrc := filepath.Join(tmpDir, "cover.jpg")
+	img := image.NewRGBA(image.Rect(0, 0, 32, 32))
+	for y := 0; y < 32; y++ {
+		for x := 0; x < 32; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 216, G: 101, B: 152, A: 255})
+		}
+	}
+	var jpgBuf bytes.Buffer
+	if err := jpeg.Encode(&jpgBuf, img, &jpeg.Options{Quality: 85}); err != nil {
+		t.Fatalf("encode synthetic cover jpg: %v", err)
+	}
+	if err := os.WriteFile(coverSrc, jpgBuf.Bytes(), 0600); err != nil {
+		t.Fatalf("write synthetic cover jpg: %v", err)
+	}
+	m4aWithCover := filepath.Join(tmpDir, "with-cover.m4a")
+	m4aNoCover := filepath.Join(tmpDir, "no-cover.m4a")
+	ctx, stop := context.WithTimeout(context.Background(), 20*time.Second)
+	defer stop()
+	if out, err := command(ctx, "ffmpeg", "-v", "error",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+		"-i", coverSrc,
+		"-map", "0:a:0", "-map", "1:v:0",
+		"-c:a", "aac", "-ac", "1", "-c:v", "copy", "-disposition:v:0", "attached_pic",
+		"-metadata", "title=Night Walk", "-metadata", "artist=Unit Artist", "-metadata", "album=First Album",
+		"-threads", "1", m4aWithCover).CombinedOutput(); err != nil {
+		t.Fatalf("synthesize m4a with cover failed: %v (%s)", err, string(out))
+	}
+	if out, err := command(ctx, "ffmpeg", "-v", "error",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+		"-c:a", "aac", "-ac", "1",
+		"-metadata", "title=Plain Audio",
+		"-threads", "1", m4aNoCover).CombinedOutput(); err != nil {
+		t.Fatalf("synthesize m4a without cover failed: %v (%s)", err, string(out))
+	}
+	rawWithCover, err := os.ReadFile(m4aWithCover)
+	if err != nil || len(rawWithCover) == 0 {
+		t.Fatalf("read with-cover.m4a: %v len=%d", err, len(rawWithCover))
+	}
+	rawNoCover, err := os.ReadFile(m4aNoCover)
+	if err != nil || len(rawNoCover) == 0 {
+		t.Fatalf("read no-cover.m4a: %v len=%d", err, len(rawNoCover))
+	}
+
+	upCover := uploadFile("with-cover.m4a", rawWithCover)
+
+	// Run real background probe on with-cover.m4a BEFORE uploading no-cover.m4a so job selection is deterministic.
+	mediaProbeRunner = probeMediaBackground
+	if !runOneMediaProbeJob(d) {
+		t.Fatal("expected runOneMediaProbeJob to run real ffprobe on with-cover.m4a")
+	}
+	upPlain := uploadFile("no-cover.m4a", rawNoCover)
+	detReal := decodeJSON(t, callDrive("GET", "/api/v1/files/"+upCover.s("id"), cookieA, nil, nil))
+	miRealMap, ok := detReal["mediaInfo"].(map[string]any)
+	if !ok {
+		t.Fatalf("with-cover.m4a detail missing mediaInfo: %v", detReal)
+	}
+	miReal := M(miRealMap)
+	if miReal.s("audioCodec") != "aac" || miReal.has("videoCodec") || miReal.has("width") || miReal.has("height") {
+		t.Fatalf("real with-cover.m4a mediaInfo misclassified attached_pic: %v", miReal)
+	}
+
+	// GET /files/{id}/media returns audioMeta tags + hasCover=true.
+	medRec := callDrive("GET", "/api/v1/files/"+upCover.s("id")+"/media", cookieA, nil, nil)
+	if medRec.Code != 200 {
+		t.Fatalf("GET /media with-cover.m4a: %d %s", medRec.Code, medRec.Body.String())
+	}
+	medJSON := decodeJSON(t, medRec)
+	amRealMap, ok := medJSON["audioMeta"].(map[string]any)
+	if !ok {
+		t.Fatalf("GET /media with-cover.m4a missing audioMeta: %v", medJSON)
+	}
+	amReal := M(amRealMap)
+	if amReal.s("title") != "Night Walk" || amReal.s("artist") != "Unit Artist" ||
+		amReal.s("album") != "First Album" || !amReal.b("hasCover") {
+		t.Fatalf("GET /media with-cover.m4a unexpected audioMeta: %v", amReal)
+	}
+
+	// GET /files/{id}/thumbnail extracts a real JPEG cover (NOT audio/mp4 transcode).
+	thumbRec := callDrive("GET", "/api/v1/files/"+upCover.s("id")+"/thumbnail", cookieA, nil, nil)
+	if thumbRec.Code != 200 {
+		t.Fatalf("GET /thumbnail with-cover.m4a expected 200, got %d %s", thumbRec.Code, thumbRec.Body.String())
+	}
+	if ct := thumbRec.Header().Get("Content-Type"); ct != "image/jpeg" {
+		t.Fatalf("GET /thumbnail with-cover.m4a expected Content-Type image/jpeg (not audio transcode), got %q", ct)
+	}
+	decoded, err := jpeg.Decode(bytes.NewReader(thumbRec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("GET /thumbnail with-cover.m4a returned invalid JPEG: %v", err)
+	}
+	if b := decoded.Bounds(); b.Dx() != 32 || b.Dy() != 32 {
+		t.Fatalf("GET /thumbnail with-cover.m4a unexpected JPEG dims: %dx%d", b.Dx(), b.Dy())
+	}
+
+	// No-cover .m4a: /media returns hasCover=false and /thumbnail returns 404 no_cover (NOT audio/mp4 transcode).
+	medPlainRec := callDrive("GET", "/api/v1/files/"+upPlain.s("id")+"/media", cookieA, nil, nil)
+	if medPlainRec.Code != 200 {
+		t.Fatalf("GET /media no-cover.m4a: %d %s", medPlainRec.Code, medPlainRec.Body.String())
+	}
+	amPlainMap, ok := decodeJSON(t, medPlainRec)["audioMeta"].(map[string]any)
+	if !ok {
+		t.Fatalf("GET /media no-cover.m4a missing audioMeta")
+	}
+	amPlain := M(amPlainMap)
+	if amPlain.s("title") != "Plain Audio" || amPlain.b("hasCover") {
+		t.Fatalf("GET /media no-cover.m4a unexpected audioMeta: %v", amPlain)
+	}
+	thumbPlainRec := callDrive("GET", "/api/v1/files/"+upPlain.s("id")+"/thumbnail", cookieA, nil, nil)
+	if thumbPlainRec.Code != 404 {
+		t.Fatalf("GET /thumbnail no-cover.m4a expected 404 no_cover (not audio transcode), got %d ct=%q body=%s",
+			thumbPlainRec.Code, thumbPlainRec.Header().Get("Content-Type"), thumbPlainRec.Body.String())
+	}
+	if code := decodeJSON(t, thumbPlainRec).s("code"); code != "no_cover" {
+		t.Fatalf("GET /thumbnail no-cover.m4a expected code=no_cover, got %q", code)
+	}
+	if entries, err := os.ReadDir(derivatives()); err == nil {
+		for _, ent := range entries {
+			if strings.HasSuffix(ent.Name(), ".m4a") {
+				t.Fatalf("audio /thumbnail must never produce .m4a audio transcode derivative: found %s", ent.Name())
+			}
+		}
 	}
 }
