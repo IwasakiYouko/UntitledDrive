@@ -3940,9 +3940,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(isMobile()||touchMode){open(x);return}
    if(selectMode&&!e.shiftKey){toggleSelection(x,i,'check');return}
    focus=x
-   if(e.shiftKey){if(!selected.size)multiOriginId=visible[anchor]?.id||x.id;visible.slice(Math.min(i,anchor),Math.max(i,anchor)+1).forEach(y=>selected.add(y))}
-   else if(e.ctrlKey||e.metaKey){if(selected.has(x))selected.delete(x);else{if(!selected.size)multiOriginId=x.id;selected.add(x)}}
-   else{anchor=i;selected.clear();multiOriginId=''}
+   if(e.shiftKey){selGen++;if(!selected.size)multiOriginId=visible[anchor]?.id||x.id;visible.slice(Math.min(i,anchor),Math.max(i,anchor)+1).forEach(y=>selected.add(y))}
+   else if(e.ctrlKey||e.metaKey){selGen++;if(selected.has(x))selected.delete(x);else{if(!selected.size)multiOriginId=x.id;selected.add(x)}}
+   else{anchor=i;if(selected.size){selGen++;selected.clear()}multiOriginId=''}
    draw()
   }
   el.ondblclick=e=>{
@@ -6070,7 +6070,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   if(signal.aborted||(typeof navigator!=='undefined'&&navigator.onLine===false))return
   if((!mountedOnce||!table.isConnected)&&!initialLoading){void fetchFiles();return}
-  if(needsOnlineRefresh&&!refreshInFlight&&!initialLoading){
+  if(needsOnlineRefresh&&!initialLoading){
    const nextReason=needsOnlineRefreshReason||'change'
    needsOnlineRefresh=false
    needsOnlineRefreshReason=''
