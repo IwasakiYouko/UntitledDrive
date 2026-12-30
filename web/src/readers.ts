@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {ApiError,api,base,download,response,type Entry} from './api'
-import {btn,card,closeText,copyStrict,date,div,h,hint,input,lang,load,message,modal,row,select,size,t,title,toast,retry,empty,trackIme} from './ui'
+import {btn,card,closeText,copyStrict,date,div,h,hint,input,lang,message,modal,row,select,size,t,title,toast,retry,empty,trackIme} from './ui'
 import {markdown} from './pages'
 
 export function param(path:string,k:string,value:string){
@@ -105,6 +105,7 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
  let reqSeq=0
  let disposed=false
  let focusAfterRun=false
+ let lastAlertKey=''
  const canNightRead=!opts?.isOffice&&!opts?.isPublic&&Boolean(opts?.tools)
  const isDarkOrBlack=()=>document.documentElement.dataset.mode==='dark'||document.documentElement.dataset.mode==='black'
  let nightMode=false
@@ -202,6 +203,7 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
    }else{
     body.replaceChildren(frame)
    }
+   lastAlertKey=''
    syncNightUI()
    if(focusAfterRun&&canRecoverPreviewFocus(dialog,body)){
     focusAfterRun=false
@@ -214,19 +216,23 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
    const shouldFocus=focusAfterRun&&canRecoverPreviewFocus(dialog,body)
    focusAfterRun=false
    if(opts?.isPublic&&e instanceof ApiError&&e.code==='password_required'){
+    const errMsg=message(e)
+    const errKey='pwd:'+errMsg
     const unlockBtn=btn('重新验证分享密码|Unlock link again|パスワードを再入力',()=>{dialog.close();opts.onAuthLost?.()},'outline')
     const st=h('div','mediaStatus stack',
-     h('p','wrap',message(e)),
+     h('p','wrap',errMsg),
      h('div','row mediaActions',unlockBtn)
     )
-    st.setAttribute('role','alert')
+    if(errKey!==lastAlertKey){lastAlertKey=errKey;st.setAttribute('role','alert')}
     body.replaceChildren(st)
     if(shouldFocus)unlockBtn.focus({preventScroll:true})
     return
    }
    if(e instanceof ApiError&&(e.status===401||e.status===403||e.status===404||e.status===410||e.status===429)){
-    const st=h('div','mediaStatus stack',h('p','wrap',message(e)))
-    st.setAttribute('role','alert')
+    const errMsg=message(e)
+    const errKey='auth:'+e.status+':'+errMsg
+    const st=h('div','mediaStatus stack',h('p','wrap',errMsg))
+    if(errKey!==lastAlertKey){lastAlertKey=errKey;st.setAttribute('role','alert')}
     body.replaceChildren(st)
     if(shouldFocus)dialog.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
     return
@@ -288,7 +294,8 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
     guide?h('p','muted wrap',guide):null,
     actions.length?h('div','row mediaActions',...actions):null
    )
-   errBox.setAttribute('role','alert')
+   const errKey='err:'+code+':'+headline+'\n'+guide
+   if(errKey!==lastAlertKey){lastAlertKey=errKey;errBox.setAttribute('role','alert')}
    body.replaceChildren(errBox)
    if(shouldFocus)(actions[actions.length-1]||dialog.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
   }finally{
@@ -1036,6 +1043,7 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  let reqSeq=0
  let copySeq=0
  let focusAfterRetry=false
+ let lastAlertKey=''
  const findIme=trackIme(find,ctrl.signal)
  const dialog=body.closest('dialog')
  const abort=()=>{ctrl.abort();reqCtrl?.abort();reqCtrl=null;copyCtrl?.abort();copyCtrl=null}
@@ -1043,6 +1051,7 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  opts?.signal?.addEventListener('abort',abort,{once:true})
  function show(buffer:ArrayBuffer,partial:boolean,totalBytes?:number,initialEtag=''){
  if(ctrl.signal.aborted||(dialog&&!dialog.open))return
+ lastAlertKey=''
  coding.value=detectTextEncoding(buffer,partial)
  const statusLive=h('span','srOnly')
  statusLive.setAttribute('aria-live','polite')
@@ -1099,7 +1108,6 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  const failCopy=(msg:string)=>{
   if(!isCopyActive())return
   toast(msg,true)
-  announceStatus(msg)
  }
  const runCopyAll=async()=>{
   if(!canCopyAll||copyBusy||!isCopyActive())return
@@ -1534,23 +1542,29 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
     return
    }
    if(opts?.isPublic&&e instanceof ApiError&&e.code==='password_required'){
+    const errMsg=message(e)
+    const errKey='pwd:'+errMsg
     const unlockBtn=btn('重新验证分享密码|Unlock link again|パスワードを再入力',()=>{dialog?.close();opts.onAuthLost?.()},'outline')
-    const st=h('div','mediaStatus stack',h('p','wrap',message(e)),h('div','row mediaActions',unlockBtn))
-    st.setAttribute('role','alert')
+    const st=h('div','mediaStatus stack',h('p','wrap',errMsg),h('div','row mediaActions',unlockBtn))
+    if(errKey!==lastAlertKey){lastAlertKey=errKey;st.setAttribute('role','alert')}
     body.replaceChildren(st)
     if(shouldFocus)unlockBtn.focus({preventScroll:true})
     return
    }
    if(e instanceof ApiError&&(e.status===401||e.status===403||e.status===404||e.status===410||e.status===429)){
-    const st=h('div','mediaStatus stack',h('p','wrap',message(e)))
-    st.setAttribute('role','alert')
+    const errMsg=message(e)
+    const errKey='auth:'+e.status+':'+errMsg
+    const st=h('div','mediaStatus stack',h('p','wrap',errMsg))
+    if(errKey!==lastAlertKey){lastAlertKey=errKey;st.setAttribute('role','alert')}
     body.replaceChildren(st)
     if(shouldFocus)dialog?.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
     return
    }
    const shownErr=(!(e instanceof ApiError)||e.status===502||e.status===504)?new ApiError(503,{code:'preview_read_interrupted',message:''}):e
-   const errEl=h('div','error',message(shownErr))
-   errEl.setAttribute('role','alert')
+   const errMsg=message(shownErr)
+   const errKey='err:'+errMsg
+   const errEl=h('div','error',errMsg)
+   if(errKey!==lastAlertKey){lastAlertKey=errKey;errEl.setAttribute('role','alert')}
    const retryBtn=btn(retry,()=>{focusAfterRetry=true;void run()},'outline')
    body.replaceChildren(errEl,retryBtn)
    if(shouldFocus)retryBtn.focus({preventScroll:true})
@@ -1571,36 +1585,30 @@ export interface ArchiveViewOptions{
 
 export function archiveView(body:HTMLElement,src:(action:string)=>string,opts?:ArchiveViewOptions){
  const ctrl=new AbortController()
+ let reqCtrl:AbortController|null=null
+ let reqSeq=0
+ let focusAfterRetry=false
+ let lastAlertKey=''
  const dialog=body.closest('dialog')
- dialog?.addEventListener('close',()=>ctrl.abort(),{once:true})
- opts?.signal?.addEventListener('abort',()=>ctrl.abort(),{once:true})
+ const abort=()=>{ctrl.abort();reqCtrl?.abort();reqCtrl=null}
+ dialog?.addEventListener('close',abort,{once:true})
+ opts?.signal?.addEventListener('abort',abort,{once:true})
  const readOnly=!!opts?.readOnly||!!opts?.previewOnly||!!opts?.isPublic
- void load(body,async()=>{
- let r:{items?:Array<{name:string;size:number;modifiedAt?:string}>}
- try{
-  r=await api<{items?:Array<{name:string;size:number;modifiedAt?:string}>}>(src('archive').slice(base.length),'GET',undefined,ctrl.signal)
- }catch(e){
-  if(ctrl.signal.aborted)return []
-  if(opts?.isPublic&&e instanceof ApiError&&e.code==='password_required'){
-   const st=h('div','mediaStatus stack',h('p','wrap',message(e)),h('div','row mediaActions',btn('重新验证分享密码|Unlock link again|パスワードを再入力',()=>{dialog?.close();opts.onAuthLost?.()},'outline')))
-   st.setAttribute('role','alert')
-   return [st]
-  }
-  if(e instanceof ApiError&&(e.status===401||e.status===403||e.status===404||e.status===410||e.status===429)){
-   const st=h('div','mediaStatus stack',h('p','wrap',message(e)))
-   st.setAttribute('role','alert')
-   return [st]
-  }
-  if(!(e instanceof ApiError)||(e.status===502||e.status===504)){
-   throw new ApiError(503,{code:'archive_read_interrupted',message:''})
-  }
-  throw e
- }
- if(ctrl.signal.aborted)return []
- if(!r||!Array.isArray(r.items)){
-  throw new ApiError(503,{code:'archive_read_interrupted',message:''})
- }
- const entries=r.items
+ const run=async()=>{
+  if(ctrl.signal.aborted||(dialog&&!dialog.open))return
+  reqCtrl?.abort()
+  const rc=new AbortController()
+  reqCtrl=rc
+  const seq=++reqSeq
+  body.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  try{
+   const r=await api<{items?:Array<{name:string;size:number;modifiedAt?:string}>}>(src('archive').slice(base.length),'GET',undefined,rc.signal)
+   if(ctrl.signal.aborted||rc.signal.aborted||seq!==reqSeq||(dialog&&!dialog.open))return
+   if(!r||!Array.isArray(r.items)){
+    throw new ApiError(503,{code:'archive_read_interrupted',message:''})
+   }
+   lastAlertKey=''
+   const entries=r.items
  const box=div(),path=row(),filter=input('entry','search')
  path.classList.add('archivePath')
  filter.placeholder=t('查找压缩包内的文件|Search archive|アーカイブを検索')
@@ -1669,8 +1677,50 @@ export function archiveView(body:HTMLElement,src:(action:string)=>string,opts?:A
  filter.oninput=()=>{if(!filterIme.active)show(curDir)}
  filter.addEventListener('compositionend',()=>show(curDir),{signal:ctrl.signal})
  show('')
- return [area]
- },ctrl.signal)
+   body.replaceChildren(area)
+   if(focusAfterRetry&&canRecoverPreviewFocus(dialog,body)){
+    focusAfterRetry=false
+    if(filter.isConnected)filter.focus({preventScroll:true})
+    else body.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
+   }else{
+    focusAfterRetry=false
+   }
+  }catch(e){
+   if(ctrl.signal.aborted||rc.signal.aborted||seq!==reqSeq||(dialog&&!dialog.open))return
+   const shouldFocus=focusAfterRetry&&canRecoverPreviewFocus(dialog,body)
+   focusAfterRetry=false
+   if(opts?.isPublic&&e instanceof ApiError&&e.code==='password_required'){
+    const errMsg=message(e)
+    const errKey='pwd:'+errMsg
+    const unlockBtn=btn('重新验证分享密码|Unlock link again|パスワードを再入力',()=>{dialog?.close();opts.onAuthLost?.()},'outline')
+    const st=h('div','mediaStatus stack',h('p','wrap',errMsg),h('div','row mediaActions',unlockBtn))
+    if(errKey!==lastAlertKey){lastAlertKey=errKey;st.setAttribute('role','alert')}
+    body.replaceChildren(st)
+    if(shouldFocus)unlockBtn.focus({preventScroll:true})
+    return
+   }
+   if(e instanceof ApiError&&(e.status===401||e.status===403||e.status===404||e.status===410||e.status===429)){
+    const errMsg=message(e)
+    const errKey='auth:'+e.status+':'+errMsg
+    const st=h('div','mediaStatus stack',h('p','wrap',errMsg))
+    if(errKey!==lastAlertKey){lastAlertKey=errKey;st.setAttribute('role','alert')}
+    body.replaceChildren(st)
+    if(shouldFocus)dialog?.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
+    return
+   }
+   const shownErr=(!(e instanceof ApiError)||e.status===502||e.status===504)?new ApiError(503,{code:'archive_read_interrupted',message:''}):e
+   const errMsg=message(shownErr)
+   const errKey='err:'+errMsg
+   const errEl=h('div','error',errMsg)
+   if(errKey!==lastAlertKey){lastAlertKey=errKey;errEl.setAttribute('role','alert')}
+   const retryBtn=btn(retry,()=>{focusAfterRetry=true;void run()},'outline')
+   body.replaceChildren(errEl,retryBtn)
+   if(shouldFocus)retryBtn.focus({preventScroll:true})
+  }finally{
+   if(reqCtrl===rc)reqCtrl=null
+  }
+ }
+ void run()
 }
 
 const RESUME_STORAGE_KEY='drive.playback.resume'

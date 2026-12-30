@@ -586,6 +586,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   const slot=h('section','scroll',h('div','loading',t('加载中…|Loading…|読み込み中…')))
   const routeHash=location.hash
   let driveMountSeq=0
+  let lastMountErrMsg=''
   const canFocusSlot=()=>{
    if(signal.aborted||location.hash!==routeHash||!slot.isConnected||document.querySelector('dialog[open]'))return false
    const active=document.activeElement
@@ -598,6 +599,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
    slot.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
    void lazyChunk(()=>import('./drive')).then(m=>{
     if(signal.aborted||location.hash!==routeHash||mySeq!==driveMountSeq||!slot.isConnected)return
+    lastMountErrMsg=''
     const shouldFocus=fromRetry&&canFocusSlot()
     slot.setAttribute('aria-busy','false')
     const driveEl=m.drive(page,arg,signal,scope)
@@ -609,8 +611,12 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
    },e=>{
     if(signal.aborted||location.hash!==routeHash||mySeq!==driveMountSeq||!slot.isConnected)return
     slot.setAttribute('aria-busy','false')
-    const errEl=h('div','error',message(e))
-    errEl.setAttribute('role','alert')
+    const errMsg=message(e)
+    const errEl=h('div','error',errMsg)
+    if(errMsg!==lastMountErrMsg){
+     lastMountErrMsg=errMsg
+     errEl.setAttribute('role','alert')
+    }
     const refreshBtn=btn('刷新页面|Refresh page|ページを再読み込み',()=>location.reload(),'primary')
     const retryBtn=isModuleExecError(e)?null:btn(retry,()=>mountDrive(true),'outline')
     slot.replaceChildren(div(errEl,row(refreshBtn,retryBtn)))
@@ -637,7 +643,10 @@ export function mount(root:HTMLElement){
  let committedHash=location.hash
  let revertingHash=false
  let focusAfterStartupRetry=false
+ let lastStartupErrKey=''
  function route(){
+ const fromStartupRetry=focusAfterStartupRetry
+ focusAfterStartupRetry=false
  ctrl.abort();ctrl=new AbortController()
  abortPendingLangPref()
  const signal=ctrl.signal
@@ -779,6 +788,8 @@ export function mount(root:HTMLElement){
  let pageData:Data|null=null,unavailable=false,retrying=false,retryErr=''
  let pagesMod:typeof import('./pages')|null=null
  let chunkErr:unknown=null
+ let lastChunkAlertMsg=''
+ let lastApiAlertMsg=''
  let histEl:HTMLElement|null=null
  let histCtrl:AbortController|null=null
  let loadSeq=0
@@ -844,11 +855,15 @@ export function mount(root:HTMLElement){
   sec.lang=readLang==='zh'?'zh-CN':readLang
   return sec
  }
- const renderChunkFailure=(focusRetry=false)=>{
+ const renderChunkFailure=(focusRetry=false,announceErr=false)=>{
   syncLangButtons()
   disposeHistory()
-  const errEl=h('div','error',message(chunkErr))
-  errEl.role='alert'
+  const errMsg=message(chunkErr)
+  const errEl=h('div','error',errMsg)
+  if(announceErr&&errMsg!==lastChunkAlertMsg){
+   lastChunkAlertMsg=errMsg
+   errEl.role='alert'
+  }
   const canRetry=!isModuleExecError(chunkErr)
   const refreshBtn=btn(refreshPageLabel,()=>location.reload(),'primary')
   const retryBtn=canRetry?btn(retrying?'正在重试…|Retrying…|再試行中…':retry,()=>void loadPage(true),'outline'):null
@@ -869,7 +884,7 @@ export function mount(root:HTMLElement){
   const focusEl=retryBtn||refreshBtn
   if(focusRetry&&focusEl.isConnected&&canFocusIn(text))focusEl.focus({preventScroll:true})
  }
- const renderLoaded=(rebuildHistory=false)=>{
+ const renderLoaded=(rebuildHistory=false,announceRetryErr=false)=>{
   syncLangButtons()
   const mod=pagesMod,data=pageData
   if(!mod||!data)return
@@ -879,6 +894,13 @@ export function mount(root:HTMLElement){
    retrying,
    retryError:retryErr
   })
+  if(retryErr){
+   if(announceRetryErr&&retryErr!==lastApiAlertMsg){
+    lastApiAlertMsg=retryErr
+   }else{
+    rendered.el.querySelectorAll('[role="alert"]').forEach(el=>el.removeAttribute('role'))
+   }
+  }
   contentSlot.replaceChildren(rendered.el)
   if(rebuildHistory){
    disposeHistory()
@@ -962,6 +984,7 @@ export function mount(root:HTMLElement){
      if(signal.aborted||ctrl.signal.aborted||mySeq!==loadSeq||!text.isConnected)return
      pagesMod=mod
      chunkErr=null
+     lastChunkAlertMsg=''
      if(hadChunkErr&&fromRetry){
       retrying=false
       text.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
@@ -970,7 +993,7 @@ export function mount(root:HTMLElement){
      if(signal.aborted||ctrl.signal.aborted||mySeq!==loadSeq||!text.isConnected)return
      retrying=false
      chunkErr=e
-     renderChunkFailure(fromRetry)
+     renderChunkFailure(fromRetry,true)
      return
     }
    }
@@ -994,15 +1017,15 @@ export function mount(root:HTMLElement){
     const r=await api('/pages/'+page,'GET',undefined,ctrl.signal)
     if(signal.aborted||ctrl.signal.aborted||mySeq!==loadSeq||!text.isConnected)return
     if(!r||typeof r!=='object'||Array.isArray(r)||r.slug!==page||typeof r.published!=='boolean')throw new TypeError('invalid page response')
-    pageData=r;unavailable=false;retrying=false;retryErr=''
-    renderLoaded(true)
+    pageData=r;unavailable=false;retrying=false;retryErr='';lastApiAlertMsg=''
+    renderLoaded(true,false)
     if(fromRetry&&canFocusIn(text))text.focus({preventScroll:true})
    }catch(e){
     if(signal.aborted||ctrl.signal.aborted||mySeq!==loadSeq||!text.isConnected||(e instanceof DOMException&&e.name==='AbortError'))return
     retrying=false
     retryErr=fromRetry?message(e):''
     pageData={slug:page,published:false,operatorConfigured:false};unavailable=true
-    renderLoaded(true)
+    renderLoaded(true,true)
     if(fromRetry&&canFocusIn(text)){
      text.querySelector<HTMLElement>('[data-page-retry="1"]')?.focus({preventScroll:true})
     }
@@ -1023,8 +1046,7 @@ export function mount(root:HTMLElement){
   try{
    const [site,me]=await Promise.all([api('/setup'),api<User>('/me').catch(e=>{if(e.status===401)return undefined;throw e})])
    if(signal.aborted)return
-   const shouldFocus=focusAfterStartupRetry
-   focusAfterStartupRetry=false
+   lastStartupErrKey=''
    state.site=site;state.user=me;ready=true
    if(state.site.installed){
     clearSetupDraftStorage()
@@ -1038,25 +1060,34 @@ export function mount(root:HTMLElement){
    }
    syncTheme()
    queueMicrotask(()=>{
+    if(signal.aborted)return
+    const activeBefore=document.activeElement
+    const canFocusAfterSuccess=fromStartupRetry&&!document.querySelector('dialog[open]')&&(!activeBefore||activeBefore===document.body||!activeBefore.isConnected||pending.contains(activeBefore))
     route()
-    if(shouldFocus&&!document.querySelector('dialog[open]')&&(document.activeElement===document.body||document.activeElement===null)){
+    if(canFocusAfterSuccess&&!document.querySelector('dialog[open]')&&(document.activeElement===document.body||document.activeElement===null)){
      root.querySelector<HTMLElement>('main button:not(:disabled),main a[href],main input:not(:disabled),main select:not(:disabled),main textarea:not(:disabled)')?.focus({preventScroll:true})
     }
    })
   }catch(e){
    if(signal.aborted)return
-   const shouldFocus=focusAfterStartupRetry
-   focusAfterStartupRetry=false
+   const activeBefore=document.activeElement
+   const canFocusRetry=fromStartupRetry&&!document.querySelector('dialog[open]')&&(!activeBefore||activeBefore===document.body||!activeBefore.isConnected||pending.contains(activeBefore))
    const info=classifyErrorPage(e)
+   const errKey=info.kind+':'+(info.requestId||'')
    const errCard=statusStateCard({
     kind:info.kind,
     standalone:true,
     requestId:info.requestId,
     onRetry:()=>{focusAfterStartupRetry=true;ready=false;route()},
-    onHome:()=>{if(location.pathname!=='/'||location.search)history.replaceState(null,'','/');location.hash='#/files';ready=false;route()}
+    onHome:()=>{lastStartupErrKey='';if(location.pathname!=='/'||location.search)history.replaceState(null,'','/');location.hash='#/files';ready=false;route()}
    })
+   if(errKey===lastStartupErrKey){
+    errCard.querySelectorAll('[role="alert"]').forEach(el=>el.removeAttribute('role'))
+   }else{
+    lastStartupErrKey=errKey
+   }
    root.replaceChildren(h('main','center',errCard))
-   if(shouldFocus&&errCard.isConnected&&!document.querySelector('dialog[open]')){
+   if(canFocusRetry&&errCard.isConnected&&!document.querySelector('dialog[open]')){
     errCard.querySelector<HTMLElement>('[data-status-action="retry"]')?.focus({preventScroll:true})
    }
   }
