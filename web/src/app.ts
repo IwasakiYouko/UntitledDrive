@@ -701,11 +701,14 @@ export function mount(root:HTMLElement){
   const arrow=h('span','',' ↗');arrow.setAttribute('aria-hidden','true')
   const sr=h('span','srOnly',L('（在新窗口打开外部链接）| (opens external link in a new tab)|（外部リンクを新しいタブで開きます）'))
   repoA.append(arrow,sr)
+  const knownSiteName=typeof state.site?.siteName==='string'?state.site.siteName.trim():''
   const sec=h('section','stack legalBox',
    h('h1','',L(pages.about)),
    h('p','muted wrap',L('页面组件暂未加载，以下显示基础软件信息；完整内置说明与离线许可原文将在恢复连接并重试后展示。|The page component could not be loaded yet; basic software details are shown below. Full built-in notices and offline license texts will appear after reconnecting and retrying.|ページコンポーネントを読み込めなかったため基本情報のみ表示しています。接続回復後に再試行すると組み込み案内とオフラインライセンス原文が表示されます。')),
    h('ul','stack',
-    h('li','',L('站点名称：|Site name: |サイト名：'),h('strong','',brand())),
+    h('li','',L('站点名称：|Site name: |サイト名：'),knownSiteName
+     ?h('strong','',knownSiteName)
+     :h('span','muted',L('站点信息暂不可用，暂无法确认|Temporarily unavailable; cannot verify yet|サイト情報を読み込めないため確認できません'))),
     h('li','',L('所用软件：|Software: |使用ソフトウェア：'),h('strong','','UntitledDrive')),
     h('li','',L('官方项目（GitHub，仅在点击时打开，本页不主动联网）：|Official project (GitHub; opened only on click, never fetched automatically): |公式プロジェクト（GitHub・クリック時のみ開き自動接続しません）：'),repoA),
     h('li','',L('软件许可证：|Software license: |ソフトウェアライセンス：'),h('strong','','GNU Affero General Public License v3.0 only (AGPL-3.0-only)'))
@@ -720,8 +723,10 @@ export function mount(root:HTMLElement){
   disposeHistory()
   const errEl=h('div','error',message(chunkErr))
   errEl.role='alert'
-  const retryBtn=btn(retry,()=>void loadPage(true),'outline')
+  const retryBtn=btn(retrying?'正在重试…|Retrying…|再試行中…':retry,()=>void loadPage(true),'outline')
   retryBtn.dataset.pageRetry='1'
+  retryBtn.disabled=retrying
+  if(retrying)retryBtn.setAttribute('aria-busy','true')
   const fallbackHeading=page!=='about'?h('h1','',pickPageLang(readLang,pages[page]||page)):null
   if(fallbackHeading)fallbackHeading.lang=readLang==='zh'?'zh-CN':readLang
   const kids:Child[]=[
@@ -789,6 +794,7 @@ export function mount(root:HTMLElement){
  const loadPage=async(fromRetry=false)=>{
   if(signal.aborted||!text.isConnected)return
   const hadStaticPage=Boolean(pagesMod&&pageData)
+  const hadChunkErr=Boolean(!pagesMod&&chunkErr)
   abortInflight()
   const mySeq=loadSeq
   const ctrl=new AbortController()
@@ -799,6 +805,9 @@ export function mount(root:HTMLElement){
    if(hadStaticPage&&fromRetry){
     retrying=true;retryErr=''
     renderLoaded(false)
+   }else if(hadChunkErr&&fromRetry){
+    retrying=true;retryErr=''
+    renderChunkFailure(false)
    }else{
     chunkErr=null
     retrying=false;retryErr=''
@@ -811,8 +820,13 @@ export function mount(root:HTMLElement){
      if(signal.aborted||ctrl.signal.aborted||mySeq!==loadSeq||!text.isConnected)return
      pagesMod=mod
      chunkErr=null
+     if(hadChunkErr&&fromRetry){
+      retrying=false
+      text.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+     }
     }catch(e){
      if(signal.aborted||ctrl.signal.aborted||mySeq!==loadSeq||!text.isConnected)return
+     retrying=false
      chunkErr=e
      renderChunkFailure(fromRetry)
      return

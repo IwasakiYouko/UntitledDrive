@@ -331,7 +331,10 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
 
  if(slug==='about'){
   const fixed=(data.fixed&&typeof data.fixed==='object'?data.fixed:{}) as Data
-  const sName=String(fixed.siteName||data.siteName||brand())
+  const knownSiteName=(typeof fixed.siteName==='string'&&fixed.siteName.trim()?fixed.siteName.trim():'')
+   ||(typeof data.siteName==='string'&&data.siteName.trim()?data.siteName.trim():'')
+   ||(typeof state.site?.siteName==='string'&&state.site.siteName.trim()?state.site.siteName.trim():'')
+  const sName=knownSiteName||(opts?.unavailable?L('本站点|This site|本サイト'):brand())
   const pName=String(fixed.projectName||'UntitledDrive')
   const pUrl=String(fixed.projectUrl||'https://github.com/IwasakiYouko/UntitledDrive')
   const lic=String(fixed.license||'AGPL-3.0-only')
@@ -449,7 +452,9 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
   }
 
   const infoItems:Child[]=[
-   h('li','',L('站点名称：|Site name: |サイト名：'),h('strong','',sName)),
+   h('li','',L('站点名称：|Site name: |サイト名：'),knownSiteName||!opts?.unavailable
+    ?h('strong','',sName)
+    :h('span','muted',L('站点信息暂不可用，暂无法确认|Temporarily unavailable; cannot verify yet|サイト情報を読み込めないため確認できません'))),
    h('li','',L('所用软件：|Software: |使用ソフトウェア：'),h('strong','',pName)),
    hasVersion?h('li','',L('当前版本：|Running version: |現在のバージョン：'),h('strong','',versionText)):null,
    updSummary?h('li','',L('更新提示状态（仅超级管理员可见，基于本地缓存，浏览本页不联网）：|Update notice status (superadmin only, cached locally; viewing never connects): |更新状態（最高管理者のみ・ローカルキャッシュ表示）：'),h('span','wrap',formatUpdateSummary(updSummary)),' ',link(L('前往站点与代理查看|Manage in Site & Proxy|サイトとプロキシで確認'),'admin/site','outline')):null,
