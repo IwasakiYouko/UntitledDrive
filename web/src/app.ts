@@ -722,7 +722,10 @@ export function mount(root:HTMLElement){
   errEl.role='alert'
   const retryBtn=btn(retry,()=>void loadPage(true),'outline')
   retryBtn.dataset.pageRetry='1'
+  const fallbackHeading=page!=='about'?h('h1','',pickPageLang(readLang,pages[page]||page)):null
+  if(fallbackHeading)fallbackHeading.lang=readLang==='zh'?'zh-CN':readLang
   const kids:Child[]=[
+   fallbackHeading,
    errEl,
    row(btn(refreshPageLabel,()=>location.reload(),'primary'),retryBtn),
    page==='about'?renderAboutChunkFallback():null
@@ -827,7 +830,7 @@ export function mount(root:HTMLElement){
    try{
     const r=await api('/pages/'+page,'GET',undefined,ctrl.signal)
     if(signal.aborted||ctrl.signal.aborted||mySeq!==loadSeq||!text.isConnected)return
-    if(!r||typeof r!=='object'||Array.isArray(r))throw new TypeError('invalid page response')
+    if(!r||typeof r!=='object'||Array.isArray(r)||r.slug!==page||typeof r.published!=='boolean')throw new TypeError('invalid page response')
     pageData=r;unavailable=false;retrying=false;retryErr=''
     renderLoaded(true)
     if(fromRetry&&canFocusIn(text))text.focus({preventScroll:true})

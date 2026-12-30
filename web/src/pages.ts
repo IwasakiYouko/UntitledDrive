@@ -12,7 +12,9 @@ function pickLang(l:PageLang,s:string){
  const parts=s.split('|')
  return parts.length===3?parts[l==='en'?1:l==='ja'?2:0]:s
 }
+const pageLangs:PageLang[]=['zh','en','ja']
 const pageLangNames:Record<PageLang,string>={zh:'简体中文',en:'English',ja:'日本語'}
+const toHtmlLang=(l:PageLang)=>l==='zh'?'zh-CN':l
 const safeInternalPages=new Set(['/privacy','/terms','/about','/operator'])
 
 function applyPlainVars(text:string,vars?:Record<string,string>):string{
@@ -90,11 +92,11 @@ function isTableSepLine(line:string):boolean{
  const cells=splitTableRow(tLine)
  return cells.length>0&&cells.every(c=>/^:?-{3,}:?$/.test(c))
 }
-export function markdownWithStats(source:string,contentLang?:PageLang,vars?:Record<string,string>,opts?:{relativeRepoBase?:string}):{el:HTMLElement;ignoredCount:number}{
+export function markdownWithStats(source:string,contentLang?:PageLang,vars?:Record<string,string>,opts?:{relativeRepoBase?:string;uiLang?:PageLang}):{el:HTMLElement;ignoredCount:number}{
  const article=h('article','wrap stack')
- if(contentLang)article.lang=contentLang==='zh'?'zh-CN':contentLang
- const uiL:PageLang=contentLang||normalizeLangCode(lang())
- const inlineOpts={...opts,readLang:uiL}
+ if(contentLang)article.lang=toHtmlLang(contentLang)
+ const uiL:PageLang=contentLang||opts?.uiLang||normalizeLangCode(lang())
+ const inlineOpts={relativeRepoBase:opts?.relativeRepoBase,readLang:uiL}
  const stats={ignored:0}
  const lines=source.split(/\r?\n/)
  let code:HTMLElement|undefined,ul:HTMLElement|undefined,ol:HTMLElement|undefined
@@ -165,26 +167,28 @@ export function markdown(source:string,contentLang?:PageLang){
  return markdownWithStats(source,contentLang).el
 }
 export function resolveLocalizedPage(data:Data,readLang:PageLang){
- const titles=(data.titles&&typeof data.titles==='object'?data.titles:{}) as Data
- const bodies=(data.bodies&&typeof data.bodies==='object'?data.bodies:{}) as Data
+ const titles=(data.titles&&typeof data.titles==='object'&&!Array.isArray(data.titles)?data.titles:{}) as Data
+ const bodies=(data.bodies&&typeof data.bodies==='object'&&!Array.isArray(data.bodies)?data.bodies:{}) as Data
  const fb=normalizeLangCode(data.fallbackLocale||state.site?.locale)
  const order:PageLang[]=[]
  for(const l of [readLang,fb,'zh','en','ja'] as PageLang[]){
   if(!order.includes(l))order.push(l)
  }
- let resolvedTitle='',resolvedBody='',bodyLang:PageLang|''=''
- for(const l of order){if(typeof titles[l]==='string'&&titles[l].trim()){resolvedTitle=titles[l].trim();break}}
+ let resolvedTitle='',titleLang:PageLang|''='',resolvedBody='',bodyLang:PageLang|''=''
+ for(const l of order){if(typeof titles[l]==='string'&&titles[l].trim()){resolvedTitle=titles[l].trim();titleLang=l;break}}
  for(const l of order){if(typeof bodies[l]==='string'&&bodies[l].trim()){resolvedBody=bodies[l];bodyLang=l;break}}
- const legacyTitle=typeof data.legacyTitle==='string'?data.legacyTitle:typeof data.title==='string'&&!resolvedTitle?data.title:''
- const legacyBody=typeof data.legacyBody==='string'?data.legacyBody:typeof data.body==='string'&&!resolvedBody?data.body:''
- const hasMultiBodies=Object.values(bodies).some(v=>typeof v==='string'&&v.trim()!=='')
- const hasMultiTitles=Object.values(titles).some(v=>typeof v==='string'&&v.trim()!=='')
+ const rawLegacyTitle=typeof data.legacyTitle==='string'?data.legacyTitle:typeof data.title==='string'&&!resolvedTitle?data.title:''
+ const legacyTitle=rawLegacyTitle.trim()
+ const rawLegacyBody=typeof data.legacyBody==='string'?data.legacyBody:typeof data.body==='string'&&!resolvedBody?data.body:''
+ const legacyBody=rawLegacyBody.trim()?rawLegacyBody:''
+ const hasMultiBodies=pageLangs.some(l=>typeof bodies[l]==='string'&&bodies[l].trim()!=='')
+ const hasMultiTitles=pageLangs.some(l=>typeof titles[l]==='string'&&titles[l].trim()!=='')
  let isLegacy=false
  if(!resolvedTitle)resolvedTitle=legacyTitle
  if(!resolvedBody&&!hasMultiBodies&&legacyBody){resolvedBody=legacyBody;isLegacy=true}
  else if(!hasMultiBodies&&!hasMultiTitles&&(legacyTitle||legacyBody)){isLegacy=true}
  const isFallback=Boolean(bodyLang&&bodyLang!==readLang)
- return {title:resolvedTitle,body:resolvedBody,bodyLang,isFallback,isLegacy}
+ return {title:resolvedTitle,titleLang,body:resolvedBody,bodyLang,isFallback,isLegacy}
 }
 const providerDisplay:Record<string,string>={
  oauth2:'OAuth2|OAuth2|OAuth2',
@@ -228,18 +232,24 @@ function formatLocalTime(raw:unknown,readLang:PageLang):string{
 export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opts?:{isPreview?:boolean;unavailable?:boolean;historical?:boolean;onRetry?:()=>void;retrying?:boolean;retryError?:string}):{el:HTMLElement;ignoredCount:number}{
  const L=(s:string)=>pickLang(readLang,s)
  const container=div()
- container.lang=readLang==='zh'?'zh-CN':readLang
+ container.lang=toHtmlLang(readLang)
  const published=data.published===true
- const resolved=published?resolveLocalizedPage(data,readLang):{title:'',body:'',bodyLang:'' as PageLang|'',isFallback:false,isLegacy:false}
+ const resolved=published?resolveLocalizedPage(data,readLang):{title:'',titleLang:'' as PageLang|'',body:'',bodyLang:'' as PageLang|'',isFallback:false,isLegacy:false}
  const headingText=resolved.title||pickLang(readLang,pages[slug]||slug)
- container.append(h('h1','',headingText))
+ const headingEl=h('h1','',headingText)
+ if(resolved.titleLang&&resolved.titleLang!==readLang)headingEl.lang=toHtmlLang(resolved.titleLang)
+ container.append(headingEl)
  let ignoredCount=0
 
  if(opts?.unavailable){
   const noticeMsg=h('p','wrap',L('站点信息暂时无法读取，当前显示程序内置的通用说明。|Site details are temporarily unavailable; showing built-in generic notices.|サイト情報を一時的に読み込めないため、組み込みの一般的な案内を表示しています。'))
   noticeMsg.role='status'
   const errNote=opts.retryError?h('p','error wrap',opts.retryError):null
-  if(errNote)errNote.role='alert'
+  if(errNote){
+   errNote.role='alert'
+   const uiLang=normalizeLangCode(lang())
+   if(uiLang!==readLang)errNote.lang=toHtmlLang(uiLang)
+  }
   const retryBtn=opts.onRetry?btn(L(opts.retrying?'正在重试…|Retrying…|再試行中…':'重新读取|Retry|再試行'),opts.onRetry,'outline'):null
   if(retryBtn){
    retryBtn.dataset.pageRetry='1'
@@ -313,7 +323,7 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
   }else if(isLegacy){
    kids.push(h('p','envNotice wrap',L('以下为单语言历史已发布正文，原文已保留。|Showing preserved legacy single-language published text.|従来の単一言語で公開された原文をそのまま表示しています。')))
   }
-  const rendered=markdownWithStats(rawBody,bodyLang||undefined,vars,mdOpts?.relativeRepoBase?{relativeRepoBase:mdOpts.relativeRepoBase}:undefined)
+  const rendered=markdownWithStats(rawBody,bodyLang||undefined,vars,{relativeRepoBase:mdOpts?.relativeRepoBase,uiLang:readLang})
   ignoredCount+=rendered.ignoredCount
   kids.push(rendered.el)
   container.append(h('section','stack legalBox',...kids))
@@ -689,7 +699,7 @@ export function openPageVersionModal(slug:string,version:number,initialLang:Page
   try{
    const r=await api(`/pages/${slug}/versions/${version}`,'GET',undefined,ctrl.signal)
    if(ctrl.signal.aborted||signal?.aborted||!dlg.open||mySeq!==reqSeq)return
-   if(!r||typeof r!=='object'||Array.isArray(r)||(r.version!=null&&Number(r.version)!==version)){
+   if(!r||typeof r!=='object'||Array.isArray(r)||r.slug!==slug||r.published!==true||Number(r.version)!==version){
     throw new TypeError('invalid page version response')
    }
    vData=r
@@ -718,7 +728,9 @@ export function legalHistorySection(slug:string,data:Data|null,getLang:()=>PageL
  details.append(summary,host)
  const L=(s:string)=>pickLang(getLang(),s)
  const syncSummary=()=>{
-  summary.textContent=L('查看旧版本|View earlier versions|以前の版を見る')+(count>0?` (${count})`:'')
+  const curLang=getLang()
+  details.lang=toHtmlLang(curLang)
+  summary.textContent=pickLang(curLang,'查看旧版本|View earlier versions|以前の版を見る')+(count>0?` (${count})`:'')
  }
  syncSummary()
  let loaded=false,loading=false,reqSeq=0
@@ -738,6 +750,8 @@ export function legalHistorySection(slug:string,data:Data|null,getLang:()=>PageL
   if(loadErr!==null){
    const errEl=h('p','error wrap',message(loadErr))
    errEl.role='alert'
+   const uiLang=normalizeLangCode(lang())
+   if(uiLang!==getLang())errEl.lang=toHtmlLang(uiLang)
    const retryBtn=btn(L('重试|Retry|再試行'),()=>{void loadHistory(true)},'outline')
    host.replaceChildren(errEl,retryBtn)
    if(focusMode==='retry-err'&&retryBtn.isConnected&&canFocusWithin(host))retryBtn.focus({preventScroll:true})
@@ -782,7 +796,7 @@ export function legalHistorySection(slug:string,data:Data|null,getLang:()=>PageL
   try{
    const res=await api(`/pages/${slug}/history`,'GET',undefined,ctrl.signal)
    if(ctrl.signal.aborted||signal?.aborted||!details.isConnected||mySeq!==reqSeq)return
-   if(!res||typeof res!=='object'||!Array.isArray(res.items)){
+   if(!res||typeof res!=='object'||Array.isArray(res)||res.slug!==slug||!Array.isArray(res.items)){
     throw new TypeError('invalid page history response')
    }
    loading=false
@@ -938,7 +952,7 @@ export function openLegalModal(
   try{
    const r=await api('/pages/'+slug,'GET',undefined,ctrl.signal)
    if(ctrl.signal.aborted||modalCtrl.signal.aborted||!dlg.open||mySeq!==reqSeq)return
-   if(!r||typeof r!=='object'||Array.isArray(r))throw new TypeError('invalid page response')
+   if(!r||typeof r!=='object'||Array.isArray(r)||r.slug!==slug||typeof r.published!=='boolean')throw new TypeError('invalid page response')
    pageData=r;unavailable=false;retrying=false;retryErr=''
    render(true)
    const published=r.published===true
