@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -377,6 +378,214 @@ func TestLegacyPreV28SnapshotFavoritesRestoreAndOrdering(t *testing.T) {
 		filtItems := filtResp["items"].([]any)
 		if filtResp.n("total") != 1 || len(filtItems) != 1 || M(filtItems[0].(map[string]any)).s("id") != "legfav-u" {
 			t.Fatalf("filtered /admin/users mismatch: %v", filtResp)
+		}
+	})
+}
+
+func TestLegacyPreV26AndV26SnapshotKnownDevicesRestore(t *testing.T) {
+	root, _ := setupSharedDriveFixture(t)
+	srcStateDir := filepath.Join(root, "postgres", "state")
+	keyBytes, err := os.ReadFile(filepath.Join(srcStateDir, "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseSettings := func(siteName string) []snapshotRow {
+		return []snapshotRow{
+			{Table: "settings", Row: json.RawMessage(fmt.Sprintf(`{"section":"site","version":1,"vals":{"siteName":%q,"locale":"zh-CN","theme":"system"}}`, siteName))},
+			{Table: "settings", Row: json.RawMessage(`{"section":"auth","version":1,"vals":{"registration":false,"approval":true,"emailLogin":false,"adminIdle":30,"defaultQuota":10737418240}}`)},
+			{Table: "settings", Row: json.RawMessage(`{"section":"storage","version":1,"vals":{"maxVersions":10,"trashDays":30}}`)},
+			{Table: "settings", Row: json.RawMessage(`{"section":"links","version":1,"vals":{"defaultDays":7,"maxDays":90,"allowPermanent":false}}`)},
+			{Table: "settings", Row: json.RawMessage(`{"section":"performance","version":1,"vals":{"workers":1}}`)},
+			{Table: "settings", Row: json.RawMessage(`{"section":"media","version":1,"vals":{"transcode":false}}`)},
+			{Table: "settings", Row: json.RawMessage(`{"section":"backup","version":1,"vals":{"enabled":false}}`)},
+			{Table: "settings", Row: json.RawMessage(`{"section":"providers","version":1,"vals":{"enabled":false,"providers":[]}}`)},
+			{Table: "settings", Row: json.RawMessage(`{"section":"smtp","version":1,"vals":{"enabled":false}}`)},
+			{Table: "settings", Row: json.RawMessage(`{"section":"access","version":1,"vals":{}}`)},
+			{Table: "settings", Row: json.RawMessage(`{"section":"captcha","version":1,"vals":{"mode":"local"}}`)},
+		}
+	}
+
+	restoreSyntheticManifest := func(t *testing.T, snapKey string, rows []snapshotRow) *db {
+		t.Helper()
+		rateLock.Lock()
+		rates = map[string][]time.Time{}
+		rateLock.Unlock()
+
+		seq := sharedFixtureSeq.Add(1)
+		backupDir := filepath.Join(root, fmt.Sprintf("kd-bk-%d", seq))
+		snapDir := filepath.Join(backupDir, snapKey)
+		if err := os.MkdirAll(snapDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(backupDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("DRIVE_BACKUP", backupDir)
+		t.Cleanup(func() {
+			clearObservedBackupMount(backupDir)
+			clearObservedDefaultMount()
+		})
+
+		var manifestBuf bytes.Buffer
+		for _, r := range rows {
+			fmt.Fprintln(&manifestBuf, seal(jsonStr(r)))
+		}
+		if err := os.WriteFile(filepath.Join(snapDir, "manifest"), manifestBuf.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+		manifestSum := fmt.Sprintf("%x", sha256.Sum256(manifestBuf.Bytes()))
+		if err := os.WriteFile(filepath.Join(snapDir, "seal"), []byte(seal(snapKey+":"+manifestSum)), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		dstDB := fmt.Sprintf("tdb_legkd_%d", seq)
+		if _, err := sharedFixturePsql("CREATE DATABASE " + dstDB); err != nil {
+			t.Fatalf("create restore db %s: %v", dstDB, err)
+		}
+		t.Cleanup(func() {
+			_, _ = sharedFixturePsql("DROP DATABASE IF EXISTS " + dstDB + " WITH (FORCE)")
+		})
+
+		savedBulk, savedBox, savedTok := bulk, box, token
+		t.Cleanup(func() {
+			clearObservedDefaultMount()
+			bulk, box, token = savedBulk, savedBox, savedTok
+		})
+
+		dstState := filepath.Join(root, fmt.Sprintf("kd-state-%d", seq))
+		dstBulkDir := filepath.Join(root, fmt.Sprintf("kd-bulk-%d", seq))
+		for _, p := range []string{dstState, dstBulkDir} {
+			if err := os.MkdirAll(p, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dstKeyPath := filepath.Join(dstState, "master.key")
+		if err := os.WriteFile(dstKeyPath, keyBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dstKeyPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("DRIVE_PG_DATABASE", dstDB)
+		t.Setenv("DRIVE_STATE", dstState)
+		dstBulkRoot, err := os.OpenRoot(dstBulkDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = dstBulkRoot.Close() })
+		bulk = dstBulkRoot
+
+		runStartupBootstrap(dstState)
+		if gotSize := inspectSnapshot(snapKey, nil, ""); gotSize != 0 {
+			t.Fatalf("inspectSnapshot %s expected 0 blob bytes, got %d", snapKey, gotSize)
+		}
+		maintenance([]string{"dr", "verify", snapKey, "--yes"})
+		maintenance([]string{"dr", "restore", snapKey, "--yes"})
+
+		dDst := connect()
+		t.Cleanup(func() { dDst.close() })
+		return dDst
+	}
+
+	// 1. Pre-v26 snapshot (table missing): manifest contains NO known_devices table/rows at all.
+	t.Run("pre_v26_table_missing", func(t *testing.T) {
+		rows := append(baseSettings("LegacyPreV26Site"),
+			snapshotRow{Table: "users", Row: json.RawMessage(`{"id":"kd-pre-sup","username":"kdpresup","display_name":"Pre26 Admin","email":"","verified":false,"password":"invalid","role":"superadmin","status":"active","quota":0,"pool":null,"preferences":{},"totp":"","last_step":-1,"recovery":[],"created":"2025-12-01T00:00:00Z"}`)},
+			snapshotRow{Table: "users", Row: json.RawMessage(`{"id":"kd-pre-u","username":"kdpreu","display_name":"Pre26 User","email":"","verified":false,"password":"invalid","role":"user","status":"active","quota":67108864,"pool":null,"preferences":{},"totp":"","last_step":-1,"recovery":[],"created":"2025-12-02T00:00:00Z"}`)},
+		)
+		dDst := restoreSyntheticManifest(t, "snapkdpre26", rows)
+		if dDst.one("select 1 x from information_schema.tables where table_schema='drive' and table_name='known_devices'") == nil {
+			t.Fatal("restored v29 target must retain drive.known_devices table")
+		}
+		if n := dDst.one("select count(*) n from users where id in ('kd-pre-sup','kd-pre-u')").n("n"); n != 2 {
+			t.Fatalf("expected 2 restored pre-v26 users, got %d", n)
+		}
+		if n := dDst.one("select count(*) n from known_devices").n("n"); n != 0 {
+			t.Fatalf("pre-v26 snapshot without known_devices table must restore 0 rows (no fabricated devices), got %d", n)
+		}
+	})
+
+	// 2. v26 snapshot (table present): preserves full per-user rows, normalizes omitted/null browser & os to '',
+	//    and recognizes the restored device on subsequent login without emitting a duplicate new-device alert.
+	t.Run("v26_rows_and_missing_fields", func(t *testing.T) {
+		t.Setenv("DRIVE_TRUST_LOCAL_PROXY", "")
+		const synthPass = "LegacyKdV26Strong!2026"
+		passHash := passwordOp(synthPass, "")
+		fpKnown := digest("device:kd-v26-u:Chrome:Windows:127.0.0.0/24")
+		fpOmitted := digest("device:kd-v26-u:legacy-omitted-fields")
+		fpSup := digest("device:kd-v26-sup:Firefox:Linux:127.0.0.0/24")
+
+		const (
+			knownCreated   = "2026-01-10T01:02:03Z"
+			knownLastSeen  = "2026-01-15T04:05:06Z"
+			omitCreated    = "2026-01-11T02:03:04Z"
+			omitLastSeen   = "2026-01-12T05:06:07Z"
+			supCreated     = "2026-01-09T00:00:00Z"
+			supLastSeen    = "2026-01-14T00:00:00Z"
+		)
+
+		rows := append(baseSettings("LegacyV26Site"),
+			snapshotRow{Table: "users", Row: json.RawMessage(`{"id":"kd-v26-sup","username":"kdv26sup","display_name":"V26 Admin","email":"","verified":false,"password":"invalid","role":"superadmin","status":"active","quota":0,"pool":null,"preferences":{},"totp":"","last_step":-1,"recovery":[],"created":"2026-01-01T00:00:00Z"}`)},
+			snapshotRow{Table: "users", Row: json.RawMessage(fmt.Sprintf(`{"id":"kd-v26-u","username":"kdv26u","display_name":"V26 User","email":"","verified":false,"password":%q,"role":"user","status":"active","quota":67108864,"pool":null,"preferences":{},"totp":"","last_step":-1,"recovery":[],"created":"2026-01-02T00:00:00Z"}`, passHash))},
+			snapshotRow{Table: "known_devices", Row: json.RawMessage(fmt.Sprintf(`{"uid":"kd-v26-u","fingerprint":%q,"browser":"Chrome","os":"Windows","created":%q,"last_seen":%q}`, fpKnown, knownCreated, knownLastSeen))},
+			// Field-missing row: strictly omits `browser` and sets `os: null` to exercise backup.go normalization.
+			snapshotRow{Table: "known_devices", Row: json.RawMessage(fmt.Sprintf(`{"uid":"kd-v26-u","fingerprint":%q,"os":null,"created":%q,"last_seen":%q}`, fpOmitted, omitCreated, omitLastSeen))},
+			snapshotRow{Table: "known_devices", Row: json.RawMessage(fmt.Sprintf(`{"uid":"kd-v26-sup","fingerprint":%q,"browser":"Firefox","os":"Linux","created":%q,"last_seen":%q}`, fpSup, supCreated, supLastSeen))},
+		)
+		dDst := restoreSyntheticManifest(t, "snapkdv26", rows)
+
+		if n := dDst.one("select count(*) n from known_devices").n("n"); n != 3 {
+			t.Fatalf("expected 3 restored v26 known_devices rows, got %d", n)
+		}
+		if n := dDst.one("select count(*) n from known_devices where uid='kd-v26-u'").n("n"); n != 2 {
+			t.Fatalf("expected 2 known_devices rows owned by kd-v26-u, got %d", n)
+		}
+		if n := dDst.one("select count(*) n from known_devices where uid='kd-v26-sup'").n("n"); n != 1 {
+			t.Fatalf("expected 1 known_devices row owned by kd-v26-sup, got %d", n)
+		}
+
+		// Verify full row values preserved verbatim.
+		rKnown := dDst.one("select uid,fingerprint,browser,os,created,last_seen from known_devices where uid='kd-v26-u' and fingerprint=$1", fpKnown)
+		if rKnown == nil || rKnown.s("browser") != "Chrome" || rKnown.s("os") != "Windows" || rKnown.s("created") != knownCreated || rKnown.s("last_seen") != knownLastSeen {
+			t.Fatalf("restored full known_devices row mismatch: got %v", rKnown)
+		}
+
+		// Verify omitted browser & null os normalized to non-NULL empty strings while preserving attribution & timestamps.
+		rOmit := dDst.one("select uid,fingerprint,browser,os,browser is not null browser_nn,os is not null os_nn,created,last_seen from known_devices where uid='kd-v26-u' and fingerprint=$1", fpOmitted)
+		if rOmit == nil || !rOmit.b("browser_nn") || !rOmit.b("os_nn") || rOmit.s("browser") != "" || rOmit.s("os") != "" || rOmit.s("created") != omitCreated || rOmit.s("last_seen") != omitLastSeen {
+			t.Fatalf("restored field-omitted known_devices row mismatch: got %v", rOmit)
+		}
+
+		// Verify distinct superadmin row ownership & values preserved verbatim.
+		rSup := dDst.one("select uid,fingerprint,browser,os,created,last_seen from known_devices where uid='kd-v26-sup' and fingerprint=$1", fpSup)
+		if rSup == nil || rSup.s("browser") != "Firefox" || rSup.s("os") != "Linux" || rSup.s("created") != supCreated || rSup.s("last_seen") != supLastSeen {
+			t.Fatalf("restored superadmin known_devices row mismatch: got %v", rSup)
+		}
+
+		// Runtime continuity check (smtp.enabled=false -> zero mail): login from restored known Chrome/Windows
+		// loopback device updates last_seen without duplicating the row or emitting a new-device alert.
+		req := httptest.NewRequest("POST", "http://127.0.0.1:8080/api/v1/login", jsonPayload(M{"username": "kdv26u", "password": synthPass}))
+		req.RemoteAddr = "127.0.0.1:41001"
+		req.Header.Set("Origin", "http://127.0.0.1:8080")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+		rec := httptest.NewRecorder()
+		serve(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("post-restore login from restored known device expected 200, got %d %s", rec.Code, rec.Body.String())
+		}
+		if n := dDst.one("select count(*) n from notifications where uid='kd-v26-u'").n("n"); n != 0 {
+			t.Fatalf("restored known device must not trigger new-device notification, got %d", n)
+		}
+		if n := dDst.one("select count(*) n from known_devices where uid='kd-v26-u'").n("n"); n != 2 {
+			t.Fatalf("restored known device login must not duplicate known_devices row, got %d", n)
+		}
+		rAfter := dDst.one("select created,last_seen from known_devices where uid='kd-v26-u' and fingerprint=$1", fpKnown)
+		origSeen, err1 := time.Parse(time.RFC3339Nano, knownLastSeen)
+		newSeen, err2 := time.Parse(time.RFC3339Nano, rAfter.s("last_seen"))
+		if err1 != nil || err2 != nil || rAfter.s("created") != knownCreated || !newSeen.After(origSeen) {
+			t.Fatalf("expected created=%q unchanged and last_seen > %q, got %v (errs %v/%v)", knownCreated, knownLastSeen, rAfter, err1, err2)
 		}
 	})
 }
