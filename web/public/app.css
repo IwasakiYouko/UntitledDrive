@@ -436,6 +436,7 @@ dialog.viewer>.viewerNotice{flex-shrink:0}
 @media(max-width:479px){.videoVol{display:none}}
 .stage audio{width:min(520px,100%);max-width:100%}
 .stage iframe{flex:1 1 200px;min-height:200px;height:100%;width:100%;border:0}
+.stage iframe:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
 .stage iframe.pdfNight{filter:brightness(.85)}
 .viewer>.row:last-child{justify-content:center;flex-shrink:0}
 @media(max-width:1279px){
@@ -903,5 +904,17 @@ kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);lin
  .drop,.fileRow.dropTarget{outline:3px dashed Highlight}
  .fileRow.dropBlocked{outline:3px dashed GrayText}
  .hl-kw,.hl-str,.hl-num,.hl-com,.hl-key,.hl-tag{color:CanvasText}
+ dialog.viewer :focus-visible:not(.videoSeek),.videoShell video:focus-visible,article pre:focus-visible,pre.codeScroll:focus-visible,.tableScroll:focus-visible{outline:2px solid Highlight;outline-offset:2px}
+ .stage iframe{border:1px solid CanvasText}
+ .stage iframe:focus-visible{outline:3px solid Highlight;outline-offset:-3px}
  .stage iframe.pdfNight{filter:none}
+ dialog.viewer button:not(:disabled),dialog.viewer select{border:1px solid ButtonBorder}
+ dialog.viewer button[aria-pressed="true"]:not(:disabled),dialog.viewer button.primary:not(:disabled),dialog.viewer button.primary:not(:disabled):hover{border:2px solid Highlight;background:Highlight;color:HighlightText;opacity:1;forced-color-adjust:none}
+ dialog.viewer button:disabled{opacity:1;color:GrayText;border:1px solid GrayText}
+ .mediaStatus,.viewer .mediaStatus{border:2px solid CanvasText;border-left:5px solid Highlight}
+ .stage>.error{padding:10px 12px;border:2px solid CanvasText;border-left:5px solid Highlight}
+ .viewerNotice{opacity:1;border-left:3px solid CanvasText;padding-left:8px}
+ .archiveBanner,.reading,.tableScroll{border:1px solid CanvasText}
+ .loading:before{border-color:CanvasText;border-top-color:Highlight}
+ .viewer .toast,[data-mode="black"] .viewer .toast{background:Canvas;color:CanvasText;border:2px solid CanvasText}
 }
