@@ -3701,10 +3701,10 @@ export function publicView(token:string,signal?:AbortSignal){
  let browseSeq=0
  let pubSearchErrSeq=0
  let activeReq:PublicBrowseReq|null=null
+ let failedReq:PublicBrowseReq|null=null
  let folderShell:PublicFolderShell|null=null
- let hasListError=false
  let committed:{parent:string;trail:PublicCrumb[];query:string;order:'asc'|'desc'}={parent:'',trail:[],query:'',order:'asc'}
- signal?.addEventListener('abort',()=>{browseSeq++;browseCtrl?.abort();browseCtrl=null;activeReq=null;folderShell=null;hasListError=false},{once:true})
+ signal?.addEventListener('abort',()=>{browseSeq++;browseCtrl?.abort();browseCtrl=null;activeReq=null;failedReq=null;folderShell=null},{once:true})
  const canFocusBox=()=>!signal?.aborted&&box.isConnected&&!document.querySelector('dialog[open]')
  const publicPrivacyNotice='访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。'
  const renderCrumbs=(crumbs:PublicCrumb[],order:'asc'|'desc',allowClickCurrent=false):HTMLElement|null=>{
@@ -3730,7 +3730,7 @@ export function publicView(token:string,signal?:AbortSignal){
      parent:c.id,
      trail:targetTrail,
      query:'',
-     order:activeReq?activeReq.order:committed.order||order,
+     order:activeReq?activeReq.order:failedReq?failedReq.order:(committed.order||order),
      historyMode:'push',
      syncSearchInput:true,
      focusKind:nextChildId?'entry':'heading',
@@ -3747,12 +3747,13 @@ export function publicView(token:string,signal?:AbortSignal){
   headingEl.tabIndex=-1
   const metaSlot=h('div','stack')
   const crumbSlot=h('div','stack')
+  const currentTarget=()=>(activeReq&&activeReq.parent===parent)?activeReq:(failedReq&&failedReq.parent===parent)?failedReq:committed
   const backBtn=btn(back,()=>{
    if(signal?.aborted||!box.isConnected)return
    const curTrail=committed.trail
    const prevTrail=curTrail.length>1?curTrail.slice(0,-1):[]
    const prevParent=prevTrail.length?prevTrail[prevTrail.length-1].id:''
-   const curOrder=activeReq&&activeReq.parent===parent?activeReq.order:committed.order
+   const curOrder=currentTarget().order
    void browse({
     parent:prevParent,
     trail:prevTrail,
@@ -3771,11 +3772,13 @@ export function publicView(token:string,signal?:AbortSignal){
   const sortBtn=btn(
    initialOrder==='asc'?'名称 A→Z|Name A→Z|名前 A→Z':'名称 Z→A|Name Z→A|名前 Z→A',
    ()=>{
-    const curOrder=activeReq&&activeReq.parent===parent?activeReq.order:committed.order
-    const nextOrder:'asc'|'desc'=curOrder==='asc'?'desc':'asc'
-    const curQuery=activeReq&&activeReq.parent===parent?activeReq.query:committed.query
+    const baseState=currentTarget()
+    const nextOrder:'asc'|'desc'=baseState.order==='asc'?'desc':'asc'
+    const curQuery=baseState.query
+    const pendingHist=(activeReq&&activeReq.parent===parent)?activeReq.historyMode:(failedReq&&failedReq.parent===parent)?failedReq.historyMode:undefined
+    const nextHistMode:'push'|'replace'=pendingHist==='push'?'push':'replace'
     syncSortBtn(nextOrder)
-    void browse({parent:committed.parent,trail:committed.trail,query:curQuery,order:nextOrder,historyMode:'replace',focusKind:'sort'})
+    void browse({parent:committed.parent,trail:committed.trail,query:curQuery,order:nextOrder,historyMode:nextHistMode,syncSearchInput:true,focusKind:'sort'})
    },
    'outline',
    '切换名称排序方向|Toggle name sort order|名前順を切替'
@@ -3805,7 +3808,7 @@ export function publicView(token:string,signal?:AbortSignal){
   }
   const clearSearchBtn=btn('清空|Clear|クリア',()=>clearSearch(),'outline')
   const syncClearBtn=()=>{
-   clearSearchBtn.hidden=!(searchEl.value!==''||committed.query!==''||hasListError||Boolean(activeReq&&activeReq.parent===parent&&activeReq.query))
+   clearSearchBtn.hidden=!(searchEl.value!==''||currentTarget().query!=='')
   }
   const runSearch=()=>{
    searchIme.clearRecent()
@@ -3816,17 +3819,20 @@ export function publicView(token:string,signal?:AbortSignal){
     return
    }
    setSearchError('')
-   const curOrder=activeReq&&activeReq.parent===parent?activeReq.order:committed.order
-   void browse({parent:committed.parent,trail:committed.trail,query:next,order:curOrder,historyMode:'push',focusKind:'search'})
+   const curOrder=currentTarget().order
+   void browse({parent:committed.parent,trail:committed.trail,query:next,order:curOrder,historyMode:'push',syncSearchInput:true,focusKind:'search'})
   }
   const clearSearch=()=>{
    searchIme.clearRecent()
    searchEl.value=''
    setSearchError('')
-   const hadActiveQuery=committed.query!==''||hasListError||Boolean(activeReq&&activeReq.parent===parent&&activeReq.query)
-   const curOrder=activeReq&&activeReq.parent===parent?activeReq.order:committed.order
+   const baseState=currentTarget()
+   const hadFailedSameDir=Boolean(failedReq&&failedReq.parent===parent)
+   const hadActiveQuery=baseState.query!==''||hadFailedSameDir
+   const curOrder=baseState.order
+   const nextHistMode:'push'|'replace'=hadFailedSameDir&&failedReq?.historyMode==='none'?'replace':'push'
    if(hadActiveQuery){
-    void browse({parent:committed.parent,trail:committed.trail,query:'',order:curOrder,historyMode:'push',syncSearchInput:true,focusKind:'search'})
+    void browse({parent:committed.parent,trail:committed.trail,query:'',order:curOrder,historyMode:nextHistMode,syncSearchInput:true,focusKind:'search'})
    }else{
     syncClearBtn()
    }
@@ -3875,7 +3881,7 @@ export function publicView(token:string,signal?:AbortSignal){
  }
  const renderTerminalState=(err:ApiError,focusHeading:boolean)=>{
   folderShell=null
-  hasListError=false
+  failedReq=null
   const isExpired=err.status===410&&err.data?.reason==='expired'
   const isLimit=err.status===410&&err.code==='limit'
   const heading=isExpired
@@ -3909,6 +3915,7 @@ export function publicView(token:string,signal?:AbortSignal){
   browseCtrl=ctrl
   const seq=++browseSeq
   const reqTrail=req.trail.map(c=>({...c}))
+  failedReq=null
   activeReq={...req,trail:reqTrail}
   const reuseShell=Boolean(folderShell&&folderShell.parent===req.parent&&folderShell.listSlot.isConnected)
   if(reuseShell&&folderShell){
@@ -3922,7 +3929,6 @@ export function publicView(token:string,signal?:AbortSignal){
    folderShell.listSlot.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   }else{
    folderShell=null
-   hasListError=false
    box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   }
   try{
@@ -3943,7 +3949,7 @@ export function publicView(token:string,signal?:AbortSignal){
     nextTrail=[{id:'',name:t('根目录|Root|ルート')},{id:req.parent,name:rootName}]
    }
    committed={parent:req.parent,trail:nextTrail,query:req.query,order:req.order}
-   hasListError=false
+   failedReq=null
    const currentParent=req.parent
    const currentTrail=nextTrail.map(c=>({...c}))
    const currentQuery=req.query
@@ -4087,12 +4093,16 @@ export function publicView(token:string,signal?:AbortSignal){
      return p
     })():null
     shell.listSlot.replaceChildren(...onlyNodes(officeNotice,pubUnavailNotice,searchStatusEl,...(entries.length?entries:[hint(currentQuery?'当前分享内未找到匹配文件。|No matching files in this share.|この共有内に一致するファイルはありません。':empty)])))
+    if(req.syncSearchInput&&!shell.searchIme.active&&document.activeElement!==shell.searchEl&&shell.searchEl.value!==currentQuery){
+     shell.searchEl.value=currentQuery
+     shell.setSearchError('')
+    }
     shell.syncClearBtn()
     searchInputEl=shell.searchEl
     sortBtnEl=shell.sortBtn
    }else{
     folderShell=null
-    hasListError=false
+    failedReq=null
     const goBack=()=>{
      if(seq!==browseSeq||signal?.aborted||!box.isConnected)return
      const prevTrail=currentTrail.length>1?currentTrail.slice(0,-1):[]
@@ -4143,7 +4153,7 @@ export function publicView(token:string,signal?:AbortSignal){
    if(seq!==browseSeq||ctrl.signal.aborted||signal?.aborted||!box.isConnected)return
    if(e instanceof ApiError&&e.code==='password_required'){
     folderShell=null
-    hasListError=false
+    failedReq=null
     const lockAlert=h('p','error snapAlert wrap')
     lockAlert.role='alert'
     lockAlert.hidden=true
@@ -4206,8 +4216,8 @@ export function publicView(token:string,signal?:AbortSignal){
     })
    },'outline'):null
    if(reuseShell&&folderShell&&folderShell.listSlot.isConnected&&!(e instanceof ApiError&&e.status===404&&req.parent)){
-    hasListError=true
-    folderShell.syncSortBtn(committed.order)
+    failedReq={...req,trail:reqTrail}
+    folderShell.syncSortBtn(req.order)
     folderShell.syncClearBtn()
     const tempBanner=h('p','envNotice wrap',t('网络暂时断开或服务繁忙，分享链接本身可能仍然有效；请检查网络连接后重试。|Network temporarily disconnected or server busy. The share link itself may still be valid—check your connection and retry.|一時的なネットワーク切断または通信エラーです。共有リンク自体は有効な可能性があります。接続を確認して再試行してください。'))
     const errEl=h('div','error wrap',message(e));errEl.role='alert'
@@ -4217,7 +4227,7 @@ export function publicView(token:string,signal?:AbortSignal){
     return
    }
    folderShell=null
-   hasListError=false
+   failedReq={...req,trail:reqTrail}
    const errTrail=reqTrail.length?reqTrail:committed.trail
    const errCrumbs=renderCrumbs(errTrail,req.order,true)
    const parentCrumb=errTrail.length>1?errTrail[errTrail.length-2]:null
@@ -4266,9 +4276,9 @@ export function publicView(token:string,signal?:AbortSignal){
  const onPopState=(ev:PopStateEvent)=>{
   if(signal?.aborted||!box.isConnected)return
   if((location.hash||(location.pathname+location.search))!==mountRouteKey)return
-  const st=readPublicHistoryState(ev.state)
+  const st=readPublicHistoryState(ev.state)??(ev.state==null?{token,parent:'',trail:[],query:'',order:'asc' as const}:null)
   if(!st)return
-  const prevParent=committed.parent
+  const prevParent=activeReq?.parent||failedReq?.parent||committed.parent
   document.querySelectorAll<HTMLDialogElement>('dialog[open]').forEach(dlg=>dlg.close())
   const returningToParent=Boolean(prevParent&&prevParent!==st.parent&&!st.query)
   void browse({
