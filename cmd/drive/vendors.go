@@ -251,8 +251,13 @@ func providerItemsMap(cfg M) (map[string]M, bool) {
 	if !exists || raw == nil {
 		return nil, false
 	}
-	m, ok := raw.(map[string]any)
-	if !ok {
+	var m map[string]any
+	switch x := raw.(type) {
+	case map[string]any:
+		m = x
+	case M:
+		m = map[string]any(x)
+	default:
 		return nil, false
 	}
 	out := make(map[string]M, len(m))
