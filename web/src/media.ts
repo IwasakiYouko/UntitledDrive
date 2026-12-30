@@ -443,7 +443,14 @@ function reparentAudio(el:HTMLMediaElement,moveFn:()=>void,canResume:()=>boolean
   })
  }
 }
-export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void,officePreview?:{enabled?:boolean;state?:string;maxBytes?:number},navOpts?:{onExit?:(lastEntry:Entry)=>void;initialFocus?:'prev'|'next'|'key';playlist?:AudioPlaylistLoader;opener?:HTMLElement|null}){
+let previewHistorySeq=0
+function buildPreviewUrl(entryId:string|null):string{
+ const url=new URL(location.href)
+ if(entryId)url.searchParams.set('preview',entryId)
+ else url.searchParams.delete('preview')
+ return url.pathname+url.search+url.hash
+}
+export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void,officePreview?:{enabled?:boolean;state?:string;maxBytes?:number},navOpts?:{onExit?:(lastEntry:Entry)=>void;initialFocus?:'prev'|'next'|'key';playlist?:AudioPlaylistLoader;opener?:HTMLElement|null;historyToken?:string;historyPushed?:boolean;openedHash?:string;reuseExistingQuery?:boolean}){
  const origOpener=navOpts?.opener!==undefined?navOpts.opener:(document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null)
  document.querySelectorAll<HTMLDialogElement>('dialog.viewer[open]').forEach(old=>old.close())
  let cur=x
@@ -498,6 +505,22 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   return `${t('预览|Preview|プレビュー')} · ${entry.name}${pos}`
  }
  const headingText=headingFor(x)
+ const announceFor=(entry:Entry,extra?:string)=>{
+  const aud=audioHeadingInfo?.(entry)
+  const l=lang()
+  let baseTxt=''
+  if(aud&&(aud.len>1||aud.more)&&aud.idx>=0){
+   baseTxt=l==='en'?`Preview: ${entry.name}, item ${aud.idx+1} of ${aud.len}${aud.more?'+':''}`:l==='ja'?`プレビュー：${entry.name}、${aud.len}${aud.more?'+':''} 件中 ${aud.idx+1} 件目`:`预览：${entry.name}，第 ${aud.idx+1} 项，共 ${aud.len}${aud.more?'+':''} 项`
+  }else{
+   const idx=all.indexOf(entry)
+   if(all.length>1&&idx>=0){
+    baseTxt=l==='en'?`Preview: ${entry.name}, item ${idx+1} of ${all.length}`:l==='ja'?`プレビュー：${entry.name}、${all.length} 件中 ${idx+1} 件目`:`预览：${entry.name}，第 ${idx+1} 项，共 ${all.length} 项`
+   }else{
+    baseTxt=l==='en'?`Preview: ${entry.name}`:l==='ja'?`プレビュー：${entry.name}`:`预览：${entry.name}`
+   }
+  }
+  return extra?`${baseTxt} · ${extra}`:baseTxt
+ }
  const viewerLive=h('span','srOnly')
  viewerLive.setAttribute('aria-live','polite')
  viewerLive.setAttribute('aria-atomic','true')
@@ -509,8 +532,16 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  tools.setAttribute('aria-label',t('预览操作|Preview controls|プレビュー操作'))
  const d=modal('预览|Preview|プレビュー',publicNotice,versionNotice,liveNotice,viewerLive,body,tools)
  d.classList.add('viewer')
+ const closeBtn=d.querySelector<HTMLButtonElement>(':scope > .row:first-child button')
  const h2=d.querySelector('h2')
  if(h2){h2.textContent=headingText;h2.title=x.name}
+ d.addEventListener('click',e=>{
+  if(e.target!==d&&e.target!==body)return
+  if(window.getSelection()?.toString())return
+  const openDialogs=document.querySelectorAll('dialog[open]')
+  if(openDialogs[openDialogs.length-1]!==d)return
+  d.close()
+ })
  let stepping=false
  let minimizeClosePending=0
  let liveAccessLost=false
@@ -565,10 +596,56 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    }
   }
  }
+ const pureInSiteAudio=!publicPath&&!isPinnedVersion&&kind==='audio'&&all.every(y=>category(y)==='audio')&&(all.length>1||Boolean(navOpts?.playlist?.hasMore()))
+ const manageHistory=!publicPath&&!isPinnedVersion&&!pureInSiteAudio
+ let myHistoryToken=''
+ let historyPushed=false
+ let openedHash=navOpts?.openedHash??location.hash
+ let closedByPop=false
+ const onPreviewPopState=()=>{
+  if(stepping||!d.open)return
+  if(history.state&&typeof history.state==='object'&&(history.state as {drivePreviewToken?:string}).drivePreviewToken===myHistoryToken)return
+  closedByPop=true
+  d.close()
+ }
+ if(manageHistory){
+  if(navOpts?.historyToken){
+   myHistoryToken=navOpts.historyToken
+   historyPushed=Boolean(navOpts.historyPushed)
+   try{history.replaceState({drivePreviewToken:myHistoryToken,drivePreviewId:cur.id},'',buildPreviewUrl(cur.id))}catch{}
+  }else{
+   myHistoryToken='dp-'+(++previewHistorySeq)
+   openedHash=location.hash
+   if(navOpts?.reuseExistingQuery){
+    historyPushed=false
+    try{history.replaceState({drivePreviewToken:myHistoryToken,drivePreviewId:cur.id},'',buildPreviewUrl(cur.id))}catch{}
+   }else{
+    historyPushed=true
+    try{history.pushState({drivePreviewToken:myHistoryToken,drivePreviewId:cur.id},'',buildPreviewUrl(cur.id))}catch{historyPushed=false}
+   }
+  }
+  window.addEventListener('popstate',onPreviewPopState)
+ }
+ const releasePreviewHistory=()=>{
+  if(!manageHistory)return
+  const curTok=history.state&&typeof history.state==='object'?(history.state as {drivePreviewToken?:string}).drivePreviewToken:''
+  if(curTok===myHistoryToken&&location.hash===openedHash){
+   if(historyPushed){
+    try{history.back()}catch{}
+   }else{
+    try{history.replaceState(null,'',buildPreviewUrl(null))}catch{}
+   }
+  }
+ }
  d.addEventListener('close',()=>{
+  if(manageHistory)window.removeEventListener('popstate',onPreviewPopState)
   if(minimizeClosePending>0){
    minimizeClosePending--
+   if(!closedByPop)releasePreviewHistory()
    return
+  }
+  if(!stepping&&!closedByPop&&!activeMiniOpen()){
+   releasePreviewHistory()
   }
   if(!activeMiniOpen()){
    detachLiveWatch()
@@ -577,27 +654,52 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   }
   restoreExitFocus()
  })
+ const boundedStep=!publicPath&&!pureInSiteAudio&&all.length>1
+ const curListIdx=Math.max(0,all.indexOf(cur))
+ const atFirst=boundedStep&&curListIdx<=0
+ const atLast=boundedStep&&curListIdx>=all.length-1
  const step=(n:number,fromControl?:'prev'|'next'|'key')=>{
   if(liveAccessLost)return
   if(inPlaceAudioStep&&inPlaceAudioStep(n,fromControl))return
+  const idx=Math.max(0,all.indexOf(cur))
+  let targetIdx=idx+n
+  if(boundedStep){
+   if(targetIdx<0||targetIdx>=all.length)return
+  }else{
+   targetIdx=(targetIdx+all.length)%all.length
+  }
   stepping=true
   d.dataset.customFocus='1'
   d.close()
-  const idx=Math.max(0,all.indexOf(cur))
-  preview(all[(idx+n+all.length)%all.length],all,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:fromControl,playlist:navOpts?.playlist,opener:origOpener})
+  preview(all[targetIdx],all,publicPath,previewOnly,onAuthLost,offInfo,{
+   onExit:navOpts?.onExit,
+   initialFocus:fromControl,
+   playlist:navOpts?.playlist,
+   opener:origOpener,
+   ...(manageHistory?{historyToken:myHistoryToken,historyPushed,openedHash}:{})
+  })
  }
  let prevBtn:HTMLButtonElement|null=null,nextBtn:HTMLButtonElement|null=null
- const pureInSiteAudio=!publicPath&&!isPinnedVersion&&kind==='audio'&&all.every(y=>category(y)==='audio')&&(all.length>1||Boolean(navOpts?.playlist?.hasMore()))
  if(all.length>1||pureInSiteAudio){
   prevBtn=btn('‹',()=>step(-1,'prev'),'outline',pureInSiteAudio?'上一首|Previous track|前の曲':'上一个文件|Previous file|前のファイル')
   nextBtn=btn('›',()=>step(1,'next'),'outline',pureInSiteAudio?'下一首|Next track|次の曲':'下一个文件|Next file|次のファイル')
+  if(atFirst){prevBtn.disabled=true;prevBtn.setAttribute('aria-disabled','true')}
+  if(atLast){nextBtn.disabled=true;nextBtn.setAttribute('aria-disabled','true')}
   tools.append(prevBtn,nextBtn)
  }
- if(navOpts?.initialFocus==='prev'&&prevBtn)prevBtn.focus({preventScroll:true})
- else if(navOpts?.initialFocus==='next'&&nextBtn)nextBtn.focus({preventScroll:true})
- if(navOpts?.initialFocus){
-  queueMicrotask(()=>{if(d.open)viewerLive.textContent=headingFor(cur)})
+ if(navOpts?.initialFocus==='prev'){
+  if(prevBtn&&!prevBtn.disabled)prevBtn.focus({preventScroll:true})
+  else if(nextBtn&&!nextBtn.disabled)nextBtn.focus({preventScroll:true})
+  else closeBtn?.focus({preventScroll:true})
+ }else if(navOpts?.initialFocus==='next'){
+  if(nextBtn&&!nextBtn.disabled)nextBtn.focus({preventScroll:true})
+  else if(prevBtn&&!prevBtn.disabled)prevBtn.focus({preventScroll:true})
+  else closeBtn?.focus({preventScroll:true})
  }
+ const endpointCue=navOpts?.initialFocus&&boundedStep
+  ?(atFirst?t('已到第一项|First item|先頭の項目'):atLast?t('已到最后一项|Last item|最後の項目'):'')
+  :''
+ queueMicrotask(()=>{if(d.open)viewerLive.textContent=announceFor(cur,endpointCue)})
  const viewerIme=trackIme(d,liveViewCtrl.signal)
  d.onkeydown=e=>{
   if(liveAccessLost||e.repeat||viewerIme.guard(e)||e.isComposing||e.keyCode===229||e.ctrlKey||e.metaKey||e.altKey)return
@@ -638,7 +740,12 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   liveViewCtrl.abort()
   d.dataset.customFocus='1'
   d.close()
-  preview(updated,all,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,playlist:navOpts?.playlist,opener:origOpener})
+  preview(updated,all,publicPath,previewOnly,onAuthLost,offInfo,{
+   onExit:navOpts?.onExit,
+   playlist:navOpts?.playlist,
+   opener:origOpener,
+   ...(manageHistory?{historyToken:myHistoryToken,historyPushed,openedHash}:{})
+  })
  }
  const showRevokedPreview=(reasonMsg:string)=>{
   if(onLiveTrackUnavailable&&onLiveTrackUnavailable(reasonMsg,true))return

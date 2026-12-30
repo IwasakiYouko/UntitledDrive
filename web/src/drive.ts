@@ -20,14 +20,14 @@ const SILENT_REFRESH_FILTER_MAX_PAGES=10
 const BATCH_SELECT_MAX=1000
 const FOLDER_FILTER_MAX_BYTES=255
 let previewOpenSeq=0
-const openPreview=(x:Entry,all:Entry[],onExit?:(lastEntry:Entry)=>void,playlist?:AudioPlaylistLoader,opts?:{signal?:AbortSignal;opener?:HTMLElement|null;isStillValid?:()=>boolean},fromRetry=false)=>{
+const openPreview=(x:Entry,all:Entry[],onExit?:(lastEntry:Entry)=>void,playlist?:AudioPlaylistLoader,opts?:{signal?:AbortSignal;opener?:HTMLElement|null;isStillValid?:()=>boolean;reuseExistingQuery?:boolean},fromRetry=false)=>{
  const seq=++previewOpenSeq
  const snapAll=all.slice()
  const canOpen=()=>seq===previewOpenSeq&&!opts?.signal?.aborted&&(!opts?.isStillValid||opts.isStillValid())
  document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
  void lazyChunk(()=>import('./media')).then(m=>{
   if(!canOpen())return
-  const nav:(Parameters<typeof m.preview>[6])=(onExit||playlist||opts?.opener!==undefined)?{onExit,playlist,opener:opts?.opener}:undefined
+  const nav:(Parameters<typeof m.preview>[6])=(onExit||playlist||opts?.opener!==undefined||opts?.reuseExistingQuery)?{onExit,playlist,opener:opts?.opener,reuseExistingQuery:opts?.reuseExistingQuery}:undefined
   m.preview(x,snapAll,'',false,undefined,undefined,nav)
  }).catch(e=>{
   if(!canOpen())return
@@ -2205,7 +2205,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  topSpacer.setAttribute('aria-hidden','true');topSpacer.setAttribute('role','presentation')
  bottomSpacer.setAttribute('aria-hidden','true');bottomSpacer.setAttribute('role','presentation')
  let filterText=''
- let mountedOnce=false,initialLoading=false,listGen=0
+ let mountedOnce=false,initialLoading=false,listGen=0,handledUrlPreview=false
  type RefreshAckEntry={targetCursor:string;resync:boolean;fn:(ok:boolean,appliedCursor?:string)=>void}
  type PendingRefresh={reason:string;resync:boolean;targetCursor:string;hasOpaque:boolean;acks:RefreshAckEntry[]}
  let refreshInFlight=false,refreshCtrl:AbortController|null=null,fetchCtrl:AbortController|null=null
@@ -2423,7 +2423,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }
   }
  }
- function open(x:Entry){
+ function open(x:Entry,openOpts?:{reuseExistingQuery?:boolean}){
   if(trash){menu(x);return}
   if(x.kind==='folder'){openFolder(x.id);return}
   if(isUnavailFile(x)){toast(t(unavailToast),true);return}
@@ -2448,7 +2448,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     }
    }
    if(filter.isConnected)filter.focus({preventScroll:true})
-  },folderPlaylist,{signal,isStillValid:()=>!signal.aborted&&!document.querySelector('dialog[open]')})
+  },folderPlaylist,{signal,isStillValid:()=>!signal.aborted&&!document.querySelector('dialog[open]'),reuseExistingQuery:openOpts?.reuseExistingQuery})
  }
  const focusAfterListAction=()=>{
   if(signal.aborted||document.querySelector('dialog[open]'))return
@@ -5386,6 +5386,14 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    renderPager()
    let wantFocus=''
    try{wantFocus=sessionStorage.getItem('drive.focusFile')||'';if(wantFocus)sessionStorage.removeItem('drive.focusFile')}catch{}
+   if(!handledUrlPreview){
+    handledUrlPreview=true
+    const wantPreviewId=!trash&&!wantFocus?new URLSearchParams(location.search).get('preview'):null
+    if(wantPreviewId&&!document.querySelector('dialog[open]')){
+     const previewTarget=visible.find(y=>y.id===wantPreviewId&&y.kind==='file'&&!isUnavailFile(y))
+     if(previewTarget)open(previewTarget,{reuseExistingQuery:true})
+    }
+   }
    const focusLostNow=isFocusLost()
    if(!wantFocus&&fromUnavailRefresh){
     if(!unavailBanner.hidden){
