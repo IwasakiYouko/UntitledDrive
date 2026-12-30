@@ -12,7 +12,7 @@ import {
   nextNotifSyncSeq, canApplyNotifSync, markNotifSyncApplied, type NotifSyncMode, type Child
 } from './ui'
 
-import {password, attachPasswordMeter, oauth, providerName, verified} from './auth'
+import {password, attachPasswordMeter, oauth, providerName, resolveVisibleProviderLabels, verified} from './auth'
 export {sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin, notifSync, type NotifSyncMode}
 const session='登录设备|Sessions|セッション',security='二次验证|Two-step verification|二段階認証',reauthLabel='重新验证|Verify identity|再認証'
 let activeReauth:HTMLDialogElement|null=null
@@ -2641,13 +2641,24 @@ export function account(page:string,signal?:AbortSignal){
  if(signal?.aborted)return []
  const options=(state.site.providers||[]).filter((p:Data)=>!bound.some(x=>x.provider===p.id||x.provider==='wechat-union'&&p.id.startsWith('wechat')))
  const unbind='解除绑定|Unlink|連携解除'
- return [...bound.map(p=>{
-  const pName=providerName(p.provider)
+ const boundNames=bound.map(p=>providerName(p.provider))
+ const optionLabels=resolveVisibleProviderLabels(options,{extraVisibleLabels:boundNames})
+ return [...bound.map((p,idx)=>{
+  const pName=boundNames[idx]
   const unbindBtn=btn(unbind,()=>ask(unbind,pName,async()=>{await del('/identities/'+id(p.provider))},()=>{if(signal?.aborted||state.user?.id!==user.id)return;pendingSettingsFocus='linked-section';void refresh()}),'danger')
   unbindBtn.setAttribute('aria-label',`${t(unbind)}：${pName}`)
   return row(pName,unbindBtn)
  }),
- ...options.map((p:Data)=>{const d=String(p.displayName||'').trim();const lbl=d&&d!==String(p.name||'')?d:providerName(p.id,String(p.name||''));return btn(t('绑定|Link|連携')+' '+lbl,()=>oauth(p.id,true))}),!options.length&&!bound.length&&hint('暂无可用方式|No providers enabled|利用できるサービスはありません')]
+ ...options.map((p:Data)=>{
+  const pid=String(p.id||'').trim()
+  const resolved=optionLabels.get(pid)
+  const lbl=resolved?.label||providerName(pid,String(p.name||''))
+  const labelText=t('绑定|Link|連携')+' '+lbl
+  const b=btn('',()=>oauth(pid,true))
+  b.textContent=labelText
+  if(resolved?.disambiguated)b.title=labelText
+  return b
+ }),!options.length&&!bound.length&&hint('暂无可用方式|No providers enabled|利用できるサービスはありません')]
  },signal)
  }
  if(pendingSettingsFocus){

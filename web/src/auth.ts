@@ -1386,13 +1386,62 @@ export function providerName(k:string,fallback=''){
 }
 // Button-specific labels aligned with U6.1a §3 (WeChat QR / in-app distinction).
 // Named vendor official copy (SB-01) and brand logos (SB-06..08) remain undecided, so no unauthorized brand strings or substitute trademarks are used.
-function providerButtonLabel(k:string,fallback=''){
+function providerButtonLabel(k:string,fallback='',defName=''){
  const custom=fallback.trim()
- const def=providerName(k)
- if(custom&&custom!==def&&custom!==k&&custom.toUpperCase()!==k.toUpperCase())return custom
+ const def=providerName(k,defName)
+ const rawDef=defName.trim()
+ const idKey=k.trim().toLowerCase()
+ if(custom&&custom!==def&&custom!==rawDef&&custom.toLowerCase()!==idKey)return custom
  if(k==='wechat')return t('微信扫码登录|WeChat QR|WeChat QR')
  if(k==='wechat-in')return t('微信一键登录|WeChat|WeChat')
  return def
+}
+export function resolveVisibleProviderLabels(
+ providers:Data[],
+ opts?:{forButton?:boolean;extraVisibleLabels?:string[]}
+):Map<string,{label:string;channelLabel:string;disambiguated:boolean}>{
+ const curLang=normalizeLangCode(lang())
+ const entries:{id:string;baseLabel:string;channelLabel:string;defaultLabel:string;isCustom:boolean}[]=[]
+ const seen=new Set<string>()
+ for(const p of providers){
+  if(!p)continue
+  const pid=String(p.id||p).trim()
+  if(!pid)continue
+  const idKey=pid.toLowerCase()
+  if(seen.has(idKey))continue
+  seen.add(idKey)
+  const defName=typeof p==='object'?String(p.name||'').trim():''
+  const customRaw=typeof p==='object'?String(p.displayName||'').trim():''
+  const channelLabel=providerName(pid,defName)
+  const defaultLabel=opts?.forButton?providerButtonLabel(pid,'',defName):channelLabel
+  const isCustom=Boolean(
+   customRaw&&
+   customRaw!==defName&&
+   customRaw.toLowerCase()!==idKey&&
+   customRaw!==channelLabel&&
+   customRaw!==defaultLabel
+  )
+  entries.push({id:pid,baseLabel:isCustom?customRaw:defaultLabel,channelLabel,defaultLabel,isCustom})
+ }
+ const counts=new Map<string,number>()
+ for(const extra of opts?.extraVisibleLabels||[]){
+  const k=extra.trim().toLowerCase()
+  if(k)counts.set(k,(counts.get(k)||0)+1)
+ }
+ for(const e of entries){
+  const k=e.baseLabel.toLowerCase()
+  counts.set(k,(counts.get(k)||0)+1)
+ }
+ const out=new Map<string,{label:string;channelLabel:string;disambiguated:boolean}>()
+ for(const e of entries){
+  const dup=(counts.get(e.baseLabel.toLowerCase())||0)>1
+  const needSuffix=dup&&e.baseLabel.toLowerCase()!==e.channelLabel.toLowerCase()&&(e.isCustom||e.baseLabel.toLowerCase()!==e.defaultLabel.toLowerCase())
+  const label=needSuffix
+   ?(curLang==='en'?`${e.baseLabel} (${e.channelLabel})`:`${e.baseLabel}（${e.channelLabel}）`)
+   :e.baseLabel
+  out.set(e.id,{label,channelLabel:e.channelLabel,disambiguated:needSuffix})
+ }
+ return out
 }
 function providerAccessibleName(label:string,action:'login'|'register'|'invite'){
  const curLang=normalizeLangCode(lang())
@@ -1439,14 +1488,17 @@ export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;on
    if(lbl&&b.dataset.baseLabel)lbl.textContent=b.dataset.baseLabel
   }
  }
+ const resolvedLabels=resolveVisibleProviderLabels(active,{forButton:true})
  for(const p of active){
-  const pid=String(p.id||p)
-  const label=providerButtonLabel(pid,String(p.displayName||p.name||''))
+  const pid=String(p.id||p).trim()
+  const resolved=resolvedLabels.get(pid)
+  const label=resolved?.label||providerButtonLabel(pid,String(p.displayName||''),String(p.name||''))
   const accessible=providerAccessibleName(label,act)
   const el=h('button','outline providerBtn'+(opts.preview?' previewBtn':''))
   el.type='button'
   el.dataset.baseLabel=label
   el.setAttribute('aria-label',accessible)
+  if(!opts.preview&&resolved?.disambiguated)el.title=label
   if(pid==='oidc'||pid==='oauth2'){
    const iconWrap=h('span','providerIcon',glyph('key'))
    iconWrap.setAttribute('aria-hidden','true')
