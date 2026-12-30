@@ -1837,3 +1837,371 @@ func TestCrossOwnerCopyMidJobReservationReleaseNotificationAndGuard(t *testing.T
 		t.Fatalf("stale failRunningCopyItem after cancel must not emit duplicate SSE: %+v", leakB)
 	}
 }
+
+func TestCrossOwnerCopyPartialAndFailedFinalizeReconnectConsistency(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupSharedDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	origWriteHook := copyItemWriteHook
+	t.Cleanup(func() {
+		copyItemWriteHook = origWriteHook
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(serve))
+	defer srv.Close()
+	t.Setenv("DRIVE_ORIGIN", srv.URL)
+
+	cookieA := seedUserSession(d, "cpf-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "cpf-b", "user", 2000)
+	cookieC := seedUserSession(d, "cpf-c", "user", 64<<20)
+
+	mkdir := func(t *testing.T, cookie, parentID, name string) string {
+		t.Helper()
+		rec := callDrive("POST", "/api/v1/folders", cookie, strings.NewReader(fmt.Sprintf(`{"parentId":%q,"name":%q}`, parentID, name)), jsonHdr)
+		if rec.Code != 200 {
+			t.Fatalf("mkdir %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+	upload := func(t *testing.T, cookie, parentID, name string, payload []byte) M {
+		t.Helper()
+		body, ct := multipartBody(t, parentID, name, payload)
+		rec := callDrive("POST", "/api/v1/files", cookie, body, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	getSpace := func(t *testing.T, cookie string) M {
+		t.Helper()
+		rec := callDrive("GET", "/api/v1/space", cookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET /space: %d %s", rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	getFiles := func(t *testing.T, cookie, parentID string) M {
+		t.Helper()
+		rec := callDrive("GET", "/api/v1/files?parentId="+parentID, cookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET /files?parentId=%s: %d %s", parentID, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	getChanges := func(t *testing.T, cookie, after string) M {
+		t.Helper()
+		path := "/api/v1/changes"
+		if after != "" {
+			path += "?after=" + after
+		}
+		rec := callDrive("GET", path, cookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("GET %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	parseCursor := func(t *testing.T, raw string) int64 {
+		t.Helper()
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			t.Fatalf("invalid cursor %q: %v", raw, err)
+		}
+		return v
+	}
+	listNames := func(list M) map[string]int {
+		out := map[string]int{}
+		for _, raw := range list["items"].([]any) {
+			out[M(raw.(map[string]any)).s("name")]++
+		}
+		return out
+	}
+	runCopyTick := func() bool {
+		wd := connect()
+		defer wd.close()
+		return wd.runCopyJob()
+	}
+	readReady := func(t *testing.T, cookie, afterChange string) M {
+		t.Helper()
+		ch, _, cancel := startSSEClient(t, srv.URL, "/api/v1/notifications/stream?files=1&afterChange="+afterChange, cookie, "")
+		defer func() {
+			cancel()
+			for range ch {
+			}
+		}()
+		frame, ok := readSSEFrame(t, ch, 3*time.Second)
+		if !ok || frame.event != "ready" {
+			t.Fatalf("expected SSE ready (afterChange=%q), got ok=%v frame=%+v", afterChange, ok, frame)
+		}
+		return M(decode([]byte(frame.data)).(map[string]any))
+	}
+
+	teamB := mkdir(t, cookieB, "", "TeamB-Finalize")
+	d.rows("insert into shares(id,file,uid,permission) values('sh-cpf-b2a',$1,'cpf-a','write')", teamB)
+
+	t.Run("partial_success_finalize_and_reconnect_reads", func(t *testing.T) {
+		d.rows("delete from changes")
+		ok1Payload := bytes.Repeat([]byte("P"), 300)
+		fail2Payload := bytes.Repeat([]byte("F"), 400)
+		ok1 := upload(t, cookieA, "", "ok1.txt", ok1Payload)
+		fail2 := upload(t, cookieA, "", "fail2.txt", fail2Payload)
+
+		// Baseline before queueing.
+		if sp0 := getSpace(t, cookieB); sp0.n("used") != 0 || sp0.n("reserved") != 0 || sp0.n("copyReserved") != 0 || sp0.n("available") != 2000 {
+			t.Fatalf("baseline co-b space expected used=0 reserved=0 available=2000, got %v", sp0)
+		}
+		if list0 := getFiles(t, cookieB, teamB); len(list0["items"].([]any)) != 0 || list0.has("copyJobs") {
+			t.Fatalf("baseline TeamB expected empty without copyJobs, got %v", list0)
+		}
+
+		// Queue 2-item cross-owner batch (300 B + 400 B = 700 B reserved).
+		batchBody := fmt.Sprintf(`{"action":"copy","partial":true,"conflict":"rename","parentId":%q,"ids":[%q,%q]}`, teamB, ok1.s("id"), fail2.s("id"))
+		admitRec := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(batchBody), jsonHdr)
+		if admitRec.Code != 200 {
+			t.Fatalf("enqueue partial batch: %d %s", admitRec.Code, admitRec.Body.String())
+		}
+		jobID := M(decodeJSON(t, admitRec)["copyJobs"].([]any)[0].(map[string]any)).s("id")
+
+		// Verify queued state before client disconnects.
+		if spQ := getSpace(t, cookieB); spQ.n("used") != 0 || spQ.n("reserved") != 700 || spQ.n("copyReserved") != 700 || spQ.n("available") != 1300 {
+			t.Fatalf("queued space expected used=0 reserved=700 copyReserved=700 available=1300, got %v", spQ)
+		}
+		listQB := getFiles(t, cookieB, teamB)
+		listQA := getFiles(t, cookieA, teamB)
+		for _, pair := range []struct {
+			who  string
+			list M
+		}{{"owner", listQB}, {"sharee", listQA}} {
+			cjs, ok := pair.list["copyJobs"].([]any)
+			if !ok || len(cjs) != 1 {
+				t.Fatalf("%s queued TeamB expected 1 active copyJob, got %v", pair.who, pair.list["copyJobs"])
+			}
+			cj := M(cjs[0].(map[string]any))
+			if cj.s("id") != jobID || cj.n("remainingItems") != 2 || cj.n("reservedBytes") != 700 {
+				t.Fatalf("%s unexpected queued copyJob summary: %v", pair.who, cj)
+			}
+		}
+		queuedCurB := listQB.s("changeCursor")
+		queuedCurA := listQA.s("changeCursor")
+		queuedCurC := getChanges(t, cookieC, "").s("latest")
+
+		// Client is offline while background worker executes item 1 (succeeds) and item 2 (fails mid-write).
+		var failedTmp string
+		copyItemWriteHook = func(item M, tmpRel string) {
+			if item.s("src_id") == fail2.s("id") {
+				failedTmp = tmpRel
+				fail(500, "storage", "synthetic partial failure on fail2")
+			}
+		}
+		if !runCopyTick() {
+			t.Fatal("expected fail2 remaining after ok1 committed")
+		}
+		if spMid := getSpace(t, cookieB); spMid.n("used") != 300 || spMid.n("reserved") != 400 || spMid.n("copyReserved") != 400 || spMid.n("available") != 1300 {
+			t.Fatalf("mid-job space expected used=300 reserved=400 copyReserved=400 available=1300, got %v", spMid)
+		}
+		if runCopyTick() {
+			t.Fatal("expected partial-failure job finalized after fail2 failed")
+		}
+		copyItemWriteHook = nil
+
+		if failedTmp == "" {
+			t.Fatal("expected copyItemWriteHook to run on fail2")
+		}
+		if _, err := bulk.Lstat(failedTmp); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("failed copy temp %q must be removed, lstat err=%v", failedTmp, err)
+		}
+		if jRow := d.one("select status,done,error from jobs where id=$1", jobID); jRow.s("status") != "failed" || jRow.n("done") != 1 || jRow.s("error") == "" {
+			t.Fatalf("expected finalized partial job status=failed done=1 with error, got %v", jRow)
+		}
+		if unsettled := d.one("select count(*) n from copy_items where job=$1 and (not settled or reserved_bytes<>0)", jobID).n("n"); unsettled != 0 {
+			t.Fatalf("all copy_items must be settled with 0 reserved after partial finalize, found %d unsettled", unsettled)
+		}
+
+		// Reconnect: SSE ready + /changes catch-up for both owner & active sharee (zero leak to unrelated user).
+		readyB := readReady(t, cookieB, queuedCurB)
+		if !readyB.b("changesMissed") || readyB.b("changesResync") || parseCursor(t, readyB.s("latestChangeId")) <= parseCursor(t, queuedCurB) {
+			t.Fatalf("owner reconnect ready expected changesMissed=true advanced cursor (>%s), got %v", queuedCurB, readyB)
+		}
+		readyA := readReady(t, cookieA, queuedCurA)
+		if !readyA.b("changesMissed") || readyA.b("changesResync") || parseCursor(t, readyA.s("latestChangeId")) <= parseCursor(t, queuedCurA) {
+			t.Fatalf("sharee reconnect ready expected changesMissed=true advanced cursor (>%s), got %v", queuedCurA, readyA)
+		}
+		deltaB := getChanges(t, cookieB, queuedCurB)
+		deltaA := getChanges(t, cookieA, queuedCurA)
+		deltaC := getChanges(t, cookieC, queuedCurC)
+		if deltaB.b("resync") || len(deltaB["items"].([]any)) == 0 || deltaB.s("cursor") != readyB.s("latestChangeId") {
+			t.Fatalf("owner reconnect /changes mismatch: ready=%v delta=%v", readyB, deltaB)
+		}
+		if deltaA.b("resync") || len(deltaA["items"].([]any)) == 0 || deltaA.s("cursor") != readyA.s("latestChangeId") {
+			t.Fatalf("sharee reconnect /changes mismatch: ready=%v delta=%v", readyA, deltaA)
+		}
+		if len(deltaC["items"].([]any)) != 0 || deltaC.s("latest") != queuedCurC {
+			t.Fatalf("unrelated user cpf-c leaked changes on partial finalize: before=%s delta=%v", queuedCurC, deltaC)
+		}
+
+		// Reconnect folder listing & quota assertions: active copyJobs gone, ONLY ok1 present, quota settled to 300/0/1700.
+		for _, pair := range []struct {
+			who    string
+			cookie string
+			wantC  string
+		}{{"owner", cookieB, readyB.s("latestChangeId")}, {"sharee", cookieA, readyA.s("latestChangeId")}} {
+			listAfter := getFiles(t, pair.cookie, teamB)
+			if listAfter.has("copyJobs") {
+				t.Fatalf("%s TeamB must clear active copyJobs after partial finalize, got %v", pair.who, listAfter["copyJobs"])
+			}
+			names := listNames(listAfter)
+			if len(names) != 1 || names["ok1.txt"] != 1 || names["fail2.txt"] != 0 {
+				t.Fatalf("%s TeamB expected only ok1.txt after partial finalize, got %v", pair.who, names)
+			}
+			if listAfter.s("changeCursor") != pair.wantC {
+				t.Fatalf("%s TeamB changeCursor=%q want %q", pair.who, listAfter.s("changeCursor"), pair.wantC)
+			}
+			if pair.who == "owner" {
+				dstID := M(listAfter["items"].([]any)[0].(map[string]any)).s("id")
+				dl := callDrive("GET", "/api/v1/files/"+dstID+"/download", cookieB, nil, nil)
+				if dl.Code != 200 || !bytes.Equal(dl.Body.Bytes(), ok1Payload) {
+					t.Fatalf("download partial-success ok1.txt failed: code=%d len=%d", dl.Code, dl.Body.Len())
+				}
+			}
+		}
+		spAfter := getSpace(t, cookieB)
+		if spAfter.n("used") != 300 || spAfter.n("reserved") != 0 || spAfter.n("copyReserved") != 0 || spAfter.n("available") != 1700 {
+			t.Fatalf("after partial finalize expected used=300 reserved=0 copyReserved=0 available=1700, got %v", spAfter)
+		}
+		if spA := getSpace(t, cookieA); spA.n("reserved") != 0 || spA.n("copyReserved") != 0 {
+			t.Fatalf("source actor cpf-a expected 0 reserved after partial finalize, got %v", spA)
+		}
+
+		// Repeat reconnect reads & duplicate worker tick must not double-count quota, duplicate files, or resurrect copyJobs.
+		finalCurB := readyB.s("latestChangeId")
+		if runCopyTick() {
+			t.Fatal("duplicate runCopyTick after partial finalize must return false")
+		}
+		for i := 0; i < 2; i++ {
+			listRep := getFiles(t, cookieB, teamB)
+			if listRep.has("copyJobs") || len(listRep["items"].([]any)) != 1 {
+				t.Fatalf("repeat GET /files #%d expected 1 item and no copyJobs, got %v", i+1, listRep)
+			}
+			spRep := getSpace(t, cookieB)
+			if spRep.n("used") != 300 || spRep.n("reserved") != 0 || spRep.n("copyReserved") != 0 || spRep.n("available") != 1700 {
+				t.Fatalf("repeat GET /space #%d drifted quota: %v", i+1, spRep)
+			}
+			chRep := getChanges(t, cookieB, finalCurB)
+			if chRep.b("resync") || len(chRep["items"].([]any)) != 0 || chRep.s("cursor") != finalCurB {
+				t.Fatalf("repeat GET /changes #%d expected empty unchanged delta, got %v", i+1, chRep)
+			}
+		}
+		if readyRep := readReady(t, cookieB, finalCurB); readyRep.b("changesMissed") || readyRep.b("changesResync") || readyRep.s("latestChangeId") != finalCurB {
+			t.Fatalf("repeat SSE reconnect at settled cursor expected unchanged ready, got %v", readyRep)
+		}
+	})
+
+	t.Run("all_failed_finalize_and_reconnect_reads", func(t *testing.T) {
+		d.rows("delete from changes")
+		err1 := upload(t, cookieA, "", "err1.txt", bytes.Repeat([]byte("X"), 250))
+		err2 := upload(t, cookieA, "", "err2.txt", bytes.Repeat([]byte("Y"), 350))
+
+		// Baseline preserves ok1.txt (300 B) from subtest 1.
+		if sp0 := getSpace(t, cookieB); sp0.n("used") != 300 || sp0.n("reserved") != 0 || sp0.n("copyReserved") != 0 || sp0.n("available") != 1700 {
+			t.Fatalf("baseline before all-failed expected used=300 reserved=0 available=1700, got %v", sp0)
+		}
+
+		batchBody := fmt.Sprintf(`{"action":"copy","partial":true,"conflict":"rename","parentId":%q,"ids":[%q,%q]}`, teamB, err1.s("id"), err2.s("id"))
+		admitRec := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(batchBody), jsonHdr)
+		if admitRec.Code != 200 {
+			t.Fatalf("enqueue all-failed batch: %d %s", admitRec.Code, admitRec.Body.String())
+		}
+		jobID := M(decodeJSON(t, admitRec)["copyJobs"].([]any)[0].(map[string]any)).s("id")
+
+		if spQ := getSpace(t, cookieB); spQ.n("used") != 300 || spQ.n("reserved") != 600 || spQ.n("copyReserved") != 600 || spQ.n("available") != 1100 {
+			t.Fatalf("queued all-failed space expected used=300 reserved=600 copyReserved=600 available=1100, got %v", spQ)
+		}
+		listQB := getFiles(t, cookieB, teamB)
+		if cjs, ok := listQB["copyJobs"].([]any); !ok || len(cjs) != 1 || M(cjs[0].(map[string]any)).s("id") != jobID {
+			t.Fatalf("queued TeamB expected active all-failed job %q, got %v", jobID, listQB["copyJobs"])
+		}
+		queuedCurB := listQB.s("changeCursor")
+		queuedCurC := getChanges(t, cookieC, "").s("latest")
+
+		// Fail both items during offline disk write.
+		capturedTmps := map[string]string{}
+		copyItemWriteHook = func(item M, tmpRel string) {
+			capturedTmps[item.s("src_id")] = tmpRel
+			fail(500, "storage", "synthetic all-failed write error")
+		}
+		if !runCopyTick() {
+			t.Fatal("expected err2 remaining after err1 failed")
+		}
+		if spMid := getSpace(t, cookieB); spMid.n("used") != 300 || spMid.n("reserved") != 350 || spMid.n("copyReserved") != 350 || spMid.n("available") != 1350 {
+			t.Fatalf("after err1 failed expected used=300 reserved=350 available=1350, got %v", spMid)
+		}
+		if runCopyTick() {
+			t.Fatal("expected all-failed job finalized after err2 failed")
+		}
+		copyItemWriteHook = nil
+
+		if len(capturedTmps) != 2 {
+			t.Fatalf("expected temp paths captured for both failed items, got %v", capturedTmps)
+		}
+		for sid, p := range capturedTmps {
+			if _, err := bulk.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("failed item %s temp %q must be cleaned up, lstat err=%v", sid, p, err)
+			}
+		}
+		if jRow := d.one("select status,done,error from jobs where id=$1", jobID); jRow.s("status") != "failed" || jRow.n("done") != 0 || jRow.s("error") == "" {
+			t.Fatalf("expected all-failed job status=failed done=0 with error, got %v", jRow)
+		}
+
+		// Reconnect SSE ready + /changes + /files + /space assertions.
+		readyB := readReady(t, cookieB, queuedCurB)
+		if !readyB.b("changesMissed") || readyB.b("changesResync") || parseCursor(t, readyB.s("latestChangeId")) <= parseCursor(t, queuedCurB) {
+			t.Fatalf("owner reconnect ready after all-failed expected changesMissed=true (>%s), got %v", queuedCurB, readyB)
+		}
+		deltaB := getChanges(t, cookieB, queuedCurB)
+		if deltaB.b("resync") || len(deltaB["items"].([]any)) == 0 || deltaB.s("cursor") != readyB.s("latestChangeId") {
+			t.Fatalf("owner reconnect /changes after all-failed mismatch: ready=%v delta=%v", readyB, deltaB)
+		}
+		if deltaC := getChanges(t, cookieC, queuedCurC); len(deltaC["items"].([]any)) != 0 || deltaC.s("latest") != queuedCurC {
+			t.Fatalf("unrelated user cpf-c leaked changes on all-failed finalize: %v", deltaC)
+		}
+
+		listAfter := getFiles(t, cookieB, teamB)
+		if listAfter.has("copyJobs") {
+			t.Fatalf("TeamB must clear active copyJobs after all-failed finalize, got %v", listAfter["copyJobs"])
+		}
+		names := listNames(listAfter)
+		if len(names) != 1 || names["ok1.txt"] != 1 || names["err1.txt"] != 0 || names["err2.txt"] != 0 {
+			t.Fatalf("TeamB after all-failed must contain zero new items (only prior ok1.txt), got %v", names)
+		}
+		spAfter := getSpace(t, cookieB)
+		if spAfter.n("used") != 300 || spAfter.n("reserved") != 0 || spAfter.n("copyReserved") != 0 || spAfter.n("available") != 1700 {
+			t.Fatalf("after all-failed expected used=300 reserved=0 copyReserved=0 available=1700, got %v", spAfter)
+		}
+
+		// Repeat reconnect reads & duplicate worker tick must stay idempotent.
+		finalCurB := readyB.s("latestChangeId")
+		if runCopyTick() {
+			t.Fatal("duplicate runCopyTick after all-failed finalize must return false")
+		}
+		for i := 0; i < 2; i++ {
+			listRep := getFiles(t, cookieB, teamB)
+			if listRep.has("copyJobs") || len(listRep["items"].([]any)) != 1 {
+				t.Fatalf("repeat GET /files #%d after all-failed drifted: %v", i+1, listRep)
+			}
+			spRep := getSpace(t, cookieB)
+			if spRep.n("used") != 300 || spRep.n("reserved") != 0 || spRep.n("copyReserved") != 0 || spRep.n("available") != 1700 {
+				t.Fatalf("repeat GET /space #%d after all-failed drifted: %v", i+1, spRep)
+			}
+			chRep := getChanges(t, cookieB, finalCurB)
+			if chRep.b("resync") || len(chRep["items"].([]any)) != 0 || chRep.s("cursor") != finalCurB {
+				t.Fatalf("repeat GET /changes #%d after all-failed drifted: %v", i+1, chRep)
+			}
+		}
+	})
+
+	if len(slots) != 0 {
+		t.Fatalf("expected 0 held slots after copy finalize reconnect test, got %d", len(slots))
+	}
+}
