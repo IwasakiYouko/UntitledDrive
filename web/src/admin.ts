@@ -663,6 +663,13 @@ function copyJobProgress(j:Data){
  }
  return box
 }
+function goAdminJobs(presetKind=''){
+ try{
+  if(presetKind)sessionStorage.setItem('drive.admin.jobs.kind',presetKind)
+  else sessionStorage.removeItem('drive.admin.jobs.kind')
+ }catch{}
+ go('admin/jobs')
+}
 function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
  const kind=String(j.kind||'')
  if(kind!=='migrate'&&kind!=='replicate')return null
@@ -751,15 +758,15 @@ function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
   }
  }
  if(compact&&root()){
-  box.append(row(...jobActionButtons(j,state.refresh),link('查看后台任务|View jobs|タスク一覧','admin/jobs','outline')))
+  box.append(row(...jobActionButtons(j,state.refresh),btn('查看后台任务|View jobs|タスク一覧',()=>goAdminJobs(),'outline')))
  }
  return box
 }
 function retireBlockerEntries(pool:Data,retire:Data,onNav?:()=>void,onRefresh?:()=>void,signal?:AbortSignal):{text:string;actions?:HTMLElement[]}[]{
  const navLink=(label:string,dest:string)=>btn(label,()=>{
   onNav?.()
-  if(location.hash==='#/'+dest)state.refresh()
-  else location.hash='#/'+dest
+  if(dest==='admin/jobs')goAdminJobs()
+  else go(dest)
  },'outline')
  const refreshAction=()=>btn('刷新复核|Refresh|再確認',()=>{
   if(onRefresh)onRefresh()
@@ -4430,6 +4437,8 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   return !active||active===document.body||!active.isConnected||box.contains(active)
  }
  const clearJobsFilters=(moveFocus=false)=>{
+  pendingJobFocus=null
+  focusWaitSeq++
   kindFilter.value=''
   statusFilter.value=''
   filter.value=''
@@ -4478,6 +4487,9 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    return
   }
   if(!canFocusJobs())return
+  const active=document.activeElement
+  const inSameCard=Boolean(targetId&&active instanceof HTMLElement&&active.closest<HTMLElement>('[data-job-id]')?.dataset.jobId===targetId)
+  if(active&&active!==document.body&&active.isConnected&&!inSameCard)return
   let targetCard:HTMLElement|null=null
   if(targetId){
    for(const ch of Array.from(table.children)){
@@ -4583,10 +4595,10 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    restoreJobCardFocus(focusedId,focusedRole)
   }
  }
- filter.oninput=()=>{if(!filterIme.guard()){missingJobNotice='';renderJobs()}}
- filter.addEventListener('compositionend',()=>{missingJobNotice='';renderJobs()},{signal})
- kindFilter.onchange=()=>{missingJobNotice='';if(kindFilter.value!==presetKind)presetKind='';renderJobs()}
- statusFilter.onchange=()=>{missingJobNotice='';renderJobs()}
+ filter.oninput=()=>{if(!filterIme.guard()){pendingJobFocus=null;focusWaitSeq++;missingJobNotice='';renderJobs()}}
+ filter.addEventListener('compositionend',()=>{pendingJobFocus=null;focusWaitSeq++;missingJobNotice='';renderJobs()},{signal})
+ kindFilter.onchange=()=>{pendingJobFocus=null;focusWaitSeq++;missingJobNotice='';if(kindFilter.value!==presetKind)presetKind='';renderJobs()}
+ statusFilter.onchange=()=>{pendingJobFocus=null;focusWaitSeq++;missingJobNotice='';renderJobs()}
  const reloadJobs=async(manual=false,fromRetry=false)=>{
   if(signal?.aborted)return
   reqCtrl?.abort()
@@ -4795,7 +4807,7 @@ function records(key:string,signal?:AbortSignal){
  if(key==='pools'&&root()){
   poolRefreshBtn=btn('刷新|Refresh|更新',()=>{if(!confirmLeaveIfUnsaved())return;cancelPoolAsync();pendingPoolFocus='refresh';state.refresh()},'outline')
   poolRefreshBtn.dataset.poolAction='refresh'
-  ops.append(poolRefreshBtn,link(adminPages.jobs,'admin/jobs','outline'),btn(transfersLabel,()=>openTransfers('',{signal}),'outline'),btn(nodeLabel,()=>{cancelPoolAsync();nodeEnrollments(signal)},'outline'),btn(add,()=>{cancelPoolAsync();return editPool(undefined,signal)},'primary'),btn('驱动|Drivers|ドライバー',async()=>{
+  ops.append(poolRefreshBtn,btn(adminPages.jobs,()=>goAdminJobs(),'outline'),btn(transfersLabel,()=>openTransfers('',{signal}),'outline'),btn(nodeLabel,()=>{cancelPoolAsync();nodeEnrollments(signal)},'outline'),btn(add,()=>{cancelPoolAsync();return editPool(undefined,signal)},'primary'),btn('驱动|Drivers|ドライバー',async()=>{
    if(signal?.aborted)return
    cancelPoolAsync()
    const mySeq=++driversSeq
@@ -5233,7 +5245,7 @@ function records(key:string,signal?:AbortSignal){
        const openJobsBtn=btn('前往后台任务|Open Jobs|タスク一覧へ',()=>{
         needListRefreshOnClose=false
         dialog?.close()
-        go('admin/jobs')
+        goAdminJobs()
        },'outline')
        openJobsBtn.type='button'
        verifyBox.replaceChildren(msgEl,...(candList?[candList]:[]),row(verifyJobsBtn,openJobsBtn))
@@ -7277,7 +7289,7 @@ export function admin(key:string,signal?:AbortSignal){
  const topRefreshBtn=btn('刷新|Refresh|更新',()=>{if(refreshView===state.refresh&&!confirmLeaveIfUnsaved())return;return refreshView()})
  main.append(row(topRefreshBtn,btn('重新验证|Verify identity|再認証',()=>{void lazyChunk(()=>import('./personal')).then(m=>m.reauth()).catch(fail)})))
  if(key==='dashboard'){
- main.append(row(...['users','jobs','audit',...(root()?['storage']:[])].map(k=>link(adminPages[k],'admin/'+k,'outline'))))
+ main.append(row(...['users','jobs','audit',...(root()?['storage']:[])].map(k=>k==='jobs'?btn(adminPages[k],()=>goAdminJobs(),'outline'):link(adminPages[k],'admin/'+k,'outline'))))
  }
  if(key==='dashboard'||key==='performance'){
  const alerts=div(),stats=h('div','metrics'),hwHost=div()
@@ -7333,7 +7345,7 @@ export function admin(key:string,signal?:AbortSignal){
   return card(
    row(h('strong','',t('任务队列|Job queue|タスクキュー')),h('span','stateTag unknown',t('统计暂不可用|Stats unavailable|統計取得不可'))),
    note,
-   row(link('查看与筛选后台任务|View & filter jobs|タスク一覧・絞り込み','admin/jobs','outline'))
+   row(btn('查看与筛选后台任务|View & filter jobs|タスク一覧・絞り込み',()=>goAdminJobs(),'outline'))
   )
  }
  const jobQueueCard=(summary:Data)=>{
@@ -7359,8 +7371,7 @@ export function admin(key:string,signal?:AbortSignal){
        :(ks===0&&kf===0?'no':'unknown')
       const kindCtrl=kindId
        ?btn(statusName(kindId)||kindId,()=>{
-         try{sessionStorage.setItem('drive.admin.jobs.kind',kindId)}catch{}
-         go('admin/jobs')
+         goAdminJobs(kindId)
         },'outline')
        :h('span','stateTag unknown',t('未知类型|Unknown kind|不明な種別'))
       const kOldPart=kOld===null
@@ -7402,7 +7413,7 @@ export function admin(key:string,signal?:AbortSignal){
    totals,
    missNote,
    ...kindRows,
-   row(link('查看与筛选后台任务|View & filter jobs|タスク一覧・絞り込み','admin/jobs','outline'))
+   row(btn('查看与筛选后台任务|View & filter jobs|タスク一覧・絞り込み',()=>goAdminJobs(),'outline'))
   )
  }
  const securityEventsUnavailableCard=()=>{
@@ -7854,7 +7865,7 @@ export function admin(key:string,signal?:AbortSignal){
       const waitTxt=jobOldestSec!==null?formatQueueWait(jobOldestSec,true):t(unknownCap)
       const backlogAlert=h('p','error snapAlert wrap',t('! 后台任务队列积压超过 30 分钟（当前最老排队：|! Background job queue backlog exceeds 30 minutes (oldest queued: |! バックグラウンドタスクの待機が30分を超えています（最長待機：')+waitTxt+t('），请前往后台任务排查。|). Inspect in Jobs.|）。タスク一覧で確認してください。'))
       backlogAlert.role='alert'
-      banners.push(card(backlogAlert,link('前往后台任务排查|Inspect in Jobs|タスク一覧で確認','admin/jobs','outline')))
+      banners.push(card(backlogAlert,btn('前往后台任务排查|Inspect in Jobs|タスク一覧で確認',()=>goAdminJobs(),'outline')))
      }
      if(legalUpdates.length){
       const names=legalUpdates.map(s=>t(pages[s]||s)).join(' / ')
