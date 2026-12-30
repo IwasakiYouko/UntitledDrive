@@ -3081,6 +3081,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(!ctx.isStaleView?.())focusAfterListAction()
   },{once:true})
  }
+ const singleShareOnlyText='一次只能分享一个文件或文件夹|Only one file or folder can be shared at a time|一度に共有できるのは 1 つのファイルまたはフォルダのみです'
+ const canShareAnyOwn=(xs:Entry[])=>!trash&&xs.some(y=>(!y.permission||y.permission==='owner')&&!y.shareRootId)
  function actions(xs:Entry[],more=false,onInspect?:()=>void){
  const x=xs[0],one=xs.length===1,path=filePath(x.id),source=describeEntries(xs)
  const act=async(action:string)=>{
@@ -3187,13 +3189,13 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   out.unshift(openBtn)
  }
  if(one&&(!x.permission||x.permission==='owner')&&!x.shareRootId){const shareBtn:HTMLButtonElement=btn(shareText,()=>{if(guardUnreliableList())return;openShare(x,()=>scheduleSilentRefresh({reason:'share',opaque:true}),{opener:shareBtn,onClose:()=>focusEntry(x.id,'name',true),signal})});out.push(shareBtn)}
- else if(!more&&!one&&xs.some(y=>(!y.permission||y.permission==='owner')&&!y.shareRootId)){
-  const singleOnlyTip=t('一次只能分享一个文件或文件夹|Only one file or folder can be shared at a time|一度に共有できるのは 1 つのファイルまたはフォルダのみです')
+ else if(!more&&!one&&canShareAnyOwn(xs)){
+  const singleOnlyTip=t(singleShareOnlyText)
   const shareBtn=btn(shareText,()=>{})
   shareBtn.disabled=true
   shareBtn.setAttribute('aria-disabled','true')
   shareBtn.title=singleOnlyTip
-  shareBtn.setAttribute('aria-label',`${t(shareText)} · ${singleOnlyTip}`)
+  shareBtn.setAttribute('aria-describedby','batch-share-note')
   out.push(shareBtn)
  }
  if(one&&writable){const renBtn:HTMLButtonElement=btn(rename,()=>{if(guardUnreliableList())return;renameItem(x,renBtn,makeMutCtx())});out.push(renBtn)}
@@ -4546,8 +4548,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    draw()
    tools.querySelector<HTMLButtonElement>('.selectAll')?.focus({preventScroll:true})
   },'outline selectAll')
-  const bodyItems=selected.size
-   ?actions([...selected])
+  const selList=selected.size?[...selected]:[]
+  const bodyItems=selList.length
+   ?actions(selList)
    :[h('span','muted selectHint',t('点选项目进行选择|Tap items to select|項目をタップして選択'))]
   if(overBatchLimit){
    for(const el of bodyItems){
@@ -4555,7 +4558,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }
   }
   const limitNote=overBatchLimit?(()=>{const s=h('span','selectLimitNote',t('一次最多处理 1000 项，请减少选择|Up to 1,000 items can be processed at once. Reduce your selection.|一度に処理できるのは最大 1,000 件です。選択を減らしてください。'));s.setAttribute('role','status');return s})():null
-  tools.replaceChildren(exitBtn,countChip,allBtn,...(limitNote?[limitNote]:[]),...bodyItems)
+  const shareMultiNote=selList.length>1&&canShareAnyOwn(selList)?(()=>{const s=h('span','muted selectNote',t(singleShareOnlyText));s.id='batch-share-note';return s})():null
+  tools.replaceChildren(exitBtn,countChip,allBtn,...(limitNote?[limitNote]:[]),...bodyItems,...(shareMultiNote?[shareMultiNote]:[]))
  }else{
   tools.removeAttribute('role');tools.removeAttribute('aria-label')
   enterSelectBtn.hidden=!visible.length
