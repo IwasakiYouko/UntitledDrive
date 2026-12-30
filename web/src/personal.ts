@@ -2514,17 +2514,25 @@ export function account(page:string,signal?:AbortSignal){
    :[])
  ]
  let displayNameDirty=false
+ let displayNameRev=0
  displayNameEl.dataset.settingsFocus='profile-display-name'
- displayNameEl.addEventListener('input',()=>{displayNameDirty=displayNameEl.value!==String(user.displayName||'');syncUnsavedBeforeUnload()})
+ displayNameEl.addEventListener('input',()=>{displayNameRev++;displayNameDirty=displayNameEl.value!==String(user.displayName||'');syncUnsavedBeforeUnload()})
  registerUnsavedGuard(()=>displayNameDirty,signal)
  box.append(card(appearance(),customSchemeFallbackNotice(),field('时区（IANA，跨设备同步）|Timezone (IANA, synced across devices)|タイムゾーン（IANA・端末間で同期）',tzSel),avatarBox,topErrorForm(save,async v=>{
   const dn=validateDisplayNameInput(String(v.displayName||''),false)
   if(dn.error)throw Error(dn.error)
+  const sentRev=displayNameRev
   const updated=await patch('/me',{displayName:dn.value})
-  displayNameDirty=false;syncUnsavedBeforeUnload()
   if(signal?.aborted||state.user?.id!==user.id)return
   if(updated&&typeof updated==='object')Object.assign(user,updated)
   else user.displayName=dn.value
+  const stillDirty=displayNameEl.value!==String(user.displayName||'')
+  if(displayNameRev!==sentRev&&stillDirty){
+   displayNameDirty=true;syncUnsavedBeforeUnload()
+   toast(t('已保存提交时的显示名；保存期间的新输入已保留为未保存内容（未被覆盖）。|Submitted display name saved; newer edits made during save remain unsaved.|送信時の表示名を保存しました。保存中の追加編集は未保存として保持されています。'))
+   return
+  }
+  displayNameDirty=false;syncUnsavedBeforeUnload()
   pendingSettingsFocus='profile-display-name'
   await refresh()
  },field(labels.displayName,displayNameEl,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),termsConsentEl,link('查看条款|View terms|規約を見る','terms','outline')),emailRow),

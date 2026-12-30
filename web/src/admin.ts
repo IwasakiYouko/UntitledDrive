@@ -1681,7 +1681,11 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
    hint('默认不勾选（仅影响新建分享）。勾选后，对超出对应角色新最长期限或不再允许永久的存量有效链接，有效期将缩短为「从现在起算的新上限」并发送站内通知；本选项仅对本次保存生效，不写入长期设置。|Unchecked by default (affects new shares only). When checked, existing active links exceeding their owner role’s new max lifetime or disallowed permanent status are shortened to now + new limit with an in-app notice. Applies to this save only.|既定はオフ（新規作成のみ影響）。オンにすると新しい上限を超える既存の有効リンクを現在時刻＋新上限へ短縮し站内通知します（今回の保存のみ適用）。')
   )
  }
+ let currentVersion=version
  let formDirty=false
+ let formRev=0
+ type SiteSavedSnap={siteName:string;mascot:boolean;locale:string;theme:string;multi:Record<string,Record<PageLang,string>>;annEnabled:boolean;annLevel:string;annScope:string;annStart:string;annEnd:string}
+ let syncSiteAfterSave:((snap:SiteSavedSnap)=>boolean)|null=null
  const f=topErrorForm('保存并立即生效|Save and apply|保存して適用',async v=>{
  if(key==='site'){
   for(const k of multilingual){
@@ -1751,7 +1755,21 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
    if(!siteEditableSet.has(pk))delete v[pk]
   }
  }
- const updated=await patch(path,{version,values:v,...(shortenExisting?{shortenExisting:true}:{})})
+ const sentRev=formRev
+ const sentSiteSnap:SiteSavedSnap|null=key==='site'?{
+  siteName:siteNameEl?siteNameEl.value:'',
+  mascot:mascotEl?mascotEl.checked:true,
+  locale:localeEl?localeEl.value:'',
+  theme:f.querySelector<HTMLSelectElement>('select[name="theme"]')?.value||'',
+  multi:Object.fromEntries(multilingual.filter(k=>Boolean(multiTextEls[k])).map(k=>[k,{zh:multiTextEls[k].zh.value,en:multiTextEls[k].en.value,ja:multiTextEls[k].ja.value}])) as Record<string,Record<PageLang,string>>,
+  annEnabled:annEnabledEl?annEnabledEl.checked:false,
+  annLevel:annLevelEl?annLevelEl.value:'info',
+  annScope:annScopeEl?annScopeEl.value:'logged_in',
+  annStart:annStartEl?annStartEl.value:'',
+  annEnd:annEndEl?annEndEl.value:''
+ }:null
+ const updated=await patch(path,{version:currentVersion,values:v,...(shortenExisting?{shortenExisting:true}:{})})
+ if(updated&&typeof updated==='object'&&typeof updated.version==='number')currentVersion=updated.version
  if(key==='site'||key==='auth'||key==='smtp'){
   try{
    state.site=await api('/site')
@@ -1766,6 +1784,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  if(key==='smtp'&&state.user){
   state.user.emailVerificationAvailable=updated?.values?.enabled===true
  }
+ if(signal?.aborted)return
  if(key==='links'&&shortenExisting){
   const cnt=Number(updated.shortenedCount||0)
   const owners=Number(updated.ownersNotified||0)
@@ -1779,8 +1798,19 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
    ?t('灾备设置已保存并生效（尚未生成新快照，请等待定时任务或点击「立即备份」查看结果）。|Backup settings saved and applied (no new snapshot completed yet; wait for schedule or click Back up now).|バックアップ設定を保存・適用しました（スナップショットはまだ完了していません。定期実行を待つか「今すぐバックアップ」を実行してください）。')
    :t('灾备设置已保存并生效。|Backup settings saved and applied.|バックアップ設定を保存・適用しました。'))
  }
+ if(formRev!==sentRev){
+  if(key==='site'&&sentSiteSnap&&syncSiteAfterSave){
+   if(syncSiteAfterSave(sentSiteSnap)){
+    toast(t('已保存提交时的设置；保存期间的新改动已保留为未保存内容（未被覆盖）。|Submitted settings were saved; newer edits made during save remain unsaved.|送信時の設定を保存しました。保存中の追加編集は未保存として保持されています。'))
+    return
+   }
+  }else{
+   formDirty=true;syncUnsavedBeforeUnload()
+   toast(t('已保存提交时的设置；保存期间的新改动已保留为未保存内容（未被覆盖）。|Submitted settings were saved; newer edits made during save remain unsaved.|送信時の設定を保存しました。保存中の追加編集は未保存として保持されています。'))
+   return
+  }
+ }
  formDirty=false;syncUnsavedBeforeUnload()
- if(signal?.aborted)return
  pendingSectionFocus=key
  await refresh()
  onSaved?.()
@@ -1789,26 +1819,26 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  secHeading.tabIndex=-1
  registerUnsavedGuard(()=>formDirty,signal)
  if(key!=='site'){
-  f.addEventListener('input',()=>{formDirty=true;syncUnsavedBeforeUnload()})
-  f.addEventListener('change',()=>{formDirty=true;syncUnsavedBeforeUnload()})
+  f.addEventListener('input',()=>{formRev++;formDirty=true;syncUnsavedBeforeUnload()})
+  f.addEventListener('change',()=>{formRev++;formDirty=true;syncUnsavedBeforeUnload()})
  }
  if(key==='site'){
   const themeSel=f.querySelector<HTMLSelectElement>('select[name="theme"]')
-  const initSiteName=siteNameEl?siteNameEl.value:''
-  const initMascot=mascotEl?mascotEl.checked:true
-  const initLocale=localeEl?localeEl.value:''
-  const initTheme=themeSel?themeSel.value:''
+  let initSiteName=siteNameEl?siteNameEl.value:''
+  let initMascot=mascotEl?mascotEl.checked:true
+  let initLocale=localeEl?localeEl.value:''
+  let initTheme=themeSel?themeSel.value:''
   const initMulti:Record<string,Record<PageLang,string>>={}
   for(const k of multilingual){
    const lm=multiTextEls[k]
    if(!lm)continue
    initMulti[k]={zh:lm.zh.value,en:lm.en.value,ja:lm.ja.value}
   }
-  const initAnnEnabled=annEnabledEl?annEnabledEl.checked:false
-  const initAnnLevel=annLevelEl?annLevelEl.value:'info'
-  const initAnnScope=annScopeEl?annScopeEl.value:'logged_in'
-  const initAnnStart=annStartEl?annStartEl.value:''
-  const initAnnEnd=annEndEl?annEndEl.value:''
+  let initAnnEnabled=annEnabledEl?annEnabledEl.checked:false
+  let initAnnLevel=annLevelEl?annLevelEl.value:'info'
+  let initAnnScope=annScopeEl?annScopeEl.value:'logged_in'
+  let initAnnStart=annStartEl?annStartEl.value:''
+  let initAnnEnd=annEndEl?annEndEl.value:''
   const computeSiteDirty=():boolean=>{
    if(siteNameEl&&siteNameEl.value!==initSiteName)return true
    if(mascotEl&&mascotEl.checked!==initMascot)return true
@@ -1866,6 +1896,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
    const errTop=f.querySelector<HTMLElement>('.formErrorTop')
    if(errTop)errTop.textContent=''
    for(const badEl of f.querySelectorAll<HTMLElement>('[aria-invalid="true"]'))badEl.removeAttribute('aria-invalid')
+   formRev++
    formDirty=false
    isDirty=false
    syncUnsavedBeforeUnload()
@@ -1944,8 +1975,24 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
    previewBody
   )
   previewCard.classList.add('sitePreviewCard')
-  f.addEventListener('input',()=>updatePreview())
-  f.addEventListener('change',()=>updatePreview())
+  syncSiteAfterSave=(snap:SiteSavedSnap)=>{
+   initSiteName=snap.siteName
+   initMascot=snap.mascot
+   initLocale=snap.locale
+   initTheme=snap.theme
+   for(const k of multilingual){
+    if(snap.multi[k])initMulti[k]={...snap.multi[k]}
+   }
+   initAnnEnabled=snap.annEnabled
+   initAnnLevel=snap.annLevel
+   initAnnScope=snap.annScope
+   initAnnStart=snap.annStart
+   initAnnEnd=snap.annEnd
+   updatePreview()
+   return formDirty
+  }
+  f.addEventListener('input',()=>{formRev++;updatePreview()})
+  f.addEventListener('change',()=>{formRev++;updatePreview()})
   updatePreview()
   topNotices.push(previewCard)
  }
@@ -6040,7 +6087,7 @@ function publishing(signal?:AbortSignal){
      await api(path,'PATCH',collectPayload(),reqSignal)
      if(reqSignal.aborted||signal?.aborted||seq!==showSeq)return
      for(const l of langs){baseTitles[l]=sentTitles[l];baseBodies[l]=sentBodies[l]}
-     if(editRev!==sentRev||adoptBuiltinRev){
+     if(computePageDirty()){
       syncPageDirty()
       toast(t('草稿已保存；保存期间的新改动或待审载入已保留为未保存内容（未被覆盖）。|Draft saved; newer edits or pending review changes made during save remain unsaved.|下書きを保存しました。保存中の追加編集や確認待ち内容は未保存として保持されています。'))
       return
@@ -6071,16 +6118,18 @@ function publishing(signal?:AbortSignal){
         baseTitles[l]=String(pubTitles[l]||'')
         baseBodies[l]=String(pubBodies[l]||'')
        }
-       discardDraftBtn?.remove()
-       discardDraftBtn=null
-       syncPageDirty()
-       toast(t('已删除服务端草稿；操作期间的新输入已保留为未保存内容。|Server draft deleted; newer edits made during deletion remain unsaved.|サーバー上の下書きを削除しました。操作中の追加編集は未保存として保持されています。'))
-       queueMicrotask(()=>{
-        if(!reqSignal.aborted&&!signal?.aborted&&seq===showSeq&&!document.querySelector('dialog[open]')&&saveDraftBtn?.isConnected&&!saveDraftBtn.disabled&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected)){
-         saveDraftBtn.focus({preventScroll:true})
-        }
-       })
-       return
+       if(computePageDirty()){
+        discardDraftBtn?.remove()
+        discardDraftBtn=null
+        syncPageDirty()
+        toast(t('已删除服务端草稿；操作期间的新输入已保留为未保存内容。|Server draft deleted; newer edits made during deletion remain unsaved.|サーバー上の下書きを削除しました。操作中の追加編集は未保存として保持されています。'))
+        queueMicrotask(()=>{
+         if(!reqSignal.aborted&&!signal?.aborted&&seq===showSeq&&!document.querySelector('dialog[open]')&&saveDraftBtn?.isConnected&&!saveDraftBtn.disabled&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected)){
+          saveDraftBtn.focus({preventScroll:true})
+         }
+        })
+        return
+       }
       }
       adoptBuiltinRev=''
       setPageDirty(false)
@@ -6134,7 +6183,7 @@ function publishing(signal?:AbortSignal){
      if(!effectiveAt&&res&&typeof res==='object'&&typeof res.version==='number')data.version=res.version
      for(const l of langs){baseTitles[l]=sentTitles[l];baseBodies[l]=sentBodies[l]}
      if(adoptBuiltinRev===sentAdoptRev){adoptBuiltinRev='';syncAdoptBanner()}
-     if(editRev!==sentRev){
+     if(computePageDirty()){
       if(sentAdoptRev){builtinCard?.remove();builtinCard=null;keepBtn=null}
       if(effectiveAt)hasScheduled=true
       syncPageDirty()
