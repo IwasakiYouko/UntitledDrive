@@ -873,7 +873,27 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      let playOrder:AudioPlayOrder='sequential'
      let shuffleOrder:number[]=[]
      let isMinimized=false
-     let miniBar:HTMLElement|null=null,miniTitleEl:HTMLElement|null=null,miniStateEl:HTMLElement|null=null,miniLiveEl:HTMLElement|null=null
+     interface AudioTrackMeta{title:string;artist:string;album:string;coverUrl:string}
+     const trackMetaCache=new Map<string,AudioTrackMeta>()
+     let metaCtrl:AbortController|null=null
+     let metaSeq=0
+     const trackMetaKey=(entry:Entry)=>`${entry.id}:${entry.previewVersion||entry.versionId||''}`
+     const currentTrackMeta=():AudioTrackMeta|undefined=>trackMetaCache.get(trackMetaKey(cur))
+     const abortTrackMeta=()=>{metaSeq++;metaCtrl?.abort();metaCtrl=null}
+     const audioCoverGlyph=h('span','audioCoverGlyph','♫')
+     audioCoverGlyph.setAttribute('aria-hidden','true')
+     const audioCoverImg=h('img','audioCoverImg')
+     audioCoverImg.alt=''
+     audioCoverImg.hidden=true
+     const audioCoverBox=h('div','audioCover',audioCoverGlyph,audioCoverImg)
+     const audioTitleEl=h('h3','audioTrackTitle wrap')
+     const audioSubEl=h('p','audioTrackSub wrap')
+     audioSubEl.hidden=true
+     const audioFileEl=h('small','audioFileName wrap')
+     audioFileEl.hidden=true
+     const audioCard=h('div','audioStage',audioCoverBox,h('div','stack audioMeta',audioTitleEl,audioSubEl,audioFileEl))
+     let miniBar:HTMLElement|null=null,miniTitleEl:HTMLElement|null=null,miniSubEl:HTMLElement|null=null,miniStateEl:HTMLElement|null=null,miniLiveEl:HTMLElement|null=null
+     let miniCoverImg:HTMLImageElement|null=null,miniCoverGlyph:HTMLElement|null=null
      let miniPrevBtn:HTMLButtonElement|null=null,miniNextBtn:HTMLButtonElement|null=null,miniQueueBtn:HTMLButtonElement|null=null,miniExpandBtn:HTMLButtonElement|null=null
      let minBtn:HTMLButtonElement|null=null,queueBtn:HTMLButtonElement|null=null
      let miniAnnounceSeq=0
@@ -944,7 +964,17 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        return
       }
       try{
-       if(typeof MediaMetadata!=='undefined')ms.metadata=new MediaMetadata({title:cur.name})
+       const meta=currentTrackMeta()
+       const displayTitle=meta?.title||cur.name
+       const init:MediaMetadataInit={title:displayTitle}
+       if(meta?.artist)init.artist=meta.artist
+       if(meta?.album)init.album=meta.album
+       if(meta?.coverUrl){
+        try{
+         init.artwork=[{src:new URL(meta.coverUrl,location.href).href,type:'image/jpeg'}]
+        }catch{}
+       }
+       if(typeof MediaMetadata!=='undefined')ms.metadata=new MediaMetadata(init)
       }catch{}
       try{ms.playbackState=curUnavailable()?'none':(player.paused?'paused':'playing')}catch{}
       try{ms.setActionHandler('play',()=>{if(!mediaCleaned&&!curUnavailable())void player.play().catch(()=>{})})}catch{}
@@ -982,17 +1012,145 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       const moreMark=hasMoreTracks()?'+':''
       return (songs.length>1||hasMoreTracks())&&idx>=0?` (${idx+1} / ${songs.length}${moreMark})`:''
      }
+     function applyCoverImage(imgEl:HTMLImageElement,glyphEl:HTMLElement,coverUrl:string,track:Entry,cacheKey:string):void{
+      if(!coverUrl){
+       imgEl.onload=null
+       imgEl.onerror=null
+       delete imgEl.dataset.src
+       imgEl.removeAttribute('src')
+       imgEl.hidden=true
+       glyphEl.hidden=false
+       return
+      }
+      if(imgEl.dataset.src===coverUrl){
+       if(imgEl.complete&&imgEl.naturalWidth>0){
+        imgEl.hidden=false
+        glyphEl.hidden=true
+       }
+       return
+      }
+      imgEl.dataset.src=coverUrl
+      imgEl.hidden=true
+      glyphEl.hidden=false
+      imgEl.onload=()=>{
+       if(mediaCleaned||cur!==track||imgEl.dataset.src!==coverUrl)return
+       imgEl.hidden=false
+       glyphEl.hidden=true
+      }
+      imgEl.onerror=()=>{
+       if(mediaCleaned||cur!==track||imgEl.dataset.src!==coverUrl)return
+       delete imgEl.dataset.src
+       imgEl.removeAttribute('src')
+       imgEl.hidden=true
+       glyphEl.hidden=false
+       const cached=trackMetaCache.get(cacheKey)
+       if(cached&&cached.coverUrl===coverUrl){
+        cached.coverUrl=''
+        if(imgEl!==audioCoverImg)applyCoverImage(audioCoverImg,audioCoverGlyph,'',track,cacheKey)
+        if(miniCoverImg&&miniCoverGlyph&&imgEl!==miniCoverImg)applyCoverImage(miniCoverImg,miniCoverGlyph,'',track,cacheKey)
+        syncMediaSession(true)
+       }
+      }
+      imgEl.src=coverUrl
+     }
+     function syncTrackMetaUI():void{
+      const track=cur
+      const cacheKey=trackMetaKey(track)
+      const meta=trackMetaCache.get(cacheKey)
+      const displayTitle=meta?.title||track.name
+      const artist=meta?.artist||''
+      const album=meta?.album||''
+      const coverUrl=meta?.coverUrl||''
+      audioTitleEl.textContent=displayTitle
+      if(artist||album){
+       const parts:Array<string|HTMLElement>=[]
+       if(artist){
+        const lbl=h('span','srOnly',t('艺术家：|Artist: |アーティスト：'))
+        parts.push(lbl,artist)
+       }
+       if(artist&&album){
+        const sep=h('span','',' · ')
+        sep.setAttribute('aria-hidden','true')
+        parts.push(sep)
+       }
+       if(album){
+        const lbl=h('span','srOnly',t('专辑：|Album: |アルバム：'))
+        parts.push(lbl,album)
+       }
+       audioSubEl.replaceChildren(...parts)
+       audioSubEl.hidden=false
+      }else{
+       audioSubEl.replaceChildren()
+       audioSubEl.hidden=true
+      }
+      if(meta?.title&&meta.title!==track.name){
+       audioFileEl.textContent=track.name
+       audioFileEl.hidden=false
+      }else{
+       audioFileEl.textContent=''
+       audioFileEl.hidden=true
+      }
+      applyCoverImage(audioCoverImg,audioCoverGlyph,coverUrl,track,cacheKey)
+      if(miniCoverImg&&miniCoverGlyph){
+       applyCoverImage(miniCoverImg,miniCoverGlyph,coverUrl,track,cacheKey)
+      }
+     }
+     async function loadTrackMeta(track:Entry):Promise<void>{
+      abortTrackMeta()
+      if(mediaCleaned||cur!==track)return
+      const cacheKey=trackMetaKey(track)
+      if(trackMetaCache.has(cacheKey)){
+       syncTrackMetaUI()
+       syncMiniLabel()
+       syncMediaSession(true)
+       return
+      }
+      const mc=new AbortController()
+      metaCtrl=mc
+      const mySeq=metaSeq
+      try{
+       const res=await api<{audioMeta?:{title?:unknown;artist?:unknown;album?:unknown;hasCover?:unknown}}>(trackSrc(track,'media').slice(base.length),'GET',undefined,mc.signal)
+       if(mediaCleaned||mySeq!==metaSeq||metaCtrl!==mc||mc.signal.aborted||cur!==track)return
+       const am=res?.audioMeta
+       const title=typeof am?.title==='string'?am.title.trim():''
+       const artist=typeof am?.artist==='string'?am.artist.trim():''
+       const album=typeof am?.album==='string'?am.album.trim():''
+       const ver=track.previewVersion||track.versionId||''
+       const coverUrl=am?.hasCover===true
+        ?(track.previewVersion?trackSrc(track,'thumbnail'):(ver?appendQueryParam(trackSrc(track,'thumbnail'),'v',ver):trackSrc(track,'thumbnail')))
+        :''
+       if(trackMetaCache.size>=200)trackMetaCache.clear()
+       trackMetaCache.set(cacheKey,{title,artist,album,coverUrl})
+       syncTrackMetaUI()
+       syncMiniLabel()
+       syncMediaSession(true)
+      }catch{
+       // Metadata/cover lookup is best-effort and must not disrupt audio playback.
+      }finally{
+       if(metaCtrl===mc)metaCtrl=null
+      }
+     }
      function syncMiniLabel():void{
       if(!miniBar||!miniTitleEl)return
       const unavail=curUnavailable()
       const stateTxt=unavail?t('不可用|Unavailable|利用不可'):playbackStateLabel(player.paused)
-      miniTitleEl.textContent=cur.name
-      miniTitleEl.title=cur.name
+      const meta=currentTrackMeta()
+      const displayTitle=meta?.title||cur.name
+      const artist=meta?.artist||''
+      const album=meta?.album||''
+      const subText=artist||album
+      miniTitleEl.textContent=displayTitle
+      miniTitleEl.title=[displayTitle,artist,album].filter(Boolean).join(' · ')
+      if(miniSubEl){
+       miniSubEl.textContent=subText
+       miniSubEl.title=subText
+       miniSubEl.hidden=!subText
+      }
       if(miniStateEl){
        miniStateEl.textContent=(unavail?'⚠ ':(player.paused?'⏸ ':'▶ '))+stateTxt
        miniStateEl.className=unavail?'playerState warn':(player.paused?'playerState':'playerState playing')
       }
-      miniBar.setAttribute('aria-label',`${t('迷你音频播放器|Mini audio player|ミニオーディオプレーヤー')} · ${stateTxt} · ${cur.name}${miniPosSuffix()} · ${t(allOrderLabels[playOrder])}`)
+      miniBar.setAttribute('aria-label',`${t('迷你音频播放器|Mini audio player|ミニオーディオプレーヤー')} · ${stateTxt} · ${displayTitle}${artist?` · ${artist}`:''}${miniPosSuffix()} · ${t(allOrderLabels[playOrder])}`)
      }
      function syncTrackUI(announceChange:boolean,switchingTrack=false):void{
       const nextHeading=headingFor(cur)
@@ -1002,6 +1160,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       if(shareBtn){shareBtn.hidden=Boolean(unavail?.permanent)||!canShareEntry(cur);shareBtn.disabled=Boolean(unavail?.permanent)}
       player.setAttribute('aria-label',cur.name)
       syncNavButtons()
+      syncTrackMetaUI()
       syncMiniLabel()
       syncQueueUI?.()
       syncMediaSession(true)
@@ -1141,6 +1300,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      }
      function markCurrentUnavailable(reasonMsg:string,permanent:boolean,keepReadersDialogBody=false):boolean{
       if(mediaCleaned)return true
+      abortTrackMeta()
       unavailableTracks.set(cur.id,{reason:reasonMsg,permanent})
       cur.unavailable=true
       clearLiveNotice()
@@ -1180,6 +1340,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      }
      function mountTrack(nextEntry:Entry,announceChange=false):void{
       if(mediaCleaned)return
+      abortTrackMeta()
       stepGen++
       liveCheckSeq++
       if(liveCheckTimer){clearTimeout(liveCheckTimer);liveCheckTimer=0}
@@ -1219,12 +1380,14 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        track.unavailable=false
       }
       for(const node of [...body.childNodes])if(node!==player)node.remove()
+      body.append(audioCard)
       if(!isMinimized&&!body.contains(player))body.append(player)
       mediaTools.replaceChildren()
       const rate=Number(speed.value)||1
       player.defaultPlaybackRate=rate
       player.playbackRate=rate
       syncTrackUI(announceChange,true)
+      void loadTrackMeta(track)
       disposeMedia=mediaControls('audio',player,body,mediaTools,action=>trackSrc(track,action),false,onAuthLost,{
        ...buildMediaOpts(track),
        onSpeedChange:r=>{if(!mediaCleaned){speed.value=String(r);player.defaultPlaybackRate=r;void prefs({speed:String(r)}).catch(fail)}},
@@ -1353,6 +1516,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        cur.unavailable=false
       }
       syncTrackUI(false)
+      if(!curUnavailable()&&!trackMetaCache.has(trackMetaKey(cur)))void loadTrackMeta(cur)
      }
      onLiveTrackUnavailable=(reasonMsg:string,permanent:boolean)=>markCurrentUnavailable(reasonMsg,permanent,false)
      const onFolderListUpdated=(ev:Event):void=>{
@@ -1437,11 +1601,12 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       detachLiveWatch()
       liveViewCtrl.abort()
       window.removeEventListener('folderlistupdated',onFolderListUpdated)
+      abortTrackMeta()
       stepGen++
       miniAnnounceSeq++
       playlistCtrl.abort()
       isMinimized=false
-      miniBar=null;miniTitleEl=null;miniStateEl=null;miniLiveEl=null;miniPrevBtn=null;miniNextBtn=null;miniQueueBtn=null;miniExpandBtn=null
+      miniBar=null;miniTitleEl=null;miniSubEl=null;miniStateEl=null;miniLiveEl=null;miniCoverImg=null;miniCoverGlyph=null;miniPrevBtn=null;miniNextBtn=null;miniQueueBtn=null;miniExpandBtn=null
       player.removeEventListener('ended',onTrackEnded)
       player.removeEventListener('play',onSessionPlay)
       player.removeEventListener('pause',onSessionPause)
@@ -1646,7 +1811,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        stepping=false
        isMinimized=false
        const curUnavail=curUnavailable()
-       miniBar=null;miniTitleEl=null;miniStateEl=null;miniLiveEl=null;miniPrevBtn=null;miniNextBtn=null;miniQueueBtn=null;miniExpandBtn=null
+       miniBar=null;miniTitleEl=null;miniSubEl=null;miniStateEl=null;miniLiveEl=null;miniCoverImg=null;miniCoverGlyph=null;miniPrevBtn=null;miniNextBtn=null;miniQueueBtn=null;miniExpandBtn=null
        document.querySelectorAll<HTMLDialogElement>('dialog.viewer[open]').forEach(old=>{if(old!==d)old.close()})
        document.body.append(d)
        d.showModal()
@@ -1672,9 +1837,18 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       const nextMini=btn('›',()=>void stepSong(1,true,false),'icon','下一首|Next track|次の曲')
       miniPrevBtn=prevMini;miniNextBtn=nextMini;miniQueueBtn=queueMini;miniExpandBtn=expandBtn
       const ctrls=h('div','row playerCtrls',prevMini,nextMini,queueMini,expandBtn,closeMini)
+      const coverGlyph=h('span','','♫')
+      coverGlyph.setAttribute('aria-hidden','true')
+      const coverImg=h('img','playerCoverImg')
+      coverImg.alt=''
+      coverImg.hidden=true
+      const coverBox=h('span','playerCover',coverGlyph,coverImg)
       const stateEl=h('span','playerState')
       const titleEl=h('span','ellipsis playerTitle',cur.name)
-      const head=h('div','row playerHead',stateEl,titleEl,ctrls)
+      const subEl=h('small','ellipsis playerSub')
+      subEl.hidden=true
+      const metaCol=h('span','playerMeta',titleEl,subEl)
+      const head=h('div','row playerHead',coverBox,stateEl,metaCol,ctrls)
       const liveEl=h('span','srOnly')
       liveEl.setAttribute('role','status')
       liveEl.setAttribute('aria-live','polite')
@@ -1682,8 +1856,9 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       const bar=h('div','row player',head,liveEl)
       bar.setAttribute('role','region')
       if(ownerUid)bar.dataset.ownerUid=ownerUid
-      miniBar=bar;miniTitleEl=titleEl;miniStateEl=stateEl;miniLiveEl=liveEl;isMinimized=true
+      miniBar=bar;miniTitleEl=titleEl;miniSubEl=subEl;miniStateEl=stateEl;miniLiveEl=liveEl;miniCoverImg=coverImg;miniCoverGlyph=coverGlyph;isMinimized=true
       syncNavButtons()
+      syncTrackMetaUI()
       syncMiniLabel()
       document.body.append(bar)
       reparentAudio(player,()=>{

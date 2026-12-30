@@ -152,7 +152,7 @@ func logicalCacheBucket(cat string) string {
 
 func derivativeModeBucket(mode string) string {
 	switch mode {
-	case "poster":
+	case "poster", "cover":
 		return "thumbnail"
 	case "office":
 		return "office"
@@ -668,7 +668,7 @@ func commandWithTmpDir(ctx context.Context, tmpDir, bin string, args ...string) 
 	return cmd
 }
 func runFFprobe(ctx context.Context, src string, background bool) M {
-	args := []string{"-v", "error", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,mp3,flac,wav,aac,ogg,avi,mpegts", "-show_entries", "stream=codec_type,codec_name,width,height,channels:stream_tags=language,title:format=duration,format_name", "-of", "json", src}
+	args := []string{"-v", "error", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,mp3,flac,wav,aac,ogg,avi,mpegts", "-show_entries", "stream=index,codec_type,codec_name,width,height,channels:stream_disposition=attached_pic:stream_tags=language,title,artist,album,album_artist,albumartist,TITLE,ARTIST,ALBUM,ALBUM_ARTIST,ALBUMARTIST,Title,Artist,Album,AlbumArtist:format=duration,format_name:format_tags=title,artist,album,album_artist,albumartist,TITLE,ARTIST,ALBUM,ALBUM_ARTIST,ALBUMARTIST,Title,Artist,Album,AlbumArtist", "-of", "json", src}
 	var cmd *exec.Cmd
 	if background {
 		if _, err := exec.LookPath("nice"); err == nil {
@@ -698,13 +698,126 @@ func probeMedia(ctx context.Context, src string) M {
 func probeMediaBackground(ctx context.Context, src string) M {
 	return runFFprobe(ctx, src, true)
 }
+func isAttachedPicStream(sm M) bool {
+	if sm == nil || !strings.EqualFold(strings.TrimSpace(sm.s("codec_type")), "video") {
+		return false
+	}
+	disp, ok := asProbeMap(sm["disposition"])
+	if !ok {
+		return false
+	}
+	return parsePositiveProbeInt(disp["attached_pic"], 1) == 1
+}
+func isAllowedCoverCodec(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "mjpeg", "png", "webp", "bmp", "gif":
+		return true
+	default:
+		return false
+	}
+}
+func findAudioCoverStream(info M) (streamIndex int64, width int, height int, ok bool) {
+	if info == nil {
+		return 0, 0, 0, false
+	}
+	streams, _ := info["streams"].([]any)
+	for _, raw := range streams {
+		sm, sok := asProbeMap(raw)
+		if !sok || !isAttachedPicStream(sm) || !isAllowedCoverCodec(sm.s("codec_name")) {
+			continue
+		}
+		idx, iok := parseNonNegativeProbeInt(sm["index"], 64)
+		if !iok {
+			continue
+		}
+		w := parsePositiveProbeInt(sm["width"], 1<<30)
+		h := parsePositiveProbeInt(sm["height"], 1<<30)
+		if w <= 0 || h <= 0 {
+			continue
+		}
+		return idx, int(w), int(h), true
+	}
+	return 0, 0, 0, false
+}
+func lookupProbeTagCI(tags M, keys ...string) string {
+	if tags == nil {
+		return ""
+	}
+	for _, want := range keys {
+		for k, raw := range tags {
+			if strings.EqualFold(strings.TrimSpace(k), want) {
+				if s, ok := raw.(string); ok {
+					if clean := sanitizeMediaText(s, 200); clean != "" {
+						return clean
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+func extractAudioMeta(info M) M {
+	var title, artist, album string
+	if info != nil {
+		if fm, ok := asProbeMap(info["format"]); ok {
+			if tm, tok := asProbeMap(fm["tags"]); tok {
+				title = lookupProbeTagCI(tm, "title")
+				artist = lookupProbeTagCI(tm, "artist", "album_artist", "albumartist")
+				album = lookupProbeTagCI(tm, "album")
+			}
+		}
+		if title == "" || artist == "" || album == "" {
+			streams, _ := info["streams"].([]any)
+			for _, raw := range streams {
+				sm, ok := asProbeMap(raw)
+				if !ok || !strings.EqualFold(strings.TrimSpace(sm.s("codec_type")), "audio") {
+					continue
+				}
+				tm, tok := asProbeMap(sm["tags"])
+				if !tok {
+					continue
+				}
+				if title == "" {
+					title = lookupProbeTagCI(tm, "title")
+				}
+				if artist == "" {
+					artist = lookupProbeTagCI(tm, "artist", "album_artist", "albumartist")
+				}
+				if album == "" {
+					album = lookupProbeTagCI(tm, "album")
+				}
+				if title != "" && artist != "" && album != "" {
+					break
+				}
+			}
+		}
+	}
+	_, cw, ch, foundCover := findAudioCoverStream(info)
+	hasCover := foundCover && cw > 0 && ch > 0 && cw <= maxThumbWidth && ch <= maxThumbHeight && int64(cw)*int64(ch) <= maxThumbPixels
+	out := M{"hasCover": hasCover}
+	if title != "" {
+		out["title"] = title
+	}
+	if artist != "" {
+		out["artist"] = artist
+	}
+	if album != "" {
+		out["album"] = album
+	}
+	return out
+}
 func codecs(info M) (video, audio string) {
 	streams, _ := info["streams"].([]any)
 	for _, x := range streams {
-		v, _ := x.(map[string]any)
-		m := M(v)
+		m, ok := asProbeMap(x)
+		if !ok {
+			continue
+		}
 		switch m.s("codec_type") {
 		case "video":
+			if isAttachedPicStream(m) {
+				continue
+			}
 			if video == "" {
 				video = m.s("codec_name")
 			}
@@ -715,6 +828,28 @@ func codecs(info M) (video, audio string) {
 		}
 	}
 	return
+}
+func convertAudioCover(ctx context.Context, src, dest string, streamIndex int64) {
+	scaleFilter := fmt.Sprintf("scale='min(%d,iw)':'min(%d,ih)':force_original_aspect_ratio=decrease,format=yuvj420p", thumbMaxSide, thumbMaxSide)
+	args := []string{
+		"-v", "error", "-nostdin",
+		"-protocol_whitelist", "file,pipe",
+		"-format_whitelist", "mov,matroska,webm,mp3,flac,wav,aac,ogg,avi,mpegts",
+		"-threads", "1", "-i", src,
+		"-map_metadata", "-1", "-map_chapters", "-1",
+		"-an", "-sn", "-dn",
+		"-map", fmt.Sprintf("0:%d", streamIndex),
+		"-frames:v", "1",
+		"-threads", "1", "-filter_threads", "1",
+		"-vf", scaleFilter,
+		"-q:v", "3",
+		"-fs", "16777216",
+		dest,
+	}
+	cmd := commandWithTmpDir(ctx, filepath.Dir(dest), "ffmpeg", args...)
+	if cmd.Run() != nil {
+		fail(415, "conversion", "内嵌封面提取失败或超时")
+	}
 }
 func convertMedia(ctx context.Context, src, dest, mode string, height int64) {
 	args := []string{"-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,mp3,flac,wav,aac,ogg,avi,mpegts", "-threads", "1", "-i", src, "-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn", "-threads", "1", "-filter_threads", "1"}
@@ -1454,6 +1589,8 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 	hash := digest(f.s("hash") + mode + settings.s("height") + path.Ext(f.s("name")))
 	if mode == "transcode" {
 		hash = digest(f.s("hash") + "transcode" + settings.s("height"))
+	} else if mode == "cover" {
+		hash = digest(f.s("hash") + "cover" + path.Ext(f.s("name")))
 	}
 	baseName := hash + extension
 	releaseUse := acquireDerivativeUse(baseName)
@@ -1515,6 +1652,25 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 				short, stop := context.WithTimeout(ctx, time.Minute)
 				defer stop()
 				tmp = officePDF(short, src, strings.ToLower(path.Ext(f.s("name"))), work, maxB, dir, lim)
+			} else if mode == "cover" {
+				inPath, cleanSrc := c.materialize(f)
+				defer cleanSrc()
+				stagedSrc := ""
+				if isStagedTempFile(dir, inPath) {
+					stagedSrc = inPath
+				}
+				mon := startTempBudgetMonitor(ctx, dir, work, stagedSrc, []string{tmp}, lim.tmp, effectiveOutputLimit(lim, bucket))
+				runMonitored(mon, "预览输出超出预览缓存上限", func() {
+					probeCtx, stopProbe := context.WithTimeout(mon.ctx, 10*time.Second)
+					defer stopProbe()
+					info := probeMedia(probeCtx, inPath)
+					streamIdx, cw, ch, hasCover := findAudioCoverStream(info)
+					if !hasCover {
+						fail(404, "no_cover", "该音频文件不包含内嵌封面")
+					}
+					checkThumbDims(cw, ch)
+					convertAudioCover(mon.ctx, inPath, tmp, streamIdx)
+				})
 			} else {
 				inPath, cleanSrc := c.materialize(f)
 				defer cleanSrc()
@@ -1628,6 +1784,10 @@ func (c *request) converted(f M, src blobReader, op string) (bool, any) {
 		c.derived(f, src, "poster", ".jpg", "image/jpeg", cfg)
 		return true, nil
 	}
+	if op == "thumbnail" && audioExt.MatchString(ext) {
+		c.derived(f, src, "cover", ".jpg", "image/jpeg", cfg)
+		return true, nil
+	}
 	if op == "preview" && c.q("mode") == "" && ext != ".mkv" && ext != ".avi" && ext != ".m4v" && ext != ".aac" && ext != ".ts" {
 		return false, nil
 	}
@@ -1647,6 +1807,9 @@ func (c *request) converted(f M, src blobReader, op string) (bool, any) {
 		info := probeMedia(ctx, inPath)
 		if op == "media" {
 			src.Close()
+			if audioExt.MatchString(ext) {
+				info["audioMeta"] = extractAudioMeta(info)
+			}
 			return true, info
 		}
 		vid, aud := codecs(info)

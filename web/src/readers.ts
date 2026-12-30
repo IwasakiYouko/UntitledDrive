@@ -2316,7 +2316,22 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    const data=await api(src('media').slice(base.length),'GET',undefined,ic.signal)
    if(disposed||revoked||infoCtrl!==ic||ic.signal.aborted||!dlg.open)return
    const seconds=Number(data.format?.duration)
-   view.replaceChildren(...[hint(data.format?.format_name||'—'),Number.isFinite(seconds)&&hint(Math.round(seconds)+' s'),...(data.streams||[]).map((stream:Record<string,string>)=>card(title(stream.codec_name||'—'),hint(stream.width?stream.width+' × '+stream.height:stream.channels?stream.channels+' '+t('声道|channels|チャンネル'):stream.codec_type)))].filter((x):x is HTMLElement=>!!x))
+   const am=data.audioMeta&&typeof data.audioMeta==='object'?data.audioMeta as Record<string,unknown>:null
+   const tagCards:HTMLElement[]=[]
+   if(typeof am?.title==='string'&&am.title.trim())tagCards.push(card(title('标题|Title|タイトル'),h('p','muted wrap',am.title.trim())))
+   if(typeof am?.artist==='string'&&am.artist.trim())tagCards.push(card(title('艺术家|Artist|アーティスト'),h('p','muted wrap',am.artist.trim())))
+   if(typeof am?.album==='string'&&am.album.trim())tagCards.push(card(title('专辑|Album|アルバム'),h('p','muted wrap',am.album.trim())))
+   const rawStreams=Array.isArray(data.streams)?data.streams:[]
+   const streamCards:HTMLElement[]=rawStreams.map((stream:Record<string,unknown>)=>{
+    const disp=stream.disposition&&typeof stream.disposition==='object'?stream.disposition as Record<string,unknown>:null
+    const isCover=stream.codec_type==='video'&&Number(disp?.attached_pic)===1
+    const w=Number(stream.width),hVal=Number(stream.height),ch=Number(stream.channels)
+    const desc=isCover
+     ?(w>0&&hVal>0?`${t('内嵌封面|Embedded cover|埋め込みカバー')} · ${w} × ${hVal}`:t('内嵌封面|Embedded cover|埋め込みカバー'))
+     :(w>0&&hVal>0?`${w} × ${hVal}`:ch>0?`${ch} ${t('声道|channels|チャンネル')}`:String(stream.codec_type||'—'))
+    return card(h('h2','',String(stream.codec_name||'—')),h('p','muted wrap',desc))
+   })
+   view.replaceChildren(...[...tagCards,h('p','muted wrap',String(data.format?.format_name||'—')),Number.isFinite(seconds)&&h('p','muted',Math.round(seconds)+' s'),...streamCards].filter((x):x is HTMLElement=>!!x))
    if(focusInfoRetry&&dlg.open){
     focusInfoRetry=false
     infoCloseBtn.focus({preventScroll:true})

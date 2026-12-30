@@ -284,8 +284,20 @@ body:has(.player) .tasks{bottom:calc(96px + env(safe-area-inset-bottom));max-hei
 .playerState.playing{border-color:var(--primary);background:var(--selected);color:var(--primary)}
 .playerState.warn{border-color:var(--danger);background:var(--surface-sunken);color:var(--danger)}
 .playerCtrls{flex:0 0 auto;flex-wrap:nowrap;gap:4px;margin-left:auto}
-.playerTitle{flex:1;min-width:0}
+.playerCover{flex:none;width:40px;height:40px;border-radius:var(--r-ctl);border:var(--line);background:var(--surface-sunken);color:var(--ft-audio);display:inline-flex;align-items:center;justify-content:center;overflow:hidden;font-size:18px;line-height:1}
+.playerCoverImg{width:100%;height:100%;object-fit:cover;display:block}
+.playerMeta{flex:1 1 100px;min-width:0;display:flex;flex-direction:column;gap:1px}
+.playerTitle{flex:1;display:block;min-width:0;font-weight:500;line-height:1.3}
+.playerSub{display:block;min-width:0;font-size:12px;color:var(--text-2);line-height:1.25}
 .player audio{flex:1 1 260px;min-width:220px;max-width:100%}
+.audioStage{display:flex;flex-direction:column;align-items:center;gap:12px;max-width:min(520px,100%);width:100%;text-align:center}
+.audioCover{width:min(240px,40dvh,64vw);aspect-ratio:1;border-radius:var(--r-panel);border:1px solid var(--stage-text);background:transparent;color:var(--stage-text);display:flex;align-items:center;justify-content:center;overflow:hidden;flex-shrink:0}
+.stage .audioCoverImg{width:100%;height:100%;max-height:none;object-fit:cover;display:block}
+.audioCoverGlyph{font-size:56px;line-height:1;opacity:.85;user-select:none}
+.audioMeta{max-width:100%;gap:4px;align-items:center}
+.audioTrackTitle{margin:0;font-size:18px;font-weight:600;line-height:1.35}
+.audioTrackSub{margin:0;font-size:14px;opacity:.88;line-height:1.4}
+.audioFileName{font-size:12px;opacity:.72;line-height:1.35}
 .mediaToolGroup{gap:inherit}
 .queueList{gap:8px}
 .queueItem{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left;min-height:44px;overflow-wrap:anywhere}
@@ -409,7 +421,7 @@ input[type=checkbox]{min-height:18px}
 .tasks,.player{left:8px;right:8px;max-width:calc(100vw - 16px)}
 .player{flex-direction:column;align-items:stretch;gap:6px;padding:8px 10px}
 .playerHead{flex:none;width:100%;flex-wrap:wrap;gap:4px 6px}
-.playerTitle{flex:1 1 120px}
+.playerMeta,.playerTitle{flex:1 1 120px}
 .player audio{flex:none;width:100%;min-width:0}
 .tasks{width:auto;max-height:min(60dvh,calc(100dvh - 136px - env(safe-area-inset-bottom)))}
 body:has(.tasks.mini) .explorer,body:has(.tasks.mini) .scroll{padding-bottom:calc(144px + env(safe-area-inset-bottom));scroll-padding-bottom:calc(144px + env(safe-area-inset-bottom))}
@@ -684,6 +696,10 @@ textarea.qrUrlText{user-select:text;overflow-wrap:anywhere;resize:vertical}
  textarea.qrUrlText{min-height:56px}
  .player{padding:6px 10px;gap:6px}
  .player button{min-height:44px;width:44px}
+ .audioStage{flex-direction:row;text-align:left;gap:12px}
+ .audioCover{width:min(96px,32dvh);flex:none}
+ .audioCoverGlyph{font-size:32px}
+ .audioMeta{align-items:flex-start}
  .tasks{max-height:calc(100dvh - 84px - env(safe-area-inset-bottom))}
 }
 @media(max-height:500px) and (min-width:480px){
@@ -694,7 +710,7 @@ textarea.qrUrlText{user-select:text;overflow-wrap:anywhere;resize:vertical}
 @media(max-height:500px) and (min-width:640px){
  .player{bottom:calc(8px + env(safe-area-inset-bottom));flex-direction:row;align-items:center}
  .playerHead{flex:0 1 360px;width:auto;flex-wrap:nowrap}
- .playerTitle{flex:1 1 80px}
+ .playerMeta,.playerTitle{flex:1 1 80px}
  .player audio{flex:1 1 220px;width:auto;min-width:200px}
  .tasks{max-height:calc(100dvh - 24px)}
 }
@@ -746,6 +762,7 @@ kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);lin
  .playerState{border:1px solid CanvasText}
  .playerState.playing{border-color:Highlight;background:Highlight;color:HighlightText;forced-color-adjust:none}
  .playerState.warn{border:2px dashed Highlight}
+ .audioCover,.playerCover{border:1px solid CanvasText}
  .cropFrame{border:2px solid CanvasText}
  .cropFrame.circle::after{border:3px solid Highlight;outline:2px solid Canvas;outline-offset:-5px;forced-color-adjust:none}
  .cropFrame:has(.cropCanvas:focus-visible){outline:3px solid Highlight;outline-offset:2px}

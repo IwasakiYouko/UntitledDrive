@@ -144,6 +144,42 @@ func parsePositiveProbeInt(raw any, maxVal int64) int64 {
 	return n
 }
 
+func parseNonNegativeProbeInt(raw any, maxVal int64) (int64, bool) {
+	if raw == nil {
+		return 0, false
+	}
+	var n int64
+	switch v := raw.(type) {
+	case int:
+		n = int64(v)
+	case int64:
+		n = v
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < 0 || v > float64(maxVal) {
+			return 0, false
+		}
+		n = int64(v)
+	case json.Number:
+		parsed, err := v.Int64()
+		if err != nil {
+			return 0, false
+		}
+		n = parsed
+	case string:
+		parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		n = parsed
+	default:
+		return 0, false
+	}
+	if n < 0 || n > maxVal {
+		return 0, false
+	}
+	return n, true
+}
+
 func asProbeMap(raw any) (M, bool) {
 	switch v := raw.(type) {
 	case M:
@@ -198,6 +234,9 @@ func parseMediaProbeInfo(info M) (parsedMediaMeta, bool) {
 		}
 		switch kind {
 		case "video":
+			if isAttachedPicStream(sm) {
+				continue
+			}
 			if out.videoCodec == "" && codec != "" {
 				out.videoCodec = codec
 			}
