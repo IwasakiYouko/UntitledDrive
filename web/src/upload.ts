@@ -1269,6 +1269,12 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   let wakeWaiter:((fromOnline?:boolean)=>void)|null=null
   let cancelPromise:Promise<CancelUploadResult>|null=null
   let resolveDelete:Promise<CancelUploadResult>|null=null
+  let activeConfirmDlg:HTMLDialogElement|null=null
+  const closeActiveConfirmDlg=()=>{
+   const dlg=activeConfirmDlg
+   activeConfirmDlg=null
+   if(dlg?.open)dlg.close()
+  }
 
   const alive=(seq=runSeq)=>!completedDone&&!cancelled&&epoch===queueEpoch&&state.user===owner&&line.isConnected&&seq===runSeq
   const uploadId=()=>session?decodeURIComponent(session.split('/').pop()||''):''
@@ -1471,6 +1477,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    completedDone=true
    cancelled=false;paused=false;running=false;cancelling=false;cancelPending=false;cancelWaitingOnline=false;waitingOnline=false;onlinePrompted=false;sawOffline=false;interruptedByPageHide=false;directInFlight=false;directUncertain=false;directUncertainNeedsRefresh=false;sessionUncertain=false;retryNotBefore=0
    abortPageShowProbe()
+   closeActiveConfirmDlg()
    clearWaitTimer()
    clearBackoffWaiter()
    session=''
@@ -1523,17 +1530,20 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
 
   function confirmDirectUncertainReupload(seq:number,openerBtn:HTMLButtonElement){
    if(!alive(seq)||running||cancelling||cancelPending||resolving||Date.now()<retryNotBefore)return
+   closeActiveConfirmDlg()
+   const itemLabel=currentLabel()
    const l=lang()
    const bodyText=l==='en'
-    ?`The previous upload outcome for "${file.name}" is still unknown, so it may already be saved in the target folder. Uploading again may create a duplicate/conflict copy or use extra space. Continue only after checking that it is not in the target folder.`
+    ?`The previous upload outcome for "${itemLabel}" is still unknown, so it may already be saved in the target folder. Uploading again may create a duplicate/conflict copy or use extra space. Continue only after checking that it is not in the target folder.`
     :l==='ja'
-     ?`「${file.name}」の先ほどのアップロード結果は依然不明で、すでに保存先フォルダに保存されている可能性があります。再アップロードすると重複・競合コピーの作成や追加の容量消費につながる場合があります。保存先フォルダに未保存であることを確認してから続行してください。`
-     :`「${file.name}」此前的上传结果仍未知，文件可能已保存到目标目录。重新上传可能产生重复副本、冲突副本或额外占用空间；请确认目标目录中确未保存后再继续。`
+     ?`「${itemLabel}」の先ほどのアップロード結果は依然不明で、すでに保存先フォルダに保存されている可能性があります。再アップロードすると重複・競合コピーの作成や追加の容量消費につながる場合があります。保存先フォルダに未保存であることを確認してから続行してください。`
+     :`「${itemLabel}」此前的上传结果仍未知，文件可能已保存到目标目录。重新上传可能产生重复副本、冲突副本或额外占用空间；请确认目标目录中确未保存后再继续。`
    let d:HTMLDialogElement
    let openedFolder=false
    const openBtn=btn('查看目标目录|Open target folder|保存先フォルダを開く',()=>{
     openedFolder=true
     if(d.open)d.close()
+    if(!alive(seq))return
     notifyUploadFilesAndSpaceChanged(owner?.id,targetParentId)
     openTargetFolder(targetParentId)
    },'outline')
@@ -1545,8 +1555,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     return run()
    },'primary')
    d=modal('确认重新上传|Confirm upload again|再アップロードの確認',h('small','muted wrap',formatDestinationText(currentDestLabel)),h('p','wrap',bodyText),row(cancelDlgBtn,openBtn,proceedBtn))
+   activeConfirmDlg=d
    d.dataset.customFocus='1'
    d.addEventListener('close',()=>{
+    if(activeConfirmDlg===d)activeConfirmDlg=null
     if(!openedFolder&&alive(seq)&&!running&&!document.querySelector('dialog[open]')&&openerBtn.isConnected&&!openerBtn.disabled){
      openerBtn.focus({preventScroll:true})
     }
@@ -1566,6 +1578,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    let gatedSec=0
    if(info.kind==='uncertain'){
     actions.push(taskBtn('查看目标目录|Open target folder|保存先フォルダを開く',()=>{
+     if(!alive(seq))return
      notifyUploadFilesAndSpaceChanged(owner?.id,targetParentId)
      openTargetFolder(targetParentId)
     },'primary'))
@@ -1710,6 +1723,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     cancelling=true;paused=true;waitingOnline=false;cancelWaitingOnline=false;onlinePrompted=false;running=false;interruptedByPageHide=false;directInFlight=false;directUncertain=false;directUncertainNeedsRefresh=false;sessionUncertain=false
     const cSeq=++runSeq
     abortPageShowProbe()
+    closeActiveConfirmDlg()
     clearWaitTimer()
     clearBackoffWaiter()
     setOpsDisabled(true)
@@ -1928,6 +1942,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    abortLocal:(removeUI:boolean)=>{
     cancelled=true;paused=true;waitingOnline=false;cancelPending=false;cancelWaitingOnline=false;onlinePrompted=false;sawOffline=false;running=false;interruptedByPageHide=false;directInFlight=false;directUncertain=false;directUncertainNeedsRefresh=false;sessionUncertain=false;runSeq++
     abortPageShowProbe()
+    closeActiveConfirmDlg()
     clearWaitTimer()
     clearBackoffWaiter()
     controller?.abort();controller=null
@@ -1990,6 +2005,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    started=true
    interruptedByPageHide=false
    abortPageShowProbe()
+   closeActiveConfirmDlg()
    clearWaitTimer()
    clearBackoffWaiter()
    running=true;paused=false;waitingOnline=false;onlinePrompted=false;sawOffline=false;directInFlight=false;directUncertain=false;directUncertainNeedsRefresh=false;sessionUncertain=false
