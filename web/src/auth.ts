@@ -5,7 +5,7 @@ import {api, post, del, query, files, id, ApiError, type Data} from './api'
 import {
   h, div, row, card, btn, link, go, topErrorForm, input, field,
   img, title, hint, t, lang, state, toast, fail, message, load, modal, facts, appearance,
-  logo, brand, footer, labels, back, done, refresh, date,
+  logo, brand, footer, labels, back, done, refresh, date, closeText,
   siteTextInfo, announcementBanner, normalizeLangCode, validateDisplayNameInput, lazyChunk, isChunkLoadError, isModuleExecError, showChunkLoadNotice, type PageLang, type Child, type Action
 } from './ui'
 
@@ -1044,16 +1044,75 @@ export async function verified(scene:string,path:string,values:Data){
  if(!(e instanceof ApiError)||e.code!=='challenge_required')throw e
  }
  const progress=h('progress'),d=modal('正在安全验证|Verifying|認証中',progress)
+ const dlgCtrl=new AbortController()
+ d.addEventListener('close',()=>dlgCtrl.abort(),{once:true})
  try{
  let graphic=true
- while(d.open){
- const {bits,nonce,expiresIn,image,provider,siteKey}=await api('/captcha'+query({scene,...(graphic?{mode:'image'}:{})}))
- if(!d.open)break
+ let extRetry=false
+ let localErr=''
+ let powRetries=0
+ while(d.open&&!dlgCtrl.signal.aborted){
+ const {bits,nonce,expiresIn,image,provider,siteKey,scriptUrl,prefix}=await api('/captcha'+query({scene,...(graphic?{mode:'image'}:{})}),'GET',undefined,dlgCtrl.signal)
+ if(!d.open||dlgCtrl.signal.aborted)break
  if(provider){
  progress.hidden=true
- const {externalChallenge}=await lazyChunk(()=>import('./channels'))
- const proof=await externalChallenge(d,provider,siteKey,scene,expiresIn)
- return await post(path,{...values,...proof,nonce})
+ const panel=div()
+ panel.className='stack'
+ const statusEl=h('p','muted wrap','')
+ statusEl.setAttribute('role','status')
+ const alertEl=h('p','error wrap','')
+ alertEl.setAttribute('role','alert')
+ alertEl.hidden=true
+ const mountHost=div()
+ panel.append(statusEl,alertEl,mountHost)
+ d.append(panel)
+ let retryErr=''
+ try{
+  const chMod=await lazyChunk(()=>import('./channels'))
+  if(!d.open||dlgCtrl.signal.aborted)break
+  const proof=await chMod.externalChallenge(mountHost,String(provider),String(siteKey||''),scene,Number(expiresIn||120),{
+   scriptUrl:typeof scriptUrl==='string'?scriptUrl:'',
+   prefix:typeof prefix==='string'?prefix:'',
+   closeTarget:d,
+   signal:dlgCtrl.signal,
+   forceRetry:extRetry,
+   onStatus:msg=>{statusEl.textContent=msg}
+  })
+  if(!d.open||dlgCtrl.signal.aborted)break
+  statusEl.textContent=t('正在提交安全验证…|Submitting verification…|認証を送信中…')
+  try{
+   return await post(path,{...values,...proof,nonce})
+  }catch(postErr){
+   if(postErr instanceof ApiError&&postErr.code==='challenge_required'){
+    retryErr=t('服务端人机验证未通过或已超时（不会自动降级），请同页重试。|Server verification failed or timed out (no automatic downgrade). Please retry on this page.|サーバー検証に失敗またはタイムアウトしました（自動ダウングレードは行いません）。再試行してください。')
+   }else{
+    throw postErr
+   }
+  }
+ }catch(extErr){
+  if(!d.open||dlgCtrl.signal.aborted)break
+  if(extErr instanceof ApiError&&extErr.code!=='challenge_required')throw extErr
+  retryErr=message(extErr)
+ }
+ if(!d.open||dlgCtrl.signal.aborted)break
+ statusEl.textContent=''
+ alertEl.textContent=retryErr||t('人机验证未完成，请同页重试。|Verification did not complete. Please retry on this page.|認証が完了しませんでした。再試行してください。')
+ alertEl.hidden=false
+ mountHost.replaceChildren()
+ const act=await new Promise<'retry'|'cancel'>(resolve=>{
+  const cancel=()=>resolve('cancel')
+  d.addEventListener('close',cancel,{once:true})
+  const choose=(val:'retry'|'cancel')=>{d.removeEventListener('close',cancel);resolve(val)}
+  const retryBtn=btn('同页重试|Retry on this page|同一ページで再試行',()=>choose('retry'),'primary')
+  const closeBtn=btn(closeText,()=>choose('cancel'),'outline')
+  panel.append(row(retryBtn,closeBtn))
+  retryBtn.focus({preventScroll:true})
+ })
+ panel.remove()
+ progress.hidden=false
+ if(act==='cancel'||!d.open)break
+ extRetry=true
+ continue
  }
  if(image){
  if(!/^data:image\/png;base64,[a-zA-Z0-9+/=]+$/.test(image))throw Error(t('验证码加载失败|Invalid verification image|画像を取得できません'))
@@ -1068,31 +1127,58 @@ export async function verified(scene:string,path:string,values:Data){
  progress.hidden=true
  const pic=img(image)
  pic.alt=t('图形验证码|Verification challenge image|画像認証コード')
- panel.append(topErrorForm('验证|Verify|認証',()=>choose('verify'),pic,field('输入图片中的字符|Enter the characters shown|画像の文字を入力',answer,true)),
- row(btn('换一张|New image|別の画像',()=>choose('retry')),btn('计算验证|Use automatic check|自動認証',()=>choose('auto'))))
+ const errNote=localErr?h('p','error wrap',localErr):null
+ if(errNote)errNote.setAttribute('role','alert')
+ panel.append(
+  ...(errNote?[errNote]:[]),
+  topErrorForm('验证|Verify|認証',()=>choose('verify'),pic,field('输入图片中的字符|Enter the characters shown|画像の文字を入力',answer,true)),
+  row(btn('换一张|New image|別の画像',()=>choose('retry')),btn('计算验证|Use automatic check|自動認証',()=>choose('auto')))
+ )
  answer.focus()
  })
- panel.remove();progress.hidden=false
+ panel.remove();progress.hidden=false;localErr=''
  if(action==='cancel')break
- if(action==='verify')return await post(path,{...values,nonce,answer:answer.value.trim()})
+ if(action==='verify'){
+  try{
+   return await post(path,{...values,nonce,answer:answer.value.trim()})
+  }catch(postErr){
+   if(postErr instanceof ApiError&&postErr.code==='challenge_required'&&d.open){
+    localErr=t('验证码错误或已过期，请重试或切换计算验证。|Incorrect or expired code. Try again or switch to automatic check.|認証コードが誤っているか期限切れです。再試行するか自動認証に切り替えてください。')
+    continue
+   }
+   throw postErr
+  }
+ }
  graphic=action!=='auto'
  continue
  }
  if(![16,20].includes(bits)||!nonce||!crypto.subtle)throw Error(t('无法完成验证|Verification unavailable|認証できません'))
  const expires=Date.now()+expiresIn*1000,encoder=new TextEncoder()
- while(d.open&&Date.now()<expires){
+ let submitted=false
+ while(d.open&&!dlgCtrl.signal.aborted&&Date.now()<expires){
  const answers=await Promise.all(Array.from({length:64},async()=>{
  const answer=crypto.randomUUID()
  const bytes=await crypto.subtle.digest('SHA-256',encoder.encode(nonce+':'+answer))
  return (new DataView(bytes).getUint32(0) >>> (32-bits))===0?answer:null
  }))
  const answer=answers.find(Boolean)
- if(answer&&d.open)return await post(path,{...values,nonce,answer})
+ if(answer&&d.open){
+  submitted=true
+  try{
+   return await post(path,{...values,nonce,answer})
+  }catch(postErr){
+   if(postErr instanceof ApiError&&postErr.code==='challenge_required'&&d.open){
+    break
+   }
+   throw postErr
+  }
  }
+ }
+ if(submitted&&d.open&&++powRetries<=1)continue
  break
  }
  throw Error(t('验证已中止|Verification stopped|認証を中止しました'))
- }finally{d.close()}
+ }finally{dlgCtrl.abort();d.close()}
 }
 let providerGroupSeq=0
 export function providerName(k:string,fallback=''){

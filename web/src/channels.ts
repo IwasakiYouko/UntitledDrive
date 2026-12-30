@@ -1,65 +1,319 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {div,t} from './ui'
+import {div,lang,normalizeLangCode,t} from './ui'
 import type {Data} from './api'
 
-// Only use components supplied by the local installation. Never inject vendor scripts.
+export type CaptchaProviderId='turnstile'|'hcaptcha'|'recaptcha'|'friendly'|'tencent'|'aliyun'|'geetest'
+export type CaptchaRuntimeState='unconfigured'|'script_missing'|'pending_load'|'loading'|'ready'|'failed'
+export interface CaptchaLoadInfo{configured:boolean;scriptUrl?:string}
+
 const widgets=()=>window as Window & Record<string,any>
-export function supported(name:string){
+const loadingPromises=new Map<string,Promise<void>>()
+const failedReasons=new Map<string,string>()
+const retrySeq=new Map<string,number>()
+let mountSeq=0
+
+// Strictly allow same-origin relative script paths only so existing CSP (`script-src 'self'`)
+// and outbound isolation remain intact until external vendor CDN admission is explicitly approved.
+export function isAllowedLocalScriptUrl(raw?:unknown):raw is string{
+ if(typeof raw!=='string')return false
+ if(!raw||raw.length>256||!raw.startsWith('/')||raw.startsWith('//'))return false
+ if(raw.includes('..')||/[\\?#\s\x00-\x1f\x7f]/.test(raw))return false
+ return true
+}
+
+export function isProviderReady(name:string):boolean{
  const w=widgets()
  switch(name){
- case 'turnstile':case 'hcaptcha':case 'recaptcha':return typeof w[name==='recaptcha'?'grecaptcha':name]?.render==='function'
- case 'friendly':return typeof w.friendlyChallenge?.WidgetInstance==='function'
+ case 'turnstile':return typeof w.turnstile?.render==='function'
+ case 'hcaptcha':return typeof w.hcaptcha?.render==='function'
+ case 'recaptcha':return typeof (w.grecaptcha?.enterprise?.render||w.grecaptcha?.render)==='function'
+ case 'friendly':return typeof w.frcaptcha?.createWidget==='function'||typeof w.friendlyChallenge?.WidgetInstance==='function'
  case 'tencent':return typeof w.TencentCaptcha==='function'
+ case 'aliyun':return typeof w.initAliyunCaptcha==='function'
  case 'geetest':return typeof w.initGeetest4==='function'
- case 'aliyun':return typeof w.driveAliyunCaptcha==='function'
  default:return false
  }
 }
-export function externalChallenge(dialog:HTMLDialogElement,provider:string,siteKey:string,scene:string,seconds:number){
+
+export const supported=isProviderReady
+
+export function providerState(name:string,info:CaptchaLoadInfo):{state:CaptchaRuntimeState;error?:string}{
+ if(!info.configured)return {state:'unconfigured'}
+ if(isProviderReady(name)){
+  failedReasons.delete(name)
+  return {state:'ready'}
+ }
+ if(loadingPromises.has(name))return {state:'loading'}
+ const err=failedReasons.get(name)
+ if(err)return {state:'failed',error:err}
+ if(isAllowedLocalScriptUrl(info.scriptUrl))return {state:'pending_load'}
+ return {state:'script_missing'}
+}
+
+export function clearProviderFailure(name:string){
+ failedReasons.delete(name)
+}
+
+export function ensureProviderLoaded(
+ name:string,
+ scriptUrl?:string,
+ opts?:{forceRetry?:boolean;timeoutMs?:number;signal?:AbortSignal}
+):Promise<void>{
+ if(isProviderReady(name)){
+  failedReasons.delete(name)
+  return Promise.resolve()
+ }
+ if(!isAllowedLocalScriptUrl(scriptUrl)){
+  const msg=t('未配置同源验证组件脚本路径（现行 CSP 与隔离策略禁止擅自加载未准入外部脚本）。|No same-origin verification widget script path is configured (current CSP & isolation rules block unapproved external scripts).|同一オリジンの認証スクリプト経路が未設定です（現行CSP・隔離方針により未承認の外部スクリプトは読み込みません）。')
+  failedReasons.set(name,msg)
+  return Promise.reject(Error(msg))
+ }
+ if(!opts?.forceRetry){
+  const existing=loadingPromises.get(name)
+  if(existing)return existing
+ }
+ failedReasons.delete(name)
+ const attempt=(retrySeq.get(name)||0)+1
+ retrySeq.set(name,attempt)
+ const stale=document.querySelectorAll<HTMLScriptElement>(`script[data-drive-captcha="${name}"]`)
+ for(const s of stale)s.remove()
+
+ const p=new Promise<void>((resolve,reject)=>{
+  if(opts?.signal?.aborted){
+   reject(Error(t('已取消加载验证组件。|Widget loading cancelled.|認証部品の読み込みを中止しました。')))
+   return
+  }
+  const el=document.createElement('script')
+  el.async=true
+  el.defer=true
+  el.dataset.driveCaptcha=name
+  el.src=attempt>1?`${scriptUrl}?retry=${attempt}`:scriptUrl
+  let settled=false
+  const cleanup=()=>{
+   clearTimeout(timer)
+   el.onload=null
+   el.onerror=null
+   opts?.signal?.removeEventListener('abort',onAbort)
+  }
+  const failLoad=(msg:string,record=true)=>{
+   if(settled)return
+   settled=true
+   cleanup()
+   el.remove()
+   if(loadingPromises.get(name)===p)loadingPromises.delete(name)
+   if(record)failedReasons.set(name,msg)
+   reject(Error(msg))
+  }
+  const onAbort=()=>failLoad(t('已取消加载验证组件。|Widget loading cancelled.|認証部品の読み込みを中止しました。'),false)
+  const timer=window.setTimeout(()=>{
+   failLoad(t('验证组件加载超时，请重试。|Verification widget timed out while loading. Please retry.|認証部品の読み込みがタイムアウトしました。再試行してください。'))
+  },opts?.timeoutMs??10000)
+  opts?.signal?.addEventListener('abort',onAbort,{once:true})
+  el.onerror=()=>{
+   failLoad(t('验证组件脚本加载失败，请检查同源资源后同页重试。|Failed to load verification widget script. Check same-origin asset and retry.|認証部品スクリプトの読み込みに失敗しました。再試行してください。'))
+  }
+  el.onload=()=>{
+   if(settled)return
+   if(isProviderReady(name)){
+    settled=true
+    cleanup()
+    if(loadingPromises.get(name)===p)loadingPromises.delete(name)
+    failedReasons.delete(name)
+    resolve()
+    return
+   }
+   failLoad(t('验证组件脚本已载入，但未注册预期官方接口。|Verification widget script loaded without registering the expected official API.|認証部品スクリプトは読み込まれましたが公式APIが登録されていません。'))
+  }
+  document.head.append(el)
+ })
+ loadingPromises.set(name,p)
+ return p
+}
+
+function currentUiTheme():'light'|'dark'{
+ const dt=document.documentElement.dataset.theme
+ return dt==='dark'||dt==='black'?'dark':'light'
+}
+
+export async function externalChallenge(
+ host:HTMLElement,
+ provider:string,
+ siteKey:string,
+ scene:string,
+ seconds:number,
+ opts?:{
+  scriptUrl?:string
+  prefix?:string
+  closeTarget?:HTMLDialogElement
+  signal?:AbortSignal
+  forceRetry?:boolean
+  onStatus?:(msg:string)=>void
+ }
+):Promise<Data>{
+ opts?.onStatus?.(t('正在按需加载验证组件…|Loading verification component on demand…|認証部品をオンデマンドで読み込み中…'))
+ await ensureProviderLoaded(provider,opts?.scriptUrl,{forceRetry:opts?.forceRetry,signal:opts?.signal})
+ if(opts?.signal?.aborted)throw Error(t('验证已中止|Verification stopped|認証を中止しました'))
+ opts?.onStatus?.(t('请完成下方人机验证。|Complete the verification below.|下の認証を完了してください。'))
+
  const w=widgets()
- if(!supported(provider))throw Error(provider+' · '+t('验证组件未安装，请联系管理员。|Verification component missing. Contact the administrator.|認証部品がありません。管理者にお問い合わせください。'))
+ const uiLang=normalizeLangCode(lang())
+ const themeMode=currentUiTheme()
  const area=div()
- dialog.append(area)
+ area.className='stack captchaMount'
+ host.append(area)
+ const dlg=opts?.closeTarget||(host instanceof HTMLDialogElement?host:null)
+
  return new Promise<Data>((resolve,reject)=>{
- let clean=()=>{},ended=false
- const stop=()=>{
- if(ended)return
- ended=true;clearTimeout(timer);dialog.removeEventListener('close',cancel)
- try{clean()}catch{}
- area.remove()
- }
- const cancel=()=>{stop();reject(Error(t('验证中止或超时，请重试。|Verification stopped or expired. Retry.|中止または期限切れです。再試行してください。')))}
- const timer=window.setTimeout(cancel,seconds*1000)
- dialog.addEventListener('close',cancel,{once:true})
- const success=(answer:string,fields:Data={})=>{
- if(ended)return
- if(typeof answer!=='string'||!answer)return cancel()
- stop();resolve({...fields,answer})
- }
- try{
- if(provider==='tencent'){
- const widget=new w.TencentCaptcha(siteKey,(data:Data)=>data.ret===0?success(data.ticket,{randstr:data.randstr}):cancel())
- clean=()=>widget.destroy?.();widget.show()
- }else if(provider==='geetest'){
- w.initGeetest4({captchaId:siteKey,product:'bind'},(widget:any)=>{
- if(ended){widget.destroy();return}
- clean=()=>widget.destroy()
- widget.onReady(()=>widget.showCaptcha()).onError(cancel).onClose(cancel).onSuccess(()=>{
- const v=widget.getValidate()
- if(!v)return cancel()
- success(v.pass_token,{lotNumber:v.lot_number,captchaOutput:v.captcha_output,genTime:v.gen_time})
- })
- })
- }else if(provider==='friendly'){
- const widget=new w.friendlyChallenge.WidgetInstance(area,{sitekey:siteKey,doneCallback:success,errorCallback:cancel})
- clean=()=>widget.destroy()
- }else if(provider==='aliyun'){
- clean=w.driveAliyunCaptcha(area,{siteKey,scene,success,cancel})||clean
- }else{
- const service=w[provider==='recaptcha'?'grecaptcha':provider]
- const key=service.render(area,{sitekey:siteKey,action:scene,callback:success,'expired-callback':cancel,'error-callback':cancel})
- clean=()=>service.remove?service.remove(key):service.reset(key)
- }
- }catch{cancel()}
+  let clean=()=>{},ended=false
+  const stop=()=>{
+   if(ended)return
+   ended=true
+   clearTimeout(timer)
+   dlg?.removeEventListener('close',onCancel)
+   opts?.signal?.removeEventListener('abort',onCancel)
+   try{clean()}catch{}
+   area.remove()
+  }
+  const failChallenge=(reason:'cancel'|'expired'|'error'='cancel')=>{
+   stop()
+   const msg=reason==='expired'
+    ?t('验证已过期，请同页重试。|Verification expired. Please retry.|認証の有効期限が切れました。再試行してください。')
+    :reason==='error'
+     ?t('验证组件执行失败，请同页重试。|Verification widget encountered an error. Please retry.|認証部品でエラーが発生しました。再試行してください。')
+     :t('验证中止或超时，请重试。|Verification stopped or expired. Retry.|中止または期限切れです。再試行してください。')
+   reject(Error(msg))
+  }
+  const onCancel=()=>failChallenge('cancel')
+  const timer=window.setTimeout(()=>failChallenge('expired'),Math.max(10,seconds)*1000)
+  dlg?.addEventListener('close',onCancel,{once:true})
+  opts?.signal?.addEventListener('abort',onCancel,{once:true})
+  const success=(answer:string,fields:Data={})=>{
+   if(ended)return
+   if(typeof answer!=='string'||!answer)return failChallenge('error')
+   stop()
+   resolve({...fields,answer})
+  }
+  try{
+   if(provider==='turnstile'){
+    const key=w.turnstile.render(area,{
+     sitekey:siteKey,
+     action:scene,
+     theme:themeMode,
+     language:uiLang==='zh'?'zh-cn':uiLang,
+     callback:(tok:string)=>success(tok),
+     'expired-callback':()=>failChallenge('expired'),
+     'error-callback':()=>failChallenge('error')
+    })
+    clean=()=>{if(typeof w.turnstile?.remove==='function')w.turnstile.remove(key);else w.turnstile?.reset?.(key)}
+   }else if(provider==='hcaptcha'){
+    const key=w.hcaptcha.render(area,{
+     sitekey:siteKey,
+     theme:themeMode,
+     callback:(tok:string)=>success(tok),
+     'expired-callback':()=>failChallenge('expired'),
+     'error-callback':()=>failChallenge('error'),
+     'close-callback':()=>failChallenge('cancel')
+    })
+    clean=()=>{if(typeof w.hcaptcha?.remove==='function')w.hcaptcha.remove(key);else w.hcaptcha?.reset?.(key)}
+   }else if(provider==='recaptcha'){
+    const api=w.grecaptcha?.enterprise?.render?w.grecaptcha.enterprise:w.grecaptcha
+    const mountRecaptcha=()=>{
+     if(ended)return
+     const key=api.render(area,{
+      sitekey:siteKey,
+      theme:themeMode,
+      callback:(tok:string)=>success(tok),
+      'expired-callback':()=>failChallenge('expired'),
+      'error-callback':()=>failChallenge('error')
+     })
+     clean=()=>{try{api.reset?.(key)}catch{}}
+    }
+    if(typeof api.ready==='function')api.ready(mountRecaptcha)
+    else mountRecaptcha()
+   }else if(provider==='friendly'){
+    if(typeof w.frcaptcha?.createWidget==='function'){
+     const wg=w.frcaptcha.createWidget({element:area,sitekey:siteKey,language:uiLang})
+     const onDone=(ev:CustomEvent)=>{success(String(ev?.detail?.response||''))}
+     const onErr=()=>failChallenge('error')
+     const onExp=()=>failChallenge('expired')
+     wg.addEventListener?.('frc:widget.complete',onDone)
+     wg.addEventListener?.('frc:widget.error',onErr)
+     wg.addEventListener?.('frc:widget.expire',onExp)
+     clean=()=>{try{wg.destroy?.()}catch{}}
+    }else{
+     const wg=new w.friendlyChallenge.WidgetInstance(area,{
+      sitekey:siteKey,
+      language:uiLang,
+      doneCallback:(sol:string)=>success(sol),
+      errorCallback:()=>failChallenge('error')
+     })
+     clean=()=>{try{wg.destroy?.()}catch{}}
+    }
+   }else if(provider==='tencent'){
+    const wg=new w.TencentCaptcha(
+     siteKey,
+     (data:Data)=>data&&data.ret===0&&data.ticket?success(String(data.ticket),{randstr:String(data.randstr||'')}):failChallenge(data?.ret===2?'cancel':'error'),
+     {userLanguage:uiLang==='en'?'en':'zh-cn'}
+    )
+    clean=()=>{try{wg.destroy?.()}catch{}}
+    wg.show()
+   }else if(provider==='aliyun'){
+    const seq=++mountSeq
+    const elemId=`drive-aliyun-el-${seq}`
+    const btnId=`drive-aliyun-btn-${seq}`
+    const targetBox=document.createElement('div')
+    targetBox.id=elemId
+    const triggerBtn=document.createElement('button')
+    triggerBtn.type='button'
+    triggerBtn.id=btnId
+    triggerBtn.className='primary'
+    triggerBtn.textContent=t('开始验证|Start verification|認証を開始')
+    area.append(targetBox,triggerBtn)
+    let inst:any=null
+    w.initAliyunCaptcha({
+     SceneId:siteKey,
+     ...(opts?.prefix?{prefix:opts.prefix}:{}),
+     mode:'embed',
+     element:'#'+elemId,
+     button:'#'+btnId,
+     language:uiLang==='zh'?'cn':uiLang==='ja'?'ja':'en',
+     getInstance:(x:any)=>{inst=x},
+     captchaVerifyCallback:(captchaVerifyParam:string)=>{
+      if(typeof captchaVerifyParam==='string'&&captchaVerifyParam){
+       success(captchaVerifyParam)
+       return {captchaResult:true,bizResult:true}
+      }
+      failChallenge('error')
+      return {captchaResult:false,bizResult:false}
+     },
+     onBizResultCallback:()=>{}
+    })
+    clean=()=>{try{inst?.destroy?.();inst?.reset?.()}catch{}}
+   }else if(provider==='geetest'){
+    w.initGeetest4(
+     {captchaId:siteKey,product:'bind',language:uiLang==='ja'?'jpn':uiLang==='en'?'eng':'zho'},
+     (wg:any)=>{
+      if(ended){try{wg?.destroy?.()}catch{}return}
+      clean=()=>{try{wg?.destroy?.()}catch{}}
+      wg.onReady(()=>{if(!ended)wg.showCaptcha()})
+       .onError(()=>failChallenge('error'))
+       .onClose(()=>failChallenge('cancel'))
+       .onSuccess(()=>{
+        const v=wg.getValidate?.()
+        if(!v||!v.pass_token||!v.lot_number)return failChallenge('error')
+        success(String(v.pass_token),{
+         lotNumber:String(v.lot_number),
+         captchaOutput:String(v.captcha_output||''),
+         genTime:String(v.gen_time||'')
+        })
+       })
+     }
+    )
+   }else{
+    failChallenge('error')
+   }
+  }catch{
+   failChallenge('error')
+  }
  })
 }
