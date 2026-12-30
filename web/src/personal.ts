@@ -58,8 +58,7 @@ export function reauth(opener?:HTMLElement|null){
  if(opener)d.dataset.customFocus='1'
  d.addEventListener('close',()=>{closed=true;if(activeReauth===d)activeReauth=null;if(opener)restoreDialogOpener(opener)},{once:true})
 }
-function showRecoveryCodesModal(codes:string[],mode:'enable'|'regenerate',onDone:()=>void,signal?:AbortSignal){
- if(signal?.aborted)return
+function showRecoveryCodesModal(codes:string[],mode:'enable'|'regenerate',onDone:()=>void){
  const modalCtrl=new AbortController()
  let plainText=codes.join('\n')
  const blobURLs:string[]=[]
@@ -98,10 +97,7 @@ function showRecoveryCodesModal(codes:string[],mode:'enable'|'regenerate',onDone
  actions.classList.add('totpActions')
  m=modal(mode==='regenerate'?'新的一次性恢复码|New recovery codes|新しい復旧コード':'请保存一次性恢复码|Save recovery codes|復旧コードを保存',notice,listEl,actions)
  m.dataset.customFocus='1'
- const onAbort=()=>{modalCtrl.abort();if(m.open)m.close()}
- signal?.addEventListener('abort',onAbort,{once:true})
  m.addEventListener('close',()=>{
-  signal?.removeEventListener('abort',onAbort)
   modalCtrl.abort()
   for(const u of blobURLs)URL.revokeObjectURL(u)
   blobURLs.length=0
@@ -109,6 +105,15 @@ function showRecoveryCodesModal(codes:string[],mode:'enable'|'regenerate',onDone
   listEl.replaceChildren()
   onDone()
  },{once:true})
+}
+function presentRecoveryCodesWhenClear(uid:string,codes:string[],mode:'enable'|'regenerate',onDone:()=>void){
+ if(state.user?.id!==uid){codes.length=0;return}
+ const openDlg=document.querySelector<HTMLDialogElement>('dialog[open]')
+ if(openDlg){
+  openDlg.addEventListener('close',()=>{queueMicrotask(()=>presentRecoveryCodesWhenClear(uid,codes,mode,onDone))},{once:true})
+  return
+ }
+ showRecoveryCodesModal(codes,mode,onDone)
 }
 export async function enroll(signal?:AbortSignal,onCompleted?:()=>void,opener?:HTMLElement|null){
  const uid=state.user?.id||''
@@ -188,17 +193,17 @@ export async function enroll(signal?:AbortSignal,onCompleted?:()=>void,opener?:H
    state.user.totpSetupRequired=false
    state.user.recoveryCodesRemaining=typeof r.remaining==='number'?r.remaining:codes.length
   }
+  dlgCtrl.abort()
   if(d.open)d.close()
   queueMicrotask(()=>{
-   if(signal?.aborted||state.user?.id!==uid||document.querySelector('dialog[open]'))return
-   showRecoveryCodesModal(codes,'enable',()=>{
+   presentRecoveryCodesWhenClear(uid,codes,'enable',()=>{
     if(state.user?.id!==uid)return
     if(onCompleted){if(!signal?.aborted)onCompleted();return}
     if(signal?.aborted)return
     pendingSettingsFocus='totp-rotate'
     state.refresh()
     queueMicrotask(()=>toast(t('二次验证已开启，其他设备已下线。|Two-step verification enabled; other devices were signed out.|二段階認証を有効にしました。他の端末はログアウトされました。')))
-   },signal)
+   })
   })
  },field('第 2 步：输入验证器显示的 6 位验证码|Step 2: Enter the 6-digit code from your authenticator|ステップ2：認証アプリに表示された6桁コードを入力',codeEl,true))
  const cancelRow=h('div','row totpActions',btn('取消|Cancel|キャンセル',()=>d.close(),'outline'))
@@ -365,13 +370,12 @@ function confirmRegenerateRecoveryCodes(user:User,signal?:AbortSignal,opener?:HT
      user.recoveryCodesRemaining=typeof r.remaining==='number'?r.remaining:codes.length
      if(d.open)d.close()
      queueMicrotask(()=>{
-      if(signal?.aborted||state.user?.id!==user.id||document.querySelector('dialog[open]'))return
-      showRecoveryCodesModal(codes,'regenerate',()=>{
+      presentRecoveryCodesWhenClear(user.id,codes,'regenerate',()=>{
        if(signal?.aborted||state.user?.id!==user.id)return
        pendingSettingsFocus='totp-recovery'
        state.refresh()
        queueMicrotask(()=>toast(t('已更新 10 个一次性恢复码，旧恢复码已全部失效。|10 new one-time recovery codes are active; all previous codes are now invalid.|新しい使い捨て復旧コード10件を有効にしました。以前のコードはすべて無効です。')))
-      },signal)
+      })
      })
     }catch(e){
      if(closed||signal?.aborted||state.user?.id!==user.id)return
