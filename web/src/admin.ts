@@ -522,19 +522,22 @@ function jobActionButtons(j:Data,onUpdated:(closedEarly?:boolean,startToken?:num
    if(op==='cancel')return baseLabel+' — '+t('取消后已完成项保持不变，未完成项的配额预占会立即释放。|Completed items stay intact; unused quota reservations for remaining items are released immediately.|完了済み項目は保持され、未完了分の予約容量は直ちに解放されます。')
    return baseLabel
   }
-  const baseLabel=statusName(String(j.kind||''))+' · '+String(j.sourceName||j.source)+' → '+String(j.targetName||j.target)
+  const jid=typeof j.id==='string'?j.id.trim():''
+  const idPart=jid?`（#${jid}）`:''
+  const baseLabel=statusName(String(j.kind||''))+idPart+' · '+formatPoolJobEndpoint(j.sourceName,j.source,'source')+' → '+formatPoolJobEndpoint(j.targetName,j.target,'target')
   if(op==='retry'&&isPoolCapacityJobError(j.error)){
    return baseLabel+' — '+t('请确认目标池已有足够实际可写空间或预算剩余（预算同时计入文件与副本已用、打包暂未释放空间与池级写入预占；删除小文件不会立即释放空间）。重试仅继续处理剩余对象，不会重复记账，服务端会在执行前重新核验目标池可写状态与容量。|Confirm the target pool now has enough actual writable space or remaining budget (budget deducts files/copies, unreleased pack space, and pool-level write reservations; deleting small files does not free space immediately). Retrying resumes remaining objects only without double-counting, and the server re-verifies target writability and capacity before running.|移行先プールに十分な実際の書き込み可能容量・予算残量があることを確認してください（予算にはファイル・コピー、パック内未解放容量、プール書き込み予約が含まれ、小ファイル削除では直ちに空きません）。再試行は残件のみ処理し重複計上せず、実行前にサーバーが書き込み可否と容量を再確認します。')
   }
   return baseLabel
  }
+ const poolJobIdPart=typeof j.id==='string'&&j.id.trim()?`（#${j.id.trim()}）`:''
  const jobCtx=isTranscode
   ?`${statusName('transcode')} · ${String(j.fileName||j.source||j.id)}`
   :isProbe
    ?`${statusName('probe')} · ${String(j.fileName||j.source||j.id)}`
    :isCopy
     ?`${t('跨所有者复制|Cross-owner copy|所有者間コピー')} · ${String(j.actorUsername||j.source)} → ${String(j.destOwnerUsername||j.target)}`
-    :`${statusName(String(j.kind||''))} · ${String(j.sourceName||j.source)} → ${String(j.targetName||j.target)}`
+    :`${statusName(String(j.kind||''))}${poolJobIdPart} · ${formatPoolJobEndpoint(j.sourceName,j.source,'source')} → ${formatPoolJobEndpoint(j.targetName,j.target,'target')}`
  const act=(name:string,op:string,cls='')=>{
   const expectedStatus=op==='pause'?'paused':op==='cancel'?'cancelled':'queued'
   const b=btn(name,()=>{
@@ -791,49 +794,149 @@ function goAdminJobs(presetKind=''){
  }catch{}
  go('admin/jobs')
 }
+function formatPoolJobEndpoint(name:unknown,pid:unknown,role:'source'|'target'):string{
+ const p=typeof pid==='string'?pid.trim():''
+ const n=typeof name==='string'?name.trim():''
+ if(n&&p&&n!==p)return `${n} (${p})`
+ if(n&&p)return n
+ if(p)return `${p}（${t('名称暂缺|name unavailable|名称未取得')}）`
+ if(n)return `${n}（${t('池编号暂缺|pool ID unavailable|プールID未取得')}）`
+ return role==='source'
+  ?t('来源池信息暂缺|Source pool unavailable|移行元プール情報未取得')
+  :t('目标池信息暂缺|Target pool unavailable|移行先プール情報未取得')
+}
+function poolJobRemoteScopeLabel(scope:string):string{
+ if(scope==='job')return t('按本次任务对象单独关联|Per-job tracked objects|本タスク対象ごとに個別追跡')
+ if(scope==='source_target_legacy')return t('升级前按来源→目标兜底关联|Pre-upgrade source→target fallback|アップグレード前（移行元→移行先暫定）')
+ if(scope==='legacy_untracked')return t('升级前历史任务（无对象关联）|Pre-upgrade historical (untracked)|アップグレード前履歴（個別追跡なし）')
+ return scope
+}
+function poolJobDetailFacts(j:Data):HTMLElement{
+ const box=div()
+ const addRow=(labelKey:string,val:string)=>{
+  box.append(row(h('small','muted',t(labelKey)),h('span','wrap',val)))
+ }
+ const jid=typeof j.id==='string'&&j.id.trim()?j.id.trim():''
+ const kind=typeof j.kind==='string'?j.kind.trim():''
+ const st=typeof j.status==='string'?j.status.trim():''
+ const stText=st?(KNOWN_POOL_JOB_STATUSES.has(st)?statusName(st):`${t(unknownCap)}（${st}）`):t('状态未知|Status unknown|状態不明')
+ const dstId=typeof j.target==='string'?j.target.trim():''
+ const dstDriver=typeof j.targetDriver==='string'?j.targetDriver.trim():''
+ const dstStatus=typeof j.targetStatus==='string'?j.targetStatus.trim():''
+ const scope=typeof j.remoteScope==='string'?j.remoteScope.trim():''
+ addRow('任务编号|Job ID|タスクID',jid||t(unknownCap))
+ addRow(labels.kind,kind?statusName(kind):t(unknownCap))
+ addRow(labels.status,stText)
+ addRow(labels.sourceName,formatPoolJobEndpoint(j.sourceName,j.source,'source'))
+ addRow(labels.targetName,formatPoolJobEndpoint(j.targetName,j.target,'target'))
+ if(dstDriver)addRow('目标存储池驱动|Target pool driver|移行先プールドライバ',dstDriver==='local'?t('本地文件系统|Local filesystem|ローカルファイルシステム'):dstDriver)
+ else if(dstId)addRow('目标存储池驱动|Target pool driver|移行先プールドライバ',t('信息暂缺（未推断）|Unavailable (not inferred)|情報未取得（推測なし）'))
+ if(dstStatus)addRow('目标存储池状态|Target pool status|移行先プール状態',statusName(dstStatus))
+ else if(dstId)addRow('目标存储池状态|Target pool status|移行先プール状態',t('信息暂缺（未推断）|Unavailable (not inferred)|情報未取得（推測なし）'))
+ if(scope)addRow('远端核对口径|Remote verification scope|リモート検証区分',poolJobRemoteScopeLabel(scope))
+ if(typeof j.tracked==='boolean')addRow('按任务对象追踪|Per-job object tracking|タスク別オブジェクト追跡',t(j.tracked?'是|Yes|はい':'否|No|いいえ'))
+ addRow(labels.done,finiteNonNeg(j.done)?String(j.done):t(unknownCap))
+ if(st==='cancelled'){
+  addRow(labels.remaining,t('任务已取消，不再统计|Not tracked after cancellation|中止後は集計しません'))
+ }else{
+  addRow(labels.remaining,finiteNonNeg(j.remaining)?String(j.remaining):t(unknownCap))
+ }
+ if(finiteNonNeg(j.remainingBytes))addRow(labels.remainingBytes,size(j.remainingBytes))
+ if(finiteNonNeg(j.trackedObjects))addRow(labels.trackedObjects,String(j.trackedObjects))
+ if(finiteNonNeg(j.remotePending))addRow(labels.remotePending,String(j.remotePending))
+ if(finiteNonNeg(j.remoteFailed))addRow(labels.remoteFailed,String(j.remoteFailed))
+ if(finiteNonNeg(j.remoteUnverified))addRow(labels.remoteUnverified,String(j.remoteUnverified))
+ if(finiteNonNeg(j.targetPoolPending))addRow(labels.targetPoolPending,String(j.targetPoolPending))
+ if(finiteNonNeg(j.targetPoolFailed))addRow(labels.targetPoolFailed,String(j.targetPoolFailed))
+ const createdVal=j.created||j.createdAt
+ if(createdVal)addRow(labels.created,date(String(createdVal)))
+ const updatedVal=j.updated||j.updatedAt
+ if(updatedVal)addRow(labels.updated,date(String(updatedVal)))
+ if(typeof j.error==='string'&&j.error.trim())addRow(labels.error,formatPoolJobError(j.error))
+ return box
+}
 function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
  const kind=String(j.kind||'')
  if(kind!=='migrate'&&kind!=='replicate')return null
- const fmtJobPool=(name:unknown,pid:unknown)=>{
-  const p=typeof pid==='string'?pid.trim():''
-  const n=typeof name==='string'?name.trim():''
-  if(n&&p&&n!==p)return `${n} (${p})`
-  return n||p
- }
- const srcLabel=fmtJobPool(j.sourceName,j.source)
- const dstLabel=fmtJobPool(j.targetName,j.target)
- const st=String(j.status||'')
+ const srcId=typeof j.source==='string'?j.source.trim():''
+ const srcName=typeof j.sourceName==='string'?j.sourceName.trim():''
+ const dstId=typeof j.target==='string'?j.target.trim():''
+ const dstName=typeof j.targetName==='string'?j.targetName.trim():''
+ const srcLabel=formatPoolJobEndpoint(j.sourceName,j.source,'source')
+ const dstLabel=formatPoolJobEndpoint(j.targetName,j.target,'target')
+ const jid=typeof j.id==='string'?j.id.trim():''
+ const st=typeof j.status==='string'?j.status.trim():''
+ const doneCount=finiteNonNeg(j.done)?j.done:null
+ const remCount=finiteNonNeg(j.remaining)?j.remaining:null
+ const remPending=finiteNonNeg(j.remotePending)?j.remotePending:null
+ const remFailed=finiteNonNeg(j.remoteFailed)?j.remoteFailed:null
+ const remUnverified=finiteNonNeg(j.remoteUnverified)?j.remoteUnverified:null
+ const hasRemoteCounts=remPending!==null||remFailed!==null||remUnverified!==null
+ const poolPending=finiteNonNeg(j.targetPoolPending)?j.targetPoolPending:null
+ const poolFailed=finiteNonNeg(j.targetPoolFailed)?j.targetPoolFailed:null
+ const scope=typeof j.remoteScope==='string'?j.remoteScope.trim():''
+ const isRemoteTarget=Boolean(scope)||(Boolean(j.targetDriver)&&j.targetDriver!=='local')
  const parts:Child[]=[
-  j.id?hint(t('任务编号|Job ID|タスクID')+'：'+String(j.id)):null,
-  hint(t(labels.done)+'：'+String(Number(j.done||0)))
+  hint(t('任务编号|Job ID|タスクID')+'：'+(jid||t(unknownCap))),
+  hint(t(labels.done)+'：'+(doneCount===null?t(unknownCap):String(doneCount)))
  ]
- if(typeof j.remaining==='number'){
-  const remBytes=typeof j.remainingBytes==='number'?'（'+size(j.remainingBytes)+'）':''
-  parts.push(hint(t(labels.remaining)+'：'+String(j.remaining)+remBytes))
+ if(remCount!==null){
+  const remBytes=finiteNonNeg(j.remainingBytes)?'（'+size(j.remainingBytes)+'）':''
+  parts.push(hint(t(labels.remaining)+'：'+String(remCount)+remBytes))
  }else if(st==='cancelled'){
   parts.push(hint(t('剩余量：任务已取消，不再统计|Remaining: not tracked after cancellation|残り：中止後は集計しません')))
+ }else{
+  parts.push(hint(t(labels.remaining)+'：'+t(unknownCap)))
  }
- const remPending=typeof j.remotePending==='number'?j.remotePending:0
- const remFailed=typeof j.remoteFailed==='number'?j.remoteFailed:0
- const remUnverified=typeof j.remoteUnverified==='number'?j.remoteUnverified:0
- const hasRemoteCounts=typeof j.remotePending==='number'||typeof j.remoteFailed==='number'||typeof j.remoteUnverified==='number'
- const poolPending=typeof j.targetPoolPending==='number'?j.targetPoolPending:0
- const poolFailed=typeof j.targetPoolFailed==='number'?j.targetPoolFailed:0
- const scope=String(j.remoteScope||'')
- const isRemoteTarget=Boolean(scope)||(Boolean(j.targetDriver)&&j.targetDriver!=='local')
- if(typeof j.trackedObjects==='number'){
+ if(finiteNonNeg(j.trackedObjects)){
   parts.push(hint(t(labels.trackedObjects)+'：'+String(j.trackedObjects)))
  }
  if(hasRemoteCounts||(isRemoteTarget&&scope!=='legacy_untracked'&&st!=='cancelled')){
-  parts.push(hint(t(labels.remotePending)+'：'+String(remPending)))
-  if(remFailed>0)parts.push(h('span','error',t(labels.remoteFailed)+'：'+String(remFailed)))
-  if(remUnverified>0)parts.push(h('span','error',t(labels.remoteUnverified)+'：'+String(remUnverified)))
+  parts.push(hint(t(labels.remotePending)+'：'+(remPending===null?t(unknownCap):String(remPending))))
+  if(remFailed!==null&&remFailed>0)parts.push(h('span','error',t(labels.remoteFailed)+'：'+String(remFailed)))
+  if(remUnverified!==null&&remUnverified>0)parts.push(h('span','error',t(labels.remoteUnverified)+'：'+String(remUnverified)))
  }
- if(j.updated)parts.push(hint(t(labels.updatedAt)+'：'+date(String(j.updated))))
+ const createdVal=j.created||j.createdAt
+ if(createdVal)parts.push(hint(t(labels.created)+'：'+date(String(createdVal))))
+ const updatedVal=j.updated||j.updatedAt
+ if(updatedVal)parts.push(hint(t(labels.updatedAt)+'：'+date(String(updatedVal))))
+ const hasUnfinishedCounts=(remCount!==null&&remCount>0)||(remPending!==null&&remPending>0)||(remFailed!==null&&remFailed>0)||(remUnverified!==null&&remUnverified>0)
+ const doneHasResidual=st==='done'&&hasUnfinishedCounts
+ const badgeEl=doneHasResidual
+  ?h('span','stateTag bad poolTag','! '+t('状态待核实（存在剩余/未校验）|Needs verification (unfinished counts)|要確認（残件・未検証あり）'))
+  :jobBadge(st)
  const box=h('div',compact?'stack jobBox compact':'stack jobBox',
-  row(h('strong','wrap',statusName(kind)+'：'+srcLabel+' → '+dstLabel),jobBadge(st)),
+  row(h('strong','wrap',statusName(kind)+'：'+srcLabel+' → '+dstLabel),badgeEl),
   h('div','row poolFacts',...parts)
  )
+ if(doneHasResidual){
+  const incEl=h('p','error snapAlert wrap',t('回执状态虽标为完成，但仍报告存在剩余或未验证对象，切勿视为已全部完成；请刷新任务列表核实真实状态。|Receipt marks this job Done while still reporting remaining or unverified objects; do not treat it as fully completed—refresh Jobs to verify.|応答は完了となっていますが、残件または未検証オブジェクトが報告されています。完全完了とはみなさず一覧を更新して確認してください。'))
+  incEl.setAttribute('role','alert')
+  box.append(incEl)
+ }else if(st==='done'&&(doneCount===null||remCount===null)){
+  box.append(hint('回执缺少完整处理或剩余计数，当前仅按原始状态展示，不推断缺失数量。|Receipt is missing complete processed or remaining counts; showing raw status only without inferring missing numbers.|処理数または残件数が欠落しているため、元の状態のみ表示し欠落値は推測しません。'))
+ }
+ if(!srcId){
+  box.append(hint('来源存储池编号暂缺，已按原样标注（未推断或归属其他存储池）。|Source pool ID is unavailable and shown as missing (not inferred or attributed to another pool).|移行元プールIDが未取得のためそのまま表示しています（他プールへ推測帰属しません）。'))
+ }else if(!srcName){
+  box.append(hint(t('来源存储池（%id）当前不在活跃存储池列表中（可能已退池或名称暂缺），以下仅展示该任务原始记录，不归属其他池。|Source pool (%id) is not in the active pool list (it may have been retired or its metadata is temporarily unavailable); showing this job’s record only without attributing it to another pool.|移行元プール（%id）は現在の稼働プール一覧にありません（削除済みまたは名称未取得の可能性があります）。本タスクの記録のみ表示し、他プールへ帰属しません。').replace('%id',srcId)))
+ }
+ if(!dstId){
+  box.append(hint('目标存储池信息暂缺，已按原样标注（未匹配或显示其他存储池，不从该任务打开全池远端传输）。|Target pool info is unavailable and shown as missing (not attributed to another pool; target transfer shortcut disabled).|移行先プール情報が未取得のためそのまま表示しています（他プールへ帰属せず、転送リンクも無効化しています）。'))
+ }else if(!dstName){
+  box.append(hint(t('目标存储池（%id）当前不在活跃存储池列表中（可能已退池或名称暂缺），以下仅展示该任务原始记录，不推断目标池当前状态或归属其他池。|Target pool (%id) is not in the active pool list (it may have been retired or its metadata is temporarily unavailable); showing this job’s record only without inferring target state or attributing it to another pool.|移行先プール（%id）は現在の稼働プール一覧にありません（削除済みまたは名称未取得の可能性があります）。本タスクの記録のみ表示し、他プールへの帰属や状態推測は行いません。').replace('%id',dstId)))
+ }
+ if(doneCount!==null&&doneCount>0){
+  if(st==='cancelled'){
+   box.append(hint(t('部分已处理后已取消：已处理 %n 项（未全部完成），既有与已处理数据均保持不变。|Partially processed before cancellation: %n object(s) processed (not fully completed); existing and processed data remain intact.|一部処理後に中止：処理済み %n 件（完全完了ではありません）。既存・処理済みデータは保持されています。').replace('%n',String(doneCount))))
+  }else if(st==='paused'&&(hasUnfinishedCounts||remCount===null)){
+   box.append(hint(t('部分已处理（已暂停，尚未完成）：当前已处理 %n 项，已处理数据已保留，恢复后继续处理剩余对象。|Partially processed (paused, not finished): %n object(s) processed so far; processed data is preserved and resuming continues remaining objects.|一部処理済み（一時停止・未完了）：これまでに %n 件処理済みです。処理済みデータは保持され、再開後は残件を続行します。').replace('%n',String(doneCount))))
+  }else if((st==='running'||st==='queued')&&hasUnfinishedCounts){
+   box.append(hint(t('部分已处理（尚未完成）：当前已处理 %n 项，仍有剩余或待核对对象。|Partially processed (in progress, not finished): %n object(s) processed so far with remaining or pending verification items.|一部処理済み（進行中・未完了）：これまでに %n 件処理済みで、残件または検証待ちが残っています。').replace('%n',String(doneCount))))
+  }else if(st==='failed'&&hasUnfinishedCounts){
+   box.append(hint(t('部分已处理后失败（未全部完成）：当前已处理 %n 项，其余对象尚未完成。|Partially processed before failure (incomplete): %n object(s) processed; remaining objects did not complete.|一部処理後に失敗（未完了）：処理済み %n 件・残件は未完了です。').replace('%n',String(doneCount))))
+  }
+ }
  if(isRemoteTarget){
   if(scope==='job'){
    box.append(hint(st==='cancelled'
@@ -845,8 +948,8 @@ function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
    box.append(hint('历史任务（升级前创建，无按任务对象关联记录），仅展示原始任务状态，不回推或伪造远端传输归属。|Historical job created before per-job object tracking; shows original job status only without reconstructing or fabricating remote transfer attribution.|タスク別追跡導入前の履歴タスクです。元の状態のみ表示し、リモート転送の帰属は推測・再構成しません。'))
   }
  }
- const otherPending=Math.max(0,poolPending-remPending)
- const otherFailed=Math.max(0,poolFailed-remFailed)
+ const otherPending=poolPending!==null&&remPending!==null?Math.max(0,poolPending-remPending):0
+ const otherFailed=poolFailed!==null&&remFailed!==null?Math.max(0,poolFailed-remFailed):0
  if(isRemoteTarget&&st!=='done'&&st!=='cancelled'&&(otherPending>0||otherFailed>0)){
   const l=lang()
   const poolNotice=l==='en'
@@ -856,7 +959,7 @@ function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
     :`目标池全池提示：该目标池另有 ${otherPending} 项待传 / ${otherFailed} 项失败属于其他上传或历史任务对象（不误判本任务状态）。`
   box.append(hint(poolNotice))
  }
- if(st==='queued'&&typeof j.remaining==='number'&&j.remaining===0&&remPending>0){
+ if(st==='queued'&&remCount===0&&remPending!==null&&remPending>0){
   box.append(hint('本地阶段已无剩余对象，正在等待目标远端写入与回读校验完成；未验证副本不计为完成，期间即便超过源副本原保留期限仍保留可读源数据。|No local objects remain; waiting for remote write and readback verification. Unverified copies never count as completed, and readable source copies remain protected even past retention expiry.|ローカル残件はありません。リモート書き込みと検証の完了待ちです（未検証コピーは完了扱いにならず、元データも保持期限経過後まで保護されます）。'))
  }
  if(st==='failed'){
@@ -870,10 +973,10 @@ function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
   box.append(
    hint('源池有效数据已保留（远端未确认完成前即便超期也不会清理最后一份已验证源副本），未校验副本不会算作成功；排除故障后点击“重新排队重试”仅继续处理剩余对象，不会重复记账。|Valid source data is preserved (retained even past expiry while remote transfer is unconfirmed) and unverified copies never count as succeeded. After resolving the issue, retrying resumes only remaining objects without double-counting.|移行元の有効データは保持され（リモート未確認の間は期限経過後も保護）、未検証コピーは完了扱いになりません。障害解消後に再試行すると残件のみ処理し、重複計上されません。')
   )
-  const showTransfers=remFailed>0||remUnverified>0||otherFailed>0||isRemoteTarget
+  const showTransfers=Boolean(dstId)&&((remFailed!==null&&remFailed>0)||(remUnverified!==null&&remUnverified>0)||otherFailed>0||isRemoteTarget)
   if(root()&&(showTransfers||!compact)){
    box.append(row(
-    showTransfers&&btn(transfersLabel,()=>openTransfers(String(j.target||''),{poolName:dstLabel,signal}),'outline'),
+    showTransfers&&btn(transfersLabel,()=>openTransfers(dstId,{poolName:dstLabel,signal}),'outline'),
     !compact&&link('前往存储池处理目标|Open storage pools|ストレージプールへ','admin/pools','outline')
    ))
   }
@@ -4621,7 +4724,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    const more=h('details')
    const summary=h('summary','',t('详情|Details|詳細'))
    summary.dataset.jobRole='summary'
-   more.append(summary,facts(r))
+   more.append(summary,(r.kind==='migrate'||r.kind==='replicate')?poolJobDetailFacts(r):facts(r))
    more.open=openIds.has(jid)
    more.addEventListener('toggle',()=>{
     if(more.open){openIds.add(jid);markSwitchedToJob(jid)}
@@ -5344,12 +5447,13 @@ function records(key:string,signal?:AbortSignal){
         const jid=typeof j.id==='string'&&j.id.trim()?j.id.trim():t(unknownCap)
         const rawCandSt=typeof j.status==='string'?j.status.trim():''
         const jst=rawCandSt?(KNOWN_POOL_JOB_STATUSES.has(rawCandSt)?statusName(rawCandSt):`${t(unknownCap)}（${rawCandSt}）`):t(unknownCap)
+        const pairTxt=`${formatPoolJobEndpoint(j.sourceName,j.source,'source')} → ${formatPoolJobEndpoint(j.targetName,j.target,'target')}`
         const rawCr=j.createdAt||j.created
         const rawUp=j.updatedAt||j.updated
         const crTxt=rawCr?date(String(rawCr)):t(unknownCap)
         const upTxt=rawUp&&String(rawUp)!==String(rawCr)?` · ${t(labels.updatedAt)}：${date(String(rawUp))}`:''
         return h('li','envCheckItem stack unknown',
-         h('small','wrap',`${t('可能相关任务（非本次确认依据）|Possibly related job (not proof of this request)|関連候補タスク（今回確定の根拠ではありません）')} · ${t('任务编号|Job ID|タスクID')}：${jid} · ${t(labels.status)}：${jst} · ${t(labels.createdAt)}：${crTxt}${upTxt}`)
+         h('small','wrap',`${t('可能相关任务（非本次确认依据）|Possibly related job (not proof of this request)|関連候補タスク（今回確定の根拠ではありません）')} · ${pairTxt} · ${t('任务编号|Job ID|タスクID')}：${jid} · ${t(labels.status)}：${jst} · ${t(labels.createdAt)}：${crTxt}${upTxt}`)
         )
        })):null
        verifyJobsBtn=btn('核实任务列表|Verify in jobs list|タスク一覧で確認',()=>void verifyInJobsList(),'outline')
@@ -5564,14 +5668,26 @@ function records(key:string,signal?:AbortSignal){
        submitting=false
        const jid=String(res.id).trim()
        const jst=rawSt
-       const badStatus=jst==='failed'||jst==='cancelled'
+       const receiptSrc=formatPoolJobEndpoint(res.sourceName||curSource.name,res.source,'source')
+       const receiptDst=formatPoolJobEndpoint(res.targetName||chosenObj.name,res.target,'target')
+       const recRem=finiteNonNeg(res.remaining)?res.remaining:null
+       const recRemPend=finiteNonNeg(res.remotePending)?res.remotePending:null
+       const recRemFail=finiteNonNeg(res.remoteFailed)?res.remoteFailed:null
+       const recRemUnv=finiteNonNeg(res.remoteUnverified)?res.remoteUnverified:null
+       const doneContradicted=jst==='done'&&((recRem!==null&&recRem>0)||(recRemPend!==null&&recRemPend>0)||(recRemFail!==null&&recRemFail>0)||(recRemUnv!==null&&recRemUnv>0))
+       const badStatus=jst==='failed'||jst==='cancelled'||doneContradicted
+       const errDetail=jst==='failed'&&typeof res.error==='string'&&res.error.trim()?`（${formatPoolJobError(res.error)}）`:''
        const acceptedMsg=jst==='done'
-        ?t('任务已受理且当前状态为已完成（任务编号 %id，来源 %s → 目标 %d）。|Job accepted and already marked Completed (Job ID %id, %s → %d).|タスクは受理され既に完了状態です（タスクID %id・%s → %d）。').replace('%id',jid).replace('%s',poolDisplayLabel(curSource)).replace('%d',chosenLabel)
-        :badStatus
-         ?t('任务已创建但当前状态为 %st（任务编号 %id，来源 %s → 目标 %d），请前往「后台任务」查看原因。|Job created with status %st (Job ID %id, %s → %d); check Jobs for details.|タスクは作成されましたが現在の状態は %st です（タスクID %id・%s → %d）。「タスク一覧」で詳細を確認してください。').replace('%st',statusName(jst)).replace('%id',jid).replace('%s',poolDisplayLabel(curSource)).replace('%d',chosenLabel)
+        ?(doneContradicted
+         ?t('任务回执状态标为完成，但仍包含未完成或未校验计数（任务编号 %id，来源 %s → 目标 %d），请前往「后台任务」核实，切勿视为已全部完成。|Job receipt reports Done while still showing remaining or unverified counts (Job ID %id, %s → %d); verify in Jobs rather than treating as fully completed.|タスク応答は完了ですが残件・未検証数が残っています（タスクID %id・%s → %d）。完全完了とはみなさず「タスク一覧」で確認してください。').replace('%id',jid).replace('%s',receiptSrc).replace('%d',receiptDst)
+         :t('任务已受理且回执状态为已完成（任务编号 %id，来源 %s → 目标 %d）。|Job accepted and receipt reports Completed (Job ID %id, %s → %d).|タスクは受理され応答上は完了状態です（タスクID %id・%s → %d）。').replace('%id',jid).replace('%s',receiptSrc).replace('%d',receiptDst))
+        :(jst==='failed'||jst==='cancelled')
+         ?t('任务已创建但当前状态为 %st%err（任务编号 %id，来源 %s → 目标 %d），请前往「后台任务」查看原因。|Job created with status %st%err (Job ID %id, %s → %d); check Jobs for details.|タスクは作成されましたが現在の状態は %st%err です（タスクID %id・%s → %d）。「タスク一覧」で詳細を確認してください。').replace('%st',statusName(jst)).replace('%err',errDetail).replace('%id',jid).replace('%s',receiptSrc).replace('%d',receiptDst)
          :jst==='paused'
-          ?t('任务已受理但当前状态为已暂停（任务编号 %id，来源 %s → 目标 %d），请前往「后台任务」查看或恢复。|Job accepted with status Paused (Job ID %id, %s → %d); open Jobs to inspect or resume.|タスクは受理されましたが現在は一時停止状態です（タスクID %id・%s → %d）。「タスク一覧」で確認・再開してください。').replace('%id',jid).replace('%s',poolDisplayLabel(curSource)).replace('%d',chosenLabel)
-          :`${t(queuedToast)}（${t('任务编号|Job ID|タスクID')}：${jid} · ${statusName(jst)}）`
+          ?t('任务已受理但当前状态为已暂停（任务编号 %id，来源 %s → 目标 %d），请前往「后台任务」查看或恢复。|Job accepted with status Paused (Job ID %id, %s → %d); open Jobs to inspect or resume.|タスクは受理されましたが現在は一時停止状態です（タスクID %id・%s → %d）。「タスク一覧」で確認・再開してください。').replace('%id',jid).replace('%s',receiptSrc).replace('%d',receiptDst)
+          :jst==='running'
+           ?t('%k任务已受理并正在进行中（尚未完成，任务编号 %id，来源 %s → 目标 %d），请在「后台任务」查看真实进展。|%k job accepted and running (not finished yet, Job ID %id, %s → %d). Check Jobs for real progress.|%kタスクを受理し実行中です（未完了・タスクID %id・%s → %d）。「タスク一覧」で進捗を確認してください。').replace('%k',statusName(op)).replace('%id',jid).replace('%s',receiptSrc).replace('%d',receiptDst)
+           :`${t(queuedToast)}（${t('任务编号|Job ID|タスクID')}：${jid} · ${statusName(jst)} · ${receiptSrc} → ${receiptDst}）`
        if(closed||signal?.aborted||!dialog?.open){
         syncSubmitState()
         toast(acceptedMsg,badStatus)
@@ -5593,11 +5709,21 @@ function records(key:string,signal?:AbortSignal){
        activeSubmitMeta=null
        submitting=false
        syncSubmitState()
+       let shownErr:unknown=e
+       if(e instanceof ApiError&&e.status===409&&e.code==='job_exists'&&isPlainObj(e.data?.job)){
+        const ej=e.data.job as Data
+        const ejId=typeof ej.id==='string'&&ej.id.trim()?ej.id.trim():t(unknownCap)
+        const ejKind=typeof ej.kind==='string'&&ej.kind.trim()?statusName(ej.kind.trim()):t(unknownCap)
+        const ejRawSt=typeof ej.status==='string'?ej.status.trim():''
+        const ejSt=ejRawSt?(KNOWN_POOL_JOB_STATUSES.has(ejRawSt)?statusName(ejRawSt):`${t(unknownCap)}（${ejRawSt}）`):t(unknownCap)
+        const ejPair=`${formatPoolJobEndpoint(ej.sourceName,ej.source,'source')} → ${formatPoolJobEndpoint(ej.targetName,ej.target,'target')}`
+        shownErr=Error(`${message(e)}（${ejKind} · ${ejPair} · ${t('任务编号|Job ID|タスクID')}：${ejId} · ${t(labels.status)}：${ejSt}）`)
+       }
        if(closed||signal?.aborted||!dialog?.open){
-        toast(`${poolDisplayLabel(curSource)} → ${chosenLabel}：${message(e)}`,true)
+        toast(`${poolDisplayLabel(curSource)} → ${chosenLabel}：${message(shownErr)}`,true)
         return
        }
-       throw e
+       throw shownErr
       }finally{
        if(mySubmitSeq===submitSeq){
         poolOpInFlightKeys.delete(opLockKey)
@@ -5760,7 +5886,7 @@ function records(key:string,signal?:AbortSignal){
   el.setAttribute('role','alert')
   return el
  })():null
- const relatedJobs=key==='pools'?activePoolJobs.filter(j=>j.source===r.id||j.target===r.id).map(j=>poolJobProgress(j,true,signal)):[]
+ const relatedJobs=key==='pools'&&sourceId?activePoolJobs.filter(j=>(typeof j.source==='string'&&j.source===sourceId)||(typeof j.target==='string'&&j.target===sourceId)).map(j=>poolJobProgress(j,true,signal)):[]
  const poolRetireEl=key==='pools'&&r.retire&&typeof r.retire==='object'?retireReadinessBox(r,r.retire as Data,false,undefined,undefined,signal):null
  const jobBlock=key==='jobs'?(r.kind==='transcode'?transcodeJobProgress(r):r.kind==='probe'?probeJobProgress(r):r.kind==='copy'?copyJobProgress(r):poolJobProgress(r,false,signal)):null
  const linkHead=key==='links'?(()=>{
