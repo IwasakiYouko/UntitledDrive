@@ -1938,22 +1938,23 @@ func TestCrossOwnerCopyPartialAndFailedFinalizeReconnectConsistency(t *testing.T
 		return M(decode([]byte(frame.data)).(map[string]any))
 	}
 
-	teamB := mkdir(t, cookieB, "", "TeamB-Finalize")
-	d.rows("insert into shares(id,file,uid,permission) values('sh-cpf-b2a',$1,'cpf-a','write')", teamB)
-
 	t.Run("partial_success_finalize_and_reconnect_reads", func(t *testing.T) {
+		teamB := mkdir(t, cookieB, "", "TeamB-Partial")
+		d.rows("insert into shares(id,file,uid,permission) values('sh-cpf-b2a-p',$1,'cpf-a','write')", teamB)
 		d.rows("delete from changes")
 		ok1Payload := bytes.Repeat([]byte("P"), 300)
 		fail2Payload := bytes.Repeat([]byte("F"), 400)
 		ok1 := upload(t, cookieA, "", "ok1.txt", ok1Payload)
 		fail2 := upload(t, cookieA, "", "fail2.txt", fail2Payload)
 
-		// Baseline before queueing.
-		if sp0 := getSpace(t, cookieB); sp0.n("used") != 0 || sp0.n("reserved") != 0 || sp0.n("copyReserved") != 0 || sp0.n("available") != 2000 {
-			t.Fatalf("baseline co-b space expected used=0 reserved=0 available=2000, got %v", sp0)
+		// Independent baseline before queueing (no reliance on sibling subtest order).
+		sp0 := getSpace(t, cookieB)
+		if sp0.n("reserved") != 0 || sp0.n("copyReserved") != 0 || sp0.n("available") < 700 {
+			t.Fatalf("baseline cpf-b space expected reserved=0 copyReserved=0 available>=700, got %v", sp0)
 		}
+		baseUsed, baseAvail := sp0.n("used"), sp0.n("available")
 		if list0 := getFiles(t, cookieB, teamB); len(list0["items"].([]any)) != 0 || list0.has("copyJobs") {
-			t.Fatalf("baseline TeamB expected empty without copyJobs, got %v", list0)
+			t.Fatalf("baseline TeamB-Partial expected empty without copyJobs, got %v", list0)
 		}
 
 		// Queue 2-item cross-owner batch (300 B + 400 B = 700 B reserved).
@@ -1965,8 +1966,8 @@ func TestCrossOwnerCopyPartialAndFailedFinalizeReconnectConsistency(t *testing.T
 		jobID := M(decodeJSON(t, admitRec)["copyJobs"].([]any)[0].(map[string]any)).s("id")
 
 		// Verify queued state before client disconnects.
-		if spQ := getSpace(t, cookieB); spQ.n("used") != 0 || spQ.n("reserved") != 700 || spQ.n("copyReserved") != 700 || spQ.n("available") != 1300 {
-			t.Fatalf("queued space expected used=0 reserved=700 copyReserved=700 available=1300, got %v", spQ)
+		if spQ := getSpace(t, cookieB); spQ.n("used") != baseUsed || spQ.n("reserved") != 700 || spQ.n("copyReserved") != 700 || spQ.n("available") != baseAvail-700 {
+			t.Fatalf("queued space expected used=%d reserved=700 copyReserved=700 available=%d, got %v", baseUsed, baseAvail-700, spQ)
 		}
 		listQB := getFiles(t, cookieB, teamB)
 		listQA := getFiles(t, cookieA, teamB)
@@ -1976,7 +1977,7 @@ func TestCrossOwnerCopyPartialAndFailedFinalizeReconnectConsistency(t *testing.T
 		}{{"owner", listQB}, {"sharee", listQA}} {
 			cjs, ok := pair.list["copyJobs"].([]any)
 			if !ok || len(cjs) != 1 {
-				t.Fatalf("%s queued TeamB expected 1 active copyJob, got %v", pair.who, pair.list["copyJobs"])
+				t.Fatalf("%s queued TeamB-Partial expected 1 active copyJob, got %v", pair.who, pair.list["copyJobs"])
 			}
 			cj := M(cjs[0].(map[string]any))
 			if cj.s("id") != jobID || cj.n("remainingItems") != 2 || cj.n("reservedBytes") != 700 {
@@ -1998,8 +1999,8 @@ func TestCrossOwnerCopyPartialAndFailedFinalizeReconnectConsistency(t *testing.T
 		if !runCopyTick() {
 			t.Fatal("expected fail2 remaining after ok1 committed")
 		}
-		if spMid := getSpace(t, cookieB); spMid.n("used") != 300 || spMid.n("reserved") != 400 || spMid.n("copyReserved") != 400 || spMid.n("available") != 1300 {
-			t.Fatalf("mid-job space expected used=300 reserved=400 copyReserved=400 available=1300, got %v", spMid)
+		if spMid := getSpace(t, cookieB); spMid.n("used") != baseUsed+300 || spMid.n("reserved") != 400 || spMid.n("copyReserved") != 400 || spMid.n("available") != baseAvail-700 {
+			t.Fatalf("mid-job space expected used=%d reserved=400 copyReserved=400 available=%d, got %v", baseUsed+300, baseAvail-700, spMid)
 		}
 		if runCopyTick() {
 			t.Fatal("expected partial-failure job finalized after fail2 failed")
@@ -2041,7 +2042,7 @@ func TestCrossOwnerCopyPartialAndFailedFinalizeReconnectConsistency(t *testing.T
 			t.Fatalf("unrelated user cpf-c leaked changes on partial finalize: before=%s delta=%v", queuedCurC, deltaC)
 		}
 
-		// Reconnect folder listing & quota assertions: active copyJobs gone, ONLY ok1 present, quota settled to 300/0/1700.
+		// Reconnect folder listing & quota assertions: active copyJobs gone, ONLY ok1 present, quota settled to +300/0.
 		for _, pair := range []struct {
 			who    string
 			cookie string
@@ -2049,14 +2050,14 @@ func TestCrossOwnerCopyPartialAndFailedFinalizeReconnectConsistency(t *testing.T
 		}{{"owner", cookieB, readyB.s("latestChangeId")}, {"sharee", cookieA, readyA.s("latestChangeId")}} {
 			listAfter := getFiles(t, pair.cookie, teamB)
 			if listAfter.has("copyJobs") {
-				t.Fatalf("%s TeamB must clear active copyJobs after partial finalize, got %v", pair.who, listAfter["copyJobs"])
+				t.Fatalf("%s TeamB-Partial must clear active copyJobs after partial finalize, got %v", pair.who, listAfter["copyJobs"])
 			}
 			names := listNames(listAfter)
 			if len(names) != 1 || names["ok1.txt"] != 1 || names["fail2.txt"] != 0 {
-				t.Fatalf("%s TeamB expected only ok1.txt after partial finalize, got %v", pair.who, names)
+				t.Fatalf("%s TeamB-Partial expected only ok1.txt after partial finalize, got %v", pair.who, names)
 			}
 			if listAfter.s("changeCursor") != pair.wantC {
-				t.Fatalf("%s TeamB changeCursor=%q want %q", pair.who, listAfter.s("changeCursor"), pair.wantC)
+				t.Fatalf("%s TeamB-Partial changeCursor=%q want %q", pair.who, listAfter.s("changeCursor"), pair.wantC)
 			}
 			if pair.who == "owner" {
 				dstID := M(listAfter["items"].([]any)[0].(map[string]any)).s("id")
@@ -2067,8 +2068,8 @@ func TestCrossOwnerCopyPartialAndFailedFinalizeReconnectConsistency(t *testing.T
 			}
 		}
 		spAfter := getSpace(t, cookieB)
-		if spAfter.n("used") != 300 || spAfter.n("reserved") != 0 || spAfter.n("copyReserved") != 0 || spAfter.n("available") != 1700 {
-			t.Fatalf("after partial finalize expected used=300 reserved=0 copyReserved=0 available=1700, got %v", spAfter)
+		if spAfter.n("used") != baseUsed+300 || spAfter.n("reserved") != 0 || spAfter.n("copyReserved") != 0 || spAfter.n("available") != baseAvail-300 {
+			t.Fatalf("after partial finalize expected used=%d reserved=0 copyReserved=0 available=%d, got %v", baseUsed+300, baseAvail-300, spAfter)
 		}
 		if spA := getSpace(t, cookieA); spA.n("reserved") != 0 || spA.n("copyReserved") != 0 {
 			t.Fatalf("source actor cpf-a expected 0 reserved after partial finalize, got %v", spA)
@@ -2085,7 +2086,7 @@ func TestCrossOwnerCopyPartialAndFailedFinalizeReconnectConsistency(t *testing.T
 				t.Fatalf("repeat GET /files #%d expected 1 item and no copyJobs, got %v", i+1, listRep)
 			}
 			spRep := getSpace(t, cookieB)
-			if spRep.n("used") != 300 || spRep.n("reserved") != 0 || spRep.n("copyReserved") != 0 || spRep.n("available") != 1700 {
+			if spRep.n("used") != baseUsed+300 || spRep.n("reserved") != 0 || spRep.n("copyReserved") != 0 || spRep.n("available") != baseAvail-300 {
 				t.Fatalf("repeat GET /space #%d drifted quota: %v", i+1, spRep)
 			}
 			chRep := getChanges(t, cookieB, finalCurB)
@@ -2099,14 +2100,19 @@ func TestCrossOwnerCopyPartialAndFailedFinalizeReconnectConsistency(t *testing.T
 	})
 
 	t.Run("all_failed_finalize_and_reconnect_reads", func(t *testing.T) {
+		// Self-contained destination folder & pre-existing file so this subtest runs identically standalone or in sequence.
+		teamB := mkdir(t, cookieB, "", "TeamB-AllFail")
+		d.rows("insert into shares(id,file,uid,permission) values('sh-cpf-b2a-f',$1,'cpf-a','write')", teamB)
+		_ = upload(t, cookieB, teamB, "keep.txt", bytes.Repeat([]byte("K"), 100))
 		d.rows("delete from changes")
 		err1 := upload(t, cookieA, "", "err1.txt", bytes.Repeat([]byte("X"), 250))
 		err2 := upload(t, cookieA, "", "err2.txt", bytes.Repeat([]byte("Y"), 350))
 
-		// Baseline preserves ok1.txt (300 B) from subtest 1.
-		if sp0 := getSpace(t, cookieB); sp0.n("used") != 300 || sp0.n("reserved") != 0 || sp0.n("copyReserved") != 0 || sp0.n("available") != 1700 {
-			t.Fatalf("baseline before all-failed expected used=300 reserved=0 available=1700, got %v", sp0)
+		sp0 := getSpace(t, cookieB)
+		if sp0.n("reserved") != 0 || sp0.n("copyReserved") != 0 || sp0.n("used") < 100 || sp0.n("available") < 600 {
+			t.Fatalf("baseline before all-failed expected reserved=0 used>=100 available>=600, got %v", sp0)
 		}
+		baseUsed, baseAvail := sp0.n("used"), sp0.n("available")
 
 		batchBody := fmt.Sprintf(`{"action":"copy","partial":true,"conflict":"rename","parentId":%q,"ids":[%q,%q]}`, teamB, err1.s("id"), err2.s("id"))
 		admitRec := callDrive("POST", "/api/v1/files/batch", cookieA, strings.NewReader(batchBody), jsonHdr)
@@ -2115,12 +2121,12 @@ func TestCrossOwnerCopyPartialAndFailedFinalizeReconnectConsistency(t *testing.T
 		}
 		jobID := M(decodeJSON(t, admitRec)["copyJobs"].([]any)[0].(map[string]any)).s("id")
 
-		if spQ := getSpace(t, cookieB); spQ.n("used") != 300 || spQ.n("reserved") != 600 || spQ.n("copyReserved") != 600 || spQ.n("available") != 1100 {
-			t.Fatalf("queued all-failed space expected used=300 reserved=600 copyReserved=600 available=1100, got %v", spQ)
+		if spQ := getSpace(t, cookieB); spQ.n("used") != baseUsed || spQ.n("reserved") != 600 || spQ.n("copyReserved") != 600 || spQ.n("available") != baseAvail-600 {
+			t.Fatalf("queued all-failed space expected used=%d reserved=600 copyReserved=600 available=%d, got %v", baseUsed, baseAvail-600, spQ)
 		}
 		listQB := getFiles(t, cookieB, teamB)
 		if cjs, ok := listQB["copyJobs"].([]any); !ok || len(cjs) != 1 || M(cjs[0].(map[string]any)).s("id") != jobID {
-			t.Fatalf("queued TeamB expected active all-failed job %q, got %v", jobID, listQB["copyJobs"])
+			t.Fatalf("queued TeamB-AllFail expected active all-failed job %q, got %v", jobID, listQB["copyJobs"])
 		}
 		queuedCurB := listQB.s("changeCursor")
 		queuedCurC := getChanges(t, cookieC, "").s("latest")
@@ -2134,8 +2140,8 @@ func TestCrossOwnerCopyPartialAndFailedFinalizeReconnectConsistency(t *testing.T
 		if !runCopyTick() {
 			t.Fatal("expected err2 remaining after err1 failed")
 		}
-		if spMid := getSpace(t, cookieB); spMid.n("used") != 300 || spMid.n("reserved") != 350 || spMid.n("copyReserved") != 350 || spMid.n("available") != 1350 {
-			t.Fatalf("after err1 failed expected used=300 reserved=350 available=1350, got %v", spMid)
+		if spMid := getSpace(t, cookieB); spMid.n("used") != baseUsed || spMid.n("reserved") != 350 || spMid.n("copyReserved") != 350 || spMid.n("available") != baseAvail-350 {
+			t.Fatalf("after err1 failed expected used=%d reserved=350 available=%d, got %v", baseUsed, baseAvail-350, spMid)
 		}
 		if runCopyTick() {
 			t.Fatal("expected all-failed job finalized after err2 failed")
@@ -2169,15 +2175,15 @@ func TestCrossOwnerCopyPartialAndFailedFinalizeReconnectConsistency(t *testing.T
 
 		listAfter := getFiles(t, cookieB, teamB)
 		if listAfter.has("copyJobs") {
-			t.Fatalf("TeamB must clear active copyJobs after all-failed finalize, got %v", listAfter["copyJobs"])
+			t.Fatalf("TeamB-AllFail must clear active copyJobs after all-failed finalize, got %v", listAfter["copyJobs"])
 		}
 		names := listNames(listAfter)
-		if len(names) != 1 || names["ok1.txt"] != 1 || names["err1.txt"] != 0 || names["err2.txt"] != 0 {
-			t.Fatalf("TeamB after all-failed must contain zero new items (only prior ok1.txt), got %v", names)
+		if len(names) != 1 || names["keep.txt"] != 1 || names["err1.txt"] != 0 || names["err2.txt"] != 0 {
+			t.Fatalf("TeamB-AllFail after all-failed must contain zero new items (only pre-existing keep.txt), got %v", names)
 		}
 		spAfter := getSpace(t, cookieB)
-		if spAfter.n("used") != 300 || spAfter.n("reserved") != 0 || spAfter.n("copyReserved") != 0 || spAfter.n("available") != 1700 {
-			t.Fatalf("after all-failed expected used=300 reserved=0 copyReserved=0 available=1700, got %v", spAfter)
+		if spAfter.n("used") != baseUsed || spAfter.n("reserved") != 0 || spAfter.n("copyReserved") != 0 || spAfter.n("available") != baseAvail {
+			t.Fatalf("after all-failed expected used=%d reserved=0 copyReserved=0 available=%d, got %v", baseUsed, baseAvail, spAfter)
 		}
 
 		// Repeat reconnect reads & duplicate worker tick must stay idempotent.
@@ -2191,7 +2197,7 @@ func TestCrossOwnerCopyPartialAndFailedFinalizeReconnectConsistency(t *testing.T
 				t.Fatalf("repeat GET /files #%d after all-failed drifted: %v", i+1, listRep)
 			}
 			spRep := getSpace(t, cookieB)
-			if spRep.n("used") != 300 || spRep.n("reserved") != 0 || spRep.n("copyReserved") != 0 || spRep.n("available") != 1700 {
+			if spRep.n("used") != baseUsed || spRep.n("reserved") != 0 || spRep.n("copyReserved") != 0 || spRep.n("available") != baseAvail {
 				t.Fatalf("repeat GET /space #%d after all-failed drifted: %v", i+1, spRep)
 			}
 			chRep := getChanges(t, cookieB, finalCurB)
