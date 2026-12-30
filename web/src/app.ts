@@ -14,6 +14,7 @@ import {
 } from './ui'
 
 const management='管理后台|Administration|管理画面',logout='退出登录|Sign out|ログアウト'
+const spaceSyncDirty=new Set<string>()
 function hasPendingLocalUploads(uid:string):boolean{
  if(!uid)return false
  try{
@@ -45,13 +46,18 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  b.title=t(label);b.setAttribute('aria-label',b.title);b.append(sym,h('span','navText',b.title));nav.append(b)
  })
  if(manager)nav.append(link(isAdmin?views.files:management,isAdmin?'files':'admin/dashboard','outline'))
+ let refreshUsageScope:((shared:boolean)=>void)|null=null
  if(!isAdmin){
  const ring=h('span','ring')
  const usage=link('','space','capacity')
  let syncFailed=false
+ let inSharedFolder=page==='shared'
+ let lastUsedVal:unknown=me.used,lastQuotaVal:unknown=me.quota,lastResVal:unknown=me.reserved
  const numOrNull=(v:unknown):number|null=>typeof v==='number'&&Number.isFinite(v)&&v>=0?v:null
  const fmtKnown=(v:number|null)=>v===null?t('未知|Unknown|不明'):size(v)
+ const sharedScopeNote='个人配额（当前共享目录计入所有者）|Personal quota (shared folder uses owner’s)|個人容量（共有フォルダは所有者計上）'
  const renderUsage=(usedVal:unknown,quotaVal:unknown,reservedVal:unknown)=>{
+  lastUsedVal=usedVal;lastQuotaVal=quotaVal;lastResVal=reservedVal
   const u=numOrNull(usedVal)
   const q=numOrNull(quotaVal)
   const res=numOrNull(reservedVal)
@@ -101,10 +107,16 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   ring.className='ring'+(level?' '+level:'')
   usage.className='capacity'+(level?' '+level:'')
   ring.style.setProperty('--used',ringPct+'%')
-  const ariaTxt=t(views.space)+'：'+sub+(pctStr?` (${pctStr})`:'')+(alertTxt?' · '+alertTxt:'')
+  const scopeTxt=inSharedFolder?t(sharedScopeNote):''
+  const ariaTxt=t(views.space)+'：'+sub+(pctStr?` (${pctStr})`:'')+(alertTxt?' · '+alertTxt:'')+(scopeTxt?' · '+scopeTxt:'')
   usage.title=ariaTxt
   usage.setAttribute('aria-label',ariaTxt)
-  usage.replaceChildren(ring,div(h('strong','',t(views.space)),hint(sub),alertTxt?h('small','capacityStatus '+statusCls,alertTxt):null))
+  usage.replaceChildren(ring,div(h('strong','',t(views.space)),hint(sub),alertTxt?h('small','capacityStatus '+statusCls,alertTxt):null,scopeTxt?h('small','muted wrap',scopeTxt):null))
+ }
+ refreshUsageScope=(shared:boolean)=>{
+  if(signal.aborted||inSharedFolder===shared)return
+  inSharedFolder=shared
+  renderUsage(lastUsedVal,lastQuotaVal,lastResVal)
  }
  renderUsage(me.used,me.quota,me.reserved)
  nav.append(usage)
@@ -116,7 +128,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  signal.addEventListener('abort',()=>{syncSeq++;cancelPendingSync()},{once:true})
  const sync=async()=>{
   if(signal.aborted||state.user?.id!==uid)return
-  if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineSync=true;return}
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineSync=true;spaceSyncDirty.add(uid);return}
   cancelPendingSync()
   const mySeq=++syncSeq
   const spaceSeq=nextSpaceSyncSeq()
@@ -126,9 +138,11 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
    const data=await api('/space','GET',undefined,ctrl.signal)
    const curUser=state.user
    if(signal.aborted||ctrl.signal.aborted||!curUser||curUser.id!==uid||mySeq!==syncSeq)return
+   if(!data||typeof data!=='object'||Array.isArray(data))throw Error('invalid space response')
    if(!canApplySpaceSync(uid,spaceSeq))return
    markSpaceSyncApplied(uid,spaceSeq)
    needsOnlineSync=false
+   spaceSyncDirty.delete(uid)
    syncFailed=false
    const nextUsed=numOrNull(data.used)
    const nextQuota=numOrNull(data.quota)
@@ -144,6 +158,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
    if(e instanceof DOMException&&e.name==='AbortError')return
    if(e instanceof ApiError&&e.status===401)return
    needsOnlineSync=true
+   spaceSyncDirty.add(uid)
    syncFailed=true
    renderUsage(curUser.used,curUser.quota,curUser.reserved)
   }finally{
@@ -152,6 +167,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  }
  const scheduleSync=()=>{
   if(signal.aborted||state.user?.id!==uid)return
+  spaceSyncDirty.add(uid)
   if(syncCtrl){syncSeq++;syncCtrl.abort();syncCtrl=null}
   if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineSync=true;return}
   if(syncTimer)return
@@ -175,6 +191,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
    syncSeq++
    cancelPendingSync()
    needsOnlineSync=false
+   spaceSyncDirty.delete(uid)
    syncFailed=false
    if(evUsed!==null)curUser.used=evUsed
    if(evQuota!==null)curUser.quota=evQuota
@@ -187,30 +204,34 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  }
  window.addEventListener('fileschanged',onSpaceEvent,{signal})
  window.addEventListener('spacechanged',onSpaceEvent,{signal})
- window.addEventListener('offline',()=>{needsOnlineSync=true},{signal})
+ window.addEventListener('offline',()=>{
+  needsOnlineSync=true
+  spaceSyncDirty.add(uid)
+  if(syncCtrl||syncTimer){syncSeq++;cancelPendingSync()}
+ },{signal})
  window.addEventListener('pagehide',ev=>{
   if(!ev.persisted||signal.aborted)return
-  if(syncCtrl||syncTimer){syncSeq++;cancelPendingSync();needsOnlineSync=true}
+  if(syncCtrl||syncTimer){syncSeq++;cancelPendingSync();needsOnlineSync=true;spaceSyncDirty.add(uid)}
  },{signal})
  window.addEventListener('pageshow',ev=>{
   if(!ev.persisted||signal.aborted||state.user?.id!==uid)return
-  if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineSync=true;return}
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineSync=true;spaceSyncDirty.add(uid);return}
   needsOnlineSync=false
   scheduleSync()
  },{signal})
  window.addEventListener('online',()=>{
-  if(signal.aborted||state.user?.id!==uid||!needsOnlineSync)return
+  if(signal.aborted||state.user?.id!==uid||(!needsOnlineSync&&!spaceSyncDirty.has(uid)))return
   if(typeof navigator!=='undefined'&&navigator.onLine===false)return
   needsOnlineSync=false
   scheduleSync()
  },{signal})
  document.addEventListener('visibilitychange',()=>{
-  if(document.hidden||signal.aborted||state.user?.id!==uid||!needsOnlineSync)return
+  if(document.hidden||signal.aborted||state.user?.id!==uid||(!needsOnlineSync&&!spaceSyncDirty.has(uid)))return
   if(typeof navigator!=='undefined'&&navigator.onLine===false)return
   needsOnlineSync=false
   scheduleSync()
  },{signal})
- if(page!=='space'&&page!=='uploads'&&(numOrNull(me.used)===null||numOrNull(me.quota)===null||numOrNull(me.reserved)===null)){
+ if(page!=='space'&&page!=='uploads'&&(spaceSyncDirty.has(uid)||numOrNull(me.used)===null||numOrNull(me.quota)===null||numOrNull(me.reserved)===null)){
   scheduleSync()
  }
  }
@@ -346,6 +367,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   stopMiniPlayers()
   notifSync.broadcastLogout(uid)
   notifSync.stop()
+  spaceSyncDirty.clear()
   state.user=undefined
   clearVerifyReturn()
   clearFocusIntent()
@@ -497,11 +519,12 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  uploadBtn=!isAdmin?btn('↑ 上传|↑ Upload|↑ アップロード',()=>openUploadMenu(false),'primary',uploadTitle):null
  if(uploadBtn){
   window.addEventListener('drivefolderstate',ev=>{
-   const det=(ev as CustomEvent<{writable?:boolean;parentId?:string;targetLabel?:string}>).detail
+   const det=(ev as CustomEvent<{writable?:boolean;parentId?:string;targetLabel?:string;sharedTarget?:boolean}>).detail
    const writable=det?.writable!==false
    folderReadOnly=!writable
    folderTargetId=typeof det?.parentId==='string'?det.parentId:''
    folderTargetLabel=typeof det?.targetLabel==='string'?det.targetLabel:''
+   refreshUsageScope?.(page==='shared'||det?.sharedTarget===true)
    syncUploadBtn()
   },{signal})
  }
@@ -1242,6 +1265,7 @@ export function mount(root:HTMLElement){
   ctrl.abort()
   stopMiniPlayers()
   document.querySelectorAll('.player,.tasks,.toast').forEach(el=>el.remove())
+  spaceSyncDirty.clear()
   state.user=undefined;clearVerifyReturn();clearFocusIntent()
   try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.admin.drRisk.hide');sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
   syncTheme();ready=false;route()
@@ -1311,6 +1335,7 @@ export function mount(root:HTMLElement){
     if(fresh.id===prevUid){
      toast(t('已重新登录，当前页面未保存的内容已保留；请继续操作或再次点击保存。|Signed back in. Unsaved edits on this page were preserved; continue or click Save again.|再ログインしました。未保存の入力は保持されています。操作または保存を再実行してください。'))
     }else{
+     spaceSyncDirty.clear()
      ready=false
      route()
     }

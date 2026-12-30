@@ -1169,11 +1169,17 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  const syncOkCount=Math.max(0,okCount-queuedCount)
  const parts:string[]=[]
  if(asyncResults.length>0){
-  parts.push(l==='en'
-   ?`Accepted ${asyncResults.length} item(s) for background physical copy to "${targetLabel}" (not finished yet; destination quota reserved, items will appear once completed).`
-   :l==='ja'
-    ?`${asyncResults.length} 件の「${targetLabel}」へのバックグラウンド物理コピーを受け付けました（未完了・保存先容量を予約済み、完了後に表示されます）。`
-    :`已受理 ${asyncResults.length} 项后台物理复制至「${targetLabel}」（尚未完成；目标配额已预占，完成后自动显示）。`)
+  parts.push(isOtherOwner
+   ?(l==='en'
+    ?`Accepted ${asyncResults.length} item(s) for background physical copy to "${targetLabel}" (not finished yet; destination owner’s quota reserved, items will appear once completed).`
+    :l==='ja'
+     ?`${asyncResults.length} 件の「${targetLabel}」へのバックグラウンド物理コピーを受け付けました（未完了・保存先所有者の容量を予約済み、完了後に表示されます）。`
+     :`已受理 ${asyncResults.length} 项后台物理复制至「${targetLabel}」（尚未完成；目标所有者配额已预占，完成后自动显示）。`)
+   :(l==='en'
+    ?`Accepted ${asyncResults.length} item(s) for background physical copy to "${targetLabel}" (not finished yet; your personal quota reserved, items will appear once completed).`
+    :l==='ja'
+     ?`${asyncResults.length} 件の「${targetLabel}」へのバックグラウンド物理コピーを受け付けました（未完了・ご自身の容量を予約済み、完了後に表示されます）。`
+     :`已受理 ${asyncResults.length} 项后台物理复制至「${targetLabel}」（尚未完成；本人配额已预占，完成后自动显示）。`))
  }
  if(copiedResults.length===1&&!queuedCount&&!overwrittenResults.length&&!skippedResults.length&&!failed.length&&!unaccounted.length){
   const nm=String(copiedResults[0].name||snapXs[0]?.name||'')
@@ -3228,8 +3234,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const parts=target.name?[...rel,target.name]:rel
   return parts.length?rootTxt+' / '+parts.join(' / '):rootTxt
  }
- const emitFolderState=()=>window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:!isReadOnlyDir(),parentId:home?parent:'',targetLabel:home?currentUploadTargetLabel():''}}))
- signal.addEventListener('abort',()=>window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:true,parentId:'',targetLabel:''}})))
+ const emitFolderState=()=>window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:!isReadOnlyDir(),parentId:home?parent:'',targetLabel:home?currentUploadTargetLabel():'',sharedTarget:Boolean(home&&currentFolder?.shareRootId)}}))
+ signal.addEventListener('abort',()=>window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:true,parentId:'',targetLabel:'',sharedTarget:false}})))
  const table=h('div','table'),pagerBar=h('div','row listPager'),tools=row(),status=h('div','status'),filter=input('filter','search'),crumb=row(),toolbar=row()
  pagerBar.hidden=true
  const topSpacer=h('div','vSpacer'),bottomSpacer=h('div','vSpacer')
@@ -6267,6 +6273,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   if(activeCopyJobs.length){
    const l=lang()
+   const isSharedDir=Boolean(currentFolder?.shareRootId)
    const rowsEl=activeCopyJobs.map(cj=>{
     const names=Array.isArray(cj.itemNames)&&cj.itemNames.length?cj.itemNames.join(l==='en'?', ':'、'):''
     const stateLabel=cj.status==='paused'
@@ -6293,7 +6300,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      detailParts.push(l==='en'?`${failedCnt} failed`:l==='ja'?`失敗 ${failedCnt} 件`:`失败 ${failedCnt} 项`)
     }
     if(cj.reservedBytes>0){
-     detailParts.push(l==='en'?`Reserved ${size(cj.reservedBytes)}`:l==='ja'?`予約 ${size(cj.reservedBytes)}`:`预占 ${size(cj.reservedBytes)}`)
+     detailParts.push(isSharedDir
+      ?(l==='en'?`Owner quota reserved ${size(cj.reservedBytes)}`:l==='ja'?`所有者容量予約 ${size(cj.reservedBytes)}`:`目标所有者预占 ${size(cj.reservedBytes)}`)
+      :(l==='en'?`Reserved ${size(cj.reservedBytes)}`:l==='ja'?`予約 ${size(cj.reservedBytes)}`:`本人预占 ${size(cj.reservedBytes)}`))
     }
     const summaryText=detailParts.join(' · ')+(names?(l==='en'?` (${names})`:`（${names}）`):'')
     const refreshBtn=btn('刷新|Refresh|更新',()=>{
@@ -6308,7 +6317,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     if(cj.canCancel){
      const cb=btn('取消复制|Cancel copy|コピーを中止',()=>{
       if(cancellingCopyJobs.has(cj.id))return
-      ask('取消后台复制|Cancel background copy|バックグラウンドコピーを中止',t('取消后已复制完成的文件将保留，未完成项目的配额预占会立即释放。|Already-copied files remain intact, and unused quota reservations for remaining items will be released immediately.|コピー済みのファイルは保持され、未完了項目の予約容量は直ちに解放されます。'),async()=>{
+      ask('取消后台复制|Cancel background copy|バックグラウンドコピーを中止',t(isSharedDir
+       ?'取消后已复制完成的文件将保留，未完成项目的目标所有者配额预占会立即释放（不涉及您的个人配额）。|Already-copied files remain intact, and unused quota reservations on the destination folder owner’s quota will be released immediately (does not affect your personal quota).|コピー済みのファイルは保持され、未完了項目に対する保存先所有者の予約容量は直ちに解放されます（ご自身の個人容量には影響しません）。'
+       :'取消后已复制完成的文件将保留，未完成项目的本人配额预占会立即释放。|Already-copied files remain intact, and unused quota reservations on your personal quota will be released immediately.|コピー済みのファイルは保持され、未完了項目に対するご自身の予約容量は直ちに解放されます。'),async()=>{
        if(cancellingCopyJobs.has(cj.id))return
        cancellingCopyJobs.add(cj.id)
        if(cb.isConnected)cb.disabled=true

@@ -1799,7 +1799,10 @@ function spaceView(user:User,signal?:AbortSignal){
  }
  window.addEventListener('fileschanged',onSpaceChange,{signal})
  window.addEventListener('spacechanged',onSpaceChange,{signal})
- window.addEventListener('offline',()=>{needsOnlineRefresh=true},{signal})
+ window.addEventListener('offline',()=>{
+  needsOnlineRefresh=true
+  if(mountedOnce&&(reqCtrl||refreshTimer)){fetchSeq++;clearRefreshTimer();abortReq()}
+ },{signal})
  window.addEventListener('pagehide',ev=>{
   if(!ev.persisted||signal?.aborted)return
   if(reqCtrl||refreshTimer){fetchSeq++;clearRefreshTimer();abortReq();needsOnlineRefresh=true}
@@ -1912,27 +1915,34 @@ function uploadsView(user:User,signal?:AbortSignal){
     reconcilingInFetch=false
    }
    if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return 'aborted'
-   const spaceData=(rec.completed>0||rec.gone>0)
-    ?await api('/space','GET',undefined,ctrl.signal).catch(()=>spaceData0)
-    :spaceData0
-   if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return 'aborted'
+   let spaceData=spaceData0
+   let effectiveSpaceSeq=mySpaceSeq
+   if(rec.completed>0||rec.gone>0){
+    const postRecSeq=nextSpaceSyncSeq()
+    const freshSpace=await api('/space','GET',undefined,ctrl.signal).catch(()=>null as Data|null)
+    if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return 'aborted'
+    if(freshSpace&&typeof freshSpace==='object'&&!Array.isArray(freshSpace)){
+     spaceData=freshSpace
+     effectiveSpaceSeq=postRecSeq
+    }
+   }
    const sUsed=spaceData?numOrNull(spaceData.used):null
    const sQuota=spaceData?numOrNull(spaceData.quota):null
    const sReserved=spaceData?numOrNull(spaceData.reserved):null
    const sAvail=spaceData?numOrNull(spaceData.available):null
-   const spaceFresh=Boolean(spaceData&&canApplySpaceSync(uid,mySpaceSeq))
+   const spaceFresh=Boolean(spaceData&&canApplySpaceSync(uid,effectiveSpaceSeq))
    if(spaceData&&!spaceFresh){
     if(mountedOnce){
      scheduleUploadsRefresh()
      return 'aborted'
     }
    }else if(spaceFresh){
-    markSpaceSyncApplied(uid,mySpaceSeq)
+    markSpaceSyncApplied(uid,effectiveSpaceSeq)
     if(sUsed!==null)user.used=sUsed
     if(sQuota!==null)user.quota=sQuota
     if(sReserved!==null)user.reserved=sReserved
     else delete user.reserved
-    window.dispatchEvent(new CustomEvent('spacechanged',{detail:{uid,used:sUsed??undefined,quota:sQuota??undefined,reserved:sReserved??undefined,seq:mySpaceSeq,source:'uploads'}}))
+    window.dispatchEvent(new CustomEvent('spacechanged',{detail:{uid,used:sUsed??undefined,quota:sQuota??undefined,reserved:sReserved??undefined,seq:effectiveSpaceSeq,source:'uploads'}}))
    }else{
     needsOnlineRefresh=true
    }
@@ -2310,7 +2320,10 @@ function uploadsView(user:User,signal?:AbortSignal){
  window.addEventListener('fileschanged',onUploadsChange,{signal})
  window.addEventListener('spacechanged',onUploadsChange,{signal})
  window.addEventListener('uploadstatechanged',onUploadsChange,{signal})
- window.addEventListener('offline',()=>{needsOnlineRefresh=true},{signal})
+ window.addEventListener('offline',()=>{
+  needsOnlineRefresh=true
+  if(mountedOnce&&(reqCtrl||refreshTimer)&&activeCancels===0&&activeVerifies===0&&!reconcilingInFetch){fetchSeq++;clearRefreshTimer();abortReq()}
+ },{signal})
  window.addEventListener('pagehide',ev=>{
   if(!ev.persisted||signal?.aborted)return
   if((reqCtrl||refreshTimer)&&activeCancels===0&&activeVerifies===0){fetchSeq++;clearRefreshTimer();abortReq();needsOnlineRefresh=true}
