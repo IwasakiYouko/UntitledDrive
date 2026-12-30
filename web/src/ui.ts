@@ -1218,13 +1218,19 @@ export interface CopyStrictOptions{
 export async function copyStrict(s:string,okText='已复制|Copied|コピーしました',silentFallback=false,onManualClose?:()=>void,opts?:CopyStrictOptions):Promise<boolean>{
  const isStale=()=>Boolean(opts?.signal?.aborted||(opts?.isActive&&!opts.isActive()))
  if(!s||isStale())return false
+ const openAtStart=document.querySelectorAll<HTMLDialogElement>('dialog[open]')
+ const expectedTopDialog=openAtStart[openAtStart.length-1]||null
+ const isTopDialogChanged=()=>{
+  const cur=document.querySelectorAll<HTMLDialogElement>('dialog[open]')
+  return (cur[cur.length-1]||null)!==expectedTopDialog
+ }
  try{
   if(typeof navigator==='undefined'||!navigator.clipboard?.writeText)throw Error('clipboard unavailable')
   await navigator.clipboard.writeText(s)
   if(!isStale())toast(t(okText))
   return true
  }catch{
-  if(!silentFallback&&!isStale()){
+  if(!silentFallback&&!isStale()&&!isTopDialogChanged()){
    document.querySelectorAll<HTMLDialogElement>('dialog.manualCopyDlg[open]').forEach(old=>old.close())
    const tip=hint('浏览器未允许自动复制，请选中下方内容手动复制。|Automatic copy was blocked by the browser. Select and copy the text below.|自動コピーできませんでした。下の内容を選択して手動でコピーしてください。')
    tip.id='copy-manual-tip-'+(++manualCopySeq)
@@ -1244,7 +1250,9 @@ export async function copyStrict(s:string,okText='已复制|Copied|コピーし�
    d.addEventListener('close',()=>{
     opts?.signal?.removeEventListener('abort',closeOnAbort)
     e.value=''
-    if(onManualClose&&!isStale()&&!document.querySelector('dialog[open]'))onManualClose()
+    const openAfter=document.querySelectorAll<HTMLDialogElement>('dialog[open]')
+    const topAfter=openAfter[openAfter.length-1]||null
+    if(onManualClose&&!isStale()&&topAfter===expectedTopDialog)onManualClose()
    },{once:true})
    e.focus({preventScroll:true})
    e.select()

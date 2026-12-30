@@ -4299,13 +4299,24 @@ async function editPool(p?:Data,signal?:AbortSignal){
  if(!remote&&draft.status==='readonly'&&created?.id){
   const newId=String(created.id)
   queueMicrotask(()=>{
+   if(signal?.aborted)return
+   const doneCtrl=new AbortController()
    let doneDlg:HTMLDialogElement
-   const copyPoolIdBtn:HTMLButtonElement=btn('复制池编号|Copy pool ID|プールIDをコピー',()=>copyStrict(newId,'已复制池编号|Pool ID copied|プールIDをコピーしました',false,()=>{if(doneDlg.open&&copyPoolIdBtn.isConnected)copyPoolIdBtn.focus({preventScroll:true})}),'primary')
+   const copyPoolIdBtn:HTMLButtonElement=btn('复制池编号|Copy pool ID|プールIDをコピー',()=>copyStrict(
+    newId,
+    '已复制池编号|Pool ID copied|プールIDをコピーしました',
+    false,
+    ()=>{if(doneDlg.open&&copyPoolIdBtn.isConnected&&!copyPoolIdBtn.disabled)copyPoolIdBtn.focus({preventScroll:true})},
+    {signal:doneCtrl.signal,isActive:()=>doneDlg.open&&copyPoolIdBtn.isConnected}
+   ),'primary')
    doneDlg=modal('已创建只读本地池（待接入独立卷）|Read-only local pool created|読み取り専用ローカルプール作成完了',
     hint('服务端已分配池编号，且当前为只读（不承接新写入）。请按 deploy/README.md 将该池 .drive 移至第二块硬盘并在 compose.override.yml 中绑定挂载至容器内对应路径后重建 drive，再核对挂载身份与执行「检测」。|Pool ID assigned in read-only mode (no new writes). Follow deploy/README.md to move .drive onto the second disk, bind-mount the container path in compose.override.yml, recreate drive, then verify mount identity and run Probe.|プールIDが読み取り専用で割り当てられました。deploy/README.md に沿って .drive を2台目のディスクへ移動し compose.override.yml でバインドマウント、drive 再作成後にマウント種別と「確認」を検証してください。'),
     h('code','wrap qrUrlText','BULK_DIR/'+newId),
     row(copyPoolIdBtn,btn(closeText,()=>doneDlg.close(),'end outline'))
    )
+   const onDoneAbort=()=>{doneCtrl.abort();if(doneDlg.open)doneDlg.close()}
+   signal?.addEventListener('abort',onDoneAbort,{once:true})
+   doneDlg.addEventListener('close',()=>{signal?.removeEventListener('abort',onDoneAbort);doneCtrl.abort()},{once:true})
   })
  }
  },...fields),n>0?btn(back,()=>show(n-1,true),'outline'):'')
@@ -5592,7 +5603,13 @@ function records(key:string,signal?:AbortSignal){
   const poolIdStr=typeof r.id==='string'?r.id.trim():''
   const poolName=String(r.name||poolIdStr||t(unknownCap))
   const copyIdBtn:HTMLButtonElement|null=poolIdStr
-   ?btn('复制编号|Copy ID|IDコピー',()=>copyStrict(poolIdStr,'已复制存储池编号|Pool ID copied|プールIDをコピーしました',false,()=>{if(copyIdBtn?.isConnected)copyIdBtn.focus({preventScroll:true})}),'outline')
+   ?btn('复制编号|Copy ID|IDコピー',()=>copyStrict(
+    poolIdStr,
+    '已复制存储池编号|Pool ID copied|プールIDをコピーしました',
+    false,
+    ()=>{if(!signal?.aborted&&copyIdBtn?.isConnected&&!copyIdBtn.disabled)copyIdBtn.focus({preventScroll:true})},
+    {signal,isActive:()=>Boolean(copyIdBtn?.isConnected)}
+   ),'outline')
    :null
   if(copyIdBtn)copyIdBtn.setAttribute('aria-label',`${t('复制编号|Copy ID|IDコピー')}：${poolName}`)
   return h('div','row poolIdRow',
