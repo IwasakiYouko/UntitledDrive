@@ -4290,6 +4290,7 @@ const nodeLabel='节点登记|Node enrollments|ノード登録'
 let activeAdminUserId='',activeAdminViewerId=''
 let pendingSectionFocus:string|null=null
 let pendingPoolFocus:string|null=null
+const poolOpInFlightKeys=new Set<string>()
 function nodeEnrollments(signal?:AbortSignal){
  if(signal?.aborted)return null
  const area=div(),d=modal(nodeLabel,hint('仅限服务器已配置的独立节点。一次性登记码 15 分钟内有效，请核对证书指纹后再批准；撤销后阻断新的远端访问与转存，不保证中止在途传输，本地已有副本仍可读取。|Only server-configured node profiles can enroll. One-time codes expire in 15 minutes; verify the certificate fingerprint before approving. Revocation blocks new remote access and transfers, does not abort in-flight transfers, and existing local copies remain readable.|サーバー設定済みのノードのみ登録できます。ワンタイムコードは15分間有効です。証明書フィンガープリントを確認して承認してください。取消は新規のリモートアクセスと転送を遮断します（実行中の転送中断は保証せず、ローカルの既存コピーは引き続き読み取り可能です）。'),area)
@@ -5033,6 +5034,11 @@ function records(key:string,signal?:AbortSignal){
    const initEval=op==='migrate'?initOpEvalMigrate!:initOpEvalReplicate!
    if(initEval.targets.length){
     const opBtn=btn(label,()=>{
+     const opLockKey=`${sourceId}:${op}`
+     if(poolOpInFlightKeys.has(opLockKey)){
+      toast(t('该存储池已有同类任务提交正在等待服务器响应，请稍候完成后再操作。|A submission for this pool and operation is already awaiting server response; wait for it to finish.|このプールに対する同種の送信がサーバー応答待ちです。完了までお待ちください。'),true)
+      return
+     }
      cancelPoolAsync()
      const guide=op==='migrate'
       ?'提交后仅将迁移任务加入后台队列（独立操作，需 10 分钟内近期身份验证），并非立即完成；源池将先保留至少 7 天副本，请在「后台任务」查看真实进展。建议先将源池设为只读并解除用户指定池，避免迁出期间落入新写入。|Submitting queues a background migration job (an independent operation requiring recent authentication within 10 minutes; not instant completion). Source copies are retained for at least 7 days; check Jobs for real progress. Set the source read-only and unpin users first to prevent new writes.|送信するとバックグラウンド移行キューに入ります（独立操作のため10分以内の本人確認が必要・即時完了ではありません）。移行元コピーは最低7日間保持されます。進捗は「タスク」で確認してください。新規書き込み防止のため移行元を読み取り専用にすることを推奨します。'
@@ -5075,6 +5081,7 @@ function records(key:string,signal?:AbortSignal){
      summaryBox.setAttribute('role','status')
      summaryBox.setAttribute('aria-live','polite')
      let submitBtn:HTMLButtonElement|null=null
+     let headerCloseBtn:HTMLButtonElement|null=null
      let refreshTargetsBtn:HTMLButtonElement|null=null
      let verifyJobsBtn:HTMLButtonElement|null=null
      const optionTextFor=(x:Data)=>{
@@ -5095,6 +5102,7 @@ function records(key:string,signal?:AbortSignal){
       }
       if(refreshTargetsBtn)refreshTargetsBtn.disabled=closed||submitting||lockedByAttempt||refreshingTargets||verifyingJobs
       if(verifyJobsBtn)verifyJobsBtn.disabled=closed||submitting||submitted||verifyingJobs
+      if(headerCloseBtn)headerCloseBtn.disabled=submitting
       sel.disabled=closed||submitting||lockedByAttempt||refreshingTargets||verifyingJobs||!curTargets.length
      }
      const verifyInJobsList=async()=>{
@@ -5321,6 +5329,11 @@ function records(key:string,signal?:AbortSignal){
       const preJobIds=new Set(knownJobIds)
       const preJobIdsReliable=knownJobIdsReliable
       const chosenLabel=poolDisplayLabel(chosenObj)
+      if(poolOpInFlightKeys.has(opLockKey)){
+       syncSubmitState()
+       throw Error(t('该存储池已有同类任务提交正在等待服务器响应，请稍候完成后再操作。|A submission for this pool and operation is already awaiting server response; wait for it to finish.|このプールに対する同種の送信がサーバー応答待ちです。完了までお待ちください。'))
+      }
+      poolOpInFlightKeys.add(opLockKey)
       submitting=true
       syncSubmitState()
       const enterUncertain=(reasonText:string)=>{
@@ -5336,33 +5349,42 @@ function records(key:string,signal?:AbortSignal){
       }
       try{
        const res=await post(item+'/'+op,{targetId:chosenId})
-       const validReceipt=isPlainObj(res)&&typeof res.id==='string'&&res.id.trim()!==''&&res.kind===op&&res.source===sourceId&&res.target===chosenId
+       const rawSt=typeof res?.status==='string'?res.status.trim():''
+       const validReceipt=isPlainObj(res)&&typeof res.id==='string'&&res.id.trim()!==''&&res.kind===op&&res.source===sourceId&&res.target===chosenId&&rawSt!==''
        if(!validReceipt){
-        enterUncertain(t('已收到响应但缺少完整的任务受理回执（任务编号或来源/目标池编号不完整），无法确认该次提交是否已受理；系统未自动重发且已暂停重复提交，请点击「核实任务列表」或前往「后台任务」确认。|Received a response without a complete job acceptance receipt (missing or mismatched job ID or pool IDs); outcome is unconfirmed. Auto-resend is disabled and duplicate submission is paused—click Verify in jobs list or check Jobs.|応答を受信しましたがタスク受付明細（ID・移行元/先ID）が不完全なため受理を確認できません。自動再送信は行わず重複送信を停止しています。「タスク一覧で確認」または「タスク一覧」で確認してください。'))
+        enterUncertain(t('已收到响应但缺少完整的任务受理回执（任务编号、状态或来源/目标池编号不完整），无法确认该次提交是否已受理；系统未自动重发且已暂停重复提交，请点击「核实任务列表」或前往「后台任务」确认。|Received a response without a complete job acceptance receipt (missing or mismatched job ID, status, or pool IDs); outcome is unconfirmed. Auto-resend is disabled and duplicate submission is paused—click Verify in jobs list or check Jobs.|応答を受信しましたがタスク受付明細（ID・状態・移行元/先ID）が不完全なため受理を確認できません。自動再送信は行わず重複送信を停止しています。「タスク一覧で確認」または「タスク一覧」で確認してください。'))
         return
        }
        submitted=true
        const jid=String(res.id).trim()
-       const jst=String(res.status||'queued')
+       const jst=rawSt
+       const badStatus=jst==='failed'||jst==='cancelled'
        const acceptedMsg=jst==='done'
         ?t('任务已受理且当前状态为已完成（任务编号 %id，来源 %s → 目标 %d）。|Job accepted and already marked Completed (Job ID %id, %s → %d).|タスクは受理され既に完了状態です（タスクID %id・%s → %d）。').replace('%id',jid).replace('%s',poolDisplayLabel(curSource)).replace('%d',chosenLabel)
-        :`${t(queuedToast)}（${t('任务编号|Job ID|タスクID')}：${jid} · ${statusName(jst)}）`
+        :badStatus
+         ?t('任务已创建但当前状态为 %st（任务编号 %id，来源 %s → 目标 %d），请前往「后台任务」查看原因。|Job created with status %st (Job ID %id, %s → %d); check Jobs for details.|タスクは作成されましたが現在の状態は %st です（タスクID %id・%s → %d）。「タスク一覧」で詳細を確認してください。').replace('%st',statusName(jst)).replace('%id',jid).replace('%s',poolDisplayLabel(curSource)).replace('%d',chosenLabel)
+         :`${t(queuedToast)}（${t('任务编号|Job ID|タスクID')}：${jid} · ${statusName(jst)}）`
        if(closed||signal?.aborted||!dialog?.open){
-        toast(acceptedMsg)
-        if(!signal?.aborted&&location.hash==='#/admin/pools')state.refresh()
+        toast(acceptedMsg,badStatus)
+        if(!signal?.aborted&&location.hash==='#/admin/pools'&&!document.querySelector('dialog[open]'))state.refresh()
         return
        }
        pendingPoolFocus=sourceId
        dialog.close()
        state.refresh()
-       queueMicrotask(()=>toast(acceptedMsg))
+       queueMicrotask(()=>toast(acceptedMsg,badStatus))
       }catch(e){
        if(isUncertainResponse(e)){
         enterUncertain(t('未收到服务器的完整受理回执（连接中断、超时或网关状态未知），无法确认该次提交是否已加入队列；系统未自动重发且已暂停重复提交，请点击「核实任务列表」只读核对或前往「后台任务」确认。|Did not receive a complete server acceptance receipt (network drop, timeout, or gateway uncertainty); it is unknown whether this submission was queued. Auto-resend is disabled and duplicate submission is paused—click Verify in jobs list or inspect Jobs.|サーバーから完全な受付応答を受信できなかったため（通信切断・タイムアウト等）キュー投入を確認できません。自動再送信は行わず重複送信を停止しています。「タスク一覧で確認」または「タスク一覧」で確認してください。'))
         return
        }
+       if(closed||signal?.aborted||!dialog?.open){
+        toast(`${poolDisplayLabel(curSource)} → ${chosenLabel}：${message(e)}`,true)
+        return
+       }
        throw e
       }finally{
+       poolOpInFlightKeys.delete(opLockKey)
        submitting=false
        syncSubmitState()
       }
@@ -5370,6 +5392,8 @@ function records(key:string,signal?:AbortSignal){
      submitBtn=formEl.querySelector<HTMLButtonElement>('button[type="submit"]')
      rebuildSelectOptions()
      dialog=modal(label,hint(poolDisplayLabel(r)),hint(guide),fullLocalWrap,formEl)
+     headerCloseBtn=dialog.querySelector<HTMLButtonElement>('.end.icon')
+     dialog.addEventListener('cancel',ev=>{if(submitting)ev.preventDefault()})
      const onAbort=()=>{
       closed=true
       refreshSeq++
