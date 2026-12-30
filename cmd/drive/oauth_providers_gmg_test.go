@@ -447,8 +447,8 @@ func TestGoogleMicrosoftGitHubCoexistencePerChannelConfigAndBindFlow(t *testing.
 		t.Fatalf("expected custom displayName 'Google Workspace', got %v", provs[2])
 	}
 	// Disabled generic OIDC is blocked at /auth/oidc/start even though global providers.enabled=true.
-	if r := callDrive("POST", "/api/v1/auth/oidc/start", "", strings.NewReader(`{"bind":false}`), jsonHdr); r.Code != 503 {
-		t.Fatalf("disabled oidc start expected 503, got %d %s", r.Code, r.Body.String())
+	if r := callDrive("POST", "/api/v1/auth/oidc/start", "", strings.NewReader(`{"bind":false}`), jsonHdr); r.Code != 501 || decodeJSON(t, r).s("code") != "unavailable" {
+		t.Fatalf("disabled oidc start expected 501 unavailable, got %d %s", r.Code, r.Body.String())
 	}
 	// Privacy disclosure lists exact enabled providers only.
 	priv := decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy", "", nil, nil))
@@ -474,11 +474,11 @@ func TestGoogleMicrosoftGitHubCoexistencePerChannelConfigAndBindFlow(t *testing.
 		return callDrive("GET", "/api/v1/auth/"+pid+"/callback?state="+url.QueryEscape(state)+"&code="+url.QueryEscape(code), userCk, nil, map[string]string{"Cookie": "oauth=" + oauthCk})
 	}
 
-	// Cross-provider callback confusion attack (IDP-05.2): state from Google sent to GitHub callback -> 403.
+	// Cross-provider callback confusion attack (IDP-05.2): state from Google sent to GitHub callback -> 404 not_found (challenge scope mismatch).
 	stCross := callDrive("POST", "/api/v1/auth/google/start", "", strings.NewReader(`{"bind":false}`), jsonHdr)
 	auCross, _ := url.Parse(decodeJSON(t, stCross).s("url"))
-	if r := callDrive("GET", "/api/v1/auth/github/callback?state="+url.QueryEscape(auCross.Query().Get("state"))+"&code=gh-ok", "", nil, map[string]string{"Cookie": "oauth=" + cookieVal(stCross, "oauth")}); r.Code != 403 {
-		t.Fatalf("cross-provider callback expected 403, got %d %s", r.Code, r.Body.String())
+	if r := callDrive("GET", "/api/v1/auth/github/callback?state="+url.QueryEscape(auCross.Query().Get("state"))+"&code=gh-ok", "", nil, map[string]string{"Cookie": "oauth=" + cookieVal(stCross, "oauth")}); r.Code != 404 || decodeJSON(t, r).s("code") != "not_found" {
+		t.Fatalf("cross-provider callback expected 404 not_found, got %d %s", r.Code, r.Body.String())
 	}
 
 	// Google email domain whitelist enforcement: external domain & unverified email rejected 403.
