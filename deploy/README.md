@@ -353,7 +353,7 @@ sudo tar -xzf drive.tar.gz -C /mnt/ssd/untitleddrive/bin
     ```bash
     docker compose exec drive /opt/drive/drive fsck
     ```
-- 逻辑快照恢复（必须在**全新空数据库** + **空 `BULK_DIR`** + **已放回原 `master.key` 的新 `DRIVE_STATE`** 上执行，同时将原快照所在的 `${HDD_BACKUP}` 挂载至 `/var/lib/drive/backup`（`dr verify`/`dr restore` 仅需可读，允许只读挂载）；恢复目标 `BULK_DIR` 切勿同时通过 `compose.override.yml` 挂入旧实例非空 `<pool-id>` 子盘；恢复前保持 `drive` 停止，仅启动 `postgres` 与 `proxy` 提供网络命名空间且不对外写，依次运行）：
+- 逻辑快照恢复（恢复前**必须先在宿主机核实预期数据 HDD 已挂载，且 `compose.yml` 中 `drive` 的 `/var/lib/drive/bulk`（`BULK_DIR`）实际映射到该盘，确认无误后再判断目标目录为空**，避免掉盘后把 SSD 上的空挂载点目录误当成恢复目标；必须在**全新空数据库** + **已确认挂载到目标 HDD 的空 `BULK_DIR`** + **已放回原 `master.key` 的新 `DRIVE_STATE`** 上执行，同时将原快照所在的 `${HDD_BACKUP}` 挂载至 `/var/lib/drive/backup`（`dr verify`/`dr restore` 仅需可读，允许只读挂载）；恢复目标 `BULK_DIR` 切勿同时通过 `compose.override.yml` 挂入旧实例非空 `<pool-id>` 子盘；恢复前保持 `drive` 停止，仅启动 `postgres` 与 `proxy` 提供网络命名空间且不对外写，依次运行）：
   ```bash
   docker compose up -d postgres proxy
   docker compose run --rm drive dr verify <快照ID> --yes
