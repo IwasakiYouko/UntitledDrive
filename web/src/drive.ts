@@ -2636,6 +2636,12 @@ function trashMove(xs:Entry[],ctx?:BatchMutationContext):Promise<TrashMoveOutcom
    }
   }
   undoEntry=registerUndoEntry('trash',snapUid,undoDeadline,()=>runUndo('key'))
+  const openTrashForDeleted=()=>{
+   if(okIds[0]){
+    try{sessionStorage.setItem('drive.focusFile',okIds[0])}catch{}
+   }
+   go(trashRoute)
+  }
   const showUndoToast=()=>{
    if(undoSubmitted)return
    if(snapUid&&state.user?.id!==snapUid)return
@@ -2646,7 +2652,7 @@ function trashMove(xs:Entry[],ctx?:BatchMutationContext):Promise<TrashMoveOutcom
    }
    showManagedUndoToast(undoEntry,text,()=>runUndo('toast'),!allClean,()=>{if(canUndoUi())ctx?.onFocusReturn?.()},{
     expiredActionLabel:'去回收站|Open Trash|ごみ箱を開く',
-    onExpiredAction:()=>go(trashRoute),
+    onExpiredAction:openTrashForDeleted,
     expiredMessage:undoExpiredTrashMsg()
    })
   }
@@ -2672,7 +2678,7 @@ function trashMove(xs:Entry[],ctx?:BatchMutationContext):Promise<TrashMoveOutcom
       expiredLabel:'去回收站|Open Trash|ごみ箱を開く',
       expiredMessage:undoExpiredTrashMsg(),
       onClick:()=>{void runUndo('modal')},
-      onExpiredClick:()=>go(trashRoute)
+      onExpiredClick:openTrashForDeleted
      }
     })
    }
@@ -3153,6 +3159,18 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  let leavingCurrentShare=false
  let trashOpInFlight:''|'purge'|'restore'=''
+ let trashRetentionDays:number|null=null
+ const trashRemainingLabel=(x:Entry):string=>{
+  if(trashRetentionDays===null||!x.deletedAt)return ''
+  const deletedMs=Date.parse(String(x.deletedAt))
+  if(!Number.isFinite(deletedMs))return ''
+  const diffMs=deletedMs+trashRetentionDays*86_400_000-Date.now()
+  if(diffMs<=0)return t('即将自动清理|Expiring soon|まもなく自動削除')
+  if(diffMs<86_400_000)return t('不足 1 天|Less than 1 day|残り 1 日未満')
+  const days=Math.ceil(diffMs/86_400_000)
+  const l=lang()
+  return l==='en'?`${days} day(s) left`:l==='ja'?`残り ${days} 日`:`剩余 ${days} 天`
+ }
  const leaveShare=async(folderId:string,shareId?:string,reqSignal?:AbortSignal)=>{
   let sid=shareId||''
   if(!sid){
@@ -3421,7 +3439,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
  }
  function open(x:Entry,openOpts?:{reuseExistingQuery?:boolean}){
-  if(trash){menu(x);return}
+  if(trash){
+   focus=x;anchor=Math.max(0,visible.indexOf(x))
+   menu(x,document.activeElement instanceof HTMLElement?document.activeElement:null)
+   return
+  }
   if(x.kind==='folder'){openFolder(x.id);return}
   if(isUnavailFile(x)){toast(t(unavailToast),true);return}
   const hasTailAudio=home&&category(x)==='audio'&&(filterText&&filterChecked&&!filterErr?Boolean(filterHasMore&&filterCursor):Boolean(pageHasMore&&pageCursor))
@@ -3696,6 +3718,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(trashOpInFlight){trashBusyNotice();return}
   const snapXs=snapshotBatchEntries(xs)
   if(!snapXs.length)return
+  const allSnapIds=snapXs.map(y=>y.id)
+  const snapById=new Map(snapXs.map(y=>[y.id,y]))
+  const anySharedScope=snapXs.some(y=>Boolean(y.shareRootId)||(y.permission&&y.permission!=='owner'))
   const ctx=makeMutCtx()
   const openerEl=document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null
   const l=lang()
@@ -3707,7 +3732,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   errEl.hidden=true
   let submitting=false,submittedOnce=false,doneAction=false,authExpired=false
   let openResult:(()=>void)|null=null
-  let postCloseFallbackToast=''
+  let fallbackPostClose:(()=>void)|null=null
+  let postCloseFn:(()=>void)|null=null
   let postCloseRetained:string[]=[],postCloseRemoved:string[]=[]
   let d:HTMLDialogElement
   let headerCloseBtn:HTMLButtonElement|null=null
@@ -3724,6 +3750,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   },'primary')
   verifyCloseBtn.hidden=true
   const showDialogAlert=(msgText:string)=>{
+   postCloseRetained=allSnapIds
    confirmBtn.disabled=true
    confirmBtn.hidden=true
    confirmBtn.remove()
@@ -3732,6 +3759,32 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    errEl.textContent=msgText
    errEl.hidden=false
    queueMicrotask(()=>{if(d.open&&!submitting)verifyCloseBtn.focus({preventScroll:true})})
+  }
+  const resolveRestoredDest=(r:Data,orig?:Entry)=>{
+   const destParentId=typeof r.parentId==='string'?r.parentId:''
+   const isFallback=r.restoredToFallback===true
+   const isShared=Boolean(orig?.shareRootId)
+   const origSegs=String(orig?.path||'').split('/').map(s=>s.trim()).filter(Boolean)
+   let destName=''
+   if(isFallback){
+    if(isShared)destName=origSegs[0]||(currentFolder?.shareRootId===orig?.shareRootId?currentFolder?.name||'':'')||t(views.shared)
+    else destName=t(views.files)
+   }else if(!destParentId){
+    destName=t(views.files)
+   }else if(origSegs.length){
+    destName=origSegs[origSegs.length-1]
+   }else{
+    destName=t('原目录|original folder|元のフォルダ')
+   }
+   return {
+    id:typeof r.id==='string'?r.id:'',
+    name:typeof r.name==='string'&&r.name?r.name:(orig?.name||''),
+    parentId:destParentId,
+    destName,
+    isFallback,
+    isShared,
+    renamedFrom:typeof r.renamedFrom==='string'?r.renamedFrom:''
+   }
   }
   const uncertainMsg=t('未收到服务器完整响应，无法确认哪些项目已完成还原（不会自动重发）。已触发刷新，请核实回收站列表后再决定后续操作。|Did not receive a complete server response; it is uncertain which items were restored (nothing will be re-sent automatically). A refresh has been triggered—verify Trash before taking further action.|サーバーから完全な応答を受信できなかったため、復元が完了した項目を確認できません（自動再送は行いません）。一覧を更新して状態を確認してから次の操作をご判断ください。')
   const confirmBtn=btn(restore,async()=>{
@@ -3767,42 +3820,121 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     const anyModified=failed.some(f=>f?.code==='modified')
     if(!okIds.length&&!unaccounted.length){
      if(failed.length===1&&snapXs.length===1){
+      const failReason=trashGuardFailureReason(failed[0])
       postCloseRetained=retainedIds
+      postCloseFn=()=>toast(failReason,true)
       doneAction=true
       if(d.open)d.close()
-      toast(trashGuardFailureReason(failed[0]),true)
+      else{const pc=postCloseFn;postCloseFn=null;pc?.()}
       return
      }
      const failMsg=l==='en'?`${failed.length} item(s) failed to restore (kept in Trash).`:l==='ja'?`${failed.length} 件の復元に失敗しました（ゴミ箱に保持）。`:`${failed.length} 项还原失败（已保留在回收站中）。`
      postCloseRetained=retainedIds
      if(!stale){
-      postCloseFallbackToast=failMsg
+      fallbackPostClose=()=>toast(failMsg,true)
       openResult=()=>showFileBatchFailures(restore,0,failed,entryNameMap(snapXs),()=>focusAfterTrashBatch(retainedIds,[],ctx),{
        signal,
        reasonFn:trashGuardFailureReason,
        note:t('未能还原的项目已保留在回收站列表中（原选中的失败项仍保持选中），请核实后再操作。|Items that failed to restore remain in Trash (and stay selected) so you can review them.|復元できなかった項目はゴミ箱に残ります（選択も維持されます）。確認してから再操作してください。')
       })
+     }else{
+      postCloseFn=()=>toast(failMsg,true)
      }
      doneAction=true
      if(d.open){
       d.close()
      }else if(openResult){
-      openResult=null;postCloseFallbackToast=''
-      toast(failMsg,true)
+      const fb=fallbackPostClose
+      openResult=null;fallbackPostClose=null;postCloseFn=null
+      fb?.()
+     }else if(postCloseFn){
+      const pc=postCloseFn;postCloseFn=null;pc()
      }
-     if(stale)toast(failMsg,true)
      return
+    }
+    const restoredDests=okResults.map(r=>resolveRestoredDest(r,snapById.get(String(r.id||''))))
+    const destGroups=new Map<string,{parentId:string;destName:string;focusId:string;isShared:boolean}>()
+    for(const rd of restoredDests){
+     const gk=(rd.isShared?'s:':'p:')+rd.parentId
+     if(!destGroups.has(gk))destGroups.set(gk,{parentId:rd.parentId,destName:rd.destName,focusId:rd.id,isShared:rd.isShared})
+    }
+    const onlyDest=destGroups.size===1?[...destGroups.values()][0]:null
+    let openRestoredTarget:(()=>void)|null=null
+    let toastViewLabel=''
+    let modalViewLabel=''
+    if(onlyDest){
+     toastViewLabel='查看|View|表示'
+     modalViewLabel='查看已还原位置|View restored location|復元先を表示'
+     openRestoredTarget=()=>{
+      if(onlyDest.focusId){
+       try{sessionStorage.setItem('drive.focusFile',onlyDest.focusId)}catch{}
+      }
+      go(onlyDest.parentId?'files/'+id(onlyDest.parentId):'files')
+     }
+    }else if(destGroups.size>1&&restoredDests.every(rd=>!rd.isShared)){
+     toastViewLabel='前往我的文件|Open My files|マイファイルを開く'
+     modalViewLabel=toastViewLabel
+     openRestoredTarget=()=>go('files')
     }
     const renamed=okResults.filter(r=>Boolean(r.renamedFrom))
     const fallbacks=okResults.filter(r=>r.restoredToFallback===true)
+    const allFallbackSameDest=Boolean(onlyDest&&okIds.length>1&&fallbacks.length===okIds.length)
+    const fallbackRootLabel=anySharedScope
+     ?t('「我的文件」或共享根目录|"My files" or shared root|「マイファイル」または共有ルート')
+     :t('「我的文件」|"My files"|「マイファイル」')
+    let head=''
     const notes:string[]=[]
-    if(renamed.length===1&&okIds.length===1){
-     notes.push(l==='en'?`Auto-renamed to "${String(renamed[0].name)}" due to name conflict.`:l==='ja'?`同名競合のため「${String(renamed[0].name)}」に自動改名しました。`:`因存在同名冲突，已自动重命名为「${String(renamed[0].name)}」。`)
-    }else if(renamed.length>0){
-     notes.push(l==='en'?`${renamed.length} item(s) auto-renamed due to name conflicts.`:l==='ja'?`${renamed.length} 件を同名競合のため自動改名しました。`:`其中 ${renamed.length} 项因同名冲突已自动重命名。`)
-    }
-    if(fallbacks.length>0){
-     notes.push(l==='en'?`${fallbacks.length} item(s) restored to root/shared root because original folder no longer exists.`:l==='ja'?`元のフォルダがないため ${fallbacks.length} 件をルートまたは共有ルートへ復元しました。`:`其中 ${fallbacks.length} 项因原目录不存在，已还原至根目录或共享根目录。`)
+    if(okIds.length===1&&restoredDests.length===1){
+     const rd=restoredDests[0]
+     if(rd.isFallback&&rd.renamedFrom){
+      head=l==='en'
+       ?`Original folder no longer exists; restored to "${rd.destName}" and auto-renamed to "${rd.name}" due to name conflict.`
+       :l==='ja'
+        ?`元の場所がないため「${rd.destName}」に復元し、同名競合のため「${rd.name}」に自動改名しました。`
+        :`原位置已不存在，已还原到「${rd.destName}」，因同名已自动重命名为「${rd.name}」。`
+     }else if(rd.isFallback){
+      head=l==='en'
+       ?`The original location is gone. Restored to "${rd.destName}".`
+       :l==='ja'
+        ?`元の場所がないため、「${rd.destName}」に復元しました。`
+        :`原位置已不存在，已还原到「${rd.destName}」。`
+     }else if(rd.renamedFrom){
+      head=l==='en'
+       ?`Restored to "${rd.destName}" (auto-renamed to "${rd.name}" due to name conflict).`
+       :l==='ja'
+        ?`「${rd.destName}」に復元しました（同名競合のため「${rd.name}」に自動改名）。`
+        :`已还原到「${rd.destName}」，因同名已自动重命名为「${rd.name}」。`
+     }else{
+      head=l==='en'
+       ?`Restored to "${rd.destName}".`
+       :l==='ja'
+        ?`「${rd.destName}」に復元しました。`
+        :`已还原到「${rd.destName}」。`
+     }
+    }else if(okIds.length>0){
+     if(allFallbackSameDest&&onlyDest){
+      head=l==='en'
+       ?`Original folders no longer exist; restored ${okIds.length} item(s) to "${onlyDest.destName}".`
+       :l==='ja'
+        ?`元のフォルダが存在しないため、${okIds.length} 件を「${onlyDest.destName}」に復元しました。`
+        :`原位置已不存在，已将 ${okIds.length} 项还原到「${onlyDest.destName}」。`
+     }else if(onlyDest){
+      head=l==='en'
+       ?`Restored ${okIds.length} item(s) to "${onlyDest.destName}".`
+       :l==='ja'
+        ?`${okIds.length} 件を「${onlyDest.destName}」に復元しました。`
+        :`已将 ${okIds.length} 项还原到「${onlyDest.destName}」。`
+     }else{
+      head=l==='en'?`Restored ${okIds.length} item(s).`:l==='ja'?`${okIds.length} 件を復元しました。`:`已还原 ${okIds.length} 项。`
+     }
+     if(renamed.length>0){
+      notes.push(l==='en'?`${renamed.length} item(s) auto-renamed due to name conflicts.`:l==='ja'?`${renamed.length} 件を同名競合のため自動改名しました。`:`其中 ${renamed.length} 项因同名冲突已自动重命名。`)
+     }
+     if(fallbacks.length>0&&!allFallbackSameDest){
+      notes.push(l==='en'?`${fallbacks.length} item(s) restored to ${fallbackRootLabel} because the original folder no longer exists.`:l==='ja'?`元のフォルダがないため ${fallbacks.length} 件を ${fallbackRootLabel} へ復元しました。`:`其中 ${fallbacks.length} 项因原位置不存在，已还原至${fallbackRootLabel}。`)
+     }
+    }else{
+     head=l==='en'?`Restore incomplete.`:l==='ja'?`復元が完了しませんでした。`:`未能全部完成还原。`
     }
     if(failed.length>0){
      notes.push(anyModified
@@ -3812,39 +3944,49 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     if(unaccounted.length>0){
      notes.push(l==='en'?`${unaccounted.length} item(s) unconfirmed (not retried; verify Trash).`:l==='ja'?`${unaccounted.length} 件は結果未確認です（自動再試行なし・一覧を確認）。`:`另有 ${unaccounted.length} 项结果未知（未自动重试，请核实回收站）。`)
     }
-    const head=okIds.length>0
-     ?(l==='en'?`Restored ${okIds.length} item(s).`:l==='ja'?`${okIds.length} 件を復元しました。`:`已还原 ${okIds.length} 项。`)
-     :(l==='en'?`Restore incomplete.`:l==='ja'?`復元が完了しませんでした。`:`未能全部完成还原。`)
     const summaryMsg=notes.length?head+' '+notes.join(' '):head
+    const showRestoreToast=()=>{
+     if(openRestoredTarget&&toastViewLabel){
+      actionToast(summaryMsg,toastViewLabel,openRestoredTarget,6500,!allSucceeded,()=>{
+       if(!signal.aborted&&table.isConnected)focusAfterListAction()
+      })
+     }else{
+      toast(summaryMsg,!allSucceeded)
+     }
+    }
     postCloseRetained=retainedIds
     postCloseRemoved=okIds
     if(!allSucceeded&&!stale){
-     postCloseFallbackToast=summaryMsg
+     fallbackPostClose=showRestoreToast
      const modalNotes:string[]=[]
-     if(renamed.length>0){
-      modalNotes.push(renamed.length===1&&okIds.length===1
-       ?(l==='en'?`Auto-renamed to "${String(renamed[0].name)}" due to name conflict.`:l==='ja'?`同名競合のため「${String(renamed[0].name)}」に自動改名しました。`:`已还原项中 1 项因同名冲突自动重命名为「${String(renamed[0].name)}」。`)
-       :(l==='en'?`${renamed.length} restored item(s) auto-renamed due to name conflicts.`:l==='ja'?`復元済みのうち ${renamed.length} 件を同名競合のため自動改名しました。`:`已还原项中 ${renamed.length} 项因同名冲突已自动重命名。`))
+     if(okIds.length>0&&head)modalNotes.push(head)
+     if(okIds.length>1&&renamed.length>0){
+      modalNotes.push(l==='en'?`${renamed.length} restored item(s) auto-renamed due to name conflicts.`:l==='ja'?`復元済みのうち ${renamed.length} 件を同名競合のため自動改名しました。`:`已还原项中 ${renamed.length} 项因同名冲突已自动重命名。`)
      }
-     if(fallbacks.length>0){
-      modalNotes.push(l==='en'?`${fallbacks.length} restored item(s) placed in root/shared root because original folder no longer exists.`:l==='ja'?`元のフォルダがないため ${fallbacks.length} 件をルートまたは共有ルートへ復元しました。`:`已还原项中 ${fallbacks.length} 项因原目录不存在已还原至根目录或共享根目录。`)
+     if(okIds.length>1&&fallbacks.length>0&&!allFallbackSameDest){
+      modalNotes.push(l==='en'?`${fallbacks.length} restored item(s) placed in ${fallbackRootLabel} because the original folder no longer exists.`:l==='ja'?`元のフォルダがないため ${fallbacks.length} 件を ${fallbackRootLabel} へ復元しました。`:`已还原项中 ${fallbacks.length} 项因原位置不存在已还原至${fallbackRootLabel}。`)
      }
      modalNotes.push(t('未还原或结果未知的项目已保留在回收站列表中（原选中的未还原项仍保持选中），请核实后再操作。|Items not restored or unconfirmed remain in Trash (and stay selected) so you can review them.|未復元または結果未確認の項目はゴミ箱に残ります（選択も維持されます）。確認してから再操作してください。'))
      openResult=()=>showFileBatchFailures(restore,okIds.length,failed,entryNameMap(snapXs),()=>focusAfterTrashBatch(retainedIds,okIds,ctx),{
       signal,
       note:modalNotes.join(' '),
       unconfirmed:unaccounted,
-      reasonFn:trashGuardFailureReason
+      reasonFn:trashGuardFailureReason,
+      ...(openRestoredTarget&&modalViewLabel?{extraAction:{label:modalViewLabel,onClick:openRestoredTarget}}:{})
      })
+    }else{
+     postCloseFn=showRestoreToast
     }
     doneAction=true
     if(d.open){
      d.close()
     }else if(openResult){
-     openResult=null;postCloseFallbackToast=''
-     toast(summaryMsg,true)
+     const fb=fallbackPostClose
+     openResult=null;fallbackPostClose=null;postCloseFn=null
+     fb?.()
+    }else if(postCloseFn){
+     const pc=postCloseFn;postCloseFn=null;pc()
     }
-    if(allSucceeded||stale)toast(summaryMsg,!allSucceeded)
    }catch(err){
     if(err instanceof ApiError&&err.status===401){
      authExpired=true
@@ -3882,7 +4024,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     }
    }
   },'primary')
-  d=modal(restore,h('p','wrap',describeEntries(snapXs)),hint('将还原至原位置；若原目录已不存在将还原至根目录或共享根目录，遇同名项将自动重命名保留现有文件。|Items restore to their original location (or root/shared root if missing); same-name collisions are auto-renamed to keep existing files.|元の場所（欠損時はルートまたは共有ルート）へ復元します。同名競合時は既存ファイルを残して自動改名します。'),statusEl,errEl,row(cancelBtn,verifyCloseBtn,confirmBtn))
+  const origLocNote=snapXs.length===1?h('p','muted wrap',t('原位置：|Original location: |元の場所：')+entryLocation(snapXs[0])):null
+  const restoreRuleHint=anySharedScope
+   ?'将还原至原位置；若原目录已不存在将还原至根目录或共享根目录，遇同名项将自动重命名保留现有文件。|Items restore to their original location (or root/shared root if missing); same-name collisions are auto-renamed to keep existing files.|元の場所（欠損時はルートまたは共有ルート）へ復元します。同名競合時は既存ファイルを残して自動改名します。'
+   :'将还原至原位置；若原目录已不存在，将还原至「我的文件」；遇同名项将自动重命名以保留现有文件。|Items restore to their original location (or "My files" if the original folder no longer exists); same-name collisions are auto-renamed to keep existing files.|元の場所（元のフォルダがない場合は「マイファイル」）へ復元します。同名競合時は既存ファイルを残して自動改名します。'
+  d=modal(restore,h('p','wrap',describeEntries(snapXs)),origLocNote,hint(restoreRuleHint),statusEl,errEl,row(cancelBtn,verifyCloseBtn,confirmBtn))
   d.dataset.customFocus='1'
   headerCloseBtn=d.querySelector<HTMLButtonElement>('.end.icon')
   d.addEventListener('cancel',ev=>{if(submitting)ev.preventDefault()})
@@ -3891,19 +4037,25 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   d.addEventListener('close',()=>{
    signal.removeEventListener('abort',closeOnAbort)
    if(signal.aborted||authExpired){
-    if(openResult&&!authExpired&&postCloseFallbackToast)toast(postCloseFallbackToast,true)
-    openResult=null;postCloseFallbackToast=''
+    if(!authExpired){
+     if(openResult)fallbackPostClose?.()
+     else postCloseFn?.()
+    }
+    openResult=null;fallbackPostClose=null;postCloseFn=null
     return
    }
    if(openResult){
-    const fn=openResult,fb=postCloseFallbackToast
-    openResult=null;postCloseFallbackToast=''
-    if(!ctx.isStaleView?.())fn()
-    else if(fb)toast(fb,true)
+    const fn=openResult,fb=fallbackPostClose
+    openResult=null;fallbackPostClose=null;postCloseFn=null
+    if(!ctx.isStaleView?.()&&!document.querySelector('dialog[open]'))fn()
+    else fb?.()
     return
    }
    if(doneAction){
     focusAfterTrashBatch(postCloseRetained,postCloseRemoved,ctx)
+    const pc=postCloseFn
+    postCloseFn=null
+    pc?.()
     return
    }
    if(openerEl?.isConnected&&!(openerEl as HTMLButtonElement).disabled){
@@ -3912,6 +4064,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }
    if(!ctx.isStaleView?.())focusAfterListAction()
   },{once:true})
+  confirmBtn.focus({preventScroll:true})
  }
  const confirmTrashPurge=(xs:Entry[])=>{
   if(trashOpInFlight){trashBusyNotice();return}
@@ -4262,7 +4415,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  let focusAfterClose:'check'|'name'|null=null
  let openedInspector=false
  const delNote=trashDeleterPhrase(x)||(trash&&x.deletedBySelf&&x.deletedByName?t('由您本人移入回收站|Moved to trash by you|ご自身でゴミ箱へ移動'):'')
- const locNote=trash&&(x.shareRootId||x.path)?entryLocation(x):''
+ const locNote=trash?entryLocation(x):''
+ const remNote=trash?trashRemainingLabel(x):''
+ const trashPreviewHint=trash?t(x.kind==='folder'?'回收站中的文件夹需要先还原才能打开。|Folders in Trash must be restored before they can be opened.|ゴミ箱内のフォルダは復元してから開けます。':'回收站中的文件需要先还原才能预览。|Items in Trash must be restored before they can be previewed.|ゴミ箱内のファイルは復元してからプレビューできます。'):''
  const sameCur=Boolean(currentFolder?.shareRootId&&x.shareRootId&&currentFolder.shareRootId===x.shareRootId)
  const shOwn=!trash&&isSharedEntry(x)?(x.ownerName||(sameCur?currentFolder?.ownerName:'')):''
  const shPerm=!trash&&isSharedEntry(x)?permLabel(x.permission||'read'):''
@@ -4274,7 +4429,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const shMenuNote=!trash&&isSharedEntry(x)&&typeof x.shareNote==='string'&&x.shareNote.trim()?x.shareNote.trim():''
  const shMenuNoteEl=shMenuNote?(()=>{const p=h('p','shareNoteBox wrap');p.append(h('strong','',t('附言：|Note: |メモ：')),document.createTextNode(shMenuNote));return p})():null
  const unavailMenuEl=isUnavailFile(x)?(()=>{const p=h('p','error snapAlert wrap',t(unavailDetailText));p.role='alert';return p})():null
- const d=modal(detail,h('strong','wrap',x.name),...(unavailMenuEl?[unavailMenuEl]:[]),...(shMenuLine?[h('p','muted wrap',shMenuLine)]:[]),...(shMenuNoteEl?[shMenuNoteEl]:[]),...(locNote?[h('p','muted wrap',t('位置：|Location: |場所：')+locNote)]:[]),...(delNote?[h('p','muted wrap',delNote)]:[]))
+ const d=modal(detail,h('strong','wrap',x.name),...(unavailMenuEl?[unavailMenuEl]:[]),...(shMenuLine?[h('p','muted wrap',shMenuLine)]:[]),...(shMenuNoteEl?[shMenuNoteEl]:[]),...(locNote?[h('p','muted wrap',t('原位置：|Original location: |元の場所：')+locNote)]:[]),...(remNote?[h('p','muted wrap',t('剩余天数：|Days left: |残り日数：')+remNote)]:[]),...(delNote?[h('p','muted wrap',delNote)]:[]),...(trashPreviewHint?[h('p','muted wrap',trashPreviewHint)]:[]))
  d.addEventListener('close',()=>{
   if(openedInspector)return
   if(focusAfterClose){focusEntry(x.id,focusAfterClose,true);return}
@@ -4305,9 +4460,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if((kind==='image'||kind==='video')&&!trash){const thumb=img(content(x,'thumbnail'));thumb.loading='lazy';thumb.onerror=()=>thumb.remove();e.append(thumb)}
  return e
  }
- const cols:Data={size:labels.size,updatedAt:labels.updatedAt,deletedAt:labels.deletedAt,deletedByName:labels.deletedByName,kind:labels.itemType,location:labels.location,createdAt:labels.createdAt,createdByName:labels.createdByName,updatedByName:labels.updatedByName,permission:labels.permission,ownerName:labels.ownerName,sharedAt:labels.sharedAt}
+ const cols:Data={size:labels.size,updatedAt:labels.updatedAt,deletedAt:labels.deletedAt,deletedByName:labels.deletedByName,remainingDays:labels.remainingDays,kind:labels.itemType,location:labels.location,originalLocation:labels.originalLocation,createdAt:labels.createdAt,createdByName:labels.createdByName,updatedByName:labels.updatedByName,permission:labels.permission,ownerName:labels.ownerName,sharedAt:labels.sharedAt}
  const pickableCols=['size','updatedAt','kind','location','createdAt','createdByName','updatedByName','permission']
- const widths:Data={size:85,updatedAt:145,deletedAt:145,deletedByName:140,createdAt:145,createdByName:120,updatedByName:120,location:160,kind:85,permission:85,ownerName:120,sharedAt:145}
+ const widths:Data={size:85,updatedAt:145,deletedAt:145,deletedByName:140,remainingDays:105,createdAt:145,createdByName:120,updatedByName:120,location:160,originalLocation:160,kind:85,permission:85,ownerName:120,sharedAt:145}
  const defaults=['size','updatedAt']
  const storedRaw=state.user?.preferences?.columns
  let chosen:string[]=Array.isArray(storedRaw)?storedRaw.map(String).filter((k,idx,arr)=>pickableCols.includes(k)&&arr.indexOf(k)===idx):defaults.slice()
@@ -4641,12 +4796,14 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const paneFacts:Data={
    itemType:t(kindLabels[category(target)]||category(target)),
    size:target.kind==='file'?(typeof enriched?.size==='number'?enriched.size:target.size):null,
-   location:loc||null,
+   location:!trash&&loc?loc:null,
+   originalLocation:trash&&loc?loc:null,
    createdAt:enriched?.createdAt||target.createdAt||null,
    createdByName:enriched?.createdByName||null,
    updatedAt:enriched?.updatedAt||target.updatedAt||null,
    updatedByName:enriched?.updatedByName||null,
    deletedAt:trash&&target.deletedAt?target.deletedAt:null,
+   remainingDays:trash?(trashRemainingLabel(target)||null):null,
    deletedByName:trash?trashDeleterDetail(target):null,
    permission:permLabel(enriched?.permission||target.permission),
    shareStatus:shareTxt||null,
@@ -4903,7 +5060,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const viewH=area.clientHeight||480
   area.scrollTop=Math.max(0,targetTop-Math.floor(viewH/3))
  }
- const column=(k:string,x:Entry)=>k==='size'?x.kind==='folder'?'—':size(x.size):k==='updatedAt'||k==='deletedAt'?date(x.deletedAt||x.updatedAt):k==='createdAt'?date(x.createdAt):k==='sharedAt'?date(x.sharedAt||x.updatedAt):k==='location'?(resolvedLocation(x)||'—'):k==='createdByName'?(x.createdByName||'—'):k==='updatedByName'?(x.updatedByName||'—'):k==='ownerName'?(x.ownerName||'—'):k==='deletedByName'?(trashDeleterPhrase(x)||(x.deletedBySelf&&x.deletedByName?t('我|Me|自分'):'—')):k==='permission'?permLabel(x.permission):t(kindLabels[category(x)]||category(x))
+ const column=(k:string,x:Entry)=>k==='size'?x.kind==='folder'?'—':size(x.size):k==='updatedAt'||k==='deletedAt'?date(x.deletedAt||x.updatedAt):k==='remainingDays'?(trashRemainingLabel(x)||'—'):k==='createdAt'?date(x.createdAt):k==='sharedAt'?date(x.sharedAt||x.updatedAt):k==='location'||k==='originalLocation'?(resolvedLocation(x)||'—'):k==='createdByName'?(x.createdByName||'—'):k==='updatedByName'?(x.updatedByName||'—'):k==='ownerName'?(x.ownerName||'—'):k==='deletedByName'?(trashDeleterPhrase(x)||(x.deletedBySelf&&x.deletedByName?t('我|Me|自分'):'—')):k==='permission'?permLabel(x.permission):t(kindLabels[category(x)]||category(x))
  const renderCol=(k:string,x:Entry)=>{
   if(k==='deletedByName'){
    const phrase=trashDeleterPhrase(x)
@@ -4919,7 +5076,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   const txt=column(k,x)
   const cell=h('span','desktop muted ellipsis',txt)
-  if((k==='location'||k==='createdByName'||k==='updatedByName'||k==='ownerName')&&txt&&txt!=='—')cell.title=txt
+  if((k==='location'||k==='originalLocation'||k==='remainingDays'||k==='createdByName'||k==='updatedByName'||k==='ownerName')&&txt&&txt!=='—')cell.title=txt
   return cell
  }
  const sharedMarkBadge=(x:Entry)=>{
@@ -5080,10 +5237,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const kindPrefix=x.kind==='folder'?t('文件夹|Folder|フォルダ')+' ':''
   const cb=input('selected','checkbox',isSelected);cb.setAttribute('aria-label',t('选择|Select|選択')+' '+kindPrefix+x.name)
   const cbWrap=wrapCheck(cb)
+  const remText=trash?trashRemainingLabel(x):''
   const caption=page==='shared'
    ?[x.ownerName,permLabel(x.permission),date(x.sharedAt||x.updatedAt)].filter(Boolean).join(' · ')
-   :(x.kind==='file'?size(x.size)+' · ':'')+date(x.deletedAt||x.updatedAt)
-  const loc=search||(trash&&Boolean(x.shareRootId||x.path))?entryLocation(x):''
+   :[x.kind==='file'?size(x.size):'',date(x.deletedAt||x.updatedAt),remText].filter(Boolean).join(' · ')
+  const loc=search||trash?entryLocation(x):''
   const shNote=page==='shared'&&typeof x.shareNote==='string'&&x.shareNote.trim()?x.shareNote.trim():''
   const delPhrase=trashDeleterPhrase(x)
   const shBadge=sharedMarkBadge(x)
@@ -5092,12 +5250,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const name=btn('',()=>{
    if((isSelecting()&&(isMobile()||touchMode))||selectMode){toggleSelection(x,i,'name');return}
    open(x)
-  },'filename');name.title=[x.name,unavailFile?t(unavailLabel):'',loc,shNote?t('附言：|Note: |メモ：')+shNote:'',delPhrase].filter(Boolean).join(' — ')
+  },'filename');name.title=[x.name,unavailFile?t(unavailLabel):'',loc,remText,shNote?t('附言：|Note: |メモ：')+shNote:'',delPhrase].filter(Boolean).join(' — ')
   if(tapPicking){
    name.setAttribute('aria-pressed',isSelected?'true':'false')
-   name.setAttribute('aria-label',kindPrefix+x.name+(unavailFile?' · '+t(unavailLabel):'')+(loc?' · '+loc:'')+(shNote?' · '+t('附言：|Note: |メモ：')+shNote:'')+(delPhrase?' · '+delPhrase:'')+' · '+t(isSelected?'已选中，点按取消选择|Selected, tap to deselect|選択中、タップで解除':'未选中，点按选择|Not selected, tap to select|未選択、タップで選択'))
+   name.setAttribute('aria-label',kindPrefix+x.name+(unavailFile?' · '+t(unavailLabel):'')+(loc?' · '+loc:'')+(remText?' · '+remText:'')+(shNote?' · '+t('附言：|Note: |メモ：')+shNote:'')+(delPhrase?' · '+delPhrase:'')+' · '+t(isSelected?'已选中，点按取消选择|Selected, tap to deselect|選択中、タップで解除':'未选中，点按选择|Not selected, tap to select|未選択、タップで選択'))
   }
-  const pathMeta=loc?h('small','muted ellipsis entryPath',h('span','srOnly',t('位置：|Location: |場所：')),loc):null
+  const pathMeta=loc?h('small',trash&&shown.includes('originalLocation')&&!grid?'muted ellipsis entryPath mobile':'muted ellipsis entryPath',h('span','srOnly',t(trash?'原位置：|Original location: |元の場所：':'位置：|Location: |場所：')),loc):null
   const noteMeta=shNote?h('small','muted ellipsis shareNoteLine',t('附言：|Note: |メモ：')+shNote):null
   const gridDeleter=delPhrase?(()=>{const tag=h('span','sharedMark trashDeleterTag',delPhrase);tag.title=delPhrase;return h('small','trashDeleterGrid',tag)})():null
   const mobDel=delPhrase?h('span','sharedMark trashDeleterMob',delPhrase):null
@@ -5105,7 +5263,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const nameLine=(shBadge||unavailBadge)?h('span','nameLine',h('span','ellipsis',(x.favorite?'★ ':'')+x.name),unavailBadge,shBadge):h('span','ellipsis',(x.favorite?'★ ':'')+x.name)
   const srSelected=isSelected&&!tapPicking?h('span','srOnly',' · '+t('已选中|Selected|選択中')):null
   name.append(nameLine,...(srSelected?[srSelected]:[]),...(pathMeta?[pathMeta]:[]),...(noteMeta?[noteMeta]:[]),...(gridDeleter?[gridDeleter]:[]),mobileMeta)
-  const moreBtn=btn('•••',()=>menu(x,moreBtn),'icon rowAction',detail)
+  const moreBtn=btn('•••',()=>{if(trash){focus=x;anchor=i}menu(x,moreBtn)},'icon rowAction',detail)
   moreBtn.dataset.rowAction='1'
   moreBtn.addEventListener('pointerdown',e=>e.stopPropagation())
   moreBtn.addEventListener('click',e=>e.stopPropagation())
@@ -5361,12 +5519,17 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      row(...resetBtns)
     ))
    }else{
-    const emptyTitle=home&&!items.length?'这里还没有文件|No files yet|ファイルはありません':(search&&!items.length?'未找到匹配的文件|No matching files found|一致するファイルが見つかりませんでした':(page==='favorites'&&!items.length?'还没有收藏|No favorites yet|お気に入りはまだありません':(page==='recent'&&!items.length?'最近没有动过的文件|No recent files|最近使ったファイルはありません':empty)))
-    const emptySub=page==='favorites'&&!items.length
-     ?hint('按 S 或在项目菜单中收藏常用的文件与文件夹。|Press S or use the item menu to favorite frequently used files and folders.|S キーまたは項目メニューからよく使うファイルやフォルダをお気に入りに登録できます。')
-     :(page==='recent'&&!items.length
-      ?hint('30 天内上传、修改或打开的文件会显示在这里。|Files uploaded, modified, or opened in the last 30 days appear here.|過去 30 日間にアップロード・変更・閲覧したファイルがここに表示されます。')
-      :null)
+    const emptyTitle=home&&!items.length?'这里还没有文件|No files yet|ファイルはありません':(search&&!items.length?'未找到匹配的文件|No matching files found|一致するファイルが見つかりませんでした':(trash&&!items.length?'回收站是空的|Trash is empty|ごみ箱は空です':(page==='favorites'&&!items.length?'还没有收藏|No favorites yet|お気に入りはまだありません':(page==='recent'&&!items.length?'最近没有动过的文件|No recent files|最近使ったファイルはありません':empty))))
+    const trashEmptyMsg=trashRetentionDays!==null
+     ?(lang()==='en'?`Deleted items stay here for ${trashRetentionDays} day(s) before being permanently deleted.`:lang()==='ja'?`削除した項目はここに ${trashRetentionDays} 日間保持され、その後自動で完全削除されます。`:`删除的文件会在这里保留 ${trashRetentionDays} 天，到期后自动彻底删除。`)
+     :t('删除的文件会在这里暂存，到期后自动彻底删除。|Deleted items stay here temporarily before being permanently deleted.|削除した項目はここに一時保管され、期限後に自動で完全削除されます。')
+    const emptySub=trash&&!items.length
+     ?h('p','muted',trashEmptyMsg)
+     :(page==='favorites'&&!items.length
+      ?hint('按 S 或在项目菜单中收藏常用的文件与文件夹。|Press S or use the item menu to favorite frequently used files and folders.|S キーまたは項目メニューからよく使うファイルやフォルダをお気に入りに登録できます。')
+      :(page==='recent'&&!items.length
+       ?hint('30 天内上传、修改或打开的文件会显示在这里。|Files uploaded, modified, or opened in the last 30 days appear here.|過去 30 日間にアップロード・変更・閲覧したファイルがここに表示されます。')
+       :null))
     const emptyNewBtn:HTMLButtonElement=btn(newFolder,()=>create(parent,emptyNewBtn,makeMutCtx()),'outline')
     const emptyUploadBtn:HTMLButtonElement=btn('上传文件|Upload files|アップロード',()=>pickFiles(parent,currentUploadTargetLabel(),{signal,blocked:isReadOnlyDir,opener:emptyUploadBtn}),'primary')
     table.replaceChildren(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(emptyTitle),emptySub,home&&!items.length&&(isReadOnlyDir()?hint(readOnlyDirText):row(emptyUploadBtn,emptyNewBtn))))
@@ -5619,7 +5782,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  table.className='table'+(grid?' grid':'')+(selecting?' selecting':'')
  let room=(area.clientWidth||760)-345
- const shown=(home?chosen:page==='shared'?['ownerName','permission','sharedAt']:trash?['deletedByName','deletedAt','size']:defaults).filter(k=>(room-=widths[k])>=0)
+ const trashCols=items.some(y=>Boolean(y.deletedByOther))?['originalLocation','deletedAt','deletedByName','remainingDays','size']:['originalLocation','deletedAt','remainingDays','size']
+ const shown=(home?chosen:page==='shared'?['ownerName','permission','sharedAt']:trash?trashCols:defaults).filter(k=>(room-=widths[k])>=0)
  table.style.setProperty('--cols',shown.map(k=>widths[k]+'px').join(' ')||'')
  table.style.setProperty('--layout',['32px','48px','minmax(105px,1fr)',...shown.map(k=>widths[k]+'px'),'44px'].join(' '))
  const heading=visible.length&&!grid?(()=>{
@@ -5781,8 +5945,16 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     readonlyBanner.replaceChildren(h('span','wrap',msg),row(btn(backToFolderLabel,()=>go('files/'+id(parent)),'outline'),btn('全部回收站|All trash|すべてのゴミ箱',()=>go('trash'),'outline')))
    }
    readonlyBanner.hidden=false
-  }else if(trash&&!parent&&nextItems.some(y=>Boolean(y.shareRootId)||(y.permission&&y.permission!=='owner'))){
-   readonlyBanner.replaceChildren(h('span','wrap',t('包含您在他人可写共享文件夹中删除的项目：您可直接还原这些项目至原位置，但不能彻底删除或清空它们。|Includes items you deleted in others’ writable shared folders: you can restore them, but cannot delete them forever or empty them from trash.|他人の書き込み可能な共有フォルダ内で自分が削除した項目が含まれています。復元は可能ですが、完全削除やゴミ箱を空にする操作の対象外です。')))
+  }else if(trash&&!parent){
+   const l=lang()
+   const retentionText=trashRetentionDays!==null
+    ?(l==='en'?`Items in Trash are permanently deleted automatically after ${trashRetentionDays} day(s) and still count toward your storage quota.`:l==='ja'?`ごみ箱内の項目は ${trashRetentionDays} 日後に自動で完全削除されます。削除されるまで容量に計上されます。`:`回收站中的文件会在 ${trashRetentionDays} 天后自动彻底删除，仍计入您的空间。`)
+    :t('回收站中的文件会在保留期满后自动彻底删除，仍计入您的空间。|Items in Trash are permanently deleted automatically when the retention period ends and still count toward your storage quota.|ごみ箱内の項目は保持期間の満了後に自動で完全削除されます。削除されるまで容量に計上されます。')
+   const hasSharedTrashItems=nextItems.some(y=>Boolean(y.shareRootId)||(y.permission&&y.permission!=='owner'))
+   const sharedMixText=hasSharedTrashItems
+    ?t('包含您在他人可写共享文件夹中删除的项目：您可直接还原这些项目至原位置，但不能彻底删除或清空它们。|Includes items you deleted in others’ writable shared folders: you can restore them, but cannot delete them forever or empty them from trash.|他人の書き込み可能な共有フォルダ内で自分が削除した項目が含まれています。復元は可能ですが、完全削除やゴミ箱を空にする操作の対象外です。')
+    :''
+   readonlyBanner.replaceChildren(h('span','wrap',sharedMixText?retentionText+' '+sharedMixText:retentionText))
    readonlyBanner.hidden=false
   }else if(home&&currentFolder?.shareRootId){
    const own=currentFolder.ownerName||''
@@ -6489,13 +6661,23 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     }
    }
    if(wantFocus){
-    const matched=visible.find(y=>y.id===wantFocus)
+    const matchedIdx=visible.findIndex(y=>y.id===wantFocus)
+    const matched=matchedIdx>=0?visible[matchedIdx]:undefined
     if(matched){
-     focus=matched
-     if(!matchMedia('(min-width:1280px)').matches){
+     focus=matched;anchor=matchedIdx
+     scrollIntoViewFn?.(matchedIdx)
+     if(trash){
+      draw()
+      queueMicrotask(()=>{
+       if(signal.aborted||gen!==listGen)return
+       focusEntry(matched.id,'name',true)
+       entryRow(matched.id)?.scrollIntoView({block:'nearest'})
+      })
+     }else if(!matchMedia('(min-width:1280px)').matches){
       openInspector(null,true)
       queueMicrotask(()=>{
        if(signal.aborted||gen!==listGen)return
+       renderRowsFn?.(true)
        entryRow(matched.id)?.scrollIntoView({block:'nearest'})
       })
      }else{
@@ -6523,6 +6705,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      })
     }else if(home&&!filter.value.trim()&&!type.value){
      toast(t('未能定位到目标文件，可能已被移动或删除。|Could not locate the target file; it may have been moved or removed.|対象ファイルが見つかりませんでした。移動または削除された可能性があります。'))
+    }else if(trash&&!filter.value.trim()&&!type.value){
+     toast(t('未能定位到目标项目，可能已被还原或移除。|Could not locate the target item; it may have already been restored or removed.|対象項目が見つかりませんでした。すでに復元または削除された可能性があります。'))
     }
    }
    const appliedCursor=isCursorId(r.changeCursor)?String(r.changeCursor):''
@@ -7170,6 +7354,21 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   drainPendingIfReady(Boolean(req.immediate))
  }
  void fetchFiles()
+ if(trash){
+  void api<Data>('/pages/privacy','GET',undefined,signal).then(p=>{
+   if(signal.aborted)return
+   const rawDays=Number(p?.retention?.trashDays)
+   if(Number.isInteger(rawDays)&&rawDays>=1&&rawDays<=365&&trashRetentionDays!==rawDays){
+    trashRetentionDays=rawDays
+    if(mountedOnce){
+     preserveTableFocus(()=>{
+      syncFolderChrome(items)
+      draw()
+     })
+    }
+   }
+  }).catch(()=>{})
+ }
  table.addEventListener('click',e=>{
   if(suppressOpenAfterExitUntil){
    if(Date.now()>=suppressOpenAfterExitUntil){
