@@ -941,7 +941,14 @@ func (c *request) files(p []string) any {
 			}
 			after = v
 		}
+		// Pin visibleChangeStats and the delta rows query to a single REPEATABLE READ, READ ONLY
+		// snapshot so concurrent 30-day retention pruning (cleanExpiredChanges), new writes, or
+		// share revocations committing between the two reads can never omit changes while advancing
+		// cursor with resync=false.
+		c.rows("COMMIT")
+		c.rows("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 		latestVisible, globalMin, globalMax := c.db.visibleChangeStats(c.uid)
+		runChangesAfterStatsHook(c.uid, after)
 		if changeCursorNeedsResync(after, globalMin, globalMax) {
 			latestStr := strconv.FormatInt(latestVisible, 10)
 			return M{

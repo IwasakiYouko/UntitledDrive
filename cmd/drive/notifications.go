@@ -703,15 +703,43 @@ func (d *db) latestVisibleChangeID(uid string) int64 {
 	return 0
 }
 
+var (
+	changesAfterStatsHookMu sync.RWMutex
+	changesAfterStatsHook   func(uid string, after int64)
+)
+
+func runChangesAfterStatsHook(uid string, after int64) {
+	changesAfterStatsHookMu.RLock()
+	fn := changesAfterStatsHook
+	changesAfterStatsHookMu.RUnlock()
+	if fn != nil {
+		fn(uid, after)
+	}
+}
+
 // visibleChangeStats returns the user's highest visible change_log cursor together with the
 // global min/max change IDs used solely to detect 30-day retention pruning or snapshot rollbacks.
+// Reading all three values in a single statement guarantees a consistent MVCC snapshot even under
+// READ COMMITTED (e.g. authenticateNotifStream after subscriber registration).
 func (d *db) visibleChangeStats(uid string) (latestVisible, globalMin, globalMax int64) {
-	bounds := d.one(`select coalesce(min(id),0) min_id, coalesce(max(id),0) max_id from changes`)
-	if bounds != nil {
-		globalMin = bounds.n("min_id")
-		globalMax = bounds.n("max_id")
+	m := d.one(`select
+		coalesce((select min(id) from changes),0) min_id,
+		coalesce((select max(id) from changes),0) max_id,
+		coalesce((
+			select max(ch.id)
+			from changes ch
+			where ch.owner=$1
+			   or (ch.file<>'' and exists(
+				select 1 from tree t
+				join shares s on s.file=any(t.ids) and s.uid=$1
+				join users o on o.id=t.owner and o.status='active'
+				where t.id=ch.file and t.owner=ch.owner
+			   ))
+		),0) latest_id`, uid)
+	if m != nil {
+		return m.n("latest_id"), m.n("min_id"), m.n("max_id")
 	}
-	return d.latestVisibleChangeID(uid), globalMin, globalMax
+	return 0, 0, 0
 }
 
 func changeCursorNeedsResync(after, globalMin, globalMax int64) bool {

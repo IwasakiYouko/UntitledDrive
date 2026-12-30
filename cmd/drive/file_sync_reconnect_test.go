@@ -319,3 +319,296 @@ func TestFileListCursorHandoffAndReconnectCatchUp(t *testing.T) {
 		t.Fatalf("expected 0 held slots after SSE cleanup, got %d", len(slots))
 	}
 }
+
+func TestChangesConcurrentRetentionCleanupSnapshotConsistency(t *testing.T) {
+	rateLock.Lock()
+	rates = map[string][]time.Time{}
+	rateLock.Unlock()
+	_, d := setupSharedDriveFixture(t)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	cookieA := seedUserSession(d, "prune-a", "user", 64<<20)
+	cookieB := seedUserSession(d, "prune-b", "user", 64<<20)
+	d.rows("update users set email='prune-a@example.test',verified=true where id='prune-a'")
+	d.rows("update users set email='prune-b@example.test',verified=true where id='prune-b'")
+
+	uploadText := func(t *testing.T, cookie, name, body string) string {
+		t.Helper()
+		bodyBuf, ct := multipartBody(t, "", name, []byte(body))
+		rec := callDrive("POST", "/api/v1/files", cookie, bodyBuf, map[string]string{"Content-Type": ct})
+		if rec.Code != 200 {
+			t.Fatalf("upload %q expected 200, got %d %s", name, rec.Code, rec.Body.String())
+		}
+		return decodeJSON(t, rec).s("id")
+	}
+
+	// Mirror worker() in storage.go: separate connection + advisory lock + cleanExpiredChanges + COMMIT.
+	runConcurrentCleanup := func() {
+		cd := connect()
+		defer cd.close()
+		cd.rows("BEGIN")
+		cd.rows("select pg_advisory_xact_lock(915277)")
+		cd.cleanExpiredChanges()
+		cd.rows("COMMIT")
+	}
+
+	// Deterministically pause GET /changes?after=<wantAfter> for wantUID right after visibleChangeStats,
+	// commit cleanExpiredChanges() on a concurrent PG connection, verify the expired rows are gone from
+	// live DB snapshots, and then resume the in-flight GET /changes rows query.
+	runInterleavedChanges := func(t *testing.T, cookie, wantUID string, wantAfter int64, verifyDeleted func()) M {
+		t.Helper()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var enterOnce, releaseOnce sync.Once
+		unlock := func() { releaseOnce.Do(func() { close(release) }) }
+		defer unlock()
+
+		changesAfterStatsHookMu.Lock()
+		changesAfterStatsHook = func(uid string, after int64) {
+			if uid != wantUID || after != wantAfter {
+				return
+			}
+			hit := false
+			enterOnce.Do(func() {
+				hit = true
+				close(entered)
+			})
+			if hit {
+				<-release
+			}
+		}
+		changesAfterStatsHookMu.Unlock()
+		defer func() {
+			changesAfterStatsHookMu.Lock()
+			changesAfterStatsHook = nil
+			changesAfterStatsHookMu.Unlock()
+		}()
+
+		resCh := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			var rec *httptest.ResponseRecorder
+			defer func() { resCh <- rec }()
+			rec = callDrive("GET", fmt.Sprintf("/api/v1/changes?after=%d", wantAfter), cookie, nil, nil)
+		}()
+		waited := false
+		defer func() {
+			unlock()
+			if !waited {
+				select {
+				case <-resCh:
+				case <-time.After(3 * time.Second):
+				}
+			}
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			unlock()
+			<-resCh
+			waited = true
+			t.Fatalf("timed out waiting for GET /changes after-stats hook (uid=%s after=%d)", wantUID, wantAfter)
+		}
+
+		runConcurrentCleanup()
+		verifyDeleted()
+		unlock()
+
+		var rec *httptest.ResponseRecorder
+		select {
+		case rec = <-resCh:
+			waited = true
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for interleaved GET /changes completion (uid=%s after=%d)", wantUID, wantAfter)
+		}
+		if rec == nil || rec.Code != 200 {
+			code := 0
+			body := ""
+			if rec != nil {
+				code = rec.Code
+				body = rec.Body.String()
+			}
+			t.Fatalf("interleaved GET /changes expected 200, got %d %s", code, body)
+		}
+		return decodeJSON(t, rec)
+	}
+
+	t.Run("all_pruned_no_silent_cursor_advance", func(t *testing.T) {
+		d.rows("delete from changes")
+		fid := uploadText(t, cookieA, "stale-a1.txt", "v1")
+		if r := callDrive("PATCH", "/api/v1/files/"+fid, cookieA, strings.NewReader(`{"name":"stale-a1-renamed.txt"}`), jsonHdr); r.Code != 200 {
+			t.Fatalf("rename expected 200, got %d %s", r.Code, r.Body.String())
+		}
+		rows := d.rows("select id from changes where owner='prune-a' order by id")
+		if len(rows) != 2 {
+			t.Fatalf("expected 2 changes for prune-a, got %d", len(rows))
+		}
+		c1, c2 := rows[0].n("id"), rows[1].n("id")
+		d.rows("update changes set created=now()-interval '31 days' where id in ($1,$2)", c1, c2)
+
+		resp := runInterleavedChanges(t, cookieA, "prune-a", c1, func() {
+			if n := d.one("select count(*) n from changes").n("n"); n != 0 {
+				t.Fatalf("expected concurrent cleanup to prune all expired rows, still have %d", n)
+			}
+		})
+		items := resp["items"].([]any)
+		if resp.b("resync") || resp.b("hasMore") || len(items) != 1 {
+			t.Fatalf("expected consistent pre-cleanup snapshot with 1 unseen item (id=%d), got %v", c2, resp)
+		}
+		it0 := M(items[0].(map[string]any))
+		if it0.s("id") != strconv.FormatInt(c2, 10) || it0.s("action") != "edit" {
+			t.Fatalf("expected unseen rename change id=%d action=edit, got %v", c2, it0)
+		}
+		if resp.s("cursor") != strconv.FormatInt(c2, 10) || resp.s("latest") != strconv.FormatInt(c2, 10) {
+			t.Fatalf("expected cursor=%d latest=%d, got %v", c2, c2, resp)
+		}
+
+		// Subsequent request after cleanup committed must detect pruned empty log and require resync.
+		afterRec := callDrive("GET", fmt.Sprintf("/api/v1/changes?after=%d", c1), cookieA, nil, nil)
+		if afterRec.Code != 200 {
+			t.Fatalf("post-cleanup GET /changes expected 200, got %d %s", afterRec.Code, afterRec.Body.String())
+		}
+		afterResp := decodeJSON(t, afterRec)
+		if !afterResp.b("resync") || afterResp.b("hasMore") || len(afterResp["items"].([]any)) != 0 || afterResp.s("cursor") != "0" || afterResp.s("latest") != "0" {
+			t.Fatalf("post-cleanup expired cursor expected resync=true items=[] cursor=0 latest=0, got %v", afterResp)
+		}
+	})
+
+	t.Run("partial_pruned_other_user_fresh_isolated", func(t *testing.T) {
+		d.rows("delete from changes")
+		fid := uploadText(t, cookieA, "stale-a2.txt", "v1")
+		if r := callDrive("PATCH", "/api/v1/files/"+fid, cookieA, strings.NewReader(`{"name":"stale-a2-renamed.txt"}`), jsonHdr); r.Code != 200 {
+			t.Fatalf("rename expected 200, got %d %s", r.Code, r.Body.String())
+		}
+		_ = uploadText(t, cookieB, "fresh-b-private.txt", "secret-b")
+
+		rowsA := d.rows("select id from changes where owner='prune-a' order by id")
+		rowsB := d.rows("select id from changes where owner='prune-b' order by id")
+		if len(rowsA) != 2 || len(rowsB) != 1 {
+			t.Fatalf("expected 2 changes for A and 1 for B, got A=%d B=%d", len(rowsA), len(rowsB))
+		}
+		c1, c2, cB := rowsA[0].n("id"), rowsA[1].n("id"), rowsB[0].n("id")
+		d.rows("update changes set created=now()-interval '31 days' where id in ($1,$2)", c1, c2)
+
+		resp := runInterleavedChanges(t, cookieA, "prune-a", c1, func() {
+			if n := d.one("select count(*) n from changes where id in ($1,$2)", c1, c2).n("n"); n != 0 {
+				t.Fatalf("expected A expired rows (%d,%d) pruned, still have %d", c1, c2, n)
+			}
+			if minID := d.one("select coalesce(min(id),0) id from changes").n("id"); minID != cB {
+				t.Fatalf("expected remaining global min(id)=%d (B fresh row), got %d", cB, minID)
+			}
+		})
+		items := resp["items"].([]any)
+		if resp.b("resync") || resp.b("hasMore") || len(items) != 1 {
+			t.Fatalf("expected consistent pre-cleanup snapshot with 1 unseen item for A (id=%d), got %v", c2, resp)
+		}
+		if gotID := M(items[0].(map[string]any)).s("id"); gotID != strconv.FormatInt(c2, 10) {
+			t.Fatalf("expected A item id=%d without leaking B id=%d, got %q", c2, cB, gotID)
+		}
+		if resp.s("cursor") != strconv.FormatInt(c2, 10) || resp.s("latest") != strconv.FormatInt(c2, 10) {
+			t.Fatalf("expected cursor=%d latest=%d (never B=%d), got %v", c2, c2, cB, resp)
+		}
+
+		// Follow-up request after cleanup committed must see c1 < globalMin(cB) -> resync=true without leaking cB.
+		afterRec := callDrive("GET", fmt.Sprintf("/api/v1/changes?after=%d", c1), cookieA, nil, nil)
+		if afterRec.Code != 200 {
+			t.Fatalf("post-cleanup GET /changes expected 200, got %d %s", afterRec.Code, afterRec.Body.String())
+		}
+		afterResp := decodeJSON(t, afterRec)
+		if !afterResp.b("resync") || afterResp.b("hasMore") || len(afterResp["items"].([]any)) != 0 || afterResp.s("cursor") != "0" || afterResp.s("latest") != "0" {
+			t.Fatalf("post-cleanup expired cursor expected resync=true cursor=0 latest=0, got %v", afterResp)
+		}
+	})
+
+	t.Run("partial_pruned_same_user_fresh_no_gap", func(t *testing.T) {
+		d.rows("delete from changes")
+		fid := uploadText(t, cookieA, "stale-a3.txt", "v1")
+		if r := callDrive("PATCH", "/api/v1/files/"+fid, cookieA, strings.NewReader(`{"name":"stale-a3-renamed.txt"}`), jsonHdr); r.Code != 200 {
+			t.Fatalf("rename expected 200, got %d %s", r.Code, r.Body.String())
+		}
+		if r := callDrive("DELETE", "/api/v1/files/"+fid, cookieA, nil, nil); r.Code != 204 {
+			t.Fatalf("delete expected 204, got %d %s", r.Code, r.Body.String())
+		}
+		rows := d.rows("select id from changes where owner='prune-a' order by id")
+		if len(rows) != 3 {
+			t.Fatalf("expected 3 changes for prune-a, got %d", len(rows))
+		}
+		c1, c2, c3 := rows[0].n("id"), rows[1].n("id"), rows[2].n("id")
+		d.rows("update changes set created=now()-interval '31 days' where id in ($1,$2)", c1, c2)
+
+		resp := runInterleavedChanges(t, cookieA, "prune-a", c1, func() {
+			if n := d.one("select count(*) n from changes where id in ($1,$2)", c1, c2).n("n"); n != 0 {
+				t.Fatalf("expected expired rows (%d,%d) pruned, still have %d", c1, c2, n)
+			}
+			if n := d.one("select count(*) n from changes where id=$1", c3).n("n"); n != 1 {
+				t.Fatalf("expected fresh row %d to remain, got count=%d", c3, n)
+			}
+		})
+		items := resp["items"].([]any)
+		if resp.b("resync") || resp.b("hasMore") || len(items) != 2 {
+			t.Fatalf("expected both c2(%d) and c3(%d) without gap, got %v", c2, c3, resp)
+		}
+		if M(items[0].(map[string]any)).s("id") != strconv.FormatInt(c2, 10) || M(items[1].(map[string]any)).s("id") != strconv.FormatInt(c3, 10) {
+			t.Fatalf("expected ordered items [%d, %d], got %v", c2, c3, items)
+		}
+		if resp.s("cursor") != strconv.FormatInt(c3, 10) || resp.s("latest") != strconv.FormatInt(c3, 10) {
+			t.Fatalf("expected cursor=%d latest=%d, got %v", c3, c3, resp)
+		}
+
+		afterRec := callDrive("GET", fmt.Sprintf("/api/v1/changes?after=%d", c1), cookieA, nil, nil)
+		if afterRec.Code != 200 {
+			t.Fatalf("post-cleanup GET /changes expected 200, got %d %s", afterRec.Code, afterRec.Body.String())
+		}
+		afterResp := decodeJSON(t, afterRec)
+		if !afterResp.b("resync") || afterResp.b("hasMore") || len(afterResp["items"].([]any)) != 0 || afterResp.s("cursor") != strconv.FormatInt(c3, 10) || afterResp.s("latest") != strconv.FormatInt(c3, 10) {
+			t.Fatalf("post-cleanup expired cursor expected resync=true cursor=%d latest=%d, got %v", c3, c3, afterResp)
+		}
+	})
+
+	t.Run("paginated_over_500_pruned_mid_request", func(t *testing.T) {
+		d.rows("delete from changes")
+		d.rows("insert into changes(owner,file,actor,action,created) select 'prune-a','pfile','prune-a','edit',now()-interval '31 days' from generate_series(1,502)")
+		d.rows("insert into changes(owner,file,actor,action) values('prune-a','pfile','prune-a','edit')")
+		rows := d.rows("select id from changes where owner='prune-a' order by id")
+		if len(rows) != 503 {
+			t.Fatalf("expected 503 seeded changes, got %d", len(rows))
+		}
+		cBase := rows[0].n("id")
+		cFirstDelta := rows[1].n("id")
+		cPage1Last := rows[500].n("id")
+		cFresh := rows[502].n("id")
+
+		page1 := runInterleavedChanges(t, cookieA, "prune-a", cBase, func() {
+			if n := d.one("select count(*) n from changes").n("n"); n != 1 {
+				t.Fatalf("expected only fresh row %d to remain after cleanup, got count=%d", cFresh, n)
+			}
+			if minID := d.one("select min(id) id from changes").n("id"); minID != cFresh {
+				t.Fatalf("expected global min(id)=%d after cleanup, got %d", cFresh, minID)
+			}
+		})
+		p1Items := page1["items"].([]any)
+		if page1.b("resync") || !page1.b("hasMore") || len(p1Items) != 500 {
+			t.Fatalf("page 1 expected resync=false hasMore=true len=500, got resync=%v hasMore=%v len=%d", page1.b("resync"), page1.b("hasMore"), len(p1Items))
+		}
+		if M(p1Items[0].(map[string]any)).s("id") != strconv.FormatInt(cFirstDelta, 10) || M(p1Items[499].(map[string]any)).s("id") != strconv.FormatInt(cPage1Last, 10) {
+			t.Fatalf("page 1 expected id range [%d..%d], got [%s..%s]", cFirstDelta, cPage1Last, M(p1Items[0].(map[string]any)).s("id"), M(p1Items[499].(map[string]any)).s("id"))
+		}
+		if page1.s("cursor") != strconv.FormatInt(cPage1Last, 10) || page1.s("latest") != strconv.FormatInt(cFresh, 10) {
+			t.Fatalf("page 1 expected cursor=%d latest=%d, got cursor=%q latest=%q", cPage1Last, cFresh, page1.s("cursor"), page1.s("latest"))
+		}
+
+		// Page 2 using page 1's cursor now sees post-cleanup snapshot (cPage1Last < globalMin=cFresh) -> resync=true.
+		page2Rec := callDrive("GET", fmt.Sprintf("/api/v1/changes?after=%d", cPage1Last), cookieA, nil, nil)
+		if page2Rec.Code != 200 {
+			t.Fatalf("page 2 GET /changes expected 200, got %d %s", page2Rec.Code, page2Rec.Body.String())
+		}
+		page2 := decodeJSON(t, page2Rec)
+		if !page2.b("resync") || page2.b("hasMore") || len(page2["items"].([]any)) != 0 || page2.s("cursor") != strconv.FormatInt(cFresh, 10) || page2.s("latest") != strconv.FormatInt(cFresh, 10) {
+			t.Fatalf("page 2 expected resync=true hasMore=false items=[] cursor=%d latest=%d, got %v", cFresh, cFresh, page2)
+		}
+	})
+
+	if len(slots) != 0 {
+		t.Fatalf("expected 0 held slots after concurrent cleanup regression, got %d", len(slots))
+	}
+}
