@@ -234,8 +234,65 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  rememberEl.addEventListener('change',()=>saveDraft({remember:rememberEl.checked}))
  box.append(title(login),topErrorForm(login,async v=>finish(await verified('login','/login',v)),field(labels.username,user,true),loginPwField,field('记住我|Remember me|ログイン状態を保持する',rememberEl)),row(state.site.emailReset&&link(forgot,'forgot'),!localOnly&&state.site.emailLogin&&link(otp,'code'),state.site.registration&&link(reg,'register')))
  if(!localOnly){
-  const providerBox=renderProviderButtons(Array.isArray(state.site.providers)?state.site.providers:[],{action:'login',onPick:p=>oauth(p),inWeChat:/micromessenger/i.test(navigator.userAgent),signal})
-  if(providerBox)box.append(providerBox)
+  const providerHost=div()
+  let provRefreshSeq=0
+  let provRefreshCtrl:AbortController|null=null
+  signal?.addEventListener('abort',()=>{provRefreshSeq++;provRefreshCtrl?.abort();provRefreshCtrl=null},{once:true})
+  const focusPasswordForm=()=>{
+   if(user.isConnected&&!user.value.trim())user.focus({preventScroll:true})
+   else if(loginPwEl?.isConnected)loginPwEl.focus({preventScroll:true})
+   else if(user.isConnected)user.focus({preventScroll:true})
+  }
+  const renderLoginProviders=(noticeText='',noticeWarn=false):void=>{
+   const list=Array.isArray(state.site.providers)?state.site.providers:[]
+   const kids:Child[]=[]
+   if(noticeText){
+    const note=h('p',noticeWarn?'error wrap':'envNotice wrap',noticeText)
+    note.setAttribute('role',noticeWarn?'alert':'status')
+    kids.push(note)
+   }
+   const providerBox=renderProviderButtons(list,{
+    action:'login',
+    onPick:p=>oauth(p),
+    onFallback:focusPasswordForm,
+    onRefreshProviders:async(failedPid,failedLabel)=>{
+     if(signal?.aborted)return
+     const mySeq=++provRefreshSeq
+     provRefreshCtrl?.abort()
+     const ctrl=new AbortController()
+     provRefreshCtrl=ctrl
+     try{
+      const freshSite=await api('/site','GET',undefined,ctrl.signal)
+      if(signal?.aborted||ctrl.signal.aborted||mySeq!==provRefreshSeq)return
+      state.site=freshSite
+      const nextList=Array.isArray(freshSite?.providers)?freshSite.providers:[]
+      const stillAvailable=nextList.some((p:Data)=>p&&p.enabled!==false&&String(p.id||p)===failedPid)
+      renderLoginProviders(
+       stillAvailable
+        ?t('已刷新可用登录方式；若仍无法继续，请改用账号密码或其他可用方式登录。|Sign-in options refreshed. If the issue continues, use your password or another available method.|利用可能なログイン方法を更新しました。続行できない場合はパスワードまたは他の方法をご利用ください。')
+        :`${t('已更新可用登录方式：|Sign-in options updated: |利用可能なログイン方法を更新しました：')}「${failedLabel}」${t('当前已不可用，请改用账号密码或其他可用方式登录。| is no longer available. Please sign in with your password or another available method.| は現在利用できません。パスワードまたは他の利用可能な方法でログインしてください。')}`
+      )
+      const nextFocus=providerHost.querySelector<HTMLButtonElement>('button.providerBtn:not(:disabled)')
+      if(nextFocus?.isConnected)nextFocus.focus({preventScroll:true})
+      else focusPasswordForm()
+     }catch(e){
+      if(signal?.aborted||ctrl.signal.aborted||mySeq!==provRefreshSeq)return
+      renderLoginProviders(`${t('刷新可用登录方式失败（请检查网络连接）：|Failed to refresh sign-in options (check your connection): |ログイン方法の更新に失敗しました（接続を確認してください）：')}${message(e)}`,true)
+      const nextFocus=providerHost.querySelector<HTMLButtonElement>('button.providerBtn:not(:disabled)')
+      if(nextFocus?.isConnected)nextFocus.focus({preventScroll:true})
+      else focusPasswordForm()
+     }finally{
+      if(provRefreshCtrl===ctrl)provRefreshCtrl=null
+     }
+    },
+    inWeChat:/micromessenger/i.test(navigator.userAgent),
+    signal
+   })
+   if(providerBox)kids.push(providerBox)
+   providerHost.replaceChildren(...kids.filter((k):k is Node|string=>!!k))
+  }
+  renderLoginProviders()
+  box.append(providerHost)
  }
  }else if(page==='invite'&&!token){
  const invHeading=title('邀请无效或已过期|Invitation invalid or expired|招待リンクが無効または期限切れです')
@@ -614,28 +671,82 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   const headingEl=title(name)
   const kids:Child[]=[headingEl,authForm]
   if(register){
-   const availProviders=Array.isArray(state.site.providers)?state.site.providers:[]
-   const inWeChat=/micromessenger/i.test(navigator.userAgent)
-   if(token&&availProviders.length){
-    const provBox=renderProviderButtons(availProviders,{
-     action:'invite',
-     divider:'或使用以下方式接受邀请|Or accept invite with|または外部アカウントで招待を受ける',
-     onPick:p=>oauth(p,false,token),
-     inWeChat,
-     signal
-    })
-    if(provBox)kids.push(provBox,hint('已有本站账号请先登录，再到个人设置中绑定快捷登录，避免创建重复账号。|Already have an account on this site? Sign in first and link it in Settings to avoid creating a duplicate account.|すでにアカウントをお持ちの方は先にログインし、設定から連携してください（重複アカウント防止）。'))
-   }else if(!token&&state.site.registration&&state.site.oauthAutoRegister&&availProviders.length){
-    const regProviders=availProviders.filter((p:Data)=>p&&p.allowRegister!==false)
-    const provBox=regProviders.length?renderProviderButtons(regProviders,{
-     action:'register',
-     divider:'或使用以下方式注册新账号|Or create an account with|または外部アカウントで新規登録',
-     onPick:p=>oauth(p,false),
-     inWeChat,
-     signal
-    }):null
-    if(provBox)kids.push(provBox,hint('第三方首次登录将进入欢迎确认页并创建全新普通用户账号（绝不自动合并已有账号，不导入第三方头像）。已有账号请先使用本地账号登录再绑定。|First-time third-party sign-in opens a welcome screen to create a new standard account (never auto-merged with existing accounts; no third-party avatar imported). If you already have an account, sign in locally first.|初回の外部ログインでは歓迎確認画面から新規一般アカウントを作成します（既存アカウントの自動統合・外部アバター取込なし）。既存アカウントをお持ちの方は先にローカルログインしてください。'))
+   const providerHost=div()
+   let provRefreshSeq=0
+   let provRefreshCtrl:AbortController|null=null
+   signal?.addEventListener('abort',()=>{provRefreshSeq++;provRefreshCtrl?.abort();provRefreshCtrl=null},{once:true})
+   const focusLocalForm=()=>{
+    if(user.isConnected)user.focus({preventScroll:true})
+    else if(email.isConnected)email.focus({preventScroll:true})
    }
+   const renderRegProviders=(noticeText='',noticeWarn=false):void=>{
+    const availProviders=Array.isArray(state.site.providers)?state.site.providers:[]
+    const inWeChat=/micromessenger/i.test(navigator.userAgent)
+    const pKids:Child[]=[]
+    if(noticeText){
+     const note=h('p',noticeWarn?'error wrap':'envNotice wrap',noticeText)
+     note.setAttribute('role',noticeWarn?'alert':'status')
+     pKids.push(note)
+    }
+    const refreshOpts=async(failedPid:string,failedLabel:string)=>{
+     if(signal?.aborted)return
+     const mySeq=++provRefreshSeq
+     provRefreshCtrl?.abort()
+     const ctrl=new AbortController()
+     provRefreshCtrl=ctrl
+     try{
+      const freshSite=await api('/site','GET',undefined,ctrl.signal)
+      if(signal?.aborted||ctrl.signal.aborted||mySeq!==provRefreshSeq)return
+      state.site=freshSite
+      const nextRaw=Array.isArray(freshSite?.providers)?freshSite.providers:[]
+      const nextVisible=token?nextRaw:(freshSite?.registration&&freshSite?.oauthAutoRegister?nextRaw.filter((p:Data)=>p&&p.allowRegister!==false):[])
+      const stillAvailable=nextVisible.some((p:Data)=>p&&p.enabled!==false&&String(p.id||p)===failedPid)
+      renderRegProviders(
+       stillAvailable
+        ?t('已刷新可用方式；若仍无法继续，请使用上方本地注册表单。|Options refreshed. If the issue continues, use the registration form above.|利用可能な方式を更新しました。続行できない場合は上の登録フォームをご利用ください。')
+        :`${t('已更新可用方式：|Options updated: |利用可能な方式を更新しました：')}「${failedLabel}」${t('当前已不可用，请使用上方本地注册表单或其他可用方式。| is no longer available. Use the registration form above or another available option.| は現在利用できません。上の登録フォームまたは他の方式をご利用ください。')}`
+      )
+      const nextFocus=providerHost.querySelector<HTMLButtonElement>('button.providerBtn:not(:disabled)')
+      if(nextFocus?.isConnected)nextFocus.focus({preventScroll:true})
+      else focusLocalForm()
+     }catch(e){
+      if(signal?.aborted||ctrl.signal.aborted||mySeq!==provRefreshSeq)return
+      renderRegProviders(`${t('刷新可用方式失败（请检查网络连接）：|Failed to refresh options (check your connection): |方式の更新に失敗しました（接続を確認してください）：')}${message(e)}`,true)
+      const nextFocus=providerHost.querySelector<HTMLButtonElement>('button.providerBtn:not(:disabled)')
+      if(nextFocus?.isConnected)nextFocus.focus({preventScroll:true})
+      else focusLocalForm()
+     }finally{
+      if(provRefreshCtrl===ctrl)provRefreshCtrl=null
+     }
+    }
+    if(token&&availProviders.length){
+     const provBox=renderProviderButtons(availProviders,{
+      action:'invite',
+      divider:'或使用以下方式接受邀请|Or accept invite with|または外部アカウントで招待を受ける',
+      onPick:p=>oauth(p,false,token),
+      onFallback:focusLocalForm,
+      onRefreshProviders:refreshOpts,
+      inWeChat,
+      signal
+     })
+     if(provBox)pKids.push(provBox,hint('已有本站账号请先登录，再到个人设置中绑定快捷登录，避免创建重复账号。|Already have an account on this site? Sign in first and link it in Settings to avoid creating a duplicate account.|すでにアカウントをお持ちの方は先にログインし、設定から連携してください（重複アカウント防止）。'))
+    }else if(!token&&state.site.registration&&state.site.oauthAutoRegister&&availProviders.length){
+     const regProviders=availProviders.filter((p:Data)=>p&&p.allowRegister!==false)
+     const provBox=regProviders.length?renderProviderButtons(regProviders,{
+      action:'register',
+      divider:'或使用以下方式注册新账号|Or create an account with|または外部アカウントで新規登録',
+      onPick:p=>oauth(p,false),
+      onFallback:focusLocalForm,
+      onRefreshProviders:refreshOpts,
+      inWeChat,
+      signal
+     }):null
+     if(provBox)pKids.push(provBox,hint('第三方首次登录将进入欢迎确认页并创建全新普通用户账号（绝不自动合并已有账号，不导入第三方头像）。已有账号请先使用本地账号登录再绑定。|First-time third-party sign-in opens a welcome screen to create a new standard account (never auto-merged with existing accounts; no third-party avatar imported). If you already have an account, sign in locally first.|初回の外部ログインでは歓迎確認画面から新規一般アカウントを作成します（既存アカウントの自動統合・外部アバター取込なし）。既存アカウントをお持ちの方は先にローカルログインしてください。'))
+    }
+    providerHost.replaceChildren(...pKids.filter((k):k is Node|string=>!!k))
+   }
+   renderRegProviders()
+   kids.push(providerHost)
   }
   kids.push(link(back,'login'))
   box.replaceChildren(...kids.filter((k):k is Node|string=>!!k))
@@ -1215,7 +1326,7 @@ function providerAccessibleName(label:string,action:'login'|'register'|'invite')
 // Renders nothing (no divider or placeholder) when zero active providers are available (IDP-09 / D35).
 // Generic OIDC/OAuth2 uses the project's original AGPL neutral key SVG (U6.1a §3 / login-button-branding §4.2);
 // named vendors intentionally omit brand icons until official asset licensing (Q5 / SB-06..08) is decided.
-export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;onPick?:(providerId:string)=>unknown;divider?:string;action?:'login'|'register'|'invite';inWeChat?:boolean;signal?:AbortSignal}={}):HTMLElement|null{
+export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;onPick?:(providerId:string)=>unknown;onFallback?:()=>void;onRefreshProviders?:(failedPid:string,failedLabel:string)=>Promise<void>|void;divider?:string;action?:'login'|'register'|'invite';inWeChat?:boolean;signal?:AbortSignal}={}):HTMLElement|null{
  const active=providers.filter(p=>p&&p.enabled!==false&&String(p.id||p).trim()!=='')
  if(!active.length)return null
  const act=opts.action||'login'
@@ -1224,6 +1335,8 @@ export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;on
  const grid=h('div',gridCls)
  grid.setAttribute('role','group')
  grid.setAttribute('aria-labelledby',headingId)
+ const alertHost=div()
+ alertHost.hidden=true
  const buttons:HTMLButtonElement[]=[]
  let busy=false
  const resetGroup=()=>{
@@ -1261,6 +1374,8 @@ export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;on
    el.onclick=()=>{
     if(busy)return
     busy=true
+    alertHost.hidden=true
+    alertHost.replaceChildren()
     grid.setAttribute('aria-disabled','true')
     el.setAttribute('aria-busy','true')
     el.classList.add('loadingBtn')
@@ -1270,8 +1385,42 @@ export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;on
      b.setAttribute('aria-disabled','true')
     }
     void Promise.resolve(opts.onPick!(pid)).catch(e=>{
+     if(opts.signal?.aborted)return
      resetGroup()
-     toast(e instanceof Error?e.message:String(e),true)
+     if(e instanceof ApiError&&e.status===501&&e.code==='unavailable'){
+      const msgTxt=act==='login'
+       ?`${t('当前无法使用|Unable to use |現在利用できません：')}「${label}」${t('（该快捷登录方式当前不可用，可能已停用或配置已变更）。请改用账号密码、其他可用方式，或刷新当前可用登录列表。| right now (this quick sign-in method is unavailable—it may have been disabled or reconfigured). Use your password, another available option, or refresh the sign-in list.|（この外部ログインは無効化または設定変更により利用できない可能性があります）。パスワードまたは他の方法をご利用いただくか、一覧を更新してください。')}`
+       :`${t('当前无法使用|Unable to use |現在利用できません：')}「${label}」${t('（该快捷登录方式当前不可用，可能已停用或配置已变更）。请改用上方本地注册表单、其他可用方式，或刷新当前可用列表。| right now (this quick sign-in method is unavailable—it may have been disabled or reconfigured). Use the local registration form above, another available option, or refresh the list.|（この外部ログインは無効化または設定変更により利用できない可能性があります）。上のローカル登録フォームまたは他の方法をご利用いただくか、一覧を更新してください。')}`
+      const errP=h('p','error wrap',msgTxt)
+      errP.setAttribute('role','alert')
+      const actionBtns:HTMLButtonElement[]=[]
+      if(opts.onFallback){
+       const fbBtn=btn(
+        act==='login'?'改用密码登录|Use password sign-in|パスワードでログイン':'改用本地表单继续|Continue with local form|ローカルフォームで続行',
+        ()=>opts.onFallback!(),
+        'primary'
+       )
+       actionBtns.push(fbBtn)
+      }
+      if(opts.onRefreshProviders){
+       const refBtn:HTMLButtonElement=btn(
+        act==='login'?'刷新可用登录方式|Refresh sign-in options|ログイン方法を更新':'刷新可用方式|Refresh options|方式を更新',
+        async()=>{
+         if(opts.signal?.aborted)return
+         refBtn.disabled=true
+         try{await opts.onRefreshProviders!(pid,label)}finally{if(refBtn.isConnected)refBtn.disabled=false}
+        },
+        'outline'
+       )
+       actionBtns.push(refBtn)
+      }
+      alertHost.replaceChildren(errP,...(actionBtns.length?[row(...actionBtns)]:[]))
+      alertHost.hidden=false
+      if(actionBtns[0]?.isConnected)actionBtns[0].focus({preventScroll:true})
+      else if(el.isConnected)el.focus({preventScroll:true})
+      return
+     }
+     toast(message(e),true)
      if(el.isConnected)el.focus()
     })
    }
@@ -1293,6 +1442,7 @@ export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;on
   :null
  return h('div','stack providerSection',
   h('div','providerDivider',dividerLabel),
+  alertHost,
   grid,
   wechatNote
  )

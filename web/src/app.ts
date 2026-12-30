@@ -620,12 +620,14 @@ export function mount(root:HTMLElement){
   rawReturnTo=qs.get('returnTo')||qs.get('next')||searchQs.get('returnTo')||searchQs.get('next')||''
  }catch{}
  const challenge=document.querySelector<HTMLMetaElement>('meta[name=drive-challenge]')
- if(challenge||/^\/api\/v1\/auth\/(oauth2|oidc|google|microsoft|github|wechat|wechat-in|qq|alipay)\/callback$/.test(location.pathname)){
+ const cbMatch=location.pathname.match(/^\/api\/v1\/auth\/(oauth2|oidc|google|microsoft|github|wechat|wechat-in|qq|alipay)\/callback$/)
+ if(challenge||cbMatch){
+ const cbProvider=cbMatch?cbMatch[1]:''
  const path=location.pathname.slice(base.length)+location.search
  history.replaceState(null,'','/')
  const box=div()
  root.replaceChildren(lazyMount(async ()=>{
-  const {guest}=await lazyChunk(()=>import('./auth'))
+  const {guest,providerName}=await lazyChunk(()=>import('./auth'))
   void load(box,async()=>{
   try{
   challenge?.remove()
@@ -653,7 +655,26 @@ export function mount(root:HTMLElement){
   if(result.provider)clearPostLogin()
   location.replace(result.provider?'/#/settings':(dest?'/#/'+dest:'/'))
   return []
-  }catch(e){const errEl=h('div','error',message(e));errEl.setAttribute('role','alert');return [errEl,link(back,'login')]}
+  }catch(e){
+   const heading=title('快捷登录未完成|Quick sign-in could not be completed|外部ログインを完了できませんでした')
+   heading.tabIndex=-1
+   const provLabel=cbProvider?providerName(cbProvider,cbProvider):''
+   const errText=e instanceof ApiError&&e.status===501&&e.code==='unavailable'
+    ?(provLabel
+      ?`${t('当前无法通过|Unable to sign in with |現在利用できません：')}「${provLabel}」${t('完成操作（该快捷登录方式当前不可用，可能已停用或服务端配置已变更）。请返回登录页改用账号密码或其他可用方式。| (this quick sign-in method is currently unavailable—it may have been disabled or reconfigured). Return to the sign-in page to use your password or another available method.|（この外部ログインは無効化または設定変更により利用できない可能性があります）。ログイン画面へ戻り、パスワードまたは他の方法をご利用ください。')}`
+      :t('该快捷登录方式当前不可用（可能已停用或服务端配置已变更）。请返回登录页改用账号密码或其他可用方式。|This quick sign-in method is currently unavailable (it may have been disabled or reconfigured). Return to the sign-in page to use your password or another available method.|この外部ログインは現在利用できません（無効化または設定変更の可能性があります）。ログイン画面へ戻り、パスワードまたは他の方法をご利用ください。'))
+    :message(e)
+   const errEl=h('div','error wrap',errText)
+   errEl.setAttribute('role','alert')
+   const guidance=hint('您可以返回登录页改用账号密码或其他可用的登录方式；原访问目标在登录完成后仍会保留。|Return to the sign-in page to use your password or another available sign-in method; your return destination will be preserved after signing in.|ログイン画面へ戻り、パスワードまたは他の利用可能なログイン方法をお試しください（元の遷移先はログイン後に保持されます）。')
+   queueMicrotask(()=>{if(!signal.aborted&&heading.isConnected)heading.focus({preventScroll:true})})
+   return [
+    heading,
+    errEl,
+    guidance,
+    row(link('返回登录页并选择其他方式|Return to sign in|ログイン画面へ戻る','login','primary'))
+   ]
+  }
   })
   return guest(box)
  },signal))
