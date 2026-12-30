@@ -1083,9 +1083,10 @@ export function mount(root:HTMLElement){
   root.replaceChildren(lazyMount(async s=>{
    const am=authMod||await lazyChunk(()=>import('./auth'))
    authMod=am
-   return am.oauthWelcomeScreen(async()=>{
+   return am.oauthWelcomeScreen(async invited=>{
     ready=false;state.user=undefined
-    const dest=consumePostLogin()
+    const rawDest=consumePostLogin()
+    const dest=!invited&&rawDest&&!rawDest.startsWith('admin/')?rawDest:''
     if(dest)go(dest)
     else go('files')
    },s)
@@ -1215,6 +1216,7 @@ export function mount(root:HTMLElement){
   try{sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
  }
  if(['login','register','forgot','code','oauth-welcome'].includes(page))page='files'
+ clearPostLogin()
  authMod?.clearAuthFormDraft()
  legalReturnRoute=page==='admin'?'admin/'+arg:(arg?(page==='search'&&scope?`${page}/${id(arg)}/${id(scope)}`:`${page}/${id(arg)}`):page)
  root.replaceChildren(shell(page,arg,signal,scope))

@@ -5,7 +5,7 @@ import {api, post, del, query, files, id, ApiError, type Data} from './api'
 import {
   h, div, row, card, btn, link, go, topErrorForm, input, field,
   img, title, hint, t, lang, state, toast, fail, message, load, modal, facts, appearance,
-  logo, brand, footer, labels, back, done, refresh, date, closeText,
+  logo, brand, footer, labels, back, done, refresh, date, closeText, views, sections, readPostLogin,
   siteTextInfo, announcementBanner, normalizeLangCode, validateDisplayNameInput, lazyChunk, isChunkLoadError, isModuleExecError, showChunkLoadNotice, type PageLang, type Child, type Action
 } from './ui'
 
@@ -829,7 +829,17 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  }
  return guest(box)
 }
-export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
+function postLoginTargetLabel(route:string):string{
+ const segs=route.split('/')
+ const top=segs[0]||''
+ if(top==='files'&&segs.length>1)return t('目标文件夹|the target folder|対象フォルダ')
+ if(top==='search')return t('原搜索结果页|the search results page|元の検索結果ページ')
+ if(top==='verify')return t('邮箱验证页|Email verification|メール確認ページ')
+ if(Object.hasOwn(views,top))return t(views[top])
+ if(Object.hasOwn(sections,top))return t(sections[top])
+ return t(views.files)
+}
+export function oauthWelcomeScreen(success:(invited:boolean)=>unknown,signal?:AbortSignal){
  const draftKey='oauth-welcome'
  clearAuthFormDraft(draftKey)
  const savedDraft=activeAuthDraft&&activeAuthDraft.key===draftKey?activeAuthDraft:null
@@ -848,13 +858,19 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
    clearAuthFormDraft()
    const errTitle=title('无法继续首次登录注册|Unable to continue first-time registration|初回登録を続行できません')
    errTitle.tabIndex=-1
-   const errEl=h('div','error',message(e))
+   const errText=e instanceof ApiError&&e.status===501&&e.code==='unavailable'
+    ?t('当前无法通过快捷登录继续首次注册（该方式当前不可用，可能已停用或服务端配置已变更）。请返回登录页改用账号密码或其他可用方式。|Unable to continue first-time registration with quick sign-in (this method is currently unavailable—it may have been disabled or reconfigured). Return to the sign-in page to use your password or another available method.|外部ログインでの初回登録を続行できません（この方式は無効化または設定変更により利用できない可能性があります）。ログイン画面へ戻り、パスワードまたは他の方法をご利用ください。')
+    :message(e)
+   const errEl=h('div','error wrap',errText)
    errEl.role='alert'
-   queueMicrotask(()=>{if(errTitle.isConnected)errTitle.focus({preventScroll:true})})
+   const pendingRet=readPostLogin()
+   const hasRet=Boolean(pendingRet&&!pendingRet.startsWith('admin/')&&pendingRet!=='files')
+   queueMicrotask(()=>{if(!signal?.aborted&&errTitle.isConnected)errTitle.focus({preventScroll:true})})
    return [
     errTitle,
     errEl,
-    row(link(login,'login','primary'))
+    ...(hasRet?[hint('原访问目标在您返回登录页并完成登录后仍会保留。|Your original destination will be preserved after you return and sign in.|元の遷移先はログイン画面へ戻ってログインを完了した後に保持されます。')]:[]),
+    row(link('返回登录页并选择其他方式|Return to sign in|ログイン画面へ戻る','login','primary'))
    ]
   }
   if(signal?.aborted)return []
@@ -864,6 +880,9 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
   const approvalRequired=info.approvalRequired===true
   const requireTotp=info.requireUserTotp===true
   const curLang=normalizeLangCode(lang())
+  const rawReturnDest=invited?'':readPostLogin()
+  const targetDest=rawReturnDest&&!rawReturnDest.startsWith('admin/')&&rawReturnDest!=='files'?rawReturnDest:''
+  const targetLabel=targetDest?postLoginTargetLabel(targetDest):''
   let acknowledgedTermsVer:number|null=savedDraft?.acknowledgedTermsVer!==undefined?savedDraft.acknowledgedTermsVer:parseTermsVersion(info.termsVersion)
   let termsLangChoice:PageLang|null=savedDraft?.draftUiLang===curLang?(savedDraft.termsLangChoice??null):null
   let pendingTermsUpdate:{fromVer:number|null;toVer:number;effectiveAt:string}|null=savedDraft?.pendingTermsUpdate??null
@@ -1064,6 +1083,7 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
 
   const unameEl=input('username','text',savedDraft?.username??String(info.suggestedUsername||''))
   unameEl.autocomplete='username'
+  unameEl.placeholder=t('1–64 字符（支持字母、汉字、数字及 _ . -）|1–64 chars (letters, numbers, _, ., -)|1〜64文字（文字・数字・_・.・-）')
   bindDraftInput(unameEl,()=>saveDraft({username:unameEl.value}))
   const dnameEl=input('displayName','text',savedDraft?.displayName??String(info.nickname||''))
   dnameEl.autocomplete='name'
@@ -1083,18 +1103,37 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
    try{
     const r=await verified('register','/auth/complete',v)
     clearAuthFormDraft()
+    if(signal?.aborted)return
     if(r?.status==='pending'){
      const pendHeading=title('等待管理员审核|Pending approval|承認待ち')
      pendHeading.tabIndex=-1
+     const pendMsg=curLang==='en'
+      ?`Your account has been created and linked with ${provLabel}, and is awaiting administrator approval. Once approved, sign in directly with ${provLabel}.`
+      :curLang==='ja'
+      ?`${provLabel} と連携した新規アカウントを作成しました。管理者の承認待ちです。承認後に ${provLabel} で直接ログインできます。`
+      :`您的新账号已创建并关联「${provLabel}」快捷登录，正在等待管理员审核通过；审核通过后即可使用「${provLabel}」直接登录。`
      box.replaceChildren(
       pendHeading,
-      hint('您的新账号已创建并关联该快捷登录方式，正在等待管理员审核通过；审核通过后即可直接登录。|Your account has been created and linked, and is awaiting administrator approval. Once approved, sign in again with this provider.|アカウントが作成・連携され、管理者の承認待ちです。承認後に外部ログインでご利用いただけます。'),
+      h('p','muted wrap',pendMsg),
       link(login,'login','primary')
      )
      pendHeading.focus({preventScroll:true})
      return
     }
-    await success()
+    const needsTotpSetup=Boolean(r?.totpSetupRequired)
+    await success(invited)
+    const welcomeToast=needsTotpSetup
+     ?(curLang==='en'
+      ?`Account created with ${provLabel}. Complete two-step verification setup to continue.`
+      :curLang==='ja'
+      ?`${provLabel} でアカウントを作成しました。二段階認証の設定を完了してください。`
+      :`已通过「${provLabel}」创建账号，请先完成二次验证设置。`)
+     :(curLang==='en'
+      ?`Welcome! Account created and signed in with ${provLabel}.`
+      :curLang==='ja'
+      ?`ようこそ！${provLabel} でアカウントを作成しログインしました。`
+      :`欢迎加入！已通过「${provLabel}」创建并登录账号。`)
+    queueMicrotask(()=>toast(welcomeToast))
    }catch(e){
     if(e instanceof ApiError&&e.status===409&&e.code==='terms_updated'){
      const curVer=parseTermsVersion(e.data?.currentTermsVersion)
@@ -1108,6 +1147,33 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
       renderTermsState(true)
       return
      }
+    }
+    if(e instanceof ApiError&&(
+     (e.status===410&&e.code==='oauth_register_expired')||
+     (e.status===501&&e.code==='unavailable')||
+     (e.status===403&&e.code==='unbound')
+    )){
+     if(signal?.aborted)return
+     clearAuthFormDraft()
+     const termHeading=title('无法继续首次登录注册|Unable to continue first-time registration|初回登録を続行できません')
+     termHeading.tabIndex=-1
+     const termText=e.status===501&&e.code==='unavailable'
+      ?(curLang==='en'
+       ?`Unable to complete registration with ${provLabel} (this quick sign-in method is currently unavailable—it may have been disabled or reconfigured). Return to the sign-in page to use your password or another available method.`
+       :curLang==='ja'
+       ?`${provLabel} での初回登録を完了できません（この外部ログインは無効化または設定変更により利用できない可能性があります）。ログイン画面へ戻り、パスワードまたは他の方法をご利用ください。`
+       :`当前无法通过「${provLabel}」完成首次注册（该快捷登录方式当前不可用，可能已停用或服务端配置已变更）。请返回登录页改用账号密码或其他可用方式。`)
+      :message(e)
+     const termErr=h('div','error wrap',termText)
+     termErr.setAttribute('role','alert')
+     box.replaceChildren(
+      termHeading,
+      termErr,
+      ...(targetDest?[hint('原访问目标在您返回登录页并完成登录后仍会保留。|Your original destination will be preserved after you return and sign in.|元の遷移先はログイン画面へ戻ってログインを完了した後に保持されます。')]:[]),
+      row(link('返回登录页并选择其他方式|Return to sign in|ログイン画面へ戻る','login','primary'))
+     )
+     termHeading.focus({preventScroll:true})
+     return
     }
     throw e
    }
@@ -1123,7 +1189,7 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
   const cancelBtn=btn('取消（改用已有账号登录）|Cancel (sign in with existing account)|キャンセル（既存アカウントでログイン）',async()=>{
    clearAuthFormDraft()
    await del('/auth/pending').catch(()=>{})
-   go('login')
+   if(!signal?.aborted)go('login')
   },'outline')
   const introLine=curLang==='en'
    ?`Welcome! You authorized via ${provLabel}${invited?' (invite link)':''}. This third-party identity is not linked to any account here yet — confirm below to create a new standard account.`
@@ -1136,12 +1202,34 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
   ]
   if(approvalRequired){
    notices.push(h('p','envNotice wrap',t('当前公开注册开启了管理员审核：提交后账号将进入待审核状态，审核通过后方可使用该快捷登录进入网盘。|Admin approval is enabled for public registration: after submitting, your account will await approval before you can sign in.|公開登録は承認制です。送信後は管理者の承認完了後にログインできるようになります。')))
+  }else if(requireTotp){
+   const totpDestNote=targetLabel
+    ?(curLang==='en'
+     ?`This site requires two-step verification for standard users: right after creation you will be guided to bind an authenticator and save recovery codes, then continue to your original destination (${targetLabel}).`
+     :curLang==='ja'
+     ?`一般ユーザーには二段階認証が必須です。アカウント作成後、認証アプリの登録と復旧コードの保存を完了すると元の遷移先（${targetLabel}）へ進みます。`
+     :`站点已要求普通用户开启二次验证：创建账号后将立即引导您绑定验证器应用并保存一次性恢复码，完成后将继续前往原目标页面（${targetLabel}）。`)
+    :t('站点已要求普通用户开启二次验证：创建账号后将立即引导您绑定验证器应用并保存一次性恢复码，完成后即可进入网盘。|This site requires two-step verification for standard users: right after creation you will be guided to bind an authenticator and save recovery codes.|一般ユーザーには二段階認証が必須です。アカウント作成後、すぐに認証アプリの登録と復旧コードの保存へ進みます。')
+   notices.push(h('p','envNotice wrap',totpDestNote))
+  }else{
+   const nextDestNote=targetLabel
+    ?(curLang==='en'
+     ?`Once created, you will be signed in automatically and continue to your original destination (${targetLabel}).`
+     :curLang==='ja'
+     ?`作成完了後、自動的にログインして元の遷移先（${targetLabel}）へ進みます。`
+     :`完成创建后将自动登录，并继续前往原目标页面（${targetLabel}）。`)
+    :t('完成创建后将自动登录并进入「我的文件」。|Once created, you will be signed in automatically and taken to My files.|作成完了後、自動的にログインして「マイファイル」へ進みます。')
+   notices.push(h('p','envNotice wrap',nextDestNote))
   }
-  if(requireTotp&&!approvalRequired){
-   notices.push(h('p','envNotice wrap',t('站点已要求普通用户开启二次验证：创建账号后将立即引导您绑定验证器应用并保存一次性恢复码，完成后即可进入网盘。|This site requires two-step verification for standard users: right after creation you will be guided to bind an authenticator and save recovery codes.|一般ユーザーには二段階認証が必須です。アカウント作成後、すぐに認証アプリの登録と復旧コードの保存へ進みます。')))
-  }
+  const welcomeHeading=title('欢迎首次登录 · 创建账号|Welcome · Create account|初回ログイン・アカウント作成')
+  welcomeHeading.tabIndex=-1
+  queueMicrotask(()=>{
+   if(!signal?.aborted&&welcomeHeading.isConnected&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body)){
+    welcomeHeading.focus({preventScroll:true})
+   }
+  })
   return [
-   title('欢迎首次登录 · 创建账号|Welcome · Create account|初回ログイン・アカウント作成'),
+   welcomeHeading,
    ...notices,
    welcomeForm,
    row(cancelBtn)
@@ -1450,6 +1538,10 @@ export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;on
 export async function oauth(provider:string,bind=false,invite=''){
  const body:Data={bind}
  if(invite)body.invite=invite
+ else if(!bind){
+  const retTo=readPostLogin()
+  if(retTo&&!retTo.startsWith('admin/'))body.returnTo='/#/'+retTo
+ }
  const result=await post('/auth/'+id(provider)+'/start',body)
  const target=new URL(result.url)
  if(target.protocol!=='https:'&&!(target.protocol==='http:'&&target.hostname==='127.0.0.1'))throw Error(t('登录地址不可用|Invalid sign-in address|ログイン先が無効です'))

@@ -1472,6 +1472,9 @@ export function savePostLogin(path:string){
  if(!safe)return
  try{sessionStorage.setItem(postLoginKey,safe)}catch{}
 }
+export function readPostLogin(){
+ try{return sanitizeInternalReturnRoute(sessionStorage.getItem(postLoginKey)||'')}catch{return ''}
+}
 export function clearPostLogin(){
  try{sessionStorage.removeItem(postLoginKey)}catch{}
 }
