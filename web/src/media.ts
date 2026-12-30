@@ -450,8 +450,23 @@ function buildPreviewUrl(entryId:string|null):string{
  else url.searchParams.delete('preview')
  return url.pathname+url.search+url.hash
 }
-let pendingPublicPreviewPops=0
-export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void,officePreview?:{enabled?:boolean;state?:string;maxBytes?:number},navOpts?:{onExit?:(lastEntry:Entry)=>void;initialFocus?:'prev'|'next'|'key';playlist?:AudioPlaylistLoader;opener?:HTMLElement|null;historyToken?:string;historyPushed?:boolean;openedHash?:string;openedRouteKey?:string;reuseExistingQuery?:boolean}){
+interface PublicPreviewCloseExpectation{
+ previewToken:string
+ baseEntryId:string
+}
+interface PublicShareHistorySession{
+ routeKey:string
+ onPreviewOpen:()=>void
+ onPreviewReleaseStart:(previewToken:string,baseEntryId:string)=>void
+ onPreviewReleaseAbort:(previewToken:string)=>void
+}
+let publicShareViewSeq=0
+let publicShareEntrySeq=0
+const publicShareSessions=new Map<string,PublicShareHistorySession>()
+function cloneHistoryStateObject(raw:unknown):Record<string,unknown>{
+ return raw&&typeof raw==='object'&&!Array.isArray(raw)?{...(raw as Record<string,unknown>)}:{}
+}
+export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAuthLost?:()=>void,officePreview?:{enabled?:boolean;state?:string;maxBytes?:number},navOpts?:{onExit?:(lastEntry:Entry)=>void;initialFocus?:'prev'|'next'|'key';playlist?:AudioPlaylistLoader;opener?:HTMLElement|null;historyToken?:string;historyPushed?:boolean;openedHash?:string;openedRouteKey?:string;publicSessionId?:string;reuseExistingQuery?:boolean}){
  const origOpener=navOpts?.opener!==undefined?navOpts.opener:(document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null)
  document.querySelectorAll<HTMLDialogElement>('dialog.viewer[open]').forEach(old=>old.close())
  let cur=x
@@ -606,6 +621,12 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  let openedHash=navOpts?.openedHash??location.hash
  let openedRouteKey=navOpts?.openedRouteKey??(location.hash||(location.pathname+location.search))
  let closedByPop=false
+ const initHistState=managePublicHistory?cloneHistoryStateObject(history.state):null
+ const initHistTok=typeof initHistState?.publicPreviewToken==='string'?initHistState.publicPreviewToken:''
+ const initHistInst=typeof initHistState?.publicShareInstance==='string'?initHistState.publicShareInstance:''
+ const initHistBaseId=typeof initHistState?.publicPreviewBaseId==='string'?initHistState.publicPreviewBaseId:''
+ const publicSessionId=managePublicHistory?(navOpts?.publicSessionId||(navOpts?.historyToken&&initHistTok===navOpts.historyToken?initHistInst:'')):''
+ let publicBaseEntryId=managePublicHistory&&navOpts?.historyToken&&initHistTok===navOpts.historyToken?initHistBaseId:''
  const readPreviewHistoryToken=()=>{
   if(!history.state||typeof history.state!=='object')return ''
   const st=history.state as {drivePreviewToken?:string;publicPreviewToken?:string}
@@ -619,11 +640,12 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  }
  if(trackHistory){
   const writePublicPreviewState=(mode:'push'|'replace')=>{
-   const baseState=history.state&&typeof history.state==='object'&&!Array.isArray(history.state)
-    ?{...(history.state as Record<string,unknown>)}
-    :{}
+   const baseState=cloneHistoryStateObject(history.state)
+   delete baseState.publicShareEntryId
    baseState.publicPreviewToken=myHistoryToken
    baseState.publicPreviewId=cur.id
+   if(publicSessionId)baseState.publicShareInstance=publicSessionId
+   if(publicBaseEntryId)baseState.publicPreviewBaseId=publicBaseEntryId
    if(mode==='push')history.pushState(baseState,'',location.href)
    else history.replaceState(baseState,'',location.href)
   }
@@ -640,8 +662,32 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    openedHash=location.hash
    openedRouteKey=location.hash||(location.pathname+location.search)
    if(managePublicHistory){
+    const pubSess=publicSessionId?publicShareSessions.get(publicSessionId):undefined
+    const curState=cloneHistoryStateObject(history.state)
+    const curInst=typeof curState.publicShareInstance==='string'?curState.publicShareInstance:''
+    const curEntryId=typeof curState.publicShareEntryId==='string'?curState.publicShareEntryId:''
+    const curPrevTok=typeof curState.publicPreviewToken==='string'?curState.publicPreviewToken:''
+    const curPrevBaseId=typeof curState.publicPreviewBaseId==='string'?curState.publicPreviewBaseId:''
+    const reusePreviewEntry=Boolean(publicSessionId&&curInst===publicSessionId&&curPrevTok&&curPrevBaseId)
+    if(reusePreviewEntry){
+     publicBaseEntryId=curPrevBaseId
+    }else if(publicSessionId&&curInst===publicSessionId&&curEntryId&&!curPrevTok){
+     publicBaseEntryId=curEntryId
+    }else{
+     publicBaseEntryId='pe-'+(++publicShareEntrySeq)
+     const baseEntryState=cloneHistoryStateObject(history.state)
+     delete baseEntryState.publicPreviewToken
+     delete baseEntryState.publicPreviewId
+     delete baseEntryState.publicPreviewBaseId
+     if(publicSessionId)baseEntryState.publicShareInstance=publicSessionId
+     baseEntryState.publicShareEntryId=publicBaseEntryId
+     try{history.replaceState(baseEntryState,'',location.href)}catch{}
+    }
+    if(pubSess&&pubSess.routeKey===openedRouteKey){
+     pubSess.onPreviewOpen()
+    }
     historyPushed=true
-    try{writePublicPreviewState('push')}catch{historyPushed=false}
+    try{writePublicPreviewState(reusePreviewEntry?'replace':'push')}catch{historyPushed=false}
    }else if(navOpts?.reuseExistingQuery){
     historyPushed=false
     try{history.replaceState({drivePreviewToken:myHistoryToken,drivePreviewId:cur.id},'',buildPreviewUrl(cur.id))}catch{}
@@ -658,14 +704,24 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   if(managePublicHistory){
    if((location.hash||(location.pathname+location.search))!==openedRouteKey)return
    if(historyPushed){
-    pendingPublicPreviewPops++
-    try{history.back()}catch{pendingPublicPreviewPops=Math.max(0,pendingPublicPreviewPops-1)}
+    const pubSess=publicSessionId?publicShareSessions.get(publicSessionId):undefined
+    if(pubSess&&pubSess.routeKey===openedRouteKey&&publicBaseEntryId){
+     pubSess.onPreviewReleaseStart(myHistoryToken,publicBaseEntryId)
+    }
+    try{
+     history.back()
+    }catch{
+     if(pubSess&&pubSess.routeKey===openedRouteKey)pubSess.onPreviewReleaseAbort(myHistoryToken)
+    }
    }else{
-    const baseState=history.state&&typeof history.state==='object'&&!Array.isArray(history.state)
-     ?{...(history.state as Record<string,unknown>)}
-     :{}
+    const baseState=cloneHistoryStateObject(history.state)
     delete baseState.publicPreviewToken
     delete baseState.publicPreviewId
+    delete baseState.publicPreviewBaseId
+    if(publicSessionId&&publicBaseEntryId){
+     baseState.publicShareInstance=publicSessionId
+     baseState.publicShareEntryId=publicBaseEntryId
+    }
     try{history.replaceState(baseState,'',location.href)}catch{}
    }
    return
@@ -719,6 +775,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    opener:origOpener,
    openedHash,
    openedRouteKey,
+   ...(publicSessionId?{publicSessionId}:{}),
    ...(trackHistory?{historyToken:myHistoryToken,historyPushed}:{})
   })
  }
@@ -789,6 +846,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    opener:origOpener,
    openedHash,
    openedRouteKey,
+   ...(publicSessionId?{publicSessionId}:{}),
    ...(trackHistory?{historyToken:myHistoryToken,historyPushed}:{})
   })
  }
@@ -4012,6 +4070,20 @@ export function publicView(token:string,signal?:AbortSignal){
  const key='/public/'+id(token),box=div()
  const onlyNodes=(...xs:(Node|false|null|undefined)[]):Node[]=>xs.filter((x):x is Node=>Boolean(x))
  const mountRouteKey=location.hash||(location.pathname+location.search)
+ const viewId='pv-'+(++publicShareViewSeq)
+ let pendingPreviewClose:PublicPreviewCloseExpectation|null=null
+ if(signal){
+  publicShareSessions.set(viewId,{
+   routeKey:mountRouteKey,
+   onPreviewOpen:()=>{pendingPreviewClose=null},
+   onPreviewReleaseStart:(previewToken,baseEntryId)=>{
+    pendingPreviewClose={previewToken,baseEntryId}
+   },
+   onPreviewReleaseAbort:(previewToken)=>{
+    if(pendingPreviewClose?.previewToken===previewToken)pendingPreviewClose=null
+   }
+  })
+ }
  const readPublicHistoryState=(raw:unknown):PublicHistoryState|null=>{
   if(!raw||typeof raw!=='object')return null
   const st=(raw as Data).publicShareBrowse
@@ -4039,11 +4111,14 @@ export function publicView(token:string,signal?:AbortSignal){
   try{
    const cur=readPublicHistoryState(history.state)
    const effectiveMode=mode==='push'&&cur&&samePublicNavState(cur,snap)?'replace':mode
-   const baseState=history.state&&typeof history.state==='object'&&!Array.isArray(history.state)
-    ?{...(history.state as Record<string,unknown>)}
-    :{}
+   const baseState=cloneHistoryStateObject(history.state)
+   const curInst=typeof baseState.publicShareInstance==='string'?baseState.publicShareInstance:''
+   const curEntryId=typeof baseState.publicShareEntryId==='string'?baseState.publicShareEntryId:''
    delete baseState.publicPreviewToken
    delete baseState.publicPreviewId
+   delete baseState.publicPreviewBaseId
+   baseState.publicShareInstance=viewId
+   baseState.publicShareEntryId=effectiveMode==='replace'&&curInst===viewId&&curEntryId?curEntryId:('pe-'+(++publicShareEntrySeq))
    baseState.publicShareBrowse=snap
    if(effectiveMode==='push')history.pushState(baseState,'',location.href)
    else history.replaceState(baseState,'',location.href)
@@ -4056,7 +4131,7 @@ export function publicView(token:string,signal?:AbortSignal){
  let failedReq:PublicBrowseReq|null=null
  let folderShell:PublicFolderShell|null=null
  let committed:{parent:string;trail:PublicCrumb[];query:string;order:'asc'|'desc'}={parent:'',trail:[],query:'',order:'asc'}
- signal?.addEventListener('abort',()=>{browseSeq++;browseCtrl?.abort();browseCtrl=null;activeReq=null;failedReq=null;folderShell=null},{once:true})
+ signal?.addEventListener('abort',()=>{browseSeq++;browseCtrl?.abort();browseCtrl=null;activeReq=null;failedReq=null;folderShell=null;pendingPreviewClose=null;publicShareSessions.delete(viewId)},{once:true})
  const canFocusBox=()=>!signal?.aborted&&box.isConnected&&!document.querySelector('dialog[open]')
  const publicPrivacyNotice='访问声明：本分享页会按站点策略记录访问时间、操作、来源地址（可按站点设置截断）与浏览器类型，详见隐私政策。|Notice: Visits to this share page (time, action, source address subject to site truncation settings, and browser type) are logged per the Privacy Policy.|お知らせ：この共有ページへのアクセス（日時・操作・サイト設定に応じた接続元アドレス・ブラウザ種別）はプライバシーポリシーに従い記録されます。'
  const renderCrumbs=(crumbs:PublicCrumb[],order:'asc'|'desc',allowClickCurrent=false):HTMLElement|null=>{
@@ -4355,7 +4430,8 @@ export function publicView(token:string,signal?:AbortSignal){
       })
       return
      }
-     preview(x,previewableFiles,key,r.previewOnly,()=>{if(!signal?.aborted&&box.isConnected&&(location.hash||(location.pathname+location.search))===mountRouteKey)void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,historyMode:'none',focusKind:'heading'})},offInfo,{
+     preview(x,previewableFiles,key,r.previewOnly,()=>{if(seq!==browseSeq||signal?.aborted||!box.isConnected||(location.hash||(location.pathname+location.search))!==mountRouteKey)return;void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,historyMode:'none',focusKind:'heading'})},offInfo,{
+      publicSessionId:viewId,
       onExit:last=>{
        if(seq!==browseSeq||signal?.aborted||!box.isConnected||document.querySelector('dialog[open]')||(location.hash||(location.pathname+location.search))!==mountRouteKey)return
        for(const el of box.querySelectorAll<HTMLButtonElement>('[data-pub-entry-id]')){
@@ -4378,7 +4454,7 @@ export function publicView(token:string,signal?:AbortSignal){
     const sizeTag=x.kind==='file'&&typeof x.size==='number'?h('small','muted',size(x.size)):null
     const pathTag=currentQuery&&x.path?h('small','muted wrap','/'+String(x.path)):null
     const dlBtn=!r.previewOnly?(()=>{
-     const b=btn(downloadText,()=>x.kind==='folder'?downloadFolderBundle(key+'/download'+query({fileId:x.id}),x.name+'.zip',x.name,undefined,{signal,onAccessLost:()=>{if(!signal?.aborted&&box.isConnected)void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,focusKind:'heading'})}}):download(base+key+'/download'+query({fileId:x.id}),x.name),'end outline',x.kind==='folder'?'打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）':'')
+     const b=btn(downloadText,()=>x.kind==='folder'?downloadFolderBundle(key+'/download'+query({fileId:x.id}),x.name+'.zip',x.name,undefined,{signal,onAccessLost:()=>{if(seq!==browseSeq||signal?.aborted||!box.isConnected||(location.hash||(location.pathname+location.search))!==mountRouteKey)return;void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,historyMode:'none',focusKind:'heading'})}}):download(base+key+'/download'+query({fileId:x.id}),x.name),'end outline',x.kind==='folder'?'打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）':'')
      b.setAttribute('aria-label',`${t(x.kind==='folder'?'打包下载|Download folder (.zip)|フォルダをZIPダウンロード':downloadText)}：${x.name}${isUnavail?'（'+t('暂时不可用|Temporarily unavailable|一時的に利用不可')+'）':''}`)
      if(isUnavail){
       b.disabled=true
@@ -4422,7 +4498,7 @@ export function publicView(token:string,signal?:AbortSignal){
     shell.backBtn.hidden=!currentParent
     shell.syncSortBtn(currentOrder)
     const zipBtn=!r.previewOnly&&!currentQuery?(()=>{
-     const zb=btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name,undefined,{signal,onAccessLost:()=>{if(!signal?.aborted&&box.isConnected)void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,historyMode:'none',focusKind:'heading'})}}),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）')
+     const zb=btn('打包下载当前文件夹|Download folder (.zip)|このフォルダをZIPダウンロード',()=>downloadFolderBundle(key+'/download'+query({fileId:r.file.id}),r.file.name+'.zip',r.file.name,undefined,{signal,onAccessLost:()=>{if(seq!==browseSeq||signal?.aborted||!box.isConnected||(location.hash||(location.pathname+location.search))!==mountRouteKey)return;void browse({parent:currentParent,trail:currentTrail,query:currentQuery,order:currentOrder,historyMode:'none',focusKind:'heading'})}}),'outline','打包下载（ZIP 流，不支持断点续传）|Download folder as ZIP stream (resuming not supported)|フォルダをZIPストリームでダウンロード（再開非対応）')
      if(allUnavailable){
       const unavailZipText=t('当前文件夹内全部文件暂时不可用，无法打包下载。|All files in this folder are temporarily unavailable and cannot be downloaded as ZIP.|このフォルダ内の全ファイルが一時的に利用できないためZIPダウンロードできません。')
       zb.disabled=true
@@ -4629,13 +4705,31 @@ export function publicView(token:string,signal?:AbortSignal){
  }
  const onPopState=(ev:PopStateEvent)=>{
   if(signal?.aborted||!box.isConnected)return
-  if((location.hash||(location.pathname+location.search))!==mountRouteKey)return
+  if((location.hash||(location.pathname+location.search))!==mountRouteKey){
+   pendingPreviewClose=null
+   return
+  }
+  const rawState=ev.state&&typeof ev.state==='object'&&!Array.isArray(ev.state)?(ev.state as Record<string,unknown>):null
+  if(pendingPreviewClose){
+   const expected=pendingPreviewClose
+   pendingPreviewClose=null
+   const evInst=typeof rawState?.publicShareInstance==='string'?rawState.publicShareInstance:''
+   const evEntryId=typeof rawState?.publicShareEntryId==='string'?rawState.publicShareEntryId:''
+   const evPreviewTok=typeof rawState?.publicPreviewToken==='string'?rawState.publicPreviewToken:''
+   const matchedBase=evInst===viewId&&evEntryId===expected.baseEntryId&&!evPreviewTok
+   const matchedPreview=evInst===viewId&&evPreviewTok===expected.previewToken
+   if(matchedBase||matchedPreview){
+    if(!activeReq&&!failedReq&&folderShell){
+     const evNav=readPublicHistoryState(ev.state)
+     if(evNav&&!samePublicNavState(committed,evNav)){
+      syncHistory(matchedPreview?'replace':'push',{token,parent:committed.parent,trail:committed.trail.map(c=>({...c})),query:committed.query,order:committed.order})
+     }
+    }
+    return
+   }
+  }
   const st=readPublicHistoryState(ev.state)??(ev.state==null?{token,parent:'',trail:[],query:'',order:'asc' as const}:null)
   if(!st)return
-  if(pendingPublicPreviewPops>0){
-   pendingPublicPreviewPops--
-   if(activeReq||(samePublicNavState(committed,st)&&!failedReq))return
-  }
   if(!activeReq&&!failedReq&&samePublicNavState(committed,st))return
   const prevParent=activeReq?.parent||failedReq?.parent||committed.parent
   browseSeq++
