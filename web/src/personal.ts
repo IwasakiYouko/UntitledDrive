@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {canResume, isCancelPending, cancelUploadSession, reconcilePendingUploadReceipts, resumeTransfer} from './upload'
+import {canResume, isCancelPending, cancelUploadSession, reconcileUploadsWithServer, verifyUploadRecord, getActiveUploadTaskState, focusActiveUploadTask, resumeTransfer, type TaskRowState} from './upload'
 import {attachImageCropPicker, formatTermsConsent, type CropVerifyResult} from './pages'
 import {api, post, patch, del, list, response, id, query, base, ApiError, type Data, type User} from './api'
 import {
@@ -1835,7 +1835,7 @@ function uploadsView(user:User,signal?:AbortSignal){
  const box=div(uploadsLive,contentHost)
  const announceUploads=(msg:string)=>{uploadsLive.textContent='';queueMicrotask(()=>{if(!signal?.aborted)uploadsLive.textContent=msg})}
  let fetchSeq=0,refreshTimer=0,reqCtrl:AbortController|null=null,mountedOnce=false,needsOnlineRefresh=false
- let activeCancels=0,pendingRefreshAfterCancel=false
+ let activeCancels=0,activeVerifies=0,reconcilingInFetch=false,pendingRefreshAfterCancel=false
  let pendingFocusKey:string|null=null
  const lastUnconfirmedError=new Map<string,string>()
  const openCancelDialogs=new Set<HTMLDialogElement>()
@@ -1888,7 +1888,7 @@ function uploadsView(user:User,signal?:AbortSignal){
   reqCtrl=ctrl
   if(showLoading)contentHost.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   try{
-   const [data,spaceData]=await Promise.all([
+   const [data,spaceData0]=await Promise.all([
     api('/uploads','GET',undefined,ctrl.signal),
     api('/space','GET',undefined,ctrl.signal).catch(()=>null as Data|null)
    ])
@@ -1904,7 +1904,18 @@ function uploadsView(user:User,signal?:AbortSignal){
    for(const k of [...lastUnconfirmedError.keys()]){
     if(!activeIds.has(k))lastUnconfirmedError.delete(k)
    }
-   void reconcilePendingUploadReceipts(uid,signal,{skipIds:activeIds,force:true}).catch(()=>{})
+   reconcilingInFetch=true
+   let rec:{completed:number;gone:number;unconfirmed:number;unconfirmedNames:string[]}={completed:0,gone:0,unconfirmed:0,unconfirmedNames:[]}
+   try{
+    rec=await reconcileUploadsWithServer(uid,activeIds,ctrl.signal,{silentToast:Boolean(opts?.manual)})
+   }finally{
+    reconcilingInFetch=false
+   }
+   if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return 'aborted'
+   const spaceData=(rec.completed>0||rec.gone>0)
+    ?await api('/space','GET',undefined,ctrl.signal).catch(()=>spaceData0)
+    :spaceData0
+   if(signal?.aborted||ctrl.signal.aborted||state.user?.id!==uid||mySeq!==fetchSeq)return 'aborted'
    const sUsed=spaceData?numOrNull(spaceData.used):null
    const sQuota=spaceData?numOrNull(spaceData.quota):null
    const sReserved=spaceData?numOrNull(spaceData.reserved):null
@@ -1946,6 +1957,52 @@ function uploadsView(user:User,signal?:AbortSignal){
     summaryMetrics,
     hint('此处仅列出由您发起且尚未过期的未完成上传（不含他人向您共享文件夹发起的上传）。任务大小计入目标文件夹所有者的预留配额：上传至本人目录时取消会释放本人预留；上传至他人共享文件夹时，预留计入该文件夹所有者，取消不会增加您的个人可用额度。须经服务端确认后才会从列表移除并按真实返回刷新空间用量；若未能确认，将保留该记录及操作入口，不影响已完成的文件。|Lists only unfinished uploads started by your account that have not expired (uploads started by others in folders you shared are not shown and cannot be cancelled here). Each upload’s size reserves quota on the destination folder’s owner: cancelling releases your own reservation only for your own folders, whereas uploads to another user’s shared folder reserve that owner’s quota and cancelling them will not increase your personal available allowance. Items are removed and space usage refreshes only after server confirmation; unconfirmed failures keep the item and controls intact without affecting completed files.|ご自身が開始した未期限切れの未完了アップロードのみを表示します（共有フォルダへ他者が開始したアップロードは表示されず、ここから中止できません）。各タスクのサイズは保存先フォルダ所有者の予約容量に計上されるため、ご自身のフォルダ宛てでない場合（他者の共有フォルダへのアップロード）は中止してもご自身の利用可能残量は増えません。サーバー確認後にのみ一覧から削除して容量を再取得し、未確認の失敗時は項目と操作を残します（完了済みファイルには影響しません）。')
    )
+   const l=lang()
+   const unconfirmedBanner=rec.unconfirmed>0?(()=>{
+    const names=rec.unconfirmedNames.slice(0,5).join(l==='en'?', ':'、')
+    const more=rec.unconfirmedNames.length>5?(l==='en'?` (+${rec.unconfirmedNames.length-5} more)`:l==='ja'?`（他 ${rec.unconfirmedNames.length-5} 件）`:` 等共 ${rec.unconfirmed} 项`):''
+    const msg=l==='en'
+     ?`${rec.unconfirmed} local upload record(s) could not be verified with the server due to a network or server error (they may be completed, still pending cancellation, or expired; nothing was auto-retried or cancelled): ${names}${more}. Click Refresh to verify again.`
+     :l==='ja'
+      ?`ネットワークまたはサーバー障害により、本端末のアップロード記録 ${rec.unconfirmed} 件の最終状態を確認できませんでした（完了済み・中止未確認・期限切れの可能性があります。自動再送信や中止は行っていません）：${names}${more}。「更新」で再度確認してください。`
+      :`因网络或服务异常，有 ${rec.unconfirmed} 项本机上传记录暂未能向服务端核实最终状态（可能已完成、仍待取消或已过期，系统未自动重传或取消）：${names}${more}。请稍后点击「刷新」重试核实。`
+    const boxEl=card(h('p','envNotice wrap',msg))
+    boxEl.setAttribute('role','alert')
+    return boxEl
+   })():null
+   const manualRefreshMessage=()=>{
+    if(rec.unconfirmed>0){
+     return {
+      bad:true,
+      msg:l==='en'
+       ?`List updated, but ${rec.unconfirmed} local record(s) still could not be verified due to network or server errors (not auto-retried or cancelled).`
+       :l==='ja'
+        ?`一覧を更新しましたが、ネットワーク・サーバー障害のため本端末の記録 ${rec.unconfirmed} 件は未確認のままです（自動再送信・中止なし）。`
+        :`列表已更新，但仍有 ${rec.unconfirmed} 项本机记录因网络或服务异常未能核实最终状态（未自动重传或取消）。`
+     }
+    }
+    if(rec.completed>0){
+     return {
+      bad:false,
+      msg:l==='en'
+       ?`Verified ${rec.completed} completed upload(s) saved on the server; open "View file" in the upload queue.`
+       :l==='ja'
+        ?`${rec.completed} 件のアップロード完了を確認しました。アップロードキューの「ファイルを表示」から確認できます。`
+        :`已核实 ${rec.completed} 项上传已完成并保存，可在上传队列点击「查看文件」。`
+     }
+    }
+    if(rec.gone>0){
+     return {
+      bad:false,
+      msg:l==='en'
+       ?`Verified ${rec.gone} previous upload record(s) are no longer on the server; list and space usage updated.`
+       :l==='ja'
+        ?`以前の記録 ${rec.gone} 件がサーバー上に存在しないことを確認し、一覧と容量を更新しました。`
+        :`已核实 ${rec.gone} 项历史记录已不在服务端，列表与空间用量已更新。`
+     }
+    }
+    return {bad:false,msg:t('未完成上传列表已更新|Unfinished uploads updated|未完了アップロード一覧を更新しました')}
+   }
    const restoreUploadsFocus=()=>{
     if(!restoreKey&&!hadFocusInside)return
     if(!hadFocusInside&&!focusFree)return
@@ -1954,6 +2011,7 @@ function uploadsView(user:User,signal?:AbortSignal){
    if(!items.length){
     const emptyKids:Child[]=[
      summaryCard,
+     unconfirmedBanner,
      card(
       hint('当前没有由您发起的未完成上传。|No unfinished uploads started by your account.|現在、未完了のアップロードはありません。'),
       spaceFresh&&sReserved&&sReserved>0
@@ -1966,11 +2024,21 @@ function uploadsView(user:User,signal?:AbortSignal){
     restoreUploadsFocus()
     if(spaceData&&!spaceFresh)scheduleUploadsRefresh()
     if(opts?.manual){
-     const msg=t('未完成上传列表已更新|Unfinished uploads updated|未完了アップロード一覧を更新しました')
-     announceUploads(msg)
-     toast(msg)
+     const m=manualRefreshMessage()
+     announceUploads(m.msg)
+     toast(m.msg,m.bad)
     }
     return 'ok'
+   }
+   const liveStateLabel=(st:TaskRowState):string=>{
+    if(st==='uploading')return t('当前队列上传中|Uploading in queue|キューで送信中')
+    if(st==='waiting')return t('当前队列等待重试|Waiting in queue|キューで再試行待機')
+    if(st==='paused')return t('当前队列已暂停|Paused in queue|キューで一時停止中')
+    if(st==='uncertain')return t('当前队列结果待核实|Unconfirmed in queue|キューで結果未確認')
+    if(st==='cancel_pending')return t('当前队列待确认取消|Cancel pending in queue|キューで中止未確認')
+    if(st==='cancelling')return t('当前队列取消中|Cancelling in queue|キューで中止中')
+    if(st==='error')return t('当前队列已出错|Failed in queue|キューでエラー')
+    return t('当前队列排队中|Queued in queue|キューで待機中')
    }
    const cards=items.map((r,idx)=>{
     const uploadId=String(r.id||'')
@@ -1981,7 +2049,9 @@ function uploadsView(user:User,signal?:AbortSignal){
     const off=typeof r.offset==='number'&&Number.isFinite(r.offset)&&r.offset>=0?r.offset:0
     const pct=total>0?Math.min(100,Math.floor((off/total)*100)):0
     const pendingCancel=isCancelPending(r)
+    const liveState=getActiveUploadTaskState(uploadId)
     const pctTag=h('span','stateTag warn poolTag',total>0?`${pct}% · ${size(off)} / ${size(total)}`:size(total))
+    const liveTag=liveState?h('span','stateTag poolTag',liveStateLabel(liveState)):null
     const pendingTag=pendingCancel?h('span','stateTag bad poolTag',t('待确认取消|Cancel unconfirmed|中止未確認')):null
     const pendingNotice=pendingCancel
      ?h('p','envNotice wrap',t('本设备此前曾请求取消此上传，但服务端尚未确认，该会话仍在服务端保留且对应预留尚未释放。系统不会自动重发取消或自动恢复上传；请点击「重试取消」向服务端确认，或仅在确需继续时手动选择原文件放弃取消并续传。|Cancellation was previously requested on this device, but the server has not confirmed it yet—this session is still open and its reservation has not been released. Nothing will auto-cancel or auto-resume; click "Retry cancel" to confirm with the server, or explicitly choose the original file only if you want to abandon cancellation and resume.|以前この端末で中止を要求しましたが、サーバー側でまだ確認できておらずセッションと予約が残っています。自動で再中止・再開は行いません。「中止を再試行」でサーバーへ確認するか、続行したい場合のみ元のファイルを選択して中止を取りやめて再開してください。'))
@@ -2005,13 +2075,75 @@ function uploadsView(user:User,signal?:AbortSignal){
     const cancelTitle=pendingCancel?'重试取消未完成上传|Retry cancelling unfinished upload|未完了アップロードの中止を再試行':'取消未完成上传|Cancel unfinished upload|未完了アップロードを中止'
     const cancelDetails=`${itemName} (${size(total)}) — ${t('将向服务端请求取消该未完成上传，并按服务端规则释放目标文件夹所有者对应的预留配额（仅当目标为本人目录时会释放您的个人预留；上传至他人共享文件夹时不会增加您的个人可用额度，且不影响已完成的文件）；须经服务端确认后才会从列表移除。|Requests server cancellation for this unfinished upload and releases the reservation on the destination folder owner’s quota (this increases your personal available space only when uploading to your own folder; uploads to another user’s shared folder do not change your personal allowance, and completed files are unaffected). Removed only after server confirmation.|サーバーへこの未完了アップロードの中止を要求し、保存先フォルダ所有者の予約容量を解放します（ご自身のフォルダ宛ての場合のみご自身の予約が解放され、他者の共有フォルダへのアップロードを中止してもご自身の利用可能残量は増えません。完了済みファイルには影響しません）。サーバー確認後に一覧から削除されます。')}`
     const resumeLabel=pendingCancel?'放弃取消并继续|Abandon cancel & resume|中止を取りやめて再開':'选择原文件并继续|Select original and resume|元のファイルで再開'
-    const resumeBtn=canResume(r)
-     ?btn(resumeLabel,()=>resumeTransfer(r),'outline')
-     :null
+    const inLiveQueueNonCancel=Boolean(liveState&&liveState!=='cancel_pending')
+    const canLocalResume=canResume(r)||liveState==='cancel_pending'
+    const resumeBtn=inLiveQueueNonCancel
+     ?btn('在队列中查看|Show in queue|キューで表示',()=>{focusActiveUploadTask(uploadId)},'outline')
+     :(canLocalResume?btn(resumeLabel,()=>resumeTransfer(r),'outline'):null)
     if(resumeBtn){
      resumeBtn.dataset.uploadFocus=`resume:${uploadId}`
-     resumeBtn.setAttribute('aria-label',`${t(resumeLabel)}：${itemName}`)
+     resumeBtn.setAttribute('aria-label',`${inLiveQueueNonCancel?t('在队列中查看|Show in queue|キューで表示'):t(resumeLabel)}：${itemName}`)
     }
+    const noLocalResumeHint=!inLiveQueueNonCancel&&!canLocalResume
+     ?hint('本设备未保存原文件续传记录（可能由其他设备或清理浏览器数据前的会话发起），此处可核实状态或取消以释放预占。|This device does not have the original file resume fingerprint (started on another device or before clearing browser storage). You can verify its status or cancel it here to release reserved space.|この端末には元のファイルの再開記録がありません（別端末またはブラウザデータ削除前の開始）。ここで状態を確認するか中止して予約容量を解放できます。')
+     :null
+    const verifyLabel='核实状态|Verify status|状態を確認'
+    const verifyBtn=btn(verifyLabel,async()=>{
+     if(signal?.aborted||state.user?.id!==uid)return
+     errBox.hidden=true
+     errBox.textContent=''
+     lastUnconfirmedError.delete(uploadId)
+     let ranFreshFetch=false
+     activeVerifies++
+     if(reqCtrl){fetchSeq++;abortReq();pendingRefreshAfterCancel=true}
+     clearRefreshTimer()
+     let res:Awaited<ReturnType<typeof verifyUploadRecord>>
+     try{
+      res=await verifyUploadRecord({
+       id:uploadId,
+       tus:!!r.tus,
+       size:typeof r.size==='number'&&Number.isSafeInteger(r.size)&&r.size>=0?r.size:undefined,
+       name:typeof r.name==='string'?r.name:undefined
+      },signal)
+     }catch(e){
+      if(e instanceof DOMException&&e.name==='AbortError')return
+      throw e
+     }finally{
+      activeVerifies--
+     }
+     try{
+      if(signal?.aborted||state.user?.id!==uid)return
+      if(res.outcome==='unconfirmed'){
+       lastUnconfirmedError.set(uploadId,res.message)
+       errBox.textContent=res.message
+       errBox.hidden=false
+       announceUploads(res.message)
+       toast(res.message,true)
+       return
+      }
+      pendingFocusKey=res.outcome==='active'?`verify:${uploadId}`:nextFocusKey
+      if(activeCancels===0&&activeVerifies===0)pendingRefreshAfterCancel=false
+      const refreshRes=await fetchUploads({showLoading:false})
+      ranFreshFetch=true
+      if(signal?.aborted||state.user?.id!==uid)return
+      if(refreshRes==='failed'){
+       needsOnlineRefresh=true
+       const warnMsg=`${res.message} ${t('但刷新列表与空间用量失败，请点击「刷新」核实最新状态。|However, refreshing the list and space usage failed; click Refresh to verify.|ただし一覧と容量の更新に失敗しました。「更新」で最新状態を確認してください。')}`
+       announceUploads(warnMsg)
+       toast(warnMsg,true)
+       return
+      }
+      announceUploads(res.message)
+      toast(res.message)
+     }finally{
+      if(!ranFreshFetch&&activeCancels===0&&activeVerifies===0&&pendingRefreshAfterCancel&&!signal?.aborted&&state.user?.id===uid){
+       pendingRefreshAfterCancel=false
+       scheduleUploadsRefresh()
+      }
+     }
+    },'outline')
+    verifyBtn.dataset.uploadFocus=`verify:${uploadId}`
+    verifyBtn.setAttribute('aria-label',`${t(verifyLabel)}：${itemName}`)
     let itemCard:HTMLElement|null=null
     const cancelBtn=btn(cancelLabel,()=>{
      let confirmed=false
@@ -2055,7 +2187,7 @@ function uploadsView(user:User,signal?:AbortSignal){
           ?t('该未完成上传已不在服务端（此前已取消或已过期），列表与空间用量已按服务端最新状态更新。|This unfinished upload is no longer on the server (already cancelled or expired). List and space usage refreshed from server.|この未完了アップロードはサーバー上に存在しません（中止済みまたは期限切れ）。一覧と容量をサーバーの最新状態に更新しました。')
           :t('未完成上传已取消，列表与空间用量已按服务端最新状态更新。|Unfinished upload cancelled. List and space usage refreshed from server.|未完了アップロードを中止しました。一覧と容量をサーバーの最新状態に更新しました。')
         pendingFocusKey=nextFocusKey
-        if(activeCancels===0)pendingRefreshAfterCancel=false
+        if(activeCancels===0&&activeVerifies===0)pendingRefreshAfterCancel=false
         const refreshRes=await fetchUploads({showLoading:false})
         ranFreshFetch=true
         if(signal?.aborted||state.user?.id!==uid){
@@ -2088,7 +2220,7 @@ function uploadsView(user:User,signal?:AbortSignal){
         if(d.open)d.close()
         queueMicrotask(()=>{if(!signal?.aborted&&state.user?.id===uid)toast(finalNote,isWarnToast)})
        }finally{
-        if(!ranFreshFetch&&activeCancels===0&&pendingRefreshAfterCancel&&!signal?.aborted&&state.user?.id===uid){
+        if(!ranFreshFetch&&activeCancels===0&&activeVerifies===0&&pendingRefreshAfterCancel&&!signal?.aborted&&state.user?.id===uid){
          pendingRefreshAfterCancel=false
          scheduleUploadsRefresh()
         }
@@ -2108,10 +2240,11 @@ function uploadsView(user:User,signal?:AbortSignal){
     },'danger')
     cancelBtn.dataset.uploadFocus=`cancel:${uploadId}`
     cancelBtn.setAttribute('aria-label',`${t(cancelLabel)}：${itemName}`)
-    const ops=pendingCancel?row(cancelBtn,resumeBtn):row(resumeBtn,cancelBtn)
+    const ops=pendingCancel?row(cancelBtn,verifyBtn,resumeBtn):row(resumeBtn,verifyBtn,cancelBtn)
     itemCard=card(
-     row(h('strong','wrap',itemName),pendingTag,pctTag),
+     row(h('strong','wrap',itemName),liveTag,pendingTag,pctTag),
      pendingNotice,
+     noLocalResumeHint,
      meta,
      errBox,
      ops
@@ -2120,13 +2253,13 @@ function uploadsView(user:User,signal?:AbortSignal){
     return itemCard
    })
    mountedOnce=true
-   contentHost.replaceChildren(summaryCard,...cards)
+   contentHost.replaceChildren(summaryCard,...(unconfirmedBanner?[unconfirmedBanner]:[]),...cards)
    restoreUploadsFocus()
    if(spaceData&&!spaceFresh)scheduleUploadsRefresh()
    if(opts?.manual){
-    const msg=t('未完成上传列表已更新|Unfinished uploads updated|未完了アップロード一覧を更新しました')
-    announceUploads(msg)
-    toast(msg)
+    const m=manualRefreshMessage()
+    announceUploads(m.msg)
+    toast(m.msg,m.bad)
    }
    return 'ok'
   }catch(e){
@@ -2151,7 +2284,7 @@ function uploadsView(user:User,signal?:AbortSignal){
  }
  const scheduleUploadsRefresh=()=>{
   if(signal?.aborted||state.user?.id!==uid)return
-  if(activeCancels>0){pendingRefreshAfterCancel=true;return}
+  if(activeCancels>0||activeVerifies>0||reconcilingInFetch){pendingRefreshAfterCancel=true;return}
   if(typeof navigator!=='undefined'&&navigator.onLine===false){
    needsOnlineRefresh=true
    if(mountedOnce&&reqCtrl){fetchSeq++;abortReq()}
@@ -2161,7 +2294,7 @@ function uploadsView(user:User,signal?:AbortSignal){
   if(refreshTimer)return
   refreshTimer=window.setTimeout(()=>{
    refreshTimer=0
-   if(activeCancels>0){pendingRefreshAfterCancel=true;return}
+   if(activeCancels>0||activeVerifies>0||reconcilingInFetch){pendingRefreshAfterCancel=true;return}
    void fetchUploads({showLoading:false})
   },120)
  }
@@ -2169,7 +2302,8 @@ function uploadsView(user:User,signal?:AbortSignal){
   const d=(ev as CustomEvent<{uid?:string;used?:number;source?:string}>).detail
   if(d?.uid&&(d.uid!==uid||state.user?.id!==uid))return
   if(typeof d?.used==='number'||d?.source==='uploads')return
-  if(activeCancels>0){pendingRefreshAfterCancel=true;return}
+  if(reconcilingInFetch)return
+  if(activeCancels>0||activeVerifies>0){pendingRefreshAfterCancel=true;return}
   scheduleUploadsRefresh()
  }
  window.addEventListener('fileschanged',onUploadsChange,{signal})
@@ -2178,18 +2312,18 @@ function uploadsView(user:User,signal?:AbortSignal){
  window.addEventListener('offline',()=>{needsOnlineRefresh=true},{signal})
  window.addEventListener('pagehide',ev=>{
   if(!ev.persisted||signal?.aborted)return
-  if((reqCtrl||refreshTimer)&&activeCancels===0){fetchSeq++;clearRefreshTimer();abortReq();needsOnlineRefresh=true}
+  if((reqCtrl||refreshTimer)&&activeCancels===0&&activeVerifies===0){fetchSeq++;clearRefreshTimer();abortReq();needsOnlineRefresh=true}
  },{signal})
  window.addEventListener('pageshow',ev=>{
   if(!ev.persisted||signal?.aborted||state.user?.id!==uid)return
-  if(activeCancels>0){pendingRefreshAfterCancel=true;needsOnlineRefresh=true;return}
+  if(activeCancels>0||activeVerifies>0){pendingRefreshAfterCancel=true;needsOnlineRefresh=true;return}
   if(typeof navigator!=='undefined'&&navigator.onLine===false){needsOnlineRefresh=true;return}
   needsOnlineRefresh=false
   scheduleUploadsRefresh()
  },{signal})
  window.addEventListener('online',()=>{
   if(signal?.aborted||state.user?.id!==uid)return
-  if(activeCancels>0){pendingRefreshAfterCancel=true;needsOnlineRefresh=true;return}
+  if(activeCancels>0||activeVerifies>0){pendingRefreshAfterCancel=true;needsOnlineRefresh=true;return}
   if(typeof navigator!=='undefined'&&navigator.onLine===false)return
   if(!needsOnlineRefresh&&mountedOnce)return
   needsOnlineRefresh=false
@@ -2197,7 +2331,7 @@ function uploadsView(user:User,signal?:AbortSignal){
  },{signal})
  document.addEventListener('visibilitychange',()=>{
   if(document.hidden||signal?.aborted||state.user?.id!==uid)return
-  if(activeCancels>0){pendingRefreshAfterCancel=true;needsOnlineRefresh=true;return}
+  if(activeCancels>0||activeVerifies>0){pendingRefreshAfterCancel=true;needsOnlineRefresh=true;return}
   if(typeof navigator!=='undefined'&&navigator.onLine===false)return
   if(!needsOnlineRefresh&&mountedOnce)return
   needsOnlineRefresh=false

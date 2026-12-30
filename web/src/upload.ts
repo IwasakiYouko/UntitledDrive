@@ -111,9 +111,14 @@ type TaskControl={
  onPageHide:()=>void
  onPageShow:()=>void
  sessionId:()=>string
+ state:()=>TaskRowState
+ label:()=>string
+ abandonCancelAndResume:()=>void
+ verifyWithServer:(signal?:AbortSignal)=>Promise<'completed'|'active'|'gone'|'unconfirmed'|'skipped'>
  focus:()=>void
 }
 
+export type TaskRowState='queued'|'uploading'|'waiting'|'paused'|'cancelling'|'cancel_pending'|'uncertain'|'error'|'done'
 export type CancelUploadOutcome='cancelled'|'completed'|'unconfirmed'
 export type CancelUploadResult={
  outcome:CancelUploadOutcome
@@ -128,8 +133,18 @@ export type CancelUploadResult={
  conflictCopyName?:string
  message:string
 }
+export type ReconcileUploadsSummary={
+ completed:number
+ gone:number
+ unconfirmed:number
+ unconfirmedNames:string[]
+}
+export type VerifyUploadResult={
+ outcome:'completed'|'active'|'gone'|'unconfirmed'
+ offset?:number
+ message:string
+}
 
-type TaskRowState='queued'|'uploading'|'waiting'|'paused'|'cancelling'|'cancel_pending'|'uncertain'|'error'|'done'
 const activeTasks=new Set<TaskControl>()
 const pendingCancels=new Map<string,Promise<CancelUploadResult>>()
 const reconcilingUploads=new Map<string,Promise<boolean>>()
@@ -213,14 +228,19 @@ function syncQueueSummary(){
   return
  }
  const rows=Array.from(tasks.querySelectorAll<HTMLElement>('.taskItem'))
- let uploading=0,waiting=0,cancelling=0,queued=0,paused=0,doneCount=0,uncertainCount=0,cancelPendingCount=0,errCount=0
+ let uploading=0,waiting=0,cancelling=0,queued=0,paused=0,unsavedPaused=0,serverSessions=0,doneCount=0,uncertainCount=0,cancelPendingCount=0,errCount=0
  for(const r of rows){
   const st=(r.dataset.taskState||'') as TaskRowState|''
+  const hasSess=r.dataset.hasSession==='1'
+  if(st!=='done'&&hasSess)serverSessions++
   if(st==='uploading')uploading++
   else if(st==='waiting')waiting++
   else if(st==='cancelling')cancelling++
   else if(st==='queued')queued++
-  else if(st==='paused')paused++
+  else if(st==='paused'){
+   paused++
+   if(!hasSess)unsavedPaused++
+  }
   else if(st==='done')doneCount++
   else if(st==='uncertain')uncertainCount++
   else if(st==='cancel_pending')cancelPendingCount++
@@ -231,7 +251,7 @@ function syncQueueSummary(){
  const unconfirmed=uncertainCount+cancelPendingCount
  const attention=errCount+unconfirmed
  const inFlight=uploading+waiting+cancelling+queued
- syncUploadBeforeUnload(inFlight>0)
+ syncUploadBeforeUnload(inFlight>0||unsavedPaused>0)
  tasks.classList.toggle('hasError',errCount>0||cancelPendingCount>0)
  tasks.classList.toggle('hasWarn',errCount===0&&cancelPendingCount===0&&(uncertainCount>0||waiting>0))
  tasks.classList.toggle('allDone',total>0&&doneCount===total)
@@ -279,8 +299,9 @@ function syncQueueSummary(){
   }
  }
  if(unfinishedQueueBtn){
-  unfinishedQueueBtn.hidden=cancelPendingCount===0
-  if(cancelPendingCount>0){
+  const showUnfinished=cancelPendingCount>0||serverSessions>0
+  unfinishedQueueBtn.hidden=!showUnfinished
+  if(showUnfinished){
    unfinishedQueueBtn.textContent=t('查看未完成上传|Unfinished uploads|未完了アップロード')
   }
  }
@@ -299,8 +320,12 @@ function syncQueueSummary(){
 }
 
 function setTaskRowState(line:HTMLElement,st:TaskRowState){
+ const prev=line.dataset.taskState
  line.dataset.taskState=st
  syncQueueSummary()
+ if(prev!==st&&line.dataset.hasSession==='1'&&state.user?.id){
+  notifyUploadStateChanged(state.user.id,line.dataset.sessionId||'')
+ }
 }
 
 function syncDuplicateTaskLabels(){
@@ -336,6 +361,18 @@ function findActiveTask(uploadId:string):TaskControl|undefined{
   if(ctl.sessionId()===uploadId)return ctl
  }
  return undefined
+}
+export function getActiveUploadTaskState(uploadId:string):TaskRowState|''{
+ const task=findActiveTask(uploadId)
+ return task?task.state():''
+}
+export function focusActiveUploadTask(uploadId:string):boolean{
+ const task=findActiveTask(uploadId)
+ if(!task)return false
+ tasks.classList.remove('mini')
+ syncQueueToggle(false)
+ task.focus()
+ return true
 }
 
 function syncQueueToggle(mini:boolean){
@@ -910,6 +947,227 @@ function showRecoveredReceipt(label:string,probed:SessionProbe,showToast=true,ex
  syncQueueSummary()
  if(showToast)toast(msg)
 }
+export async function reconcileUploadsWithServer(
+ uid:string,
+ activeServerIds:Set<string>,
+ signal?:AbortSignal,
+ opts?:{silentToast?:boolean}
+):Promise<ReconcileUploadsSummary>{
+ const summary:ReconcileUploadsSummary={completed:0,gone:0,unconfirmed:0,unconfirmedNames:[]}
+ if(!uid||state.user?.id!==uid)return summary
+ if(isOffline()){
+  needsReceiptReconcile=true
+  for(const ctl of [...activeTasks]){
+   const sid=ctl.sessionId()
+   if(!sid||activeServerIds.has(sid)||pendingCancels.has(sid))continue
+   const st=ctl.state()
+   if(st==='uploading'||st==='cancelling'||st==='done')continue
+   summary.unconfirmed++
+   summary.unconfirmedNames.push(ctl.label()||sid)
+  }
+  try{
+   const prefix='drive.upload.'
+   for(let i=0;i<localStorage.length;i++){
+    const k=localStorage.key(i)
+    if(!k||!k.startsWith(prefix))continue
+    const uploadId=k.slice(prefix.length)
+    if(!uploadId||activeServerIds.has(uploadId)||findActiveTask(uploadId)||pendingCancels.has(uploadId))continue
+    const stamp=readStamp(uploadId)
+    if(!stamp||(stamp.uid&&stamp.uid!==uid))continue
+    summary.unconfirmed++
+    summary.unconfirmedNames.push(stamp.name||uploadId)
+   }
+  }catch{}
+  return summary
+ }
+ const epoch=queueEpoch
+ for(const ctl of [...activeTasks]){
+  if(signal?.aborted||state.user?.id!==uid||epoch!==queueEpoch)return summary
+  const sid=ctl.sessionId()
+  if(!sid||activeServerIds.has(sid)||pendingCancels.has(sid))continue
+  try{
+   const res=await ctl.verifyWithServer(signal)
+   if(res==='completed')summary.completed++
+   else if(res==='gone')summary.gone++
+   else if(res==='unconfirmed'){
+    summary.unconfirmed++
+    summary.unconfirmedNames.push(ctl.label()||sid)
+   }
+  }catch(e){
+   if(e instanceof DOMException&&e.name==='AbortError')return summary
+   summary.unconfirmed++
+   summary.unconfirmedNames.push(ctl.label()||sid)
+  }
+ }
+ const candidates:Array<{uploadId:string;stamp:ResumeStamp}>=[]
+ try{
+  const prefix='drive.upload.'
+  for(let i=0;i<localStorage.length;i++){
+   const k=localStorage.key(i)
+   if(!k||!k.startsWith(prefix))continue
+   const uploadId=k.slice(prefix.length)
+   if(!uploadId||activeServerIds.has(uploadId)||findActiveTask(uploadId)||pendingCancels.has(uploadId))continue
+   const stamp=readStamp(uploadId)
+   if(!stamp||(stamp.uid&&stamp.uid!==uid))continue
+   candidates.push({uploadId,stamp})
+   if(candidates.length>=20)break
+  }
+ }catch{
+  return summary
+ }
+ for(const {uploadId,stamp} of candidates){
+  if(signal?.aborted||state.user?.id!==uid||epoch!==queueEpoch)break
+  if(activeServerIds.has(uploadId)||findActiveTask(uploadId)||pendingCancels.has(uploadId))continue
+  const existing=reconcilingUploads.get(uploadId)
+  if(existing){
+   const ok=await existing.catch(()=>false)
+   if(!ok&&readStamp(uploadId)&&!activeServerIds.has(uploadId)){
+    summary.unconfirmed++
+    summary.unconfirmedNames.push(stamp.name||uploadId)
+   }
+   continue
+  }
+  const tus=stamp.tus!==false
+  const expectedSize=typeof stamp.size==='number'&&Number.isSafeInteger(stamp.size)&&stamp.size>=0?stamp.size:undefined
+  const work=(async():Promise<boolean>=>{
+   try{
+    const probed=await probeUploadSession(sessionPath(uploadId,tus),tus,expectedSize,signal,true)
+    if(state.user?.id!==uid||epoch!==queueEpoch||findActiveTask(uploadId)||pendingCancels.has(uploadId))return false
+    if(probed.completed){
+     forgetUpload(uploadId)
+     showRecoveredReceipt(stamp.name||'',probed,!opts?.silentToast,uid)
+     notifyUploadFilesAndSpaceChanged(uid,probed.parentId)
+     summary.completed++
+     return true
+    }
+    return false
+   }catch(e){
+    if(e instanceof DOMException&&e.name==='AbortError')throw e
+    if(state.user?.id===uid&&epoch===queueEpoch&&e instanceof ApiError&&(e.status===410||(e.status===404&&stamp.uid===uid))){
+     forgetUpload(uploadId)
+     notifyUploadSpaceChanged(uid)
+     summary.gone++
+    }else if(!(e instanceof ApiError&&(e.status===401||e.status===403))){
+     summary.unconfirmed++
+     summary.unconfirmedNames.push(stamp.name||uploadId)
+    }
+    return false
+   }
+  })()
+  reconcilingUploads.set(uploadId,work)
+  try{
+   await work
+  }catch(e){
+   if(e instanceof DOMException&&e.name==='AbortError')break
+  }finally{
+   if(reconcilingUploads.get(uploadId)===work)reconcilingUploads.delete(uploadId)
+  }
+ }
+ if(!signal?.aborted&&state.user?.id===uid&&epoch===queueEpoch){
+  if(summary.unconfirmed===0){
+   needsReceiptReconcile=false
+   reconciledSessions.set(uid,epoch)
+  }else{
+   needsReceiptReconcile=true
+  }
+ }
+ return summary
+}
+export async function verifyUploadRecord(
+ opts:{id:string;tus:boolean;size?:number;name?:string},
+ signal?:AbortSignal
+):Promise<VerifyUploadResult>{
+ const uploadId=opts.id
+ const starterUid=state.user?.id||''
+ if(!uploadId||!starterUid){
+  return {outcome:'unconfirmed',message:t('当前会话不可用，请刷新后重试。|Current session unavailable; refresh and try again.|現在のセッションが利用できません。更新して再試行してください。')}
+ }
+ if(pendingCancels.has(uploadId)){
+  return {outcome:'unconfirmed',message:t(cancellingBusyText)}
+ }
+ const expectedSize=typeof opts.size==='number'&&Number.isSafeInteger(opts.size)&&opts.size>=0?opts.size:undefined
+ const existing=findActiveTask(uploadId)
+ if(existing){
+  const curState=existing.state()
+  if(curState==='uploading'||curState==='cancelling'){
+   return {outcome:'active',message:t('该上传正在当前队列中执行，请在上传队列面板查看实时状态。|This upload is currently active in your queue; check the upload panel for live status.|このアップロードは現在のキューで進行中です。アップロードパネルで最新状態を確認してください。')}
+  }
+  try{
+   const res=await existing.verifyWithServer(signal)
+   if(res==='completed'){
+    return {outcome:'completed',message:t('已核实：该文件已在服务端完成保存，可在上传队列点击「查看文件」。|Verified: this file is already saved on the server. Click "View file" in the upload queue.|確認済み：このファイルはサーバーに保存完了しています。アップロードキューの「ファイルを表示」から確認できます。')}
+   }
+   if(res==='gone'){
+    return {outcome:'gone',message:t('已核实：该上传会话已不在服务端（已取消或已过期），列表、队列与空间用量已同步更新。|Verified: this upload session is no longer on the server (cancelled or expired). List, queue, and space usage have been updated.|確認済み：このアップロードセッションはサーバー上に存在しません（中止済みまたは期限切れ）。一覧・キュー・容量を更新しました。')}
+   }
+   if(res==='active'||res==='skipped'){
+    const isPendingCancel=isCancelPending({id:uploadId})
+    return {
+     outcome:'active',
+     message:t(isPendingCancel
+      ?'已核实：该上传会话仍在服务端保留，先前取消尚未生效；请点击「重试取消」或「放弃取消并继续」。|Verified: this upload session is still open on the server (previous cancellation has not taken effect). Click "Retry cancel" or "Abandon cancel & resume".|確認済み：このセッションはサーバー上に残っており、先ほどの中止はまだ反映されていません。「中止を再試行」または「中止を取りやめて再開」を選択してください。'
+      :'已核实：该上传会话仍在服务端保留，可在上传队列中继续或取消。|Verified: this upload session is still open on the server; you can resume or cancel it in the upload queue.|確認済み：このセッションはサーバー上に残っています。アップロードキューから再開または中止できます。')
+    }
+   }
+   return {outcome:'unconfirmed',message:t('网络或服务暂时不可用，未能核实服务端最新状态（未自动重传或取消）；请稍后重试核实。|Network or server unavailable; could not verify the latest server status (nothing was auto-retried or cancelled). Try again later.|ネットワークまたはサーバー障害のため最新状態を確認できませんでした（自動再送信・中止は行いません）。後で再度確認してください。')}
+  }catch(e){
+   if(e instanceof DOMException&&e.name==='AbortError')throw e
+   return {outcome:'unconfirmed',message:message(e)}
+  }
+ }
+ try{
+  const probed=await probeUploadSession(sessionPath(uploadId,opts.tus),opts.tus,expectedSize,signal,true)
+  if(state.user?.id!==starterUid){
+   return {outcome:'unconfirmed',message:t('登录状态已变化，未应用核实结果。|Signed-in account changed; verification result discarded.|ログイン状態が変更されたため確認結果を破棄しました。')}
+  }
+  if(probed.completed){
+   const stampName=readStamp(uploadId)?.name||opts.name||''
+   forgetUpload(uploadId)
+   dropUploadTask(uploadId)
+   showRecoveredReceipt(stampName,probed,false,starterUid)
+   notifyUploadFilesAndSpaceChanged(starterUid,probed.parentId)
+   const actualName=(probed.conflictCopy?probed.conflictCopyName:'')||probed.fileName||stampName
+   const msg=probed.conflictCopy?conflictCopyMessage(actualName):recoveredCompletedMessage(actualName)
+   return {outcome:'completed',offset:probed.offset,message:msg}
+  }
+  const l=lang()
+  const progressStr=expectedSize!==undefined?`${size(probed.offset)} / ${size(expectedSize)}`:size(probed.offset)
+  const pending=isCancelPending({id:uploadId})
+  const msg=pending
+   ?(l==='en'
+    ?`Verified: server still holds this session (${progressStr}); previous cancellation has not taken effect. Click "Retry cancel" or "Abandon cancel & resume".`
+    :l==='ja'
+     ?`確認済み：サーバー上にセッションが残っています（${progressStr}）。先ほどの中止は未反映のため「中止を再試行」または「中止を取りやめて再開」を押してください。`
+     :`已核实：该会话仍在服务端保留（已收 ${progressStr}），先前取消尚未生效；请点击「重试取消」或「放弃取消并继续」。`)
+   :(l==='en'
+    ?`Verified: server holds ${progressStr} and this session is still active. Choose the original file to resume, or cancel to free reserved space.`
+    :l==='ja'
+     ?`確認済み：サーバーに ${progressStr} が保存されておりセッションは有効です。元のファイルを選択して再開するか、中止して予約容量を解放できます。`
+     :`已核实：服务端已确认收到 ${progressStr}，会话仍有效；可选择原文件继续，或取消以释放预占空间。`)
+  return {outcome:'active',offset:probed.offset,message:msg}
+ }catch(e){
+  if(e instanceof DOMException&&e.name==='AbortError')throw e
+  if(state.user?.id===starterUid&&e instanceof ApiError&&(e.status===404||e.status===410)){
+   forgetUpload(uploadId)
+   dropUploadTask(uploadId)
+   notifyUploadSpaceChanged(starterUid)
+   return {
+    outcome:'gone',
+    message:t('已核实：该上传会话已不在服务端（已取消或已过期），列表与空间用量已同步更新。|Verified: this upload session is no longer on the server (cancelled or expired). List and space usage have been updated.|確認済み：このアップロードセッションはサーバー上に存在しません（中止済みまたは期限切れ）。一覧と容量を更新しました。')
+   }
+  }
+  const waitSec=e instanceof ApiError&&e.retryAfterMs!==undefined&&e.retryAfterMs>0?Math.ceil(e.retryAfterMs/1000):0
+  const l=lang()
+  const errMsg=e instanceof TypeError||isOffline()
+   ?t('网络连接中断，未能向服务端核实该上传的最新状态（未自动重传或取消）；恢复网络后请重试核实。|Connection interrupted; could not verify the latest server status (no auto-retry or cancel was triggered). Try again once back online.|ネットワークが切断され最新状態を確認できませんでした（自動再送信・中止は行いません）。復旧後に再度確認してください。')
+   :waitSec>0
+    ?(l==='en'?`Server is busy; could not verify status right now (no auto-retry or cancel). Try verifying again after ${waitSec}s.`
+     :l==='ja'?`サーバーが混み合っており現在状態を確認できません（自動再送信・中止は行いません）。${waitSec}秒後に再度確認してください。`
+     :`服务器暂时繁忙，暂未能核实状态（未自动重传或取消），请在 ${waitSec} 秒后重试核实。`)
+    :message(e)
+  return {outcome:'unconfirmed',message:errMsg}
+ }
+}
 export async function reconcilePendingUploadReceipts(
  uid:string,
  signal?:AbortSignal,
@@ -942,7 +1200,8 @@ export async function reconcilePendingUploadReceipts(
   if(opts?.skipIds?.has(uploadId)||findActiveTask(uploadId)||pendingCancels.has(uploadId))continue
   const existing=reconcilingUploads.get(uploadId)
   if(existing){
-   await existing.catch(()=>{})
+   const ok=await existing.catch(()=>false)
+   if(!ok&&readStamp(uploadId)&&!opts?.skipIds?.has(uploadId))hadTransientError=true
    continue
   }
   const tus=stamp.tus!==false
@@ -1252,6 +1511,27 @@ export function resumeTransfer(record:Data,opts?:{allowAbandonCancel?:boolean}){
  }
  const existingTask=findActiveTask(rid)
  if(existingTask){
+  if(existingTask.state()==='cancel_pending'){
+   if(!opts?.allowAbandonCancel){
+    const d=modal(
+     '放弃待确认取消并继续上传|Abandon pending cancel and resume|未確認の中止を取りやめて再開',
+     h('p','wrap',t('此上传此前曾在本设备请求取消，但服务端尚未确认取消（会话仍在服务端保留，对应预留尚未释放）。继续上传将放弃先前的取消意图并尝试续传；如仍想取消，请关闭此框并点击「重试取消」。|You previously requested cancellation for this upload on this device, but the server has not confirmed it yet (the session is still open and its reservation has not been released). Continuing will abandon that pending cancel and resume uploading; if you still want to cancel, close this dialog and click "Retry cancel".|このアップロードは以前この端末で中止を要求しましたが、サーバー側でまだ確認できていません（セッションと予約が残っています）。続行すると先ほどの中止を取りやめて再開します。中止したい場合は閉じて「中止を再試行」を押してください。')),
+     row(
+      btn('取消|Cancel|キャンセル',()=>d.close(),'outline'),
+      btn('放弃取消并继续|Abandon cancel & resume|中止を取りやめて再開',()=>{
+       d.close()
+       resumeTransfer(record,{allowAbandonCancel:true})
+      },'primary')
+     )
+    )
+    return
+   }
+   tasks.classList.remove('mini')
+   syncQueueToggle(false)
+   existingTask.abandonCancelAndResume()
+   existingTask.focus()
+   return
+  }
   tasks.classList.remove('mini')
   syncQueueToggle(false)
   existingTask.focus()
@@ -1272,8 +1552,10 @@ export function resumeTransfer(record:Data,opts?:{allowAbandonCancel?:boolean}){
   )
   return
  }
+ const expectedUid=state.user?.id||''
  const picker=input('file','file')
  picker.onchange=()=>{
+  if(expectedUid&&state.user?.id!==expectedUid)return
   if(rid&&pendingCancels.has(rid)){
    toast(t(cancellingBusyText))
    return
@@ -1420,7 +1702,19 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   let matchVersion=''
   let conflictKind=''
   let targetParentId=parent
-  let session=resumeId?sessionPath(resumeId,resumeTus):''
+  let session=''
+  const setSession=(next:string)=>{
+   session=next
+   if(next){
+    line.dataset.hasSession='1'
+    line.dataset.sessionId=decodeURIComponent(next.split('/').pop()||'')
+   }else{
+    delete line.dataset.hasSession
+    delete line.dataset.sessionId
+   }
+   syncQueueSummary()
+  }
+  if(resumeId)setSession(sessionPath(resumeId,resumeTus))
   let isTus=resumeId?resumeTus:true
   let paused=false,cancelled=false,completedDone=false,cancelling=false,cancelPending=false,cancelWaitingOnline=false,resolving=false,running=false,waitingOnline=false,onlinePrompted=false,sawOffline=false,waitingForNetwork=false,started=false,interruptedByPageHide=false,pageShowProbing=false,directInFlight=false,directUncertain=false,directUncertainNeedsRefresh=false,sessionUncertain=false,inFlightMaybeCompleted=false
   let lastOffset=0,runSeq=0,retryNotBefore=0
@@ -1647,7 +1941,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    closeActiveConfirmDlg()
    clearWaitTimer()
    clearBackoffWaiter()
-   session=''
+   setSession('')
    const actualName=(info.conflictCopy?info.conflictCopyName:'')||info.fileName||file.name
    if(actualName&&actualName!==file.name){
     const display=dirPrefix+actualName
@@ -1775,7 +2069,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
        }
        if(!alive(seq)||cancelling)return
        if(res.outcome==='completed'){
-        cancelled=false;forget();session='';lastOffset=0
+        cancelled=false;forget();setSession('');lastOffset=0
         completeTaskUI({
          fileId:res.fileId||'',
          fileName:res.fileName||'',
@@ -1816,7 +2110,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
         if(hasCancelWait&&gated===0)setStatus(conflictCancelWaitText(0,folderOnly),false,'polite')
         return
        }
-       forget();session='';lastOffset=0
+       forget();setSession('');lastOffset=0
        notifyUploadSpaceChanged(owner?.id)
       }
       if(!alive(seq)||cancelling)return
@@ -1939,14 +2233,14 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     }
     if(res.outcome==='cancelled'){
      cancelled=true;cancelling=false;cancelPending=false;cancelWaitingOnline=false
-     forget();session='';lastOffset=0
+     forget();setSession('');lastOffset=0
      cleanupTask()
      if(hadSession)notifyUploadSpaceChanged(owner?.id)
      return res
     }
     if(res.outcome==='completed'){
      cancelled=false;cancelling=false;cancelPending=false;cancelWaitingOnline=false
-     forget();session='';lastOffset=0
+     forget();setSession('');lastOffset=0
      completeTaskUI({
       fileId:res.fileId||'',
       fileName:res.fileName||'',
@@ -2058,7 +2352,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     interruptedByPageHide=false
     sessionUncertain=false
     if(probed.completed){
-     forget();session='';lastOffset=file.size;waitingOnline=false;retryNotBefore=0
+     forget();setSession('');lastOffset=file.size;waitingOnline=false;retryNotBefore=0
      clearWaitTimer();clearBackoffWaiter()
      completeTaskUI({
       fileId:probed.fileId,
@@ -2089,7 +2383,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     if(e instanceof DOMException&&e.name==='AbortError')return
     if(e instanceof ApiError&&e.status===410){
      interruptedByPageHide=false;sessionUncertain=false
-     forget();session='';lastOffset=0;waitingOnline=false;retryNotBefore=0
+     forget();setSession('');lastOffset=0;waitingOnline=false;retryNotBefore=0
      const info=describeUploadError(e,false)
      setStatus('! '+info.text,true)
      setTaskRowState(line,'error')
@@ -2099,7 +2393,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     }
     if(e instanceof ApiError&&e.status===404){
      interruptedByPageHide=false;sessionUncertain=false
-     forget();session='';lastOffset=0;waitingOnline=false;retryNotBefore=0
+     forget();setSession('');lastOffset=0;waitingOnline=false;retryNotBefore=0
      setStatus(t('⏸ 原上传会话已不在服务端（可能已在其他页面取消或已过期），可点击“重新上传”从头开始，或取消关闭此任务。|⏸ The original upload session is no longer on the server (it may have been cancelled elsewhere or expired). Click "Upload again" to start a new upload, or cancel to dismiss.|⏸ 元のアップロードセッションはサーバー上に存在しません（他で中止されたか期限切れの可能性があります）。「再アップロード」からやり直すか、中止して閉じてください。'))
      setTaskRowState(line,'error')
      renderRecoveryActions(probeSeq,{kind:'expired'},e)
@@ -2191,6 +2485,87 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     renderRecoveryActions(hSeq,{kind:'transient'},new TypeError())
    },
    sessionId:uploadId,
+   state:()=>((line.dataset.taskState||'queued') as TaskRowState),
+   label:currentLabel,
+   abandonCancelAndResume:()=>{
+    if(!cancelPending||cancelling||running||completedDone||cancelled||!line.isConnected||epoch!==queueEpoch||state.user!==owner)return
+    const uid=uploadId()
+    cancelPending=false;cancelWaitingOnline=false;paused=true
+    if(uid)clearCancelPending(uid)
+    clearWaitTimer()
+    const aSeq=++runSeq
+    if(Date.now()>=retryNotBefore){
+     void run()
+     return
+    }
+    const pausedRatio=file.size>0?Math.max(0,Math.min(1,lastOffset/file.size)):0
+    bar.value=pausedRatio
+    bar.setAttribute('aria-valuetext',`${Math.floor(pausedRatio*100)}%`)
+    const pct=file.size>0?Math.floor((lastOffset/file.size)*100)+'% · ':''
+    const pausedText='⏸ '+t('已暂停|Paused|一時停止')+' · '+pct+size(file.size)+t('（已保存断点，离页后可在「未完成上传」续传）| (checkpoint saved; resumable in Unfinished uploads after leaving)|（中断位置を保存済み。離脱後も「未完了アップロード」から再開可能）')
+    const resumeBtn=taskBtn('继续|Resume|再開',()=>{if(alive(aSeq)&&Date.now()>=retryNotBefore)return run()})
+    const gatedSec=gateRetryButton(resumeBtn,aSeq,()=>setStatus(pausedText),s=>setStatus(pausedText+' · '+pausedWaitSuffix(s),false,'off'))
+    setStatus(gatedSec>0?pausedText+' · '+pausedWaitSuffix(gatedSec):pausedText)
+    setTaskRowState(line,'paused')
+    replaceOps(resumeBtn,makeCancelBtn())
+   },
+   verifyWithServer:async(sig?:AbortSignal):Promise<'completed'|'active'|'gone'|'unconfirmed'|'skipped'>=>{
+    if(completedDone||cancelled||running||cancelling||resolving||!session||!line.isConnected||epoch!==queueEpoch||state.user!==owner)return 'skipped'
+    const vSeq=runSeq
+    const vSession=session
+    const vTus=isTus
+    const vUid=uploadId()
+    const wasCancelPending=cancelPending
+    try{
+     const probed=await probeUploadSession(vSession,vTus,file.size,sig,true)
+     if(sig?.aborted||vSeq!==runSeq||running||cancelling||resolving||completedDone||cancelled||session!==vSession||!line.isConnected||epoch!==queueEpoch||state.user!==owner)return 'skipped'
+     if(probed.completed){
+      forget();setSession('');lastOffset=file.size;waitingOnline=false;cancelPending=false;cancelWaitingOnline=false;retryNotBefore=0
+      clearWaitTimer();clearBackoffWaiter()
+      completeTaskUI({
+       fileId:probed.fileId,
+       fileName:probed.fileName,
+       parentId:probed.parentId!==undefined?probed.parentId:targetParentId,
+       conflictCopy:probed.conflictCopy,
+       conflictCopyName:probed.conflictCopyName,
+       recovered:true
+      },false)
+      return 'completed'
+     }
+     if(probed.offset>lastOffset){
+      lastOffset=probed.offset
+      if(file.size>0){
+       const ratio=Math.max(0,Math.min(1,probed.offset/file.size))
+       bar.value=ratio
+       bar.setAttribute('aria-valuetext',`${Math.floor(ratio*100)}%`)
+      }
+     }
+     return 'active'
+    }catch(e){
+     if(e instanceof DOMException&&e.name==='AbortError')throw e
+     if(sig?.aborted||vSeq!==runSeq||running||cancelling||resolving||completedDone||cancelled||session!==vSession||!line.isConnected||epoch!==queueEpoch||state.user!==owner)return 'skipped'
+     if(e instanceof ApiError&&(e.status===410||e.status===404)){
+      forget();setSession('');lastOffset=0;waitingOnline=false;retryNotBefore=0
+      clearWaitTimer();clearBackoffWaiter()
+      if(wasCancelPending){
+       cancelled=true;cancelPending=false;cancelWaitingOnline=false
+       cleanupTask()
+       if(vUid)notifyUploadSpaceChanged(owner?.id)
+       return 'gone'
+      }
+      sessionUncertain=false;interruptedByPageHide=false;paused=false
+      const expiredText=e.status===410
+       ?describeUploadError(e,false).text
+       :t('⏸ 原上传会话已不在服务端（可能已在其他页面取消或已过期），可点击“重新上传”从头开始，或取消关闭此任务。|⏸ The original upload session is no longer on the server (it may have been cancelled elsewhere or expired). Click "Upload again" to start a new upload, or cancel to dismiss.|⏸ 元のアップロードセッションはサーバー上に存在しません（他で中止されたか期限切れの可能性があります）。「再アップロード」からやり直すか、中止して閉じてください。')
+      setStatus(e.status===410?'! '+expiredText:expiredText,e.status===410)
+      setTaskRowState(line,'error')
+      renderRecoveryActions(vSeq,{kind:'expired'},e)
+      notifyUploadSpaceChanged(owner?.id)
+      return 'gone'
+     }
+     return 'unconfirmed'
+    }
+   },
    focus:()=>line.focus()
   }
   activeTasks.add(ctl)
@@ -2255,7 +2630,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
      return
     }
     const pct=file.size>0?Math.floor((lastOffset/file.size)*100)+'% · ':''
-    const pausedText='⏸ '+t('已暂停|Paused|一時停止')+' · '+pct+size(file.size)
+    const checkpointNote=session
+     ?t('（已保存断点，离页后可在「未完成上传」续传）| (checkpoint saved; resumable in Unfinished uploads after leaving)|（中断位置を保存済み。離脱後も「未完了アップロード」から再開可能）')
+     :t('（尚未建立服务端断点，关闭页面将丢失此任务）| (no server checkpoint yet; closing the page will lose this task)|（サーバー中断位置が未作成のため、ページを閉じると失われます）')
+    const pausedText='⏸ '+t('已暂停|Paused|一時停止')+' · '+pct+size(file.size)+checkpointNote
     const resumeBtn=taskBtn('继续|Resume|再開',()=>{if(alive(pauseSeq)&&Date.now()>=retryNotBefore)return run()})
     const gatedSec=gateRetryButton(resumeBtn,pauseSeq,()=>setStatus(pausedText),s=>setStatus(pausedText+' · '+pausedWaitSuffix(s),false,'off'))
     setStatus(gatedSec>0?pausedText+' · '+pausedWaitSuffix(gatedSec):pausedText)
@@ -2384,9 +2762,14 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
           recovered:false
          },true)
         }else{
-         session=sessionPath(createdId,true)
+         setSession(sessionPath(createdId,true))
          lastOffset=createdOffset
          saveStamp(createdId,file,true)
+         if(paused&&!sessionUncertain){
+          const pct=file.size>0?Math.floor((lastOffset/file.size)*100)+'% · ':''
+          const pausedText='⏸ '+t('已暂停|Paused|一時停止')+' · '+pct+size(file.size)+t('（已保存断点，离页后可在「未完成上传」续传）| (checkpoint saved; resumable in Unfinished uploads after leaving)|（中断位置を保存済み。離脱後も「未完了アップロード」から再開可能）')
+          if(Date.now()>=retryNotBefore)setStatus(pausedText)
+         }
          if(waitingOnline&&!paused)interruptedByPageHide=true
          notifyUploadSpaceChanged(owner?.id)
         }
@@ -2404,7 +2787,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
        return
       }
       if(!createdId)throw Error(t('无法创建上传会话|Failed to start upload|アップロードを開始できません'))
-      session=sessionPath(createdId,true)
+      setSession(sessionPath(createdId,true))
       offset=createdOffset
       lastOffset=offset
       saveStamp(createdId,file,true)
@@ -2676,11 +3059,11 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     }
     if(e instanceof ApiError&&e.status===410){
      const hadSess=!!session
-     forget();session='';lastOffset=0;retryNotBefore=0
+     forget();setSession('');lastOffset=0;retryNotBefore=0
      if(hadSess)notifyUploadSpaceChanged(owner?.id)
     }
     if(session&&sessionRequested&&e instanceof ApiError&&e.status===404){
-     forget();session='';lastOffset=0;retryNotBefore=0
+     forget();setSession('');lastOffset=0;retryNotBefore=0
      waitingOnline=false;onlinePrompted=false;sawOffline=false;directUncertain=false;directUncertainNeedsRefresh=false;sessionUncertain=false
      setStatus(t('⏸ 原上传会话已不在服务端（可能已在其他页面取消或已过期），可点击“重新上传”从头开始，或取消关闭此任务。|⏸ The original upload session is no longer on the server (it may have been cancelled elsewhere or expired). Click "Upload again" to start a new upload, or cancel to dismiss.|⏸ 元のアップロードセッションはサーバー上に存在しません（他で中止されたか期限切れの可能性があります）。「再アップロード」からやり直すか、中止して閉じてください。'))
      setTaskRowState(line,'error')
