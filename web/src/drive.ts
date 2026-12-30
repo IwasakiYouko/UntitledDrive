@@ -8,7 +8,7 @@ import {
   field, img, title, hint, t, lang, state, toast, actionToast, fail, message, modal,
   ask, isUncertainResponse, facts, date, size, footer, pref, prefs, labels,
   save, remove, retry, closeText, empty, refresh,
-  views, category, downloadText, lazyChunk, isChunkLoadError, isModuleExecError, showChunkLoadNotice, notifSync, isCursorId, cursorGreater, fileReasonPriority, imeEvent, trackIme, entryLocation, copyStrict, statusName, validateEntryName, type Action, type ActionToastOptions, type Child
+  views, category, downloadText, lazyChunk, isChunkLoadError, isModuleExecError, showChunkLoadNotice, notifSync, isCursorId, cursorGreater, fileReasonPriority, imeEvent, trackIme, entryLocation, copyStrict, statusName, validateEntryName, writeFocusIntent, consumeFocusIntent, type Action, type ActionToastOptions, type Child
 } from './ui'
 
 import type {AudioPlaylistLoader} from './media'
@@ -274,44 +274,6 @@ function mediaInfoFacts(m?:MediaInfo):Data|null{
  return Object.keys(res).length?res:null
 }
 const openFolder=(key='')=>go('files/'+id(key))
-const FOCUS_INTENT_KEY='drive.focusFile'
-const FOCUS_INTENT_TTL_MS=30000
-interface FocusIntent{
- id:string
- page:'files'|'trash'
- parent:string
- uid:string
- ts:number
-}
-function writeFocusIntent(fileId:string,page:'files'|'trash',parentId='',uid=''){
- if(!fileId)return
- const payload:FocusIntent={id:fileId,page,parent:parentId,uid,ts:Date.now()}
- try{sessionStorage.setItem(FOCUS_INTENT_KEY,JSON.stringify(payload))}catch{}
-}
-function consumeFocusIntent(page:string,parentId:string,uid:string):string{
- let raw=''
- try{raw=sessionStorage.getItem(FOCUS_INTENT_KEY)||''}catch{return ''}
- if(!raw)return ''
- try{sessionStorage.removeItem(FOCUS_INTENT_KEY)}catch{}
- if(!raw.startsWith('{')){
-  return page==='files'?raw:''
- }
- try{
-  const parsed=JSON.parse(raw) as Partial<FocusIntent>
-  const idVal=typeof parsed?.id==='string'?parsed.id:''
-  const pg=parsed?.page
-  const par=typeof parsed?.parent==='string'?parsed.parent:''
-  const intentUid=typeof parsed?.uid==='string'?parsed.uid:''
-  const ts=typeof parsed?.ts==='number'?parsed.ts:0
-  if(!idVal||(pg!=='files'&&pg!=='trash'))return ''
-  if(ts>0&&Date.now()-ts>FOCUS_INTENT_TTL_MS)return ''
-  if(intentUid&&uid&&intentUid!==uid)return ''
-  if(pg!==page||par!==parentId)return ''
-  return idVal
- }catch{
-  return ''
- }
-}
 function snapshotEntries(xs:Entry[]):Entry[]{
  const snap:Entry[]=[]
  const seen=new Set<string>()
@@ -3259,7 +3221,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  topSpacer.setAttribute('aria-hidden','true');topSpacer.setAttribute('role','presentation')
  bottomSpacer.setAttribute('aria-hidden','true');bottomSpacer.setAttribute('role','presentation')
  let filterText=''
- let mountedOnce=false,initialLoading=false,listGen=0,handledUrlPreview=false
+ let mountedOnce=false,initialLoading=false,listGen=0,fetchSeq=0,handledUrlPreview=false
  type RefreshAckEntry={targetCursor:string;resync:boolean;fn:(ok:boolean,appliedCursor?:string)=>void}
  type PendingRefresh={reason:string;resync:boolean;targetCursor:string;hasOpaque:boolean;acks:RefreshAckEntry[]}
  let refreshInFlight=false,refreshCtrl:AbortController|null=null,fetchCtrl:AbortController|null=null
@@ -6474,7 +6436,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
  }
  const folderParams=(cursor=''):Record<string,string>=>home?{sort:sort.value,order:desc?'desc':'asc',limit:String(FOLDER_PAGE_SIZE),...(cursor?{cursor}:{})}:search?{...filters,...(type.value?{type:type.value}:{})}:filters
- signal.addEventListener('abort',()=>{clearDetails();pendingPagerFocus=false;pendingBlankFilterRetryFocus=false;abortLoadMore(false);resetFilterTail();cancelRefreshTimers();listGen++;const dropped=pendingRefresh?.acks||[];pendingRefresh=null;flushAckEntries(dropped,false);refreshCtrl?.abort();refreshCtrl=null;fetchCtrl?.abort();fetchCtrl=null})
+ signal.addEventListener('abort',()=>{clearDetails();pendingPagerFocus=false;pendingBlankFilterRetryFocus=false;abortLoadMore(false);resetFilterTail();cancelRefreshTimers();listGen++;fetchSeq++;const dropped=pendingRefresh?.acks||[];pendingRefresh=null;flushAckEntries(dropped,false);refreshCtrl?.abort();refreshCtrl=null;fetchCtrl?.abort();fetchCtrl=null})
  const fetchFilterTail=async(append:boolean)=>{
   if(!isFilterTailActive()||initialLoading||signal.aborted)return
   if(skewUnreliable){if(skewStale)guardUnreliableList();else needsFilterResume=true;return}
@@ -6692,7 +6654,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  const fetchFiles=async(fromRetry=false,fromUnavailRefresh=false)=>{
   if(signal.aborted)return
-  const gen=++listGen
+  const gen=++listGen,myFetchSeq=++fetchSeq
   abortDetailFetch()
   abortFocusLookup()
   cancelRefreshTimers()
@@ -6782,14 +6744,14 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      if(trash){
       draw()
       queueMicrotask(()=>{
-       if(signal.aborted||gen!==listGen||document.querySelector('dialog[open]')||focus?.id!==matched.id)return
+       if(signal.aborted||myFetchSeq!==fetchSeq||document.querySelector('dialog[open]')||focus?.id!==matched.id)return
        focusEntry(matched.id,'name',true)
        entryRow(matched.id)?.scrollIntoView({block:'nearest'})
       })
      }else if(!matchMedia('(min-width:1280px)').matches){
       openInspector(null,true)
       queueMicrotask(()=>{
-       if(signal.aborted||gen!==listGen||document.querySelector('dialog[open]')||focus?.id!==matched.id)return
+       if(signal.aborted||myFetchSeq!==fetchSeq||document.querySelector('dialog[open]')||focus?.id!==matched.id)return
        renderRowsFn?.(true)
        entryRow(matched.id)?.scrollIntoView({block:'nearest'})
       })
@@ -6797,7 +6759,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
       inspect=true
       draw()
       queueMicrotask(()=>{
-       if(signal.aborted||gen!==listGen||document.querySelector('dialog[open]')||focus?.id!==matched.id)return
+       if(signal.aborted||myFetchSeq!==fetchSeq||document.querySelector('dialog[open]')||focus?.id!==matched.id)return
        focusEntry(matched.id,'name',true)
        entryRow(matched.id)?.scrollIntoView({block:'nearest'})
       })
@@ -6814,7 +6776,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      abortFocusLookup()
      const lookupCtrl=new AbortController()
      focusLookupCtrl=lookupCtrl
-     const isLookupStale=()=>signal.aborted||lookupCtrl.signal.aborted||gen!==listGen||filterViewGen!==snapFilterGen||selGen!==snapSelGen||selected.size>0||selectMode||Boolean(focus)||Boolean(document.querySelector('dialog[open]'))
+     const isLookupStale=()=>signal.aborted||lookupCtrl.signal.aborted||myFetchSeq!==fetchSeq||filterViewGen!==snapFilterGen||selGen!==snapSelGen||selected.size>0||selectMode||Boolean(focus)||Boolean(document.querySelector('dialog[open]'))
      void api<Entry>(filePath(targetId),'GET',undefined,lookupCtrl.signal).then(fetched=>{
       if(focusLookupCtrl===lookupCtrl)focusLookupCtrl=null
       if(isLookupStale())return
@@ -6823,7 +6785,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
        focusVisibleMatched(visible[lateIdx],lateIdx)
        return
       }
-      if(fetched&&fetched.id===targetId&&(fetched.parentId||'')===parent&&(parent||!fetched.shareRootId)){
+      if(pageHasMore&&fetched&&fetched.id===targetId&&(fetched.parentId||'')===parent&&(parent||!fetched.shareRootId)){
        pinnedFocus=fetched
        focus=fetched
        openInspector(null,true)
@@ -7389,6 +7351,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   ask(leaveShareLabel,leaveShareConfirm(rootName,subName),async()=>{
    if(leavingCurrentShare||signal.aborted)return
    leavingCurrentShare=true
+   abortFocusLookup()
+   fetchSeq++
    cancelRefreshTimers()
    fetchCtrl?.abort();fetchCtrl=null;initialLoading=false;offlineDuringFetch=false
    refreshCtrl?.abort();refreshCtrl=null;refreshInFlight=false;inFlightRefreshReason='';offlineDuringRefresh=false

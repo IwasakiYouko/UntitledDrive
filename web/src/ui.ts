@@ -1546,6 +1546,47 @@ export function consumePostLogin(){
   return sanitizeInternalReturnRoute(raw)
  }catch{return ''}
 }
+const focusIntentKey='drive.focusFile'
+const focusIntentTtlMs=30000
+interface FocusIntent{
+ id:string
+ page:'files'|'trash'
+ parent:string
+ uid:string
+ ts:number
+}
+export function clearFocusIntent(){
+ try{sessionStorage.removeItem(focusIntentKey)}catch{}
+}
+export function writeFocusIntent(fileId:string,page:'files'|'trash',parentId='',uid=''){
+ if(!fileId)return
+ const payload:FocusIntent={id:fileId,page,parent:parentId,uid,ts:Date.now()}
+ try{sessionStorage.setItem(focusIntentKey,JSON.stringify(payload))}catch{}
+}
+export function consumeFocusIntent(page:string,parentId:string,uid:string):string{
+ let raw=''
+ try{raw=sessionStorage.getItem(focusIntentKey)||''}catch{return ''}
+ if(!raw)return ''
+ clearFocusIntent()
+ if(!raw.startsWith('{')){
+  return page==='files'?raw:''
+ }
+ try{
+  const parsed=JSON.parse(raw) as Partial<FocusIntent>
+  const idVal=typeof parsed?.id==='string'?parsed.id:''
+  const pg=parsed?.page
+  const par=typeof parsed?.parent==='string'?parsed.parent:''
+  const intentUid=typeof parsed?.uid==='string'?parsed.uid:''
+  const ts=typeof parsed?.ts==='number'?parsed.ts:0
+  if(!idVal||(pg!=='files'&&pg!=='trash'))return ''
+  if(ts>0&&Date.now()-ts>focusIntentTtlMs)return ''
+  if(intentUid&&intentUid!==uid)return ''
+  if(pg!==page||par!==parentId)return ''
+  return idVal
+ }catch{
+  return ''
+ }
+}
 const setupDraftSlot='drive.setup.v1',setupOutcomeSlot='drive.setup.outcome.v1',setupProxyWarnSlot='drive.setup.proxy.v1'
 export function hasSetupOutcomeHint(){
  try{return Boolean(sessionStorage.getItem(setupOutcomeSlot))}catch{return false}

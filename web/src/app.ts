@@ -6,7 +6,7 @@ import {
   field, title, hint, t, lang, state, toast, fail, message, load, modal, size,
   appearance, abortPendingLangPref, customSchemeFallbackNotice, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
   announcementBanner, verifyEmailBanner, colors, normalizeLangCode, views, sections, adminPages,
-  clearVerifyReturn, savePostLogin, clearPostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync, confirmLeaveIfUnsaved, clearUnsavedGuards, syncUnsavedBeforeUnload,
+  clearVerifyReturn, savePostLogin, clearPostLogin, consumePostLogin, clearFocusIntent, sanitizeInternalReturnRoute, notifSync, confirmLeaveIfUnsaved, clearUnsavedGuards, syncUnsavedBeforeUnload,
   hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, isChunkLoadError, isModuleExecError, showChunkLoadNotice, lazyMount, retry, refreshPageLabel,
   imeEvent, trackIme, entryLocation, stopMiniPlayers, classifyErrorPage, statusStateCard,
   nextSpaceSyncSeq, canApplySpaceSync, markSpaceSyncApplied,
@@ -348,6 +348,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   notifSync.stop()
   state.user=undefined
   clearVerifyReturn()
+  clearFocusIntent()
   try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.admin.drRisk.hide');sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
   clearPostLogin()
   location.replace('/')
@@ -1119,6 +1120,7 @@ export function mount(root:HTMLElement){
      authMod?.clearAuthFormDraft()
      clearVerifyReturn()
      clearPostLogin()
+     clearFocusIntent()
      try{sessionStorage.removeItem('drive.admin.drRisk.hide');sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
      ready=false
      route()
@@ -1147,6 +1149,7 @@ export function mount(root:HTMLElement){
   authMod=am
   return am.authScreen(page,arg,async()=>{
   ready=false;state.user=undefined
+  clearFocusIntent()
   try{sessionStorage.removeItem('drive.admin.drRisk.hide');sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
   const dest=consumePostLogin()
   if(page==='register'||page==='invite'){
@@ -1191,6 +1194,7 @@ export function mount(root:HTMLElement){
      notifSync.stop()
      state.user=undefined
      clearVerifyReturn()
+     clearFocusIntent()
      try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.admin.drRisk.hide');sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
   clearPostLogin()
      location.replace('/')
@@ -1237,7 +1241,7 @@ export function mount(root:HTMLElement){
   ctrl.abort()
   stopMiniPlayers()
   document.querySelectorAll('.player,.tasks,.toast').forEach(el=>el.remove())
-  state.user=undefined;clearVerifyReturn()
+  state.user=undefined;clearVerifyReturn();clearFocusIntent()
   try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.admin.drRisk.hide');sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
   syncTheme();ready=false;route()
  }
@@ -1336,6 +1340,7 @@ export function mount(root:HTMLElement){
  const onHashChange=()=>{
   if(revertingHash){revertingHash=false;return}
   if(location.hash!==committedHash&&!confirmLeaveIfUnsaved()){
+   clearFocusIntent()
    try{sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
    try{history.replaceState(null,'',committedHash||(location.pathname+location.search))}
    catch{revertingHash=true;location.hash=committedHash}

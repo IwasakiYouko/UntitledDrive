@@ -2,7 +2,8 @@
 import {folder, multipart, response, id, ApiError, type Entry, type Data} from './api'
 import {
   h, div, row, btn, go, input, title, hint, t, lang, state, toast,
-  modal, size, closeText, retry, done, message, notifSync, validateEntryName, views, type Action
+  modal, size, closeText, retry, done, message, notifSync, validateEntryName, views,
+  writeFocusIntent, clearFocusIntent, type Action
 } from './ui'
 
 function readHeaderEncodedName(r:Response,headerName:string):string{
@@ -14,13 +15,26 @@ function readConflictCopyFromResponse(r:Response):{conflictCopy:boolean;conflict
  if(r.headers.get('Upload-Conflict-Copy')!=='1')return {conflictCopy:false,conflictCopyName:''}
  return {conflictCopy:true,conflictCopyName:readHeaderEncodedName(r,'Upload-Conflict-Name')}
 }
-function openCompletedFile(fileId:string,parentId?:string){
- if(fileId){
-  try{sessionStorage.setItem('drive.focusFile',fileId)}catch{}
+function collapseQueueForNavigation(){
+ if(tasks.isConnected&&!tasks.classList.contains('mini')){
+  tasks.classList.add('mini')
+  syncQueueToggle(true)
  }
+}
+function openCompletedFile(fileId:string,parentId?:string,expectedUid?:string){
+ if(expectedUid&&state.user?.id!==expectedUid)return
+ if(fileId){
+  writeFocusIntent(fileId,'files',parentId||'',expectedUid||state.user?.id||'')
+ }else{
+  clearFocusIntent()
+ }
+ collapseQueueForNavigation()
  go(parentId?'files/'+id(parentId):'files')
 }
-function openTargetFolder(parentId:string){
+function openTargetFolder(parentId:string,expectedUid?:string){
+ if(expectedUid&&state.user?.id!==expectedUid)return
+ clearFocusIntent()
+ collapseQueueForNavigation()
  go(parentId?'files/'+id(parentId):'files')
 }
 const selectedFolderFallback='指定文件夹|Selected folder|指定フォルダ'
@@ -712,7 +726,7 @@ export function cancelUploadSession(opts:{id:string;tus:boolean;size?:number;nam
     completed:true,
     conflictCopy:Boolean(res.conflictCopy),
     conflictCopyName:res.conflictCopyName||''
-   },false)
+   },false,starterUid)
    if(!opts.silent)toast(res.message)
    notifyUploadFilesAndSpaceChanged(starterUid,res.parentId)
   }else{
@@ -725,8 +739,9 @@ export function cancelUploadSession(opts:{id:string;tus:boolean;size?:number;nam
  work.finally(()=>{if(pendingCancels.get(uid)===work)pendingCancels.delete(uid)})
  return work
 }
-function showRecoveredReceipt(label:string,probed:SessionProbe,showToast=true){
- if(!state.user)return
+function showRecoveredReceipt(label:string,probed:SessionProbe,showToast=true,expectedUid=''){
+ if(!state.user||(expectedUid&&state.user.id!==expectedUid))return
+ const ownerUid=expectedUid||state.user.id
  ensureTasksHost()
  const taskNo=++taskSeq
  const actualName=(probed.conflictCopy?probed.conflictCopyName:'')||probed.fileName||label
@@ -754,7 +769,7 @@ function showRecoveredReceipt(label:string,probed:SessionProbe,showToast=true){
  status.setAttribute('aria-live','polite')
  if(probed.fileId&&probed.parentId!==undefined){
   const viewLabel='查看文件|View file|ファイルを表示'
-  const viewBtn=btn(viewLabel,()=>openCompletedFile(probed.fileId,probed.parentId),'outline')
+  const viewBtn=btn(viewLabel,()=>openCompletedFile(probed.fileId,probed.parentId,ownerUid),'outline')
   const baseView=t(viewLabel)
   viewBtn.dataset.baseLabel=baseView
   viewBtn.setAttribute('aria-label',`${baseView} · ${baseName}`)
@@ -811,7 +826,7 @@ export async function reconcilePendingUploadReceipts(
     if(state.user?.id!==uid||epoch!==queueEpoch||findActiveTask(uploadId)||pendingCancels.has(uploadId))return false
     if(probed.completed){
      forgetUpload(uploadId)
-     showRecoveredReceipt(stamp.name||'',probed)
+     showRecoveredReceipt(stamp.name||'',probed,true,uid)
      notifyUploadFilesAndSpaceChanged(uid,probed.parentId)
      return true
     }
@@ -1495,7 +1510,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    bar.remove()
    const opsNodes:HTMLElement[]=[]
    if(info.fileId&&info.parentId!==undefined){
-    opsNodes.push(taskBtn('查看文件|View file|ファイルを表示',()=>openCompletedFile(info.fileId,info.parentId),'outline'))
+    opsNodes.push(taskBtn('查看文件|View file|ファイルを表示',()=>openCompletedFile(info.fileId,info.parentId,owner?.id),'outline'))
    }
    opsNodes.push(btn('×',()=>removeTaskItem(line),'icon',closeText))
    if(info.conflictCopy){
@@ -1545,7 +1560,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     if(d.open)d.close()
     if(!alive(seq))return
     notifyUploadFilesAndSpaceChanged(owner?.id,targetParentId)
-    openTargetFolder(targetParentId)
+    openTargetFolder(targetParentId,owner?.id)
    },'outline')
    const cancelDlgBtn=btn('取消|Cancel|キャンセル',()=>{if(d.open)d.close()},'outline')
    const proceedBtn=btn('确认重新上传|Confirm upload again|再アップロードを確定',()=>{
@@ -1580,7 +1595,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     actions.push(taskBtn('查看目标目录|Open target folder|保存先フォルダを開く',()=>{
      if(!alive(seq))return
      notifyUploadFilesAndSpaceChanged(owner?.id,targetParentId)
-     openTargetFolder(targetParentId)
+     openTargetFolder(targetParentId,owner?.id)
     },'primary'))
    }
    const conflictBtns:HTMLButtonElement[]=[]

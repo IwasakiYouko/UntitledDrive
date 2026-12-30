@@ -6,7 +6,7 @@ import {
   h, div, row, card, btn, link, go, topErrorForm, input, field, itemField,
   title, hint, t, lang, state, toast, fail, message, load, modal, ask, confirmAssetAction, copyStrict, facts,
   size, date, appearance, customSchemeFallbackNotice, userAvatar, safeAssetURL, labels, save, retry, empty, back, refresh,
-  views, sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin,
+  views, sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin, writeFocusIntent,
   notifyUnreadChanged, notifSync, validateDisplayNameInput, lazyChunk, lazyMount, stopMiniPlayers, registerUnsavedGuard, syncUnsavedBeforeUnload,
   nextSpaceSyncSeq, canApplySpaceSync, markSpaceSyncApplied,
   nextNotifSyncSeq, canApplyNotifSync, markNotifSyncApplied, type NotifSyncMode, type Child
@@ -1322,8 +1322,9 @@ function notificationsView(user:User,signal?:AbortSignal){
  void fetchPage(false)
  return box
 }
-function jumpToSpaceFile(parentId:string,fileId:string){
- try{sessionStorage.setItem('drive.focusFile',fileId)}catch{}
+function jumpToSpaceFile(parentId:string,fileId:string,expectedUid?:string){
+ if(expectedUid&&state.user?.id!==expectedUid)return
+ if(fileId)writeFocusIntent(fileId,'files',parentId||'',expectedUid||state.user?.id||'')
  go(parentId?'files/'+id(parentId):'files')
 }
 function spaceView(user:User,signal?:AbortSignal){
@@ -1466,7 +1467,7 @@ function spaceView(user:User,signal?:AbortSignal){
   const topVer=rawVersioned[0]
   const topVerName=topVer?String(topVer.path||topVer.name||''):''
   const cleanVersionsBtn=versions&&versions>0&&topVer?.id
-   ?tagSpace(btn('清理历史版本|Clean up versions|履歴バージョンを整理',()=>jumpToSpaceFile(String(topVer.parentId||''),String(topVer.id)),'outline'),'clean-versions-top',topVerName?`${t('清理历史版本|Clean up versions|履歴バージョンを整理')}：${topVerName}`:undefined)
+   ?tagSpace(btn('清理历史版本|Clean up versions|履歴バージョンを整理',()=>jumpToSpaceFile(String(topVer.parentId||''),String(topVer.id),uid),'outline'),'clean-versions-top',topVerName?`${t('清理历史版本|Clean up versions|履歴バージョンを整理')}：${topVerName}`:undefined)
    :null
   const refreshBtn=tagSpace(btn('刷新|Refresh|更新',()=>void refreshSpace(false,true),'outline'),'refresh',t('刷新空间分析|Refresh storage analysis|ストレージ分析を更新'))
   const hasUploadReserved=reserved!==null&&reserved>0&&(uploadReserved===null||uploadReserved>0)
@@ -1514,7 +1515,7 @@ function spaceView(user:User,signal?:AbortSignal){
   slices.push({
    key:'versions',label:'历史版本|Historical versions|履歴バージョン',sym:'◷',colorVar:'var(--donut-7)',
    bytes:versions,count:undefined,
-   onClean:versions!==null&&versions>0?(topVer?.id?()=>jumpToSpaceFile(String(topVer.parentId||''),String(topVer.id)):()=>go('large')):null
+   onClean:versions!==null&&versions>0?(topVer?.id?()=>jumpToSpaceFile(String(topVer.parentId||''),String(topVer.id),uid):()=>go('large')):null
   })
   slices.push({
    key:'trash',label:'回收站|Trash|ゴミ箱',sym:'✕',colorVar:'var(--donut-8)',
@@ -1665,7 +1666,7 @@ function spaceView(user:User,signal?:AbortSignal){
     const verTag=vCount>1&&vBytes>0
      ?h('span','stateTag warn',`${t('另含历史版本|Plus older versions|旧履歴含む')} +${size(vBytes)} (${vCount-1})`)
      :null
-    const cleanBtn=fid?tagSpace(btn('去清理|Clean up|整理する',()=>jumpToSpaceFile(pid,fid),'outline'),`file:${fid}`,`${t('去清理|Clean up|整理する')}：${fileLabel}`):null
+    const cleanBtn=fid?tagSpace(btn('去清理|Clean up|整理する',()=>jumpToSpaceFile(pid,fid,uid),'outline'),`file:${fid}`,`${t('去清理|Clean up|整理する')}：${fileLabel}`):null
     ol.append(h('li','spaceGroupRow stack',
      h('div','row spaceGroupMeta',
       h('strong','wrap',fileLabel),
@@ -1690,7 +1691,7 @@ function spaceView(user:User,signal?:AbortSignal){
     return h('li','spaceGroupRow row',
      h('strong','wrap',vfLabel),
      h('span','end muted',`${oldVerLabel} · ${fmtBytesOrUnknown(verBytes)}`),
-     tagSpace(btn('去清理版本|Clean versions|履歴を整理',()=>jumpToSpaceFile(String(vf.parentId||''),vfId),'outline'),`ver:${vfId}`,`${t('去清理版本|Clean versions|履歴を整理')}：${vfLabel}`)
+     tagSpace(btn('去清理版本|Clean versions|履歴を整理',()=>jumpToSpaceFile(String(vf.parentId||''),vfId,uid),'outline'),`ver:${vfId}`,`${t('去清理版本|Clean versions|履歴を整理')}：${vfLabel}`)
     )
    }))
   ):(versions&&versions>0?div(
