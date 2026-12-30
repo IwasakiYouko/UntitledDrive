@@ -865,6 +865,11 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  let subSeq=0,subListSeq=0,trackLoadPending=false,subListFailed=false
  let activeTrackEl:HTMLTrackElement|null=null,activeSubUrl='',activeSubId='',desiredSubId=''
  let internalTrackChange=false
+ let videoShellEl:HTMLElement|null=null
+ let syncVideoBar:(()=>void)|null=null
+ let disableVideoBar:(()=>void)|null=null
+ let toggleVideoFullscreen:(()=>void)|null=null
+ let videoNativeBtn:HTMLButtonElement|null=null
  const dialogKeyCtrl=new AbortController()
  const playerIme=dialog?trackIme(dialog,dialogKeyCtrl.signal):null
  const closeInfoModal=()=>{
@@ -1391,9 +1396,10 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   if(document.pictureInPictureElement===player){
    void document.exitPictureInPicture?.().catch(()=>{})
   }
-  if(document.fullscreenElement===player){
+  if(document.fullscreenElement===videoShellEl||document.fullscreenElement===player){
    void document.exitFullscreen?.().catch(()=>{})
   }
+  disableVideoBar?.()
   expires=0;nextRenewAt=0;renewFailures=0;currentUrl=''
   detachPlayerListeners()
   player.onerror=null
@@ -1463,6 +1469,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     ;(actions[0]||dialog.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
    }
   }
+  syncVideoBar?.()
   if(!suppressMiniToast&&!body.contains(player)&&player.closest('.player'))toast(reason,true)
  }
 
@@ -2032,6 +2039,405 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  }
 
  const canPiP=()=>kind==='video'&&player instanceof HTMLVideoElement&&Boolean(document.pictureInPictureEnabled)&&!player.disablePictureInPicture
+ if(kind==='video'&&player instanceof HTMLVideoElement){
+  const vPlayer=player
+  const barCtrl=new AbortController()
+  const barSig=barCtrl.signal
+  const videoShell=h('div','videoShell')
+  videoShellEl=videoShell
+  const seekTrack=h('div','videoSeekTrack')
+  seekTrack.setAttribute('aria-hidden','true')
+  const seekBuf=h('div','videoSeekBuf')
+  const seekFill=h('div','videoSeekFill')
+  seekTrack.append(seekBuf,seekFill)
+  const seekTip=h('div','videoSeekTip')
+  seekTip.setAttribute('aria-hidden','true')
+  seekTip.hidden=true
+  const seekInput=h('input','videoSeek')
+  seekInput.type='range'
+  seekInput.min='0'
+  seekInput.max='0'
+  seekInput.step='any'
+  seekInput.value='0'
+  seekInput.disabled=true
+  seekInput.setAttribute('aria-label',t('播放进度|Playback progress|再生位置'))
+  const seekWrap=h('div','videoSeekWrap',seekTrack,seekTip,seekInput)
+  const timeEl=h('span','videoTime','0:00 / —')
+  timeEl.setAttribute('aria-hidden','true')
+  const togglePlay=()=>{
+   if(disposed||revoked)return
+   if(vPlayer.paused){void vPlayer.play().catch(()=>{});announce(t('继续播放|Playing|再生中'))}
+   else{vPlayer.pause();announce(t('已暂停|Paused|一時停止'))}
+  }
+  const playBtn=btn('▶',togglePlay,'outline icon videoBarBtn','播放|Play|再生')
+  const muteBtn=btn('🔊',()=>{
+   if(disposed||revoked)return
+   vPlayer.muted=!vPlayer.muted
+   if(!vPlayer.muted&&vPlayer.volume===0)vPlayer.volume=0.5
+   announce(t(vPlayer.muted?'已静音|Muted|ミュート':'已取消静音|Unmuted|ミュート解除'))
+  },'outline icon videoBarBtn','静音|Mute|ミュート')
+  const volInput=h('input','videoVol')
+  volInput.type='range'
+  volInput.min='0'
+  volInput.max='1'
+  volInput.step='0.05'
+  volInput.value=String(vPlayer.muted?0:vPlayer.volume)
+  volInput.setAttribute('aria-label',t('音量|Volume|音量'))
+  const webkitVideo=vPlayer as HTMLVideoElement&{webkitEnterFullscreen?:()=>void}
+  const canFs=typeof videoShell.requestFullscreen==='function'||typeof vPlayer.requestFullscreen==='function'||typeof webkitVideo.webkitEnterFullscreen==='function'
+  let useNativeControls=false
+  let tempNativeFs=false
+  let webkitFsActive=false
+  let idleTimer=0
+  let barHovered=false
+  let seekHovered=false
+  let isPointerScrubbing=false
+  let pendingScrubTarget:number|null=null
+  let lastCommittedScrubAt=0
+  let lastCommittedScrubTarget=-1
+  let lastPointerType=''
+  const clearIdleTimer=()=>{if(idleTimer){clearTimeout(idleTimer);idleTimer=0}}
+  const isBarDisabled=()=>disposed||revoked
+  const hideTip=()=>{seekTip.hidden=true}
+  const enterNativePlayerFs=()=>{
+   const markNativeFs=()=>{
+    if(!useNativeControls){
+     tempNativeFs=true
+     vPlayer.controls=true
+     videoBar.hidden=true
+     hideTip()
+     clearIdleTimer()
+     videoShell.classList.remove('idle')
+    }
+   }
+   if(typeof vPlayer.requestFullscreen==='function'){
+    void vPlayer.requestFullscreen().then(markNativeFs).catch(()=>{})
+   }else if(typeof webkitVideo.webkitEnterFullscreen==='function'){
+    try{webkitVideo.webkitEnterFullscreen();markNativeFs()}catch{}
+   }
+  }
+  const toggleFs=()=>{
+   if(isBarDisabled()||!canFs)return
+   if(document.fullscreenElement){
+    void document.exitFullscreen().catch(()=>{})
+    return
+   }
+   if(!useNativeControls&&typeof videoShell.requestFullscreen==='function'){
+    void videoShell.requestFullscreen().catch(()=>enterNativePlayerFs())
+    return
+   }
+   enterNativePlayerFs()
+  }
+  toggleVideoFullscreen=toggleFs
+  const fsBtn=canFs?btn('⛶',toggleFs,'outline icon videoBarBtn end','进入全屏|Enter fullscreen|全画面表示'):null
+  const ctrlRow=h('div','row videoCtrlRow',playBtn,timeEl,muteBtn,volInput,...(fsBtn?[fsBtn]:[]))
+  const videoBar=h('div','videoBar',seekWrap,ctrlRow)
+  videoBar.setAttribute('role','group')
+  videoBar.setAttribute('aria-label',t('视频播放控制|Video playback controls|動画再生コントロール'))
+  const shouldKeepVisible=():boolean=>isBarDisabled()||useNativeControls||tempNativeFs||vPlayer.paused||vPlayer.ended||starting||renewing||barHovered||seekHovered||isPointerScrubbing||videoBar.contains(document.activeElement)
+  const scheduleAutoHide=()=>{
+   clearIdleTimer()
+   if(shouldKeepVisible()){videoShell.classList.remove('idle');return}
+   idleTimer=window.setTimeout(()=>{
+    idleTimer=0
+    if(!shouldKeepVisible()){videoShell.classList.add('idle');hideTip()}
+   },3000)
+  }
+  const revealBar=()=>{
+   videoShell.classList.remove('idle')
+   scheduleAutoHide()
+  }
+  const positionSeekTip=(ratio:number,sec:number)=>{
+   const rect=seekTrack.getBoundingClientRect()
+   if(rect.width<=0){hideTip();return}
+   const clamped=Math.max(0,Math.min(1,ratio))
+   seekTip.textContent=formatClock(sec)
+   seekTip.hidden=false
+   const tipW=seekTip.offsetWidth
+   if(tipW>0&&rect.width>tipW){
+    const half=tipW/2
+    const px=Math.max(half,Math.min(rect.width-half,clamped*rect.width))
+    seekTip.style.left=`${px}px`
+   }else{
+    seekTip.style.left=`${clamped*100}%`
+   }
+  }
+  const updateSeekTipAtClientX=(clientX:number)=>{
+   if(isBarDisabled()||useNativeControls||tempNativeFs){hideTip();return}
+   const dur=knownDuration(vPlayer)
+   if(dur<=0||seekInput.disabled){hideTip();return}
+   const rect=seekTrack.getBoundingClientRect()
+   if(rect.width<=0){hideTip();return}
+   const ratio=Math.max(0,Math.min(1,(clientX-rect.left)/rect.width))
+   positionSeekTip(ratio,ratio*dur)
+  }
+  const renderSeekVisual=(curSec:number,dur:number)=>{
+   const safeCur=Number.isFinite(curSec)&&curSec>0?Math.min(dur>0?dur:curSec,curSec):0
+   if(dur>0){
+    const pct=Math.max(0,Math.min(100,(safeCur/dur)*100))
+    seekFill.style.width=`${pct}%`
+    seekInput.max=String(dur)
+    seekInput.value=String(safeCur)
+    seekInput.disabled=isBarDisabled()
+    const curTxt=formatClock(safeCur),durTxt=formatClock(dur)
+    timeEl.textContent=`${curTxt} / ${durTxt}`
+    seekInput.setAttribute('aria-valuetext',`${curTxt} / ${durTxt}`)
+   }else{
+    seekFill.style.width='0%'
+    seekBuf.style.width='0%'
+    seekInput.max='0'
+    seekInput.value='0'
+    seekInput.disabled=true
+    const curTxt=formatClock(safeCur)
+    timeEl.textContent=`${curTxt} / —`
+    seekInput.setAttribute('aria-valuetext',curTxt)
+    hideTip()
+   }
+  }
+  const renderBuffered=(dur:number)=>{
+   if(dur<=0||!vPlayer.buffered||vPlayer.buffered.length===0){seekBuf.style.width='0%';return}
+   const curSec=Number.isFinite(vPlayer.currentTime)?vPlayer.currentTime:0
+   let end=0
+   for(let i=0;i<vPlayer.buffered.length;i++){
+    const s=vPlayer.buffered.start(i),e=vPlayer.buffered.end(i)
+    if(curSec>=s-0.5&&curSec<=e+0.5){end=Math.max(end,e)}
+    else if(e>end&&i===vPlayer.buffered.length-1&&end===0){end=e}
+   }
+   seekBuf.style.width=`${Math.max(0,Math.min(100,(end/dur)*100))}%`
+  }
+  const syncBar=()=>{
+   const disabled=isBarDisabled()
+   const dur=knownDuration(vPlayer)
+   if(!isPointerScrubbing){
+    renderSeekVisual(vPlayer.currentTime,dur)
+   }
+   renderBuffered(dur)
+   const paused=vPlayer.paused||vPlayer.ended
+   playBtn.textContent=paused?'▶':'⏸'
+   const playLbl=t(paused?'播放|Play|再生':'暂停|Pause|一時停止')
+   playBtn.setAttribute('aria-label',playLbl);playBtn.title=playLbl
+   playBtn.disabled=disabled
+   const muted=vPlayer.muted||vPlayer.volume===0
+   muteBtn.textContent=muted?'🔇':'🔊'
+   const muteLbl=t(muted?'取消静音|Unmute|ミュート解除':'静音|Mute|ミュート')
+   muteBtn.setAttribute('aria-label',muteLbl);muteBtn.title=muteLbl
+   muteBtn.setAttribute('aria-pressed',muted?'true':'false')
+   muteBtn.disabled=disabled
+   const volVal=muted?0:vPlayer.volume
+   volInput.value=String(Math.round(volVal*100)/100)
+   volInput.setAttribute('aria-valuetext',`${Math.round(volVal*100)}%`)
+   volInput.disabled=disabled
+   if(fsBtn){
+    const inFs=document.fullscreenElement===videoShell||document.fullscreenElement===vPlayer||webkitFsActive
+    fsBtn.textContent=inFs?'⤢':'⛶'
+    const fsLbl=t(inFs?'退出全屏|Exit fullscreen|全画面を終了':'进入全屏|Enter fullscreen|全画面表示')
+    fsBtn.setAttribute('aria-label',fsLbl);fsBtn.title=fsLbl
+    fsBtn.setAttribute('aria-pressed',inFs?'true':'false')
+    fsBtn.disabled=disabled
+   }
+   if(videoNativeBtn)videoNativeBtn.disabled=disabled
+   scheduleAutoHide()
+  }
+  const setNativeControls=(next:boolean,announceChange:boolean)=>{
+   if(isBarDisabled())return
+   useNativeControls=next
+   if(!tempNativeFs){
+    vPlayer.controls=next
+    videoBar.hidden=next
+   }
+   if(next){
+    hideTip()
+    clearIdleTimer()
+    videoShell.classList.remove('idle')
+   }else{
+    syncBar()
+    revealBar()
+   }
+   if(videoNativeBtn)videoNativeBtn.setAttribute('aria-pressed',next?'true':'false')
+   if(announceChange){
+    announce(t(next
+     ?'已切换为浏览器原生视频控件|Switched to native browser video controls|ブラウザ標準の動画コントロールに切り替えました'
+     :'已切换为内置视频控制条（支持进度条悬停查看时间点）|Switched to built-in video controls with seek-bar hover timestamp|シークバーのホバー時刻表示付きコントロールに切り替えました'))
+   }
+  }
+  videoNativeBtn=btn('原生控件|Native controls|標準コントロール',()=>setNativeControls(!useNativeControls,true),'outline','切换浏览器原生视频控件|Toggle browser native video controls|ブラウザ標準の動画コントロールに切替')
+  videoNativeBtn.setAttribute('aria-pressed','false')
+  syncVideoBar=syncBar
+  disableVideoBar=()=>{
+   clearIdleTimer()
+   barHovered=false;seekHovered=false;isPointerScrubbing=false;pendingScrubTarget=null
+   hideTip()
+   videoShell.classList.remove('idle')
+   seekInput.disabled=true
+   playBtn.disabled=true
+   muteBtn.disabled=true
+   volInput.disabled=true
+   if(fsBtn)fsBtn.disabled=true
+   if(videoNativeBtn)videoNativeBtn.disabled=true
+   barCtrl.abort()
+  }
+  const commitScrub=()=>{
+   const target=pendingScrubTarget
+   pendingScrubTarget=null
+   isPointerScrubbing=false
+   if(!seekHovered)hideTip()
+   if(target!==null&&!isBarDisabled()){
+    lastCommittedScrubAt=Date.now()
+    lastCommittedScrubTarget=target
+    safeSeek(target,false)
+    syncBar()
+   }
+   scheduleAutoHide()
+  }
+  seekInput.addEventListener('pointerenter',ev=>{
+   if(ev.pointerType==='touch')return
+   seekHovered=true
+   updateSeekTipAtClientX(ev.clientX)
+   revealBar()
+  },{signal:barSig})
+  seekInput.addEventListener('pointermove',ev=>{
+   if(ev.pointerType!=='touch'){
+    seekHovered=true
+    updateSeekTipAtClientX(ev.clientX)
+    revealBar()
+   }else if(isPointerScrubbing){
+    updateSeekTipAtClientX(ev.clientX)
+   }
+  },{signal:barSig})
+  seekInput.addEventListener('pointerleave',()=>{
+   seekHovered=false
+   if(!isPointerScrubbing)hideTip()
+   scheduleAutoHide()
+  },{signal:barSig})
+  seekInput.addEventListener('pointercancel',()=>{
+   seekHovered=false
+   isPointerScrubbing=false
+   pendingScrubTarget=null
+   hideTip()
+   syncBar()
+  },{signal:barSig})
+  seekInput.addEventListener('blur',()=>{
+   if(!seekHovered&&!isPointerScrubbing)hideTip()
+  },{signal:barSig})
+  seekInput.addEventListener('pointerdown',ev=>{
+   if(isBarDisabled()||seekInput.disabled||knownDuration(vPlayer)<=0)return
+   isPointerScrubbing=true
+   pendingScrubTarget=null
+   clearIdleTimer()
+   videoShell.classList.remove('idle')
+   updateSeekTipAtClientX(ev.clientX)
+   const onUp=()=>{if(isPointerScrubbing)commitScrub()}
+   const onCancel=()=>{
+    if(!isPointerScrubbing)return
+    isPointerScrubbing=false;pendingScrubTarget=null
+    if(!seekHovered)hideTip()
+    syncBar()
+   }
+   window.addEventListener('pointerup',onUp,{once:true,signal:barSig})
+   window.addEventListener('pointercancel',onCancel,{once:true,signal:barSig})
+  },{signal:barSig})
+  seekInput.addEventListener('input',()=>{
+   const dur=knownDuration(vPlayer)
+   if(isBarDisabled()||dur<=0||seekInput.disabled)return
+   const target=Math.max(0,Math.min(dur,Number(seekInput.value)||0))
+   renderSeekVisual(target,dur)
+   if(isPointerScrubbing){
+    pendingScrubTarget=target
+    positionSeekTip(target/dur,target)
+    return
+   }
+   safeSeek(target,false)
+  },{signal:barSig})
+  seekInput.addEventListener('change',()=>{
+   const dur=knownDuration(vPlayer)
+   if(isBarDisabled()||dur<=0||seekInput.disabled)return
+   const target=Math.max(0,Math.min(dur,Number(seekInput.value)||0))
+   if(isPointerScrubbing||pendingScrubTarget!==null){
+    pendingScrubTarget=target
+    commitScrub()
+    return
+   }
+   if(Date.now()-lastCommittedScrubAt<150&&Math.abs(target-lastCommittedScrubTarget)<0.01)return
+   safeSeek(target,false)
+   syncBar()
+  },{signal:barSig})
+  seekInput.addEventListener('keydown',ev=>{
+   if(isBarDisabled()||ev.ctrlKey||ev.metaKey||ev.altKey)return
+   if(ev.key===' '){
+    ev.preventDefault()
+    if(!ev.repeat)togglePlay()
+    revealBar()
+    return
+   }
+   const dur=knownDuration(vPlayer)
+   if(dur<=0||seekInput.disabled)return
+   if(ev.key==='ArrowLeft'||ev.key==='ArrowRight'||ev.key==='Home'||ev.key==='End'){
+    ev.preventDefault()
+    const baseSec=Number.isFinite(vPlayer.currentTime)?vPlayer.currentTime:0
+    const target=ev.key==='Home'?0:ev.key==='End'?dur:Math.max(0,Math.min(dur,baseSec+(ev.key==='ArrowRight'?5:-5)))
+    if(safeSeek(target,false)){
+     renderSeekVisual(target,dur)
+     announce(formatClock(target))
+    }
+    revealBar()
+   }
+  },{signal:barSig})
+  volInput.addEventListener('input',()=>{
+   if(isBarDisabled())return
+   const v=Math.max(0,Math.min(1,Number(volInput.value)||0))
+   vPlayer.volume=v
+   vPlayer.muted=v===0
+   revealBar()
+  },{signal:barSig})
+  volInput.addEventListener('keydown',ev=>{
+   if(isBarDisabled()||ev.ctrlKey||ev.metaKey||ev.altKey)return
+   if(ev.key===' '){ev.preventDefault();if(!ev.repeat)togglePlay();revealBar()}
+  },{signal:barSig})
+  videoBar.addEventListener('pointerenter',ev=>{if(ev.pointerType!=='touch'){barHovered=true;revealBar()}},{signal:barSig})
+  videoBar.addEventListener('pointerleave',()=>{barHovered=false;scheduleAutoHide()},{signal:barSig})
+  videoBar.addEventListener('focusin',()=>revealBar(),{signal:barSig})
+  videoBar.addEventListener('focusout',()=>queueMicrotask(()=>scheduleAutoHide()),{signal:barSig})
+  videoShell.addEventListener('pointermove',ev=>{if(ev.pointerType!=='touch'&&!useNativeControls&&!tempNativeFs)revealBar()},{signal:barSig})
+  videoShell.addEventListener('pointerleave',()=>{barHovered=false;seekHovered=false;if(!isPointerScrubbing)hideTip();scheduleAutoHide()},{signal:barSig})
+  vPlayer.addEventListener('pointerdown',ev=>{lastPointerType=ev.pointerType},{signal:barSig})
+  vPlayer.addEventListener('click',()=>{
+   if(isBarDisabled()||useNativeControls||tempNativeFs)return
+   if(lastPointerType==='touch'&&videoShell.classList.contains('idle')){
+    revealBar()
+    return
+   }
+   togglePlay()
+   revealBar()
+  },{signal:barSig})
+  for(const evName of ['play','pause','ended','timeupdate','durationchange','seeked','progress','volumechange','loadedmetadata','loadeddata'] as const){
+   vPlayer.addEventListener(evName,syncBar,{signal:barSig})
+  }
+  document.addEventListener('fullscreenchange',()=>{
+   const fsEl=document.fullscreenElement
+   if(fsEl===vPlayer&&!useNativeControls){
+    tempNativeFs=true;vPlayer.controls=true;videoBar.hidden=true;hideTip();clearIdleTimer();videoShell.classList.remove('idle')
+   }else if(!fsEl&&!webkitFsActive&&tempNativeFs){
+    tempNativeFs=false;vPlayer.controls=useNativeControls;videoBar.hidden=useNativeControls
+   }
+   syncBar()
+  },{signal:barSig})
+  vPlayer.addEventListener('webkitbeginfullscreen',()=>{
+   webkitFsActive=true
+   if(!useNativeControls){tempNativeFs=true;vPlayer.controls=true;videoBar.hidden=true;hideTip();clearIdleTimer();videoShell.classList.remove('idle')}
+   syncBar()
+  },{signal:barSig})
+  vPlayer.addEventListener('webkitendfullscreen',()=>{
+   webkitFsActive=false
+   if(tempNativeFs){tempNativeFs=false;vPlayer.controls=useNativeControls;videoBar.hidden=useNativeControls}
+   syncBar()
+  },{signal:barSig})
+  vPlayer.controls=false
+  vPlayer.tabIndex=0
+  if(vPlayer.parentNode===body)body.replaceChild(videoShell,vPlayer)
+  else body.append(videoShell)
+  videoShell.append(vPlayer,videoBar)
+  syncBar()
+ }
  const togglePiP=()=>{
   if(!(player instanceof HTMLVideoElement)||!canPiP())return
   if(document.pictureInPictureElement===player){
@@ -2094,8 +2500,8 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   if(el?.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"])'))return
   const onControl=Boolean(el?.closest('button,a,summary'))
   if(onControl&&(e.key===' '||e.key==='Enter'))return
-  const onMedia=Boolean(el?.closest('audio,video'))
-  if(onMedia&&!e.shiftKey&&(e.key===' '||e.key==='Enter'||e.key==='ArrowLeft'||e.key==='ArrowRight'||e.key==='ArrowUp'||e.key==='ArrowDown'))return
+  const onNativeMedia=Boolean(el?.closest('audio')||(el?.closest('video')&&player.controls))
+  if(onNativeMedia&&!e.shiftKey&&(e.key===' '||e.key==='Enter'||e.key==='ArrowLeft'||e.key==='ArrowRight'||e.key==='ArrowUp'||e.key==='ArrowDown'))return
   if(e.shiftKey&&(e.key==='ArrowLeft'||e.key==='ArrowRight'))return
   const lower=e.key.toLowerCase()
   if(!e.shiftKey&&(e.key===' '||lower==='k')){
@@ -2134,7 +2540,8 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   }else if(!e.shiftKey&&lower==='f'&&kind==='video'){
    e.preventDefault()
    if(e.repeat)return
-   if(document.fullscreenElement){void document.exitFullscreen().catch(()=>{})}
+   if(toggleVideoFullscreen)toggleVideoFullscreen()
+   else if(document.fullscreenElement){void document.exitFullscreen().catch(()=>{})}
    else{void player.requestFullscreen?.().catch(()=>{})}
   }else if(!e.shiftKey&&lower==='p'&&canPiP()){
    e.preventDefault()
@@ -2204,9 +2611,10 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   if(document.pictureInPictureElement===player){
    void document.exitPictureInPicture?.().catch(()=>{})
   }
-  if(document.fullscreenElement===player){
+  if(document.fullscreenElement===videoShellEl||document.fullscreenElement===player){
    void document.exitFullscreen?.().catch(()=>{})
   }
+  disableVideoBar?.()
   expires=0;nextRenewAt=0;renewFailures=0;currentUrl=''
   detachPlayerListeners()
   window.removeEventListener('expired',onExpired)
@@ -2243,6 +2651,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   const mode=modes.value
   const rate=player.playbackRate
   pauseInternally();player.onerror=null;player.onloadedmetadata=null;player.onloadeddata=null
+  syncVideoBar?.()
   setStatusText(notice||t('正在准备播放…|Preparing playback…|再生準備中…'))
   const restart=()=>void start()
   try{
@@ -2357,6 +2766,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  }
  if(kind==='video'){
   if(canPiP())tools.append(btn('画中画|PiP|ピクチャインピクチャ',togglePiP,'outline','切换画中画（P）|Toggle Picture-in-Picture (P)|ピクチャインピクチャ切替（P）'))
+  if(videoNativeBtn)tools.append(videoNativeBtn)
   loadSubtitleList(false)
  }
  tools.append(btn('快捷键|Shortcuts|ショートカット',openShortcutHelp,'outline','播放器快捷键说明（?）|Player keyboard shortcuts (?)|プレーヤーショートカット（?）'))
