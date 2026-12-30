@@ -473,8 +473,9 @@ function attachEntryNameField(e:HTMLInputElement){
 }
 interface BatchMutationContext{
  signal:AbortSignal
- onRefresh:(clearIds?:string[],exitSelectIfEmpty?:boolean)=>void
+ onRefresh:(clearIds?:string[],exitSelectIfEmpty?:boolean,focusIds?:string[])=>void
  onFocusReturn:()=>void
+ onFocusRestored?:(ids:string[])=>void
  onCancelFocus?:(action:'move'|'copy')=>void
  onFocusAfterTrash?:(retainedIds:string[],removedIds:string[])=>void
  isStaleView?:()=>boolean
@@ -745,6 +746,7 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   res=await post<{succeeded?:string[];failed?:Data[];revokedLinks?:number;results?:Data[]}>('/files/batch',{action:'move',partial:true,conflict:conflictMode,items:batchItems})
  }catch(e){
   if(e instanceof ApiError&&e.status===401)return {authExpired:true}
+  if(snapUid&&state.user?.id!==snapUid)return {authExpired:true}
   if(isUncertainCopyResponse(e)){
    if(ctx)ctx.onRefresh(undefined,false)
    else state.refresh()
@@ -768,6 +770,7 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   if(ctx?.endMove)ctx.endMove()
   else moveOpInFlight=false
  }
+ if(snapUid&&state.user?.id!==snapUid)return {authExpired:true}
  const parsed=parseBatchReceipt(res,snapXs)
  const {validProtocol,okIds,failed,failedIds,unaccounted}=parsed
  if(!validProtocol||(okIds.length===0&&failed.length===0&&snapXs.length>0)){
@@ -938,15 +941,17 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
    undoRes=await post<{succeeded?:string[];failed?:Data[]}>('/files/batch',{action:'move',partial:true,undo:true,items:undoItems})
   }catch(err){
    if(err instanceof ApiError&&err.status===401)return
+   if(snapUid&&state.user?.id!==snapUid)return
    if(ctx)ctx.onRefresh(undefined,false)
    else state.refresh()
    notifySpaceAndFilesChanged()
    toast(isUncertainCopyResponse(err)?uncertainUndoMsg:message(err),true)
-   if(source==='modal')restoreFocusIfLost()
+   if(source==='modal'||source==='key')restoreFocusIfLost()
    return
   }finally{
    moveOpInFlight=false
   }
+  if(snapUid&&state.user?.id!==snapUid)return
   const undoParsed=parseBatchReceipt(undoRes,undoSnapEntries)
   const {validProtocol:undoValid,okIds:undone,failed:undoFailed,unaccounted:undoUnconfirmed}=undoParsed
   if(!undoValid||(undone.length===0&&undoFailed.length===0&&undoSnapEntries.length>0)){
@@ -954,15 +959,15 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
    else state.refresh()
    notifySpaceAndFilesChanged()
    toast(uncertainUndoMsg,true)
-   if(source==='modal')restoreFocusIfLost()
+   if(source==='modal'||source==='key')restoreFocusIfLost()
    return
   }
-  if(ctx)ctx.onRefresh(undefined,false)
+  if(ctx)ctx.onRefresh(undefined,false,canUndoUi()&&undone.length?undone:undefined)
   else state.refresh()
   notifySpaceAndFilesChanged()
   if(!undoFailed.length&&!undoUnconfirmed.length){
    toast(l==='en'?`Undid move for ${undone.length} item(s).`:l==='ja'?`${undone.length} 件の移動を取り消しました。`:`已撤销移动，共恢复 ${undone.length} 项至原位置。`)
-   if(source==='modal')restoreFocusIfLost()
+   if(source==='modal'||source==='key')restoreFocusIfLost()
   }else if(canUndoUi()&&!document.querySelector('dialog[open]')){
    const undoFailNote=l==='en'
     ?`Items that could not be undone or remain unconfirmed stay in "${targetLabel}" (or their latest location); verify before moving again.`
@@ -970,7 +975,9 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
      ?`元に戻せなかった項目や結果未確認の項目は「${targetLabel}」（または最新の場所）に残っています。状態を確認してから再操作してください。`
      :`未能撤销或结果未知的项目仍保留在「${targetLabel}」（或其最新位置），请核实后再决定是否手动移动。`
    showFileBatchFailures('撤销移动结果|Undo move results|移動取り消し結果',undone.length,undoFailed,names,()=>{
-    if(canUndoUi())ctx?.onFocusReturn?.()
+    if(!canUndoUi())return
+    if(undone.length&&ctx?.onFocusRestored)ctx.onFocusRestored(undone)
+    else ctx?.onFocusReturn?.()
    },{
     signal:ctx?.signal,
     unconfirmed:undoUnconfirmed,
@@ -979,14 +986,14 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
    })
   }else if(undone.length===0&&undoFailed.length===1&&!undoUnconfirmed.length){
    toast(moveUndoFailureReason(undoFailed[0],targetLabel),true)
-   if(source==='modal')restoreFocusIfLost()
+   if(source==='modal'||source==='key')restoreFocusIfLost()
   }else{
    toast(l==='en'
     ?`Undo move: ${undone.length} restored, ${undoFailed.length} failed${undoUnconfirmed.length?`, ${undoUnconfirmed.length} unconfirmed`:''}.`
     :l==='ja'
      ?`移動取り消し：復元 ${undone.length} 件、失敗 ${undoFailed.length} 件${undoUnconfirmed.length?`、未確認 ${undoUnconfirmed.length} 件`:''}。`
      :`撤销移动：恢复 ${undone.length} 项，失败 ${undoFailed.length} 项${undoUnconfirmed.length?`，结果未知 ${undoUnconfirmed.length} 项`:''}。`,true)
-   if(source==='modal')restoreFocusIfLost()
+   if(source==='modal'||source==='key')restoreFocusIfLost()
   }
  }
  undoEntry=registerUndoEntry('move',snapUid,undoDeadline,()=>runUndo('key'))
@@ -2460,6 +2467,7 @@ function trashMove(xs:Entry[],ctx?:BatchMutationContext):Promise<TrashMoveOutcom
    res=await post<{succeeded?:string[];failed?:Data[];revokedLinks?:number;results?:Data[]}>('/files/batch',{action:'delete',items:batchItems,partial:true})
   }catch(e){
    if(e instanceof ApiError&&e.status===401)return {authExpired:true}
+   if(snapUid&&state.user?.id!==snapUid)return {authExpired:true}
    if(isUncertainCopyResponse(e)){
     if(ctx)ctx.onRefresh(undefined,false)
     else state.refresh()
@@ -2483,6 +2491,7 @@ function trashMove(xs:Entry[],ctx?:BatchMutationContext):Promise<TrashMoveOutcom
    if(ctx?.endDelete)ctx.endDelete()
    else deleteOpInFlight=false
   }
+  if(snapUid&&state.user?.id!==snapUid)return {authExpired:true}
   const parsed=parseBatchReceipt(res,snapXs)
   const {validProtocol,okIds,failed,failedIds,unaccounted,results:okResults}=parsed
   if(!validProtocol||(okIds.length===0&&failed.length===0&&snapXs.length>0)){
@@ -2563,18 +2572,25 @@ function trashMove(xs:Entry[],ctx?:BatchMutationContext):Promise<TrashMoveOutcom
    const act=document.activeElement
    if(!act||act===document.body||!act.isConnected)ctx?.onFocusReturn?.()
   }
+  const openTrashForIds=(ids:string[])=>{
+   if(snapUid&&state.user?.id!==snapUid)return
+   const firstId=ids.find(Boolean)||''
+   if(firstId)writeFocusIntent(firstId,'trash',trashTargetParent,snapUid)
+   go(trashRoute)
+  }
+  const openTrashForDeleted=()=>openTrashForIds(okIds)
   const runUndo=async(source:'toast'|'modal'|'key')=>{
    if(undoSubmitted)return
    if(snapUid&&state.user?.id!==snapUid)return
    if(Date.now()>undoDeadline){
     undoEntry.expiredNotified=true
     toast(undoExpiredTrashMsg(),false)
-    if(source==='modal')restoreFocusIfLost()
+    if(source==='modal'||source==='key')restoreFocusIfLost()
     return
    }
    if(deleteOpInFlight){
     toast(t('正在执行移入回收站或撤销删除，请等待当前操作完成。|A trash or undo-delete operation is already in progress; wait for it to finish.|ゴミ箱への移動または取り消しを実行中です。完了までお待ちください。'),true)
-    if(source==='modal')restoreFocusIfLost()
+    if(source==='modal'||source==='key')restoreFocusIfLost()
     return
    }
    undoSubmitted=true
@@ -2604,15 +2620,17 @@ function trashMove(xs:Entry[],ctx?:BatchMutationContext):Promise<TrashMoveOutcom
     undoRes=await post<{succeeded?:string[];failed?:Data[]}>('/files/batch',{action:'restore',partial:true,undo:true,items:undoItems})
    }catch(err){
     if(err instanceof ApiError&&err.status===401)return
+    if(snapUid&&state.user?.id!==snapUid)return
     if(ctx)ctx.onRefresh(undefined,false)
     else state.refresh()
     notifySpaceAndFilesChanged()
     toast(isUncertainCopyResponse(err)?uncertainUndoMsg:message(err),true)
-    if(source==='modal')restoreFocusIfLost()
+    if(source==='modal'||source==='key')restoreFocusIfLost()
     return
    }finally{
     deleteOpInFlight=false
    }
+   if(snapUid&&state.user?.id!==snapUid)return
    const undoParsed=parseBatchReceipt(undoRes,undoSnapEntries)
    const {validProtocol:undoValid,okIds:restored,failed:undoFailed,unaccounted:undoUnconfirmed}=undoParsed
    if(!undoValid||(restored.length===0&&undoFailed.length===0&&undoSnapEntries.length>0)){
@@ -2620,10 +2638,10 @@ function trashMove(xs:Entry[],ctx?:BatchMutationContext):Promise<TrashMoveOutcom
     else state.refresh()
     notifySpaceAndFilesChanged()
     toast(uncertainUndoMsg,true)
-    if(source==='modal')restoreFocusIfLost()
+    if(source==='modal'||source==='key')restoreFocusIfLost()
     return
    }
-   if(ctx)ctx.onRefresh(undefined,false)
+   if(ctx)ctx.onRefresh(undefined,false,canUndoUi()&&restored.length?restored:undefined)
    else state.refresh()
    notifySpaceAndFilesChanged()
    if(!undoFailed.length&&!undoUnconfirmed.length){
@@ -2631,34 +2649,36 @@ function trashMove(xs:Entry[],ctx?:BatchMutationContext):Promise<TrashMoveOutcom
      ?(l==='en'?`Restored ${restored.length} item(s). Previously revoked share links remain inactive.`:l==='ja'?`${restored.length} 件を復元しました。失効した共有リンクは自動復活しません。`:`已撤销删除并恢复 ${restored.length} 项；原分享链接已失效不会自动恢复。`)
      :(l==='en'?`Restored ${restored.length} item(s).`:l==='ja'?`${restored.length} 件を復元しました。`:`已撤销删除，共恢复 ${restored.length} 项。`)
     toast(msg)
-    if(source==='modal')restoreFocusIfLost()
+    if(source==='modal'||source==='key')restoreFocusIfLost()
    }else if(canUndoUi()&&!document.querySelector('dialog[open]')){
+    const failedTrashIds=[...undoFailed.map(f=>String(f?.id||'')).filter(Boolean),...undoUnconfirmed.map(y=>y.id)]
     showFileBatchFailures('撤销删除结果|Undo delete results|削除取り消し結果',restored.length,undoFailed,names,()=>{
-     if(canUndoUi())ctx?.onFocusReturn?.()
+     if(!canUndoUi())return
+     if(restored.length&&ctx?.onFocusRestored)ctx.onFocusRestored(restored)
+     else ctx?.onFocusReturn?.()
     },{
      signal:ctx?.signal,
      unconfirmed:undoUnconfirmed,
      reasonFn:trashUndoFailureReason,
-     note:t('未能撤销或结果未知的项目仍保留在回收站中，可前往回收站核实并还原（回收站还原遇同名项将自动重命名）。|Items that could not be undone or remain unconfirmed stay in Trash; open Trash to verify and restore them (Trash restore auto-renames same-name conflicts).|取り消せなかった項目や結果未確認の項目はゴミ箱に残ります。ゴミ箱で確認して復元できます（ゴミ箱からの復元時は同名項目を自動改名します）。')
+     note:t('未能撤销或结果未知的项目仍保留在回收站中，可前往回收站核实并还原（回收站还原遇同名项将自动重命名）。|Items that could not be undone or remain unconfirmed stay in Trash; open Trash to verify and restore them (Trash restore auto-renames same-name conflicts).|取り消せなかった項目や結果未確認の項目はゴミ箱に残ります。ゴミ箱で確認して復元できます（ゴミ箱からの復元時は同名項目を自動改名します）。'),
+     extraAction:{
+      label:'去回收站|Open Trash|ごみ箱を開く',
+      onClick:()=>openTrashForIds(failedTrashIds.length?failedTrashIds:okIds)
+     }
     })
    }else if(restored.length===0&&undoFailed.length===1&&!undoUnconfirmed.length){
     toast(trashUndoFailureReason(undoFailed[0]),true)
-    if(source==='modal')restoreFocusIfLost()
+    if(source==='modal'||source==='key')restoreFocusIfLost()
    }else{
     toast(l==='en'
      ?`Undo delete: ${restored.length} restored, ${undoFailed.length} failed${undoUnconfirmed.length?`, ${undoUnconfirmed.length} unconfirmed`:''}.`
      :l==='ja'
       ?`削除取り消し：復元 ${restored.length} 件、失敗 ${undoFailed.length} 件${undoUnconfirmed.length?`、未確認 ${undoUnconfirmed.length} 件`:''}。`
       :`撤销删除：恢复 ${restored.length} 项，失败 ${undoFailed.length} 项${undoUnconfirmed.length?`，结果未知 ${undoUnconfirmed.length} 项`:''}。`,true)
-    if(source==='modal')restoreFocusIfLost()
+    if(source==='modal'||source==='key')restoreFocusIfLost()
    }
   }
   undoEntry=registerUndoEntry('trash',snapUid,undoDeadline,()=>runUndo('key'))
-  const openTrashForDeleted=()=>{
-   if(snapUid&&state.user?.id!==snapUid)return
-   if(okIds[0])writeFocusIntent(okIds[0],'trash',trashTargetParent,snapUid)
-   go(trashRoute)
-  }
   const showUndoToast=()=>{
    if(undoSubmitted)return
    if(snapUid&&state.user?.id!==snapUid)return
@@ -3312,6 +3332,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  let suppressClickId='',suppressClickUntil=0,multiOriginId='',touchMode=false,selectMode=false
  let suppressOpenAfterExitUntil=0,suppressOpenAfterExitAnyTap=false
  let selGen=0,filterViewGen=0
+ let pendingRestoredFocusIds:string[]=[]
  const isSelecting=()=>selectMode||selected.size>0
  const clearSuppressedClick=()=>{suppressClickId='';suppressClickUntil=0}
  const clearSuppressedExitOpen=()=>{suppressOpenAfterExitUntil=0;suppressOpenAfterExitAnyTap=false}
@@ -3385,6 +3406,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(filter.isConnected)filter.focus({preventScroll:true})
  }
  const toggleSelection=(x:Entry,i:number,focusKind:'name'|'check'='name')=>{
+  pendingRestoredFocusIds=[]
   selGen++
   const picked=!selected.has(x)
   if(picked){if(!selected.size)multiOriginId=x.id;selected.add(x)}
@@ -3407,11 +3429,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  sort.setAttribute('aria-label',t('排序方式|Sort by|並び替え'))
  const type=select('type',{'':'全部类型|All types|全種類',folder:'文件夹|Folder|フォルダ',image:views.images,audio:views.audio,video:views.videos,doc:views.documents,zip:views.archives,other:'其他|Other|その他'})
  type.setAttribute('aria-label',t('按类型筛选|Filter by type|種類で絞り込み'))
- type.onchange=()=>{abortFocusLookup();filterViewGen++;selGen++;if(search){area.scrollTop=0;void fetchFilesFn?.()}else apply()}
+ type.onchange=()=>{pendingRestoredFocusIds=[];abortFocusLookup();filterViewGen++;selGen++;if(search){area.scrollTop=0;void fetchFilesFn?.()}else apply()}
  const searchScope=search&&scope?select('searchScope',{[scope]:'当前文件夹及子文件夹|Current folder & subfolders|このフォルダと配下','':'全部文件|All files|すべてのファイル'},scope):null
  if(searchScope){
   searchScope.setAttribute('aria-label',t('搜索范围|Search scope|検索範囲'))
-  searchScope.onchange=()=>{filterViewGen++;selGen++;activeParent=searchScope.value;area.scrollTop=0;void fetchFilesFn?.()}
+  searchScope.onchange=()=>{pendingRestoredFocusIds=[];filterViewGen++;selGen++;activeParent=searchScope.value;area.scrollTop=0;void fetchFilesFn?.()}
  }
  let desc=(page==='favorites'||page==='shared'||trash||page==='large')?true:(pref('order',home?'asc':'desc')==='desc'),grid=pref('layout',page==='images'||page==='videos'?'grid':'list')==='grid'
  const savePref=(k:string,v:string)=>prefs({[k]:v}).catch(fail)
@@ -3507,12 +3529,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   if(filter.isConnected)filter.focus({preventScroll:true})
  }
- const refreshCurrentView=(clearIds?:string[],exitSelectIfEmpty=false,expectedSelGen?:number,expectedViewGen?:number)=>{
+ const refreshCurrentView=(clearIds?:string[],exitSelectIfEmpty=false,expectedSelGen?:number,expectedViewGen?:number,focusIds?:string[])=>{
   if(isViewStale()||!table.isConnected){
    if(state.user?.id){
     window.dispatchEvent(new CustomEvent('fileschanged',{detail:{uid:state.user.id,reason:'change'}}))
    }
    return
+  }
+  if(Array.isArray(focusIds)&&focusIds.length){
+   pendingRestoredFocusIds=focusIds.slice()
   }
   const sameSelection=expectedSelGen===undefined||expectedSelGen===selGen
   const sameView=expectedViewGen===undefined||expectedViewGen===filterViewGen
@@ -3583,30 +3608,52 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const matched=visible.find(y=>y.id===rid)
    if(matched){
     focus=matched;anchor=visible.indexOf(matched)
+    draw()
     focusEntry(matched.id,'name',true)
     return
    }
   }
   if(removedIds.length){
    const dropped=new Set(removedIds)
-   if(focus&&dropped.has(focus.id)){
-    const survivor=visible.slice(anchor).find(y=>!dropped.has(y.id))||visible.slice(0,anchor).reverse().find(y=>!dropped.has(y.id))
+   if(!focus||dropped.has(focus.id)||!visible.some(y=>y.id===focus!.id)){
+    const startIdx=Math.max(0,Math.min(visible.length,anchor))
+    const survivor=visible.slice(startIdx).find(y=>!dropped.has(y.id))||visible.slice(0,startIdx).reverse().find(y=>!dropped.has(y.id))
     if(survivor){
      focus=survivor;anchor=visible.indexOf(survivor)
+     draw()
      focusEntry(survivor.id,'name',true)
      return
     }
+    focus=undefined;anchor=0
+    draw()
     if(filter.isConnected){filter.focus({preventScroll:true});return}
    }
   }
+  focusAfterListAction()
+ }
+ const focusRestoredItems=(ids:string[])=>{
+  if(signal.aborted||!table.isConnected||document.querySelector('dialog[open]'))return
+  for(const rid of ids){
+   const matched=visible.find(y=>y.id===rid)
+   if(matched){
+    pendingRestoredFocusIds=[]
+    focus=matched;anchor=visible.indexOf(matched)
+    draw()
+    focusEntry(matched.id,'name',true)
+    entryRow(matched.id)?.scrollIntoView({block:'nearest'})
+    return
+   }
+  }
+  if(!refreshInFlight&&!pendingRefresh)pendingRestoredFocusIds=[]
   focusAfterListAction()
  }
  const makeMutCtx=():BatchMutationContext=>{
   const snapSel=selGen,snapView=filterViewGen
   const ctx:BatchMutationContext={
    signal,
-   onRefresh:(clearIds,exitSelectIfEmpty)=>refreshCurrentView(clearIds,exitSelectIfEmpty,snapSel,snapView),
+   onRefresh:(clearIds,exitSelectIfEmpty,focusIds)=>refreshCurrentView(clearIds,exitSelectIfEmpty,snapSel,snapView,focusIds),
    onFocusReturn:focusAfterListAction,
+   onFocusRestored:focusRestoredItems,
    onCancelFocus:(act:'move'|'copy')=>{
     if(signal.aborted||document.querySelector('dialog[open]'))return
     if(isSelecting()){
@@ -3779,6 +3826,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   },'primary')
   verifyCloseBtn.hidden=true
   const showDialogAlert=(msgText:string)=>{
+   doneAction=true
    postCloseRetained=allSnapIds
    confirmBtn.disabled=true
    confirmBtn.hidden=true
@@ -3829,6 +3877,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    statusEl.hidden=false
    try{
     const res=await post('/files/batch',{action:'restore',partial:true,conflict:'rename',items:snapXs.map(trashGuardSpec)})
+    if(snapUid&&state.user?.id!==snapUid){
+     authExpired=true
+     if(d.open)d.close()
+     return
+    }
     const parsed=parseBatchReceipt(res,snapXs)
     const {validProtocol,okIds,failed,failedIds,unaccounted,results:okResults}=parsed
     if(!validProtocol||(okIds.length===0&&failed.length===0)){
@@ -3882,12 +3935,13 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      return
     }
     const restoredDests=okResults.map(r=>resolveRestoredDest(r,snapById.get(String(r.id||''))))
+    const hasCompleteResults=okIds.length>0&&restoredDests.length===okIds.length
     const destGroups=new Map<string,{parentId:string;destName:string;focusId:string;isShared:boolean}>()
     for(const rd of restoredDests){
      const gk=(rd.isShared?'s:':'p:')+rd.parentId
      if(!destGroups.has(gk))destGroups.set(gk,{parentId:rd.parentId,destName:rd.destName,focusId:rd.id,isShared:rd.isShared})
     }
-    const onlyDest=destGroups.size===1?[...destGroups.values()][0]:null
+    const onlyDest=hasCompleteResults&&destGroups.size===1?[...destGroups.values()][0]:null
     let openRestoredTarget:(()=>void)|null=null
     let toastViewLabel=''
     let modalViewLabel=''
@@ -3899,7 +3953,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
       if(onlyDest.focusId)writeFocusIntent(onlyDest.focusId,'files',onlyDest.parentId,snapUid)
       go(onlyDest.parentId?'files/'+id(onlyDest.parentId):'files')
      }
-    }else if(destGroups.size>1&&restoredDests.every(rd=>!rd.isShared)){
+    }else if(okIds.length>0&&okIds.every(oid=>!snapById.get(oid)?.shareRootId)&&(destGroups.size>1||!hasCompleteResults)){
      toastViewLabel='前往我的文件|Open My files|マイファイルを開く'
      modalViewLabel=toastViewLabel
      openRestoredTarget=()=>{
@@ -3965,7 +4019,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
       notes.push(l==='en'?`${fallbacks.length} item(s) restored to ${fallbackRootLabel} because the original folder no longer exists.`:l==='ja'?`元のフォルダがないため ${fallbacks.length} 件を ${fallbackRootLabel} へ復元しました。`:`其中 ${fallbacks.length} 项因原位置不存在，已还原至${fallbackRootLabel}。`)
      }
     }else{
-     head=l==='en'?`Restore incomplete.`:l==='ja'?`復元が完了しませんでした。`:`未能全部完成还原。`
+     head=l==='en'?`Could not confirm restore results.`:l==='ja'?`復元結果を確認できませんでした。`:`未能确认还原结果。`
     }
     if(failed.length>0){
      notes.push(anyModified
@@ -4020,6 +4074,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     }
    }catch(err){
     if(err instanceof ApiError&&err.status===401){
+     authExpired=true
+     if(d.open)d.close()
+     return
+    }
+    if(snapUid&&state.user?.id!==snapUid){
      authExpired=true
      if(d.open)d.close()
      return
@@ -5529,6 +5588,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const clearFilter=()=>{
   filterViewGen++;selGen++
   filter.value='';filterText=''
+  pendingRestoredFocusIds=[]
   pendingPagerFocus=false;pendingBlankFilterRetryFocus=false
   abortLoadMore(true)
   resetFilterTail()
@@ -5962,6 +6022,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const applyFilter=()=>{
   if(filter.value===filterText)return
   filterViewGen++;selGen++
+  pendingRestoredFocusIds=[]
   pendingPagerFocus=false;pendingBlankFilterRetryFocus=false
   abortFocusLookup()
   abortLoadMore(true)
@@ -5987,13 +6048,13 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(filterIme.active||(ev instanceof InputEvent&&ev.isComposing))return
   applyFilter()
  }
- sort.onchange=()=>{abortFocusLookup();filterViewGen++;if(!['rank','favoritedAt','sharedAt','deletedAt'].includes(sort.value))void savePref('sort',sort.value);if(home){selGen++;area.scrollTop=0;void fetchFilesFn?.()}else apply(true)}
+ sort.onchange=()=>{pendingRestoredFocusIds=[];abortFocusLookup();filterViewGen++;if(!['rank','favoritedAt','sharedAt','deletedAt'].includes(sort.value))void savePref('sort',sort.value);if(home){selGen++;area.scrollTop=0;void fetchFilesFn?.()}else apply(true)}
  const syncOrderBtn=(el:HTMLButtonElement)=>{
   el.textContent=desc?'↓':'↑'
   const tip=t(desc?'排序方向：降序（点击切换为升序）|Sort order: descending (switch to ascending)|並び順：降順（昇順に切替）':'排序方向：升序（点击切换为降序）|Sort order: ascending (switch to descending)|並び順：昇順（降順に切替）')
   el.title=tip;el.setAttribute('aria-label',tip)
  }
- const arrow=btn(desc?'↓':'↑',()=>{abortFocusLookup();filterViewGen++;desc=!desc;syncOrderBtn(arrow);void savePref('order',desc?'desc':'asc');if(home){selGen++;area.scrollTop=0;void fetchFilesFn?.()}else apply(true)},'icon')
+ const arrow=btn(desc?'↓':'↑',()=>{pendingRestoredFocusIds=[];abortFocusLookup();filterViewGen++;desc=!desc;syncOrderBtn(arrow);void savePref('order',desc?'desc':'asc');if(home){selGen++;area.scrollTop=0;void fetchFilesFn?.()}else apply(true)},'icon')
  syncOrderBtn(arrow)
  const syncViewBtn=(el:HTMLButtonElement)=>{
   el.setAttribute('aria-pressed',String(grid))
@@ -6490,7 +6551,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
  }
  const folderParams=(cursor=''):Record<string,string>=>home?{sort:sort.value,order:desc?'desc':'asc',limit:String(FOLDER_PAGE_SIZE),...(cursor?{cursor}:{})}:search?{...filters,...(type.value?{type:type.value}:{})}:filters
- signal.addEventListener('abort',()=>{clearDetails();pendingPagerFocus=false;pendingBlankFilterRetryFocus=false;abortLoadMore(false);resetFilterTail();cancelRefreshTimers();listGen++;fetchSeq++;const dropped=pendingRefresh?.acks||[];pendingRefresh=null;flushAckEntries(dropped,false);refreshCtrl?.abort();refreshCtrl=null;fetchCtrl?.abort();fetchCtrl=null})
+ signal.addEventListener('abort',()=>{pendingRestoredFocusIds=[];clearDetails();pendingPagerFocus=false;pendingBlankFilterRetryFocus=false;abortLoadMore(false);resetFilterTail();cancelRefreshTimers();listGen++;fetchSeq++;const dropped=pendingRefresh?.acks||[];pendingRefresh=null;flushAckEntries(dropped,false);refreshCtrl?.abort();refreshCtrl=null;fetchCtrl?.abort();fetchCtrl=null})
  const fetchFilterTail=async(append:boolean)=>{
   if(!isFilterTailActive()||initialLoading||isViewStale())return
   if(skewUnreliable){if(skewStale)guardUnreliableList();else needsFilterResume=true;return}
@@ -6714,6 +6775,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   cancelRefreshTimers()
   fetchCtrl?.abort()
   refreshCtrl?.abort()
+  pendingRestoredFocusIds=[]
   pendingPagerFocus=false;pendingBlankFilterRetryFocus=false
   abortLoadMore(true)
   resetFilterTail()
@@ -7189,7 +7251,32 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }
    if(!hasModal){
     const curFocus=focus
-    if(focusOnFilter){
+    let appliedRestoredFocus=false
+    if(pendingRestoredFocusIds.length){
+     let restoredMatch:Entry|undefined
+     for(const rid of pendingRestoredFocusIds){
+      const m=visible.find(y=>y.id===rid)
+      if(m){restoredMatch=m;break}
+     }
+     const focusSafeForRestored=!focusInTools&&!focusInPane&&!focusInCrumb&&!focusInBanner&&!focusInCopyBanner&&!focusOnNewFolder&&!focusInPager&&(!focusOnFilter||!filterText)
+     if(restoredMatch){
+      pendingRestoredFocusIds=[]
+      if(focusSafeForRestored){
+       focus=restoredMatch;anchor=visible.indexOf(restoredMatch)
+       draw()
+       area.scrollTop=scrollTop;area.scrollLeft=scrollLeft
+       renderVirtualRows(true)
+       focusEntry(restoredMatch.id,'name',true)
+       entryRow(restoredMatch.id)?.scrollIntoView({block:'nearest'})
+       appliedRestoredFocus=true
+      }
+     }else if(!pendingRefresh){
+      pendingRestoredFocusIds=[]
+     }
+    }
+    if(appliedRestoredFocus){
+     // Focus already moved to restored item.
+    }else if(focusOnFilter){
      if(filter.isConnected&&document.activeElement!==filter)filter.focus({preventScroll:true})
     }else if(focusOnSelectAll){
      const nextAll=table.querySelector<HTMLElement>('input[name="all"]')
@@ -7822,6 +7909,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   return
  }
  if(['ArrowUp','ArrowDown','Home','End'].includes(e.key)&&visible.length){
+  pendingRestoredFocusIds=[]
   e.preventDefault()
   const idx=rowIdx>=0?rowIdx:focus?visible.indexOf(focus):-1
   const next=e.key==='Home'?0:e.key==='End'?visible.length-1:Math.max(0,Math.min(visible.length-1,idx+(e.key==='ArrowDown'?1:-1)))
