@@ -3371,6 +3371,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const staleNoticeBar=h('div','envNotice searchWarn staleNotice')
  staleNoticeBar.setAttribute('role','status')
  staleNoticeBar.hidden=true
+ const locateNoticeBar=h('div','envNotice')
+ locateNoticeBar.setAttribute('role','status')
+ locateNoticeBar.hidden=true
  const currentUploadTargetLabel=():string=>{
   if(!home||!parent)return t(views.files)
   const rel=currentCrumbs.map(c=>c.name).filter(Boolean)
@@ -3539,6 +3542,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  const toggleSelection=(x:Entry,i:number,focusKind:'name'|'check'='name')=>{
   pendingRestoredFocusIds=[]
+  abortFocusLookup()
+  clearLocateNotice()
   selGen++
   const picked=!selected.has(x)
   if(picked){if(!selected.size)multiOriginId=x.id;selected.add(x)}
@@ -3561,11 +3566,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  sort.setAttribute('aria-label',t('排序方式|Sort by|並び替え'))
  const type=select('type',{'':'全部类型|All types|全種類',folder:'文件夹|Folder|フォルダ',image:views.images,audio:views.audio,video:views.videos,doc:views.documents,zip:views.archives,other:'其他|Other|その他'})
  type.setAttribute('aria-label',t('按类型筛选|Filter by type|種類で絞り込み'))
- type.onchange=()=>{pendingRestoredFocusIds=[];abortFocusLookup();filterViewGen++;selGen++;if(search){area.scrollTop=0;void fetchFilesFn?.()}else apply()}
+ type.onchange=()=>{pendingRestoredFocusIds=[];abortFocusLookup();clearLocateNotice();filterViewGen++;selGen++;if(search){area.scrollTop=0;void fetchFilesFn?.()}else apply()}
  const searchScope=search&&scope?select('searchScope',{[scope]:'当前文件夹及子文件夹|Current folder & subfolders|このフォルダと配下','':'全部文件|All files|すべてのファイル'},scope):null
  if(searchScope){
   searchScope.setAttribute('aria-label',t('搜索范围|Search scope|検索範囲'))
-  searchScope.onchange=()=>{pendingRestoredFocusIds=[];filterViewGen++;selGen++;activeParent=searchScope.value;area.scrollTop=0;void fetchFilesFn?.()}
+  searchScope.onchange=()=>{pendingRestoredFocusIds=[];abortFocusLookup();clearLocateNotice();filterViewGen++;selGen++;activeParent=searchScope.value;area.scrollTop=0;void fetchFilesFn?.()}
  }
  let desc=(page==='favorites'||page==='shared'||trash||page==='large')?true:(pref('order',home?'asc':'desc')==='desc'),grid=pref('layout',page==='images'||page==='videos'?'grid':'list')==='grid'
  const savePref=(k:string,v:string)=>prefs({[k]:v}).catch(fail)
@@ -3769,6 +3774,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const matched=visible.find(y=>y.id===rid)
    if(matched){
     pendingRestoredFocusIds=[]
+    if(pinnedFocus&&pinnedFocus.id===matched.id)pinnedFocus=null
+    clearLocateNotice()
     focus=matched;anchor=visible.indexOf(matched)
     draw()
     focusEntry(matched.id,'name',true)
@@ -3776,8 +3783,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     return
    }
   }
-  if(!refreshInFlight&&!pendingRefresh)pendingRestoredFocusIds=[]
   focusAfterListAction()
+  if(!refreshInFlight&&!pendingRefresh){
+   pendingRestoredFocusIds=[]
+   resolveOffPageFocus(ids,{allowFocus:true,expectNoFocus:false,myListGen:listGen})
+  }
  }
  const makeMutCtx=():BatchMutationContext=>{
   const snapSel=selGen,snapView=filterViewGen
@@ -4875,7 +4885,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    let folderShareDrift=false
    if(dRes.status==='fulfilled'){
     const fresh=dRes.value
-    if(pinnedFocus?.id===targetId&&((fresh.parentId||'')!==parent||(!parent&&Boolean(fresh.shareRootId)))){
+    if(pinnedFocus?.id===targetId&&(Boolean(fresh.deletedAt)||(fresh.parentId||'')!==parent||(!parent&&Boolean(fresh.shareRootId)))){
      detailCache.delete(key)
      clearVanishedPinnedFocus(targetId,false)
      return
@@ -5586,6 +5596,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const unavailFile=isUnavailFile(x)
   const unavailBadge=unavailFile?h('span','stateTag bad poolTag','! '+t(unavailLabel)):null
   const name=btn('',()=>{
+   pendingRestoredFocusIds=[];abortFocusLookup();clearLocateNotice()
    if((isSelecting()&&(isMobile()||touchMode))||selectMode){toggleSelection(x,i,'name');return}
    open(x)
   },'filename');name.title=[x.name,unavailFile?t(unavailLabel):'',loc,remText,shNote?t('附言：|Note: |メモ：')+shNote:'',delPhrase].filter(Boolean).join(' — ')
@@ -5601,7 +5612,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const nameLine=(shBadge||unavailBadge)?h('span','nameLine',h('span','ellipsis',(x.favorite?'★ ':'')+x.name),unavailBadge,shBadge):h('span','ellipsis',(x.favorite?'★ ':'')+x.name)
   const srSelected=isSelected&&!tapPicking?h('span','srOnly',' · '+t('已选中|Selected|選択中')):null
   name.append(nameLine,...(srSelected?[srSelected]:[]),...(pathMeta?[pathMeta]:[]),...(noteMeta?[noteMeta]:[]),...(gridDeleter?[gridDeleter]:[]),mobileMeta)
-  const moreBtn=btn('•••',()=>{focus=x;anchor=i;menu(x,moreBtn)},'icon rowAction',detail)
+  const moreBtn=btn('•••',()=>{pendingRestoredFocusIds=[];abortFocusLookup();clearLocateNotice();focus=x;anchor=i;menu(x,moreBtn)},'icon rowAction',detail)
   moreBtn.dataset.rowAction='1'
   moreBtn.addEventListener('pointerdown',e=>e.stopPropagation())
   moreBtn.addEventListener('click',e=>e.stopPropagation())
@@ -5637,6 +5648,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   })
   el.onclick=e=>{
    if(e.target instanceof Element&&e.target.closest('[data-row-action],.rowCheck,input,button'))return
+   pendingRestoredFocusIds=[];abortFocusLookup();clearLocateNotice()
    if(isSelecting()&&(isMobile()||touchMode)){toggleSelection(x,i,'name');return}
    if(isMobile()||touchMode){open(x);return}
    if(selectMode&&!e.shiftKey){toggleSelection(x,i,'check');return}
@@ -5771,6 +5783,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   el.oncontextmenu=e=>{
    e.preventDefault()
    if(pressActive||longPressPointerId!==null||(suppressClickUntil>0&&Date.now()<suppressClickUntil)||('pointerType' in e&&e.pointerType==='touch'))return
+   pendingRestoredFocusIds=[];abortFocusLookup();clearLocateNotice()
    focus=x;menu(x,moreBtn)
   }
   return el
@@ -5779,6 +5792,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   filterViewGen++;selGen++
   filter.value='';filterText=''
   pendingRestoredFocusIds=[]
+  abortFocusLookup()
+  clearLocateNotice()
   pendingPagerFocus=false;pendingBlankFilterRetryFocus=false
   abortLoadMore(true)
   resetFilterTail()
@@ -6165,6 +6180,167 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  updateStatus()
  syncBatchBarPadding()
  }
+ function clearLocateNotice(restoreFocus=false){
+  if(locateNoticeBar.hidden)return
+  const hadFocus=Boolean(document.activeElement&&locateNoticeBar.contains(document.activeElement))
+  locateNoticeBar.hidden=true
+  locateNoticeBar.replaceChildren()
+  if(restoreFocus&&hadFocus&&!signal.aborted&&!document.querySelector('dialog[open]'))focusAfterListAction()
+ }
+ function showLocateFeedback(msg:string,bad=false){
+  if(!bad&&document.querySelector('.toastAction')){
+   const dismissBtn=btn('×',()=>clearLocateNotice(true),'end icon',closeText)
+   locateNoticeBar.replaceChildren(row(h('span','wrap',msg),dismissBtn))
+   locateNoticeBar.hidden=false
+   return
+  }
+  clearLocateNotice()
+  toast(msg,bad)
+ }
+ function hasActiveFilter(){
+  return Boolean(filterText||type.value)
+ }
+ function matchesActiveFilter(x:Entry){
+  const needle=filterText.toLowerCase()
+  return x.name.toLowerCase().includes(needle)&&(!type.value||type.value===category(x)||(type.value==='doc'&&['text','pdf','office'].includes(category(x)))||(type.value==='video'&&/\.ts$/i.test(x.name)))
+ }
+ function notifyFilterHidden(entry:Entry,totalCount=1){
+  const l=lang()
+  const extra=totalCount>1?(l==='en'?` (and ${totalCount-1} other item(s))`:l==='ja'?`（ほか ${totalCount-1} 件）`:`等 ${totalCount} 项`):''
+  const place=home?(l==='en'?'this folder':l==='ja'?'このフォルダ':'当前目录'):(l==='en'?'this list':l==='ja'?'この一覧':'当前列表')
+  const msg=l==='en'
+   ?`"${entry.name}"${extra} is in ${place} but hidden by the current filter (filter unchanged).`
+   :l==='ja'
+    ?`「${entry.name}」${extra}は${place}にありますが、現在の絞り込み条件により非表示です（条件は変更していません）。`
+    :`「${entry.name}」${extra}仍在${place}中，但被当前筛选条件隐藏（未清空筛选）。`
+  showLocateFeedback(msg)
+ }
+ function notifyLaterPagePassive(entry:Entry,totalCount=1,matchingFilter=false){
+  const l=lang()
+  const extra=totalCount>1?(l==='en'?` (and ${totalCount-1} other item(s))`:l==='ja'?`（ほか ${totalCount-1} 件）`:`等 ${totalCount} 项`):''
+  const msg=matchingFilter
+   ?(l==='en'
+    ?`"${entry.name}"${extra} is on a later matching page of this folder; click "Load more" to view it.`
+    :l==='ja'
+     ?`「${entry.name}」${extra}はこのフォルダの後続の一致ページにあります。「さらに読み込む」で表示できます。`
+     :`「${entry.name}」${extra}位于当前目录后续匹配分页中，可点击「加载更多」查看。`)
+   :(l==='en'
+    ?`"${entry.name}"${extra} is on a later page of this folder (beyond the ${items.length} loaded item(s)); click "Load more" or filter to locate it.`
+    :l==='ja'
+     ?`「${entry.name}」${extra}はこのフォルダの後続ページにあります（読み込み済み ${items.length} 件の範囲外）。「さらに読み込む」または絞り込みで確認できます。`
+     :`「${entry.name}」${extra}位于当前目录的后续分页中（未在当前已加载的 ${items.length} 项内），可点击「加载更多」或筛选定位。`)
+  showLocateFeedback(msg)
+ }
+ function resolveOffPageFocus(targetIds:string[],opts:{allowFocus:boolean;expectNoFocus:boolean;myFetchSeq?:number;myListGen?:number;onFoundVisible?:(matched:Entry,idx:number)=>void}){
+  const ids=targetIds.filter(Boolean)
+  if(!ids.length||isViewStale()||document.querySelector('dialog[open]'))return
+  const notifyMissing=()=>{
+   if(home){
+    showLocateFeedback(t('未能定位到目标文件，可能已被移动或删除。|Could not locate the target file; it may have been moved or removed.|対象ファイルが見つかりませんでした。移動または削除された可能性があります。'))
+   }else if(trash){
+    showLocateFeedback(t('未能定位到目标项目，可能已被还原或移除。|Could not locate the target item; it may have already been restored or removed.|対象項目が見つかりませんでした。すでに復元または削除された可能性があります。'))
+   }
+  }
+  const hiddenLocal=ids.map(rid=>items.find(y=>y.id===rid)||filterExtra.find(y=>y.id===rid)).find((x):x is Entry=>Boolean(x))
+  if(hiddenLocal){
+   if(hasActiveFilter()&&!matchesActiveFilter(hiddenLocal)){
+    notifyFilterHidden(hiddenLocal,ids.length)
+   }
+   return
+  }
+  if(home&&pageHasMore){
+   const targetId=ids[0]
+   const snapFilterGen=filterViewGen,snapSelGen=selGen
+   const snapActiveEl=document.activeElement instanceof HTMLElement?document.activeElement:null
+   const snapFocusId=focus?.id||''
+   abortFocusLookup()
+   const lookupCtrl=new AbortController()
+   focusLookupCtrl=lookupCtrl
+   const isLookupStale=()=>isViewStale()
+    ||lookupCtrl.signal.aborted
+    ||(opts.myFetchSeq!==undefined&&opts.myFetchSeq!==fetchSeq)
+    ||(opts.myListGen!==undefined&&opts.myListGen!==listGen)
+    ||filterViewGen!==snapFilterGen
+    ||selGen!==snapSelGen
+    ||Boolean(document.querySelector('dialog[open]'))
+   const userMovedFocus=()=>{
+    if(selected.size>0||selectMode)return true
+    if(opts.expectNoFocus&&Boolean(focus))return true
+    if(!opts.expectNoFocus&&focus&&focus.id!==snapFocusId)return true
+    const curAct=document.activeElement instanceof HTMLElement?document.activeElement:null
+    if(curAct&&curAct!==document.body&&curAct!==snapActiveEl)return true
+    return false
+   }
+   const focusLateVisible=(lateIdx:number)=>{
+    if(!opts.allowFocus||userMovedFocus())return
+    if(opts.onFoundVisible){
+     opts.onFoundVisible(visible[lateIdx],lateIdx)
+     return
+    }
+    const m=visible[lateIdx]
+    if(pinnedFocus&&pinnedFocus.id===m.id)pinnedFocus=null
+    clearLocateNotice()
+    focus=m;anchor=lateIdx
+    draw()
+    focusEntry(m.id,'name',true)
+    entryRow(m.id)?.scrollIntoView({block:'nearest'})
+   }
+   void api<Entry>(filePath(targetId),'GET',undefined,lookupCtrl.signal).then(fetched=>{
+    if(focusLookupCtrl===lookupCtrl)focusLookupCtrl=null
+    if(isLookupStale())return
+    const lateIdx=visible.findIndex(y=>y.id===targetId)
+    if(lateIdx>=0){
+     focusLateVisible(lateIdx)
+     return
+    }
+    const inThisFolder=Boolean(fetched&&fetched.id===targetId&&!fetched.deletedAt&&(fetched.parentId||'')===parent&&(parent||!fetched.shareRootId))
+    if(inThisFolder){
+     if(hasActiveFilter()&&!matchesActiveFilter(fetched)){
+      notifyFilterHidden(fetched,ids.length)
+      return
+     }
+     if(pageHasMore){
+      if(!hasActiveFilter()&&opts.allowFocus&&!userMovedFocus()){
+       clearLocateNotice()
+       pinnedFocus=fetched
+       focus=fetched
+       openInspector(null,true)
+       const l=lang()
+       const extra=ids.length>1?(l==='en'?` (and ${ids.length-1} other item(s))`:l==='ja'?`（ほか ${ids.length-1} 件）`:`等 ${ids.length} 项`):''
+       announce(l==='en'
+        ?`Located "${fetched.name}"${extra} in a later page of this folder. Details panel opened.`
+        :l==='ja'
+         ?`「${fetched.name}」${extra}は後続ページにあります。詳細パネルを開きました。`
+         :`已定位到后续分页中的「${fetched.name}」${extra}，已打开详情面板。`)
+      }else{
+       notifyLaterPagePassive(fetched,ids.length,hasActiveFilter())
+      }
+     }else{
+      notifyMissing()
+     }
+    }else{
+     notifyMissing()
+    }
+   }).catch(err=>{
+    if(focusLookupCtrl===lookupCtrl)focusLookupCtrl=null
+    if(err instanceof DOMException&&err.name==='AbortError')return
+    if(err instanceof ApiError&&err.status===401)return
+    if(isLookupStale())return
+    const lateIdx=visible.findIndex(y=>y.id===targetId)
+    if(lateIdx>=0){
+     focusLateVisible(lateIdx)
+     return
+    }
+    if(err instanceof ApiError&&(err.status===403||err.status===404)){
+     notifyMissing()
+    }else{
+     showLocateFeedback(t('未能检查后续分页中的目标项目，请点击「加载更多」或刷新重试。|Could not look up the target item in later pages; load more or refresh to try again.|後続ページの対象項目を確認できませんでした。「さらに読み込む」または更新をお試しください。'),true)
+    }
+   })
+   return
+  }
+  notifyMissing()
+ }
  const filterIme=trackIme(filter,signal)
  function apply(preserve=false){
  if(preserve)cancelPress()
@@ -6174,13 +6350,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const prevFocusId=preserve?(focus?.id||''):''
  const prevOriginId=preserve?multiOriginId:''
  const k=sort.value
- const needle=filterText.toLowerCase()
- const matchEntry=(x:Entry)=>x.name.toLowerCase().includes(needle)&&(!type.value||type.value===category(x)||(type.value==='doc'&&['text','pdf','office'].includes(category(x)))||(type.value==='video'&&/\.ts$/i.test(x.name)))
- visible=items.filter(matchEntry)
+ visible=items.filter(matchesActiveFilter)
  if(home&&filterText&&filterExtra.length){
   const seen=new Set(visible.map(y=>y.id))
   for(const x of filterExtra){
-   if(!seen.has(x.id)&&matchEntry(x)){seen.add(x.id);visible.push(x)}
+   if(!seen.has(x.id)&&matchesActiveFilter(x)){seen.add(x.id);visible.push(x)}
   }
  }
  if(!home&&page!=='recent'&&k!=='rank')visible.sort((a,b)=>(k==='favoritedAt'?0:Number(b.kind==='folder')-Number(a.kind==='folder'))||(desc?-1:1)*(k==='size'?a.size-b.size:k==='favoritedAt'?String(a.favoritedAt||a.updatedAt||'').localeCompare(String(b.favoritedAt||b.updatedAt||'')):k==='sharedAt'?String(a.sharedAt||a.updatedAt||'').localeCompare(String(b.sharedAt||b.updatedAt||'')):k==='deletedAt'?String(a.deletedAt||a.updatedAt||'').localeCompare(String(b.deletedAt||b.updatedAt||'')):String(a[k]??'').localeCompare(String(b[k]??''),lang(),{numeric:true})))
@@ -6233,6 +6407,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   pendingRestoredFocusIds=[]
   pendingPagerFocus=false;pendingBlankFilterRetryFocus=false
   abortFocusLookup()
+  clearLocateNotice()
   abortLoadMore(true)
   resetFilterTail()
   filterText=filter.value
@@ -6256,13 +6431,13 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(filterIme.active||(ev instanceof InputEvent&&ev.isComposing))return
   applyFilter()
  }
- sort.onchange=()=>{pendingRestoredFocusIds=[];abortFocusLookup();filterViewGen++;if(!['rank','favoritedAt','sharedAt','deletedAt'].includes(sort.value))void savePref('sort',sort.value);if(home){selGen++;area.scrollTop=0;void fetchFilesFn?.()}else apply(true)}
+ sort.onchange=()=>{pendingRestoredFocusIds=[];abortFocusLookup();clearLocateNotice();filterViewGen++;if(!['rank','favoritedAt','sharedAt','deletedAt'].includes(sort.value))void savePref('sort',sort.value);if(home){selGen++;area.scrollTop=0;void fetchFilesFn?.()}else apply(true)}
  const syncOrderBtn=(el:HTMLButtonElement)=>{
   el.textContent=desc?'↓':'↑'
   const tip=t(desc?'排序方向：降序（点击切换为升序）|Sort order: descending (switch to ascending)|並び順：降順（昇順に切替）':'排序方向：升序（点击切换为降序）|Sort order: ascending (switch to descending)|並び順：昇順（降順に切替）')
   el.title=tip;el.setAttribute('aria-label',tip)
  }
- const arrow=btn(desc?'↓':'↑',()=>{pendingRestoredFocusIds=[];abortFocusLookup();filterViewGen++;desc=!desc;syncOrderBtn(arrow);void savePref('order',desc?'desc':'asc');if(home){selGen++;area.scrollTop=0;void fetchFilesFn?.()}else apply(true)},'icon')
+ const arrow=btn(desc?'↓':'↑',()=>{pendingRestoredFocusIds=[];abortFocusLookup();clearLocateNotice();filterViewGen++;desc=!desc;syncOrderBtn(arrow);void savePref('order',desc?'desc':'asc');if(home){selGen++;area.scrollTop=0;void fetchFilesFn?.()}else apply(true)},'icon')
  syncOrderBtn(arrow)
  const syncViewBtn=(el:HTMLButtonElement)=>{
   el.setAttribute('aria-pressed',String(grid))
@@ -6980,6 +7155,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const gen=++listGen,myFetchSeq=++fetchSeq
   abortDetailFetch()
   abortFocusLookup()
+  clearLocateNotice()
   cancelRefreshTimers()
   fetchCtrl?.abort()
   refreshCtrl?.abort()
@@ -7017,7 +7193,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const applied=await applyListing(r,false,ctrl.signal,gen)
    if(!applied||isViewStale()||ctrl.signal.aborted||gen!==listGen)return
    mountedOnce=true
-   setAreaAfterToolbar(readonlyBanner,unavailBanner,copyBanner,incompleteBanner,staleNoticeBar,tools,live,table,pagerBar,status,footer())
+   setAreaAfterToolbar(readonlyBanner,unavailBanner,copyBanner,incompleteBanner,staleNoticeBar,locateNoticeBar,tools,live,table,pagerBar,status,footer())
    renderVirtualRows(true)
    renderPager()
    const wantFocus=consumeFocusIntent(page,parent,state.user?.id||'')
@@ -7063,6 +7239,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     }
     const focusVisibleMatched=(matched:Entry,matchedIdx:number)=>{
      pinnedFocus=null
+     clearLocateNotice()
      focus=matched;anchor=matchedIdx
      scrollIntoViewFn?.(matchedIdx)
      if(trash){
@@ -7094,54 +7271,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     const matched=matchedIdx>=0?visible[matchedIdx]:undefined
     if(matched){
      focusVisibleMatched(matched,matchedIdx)
-    }else if(home&&pageHasMore){
-     const targetId=wantFocus
-     const snapFilterGen=filterViewGen,snapSelGen=selGen
-     abortFocusLookup()
-     const lookupCtrl=new AbortController()
-     focusLookupCtrl=lookupCtrl
-     const isLookupStale=()=>isViewStale()||lookupCtrl.signal.aborted||myFetchSeq!==fetchSeq||filterViewGen!==snapFilterGen||selGen!==snapSelGen||selected.size>0||selectMode||Boolean(focus)||Boolean(document.querySelector('dialog[open]'))
-     void api<Entry>(filePath(targetId),'GET',undefined,lookupCtrl.signal).then(fetched=>{
-      if(focusLookupCtrl===lookupCtrl)focusLookupCtrl=null
-      if(isLookupStale())return
-      const lateIdx=visible.findIndex(y=>y.id===targetId)
-      if(lateIdx>=0){
-       focusVisibleMatched(visible[lateIdx],lateIdx)
-       return
-      }
-      if(pageHasMore&&fetched&&fetched.id===targetId&&(fetched.parentId||'')===parent&&(parent||!fetched.shareRootId)){
-       pinnedFocus=fetched
-       focus=fetched
-       openInspector(null,true)
-       const l=lang()
-       announce(l==='en'
-        ?`Located "${fetched.name}" in a later page of this folder. Details panel opened.`
-        :l==='ja'
-         ?`「${fetched.name}」は後続ページにあります。詳細パネルを開きました。`
-         :`已定位到后续分页中的「${fetched.name}」，已打开详情面板。`)
-      }else{
-       toast(t('未能定位到目标文件，可能已被移动或删除。|Could not locate the target file; it may have been moved or removed.|対象ファイルが見つかりませんでした。移動または削除された可能性があります。'))
-      }
-     }).catch(err=>{
-      if(focusLookupCtrl===lookupCtrl)focusLookupCtrl=null
-      if(err instanceof DOMException&&err.name==='AbortError')return
-      if(err instanceof ApiError&&err.status===401)return
-      if(isLookupStale())return
-      const lateIdx=visible.findIndex(y=>y.id===targetId)
-      if(lateIdx>=0){
-       focusVisibleMatched(visible[lateIdx],lateIdx)
-       return
-      }
-      if(err instanceof ApiError&&(err.status===403||err.status===404)){
-       toast(t('未能定位到目标文件，可能已被移动或删除。|Could not locate the target file; it may have been moved or removed.|対象ファイルが見つかりませんでした。移動または削除された可能性があります。'))
-      }else{
-       toast(t('未能检查后续分页中的目标项目，请点击「加载更多」或刷新重试。|Could not look up the target item in later pages; load more or refresh to try again.|後続ページの対象項目を確認できませんでした。「さらに読み込む」または更新をお試しください。'),true)
-      }
-     })
-    }else if(home&&!filter.value.trim()&&!type.value){
-     toast(t('未能定位到目标文件，可能已被移动或删除。|Could not locate the target file; it may have been moved or removed.|対象ファイルが見つかりませんでした。移動または削除された可能性があります。'))
-    }else if(trash&&!filter.value.trim()&&!type.value){
-     toast(t('未能定位到目标项目，可能已被还原或移除。|Could not locate the target item; it may have already been restored or removed.|対象項目が見つかりませんでした。すでに復元または削除された可能性があります。'))
+    }else{
+     resolveOffPageFocus([wantFocus],{allowFocus:true,expectNoFocus:true,myFetchSeq,onFoundVisible:focusVisibleMatched})
     }
    }
    const appliedCursor=isCursorId(r.changeCursor)?String(r.changeCursor):''
@@ -7434,6 +7565,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const copyFocusBtnKind=focusInCopyBanner?(activeEl?.dataset.copyBtn||''):''
    const focusOnNewFolder=Boolean(newFolderBtn&&activeEl===newFolderBtn)
    const focusInPager=Boolean(activeEl&&pagerBar.contains(activeEl))
+   const focusInLocateBar=Boolean(activeEl&&locateNoticeBar.contains(activeEl))
    if(focusInPager)pendingPagerFocus=true
    deferPagerFocus=true
    let applied=false
@@ -7460,15 +7592,19 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(!hasModal){
     const curFocus=focus
     let appliedRestoredFocus=false
+    let deferredOffPageIds:string[]=[]
+    let deferredOffPageAllowFocus=false
     if(pendingRestoredFocusIds.length){
      let restoredMatch:Entry|undefined
      for(const rid of pendingRestoredFocusIds){
       const m=visible.find(y=>y.id===rid)
       if(m){restoredMatch=m;break}
      }
-     const focusSafeForRestored=!focusInTools&&!focusInPane&&!focusInCrumb&&!focusInBanner&&!focusInCopyBanner&&!focusOnNewFolder&&!focusInPager&&(!focusOnFilter||!filterText)
+     const focusSafeForRestored=!focusInTools&&!focusInPane&&!focusInCrumb&&!focusInBanner&&!focusInCopyBanner&&!focusOnNewFolder&&!focusInPager&&!focusInLocateBar&&(!focusOnFilter||!filterText)
      if(restoredMatch){
       pendingRestoredFocusIds=[]
+      if(pinnedFocus&&pinnedFocus.id===restoredMatch.id)pinnedFocus=null
+      clearLocateNotice()
       if(focusSafeForRestored){
        focus=restoredMatch;anchor=visible.indexOf(restoredMatch)
        draw()
@@ -7479,6 +7615,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
        appliedRestoredFocus=true
       }
      }else if(!pendingRefresh){
+      deferredOffPageIds=pendingRestoredFocusIds.slice()
+      deferredOffPageAllowFocus=focusSafeForRestored
       pendingRestoredFocusIds=[]
      }
     }
@@ -7571,6 +7709,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      }
     }else if(pendingPagerFocus&&!needsLoadMoreResume&&!needsFilterResume){
      renderPager()
+    }
+    if(deferredOffPageIds.length){
+     resolveOffPageFocus(deferredOffPageIds,{allowFocus:deferredOffPageAllowFocus,expectNoFocus:false,myListGen:gen})
     }
    }
    const appliedCursor=isCursorId(r.changeCursor)?String(r.changeCursor):''
@@ -8135,6 +8276,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  if(['ArrowUp','ArrowDown','Home','End'].includes(e.key)&&visible.length){
   pendingRestoredFocusIds=[]
+  abortFocusLookup()
+  clearLocateNotice()
   e.preventDefault()
   const idx=rowIdx>=0?rowIdx:focus?visible.indexOf(focus):-1
   const next=e.key==='Home'?0:e.key==='End'?visible.length-1:Math.max(0,Math.min(visible.length-1,idx+(e.key==='ArrowDown'?1:-1)))
