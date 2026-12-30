@@ -23,8 +23,25 @@ function formatLocalModified(ms:number):string{
  if(!Number.isFinite(ms)||ms<=0)return '—'
  try{return date(new Date(ms).toISOString())}catch{return '—'}
 }
-function overwrittenMessage():string{
+function overwrittenMessage(savedName=''):string{
+ const l=lang()
+ if(savedName){
+  if(l==='en')return `Replaced existing file "${savedName}" (previous version kept).`
+  if(l==='ja')return `既存ファイル「${savedName}」を置き換えました（以前のバージョンは保持されています）。`
+  return `已覆盖原文件「${savedName}」（旧版本已保留）。`
+ }
  return t('已覆盖原文件（旧版本已保留）。|Replaced existing file (previous version kept).|既存ファイルを置き換えました（以前のバージョンは保持されています）。')
+}
+function savedNewAfterTargetGoneMessage(fileName:string):string{
+ const l=lang()
+ if(l==='en')return `Original same-name file no longer existed; saved as new file "${fileName}".`
+ if(l==='ja')return `元の同名ファイルが存在しなかったため、新規ファイル「${fileName}」として保存しました。`
+ return `原同名文件已不存在，已保存为新文件「${fileName}」。`
+}
+function savedNameUnconfirmedMessage(autoRenameRequested:boolean):string{
+ return t(autoRenameRequested
+  ?'已完成上传，但服务端回执未返回实际落盘文件名；请点击「查看文件」核对实际名称（未按本地原名假定为最终名称）。|Upload completed, but the server receipt did not include the actual saved filename. Click "View file" to check the saved name (the original local name is not assumed to be final).|アップロードは完了しましたが、サーバーのレシートに実際の保存ファイル名が含まれていませんでした。「ファイルを表示」で実際の名前を確認してください（元のファイル名を最終名とはみなしていません）。'
+  :'已完成上传，但服务端回执未返回实际落盘文件名；请点击「查看文件」核对实际名称。|Upload completed, but the server receipt did not include the actual saved filename. Click "View file" to check the saved name.|アップロードは完了しましたが、サーバーのレシートに実際の保存ファイル名が含まれていませんでした。「ファイルを表示」で実際の名前を確認してください。')
 }
 function folderCreateConflictMessage(err:FolderCreateConflictError):string{
  const l=lang()
@@ -293,7 +310,7 @@ function syncQueueSummary(){
  }
  const rows=Array.from(tasks.querySelectorAll<HTMLElement>('.taskItem'))
  const curUid=state.user?.id||''
- let uploading=0,waiting=0,cancelling=0,queued=0,paused=0,unsavedPaused=0,serverSessions=0,doneCount=0,renamedCount=0,conflictCopyCount=0,skippedCount=0,uncertainCount=0,cancelPendingCount=0,errCount=0
+ let uploading=0,waiting=0,cancelling=0,queued=0,paused=0,unsavedPaused=0,serverSessions=0,doneCount=0,renamedCount=0,overwrittenCount=0,conflictCopyCount=0,nameUnconfirmedCount=0,skippedCount=0,uncertainCount=0,cancelPendingCount=0,errCount=0
  for(const r of rows){
   const st=(r.dataset.taskState||'') as TaskRowState|''
   const sid=r.dataset.sessionId||''
@@ -313,6 +330,8 @@ function syncQueueSummary(){
    doneCount++
    if(r.dataset.taskConflictCopy==='1')conflictCopyCount++
    else if(r.dataset.taskRenamed==='1')renamedCount++
+   else if(r.dataset.taskOverwritten==='1')overwrittenCount++
+   if(r.dataset.taskNameUnconfirmed==='1')nameUnconfirmedCount++
   }
   else if(st==='skipped')skippedCount++
   else if(st==='uncertain')uncertainCount++
@@ -366,7 +385,9 @@ function syncQueueSummary(){
  if(doneCount){
   const doneSubs:string[]=[]
   if(renamedCount>0)doneSubs.push(l==='en'?`${renamedCount} renamed`:l==='ja'?`改名 ${renamedCount}`:`改名 ${renamedCount}`)
+  if(overwrittenCount>0)doneSubs.push(l==='en'?`${overwrittenCount} replaced`:l==='ja'?`上書き ${overwrittenCount}`:`覆盖 ${overwrittenCount}`)
   if(conflictCopyCount>0)doneSubs.push(l==='en'?`${conflictCopyCount} conflict copy`:l==='ja'?`競合コピー ${conflictCopyCount}`:`冲突副本 ${conflictCopyCount}`)
+  if(nameUnconfirmedCount>0)doneSubs.push(l==='en'?`${nameUnconfirmedCount} name unconfirmed`:l==='ja'?`保存名未確認 ${nameUnconfirmedCount}`:`名称待核对 ${nameUnconfirmedCount}`)
   const subTxt=doneSubs.join(l==='en'?', ':'、')
   const doneTxt=subTxt
    ?(l==='en'?`${doneCount} done (${subTxt})`:l==='ja'?`完了 ${doneCount}（${subTxt}）`:`已完成 ${doneCount}（${subTxt}）`)
@@ -374,7 +395,7 @@ function syncQueueSummary(){
   parts.push(doneTxt)
  }
  if(skippedCount)parts.push(l==='en'?`${skippedCount} skipped`:l==='ja'?`スキップ ${skippedCount}`:`已跳过 ${skippedCount}`)
- const summary=(parts.length>1||renamedCount>0||conflictCopyCount>0)?parts.join(' · '):''
+ const summary=(parts.length>1||renamedCount>0||overwrittenCount>0||conflictCopyCount>0||nameUnconfirmedCount>0)?parts.join(' · '):''
  if(queueTitleEl)queueTitleEl.textContent=headline
  if(queueSummaryEl){
   queueSummaryEl.textContent=summary
@@ -432,19 +453,21 @@ function syncDuplicateTaskLabels(){
  for(const r of rows){
   const name=r.dataset.taskName||''
   const tid=r.dataset.taskId||''
-  const display=(counts.get(name)||0)>1&&tid?`${name} #${tid}`:name
+  const isDup=(counts.get(name)||0)>1
+  const display=isDup&&tid?`${name} #${tid}`:name
   const heading=r.querySelector<HTMLElement>('.taskName')
   if(heading){
    if(heading.textContent!==display)heading.textContent=display
    heading.title=display
   }
-  const prog=r.querySelector<HTMLProgressElement>('progress')
-  if(prog)prog.setAttribute('aria-label',`${t('上传进度|Upload progress|アップロード進捗')} · ${display}`)
   const targetTxt=r.dataset.taskTarget||''
+  const accessibleItem=isDup&&targetTxt?`${display} · ${targetTxt}`:display
+  const prog=r.querySelector<HTMLProgressElement>('progress')
+  if(prog)prog.setAttribute('aria-label',`${t('上传进度|Upload progress|アップロード進捗')} · ${accessibleItem}`)
   r.setAttribute('aria-label',targetTxt?`${display} · ${targetTxt}`:display)
   for(const b of r.querySelectorAll<HTMLButtonElement>('button[data-base-label]')){
    const base=b.dataset.baseLabel||''
-   if(base)b.setAttribute('aria-label',`${base} · ${display}`)
+   if(base)b.setAttribute('aria-label',`${base} · ${accessibleItem}`)
   }
  }
 }
@@ -1031,6 +1054,7 @@ function showRecoveredReceipt(label:string,probed:SessionProbe,showToast=true,ex
  const resolvedConflictName=probed.conflictCopy
   ?(probed.conflictCopyName||(probed.fileName&&probed.fileName!==label?probed.fileName:''))
   :''
+ const hasConfirmedName=probed.conflictCopy?Boolean(resolvedConflictName):Boolean(probed.fileName)
  const wasAutoRenamed=!probed.conflictCopy&&Boolean(probed.fileName&&label&&probed.fileName!==label)
  const actualName=resolvedConflictName||probed.fileName||label
  const baseName=actualName||t('已完成上传|Completed upload|完了したアップロード')
@@ -1059,7 +1083,9 @@ function showRecoveredReceipt(label:string,probed:SessionProbe,showToast=true,ex
  ops.classList.add('taskOps')
  const msg=probed.conflictCopy
   ?conflictCopyMessage(resolvedConflictName)
-  :(wasAutoRenamed?recoveredRenamedMessage(probed.fileName):recoveredCompletedMessage(actualName))
+  :(wasAutoRenamed
+   ?recoveredRenamedMessage(probed.fileName)
+   :recoveredCompletedMessage(hasConfirmedName?actualName:''))
  const status=hint('')
  status.textContent=(probed.conflictCopy?'! ':'✓ ')+msg
  status.setAttribute('role','status')
@@ -1082,17 +1108,19 @@ function showRecoveredReceipt(label:string,probed:SessionProbe,showToast=true,ex
  line.append(heading,destEl,status,ops)
  if(probed.conflictCopy)line.dataset.taskConflictCopy='1'
  else if(wasAutoRenamed)line.dataset.taskRenamed='1'
+ if(!hasConfirmedName)line.dataset.taskNameUnconfirmed='1'
  line.dataset.taskState='done'
  tasks.append(line)
  syncDuplicateTaskLabels()
  syncQueueSummary()
  if(showToast)toast(msg)
- if(probed.fileId&&(liveParentId===undefined||liveParentId!=='')){
+ if(probed.fileId&&(!hasConfirmedName||liveParentId===undefined||liveParentId!=='')){
   void resolveVisibleEntryMeta(probed.fileId).then(entry=>{
    if(!entry||!line.isConnected||epoch!==queueEpoch||state.user?.id!==ownerUid)return
    applyDest(formatEntryLocation(entry))
    if(typeof entry.parentId==='string')liveParentId=entry.parentId
-   if(typeof entry.name==='string'&&entry.name&&(!probed.fileName||(probed.conflictCopy&&!resolvedConflictName))){
+   if(typeof entry.name==='string'&&entry.name&&!hasConfirmedName){
+    delete line.dataset.taskNameUnconfirmed
     line.dataset.taskName=entry.name
     heading.textContent=entry.name
     heading.title=entry.name
@@ -1101,6 +1129,8 @@ function showRecoveredReceipt(label:string,probed:SessionProbe,showToast=true,ex
     }else if(label&&entry.name!==label){
      line.dataset.taskRenamed='1'
      status.textContent='✓ '+recoveredRenamedMessage(entry.name)
+    }else{
+     status.textContent='✓ '+recoveredCompletedMessage(entry.name)
     }
    }
    ensureViewBtn()
@@ -1566,9 +1596,9 @@ function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false,w
     return {kind:'transient',text:t('该上传正在其他窗口处理或服务端位置暂时冲突，请稍后点击“重试”核对服务端进度后继续。|This upload is active in another window or its server offset conflicted. Click Retry shortly to check server progress and continue.|このアップロードは別のウィンドウで処理中か、サーバー位置が一時的に競合しています。しばらくしてから「再試行」で位置を確認して続行してください。')}
    }
    if(e.data?.conflictKind==='folder'){
-    return {kind:'conflict',text:t('目标位置已存在同名文件夹，不能覆盖，可选择「保留两者（自动改名）」或「跳过」。|A folder with the same name already exists here and cannot be replaced. Choose Keep both (auto-rename) or Skip.|同じ名前のフォルダがすでに存在するため上書きできません。「両方残す（名前を自動で変更）」または「スキップ」を選択してください。')}
+    return {kind:'conflict',text:t('目标位置已存在同名文件夹，不能覆盖，可选择「保留两者（自动改名）」或「跳过」（仅作用于当前项）。|A folder with the same name already exists here and cannot be replaced. Choose Keep both (auto-rename) or Skip (this item only).|同じ名前のフォルダがすでに存在するため上書きできません。「両方残す（名前を自動で変更）」または「スキップ」を選択してください（この項目のみ）。')}
    }
-   return {kind:'conflict',text:t('目标位置已存在同名文件，可选择「保留两者（自动改名）」「覆盖（保留旧版本）」或「跳过」（若覆盖前原文件被其他窗口修改，将自动另存为冲突副本以防数据丢失）。|A file with the same name already exists here. Choose Keep both (auto-rename), Replace (keeps old version), or Skip (if the file changes elsewhere before replacement completes, a conflict copy is saved automatically so neither version is lost).|同じ名前のファイルがすでに存在します。「両方残す（名前を自動で変更）」「置き換える（以前のバージョンは残ります）」または「スキップ」を選択してください（上書き完了前に他で変更された場合は競合コピーとして保存されます）。')}
+   return {kind:'conflict',text:t('目标位置已存在同名文件，可选择「保留两者（自动改名）」「覆盖（保留旧版本）」或「跳过」（仅作用于当前项；若覆盖前原文件被其他窗口修改，将自动另存为冲突副本以防数据丢失）。|A file with the same name already exists here. Choose Keep both (auto-rename), Replace (keeps old version), or Skip (this item only; if the file changes elsewhere before replacement completes, a conflict copy is saved automatically so neither version is lost).|同じ名前のファイルがすでに存在します。「両方残す（名前を自動で変更）」「置き換える（以前のバージョンは残ります）」または「スキップ」を選択してください（この項目のみ。上書き完了前に他で変更された場合は競合コピーとして保存されます）。')}
   }
   if(e.status===412&&e.code==='version'){
    return {kind:'conflict',text:t('目标文件版本已被其他窗口或设备修改，请点击“重试”核对最新状态，或选择「保留两者（自动改名）」「跳过」。|Target file version changed elsewhere. Click Retry to check the latest state, or choose Keep both (auto-rename) or Skip.|対象ファイルのバージョンが変更されています。「再試行」で最新状態を確認するか、「両方残す（名前を自動で変更）」「スキップ」を選択してください。')}
@@ -1891,7 +1921,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
  }
  type BatchQueueItem={
   run:(opts?:{fromBatch?:boolean;autoConflictApplied?:boolean})=>Promise<void>
-  getOutcome:()=>{state:TaskRowState|'cancelled'|'';renamed:boolean;conflictCopy:boolean;overwritten:boolean}
+  getOutcome:()=>{state:TaskRowState|'cancelled'|'';renamed:boolean;conflictCopy:boolean;overwritten:boolean;nameUnconfirmed:boolean}
   isQueued:()=>boolean
  }
  const rootDestLabel=resolveTaskDestination(parent,targetLabel)
@@ -1953,6 +1983,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   let completedRenamed=false
   let completedConflictCopy=false
   let completedOverwritten=false
+  let completedNameUnconfirmed=false
   let targetParentId=parent
   let session=''
   const setSession=(next:string)=>{
@@ -2214,25 +2245,27 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    const resolvedConflictName=info.conflictCopy
     ?(info.conflictCopyName||(info.fileName&&info.fileName!==file.name?info.fileName:''))
     :''
+   const hasConfirmedName=info.conflictCopy?Boolean(resolvedConflictName):Boolean(info.fileName)
    const actualName=resolvedConflictName||info.fileName||file.name
    const displayName=prefixForDisplay+actualName
    const conflictCopyDisplayName=resolvedConflictName?prefixForDisplay+resolvedConflictName:''
-   const wasAutoRenamed=!info.conflictCopy&&Boolean(actualName&&actualName!==file.name)
-   const wasOverwritten=!info.conflictCopy&&!wasAutoRenamed&&overwriteTargeted
+   const targetGoneNewFile=!info.conflictCopy&&overwriteTargeted&&Boolean(conflictId&&info.fileId&&info.fileId!==conflictId)
+   const wasOverwritten=!info.conflictCopy&&overwriteTargeted&&!targetGoneNewFile&&(Boolean(conflictId&&info.fileId&&info.fileId===conflictId)||(hasConfirmedName&&actualName.toLowerCase()===file.name.toLowerCase()))
+   const wasAutoRenamed=!info.conflictCopy&&!wasOverwritten&&hasConfirmedName&&actualName!==file.name
+   const nameUnconfirmed=!hasConfirmedName&&!wasOverwritten
    completedRenamed=wasAutoRenamed
    completedConflictCopy=info.conflictCopy
    completedOverwritten=wasOverwritten
-   if(info.conflictCopy){
-    line.dataset.taskConflictCopy='1'
-    delete line.dataset.taskRenamed
-   }else if(wasAutoRenamed){
-    line.dataset.taskRenamed='1'
-    delete line.dataset.taskConflictCopy
-   }else{
-    delete line.dataset.taskRenamed
-    delete line.dataset.taskConflictCopy
-   }
-   if(movedElsewhere||(actualName&&actualName!==file.name)){
+   completedNameUnconfirmed=nameUnconfirmed
+   delete line.dataset.taskConflictCopy
+   delete line.dataset.taskRenamed
+   delete line.dataset.taskOverwritten
+   delete line.dataset.taskNameUnconfirmed
+   if(info.conflictCopy)line.dataset.taskConflictCopy='1'
+   else if(wasAutoRenamed)line.dataset.taskRenamed='1'
+   else if(wasOverwritten)line.dataset.taskOverwritten='1'
+   if(nameUnconfirmed)line.dataset.taskNameUnconfirmed='1'
+   if(movedElsewhere||(hasConfirmedName&&actualName!==file.name)){
     line.dataset.taskName=displayName
     heading.textContent=displayName
     heading.title=displayName
@@ -2253,22 +2286,34 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     opsNodes.push(taskBtn(viewLabel,()=>openCompletedFile(info.fileId,info.parentId,owner?.id),'outline'))
    }
    opsNodes.push(btn('×',()=>removeTaskItem(line),'icon',closeText))
+   const l=lang()
+   const toastDestSuffix=!dirPrefix&&finalParentId
+    ?(l==='en'?` (${formatDestinationText(currentDestLabel)})`:`（${formatDestinationText(currentDestLabel)}）`)
+    :''
    if(info.conflictCopy){
     const ccMsg=conflictCopyMessage(conflictCopyDisplayName)
     setStatus('! '+ccMsg)
-    if(showToast)toast(ccMsg)
+    if(showToast)toast(ccMsg+toastDestSuffix)
    }else if(info.recovered&&wasAutoRenamed){
     const recMsg=recoveredRenamedMessage(displayName)
     setStatus('✓ '+recMsg)
-    if(showToast)toast(recMsg)
-   }else if(info.recovered){
-    const recMsg=recoveredCompletedMessage(displayName)
+    if(showToast)toast(recMsg+toastDestSuffix)
+   }else if(info.recovered&&wasOverwritten){
+    const recMsg=overwrittenMessage(hasConfirmedName&&actualName!==file.name?displayName:'')
     setStatus('✓ '+recMsg)
-    if(showToast)toast(recMsg)
+    if(showToast)toast(recMsg+toastDestSuffix)
+   }else if(info.recovered){
+    const recMsg=recoveredCompletedMessage(hasConfirmedName?displayName:'')
+    setStatus('✓ '+recMsg)
+    if(showToast)toast(recMsg+toastDestSuffix)
+   }else if(nameUnconfirmed){
+    setStatus('✓ '+savedNameUnconfirmedMessage(conflict==='rename'))
+   }else if(targetGoneNewFile){
+    setStatus('✓ '+savedNewAfterTargetGoneMessage(displayName))
    }else if(wasAutoRenamed){
     setStatus('✓ '+savedAsMessage(displayName))
    }else if(wasOverwritten){
-    setStatus('✓ '+overwrittenMessage())
+    setStatus('✓ '+overwrittenMessage(hasConfirmedName&&actualName!==file.name?displayName:''))
    }else{
     setStatus('✓ '+t(done))
    }
@@ -2276,11 +2321,45 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    replaceOps(...opsNodes)
    syncDuplicateTaskLabels()
    notifyUploadFilesAndSpaceChanged(owner?.id,info.parentId)
-   if(movedElsewhere&&info.fileId&&info.parentId){
+   const needEntryLookup=Boolean(info.fileId&&((movedElsewhere&&info.parentId)||!hasConfirmedName))
+   if(needEntryLookup&&info.fileId){
     void resolveVisibleEntryMeta(info.fileId).then(entry=>{
      if(!entry||!line.isConnected||epoch!==queueEpoch||state.user!==owner)return
-     setTaskDestination(formatEntryLocation(entry))
+     if(movedElsewhere&&info.parentId){
+      setTaskDestination(formatEntryLocation(entry))
+     }
+     if(!hasConfirmedName&&typeof entry.name==='string'&&entry.name){
+      const resolvedDisp=prefixForDisplay+entry.name
+      const resolvedGone=!info.conflictCopy&&overwriteTargeted&&Boolean(conflictId&&entry.id&&entry.id!==conflictId)
+      const resolvedOverwritten=!info.conflictCopy&&overwriteTargeted&&!resolvedGone&&Boolean((conflictId&&entry.id===conflictId)||entry.name.toLowerCase()===file.name.toLowerCase())
+      const resolvedRenamed=!info.conflictCopy&&!resolvedOverwritten&&entry.name!==file.name
+      completedNameUnconfirmed=false
+      completedRenamed=resolvedRenamed
+      completedOverwritten=resolvedOverwritten
+      delete line.dataset.taskNameUnconfirmed
+      delete line.dataset.taskRenamed
+      delete line.dataset.taskOverwritten
+      if(resolvedRenamed)line.dataset.taskRenamed='1'
+      else if(resolvedOverwritten)line.dataset.taskOverwritten='1'
+      if(movedElsewhere||entry.name!==file.name){
+       line.dataset.taskName=resolvedDisp
+       heading.textContent=resolvedDisp
+       heading.title=resolvedDisp
+      }
+      if(info.conflictCopy){
+       setStatus('! '+conflictCopyMessage(resolvedDisp),false,'polite')
+      }else if(resolvedGone){
+       setStatus('✓ '+savedNewAfterTargetGoneMessage(resolvedDisp),false,'polite')
+      }else if(resolvedOverwritten){
+       setStatus('✓ '+overwrittenMessage(entry.name!==file.name?resolvedDisp:''),false,'polite')
+      }else if(resolvedRenamed){
+       setStatus('✓ '+(info.recovered?recoveredRenamedMessage(resolvedDisp):savedAsMessage(resolvedDisp)),false,'polite')
+      }else{
+       setStatus('✓ '+(info.recovered?recoveredCompletedMessage(resolvedDisp):t(done)),false,'polite')
+      }
+     }
      syncDuplicateTaskLabels()
+     syncQueueSummary()
     })
    }
   }
@@ -2525,7 +2604,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
       return
      }
      const isDir=entry.kind==='folder'
-     existingTitleEl.textContent=t(isDir?'目标位置已有文件夹|Existing folder|保存先の既存フォルダ':'目标位置已有文件|Existing file|保存先の既存ファイル')
+     const baseExistingLabel=t(isDir?'目标位置已有文件夹|Existing folder|保存先の既存フォルダ':'目标位置已有文件|Existing file|保存先の既存ファイル')
+     existingTitleEl.textContent=entry.name&&entry.name!==file.name
+      ?(l==='en'?`${baseExistingLabel} "${entry.name}"`:`${baseExistingLabel}「${entry.name}」`)
+      :baseExistingLabel
      existingSizeEl.textContent=isDir
       ?(l==='en'?'Type: Folder':l==='ja'?'種類：フォルダ':'类型：文件夹')
       :(l==='en'?`Size: ${size(entry.size)}`:l==='ja'?`サイズ：${size(entry.size)}`:`大小：${size(entry.size)}`)
@@ -2535,25 +2617,27 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     const existingCard=h('div','conflictSide',existingTitleEl,existingSizeEl,existingModEl)
     const compareBox=h('div','conflictCompare',incomingCard,existingCard)
     const noteEl=h('small','muted wrap','')
+    const scopeAndCloseNote=opts.remainingInBatch>0
+     ?(opts.fromBatchReplaceBlocked
+      ?t('不勾选下方复选框时仅处理当前项（本批其余文件冲突仍沿用先前的「覆盖」）；勾选后将改为按新选择处理本批其余同名冲突；直接关闭此窗口将改为跳过当前项及本批其余未决定的同名冲突。|Leave the box unchecked to handle only this item (keeping your earlier "Replace" batch choice for remaining file conflicts); check it to switch the rest of this batch; closing this dialog skips this item and any remaining undecided conflicts in this batch.|下のチェックを入れない場合はこの項目のみ処理します（残りのファイル競合には先の「置き換える」を維持）。チェックすると残りの同名競合の方針を切り替えます。ダイアログを閉じるとこの項目と残りの未決定の同名競合をスキップします。')
+      :t('不勾选下方复选框时仅作用于当前项；直接关闭此窗口将跳过当前项及本批其余未决定的同名冲突。|Without checking the box below, your choice applies to this item only. Closing this dialog skips this item and any remaining undecided conflicts in this batch.|下のチェックを入れない場合はこの項目のみに適用されます。ダイアログを閉じると、この項目と本バッチの未決定の同名競合をスキップします。'))
+     :t('此选择仅作用于当前项；直接关闭此窗口将跳过此文件。|This choice applies to this item only. Closing this dialog skips this file.|この選択はこの項目のみに適用されます。ダイアログを閉じるとこのファイルをスキップします。')
+    const joinNote=(head:string)=>(l==='en'?`${head} ${scopeAndCloseNote}`:`${head}${scopeAndCloseNote}`)
     const syncNote=(canOverwriteNow:boolean,isFolderNow:boolean,isReadOnlyNow:boolean,isMissingVerNow:boolean,versionChangedNow=false)=>{
      if(isFolderNow){
-      noteEl.textContent=opts.fromBatchReplaceBlocked
+      noteEl.textContent=joinNote(opts.fromBatchReplaceBlocked
        ?t('此项与目标位置的同名文件夹冲突，不能覆盖（先前选择的「全部覆盖」不适用于文件夹冲突），请选择「保留两者（自动改名）」或「跳过」。|This item conflicts with an existing folder and cannot be replaced ("Replace all" does not apply to folder conflicts). Choose "Keep both (auto-rename)" or "Skip".|保存先の同名フォルダと競合しているため上書きできません（先の「すべて上書き」はフォルダ競合には適用されません）。「両方残す（名前を自動で変更）」または「スキップ」を選択してください。')
-       :t('目标位置已存在同名文件夹，不能覆盖，可选择「保留两者（自动改名）」或「跳过」。|A folder with the same name already exists here and cannot be replaced. Choose "Keep both (auto-rename)" or "Skip".|保存先に同名のフォルダがすでに存在するため上書きできません。「両方残す（名前を自動で変更）」または「スキップ」を選択してください。')
+       :t('目标位置已存在同名文件夹，不能覆盖，可选择「保留两者（自动改名）」或「跳过」。|A folder with the same name already exists here and cannot be replaced. Choose "Keep both (auto-rename)" or "Skip".|保存先に同名のフォルダがすでに存在するため上書きできません。「両方残す（名前を自動で変更）」または「スキップ」を選択してください。'))
      }else if(isMissingVerNow){
-      noteEl.textContent=opts.fromBatchReplaceBlocked
+      noteEl.textContent=joinNote(opts.fromBatchReplaceBlocked
        ?t('未能确认目标文件当前版本号，为防覆盖他人修改，本次不能自动或手动覆盖，请选择「保留两者（自动改名）」或「跳过」。|Could not confirm the target file’s current version, so replacement is disabled to prevent overwriting concurrent edits. Choose "Keep both (auto-rename)" or "Skip".|対象ファイルの現在のバージョンを確認できなかったため、競合上書き防止のため自動・手動とも上書きできません。「両方残す（名前を自動で変更）」または「スキップ」を選択してください。')
-       :t('未能确认目标文件当前版本号，为防覆盖他人修改，暂不提供「覆盖（保留旧版本）」，请选择「保留两者（自动改名）」或「跳过」。|Could not confirm the target file’s current version, so "Replace (keeps old version)" is unavailable to prevent overwriting concurrent edits. Choose "Keep both (auto-rename)" or "Skip".|対象ファイルの現在のバージョンを確認できなかったため、競合上書き防止のため「置き換える」は利用できません。「両方残す（名前を自動で変更）」または「スキップ」を選択してください。')
+       :t('未能确认目标文件当前版本号，为防覆盖他人修改，暂不提供「覆盖（保留旧版本）」，请选择「保留两者（自动改名）」或「跳过」。|Could not confirm the target file’s current version, so "Replace (keeps old version)" is unavailable to prevent overwriting concurrent edits. Choose "Keep both (auto-rename)" or "Skip".|対象ファイルの現在のバージョンを確認できなかったため、競合上書き防止のため「置き換える」は利用できません。「両方残す（名前を自動で変更）」または「スキップ」を選択してください。'))
      }else if(isReadOnlyNow||!canOverwriteNow){
-      noteEl.textContent=t('当前目标位置或已有项目不可覆盖，可选择「保留两者（自动改名）」或「跳过」。|The existing item cannot be replaced here. Choose "Keep both (auto-rename)" or "Skip".|既存項目は上書きできません。「両方残す（名前を自動で変更）」または「スキップ」を選択してください。')
+      noteEl.textContent=joinNote(t('当前目标位置或已有项目不可覆盖，可选择「保留两者（自动改名）」或「跳过」。|The existing item cannot be replaced here. Choose "Keep both (auto-rename)" or "Skip".|既存項目は上書きできません。「両方残す（名前を自動で変更）」または「スキップ」を選択してください。'))
      }else if(versionChangedNow){
-      noteEl.textContent=opts.remainingInBatch>0
-       ?t('注意：目标文件刚被其他窗口或设备更新。若选择「覆盖（保留旧版本）」，系统将按版本保护把此文件另存为冲突副本（不会覆盖对方刚保存的内容）。关闭此窗口将跳过当前及本批未决定的同名冲突。|Note: the existing file was just updated elsewhere. Choosing "Replace (keeps old version)" will save this upload as a conflict copy under version protection instead of overwriting those newer changes. Closing this dialog skips this and any remaining undecided conflicts in this batch.|注意：対象ファイルは別のウィンドウや端末で更新されたばかりです。「置き換える（以前のバージョンは残ります）」を選ぶと、バージョン保護により相手の新規保存を上書きせず競合コピーとして保存されます。このダイアログを閉じると本バッチの未決定の競合はスキップされます。')
-       :t('注意：目标文件刚被其他窗口或设备更新。若选择「覆盖（保留旧版本）」，系统将按版本保护把此文件另存为冲突副本（不会覆盖对方刚保存的内容）。关闭此窗口将跳过此文件。|Note: the existing file was just updated elsewhere. Choosing "Replace (keeps old version)" will save this upload as a conflict copy under version protection instead of overwriting those newer changes. Closing this dialog skips this file.|注意：対象ファイルは別のウィンドウや端末で更新されたばかりです。「置き換える（以前のバージョンは残ります）」を選ぶと、バージョン保護により相手の新規保存を上書きせず競合コピーとして保存されます。このダイアログを閉じるとこのファイルはスキップされます。')
+      noteEl.textContent=joinNote(t('注意：目标文件刚被其他窗口或设备更新。若选择「覆盖（保留旧版本）」，系统将按版本保护把此文件另存为冲突副本（不会覆盖对方刚保存的内容）。|Note: the existing file was just updated elsewhere. Choosing "Replace (keeps old version)" will save this upload as a conflict copy under version protection instead of overwriting those newer changes.|注意：対象ファイルは別のウィンドウや端末で更新されたばかりです。「置き換える（以前のバージョンは残ります）」を選ぶと、バージョン保護により相手の新規保存を上書きせず競合コピーとして保存されます。'))
      }else{
-      noteEl.textContent=opts.remainingInBatch>0
-       ?t('选择「覆盖（保留旧版本）」时，若提交前原文件已被他人修改，系统将自动另存为冲突副本以防数据丢失。关闭此窗口将跳过当前及本批未决定的同名冲突。|With "Replace (keeps old version)", if the existing file changes elsewhere before saving completes, a conflict copy is saved automatically so neither version is lost. Closing this dialog skips this and any remaining undecided conflicts in this batch.|「置き換える（以前のバージョンは残ります）」を選んだ場合、完了前に他で変更されていたときは競合コピーとして保存されます。このダイアログを閉じると本バッチの未決定の競合はスキップされます。')
-       :t('选择「覆盖（保留旧版本）」时，若提交前原文件已被他人修改，系统将自动另存为冲突副本以防数据丢失。关闭此窗口将跳过此文件。|With "Replace (keeps old version)", if the existing file changes elsewhere before saving completes, a conflict copy is saved automatically so neither version is lost. Closing this dialog skips this file.|「置き換える（以前のバージョンは残ります）」を選んだ場合、完了前に他で変更されていたときは競合コピーとして保存されます。このダイアログを閉じるとこのファイルはスキップされます。')
+      noteEl.textContent=joinNote(t('选择「覆盖（保留旧版本）」时，若提交前原文件已被他人修改，系统将自动另存为冲突副本以防数据丢失。|With "Replace (keeps old version)", if the existing file changes elsewhere before saving completes, a conflict copy is saved automatically so neither version is lost.|「置き換える（以前のバージョンは残ります）」を選んだ場合、完了前に他で変更されていたときは競合コピーとして保存されます。'))
      }
     }
     let canOverwriteNow=opts.canOverwrite
@@ -2564,11 +2648,17 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     if(opts.remainingInBatch>0){
      applyAllCheck=h('input')
      applyAllCheck.type='checkbox'
-     const applyText=l==='en'
-      ?`Apply to remaining conflicts in this batch (${opts.remainingInBatch} item(s) left; this batch only)`
-      :l==='ja'
-       ?`このバッチの残りの同名競合にも同じ処理を適用（残り ${opts.remainingInBatch} 件・今回のみ）`
-       :`对本批其余同名冲突都这样处理（本批剩余 ${opts.remainingInBatch} 项，仅作用于本批）`
+     const applyText=opts.fromBatchReplaceBlocked
+      ?(l==='en'
+       ?`Switch remaining conflicts in this batch to this action (${opts.remainingInBatch} item(s) left; this batch only)`
+       :l==='ja'
+        ?`このバッチの残りの同名競合もこの処理へ切り替える（残り ${opts.remainingInBatch} 件・今回のみ）`
+        :`同时改用此处理方式处理本批其余同名冲突（本批剩余 ${opts.remainingInBatch} 项，仅作用于本批）`)
+      :(l==='en'
+       ?`Apply to remaining conflicts in this batch (${opts.remainingInBatch} item(s) left; this batch only)`
+       :l==='ja'
+        ?`このバッチの残りの同名競合にも同じ処理を適用（残り ${opts.remainingInBatch} 件・今回のみ）`
+        :`对本批其余同名冲突都这样处理（本批剩余 ${opts.remainingInBatch} 项，仅作用于本批）`)
      applyAllWrap=h('label','check',h('span','',applyText),applyAllCheck)
     }
     let d:HTMLDialogElement
@@ -2675,7 +2765,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    const conflictErr=err??new ApiError(409,{code:'conflict',conflictKind,conflictId})
    const conflictInfo=describeUploadError(conflictErr,!!session,false,0)
    const statusText=missingVersion
-    ?t('目标位置已存在同名文件，但未能确认其当前版本号；为防覆盖他人修改，请选择「保留两者（自动改名）」或「跳过」。|A file with the same name already exists, but its current version could not be confirmed; to prevent overwriting concurrent edits, choose Keep both (auto-rename) or Skip.|同じ名前のファイルが存在しますが現在のバージョンを確認できませんでした。競合上書きを防ぐため「両方残す（名前を自動で変更）」または「スキップ」を選択してください。')
+    ?t('目标位置已存在同名文件，但未能确认其当前版本号；为防覆盖他人修改，请选择「保留两者（自动改名）」或「跳过」（仅作用于当前项）。|A file with the same name already exists, but its current version could not be confirmed; to prevent overwriting concurrent edits, choose Keep both (auto-rename) or Skip (this item only).|同じ名前のファイルが存在しますが現在のバージョンを確認できませんでした。競合上書きを防ぐため「両方残す（名前を自動で変更）」または「スキップ」を選択してください（この項目のみ）。')
     :conflictInfo.text
    setStatus('! '+statusText,true,'assertive')
    setTaskRowState(line,'error')
@@ -3809,7 +3899,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   }
   return {
    run,
-   getOutcome:():{state:TaskRowState|'cancelled'|'';renamed:boolean;conflictCopy:boolean;overwritten:boolean}=>{
+   getOutcome:():{state:TaskRowState|'cancelled'|'';renamed:boolean;conflictCopy:boolean;overwritten:boolean;nameUnconfirmed:boolean}=>{
     let st:TaskRowState|'cancelled'|''
     if(completedDone)st='done'
     else if(skippedDone)st='skipped'
@@ -3820,7 +3910,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     else if(paused)st='paused'
     else if(running)st=(line.dataset.taskState==='waiting'?'waiting':'uploading')
     else st=(line.isConnected?(line.dataset.taskState||''):'') as TaskRowState|''
-    return {state:st,renamed:completedRenamed,conflictCopy:completedConflictCopy,overwritten:completedOverwritten}
+    return {state:st,renamed:completedRenamed,conflictCopy:completedConflictCopy,overwritten:completedOverwritten,nameUnconfirmed:completedNameUnconfirmed}
    },
    isQueued:()=>!started&&!completedDone&&!skippedDone&&!cancelled&&!cancelling&&line.isConnected&&line.dataset.taskState==='queued'
   }
@@ -3838,7 +3928,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    await item.run({fromBatch:true})
   }
   if(batch.length<=1||batchInterrupted||epoch!==queueEpoch||state.user!==owner)return
-  let doneCnt=0,renamedCnt=0,conflictCopyCnt=0,overwrittenCnt=0,skippedCnt=0,uncertainCnt=0,errCnt=0,pausedCnt=0,waitingCnt=0,cancelPendingCnt=0,cancelledCnt=0,cancellingCnt=0,activeCnt=0
+  let doneCnt=0,renamedCnt=0,conflictCopyCnt=0,overwrittenCnt=0,nameUnconfirmedCnt=0,skippedCnt=0,uncertainCnt=0,errCnt=0,pausedCnt=0,waitingCnt=0,cancelPendingCnt=0,cancelledCnt=0,cancellingCnt=0,activeCnt=0
   for(const item of queue){
    const out=item.getOutcome()
    const st=out.state
@@ -3847,6 +3937,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     if(out.renamed)renamedCnt++
     if(out.conflictCopy)conflictCopyCnt++
     if(out.overwritten)overwrittenCnt++
+    if(out.nameUnconfirmed)nameUnconfirmedCnt++
    }
    else if(st==='skipped')skippedCnt++
    else if(st==='uncertain')uncertainCnt++
@@ -3864,6 +3955,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    if(renamedCnt>0)subs.push(l==='en'?`${renamedCnt} auto-renamed`:l==='ja'?`自動改名 ${renamedCnt} 件`:`自动改名 ${renamedCnt} 项`)
    if(overwrittenCnt>0)subs.push(l==='en'?`${overwrittenCnt} replaced`:l==='ja'?`上書き ${overwrittenCnt} 件`:`覆盖更新 ${overwrittenCnt} 项`)
    if(conflictCopyCnt>0)subs.push(l==='en'?`${conflictCopyCnt} conflict copy`:l==='ja'?`競合コピー ${conflictCopyCnt} 件`:`冲突副本 ${conflictCopyCnt} 项`)
+   if(nameUnconfirmedCnt>0)subs.push(l==='en'?`${nameUnconfirmedCnt} filename unconfirmed`:l==='ja'?`保存名未確認 ${nameUnconfirmedCnt} 件`:`实际名称待核对 ${nameUnconfirmedCnt} 项`)
    return subs.join(l==='en'?', ':'、')
   }
   const buildParts=()=>{
