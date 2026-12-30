@@ -622,7 +622,7 @@ export function mount(root:HTMLElement){
  const challenge=document.querySelector<HTMLMetaElement>('meta[name=drive-challenge]')
  const cbMatch=location.pathname.match(/^\/api\/v1\/auth\/(oauth2|oidc|google|microsoft|github|wechat|wechat-in|qq|alipay)\/callback$/)
  if(challenge||cbMatch){
- const cbProvider=cbMatch?cbMatch[1]:''
+ const cbProvider=cbMatch?cbMatch[1]:(location.pathname==='/api/v1/auth/apple/callback'?'apple':'')
  const path=location.pathname.slice(base.length)+location.search
  history.replaceState(null,'','/')
  const box=div()
@@ -630,25 +630,52 @@ export function mount(root:HTMLElement){
   const {guest,providerName}=await lazyChunk(()=>import('./auth'))
   void load(box,async()=>{
   try{
+  const rawMetaChallenge=challenge?String(challenge.content||'').trim():''
   challenge?.remove()
-  const result:Record<string,any>=challenge?{challengeId:challenge.content}:await api(path)
+  if(challenge&&!/^[a-zA-Z0-9_-]{20,128}$/.test(rawMetaChallenge)){
+   throw Error(t('二次验证凭证无效或已失效，请返回登录页重试。|Two-step verification challenge is invalid or expired. Return to sign in and try again.|二段階認証のチャレンジが無効または期限切れです。ログイン画面へ戻って再試行してください。'))
+  }
+  const result:Record<string,any>=challenge?{challengeId:rawMetaChallenge}:await api(path)
   if(result.testLogin){
    toast(t('快捷登录测试通过（未创建登录会话）|Test sign-in passed (no user session created)|テストログインに成功しました（セッションは作成していません）'))
    location.replace('/#/admin/providers?tested='+encodeURIComponent(String(result.provider||'')))
    return []
   }
-  if(result.challengeId)return [title('二次验证|Two-step verification|二段階認証'),topErrorForm('登录|Sign in|ログイン',async v=>{
-  try{
-   await post('/login/totp',{...v,challengeId:result.challengeId})
-   const dest=consumePostLogin()
-   location.replace(dest?'/#/'+dest:'/')
-  }catch(e){
-   if(e instanceof ApiError&&(e.code==='totp_challenge_invalidated'||e.code==='totp_challenge_expired'||e.status===410||e.status===404)){
-    toast(message(e),true);go('login');return
-   }
-   throw e
+  if(result.challengeId){
+   const totpHeading=title('二次验证|Two-step verification|二段階認証')
+   const provLabel=cbProvider?providerName(cbProvider,cbProvider):''
+   const totpIntro=h('p','envNotice wrap',provLabel
+    ?`${t('已通过|Signed in with |確認済み：')}「${provLabel}」${t('身份验证；本账号已开启本站二次验证，请输入验证器 6 位码或一次性恢复码以完成登录（完成后将返回原目标页面）。| — this account requires two-step verification. Enter your 6-digit authenticator code or a one-time recovery code to finish signing in (you will be returned to your destination afterward).| — このアカウントには二段階認証が有効です。6桁の確認コードまたは使い捨て復旧コードを入力してログインを完了してください（完了後に元のページへ戻ります）。')}`
+    :t('已完成第一步身份验证；本账号已开启本站二次验证，请输入验证器 6 位码或一次性恢复码以完成登录（完成后将返回原目标页面）。|Step 1 verified — this account requires two-step verification. Enter your 6-digit authenticator code or a one-time recovery code to finish signing in (you will be returned to your destination afterward).|第一段階の認証が完了しました。このアカウントには二段階認証が有効です。6桁の確認コードまたは使い捨て復旧コードを入力してログインを完了してください。'))
+   const codeEl=input('code')
+   codeEl.autocomplete='one-time-code'
+   const safeCbRet=result.returnTo?sanitizeInternalReturnRoute(String(result.returnTo)):''
+   queueMicrotask(()=>{if(!signal.aborted&&codeEl.isConnected)codeEl.focus({preventScroll:true})})
+   return [
+    totpHeading,
+    totpIntro,
+    topErrorForm('登录|Sign in|ログイン',async v=>{
+     try{
+      const res=await post('/login/totp',{...v,challengeId:result.challengeId})
+      const dest=safeCbRet||consumePostLogin()
+      if(res?.recoveryUsed){
+       const rem=typeof res.recoveryCodesRemaining==='number'&&Number.isFinite(res.recoveryCodesRemaining)?Math.max(0,Math.trunc(res.recoveryCodesRemaining)):0
+       const warn=rem<3
+        ?`已使用一次性恢复码登录，当前仅剩 ${rem} 个，请尽快前往个人设置重新生成。|Signed in with a recovery code. Only ${rem} remaining — regenerate them soon in Settings.|復旧コードでログインしました。残り ${rem} 個です。個人設定で早めに再生成してください。`
+        :`已使用一次性恢复码登录，当前剩余 ${rem} 个。|Signed in with a recovery code. ${rem} remaining.|復旧コードでログインしました（残り ${rem} 個）。`
+       toast(t(warn),rem<3)
+      }
+      location.replace(dest?'/#/'+dest:'/')
+     }catch(e){
+      if(e instanceof ApiError&&(e.code==='totp_challenge_invalidated'||e.code==='totp_challenge_expired'||e.status===410||e.status===404)){
+       toast(message(e),true);go('login');return
+      }
+      throw e
+     }
+    },field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',codeEl,true)),
+    row(link(back,'login','outline'))
+   ]
   }
-  },field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',input('code'),true))]
   if(result.oauthRegister){location.replace('/#/oauth-welcome');return []}
   const safeCbRet=result.returnTo?sanitizeInternalReturnRoute(String(result.returnTo)):''
   const dest=result.provider?'':(safeCbRet||consumePostLogin())
