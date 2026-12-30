@@ -438,6 +438,7 @@ interface BatchMutationContext{
  signal:AbortSignal
  onRefresh:(clearIds?:string[],exitSelectIfEmpty?:boolean)=>void
  onFocusReturn:()=>void
+ onCancelFocus?:(action:'move'|'copy')=>void
  onFocusAfterTrash?:(retainedIds:string[],removedIds:string[])=>void
  isStaleView?:()=>boolean
  guardUnreliable?:()=>boolean
@@ -445,6 +446,8 @@ interface BatchMutationContext{
  endMove?:()=>void
  startCopy?:()=>boolean
  endCopy?:()=>void
+ isCopyBusy?:()=>boolean
+ isCurrentFolder?:(targetParentId:string)=>boolean
  startDelete?:()=>boolean
  endDelete?:()=>void
 }
@@ -545,6 +548,7 @@ function isUncertainCopyResponse(e:unknown):boolean{
 }
 interface MoveItemsOutcome{
  authExpired?:boolean
+ busy?:boolean
  postClose?:()=>void
  openResult?:()=>void
  fallbackPostClose?:()=>void
@@ -590,11 +594,12 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  const snapXs=snapshotEntries(xs)
  if(!snapXs.length)return {}
  if(ctx?.startMove){
-  if(!ctx.startMove())return {}
+  if(!ctx.startMove())return {busy:true}
  }else{
-  if(moveOpInFlight)return {}
+  if(moveOpInFlight)return {busy:true}
   moveOpInFlight=true
  }
+ const allSnapIds=snapXs.map(y=>y.id)
  const snapUid=state.user?.id||''
  const myMoveSeq=++moveUndoSeq
  dismissActiveMoveUndo?.()
@@ -617,13 +622,13 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
    if(ctx)ctx.onRefresh(undefined,false)
    else state.refresh()
    notifySpaceAndFilesChanged()
-   return {postClose:()=>toast(uncertainMoveMsg,true)}
+   return {retainedIds:allSnapIds,postClose:()=>toast(uncertainMoveMsg,true)}
   }
   if(e instanceof ApiError&&e.status===503&&e.code==='readonly'){
    if(ctx)ctx.onRefresh(undefined,false)
    else state.refresh()
    notifySpaceAndFilesChanged()
-   return {postClose:()=>toast(t('服务器存储当前为只读状态，暂时无法移动，请联系管理员处理。|Server storage is currently read-only and cannot accept moves. Contact an administrator.|サーバーのストレージは現在読み取り専用のため移動できません。管理者へご連絡ください。'),true)}
+   return {retainedIds:allSnapIds,postClose:()=>toast(t('服务器存储当前为只读状态，暂时无法移动，请联系管理员处理。|Server storage is currently read-only and cannot accept moves. Contact an administrator.|サーバーのストレージは現在読み取り専用のため移動できません。管理者へご連絡ください。'),true)}
   }
   if(e instanceof ApiError&&(e.status===403||e.status===404||e.status===409||e.status>=500)){
    if(ctx)ctx.onRefresh(undefined,false)
@@ -631,7 +636,7 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
    notifySpaceAndFilesChanged()
   }
   const errMsg=message(e)
-  return {postClose:()=>toast(errMsg,true)}
+  return {retainedIds:allSnapIds,postClose:()=>toast(errMsg,true)}
  }finally{
   if(ctx?.endMove)ctx.endMove()
   else moveOpInFlight=false
@@ -642,7 +647,7 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   if(ctx)ctx.onRefresh(undefined,false)
   else state.refresh()
   notifySpaceAndFilesChanged()
-  return {postClose:()=>toast(uncertainMoveMsg,true)}
+  return {retainedIds:allSnapIds,postClose:()=>toast(uncertainMoveMsg,true)}
  }
  const okIdSet=new Set(okIds)
  const okResults=Array.isArray(res.results)
@@ -893,28 +898,37 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  }
  return {retainedIds,removedIds,postClose:showUndoToast}
 }
-async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,conflictMode='rename',targetOwnerId='',ctx?:BatchMutationContext):Promise<(()=>void)|null>{
+interface CopyItemsOutcome{
+ authExpired?:boolean
+ busy?:boolean
+ postClose?:()=>void
+ openResult?:()=>void
+ fallbackPostClose?:()=>void
+ retainedIds?:string[]
+}
+async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,conflictMode='rename',targetOwnerId='',ctx?:BatchMutationContext):Promise<CopyItemsOutcome>{
  const snapXs=snapshotEntries(xs)
- if(!snapXs.length)return null
- if(ctx?.startCopy&&!ctx.startCopy())return null
+ if(!snapXs.length)return {}
+ if(ctx?.startCopy&&!ctx.startCopy())return {busy:true}
+ const allSnapIds=snapXs.map(y=>y.id)
  const uncertainCopyMsg=t('未收到服务器完整响应，无法确认复制请求是否已受理或完成（未自动重试）；已触发刷新，请先核实目标目录及空间用量后再决定是否重新复制。|Did not receive a complete server response; it is uncertain whether the copy request was accepted or completed (nothing will be re-sent automatically). A refresh has been triggered—verify the target folder and quota before copying again.|サーバーから完全な応答を受信できなかったため、コピーが受付または完了したか確認できません（自動再送は行いません）。一覧と容量を更新して保存先フォルダを確認してから再操作をご判断ください。')
  let res:{succeeded?:string[];failed?:Data[];results?:Data[];copyJobs?:Data[]}
  try{
-  res=await post<{succeeded?:string[];failed?:Data[];results?:Data[];copyJobs?:Data[]}>('/files/batch',{action:'copy',partial:true,conflict:conflictMode,ids:snapXs.map(y=>y.id),parentId:targetParentId})
+  res=await post<{succeeded?:string[];failed?:Data[];results?:Data[];copyJobs?:Data[]}>('/files/batch',{action:'copy',partial:true,conflict:conflictMode,ids:allSnapIds,parentId:targetParentId})
  }catch(e){
-  if(e instanceof ApiError&&e.status===401)return null
+  if(e instanceof ApiError&&e.status===401)return {authExpired:true}
   if(e instanceof ApiError&&e.status===507&&e.code==='quota'){
    notifySpaceAndFilesChanged()
    const isOtherOwner=Boolean(targetOwnerId&&state.user?.id&&targetOwnerId!==state.user.id)
-   toast(t(isOtherOwner
+   const quotaMsg=t(isOtherOwner
     ?'目标文件夹所有者空间不足，整批复制已取消（未占用配额）。|Destination folder owner does not have enough quota; the copy batch was rejected without reserving space.|保存先フォルダ所有者の容量が不足しているため、一括コピーは受付されませんでした（容量予約なし）。'
-    :'个人配额空间不足，整批复制已取消；可在空间分析中清理。|Insufficient personal quota; the copy batch was rejected. Free up space in Space analysis.|個人容量が不足しているため一括コピーできませんでした。容量分析で整理してください。'),true)
-   return null
+    :'个人配额空间不足，整批复制已取消；可在空间分析中清理。|Insufficient personal quota; the copy batch was rejected. Free up space in Space analysis.|個人容量が不足しているため一括コピーできませんでした。容量分析で整理してください。')
+   return {retainedIds:allSnapIds,postClose:()=>toast(quotaMsg,true)}
   }
   if(e instanceof ApiError&&e.status===507&&(e.code==='capacity'||e.code==='pool_no_single_fit'||e.code==='pool_file_too_large')){
    notifySpaceAndFilesChanged()
-   toast(t('服务器存储暂无足够可写空间，整批复制已取消（非个人配额问题，清理个人文件不一定能解决），请联系管理员处理。|Server storage does not have enough writable space; the copy batch was rejected (not your personal quota—deleting your files may not help). Contact an administrator.|サーバーのストレージに十分な空き容量がないため一括コピーは受付されませんでした（個人容量の問題ではなく、ファイル削除では解決しない場合があります）。管理者へご連絡ください。'),true)
-   return null
+   const capMsg=t('服务器存储暂无足够可写空间，整批复制已取消（非个人配额问题，清理个人文件不一定能解决），请联系管理员处理。|Server storage does not have enough writable space; the copy batch was rejected (not your personal quota—deleting your files may not help). Contact an administrator.|サーバーのストレージに十分な空き容量がないため一括コピーは受付されませんでした（個人容量の問題ではなく、ファイル削除では解決しない場合があります）。管理者へご連絡ください。')
+   return {retainedIds:allSnapIds,postClose:()=>toast(capMsg,true)}
   }
   if(e instanceof ApiError&&e.status===503&&(e.code==='readonly'||e.code==='pool_unavailable'||e.code==='offline'||e.code==='mount'||e.code==='authorization_required'||e.code==='profile'||e.code==='pool_staging_full'||e.code==='busy')){
    notifySpaceAndFilesChanged()
@@ -926,40 +940,37 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
      ?(waitSec>0
       ?(l==='en'?`The server is busy processing files; copying was not started. Try again after ${waitSec}s.`:l==='ja'?`サーバーが多くのファイルを処理しているためコピーを開始できませんでした。${waitSec}秒後に再試行してください。`:`服务器正在处理较多文件，复制未能开始，请在 ${waitSec} 秒后重试。`)
       :t('服务器正在处理较多文件，复制未能开始，请稍后重试。|The server is busy processing files; copying was not started. Try again shortly.|サーバーが多くのファイルを処理しているためコピーを開始できませんでした。しばらくしてから再試行してください。'))
-    :e.code==='busy'
-     ?(waitSec>0
-      ?(l==='en'?`The server is busy; copying was not started. Try again after ${waitSec}s.`:l==='ja'?`サーバーが混み合っているためコピーを開始できませんでした。${waitSec}秒後に再試行してください。`:`服务器暂时繁忙，复制未能开始，请在 ${waitSec} 秒后重试。`)
-      :t('服务器暂时繁忙，复制未能开始，请稍后重试。|The server is busy; copying was not started. Try again shortly.|サーバーが混み合っているためコピーを開始できませんでした。しばらくしてから再試行してください。'))
-     :t('服务器存储暂时不可用，复制未能开始，请稍后重试或联系管理员。|Server storage is temporarily unavailable so copying could not start. Retry later or contact an administrator.|サーバーのストレージが一時的に利用できないためコピーを開始できませんでした。後で再試行するか管理者へご連絡ください。')
-   toast(msg,true)
-   return null
+     :e.code==='busy'
+      ?(waitSec>0
+       ?(l==='en'?`The server is busy; copying was not started. Try again after ${waitSec}s.`:l==='ja'?`サーバーが混み合っているためコピーを開始できませんでした。${waitSec}秒後に再試行してください。`:`服务器暂时繁忙，复制未能开始，请在 ${waitSec} 秒后重试。`)
+       :t('服务器暂时繁忙，复制未能开始，请稍后重试。|The server is busy; copying was not started. Try again shortly.|サーバーが混み合っているためコピーを開始できませんでした。しばらくしてから再試行してください。'))
+      :t('服务器存储暂时不可用，复制未能开始，请稍后重试或联系管理员。|Server storage is temporarily unavailable so copying could not start. Retry later or contact an administrator.|サーバーのストレージが一時的に利用できないためコピーを開始できませんでした。後で再試行するか管理者へご連絡ください。')
+   return {retainedIds:allSnapIds,postClose:()=>toast(msg,true)}
   }
   if(isUncertainCopyResponse(e)){
    if(ctx)ctx.onRefresh(undefined,false)
    else state.refresh()
    notifySpaceAndFilesChanged()
-   toast(uncertainCopyMsg,true)
-   return null
+   return {retainedIds:allSnapIds,postClose:()=>toast(uncertainCopyMsg,true)}
   }
   if(e instanceof ApiError&&(e.status===403||e.status===404||e.status===409||e.status>=500)){
    if(ctx)ctx.onRefresh(undefined,false)
    else state.refresh()
    notifySpaceAndFilesChanged()
   }
-  toast(message(e),true)
-  return null
+  const errMsg=message(e)
+  return {retainedIds:allSnapIds,postClose:()=>toast(errMsg,true)}
  }finally{
   ctx?.endCopy?.()
  }
  const parsed=parseBatchReceipt(res,snapXs)
- const {validProtocol,okIds,failed,unaccounted}=parsed
+ const {validProtocol,okIds,failed,failedIds,unaccounted}=parsed
  const rawCopyJobs=res&&typeof res==='object'&&Array.isArray(res.copyJobs)?res.copyJobs:[]
  if(!validProtocol||(okIds.length===0&&failed.length===0&&rawCopyJobs.length===0&&snapXs.length>0)){
   if(ctx)ctx.onRefresh(undefined,false)
   else state.refresh()
   notifySpaceAndFilesChanged()
-  toast(uncertainCopyMsg,true)
-  return null
+  return {retainedIds:allSnapIds,postClose:()=>toast(uncertainCopyMsg,true)}
  }
  const okIdSet=new Set(okIds)
  const okResults=Array.isArray(res.results)
@@ -967,28 +978,42 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   :[]
  const okCount=okIds.length
  const names=entryNameMap(snapXs)
- if(ctx)ctx.onRefresh(okIds,failed.length===0&&unaccounted.length===0)
+ const allClean=failed.length===0&&unaccounted.length===0
+ const retainedIds=[...failedIds,...unaccounted.map(y=>y.id)]
+ if(ctx)ctx.onRefresh(okIds,allClean)
  else state.refresh()
  notifySpaceAndFilesChanged()
  const l=lang()
- const canModal=!ctx?.signal.aborted&&!ctx?.isStaleView?.()&&!document.querySelector('dialog[open]')
+ const canModal=!ctx?.signal.aborted&&!ctx?.isStaleView?.()
+ const focusAfterCopy=()=>{
+  if(ctx?.signal.aborted||ctx?.isStaleView?.())return
+  if(ctx?.onFocusAfterTrash)ctx.onFocusAfterTrash(retainedIds,[])
+  else ctx?.onFocusReturn?.()
+ }
+ const retainedHint=t('未复制或结果未知的项目仍保留在当前列表中（原选中的失败项仍保持选中），请核实后再操作。|Items that failed or remain unconfirmed stay in the current list (and stay selected) so you can review them.|コピーできなかった項目や結果未確認の項目は一覧に残ります（選択も維持されます）。確認してから再操作してください。')
  if(!okCount&&!unaccounted.length){
   if(failed.length>1){
-   if(canModal)return ()=>showFileBatchFailures(duplicate,0,failed,names,ctx?.onFocusReturn,{signal:ctx?.signal})
-   toast(l==='en'?`${failed.length} item(s) failed to copy.`:l==='ja'?`${failed.length} 件のコピーに失敗しました。`:`${failed.length} 项复制失败。`,true)
-   return null
+   const failMsg=l==='en'?`${failed.length} item(s) failed to copy.`:l==='ja'?`${failed.length} 件のコピーに失敗しました。`:`${failed.length} 项复制失败。`
+   if(canModal){
+    return {
+     retainedIds,
+     openResult:()=>showFileBatchFailures(duplicate,0,failed,names,focusAfterCopy,{signal:ctx?.signal,note:retainedHint}),
+     fallbackPostClose:()=>toast(failMsg,true)
+    }
+   }
+   return {retainedIds,postClose:()=>toast(failMsg,true)}
   }
   const f0=failed[0]
   const reason=f0?fileBatchFailureReason(f0):t('未能复制所选项目|Could not copy selected items|選択項目をコピーできませんでした')
-  toast(reason,true)
-  return null
+  return {retainedIds,postClose:()=>toast(reason,true)}
  }
  const asyncResults=okResults.filter(r=>r.async===true)
  const skippedResults=okResults.filter(r=>r.skipped===true)
  const overwrittenResults=okResults.filter(r=>r.overwritten===true&&r.async!==true)
  const copiedResults=okResults.filter(r=>r.skipped!==true&&r.overwritten!==true&&r.async!==true)
  const renamedResults=copiedResults.filter(r=>Boolean(r.renamedFrom))
- const syncOkCount=Math.max(0,okCount-asyncResults.length)
+ const queuedCount=asyncResults.length||(rawCopyJobs.length>0&&!copiedResults.length&&!overwrittenResults.length&&!skippedResults.length?okCount:0)
+ const syncOkCount=Math.max(0,okCount-queuedCount)
  const parts:string[]=[]
  if(asyncResults.length>0){
   parts.push(l==='en'
@@ -997,7 +1022,7 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
     ?`${asyncResults.length} 件の「${targetLabel}」へのバックグラウンド物理コピーを受け付けました（未完了・保存先容量を予約済み、完了後に表示されます）。`
     :`已受理 ${asyncResults.length} 项后台物理复制至「${targetLabel}」（尚未完成；目标配额已预占，完成后自动显示）。`)
  }
- if(copiedResults.length===1&&!asyncResults.length&&!overwrittenResults.length&&!skippedResults.length&&!failed.length&&!unaccounted.length){
+ if(copiedResults.length===1&&!queuedCount&&!overwrittenResults.length&&!skippedResults.length&&!failed.length&&!unaccounted.length){
   const nm=String(copiedResults[0].name||snapXs[0]?.name||'')
   parts.push(l==='en'?`Copied "${nm}" to "${targetLabel}".`:l==='ja'?`「${nm}」を「${targetLabel}」へコピーしました。`:`已将「${nm}」复制至「${targetLabel}」。`)
  }else if(copiedResults.length>0){
@@ -1008,7 +1033,7 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  }else if(renamedResults.length>0){
   parts.push(l==='en'?`${renamedResults.length} auto-renamed.`:l==='ja'?`${renamedResults.length} 件を自動改名しました。`:`其中 ${renamedResults.length} 项因同名已自动重命名。`)
  }
- if(overwrittenResults.length===1&&!copiedResults.length&&!asyncResults.length){
+ if(overwrittenResults.length===1&&!copiedResults.length&&!queuedCount){
   parts.push(l==='en'?`Overwrote "${String(overwrittenResults[0].name||snapXs[0]?.name||'')}" in "${targetLabel}" as a new version.`:l==='ja'?`「${targetLabel}」内の「${String(overwrittenResults[0].name||snapXs[0]?.name||'')}」を新版として上書きしました。`:`已将「${String(overwrittenResults[0].name||snapXs[0]?.name||'')}」覆盖至「${targetLabel}」并生成新版本。`)
  }else if(overwrittenResults.length>0){
   parts.push(l==='en'?`${overwrittenResults.length} overwritten as new version(s).`:l==='ja'?`${overwrittenResults.length} 件を新版として上書きしました。`:`${overwrittenResults.length} 个同名文件已覆盖生成新版本。`)
@@ -1017,21 +1042,45 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   parts.push(l==='en'?`${skippedResults.length} skipped due to same name.`:l==='ja'?`${skippedResults.length} 件を同名のためスキップしました。`:`${skippedResults.length} 项因同名已跳过。`)
  }
  if(!parts.length&&okCount>0){
-  parts.push(rawCopyJobs.length>0
-   ?(l==='en'?`Accepted ${okCount} item(s) for background copy to "${targetLabel}" (not finished yet; verify destination folder once completed).`:l==='ja'?`${okCount} 件の「${targetLabel}」へのバックグラウンドコピーを受け付けました（未完了・完了後に保存先をご確認ください）。`:`已受理 ${okCount} 项后台复制至「${targetLabel}」（尚未完成，请以目标目录最终状态为准）。`)
+  parts.push(queuedCount>0
+   ?(l==='en'?`Accepted ${queuedCount} item(s) for background copy to "${targetLabel}" (not finished yet; verify destination folder once completed).`:l==='ja'?`${queuedCount} 件の「${targetLabel}」へのバックグラウンドコピーを受け付けました（未完了・完了後に保存先をご確認ください）。`:`已受理 ${queuedCount} 项后台复制至「${targetLabel}」（尚未完成，请以目标目录最终状态为准）。`)
    :(l==='en'?`Copied ${okCount} item(s) to "${targetLabel}".`:l==='ja'?`${okCount} 件を「${targetLabel}」へコピーしました。`:`已复制 ${okCount} 项至「${targetLabel}」。`))
  }
+ const headSummary=parts.join(' ')
  if(failed.length>0){
   parts.push(l==='en'?`${failed.length} failed.`:l==='ja'?`${failed.length} 件失敗しました。`:`${failed.length} 项复制失败。`)
  }
  if(unaccounted.length>0){
   parts.push(l==='en'?`${unaccounted.length} unconfirmed (not retried; verify target folder).`:l==='ja'?`${unaccounted.length} 件は結果未確認です（自動再送なし・保存先を確認）。`:`${unaccounted.length} 项结果未知（未自动重试，请核实目标目录）。`)
  }
- toast(parts.join(' '),failed.length>0||unaccounted.length>0)
- if((failed.length>0||unaccounted.length>0)&&canModal){
-  return ()=>showFileBatchFailures(duplicate,syncOkCount,failed,names,ctx?.onFocusReturn,{signal:ctx?.signal,queuedCount:asyncResults.length,unconfirmed:unaccounted})
+ const summaryMsg=parts.join(' ')
+ if(!allClean){
+  const partialNote=headSummary?`${headSummary} ${retainedHint}`:retainedHint
+  if(canModal){
+   return {
+    retainedIds,
+    openResult:()=>showFileBatchFailures(duplicate,syncOkCount,failed,names,focusAfterCopy,{
+     signal:ctx?.signal,
+     queuedCount,
+     unconfirmed:unaccounted,
+     note:partialNote
+    }),
+    fallbackPostClose:()=>toast(summaryMsg,true)
+   }
+  }
+  return {retainedIds,postClose:()=>toast(summaryMsg,true)}
  }
- return null
+ if(queuedCount>0&&!ctx?.isCurrentFolder?.(targetParentId)){
+  return {
+   retainedIds:[],
+   postClose:()=>{
+    actionToast(summaryMsg,'查看目标目录|Open destination|保存先を開く',()=>openFolder(targetParentId),6500,false,()=>{
+     if(!ctx?.signal.aborted&&!ctx?.isStaleView?.())ctx?.onFocusReturn?.()
+    })
+   }
+  }
+ }
+ return {retainedIds:[],postClose:()=>toast(summaryMsg,false)}
 }
 function trashGuardSpec(y:Entry){
  return {
@@ -1238,6 +1287,7 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
  const isCopy=action==='copy'
  const canCopyToCurrentShare=isCopy&&!!shareRoot&&items.every(y=>y.shareRootId===shareRoot&&y.permission!=='read')
  const SHARED_PICKER_ROOT='__shared__'
+ const selectedIds=new Set(items.map(y=>y.id))
  const conflictSelect=select('conflict',{
   rename:'自动改名（保留原项目）|Auto-rename (keep existing)|自動改名（既存を保持）',
   skip:'跳过同名项目|Skip same-name items|同名項目をスキップ',
@@ -1250,96 +1300,378 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
  const syncConflictHint=()=>{conflictHint.hidden=conflictSelect.value!=='overwrite'}
  conflictSelect.onchange=syncConflictHint
  syncConflictHint()
- const box=div(),d=modal(label,items.length?h('p','muted wrap',describeEntries(items)):null,field('同名冲突处理|If name exists|同名競合時の処理',conflictSelect),conflictHint,box)
- if(ctx){
-  const closeOnAbort=()=>{if(d.open)d.close()}
-  ctx.signal.addEventListener('abort',closeOnAbort,{once:true})
-  d.addEventListener('close',()=>ctx.signal.removeEventListener('abort',closeOnAbort),{once:true})
- }
- attachModalFocusReturn(d,opener,ctx?.signal,ctx?.onFocusReturn)
+ const statusEl=h('p','muted wrap')
+ statusEl.setAttribute('role','status')
+ statusEl.hidden=true
+ const box=div(),d=modal(label,items.length?h('p','muted wrap',describeEntries(items)):null,field('同名冲突处理|If name exists|同名競合時の処理',conflictSelect),conflictHint,box,statusEl)
+ d.classList.add('destDlg')
+ d.dataset.customFocus='1'
+ const headerCloseBtn=d.querySelector<HTMLButtonElement>('.end.icon')
  let activeRoot=isSharedMove?shareRoot:''
- let browseGen=0,browseCtrl:AbortController|null=null,submitted=false
+ let browseGen=0,browseCtrl:AbortController|null=null
+ let browseLoading=false,browseLoadedOnce=false,browseErr=''
+ let lastOkKey:string|null=null,lastOkLabel='',lastOkActiveRoot=activeRoot
  let curKey='',curFolderEntries:Entry[]=[],curNextCursor='',curHasMoreFolders=false,loadingMoreFolders=false,moreFoldersErr=''
  let curTargetReadOnly=false,curTargetLabel='',curTargetOwnerId='',curCrumbs:Entry[]=[]
- d.addEventListener('close',()=>{browseGen++;browseCtrl?.abort();browseCtrl=null})
- const renderDestBox=(focusKind?:'nav'|'pager')=>{
+ let submitting=false,submitted=false,doneAction=false,authExpired=false
+ let openResult:(()=>void)|null=null,fallbackPostClose:(()=>void)|null=null,postCloseFn:(()=>void)|null=null
+ let postCloseRetained:string[]=[],postCloseRemoved:string[]=[]
+ d.addEventListener('cancel',ev=>{if(submitting)ev.preventDefault()})
+ const closeOnAbort=()=>{if(d.open)d.close()}
+ if(ctx)ctx.signal.addEventListener('abort',closeOnAbort,{once:true})
+ d.addEventListener('close',()=>{
+  browseGen++;browseCtrl?.abort();browseCtrl=null
+  if(ctx)ctx.signal.removeEventListener('abort',closeOnAbort)
+  if(ctx?.signal.aborted||authExpired){
+   if(!authExpired){
+    if(openResult)fallbackPostClose?.()
+    else postCloseFn?.()
+   }
+   openResult=null;fallbackPostClose=null;postCloseFn=null
+   return
+  }
+  if(doneAction){
+   if(openResult){
+    const fn=openResult,fb=fallbackPostClose
+    openResult=null;fallbackPostClose=null;postCloseFn=null
+    if(!ctx?.isStaleView?.()&&!document.querySelector('dialog[open]'))fn()
+    else fb?.()
+    return
+   }
+   if(ctx?.onFocusAfterTrash)ctx.onFocusAfterTrash(postCloseRetained,postCloseRemoved)
+   else ctx?.onFocusReturn?.()
+   const pc=postCloseFn
+   postCloseFn=null
+   pc?.()
+   return
+  }
+  if(opener?.isConnected&&!(opener as HTMLButtonElement).disabled){
+   opener.focus({preventScroll:true})
+   return
+  }
+  if(ctx?.onCancelFocus){
+   ctx.onCancelFocus(isCopy?'copy':'move')
+   return
+  }
+  ctx?.onFocusReturn?.()
+ },{once:true})
+ const allInFolder=(folderId:string,ownerId?:string)=>action==='move'&&items.every(y=>typeof y.parentId==='string'&&y.parentId===folderId&&(!ownerId||!y.ownerId||y.ownerId===ownerId))
+ const makeLiteralBtn=(text:string,onClick:()=>void,cls='',aria?:string)=>{
+  const b=btn('',onClick,cls)
+  b.textContent=text
+  if(aria)b.setAttribute('aria-label',aria)
+  return b
+ }
+ const submitDest=async()=>{
   const inSharedList=curKey===SHARED_PICKER_ROOT
-  const isCrossOwnerTarget=isCopy&&!inSharedList&&Boolean(curTargetOwnerId)&&items.some(y=>Boolean(y.ownerId)&&y.ownerId!==curTargetOwnerId)
+  const isSameParentMove=browseLoadedOnce&&!browseLoading&&!browseErr&&!inSharedList&&allInFolder(curKey,curTargetOwnerId)
+  if(inSharedList||curTargetReadOnly||isSameParentMove||browseLoading||browseErr||!browseLoadedOnce||submitting||submitted||!d.open||ctx?.signal.aborted)return
+  if(ctx?.guardUnreliable?.()){
+   if(d.open)d.close()
+   return
+  }
+  if(action==='move'&&moveOpInFlight){
+   ctx?.startMove?.()
+   return
+  }
+  if(isCopy&&ctx?.isCopyBusy?.()){
+   ctx.startCopy?.()
+   return
+  }
+  submitting=true
+  submitted=true
+  conflictSelect.disabled=true
+  if(headerCloseBtn)headerCloseBtn.disabled=true
+  for(const b of box.querySelectorAll<HTMLButtonElement>('button'))b.disabled=true
+  statusEl.textContent=t(action==='move'
+   ?'正在移动，请稍候…|Moving, please wait…|移動しています。しばらくお待ちください…'
+   :'正在复制，请稍候…|Copying, please wait…|コピーしています。しばらくお待ちください…')
+  statusEl.hidden=false
+  const conflictMode=conflictSelect.value||'rename'
+  const targetKey=curKey,targetLabel=curTargetLabel,targetOwner=curTargetOwnerId
+  let outcome:MoveItemsOutcome|CopyItemsOutcome={}
+  try{
+   if(action==='move'){
+    outcome=await moveItems(items,targetKey,targetLabel,conflictMode,ctx)
+   }else{
+    outcome=await copyItems(items,targetKey,targetLabel,conflictMode,targetOwner,ctx)
+   }
+  }finally{
+   submitting=false
+   statusEl.hidden=true
+   if(d.open){
+    if(headerCloseBtn)headerCloseBtn.disabled=false
+    conflictSelect.disabled=false
+    const cancelEl=box.querySelector<HTMLButtonElement>('[data-dest-cancel]')
+    if(cancelEl)cancelEl.disabled=false
+   }
+  }
+  if(outcome.busy){
+   submitted=false
+   if(d.open)renderDestBox()
+   return
+  }
+  if(outcome.authExpired){
+   authExpired=true
+   if(d.open)d.close()
+   return
+  }
+  postCloseRetained=outcome.retainedIds||[]
+  postCloseRemoved=('removedIds' in outcome&&Array.isArray(outcome.removedIds))?outcome.removedIds:[]
+  openResult=outcome.openResult||null
+  fallbackPostClose=outcome.fallbackPostClose||null
+  postCloseFn=outcome.postClose||null
+  doneAction=true
+  if(d.open){
+   d.close()
+  }else if(openResult){
+   const fb=fallbackPostClose
+   openResult=null;fallbackPostClose=null;postCloseFn=null
+   fb?.()
+  }else if(postCloseFn){
+   const pc=postCloseFn
+   postCloseFn=null
+   pc()
+  }
+ }
+ const renderDestBox=(focusKind?:'nav'|'pager'|'retry')=>{
+  const l=lang()
+  const inSharedList=curKey===SHARED_PICKER_ROOT
+  const readyTarget=browseLoadedOnce&&!browseLoading&&!browseErr&&!inSharedList
+  const isSameParentMove=readyTarget&&allInFolder(curKey,curTargetOwnerId)
+  const isCrossOwnerTarget=isCopy&&readyTarget&&Boolean(curTargetOwnerId)&&items.some(y=>Boolean(y.ownerId)&&y.ownerId!==curTargetOwnerId)
   const makeRootTab=(lbl:string,target:string)=>{
    const on=activeRoot===target
    const b=btn(lbl,()=>{activeRoot=target;void browse(target,false,'nav')},on?'primary':'outline')
    b.setAttribute('aria-pressed',String(on))
+   if(submitting)b.disabled=true
    return b
   }
-  const rootTabs=isCopy?[row(
+  const rootTabs=isCopy?[h('div','row destTabs',
    makeRootTab(views.files,''),
    makeRootTab('与我共享（可写）|Shared with me (writable)|共有フォルダ（書込可）',SHARED_PICKER_ROOT),
    ...(canCopyToCurrentShare?[makeRootTab('当前共享目录|Current shared folder|現在の共有フォルダ',shareRoot)]:[])
   )]:[]
-  const rootNav=isSharedMove
-   ?[hint('仅限当前共享目录范围内移动（不可混入个人目录）|Move is restricted to this shared folder scope|移動先はこの共有フォルダ内に限定されます'),...curCrumbs.map((x,idx)=>btn((idx?'› ':'')+x.name,()=>void browse(x.id,false,'nav')))]
-   :[...rootTabs,...(inSharedList
-     ?[hint('请选择一个具有读写权限的共享文件夹作为复制目标。|Choose a writable shared folder as the copy destination.|コピー先となる書き込み可能な共有フォルダを選択してください。')]
-     :activeRoot===''
-      ?[btn(views.files,()=>void browse('',false,'nav')),...curCrumbs.map(x=>btn('› '+x.name,()=>void browse(x.id,false,'nav')))]
-      :[...(activeRoot===SHARED_PICKER_ROOT?[btn('与我共享|Shared with me|共有された項目',()=>void browse(SHARED_PICKER_ROOT,false,'nav'))]:[]),...curCrumbs.map((x,idx)=>btn(((idx||activeRoot===SHARED_PICKER_ROOT)?'› ':'')+x.name,()=>void browse(x.id,false,'nav')))])]
-  const confirmBtn=btn(label,async()=>{
-   if(inSharedList||curTargetReadOnly||submitted)return
-   if(ctx?.guardUnreliable?.()){
-    if(d.open)d.close()
-    return
-   }
-   if(action==='move'&&moveOpInFlight){
-    ctx?.startMove?.()
-    return
-   }
-   submitted=true
-   const conflictMode=conflictSelect.value||'rename'
-   d.close()
-   if(action==='move'){
-    const outcome=await moveItems(items,curKey,curTargetLabel,conflictMode,ctx)
-    if(outcome.authExpired)return
-    if(outcome.openResult){
-     if(!ctx?.signal.aborted&&!ctx?.isStaleView?.()&&!document.querySelector('dialog[open]'))outcome.openResult()
-     else outcome.fallbackPostClose?.()
-     return
+  let upTarget:string|null=null
+  let upTargetName=''
+  if(!browseLoading&&!browseErr&&browseLoadedOnce){
+   if(inSharedList){
+    upTarget=null
+   }else if(activeRoot===''){
+    if(curKey!==''){
+     if(curCrumbs.length>1){
+      upTarget=curCrumbs[curCrumbs.length-2].id
+      upTargetName=curCrumbs[curCrumbs.length-2].name
+     }else{
+      upTarget=''
+      upTargetName=t(views.files)
+     }
     }
-    outcome.postClose?.()
-    return
+   }else if(activeRoot===SHARED_PICKER_ROOT){
+    if(curCrumbs.length>1){
+     upTarget=curCrumbs[curCrumbs.length-2].id
+     upTargetName=curCrumbs[curCrumbs.length-2].name
+    }else{
+     upTarget=SHARED_PICKER_ROOT
+     upTargetName=t('与我共享（可写）|Shared with me (writable)|共有フォルダ（書込可）')
+    }
+   }else if(curKey!==activeRoot){
+    if(curCrumbs.length>1){
+     upTarget=curCrumbs[curCrumbs.length-2].id
+     upTargetName=curCrumbs[curCrumbs.length-2].name
+    }else{
+     upTarget=activeRoot
+     upTargetName=curCrumbs[0]?.name||t('当前共享目录|Current shared folder|現在の共有フォルダ')
+    }
    }
-   const openResult=await copyItems(items,curKey,curTargetLabel,conflictMode,curTargetOwnerId,ctx)
-   if(openResult&&!ctx?.signal.aborted&&!ctx?.isStaleView?.()&&!document.querySelector('dialog[open]'))openResult()
-  },'primary')
-  if(curTargetReadOnly||inSharedList)confirmBtn.disabled=true
-  let pagerNode:HTMLElement|null=null
-  let pagerBtn:HTMLButtonElement|null=null
-  if(loadingMoreFolders){
-   pagerNode=h('div','row destPager',h('small','muted',t('正在加载更多文件夹…|Loading more folders…|さらにフォルダを読み込み中…')))
-  }else if(moreFoldersErr){
-   const errEl=h('small','error wrap',moreFoldersErr);errEl.role='alert'
-   pagerBtn=btn(retry,()=>void browse(curKey,true,'pager'),'outline')
-   pagerNode=h('div','row destPager',errEl,pagerBtn)
-  }else if(curHasMoreFolders){
-   pagerBtn=btn('加载更多文件夹|Load more folders|さらにフォルダを読み込む',()=>void browse(curKey,true,'pager'),'outline')
-   pagerNode=h('div','row destPager',pagerBtn)
+  }else if(browseErr&&lastOkKey!==null&&lastOkKey!==curKey&&lastOkActiveRoot===activeRoot){
+   upTarget=lastOkKey
+   upTargetName=lastOkLabel
   }
-  const folderBtns=curFolderEntries.filter(x=>x.kind==='folder'&&!items.some(y=>y.id===x.id)).map(x=>btn('▰ '+x.name+(x.ownerName?' · '+x.ownerName:''),()=>void browse(x.id,false,'nav'),'outline'))
+  let upBtn:HTMLButtonElement|null=null
+  if(upTarget!==null){
+   const goKey=upTarget
+   const upAria=upTargetName
+    ?(l==='en'?`Go up to ${upTargetName}`:l==='ja'?`「${upTargetName}」へ戻る`:`返回上一级「${upTargetName}」`)
+    :t('返回上一级|Go up one level|上の階層へ戻る')
+   upBtn=makeLiteralBtn('↑ '+t('上一级|Up|上へ'),()=>void browse(goKey,false,'nav'),'outline',upAria)
+   if(submitting)upBtn.disabled=true
+  }
+  const crumbItems:Child[]=[]
+  if(!browseLoading&&!browseErr&&browseLoadedOnce){
+   if(inSharedList){
+    const curEl=h('span','destCrumbCurrent',t('与我共享（可写）|Shared with me (writable)|共有フォルダ（書込可）'))
+    curEl.setAttribute('aria-current','location')
+    crumbItems.push(curEl)
+   }else if(isSharedMove){
+    curCrumbs.forEach((x,idx)=>{
+     const prefix=idx?'› ':''
+     if(idx===curCrumbs.length-1){
+      const curEl=h('span','destCrumbCurrent',prefix+x.name)
+      curEl.setAttribute('aria-current','location')
+      crumbItems.push(curEl)
+     }else{
+      const b=makeLiteralBtn(prefix+x.name,()=>void browse(x.id,false,'nav'))
+      if(submitting)b.disabled=true
+      crumbItems.push(b)
+     }
+    })
+   }else if(activeRoot===''){
+    if(!curCrumbs.length){
+     const curEl=h('span','destCrumbCurrent',t(views.files))
+     curEl.setAttribute('aria-current','location')
+     crumbItems.push(curEl)
+    }else{
+     const rootBtn=makeLiteralBtn(t(views.files),()=>void browse('',false,'nav'))
+     if(submitting)rootBtn.disabled=true
+     crumbItems.push(rootBtn)
+     curCrumbs.forEach((x,idx)=>{
+      if(idx===curCrumbs.length-1){
+       const curEl=h('span','destCrumbCurrent','› '+x.name)
+       curEl.setAttribute('aria-current','location')
+       crumbItems.push(curEl)
+      }else{
+       const b=makeLiteralBtn('› '+x.name,()=>void browse(x.id,false,'nav'))
+       if(submitting)b.disabled=true
+       crumbItems.push(b)
+      }
+     })
+    }
+   }else{
+    if(activeRoot===SHARED_PICKER_ROOT){
+     const shBtn=makeLiteralBtn(t(views.shared),()=>void browse(SHARED_PICKER_ROOT,false,'nav'))
+     if(submitting)shBtn.disabled=true
+     crumbItems.push(shBtn)
+    }
+    curCrumbs.forEach((x,idx)=>{
+     const prefix=(idx||activeRoot===SHARED_PICKER_ROOT)?'› ':''
+     if(idx===curCrumbs.length-1){
+      const curEl=h('span','destCrumbCurrent',prefix+x.name)
+      curEl.setAttribute('aria-current','location')
+      crumbItems.push(curEl)
+     }else{
+      const b=makeLiteralBtn(prefix+x.name,()=>void browse(x.id,false,'nav'))
+      if(submitting)b.disabled=true
+      crumbItems.push(b)
+     }
+    })
+   }
+  }else if(browseLoading){
+   crumbItems.push(h('span','muted',t('正在打开目录…|Opening folder…|フォルダを開いています…')))
+  }else if(browseErr){
+   crumbItems.push(h('span','muted',t('目录加载失败|Could not load folder|フォルダを読み込めませんでした')))
+  }
+  const crumbsNav=h('nav','row destCrumbs',...crumbItems)
+  crumbsNav.setAttribute('aria-label',t('目标路径|Destination path|保存先のパス'))
+  const navBar=h('div','row destNavBar',...(upBtn?[upBtn]:[]),crumbsNav)
+  const listKids:Child[]=[]
+  let retryBtn:HTMLButtonElement|null=null
+  let pagerBtn:HTMLButtonElement|null=null
+  const folderBtns:HTMLButtonElement[]=[]
+  if(browseLoading){
+   const loadingEl=h('div','loading',t('加载中…|Loading…|読み込み中…'))
+   loadingEl.setAttribute('role','status')
+   listKids.push(loadingEl)
+  }else if(browseErr){
+   const errEl=h('div','error wrap',browseErr);errEl.role='alert'
+   retryBtn=btn(retry,()=>void browse(curKey,false,'retry'),'outline')
+   if(submitting)retryBtn.disabled=true
+   const errOps:Child[]=[retryBtn]
+   if(lastOkKey!==null&&lastOkKey!==curKey&&lastOkActiveRoot===activeRoot){
+    const backKey=lastOkKey
+    const backBtn=btn('返回上一级|Back to previous folder|前のフォルダへ戻る',()=>void browse(backKey,false,'nav'),'outline')
+    if(submitting)backBtn.disabled=true
+    errOps.push(backBtn)
+   }
+   listKids.push(errEl,row(...errOps))
+  }else{
+   let excludedSelfCount=0
+   for(const x of curFolderEntries){
+    if(x.kind!=='folder')continue
+    if(selectedIds.has(x.id)){excludedSelfCount++;continue}
+    const nameText='▰ '+x.name+(x.ownerName?' · '+x.ownerName:'')
+    const isSourceHere=allInFolder(x.id,x.ownerId||curTargetOwnerId)
+    const fb=btn('',()=>void browse(x.id,false,'nav'),'outline destFolderBtn')
+    fb.append(h('span','destFolderName',nameText))
+    if(isSourceHere){
+     fb.append(h('span','destFolderTag',t('原位置|Current|現在地')))
+     fb.setAttribute('aria-label',l==='en'?`${x.name} (current location; open subfolders)`:l==='ja'?`${x.name}（現在地・サブフォルダを開く）`:`${x.name}（原位置，点击进入子文件夹）`)
+    }
+    if(submitting)fb.disabled=true
+    folderBtns.push(fb)
+   }
+   if(inSharedList&&!folderBtns.length){
+    listKids.push(hint('当前没有具有读写权限的共享文件夹。|No writable shared folders are available.|書き込み可能な共有フォルダはありません。'))
+   }else if(!folderBtns.length&&!curHasMoreFolders){
+    listKids.push(hint(excludedSelfCount>0
+     ?'此目录下其余子文件夹均在当前选中项内，不可移入或复制到自身或其子目录。|All subfolders here are part of your selection and cannot be chosen as the destination.|このフォルダ内のサブフォルダは選択項目に含まれるため保存先にできません。'
+     :'此目录下没有子文件夹。|No subfolders in this folder.|このフォルダにサブフォルダはありません。'))
+   }else{
+    listKids.push(...folderBtns)
+    if(excludedSelfCount>0){
+     listKids.push(h('small','muted wrap',l==='en'
+      ?`Excluded ${excludedSelfCount} selected folder(s) (cannot choose a folder or its subfolder).`
+      :l==='ja'
+       ?`選択中のフォルダ ${excludedSelfCount} 件は除外しています（自身や配下は選択不可）。`
+       :`已排除 ${excludedSelfCount} 个当前选中的文件夹（不可选自身及其子目录）。`))
+    }
+   }
+   if(loadingMoreFolders){
+    listKids.push(h('div','row destPager',h('small','muted',t('正在加载更多文件夹…|Loading more folders…|さらにフォルダを読み込み中…'))))
+   }else if(moreFoldersErr){
+    const errEl=h('small','error wrap',moreFoldersErr);errEl.role='alert'
+    pagerBtn=btn(retry,()=>void browse(curKey,true,'pager'),'outline')
+    if(submitting)pagerBtn.disabled=true
+    listKids.push(h('div','row destPager',errEl,pagerBtn))
+   }else if(curHasMoreFolders){
+    pagerBtn=btn('加载更多文件夹|Load more folders|さらにフォルダを読み込む',()=>void browse(curKey,true,'pager'),'outline')
+    if(submitting)pagerBtn.disabled=true
+    listKids.push(h('div','row destPager',pagerBtn))
+   }
+  }
+  const destListEl=h('div','stack destList',...listKids)
+  const cancelBtn=btn('取消|Cancel|キャンセル',()=>{if(!submitting&&d.open)d.close()},'outline')
+  cancelBtn.dataset.destCancel='1'
+  if(submitting)cancelBtn.disabled=true
+  let confirmLabel=t(label)
+  if(inSharedList){
+   confirmLabel=t('请选择共享文件夹|Choose a shared folder|共有フォルダを選択')
+  }else if(isSameParentMove){
+   confirmLabel=l==='en'?`Already in "${curTargetLabel}"`:l==='ja'?`すでに「${curTargetLabel}」にあります`:`已在这里（${curTargetLabel}）`
+  }else if(readyTarget&&curTargetLabel){
+   confirmLabel=action==='move'
+    ?(l==='en'?`Move to "${curTargetLabel}"`:l==='ja'?`「${curTargetLabel}」へ移動`:`移动到「${curTargetLabel}」`)
+    :(l==='en'?`Copy to "${curTargetLabel}"`:l==='ja'?`「${curTargetLabel}」へコピー`:`复制到「${curTargetLabel}」`)
+  }
+  const confirmBtn=makeLiteralBtn(confirmLabel,()=>{void submitDest()},'primary')
+  const confirmDisabled=submitting||submitted||!readyTarget||curTargetReadOnly||isSameParentMove
+  if(confirmDisabled){
+   confirmBtn.disabled=true
+   confirmBtn.setAttribute('aria-disabled','true')
+  }
+  const footer=h('div','row destFooter',cancelBtn,confirmBtn)
   const kids:Node[]=[
-   ...rootNav,
+   ...rootTabs,
+   ...(isSharedMove?[hint('仅限当前共享目录范围内移动（不可混入个人目录）|Move is restricted to this shared folder scope|移動先はこの共有フォルダ内に限定されます')]:[]),
+   ...(inSharedList&&!browseLoading&&!browseErr?[hint('请选择一个具有读写权限的共享文件夹作为复制目标。|Choose a writable shared folder as the copy destination.|コピー先となる書き込み可能な共有フォルダを選択してください。')]:[]),
+   navBar,
    ...(isCrossOwnerTarget?[hint('跨所有者复制将由后台执行物理复制并预占目标所有者配额，完成前会在目标目录显示「复制中」。|Cross-owner copy runs in the background as a physical copy, reserving destination owner quota and showing "Copying" until finished.|異なる所有者へのコピーはバックグラウンドで物理複製され、保存先所有者の容量を予約して完了まで「コピー中」と表示されます。')]:[]),
-   ...(curTargetReadOnly?[hint(readOnlyDirText)]:[]),
-   ...(inSharedList&&!folderBtns.length?[hint('当前没有具有读写权限的共享文件夹。|No writable shared folders are available.|書き込み可能な共有フォルダはありません。')]:folderBtns),
-   ...(pagerNode?[pagerNode]:[]),
-   confirmBtn
+   ...(readyTarget&&curTargetReadOnly?[hint(readOnlyDirText)]:[]),
+   ...(isSameParentMove?[hint('所选项目已在此目录中，请选择其他目标目录。|Selected items are already in this folder; choose another destination.|選択項目はすでにこのフォルダ内にあります。別の移動先を選択してください。')]:[]),
+   destListEl,
+   footer
   ]
   box.replaceChildren(...kids)
-  if(focusKind==='pager'){
-   ;(pagerBtn||(!confirmBtn.disabled?confirmBtn:folderBtns[folderBtns.length-1])||box.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
+  if(focusKind==='retry'){
+   ;(retryBtn||upBtn||cancelBtn)?.focus({preventScroll:true})
+  }else if(focusKind==='pager'){
+   ;(pagerBtn||(!confirmBtn.disabled?confirmBtn:folderBtns[folderBtns.length-1])||upBtn||cancelBtn)?.focus({preventScroll:true})
   }else if(focusKind==='nav'){
-   ;(folderBtns[0]||(!confirmBtn.disabled?confirmBtn:null)||box.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
+   ;(folderBtns[0]||(!confirmBtn.disabled?confirmBtn:null)||upBtn||cancelBtn)?.focus({preventScroll:true})
   }
  }
  const browse=async(key:string,append=false,focusKind?:'nav'|'pager'|'retry'):Promise<void>=>{
+  if(submitting)return
   if(append&&(!curHasMoreFolders||!curNextCursor||loadingMoreFolders))return
   const gen=append?browseGen:++browseGen
   browseCtrl?.abort()
@@ -1347,7 +1679,8 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
   browseCtrl=ctrl
   if(!append){
    curKey=key;curFolderEntries=[];curNextCursor='';curHasMoreFolders=false;loadingMoreFolders=false;moreFoldersErr=''
-   box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+   browseLoading=true;browseErr=''
+   renderDestBox()
   }else{
    loadingMoreFolders=true;moreFoldersErr=''
    renderDestBox()
@@ -1364,6 +1697,8 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
     curHasMoreFolders=false
     curNextCursor=''
     loadingMoreFolders=false
+    browseLoading=false;browseLoadedOnce=true;browseErr=''
+    lastOkKey=key;lastOkLabel=curTargetLabel;lastOkActiveRoot=activeRoot
     renderDestBox(focusKind==='retry'?'nav':focusKind)
     return
    }
@@ -1386,6 +1721,8 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
    curHasMoreFolders=Boolean(r.hasMore&&r.nextCursor&&last&&last.kind==='folder')
    curNextCursor=curHasMoreFolders?String(r.nextCursor):''
    loadingMoreFolders=false
+   browseLoading=false;browseLoadedOnce=true;browseErr=''
+   lastOkKey=key;lastOkLabel=curTargetLabel;lastOkActiveRoot=activeRoot
    renderDestBox(focusKind==='retry'?'nav':focusKind)
   }catch(e){
    if(gen!==browseGen||ctrl.signal.aborted||!d.open)return
@@ -1396,10 +1733,9 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
     renderDestBox(focusKind==='pager'?'pager':undefined)
     return
    }
-   const errEl=h('div','error',message(e));errEl.role='alert'
-   const retryBtn=btn(retry,()=>void browse(key,false,'retry'))
-   box.replaceChildren(errEl,retryBtn)
-   if(focusKind==='retry'||focusKind==='nav')retryBtn.focus({preventScroll:true})
+   browseLoading=false
+   browseErr=message(e)
+   renderDestBox(focusKind==='retry'||focusKind==='nav'?'retry':undefined)
   }
  }
  void browse(activeRoot,false)
@@ -2561,12 +2897,23 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    signal,
    onRefresh:(clearIds,exitSelectIfEmpty)=>refreshCurrentView(clearIds,exitSelectIfEmpty,snapSel,snapView),
    onFocusReturn:focusAfterListAction,
+   onCancelFocus:(act:'move'|'copy')=>{
+    if(signal.aborted||document.querySelector('dialog[open]'))return
+    if(isSelecting()){
+     const liveBtn=tools.querySelector<HTMLButtonElement>(`button[data-batch-action="${act}"]:not(:disabled)`)
+      ||tools.querySelector<HTMLButtonElement>('button:not(:disabled)')
+     if(liveBtn?.isConnected){liveBtn.focus({preventScroll:true});return}
+    }
+    focusAfterListAction()
+   },
    isStaleView:()=>signal.aborted||!table.isConnected||selGen!==snapSel||filterViewGen!==snapView,
    guardUnreliable:guardUnreliableList,
    startMove:startMoveOp,
    endMove:endMoveOp,
    startCopy:startCopyOp,
    endCopy:endCopyOp,
+   isCopyBusy:()=>copyOpInFlight,
+   isCurrentFolder:(targetParentId:string)=>home&&activeParent===targetParentId,
    startDelete:startDeleteOp,
    endDelete:endDeleteOp
   }
@@ -3199,8 +3546,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   out.push(shareBtn)
  }
  if(one&&writable){const renBtn:HTMLButtonElement=btn(rename,()=>{if(guardUnreliableList())return;renameItem(x,renBtn,makeMutCtx())});out.push(renBtn)}
- if(writable&&sameScope){const mvBtn:HTMLButtonElement=btn(move,()=>{if(guardUnreliableList())return;if(moveOpInFlight){startMoveOp();return}destination(xs,'move',move,mvBtn,makeMutCtx())});out.push(mvBtn)}
+ if(writable&&sameScope){const mvBtn:HTMLButtonElement=btn(move,()=>{if(guardUnreliableList())return;if(moveOpInFlight){startMoveOp();return}destination(xs,'move',move,mvBtn,makeMutCtx())});if(!more)mvBtn.dataset.batchAction='move';out.push(mvBtn)}
  const cpBtn:HTMLButtonElement=btn(duplicate,()=>{if(guardUnreliableList())return;if(copyOpInFlight){startCopyOp();return}destination(xs,'copy',duplicate,cpBtn,makeMutCtx())})
+ if(!more)cpBtn.dataset.batchAction='copy'
  out.push(cpBtn,btn(fav?'取消收藏|Unfavorite|解除':views.favorites,()=>act(fav?'unfavorite':'favorite')))
  if(more&&one){
  out.push(btn(detail,()=>{
@@ -4950,7 +5298,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      :cj.status==='queued'
       ?'等待复制|Copy queued|コピー待機中'
       :'复制中|Copying|コピー中'
-    const stateTag=h('span','stateTag warn',t(stateLabel))
+    const stateTag=h('span','stateTag warn poolTag',t(stateLabel))
     const skippedCnt=typeof cj.skippedItems==='number'&&cj.skippedItems>0?cj.skippedItems:0
     const failedCnt=typeof cj.failedItems==='number'&&cj.failedItems>0?cj.failedItems:0
     const detailParts:string[]=[
@@ -5036,7 +5384,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      if(cancellingCopyJobs.has(cj.id))cb.disabled=true
      cancelBtn=cb
     }
-    return h('div','row',stateTag,h('span','wrap',summaryText),refreshBtn,cancelBtn)
+    return h('div','row copyJobRow',stateTag,h('span','wrap copyJobSummary',summaryText),h('div','row copyJobOps',refreshBtn,cancelBtn))
    })
    copyBanner.replaceChildren(...rowsEl)
    copyBanner.hidden=false

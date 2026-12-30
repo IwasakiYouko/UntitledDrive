@@ -209,6 +209,25 @@ footer .footerCurrent{font-size:12px;color:var(--text);font-weight:500;padding:8
 .selectLimitNote{color:var(--danger);font-size:13px;font-weight:500}
 .destPager{margin-top:4px;gap:8px;align-items:center}
 .destPager button{min-height:44px}
+dialog.destDlg{gap:12px}
+.destTabs{gap:8px}
+.destTabs button{min-height:44px}
+.destNavBar{align-items:center;gap:6px 8px;padding:8px 10px;border:var(--line);border-radius:var(--r-ctl);background:var(--surface-sunken)}
+.destNavBar>button{min-height:44px;flex:none}
+.destCrumbs{flex:1 1 180px;min-width:0;gap:2px 4px;align-items:center}
+.destCrumbs button{min-height:44px;padding:6px 8px}
+.destCrumbCurrent{display:inline-flex;align-items:center;min-height:36px;padding:4px 6px;font-weight:500;color:var(--text);overflow-wrap:anywhere}
+.destList{max-height:min(38dvh,280px);overflow:auto;overscroll-behavior:contain;padding:8px;border:var(--line);border-radius:var(--r-ctl);background:var(--surface-sunken);gap:8px}
+.destFolderBtn{width:100%;min-height:44px;display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left;background:var(--surface);color:var(--text)}
+.destFolderBtn:hover{background:var(--hover);border-color:var(--primary)}
+.destFolderName{flex:1;min-width:0;overflow-wrap:anywhere}
+.destFolderTag{flex:none;margin-left:auto;font-size:12px;font-weight:500;padding:1px 7px;border-radius:var(--r-pill);border:1px solid var(--border-strong);background:var(--surface-sunken);color:var(--text-2);white-space:nowrap}
+.destFooter{justify-content:flex-end;gap:8px;padding-top:4px}
+.destFooter button{min-height:44px}
+.copyJobRow{align-items:center;gap:8px}
+.copyJobSummary{flex:1 1 200px;min-width:0}
+.copyJobOps{gap:8px;flex:none}
+.copyJobOps button{min-height:44px}
 .fileRow{display:grid;grid-template-columns:32px 48px minmax(105px,1fr) 85px 145px 44px;min-height:56px;align-items:center;border-bottom:var(--line);padding:6px;gap:5px;content-visibility:auto;contain-intrinsic-size:auto 56px}
 .heading{color:var(--text-2);font-size:13px;min-height:40px;position:sticky;top:0;background:var(--surface);z-index:1}
 .fileRow.current:not(.selected){background:var(--hover);box-shadow:inset 3px 0 var(--border-strong)}
@@ -705,8 +724,11 @@ textarea.qrUrlText{user-select:text;overflow-wrap:anywhere;resize:vertical}
  .spaceDonutLayout{grid-template-columns:1fr}
  .spaceDonutRow .end,.spaceGroupMeta .end,.spaceGroupRow .end,.archiveRow .end{margin-left:0}
  .qrBox:has(.qrSvg){width:min(220px,56dvh,100%);padding:10px}
- dialog.shareDlg,dialog.shareQrDlg{max-height:calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));padding-bottom:calc(16px + env(safe-area-inset-bottom))}
+ dialog.shareDlg,dialog.shareQrDlg,dialog.destDlg{max-height:calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));padding-bottom:calc(16px + env(safe-area-inset-bottom))}
  dialog.shareDlg .card{padding:12px;gap:12px}
+ .destList{max-height:min(34dvh,240px)}
+ .destFooter{justify-content:stretch}
+ .destFooter button{flex:1 1 auto}
  .recoveryGrid{grid-template-columns:1fr}
  .notifBar .end{margin-left:0}
  .cacheGrid,.providerGrid,.smtpStatsGrid{grid-template-columns:1fr}
@@ -734,8 +756,9 @@ textarea.qrUrlText{user-select:text;overflow-wrap:anywhere;resize:vertical}
  .viewer>.row:last-child select{max-width:min(220px,60vw)}
  .cropDialog{padding:10px 14px;gap:8px}
  .cropFrame{width:min(160px,44dvh,100%)}
- dialog.shareDlg,dialog.shareQrDlg{padding:12px 14px;gap:10px;max-height:94dvh}
+ dialog.shareDlg,dialog.shareQrDlg,dialog.destDlg{padding:12px 14px;gap:10px;max-height:94dvh}
  dialog.shareDlg .card{padding:12px;gap:10px}
+ .destList{max-height:min(30dvh,180px)}
  .qrBlock{gap:6px}
  .qrBox:has(.qrSvg){width:min(200px,50dvh,100%);padding:8px}
  textarea.qrUrlText{min-height:56px}
@@ -765,7 +788,7 @@ textarea.qrUrlText{user-select:text;overflow-wrap:anywhere;resize:vertical}
  .bottom button{font-size:11px;padding:6px 2px}
  .legalModal{width:min(760px,98vw)}
  .qrBox:has(.qrSvg){width:min(204px,56dvh,100%);padding:8px}
- .qrActions button{flex:1 1 auto}
+ .qrActions button,.destTabs button,.destFooter button{flex:1 1 auto}
  .pager{justify-content:center}
 }
 kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);line-height:1.4;padding:2px 6px;border-radius:var(--r-xs);background:var(--surface-sunken);border:1px solid var(--border-strong);color:var(--text);white-space:nowrap}
@@ -801,7 +824,7 @@ kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);lin
  .tools.selecting{border:2px solid Highlight}
  .active,.sidebar .active{border-left:4px solid Highlight;outline:1px solid Highlight;outline-offset:-1px}
  .bottom .active{border-top:3px solid Highlight}
- .outline,dialog .icon,.tools.selecting button,.taskOps button,.tasksHead button,.listPager button,.staleNotice button,.readonlyBar button,.toastBtn,.playerCtrls button,.playerHead button,.queueItem,.queueMoreRow button{border:1px solid ButtonBorder}
+ .outline,dialog .icon,.tools.selecting button,.taskOps button,.tasksHead button,.listPager button,.staleNotice button,.readonlyBar button,.toastBtn,.playerCtrls button,.playerHead button,.queueItem,.queueMoreRow button,.destFolderBtn,.destCrumbs button,.destNavBar>button,.destFooter button:not(.primary),.copyJobOps button{border:1px solid ButtonBorder}
  .queueItem[aria-current="true"]{border:2px solid Highlight;border-left-width:5px;background:Highlight;color:HighlightText;forced-color-adjust:none}
  .queueItem.unavailable{opacity:1;border-style:dashed}
  .playerState{border:1px solid CanvasText}
@@ -816,7 +839,7 @@ kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);lin
  .cropFrame.circle::after{border:3px solid Highlight;outline:2px solid Canvas;outline-offset:-5px;forced-color-adjust:none}
  .cropFrame:has(.cropCanvas:focus-visible){outline:3px solid Highlight;outline-offset:2px}
  .cropCanvas:focus-visible{outline:3px solid Highlight;outline-offset:-3px}
- .brandPreviewRow,.envNotice,.siteAnnouncement,.brandMini,.brandMiniImg.customLogo,.avatarLgImg.customLogo,.avatarChip,.snapGuide,.autoBar,.envCheckItem,.pwRules,textarea[readonly],.qrBox.qrFallback{border:1px solid CanvasText}
+ .brandPreviewRow,.envNotice,.siteAnnouncement,.brandMini,.brandMiniImg.customLogo,.avatarLgImg.customLogo,.avatarChip,.snapGuide,.autoBar,.envCheckItem,.pwRules,textarea[readonly],.qrBox.qrFallback,.destNavBar,.destList,.destFolderTag{border:1px solid CanvasText}
  .qrBox:has(.qrSvg){background:#ffffff;color:#000000;border:2px solid CanvasText;forced-color-adjust:none}
  .qrSvg{forced-color-adjust:none}
  .siteAnnouncement.important{border:2px solid CanvasText;border-left:5px solid Highlight}
