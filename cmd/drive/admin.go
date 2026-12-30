@@ -134,10 +134,31 @@ func (c *request) admin(p []string) any {
 	case "captcha":
 		c.super()
 		if c.method == "GET" {
-			a := []M{{"id": "local", "available": true}, {"id": "image", "available": true}}
-			for _, k := range []string{"turnstile", "hcaptcha", "recaptcha", "friendly", "tencent", "aliyun", "geetest"} {
-				_, ok := captchaProviders[k]
-				a = append(a, M{"id": k, "configured": ok})
+			a := []M{
+				{"id": "local", "available": true, "strength": "S2"},
+				{"id": "image", "available": true, "strength": "S1"},
+			}
+			for _, sp := range captchaChannelSpecs() {
+				v, ok := captchaProviders[sp.ID]
+				entry := M{
+					"id":                 sp.ID,
+					"group":              sp.Group,
+					"strength":           sp.Strength,
+					"configured":         ok,
+					"verificationStatus": "unverified",
+					"externalApproved":   false,
+					"loopbackOnly":       true,
+				}
+				if ok {
+					entry["siteKey"] = v.SiteKey
+					if v.ScriptURL != "" {
+						entry["scriptUrl"] = v.ScriptURL
+					}
+					if v.Prefix != "" {
+						entry["prefix"] = v.Prefix
+					}
+				}
+				a = append(a, entry)
 			}
 			return list(a)
 		}
@@ -146,7 +167,12 @@ func (c *request) admin(p []string) any {
 			if !ok {
 				unavailable()
 			}
-			return M{"ok": c.verifyCaptcha(key, "test", m.s("token"), v)}
+			passed, reason := c.verifyCaptchaWithReason(key, "test", m.s("token"), v)
+			out := M{"ok": passed}
+			if reason != "" {
+				out["reason"] = reason
+			}
+			return out
 		}
 		bad()
 	case "providers":

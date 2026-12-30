@@ -9,6 +9,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -59,9 +61,63 @@ func graphic() (string, string) {
 	return answer, "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
 }
 
-type captchaProfile struct{ Endpoint, SiteKey, Secret, KeyID, Hostname, Region string }
+type captchaProfile struct{ Endpoint, SiteKey, Secret, KeyID, Hostname, Region, ScriptURL, Prefix string }
+
+type captchaChannelSpec struct {
+	ID       string
+	Group    string
+	Strength string
+}
+
+func captchaChannelSpecs() []captchaChannelSpec {
+	return []captchaChannelSpec{
+		{ID: "turnstile", Group: "international", Strength: "S3"},
+		{ID: "hcaptcha", Group: "international", Strength: "S3"},
+		{ID: "recaptcha", Group: "international", Strength: "S3"},
+		{ID: "friendly", Group: "international", Strength: "S3"},
+		{ID: "tencent", Group: "domestic", Strength: "S3"},
+		{ID: "aliyun", Group: "domestic", Strength: "S3"},
+		{ID: "geetest", Group: "domestic", Strength: "S3"},
+	}
+}
+
+func isValidCaptchaScriptURL(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	if len(raw) > 256 || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
+		return false
+	}
+	if strings.Contains(raw, "..") || strings.ContainsAny(raw, "\\?# \t\r\n") {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c < 0x21 || c > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidCaptchaPrefix(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	if len(raw) > 64 {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c < 0x21 || c > 0x7e {
+			return false
+		}
+	}
+	return true
+}
 
 var captchaProviders = map[string]captchaProfile{}
+var captchaVerifyTimeout = 3 * time.Second
 
 func loadCaptcha() {
 	if p := os.Getenv("DRIVE_CAPTCHA"); p != "" {
@@ -69,7 +125,7 @@ func loadCaptcha() {
 	}
 	for name, v := range captchaProviders {
 		u, e := url.Parse(v.Endpoint)
-		if e != nil || u.Scheme != "https" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || v.Secret == "" || v.SiteKey == "" {
+		if e != nil || u.Scheme != "https" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || v.Secret == "" || v.SiteKey == "" || !isValidCaptchaScriptURL(v.ScriptURL) || !isValidCaptchaPrefix(v.Prefix) {
 			bad()
 		}
 		switch name {
@@ -88,11 +144,51 @@ func mac(key []byte, s string) []byte {
 	h.Write([]byte(s))
 	return h.Sum(nil)
 }
-func (c *request) verifyCaptcha(channel, scene, token string, v captchaProfile) bool {
-	if token == "" || len(token) > 32768 {
-		return false
+func exchangeCaptcha(req *http.Request) (M, string) {
+	transport := &http.Transport{DisableKeepAlives: true}
+	if oauthTransportFunc != nil {
+		transport = oauthTransportFunc()
 	}
-	ctx, cancel := context.WithTimeout(c.r.Context(), 3*time.Second)
+	client := http.Client{
+		Timeout:   5 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(req.Context().Err(), context.DeadlineExceeded) {
+			return nil, "timeout"
+		}
+		return nil, "upstream_error"
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return nil, "upstream_error"
+	}
+	b, err := io.ReadAll(io.LimitReader(res.Body, 65537))
+	if err != nil || len(b) > 65536 {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(req.Context().Err(), context.DeadlineExceeded) {
+			return nil, "timeout"
+		}
+		return nil, "upstream_error"
+	}
+	var parsed map[string]any
+	if json.Unmarshal(b, &parsed) != nil || parsed == nil {
+		return nil, "upstream_error"
+	}
+	return M(parsed), ""
+}
+func (c *request) verifyCaptcha(channel, scene, token string, v captchaProfile) bool {
+	ok, _ := c.verifyCaptchaWithReason(channel, scene, token, v)
+	return ok
+}
+func (c *request) verifyCaptchaWithReason(channel, scene, token string, v captchaProfile) (bool, string) {
+	if token == "" || len(token) > 32768 {
+		return false, "rejected"
+	}
+	ctx, cancel := context.WithTimeout(c.r.Context(), captchaVerifyTimeout)
 	defer cancel()
 	var req *http.Request
 	post := func(addr, content string, body io.Reader) *http.Request {
@@ -106,7 +202,7 @@ func (c *request) verifyCaptcha(channel, scene, token string, v captchaProfile) 
 	case "geetest":
 		lot := c.data.s("lotNumber")
 		if lot == "" {
-			return false
+			return false, "rejected"
 		}
 		q = url.Values{"lot_number": {lot}, "captcha_output": {c.data.s("captchaOutput")}, "pass_token": {token}, "gen_time": {c.data.s("genTime")}, "sign_token": {hex.EncodeToString(mac([]byte(v.Secret), lot))}}
 		req = post(v.Endpoint+"?captcha_id="+url.QueryEscape(v.SiteKey), "application/x-www-form-urlencoded", strings.NewReader(q.Encode()))
@@ -114,7 +210,8 @@ func (c *request) verifyCaptcha(channel, scene, token string, v captchaProfile) 
 		req = post(v.Endpoint, "application/x-www-form-urlencoded", strings.NewReader(url.Values{"sitekey": {v.SiteKey}, "response": {token}}.Encode()))
 		req.Header.Set("X-API-Key", v.Secret)
 	case "tencent":
-		body := jsonStr(M{"CaptchaType": 9, "Ticket": token, "UserIp": "127.0.0.1", "Randstr": c.data.s("randstr"), "CaptchaAppId": number(v.SiteKey), "AppSecretKey": v.Secret})
+		userIP := fallback(c.clientIPString(), "127.0.0.1")
+		body := jsonStr(M{"CaptchaType": 9, "Ticket": token, "UserIp": userIP, "Randstr": c.data.s("randstr"), "CaptchaAppId": number(v.SiteKey), "AppSecretKey": v.Secret})
 		req = post(v.Endpoint, "application/json; charset=utf-8", strings.NewReader(body))
 		now := time.Now().UTC()
 		date := now.Format("2006-01-02")
@@ -148,29 +245,44 @@ func (c *request) verifyCaptcha(channel, scene, token string, v captchaProfile) 
 		}
 		req = post(v.Endpoint, "application/x-www-form-urlencoded", strings.NewReader(q.Encode()))
 	}
-	result := exchange(req)
+	result, errReason := exchangeCaptcha(req)
+	if errReason != "" {
+		return false, errReason
+	}
 	if v.Hostname != "" && result.s("hostname") != v.Hostname {
-		return false
+		return false, "rejected"
 	}
 	if result.s("action") != "" && result.s("action") != scene {
-		return false
+		return false, "rejected"
 	}
 	switch channel {
 	case "tencent":
 		m, _ := result["Response"].(map[string]any)
-		return M(m).s("CaptchaCode") == "1"
+		if M(m).s("CaptchaCode") == "1" {
+			return true, ""
+		}
+		return false, "rejected"
 	case "aliyun":
 		m, _ := result["Result"].(map[string]any)
-		return M(m).b("VerifyResult")
+		if M(m).b("VerifyResult") {
+			return true, ""
+		}
+		return false, "rejected"
 	case "geetest":
-		return result.s("result") == "success"
+		if result.s("result") == "success" {
+			return true, ""
+		}
+		return false, "rejected"
 	case "recaptcha":
 		if result.has("score") {
 			var n float64
 			if _, e := fmt.Sscan(result.s("score"), &n); e != nil || n < 0.5 {
-				return false
+				return false, "rejected"
 			}
 		}
 	}
-	return result.b("success")
+	if result.b("success") {
+		return true, ""
+	}
+	return false, "rejected"
 }

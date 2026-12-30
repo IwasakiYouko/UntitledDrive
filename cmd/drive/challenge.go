@@ -206,7 +206,14 @@ func (c *request) challenge() M {
 			unavailable()
 		}
 		c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'external',$2,$3,now()+interval '2 minutes')", digest(v), scene, channel)
-		return M{"nonce": v, "scene": scene, "provider": channel, "siteKey": vConfig.SiteKey, "expiresIn": 120}
+		out := M{"nonce": v, "scene": scene, "provider": channel, "siteKey": vConfig.SiteKey, "expiresIn": 120}
+		if vConfig.ScriptURL != "" {
+			out["scriptUrl"] = vConfig.ScriptURL
+		}
+		if vConfig.Prefix != "" {
+			out["prefix"] = vConfig.Prefix
+		}
+		return out
 	}
 	if c.q("mode") == "image" && !c.settings("captcha").b("attack") {
 		answer, data := graphic()
@@ -229,13 +236,19 @@ func (c *request) proof(scene string) {
 	}
 	channel := c.channel(scene)
 	attack := c.settings("captcha").b("attack")
+	externalTokenFresh := false
+	if x.s("purpose") == "external" && x.s("payload") == channel && answer != "" && len(answer) <= 32768 {
+		usedDigest := digest("captcha-used:" + channel + ":" + answer)
+		c.rows("delete from challenges where digest=$1 and purpose='captcha-used' and expires<=now()", usedDigest)
+		externalTokenFresh = c.one("insert into challenges(digest,purpose,subject,payload,expires) values($1,'captcha-used',$2,$3,now()+interval '5 minutes') on conflict(digest) do nothing returning digest", usedDigest, scene, channel) != nil
+	}
 	c.rows("COMMIT")
 	c.rows("BEGIN")
 	c.rows("select pg_advisory_xact_lock(915277)")
 	valid := false
 	switch x.s("purpose") {
 	case "external":
-		if p, ok := captchaProviders[channel]; ok && x.s("payload") == channel {
+		if p, ok := captchaProviders[channel]; ok && externalTokenFresh {
 			valid = c.verifyCaptcha(channel, scene, answer, p)
 		}
 	case "image":
