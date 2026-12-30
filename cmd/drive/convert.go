@@ -1638,11 +1638,21 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 	defer src.Close()
 	c.checkPool("default", false)
 	dir := filepath.Join(bulk.Name(), "default", "derivatives")
+	var posterDurationMs int64
 	hash := digest(f.s("hash") + mode + settings.s("height") + path.Ext(f.s("name")))
 	if mode == "transcode" {
 		hash = digest(f.s("hash") + "transcode" + settings.s("height"))
 	} else if mode == "cover" {
 		hash = digest(f.s("hash") + "cover" + path.Ext(f.s("name")))
+	} else if mode == "poster" {
+		if verID, fileID, blobID := f.s("versionId"), f.s("id"), f.s("blob"); verID != "" && fileID != "" && blobID != "" {
+			if mm := c.one(`select duration_ms "durationMs" from media_metadata where version_id=$1 and file_id=$2 and blob_id=$3`, verID, fileID, blobID); mm != nil {
+				posterDurationMs = mm.n("durationMs")
+			}
+		}
+		if seekSec := videoPosterSeekSeconds(posterDurationMs); seekSec > 0 {
+			hash = digest(f.s("hash") + "poster10:" + fmt.Sprintf("%.6f", seekSec) + ":" + path.Ext(f.s("name")))
+		}
 	}
 	baseName := hash + extension
 	releaseUse := acquireDerivativeUse(baseName)
@@ -1724,12 +1734,6 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 					convertAudioCover(mon.ctx, inPath, tmp, streamIdx)
 				})
 			} else if mode == "poster" {
-				var durationMs int64
-				if verID, fileID, blobID := f.s("versionId"), f.s("id"), f.s("blob"); verID != "" && fileID != "" && blobID != "" {
-					if mm := c.one(`select duration_ms "durationMs" from media_metadata where version_id=$1 and file_id=$2 and blob_id=$3`, verID, fileID, blobID); mm != nil {
-						durationMs = mm.n("durationMs")
-					}
-				}
 				inPath, cleanSrc := c.materialize(f)
 				defer cleanSrc()
 				stagedSrc := ""
@@ -1738,7 +1742,7 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 				}
 				mon := startTempBudgetMonitor(ctx, dir, work, stagedSrc, []string{tmp}, lim.tmp, effectiveOutputLimit(lim, bucket))
 				runMonitored(mon, "预览输出超出预览缓存上限", func() {
-					convertVideoPoster(mon.ctx, inPath, tmp, durationMs)
+					convertVideoPoster(mon.ctx, inPath, tmp, posterDurationMs)
 				})
 			} else {
 				inPath, cleanSrc := c.materialize(f)

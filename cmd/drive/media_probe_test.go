@@ -863,25 +863,57 @@ func TestVideoPosterThumbnailAtTenPercentAndFallback(t *testing.T) {
 		return c.R, c.G, c.B, bnd.Dx(), bnd.Dy()
 	}
 
-	// 2. Standard 10s video with known media_metadata.duration_ms -> 10% frame (BLUE 320x240, ignoring GREEN cover).
+	// 2. Same file & same version: BEFORE media_metadata probe -> missing duration MUST NOT run ffprobe and falls
+	// back to frame 0 (RED 320x240, ignoring GREEN cover). AFTER probe populates duration_ms -> next request on the
+	// EXACT SAME file/version (no rename, no cache clear) produces the 10% frame (BLUE 320x240) with a new ETag
+	// while leaving the old cached fallback file intact for existing LRU eviction.
 	upNode := uploadVid("tenpct.mp4", rawVideo)
+	if d.one("select version_id from media_metadata where file_id=$1", upNode.s("id")) != nil {
+		t.Fatal("tenpct.mp4 must have no media_metadata row before probe runs")
+	}
+	preThumbRec := callDrive("GET", "/api/v1/files/"+upNode.s("id")+"/thumbnail", cookieA, nil, nil)
+	if preThumbRec.Code != 200 {
+		t.Fatalf("GET /thumbnail unprobed tenpct.mp4 expected 200, got %d %s", preThumbRec.Code, preThumbRec.Body.String())
+	}
+	if hct := preThumbRec.Header().Get("Content-Type"); hct != "image/jpeg" {
+		t.Fatalf("GET /thumbnail unprobed tenpct.mp4 expected image/jpeg, got %q", hct)
+	}
+	ur, ug, ub, uw, uh := centerRGB(preThumbRec.Body.Bytes())
+	if uw != 320 || uh != 240 {
+		t.Fatalf("unprobed missing-duration fallback expected 320x240 (not square attached_pic), got %dx%d rgb=(%d,%d,%d)", uw, uh, ur, ug, ub)
+	}
+	if !(int(ur) > int(ub)+60 && int(ur) > int(ug)+60) {
+		t.Fatalf("unprobed missing-duration fallback must NOT probe duration (got non-RED frame): rgb=(%d,%d,%d)", ur, ug, ub)
+	}
+	etagBefore := preThumbRec.Header().Get("ETag")
+	oldPosterPath := filepath.Join(derivatives(), strings.Trim(etagBefore, `"`)+".jpg")
+	if etagBefore == "" || !exists(oldPosterPath) {
+		t.Fatalf("expected cached fallback poster at %s (etag=%q)", oldPosterPath, etagBefore)
+	}
+
 	mediaProbeRunner = probeMediaBackground
 	if !runOneMediaProbeJob(d) {
 		t.Fatal("expected runOneMediaProbeJob to probe tenpct.mp4")
 	}
 	thumbRec := callDrive("GET", "/api/v1/files/"+upNode.s("id")+"/thumbnail", cookieA, nil, nil)
 	if thumbRec.Code != 200 {
-		t.Fatalf("GET /thumbnail tenpct.mp4 expected 200, got %d %s", thumbRec.Code, thumbRec.Body.String())
+		t.Fatalf("GET /thumbnail probed tenpct.mp4 expected 200, got %d %s", thumbRec.Code, thumbRec.Body.String())
 	}
 	if hct := thumbRec.Header().Get("Content-Type"); hct != "image/jpeg" {
-		t.Fatalf("GET /thumbnail tenpct.mp4 expected image/jpeg, got %q", hct)
+		t.Fatalf("GET /thumbnail probed tenpct.mp4 expected image/jpeg, got %q", hct)
+	}
+	if etagAfter := thumbRec.Header().Get("ETag"); etagAfter == "" || etagAfter == etagBefore {
+		t.Fatalf("probed 10%% poster expected distinct ETag from fallback: before=%q after=%q", etagBefore, etagAfter)
+	}
+	if !exists(oldPosterPath) {
+		t.Fatalf("probed 10%% poster must not delete prior cached file %s", oldPosterPath)
 	}
 	r, g, b, w, h := centerRGB(thumbRec.Body.Bytes())
 	if w != 320 || h != 240 {
 		t.Fatalf("10%% video poster expected 320x240 (4:3 video, not square attached_pic), got %dx%d rgb=(%d,%d,%d)", w, h, r, g, b)
 	}
 	if !(int(b) > int(r)+60 && int(b) > int(g)+60) {
-		t.Fatalf("10%% video poster expected BLUE frame at 1.0s (not frame-0 RED or cover GREEN), got rgb=(%d,%d,%d)", r, g, b)
+		t.Fatalf("10%% video poster after probe expected BLUE frame at 1.0s (not stale cached RED or cover GREEN), got rgb=(%d,%d,%d)", r, g, b)
 	}
 
 	// 3. Sub-1s video (~800ms) with known media_metadata.duration_ms -> still seeks to 10% (~0.08s BLUE, not RED or GREEN).
@@ -908,29 +940,7 @@ func TestVideoPosterThumbnailAtTenPercentAndFallback(t *testing.T) {
 		t.Fatalf("sub-1s video poster expected BLUE frame at 10%% (~0.08s, not frame-0 RED or cover GREEN), got rgb=(%d,%d,%d)", sr, sg, sb)
 	}
 
-	// 4. Product HTTP path WITHOUT media_metadata (missing known duration): must NOT run ffprobe to discover 10s
-	// duration; falls back directly to frame 0 (RED 320x240) while still ignoring GREEN attached_pic.
-	// Uses distinct .mov extension so derivative cache key is independent of tenpct.mp4.
-	upUnprobed := uploadVid("unprobed.mov", rawVideo)
-	if d.one("select version_id from media_metadata where file_id=$1", upUnprobed.s("id")) != nil {
-		t.Fatal("unprobed.mov must have no media_metadata row before thumbnail request")
-	}
-	unprobedThumbRec := callDrive("GET", "/api/v1/files/"+upUnprobed.s("id")+"/thumbnail", cookieA, nil, nil)
-	if unprobedThumbRec.Code != 200 {
-		t.Fatalf("GET /thumbnail unprobed.mov expected 200, got %d %s", unprobedThumbRec.Code, unprobedThumbRec.Body.String())
-	}
-	if hct := unprobedThumbRec.Header().Get("Content-Type"); hct != "image/jpeg" {
-		t.Fatalf("GET /thumbnail unprobed.mov expected image/jpeg, got %q", hct)
-	}
-	ur, ug, ub, uw, uh := centerRGB(unprobedThumbRec.Body.Bytes())
-	if uw != 320 || uh != 240 {
-		t.Fatalf("unprobed missing-duration fallback expected 320x240 (not square attached_pic), got %dx%d rgb=(%d,%d,%d)", uw, uh, ur, ug, ub)
-	}
-	if !(int(ur) > int(ub)+60 && int(ur) > int(ug)+60) {
-		t.Fatalf("unprobed missing-duration fallback must NOT probe duration (got non-RED frame): rgb=(%d,%d,%d)", ur, ug, ub)
-	}
-
-	// 5. Fallback when seek target is unseekable / past EOF still succeeds with real video frame (not GREEN cover).
+	// 4. Fallback when seek target is unseekable / past EOF still succeeds with real video frame (not GREEN cover).
 	pastEOFPath := filepath.Join(tmpDir, "fallback-past-eof.jpg")
 	convertVideoPoster(ctx, videoPath, pastEOFPath, 9999999)
 	peBytes, err := os.ReadFile(pastEOFPath)
