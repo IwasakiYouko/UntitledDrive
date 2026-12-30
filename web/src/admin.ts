@@ -1610,10 +1610,23 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  }
  let providersPanel:ReturnType<typeof import('./providers_admin').providersCatalogPanel>|null=null
  let markFormDirtyRef:(()=>void)|null=null
+ let suppressProvidersUnloadRef:(()=>void)|null=null
  if(key==='providers'){
   const [authMod,provMod]=await Promise.all([lazyChunk(()=>import('./auth')),lazyChunk(()=>import('./providers_admin'))])
   if(signal?.aborted)return []
-  providersPanel=provMod.providersCatalogPanel(res,()=>providersToggleEl?providersToggleEl.checked:values.enabled===true,authMod,opsMod,()=>markFormDirtyRef?.(),signal)
+  providersPanel=provMod.providersCatalogPanel(
+   res,
+   ()=>providersToggleEl?providersToggleEl.checked:values.enabled===true,
+   authMod,
+   opsMod,
+   ()=>markFormDirtyRef?.(),
+   signal,
+   {
+    setMasterEnabled:(val:boolean)=>{if(providersToggleEl)providersToggleEl.checked=val},
+    suppressBeforeUnloadForNav:()=>suppressProvidersUnloadRef?.(),
+    isDirty:()=>formDirty
+   }
+  )
   topNotices.push(providersPanel.infoCard,providersPanel.previewCard)
   controls.push(providersPanel.editorBox)
  }
@@ -1748,6 +1761,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
   }
  }
  formDirty=false;syncUnsavedBeforeUnload()
+ providersPanel?.clearSavedDraft()
  pendingSectionFocus=key
  await refresh()
  onSaved?.()
@@ -1758,6 +1772,8 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  if(key!=='site'){
   const markFormDirty=()=>{formRev++;formDirty=true;syncUnsavedBeforeUnload()}
   markFormDirtyRef=markFormDirty
+  suppressProvidersUnloadRef=()=>{formDirty=false;syncUnsavedBeforeUnload()}
+  if(key==='providers'&&providersPanel?.restoredDraft)markFormDirty()
   f.addEventListener('input',markFormDirty)
   f.addEventListener('change',markFormDirty)
   f.addEventListener('compositionend',markFormDirty)

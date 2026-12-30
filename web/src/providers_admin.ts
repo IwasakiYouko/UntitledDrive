@@ -1,6 +1,53 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {id,post,type Data} from './api'
-import {btn,card,copyStrict,date,div,fail,field,h,hint,row,t,title,toast} from './ui'
+import {api,id,type Data} from './api'
+import {btn,card,copyStrict,date,div,fail,field,h,hint,message,row,state,t,title,toast} from './ui'
+
+const PROVIDERS_DRAFT_KEY='drive.admin.providersTestDraft'
+const PROVIDERS_DRAFT_TTL_MS=15*60*1000
+
+interface SavedProviderItemDraft{
+ enabled:boolean
+ displayName:string
+ order:number
+ region:'domestic'|'international'|'all'
+ allowRegister:boolean
+ emailDomainsText:string
+}
+interface SavedProviderTestDraft{
+ uid:string
+ savedAt:number
+ pendingPid:string
+ baselinePassed:boolean
+ baselineTestedAt:string
+ hasEdits:boolean
+ masterEnabled:boolean
+ revokeSessions:boolean
+ items:Record<string,SavedProviderItemDraft>
+}
+
+function clearStoredDraft(){
+ try{sessionStorage.removeItem(PROVIDERS_DRAFT_KEY)}catch{}
+}
+function consumeStoredDraft(curUid:string):SavedProviderTestDraft|null{
+ try{
+  const raw=sessionStorage.getItem(PROVIDERS_DRAFT_KEY)
+  sessionStorage.removeItem(PROVIDERS_DRAFT_KEY)
+  if(!raw)return null
+  const parsed=JSON.parse(raw)
+  if(!parsed||typeof parsed!=='object')return null
+  if(typeof parsed.uid!=='string'||!curUid||parsed.uid!==curUid)return null
+  if(typeof parsed.savedAt!=='number'||!Number.isFinite(parsed.savedAt)||Date.now()-parsed.savedAt>PROVIDERS_DRAFT_TTL_MS||Date.now()-parsed.savedAt<-60000)return null
+  if(typeof parsed.pendingPid!=='string'||!parsed.pendingPid)return null
+  if(!parsed.items||typeof parsed.items!=='object'||Array.isArray(parsed.items))return null
+  return parsed as SavedProviderTestDraft
+ }catch{
+  clearStoredDraft()
+  return null
+ }
+}
+function saveStoredDraft(snap:SavedProviderTestDraft){
+ try{sessionStorage.setItem(PROVIDERS_DRAFT_KEY,JSON.stringify(snap))}catch{}
+}
 
 export function providersCatalogPanel(
  res:Data,
@@ -8,7 +55,12 @@ export function providersCatalogPanel(
  authMod:{providerName:(k:string,fallback?:string)=>string;renderProviderButtons:(providers:Data[],opts?:{preview?:boolean;onPick?:(providerId:string)=>unknown;divider?:string;action?:'login'|'register'|'invite';inWeChat?:boolean;signal?:AbortSignal})=>HTMLElement|null},
  opsMod:{parseEmailDomainsText:(raw:string)=>string[];normalizeEmailDomain:(raw:string)=>string|null;maxEmailDomainWhitelistEntries:number},
  onDraftChange:()=>void,
- signal?:AbortSignal
+ signal?:AbortSignal,
+ hooks?:{
+  setMasterEnabled?:(enabled:boolean)=>void
+  suppressBeforeUnloadForNav?:()=>void
+  isDirty?:()=>boolean
+ }
 ){
  const hasCatalog=Array.isArray(res.providerCatalog)
  const rawItems:Data[]=hasCatalog?res.providerCatalog:[]
@@ -48,6 +100,7 @@ export function providersCatalogPanel(
    emailDomainsText:Array.isArray(p.emailDomains)?(p.emailDomains as unknown[]).map(String).join('\n'):''
   }
  })
+
  const groups:Array<{key:string; title:string}>=[
   {key:'generic',title:'通用 OAuth2 / OIDC|Generic OAuth2 / OIDC|汎用 OAuth2 / OIDC'},
   {key:'international',title:'境外提供方（Google / Microsoft / GitHub / Apple，服务端回环配置）|International providers (Google / Microsoft / GitHub / Apple, server loopback)|国外プロバイダー（Google・Microsoft・GitHub・Apple、サーバー設定）'},
@@ -73,16 +126,54 @@ export function providersCatalogPanel(
  const testedParam=(()=>{
   try{
    const hq=location.hash.includes('?')?location.hash.slice(location.hash.indexOf('?')+1):''
-   return new URLSearchParams(hq||location.search).get('tested')||''
+   const val=new URLSearchParams(hq||location.search).get('tested')||''
+   if(val&&location.hash.startsWith('#/admin/providers?')){
+    history.replaceState(null,'','/#/admin/providers')
+   }
+   return val.trim()
   }catch{return ''}
  })()
+
+ const curUid=state.user?.id||''
+ const restoredSnap=hasCatalog?consumeStoredDraft(curUid):null
+ let restoredDraft=false
+ let localDirty=false
+ const markLocalDirty=()=>{
+  localDirty=true
+  onDraftChange()
+ }
 
  const listHost=div()
  const previewHost=div()
  const revokeSessionsEl=h('input')
  revokeSessionsEl.type='checkbox'
  revokeSessionsEl.checked=true
+ revokeSessionsEl.addEventListener('change',()=>markLocalDirty())
  const revokeRow=field('停用已启用渠道时同时注销通过该渠道登录的会话|Sign out existing sessions when disabling an individual provider|個別プロバイダー無効化時に該当セッションも終了する',revokeSessionsEl)
+
+ if(restoredSnap&&restoredSnap.hasEdits){
+  if(typeof restoredSnap.masterEnabled==='boolean'){
+   hooks?.setMasterEnabled?.(restoredSnap.masterEnabled)
+  }
+  if(typeof restoredSnap.revokeSessions==='boolean'){
+   revokeSessionsEl.checked=restoredSnap.revokeSessions
+  }
+  for(const d of drafts){
+   const savedItem=restoredSnap.items[d.id]
+   if(!savedItem||typeof savedItem!=='object')continue
+   if(typeof savedItem.displayName==='string')d.displayName=savedItem.displayName
+   if(typeof savedItem.order==='number'&&Number.isSafeInteger(savedItem.order)&&savedItem.order>=0&&savedItem.order<=999)d.order=savedItem.order
+   if(savedItem.region==='domestic'||savedItem.region==='international'||savedItem.region==='all')d.region=savedItem.region
+   if(typeof savedItem.allowRegister==='boolean')d.allowRegister=savedItem.allowRegister
+   if(typeof savedItem.emailDomainsText==='string'&&d.supportsEmailDomains)d.emailDomainsText=savedItem.emailDomainsText
+   // Never let client draft enable a provider the server does not allow (configured + testPassed, or already server-enabled).
+   if(typeof savedItem.enabled==='boolean'){
+    d.enabled=savedItem.enabled?(d.configured&&(d.testPassed||d.enabled)):false
+   }
+  }
+  restoredDraft=true
+  localDirty=true
+ }
 
  let envMode:'desktop'|'mobile'|'wechat_in'='desktop'
  const envBtns:Record<'desktop'|'mobile'|'wechat_in',HTMLButtonElement>={
@@ -147,18 +238,200 @@ export function providersCatalogPanel(
   return h('span','stateTag warn poolTag','○ '+t('已配置未测试|Configured (untested)|設定済み・未テスト'))
  }
 
- const cardStatusRefs=new Map<string,HTMLElement>()
+ const buildTestResultBox=(d:ProviderDraft):HTMLElement|null=>{
+  if(!d.testPassed||!d.lastTestPreview)return null
+  const lp=d.lastTestPreview
+  const parts:string[]=[
+   `${t('映射标识前缀|Mapped ID prefix|IDプレフィックス')}：${String(lp.subjectPreview||'—')}`,
+   lp.nickname?`${t('昵称|Nickname|ニックネーム')}：${String(lp.nickname)}`:'',
+   lp.emailMasked?`${t('邮箱|Email|メール')}：${String(lp.emailMasked)}（${t(lp.emailVerified?'已验证|verified|確認済み':'未验证|unverified|未確認')}）`:'',
+   lp.tenantId?`${t('租户 ID|Tenant ID|テナントID')}：${String(lp.tenantId)}`:''
+  ].filter(Boolean)
+  return h('div','siteReadOnlyBox stack',
+   h('small','',`${t('✓ 已通过保存前测试登录（未创建会话）|✓ Pre-save test sign-in passed (no session created)|✓ 保存前テストログイン合格（セッション未作成）')}${d.testedAt?' · '+date(d.testedAt):''}`),
+   h('small','muted wrap',parts.join(' · '))
+  )
+ }
+ const buildTestGateHint=(d:ProviderDraft):HTMLElement|null=>{
+  if(!d.configured||d.testPassed)return null
+  return hint('须先通过「测试登录」验证服务端回环配置，才可开启该渠道的独立开关（IDP-01.1）。|Pass Test sign-in first before enabling this provider (IDP-01.1).|有効化するには先にテストログインを完了してください（IDP-01.1）。')
+ }
+
+ type CardLiveRefs={
+  stWrap:HTMLElement
+  enEl:HTMLInputElement
+  testBtn:HTMLButtonElement
+  gateHost:HTMLElement
+  resultHost:HTMLElement
+ }
+ const cardRefs=new Map<string,CardLiveRefs>()
+ const syncCardServerView=(d:ProviderDraft)=>{
+  const ref=cardRefs.get(d.id)
+  if(!ref)return
+  ref.stWrap.replaceChildren(statusBadgeFor(d))
+  ref.enEl.checked=d.enabled
+  ref.enEl.disabled=!d.configured||(!d.testPassed&&!d.enabled)
+  if(testingPid!==d.id)ref.testBtn.disabled=!d.configured
+  ref.testBtn.textContent=t(d.testPassed?'重新测试登录|Re-run test sign-in|再テスト':'测试登录（保存前必填）|Test sign-in (required to enable)|テストログイン（有効化前に必須）')
+  const gate=buildTestGateHint(d)
+  ref.gateHost.replaceChildren(...(gate?[gate]:[]))
+  const rbox=buildTestResultBox(d)
+  ref.resultHost.replaceChildren(...(rbox?[rbox]:[]))
+ }
  const syncBadges=()=>{
-  for(const d of drafts){
-   const host=cardStatusRefs.get(d.id)
-   if(host)host.replaceChildren(statusBadgeFor(d))
-  }
+  for(const d of drafts)syncCardServerView(d)
   renderPreview()
  }
 
+ const testStatusBox=div()
+ testStatusBox.setAttribute('role','status')
+ testStatusBox.setAttribute('aria-live','polite')
+ const showTestNotice=(msg:string,kind:'info'|'warn'='info')=>{
+  if(!msg){testStatusBox.replaceChildren();return}
+  const el=h('p',kind==='warn'?'error wrap':'envNotice wrap',msg)
+  testStatusBox.replaceChildren(el)
+ }
+
+ const labelOf=(pid:string)=>{
+  const d=drafts.find(x=>x.id===pid)
+  return `${authMod.providerName(pid,d?.name)}（${pid}）`
+ }
+
+ const pendingTests=new Map<string,{startedAt:number;baselinePassed:boolean;baselineTestedAt:string}>()
  let testingPid=''
+ let startCtrl:AbortController|null=null
+ let syncCtrl:AbortController|null=null
+ let syncSeq=0
+ let syncInFlight=false
+ let lastAutoSyncAt=0
+ let navigatingForTest=false
+
+ const syncTestBtn:HTMLButtonElement=btn(
+  '同步测试结果（保留当前草稿）|Sync test status (keep draft)|テスト結果を同期（下書き保持）',
+  ()=>void syncServerTestResults(true),
+  'outline'
+ )
+
+ const syncServerTestResults=async(manual:boolean):Promise<void>=>{
+  if(signal?.aborted||!hasCatalog)return
+  if(!manual&&pendingTests.size===0)return
+  syncCtrl?.abort()
+  const ctrl=new AbortController()
+  syncCtrl=ctrl
+  const mySeq=++syncSeq
+  syncInFlight=true
+  syncTestBtn.disabled=true
+  try{
+   const fresh=await api('/admin/settings/providers','GET',undefined,ctrl.signal)
+   if(signal?.aborted||ctrl.signal.aborted||mySeq!==syncSeq)return
+   if(!fresh||typeof fresh!=='object'||!Array.isArray(fresh.providerCatalog)){
+    if(manual)toast(t('同步测试状态失败：服务端返回格式异常，当前草稿已保留。|Failed to sync test status: invalid response; your draft is preserved.|テスト状態の同期に失敗しました（応答不正）。下書きは保持されています。'),true)
+    return
+   }
+   if(typeof fresh.publicRegistration==='boolean')res.publicRegistration=fresh.publicRegistration
+   if(typeof fresh.oauthAutoRegister==='boolean')res.oauthAutoRegister=fresh.oauthAutoRegister
+   const byId=new Map<string,Data>()
+   for(const item of fresh.providerCatalog as Data[]){
+    if(item&&typeof item==='object'&&typeof item.id==='string')byId.set(item.id,item)
+   }
+   for(const d of drafts){
+    const s=byId.get(d.id)
+    if(!s)continue
+    d.configured=s.configured===true
+    d.testPassed=s.testPassed===true
+    d.testedAt=String(s.testedAt||'')
+    d.lastTestPreview=s.lastTestPreview&&typeof s.lastTestPreview==='object'?(s.lastTestPreview as Data):null
+    if(typeof s.wechatUnionConfigured==='boolean')d.wechatUnionConfigured=s.wechatUnionConfigured
+    if(!d.configured)d.enabled=false
+    syncCardServerView(d)
+   }
+   renderPreview()
+
+   const passedPids:string[]=[]
+   const unconfirmedPids:string[]=[]
+   for(const [pid,base] of Array.from(pendingTests.entries())){
+    const d=drafts.find(x=>x.id===pid)
+    const newlyPassed=Boolean(d&&d.configured&&d.testPassed&&(!base.baselinePassed||d.testedAt!==base.baselineTestedAt))
+    if(newlyPassed){
+     passedPids.push(pid)
+     pendingTests.delete(pid)
+    }else{
+     unconfirmedPids.push(pid)
+    }
+   }
+   if(passedPids.length){
+    const passedStr=passedPids.map(labelOf).join('、')
+    const tail=unconfirmedPids.length
+     ?` ${t('尚未确认新结果的渠道：|Still unconfirmed: |未確認のチャネル：')}${unconfirmedPids.map(labelOf).join('、')}。`
+     :''
+    showTestNotice(`${t('✓ 已从服务端确认测试登录通过（未创建登录会话）：|✓ Confirmed test sign-in passed on server (no session created): |✓ サーバーでテストログイン合格を確認しました（セッション未作成）：')}${passedStr}。${t('当前未保存草稿已保留，现可勾选对应渠道的「独立启用」并点击保存。|Your unsaved edits are preserved; you can now enable the verified provider(s) below and click Save.|未保存の編集は保持されています。下で対象チャネルを有効化して保存できます。')}${tail}`)
+   }else if(unconfirmedPids.length){
+    const pendStr=unconfirmedPids.map(labelOf).join('、')
+    showTestNotice(`${t('已向服务端核实：尚未检测到新的测试登录通过记录（可能已取消、失败或仍在另一标签页进行）：|Checked with server: no new passing test sign-in recorded yet (may have been cancelled, failed, or still in progress): |サーバーを確認しましたが新しいテスト合格記録はまだありません（中止・失敗・進行中の可能性）：')}${pendStr}。${t('未更改启用状态，当前未保存草稿已保留。|Enabled states are unchanged and your unsaved draft is preserved.|有効状態は変更しておらず、未保存の下書きは保持されています。')}`)
+   }else if(manual){
+    showTestNotice(t('已从服务端同步各渠道测试状态，当前未保存草稿已保留。|Synced provider test status from server; unsaved edits preserved.|サーバーからテスト状態を同期しました（未保存の編集は保持）。'))
+   }
+  }catch(e){
+   if(signal?.aborted||ctrl.signal.aborted||mySeq!==syncSeq)return
+   showTestNotice(`${t('无法同步测试状态（当前草稿已保留，结果以服务端为准）：|Unable to sync test status (draft preserved; server state is authoritative): |テスト状態を同期できません（下書きは保持・サーバー結果が正）：')}${message(e)}`,'warn')
+  }finally{
+   if(syncCtrl===ctrl)syncCtrl=null
+   syncInFlight=false
+   if(syncTestBtn.isConnected){
+    syncTestBtn.disabled=false
+    if(manual&&!signal?.aborted&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body)){
+     syncTestBtn.focus({preventScroll:true})
+    }
+   }
+  }
+ }
+
+ const onWindowReturn=()=>{
+  if(signal?.aborted||pendingTests.size===0||syncInFlight)return
+  if(document.visibilityState==='hidden')return
+  const now=Date.now()
+  if(now-lastAutoSyncAt<800)return
+  lastAutoSyncAt=now
+  void syncServerTestResults(false)
+ }
+ window.addEventListener('focus',onWindowReturn)
+ document.addEventListener('visibilitychange',onWindowReturn)
+ signal?.addEventListener('abort',()=>{
+  window.removeEventListener('focus',onWindowReturn)
+  document.removeEventListener('visibilitychange',onWindowReturn)
+  startCtrl?.abort();startCtrl=null
+  syncCtrl?.abort();syncCtrl=null
+  pendingTests.clear()
+  if(!navigatingForTest)clearStoredDraft()
+ },{once:true})
+
+ const buildDraftSnapshot=(pendingPid:string,baselinePassed:boolean,baselineTestedAt:string):SavedProviderTestDraft=>{
+  const items:Record<string,SavedProviderItemDraft>={}
+  for(const d of drafts){
+   items[d.id]={
+    enabled:d.enabled,
+    displayName:d.displayName,
+    order:d.order,
+    region:d.region,
+    allowRegister:d.allowRegister,
+    emailDomainsText:d.emailDomainsText
+   }
+  }
+  return {
+   uid:curUid,
+   savedAt:Date.now(),
+   pendingPid,
+   baselinePassed,
+   baselineTestedAt,
+   hasEdits:localDirty||Boolean(hooks?.isDirty?.()),
+   masterEnabled:enabledGetter(),
+   revokeSessions:revokeSessionsEl.checked,
+   items
+  }
+ }
+
  const renderCards=(focusTarget?:{pid:string;role:'up'|'down'})=>{
-  cardStatusRefs.clear()
+  cardRefs.clear()
   if(!hasCatalog){
    const miss=h('p','envNotice wrap',t('? 快捷登录渠道清单数据缺失（状态未知），请刷新重试。|? Third-party provider catalog is missing (status unknown); refresh to retry.|? 外部ログインチャネル一覧が欠落しています（状態不明）。更新して再試行してください。'))
    miss.role='alert'
@@ -176,7 +449,7 @@ export function providersCatalogPanel(
     ordered.forEach((item,i)=>{item.order=(i+1)*10})
    }
    const tmp=a.order;a.order=b.order;b.order=tmp
-   onDraftChange()
+   markLocalDirty()
    renderCards({pid,role:dir<0?'up':'down'})
   }
   const groupCards:HTMLElement[]=[]
@@ -189,7 +462,6 @@ export function providersCatalogPanel(
      const pid=d.id
      const provDisplay=authMod.providerName(pid,d.name)
      const stWrap=h('span','',statusBadgeFor(d))
-     cardStatusRefs.set(pid,stWrap)
      const verBadge=h('span','stateTag warn poolTag','! '+t('真机验证：未验证|Real-device test: Unverified|実機検証：未検証'))
      const envSummary=d.environments.length?d.environments.map(e=>t(envLabels[e]||e)).join(' / '):t('未知|Unknown|不明')
 
@@ -205,7 +477,7 @@ export function providersCatalogPanel(
        return
       }
       d.enabled=enEl.checked
-      onDraftChange()
+      markLocalDirty()
       syncBadges()
      })
 
@@ -217,7 +489,7 @@ export function providersCatalogPanel(
      dispEl.autocomplete='off'
      dispEl.addEventListener('input',()=>{
       d.displayName=dispEl.value
-      onDraftChange()
+      markLocalDirty()
       renderPreview()
      })
 
@@ -231,7 +503,7 @@ export function providersCatalogPanel(
       const raw=ordEl.value.trim()
       const n=raw===''?NaN:Number(raw)
       d.order=n
-      onDraftChange()
+      markLocalDirty()
       if(Number.isSafeInteger(n)&&n>=0&&n<=999)renderPreview()
      })
 
@@ -251,7 +523,7 @@ export function providersCatalogPanel(
      }
      regSel.addEventListener('change',()=>{
       const v=regSel.value
-      if(v==='domestic'||v==='international'||v==='all'){d.region=v;onDraftChange()}
+      if(v==='domestic'||v==='international'||v==='all'){d.region=v;markLocalDirty()}
      })
 
      const allowRegEl=h('input')
@@ -259,7 +531,7 @@ export function providersCatalogPanel(
      allowRegEl.checked=d.allowRegister
      allowRegEl.addEventListener('change',()=>{
       d.allowRegister=allowRegEl.checked
-      onDraftChange()
+      markLocalDirty()
       renderPreview()
      })
 
@@ -272,7 +544,7 @@ export function providersCatalogPanel(
       domEl.setAttribute('autocapitalize','off')
       domEl.placeholder=t('留空不限；每行一个已验证邮箱域名（如 example.com）|Leave blank for any; one verified email domain per line|空欄は制限なし（1行1ドメイン）')
       domEl.value=d.emailDomainsText
-      domEl.addEventListener('input',()=>{d.emailDomainsText=domEl.value;onDraftChange()})
+      domEl.addEventListener('input',()=>{d.emailDomainsText=domEl.value;markLocalDirty()})
       domBox=field('允许的已验证邮箱域名白名单（可选）|Allowed verified email domains (optional)|許可する確認済みメールドメイン（任意）',domEl)
      }
 
@@ -282,21 +554,40 @@ export function providersCatalogPanel(
        if(signal?.aborted||!d.configured||testingPid)return
        testingPid=pid
        testBtn.disabled=true
+       startCtrl?.abort()
+       const ctrl=new AbortController()
+       startCtrl=ctrl
        try{
-        const resStart=await post('/admin/providers/'+id(pid)+'/test/start',{})
-        if(signal?.aborted)return
+        const resStart=await api('/admin/providers/'+id(pid)+'/test/start','POST',{},ctrl.signal)
+        if(signal?.aborted||ctrl.signal.aborted)return
         const target=new URL(String(resStart?.url||''))
         if(target.protocol!=='https:'&&!(target.protocol==='http:'&&target.hostname==='127.0.0.1')){
          throw Error(t('测试登录地址不可用|Invalid test sign-in URL|テストログインURLが無効です'))
         }
+        const basePassed=d.testPassed
+        const baseTestedAt=d.testedAt
         const pop=window.open(target.href,'_blank')
-        if(!pop)location.assign(target.href)
-        else toast(t('已在新窗口打开测试登录；完成后返回本页刷新即可勾选启用。|Opened test sign-in in a new tab; return and refresh this page once completed.|新しいタブでテストログインを開きました。完了後に本画面を更新してください。'))
+        if(!pop){
+         if(curUid)saveStoredDraft(buildDraftSnapshot(pid,basePassed,baseTestedAt))
+         navigatingForTest=true
+         hooks?.suppressBeforeUnloadForNav?.()
+         location.assign(target.href)
+         return
+        }
+        pendingTests.set(pid,{startedAt:Date.now(),baselinePassed:basePassed,baselineTestedAt:baseTestedAt})
+        showTestNotice(`${t('已在新窗口打开测试登录：|Opened test sign-in in a new tab for: |新しいタブでテストログインを開きました：')}${labelOf(pid)}。${t('完成或取消后返回本页会自动核实服务端结果（也可点击下方「同步测试结果」），当前未保存的草稿不会丢失。|Return here after completing or cancelling to sync the server result automatically (or click Sync test status below) without losing your unsaved edits.|完了または中止後に本画面へ戻るとサーバー結果を自動確認します（下の同期ボタンも可）。未保存の編集は失われません。')}`)
        }catch(e){
+        if(signal?.aborted||ctrl.signal.aborted)return
         fail(e)
        }finally{
+        if(startCtrl===ctrl)startCtrl=null
         testingPid=''
-        if(testBtn.isConnected)testBtn.disabled=!d.configured
+        if(testBtn.isConnected){
+         testBtn.disabled=!d.configured
+         if(!navigatingForTest&&!signal?.aborted&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body)){
+          testBtn.focus({preventScroll:true})
+         }
+        }
        }
       },
       'outline'
@@ -304,20 +595,15 @@ export function providersCatalogPanel(
      testBtn.disabled=!d.configured
      testBtn.setAttribute('aria-label',`${t('测试登录|Test sign-in|テストログイン')}：${provDisplay}`)
 
-     let testResultBox:HTMLElement|null=null
-     if(d.testPassed&&d.lastTestPreview){
-      const lp=d.lastTestPreview
-      const parts:string[]=[
-       `${t('映射标识前缀|Mapped ID prefix|IDプレフィックス')}：${String(lp.subjectPreview||'—')}`,
-       lp.nickname?`${t('昵称|Nickname|ニックネーム')}：${String(lp.nickname)}`:'',
-       lp.emailMasked?`${t('邮箱|Email|メール')}：${String(lp.emailMasked)}（${t(lp.emailVerified?'已验证|verified|確認済み':'未验证|unverified|未確認')}）`:'',
-       lp.tenantId?`${t('租户 ID|Tenant ID|テナントID')}：${String(lp.tenantId)}`:''
-      ].filter(Boolean)
-      testResultBox=h('div','siteReadOnlyBox stack',
-       h('small','',`${t('✓ 已通过保存前测试登录（未创建会话）|✓ Pre-save test sign-in passed (no session created)|✓ 保存前テストログイン合格（セッション未作成）')}${d.testedAt?' · '+date(d.testedAt):''}`),
-       h('small','muted wrap',parts.join(' · '))
-      )
-     }
+     const gateHost=div()
+     const initGate=buildTestGateHint(d)
+     if(initGate)gateHost.append(initGate)
+
+     const resultHost=div()
+     const initRes=buildTestResultBox(d)
+     if(initRes)resultHost.append(initRes)
+
+     cardRefs.set(pid,{stWrap,enEl,testBtn,gateHost,resultHost})
 
      const cbCopyBtn:HTMLButtonElement=btn('复制|Copy|コピー',()=>copyStrict(location.origin+d.callbackPath,'已复制回调地址|Callback URL copied|コールバックURLをコピーしました',false,()=>{if(cbCopyBtn.isConnected)cbCopyBtn.focus({preventScroll:true})}),'outline')
      cbCopyBtn.setAttribute('aria-label',`${t('复制|Copy|コピー')}：${provDisplay} ${t('回调地址|callback URL|コールバックURL')}`)
@@ -328,9 +614,6 @@ export function providersCatalogPanel(
      )
      const warnUnion=(pid==='wechat'||pid==='wechat-in')&&d.configured&&d.wechatUnionConfigured===false
       ?h('p','envNotice wrap',t('未配置跨入口 Group（unionid 关联），微信扫码与微信内登录将被视为两个独立身份。|Cross-entry Group (unionid) is not configured; WeChat QR and WeChat in-app will map to separate identities.|Group（unionid連携）未設定のため、QRログインとWeChat内ログインは別ID扱いとなります。'))
-      :null
-     const testGateHint=d.configured&&!d.testPassed
-      ?hint('须先通过「测试登录」验证服务端回环配置，才可开启该渠道的独立开关（IDP-01.1）。|Pass Test sign-in first before enabling this provider (IDP-01.1).|有効化するには先にテストログインを完了してください（IDP-01.1）。')
       :null
 
      return h('div','providerCard stack',
@@ -350,8 +633,8 @@ export function providersCatalogPanel(
        downBtn
       ),
       domBox,
-      testGateHint,
-      testResultBox,
+      gateHost,
+      resultHost,
       warnUnion,
       cbRow
      )
@@ -368,15 +651,39 @@ export function providersCatalogPanel(
 
  renderCards()
 
- const testedBanner=testedParam
-  ?h('p','envNotice wrap',`${t('已完成快捷登录测试并已记录结果（未创建登录会话）：|Test sign-in completed and recorded (no user session created): |テストログインが完了しました（セッション未作成）：')}${authMod.providerName(testedParam)}（${testedParam}）。${t('现可在下方勾选其独立启用开关并保存。|You can now enable it below and click Save.|下で個別有効化をオンにして保存できます。')}`)
-  :null
- if(testedBanner)testedBanner.setAttribute('role','status')
+ // Evaluate server-authoritative return status (never trust ?tested= query param alone).
+ const restoredSuffix=restoredDraft
+  ?t(' 此前未保存的显示名、排序等草稿已恢复，请核对后点击保存。| Your unsaved edits (display name, order, etc.) have been restored; review and click Save.| 未保存の表示名・並び順などの編集を復元しました。確認のうえ保存してください。')
+  :''
+ if(testedParam){
+  const matched=drafts.find(d=>d.id===testedParam)
+  if(matched&&matched.configured&&matched.testPassed){
+   const sameTabUnchanged=Boolean(restoredSnap&&restoredSnap.pendingPid===testedParam&&restoredSnap.baselinePassed&&matched.testedAt===restoredSnap.baselineTestedAt)
+   if(sameTabUnchanged){
+    showTestNotice(`${t('已返回快捷登录设置：服务端仍保留此前的测试登录通过记录（未检测到更新时间戳）：|Returned to providers settings: server still holds the prior passing test record (timestamp unchanged): |設定画面へ戻りました（前回の合格記録から更新なし）：')}${labelOf(testedParam)}。${restoredSuffix}`)
+   }else{
+    showTestNotice(`${t('✓ 已从服务端确认测试登录通过（未创建登录会话）：|✓ Confirmed test sign-in passed on server (no user session created): |✓ サーバーでテストログイン合格を確認しました（セッション未作成）：')}${labelOf(testedParam)}${matched.testedAt?' · '+date(matched.testedAt):''}。${t('现可在下方勾选其「独立启用」开关并保存。|You can now enable it below and click Save.|下で個別有効化をオンにして保存できます。')}${restoredSuffix}`)
+   }
+  }else{
+   showTestNotice(`${t('! 未在服务端检测到该渠道的测试登录通过记录（可能已取消、失败、超时或配置已变更），未改变启用状态：|! No passing test sign-in record was found on the server for this provider (it may have been cancelled, failed, expired, or reconfigured); enabled state unchanged: |! サーバー上にこのチャネルのテスト合格記録がありません（中止・失敗・失効・設定変更の可能性）。有効状態は未変更です：')}${labelOf(testedParam)}。${restoredSuffix}`,'warn')
+  }
+ }else if(restoredSnap){
+  const matched=drafts.find(d=>d.id===restoredSnap.pendingPid)
+  const newlyPassed=Boolean(matched&&matched.configured&&matched.testPassed&&(!restoredSnap.baselinePassed||matched.testedAt!==restoredSnap.baselineTestedAt))
+  if(newlyPassed&&matched){
+   showTestNotice(`${t('✓ 已从服务端确认测试登录通过（未创建登录会话）：|✓ Confirmed test sign-in passed on server (no user session created): |✓ サーバーでテストログイン合格を確認しました（セッション未作成）：')}${labelOf(matched.id)}${matched.testedAt?' · '+date(matched.testedAt):''}。${t('现可在下方勾选其「独立启用」开关并保存。|You can now enable it below and click Save.|下で個別有効化をオンにして保存できます。')}${restoredSuffix}`)
+  }else{
+   showTestNotice(`${t('已返回快捷登录设置，但服务端未检测到该渠道的新测试登录通过记录（可能已取消或未完成），未改变启用状态：|Returned without a new server-confirmed test sign-in for this provider (cancelled or incomplete); enabled state unchanged: |設定画面へ戻りましたが新しいテスト合格記録はありません（中止または未完了）。有効状態は未変更です：')}${labelOf(restoredSnap.pendingPid)}。${restoredSuffix}`)
+  }
+ }
 
  return {
+  restoredDraft,
+  clearSavedDraft:clearStoredDraft,
   infoCard:card(
    title('使用说明与安全边界|Usage & security boundaries|利用案内とセキュリティ境界'),
-   testedBanner,
+   testStatusBox,
+   hasCatalog?row(syncTestBtn):null,
    hint('仅超级管理员可访问和管理此页面（现行权限按 ADR 0016 保持超级管理员独占，普通管理员只读需求 ADM-12.2 与现行门禁冲突，保留待决）。第三方快捷登录不会绕过邀请制与二次验证，管理员账号默认仅限本地密码登录。|Super administrators only (kept superadmin-only per ADR 0016; ordinary-admin read-only ADM-12.2 conflict remains pending). Third-party sign-in never bypasses invites or two-step verification, and administrators remain local-password only.|最高管理者専用です（ADR 0016 により維持・一般管理者閲覧は保留中）。招待制・二段階認証・管理者のローカル限定は維持されます。'),
    hint('密钥与网络边界：所有 Client ID、Secret、私钥与回环地址均只在服务器端（DRIVE_VENDORS / DRIVE_OAUTH_*）配置，浏览器不录入、不存储也不回显密钥；当前仅允许 127.0.0.1 本地回环地址，未放开外联且尚未完成真机验证。|Credentials & network boundary: client IDs, secrets, private keys, and endpoints are configured server-side only (DRIVE_VENDORS / DRIVE_OAUTH_*) and never entered or echoed in the browser. Only 127.0.0.1 loopback endpoints are permitted; external admission and real-device verification remain pending.|認証情報・エンドポイントはサーバー側のみで管理しブラウザには表示しません。現在は 127.0.0.1 ローカルループバック専用で外部接続・実機検証は未完了です。'),
    hint('图标与显示说明：通用 OIDC / OAuth2 入口附带中性钥匙图标；Google、Microsoft、GitHub、Apple、微信、QQ、支付宝当前统一以文字名称显示，暂未附带外部厂商商标（品牌素材授权待决）。|Icons & labels: generic OIDC/OAuth2 buttons include a neutral key icon; named vendors display text labels only without external trademarks (brand asset licensing pending).|アイコン表示：汎用 OIDC/OAuth2 のみ鍵アイコンを表示し、各社プロバイダーはブランド規約確認待ちのため文字ラベルのみで表示します。'),
