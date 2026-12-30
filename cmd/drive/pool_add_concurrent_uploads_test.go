@@ -300,6 +300,7 @@ func TestPool031ConcurrentThreeUploadsAddEnableAndCapacityDelta(t *testing.T) {
 
 	enablePatchRecs := make([]*httptest.ResponseRecorder, uploadCount)
 	var (
+		enableStart   time.Time
 		enablePoolRec *httptest.ResponseRecorder
 		afterPoolsRec *httptest.ResponseRecorder
 		afterDashRec  *httptest.ResponseRecorder
@@ -347,7 +348,7 @@ func TestPool031ConcurrentThreeUploadsAddEnableAndCapacityDelta(t *testing.T) {
 	wgEnable.Add(1)
 	go func() {
 		defer wgEnable.Done()
-		enableStart := time.Now()
+		enableStart = time.Now()
 		enablePoolRec = callDrive("PATCH", "/api/v1/admin/pools/"+hdd2ID, superCookie,
 			strings.NewReader(`{"status":"active"}`), jsonHdr)
 		if enablePoolRec.Code == 200 {
@@ -388,51 +389,97 @@ func TestPool031ConcurrentThreeUploadsAddEnableAndCapacityDelta(t *testing.T) {
 	if elapsedPools > 60*time.Second || elapsedDash > 60*time.Second {
 		t.Fatalf("POOL-03.1 capacity reflection exceeded 60s: pools=%v dashboard=%v", elapsedPools, elapsedDash)
 	}
-	t.Logf("POOL-03.1 capacity reflection elapsed (API readback under simulated separate_fs): /admin/pools=%v /admin/dashboard=%v", elapsedPools, elapsedDash)
 
-	assertEnabledSummary := func(label string, summary M) {
+	// Independently verify immediate post-enable readings against known sample/reservation constants
+	// without computing expected total from the same response's fs:101 writable field:
+	//   beforeTotal = defaultRawWritable (200 MiB) - unwrittenBeforeEnable (24576 B)
+	//   newPoolNet  = hdd2RawWritable (400 MiB)
+	//   oldProgress = k * chunkSize (4096 B), k in {1, 2, 3} because upload[0] chunk 3 committed before
+	//                 PATCH acquired advisory lock 915277 and at most all 3 chunk-3 writes committed.
+	assertImmediateEnabledSummary := func(label string, summary M) (gotTotal, oldProgressDelta, newPoolNet int64) {
 		t.Helper()
 		if jsonInt64(t, summary, "writablePools") != 2 {
 			t.Fatalf("%s expected writablePools=2, got %v", label, summary)
 		}
 		fs101 := findCapGroup(t, summary, "fs:101")
 		fs303 := findCapGroup(t, summary, "fs:303")
-		unwritten := jsonInt64(t, fs101, "unwrittenReserved")
-		if jsonInt64(t, fs101, "uploadReserved") != totalReserved {
-			t.Fatalf("%s fs:101 expected uploadReserved=%d (all 3 uploads still on default), got %v", label, totalReserved, fs101)
-		}
-		if unwritten < int64(uploadCount*chunkSize) || unwritten > unwrittenBeforeEnable || unwritten%chunkSize != 0 {
-			t.Fatalf("%s fs:101 unexpected unwrittenReserved=%d (want multiple of %d in [%d,%d])", label, unwritten, chunkSize, uploadCount*chunkSize, unwrittenBeforeEnable)
-		}
-		wantFs101Writable := defaultRawWritable - unwritten
+		gotTotal = jsonInt64(t, summary, "knownWritable")
 		gotFs101Writable := jsonInt64(t, fs101, "writable")
 		gotFs303Writable := jsonInt64(t, fs303, "writable")
-		gotTotalWritable := jsonInt64(t, summary, "knownWritable")
-		if gotFs101Writable != wantFs101Writable || gotFs303Writable != hdd2RawWritable ||
-			jsonInt64(t, fs303, "uploadReserved") != 0 || jsonInt64(t, fs303, "unwrittenReserved") != 0 {
-			t.Fatalf("%s capacityGroups mismatch: fs:101=%v fs:303=%v", label, fs101, fs303)
-		}
-		if gotTotalWritable != wantFs101Writable+hdd2RawWritable || gotTotalWritable-gotFs101Writable != hdd2RawWritable {
-			t.Fatalf("%s total knownWritable mismatch: got %d want %d (delta over fs:101=%d want %d)",
-				label, gotTotalWritable, wantFs101Writable+hdd2RawWritable, gotTotalWritable-gotFs101Writable, hdd2RawWritable)
-		}
-	}
-	assertEnabledSummary("immediate /admin/pools", M(decodeJSON(t, afterPoolsRec)["summary"].(map[string]any)))
-	assertEnabledSummary("immediate /admin/dashboard", M(decodeJSON(t, afterDashRec)["poolSummary"].(map[string]any)))
+		gotUnwritten := jsonInt64(t, fs101, "unwrittenReserved")
 
-	// Deterministic post-chunk-3 capacity check (all 3 uploads still in-flight at pos=12288, unwritten=12288 B):
+		totalDiff := gotTotal - expectedBeforeWritable
+		oldProgressDelta = totalDiff - hdd2RawWritable
+		if oldProgressDelta < chunkSize || oldProgressDelta > int64(uploadCount*chunkSize) || oldProgressDelta%chunkSize != 0 {
+			t.Fatalf("%s total diff over pre-enable (%d) minus independent newPoolNet (%d) = %d, outside allowed upload-progress steps {%d,%d,%d} (summary=%v)",
+				label, totalDiff, hdd2RawWritable, oldProgressDelta, chunkSize, 2*chunkSize, uploadCount*chunkSize, summary)
+		}
+		wantFs101Writable := expectedBeforeWritable + oldProgressDelta
+		wantUnwritten := unwrittenBeforeEnable - oldProgressDelta
+		if jsonInt64(t, fs101, "uploadReserved") != totalReserved || gotUnwritten != wantUnwritten || gotFs101Writable != wantFs101Writable {
+			t.Fatalf("%s fs:101 mismatch for independent progress delta +%d: got %v want uploadReserved=%d unwrittenReserved=%d writable=%d",
+				label, oldProgressDelta, fs101, totalReserved, wantUnwritten, wantFs101Writable)
+		}
+		if gotFs303Writable != hdd2RawWritable || jsonInt64(t, fs303, "uploadReserved") != 0 || jsonInt64(t, fs303, "unwrittenReserved") != 0 {
+			t.Fatalf("%s fs:303 mismatch: got %v want writable=%d reserved=0", label, fs303, hdd2RawWritable)
+		}
+		newPoolNet = gotFs303Writable
+		return gotTotal, oldProgressDelta, newPoolNet
+	}
+	immPoolsTotal, immPoolsProgress, immPoolsNet := assertImmediateEnabledSummary("immediate /admin/pools", M(decodeJSON(t, afterPoolsRec)["summary"].(map[string]any)))
+	immDashTotal, immDashProgress, immDashNet := assertImmediateEnabledSummary("immediate /admin/dashboard", M(decodeJSON(t, afterDashRec)["poolSummary"].(map[string]any)))
+	t.Logf("POOL-03.1 immediate readings (beforeTotal=%d): /admin/pools total=%d (oldProgress=+%d newPoolNet=+%d elapsed=%v); /admin/dashboard total=%d (oldProgress=+%d newPoolNet=+%d elapsed=%v)",
+		expectedBeforeWritable, immPoolsTotal, immPoolsProgress, immPoolsNet, elapsedPools, immDashTotal, immDashProgress, immDashNet, elapsedDash)
+
+	// Deterministic post-chunk-3 capacity decomposition on BOTH /admin/pools and /admin/dashboard
+	// (all 3 uploads independently verified in DB at pos=12288 -> exact oldProgressDelta=+12288 B,
+	// newPoolNet=+400 MiB, totalDiff=+400 MiB+12288 B; never attributes upload progress to pool expansion):
 	assertUploadRows(3 * chunkSize)
-	const unwrittenAfterChunk3 = int64(uploadCount * chunkSize) // 12288 B
-	const expectedPostChunk3Writable = defaultRawWritable + hdd2RawWritable - unwrittenAfterChunk3
+	const (
+		expectedOldProgressDelta   = int64(uploadCount * chunkSize) // +12288 B (3 uploads advanced 1 chunk)
+		unwrittenAfterChunk3       = unwrittenBeforeEnable - expectedOldProgressDelta
+		expectedSettledOldWritable = expectedBeforeWritable + expectedOldProgressDelta
+		expectedPostChunk3Writable = expectedBeforeWritable + expectedOldProgressDelta + hdd2RawWritable
+		expectedSettledTotalDiff   = expectedOldProgressDelta + hdd2RawWritable // 400 MiB + 12288 B
+	)
 	settledPoolsRec := callDrive("GET", "/api/v1/admin/pools", superCookie, nil, nil)
+	elapsedSettledPools := time.Since(enableStart)
 	if settledPoolsRec.Code != 200 {
 		t.Fatalf("GET /admin/pools settled: %d %s", settledPoolsRec.Code, settledPoolsRec.Body.String())
 	}
-	settledSummary := M(decodeJSON(t, settledPoolsRec)["summary"].(map[string]any))
-	if jsonInt64(t, settledSummary, "knownWritable") != expectedPostChunk3Writable {
-		t.Fatalf("settled in-flight knownWritable mismatch: got %d want %d (summary=%v)",
-			jsonInt64(t, settledSummary, "knownWritable"), expectedPostChunk3Writable, settledSummary)
+	settledDashRec := callDrive("GET", "/api/v1/admin/dashboard", superCookie, nil, nil)
+	elapsedSettledDash := time.Since(enableStart)
+	if settledDashRec.Code != 200 {
+		t.Fatalf("GET /admin/dashboard settled: %d %s", settledDashRec.Code, settledDashRec.Body.String())
 	}
+	if elapsedSettledPools > 60*time.Second || elapsedSettledDash > 60*time.Second {
+		t.Fatalf("POOL-03.1 settled capacity reflection exceeded 60s: pools=%v dashboard=%v", elapsedSettledPools, elapsedSettledDash)
+	}
+	assertSettledSummary := func(label string, summary M) {
+		t.Helper()
+		if jsonInt64(t, summary, "writablePools") != 2 {
+			t.Fatalf("%s expected writablePools=2, got %v", label, summary)
+		}
+		gotTotal := jsonInt64(t, summary, "knownWritable")
+		fs101 := findCapGroup(t, summary, "fs:101")
+		fs303 := findCapGroup(t, summary, "fs:303")
+		gotFs101 := jsonInt64(t, fs101, "writable")
+		gotFs303 := jsonInt64(t, fs303, "writable")
+		if jsonInt64(t, fs101, "uploadReserved") != totalReserved || jsonInt64(t, fs101, "unwrittenReserved") != unwrittenAfterChunk3 ||
+			gotFs101 != expectedSettledOldWritable || gotFs101-expectedBeforeWritable != expectedOldProgressDelta {
+			t.Fatalf("%s settled fs:101 mismatch: got %v want writable=%d (progressDelta=+%d) unwritten=%d",
+				label, fs101, expectedSettledOldWritable, expectedOldProgressDelta, unwrittenAfterChunk3)
+		}
+		if gotFs303 != hdd2RawWritable || jsonInt64(t, fs303, "uploadReserved") != 0 || jsonInt64(t, fs303, "unwrittenReserved") != 0 {
+			t.Fatalf("%s settled fs:303 mismatch: got %v want net=+%d", label, fs303, hdd2RawWritable)
+		}
+		if gotTotal != expectedPostChunk3Writable || gotTotal-expectedBeforeWritable != expectedSettledTotalDiff {
+			t.Fatalf("%s settled knownWritable mismatch: got %d want %d (totalDiff=%d want oldProgress=%d + newPoolNet=%d)",
+				label, gotTotal, expectedPostChunk3Writable, gotTotal-expectedBeforeWritable, expectedOldProgressDelta, hdd2RawWritable)
+		}
+	}
+	assertSettledSummary("settled /admin/pools", M(decodeJSON(t, settledPoolsRec)["summary"].(map[string]any)))
+	assertSettledSummary("settled /admin/dashboard", M(decodeJSON(t, settledDashRec)["poolSummary"].(map[string]any)))
 
 	// 5. Complete all 3 in-flight uploads (chunk 4: 12288..16384) concurrently with zero disconnect/retry,
 	//    then confirm original default pool binding, exact file content, and final unreserved total capacity.
