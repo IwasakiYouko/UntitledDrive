@@ -219,10 +219,23 @@ dialog.destDlg{gap:12px}
 .destCrumbs button{min-height:44px;padding:6px 8px}
 .destCrumbCurrent{display:inline-flex;align-items:center;min-height:36px;padding:4px 6px;font-weight:500;color:var(--text);overflow-wrap:anywhere}
 .destList{max-height:min(38dvh,280px);overflow:auto;overscroll-behavior:contain;padding:8px;border:var(--line);border-radius:var(--r-ctl);background:var(--surface-sunken);gap:8px}
+.destSelectedBar{align-items:center;justify-content:space-between;gap:6px 8px;padding:8px 10px;border:1px solid var(--primary);border-left-width:3px;border-radius:var(--r-ctl);background:var(--selected);font-size:13px}
+.destSelectedPath{flex:1 1 160px;min-width:0;font-weight:500;color:var(--text)}
+.destSelectedBar button{min-height:44px;flex:none;background:var(--surface)}
+.destTreeItem{gap:6px}
+.destTreeRow{flex-wrap:nowrap;align-items:stretch;gap:6px}
+.destTreeToggle{width:44px;min-width:44px;min-height:44px;padding:0;flex:none;display:inline-flex;align-items:center;justify-content:center;background:var(--surface);color:var(--text);font-size:15px}
+.destTreeToggle:hover{background:var(--hover);border-color:var(--primary)}
 .destFolderBtn{width:100%;min-height:44px;display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left;background:var(--surface);color:var(--text)}
+.destTreeRow .destFolderBtn{flex:1;width:auto;min-width:0}
 .destFolderBtn:hover{background:var(--hover);border-color:var(--primary)}
+.destFolderBtn.selected{background:var(--selected);border-color:var(--primary);box-shadow:inset 3px 0 var(--primary)}
 .destFolderName{flex:1;min-width:0;overflow-wrap:anywhere}
 .destFolderTag{flex:none;margin-left:auto;font-size:12px;font-weight:500;padding:1px 7px;border-radius:var(--r-pill);border:1px solid var(--border-strong);background:var(--surface-sunken);color:var(--text-2);white-space:nowrap}
+.destFolderTag.selectedTag{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}
+.destTreeKids{margin-left:14px;padding-left:10px;border-left:2px solid var(--border);gap:6px}
+.destTreeKids.deep{margin-left:4px;padding-left:6px}
+.destTreeState{padding:4px 6px}
 .destFooter{justify-content:flex-end;gap:8px;padding-top:4px}
 .destFooter button{min-height:44px}
 .copyJobRow{align-items:center;gap:8px}
@@ -728,6 +741,8 @@ textarea.qrUrlText{user-select:text;overflow-wrap:anywhere;resize:vertical}
  dialog.shareDlg,dialog.shareQrDlg,dialog.destDlg{max-height:calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));padding-bottom:calc(16px + env(safe-area-inset-bottom))}
  dialog.shareDlg .card{padding:12px;gap:12px}
  .destList{max-height:min(34dvh,240px)}
+ .destTreeKids{margin-left:8px;padding-left:8px}
+ .destTreeKids.deep{margin-left:2px;padding-left:6px}
  .destFooter{justify-content:stretch}
  .destFooter button{flex:1 1 auto}
  .recoveryGrid{grid-template-columns:1fr}
@@ -808,8 +823,8 @@ kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);lin
  .fileRow.current:not(.selected){border-left:3px dashed CanvasText}
  .fileRow.selected{border-left:4px solid Highlight;outline:2px solid Highlight;outline-offset:-2px}
  .grid .fileRow.selected{border:2px solid Highlight;border-left-width:5px}
- .selectChip,.stateTag.currentTag,.primary,.snapPick.selected{border:1px solid Highlight;background:Highlight;color:HighlightText;forced-color-adjust:none}
- .snapCard.selected,.userCard.current,.linkCard.selected,.notifCard.unread{border:2px solid Highlight;border-left-width:5px}
+ .selectChip,.stateTag.currentTag,.primary,.snapPick.selected,.destFolderTag.selectedTag{border:1px solid Highlight;background:Highlight;color:HighlightText;forced-color-adjust:none}
+ .snapCard.selected,.userCard.current,.linkCard.selected,.notifCard.unread,.destSelectedBar,.destFolderBtn.selected{border:2px solid Highlight;border-left-width:5px}
  .userCard.batchSelected:not(.current){border:2px dashed Highlight}
  .userModalContext,.userDetailsHead{border:1px solid CanvasText;border-left:4px solid Highlight}
  .userDetails[open]>summary{border:1px solid Highlight}
@@ -826,7 +841,7 @@ kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);lin
  .tools.selecting{border:2px solid Highlight}
  .active,.sidebar .active{border-left:4px solid Highlight;outline:1px solid Highlight;outline-offset:-1px}
  .bottom .active{border-top:3px solid Highlight}
- .outline,dialog .icon,.tools.selecting button,.taskOps button,.tasksHead button,.listPager button,.staleNotice button,.readonlyBar button,.toastBtn,.playerCtrls button,.playerHead button,.queueItem,.queueMoreRow button,.destFolderBtn,.destCrumbs button,.destNavBar>button,.destFooter button:not(.primary),.copyJobOps button{border:1px solid ButtonBorder}
+ .outline,dialog .icon,.tools.selecting button,.taskOps button,.tasksHead button,.listPager button,.staleNotice button,.readonlyBar button,.toastBtn,.playerCtrls button,.playerHead button,.queueItem,.queueMoreRow button,.destFolderBtn,.destTreeToggle,.destSelectedBar button,.destCrumbs button,.destNavBar>button,.destFooter button:not(.primary),.copyJobOps button{border:1px solid ButtonBorder}
  .queueItem[aria-current="true"]{border:2px solid Highlight;border-left-width:5px;background:Highlight;color:HighlightText;forced-color-adjust:none}
  .queueItem.unavailable{opacity:1;border-style:dashed}
  .playerState{border:1px solid CanvasText}
@@ -842,6 +857,7 @@ kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);lin
  .cropFrame:has(.cropCanvas:focus-visible){outline:3px solid Highlight;outline-offset:2px}
  .cropCanvas:focus-visible{outline:3px solid Highlight;outline-offset:-3px}
  .brandPreviewRow,.envNotice,.siteAnnouncement,.brandMini,.brandMiniImg.customLogo,.avatarLgImg.customLogo,.avatarChip,.snapGuide,.autoBar,.envCheckItem,.pwRules,textarea[readonly],.qrBox.qrFallback,.destNavBar,.destList,.destFolderTag{border:1px solid CanvasText}
+ .destTreeKids{border-left-color:CanvasText}
  .qrBox:has(.qrSvg){background:#ffffff;color:#000000;border:2px solid CanvasText;forced-color-adjust:none}
  .qrSvg{forced-color-adjust:none}
  .siteAnnouncement.important{border:2px solid CanvasText;border-left:5px solid Highlight}

@@ -1313,6 +1313,70 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
  let lastOkKey:string|null=null,lastOkLabel='',lastOkActiveRoot=activeRoot
  let curKey='',curFolderEntries:Entry[]=[],curNextCursor='',curHasMoreFolders=false,loadingMoreFolders=false,moreFoldersErr=''
  let curTargetReadOnly=false,curTargetLabel='',curTargetOwnerId='',curCrumbs:Entry[]=[]
+ let selKey='',selLabel='',selReadOnly=false,selOwnerId='',selPath:string[]=[]
+ let lastRenderedListKey=''
+ interface DestTreeNode{
+  entry:Entry
+  ownerId:string
+  expanded:boolean
+  loaded:boolean
+  loading:boolean
+  loadingMore:boolean
+  err:string
+  moreErr:string
+  children:Entry[]
+  hasMore:boolean
+  nextCursor:string
+  gen:number
+  ctrl:AbortController|null
+ }
+ type DestFocusReq='nav'|'pager'|'retry'|'confirm'|'newFolder'|'curCrumb'|{kind:'toggle'|'node'|'branchRetry'|'branchPager';id:string}
+ const treeNodes=new Map<string,DestTreeNode>()
+ const branchDomIds=new Map<string,string>()
+ let branchDomSeq=0
+ const domIdForBranch=(folderId:string)=>{
+  let bid=branchDomIds.get(folderId)
+  if(!bid){bid=`dest-branch-${++branchDomSeq}`;branchDomIds.set(folderId,bid)}
+  return bid
+ }
+ const abortBranchCtrl=(node:DestTreeNode)=>{
+  node.gen++
+  node.ctrl?.abort()
+  node.ctrl=null
+  node.loading=false
+  node.loadingMore=false
+ }
+ const abortAllBranches=(clearMap=false)=>{
+  for(const n of treeNodes.values())abortBranchCtrl(n)
+  if(clearMap)treeNodes.clear()
+ }
+ const abortDescendantBranches=(folderId:string,visited=new Set<string>())=>{
+  if(visited.has(folderId))return
+  visited.add(folderId)
+  const parent=treeNodes.get(folderId)
+  if(!parent)return
+  for(const ch of parent.children){
+   const cn=treeNodes.get(ch.id)
+   if(cn){
+    abortBranchCtrl(cn)
+    abortDescendantBranches(ch.id,visited)
+   }
+  }
+ }
+ const currentRootPath=():string[]=>{
+  if(curKey===SHARED_PICKER_ROOT)return [t(views.shared)]
+  if(isSharedMove)return curCrumbs.length?curCrumbs.map(x=>x.name):[curTargetLabel]
+  if(activeRoot==='')return curCrumbs.length?[t(views.files),...curCrumbs.map(x=>x.name)]:[t(views.files)]
+  if(activeRoot===SHARED_PICKER_ROOT)return [t(views.shared),...curCrumbs.map(x=>x.name)]
+  return curCrumbs.length?curCrumbs.map(x=>x.name):[curTargetLabel]
+ }
+ const syncSelectionToCurRoot=()=>{
+  selKey=curKey
+  selLabel=curTargetLabel
+  selReadOnly=curTargetReadOnly
+  selOwnerId=curTargetOwnerId
+  selPath=currentRootPath()
+ }
  let submitting=false,submitted=false,creatingFolder=false,doneAction=false,authExpired=false
  let openResult:(()=>void)|null=null,fallbackPostClose:(()=>void)|null=null,postCloseFn:(()=>void)|null=null
  let postCloseRetained:string[]=[],postCloseRemoved:string[]=[]
@@ -1321,6 +1385,7 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
  if(ctx)ctx.signal.addEventListener('abort',closeOnAbort,{once:true})
  d.addEventListener('close',()=>{
   browseGen++;browseCtrl?.abort();browseCtrl=null
+  abortAllBranches(true)
   if(ctx)ctx.signal.removeEventListener('abort',closeOnAbort)
   if(ctx?.signal.aborted||authExpired){
    if(!authExpired){
@@ -1363,9 +1428,10 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
   return b
  }
  const submitDest=async()=>{
-  const inSharedList=curKey===SHARED_PICKER_ROOT
-  const isSameParentMove=browseLoadedOnce&&!browseLoading&&!browseErr&&!inSharedList&&allInFolder(curKey,curTargetOwnerId)
-  if(inSharedList||curTargetReadOnly||isSameParentMove||browseLoading||browseErr||!browseLoadedOnce||submitting||submitted||creatingFolder||!d.open||ctx?.signal.aborted)return
+  const selInSharedList=selKey===SHARED_PICKER_ROOT
+  const readyDest=browseLoadedOnce&&!browseLoading&&!browseErr&&!selInSharedList
+  const isSameParentMove=readyDest&&allInFolder(selKey,selOwnerId)
+  if(selInSharedList||selReadOnly||isSameParentMove||!readyDest||submitting||submitted||creatingFolder||!d.open||ctx?.signal.aborted)return
   if(ctx?.guardUnreliable?.()){
    if(d.open)d.close()
    return
@@ -1378,6 +1444,7 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
    ctx.startCopy?.()
    return
   }
+  abortAllBranches(false)
   submitting=true
   submitted=true
   conflictSelect.disabled=true
@@ -1388,7 +1455,7 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
    :'正在复制，请稍候…|Copying, please wait…|コピーしています。しばらくお待ちください…')
   statusEl.hidden=false
   const conflictMode=conflictSelect.value||'rename'
-  const targetKey=curKey,targetLabel=curTargetLabel,targetOwner=curTargetOwnerId
+  const targetKey=selKey,targetLabel=selLabel,targetOwner=selOwnerId
   let outcome:MoveItemsOutcome|CopyItemsOutcome={}
   try{
    if(action==='move'){
@@ -1434,13 +1501,106 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
    pc()
   }
  }
+ const loadBranch=async(entry:Entry,parentOwnerId:string,append=false,focusReq?:DestFocusReq):Promise<void>=>{
+  if(submitting||creatingFolder||!d.open||ctx?.signal.aborted||selectedIds.has(entry.id))return
+  let node=treeNodes.get(entry.id)
+  if(!node){
+   node={entry,ownerId:entry.ownerId||parentOwnerId,expanded:true,loaded:false,loading:false,loadingMore:false,err:'',moreErr:'',children:[],hasMore:false,nextCursor:'',gen:0,ctrl:null}
+   treeNodes.set(entry.id,node)
+  }
+  if(append&&(!node.hasMore||!node.nextCursor||node.loadingMore))return
+  const myBrowseGen=browseGen
+  const myNodeGen=append?node.gen:++node.gen
+  node.ctrl?.abort()
+  const ctrl=new AbortController()
+  node.ctrl=ctrl
+  node.expanded=true
+  if(!append){
+   node.loading=true;node.err='';node.moreErr='';node.children=[];node.hasMore=false;node.nextCursor=''
+  }else{
+   node.loadingMore=true;node.moreErr=''
+  }
+  renderDestBox(focusReq)
+  try{
+   const params:Record<string,string>={sort:'name',order:'asc',limit:String(FOLDER_PAGE_SIZE)}
+   if(append&&node.nextCursor)params.cursor=node.nextCursor
+   const r=await files(entry.id,params,ctrl.signal)
+   if(myBrowseGen!==browseGen||myNodeGen!==node.gen||ctrl.signal.aborted||!d.open)return
+   node.ctrl=null
+   if(!append&&r.current){
+    node.ownerId=r.current.ownerId||node.ownerId
+    node.entry={...node.entry,name:r.current.name||node.entry.name,permission:r.current.permission||node.entry.permission,ownerId:node.ownerId}
+    if(selKey===entry.id){
+     selReadOnly=r.current.permission==='read'
+     if(r.current.ownerId)selOwnerId=r.current.ownerId
+     if(r.current.name)selLabel=r.current.name
+    }
+   }
+   const rows=r.items||[]
+   const seen=new Set(node.children.map(y=>y.id))
+   for(const it of rows){
+    if(it.kind==='folder'&&!seen.has(it.id)){seen.add(it.id);node.children.push(it)}
+   }
+   const last=rows[rows.length-1]
+   node.hasMore=Boolean(r.hasMore&&r.nextCursor&&last&&last.kind==='folder')
+   node.nextCursor=node.hasMore?String(r.nextCursor):''
+   node.loading=false;node.loadingMore=false;node.loaded=true;node.err='';node.moreErr=''
+   renderDestBox(append?{kind:'branchPager',id:entry.id}:(focusReq==='newFolder'?'newFolder':undefined))
+  }catch(e){
+   if(myBrowseGen!==browseGen||myNodeGen!==node.gen||ctrl.signal.aborted||!d.open)return
+   if(e instanceof DOMException&&e.name==='AbortError')return
+   node.ctrl=null
+   if(append){
+    node.loadingMore=false
+    node.moreErr=message(e)
+    renderDestBox({kind:'branchPager',id:entry.id})
+    return
+   }
+   node.loading=false
+   node.err=message(e)
+   renderDestBox(focusReq==='newFolder'?'newFolder':undefined)
+  }
+ }
+ const toggleBranch=(entry:Entry,parentOwnerId:string)=>{
+  if(submitting||creatingFolder||selectedIds.has(entry.id))return
+  let node=treeNodes.get(entry.id)
+  if(!node){
+   node={entry,ownerId:entry.ownerId||parentOwnerId,expanded:false,loaded:false,loading:false,loadingMore:false,err:'',moreErr:'',children:[],hasMore:false,nextCursor:'',gen:0,ctrl:null}
+   treeNodes.set(entry.id,node)
+  }
+  if(node.expanded){
+   node.expanded=false
+   abortBranchCtrl(node)
+   node.err='';node.moreErr=''
+   abortDescendantBranches(entry.id)
+   renderDestBox({kind:'toggle',id:entry.id})
+   return
+  }
+  node.expanded=true
+  if(node.loaded&&!node.err){
+   renderDestBox({kind:'toggle',id:entry.id})
+   return
+  }
+  void loadBranch(entry,parentOwnerId,false,{kind:'toggle',id:entry.id})
+ }
+ const selectTreeNode=(entry:Entry,ownerId:string,path:string[])=>{
+  if(submitting||creatingFolder||selectedIds.has(entry.id))return
+  selKey=entry.id
+  selLabel=entry.name
+  selReadOnly=entry.permission==='read'
+  selOwnerId=entry.ownerId||ownerId
+  selPath=path.slice()
+  renderDestBox({kind:'node',id:entry.id})
+ }
  const openCreateInDest=()=>{
-  const inSharedList=curKey===SHARED_PICKER_ROOT
-  const readyTarget=browseLoadedOnce&&!browseLoading&&!browseErr&&!inSharedList
-  if(!readyTarget||curTargetReadOnly||submitting||submitted||creatingFolder||!d.open||ctx?.signal.aborted)return
+  const selInSharedList=selKey===SHARED_PICKER_ROOT
+  const readyDest=browseLoadedOnce&&!browseLoading&&!browseErr&&!selInSharedList
+  if(!readyDest||selReadOnly||submitting||submitted||creatingFolder||!d.open||ctx?.signal.aborted)return
   creatingFolder=true
-  const targetParent=curKey
-  const targetName=curTargetLabel||t(views.files)
+  const targetParent=selKey
+  const targetName=selLabel||t(views.files)
+  const targetOwner=selOwnerId
+  const targetWasCurRoot=targetParent===curKey
   const createBrowseGen=browseGen
   const createActiveRoot=activeRoot
   const l=lang()
@@ -1536,7 +1696,7 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
    }
    if(ctx?.signal.aborted||!d.open)return
    if(createdEntry){
-    if(browseGen!==createBrowseGen||curKey!==targetParent||activeRoot!==createActiveRoot)return
+    if(browseGen!==createBrowseGen||selKey!==targetParent||activeRoot!==createActiveRoot)return
     const createdName=createdEntry.name||''
     const nextKey=createdEntry.id||targetParent
     const cl=lang()
@@ -1548,26 +1708,40 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
     void browse(nextKey,false,createdEntry.id?'confirm':'nav')
     return
    }
-   if(needsPickerRefreshOnClose&&browseGen===createBrowseGen&&curKey===targetParent&&activeRoot===createActiveRoot){
-    void browse(targetParent,false,'newFolder')
-    return
+   if(needsPickerRefreshOnClose&&browseGen===createBrowseGen&&activeRoot===createActiveRoot){
+    if(targetWasCurRoot&&curKey===targetParent){
+     void browse(targetParent,false,'newFolder')
+     return
+    }
+    const selNode=treeNodes.get(targetParent)
+    if(selNode?.expanded){
+     void loadBranch(selNode.entry,targetOwner,false,'newFolder')
+     return
+    }
+    if(selNode)selNode.loaded=false
    }
    ;(box.querySelector<HTMLButtonElement>('[data-dest-new-folder]:not(:disabled)')||box.querySelector<HTMLButtonElement>('[data-dest-cancel]:not(:disabled)'))?.focus({preventScroll:true})
   },{once:true})
   nameInput.focus({preventScroll:true})
   nameInput.select()
  }
- const renderDestBox=(focusKind?:'nav'|'pager'|'retry'|'confirm'|'newFolder')=>{
+ const renderDestBox=(focusReq?:DestFocusReq)=>{
+  const activeInBox=document.activeElement instanceof HTMLElement&&box.contains(document.activeElement)?document.activeElement:null
+  const prevFocusKey=activeInBox?.dataset.destFocus||''
+  const prevScrollTop=lastRenderedListKey===curKey&&!browseLoading?(box.querySelector<HTMLElement>('.destList')?.scrollTop||0):0
   const l=lang()
   const inSharedList=curKey===SHARED_PICKER_ROOT
-  const readyTarget=browseLoadedOnce&&!browseLoading&&!browseErr&&!inSharedList
-  const isSameParentMove=readyTarget&&allInFolder(curKey,curTargetOwnerId)
-  const isCrossOwnerTarget=isCopy&&readyTarget&&Boolean(curTargetOwnerId)&&items.some(y=>Boolean(y.ownerId)&&y.ownerId!==curTargetOwnerId)
+  const readyBrowse=browseLoadedOnce&&!browseLoading&&!browseErr
+  const selInSharedList=selKey===SHARED_PICKER_ROOT
+  const readyDest=readyBrowse&&!selInSharedList
+  const isSameParentMove=readyDest&&allInFolder(selKey,selOwnerId)
+  const isCrossOwnerTarget=isCopy&&readyDest&&Boolean(selOwnerId)&&items.some(y=>Boolean(y.ownerId)&&y.ownerId!==selOwnerId)
   const makeRootTab=(lbl:string,target:string)=>{
    const on=activeRoot===target
    const b=btn(lbl,()=>{activeRoot=target;void browse(target,false,'nav')},on?'primary':'outline')
    b.setAttribute('aria-pressed',String(on))
-   if(submitting)b.disabled=true
+   b.dataset.destFocus='tab:'+target
+   if(submitting||creatingFolder)b.disabled=true
    return b
   }
   const rootTabs=isCopy?[h('div','row destTabs',
@@ -1577,7 +1751,7 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
   )]:[]
   let upTarget:string|null=null
   let upTargetName=''
-  if(!browseLoading&&!browseErr&&browseLoadedOnce){
+  if(readyBrowse){
    if(inSharedList){
     upTarget=null
    }else if(activeRoot===''){
@@ -1618,10 +1792,23 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
     ?(l==='en'?`Go up to ${upTargetName}`:l==='ja'?`「${upTargetName}」へ戻る`:`返回上一级「${upTargetName}」`)
     :t('返回上一级|Go up one level|上の階層へ戻る')
    upBtn=makeLiteralBtn('↑ '+t('上一级|Up|上へ'),()=>void browse(goKey,false,'nav'),'outline',upAria)
-   if(submitting)upBtn.disabled=true
+   upBtn.dataset.destFocus='up'
+   if(submitting||creatingFolder)upBtn.disabled=true
+  }
+  const makeCurRootCrumb=(text:string,rawName:string):HTMLElement=>{
+   if(selKey!==curKey&&!inSharedList){
+    const aria=l==='en'?`Select current folder ${rawName}`:l==='ja'?`現在のフォルダ「${rawName}」を選択`:`选择当前目录「${rawName}」`
+    const b=makeLiteralBtn(text,()=>{syncSelectionToCurRoot();renderDestBox('curCrumb')},'destCrumbPick',aria)
+    b.dataset.destFocus='curCrumb'
+    if(submitting||creatingFolder)b.disabled=true
+    return b
+   }
+   const curEl=h('span','destCrumbCurrent',text)
+   curEl.setAttribute('aria-current','location')
+   return curEl
   }
   const crumbItems:Child[]=[]
-  if(!browseLoading&&!browseErr&&browseLoadedOnce){
+  if(readyBrowse){
    if(inSharedList){
     const curEl=h('span','destCrumbCurrent',t('与我共享（可写）|Shared with me (writable)|共有フォルダ（書込可）'))
     curEl.setAttribute('aria-current','location')
@@ -1630,32 +1817,29 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
     curCrumbs.forEach((x,idx)=>{
      const prefix=idx?'› ':''
      if(idx===curCrumbs.length-1){
-      const curEl=h('span','destCrumbCurrent',prefix+x.name)
-      curEl.setAttribute('aria-current','location')
-      crumbItems.push(curEl)
+      crumbItems.push(makeCurRootCrumb(prefix+x.name,x.name))
      }else{
       const b=makeLiteralBtn(prefix+x.name,()=>void browse(x.id,false,'nav'))
-      if(submitting)b.disabled=true
+      b.dataset.destFocus='crumb:'+x.id
+      if(submitting||creatingFolder)b.disabled=true
       crumbItems.push(b)
      }
     })
    }else if(activeRoot===''){
     if(!curCrumbs.length){
-     const curEl=h('span','destCrumbCurrent',t(views.files))
-     curEl.setAttribute('aria-current','location')
-     crumbItems.push(curEl)
+     crumbItems.push(makeCurRootCrumb(t(views.files),t(views.files)))
     }else{
      const rootBtn=makeLiteralBtn(t(views.files),()=>void browse('',false,'nav'))
-     if(submitting)rootBtn.disabled=true
+     rootBtn.dataset.destFocus='crumb:'
+     if(submitting||creatingFolder)rootBtn.disabled=true
      crumbItems.push(rootBtn)
      curCrumbs.forEach((x,idx)=>{
       if(idx===curCrumbs.length-1){
-       const curEl=h('span','destCrumbCurrent','› '+x.name)
-       curEl.setAttribute('aria-current','location')
-       crumbItems.push(curEl)
+       crumbItems.push(makeCurRootCrumb('› '+x.name,x.name))
       }else{
        const b=makeLiteralBtn('› '+x.name,()=>void browse(x.id,false,'nav'))
-       if(submitting)b.disabled=true
+       b.dataset.destFocus='crumb:'+x.id
+       if(submitting||creatingFolder)b.disabled=true
        crumbItems.push(b)
       }
      })
@@ -1663,18 +1847,18 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
    }else{
     if(activeRoot===SHARED_PICKER_ROOT){
      const shBtn=makeLiteralBtn(t(views.shared),()=>void browse(SHARED_PICKER_ROOT,false,'nav'))
-     if(submitting)shBtn.disabled=true
+     shBtn.dataset.destFocus='crumb:'+SHARED_PICKER_ROOT
+     if(submitting||creatingFolder)shBtn.disabled=true
      crumbItems.push(shBtn)
     }
     curCrumbs.forEach((x,idx)=>{
      const prefix=(idx||activeRoot===SHARED_PICKER_ROOT)?'› ':''
      if(idx===curCrumbs.length-1){
-      const curEl=h('span','destCrumbCurrent',prefix+x.name)
-      curEl.setAttribute('aria-current','location')
-      crumbItems.push(curEl)
+      crumbItems.push(makeCurRootCrumb(prefix+x.name,x.name))
      }else{
       const b=makeLiteralBtn(prefix+x.name,()=>void browse(x.id,false,'nav'))
-      if(submitting)b.disabled=true
+      b.dataset.destFocus='crumb:'+x.id
+      if(submitting||creatingFolder)b.disabled=true
       crumbItems.push(b)
      }
     })
@@ -1687,19 +1871,129 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
   const crumbsNav=h('nav','row destCrumbs',...crumbItems)
   crumbsNav.setAttribute('aria-label',t('目标路径|Destination path|保存先のパス'))
   let newFolderBtn:HTMLButtonElement|null=null
-  if(readyTarget&&!curTargetReadOnly){
-   const nfAria=curTargetLabel
-    ?(l==='en'?`New folder in ${curTargetLabel}`:l==='ja'?`「${curTargetLabel}」に新規フォルダを作成`:`在「${curTargetLabel}」中新建文件夹`)
+  if(readyDest&&!selReadOnly){
+   const nfAria=selLabel
+    ?(l==='en'?`New folder in ${selLabel}`:l==='ja'?`「${selLabel}」に新規フォルダを作成`:`在「${selLabel}」中新建文件夹`)
     :t(newFolder)
    newFolderBtn=makeLiteralBtn('＋ '+t(newFolder),openCreateInDest,'outline destNewFolderBtn',nfAria)
    newFolderBtn.dataset.destNewFolder='1'
+   newFolderBtn.dataset.destFocus='newFolder'
    if(submitting||creatingFolder)newFolderBtn.disabled=true
   }
   const navBar=h('div','row destNavBar',...(upBtn?[upBtn]:[]),crumbsNav,...(newFolderBtn?[newFolderBtn]:[]))
+  let selectedBar:HTMLElement|null=null
+  if(readyDest&&selKey!==curKey){
+   const pathLabel=selPath.length?selPath.join(' › '):selLabel
+   const enterAria=l==='en'?`Open folder ${selLabel}`:l==='ja'?`フォルダ「${selLabel}」を開く`:`进入文件夹「${selLabel}」`
+   const enterBtn=makeLiteralBtn(t('进入此目录|Open folder|開く'),()=>void browse(selKey,false,'nav'),'outline',enterAria)
+   enterBtn.dataset.destFocus='enterSel'
+   if(submitting||creatingFolder)enterBtn.disabled=true
+   const selText=h('span','wrap destSelectedPath',t(action==='move'?'已选目标：|Selected destination: |選択中の移動先：':'已选目标：|Selected destination: |選択中のコピー先：')+pathLabel)
+   selectedBar=h('div','row destSelectedBar',selText,enterBtn)
+  }
   const listKids:Child[]=[]
   let retryBtn:HTMLButtonElement|null=null
   let pagerBtn:HTMLButtonElement|null=null
-  const folderBtns:HTMLButtonElement[]=[]
+  const topFolderBtns:HTMLButtonElement[]=[]
+  const renderFolderRows=(entries:Entry[],parentOwnerId:string,parentPath:string[],depth:number,ancestors:Set<string>):{rows:HTMLElement[];excludedSelf:number}=>{
+   const outRows:HTMLElement[]=[]
+   let excludedSelf=0
+   for(const x of entries){
+    if(x.kind!=='folder')continue
+    if(selectedIds.has(x.id)){excludedSelf++;continue}
+    if(ancestors.has(x.id))continue
+    const nodeOwnerId=x.ownerId||parentOwnerId
+    const nodePath=[...parentPath,x.name]
+    const branch=treeNodes.get(x.id)
+    const isExpanded=Boolean(branch?.expanded)
+    const isSelected=selKey===x.id
+    const isSourceHere=allInFolder(x.id,nodeOwnerId)
+    const isReadOnlyNode=x.permission==='read'
+    const branchDomId=domIdForBranch(x.id)
+    const togAria=isExpanded
+     ?(l==='en'?`Collapse subfolders of ${x.name}`:l==='ja'?`「${x.name}」のサブフォルダを閉じる`:`收起「${x.name}」的子文件夹`)
+     :(l==='en'?`Expand subfolders of ${x.name}`:l==='ja'?`「${x.name}」のサブフォルダを展開`:`展开「${x.name}」的子文件夹`)
+    const tog=makeLiteralBtn(isExpanded?'▾':'▸',()=>toggleBranch(x,parentOwnerId),'outline destTreeToggle',togAria)
+    tog.setAttribute('aria-expanded',String(isExpanded))
+    if(isExpanded)tog.setAttribute('aria-controls',branchDomId)
+    tog.dataset.destFocus='toggle:'+x.id
+    if(submitting||creatingFolder)tog.disabled=true
+    const nameText='▰ '+x.name+(x.ownerName?' · '+x.ownerName:'')
+    const fb=btn('',()=>selectTreeNode(x,nodeOwnerId,nodePath),'outline destFolderBtn'+(isSelected?' selected':''))
+    fb.setAttribute('aria-pressed',String(isSelected))
+    fb.dataset.destFocus='node:'+x.id
+    fb.ondblclick=()=>{if(!submitting&&!creatingFolder)void browse(x.id,false,'nav')}
+    fb.append(h('span','destFolderName',nameText))
+    const ariaParts:string[]=[x.name]
+    if(x.ownerName)ariaParts.push(x.ownerName)
+    if(isSelected){
+     fb.append(h('span','destFolderTag selectedTag','✓ '+t('已选|Selected|選択中')))
+     ariaParts.push(t('已选为目标|selected as destination|選択中'))
+    }else if(isSourceHere){
+     fb.append(h('span','destFolderTag',t('原位置|Current|現在地')))
+     ariaParts.push(t('原位置|current location|現在地'))
+    }else if(isReadOnlyNode){
+     fb.append(h('span','destFolderTag',t('只读|Read-only|閲覧のみ')))
+     ariaParts.push(t('只读|read-only|閲覧のみ'))
+    }
+    fb.setAttribute('aria-label',ariaParts.join(' · '))
+    if(submitting||creatingFolder)fb.disabled=true
+    if(depth===0)topFolderBtns.push(fb)
+    const rowEl=h('div','row destTreeRow',tog,fb)
+    const itemEl=h('div','stack destTreeItem',rowEl)
+    if(isExpanded&&branch){
+     const kidsBox=h('div','stack destTreeKids'+(depth>=3?' deep':''))
+     kidsBox.id=branchDomId
+     kidsBox.setAttribute('role','group')
+     kidsBox.setAttribute('aria-label',l==='en'?`Subfolders of ${x.name}`:l==='ja'?`「${x.name}」のサブフォルダ`:`「${x.name}」的子文件夹`)
+     if(branch.loading){
+      const ld=h('small','muted destTreeState',t('正在加载子文件夹…|Loading subfolders…|サブフォルダを読み込み中…'))
+      ld.setAttribute('role','status')
+      kidsBox.append(ld)
+     }else if(branch.err){
+      const er=h('small','error wrap',branch.err);er.role='alert'
+      const rb=btn(retry,()=>void loadBranch(x,parentOwnerId,false,{kind:'branchRetry',id:x.id}),'outline')
+      rb.dataset.destFocus='branchRetry:'+x.id
+      if(submitting||creatingFolder)rb.disabled=true
+      kidsBox.append(h('div','row destPager',er,rb))
+     }else{
+      const nextAnc=new Set(ancestors);nextAnc.add(x.id)
+      const sub=renderFolderRows(branch.children,branch.ownerId||nodeOwnerId,nodePath,depth+1,nextAnc)
+      if(!sub.rows.length&&!branch.hasMore){
+       kidsBox.append(h('small','muted destTreeState',t(sub.excludedSelf>0
+        ?'其余子文件夹均在当前选中项内，不可作为目标。|Remaining subfolders are in your selection and cannot be chosen.|残りのサブフォルダは選択項目に含まれるため選択できません。'
+        :'没有子文件夹|No subfolders|サブフォルダはありません')))
+      }else{
+       kidsBox.append(...sub.rows)
+       if(sub.excludedSelf>0){
+        kidsBox.append(h('small','muted wrap destTreeState',l==='en'
+         ?`Excluded ${sub.excludedSelf} selected folder(s).`
+         :l==='ja'
+          ?`選択中のフォルダ ${sub.excludedSelf} 件を除外しています。`
+          :`已排除 ${sub.excludedSelf} 个当前选中的文件夹。`))
+       }
+      }
+      if(branch.loadingMore){
+       kidsBox.append(h('div','row destPager',h('small','muted',t('正在加载更多子文件夹…|Loading more subfolders…|さらにサブフォルダを読み込み中…'))))
+      }else if(branch.moreErr){
+       const me=h('small','error wrap',branch.moreErr);me.role='alert'
+       const mp=btn(retry,()=>void loadBranch(x,parentOwnerId,true,{kind:'branchPager',id:x.id}),'outline')
+       mp.dataset.destFocus='branchPager:'+x.id
+       if(submitting||creatingFolder)mp.disabled=true
+       kidsBox.append(h('div','row destPager',me,mp))
+      }else if(branch.hasMore){
+       const mp=btn('加载更多子文件夹|Load more subfolders|さらにサブフォルダを読み込む',()=>void loadBranch(x,parentOwnerId,true,{kind:'branchPager',id:x.id}),'outline')
+       mp.dataset.destFocus='branchPager:'+x.id
+       if(submitting||creatingFolder)mp.disabled=true
+       kidsBox.append(h('div','row destPager',mp))
+      }
+     }
+     itemEl.append(kidsBox)
+    }
+    outRows.push(itemEl)
+   }
+   return {rows:outRows,excludedSelf}
+  }
   if(browseLoading){
    const loadingEl=h('div','loading',t('加载中…|Loading…|読み込み中…'))
    loadingEl.setAttribute('role','status')
@@ -1707,45 +2001,33 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
   }else if(browseErr){
    const errEl=h('div','error wrap',browseErr);errEl.role='alert'
    retryBtn=btn(retry,()=>void browse(curKey,false,'retry'),'outline')
-   if(submitting)retryBtn.disabled=true
+   retryBtn.dataset.destFocus='retry'
+   if(submitting||creatingFolder)retryBtn.disabled=true
    const errOps:Child[]=[retryBtn]
    if(lastOkKey!==null&&lastOkKey!==curKey&&lastOkActiveRoot===activeRoot){
     const backKey=lastOkKey
     const backBtn=btn('返回上一级|Back to previous folder|前のフォルダへ戻る',()=>void browse(backKey,false,'nav'),'outline')
-    if(submitting)backBtn.disabled=true
+    backBtn.dataset.destFocus='back'
+    if(submitting||creatingFolder)backBtn.disabled=true
     errOps.push(backBtn)
    }
    listKids.push(errEl,row(...errOps))
   }else{
-   let excludedSelfCount=0
-   for(const x of curFolderEntries){
-    if(x.kind!=='folder')continue
-    if(selectedIds.has(x.id)){excludedSelfCount++;continue}
-    const nameText='▰ '+x.name+(x.ownerName?' · '+x.ownerName:'')
-    const isSourceHere=allInFolder(x.id,x.ownerId||curTargetOwnerId)
-    const fb=btn('',()=>void browse(x.id,false,'nav'),'outline destFolderBtn')
-    fb.append(h('span','destFolderName',nameText))
-    if(isSourceHere){
-     fb.append(h('span','destFolderTag',t('原位置|Current|現在地')))
-     fb.setAttribute('aria-label',l==='en'?`${x.name} (current location; open subfolders)`:l==='ja'?`${x.name}（現在地・サブフォルダを開く）`:`${x.name}（原位置，点击进入子文件夹）`)
-    }
-    if(submitting)fb.disabled=true
-    folderBtns.push(fb)
-   }
-   if(inSharedList&&!folderBtns.length){
+   const topRes=renderFolderRows(curFolderEntries,curTargetOwnerId,currentRootPath(),0,new Set(curKey?[curKey]:[]))
+   if(inSharedList&&!topRes.rows.length){
     listKids.push(hint('当前没有具有读写权限的共享文件夹。|No writable shared folders are available.|書き込み可能な共有フォルダはありません。'))
-   }else if(!folderBtns.length&&!curHasMoreFolders){
-    listKids.push(hint(excludedSelfCount>0
+   }else if(!topRes.rows.length&&!curHasMoreFolders){
+    listKids.push(hint(topRes.excludedSelf>0
      ?'此目录下其余子文件夹均在当前选中项内，不可移入或复制到自身或其子目录。|All subfolders here are part of your selection and cannot be chosen as the destination.|このフォルダ内のサブフォルダは選択項目に含まれるため保存先にできません。'
      :'此目录下没有子文件夹。|No subfolders in this folder.|このフォルダにサブフォルダはありません。'))
    }else{
-    listKids.push(...folderBtns)
-    if(excludedSelfCount>0){
+    listKids.push(...topRes.rows)
+    if(topRes.excludedSelf>0){
      listKids.push(h('small','muted wrap',l==='en'
-      ?`Excluded ${excludedSelfCount} selected folder(s) (cannot choose a folder or its subfolder).`
+      ?`Excluded ${topRes.excludedSelf} selected folder(s) (cannot choose a folder or its subfolder).`
       :l==='ja'
-       ?`選択中のフォルダ ${excludedSelfCount} 件は除外しています（自身や配下は選択不可）。`
-       :`已排除 ${excludedSelfCount} 个当前选中的文件夹（不可选自身及其子目录）。`))
+       ?`選択中のフォルダ ${topRes.excludedSelf} 件は除外しています（自身や配下は選択不可）。`
+       :`已排除 ${topRes.excludedSelf} 个当前选中的文件夹（不可选自身及其子目录）。`))
     }
    }
    if(loadingMoreFolders){
@@ -1753,30 +2035,36 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
    }else if(moreFoldersErr){
     const errEl=h('small','error wrap',moreFoldersErr);errEl.role='alert'
     pagerBtn=btn(retry,()=>void browse(curKey,true,'pager'),'outline')
-    if(submitting)pagerBtn.disabled=true
+    pagerBtn.dataset.destFocus='pager'
+    if(submitting||creatingFolder)pagerBtn.disabled=true
     listKids.push(h('div','row destPager',errEl,pagerBtn))
    }else if(curHasMoreFolders){
     pagerBtn=btn('加载更多文件夹|Load more folders|さらにフォルダを読み込む',()=>void browse(curKey,true,'pager'),'outline')
-    if(submitting)pagerBtn.disabled=true
+    pagerBtn.dataset.destFocus='pager'
+    if(submitting||creatingFolder)pagerBtn.disabled=true
     listKids.push(h('div','row destPager',pagerBtn))
    }
   }
   const destListEl=h('div','stack destList',...listKids)
-  const cancelBtn=btn('取消|Cancel|キャンセル',()=>{if(!submitting&&d.open)d.close()},'outline')
+  const cancelBtn=btn('取消|Cancel|キャンセル',()=>{if(!submitting&&!creatingFolder&&d.open)d.close()},'outline')
   cancelBtn.dataset.destCancel='1'
-  if(submitting)cancelBtn.disabled=true
+  cancelBtn.dataset.destFocus='cancel'
+  if(submitting||creatingFolder)cancelBtn.disabled=true
   let confirmLabel=t(label)
-  if(inSharedList){
-   confirmLabel=t('请选择共享文件夹|Choose a shared folder|共有フォルダを選択')
-  }else if(isSameParentMove){
-   confirmLabel=l==='en'?`Already in "${curTargetLabel}"`:l==='ja'?`すでに「${curTargetLabel}」にあります`:`已在这里（${curTargetLabel}）`
-  }else if(readyTarget&&curTargetLabel){
-   confirmLabel=action==='move'
-    ?(l==='en'?`Move to "${curTargetLabel}"`:l==='ja'?`「${curTargetLabel}」へ移動`:`移动到「${curTargetLabel}」`)
-    :(l==='en'?`Copy to "${curTargetLabel}"`:l==='ja'?`「${curTargetLabel}」へコピー`:`复制到「${curTargetLabel}」`)
+  if(readyBrowse){
+   if(selInSharedList){
+    confirmLabel=t('请选择共享文件夹|Choose a shared folder|共有フォルダを選択')
+   }else if(isSameParentMove){
+    confirmLabel=l==='en'?`Already in "${selLabel}"`:l==='ja'?`すでに「${selLabel}」にあります`:`已在这里（${selLabel}）`
+   }else if(readyDest&&selLabel){
+    confirmLabel=action==='move'
+     ?(l==='en'?`Move to "${selLabel}"`:l==='ja'?`「${selLabel}」へ移動`:`移动到「${selLabel}」`)
+     :(l==='en'?`Copy to "${selLabel}"`:l==='ja'?`「${selLabel}」へコピー`:`复制到「${selLabel}」`)
+   }
   }
   const confirmBtn=makeLiteralBtn(confirmLabel,()=>{void submitDest()},'primary')
-  const confirmDisabled=submitting||submitted||!readyTarget||curTargetReadOnly||isSameParentMove
+  confirmBtn.dataset.destFocus='confirm'
+  const confirmDisabled=submitting||submitted||creatingFolder||!readyDest||selReadOnly||isSameParentMove
   if(confirmDisabled){
    confirmBtn.disabled=true
    confirmBtn.setAttribute('aria-disabled','true')
@@ -1785,28 +2073,54 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
   const kids:Node[]=[
    ...rootTabs,
    ...(isSharedMove?[hint('仅限当前共享目录范围内移动（不可混入个人目录）|Move is restricted to this shared folder scope|移動先はこの共有フォルダ内に限定されます')]:[]),
-   ...(inSharedList&&!browseLoading&&!browseErr?[hint('请选择一个具有读写权限的共享文件夹作为复制目标。|Choose a writable shared folder as the copy destination.|コピー先となる書き込み可能な共有フォルダを選択してください。')]:[]),
+   ...(inSharedList&&selInSharedList&&readyBrowse?[hint('请选择一个具有读写权限的共享文件夹作为复制目标（可点击左侧箭头展开其子目录）。|Choose a writable shared folder as the copy destination (use the arrow to expand subfolders).|コピー先となる書き込み可能な共有フォルダを選択してください（矢印でサブフォルダを展開できます）。')]:[]),
    navBar,
+   ...(selectedBar?[selectedBar]:[]),
    ...(isCrossOwnerTarget?[hint('跨所有者复制将由后台执行物理复制并预占目标所有者配额，完成前会在目标目录显示「复制中」。|Cross-owner copy runs in the background as a physical copy, reserving destination owner quota and showing "Copying" until finished.|異なる所有者へのコピーはバックグラウンドで物理複製され、保存先所有者の容量を予約して完了まで「コピー中」と表示されます。')]:[]),
-   ...(readyTarget&&curTargetReadOnly?[hint(readOnlyDirText)]:[]),
+   ...(readyDest&&selReadOnly?[hint(readOnlyDirText)]:[]),
    ...(isSameParentMove?[hint('所选项目已在此目录中，请选择其他目标目录。|Selected items are already in this folder; choose another destination.|選択項目はすでにこのフォルダ内にあります。別の移動先を選択してください。')]:[]),
    destListEl,
    footer
   ]
   box.replaceChildren(...kids)
-  if(focusKind==='retry'){
-   ;(retryBtn||upBtn||cancelBtn)?.focus({preventScroll:true})
-  }else if(focusKind==='confirm'){
-   ;((!confirmBtn.disabled?confirmBtn:null)||folderBtns[0]||newFolderBtn||upBtn||cancelBtn)?.focus({preventScroll:true})
-  }else if(focusKind==='newFolder'){
-   ;(newFolderBtn||folderBtns[0]||(!confirmBtn.disabled?confirmBtn:null)||upBtn||cancelBtn)?.focus({preventScroll:true})
-  }else if(focusKind==='pager'){
-   ;(pagerBtn||(!confirmBtn.disabled?confirmBtn:folderBtns[folderBtns.length-1])||upBtn||cancelBtn)?.focus({preventScroll:true})
-  }else if(focusKind==='nav'){
-   ;(folderBtns[0]||(!confirmBtn.disabled?confirmBtn:null)||upBtn||cancelBtn)?.focus({preventScroll:true})
+  if(prevScrollTop>0&&lastRenderedListKey===curKey&&!browseLoading)destListEl.scrollTop=prevScrollTop
+  if(!browseLoading)lastRenderedListKey=curKey
+  const findFocusEl=(key:string):HTMLElement|null=>{
+   for(const el of box.querySelectorAll<HTMLElement>('[data-dest-focus]')){
+    if(el.dataset.destFocus===key&&!(el as HTMLButtonElement).disabled)return el
+   }
+   return null
+  }
+  if(focusReq){
+   if(typeof focusReq==='object'){
+    const targetKey=`${focusReq.kind}:${focusReq.id}`
+    const el=findFocusEl(targetKey)
+     ||(focusReq.kind==='branchPager'?findFocusEl('toggle:'+focusReq.id):null)
+     ||(focusReq.kind==='branchRetry'?findFocusEl('toggle:'+focusReq.id):null)
+     ||(!confirmBtn.disabled?confirmBtn:null)||upBtn||cancelBtn
+    el?.focus({preventScroll:true})
+   }else if(focusReq==='retry'){
+    ;(retryBtn||upBtn||cancelBtn)?.focus({preventScroll:true})
+   }else if(focusReq==='confirm'){
+    ;((!confirmBtn.disabled?confirmBtn:null)||topFolderBtns[0]||newFolderBtn||upBtn||cancelBtn)?.focus({preventScroll:true})
+   }else if(focusReq==='newFolder'){
+    ;(newFolderBtn||topFolderBtns[0]||(!confirmBtn.disabled?confirmBtn:null)||upBtn||cancelBtn)?.focus({preventScroll:true})
+   }else if(focusReq==='curCrumb'){
+    ;((!confirmBtn.disabled?confirmBtn:null)||newFolderBtn||topFolderBtns[0]||upBtn||cancelBtn)?.focus({preventScroll:true})
+   }else if(focusReq==='pager'){
+    ;(pagerBtn||(!confirmBtn.disabled?confirmBtn:topFolderBtns[topFolderBtns.length-1])||upBtn||cancelBtn)?.focus({preventScroll:true})
+   }else if(focusReq==='nav'){
+    ;(topFolderBtns[0]||(!confirmBtn.disabled?confirmBtn:null)||upBtn||cancelBtn)?.focus({preventScroll:true})
+   }
+  }else if(prevFocusKey){
+   const kept=findFocusEl(prevFocusKey)
+    ||(prevFocusKey.startsWith('branchPager:')?findFocusEl('toggle:'+prevFocusKey.slice(12)):null)
+    ||(prevFocusKey.startsWith('branchRetry:')?findFocusEl('toggle:'+prevFocusKey.slice(12)):null)
+    ||(!confirmBtn.disabled?confirmBtn:null)||upBtn||cancelBtn
+   kept?.focus({preventScroll:true})
   }
  }
- const browse=async(key:string,append=false,focusKind?:'nav'|'pager'|'retry'|'confirm'|'newFolder'):Promise<void>=>{
+ const browse=async(key:string,append=false,focusKind?:DestFocusReq):Promise<void>=>{
   if(submitting||creatingFolder)return
   if(append&&(!curHasMoreFolders||!curNextCursor||loadingMoreFolders))return
   const gen=append?browseGen:++browseGen
@@ -1814,7 +2128,9 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
   const ctrl=new AbortController()
   browseCtrl=ctrl
   if(!append){
+   abortAllBranches(true)
    curKey=key;curFolderEntries=[];curNextCursor='';curHasMoreFolders=false;loadingMoreFolders=false;moreFoldersErr=''
+   selKey=key;selLabel='';selReadOnly=false;selOwnerId='';selPath=[]
    browseLoading=true;browseErr=''
    renderDestBox()
   }else{
@@ -1835,6 +2151,7 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
     loadingMoreFolders=false
     browseLoading=false;browseLoadedOnce=true;browseErr=''
     lastOkKey=key;lastOkLabel=curTargetLabel;lastOkActiveRoot=activeRoot
+    syncSelectionToCurRoot()
     renderDestBox(focusKind==='retry'?'nav':focusKind)
     return
    }
@@ -1859,6 +2176,7 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
    loadingMoreFolders=false
    browseLoading=false;browseLoadedOnce=true;browseErr=''
    lastOkKey=key;lastOkLabel=curTargetLabel;lastOkActiveRoot=activeRoot
+   if(!append)syncSelectionToCurRoot()
    renderDestBox(focusKind==='retry'?'nav':focusKind)
   }catch(e){
    if(gen!==browseGen||ctrl.signal.aborted||!d.open)return
