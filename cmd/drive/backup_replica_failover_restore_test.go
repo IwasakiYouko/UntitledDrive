@@ -46,10 +46,6 @@ func TestMultiPoolReplicaFailoverSnapshotRestoreAndMissingGuard(t *testing.T) {
 		return decodeJSON(t, rec).s("id")
 	}
 
-	primaryPool := createLocalPool("Backup Failover Primary")
-	repPoolA := createLocalPool("Backup Failover Rep A")
-	repPoolB := createLocalPool("Backup Failover Rep B")
-
 	upload := func(cookie, fname string, data []byte) (string, M) {
 		t.Helper()
 		body, ct := multipartBody(t, "", fname, data)
@@ -61,12 +57,18 @@ func TestMultiPoolReplicaFailoverSnapshotRestoreAndMissingGuard(t *testing.T) {
 		return fid, d.one("select pool,blob,hash,size from tree where id=$1", fid)
 	}
 
-	// Upload 1 file to default (owned by rf-sup) and 2 files (non-empty + legitimate 0-byte) to primaryPool (owned by rf-u).
+	// Upload 1 file to default BEFORE creating extra active pools so it deterministically lands on default.
 	defData := []byte("backup-failover-default-data")
 	defFileID, defMeta := upload(superCookie, "def.txt", defData)
 	if defMeta.s("pool") != "default" {
 		t.Fatalf("expected def.txt on default, got %v", defMeta)
 	}
+
+	primaryPool := createLocalPool("Backup Failover Primary")
+	repPoolA := createLocalPool("Backup Failover Rep A")
+	repPoolB := createLocalPool("Backup Failover Rep B")
+
+	// Pin rf-u to primaryPool and upload 2 files (non-empty + legitimate 0-byte) to primaryPool.
 
 	if pin := callDrive("PATCH", "/api/v1/admin/users/rf-u", superCookie,
 		strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, primaryPool)), jsonHdr); pin.Code != 200 {
