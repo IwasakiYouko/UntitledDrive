@@ -2056,7 +2056,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       onDialogExitClose=()=>{if(body.contains(player)){cleanupMedia();player.pause()}}
      }
     }
-   }else if(kind==='pdf'||kind==='office')documentView(body,d,x,src('preview'),{isOffice:kind==='office',isPublic:!!publicPath,previewOnly,officePreview:offInfo,onDownload:previewOnly?undefined:()=>download(src('download'),x.name),onAuthLost,signal:liveViewCtrl.signal})
+   }else if(kind==='pdf'||kind==='office')documentView(body,d,x,src('preview'),{isOffice:kind==='office',isPublic:!!publicPath,previewOnly,officePreview:offInfo,onDownload:previewOnly?undefined:()=>download(src('download'),x.name),onAuthLost,signal:liveViewCtrl.signal,tools:kind==='pdf'&&!publicPath?tools:undefined})
    else if(kind==='text'){
     const textPath=src('preview')
     textView(body,tools,textPath,x.name,{

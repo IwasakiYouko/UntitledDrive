@@ -82,6 +82,7 @@ export interface DocumentViewOptions{
  onDownload?:()=>void
  onAuthLost?:()=>void
  signal?:AbortSignal
+ tools?:HTMLElement
 }
 
 function canRecoverPreviewFocus(dialog:HTMLDialogElement|null,body:HTMLElement):boolean{
@@ -104,14 +105,63 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
  let reqSeq=0
  let disposed=false
  let focusAfterRun=false
+ const canNightRead=!opts?.isOffice&&!opts?.isPublic&&Boolean(opts?.tools)
+ const isDarkOrBlack=()=>document.documentElement.dataset.mode==='dark'||document.documentElement.dataset.mode==='black'
+ let nightMode=false
+ let nightBtn:HTMLButtonElement|null=null
+ let modeObserver:MutationObserver|null=null
+ const nightLive=canNightRead?h('span','srOnly'):null
+ if(nightLive){
+  nightLive.setAttribute('aria-live','polite')
+  nightLive.setAttribute('aria-atomic','true')
+ }
+ const announceNight=(msg:string)=>{
+  if(!nightLive)return
+  nightLive.textContent=''
+  queueMicrotask(()=>{
+   if(!disposed&&dialog.open&&nightLive.isConnected)nightLive.textContent=msg
+  })
+ }
+ const syncNightUI=()=>{
+  if(!canNightRead)return
+  const dark=isDarkOrBlack()
+  if(!dark&&nightMode)nightMode=false
+  const show=dark&&Boolean(activeFrame)
+  if(activeFrame)activeFrame.classList.toggle('pdfNight',show&&nightMode)
+  if(nightBtn){
+   nightBtn.hidden=!show
+   nightBtn.setAttribute('aria-pressed',String(nightMode))
+   nightBtn.textContent=t(nightMode
+    ?'夜间阅读：开|Night reading: On|夜間閲覧：オン'
+    :'夜间阅读：关|Night reading: Off|夜間閲覧：オフ')
+  }
+ }
+ if(canNightRead&&opts?.tools){
+  nightBtn=btn('夜间阅读：关|Night reading: Off|夜間閲覧：オフ',()=>{
+   if(disposed||!dialog.open||!activeFrame||!isDarkOrBlack())return
+   nightMode=!nightMode
+   syncNightUI()
+   announceNight(t(nightMode
+    ?'已开启 PDF 夜间阅读（亮度 85%）|PDF night reading enabled (85% brightness)|PDF 夜間閲覧をオンにしました（明るさ 85%）'
+    :'已关闭 PDF 夜间阅读（恢复原始亮度）|PDF night reading disabled (original brightness)|PDF 夜間閲覧をオフにしました（元の明るさに戻しました）'))
+  },'outline')
+  nightBtn.hidden=true
+  nightBtn.setAttribute('aria-pressed','false')
+  opts.tools.append(nightBtn)
+  if(typeof MutationObserver==='function'){
+   modeObserver=new MutationObserver(()=>{if(!disposed)syncNightUI()})
+   modeObserver.observe(document.documentElement,{attributes:true,attributeFilter:['data-mode']})
+  }
+ }
  const revokeURL=()=>{if(url){URL.revokeObjectURL(url);url=''}}
  const releaseFrame=()=>{
   if(activeFrame){
    try{activeFrame.src='about:blank'}catch{}
    activeFrame=null
   }
+  syncNightUI()
  }
- const disposeView=()=>{disposed=true;reqSeq++;ctrl?.abort();ctrl=null;releaseFrame();revokeURL()}
+ const disposeView=()=>{disposed=true;reqSeq++;ctrl?.abort();ctrl=null;modeObserver?.disconnect();modeObserver=null;nightBtn?.remove();nightBtn=null;releaseFrame();revokeURL()}
  dialog.addEventListener('close',disposeView,{once:true})
  opts?.signal?.addEventListener('abort',disposeView,{once:true})
  const run=async()=>{
@@ -147,9 +197,12 @@ export function documentView(body:HTMLElement,dialog:HTMLDialogElement,x:Entry,p
    activeFrame=frame
    if(opts?.isOffice&&!opts?.isPublic){
     body.replaceChildren(h('p','viewerNotice wrap',t('预览效果可能与原文件略有不同。|Preview may differ slightly from the original file.|プレビューは元のファイルと若干異なる場合があります。')),frame)
+   }else if(nightLive){
+    body.replaceChildren(frame,nightLive)
    }else{
     body.replaceChildren(frame)
    }
+   syncNightUI()
    if(focusAfterRun&&canRecoverPreviewFocus(dialog,body)){
     focusAfterRun=false
     dialog.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
