@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {ApiError,api,base,download,response,type Entry} from './api'
-import {btn,card,closeText,date,div,h,hint,input,lang,load,message,modal,row,select,size,t,title,toast,retry,empty,trackIme} from './ui'
+import {btn,card,closeText,copyStrict,date,div,h,hint,input,lang,load,message,modal,row,select,size,t,title,toast,retry,empty,trackIme} from './ui'
 import {markdown} from './pages'
 
 export function param(path:string,k:string,value:string){
@@ -360,6 +360,7 @@ function parseCSV(text:string,maxRows:number):{rows:string[][];truncated:boolean
 }
 
 const TEXT_PREVIEW_CAP=524288
+const COPY_ALL_MAX_BYTES=1048576
 const HIGHLIGHT_MAX_CHARS=131072
 const HIGHLIGHT_MAX_LINES=4000
 const HIGHLIGHT_MAX_TOKENS=20000
@@ -963,7 +964,7 @@ async function readBoundedPreview(r:Response,maxBytes:number,signal:AbortSignal)
  return {buffer:out.buffer,reachedCap}
 }
 
-export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:string,opts?:{notice?:string;onNonText?:()=>void;signal?:AbortSignal;previewOnly?:boolean;isPublic?:boolean;onAuthLost?:()=>void}){
+export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:string,opts?:{notice?:string;onNonText?:()=>void;signal?:AbortSignal;previewOnly?:boolean;isPublic?:boolean;onAuthLost?:()=>void;allowCopyAll?:boolean;copyFullPath?:string;isCopyAuthorized?:()=>boolean}){
  const coding=select('encoding',{'utf-8':'UTF-8',gb18030:'GB18030',shift_jis:'Shift JIS','utf-16le':'UTF-16LE','utf-16be':'UTF-16BE'})
  coding.setAttribute('aria-label',t('文本编码|Text encoding|文字コード'))
  const find=input('query','search')
@@ -978,23 +979,28 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  let wordWrap=true
  const ctrl=new AbortController()
  let reqCtrl:AbortController|null=null
+ let copyCtrl:AbortController|null=null
  let reqSeq=0
+ let copySeq=0
  let focusAfterRetry=false
  const findIme=trackIme(find,ctrl.signal)
  const dialog=body.closest('dialog')
- const abort=()=>{ctrl.abort();reqCtrl?.abort();reqCtrl=null}
+ const abort=()=>{ctrl.abort();reqCtrl?.abort();reqCtrl=null;copyCtrl?.abort();copyCtrl=null}
  dialog?.addEventListener('close',abort,{once:true})
  opts?.signal?.addEventListener('abort',abort,{once:true})
- function show(buffer:ArrayBuffer,partial:boolean,totalBytes?:number){
+ function show(buffer:ArrayBuffer,partial:boolean,totalBytes?:number,initialEtag=''){
  if(ctrl.signal.aborted||(dialog&&!dialog.open))return
  coding.value=detectTextEncoding(buffer,partial)
- const wrapLive=h('span','srOnly')
- wrapLive.setAttribute('aria-live','polite')
- wrapLive.setAttribute('aria-atomic','true')
- body.replaceChildren(area,wrapLive)
+ const statusLive=h('span','srOnly')
+ statusLive.setAttribute('aria-live','polite')
+ statusLive.setAttribute('aria-atomic','true')
+ body.replaceChildren(area,statusLive)
  let mdToggle:HTMLButtonElement|null=null
  let csvToggle:HTMLButtonElement|null=null
  let wrapToggle:HTMLButtonElement|null=null
+ let copyBtn:HTMLButtonElement|null=null
+ let copyBusy=false
+ let verifiedFullBuf:ArrayBuffer|null=null
  const syncToggles=(showingPlainPre:boolean)=>{
   if(mdToggle)mdToggle.setAttribute('aria-pressed',String(renderMD))
   if(csvToggle)csvToggle.setAttribute('aria-pressed',String(renderCSV))
@@ -1006,15 +1012,139 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
     :'自动换行：关|Word wrap: Off|折り返し：オフ')
   }
  }
- const announceWrap=()=>{
-  wrapLive.textContent=''
+ const announceStatus=(msg:string)=>{
+  statusLive.textContent=''
   queueMicrotask(()=>{
-   if(!ctrl.signal.aborted&&wrapLive.isConnected){
-    wrapLive.textContent=t(wordWrap
-     ?'已开启自动换行|Word wrap enabled|折り返しをオンにしました'
-     :'已关闭自动换行，长行可横向滚动|Word wrap disabled; long lines scroll horizontally|折り返しをオフにしました。長い行は横スクロールできます')
-   }
+   if(!ctrl.signal.aborted&&statusLive.isConnected)statusLive.textContent=msg
   })
+ }
+ const announceWrap=()=>{
+  announceStatus(t(wordWrap
+   ?'已开启自动换行|Word wrap enabled|折り返しをオンにしました'
+   :'已关闭自动换行，长行可横向滚动|Word wrap disabled; long lines scroll horizontally|折り返しをオフにしました。長い行は横スクロールできます'))
+ }
+ const decodeBytes=(buf:ArrayBuffer):string=>{
+  try{return new TextDecoder(coding.value).decode(buf)}
+  catch{return new TextDecoder('utf-8').decode(buf)}
+ }
+ const isCopyActive=()=>!ctrl.signal.aborted&&(!dialog||dialog.open)&&(!opts?.isCopyAuthorized||opts.isCopyAuthorized())
+ const canCopyAll=Boolean(
+  opts?.allowCopyAll
+  &&!opts?.previewOnly
+  &&!opts?.isPublic
+  &&(!opts?.isCopyAuthorized||opts.isCopyAuthorized())
+  &&buffer.byteLength>0
+  &&(
+   (!partial&&buffer.byteLength<=COPY_ALL_MAX_BYTES)
+   ||(partial&&typeof totalBytes==='number'&&Number.isFinite(totalBytes)&&totalBytes>buffer.byteLength&&totalBytes<=COPY_ALL_MAX_BYTES&&Boolean(initialEtag)&&Boolean(opts?.copyFullPath))
+  )
+ )
+ const copyAllLabel=()=>t('复制全部|Copy all|すべてコピー')
+ const restoreCopyFocus=()=>{
+  if(copyBtn&&copyBtn.isConnected&&!copyBtn.hidden&&!copyBtn.disabled)copyBtn.focus({preventScroll:true})
+ }
+ const failCopy=(msg:string)=>{
+  if(!isCopyActive())return
+  toast(msg,true)
+  announceStatus(msg)
+ }
+ const runCopyAll=async()=>{
+  if(!canCopyAll||copyBusy||!isCopyActive())return
+  copyBusy=true
+  try{
+  let fullBuf:ArrayBuffer|null=!partial?buffer:verifiedFullBuf
+  if(!fullBuf){
+   if(!opts?.copyFullPath||!initialEtag||typeof totalBytes!=='number'||!Number.isFinite(totalBytes)||totalBytes<=buffer.byteLength||totalBytes>COPY_ALL_MAX_BYTES)return
+   if(copyBtn){
+    copyBtn.disabled=true
+    copyBtn.setAttribute('aria-busy','true')
+    copyBtn.textContent=t('正在读取全文…|Loading full text…|全文を読み込み中…')
+   }
+   copyCtrl?.abort()
+   const cc=new AbortController()
+   copyCtrl=cc
+   const mySeq=++copySeq
+   const stale=()=>!isCopyActive()||cc.signal.aborted||mySeq!==copySeq
+   try{
+    const r=await response(opts.copyFullPath.slice(base.length),'GET',undefined,{Range:'bytes=0-'+(COPY_ALL_MAX_BYTES-1)},cc.signal)
+    if(stale()){await r.body?.cancel().catch(()=>{});return}
+    const ct=(r.headers.get('Content-Type')||'').split(';')[0].trim().toLowerCase()
+    if(ct&&!ct.startsWith('text/')&&ct!=='application/json'&&ct!=='application/xml'){
+     await r.body?.cancel().catch(()=>{})
+     failCopy(t('读取完整原文失败，未复制；请稍后重试。|Failed to load full text; nothing was copied. Please try again.|全文の読み込みに失敗したためコピーを中止しました。しばらくしてからお試しください。'))
+     return
+    }
+    const fullEtag=(r.headers.get('ETag')||'').trim()
+    if(!fullEtag||fullEtag!==initialEtag){
+     await r.body?.cancel().catch(()=>{})
+     failCopy(t('文件版本已变化，未复制；请重新打开预览后再试。|File version changed; nothing was copied. Reopen preview and try again.|ファイルのバージョンが変更されたためコピーを中止しました。プレビューを開き直してお試しください。'))
+     return
+    }
+    if(r.headers.get('X-Preview-Truncated')==='1'){
+     await r.body?.cancel().catch(()=>{})
+     failCopy(t('未能校验完整原文（文件已超过 1 MB 或传输被截断），未复制。|Could not verify full text (file exceeds 1 MB or transfer was truncated); nothing was copied.|全文の完全性を確認できなかったため（1 MB 超または転送中断）、コピーを中止しました。'))
+     return
+    }
+    const {buffer:fetched,reachedCap}=await readBoundedPreview(r,COPY_ALL_MAX_BYTES,cc.signal)
+    if(stale())return
+    const totalHdrRaw=r.headers.get('X-Preview-Total-Bytes')
+    const totalHdr=totalHdrRaw&&/^\d+$/.test(totalHdrRaw.trim())?Number(totalHdrRaw.trim()):NaN
+    const clRaw=r.headers.get('Content-Length')
+    const cl=clRaw&&/^\d+$/.test(clRaw.trim())?Number(clRaw.trim()):NaN
+    let complete=false
+    if(!reachedCap&&(!Number.isFinite(totalHdr)||totalHdr===totalBytes)&&fetched.byteLength===totalBytes&&totalBytes<=COPY_ALL_MAX_BYTES){
+     if(r.status===206){
+      const m=/^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec((r.headers.get('Content-Range')||'').trim())
+      if(m&&Number(m[1])===0&&Number(m[3])===totalBytes&&Number(m[2])===totalBytes-1)complete=true
+     }else if(r.status===200){
+      if(!Number.isFinite(cl)||cl===totalBytes)complete=true
+     }
+    }
+    if(!complete){
+     failCopy(t('未能校验完整原文（文件已超过 1 MB 或传输被截断），未复制。|Could not verify full text (file exceeds 1 MB or transfer was truncated); nothing was copied.|全文の完全性を確認できなかったため（1 MB 超または転送中断）、コピーを中止しました。'))
+     return
+    }
+    const headBytes=new Uint8Array(buffer)
+    const fullBytes=new Uint8Array(fetched)
+    if(fullBytes.length<headBytes.length){
+     failCopy(t('未能校验完整原文（文件已超过 1 MB 或传输被截断），未复制。|Could not verify full text (file exceeds 1 MB or transfer was truncated); nothing was copied.|全文の完全性を確認できなかったため（1 MB 超または転送中断）、コピーを中止しました。'))
+     return
+    }
+    for(let k=0;k<headBytes.length;k++){
+     if(headBytes[k]!==fullBytes[k]){
+      failCopy(t('文件版本已变化，未复制；请重新打开预览后再试。|File version changed; nothing was copied. Reopen preview and try again.|ファイルのバージョンが変更されたためコピーを中止しました。プレビューを開き直してお試しください。'))
+      return
+     }
+    }
+    verifiedFullBuf=fetched
+    fullBuf=fetched
+   }catch(e){
+    if(stale())return
+    if(e instanceof ApiError&&(e.status===401||e.status===403||e.status===404||e.status===410||e.status===429)){
+     failCopy(message(e))
+    }else{
+     failCopy(t('读取完整原文失败，未复制；请稍后重试。|Failed to load full text; nothing was copied. Please try again.|全文の読み込みに失敗したためコピーを中止しました。しばらくしてからお試しください。'))
+    }
+    return
+   }finally{
+    if(copyCtrl===cc)copyCtrl=null
+    if(copyBtn&&!ctrl.signal.aborted){
+     copyBtn.disabled=false
+     copyBtn.removeAttribute('aria-busy')
+     copyBtn.textContent=copyAllLabel()
+    }
+   }
+  }
+  if(!fullBuf||!isCopyActive())return
+  const fullText=decodeBytes(fullBuf)
+  if(!fullText)return
+  const copied=await copyStrict(fullText,'已复制全部文本|Copied full text|全文をコピーしました',false,restoreCopyFocus,{signal:ctrl.signal,isActive:isCopyActive})
+  if(copied&&isCopyActive()){
+   announceStatus(t('已复制全部文本|Copied full text|全文をコピーしました'))
+  }
+  }finally{
+   copyBusy=false
+  }
  }
  const partialNotice=()=>{
   const hasTotal=typeof totalBytes==='number'&&Number.isFinite(totalBytes)&&totalBytes>buffer.byteLength
@@ -1038,8 +1168,7 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  const render=()=>{
  if(cachedEnc!==coding.value){
   cachedEnc=coding.value
-  try{cachedRaw=new TextDecoder(coding.value).decode(buffer)}
-  catch{cachedRaw=new TextDecoder('utf-8').decode(buffer)}
+  cachedRaw=decodeBytes(buffer)
   cachedLines=cachedRaw.split(/\r?\n/)
   cachedText=cachedLines.join('\n')
   if(codeLang){
@@ -1151,6 +1280,10 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
   wrapToggle=btn('自动换行：开|Word wrap: On|折り返し：オン',()=>{wordWrap=!wordWrap;render();announceWrap()},'outline')
   tools.append(wrapToggle)
  }
+ if(canCopyAll&&!copyBtn){
+  copyBtn=btn('复制全部|Copy all|すべてコピー',()=>{void runCopyAll()},'outline')
+  tools.append(copyBtn)
+ }
  render()
  if(focusAfterRetry&&canRecoverPreviewFocus(dialog,body)){
   focusAfterRetry=false
@@ -1201,8 +1334,9 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
     }
     if(!Number.isFinite(totalBytes)&&Number.isFinite(cl))totalBytes=cl
    }
+   const etagRaw=(r.headers.get('ETag')||'').trim()
    const partial=r.headers.get('X-Preview-Truncated')==='1'||reachedCap||(Number.isFinite(totalBytes)&&totalBytes>buffer.byteLength)
-   show(buffer,partial,Number.isFinite(totalBytes)&&totalBytes>0?totalBytes:undefined)
+   show(buffer,partial,Number.isFinite(totalBytes)&&totalBytes>0?totalBytes:undefined,etagRaw)
   }catch(e){
    if(ctrl.signal.aborted||rc.signal.aborted||seq!==reqSeq||(dialog&&!dialog.open))return
    const shouldFocus=focusAfterRetry&&canRecoverPreviewFocus(dialog,body)

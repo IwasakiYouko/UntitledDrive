@@ -795,6 +795,11 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
     if(readersMounted||myLoadSeq!==readersLoadSeq||!d.open||liveAccessLost||liveViewCtrl.signal.aborted)return
     readersMounted=true
     body.replaceChildren()
+   const hasInSiteCopyPerm=(entry:Entry)=>!publicPath&&!previewOnly&&(entry.permission==='owner'||entry.permission==='write'||entry.permission==='read')
+   const allowCopyAll=hasInSiteCopyPerm(cur)
+   const copyVer=String(cur.previewVersion||cur.versionId||'')
+   const copyPathFor=(basePath:string)=>allowCopyAll&&copyVer?param(basePath,'versionId',copyVer):undefined
+   const isCopyAuth=()=>!liveAccessLost&&hasInSiteCopyPerm(cur)
    if(isTS){
     const modeTools=row()
     let tsMode:'text'|'video'='text'
@@ -808,11 +813,15 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      modeTools.replaceChildren()
      const ctrl=new AbortController()
      cleanup=()=>ctrl.abort()
-     textView(body,modeTools,explicit?param(src('preview'),'mode','text'):src('preview'),x.name,{
+     const textPath=explicit?param(src('preview'),'mode','text'):src('preview')
+     textView(body,modeTools,textPath,x.name,{
       signal:ctrl.signal,
       previewOnly,
       isPublic:!!publicPath,
       onAuthLost,
+      allowCopyAll,
+      copyFullPath:copyPathFor(textPath),
+      isCopyAuthorized:isCopyAuth,
       notice:'当前按纯文本（TypeScript）预览，不执行文件内容；若是 MPEG-TS 传输流，可切换为视频流播放。|Previewing as plain text (TypeScript); file content is never executed. Switch to video stream if this is an MPEG-TS transport stream.|プレーンテキスト（TypeScript）として表示中（実行しません）。MPEG-TS動画の場合は動画ストリームへ切替できます。',
       onNonText:explicit?undefined:()=>openVideo()
      })
@@ -2048,7 +2057,19 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      }
     }
    }else if(kind==='pdf'||kind==='office')documentView(body,d,x,src('preview'),{isOffice:kind==='office',isPublic:!!publicPath,previewOnly,officePreview:offInfo,onDownload:previewOnly?undefined:()=>download(src('download'),x.name),onAuthLost,signal:liveViewCtrl.signal})
-   else if(kind==='text')textView(body,tools,src('preview'),x.name,{previewOnly,isPublic:!!publicPath,onAuthLost,signal:liveViewCtrl.signal,...(isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:{})})
+   else if(kind==='text'){
+    const textPath=src('preview')
+    textView(body,tools,textPath,x.name,{
+     previewOnly,
+     isPublic:!!publicPath,
+     onAuthLost,
+     signal:liveViewCtrl.signal,
+     allowCopyAll,
+     copyFullPath:copyPathFor(textPath),
+     isCopyAuthorized:isCopyAuth,
+     ...(isSVG?{notice:'SVG 仅按纯文本源码预览，不会作为可执行文档渲染。|SVG is previewed strictly as plain text source and is never executed.|SVG は安全のためプレーンテキストとしてのみ表示され、実行されません。'}:{})
+    })
+   }
     else if(isZip)archiveView(body,src,{readOnly:!!publicPath||previewOnly,previewOnly,isPublic:!!publicPath,onAuthLost,signal:liveViewCtrl.signal})
     if(fromRetry&&d.open&&!liveAccessLost){
      const openDialogs=document.querySelectorAll('dialog[open]')
