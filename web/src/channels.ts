@@ -43,11 +43,14 @@ export function providerState(name:string,info:CaptchaLoadInfo):{state:CaptchaRu
   failedReasons.delete(name)
   return {state:'ready'}
  }
+ if(!isAllowedLocalScriptUrl(info.scriptUrl)){
+  failedReasons.delete(name)
+  return {state:'script_missing'}
+ }
  if(loadingPromises.has(name))return {state:'loading'}
  const err=failedReasons.get(name)
  if(err)return {state:'failed',error:err}
- if(isAllowedLocalScriptUrl(info.scriptUrl))return {state:'pending_load'}
- return {state:'script_missing'}
+ return {state:'pending_load'}
 }
 
 export function clearProviderFailure(name:string){

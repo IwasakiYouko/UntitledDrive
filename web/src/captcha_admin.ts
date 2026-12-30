@@ -47,6 +47,8 @@ export async function verification(routes:Data={},signal?:AbortSignal){
   if(c==='unknown')return {state:'unknown'}
   return chMod.providerState(String(p.id),{configured:c==='yes',scriptUrl:typeof p.scriptUrl==='string'?p.scriptUrl:''})
  }
+ const isSelectableNewState=(st:string)=>st==='ready'||st==='pending_load'||st==='loading'||st==='failed'
+ const savedRouteOf=(scene:string)=>String(routeMap[scene]||'local')
 
  const stateTagFor=(st:string)=>{
   switch(st){
@@ -62,29 +64,44 @@ export async function verification(routes:Data={},signal?:AbortSignal){
 
  const routesBox=card(
   title('分场景验证|Verification by action|操作別認証'),
-  hint('全新安装默认全部场景使用「内置·计算验证」（不连接外部服务）。已配置且具备同源按需脚本（或已就绪）的第三方渠道无需提前加载即可选用；未启用渠道绝不预加载任何脚本，校验失败时严格拒绝（不静默降级）。|Fresh installs default every action to built-in local verification (zero external calls). Configured providers with an on-demand same-origin widget script (or already loaded) are selectable without eager loading; disabled providers never load scripts, and verification failures fail closed without silent downgrade.|新規インストール時はすべて内蔵ローカル認証です。同一オリジンのオンデマンド部品がある設定済みプロバイダーは事前読み込みなしで選択でき、無効時は一切読み込みません（失敗時は自動ダウングレードせず拒否）。')
+  hint('全新安装默认全部场景使用「内置·计算验证」（不连接外部服务）。已配置且具备同源按需脚本（待加载）或已注册可用组件的第三方渠道可直接选用；既无同源脚本又无可用组件的渠道禁止新选，以防用户无法完成验证（已有旧配置仍保留可读与切走，无关修改不会覆盖旧值）；校验失败严格拒绝，不静默降级。|Fresh installs default every action to built-in local verification (zero external calls). Configured providers that are ready or have a same-origin on-demand script (pending load) are selectable; providers with neither a same-origin script nor a ready widget cannot be newly selected so users are not locked out (existing saved routes remain readable, switchable, and preserved across unrelated edits). Failures always fail closed without silent downgrade.|新規インストール時はすべて内蔵ローカル認証です。利用可能または同一オリジン部品（待機中）のある設定済みチャネルは選択できます。部品・スクリプトの両方がないチャネルは新規選択できません（既存設定の閲覧・切替および無関係な保存での保持は維持されます）。失敗時は自動ダウングレードせず拒否します。')
  )
+ const routeNoticeHost=div()
 
  const sceneSelects:Record<string,HTMLSelectElement>={}
  const previewList=h('ul','stack')
  const renderPreview=()=>{
   const nodes:HTMLElement[]=[]
+  const legacyMissingScenes:string[]=[]
   for(const [scene,label] of Object.entries(scenes)){
-   const cur=sceneSelects[scene]?.value||String(routeMap[scene]||'local')
+   const cur=sceneSelects[scene]?.value||savedRouteOf(scene)
    const prov=providers.find(p=>p.id===cur)
+   const st=cur==='local'?'local':runtimeOf(prov).state
+   if(cur!=='local'&&st==='script_missing')legacyMissingScenes.push(`${t(label)}（${providerLabel(cur)}）`)
    const badge=cur==='local'
     ?h('span','stateTag poolTag','✓ '+t('内置默认（S2）|Built-in default (S2)|内蔵既定（S2）'))
-    :stateTagFor(runtimeOf(prov).state)
+    :stateTagFor(st)
    nodes.push(h('li','row',h('strong','',t(label)),h('span','wrap',providerLabel(cur)),badge))
   }
   previewList.replaceChildren(...nodes)
+  const notices:HTMLElement[]=[]
+  const anyScriptMissing=providers.some(p=>!['local','image'].includes(String(p.id))&&runtimeOf(p).state==='script_missing')
+  if(legacyMissingScenes.length){
+   const n=h('p','envNotice wrap',t('! 当前已有场景绑定了缺少同源前端组件的渠道：|! Saved scene(s) currently reference a channel missing a same-origin frontend widget: |! 既存のシーンに同一オリジン部品のないチャネルが割り当てられています：')+legacyMissingScenes.join('、')+'。'+t('为兼容旧配置，未改动该场景的保存不会覆盖原值；为避免普通用户无法完成验证，请在服务器 DRIVE_CAPTCHA 为该渠道补配同源 scriptUrl（相对路径如 /captcha/xxx.js），或将其切换为「内置·计算验证」或其他已就绪/待加载渠道。|For compatibility, unrelated saves will preserve this value; to avoid blocking users, add a same-origin scriptUrl (e.g. /captcha/xxx.js) in server DRIVE_CAPTCHA or switch the scene to built-in or a ready/pending-load channel.|互換性のため無関係な保存では既存値を保持しますが、ユーザーが認証できなくなるのを防ぐためサーバーの DRIVE_CAPTCHA に同一オリジンの scriptUrl を設定するか、内蔵または利用可能／待機中のチャネルへ切り替えてください。'))
+   n.setAttribute('role','status')
+   notices.push(n)
+  }else if(anyScriptMissing){
+   notices.push(hint('部分渠道已在服务端配置回环密钥但缺少同源前端脚本（scriptUrl）且页面未注册官方组件：这些渠道暂不可新选为场景验证，请先在服务器 DRIVE_CAPTCHA 补配同源相对路径 scriptUrl（如 /captcha/xxx.js）后再选用，下方仍可手动测试后端校验接口。|Some server-configured channels lack both a same-origin scriptUrl and a loaded widget, so they cannot be newly selected for scenes yet. Configure a same-origin scriptUrl (e.g. /captcha/xxx.js) in server DRIVE_CAPTCHA first; backend manual token testing remains available below.|一部チャネルはサーバー設定済みですが同一オリジン scriptUrl と登録済み部品の両方がないため新規選択できません。先にサーバーの DRIVE_CAPTCHA に同一オリジンの scriptUrl を設定してください（下のサーバー手動テストは利用可能です）。'))
+  }
+  routeNoticeHost.replaceChildren(...notices)
  }
 
- const syncSelectOptions=()=>{
+ const syncSelectOptions=(useSaved=false)=>{
   for(const [scene] of Object.entries(scenes)){
    const sel=sceneSelects[scene]
    if(!sel)continue
-   const curVal=sel.value||String(routeMap[scene]||'local')
+   const savedVal=savedRouteOf(scene)
+   const curVal=useSaved?savedVal:(sel.value||savedVal)
    const opts:Record<string,string>={local}
    for(const p of providers){
     const pid=String(p.id)
@@ -94,22 +111,27 @@ export async function verification(routes:Data={},signal?:AbortSignal){
      opts[pid]=providerLabel(pid)+' · '+t('可用|Ready|利用可能')
     }else if(rt.state==='pending_load'){
      opts[pid]=providerLabel(pid)+' · '+t('待加载|On demand|オンデマンド')
+    }else if(rt.state==='loading'){
+     opts[pid]=providerLabel(pid)+' · '+t('加载中|Loading|読込中')
     }else if(rt.state==='failed'){
      opts[pid]=providerLabel(pid)+' · '+t('加载失败（可重试）|Load failed (retry)|読込失敗（再試行可）')
-    }else if(rt.state==='script_missing'){
-     opts[pid]=providerLabel(pid)+' · '+t('已配置（缺同源脚本）|Configured (no local script)|設定済み（部品なし）')
     }
    }
-   if(!opts[curVal]){
-    const rt=runtimeOf(providers.find(p=>p.id===curVal))
-    const suffix=rt.state==='unknown'?'状态未知|Status unknown|状態不明':'未配置|Not configured|未設定'
-    opts[curVal]=providerLabel(curVal)+' · '+t(suffix)
+   if(savedVal!=='local'&&!opts[savedVal]){
+    const rt=runtimeOf(providers.find(p=>p.id===savedVal))
+    const suffix=rt.state==='script_missing'
+     ?'当前已保存 · 缺同源脚本（建议补配或切走）|Saved · missing local script (fix or switch)|保存済み・部品なし（補完または切替推奨）'
+     :rt.state==='unknown'
+      ?'当前已保存 · 状态未知|Saved · status unknown|保存済み・状態不明'
+      :'当前已保存 · 未配置|Saved · not configured|保存済み・未設定'
+    opts[savedVal]=providerLabel(savedVal)+' · '+t(suffix)
    }
+   const effectiveVal=Object.hasOwn(opts,curVal)?curVal:(Object.hasOwn(opts,savedVal)?savedVal:'local')
    sel.replaceChildren()
    for(const [val,txt] of Object.entries(opts)){
     const o=h('option','',val==='local'?t(txt):txt)
     o.value=val
-    if(val===curVal)o.selected=true
+    if(val===effectiveVal)o.selected=true
     sel.append(o)
    }
   }
@@ -342,6 +364,7 @@ export async function verification(routes:Data={},signal?:AbortSignal){
      const metaParts=[
       `${t('强度|Strength|強度')}：${String(p.strength||'S3')}`,
       isCfg&&p.scriptUrl?`${t('同源组件脚本|Same-origin script|同一オリジン部品')}：${String(p.scriptUrl)}`:'',
+      rt.state==='script_missing'?t('暂不可新选：请在服务器 DRIVE_CAPTCHA 补配同源相对路径 scriptUrl（如 /captcha/xxx.js）或预注册官方组件|Cannot be newly selected yet: configure a same-origin scriptUrl (e.g. /captcha/xxx.js) in server DRIVE_CAPTCHA or register the official widget|新規選択不可：サーバー DRIVE_CAPTCHA に同一オリジンの scriptUrl を設定するか公式部品を登録してください'):'',
       rt.state==='failed'&&rt.error?rt.error:''
      ].filter(Boolean)
      return h('div','providerCard stack',
@@ -355,16 +378,28 @@ export async function verification(routes:Data={},signal?:AbortSignal){
  }
 
  renderChannelList()
- syncSelectOptions()
- routesBox.append(h('div','siteReadOnlyBox stack',
+ syncSelectOptions(true)
+ routesBox.append(routeNoticeHost,h('div','siteReadOnlyBox stack',
   h('strong','',t('当前草稿生效预览（只读）|Draft routing preview (read-only)|現在の下書きプレビュー（読み取り専用）')),
   previewList
  ))
 
  return {routesBox,checks,apply:(v:Data)=>{
   v.routes={}
-  for(const scene of Object.keys(scenes)){
-   v.routes[scene]=v['scene.'+scene]
+  for(const [scene,label] of Object.entries(scenes)){
+   const chosen=String(v['scene.'+scene]||'local')
+   const savedVal=savedRouteOf(scene)
+   if(chosen!=='local'&&chosen!==savedVal){
+    const prov=providers.find(p=>p.id===chosen)
+    const st=runtimeOf(prov).state
+    if(!isSelectableNewState(st)){
+     if(st==='script_missing'){
+      throw Error(`${t(label)}（${providerLabel(chosen)}）：${t('该渠道缺少同源前端组件脚本（scriptUrl）且页面未注册官方组件，无法新保存为场景验证，否则普通用户将无法完成验证；请先在服务器 DRIVE_CAPTCHA 补配同源 scriptUrl 或改选「内置·计算验证」及其他可用/待加载渠道。|This provider has neither a same-origin widget script (scriptUrl) nor a registered widget, so it cannot be newly saved (users would be unable to complete verification). Configure a same-origin scriptUrl in server DRIVE_CAPTCHA or select built-in or another ready/pending-load channel.|同一オリジン部品（scriptUrl）も登録済みコンポーネントもないため新規保存できません（ユーザーが認証できなくなります）。サーバーの DRIVE_CAPTCHA に同一オリジン scriptUrl を設定するか、内蔵または利用可能／待機中のチャネルを選択してください。')}`)
+     }
+     throw Error(`${t(label)}（${providerLabel(chosen)}）：${t('该渠道当前未就绪或未配置，无法新保存为场景验证；请选择「内置·计算验证」或已就绪/待加载渠道。|This channel is not configured or unavailable and cannot be newly saved; choose built-in or a ready/pending-load channel.|このチャネルは未設定または利用不可のため新規保存できません。内蔵または利用可能／待機中のチャネルを選択してください。')}`)
+    }
+   }
+   v.routes[scene]=chosen
    delete v['scene.'+scene]
   }
  }}
