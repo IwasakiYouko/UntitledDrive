@@ -2647,7 +2647,7 @@ export function account(page:string,signal?:AbortSignal){
   unbindBtn.setAttribute('aria-label',`${t(unbind)}：${pName}`)
   return row(pName,unbindBtn)
  }),
- ...options.map((p:Data)=>btn(t('绑定|Link|連携')+' '+providerName(p.id,p.name),()=>oauth(p.id,true))),!options.length&&!bound.length&&hint('暂无可用方式|No providers enabled|利用できるサービスはありません')]
+ ...options.map((p:Data)=>{const d=String(p.displayName||'').trim();const lbl=d&&d!==String(p.name||'')?d:providerName(p.id,String(p.name||''));return btn(t('绑定|Link|連携')+' '+lbl,()=>oauth(p.id,true))}),!options.length&&!bound.length&&hint('暂无可用方式|No providers enabled|利用できるサービスはありません')]
  },signal)
  }
  if(pendingSettingsFocus){

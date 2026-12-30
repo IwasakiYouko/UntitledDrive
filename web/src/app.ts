@@ -620,7 +620,7 @@ export function mount(root:HTMLElement){
   rawReturnTo=qs.get('returnTo')||qs.get('next')||searchQs.get('returnTo')||searchQs.get('next')||''
  }catch{}
  const challenge=document.querySelector<HTMLMetaElement>('meta[name=drive-challenge]')
- if(challenge||/^\/api\/v1\/auth\/(oauth2|oidc|wechat|wechat-in|qq|alipay)\/callback$/.test(location.pathname)){
+ if(challenge||/^\/api\/v1\/auth\/(oauth2|oidc|google|microsoft|github|wechat|wechat-in|qq|alipay)\/callback$/.test(location.pathname)){
  const path=location.pathname.slice(base.length)+location.search
  history.replaceState(null,'','/')
  const box=div()
@@ -630,6 +630,11 @@ export function mount(root:HTMLElement){
   try{
   challenge?.remove()
   const result:Record<string,any>=challenge?{challengeId:challenge.content}:await api(path)
+  if(result.testLogin){
+   toast(t('快捷登录测试通过（未创建登录会话）|Test sign-in passed (no user session created)|テストログインに成功しました（セッションは作成していません）'))
+   location.replace('/#/admin/providers?tested='+encodeURIComponent(String(result.provider||'')))
+   return []
+  }
   if(result.challengeId)return [title('二次验证|Two-step verification|二段階認証'),topErrorForm('登录|Sign in|ログイン',async v=>{
   try{
    await post('/login/totp',{...v,challengeId:result.challengeId})

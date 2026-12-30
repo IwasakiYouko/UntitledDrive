@@ -135,6 +135,7 @@ const errors:Data={
  office_conversion_failed:'无法生成该文档的在线预览|Unable to generate an online preview for this document|この文書のオンラインプレビューを生成できませんでした',
  office_invalid_output:'未能生成有效的文档预览|Could not generate a valid document preview|有効な文書プレビューを生成できませんでした',
  provider:'登录服务不可用|Sign-in service unavailable|ログインサービスを利用できません',
+ test_login_required:'启用前请先完成该快捷登录渠道的测试登录|Complete test sign-in for this provider before enabling it|有効化する前に、この外部ログイン方式のテストログインを完了してください',
  quota:'空间不足，可在空间分析中清理|Insufficient space — clean up in Storage space|空き容量が不足しています。「ストレージ分析」から整理できます',
  capacity:'服务器存储空间不足（非个人配额问题），请联系管理员处理；清理个人文件不一定能解决|Server storage space is insufficient (not your personal quota). Contact an administrator; deleting your files may not help.|サーバーの空き容量が不足しています（個人容量ではありません）。管理者に連絡してください（ご自身のファイルを整理しても解決しない場合があります）',
  pool_no_single_fit:'没有能放下这个文件的存储空间，请联系管理员；清理你的文件不一定能解决|There is no storage space large enough for this file. Contact your administrator; deleting your files may not help.|このファイルが入る保存領域がありません。管理者に連絡してください（自分のファイルを整理しても解決しない場合があります）',

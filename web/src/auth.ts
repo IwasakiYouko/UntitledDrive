@@ -626,13 +626,14 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
     })
     if(provBox)kids.push(provBox,hint('已有本站账号请先登录，再到个人设置中绑定快捷登录，避免创建重复账号。|Already have an account on this site? Sign in first and link it in Settings to avoid creating a duplicate account.|すでにアカウントをお持ちの方は先にログインし、設定から連携してください（重複アカウント防止）。'))
    }else if(!token&&state.site.registration&&state.site.oauthAutoRegister&&availProviders.length){
-    const provBox=renderProviderButtons(availProviders,{
+    const regProviders=availProviders.filter((p:Data)=>p&&p.allowRegister!==false)
+    const provBox=regProviders.length?renderProviderButtons(regProviders,{
      action:'register',
      divider:'或使用以下方式注册新账号|Or create an account with|または外部アカウントで新規登録',
      onPick:p=>oauth(p,false),
      inWeChat,
      signal
-    })
+    }):null
     if(provBox)kids.push(provBox,hint('第三方首次登录将进入欢迎确认页并创建全新普通用户账号（绝不自动合并已有账号，不导入第三方头像）。已有账号请先使用本地账号登录再绑定。|First-time third-party sign-in opens a welcome screen to create a new standard account (never auto-merged with existing accounts; no third-party avatar imported). If you already have an account, sign in locally first.|初回の外部ログインでは歓迎確認画面から新規一般アカウントを作成します（既存アカウントの自動統合・外部アバター取込なし）。既存アカウントをお持ちの方は先にローカルログインしてください。'))
    }
   }
@@ -1095,15 +1096,18 @@ export async function verified(scene:string,path:string,values:Data){
 }
 let providerGroupSeq=0
 export function providerName(k:string,fallback=''){
- const names:Data={wechat:'微信扫码|WeChat QR|WeChat QR','wechat-in':'微信|WeChat|WeChat','wechat-union':'微信|WeChat|WeChat',alipay:'支付宝|Alipay|Alipay',apple:'Apple',qq:'QQ',oidc:'OIDC',oauth2:'OAuth2'}
+ const names:Data={google:'Google',microsoft:'Microsoft',github:'GitHub',wechat:'微信扫码|WeChat QR|WeChat QR','wechat-in':'微信|WeChat|WeChat','wechat-union':'微信|WeChat|WeChat',alipay:'支付宝|Alipay|Alipay',apple:'Apple',qq:'QQ',oidc:'OIDC',oauth2:'OAuth2'}
  return t(names[k]||fallback||k)
 }
 // Button-specific labels aligned with U6.1a §3 (WeChat QR / in-app distinction).
 // Named vendor official copy (SB-01) and brand logos (SB-06..08) remain undecided, so no unauthorized brand strings or substitute trademarks are used.
 function providerButtonLabel(k:string,fallback=''){
+ const custom=fallback.trim()
+ const def=providerName(k)
+ if(custom&&custom!==def&&custom!==k&&custom.toUpperCase()!==k.toUpperCase())return custom
  if(k==='wechat')return t('微信扫码登录|WeChat QR|WeChat QR')
  if(k==='wechat-in')return t('微信一键登录|WeChat|WeChat')
- return providerName(k,fallback)
+ return def
 }
 function providerAccessibleName(label:string,action:'login'|'register'|'invite'){
  const curLang=normalizeLangCode(lang())
