@@ -3188,6 +3188,43 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 			t.Fatalf("unexpected repo_sync_state defaults: %v", rs)
 		}
 
+		// Mail logs v29 (mail_002.sql) purpose constraint: replaces v12 check on upgraded legacy DB,
+		// allows all 6 approved purposes (including 'invite'), and still rejects unapproved purposes (23514).
+		purposeCons := d3.rows(`select c.conname, c.convalidated, pg_get_constraintdef(c.oid) def
+			from pg_constraint c
+			where c.conrelid='drive.mail_logs'::regclass
+			  and c.contype='c'
+			  and pg_get_constraintdef(c.oid) ilike '%purpose%'`)
+		if len(purposeCons) != 1 || purposeCons[0].s("conname") != "mail_logs_purpose_check" || !purposeCons[0].b("convalidated") {
+			t.Fatalf("v3->v29 upgraded DB expected single validated mail_logs_purpose_check, got %v", purposeCons)
+		}
+		approvedMailPurposes := []string{"test", "login", "reset", "verify", "security", "invite"}
+		for _, p := range approvedMailPurposes {
+			ins := d3.one(`insert into mail_logs(recipient_masked,purpose,channel,status,duration_ms,error_code,actor)
+				values('sy***@example.test',$1,'smtp','sent',1,'','v3-sup') returning purpose`, p)
+			if ins == nil || ins.s("purpose") != p {
+				t.Fatalf("v3->v29 upgraded DB failed to write approved mail_logs purpose %q: %v", p, ins)
+			}
+		}
+		if n := d3.one("select count(*) n from mail_logs").n("n"); n != int64(len(approvedMailPurposes)) {
+			t.Fatalf("v3->v29 upgraded DB expected %d mail_logs rows, got %d", len(approvedMailPurposes), n)
+		}
+		d3.rows("BEGIN")
+		var badPurposeSQLState string
+		pBadPurpose, okBadPurpose := catchProblem(func() {
+			defer func() { badPurposeSQLState = d3.lastSQLState }()
+			d3.rows(`insert into mail_logs(recipient_masked,purpose,channel,status,duration_ms,error_code,actor)
+				values('sy***@example.test','invalid_purpose','smtp','sent',1,'','v3-sup')`)
+		})
+		d3.rows("ROLLBACK")
+		if !okBadPurpose || pBadPurpose.status != 400 || pBadPurpose.code != "invalid" || badPurposeSQLState != "23514" {
+			t.Fatalf("v3->v29 mail_logs_purpose_check failed to reject unapproved purpose with 23514: ok=%v problem=%+v sqlstate=%q",
+				okBadPurpose, pBadPurpose, badPurposeSQLState)
+		}
+		if n := d3.one("select count(*) n from mail_logs where purpose='invalid_purpose'").n("n"); n != 0 {
+			t.Fatalf("rejected unapproved mail_logs purpose must not persist, got %d rows", n)
+		}
+
 		// C. Repeated restart is strictly idempotent (zero re-applied migrations, no double-hash, no duplicates).
 		applied = nil
 		onStorageMigrationApply = func(rev int64) { applied = append(applied, rev) }
@@ -3204,6 +3241,9 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		}
 		if n := d3.one("select count(*) n from notifications").n("n"); n != 0 {
 			t.Fatalf("repeated restart emitted spurious notifications: %d", n)
+		}
+		if n := d3.one("select count(*) n from mail_logs where purpose='invite'").n("n"); n != 1 {
+			t.Fatalf("repeated restart lost or duplicated upgraded invite mail_logs row: %d", n)
 		}
 	})
 }
