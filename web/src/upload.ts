@@ -866,6 +866,29 @@ function pausedWaitSuffix(sec:number):string{
  if(l==='ja')return `${sec}秒待ってから再開してください`
  return `请等待 ${sec} 秒后再继续`
 }
+function conflictCancelWaitText(sec:number,folderOnly:boolean):string{
+ const l=lang()
+ if(sec>0){
+  if(l==='en')return folderOnly
+   ?`Server is busy and could not clear the previous conflicting session yet. Wait ${sec}s before choosing Keep both or Retry, or click Cancel.`
+   :`Server is busy and could not clear the previous conflicting session yet. Wait ${sec}s before choosing Keep both, Replace, or Retry, or click Cancel.`
+  if(l==='ja')return folderOnly
+   ?`サーバーが混み合っており元の競合セッションを解除できませんでした。${sec}秒後に「両方残す」「再試行」を選ぶか、「キャンセル」を押してください。`
+   :`サーバーが混み合っており元の競合セッションを解除できませんでした。${sec}秒後に「両方残す」「上書き」「再試行」を選ぶか、「キャンセル」を押してください。`
+  return folderOnly
+   ?`服务器暂时繁忙，未能取消原冲突会话，请在 ${sec} 秒后再点击「保留两份」或「重试」，也可直接点击「取消」。`
+   :`服务器暂时繁忙，未能取消原冲突会话，请在 ${sec} 秒后再点击「保留两份」「覆盖」或「重试」，也可直接点击「取消」。`
+ }
+ if(l==='en')return folderOnly
+  ?'↻ Wait elapsed. Choose Keep both or Retry to resolve the name conflict, or click Cancel.'
+  :'↻ Wait elapsed. Choose Keep both, Replace, or Retry to resolve the name conflict, or click Cancel.'
+ if(l==='ja')return folderOnly
+  ?'↻ 待機時間が経過しました。「両方残す」または「再試行」で同名競合を処理するか、「キャンセル」を押してください。'
+  :'↻ 待機時間が経過しました。「両方残す」「上書き」「再試行」で同名競合を処理するか、「キャンセル」を押してください。'
+ return folderOnly
+  ?'↻ 等待时间已到，可点击「保留两份」或「重试」处理同名冲突，也可点击「取消」。'
+  :'↻ 等待时间已到，可点击「保留两份」「覆盖」或「重试」处理同名冲突，也可点击「取消」。'
+}
 function waitRetryText(sec:number,step:number,e?:unknown):string{
  const l=lang()
  if(e instanceof ApiError&&e.status===503&&e.code==='pool_staging_full'){
@@ -1306,6 +1329,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     }
     const scheduleNext=(targetTime:number,tickFn:((remSec:number)=>void)|undefined,emitNow:boolean)=>{
      clearTimer()
+     if(settled||signal.aborted)return
      const rem=targetTime-Date.now()
      if(rem<=0){
       finish()
@@ -1374,7 +1398,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     ?'↻ 等待时间已到，可点击“核实并继续”先核对服务端完成回执（已完成则直接确认，不会重复上传）。|↻ Wait elapsed. Click "Verify & continue" to check the server completion receipt first (confirms without re-uploading if saved).|↻ 待機時間が経過しました。「確認して続行」で先に完了レシートを確認できます（保存済みなら再送信せず確定）。'
     :'↻ 等待时间已到，可点击“重试”核对服务端进度并尝试继续上传。|↻ Wait elapsed. Click Retry to check server progress and try to continue.|↻ 待機時間が経過しました。「再試行」でサーバー位置を確認し続行を試みられます。')
    :'↻ 等待时间已到，可点击“重试”。|↻ Wait elapsed. Click Retry.|↻ 待機時間が経過しました。「再試行」できます。')
-  const gateRetryButton=(b:HTMLButtonElement,seq:number,onReady?:()=>void,onTick?:(remSec:number)=>void):number=>{
+  const gateRetryButton=(b:HTMLButtonElement,seq:number,onReady?:()=>void,onTick?:(remSec:number)=>void,extraButtons:HTMLButtonElement[]=[]):number=>{
    clearWaitTimer()
    const baseText=b.dataset.baseLabel||b.textContent||''
    const rem0=retryNotBefore-Date.now()
@@ -1392,6 +1416,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     if(rem<=0){
      if(syncWaitGate===syncFn)syncWaitGate=null
      b.disabled=false
+     for(const eb of extraButtons)eb.disabled=false
      restoreLabel()
      if(!isOffline())sawOffline=false
      onReady?.()
@@ -1399,6 +1424,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     }
     const remSec=Math.max(1,Math.ceil(rem/1000))
     b.disabled=true
+    for(const eb of extraButtons)eb.disabled=true
     if(baseText)b.textContent=`${baseText} (${remSec}s)`
     if(fromTimer)onTick?.(remSec)
     const nextDelay=Math.min(rem,(rem%1000)||1000)
@@ -1544,42 +1570,14 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
      openTargetFolder(targetParentId)
     },'primary'))
    }
-   if(!(err instanceof ApiError&&err.status===401)){
-    const retryLabel=isSessionReceiptCheck
-     ?'核实并继续|Verify & continue|確認して続行'
-     :(info.kind==='expired'||info.kind==='uncertain')
-      ?'重新上传|Upload again|再アップロード'
-      :retry
-    const retryBtn:HTMLButtonElement=taskBtn(retryLabel,()=>{
-     if(!alive(seq)||running||cancelling||cancelPending||resolving||Date.now()<retryNotBefore)return
-     if(info.kind==='uncertain'&&!session){
-      confirmDirectUncertainReupload(seq,retryBtn)
-      return
-     }
-     setOpsDisabled(true)
-     return run()
-    },info.kind==='uncertain'?'outline':'')
-    gatedSec=gateRetryButton(retryBtn,seq,()=>{
-     if(onWaitReady){
-      onWaitReady()
-      return
-     }
-     if(info.kind==='uncertain'){
-      setStatus('? '+directUncertainRestoredText(true),false,'polite',true)
-      return
-     }
-     if(info.kind!=='transient')return
-     setStatus(waitElapsedText(isSessionReceiptCheck),false,'polite',isSessionReceiptCheck)
-    },onWaitTick)
-    actions.push(retryBtn)
-   }
-   if(info.kind==='conflict'){
+   const conflictBtns:HTMLButtonElement[]=[]
+   if(info.kind==='conflict'&&!(err instanceof ApiError&&err.status===401)){
     const choices:Array<[string,string]>=conflictKind==='folder'
      ?[['rename','保留两份|Keep both|両方残す']]
      :[['rename','保留两份|Keep both|両方残す'],['overwrite','覆盖|Replace|上書き']]
     for(const [k,s] of choices){
-     actions.push(taskBtn(s,async()=>{
-      if(!alive(seq)||running||cancelling||resolving)return
+     conflictBtns.push(taskBtn(s,async()=>{
+      if(!alive(seq)||running||cancelling||cancelPending||resolving||Date.now()<retryNotBefore)return
       const oldId=uploadId()
       if(oldId&&pendingCancels.has(oldId)){toast(t(cancellingBusyText));return}
       if(session){
@@ -1618,22 +1616,24 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
           bar.setAttribute('aria-valuetext',`${Math.floor(ratio*100)}%`)
          }
         }
+        retryNotBefore=0
         noteRetryAfter(res.error)
         const waitSec=currentRetryWaitSec()
         const hasCancelWait=waitSec>0&&!(res.error instanceof ApiError&&(res.error.status===401||res.error.status===403||isNonTransient503(res.error)||res.error.status===409))&&!(res.error instanceof TypeError)
+        const folderOnly=conflictKind==='folder'
         waitingOnline=isTransientRetryHint(res.error)
         sawOffline=isOffline()||res.error instanceof TypeError
-        setStatus('! '+(hasCancelWait?cancelFailureText(res.error,!!res.fromConflict,waitSec):res.message),true)
+        setStatus('! '+(hasCancelWait?conflictCancelWaitText(waitSec,folderOnly):res.message),true)
         setTaskRowState(line,'error')
         const gated=renderRecoveryActions(
          rSeq,
          {kind:'conflict'},
          res.error,
          false,
-         hasCancelWait?s=>setStatus('! '+cancelFailureText(res.error,!!res.fromConflict,s),true,'off'):undefined,
-         hasCancelWait?()=>setStatus('! '+cancelFailureText(res.error,!!res.fromConflict,0),true,'polite'):undefined
+         hasCancelWait?s=>setStatus('! '+conflictCancelWaitText(s,folderOnly),true,'off'):undefined,
+         hasCancelWait?()=>setStatus(conflictCancelWaitText(0,folderOnly),false,'polite'):undefined
         )
-        if(hasCancelWait&&gated===0)setStatus('! '+cancelFailureText(res.error,!!res.fromConflict,0),true,'polite')
+        if(hasCancelWait&&gated===0)setStatus(conflictCancelWaitText(0,folderOnly),false,'polite')
         return
        }
        forget();session='';lastOffset=0
@@ -1646,6 +1646,36 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
      }))
     }
    }
+   if(!(err instanceof ApiError&&err.status===401)){
+    const retryLabel=isSessionReceiptCheck
+     ?'核实并继续|Verify & continue|確認して続行'
+     :(info.kind==='expired'||info.kind==='uncertain')
+      ?'重新上传|Upload again|再アップロード'
+      :retry
+    const retryBtn:HTMLButtonElement=taskBtn(retryLabel,()=>{
+     if(!alive(seq)||running||cancelling||cancelPending||resolving||Date.now()<retryNotBefore)return
+     if(info.kind==='uncertain'&&!session){
+      confirmDirectUncertainReupload(seq,retryBtn)
+      return
+     }
+     setOpsDisabled(true)
+     return run()
+    },info.kind==='uncertain'?'outline':'')
+    gatedSec=gateRetryButton(retryBtn,seq,()=>{
+     if(onWaitReady){
+      onWaitReady()
+      return
+     }
+     if(info.kind==='uncertain'){
+      setStatus('? '+directUncertainRestoredText(true),false,'polite',true)
+      return
+     }
+     if(info.kind!=='transient')return
+     setStatus(waitElapsedText(isSessionReceiptCheck),false,'polite',isSessionReceiptCheck)
+    },onWaitTick,conflictBtns)
+    actions.push(retryBtn)
+   }
+   if(conflictBtns.length)actions.push(...conflictBtns)
    if(info.kind==='uncertain'&&!session){
     const dismissBtn=taskBtn('关闭记录|Dismiss|閉じる',()=>cancelTask(false),'outline')
     dismissBtn.title=t('仅关闭此队列记录，不会删除服务端可能已保存的文件。|Closes this queue entry only; does not delete any file already saved on the server.|このキュー表示のみを閉じます（サーバーに保存済みのファイルは削除されません）。')
