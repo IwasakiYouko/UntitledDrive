@@ -476,7 +476,7 @@ interface BatchMutationContext{
  onRefresh:(clearIds?:string[],exitSelectIfEmpty?:boolean,focusIds?:string[])=>void
  onFocusReturn:()=>void
  onFocusRestored?:(ids:string[])=>void
- onCancelFocus?:(action:'move'|'copy')=>void
+ onCancelFocus?:(action:'move'|'copy'|'delete'|'restore'|'purge')=>void
  onFocusAfterTrash?:(retainedIds:string[],removedIds:string[])=>void
  isStaleView?:()=>boolean
  isViewActive?:()=>boolean
@@ -3654,7 +3654,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    onRefresh:(clearIds,exitSelectIfEmpty,focusIds)=>refreshCurrentView(clearIds,exitSelectIfEmpty,snapSel,snapView,focusIds),
    onFocusReturn:focusAfterListAction,
    onFocusRestored:focusRestoredItems,
-   onCancelFocus:(act:'move'|'copy')=>{
+   onCancelFocus:(act:'move'|'copy'|'delete'|'restore'|'purge')=>{
     if(signal.aborted||document.querySelector('dialog[open]'))return
     if(isSelecting()){
      const liveBtn=tools.querySelector<HTMLButtonElement>(`button[data-batch-action="${act}"]:not(:disabled)`)
@@ -3678,12 +3678,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   ctx.onFocusAfterTrash=(retainedIds,removedIds)=>focusAfterTrashBatch(retainedIds,removedIds,ctx)
   return ctx
  }
- const confirmTrashMove=(label:string,xs:Entry[])=>{
+ const confirmTrashMove=(label:string,xs:Entry[],openerOverride?:HTMLElement|null,ctxOverride?:BatchMutationContext)=>{
   if(deleteOpInFlight){startDeleteOp();return}
   const snapXs=snapshotEntries(xs)
   if(!snapXs.length)return
-  const ctx=makeMutCtx()
-  const openerEl=document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null
+  const ctx=ctxOverride||makeMutCtx()
+  const openerEl=(openerOverride&&openerOverride.isConnected)?openerOverride:(document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null)
   const statusEl=h('p','muted wrap')
   statusEl.setAttribute('role','status')
   statusEl.hidden=true
@@ -3781,6 +3781,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     openerEl.focus({preventScroll:true})
     return
    }
+   if(ctx.onCancelFocus){ctx.onCancelFocus('delete');return}
    if(!ctx.isStaleView?.())focusAfterListAction()
   },{once:true})
   cancelBtn.focus({preventScroll:true})
@@ -3789,7 +3790,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   ?'正在执行还原，请等待当前操作完成。|Restore is already in progress; wait for it to finish.|復元を実行中です。完了までお待ちください。'
   :'正在执行彻底删除，请等待当前操作完成。|Permanent deletion is already in progress; wait for it to finish.|完全削除を実行中です。完了までお待ちください。'),true)
  const snapshotBatchEntries=snapshotEntries
- const confirmTrashRestore=(xs:Entry[])=>{
+ const confirmTrashRestore=(xs:Entry[],openerOverride?:HTMLElement|null,ctxOverride?:BatchMutationContext)=>{
   if(trashOpInFlight){trashBusyNotice();return}
   const snapXs=snapshotBatchEntries(xs)
   if(!snapXs.length)return
@@ -3797,8 +3798,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const snapById=new Map(snapXs.map(y=>[y.id,y]))
   const snapUid=state.user?.id||''
   const anySharedScope=snapXs.some(y=>Boolean(y.shareRootId)||(y.permission&&y.permission!=='owner'))
-  const ctx=makeMutCtx()
-  const openerEl=document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null
+  const ctx=ctxOverride||makeMutCtx()
+  const openerEl=(openerOverride&&openerOverride.isConnected)?openerOverride:(document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null)
   const l=lang()
   const statusEl=h('p','muted wrap')
   statusEl.setAttribute('role','status')
@@ -4152,16 +4153,17 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     openerEl.focus({preventScroll:true})
     return
    }
+   if(ctx.onCancelFocus){ctx.onCancelFocus('restore');return}
    if(!ctx.isStaleView?.())focusAfterListAction()
   },{once:true})
   confirmBtn.focus({preventScroll:true})
  }
- const confirmTrashPurge=(xs:Entry[])=>{
+ const confirmTrashPurge=(xs:Entry[],openerOverride?:HTMLElement|null,ctxOverride?:BatchMutationContext)=>{
   if(trashOpInFlight){trashBusyNotice();return}
   const snapXs=snapshotBatchEntries(xs)
   if(!snapXs.length)return
-  const ctx=makeMutCtx()
-  const openerEl=document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null
+  const ctx=ctxOverride||makeMutCtx()
+  const openerEl=(openerOverride&&openerOverride.isConnected)?openerOverride:(document.activeElement instanceof HTMLElement&&document.activeElement!==document.body?document.activeElement:null)
   const l=lang()
   const targetNodes:Child[]=[]
   if(snapXs.length===1){
@@ -4346,6 +4348,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     openerEl.focus({preventScroll:true})
     return
    }
+   if(ctx.onCancelFocus){ctx.onCancelFocus('purge');return}
    if(!ctx.isStaleView?.())focusAfterListAction()
   },{once:true})
  }
@@ -4398,13 +4401,37 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  ctx.onRefresh([x.id],true)
  notifySpaceAndFilesChanged()
  }
- const danger=(s:string,k:string)=>btn(s,()=>{
-  if(guardUnreliableList())return
-  if(k==='delete')confirmTrashMove(s,xs)
-  else if(k==='purge')confirmTrashPurge(xs)
-  else ask(s,source,()=>act(k))
- },'danger')
- if(trash)return [btn(restore,()=>{if(guardUnreliableList())return;confirmTrashRestore(xs)}),...(xs.every(y=>!y.permission||y.permission==='owner')?[danger(purge,'purge')]:[])]
+ const singleMenuCtx=():BatchMutationContext=>{
+  const baseCtx=makeMutCtx()
+  if(!more)return baseCtx
+  return {
+   ...baseCtx,
+   onCancelFocus:()=>{
+    if(signal.aborted||document.querySelector('dialog[open]'))return
+    if(visible.some(y=>y.id===x.id)){focusEntry(x.id,'more',true);return}
+    focusAfterListAction()
+   }
+  }
+ }
+ const danger=(s:string,k:string)=>{
+  const b:HTMLButtonElement=btn(s,()=>{
+   if(guardUnreliableList())return
+   const op=more?(menuOpener??null):(b.isConnected?b:null)
+   if(k==='delete')confirmTrashMove(s,xs,op,singleMenuCtx())
+   else if(k==='purge')confirmTrashPurge(xs,op,singleMenuCtx())
+   else ask(s,source,()=>act(k))
+  },'danger')
+  if(!more&&(k==='delete'||k==='purge'))b.dataset.batchAction=k
+  return b
+ }
+ if(trash){
+  const resBtn:HTMLButtonElement=btn(restore,()=>{
+   if(guardUnreliableList())return
+   confirmTrashRestore(xs,more?(menuOpener??null):(resBtn.isConnected?resBtn:null),singleMenuCtx())
+  })
+  if(!more)resBtn.dataset.batchAction='restore'
+  return [resBtn,...(xs.every(y=>!y.permission||y.permission==='owner')?[danger(purge,'purge')]:[])]
+ }
  const fav=xs.every(y=>y.favorite),writable=page!=='shared'&&xs.every(canModify)
  const sameScope=xs.every(y=>(y.shareRootId||'')===(xs[0].shareRootId||'')&&(y.ownerId||'')===(xs[0].ownerId||''))
  const dlActionBtn=btn(one?downloadText:'打包下载|Download ZIP|ZIPダウンロード',()=>{
@@ -4465,18 +4492,6 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   shareBtn.title=singleOnlyTip
   shareBtn.setAttribute('aria-describedby','batch-share-note')
   out.push(shareBtn)
- }
- const singleMenuCtx=():BatchMutationContext=>{
-  const baseCtx=makeMutCtx()
-  if(!more)return baseCtx
-  return {
-   ...baseCtx,
-   onCancelFocus:()=>{
-    if(signal.aborted||document.querySelector('dialog[open]'))return
-    if(visible.some(y=>y.id===x.id)){focusEntry(x.id,'more',true);return}
-    focusAfterListAction()
-   }
-  }
  }
  if(one&&writable){const renBtn:HTMLButtonElement=btn(rename,()=>{if(guardUnreliableList())return;renameItem(x,more?(menuOpener??null):renBtn,singleMenuCtx())});out.push(renBtn)}
  if(writable&&sameScope){const mvBtn:HTMLButtonElement=btn(move,()=>{if(guardUnreliableList())return;if(moveOpInFlight){startMoveOp();return}destination(xs,'move',move,more?(menuOpener??null):mvBtn,singleMenuCtx())});if(!more)mvBtn.dataset.batchAction='move';out.push(mvBtn)}
@@ -5469,6 +5484,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(e.pointerType==='mouse'){touchMode=false;clearSuppressedClick();return}
    if(!e.isPrimary||e.pointerType!=='touch')return
    touchMode=true
+   if(isSelecting())return
    if(e.target instanceof Element&&e.target.closest('[data-row-action],.rowCheck,input,a'))return
    cancelPress()
    pressPointerId=e.pointerId;pressX=e.clientX;pressY=e.clientY;pressActive=true;pressEl=el
@@ -5922,6 +5938,23 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   refBtn.dataset.unavailRefresh='1'
   unavailBanner.replaceChildren(msg,refBtn)
  }
+ const clearBatchBarPadding=()=>{
+  area.style.removeProperty('--batch-bar-pad')
+  area.style.removeProperty('--batch-bar-scroll-pad')
+  pane.style.removeProperty('--batch-bar-pad')
+  document.documentElement.style.removeProperty('--batch-bar-toast')
+ }
+ const syncBatchBarPadding=()=>{
+  if(signal.aborted||!isSelecting()||!isMobile()){clearBatchBarPadding();return}
+  const barH=Math.ceil(tools.getBoundingClientRect().height)
+  if(barH>0){
+   area.style.setProperty('--batch-bar-pad',`${barH+16}px`)
+   area.style.setProperty('--batch-bar-scroll-pad',`${barH+24}px`)
+   pane.style.setProperty('--batch-bar-pad',`${barH+16}px`)
+   document.documentElement.style.setProperty('--batch-bar-toast',`${barH+12}px`)
+  }
+ }
+ signal.addEventListener('abort',clearBatchBarPadding,{once:true})
  function draw(){
  const target=focus,selecting=isSelecting()
  syncUnavailBanner()
@@ -5998,6 +6031,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  renderVirtualRows(true)
  renderPager()
  updateStatus()
+ syncBatchBarPadding()
  }
  const filterIme=trackIme(filter,signal)
  function apply(preserve=false){
@@ -7733,8 +7767,16 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  signal.addEventListener('abort',resetTouchGestures)
  if(typeof ResizeObserver!=='undefined'){
  let width=0
- const observer=new ResizeObserver(([entry])=>{if(width!==entry.contentRect.width){width=entry.contentRect.width;measuredListRowH=0;measuredGridRowH=0;draw();maybePrefetch()}})
- observer.observe(area);signal.addEventListener('abort',()=>observer.disconnect())
+ const observer=new ResizeObserver(entries=>{
+  let areaResized=false,toolsResized=false
+  for(const entry of entries){
+   if(entry.target===area&&width!==entry.contentRect.width){width=entry.contentRect.width;areaResized=true}
+   else if(entry.target===tools){toolsResized=true}
+  }
+  if(areaResized){measuredListRowH=0;measuredGridRowH=0;draw();maybePrefetch()}
+  else if(toolsResized){syncBatchBarPadding()}
+ })
+ observer.observe(area);observer.observe(tools);signal.addEventListener('abort',()=>observer.disconnect())
  }
  window.addEventListener('fileschanged',ev=>{
   if(isViewStale())return

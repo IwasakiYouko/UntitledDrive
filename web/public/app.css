@@ -504,8 +504,9 @@ input[type=checkbox]{min-height:18px}
 .grid .fileRow{padding:8px;grid-template-columns:minmax(0,1fr) 44px}
 .grid .rowCheck{top:2px;left:2px}
 .explorer{padding:0 10px}
-.explorer.selecting{padding-bottom:calc(132px + env(safe-area-inset-bottom));scroll-padding-bottom:calc(144px + env(safe-area-inset-bottom))}
-.inspector.selecting{padding-bottom:calc(132px + env(safe-area-inset-bottom))}
+.explorer.selecting{padding-bottom:var(--batch-bar-pad,calc(min(40dvh,220px) + 16px + env(safe-area-inset-bottom)));scroll-padding-bottom:var(--batch-bar-scroll-pad,calc(min(40dvh,220px) + 24px + env(safe-area-inset-bottom)))}
+.inspector.selecting{padding-bottom:var(--batch-bar-pad,calc(min(40dvh,220px) + 16px + env(safe-area-inset-bottom)))}
+body:has(.tools.selecting) .toast{bottom:var(--batch-bar-toast,calc(min(40dvh,220px) + 12px + env(safe-area-inset-bottom)))}
 .scroll,.card,dialog,.center{padding:16px}
 .tasks,.toast,.player{bottom:calc(68px + env(safe-area-inset-bottom))}
 .tasks,.player{left:8px;right:8px;max-width:calc(100vw - 16px)}
@@ -517,6 +518,7 @@ input[type=checkbox]{min-height:18px}
 body:has(.tasks.mini) .explorer,body:has(.tasks.mini) .scroll{padding-bottom:calc(144px + env(safe-area-inset-bottom));scroll-padding-bottom:calc(144px + env(safe-area-inset-bottom))}
 body:has(.tasks:not(.mini)) .explorer,body:has(.tasks:not(.mini)) .scroll{padding-bottom:calc(260px + env(safe-area-inset-bottom));scroll-padding-bottom:calc(260px + env(safe-area-inset-bottom))}
 body:has(.player) .explorer,body:has(.player) .scroll{padding-bottom:calc(168px + env(safe-area-inset-bottom));scroll-padding-bottom:calc(168px + env(safe-area-inset-bottom))}
+body:has(.tasks.mini) .explorer.selecting,body:has(.player) .explorer.selecting{padding-bottom:max(calc(168px + env(safe-area-inset-bottom)),var(--batch-bar-pad,calc(min(40dvh,220px) + 16px + env(safe-area-inset-bottom))));scroll-padding-bottom:max(calc(168px + env(safe-area-inset-bottom)),var(--batch-bar-scroll-pad,calc(min(40dvh,220px) + 24px + env(safe-area-inset-bottom))))}
 body:has(.player) .tasks{bottom:calc(168px + env(safe-area-inset-bottom));max-height:min(44dvh,calc(100dvh - 236px - env(safe-area-inset-bottom)))}
 .stage img,.stage video{max-height:52dvh}
 .videoShell video{max-height:42dvh}
