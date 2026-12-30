@@ -2158,6 +2158,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  let pendingRefresh:PendingRefresh|null=null
  let refreshTimer=0,refreshRetryTimer=0,refreshErrCount=0,unsatisfiedCursorRetries=0,needsOnlineRefresh=false,needsOnlineRefreshReason='',inFlightRefreshReason='',needsFilterResume=false,needsLoadMoreResume=false,offlineDuringFetch=false,offlineDuringRefresh=false,offlineDuringLoadMore=false,offlineDuringFilter=false
  let pageCursor='',pageHasMore=false,loadingMore=false,loadMoreErr=''
+ let lastAppliedListingCursor='',lastAppliedListingCursorReady=false
+ const recordAppliedListingCursor=(raw:unknown)=>{
+  const s=typeof raw==='string'?raw.trim():''
+  if(s==='0'){lastAppliedListingCursorReady=true;return}
+  if(isCursorId(s)){
+   lastAppliedListingCursorReady=true
+   if(cursorGreater(s,lastAppliedListingCursor))lastAppliedListingCursor=s
+  }
+ }
  let loadMoreCtrl:AbortController|null=null
  let pendingPagerFocus=false,deferPagerFocus=false,pendingBlankFilterRetryFocus=false
  let filterExtra:Entry[]=[],filterCursor='',filterHasMore=false,filterLoading=false,filterErr='',filterChecked=false
@@ -5119,6 +5128,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    emitFolderListUpdated()
    pagerSynced=true
    renderPager()
+   if(lastAppliedListingCursorReady&&items.length<=SILENT_REFRESH_MAX_PAGES*FOLDER_PAGE_SIZE&&filterExtra.length<=SILENT_REFRESH_FILTER_MAX_PAGES*FOLDER_PAGE_SIZE&&isCursorId(r.changeCursor)&&cursorGreater(r.changeCursor,lastAppliedListingCursor)){
+    scheduleSilentRefresh({reason:'change',targetCursor:String(r.changeCursor)})
+   }
    if(manualPager){
     const l=lang()
     announce(filterHasMore
@@ -5207,6 +5219,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    emitFolderListUpdated()
    pagerSynced=true
    renderPager()
+   if(lastAppliedListingCursorReady&&items.length<=SILENT_REFRESH_MAX_PAGES*FOLDER_PAGE_SIZE&&isCursorId(r.changeCursor)&&cursorGreater(r.changeCursor,lastAppliedListingCursor)){
+    scheduleSilentRefresh({reason:'change',targetCursor:String(r.changeCursor)})
+   }
    if(manualPager){
     const l=lang()
     announce(pageHasMore
@@ -5260,7 +5275,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   refreshErrCount=0;unsatisfiedCursorRetries=0;needsOnlineRefresh=false;needsOnlineRefreshReason='';inFlightRefreshReason='';offlineDuringFetch=false;offlineDuringRefresh=false
   const preFetchAcks=pendingRefresh?pendingRefresh.acks:[]
   pendingRefresh=null
-  pageCursor='';pageHasMore=false
+  pageCursor='';pageHasMore=false;lastAppliedListingCursor='';lastAppliedListingCursorReady=false
   const ctrl=new AbortController()
   fetchCtrl=ctrl
   initialLoading=true
@@ -5355,9 +5370,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     }
    }
    const appliedCursor=isCursorId(r.changeCursor)?String(r.changeCursor):''
+   recordAppliedListingCursor(r.changeCursor)
    const satisfied:RefreshAckEntry[]=[],unsatisfied:RefreshAckEntry[]=[]
    for(const a of preFetchAcks){
-    if(a.resync||!a.targetCursor||!cursorGreater(a.targetCursor,appliedCursor))satisfied.push(a)
+    if((a.resync&&r.changeCursor==='0')||!a.targetCursor||!cursorGreater(a.targetCursor,appliedCursor))satisfied.push(a)
     else unsatisfied.push(a)
    }
    settledPreAcks=true
@@ -5529,45 +5545,73 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }
    const pagesToKeep=home?Math.max(1,Math.min(SILENT_REFRESH_MAX_PAGES,loadedPages)):1
    let r:Listing=firstPage
-   if(home&&pagesToKeep>1&&firstPage.hasMore&&firstPage.nextCursor){
-    const merged:Entry[]=[...(firstPage.items||[])]
-    const seen=new Set(merged.map(y=>y.id))
-    let curMore=Boolean(firstPage.hasMore&&firstPage.nextCursor)
-    let curCursor=curMore?String(firstPage.nextCursor):''
-    for(let p=1;p<pagesToKeep&&curMore&&curCursor;p++){
-     const nextR=await files(parent,folderParams(curCursor),ctrl.signal)
-     if(signal.aborted||ctrl.signal.aborted||gen!==listGen||!table.isConnected)return
-     for(const it of (nextR.items||[])){
-      if(!seen.has(it.id)){seen.add(it.id);merged.push(it)}
-     }
-     curMore=Boolean(nextR.hasMore&&nextR.nextCursor)
-     curCursor=curMore?String(nextR.nextCursor):''
-    }
-    r={...firstPage,items:merged,hasMore:curMore,nextCursor:curCursor||undefined}
-   }
    let refreshedFilterTail:{extra:Entry[];hasMore:boolean;cursor:string;checked:boolean;err:string}|undefined
-   const reqFilterForTail=filterText
-   if(home&&reqFilterForTail&&r.hasMore&&r.nextCursor){
-    if(filterByteLen(reqFilterForTail)>FOLDER_FILTER_MAX_BYTES){
-     refreshedFilterTail={extra:[],hasMore:false,cursor:'',checked:true,err:''}
-    }else{
-     const fPages=Math.max(1,Math.min(SILENT_REFRESH_FILTER_MAX_PAGES,Math.ceil(filterExtra.length/FOLDER_PAGE_SIZE)))
-     const fExtra:Entry[]=[]
-     const fSeen=new Set<string>((r.items||[]).map(y=>y.id))
-     let fMore=true,fCursor=String(r.nextCursor)
-     for(let fp=0;fp<fPages&&fMore&&fCursor;fp++){
-      const fr=await files(parent,{sort:sort.value,order:desc?'desc':'asc',filter:reqFilterForTail,limit:String(FOLDER_PAGE_SIZE),cursor:fCursor},ctrl.signal)
+   let reqFilterForTail=filterText
+   let skewFollowCursor=''
+   for(let attempt=0;attempt<2;attempt++){
+    const curFirst=attempt===0?firstPage:await files(activeParent,folderParams(),ctrl.signal)
+    if(signal.aborted||ctrl.signal.aborted||gen!==listGen||!table.isConnected)return
+    if(!curFirst||!Array.isArray(curFirst.items))throw new Error('incomplete first page')
+    const firstNextCur=typeof curFirst.nextCursor==='string'?curFirst.nextCursor.trim():''
+    if(home&&curFirst.hasMore&&!firstNextCur)throw new Error('invalid first page cursor')
+    const page1Cur=isCursorId(curFirst.changeCursor)?String(curFirst.changeCursor):''
+    let maxPageCur=page1Cur
+    let nextListing:Listing=curFirst
+    if(home&&pagesToKeep>1&&curFirst.hasMore&&firstNextCur){
+     const merged:Entry[]=[...curFirst.items]
+     const seen=new Set(merged.map(y=>y.id))
+     let curMore=true
+     let curCursor=firstNextCur
+     for(let p=1;p<pagesToKeep&&curMore&&curCursor;p++){
+      const nextR=await files(parent,folderParams(curCursor),ctrl.signal)
       if(signal.aborted||ctrl.signal.aborted||gen!==listGen||!table.isConnected)return
-      for(const it of (fr.items||[])){
-       if(!fSeen.has(it.id)){fSeen.add(it.id);fExtra.push(it)}
+      if(!nextR||!Array.isArray(nextR.items))throw new Error('incomplete page')
+      const rawNextCur=typeof nextR.nextCursor==='string'?nextR.nextCursor.trim():''
+      if(nextR.hasMore&&(!rawNextCur||rawNextCur===curCursor))throw new Error('invalid page cursor')
+      if(isCursorId(nextR.changeCursor)&&cursorGreater(nextR.changeCursor,maxPageCur))maxPageCur=String(nextR.changeCursor)
+      for(const it of nextR.items){
+       if(!seen.has(it.id)){seen.add(it.id);merged.push(it)}
       }
-      fMore=Boolean(fr.hasMore&&fr.nextCursor)
-      fCursor=fMore?String(fr.nextCursor):''
+      curMore=Boolean(nextR.hasMore&&rawNextCur)
+      curCursor=curMore?rawNextCur:''
      }
-     if(filterText===reqFilterForTail){
-      refreshedFilterTail={extra:fExtra,hasMore:fMore,cursor:fCursor,checked:true,err:''}
+     nextListing={...curFirst,items:merged,hasMore:curMore,nextCursor:curCursor||undefined}
+    }
+    let nextFilterTail:{extra:Entry[];hasMore:boolean;cursor:string;checked:boolean;err:string}|undefined
+    const curFilterForTail=filterText
+    if(home&&curFilterForTail&&nextListing.hasMore&&nextListing.nextCursor){
+     if(filterByteLen(curFilterForTail)>FOLDER_FILTER_MAX_BYTES){
+      nextFilterTail={extra:[],hasMore:false,cursor:'',checked:true,err:''}
+     }else{
+      const fPages=Math.max(1,Math.min(SILENT_REFRESH_FILTER_MAX_PAGES,Math.ceil(filterExtra.length/FOLDER_PAGE_SIZE)))
+      const fExtra:Entry[]=[]
+      const fSeen=new Set<string>((nextListing.items||[]).map(y=>y.id))
+      let fMore=true,fCursor=String(nextListing.nextCursor)
+      for(let fp=0;fp<fPages&&fMore&&fCursor;fp++){
+       const fr=await files(parent,{sort:sort.value,order:desc?'desc':'asc',filter:curFilterForTail,limit:String(FOLDER_PAGE_SIZE),cursor:fCursor},ctrl.signal)
+       if(signal.aborted||ctrl.signal.aborted||gen!==listGen||!table.isConnected)return
+       if(!fr||!Array.isArray(fr.items))throw new Error('incomplete filter page')
+       const rawFrCur=typeof fr.nextCursor==='string'?fr.nextCursor.trim():''
+       if(fr.hasMore&&(!rawFrCur||rawFrCur===fCursor))throw new Error('invalid filter cursor')
+       if(isCursorId(fr.changeCursor)&&cursorGreater(fr.changeCursor,maxPageCur))maxPageCur=String(fr.changeCursor)
+       for(const it of fr.items){
+        if(!fSeen.has(it.id)){fSeen.add(it.id);fExtra.push(it)}
+       }
+       fMore=Boolean(fr.hasMore&&rawFrCur)
+       fCursor=fMore?rawFrCur:''
+      }
+      if(filterText===curFilterForTail){
+       nextFilterTail={extra:fExtra,hasMore:fMore,cursor:fCursor,checked:true,err:''}
+      }
      }
     }
+    const crossPageSkew=Boolean(maxPageCur&&(!page1Cur||cursorGreater(maxPageCur,page1Cur)))
+    if(crossPageSkew&&attempt===0)continue
+    r=nextListing
+    refreshedFilterTail=nextFilterTail
+    reqFilterForTail=curFilterForTail
+    skewFollowCursor=crossPageSkew?maxPageCur:''
+    break
    }
    const scrollTop=area.scrollTop,scrollLeft=area.scrollLeft,paneScroll=pane.scrollTop
    const hasModal=Boolean(document.querySelector('dialog'))
@@ -5706,9 +5750,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     }
    }
    const appliedCursor=isCursorId(r.changeCursor)?String(r.changeCursor):''
+   recordAppliedListingCursor(r.changeCursor)
    const satisfied:RefreshAckEntry[]=[],unsatisfied:RefreshAckEntry[]=[]
    for(const a of req.acks){
-    if(req.resync||a.resync||!a.targetCursor||!cursorGreater(a.targetCursor,appliedCursor))satisfied.push(a)
+    if((a.resync&&r.changeCursor==='0')||!a.targetCursor||!cursorGreater(a.targetCursor,appliedCursor))satisfied.push(a)
     else unsatisfied.push(a)
    }
    acksSettled=true
@@ -5717,10 +5762,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    needsOnlineRefreshReason=''
    flushAckEntries(satisfied,true,appliedCursor)
    if(state.user?.id&&r.changeCursor!=null)notifSync.noteListingCursor(state.user.id,r.changeCursor,false)
-   if(unsatisfied.length){
+   const hasSkewFollow=Boolean(skewFollowCursor&&cursorGreater(skewFollowCursor,appliedCursor))
+   if(unsatisfied.length||hasSkewFollow){
     if(unsatisfiedCursorRetries<2){
      unsatisfiedCursorRetries++
      for(const u of unsatisfied)mergePendingRefresh({reason:req.reason,resync:u.resync,targetCursor:u.targetCursor,ack:u.fn})
+     if(hasSkewFollow)mergePendingRefresh({reason:req.reason,targetCursor:skewFollowCursor})
     }else{
      unsatisfiedCursorRetries=0
      flushAckEntries(unsatisfied,false)
@@ -5825,6 +5872,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      renderVirtualRows(true)
      renderPager()
      if(state.user?.id&&probe.changeCursor!=null)notifSync.noteListingCursor(state.user.id,probe.changeCursor,false)
+     recordAppliedListingCursor(probe.changeCursor)
      if(isFilterTailActive()&&!filterChecked&&!filterLoading&&!filterErr&&!filterTimer)scheduleFilterTail()
      const stillRO=probe.current?.permission==='read'
      const msg=stillRO
