@@ -4291,6 +4291,7 @@ let activeAdminUserId='',activeAdminViewerId=''
 let pendingSectionFocus:string|null=null
 let pendingPoolFocus:string|null=null
 const poolOpInFlightKeys=new Set<string>()
+const KNOWN_POOL_JOB_STATUSES=new Set(['queued','running','paused','done','failed','cancelled'])
 function nodeEnrollments(signal?:AbortSignal){
  if(signal?.aborted)return null
  const area=div(),d=modal(nodeLabel,hint('仅限服务器已配置的独立节点。一次性登记码 15 分钟内有效，请核对证书指纹后再批准；撤销后阻断新的远端访问与转存，不保证中止在途传输，本地已有副本仍可读取。|Only server-configured node profiles can enroll. One-time codes expire in 15 minutes; verify the certificate fingerprint before approving. Revocation blocks new remote access and transfers, does not abort in-flight transfers, and existing local copies remain readable.|サーバー設定済みのノードのみ登録できます。ワンタイムコードは15分間有効です。証明書フィンガープリントを確認して承認してください。取消は新規のリモートアクセスと転送を遮断します（実行中の転送中断は保証せず、ローカルの既存コピーは引き続き読み取り可能です）。'),area)
@@ -5069,12 +5070,17 @@ function records(key:string,signal?:AbortSignal){
      let refreshCtrl:AbortController|null=null
      let verifySeq=0
      let verifyCtrl:AbortController|null=null
+     let submitSeq=0
+     let submitCtrl:AbortController|null=null
+     let activeSubmitMeta:{targetId:string; targetLabel:string; preJobIds:Set<string>; preJobIdsReliable:boolean}|null=null
      let dialog:HTMLDialogElement|null=null
      const sel=select('targetId',{})
      const fullLocalWrap=div()
      const alertBox=h('p','error snapAlert wrap')
      alertBox.setAttribute('role','alert')
      alertBox.hidden=true
+     const waitBox=div()
+     waitBox.hidden=true
      const verifyBox=div()
      verifyBox.hidden=true
      const summaryBox=h('p','envNotice wrap')
@@ -5083,6 +5089,7 @@ function records(key:string,signal?:AbortSignal){
      let submitBtn:HTMLButtonElement|null=null
      let headerCloseBtn:HTMLButtonElement|null=null
      let refreshTargetsBtn:HTMLButtonElement|null=null
+     let stopWaitingBtn:HTMLButtonElement|null=null
      let verifyJobsBtn:HTMLButtonElement|null=null
      const optionTextFor=(x:Data)=>{
       const capNote=isFullLocalMigrateCandidate(x)
@@ -5101,6 +5108,8 @@ function records(key:string,signal?:AbortSignal){
        else submitBtn.removeAttribute('aria-disabled')
       }
       if(refreshTargetsBtn)refreshTargetsBtn.disabled=closed||submitting||lockedByAttempt||refreshingTargets||verifyingJobs
+      waitBox.hidden=!submitting||closed
+      if(stopWaitingBtn)stopWaitingBtn.disabled=!submitting||closed
       if(verifyJobsBtn)verifyJobsBtn.disabled=closed||submitting||submitted||verifyingJobs
       if(headerCloseBtn)headerCloseBtn.disabled=submitting
       sel.disabled=closed||submitting||lockedByAttempt||refreshingTargets||verifyingJobs||!curTargets.length
@@ -5171,7 +5180,8 @@ function records(key:string,signal?:AbortSignal){
        msgEl.setAttribute('role','alert')
        const candList=uncertainCandidates.length?h('ul','envCheckList',...uncertainCandidates.map(j=>{
         const jid=typeof j.id==='string'&&j.id.trim()?j.id.trim():t(unknownCap)
-        const jst=typeof j.status==='string'&&j.status.trim()?statusName(j.status.trim()):t(unknownCap)
+        const rawCandSt=typeof j.status==='string'?j.status.trim():''
+        const jst=rawCandSt?(KNOWN_POOL_JOB_STATUSES.has(rawCandSt)?statusName(rawCandSt):`${t(unknownCap)}（${rawCandSt}）`):t(unknownCap)
         const rawCr=j.createdAt||j.created
         const rawUp=j.updatedAt||j.updated
         const crTxt=rawCr?date(String(rawCr)):t(unknownCap)
@@ -5202,6 +5212,38 @@ function records(key:string,signal?:AbortSignal){
       }
       syncSubmitState()
      }
+     const enterUncertainFor=(attempt:{targetId:string; targetLabel:string; preJobIds:Set<string>; preJobIdsReliable:boolean},reasonText:string)=>{
+      poolOpInFlightKeys.delete(opLockKey)
+      submitCtrl=null
+      activeSubmitMeta=null
+      submitting=false
+      uncertainAttempt=attempt
+      uncertainCandidates=[]
+      uncertainMsg=reasonText
+      if(closed||signal?.aborted||!dialog?.open){
+       syncSubmitState()
+       toast(reasonText,true)
+       return
+      }
+      renderSummaryAndAlerts()
+      verifyBox.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({preventScroll:true})
+     }
+     const waitStatus=h('p','envNotice wrap',t('正在等待服务器返回任务受理回执… 如请求长时间无响应，可停止客户端等待并只读核实任务列表（停止等待不会取消服务器可能已收到的请求）。|Waiting for server acceptance receipt… If the request stalls, you can stop client waiting and verify read-only in the jobs list (stopping wait does not cancel a request the server may have already received).|サーバーからの受付応答を待機中… 応答が返らない場合はクライアント待機を中止してタスク一覧で読み取り専用確認ができます（待機中止はサーバー受信済みの要求を取り消しません）。'))
+     waitStatus.setAttribute('role','status')
+     waitStatus.setAttribute('aria-live','polite')
+     stopWaitingBtn=btn('停止等待并核实结果|Stop waiting & verify|待機を中止して確認',()=>{
+      if(!submitting||closed||!activeSubmitMeta)return
+      const meta=activeSubmitMeta
+      submitSeq++
+      const sc=submitCtrl
+      submitCtrl=null
+      activeSubmitMeta=null
+      sc?.abort()
+      enterUncertainFor(meta,t('已停止等待服务器响应（停止客户端等待不会取消服务器可能已收到或已入队的任务）；当前受理结果仍未确认，系统未自动重发且已锁定重复提交，请点击「核实任务列表」只读核对或前往「后台任务」确认，也可关闭此窗口。|Stopped waiting for server response (stopping client wait does NOT cancel a job the server may have already received or queued). Submission acceptance remains unconfirmed; auto-resend is disabled and duplicate submission stays locked—click Verify in jobs list, open Jobs, or close this dialog.|サーバー応答の待機を中止しました（クライアント待機の中止はサーバーが既に受信・登録したタスクを取り消しません）。受理結果は未確定のため自動再送信は行わず重複送信ロックを維持しています。「タスク一覧で確認」や「タスク一覧へ」で確認するか、この画面を閉じてください。'))
+     },'outline')
+     stopWaitingBtn.type='button'
+     stopWaitingBtn.disabled=true
+     waitBox.append(waitStatus,row(stopWaitingBtn))
      const rebuildSelectOptions=()=>{
       sel.replaceChildren()
       if(!selectedTargetId||!curTargets.length){
@@ -5333,29 +5375,31 @@ function records(key:string,signal?:AbortSignal){
        syncSubmitState()
        throw Error(t('该存储池已有同类任务提交正在等待服务器响应，请稍候完成后再操作。|A submission for this pool and operation is already awaiting server response; wait for it to finish.|このプールに対する同種の送信がサーバー応答待ちです。完了までお待ちください。'))
       }
+      const attemptMeta={targetId:chosenId,targetLabel:chosenLabel,preJobIds,preJobIdsReliable}
       poolOpInFlightKeys.add(opLockKey)
+      const mySubmitSeq=++submitSeq
+      const ctrl=new AbortController()
+      submitCtrl=ctrl
+      activeSubmitMeta=attemptMeta
       submitting=true
       syncSubmitState()
-      const enterUncertain=(reasonText:string)=>{
-       uncertainAttempt={targetId:chosenId,targetLabel:chosenLabel,preJobIds,preJobIdsReliable}
-       uncertainCandidates=[]
-       uncertainMsg=reasonText
-       if(closed||signal?.aborted||!dialog?.open){
-        toast(reasonText,true)
-        return
-       }
-       renderSummaryAndAlerts()
-       verifyBox.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({preventScroll:true})
-      }
       try{
-       const res=await post(item+'/'+op,{targetId:chosenId})
+       const res=await api<Data>(item+'/'+op,'POST',{targetId:chosenId},ctrl.signal)
+       if(mySubmitSeq!==submitSeq||ctrl.signal.aborted)return
        const rawSt=typeof res?.status==='string'?res.status.trim():''
-       const validReceipt=isPlainObj(res)&&typeof res.id==='string'&&res.id.trim()!==''&&res.kind===op&&res.source===sourceId&&res.target===chosenId&&rawSt!==''
-       if(!validReceipt){
-        enterUncertain(t('已收到响应但缺少完整的任务受理回执（任务编号、状态或来源/目标池编号不完整），无法确认该次提交是否已受理；系统未自动重发且已暂停重复提交，请点击「核实任务列表」或前往「后台任务」确认。|Received a response without a complete job acceptance receipt (missing or mismatched job ID, status, or pool IDs); outcome is unconfirmed. Auto-resend is disabled and duplicate submission is paused—click Verify in jobs list or check Jobs.|応答を受信しましたがタスク受付明細（ID・状態・移行元/先ID）が不完全なため受理を確認できません。自動再送信は行わず重複送信を停止しています。「タスク一覧で確認」または「タスク一覧」で確認してください。'))
+       const hasBaseReceipt=isPlainObj(res)&&typeof res.id==='string'&&res.id.trim()!==''&&res.kind===op&&res.source===sourceId&&res.target===chosenId
+       const knownStatus=KNOWN_POOL_JOB_STATUSES.has(rawSt)
+       if(!hasBaseReceipt||!knownStatus){
+        enterUncertainFor(attemptMeta,hasBaseReceipt&&rawSt!==''
+         ?t('已收到响应但返回的任务状态（%st）未识别，无法确认该次提交是否已正常入队；系统未自动重发且已锁定重复提交，请点击「核实任务列表」只读核对或前往「后台任务」确认。|Received a response with an unrecognized job status (%st); cannot confirm whether this submission was properly queued. Auto-resend is disabled and duplicate submission stays locked—click Verify in jobs list or check Jobs.|応答を受信しましたがタスク状態（%st）が未認識のため正常なキュー投入を確認できません。自動再送信は行わず重複送信ロックを維持しています。「タスク一覧で確認」または「タスク一覧」で確認してください。').replace('%st',rawSt)
+         :t('已收到响应但缺少完整的任务受理回执（任务编号、状态或来源/目标池编号不完整），无法确认该次提交是否已受理；系统未自动重发且已锁定重复提交，请点击「核实任务列表」或前往「后台任务」确认。|Received a response without a complete job acceptance receipt (missing or mismatched job ID, status, or pool IDs); outcome is unconfirmed. Auto-resend is disabled and duplicate submission stays locked—click Verify in jobs list or check Jobs.|応答を受信しましたがタスク受付明細（ID・状態・移行元/先ID）が不完全なため受理を確認できません。自動再送信は行わず重複送信ロックを維持しています。「タスク一覧で確認」または「タスク一覧」で確認してください。'))
         return
        }
        submitted=true
+       poolOpInFlightKeys.delete(opLockKey)
+       submitCtrl=null
+       activeSubmitMeta=null
+       submitting=false
        const jid=String(res.id).trim()
        const jst=rawSt
        const badStatus=jst==='failed'||jst==='cancelled'
@@ -5363,8 +5407,11 @@ function records(key:string,signal?:AbortSignal){
         ?t('任务已受理且当前状态为已完成（任务编号 %id，来源 %s → 目标 %d）。|Job accepted and already marked Completed (Job ID %id, %s → %d).|タスクは受理され既に完了状態です（タスクID %id・%s → %d）。').replace('%id',jid).replace('%s',poolDisplayLabel(curSource)).replace('%d',chosenLabel)
         :badStatus
          ?t('任务已创建但当前状态为 %st（任务编号 %id，来源 %s → 目标 %d），请前往「后台任务」查看原因。|Job created with status %st (Job ID %id, %s → %d); check Jobs for details.|タスクは作成されましたが現在の状態は %st です（タスクID %id・%s → %d）。「タスク一覧」で詳細を確認してください。').replace('%st',statusName(jst)).replace('%id',jid).replace('%s',poolDisplayLabel(curSource)).replace('%d',chosenLabel)
-         :`${t(queuedToast)}（${t('任务编号|Job ID|タスクID')}：${jid} · ${statusName(jst)}）`
+         :jst==='paused'
+          ?t('任务已受理但当前状态为已暂停（任务编号 %id，来源 %s → 目标 %d），请前往「后台任务」查看或恢复。|Job accepted with status Paused (Job ID %id, %s → %d); open Jobs to inspect or resume.|タスクは受理されましたが現在は一時停止状態です（タスクID %id・%s → %d）。「タスク一覧」で確認・再開してください。').replace('%id',jid).replace('%s',poolDisplayLabel(curSource)).replace('%d',chosenLabel)
+          :`${t(queuedToast)}（${t('任务编号|Job ID|タスクID')}：${jid} · ${statusName(jst)}）`
        if(closed||signal?.aborted||!dialog?.open){
+        syncSubmitState()
         toast(acceptedMsg,badStatus)
         if(!signal?.aborted&&location.hash==='#/admin/pools'&&!document.querySelector('dialog[open]'))state.refresh()
         return
@@ -5374,26 +5421,52 @@ function records(key:string,signal?:AbortSignal){
        state.refresh()
        queueMicrotask(()=>toast(acceptedMsg,badStatus))
       }catch(e){
+       if(mySubmitSeq!==submitSeq||ctrl.signal.aborted)return
        if(isUncertainResponse(e)){
-        enterUncertain(t('未收到服务器的完整受理回执（连接中断、超时或网关状态未知），无法确认该次提交是否已加入队列；系统未自动重发且已暂停重复提交，请点击「核实任务列表」只读核对或前往「后台任务」确认。|Did not receive a complete server acceptance receipt (network drop, timeout, or gateway uncertainty); it is unknown whether this submission was queued. Auto-resend is disabled and duplicate submission is paused—click Verify in jobs list or inspect Jobs.|サーバーから完全な受付応答を受信できなかったため（通信切断・タイムアウト等）キュー投入を確認できません。自動再送信は行わず重複送信を停止しています。「タスク一覧で確認」または「タスク一覧」で確認してください。'))
+        enterUncertainFor(attemptMeta,t('未收到服务器的完整受理回执（连接中断、超时或网关状态未知），无法确认该次提交是否已加入队列；系统未自动重发且已锁定重复提交，请点击「核实任务列表」只读核对或前往「后台任务」确认。|Did not receive a complete server acceptance receipt (network drop, timeout, or gateway uncertainty); it is unknown whether this submission was queued. Auto-resend is disabled and duplicate submission stays locked—click Verify in jobs list or inspect Jobs.|サーバーから完全な受付応答を受信できなかったため（通信切断・タイムアウト等）キュー投入を確認できません。自動再送信は行わず重複送信ロックを維持しています。「タスク一覧で確認」または「タスク一覧」で確認してください。'))
         return
        }
+       poolOpInFlightKeys.delete(opLockKey)
+       submitCtrl=null
+       activeSubmitMeta=null
+       submitting=false
+       syncSubmitState()
        if(closed||signal?.aborted||!dialog?.open){
         toast(`${poolDisplayLabel(curSource)} → ${chosenLabel}：${message(e)}`,true)
         return
        }
        throw e
       }finally{
-       poolOpInFlightKeys.delete(opLockKey)
-       submitting=false
-       syncSubmitState()
+       if(mySubmitSeq===submitSeq){
+        poolOpInFlightKeys.delete(opLockKey)
+        if(submitCtrl===ctrl)submitCtrl=null
+        if(activeSubmitMeta===attemptMeta)activeSubmitMeta=null
+        submitting=false
+        syncSubmitState()
+       }
       }
-     },row(refreshTargetsBtn),field('目标存储池|Target pool|移行先プール',sel,true),summaryBox,alertBox,verifyBox)
-     submitBtn=formEl.querySelector<HTMLButtonElement>('button[type="submit"]')
+     },row(refreshTargetsBtn),field('目标存储池|Target pool|移行先プール',sel,true),summaryBox,alertBox,waitBox,verifyBox)
+     submitBtn=formEl.querySelector<HTMLButtonElement>('button:not([type]),button[type="submit"]')
      rebuildSelectOptions()
      dialog=modal(label,hint(poolDisplayLabel(r)),hint(guide),fullLocalWrap,formEl)
      headerCloseBtn=dialog.querySelector<HTMLButtonElement>('.end.icon')
-     dialog.addEventListener('cancel',ev=>{if(submitting)ev.preventDefault()})
+     dialog.addEventListener('cancel',ev=>{
+      if(submitting){
+       ev.preventDefault()
+       if(stopWaitingBtn?.isConnected&&!stopWaitingBtn.disabled)stopWaitingBtn.focus({preventScroll:true})
+      }
+     })
+     const abortPendingSubmit=()=>{
+      if(!submitting||submitted)return false
+      submitSeq++
+      const sc=submitCtrl
+      submitCtrl=null
+      activeSubmitMeta=null
+      submitting=false
+      poolOpInFlightKeys.delete(opLockKey)
+      sc?.abort()
+      return true
+     }
      const onAbort=()=>{
       closed=true
       refreshSeq++
@@ -5402,7 +5475,11 @@ function records(key:string,signal?:AbortSignal){
       refreshCtrl=null
       verifyCtrl?.abort()
       verifyCtrl=null
+      const hadPendingSubmit=abortPendingSubmit()
       if(dialog?.open)dialog.close()
+      if(hadPendingSubmit){
+       toast(t('离开页面时已停止等待任务提交回执（不会取消服务器可能已收到的请求）；该次提交受理仍未确认，系统未自动重发，请前往「后台任务」核实。|Stopped waiting for the job receipt upon leaving the page (does not cancel a request the server may already have received). Acceptance is unconfirmed and nothing was auto-resent—check Jobs to verify.|ページ移動によりタスク受付応答の待機を中止しました（サーバー受信済みの要求は取り消されません）。受理は未確定で自動再送信も行っていないため「タスク一覧」で確認してください。'),true)
+      }
      }
      signal?.addEventListener('abort',onAbort,{once:true})
      dialog.addEventListener('close',()=>{
@@ -5413,6 +5490,7 @@ function records(key:string,signal?:AbortSignal){
       refreshCtrl=null
       verifyCtrl?.abort()
       verifyCtrl=null
+      abortPendingSubmit()
       signal?.removeEventListener('abort',onAbort)
       if(needListRefreshOnClose&&!signal?.aborted&&location.hash==='#/admin/pools'){
        pendingPoolFocus=sourceId
