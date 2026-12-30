@@ -2208,16 +2208,18 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const exitMultiSelect=(restoreId?:string)=>{
   const hadExplicit=selectMode&&!selected.size&&!restoreId
   const targetId=restoreId||focus?.id||multiOriginId||[...selected][0]?.id||''
+  const targetEntry=!hadExplicit&&targetId?visible.find(y=>y.id===targetId):undefined
   selGen++
   selectMode=false;selected.clear();multiOriginId=''
+  if(targetEntry){focus=targetEntry;anchor=visible.indexOf(targetEntry)}
   suppressOpenAfterExitUntil=Date.now()+400
   suppressOpenAfterExitAnyTap=isMobile()||touchMode
   announce(t('已退出多选|Exited selection|選択を終了しました'))
   draw()
   if(hadExplicit&&enterSelectBtn.isConnected&&!enterSelectBtn.hidden&&!enterSelectBtn.disabled){enterSelectBtn.focus({preventScroll:true});return}
-  if(targetId&&visible.some(y=>y.id===targetId)){
-   focusEntry(targetId,'name',true)
-   entryRow(targetId)?.scrollIntoView({block:'nearest'})
+  if(targetEntry){
+   focusEntry(targetEntry.id,'name',true)
+   entryRow(targetEntry.id)?.scrollIntoView({block:'nearest'})
    return
   }
   if(enterSelectBtn.isConnected&&!enterSelectBtn.hidden&&!enterSelectBtn.disabled){enterSelectBtn.focus({preventScroll:true});return}
