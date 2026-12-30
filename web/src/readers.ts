@@ -841,6 +841,11 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  const announce=(text:string)=>{srLive.textContent='';queueMicrotask(()=>{if(!disposed)srLive.textContent=text})}
  const dialog=body.closest('dialog')
  if(dialog)dialog.dataset.mediaActive='1'
+ const isTopDialog=():boolean=>{
+  if(!dialog?.open)return false
+  const openDialogs=document.querySelectorAll('dialog[open]')
+  return openDialogs[openDialogs.length-1]===dialog
+ }
  const fileKeyBase=opts?.fileKeyBase||''
  const makeFileKey=(ver:string)=>fileKeyBase?(ver?`${fileKeyBase}:${ver}`:''):(opts?.fileKey||'')
  let observedVersionId=opts?.initialVersionId||'',observedJobId='',versionChangedNotice=false
@@ -1402,7 +1407,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   const stopP=h('p','wrap',stopMsg)
   stopP.setAttribute('role','alert')
   status.replaceChildren(stopP,...(extra.length?[h('div','row mediaActions',...extra)]:[]))
-  if(dialog?.open&&body.contains(player)&&(focusAfterStatusAction||canRecoverPreviewFocus(dialog,body))){
+  if(dialog&&isTopDialog()&&body.contains(player)&&(focusAfterStatusAction||canRecoverPreviewFocus(dialog,body))){
    focusAfterStatusAction=false
    ;(extra[0]||dialog.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
   }
@@ -1429,9 +1434,11 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   const reasonP=h('p','wrap',reason)
   reasonP.setAttribute('role','alert')
   status.replaceChildren(reasonP,...(actions.length?[h('div','row mediaActions',...actions)]:[]))
-  if(focusAfterStatusAction&&dialog?.open&&body.contains(player)){
+  if(focusAfterStatusAction){
    focusAfterStatusAction=false
-   ;(actions[0]||dialog.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
+   if(dialog&&isTopDialog()&&body.contains(player)){
+    ;(actions[0]||dialog.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
+   }
   }
   if(!suppressMiniToast&&!body.contains(player)&&player.closest('.player'))toast(reason,true)
  }
@@ -1586,9 +1593,11 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
          waitP,
          ...(waitActions.length?[h('div','row mediaActions',...waitActions)]:[])
         )
-        if(focusAfterStatusAction&&dialog?.open&&body.contains(player)){
+        if(focusAfterStatusAction){
          focusAfterStatusAction=false
-         ;(waitActions[0]||dialog.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
+         if(dialog&&isTopDialog()&&body.contains(player)){
+          ;(waitActions[0]||dialog.querySelector<HTMLElement>('button:not(:disabled)'))?.focus({preventScroll:true})
+         }
         }
         clearTimeout(retryTimer)
         retryTimer=window.setTimeout(()=>{if(!disposed&&!revoked&&version===sequence&&player.isConnected)void start(nextAttempt+1)},5000)
@@ -1796,7 +1805,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
 
  const onPause=()=>{
   if(disposed||revoked)return
-  if(player.dataset.reparentPause==='1'){delete player.dataset.reparentPause;return}
+  if(player.dataset.reparentPause)return
   if(suppressNextPause){suppressNextPause=false;return}
   if(starting||!isCurrentMetaReady())return
   wantPlaying=false
@@ -1824,6 +1833,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   suppressNextPause=false
   if(disposed||revoked){pauseInternally();return}
   if(starting){pauseInternally();return}
+  if(player.paused)return
   wantPlaying=true
   if(renewing){resumeAfterRenew=true;return}
   const now=Date.now()
@@ -2184,10 +2194,12 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     player.playbackRate=rate
     applyActiveSubtitle()
     applyLoadedResume(version,expectedUrl)
-    if(focusAfterStatusAction&&dialog?.open&&body.contains(player)){
+    if(focusAfterStatusAction){
      focusAfterStatusAction=false
-     player.focus({preventScroll:true})
-     if(document.activeElement!==player)dialog.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
+     if(dialog&&isTopDialog()&&body.contains(player)){
+      player.focus({preventScroll:true})
+      if(document.activeElement!==player)dialog.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
+     }
     }
     scheduleRenew()
    }
