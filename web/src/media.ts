@@ -2778,6 +2778,20 @@ function openLinkVisitsModal(linkId:string,opts?:{label?:string;signal?:AbortSig
    if(blob.size===0){
     throw Error(t('收到的 CSV 导出内容为空，未保存文件，请重试。|Received an empty CSV export; nothing was saved. Please retry.|受信したCSVデータが空のため保存しませんでした。再試行してください。'))
    }
+   const clRaw=(data.headers.get('content-length')||'').trim()
+   if(!data.headers.get('content-encoding')&&/^\d+$/.test(clRaw)&&blob.size<Number(clRaw)){
+    throw Error(t('CSV 导出内容不完整（传输中断），未保存文件，请重试。|CSV export was truncated before completion; nothing was saved. Please retry.|CSVデータが途中で途切れたため保存しませんでした。再試行してください。'))
+   }
+   const headChunk=await blob.slice(0,256).text()
+   if(isDead()||ctrl.signal.aborted||mySeq!==exportSeq)return
+   const cleanHead=headChunk.replace(/^\uFEFF/,'')
+   if(!cleanHead.trim()){
+    throw Error(t('收到的 CSV 导出内容为空，未保存文件，请重试。|Received an empty CSV export; nothing was saved. Please retry.|受信したCSVデータが空のため保存しませんでした。再試行してください。'))
+   }
+   const firstLine=cleanHead.split(/\r?\n/,1)[0]
+   if(firstLine!=='id,fileId,fileName,action,ip,agent,createdAt,region'){
+    throw Error(t('未收到有效的个人分享访问记录 CSV 表头，未保存响应内容。|Did not receive a valid personal share visits CSV header; response was not saved.|個人共有アクセス記録の有効なCSVヘッダーを受信できなかったため保存しませんでした。'))
+   }
    const url=URL.createObjectURL(blob)
    const a=h('a');a.href=url;a.download='link-visits.csv';a.rel='noopener';a.style.display='none'
    document.body.append(a)
