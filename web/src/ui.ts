@@ -226,7 +226,11 @@ export function message(e:unknown){
 export class ChunkLoadError extends Error{
  constructor(msg:string){super(msg);this.name='ChunkLoadError'}
 }
+export class ModuleExecError extends Error{
+ constructor(msg:string){super(msg);this.name='ModuleExecError'}
+}
 export const isChunkLoadError=(e:unknown):e is ChunkLoadError=>e instanceof ChunkLoadError
+export const isModuleExecError=(e:unknown):e is ModuleExecError=>e instanceof ModuleExecError
 export const refreshPageLabel='刷新页面|Refresh page|ページを再読み込み'
 export function showChunkLoadNotice(msg:string,opts?:{onRetry?:()=>void;signal?:AbortSignal;focusRetry?:boolean}){
  if(opts?.signal?.aborted)return
@@ -246,16 +250,19 @@ export function showChunkLoadNotice(msg:string,opts?:{onRetry?:()=>void;signal?:
   }
  }
  let retryBtn:HTMLButtonElement|null=null
+ let retryClicked=false
  if(opts?.onRetry){
   retryBtn=h('button','primary toastBtn',t(retry))
   retryBtn.type='button'
   retryBtn.onclick=()=>{
+   if(retryClicked||opts.signal?.aborted)return
+   retryClicked=true
    el.remove()
    opts.onRetry?.()
   }
   el.append(retryBtn)
  }
- const reloadBtn=h('button','outline toastBtn',t(refreshPageLabel))
+ const reloadBtn=h('button',(retryBtn?'outline':'primary')+' toastBtn',t(refreshPageLabel))
  reloadBtn.type='button'
  reloadBtn.onclick=()=>location.reload()
  const dismissBtn=h('button','outline toastBtn',t(closeText))
@@ -266,12 +273,15 @@ export function showChunkLoadNotice(msg:string,opts?:{onRetry?:()=>void;signal?:
   opts.signal.addEventListener('abort',()=>el.remove(),{once:true})
  }
  host.append(el)
- if(opts?.focusRetry&&retryBtn?.isConnected){
-  retryBtn.focus({preventScroll:true})
+ const active=document.activeElement
+ const canStealFree=!active||active===document.body||!active.isConnected
+ const focusEl=retryBtn||reloadBtn
+ if(opts?.focusRetry&&focusEl.isConnected&&canStealFree){
+  focusEl.focus({preventScroll:true})
  }
 }
 export const fail=(e:unknown)=>{
- if(isChunkLoadError(e)){showChunkLoadNotice(message(e));return}
+ if(isChunkLoadError(e)||isModuleExecError(e)){showChunkLoadNotice(message(e));return}
  toast(message(e),true)
 }
 export type Action=()=>unknown
@@ -451,7 +461,7 @@ function buildForm(label:string,submit:(v:Data)=>unknown,topError:boolean,kids:C
    shakeErrorFields(e)
    err.scrollIntoView({block:'nearest'})
   }
-  if(isChunkLoadError(e)){
+  if(isChunkLoadError(e)||isModuleExecError(e)){
    errActions.replaceChildren(btn(refreshPageLabel,()=>location.reload(),'outline'))
    errActions.hidden=false
   }
@@ -654,21 +664,29 @@ export async function load(el:HTMLElement,fn:()=>Promise<Child[]>,signal?:AbortS
   const active=document.activeElement
   return !active||active===document.body||!active.isConnected||active===dlg||el.contains(active)
  }
+ let loadSeq=0
  const run=async(fromRetry=false)=>{
   if(signal?.aborted||!el.isConnected)return
+  const mySeq=++loadSeq
   el.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   try{
    const kids=await fn()
-   if(signal?.aborted||!el.isConnected)return
+   if(signal?.aborted||!el.isConnected||mySeq!==loadSeq)return
    el.replaceChildren(...kids.filter((x):x is Node|string=>!!x))
    if(fromRetry&&canFocus()){
     const target=el.querySelector<HTMLElement>('button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex]:not([tabindex="-1"])')
     target?.focus({preventScroll:true})
    }
   }catch(e){
-   if(signal?.aborted||!el.isConnected)return
+   if(signal?.aborted||!el.isConnected||mySeq!==loadSeq)return
    const errEl=h('div','error',message(e))
    errEl.role='alert'
+   if(isModuleExecError(e)){
+    const reloadBtn=btn(refreshPageLabel,()=>location.reload(),'primary')
+    el.replaceChildren(errEl,row(reloadBtn))
+    if(fromRetry&&reloadBtn.isConnected&&canFocus())reloadBtn.focus({preventScroll:true})
+    return
+   }
    const retryBtn=btn(retry,()=>void run(true),isChunkLoadError(e)?'outline':'')
    el.replaceChildren(
     errEl,
@@ -1485,43 +1503,69 @@ export function readProxyWarn():ProxyDiagSummary|null{
 export function clearProxyWarn(){
  try{sessionStorage.removeItem(setupProxyWarnSlot)}catch{}
 }
+function isDynamicImportFetchError(e:unknown):boolean{
+ if(e instanceof ChunkLoadError)return true
+ const msg=e instanceof Error?String(e.message||''):String(e||'')
+ if(/unable to preload css|failed to preload|loading chunk|chunkloaderror/i.test(msg))return true
+ if(e instanceof TypeError){
+  if(/dynamically imported module|importing a module script|module script|failed to fetch|load failed|networkerror|failed to load resource|mime type|cancelled/i.test(msg))return true
+  if(typeof navigator!=='undefined'&&navigator.onLine===false&&!/is not a function|is not an object|is not iterable|is not a constructor|cannot read propert|cannot set propert|cannot destructure|assignment to constant|cannot convert|reading '|undefined is not|null is not/i.test(msg))return true
+ }
+ return false
+}
 export function lazyChunk<T>(loader:()=>Promise<T>):Promise<T>{
- return loader().catch(()=>{
-  const offline=typeof navigator!=='undefined'&&navigator.onLine===false
-  throw new ChunkLoadError(t(offline
-   ?'当前处于离线状态，无法加载页面组件；恢复网络后可重试，或刷新页面。|You appear to be offline and this page component could not load. Reconnect and retry, or refresh the page.|オフラインのためページコンポーネントを読み込めませんでした。ネットワーク回復後に再試行するか、ページを再読み込みしてください。'
-   :'页面组件加载失败（可能因网络波动或站点已更新），请重试；如仍失败请刷新页面。|Failed to load page component (network error or site update). Retry, or refresh the page if it persists.|ページコンポーネントを読み込めませんでした（通信エラーまたはサイト更新の可能性があります）。再試行しても解決しない場合はページを再読み込みしてください。'))
+ return loader().catch(e=>{
+  if(e instanceof ChunkLoadError||e instanceof ModuleExecError)throw e
+  if(isDynamicImportFetchError(e)){
+   const offline=typeof navigator!=='undefined'&&navigator.onLine===false
+   throw new ChunkLoadError(t(offline
+    ?'当前处于离线状态，无法加载页面组件；恢复网络后可重试，或刷新页面。|You appear to be offline and this page component could not load. Reconnect and retry, or refresh the page.|オフラインのためページコンポーネントを読み込めませんでした。ネットワーク回復後に再試行するか、ページを再読み込みしてください。'
+    :'页面组件加载失败（可能因网络波动或站点已更新），请重试；如仍失败请刷新页面。|Failed to load page component (network error or site update). Retry, or refresh the page if it persists.|ページコンポーネントを読み込めませんでした（通信エラーまたはサイト更新の可能性があります）。再試行しても解決しない場合はページを再読み込みしてください。'))
+  }
+  throw new ModuleExecError(t('页面组件初始化失败（模块运行错误，非网络问题）；请刷新页面，若问题持续请联系管理员。|Failed to initialize page component (module execution error, not a network issue). Refresh the page, or contact an administrator if it persists.|ページコンポーネントの初期化に失敗しました（通信エラーではなくモジュール実行エラーです）。ページを再読み込みし、解消しない場合は管理者へご連絡ください。'))
  })
 }
 export function lazyMount(loader:(signal?:AbortSignal)=>Promise<HTMLElement>,signal?:AbortSignal){
  const box=div(h('div','loading',t('加载中…|Loading…|読み込み中…')))
  let mountSeq=0
+ let attemptCtrl:AbortController|null=null
+ const stopAttempt=()=>{
+  mountSeq++
+  if(attemptCtrl){attemptCtrl.abort();attemptCtrl=null}
+ }
+ signal?.addEventListener('abort',stopAttempt,{once:true})
  const canFocusBox=()=>{
   if(signal?.aborted||!box.isConnected||document.querySelector('dialog[open]'))return false
   const active=document.activeElement
   return !active||active===document.body||!active.isConnected||box.contains(active)
  }
  const run=(fromRetry=false)=>{
-  const mySeq=++mountSeq
+  if(signal?.aborted||(fromRetry&&!box.isConnected))return
+  stopAttempt()
+  const mySeq=mountSeq
+  const ctrl=new AbortController()
+  attemptCtrl=ctrl
+  box.setAttribute('aria-busy','true')
   box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
-  void loader(signal).then(el=>{
-   if(signal?.aborted||mySeq!==mountSeq)return
+  void loader(ctrl.signal).then(el=>{
+   if(signal?.aborted||ctrl.signal.aborted||mySeq!==mountSeq||(fromRetry&&!box.isConnected))return
+   box.setAttribute('aria-busy','false')
    box.replaceChildren(el)
    if(fromRetry&&canFocusBox()){
     const target=box.querySelector<HTMLElement>('button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex]:not([tabindex="-1"])')
     target?.focus({preventScroll:true})
    }
   },e=>{
-   if(signal?.aborted||mySeq!==mountSeq)return
+   if(signal?.aborted||ctrl.signal.aborted||mySeq!==mountSeq||(fromRetry&&!box.isConnected))return
+   box.setAttribute('aria-busy','false')
    const errEl=h('div','error',message(e))
    errEl.role='alert'
-   const retryBtn=btn(retry,()=>run(true),'outline')
-   box.replaceChildren(
-    errEl,
-    row(btn(refreshPageLabel,()=>location.reload(),'primary'),retryBtn)
-   )
-   if(fromRetry&&retryBtn.isConnected&&canFocusBox()){
-    retryBtn.focus({preventScroll:true})
+   const refreshBtn=btn(refreshPageLabel,()=>location.reload(),'primary')
+   const retryBtn=isModuleExecError(e)?null:btn(retry,()=>run(true),'outline')
+   box.replaceChildren(errEl,row(refreshBtn,retryBtn))
+   const focusTarget=retryBtn||refreshBtn
+   if(fromRetry&&focusTarget.isConnected&&canFocusBox()){
+    focusTarget.focus({preventScroll:true})
    }
   })
  }

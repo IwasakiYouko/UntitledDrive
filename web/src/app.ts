@@ -7,7 +7,7 @@ import {
   appearance, abortPendingLangPref, customSchemeFallbackNotice, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
   announcementBanner, verifyEmailBanner, colors, normalizeLangCode, views, sections, adminPages,
   clearVerifyReturn, savePostLogin, clearPostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync, confirmLeaveIfUnsaved, clearUnsavedGuards, syncUnsavedBeforeUnload,
-  hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, isChunkLoadError, showChunkLoadNotice, lazyMount, retry, refreshPageLabel,
+  hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, isChunkLoadError, isModuleExecError, showChunkLoadNotice, lazyMount, retry, refreshPageLabel,
   imeEvent, trackIme, entryLocation, stopMiniPlayers, classifyErrorPage, statusStateCard,
   nextSpaceSyncSeq, canApplySpaceSync, markSpaceSyncApplied,
   nextNotifSyncSeq, canApplyNotifSync, markNotifSyncApplied, type PageLang, type Child
@@ -540,24 +540,38 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  else if(Object.hasOwn(sections,page)||page==='space'||page==='verify')body=lazyMount(async s=>(await lazyChunk(()=>import('./personal'))).account(page,s),signal)
  else if(Object.hasOwn(views,page)||page==='search'||page==='large'||page==='other'){
   const slot=h('section','scroll',h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  let driveMountSeq=0
+  const canFocusSlot=()=>{
+   if(signal.aborted||!slot.isConnected||document.querySelector('dialog[open]'))return false
+   const active=document.activeElement
+   return !active||active===document.body||!active.isConnected||slot.contains(active)
+  }
   const mountDrive=(fromRetry=false)=>{
+   if(signal.aborted||(fromRetry&&!slot.isConnected))return
+   const mySeq=++driveMountSeq
+   slot.setAttribute('aria-busy','true')
    slot.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
    void lazyChunk(()=>import('./drive')).then(m=>{
-    if(signal.aborted||!slot.isConnected)return
+    if(signal.aborted||mySeq!==driveMountSeq||!slot.isConnected)return
+    const shouldFocus=fromRetry&&canFocusSlot()
+    slot.setAttribute('aria-busy','false')
     const driveEl=m.drive(page,arg,signal,scope)
     slot.replaceWith(driveEl)
-    if(fromRetry&&driveEl.isConnected&&!document.querySelector('dialog[open]')){
+    if(shouldFocus&&driveEl.isConnected&&!document.querySelector('dialog[open]')){
      const target=driveEl.querySelector<HTMLElement>('button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex]:not([tabindex="-1"])')
      target?.focus({preventScroll:true})
     }
    },e=>{
-    if(signal.aborted||!slot.isConnected)return
+    if(signal.aborted||mySeq!==driveMountSeq||!slot.isConnected)return
+    slot.setAttribute('aria-busy','false')
     const errEl=h('div','error',message(e))
     errEl.setAttribute('role','alert')
-    const retryBtn=btn(retry,()=>mountDrive(true),'outline')
-    slot.replaceChildren(div(errEl,row(btn('刷新页面|Refresh page|ページを再読み込み',()=>location.reload(),'primary'),retryBtn)))
-    if(fromRetry&&retryBtn.isConnected&&!document.querySelector('dialog[open]')){
-     retryBtn.focus({preventScroll:true})
+    const refreshBtn=btn('刷新页面|Refresh page|ページを再読み込み',()=>location.reload(),'primary')
+    const retryBtn=isModuleExecError(e)?null:btn(retry,()=>mountDrive(true),'outline')
+    slot.replaceChildren(div(errEl,row(refreshBtn,retryBtn)))
+    const focusEl=retryBtn||refreshBtn
+    if(fromRetry&&focusEl.isConnected&&canFocusSlot()){
+     focusEl.focus({preventScroll:true})
     }
    })
   }
@@ -735,20 +749,25 @@ export function mount(root:HTMLElement){
   disposeHistory()
   const errEl=h('div','error',message(chunkErr))
   errEl.role='alert'
-  const retryBtn=btn(retrying?'正在重试…|Retrying…|再試行中…':retry,()=>void loadPage(true),'outline')
-  retryBtn.dataset.pageRetry='1'
-  retryBtn.disabled=retrying
-  if(retrying)retryBtn.setAttribute('aria-busy','true')
+  const canRetry=!isModuleExecError(chunkErr)
+  const refreshBtn=btn(refreshPageLabel,()=>location.reload(),'primary')
+  const retryBtn=canRetry?btn(retrying?'正在重试…|Retrying…|再試行中…':retry,()=>void loadPage(true),'outline'):null
+  if(retryBtn){
+   retryBtn.dataset.pageRetry='1'
+   retryBtn.disabled=retrying
+   if(retrying)retryBtn.setAttribute('aria-busy','true')
+  }
   const fallbackHeading=page!=='about'?h('h1','',pickPageLang(readLang,pages[page]||page)):null
   if(fallbackHeading)fallbackHeading.lang=readLang==='zh'?'zh-CN':readLang
   const kids:Child[]=[
    fallbackHeading,
    errEl,
-   row(btn(refreshPageLabel,()=>location.reload(),'primary'),retryBtn),
+   row(refreshBtn,retryBtn),
    page==='about'?renderAboutChunkFallback():null
   ]
   text.replaceChildren(...kids.filter((x):x is Node|string=>!!x))
-  if(focusRetry&&retryBtn.isConnected&&canFocusIn(text))retryBtn.focus({preventScroll:true})
+  const focusEl=retryBtn||refreshBtn
+  if(focusRetry&&focusEl.isConnected&&canFocusIn(text))focusEl.focus({preventScroll:true})
  }
  const renderLoaded=(rebuildHistory=false)=>{
   syncLangButtons()

@@ -6,7 +6,7 @@ import {
   h, div, row, card, btn, link, go, topErrorForm, input, field,
   img, title, hint, t, lang, state, toast, fail, message, load, modal, facts, appearance,
   logo, brand, footer, labels, back, done, refresh, date,
-  siteTextInfo, announcementBanner, normalizeLangCode, validateDisplayNameInput, lazyChunk, isChunkLoadError, showChunkLoadNotice, type PageLang, type Child, type Action
+  siteTextInfo, announcementBanner, normalizeLangCode, validateDisplayNameInput, lazyChunk, isChunkLoadError, isModuleExecError, showChunkLoadNotice, type PageLang, type Child, type Action
 } from './ui'
 
 const login='登录|Sign in|ログイン',reg='注册|Register|登録',forgot='忘记密码|Forgot password|パスワードを忘れた',otp='验证码登录|Email sign-in|コードでログイン'
@@ -364,21 +364,29 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   }
  }
  let openingLegal=false
+ let legalOpenSeq=0
+ signal?.addEventListener('abort',()=>{legalOpenSeq++;openingLegal=false},{once:true})
  const handleLegalChunkErr=(e:unknown,retryFn:()=>void,fromRetry:boolean)=>{
   if(signal?.aborted)return
   if(isChunkLoadError(e)){
    showChunkLoadNotice(message(e),{signal,focusRetry:fromRetry,onRetry:retryFn})
    return
   }
+  if(isModuleExecError(e)){
+   showChunkLoadNotice(message(e),{signal,focusRetry:fromRetry})
+   return
+  }
   fail(e)
  }
  const openTermsDialog=(trigger:HTMLElement|null,fromRetry=false)=>{
-  if(openingLegal)return
+  if(openingLegal||signal?.aborted||(trigger&&!trigger.isConnected)||document.querySelector('dialog[open]'))return
+  document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
+  const mySeq=++legalOpenSeq
   openingLegal=true
   reviewCompletedInModal=false
   const openLang=termsLangChoice||normalizeLangCode(lang())
   void lazyChunk(()=>import('./pages')).then(m=>{
-   if(signal?.aborted)return
+   if(signal?.aborted||mySeq!==legalOpenSeq||(trigger&&!trigger.isConnected)||document.querySelector('dialog[open]'))return
    m.openLegalModal('terms',openLang,trigger,{
    onLoaded:(info:LegalModalInfo)=>{
     if(signal?.aborted)return
@@ -418,9 +426,10 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
    }
   })
   }).catch(e=>{
-   openingLegal=false
+   if(mySeq===legalOpenSeq)openingLegal=false
+   if(signal?.aborted||mySeq!==legalOpenSeq||(trigger&&!trigger.isConnected))return
    handleLegalChunkErr(e,()=>openTermsDialog(trigger,true),fromRetry)
-  }).finally(()=>{openingLegal=false})
+  }).finally(()=>{if(mySeq===legalOpenSeq)openingLegal=false})
  }
  termsReviewBtn.onclick=()=>openTermsDialog(termsReviewBtn)
  const consentNote=register?(()=>{
@@ -432,12 +441,18 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   privacyBtn.type='button'
   privacyBtn.setAttribute('aria-haspopup','dialog')
   const openPrivacyDialog=(fromRetry=false)=>{
-   if(openingLegal)return
+   if(openingLegal||signal?.aborted||!privacyBtn.isConnected||document.querySelector('dialog[open]'))return
+   document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
+   const mySeq=++legalOpenSeq
    openingLegal=true
-   void lazyChunk(()=>import('./pages')).then(m=>{if(!signal?.aborted)m.openLegalModal('privacy',normalizeLangCode(lang()),privacyBtn)}).catch(e=>{
-    openingLegal=false
+   void lazyChunk(()=>import('./pages')).then(m=>{
+    if(signal?.aborted||mySeq!==legalOpenSeq||!privacyBtn.isConnected||document.querySelector('dialog[open]'))return
+    m.openLegalModal('privacy',normalizeLangCode(lang()),privacyBtn)
+   }).catch(e=>{
+    if(mySeq===legalOpenSeq)openingLegal=false
+    if(signal?.aborted||mySeq!==legalOpenSeq||!privacyBtn.isConnected)return
     handleLegalChunkErr(e,()=>openPrivacyDialog(true),fromRetry)
-   }).finally(()=>{openingLegal=false})
+   }).finally(()=>{if(mySeq===legalOpenSeq)openingLegal=false})
   }
   privacyBtn.onclick=()=>openPrivacyDialog(false)
   const note=curLang==='en'
@@ -841,21 +856,29 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
    }
   }
   let openingLegal=false
+  let legalOpenSeq=0
+  signal?.addEventListener('abort',()=>{legalOpenSeq++;openingLegal=false},{once:true})
   const handleLegalChunkErr=(e:unknown,retryFn:()=>void,fromRetry:boolean)=>{
    if(signal?.aborted)return
    if(isChunkLoadError(e)){
     showChunkLoadNotice(message(e),{signal,focusRetry:fromRetry,onRetry:retryFn})
     return
    }
+   if(isModuleExecError(e)){
+    showChunkLoadNotice(message(e),{signal,focusRetry:fromRetry})
+    return
+   }
    fail(e)
   }
   const openTermsDialog=(trigger:HTMLElement|null,fromRetry=false)=>{
-   if(openingLegal)return
+   if(openingLegal||signal?.aborted||(trigger&&!trigger.isConnected)||document.querySelector('dialog[open]'))return
+   document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
+   const mySeq=++legalOpenSeq
    openingLegal=true
    reviewCompletedInModal=false
    const openLang=termsLangChoice||normalizeLangCode(lang())
    void lazyChunk(()=>import('./pages')).then(m=>{
-    if(signal?.aborted)return
+    if(signal?.aborted||mySeq!==legalOpenSeq||(trigger&&!trigger.isConnected)||document.querySelector('dialog[open]'))return
     m.openLegalModal('terms',openLang,trigger,{
      onLoaded:(li:LegalModalInfo)=>{
       if(signal?.aborted)return
@@ -890,9 +913,10 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
      }
     })
    }).catch(e=>{
-    openingLegal=false
+    if(mySeq===legalOpenSeq)openingLegal=false
+    if(signal?.aborted||mySeq!==legalOpenSeq||(trigger&&!trigger.isConnected))return
     handleLegalChunkErr(e,()=>openTermsDialog(trigger,true),fromRetry)
-   }).finally(()=>{openingLegal=false})
+   }).finally(()=>{if(mySeq===legalOpenSeq)openingLegal=false})
   }
   termsReviewBtn.onclick=()=>openTermsDialog(termsReviewBtn)
   const termsBtn=h('button','inlineLinkBtn',t('《服务条款》|Terms of Service|利用規約'))
@@ -903,12 +927,18 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
   privacyBtn.type='button'
   privacyBtn.setAttribute('aria-haspopup','dialog')
   const openPrivacyDialog=(fromRetry=false)=>{
-   if(openingLegal)return
+   if(openingLegal||signal?.aborted||!privacyBtn.isConnected||document.querySelector('dialog[open]'))return
+   document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
+   const mySeq=++legalOpenSeq
    openingLegal=true
-   void lazyChunk(()=>import('./pages')).then(m=>{if(!signal?.aborted)m.openLegalModal('privacy',normalizeLangCode(lang()),privacyBtn)}).catch(e=>{
-    openingLegal=false
+   void lazyChunk(()=>import('./pages')).then(m=>{
+    if(signal?.aborted||mySeq!==legalOpenSeq||!privacyBtn.isConnected||document.querySelector('dialog[open]'))return
+    m.openLegalModal('privacy',normalizeLangCode(lang()),privacyBtn)
+   }).catch(e=>{
+    if(mySeq===legalOpenSeq)openingLegal=false
+    if(signal?.aborted||mySeq!==legalOpenSeq||!privacyBtn.isConnected)return
     handleLegalChunkErr(e,()=>openPrivacyDialog(true),fromRetry)
-   }).finally(()=>{openingLegal=false})
+   }).finally(()=>{if(mySeq===legalOpenSeq)openingLegal=false})
   }
   privacyBtn.onclick=()=>openPrivacyDialog(false)
   const consentNote=curLang==='en'
