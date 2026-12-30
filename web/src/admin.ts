@@ -4365,13 +4365,16 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   kindFilter.value=initKind
  }
  const filterBar=row(kindFilter,statusFilter,filter)
+ const filterNotice=div()
+ filterNotice.hidden=true
  const jobsLive=h('span','srOnly')
  jobsLive.setAttribute('role','status')
  jobsLive.setAttribute('aria-live','polite')
  jobsLive.setAttribute('aria-atomic','true')
  const table=div()
  let rows:Data[]=[]
- let loadedOnce=false,reqSeq=0,announceSeq=0
+ let loadedOnce=false,reqSeq=0,announceSeq=0,focusWaitSeq=0
+ let presetKind=initKind,announcedPreset=false,missingJobNotice=''
  let reqCtrl:AbortController|null=null
  let pendingJobFocus:{id:string;role:string}|null=null
  const openIds=new Set<string>()
@@ -4381,24 +4384,87 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   jobsLive.textContent=''
   window.setTimeout(()=>{if(!signal?.aborted&&s===announceSeq&&box.isConnected)jobsLive.textContent=msg},50)
  }
- const restoreJobCardFocus=(targetId:string,targetRole:string)=>{
-  if(signal?.aborted||!box.isConnected)return
-  const openDlg=document.querySelector<HTMLDialogElement>('dialog[open]')
-  if(openDlg){
-   openDlg.addEventListener('close',()=>{queueMicrotask(()=>restoreJobCardFocus(targetId,targetRole))},{once:true})
+ const canFocusJobs=()=>{
+  if(signal?.aborted||!box.isConnected||document.querySelector('dialog[open]'))return false
+  const active=document.activeElement
+  return !active||active===document.body||!active.isConnected||box.contains(active)
+ }
+ const clearJobsFilters=(moveFocus=false)=>{
+  kindFilter.value=''
+  statusFilter.value=''
+  filter.value=''
+  presetKind=''
+  missingJobNotice=''
+  renderJobs()
+  if(moveFocus&&filter.isConnected&&canFocusJobs())filter.focus({preventScroll:true})
+ }
+ const renderFilterNotice=(matchedCount:number)=>{
+  const wantKind=kindFilter.value
+  const wantStatus=statusFilter.value
+  const needle=filter.value.trim()
+  const hasFilter=Boolean(wantKind||wantStatus||needle)
+  if(!hasFilter&&!missingJobNotice){
+   filterNotice.hidden=true
+   filterNotice.replaceChildren()
    return
   }
-  let targetCard:HTMLElement|null=null
-  for(const ch of Array.from(table.children)){
-   if(ch instanceof HTMLElement&&ch.dataset.jobId===targetId){targetCard=ch;break}
+  const kids:HTMLElement[]=[]
+  if(missingJobNotice){
+   const missEl=h('p','envNotice wrap',missingJobNotice)
+   missEl.setAttribute('role','status')
+   kids.push(missEl)
   }
-  const target=(targetCard&&(targetRole?targetCard.querySelector<HTMLElement>(`[data-job-role="${targetRole}"]:not(:disabled)`):null))
-   ||(targetCard&&targetCard.querySelector<HTMLElement>('summary,button:not(:disabled)'))
-   ||table.querySelector<HTMLElement>('summary,button:not(:disabled)')
-   ||filter
-  if(target.isConnected)target.focus({preventScroll:true})
+  if(hasFilter){
+   const parts:string[]=[]
+   if(wantKind)parts.push(`${t('类型|Type|種別')}：${statusName(wantKind)||wantKind}`)
+   if(wantStatus)parts.push(`${t('状态|Status|状態')}：${statusName(wantStatus)||wantStatus}`)
+   if(needle)parts.push(`${t('关键词|Keyword|キーワード')}：${needle}`)
+   const prefix=presetKind&&wantKind===presetKind&&!wantStatus&&!needle
+    ?t('已按仪表盘所选类型筛选|Filtered by dashboard selection|ダッシュボード選択で絞り込み中')
+    :t('当前筛选|Active filter|絞り込み中')
+   const noteEl=h('p','muted wrap',`${prefix}（${parts.join(' · ')}）· ${t('匹配|Matched|一致')} ${matchedCount} / ${rows.length}`)
+   noteEl.setAttribute('role','status')
+   kids.push(row(noteEl,btn('清除筛选|Clear filters|絞り込みを解除',()=>clearJobsFilters(true),'outline')))
+  }
+  filterNotice.hidden=false
+  filterNotice.replaceChildren(...kids)
  }
- signal?.addEventListener('abort',()=>{reqSeq++;announceSeq++;reqCtrl?.abort();reqCtrl=null},{once:true})
+ const restoreJobCardFocus=(targetId:string,targetRole:string,waitSeq?:number)=>{
+  const myFocusSeq=waitSeq??++focusWaitSeq
+  if(signal?.aborted||!box.isConnected||myFocusSeq!==focusWaitSeq)return
+  const openDlg=document.querySelector<HTMLDialogElement>('dialog[open]')
+  if(openDlg){
+   openDlg.addEventListener('close',()=>{queueMicrotask(()=>restoreJobCardFocus(targetId,targetRole,myFocusSeq))},{once:true})
+   return
+  }
+  if(!canFocusJobs())return
+  let targetCard:HTMLElement|null=null
+  if(targetId){
+   for(const ch of Array.from(table.children)){
+    if(ch instanceof HTMLElement&&ch.dataset.jobId===targetId){targetCard=ch;break}
+   }
+  }
+  if(targetCard){
+   const target=(targetRole?targetCard.querySelector<HTMLElement>(`[data-job-role="${targetRole}"]:not(:disabled)`):null)
+    ||targetCard.querySelector<HTMLElement>('summary,button:not(:disabled)')
+    ||filter
+   if(target.isConnected)target.focus({preventScroll:true})
+   return
+  }
+  if(targetId){
+   const hiddenByFilter=rows.some(r=>String(r.id||'')===targetId)
+   missingJobNotice=hiddenByFilter
+    ?t('原任务（%id）当前被筛选条件隐藏，未自动定位到其他任务；可点击「清除筛选」查看。|Target job (%id) is currently hidden by active filters (focus did not move to another job). Click Clear filters to view all.|対象タスク（%id）は現在の絞り込み条件で非表示になっています（別タスクへ自動移動していません）。「絞り込みを解除」で確認できます。').replace('%id',targetId)
+    :t('原任务（%id）已不在当前后台任务列表中，未自动定位到其他任务。|Target job (%id) is no longer in the background jobs list (focus did not move to another job).|対象タスク（%id）は現在のバックグラウンドタスク一覧にありません（別タスクへ自動移動していません）。').replace('%id',targetId)
+   renderFilterNotice(Array.from(table.children).filter(ch=>ch instanceof HTMLElement&&Boolean(ch.dataset.jobId)).length)
+   announceJobs(missingJobNotice)
+   const fallback=filterNotice.querySelector<HTMLElement>('button:not(:disabled)')||filter
+   if(fallback.isConnected)fallback.focus({preventScroll:true})
+   return
+  }
+  if(filter.isConnected)filter.focus({preventScroll:true})
+ }
+ signal?.addEventListener('abort',()=>{reqSeq++;announceSeq++;focusWaitSeq++;reqCtrl?.abort();reqCtrl=null},{once:true})
  const renderJobs=()=>{
   const activeEl=document.activeElement instanceof HTMLElement?document.activeElement:null
   const activeCard=activeEl&&table.contains(activeEl)?activeEl.closest<HTMLElement>('[data-job-id]'):null
@@ -4414,14 +4480,30 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   const needle=filter.value.toLowerCase()
   const wantKind=kindFilter.value
   const wantStatus=statusFilter.value
+  const hasActiveFilter=Boolean(wantKind||wantStatus||needle.trim())
   const matched=rows.filter(x=>{
    if(wantKind&&String(x.kind||'')!==wantKind)return false
    if(wantStatus&&String(x.status||'')!==wantStatus)return false
    return !needle||Object.values(x).join(' ').toLowerCase().includes(needle)
   })
+  renderFilterNotice(matched.length)
   if(!matched.length){
-   table.replaceChildren(hint(empty))
-   if(canRestoreFocus)restoreJobCardFocus('', '')
+   if(hasActiveFilter){
+    const kindLabel=wantKind?(statusName(wantKind)||wantKind):''
+    const emptyMsg=presetKind&&wantKind===presetKind&&!wantStatus&&!needle.trim()
+     ?(rows.length>0
+      ?t('仪表盘所选类型「%k」当前没有匹配任务（列表共 %n 条其他任务，原任务可能已完成或已变更；未自动定位到其他任务）。|No jobs match dashboard selection "%k" (%n other job(s) exist; the original job may have finished or changed, and focus was not moved to another job).|ダッシュボードで選択した種別「%k」に一致するタスクはありません（他に %n 件のタスクあり・元タスクは完了または変更された可能性があり、別タスクへ自動移動していません）。').replace('%k',kindLabel).replace('%n',String(rows.length))
+      :t('仪表盘所选类型「%k」当前没有匹配任务（后台任务列表暂无记录，原任务可能已完成或已清理）。|No jobs match dashboard selection "%k" (the background jobs list is currently empty; the original job may have finished or been purged).|ダッシュボードで選択した種別「%k」に一致するタスクはありません（現在タスク一覧は空です）。').replace('%k',kindLabel))
+     :(rows.length>0
+      ?t('当前筛选条件下没有匹配的后台任务（列表共 %n 条其他任务）；请调整或清除筛选查看全部。|No background jobs match the current filters (%n other job(s) exist). Adjust or clear filters to view all.|現在の絞り込み条件に一致するタスクはありません（他に %n 件のタスクあり）。絞り込みを変更または解除してください。').replace('%n',String(rows.length))
+      :t('当前筛选条件下没有匹配的后台任务（后台任务列表暂无记录）。|No background jobs match the current filters (no jobs recorded).|現在の絞り込み条件に一致するタスクはありません（タスク履歴なし）。'))
+    const msgEl=h('p','envNotice wrap',emptyMsg)
+    msgEl.setAttribute('role','status')
+    table.replaceChildren(card(msgEl,row(btn('清除筛选并查看全部|Clear filters & view all|絞り込みを解除して全件表示',()=>clearJobsFilters(true),'outline'))))
+   }else{
+    table.replaceChildren(hint(empty))
+   }
+   if(canRestoreFocus)restoreJobCardFocus(focusedId,focusedRole)
    return
   }
   const nodes=matched.map(r=>{
@@ -4461,11 +4543,11 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    restoreJobCardFocus(focusedId,focusedRole)
   }
  }
- filter.oninput=()=>{if(!filterIme.guard())renderJobs()}
- filter.addEventListener('compositionend',()=>renderJobs(),{signal})
- kindFilter.onchange=renderJobs
- statusFilter.onchange=renderJobs
- const reloadJobs=async(manual=false)=>{
+ filter.oninput=()=>{if(!filterIme.guard()){missingJobNotice='';renderJobs()}}
+ filter.addEventListener('compositionend',()=>{missingJobNotice='';renderJobs()},{signal})
+ kindFilter.onchange=()=>{missingJobNotice='';if(kindFilter.value!==presetKind)presetKind='';renderJobs()}
+ statusFilter.onchange=()=>{missingJobNotice='';renderJobs()}
+ const reloadJobs=async(manual=false,fromRetry=false)=>{
   if(signal?.aborted)return
   reqCtrl?.abort()
   const ctrl=new AbortController()
@@ -4487,9 +4569,20 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    for(const oid of Array.from(openIds))if(!liveIds.has(oid))openIds.delete(oid)
    if(!loadedOnce){
     loadedOnce=true
-    box.replaceChildren(jobsLive,...(ops.childElementCount?[ops]:[]),filterBar,table)
+    box.replaceChildren(jobsLive,filterBar,filterNotice,table)
    }
    renderJobs()
+   if(presetKind&&!announcedPreset){
+    announcedPreset=true
+    const matchCnt=rows.filter(x=>String(x.kind||'')===presetKind).length
+    const kindLabel=statusName(presetKind)||presetKind
+    announceJobs(matchCnt>0
+     ?t('已按仪表盘所选类型「%k」筛选，共 %n 条匹配任务。|Filtered by dashboard selection "%k": %n matching job(s).|ダッシュボード選択「%k」で絞り込みました（%n 件一致）。').replace('%k',kindLabel).replace('%n',String(matchCnt))
+     :t('仪表盘所选类型「%k」当前无匹配任务，未自动定位到其他任务。|No jobs currently match dashboard selection "%k"; focus was not moved to another job.|ダッシュボード選択「%k」に一致するタスクはありません（別タスクへ自動移動していません）。').replace('%k',kindLabel))
+   }
+   if(fromRetry&&canFocusJobs()){
+    ;(table.querySelector<HTMLElement>('summary,button:not(:disabled)')||filterNotice.querySelector<HTMLElement>('button:not(:disabled)')||filter).focus({preventScroll:true})
+   }
    if(manual){
     const msg=rows.length
      ?`${t('后台任务已刷新|Background jobs refreshed|バックグラウンドタスクを更新しました')}（${rows.length} ${t('条|items|件')}）`
@@ -4500,12 +4593,11 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   }catch(e){
    if(signal?.aborted||ctrl.signal.aborted||mySeq!==reqSeq)return
    if(!loadedOnce){
-    box.replaceChildren(h('div','error',message(e)),btn(retry,async()=>{
-     await reloadJobs(true)
-     if(!signal?.aborted&&box.isConnected&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected)){
-      ;(table.querySelector<HTMLElement>('summary,button:not(:disabled)')||filter).focus({preventScroll:true})
-     }
-    },'outline'))
+    const errEl=h('div','error',message(e))
+    errEl.setAttribute('role','alert')
+    const retryBtn=btn(retry,()=>void reloadJobs(true,true),'outline')
+    box.replaceChildren(errEl,retryBtn)
+    if(fromRetry&&retryBtn.isConnected&&canFocusJobs())retryBtn.focus({preventScroll:true})
    }else if(manual){
     const errMsg=t('刷新任务失败：|Failed to refresh jobs: |タスクの更新に失敗しました：')+message(e)
     toast(errMsg,true)
@@ -4720,6 +4812,10 @@ function records(key:string,signal?:AbortSignal){
  if(signal?.aborted)return []
  const activePoolJobs=poolJobs.filter(j=>(j.kind==='migrate'||j.kind==='replicate')&&!['done','cancelled'].includes(String(j.status||'')))
  const table=div(),filter=input('q','search')
+ const poolLocateNotice=div()
+ poolLocateNotice.hidden=true
+ let poolFocusSeq=0
+ signal?.addEventListener('abort',()=>{poolFocusSeq++},{once:true})
  const filterIme=trackIme(filter,signal)
  filter.placeholder=t(key==='links'?'按文件名、所有者或备注搜索|Search by file, owner, or note|ファイル・所有者・メモで検索':'筛选|Filter|絞り込み')
  filter.setAttribute('aria-label',t(key==='links'?'搜索分享链接（文件名、所有者、备注）|Search share links (file, owner, note)|共有リンクを検索（ファイル・所有者・メモ）':'筛选列表|Filter list|一覧を絞り込み'))
@@ -5443,7 +5539,15 @@ function records(key:string,signal?:AbortSignal){
  }
  table.append(cardEl)
  }
- if(!table.children.length&&!(key==='pools'&&badPoolRowsCount>0&&!filter.value.trim()))table.append(hint(empty))
+ if(!table.children.length&&!(key==='pools'&&badPoolRowsCount>0&&!filter.value.trim())){
+  if(key==='pools'&&filter.value.trim()&&rows.length>0){
+   const filtMsg=h('p','envNotice wrap',t('当前筛选条件下没有匹配的存储池（列表共 %n 个存储池）；点击「清除筛选」查看全部。|No storage pools match the current filter (%n pool(s) loaded). Click Clear filter to view all.|現在の絞り込み条件に一致するストレージプールはありません（全 %n 件）。「絞り込みを解除」で全件表示します。').replace('%n',String(rows.length)))
+   filtMsg.setAttribute('role','status')
+   table.append(card(filtMsg,row(btn('清除筛选|Clear filter|絞り込みを解除',()=>{filter.value='';poolLocateNotice.hidden=true;poolLocateNotice.replaceChildren();render();if(filter.isConnected)filter.focus({preventScroll:true})},'outline'))))
+  }else{
+   table.append(hint(empty))
+  }
+ }
  if(key==='users'&&activeAdminUserId&&!document.querySelector('dialog')&&document.activeElement===document.body){
   for(const el of table.children){
    if(el instanceof HTMLElement&&el.dataset.userId===activeAdminUserId){
@@ -5455,13 +5559,20 @@ function records(key:string,signal?:AbortSignal){
  if(key==='pools'&&pendingPoolFocus){
   const wantPool=pendingPoolFocus
   pendingPoolFocus=null
+  const myFocusSeq=++poolFocusSeq
+  const canFocusPools=()=>{
+   if(signal?.aborted||!box.isConnected||myFocusSeq!==poolFocusSeq||document.querySelector('dialog[open]'))return false
+   const active=document.activeElement
+   return !active||active===document.body||!active.isConnected||box.contains(active)||active===poolRefreshBtn
+  }
   const restorePoolFocus=()=>{
-   if(signal?.aborted||!box.isConnected)return
+   if(signal?.aborted||!box.isConnected||myFocusSeq!==poolFocusSeq)return
    const openDlg=document.querySelector<HTMLDialogElement>('dialog[open]')
    if(openDlg){
     openDlg.addEventListener('close',()=>{queueMicrotask(restorePoolFocus)},{once:true})
     return
    }
+   if(!canFocusPools())return
    if(wantPool==='refresh'){
     if(poolRefreshBtn?.isConnected)poolRefreshBtn.focus({preventScroll:true})
     return
@@ -5470,14 +5581,30 @@ function records(key:string,signal?:AbortSignal){
    for(const el of table.children){
     if(el instanceof HTMLElement&&el.dataset.poolId===wantPool){matchedPool=el;break}
    }
-   const target=matchedPool?.querySelector<HTMLElement>('button:not(:disabled),summary')||poolRefreshBtn
+   if(matchedPool){
+    poolLocateNotice.hidden=true
+    poolLocateNotice.replaceChildren()
+    const target=matchedPool.querySelector<HTMLElement>('button:not(:disabled),summary')||poolRefreshBtn
+    if(target?.isConnected)target.focus({preventScroll:true})
+    return
+   }
+   const hiddenByFilter=rows.some(x=>String(x.id||'')===wantPool)
+   const missText=hiddenByFilter
+    ?t('目标存储池（%id）当前被筛选条件隐藏，未自动定位到其他存储池；可点击「清除筛选」查看。|Target storage pool (%id) is hidden by the active filter (focus did not move to another pool). Click Clear filter to view all.|対象ストレージプール（%id）は現在の絞り込み条件で非表示になっています（別プールへ自動移動していません）。「絞り込みを解除」で確認できます。').replace('%id',wantPool)
+    :t('目标存储池（%id）已不在当前存储池列表中，未自动定位到其他存储池。|Target storage pool (%id) is no longer in the storage pools list (focus did not move to another pool).|対象ストレージプール（%id）は現在のストレージプール一覧にありません（別プールへ自動移動していません）。').replace('%id',wantPool)
+   const missEl=h('p','envNotice wrap',missText)
+   missEl.setAttribute('role','status')
+   const clearBtn=hiddenByFilter?btn('清除筛选|Clear filter|絞り込みを解除',()=>{filter.value='';poolLocateNotice.hidden=true;poolLocateNotice.replaceChildren();render();if(filter.isConnected)filter.focus({preventScroll:true})},'outline'):null
+   poolLocateNotice.hidden=false
+   poolLocateNotice.replaceChildren(clearBtn?row(missEl,clearBtn):missEl)
+   const target=clearBtn||poolRefreshBtn||filter
    if(target?.isConnected)target.focus({preventScroll:true})
   }
   queueMicrotask(restorePoolFocus)
  }
  }
- filter.oninput=()=>{if(!filterIme.guard())render()}
- filter.addEventListener('compositionend',()=>render())
+ filter.oninput=()=>{if(!filterIme.guard()){if(key==='pools'){poolLocateNotice.hidden=true;poolLocateNotice.replaceChildren()}render()}}
+ filter.addEventListener('compositionend',()=>{if(key==='pools'){poolLocateNotice.hidden=true;poolLocateNotice.replaceChildren()}render()})
  if(linkStatusFilter)linkStatusFilter.onchange=render
  render()
  const filterCtrl=linkStatusFilter?row(linkStatusFilter,filter):filter
@@ -5491,7 +5618,7 @@ function records(key:string,signal?:AbortSignal){
   ?(isPlainObj(rawPoolSummary)?poolSummaryCard(rawPoolSummary):poolSummaryUnavailableCard())
   :null
  const badPoolsNotice=key==='pools'&&badPoolRowsCount>0?badPoolsNoticeEl():null
- return [poolSummaryEl,badPoolsNotice,poolJobsNotice,key==='links'&&payload?.trafficSummary?linkTrafficCard(payload.trafficSummary):null,filterCtrl,table]
+ return [poolSummaryEl,badPoolsNotice,poolJobsNotice,key==='links'&&payload?.trafficSummary?linkTrafficCard(payload.trafficSummary):null,filterCtrl,key==='pools'?poolLocateNotice:null,table]
  },signal)
  return div(ops,box)
 }
@@ -6988,6 +7115,8 @@ function historyPanel(signal?:AbortSignal){
  return box
 }
 export function admin(key:string,signal?:AbortSignal){
+ if(key!=='pools')pendingPoolFocus=null
+ if(pendingSectionFocus&&pendingSectionFocus!==key)pendingSectionFocus=null
  const main=div()
  if(key==='access'&&!root())return lazyMount(async ()=>(await lazyChunk(()=>import('./access'))).accessOverview(signal),signal)
  if(!root()&&!['dashboard','users','invites','links','media','site','audit','jobs','pages'].includes(key))return hint('需要超级管理员权限|Super admin required|最高管理者権限が必要です')

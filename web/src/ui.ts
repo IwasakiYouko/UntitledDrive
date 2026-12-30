@@ -1307,13 +1307,18 @@ export function lazyChunk<T>(loader:()=>Promise<T>):Promise<T>{
 export function lazyMount(loader:(signal?:AbortSignal)=>Promise<HTMLElement>,signal?:AbortSignal){
  const box=div(h('div','loading',t('加载中…|Loading…|読み込み中…')))
  let mountSeq=0
+ const canFocusBox=()=>{
+  if(signal?.aborted||!box.isConnected||document.querySelector('dialog[open]'))return false
+  const active=document.activeElement
+  return !active||active===document.body||!active.isConnected||box.contains(active)
+ }
  const run=(fromRetry=false)=>{
   const mySeq=++mountSeq
   box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   void loader(signal).then(el=>{
    if(signal?.aborted||mySeq!==mountSeq)return
    box.replaceChildren(el)
-   if(fromRetry&&box.isConnected&&!document.querySelector('dialog[open]')){
+   if(fromRetry&&canFocusBox()){
     const target=box.querySelector<HTMLElement>('button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex]:not([tabindex="-1"])')
     target?.focus({preventScroll:true})
    }
@@ -1326,7 +1331,7 @@ export function lazyMount(loader:(signal?:AbortSignal)=>Promise<HTMLElement>,sig
     errEl,
     row(btn(refreshPageLabel,()=>location.reload(),'primary'),retryBtn)
    )
-   if(fromRetry&&retryBtn.isConnected&&!document.querySelector('dialog[open]')){
+   if(fromRetry&&retryBtn.isConnected&&canFocusBox()){
     retryBtn.focus({preventScroll:true})
    }
   })

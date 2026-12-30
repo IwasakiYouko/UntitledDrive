@@ -348,7 +348,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   notifSync.stop()
   state.user=undefined
   clearVerifyReturn()
-  try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.admin.drRisk.hide')}catch{}
+  try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.admin.drRisk.hide');sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
   clearPostLogin()
   location.replace('/')
  },'danger'))
@@ -991,7 +991,7 @@ export function mount(root:HTMLElement){
      state.user=undefined
      clearVerifyReturn()
      clearPostLogin()
-     try{sessionStorage.removeItem('drive.admin.drRisk.hide')}catch{}
+     try{sessionStorage.removeItem('drive.admin.drRisk.hide');sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
      ready=false
      route()
     },'primary'),
@@ -1014,7 +1014,7 @@ export function mount(root:HTMLElement){
  notifSync.stop()
  root.replaceChildren(lazyMount(async s=>(await lazyChunk(()=>import('./auth'))).authScreen(page,arg,async()=>{
  ready=false;state.user=undefined
- try{sessionStorage.removeItem('drive.admin.drRisk.hide')}catch{}
+ try{sessionStorage.removeItem('drive.admin.drRisk.hide');sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
  const dest=consumePostLogin()
  if(page==='register'||page==='invite'){
   go('files')
@@ -1055,7 +1055,7 @@ export function mount(root:HTMLElement){
      notifSync.stop()
      state.user=undefined
      clearVerifyReturn()
-     try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.admin.drRisk.hide')}catch{}
+     try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.admin.drRisk.hide');sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
   clearPostLogin()
      location.replace('/')
     },'outline')
@@ -1076,6 +1076,9 @@ export function mount(root:HTMLElement){
   if(state.user.role!=='admin'&&state.user.role!=='superadmin'){page='files';arg=''}
   else if(!Object.hasOwn(adminPages,arg))arg='dashboard'
  }
+ if(!(page==='admin'&&arg==='jobs')){
+  try{sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
+ }
  if(['login','register','forgot','code','oauth-welcome'].includes(page))page='files'
  root.replaceChildren(shell(page,arg,signal,scope))
  }
@@ -1094,7 +1097,7 @@ export function mount(root:HTMLElement){
   stopMiniPlayers()
   document.querySelectorAll('.player,.tasks,.toast').forEach(el=>el.remove())
   state.user=undefined;clearVerifyReturn()
-  try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.admin.drRisk.hide')}catch{}
+  try{sessionStorage.removeItem('drive.notice');sessionStorage.removeItem('drive.admin.drRisk.hide');sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
   syncTheme();ready=false;route()
  }
  let idleReloginOpen=false
@@ -1192,6 +1195,7 @@ export function mount(root:HTMLElement){
  const onHashChange=()=>{
   if(revertingHash){revertingHash=false;return}
   if(location.hash!==committedHash&&!confirmLeaveIfUnsaved()){
+   try{sessionStorage.removeItem('drive.admin.jobs.kind')}catch{}
    try{history.replaceState(null,'',committedHash||(location.pathname+location.search))}
    catch{revertingHash=true;location.hash=committedHash}
    return
