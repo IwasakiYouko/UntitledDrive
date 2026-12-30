@@ -1983,10 +1983,14 @@ export function transfers(poolId='',opts?:{poolName?:string;signal?:AbortSignal}
    summary.textContent=''
    const res=await api('/admin/transfers'+query({poolId:scopedPoolId}),'GET',undefined,ctrl.signal)
    if(closed||parentSignal?.aborted||ctrl.signal.aborted||seq!==reqSeq)return []
-   if(!res||typeof res!=='object'||!Array.isArray(res.items)){
+   if(!res||typeof res!=='object'||Array.isArray(res)||!Array.isArray(res.items)){
     throw Error(t('传输记录返回格式异常，请稍后重试。|Invalid transfer list response. Please retry.|転送記録の応答形式が不正です。再試行してください。'))
    }
-   const items:Data[]=res.items
+   const rawItems:unknown[]=res.items
+   if(rawItems.some(x=>!x||typeof x!=='object'||Array.isArray(x))){
+    throw Error(t('传输记录返回格式异常，请稍后重试。|Invalid transfer list response. Please retry.|転送記録の応答形式が不正です。再試行してください。'))
+   }
+   const items=rawItems as Data[]
    if(scopedPoolId&&items.some(x=>String(x?.poolId||'')!==scopedPoolId)){
     throw Error(t('返回的传输记录与所选存储池不匹配，请刷新后重试。|Returned transfers do not match the selected pool. Refresh and retry.|返された転送記録が選択中のプールと一致しません。更新して再試行してください。'))
    }
@@ -2000,7 +2004,12 @@ export function transfers(poolId='',opts?:{poolName?:string;signal?:AbortSignal}
   },ctrl.signal)
  }
  filter.onchange=update
+ for(const prev of Array.from(document.querySelectorAll<HTMLDialogElement>('dialog.transfersDlg[open]'))){
+  prev.dataset.customFocus='1'
+  prev.close()
+ }
  const d=modal(transfersLabel,scopeNote,hint('按最近更新显示最多 500 条。|Up to 500 latest updates.|最新500件を表示します。'),row(filter,btn('刷新|Refresh|更新',update,'outline')),summary,results)
+ d.classList.add('transfersDlg')
  const onParentAbort=()=>{
   closed=true;reqSeq++;reqCtrl?.abort();reqCtrl=null
   if(d.open)d.close()
