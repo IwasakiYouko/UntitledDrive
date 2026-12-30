@@ -58,7 +58,9 @@ export function reauth(opener?:HTMLElement|null){
  if(opener)d.dataset.customFocus='1'
  d.addEventListener('close',()=>{closed=true;if(activeReauth===d)activeReauth=null;if(opener)restoreDialogOpener(opener)},{once:true})
 }
-function showRecoveryCodesModal(codes:string[],mode:'enable'|'regenerate',onDone:()=>void){
+function showRecoveryCodesModal(codes:string[],mode:'enable'|'regenerate',onDone:()=>void,signal?:AbortSignal){
+ if(signal?.aborted)return
+ const modalCtrl=new AbortController()
  let plainText=codes.join('\n')
  const blobURLs:string[]=[]
  const listEl=h('ol','recoveryGrid')
@@ -81,7 +83,13 @@ function showRecoveryCodesModal(codes:string[],mode:'enable'|'regenerate',onDone
   toast(t('已开始下载恢复码文件，请妥善离线保管。|Recovery codes download started. Store the file safely offline.|復旧コードのダウンロードを開始しました。安全なオフライン環境に保管してください。'))
  }
  let m:HTMLDialogElement
- const copyCodesBtn:HTMLButtonElement=btn('复制全部恢复码|Copy all codes|すべてコピー',()=>copyStrict(plainText,'已复制恢复码|Recovery codes copied|復旧コードをコピーしました',false,()=>{if(m.open&&copyCodesBtn.isConnected)copyCodesBtn.focus({preventScroll:true})}),'outline')
+ const copyCodesBtn:HTMLButtonElement=btn('复制全部恢复码|Copy all codes|すべてコピー',()=>copyStrict(
+  plainText,
+  '已复制恢复码|Recovery codes copied|復旧コードをコピーしました',
+  false,
+  ()=>{if(m.open&&copyCodesBtn.isConnected&&!copyCodesBtn.disabled)copyCodesBtn.focus({preventScroll:true})},
+  {signal:modalCtrl.signal,isActive:()=>m.open&&copyCodesBtn.isConnected}
+ ),'outline')
  const actions=row(
   copyCodesBtn,
   btn('下载 .txt|Download .txt|テキスト保存',saveTxt,'outline'),
@@ -90,7 +98,11 @@ function showRecoveryCodesModal(codes:string[],mode:'enable'|'regenerate',onDone
  actions.classList.add('totpActions')
  m=modal(mode==='regenerate'?'新的一次性恢复码|New recovery codes|新しい復旧コード':'请保存一次性恢复码|Save recovery codes|復旧コードを保存',notice,listEl,actions)
  m.dataset.customFocus='1'
+ const onAbort=()=>{modalCtrl.abort();if(m.open)m.close()}
+ signal?.addEventListener('abort',onAbort,{once:true})
  m.addEventListener('close',()=>{
+  signal?.removeEventListener('abort',onAbort)
+  modalCtrl.abort()
   for(const u of blobURLs)URL.revokeObjectURL(u)
   blobURLs.length=0
   plainText=''
@@ -111,12 +123,13 @@ export async function enroll(signal?:AbortSignal,onCompleted?:()=>void,opener?:H
   }
   throw e
  }
- if(signal?.aborted)return
+ if(signal?.aborted||state.user?.id!==uid||document.querySelector('dialog[open]'))return
  let secret=String(data.secret||'')
  let uri=String(data.uri||'')
  if(!secret||!uri)throw Error(t('无法获取验证器绑定信息，请重试。|Unable to start authenticator enrollment. Please retry.|認証アプリの登録情報を取得できません。再試行してください。'))
  const {renderQR}=await lazyChunk(()=>import('./qr'))
- if(signal?.aborted)return
+ if(signal?.aborted||state.user?.id!==uid||document.querySelector('dialog[open]'))return
+ const dlgCtrl=new AbortController()
  const qrSlot=h('div','qrBox')
  const secretEl=h('code','wrap secretCode',secret)
  const renderEnrollmentKey=(nextSecret:string,nextUri:string)=>{
@@ -133,7 +146,13 @@ export async function enroll(signal?:AbortSignal,onCompleted?:()=>void,opener?:H
  }
  renderEnrollmentKey(secret,uri)
  let d:HTMLDialogElement
- const copyKeyBtn:HTMLButtonElement=btn('复制密钥|Copy key|キーをコピー',()=>copyStrict(secret,'已复制密钥|Setup key copied|キーをコピーしました',false,()=>{if(d.open&&copyKeyBtn.isConnected)copyKeyBtn.focus({preventScroll:true})}),'outline')
+ const copyKeyBtn:HTMLButtonElement=btn('复制密钥|Copy key|キーをコピー',()=>copyStrict(
+  secret,
+  '已复制密钥|Setup key copied|キーをコピーしました',
+  false,
+  ()=>{if(d.open&&copyKeyBtn.isConnected&&!copyKeyBtn.disabled)copyKeyBtn.focus({preventScroll:true})},
+  {signal:dlgCtrl.signal,isActive:()=>d.open&&copyKeyBtn.isConnected}
+ ),'outline')
  const manualBox=h('div','stack manualKeyBox',
   h('strong','',t('手动添加备用方式（Base32 密钥）|Manual backup (Base32 key)|手動入力用バックアップ（Base32キー）')),
   secretEl,
@@ -171,7 +190,7 @@ export async function enroll(signal?:AbortSignal,onCompleted?:()=>void,opener?:H
   }
   if(d.open)d.close()
   queueMicrotask(()=>{
-   if(state.user?.id!==uid)return
+   if(signal?.aborted||state.user?.id!==uid||document.querySelector('dialog[open]'))return
    showRecoveryCodesModal(codes,'enable',()=>{
     if(state.user?.id!==uid)return
     if(onCompleted){if(!signal?.aborted)onCompleted();return}
@@ -179,7 +198,7 @@ export async function enroll(signal?:AbortSignal,onCompleted?:()=>void,opener?:H
     pendingSettingsFocus='totp-rotate'
     state.refresh()
     queueMicrotask(()=>toast(t('二次验证已开启，其他设备已下线。|Two-step verification enabled; other devices were signed out.|二段階認証を有効にしました。他の端末はログアウトされました。')))
-   })
+   },signal)
   })
  },field('第 2 步：输入验证器显示的 6 位验证码|Step 2: Enter the 6-digit code from your authenticator|ステップ2：認証アプリに表示された6桁コードを入力',codeEl,true))
  const cancelRow=h('div','row totpActions',btn('取消|Cancel|キャンセル',()=>d.close(),'outline'))
@@ -198,10 +217,11 @@ export async function enroll(signal?:AbortSignal,onCompleted?:()=>void,opener?:H
   secret=''
   uri=''
  }
- const onAbort=()=>{if(d.open)d.close();else cleanup()}
+ const onAbort=()=>{dlgCtrl.abort();if(d.open)d.close();else cleanup()}
  signal?.addEventListener('abort',onAbort,{once:true})
  d.addEventListener('close',()=>{
   signal?.removeEventListener('abort',onAbort)
+  dlgCtrl.abort()
   cleanup()
   if(!completed&&opener)restoreDialogOpener(opener)
  },{once:true})
@@ -223,22 +243,23 @@ async function rotateAuthenticator(user:User,signal?:AbortSignal,opener?:HTMLEle
   }
   throw e
  }
- if(signal?.aborted){
-  void del('/totp/rotate').catch(()=>{})
+ if(signal?.aborted||state.user?.id!==user.id||document.querySelector('dialog[open]')){
+  if(state.user?.id===user.id)void del('/totp/rotate').catch(()=>{})
   return
  }
  let secret=String(data.secret||'')
  let uri=String(data.uri||'')
  if(!secret||!uri){
-  void del('/totp/rotate').catch(()=>{})
+  if(state.user?.id===user.id)void del('/totp/rotate').catch(()=>{})
   throw Error(t('无法获取新验证器绑定信息，原有验证器保持不变，请重试。|Unable to start authenticator switch. Your existing authenticator is unchanged; please retry.|新しい認証アプリの登録情報を取得できませんでした。現在の認証アプリは維持されています。再試行してください。'))
  }
  let confirmed=false
  const {renderQR}=await lazyChunk(()=>import('./qr'))
- if(signal?.aborted){
-  void del('/totp/rotate').catch(()=>{})
+ if(signal?.aborted||state.user?.id!==user.id||document.querySelector('dialog[open]')){
+  if(state.user?.id===user.id)void del('/totp/rotate').catch(()=>{})
   return
  }
+ const dlgCtrl=new AbortController()
  const qrSlot=h('div','qrBox')
  const svg=renderQR(uri,t('新验证器绑定二维码|New authenticator setup QR code|新しい認証アプリ設定用QRコード'))
  if(svg){
@@ -248,7 +269,13 @@ async function rotateAuthenticator(user:User,signal?:AbortSignal,opener?:HTMLEle
  }
  const secretEl=h('code','wrap secretCode',secret)
  let d:HTMLDialogElement
- const copyKeyBtn:HTMLButtonElement=btn('复制密钥|Copy key|キーをコピー',()=>copyStrict(secret,'已复制密钥|Setup key copied|キーをコピーしました',false,()=>{if(d.open&&copyKeyBtn.isConnected)copyKeyBtn.focus({preventScroll:true})}),'outline')
+ const copyKeyBtn:HTMLButtonElement=btn('复制密钥|Copy key|キーをコピー',()=>copyStrict(
+  secret,
+  '已复制密钥|Setup key copied|キーをコピーしました',
+  false,
+  ()=>{if(d.open&&copyKeyBtn.isConnected&&!copyKeyBtn.disabled)copyKeyBtn.focus({preventScroll:true})},
+  {signal:dlgCtrl.signal,isActive:()=>d.open&&copyKeyBtn.isConnected}
+ ),'outline')
  const manualBox=h('div','stack manualKeyBox',
   h('strong','',t('手动添加备用方式（Base32 密钥）|Manual backup (Base32 key)|手動入力用バックアップ（Base32キー）')),
   secretEl,
@@ -307,10 +334,11 @@ async function rotateAuthenticator(user:User,signal?:AbortSignal,opener?:HTMLEle
    void del('/totp/rotate').catch(()=>{})
   }
  }
- const onAbort=()=>{if(d.open)d.close();else cleanup()}
+ const onAbort=()=>{dlgCtrl.abort();if(d.open)d.close();else cleanup()}
  signal?.addEventListener('abort',onAbort,{once:true})
  d.addEventListener('close',()=>{
   signal?.removeEventListener('abort',onAbort)
+  dlgCtrl.abort()
   cleanup()
   if(!confirmed&&opener)restoreDialogOpener(opener)
  },{once:true})
@@ -337,13 +365,13 @@ function confirmRegenerateRecoveryCodes(user:User,signal?:AbortSignal,opener?:HT
      user.recoveryCodesRemaining=typeof r.remaining==='number'?r.remaining:codes.length
      if(d.open)d.close()
      queueMicrotask(()=>{
-      if(state.user?.id!==user.id)return
+      if(signal?.aborted||state.user?.id!==user.id||document.querySelector('dialog[open]'))return
       showRecoveryCodesModal(codes,'regenerate',()=>{
        if(signal?.aborted||state.user?.id!==user.id)return
        pendingSettingsFocus='totp-recovery'
        state.refresh()
        queueMicrotask(()=>toast(t('已更新 10 个一次性恢复码，旧恢复码已全部失效。|10 new one-time recovery codes are active; all previous codes are now invalid.|新しい使い捨て復旧コード10件を有効にしました。以前のコードはすべて無効です。')))
-      })
+      },signal)
      })
     }catch(e){
      if(closed||signal?.aborted||state.user?.id!==user.id)return
@@ -515,19 +543,22 @@ function verifyEmailView(user:User,signal?:AbortSignal){
  const formHost=div()
 
  const renderBanner=()=>{
+  const hadBannerFocus=statusMsg.contains(document.activeElement)
   const cur=state.user
   if(!cur||cur.id!==uid){
    const expAlert=h('p','error snapAlert wrap',t('登录状态已失效或账号已切换，请重新登录后再验证邮箱。|Your session expired or the account changed. Sign in again to verify your email.|ログイン状態が失効したかアカウントが切り替わりました。再ログインしてください。'))
    expAlert.setAttribute('role','alert')
+   const reloginBtn=btn('重新登录|Sign in again|再ログイン',()=>{
+    stopMiniPlayers()
+    state.user=undefined
+    savePostLogin('verify')
+    go('login')
+   },'primary')
    statusMsg.replaceChildren(
     expAlert,
-    row(btn('重新登录|Sign in again|再ログイン',()=>{
-     stopMiniPlayers()
-     state.user=undefined
-     savePostLogin('verify')
-     go('login')
-    },'primary'))
+    row(reloginBtn)
    )
+   if(hadBannerFocus&&!signal?.aborted&&!document.querySelector('dialog[open]')&&reloginBtn.isConnected)reloginBtn.focus({preventScroll:true})
    return
   }
   const kids:Child[]=[]
@@ -539,6 +570,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
   if(justVerifiedEmail){
    kids.push(h('p','envNotice wrap',t('已由服务端确认验证完成：|Confirmed by server: |サーバーで確認が完了しました：')+justVerifiedEmail))
   }
+  let nextBannerReauthBtn:HTMLButtonElement|null=null
   if(cur.emailVerificationAvailable===false){
    const smtpAlert=h('p','error snapAlert wrap',t('站点当前未开启邮件服务，暂无法发送或完成邮箱验证码校验。请联系管理员开启邮件服务后重试。|Email service is currently disabled on this site. Verification codes cannot be sent or confirmed until an administrator enables SMTP.|このサイトでは現在メールサービスが無効のため、確認コードの送信・検証はできません。管理者に有効化を依頼してください。'))
    smtpAlert.setAttribute('role','alert')
@@ -548,6 +580,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
     reauthReturnTarget=emailEl.value.trim()?'send':'email'
     reauth(bannerReauthBtn)
    },'primary')
+   nextBannerReauthBtn=bannerReauthBtn
    kids.push(card(
     h('p','wrap',t('! 需要近期身份验证：发送验证码与确认邮箱均要求 10 分钟内重新验证密码（及二次验证）。完成验证后将留在当前页面，保留已填内容与返回位置。|! Recent authentication required: sending and confirming email codes requires verifying your password (and two-step code if enabled) within the last 10 minutes. You will stay on this page with your inputs and return location preserved.|! 直近の本人確認が必要です。コード送信と確認には10分以内のパスワード確認（設定済みの場合は二段階認証も）が必要です。入力内容と戻り先を保持したままこのページに留まります。')),
     row(bannerReauthBtn)
@@ -556,6 +589,10 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    kids.push(hint('✓ 近期身份验证有效（10 分钟内有效），可直接发送并确认验证码。|✓ Recent authentication is active (10-minute window). You can send and confirm a verification code.|✓ 直近の本人確認は有効です（10分間）。そのまま確認コードを送信・検証できます。'))
   }
   statusMsg.replaceChildren(...kids.filter((x):x is Node=>x instanceof Node))
+  if(hadBannerFocus&&!signal?.aborted&&!document.querySelector('dialog[open]')){
+   const fallback=nextBannerReauthBtn||(activeSendBtn?.isConnected&&!activeSendBtn.disabled?activeSendBtn:null)||(emailEl.isConnected?emailEl:null)
+   fallback?.focus({preventScroll:true})
+  }
  }
 
  let verifyCooldownEnd=0,verifyCooldownTimer=0
@@ -574,7 +611,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    const returnBtn=btn(returnRouteLabel(returnTo),goReturn,'primary')
    const changeBtn=btn('验证或更换其他邮箱|Verify or change email|別のメールを確認・変更',()=>{userOpenedForm=true;showForm=true;renderForm(false,'email')},'outline')
    formHost.replaceChildren(h('div','row verifyActions',returnBtn,changeBtn))
-   if(focusAfter==='return'&&returnBtn.isConnected)returnBtn.focus({preventScroll:true})
+   if(focusAfter==='return'&&returnBtn.isConnected&&!document.querySelector('dialog[open]'))returnBtn.focus({preventScroll:true})
    return
   }
   const sendLabel='发送验证码|Send code|コード送信'
@@ -616,7 +653,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
     infoBox.hidden=false
     infoBox.textContent=t('验证码已发送（10 分钟内有效），请查收邮件并在下方输入 6 位验证码后手动提交确认。|Verification code sent (valid for 10 minutes). Check your inbox and submit the 6-digit code below.|確認コードを送信しました（10分間有効）。メールを確認し、下の入力欄に6桁コードを入力して確定してください。')
     toast(t('验证码已发送|Code sent|送信しました'))
-    codeEl.focus()
+    if(!document.querySelector('dialog[open]')&&codeEl.isConnected)codeEl.focus({preventScroll:true})
    }catch(e){
     if(signal?.aborted)return
     if(e instanceof ApiError&&e.status===401){
@@ -639,7 +676,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
     }
     if(e instanceof ApiError&&(e.code==='conflict'||e.code==='email_in_use'||e.code==='invalid')){
      setVerifyInvalid('email')
-     emailEl.focus({preventScroll:true})
+     if(!document.querySelector('dialog[open]')&&emailEl.isConnected)emailEl.focus({preventScroll:true})
     }
     errBox.textContent=message(e)
    }
@@ -723,13 +760,13 @@ function verifyEmailView(user:User,signal?:AbortSignal){
     if(e instanceof ApiError&&e.code==='forbidden'){
      setVerifyInvalid('code')
      errBox.textContent=t('验证码错误、已过期或与所填邮箱不匹配，请核对后重试或重新发送。|Verification code is invalid, expired, or does not match this email. Check and retry or send a new code.|確認コードが誤っているか期限切れ、またはメールアドレスと一致しません。確認するか再送信してください。')
-     codeEl.focus({preventScroll:true})
+     if(!document.querySelector('dialog[open]')&&codeEl.isConnected)codeEl.focus({preventScroll:true})
      return
     }
     if(e instanceof ApiError&&(e.code==='conflict'||e.code==='email_in_use')){
      setVerifyInvalid('email')
      errBox.textContent=t('该邮箱不可用，请更换其他邮箱。|This email address is unavailable. Please use a different email.|このメールアドレスは使用できません。別のアドレスを指定してください。')
-     emailEl.focus({preventScroll:true})
+     if(!document.querySelector('dialog[open]')&&emailEl.isConnected)emailEl.focus({preventScroll:true})
      return
     }
     if(e instanceof ApiError&&e.code==='smtp'){
@@ -784,7 +821,10 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    const msg=t('邮箱验证状态已更新|Email verification status refreshed|メール確認状態を更新しました')
    announceVerify(msg)
    toast(msg)
-   if(refreshStatusBtn.isConnected)refreshStatusBtn.focus({preventScroll:true})
+   const act=document.activeElement
+   if(!document.querySelector('dialog[open]')&&refreshStatusBtn.isConnected&&(!act||act===document.body||!act.isConnected||act===refreshStatusBtn)){
+    refreshStatusBtn.focus({preventScroll:true})
+   }
   }catch(e){
    if(signal?.aborted||ctrl.signal.aborted||seq!==meSeq)return
    if(e instanceof ApiError&&e.status===401){stopMiniPlayers();state.user=undefined;renderBanner();renderForm();return}
@@ -2162,6 +2202,7 @@ function uploadsView(user:User,signal?:AbortSignal){
  return box
 }
 export function account(page:string,signal?:AbortSignal){
+ if(page!=='settings')pendingSettingsFocus=null
  if(page==='devices'||page==='connections')return lazyMount(async ()=>(await lazyChunk(()=>import('./access'))).connections(page,signal),signal)
  const box=div(),user=state.user!
  if(page==='verify')return verifyEmailView(user,signal)
@@ -2199,8 +2240,12 @@ export function account(page:string,signal?:AbortSignal){
    )
    const items:Data[]=Array.isArray(r?.items)?r.items:[]
    const otherCount=items.filter(s=>!s.current).length
+   const wasOnKickOthers=document.activeElement===kickOthersBtn
    kickOthersBtn.disabled=otherCount===0
    kickOthersBtn.setAttribute('aria-disabled',String(otherCount===0))
+   if(wasOnKickOthers&&otherCount===0&&!signal?.aborted&&!document.querySelector('dialog[open]')&&sessionsRefreshBtn.isConnected){
+    sessionsRefreshBtn.focus({preventScroll:true})
+   }
    if(manual){
     const msg=t('登录设备列表已更新|Active sessions refreshed|ログイン端末一覧を更新しました')
     sessionsLive.textContent=''
@@ -2605,7 +2650,9 @@ export function account(page:string,signal?:AbortSignal){
   const want=pendingSettingsFocus
   pendingSettingsFocus=null
   queueMicrotask(()=>{
-   if(signal?.aborted||document.querySelector('dialog[open]'))return
+   if(signal?.aborted||!box.isConnected||document.querySelector('dialog[open]'))return
+   const act=document.activeElement
+   if(act&&act!==document.body&&act.isConnected&&!box.contains(act))return
    let target:HTMLElement|null=null
    for(const el of box.querySelectorAll<HTMLElement>('[data-settings-focus]')){
     if(el.dataset.settingsFocus===want&&!(el as HTMLButtonElement).disabled){target=el;break}

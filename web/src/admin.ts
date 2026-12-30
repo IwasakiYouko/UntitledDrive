@@ -4520,11 +4520,16 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
  const renderJobs=()=>{
   const activeEl=document.activeElement instanceof HTMLElement?document.activeElement:null
   const activeCard=activeEl&&table.contains(activeEl)?activeEl.closest<HTMLElement>('[data-job-id]'):null
+  const activeJobId=activeCard?.dataset.jobId||''
   const pending=pendingJobFocus
   pendingJobFocus=null
-  const focusedId=pending?.id||activeCard?.dataset.jobId||''
-  const focusedRole=pending?.role||activeEl?.dataset.jobRole||(activeEl?.tagName==='SUMMARY'?'summary':'')
-  const canRestoreFocus=Boolean(focusedId)&&(Boolean(pending)||!document.querySelector('dialog[open]'))
+  const pendingBlockedByUserFocus=Boolean(
+   pending&&activeEl&&activeEl!==document.body&&activeEl.isConnected&&(!activeJobId||activeJobId!==pending.id)
+  )
+  const effPending=pendingBlockedByUserFocus?null:pending
+  const focusedId=effPending?.id||activeJobId
+  const focusedRole=effPending?.role||(activeJobId?(activeEl?.dataset.jobRole||(activeEl?.tagName==='SUMMARY'?'summary':'')):'')
+  const canRestoreFocus=Boolean(focusedId)&&(Boolean(effPending)||!document.querySelector('dialog[open]'))
   const existing=new Map<string,HTMLElement>()
   for(const ch of Array.from(table.children)){
    if(ch instanceof HTMLElement&&ch.dataset.jobId)existing.set(ch.dataset.jobId,ch)
@@ -4591,7 +4596,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   for(let i=0;i<nodes.length;i++){
    if(table.children[i]!==nodes[i])table.insertBefore(nodes[i],table.children[i]||null)
   }
-  if(canRestoreFocus&&(Boolean(pending)||!(document.activeElement instanceof Node&&table.contains(document.activeElement)))){
+  if(canRestoreFocus&&(Boolean(effPending)||!(document.activeElement instanceof Node&&table.contains(document.activeElement)))){
    restoreJobCardFocus(focusedId,focusedRole)
   }
  }
