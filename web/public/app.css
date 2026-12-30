@@ -293,10 +293,17 @@ dialog.destDlg{gap:12px}
 .drop{outline:3px dashed var(--primary);outline-offset:-8px}
 .tasks,.toast,.player{position:fixed;z-index:9;bottom:20px;right:24px;max-width:95vw}
 .tasks{width:min(380px,calc(100vw - 16px));max-height:min(65vh,calc(100dvh - 40px));overflow:auto;padding:14px}
+.tasks.hasError{border-color:var(--danger);border-left:4px solid var(--danger)}
+.tasks.hasError .tasksHead h2{color:var(--danger)}
+.tasks.hasWarn{border-color:var(--warning);border-left:4px solid var(--warning)}
+.tasks.hasWarn .tasksHead h2{color:var(--warning)}
+.tasks.allDone .tasksHead h2{color:var(--success)}
 .tasksHead{flex-wrap:nowrap;align-items:flex-start;gap:6px}
 .tasksTitleWrap{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
 .tasksHead h2{margin:0;font-size:16px;overflow-wrap:anywhere}
 .tasksSummary{font-size:12px;line-height:1.35;color:var(--text-2);overflow-wrap:anywhere}
+.tasksBar{gap:8px;padding-top:2px}
+.tasksBar button{min-height:36px;font-size:13px}
 .taskItem{padding:10px;border:var(--line);border-radius:var(--r-ctl);background:var(--surface-sunken);gap:8px}
 .taskItem.isError{border-color:var(--danger);border-left:4px solid var(--danger);background:var(--danger-surface)}
 .taskItem.isUncertain{border-color:var(--warning);border-left:4px dashed var(--warning);background:var(--warning-surface)}
@@ -846,7 +853,7 @@ kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);lin
  .tools.selecting{border:2px solid Highlight}
  .active,.sidebar .active{border-left:4px solid Highlight;outline:1px solid Highlight;outline-offset:-1px}
  .bottom .active{border-top:3px solid Highlight}
- .outline,dialog .icon,.tools.selecting button,.taskOps button,.tasksHead button,.listPager button,.staleNotice button,.readonlyBar button,.toastBtn,.playerCtrls button,.playerHead button,.queueItem,.queueMoreRow button,.destFolderBtn,.destTreeToggle,.destSelectedBar button,.destCrumbs button,.destNavBar>button,.destFooter button:not(.primary),.copyJobOps button{border:1px solid ButtonBorder}
+ .outline,dialog .icon,.tools.selecting button,.taskOps button,.tasksHead button,.tasksBar button,.listPager button,.staleNotice button,.readonlyBar button,.toastBtn,.playerCtrls button,.playerHead button,.queueItem,.queueMoreRow button,.destFolderBtn,.destTreeToggle,.destSelectedBar button,.destCrumbs button,.destNavBar>button,.destFooter button:not(.primary),.copyJobOps button{border:1px solid ButtonBorder}
  .queueItem[aria-current="true"]{border:2px solid Highlight;border-left-width:5px;background:Highlight;color:HighlightText;forced-color-adjust:none}
  .queueItem.unavailable{opacity:1;border-style:dashed}
  .playerState{border:1px solid CanvasText}
@@ -872,6 +879,7 @@ kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);lin
  input[aria-invalid="true"],select[aria-invalid="true"],textarea[aria-invalid="true"]{border:2px solid Highlight}
  button:disabled,.toastBtn.expired{opacity:1;color:GrayText;border-color:GrayText}
  .tasks,dialog,.player,.toast,.staleNotice{border:2px solid CanvasText}
+ .tasks.hasError,.tasks.hasWarn{border-left:5px solid Highlight}
  .toastTimer{background:Highlight;forced-color-adjust:none}
  .taskItem{border:1px solid CanvasText}
  .taskItem.isError,.snapAlert,.envCheckItem.fail,.repoMismatchBanner,.formErrorTop{border:2px solid CanvasText;border-left:5px solid Highlight}
