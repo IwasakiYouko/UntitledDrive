@@ -413,6 +413,7 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  const isCSV=/\.csv$/i.test(name)
  let renderMD=isMD
  let renderCSV=isCSV
+ let wordWrap=true
  const ctrl=new AbortController()
  let reqCtrl:AbortController|null=null
  let reqSeq=0
@@ -425,12 +426,33 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  function show(buffer:ArrayBuffer,partial:boolean,totalBytes?:number){
  if(ctrl.signal.aborted||(dialog&&!dialog.open))return
  coding.value=detectTextEncoding(buffer,partial)
- body.replaceChildren(area)
+ const wrapLive=h('span','srOnly')
+ wrapLive.setAttribute('aria-live','polite')
+ wrapLive.setAttribute('aria-atomic','true')
+ body.replaceChildren(area,wrapLive)
  let mdToggle:HTMLButtonElement|null=null
  let csvToggle:HTMLButtonElement|null=null
- const syncToggles=()=>{
+ let wrapToggle:HTMLButtonElement|null=null
+ const syncToggles=(showingPlainPre:boolean)=>{
   if(mdToggle)mdToggle.setAttribute('aria-pressed',String(renderMD))
   if(csvToggle)csvToggle.setAttribute('aria-pressed',String(renderCSV))
+  if(wrapToggle){
+   wrapToggle.hidden=!showingPlainPre
+   wrapToggle.setAttribute('aria-pressed',String(wordWrap))
+   wrapToggle.textContent=t(wordWrap
+    ?'自动换行：开|Word wrap: On|折り返し：オン'
+    :'自动换行：关|Word wrap: Off|折り返し：オフ')
+  }
+ }
+ const announceWrap=()=>{
+  wrapLive.textContent=''
+  queueMicrotask(()=>{
+   if(!ctrl.signal.aborted&&wrapLive.isConnected){
+    wrapLive.textContent=t(wordWrap
+     ?'已开启自动换行|Word wrap enabled|折り返しをオンにしました'
+     :'已关闭自动换行，长行可横向滚动|Word wrap disabled; long lines scroll horizontally|折り返しをオフにしました。長い行は横スクロールできます')
+   }
+  })
  }
  const partialNotice=()=>{
   const hasTotal=typeof totalBytes==='number'&&Number.isFinite(totalBytes)&&totalBytes>buffer.byteLength
@@ -446,11 +468,12 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
    :t('仅显示前 512 KB；如需查看完整内容请下载。|Showing first 512 KB; download the file to view the full content.|先頭 512 KB のみ表示しています。全文はダウンロードしてご確認ください。')
  }
  const render=()=>{
- syncToggles()
  let text=''
  try{text=new TextDecoder(coding.value).decode(buffer)}
  catch{text=new TextDecoder('utf-8').decode(buffer)}
  const q=find.value.toLocaleLowerCase()
+ const showingPlainPre=!(isCSV&&renderCSV)&&!(buffer.byteLength===0&&!partial)&&!(renderMD&&!q)
+ syncToggles(showingPlainPre)
  if(isCSV&&renderCSV){
   const parsed=parseCSV(text,CSV_MAX_ROWS)
   const notices:HTMLElement[]=[]
@@ -503,7 +526,18 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  }
  const lines=text.split(/\r?\n/)
  const matches=q?lines.filter(s=>s.toLocaleLowerCase().includes(q)):lines
- const result=renderMD&&!q?markdown(text):h('pre','wrap',matches.join('\n'))
+ let result:HTMLElement
+ if(renderMD&&!q){
+  result=markdown(text)
+ }else{
+  const pre=h('pre',wordWrap?'wrap':'codeScroll',matches.join('\n'))
+  if(!wordWrap){
+   pre.tabIndex=0
+   pre.setAttribute('role','region')
+   pre.setAttribute('aria-label',t('文本内容（不自动换行，支持键盘横向滚动）|Text content (word wrap off, keyboard horizontally scrollable)|テキスト内容（折り返しオフ・キーボード横スクロール対応）'))
+  }
+  result=pre
+ }
  area.replaceChildren(...(opts?.notice?[hint(opts.notice)]:[]),...(partial?[h('p','muted wrap',partialNotice())]:[]),...(q?[hint(matches.length+' '+t('行|lines|行'))]:[]),result)
  }
  coding.onchange=render
@@ -517,6 +551,10 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  if(isCSV&&!csvToggle){
   csvToggle=btn('表格 / 原文|Table / Source|表 / 原文',()=>{renderCSV=!renderCSV;render()})
   tools.append(csvToggle)
+ }
+ if(!wrapToggle){
+  wrapToggle=btn('自动换行：开|Word wrap: On|折り返し：オン',()=>{wordWrap=!wordWrap;render();announceWrap()},'outline')
+  tools.append(wrapToggle)
  }
  render()
  if(focusAfterRetry&&canRecoverPreviewFocus(dialog,body)){

@@ -612,6 +612,8 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    return
   }
   if(el?.closest('audio,video'))return
+  const hScroll=el?.closest('.codeScroll,.tableScroll')
+  if(hScroll&&hScroll.scrollWidth>hScroll.clientWidth&&(e.key==='ArrowLeft'||e.key==='ArrowRight'))return
   if(e.key==='ArrowRight')step(1,'key')
   else if(e.key==='ArrowLeft')step(-1,'key')
  }
