@@ -2556,7 +2556,9 @@ export function account(page:string,signal?:AbortSignal){
  let displayNameDirty=false
  let displayNameRev=0
  displayNameEl.dataset.settingsFocus='profile-display-name'
- displayNameEl.addEventListener('input',()=>{displayNameRev++;displayNameDirty=displayNameEl.value!==String(user.displayName||'');syncUnsavedBeforeUnload()})
+ const syncDisplayNameDraft=()=>{displayNameRev++;displayNameDirty=displayNameEl.value!==String(user.displayName||'');syncUnsavedBeforeUnload()}
+ displayNameEl.addEventListener('input',syncDisplayNameDraft)
+ displayNameEl.addEventListener('compositionend',syncDisplayNameDraft)
  registerUnsavedGuard(()=>displayNameDirty,signal)
  box.append(card(appearance(),customSchemeFallbackNotice(),field('时区（IANA，跨设备同步）|Timezone (IANA, synced across devices)|タイムゾーン（IANA・端末間で同期）',tzSel),avatarBox,topErrorForm(save,async v=>{
   const dn=validateDisplayNameInput(String(v.displayName||''),false)

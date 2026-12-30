@@ -44,6 +44,10 @@ function ensureAuthDraft(key:string):AuthFormDraft{
  }
  return activeAuthDraft
 }
+function bindDraftInput(el:HTMLInputElement,fn:()=>void){
+ el.addEventListener('input',fn)
+ el.addEventListener('compositionend',fn)
+}
 const commonWeakPwSet=new Set([
  'password12','password123','password1234','password12345','password123456','passw0rd12','passw0rd123','p@ssw0rd12','p@ssw0rd123',
  '1234567890','12345678901','123456789012','0123456789','9876543210','qwertyuiop','qwerty1234','qwerty12345','qwerty123456',
@@ -152,8 +156,8 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  const saveDraft=(patch:Partial<AuthFormDraft>)=>{Object.assign(ensureAuthDraft(draftKey),{draftUiLang:normalizeLangCode(lang())},patch)}
  const email=input('email','email',savedDraft?.email??state.user?.email),box=div(),user=input('username','text',savedDraft?.username||'')
  user.autocomplete='username'
- user.addEventListener('input',()=>saveDraft({username:user.value}))
- email.addEventListener('input',()=>saveDraft({email:email.value}))
+ bindDraftInput(user,()=>saveDraft({username:user.value}))
+ bindDraftInput(email,()=>saveDraft({email:email.value}))
  const sendLabel='发送验证码|Send code|コード送信'
  let sendCooldownEnd=0,sendCooldownTimer=0
  const syncSendCooldown=()=>{
@@ -224,7 +228,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  const loginPwEl=loginPwField.querySelector<HTMLInputElement>('input[name="password"]')
  if(loginPwEl){
   if(savedDraft?.password)loginPwEl.value=savedDraft.password
-  loginPwEl.addEventListener('input',()=>saveDraft({password:loginPwEl.value}))
+  bindDraftInput(loginPwEl,()=>saveDraft({password:loginPwEl.value}))
  }
  const rememberEl=input('remember','checkbox',savedDraft?.remember??true)
  rememberEl.addEventListener('change',()=>saveDraft({remember:rememberEl.checked}))
@@ -472,7 +476,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  if(displayNameInput){
   displayNameInput.autocomplete='name'
   displayNameInput.placeholder=t('选填（1–40 字符，留空使用用户名）|Optional (1–40 chars; defaults to username)|任意（1〜40文字・空欄はユーザー名）')
-  displayNameInput.addEventListener('input',()=>saveDraft({displayName:displayNameInput.value}))
+  bindDraftInput(displayNameInput,()=>saveDraft({displayName:displayNameInput.value}))
  }
  const inviteConstraintHint=h('p','envNotice wrap')
  inviteConstraintHint.id='invite-constraint-'+(++authConsentSeq)
@@ -501,15 +505,15 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  if(pwInputEl){
   pwInputEl.autocomplete='new-password'
   if(savedDraft?.password)pwInputEl.value=savedDraft.password
-  pwInputEl.addEventListener('input',()=>saveDraft({password:pwInputEl.value}))
+  bindDraftInput(pwInputEl,()=>saveDraft({password:pwInputEl.value}))
  }
  const confirmInputEl=(reset||register)?input('confirmPassword','password',savedDraft?.confirmPassword||''):null
  if(confirmInputEl){
   confirmInputEl.autocomplete='new-password'
-  confirmInputEl.addEventListener('input',()=>saveDraft({confirmPassword:confirmInputEl.value}))
+  bindDraftInput(confirmInputEl,()=>saveDraft({confirmPassword:confirmInputEl.value}))
  }
  const codeInputEl=!register&&!token?input('code','text',savedDraft?.code||''):null
- if(codeInputEl)codeInputEl.addEventListener('input',()=>saveDraft({code:codeInputEl.value}))
+ if(codeInputEl)bindDraftInput(codeInputEl,()=>saveDraft({code:codeInputEl.value}))
  const pwMeterBox=pwInputEl?attachPasswordMeter(pwInputEl,{
   confirmInput:confirmInputEl||undefined,
   getRefs:()=>[user.value,displayNameInput?.value||'',email.value,state.user?.username||'',state.user?.displayName||'',state.user?.email||''],
@@ -587,7 +591,9 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  if(register){
   submitBtn=authForm.querySelector<HTMLButtonElement>('button[type="submit"],button:not([type])')
   syncSubmitDescribedBy()
-  authForm.addEventListener('input',()=>{formTouched=true;syncTermsDraft()},{once:true})
+  const markTouched=()=>{if(!formTouched){formTouched=true;syncTermsDraft()}}
+  authForm.addEventListener('input',markTouched,{once:true})
+  authForm.addEventListener('compositionend',markTouched,{once:true})
  }
  const mountFormBody=(focusHeading=false)=>{
   const headingEl=title(name)
@@ -916,11 +922,11 @@ export function oauthWelcomeScreen(success:Action,signal?:AbortSignal){
 
   const unameEl=input('username','text',savedDraft?.username??String(info.suggestedUsername||''))
   unameEl.autocomplete='username'
-  unameEl.addEventListener('input',()=>saveDraft({username:unameEl.value}))
+  bindDraftInput(unameEl,()=>saveDraft({username:unameEl.value}))
   const dnameEl=input('displayName','text',savedDraft?.displayName??String(info.nickname||''))
   dnameEl.autocomplete='name'
   dnameEl.placeholder=t('选填（1–40 字符，留空使用用户名）|Optional (1–40 chars; defaults to username)|任意（1〜40文字・空欄はユーザー名）')
-  dnameEl.addEventListener('input',()=>saveDraft({displayName:dnameEl.value}))
+  bindDraftInput(dnameEl,()=>saveDraft({displayName:dnameEl.value}))
   const welcomeForm=topErrorForm('确认创建账号|Confirm & create account|確認してアカウント作成',async v=>{
    if(pendingTermsUpdate){
     renderTermsState(true)

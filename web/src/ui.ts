@@ -957,12 +957,14 @@ let userPrefPending=0
 const userPrefKeySeq=new Map<string,number>()
 let userLangSeq=0
 let userLangCtrl:AbortController|null=null
+let cancelPendingAppearanceRefresh:(()=>void)|null=null
 export function abortPendingLangPref(){
  guestLangSeq++
  if(guestLangCtrl){guestLangCtrl.abort();guestLangCtrl=null}
  guestLangBaseline=null
  userLangSeq++
  if(userLangCtrl){userLangCtrl.abort();userLangCtrl=null}
+ if(cancelPendingAppearanceRefresh){const fn=cancelPendingAppearanceRefresh;cancelPendingAppearanceRefresh=null;fn()}
 }
 async function savePrefs(values:Data):Promise<boolean>{
  if(state.user){
@@ -1082,26 +1084,104 @@ export function appearance(){
  e.onchange=()=>{
   const willRefresh=k==='language'||(k==='scheme'&&customDisabled)
   const nextVal=e.value
+  const hadUnsavedAtStart=willRefresh&&hasUnsavedChanges()
   if(willRefresh&&!confirmLeaveIfUnsaved()){e.value=prevVal;return}
   const mySel=++selSeq
-  const wasFocused=document.activeElement===e
+  let composing=false
+  let composeTarget:EventTarget|null=null
+  let editedDuringReq=false
+  let pendingRefresh:(()=>void)|null=null
+  let deferTimer=0
+  let tempBound=false
+  const flushDeferred=()=>{
+   if(!pendingRefresh)return
+   const fn=pendingRefresh
+   pendingRefresh=null
+   if(deferTimer)clearTimeout(deferTimer)
+   deferTimer=window.setTimeout(()=>{deferTimer=0;fn()},0)
+  }
+  const onCompStart=(ev:Event)=>{composing=true;composeTarget=ev.target;editedDuringReq=true}
+  const onCompEnd=()=>{composing=false;composeTarget=null;flushDeferred()}
+  const onCompBlur=(ev:Event)=>{
+   if(composing&&(!composeTarget||ev.target===composeTarget)){
+    composing=false;composeTarget=null;flushDeferred()
+   }
+  }
+  const onDocEdit=(ev:Event)=>{if(ev.target!==e)editedDuringReq=true}
+  const unbindTemp=()=>{
+   if(deferTimer){clearTimeout(deferTimer);deferTimer=0}
+   pendingRefresh=null
+   composing=false;composeTarget=null
+   if(cancelPendingAppearanceRefresh===unbindTemp)cancelPendingAppearanceRefresh=null
+   if(!tempBound)return
+   tempBound=false
+   document.removeEventListener('compositionstart',onCompStart,true)
+   document.removeEventListener('compositionend',onCompEnd,true)
+   document.removeEventListener('blur',onCompBlur,true)
+   document.removeEventListener('input',onDocEdit,true)
+   document.removeEventListener('change',onDocEdit,true)
+  }
+  if(willRefresh){
+   if(cancelPendingAppearanceRefresh){const old=cancelPendingAppearanceRefresh;cancelPendingAppearanceRefresh=null;old()}
+   tempBound=true
+   cancelPendingAppearanceRefresh=unbindTemp
+   document.addEventListener('compositionstart',onCompStart,true)
+   document.addEventListener('compositionend',onCompEnd,true)
+   document.addEventListener('blur',onCompBlur,true)
+   document.addEventListener('input',onDocEdit,true)
+   document.addEventListener('change',onDocEdit,true)
+  }
   void savePrefs({[k]:nextVal}).then(applied=>{
-   if(!applied||mySel!==selSeq)return
+   if(!applied||mySel!==selSeq){unbindTemp();return}
    prevVal=nextVal
-   if(willRefresh&&e.isConnected){
-    const restoreSelectFocus=()=>{
-     if(document.querySelector('dialog[open]'))return
+   if(!willRefresh){unbindTemp();return}
+   const runRefresh=()=>{
+    unbindTemp()
+    if(mySel!==selSeq||!e.isConnected)return
+    if(hasUnsavedChanges()&&(!hadUnsavedAtStart||editedDuringReq)){
+     toast(t(k==='language'
+      ?'界面语言已保存；为避免丢失当前未保存的编辑，暂未刷新页面。|Language preference saved; page refresh was skipped to keep your unsaved edits.|言語設定を保存しました。未保存の入力を守るため画面は再読み込みしていません。'
+      :'外观偏好已保存；为避免丢失当前未保存的编辑，暂未刷新页面。|Appearance preference saved; page refresh was skipped to keep your unsaved edits.|外観設定を保存しました。未保存の入力を守るため画面は再読み込みしていません。'))
+     return
+    }
+    const curActive=document.activeElement
+    const restoreToSelect=curActive===e
+    let fieldFocus:{tag:'input'|'textarea';name:string;selStart:number|null;selEnd:number|null}|null=null
+    if(!restoreToSelect&&(curActive instanceof HTMLInputElement||curActive instanceof HTMLTextAreaElement)&&curActive.name&&curActive.closest('main')){
+     let selStart:number|null=null,selEnd:number|null=null
+     try{selStart=curActive.selectionStart;selEnd=curActive.selectionEnd}catch{}
+     fieldFocus={tag:curActive instanceof HTMLTextAreaElement?'textarea':'input',name:curActive.name,selStart,selEnd}
+    }
+    const refreshHash=location.hash
+    const restoreFocus=()=>{
+     if(location.hash!==refreshHash||document.querySelector('dialog[open]'))return
      const active=document.activeElement
      if(active&&active!==document.body&&active.isConnected)return
-     document.querySelector<HTMLElement>(`select[name="${k}"]`)?.focus({preventScroll:true})
+     if(restoreToSelect){
+      document.querySelector<HTMLElement>(`select[name="${k}"]`)?.focus({preventScroll:true})
+      return
+     }
+     if(fieldFocus){
+      const match=Array.from(document.querySelectorAll<HTMLInputElement|HTMLTextAreaElement>('main '+fieldFocus.tag)).find(el=>el.name===fieldFocus!.name&&!el.disabled)
+      if(match){
+       match.focus({preventScroll:true})
+       if(fieldFocus.selStart!==null&&fieldFocus.selEnd!==null){
+        try{match.setSelectionRange(fieldFocus.selStart,fieldFocus.selEnd)}catch{}
+       }
+      }
+     }
     }
     state.refresh()
-    if(wasFocused){
-     restoreSelectFocus()
-     queueMicrotask(restoreSelectFocus)
+    if(restoreToSelect||fieldFocus){
+     restoreFocus()
+     queueMicrotask(restoreFocus)
+     void Promise.resolve().then(()=>queueMicrotask(restoreFocus))
     }
    }
+   if(composing){pendingRefresh=runRefresh;return}
+   runRefresh()
   },err=>{
+   unbindTemp()
    if(mySel!==selSeq)return
    if(e.isConnected)e.value=prevVal
    fail(err)

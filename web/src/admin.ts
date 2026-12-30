@@ -1878,8 +1878,10 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  secHeading.tabIndex=-1
  registerUnsavedGuard(()=>formDirty,signal)
  if(key!=='site'){
-  f.addEventListener('input',()=>{formRev++;formDirty=true;syncUnsavedBeforeUnload()})
-  f.addEventListener('change',()=>{formRev++;formDirty=true;syncUnsavedBeforeUnload()})
+  const markFormDirty=()=>{formRev++;formDirty=true;syncUnsavedBeforeUnload()}
+  f.addEventListener('input',markFormDirty)
+  f.addEventListener('change',markFormDirty)
+  f.addEventListener('compositionend',markFormDirty)
  }
  if(key==='site'){
   const themeSel=f.querySelector<HTMLSelectElement>('select[name="theme"]')
@@ -2050,8 +2052,10 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
    updatePreview()
    return formDirty
   }
-  f.addEventListener('input',()=>{formRev++;updatePreview()})
-  f.addEventListener('change',()=>{formRev++;updatePreview()})
+  const syncSiteDraft=()=>{formRev++;updatePreview()}
+  f.addEventListener('input',syncSiteDraft)
+  f.addEventListener('change',syncSiteDraft)
+  f.addEventListener('compositionend',syncSiteDraft)
   updatePreview()
   topNotices.push(previewCard)
  }
@@ -2517,7 +2521,9 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
    if(canEdit){
     const nameIn=input('name','text',draftNewGroupName)
     nameIn.placeholder=t('输入存储用户组名称（1–40 字）|Enter storage group name (1–40 chars)|グループ名を入力（1〜40文字）')
-    nameIn.addEventListener('input',()=>{draftNewGroupName=nameIn.value;syncUnsavedBeforeUnload()})
+    const syncNewGroupDraft=()=>{draftNewGroupName=nameIn.value;syncUnsavedBeforeUnload()}
+    nameIn.addEventListener('input',syncNewGroupDraft)
+    nameIn.addEventListener('compositionend',syncNewGroupDraft)
     groupsBody.append(topErrorForm('新建存储用户组|Create storage group|保存先グループを作成',async v=>{
      if(signal?.aborted)return
      await post('/admin/groups',{name:validateGroupNameInput(String(v.name||''))})
@@ -6399,8 +6405,12 @@ function publishing(signal?:AbortSignal){
     titleInput.placeholder=t(pages[slug])+' ('+langLabels[editLang]+')'
     bodyInput.value=editBodies[editLang]
    }
-   titleInput.oninput=()=>{titleInput.removeAttribute('aria-invalid');editTitles[editLang]=titleInput.value;editRev++;syncPageDirty();renderPreview()}
-   bodyInput.oninput=()=>{bodyInput.removeAttribute('aria-invalid');editBodies[editLang]=bodyInput.value;editRev++;syncPageDirty();renderPreview()}
+   const onTitleDraft=()=>{titleInput.removeAttribute('aria-invalid');editTitles[editLang]=titleInput.value;editRev++;syncPageDirty();renderPreview()}
+   const onBodyDraft=()=>{bodyInput.removeAttribute('aria-invalid');editBodies[editLang]=bodyInput.value;editRev++;syncPageDirty();renderPreview()}
+   titleInput.oninput=onTitleDraft
+   titleInput.addEventListener('compositionend',onTitleDraft)
+   bodyInput.oninput=onBodyDraft
+   bodyInput.addEventListener('compositionend',onBodyDraft)
 
    const notifyCb=input('notify','checkbox',false)
    const publishModeSel=supportsSchedule?select('publishMode',{

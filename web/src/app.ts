@@ -6,7 +6,7 @@ import {
   field, title, hint, t, lang, state, toast, fail, message, load, modal, size,
   appearance, abortPendingLangPref, customSchemeFallbackNotice, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
   announcementBanner, verifyEmailBanner, colors, normalizeLangCode, views, sections, adminPages,
-  clearVerifyReturn, savePostLogin, clearPostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync, confirmLeaveIfUnsaved, clearUnsavedGuards,
+  clearVerifyReturn, savePostLogin, clearPostLogin, consumePostLogin, sanitizeInternalReturnRoute, notifSync, confirmLeaveIfUnsaved, clearUnsavedGuards, syncUnsavedBeforeUnload,
   hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, isChunkLoadError, showChunkLoadNotice, lazyMount, retry, refreshPageLabel,
   imeEvent, trackIme, entryLocation, stopMiniPlayers, classifyErrorPage, statusStateCard,
   nextSpaceSyncSeq, canApplySpaceSync, markSpaceSyncApplied,
@@ -1262,12 +1262,14 @@ export function mount(root:HTMLElement){
  }
  const online=()=>toast(t(navigator.onLine?'已连接|Online|オンライン':'网络已断开|Offline|オフライン'))
  const onReauth=()=>{void lazyChunk(()=>import('./personal')).then(m=>m.reauth()).catch(fail)}
- const onPageShow=(ev:PageTransitionEvent)=>{if(ev.persisted)syncTheme()}
+ const onPageHide=()=>{abortPendingLangPref()}
+ const onPageShow=(ev:PageTransitionEvent)=>{if(ev.persisted){syncTheme();syncUnsavedBeforeUnload()}}
  window.addEventListener('hashchange',onHashChange)
  window.addEventListener('expired',expired)
  window.addEventListener('online',online);window.addEventListener('offline',online)
  window.addEventListener('reauth',onReauth)
+ window.addEventListener('pagehide',onPageHide)
  window.addEventListener('pageshow',onPageShow)
  route()
- return ()=>{notifSync.stop();window.removeEventListener('themechange',colors);ctrl.abort();window.removeEventListener('hashchange',onHashChange);window.removeEventListener('expired',expired);window.removeEventListener('reauth',onReauth);window.removeEventListener('online',online);window.removeEventListener('offline',online);window.removeEventListener('pageshow',onPageShow)}
+ return ()=>{notifSync.stop();window.removeEventListener('themechange',colors);ctrl.abort();abortPendingLangPref();window.removeEventListener('hashchange',onHashChange);window.removeEventListener('expired',expired);window.removeEventListener('reauth',onReauth);window.removeEventListener('online',online);window.removeEventListener('offline',online);window.removeEventListener('pagehide',onPageHide);window.removeEventListener('pageshow',onPageShow)}
 }

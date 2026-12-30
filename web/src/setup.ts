@@ -1109,7 +1109,9 @@ export function setup(token:string,signal?:AbortSignal){
   let siteEl:HTMLInputElement|null=null
   if(i===0){
    const e=input('token','password',runtime.token||'');e.autocomplete='off'
-   e.oninput=()=>{runtime.token=e.value}
+   const syncTok=()=>{runtime.token=e.value}
+   e.oninput=syncTok
+   e.addEventListener('compositionend',syncTok)
    tokenEl=e
    inputs.push(
     state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),
@@ -1185,7 +1187,7 @@ export function setup(token:string,signal?:AbortSignal){
     mark(rWeak,chk.notWeak,'不使用常见弱密码|Not a common weak password|よく使われる弱いパスワードではないこと')
     mark(rMatch,matchOk,'两次输入的密码一致|Confirmation matches password|確認用パスワードが一致')
    }
-   for(const el of [uEl,emEl,dnEl,password,confirm])el.addEventListener('input',syncAdmin)
+   for(const el of [uEl,emEl,dnEl,password,confirm]){el.addEventListener('input',syncAdmin);el.addEventListener('compositionend',syncAdmin)}
    syncAdmin()
    inputs.push(
     field(labels.username,uEl,true),
@@ -1202,7 +1204,9 @@ export function setup(token:string,signal?:AbortSignal){
   if(i===2){
    const site=input('siteName','text',runtime.siteName||progress.siteName||brand())
    siteEl=site
-   site.oninput=()=>{const sn=site.value.trim();runtime.siteName=progress.siteName=sn;if(Array.from(sn).length<=80){persist();scheduleServerSave()}}
+   const syncSiteName=()=>{const sn=site.value.trim();runtime.siteName=site.value;progress.siteName=sn;if(Array.from(sn).length<=80){persist();scheduleServerSave()}}
+   site.oninput=syncSiteName
+   site.addEventListener('compositionend',syncSiteName)
    const detectedHeaders=div(hint('正在读取当前请求来源与转发头…|Reading current request origin and forwarded headers…|リクエスト元と転送ヘッダーを取得中…'))
    if(runtime.token){
     void response('/setup/diagnose?check=headers','GET',undefined,{'X-Setup-Token':String(runtime.token)},stepSig)
