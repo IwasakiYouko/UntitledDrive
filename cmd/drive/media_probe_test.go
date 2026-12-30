@@ -757,3 +757,134 @@ func TestAudioEmbeddedCoverMetadataAndNoVideoMisclassification(t *testing.T) {
 		}
 	}
 }
+
+func TestVideoPosterThumbnailAtTenPercentAndFallback(t *testing.T) {
+	// 1. Deterministic seek offset calculation (10% of known duration, 0 fallback for missing or <1s clips).
+	if got := videoPosterSeekSeconds(0); got != 0 {
+		t.Fatalf("videoPosterSeekSeconds(0) = %v, want 0", got)
+	}
+	if got := videoPosterSeekSeconds(-500); got != 0 {
+		t.Fatalf("videoPosterSeekSeconds(-500) = %v, want 0", got)
+	}
+	if got := videoPosterSeekSeconds(250); got != 0 {
+		t.Fatalf("videoPosterSeekSeconds(250) = %v, want 0", got)
+	}
+	if got := videoPosterSeekSeconds(10000); got != 1.0 {
+		t.Fatalf("videoPosterSeekSeconds(10000) = %v, want 1.0", got)
+	}
+	if got := videoPosterSeekSeconds(125000); got != 12.5 {
+		t.Fatalf("videoPosterSeekSeconds(125000) = %v, want 12.5", got)
+	}
+
+	if _, e1 := exec.LookPath("ffmpeg"); e1 != nil {
+		t.Skip("ffmpeg missing")
+	}
+	if _, e2 := exec.LookPath("ffprobe"); e2 != nil {
+		t.Skip("ffprobe missing")
+	}
+
+	_, d := setupSharedDriveFixture(t)
+	cookieA := seedUserSession(d, "mp-poster", "user", 64<<20)
+
+	prevRunner := mediaProbeRunner
+	t.Cleanup(func() { mediaProbeRunner = prevRunner })
+
+	// Synthesize a 10s 64x48 H.264 MP4 (0..0.5s RED, 0.5..10.0s BLUE so 10%=1.0s is BLUE)
+	// plus a larger 128x128 GREEN attached_pic cover that -map 0:V:0 MUST ignore.
+	tmpDir := t.TempDir()
+	greenCoverPath := filepath.Join(tmpDir, "green-cover.jpg")
+	greenImg := image.NewRGBA(image.Rect(0, 0, 128, 128))
+	for y := 0; y < 128; y++ {
+		for x := 0; x < 128; x++ {
+			greenImg.SetRGBA(x, y, color.RGBA{R: 32, G: 208, B: 32, A: 255})
+		}
+	}
+	var gBuf bytes.Buffer
+	if err := jpeg.Encode(&gBuf, greenImg, &jpeg.Options{Quality: 85}); err != nil {
+		t.Fatalf("encode green cover: %v", err)
+	}
+	if err := os.WriteFile(greenCoverPath, gBuf.Bytes(), 0600); err != nil {
+		t.Fatalf("write green cover: %v", err)
+	}
+	videoPath := filepath.Join(tmpDir, "tenpct.mp4")
+	ctx, stop := context.WithTimeout(context.Background(), 20*time.Second)
+	defer stop()
+	if out, err := command(ctx, "ffmpeg", "-v", "error",
+		"-f", "lavfi", "-i", "color=c=0xE02020:size=64x48:duration=0.5:rate=4",
+		"-f", "lavfi", "-i", "color=c=0x2040E0:size=64x48:duration=9.5:rate=4",
+		"-i", greenCoverPath,
+		"-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+		"-map", "[v]", "-map", "2:v:0",
+		"-c:v:0", "libx264", "-preset", "ultrafast", "-g", "4", "-pix_fmt", "yuv420p",
+		"-c:v:1", "copy", "-disposition:v:1", "attached_pic",
+		"-threads", "1", "-movflags", "+faststart", videoPath).CombinedOutput(); err != nil {
+		t.Fatalf("synthesize tenpct.mp4 failed: %v (%s)", err, string(out))
+	}
+	rawVideo, err := os.ReadFile(videoPath)
+	if err != nil || len(rawVideo) == 0 {
+		t.Fatalf("read tenpct.mp4: %v len=%d", err, len(rawVideo))
+	}
+
+	body, ct := multipartBody(t, "", "tenpct.mp4", rawVideo)
+	upRec := callDrive("POST", "/api/v1/files", cookieA, body, map[string]string{"Content-Type": ct})
+	if upRec.Code != 200 {
+		t.Fatalf("upload tenpct.mp4: %d %s", upRec.Code, upRec.Body.String())
+	}
+	upNode := decodeJSON(t, upRec)
+
+	// Populate media_metadata with real ffprobe so GET /thumbnail uses known duration_ms (~10000ms).
+	mediaProbeRunner = probeMediaBackground
+	if !runOneMediaProbeJob(d) {
+		t.Fatal("expected runOneMediaProbeJob to probe tenpct.mp4")
+	}
+
+	centerRGB := func(raw []byte) (r, g, b uint8, w, h int) {
+		decoded, derr := jpeg.Decode(bytes.NewReader(raw))
+		if derr != nil {
+			t.Fatalf("decode JPEG thumbnail failed: %v", derr)
+		}
+		bnd := decoded.Bounds()
+		c := color.RGBAModel.Convert(decoded.At(bnd.Min.X+bnd.Dx()/2, bnd.Min.Y+bnd.Dy()/2)).(color.RGBA)
+		return c.R, c.G, c.B, bnd.Dx(), bnd.Dy()
+	}
+
+	// 2. GET /files/{id}/thumbnail extracts the 10% frame (BLUE 320x240, NOT frame-0 RED and NOT GREEN attached_pic).
+	thumbRec := callDrive("GET", "/api/v1/files/"+upNode.s("id")+"/thumbnail", cookieA, nil, nil)
+	if thumbRec.Code != 200 {
+		t.Fatalf("GET /thumbnail tenpct.mp4 expected 200, got %d %s", thumbRec.Code, thumbRec.Body.String())
+	}
+	if hct := thumbRec.Header().Get("Content-Type"); hct != "image/jpeg" {
+		t.Fatalf("GET /thumbnail tenpct.mp4 expected image/jpeg, got %q", hct)
+	}
+	r, g, b, w, h := centerRGB(thumbRec.Body.Bytes())
+	if w != 320 || h != 240 {
+		t.Fatalf("10%% video poster expected 320x240 (4:3 video, not square attached_pic), got %dx%d rgb=(%d,%d,%d)", w, h, r, g, b)
+	}
+	if !(int(b) > int(r)+60 && int(b) > int(g)+60) {
+		t.Fatalf("10%% video poster expected BLUE frame at 1.0s (not frame-0 RED or cover GREEN), got rgb=(%d,%d,%d)", r, g, b)
+	}
+
+	// 3. Fallback when duration is missing (0) returns frame-0 (RED 320x240, still ignoring GREEN attached_pic).
+	fallbackPath := filepath.Join(tmpDir, "fallback-zero.jpg")
+	convertVideoPoster(ctx, videoPath, fallbackPath, 0)
+	fbBytes, err := os.ReadFile(fallbackPath)
+	if err != nil {
+		t.Fatalf("read fallback-zero.jpg: %v", err)
+	}
+	fr, fg, fb, fw, fh := centerRGB(fbBytes)
+	if fw != 320 || fh != 240 || !(int(fr) > int(fb)+60 && int(fr) > int(fg)+60) {
+		t.Fatalf("missing-duration fallback expected RED 320x240 frame 0, got %dx%d rgb=(%d,%d,%d)", fw, fh, fr, fg, fb)
+	}
+
+	// 4. Fallback when seek target is unseekable / past EOF still succeeds with real video frame (not GREEN cover).
+	pastEOFPath := filepath.Join(tmpDir, "fallback-past-eof.jpg")
+	convertVideoPoster(ctx, videoPath, pastEOFPath, 9999999)
+	peBytes, err := os.ReadFile(pastEOFPath)
+	if err != nil {
+		t.Fatalf("read fallback-past-eof.jpg: %v", err)
+	}
+	pr, pg, pb, pw, ph := centerRGB(peBytes)
+	if pw != 320 || ph != 240 || int(pg) > int(pr)+40 && int(pg) > int(pb)+40 {
+		t.Fatalf("past-EOF fallback expected 320x240 non-cover video frame, got %dx%d rgb=(%d,%d,%d)", pw, ph, pr, pg, pb)
+	}
+}

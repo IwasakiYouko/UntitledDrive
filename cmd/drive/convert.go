@@ -851,11 +851,83 @@ func convertAudioCover(ctx context.Context, src, dest string, streamIndex int64)
 		fail(415, "conversion", "内嵌封面提取失败或超时")
 	}
 }
+func videoPosterSeekSeconds(durationMs int64) float64 {
+	if durationMs < 1000 {
+		return 0
+	}
+	return float64(durationMs) / 10000.0
+}
+func probeVideoDurationMs(ctx context.Context, src string) (durMs int64) {
+	if ctx.Err() != nil {
+		return 0
+	}
+	defer func() {
+		if v := recover(); v != nil {
+			if ctx.Err() != nil {
+				panic(v)
+			}
+			durMs = 0
+		}
+	}()
+	probeCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	parsed, ok := parseMediaProbeInfo(probeMedia(probeCtx, src))
+	if !ok || parsed.durationMs <= 0 {
+		return 0
+	}
+	return parsed.durationMs
+}
+func convertVideoPoster(ctx context.Context, src, dest string, durationMs int64) {
+	runAttempt := func(seekSec float64) bool {
+		_ = os.Remove(dest)
+		args := []string{
+			"-v", "error", "-nostdin",
+			"-protocol_whitelist", "file,pipe",
+			"-format_whitelist", "mov,matroska,webm,mp3,flac,wav,aac,ogg,avi,mpegts",
+			"-threads", "1",
+		}
+		if seekSec > 0 {
+			args = append(args, "-ss", fmt.Sprintf("%.3f", seekSec))
+		}
+		args = append(args,
+			"-i", src,
+			"-map_metadata", "-1", "-map_chapters", "-1",
+			"-map", "0:V:0",
+			"-an", "-sn", "-dn",
+			"-threads", "1", "-filter_threads", "1",
+			"-frames:v", "1",
+			"-vf", "scale=320:-2",
+			"-q:v", "4",
+			"-fs", "16777216",
+			dest,
+		)
+		cmd := commandWithTmpDir(ctx, filepath.Dir(dest), "ffmpeg", args...)
+		if cmd.Run() != nil {
+			return false
+		}
+		st, err := os.Stat(dest)
+		return err == nil && st.Mode().IsRegular() && st.Size() > 0
+	}
+	seekSec := videoPosterSeekSeconds(durationMs)
+	if seekSec > 0 {
+		if runAttempt(seekSec) {
+			return
+		}
+		if ctx.Err() != nil {
+			fail(415, "conversion", "媒体转换失败或超时")
+		}
+	}
+	if !runAttempt(0) {
+		fail(415, "conversion", "媒体转换失败或超时")
+	}
+}
 func convertMedia(ctx context.Context, src, dest, mode string, height int64) {
+	if mode == "poster" {
+		convertVideoPoster(ctx, src, dest, 0)
+		return
+	}
 	args := []string{"-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,mp3,flac,wav,aac,ogg,avi,mpegts", "-threads", "1", "-i", src, "-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn", "-threads", "1", "-filter_threads", "1"}
 	switch mode {
-	case "poster":
-		args = append(args, "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "4")
 	case "audio":
 		args = append(args, "-vn", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart")
 	case "remux", "audio-track", "transcode":
@@ -1670,6 +1742,26 @@ func (c *request) derived(f M, src blobReader, mode, extension, typ string, sett
 					}
 					checkThumbDims(cw, ch)
 					convertAudioCover(mon.ctx, inPath, tmp, streamIdx)
+				})
+			} else if mode == "poster" {
+				var durationMs int64
+				if verID, fileID, blobID := f.s("versionId"), f.s("id"), f.s("blob"); verID != "" && fileID != "" && blobID != "" {
+					if mm := c.one(`select duration_ms "durationMs" from media_metadata where version_id=$1 and file_id=$2 and blob_id=$3`, verID, fileID, blobID); mm != nil {
+						durationMs = mm.n("durationMs")
+					}
+				}
+				inPath, cleanSrc := c.materialize(f)
+				defer cleanSrc()
+				stagedSrc := ""
+				if isStagedTempFile(dir, inPath) {
+					stagedSrc = inPath
+				}
+				mon := startTempBudgetMonitor(ctx, dir, work, stagedSrc, []string{tmp}, lim.tmp, effectiveOutputLimit(lim, bucket))
+				runMonitored(mon, "预览输出超出预览缓存上限", func() {
+					if durationMs <= 0 {
+						durationMs = probeVideoDurationMs(mon.ctx, inPath)
+					}
+					convertVideoPoster(mon.ctx, inPath, tmp, durationMs)
 				})
 			} else {
 				inPath, cleanSrc := c.materialize(f)
