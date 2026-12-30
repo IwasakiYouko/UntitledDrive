@@ -214,6 +214,7 @@ dialog.destDlg{gap:12px}
 .destTabs button{min-height:44px}
 .destNavBar{align-items:center;gap:6px 8px;padding:8px 10px;border:var(--line);border-radius:var(--r-ctl);background:var(--surface-sunken)}
 .destNavBar>button{min-height:44px;flex:none}
+.destNewFolderBtn{margin-left:auto}
 .destCrumbs{flex:1 1 180px;min-width:0;gap:2px 4px;align-items:center}
 .destCrumbs button{min-height:44px;padding:6px 8px}
 .destCrumbCurrent{display:inline-flex;align-items:center;min-height:36px;padding:4px 6px;font-weight:500;color:var(--text);overflow-wrap:anywhere}
@@ -789,6 +790,7 @@ textarea.qrUrlText{user-select:text;overflow-wrap:anywhere;resize:vertical}
  .legalModal{width:min(760px,98vw)}
  .qrBox:has(.qrSvg){width:min(204px,56dvh,100%);padding:8px}
  .qrActions button,.destTabs button,.destFooter button{flex:1 1 auto}
+ .destNewFolderBtn{margin-left:0}
  .pager{justify-content:center}
 }
 kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);line-height:1.4;padding:2px 6px;border-radius:var(--r-xs);background:var(--surface-sunken);border:1px solid var(--border-strong);color:var(--text);white-space:nowrap}

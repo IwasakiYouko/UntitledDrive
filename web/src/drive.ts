@@ -1313,10 +1313,10 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
  let lastOkKey:string|null=null,lastOkLabel='',lastOkActiveRoot=activeRoot
  let curKey='',curFolderEntries:Entry[]=[],curNextCursor='',curHasMoreFolders=false,loadingMoreFolders=false,moreFoldersErr=''
  let curTargetReadOnly=false,curTargetLabel='',curTargetOwnerId='',curCrumbs:Entry[]=[]
- let submitting=false,submitted=false,doneAction=false,authExpired=false
+ let submitting=false,submitted=false,creatingFolder=false,doneAction=false,authExpired=false
  let openResult:(()=>void)|null=null,fallbackPostClose:(()=>void)|null=null,postCloseFn:(()=>void)|null=null
  let postCloseRetained:string[]=[],postCloseRemoved:string[]=[]
- d.addEventListener('cancel',ev=>{if(submitting)ev.preventDefault()})
+ d.addEventListener('cancel',ev=>{if(submitting||creatingFolder)ev.preventDefault()})
  const closeOnAbort=()=>{if(d.open)d.close()}
  if(ctx)ctx.signal.addEventListener('abort',closeOnAbort,{once:true})
  d.addEventListener('close',()=>{
@@ -1365,7 +1365,7 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
  const submitDest=async()=>{
   const inSharedList=curKey===SHARED_PICKER_ROOT
   const isSameParentMove=browseLoadedOnce&&!browseLoading&&!browseErr&&!inSharedList&&allInFolder(curKey,curTargetOwnerId)
-  if(inSharedList||curTargetReadOnly||isSameParentMove||browseLoading||browseErr||!browseLoadedOnce||submitting||submitted||!d.open||ctx?.signal.aborted)return
+  if(inSharedList||curTargetReadOnly||isSameParentMove||browseLoading||browseErr||!browseLoadedOnce||submitting||submitted||creatingFolder||!d.open||ctx?.signal.aborted)return
   if(ctx?.guardUnreliable?.()){
    if(d.open)d.close()
    return
@@ -1434,7 +1434,130 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
    pc()
   }
  }
- const renderDestBox=(focusKind?:'nav'|'pager'|'retry')=>{
+ const openCreateInDest=()=>{
+  const inSharedList=curKey===SHARED_PICKER_ROOT
+  const readyTarget=browseLoadedOnce&&!browseLoading&&!browseErr&&!inSharedList
+  if(!readyTarget||curTargetReadOnly||submitting||submitted||creatingFolder||!d.open||ctx?.signal.aborted)return
+  creatingFolder=true
+  const targetParent=curKey
+  const targetName=curTargetLabel||t(views.files)
+  const createBrowseGen=browseGen
+  const createActiveRoot=activeRoot
+  const l=lang()
+  const locText=l==='en'
+   ?`Location: ${targetName}`
+   :l==='ja'
+    ?`作成先：${targetName}`
+    :`新建位置：${targetName}`
+  const nameInput=input('name','text','')
+  const nameField=attachEntryNameField(nameInput)
+  let createSubmitting=false,createdOnce=false,createAuthExpired=false,needsPickerRefreshOnClose=false
+  let createdEntry:Entry|null=null
+  let createDlg:HTMLDialogElement
+  let createHeaderCloseBtn:HTMLButtonElement|null=null
+  let submitBtn:HTMLButtonElement|null=null
+  const createCancelBtn=btn('取消|Cancel|キャンセル',()=>{
+   if(!createSubmitting&&createDlg.open)createDlg.close()
+  },'outline')
+  const formEl=topErrorForm('创建|Create|作成',async v=>{
+   if(createSubmitting||createdOnce||!createDlg.open||ctx?.signal.aborted)return
+   nameField.clearLiveError()
+   const nextName=String(v.name||'').trim()
+   const nameErr=validateEntryName(nextName)
+   if(nameErr){nameField.sync(false);nameInput.focus({preventScroll:true});throw Error(nameErr)}
+   createSubmitting=true
+   createCancelBtn.disabled=true
+   if(createHeaderCloseBtn)createHeaderCloseBtn.disabled=true
+   try{
+    const created=await folder(targetParent,nextName)
+    createdOnce=true
+    createdEntry=created
+    if(submitBtn)submitBtn.dataset.keepDisabled='1'
+    if(ctx)ctx.onRefresh(undefined,false)
+    else state.refresh()
+    if(state.user?.id)notifSync.broadcastFilesChanged(state.user.id)
+    if(createDlg.open)createDlg.close()
+   }catch(err){
+    if(err instanceof ApiError&&err.status===401){
+     createAuthExpired=true
+     if(createDlg.open)createDlg.close()
+     return
+    }
+    if(err instanceof ApiError&&err.status===409&&typeof err.data?.suggestedName==='string'&&err.data.suggestedName){
+     needsPickerRefreshOnClose=true
+     if(ctx)ctx.onRefresh(undefined,false)
+     else state.refresh()
+     if(ctx?.signal.aborted||!createDlg.open)return
+     const sug=err.data.suggestedName
+     nameInput.value=sug
+     nameField.sync(false)
+     nameInput.focus({preventScroll:true});nameInput.select()
+     const cl=lang()
+     throw Error(cl==='en'
+      ?`A folder with this name already exists. Suggested name "${sug}" has been filled in—submit again or edit.`
+      :cl==='ja'
+       ?`同名の項目が既に存在します。候補名「${sug}」を入力しました。そのまま作成するか編集してください。`
+       :`同名项目已存在，已自动填入建议名称「${sug}」，可直接创建或修改。`)
+    }
+    if((err instanceof ApiError&&(err.status===409||err.status===403||err.status===404))||isUncertainCopyResponse(err)){
+     needsPickerRefreshOnClose=true
+     if(ctx)ctx.onRefresh(undefined,false)
+     else state.refresh()
+    }
+    if(ctx?.signal.aborted||!createDlg.open)return
+    nameInput.focus({preventScroll:true})
+    throw err
+   }finally{
+    createSubmitting=false
+    if(createDlg.open){
+     createCancelBtn.disabled=false
+     if(createHeaderCloseBtn)createHeaderCloseBtn.disabled=false
+    }
+   }
+  },field(labels.name,nameInput,true),nameField.liveErrEl,nameField.meterEl,nameField.ruleEl)
+  formEl.noValidate=true
+  submitBtn=formEl.querySelector<HTMLButtonElement>('button.primary')
+  if(submitBtn)submitBtn.replaceWith(h('div','row destFooter',createCancelBtn,submitBtn))
+  createDlg=modal(newFolder,h('p','muted wrap',locText),formEl)
+  createDlg.dataset.customFocus='1'
+  createHeaderCloseBtn=createDlg.querySelector<HTMLButtonElement>('.end.icon')
+  createDlg.addEventListener('cancel',ev=>{if(createSubmitting)ev.preventDefault()})
+  const closeCreateOnAbort=()=>{if(createDlg.open)createDlg.close()}
+  if(ctx)ctx.signal.addEventListener('abort',closeCreateOnAbort,{once:true})
+  d.addEventListener('close',closeCreateOnAbort,{once:true})
+  createDlg.addEventListener('close',()=>{
+   creatingFolder=false
+   if(ctx)ctx.signal.removeEventListener('abort',closeCreateOnAbort)
+   d.removeEventListener('close',closeCreateOnAbort)
+   if(createAuthExpired){
+    authExpired=true
+    if(d.open)d.close()
+    return
+   }
+   if(ctx?.signal.aborted||!d.open)return
+   if(createdEntry){
+    if(browseGen!==createBrowseGen||curKey!==targetParent||activeRoot!==createActiveRoot)return
+    const createdName=createdEntry.name||''
+    const nextKey=createdEntry.id||targetParent
+    const cl=lang()
+    if(createdName){
+     toast(action==='move'
+      ?(cl==='en'?`Created folder "${createdName}". Confirm move here or choose another folder.`:cl==='ja'?`フォルダ「${createdName}」を作成しました。ここへ移動するか別の移動先を選べます。`:`已新建文件夹「${createdName}」，可确认移动至此目录或继续选择。`)
+      :(cl==='en'?`Created folder "${createdName}". Confirm copy here or choose another folder.`:cl==='ja'?`フォルダ「${createdName}」を作成しました。ここへコピーするか別の保存先を選べます。`:`已新建文件夹「${createdName}」，可确认复制至此目录或继续选择。`))
+    }
+    void browse(nextKey,false,createdEntry.id?'confirm':'nav')
+    return
+   }
+   if(needsPickerRefreshOnClose&&browseGen===createBrowseGen&&curKey===targetParent&&activeRoot===createActiveRoot){
+    void browse(targetParent,false,'newFolder')
+    return
+   }
+   ;(box.querySelector<HTMLButtonElement>('[data-dest-new-folder]:not(:disabled)')||box.querySelector<HTMLButtonElement>('[data-dest-cancel]:not(:disabled)'))?.focus({preventScroll:true})
+  },{once:true})
+  nameInput.focus({preventScroll:true})
+  nameInput.select()
+ }
+ const renderDestBox=(focusKind?:'nav'|'pager'|'retry'|'confirm'|'newFolder')=>{
   const l=lang()
   const inSharedList=curKey===SHARED_PICKER_ROOT
   const readyTarget=browseLoadedOnce&&!browseLoading&&!browseErr&&!inSharedList
@@ -1563,7 +1686,16 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
   }
   const crumbsNav=h('nav','row destCrumbs',...crumbItems)
   crumbsNav.setAttribute('aria-label',t('目标路径|Destination path|保存先のパス'))
-  const navBar=h('div','row destNavBar',...(upBtn?[upBtn]:[]),crumbsNav)
+  let newFolderBtn:HTMLButtonElement|null=null
+  if(readyTarget&&!curTargetReadOnly){
+   const nfAria=curTargetLabel
+    ?(l==='en'?`New folder in ${curTargetLabel}`:l==='ja'?`「${curTargetLabel}」に新規フォルダを作成`:`在「${curTargetLabel}」中新建文件夹`)
+    :t(newFolder)
+   newFolderBtn=makeLiteralBtn('＋ '+t(newFolder),openCreateInDest,'outline destNewFolderBtn',nfAria)
+   newFolderBtn.dataset.destNewFolder='1'
+   if(submitting||creatingFolder)newFolderBtn.disabled=true
+  }
+  const navBar=h('div','row destNavBar',...(upBtn?[upBtn]:[]),crumbsNav,...(newFolderBtn?[newFolderBtn]:[]))
   const listKids:Child[]=[]
   let retryBtn:HTMLButtonElement|null=null
   let pagerBtn:HTMLButtonElement|null=null
@@ -1664,14 +1796,18 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
   box.replaceChildren(...kids)
   if(focusKind==='retry'){
    ;(retryBtn||upBtn||cancelBtn)?.focus({preventScroll:true})
+  }else if(focusKind==='confirm'){
+   ;((!confirmBtn.disabled?confirmBtn:null)||folderBtns[0]||newFolderBtn||upBtn||cancelBtn)?.focus({preventScroll:true})
+  }else if(focusKind==='newFolder'){
+   ;(newFolderBtn||folderBtns[0]||(!confirmBtn.disabled?confirmBtn:null)||upBtn||cancelBtn)?.focus({preventScroll:true})
   }else if(focusKind==='pager'){
    ;(pagerBtn||(!confirmBtn.disabled?confirmBtn:folderBtns[folderBtns.length-1])||upBtn||cancelBtn)?.focus({preventScroll:true})
   }else if(focusKind==='nav'){
    ;(folderBtns[0]||(!confirmBtn.disabled?confirmBtn:null)||upBtn||cancelBtn)?.focus({preventScroll:true})
   }
  }
- const browse=async(key:string,append=false,focusKind?:'nav'|'pager'|'retry'):Promise<void>=>{
-  if(submitting)return
+ const browse=async(key:string,append=false,focusKind?:'nav'|'pager'|'retry'|'confirm'|'newFolder'):Promise<void>=>{
+  if(submitting||creatingFolder)return
   if(append&&(!curHasMoreFolders||!curNextCursor||loadingMoreFolders))return
   const gen=append?browseGen:++browseGen
   browseCtrl?.abort()
@@ -1735,7 +1871,7 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
    }
    browseLoading=false
    browseErr=message(e)
-   renderDestBox(focusKind==='retry'||focusKind==='nav'?'retry':undefined)
+   renderDestBox(focusKind?'retry':undefined)
   }
  }
  void browse(activeRoot,false)
