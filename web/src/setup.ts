@@ -488,12 +488,16 @@ function storageOverview(checks:Data|undefined,onRecheck:()=>Promise<void>){
  })
  const dp=(checks?.defaultPool&&typeof checks.defaultPool==='object'?checks.defaultPool:{}) as Data
  const hw=(checks?.hardware&&typeof checks.hardware==='object'?checks.hardware:{}) as Data
- const freeBytes=dp.mountStatus==='mount_lost'?undefined:(typeof dp.free==='number'?dp.free:typeof hw.free==='number'?hw.free:undefined)
+ const dpId=typeof dp.id==='string'?dp.id.trim():''
+ const dpHealthyMount=dp.mountStatus!=='mount_lost'&&dp.sentinelOk!==false
+ const freeBytes=dpHealthyMount&&typeof dp.free==='number'&&Number.isFinite(dp.free)&&dp.free>=0?dp.free:undefined
+ const writableBytes=dpHealthyMount&&typeof dp.writable==='number'&&Number.isFinite(dp.writable)&&dp.writable>=0?dp.writable:undefined
  const poolFacts:Data={
   ...(checks?.storage?{storage:checks.storage}:{}),
+  ...(dpId?{poolId:dpId,bulkRelativePath:'BULK_DIR/'+dpId}:{}),
   ...(dp.name?{name:dp.name}:{}),
   ...(freeBytes!==undefined?{free:freeBytes}:{}),
-  ...(typeof dp.writable==='number'?{writable:dp.writable}:{}),
+  ...(writableBytes!==undefined?{writable:writableBytes}:{}),
   ...(dp.mountStatus?{mountStatus:dp.mountStatus}:{}),
   ...(typeof dp.sentinelOk==='boolean'?{sentinelOk:dp.sentinelOk}:{})
  }

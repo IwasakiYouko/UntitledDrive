@@ -318,9 +318,18 @@ function formatPoolBudgetPart(p:Data,inline=false):string{
  return t('（不限预算）| (No budget limit)|（予算上限なし）')
 }
 function poolEffectiveStatus(p:Data):string{
- const rawSt=String(p.effectiveStatus||p.status||'').trim()
- if(!rawSt)return p.canWrite===false?'unavailable':'unknown'
- return p.canWrite===false&&rawSt==='active'?'unavailable':rawSt
+ const ms=typeof p.mountStatus==='string'?p.mountStatus.trim():''
+ if(p.sentinelOk===false||ms==='mount_lost'||ms==='mount_invalid')return 'unavailable'
+ const effSt=typeof p.effectiveStatus==='string'?p.effectiveStatus.trim():''
+ if(!effSt){
+  if(p.status==='readonly')return 'readonly'
+  return p.canWrite===false?'unavailable':'unknown'
+ }
+ if(effSt==='active'){
+  if(p.canWrite===false)return 'unavailable'
+  if(typeof p.canWrite!=='boolean')return 'unknown'
+ }
+ return effSt
 }
 function poolBadge(p:Data){
  const st=poolEffectiveStatus(p)
@@ -1374,6 +1383,18 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
     h('small','muted',`${t(policies.theme)}（${t('只读|Read-only|読み取り専用')}）：${roTheme}`)
    )
   ))
+ }
+ if(key==='storage'){
+  const badVer=typeof version!=='number'||!Number.isSafeInteger(version)||version<1
+  const badVals=!isPlainObj(values)
+   ||!finiteNonNeg(values.maxVersions)
+   ||!finiteNonNeg(values.trashDays)
+   ||!finiteNonNeg(values.uploadDays)
+   ||!finiteNonNeg(values.packMiB)
+   ||(Object.hasOwn(values,'versionDays')&&!finiteNonNeg(values.versionDays))
+  if(badVer||badVals){
+   throw Error(t('存储设置返回字段缺失或格式异常，已禁用保存以防误展示默认值；请重试加载。|Storage settings response is missing or malformed; saving is blocked to avoid showing fallback defaults. Please retry.|ストレージ設定の応答が欠落または不正なため保存を停止しました（既定値の誤表示を防止）。再試行してください。'))
+  }
  }
  if(key==='backup'){
   if(!values||typeof values!=='object'||typeof values.enabled!=='boolean'){
@@ -5562,14 +5583,17 @@ function records(key:string,signal?:AbortSignal){
   Boolean(r.unavailableReason&&r.unavailableReason!==r.effectiveStatus)&&hint(statusName(String(r.unavailableReason)))
  ):null
  const poolIdRow=key==='pools'?(()=>{
-  const poolName=String(r.name||r.id)
-  const copyIdBtn:HTMLButtonElement=btn('复制编号|Copy ID|IDコピー',()=>copyStrict(String(r.id||''),'已复制存储池编号|Pool ID copied|プールIDをコピーしました',false,()=>{if(copyIdBtn.isConnected)copyIdBtn.focus({preventScroll:true})}),'outline')
-  copyIdBtn.setAttribute('aria-label',`${t('复制编号|Copy ID|IDコピー')}：${poolName}`)
+  const poolIdStr=typeof r.id==='string'?r.id.trim():''
+  const poolName=String(r.name||poolIdStr||t(unknownCap))
+  const copyIdBtn:HTMLButtonElement|null=poolIdStr
+   ?btn('复制编号|Copy ID|IDコピー',()=>copyStrict(poolIdStr,'已复制存储池编号|Pool ID copied|プールIDをコピーしました',false,()=>{if(copyIdBtn?.isConnected)copyIdBtn.focus({preventScroll:true})}),'outline')
+   :null
+  if(copyIdBtn)copyIdBtn.setAttribute('aria-label',`${t('复制编号|Copy ID|IDコピー')}：${poolName}`)
   return h('div','row poolIdRow',
    h('small','muted',t(labels.poolId)+'：'),
-   h('code','wrap',String(r.id||'')),
+   h('code','wrap',poolIdStr||t(unknownCap)),
    h('small','muted',t(labels.bulkRelativePath)+'：'),
-   h('code','wrap','BULK_DIR/'+String(r.id||'')),
+   h('code','wrap',poolIdStr?'BULK_DIR/'+poolIdStr:t(unknownCap)),
    copyIdBtn
   )
  })():null
