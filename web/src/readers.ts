@@ -852,6 +852,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  let activeFileKey=makeFileKey(observedVersionId)
  const savedInitial=readSavedResume(activeFileKey)
  let resumeTime=0,pendingRestoreTime=0,pendingSavedResume=savedInitial,resumePromptHandled=savedInitial<5,lastSavedAt=0
+ let lastFlushedKey='',lastFlushedSec=-1,lastKnownDuration=0
  let sequence=0,activeMetaSeq=0,activeMetaUrl='',activeMetaDuration=0,retryTimer=0,renewTimer=0,authTimer=0,lastAuthCheck=0
  let expires=0,nextRenewAt=0,renewFailures=0,currentUrl=''
  let starting=false,renewing=false,renewBlocking=false,resumeAfterRenew=false,revoked=false,disposed=false,ticketErrorRetries=0
@@ -1155,6 +1156,14 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   player.focus({preventScroll:true})
   if(document.activeElement!==player)dialog?.querySelector<HTMLElement>('button:not(:disabled)')?.focus({preventScroll:true})
  }
+ const clearSavedResumeOnce=()=>{
+  if(!activeFileKey)return
+  if(lastFlushedKey===activeFileKey&&lastFlushedSec===0)return
+  clearSavedResume(activeFileKey)
+  lastFlushedKey=activeFileKey
+  lastFlushedSec=0
+ }
+ const isPendingInternalResumeSeek=():boolean=>internalSeekTarget!==null&&internalSeekIsResume
  const recoverOutOfRangeToStart=(resumePlay:boolean,moveFocus=false)=>{
   internalSeekTarget=null
   internalSeekIsResume=false
@@ -1163,7 +1172,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   pendingSavedResume=0
   resumePromptHandled=true
   versionChangedNotice=false
-  clearSavedResume(activeFileKey)
+  clearSavedResumeOnce()
   if(Number.isFinite(player.currentTime)&&player.currentTime>0)safeSeek(0,true,false)
   setStatusText(outOfRangeText())
   if(moveFocus)focusPlayerAfterResumeAction()
@@ -1176,16 +1185,21 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  const flushResume=(force:boolean)=>{
   if(disposed||revoked||!activeFileKey||hasPendingPrompt())return
   const metaReady=isCurrentMetaReady()
-  if(metaReady&&player.ended){clearSavedResume(activeFileKey);return}
+  if(metaReady&&player.ended){clearSavedResumeOnce();return}
+  const seekingInternal=isPendingInternalResumeSeek()
   if(!metaReady&&resumeTime<5)return
-  const cur=metaReady&&pendingRestoreTime<=0&&Number.isFinite(player.currentTime)?player.currentTime:resumeTime
+  const cur=metaReady&&pendingRestoreTime<=0&&!seekingInternal&&Number.isFinite(player.currentTime)?player.currentTime:resumeTime
   if(!Number.isFinite(cur))return
-  const dur=metaReady?(knownDuration(player)||activeMetaDuration):activeMetaDuration
-  if(dur>0&&(cur>=dur||(dur>15&&cur>=dur-5))){clearSavedResume(activeFileKey);return}
+  const dur=metaReady?(knownDuration(player)||activeMetaDuration||lastKnownDuration):(activeMetaDuration||lastKnownDuration)
+  if(dur>0&&(cur>=dur||(dur>15&&cur>=dur-5))){clearSavedResumeOnce();return}
   if(cur<5)return
+  const wholeSec=Math.floor(cur)
+  if(activeFileKey===lastFlushedKey&&wholeSec===lastFlushedSec)return
   const now=Date.now()
   if(!force&&now-lastSavedAt<30000)return
   lastSavedAt=now
+  lastFlushedKey=activeFileKey
+  lastFlushedSec=wholeSec
   writeSavedResume(activeFileKey,cur)
  }
  const syncObservedVersion=(nextVer:string,midPlayback:boolean):boolean=>{
@@ -1196,6 +1210,8 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    const nextKey=makeFileKey(nextVer)
    if(nextKey&&nextKey!==activeFileKey){
     activeFileKey=nextKey
+    lastFlushedKey=''
+    lastFlushedSec=-1
     if(!midPlayback&&resumeTime===0&&!hasLoadedMetadata){
      pendingSavedResume=readSavedResume(activeFileKey)
      resumePromptHandled=pendingSavedResume<5
@@ -1210,6 +1226,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   autoTriedFallback=false
   activeFileKey=makeFileKey(nextVer)
   activeMetaDuration=0
+  lastKnownDuration=0
   versionChangedNotice=true
   updateVideoPoster(nextVer)
   closeInfoModal()
@@ -1220,6 +1237,8 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   pendingSavedResume=readSavedResume(activeFileKey)
   resumePromptHandled=pendingSavedResume<5
   lastSavedAt=0
+  lastFlushedKey=''
+  lastFlushedSec=-1
   return true
  }
  const showSavedResumePrompt=(promptSeq:number,promptUrl:string)=>{
@@ -1231,7 +1250,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    resumePromptHandled=true
    pendingSavedResume=0
    versionChangedNotice=false
-   clearSavedResume(activeFileKey)
+   clearSavedResumeOnce()
    if(at>=dur){
     const wasEnded=player.ended
     resumeTime=0
@@ -1256,7 +1275,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     }else{
      resumeTime=0
      versionChangedNotice=false
-     clearSavedResume(activeFileKey)
+     clearSavedResumeOnce()
      if(Number.isFinite(player.currentTime)&&player.currentTime>0)safeSeek(0,true,false)
      clearStatus()
      focusPlayerAfterResumeAction()
@@ -1266,6 +1285,10 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     return
    }
    resumeTime=at
+   if(activeFileKey){
+    lastFlushedKey=activeFileKey
+    lastFlushedSec=Math.floor(at)
+   }
    if(curDur>0&&(!safeSeek(at,true,true)||player.ended||(Number.isFinite(player.currentTime)&&player.currentTime>=curDur))){
     recoverOutOfRangeToStart(true,true)
     return
@@ -1282,7 +1305,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    pendingSavedResume=0
    resumeTime=0
    versionChangedNotice=false
-   clearSavedResume(activeFileKey)
+   clearSavedResumeOnce()
    if(Number.isFinite(player.currentTime)&&player.currentTime>0)safeSeek(0,true,false)
    clearStatus()
    announce(t('已从头开始播放|Starting from the beginning|最初から再生します'))
@@ -1706,7 +1729,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   const ctrl=new AbortController()
   renewCtrl=ctrl
   if(fromResume){
-   if(!hasPendingPrompt()&&isCurrentMetaReady()&&pendingRestoreTime<=0&&Number.isFinite(player.currentTime)&&player.currentTime>0){
+   if(!hasPendingPrompt()&&isCurrentMetaReady()&&pendingRestoreTime<=0&&!isPendingInternalResumeSeek()&&Number.isFinite(player.currentTime)&&player.currentTime>0){
     const dur=knownDuration(player)
     if(player.ended||(dur>0&&player.currentTime>=dur))resumeTime=0
     else resumeTime=player.currentTime
@@ -1717,7 +1740,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   try{
    const next=await fetchTicket(activeMode,ctrl.signal)
    if(disposed||revoked||startSeq!==sequence||renewCtrl!==ctrl||ctrl.signal.aborted||modes.value!==activeMode)return
-   if(!hasPendingPrompt()&&isCurrentMetaReady()&&pendingRestoreTime<=0&&Number.isFinite(player.currentTime)&&player.currentTime>0){
+   if(!hasPendingPrompt()&&isCurrentMetaReady()&&pendingRestoreTime<=0&&!isPendingInternalResumeSeek()&&Number.isFinite(player.currentTime)&&player.currentTime>0){
     const dur=knownDuration(player)
     if(player.ended||(dur>0&&player.currentTime>=dur))resumeTime=0
     else resumeTime=player.currentTime
@@ -1753,6 +1776,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     activeMetaSeq=version
     activeMetaUrl=expectedUrl
     activeMetaDuration=knownDuration(player)
+    if(activeMetaDuration>0)lastKnownDuration=activeMetaDuration
     player.playbackRate=rate
     applyActiveSubtitle()
     applyLoadedResume(version,expectedUrl)
@@ -1817,7 +1841,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    renewing=false
   }
   authCtrl?.abort();authCtrl=null
-  if(!hasPendingPrompt()&&pendingRestoreTime<=0&&Number.isFinite(player.currentTime)&&player.currentTime>0){
+  if(!hasPendingPrompt()&&pendingRestoreTime<=0&&!isPendingInternalResumeSeek()&&Number.isFinite(player.currentTime)&&player.currentTime>0){
    const dur=knownDuration(player)
    if(player.ended||(dur>0&&(player.currentTime>=dur||(dur>15&&player.currentTime>=dur-5)))){
     resumeTime=0
@@ -1878,7 +1902,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   pendingRestoreTime=0
   pendingSavedResume=0
   resumePromptHandled=true
-  clearSavedResume(activeFileKey)
+  clearSavedResumeOnce()
   if(hadPrompt)clearStatus()
  }
  const onSeeked=()=>{
@@ -1904,13 +1928,13 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    const dur=knownDuration(player)
    if(player.ended||(dur>0&&(player.currentTime>=dur||(dur>15&&player.currentTime>=dur-5)))){
     resumeTime=0
-    clearSavedResume(activeFileKey)
+    clearSavedResumeOnce()
    }else if(player.currentTime>=5){
     resumeTime=player.currentTime
     flushResume(true)
    }else{
     resumeTime=player.currentTime
-    clearSavedResume(activeFileKey)
+    clearSavedResumeOnce()
    }
   }
  }
@@ -1919,6 +1943,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   const dur=knownDuration(player)
   if(dur<=0)return
   activeMetaDuration=dur
+  lastKnownDuration=dur
   if(pendingRestoreTime>0){
    const target=pendingRestoreTime
    pendingRestoreTime=0
@@ -1939,7 +1964,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  }
  const onTimeUpdate=()=>{
   if(disposed||revoked||starting||renewing||!isCurrentMetaReady())return
-  if(!hasPendingPrompt()&&Number.isFinite(player.currentTime)&&player.currentTime>0){
+  if(!hasPendingPrompt()&&!isPendingInternalResumeSeek()&&Number.isFinite(player.currentTime)&&player.currentTime>0){
    const dur=knownDuration(player)
    if(pendingRestoreTime>0){
     if(dur>0&&player.currentTime>=5){
@@ -1962,8 +1987,49 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    void renewTicket(false)
   }
  }
+ const reconcileActivePlaybackOnRestore=()=>{
+  if(disposed||revoked||starting||renewing||player.paused||player.ended||!player.isConnected)return
+  const now=Date.now()
+  if(!expires||now>=expires){
+   renewFailures=0
+   void renewTicket(true)
+   return
+  }
+  if(nextRenewAt===0){
+   renewFailures=0
+   void renewTicket(ticketErrorRetries>0||now+15000>=expires)
+   return
+  }
+  if(now>=nextRenewAt){
+   void renewTicket(now+15000>=expires)
+   return
+  }
+  scheduleRenew()
+  if(modes.value!=='hls'&&loadedOnce&&currentUrl){
+   if(now-lastAuthCheck>=25000)void runAuthRecheck()
+   else scheduleAuthRecheck()
+  }
+ }
  const onExpired=()=>{dispose()}
- const onPageHide=(ev:PageTransitionEvent)=>{if(disposed)return;if(!ev.persisted)dispose();else flushResume(true)}
+ const onPageHide=(ev:PageTransitionEvent)=>{
+  if(disposed)return
+  if(!ev.persisted){dispose();return}
+  flushResume(true)
+  clearRenewTimer()
+  clearAuthTimer()
+ }
+ const onPageShow=(ev:PageTransitionEvent)=>{
+  if(disposed||revoked||!ev.persisted)return
+  reconcileActivePlaybackOnRestore()
+ }
+ const onVisibilityChange=()=>{
+  if(disposed||revoked)return
+  if(document.visibilityState==='hidden'){
+   flushResume(true)
+  }else if(document.visibilityState==='visible'){
+   reconcileActivePlaybackOnRestore()
+  }
+ }
 
  const canPiP=()=>kind==='video'&&player instanceof HTMLVideoElement&&Boolean(document.pictureInPictureEnabled)&&!player.disablePictureInPicture
  const togglePiP=()=>{
@@ -2112,12 +2178,15 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
  player.textTracks?.addEventListener('change',onTextTrackChange)
  window.addEventListener('expired',onExpired)
  window.addEventListener('pagehide',onPageHide)
+ window.addEventListener('pageshow',onPageShow)
+ document.addEventListener('visibilitychange',onVisibilityChange)
 
  const onDialogClose=()=>{if(body.contains(player))dispose()}
  const dispose=()=>{
   if(disposed)return
   flushResume(true)
   disposed=true
+  lastKnownDuration=0
   focusAfterStatusAction=false
   sequence++
   abortPending()
@@ -2142,6 +2211,8 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   detachPlayerListeners()
   window.removeEventListener('expired',onExpired)
   window.removeEventListener('pagehide',onPageHide)
+  window.removeEventListener('pageshow',onPageShow)
+  document.removeEventListener('visibilitychange',onVisibilityChange)
   player.onerror=null
   player.onloadedmetadata=null
   player.onloadeddata=null
@@ -2155,7 +2226,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
 
  async function start(attempt=0,notice?:string){
   if(disposed)return
-  if(!hasPendingPrompt()&&isCurrentMetaReady()&&pendingRestoreTime<=0&&Number.isFinite(player.currentTime)&&player.currentTime>0){
+  if(!hasPendingPrompt()&&isCurrentMetaReady()&&pendingRestoreTime<=0&&!isPendingInternalResumeSeek()&&Number.isFinite(player.currentTime)&&player.currentTime>0){
    const dur=knownDuration(player)
    if(player.ended||(dur>0&&player.currentTime>=dur))resumeTime=0
    else{resumeTime=player.currentTime;resumePromptHandled=true}
@@ -2191,6 +2262,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
     activeMetaSeq=version
     activeMetaUrl=expectedUrl
     activeMetaDuration=knownDuration(player)
+    if(activeMetaDuration>0)lastKnownDuration=activeMetaDuration
     player.playbackRate=rate
     applyActiveSubtitle()
     applyLoadedResume(version,expectedUrl)
