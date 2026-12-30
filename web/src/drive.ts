@@ -2157,6 +2157,17 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  let refreshInFlight=false,refreshCtrl:AbortController|null=null,fetchCtrl:AbortController|null=null
  let pendingRefresh:PendingRefresh|null=null
  let refreshTimer=0,refreshRetryTimer=0,refreshErrCount=0,unsatisfiedCursorRetries=0,needsOnlineRefresh=false,needsOnlineRefreshReason='',inFlightRefreshReason='',needsFilterResume=false,needsLoadMoreResume=false,offlineDuringFetch=false,offlineDuringRefresh=false,offlineDuringLoadMore=false,offlineDuringFilter=false
+ let skewUnreliable=false,skewStale=false
+ const unreliableListMsg='当前目录存在跨页并发变动，暂未取得一致快照，为避免误操作已暂停修改；请等待同步完成或重新加载目录。|This folder changed across pages during refresh and has no consistent snapshot yet; edits are paused to avoid unintended changes. Wait for sync or reload the folder.|ページをまたぐ同時変更により一貫した一覧を取得できていません。誤操作防止のため変更操作を一時停止しています。同期完了を待つかフォルダを再読み込みしてください。'
+ const guardUnreliableList=()=>{
+  if(!skewUnreliable)return false
+  toast(t(unreliableListMsg),true)
+  announce(t(unreliableListMsg))
+  if(!skewStale&&!refreshInFlight&&!initialLoading){
+   scheduleSilentRefresh({reason:'change',opaque:true,immediate:true})
+  }
+  return true
+ }
  let pageCursor='',pageHasMore=false,loadingMore=false,loadMoreErr=''
  let lastAppliedListingCursor='',lastAppliedListingCursorReady=false
  const recordAppliedListingCursor=(raw:unknown)=>{
@@ -3019,6 +3030,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  function actions(xs:Entry[],more=false,onInspect?:()=>void){
  const x=xs[0],one=xs.length===1,path=filePath(x.id),source=describeEntries(xs)
  const act=async(action:string)=>{
+ if(guardUnreliableList())return
  const ctx=makeMutCtx()
  if(!one){
   const res=await post<{succeeded?:string[];failed?:Data[]}>('/files/batch',{action,partial:true,ids:xs.map(y=>y.id)})
@@ -3063,11 +3075,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  notifySpaceAndFilesChanged()
  }
  const danger=(s:string,k:string)=>btn(s,()=>{
+  if(guardUnreliableList())return
   if(k==='delete')confirmTrashMove(s,xs)
   else if(k==='purge')confirmTrashPurge(xs)
   else ask(s,source,()=>act(k))
  },'danger')
- if(trash)return [btn(restore,()=>confirmTrashRestore(xs)),...(xs.every(y=>!y.permission||y.permission==='owner')?[danger(purge,'purge')]:[])]
+ if(trash)return [btn(restore,()=>{if(guardUnreliableList())return;confirmTrashRestore(xs)}),...(xs.every(y=>!y.permission||y.permission==='owner')?[danger(purge,'purge')]:[])]
  const fav=xs.every(y=>y.favorite),writable=page!=='shared'&&xs.every(canModify)
  const sameScope=xs.every(y=>(y.shareRootId||'')===(xs[0].shareRootId||'')&&(y.ownerId||'')===(xs[0].ownerId||''))
  const dlActionBtn=btn(one?downloadText:'打包下载|Download ZIP|ZIPダウンロード',()=>{
@@ -3091,6 +3104,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(one&&isSharedRoot(x)){
  if(x.permission==='write')out.push(btn(sharedTrashLabel,()=>go('trash/'+id(x.id))))
  out.push(btn(leaveShareLabel,()=>{
+  if(guardUnreliableList())return
   if(home&&parent===x.id&&currentFolder){leaveCurrentShare(currentFolder);return}
   const ctx=makeMutCtx()
   ask(leaveShareLabel,leaveShareConfirm(x.name),async()=>{
@@ -3118,10 +3132,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(isUnavailFile(x)){openBtn.disabled=true;openBtn.setAttribute('aria-disabled','true')}
   out.unshift(openBtn)
  }
- if(one&&(!x.permission||x.permission==='owner')&&!x.shareRootId){const shareBtn:HTMLButtonElement=btn(shareText,()=>openShare(x,()=>scheduleSilentRefresh({reason:'share',opaque:true}),{opener:shareBtn,onClose:()=>focusEntry(x.id,'name',true),signal}));out.push(shareBtn)}
- if(one&&writable){const renBtn:HTMLButtonElement=btn(rename,()=>renameItem(x,renBtn,makeMutCtx()));out.push(renBtn)}
- if(writable&&sameScope){const mvBtn:HTMLButtonElement=btn(move,()=>{if(moveOpInFlight){startMoveOp();return}destination(xs,'move',move,mvBtn,makeMutCtx())});out.push(mvBtn)}
- const cpBtn:HTMLButtonElement=btn(duplicate,()=>{if(copyOpInFlight){startCopyOp();return}destination(xs,'copy',duplicate,cpBtn,makeMutCtx())})
+ if(one&&(!x.permission||x.permission==='owner')&&!x.shareRootId){const shareBtn:HTMLButtonElement=btn(shareText,()=>{if(guardUnreliableList())return;openShare(x,()=>scheduleSilentRefresh({reason:'share',opaque:true}),{opener:shareBtn,onClose:()=>focusEntry(x.id,'name',true),signal})});out.push(shareBtn)}
+ if(one&&writable){const renBtn:HTMLButtonElement=btn(rename,()=>{if(guardUnreliableList())return;renameItem(x,renBtn,makeMutCtx())});out.push(renBtn)}
+ if(writable&&sameScope){const mvBtn:HTMLButtonElement=btn(move,()=>{if(guardUnreliableList())return;if(moveOpInFlight){startMoveOp();return}destination(xs,'move',move,mvBtn,makeMutCtx())});out.push(mvBtn)}
+ const cpBtn:HTMLButtonElement=btn(duplicate,()=>{if(guardUnreliableList())return;if(copyOpInFlight){startCopyOp();return}destination(xs,'copy',duplicate,cpBtn,makeMutCtx())})
  out.push(cpBtn,btn(fav?'取消收藏|Unfavorite|解除':views.favorites,()=>act(fav?'unfavorite':'favorite')))
  if(more&&one){
  out.push(btn(detail,()=>{
@@ -3130,7 +3144,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }))
  if(!home&&page!=='shared')out.push(btn('打开所在文件夹|Show folder|場所を開く',()=>x.shareRootId&&!x.parentId?go('shared'):openFolder(x.parentId)))
  if(x.kind==='file'){
-  const verBtn=btn(labels.versions,()=>versions(x,verBtn,()=>onVersionsUpdated(x.id),()=>focusEntry(x.id,'name',true),signal))
+  const verBtn=btn(labels.versions,()=>{if(guardUnreliableList())return;versions(x,verBtn,()=>onVersionsUpdated(x.id),()=>focusEntry(x.id,'name',true),signal)})
   out.push(verBtn)
  }
  out.push(btn(activityLabel,()=>openActivity(x,null,()=>focusEntry(x.id,'name',true),signal)))
@@ -3636,7 +3650,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      }
      const vActs:HTMLButtonElement[]=[prevBtn,dlBtn]
      if(canWriteVer&&!v.current&&vKey){
-      const rstBtn:HTMLButtonElement=btn(restore,()=>confirmVersionRestore({
+      const rstBtn:HTMLButtonElement=btn(restore,()=>{
+       if(guardUnreliableList())return
+       confirmVersionRestore({
        fileId:targetSnap.id,
        fileName:targetSnap.name,
        versionId:vKey,
@@ -3662,9 +3678,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
          focusInspectorAnchor('versions',targetSnap.id,vKey)
         }
        }
-      }),'outline')
+      })},'outline')
       rstBtn.setAttribute('aria-label',`${t(restore)} ${vLabel}`)
-      const delBtn=btn(remove,()=>ask(remove,versionDeletePrompt(targetSnap.name,vNum,when,typeof v.size==='number'?v.size:undefined),async()=>{await del(baseVerPath+'/'+id(vKey));notifySpaceAndFilesChanged();if(!signal.aborted){onVersionsUpdated(targetSnap.id);toast(versionDeletedToast(vNum))}},()=>focusInspectorAnchor('versions',targetSnap.id)),'danger')
+      const delBtn=btn(remove,()=>{if(guardUnreliableList())return;ask(remove,versionDeletePrompt(targetSnap.name,vNum,when,typeof v.size==='number'?v.size:undefined),async()=>{await del(baseVerPath+'/'+id(vKey));notifySpaceAndFilesChanged('version');if(!signal.aborted){onVersionsUpdated(targetSnap.id);toast(versionDeletedToast(vNum))}},()=>focusInspectorAnchor('versions',targetSnap.id))},'danger')
       delBtn.setAttribute('aria-label',`${t(remove)} ${vLabel}`)
       vActs.push(rstBtn,delBtn)
      }
@@ -3861,6 +3877,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     toast(t(readOnlyDirText),true)
     return
    }
+   if(skewUnreliable){
+    if(d.open)d.close()
+    guardUnreliableList()
+    return
+   }
    const livePool=filterExtra.length?[...items,...filterExtra]:items
    const liveTargetNow=livePool.find(y=>y.id===targetSnap.id)
    if(!liveTargetNow||liveTargetNow.kind!=='folder'){
@@ -4032,6 +4053,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    el.draggable=true
    el.ondragstart=e=>{
     if(signal.aborted||isReadOnlyDir()||!canModify(x)){e.preventDefault();return}
+    if(skewUnreliable){e.preventDefault();guardUnreliableList();return}
     const rawEntries=(selected.has(x)?[...selected]:[x]).filter(canModify)
     const snap=snapshotEntries(rawEntries)
     if(!snap.length){e.preventDefault();return}
@@ -4055,7 +4077,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    el.ondragover=e=>{
     const dragPool=filterExtra.length?[...items,...filterExtra]:items
     const liveTarget=dragPool.find(y=>y.id===x.id)
-    const blocked=signal.aborted||isReadOnlyDir()||!liveTarget||liveTarget.kind!=='folder'||liveTarget.permission==='read'||Boolean(activeDrag&&activeDrag.entries.some(y=>y.id===x.id))
+    const blocked=signal.aborted||isReadOnlyDir()||skewUnreliable||!liveTarget||liveTarget.kind!=='folder'||liveTarget.permission==='read'||Boolean(activeDrag&&activeDrag.entries.some(y=>y.id===x.id))
     if(blocked){
      e.preventDefault();e.stopPropagation()
      if(e.dataTransfer)e.dataTransfer.dropEffect='none'
@@ -4072,6 +4094,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     const dragSnap=activeDrag
     activeDrag=null
     if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}
+    if(guardUnreliableList())return
     const dragPool=filterExtra.length?[...items,...filterExtra]:items
     const liveTarget=dragPool.find(y=>y.id===x.id)
     if(!liveTarget||liveTarget.kind!=='folder'){
@@ -4967,6 +4990,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const prevFolder=currentFolder
   currentFolder=r.current
   currentCrumbs=r.breadcrumbs||[]
+  skewUnreliable=false;skewStale=false
   hideStaleNotice()
   const nextItems=r.items||[]
   syncFolderChrome(nextItems)
@@ -5050,6 +5074,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  signal.addEventListener('abort',()=>{clearDetails();pendingPagerFocus=false;pendingBlankFilterRetryFocus=false;abortLoadMore(false);resetFilterTail();cancelRefreshTimers();listGen++;const dropped=pendingRefresh?.acks||[];pendingRefresh=null;flushAckEntries(dropped,false);refreshCtrl?.abort();refreshCtrl=null;fetchCtrl?.abort();fetchCtrl=null})
  const fetchFilterTail=async(append:boolean)=>{
   if(!isFilterTailActive()||initialLoading||signal.aborted)return
+  if(skewUnreliable){if(skewStale)guardUnreliableList();else needsFilterResume=true;return}
   if(refreshInFlight){needsFilterResume=true;filterErr='';return}
   if(filterLoading)return
   if(append&&(!filterHasMore||!filterCursor))return
@@ -5169,6 +5194,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  fetchFilterTailFn=fetchFilterTail
  const loadMorePage=async()=>{
   if(!home||filterText||!pageHasMore||!pageCursor||loadingMore||initialLoading||signal.aborted)return
+  if(skewUnreliable){if(skewStale)guardUnreliableList();else needsLoadMoreResume=true;return}
   if(refreshInFlight){needsLoadMoreResume=true;return}
   const gen=listGen,reqSort=sort.value,reqDesc=desc,reqCursor=pageCursor
   loadMoreCtrl?.abort()
@@ -5272,6 +5298,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   abortLoadMore(true)
   resetFilterTail()
   hideStaleNotice()
+  skewUnreliable=false;skewStale=false
   refreshErrCount=0;unsatisfiedCursorRetries=0;needsOnlineRefresh=false;needsOnlineRefreshReason='';inFlightRefreshReason='';offlineDuringFetch=false;offlineDuringRefresh=false
   const preFetchAcks=pendingRefresh?pendingRefresh.acks:[]
   pendingRefresh=null
@@ -5424,7 +5451,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  fetchFilesFn=fetchFiles
  const runSilentRefresh=async(req:PendingRefresh)=>{
-  if(signal.aborted){flushAckEntries(req.acks,false);return}
+  if(signal.aborted||skewStale){flushAckEntries(req.acks,false);return}
   if(initialLoading||refreshInFlight||leavingCurrentShare){
    mergePendingRefresh({reason:req.reason,resync:req.resync,targetCursor:req.targetCursor,opaque:req.hasOpaque})
    for(const a of req.acks)pendingRefresh?.acks.push(a)
@@ -5453,6 +5480,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   refreshCtrl=ctrl
   let acksSettled=false
   let pausedDeep=false
+  let skewAborted=false
+  let skewTarget=''
   let transientErr=false
   let appliedOk=false
   try{
@@ -5547,7 +5576,6 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    let r:Listing=firstPage
    let refreshedFilterTail:{extra:Entry[];hasMore:boolean;cursor:string;checked:boolean;err:string}|undefined
    let reqFilterForTail=filterText
-   let skewFollowCursor=''
    for(let attempt=0;attempt<2;attempt++){
     const curFirst=attempt===0?firstPage:await files(activeParent,folderParams(),ctrl.signal)
     if(signal.aborted||ctrl.signal.aborted||gen!==listGen||!table.isConnected)return
@@ -5606,11 +5634,26 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      }
     }
     const crossPageSkew=Boolean(maxPageCur&&(!page1Cur||cursorGreater(maxPageCur,page1Cur)))
-    if(crossPageSkew&&attempt===0)continue
+    if(crossPageSkew){
+     if(attempt===0)continue
+     const skewChromeSnap=captureShareChromeFocus()
+     const shareSync=syncShareStateFromPage(curFirst,curFirst.items)
+     if(shareSync.changed){
+      const st=area.scrollTop,sl=area.scrollLeft
+      draw()
+      area.scrollTop=st;area.scrollLeft=sl
+      renderVirtualRows(true)
+      announceShareTransition(shareSync.prevFolder,currentFolder)
+      restoreShareChromeFocus(skewChromeSnap)
+     }
+     skewAborted=true
+     skewTarget=maxPageCur
+     skewUnreliable=true
+     return
+    }
     r=nextListing
     refreshedFilterTail=nextFilterTail
     reqFilterForTail=curFilterForTail
-    skewFollowCursor=crossPageSkew?maxPageCur:''
     break
    }
    const scrollTop=area.scrollTop,scrollLeft=area.scrollLeft,paneScroll=pane.scrollTop
@@ -5762,12 +5805,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    needsOnlineRefreshReason=''
    flushAckEntries(satisfied,true,appliedCursor)
    if(state.user?.id&&r.changeCursor!=null)notifSync.noteListingCursor(state.user.id,r.changeCursor,false)
-   const hasSkewFollow=Boolean(skewFollowCursor&&cursorGreater(skewFollowCursor,appliedCursor))
-   if(unsatisfied.length||hasSkewFollow){
+   if(unsatisfied.length){
     if(unsatisfiedCursorRetries<2){
      unsatisfiedCursorRetries++
      for(const u of unsatisfied)mergePendingRefresh({reason:req.reason,resync:u.resync,targetCursor:u.targetCursor,ack:u.fn})
-     if(hasSkewFollow)mergePendingRefresh({reason:req.reason,targetCursor:skewFollowCursor})
     }else{
      unsatisfiedCursorRetries=0
      flushAckEntries(unsatisfied,false)
@@ -5802,7 +5843,51 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      renderPager()
      if(preemptedFilter)updateStatus()
     }
-    if(transientErr&&mountedOnce&&table.isConnected){
+    if(skewAborted&&mountedOnce&&table.isConnected){
+     if(typeof navigator!=='undefined'&&navigator.onLine===false){
+      needsOnlineRefresh=true
+      if(fileReasonPriority(req.reason)>fileReasonPriority(needsOnlineRefreshReason))needsOnlineRefreshReason=req.reason
+     }else if(refreshErrCount<3&&!refreshRetryTimer){
+      const delay=1500*(2**refreshErrCount)
+      refreshErrCount++
+      const nextTarget=skewTarget&&cursorGreater(skewTarget,req.targetCursor)?skewTarget:req.targetCursor
+      mergePendingRefresh({reason:req.reason,resync:req.resync,targetCursor:nextTarget,opaque:req.hasOpaque})
+      refreshRetryTimer=window.setTimeout(()=>{
+       refreshRetryTimer=0
+       drainPendingIfReady(true)
+      },delay)
+     }else if(refreshErrCount>=3){
+      skewStale=true
+      needsOnlineRefresh=false
+      needsOnlineRefreshReason=''
+      needsLoadMoreResume=false
+      needsFilterResume=false
+      if(pendingRefresh){
+       const dropped=pendingRefresh.acks
+       pendingRefresh=null
+       flushAckEntries(dropped,false)
+      }
+      if(selected.size||selectMode){
+       selGen++
+       selected.clear();selectMode=false;multiOriginId=''
+       draw()
+      }
+      const skewMsg='当前目录连续发生跨页变动，多页同步暂未取得一致快照；为避免误操作已暂停自动刷新与修改，请重新加载目录。|This folder changed repeatedly across pages and could not load a consistent multi-page snapshot. Auto-refresh and edits are paused to avoid unintended changes—please reload the folder.|ページをまたぐ変更が連続し、一貫した複数ページ一覧を取得できませんでした。誤操作防止のため自動更新と変更操作を一時停止しています。フォルダを再読み込みしてください。'
+      const prevTop=table.isConnected?table.offsetTop:0
+      const reloadBtn=btn('重新加载目录|Reload folder|フォルダを再読み込み',()=>{hideStaleNotice();area.scrollTop=0;void fetchFiles()},'outline')
+      staleNoticeBar.hidden=false
+      staleNoticeBar.replaceChildren(h('span','wrap',t(skewMsg)),row(reloadBtn))
+      if(table.isConnected&&area.scrollTop>0){
+       const delta=table.offsetTop-prevTop
+       if(delta)area.scrollTop=Math.max(0,area.scrollTop+delta)
+      }
+      if(!document.querySelector('dialog[open]')){
+       const curAct=document.activeElement
+       if(!curAct||curAct===document.body||!curAct.isConnected)reloadBtn.focus({preventScroll:true})
+      }
+      announce(t(skewMsg))
+     }
+    }else if(transientErr&&mountedOnce&&table.isConnected){
      if(typeof navigator!=='undefined'&&navigator.onLine===false){
       needsOnlineRefresh=true
       if(fileReasonPriority(req.reason)>fileReasonPriority(needsOnlineRefreshReason))needsOnlineRefreshReason=req.reason
@@ -5948,7 +6033,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   },refreshCoalesceDelay())
  }
  function scheduleSilentRefresh(req:{reason?:string;resync?:boolean;targetCursor?:string;opaque?:boolean;immediate?:boolean;ack?:(ok:boolean,appliedCursor?:string)=>void}){
-  if(signal.aborted){
+  if(signal.aborted||skewStale){
    if(req.ack){try{req.ack(false)}catch{}}
    return
   }
@@ -6318,6 +6403,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const label=!e.ctrlKey&&!e.metaKey&&!e.altKey?({F2:rename,Delete:trash?purge:remove} as Data)[e.key]:undefined
  if(favShortcut||label){
   e.preventDefault()
+  if(guardUnreliableList())return
   if(xs.length>BATCH_SELECT_MAX){toast(t('一次最多处理 1000 项，请减少选择|Up to 1,000 items can be processed at once. Reduce your selection.|一度に処理できるのは最大 1,000 件です。選択を減らしてください。'),true);return}
   if(e.key==='F2'){
    if(trash){toast(t('回收站中的项目不可重命名，请先还原。|Items in Trash cannot be renamed; restore them first.|ゴミ箱内の項目は名前変更できません。先に復元してください。'),true);return}
