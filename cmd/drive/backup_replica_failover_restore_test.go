@@ -14,6 +14,7 @@ func TestMultiPoolReplicaFailoverSnapshotRestoreAndMissingGuard(t *testing.T) {
 	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "rf-sup", "superadmin", 64<<20)
 	userCookie := seedUserSession(d, "rf-u", "user", 64<<20)
+	_ = seedUserSession(d, "rf-gm", "user", 64<<20)
 	srcStateDir := filepath.Join(root, "postgres", "state")
 	srcBulkRoot := filepath.Join(root, "postgres", "bulk")
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
@@ -73,6 +74,37 @@ func TestMultiPoolReplicaFailoverSnapshotRestoreAndMissingGuard(t *testing.T) {
 	if pin := callDrive("PATCH", "/api/v1/admin/users/rf-u", superCookie,
 		strings.NewReader(fmt.Sprintf(`{"poolId":%q}`, primaryPool)), jsonHdr); pin.Code != 200 {
 		t.Fatalf("pin rf-u: %d %s", pin.Code, pin.Body.String())
+	}
+	// Configure a storage user group pinned to repPoolA with member rf-gm (group-only pin, no personal pool pin).
+	grpRec := callDrive("POST", "/api/v1/admin/groups", superCookie, strings.NewReader(`{"name":"Restore Group"}`), jsonHdr)
+	if grpRec.Code != 200 {
+		t.Fatalf("create Restore Group: %d %s", grpRec.Code, grpRec.Body.String())
+	}
+	grpID := decodeJSON(t, grpRec).s("id")
+	if memRec := callDrive("POST", "/api/v1/admin/groups/"+grpID+"/members", superCookie, strings.NewReader(`{"userId":"rf-gm"}`), jsonHdr); memRec.Code != 200 {
+		t.Fatalf("add rf-gm to Restore Group: %d %s", memRec.Code, memRec.Body.String())
+	}
+	if ruleRec := callDrive("PUT", "/api/v1/admin/pool-rules/group/"+grpID, superCookie,
+		strings.NewReader(fmt.Sprintf(`{"poolIds":[%q],"allowOverflow":false}`, repPoolA)), jsonHdr); ruleRec.Code != 200 {
+		t.Fatalf("set group pool rule for Restore Group: %d %s", ruleRec.Code, ruleRec.Body.String())
+	}
+	// Confirm pre-snapshot POOL-05 effective rules on source instance: rf-u -> user/primaryPool, rf-gm -> group/repPoolA.
+	assertSingleRule := func(label string, uInfo M, wantSrc, wantPool, wantGrpID, wantGrpName string) {
+		t.Helper()
+		pr, ok := uInfo["poolRule"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s missing poolRule: %v", label, uInfo)
+		}
+		pm := M(pr)
+		ids, _ := pm["poolIds"].([]any)
+		if uInfo.s("groupId") != wantGrpID || uInfo.s("groupName") != wantGrpName || pm.s("source") != wantSrc || len(ids) != 1 || ids[0] != wantPool {
+			t.Fatalf("%s pre-restore rule mismatch (want src=%s pool=%s grp=%s/%s): %v", label, wantSrc, wantPool, wantGrpID, wantGrpName, uInfo)
+		}
+	}
+	assertSingleRule("source rf-u", decodeJSON(t, callDrive("GET", "/api/v1/admin/users/rf-u", superCookie, nil, nil)), "user", primaryPool, "", "")
+	assertSingleRule("source rf-gm", decodeJSON(t, callDrive("GET", "/api/v1/admin/users/rf-gm", superCookie, nil, nil)), "group", repPoolA, grpID, "Restore Group")
+	if gmPin := d.one("select pool from users where id='rf-gm'"); gmPin == nil || gmPin["pool"] != nil {
+		t.Fatalf("source rf-gm must have group-only rule without personal users.pool pin, got %v", gmPin)
 	}
 	repData := bytes.Repeat([]byte("REPLICA-FAILOVER-DATA-32BYTES---"), 96) // 3072 B
 	repFileID, repMeta := upload(userCookie, "rep.bin", repData)
@@ -186,8 +218,11 @@ func TestMultiPoolReplicaFailoverSnapshotRestoreAndMissingGuard(t *testing.T) {
 	if verifiedSize != expectedLogicalBytes {
 		t.Fatalf("inspectSnapshotAssets size mismatch: got %d want %d", verifiedSize, expectedLogicalBytes)
 	}
-	if manifestTables["replicas"] != 0 || manifestTables["pools"] != 0 || manifestTables["packs"] != 0 {
-		t.Fatalf("manifest must exclude physical topology/replica tables, got counts=%v", manifestTables)
+	if manifestTables["replicas"] != 0 || manifestTables["pools"] != 0 || manifestTables["packs"] != 0 || manifestTables["pool_rules"] != 0 {
+		t.Fatalf("manifest must exclude physical topology/replica/pool_rules tables, got counts=%v", manifestTables)
+	}
+	if manifestTables["user_groups"] != 1 || manifestTables["user_group_members"] != 1 {
+		t.Fatalf("manifest must preserve user_groups and user_group_members, got counts=%v", manifestTables)
 	}
 	if len(manifestBlobs) != 3 || manifestBlobs[defMeta.s("blob")] != 1 || manifestBlobs[repMeta.s("blob")] != 1 || manifestBlobs[zeroMeta.s("blob")] != 1 {
 		t.Fatalf("expected each logical blob recorded exactly once in manifest, got %v", manifestBlobs)
@@ -315,6 +350,101 @@ func TestMultiPoolReplicaFailoverSnapshotRestoreAndMissingGuard(t *testing.T) {
 		}
 		if spU := decodeJSON(t, callDrive("GET", "/api/v1/space", cookieUDst, nil, nil)); spU.n("used") != int64(len(repData)) {
 			t.Fatalf("restored rf-u /space used mismatch: got %v want %d", spU, len(repData))
+		}
+
+		// 5. POOL-05 post-restore first upload continuity (WITHOUT manually recreating non-default pools or resetting pool_rules):
+		//    Logical snapshot excludes pools/pool_rules and clears users.pool while preserving user_groups/user_group_members.
+		//    Both previously user-pinned (rf-u) and group-only-pinned (rf-gm) users must resolve cleanly to source="site" (default)
+		//    and succeed on their first normal POST /api/v1/files upload with exact placement & accounting.
+		if n := dDst.one("select count(*) n from pool_rules").n("n"); n != 0 {
+			t.Fatalf("restored instance without manual edits must have 0 pool_rules rows, got %d", n)
+		}
+		if gmPin := dDst.one("select pool from users where id='rf-gm'"); gmPin == nil || gmPin["pool"] != nil {
+			t.Fatalf("restored rf-gm users.pool must be NULL, got %v", gmPin)
+		}
+		if gmRow := dDst.one("select g.id, g.name from user_group_members m join user_groups g on g.id=m.group_id where m.uid='rf-gm'"); gmRow == nil || gmRow.s("id") != grpID || gmRow.s("name") != "Restore Group" {
+			t.Fatalf("restored instance must preserve rf-gm group membership, got %v", gmRow)
+		}
+		assertRestoredSiteRule := func(label string, uInfo M, wantGrpID, wantGrpName string) {
+			t.Helper()
+			pr, ok := uInfo["poolRule"].(map[string]any)
+			if !ok {
+				t.Fatalf("%s missing poolRule: %v", label, uInfo)
+			}
+			pm := M(pr)
+			effIDs, _ := pm["poolIds"].([]any)
+			dirIDs, _ := pm["directPoolIds"].([]any)
+			grpIDs, _ := pm["groupPoolIds"].([]any)
+			if uInfo.s("groupId") != wantGrpID || uInfo.s("groupName") != wantGrpName || pm.s("source") != "site" || len(effIDs) != 0 || len(dirIDs) != 0 || len(grpIDs) != 0 {
+				t.Fatalf("%s restored POOL-05 expected site fallback rule mismatch: %v", label, uInfo)
+			}
+		}
+		assertRestoredSiteRule("restored rf-u", decodeJSON(t, callDrive("GET", "/api/v1/admin/users/rf-u", cookieSupDst, nil, nil)), "", "")
+		assertRestoredSiteRule("restored rf-gm", decodeJSON(t, callDrive("GET", "/api/v1/admin/users/rf-gm", cookieSupDst, nil, nil)), grpID, "Restore Group")
+
+		tokGM := id()
+		dDst.rows("insert into sessions(id,digest,uid,method,agent,expires) values($1,$2,'rf-gm','password','test',now()+interval '1 hour')", id(), digest(tokGM))
+		cookieGMDst := seal(tokGM)
+		for _, tc := range []struct {
+			label, cookie string
+		}{
+			{"restored rf-u /me", cookieUDst},
+			{"restored rf-gm /me", cookieGMDst},
+		} {
+			me := decodeJSON(t, callDrive("GET", "/api/v1/me", tc.cookie, nil, nil))
+			for _, k := range []string{"poolId", "groupId", "groupName", "poolRule", "poolUsage"} {
+				if _, exists := me[k]; exists {
+					t.Fatalf("%s leaked admin storage field %q: %v", tc.label, k, me)
+				}
+			}
+		}
+
+		uploadRestored := func(cookie, wantOwner, fname string, data []byte) {
+			t.Helper()
+			body, ct := multipartBody(t, "", fname, data)
+			up := callDrive("POST", "/api/v1/files", cookie, body, map[string]string{"Content-Type": ct})
+			if up.Code != 200 {
+				t.Fatalf("post-restore first upload %s for %s expected 200, got %d %s", fname, wantOwner, up.Code, up.Body.String())
+			}
+			fid := decodeJSON(t, up).s("id")
+			meta := dDst.one("select owner,pool,blob,hash,size from tree where id=$1", fid)
+			if meta == nil || meta.s("owner") != wantOwner || meta.s("pool") != "default" || meta.n("size") != int64(len(data)) {
+				t.Fatalf("post-restore upload %s tree metadata mismatch: %v", fname, meta)
+			}
+			bRow := dDst.one("select pool,size,hash from blobs where id=$1", meta.s("blob"))
+			if bRow == nil || bRow.s("pool") != "default" || bRow.n("size") != int64(len(data)) || bRow.s("hash") != meta.s("hash") {
+				t.Fatalf("post-restore upload %s blob row mismatch: %v", fname, bRow)
+			}
+			if !dDst.verifyBlob("default", meta.s("blob"), meta.s("hash"), meta.n("size")) {
+				t.Fatalf("post-restore upload %s verifyBlob on default failed", fname)
+			}
+			if dl := callDrive("GET", "/api/v1/files/"+fid+"/download", cookie, nil, nil); dl.Code != 200 || !bytes.Equal(dl.Body.Bytes(), data) {
+				t.Fatalf("post-restore upload %s download mismatch: code=%d len=%d", fname, dl.Code, dl.Body.Len())
+			}
+		}
+
+		postUData := []byte("post-restore-first-upload-user-1")
+		postGMData := []byte("post-restore-group-mbr-1")
+		uploadRestored(cookieUDst, "rf-u", "post-restore-u.txt", postUData)
+		uploadRestored(cookieGMDst, "rf-gm", "post-restore-gm.txt", postGMData)
+
+		totalAfterUploads := expectedLogicalBytes + int64(len(postUData)+len(postGMData))
+		if spU2 := decodeJSON(t, callDrive("GET", "/api/v1/space", cookieUDst, nil, nil)); spU2.n("used") != int64(len(repData)+len(postUData)) {
+			t.Fatalf("post-upload rf-u /space used mismatch: got %v want %d", spU2, len(repData)+len(postUData))
+		}
+		if spGM := decodeJSON(t, callDrive("GET", "/api/v1/space", cookieGMDst, nil, nil)); spGM.n("used") != int64(len(postGMData)) {
+			t.Fatalf("post-upload rf-gm /space used mismatch: got %v want %d", spGM, len(postGMData))
+		}
+		poolsResp2 := decodeJSON(t, callDrive("GET", "/api/v1/admin/pools", cookieSupDst, nil, nil))
+		poolItems2, _ := poolsResp2["items"].([]any)
+		if len(poolItems2) != 1 || M(poolItems2[0].(map[string]any)).n("used") != totalAfterUploads {
+			t.Fatalf("post-upload /admin/pools used mismatch (want %d): %v", totalAfterUploads, poolsResp2)
+		}
+		if dash2 := decodeJSON(t, callDrive("GET", "/api/v1/admin/dashboard", cookieSupDst, nil, nil)); dash2.n("used") != totalAfterUploads {
+			t.Fatalf("post-upload dashboard used mismatch: got %d want %d", dash2.n("used"), totalAfterUploads)
+		}
+		if p, ok := catchProblem(func() { fsckReadOnlyCLI(dstState, []string{"--pool", "default"}) }); ok {
+			t.Fatalf("fsck --pool default failed after post-restore first uploads: %+v", p)
 		}
 	})
 }
