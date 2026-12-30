@@ -436,6 +436,7 @@ input[type=checkbox]{min-height:18px}
 .tools input{flex:1 1 140px;max-width:100%}
 .tools button{flex:0 1 auto;min-width:44px;padding-inline:10px;white-space:normal;text-align:center;line-height:1.25}
 .tools.selecting{position:fixed;left:0;right:0;bottom:0;z-index:7;margin:0;padding:8px 10px calc(8px + env(safe-area-inset-bottom));min-height:64px;max-height:min(40dvh,220px);overflow-y:auto;overflow-x:hidden;flex-wrap:wrap;background:var(--overlay);border:none;border-top:2px solid var(--primary);border-radius:0;box-shadow:var(--shadow-2);gap:6px;align-items:center}
+.shell:has(.tools.selecting) .bottom{display:none!important}
 .tools.selecting button{min-height:44px;min-width:44px;padding-inline:12px}
 .fileRow{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 .table:not(.selecting) .rowCheck{display:none}

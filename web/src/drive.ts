@@ -3187,6 +3187,15 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   out.unshift(openBtn)
  }
  if(one&&(!x.permission||x.permission==='owner')&&!x.shareRootId){const shareBtn:HTMLButtonElement=btn(shareText,()=>{if(guardUnreliableList())return;openShare(x,()=>scheduleSilentRefresh({reason:'share',opaque:true}),{opener:shareBtn,onClose:()=>focusEntry(x.id,'name',true),signal})});out.push(shareBtn)}
+ else if(!more&&!one&&xs.some(y=>(!y.permission||y.permission==='owner')&&!y.shareRootId)){
+  const singleOnlyTip=t('一次只能分享一个文件或文件夹|Only one file or folder can be shared at a time|一度に共有できるのは 1 つのファイルまたはフォルダのみです')
+  const shareBtn=btn(shareText,()=>{})
+  shareBtn.disabled=true
+  shareBtn.setAttribute('aria-disabled','true')
+  shareBtn.title=singleOnlyTip
+  shareBtn.setAttribute('aria-label',`${t(shareText)} · ${singleOnlyTip}`)
+  out.push(shareBtn)
+ }
  if(one&&writable){const renBtn:HTMLButtonElement=btn(rename,()=>{if(guardUnreliableList())return;renameItem(x,renBtn,makeMutCtx())});out.push(renBtn)}
  if(writable&&sameScope){const mvBtn:HTMLButtonElement=btn(move,()=>{if(guardUnreliableList())return;if(moveOpInFlight){startMoveOp();return}destination(xs,'move',move,mvBtn,makeMutCtx())});out.push(mvBtn)}
  const cpBtn:HTMLButtonElement=btn(duplicate,()=>{if(guardUnreliableList())return;if(copyOpInFlight){startCopyOp();return}destination(xs,'copy',duplicate,cpBtn,makeMutCtx())})
@@ -4075,6 +4084,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     const pid=pressPointerId;pressPointerId=null
     if(pressEl){pressEl.classList.remove('pressing');pressEl=null}
     longPressPointerId=pid;longPressId=x.id
+    try{navigator.vibrate?.(10)}catch{}
     selGen++
     if(!selected.size)multiOriginId=x.id
     selected.add(x);focus=x;anchor=i
@@ -4231,7 +4241,17 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
       ?' · '+t('还有更多匹配项未加载|More matching items not yet loaded|未読込の一致項目あり')
       :'')
    :(home&&pageHasMore?' · '+t('还有更多未加载|More items not yet loaded|未読込の項目あり'):'')
-  status.textContent=visible.length+' '+t('项|items|件')+' · '+size(visible.reduce((a,x)=>a+Number(x.size||0),0))+pageStatusNote+(search&&searchIncomplete?' · '+t('结果可能不完整|Results may be incomplete|結果が不完全な可能性があります'):'')
+  const selItems=selected.size?[...selected]:[]
+  const selFileBytes=selItems.reduce((a,x)=>a+(x.kind==='file'?Number(x.size||0):0),0)
+  const hasSelFiles=selItems.some(x=>x.kind==='file')
+  const selStatusNote=selected.size
+   ?(lang()==='en'
+     ?` · ${selected.size} selected${hasSelFiles?`, ${size(selFileBytes)} total`:''}`
+     :lang()==='ja'
+      ?` · ${selected.size} 件選択中${hasSelFiles?`（合計 ${size(selFileBytes)}）`:''}`
+      :` · 已选 ${selected.size} 项${hasSelFiles?`，共 ${size(selFileBytes)}`:''}`)
+   :''
+  status.textContent=visible.length+' '+t('项|items|件')+' · '+size(visible.reduce((a,x)=>a+Number(x.size||0),0))+selStatusNote+pageStatusNote+(search&&searchIncomplete?' · '+t('结果可能不完整|Results may be incomplete|結果が不完全な可能性があります'):'')
  }
  const renderVirtualRows=(force:boolean)=>{
   if(!visible.length){
