@@ -62,6 +62,51 @@ const openFolderDownload=(apiPath:string,filename:string,folderName:string,signa
 const openMultiDownload=(ids:string[],filename:string,titleLabel:string,signal?:AbortSignal)=>lazyChunk(()=>import('./media')).then(m=>m.downloadMultiBundle(ids,filename,titleLabel,{signal})).catch(fail)
 let pickOpenSeq=0
 let uploadModuleSeq=0
+let activePickReadyDialog:HTMLDialogElement|null=null
+const isTransientActivationLost=(startedAt:number):boolean=>{
+ const ua=typeof navigator!=='undefined'?(navigator as {userActivation?:{isActive?:boolean}}).userActivation:undefined
+ if(typeof ua?.isActive==='boolean')return !ua.isActive
+ return Date.now()-startedAt>=4000
+}
+const openPickReadyDialog=(
+ onChoose:()=>void,
+ targetLabel:string,
+ parent:string,
+ opts?:{signal?:AbortSignal;blocked?:()=>boolean;opener?:HTMLButtonElement|null}
+)=>{
+ if(activePickReadyDialog?.open)activePickReadyDialog.close()
+ const cleanDest=targetLabel.trim()||(parent?t('指定文件夹|Selected folder|指定フォルダ'):t(views.files))
+ const l=lang()
+ const destLine=l==='en'?`Destination: ${cleanDest}`:l==='ja'?`保存先：${cleanDest}`:`目标位置：${cleanDest}`
+ let picked=false
+ let d:HTMLDialogElement
+ const cancelBtn=btn('取消|Cancel|キャンセル',()=>{if(d.open)d.close()},'outline')
+ const chooseBtn:HTMLButtonElement=btn('选择文件|Choose files|ファイルを選択',()=>{
+  if(picked)return
+  picked=true
+  if(d.open)d.close()
+  onChoose()
+ },'primary')
+ d=modal(
+  '上传组件已就绪|Upload ready|アップロードの準備完了',
+  h('small','muted wrap',destLine),
+  h('p','wrap',t('上传组件已加载完成，因等待时间较长，请点击「选择文件」打开系统文件选择器。|The upload module is ready. Because loading took a while, click "Choose files" to open the file picker.|アップロードモジュールの読み込みが完了しました。待機時間が長かったため、「ファイルを選択」からファイル選択を開いてください。')),
+  row(cancelBtn,chooseBtn)
+ )
+ d.dataset.customFocus='1'
+ activePickReadyDialog=d
+ const onAbort=()=>{if(d.open)d.close()}
+ opts?.signal?.addEventListener('abort',onAbort,{once:true})
+ d.addEventListener('close',()=>{
+  opts?.signal?.removeEventListener('abort',onAbort)
+  if(activePickReadyDialog===d)activePickReadyDialog=null
+  const opener=opts?.opener
+  if(!opts?.signal?.aborted&&!document.querySelector('dialog[open]')&&opener?.isConnected&&!opener.disabled){
+   opener.focus({preventScroll:true})
+  }
+ },{once:true})
+ if(chooseBtn.isConnected)chooseBtn.focus({preventScroll:true})
+}
 const uploadDropChunkFailText=()=>t(typeof navigator!=='undefined'&&navigator.onLine===false
  ?'当前处于离线状态，上传组件未能加载，本次拖入或粘贴的文件尚未开始上传；恢复网络后可点击「重试」加载上传组件，或刷新页面后重新选择或拖入文件。|You appear to be offline and the upload module could not load. The dropped or pasted files were not uploaded. Reconnect and click Retry to load the upload module, or refresh the page and add the files again.|オフラインのためアップロードモジュールを読み込めず、ドロップまたは貼り付けたファイルのアップロードは開始されていません。ネットワーク回復後に「再試行」でモジュールを読み込むか、ページを再読み込みして再度ファイルを追加してください。'
  :'上传组件加载失败（可能因网络波动或站点已更新），本次拖入或粘贴的文件尚未开始上传；可点击「重试」重新加载上传组件，如仍失败请刷新页面后重新选择或拖入文件。|Failed to load the upload module (network error or site update). The dropped or pasted files were not uploaded. Click Retry to reload the upload module, or refresh the page and add the files again.|アップロードモジュールを読み込めませんでした（通信エラーまたはサイト更新の可能性があります）。ドロップまたは貼り付けたファイルのアップロードは開始されていません。「再試行」で再読み込みするか、解決しない場合はページを再読み込みして再度追加してください。')
@@ -93,9 +138,11 @@ const pickFiles=(
 )=>{
  const expectedUid=state.user?.id||''
  const seq=++pickOpenSeq
+ const startedAt=Date.now()
  const canRun=()=>seq===pickOpenSeq&&!opts?.signal?.aborted&&!opts?.blocked?.()&&(!expectedUid||state.user?.id===expectedUid)
  const opener=opts?.opener||null
  const wasFocused=!fromRetry&&Boolean(opener&&document.activeElement===opener)
+ if(activePickReadyDialog?.open)activePickReadyDialog.close()
  if(opener&&opener.isConnected){
   opener.disabled=true
   opener.setAttribute('aria-busy','true')
@@ -103,8 +150,16 @@ const pickFiles=(
  }
  document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
  void lazyChunk(()=>import('./upload')).then(m=>{
-  if(!canRun())return
-  m.pick(parent,false,false,targetLabel)
+  if(!canRun()||document.querySelector('dialog[open]'))return
+  if(!isTransientActivationLost(startedAt)){
+   m.pick(parent,false,false,targetLabel)
+   return
+  }
+  openPickReadyDialog(()=>{
+   if(opts?.signal?.aborted||(expectedUid&&state.user?.id!==expectedUid))return
+   if(opts?.blocked?.()){toast(t(readOnlyDirText),true);return}
+   m.pick(parent,false,false,targetLabel)
+  },targetLabel,parent,opts)
  }).catch(e=>{
   if(!canRun())return
   if(isChunkLoadError(e)){

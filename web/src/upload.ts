@@ -1066,10 +1066,18 @@ function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false,w
  return {kind:'other',text:message(e)}
 }
 export function pick(parent:string,dir=false,camera=false,targetLabel=''){
+ const expectedUid=state.user?.id||''
  const el=input('files','file');el.multiple=!camera
  if(dir)el.setAttribute('webkitdirectory','')
  if(camera){el.accept='image/*';el.capture='environment'}
- el.onchange=()=>enqueue(parent,Array.from(el.files||[]),'',true,targetLabel);el.click()
+ let consumed=false
+ el.onchange=()=>{
+  if(consumed)return
+  consumed=true
+  if(expectedUid&&state.user?.id!==expectedUid)return
+  enqueue(parent,Array.from(el.files||[]),'',true,targetLabel)
+ }
+ el.click()
 }
 export function resumeTransfer(record:Data,opts?:{allowAbandonCancel?:boolean}){
  const rid=String(record.id||'')
