@@ -1,10 +1,48 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {folder, multipart, response, id, ApiError, type Entry, type Data} from './api'
+import {api, files, filePath, folder, multipart, response, id, ApiError, type Entry, type Data} from './api'
 import {
   h, div, row, btn, go, input, title, hint, t, lang, state, toast,
-  modal, size, closeText, retry, done, message, notifSync, validateEntryName, views,
+  modal, size, date, closeText, retry, done, message, notifSync, validateEntryName, views,
   writeFocusIntent, clearFocusIntent, type Action
 } from './ui'
+
+class FolderCreateConflictError extends Error {
+ folderName:string
+ suggestedName:string
+ relDirPath:string
+ causeErr:ApiError
+ constructor(folderName:string,suggestedName:string,relDirPath:string,causeErr:ApiError){
+  super(causeErr.message)
+  this.folderName=folderName
+  this.suggestedName=suggestedName
+  this.relDirPath=relDirPath
+  this.causeErr=causeErr
+ }
+}
+function formatLocalModified(ms:number):string{
+ if(!Number.isFinite(ms)||ms<=0)return '—'
+ try{return date(new Date(ms).toISOString())}catch{return '—'}
+}
+function overwrittenMessage():string{
+ return t('已覆盖原文件（旧版本已保留）。|Replaced existing file (previous version kept).|既存ファイルを置き換えました（以前のバージョンは保持されています）。')
+}
+function folderCreateConflictMessage(err:FolderCreateConflictError):string{
+ const l=lang()
+ const sug=err.suggestedName
+ if(l==='en'){
+  return sug
+   ?`Cannot create folder "${err.relDirPath}": an item with the same name already exists in the destination (suggested folder name: "${sug}"; folders are not merged or renamed automatically). Rename the local folder or clear the destination conflict before retrying, or skip/cancel.`
+   :`Cannot create folder "${err.relDirPath}": an item with the same name already exists in the destination (folders are not merged or renamed automatically). Rename the local folder or clear the destination conflict before retrying, or skip/cancel.`
+ }
+ if(l==='ja'){
+  return sug
+   ?`フォルダ「${err.relDirPath}」を作成できません：保存先に同名の項目がすでに存在します（候補名「${sug}」、フォルダの自動統合・自動改名は行いません）。保存先を整理するかローカルのフォルダ名を変更してから再試行するか、スキップまたは中止してください。`
+   :`フォルダ「${err.relDirPath}」を作成できません：保存先に同名の項目がすでに存在します（フォルダの自動統合・自動改名は行いません）。保存先を整理するかローカルのフォルダ名を変更してから再試行するか、スキップまたは中止してください。`
+ }
+ return sug
+  ?`无法创建目录「${err.relDirPath}」：目标位置已存在同名项目（建议目录名「${sug}」，系统不会自动合并或改名目录）。请先整理目标目录或调整本地文件夹名称后重试，也可跳过或取消。`
+  :`无法创建目录「${err.relDirPath}」：目标位置已存在同名项目（系统不会自动合并或改名目录）。请先整理目标目录或调整本地文件夹名称后重试，也可跳过或取消。`
+}
 
 function readHeaderEncodedName(r:Response,headerName:string):string{
  const raw=(r.headers.get(headerName)||'').trim()
@@ -120,7 +158,7 @@ type TaskControl={
  focus:()=>void
 }
 
-export type TaskRowState='queued'|'uploading'|'waiting'|'paused'|'cancelling'|'cancel_pending'|'uncertain'|'error'|'done'
+export type TaskRowState='queued'|'uploading'|'waiting'|'paused'|'cancelling'|'cancel_pending'|'uncertain'|'error'|'done'|'skipped'
 export type CancelUploadOutcome='cancelled'|'completed'|'unconfirmed'
 export type CancelUploadResult={
  outcome:CancelUploadOutcome
@@ -197,7 +235,7 @@ function announceQueue(msg:string){
  queueMicrotask(()=>{if(queueLiveEl&&tasks.isConnected)queueLiveEl.textContent=msg})
 }
 function clearCompletedTasks(){
- const doneRows=Array.from(tasks.querySelectorAll<HTMLElement>('.taskItem[data-task-state="done"]'))
+ const doneRows=Array.from(tasks.querySelectorAll<HTMLElement>('.taskItem[data-task-state="done"],.taskItem[data-task-state="skipped"]'))
  if(!doneRows.length)return
  const hadFocus=tasks.contains(document.activeElement)
  for(const el of doneRows)el.remove()
@@ -211,10 +249,10 @@ function clearCompletedTasks(){
  const rem=tasks.querySelectorAll('.taskItem').length
  const l=lang()
  announceQueue(l==='en'
-  ?`Cleared ${doneRows.length} completed item(s); ${rem} item(s) remaining.`
+  ?`Cleared ${doneRows.length} finished item(s); ${rem} item(s) remaining.`
   :l==='ja'
-   ?`完了済み ${doneRows.length} 件をクリアしました（残り ${rem} 件）。`
-   :`已清除 ${doneRows.length} 项已完成记录，剩余 ${rem} 项待处理。`)
+   ?`終了済み ${doneRows.length} 件をクリアしました（残り ${rem} 件）。`
+   :`已清除 ${doneRows.length} 项已结束记录，剩余 ${rem} 项待处理。`)
  if(hadFocus&&!document.querySelector('dialog[open]')){
   const act=document.activeElement
   if(!act||act===document.body||!act.isConnected||!tasks.contains(act)||(act instanceof HTMLElement&&act.hidden)){
@@ -231,12 +269,12 @@ function syncQueueSummary(){
  }
  const rows=Array.from(tasks.querySelectorAll<HTMLElement>('.taskItem'))
  const curUid=state.user?.id||''
- let uploading=0,waiting=0,cancelling=0,queued=0,paused=0,unsavedPaused=0,serverSessions=0,doneCount=0,uncertainCount=0,cancelPendingCount=0,errCount=0
+ let uploading=0,waiting=0,cancelling=0,queued=0,paused=0,unsavedPaused=0,serverSessions=0,doneCount=0,renamedCount=0,skippedCount=0,uncertainCount=0,cancelPendingCount=0,errCount=0
  for(const r of rows){
   const st=(r.dataset.taskState||'') as TaskRowState|''
   const sid=r.dataset.sessionId||''
   const hasSess=r.dataset.hasSession==='1'&&sid!==''
-  if(st!=='done'&&hasSess)serverSessions++
+  if(st!=='done'&&st!=='skipped'&&hasSess)serverSessions++
   if(st==='uploading')uploading++
   else if(st==='waiting')waiting++
   else if(st==='cancelling')cancelling++
@@ -247,13 +285,18 @@ function syncQueueSummary(){
    const resumableOnReopen=taskCtl?taskCtl.canReopenResume():(hasSess&&hasReadableResumeStamp(sid,curUid))
    if(!resumableOnReopen)unsavedPaused++
   }
-  else if(st==='done')doneCount++
+  else if(st==='done'){
+   doneCount++
+   if(r.dataset.taskRenamed==='1')renamedCount++
+  }
+  else if(st==='skipped')skippedCount++
   else if(st==='uncertain')uncertainCount++
   else if(st==='cancel_pending')cancelPendingCount++
   else if(st==='error')errCount++
  }
  const l=lang()
  const total=rows.length
+ const finishedCount=doneCount+skippedCount
  const unconfirmed=uncertainCount+cancelPendingCount
  const attention=errCount+unconfirmed
  const inFlight=uploading+waiting+cancelling+queued
@@ -279,6 +322,10 @@ function syncQueueSummary(){
  }else if(uploading+queued>0){
   const n=uploading+queued
   headline=l==='en'?`⬆ Uploading ${n}`:l==='ja'?`⬆ アップロード中 ${n} 件`:`⬆ 上传中 ${n} 项`
+ }else if(doneCount>0&&skippedCount>0){
+  headline=l==='en'?`✓ ${doneCount} uploaded · ${skippedCount} skipped`:l==='ja'?`✓ 完了 ${doneCount} 件 · スキップ ${skippedCount} 件`:`✓ 已完成 ${doneCount} 项 · 已跳过 ${skippedCount} 项`
+ }else if(skippedCount>0&&doneCount===0){
+  headline=l==='en'?`⊘ ${skippedCount} skipped`:l==='ja'?`⊘ スキップ ${skippedCount} 件`:`⊘ 已跳过 ${skippedCount} 项`
  }else if(total>0&&doneCount===total){
   headline=l==='en'?`✓ ${doneCount} uploaded`:l==='ja'?`✓ アップロード完了 ${doneCount} 件`:`✓ 上传完成 ${doneCount} 项`
  }
@@ -291,17 +338,29 @@ function syncQueueSummary(){
  if(uploading)parts.push(l==='en'?`${uploading} uploading`:l==='ja'?`送信中 ${uploading}`:`上传中 ${uploading}`)
  if(cancelling)parts.push(l==='en'?`${cancelling} cancelling`:l==='ja'?`中止中 ${cancelling}`:`取消中 ${cancelling}`)
  if(queued)parts.push(l==='en'?`${queued} queued`:l==='ja'?`待機 ${queued}`:`排队 ${queued}`)
- if(doneCount)parts.push(l==='en'?`${doneCount} done`:l==='ja'?`完了 ${doneCount}`:`已完成 ${doneCount}`)
- const summary=parts.length>1?parts.join(' · '):''
+ if(doneCount){
+  const doneTxt=renamedCount>0
+   ?(l==='en'?`${doneCount} done (${renamedCount} renamed)`:l==='ja'?`完了 ${doneCount}（改名 ${renamedCount}）`:`已完成 ${doneCount}（改名 ${renamedCount}）`)
+   :(l==='en'?`${doneCount} done`:l==='ja'?`完了 ${doneCount}`:`已完成 ${doneCount}`)
+  parts.push(doneTxt)
+ }
+ if(skippedCount)parts.push(l==='en'?`${skippedCount} skipped`:l==='ja'?`スキップ ${skippedCount}`:`已跳过 ${skippedCount}`)
+ const summary=(parts.length>1||renamedCount>0)?parts.join(' · '):''
  if(queueTitleEl)queueTitleEl.textContent=headline
  if(queueSummaryEl){
   queueSummaryEl.textContent=summary
   queueSummaryEl.hidden=!summary
  }
  if(clearDoneBtn){
-  clearDoneBtn.hidden=doneCount===0
-  if(doneCount>0){
-   clearDoneBtn.textContent=l==='en'?`Clear completed (${doneCount})`:l==='ja'?`完了済みをクリア (${doneCount})`:`清除已完成 (${doneCount})`
+  clearDoneBtn.hidden=finishedCount===0
+  if(finishedCount>0){
+   if(skippedCount===0){
+    clearDoneBtn.textContent=l==='en'?`Clear completed (${doneCount})`:l==='ja'?`完了済みをクリア (${doneCount})`:`清除已完成 (${doneCount})`
+   }else if(doneCount===0){
+    clearDoneBtn.textContent=l==='en'?`Clear skipped (${skippedCount})`:l==='ja'?`スキップ済みをクリア (${skippedCount})`:`清除已跳过 (${skippedCount})`
+   }else{
+    clearDoneBtn.textContent=l==='en'?`Clear finished (${finishedCount})`:l==='ja'?`終了済みをクリア (${finishedCount})`:`清除已结束 (${finishedCount})`
+   }
   }
  }
  if(unfinishedQueueBtn){
@@ -315,7 +374,7 @@ function syncQueueSummary(){
   queueBarEl.hidden=(!clearDoneBtn||clearDoneBtn.hidden)&&(!unfinishedQueueBtn||unfinishedQueueBtn.hidden)
  }
  if(closeQueueBtn){
-  const hasPending=activeTasks.size>0||total>doneCount
+  const hasPending=activeTasks.size>0||total>finishedCount
   const closeLabel=t(hasPending
    ?'收起上传队列（有未完成任务，关闭将仅折叠不取消）|Minimize upload queue (unfinished tasks remain active; closing minimizes without cancelling)|アップロードキューを折りたたむ（未完了タスクがあるため中止せず折りたたみます）'
    :'关闭上传面板|Close upload panel|アップロードパネルを閉じる')
@@ -472,7 +531,7 @@ window.addEventListener('pagehide',ev=>{
 })
 window.addEventListener('pageshow',ev=>{
  if(!ev.persisted)return
- if(tasks.querySelector('.taskItem')&&activeTasks.size===0&&tasks.querySelector('.taskItem:not([data-task-state="done"])')){
+ if(tasks.querySelector('.taskItem')&&activeTasks.size===0&&tasks.querySelector('.taskItem:not([data-task-state="done"]):not([data-task-state="skipped"])')){
   haltAllTasks(true)
  }
  for(const ctl of [...activeTasks])ctl.onPageShow()
@@ -992,7 +1051,7 @@ export async function reconcileUploadsWithServer(
    const sid=ctl.sessionId()
    if(!sid||activeServerIds.has(sid)||pendingCancels.has(sid))continue
    const st=ctl.state()
-   if(st==='uploading'||st==='cancelling'||st==='done')continue
+   if(st==='uploading'||st==='cancelling'||st==='done'||st==='skipped')continue
    summary.unconfirmed++
    summary.unconfirmedNames.push(ctl.label()||sid)
   }
@@ -1337,7 +1396,10 @@ function waitRetryText(sec:number,step:number,e?:unknown):string{
  if(l==='ja')return `↻ 接続またはストレージが一時的に利用できません。${sec}秒後にサーバー位置を確認して再試行します（${step}/${maxRetries}）…`
  return `↻ 网络或存储暂时不可用，将在 ${sec} 秒后核对服务端进度并重试（${step}/${maxRetries}）…`
 }
-function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false,waitSecOverride?:number):{text:string;kind:'expired'|'auth'|'capacity'|'conflict'|'transient'|'other'}{
+function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false,waitSecOverride?:number):{text:string;kind:'expired'|'auth'|'capacity'|'conflict'|'folder_conflict'|'transient'|'other'}{
+ if(e instanceof FolderCreateConflictError){
+  return {kind:'folder_conflict',text:folderCreateConflictMessage(e)}
+ }
  if(e instanceof ApiError){
   if(e.status===410){
    return {
@@ -1422,10 +1484,13 @@ function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false,w
    return {kind:'transient',text:t('未完成上传会话已达上限（20 个），请先完成或取消其他上传后再重试。|Unfinished upload limit (20) reached. Finish or cancel other uploads, then retry.|未完了のアップロード上限（20件）に達しました。他のアップロードを完了または中止してから再試行してください。')}
   }
   if(e.status===409){
-   if(e.data?.conflictKind==='folder'){
-    return {kind:'conflict',text:t('目标位置已存在同名文件夹，可选择「保留两份」（自动改名）或取消。|A folder with the same name already exists here. Choose Keep both (auto-rename) or cancel.|同じ名前のフォルダがすでに存在します。「両方残す」（自動改名）またはキャンセルを選択してください。')}
+   if(hasSession&&!e.data?.conflictKind&&!e.data?.conflictId){
+    return {kind:'transient',text:t('该上传正在其他窗口处理或服务端位置暂时冲突，请稍后点击“重试”核对服务端进度后继续。|This upload is active in another window or its server offset conflicted. Click Retry shortly to check server progress and continue.|このアップロードは別のウィンドウで処理中か、サーバー位置が一時的に競合しています。しばらくしてから「再試行」で位置を確認して続行してください。')}
    }
-   return {kind:'conflict',text:t('目标位置已存在同名文件，可选择「保留两份」或「覆盖」（若覆盖前原文件被其他窗口修改，将自动另存为冲突副本以防数据丢失）。|A file with the same name already exists here. Choose Keep both or Replace (if the file changes elsewhere before replacement completes, a conflict copy is saved automatically so neither version is lost).|同じ名前のファイルがすでに存在します。「両方残す」または「上書き」を選択してください（上書き完了前に他で変更された場合は競合コピーとして保存されます）。')}
+   if(e.data?.conflictKind==='folder'){
+    return {kind:'conflict',text:t('目标位置已存在同名文件夹，不能覆盖，可选择「保留两者（自动改名）」或「跳过」。|A folder with the same name already exists here and cannot be replaced. Choose Keep both (auto-rename) or Skip.|同じ名前のフォルダがすでに存在するため上書きできません。「両方残す（名前を自動で変更）」または「スキップ」を選択してください。')}
+   }
+   return {kind:'conflict',text:t('目标位置已存在同名文件，可选择「保留两者（自动改名）」「覆盖（保留旧版本）」或「跳过」（若覆盖前原文件被其他窗口修改，将自动另存为冲突副本以防数据丢失）。|A file with the same name already exists here. Choose Keep both (auto-rename), Replace (keeps old version), or Skip (if the file changes elsewhere before replacement completes, a conflict copy is saved automatically so neither version is lost).|同じ名前のファイルがすでに存在します。「両方残す（名前を自動で変更）」「置き換える（以前のバージョンは残ります）」または「スキップ」を選択してください（上書き完了前に他で変更された場合は競合コピーとして保存されます）。')}
   }
   if(e.status===412&&e.code==='version'){
    return {kind:'conflict',text:t('目标文件版本已被其他窗口或设备修改，请重试或选择保留两份/覆盖。|Target file version changed elsewhere. Retry or choose Keep both / Replace.|対象ファイルのバージョンが変更されています。再試行するか、両方残す／上書きを選択してください。')}
@@ -1621,7 +1686,7 @@ function ensureTasksHost(){
   toggleQueueBtn=toggleBtn
   syncQueueToggle(false)
   const closeAll=btn('×',()=>{
-   const hasPending=activeTasks.size>0||Boolean(tasks.querySelector('.taskItem:not([data-task-state="done"])'))
+   const hasPending=activeTasks.size>0||Boolean(tasks.querySelector('.taskItem:not([data-task-state="done"]):not([data-task-state="skipped"])'))
    if(!hasPending){
     const hadFocus=tasks.contains(document.activeElement)
     tasks.replaceChildren();tasks.remove();resetQueueRefs()
@@ -1678,18 +1743,84 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
  let batchInterrupted=false
  const owner=state.user
  const dirs=new Map<string,Promise<Entry>>()
- async function resolve(file:File){
+ const createdDirIds=new Set<string>()
+ const batchFolder409s=new Map<string,FolderCreateConflictError>()
+ type BatchConflictPolicy=''|'rename'|'overwrite'|'skip'
+ let batchConflictPolicy:BatchConflictPolicy=''
+ const folderIndexCache=new Map<string,{complete:boolean;byLower:Map<string,Entry>}>()
+ const invalidateFolderCache=(dirId:string)=>{
+  createdDirIds.delete(dirId)
+  folderIndexCache.delete(dirId)
+ }
+ async function lookupExistingInFolder(dirId:string,fileName:string,signal:AbortSignal):Promise<Entry|null>{
+  if(createdDirIds.has(dirId))return null
+  const lower=fileName.toLowerCase()
+  try{
+   let cached=folderIndexCache.get(dirId)
+   if(!cached){
+    const listing=await files(dirId,{limit:'200'},signal)
+    const byLower=new Map<string,Entry>()
+    for(const it of listing.items||[]){
+     if(it&&typeof it.name==='string')byLower.set(it.name.toLowerCase(),it)
+    }
+    cached={complete:!listing.hasMore,byLower}
+    folderIndexCache.set(dirId,cached)
+   }
+   const hit=cached.byLower.get(lower)
+   if(hit)return hit
+   if(cached.complete)return null
+   const filtered=await files(dirId,{filter:fileName,limit:'200'},signal)
+   for(const it of filtered.items||[]){
+    if(it&&typeof it.name==='string'&&it.name.toLowerCase()===lower)return it
+   }
+   return null
+  }catch(err){
+   if(err instanceof DOMException&&err.name==='AbortError')throw err
+   return null
+  }
+ }
+ async function resolve(file:File,fromBatch:boolean){
   let current=parent
+  const relParts:string[]=[]
   for(const name of file.webkitRelativePath.split('/').slice(0,-1)){
+   relParts.push(name)
+   const relDirPath=relParts.join('/')
    const key=current+'/'+name
-   if(!dirs.has(key))dirs.set(key,folder(current,name).catch(e=>{dirs.delete(key);throw e}))
+   if(!fromBatch)batchFolder409s.delete(key)
+   else{
+    const prevConflict=batchFolder409s.get(key)
+    if(prevConflict)throw prevConflict
+   }
+   if(!dirs.has(key)){
+    dirs.set(key,folder(current,name).then(created=>{
+     if(created?.id)createdDirIds.add(created.id)
+     batchFolder409s.delete(key)
+     return created
+    }).catch(e=>{
+     dirs.delete(key)
+     if(e instanceof ApiError&&e.status===409){
+      const sug=typeof e.data?.suggestedName==='string'?e.data.suggestedName:''
+      const ferr=new FolderCreateConflictError(name,sug,relDirPath,e)
+      if(fromBatch)batchFolder409s.set(key,ferr)
+      throw ferr
+     }
+     throw e
+    }))
+   }
    current=(await dirs.get(key))!.id
   }
   return current
  }
- const queue=batch.map(file=>{
+ type BatchQueueItem={
+  run:(opts?:{fromBatch?:boolean;autoConflictApplied?:boolean})=>Promise<void>
+  getOutcome:()=>{state:TaskRowState|'cancelled'|'';renamed:boolean;conflictCopy:boolean;overwritten:boolean}
+  isQueued:()=>boolean
+ }
+ const rootDestLabel=resolveTaskDestination(parent,targetLabel)
+ const queue:BatchQueueItem[]=batch.map((file,batchIdx)=>{
   const taskNo=++taskSeq
   const baseName=file.webkitRelativePath||file.name
+  const relSubDirs=file.webkitRelativePath?file.webkitRelativePath.split('/').slice(0,-1).filter(Boolean):[]
   const line=div()
   line.classList.add('taskItem')
   line.tabIndex=-1
@@ -1698,7 +1829,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   line.dataset.taskState='queued'
   const heading=h('strong','taskName',baseName)
   heading.title=baseName
-  let currentDestLabel=resolveTaskDestination(parent,targetLabel)
+  let currentDestLabel=relSubDirs.length?`${rootDestLabel} / ${relSubDirs.join(' / ')}`:rootDestLabel
   const targetEl=h('small','muted taskTarget')
   const setTaskDestination=(dest:string)=>{
    currentDestLabel=dest
@@ -1732,6 +1863,11 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   let conflict=''
   let matchVersion=''
   let conflictKind=''
+  let conflictId=''
+  let overwriteTargeted=false
+  let completedRenamed=false
+  let completedConflictCopy=false
+  let completedOverwritten=false
   let targetParentId=parent
   let session=''
   const setSession=(next:string)=>{
@@ -1747,7 +1883,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   }
   if(resumeId)setSession(sessionPath(resumeId,resumeTus))
   let isTus=resumeId?resumeTus:true
-  let paused=false,cancelled=false,completedDone=false,cancelling=false,cancelPending=false,cancelWaitingOnline=false,resolving=false,running=false,waitingOnline=false,onlinePrompted=false,sawOffline=false,waitingForNetwork=false,started=false,interruptedByPageHide=false,pageShowProbing=false,directInFlight=false,directUncertain=false,directUncertainNeedsRefresh=false,sessionUncertain=false,inFlightMaybeCompleted=false
+  let paused=false,cancelled=false,completedDone=false,skippedDone=false,cancelling=false,cancelPending=false,cancelWaitingOnline=false,resolving=false,running=false,waitingOnline=false,onlinePrompted=false,sawOffline=false,waitingForNetwork=false,started=false,interruptedByPageHide=false,pageShowProbing=false,directInFlight=false,directUncertain=false,directUncertainNeedsRefresh=false,sessionUncertain=false,inFlightMaybeCompleted=false
   let lastOffset=0,runSeq=0,retryNotBefore=0
   let controller:AbortController|null=null
   let pageShowProbeCtrl:AbortController|null=null
@@ -1763,7 +1899,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    if(dlg?.open)dlg.close()
   }
 
-  const alive=(seq=runSeq)=>!completedDone&&!cancelled&&epoch===queueEpoch&&state.user===owner&&line.isConnected&&seq===runSeq
+  const alive=(seq=runSeq)=>!completedDone&&!skippedDone&&!cancelled&&epoch===queueEpoch&&state.user===owner&&line.isConnected&&seq===runSeq
   const uploadId=()=>session?decodeURIComponent(session.split('/').pop()||''):''
   const tusHeader=():Record<string,string>=>tusHeadersFor(isTus)
   const forget=()=>{const k=uploadId();if(k)forgetUpload(k)}
@@ -1783,8 +1919,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    status.textContent=text
    status.classList.toggle('taskError',isErr)
    status.classList.toggle('taskUncertain',isUncertain)
+   status.classList.remove('taskSkipped')
    line.classList.toggle('isError',isErr)
    line.classList.toggle('isUncertain',isUncertain)
+   line.classList.remove('isSkipped')
    if(live==='off'){
     status.removeAttribute('role')
     status.setAttribute('aria-live','off')
@@ -1977,7 +2115,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    conflictCopyName:string
    recovered:boolean
   },showToast=true)=>{
-   if(completedDone)return
+   if(completedDone||skippedDone)return
    completedDone=true
    cancelled=false;paused=false;running=false;cancelling=false;cancelPending=false;cancelWaitingOnline=false;waitingOnline=false;onlinePrompted=false;sawOffline=false;interruptedByPageHide=false;directInFlight=false;directUncertain=false;directUncertainNeedsRefresh=false;sessionUncertain=false;inFlightMaybeCompleted=false;retryNotBefore=0
    abortPageShowProbe()
@@ -1986,12 +2124,21 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    clearBackoffWaiter()
    setSession('')
    const actualName=(info.conflictCopy?info.conflictCopyName:'')||info.fileName||file.name
+   const displayName=dirPrefix+actualName
+   const wasAutoRenamed=!info.conflictCopy&&Boolean(actualName&&actualName!==file.name)
+   const wasOverwritten=!info.conflictCopy&&!wasAutoRenamed&&overwriteTargeted
+   completedRenamed=wasAutoRenamed
+   completedConflictCopy=info.conflictCopy
+   completedOverwritten=wasOverwritten
+   if(wasAutoRenamed||info.conflictCopy)line.dataset.taskRenamed='1'
+   else delete line.dataset.taskRenamed
    if(actualName&&actualName!==file.name){
-    const display=dirPrefix+actualName
-    line.dataset.taskName=display
-    heading.textContent=display
-    heading.title=display
+    line.dataset.taskName=displayName
+    heading.textContent=displayName
+    heading.title=displayName
    }
+   const finalParentId=info.parentId!==undefined?info.parentId:targetParentId
+   invalidateFolderCache(finalParentId)
    if(info.parentId!==undefined&&info.parentId!==targetParentId){
     setTaskDestination(info.parentId?t(selectedFolderFallback):t(views.files))
    }
@@ -2003,15 +2150,17 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    }
    opsNodes.push(btn('×',()=>removeTaskItem(line),'icon',closeText))
    if(info.conflictCopy){
-    const ccMsg=conflictCopyMessage(actualName)
+    const ccMsg=conflictCopyMessage(displayName)
     setStatus('! '+ccMsg)
     if(showToast)toast(ccMsg)
    }else if(info.recovered){
-    const recMsg=recoveredCompletedMessage(actualName)
+    const recMsg=recoveredCompletedMessage(displayName)
     setStatus('✓ '+recMsg)
     if(showToast)toast(recMsg)
-   }else if(actualName&&actualName!==file.name){
-    setStatus('✓ '+savedAsMessage(actualName))
+   }else if(wasAutoRenamed){
+    setStatus('✓ '+savedAsMessage(displayName))
+   }else if(wasOverwritten){
+    setStatus('✓ '+overwrittenMessage())
    }else{
     setStatus('✓ '+t(done))
    }
@@ -2019,6 +2168,29 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    replaceOps(...opsNodes)
    syncDuplicateTaskLabels()
    notifyUploadFilesAndSpaceChanged(owner?.id,info.parentId)
+  }
+  const completeSkippedUI=(reason:'file_conflict'|'folder_conflict'|'folder_create'='file_conflict')=>{
+   if(completedDone||skippedDone||cancelled)return
+   skippedDone=true
+   paused=false;running=false;cancelling=false;cancelPending=false;cancelWaitingOnline=false;waitingOnline=false;onlinePrompted=false;sawOffline=false;interruptedByPageHide=false;directInFlight=false;directUncertain=false;directUncertainNeedsRefresh=false;sessionUncertain=false;inFlightMaybeCompleted=false;retryNotBefore=0
+   abortPageShowProbe()
+   closeActiveConfirmDlg()
+   clearWaitTimer()
+   clearBackoffWaiter()
+   setSession('')
+   activeTasks.delete(ctl)
+   bar.remove()
+   const text=reason==='folder_conflict'
+    ?t('⊘ 已跳过（目标位置已有同名文件夹，未上传）|⊘ Skipped (a folder with the same name already exists; not uploaded)|⊘ スキップ済み（保存先に同名フォルダが存在するため未アップロード）')
+    :reason==='folder_create'
+     ?t('⊘ 已跳过（目标目录已存在同名项目，未创建也未上传）|⊘ Skipped (a same-name item already exists at the target folder path; not created or uploaded)|⊘ スキップ済み（保存先に同名項目が存在するため未作成・未アップロード）')
+     :t('⊘ 已跳过（目标位置已有同名文件，未覆盖也未上传）|⊘ Skipped (same-name file exists; not replaced or uploaded)|⊘ スキップ済み（同名ファイルが存在するため上書きせず未アップロード）')
+   setStatus(text,false,'polite',false)
+   status.classList.add('taskSkipped')
+   line.classList.add('isSkipped')
+   setTaskRowState(line,'skipped')
+   replaceOps(btn('×',()=>removeTaskItem(line),'icon',closeText))
+   syncDuplicateTaskLabels()
   }
 
   async function alignOffset(seq:number,signal:AbortSignal):Promise<SessionProbe>{
@@ -2069,13 +2241,334 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    },{once:true})
   }
 
+  function remainingQueuedCount():number{
+   let n=0
+   for(let i=batchIdx+1;i<queue.length;i++){
+    if(queue[i].isQueued())n++
+   }
+   return n
+  }
+  async function resolveConflictChoice(
+   seq:number,
+   choice:'rename'|'overwrite'|'skip',
+   fromBatch=false,
+   skipReason:'file_conflict'|'folder_conflict'|'folder_create'='file_conflict'
+  ):Promise<void>{
+   if(!alive(seq)||running||cancelling||cancelPending||resolving)return
+   if((choice!=='skip'||session)&&Date.now()<retryNotBefore)return
+   const oldId=uploadId()
+   if(oldId&&pendingCancels.has(oldId)){toast(t(cancellingBusyText));return}
+   if(session){
+    resolving=true;waitingOnline=false;clearWaitTimer();setOpsDisabled(true)
+    setTaskRowState(line,'cancelling')
+    const delWork=deleteOrVerifyUpload(session,isTus,file.size)
+    resolveDelete=delWork
+    if(oldId)pendingCancels.set(oldId,delWork)
+    let res:CancelUploadResult
+    try{res=await delWork}
+    finally{
+     resolving=false
+     if(resolveDelete===delWork)resolveDelete=null
+     if(oldId&&pendingCancels.get(oldId)===delWork)pendingCancels.delete(oldId)
+    }
+    if(!alive(seq)||cancelling)return
+    if(res.outcome==='completed'){
+     cancelled=false;forget();setSession('');lastOffset=0
+     completeTaskUI({
+      fileId:res.fileId||'',
+      fileName:res.fileName||'',
+      parentId:res.parentId!==undefined?res.parentId:targetParentId,
+      conflictCopy:Boolean(res.conflictCopy),
+      conflictCopyName:res.conflictCopyName||'',
+      recovered:true
+     },true)
+     return
+    }
+    if(res.outcome==='unconfirmed'){
+     const rSeq=++runSeq
+     if(typeof res.offset==='number'){
+      lastOffset=res.offset
+      if(file.size>0){
+       const ratio=Math.max(0,Math.min(1,res.offset/file.size))
+       bar.value=ratio
+       bar.setAttribute('aria-valuetext',`${Math.floor(ratio*100)}%`)
+      }
+     }
+     retryNotBefore=0
+     noteRetryAfter(res.error)
+     const waitSec=currentRetryWaitSec()
+     const hasCancelWait=waitSec>0&&!(res.error instanceof ApiError&&(res.error.status===401||res.error.status===403||isNonTransient503(res.error)||res.error.status===409))&&!(res.error instanceof TypeError)
+     if(choice==='skip'){
+      paused=true;waitingOnline=false;cancelPending=true;onlinePrompted=false
+      if(oldId)markCancelPending(oldId,{uid:owner?.id,name:file.name,size:file.size,tus:isTus})
+      cancelWaitingOnline=isTransientRetryHint(res.error)||isOffline()
+      sawOffline=isOffline()||res.error instanceof TypeError
+      setStatus('! '+(hasCancelWait?cancelFailureText(res.error,!!res.fromConflict,waitSec):res.message),true)
+      setTaskRowState(line,'cancel_pending')
+      const gated=renderCancelPendingActions(
+       rSeq,
+       res.error,
+       hasCancelWait?s=>setStatus('! '+cancelFailureText(res.error,!!res.fromConflict,s),true,'off'):undefined,
+       hasCancelWait
+      )
+      if(hasCancelWait&&gated===0){
+       setStatus(t('↻ 等待时间已到，可点击「重试取消」向服务端确认取消并核实状态。|↻ Wait elapsed. Click "Retry cancel" to confirm cancellation with the server and verify status.|↻ 待機時間が経過しました。「中止を再試行」でサーバーへ中止を確認できます。'))
+      }
+      return
+     }
+     const folderOnly=conflictKind==='folder'
+     waitingOnline=isTransientRetryHint(res.error)
+     sawOffline=isOffline()||res.error instanceof TypeError
+     setStatus('! '+(hasCancelWait?conflictCancelWaitText(waitSec,folderOnly):res.message),true)
+     setTaskRowState(line,'error')
+     const gated=renderRecoveryActions(
+      rSeq,
+      {kind:'conflict'},
+      res.error,
+      false,
+      hasCancelWait?s=>setStatus('! '+conflictCancelWaitText(s,folderOnly),true,'off'):undefined,
+      hasCancelWait?()=>setStatus(conflictCancelWaitText(0,folderOnly),false,'polite'):undefined
+     )
+     if(hasCancelWait&&gated===0)setStatus(conflictCancelWaitText(0,folderOnly),false,'polite')
+     return
+    }
+    forget();setSession('');lastOffset=0
+    notifyUploadSpaceChanged(owner?.id)
+   }
+   if(!alive(seq)||cancelling)return
+   if(choice==='skip'){
+    completeSkippedUI(skipReason)
+    return
+   }
+   conflict=choice
+   if(choice==='overwrite'){
+    overwriteTargeted=true
+   }else{
+    matchVersion=''
+    overwriteTargeted=false
+   }
+   return run({fromBatch,autoConflictApplied:true})
+  }
+  function openConflictDialog(
+   seq:number,
+   opts:{
+    canOverwrite:boolean
+    folderCollision:boolean
+    readOnlyTarget:boolean
+    fromBatchReplaceBlocked:boolean
+    cachedExisting:Entry|null
+    remainingInBatch:number
+   }
+  ):Promise<{action:'rename'|'overwrite'|'skip'|'aborted';applyAll:boolean}>{
+   return new Promise(resolveChoice=>{
+    if(!alive(seq)||document.querySelector('dialog[open]')){
+     resolveChoice({action:'aborted',applyAll:false})
+     return
+    }
+    closeActiveConfirmDlg()
+    const l=lang()
+    const dlgTitle=l==='en'
+     ?`"${file.name}" already exists`
+     :l==='ja'
+      ?`「${file.name}」はすでに存在します`
+      :`「${file.name}」已存在`
+    const locLineText=dirPrefix
+     ?(l==='en'?`File: ${baseName} · Destination: ${currentDestLabel}`:l==='ja'?`ファイル：${baseName} · 保存先：${currentDestLabel}`:`文件：${baseName} · 目标位置：${currentDestLabel}`)
+     :formatDestinationText(currentDestLabel)
+    const incomingSizeLabel=l==='en'?`Size: ${size(file.size)}`:l==='ja'?`サイズ：${size(file.size)}`:`大小：${size(file.size)}`
+    const incomingModLabel=l==='en'?`Modified: ${formatLocalModified(file.lastModified)}`:l==='ja'?`更新日時：${formatLocalModified(file.lastModified)}`:`修改时间：${formatLocalModified(file.lastModified)}`
+    const incomingCard=h(
+     'div',
+     'conflictSide',
+     h('strong','',t('待上传文件|Incoming file|アップロードするファイル')),
+     h('small','',incomingSizeLabel),
+     h('small','',incomingModLabel)
+    )
+    const existingTitleEl=h('strong','',t(opts.folderCollision?'目标位置已有文件夹|Existing folder|保存先の既存フォルダ':'目标位置已有文件|Existing file|保存先の既存ファイル'))
+    const existingSizeEl=h('small','')
+    const existingModEl=h('small','')
+    const renderExistingMeta=(entry:Entry|null,stateKind:'loaded'|'loading'|'unavailable')=>{
+     if(stateKind==='loading'){
+      existingSizeEl.textContent=t('正在读取已有项目大小与修改时间…|Loading existing item size and modified time…|既存項目のサイズと更新日時を読み込み中…')
+      existingModEl.textContent=''
+      existingModEl.hidden=true
+      return
+     }
+     if(stateKind==='unavailable'||!entry){
+      existingSizeEl.textContent=t('暂无法读取已有项目的大小与修改时间|Existing item size and modified time unavailable|既存項目のサイズと更新日時を取得できませんでした')
+      existingModEl.textContent=''
+      existingModEl.hidden=true
+      return
+     }
+     const isDir=entry.kind==='folder'
+     existingTitleEl.textContent=t(isDir?'目标位置已有文件夹|Existing folder|保存先の既存フォルダ':'目标位置已有文件|Existing file|保存先の既存ファイル')
+     existingSizeEl.textContent=isDir
+      ?(l==='en'?'Type: Folder':l==='ja'?'種類：フォルダ':'类型：文件夹')
+      :(l==='en'?`Size: ${size(entry.size)}`:l==='ja'?`サイズ：${size(entry.size)}`:`大小：${size(entry.size)}`)
+     existingModEl.textContent=l==='en'?`Modified: ${date(entry.updatedAt)}`:l==='ja'?`更新日時：${date(entry.updatedAt)}`:`修改时间：${date(entry.updatedAt)}`
+     existingModEl.hidden=false
+    }
+    const existingCard=h('div','conflictSide',existingTitleEl,existingSizeEl,existingModEl)
+    const compareBox=h('div','conflictCompare',incomingCard,existingCard)
+    const noteEl=h('small','muted wrap','')
+    const syncNote=(canOverwriteNow:boolean,isFolderNow:boolean,isReadOnlyNow:boolean)=>{
+     if(isFolderNow){
+      noteEl.textContent=opts.fromBatchReplaceBlocked
+       ?t('此项与目标位置的同名文件夹冲突，不能覆盖（先前选择的「全部覆盖」不适用于文件夹冲突），请选择「保留两者（自动改名）」或「跳过」。|This item conflicts with an existing folder and cannot be replaced ("Replace all" does not apply to folder conflicts). Choose "Keep both (auto-rename)" or "Skip".|保存先の同名フォルダと競合しているため上書きできません（先の「すべて上書き」はフォルダ競合には適用されません）。「両方残す（名前を自動で変更）」または「スキップ」を選択してください。')
+       :t('目标位置已存在同名文件夹，不能覆盖，可选择「保留两者（自动改名）」或「跳过」。|A folder with the same name already exists here and cannot be replaced. Choose "Keep both (auto-rename)" or "Skip".|保存先に同名のフォルダがすでに存在するため上書きできません。「両方残す（名前を自動で変更）」または「スキップ」を選択してください。')
+     }else if(isReadOnlyNow||!canOverwriteNow){
+      noteEl.textContent=t('当前目标位置或已有项目不可覆盖，可选择「保留两者（自动改名）」或「跳过」。|The existing item cannot be replaced here. Choose "Keep both (auto-rename)" or "Skip".|既存項目は上書きできません。「両方残す（名前を自動で変更）」または「スキップ」を選択してください。')
+     }else{
+      noteEl.textContent=opts.remainingInBatch>0
+       ?t('选择「覆盖（保留旧版本）」时，若提交前原文件已被他人修改，系统将自动另存为冲突副本以防数据丢失。关闭此窗口将跳过当前及本批未决定的同名冲突。|With "Replace (keeps old version)", if the existing file changes elsewhere before saving completes, a conflict copy is saved automatically so neither version is lost. Closing this dialog skips this and any remaining undecided conflicts in this batch.|「置き換える（以前のバージョンは残ります）」を選んだ場合、完了前に他で変更されていたときは競合コピーとして保存されます。このダイアログを閉じると本バッチの未決定の競合はスキップされます。')
+       :t('选择「覆盖（保留旧版本）」时，若提交前原文件已被他人修改，系统将自动另存为冲突副本以防数据丢失。关闭此窗口将跳过此文件。|With "Replace (keeps old version)", if the existing file changes elsewhere before saving completes, a conflict copy is saved automatically so neither version is lost. Closing this dialog skips this file.|「置き換える（以前のバージョンは残ります）」を選んだ場合、完了前に他で変更されていたときは競合コピーとして保存されます。このダイアログを閉じるとこのファイルはスキップされます。')
+     }
+    }
+    let canOverwriteNow=opts.canOverwrite
+    let folderNow=opts.folderCollision
+    syncNote(canOverwriteNow,folderNow,opts.readOnlyTarget)
+    let applyAllCheck:HTMLInputElement|null=null
+    let applyAllWrap:HTMLElement|null=null
+    if(opts.remainingInBatch>0){
+     applyAllCheck=h('input')
+     applyAllCheck.type='checkbox'
+     const applyText=l==='en'
+      ?`Apply to remaining conflicts in this batch (${opts.remainingInBatch} item(s) left; this batch only)`
+      :l==='ja'
+       ?`このバッチの残りの同名競合にも同じ処理を適用（残り ${opts.remainingInBatch} 件・今回のみ）`
+       :`对本批其余同名冲突都这样处理（本批剩余 ${opts.remainingInBatch} 项，仅作用于本批）`
+     applyAllWrap=h('label','check',h('span','',applyText),applyAllCheck)
+    }
+    let d:HTMLDialogElement
+    let settled=false
+    let chosen:{action:'rename'|'overwrite'|'skip';applyAll:boolean}|null=null
+    const pickChoice=(action:'rename'|'overwrite'|'skip')=>{
+     chosen={action,applyAll:Boolean(applyAllCheck?.checked)}
+     if(d.open)d.close()
+    }
+    const keepBothBtn=btn('保留两者（自动改名）|Keep both (auto-rename)|両方残す（名前を自動で変更）',()=>pickChoice('rename'),'primary')
+    const replaceBtn=canOverwriteNow
+     ?btn('覆盖（保留旧版本）|Replace (keeps old version)|置き換える（以前のバージョンは残ります）',()=>{if(canOverwriteNow)pickChoice('overwrite')},'outline')
+     :null
+    const skipBtn=btn('跳过|Skip|スキップ',()=>pickChoice('skip'),'outline')
+    const actionNodes:HTMLElement[]=[keepBothBtn]
+    if(replaceBtn)actionNodes.push(replaceBtn)
+    actionNodes.push(skipBtn)
+    const actionsRow=row(...actionNodes)
+    actionsRow.classList.add('conflictActions')
+    d=modal(
+     '同名文件处理|Name conflict|同名ファイルの処理',
+     h('small','muted wrap',locLineText),
+     compareBox,
+     noteEl,
+     applyAllWrap,
+     actionsRow
+    )
+    const dlgHeading=d.querySelector('h2')
+    if(dlgHeading)dlgHeading.textContent=dlgTitle
+    activeConfirmDlg=d
+    keepBothBtn.focus({preventScroll:true})
+    const metaCtrl=new AbortController()
+    if(opts.cachedExisting){
+     renderExistingMeta(opts.cachedExisting,'loaded')
+    }else if(conflictId){
+     renderExistingMeta(null,'loading')
+     void api<Entry>(filePath(conflictId),'GET',undefined,metaCtrl.signal).then(entry=>{
+      if(!d.open||!alive(seq))return
+      renderExistingMeta(entry,'loaded')
+      if(entry.kind==='folder'||entry.permission==='read'){
+       if(entry.kind==='folder'){conflictKind='folder';folderNow=true}
+       canOverwriteNow=false
+       if(replaceBtn){
+        const focusedReplace=document.activeElement===replaceBtn
+        replaceBtn.disabled=true
+        replaceBtn.hidden=true
+        if(focusedReplace)keepBothBtn.focus({preventScroll:true})
+       }
+       syncNote(false,folderNow,entry.permission==='read')
+      }
+     }).catch(()=>{
+      if(!d.open||!alive(seq))return
+      renderExistingMeta(null,'unavailable')
+     })
+    }else{
+     renderExistingMeta(null,'unavailable')
+    }
+    d.addEventListener('close',()=>{
+     metaCtrl.abort()
+     if(activeConfirmDlg===d)activeConfirmDlg=null
+     if(settled)return
+     settled=true
+     if(!alive(seq)){
+      resolveChoice({action:'aborted',applyAll:false})
+      return
+     }
+     if(chosen){
+      resolveChoice(chosen)
+      return
+     }
+     resolveChoice({action:'skip',applyAll:opts.remainingInBatch>0})
+    },{once:true})
+   })
+  }
+  async function handleFileNameConflict(
+   seq:number,
+   fromBatch:boolean,
+   autoConflictApplied:boolean,
+   cachedExisting:Entry|null,
+   readOnlyTarget:boolean,
+   err?:unknown
+  ):Promise<void>{
+   if(!alive(seq))return
+   const folderCollision=conflictKind==='folder'
+   const canOverwrite=!folderCollision&&!readOnlyTarget
+   if(fromBatch&&!autoConflictApplied&&batchConflictPolicy){
+    if(batchConflictPolicy==='skip'){
+     await resolveConflictChoice(seq,'skip',fromBatch,folderCollision?'folder_conflict':'file_conflict')
+     return
+    }
+    if(batchConflictPolicy==='rename'){
+     await resolveConflictChoice(seq,'rename',fromBatch)
+     return
+    }
+    if(batchConflictPolicy==='overwrite'&&canOverwrite){
+     await resolveConflictChoice(seq,'overwrite',fromBatch)
+     return
+    }
+   }
+   const conflictErr=err??new ApiError(409,{code:'conflict',conflictKind,conflictId})
+   const conflictInfo=describeUploadError(conflictErr,!!session,false,0)
+   setStatus('! '+conflictInfo.text,true,'assertive')
+   setTaskRowState(line,'error')
+   renderRecoveryActions(seq,{kind:'conflict'},conflictErr,false,undefined,undefined,{canOverwrite})
+   if(!alive(seq)||document.querySelector('dialog[open]')||Date.now()<retryNotBefore)return
+   const choice=await openConflictDialog(seq,{
+    canOverwrite,
+    folderCollision,
+    readOnlyTarget,
+    fromBatchReplaceBlocked:fromBatch&&batchConflictPolicy==='overwrite'&&!canOverwrite,
+    cachedExisting,
+    remainingInBatch:fromBatch?remainingQueuedCount():0
+   })
+   if(!alive(seq)||choice.action==='aborted')return
+   const finalFolderCollision=conflictKind==='folder'
+   const finalCanOverwrite=!finalFolderCollision&&!readOnlyTarget
+   if(choice.applyAll&&fromBatch){
+    if(choice.action==='rename'||choice.action==='skip'||(choice.action==='overwrite'&&finalCanOverwrite)){
+     batchConflictPolicy=choice.action
+    }
+   }
+   await resolveConflictChoice(seq,choice.action,fromBatch,finalFolderCollision?'folder_conflict':'file_conflict')
+  }
+
   function renderRecoveryActions(
    seq:number,
-   info:{kind:'expired'|'auth'|'capacity'|'conflict'|'transient'|'uncertain'|'other'},
+   info:{kind:'expired'|'auth'|'capacity'|'conflict'|'folder_conflict'|'transient'|'uncertain'|'other'},
    err:unknown,
    isSessionReceiptCheck=false,
    onWaitTick?:(remSec:number)=>void,
-   onWaitReady?:()=>void
+   onWaitReady?:()=>void,
+   opts?:{canOverwrite?:boolean}
   ):number{
    clearWaitTimer()
    const actions:HTMLElement[]=[]
@@ -2088,81 +2581,24 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     },'primary'))
    }
    const conflictBtns:HTMLButtonElement[]=[]
+   let skipBtn:HTMLButtonElement|null=null
    if(info.kind==='conflict'&&!(err instanceof ApiError&&err.status===401)){
-    const choices:Array<[string,string]>=conflictKind==='folder'
-     ?[['rename','保留两份|Keep both|両方残す']]
-     :[['rename','保留两份|Keep both|両方残す'],['overwrite','覆盖|Replace|上書き']]
-    for(const [k,s] of choices){
-     conflictBtns.push(taskBtn(s,async()=>{
-      if(!alive(seq)||running||cancelling||cancelPending||resolving||Date.now()<retryNotBefore)return
-      const oldId=uploadId()
-      if(oldId&&pendingCancels.has(oldId)){toast(t(cancellingBusyText));return}
-      if(session){
-       resolving=true;waitingOnline=false;clearWaitTimer();setOpsDisabled(true)
-       setTaskRowState(line,'cancelling')
-       const delWork=deleteOrVerifyUpload(session,isTus,file.size)
-       resolveDelete=delWork
-       if(oldId)pendingCancels.set(oldId,delWork)
-       let res:CancelUploadResult
-       try{res=await delWork}
-       finally{
-        resolving=false
-        if(resolveDelete===delWork)resolveDelete=null
-        if(oldId&&pendingCancels.get(oldId)===delWork)pendingCancels.delete(oldId)
-       }
-       if(!alive(seq)||cancelling)return
-       if(res.outcome==='completed'){
-        cancelled=false;forget();setSession('');lastOffset=0
-        completeTaskUI({
-         fileId:res.fileId||'',
-         fileName:res.fileName||'',
-         parentId:res.parentId!==undefined?res.parentId:targetParentId,
-         conflictCopy:Boolean(res.conflictCopy),
-         conflictCopyName:res.conflictCopyName||'',
-         recovered:true
-        },true)
-        return
-       }
-       if(res.outcome==='unconfirmed'){
-        const rSeq=++runSeq
-        if(typeof res.offset==='number'){
-         lastOffset=res.offset
-         if(file.size>0){
-          const ratio=Math.max(0,Math.min(1,res.offset/file.size))
-          bar.value=ratio
-          bar.setAttribute('aria-valuetext',`${Math.floor(ratio*100)}%`)
-         }
-        }
-        retryNotBefore=0
-        noteRetryAfter(res.error)
-        const waitSec=currentRetryWaitSec()
-        const hasCancelWait=waitSec>0&&!(res.error instanceof ApiError&&(res.error.status===401||res.error.status===403||isNonTransient503(res.error)||res.error.status===409))&&!(res.error instanceof TypeError)
-        const folderOnly=conflictKind==='folder'
-        waitingOnline=isTransientRetryHint(res.error)
-        sawOffline=isOffline()||res.error instanceof TypeError
-        setStatus('! '+(hasCancelWait?conflictCancelWaitText(waitSec,folderOnly):res.message),true)
-        setTaskRowState(line,'error')
-        const gated=renderRecoveryActions(
-         rSeq,
-         {kind:'conflict'},
-         res.error,
-         false,
-         hasCancelWait?s=>setStatus('! '+conflictCancelWaitText(s,folderOnly),true,'off'):undefined,
-         hasCancelWait?()=>setStatus(conflictCancelWaitText(0,folderOnly),false,'polite'):undefined
-        )
-        if(hasCancelWait&&gated===0)setStatus(conflictCancelWaitText(0,folderOnly),false,'polite')
-        return
-       }
-       forget();setSession('');lastOffset=0
-       notifyUploadSpaceChanged(owner?.id)
-      }
-      if(!alive(seq)||cancelling)return
-      conflict=k
-      if(k!=='overwrite')matchVersion=''
-      return run()
-     }))
+    const allowOverwrite=opts?.canOverwrite!==undefined?opts.canOverwrite:conflictKind!=='folder'
+    const choices:Array<['rename'|'overwrite',string,string]>=allowOverwrite
+     ?[
+       ['rename','保留两者（自动改名）|Keep both (auto-rename)|両方残す（名前を自動で変更）','primary'],
+       ['overwrite','覆盖（保留旧版本）|Replace (keeps old version)|置き換える（以前のバージョンは残ります）','outline']
+      ]
+     :[['rename','保留两者（自动改名）|Keep both (auto-rename)|両方残す（名前を自動で変更）','primary']]
+    for(const [k,s,cls] of choices){
+     conflictBtns.push(taskBtn(s,()=>resolveConflictChoice(seq,k,false),cls))
     }
+    skipBtn=taskBtn('跳过|Skip|スキップ',()=>resolveConflictChoice(seq,'skip',false,conflictKind==='folder'?'folder_conflict':'file_conflict'),'outline')
+   }else if(info.kind==='folder_conflict'&&!(err instanceof ApiError&&err.status===401)){
+    skipBtn=taskBtn('跳过|Skip|スキップ',()=>resolveConflictChoice(seq,'skip',false,'folder_create'),'outline')
    }
+   if(conflictBtns.length)actions.push(...conflictBtns)
+   if(skipBtn)actions.push(skipBtn)
    if(!(err instanceof ApiError&&err.status===401)){
     const retryLabel=isSessionReceiptCheck
      ?'核实并继续|Verify & continue|確認して続行'
@@ -2177,7 +2613,8 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
      }
      setOpsDisabled(true)
      return run()
-    },info.kind==='uncertain'?'outline':'')
+    },(info.kind==='uncertain'||info.kind==='conflict')?'outline':'')
+    const gatedExtras=session&&skipBtn?[...conflictBtns,skipBtn]:conflictBtns
     gatedSec=gateRetryButton(retryBtn,seq,()=>{
      if(onWaitReady){
       onWaitReady()
@@ -2189,10 +2626,9 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
      }
      if(info.kind!=='transient')return
      setStatus(waitElapsedText(isSessionReceiptCheck),false,'polite',isSessionReceiptCheck)
-    },onWaitTick,conflictBtns)
+    },onWaitTick,gatedExtras)
     actions.push(retryBtn)
    }
-   if(conflictBtns.length)actions.push(...conflictBtns)
    if(info.kind==='uncertain'&&!session){
     const dismissBtn=taskBtn('关闭记录|Dismiss|閉じる',()=>cancelTask(false),'outline')
     dismissBtn.title=t('仅关闭此队列记录，不会删除服务端可能已保存的文件。|Closes this queue entry only; does not delete any file already saved on the server.|このキュー表示のみを閉じます（サーバーに保存済みのファイルは削除されません）。')
@@ -2221,7 +2657,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   function cancelTask(silent=false):Promise<CancelUploadResult>{
    if(cancelPromise)return cancelPromise
    if(completedDone)return Promise.resolve({outcome:'completed',message:t(completedToastText)})
-   if(cancelled)return Promise.resolve({outcome:'cancelled',message:''})
+   if(skippedDone||cancelled)return Promise.resolve({outcome:'cancelled',message:''})
    if(!silent&&directInFlight&&!session){
     const uSeq=++runSeq
     abortPageShowProbe()
@@ -2333,7 +2769,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   }
 
   const notifyNetworkRestored=(fromOnline:boolean)=>{
-   if(cancelled||cancelling||resolving||!line.isConnected)return
+   if(completedDone||skippedDone||cancelled||cancelling||resolving||!line.isConnected)return
    if(isOffline()){
     sawOffline=true
     onlinePrompted=false
@@ -2381,7 +2817,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   }
 
   const reconcileInterruptedOnRestore=()=>{
-   if((!interruptedByPageHide&&!sessionUncertain)||!session||cancelled||cancelling||paused||cancelPending||resolving||running||!line.isConnected||pageShowProbing||isOffline()||Date.now()<retryNotBefore)return
+   if((!interruptedByPageHide&&!sessionUncertain)||!session||completedDone||skippedDone||cancelled||cancelling||paused||cancelPending||resolving||running||!line.isConnected||pageShowProbing||isOffline()||Date.now()<retryNotBefore)return
    const probeSeq=runSeq
    const probeSession=session
    const probeTus=isTus
@@ -2478,7 +2914,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    cancel:cancelTask,
    onOnline:()=>{notifyNetworkRestored(true);reconcileInterruptedOnRestore()},
    onOffline:()=>{
-    if(cancelled||!line.isConnected)return
+    if(completedDone||skippedDone||cancelled||!line.isConnected)return
     sawOffline=true
     onlinePrompted=false
     if(cancelPending)cancelWaitingOnline=true
@@ -2488,7 +2924,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    onForeground:()=>{notifyNetworkRestored(false);reconcileInterruptedOnRestore()},
    onPageShow:()=>{notifyNetworkRestored(false);reconcileInterruptedOnRestore()},
    onStorageChange:()=>{
-    if(!paused||sessionUncertain||!session||running||cancelling||cancelPending||resolving||completedDone||cancelled||!line.isConnected||epoch!==queueEpoch||state.user!==owner)return
+    if(!paused||sessionUncertain||!session||running||cancelling||cancelPending||resolving||completedDone||skippedDone||cancelled||!line.isConnected||epoch!==queueEpoch||state.user!==owner)return
     const remSec=currentRetryWaitSec()
     const nextText=formatPausedStatus()
     setStatus(remSec>0?nextText+' · '+pausedWaitSuffix(remSec):nextText,false,'off')
@@ -2496,7 +2932,11 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    onPageHide:()=>{
     batchInterrupted=true
     abortPageShowProbe()
-    if(cancelled||cancelling||paused||cancelPending||resolving||!line.isConnected)return
+    if(activeConfirmDlg?.open){
+     runSeq++
+     closeActiveConfirmDlg()
+    }
+    if(completedDone||skippedDone||cancelled||cancelling||paused||cancelPending||resolving||!line.isConnected)return
     if(!running&&started){
      if(waitingOnline&&session)interruptedByPageHide=true
      return
@@ -2538,7 +2978,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    state:()=>((line.dataset.taskState||'queued') as TaskRowState),
    label:currentLabel,
    abandonCancelAndResume:()=>{
-    if(!cancelPending||cancelling||running||completedDone||cancelled||!line.isConnected||epoch!==queueEpoch||state.user!==owner)return
+    if(!cancelPending||cancelling||running||completedDone||skippedDone||cancelled||!line.isConnected||epoch!==queueEpoch||state.user!==owner)return
     const uid=uploadId()
     cancelPending=false;cancelWaitingOnline=false;paused=true
     if(uid){
@@ -2562,7 +3002,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     replaceOps(resumeBtn,makeCancelBtn())
    },
    verifyWithServer:async(sig?:AbortSignal):Promise<'completed'|'active'|'gone'|'unconfirmed'|'skipped'>=>{
-    if(completedDone||cancelled||running||cancelling||resolving||!session||!line.isConnected||epoch!==queueEpoch||state.user!==owner)return 'skipped'
+    if(completedDone||skippedDone||cancelled||running||cancelling||resolving||!session||!line.isConnected||epoch!==queueEpoch||state.user!==owner)return 'skipped'
     const vSeq=runSeq
     const vSession=session
     const vTus=isTus
@@ -2625,8 +3065,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   const makeCancelBtn=()=>taskBtn('取消|Cancel|キャンセル',()=>cancelTask(false))
   replaceOps(makeCancelBtn())
 
-  async function run(){
-   if(completedDone||running||cancelling||cancelPending||resolving||cancelled||epoch!==queueEpoch||state.user!==owner||!line.isConnected||Date.now()<retryNotBefore)return
+  async function run(opts?:{fromBatch?:boolean;autoConflictApplied?:boolean}){
+   const fromBatch=Boolean(opts?.fromBatch)
+   const autoConflictApplied=Boolean(opts?.autoConflictApplied)
+   if(completedDone||skippedDone||running||cancelling||cancelPending||resolving||cancelled||epoch!==queueEpoch||state.user!==owner||!line.isConnected||Date.now()<retryNotBefore)return
    started=true
    interruptedByPageHide=false
    abortPageShowProbe()
@@ -2730,9 +3172,39 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    let directSent=false
    let sessionRequested=false
    try{
-    const parentId=await resolve(file)
+    const parentId=await resolve(file,fromBatch)
     if(!alive(seq))return
     targetParentId=parentId
+    if(fromBatch&&!conflict&&!session&&!resumeId&&batchConflictPolicy){
+     if(batchConflictPolicy==='rename'){
+      conflict='rename';matchVersion='';overwriteTargeted=false
+     }else if(batchConflictPolicy==='skip'){
+      const existing=await lookupExistingInFolder(parentId,file.name,signal)
+      if(!alive(seq))return
+      if(existing){
+       running=false;controller=null;retryNotBefore=0
+       clearWaitTimer();clearBackoffWaiter()
+       completeSkippedUI(existing.kind==='folder'?'folder_conflict':'file_conflict')
+       return
+      }
+     }else if(batchConflictPolicy==='overwrite'){
+      const existing=await lookupExistingInFolder(parentId,file.name,signal)
+      if(!alive(seq))return
+      if(existing){
+       conflictId=existing.id
+       conflictKind=existing.kind
+       if(existing.kind==='folder'||existing.permission==='read'){
+        running=false;controller=null;retryNotBefore=0;matchVersion='';overwriteTargeted=false
+        clearWaitTimer();clearBackoffWaiter()
+        await handleFileNameConflict(seq,fromBatch,true,existing,existing.permission==='read')
+        return
+       }
+       conflict='overwrite'
+       matchVersion=typeof existing.versionId==='string'?existing.versionId:''
+       overwriteTargeted=true
+      }
+     }
+    }
     let savedFileId=''
     let savedFileName=''
     let savedParentId:string|undefined=parentId
@@ -2774,7 +3246,9 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
      }
      if(!alive(seq)){
       if(uploaded?.id&&state.user===owner&&epoch===queueEpoch){
-       notifyUploadFilesAndSpaceChanged(owner?.id,typeof uploaded.parentId==='string'?uploaded.parentId:parentId)
+       const doneParent=typeof uploaded.parentId==='string'?uploaded.parentId:parentId
+       invalidateFolderCache(doneParent)
+       notifyUploadFilesAndSpaceChanged(owner?.id,doneParent)
       }
       return
      }
@@ -2829,6 +3303,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
        }
        if(createdId&&state.user===owner&&epoch===queueEpoch){
         if(createdOffset===file.size&&createdFileId){
+         invalidateFolderCache(parentId)
          notifyUploadFilesAndSpaceChanged(owner?.id,parentId)
         }else{
          saveStamp(createdId,file,true)
@@ -2947,6 +3422,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
        if(!alive(seq))return
        noteRetryAfter(err)
        if(err instanceof ApiError&&err.status===409){
+        if((typeof err.data?.conflictKind==='string'&&err.data.conflictKind)||(typeof err.data?.conflictId==='string'&&err.data.conflictId)){
+         setMaybeCompleted(false)
+         throw err
+        }
         const synced=await alignOffset(seq,signal)
         if(!alive(seq))return
         if(synced.completed){
@@ -3059,7 +3538,8 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
       }catch(compErr){
        if(!alive(seq))return
        noteRetryAfter(compErr)
-       const canProbeReceipt=(isUncertainOutcome(compErr)||(compErr instanceof ApiError&&compErr.status===409))&&!isOffline()&&Date.now()>=retryNotBefore
+       const isDefiniteNameConflict=compErr instanceof ApiError&&compErr.status===409&&((typeof compErr.data?.conflictKind==='string'&&compErr.data.conflictKind!=='' )||(typeof compErr.data?.conflictId==='string'&&compErr.data.conflictId!==''))
+       const canProbeReceipt=!isDefiniteNameConflict&&(isUncertainOutcome(compErr)||(compErr instanceof ApiError&&compErr.status===409))&&!isOffline()&&Date.now()>=retryNotBefore
        if(canProbeReceipt){
         try{
          setStatus('↻ '+t('正在核对服务端完成回执…|Checking server completion receipt…|サーバーの完了レシートを確認中…'))
@@ -3106,8 +3586,23 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     if(e instanceof ApiError&&e.status===409){
      const cv=typeof e.data?.conflictVersionId==='string'?e.data.conflictVersionId:''
      const ck=typeof e.data?.conflictKind==='string'?e.data.conflictKind:''
+     const cid=typeof e.data?.conflictId==='string'?e.data.conflictId:''
+     if(ck||cid||!session){
+      matchVersion=cv
+      conflictKind=ck
+      conflictId=cid
+      directUncertain=false
+      directUncertainNeedsRefresh=false
+      waitingOnline=false
+      onlinePrompted=false
+      sawOffline=false
+      sessionUncertain=false
+      await handleFileNameConflict(seq,fromBatch,autoConflictApplied,null,false,e)
+      return
+     }
      if(cv)matchVersion=cv
      if(ck)conflictKind=ck
+     if(cid)conflictId=cid
     }
     if(e instanceof ApiError&&e.status===410){
      const hadSess=!!session
@@ -3164,28 +3659,39 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   }
   return {
    run,
-   getOutcome:():TaskRowState|'cancelled'|''=>{
-    if(completedDone)return 'done'
-    if(cancelled)return 'cancelled'
-    if(cancelPending)return 'cancel_pending'
-    if(cancelling)return 'cancelling'
-    if(directUncertain||sessionUncertain)return 'uncertain'
-    if(paused)return 'paused'
-    if(running)return (line.dataset.taskState==='waiting'?'waiting':'uploading')
-    return (line.isConnected?(line.dataset.taskState||''):'') as TaskRowState|''
-   }
+   getOutcome:():{state:TaskRowState|'cancelled'|'';renamed:boolean;conflictCopy:boolean;overwritten:boolean}=>{
+    let st:TaskRowState|'cancelled'|''
+    if(completedDone)st='done'
+    else if(skippedDone)st='skipped'
+    else if(cancelled)st='cancelled'
+    else if(cancelPending)st='cancel_pending'
+    else if(cancelling)st='cancelling'
+    else if(directUncertain||sessionUncertain)st='uncertain'
+    else if(paused)st='paused'
+    else if(running)st=(line.dataset.taskState==='waiting'?'waiting':'uploading')
+    else st=(line.isConnected?(line.dataset.taskState||''):'') as TaskRowState|''
+    return {state:st,renamed:completedRenamed,conflictCopy:completedConflictCopy,overwritten:completedOverwritten}
+   },
+   isQueued:()=>!started&&!completedDone&&!skippedDone&&!cancelled&&!cancelling&&line.isConnected&&line.dataset.taskState==='queued'
   }
  })
  void (async()=>{
   for(const item of queue){
    if(batchInterrupted||epoch!==queueEpoch||state.user!==owner)break
-   await item.run()
+   await item.run({fromBatch:true})
   }
   if(batch.length<=1||batchInterrupted||epoch!==queueEpoch||state.user!==owner)return
-  let doneCnt=0,uncertainCnt=0,errCnt=0,pausedCnt=0,waitingCnt=0,cancelPendingCnt=0,cancelledCnt=0,cancellingCnt=0,activeCnt=0
+  let doneCnt=0,renamedCnt=0,conflictCopyCnt=0,overwrittenCnt=0,skippedCnt=0,uncertainCnt=0,errCnt=0,pausedCnt=0,waitingCnt=0,cancelPendingCnt=0,cancelledCnt=0,cancellingCnt=0,activeCnt=0
   for(const item of queue){
-   const st=item.getOutcome()
-   if(st==='done')doneCnt++
+   const out=item.getOutcome()
+   const st=out.state
+   if(st==='done'){
+    doneCnt++
+    if(out.renamed)renamedCnt++
+    if(out.conflictCopy)conflictCopyCnt++
+    if(out.overwritten)overwrittenCnt++
+   }
+   else if(st==='skipped')skippedCnt++
    else if(st==='uncertain')uncertainCnt++
    else if(st==='error')errCnt++
    else if(st==='waiting')waitingCnt++
@@ -3196,10 +3702,23 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    else if(st==='uploading'||st==='queued')activeCnt++
   }
   const l=lang()
+  const buildDoneDetail=()=>{
+   const subs:string[]=[]
+   if(renamedCnt>0)subs.push(l==='en'?`${renamedCnt} auto-renamed`:l==='ja'?`自動改名 ${renamedCnt} 件`:`自动改名 ${renamedCnt} 项`)
+   if(overwrittenCnt>0)subs.push(l==='en'?`${overwrittenCnt} replaced`:l==='ja'?`上書き ${overwrittenCnt} 件`:`覆盖更新 ${overwrittenCnt} 项`)
+   if(conflictCopyCnt>0)subs.push(l==='en'?`${conflictCopyCnt} conflict copy`:l==='ja'?`競合コピー ${conflictCopyCnt} 件`:`冲突副本 ${conflictCopyCnt} 项`)
+   return subs.join(l==='en'?', ':'、')
+  }
   const buildParts=()=>{
    const parts:string[]=[]
    if(doneCnt>0){
-    parts.push(l==='en'?`${doneCnt} confirmed`:l==='ja'?`保存確認 ${doneCnt} 件`:`已确认成功 ${doneCnt} 项`)
+    const detail=buildDoneDetail()
+    if(l==='en')parts.push(detail?`${doneCnt} confirmed (${detail})`:`${doneCnt} confirmed`)
+    else if(l==='ja')parts.push(detail?`保存確認 ${doneCnt} 件（うち${detail}）`:`保存確認 ${doneCnt} 件`)
+    else parts.push(detail?`已确认成功 ${doneCnt} 项（其中${detail}）`:`已确认成功 ${doneCnt} 项`)
+   }
+   if(skippedCnt>0){
+    parts.push(l==='en'?`${skippedCnt} skipped`:l==='ja'?`スキップ ${skippedCnt} 件`:`已跳过 ${skippedCnt} 项`)
    }
    if(uncertainCnt>0){
     parts.push(l==='en'?`${uncertainCnt} unknown (check folder before uploading again)`:l==='ja'?`結果不明 ${uncertainCnt} 件（再送信前に保存先を確認）`:`结果未知 ${uncertainCnt} 项（请先核实目标目录，勿盲目重传）`)
@@ -3229,16 +3748,23 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   }
   if(uncertainCnt>0||errCnt>0||cancelPendingCnt>0){
    const head=l==='en'?'Batch upload finished: ':l==='ja'?'一括アップロード結果：':'本批上传结束：'
-   toast(head+buildParts().join(l==='en'?', ':'，')+(l==='en'?'.':'。'),true)
-  }else if(doneCnt===batch.length&&waitingCnt===0&&pausedCnt===0&&cancelledCnt===0&&cancellingCnt===0&&activeCnt===0){
+   toast(head+buildParts().join(l==='en'?', ':l==='ja'?'、':'，')+(l==='en'?'.':'。'),true)
+  }else if(doneCnt===batch.length&&skippedCnt===0&&waitingCnt===0&&pausedCnt===0&&cancelledCnt===0&&cancellingCnt===0&&activeCnt===0){
+   const detail=buildDoneDetail()
    toast(l==='en'
-    ?`Batch upload complete: ${doneCnt} item(s) confirmed saved.`
+    ?(detail?`Batch upload complete: ${doneCnt} item(s) confirmed saved (${detail}).`:`Batch upload complete: ${doneCnt} item(s) confirmed saved.`)
     :l==='ja'
-     ?`一括アップロード完了：${doneCnt} 件の保存を確認しました。`
-     :`本批上传已完成，已确认保存 ${doneCnt} 项。`)
-  }else if(activeCnt===0&&(doneCnt>0||pausedCnt>0||waitingCnt>0)){
+     ?(detail?`一括アップロード完了：${doneCnt} 件の保存を確認しました（うち${detail}）。`:`一括アップロード完了：${doneCnt} 件の保存を確認しました。`)
+     :(detail?`本批上传已完成，已确认保存 ${doneCnt} 项（其中${detail}）。`:`本批上传已完成，已确认保存 ${doneCnt} 项。`))
+  }else if(activeCnt===0&&doneCnt===0&&skippedCnt===batch.length){
+   toast(l==='en'
+    ?`Batch upload finished: skipped all ${skippedCnt} item(s) (same-name items already exist; nothing uploaded).`
+    :l==='ja'
+     ?`一括アップロード終了：全 ${skippedCnt} 件をスキップしました（保存先に同名項目が存在するため未アップロード）。`
+     :`本批上传结束：已跳过全部 ${skippedCnt} 项（目标位置已有同名项目，未上传）。`)
+  }else if(activeCnt===0&&(doneCnt>0||skippedCnt>0||pausedCnt>0||waitingCnt>0)){
    const head=l==='en'?'Batch upload ended (not all completed): ':l==='ja'?'一括アップロード終了（全件完了していません）：':'本批上传结束（未全部完成）：'
-   toast(head+buildParts().join(l==='en'?', ':'，')+(l==='en'?'.':'。'))
+   toast(head+buildParts().join(l==='en'?', ':l==='ja'?'、':'，')+(l==='en'?'.':'。'))
   }
  })()
 }

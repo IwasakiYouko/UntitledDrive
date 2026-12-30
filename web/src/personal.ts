@@ -2038,6 +2038,7 @@ function uploadsView(user:User,signal?:AbortSignal){
     if(st==='cancel_pending')return t('当前队列待确认取消|Cancel pending in queue|キューで中止未確認')
     if(st==='cancelling')return t('当前队列取消中|Cancelling in queue|キューで中止中')
     if(st==='error')return t('当前队列已出错|Failed in queue|キューでエラー')
+    if(st==='skipped')return t('当前队列已跳过|Skipped in queue|キューでスキップ済み')
     return t('当前队列排队中|Queued in queue|キューで待機中')
    }
    const cards=items.map((r,idx)=>{
