@@ -382,11 +382,12 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   unreadCtrl=ctrl
   const nSeq=nextNotifSyncSeq()
   try{
-   const r=await api('/notifications?limit=1','GET',undefined,ctrl.signal)
+   const r:unknown=await api('/notifications?limit=1','GET',undefined,ctrl.signal)
    if(signal.aborted||ctrl.signal.aborted||state.user?.id!==uid||myGen!==unreadReqGen)return
-   if(typeof r.unread==='number'&&canApplyNotifSync(uid,nSeq)){
+   const unreadVal=r&&typeof r==='object'&&!Array.isArray(r)?(r as Data).unread:undefined
+   if(typeof unreadVal==='number'&&Number.isSafeInteger(unreadVal)&&unreadVal>=0&&canApplyNotifSync(uid,nSeq)){
     markNotifSyncApplied(uid,nSeq)
-    setUnread(r.unread)
+    setUnread(unreadVal)
    }
   }catch{}finally{
    if(unreadCtrl===ctrl)unreadCtrl=null

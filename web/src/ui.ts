@@ -1450,9 +1450,10 @@ function createNotificationSync(){
  }
  const dispatchRefresh=(uid:string,source:'sse'|'tab'|'poll',unread?:number)=>{
   if(!uid||uid!==activeUid||state.user?.id!==uid)return
-  if(typeof unread==='number'&&Number.isFinite(unread)){
+  if(typeof unread==='number'&&Number.isSafeInteger(unread)&&unread>=0){
    notifyUnreadChanged(uid,unread,{refreshList:true,source})
   }else{
+   markNotifSyncApplied(uid,nextNotifSyncSeq())
    window.dispatchEvent(new CustomEvent('notificationschanged',{detail:{uid,sync:true,refreshList:true,source}}))
   }
  }
@@ -1603,12 +1604,15 @@ function createNotificationSync(){
   try{
    const r=await api('/notifications?limit=1','GET',undefined,ctrl.signal)
    if(myGen!==syncGen||ctrl.signal.aborted||expectedUid!==activeUid||state.user?.id!==expectedUid)return false
-   const items:Data[]=Array.isArray(r.items)?r.items:[]
+   if(!canApplyNotifSync(expectedUid,nSeq))return true
+   const items:Data[]=Array.isArray(r?.items)?r.items:[]
    const topId=items[0]?.id?String(items[0].id):''
-   const changed=Boolean(topId&&topId!==lastKnownId)
-   if(topId&&/^\d+$/.test(topId))lastKnownId=topId
-   if(typeof r.unread==='number'){
-    if(refreshList||changed)notifyUnreadChanged(expectedUid,r.unread,{refreshList:true,seq:nSeq,source:'poll'})
+   const changed=Boolean(isCursorId(topId)&&cursorGreater(topId,lastKnownId))
+   if(changed)lastKnownId=topId
+   if(typeof r?.unread==='number'&&Number.isSafeInteger(r.unread)&&r.unread>=0){
+    const prevKnown=typeof state.user?.unreadNotifications==='number'?state.user.unreadNotifications:-1
+    const unreadChanged=prevKnown>=0&&r.unread!==prevKnown
+    if(refreshList||changed||unreadChanged)notifyUnreadChanged(expectedUid,r.unread,{refreshList:true,seq:nSeq,source:'poll'})
     else notifyUnreadChanged(expectedUid,r.unread,{seq:nSeq,source:'poll'})
    }
    return true
@@ -1814,9 +1818,9 @@ function createNotificationSync(){
    }
    const wasDisconn=wasDisconnected
    const prevId=lastKnownId
-   const nextId=typeof d.latestId==='string'&&/^\d+$/.test(d.latestId)&&d.latestId!=='0'?d.latestId:''
-   if(nextId)lastKnownId=nextId
-   const needCatchUp=wasDisconn||d.missed===true||Boolean(prevId&&nextId&&nextId!==prevId)
+   const nextId=isCursorId(d.latestId)?d.latestId:''
+   if(nextId&&cursorGreater(nextId,lastKnownId))lastKnownId=nextId
+   const needCatchUp=wasDisconn||d.missed===true||Boolean(prevId&&nextId&&cursorGreater(nextId,prevId))
    const prevChangeId=lastChangeId
    const hadChangeBaseline=changeCursorReady
    const nextChangeId=isCursorId(d.latestChangeId)?d.latestChangeId:''
@@ -1834,8 +1838,10 @@ function createNotificationSync(){
    failCount=0
    stopPolling()
    setMode('sse')
-   if(typeof d.unread==='number'){
-    notifyUnreadChanged(myUid,d.unread,{refreshList:needCatchUp,source:'sse'})
+   if(typeof d.unread==='number'&&Number.isSafeInteger(d.unread)&&d.unread>=0){
+    const prevKnown=typeof state.user?.unreadNotifications==='number'?state.user.unreadNotifications:-1
+    const unreadChanged=prevKnown>=0&&d.unread!==prevKnown
+    notifyUnreadChanged(myUid,d.unread,{refreshList:needCatchUp||unreadChanged,source:'sse'})
    }else if(needCatchUp){
     dispatchRefresh(myUid,'sse')
    }
@@ -1866,13 +1872,14 @@ function createNotificationSync(){
     void verifyAuthAndSession(myUid,myRole)
     return
    }
-   if(typeof d.latestId==='string'&&/^\d+$/.test(d.latestId)&&d.latestId!=='0'){
+   if(isCursorId(d.latestId)&&cursorGreater(d.latestId,lastKnownId)){
     lastKnownId=d.latestId
    }
-   if(d.reason==='read'&&typeof d.unread==='number'){
+   if(d.reason==='read'&&typeof d.unread==='number'&&Number.isSafeInteger(d.unread)&&d.unread>=0){
     notifyUnreadChanged(myUid,d.unread,{type:'read_sync',refreshList:true,source:'sse'})
     return
    }
+   markNotifSyncApplied(myUid,nextNotifSyncSeq())
    scheduleCoalescedRefresh(myUid,'sse')
   })
   stream.addEventListener('files',ev=>{
@@ -1927,7 +1934,7 @@ function createNotificationSync(){
    void verifyAuthAndSession(activeUid,activeRole)
    return
   }
-  if((msg.type==='read'||msg.type==='read_all')&&typeof msg.unread==='number'){
+  if((msg.type==='read'||msg.type==='read_all')&&typeof msg.unread==='number'&&Number.isSafeInteger(msg.unread)&&msg.unread>=0){
    notifyUnreadChanged(activeUid,msg.unread,{type:msg.type,itemId:msg.itemId,source:'tab'})
    return
   }
