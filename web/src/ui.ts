@@ -1567,8 +1567,8 @@ export function consumeFocusIntent(page:string,parentId:string,uid:string):strin
  let raw=''
  try{raw=sessionStorage.getItem(focusIntentKey)||''}catch{return ''}
  if(!raw)return ''
- clearFocusIntent()
  if(!raw.startsWith('{')){
+  clearFocusIntent()
   return page==='files'?raw:''
  }
  try{
@@ -1578,12 +1578,26 @@ export function consumeFocusIntent(page:string,parentId:string,uid:string):strin
   const par=typeof parsed?.parent==='string'?parsed.parent:''
   const intentUid=typeof parsed?.uid==='string'?parsed.uid:''
   const ts=typeof parsed?.ts==='number'?parsed.ts:0
-  if(!idVal||(pg!=='files'&&pg!=='trash'))return ''
-  if(ts>0&&Date.now()-ts>focusIntentTtlMs)return ''
-  if(intentUid&&intentUid!==uid)return ''
-  if(pg!==page||par!==parentId)return ''
-  return idVal
+  if(!idVal||(pg!=='files'&&pg!=='trash')||(ts>0&&Date.now()-ts>focusIntentTtlMs)||(intentUid&&intentUid!==uid)){
+   clearFocusIntent()
+   return ''
+  }
+  if(pg===page&&par===parentId){
+   clearFocusIntent()
+   return idVal
+  }
+  const rawHash=location.hash.slice(1).split('?')[0].replace(/^\//,'')
+  const segs=rawHash?rawHash.split('/'):[]
+  const hashPage=segs[0]||''
+  let hashParent=''
+  if(hashPage==='files'||hashPage==='trash'){
+   try{hashParent=decodeURIComponent(segs[1]||'')}catch{hashParent=''}
+  }
+  if(hashPage===pg&&hashParent===par)return ''
+  clearFocusIntent()
+  return ''
  }catch{
+  clearFocusIntent()
   return ''
  }
 }

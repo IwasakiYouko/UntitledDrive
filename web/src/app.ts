@@ -549,19 +549,20 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  else if(Object.hasOwn(sections,page)||page==='space'||page==='verify')body=lazyMount(async s=>(await lazyChunk(()=>import('./personal'))).account(page,s),signal)
  else if(Object.hasOwn(views,page)||page==='search'||page==='large'||page==='other'){
   const slot=h('section','scroll',h('div','loading',t('加载中…|Loading…|読み込み中…')))
+  const routeHash=location.hash
   let driveMountSeq=0
   const canFocusSlot=()=>{
-   if(signal.aborted||!slot.isConnected||document.querySelector('dialog[open]'))return false
+   if(signal.aborted||location.hash!==routeHash||!slot.isConnected||document.querySelector('dialog[open]'))return false
    const active=document.activeElement
    return !active||active===document.body||!active.isConnected||slot.contains(active)
   }
   const mountDrive=(fromRetry=false)=>{
-   if(signal.aborted||(fromRetry&&!slot.isConnected))return
+   if(signal.aborted||location.hash!==routeHash||(fromRetry&&!slot.isConnected))return
    const mySeq=++driveMountSeq
    slot.setAttribute('aria-busy','true')
    slot.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
    void lazyChunk(()=>import('./drive')).then(m=>{
-    if(signal.aborted||mySeq!==driveMountSeq||!slot.isConnected)return
+    if(signal.aborted||location.hash!==routeHash||mySeq!==driveMountSeq||!slot.isConnected)return
     const shouldFocus=fromRetry&&canFocusSlot()
     slot.setAttribute('aria-busy','false')
     const driveEl=m.drive(page,arg,signal,scope)
@@ -571,7 +572,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
      target?.focus({preventScroll:true})
     }
    },e=>{
-    if(signal.aborted||mySeq!==driveMountSeq||!slot.isConnected)return
+    if(signal.aborted||location.hash!==routeHash||mySeq!==driveMountSeq||!slot.isConnected)return
     slot.setAttribute('aria-busy','false')
     const errEl=h('div','error',message(e))
     errEl.setAttribute('role','alert')
