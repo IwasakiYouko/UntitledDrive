@@ -592,17 +592,51 @@ func anyProviderAllowsPublicRegister(cfg M, opts []M) bool {
 	return false
 }
 
-func enabledProviderIDsForPrivacy(cfg M) []string {
-	out := []string{}
+func enabledProvidersForPrivacy(cfg M) ([]string, []M) {
+	ids := []string{}
+	items := []M{}
 	if !cfg.b("enabled") {
-		return out
+		return ids, items
 	}
-	for _, sp := range allProviderSpecs() {
-		if isProviderEffectivelyEnabled(sp.ID, cfg) {
-			out = append(out, sp.ID)
+	type sortablePriv struct {
+		sp           providerSpec
+		order        int64
+		defaultOrder int64
+	}
+	specs := allProviderSpecs()
+	collected := make([]sortablePriv, 0, len(specs))
+	seen := map[string]bool{}
+	for _, sp := range specs {
+		if seen[sp.ID] || !isProviderEffectivelyEnabled(sp.ID, cfg) {
+			continue
 		}
+		seen[sp.ID] = true
+		collected = append(collected, sortablePriv{
+			sp:           sp,
+			order:        providerSortOrder(sp.ID, cfg),
+			defaultOrder: sp.DefaultOrder,
+		})
 	}
-	return out
+	sort.SliceStable(collected, func(i, j int) bool {
+		if collected[i].order != collected[j].order {
+			return collected[i].order < collected[j].order
+		}
+		return collected[i].defaultOrder < collected[j].defaultOrder
+	})
+	for _, entry := range collected {
+		ids = append(ids, entry.sp.ID)
+		items = append(items, M{
+			"id":          entry.sp.ID,
+			"name":        entry.sp.Name,
+			"displayName": providerDisplayName(entry.sp.ID, cfg),
+		})
+	}
+	return ids, items
+}
+
+func enabledProviderIDsForPrivacy(cfg M) []string {
+	ids, _ := enabledProvidersForPrivacy(cfg)
+	return ids
 }
 
 func (v vendor) authorize(k, redirect, state, nonce string) string {

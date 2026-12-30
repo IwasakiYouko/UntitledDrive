@@ -413,6 +413,12 @@ func TestGoogleMicrosoftGitHubCoexistencePerChannelConfigAndBindFlow(t *testing.
 	if htmlTest := runAdminTestLogin("google", "g-ok", "text/html"); htmlTest.Code != 303 || !strings.HasSuffix(htmlTest.Header().Get("Location"), "/#/admin/providers?tested=google") {
 		t.Fatalf("HTML test login callback expected 303 -> /#/admin/providers?tested=google, got %d loc=%q", htmlTest.Code, htmlTest.Header().Get("Location"))
 	}
+	// Configured + test-passed providers MUST NOT appear on /pages/privacy while disabled (LEG-03.1).
+	privPre := decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy", "", nil, nil))
+	privPreSvc := M(privPre["services"].(map[string]any))
+	if len(privPreSvc["oauthProviders"].([]any)) != 0 || len(privPreSvc["oauthProviderItems"].([]any)) != 0 {
+		t.Fatalf("configured/tested-only providers must not be disclosed on /pages/privacy before enabling, got %v", privPreSvc)
+	}
 
 	// Enable Microsoft (order 10), GitHub (order 20), Google (order 30, custom displayName + emailDomains=["corp.example"]),
 	// while keeping generic OIDC independently disabled (enabled=false).
@@ -450,12 +456,16 @@ func TestGoogleMicrosoftGitHubCoexistencePerChannelConfigAndBindFlow(t *testing.
 	if r := callDrive("POST", "/api/v1/auth/oidc/start", "", strings.NewReader(`{"bind":false}`), jsonHdr); r.Code != 501 || decodeJSON(t, r).s("code") != "unavailable" {
 		t.Fatalf("disabled oidc start expected 501 unavailable, got %d %s", r.Code, r.Body.String())
 	}
-	// Privacy disclosure lists exact enabled providers only.
+	// Privacy disclosure lists exact enabled providers in A12 sort order with custom displayName (omitting disabled oidc).
 	priv := decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy", "", nil, nil))
 	privSvc := M(priv["services"].(map[string]any))
 	privOAuth := privSvc["oauthProviders"].([]any)
-	if len(privOAuth) != 3 {
-		t.Fatalf("privacy oauthProviders expected 3 enabled channels, got %v", privOAuth)
+	if len(privOAuth) != 3 || privOAuth[0] != "microsoft" || privOAuth[1] != "github" || privOAuth[2] != "google" {
+		t.Fatalf("privacy oauthProviders expected [microsoft github google], got %v", privOAuth)
+	}
+	privItems := privSvc["oauthProviderItems"].([]any)
+	if len(privItems) != 3 || M(privItems[2].(map[string]any)).s("id") != "google" || M(privItems[2].(map[string]any)).s("displayName") != "Google Workspace" {
+		t.Fatalf("privacy oauthProviderItems expected Google Workspace custom displayName, got %v", privItems)
 	}
 
 	// Helper to run end-to-end user OAuth flow (bind or login).
@@ -573,6 +583,11 @@ func TestGoogleMicrosoftGitHubCoexistencePerChannelConfigAndBindFlow(t *testing.
 	}
 	if strings.Join(gotAfter, ",") != "oidc,microsoft,google" {
 		t.Fatalf("expected [oidc microsoft google] after toggling github off & oidc on, got %v", gotAfter)
+	}
+	privAfter := decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy", "", nil, nil))
+	privAfterOAuth := M(privAfter["services"].(map[string]any))["oauthProviders"].([]any)
+	if len(privAfterOAuth) != 3 || privAfterOAuth[0] != "oidc" || privAfterOAuth[1] != "microsoft" || privAfterOAuth[2] != "google" {
+		t.Fatalf("privacy oauthProviders after disabling github expected [oidc microsoft google], got %v", privAfterOAuth)
 	}
 
 	// Generic OIDC now works end-to-end alongside Google & Microsoft.

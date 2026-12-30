@@ -311,6 +311,11 @@ func TestCaptchaSevenChannelsVerificationReplayAndAntiDowngrade(t *testing.T) {
 	if rec500.Code != 200 || json.Unmarshal(rec500.Body.Bytes(), &resp500) != nil || resp500.b("ok") || resp500.s("reason") != "upstream_error" {
 		t.Fatalf("turnstile 500 test failed: code=%d body=%s", rec500.Code, rec500.Body.String())
 	}
+	// Configured + test-only captcha channels must NOT appear on /pages/privacy before being assigned to a scene (LEG-03.1).
+	privCapPre := decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy", "", nil, nil))
+	if got := M(privCapPre["services"].(map[string]any))["captchaChannels"].([]any); len(got) != 0 {
+		t.Fatalf("configured/tested-only captcha channels must not appear on /pages/privacy, got %v", got)
+	}
 
 	// 5. Configure scene routing via PATCH /api/v1/admin/settings/captcha and verify GET /api/v1/captcha.
 	curCfgRec := callDrive("GET", "/api/v1/admin/settings/captcha", cookieSuper, nil, nil)
@@ -337,6 +342,11 @@ func TestCaptchaSevenChannelsVerificationReplayAndAntiDowngrade(t *testing.T) {
 	})), jsonHdr)
 	if patchRec.Code != 200 {
 		t.Fatalf("PATCH /admin/settings/captcha failed: %d %s", patchRec.Code, patchRec.Body.String())
+	}
+	// Privacy disclosure reflects strictly active routed channels in canonical order (excludes local & unselected channels).
+	privCapActive := decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy", "", nil, nil))
+	if got := M(privCapActive["services"].(map[string]any))["captchaChannels"].([]any); len(got) != 3 || got[0] != "turnstile" || got[1] != "aliyun" || got[2] != "geetest" {
+		t.Fatalf("privacy captchaChannels expected [turnstile aliyun geetest], got %v", got)
 	}
 
 	getChallenge := func(scene, extraQuery string) M {
@@ -411,5 +421,29 @@ func TestCaptchaSevenChannelsVerificationReplayAndAntiDowngrade(t *testing.T) {
 	code, body = postReg(chReg5.s("nonce"), "000000")
 	if code != 403 || body.s("code") != "challenge_required" {
 		t.Fatalf("forged local answer against external route expected 403 challenge_required, got %d %#v", code, body)
+	}
+
+	// 7. Duplicate-scene selection deduplicates cleanly and removed channels disappear from /pages/privacy immediately.
+	curCfg2 := decodeJSON(t, callDrive("GET", "/api/v1/admin/settings/captcha", cookieSuper, nil, nil))
+	patchDedup := callDrive("PATCH", "/api/v1/admin/settings/captcha", cookieSuper, strings.NewReader(jsonStr(M{
+		"version": curCfg2.n("version"),
+		"values": M{
+			"mode":   "local",
+			"attack": false,
+			"routes": M{
+				"register": "turnstile",
+				"login":    "turnstile",
+				"unlock":   "local",
+				"email":    "local",
+				"reset":    "local",
+			},
+		},
+	})), jsonHdr)
+	if patchDedup.Code != 200 {
+		t.Fatalf("PATCH dedup captcha routes failed: %d %s", patchDedup.Code, patchDedup.Body.String())
+	}
+	privCapDedup := decodeJSON(t, callDrive("GET", "/api/v1/pages/privacy", "", nil, nil))
+	if got := M(privCapDedup["services"].(map[string]any))["captchaChannels"].([]any); len(got) != 1 || got[0] != "turnstile" {
+		t.Fatalf("privacy captchaChannels expected deduplicated [turnstile], got %v", got)
 	}
 }

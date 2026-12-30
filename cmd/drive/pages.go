@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -688,23 +687,34 @@ func resolveLocalizedPage(titles, bodies M, legacyTitle, legacyBody, reqLang, si
 }
 
 func (c *request) privacyServices() M {
-	oauthProviders := enabledProviderIDsForPrivacy(c.settings("providers"))
+	oauthProviders, oauthProviderItems := enabledProvidersForPrivacy(c.settings("providers"))
 	captchaSet := map[string]bool{}
-	if routes, ok := c.settings("captcha")["routes"].(map[string]any); ok {
-		for _, raw := range routes {
-			name, _ := raw.(string)
-			if name != "" && name != "local" && name != "image" {
-				if _, configured := captchaProviders[name]; configured {
-					captchaSet[name] = true
-				}
+	var routes map[string]any
+	switch raw := c.settings("captcha")["routes"].(type) {
+	case map[string]any:
+		routes = raw
+	case M:
+		routes = map[string]any(raw)
+	}
+	for scene, raw := range routes {
+		switch scene {
+		case "login", "register", "email", "reset", "unlock":
+		default:
+			continue
+		}
+		name, _ := raw.(string)
+		if name != "" && name != "local" && name != "image" {
+			if _, configured := captchaProviders[name]; configured {
+				captchaSet[name] = true
 			}
 		}
 	}
 	captchaChannels := make([]string, 0, len(captchaSet))
-	for name := range captchaSet {
-		captchaChannels = append(captchaChannels, name)
+	for _, sp := range captchaChannelSpecs() {
+		if captchaSet[sp.ID] {
+			captchaChannels = append(captchaChannels, sp.ID)
+		}
 	}
-	sort.Strings(captchaChannels)
 
 	remoteRows := c.rows("select distinct driver from pools where driver<>'local' order by driver")
 	remoteTypes := make([]string, 0, len(remoteRows))
@@ -715,6 +725,7 @@ func (c *request) privacyServices() M {
 	}
 	return M{
 		"oauthProviders":     oauthProviders,
+		"oauthProviderItems": oauthProviderItems,
 		"captchaChannels":    captchaChannels,
 		"emailEnabled":       c.settings("smtp").b("enabled"),
 		"remoteStorageTypes": remoteTypes,

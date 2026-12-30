@@ -193,11 +193,23 @@ export function resolveLocalizedPage(data:Data,readLang:PageLang){
 const providerDisplay:Record<string,string>={
  oauth2:'OAuth2|OAuth2|OAuth2',
  oidc:'OIDC|OIDC|OIDC',
+ google:'Google|Google|Google',
+ microsoft:'Microsoft|Microsoft|Microsoft',
+ github:'GitHub|GitHub|GitHub',
  wechat:'微信扫码|WeChat QR|WeChat QR',
  'wechat-in':'微信|WeChat|WeChat',
  qq:'QQ|QQ|QQ',
  alipay:'支付宝|Alipay|Alipay',
  apple:'Apple|Apple|Apple'
+}
+const captchaChannelDisplay:Record<string,string>={
+ turnstile:'Cloudflare Turnstile|Cloudflare Turnstile|Cloudflare Turnstile',
+ hcaptcha:'hCaptcha|hCaptcha|hCaptcha',
+ recaptcha:'Google reCAPTCHA|Google reCAPTCHA|Google reCAPTCHA',
+ friendly:'Friendly Captcha|Friendly Captcha|Friendly Captcha',
+ tencent:'腾讯云验证码|Tencent Captcha|Tencent Captcha',
+ aliyun:'阿里云验证码 2.0|Alibaba Cloud Captcha 2.0|Alibaba Cloud Captcha 2.0',
+ geetest:'极验 GeeTest v4|GeeTest v4|GeeTest v4'
 }
 const storageDriverDisplay:Record<string,string>={
  webdav:'WebDAV|WebDAV|WebDAV',
@@ -502,21 +514,55 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
 
   if(data.services&&typeof data.services==='object'){
    const sv=data.services as Data
-   const oauthList:string[]=Array.isArray(sv.oauthProviders)?sv.oauthProviders.map(String):[]
-   const capList:string[]=Array.isArray(sv.captchaChannels)?sv.captchaChannels.map(String):[]
-   const remoteList:string[]=Array.isArray(sv.remoteStorageTypes)?sv.remoteStorageTypes.map(String):[]
-   const svcRows:HTMLElement[]=[]
-   if(oauthList.length){
-    svcRows.push(h('li','',L('第三方登录：|Third-party sign-in: |外部ログイン：')+oauthList.map(k=>L(providerDisplay[k]||k)).join('、')))
+   const sep=readLang==='en'?', ':'、'
+   const dedup=(items:string[])=>{
+    const out:string[]=[],seen=new Set<string>()
+    for(const raw of items){
+     const s=raw.trim()
+     if(!s)continue
+     const key=s.toLowerCase()
+     if(seen.has(key))continue
+     seen.add(key)
+     out.push(s)
+    }
+    return out
    }
-   if(capList.length){
-    svcRows.push(h('li','',L('第三方人机验证：|External verification channels: |外部ボット認証：')+capList.join(', ')))
+   const resolveOAuthLabel=(pid:string,defName='',customName='')=>{
+    const mapped=providerDisplay[pid]?L(providerDisplay[pid]):''
+    const fallbackLabel=mapped||defName.trim()||pid
+    const custom=customName.trim()
+    if(custom&&custom!==defName.trim()&&custom!==pid&&custom.toUpperCase()!==pid.toUpperCase()&&custom!==fallbackLabel)return custom
+    return fallbackLabel
+   }
+   const oauthLabels=Array.isArray(sv.oauthProviderItems)
+    ?dedup(sv.oauthProviderItems.map((it:unknown)=>{
+     if(!it||typeof it!=='object')return ''
+     const item=it as Data
+     const pid=String(item.id||'').trim()
+     if(!pid)return ''
+     return resolveOAuthLabel(pid,String(item.name||''),String(item.displayName||''))
+    }))
+    :dedup((Array.isArray(sv.oauthProviders)?sv.oauthProviders:[]).map(k=>resolveOAuthLabel(String(k||''))))
+   const capLabels=dedup((Array.isArray(sv.captchaChannels)?sv.captchaChannels:[]).map(raw=>{
+    const k=String(raw||'').trim()
+    return k?(captchaChannelDisplay[k]?L(captchaChannelDisplay[k]):k):''
+   }))
+   const remoteLabels=dedup((Array.isArray(sv.remoteStorageTypes)?sv.remoteStorageTypes:[]).map(raw=>{
+    const k=String(raw||'').trim()
+    return k?(storageDriverDisplay[k]?L(storageDriverDisplay[k]):k):''
+   }))
+   const svcRows:HTMLElement[]=[]
+   if(oauthLabels.length){
+    svcRows.push(h('li','',L('第三方登录：|Third-party sign-in: |外部ログイン：')+oauthLabels.join(sep)))
+   }
+   if(capLabels.length){
+    svcRows.push(h('li','',L('第三方人机验证：|External verification channels: |外部ボット認証：')+capLabels.join(sep)))
    }
    if(sv.emailEnabled===true){
     svcRows.push(h('li','',L('邮件发送渠道（通用 SMTP）：已启用，用于发送登录、验证、找回或测试邮件。|Email delivery (generic SMTP): enabled for sign-in, verification, reset, or test emails.|メール送信（汎用SMTP）：有効（ログイン・認証・再設定・テストメール送信に使用）。')))
    }
-   if(remoteList.length){
-    svcRows.push(h('li','',L('远端存储类别（仅列类别，不含地址与账号）：|Remote storage categories (categories only, no addresses or accounts): |リモートストレージ種別（種別のみ、アドレス・アカウント非表示）：')+remoteList.map(k=>L(storageDriverDisplay[k]||k)).join('、')))
+   if(remoteLabels.length){
+    svcRows.push(h('li','',L('远端存储类别（仅列类别，不含地址与账号）：|Remote storage categories (categories only, no addresses or accounts): |リモートストレージ種別（種別のみ、アドレス・アカウント非表示）：')+remoteLabels.join(sep)))
    }
    if(sv.githubConnection===true){
     svcRows.push(h('li','',L('GitHub 连接：由服务器连接，不发送用户数据。|GitHub connection: server-initiated only; no user data is sent.|GitHub 接続：サーバーから接続し、ユーザーデータは送信しません。')))
