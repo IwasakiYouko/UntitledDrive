@@ -247,6 +247,8 @@ dialog.destDlg{gap:12px}
 .fileRow.current:not(.selected){background:var(--hover);box-shadow:inset 3px 0 var(--border-strong)}
 .fileRow.selected{background:var(--selected);box-shadow:inset 4px 0 var(--primary);outline:1px solid var(--primary);outline-offset:-1px}
 .fileRow.pressing{background:var(--hover);transform:scale(.99)}
+.fileRow.dropTarget{background:var(--selected);outline:2px dashed var(--primary);outline-offset:-2px}
+.fileRow.dropBlocked{background:var(--danger-surface);outline:2px dashed var(--danger);outline-offset:-2px;cursor:not-allowed}
 .filename,.fileRow.selected .filename{text-align:left;color:var(--text);padding-inline:0;font-weight:400;min-width:0;width:100%}
 .nameLine{display:flex;align-items:center;flex-wrap:wrap;gap:2px 6px;min-width:0;max-width:100%}
 .nameLine>.ellipsis{min-width:0;flex:0 1 auto}
@@ -894,7 +896,8 @@ kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);lin
  .taskItem.isError,.snapAlert,.envCheckItem.fail,.repoMismatchBanner,.formErrorTop{border:2px solid CanvasText;border-left:5px solid Highlight}
  .taskItem.isUncertain{border:2px dashed CanvasText;border-left:5px dashed Highlight}
  progress{border:1px solid CanvasText}
- .drop{outline:3px dashed Highlight}
+ .drop,.fileRow.dropTarget{outline:3px dashed Highlight}
+ .fileRow.dropBlocked{outline:3px dashed GrayText}
  .hl-kw,.hl-str,.hl-num,.hl-com,.hl-key,.hl-tag{color:CanvasText}
  .stage iframe.pdfNight{filter:none}
 }

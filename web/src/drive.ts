@@ -4351,7 +4351,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  const singleShareOnlyText='一次只能分享一个文件或文件夹|Only one file or folder can be shared at a time|一度に共有できるのは 1 つのファイルまたはフォルダのみです'
  const canShareAnyOwn=(xs:Entry[])=>!trash&&xs.some(y=>(!y.permission||y.permission==='owner')&&!y.shareRootId)
- function actions(xs:Entry[],more=false,onInspect?:()=>void){
+ function actions(xs:Entry[],more=false,onInspect?:()=>void,menuOpener?:HTMLElement|null){
  const x=xs[0],one=xs.length===1,path=filePath(x.id),source=describeEntries(xs)
  const act=async(action:string)=>{
  if(guardUnreliableList())return
@@ -4466,9 +4466,21 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   shareBtn.setAttribute('aria-describedby','batch-share-note')
   out.push(shareBtn)
  }
- if(one&&writable){const renBtn:HTMLButtonElement=btn(rename,()=>{if(guardUnreliableList())return;renameItem(x,renBtn,makeMutCtx())});out.push(renBtn)}
- if(writable&&sameScope){const mvBtn:HTMLButtonElement=btn(move,()=>{if(guardUnreliableList())return;if(moveOpInFlight){startMoveOp();return}destination(xs,'move',move,mvBtn,makeMutCtx())});if(!more)mvBtn.dataset.batchAction='move';out.push(mvBtn)}
- const cpBtn:HTMLButtonElement=btn(duplicate,()=>{if(guardUnreliableList())return;if(copyOpInFlight){startCopyOp();return}destination(xs,'copy',duplicate,cpBtn,makeMutCtx())})
+ const singleMenuCtx=():BatchMutationContext=>{
+  const baseCtx=makeMutCtx()
+  if(!more)return baseCtx
+  return {
+   ...baseCtx,
+   onCancelFocus:()=>{
+    if(signal.aborted||document.querySelector('dialog[open]'))return
+    if(visible.some(y=>y.id===x.id)){focusEntry(x.id,'more',true);return}
+    focusAfterListAction()
+   }
+  }
+ }
+ if(one&&writable){const renBtn:HTMLButtonElement=btn(rename,()=>{if(guardUnreliableList())return;renameItem(x,more?(menuOpener??null):renBtn,singleMenuCtx())});out.push(renBtn)}
+ if(writable&&sameScope){const mvBtn:HTMLButtonElement=btn(move,()=>{if(guardUnreliableList())return;if(moveOpInFlight){startMoveOp();return}destination(xs,'move',move,more?(menuOpener??null):mvBtn,singleMenuCtx())});if(!more)mvBtn.dataset.batchAction='move';out.push(mvBtn)}
+ const cpBtn:HTMLButtonElement=btn(duplicate,()=>{if(guardUnreliableList())return;if(copyOpInFlight){startCopyOp();return}destination(xs,'copy',duplicate,more?(menuOpener??null):cpBtn,singleMenuCtx())})
  if(!more)cpBtn.dataset.batchAction='copy'
  out.push(cpBtn,btn(fav?'取消收藏|Unfavorite|解除':views.favorites,()=>act(fav?'unfavorite':'favorite')))
  if(more&&one){
@@ -4539,7 +4551,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   focusAfterClose=(!nowPicked||selectMode||selected.size>1)?'check':'name'
   toggleSelection(liveItem,liveIdx,focusAfterClose)
  },'outline')
- const listBtns=actions([x],true,()=>{openedInspector=true})
+ const listBtns=actions([x],true,()=>{openedInspector=true},opener)
  const insertAt=!trash&&listBtns.length?1:0
  listBtns.splice(insertAt,0,selectItemBtn)
  for(const b of listBtns){b.addEventListener('click',()=>d.close(),{capture:true});d.append(b)}
@@ -5252,23 +5264,35 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   return badge
  }
  let activeDrag:{token:string;parent:string;entries:Entry[];openerId:string}|null=null
+ let activeDropRow:HTMLElement|null=null
+ const setDropRow=(rowEl:HTMLElement|null,blocked=false)=>{
+  if(activeDropRow&&activeDropRow!==rowEl){
+   activeDropRow.classList.remove('dropTarget','dropBlocked')
+  }
+  activeDropRow=rowEl
+  if(rowEl){
+   rowEl.classList.toggle('dropTarget',!blocked)
+   rowEl.classList.toggle('dropBlocked',blocked)
+  }
+ }
  let dragTokenSeq=0
- window.addEventListener('dragend',()=>{activeDrag=null;area.classList.remove('drop')},{signal})
- signal.addEventListener('abort',()=>{activeDrag=null})
+ window.addEventListener('dragend',()=>{activeDrag=null;area.classList.remove('drop');setDropRow(null)},{signal})
+ signal.addEventListener('abort',()=>{activeDrag=null;setDropRow(null)})
  const dragSameScope=(list:Entry[],target:Entry)=>list.every(y=>(y.shareRootId||'')===(target.shareRootId||'')&&(y.ownerId||'')===(target.ownerId||''))
  const confirmDragMove=(dragEntries:Entry[],targetFolder:Entry,openerId:string)=>{
   if(signal.aborted||moveOpInFlight||document.querySelector('dialog[open]'))return
   const snapDragged=snapshotEntries(dragEntries)
   if(!snapDragged.length)return
   const targetSnap={...targetFolder}
+  const targetPathLabel=folderDropTargetLabel(targetSnap)||targetSnap.name
   const ctx=makeMutCtx()
   const l=lang()
   const desc=describeEntries(snapDragged)
   const promptText=l==='en'
-   ?`Move ${desc} into "${targetSnap.name}"? (Same-name items will be auto-renamed to keep both.)`
+   ?`Move ${desc} into "${targetPathLabel}"? (Same-name items will be auto-renamed to keep both.)`
    :l==='ja'
-    ?`${desc} を「${targetSnap.name}」へ移動しますか？（同名項目は自動改名して両方保持されます。）`
-    :`将 ${desc} 移动至「${targetSnap.name}」？（同名项目将自动改名以保留两份。）`
+    ?`${desc} を「${targetPathLabel}」へ移動しますか？（同名項目は自動改名して両方保持されます。）`
+    :`将 ${desc} 移动至「${targetPathLabel}」？（同名项目将自动改名以保留两份。）`
   const statusEl=h('p','muted wrap')
   statusEl.setAttribute('role','status')
   statusEl.hidden=true
@@ -5301,6 +5325,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(liveTargetNow.permission==='read'){
     if(d.open)d.close()
     toast(t(readOnlyDirText),true)
+    return
+   }
+   if(!dragSameScope(snapDragged,liveTargetNow)){
+    if(d.open)d.close()
+    toast(t('目标文件夹所属范围已变化，为避免跨范围误移动已取消操作，请刷新核实。|The target folder scope changed; move was cancelled to prevent a cross-scope move. Refresh to verify.|移動先フォルダの範囲が変更されたため、誤移動防止のため中止しました。更新して確認してください。'),true)
     return
    }
    submitting=true
@@ -5386,8 +5415,10 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     pc?.()
     return
    }
-   if(targetSnap.id&&visible.some(y=>y.id===targetSnap.id)){focusEntry(targetSnap.id,'name',true);return}
-   if(openerId&&visible.some(y=>y.id===openerId)){focusEntry(openerId,'name',true);return}
+   const liveOpener=openerId?visible.find(y=>y.id===openerId):undefined
+   if(liveOpener){focus=liveOpener;anchor=visible.indexOf(liveOpener);draw();focusEntry(liveOpener.id,'name',true);return}
+   const liveTargetRow=targetSnap.id?visible.find(y=>y.id===targetSnap.id):undefined
+   if(liveTargetRow){focus=liveTargetRow;anchor=visible.indexOf(liveTargetRow);draw();focusEntry(liveTargetRow.id,'name',true);return}
    if(!ctx.isStaleView?.())focusAfterListAction()
   },{once:true})
   confirmBtn.focus({preventScroll:true})
@@ -5423,7 +5454,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const nameLine=(shBadge||unavailBadge)?h('span','nameLine',h('span','ellipsis',(x.favorite?'★ ':'')+x.name),unavailBadge,shBadge):h('span','ellipsis',(x.favorite?'★ ':'')+x.name)
   const srSelected=isSelected&&!tapPicking?h('span','srOnly',' · '+t('已选中|Selected|選択中')):null
   name.append(nameLine,...(srSelected?[srSelected]:[]),...(pathMeta?[pathMeta]:[]),...(noteMeta?[noteMeta]:[]),...(gridDeleter?[gridDeleter]:[]),mobileMeta)
-  const moreBtn=btn('•••',()=>{if(trash){focus=x;anchor=i}menu(x,moreBtn)},'icon rowAction',detail)
+  const moreBtn=btn('•••',()=>{focus=x;anchor=i;menu(x,moreBtn)},'icon rowAction',detail)
   moreBtn.dataset.rowAction='1'
   moreBtn.addEventListener('pointerdown',e=>e.stopPropagation())
   moreBtn.addEventListener('click',e=>e.stopPropagation())
@@ -5481,8 +5512,14 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    el.ondragstart=e=>{
     if(signal.aborted||isReadOnlyDir()||!canModify(x)){e.preventDefault();return}
     if(skewUnreliable){e.preventDefault();guardUnreliableList();return}
-    const rawEntries=(selected.has(x)?[...selected]:[x]).filter(canModify)
-    const snap=snapshotEntries(rawEntries)
+    if(moveOpInFlight){e.preventDefault();startMoveOp();return}
+    const baseEntries=selected.has(x)?[...selected]:[x]
+    if(baseEntries.some(y=>!canModify(y))){
+     e.preventDefault()
+     toast(t('所选项目包含只读项或共享文件夹根目录，无法一起拖动移动。|Selected items include a read-only item or shared folder root and cannot be dragged to move together.|選択項目に読み取り専用項目または共有フォルダのルートが含まれるため一緒にドラッグ移動できません。'),true)
+     return
+    }
+    const snap=snapshotEntries(baseEntries)
     if(!snap.length){e.preventDefault();return}
     if(snap.length>BATCH_SELECT_MAX){
      e.preventDefault()
@@ -5504,19 +5541,24 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    el.ondragover=e=>{
     const dragPool=filterExtra.length?[...items,...filterExtra]:items
     const liveTarget=dragPool.find(y=>y.id===x.id)
-    const blocked=signal.aborted||isReadOnlyDir()||skewUnreliable||!liveTarget||liveTarget.kind!=='folder'||liveTarget.permission==='read'||Boolean(activeDrag&&activeDrag.entries.some(y=>y.id===x.id))
+    const blocked=signal.aborted||isReadOnlyDir()||skewUnreliable||!liveTarget||liveTarget.kind!=='folder'||liveTarget.permission==='read'||Boolean(activeDrag&&(activeDrag.parent!==parent||activeDrag.entries.some(y=>y.id===x.id)||!dragSameScope(activeDrag.entries,liveTarget)))
+    e.preventDefault();e.stopPropagation()
+    area.classList.remove('drop')
     if(blocked){
-     e.preventDefault();e.stopPropagation()
      if(e.dataTransfer)e.dataTransfer.dropEffect='none'
-     area.classList.remove('drop')
+     setDropRow(el,true)
      return
     }
-    e.preventDefault();e.stopPropagation()
     if(e.dataTransfer)e.dataTransfer.dropEffect=activeDrag?'move':'copy'
-    area.classList.remove('drop')
+    setDropRow(el,false)
+   }
+   el.ondragleave=e=>{
+    if(activeDropRow===el&&(!(e.relatedTarget instanceof Node)||!el.contains(e.relatedTarget))){
+     setDropRow(null)
+    }
    }
    el.ondrop=e=>{
-    e.preventDefault();e.stopPropagation();area.classList.remove('drop')
+    e.preventDefault();e.stopPropagation();area.classList.remove('drop');setDropRow(null)
     if(signal.aborted)return
     const dragSnap=activeDrag
     activeDrag=null
@@ -7870,12 +7912,17 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(home){
  area.ondragover=e=>{
   e.preventDefault()
-  if(isReadOnlyDir()){if(e.dataTransfer)e.dataTransfer.dropEffect='none';area.classList.remove('drop');return}
+  if(activeDrag){if(e.dataTransfer)e.dataTransfer.dropEffect='none';area.classList.remove('drop');setDropRow(null);return}
+  if(isReadOnlyDir()){if(e.dataTransfer)e.dataTransfer.dropEffect='none';area.classList.remove('drop');setDropRow(null);return}
+  setDropRow(null)
   area.classList.add('drop')
  }
- area.ondragleave=()=>area.classList.remove('drop')
+ area.ondragleave=e=>{
+  area.classList.remove('drop')
+  if(!(e.relatedTarget instanceof Node)||!area.contains(e.relatedTarget))setDropRow(null)
+ }
  area.ondrop=e=>{
-  e.preventDefault();area.classList.remove('drop')
+  e.preventDefault();area.classList.remove('drop');setDropRow(null)
   if(e.dataTransfer?.getData('application/x-drive-ids')){activeDrag=null;return}
   if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}
   enqueueFiles(parent,Array.from(e.dataTransfer?.files||[]),currentUploadTargetLabel(),{signal,blocked:isReadOnlyDir})
