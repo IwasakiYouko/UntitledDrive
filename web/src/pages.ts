@@ -515,42 +515,56 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
   if(data.services&&typeof data.services==='object'){
    const sv=data.services as Data
    const sep=readLang==='en'?', ':'、'
-   const dedup=(items:string[])=>{
+   const dedupById=(rawList:unknown[],toLabel:(id:string)=>string)=>{
     const out:string[]=[],seen=new Set<string>()
-    for(const raw of items){
-     const s=raw.trim()
-     if(!s)continue
-     const key=s.toLowerCase()
+    for(const raw of rawList){
+     const k=String(raw||'').trim()
+     if(!k)continue
+     const key=k.toLowerCase()
      if(seen.has(key))continue
      seen.add(key)
-     out.push(s)
+     const lbl=toLabel(k).trim()
+     if(lbl)out.push(lbl)
     }
     return out
    }
-   const resolveOAuthLabel=(pid:string,defName='',customName='')=>{
-    const mapped=providerDisplay[pid]?L(providerDisplay[pid]):''
-    const fallbackLabel=mapped||defName.trim()||pid
-    const custom=customName.trim()
-    if(custom&&custom!==defName.trim()&&custom!==pid&&custom.toUpperCase()!==pid.toUpperCase()&&custom!==fallbackLabel)return custom
-    return fallbackLabel
+   const oauthEntries:{id:string;baseLabel:string;channelLabel:string}[]=[]
+   const seenOAuthIds=new Set<string>()
+   const addOAuthEntry=(rawId:unknown,rawDefName:unknown,rawCustomName:unknown)=>{
+    const pid=String(rawId||'').trim()
+    if(!pid)return
+    const idKey=pid.toLowerCase()
+    if(seenOAuthIds.has(idKey))return
+    seenOAuthIds.add(idKey)
+    const defName=String(rawDefName||'').trim()
+    const mapped=providerDisplay[idKey]?L(providerDisplay[idKey]):''
+    const channelLabel=mapped||defName||pid
+    const custom=String(rawCustomName||'').trim()
+    const baseLabel=(custom&&custom!==defName&&custom.toLowerCase()!==idKey&&custom!==channelLabel)?custom:channelLabel
+    oauthEntries.push({id:pid,baseLabel,channelLabel})
    }
-   const oauthLabels=Array.isArray(sv.oauthProviderItems)
-    ?dedup(sv.oauthProviderItems.map((it:unknown)=>{
-     if(!it||typeof it!=='object')return ''
+   if(Array.isArray(sv.oauthProviderItems)){
+    for(const it of sv.oauthProviderItems){
+     if(!it||typeof it!=='object')continue
      const item=it as Data
-     const pid=String(item.id||'').trim()
-     if(!pid)return ''
-     return resolveOAuthLabel(pid,String(item.name||''),String(item.displayName||''))
-    }))
-    :dedup((Array.isArray(sv.oauthProviders)?sv.oauthProviders:[]).map(k=>resolveOAuthLabel(String(k||''))))
-   const capLabels=dedup((Array.isArray(sv.captchaChannels)?sv.captchaChannels:[]).map(raw=>{
-    const k=String(raw||'').trim()
-    return k?(captchaChannelDisplay[k]?L(captchaChannelDisplay[k]):k):''
-   }))
-   const remoteLabels=dedup((Array.isArray(sv.remoteStorageTypes)?sv.remoteStorageTypes:[]).map(raw=>{
-    const k=String(raw||'').trim()
-    return k?(storageDriverDisplay[k]?L(storageDriverDisplay[k]):k):''
-   }))
+     addOAuthEntry(item.id,item.name,item.displayName)
+    }
+   }else if(Array.isArray(sv.oauthProviders)){
+    for(const raw of sv.oauthProviders)addOAuthEntry(raw,'','')
+   }
+   const oauthLabelCounts=new Map<string,number>()
+   for(const e of oauthEntries){
+    const k=e.baseLabel.toLowerCase()
+    oauthLabelCounts.set(k,(oauthLabelCounts.get(k)||0)+1)
+   }
+   const oauthLabels=oauthEntries.map(e=>{
+    if((oauthLabelCounts.get(e.baseLabel.toLowerCase())||0)>1&&e.baseLabel.toLowerCase()!==e.channelLabel.toLowerCase()){
+     return readLang==='en'?`${e.baseLabel} (${e.channelLabel})`:`${e.baseLabel}（${e.channelLabel}）`
+    }
+    return e.baseLabel
+   })
+   const capLabels=dedupById(Array.isArray(sv.captchaChannels)?sv.captchaChannels:[],k=>{const lk=k.toLowerCase();return captchaChannelDisplay[lk]?L(captchaChannelDisplay[lk]):k})
+   const remoteLabels=dedupById(Array.isArray(sv.remoteStorageTypes)?sv.remoteStorageTypes:[],k=>{const lk=k.toLowerCase();return storageDriverDisplay[lk]?L(storageDriverDisplay[lk]):k})
    const svcRows:HTMLElement[]=[]
    if(oauthLabels.length){
     svcRows.push(h('li','',L('第三方登录：|Third-party sign-in: |外部ログイン：')+oauthLabels.join(sep)))
