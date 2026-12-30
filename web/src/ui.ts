@@ -1372,6 +1372,7 @@ interface NotifCrossTabMessage{
  type:'read'|'read_all'|'sync'|'logout'|'files'|'space'
  unread?:number
  itemId?:string
+ reason?:string
  ts:number
 }
 export function isCursorId(raw:unknown):raw is string{
@@ -1383,7 +1384,7 @@ export function cursorGreater(a:string,b:string){
  return a.length!==b.length?a.length>b.length:a>b
 }
 export function fileReasonPriority(reason:string){
- return reason==='revoke'?4:reason==='share'?3:reason==='change'?2:reason==='favorite'?1:0
+ return reason==='revoke'?5:reason==='share'?4:reason==='version'?3:reason==='change'?2:reason==='favorite'?1:0
 }
 function createNotificationSync(){
  let activeUid=''
@@ -1683,6 +1684,8 @@ function createNotificationSync(){
        needResync=true
       }else if((act==='share'||act==='share-update')&&fileReasonPriority('share')>fileReasonPriority(bestReason)){
        bestReason='share'
+      }else if(act==='version'&&fileReasonPriority('version')>fileReasonPriority(bestReason)){
+       bestReason='version'
       }else if((act==='favorite'||act==='unfavorite')&&fileReasonPriority('favorite')>fileReasonPriority(bestReason)){
        bestReason='favorite'
       }
@@ -1939,7 +1942,8 @@ function createNotificationSync(){
    return
   }
   if(msg.type==='files'){
-   scheduleFileSync(activeUid,'change',false,'tab')
+   const reason=typeof msg.reason==='string'&&msg.reason?msg.reason:'change'
+   scheduleFileSync(activeUid,reason,false,'tab')
    return
   }
   if(msg.type==='space'){
@@ -2203,9 +2207,9 @@ function createNotificationSync(){
    if(!uid||state.user?.id!==uid)return
    emitCrossTab({uid,tabId:notifTabId,type:itemId?'read':'read_all',unread,itemId,ts:Date.now()})
   },
-  broadcastFilesChanged(uid:string){
+  broadcastFilesChanged(uid:string,reason?:string){
    if(!uid||state.user?.id!==uid)return
-   emitCrossTab({uid,tabId:notifTabId,type:'files',ts:Date.now()})
+   emitCrossTab({uid,tabId:notifTabId,type:'files',...(reason?{reason}:{}),ts:Date.now()})
   },
   broadcastSpaceChanged(uid:string){
    if(!uid||state.user?.id!==uid)return
