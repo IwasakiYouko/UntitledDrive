@@ -384,6 +384,13 @@ func (c *request) admin(p []string) any {
 					}
 				}
 			}
+			if key == "providers" {
+				for k := range v {
+					if k != "enabled" && k != "items" && k != "revokeSessions" {
+						bad()
+					}
+				}
+			}
 			vals := c.settings(key)
 			for k, x := range v {
 				vals[k] = x

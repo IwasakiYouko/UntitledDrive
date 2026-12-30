@@ -1143,6 +1143,12 @@ func (c *request) validateProviderSettings(v, oldVals M) M {
 	for k := range v {
 		switch k {
 		case "enabled", "items", "revokeSessions":
+		case "providers":
+			// Allow legacy migration-001 placeholder `{"providers":[]}` merged from existing settings or v1 rollback;
+			// it is stripped from normalized output, while explicit incoming keys remain rejected in admin.go.
+			if arr, ok := v[k].([]any); !ok || len(arr) != 0 {
+				bad()
+			}
 		default:
 			bad()
 		}
