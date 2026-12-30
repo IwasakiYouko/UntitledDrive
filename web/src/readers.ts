@@ -1103,6 +1103,7 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  }
  const runCopyAll=async()=>{
   if(!canCopyAll||copyBusy||!isCopyActive())return
+  const hadCopyFocus=Boolean(copyBtn&&document.activeElement===copyBtn)
   copyBusy=true
   try{
   let fullBuf:ArrayBuffer|null=!partial?buffer:verifiedFullBuf
@@ -1190,13 +1191,25 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
   }
   if(!fullBuf||!isCopyActive())return
   const fullText=decodeBytes(fullBuf)
-  if(!fullText)return
+  if(!fullText){
+   failCopy(t('当前编码下文本内容为空，未复制。|Decoded text is empty under the current encoding; nothing was copied.|現在の文字コードではテキストが空のためコピーしませんでした。'))
+   return
+  }
+  const clipboardUnavailable=typeof navigator==='undefined'||!navigator.clipboard?.writeText
   const copied=await copyStrict(fullText,'已复制全部文本|Copied full text|全文をコピーしました',false,restoreCopyFocus,{signal:ctrl.signal,isActive:isCopyActive})
   if(copied&&isCopyActive()){
    announceStatus(t('已复制全部文本|Copied full text|全文をコピーしました'))
+  }else if(!copied&&isCopyActive()&&!document.querySelector('dialog.manualCopyDlg[open]')){
+   failCopy(t(clipboardUnavailable
+    ?'当前环境不支持自动写入剪贴板，未自动复制。|Automatic clipboard write is unavailable in this environment; nothing was copied.|この環境ではクリップボードへの自動書き込みを利用できません。自動コピーは行っていません。'
+    :'浏览器拒绝或阻止了自动复制，未自动复制。|Automatic copy was denied or blocked by the browser; nothing was copied.|ブラウザにより自動コピーが拒否または制限されました。自動コピーは行っていません。'))
   }
   }finally{
    copyBusy=false
+   if(hadCopyFocus&&isCopyActive()&&!document.querySelector('dialog.manualCopyDlg[open]')){
+    const active=document.activeElement
+    if(!active||active===document.body||!active.isConnected)restoreCopyFocus()
+   }
   }
  }
  const partialNotice=()=>{
@@ -1218,6 +1231,128 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  let cachedLines:string[]=[]
  let cachedSpans:HlSpan[]|null=null
  let cachedDowngraded=false
+ let activePre:HTMLPreElement|null=null
+ const applyPreWrapState=(pre:HTMLPreElement)=>{
+  pre.className=wordWrap?'wrap':'codeScroll'
+  if(wordWrap){
+   pre.removeAttribute('tabindex')
+   pre.removeAttribute('role')
+   pre.removeAttribute('aria-label')
+   pre.scrollLeft=0
+  }else{
+   pre.tabIndex=0
+   pre.setAttribute('role','region')
+   pre.setAttribute('aria-label',t('文本内容（不自动换行，支持键盘横向滚动）|Text content (word wrap off, keyboard horizontally scrollable)|テキスト内容（折り返しオフ・キーボード横スクロール対応）'))
+  }
+ }
+ const toggleWordWrap=()=>{
+  const pre=activePre&&activePre.isConnected&&area.contains(activePre)?activePre:null
+  if(!pre){
+   wordWrap=!wordWrap
+   render()
+   announceWrap()
+   return
+  }
+  const prevScrollTop=body.scrollTop
+  const bodyRect=body.getBoundingClientRect()
+  const preRectBefore=pre.getBoundingClientRect()
+  const bodyMaxScrollBefore=Math.max(0,body.scrollHeight-body.clientHeight)
+  const preTopInBodyBefore=preRectBefore.top-bodyRect.top+prevScrollTop
+  const offsetInPreBefore=prevScrollTop-preTopInBodyBefore
+  const preHeightBefore=pre.scrollHeight
+  const focusWasInPre=Boolean(document.activeElement&&(document.activeElement===pre||pre.contains(document.activeElement)))
+  const focusWasOnToggle=document.activeElement===wrapToggle
+  let anchorNode:Node|null=null
+  let anchorOffset=0
+  let anchorRelY=0
+  const visLeft=Math.max(preRectBefore.left,bodyRect.left)
+  const visRight=Math.min(preRectBefore.right,bodyRect.right)
+  const visTop=Math.max(preRectBefore.top,bodyRect.top)
+  const visBottom=Math.min(preRectBefore.bottom,bodyRect.bottom)
+  if(offsetInPreBefore>0&&visRight>visLeft&&visBottom>visTop){
+   const probeX=visLeft+Math.min(12,(visRight-visLeft)/2)
+   const probeY=visTop+Math.min(12,(visBottom-visTop)/2)
+   const doc=document as unknown as {
+    caretPositionFromPoint?:(x:number,y:number)=>{offsetNode?:Node|null;offset:number}|null
+    caretRangeFromPoint?:(x:number,y:number)=>Range|null
+   }
+   let probeNode:Node|null=null
+   let probeOff=0
+   try{
+    const pos=doc.caretPositionFromPoint?.(probeX,probeY)
+    if(pos?.offsetNode){probeNode=pos.offsetNode;probeOff=pos.offset}
+    else{
+     const rng=doc.caretRangeFromPoint?.(probeX,probeY)
+     if(rng?.startContainer){probeNode=rng.startContainer;probeOff=rng.startOffset}
+    }
+   }catch{}
+   if(probeNode&&pre.contains(probeNode)){
+    try{
+     const r=document.createRange()
+     const maxOff=probeNode.nodeType===Node.TEXT_NODE?(probeNode.textContent?.length||0):probeNode.childNodes.length
+     if(probeNode.nodeType===Node.TEXT_NODE&&maxOff>0){
+      const s=Math.max(0,Math.min(probeOff,maxOff-1))
+      r.setStart(probeNode,s)
+      r.setEnd(probeNode,s+1)
+      const rect=r.getBoundingClientRect()
+      if(rect.height>0){anchorNode=probeNode;anchorOffset=s;anchorRelY=rect.top-bodyRect.top}
+     }else{
+      const clamped=Math.max(0,Math.min(probeOff,maxOff))
+      r.setStart(probeNode,clamped)
+      r.collapse(true)
+      const rect=r.getBoundingClientRect()
+      if(rect.height>0){anchorNode=probeNode;anchorOffset=clamped;anchorRelY=rect.top-bodyRect.top}
+     }
+    }catch{}
+   }
+  }
+  wordWrap=!wordWrap
+  syncToggles(true)
+  applyPreWrapState(pre)
+  const maxTop=Math.max(0,body.scrollHeight-body.clientHeight)
+  if(offsetInPreBefore<=0){
+   body.scrollTop=Math.max(0,Math.min(maxTop,prevScrollTop))
+  }else{
+   let scrollRestored=false
+   if(anchorNode&&pre.contains(anchorNode)){
+    try{
+     const r=document.createRange()
+     const maxOff=anchorNode.nodeType===Node.TEXT_NODE?(anchorNode.textContent?.length||0):anchorNode.childNodes.length
+     if(anchorNode.nodeType===Node.TEXT_NODE&&maxOff>0){
+      const s=Math.max(0,Math.min(anchorOffset,maxOff-1))
+      r.setStart(anchorNode,s)
+      r.setEnd(anchorNode,s+1)
+     }else{
+      r.setStart(anchorNode,Math.max(0,Math.min(anchorOffset,maxOff)))
+      r.collapse(true)
+     }
+     const newRect=r.getBoundingClientRect()
+     const bodyRectAfter=body.getBoundingClientRect()
+     if(newRect.height>0){
+      const delta=(newRect.top-bodyRectAfter.top)-anchorRelY
+      body.scrollTop=Math.max(0,Math.min(maxTop,body.scrollTop+delta))
+      scrollRestored=true
+     }
+    }catch{}
+   }
+   if(!scrollRestored){
+    const bodyRectAfter=body.getBoundingClientRect()
+    const preRectAfter=pre.getBoundingClientRect()
+    const preTopInBodyAfter=preRectAfter.top-bodyRectAfter.top+body.scrollTop
+    const preScrollableBefore=Math.max(1,preHeightBefore-Math.min(body.clientHeight,preHeightBefore))
+    const preScrollableAfter=Math.max(0,pre.scrollHeight-Math.min(body.clientHeight,pre.scrollHeight))
+    const ratio=bodyMaxScrollBefore>0&&prevScrollTop>=bodyMaxScrollBefore-1?1:Math.max(0,Math.min(1,offsetInPreBefore/preScrollableBefore))
+    body.scrollTop=Math.max(0,Math.min(maxTop,preTopInBodyAfter+ratio*preScrollableAfter))
+   }
+  }
+  if(wrapToggle&&wrapToggle.isConnected&&!wrapToggle.hidden&&!wrapToggle.disabled){
+   const active=document.activeElement
+   if(focusWasOnToggle||focusWasInPre||!active||active===document.body||!active.isConnected){
+    if(active!==wrapToggle)wrapToggle.focus({preventScroll:true})
+   }
+  }
+  announceWrap()
+ }
  const render=()=>{
  if(cachedEnc!==coding.value){
   cachedEnc=coding.value
@@ -1242,6 +1377,7 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  const showingPlainPre=!(isCSV&&renderCSV)&&!(buffer.byteLength===0&&!partial)&&!(renderMD&&!q)
  syncToggles(showingPlainPre)
  if(isCSV&&renderCSV){
+  activePre=null
   const parsed=parseCSV(text,CSV_MAX_ROWS)
   const notices:HTMLElement[]=[]
   if(opts?.notice)notices.push(hint(opts.notice))
@@ -1288,6 +1424,7 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
   return
  }
  if(buffer.byteLength===0&&!partial){
+  activePre=null
   area.replaceChildren(...(opts?.notice?[hint(opts.notice)]:[]),hint('此文件为空|This file is empty|このファイルは空です'))
   return
  }
@@ -1299,20 +1436,18 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
  }
  let result:HTMLElement
  if(renderMD&&!q){
+  activePre=null
   result=markdown(text)
  }else{
-  const pre=h('pre',wordWrap?'wrap':'codeScroll')
+  const pre=h('pre')
   if(cachedSpans){
    if(q)pre.append(buildFilteredHighlightedFragment(cachedText,cachedLines,cachedSpans,matchedIdx))
    else pre.append(buildHighlightedFragment(cachedText,cachedSpans))
   }else{
    pre.textContent=q?matchedIdx.map(li=>cachedLines[li]).join('\n'):cachedText
   }
-  if(!wordWrap){
-   pre.tabIndex=0
-   pre.setAttribute('role','region')
-   pre.setAttribute('aria-label',t('文本内容（不自动换行，支持键盘横向滚动）|Text content (word wrap off, keyboard horizontally scrollable)|テキスト内容（折り返しオフ・キーボード横スクロール対応）'))
-  }
+  applyPreWrapState(pre)
+  activePre=pre
   result=pre
  }
  area.replaceChildren(...(opts?.notice?[hint(opts.notice)]:[]),...(partial?[h('p','muted wrap',partialNotice())]:[]),...(cachedDowngraded&&!(renderMD&&!q)?[hint('文件较大，已以纯文本显示以保证浏览流畅。|Large code file; showing plain text to keep preview responsive.|ファイルが大きいため、快適に表示できるようプレーンテキストで表示しています。')]:[]),...(q?[hint(matchedIdx.length+' '+t('行|lines|行'))]:[]),result)
@@ -1330,7 +1465,7 @@ export function textView(body:HTMLElement,tools:HTMLElement,path:string,name:str
   tools.append(csvToggle)
  }
  if(!wrapToggle){
-  wrapToggle=btn('自动换行：开|Word wrap: On|折り返し：オン',()=>{wordWrap=!wordWrap;render();announceWrap()},'outline')
+  wrapToggle=btn('自动换行：开|Word wrap: On|折り返し：オン',toggleWordWrap,'outline')
   tools.append(wrapToggle)
  }
  if(canCopyAll&&!copyBtn){

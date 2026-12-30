@@ -1286,25 +1286,37 @@ export async function copyStrict(s:string,okText='已复制|Copied|コピーし�
   const cur=document.querySelectorAll<HTMLDialogElement>('dialog[open]')
   return (cur[cur.length-1]||null)!==expectedTopDialog
  }
+ const unavailable=typeof navigator==='undefined'||!navigator.clipboard?.writeText
  try{
-  if(typeof navigator==='undefined'||!navigator.clipboard?.writeText)throw Error('clipboard unavailable')
+  if(unavailable)throw Error('clipboard unavailable')
   await navigator.clipboard.writeText(s)
   if(!isStale())toast(t(okText))
   return true
  }catch{
   if(!silentFallback&&!isStale()&&!isTopDialogChanged()){
    document.querySelectorAll<HTMLDialogElement>('dialog.manualCopyDlg[open]').forEach(old=>old.close())
-   const tip=hint('浏览器未允许自动复制，请选中下方内容手动复制。|Automatic copy was blocked by the browser. Select and copy the text below.|自動コピーできませんでした。下の内容を選択して手動でコピーしてください。')
+   const tip=hint(unavailable
+    ?'当前环境不支持自动写入剪贴板，未自动复制；请选中下方内容手动复制。|Automatic clipboard write is unavailable in this environment; nothing was copied. Select and copy the text below.|この環境ではクリップボードへの自動書き込みを利用できません。自動コピーは行っていません。下の内容を選択して手動でコピーしてください。'
+    :'浏览器拒绝或阻止了自动复制，未自动复制；请选中下方内容手动复制。|Automatic copy was denied or blocked by the browser; nothing was copied. Select and copy the text below.|ブラウザにより自動コピーが拒否または制限されました。自動コピーは行っていません。下の内容を選択して手動でコピーしてください。')
    tip.id='copy-manual-tip-'+(++manualCopySeq)
-   tip.setAttribute('role','status')
+   tip.classList.add('wrap')
+   tip.setAttribute('role','alert')
+   const selLive=h('span','srOnly')
+   selLive.setAttribute('aria-live','polite')
+   selLive.setAttribute('aria-atomic','true')
    const e=h('textarea');e.readOnly=true;e.value=s;e.spellcheck=false
    e.rows=s.includes('\n')?Math.min(8,Math.max(3,s.split('\n').length)):2
    e.setAttribute('aria-label',t('待手动复制的内容|Text to copy manually|手動コピーする内容'))
    e.setAttribute('aria-describedby',tip.id)
-   const selectAllBtn=btn('全选|Select all|すべて選択',()=>{e.focus({preventScroll:true});e.select()},'outline')
+   const selectAllBtn=btn('全选|Select all|すべて選択',()=>{
+    e.focus({preventScroll:true})
+    e.select()
+    selLive.textContent=''
+    queueMicrotask(()=>{if(selLive.isConnected)selLive.textContent=t('已全选内容，请按 Ctrl/Cmd+C 手动复制|All text selected; press Ctrl/Cmd+C to copy manually|内容をすべて選択しました。Ctrl/Cmd+C で手動コピーしてください')})
+   },'outline')
    let d:HTMLDialogElement
    const closeBtn=btn(closeText,()=>d.close(),'end outline')
-   d=modal('请手动复制|Copy manually|手動でコピー',tip,e,row(selectAllBtn,closeBtn))
+   d=modal('请手动复制|Copy manually|手動でコピー',tip,selLive,e,row(selectAllBtn,closeBtn))
    d.classList.add('manualCopyDlg')
    const closeOnAbort=()=>{if(d.open)d.close()}
    opts?.signal?.addEventListener('abort',closeOnAbort,{once:true})

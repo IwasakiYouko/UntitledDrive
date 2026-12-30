@@ -633,6 +633,8 @@ svg{stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-l
 .viewerNotice{font-size:12px;color:var(--stage-text);opacity:.85}
 .mediaStatus{max-width:min(680px,100%);padding:12px 14px;border:1px solid var(--border-strong);border-radius:var(--r-ctl);background:var(--surface);color:var(--text);gap:10px;text-align:left}
 .viewer .mediaStatus{color:var(--stage-text);border-color:var(--stage-text)}
+.viewer .toast{background:var(--stage);color:var(--stage-text);border-color:var(--stage-text)}
+[data-mode="black"] .viewer .toast{background:var(--overlay);color:var(--text);border-color:var(--border-strong)}
 .mediaStatus:empty{display:none}
 .mediaActions{gap:8px}
 .mediaActions button{min-height:44px}
