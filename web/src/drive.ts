@@ -1123,6 +1123,13 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   :[]
  const okCount=okIds.length
  const names=entryNameMap(snapXs)
+ const isOtherOwner=Boolean(targetOwnerId&&state.user?.id&&targetOwnerId!==state.user.id)
+ const copyFailureReason=(f:Data):string=>{
+  if(isOtherOwner&&f?.code==='quota'){
+   return t('目标文件夹所有者空间不足（未占用您的个人配额）|Destination folder owner has insufficient quota (does not use your personal quota)|保存先フォルダ所有者の容量が不足しています（ご自身の容量は消費しません）')
+  }
+  return fileBatchFailureReason(f)
+ }
  const allClean=failed.length===0&&unaccounted.length===0
  const retainedIds=[...failedIds,...unaccounted.map(y=>y.id)]
  if(ctx)ctx.onRefresh(okIds,allClean)
@@ -1142,20 +1149,21 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
    if(canModal){
     return {
      retainedIds,
-     openResult:()=>showFileBatchFailures(duplicate,0,failed,names,focusAfterCopy,{signal:ctx?.signal,note:retainedHint}),
+     openResult:()=>showFileBatchFailures(duplicate,0,failed,names,focusAfterCopy,{signal:ctx?.signal,note:retainedHint,reasonFn:copyFailureReason}),
      fallbackPostClose:()=>toast(failMsg,true)
     }
    }
    return {retainedIds,postClose:()=>toast(failMsg,true)}
   }
   const f0=failed[0]
-  const reason=f0?fileBatchFailureReason(f0):t('未能复制所选项目|Could not copy selected items|選択項目をコピーできませんでした')
+  const reason=f0?copyFailureReason(f0):t('未能复制所选项目|Could not copy selected items|選択項目をコピーできませんでした')
   return {retainedIds,postClose:()=>toast(reason,true)}
  }
- const asyncResults=okResults.filter(r=>r.async===true)
- const skippedResults=okResults.filter(r=>r.skipped===true)
- const overwrittenResults=okResults.filter(r=>r.overwritten===true&&r.async!==true)
- const copiedResults=okResults.filter(r=>r.skipped!==true&&r.overwritten!==true&&r.async!==true)
+ const isAsyncCopyResult=(r:Data)=>r.async===true||Boolean(r.jobId)||r.status==='queued'||r.status==='copying'
+ const asyncResults=okResults.filter(isAsyncCopyResult)
+ const skippedResults=okResults.filter(r=>r.skipped===true&&!isAsyncCopyResult(r))
+ const overwrittenResults=okResults.filter(r=>r.overwritten===true&&!isAsyncCopyResult(r))
+ const copiedResults=okResults.filter(r=>r.skipped!==true&&r.overwritten!==true&&!isAsyncCopyResult(r))
  const renamedResults=copiedResults.filter(r=>Boolean(r.renamedFrom))
  const queuedCount=asyncResults.length||(rawCopyJobs.length>0&&!copiedResults.length&&!overwrittenResults.length&&!skippedResults.length?okCount:0)
  const syncOkCount=Math.max(0,okCount-queuedCount)
@@ -1201,6 +1209,9 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  const summaryMsg=parts.join(' ')
  if(!allClean){
   const partialNote=headSummary?`${headSummary} ${retainedHint}`:retainedHint
+  const openDestAct=queuedCount>0&&!ctx?.isCurrentFolder?.(targetParentId)
+   ?{label:'查看目标目录|Open destination|保存先を開く',onClick:()=>openFolder(targetParentId)}
+   :undefined
   if(canModal){
    return {
     retainedIds,
@@ -1208,7 +1219,9 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
      signal:ctx?.signal,
      queuedCount,
      unconfirmed:unaccounted,
-     note:partialNote
+     note:partialNote,
+     reasonFn:copyFailureReason,
+     extraAction:openDestAct
     }),
     fallbackPostClose:()=>toast(summaryMsg,true)
    }
@@ -6228,7 +6241,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  const triggerCopyViewAndSpaceRefresh=()=>{
   notifySpaceAndFilesChanged()
-  if(signal.aborted){
+  if(isViewStale()){
    if(state.user?.id)window.dispatchEvent(new CustomEvent('fileschanged',{detail:{uid:state.user.id,reason:'change',resync:true}}))
    return
   }
@@ -6260,7 +6273,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      ?'复制已暂停|Copy paused|コピー一時停止'
      :cj.status==='queued'
       ?'等待复制|Copy queued|コピー待機中'
-      :'复制中|Copying|コピー中'
+      :cj.status==='running'
+       ?'复制中|Copying|コピー中'
+       :'状态待确认|Status unknown|状態不明'
     const stateTag=h('span','stateTag warn poolTag',t(stateLabel))
     const skippedCnt=typeof cj.skippedItems==='number'&&cj.skippedItems>0?cj.skippedItems:0
     const failedCnt=typeof cj.failedItems==='number'&&cj.failedItems>0?cj.failedItems:0
@@ -6300,8 +6315,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
        try{
         const res=await post<{id?:string;status?:string;releasedBytes?:number;doneItems?:number}>('/files/copy-jobs/'+id(cj.id)+'/cancel')
         triggerCopyViewAndSpaceRefresh()
-        const doneN=typeof res?.doneItems==='number'&&Number.isFinite(res.doneItems)&&res.doneItems>0?Math.trunc(res.doneItems):0
-        const relB=typeof res?.releasedBytes==='number'&&Number.isFinite(res.releasedBytes)&&res.releasedBytes>0?res.releasedBytes:0
+        if(!res||typeof res!=='object'||res.status!=='cancelled'){
+         toast(t('未收到服务器明确的取消确认，无法确认取消是否已生效（未自动重试）；已触发刷新，请核实目录状态与空间用量。|Did not receive explicit cancellation confirmation from the server (not retried automatically). A refresh has been triggered—verify the folder and space usage.|サーバーから明確な中止確認を受信できませんでした（自動再試行なし）。一覧と容量を更新して状態を確認してください。'),true)
+         return
+        }
+        const doneN=typeof res.doneItems==='number'&&Number.isFinite(res.doneItems)&&res.doneItems>0?Math.trunc(res.doneItems):0
+        const relB=typeof res.releasedBytes==='number'&&Number.isFinite(res.releasedBytes)&&res.releasedBytes>0?res.releasedBytes:0
         const cl=lang()
         const doneMsg=doneN>0&&relB>0
          ?(cl==='en'?`Background copy cancelled: kept ${doneN} completed item(s) and released ${size(relB)} unused reservation.`:cl==='ja'?`バックグラウンドコピーを中止しました：完了済み ${doneN} 件を保持し、未使用の予約容量 ${size(relB)} を解放しました。`:`已取消后台复制：已保留已完成 ${doneN} 项，并释放未用预占 ${size(relB)}。`)
@@ -6336,7 +6355,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
         }
        }
       },()=>{
-       if(signal.aborted||document.querySelector('dialog[open]'))return
+       if(isViewStale()||document.querySelector('dialog[open]'))return
        const nextCopyBtn=!copyBanner.hidden?copyBanner.querySelector<HTMLElement>('button:not(:disabled)'):null
        if(nextCopyBtn)nextCopyBtn.focus({preventScroll:true})
        else focusAfterListAction()
@@ -6355,7 +6374,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    copyBanner.hidden=true
    copyBanner.replaceChildren()
    if(hadActive&&opts?.announceCompletion){
-    announce(t('当前目录的后台复制任务已结束，目录与空间用量已同步更新。|Background copy tasks in this folder have ended; the folder listing and space usage have been updated.|このフォルダのバックグラウンドコピーが終了し、一覧と容量を更新しました。'))
+    announce(t('当前目录的后台复制任务已结束，目录与空间用量已同步更新；请核对实际复制结果。|Background copy tasks in this folder have ended; the folder listing and space usage have been updated—verify the final copied items.|このフォルダのバックグラウンドコピーが終了し、一覧と容量を更新しました。実際のコピー結果をご確認ください。'))
    }
   }
  }

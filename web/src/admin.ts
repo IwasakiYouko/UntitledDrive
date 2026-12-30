@@ -478,9 +478,11 @@ function poolMountNotice(p:Data):HTMLElement|null{
  return null
 }
 function jobBadge(status:string){
- const prefix=status==='done'?'● ':status==='queued'?'↻ ':status==='paused'?'⏸ ':status==='failed'?'! ':'⊘ '
+ const known=['done','queued','running','paused','failed','cancelled'].includes(status)
+ const prefix=status==='done'?'● ':(status==='queued'||status==='running')?'↻ ':status==='paused'?'⏸ ':status==='failed'?'! ':status==='cancelled'?'⊘ ':'? '
  const cls=status==='done'?'stateTag poolTag':status==='failed'?'stateTag bad poolTag':'stateTag warn poolTag'
- return h('span',cls,prefix+statusName(status))
+ const label=known?statusName(status):(status?statusName(status):t('状态未知|Status unknown|状態不明'))
+ return h('span',cls,prefix+label)
 }
 const jobOpToast:Record<string,string>={
  retry:'任务已重新加入后台队列（尚未完成），请刷新查看真实进展。|Job re-queued (not finished yet). Refresh to track real progress.|タスクを再キューしました（未完了）。更新して進捗を確認してください。',
@@ -488,7 +490,15 @@ const jobOpToast:Record<string,string>={
  pause:'任务已暂停，已处理数据已保留。|Job paused. Already-processed data is preserved.|タスクを一時停止しました。処理済みデータは保持されています。',
  cancel:'任务已取消，既有与已处理数据均保持不变。|Job cancelled. Existing and already-processed data is preserved.|タスクを中止しました。既存・処理済みデータは保持されます。'
 }
-function jobActionButtons(j:Data,onUpdated:()=>void):HTMLElement[]{
+function isUncertainAdminJobResponse(e:unknown):boolean{
+ if(isUncertainResponse(e))return true
+ if(e instanceof ApiError){
+  if(e.status===0||(e.status>=200&&e.status<300))return true
+  if(e.status===503)return !e.code||e.code==='database'||e.code==='commit_uncertain'
+ }
+ return false
+}
+function jobActionButtons(j:Data,onUpdated:(closedEarly?:boolean,startToken?:number)=>void,opts?:{signal?:AbortSignal;isStale?:()=>boolean;onRefreshOnly?:()=>void;captureContext?:()=>number}):HTMLElement[]{
  const out:HTMLElement[]=[]
  if(!root()||['done','cancelled'].includes(String(j.status||'')))return out
  const item='/admin/jobs/'+id(String(j.id))
@@ -526,11 +536,122 @@ function jobActionButtons(j:Data,onUpdated:()=>void):HTMLElement[]{
     ?`${t('跨所有者复制|Cross-owner copy|所有者間コピー')} · ${String(j.actorUsername||j.source)} → ${String(j.destOwnerUsername||j.target)}`
     :`${statusName(String(j.kind||''))} · ${String(j.sourceName||j.source)} → ${String(j.targetName||j.target)}`
  const act=(name:string,op:string,cls='')=>{
-  const b=btn(name,()=>ask(name,labelFor(op),async()=>{
-   await post(item+'/'+op)
-   onUpdated()
-   queueMicrotask(()=>toast(t(jobOpToast[op]||done)))
-  }),cls)
+  const expectedStatus=op==='pause'?'paused':op==='cancel'?'cancelled':'queued'
+  const b=btn(name,()=>{
+   const isStale=()=>Boolean(opts?.signal?.aborted||opts?.isStale?.())
+   const startToken=opts?.captureContext?.()
+   const cancelIdle=t('取消|Cancel|キャンセル')
+   const cancelBusy=t('停止等待并关闭|Stop waiting and close|待機を中止して閉じる')
+   const errEl=h('div','error')
+   errEl.setAttribute('role','alert')
+   let submitting=false,submittedOnce=false,closedEarly=false
+   let d:HTMLDialogElement
+   const triggerReadOnlyRefresh=()=>{
+    if(isStale())return
+    if(opts?.onRefreshOnly)opts.onRefreshOnly()
+    else onUpdated(true,startToken)
+   }
+   const cancelBtn:HTMLButtonElement=btn('取消|Cancel|キャンセル',()=>{
+    if(submitting&&!closedEarly){
+     closedEarly=true
+     if(d.open)d.close()
+     if(!isStale()){
+      toast(t('已停止等待并关闭弹窗（不会自动重发）；无法确认服务端是否已生效，请刷新后台任务列表核实。|Stopped waiting and closed the dialog (nothing will be re-sent automatically). It is uncertain whether the server applied the change; refresh Jobs to verify.|待機を中止して閉じました（自動再送は行いません）。サーバー側で反映されたかは未確認のため、タスク一覧を更新して確認してください。'),true)
+     }
+     return
+    }
+    if(d.open)d.close()
+   },'outline')
+   const confirmBtn:HTMLButtonElement=btn(name,async()=>{
+    if(submitting||submittedOnce||isStale())return
+    submitting=true
+    submittedOnce=true
+    confirmBtn.disabled=true
+    cancelBtn.textContent=cancelBusy
+    errEl.textContent=''
+    try{
+     const res:unknown=await post(item+'/'+op)
+     submitting=false
+     const closedByUser=closedEarly||!d.open
+     if(d.open)d.close()
+     if(isStale())return
+     const returnedStatus=isPlainObj(res)&&typeof res.status==='string'?res.status.trim():''
+     const knownStatus=['done','queued','running','paused','failed','cancelled'].includes(returnedStatus)
+     if(returnedStatus===expectedStatus){
+      onUpdated(closedByUser,startToken)
+      const msg=t(jobOpToast[op]||done)
+      queueMicrotask(()=>{if(!isStale())toast(msg)})
+      return
+     }
+     triggerReadOnlyRefresh()
+     if(knownStatus){
+      const l=lang()
+      const stLabel=statusName(returnedStatus)
+      const msg=l==='en'
+       ?`Server returned job status "${stLabel}"; refreshed the jobs list to verify.`
+       :l==='ja'
+        ?`サーバーはタスク状態「${stLabel}」を返しました。最新状態を確認するため一覧を更新しました。`
+        :`服务器返回的最新任务状态为「${stLabel}」，已触发只读刷新以核实。`
+      queueMicrotask(()=>{if(!isStale())toast(msg,returnedStatus==='failed')})
+     }else if(!closedByUser){
+      const uncMsg=t('未收到服务器明确的状态确认，无法确认该任务操作是否已生效（不会自动重发）；已触发只读刷新，请核实任务最新状态。|Did not receive explicit job status confirmation from the server (nothing will be re-sent automatically). A read-only refresh has been triggered—verify the job’s latest status.|サーバーから明確な状態確認を受信できませんでした（自動再送は行いません）。一覧を読み取り専用で更新して最新状態を確認してください。')
+      queueMicrotask(()=>{if(!isStale())toast(uncMsg,true)})
+     }
+    }catch(e){
+     submitting=false
+     const closedByUser=closedEarly||!d.open
+     if(e instanceof ApiError&&e.status===401){
+      if(d.open)d.close()
+      return
+     }
+     if(isStale()){
+      if(d.open)d.close()
+      return
+     }
+     if(isUncertainAdminJobResponse(e)){
+      if(d.open)d.close()
+      triggerReadOnlyRefresh()
+      if(!closedByUser){
+       toast(t('未收到服务器完整响应，无法确认该任务操作是否已生效（不会自动重发）；已触发只读刷新，请核实任务最新状态。|Did not receive a complete server response; it is uncertain whether the job action took effect (nothing will be re-sent automatically). A read-only refresh has been triggered—verify the latest job status.|サーバーから完全な応答を受信できなかったため、操作が反映されたか確認できません（自動再送は行いません）。一覧を更新して最新状態を確認してください。'),true)
+      }
+      return
+     }
+     if(e instanceof ApiError&&(e.status===404||e.status===409)){
+      if(d.open)d.close()
+      triggerReadOnlyRefresh()
+      toast(message(e),true)
+      return
+     }
+     if(isCopy&&op==='retry'&&e instanceof ApiError&&e.status===507&&e.code==='quota'){
+      if(d.open)d.close()
+      triggerReadOnlyRefresh()
+      toast(t('目标文件夹所有者配额不足，未能重新排队复制任务（已完成项不受影响）。|Destination folder owner does not have enough quota to re-queue this copy job (completed items remain intact).|保存先フォルダ所有者の容量が不足しているため、このコピータスクを再キューできませんでした（完了済み項目は保持されます）。'),true)
+      return
+     }
+     if(d.open){
+      submittedOnce=false
+      confirmBtn.disabled=false
+      cancelBtn.textContent=cancelIdle
+      errEl.textContent=message(e)
+      confirmBtn.focus({preventScroll:true})
+     }else{
+      toast(message(e),true)
+     }
+    }
+   },op==='cancel'?'danger':cls||'primary')
+   d=modal(name,h('p','wrap',labelFor(op)),errEl,row(cancelBtn,confirmBtn))
+   const onAbort=()=>{if(d.open)d.close()}
+   opts?.signal?.addEventListener('abort',onAbort,{once:true})
+   d.addEventListener('close',()=>{
+    opts?.signal?.removeEventListener('abort',onAbort)
+    if(submitting&&!closedEarly){
+     closedEarly=true
+     if(!isStale()){
+      toast(t('已停止等待并关闭弹窗（不会自动重发）；无法确认服务端是否已生效，请刷新后台任务列表核实。|Stopped waiting and closed the dialog (nothing will be re-sent automatically). It is uncertain whether the server applied the change; refresh Jobs to verify.|待機を中止して閉じました（自動再送は行いません）。サーバー側で反映されたかは未確認のため、タスク一覧を更新して確認してください。'),true)
+     }
+    }
+   },{once:true})
+  },cls)
   b.dataset.jobRole=op
   b.setAttribute('aria-label',`${t(name)}：${jobCtx}`)
   return b
@@ -758,7 +879,8 @@ function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
   }
  }
  if(compact&&root()){
-  box.append(row(...jobActionButtons(j,state.refresh),btn('查看后台任务|View jobs|タスク一覧',()=>goAdminJobs(),'outline')))
+  const poolRouteHash=location.hash
+  box.append(row(...jobActionButtons(j,()=>{if(!signal?.aborted&&location.hash===poolRouteHash)state.refresh()},{signal,isStale:()=>Boolean(signal?.aborted||location.hash!==poolRouteHash||!box.isConnected)}),btn('查看后台任务|View jobs|タスク一覧',()=>goAdminJobs(),'outline')))
  }
  return box
 }
@@ -4262,6 +4384,8 @@ function nodeEnrollments(signal?:AbortSignal){
 }
 function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void>)=>void){
  const path='/admin/jobs',box=div(),ops=row()
+ const mountHash=location.hash
+ const isViewStale=()=>Boolean(signal?.aborted||location.hash!==mountHash)
  if(root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>openTransfers('',{signal})))
  const filter=input('q','search')
  filter.placeholder=t('筛选|Filter|絞り込み')
@@ -4304,25 +4428,44 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
  jobsLive.setAttribute('aria-atomic','true')
  const table=div()
  let rows:Data[]=[]
- let loadedOnce=false,reqSeq=0,announceSeq=0,focusWaitSeq=0
+ let loadedOnce=false,reqSeq=0,announceSeq=0,focusWaitSeq=0,userSwitchGen=0
  let presetKind=initKind,announcedPreset=false,missingJobNotice=''
  let reqCtrl:AbortController|null=null
  let pendingJobFocus:{id:string;role:string}|null=null
+ let pendingSilentReload=false,needsOnlineRefresh=false,offlineDuringLoad=false
+ let activeCardJobId=''
  const openIds=new Set<string>()
+ const hasActiveJobs=()=>rows.some(r=>['queued','running','paused'].includes(String(r.status||'')))
+ const markSwitchedToJob=(targetId:string)=>{
+  if(!targetId)return
+  if(activeCardJobId&&activeCardJobId!==targetId)userSwitchGen++
+  activeCardJobId=targetId
+  if(pendingJobFocus&&pendingJobFocus.id!==targetId){
+   pendingJobFocus=null
+   focusWaitSeq++
+   userSwitchGen++
+  }
+ }
+ table.addEventListener('focusin',ev=>{
+  const cardEl=ev.target instanceof Element?ev.target.closest<HTMLElement>('[data-job-id]'):null
+  const jid=cardEl?.dataset.jobId||''
+  if(jid)markSwitchedToJob(jid)
+ },{signal})
  const announceJobs=(msg:string)=>{
-  if(!msg||signal?.aborted||!box.isConnected)return
+  if(!msg||isViewStale()||!box.isConnected)return
   const s=++announceSeq
   jobsLive.textContent=''
-  window.setTimeout(()=>{if(!signal?.aborted&&s===announceSeq&&box.isConnected)jobsLive.textContent=msg},50)
+  window.setTimeout(()=>{if(!isViewStale()&&s===announceSeq&&box.isConnected)jobsLive.textContent=msg},50)
  }
  const canFocusJobs=()=>{
-  if(signal?.aborted||!box.isConnected||document.querySelector('dialog[open]'))return false
+  if(isViewStale()||!box.isConnected||document.querySelector('dialog[open]'))return false
   const active=document.activeElement
   return !active||active===document.body||!active.isConnected||box.contains(active)
  }
  const clearJobsFilters=(moveFocus=false)=>{
   pendingJobFocus=null
   focusWaitSeq++
+  userSwitchGen++
   kindFilter.value=''
   statusFilter.value=''
   filter.value=''
@@ -4364,7 +4507,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
  }
  const restoreJobCardFocus=(targetId:string,targetRole:string,waitSeq?:number)=>{
   const myFocusSeq=waitSeq??++focusWaitSeq
-  if(signal?.aborted||!box.isConnected||myFocusSeq!==focusWaitSeq)return
+  if(isViewStale()||!box.isConnected||myFocusSeq!==focusWaitSeq)return
   const openDlg=document.querySelector<HTMLDialogElement>('dialog[open]')
   if(openDlg){
    openDlg.addEventListener('close',()=>{queueMicrotask(()=>restoreJobCardFocus(targetId,targetRole,myFocusSeq))},{once:true})
@@ -4453,14 +4596,37 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    if(reused&&reused.dataset.jobSig===sig)return reused
    const bar=row()
    if(root()&&!['done','cancelled'].includes(String(r.status||''))){
-    bar.append(...jobActionButtons(r,()=>{pendingJobFocus={id:jid,role:'summary'};void reloadJobs(false)}))
+    bar.append(...jobActionButtons(r,(closedEarly?:boolean,startToken?:number)=>{
+     if(isViewStale()||!box.isConnected)return
+     const stayedOnJob=!closedEarly&&(startToken===undefined||startToken===userSwitchGen)
+     if(stayedOnJob){
+      pendingJobFocus={id:jid,role:'summary'}
+      void reloadJobs(false)
+     }else if(reqCtrl){
+      pendingSilentReload=true
+     }else{
+      void reloadJobs(false)
+     }
+    },{
+     signal,
+     isStale:()=>isViewStale()||!box.isConnected,
+     captureContext:()=>{activeCardJobId=jid;return userSwitchGen},
+     onRefreshOnly:()=>{
+      if(isViewStale()||!box.isConnected)return
+      if(reqCtrl)pendingSilentReload=true
+      else void reloadJobs(false)
+     }
+    }))
    }
    const more=h('details')
    const summary=h('summary','',t('详情|Details|詳細'))
    summary.dataset.jobRole='summary'
    more.append(summary,facts(r))
    more.open=openIds.has(jid)
-   more.addEventListener('toggle',()=>{if(more.open)openIds.add(jid);else openIds.delete(jid)})
+   more.addEventListener('toggle',()=>{
+    if(more.open){openIds.add(jid);markSwitchedToJob(jid)}
+    else openIds.delete(jid)
+   })
    more.addEventListener('keydown',e=>{
     if(e.key==='Escape'&&more.open){e.preventDefault();e.stopPropagation();more.open=false;summary.focus({preventScroll:true})}
    })
@@ -4484,23 +4650,29 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    restoreJobCardFocus(focusedId,focusedRole)
   }
  }
- filter.oninput=()=>{if(!filterIme.guard()){pendingJobFocus=null;focusWaitSeq++;missingJobNotice='';renderJobs()}}
- filter.addEventListener('compositionend',()=>{pendingJobFocus=null;focusWaitSeq++;missingJobNotice='';renderJobs()},{signal})
- kindFilter.onchange=()=>{pendingJobFocus=null;focusWaitSeq++;missingJobNotice='';if(kindFilter.value!==presetKind)presetKind='';renderJobs()}
- statusFilter.onchange=()=>{pendingJobFocus=null;focusWaitSeq++;missingJobNotice='';renderJobs()}
+ filter.oninput=()=>{if(!filterIme.guard()){pendingJobFocus=null;focusWaitSeq++;userSwitchGen++;missingJobNotice='';renderJobs()}}
+ filter.addEventListener('compositionend',()=>{pendingJobFocus=null;focusWaitSeq++;userSwitchGen++;missingJobNotice='';renderJobs()},{signal})
+ kindFilter.onchange=()=>{pendingJobFocus=null;focusWaitSeq++;userSwitchGen++;missingJobNotice='';if(kindFilter.value!==presetKind)presetKind='';renderJobs()}
+ statusFilter.onchange=()=>{pendingJobFocus=null;focusWaitSeq++;userSwitchGen++;missingJobNotice='';renderJobs()}
  const reloadJobs=async(manual=false,fromRetry=false)=>{
-  if(signal?.aborted)return
+  if(isViewStale())return
+  if(typeof navigator!=='undefined'&&navigator.onLine===false&&!manual&&loadedOnce){
+   needsOnlineRefresh=true
+   return
+  }
   reqCtrl?.abort()
   const ctrl=new AbortController()
   reqCtrl=ctrl
+  offlineDuringLoad=false
   const mySeq=++reqSeq
   if(!loadedOnce)box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   try{
    const res:unknown=await api(path,'GET',undefined,ctrl.signal)
-   if(signal?.aborted||ctrl.signal.aborted||mySeq!==reqSeq)return
+   if(isViewStale()||ctrl.signal.aborted||mySeq!==reqSeq)return
    if(!isPlainObj(res)||!Array.isArray(res.items)||(res.items as unknown[]).some(j=>!isPlainObj(j))){
     throw Error(t('后台任务列表返回格式异常，请稍后重试。|Invalid background jobs response. Please retry.|バックグラウンドタスク一覧の応答形式が不正です。再試行してください。'))
    }
+   needsOnlineRefresh=false
    rows=res.items as Data[]
    for(const r of rows){
     const rk=String(r.kind||'')
@@ -4532,7 +4704,9 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
     announceJobs(msg)
    }
   }catch(e){
-   if(signal?.aborted||ctrl.signal.aborted||mySeq!==reqSeq)return
+   if(isViewStale()||ctrl.signal.aborted||mySeq!==reqSeq)return
+   if(e instanceof DOMException&&e.name==='AbortError')return
+   if(!(e instanceof ApiError&&e.status===401))needsOnlineRefresh=true
    if(!loadedOnce){
     const errEl=h('div','error',message(e))
     errEl.setAttribute('role','alert')
@@ -4545,9 +4719,57 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
     announceJobs(errMsg)
    }
   }finally{
-   if(reqCtrl===ctrl)reqCtrl=null
+   if(reqCtrl===ctrl){
+    reqCtrl=null
+    offlineDuringLoad=false
+    if(pendingSilentReload&&!isViewStale()&&box.isConnected){
+     pendingSilentReload=false
+     queueMicrotask(()=>{if(!isViewStale()&&box.isConnected&&!reqCtrl)void reloadJobs(false)})
+    }
+   }
   }
  }
+ const resumeJobsOnReconnect=()=>{
+  if(isViewStale()||!box.isConnected||(typeof navigator!=='undefined'&&navigator.onLine===false))return
+  if(offlineDuringLoad&&reqCtrl){
+   offlineDuringLoad=false
+   const stale=reqCtrl
+   reqCtrl=null
+   reqSeq++
+   stale.abort()
+   needsOnlineRefresh=true
+  }
+  if(!loadedOnce||needsOnlineRefresh){
+   needsOnlineRefresh=false
+   void reloadJobs(false)
+  }
+ }
+ window.addEventListener('offline',()=>{
+  if(isViewStale())return
+  if(reqCtrl)offlineDuringLoad=true
+  if(!loadedOnce||reqCtrl||hasActiveJobs())needsOnlineRefresh=true
+ },{signal})
+ window.addEventListener('pagehide',ev=>{
+  if(!ev.persisted||isViewStale())return
+  offlineDuringLoad=false
+  if(reqCtrl){
+   reqSeq++
+   reqCtrl.abort()
+   reqCtrl=null
+   needsOnlineRefresh=true
+  }else if(!loadedOnce||hasActiveJobs()){
+   needsOnlineRefresh=true
+  }
+ },{signal})
+ window.addEventListener('online',resumeJobsOnReconnect,{signal})
+ window.addEventListener('pageshow',ev=>{if(ev.persisted)resumeJobsOnReconnect()},{signal})
+ document.addEventListener('visibilitychange',()=>{
+  if(document.hidden){
+   if(!isViewStale()&&hasActiveJobs())needsOnlineRefresh=true
+   return
+  }
+  resumeJobsOnReconnect()
+ },{signal})
  onRegisterRefresh?.(()=>reloadJobs(true))
  void reloadJobs(false)
  return div(ops,box)
@@ -4820,7 +5042,8 @@ function records(key:string,signal?:AbortSignal){
  if(key==='links'&&!r.revokedAt)bar.append(command('撤销|Revoke|取り消す','',()=>del(item)))
  if(key==='history')bar.append(command('还原|Restore|復元','restore'))
  if(key==='jobs'&&root()&&!['done','cancelled'].includes(r.status)){
- bar.append(...jobActionButtons(r,state.refresh))
+  const recRouteHash=location.hash
+  bar.append(...jobActionButtons(r,()=>{if(!signal?.aborted&&location.hash===recRouteHash)state.refresh()},{signal,isStale:()=>Boolean(signal?.aborted||location.hash!==recRouteHash||!box.isConnected)}))
  }
  if(key==='pools'&&root()){
  const poolLabel=String(r.name||r.id)
