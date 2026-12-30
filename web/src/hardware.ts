@@ -121,7 +121,10 @@ export function hardwarePanel(opts:HardwarePanelOptions){
  let benchGen=0
  let lastBenchStatus=String(view.benchmark?.status||'idle')
  let lastRenderSig=''
+ let renderSeq=0
  let actionError=''
+ let lastAnnouncedBenchErr=''
+ let lastAnnouncedActionErr=''
  let disposed=false
 
  const clearPoll=()=>{if(pollTimer){clearTimeout(pollTimer);pollTimer=0}}
@@ -132,10 +135,11 @@ export function hardwarePanel(opts:HardwarePanelOptions){
   srLive.textContent=''
   window.setTimeout(()=>{if(!disposed&&seq===announceSeq&&host.isConnected)srLive.textContent=msg},50)
  }
- const restoreControlFocus=(preferred:string[])=>{
+ const restoreControlFocus=(preferred:string[],sinceRender?:number)=>{
   if(disposed||!host.isConnected||document.querySelector('dialog[open]'))return
+  if(sinceRender!==undefined&&renderSeq===sinceRender)return
   const active=document.activeElement
-  if(active&&active!==document.body&&active.isConnected&&contentHost.contains(active))return
+  if(active&&active!==document.body&&active.isConnected)return
   for(const key of preferred){
    const el=contentHost.querySelector<HTMLElement>(`[data-hw-focus="${key}"]`)
    if(el&&!(el as HTMLButtonElement).disabled){el.focus({preventScroll:true});return}
@@ -160,6 +164,7 @@ export function hardwarePanel(opts:HardwarePanelOptions){
 
  const pollOnce=async(manual=false)=>{
   if(disposed||!host.isConnected)return
+  const beforeRender=renderSeq
   if(manual)actionError=''
   clearPoll()
   abortPoll()
@@ -185,22 +190,18 @@ export function hardwarePanel(opts:HardwarePanelOptions){
    render(manual)
    if(prevSt==='running'&&st!==prevSt){
     if(st==='completed')announce(t('磁盘基准测试已完成。|Disk benchmark completed.|ディスクベンチマークが完了しました。'))
-    else if(st==='failed')announce(t('磁盘基准测试失败，已回退保守默认值。|Disk benchmark failed; conservative defaults restored.|ディスクベンチマークに失敗しました（保守的デフォルトへ回退）。'))
+    else if(st==='failed'&&!view.benchmark?.error)announce(t('磁盘基准测试失败，已回退保守默认值。|Disk benchmark failed; conservative defaults restored.|ディスクベンチマークに失敗しました（保守的デフォルトへ回退）。'))
     else if(st==='cancelled')announce(t('磁盘基准测试已取消并清理临时文件。|Disk benchmark cancelled and temporary files cleaned up.|ディスクベンチマークを中止し一時ファイルを削除しました。'))
    }else if(manual){
-    const msg=t('硬件检测状态已刷新|Hardware detection refreshed|ハードウェア検出状態を更新しました')
-    toast(msg)
-    announce(msg)
+    toast(t('硬件检测状态已刷新|Hardware detection refreshed|ハードウェア検出状態を更新しました'))
    }
   }catch(e){
    if(disposed||ctrl.signal.aborted||mySeq!==pollSeq)return
    if(!manual&&e instanceof ApiError&&e.status===403){clearPoll();return}
    if(manual){
-    const errMsg=t('刷新检测失败：|Failed to refresh detection: |検出の更新に失敗しました：')+message(e)
-    actionError=errMsg
+    actionError=t('刷新检测失败：|Failed to refresh detection: |検出の更新に失敗しました：')+message(e)
     render(true)
-    toast(errMsg,true)
-    restoreControlFocus(['refresh','cancel','start'])
+    restoreControlFocus(['refresh','cancel','start'],beforeRender)
    }else{
     schedulePoll()
    }
@@ -220,6 +221,7 @@ export function hardwarePanel(opts:HardwarePanelOptions){
  }
 
  const startBench=async()=>{
+  const beforeRender=renderSeq
   skipped=false
   selectedId=''
   userPicked=false
@@ -239,27 +241,24 @@ export function hardwarePanel(opts:HardwarePanelOptions){
    notify()
    render(true)
    announce(t('磁盘基准测试已开始。|Disk benchmark started.|ディスクベンチマークを開始しました。'))
-   restoreControlFocus(['cancel','start'])
+   restoreControlFocus(['cancel','start'],beforeRender)
   }catch(e){
    if(disposed||mySeq!==pollSeq)return
    if(e instanceof ApiError&&e.status===409){
     await pollOnce(false)
-    const msg=t('已有磁盘基准测试正在执行，已同步当前进度（同时仅允许运行一个测速任务）。|A disk benchmark is already running; synced current progress (only one run allowed at a time).|ディスクベンチマークが既に実行中のため進捗を同期しました（同時実行は1件のみ）。')
-    toast(msg)
-    announce(msg)
-    restoreControlFocus(['cancel','start'])
+    toast(t('已有磁盘基准测试正在执行，已同步当前进度（同时仅允许运行一个测速任务）。|A disk benchmark is already running; synced current progress (only one run allowed at a time).|ディスクベンチマークが既に実行中のため進捗を同期しました（同時実行は1件のみ）。'))
+    restoreControlFocus(['cancel','start'],beforeRender)
     return
    }
    if(e instanceof ApiError&&e.code==='reauth')throw e
-   const errMsg=t('无法启动磁盘基准测试：|Could not start disk benchmark: |ディスクベンチマークを開始できませんでした：')+message(e)
-   actionError=errMsg
+   actionError=t('无法启动磁盘基准测试：|Could not start disk benchmark: |ディスクベンチマークを開始できませんでした：')+message(e)
    render(true)
-   toast(errMsg,true)
-   restoreControlFocus(['start','refresh'])
+   restoreControlFocus(['start','refresh'],beforeRender)
   }
  }
 
  const cancelBench=async()=>{
+  const beforeRender=renderSeq
   actionError=''
   benchGen++
   clearPoll()
@@ -277,15 +276,13 @@ export function hardwarePanel(opts:HardwarePanelOptions){
    userPicked=false
    notify()
    await pollOnce(false)
-   restoreControlFocus(['start','refresh'])
+   restoreControlFocus(['start','refresh'],beforeRender)
   }catch(e){
    if(disposed||mySeq!==pollSeq)return
    if(e instanceof ApiError&&e.code==='reauth')throw e
-   const errMsg=t('无法取消磁盘基准测试：|Could not cancel disk benchmark: |ディスクベンチマークを中止できませんでした：')+message(e)
-   actionError=errMsg
+   actionError=t('无法取消磁盘基准测试：|Could not cancel disk benchmark: |ディスクベンチマークを中止できませんでした：')+message(e)
    render(true)
-   toast(errMsg,true)
-   restoreControlFocus(['cancel','start','refresh'])
+   restoreControlFocus(['cancel','start','refresh'],beforeRender)
   }
  }
 
@@ -402,10 +399,11 @@ export function hardwarePanel(opts:HardwarePanelOptions){
      const skipBtn=btn(
       skipped?'✓ 已跳过基准测试（按检测/保守默认）|✓ Benchmark skipped|✓ 計測をスキップ済み':'跳过基准测试|Skip benchmark|計測をスキップ',
       ()=>{
+       const beforeRender=renderSeq
        skipped=true
        notify()
        render(true)
-       restoreControlFocus(['skip','start'])
+       restoreControlFocus(['skip','start'],beforeRender)
       },skipped?'primary':'outline')
      skipBtn.dataset.hwFocus='skip'
      benchActions.push(skipBtn)
@@ -413,18 +411,34 @@ export function hardwarePanel(opts:HardwarePanelOptions){
    }
    if(opts.mode==='admin'&&benchStatus!=='running'){
     const refreshDetectBtn=btn('刷新检测|Refresh detection|検出を更新',async()=>{
+     const beforeRender=renderSeq
      await pollOnce(true)
-     restoreControlFocus(['refresh','cancel','start'])
+     restoreControlFocus(['refresh','cancel','start'],beforeRender)
     },'outline')
     refreshDetectBtn.dataset.hwFocus='refresh'
     benchActions.push(refreshDetectBtn)
    }
   }
 
-  const benchErrEl=bench.error&&benchStatus!=='completed'?h('p','error snapAlert wrap',String(bench.error)):null
-  if(benchErrEl)benchErrEl.setAttribute('role','alert')
+  const benchErrText=bench.error&&benchStatus!=='completed'?String(bench.error):''
+  const benchErrEl=benchErrText?h('p','error snapAlert wrap',benchErrText):null
+  if(benchErrEl){
+   if(benchErrText!==lastAnnouncedBenchErr){
+    lastAnnouncedBenchErr=benchErrText
+    benchErrEl.setAttribute('role','alert')
+   }
+  }else{
+   lastAnnouncedBenchErr=''
+  }
   const actionErrEl=actionError?h('p','error snapAlert wrap',actionError):null
-  if(actionErrEl)actionErrEl.setAttribute('role','alert')
+  if(actionErrEl){
+   if(actionError!==lastAnnouncedActionErr){
+    lastAnnouncedActionErr=actionError
+    actionErrEl.setAttribute('role','alert')
+   }
+  }else{
+   lastAnnouncedActionErr=''
+  }
   const benchCard=card(
    row(title('可选磁盘基准测试|Optional disk benchmark|任意のディスクベンチマーク'),h('div','envCheckBadges',h('span',bBadgeCls,bBadgeTxt))),
    costNote,
@@ -492,15 +506,17 @@ export function hardwarePanel(opts:HardwarePanelOptions){
   const adminProfileActions:Child[]=[]
   if(opts.mode==='admin'&&opts.canControl&&opts.onApplyProfile){
    const applyBtn=btn('保存所选硬件档案|Save selected profile|選択プロファイルを保存',async()=>{
+    const beforeRender=renderSeq
     await opts.onApplyProfile!(effectiveProfile(),false)
     toast(t('硬件档案记录已保存并记入设置历史（已保留当前手动调整的运行时设置）。|Hardware profile record saved to settings history (existing custom runtime settings preserved).|プロファイル記録を保存しました（手動調整済みのランタイム設定は維持）。'))
-    if(!disposed&&host.isConnected){await pollOnce(false);restoreControlFocus(['apply','restore'])}
+    if(!disposed&&host.isConnected){await pollOnce(false);restoreControlFocus(['apply','restore'],beforeRender)}
    },'primary')
    applyBtn.dataset.hwFocus='apply'
    const restoreBtn=btn('恢复档案默认值|Restore profile defaults|プロファイル既定値に戻す',async()=>{
+    const beforeRender=renderSeq
     await opts.onApplyProfile!(effectiveProfile(),true)
     toast(t('已恢复已接入运行时项（转存并行 1、小文件打包 4 MiB、完整转码关闭）并记入设置历史。|Restored runtime-adopted defaults (workers=1, packMiB=4, transcode=off) and recorded in settings history.|ランタイム適用項目（並列1・梱包4 MiB・フル変換オフ）を復元し履歴に記録しました。'))
-    if(!disposed&&host.isConnected){await pollOnce(false);restoreControlFocus(['restore','apply'])}
+    if(!disposed&&host.isConnected){await pollOnce(false);restoreControlFocus(['restore','apply'],beforeRender)}
    },'outline')
    restoreBtn.dataset.hwFocus='restore'
    adminProfileActions.push(applyBtn,restoreBtn)
@@ -620,6 +636,7 @@ export function hardwarePanel(opts:HardwarePanelOptions){
    }
   }
 
+  renderSeq++
   contentHost.replaceChildren(detCard,benchCard,profCard,...(cacheCard?[cacheCard]:[]))
   if(canRestoreFocus){
    let target=contentHost.querySelector<HTMLElement>(`[data-hw-focus="${focusKey}"]:not(:disabled)`)
