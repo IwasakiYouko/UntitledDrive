@@ -110,7 +110,9 @@ type TaskControl={
  onForeground:()=>void
  onPageHide:()=>void
  onPageShow:()=>void
+ onStorageChange:()=>void
  sessionId:()=>string
+ canReopenResume:()=>boolean
  state:()=>TaskRowState
  label:()=>string
  abandonCancelAndResume:()=>void
@@ -228,10 +230,12 @@ function syncQueueSummary(){
   return
  }
  const rows=Array.from(tasks.querySelectorAll<HTMLElement>('.taskItem'))
+ const curUid=state.user?.id||''
  let uploading=0,waiting=0,cancelling=0,queued=0,paused=0,unsavedPaused=0,serverSessions=0,doneCount=0,uncertainCount=0,cancelPendingCount=0,errCount=0
  for(const r of rows){
   const st=(r.dataset.taskState||'') as TaskRowState|''
-  const hasSess=r.dataset.hasSession==='1'
+  const sid=r.dataset.sessionId||''
+  const hasSess=r.dataset.hasSession==='1'&&sid!==''
   if(st!=='done'&&hasSess)serverSessions++
   if(st==='uploading')uploading++
   else if(st==='waiting')waiting++
@@ -239,7 +243,9 @@ function syncQueueSummary(){
   else if(st==='queued')queued++
   else if(st==='paused'){
    paused++
-   if(!hasSess)unsavedPaused++
+   const taskCtl=sid?findActiveTask(sid):undefined
+   const resumableOnReopen=taskCtl?taskCtl.canReopenResume():(hasSess&&hasReadableResumeStamp(sid,curUid))
+   if(!resumableOnReopen)unsavedPaused++
   }
   else if(st==='done')doneCount++
   else if(st==='uncertain')uncertainCount++
@@ -484,6 +490,11 @@ document.addEventListener('visibilitychange',()=>{
  if(document.hidden)return
  for(const ctl of [...activeTasks])ctl.onForeground()
 })
+window.addEventListener('storage',ev=>{
+ if(ev.key!==null&&!ev.key.startsWith('drive.upload.'))return
+ for(const ctl of [...activeTasks])ctl.onStorageChange()
+ syncQueueSummary()
+})
 
 export function dropUploadTask(uploadId:string){
  if(!uploadId)return
@@ -497,7 +508,8 @@ const uploadKey=(uploadId:string)=>'drive.upload.'+uploadId
 
 function readStamp(uploadId:string):ResumeStamp|null{
  if(!uploadId)return null
- const raw=localStorage.getItem(uploadKey(uploadId))
+ let raw:string|null=null
+ try{raw=localStorage.getItem(uploadKey(uploadId))}catch{return null}
  if(raw===null)return null
  if(/^\d+$/.test(raw))return {lm:Number(raw)}
  try{
@@ -517,10 +529,28 @@ function readStamp(uploadId:string):ResumeStamp|null{
  }catch{}
  return null
 }
-function saveStamp(uploadId:string,file:File,tus:boolean){
+function hasReadableResumeStamp(uploadId:string,uid=state.user?.id||''):boolean{
+ if(!uploadId)return false
+ const stamp=readStamp(uploadId)
+ if(!stamp||typeof stamp.lm!=='number')return false
+ return !stamp.uid||stamp.uid===uid
+}
+function canResumeFileAfterLeave(uploadId:string,uid:string,file:File):boolean{
+ if(!uploadId)return false
+ const stamp=readStamp(uploadId)
+ if(!stamp||typeof stamp.lm!=='number'||stamp.lm!==file.lastModified)return false
+ if(stamp.name!==undefined&&stamp.name!==file.name)return false
+ if(stamp.size!==undefined&&stamp.size!==file.size)return false
+ return !stamp.uid||stamp.uid===uid
+}
+function saveStamp(uploadId:string,file:File,tus:boolean):boolean{
+ const uid=state.user?.id||''
  try{
   localStorage.setItem(uploadKey(uploadId),JSON.stringify({lm:file.lastModified,uid:state.user?.id,name:file.name,size:file.size,tus}))
- }catch{}
+ }catch{
+  return false
+ }
+ return canResumeFileAfterLeave(uploadId,uid,file)
 }
 function markCancelPending(uploadId:string,info?:{uid?:string;name?:string;size?:number;tus?:boolean}){
  if(!uploadId)return
@@ -553,7 +583,8 @@ function clearCancelPending(uploadId:string){
  notifyUploadStateChanged(prev.uid||uid,uploadId)
 }
 export function forgetUpload(uploadId:string){
- if(uploadId)localStorage.removeItem(uploadKey(uploadId))
+ if(!uploadId)return
+ try{localStorage.removeItem(uploadKey(uploadId))}catch{}
 }
 export function canResume(record:Data):boolean{
  const stamp=readStamp(String(record.id||''))
@@ -1736,6 +1767,18 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   const uploadId=()=>session?decodeURIComponent(session.split('/').pop()||''):''
   const tusHeader=():Record<string,string>=>tusHeadersFor(isTus)
   const forget=()=>{const k=uploadId();if(k)forgetUpload(k)}
+  const formatPausedStatus=()=>{
+   const pct=file.size>0?Math.floor((lastOffset/file.size)*100)+'% · ':''
+   let note=''
+   if(!session){
+    note=t('（尚未建立服务端断点，关闭页面将丢失此任务）| (no server checkpoint yet; closing the page will lose this task)|（サーバー中断位置が未作成のため、ページを閉じると失われます）')
+   }else if(canResumeFileAfterLeave(uploadId(),owner?.id||'',file)){
+    note=t('（已保存断点，离页后可在「未完成上传」续传）| (checkpoint saved; resumable in Unfinished uploads after leaving)|（中断位置を保存済み。離脱後も「未完了アップロード」から再開可能）')
+   }else{
+    note=t('（服务端已保留当前进度，但本机续传记录未保存，请留在本页继续；关闭页面后将无法从「未完成上传」续传，仅可核实状态或取消）| (server progress is kept, but the local resume record could not be saved; stay on this page to continue—closing it prevents resuming from Unfinished uploads, leaving only verify or cancel)|（サーバー側の進捗は保持されますが、本端末の再開記録を保存できなかったため、このページのまま再開してください。閉じると「未完了アップロード」からは再開できず、状態確認または中止のみになります）')
+   }
+   return '⏸ '+t('已暂停|Paused|一時停止')+' · '+pct+size(file.size)+note
+  }
   const setStatus=(text:string,isErr=false,live:'polite'|'assertive'|'off'=isErr?'assertive':'polite',isUncertain=false)=>{
    status.textContent=text
    status.classList.toggle('taskError',isErr)
@@ -2444,6 +2487,12 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    },
    onForeground:()=>{notifyNetworkRestored(false);reconcileInterruptedOnRestore()},
    onPageShow:()=>{notifyNetworkRestored(false);reconcileInterruptedOnRestore()},
+   onStorageChange:()=>{
+    if(!paused||sessionUncertain||!session||running||cancelling||cancelPending||resolving||completedDone||cancelled||!line.isConnected||epoch!==queueEpoch||state.user!==owner)return
+    const remSec=currentRetryWaitSec()
+    const nextText=formatPausedStatus()
+    setStatus(remSec>0?nextText+' · '+pausedWaitSuffix(remSec):nextText,false,'off')
+   },
    onPageHide:()=>{
     batchInterrupted=true
     abortPageShowProbe()
@@ -2485,13 +2534,17 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     renderRecoveryActions(hSeq,{kind:'transient'},new TypeError())
    },
    sessionId:uploadId,
+   canReopenResume:()=>Boolean(session&&canResumeFileAfterLeave(uploadId(),owner?.id||'',file)),
    state:()=>((line.dataset.taskState||'queued') as TaskRowState),
    label:currentLabel,
    abandonCancelAndResume:()=>{
     if(!cancelPending||cancelling||running||completedDone||cancelled||!line.isConnected||epoch!==queueEpoch||state.user!==owner)return
     const uid=uploadId()
     cancelPending=false;cancelWaitingOnline=false;paused=true
-    if(uid)clearCancelPending(uid)
+    if(uid){
+     clearCancelPending(uid)
+     if(!canResumeFileAfterLeave(uid,owner?.id||'',file))saveStamp(uid,file,isTus)
+    }
     clearWaitTimer()
     const aSeq=++runSeq
     if(Date.now()>=retryNotBefore){
@@ -2501,10 +2554,9 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     const pausedRatio=file.size>0?Math.max(0,Math.min(1,lastOffset/file.size)):0
     bar.value=pausedRatio
     bar.setAttribute('aria-valuetext',`${Math.floor(pausedRatio*100)}%`)
-    const pct=file.size>0?Math.floor((lastOffset/file.size)*100)+'% · ':''
-    const pausedText='⏸ '+t('已暂停|Paused|一時停止')+' · '+pct+size(file.size)+t('（已保存断点，离页后可在「未完成上传」续传）| (checkpoint saved; resumable in Unfinished uploads after leaving)|（中断位置を保存済み。離脱後も「未完了アップロード」から再開可能）')
     const resumeBtn=taskBtn('继续|Resume|再開',()=>{if(alive(aSeq)&&Date.now()>=retryNotBefore)return run()})
-    const gatedSec=gateRetryButton(resumeBtn,aSeq,()=>setStatus(pausedText),s=>setStatus(pausedText+' · '+pausedWaitSuffix(s),false,'off'))
+    const gatedSec=gateRetryButton(resumeBtn,aSeq,()=>setStatus(formatPausedStatus()),s=>setStatus(formatPausedStatus()+' · '+pausedWaitSuffix(s),false,'off'))
+    const pausedText=formatPausedStatus()
     setStatus(gatedSec>0?pausedText+' · '+pausedWaitSuffix(gatedSec):pausedText)
     setTaskRowState(line,'paused')
     replaceOps(resumeBtn,makeCancelBtn())
@@ -2629,13 +2681,13 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
      replaceOps(verifyResumeBtn,makeCancelBtn())
      return
     }
-    const pct=file.size>0?Math.floor((lastOffset/file.size)*100)+'% · ':''
-    const checkpointNote=session
-     ?t('（已保存断点，离页后可在「未完成上传」续传）| (checkpoint saved; resumable in Unfinished uploads after leaving)|（中断位置を保存済み。離脱後も「未完了アップロード」から再開可能）')
-     :t('（尚未建立服务端断点，关闭页面将丢失此任务）| (no server checkpoint yet; closing the page will lose this task)|（サーバー中断位置が未作成のため、ページを閉じると失われます）')
-    const pausedText='⏸ '+t('已暂停|Paused|一時停止')+' · '+pct+size(file.size)+checkpointNote
+    const curSid=uploadId()
+    if(curSid&&!canResumeFileAfterLeave(curSid,owner?.id||'',file)){
+     saveStamp(curSid,file,isTus)
+    }
     const resumeBtn=taskBtn('继续|Resume|再開',()=>{if(alive(pauseSeq)&&Date.now()>=retryNotBefore)return run()})
-    const gatedSec=gateRetryButton(resumeBtn,pauseSeq,()=>setStatus(pausedText),s=>setStatus(pausedText+' · '+pausedWaitSuffix(s),false,'off'))
+    const gatedSec=gateRetryButton(resumeBtn,pauseSeq,()=>setStatus(formatPausedStatus()),s=>setStatus(formatPausedStatus()+' · '+pausedWaitSuffix(s),false,'off'))
+    const pausedText=formatPausedStatus()
     setStatus(gatedSec>0?pausedText+' · '+pausedWaitSuffix(gatedSec):pausedText)
     setTaskRowState(line,'paused')
     replaceOps(resumeBtn,makeCancelBtn())
@@ -2762,13 +2814,13 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
           recovered:false
          },true)
         }else{
-         setSession(sessionPath(createdId,true))
-         lastOffset=createdOffset
          saveStamp(createdId,file,true)
+         lastOffset=createdOffset
+         setSession(sessionPath(createdId,true))
          if(paused&&!sessionUncertain){
-          const pct=file.size>0?Math.floor((lastOffset/file.size)*100)+'% · ':''
-          const pausedText='⏸ '+t('已暂停|Paused|一時停止')+' · '+pct+size(file.size)+t('（已保存断点，离页后可在「未完成上传」续传）| (checkpoint saved; resumable in Unfinished uploads after leaving)|（中断位置を保存済み。離脱後も「未完了アップロード」から再開可能）')
-          if(Date.now()>=retryNotBefore)setStatus(pausedText)
+          const remSec=currentRetryWaitSec()
+          const pausedText=formatPausedStatus()
+          setStatus(remSec>0?pausedText+' · '+pausedWaitSuffix(remSec):pausedText,false,'off')
          }
          if(waitingOnline&&!paused)interruptedByPageHide=true
          notifyUploadSpaceChanged(owner?.id)
@@ -2787,10 +2839,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
        return
       }
       if(!createdId)throw Error(t('无法创建上传会话|Failed to start upload|アップロードを開始できません'))
-      setSession(sessionPath(createdId,true))
+      saveStamp(createdId,file,true)
       offset=createdOffset
       lastOffset=offset
-      saveStamp(createdId,file,true)
+      setSession(sessionPath(createdId,true))
       if(offset===file.size&&createdFileId){
        completed=true
        const cc=readConflictCopyFromResponse(r)
