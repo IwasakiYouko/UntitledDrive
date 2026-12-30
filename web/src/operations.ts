@@ -763,14 +763,18 @@ export function backups(signal?:AbortSignal){
  return card(title('备份记录|Snapshots|バックアップ履歴'),row(start,refreshBtn),area)
 }
 function parseFilterTimeRange(fromRaw:string,toRaw:string,out:Record<string,string>):string{
- if(fromRaw&&toRaw&&fromRaw>=toRaw)return '结束时间须晚于开始时间|End must be after start|終了日時を確認してください'
+ let fromMs:number|null=null
+ let toMs:number|null=null
  for(const [k,raw] of [['from',fromRaw],['to',toRaw]] as const){
   if(raw){
    const d=new Date(raw)
    if(Number.isNaN(d.getTime()))return '时间格式无效|Invalid date/time|日時形式が不正です'
+   if(k==='from')fromMs=d.getTime()
+   else toMs=d.getTime()
    out[k]=d.toISOString()
   }
  }
+ if(fromMs!==null&&toMs!==null&&fromMs>=toMs)return '结束时间须晚于开始时间|End must be after start|終了日時を確認してください'
  return ''
 }
 function makeScopeTracker(opts:{
@@ -799,29 +803,53 @@ function makeCsvExportAction(opts:{
  onDone?:(res:Response)=>void
 }){
  let exporting=false
+ let exportSeq=0
  let ctrl:AbortController|null=null
- const abort=()=>{ctrl?.abort();ctrl=null}
+ const abort=()=>{
+  exportSeq++
+  ctrl?.abort()
+  ctrl=null
+  exporting=false
+  button.disabled=false
+  button.removeAttribute('aria-busy')
+ }
  const button=btn('导出查询结果（CSV，最多一万条）|Export CSV (up to 10,000 rows)|CSV出力（最大1万件）',async()=>{
   if(opts.isDisposed()||exporting)return
   abort()
+  const seq=++exportSeq
+  const reqFilters={...opts.getFilters()}
+  const scopeKey=JSON.stringify(reqFilters)
   const cur=new AbortController()
-  ctrl=cur;exporting=true;button.disabled=true
+  ctrl=cur;exporting=true;button.disabled=true;button.setAttribute('aria-busy','true')
   try{
-   const data=await response(opts.path+query({...opts.getFilters()}),'GET',undefined,{},cur.signal)
-   if(opts.isDisposed()||cur.signal.aborted)return
-   if(!data.headers.get('content-type')?.includes('text/csv'))throw Error(t('未收到导出文件|No export file|出力できません'))
+   const data=await response(opts.path+query(reqFilters),'GET',undefined,{},cur.signal)
+   if(opts.isDisposed()||cur.signal.aborted||seq!==exportSeq||JSON.stringify(opts.getFilters())!==scopeKey)return
+   const mediaType=(data.headers.get('content-type')||'').split(';')[0].trim().toLowerCase()
+   if(data.status!==200||mediaType!=='text/csv'){
+    throw Error(t('未收到有效的 CSV 导出文件，未保存响应内容。|Did not receive a valid CSV export file; response was not saved.|有効なCSVファイルを受信できなかったため保存しませんでした。'))
+   }
    const blob=await data.blob()
-   if(opts.isDisposed()||cur.signal.aborted)return
-   const a=h('a');a.href=URL.createObjectURL(blob);a.download=opts.filename
-   a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)
+   if(opts.isDisposed()||cur.signal.aborted||seq!==exportSeq||JSON.stringify(opts.getFilters())!==scopeKey)return
+   if(blob.size===0){
+    throw Error(t('收到的 CSV 导出内容为空，未保存文件，请重试。|Received an empty CSV export; nothing was saved. Please retry.|受信したCSVデータが空のため保存しませんでした。再試行してください。'))
+   }
+   const url=URL.createObjectURL(blob)
+   const a=h('a');a.href=url;a.download=opts.filename;a.rel='noopener';a.style.display='none'
+   document.body.append(a)
+   a.click()
+   a.remove()
+   setTimeout(()=>URL.revokeObjectURL(url),30000)
    opts.onDone?.(data)
   }catch(e){
-   if(opts.isDisposed()||cur.signal.aborted)return
+   if(opts.isDisposed()||cur.signal.aborted||seq!==exportSeq)return
    throw e
   }finally{
-   if(ctrl===cur)ctrl=null
-   exporting=false
-   button.disabled=false
+   if(ctrl===cur){
+    ctrl=null
+    exporting=false
+    button.disabled=false
+    button.removeAttribute('aria-busy')
+   }
   }
  },'outline')
  return {button,abort}
@@ -1114,7 +1142,8 @@ export function audit(signal?:AbortSignal){
    isDisposed:()=>disposed,
    onDone:data=>{
     const truncated=data.headers.get('x-export-truncated')==='true'
-    const exportedCount=data.headers.get('x-export-count')||'10000'
+    const rawCount=(data.headers.get('x-export-count')||'').trim()
+    const exportedCount=/^\d+$/.test(rawCount)?rawCount:'10000'
     if(truncated){
      toast(t(`已导出前 ${exportedCount} 条审计记录，但仍有更多匹配记录未包含；请缩小时间范围或增加筛选条件后分批导出（本次导出已写入审计记录）|Exported the first ${exportedCount} audit records, but more matching entries remain; narrow the time range or filters to export in batches (export logged).|先頭 ${exportedCount} 件の監査ログを出力しましたが、一致する記録がさらに残っています。期間や条件を絞り込んで分割出力してください（出力操作は監査記録済み）。`),true)
     }else{
@@ -1365,7 +1394,10 @@ export function adminVisits(signal?:AbortSignal){
    path:'/admin/visits/export',
    filename:'visits.csv',
    getFilters:()=>activeFilters,
-   isDisposed:()=>disposed
+   isDisposed:()=>disposed,
+   onDone:()=>{
+    toast(t('访问记录 CSV 已导出（按当前已应用条件，最多 10,000 条）|Visit records CSV exported (applied scope, up to 10,000 rows)|アクセス記録の CSV を出力しました（適用条件・最大 10,000 件）'))
+   }
   })
   abortExport=exp.abort
   controls.append(exp.button)
