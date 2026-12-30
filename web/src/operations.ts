@@ -234,8 +234,9 @@ export function backups(signal?:AbortSignal){
   ?'items:'+snapshots.map(r=>snapKey(r)+':'+(r.status==='ready'&&selectedId===String(r.id)?'1':'0')+':'+(verifyingIds.has(String(r.id||''))?'1':'0')).join('|')
   :'empty:'+(lastBackupStatus&&typeof lastBackupStatus.enabled==='boolean'?(lastBackupStatus.enabled?'on':'off'):'unk')+':'+(lastBackupStatus&&typeof lastBackupStatus.dirReady==='boolean'?(lastBackupStatus.dirReady?'ok':'bad'):'unk')
  const recoveryHints=()=>[
-  hint('请让服务器管理员在全新空实例上校验并恢复此快照。恢复后共享链接会失效，邮件和第三方登录需要重新开启。|Ask the server administrator to verify and restore this snapshot on an empty instance. Links expire and email and external sign-in must be re-enabled.|新しい空の環境で管理者が検証・復元してください。共有リンクは無効になり、メールと外部ログインの再設定が必要です。'),
-  hint('需要空数据库和空文件目录。请事先保管原主密钥，恢复后检查文件一致性。|Use an empty database and file directory. Keep the original master key separately and check file consistency after recovery.|空のデータベースと保存先が必要です。元のマスターキーを別に保管し、復旧後に整合性を確認してください。')
+  hint('请让服务器管理员在全新空实例（空数据库、空文件目录并放回原主密钥）上执行服务器恢复命令。恢复后共享链接会失效，邮件和第三方登录需要重新开启。|Have the server administrator run the server restore command on a fresh empty instance (empty database, empty file directory, and the original master key). Share links expire and email and external sign-in must be re-enabled.|新しい空のインスタンス（空のデータベース・空の保存先・元のマスターキー）でサーバー管理者が復元コマンドを実行してください。共有リンクは無効になり、メールと外部ログインは再設定が必要です。'),
+  hint('当前逻辑快照仅按逻辑文件保存单份内容：恢复时全部文件会集中恢复到新实例的默认存储池，不会还原原多存储池布局、用户指定存储池或多份物理副本。|Current logical snapshots store one copy per logical file: restore consolidates all files into the new instance’s default storage pool and does not restore previous multi-pool layouts, user pool pins, or multiple physical replicas.|現行の論理スナップショットは論理ファイルごとに1つずつ保存します。復元時は全ファイルが新しい既定ストレージプールへ集約され、元の複数プール構成・ユーザー割当先・複数の物理コピーは復元されません。'),
+  hint('网页「校验」或服务器校验命令通过仅表示快照文件完整，不代表已完成恢复；请在全新空实例执行恢复命令并在完成后检查文件一致性。|Passing snapshot verification (web Verify or the server verify command) confirms snapshot integrity only—it does not mean recovery is complete. Run the restore command on a fresh empty instance and check file consistency afterward.|画面の「検証」やサーバー検証コマンドの合格はスナップショットの整合性確認のみであり、復元完了を意味しません。空のインスタンスで復元コマンドを実行し、完了後に整合性を確認してください。')
  ]
  const clearTimer=()=>{if(timer){clearTimeout(timer);timer=0}}
  const schedulePoll=()=>{
@@ -458,7 +459,7 @@ export function backups(signal?:AbortSignal){
      if(disposed||!area.isConnected)return
      if(!result||typeof result!=='object'||result.verified!==true)throw Error(t('校验未通过|Verification failed|検証失敗'))
      const szText=typeof result.size==='number'&&Number.isFinite(result.size)&&result.size>=0?' · '+size(result.size):''
-     toast(t('校验通过|Verified|検証済み')+szText)
+     toast(t('快照完整性校验通过（仅核验快照，未执行恢复）|Snapshot integrity verified (check only; nothing restored)|スナップショットの整合性検証に合格しました（検証のみ・復元未実行）')+szText)
      verifyingIds.delete(sid)
      renderList(true)
      await update(false)

@@ -361,7 +361,7 @@ sudo tar -xzf drive.tar.gz -C /mnt/ssd/untitleddrive/bin
   docker compose run --rm drive fsck
   docker compose up -d drive
   ```
-  恢复后旧会话、临时令牌、公开链接与远端写任务不会重放，对象统一落入新默认池，邮件与第三方登录默认关闭需重新确认开启。
+  注意：`dr verify` 或管理后台「校验」通过仅表示快照清单与对象完整，不代表已完成恢复；当前逻辑快照仅按逻辑文件保存单份内容，恢复时全部文件集中落入新实例默认存储池，不会还原原多存储池布局、用户指定存储池或多份物理副本（请先确认新默认池空间足够）。恢复后旧会话、临时令牌、公开链接与远端写任务不会重放，邮件与第三方登录默认关闭需重新确认开启。
 - **启动、定时逻辑备份与可选 WAL/物理恢复进程的路径一致性边界**：
   - **主服务启动与定时/手动逻辑备份**：均运行于同一 `drive` 容器（[compose.yml](compose.yml) `/opt/drive/drive`），共享一致的容器路径与环境变量：`DRIVE_STATE=/var/lib/drive/state`、`BULK_DIR=/var/lib/drive/bulk`、`DRIVE_BACKUP=/var/lib/drive/backup`、`DRIVE_PG_SOCKET=/var/run/postgresql`、`DRIVE_PG_PORT=5433`。
   - **可选物理 WAL 归档（`drive wal push/get`）与物理基础备份（`drive dr base/prepare`）**：当前默认 [compose.yml](compose.yml) 的 `postgres:16` 容器**未启用** `archive_mode=on`/`archive_command`，也**未挂载** `/opt/drive`、`SSD_STATE`、`HDD_BULK` 或 `HDD_BACKUP`；最小镜像 [Dockerfile.drive](Dockerfile.drive) 亦未安装 `pg_basebackup`/`pg_verifybackup`（且 CI 构建的 `drive` 面向 `ubuntu-24.04` 动态库，不直接跨发行版挂入 Debian `postgres:16`）。若在独立的 Ubuntu 24.04 + 同版本 PostgreSQL 实验集群按 [docs/backend.md](../docs/backend.md) 启用该可选工具链，须注意：① [cmd/drive/main.go](../cmd/drive/main.go) 在分发 `wal` 与 `dr base/prepare` 前同样强制校验存在的非重叠绝对路径 `DRIVE_STATE` 与 `BULK_DIR`；② 归档/基础备份进程必须指向同一 `DRIVE_BACKUP`（`0700`、属主与执行用户一致），`dr base` 若连接 `5433` 端口须显式传入 `DRIVE_PG_PORT=5433`（未设时默认 `5432`）；③ `drive wal` / `drive dr base` 为短生命周期独立 CLI 进程，不共享常驻 `drive` 服务内存中的运行期设备基线（在未批 `/dr` 哨兵前，除依赖 `create_host_path: false` 防路径缺失外，仍须由宿主机挂载检查防止挂载丢失留空目录误写）。更多前提与边界见 [docs/backend.md](../docs/backend.md)。
