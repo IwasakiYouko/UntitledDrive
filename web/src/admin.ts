@@ -12,7 +12,14 @@ import {
 import {backupDirHint,backupSameDiskNotice,backupSeparationUnknownNotice,backupSeparateFsNotice} from './backup_notices'
 export {adminPages}
 const transfersLabel='远端传输|Remote transfers|リモート転送'
-const openPermissions=(uids:string[],opts?:{subject?:HTMLElement;onDone?:()=>unknown;signal?:AbortSignal})=>lazyChunk(()=>import('./access')).then(m=>m.permissions(uids,opts))
+let permOpenSeq=0
+const openPermissions=(uids:string[],opts?:{subject?:HTMLElement;onDone?:()=>unknown;signal?:AbortSignal})=>{
+ const mySeq=++permOpenSeq
+ return lazyChunk(()=>import('./access')).then(m=>{
+  if(mySeq!==permOpenSeq||opts?.signal?.aborted||document.querySelector('dialog[open]'))return
+  return m.permissions(uids,opts)
+ })
+}
 const openTransfers=(poolId='',opts?:{poolName?:string;signal?:AbortSignal})=>{void lazyChunk(()=>import('./operations')).then(m=>{if(!opts?.signal?.aborted)m.transfers(poolId,opts)}).catch(fail)}
 const root=()=>state.user?.role==='superadmin'
 const smtpEnabled=()=>typeof state.user?.emailVerificationAvailable==='boolean'?state.user.emailVerificationAvailable:Boolean(state.site.emailReset)
@@ -2610,7 +2617,9 @@ function openPoolRulesModal(signal?:AbortSignal,onChanged?:()=>unknown){
  d.append(row(btn(closeText,()=>d?.close(),'end outline')))
  return d
 }
-function openIssueResetLinkModal(r:Data,item:string,onDone:()=>unknown){
+function openIssueResetLinkModal(r:Data,item:string,onDone:()=>unknown,signal?:AbortSignal){
+ if(signal?.aborted)return
+ const targetUid=String(r.id||'')
  if(r.hasPassword===false&&!String(r.email||'').trim()){
   let warnDlg:HTMLDialogElement|null=null
   warnDlg=modal('无法签发重置链接|Cannot issue reset link|リセットリンクを発行できません',
@@ -2618,6 +2627,9 @@ function openIssueResetLinkModal(r:Data,item:string,onDone:()=>unknown){
    h('p','envNotice wrap',t('该账号尚未设置密码且未填写邮箱。按账号邮箱规则，请先点击「编辑」为该用户填写邮箱（标记为未验证），再签发一次性重置链接。|This account has neither a password nor an email address. Edit the user to add an email first (marked unverified), then issue a one-time reset link.|このアカウントにはパスワードもメールアドレスも設定されていません。先に「編集」からメールアドレスを追加してからリセットリンクを発行してください。')),
    row(btn(closeText,()=>warnDlg?.close(),'primary'))
   )
+  const onWarnAbort=()=>{if(warnDlg?.open)warnDlg.close()}
+  signal?.addEventListener('abort',onWarnAbort,{once:true})
+  warnDlg.addEventListener('close',()=>{signal?.removeEventListener('abort',onWarnAbort)},{once:true})
   return
  }
  const reasonEl=h('textarea')
@@ -2663,8 +2675,14 @@ function openIssueResetLinkModal(r:Data,item:string,onDone:()=>unknown){
    unbindHost
   )
  )
- void api(item).then(detail=>{
-  const idents:Data[]=Array.isArray(detail?.identities)?detail.identities:[]
+ const dlgCtrl=new AbortController()
+ const onParentAbort=()=>{dlgCtrl.abort();if(d?.open)d.close()}
+ signal?.addEventListener('abort',onParentAbort,{once:true})
+ d.addEventListener('close',()=>{signal?.removeEventListener('abort',onParentAbort);dlgCtrl.abort()},{once:true})
+ void api(item,'GET',undefined,dlgCtrl.signal).then(detail=>{
+  if(dlgCtrl.signal.aborted||signal?.aborted||!d?.open||!unbindHost.isConnected)return
+  if(!detail||typeof detail!=='object'||Array.isArray(detail)||(detail.id!=null&&String(detail.id)!==targetUid))return
+  const idents:Data[]=Array.isArray(detail.identities)?detail.identities:[]
   if(!idents.length)return
   unbindSel=h('select')
   unbindSel.name='unbindProvider'
@@ -2991,7 +3009,7 @@ function usersPanel(signal?:AbortSignal){
 
  const ops=row()
  const batchPermBase='批量协议权限|Batch permissions|権限の一括変更'
- const batchPermBtn=root()?btn(batchPermBase,()=>openPermissions([...chosen],{onDone:()=>fetchPage(false)}),'outline'):null
+ const batchPermBtn=root()?btn(batchPermBase,()=>openPermissions([...chosen],{onDone:()=>fetchPage(false),signal}),'outline'):null
  const syncBatchPermBtn=()=>{
   if(!batchPermBtn)return
   batchPermBtn.textContent=chosen.size>0?`${t(batchPermBase)} (${chosen.size})`:t(batchPermBase)
@@ -3246,7 +3264,7 @@ function usersPanel(signal?:AbortSignal){
     markWrap.addEventListener('click',e=>e.stopPropagation())
     const permBtn=btn('协议权限|Permissions|権限',()=>{
      markCurrentUser(uid)
-     return openPermissions([r.id],{subject:userIdentityBar(r),onDone:()=>{scheduleRestoreFocus(uid,'permissions');return fetchPage(false)}})
+     return openPermissions([r.id],{subject:userIdentityBar(r),onDone:()=>{scheduleRestoreFocus(uid,'permissions');return fetchPage(false)},signal})
     })
     permBtn.dataset.userAction='permissions'
     permBtn.setAttribute('aria-label',`${t('协议权限|Permissions|権限')}：${uname}`)
@@ -3270,7 +3288,7 @@ function usersPanel(signal?:AbortSignal){
      openIssueResetLinkModal(r,item,async()=>{
       scheduleRestoreFocus(uid,'reset')
       await fetchPage(false)
-     })
+     },signal)
     }
     const resetLinkBtn=btn('密码重置链接|Reset link|リセットリンク',issueResetLink)
     resetLinkBtn.dataset.userAction='reset'
@@ -3407,9 +3425,15 @@ function usersPanel(signal?:AbortSignal){
    )
    let sessionsBox:HTMLElement|null=null
    let loadUserSessions:((force?:boolean)=>Promise<void>)|null=null
+   let abortUserSessions:(()=>void)|null=null
    const extraHost=div(hint('展开详情后加载已绑定第三方身份与最近活动。|Linked identities and recent activity load when details expand.|詳細を展開すると連携アカウントと最近のアクティビティを読み込みます。'))
    let extraGen=0,extraLoaded=false
    let extraCtrl:AbortController|null=null
+   const abortCardLoads=()=>{
+    extraGen++
+    if(extraCtrl){extraCtrl.abort();rowCtrls.delete(extraCtrl);extraCtrl=null}
+    abortUserSessions?.()
+   }
    let loadUserExtra:((force?:boolean)=>Promise<void>)|null=null
    const extraRefreshBtn=btn('刷新|Refresh|更新',()=>loadUserExtra?.(true),'outline')
    loadUserExtra=async(force=false)=>{
@@ -3422,7 +3446,8 @@ function usersPanel(signal?:AbortSignal){
     extraHost.replaceChildren(h('p','muted',t('正在加载身份与活动…|Loading identities & activity…|読み込み中…')))
     try{
      const det=await api(item,'GET',undefined,ctrl.signal)
-     if(signal?.aborted||ctrl.signal.aborted||g!==extraGen||!extraHost.isConnected)return
+     if(signal?.aborted||ctrl.signal.aborted||g!==extraGen||!more.open||!extraHost.isConnected)return
+     if(!det||typeof det!=='object'||Array.isArray(det)||(det.id!=null&&String(det.id)!==uid))throw new TypeError('invalid user detail response')
      extraLoaded=true
      const idents:Data[]=Array.isArray(det?.identities)?det.identities:[]
      const acts:Data[]=Array.isArray(det?.recentActivity)?det.recentActivity:[]
@@ -3443,7 +3468,7 @@ function usersPanel(signal?:AbortSignal){
       h('div','stack',h('strong','',t('最近活动（近 10 条，只读）|Recent activity (latest 10, read-only)|最近のアクティビティ（直近10件・読み取り専用）')),...actNodes)
      )
     }catch(e){
-     if(signal?.aborted||ctrl.signal.aborted||g!==extraGen||!extraHost.isConnected)return
+     if(signal?.aborted||ctrl.signal.aborted||g!==extraGen||!more.open||!extraHost.isConnected)return
      const errP=h('p','error wrap',message(e))
      errP.setAttribute('role','alert')
      extraHost.replaceChildren(errP)
@@ -3460,6 +3485,10 @@ function usersPanel(signal?:AbortSignal){
     const sessionsList=div(hint('展开详情后加载活跃会话。|Active sessions load when details expand.|詳細を展開するとアクティブなセッションを読み込みます。'))
     let sessGen=0,sessLoaded=false
     let sessCtrl:AbortController|null=null
+    abortUserSessions=()=>{
+     sessGen++
+     if(sessCtrl){sessCtrl.abort();rowCtrls.delete(sessCtrl);sessCtrl=null}
+    }
     const sessRefreshBtn=btn('刷新会话|Refresh sessions|セッション更新',()=>loadUserSessions?.(true),'outline')
     loadUserSessions=async(force=false)=>{
      if(!force&&sessLoaded)return
@@ -3471,7 +3500,7 @@ function usersPanel(signal?:AbortSignal){
      sessionsList.replaceChildren(h('p','muted',t('正在加载活跃会话…|Loading active sessions…|アクティブなセッションを読み込み中…')))
      try{
       const data=await api(item+'/sessions','GET',undefined,ctrl.signal)
-      if(signal?.aborted||ctrl.signal.aborted||g!==sessGen||!sessionsList.isConnected)return
+      if(signal?.aborted||ctrl.signal.aborted||g!==sessGen||!more.open||!sessionsList.isConnected)return
       sessLoaded=true
       const geoAvail=Boolean(data?.geoStatus?.available===true)
       const geoHint=hint(geoAvail
@@ -3490,13 +3519,13 @@ function usersPanel(signal?:AbortSignal){
          await del(item+'/sessions/'+id(sid))
          toast(t('已强制下线该设备|Device signed out|端末をログアウトさせました'))
          await loadUserSessions?.(true)
-         if(sessRefreshBtn.isConnected)sessRefreshBtn.focus({preventScroll:true})
+         if(!signal?.aborted&&more.open&&sessRefreshBtn.isConnected&&!document.querySelector('dialog[open]'))sessRefreshBtn.focus({preventScroll:true})
         })
        },'danger')
        return card(facts(s),row(revokeOne))
       }))
      }catch(e){
-      if(signal?.aborted||ctrl.signal.aborted||g!==sessGen||!sessionsList.isConnected)return
+      if(signal?.aborted||ctrl.signal.aborted||g!==sessGen||!more.open||!sessionsList.isConnected)return
       const errP=h('p','error wrap',message(e))
       errP.setAttribute('role','alert')
       sessionsList.replaceChildren(errP)
@@ -3556,7 +3585,9 @@ function usersPanel(signal?:AbortSignal){
      announce(`${t('已展开用户详情|Expanded user details|ユーザー詳細を展開しました')}：${uname}（${statusName(st)}）`)
     }else if(more.dataset.autoClose==='1'){
      delete more.dataset.autoClose
+     abortCardLoads()
     }else{
+     abortCardLoads()
      if(openUserId===uid)openUserId=''
      markCurrentUser(uid)
      announce(`${t('已收起用户详情|Collapsed user details|ユーザー詳細を閉じました')}：${uname}`)
