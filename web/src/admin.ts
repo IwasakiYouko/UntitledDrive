@@ -1194,7 +1194,7 @@ function providersCatalogPanel(
  const drafts:ProviderDraft[]=rawItems.map((p,idx)=>{
   const pid=String(p.id||'')
   const regRaw=String(p.region||'all')
-  const region:(ProviderDraft['region'])=>(regRaw==='domestic'||regRaw==='international'||regRaw==='all')?regRaw:'all'
+  const region:ProviderDraft['region']=(regRaw==='domestic'||regRaw==='international'||regRaw==='all')?regRaw:'all'
   const defName=String(p.name||pid)
   const curDisp=String(p.displayName||'').trim()
   return {

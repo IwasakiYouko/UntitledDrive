@@ -1163,8 +1163,13 @@ func (c *request) validateProviderSettings(v, oldVals M) M {
 		}
 		return out
 	}
-	itemsObj, ok := rawItems.(map[string]any)
-	if !ok {
+	var itemsObj map[string]any
+	switch x := rawItems.(type) {
+	case map[string]any:
+		itemsObj = x
+	case M:
+		itemsObj = map[string]any(x)
+	default:
 		bad()
 	}
 	normItems := M{}
@@ -1173,11 +1178,15 @@ func (c *request) validateProviderSettings(v, oldVals M) M {
 		if !validID {
 			bad()
 		}
-		imRaw, ok := rawItem.(map[string]any)
-		if !ok {
+		var im M
+		switch x := rawItem.(type) {
+		case map[string]any:
+			im = M(x)
+		case M:
+			im = x
+		default:
 			bad()
 		}
-		im := M(imRaw)
 		for fk := range im {
 			switch fk {
 			case "enabled", "displayName", "order", "region", "allowRegister", "emailDomains":

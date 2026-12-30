@@ -866,7 +866,7 @@ func (c *request) validateSettings(section string, v M, existing M) M {
 			unavailable()
 		}
 	case "providers":
-		v = c.validateProviderSettings(v, oldVals)
+		v = c.validateProviderSettings(v, existing)
 	case "media", "access", "backup", "audit":
 		c.super()
 	case "smtp":
