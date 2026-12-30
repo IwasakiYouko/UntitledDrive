@@ -345,8 +345,13 @@ body:has(.player) .tasks{bottom:calc(96px + env(safe-area-inset-bottom));max-hei
 .queueMoreRow button{min-height:44px}
 .toast{left:50%;right:auto;transform:translateX(-50%);border:var(--line);background:var(--overlay);padding:14px 22px;box-shadow:var(--shadow-2);border-radius:12px;width:max-content;max-width:min(560px,calc(100vw - 16px));overflow-wrap:anywhere;z-index:12}
 .toast.toastAction{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 14px}
+.toast.toastAction.hasTimer{overflow:hidden;padding-bottom:13px}
+.toastTimer{position:absolute;left:0;right:0;bottom:0;height:3px;background:var(--primary);transform-origin:left center;animation:toastShrink linear forwards}
+.toast.error .toastTimer{background:var(--danger)}
+@keyframes toastShrink{from{transform:scaleX(1)}to{transform:scaleX(0)}}
 .toast.toastAction .wrap{flex:1 1 180px}
 .toastBtn{min-height:44px;flex:none;color:var(--primary)}
+.toastBtn.expired{color:var(--text-2);opacity:.72}
 .readonlyBar{padding:8px 12px;margin-bottom:8px;border:var(--line);border-left:4px solid var(--border-strong);border-radius:var(--r-ctl);background:var(--surface-sunken);color:var(--text-2);font-size:13px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .readonlyBar button{min-height:44px}
 .shareManageSection{gap:10px}
@@ -865,8 +870,9 @@ kbd{display:inline-block;font-family:var(--font-mono);font-size:var(--fs-12);lin
  .steps li.current{border:2px solid Highlight;border-left-width:5px;background:Highlight;color:HighlightText;forced-color-adjust:none}
  .steps li.complete button{border:1px solid ButtonBorder}
  input[aria-invalid="true"],select[aria-invalid="true"],textarea[aria-invalid="true"]{border:2px solid Highlight}
- button:disabled{opacity:1;color:GrayText;border-color:GrayText}
+ button:disabled,.toastBtn.expired{opacity:1;color:GrayText;border-color:GrayText}
  .tasks,dialog,.player,.toast,.staleNotice{border:2px solid CanvasText}
+ .toastTimer{background:Highlight;forced-color-adjust:none}
  .taskItem{border:1px solid CanvasText}
  .taskItem.isError,.snapAlert,.envCheckItem.fail,.repoMismatchBanner,.formErrorTop{border:2px solid CanvasText;border-left:5px solid Highlight}
  .taskItem.isUncertain{border:2px dashed CanvasText;border-left:5px dashed Highlight}

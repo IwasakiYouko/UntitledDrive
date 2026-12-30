@@ -47,25 +47,79 @@ export function toast(s:string,bad=false){
  setTimeout(()=>el.remove(),bad?6500:3200)
 }
 let actionToastSeq=0
-export function actionToast(s:string,actionLabel:string,onAction:Action,ms=5000,bad=false,onDismissFocus?:()=>void){
- let settled=false
+export interface ActionToastOptions{
+ expiresAt?:number
+ showCountdown?:boolean
+ expiredActionLabel?:string
+ onExpiredAction?:Action
+ expiredMessage?:string
+}
+export function actionToast(s:string,actionLabel:string,onAction:Action,ms=5000,bad=false,onDismissFocus?:()=>void,opts?:ActionToastOptions){
+ const hasDeadline=opts?.expiresAt!==undefined
+ const effectiveMs=hasDeadline?Math.max(0,opts!.expiresAt!-Date.now()):ms
+ if(hasDeadline&&effectiveMs<=0)return ()=>{}
+ let settled=false,expired=false,hovered=false,focused=false
  const msgEl=h('span','wrap',s)
  msgEl.id='action-toast-'+(++actionToastSeq)
  const el=h('div','toast toastAction'+(bad?' error':''),msgEl)
  el.role=bad?'alert':'status'
  const removeToast=(wasFocusedOverride=false)=>{
+  if(!el.isConnected)return
   const wasFocused=wasFocusedOverride||el.contains(document.activeElement)
   el.remove()
   if(wasFocused&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body||!document.activeElement.isConnected)){
    onDismissFocus?.()
   }
  }
- const timer=window.setTimeout(()=>removeToast(false),ms)
  const b=h('button','outline toastBtn',t(actionLabel))
  b.type='button'
  b.setAttribute('aria-describedby',msgEl.id)
+ const markExpired=()=>{
+  if(expired||settled)return
+  expired=true
+  el.querySelector('.toastTimer')?.remove()
+  if(!hovered&&!focused){
+   removeToast(false)
+   return
+  }
+  if(!hasDeadline)return
+  if(opts?.expiredActionLabel&&opts?.onExpiredAction){
+   b.textContent=t(opts.expiredActionLabel)
+   b.dataset.expiredAction='1'
+  }else{
+   b.setAttribute('aria-disabled','true')
+   b.classList.add('expired')
+   b.textContent=t('已过期|Expired|期限切れ')
+  }
+ }
+ el.addEventListener('mouseenter',()=>{hovered=true})
+ el.addEventListener('mouseleave',()=>{
+  hovered=false
+  if(expired&&!focused&&!settled)removeToast(false)
+ })
+ el.addEventListener('focusin',()=>{focused=true})
+ el.addEventListener('focusout',ev=>{
+  if(!(ev.relatedTarget instanceof Node&&el.contains(ev.relatedTarget))){
+   focused=false
+   if(expired&&!hovered&&!settled)removeToast(false)
+  }
+ })
+ const timer=window.setTimeout(markExpired,effectiveMs)
  b.onclick=async()=>{
   if(settled)return
+  const pastDeadline=hasDeadline&&(expired||Date.now()>opts!.expiresAt!)
+  if(pastDeadline){
+   settled=true
+   clearTimeout(timer)
+   const wasFocused=el.contains(document.activeElement)
+   b.disabled=true
+   try{
+    if(b.dataset.expiredAction==='1'&&opts?.onExpiredAction)await opts.onExpiredAction()
+    else if(opts?.expiredMessage)toast(opts.expiredMessage,false)
+    else if(opts?.onExpiredAction)await opts.onExpiredAction()
+   }catch(e){fail(e)}finally{removeToast(wasFocused)}
+   return
+  }
   settled=true
   clearTimeout(timer)
   const wasFocused=el.contains(document.activeElement)
@@ -73,8 +127,15 @@ export function actionToast(s:string,actionLabel:string,onAction:Action,ms=5000,
   try{await onAction()}catch(e){fail(e)}finally{removeToast(wasFocused)}
  }
  el.append(b)
+ if(opts?.showCountdown&&effectiveMs>0){
+  const bar=h('span','toastTimer')
+  bar.setAttribute('aria-hidden','true')
+  bar.style.animationDuration=`${effectiveMs}ms`
+  el.classList.add('hasTimer')
+  el.append(bar)
+ }
  document.body.append(el)
- return ()=>{clearTimeout(timer);removeToast(false)}
+ return ()=>{settled=true;clearTimeout(timer);removeToast(false)}
 }
 const errors:Data={
  invalid:'请检查输入内容|Check the supplied values|入力内容を確認してください',
