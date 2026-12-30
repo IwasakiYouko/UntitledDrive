@@ -146,6 +146,7 @@ const pickFiles=(
  const canRun=()=>seq===pickOpenSeq&&!opts?.signal?.aborted&&!opts?.blocked?.()&&(!expectedUid||state.user?.id===expectedUid)
  const opener=opts?.opener||null
  const wasFocused=!fromRetry&&Boolean(opener&&document.activeElement===opener)
+ let pickedDirectly=false
  if(activePickReadyDialog?.open)activePickReadyDialog.close()
  if(opener&&opener.isConnected){
   opener.disabled=true
@@ -156,6 +157,7 @@ const pickFiles=(
  void lazyChunk(()=>import('./upload')).then(m=>{
   if(!canRun()||document.querySelector('dialog[open]'))return
   if(!isTransientActivationLost(startedAt)){
+   pickedDirectly=true
    m.pick(parent,false,false,targetLabel)
    return
   }
@@ -185,7 +187,7 @@ const pickFiles=(
    opener.disabled=blocked
    opener.removeAttribute('aria-busy')
    opener.setAttribute('aria-disabled',String(blocked))
-   if(wasFocused&&!fromRetry&&!blocked&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body)){
+   if((wasFocused||(fromRetry&&pickedDirectly))&&!blocked&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body)){
     opener.focus({preventScroll:true})
    }
   }

@@ -436,6 +436,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  let folderTargetLabel=''
  let uploadMenuSeq=0
  let uploadLoading=false
+ let activeUploadMenu:HTMLDialogElement|null=null
  const uploadTitle='上传文件|Upload files|ファイルをアップロード'
  const uploadReadOnlyTitle='当前共享文件夹为只读，无法上传|This shared folder is read-only; uploads are disabled|この共有フォルダは読み取り専用のためアップロードできません'
  let uploadBtn:HTMLButtonElement|null=null
@@ -463,9 +464,9 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   syncUploadBtn()
   document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
   void lazyChunk(()=>import('./upload')).then(um=>{
-   if(!canOpen())return
+   if(!canOpen()||document.querySelector('dialog[open]'))return
    const targetLabel=targetParent?(folderTargetId===targetParent?folderTargetLabel:''):t(views.files)
-   um.uploadMenu(targetParent,()=>{
+   const menuDlg=um.uploadMenu(targetParent,()=>{
     const openCreate=(retryCreate=false)=>{
      if(signal.aborted||folderReadOnly||state.user?.id!==uid)return
      document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
@@ -490,7 +491,14 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
      })
     }
     openCreate(false)
-   },targetLabel)
+   },targetLabel,{
+    opener:uploadBtn,
+    signal,
+    blocked:()=>folderReadOnly,
+    blockedMessage:uploadReadOnlyTitle
+   })
+   activeUploadMenu=menuDlg
+   menuDlg.addEventListener('close',()=>{if(activeUploadMenu===menuDlg)activeUploadMenu=null},{once:true})
   }).catch(e=>{
    if(!canOpen())return
    if(isChunkLoadError(e)){
@@ -526,6 +534,10 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
    folderTargetLabel=typeof det?.targetLabel==='string'?det.targetLabel:''
    refreshUsageScope?.(page==='shared'||det?.sharedTarget===true)
    syncUploadBtn()
+   if(folderReadOnly&&activeUploadMenu?.open){
+    activeUploadMenu.close()
+    toast(t(uploadReadOnlyTitle),true)
+   }
   },{signal})
  }
  const navMenuLabel='导航菜单|Navigation menu|ナビゲーションメニュー'

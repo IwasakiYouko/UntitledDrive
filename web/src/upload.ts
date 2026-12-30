@@ -1693,19 +1693,44 @@ function describeUploadError(e:unknown,hasSession:boolean,maybeCompleted=false,w
  }
  return {kind:'other',text:message(e)}
 }
+let activePickerCleanup:(()=>void)|null=null
 export function pick(parent:string,dir=false,camera=false,targetLabel=''){
+ activePickerCleanup?.()
  const expectedUid=state.user?.id||''
  const el=input('files','file');el.multiple=!camera
+ el.className='srOnly'
+ el.tabIndex=-1
+ el.setAttribute('aria-hidden','true')
  if(dir)el.setAttribute('webkitdirectory','')
  if(camera){el.accept='image/*';el.capture='environment'}
  let consumed=false
- el.onchange=()=>{
+ const cleanup=()=>{
   if(consumed)return
   consumed=true
-  if(expectedUid&&state.user?.id!==expectedUid)return
-  enqueue(parent,Array.from(el.files||[]),'',true,targetLabel)
+  el.removeEventListener('change',onChange)
+  el.removeEventListener('cancel',cleanup)
+  if(activePickerCleanup===cleanup)activePickerCleanup=null
+  el.value=''
+  el.remove()
  }
- el.click()
+ const onChange=()=>{
+  if(consumed)return
+  const picked=Array.from(el.files||[])
+  cleanup()
+  if(expectedUid&&state.user?.id!==expectedUid)return
+  if(!picked.length)return
+  enqueue(parent,picked,'',true,targetLabel)
+ }
+ el.addEventListener('change',onChange)
+ el.addEventListener('cancel',cleanup)
+ activePickerCleanup=cleanup
+ document.body.append(el)
+ try{
+  el.click()
+ }catch(e){
+  cleanup()
+  throw e
+ }
 }
 export function resumeTransfer(record:Data,opts?:{allowAbandonCancel?:boolean}){
  const rid=String(record.id||'')
@@ -4017,9 +4042,35 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   }
  })()
 }
-export function uploadMenu(parent:string,create:Action,targetLabel=''){
+export function uploadMenu(
+ parent:string,
+ create:Action,
+ targetLabel='',
+ opts?:{opener?:HTMLButtonElement|null;signal?:AbortSignal;blocked?:()=>boolean;blockedMessage?:string}
+){
  const d=modal('上传|Upload|アップロード')
- const choose=(fn:Action)=>()=>{d.close();return fn()}
+ d.dataset.customFocus='1'
+ const onAbort=()=>{if(d.open)d.close()}
+ opts?.signal?.addEventListener('abort',onAbort,{once:true})
+ d.addEventListener('close',()=>{
+  opts?.signal?.removeEventListener('abort',onAbort)
+  if(opts?.signal?.aborted||document.querySelector('dialog[open]'))return
+  const opener=opts?.opener
+  if(opener?.isConnected&&!opener.disabled&&!opener.hidden){
+   opener.focus({preventScroll:true})
+  }else if(!document.activeElement||document.activeElement===document.body){
+   document.querySelector<HTMLElement>('main button:not(:disabled),main a[href],main input:not(:disabled)')?.focus({preventScroll:true})
+  }
+ },{once:true})
+ const choose=(fn:Action)=>()=>{
+  if(d.open)d.close()
+  if(opts?.signal?.aborted)return
+  if(opts?.blocked?.()){
+   if(opts.blockedMessage)toast(t(opts.blockedMessage),true)
+   return
+  }
+  return fn()
+ }
  const cleanTarget=targetLabel.trim()
  const menuTarget=cleanTarget||(parent?t('当前文件夹|Current folder|現在のフォルダ'):t(views.files))
  d.append(
@@ -4029,4 +4080,5 @@ export function uploadMenu(parent:string,create:Action,targetLabel=''){
   btn('拍照上传|Camera|カメラ',choose(()=>pick(parent,false,true,cleanTarget))),
   btn('新建文件夹|New folder|新規フォルダ',choose(create))
  )
+ return d
 }
