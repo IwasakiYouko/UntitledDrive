@@ -428,6 +428,7 @@ interface BatchMutationContext{
  onFocusReturn:()=>void
  onFocusAfterTrash?:(retainedIds:string[],removedIds:string[])=>void
  isStaleView?:()=>boolean
+ guardUnreliable?:()=>boolean
  startMove?:()=>boolean
  endMove?:()=>void
  startCopy?:()=>boolean
@@ -570,10 +571,22 @@ function moveUndoFailureReason(f:Data,targetLabel:string):string{
  }
  return fileBatchFailureReason(f)
 }
+let moveOpInFlight=false
+let moveUndoSeq=0
+let dismissActiveMoveUndo:(()=>void)|null=null
 async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,conflictMode='rename',ctx?:BatchMutationContext):Promise<MoveItemsOutcome>{
  const snapXs=snapshotEntries(xs)
  if(!snapXs.length)return {}
- if(ctx?.startMove&&!ctx.startMove())return {}
+ if(ctx?.startMove){
+  if(!ctx.startMove())return {}
+ }else{
+  if(moveOpInFlight)return {}
+  moveOpInFlight=true
+ }
+ const snapUid=state.user?.id||''
+ const myMoveSeq=++moveUndoSeq
+ dismissActiveMoveUndo?.()
+ dismissActiveMoveUndo=null
  const uncertainMoveMsg=t('未收到服务器完整响应，无法确认哪些项目已完成移动（未自动重试）；已触发刷新，请核实目录列表后再决定是否重新移动。|Did not receive a complete server response; it is uncertain which items were moved (nothing will be re-sent automatically). A refresh has been triggered—verify the folder listing before moving again.|サーバーから完全な応答を受信できなかったため、移動が完了した項目を確認できません（自動再送は行いません）。一覧を更新して状態を確認してから再操作をご判断ください。')
  const batchItems=snapXs.map(y=>({
   id:y.id,
@@ -608,7 +621,8 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   const errMsg=message(e)
   return {postClose:()=>toast(errMsg,true)}
  }finally{
-  ctx?.endMove?.()
+  if(ctx?.endMove)ctx.endMove()
+  else moveOpInFlight=false
  }
  const parsed=parseBatchReceipt(res,snapXs)
  const {validProtocol,okIds,failed,failedIds,unaccounted}=parsed
@@ -733,6 +747,7 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   :(l==='en'?`Moved ${movedResults.length} items to "${targetLabel}".`:l==='ja'?`${movedResults.length} 件を「${targetLabel}」へ移動しました。`:`已将 ${movedResults.length} 项移动至「${targetLabel}」。`)
  const summary=notes.length?head+' '+notes.join(' '):head
  let undoSubmitted=false
+ let cancelSelfUndo:(()=>void)|null=null
  const restoreFocusIfLost=()=>{
   if(ctx?.signal.aborted||ctx?.isStaleView?.()||document.querySelector('dialog[open]'))return
   const act=document.activeElement
@@ -740,7 +755,14 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  }
  const runUndo=async(fromModal=false)=>{
   if(undoSubmitted)return
+  if(snapUid&&state.user?.id!==snapUid)return
+  if(moveOpInFlight){
+   toast(t('正在移动所选项目，请等待当前移动完成。|Move is already in progress; wait for it to finish.|移動を実行中です。完了までお待ちください。'),true)
+   return
+  }
   undoSubmitted=true
+  moveOpInFlight=true
+  if(dismissActiveMoveUndo===cancelSelfUndo)dismissActiveMoveUndo=null
   const undoItems=movedResults.map(r=>({
    id:String(r.id||''),
    parentId:String(r.oldParentId||''),
@@ -763,6 +785,8 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
    toast(isUncertainCopyResponse(err)?uncertainUndoMsg:message(err),true)
    if(fromModal)restoreFocusIfLost()
    return
+  }finally{
+   moveOpInFlight=false
   }
   const undoParsed=parseBatchReceipt(undoRes,undoSnapEntries)
   const {validProtocol:undoValid,okIds:undone,failed:undoFailed,unaccounted:undoUnconfirmed}=undoParsed
@@ -808,7 +832,17 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  }
  const showUndoToast=()=>{
   if(undoSubmitted)return
-  actionToast(summary,'撤销|Undo|元に戻す',()=>runUndo(false),5000,!allClean,()=>{if(!ctx?.signal.aborted&&!ctx?.isStaleView?.())ctx?.onFocusReturn?.()})
+  if(snapUid&&state.user?.id!==snapUid)return
+  if(myMoveSeq!==moveUndoSeq){
+   if(!document.querySelector('.toastAction'))toast(summary,!allClean)
+   return
+  }
+  dismissActiveMoveUndo?.()
+  cancelSelfUndo=actionToast(summary,'撤销|Undo|元に戻す',()=>runUndo(false),5000,!allClean,()=>{
+   if(dismissActiveMoveUndo===cancelSelfUndo)dismissActiveMoveUndo=null
+   if(!ctx?.signal.aborted&&!ctx?.isStaleView?.())ctx?.onFocusReturn?.()
+  })
+  dismissActiveMoveUndo=cancelSelfUndo
  }
  if(!allClean&&canModal){
   const partialNotes:string[]=[head]
@@ -1239,6 +1273,14 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
       :[...(activeRoot===SHARED_PICKER_ROOT?[btn('与我共享|Shared with me|共有された項目',()=>void browse(SHARED_PICKER_ROOT,false,'nav'))]:[]),...curCrumbs.map((x,idx)=>btn(((idx||activeRoot===SHARED_PICKER_ROOT)?'› ':'')+x.name,()=>void browse(x.id,false,'nav')))])]
   const confirmBtn=btn(label,async()=>{
    if(inSharedList||curTargetReadOnly||submitted)return
+   if(ctx?.guardUnreliable?.()){
+    if(d.open)d.close()
+    return
+   }
+   if(action==='move'&&moveOpInFlight){
+    ctx?.startMove?.()
+    return
+   }
    submitted=true
    const conflictMode=conflictSelect.value||'rename'
    d.close()
@@ -2448,7 +2490,6 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   scheduleSilentRefresh({reason:'change',opaque:true,immediate:true})
  }
- let moveOpInFlight=false
  const startMoveOp=()=>{
   if(moveOpInFlight){
    toast(t('正在移动所选项目，请等待当前移动完成。|Move is already in progress; wait for it to finish.|移動を実行中です。完了までお待ちください。'),true)
@@ -2509,6 +2550,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    onRefresh:(clearIds,exitSelectIfEmpty)=>refreshCurrentView(clearIds,exitSelectIfEmpty,snapSel,snapView),
    onFocusReturn:focusAfterListAction,
    isStaleView:()=>signal.aborted||!table.isConnected||selGen!==snapSel||filterViewGen!==snapView,
+   guardUnreliable:guardUnreliableList,
    startMove:startMoveOp,
    endMove:endMoveOp,
    startCopy:startCopyOp,
