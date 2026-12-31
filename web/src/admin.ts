@@ -1448,9 +1448,12 @@ function poolSummaryCard(summary:Data,dashboard?:Data){
  const totalPools=hasTotalPools?summary.totalPools:0
  const writablePools=hasWritablePools?summary.writablePools:0
  const noWritable=hasTotalPools&&hasWritablePools&&totalPools>0&&writablePools===0
+ const capacity=dashboard
+  ?(n:unknown)=>!finiteNonNeg(n)?t(unknownCap):n<10_000_000?formatDecimalSize(n):(n/1_000_000_000).toLocaleString(lang(),{maximumFractionDigits:2})+' GB'
+  :capSize
  const knownWritableText=noWritable
-  ?(finiteNonNeg(summary.knownWritable)?size(summary.knownWritable)+t('（不可写）| (Not writable)|（書き込み不可）'):t('不可写|Not writable|書き込み不可'))
-  :capSize(summary.knownWritable)
+  ?(finiteNonNeg(summary.knownWritable)?capacity(summary.knownWritable)+t('（不可写）| (Not writable)|（書き込み不可）'):t('不可写|Not writable|書き込み不可'))
+  :capacity(summary.knownWritable)
  const kids:Child[]=[
   row(
    h('strong','',t(labels.poolSummary)),
@@ -1461,7 +1464,6 @@ function poolSummaryCard(summary:Data,dashboard?:Data){
  ]
  if(dashboard){
   const pool=Array.isArray(dashboard.pools)?dashboard.pools.find((p:unknown)=>isPlainObj(p)&&p.id==='default'):undefined
-  const capacity=(n:unknown)=>!finiteNonNeg(n)?t(unknownCap):n<10_000_000?formatDecimalSize(n):(n/1_000_000_000).toLocaleString(lang(),{maximumFractionDigits:2})+' GB'
   kids.push(row(
    h('strong','wrap',t('默认存储池（十进制）|Default storage pool (decimal units)|既定ストレージプール（10進表記）')),
    h('span','wrap',t(poolUsedLabel)+' '+capacity(pool?.used)),
@@ -1481,7 +1483,7 @@ function poolSummaryCard(summary:Data,dashboard?:Data){
     h('span','wrap',names.join(' / ')),
     isBulk&&h('span','stateTag warn poolTag','◫ '+t('默认存储根容量组|BULK_DIR group|BULK_DIRグループ')),
     shared&&h('span','stateTag warn poolTag','≡ '+t('共用容量组（不重复累计）|Shared capacity group (counted once)|共有容量グループ（重複計上なし）')),
-    hint(t(labels.writable)+' '+capSize(g.writable)+' · '+t(labels.physicalFree)+' '+capSize(g.physicalFree)+(finiteNonNeg(g.unwrittenReserved)&&g.unwrittenReserved>0?' · '+t(labels.unwrittenReserved)+' '+size(g.unwrittenReserved):'')+(finiteNonNeg(g.copyReserved)&&g.copyReserved>0?' · '+t('池级复制写入预占|Pool copy write reserved|プールコピー書込予約')+' '+size(g.copyReserved):'')+(finiteNonNeg(g.deadBytes)&&g.deadBytes>0?' · '+t(labels.deadBytes)+' '+size(g.deadBytes):''))
+    hint(t(labels.writable)+' '+capacity(g.writable)+' · '+t(labels.physicalFree)+' '+capacity(g.physicalFree)+(finiteNonNeg(g.unwrittenReserved)&&g.unwrittenReserved>0?' · '+t(labels.unwrittenReserved)+' '+capacity(g.unwrittenReserved):'')+(finiteNonNeg(g.copyReserved)&&g.copyReserved>0?' · '+t('池级复制写入预占|Pool copy write reserved|プールコピー書込予約')+' '+capacity(g.copyReserved):'')+(finiteNonNeg(g.deadBytes)&&g.deadBytes>0?' · '+t(labels.deadBytes)+' '+capacity(g.deadBytes):''))
    ))
   }
   kids.push(hint('容量组按内核文件系统设备号（st.Dev）去重，仅反映挂载的文件系统边界，不代表已实测物理单盘隔离。|Capacity groups deduplicate by kernel st.Dev; they reflect mounted filesystem boundaries and do not by themselves prove separate physical hard drives.|容量グループはカーネルの st.Dev で重複排除されます。マウントされたファイルシステム境界を示すものであり、物理HDDの独立性そのものを証明するものではありません。'))
