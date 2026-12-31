@@ -141,6 +141,21 @@ footer .footerCurrent{font-size:12px;color:var(--text);font-weight:500;padding:8
 .auth input,.auth .primary{min-height:46px}
 .shell{height:100vh;height:100dvh;display:grid;grid-template-columns:var(--sidebar-w) minmax(0,1fr);grid-template-rows:minmax(var(--topbar-h),auto) minmax(0,1fr);overflow:hidden}
 .top{grid-column:1/-1;background:var(--surface);padding:0 24px;border-bottom:var(--line);gap:14px;flex-wrap:nowrap;z-index:4}
+.shell:has(>.shellMain>.workspace)>.top{position:relative}
+@supports (background:color-mix(in srgb,currentColor 88%,transparent)) and ((backdrop-filter:blur(0)) or (-webkit-backdrop-filter:blur(0))){
+ @media (forced-colors:none) and (prefers-contrast:no-preference){
+  :where(:root:is([data-mode=light],[data-mode=dark]) .shell:has(>.shellMain>.workspace))>.shellMain{--file-overlap:var(--file-top,0px)}
+  :where(:root:is([data-mode=light],[data-mode=dark]) .shell:has(>.shellMain>.workspace>.explorer.scrolled))>.top{
+   background:var(--topbar-glass);
+   -webkit-backdrop-filter:blur(var(--topbar-blur));
+   backdrop-filter:blur(var(--topbar-blur))
+  }
+ }
+}
+@media (prefers-reduced-transparency:reduce){
+ .shellMain{--file-overlap:0px}
+ .top{background:var(--surface);-webkit-backdrop-filter:none;backdrop-filter:none}
+}
 .top>.row{width:calc(var(--sidebar-w) - 14px);flex-wrap:nowrap}
 .top .word{font-size:18px}
 .profile{background:var(--selected);border-radius:50%;text-transform:uppercase;padding:0;overflow:hidden}
@@ -185,8 +200,16 @@ footer .footerCurrent{font-size:12px;color:var(--text);font-weight:500;padding:8
 .siteAnnouncementClose{min-width:36px;min-height:36px;padding:0}
 .workspace{display:flex;position:relative}
 .explorer,.scroll,.inspector{overflow:auto;overscroll-behavior:contain}
-.explorer{flex:1;background:var(--surface);padding:0 20px;display:flex;flex-direction:column;scroll-padding-top:52px;scroll-padding-bottom:24px}
-.explorer:has(.staleNotice:not([hidden])){scroll-padding-top:120px}
+.explorer{flex:1;background:var(--surface);padding:0 20px;display:flex;flex-direction:column;scroll-padding-top:calc(var(--file-overlap,0px) + var(--file-scroll-gap,52px));scroll-padding-bottom:24px}
+/* Extend the clip and the scrollport, keeping the workspace and its first row in place. */
+.shellMain:has(>.workspace),.workspace>.explorer{margin-top:calc(0px - var(--file-overlap,0px))}
+.shellMain:has(>.workspace){padding-top:var(--file-overlap,0px)}
+/* This spacer scrolls away. Sticky offsets are measured from the unpadded scrollport. */
+.workspace>.explorer::before{content:"";flex:0 0 var(--file-overlap,0px);pointer-events:none}
+.shellMain:has(>.workspace)>.siteAnnouncement{z-index:3}
+.explorer:has(.staleNotice:not([hidden])){--file-scroll-gap:120px}
+.explorer .heading{top:var(--file-overlap,0px)}
+.explorer .staleNotice{top:calc(var(--file-overlap,0px) + 8px)}
 .explorer>*{flex-shrink:0}
 .toolbar{min-height:66px;gap:5px}
 .crumbs{flex:1;gap:2px;font-size:16px;overflow-wrap:anywhere}

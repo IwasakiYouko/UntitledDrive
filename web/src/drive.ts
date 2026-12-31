@@ -3516,6 +3516,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const selector=effectiveKind==='check'?'input[name="selected"]':effectiveKind==='more'?'[data-row-action]':'.filename'
   const targetEl=rowEl?.querySelector<HTMLElement>(selector)||table.querySelector<HTMLElement>('.filename')||filter
   targetEl?.focus(preventScroll?{preventScroll:true}:undefined)
+  if(!preventScroll&&rowEl?.contains(document.activeElement)&&area.offsetHeight>wrap.clientHeight){
+   rowEl.scrollIntoView({block:'nearest',inline:'nearest'})
+  }
  }
  const announce=(text:string)=>{live.textContent='';queueMicrotask(()=>{live.textContent=text})}
  const announceItemSelection=(x:Entry,picked:boolean)=>{
@@ -5446,6 +5449,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const rowStride=measuredListRowH>40?measuredListRowH:((mob||w<800)?64:56)
   return {cols:1,gap:0,rowStride}
  }
+ // The workspace stays below the header and notices. Only the scrollport extends above it.
+ const coveredHeight=()=>Math.max(0,area.offsetHeight-wrap.clientHeight)
+ const visibleHeight=(fallback=640)=>Math.max(0,area.clientHeight-coveredHeight())||fallback
  const computeVirtualWindow=()=>{
   const {cols,gap,rowStride}=getVirtualMetrics()
   const totalRows=Math.ceil(visible.length/cols)
@@ -5454,9 +5460,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    return {startRow:0,endRow:totalRows,startIdx:0,endIdx:visible.length,cols,gap,rowStride,totalRows}
   }
   const viewTop=Math.max(0,area.scrollTop-table.offsetTop)
-  const viewH=area.clientHeight||640
+  const viewH=visibleHeight()
   const overscan=grid?4:8
-  const startRow=Math.max(0,Math.floor(viewTop/rowStride)-overscan)
+  const startRow=Math.max(0,Math.floor((viewTop-coveredHeight())/rowStride)-overscan)
   const endRow=Math.min(totalRows,Math.ceil((viewTop+viewH)/rowStride)+overscan)
   return {startRow,endRow,startIdx:startRow*cols,endIdx:Math.min(visible.length,endRow*cols),cols,gap,rowStride,totalRows}
  }
@@ -5464,7 +5470,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const {cols,rowStride}=getVirtualMetrics()
   const targetRow=Math.floor(idx/cols)
   const targetTop=table.offsetTop+targetRow*rowStride
-  const viewH=area.clientHeight||480
+  const viewH=visibleHeight(480)
   area.scrollTop=Math.max(0,targetTop-Math.floor(viewH/3))
  }
  const column=(k:string,x:Entry)=>k==='size'?x.kind==='folder'?'—':size(x.size):k==='updatedAt'||k==='deletedAt'?date(x.deletedAt||x.updatedAt):k==='remainingDays'?(trashRemainingLabel(x)||'—'):k==='createdAt'?date(x.createdAt):k==='sharedAt'?date(x.sharedAt||x.updatedAt):k==='location'||k==='originalLocation'?(resolvedLocation(x)||'—'):k==='createdByName'?(x.createdByName||'—'):k==='updatedByName'?(x.updatedByName||'—'):k==='ownerName'?(x.ownerName||'—'):k==='deletedByName'?(trashDeleterPhrase(x)||(x.deletedBySelf&&x.deletedByName?t('我|Me|自分'):'—')):k==='permission'?permLabel(x.permission):t(kindLabels[category(x)]||category(x))
@@ -6138,7 +6144,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(!filterChecked||!filterHasMore||!filterCursor||filterLoading||filterErr)return
    const {rowStride,totalRows}=computeVirtualWindow()
    const viewTop=Math.max(0,area.scrollTop-table.offsetTop)
-   const viewH=area.clientHeight||640
+   const viewH=visibleHeight()
    const rowsBelow=totalRows-Math.ceil((viewTop+viewH)/rowStride)
    if(rowsBelow<=(grid?5:20))void fetchFilterTailFn?.(true)
    return
@@ -6146,7 +6152,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(!pageHasMore||loadingMore||loadMoreErr||filterText)return
   const {rowStride,totalRows}=computeVirtualWindow()
   const viewTop=Math.max(0,area.scrollTop-table.offsetTop)
-  const viewH=area.clientHeight||640
+  const viewH=visibleHeight()
   const rowsBelow=totalRows-Math.ceil((viewTop+viewH)/rowStride)
   if(rowsBelow<=(grid?5:20))void loadMorePageFn?.()
  }
@@ -8089,6 +8095,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   scrollRaf=requestAnimationFrame(()=>{
    scrollRaf=0
    if(signal.aborted)return
+   area.classList.toggle('scrolled',area.scrollTop>0)
    renderVirtualRows(false)
    maybePrefetch()
   })
@@ -8122,11 +8129,18 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   for(const entry of entries){
    if(entry.target===area&&width!==entry.contentRect.width){width=entry.contentRect.width;areaResized=true}
    else if(entry.target===tools){toolsResized=true}
+   else if(entry.target===wrap&&wrap.isConnected&&!signal.aborted){
+    const shell=wrap.closest('.shell')
+    if(shell){
+     const top=wrap.getBoundingClientRect().top-shell.getBoundingClientRect().top
+     wrap.parentElement?.style.setProperty('--file-top',Math.max(0,top)+'px')
+    }
+   }
   }
   if(areaResized){measuredListRowH=0;measuredGridRowH=0;draw();maybePrefetch()}
   else if(toolsResized){syncBatchBarPadding()}
  })
- observer.observe(area);observer.observe(tools);signal.addEventListener('abort',()=>observer.disconnect())
+ observer.observe(wrap);observer.observe(area);observer.observe(tools);signal.addEventListener('abort',()=>observer.disconnect())
  }
  window.addEventListener('fileschanged',ev=>{
   if(isViewStale())return
