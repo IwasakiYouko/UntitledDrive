@@ -2386,7 +2386,7 @@ function destination(rawItems:Entry[],action:string,label:string,opener?:HTMLEle
   const footer=h('div','row destFooter',cancelBtn,confirmBtn)
   const kids:Node[]=[
    ...rootTabs,
-   ...(isSharedMove?[hint('仅限当前共享目录范围内移动（不可混入个人目录）|Move is restricted to this shared folder scope|移動先はこの共有フォルダ内に限定されます')]:[]),
+   ...(isSharedMove?[hint('不能将所选项目移出当前共享文件夹。如有相应权限，可改用“复制到”。|You can’t move items outside this shared folder. If you have permission to copy them, use “Copy to” instead.|この共有フォルダの外には移動できません。コピーする権限がある場合は、代わりに「コピー先」を選択してください。')]:[]),
    ...(inSharedList&&selInSharedList&&readyBrowse?[hint('请选择一个具有读写权限的共享文件夹作为复制目标（可点击左侧箭头展开其子目录）。|Choose a writable shared folder as the copy destination (use the arrow to expand subfolders).|コピー先となる書き込み可能な共有フォルダを選択してください（矢印でサブフォルダを展開できます）。')]:[]),
    navBar,
    ...(selectedBar?[selectedBar]:[]),
