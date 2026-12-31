@@ -220,3 +220,77 @@ func TestMigrationPartInterrupted(t *testing.T) {
 		})
 	}
 }
+
+func TestMigrationPackedRepairInterrupted(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	admin := seedUserSession(d, "plan-admin", "superadmin", 64<<20)
+	seedUserSession(d, "plan-owner", "user", 64<<20)
+	const data, path = "0123456789abc", "dst/item"
+	const size = int64(len(data))
+	const retired = size + packHeaderSize
+	d.addPool("dst", "dst", size+retired, 1)
+	d.rows("insert into blobs values('item','default',$1,$2)", size, digest(data))
+	d.rows("insert into files(id,owner,name,kind,author) values('item','plan-owner','item','file','plan-owner')")
+	d.rows("insert into versions(id,file,blob,author) values('item','item','item','plan-owner')")
+	must(bulk.WriteFile("default/item", []byte(data), 0600))
+	d.rows("insert into replicas(blob,pool) values('item','dst')")
+	if !(&request{db: d}).packBytes("dst", "item", []byte(data), digest(data)) {
+		t.Fatal("expected a packed replica")
+	}
+	entry := d.one("select pack,start_pos from pack_entries where pool='dst' and blob='item'")
+	f, err := bulk.OpenFile("dst/packs/"+entry.s("pack"), os.O_WRONLY, 0)
+	must(err)
+	_, err = f.WriteAt([]byte("!"), entry.n("start_pos")+packHeaderSize)
+	must(err)
+	must(f.Close())
+	job := id()
+	d.rows(`insert into jobs(id,kind,source,target,tracked,"migrationPlan")
+		values($1,'migrate','default','dst',true,'{"bytesPerSecond":1}')`, job)
+	step := func(rollback bool) {
+		d.rows("begin")
+		d.rows("select pg_advisory_xact_lock(915277)")
+		d.rows("update jobs set updated=now()-interval '1 hour' where id=$1", job)
+		d.runJob()
+		if rollback {
+			d.rows("rollback")
+		} else {
+			d.rows("commit")
+		}
+	}
+	step(false) // Reservation.
+	step(false) // Confirm the first ten bytes.
+	step(true)  // Keep the published inode but roll back the pack retirement and switch.
+	st, err := bulk.Lstat(path)
+	must(err)
+	_, _, pools := d.snapshotPools()
+	if st.Size() != size || d.one("select pos from migration_parts where job=$1", job).n("pos") != 10 ||
+		pools["dst"].reserved != retired || pools["dst"].unwritten != 0 || pools["dst"].deadBytes != 0 ||
+		d.one("select pool from blobs where id='item'").s("pool") != "default" || !d.verifyBlob("default", "item", digest(data), size) {
+		t.Fatal("wrong rollback state after publishing the repair")
+	}
+
+	// Equal content alone must not authorize the switch.
+	must(bulk.Rename(path, path+".saved"))
+	must(bulk.WriteFile(path, []byte(data), 0600))
+	step(false)
+	if j := d.one("select status,done from jobs where id=$1", job); j.s("status") != "failed" || j.n("done") != 0 ||
+		d.one("select pool from blobs where id='item'").s("pool") != "default" {
+		t.Fatal("unowned replacement accepted")
+	}
+	must(bulk.Rename(path, path+".other"))
+	must(bulk.Rename(path+".saved", path))
+	if r := callDrive("POST", "/api/v1/admin/jobs/"+job+"/retry", admin, nil, nil); r.Code != 200 {
+		t.Fatalf("retry: HTTP %d", r.Code)
+	}
+	step(false)
+	step(false)
+	_, _, pools = d.snapshotPools()
+	got, err := bulk.Lstat(path)
+	if j := d.one("select status,done from jobs where id=$1", job); j.s("status") != "done" || j.n("done") != 1 ||
+		err != nil || !os.SameFile(st, got) || !d.verifyBlob("dst", "item", digest(data), size) ||
+		d.one("select pool from blobs where id='item'").s("pool") != "dst" || d.one("select job from migration_parts where job=$1", job) != nil ||
+		d.one("select blob from replicas where pool='default' and blob='item' and keep_until>now()") == nil ||
+		pools["dst"].reserved != 0 || pools["dst"].used != size || pools["dst"].deadBytes != retired || d.user("plan-owner").n("used") != size {
+		t.Fatal("repair did not recover the original inode and settle once")
+	}
+}

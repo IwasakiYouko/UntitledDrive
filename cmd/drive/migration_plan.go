@@ -166,16 +166,72 @@ func openMigrationPart(a M, name string, flags int) (*os.File, error) {
 	return bulk.OpenFile(path, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 }
 
-func (d *db) migrationPart(j, b M) (M, *os.File) {
+func (d *db) lockMigrationPart(j, b M) M {
 	a := d.one(`select a.*,p.marker=a.marker and p.status='active' and p.driver='local' as writable
 		from migration_parts a join pools p on p.id=a.pool
 		where a.job=$1 and a.object=$2 for update of a`, j.s("id"), b.s("id"))
 	if a == nil {
-		return nil, nil
+		return nil
 	}
 	if !a.b("writable") || a.s("pool") != j.s("target") || a.s("source") != j.s("source") ||
 		b.s("pool") != a.s("source") || b.s("hash") != a.s("hash") || b.n("size") != a.n("size") {
 		partConflict()
+	}
+	return a
+}
+
+// A rolled-back pack repair can leave the tagged inode at its final name
+// while the database still points to the damaged pack. Never adopt a loose
+// file by content alone or try to resume writes through the published path.
+func (d *db) recoverPackedRepair(j, b M) bool {
+	blob, pool := b.s("id"), j.s("target")
+	if !simple.MatchString(blob) {
+		partConflict()
+	}
+	path := pool + "/" + blob
+	st, err := bulk.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if err != nil || !st.Mode().IsRegular() {
+		partConflict()
+	}
+	a := d.lockMigrationPart(j, b)
+	if a == nil {
+		partConflict()
+	}
+	for _, name := range []string{a.s("name"), a.s("quarantine")} {
+		if !migrationTempName(name) {
+			partConflict()
+		}
+		if _, err := bulk.Lstat(pool + "/" + name); !errors.Is(err, os.ErrNotExist) {
+			partConflict()
+		}
+	}
+	f, err := bulk.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		partConflict()
+	}
+	defer f.Close()
+	if requireMigrationPartSize(a, f, blob) != b.n("size") || !localPoolBlobMatches(f, b.s("hash"), b.n("size")) {
+		fail(500, "corrupt", "目标副本校验失败")
+	}
+	syncJobPoolFn(pool)
+	if requireMigrationPartSize(a, f, blob) != b.n("size") {
+		partConflict()
+	}
+	d.finishMigrationPart(a)
+	return true
+}
+
+func (d *db) finishMigrationPart(a M) {
+	require(d.one("delete from migration_parts where job=$1 and object=$2 and ticket=$3 returning job", a.s("job"), a.s("object"), a.s("ticket")))
+}
+
+func (d *db) migrationPart(j, b M) (M, *os.File) {
+	a := d.lockMigrationPart(j, b)
+	if a == nil {
+		return nil, nil
 	}
 	name := a.s("name")
 	f, err := openMigrationPart(a, name, os.O_RDWR)
@@ -292,7 +348,9 @@ func migrationPartBytes(a M) int64 {
 		}
 		return n
 	}
-	if a.b("published") || a.b("replica") {
+	// A pending pack repair can have both the old pack and the published
+	// replacement on disk. Do not reserve the replacement's bytes again.
+	if a.b("published") || (a.b("replica") && !(a.b("pending") && a.has("packed"))) {
 		return 0 // Already accounted by the normal pool usage query.
 	}
 	// The last rename may have preceded an interrupted switch transaction.

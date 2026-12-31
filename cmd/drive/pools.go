@@ -1107,15 +1107,14 @@ func inspectLocalPoolBlob(pid, blob, expectedHash string, expectedSize int64) (e
 	if expectedSize < 0 || fst.Size() != expectedSize || expectedHash == "" {
 		return true, true, false
 	}
+	return true, true, localPoolBlobMatches(f, expectedHash, expectedSize)
+}
+
+func localPoolBlobMatches(f *os.File, expectedHash string, expectedSize int64) bool {
 	h := sha256.New()
 	n, err := io.Copy(h, io.LimitReader(f, expectedSize+1))
-	if err != nil {
-		must(err)
-	}
-	if n != expectedSize || fmt.Sprintf("%x", h.Sum(nil)) != expectedHash {
-		return true, true, false
-	}
-	return true, true, true
+	must(err)
+	return n == expectedSize && fmt.Sprintf("%x", h.Sum(nil)) == expectedHash
 }
 
 // A transaction processes one immutable object. The source survives a migration.
@@ -1299,7 +1298,15 @@ func (d *db) runJob() {
 			}
 		}
 	}
-	if !verifiedOnDest {
+	raw, _ := j["migrationPlan"].(map[string]any)
+	rate := M(raw).n("bytesPerSecond")
+	packedRepair := !verifiedOnDest && localMigrationReplica && existingPackEntry != nil && rate > 0
+	if packedRepair {
+		verifiedOnDest = d.recoverPackedRepair(j, b)
+		if verifiedOnDest && ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < existingPackEntry.n("length")+packHeaderSize {
+			fail(507, "capacity", "目标存储池可用空间或预算不足")
+		}
+	} else if !verifiedOnDest {
 		destExists, destRegular, destMatch := inspectLocalPoolBlob(dest, blob, b.s("hash"), b.n("size"))
 		if destExists {
 			if !destRegular {
@@ -1336,8 +1343,6 @@ func (d *db) runJob() {
 	}
 	if !verifiedOnDest {
 		var fragment *os.File
-		raw, _ := j["migrationPlan"].(map[string]any)
-		rate := M(raw).n("bytesPerSecond")
 		// Local copies have no separate transfer worker. Pace the actual
 		// writes here. Remote limits apply to the outbound PUT instead.
 		if ev.driver == "local" && rate > 0 {
@@ -1466,11 +1471,11 @@ func (d *db) runJob() {
 		}
 		if part != nil {
 			requireMigrationPartSize(part, f, tmpBase)
-			require(d.one("delete from migration_parts where job=$1 and object=$2 and ticket=$3 returning job", j.s("id"), blob, part.s("ticket")))
+			d.finishMigrationPart(part)
 		}
 		must(f.Close())
 		f = nil
-		if hasReplica {
+		if hasReplica && !packedRepair {
 			st, statErr := bulk.Lstat(dest + "/" + blob)
 			if statErr == nil && !st.Mode().IsRegular() {
 				fail(503, "integrity", "目标存储池路径已存在非普通文件，已保留原路径并拒绝覆盖")
@@ -1487,6 +1492,9 @@ func (d *db) runJob() {
 				installedNew = true
 				syncJobPoolFn(dest)
 			} else if errors.Is(renameErr, os.ErrExist) {
+				if packedRepair {
+					partConflict()
+				}
 				ex2, reg2, match2 := inspectLocalPoolBlob(dest, blob, b.s("hash"), b.n("size"))
 				if !ex2 || !reg2 || !match2 {
 					if ex2 && !reg2 {
@@ -1534,7 +1542,7 @@ func (d *db) runJob() {
 		}
 	}
 	if ev.driver == "local" {
-		if !verifiedOnDest {
+		if !verifiedOnDest || packedRepair {
 			d.rows("delete from pack_entries where pool=$1 and blob=$2", dest, blob)
 			d.rows("delete from packed_staging where pool=$1 and blob=$2", dest, blob)
 		}
