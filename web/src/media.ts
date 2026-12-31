@@ -2797,7 +2797,7 @@ function buildExpiryPicker(pol:LinkPolicy,opts?:{mode:'create'|'edit';currentExp
  return {
   el:div(field('有效期|Lifetime|有効期限',preset),customWrap,hint(policyHintText(pol))),
   preset,
-  dtInput,
+  dtInput,syncCustom,
   summary(){
    const v=preset.value,l=lang()
    if(v==='keep')return opts?.currentExpiresAt?(l==='en'?`expires ${date(opts.currentExpiresAt)}`:l==='ja'?`${date(opts.currentExpiresAt)} まで`:`${date(opts.currentExpiresAt)} 失效`):t('永久有效|no expiry|無期限')
@@ -2830,7 +2830,7 @@ function buildExpiryPicker(pol:LinkPolicy,opts?:{mode:'create'|'edit';currentExp
   }
  }
 }
-function bindPreviewDirectExclusion(isFile:boolean,initPreview=false,initDirect=false){
+function bindPreviewDirectExclusion(isFile:boolean,initPreview=false,initDirect=false,otherOnly=false){
  const previewCb=input('previewOnly','checkbox',initPreview)
  const directCb=isFile?input('direct','checkbox',initDirect&&!initPreview):null
  const sync=(changed?:'preview'|'direct')=>{
@@ -2845,7 +2845,7 @@ function bindPreviewDirectExclusion(isFile:boolean,initPreview=false,initDirect=
  if(directCb)directCb.onchange=()=>sync('direct')
  sync()
  const controls=div(
-  field('仅预览|Preview only|プレビューのみ',previewCb),
+  !otherOnly&&field('仅预览|Preview only|プレビューのみ',previewCb),
   directCb&&field('直链|Direct link|直接リンク',directCb),
   hint(isFile?'仅预览仅隐藏下载按钮（无法阻止截图或录屏），且与直链互斥。|Preview-only hides download controls (cannot block screenshots) and cannot be combined with direct links.|プレビューのみはダウンロードを非表示にし（画面撮影は防げません）、直接リンクと併用できません。':'仅预览仅隐藏下载按钮（无法阻止截图或录屏）；文件夹不支持直链。|Preview-only hides download controls (cannot block screenshots); folders do not support direct links.|プレビューのみはダウンロードを非表示にします（画面撮影は防げません）。フォルダは直接リンク非対応です。')
  )
@@ -3006,19 +3006,209 @@ function createLinkCopySession(parentSignal?:AbortSignal):LinkCopySession{
   }
  }
 }
-function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
+function linkRuleEditor(r:Data,pol:LinkPolicy,signal:AbortSignal,isCurrent:()=>boolean,more:HTMLButtonElement,onSaved:()=>void){
+ const lid=String(r.id)
+ const summaryText=h('span')
+ summaryText.setAttribute('aria-live','polite')
+ const saving=h('span','',t('正在保存… |Saving… |保存中… '))
+ saving.setAttribute('aria-hidden','true')
+ const summary=h('p','summaryNote wrap',saving,summaryText)
+ const pw=input('newPassword','password')
+ const clear=input('clearPassword','checkbox')
+ const clearLabel=field('清除密码，允许无密码访问|Remove password and allow access without it|パスワードを解除して閲覧を許可',clear)
+ const pwState=h('small','wrap')
+ const savePassword='保存密码|Save password|パスワードを保存'
+ const show=btn('显示|Show|表示',()=>{
+  pw.type=pw.type==='password'?'text':'password'
+  show.textContent=t(pw.type==='password'?'显示|Show|表示':'隐藏|Hide|非表示')
+ },'outline')
+ const generate=btn('生成新密码|Generate password|パスワードを生成',()=>{
+  const chars='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+  const bytes=crypto.getRandomValues(new Uint8Array(16))
+  pw.value=Array.from(bytes,n=>chars[n%chars.length]).join('')
+  passwordRow.set('')
+  pw.type='text'
+  show.textContent=t('隐藏|Hide|非表示')
+  pw.focus()
+  pw.select()
+ },'outline')
+ const resetPassword=()=>{
+  pw.value=''
+  pw.type='password'
+  show.textContent=t('显示|Show|表示')
+  clear.checked=false
+  submitPassword.textContent=t(savePassword)
+  pw.disabled=show.disabled=generate.disabled=false
+ }
+ clear.onchange=()=>{
+  passwordRow.set('')
+  submitPassword.textContent=t(clear.checked?'确认清除密码|Confirm password removal|パスワードの解除を確定':savePassword)
+  if(clear.checked){
+   pw.value=''
+   pw.type='password'
+   show.textContent=t('显示|Show|表示')
+  }
+  pw.disabled=show.disabled=generate.disabled=clear.checked
+ }
+ const opts={mode:'edit' as const,currentExpiresAt:r.expiresAt||''}
+ const expiry=buildExpiryPicker(pol,opts)
+ const allow=input('allowDownload','checkbox',!r.previewOnly)
+ const directHint=hint('此链接已开启直链。请先在“其他设置”中关闭直链，再关闭下载。|Turn off the direct link in Other settings before disabling downloads.|ダウンロードを禁止するには、先に「その他の設定」で直接リンクをオフにしてください。')
+ const previewHint=hint('仅预览只隐藏下载入口，无法阻止截图或录屏。|Preview only hides download controls. It cannot prevent screenshots or screen recording.|プレビューのみでも画面撮影や録画は防げません。')
+ const savingLabel='正在保存…|Saving…|保存中…'
+ const feedback=()=>{
+  const progress=h('progress')
+  progress.hidden=true
+  progress.style.width='16px'
+  progress.setAttribute('aria-hidden','true')
+  const status=h('small','wrap')
+  status.setAttribute('role','status')
+  status.tabIndex=-1
+  let retryAction:(()=>void)|undefined
+  const again=btn(retry,()=>retryAction?.(),'outline')
+  again.hidden=true
+  let timer=0
+  const set=(text:string,repeat?:()=>void,saved=false)=>{
+   clearTimeout(timer)
+   progress.hidden=text!==savingLabel
+   status.className=text&&!saved&&text!==savingLabel?'error wrap':'wrap'
+   status.textContent=t(text)
+   retryAction=repeat
+   again.hidden=!repeat
+   if(saved)timer=window.setTimeout(()=>{if(valid())status.textContent=''},1500)
+  }
+  return {el:row(progress,status,again),status,again,set}
+ }
+ const passwordRow=feedback(),expiryRow=feedback(),downloadRow=feedback()
+ pw.oninput=()=>passwordRow.set('')
+ const submitPassword:HTMLButtonElement=btn(savePassword,()=>{
+  if(!clear.checked&&(countUnicodeChars(pw.value)<4||countUnicodeChars(pw.value)>64)){
+   passwordRow.set('请输入 4–64 个字符的密码。|Enter a password of 4–64 characters.|パスワードは4〜64文字で入力してください。')
+   pw.focus()
+   return
+  }
+  void persist(passwordRow,clear.checked?{clearPassword:true}:{password:pw.value},submitPassword)
+ },'outline')
+ const applyTime=btn('确定时间|Apply date and time|日時を確定',()=>saveExpiry(),'outline')
+ applyTime.hidden=true
+ const editor=div(summary,
+  pwState,field('新访问密码（4–64 个字符）|New access password (4–64 characters)|新しいパスワード（4〜64文字）',pw),
+  row(show,generate),clearLabel,row(submitPassword,passwordRow.el),
+  expiry.el,row(applyTime,expiryRow.el),
+  row(field('允许下载|Allow downloads|ダウンロードを許可',allow),downloadRow.el),directHint,previewHint)
+ const resetExpiry=()=>{
+  opts.currentExpiresAt=r.expiresAt||''
+  expiry.preset.options[0].text=t(r.expiresAt?'保持当前到期时间|Keep current expiry|現在の有効期限を維持':'保持永久有效|Keep no expiry|無期限を維持')
+  expiry.preset.value='keep'
+  expiry.dtInput.value=''
+  expiry.syncCustom()
+  applyTime.hidden=true
+ }
+ const describe=(pending?:Data)=>{
+  const expires=pending?.permanent?'':pending?.expiresAt??r.expiresAt
+  const previewOnly=pending?.previewOnly??r.previewOnly
+  previewHint.hidden=!previewOnly
+  saving.hidden=!pending
+  const text=describeRuleSummary({
+   hasPassword:pending?.clearPassword?false:!!(pending?.password||r.protected),
+   previewOnly,direct:!!r.direct,cap:Number(r.maxDownloads||0),
+   expiryText:expires?t(`${date(expires)} 失效|expires ${date(expires)}|${date(expires)} まで`):t('永久有效|no expiry|無期限')
+  })
+  if(summaryText.textContent!==text)summaryText.textContent=text
+ }
+ const sync=()=>{
+  pwState.textContent=t(r.protected?'已设置密码。更换后，原密码和已解锁的访问凭证将失效。|Password set. Changing it invalidates the old password and existing unlocks.|設定済みです。変更すると以前のパスワードと認証済みのアクセスが無効になります。':'未设置密码。|No password set.|パスワード未設定です。')
+  clearLabel.hidden=!r.protected
+  if(!r.protected&&clear.checked)resetPassword()
+  allow.checked=!r.previewOnly
+  allow.disabled=!!r.direct
+  directHint.hidden=!r.direct
+  describe()
+ }
+ let busy=false
+ const valid=()=>!signal.aborted&&isCurrent()&&editor.isConnected&&String(r.id)===lid
+ async function persist(part:ReturnType<typeof feedback>,change:Data,control:HTMLElement){
+  if(busy||!valid())return
+  busy=true
+  const changedPassword=part===passwordRow
+  const replacing=changedPassword&&r.protected&&!change.clearPassword
+  const focused=document.activeElement
+  part.set(savingLabel)
+  if(focused===part.again||focused===control||focused===applyTime)part.status.focus({preventScroll:true})
+  const controls=Array.from(editor.querySelectorAll<HTMLInputElement|HTMLButtonElement|HTMLSelectElement>('input:enabled,button:enabled,select:enabled'))
+  controls.push(more)
+  for(const el of controls)el.disabled=true
+  describe(change)
+  if(changedPassword)pw.value=''
+  let updated:Data|undefined
+  try{
+   const result=await api('/links/'+id(lid),'PATCH',change,signal)
+   if(!valid())return
+   if(result.id!==lid||result.fileId!==r.fileId||result.ownerId!==r.ownerId||
+      typeof result.protected!=='boolean'||typeof result.previewOnly!=='boolean')throw Error()
+   updated=result
+  }catch(e){
+   if(!valid())return
+   const uncertain=!(e instanceof ApiError)||e.status>=500
+   const text=uncertain
+    ?t('无法确认是否已保存。当前显示上次确认的设置，请重新打开分享核对。|Save not confirmed. Showing the last known settings. Reopen sharing to check.|保存結果を確認できません。前回の設定を表示しています。共有を開き直して確認してください。')
+    :t('未保存。|Not saved. |保存できませんでした。')+message(e)
+   if(uncertain)part.set(text)
+   else if(changedPassword){
+    const remove=!!change.clearPassword
+    part.set(text+t(remove?' 请重新确认清除密码。| Confirm password removal again.|パスワードの解除を再度確認してください。':' 请重新输入新密码。| Enter the new password again.|新しいパスワードを再入力してください。'),
+     ()=>{if(valid())(remove?clear:pw).focus()})
+   }else part.set(text,()=>{if(valid())void persist(part,change,control)})
+  }finally{
+   busy=false
+   for(const el of controls)el.disabled=false
+  }
+  if(!valid())return
+  if(updated){
+   Object.assign(r,updated)
+   r.expiresAt=updated.expiresAt||''
+   onSaved()
+   part.set(replacing?'已保存，原密码已失效。|Saved. The old password no longer works.|保存しました。以前のパスワードは無効です。':'已保存|Saved|保存しました',undefined,true)
+  }
+  if(changedPassword)resetPassword()
+  if(part===expiryRow)resetExpiry()
+  sync()
+  if(document.activeElement===part.status)control.focus({preventScroll:true})
+ }
+ function saveExpiry(){
+  if(expiry.preset.value==='keep')return
+  const change:Data={}
+  try{expiry.apply(change)}catch(e){
+   expiryRow.set(message(e))
+   expiry.dtInput.focus()
+   return
+  }
+  void persist(expiryRow,change,expiry.preset)
+ }
+ expiry.preset.addEventListener('change',()=>{
+  expiryRow.set('')
+  applyTime.hidden=expiry.preset.value!=='custom'
+  if(applyTime.hidden)saveExpiry()
+ })
+ allow.onchange=()=>{void persist(downloadRow,{previewOnly:!allow.checked},allow)}
+ signal.addEventListener('abort',resetPassword,{once:true})
+ sync()
+ return editor
+}
+const moreLinkSettings='其他设置|Other settings|その他の設定'
+function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void,otherOnly=false){
  const revoked=!!r.revokedAt
  const noteInput=input('note','text',r.note||'')
  const expiry=revoked?null:buildExpiryPicker(pol,{mode:'edit',currentExpiresAt:r.expiresAt||''})
  const capInput=revoked?null:input('maxDownloads','number',Number(r.maxDownloads||0))
  if(capInput){capInput.min='0';capInput.max='100000';capInput.step='1'}
- const excl=revoked?null:bindPreviewDirectExclusion((r.kind||'file')==='file',!!r.previewOnly,!!r.direct)
- const pwInput=revoked?null:input('newPassword','password')
+ const excl=revoked?null:bindPreviewDirectExclusion((r.kind||'file')==='file',!!r.previewOnly,!!r.direct,otherOnly)
+ const pwInput=revoked||otherOnly?null:input('newPassword','password')
  if(pwInput){
   pwInput.autocomplete='new-password'
   pwInput.placeholder=t(r.protected?'留空保持当前密码（4–64 位）|Leave blank to keep current password (4–64 chars)|空欄で現在のパスワードを維持（4〜64文字）':'留空不设密码（4–64 位）|Leave blank for no password (4–64 chars)|空欄でパスワードなし（4〜64文字）')
  }
- const clearPwCb=!revoked&&r.protected?input('clearPassword','checkbox',false):null
+ const clearPwCb=!revoked&&!otherOnly&&r.protected?input('clearPassword','checkbox',false):null
  const summaryEl=!revoked?h('p','summaryNote'):null
  const updateSummary=()=>{
   if(!summaryEl)return
@@ -3050,7 +3240,7 @@ function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
   }
  }
  updateSummary()
- const d=modal(editLabel,topErrorForm(save,async v=>{
+ const d=modal(otherOnly?moreLinkSettings:editLabel,topErrorForm(save,async v=>{
   const noteStr=String(v.note||'')
   if(countUnicodeChars(noteStr)>500)throw Error(t('备注不能超过 500 个字符|Note cannot exceed 500 characters|メモは500文字以内で入力してください'))
   const payload:Data={note:noteStr}
@@ -3062,7 +3252,7 @@ function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
     if(chars<4||chars>64)throw Error(t('分享密码长度需为 4–64 个字符|Share password must be 4–64 characters|共有パスワードは4〜64文字で入力してください'))
     payload.password=pwInput.value
    }
-   expiry?.apply(payload)
+   if(!otherOnly)expiry?.apply(payload)
    if(capInput&&capInput.value!==''){
    const n=Number(capInput.value)
    if(!Number.isSafeInteger(n)||n<0||n>100000)throw Error(t('访问次数上限须为 0（不限）或 1 至 100000 之间的整数|Max downloads must be 0 (unlimited) or an integer between 1 and 100000|ダウンロード上限は 0（無制限）または 1〜100000 の整数で指定してください'))
@@ -3070,21 +3260,25 @@ function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
   }else{
    payload.maxDownloads=0
   }
-   payload.previewOnly=!!excl?.previewCb.checked
-   if(excl?.directCb)payload.direct=!!excl.directCb.checked
+   if(!otherOnly)payload.previewOnly=!!excl?.previewCb.checked
+   if(excl?.directCb&&(!otherOnly||excl.directCb.checked!==!!r.direct))payload.direct=!!excl.directCb.checked
+   if(otherOnly){
+    if(noteStr===(r.note||''))delete payload.note
+    if(payload.maxDownloads===Number(r.maxDownloads||0))delete payload.maxDownloads
+   }
   }
-  await patch('/links/'+id(r.id),payload)
+  if(Object.keys(payload).length)await patch('/links/'+id(r.id),payload)
   d.close()
   toast(t(done))
   onSaved()
  },
   revoked&&hint('已撤销链接不可恢复或修改规则，仅可修改备注。|Revoked links cannot be re-enabled or changed; only the note can be edited.|失効済みリンクはルール変更できません（メモのみ編集可）。'),
   summaryEl,
-  !revoked&&hint(r.protected?'当前已设访问密码；修改或清除密码将立即使已解锁访客重新验证。|Password is currently set; changing or clearing it immediately invalidates existing unlock sessions.|現在パスワード設定済みです。変更・解除すると既存の認証状態は即時無効になります。':'当前未设访问密码；设置新密码后访客须验证密码方可访问。|No password is set; setting one requires visitors to unlock before viewing.|現在パスワード未設定です。設定すると閲覧にパスワードが必要になります。'),
+  !revoked&&!otherOnly&&hint(r.protected?'当前已设访问密码；修改或清除密码将立即使已解锁访客重新验证。|Password is currently set; changing or clearing it immediately invalidates existing unlock sessions.|現在パスワード設定済みです。変更・解除すると既存の認証状態は即時無効になります。':'当前未设访问密码；设置新密码后访客须验证密码方可访问。|No password is set; setting one requires visitors to unlock before viewing.|現在パスワード未設定です。設定すると閲覧にパスワードが必要になります。'),
   pwInput&&field(r.protected?'修改访问密码（可选）|Change password (optional)|パスワードを変更（任意）':'设置访问密码（可选）|Set password (optional)|パスワードを設定（任意）',pwInput),
   clearPwCb&&field('清除访问密码（改为无需密码）|Clear password (allow access without password)|パスワードを解除（パスワード不要にする）',clearPwCb),
   field(labels.note,noteInput),
-  expiry?.el,
+  !otherOnly&&expiry?.el,
   capInput&&field('下载次数上限（0 表示不限）|Download limit (0 = unlimited)|ダウンロード上限（0 は無制限）',capInput),
   excl?.el
  ))
@@ -3550,15 +3744,19 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
   syncDialogTabs(false)
   purgeCreated()
   void load(box,async()=>{
+  const owner=state.user?.id
+  const current=()=>d.open&&!dlgCtrl.signal.aborted&&!ctrl.signal.aborted&&mySeq===tabSeq&&state.user?.id===owner
   const existingRes=await api('/links'+query({fileId:x.id}),'GET',undefined,ctrl.signal).catch(err=>{
    if(ctrl.signal.aborted||dlgCtrl.signal.aborted||(err instanceof DOMException&&err.name==='AbortError'))throw err
    return {items:[],policy:state.user?.linkPolicy}
   })
-  if(!d.open||dlgCtrl.signal.aborted||ctrl.signal.aborted||mySeq!==tabSeq)return []
+  if(!current())return []
   const pol=normalizePolicy(existingRes.policy)
   if(state.user)state.user.linkPolicy=pol
   const existing:Data[]=existingRes.items||[]
   const linksCopySession=createLinkCopySession(ctrl.signal)
+  const rulesCtrl=new AbortController()
+  ctrl.signal.addEventListener('abort',()=>rulesCtrl.abort(),{once:true})
   const listSection=h('section','stack shareSection',h('h3','',t('此项目的已有链接|Existing links for this item|この項目の既存リンク')))
   if(!existing.length){
    listSection.append(hint('暂未创建分享链接|No share links yet|共有リンクはまだありません'))
@@ -3566,23 +3764,45 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
    for(let idx=0;idx<existing.length;idx++){
     const r=existing[idx]
     const lid=String(r.id)
-    const st=linkState(r)
-    const summary=r.expiresAt?`${t(labels.expiresAt)}: ${date(r.expiresAt)}`:t('永久有效|No expiry|無期限')
-    const linkCtx=`#${idx+1} · ${summary}`
+    const linkCtx='#'+(idx+1)
     const fallbackSlot=h('div','stack')
     fallbackSlot.hidden=true
-    const editBtn=btn(editLabel,()=>editLinkModal(r,pol,()=>{if(d.open&&!dlgCtrl.signal.aborted)showLinks({linkId:lid})}),'outline')
-    editBtn.setAttribute('aria-label',`${t(editLabel)}：${linkCtx}`)
+    const inline=!!r.active&&r.fileId===x.id&&r.ownerId===owner&&!!owner
+    const editText=inline?moreLinkSettings:editLabel
+    const refresh=()=>{if(current())showLinks({linkId:lid})}
+    const editBtn=btn(editText,()=>{if(current())editLinkModal(r,pol,refresh,inline)},'outline')
+    editBtn.setAttribute('aria-label',`${t(editText)}：${linkCtx}`)
     const visitsBtn=btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(lid,{label:`${x.name} · ${linkCtx}`,signal:ctrl.signal}),'outline')
     visitsBtn.setAttribute('aria-label',`${t('访问记录|Visits|アクセス履歴')}：${linkCtx}`)
-    const ops=row(...linkCopyButtons(r,()=>{if(d.open&&!dlgCtrl.signal.aborted)showLinks({linkId:lid})},linksCopySession,fallbackSlot,linkCtx,undefined,ctrl.signal),editBtn,visitsBtn)
+    const heading=row()
+    const ops=row(editBtn,visitsBtn)
+    let copyButtons:HTMLElement[]=[]
+    let copyMode=''
+    const syncLink=()=>{
+     const summary=r.expiresAt?`${t(labels.expiresAt)}: ${date(r.expiresAt)}`:t('永久有效|No expiry|無期限')
+     heading.replaceChildren(h('strong','wrap',linkCtx+' · '+summary),linkStatusBadge(linkState(r)))
+     const mode=!r.copyable?'none':r.direct&&!r.previewOnly?'direct':'web'
+     if(mode===copyMode)return
+     copyMode=mode
+     const restore=copyButtons.some(b=>b===document.activeElement)
+     for(const b of copyButtons)b.remove()
+     copyButtons=linkCopyButtons(r,refresh,linksCopySession,fallbackSlot,linkCtx,undefined,ctrl.signal)
+     ops.prepend(...copyButtons)
+     if(restore)(copyButtons[0]||editBtn).focus({preventScroll:true})
+    }
+    syncLink()
     if(!r.revokedAt){
-     const revBtn=btn(revoke,()=>ask(revoke,x.name,async()=>{await api('/links/'+id(lid),'DELETE',undefined,dlgCtrl.signal)},()=>{if(d.open&&!dlgCtrl.signal.aborted)showLinks({linkId:lid})}),'danger')
+     const revBtn=btn(revoke,()=>ask(revoke,x.name,async()=>{await api('/links/'+id(lid),'DELETE',undefined,dlgCtrl.signal)},refresh),'danger')
      revBtn.setAttribute('aria-label',`${t(revoke)}：${linkCtx}`)
      ops.append(revBtn)
     }
-    const itemEl=h('div','stack shareItem',row(h('strong','',summary),linkStatusBadge(st)),r.note&&renderNote(String(r.note)),ops,fallbackSlot)
+    const itemEl=h('div','stack shareItem',heading,r.note&&renderNote(String(r.note)),ops,fallbackSlot)
     itemEl.dataset.linkId=lid
+    if(inline){
+     itemEl.setAttribute('role','group')
+     itemEl.setAttribute('aria-label',t('分享链接|Share link|共有リンク')+' '+linkCtx)
+     itemEl.append(linkRuleEditor(r,pol,rulesCtrl.signal,current,editBtn,syncLink))
+    }
     listSection.append(itemEl)
    }
   }
@@ -3727,6 +3947,7 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
     ),
     footerRow
    )
+   rulesCtrl.abort()
    box.replaceChildren(linksOut)
    const openDialogs=document.querySelectorAll('dialog[open]')
    if(isCreatedActive()&&openDialogs[openDialogs.length-1]===d)(copyWebBtn||copyDirectBtn||closeCreatedBtn).focus({preventScroll:true})
