@@ -3,6 +3,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -137,4 +138,64 @@ func TestPoolMigrationScopeFullLocalReuse(t *testing.T) {
 			t.Fatalf("whole migration changed the retained object or miscounted reuse: %v", j)
 		}
 	})
+}
+
+func TestLocalMigrationReplicaSymlink(t *testing.T) {
+	for _, scope := range []string{"whole", "scoped"} {
+		t.Run(scope, func(t *testing.T) {
+			_, d := setupSharedDriveFixture(t)
+			const src, dst, owner = "link-src", "link-dst", "link-owner"
+			admin := seedUserSession(d, "link-admin", "superadmin", 64<<20)
+			seedUserSession(d, owner, "user", 64<<20)
+			d.addPool(src, src, 1<<20, 1)
+			d.addPool(dst, dst, 4, 1)
+			d.rows("insert into blobs values('item',$1,4,$2)", src, digest("data"))
+			d.rows("insert into files(id,owner,name,kind,author) values('item',$1,'item','file',$1)", owner)
+			d.rows("insert into versions(id,file,blob,author) values('item','item','item',$1)", owner)
+			d.rows("insert into replicas(blob,pool,keep_until) values('item',$1,now()+interval '7 days')", dst)
+			must(bulk.WriteFile(src+"/item", []byte("data"), 0600))
+			must(bulk.WriteFile(dst+"/item", []byte("data"), 0600))
+			body := M{"targetId": dst}
+			if scope == "scoped" {
+				body = M{"selection": M{"targetId": dst, "kind": "user", "value": owner}}
+			}
+			r := callDrive("POST", "/api/v1/admin/pools/"+src+"/migrate", admin,
+				strings.NewReader(jsonStr(body)), map[string]string{"Content-Type": "application/json"})
+			if r.Code != 200 {
+				t.Fatalf("queue: HTTP %d", r.Code)
+			}
+			job := decodeJSON(t, r).s("id")
+			step := func() {
+				d.rows("begin")
+				d.rows("select pg_advisory_xact_lock(915277)")
+				d.runJob()
+				d.rows("commit")
+			}
+			state := func() M { return d.enrichJob(d.one("select * from jobs where id=$1", job)) }
+
+			// Following this link would yield the expected size and hash.
+			const link = "../" + src + "/item"
+			path := filepath.Join(bulk.Name(), dst, "item")
+			must(bulk.Rename(dst+"/item", dst+"/saved"))
+			must(os.Symlink(link, path))
+			step()
+			got, err := os.Readlink(path)
+			if j := state(); err != nil || got != link || j.s("status") != "failed" || !strings.Contains(j.s("error"), "校验失败") ||
+				j.n("done") != 0 || j.n("trackedObjects") != 0 || j.n("remaining") != 1 ||
+				d.one("select pool from blobs where id='item'").s("pool") != src || !d.verifyBlob(src, "item", digest("data"), 4) {
+				t.Fatalf("invalid replica changed source, link or progress: %v, link=%q (%v)", j, got, err)
+			}
+			must(bulk.Remove(dst + "/item"))
+			must(bulk.Rename(dst+"/saved", dst+"/item"))
+			if r := callDrive("POST", "/api/v1/admin/jobs/"+job+"/retry", admin, nil, nil); r.Code != 200 {
+				t.Fatalf("retry: HTTP %d", r.Code)
+			}
+			step()
+			step()
+			if j := state(); j.s("status") != "done" || j.n("done") != 1 || j.n("trackedObjects") != 1 || j.n("remaining") != 0 ||
+				d.one("select pool from blobs where id='item'").s("pool") != dst || !d.verifyBlob(dst, "item", digest("data"), 4) {
+				t.Fatalf("same job did not reuse the restored replica exactly once: %v", j)
+			}
+		})
+	}
 }

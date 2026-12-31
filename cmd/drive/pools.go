@@ -1247,8 +1247,8 @@ func (d *db) runJob() {
 	}
 	// A loose local replica must pass the no-follow check below. A link
 	// back to the source could otherwise pass both size and hash checks.
-	wholeLocalReplica := wholeDriver == "local" && hasReplica
-	if hasReplica && !verifiedOnDest && !wholeLocalReplica {
+	localMigrationReplica := hasReplica && j.s("kind") == "migrate" && ev.driver == "local"
+	if hasReplica && !verifiedOnDest && !localMigrationReplica {
 		if r, caught := d.tryOpenFromPool(dest, blob, b.s("hash"), b.n("size"), true); caught == nil {
 			_ = r.Close()
 			verifiedOnDest = true
@@ -1257,7 +1257,7 @@ func (d *db) runJob() {
 	var existingPackEntry M
 	if !verifiedOnDest && ev.driver == "local" {
 		existingPackEntry = d.one("select length from pack_entries where pool=$1 and blob=$2", dest, blob)
-		if existingPackEntry != nil && (!hasReplica || wholeLocalReplica) {
+		if existingPackEntry != nil && (!hasReplica || localMigrationReplica) {
 			if r, caught := d.tryOpenFromPool(dest, blob, b.s("hash"), b.n("size"), true); caught == nil {
 				_ = r.Close()
 				if !hasReplica {
@@ -1276,7 +1276,7 @@ func (d *db) runJob() {
 			if !destRegular {
 				fail(503, "integrity", "目标存储池路径已存在非普通文件，已保留原路径并拒绝覆盖")
 			}
-			if wholeLocalReplica && existingPackEntry == nil {
+			if localMigrationReplica && existingPackEntry == nil {
 				verifiedOnDest = destMatch
 			} else if !hasReplica {
 				if !destMatch {
