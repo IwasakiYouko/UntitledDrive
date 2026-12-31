@@ -137,7 +137,7 @@ const retryUploadModuleLoad=(expectedUid:string,opts?:{signal?:AbortSignal;block
 const pickFiles=(
  parent:string,
  targetLabel:string,
- opts:UploadTargetGuard&{opener:HTMLButtonElement},
+ opts:UploadTargetGuard&{opener:HTMLButtonElement;canEnableOpener:()=>boolean},
  fromRetry=false
 )=>{
  const expectedUid=state.user?.id||''
@@ -187,11 +187,12 @@ const pickFiles=(
   fail(e)
  }).finally(()=>{
   if(seq===pickOpenSeq&&opener&&opener.isConnected){
-   const blocked=Boolean(opts?.blocked?.())
+   // Same-account sign-in invalidates this pick, but the folder may still allow a new one.
+   const blocked=!opts.canEnableOpener()
    opener.disabled=blocked
    opener.removeAttribute('aria-busy')
    opener.setAttribute('aria-disabled',String(blocked))
-   if((wasFocused||(fromRetry&&pickedDirectly))&&!blocked&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body)){
+   if((wasFocused||(fromRetry&&pickedDirectly))&&!blocked&&!opts.blocked()&&!document.querySelector('dialog[open]')&&(!document.activeElement||document.activeElement===document.body)){
     opener.focus({preventScroll:true})
    }
   }
@@ -6060,7 +6061,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
        ?hint('30 天内上传、修改或打开的文件会显示在这里。|Files uploaded, modified, or opened in the last 30 days appear here.|過去 30 日間にアップロード・変更・閲覧したファイルがここに表示されます。')
        :null))
     const emptyNewBtn:HTMLButtonElement=btn(newFolder,()=>create(parent,emptyNewBtn,makeMutCtx(),currentUploadTargetLabel()),'outline')
-    const emptyUploadBtn:HTMLButtonElement=btn('上传文件|Upload files|アップロード',()=>pickFiles(parent,currentUploadTargetLabel(),{...folderUploadGuard(),opener:emptyUploadBtn}),'primary')
+    const emptyUploadBtn:HTMLButtonElement=btn('上传文件|Upload files|アップロード',()=>pickFiles(parent,currentUploadTargetLabel(),{
+     ...folderUploadGuard(),opener:emptyUploadBtn,canEnableOpener:()=>sameFolderView()&&!folderWriteBlocked()
+    }),'primary')
     table.replaceChildren(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(emptyTitle),emptySub,home&&!items.length&&(folderWriteBlocked()?hint(folderWriteHint()):row(emptyUploadBtn,emptyNewBtn))))
    }
    return
