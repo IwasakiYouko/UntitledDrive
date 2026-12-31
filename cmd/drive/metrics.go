@@ -238,7 +238,7 @@ func buildPrometheusMetrics() string {
 	var backupEnabled int
 	var backupQueued, backupLastReady, backupLastVerified int64
 	var oldestQueuedSec int64
-	var jobRows, poolRows []M
+	var jobRows, poolRows, poolJobs []M
 	var parts map[string]migrationReservation
 
 	func() {
@@ -296,6 +296,13 @@ func buildPrometheusMetrics() string {
 		jobRows = d.rows("select kind,status,count(*) n from jobs group by kind,status order by kind,status")
 		parts = d.migrationReservations("", "")
 		poolRows = d.rows(poolSQL + " order by (p.id<>'default'),p.id")
+		// Use the same processed count as A6. Remote replica transfers can
+		// still be pending, and an object may be shared by multiple jobs.
+		poolJobs = d.rows(`select j.target as pool,j.kind,j.status,count(*) n,
+			case when count(j.done)=count(*) then sum(j.done) end as processed
+			from jobs j join pools p on p.id=j.target
+			where j.kind in ('migrate','replicate') and j.status not in ('done','cancelled')
+			group by j.target,j.kind,j.status order by j.target,j.kind,j.status`)
 	}()
 
 	b.WriteString("# HELP drive_metrics_db_up Whether the read-only database probe succeeded during metrics scrape.\n")
@@ -359,6 +366,19 @@ func buildPrometheusMetrics() string {
 		b.WriteString("# TYPE drive_jobs_count gauge\n")
 		for _, jr := range jobRows {
 			fmt.Fprintf(&b, "drive_jobs_count{kind=\"%s\",status=\"%s\"} %d\n", promEscape(jr.s("kind")), promEscape(jr.s("status")), jr.n("n"))
+		}
+
+		b.WriteString("# HELP drive_pool_jobs_count Unfinished migration and replica jobs by target pool, kind and status.\n")
+		b.WriteString("# TYPE drive_pool_jobs_count gauge\n")
+		for _, j := range poolJobs {
+			fmt.Fprintf(&b, "drive_pool_jobs_count{pool=\"%s\",kind=\"%s\",status=\"%s\"} %d\n", promEscape(j.s("pool")), promEscape(j.s("kind")), promEscape(j.s("status")), j.n("n"))
+		}
+		b.WriteString("# HELP drive_pool_job_processed_objects Objects processed across unfinished jobs by target pool, kind and status. Remote verification may still be pending.\n")
+		b.WriteString("# TYPE drive_pool_job_processed_objects gauge\n")
+		for _, j := range poolJobs {
+			if j.has("processed") {
+				fmt.Fprintf(&b, "drive_pool_job_processed_objects{pool=\"%s\",kind=\"%s\",status=\"%s\"} %d\n", promEscape(j.s("pool")), promEscape(j.s("kind")), promEscape(j.s("status")), j.n("processed"))
+			}
 		}
 
 		b.WriteString("# HELP drive_pool_up Whether a storage pool is active and not suspended (by pool ID).\n")
