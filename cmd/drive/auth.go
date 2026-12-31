@@ -313,7 +313,13 @@ func (c *request) startSessionWithRemember(uid, method string, second, remember 
 	c.uid = uid
 	c.sid = sid
 	c.role = u.s("role")
-	c.audit("login", uid)
+	// Only a completed sign-in counts, including the final TOTP step.
+	// Keep the channel name, never the external subject or profile.
+	if vendorLabels[method] != "" || method == "wechat-union" || method == "oidc" || method == "oauth2" {
+		c.auditWith("login", uid, "success", M{"provider": method})
+	} else {
+		c.audit("login", uid)
+	}
 	fp, browser, osName := c.loginDeviceFingerprint(uid)
 	if inserted := c.one(`insert into known_devices(uid,fingerprint,browser,os) values($1,$2,$3,$4)
 		on conflict(uid,fingerprint) do nothing returning fingerprint`, uid, fp, browser, osName); inserted != nil {

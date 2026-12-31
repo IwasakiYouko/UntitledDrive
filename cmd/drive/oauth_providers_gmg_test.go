@@ -515,6 +515,13 @@ func TestGoogleMicrosoftGitHubCoexistencePerChannelConfigAndBindFlow(t *testing.
 		t.Fatalf("expected 3 distinct bound identities, got %v", idents)
 	}
 
+	for _, raw := range idents {
+		it := M(raw.(map[string]any))
+		if it.s("createdAt") == "" || it["lastUsedAt"] != nil {
+			t.Fatal("binding must not count as a login")
+		}
+	}
+
 	// Login via Google & Microsoft Tenant A both sign into gmg-user.
 	gLogin := runUserOAuth("google", "g-ok", "")
 	if gLogin.Code != 200 || decodeJSON(t, gLogin).s("id") != "gmg-user" {
@@ -596,6 +603,35 @@ func TestGoogleMicrosoftGitHubCoexistencePerChannelConfigAndBindFlow(t *testing.
 	}
 	if lOidc := runUserOAuth("oidc", "oidc-login-1", ""); lOidc.Code != 200 || decodeJSON(t, lOidc).s("id") != "gmg-user" {
 		t.Fatalf("login generic oidc expected gmg-user, got %d %s", lOidc.Code, lOidc.Body.String())
+	}
+
+	// A revoked session must not erase the login time for its binding.
+	idents = decodeJSON(t, callDrive("GET", "/api/v1/identities", cookieUser, nil, nil))["items"].([]any)
+	for _, raw := range idents {
+		if M(raw.(map[string]any)).s("lastUsedAt") == "" {
+			t.Fatal("missing successful provider login time")
+		}
+	}
+	for range 2 {
+		if r := callDrive("DELETE", "/api/v1/identities/google", cookieUser, nil, nil); r.Code != 204 {
+			t.Fatalf("unlink google: HTTP %d", r.Code)
+		}
+	}
+	if d.one("select count(*) n from notifications where uid=$1 and message=$2", "gmg-user", "已解除快捷登录方式（google）").n("n") != 1 {
+		t.Fatal("expected one security notification for one unlink")
+	}
+	if r := runUserOAuth("google", "g-ok", cookieUser); r.Code != 200 {
+		t.Fatalf("relink google: HTTP %d", r.Code)
+	}
+	idents = decodeJSON(t, callDrive("GET", "/api/v1/identities", cookieUser, nil, nil))["items"].([]any)
+	var relinked M
+	for _, raw := range idents {
+		if it := M(raw.(map[string]any)); it.s("provider") == "google" {
+			relinked = it
+		}
+	}
+	if relinked == nil || relinked["lastUsedAt"] != nil {
+		t.Fatal("expected a fresh Google link without the previous binding's login")
 	}
 
 	// Global disable (like disable-idp --all) hides all buttons while preserving per-provider items config (IDP-11).

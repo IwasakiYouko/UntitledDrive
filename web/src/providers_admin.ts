@@ -232,6 +232,7 @@ export function providersCatalogPanel(
  const statusBadgeFor=(d:ProviderDraft)=>{
   const globalOn=enabledGetter()
   if(!d.configured)return h('span','stateTag unknown poolTag','— '+t('未配置|Not configured|未設定'))
+  if(d.enabled&&!d.testPassed)return h('span','stateTag warn poolTag','! '+t('启用项需重新测试后才能保存|Retest before saving this enabled provider|有効な設定を保存するには再テストが必要です'))
   if(globalOn&&d.enabled)return h('span','stateTag poolTag','● '+t('已启用（未实测）|Enabled (unverified)|有効（未検証）'))
   if(d.enabled)return h('span','stateTag warn poolTag','○ '+t('渠道已开（总开关未开）|Enabled (master off)|個別有効（全体無効）'))
   if(d.testPassed)return h('span','stateTag poolTag','✓ '+t('已测试未启用|Tested (disabled)|テスト済み・無効'))
@@ -465,7 +466,10 @@ export function providersCatalogPanel(
      const verBadge=h('span','stateTag warn poolTag','! '+t('真机验证：未验证|Real-device test: Unverified|実機検証：未検証'))
      const envSummary=d.environments.length?d.environments.map(e=>t(envLabels[e]||e)).join(' / '):t('未知|Unknown|不明')
 
+     stWrap.id='provider-status-'+pid
+     verBadge.id='provider-verification-'+pid
      const enEl=h('input')
+     enEl.setAttribute('aria-describedby',stWrap.id+' '+verBadge.id)
      enEl.type='checkbox'
      enEl.checked=d.enabled
      enEl.disabled=!d.configured||(!d.testPassed&&!d.enabled)

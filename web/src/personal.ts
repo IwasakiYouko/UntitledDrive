@@ -1063,7 +1063,7 @@ function notificationsView(user:User,signal?:AbortSignal){
    if(/默认正文|站点页面|服务条款|隐私政策/.test(headLine)){
     return {icon:'📄',label:'站点页面|Site pages|サイトページ',...(user.role==='superadmin'?{route:'admin/pages',action:'前往站点页面查看差异|Inspect in Site pages|サイトページで差分確認'}:{})}
    }
-   if(/新设备登录|密码|二次验证|恢复码|邮箱|下线|授权已撤销|登录失败|删除计划|协议访问规则/.test(headLine)){
+   if(/新设备登录|密码|二次验证|恢复码|邮箱|下线|授权已撤销|登录失败|删除计划|协议访问规则|快捷登录/.test(headLine)){
     return {icon:'🛡',label:'账号安全|Account security|セキュリティ',route:'settings',action:'前往个人设置|Open Settings|個人設定を開く'}
    }
    return {icon:'🔔',label:'系统通知|System notice|通知'}
@@ -1079,7 +1079,11 @@ function notificationsView(user:User,signal?:AbortSignal){
    const typeTag=h('span','stateTag unknown notifTypeTag',iconEl,t(cls.label))
    const tag=h('span','stateTag'+(isRead?' unknown':''),t(isRead?'✓ 已读|✓ Read|✓ 既読':'● 未读|● Unread|● 未読'))
    const head=row(typeTag,tag,h('small','muted',whenText))
-   const body=h('p','wrap',msgText)
+   const identityNotice=/^已(绑定|解除)快捷登录方式（([a-z0-9-]+)）$/.exec(msgText)
+   const noticeText=identityNotice
+    ?t(identityNotice[1]==='绑定'?'已绑定登录方式|Sign-in method linked|ログイン方法を連携しました':'已解除登录方式|Sign-in method unlinked|ログイン方法の連携を解除しました')+' · '+providerName(identityNotice[2])
+    :msgText
+   const body=h('p','wrap',noticeText)
    const gotoBtn=cls.route&&cls.action?btn(cls.action,()=>go(cls.route!),'outline'):null
    if(gotoBtn){
     gotoBtn.dataset.notifRole='goto'
@@ -2796,8 +2800,21 @@ export function account(page:string,signal?:AbortSignal){
   const pName=boundNames[idx]
   const unbindBtn=btn(unbind,()=>ask(unbind,pName,async()=>{await del('/identities/'+id(p.provider))},()=>{if(signal?.aborted||state.user?.id!==user.id)return;pendingSettingsFocus='linked-section';void refresh()}),'danger')
   unbindBtn.setAttribute('aria-label',`${t(unbind)}：${pName}`)
-  return row(pName,unbindBtn)
+  const linkedAt=t('绑定时间|Linked on|連携日時')+' · '+date(String(p.createdAt||''))
+  const lastUse=t('最近登录|Last sign-in|最終ログイン')+' · '+(p.lastUsedAt?date(String(p.lastUsedAt)):t('暂无记录|No record|記録なし'))
+  const info=div(h('strong','wrap',pName),h('small','muted wrap',linkedAt),h('small','muted wrap',lastUse))
+  if(bound.length===1&&user.hasPassword===false){
+   const guidance=hint('这是唯一的登录方式。解绑前请先添加邮箱并设置密码，或绑定其他登录方式。|This is your only sign-in method. Before unlinking, add an email and set a password, or link another method.|唯一のログイン方法です。解除する前にメールアドレスとパスワードを設定するか、別のログイン方法を連携してください。')
+   guidance.id='last-linked-method'
+   unbindBtn.setAttribute('aria-describedby',guidance.id)
+   info.append(guidance)
+  }
+  const item=row(info,unbindBtn)
+  item.setAttribute('role','group')
+  item.setAttribute('aria-label',pName)
+  return item
  }),
+ options.length>0&&h('strong','wrap',t('绑定新的登录方式|Link another sign-in method|新しいログイン方法を連携')),
  ...options.map((p:Data)=>{
   const pid=String(p.id||'').trim()
   const resolved=optionLabels.get(pid)

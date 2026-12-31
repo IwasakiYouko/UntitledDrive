@@ -1481,7 +1481,7 @@ export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;on
   grid.removeAttribute('aria-disabled')
   for(const b of buttons){
    b.disabled=false
-   b.removeAttribute('aria-disabled')
+   if(!b.dataset.unavailable)b.removeAttribute('aria-disabled')
    b.removeAttribute('aria-busy')
    b.classList.remove('loadingBtn')
    const lbl=b.querySelector<HTMLElement>('.providerLabel')
@@ -1504,7 +1504,7 @@ export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;on
    iconWrap.setAttribute('aria-hidden','true')
    el.append(iconWrap)
   }
-  const labelEl=h('span','providerLabel ellipsis',label)
+  const labelEl=h('span','providerLabel wrap',label)
   el.append(labelEl)
   if(opts.preview){
    el.setAttribute('aria-disabled','true')
@@ -1512,7 +1512,7 @@ export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;on
    el.onclick=e=>e.preventDefault()
   }else if(opts.onPick){
    el.onclick=()=>{
-    if(busy)return
+    if(busy||el.dataset.unavailable)return
     busy=true
     alertHost.hidden=true
     alertHost.replaceChildren()
@@ -1525,10 +1525,19 @@ export function renderProviderButtons(providers:Data[],opts:{preview?:boolean;on
      b.setAttribute('aria-disabled','true')
     }
     void Promise.resolve(opts.onPick!(pid)).catch(e=>{
-     if(opts.signal?.aborted)return
+     if(opts.signal?.aborted||!grid.isConnected)return
      resetGroup()
-     if(e instanceof ApiError&&e.status===501&&e.code==='unavailable'){
-      const msgTxt=act==='login'
+     const temporary=e instanceof ApiError&&e.status===503&&e.code==='provider'
+     if(temporary||(e instanceof ApiError&&e.status===501&&e.code==='unavailable')){
+      const unavailable=t('暂时不可用|Temporarily unavailable|一時的に利用できません')
+      if(temporary){
+       // Only the provider that failed this start request, until refresh.
+       el.dataset.unavailable='1'
+       el.setAttribute('aria-disabled','true')
+       el.setAttribute('aria-label',accessible+' · '+unavailable)
+       el.append(h('small','wrap',unavailable))
+      }
+      const msgTxt=temporary?label+' · '+unavailable:act==='login'
        ?`${t('当前无法使用|Unable to use |現在利用できません：')}「${label}」${t('（该快捷登录方式当前不可用，可能已停用或配置已变更）。请改用账号密码、其他可用方式，或刷新当前可用登录列表。| right now (this quick sign-in method is unavailable—it may have been disabled or reconfigured). Use your password, another available option, or refresh the sign-in list.|（この外部ログインは無効化または設定変更により利用できない可能性があります）。パスワードまたは他の方法をご利用いただくか、一覧を更新してください。')}`
        :`${t('当前无法使用|Unable to use |現在利用できません：')}「${label}」${t('（该快捷登录方式当前不可用，可能已停用或配置已变更）。请改用上方本地注册表单、其他可用方式，或刷新当前可用列表。| right now (this quick sign-in method is unavailable—it may have been disabled or reconfigured). Use the local registration form above, another available option, or refresh the list.|（この外部ログインは無効化または設定変更により利用できない可能性があります）。上のローカル登録フォームまたは他の方法をご利用いただくか、一覧を更新してください。')}`
       const errP=h('p','error wrap',msgTxt)

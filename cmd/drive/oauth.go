@@ -82,7 +82,11 @@ func (c *request) oauth(p []string) any {
 			deny()
 		}
 		if c.method == "GET" {
-			return list(c.rows(`select provider,created "createdAt" from identities where uid=$1`, c.uid))
+			return list(c.rows(`select i.provider,i.created "createdAt",
+				(select max(a.created) from audit a where a.actor=i.uid and a.target=i.uid
+				 and a.action='login' and a.result='success' and a.summary->>'provider'=i.provider
+				 and a.created>=i.created) "lastUsedAt"
+				from identities i where i.uid=$1 order by i.created,i.provider`, c.uid))
 		}
 		if c.method == "DELETE" {
 			c.recent()
@@ -92,7 +96,9 @@ func (c *request) oauth(p []string) any {
 			if !hasPassword && otherCount == 0 {
 				fail(409, "last_login_method", "这是你唯一的登录方式，无法解绑；请先绑定其他登录方式或联系管理员协助")
 			}
-			c.rows("delete from identities where uid=$1 and provider=$2", c.uid, p[1])
+			if c.one("delete from identities where uid=$1 and provider=$2 returning provider", c.uid, p[1]) != nil {
+				c.notify(c.uid, fmt.Sprintf("已解除快捷登录方式（%s）", p[1]))
+			}
 			c.detach(c.uid, p[1])
 			c.audit("unbind", p[1])
 			return nil
