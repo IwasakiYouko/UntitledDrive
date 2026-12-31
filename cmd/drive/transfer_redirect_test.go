@@ -390,6 +390,14 @@ func TestFailedUploadRedirect(t *testing.T) {
 }
 
 func TestHeldTransferReview(t *testing.T) {
+	runHeldTransferReview(t, false)
+}
+
+func TestRestoredTransferProofIsolation(t *testing.T) {
+	runHeldTransferReview(t, true)
+}
+
+func runHeldTransferReview(t *testing.T, isolate bool) {
 	_, d := setupSharedDriveFixture(t)
 	const pid, owner, body = "review-source", "review-owner", "held primary"
 	const base = "/api/v1/admin/transfers/"
@@ -457,6 +465,7 @@ func TestHeldTransferReview(t *testing.T) {
 		}
 		return "404", 22
 	}
+	var beforeRedirect func()
 	prepare := func(obj, target string, dispatched bool) M {
 		t.Helper()
 		d.rows("begin")
@@ -492,6 +501,9 @@ func TestHeldTransferReview(t *testing.T) {
 			return M{"poolId": pid, "objectId": obj, "transferTag": transferTag(pid, obj, key, tr.s("updated"))}
 		}
 		req := ref("failed")
+		if beforeRedirect != nil {
+			beforeRedirect()
+		}
 		req["targetId"] = target
 		post(super, "redirect", req, 200)
 		return ref("held")
@@ -503,6 +515,43 @@ func TestHeldTransferReview(t *testing.T) {
 		if r.s("status") != status || r.s("reason") != why || r.s("transferTag") != ref.s("transferTag") {
 			t.Fatalf("unexpected review receipt %v, want %s/%s", r, status, why)
 		}
+	}
+	if isolate {
+		// One ticket already belongs to a hold. The second will be
+		// redirected after isolation, updating its transaction identity.
+		oldHold := ref
+		beforeRedirect = func() {
+			console := &request{db: d, uid: "console", role: "superadmin"}
+			for _, want := range []int64{2, 0} {
+				d.rows("begin")
+				d.rows("select pg_advisory_xact_lock(915277)")
+				got := console.isolateTransferProofs()
+				d.rows("commit")
+				if got != want {
+					t.Fatalf("isolated %d tickets, want %d", got, want)
+				}
+			}
+		}
+		ref = prepare("review-restored", "default", false)
+		beforeRedirect = nil
+		mode = "missing"
+		before := probes
+		review("held", "unconfirmed")
+		ref = oldHold
+		review("held", "unconfirmed")
+		if probes != before || d.one("select count(*) n from audit where action='dr-isolate-transfer-proofs'").n("n") != 2 {
+			t.Fatal("isolation triggered remote I/O or lost audit")
+		}
+		ref = prepare("review-new", "default", false)
+		mode = "missing"
+		review("released", "never_dispatched")
+		if d.poolRetireCheck(pid).b("ready") || d.one(poolSQL+" where id=$1", pid).n("used") != 2*n ||
+			d.one("select count(*) n from transfer_holds where pool=$1", pid).n("n") != 2 ||
+			d.one("select count(*) n from transfer_settlements").n("n") != 1 ||
+			d.user(owner).n("used") != 3*n || !d.verifyBlob("default", "review-new", digest(body), n) {
+			t.Fatal("restored holds or independent new transfer changed")
+		}
+		return
 	}
 	post(user, "review", ref, 403)
 	post(admin, "review", ref, 403)

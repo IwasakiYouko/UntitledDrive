@@ -140,14 +140,7 @@ func (d *db) runFsck(pool string) {
 	}
 }
 
-// fsckReadOnlyCLI executes single-pool `drive fsck --pool <id>` strictly read-only before
-// main() runs master.key generation, schema migrations, or default-pool initialization.
-func fsckReadOnlyCLI(stateDir string, args []string) {
-	f := flag.NewFlagSet("fsck", flag.ContinueOnError)
-	pool := f.String("pool", "", "pool ID")
-	if err := f.Parse(args); err != nil || f.NArg() != 0 || *pool == "" {
-		bad()
-	}
+func existingInstanceKeyID(stateDir string) string {
 	key := filepath.Join(stateDir, "master.key")
 	info, e := os.Lstat(key)
 	if e != nil {
@@ -158,6 +151,18 @@ func fsckReadOnlyCLI(stateDir string, args []string) {
 	}
 	k, e := os.ReadFile(key)
 	must(e)
+	return digest(string(k))
+}
+
+// fsckReadOnlyCLI executes single-pool `drive fsck --pool <id>` strictly read-only before
+// main() runs master.key generation, schema migrations, or default-pool initialization.
+func fsckReadOnlyCLI(stateDir string, args []string) {
+	f := flag.NewFlagSet("fsck", flag.ContinueOnError)
+	pool := f.String("pool", "", "pool ID")
+	if err := f.Parse(args); err != nil || f.NArg() != 0 || *pool == "" {
+		bad()
+	}
+	keyID := existingInstanceKeyID(stateDir)
 	loadProfiles()
 	d := connect()
 	defer d.close()
@@ -165,7 +170,7 @@ func fsckReadOnlyCLI(stateDir string, args []string) {
 	if !d.one("select to_regclass('drive.installation') is not null ok").b("ok") {
 		fail(503, "database", "数据库尚未初始化，只读核验不会执行迁移或建池")
 	}
-	if d.one("select singleton from installation where key_id=$1", digest(string(k))) == nil {
+	if d.one("select singleton from installation where key_id=$1", keyID) == nil {
 		fail(503, "storage", "master.key 与数据库实例不匹配")
 	}
 	d.runFsck(*pool)
@@ -207,6 +212,7 @@ func maintenance(args []string) {
 		}
 		d.close()
 	}()
+	isolate := len(args) == 3 && args[0] == "dr" && args[1] == "isolate-transfer-proofs" && args[2] == "--yes"
 	d.rows("begin")
 	d.rows("select pg_advisory_xact_lock(915277)")
 	c = &request{db: d, uid: "console", role: "superadmin"}
@@ -235,6 +241,13 @@ func maintenance(args []string) {
 	output := "完成"
 	switch args[0] {
 	case "dr":
+		if isolate {
+			if d.one("select singleton from installation where key_id=$1", existingInstanceKeyID(stateDir)) == nil {
+				fail(503, "storage", "master.key 与数据库实例不匹配")
+			}
+			output = fmt.Sprintf("已隔离 %d 条旧转存证明", c.isolateTransferProofs())
+			break
+		}
 		if len(args) != 3 {
 			bad()
 		}
@@ -422,9 +435,30 @@ func maintenance(args []string) {
 		}
 	default:
 		outcome = txCommitUncertain
+		if isolate {
+			fail(503, "commit_uncertain", "隔离提交结果不明，请保持停写并重试隔离")
+		}
 		fail(503, "commit_uncertain", "数据库提交结果不明，已保留本次写入磁盘的文件以防误删，请先核查数据库状态并执行 drive fsck --pool default")
 	}
 }
+
+// Caller holds the maintenance writer lock. The operator must keep all
+// writers stopped throughout recovery, including between CLI invocations.
+func (c *request) isolateTransferProofs() int64 {
+	c.rows("lock table transfers, transfer_holds, transfer_unissued, redirect_claims in exclusive mode nowait")
+	if c.one(`select from pg_stat_activity where datname=current_database() and pid<>pg_backend_pid()
+		and (backend_type='client backend' or backend_type is null) union all select from live_redirect_claims limit 1`) != nil {
+		fail(409, "busy", "请先停止服务和后台任务，断开其他数据库连接")
+	}
+	// Keep the full record and its unique ticket. Redirects update next_*
+	// but cannot remove the quarantine, even if they refresh both xmin values.
+	n := c.one(`with isolated as (
+		update transfer_unissued set ticket=$1||ticket where not starts_with(ticket,$1) returning 1
+	) select count(*) n from isolated`, isolatedTicketPrefix).n("n")
+	c.auditWith("dr-isolate-transfer-proofs", "transfer_unissued", "success", M{"count": n})
+	return n
+}
+
 type importNameIssue struct {
 	Path      string `json:"path"`
 	Suggested string `json:"suggested"`

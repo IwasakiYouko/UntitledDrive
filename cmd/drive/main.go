@@ -183,6 +183,14 @@ func main() {
 		return
 	}
 	if len(os.Args) >= 3 && os.Args[1] == "dr" {
+		// Isolate restored evidence before bootstrap can migrate or resume work.
+		if os.Args[2] == "isolate-transfer-proofs" {
+			if len(os.Args) != 4 || os.Args[3] != "--yes" {
+				bad()
+			}
+			maintenance(os.Args[1:])
+			return
+		}
 		if os.Args[2] == "base" && len(os.Args) == 4 && os.Args[3] == "--yes" {
 			baseBackup()
 			return
