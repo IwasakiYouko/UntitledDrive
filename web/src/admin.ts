@@ -4461,7 +4461,9 @@ async function editPool(p?:Data,signal?:AbortSignal){
  if(n===2&&remote&&v.budget<1)throw Error(t('请输入有效的远端预算|Enter a positive budget|正の容量を入力してください'))
  Object.assign(draft,v)
  if(n===3){
- const {free}=await api('/admin/hardware')
+ const selectedRemote=remote&&draft.driver.length>'profile-'.length&&Object.hasOwn(choices,draft.driver)
+ const free=selectedRemote?undefined:(await api('/admin/hardware')).free
+ if(!d.open||!stepTitle.isConnected)return
  if(!remote&&draft.status!=='readonly'&&draft.budget>free)throw Error(t('预算超过可用空间|Insufficient free space|容量不足'))
  }
  if(n<4)return show(n+1,true)
