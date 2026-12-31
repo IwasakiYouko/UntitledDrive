@@ -89,12 +89,17 @@ func TestForgotPasswordAndEmailLoginGating(t *testing.T) {
 	if r := callDrive("POST", "/api/v1/reset", "", jsonPayload(M{"email": "ver@example.test", "code": otpCode, "password": "ResetOtpPwd!2026", "nonce": "eg-rst-apply", "answer": "0"}), jsonHdr); r.Code != 204 {
 		t.Fatalf("AUTH-07.1 reset OTP on /reset expected 204, got %d %s", r.Code, r.Body.String())
 	}
+	afterReset := gotMails()
+	if len(afterReset) != 2 || afterReset[1].rcpt != "<ver@example.test>" ||
+		!strings.Contains(extractPlainTextPart(t, afterReset[1].body), "您的账号密码已重设") {
+		t.Fatal("OTP-06.1 expected one password reset notice for the verified user")
+	}
 	seedSceneProof(d, "email", "eg-adm-login")
 	if r := callDrive("POST", "/api/v1/email/send", "", jsonPayload(M{"email": "adm@example.test", "purpose": "login", "nonce": "eg-adm-login", "answer": "0"}), jsonHdr); r.Code != 204 {
 		t.Fatalf("admin email login send expected uniform 204 without sending mail, got %d", r.Code)
 	}
-	if len(gotMails()) != 1 {
-		t.Fatalf("AUTH-08.3 admin must not receive email login OTP, got %+v", gotMails())
+	if len(gotMails()) != len(afterReset) {
+		t.Fatal("AUTH-08.3 admin login request must not send any additional email")
 	}
 	d.rows("insert into challenges(digest,purpose,subject,expires) values($1,'login','u-eg-adm',now()+interval '10 minutes')", digest("login:u-eg-adm:adm@example.test:222222"))
 	if r := callDrive("POST", "/api/v1/login/code", "", jsonPayload(M{"email": "adm@example.test", "code": "222222"}), jsonHdr); r.Code != 403 {
