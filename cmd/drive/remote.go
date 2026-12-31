@@ -481,7 +481,9 @@ func (p profile) stagedReadback(key string, size int64, hash string) bool {
 // receipt. A rolled-back or uncertain commit must retain the readable file.
 func (d *db) push() (release func()) {
 	t := d.one(`select t.*,b.size,b.hash,case when u.stage<>u.target then u.stage end as stage,
-		u.object is not null as ordinary from transfers t join blobs b on b.id=t.object
+		u.object is not null as ordinary,
+		(select ticket from transfer_unissued where pool=t.pool and object=t.object) as ticket
+		from transfers t join blobs b on b.id=t.object
 		left join upload_routes u on u.object=t.object and u.target=t.pool join pools p on p.id=t.pool
 		where p.status='active' and not exists(select from remote_health h where h.endpoint=p.endpoint_id and halted)
 		and (p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile
@@ -560,6 +562,9 @@ func (d *db) push() (release func()) {
 	}
 	if stage != "" && (!staged.Mode().IsRegular() || staged.Size() != t.n("size")) {
 		fail(503, "integrity", "原暂存内容不可用")
+	}
+	if ticket := t.s("ticket"); ticket != "" {
+		consumeUnissued(pool, obj, key, ticket)
 	}
 	if recoverable {
 		// Reconcile the persisted name before retransmitting after a lost

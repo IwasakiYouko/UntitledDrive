@@ -323,3 +323,170 @@ func TestFailedUploadRedirect(t *testing.T) {
 		}
 	}
 }
+
+func TestHeldTransferReview(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	const pid, owner, body = "review-source", "review-owner", "held primary"
+	const base = "/api/v1/admin/transfers/"
+	n := int64(len(body))
+	user := seedUserSession(d, owner, "user", 64<<20)
+	admin := seedUserSession(d, "review-admin", "admin", 64<<20)
+	super := seedUserSession(d, "review-super", "superadmin", 64<<20)
+	oldProfiles, oldExec := profiles, remoteExec
+	t.Cleanup(func() { profiles, remoteExec = oldProfiles, oldExec })
+	p := profile{Driver: "s3", URL: "https://127.0.0.1:8495/review", Region: "test", Approved: true}
+	profiles = map[string]profile{pid: p}
+	d.addPool(pid, pid, 1<<20, 1)
+	d.rows("update pools set driver='s3',profile=id,endpoint_id=$1 where id=$2", p.identity(), pid)
+	marker := d.one("select marker from pools where id=$1", pid).s("marker")
+	post := func(cookie, op string, ref M, code int) M {
+		t.Helper()
+		rec := callDrive("POST", base+op, cookie, strings.NewReader(jsonStr(ref)), map[string]string{"Content-Type": "application/json"})
+		if rec.Code != code {
+			t.Fatalf("%s HTTP %d want %d: %s", op, rec.Code, code, rec.Body.String())
+		}
+		return decodeJSON(t, rec)
+	}
+	var key, mode string
+	var puts, probes int
+	var duringRead func()
+	remoteExec = func(got profile, op, name string, src *os.File, dst io.Writer) (string, int) {
+		if got != p || op == "DELETE" {
+			t.Fatal("review changed endpoint or deleted data")
+		}
+		if op == "GET" && name == "drive-"+pid {
+			probes++
+			if duringRead != nil {
+				fn := duringRead
+				duringRead = nil
+				fn()
+			}
+			switch mode {
+			case "before-dispatch":
+				return "501", 22
+			case "bad-marker":
+				_, _ = io.WriteString(dst, "bad")
+				return "200", 0
+			}
+			_, _ = io.WriteString(dst, marker)
+			return "200", 0
+		}
+		if name != key {
+			t.Fatal("wrong remote key")
+		}
+		if op == "PUT" {
+			puts++
+			if d.one("select from transfer_unissued where remote_name=$1", key) != nil {
+				t.Fatal("PUT preceded durable ticket consumption")
+			}
+			return "501", 22
+		}
+		switch mode {
+		case "timeout":
+			return "000", 28
+		case "hidden":
+			return "403", 22
+		case "present":
+			_, _ = io.WriteString(dst, body)
+			return "200", 0
+		}
+		return "404", 22
+	}
+	prepare := func(obj string, dispatched bool) M {
+		t.Helper()
+		d.rows("begin")
+		d.rows("insert into blobs values($1,$2,$3,$4)", obj, pid, n, digest(body))
+		d.rows("insert into files(id,owner,name,kind,author) values($1,$2,$1,'file',$2)", obj, owner)
+		d.rows("insert into versions(id,file,blob,author) values($1,$1,$1,$2)", obj, owner)
+		d.recordUploadRoute(pid, obj, obj)
+		must(bulk.WriteFile(pid+"/"+obj, []byte(body), 0600))
+		d.rows("commit")
+		key = require(d.one("select remote_name from transfer_unissued where object=$1", obj)).s("remote_name")
+		mode = "before-dispatch"
+		if dispatched {
+			mode = "missing"
+			w := connect()
+			w.rows("begin")
+			w.push()
+			w.rows("rollback")
+			w.close()
+			if puts != 1 || d.one("select from transfer_unissued where object=$1", obj) != nil {
+				t.Fatal("worker rollback restored a consumed ticket")
+			}
+		}
+		for range 3 {
+			d.rows("update transfers set retry_at=now() where object=$1", obj)
+			w := connect()
+			w.rows("begin")
+			w.push()
+			w.rows("commit")
+			w.close()
+		}
+		ref := func(status string) M {
+			tr := require(d.one("select * from transfers where pool=$1 and object=$2 and status=$3", pid, obj, status))
+			return M{"poolId": pid, "objectId": obj, "transferTag": transferTag(pid, obj, key, tr.s("updated"))}
+		}
+		req := ref("failed")
+		req["targetId"] = "default"
+		post(super, "redirect", req, 200)
+		return ref("held")
+	}
+	ref := prepare("review-unissued", false)
+	review := func(status, why string) {
+		t.Helper()
+		r := post(super, "review", ref, 200)
+		if r.s("status") != status || r.s("reason") != why || r.s("transferTag") != ref.s("transferTag") {
+			t.Fatalf("unexpected review receipt %v, want %s/%s", r, status, why)
+		}
+	}
+	post(user, "review", ref, 403)
+	post(admin, "review", ref, 403)
+	ref["confirm"] = true
+	post(super, "review", ref, 400)
+	delete(ref, "confirm")
+	d.rows("update transfer_holds set target='other' where pool=$1", pid)
+	review("held", "changed")
+	d.rows("update transfer_holds set target='default' where pool=$1", pid)
+	mode = "bad-marker"
+	review("held", "marker_unconfirmed")
+	mode = "missing"
+	duringRead = func() {
+		d.rows("begin")
+		if !d.one("select pg_try_advisory_xact_lock(915277) ok").b("ok") {
+			t.Fatal("review held the global lock during marker read")
+		}
+		d.rows("insert into replicas(blob,pool) values($1,$2)", ref.s("objectId"), pid)
+		d.rows("commit")
+	}
+	review("held", "referenced")
+	d.rows("delete from replicas where pool=$1", pid)
+	if puts != 0 || d.poolRetireCheck(pid).b("ready") || d.one(poolSQL+" where id=$1", pid).n("used") != n {
+		t.Fatal("unconfirmed review lost its hold")
+	}
+	duringRead = func() { review("held", "referenced") }
+	review("released", "never_dispatched")
+	before := probes
+	review("released", "never_dispatched")
+	if probes != before || puts != 0 || !d.poolRetireCheck(pid).b("ready") ||
+		d.one(poolSQL+" where id=$1", pid).n("used") != 0 ||
+		d.one("select count(*) n from transfer_settlements").n("n") != 1 ||
+		d.one("select from transfer_holds where pool=$1", pid) != nil ||
+		d.one("select from transfers where pool=$1", pid) != nil ||
+		d.user(owner).n("used") != n || d.one("select count(*) n from versions where author=$1", owner).n("n") != 1 ||
+		!d.verifyBlob("default", ref.s("objectId"), digest(body), n) {
+		t.Fatal("incorrect settlement, replay, version, billing or destination")
+	}
+	ref = prepare("review-dispatched", true)
+	review("held", "unconfirmed")
+	review("held", "unconfirmed")
+	mode = "timeout"
+	review("held", "unconfirmed")
+	mode = "present"
+	review("held", "present")
+	mode = "hidden"
+	review("held", "suspended")
+	if d.poolRetireCheck(pid).b("ready") || d.one(poolSQL+" where id=$1", pid).n("used") != n ||
+		d.one("select count(*) n from transfer_settlements").n("n") != 1 {
+		t.Fatal("ambiguous response released an attempted write")
+	}
+}

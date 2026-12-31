@@ -111,6 +111,9 @@ func (c *request) admin(p []string) any {
 		if c.path == "/admin/transfers/redirect" && c.method == "POST" {
 			return c.redirectTransfer()
 		}
+		if c.path == "/admin/transfers/review" && c.method == "POST" {
+			return c.reviewTransfer()
+		}
 		if c.path == "/admin/transfers/reconcile" && c.method == "POST" {
 			return c.reconcileTransfer()
 		}

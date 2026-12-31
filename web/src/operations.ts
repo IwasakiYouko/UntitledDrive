@@ -1834,6 +1834,16 @@ export function smtpPanel(signal?:AbortSignal){
  )
 }
 
+const holdReasons:Record<string,string>={
+ present:'内容匹配，仍占用旧池。可另行确认回收。|Content matches. Capacity is still held. Collection requires separate confirmation.|内容が一致しました。容量は保留中です。回収には別途確認が必要です。',
+ unconfirmed:'无法排除迟到写入。未找到、权限隐藏或超时均不能证明对象不存在。|Late writes remain possible. Not found, hidden access or a timeout cannot prove absence.|遅延書き込みを除外できません。未検出、権限による非表示、タイムアウトは不在の証明になりません。',
+ mismatch:'旧对象长度或哈希不符。|Old object size or hash differs.|旧オブジェクトのサイズまたはハッシュが一致しません。',
+ marker_unconfirmed:'无法核实原池标识，可能断网、超时或无读取权限。|Pool identity could not be verified. Check connectivity, timeout or read access.|元のプールを確認できません。接続、タイムアウト、読み取り権限を確認してください。',
+ changed:'记录、对象归属或目标已变化，请刷新。|The record, ownership or destination changed. Refresh the list.|記録、所有関係または転送先が変わりました。更新してください。',
+ referenced:'仍有引用、暂存、任务或复核正在进行。|References, staging, jobs or another review remain active.|参照、一時データ、タスクまたは別の確認が残っています。',
+ suspended:'原端点已暂停，请检查授权或证书。|Endpoint suspended. Check authorization or certificates.|元の接続先は停止中です。認証または証明書を確認してください。',
+ unavailable:'无法确认原池或驱动配置。|Original pool or driver configuration unavailable.|元のプールまたはドライバー設定を確認できません。'
+}
 export const transfersLabel='远端传输|Remote transfers|リモート転送'
 export function transfers(poolId='',opts?:{poolName?:string;signal?:AbortSignal}){
  const scopedPoolId=String(poolId||'').trim()
@@ -1860,7 +1870,7 @@ export function transfers(poolId='',opts?:{poolName?:string;signal?:AbortSignal}
   const current=()=>!closed&&!signal.aborted&&!parentSignal?.aborted&&box.isConnected
   const notice=hint('')
   notice.setAttribute('role','alert')
-  const label=held?'核对旧对象|Check old object|旧オブジェクトを確認':'改投其他池|Redirect to another pool|別のプールへ転送'
+  const label=held?'复核旧池占用|Review held capacity|旧プールの保留容量を確認':'改投其他池|Redirect to another pool|別のプールへ転送'
   const open=btn(label,async()=>{
    if(!current())return
    notice.textContent=''
@@ -1890,8 +1900,39 @@ export function transfers(poolId='',opts?:{poolName?:string;signal?:AbortSignal}
     }
    })
    if(held){
-    panel.append(hint('仅在新位置已结算后核验旧对象。内容匹配才进入回收，无法确认时继续保留占用。|Once the destination is settled, only a verified old object enters collection. Uncertain objects remain charged.|転送先確定後、一致する旧オブジェクトのみ回収します。不明な場合は容量を保持します。'),submit)
-    submit.focus()
+    const review=btn('开始复核|Start review|確認を開始',async()=>{
+     if(!current())return
+     open.disabled=true
+     notice.textContent=''
+     try{
+      const result=await api('/admin/transfers/review','POST',ref,signal)
+      if(!current())return
+      if(result?.poolId!==ref.poolId||result.objectId!==ref.objectId||result.transferTag!==ref.transferTag)throw Error()
+      if(result.status==='released'&&result.reason==='never_dispatched'){
+       feedback.textContent=identity+' · '+t('已确认从未发送，已释放本笔旧池占用。|No dispatch confirmed. This reservation has been released.|未送信を確認し、この保留容量を解放しました。')
+       feedback.focus()
+       update()
+       return
+      }
+      if(result.status!=='held'||typeof result.reason!=='string'||!Object.hasOwn(holdReasons,result.reason))throw Error()
+      const reason=h('p','wrap',identity+' · '+t('保留占用|Capacity retained|容量を保持')+' · '+t(holdReasons[result.reason]))
+      reason.tabIndex=-1
+      reason.setAttribute('role','status')
+      panel.replaceChildren(reason)
+      if(result.reason==='present')panel.append(hint('确认后将再次校验旧对象并交回收。|Confirmation rechecks the old object and schedules collection.|確定すると旧オブジェクトを再検証して回収を予約します。'),submit)
+      reason.focus()
+     }catch{
+      if(!current())return
+      notice.textContent=identity+' · '+t('未收到有效复核回执，请刷新核对。|No valid review receipt. Refresh to check the record.|有効な確認結果を受信できませんでした。更新してください。')
+      open.disabled=false
+      open.focus()
+     }finally{
+      if(current())open.disabled=false
+     }
+    })
+    review.setAttribute('aria-label',review.textContent+' · '+identity)
+    panel.append(hint('仅能证明从未发送且无活跃引用时释放本笔占用。复核不会删除远端对象。|Only proven undispatched writes without active references can be settled. Review never deletes remote objects.|未送信が証明され参照がない場合のみ容量を解放します。確認でリモートのデータは削除されません。'),review)
+    review.focus()
     return
    }
    try{

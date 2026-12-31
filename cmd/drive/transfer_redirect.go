@@ -29,8 +29,10 @@ const redirectReservedSQL = `(` + claimBytesSQL + ` + (select coalesce(sum(b.siz
  where u.target=p.id and u.stage<>u.target))`
 
 func (d *db) recordUploadRoute(pid, obj, version string) {
-	d.rows(`insert into upload_routes(object,version,stage,target)
-		select $2,$3,id,id from pools where id=$1 and driver in ('s3','node','sftp','smb','nfs')`, pid, obj, version)
+	if d.one(`insert into upload_routes(object,version,stage,target)
+		select $2,$3,id,id from pools where id=$1 and driver in ('s3','node','sftp','smb','nfs') returning object`, pid, obj, version) != nil {
+		d.recordUnissued(pid, obj)
+	}
 }
 
 func transferTag(pool, obj, name, updated string) string {
@@ -217,6 +219,8 @@ func (c *request) redirectTransfer() M {
 	// redirect. Never let a pool-wide retry pick it up again.
 	c.rows(`insert into transfer_holds(pool,object,remote_name,endpoint,marker,size,hash,target)
 		values($1,$2,$3,$4,$5,$6,$7,$8)`, from, obj, src.s("remote_name"), src.s("endpoint_id"), src.s("marker"), src.n("size"), src.s("hash"), to)
+	c.rows(`update transfer_unissued x set next_pool=p.id,next_marker=p.marker,next_endpoint=p.endpoint_id
+		from pools p where x.pool=$1 and x.object=$2 and p.id=$3`, from, obj, to)
 	c.rows("update transfers set status='held',updated=now() where pool=$1 and object=$2", from, obj)
 	status := "queued"
 	if ev.driver == "local" {
@@ -233,6 +237,7 @@ func (c *request) redirectTransfer() M {
 		}
 		c.rows("update upload_routes set target=$2 where object=$1", obj, to)
 		c.rows("insert into transfers(pool,object,remote_name) values($1,$2,$3)", to, obj, id())
+		c.recordUnissued(to, obj)
 	}
 	c.auditWith("transfer-redirect", obj, "success", M{"source": from, "target": to})
 	return M{"poolId": from, "objectId": obj, "targetId": to, "status": status, "oldStatus": "held"}
@@ -422,6 +427,9 @@ func (c *request) lockHeld(pid, obj string) M {
 	h := c.one(`select h.*,t.updated from transfer_holds h join pools p on p.id=h.pool
 		join transfers t on t.pool=h.pool and t.object=h.object and t.remote_name=h.remote_name
 		where h.pool=$1 and h.object=$2 and t.status='held' and p.status='active'
+		and not exists(select from transfer_unissued where pool=h.pool and object=h.object)
+		and not exists(select from live_redirect_claims where object=h.object)
+		and not exists(select from uploads where pool=h.pool and id=h.object)
 		and p.marker=h.marker and p.endpoint_id=h.endpoint
 		and not exists(select from remote_health where endpoint=h.endpoint and halted)
 		and not exists(select from transfers other where other.pool=h.pool and other.remote_name=h.remote_name and other.object<>h.object)
