@@ -62,6 +62,7 @@ export function ensureProviderLoaded(
  scriptUrl?:string,
  opts?:{forceRetry?:boolean;timeoutMs?:number;signal?:AbortSignal}
 ):Promise<void>{
+ if(opts?.signal?.aborted)return Promise.reject(Error(t('已取消加载验证组件。|Widget loading cancelled.|認証部品の読み込みを中止しました。')))
  if(isProviderReady(name)){
   failedReasons.delete(name)
   return Promise.resolve()
@@ -82,10 +83,6 @@ export function ensureProviderLoaded(
  for(const s of stale)s.remove()
 
  const p=new Promise<void>((resolve,reject)=>{
-  if(opts?.signal?.aborted){
-   reject(Error(t('已取消加载验证组件。|Widget loading cancelled.|認証部品の読み込みを中止しました。')))
-   return
-  }
   const el=document.createElement('script')
   el.async=true
   el.defer=true
@@ -103,8 +100,10 @@ export function ensureProviderLoaded(
    settled=true
    cleanup()
    el.remove()
-   if(loadingPromises.get(name)===p)loadingPromises.delete(name)
-   if(record)failedReasons.set(name,msg)
+   if(loadingPromises.get(name)===p){
+    loadingPromises.delete(name)
+    if(record)failedReasons.set(name,msg)
+   }
    reject(Error(msg))
   }
   const onAbort=()=>failLoad(t('已取消加载验证组件。|Widget loading cancelled.|認証部品の読み込みを中止しました。'),false)
@@ -134,8 +133,13 @@ export function ensureProviderLoaded(
 }
 
 function currentUiTheme():'light'|'dark'{
- const dt=document.documentElement.dataset.theme
+ const dt=document.documentElement.dataset.mode
  return dt==='dark'||dt==='black'?'dark':'light'
+}
+
+interface CaptchaSubmission{
+ proof:Data
+ finish?:(accepted:boolean)=>void
 }
 
 export async function externalChallenge(
@@ -152,10 +156,15 @@ export async function externalChallenge(
   forceRetry?:boolean
   onStatus?:(msg:string)=>void
  }
-):Promise<Data>{
+):Promise<CaptchaSubmission>{
+ const dlg=opts?.closeTarget||(host instanceof HTMLDialogElement?host:null)
+ const cancelled=()=>opts?.signal?.aborted||(dlg&&!dlg.open)
+ if(cancelled())throw Error(t('验证已中止|Verification stopped|認証を中止しました'))
+ if(!siteKey.trim())throw Error(t('验证组件配置不完整，无法继续。|Verification is not fully configured. Cannot continue.|認証設定が不完全なため続行できません。'))
+ const deadline=Date.now()+seconds*1000
  opts?.onStatus?.(t('正在按需加载验证组件…|Loading verification component on demand…|認証部品をオンデマンドで読み込み中…'))
  await ensureProviderLoaded(provider,opts?.scriptUrl,{forceRetry:opts?.forceRetry,signal:opts?.signal})
- if(opts?.signal?.aborted)throw Error(t('验证已中止|Verification stopped|認証を中止しました'))
+ if(cancelled())throw Error(t('验证已中止|Verification stopped|認証を中止しました'))
  opts?.onStatus?.(t('请完成下方人机验证。|Complete the verification below.|下の認証を完了してください。'))
 
  const w=widgets()
@@ -163,11 +172,16 @@ export async function externalChallenge(
  const themeMode=currentUiTheme()
  const area=div()
  area.className='stack captchaMount'
+ area.setAttribute('role','group')
+ area.setAttribute('aria-label',t('人机验证|Human verification|本人が操作していることの確認'))
  host.append(area)
- const dlg=opts?.closeTarget||(host instanceof HTMLDialogElement?host:null)
 
- return new Promise<Data>((resolve,reject)=>{
+ return new Promise<CaptchaSubmission>((resolve,reject)=>{
   let clean=()=>{},ended=false
+  const setCleanup=(fn:()=>void)=>{
+   if(ended){try{fn()}catch{}}
+   else clean=fn
+  }
   const stop=()=>{
    if(ended)return
    ended=true
@@ -178,6 +192,7 @@ export async function externalChallenge(
    area.remove()
   }
   const failChallenge=(reason:'cancel'|'expired'|'error'='cancel')=>{
+   if(ended)return
    stop()
    const msg=reason==='expired'
     ?t('验证已过期，请同页重试。|Verification expired. Please retry.|認証の有効期限が切れました。再試行してください。')
@@ -187,14 +202,19 @@ export async function externalChallenge(
    reject(Error(msg))
   }
   const onCancel=()=>failChallenge('cancel')
-  const timer=window.setTimeout(()=>failChallenge('expired'),Math.max(10,seconds)*1000)
+  const remaining=deadline-Date.now()
+  const timer=window.setTimeout(()=>failChallenge('expired'),remaining)
+  if(!Number.isFinite(remaining)||remaining<=0)return failChallenge('expired')
   dlg?.addEventListener('close',onCancel,{once:true})
   opts?.signal?.addEventListener('abort',onCancel,{once:true})
-  const success=(answer:string,fields:Data={})=>{
-   if(ended)return
-   if(typeof answer!=='string'||!answer)return failChallenge('error')
+  const success=(answer:unknown,fields:Data={},finish?:CaptchaSubmission['finish'])=>{
+   if(ended||cancelled()||Date.now()>=deadline||typeof answer!=='string'||!answer.trim()){
+    finish?.(false)
+    if(!ended)failChallenge(cancelled()?'cancel':Date.now()>=deadline?'expired':'error')
+    return
+   }
    stop()
-   resolve({...fields,answer})
+   resolve({proof:{...fields,answer},finish})
   }
   try{
    if(provider==='turnstile'){
@@ -207,7 +227,7 @@ export async function externalChallenge(
      'expired-callback':()=>failChallenge('expired'),
      'error-callback':()=>failChallenge('error')
     })
-    clean=()=>{if(typeof w.turnstile?.remove==='function')w.turnstile.remove(key);else w.turnstile?.reset?.(key)}
+    setCleanup(()=>{if(typeof w.turnstile?.remove==='function')w.turnstile.remove(key);else w.turnstile?.reset?.(key)})
    }else if(provider==='hcaptcha'){
     const key=w.hcaptcha.render(area,{
      sitekey:siteKey,
@@ -217,32 +237,34 @@ export async function externalChallenge(
      'error-callback':()=>failChallenge('error'),
      'close-callback':()=>failChallenge('cancel')
     })
-    clean=()=>{if(typeof w.hcaptcha?.remove==='function')w.hcaptcha.remove(key);else w.hcaptcha?.reset?.(key)}
+    setCleanup(()=>{if(typeof w.hcaptcha?.remove==='function')w.hcaptcha.remove(key);else w.hcaptcha?.reset?.(key)})
    }else if(provider==='recaptcha'){
     const api=w.grecaptcha?.enterprise?.render?w.grecaptcha.enterprise:w.grecaptcha
     const mountRecaptcha=()=>{
-     if(ended)return
-     const key=api.render(area,{
-      sitekey:siteKey,
-      theme:themeMode,
-      callback:(tok:string)=>success(tok),
-      'expired-callback':()=>failChallenge('expired'),
-      'error-callback':()=>failChallenge('error')
-     })
-     clean=()=>{try{api.reset?.(key)}catch{}}
+     if(ended||cancelled())return
+     try{
+      const key=api.render(area,{
+       sitekey:siteKey,
+       theme:themeMode,
+       callback:(tok:string)=>success(tok),
+       'expired-callback':()=>failChallenge('expired'),
+       'error-callback':()=>failChallenge('error')
+      })
+      setCleanup(()=>{try{api.reset?.(key)}catch{}})
+     }catch{failChallenge('error')}
     }
     if(typeof api.ready==='function')api.ready(mountRecaptcha)
     else mountRecaptcha()
    }else if(provider==='friendly'){
     if(typeof w.frcaptcha?.createWidget==='function'){
      const wg=w.frcaptcha.createWidget({element:area,sitekey:siteKey,language:uiLang})
-     const onDone=(ev:CustomEvent)=>{success(String(ev?.detail?.response||''))}
+     const onDone=(ev:CustomEvent)=>{success(ev?.detail?.response)}
      const onErr=()=>failChallenge('error')
      const onExp=()=>failChallenge('expired')
-     wg.addEventListener?.('frc:widget.complete',onDone)
-     wg.addEventListener?.('frc:widget.error',onErr)
-     wg.addEventListener?.('frc:widget.expire',onExp)
-     clean=()=>{try{wg.destroy?.()}catch{}}
+     setCleanup(()=>wg?.destroy?.())
+     wg.addEventListener('frc:widget.complete',onDone)
+     wg.addEventListener('frc:widget.error',onErr)
+     wg.addEventListener('frc:widget.expire',onExp)
     }else{
      const wg=new w.friendlyChallenge.WidgetInstance(area,{
       sitekey:siteKey,
@@ -250,16 +272,16 @@ export async function externalChallenge(
       doneCallback:(sol:string)=>success(sol),
       errorCallback:()=>failChallenge('error')
      })
-     clean=()=>{try{wg.destroy?.()}catch{}}
+     setCleanup(()=>{try{wg.destroy?.()}catch{}})
     }
    }else if(provider==='tencent'){
     const wg=new w.TencentCaptcha(
      siteKey,
-     (data:Data)=>data&&data.ret===0&&data.ticket?success(String(data.ticket),{randstr:String(data.randstr||'')}):failChallenge(data?.ret===2?'cancel':'error'),
+     (data:Data)=>data?.ret===0&&typeof data.randstr==='string'&&data.randstr?success(data.ticket,{randstr:data.randstr}):failChallenge(data?.ret===2?'cancel':'error'),
      {userLanguage:uiLang==='en'?'en':'zh-cn'}
     )
-    clean=()=>{try{wg.destroy?.()}catch{}}
-    wg.show()
+    setCleanup(()=>{try{wg.destroy?.()}catch{}})
+    if(!ended)wg.show()
    }else if(provider==='aliyun'){
     const seq=++mountSeq
     const elemId=`drive-aliyun-el-${seq}`
@@ -280,36 +302,39 @@ export async function externalChallenge(
      element:'#'+elemId,
      button:'#'+btnId,
      language:uiLang==='zh'?'cn':uiLang==='ja'?'ja':'en',
-     getInstance:(x:any)=>{inst=x},
-     captchaVerifyCallback:(captchaVerifyParam:string)=>{
-      if(typeof captchaVerifyParam==='string'&&captchaVerifyParam){
-       success(captchaVerifyParam)
-       return {captchaResult:true,bizResult:true}
-      }
-      failChallenge('error')
-      return {captchaResult:false,bizResult:false}
+     getInstance:(x:any)=>{if(ended){try{x?.destroy?.()}catch{}}else inst=x},
+     captchaVerifyCallback:async(captchaVerifyParam:string)=>{
+      // The widget supplies an opaque answer. Only the server can accept it.
+      const accepted=await new Promise<boolean>(report=>success(captchaVerifyParam,{},report))
+      return {captchaResult:accepted,bizResult:accepted}
      },
      onBizResultCallback:()=>{}
     })
-    clean=()=>{try{inst?.destroy?.();inst?.reset?.()}catch{}}
+    setCleanup(()=>{if(typeof inst?.destroy==='function')inst.destroy();else inst?.reset?.()})
    }else if(provider==='geetest'){
     w.initGeetest4(
      {captchaId:siteKey,product:'bind',language:uiLang==='ja'?'jpn':uiLang==='en'?'eng':'zho'},
      (wg:any)=>{
-      if(ended){try{wg?.destroy?.()}catch{}return}
-      clean=()=>{try{wg?.destroy?.()}catch{}}
-      wg.onReady(()=>{if(!ended)wg.showCaptcha()})
-       .onError(()=>failChallenge('error'))
-       .onClose(()=>failChallenge('cancel'))
-       .onSuccess(()=>{
-        const v=wg.getValidate?.()
-        if(!v||!v.pass_token||!v.lot_number)return failChallenge('error')
-        success(String(v.pass_token),{
-         lotNumber:String(v.lot_number),
-         captchaOutput:String(v.captcha_output||''),
-         genTime:String(v.gen_time||'')
-        })
-       })
+      setCleanup(()=>wg?.destroy?.())
+      if(ended||cancelled())return
+      const guarded=(fn:()=>void)=>()=>{
+       if(ended||cancelled())return
+       try{fn()}catch{failChallenge('error')}
+      }
+      guarded(()=>{
+       wg.onReady(guarded(()=>wg.showCaptcha()))
+        .onError(()=>failChallenge('error'))
+        .onClose(()=>failChallenge('cancel'))
+        .onSuccess(guarded(()=>{
+         const v=wg.getValidate?.()
+         if(!v?.lot_number||!v.captcha_output||!v.gen_time)return failChallenge('error')
+         success(v.pass_token,{
+          lotNumber:String(v.lot_number),
+          captchaOutput:String(v.captcha_output),
+          genTime:String(v.gen_time)
+         })
+        }))
+      })()
      }
     )
    }else{

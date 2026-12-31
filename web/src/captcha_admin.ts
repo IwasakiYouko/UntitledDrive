@@ -52,7 +52,7 @@ export async function verification(routes:Data={},signal?:AbortSignal){
 
  const stateTagFor=(st:string)=>{
   switch(st){
-  case 'ready':return h('span','stateTag poolTag','✓ '+t('可用（组件已加载）|Ready (widget loaded)|利用可能（読み込み済み）'))
+  case 'ready':return h('span','stateTag poolTag','✓ '+t('组件接口已加载，尚需校验|Widget API loaded, verification required|部品API読込済み・検証が必要'))
   case 'pending_load':return h('span','stateTag poolTag','◌ '+t('待加载（按需加载）|Ready to load on demand|待機中（オンデマンド読込）'))
   case 'loading':return h('span','stateTag warn poolTag','↻ '+t('组件加载中…|Loading widget…|読み込み中…'))
   case 'failed':return h('span','stateTag bad poolTag','! '+t('组件加载失败|Widget load failed|読み込み失敗'))
@@ -108,7 +108,7 @@ export async function verification(routes:Data={},signal?:AbortSignal){
     if(pid==='local'||pid==='image')continue
     const rt=runtimeOf(p)
     if(rt.state==='ready'){
-     opts[pid]=providerLabel(pid)+' · '+t('可用|Ready|利用可能')
+     opts[pid]=providerLabel(pid)+' · '+t('组件已加载|Widget loaded|部品読込済み')
     }else if(rt.state==='pending_load'){
      opts[pid]=providerLabel(pid)+' · '+t('待加载|On demand|オンデマンド')
     }else if(rt.state==='loading'){
@@ -159,9 +159,7 @@ export async function verification(routes:Data={},signal?:AbortSignal){
  )
 
  let activePanel:HTMLDialogElement|null=null
- let testCtrl:AbortController|null=null
  signal?.addEventListener('abort',()=>{
-  testCtrl?.abort();testCtrl=null
   if(activePanel?.open)activePanel.close()
   activePanel=null
  },{once:true})
@@ -187,6 +185,7 @@ export async function verification(routes:Data={},signal?:AbortSignal){
   alertEl.hidden=true
   const mountHost=div()
   let runInFlight=false
+  let testCtrl:AbortController|null=null
 
   const submitServerVerify=async(payload:Data):Promise<Data|null>=>{
    testCtrl?.abort()
@@ -211,15 +210,16 @@ export async function verification(routes:Data={},signal?:AbortSignal){
   }
 
   const runWidgetPreview=async(forceRetry:boolean):Promise<void>=>{
-   if(runInFlight||signal?.aborted||dlgCtrl.signal.aborted||!panel.open)return
+   if(runInFlight||testCtrl||signal?.aborted||dlgCtrl.signal.aborted||!panel.open)return
    runInFlight=true
    alertEl.hidden=true
    alertEl.textContent=''
    mountHost.replaceChildren()
    previewBtn.disabled=true
+   manualDetails.inert=true
    retryWidgetBtn.hidden=true
    try{
-    const proof=await chMod.externalChallenge(mountHost,pid,siteKey,'test',120,{
+    const {proof,finish}=await chMod.externalChallenge(mountHost,pid,siteKey,'test',120,{
      scriptUrl,
      prefix,
      closeTarget:panel,
@@ -227,11 +227,14 @@ export async function verification(routes:Data={},signal?:AbortSignal){
      forceRetry,
      onStatus:msg=>{statusEl.textContent=msg}
     })
-    if(signal?.aborted||dlgCtrl.signal.aborted||!panel.open)return
-    statusEl.textContent=t('前端组件已输出令牌，正在调用后端校验接口…|Widget returned a token; verifying with backend…|フロント部品からトークンを取得しました。サーバー検証中…')
-    const {answer,...extraFields}=proof
-    const verifyRes=await submitServerVerify({token:answer,...extraFields})
-    if(!verifyRes)return
+    let verifyRes:Data|null=null
+    try{
+     if(signal?.aborted||dlgCtrl.signal.aborted||!panel.open)return
+     statusEl.textContent=t('前端组件已输出令牌，正在调用后端校验接口…|Widget returned a token; verifying with backend…|フロント部品からトークンを取得しました。サーバー検証中…')
+     const {answer,...extraFields}=proof
+     verifyRes=await submitServerVerify({token:answer,...extraFields})
+    }finally{finish?.(verifyRes?.ok===true&&panel.open&&!signal?.aborted)}
+    if(!verifyRes||!panel.open||signal?.aborted)return
     renderChannelList()
     syncSelectOptions()
     if(verifyRes.ok===true){
@@ -255,7 +258,8 @@ export async function verification(routes:Data={},signal?:AbortSignal){
     retryWidgetBtn.focus({preventScroll:true})
    }finally{
     runInFlight=false
-    if(previewBtn.isConnected)previewBtn.disabled=false
+    manualDetails.inert=false
+    if(previewBtn.isConnected)previewBtn.disabled=!canWidget
    }
   }
 
@@ -276,10 +280,16 @@ export async function verification(routes:Data={},signal?:AbortSignal){
    h('summary','',t('手动提交单次测试令牌（仅测后端校验接口）|Manual single-use token test (backend verify only)|手動トークンテスト（サーバー検証のみ）')),
    hint('提交模拟服务或厂商生成的单次测试响应；切勿输入密钥。|Submit a single-use test response; never enter private keys.|使い捨てテスト応答を入力してください。秘密鍵は入力しないでください。'),
    topErrorForm('提交后端校验|Verify on server|サーバー検証を実行',async v=>{
-    if(signal?.aborted||!panel.open)return
+    if(runInFlight||testCtrl||signal?.aborted||!panel.open)return
+    previewBtn.disabled=true
+    retryWidgetBtn.disabled=true
     token.value=''
     for(const ei of extraInputs)ei.value=''
-    const result=await submitServerVerify(v)
+    let result:Data|null=null
+    try{result=await submitServerVerify(v)}finally{
+     previewBtn.disabled=!canWidget
+     retryWidgetBtn.disabled=false
+    }
     if(!result)return
     if(result.ok!==true)throw Error(reasonLabel(String(result.reason||'rejected')))
     toast(providerLabel(pid)+' · '+t('后端校验通过|Server verification passed|サーバー検証成功'))
@@ -304,7 +314,8 @@ export async function verification(routes:Data={},signal?:AbortSignal){
   panel.addEventListener('close',()=>{
    dlgCtrl.abort()
    testCtrl?.abort();testCtrl=null
-   if(activePanel===panel)activePanel=null
+   if(activePanel!==panel||signal?.aborted)return
+   activePanel=null
    renderChannelList()
    syncSelectOptions()
    if(!signal?.aborted&&!document.querySelector('dialog[open]')){
@@ -342,15 +353,17 @@ export async function verification(routes:Data={},signal?:AbortSignal){
       if(rt.state==='failed'&&chMod.isAllowedLocalScriptUrl(p.scriptUrl)){
        const retryBtn:HTMLButtonElement=btn('重试加载组件|Retry widget load|部品を再読込',async()=>{
         if(signal?.aborted)return
+        const wasFocused=document.activeElement===retryBtn
         retryBtn.disabled=true
         try{
          await chMod.ensureProviderLoaded(pid,String(p.scriptUrl),{forceRetry:true,signal})
+         if(signal?.aborted)return
          toast(providerLabel(pid)+' · '+t('组件加载成功|Widget loaded|部品を読み込みました'))
         }catch(e){
-         toast(providerLabel(pid)+' · '+message(e),true)
+         if(!signal?.aborted)toast(providerLabel(pid)+' · '+message(e),true)
         }finally{
          if(!signal?.aborted){
-          const hadFocus=document.activeElement===retryBtn
+          const hadFocus=wasFocused&&(document.activeElement===retryBtn||document.activeElement===document.body)
           renderChannelList();syncSelectOptions()
           if(hadFocus&&!document.querySelector('dialog[open]')){
            checksHost.querySelector<HTMLButtonElement>(`button[data-captcha-test="${pid}"]`)?.focus({preventScroll:true})
@@ -358,6 +371,7 @@ export async function verification(routes:Data={},signal?:AbortSignal){
          }
         }
        },'outline')
+       retryBtn.setAttribute('aria-label',retryBtn.textContent+' · '+providerLabel(pid))
        actions.push(retryBtn)
       }
      }

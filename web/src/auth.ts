@@ -1251,9 +1251,13 @@ export async function verified(scene:string,path:string,values:Data){
  let localErr=''
  let powRetries=0
  while(d.open&&!dlgCtrl.signal.aborted){
- const {bits,nonce,expiresIn,image,provider,siteKey,scriptUrl,prefix}=await api('/captcha'+query({scene,...(graphic?{mode:'image'}:{})}),'GET',undefined,dlgCtrl.signal)
+ const challenge=await api('/captcha'+query({scene,...(graphic?{mode:'image'}:{})}),'GET',undefined,dlgCtrl.signal).catch(e=>{
+  if(e instanceof ApiError&&e.status===501&&e.code==='unavailable')return null
+  throw e
+ })
  if(!d.open||dlgCtrl.signal.aborted)break
- if(provider){
+ const {bits,nonce,expiresIn,image,provider,siteKey,scriptUrl,prefix}:Data=challenge??{}
+ if(!challenge||provider){
  progress.hidden=true
  const panel=div()
  panel.className='stack'
@@ -1267,9 +1271,12 @@ export async function verified(scene:string,path:string,values:Data){
  d.append(panel)
  let retryErr=''
  try{
+  if(!challenge||!nonce||typeof siteKey!=='string'||!siteKey.trim()){
+   throw Error(t('当前验证渠道未配置完整，无法继续。请联系管理员或稍后重试。|Verification is not fully configured. Contact the administrator or try again later.|認証設定が不完全です。管理者に連絡するか、後で再試行してください。'))
+  }
   const chMod=await lazyChunk(()=>import('./channels'))
   if(!d.open||dlgCtrl.signal.aborted)break
-  const proof=await chMod.externalChallenge(mountHost,String(provider),String(siteKey||''),scene,Number(expiresIn||120),{
+  const {proof,finish}=await chMod.externalChallenge(mountHost,String(provider),siteKey,scene,Number(expiresIn??120),{
    scriptUrl:typeof scriptUrl==='string'?scriptUrl:'',
    prefix:typeof prefix==='string'?prefix:'',
    closeTarget:d,
@@ -1277,17 +1284,20 @@ export async function verified(scene:string,path:string,values:Data){
    forceRetry:extRetry,
    onStatus:msg=>{statusEl.textContent=msg}
   })
-  if(!d.open||dlgCtrl.signal.aborted)break
-  statusEl.textContent=t('正在提交安全验证…|Submitting verification…|認証を送信中…')
+  let accepted=false
   try{
-   return await post(path,{...values,...proof,nonce})
+   if(!d.open||dlgCtrl.signal.aborted)break
+   statusEl.textContent=t('正在提交安全验证…|Submitting verification…|認証を送信中…')
+   const result=await post(path,{...values,...proof,nonce})
+   accepted=d.open&&!dlgCtrl.signal.aborted
+   return result
   }catch(postErr){
    if(postErr instanceof ApiError&&postErr.code==='challenge_required'){
     retryErr=t('服务端人机验证未通过或已超时（不会自动降级），请同页重试。|Server verification failed or timed out (no automatic downgrade). Please retry on this page.|サーバー検証に失敗またはタイムアウトしました（自動ダウングレードは行いません）。再試行してください。')
    }else{
     throw postErr
    }
-  }
+  }finally{finish?.(accepted)}
  }catch(extErr){
   if(!d.open||dlgCtrl.signal.aborted)break
   if(extErr instanceof ApiError&&extErr.code!=='challenge_required')throw extErr
