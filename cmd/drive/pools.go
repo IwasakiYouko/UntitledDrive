@@ -1090,10 +1090,11 @@ func (d *db) runJob() {
 				fail(507, "capacity", "目标存储池可用空间或预算不足")
 			}
 		} else {
-			if extraDead > 0 && ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < extraDead {
+			// Replica bytes are already charged. Only new dead bytes need budget, but a deficit blocks repair.
+			if ev.driver == "local" && ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < extraDead {
 				fail(507, "capacity", "目标存储池可用空间或预算不足")
 			}
-			// A retained replica is already charged, but repair needs a temporary file.
+			// The temporary file still needs the full object size on disk.
 			space := ev.storageFS.rawWritable
 			if ev.driver == "local" && j.s("kind") == "migrate" {
 				space = min(space, ev.fsAfterReservations)

@@ -2,6 +2,7 @@
 package main
 
 import (
+	"errors"
 	"io/fs"
 	"strings"
 	"testing"
@@ -42,6 +43,31 @@ func TestLocalMigrateBackRepairFailure(t *testing.T) {
 	step()
 	if d.one("select pool from blobs where id='back1'").s("pool") != a {
 		t.Fatal("first object did not switch back")
+	}
+
+	// The missing file is still charged. Shrinking the budget mid-job must block repair before writing.
+	setBudget := func(n int64) {
+		t.Helper()
+		r := callDrive("PATCH", "/api/v1/admin/pools/"+a, super,
+			strings.NewReader(jsonStr(M{"budget": n})), map[string]string{"Content-Type": "application/json"})
+		if r.Code != 200 {
+			t.Fatalf("set repair budget %d: HTTP %d", n, r.Code)
+		}
+	}
+	setBudget(total - 1)
+	step()
+	blocked := d.one("select status,done,error from jobs where id=$1", job)
+	target := d.one(poolSQL+" where id=$1", a)
+	if _, err := bulk.Lstat(a + "/back2"); !errors.Is(err, fs.ErrNotExist) ||
+		blocked.s("status") != "failed" || blocked.n("done") != 1 || !strings.Contains(blocked.s("error"), "预算") ||
+		d.one("select pool from blobs where id='back2'").s("pool") != b || !d.verifyBlob(b, "back2", digest(data["back2"]), int64(len(data["back2"]))) ||
+		target.n("used") != total || target.n("reserved") != 0 || target.n("deadBytes") != 0 ||
+		d.one(poolSQL+" where id=$1", b).n("used") != total || d.user(owner).n("used") != total || d.reservedQuota(owner) != 0 {
+		t.Fatalf("over-budget repair changed content or accounting: job=%v pool=%v stat=%v", blocked, target, err)
+	}
+	setBudget(total) // Exactly enough: the repair below must reach directory sync without a second charge.
+	if r := callDrive("POST", "/api/v1/admin/jobs/"+job+"/retry", super, nil, nil); r.Code != 200 {
+		t.Fatalf("retry missing replica: HTTP %d", r.Code)
 	}
 
 	// Fail directory sync after the verified repair lands, before switching B -> A.
