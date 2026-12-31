@@ -3368,6 +3368,7 @@ function versions(rawEntry:Entry,opener?:HTMLElement|null,onChanged?:()=>void,on
 export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const parent=page==='files'||page==='trash'?arg:scope,trash=page==='trash',home=page==='files',search=page==='search'
  const mountHash=location.hash
+ const initialPreviewId=!trash?new URLSearchParams(location.search).get('preview'):null
  const isViewStale=()=>signal.aborted||location.hash!==mountHash
  let activeParent=parent
  const area=h('section','explorer'),pane=h('aside','inspector stack'),wrap=h('div','workspace',area,pane)
@@ -7411,10 +7412,17 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const wantFocus=consumeFocusIntent(page,parent,state.user?.id||'')
    if(!handledUrlPreview){
     handledUrlPreview=true
-    const wantPreviewId=!trash&&!wantFocus?new URLSearchParams(location.search).get('preview'):null
-    if(wantPreviewId&&!document.querySelector('dialog[open]')){
-     const previewTarget=visible.find(y=>y.id===wantPreviewId&&y.kind==='file'&&!isUnavailFile(y))
-     if(previewTarget)open(previewTarget,{reuseExistingQuery:true})
+    if(initialPreviewId&&!wantFocus&&sameFolderView()&&!document.querySelector('dialog[open]')){
+     const url=new URL(location.href)
+     const previewTarget=visible.find(y=>y.id===initialPreviewId&&y.kind==='file')
+     if(previewTarget&&url.searchParams.get('preview')===initialPreviewId){
+      // An unavailable file gets open()'s alert but no dialog to consume the URL on close.
+      if(isUnavailFile(previewTarget)){
+       url.searchParams.delete('preview')
+       try{history.replaceState(history.state,'',url)}catch{}
+      }
+      open(previewTarget,{reuseExistingQuery:true})
+     }
     }
    }
    const focusLostNow=isFocusLost()
