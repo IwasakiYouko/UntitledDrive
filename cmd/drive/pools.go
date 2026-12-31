@@ -759,7 +759,11 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 		rem := pending
 		if rem == nil {
 			if kind == "migrate" {
-				rem = d.one("select count(*) cnt,coalesce(sum(size),0) bytes from blobs where pool=$1", srcID)
+				q := "select count(*) cnt,coalesce(sum(size),0) bytes from blobs b where b.pool=$1"
+				if remoteMigrationDriver(j.s("targetDriver")) && d.migrationRefsVisible() {
+					q += wholeRemoteLive
+				}
+				rem = d.one(q, srcID)
 			} else {
 				rem = d.one("select count(*) cnt,coalesce(sum(size),0) bytes from blobs b where b.pool=$1 and not exists(select 1 from replicas r where r.blob=b.id and r.pool=$2)", srcID, dstID)
 			}
@@ -968,6 +972,7 @@ func (d *db) runJob() {
 	source := j.s("source")
 	var b M
 	var awaiting string
+	wholeRemote := d.wholeRemoteMigration(j)
 	if j.has("migrationScope") {
 		var proceed bool
 		b, proceed = d.nextScopedMigration(j)
@@ -976,16 +981,18 @@ func (d *db) runJob() {
 		}
 		raw, _ := j["migrationScope"].(map[string]any)
 		awaiting = M(raw).s("awaiting")
-	} else if d.wholeRemoteMigration(j) {
-		b = d.wholeMigrationWait(j)
+	} else if wholeRemote {
+		var visible bool
+		b, visible = d.wholeMigrationWait(j)
+		if !visible || (b != nil && b.s("pool") == source && !b.b("matches")) {
+			d.rows("update jobs set status='failed',error=$2,updated=now() where id=$1", j.s("id"), remoteMigrationMissing)
+			return
+		}
 		if b != nil {
-			if b.s("pool") != source {
-				// Gone or moved elsewhere: retire only the cursor and rescan.
+			if b.s("pool") != source || b.b("unreferenced") {
+				// Purged or moved elsewhere: retire only the cursor and rescan.
 				d.rows("delete from migration_pending where job=$1 and object=$2", j.s("id"), b.s("object"))
 				b = nil
-			} else if !b.b("matches") {
-				d.rows("update jobs set status='failed',error=$2,updated=now() where id=$1", j.s("id"), remoteMigrationMissing)
-				return
 			} else {
 				awaiting = b.s("object")
 			}
@@ -997,6 +1004,8 @@ func (d *db) runJob() {
 		if j.s("kind") == "replicate" {
 			q += " and not exists(select from replicas where blob=b.id and pool=$2)"
 			args = append(args, dest)
+		} else if wholeRemote {
+			q += wholeRemoteLive
 		}
 		b = d.one(q+" order by b.id limit 1", args...)
 	}

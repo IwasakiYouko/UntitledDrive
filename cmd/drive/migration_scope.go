@@ -188,11 +188,19 @@ func (d *db) wholeRemoteMigration(j M) bool {
 		remoteMigrationDriver(d.one("select driver from pools where id=$1", j.s("target")).s("driver"))
 }
 
+// A retained replica can keep a purged blob alive. Count all versions,
+// including history and trash, in both the live scan and its remaining work.
+const wholeRemoteLive = " and exists(select from versions v where v.blob=b.id)"
+
 // Whole-pool jobs have no owner filter or fixed manifest. Pin just the
 // in-flight object across ticks, even if a lower ID arrives on the source.
-func (d *db) wholeMigrationWait(j M) M {
-	return d.one(`select m.object,b.*,b.size=m.size and b.hash=m.hash as matches
-		from migration_pending m left join blobs b on b.id=m.object where m.job=$1`, j.s("id"))
+func (d *db) wholeMigrationWait(j M) (M, bool) {
+	if !d.migrationRefsVisible() || !d.one("select not row_security_active('drive.migration_pending') as visible").b("visible") {
+		return nil, false
+	}
+	return d.one(`select m.object,b.*,b.size=m.size and b.hash=m.hash as matches,
+		not exists(select from versions v where v.blob=m.object) as unreferenced
+		from migration_pending m left join blobs b on b.id=m.object where m.job=$1`, j.s("id")), true
 }
 
 // A ready local staging file is not a remote receipt.
@@ -223,12 +231,15 @@ func (d *db) retryMigrationReplica(j M) {
 	scope := M(raw)
 	obj, target := scope.s("awaiting"), j.s("target")
 	if !j.has("migrationScope") {
-		wait := d.wholeMigrationWait(j)
+		wait, visible := d.wholeMigrationWait(j)
+		if !visible {
+			return
+		}
 		if wait == nil {
 			d.retrySwitchedTransfers(j)
 			return
 		}
-		if wait.s("pool") != j.s("source") || !wait.b("matches") {
+		if wait.s("pool") != j.s("source") || !wait.b("matches") || wait.b("unreferenced") {
 			return
 		}
 		obj = wait.s("object")

@@ -21,7 +21,7 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	_, d := setupSharedDriveFixture(t)
 	const src, dst, owner = "scope-src", "scope-remote", "scope-owner"
 	admin := seedUserSession(d, "scope-admin", "superadmin", 64<<20)
-	seedUserSession(d, owner, "user", 64<<20)
+	user := seedUserSession(d, owner, "user", 64<<20)
 	prevProfiles, prevExec := profiles, remoteExec
 	t.Cleanup(func() { profiles, remoteExec = prevProfiles, prevExec })
 	p := profile{Driver: "s3", URL: "https://127.0.0.1:8495/synthetic", Region: "test", Approved: true}
@@ -103,6 +103,39 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 			t.Fatal("unconfirmed transfer changed source, manifest or accounting")
 		}
 	}
+	var keepUntil string
+	if whole {
+		// The third pool's timed replica keeps the purged source row alive.
+		seed(src, "a-gone", "gone")
+		must(bulk.WriteFile("default/a-gone", []byte("gone"), 0600))
+		keepUntil = d.one(`insert into replicas(blob,pool,keep_until) values('a-gone','default',now()+interval '7 days')
+			returning keep_until`).s("keep_until")
+		if j := step(); j.n("remotePending") != 1 || d.one("select object from migration_pending where job=$1", job).s("object") != "a-gone" {
+			t.Fatalf("expected a pending transfer before deletion: %v", j)
+		}
+		if r := callDrive("DELETE", "/api/v1/files/a-gone", user, nil, nil); r.Code != 204 {
+			t.Fatalf("trash: HTTP %d", r.Code)
+		}
+		if j := step(); j.s("status") != "queued" || j.n("remaining") != 2 || j.n("remotePending") != 1 ||
+			d.one("select object from migration_pending where job=$1", job).s("object") != "a-gone" {
+			t.Fatalf("trashed version lost its wait: %v", j)
+		}
+		if r := callDrive("DELETE", "/api/v1/files/a-gone/purge", user, nil, nil); r.Code != 204 {
+			t.Fatalf("purge: HTTP %d", r.Code)
+		}
+		// Let maintenance and GC finish before the next migration tick.
+		d.rows("begin")
+		d.rows("select pg_advisory_xact_lock(915277)")
+		d.runStorageMaintenance()
+		d.rows("commit")
+		d.collectPoolGarbage(dst)
+		if d.one("select pool from blobs where id='a-gone'").s("pool") != src ||
+			d.one("select object from migration_pending where job=$1", job).s("object") != "a-gone" ||
+			d.one("select blob from replicas where pool=$1 and blob='a-gone'", dst) != nil ||
+			d.one("select object from transfers where pool=$1 and object='a-gone'", dst) != nil {
+			t.Fatal("expected a retained source with no target replica or transfer")
+		}
+	}
 	step()
 	if whole {
 		// A lower ID must not replace the in-flight object. The live scan picks it up later.
@@ -167,6 +200,14 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	}
 	if !whole {
 		return
+	}
+
+	if d.one("select pool from blobs where id='a-gone'").s("pool") != src ||
+		d.one("select keep_until from replicas where pool='default' and blob='a-gone'").s("keep_until") != keepUntil ||
+		d.one("select id from files where id='a-gone'") != nil ||
+		d.one("select object from job_objects where job=$1 and object='a-gone'", job) != nil ||
+		d.one("select object from transfers where pool=$1 and object='a-gone'", dst) != nil {
+		t.Fatal("purged object was revived, counted or its retention changed")
 	}
 
 	// An older untracked job can also wait without a scope. A late receipt
