@@ -1109,8 +1109,8 @@ export function oauthWelcomeScreen(success:(invited:boolean)=>unknown,signal?:Ab
    v.termsLang=termsLangChoice||normalizeLangCode(lang())
    try{
     const r=await verified('register','/auth/complete',v)
+    if(signal?.aborted||!box.isConnected)return
     clearAuthFormDraft()
-    if(signal?.aborted)return
     if(r?.status==='pending'){
      const pendHeading=title('等待管理员审核|Pending approval|承認待ち')
      pendHeading.tabIndex=-1
