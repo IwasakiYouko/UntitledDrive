@@ -433,6 +433,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  profileBtn.append(userAvatar(me))
  let folderReadOnly=false
  let folderTargetId=''
+ const waitingForFolder=()=>page==='files'&&!!arg&&folderTargetId!==arg
  let folderTargetLabel=''
  let uploadMenuSeq=0
  let uploadLoading=false
@@ -442,8 +443,9 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  let uploadBtn:HTMLButtonElement|null=null
  const syncUploadBtn=()=>{
   if(!uploadBtn)return
-  const disabled=folderReadOnly||uploadLoading
-  uploadBtn.hidden=folderReadOnly
+  const blocked=waitingForFolder()||folderReadOnly
+  const disabled=blocked||uploadLoading
+  uploadBtn.hidden=blocked
   uploadBtn.disabled=disabled
   uploadBtn.setAttribute('aria-disabled',String(disabled))
   if(uploadLoading)uploadBtn.setAttribute('aria-busy','true')
@@ -454,6 +456,7 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  }
  const openUploadMenu=(fromRetry=false)=>{
   if(signal.aborted||state.user?.id!==uid)return
+  if(waitingForFolder())return
   if(folderReadOnly){toast(t(uploadReadOnlyTitle),true);return}
   if(uploadLoading)return
   const seq=++uploadMenuSeq
@@ -526,9 +529,11 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
  }
  uploadBtn=!isAdmin?btn('↑ 上传|↑ Upload|↑ アップロード',()=>openUploadMenu(false),'primary',uploadTitle):null
  if(uploadBtn){
+  if(waitingForFolder())syncUploadBtn()
   window.addEventListener('drivefolderstate',ev=>{
    const det=(ev as CustomEvent<{writable?:boolean;parentId?:string;targetLabel?:string;sharedTarget?:boolean}>).detail
-   const writable=det?.writable!==false
+   if(page==='files'&&det?.parentId!==arg)return
+   const writable=det?.writable===true
    folderReadOnly=!writable
    folderTargetId=typeof det?.parentId==='string'?det.parentId:''
    folderTargetLabel=typeof det?.targetLabel==='string'?det.targetLabel:''

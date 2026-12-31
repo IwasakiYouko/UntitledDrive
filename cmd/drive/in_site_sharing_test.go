@@ -1119,7 +1119,8 @@ func TestNestedShareSubfolderPermissionDowngradeLeaveAndRevoke(t *testing.T) {
 	}
 	b1 := decodeJSON(t, b1Rec)
 	cur1 := M(b1["current"].(map[string]any))
-	if cur1.s("permission") != "write" || cur1.s("shareRootId") != childDir || cur1.s("shareId") != shChildID {
+	if cur1.s("id") != subDir || cur1.s("ownerId") != "nshr-a" || cur1.s("permission") != "write" ||
+		cur1.s("shareRootId") != childDir || cur1.s("shareId") != shChildID {
 		t.Fatalf("expected active write share on ProjectChild, got %v", cur1)
 	}
 	if got := strings.Join(crumbIDs(b1), ","); got != childDir+","+subDir {
@@ -1148,7 +1149,8 @@ func TestNestedShareSubfolderPermissionDowngradeLeaveAndRevoke(t *testing.T) {
 	}
 	b2 := decodeJSON(t, b2Rec)
 	cur2 := M(b2["current"].(map[string]any))
-	if cur2.s("permission") != "read" || cur2.s("shareRootId") != parentDir || cur2.s("shareId") != shParentID {
+	if cur2.s("id") != subDir || cur2.s("ownerId") != "nshr-a" || cur2.s("permission") != "read" ||
+		cur2.s("shareRootId") != parentDir || cur2.s("shareId") != shParentID {
 		t.Fatalf("expected downgraded SubLeaf to fall back to DeptRoot read share, got %v", cur2)
 	}
 	if got := strings.Join(crumbIDs(b2), ","); got != parentDir+","+childDir+","+subDir {

@@ -136,14 +136,19 @@ const retryUploadModuleLoad=(expectedUid:string,opts?:{signal?:AbortSignal;block
 }
 const pickFiles=(
  parent:string,
- targetLabel='',
- opts?:{signal?:AbortSignal;blocked?:()=>boolean;opener?:HTMLButtonElement|null},
+ targetLabel:string,
+ opts:UploadTargetGuard&{opener:HTMLButtonElement},
  fromRetry=false
 )=>{
  const expectedUid=state.user?.id||''
  const seq=++pickOpenSeq
  const startedAt=Date.now()
- const canRun=()=>seq===pickOpenSeq&&!opts?.signal?.aborted&&!opts?.blocked?.()&&(!expectedUid||state.user?.id===expectedUid)
+ const canRun=()=>{
+  if(seq!==pickOpenSeq||opts.signal.aborted||!expectedUid||state.user?.id!==expectedUid)return false
+  if(!opts.blocked())return true
+  opts.onBlocked?.()
+  return false
+ }
  const opener=opts?.opener||null
  const wasFocused=!fromRetry&&Boolean(opener&&document.activeElement===opener)
  let pickedDirectly=false
@@ -162,8 +167,7 @@ const pickFiles=(
    return
   }
   openPickReadyDialog(()=>{
-   if(opts?.signal?.aborted||(expectedUid&&state.user?.id!==expectedUid))return
-   if(opts?.blocked?.()){toast(t(readOnlyDirText),true);return}
+   if(!canRun())return
    m.pick(parent,false,false,targetLabel)
   },targetLabel,parent,opts)
  }).catch(e=>{
@@ -193,7 +197,7 @@ const pickFiles=(
   }
  })
 }
-type UploadTargetGuard={signal:AbortSignal;blocked:()=>boolean}
+type UploadTargetGuard={signal:AbortSignal;blocked:()=>boolean;onBlocked?:()=>void}
 type DropBatch=File[]|{entries:(FileSystemEntry|File)[]}
 const enqueueDrop=(parent:string,data:DataTransfer|null,targetLabel:string,opts:UploadTargetGuard)=>{
  if(!data||opts.signal.aborted)return
@@ -248,12 +252,18 @@ const enqueueFiles=(parent:string,batch:DropBatch,targetLabel:string,opts:Upload
  const expectedUid=owner.id
  const seq=++uploadModuleSeq
  const canRead=()=>!opts.signal.aborted&&state.user===owner&&owner.id===expectedUid
- const canShowErr=()=>seq===uploadModuleSeq&&canRead()&&(fromDrop||!opts.blocked())
+ const canShowErr=()=>{
+  if(seq!==uploadModuleSeq||!canRead())return false
+  if(fromDrop||!opts.blocked())return true
+  opts.onBlocked?.()
+  return false
+ }
  document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
  void lazyChunk(()=>import('./upload')).then(m=>{
   if(!canRead())return
   if(opts.blocked()){
    if(fromDrop)toast(t('无法确认原目标文件夹仍可上传，本次未上传。请确认位置和权限后重新拖入。|Could not confirm upload access to the original folder. Nothing was uploaded. Check the destination and permissions, then drop the items again.|元のフォルダにアップロードできるか確認できなかったため中止しました。保存先と権限を確認し、もう一度ドロップしてください。'),true)
+   else if(seq===uploadModuleSeq)opts.onBlocked?.()
    return
   }
   if(Array.isArray(batch))m.enqueue(parent,batch,'',true,targetLabel)
@@ -3369,6 +3379,19 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const isUnavailFile=(y:Entry)=>!trash&&y.kind==='file'&&y.unavailable===true
  const clearDetails=()=>{abortDetailFetch();pendingPaneRetry=null;detailMismatchRetryKey='';detailCache.clear()}
  const isReadOnlyDir=()=>home&&currentFolder?.permission==='read'
+ const folderWriteBlocked=()=>home&&!!parent&&(!currentFolder||currentFolder.id!==parent||!currentFolder.ownerId||!['owner','write'].includes(currentFolder.permission))
+ const folderWriteHint=()=>currentFolder?.id===parent&&isReadOnlyDir()?readOnlyDirText:'暂时无法确认此文件夹的写入权限。请在文件列表加载成功后重试。|Write access to this folder could not be confirmed. Try again once the file list has loaded.|このフォルダへの書き込み権限を確認できません。ファイル一覧の読み込みが完了してから、もう一度お試しください。'
+ const folderUid=state.user?.id
+ const sameFolderView=()=>!isViewStale()&&activeParent===parent&&!!folderUid&&state.user?.id===folderUid
+ let readOnlyNotice=0
+ const folderUploadGuard=()=>{
+  const owner=state.user,notice=readOnlyNotice
+  const current=()=>sameFolderView()&&state.user===owner
+  return {signal,blocked:()=>!current()||folderWriteBlocked(),onBlocked:()=>{
+   // A permission change may already have been announced while the module loaded.
+   if(current()&&(!isReadOnlyDir()||notice===readOnlyNotice))toast(t(folderWriteHint()),true)
+  }}
+ }
  const isSharedEntry=(y:Entry)=>Boolean((y.permission&&y.permission!=='owner')||y.shareRootId)
  const isSharedRoot=(y:Entry)=>Boolean(isSharedEntry(y)&&((y.shareRootId&&y.id===y.shareRootId)||(page==='shared'&&Boolean(y.shareId))))
  const canModify=(y:Entry)=>y.permission!=='read'&&!(y.shareRootId&&y.id===y.shareRootId)
@@ -3456,7 +3479,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   const parts=target.name?[...rel,target.name]:rel
   return parts.length?rootTxt+' / '+parts.join(' / '):rootTxt
  }
- const emitFolderState=()=>window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:!isReadOnlyDir(),parentId:home?parent:'',targetLabel:home?currentUploadTargetLabel():'',sharedTarget:Boolean(home&&currentFolder?.shareRootId)}}))
+ const emitFolderState=()=>window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:!folderWriteBlocked(),parentId:home?parent:'',targetLabel:home?currentUploadTargetLabel():'',sharedTarget:Boolean(home&&currentFolder?.shareRootId)}}))
  signal.addEventListener('abort',()=>window.dispatchEvent(new CustomEvent('drivefolderstate',{detail:{writable:true,parentId:'',targetLabel:'',sharedTarget:false}})))
  const table=h('div','table'),pagerBar=h('div','row listPager'),tools=row(),status=h('div','status'),filter=input('filter','search'),crumb=row(),toolbar=row()
  pagerBar.hidden=true
@@ -6037,8 +6060,8 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
        ?hint('30 天内上传、修改或打开的文件会显示在这里。|Files uploaded, modified, or opened in the last 30 days appear here.|過去 30 日間にアップロード・変更・閲覧したファイルがここに表示されます。')
        :null))
     const emptyNewBtn:HTMLButtonElement=btn(newFolder,()=>create(parent,emptyNewBtn,makeMutCtx(),currentUploadTargetLabel()),'outline')
-    const emptyUploadBtn:HTMLButtonElement=btn('上传文件|Upload files|アップロード',()=>pickFiles(parent,currentUploadTargetLabel(),{signal,blocked:isReadOnlyDir,opener:emptyUploadBtn}),'primary')
-    table.replaceChildren(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(emptyTitle),emptySub,home&&!items.length&&(isReadOnlyDir()?hint(readOnlyDirText):row(emptyUploadBtn,emptyNewBtn))))
+    const emptyUploadBtn:HTMLButtonElement=btn('上传文件|Upload files|アップロード',()=>pickFiles(parent,currentUploadTargetLabel(),{...folderUploadGuard(),opener:emptyUploadBtn}),'primary')
+    table.replaceChildren(h('div','blank stack',state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),title(emptyTitle),emptySub,home&&!items.length&&(folderWriteBlocked()?hint(folderWriteHint()):row(emptyUploadBtn,emptyNewBtn))))
    }
    return
   }
@@ -6591,7 +6614,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  if(searchScope)toolbar.append(searchScope)
  if(search)toolbar.append(type)
  if(page==='recent'){sort.hidden=true;arrow.hidden=true}
- const newFolderBtn:HTMLButtonElement|null=home?btn('＋',()=>{if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}create(parent,newFolderBtn,makeMutCtx(),currentUploadTargetLabel())},'icon',newFolder):null
+ const newFolderBtn:HTMLButtonElement|null=home?btn('＋',()=>{if(folderWriteBlocked()){toast(t(folderWriteHint()),true);return}create(parent,newFolderBtn,makeMutCtx(),currentUploadTargetLabel())},'icon',newFolder):null
+ const syncNewFolderBtn=()=>{
+  if(newFolderBtn)newFolderBtn.hidden=newFolderBtn.disabled=folderWriteBlocked()
+ }
+ syncNewFolderBtn()
  if(newFolderBtn)toolbar.append(newFolderBtn)
  const clearTrashLabel='清空回收站|Empty trash|ゴミ箱を空にする'
  const clearTrashBtn=trash&&!parent?btn(clearTrashLabel,()=>{
@@ -6686,7 +6713,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    readonlyBanner.replaceChildren()
    readonlyBanner.hidden=true
   }
-  if(newFolderBtn){newFolderBtn.hidden=isReadOnlyDir();newFolderBtn.disabled=isReadOnlyDir()}
+  syncNewFolderBtn()
   emitFolderState()
  }
  const renderBreadcrumbs=(crumbs?:Entry[],fallbackName='')=>{
@@ -6723,6 +6750,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }
   }
   if(!msg)return
+  if(nextFolder.permission==='read')readOnlyNotice++
   toast(msg,nextFolder.permission==='read')
   announce(msg)
  }
@@ -8404,9 +8432,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }})
  }
  window.addEventListener('paste',e=>{
-  if(!e.clipboardData?.files.length||document.querySelector('dialog'))return
-  if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}
-  enqueueFiles(parent,Array.from(e.clipboardData.files),currentUploadTargetLabel(),{signal,blocked:isReadOnlyDir})
+  if(!sameFolderView()||!e.clipboardData?.files.length||document.querySelector('dialog'))return
+  if(folderWriteBlocked()){toast(t(folderWriteHint()),true);return}
+  enqueueFiles(parent,Array.from(e.clipboardData.files),currentUploadTargetLabel(),folderUploadGuard())
  },{signal})
  }
  const winIme=trackIme(window,signal)
