@@ -188,7 +188,10 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  const codeEl=box.querySelector<HTMLInputElement>('input[name="code"]')
  if(codeEl?.isConnected)codeEl.focus({preventScroll:true})
  })
+ // The page can outlive its verification dialog. Only the current page may consume the result.
+ const pageGone=()=>signal?.aborted||!box.isConnected
  const finish=async(data:Data)=>{
+ if(pageGone())return
  if(data?.challengeId){
   const codeInput=input('code')
   codeInput.autocomplete='one-time-code'
@@ -197,6 +200,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
    try{
     res=await post('/login/totp',{...v,challengeId:data.challengeId})
    }catch(e){
+    if(pageGone())return
     if(e instanceof ApiError&&(e.code==='totp_challenge_invalidated'||e.code==='totp_challenge_expired'||e.status===410||e.status===404)){
      toast(message(e),true)
      state.refresh()
@@ -204,6 +208,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
     }
     throw e
    }
+   if(pageGone())return
    clearAuthFormDraft()
    await success()
    if(res?.recoveryUsed){
@@ -614,6 +619,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  }
  try{
   const r=await verified(register?'register':'reset',register?'/register':'/reset',v)
+  if(pageGone())return
   clearAuthFormDraft()
   if(register&&r?.status==='active'){
    const verQueued=Boolean(r.verificationEmailQueued)
@@ -644,6 +650,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   )
   doneHeading.focus({preventScroll:true})
  }catch(e){
+  if(pageGone())return
   if(register&&e instanceof ApiError&&e.status===409&&e.code==='terms_updated'){
    const curVer=parseTermsVersion(e.data?.currentTermsVersion)
    const subVer=parseTermsVersion(e.data?.submittedTermsVersion)??acknowledgedTermsVer
