@@ -200,10 +200,13 @@ func (c *request) pools(p []string) any {
 			if !ev.canWrite && !checkSelectedReplicas {
 				canReuseAll := false
 				if p[2] == "migrate" && ev.driver == "local" {
+					if !c.migrationRefsVisible() {
+						deny()
+					}
 					counts := c.one(`select
 						count(*) total,
 						count(*) filter(where not exists(select 1 from replicas r where r.blob=b.id and r.pool=$2)) missing
-						from blobs b where b.pool=$1`, key, target)
+						from blobs b where b.pool=$1`+wholeMigrationLive, key, target)
 					canReuseAll = counts.n("total") > 0 && counts.n("missing") == 0
 				}
 				if !canReuseAll {
