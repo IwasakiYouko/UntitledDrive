@@ -47,8 +47,8 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	d.rows("update transfers set status='failed' where pool=$1 and object='other'", dst)
 	other := d.one("select remote_name from transfers where pool=$1 and object='other'", dst).s("remote_name")
 	var stored []byte
-	var storedKey, corruptKey string
-	var readbacks, mismatches int
+	var storedKey, corruptKey, oversizedKey string
+	var readbacks, mismatches, overflows int
 	reject := true
 	remoteExec = func(got profile, op, name string, file *os.File, out io.Writer) (string, int) {
 		if got != p || name == other {
@@ -67,6 +67,16 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 		} else if op == "GET" {
 			if stored == nil || name != storedKey {
 				return "404", 22
+			}
+			if name == oversizedKey {
+				if n, err := out.Write(stored); err != nil || n != len(stored) {
+					t.Fatal("expected the exact-size prefix to fit")
+				}
+				if n, err := out.Write([]byte("!")); n != 0 || err != io.ErrShortWrite {
+					t.Fatal("extra byte was not rejected immediately")
+				}
+				overflows++
+				return "200", 23 // curl reports a failed output write.
 			}
 			if name == corruptKey {
 				mismatches++
@@ -295,6 +305,14 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	if d.one("select from transfers where pool=$1 and object='move' and status='queued' and remote_name<>$2 and not readback_mismatch", dst, corruptKey) == nil {
 		t.Fatal("retry did not isolate the failed receipt")
 	}
+	oversizedKey = d.one("select remote_name from transfers where pool=$1 and object='move'", dst).s("remote_name")
+	for range 3 {
+		push("move")
+	}
+	if overflows != 3 {
+		t.Fatal("expected three oversized readbacks")
+	}
+	retry(remoteMigrationMismatch)
 	push("move")
 	if e := preview(versions); e.n("objects") != versions-1 || e.n("writeBytes") != total-5 || e.n("reusableBytes") != 4 {
 		t.Fatalf("verified replica counted as a new upload: %v", e)

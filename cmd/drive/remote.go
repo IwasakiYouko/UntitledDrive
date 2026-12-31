@@ -279,6 +279,7 @@ type boundedWriter struct {
 
 func (b *boundedWriter) Write(v []byte) (int, error) {
 	if int64(len(v)) > b.left {
+		b.left = -1 // Keep evidence even if the transport reports only a write failure.
 		return 0, io.ErrShortWrite
 	}
 	n, e := b.w.Write(v)
@@ -465,11 +466,15 @@ func (p profile) stagingRequest(op, key string, src *os.File, dst io.Writer) boo
 	return true
 }
 
-func (p profile) stagedReadback(key string, size int64, hash string) bool {
+func (p profile) transferReadback(key string, size int64, hash string, b *boundedWriter) bool {
 	h := sha256.New()
-	b := &boundedWriter{h, size}
-	if !p.stagingRequest("GET", key, nil, b) {
-		return false
+	*b = boundedWriter{h, size}
+	if p.supportsStagingRecovery() {
+		if !p.stagingRequest("GET", key, nil, b) {
+			return false
+		}
+	} else {
+		p.transfer("GET", key, nil, b)
 	}
 	if b.left != 0 || fmt.Sprintf("%x", h.Sum(nil)) != hash {
 		fail(503, "integrity", "远端回读校验失败")
@@ -504,7 +509,7 @@ func (d *db) push() (release func()) {
 	pool, obj := t.s("pool"), t.s("object")
 	stage, token := t.s("stage"), ""
 	var route M
-	checkingObject := false
+	var checkingObject *boundedWriter
 	if stage != "" {
 		if !d.one("select pg_try_advisory_xact_lock(915277) ok").b("ok") ||
 			d.one("select from live_redirect_claims where object=$1", obj) != nil {
@@ -521,6 +526,8 @@ func (d *db) push() (release func()) {
 				return
 			}
 			_, interrupted := v.(stagingInterrupted)
+			// curl and mounted reads wrap a rejected chunk as remote and storage respectively.
+			oversize := checkingObject != nil && checkingObject.left < 0 && (pr.code == "remote" || pr.code == "storage")
 			// Cap the existing linear backoff at its third step. Keep the
 			// first failure time across network retries for the 24h alert.
 			d.rows(`update transfers set attempts=attempts+1,readback_mismatch=$5,
@@ -528,7 +535,7 @@ func (d *db) push() (release func()) {
 				retry_at=case when $3::boolean then clock_timestamp() else now() end + make_interval(secs=>30*(least(attempts,2)+1)+random()*20),
 				updated=case when $3::boolean and attempts>0 then updated else now() end
 				where pool=$1 and object=$2 and status='queued' and remote_name=$4`, pool, obj, interrupted, t.s("remote_name"),
-				checkingObject && ok && pr.code == "integrity")
+				checkingObject != nil && ok && pr.code == "integrity" || oversize)
 		}
 	}()
 	d.checkPool(pool, true)
@@ -546,7 +553,7 @@ func (d *db) push() (release func()) {
 	}
 	if recoverable {
 		marker := require(d.one("select marker from pools where id=$1", pool)).s("marker")
-		if !p.stagedReadback("drive-"+pool, int64(len(marker)), digest(marker)) {
+		if !p.transferReadback("drive-"+pool, int64(len(marker)), digest(marker), &boundedWriter{}) {
 			fail(503, "remote", "远端存储池标识不可用")
 		}
 	} else {
@@ -579,15 +586,9 @@ func (d *db) push() (release func()) {
 	}
 	// A marker mismatch or an invalid local staging file is not a bad remote object.
 	readback := func() bool {
-		checkingObject = true
-		var found bool
-		if recoverable {
-			found = p.stagedReadback(key, t.n("size"), t.s("hash"))
-		} else {
-			p.read(key, t.n("size"), t.s("hash"), io.Discard)
-			found = true
-		}
-		checkingObject = false
+		checkingObject = &boundedWriter{}
+		found := p.transferReadback(key, t.n("size"), t.s("hash"), checkingObject)
+		checkingObject = nil
 		return found
 	}
 	var writeStart time.Time
