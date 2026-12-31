@@ -509,7 +509,7 @@ function isUncertainAdminJobResponse(e:unknown):boolean{
  }
  return false
 }
-function jobActionButtons(j:Data,onUpdated:(closedEarly?:boolean,startToken?:number)=>void,opts?:{signal?:AbortSignal;isStale?:()=>boolean;onRefreshOnly?:()=>void;captureContext?:()=>number}):HTMLElement[]{
+function jobActionButtons(j:Data,onUpdated:(closedEarly?:boolean,startToken?:number,receipt?:Data)=>void,opts?:{signal?:AbortSignal;isStale?:()=>boolean;onRefreshOnly?:()=>void;captureContext?:()=>number}):HTMLElement[]{
  const out:HTMLElement[]=[]
  if(!root()||['done','cancelled'].includes(String(j.status||'')))return out
  const item='/admin/jobs/'+id(String(j.id))
@@ -593,7 +593,7 @@ function jobActionButtons(j:Data,onUpdated:(closedEarly?:boolean,startToken?:num
      const returnedStatus=isPlainObj(res)&&typeof res.status==='string'?res.status.trim():''
      const knownStatus=['done','queued','running','paused','failed','cancelled'].includes(returnedStatus)
      if(returnedStatus===expectedStatus){
-      onUpdated(closedByUser,startToken)
+      onUpdated(closedByUser,startToken,isPlainObj(res)?res:undefined)
       const msg=t(jobOpToast[op]||done)
       queueMicrotask(()=>{if(!isStale())toast(msg)})
       return
@@ -883,7 +883,7 @@ function poolJobDetailFacts(j:Data):HTMLElement{
  if(typeof j.error==='string'&&j.error.trim())addRow(labels.error,formatPoolJobError(j.error))
  return box
 }
-function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
+function poolJobProgress(j:Data,compact=false,signal?:AbortSignal,notices?:Map<string,string>){
  const kind=String(j.kind||'')
  if(kind!=='migrate'&&kind!=='replicate')return null
  const srcId=typeof j.source==='string'?j.source.trim():''
@@ -990,11 +990,17 @@ function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
     :`目标池全池提示：该目标池另有 ${otherPending} 项待传 / ${otherFailed} 项失败属于其他上传或历史任务对象（不误判本任务状态）。`
   box.append(hint(poolNotice))
  }
+ // A task can be rendered under both pools, or rebuilt for unrelated counter changes.
+ const announceOnce=(el:HTMLElement,role:'status'|'alert')=>{
+  const signature=role+':'+el.textContent
+  if(!notices||!jid||notices.get(jid)!==signature)el.setAttribute('role',role)
+  if(jid)notices?.set(jid,signature)
+ }
  const cleanupWait=poolJobCleanupWait(j)
  const eta=migrationETA(j)
  if(cleanupWait||eta){
   const notice=h('p','envNotice wrap',cleanupWait||(t(migrationTimeLabel)+'：'+eta))
-  notice.setAttribute('role','status')
+  announceOnce(notice,'status')
   box.append(notice)
  }else if(st==='queued'&&remCount===0&&remPending!==null&&remPending>0){
   box.append(hint('本地阶段已无剩余对象，正在等待目标远端写入与回读校验完成；未验证副本不计为完成，期间即便超过源副本原保留期限仍保留可读源数据。|No local objects remain; waiting for remote write and readback verification. Unverified copies never count as completed, and readable source copies remain protected even past retention expiry.|ローカル残件はありません。リモート書き込みと検証の完了待ちです（未検証コピーは完了扱いにならず、元データも保持期限経過後まで保護されます）。'))
@@ -1002,7 +1008,7 @@ function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
  if(st==='failed'){
   const capFailed=isPoolCapacityJobError(j.error)
   const errBox=h('p','error snapAlert',formatPoolJobError(j.error))
-  errBox.setAttribute('role','alert')
+  announceOnce(errBox,'alert')
   box.append(errBox)
   if(capFailed){
    box.append(hint('目标池提示：池预算同时扣除文件与副本已用、打包暂未释放空间与池级写入预占（上传及正在写入此池的跨所有者复制），实际可写容量同时受磁盘 10% 安全预留与在途未写预占限制；受保留期与小文件打包机制影响，删除或迁出文件不会立即腾出空间。请先前往「存储池」核对目标池实际可写容量与预算明细，在调高预算、扩容磁盘或待预占/保留期释放后再点击「重新排队重试」（已有完整本地保留副本的对象将由服务端复核是否可原位复用）。|Target pool note: pool budget deducts files & copies used, unreleased pack space, and pool-level write reservations (uploads and active cross-owner copies), and actual writable space is also capped by the 10% disk safety reserve and in-flight unwritten reservations. Deleting or migrating files does not free space immediately due to retention and small-file packing rules. Check the target pool’s actual writable space and budget breakdown in Storage pools before clicking Retry job (after raising budget, expanding disk, or waiting for reservations/retention to clear; intact local retained copies are re-checked on the server for in-place reuse).|移行先プールの注意：プール予算からはファイル・コピー使用量・パック内未解放容量・プール書き込み予約（アップロードおよび実行中の所有者間コピー）が差し引かれ、実際の書き込み可能容量にはディスクの 10% 安全予備と未書き込み予約の上限も適用されます。保持期間や小ファイルパックにより削除や移行では直ちに空きません。「ストレージプール」で実際の書き込み可能容量と内訳を確認し、予算引き上げ・ディスク拡張・予約や保持期限の解消後に「再試行」してください（正常なローカル保持コピーの再利用可否はサーバー側で再確認されます）。'))
@@ -1018,6 +1024,7 @@ function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
    ))
   }
  }
+ if(!cleanupWait&&!eta&&st!=='failed')notices?.delete(jid)
  if(compact&&root()){
   const poolRouteHash=location.hash
   box.append(row(...jobActionButtons(j,()=>{if(!signal?.aborted&&location.hash===poolRouteHash)state.refresh()},{signal,isStale:()=>Boolean(signal?.aborted||location.hash!==poolRouteHash||!box.isConnected)}),btn('查看后台任务|View jobs|タスク一覧',()=>goAdminJobs(),'outline')))
@@ -4576,6 +4583,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
  let pendingSilentReload=false,needsOnlineRefresh=false,offlineDuringLoad=false
  let activeCardJobId=''
  const openIds=new Set<string>()
+ const jobNotices=new Map<string,string>()
  const hasActiveJobs=()=>rows.some(r=>['queued','running','paused'].includes(String(r.status||'')))
  const markSwitchedToJob=(targetId:string)=>{
   if(!targetId)return
@@ -4615,11 +4623,17 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   renderJobs()
   if(moveFocus&&filter.isConnected&&canFocusJobs())filter.focus({preventScroll:true})
  }
+ let lastFilterNotice=''
  const renderFilterNotice=(matchedCount:number)=>{
   const wantKind=kindFilter.value
   const wantStatus=statusFilter.value
   const needle=filter.value.trim()
   const hasFilter=Boolean(wantKind||wantStatus||needle)
+  const sig=JSON.stringify([wantKind,wantStatus,needle,presetKind,matchedCount,rows.length,missingJobNotice])
+  if(sig===lastFilterNotice)return
+  lastFilterNotice=sig
+  announceSeq++
+  jobsLive.textContent=''
   if(!hasFilter&&!missingJobNotice){
    filterNotice.hidden=true
    filterNotice.replaceChildren()
@@ -4628,7 +4642,6 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   const kids:HTMLElement[]=[]
   if(missingJobNotice){
    const missEl=h('p','envNotice wrap',missingJobNotice)
-   missEl.setAttribute('role','status')
    kids.push(missEl)
   }
   if(hasFilter){
@@ -4640,7 +4653,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
     ?t('已按仪表盘所选类型筛选|Filtered by dashboard selection|ダッシュボード選択で絞り込み中')
     :t('当前筛选|Active filter|絞り込み中')
    const noteEl=h('p','muted wrap',`${prefix}（${parts.join(' · ')}）· ${t('匹配|Matched|一致')} ${matchedCount} / ${rows.length}`)
-   noteEl.setAttribute('role','status')
+   if(!missingJobNotice&&(!presetKind||announcedPreset))announceJobs(noteEl.textContent||'')
    kids.push(row(noteEl,btn('清除筛选|Clear filters|絞り込みを解除',()=>clearJobsFilters(true),'outline')))
   }
   filterNotice.hidden=false
@@ -4685,6 +4698,32 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   if(filter.isConnected)filter.focus({preventScroll:true})
  }
  signal?.addEventListener('abort',()=>{reqSeq++;announceSeq++;focusWaitSeq++;reqCtrl?.abort();reqCtrl=null},{once:true})
+ const refreshAfterAction=(job:Data,restoreFocus:boolean,receipt?:Data)=>{
+  if(isViewStale()||!box.isConnected)return
+  if(restoreFocus)pendingJobFocus={id:String(job.id),role:'summary'}
+  if(job.kind==='migrate'){
+   // An in-flight list read may predate the action, even after the dialog closed.
+   reqCtrl?.abort()
+   pendingSilentReload=false
+   const i=rows.findIndex(x=>x.id===job.id)
+   const current=rows[i]
+   if(current&&receipt&&job.id&&receipt.id===job.id&&receipt.kind===job.kind&&
+      receipt.source===job.source&&receipt.target===job.target&&
+      current.source===job.source&&current.target===job.target&&
+      current.kind===job.kind&&!['done','cancelled'].includes(current.status)&&
+      ((current.status===job.status&&current.updated===job.updated)||
+       Date.parse(receipt.updated)>Date.parse(current.updated))){
+    // Use the entire confirmed snapshot. A failed follow-up GET must not retain an old ETA.
+    rows[i]=receipt
+    if(receipt.status!==current.status)jobNotices.delete(String(job.id))
+    renderJobs()
+   }
+  }else if(!restoreFocus&&reqCtrl){
+   pendingSilentReload=true
+   return
+  }
+  void reloadJobs(false)
+ }
  const renderJobs=()=>{
   const activeEl=document.activeElement instanceof HTMLElement?document.activeElement:null
   const activeCard=activeEl&&table.contains(activeEl)?activeEl.closest<HTMLElement>('[data-job-id]'):null
@@ -4723,7 +4762,6 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
       ?t('当前筛选条件下没有匹配的后台任务（列表共 %n 条其他任务）；请调整或清除筛选查看全部。|No background jobs match the current filters (%n other job(s) exist). Adjust or clear filters to view all.|現在の絞り込み条件に一致するタスクはありません（他に %n 件のタスクあり）。絞り込みを変更または解除してください。').replace('%n',String(rows.length))
       :t('当前筛选条件下没有匹配的后台任务（后台任务列表暂无记录）。|No background jobs match the current filters (no jobs recorded).|現在の絞り込み条件に一致するタスクはありません（タスク履歴なし）。'))
     const msgEl=h('p','envNotice wrap',emptyMsg)
-    msgEl.setAttribute('role','status')
     table.replaceChildren(card(msgEl,row(btn('清除筛选并查看全部|Clear filters & view all|絞り込みを解除して全件表示',()=>clearJobsFilters(true),'outline'))))
    }else{
     table.replaceChildren(hint(empty))
@@ -4737,26 +4775,13 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    if(reused&&reused.dataset.jobSig===sig)return reused
    const bar=row()
    if(root()&&!['done','cancelled'].includes(String(r.status||''))){
-    bar.append(...jobActionButtons(r,(closedEarly?:boolean,startToken?:number)=>{
-     if(isViewStale()||!box.isConnected)return
-     const stayedOnJob=!closedEarly&&(startToken===undefined||startToken===userSwitchGen)
-     if(stayedOnJob){
-      pendingJobFocus={id:jid,role:'summary'}
-      void reloadJobs(false)
-     }else if(reqCtrl){
-      pendingSilentReload=true
-     }else{
-      void reloadJobs(false)
-     }
+    bar.append(...jobActionButtons(r,(closedEarly,startToken,receipt)=>{
+     refreshAfterAction(r,!closedEarly&&(startToken===undefined||startToken===userSwitchGen),receipt)
     },{
      signal,
      isStale:()=>isViewStale()||!box.isConnected,
      captureContext:()=>{activeCardJobId=jid;return userSwitchGen},
-     onRefreshOnly:()=>{
-      if(isViewStale()||!box.isConnected)return
-      if(reqCtrl)pendingSilentReload=true
-      else void reloadJobs(false)
-     }
+     onRefreshOnly:()=>refreshAfterAction(r,false)
     }))
    }
    const more=h('details')
@@ -4765,13 +4790,16 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    more.append(summary,(r.kind==='migrate'||r.kind==='replicate')?poolJobDetailFacts(r):facts(r))
    more.open=openIds.has(jid)
    more.addEventListener('toggle',()=>{
-    if(more.open){openIds.add(jid);markSwitchedToJob(jid)}
-    else openIds.delete(jid)
+    if(!more.isConnected)return
+    if(more.open){
+     if(!openIds.has(jid))markSwitchedToJob(jid)
+     openIds.add(jid)
+    }else openIds.delete(jid)
    })
    more.addEventListener('keydown',e=>{
     if(e.key==='Escape'&&more.open){e.preventDefault();e.stopPropagation();more.open=false;summary.focus({preventScroll:true})}
    })
-   const jobBlock=r.kind==='transcode'?transcodeJobProgress(r):r.kind==='probe'?probeJobProgress(r):r.kind==='copy'?copyJobProgress(r):poolJobProgress(r,false,signal)
+   const jobBlock=r.kind==='transcode'?transcodeJobProgress(r):r.kind==='probe'?probeJobProgress(r):r.kind==='copy'?copyJobProgress(r):poolJobProgress(r,false,signal,jobNotices)
    const cardEl=card(
     jobBlock?null:row(h('strong','wrap',String(statusName(String(r.kind||''))||r.id)),hint(statusName(r.status||date(r.createdAt||r.created)))),
     jobBlock,
@@ -4814,13 +4842,16 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
     throw Error(t('后台任务列表返回格式异常，请稍后重试。|Invalid background jobs response. Please retry.|バックグラウンドタスク一覧の応答形式が不正です。再試行してください。'))
    }
    needsOnlineRefresh=false
+   const previousStates=new Map(rows.map(r=>[String(r.id),r.status]))
    rows=res.items as Data[]
    for(const r of rows){
+    if(previousStates.get(String(r.id))!==r.status)jobNotices.delete(String(r.id))
     const rk=String(r.kind||'')
     if(rk&&!Array.from(kindFilter.options).some(o=>o.value===rk))kindFilter.add(new Option(statusName(rk),rk))
    }
    const liveIds=new Set(rows.map(r=>String(r.id||'')))
    for(const oid of Array.from(openIds))if(!liveIds.has(oid))openIds.delete(oid)
+   for(const jid of jobNotices.keys())if(!liveIds.has(jid))jobNotices.delete(jid)
    if(!loadedOnce){
     loadedOnce=true
     box.replaceChildren(jobsLive,filterBar,filterNotice,table)
@@ -4842,7 +4873,6 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
      ?`${t('后台任务已刷新|Background jobs refreshed|バックグラウンドタスクを更新しました')}（${rows.length} ${t('条|items|件')}）`
      :t('后台任务已刷新，暂无任务|Background jobs refreshed; no jobs|バックグラウンドタスクを更新しました（項目なし）')
     toast(msg)
-    announceJobs(msg)
    }
   }catch(e){
    if(isViewStale()||ctrl.signal.aborted||mySeq!==reqSeq)return
@@ -4857,7 +4887,6 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    }else if(manual){
     const errMsg=t('刷新任务失败：|Failed to refresh jobs: |タスクの更新に失敗しました：')+message(e)
     toast(errMsg,true)
-    announceJobs(errMsg)
    }
   }finally{
    if(reqCtrl===ctrl){
@@ -5087,7 +5116,7 @@ function records(key:string,signal?:AbortSignal){
   },'outline'))
  }
  if(key==='jobs'&&root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>openTransfers('',{signal})))
- void load(box,async()=>{
+ const loadRecords=()=>load(box,async()=>{
  let payload:Data|null=null
  let poolJobs:Data[]=[]
  let poolJobsFailed=false
@@ -5119,6 +5148,7 @@ function records(key:string,signal?:AbortSignal){
   const available=new Set(rows.filter(p=>poolEffectiveStatus(p)==='active').map(p=>p.id))
   for(const j of poolJobs)if(j.kind==='migrate'&&!available.has(j.target))delete j.estimatedSeconds
  }
+ const jobNotices=new Map<string,string>()
  const activePoolJobs=poolJobs.filter(j=>(j.kind==='migrate'||j.kind==='replicate')&&!['done','cancelled'].includes(String(j.status||'')))
  const table=div(),filter=input('q','search')
  const poolLocateNotice=div()
@@ -5986,7 +6016,7 @@ function records(key:string,signal?:AbortSignal){
   return el
  })():null
  const rowPoolId=key==='pools'&&typeof r.id==='string'?r.id.trim():''
- const relatedJobs=rowPoolId?activePoolJobs.filter(j=>(typeof j.source==='string'&&j.source===rowPoolId)||(typeof j.target==='string'&&j.target===rowPoolId)).map(j=>poolJobProgress(j,true,signal)):[]
+ const relatedJobs=rowPoolId?activePoolJobs.filter(j=>(typeof j.source==='string'&&j.source===rowPoolId)||(typeof j.target==='string'&&j.target===rowPoolId)).map(j=>poolJobProgress(j,true,signal,jobNotices)):[]
  const poolRetireEl=key==='pools'&&r.retire&&typeof r.retire==='object'?retireReadinessBox(r,r.retire as Data,false,undefined,undefined,signal):null
  const jobBlock=key==='jobs'?(r.kind==='transcode'?transcodeJobProgress(r):r.kind==='probe'?probeJobProgress(r):r.kind==='copy'?copyJobProgress(r):poolJobProgress(r,false,signal)):null
  const linkHead=key==='links'?(()=>{
@@ -6099,7 +6129,7 @@ function records(key:string,signal?:AbortSignal){
    const target=clearBtn||poolRefreshBtn||filter
    if(target?.isConnected)target.focus({preventScroll:true})
   }
-  queueMicrotask(restorePoolFocus)
+  requestAnimationFrame(restorePoolFocus)
  }
  }
  filter.oninput=()=>{if(!filterIme.guard()){if(key==='pools'){poolLocateNotice.hidden=true;poolLocateNotice.replaceChildren()}render()}}
@@ -6119,6 +6149,9 @@ function records(key:string,signal?:AbortSignal){
  const badPoolsNotice=key==='pools'&&badPoolRowsCount>0?badPoolsNoticeEl():null
  return [poolSummaryEl,badPoolsNotice,poolJobsNotice,key==='links'&&payload?.trafficSummary?linkTrafficCard(payload.trafficSummary):null,filterCtrl,key==='pools'?poolLocateNotice:null,table]
  },signal)
+ // load() skips disconnected containers. A6 is attached by lazyMount after admin() returns.
+ if(key==='pools')requestAnimationFrame(()=>{if(!signal?.aborted&&box.isConnected)void loadRecords()})
+ else void loadRecords()
  return div(ops,box)
 }
 const settingSectionNames:Data={auth:adminPages.auth,storage:adminPages.storage,links:adminPages.links,media:adminPages.media,backup:'灾备|Recovery|災害復旧',site:adminPages.site,performance:adminPages.performance,providers:adminPages.providers,smtp:adminPages.smtp,access:adminPages.access,captcha:adminPages.captcha,audit:adminPages.audit}
