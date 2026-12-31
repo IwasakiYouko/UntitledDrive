@@ -781,6 +781,7 @@ export function mount(root:HTMLElement){
  text.tabIndex=-1
  text.setAttribute('role','region')
  const legalDoc=page==='terms'||page==='privacy'
+ const useReadingLanguage=legalDoc||page==='about'
  let userPickedReadLang=false
  let readLang:PageLang=pendingPageReadLang&&pendingPageReadLang.page===page?pendingPageReadLang.lang:normalizeLangCode(lang())
  if(pendingPageReadLang&&pendingPageReadLang.page===page)userPickedReadLang=true
@@ -828,7 +829,7 @@ export function mount(root:HTMLElement){
   const parts=s.split('|')
   return parts.length===3?parts[l==='en'?1:l==='ja'?2:0]:s
  }
- const readingLabel=(s:string)=>legalDoc?pickPageLang(readLang,s):t(s)
+ const readingLabel=(s:string)=>useReadingLanguage?pickPageLang(readLang,s):t(s)
  const loading=h('div','loading')
  const renderAboutChunkFallback=(execErr=false)=>{
   const L=(s:string)=>pickPageLang(readLang,s)
@@ -948,7 +949,7 @@ export function mount(root:HTMLElement){
  const backLink=btn('',()=>go(resolveBack().target),'outline')
  const footerWrap=div()
  const syncReading=()=>{
-  if(legalDoc)text.lang=readLangBar.lang=backLink.lang=readLang==='zh'?'zh-CN':readLang
+  if(useReadingLanguage)text.lang=readLangBar.lang=backLink.lang=readLang==='zh'?'zh-CN':readLang
   const label=readingLabel(pages[page]||page)
   text.setAttribute('aria-label',label)
   document.title=`${label} · ${brand()}`
@@ -1035,7 +1036,7 @@ export function mount(root:HTMLElement){
    }catch(e){
     if(signal.aborted||ctrl.signal.aborted||mySeq!==loadSeq||!text.isConnected||(e instanceof DOMException&&e.name==='AbortError'))return
     retrying=false
-    retryErr=fromRetry?(legalDoc&&(e instanceof ApiError||e instanceof TypeError)?e:message(e)):''
+    retryErr=fromRetry?(useReadingLanguage&&(e instanceof ApiError||e instanceof TypeError)?e:message(e)):''
     pageData={slug:page,published:false,operatorConfigured:false};unavailable=true
     renderLoaded(true,true)
     if(fromRetry&&canFocusIn(text)){
