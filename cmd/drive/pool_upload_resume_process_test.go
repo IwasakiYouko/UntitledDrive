@@ -98,9 +98,12 @@ func TestNonDefaultPoolCrossProcessResume(t *testing.T) {
 	}
 
 	run(endpoint) // Wait for the first process to exit before inspecting its checkpoint.
-	u := d.one("select id,pool,pos from uploads where uid=$1", uid)
-	if u == nil || u.s("pool") != pool || u.n("pos") != split || d.user(uid).n("used") != before {
+	u := d.one("select id,pool,pos,size from uploads where uid=$1 and owner=$1 and expires>now() and deadline>now()", uid)
+	if u == nil || u.s("pool") != pool || u.n("pos") != split || u.n("size") != int64(len(data)) || d.user(uid).n("used") != before {
 		t.Fatalf("unexpected checkpoint: %v", u)
+	}
+	if reserved := d.reservedQuota(uid); reserved != int64(len(data)) {
+		t.Fatalf("reserved before resume: got %d, want %d", reserved, len(data))
 	}
 	blob := u.s("id")
 	path := pool + "/" + blob
