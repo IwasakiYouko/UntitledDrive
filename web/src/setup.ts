@@ -594,6 +594,7 @@ export function setup(token:string,signal?:AbortSignal){
  let reconcileAutoAttemptedFor:SetupOutcome|null=null
  let reconcileSettingsErr=''
  let reconcileBackupErr=''
+ let lastBackupAlert=''
  let envCheckSeq=0
  let announceSeq=0
  let setupErrSeq=0
@@ -992,9 +993,14 @@ export function setup(token:string,signal?:AbortSignal){
   const recheckBackupBtn=showBackupError&&state.user?.role==='superadmin'
    ?makeRecheckBtn('recheck-backup','重新核对备份状态|Re-check backup status|バックアップ状態を再確認')
    :null
+  // Rebuilding the panel should only announce a new or changed backup warning.
+  const backupAlert=!out.backupEnabled?'disabled'
+   :!out.backupReadySnapshot&&out.firstBackupError?JSON.stringify([out.backupSnapshotId,out.firstBackupError]):''
+  const announceBackup=!reconciling&&backupAlert!==lastBackupAlert
+  if(!reconciling)lastBackupAlert=backupAlert
   if(!out.backupEnabled){
    const risk=h('p','error snapAlert wrap',t('! 灾备备份当前未开启：误删或数据库损坏可能无法恢复。管理后台仪表盘（A1）与「存储与灾备」（A6）将持续显示风险提示，配置独立备份目录后可随时开启。|! Scheduled backups are currently off: accidental deletion or database loss may be unrecoverable. Both Dashboard (A1) and Storage and recovery (A6) will keep showing a risk warning until enabled.|! 定期バックアップは現在無効です。誤削除や障害時に復旧できない可能性があります。管理画面のダッシュボード（A1）と「ストレージと復旧」（A6）で引き続き警告が表示されます。'))
-   risk.role='alert'
+   if(announceBackup)risk.role='alert'
    kids.push(card(risk,tagAct(navBtn('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline'),'open-storage')))
   }else if(out.backupReadySnapshot){
    kids.push(card(
@@ -1005,7 +1011,7 @@ export function setup(token:string,signal?:AbortSignal){
    ))
   }else if(out.firstBackupError){
    const errNote=h('p','error snapAlert wrap',t('! 定期备份计划已保存生效，但首份快照未能加入队列或执行失败：|! Backup schedule was saved, but queueing or running the first snapshot failed: |! 定期バックアップ設定は保存されましたが、初回スナップショットのキュー投入または実行に失敗しました：')+out.firstBackupError)
-   errNote.role='alert'
+   if(announceBackup)errNote.role='alert'
    const retryFirst=tagAct(btn('重试排队首份备份|Retry queueing first backup|初回バックアップを再投入',async()=>{
     stopReconcile()
     const q=await queueFirstBackupIfNone()
