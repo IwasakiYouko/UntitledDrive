@@ -1817,6 +1817,12 @@ func looksLikeMPEGTS(r io.ReadSeeker) bool {
 	}
 	return false
 }
+
+// Keep playback hints aligned with the original bytes served in automatic mode.
+func directMediaPreview(ext string) bool {
+	return ext != ".mkv" && ext != ".avi" && ext != ".m4v" && ext != ".aac" && ext != ".ts"
+}
+
 func (c *request) converted(f M, src blobReader, op string) (bool, any) {
 	ext := strings.ToLower(path.Ext(f.s("name")))
 	if op == "download" || op == "archive" {
@@ -1861,7 +1867,7 @@ func (c *request) converted(f M, src blobReader, op string) (bool, any) {
 		c.derived(f, src, "cover", ".jpg", "image/jpeg", cfg)
 		return true, nil
 	}
-	if op == "preview" && c.q("mode") == "" && ext != ".mkv" && ext != ".avi" && ext != ".m4v" && ext != ".aac" && ext != ".ts" {
+	if op == "preview" && c.q("mode") == "" && directMediaPreview(ext) {
 		return false, nil
 	}
 	mode := c.q("mode")

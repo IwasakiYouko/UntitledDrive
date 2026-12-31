@@ -34,6 +34,14 @@ func (c *request) playback(f M, op string) (bool, any) {
 		resp := M{"url": strings.TrimSuffix(c.r.URL.Path, "/playback") + "/preview?" + q.Encode(), "expiresAt": until.UTC()}
 		if ver := f.s("versionId"); ver != "" {
 			resp["versionId"] = ver
+			// Only report the codec of this exact version when the player receives the original.
+			ext := strings.ToLower(filepath.Ext(f.s("name")))
+			if mode == "" && videoExt.MatchString(ext) && directMediaPreview(ext) {
+				if c.one(`select version_id from media_metadata where version_id=$1 and file_id=$2 and blob_id=$3
+					and lower(video_codec) in ('hevc','h265')`, ver, f.s("id"), f.s("blob")) != nil {
+					resp["directVideoCodec"] = "hevc"
+				}
+			}
 		}
 		return true, resp
 	}

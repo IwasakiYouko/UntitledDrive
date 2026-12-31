@@ -1779,12 +1779,15 @@ function clearSavedResume(key:string){
  }catch{}
 }
 
-function browserCanDecodeHEVC(el:HTMLMediaElement):boolean{
+function browserCanDecodeHEVC(el:HTMLMediaElement):boolean|undefined{
  const probes=['video/mp4; codecs="hvc1.1.6.L93.B0"','video/mp4; codecs="hev1.1.6.L93.B0"']
- if(typeof MediaSource!=='undefined'&&typeof MediaSource.isTypeSupported==='function'){
-  if(probes.some(p=>MediaSource.isTypeSupported(p)))return true
- }
- return probes.some(p=>Boolean(el.canPlayType(p)))
+ try{
+  if(typeof MediaSource!=='undefined'&&typeof MediaSource.isTypeSupported==='function'&&probes.some(p=>MediaSource.isTypeSupported(p)))return true
+  const support=probes.map(p=>el.canPlayType(p))
+  if(support.some(s=>s==='probably'||s==='maybe'))return true
+  if(support.every(s=>s===''))return false
+ }catch{/* An unavailable capability check must not block playback. */}
+ return undefined
 }
 
 function isAuthLoss(e:unknown){
@@ -2456,7 +2459,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   void start(0,notice)
  }
 
- const renderFailure=(reason:string,failedMode:string,restart:()=>void,preferredModes?:string[],allowRetry=true,suppressMiniToast=false)=>{
+ const renderFailure=(reason:string,failedMode:string,restart:()=>void,preferredModes?:string[],allowRetry:boolean|string=true,suppressMiniToast=false)=>{
   const actions:HTMLElement[]=[]
   const candidates=(preferredModes||Object.keys(modeLabels).filter(m=>m!==''&&m!==failedMode)).filter(m=>m!==failedMode&&Object.hasOwn(modeLabels,m))
   const seen=new Set<string>()
@@ -2465,7 +2468,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    seen.add(m)
    actions.push(btn(modeLabels[m],()=>{focusAfterStatusAction=true;switchToMode(m)},'outline'))
   }
-  if(allowRetry)actions.push(btn(retry,()=>{focusAfterStatusAction=true;restart()},'outline'))
+  if(allowRetry)actions.push(btn(typeof allowRetry==='string'?allowRetry:retry,()=>{focusAfterStatusAction=true;restart()},'outline'))
   if(!opts?.previewOnly&&opts?.onDownload)actions.push(btn('下载查看|Download|ダウンロード',opts.onDownload,'outline'))
   const reasonP=h('p','wrap',reason)
   reasonP.setAttribute('role','alert')
@@ -2495,8 +2498,31 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    url:stream.href.slice(location.origin.length),
    expires:now+effective,
    renewAt:now+Math.max(10000,effective-lead),
+   directHEVC:ticket.directVideoCodec==='hevc',
    versionId:typeof ticket.versionId==='string'?ticket.versionId:''
   }
+ }
+
+ type PlaybackTicket=Awaited<ReturnType<typeof fetchTicket>>
+ const videoClosed=()=>kind==='video'&&(!player.isConnected||Boolean(dialog&&!dialog.open))
+ const hevcHint=()=>t(opts?.previewOnly||!opts?.onDownload
+  ?'浏览器可能无法直接播放此 HEVC 视频。可尝试完整转码（需管理员开启）或仅播放音频。|Your browser may not play this HEVC video directly. Try full transcoding if enabled, or play audio only.|このブラウザでは HEVC 動画を直接再生できない場合があります。再エンコード（管理者による有効化が必要）または音声のみの再生をお試しください。'
+  :'浏览器可能无法直接播放此 HEVC 视频。可尝试完整转码（需管理员开启）或下载后用本地播放器观看。|Your browser may not play this HEVC video directly. Try full transcoding if enabled, or download it to play locally.|このブラウザでは HEVC 動画を直接再生できない場合があります。再エンコード（管理者による有効化が必要）を試すか、ダウンロードして端末で再生してください。')
+ const offerHEVCOptions=(ticket:PlaybackTicket)=>{
+  if(kind!=='video'||modes.value!==''||!ticket.versionId||!ticket.directHEVC)return false
+  if(browserCanDecodeHEVC(player)!==false)return false
+  abortPending()
+  const seq=++sequence
+  currentUrl='';expires=0;nextRenewAt=0
+  player.onerror=null;player.onloadedmetadata=null;player.onloadeddata=null
+  pauseInternally()
+  player.removeAttribute('src')
+  player.load()
+  renderFailure(hevcHint(),'',()=>{
+   if(disposed||revoked||sequence!==seq||modes.value!==''||videoClosed())return
+   void start(0,undefined,ticket)
+  },['transcode','audio'],'仍尝试直接播放|Try direct playback anyway|直接再生を試す')
+  return true
  }
 
  const scheduleRenew=()=>{
@@ -2561,14 +2587,14 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   const ctrl=runCtrl
   const expectedUrl=currentUrl
   player.onerror=async()=>{
-   if(disposed||revoked||version!==sequence||!expectedUrl||currentUrl!==expectedUrl||!matchesExpectedSrc(expectedUrl))return
+   if(disposed||revoked||version!==sequence||!expectedUrl||currentUrl!==expectedUrl||!matchesExpectedSrc(expectedUrl)||videoClosed())return
    clearAuthTimer()
    errCtrl?.abort()
    const ec=new AbortController()
    errCtrl=ec
    const onRunAbort=()=>ec.abort()
    ctrl?.signal.addEventListener('abort',onRunAbort,{once:true})
-   const stale=()=>disposed||revoked||version!==sequence||currentUrl!==expectedUrl||errCtrl!==ec||ec.signal.aborted||Boolean(ctrl?.signal.aborted)
+   const stale=()=>disposed||revoked||version!==sequence||currentUrl!==expectedUrl||errCtrl!==ec||ec.signal.aborted||Boolean(ctrl?.signal.aborted)||videoClosed()
    let reason=t(!nativeHLS&&kind==='video'
     ?'当前浏览器不支持原生 HLS，且此模式无法播放；请切换下方 MP4 转封装 / 转换音轨 / 完整转码或仅音频模式。|Native HLS is not supported in this browser and this playback mode failed. Switch to MP4 remux, audio-track conversion, transcode, or audio-only below.|このブラウザはネイティブ HLS 非対応のため、別のモード（MP4 再多重化・音声変換・再エンコード・音声のみ）へ切り替えてください。'
     :'此浏览器无法播放，请切换转换方式。|Choose another playback mode.|再生方式を変更してください。')
@@ -2709,7 +2735,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
        const streams=Array.isArray(info.streams)?info.streams:[]
        const vid=(streams.find(s=>s.codec_type==='video')?.codec_name||'').toLowerCase()
        const aud=(streams.find(s=>s.codec_type==='audio')?.codec_name||'').toLowerCase()
-       if((vid==='hevc'||vid==='h265')&&!browserCanDecodeHEVC(player)){
+       if((vid==='hevc'||vid==='h265')&&browserCanDecodeHEVC(player)===false){
         reason=t('当前浏览器不支持直接解码 HEVC（H.265）视频，需要完整转码或下载查看。|This browser cannot decode HEVC (H.265) directly. Use Transcode or download the file.|このブラウザは HEVC（H.265）を直接再生できません。再エンコードするかダウンロードしてください。')
         preferred=['transcode','audio']
         allowRetry=false
@@ -2764,13 +2790,14 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   }
   try{
    const next=await fetchTicket(activeMode,ctrl.signal)
-   if(disposed||revoked||startSeq!==sequence||renewCtrl!==ctrl||ctrl.signal.aborted||modes.value!==activeMode)return
+   if(disposed||revoked||startSeq!==sequence||renewCtrl!==ctrl||ctrl.signal.aborted||modes.value!==activeMode||videoClosed())return
    if(!hasPendingPrompt()&&isCurrentMetaReady()&&pendingRestoreTime<=0&&!isPendingInternalResumeSeek()&&Number.isFinite(player.currentTime)&&player.currentTime>0){
     const dur=knownDuration(player)
     if(player.ended||(dur>0&&player.currentTime>=dur))resumeTime=0
     else resumeTime=player.currentTime
    }
    const verSwapped=syncObservedVersion(next.versionId,true)
+   if(verSwapped&&offerHEVCOptions(next))return
    const rate=player.playbackRate
    const shouldPlay=fromResume||resumeAfterRenew||(!player.paused&&!player.ended)
    wantPlaying=shouldPlay
@@ -2822,7 +2849,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    if(shouldPlay)void player.play().catch(()=>{})
    else scheduleRenew()
   }catch(e){
-   if(disposed||startSeq!==sequence||renewCtrl!==ctrl||ctrl.signal.aborted)return
+   if(disposed||startSeq!==sequence||renewCtrl!==ctrl||ctrl.signal.aborted||videoClosed())return
    if(isAuthLoss(e)){stopOnAuthLoss(e);return}
    renewFailures++
    const now=Date.now()
@@ -3650,7 +3677,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
 
  dialog?.addEventListener('close',onDialogClose)
 
- async function start(attempt=0,notice?:string){
+ async function start(attempt=0,notice?:string,directAttempt?:PlaybackTicket){
   if(disposed)return
   if(!hasPendingPrompt()&&isCurrentMetaReady()&&pendingRestoreTime<=0&&!isPendingInternalResumeSeek()&&Number.isFinite(player.currentTime)&&player.currentTime>0){
    const dur=knownDuration(player)
@@ -3674,10 +3701,12 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
   const restart=()=>void start()
   try{
    starting=true
-   const ticket=await fetchTicket(mode,ctrl.signal)
-   if(disposed||revoked||version!==sequence||runCtrl!==ctrl||ctrl.signal.aborted)return
+   // A user can try the same original without fetching a second ticket or disabling future checks.
+   const ticket=directAttempt&&Date.now()<directAttempt.renewAt?directAttempt:await fetchTicket(mode,ctrl.signal)
+   if(disposed||revoked||version!==sequence||runCtrl!==ctrl||ctrl.signal.aborted||mode!==modes.value||videoClosed())return
    starting=false
    syncObservedVersion(ticket.versionId,false)
+   if(ticket.versionId!==directAttempt?.versionId&&offerHEVCOptions(ticket))return
    expires=ticket.expires
    nextRenewAt=ticket.renewAt
    currentUrl=ticket.url
@@ -3716,7 +3745,7 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
    void player.play().catch(()=>{})
   }catch(e){
    if(runCtrl===ctrl)starting=false
-   if(disposed||version!==sequence||runCtrl!==ctrl||ctrl.signal.aborted)return
+   if(disposed||version!==sequence||runCtrl!==ctrl||ctrl.signal.aborted||videoClosed())return
    if(isAuthLoss(e)){stopOnAuthLoss(e);return}
    const handledUnavail=!isPublic&&isStorageUnavailableErr(e)&&opts?.onTrackUnavailable?.({reason:message(e),permanent:false})===true
    renderFailure(message(e),mode,restart,undefined,true,handledUnavail)

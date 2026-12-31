@@ -9459,6 +9459,9 @@ func TestPlaybackTicketVersionIdAndPublicVersionIsolation(t *testing.T) {
 	folderLink := decodeJSON(t, callDrive("POST", "/api/v1/links", cookie, strings.NewReader(fmt.Sprintf(`{"fileId":%q}`, folderID)), jsonHdr))
 	fileTok, folderTok := fileLink.s("token"), folderLink.s("token")
 
+	// Simulate completed HEVC metadata only for v1. Neither the name nor the file ID identifies a codec.
+	d.rows("insert into media_metadata(version_id,file_id,blob_id,video_codec) select id,file,blob,'hevc' from versions where id=$1", v1ID)
+
 	// 1. Both logged-in playback and public file/folder listings & playback expose v1 versionId.
 	pb1 := decodeJSON(t, callDrive("GET", "/api/v1/files/"+fileID+"/playback", cookie, nil, nil))
 	if pb1.s("versionId") != v1ID {
@@ -9482,6 +9485,14 @@ func TestPlaybackTicketVersionIdAndPublicVersionIsolation(t *testing.T) {
 		t.Fatalf("public playback v1 versionId=%q want %q", pubPB1.s("versionId"), v1ID)
 	}
 	pubPlayURL1 := pubPB1.s("url")
+	folderPB := decodeJSON(t, callDrive("GET", "/api/v1/public/"+folderTok+"/playback?fileId="+url.QueryEscape(fileID), "", nil, nil))
+	if pb1.s("directVideoCodec") != "hevc" || pubPB1.s("directVideoCodec") != "hevc" || folderPB.s("directVideoCodec") != "hevc" {
+		t.Fatal("expected HEVC hint for the same direct version in private and public playback")
+	}
+	converted := decodeJSON(t, callDrive("GET", "/api/v1/files/"+fileID+"/playback?mode=transcode", cookie, nil, nil))
+	if converted.s("versionId") != v1ID || converted["directVideoCodec"] != nil {
+		t.Fatal("converted playback must not advertise the source codec")
+	}
 
 	// 2. Replace same file with a shorter v2: old v1 tickets fail with 403 ticket_expired,
 	// current playback & public listings advance to v2, while pinned historical ?versionId=v1 stays on v1.
@@ -9528,6 +9539,9 @@ func TestPlaybackTicketVersionIdAndPublicVersionIsolation(t *testing.T) {
 		t.Fatalf("public folder item v2 versionId mismatch: %v", pubFolder2["items"])
 	}
 	pubPB2 := decodeJSON(t, callDrive("GET", "/api/v1/public/"+fileTok+"/playback", "", nil, nil))
+	if pinnedPB1.s("directVideoCodec") != "hevc" || pb2["directVideoCodec"] != nil || pubPB2["directVideoCodec"] != nil {
+		t.Fatal("only pinned v1 may retain the HEVC hint while v2 is unprobed")
+	}
 	if pubPB2.s("versionId") != v2ID {
 		t.Fatalf("public playback v2 versionId=%q want %q", pubPB2.s("versionId"), v2ID)
 	}
