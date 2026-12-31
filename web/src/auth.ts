@@ -152,26 +152,35 @@ function sixDigitCode(label:string,initial='',onEdit?:(draft:string)=>void){
  const caption=h('span','',t(label))
  caption.id='auth-code-'+(++authCodeSeq)
  const cells=Array.from({length:6},(_,i)=>input(i===0?'code':'','text',initial[i]?.trim()||''))
- const group=h('div','field authCode',caption,h('div','authDigits',...cells))
+ const warning=h('small','error')
+ warning.role='alert'
+ const group=h('div','field authCode',caption,h('div','authDigits',...cells),warning)
  group.setAttribute('role','group')
  group.setAttribute('aria-labelledby',caption.id)
  const focus=(i:number)=>{cells[i].focus();cells[i].select()}
+ // The browser may already have replaced a cell before input fires.
+ const accepted=cells.map(cell=>cell.value)
+ const put=(i:number,digit:string)=>{cells[i].value=accepted[i]=digit}
  const changed=()=>{
+  warning.textContent=''
   for(const cell of cells)cell.removeAttribute('aria-invalid')
   // Preserve gaps during a same-page language change, never in the request.
-  onEdit?.(cells.map(cell=>cell.value||' ').join('').trimEnd())
+  onEdit?.(accepted.map(digit=>digit||' ').join('').trimEnd())
  }
  const distribute=(i:number,raw:string)=>{
-  const digits=raw.trim()
+  const text=raw.trim().replace(/[０-９]/g,c=>String(c.charCodeAt(0)-0xff10))
+  const compact=text.replace(/\p{Zs}/gu,'')
+  const digits=compact.length===6?compact:text
   const start=digits.length===6?0:i
   if(!/^[0-9]{1,6}$/.test(digits)||start+digits.length>6){
-   cells[i].value=''
-   changed()
+   cells[i].value=accepted[i]
+   if(document.activeElement===cells[i])cells[i].select()
+   warning.textContent=t('请逐位输入数字，或粘贴完整的 6 位验证码。数字之间可以有空格。|Enter one digit at a time or paste the full 6-digit code. Spaces between digits are allowed.|数字を1桁ずつ入力するか、6桁のコード全体を貼り付けてください。数字の間に空白があっても使えます。')
    return
   }
-  for(let n=0;n<digits.length;n++)cells[start+n].value=digits[n]
+  for(let n=0;n<digits.length;n++)put(start+n,digits[n])
   changed()
-  focus(Math.min(start+digits.length,5))
+  if(document.activeElement===cells[i])focus(Math.min(start+digits.length,5))
  }
  cells.forEach((cell,i)=>{
   cell.inputMode='numeric'
@@ -181,30 +190,35 @@ function sixDigitCode(label:string,initial='',onEdit?:(draft:string)=>void){
   const n=i+1
   cell.setAttribute('aria-label',t('第 '+n+' 位|Digit '+n+' of 6|'+n+' 桁目'))
   cell.onfocus=()=>cell.select()
+  let composing=false
+  cell.addEventListener('compositionstart',()=>{composing=true})
   cell.onpaste=e=>{
-   if(!e.clipboardData)return
+   if(composing||!e.clipboardData)return
    e.preventDefault()
    distribute(i,e.clipboardData.getData('text/plain'))
   }
   cell.oninput=e=>{
-   if(e instanceof InputEvent&&e.isComposing)return
-   if(!cell.value){changed();return}
-   // A selected digit may be replaced even when the caret was moved by a tap.
+   if(composing||(e instanceof InputEvent&&e.isComposing))return
    const inserted=e instanceof InputEvent?e.data:null
-   distribute(i,inserted&&(inserted.length===1||inserted.length===6)?inserted:cell.value)
+   if(!inserted&&!cell.value){put(i,'');changed();return}
+   distribute(i,inserted||cell.value)
   }
-  cell.addEventListener('compositionend',()=>{if(cell.value)distribute(i,cell.value)})
+  cell.addEventListener('compositionend',e=>{
+   composing=false
+   if(!e.data){cell.value=accepted[i];return}
+   distribute(i,e.data)
+  })
   const erase=()=>{
    const at=cell.value?i:Math.max(i-1,0)
-   cells[at].value=''
+   put(at,'')
    changed()
    focus(at)
   }
   cell.addEventListener('beforeinput',e=>{
-   if(e.inputType==='deleteContentBackward'&&e.cancelable&&!e.isComposing){e.preventDefault();erase()}
+   if(!composing&&e.inputType==='deleteContentBackward'&&e.cancelable&&!e.isComposing){e.preventDefault();erase()}
   })
   cell.onkeydown=e=>{
-   if(e.isComposing||e.keyCode===229||e.altKey||e.ctrlKey||e.metaKey||e.shiftKey)return
+   if(composing||e.isComposing||e.keyCode===229||e.altKey||e.ctrlKey||e.metaKey||e.shiftKey)return
    if(e.key==='Backspace'){
     e.preventDefault()
     erase()
