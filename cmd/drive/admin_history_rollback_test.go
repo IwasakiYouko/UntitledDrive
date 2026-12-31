@@ -2,6 +2,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -94,4 +96,61 @@ func TestSettingsRollbackProtectionNotificationsAndValidation(t *testing.T) {
 	if liveVer := d.one("select version from settings where section='audit'").n("version"); liveVer != curAuditVer {
 		t.Fatalf("failed rollback must not change live audit version: want %d got %d", curAuditVer, liveVer)
 	}
+}
+
+func TestDR10BackupProtectionNotifications(t *testing.T) {
+	root, d := setupSharedDriveFixture(t)
+	dir := filepath.Join(root, "backup")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DRIVE_STATE", filepath.Join(root, "postgres", "state"))
+	t.Setenv("DRIVE_BACKUP", dir)
+	t.Cleanup(func() { clearObservedBackupMount(dir) })
+	cookie := seedUserSession(d, "dr-sup1", "superadmin", 64<<20)
+	seedUserSession(d, "dr-sup2", "superadmin", 64<<20)
+	seedUserSession(d, "dr-admin", "admin", 64<<20)
+	seedUserSession(d, "dr-user", "user", 64<<20)
+
+	version := d.one("select version from settings where section='backup'").n("version")
+	save := func(values M, status int, want ...string) {
+		t.Helper()
+		last := d.one("select coalesce(max(id),0) n from notifications").n("n")
+		body := jsonPayload(M{"version": version, "values": values})
+		r := callDrive("PATCH", "/api/v1/admin/settings/backup", cookie, body, map[string]string{"Content-Type": "application/json"})
+		if r.Code != status {
+			t.Fatalf("save %v: got %d, want %d", values, r.Code, status)
+		}
+		if status == 200 {
+			version = decodeJSON(t, r).n("version")
+		}
+		rows := d.rows("select uid,message from notifications where id>$1 order by uid", last)
+		if len(want) == 0 {
+			if len(rows) != 0 {
+				t.Fatalf("save %v: unexpected notifications %v", values, rows)
+			}
+			return
+		}
+		if len(rows) != 2 || rows[0].s("uid") != "dr-sup1" || rows[1].s("uid") != "dr-sup2" {
+			t.Fatalf("save %v: expected one notification per superadmin only, got %v", values, rows)
+		}
+		for _, row := range rows {
+			for _, part := range want {
+				if !strings.Contains(row.s("message"), part) {
+					t.Fatalf("save %v: missing %q in %v", values, part, row)
+				}
+			}
+		}
+	}
+
+	save(M{"enabled": true}, 200)
+	save(M{"retainDays": 3}, 200, "14 天缩短为 3 天")
+	save(M{"intervalHours": 36}, 200, "24 小时延长为 36 小时")
+	save(M{"retainDays": 14, "intervalHours": 24}, 200)
+	save(M{"retainDays": 14, "intervalHours": 24}, 200)
+	save(M{"retainDays": 3, "intervalHours": 169}, 400)
+	save(M{"retainDays": 7, "intervalHours": 48}, 200, "14 天缩短为 7 天", "24 小时延长为 48 小时")
+	save(M{"enabled": false}, 200, "已关闭自动备份")
+	save(M{"enabled": true}, 200)
+	save(M{"enabled": false, "retainDays": 3, "intervalHours": 72}, 200, "已关闭自动备份", "7 天缩短为 3 天", "48 小时延长为 72 小时")
 }

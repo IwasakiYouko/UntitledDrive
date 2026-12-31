@@ -1010,8 +1010,14 @@ func detectLoweredProtections(section string, oldVals, newVals M) []string {
 		if oldVals.b("enabled") && !newVals.b("enabled") {
 			warns = append(warns, "已关闭自动备份/灾备，此变更会降低数据恢复防护")
 		}
-		if oldVals.n("keepDays") > 0 && newVals.n("keepDays") > 0 && newVals.n("keepDays") < oldVals.n("keepDays") {
-			warns = append(warns, fmt.Sprintf("备份保留期限已从 %d 天缩短为 %d 天，超期快照将在下次日常清理时移除", oldVals.n("keepDays"), newVals.n("keepDays")))
+		if before, after := oldVals.n("retainDays"), newVals.n("retainDays"); after > 0 && after < before {
+			warns = append(warns, fmt.Sprintf("备份保留期限已从 %d 天缩短为 %d 天，超期快照可能在下次日常清理时移除", before, after))
+		}
+		if before, after := oldVals.n("intervalHours"), newVals.n("intervalHours"); before > 0 && after > before {
+			warns = append(warns, fmt.Sprintf("备份间隔已从 %d 小时延长为 %d 小时", before, after))
+		}
+		if len(warns) > 1 {
+			return []string{strings.Join(warns, "；")}
 		}
 	case "links":
 		if !oldVals.b("allowPermanent") && newVals.b("allowPermanent") {
