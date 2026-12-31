@@ -1142,6 +1142,7 @@ export function oauthWelcomeScreen(success:(invited:boolean)=>unknown,signal?:Ab
       :`欢迎加入！已通过「${provLabel}」创建并登录账号。`)
     queueMicrotask(()=>toast(welcomeToast))
    }catch(e){
+    if(signal?.aborted||!box.isConnected)return
     if(e instanceof ApiError&&e.status===409&&e.code==='terms_updated'){
      const curVer=parseTermsVersion(e.data?.currentTermsVersion)
      const subVer=parseTermsVersion(e.data?.submittedTermsVersion)??acknowledgedTermsVer
@@ -1160,7 +1161,6 @@ export function oauthWelcomeScreen(success:(invited:boolean)=>unknown,signal?:Ab
      (e.status===501&&e.code==='unavailable')||
      (e.status===403&&e.code==='unbound')
     )){
-     if(signal?.aborted)return
      clearAuthFormDraft()
      const termHeading=title('无法继续首次登录注册|Unable to continue first-time registration|初回登録を続行できません')
      termHeading.tabIndex=-1
