@@ -4601,7 +4601,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
  const table=div()
  let rows:Data[]=[]
  let loadedOnce=false,reqSeq=0,announceSeq=0,focusWaitSeq=0,userSwitchGen=0
- let presetKind=initKind,announcedPreset=false,missingJobNotice=''
+ let presetKind=initKind,announcedPreset=false,missingJobId=''
  let reqCtrl:AbortController|null=null
  let pendingJobFocus:{id:string;role:string}|null=null
  let pendingSilentReload=false,needsOnlineRefresh=false,offlineDuringLoad=false
@@ -4613,6 +4613,10 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   if(!targetId)return
   if(activeCardJobId&&activeCardJobId!==targetId)userSwitchGen++
   activeCardJobId=targetId
+  if(missingJobId&&missingJobId!==targetId){
+   missingJobId=''
+   renderFilterNotice()
+  }
   if(pendingJobFocus&&pendingJobFocus.id!==targetId){
    pendingJobFocus=null
    focusWaitSeq++
@@ -4643,12 +4647,20 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   statusFilter.value=''
   filter.value=''
   presetKind=''
-  missingJobNotice=''
+  missingJobId=''
   renderJobs()
   if(moveFocus&&filter.isConnected&&canFocusJobs())filter.focus({preventScroll:true})
  }
  let lastFilterNotice=''
- const renderFilterNotice=(matchedCount:number)=>{
+ const missingJobText=(targetId:string)=>{
+  if(!targetId)return ''
+  const hiddenByFilter=rows.some(r=>String(r.id||'')===targetId)
+  return hiddenByFilter
+    ?t('原任务（%id）当前被筛选条件隐藏，未自动定位到其他任务；可点击「清除筛选」查看。|Target job (%id) is currently hidden by active filters (focus did not move to another job). Click Clear filters to view all.|対象タスク（%id）は現在の絞り込み条件で非表示になっています（別タスクへ自動移動していません）。「絞り込みを解除」で確認できます。').replace('%id',targetId)
+    :t('原任务（%id）已不在当前后台任务列表中，未自动定位到其他任务。|Target job (%id) is no longer in the background jobs list (focus did not move to another job).|対象タスク（%id）は現在のバックグラウンドタスク一覧にありません（別タスクへ自動移動していません）。').replace('%id',targetId)
+ }
+ const renderFilterNotice=(matchedCount=table.querySelectorAll(':scope > [data-job-id]').length)=>{
+  const missingJobNotice=missingJobText(missingJobId)
   const wantKind=kindFilter.value
   const wantStatus=statusFilter.value
   const needle=filter.value.trim()
@@ -4709,12 +4721,9 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    return
   }
   if(targetId){
-   const hiddenByFilter=rows.some(r=>String(r.id||'')===targetId)
-   missingJobNotice=hiddenByFilter
-    ?t('原任务（%id）当前被筛选条件隐藏，未自动定位到其他任务；可点击「清除筛选」查看。|Target job (%id) is currently hidden by active filters (focus did not move to another job). Click Clear filters to view all.|対象タスク（%id）は現在の絞り込み条件で非表示になっています（別タスクへ自動移動していません）。「絞り込みを解除」で確認できます。').replace('%id',targetId)
-    :t('原任务（%id）已不在当前后台任务列表中，未自动定位到其他任务。|Target job (%id) is no longer in the background jobs list (focus did not move to another job).|対象タスク（%id）は現在のバックグラウンドタスク一覧にありません（別タスクへ自動移動していません）。').replace('%id',targetId)
-   renderFilterNotice(Array.from(table.children).filter(ch=>ch instanceof HTMLElement&&Boolean(ch.dataset.jobId)).length)
-   announceJobs(missingJobNotice)
+   missingJobId=targetId
+   renderFilterNotice()
+   announceJobs(missingJobText(targetId))
    const fallback=filterNotice.querySelector<HTMLElement>('button:not(:disabled)')||filter
    if(fallback.isConnected)fallback.focus({preventScroll:true})
    return
@@ -4774,6 +4783,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    if(wantStatus&&String(x.status||'')!==wantStatus)return false
    return !needle||Object.values(x).join(' ').toLowerCase().includes(needle)
   })
+  if(missingJobId&&matched.some(r=>String(r.id||'')===missingJobId))missingJobId=''
   renderFilterNotice(matched.length)
   if(!matched.length){
    if(hasActiveFilter){
@@ -4804,7 +4814,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
     },{
      signal,
      isStale:()=>isViewStale()||!box.isConnected,
-     captureContext:()=>{activeCardJobId=jid;return userSwitchGen},
+     captureContext:()=>{markSwitchedToJob(jid);return userSwitchGen},
      onRefreshOnly:()=>refreshAfterAction(r,false)
     }))
    }
@@ -4843,10 +4853,10 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    restoreJobCardFocus(focusedId,focusedRole)
   }
  }
- filter.oninput=()=>{if(!filterIme.guard()){pendingJobFocus=null;focusWaitSeq++;userSwitchGen++;missingJobNotice='';renderJobs()}}
- filter.addEventListener('compositionend',()=>{pendingJobFocus=null;focusWaitSeq++;userSwitchGen++;missingJobNotice='';renderJobs()},{signal})
- kindFilter.onchange=()=>{pendingJobFocus=null;focusWaitSeq++;userSwitchGen++;missingJobNotice='';if(kindFilter.value!==presetKind)presetKind='';renderJobs()}
- statusFilter.onchange=()=>{pendingJobFocus=null;focusWaitSeq++;userSwitchGen++;missingJobNotice='';renderJobs()}
+ filter.oninput=()=>{if(!filterIme.guard()){pendingJobFocus=null;focusWaitSeq++;userSwitchGen++;missingJobId='';renderJobs()}}
+ filter.addEventListener('compositionend',()=>{pendingJobFocus=null;focusWaitSeq++;userSwitchGen++;missingJobId='';renderJobs()},{signal})
+ kindFilter.onchange=()=>{pendingJobFocus=null;focusWaitSeq++;userSwitchGen++;missingJobId='';if(kindFilter.value!==presetKind)presetKind='';renderJobs()}
+ statusFilter.onchange=()=>{pendingJobFocus=null;focusWaitSeq++;userSwitchGen++;missingJobId='';renderJobs()}
  const reloadJobs=async(manual=false,fromRetry=false)=>{
   if(isViewStale())return
   if(typeof navigator!=='undefined'&&navigator.onLine===false&&!manual&&loadedOnce){
