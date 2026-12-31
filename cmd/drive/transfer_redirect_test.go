@@ -260,6 +260,72 @@ func TestFailedUploadRedirect(t *testing.T) {
 		t.Fatal("local release, logical billing or version count incorrect")
 	}
 
+	t.Run("committed_redirect_maintenance", func(t *testing.T) {
+		const obj = "local-before-cleanup"
+		ref := makeFailed(obj)
+		ref["targetId"] = "default"
+		used := d.user(owner).n("used")
+		oldUsed := d.one(poolSQL+" where id=$1", old).n("used")
+		destUsed := d.one(poolSQL + " where id='default'").n("used")
+		other := old + "/unrelated"
+		must(bulk.WriteFile(other, []byte("keep"), 0600))
+
+		// Simulate interruption after the switch commits, before any request
+		// callbacks run. Maintenance uses a new connection in this process.
+		req := httptest.NewRequest("POST", path+"/redirect", nil)
+		req.AddCookie(&http.Cookie{Name: "drive", Value: super})
+		c := &request{db: connect(), r: req, method: "POST", path: "/admin/transfers/redirect", data: ref}
+		defer c.close()
+		c.rows("begin")
+		c.rows("select pg_advisory_xact_lock(915277)")
+		c.session()
+		c.route()
+		if outcome, state := c.commitExplicit(); outcome != txCommitConfirmed {
+			t.Fatalf("switch COMMIT: %v %s", outcome, state)
+		}
+		c.close()
+
+		stage := d.one("select quarantine from redirect_staging where pool=$1 and object=$2 and dest='default'", old, obj)
+		if stage.s("quarantine") == "" || !localStagingBlobExists(old, obj) {
+			t.Fatal("missing committed cleanup record or original stage")
+		}
+		held := func() string {
+			return jsonStr(d.rows(`select h.* from transfer_holds h join transfers t using(pool,object,remote_name)
+				where h.pool=$1 and t.status='held' order by h.object`, old))
+		}
+		before := held()
+		if d.one(`select from transfer_holds h join transfers t using(pool,object,remote_name)
+			where h.pool=$1 and h.object=$2 and h.target='default' and t.status='held'`, old, obj) == nil {
+			t.Fatal("missing old hold after switch")
+		}
+		w := connect()
+		defer w.close()
+		for pass := 0; pass <= 2; pass++ {
+			if pass > 0 {
+				w.collectGarbage()
+				for _, name := range []string{obj, stage.s("quarantine")} {
+					if _, err := bulk.Lstat(old + "/" + name); !os.IsNotExist(err) {
+						t.Fatalf("maintenance %d: stage still present or inaccessible: %s (%v)", pass, name, err)
+					}
+				}
+				if d.one("select from redirect_staging where object=$1", obj) != nil {
+					t.Fatalf("maintenance %d: cleanup record still present", pass)
+				}
+			}
+			if d.one("select pool from blobs where id=$1", obj).s("pool") != "default" || !d.verifyBlob("default", obj, digest(payload), n) {
+				t.Fatalf("pass %d: committed target missing or unreadable", pass)
+			}
+			dest := d.one(poolSQL + " where id='default'")
+			if d.one("select count(*) n from versions where file=$1", obj).n("n") != 1 || d.user(owner).n("used") != used ||
+				dest.n("reserved") != 0 || dest.n("used") != destUsed+n || d.one(poolSQL+" where id=$1", old).n("used") != oldUsed {
+				t.Fatalf("pass %d: incorrect version count or accounting", pass)
+			}
+			if data, err := bulk.ReadFile(other); err != nil || string(data) != "keep" || held() != before {
+				t.Fatalf("pass %d: unrelated file or held objects changed", pass)
+			}
+		}
+	})
+
 	t.Run("local_publish_commit_failure", func(t *testing.T) {
 		// Exercise the real publish and final COMMIT separately so the
 		// public file is observable before request-exit compensation.
