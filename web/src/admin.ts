@@ -1484,10 +1484,17 @@ function officeStatusCard(st:Data){
  )
 }
 
+// lazyMount attaches the admin view after admin() returns. Start only the first load here.
+function loadAfterMount(el:HTMLElement,fn:()=>Promise<Child[]>,signal?:AbortSignal){
+ requestAnimationFrame(()=>{
+  if(!signal?.aborted&&el.isConnected)void load(el,fn,signal)
+ })
+}
+
 function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  const box=div()
  const path='/admin/settings/'+key
- void load(box,async()=>{
+ loadAfterMount(box,async()=>{
  if(key==='access'){
   const res=await api(path,'GET',undefined,signal)
   if(signal?.aborted)return []
@@ -2229,8 +2236,10 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  }
  if(pendingSectionFocus===key){
   pendingSectionFocus=null
-  queueMicrotask(()=>{
-   if(!signal?.aborted&&!document.querySelector('dialog[open]')&&secHeading.isConnected)secHeading.focus({preventScroll:true})
+  requestAnimationFrame(()=>{
+   if(signal?.aborted||!secHeading.isConnected||document.querySelector('dialog[open]'))return
+   const active=document.activeElement
+   if(!active||active===document.body||!active.isConnected)secHeading.focus({preventScroll:true})
   })
  }
  return [card(secHeading,...topNotices,f),captcha?.checks]
@@ -2821,7 +2830,9 @@ function poolRulesAndGroupsCard(signal?:AbortSignal,opts?:{onChanged?:()=>unknow
    return [introCard,siteCard,groupsCard,userRulesCard]
   },reqSignal)
  }
- reload()
+ requestAnimationFrame(()=>{
+  if(host.isConnected&&!host.closest('dialog:not([open])'))reload()
+ })
  return host
 }
 function openPoolRulesModal(signal?:AbortSignal,onChanged?:()=>unknown){
@@ -4425,7 +4436,13 @@ async function editPool(p?:Data,signal?:AbortSignal){
  }
  const ctrl=new AbortController()
  stepCtrl=ctrl
- void load(check,async()=>[facts(await api('/admin/hardware','GET',undefined,ctrl.signal))],ctrl.signal)
+ requestAnimationFrame(()=>{
+  if(!d.open||stepCtrl!==ctrl||!check.isConnected)return
+  void load(check,async()=>{
+   try{return [facts(await api('/admin/hardware','GET',undefined,ctrl.signal))]}
+   finally{if(!d.open)ctrl.abort()}
+  },ctrl.signal)
+ })
  }
  if(n===4){
   const summaryDraft:Data={...draft}
@@ -5116,7 +5133,7 @@ function records(key:string,signal?:AbortSignal){
   },'outline'))
  }
  if(key==='jobs'&&root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>openTransfers('',{signal})))
- const loadRecords=()=>load(box,async()=>{
+ loadAfterMount(box,async()=>{
  let payload:Data|null=null
  let poolJobs:Data[]=[]
  let poolJobsFailed=false
@@ -6149,9 +6166,6 @@ function records(key:string,signal?:AbortSignal){
  const badPoolsNotice=key==='pools'&&badPoolRowsCount>0?badPoolsNoticeEl():null
  return [poolSummaryEl,badPoolsNotice,poolJobsNotice,key==='links'&&payload?.trafficSummary?linkTrafficCard(payload.trafficSummary):null,filterCtrl,key==='pools'?poolLocateNotice:null,table]
  },signal)
- // load() skips disconnected containers. A6 is attached by lazyMount after admin() returns.
- if(key==='pools')requestAnimationFrame(()=>{if(!signal?.aborted&&box.isConnected)void loadRecords()})
- else void loadRecords()
  return div(ops,box)
 }
 const settingSectionNames:Data={auth:adminPages.auth,storage:adminPages.storage,links:adminPages.links,media:adminPages.media,backup:'灾备|Recovery|災害復旧',site:adminPages.site,performance:adminPages.performance,providers:adminPages.providers,smtp:adminPages.smtp,access:adminPages.access,captcha:adminPages.captcha,audit:adminPages.audit}
@@ -6841,11 +6855,11 @@ export function admin(key:string,signal?:AbortSignal){
   return out
  }
  if(key==='performance'){
-  void load(stats,async()=>{
+  loadAfterMount(stats,async()=>{
    const data=await api('/admin/hardware','GET',undefined,signal)
    if(signal?.aborted)return []
    const {hardwarePanel}=await lazyChunk(()=>import('./hardware'))
-   if(signal?.aborted)return []
+   if(signal?.aborted||!hwHost.isConnected)return []
    hwCtrl?.abort()
    hwCtrl=new AbortController()
    if(signal?.aborted)hwCtrl.abort()
@@ -6861,7 +6875,7 @@ export function admin(key:string,signal?:AbortSignal){
    })
    hwHost.replaceChildren(panel.el)
    return buildMetrics(data)
-  })
+  },signal)
  }else{
   const loadDashboard=async(manual=false)=>{
    if(signal?.aborted)return
