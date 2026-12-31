@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {ApiError, api, list, post, patch, response, type Data} from './api'
+import {ApiError, api, list, post, patch, response, type Data, type User} from './api'
 import {hardwarePanel, hardwareProfileName, PROFILE_CONSERVATIVE, PROFILE_TARGET} from './hardware'
 import {proxyDiagnostics, type ProxyDiagSummary} from './proxy'
 import {
@@ -59,6 +59,8 @@ type SetupOutcome={
  reconciled?:boolean
  ts:number
 }
+// The wizard can remount (e.g. a language change) while the same tab is submitting.
+let installPhase:'submitting'|SetupOutcome|null=null
 let completionState:SetupOutcome|null=null
 let pendingCompletionFocus=false
 export function hasSetupCompletion(){return completionState!==null}
@@ -125,7 +127,7 @@ function readStoredOutcome():SetupOutcome|null{
 export function restoreSetupOutcome(){
  if(completionState||state.site.installed!==true)return
  const saved=readStoredOutcome()
- if(saved)completionState=saved
+ if(saved)completionState=state.user?.role==='superadmin'||saved.loginFailed?saved:{...saved,alreadyInstalled:true}
 }
 export function readPendingSetupSync():PendingSetupSync|null{
  const saved=readStoredOutcome()
@@ -572,7 +574,8 @@ export function validBackupValues(raw:unknown,needSchedule:boolean):Data|null{
  return raw.values
 }
 export function setup(token:string,signal?:AbortSignal){
- const fromUrlToken=!!token&&!completionState
+ const checkingInstall='正在提交并核对安装状态…|Submitting and checking installation status…|送信してインストール状態を確認中…'
+ const fromUrlToken=!!token&&!completionState&&!installPhase
  if(fromUrlToken){
   runtime.token=token
   // Scrub ?token=... from URL and land on '/' so subsequent browser refreshes reload SPA cleanly while /setup stays gated.
@@ -617,33 +620,31 @@ export function setup(token:string,signal?:AbortSignal){
    return true
   }catch{return false}
  }
- async function detectInstalled(pending?:{desiredAuth:{registration:boolean; approval:boolean}; desiredBackup:{enabled:boolean; intervalHours:number; retainDays:number}}):Promise<boolean>{
-  try{
-   const st=await api('/setup')
-   if(st?.installed===true){
-    state.site=st
-    forgetInstallation()
-    completionState={
-     desiredAuth:pending?.desiredAuth||{registration:progress.registration,approval:progress.approval},
-     desiredBackup:pending?.desiredBackup||{enabled:progress.backup,intervalHours:progress.intervalHours,retainDays:progress.retainDays},
-     backupEnabled:false,
-     backupQueued:false,
-     loginFailed:false,
-     loginError:'',
-     failedSettings:[],
-     alreadyInstalled:true,
-     reconciled:false,
-     ts:Date.now()
-    }
-    if(pending)saveOutcome(completionState)
-    if(location.pathname!=='/'||location.search)history.replaceState(null,'','/')
-    syncTheme()
-    pendingCompletionFocus=true
-    state.refresh()
-    return true
-   }
-  }catch{}
-  return false
+ function finishInstall(site:Data,out:SetupOutcome,persistOutcome=true){
+  installPhase=null
+  state.site=site
+  forgetInstallation()
+  completionState=out
+  if(persistOutcome)saveOutcome(out)
+  if(location.pathname!=='/'||location.search)history.replaceState(null,'','/')
+  syncTheme()
+  pendingCompletionFocus=true
+  state.refresh()
+ }
+ async function detectInstalled():Promise<boolean>{
+  const step=stepCtrl
+  const epoch=saveEpoch
+  const st=await api('/setup','GET',undefined,signal).catch(()=>null)
+  if(signal?.aborted||!main.isConnected||step!==stepCtrl||epoch!==saveEpoch||installPhase||completionState)return true
+  if(st?.installed!==true)return false
+  const saved=readStoredOutcome()
+  finishInstall(st,saved?{...saved,alreadyInstalled:true}:{
+   desiredAuth:{registration:progress.registration,approval:progress.approval},
+   desiredBackup:{enabled:progress.backup,intervalHours:progress.intervalHours,retainDays:progress.retainDays},
+   backupEnabled:false,backupQueued:false,loginFailed:false,loginError:'',failedSettings:[],
+   alreadyInstalled:true,reconciled:false,ts:Date.now()
+  },!!saved)
+  return true
  }
  async function putServerProgress(stepToSave:number):Promise<boolean>{
   const tok=String(runtime.token||'')
@@ -957,10 +958,11 @@ export function setup(token:string,signal?:AbortSignal){
     out.failedSettings=remain
     if(!remain.length)reconcileSettingsErr=''
     saveOutcome(out)
-    try{const st=await api('/setup','GET',undefined,signal);if(!signal?.aborted)state.site=st}catch{}
+    try{const st=await api('/setup','GET',undefined,signal);if(st?.installed===true&&!signal?.aborted&&main.isConnected&&completionState===out)state.site=st}catch{}
     if(!main.isConnected||signal?.aborted||completionState!==out)return
-    renderCompletion(false)
+    await runReadOnlyReconcile(out,true,'retry-settings')
    },'outline'),'retry-settings')
+   retryBtn.disabled=reconciling
    kids.push(card(
     h('strong','error',t('部分设置未应用（安装已完成，无需重复创建管理员）|Some settings could not be applied (setup is complete; no duplicate admin)|一部の設定を適用できませんでした（セットアップ自体は完了済み）')),
     ...out.failedSettings.map(item=>{
@@ -1010,6 +1012,7 @@ export function setup(token:string,signal?:AbortSignal){
     saveOutcome(out)
     renderCompletion(false)
    },'outline'),'retry-first-backup')
+   retryFirst.disabled=reconciling
    kids.push(card(errNote,snapshotRefreshWarn,row(retryFirst,recheckBackupBtn,tagAct(navBtn('前往存储与灾备排查|Inspect in Storage and recovery|ストレージと復旧で確認','admin/storage','outline'),'open-storage'))))
   }else if(out.backupQueued){
    kids.push(card(
@@ -1729,12 +1732,15 @@ export function setup(token:string,signal?:AbortSignal){
     progress.step=5
     persist()
     await saveServerProgress(5).catch(()=>{})
-    if(completionState)return
+    const detached=()=>stepSig.aborted||!main.isConnected
+    const stale=()=>detached()||!!completionState||!!installPhase
+    if(stale())return
     if(!progress.backup&&!(await confirmSkipBackup()))return
+    if(stale())return
     if(saveTimer){clearTimeout(saveTimer);saveTimer=0}
     saveEpoch++
     await inflightProgressOp
-    if(completionState)return
+    if(stale())return
     const {username,password,email,displayName,token:setupTok}=runtime
     if(!setupTok||!username||!password){
      const toStep1=btn('返回第 1 步|Back to step 1|ステップ1へ',()=>show(0,true),'outline')
@@ -1747,13 +1753,36 @@ export function setup(token:string,signal?:AbortSignal){
     const siteName=(runtime.siteName||progress.siteName||brand()).trim()
     const desiredAuth={registration:progress.registration,approval:progress.approval}
     const desiredBackup={enabled:progress.backup,intervalHours:progress.intervalHours,retainDays:progress.retainDays}
-    let result:Data
+    const baseOutcome:SetupOutcome={
+     desiredAuth,desiredBackup,backupEnabled:false,backupQueued:false,
+     loginFailed:false,loginError:'',failedSettings:[],reconciled:false,ts:Date.now()
+    }
+    // A reload may lose the POST response. Only a confirmed installed site can restore this hint.
+    const pending={...baseOutcome,alreadyInstalled:true}
+    saveOutcome(pending)
+    installPhase='submitting'
+    steps.inert=box.inert=true
+    const submitting=hint(checkingInstall)
+    box.before(submitting)
+    announceStatus(t(checkingInstall))
+    let result:Data|undefined
+    let failure:unknown
     try{
      result=await post('/setup',{username,password,email,displayName,token:setupTok,siteName,locale:lang()==='zh'?'zh-CN':lang(),...(validHwProfile(progress.hardwareProfile)?{hardwareProfile:validHwProfile(progress.hardwareProfile)}:{}),benchSkipped:!!progress.benchSkipped})
-    }catch(e){
-     if((e instanceof ApiError&&(e.status===403||e.status===502||e.status===504))||e instanceof TypeError){
-      if(await detectInstalled({desiredAuth,desiredBackup}))return
+    }catch(e){failure=e}
+    const site=await api('/setup').catch(()=>null)
+    if(site?.installed!==true){
+     if(site?.installed!==false||!(failure instanceof ApiError)||(failure.status>=500&&failure.status!==503)){
+      installPhase=pending
+      state.refresh()
+      return
      }
+     installPhase=null
+     saveOutcome(null)
+     if(stale()){state.refresh();return}
+     submitting.remove()
+     steps.inert=box.inert=false
+     const e=failure
      if(e instanceof ApiError&&e.status===400){
       recoverRow=row(btn('返回修改管理员信息|Edit administrator details|管理者情報を修正',()=>show(1,true),'outline'))
       f.append(recoverRow)
@@ -1777,33 +1806,24 @@ export function setup(token:string,signal?:AbortSignal){
      }
      throw e
     }
-    state.site.installed=true;state.site.siteName=siteName
-    forgetInstallation()
-    const baseOutcome:SetupOutcome={
-     desiredAuth,
-     desiredBackup,
-     backupEnabled:false,
-     backupQueued:false,
-     loginFailed:false,
-     loginError:'',
-     failedSettings:[],
-     reconciled:true,
-     ts:Date.now()
+    if(!result||typeof result.id!=='string'||!result.id||result.role!=='superadmin'||detached()){
+     finishInstall(site,pending)
+     return
     }
-    saveOutcome(baseOutcome)
-    if(location.pathname!=='/'||location.search)history.replaceState(null,'','/')
+    forgetInstallation()
+    submitting.remove()
+    box.inert=false
     box.replaceChildren(hint('超级管理员已创建，正在登录并应用设置…|Administrator created. Signing in and applying settings…|管理者を作成しました。ログインして設定を適用中…'))
     try{
      const user=await post('/login',{username,password})
      if(!user.id||user.role!=='superadmin'||user.id!==result.id)throw Error(t('请重新登录|Sign in again|再ログインしてください'))
-     state.user=await api('/me')
-     syncTheme()
+     const me=await api<User>('/me')
+     if(me?.role!=='superadmin'||me.id!==result.id)throw Error(t('请重新登录|Sign in again|再ログインしてください'))
+     if(state.user&&state.user.id!==me.id){finishInstall(site,pending);return}
+     state.user=me
+     if(detached()){finishInstall(site,pending);return}
     }catch(e){
-     try{state.site=await api('/setup')}catch{}
-     completionState={...baseOutcome,loginFailed:true,loginError:message(e),reconciled:false}
-     saveOutcome(completionState)
-     pendingCompletionFocus=true
-     state.refresh()
+     finishInstall(site,{...baseOutcome,loginFailed:true,loginError:message(e)})
      return
     }
     const backupPatchValues:Data=desiredBackup.enabled?desiredBackup:{enabled:false}
@@ -1813,6 +1833,7 @@ export function setup(token:string,signal?:AbortSignal){
     ])
     const backupEnabled=desiredBackup.enabled&&!failedSettings.some(x=>x.section==='backup')
     let backupQueued=false,backupReadySnapshot=false,backupSnapshotId='',firstBackupError=''
+    if(detached()||state.user?.id!==result.id){finishInstall(site,pending);return}
     if(backupEnabled){
      const q=await queueFirstBackupIfNone()
      backupQueued=q.queued
@@ -1820,21 +1841,13 @@ export function setup(token:string,signal?:AbortSignal){
      backupSnapshotId=q.id||''
      firstBackupError=q.error||''
     }
-    try{state.site=await api('/setup')}catch{}
-    document.title=brand()
-    completionState={
-     ...baseOutcome,
-     backupEnabled,
-     backupQueued,
-     backupReadySnapshot,
+    const latest=await api('/setup').catch(()=>null)
+    finishInstall(latest?.installed===true?latest:site,state.user?.id!==result.id?pending:{
+     ...baseOutcome,backupEnabled,backupQueued,backupReadySnapshot,
      ...(backupSnapshotId?{backupSnapshotId}:{}),
      ...(firstBackupError?{firstBackupError}:{}),
-     failedSettings,
-     reconciled:true
-    }
-    saveOutcome(completionState)
-    pendingCompletionFocus=true
-    state.refresh()
+     failedSettings
+    })
     return
    }
    const resumeTo=i===3&&Number(runtime.resumeAfterEnv)>3?Number(runtime.resumeAfterEnv):0
@@ -1923,6 +1936,34 @@ export function setup(token:string,signal?:AbortSignal){
    heading.focus({preventScroll:true})
    announceStatus(t('第 '+(i+1)+' / 7 步：|Step '+(i+1)+' of 7: |ステップ '+(i+1)+' / 7：')+t(stages[i]))
   }
+ }
+ if(installPhase){
+  const pending=installPhase==='submitting'?null:installPhase
+  const note=title(pending?'暂时无法确认安装结果，请重新核对。不会自动重新提交。|Installation status is uncertain. Check again without resubmitting.|インストール結果を確認できません。再送信せずに再確認してください。':checkingInstall)
+  note.tabIndex=-1
+  box.append(note)
+  if(pending)box.append(btn('重新核对安装状态|Check installation status|インストール状態を再確認',async()=>{
+   const site=await api('/setup','GET',undefined,signal).catch(()=>null)
+   if(signal?.aborted||!main.isConnected||installPhase!==pending)return
+   if(site?.installed===true){finishInstall(site,pending);return}
+   if(site?.installed!==false){
+    note.textContent=t('仍无法确认安装状态，请稍后重新核对。|Installation status is still unknown. Check again later.|まだインストール状態を確認できません。後で再確認してください。')
+    announceStatus(note.textContent)
+    return
+   }
+   installPhase=null
+   saveOutcome(null)
+   show(5,true)
+   const msg=hint('服务器显示尚未安装，请核对后再提交。|The server reports no installation. Review before submitting again.|サーバーは未インストールです。内容を確認してから再送信してください。')
+   msg.role='status'
+   box.prepend(msg)
+  },'primary'))
+  requestAnimationFrame(()=>{
+   if(!note.isConnected||signal?.aborted)return
+   if(document.activeElement===document.body)note.focus()
+   announceStatus(note.textContent||'')
+  })
+  return main
  }
  if(completionState){
   const shouldFocus=pendingCompletionFocus
