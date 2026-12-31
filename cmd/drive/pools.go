@@ -1093,7 +1093,12 @@ func (d *db) runJob() {
 			if extraDead > 0 && ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < extraDead {
 				fail(507, "capacity", "目标存储池可用空间或预算不足")
 			}
-			if ev.hasStorageFS && ev.storageFS.rawWritable < b.n("size") {
+			// A retained replica is already charged, but repair needs a temporary file.
+			space := ev.storageFS.rawWritable
+			if ev.driver == "local" && j.s("kind") == "migrate" {
+				space = min(space, ev.fsAfterReservations)
+			}
+			if ev.hasStorageFS && space < b.n("size") {
 				fail(507, "capacity", "目标存储池可用空间不足")
 			}
 			if ev.driver != "local" && j.s("kind") == "migrate" {

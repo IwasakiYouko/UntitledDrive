@@ -556,6 +556,7 @@ type poolEval struct {
 	canWrite            bool
 	hasStorageFS        bool
 	storageFS           fsStats
+	fsAfterReservations int64
 	stagingOK           bool
 	stagingFS           fsStats
 	hasOwnLimit         bool
@@ -857,6 +858,7 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 				}
 				capMin(v)
 			}
+			ev.fsAfterReservations = min(g.rawWritable, ev.storageFS.rawWritable) - g.unwrittenReserved
 			capOwn(g.rawCeiling)
 			if ev.budget > 0 {
 				capOwn(rawBudget)

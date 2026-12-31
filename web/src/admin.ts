@@ -5486,7 +5486,7 @@ function records(key:string,signal?:AbortSignal){
        verifyBox.replaceChildren()
       }
       if(op==='migrate'&&curTargets.some(isFullLocalMigrateCandidate)){
-       fullLocalWrap.replaceChildren(hint('已满本地池仅在服务端核实所选范围内全部对象均已有可复用保留副本时才可能接受迁回；若包含需新增空间的对象，提交后服务端会返回空间不足错误。|A full local pool can only accept migration if the server verifies every object in the selected scope already has a reusable retained copy; if new space is needed, the server rejects the request for insufficient space.|容量上限に達したローカルプールは、選択範囲の全対象に再利用可能な保持コピーがあるとサーバーが確認した場合のみ受付可能です。追加容量が必要な場合は送信後に容量不足エラーが返されます。'))
+       fullLocalWrap.replaceChildren(hint('迁入已满的本地池时，所选范围内每份内容都须在目标池有副本记录才能排队。执行时逐份校验，完整副本原位复用。若修复所需空间或预算不足，任务会失败，未切换的内容仍在源池。|To queue a migration to a full local pool, every selected object must have a replica record there. Each copy is verified during migration and reused in place if intact. If space or budget is insufficient for repair, the job fails and objects not yet moved stay in the source pool.|満杯のローカルプールに移行するには、選択範囲の全データに移行先の複製記録が必要です。実行時に一件ずつ検証し、正常な複製はそのまま再利用します。修復に必要な空き容量や予算が不足するとタスクは失敗し、未移行のデータは移行元に残ります。'))
       }else{
        fullLocalWrap.replaceChildren()
       }
