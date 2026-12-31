@@ -551,11 +551,61 @@ func (c *request) preflightImport(resolvedMountDir string, root *os.Root, fromRe
 		OutOfBoundsSymlinks: []string{},
 		SkippedNonRegular:   []string{},
 	}
-	folderCache := map[string]string{"": targetParentID}
-	lookupChild := func(parentID, name string) M {
-		return c.one("select id,kind from files where owner=$1 and coalesce(parent,'')=$2 and name=$3 and deleted is null", c.uid, parentID, name)
+	// Use PostgreSQL lower() per segment, just like live_name. Keep the
+	// same target paths across batches, including folders not yet in the DB.
+	type target struct{ name, kind, id string }
+	targets := make(map[string]target)
+	type candidate struct {
+		rel   string
+		parts []string
 	}
-	seenTargets := map[string]bool{}
+	var pending []candidate
+	checkBatch := func() {
+		if len(pending) == 0 {
+			return
+		}
+		var names []string
+		for _, file := range pending {
+			names = append(names, file.parts...)
+		}
+		folded := make(map[string]string)
+		for _, row := range c.rows("select name,lower(name) folded from jsonb_array_elements_text($1::jsonb) as parts(name)", jsonStr(names)) {
+			folded[row.s("name")] = row.s("folded")
+		}
+		for _, file := range pending {
+			parent, key := targetParentID, ""
+			for i, name := range file.parts {
+				key += "/" + folded[name]
+				leaf := i == len(file.parts)-1
+				child, exists := targets[key]
+				if !exists {
+					// An empty parent ID means the root only for the first segment.
+					var row M
+					if i == 0 || parent != "" {
+						row = c.one("select id,name,kind from files where owner=$1 and coalesce(parent,'')=$2 and lower(name)=$3 and deleted is null", c.uid, parent, folded[name])
+					}
+					if row != nil {
+						child = target{row.s("name"), row.s("kind"), row.s("id")}
+						exists = true
+					} else {
+						child = target{name: name, kind: "folder"}
+						if leaf {
+							child.kind = "file"
+						}
+					}
+					targets[key] = child
+				}
+				// importFiles reuses only an exact-name folder. Any other
+				// occupied slot, including a file used as a parent, conflicts.
+				if exists && (leaf || child.kind != "folder" || child.name != name) {
+					rep.NameConflicts = append(rep.NameConflicts, file.rel)
+					break
+				}
+				parent = child.id
+			}
+		}
+		pending = pending[:0]
+	}
 	must(fs.WalkDir(root.FS(), fromRel, func(n string, d fs.DirEntry, e error) error {
 		if e != nil {
 			return e
@@ -607,58 +657,16 @@ func (c *request) preflightImport(resolvedMountDir string, root *os.Root, fromRe
 				Reason:    strings.Join(changedReasons, ";"),
 			})
 		}
-		if seenTargets[cleanRel] {
-			rep.NameConflicts = append(rep.NameConflicts, rel)
-		} else {
-			seenTargets[cleanRel] = true
-			// Walk existing DB folder chain read-only to detect destination conflicts.
-			curParent := targetParentID
-			pathKey := ""
-			missingAncestor := false
-			conflictFound := false
-			for i := 0; i < len(cleanParts)-1; i++ {
-				seg := cleanParts[i]
-				nextKey := seg
-				if pathKey != "" {
-					nextKey = pathKey + "/" + seg
-				}
-				if cached, ok := folderCache[nextKey]; ok {
-					if cached == "" {
-						missingAncestor = true
-						break
-					}
-					curParent = cached
-					pathKey = nextKey
-					continue
-				}
-				node := lookupChild(curParent, seg)
-				if node == nil {
-					folderCache[nextKey] = ""
-					missingAncestor = true
-					break
-				}
-				if node.s("kind") != "folder" {
-					conflictFound = true
-					break
-				}
-				curParent = node.s("id")
-				folderCache[nextKey] = curParent
-				pathKey = nextKey
-			}
-			if !conflictFound && !missingAncestor {
-				if existing := lookupChild(curParent, cleanParts[len(cleanParts)-1]); existing != nil {
-					conflictFound = true
-				}
-			}
-			if conflictFound {
-				rep.NameConflicts = append(rep.NameConflicts, rel)
-			}
+		pending = append(pending, candidate{rel, cleanParts})
+		if len(pending) == 256 {
+			checkBatch()
 		}
 		rep.Files++
 		rep.TotalBytes += info.Size()
 		rep.entries = append(rep.entries, n)
 		return nil
 	}))
+	checkBatch()
 	u := c.user(c.uid)
 	quotaAvail := max(int64(0), u.n("quota")-u.n("used")-c.reservedQuota(c.uid))
 	hddAvail := free()

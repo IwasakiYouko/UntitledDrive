@@ -4,6 +4,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -23,6 +24,11 @@ func TestImp01Imp02PreflightReadOnlyReportSymlinksConflictsAndQuota(t *testing.T
 	upBody, upCT := multipartBody(t, docsID, "conflict.txt", []byte("existing"))
 	if rec := callDrive("POST", "/api/v1/files", cookie, upBody, map[string]string{"Content-Type": upCT}); rec.Code != 200 {
 		t.Fatalf("seed conflict.txt: %d %s", rec.Code, rec.Body.String())
+	}
+
+	upBody, upCT = multipartBody(t, docsID, "Report.txt", []byte("x"))
+	if rec := callDrive("POST", "/api/v1/files", cookie, upBody, map[string]string{"Content-Type": upCT}); rec.Code != 200 {
+		t.Fatalf("seed Report.txt: %d %s", rec.Code, rec.Body.String())
 	}
 
 	filesBefore := d.one("select count(*) n from files").n("n")
@@ -52,6 +58,22 @@ func TestImp01Imp02PreflightReadOnlyReportSymlinksConflictsAndQuota(t *testing.T
 		t.Fatalf("create escaping symlink: %v", err)
 	}
 
+	// Only exact-name folders can be reused. Keep original spellings and
+	// report each conflicting file once, in walk order, relative to --from.
+	extra := []string{
+		"Album/photo", "album", "Block", "block/child", "DOCS/new.txt", "Docs",
+		"docs/REPORT.txt/child", "docs/report.txt", "docs/Note", "docs/nOTE",
+		"other/Note", "other/report.txt",
+	}
+	for _, rel := range extra {
+		p := filepath.Join(mountDir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	resolvedMount, err := filepath.EvalSymlinks(mountDir)
 	if err != nil {
 		t.Fatalf("EvalSymlinks mount: %v", err)
@@ -64,10 +86,12 @@ func TestImp01Imp02PreflightReadOnlyReportSymlinksConflictsAndQuota(t *testing.T
 
 	// 1. Run strictly read-only preflight with sufficient quota (1024 B).
 	req := &request{db: d, uid: "imp-u1"}
+	d.rows("begin read only")
 	rep := req.preflightImport(resolvedMount, root, ".", "")
-	wantBytes := int64(len("hello-ok") + len("incoming-dup") + len("trim-me"))
-	if rep.Files != 3 || rep.TotalBytes != wantBytes {
-		t.Fatalf("expected files=3 bytes=%d, got %+v", wantBytes, rep)
+	d.rows("commit")
+	wantBytes := int64(len("hello-ok") + len("incoming-dup") + len("trim-me") + len(extra))
+	if rep.Files != 3+len(extra) || len(rep.entries) != rep.Files || rep.TotalBytes != wantBytes {
+		t.Fatalf("expected files=%d bytes=%d, got %+v", 3+len(extra), wantBytes, rep)
 	}
 	if !rep.QuotaOK || !rep.HDDOK || rep.QuotaAvailable <= 0 || rep.HDDBytesAvailable <= 0 {
 		t.Fatalf("expected QuotaOK & HDDOK true with positive available space, got %+v", rep)
@@ -75,8 +99,9 @@ func TestImp01Imp02PreflightReadOnlyReportSymlinksConflictsAndQuota(t *testing.T
 	if len(rep.OutOfBoundsSymlinks) != 1 || rep.OutOfBoundsSymlinks[0] != "escape.txt" {
 		t.Fatalf("expected escape.txt in OutOfBoundsSymlinks, got %v", rep.OutOfBoundsSymlinks)
 	}
-	if len(rep.NameConflicts) != 1 || rep.NameConflicts[0] != "docs/conflict.txt" {
-		t.Fatalf("expected docs/conflict.txt in NameConflicts, got %v", rep.NameConflicts)
+	wantConflicts := []string{"DOCS/new.txt", "Docs", "album", "block/child", "docs/REPORT.txt/child", "docs/conflict.txt", "docs/nOTE", "docs/report.txt"}
+	if !slices.Equal(rep.NameConflicts, wantConflicts) {
+		t.Fatalf("expected conflicts %v, got %v", wantConflicts, rep.NameConflicts)
 	}
 	if len(rep.IllegalNames) != 1 || rep.IllegalNames[0].Path != " padded-name.txt" || rep.IllegalNames[0].Suggested != "padded-name.txt" {
 		t.Fatalf("expected padded-name.txt in IllegalNames with CR-16 suggestion, got %+v", rep.IllegalNames)
