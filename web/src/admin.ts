@@ -4609,11 +4609,12 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
  const openIds=new Set<string>()
  const jobNotices=new Map<string,string>()
  const hasActiveJobs=()=>rows.some(r=>['queued','running','paused'].includes(String(r.status||'')))
- const markSwitchedToJob=(targetId:string)=>{
+ let pressedJob:{id:string;pointer:number}|null=null
+ const markSwitchedToJob=(targetId:string,deferNotice=false)=>{
   if(!targetId)return
   if(activeCardJobId&&activeCardJobId!==targetId)userSwitchGen++
   activeCardJobId=targetId
-  if(missingJobId&&missingJobId!==targetId){
+  if(!deferNotice&&missingJobId&&missingJobId!==targetId){
    missingJobId=''
    renderFilterNotice()
   }
@@ -4623,11 +4624,30 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    userSwitchGen++
   }
  }
+ const cardId=(target:EventTarget|null)=>target instanceof Element?target.closest<HTMLElement>('[data-job-id]')?.dataset.jobId||'':''
+ // A pointer press can focus the button before click. Keep the notice above it in place until release.
+ table.addEventListener('pointerdown',ev=>{
+  if(ev.isPrimary&&ev.button===0&&missingJobId)pressedJob={id:cardId(ev.target),pointer:ev.pointerId}
+ },{capture:true,signal})
  table.addEventListener('focusin',ev=>{
-  const cardEl=ev.target instanceof Element?ev.target.closest<HTMLElement>('[data-job-id]'):null
-  const jid=cardEl?.dataset.jobId||''
-  if(jid)markSwitchedToJob(jid)
+  const jid=cardId(ev.target)
+  markSwitchedToJob(jid,pressedJob?.id===jid)
  },{signal})
+ table.addEventListener('click',ev=>{
+  if(missingJobId)markSwitchedToJob(cardId(ev.target))
+ },{capture:true,signal})
+ const endJobPress=(ev:PointerEvent)=>{
+  if(!pressedJob||pressedJob.pointer!==ev.pointerId)return
+  const press=pressedJob
+  // A cancelled or dragged press may leave focus on the card without a click.
+  requestAnimationFrame(()=>{
+   if(pressedJob!==press)return
+   pressedJob=null
+   if(missingJobId&&!isViewStale()&&box.isConnected&&cardId(document.activeElement)===press.id)markSwitchedToJob(press.id)
+  })
+ }
+ window.addEventListener('pointerup',endJobPress,{capture:true,signal})
+ window.addEventListener('pointercancel',endJobPress,{capture:true,signal})
  const announceJobs=(msg:string)=>{
   if(!msg||isViewStale()||!box.isConnected)return
   const s=++announceSeq
@@ -4651,7 +4671,14 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   renderJobs()
   if(moveFocus&&filter.isConnected&&canFocusJobs())filter.focus({preventScroll:true})
  }
- let lastFilterNotice=''
+ const clearFilterBtn=btn('清除筛选|Clear filters|絞り込みを解除',()=>clearJobsFilters(true),'outline')
+ const noteEl=h('p','muted wrap'),missEl=h('p','envNotice wrap')
+ const filterSummary=row(noteEl,clearFilterBtn)
+ filterNotice.append(missEl,filterSummary)
+ const emptyMsgEl=h('p','envNotice wrap')
+ const emptyClearBtn=btn('清除筛选并查看全部|Clear filters & view all|絞り込みを解除して全件表示',()=>clearJobsFilters(true),'outline')
+ const emptyCard=card(emptyMsgEl,row(emptyClearBtn))
+ let lastFilterQuery=''
  const missingJobText=(targetId:string)=>{
   if(!targetId)return ''
   const hiddenByFilter=rows.some(r=>String(r.id||'')===targetId)
@@ -4665,20 +4692,17 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   const wantStatus=statusFilter.value
   const needle=filter.value.trim()
   const hasFilter=Boolean(wantKind||wantStatus||needle)
-  const sig=JSON.stringify([wantKind,wantStatus,needle,presetKind,matchedCount,rows.length,missingJobNotice])
-  if(sig===lastFilterNotice)return
-  lastFilterNotice=sig
-  announceSeq++
-  jobsLive.textContent=''
-  if(!hasFilter&&!missingJobNotice){
-   filterNotice.hidden=true
-   filterNotice.replaceChildren()
-   return
-  }
-  const kids:HTMLElement[]=[]
-  if(missingJobNotice){
-   const missEl=h('p','envNotice wrap',missingJobNotice)
-   kids.push(missEl)
+  const queryKey=JSON.stringify([wantKind,wantStatus,needle,presetKind])
+  const filterChanged=queryKey!==lastFilterQuery
+  lastFilterQuery=queryKey
+  if(!hasFilter&&document.activeElement===clearFilterBtn&&canFocusJobs())filter.focus({preventScroll:true})
+  filterNotice.hidden=!hasFilter&&!missingJobNotice
+  filterSummary.hidden=!hasFilter
+  missEl.hidden=!missingJobNotice
+  if(missEl.textContent!==missingJobNotice||(!missingJobNotice&&filterChanged)){
+   missEl.textContent=missingJobNotice
+   announceSeq++
+   jobsLive.textContent=missingJobNotice
   }
   if(hasFilter){
    const parts:string[]=[]
@@ -4688,12 +4712,16 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    const prefix=presetKind&&wantKind===presetKind&&!wantStatus&&!needle
     ?t('已按仪表盘所选类型筛选|Filtered by dashboard selection|ダッシュボード選択で絞り込み中')
     :t('当前筛选|Active filter|絞り込み中')
-   const noteEl=h('p','muted wrap',`${prefix}（${parts.join(' · ')}）· ${t('匹配|Matched|一致')} ${matchedCount} / ${rows.length}`)
-   if(!missingJobNotice&&(!presetKind||announcedPreset))announceJobs(noteEl.textContent||'')
-   kids.push(row(noteEl,btn('清除筛选|Clear filters|絞り込みを解除',()=>clearJobsFilters(true),'outline')))
+   const summaryText=`${prefix}（${parts.join(' · ')}）· ${t('匹配|Matched|一致')} ${matchedCount} / ${rows.length}`
+   if(noteEl.textContent!==summaryText){
+    noteEl.textContent=summaryText
+    if(!filterChanged&&!missingJobNotice){
+     announceSeq++
+     jobsLive.textContent=''
+    }
+   }
+   if(filterChanged&&!missingJobNotice&&(!presetKind||announcedPreset))announceJobs(summaryText)
   }
-  filterNotice.hidden=false
-  filterNotice.replaceChildren(...kids)
  }
  const restoreJobCardFocus=(targetId:string,targetRole:string,waitSeq?:number)=>{
   const myFocusSeq=waitSeq??++focusWaitSeq
@@ -4723,8 +4751,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   if(targetId){
    missingJobId=targetId
    renderFilterNotice()
-   announceJobs(missingJobText(targetId))
-   const fallback=filterNotice.querySelector<HTMLElement>('button:not(:disabled)')||filter
+   const fallback=filterSummary.hidden?filter:clearFilterBtn
    if(fallback.isConnected)fallback.focus({preventScroll:true})
    return
   }
@@ -4785,6 +4812,9 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   })
   if(missingJobId&&matched.some(r=>String(r.id||'')===missingJobId))missingJobId=''
   renderFilterNotice(matched.length)
+  if((matched.length||!hasActiveFilter)&&document.activeElement===emptyClearBtn&&canFocusJobs()){
+   (hasActiveFilter?clearFilterBtn:filter).focus({preventScroll:true})
+  }
   if(!matched.length){
    if(hasActiveFilter){
     const kindLabel=wantKind?(statusName(wantKind)||wantKind):''
@@ -4795,8 +4825,8 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
      :(rows.length>0
       ?t('当前筛选条件下没有匹配的后台任务（列表共 %n 条其他任务）；请调整或清除筛选查看全部。|No background jobs match the current filters (%n other job(s) exist). Adjust or clear filters to view all.|現在の絞り込み条件に一致するタスクはありません（他に %n 件のタスクあり）。絞り込みを変更または解除してください。').replace('%n',String(rows.length))
       :t('当前筛选条件下没有匹配的后台任务（后台任务列表暂无记录）。|No background jobs match the current filters (no jobs recorded).|現在の絞り込み条件に一致するタスクはありません（タスク履歴なし）。'))
-    const msgEl=h('p','envNotice wrap',emptyMsg)
-    table.replaceChildren(card(msgEl,row(btn('清除筛选并查看全部|Clear filters & view all|絞り込みを解除して全件表示',()=>clearJobsFilters(true),'outline'))))
+    if(emptyMsgEl.textContent!==emptyMsg)emptyMsgEl.textContent=emptyMsg
+    if(emptyCard.parentElement!==table)table.replaceChildren(emptyCard)
    }else{
     table.replaceChildren(hint(empty))
    }
@@ -4900,7 +4930,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
      :t('仪表盘所选类型「%k」当前无匹配任务，未自动定位到其他任务。|No jobs currently match dashboard selection "%k"; focus was not moved to another job.|ダッシュボード選択「%k」に一致するタスクはありません（別タスクへ自動移動していません）。').replace('%k',kindLabel))
    }
    if(fromRetry&&canFocusJobs()){
-    ;(table.querySelector<HTMLElement>('summary,button:not(:disabled)')||filterNotice.querySelector<HTMLElement>('button:not(:disabled)')||filter).focus({preventScroll:true})
+    ;(table.querySelector<HTMLElement>('summary,button:not(:disabled)')||(filterSummary.hidden?filter:clearFilterBtn)).focus({preventScroll:true})
    }
    if(manual){
     const msg=rows.length
