@@ -877,6 +877,39 @@ function verifyEmailView(user:User,signal?:AbortSignal){
  })
  return box
 }
+const pendingReads=new Map<string,{actor:User;session:AbortSignal;task:Promise<void>}>()
+// A background PATCH must not dispatch navigation or login prompts into a later page.
+async function sendNotificationRead(itemId:string,session:AbortSignal){
+ const ctrl=new AbortController()
+ const send=async()=>{
+  const res=await fetch(base+'/notifications/'+id(itemId),{
+   method:'PATCH',credentials:'same-origin',cache:'no-store',signal:ctrl.signal,
+   headers:{'Content-Type':'application/json'},body:JSON.stringify({read:true})
+  })
+  if(!res.ok){
+   const data=await res.json().catch(()=>null)
+   throw new ApiError(res.status,data||{},res.headers.get('Retry-After'))
+  }
+  const data=await res.json().catch(e=>{if(e instanceof SyntaxError)return null;throw e})
+  const unread:unknown=data?.unread
+  if(typeof unread!=='number'||!Number.isSafeInteger(unread)||unread<0)
+   throw Error(t('无法确认已读状态，请刷新通知。|Read status could not be confirmed. Refresh notifications.|既読状態を確認できません。通知を更新してください。'))
+  return unread
+ }
+ // Bound the entire attempt (including the body), even if the transport is slow to abort.
+ const cancelled=new Promise<never>((_,reject)=>{
+  ctrl.signal.addEventListener('abort',()=>reject(new TypeError()),{once:true})
+ })
+ const cancel=()=>ctrl.abort()
+ session.addEventListener('abort',cancel,{once:true})
+ const timer=window.setTimeout(cancel,10000)
+ try{
+  return await Promise.race([send(),cancelled])
+ }finally{
+  clearTimeout(timer)
+  session.removeEventListener('abort',cancel)
+ }
+}
 function notificationsView(user:User,signal?:AbortSignal){
  const uid=user.id
  const pageSize=20
@@ -889,6 +922,8 @@ function notificationsView(user:User,signal?:AbortSignal){
  let reqGen=0
  let reqCtrl:AbortController|null=null
  let activeReads=0
+ const viewHash=location.hash
+ const here=()=>!signal?.aborted&&box.isConnected&&location.hash===viewHash
  let mutationGen=0
  let loadingFresh=false
  let hasRenderedList=false
@@ -1100,12 +1135,8 @@ function notificationsView(user:User,signal?:AbortSignal){
      :identityNotice[1]==='已绑定'?'已绑定登录方式|Sign-in method linked|ログイン方法を連携しました':'已解除登录方式|Sign-in method unlinked|ログイン方法の連携を解除しました')+' · '+providerName(identityNotice[2])
     :msgText
    const body=h('p','wrap',noticeText)
-   const gotoBtn=cls.route&&cls.action?btn(cls.action,()=>go(cls.route!),'outline'):null
-   if(gotoBtn){
-    gotoBtn.dataset.notifRole='goto'
-    gotoBtn.setAttribute('aria-label',`${t(cls.action!)} · ${t(cls.label)} · ${whenText}`)
-   }
-   const markBtn=!isRead&&itemId?btn('标为已读|Mark read|既読にする',async()=>{
+   const markRead=async(actor:User,session:AbortSignal)=>{
+    const sameLogin=()=>!session.aborted&&state.user===actor&&actor.id===uid
     const startFilter=filter
     const nSeq=nextNotifSyncSeq()
     const wasLoadingFresh=loadingFresh
@@ -1114,22 +1145,28 @@ function notificationsView(user:User,signal?:AbortSignal){
     abortListReq()
     activeReads++
     try{
-     const res:unknown=await patch('/notifications/'+id(itemId),{read:true})
-     if(signal?.aborted||state.user?.id!==uid)return
-     mutationGen++
-     const resObj=res&&typeof res==='object'&&!Array.isArray(res)?res as Data:null
-     const hasValidUnread=Boolean(resObj&&typeof resObj.unread==='number'&&Number.isSafeInteger(resObj.unread)&&resObj.unread>=0)
-     if(hasValidUnread&&canApplyNotifSync(uid,nSeq)){
-      const cleanUnread=resObj!.unread as number
-      unread=cleanUnread
-      lastLocalReadUnread=cleanUnread
-      lastLocalReadAt=Date.now()
-      notifyUnreadChanged(uid,cleanUnread,{type:'read',itemId,seq:nSeq,source:'local'})
-      notifSync.broadcastRead(uid,cleanUnread,itemId)
-     }else{
-      pendingSilentRefresh=true
+     let cleanUnread:number
+     try{cleanUnread=await sendNotificationRead(itemId,session)}catch(e){
+      if(!sameLogin())return
+      if(!(e instanceof TypeError||e instanceof ApiError&&!e.retryAfterMs&&(e.status===408||e.status>=500)))throw e
+      cleanUnread=await sendNotificationRead(itemId,session)
      }
-     announceNotif(t('通知已标为已读|Notification marked read|通知を既読にしました'))
+     if(!sameLogin())return
+     const local=here()
+     if(canApplyNotifSync(uid,nSeq)){
+      notifyUnreadChanged(uid,cleanUnread,{type:'read',itemId,seq:nSeq,source:local?'local':undefined})
+      notifSync.broadcastRead(uid,cleanUnread,itemId)
+      if(local){
+       unread=cleanUnread
+       lastLocalReadUnread=cleanUnread
+       lastLocalReadAt=Date.now()
+      }
+     }else{
+      // The destination may have fetched its badge before this PATCH committed.
+      notifSync.reconcileRead(uid)
+     }
+     if(!local)return
+     mutationGen++
      if(wasLoadingFresh||loadingFresh||filter!==startFilter||!hasRenderedList){
       updateControls()
       pendingSilentRefresh=true
@@ -1143,10 +1180,47 @@ function notificationsView(user:User,signal?:AbortSignal){
       items=items.map(x=>String(x.id||'')===itemId?{...x,read:true}:x)
       renderList({kind:'item',id:itemId})
      }
+    }catch(e){
+     if(!sameLogin())return
+     if(here())pendingSilentRefresh=true
+     throw e
     }finally{
-     activeReads--
-     flushDeferredRefresh()
+     if(here()){
+      activeReads--
+      if(sameLogin())flushDeferredRefresh()
+     }
     }
+   }
+   const readOnce=(actor:User,session:AbortSignal)=>{
+    if(!itemId||isRead||!items.some(x=>String(x.id)===itemId&&!x.read))return
+    const pending=pendingReads.get(itemId)
+    if(pending?.actor===actor&&pending.session===session)return pending.task
+    const task:Promise<void>=markRead(actor,session).finally(()=>{
+     if(pendingReads.get(itemId)?.task===task)pendingReads.delete(itemId)
+    })
+    pendingReads.set(itemId,{actor,session,task})
+    return task
+   }
+   const gotoBtn=cls.route&&cls.action?btn(cls.action,()=>{
+    const actor=state.user
+    if(!actor||actor.id!==uid||!here())return
+    const session=notifSync.readSignal(uid)
+    if(session)void readOnce(actor,session)?.catch(()=>{})
+    go(cls.route!)
+   },'outline'):null
+   if(gotoBtn){
+    gotoBtn.dataset.notifRole='goto'
+    gotoBtn.setAttribute('aria-label',`${t(cls.action!)} · ${t(cls.label)} · ${whenText}`)
+   }
+   const markBtn=!isRead&&itemId?btn('标为已读|Mark read|既読にする',()=>{
+    const actor=state.user
+    if(!actor||actor.id!==uid||!here())return
+    const session=notifSync.readSignal(uid)
+    if(!session)return
+    const current=()=>!session.aborted&&state.user===actor&&here()
+    return readOnce(actor,session)?.then(()=>{
+     if(current())announceNotif(t('通知已标为已读|Notification marked read|通知を既読にしました'))
+    },e=>{if(current())fail(e)})
    },'outline'):null
    if(markBtn){
     markBtn.dataset.notifRole='mark'
@@ -1288,13 +1362,14 @@ function notificationsView(user:User,signal?:AbortSignal){
 
  window.addEventListener('notificationschanged',ev=>{
   const d=(ev as CustomEvent<{uid?:string;unread?:number;type?:string;itemId?:string;refreshList?:boolean;source?:string}>).detail
-  if(signal?.aborted||!d||d.uid!==uid||state.user?.id!==uid)return
+  if(!here()||!d||d.uid!==uid||state.user?.id!==uid)return
   if(d.source==='local')return
   const prevUnread=unread
   if(typeof d.unread==='number'&&Number.isSafeInteger(d.unread)&&d.unread>=0){
    unread=d.unread
   }
   if(loadingFresh){
+   if(d.type==='read'&&d.itemId)mutationGen++
    updateControls()
    if(d.refreshList||d.type==='read'||d.type==='read_all')pendingSilentRefresh=true
    return

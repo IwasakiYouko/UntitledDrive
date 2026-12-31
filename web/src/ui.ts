@@ -1794,6 +1794,9 @@ export function fileReasonPriority(reason:string){
 function createNotificationSync(){
  let activeUid=''
  let activeRole=''
+ // Single-item reads outlive route changes, but never a change of login context.
+ let readSession:AbortController|null=null
+ const endReadSession=()=>{readSession?.abort();readSession=null}
  let mode:NotifSyncMode='idle'
  let es:EventSource|null=null
  let bc:BroadcastChannel|null=null
@@ -1854,7 +1857,7 @@ function createNotificationSync(){
   clearConnectTimer()
   if(es){try{es.close()}catch{};es=null}
  }
- const dispatchRefresh=(uid:string,source:'sse'|'tab'|'poll',unread?:number)=>{
+ const dispatchRefresh=(uid:string,source?:'sse'|'tab'|'poll',unread?:number)=>{
   if(!uid||uid!==activeUid||state.user?.id!==uid)return
   if(typeof unread==='number'&&Number.isSafeInteger(unread)&&unread>=0){
    notifyUnreadChanged(uid,unread,{refreshList:true,source})
@@ -2336,6 +2339,7 @@ function createNotificationSync(){
   if(!msg.uid||msg.tabId===notifTabId)return
   if(!activeUid||msg.uid!==activeUid||state.user?.id!==activeUid)return
   if(msg.type==='logout'){
+   endReadSession()
    closeES()
    clearTimers()
    setMode('idle')
@@ -2439,6 +2443,7 @@ function createNotificationSync(){
   }
  }
  const onPageHide=()=>{
+  endReadSession()
   if(!activeUid)return
   pageHidden=true
   syncGen++
@@ -2521,6 +2526,7 @@ function createNotificationSync(){
   }catch{}
  }
  const stop=()=>{
+  endReadSession()
   syncGen++
   connGen++
   abortInflightSync()
@@ -2562,7 +2568,17 @@ function createNotificationSync(){
    connectSSE()
   },
   stop,
+  readSignal(uid:string){
+   if(!uid||uid!==activeUid||state.user?.id!==uid||pageHidden)return
+   return (readSession??=new AbortController()).signal
+  },
+  reconcileRead(uid:string){
+   if(uid!==activeUid||state.user?.id!==uid)return
+   dispatchRefresh(uid)
+   emitCrossTab({uid,tabId:notifTabId,type:'sync',ts:Date.now()})
+  },
   async withSessionRotation<T>(fn:()=>Promise<T>):Promise<T>{
+   endReadSession()
    const prevUid=activeUid
    closeES()
    clearTimers()
