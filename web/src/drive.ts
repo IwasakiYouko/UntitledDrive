@@ -6,7 +6,7 @@ import {
 import {
   h, div, row, card, btn, link, go, topErrorForm, input, select,
   field, img, title, hint, t, lang, state, toast, actionToast, fail, message, modal,
-  ask, isUncertainResponse, facts, date, size, footer, pref, prefs, labels,
+  ask, isUncertainResponse, facts, date, activeTimezone, size, footer, pref, prefs, labels,
   save, remove, retry, closeText, empty, refresh,
   views, category, downloadText, lazyChunk, isChunkLoadError, isModuleExecError, showChunkLoadNotice, notifSync, isCursorId, cursorGreater, fileReasonPriority, imeEvent, trackIme, entryLocation, copyStrict, statusName, validateEntryName, writeFocusIntent, consumeFocusIntent, type Action, type ActionToastOptions, type Child
 } from './ui'
@@ -199,6 +199,46 @@ const pickFiles=(
  })
 }
 type UploadTargetGuard={signal:AbortSignal;blocked:()=>boolean;onBlocked?:()=>void}
+function pastedFiles(files:FileList):File[]{
+ // Reserve original names first, including those later in the clipboard.
+ const used=new Set(Array.from(files,file=>file.name.trim().toLowerCase()))
+ const nextByExt=new Map<string,number>()
+ let stamp=''
+ return Array.from(files,file=>{
+  // A name such as "image.png" can belong to an actual file. Never infer its origin.
+  if(file.name!==''||file.webkitRelativePath||!file.size)return file
+  const ext=/^image\/(png|jpeg|gif|webp|avif|bmp)$/.exec(file.type)?.[1]
+  if(!ext)return file
+  if(!stamp){
+   const parts=new Intl.DateTimeFormat('en-GB',{
+    timeZone:activeTimezone(),year:'numeric',month:'2-digit',day:'2-digit',
+    hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'
+   }).formatToParts(new Date())
+   const d=Object.fromEntries(parts.map(p=>[p.type,p.value]))
+   stamp=d.year+d.month+d.day+'-'+d.hour+d.minute+d.second
+  }
+  let n=nextByExt.get(ext)??0
+  let name:string
+  do{
+   name='粘贴的图片 '+stamp+(n?' ('+n+')':'')+'.'+ext
+   n++
+  }while(used.has(name.toLowerCase()))
+  nextByExt.set(ext,n)
+  used.add(name.toLowerCase())
+  return new File([file],name,{type:file.type,lastModified:file.lastModified})
+ })
+}
+function notifyPasteQueued(batch:File[]){
+ const images=batch.filter(file=>file.type.startsWith('image/')).length
+ const others=batch.length-images
+ const l=lang()
+ const items:string[]=[]
+ if(images)items.push(l==='en'?`${images} image${images===1?'':'s'}`:l==='ja'?`画像 ${images} 枚`:`${images} 张图片`)
+ if(others)items.push(l==='en'?`${others} ${images?'other ':''}file${others===1?'':'s'}`:l==='ja'?`${images?'その他の':''}ファイル ${others} 件`:`${others} 个${images?'其他':''}文件`)
+ toast(l==='en'?`Added ${items.join(' and ')} from the clipboard to the upload queue.`
+  :l==='ja'?`貼り付けた${items.join('と')}をアップロードキューに追加しました。`
+  :`已将粘贴的 ${items.join('和 ')}加入上传队列。`)
+}
 type DropBatch=File[]|{entries:(FileSystemEntry|File)[]}
 const enqueueDrop=(parent:string,data:DataTransfer|null,targetLabel:string,opts:UploadTargetGuard)=>{
  if(!data||opts.signal.aborted)return
@@ -267,8 +307,9 @@ const enqueueFiles=(parent:string,batch:DropBatch,targetLabel:string,opts:Upload
    else if(seq===uploadModuleSeq)opts.onBlocked?.()
    return
   }
-  if(Array.isArray(batch))m.enqueue(parent,batch,'',true,targetLabel)
-  else return m.enqueueDroppedEntries(parent,batch.entries,targetLabel,canRead,opts.blocked)
+  if(!Array.isArray(batch))return m.enqueueDroppedEntries(parent,batch.entries,targetLabel,canRead,opts.blocked)
+  m.enqueue(parent,batch,'',true,targetLabel)
+  if(!fromDrop&&canRead()&&!opts.blocked())notifyPasteQueued(batch)
  }).catch(e=>{
   if(!canShowErr())return
   if(isChunkLoadError(e)){
@@ -8437,7 +8478,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  window.addEventListener('paste',e=>{
   if(!sameFolderView()||!e.clipboardData?.files.length||document.querySelector('dialog'))return
   if(folderWriteBlocked()){toast(t(folderWriteHint()),true);return}
-  enqueueFiles(parent,Array.from(e.clipboardData.files),currentUploadTargetLabel(),folderUploadGuard())
+  enqueueFiles(parent,pastedFiles(e.clipboardData.files),currentUploadTargetLabel(),folderUploadGuard())
  },{signal})
  }
  const winIme=trackIme(window,signal)
