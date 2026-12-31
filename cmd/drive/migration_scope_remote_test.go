@@ -336,7 +336,7 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 		t.Fatal("idle time or transaction start order changed the measured rate")
 	}
 	d.rows("update jobs set status='paused' where id=$1", job)
-	if readProgress().has("estimatedSeconds") {
+	if got := readProgress(); got.has("estimatedSeconds") || got.has("estimateValidForMs") {
 		t.Fatal("paused migration kept its estimate")
 	}
 	d.rows("update jobs set status='queued' where id=$1", job)
@@ -344,20 +344,30 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 		t.Fatal("resume lost a fresh sample")
 	}
 	d.rows("update pools set marker='offline' where id=$1", dst)
-	if readProgress().has("estimatedSeconds") {
+	if got := readProgress(); got.has("estimatedSeconds") || got.has("estimateValidForMs") {
 		t.Fatal("offline target kept its estimate")
 	}
 	d.rows("rollback")
 	d.rows("begin")
 	d.rows("update transfers set remote_name=remote_name||'x' where pool=$1 and object='move'", dst)
-	if readProgress().has("estimatedSeconds") {
+	if got := readProgress(); got.has("estimatedSeconds") || got.has("estimateValidForMs") {
 		t.Fatal("a different transfer inherited the sample")
 	}
 	d.rows("rollback")
 	sample := recentMigrationSample(job)
+	// Age the same receipt and bound its remaining lifetime across the query.
+	sample.finished = time.Now().Add(-migrationSampleAge / 3)
+	rememberMigrationSample(job, sample)
+	deadline := sample.finished.Add(migrationSampleAge)
+	upperMs := time.Until(deadline).Milliseconds()
+	got := readProgress()
+	lowerMs := time.Until(deadline).Milliseconds()
+	if ms := got.n("estimateValidForMs"); got.n("estimatedSeconds") != j.n("estimatedSeconds") || ms <= 0 || ms < lowerMs || ms > upperMs {
+		t.Fatalf("expected unchanged estimate with %d..%d ms left: %v", lowerMs, upperMs, got)
+	}
 	sample.finished = time.Now().Add(-migrationSampleAge)
 	rememberMigrationSample(job, sample)
-	if readProgress().has("estimatedSeconds") {
+	if got := readProgress(); got.has("estimatedSeconds") || got.has("estimateValidForMs") {
 		t.Fatal("stale upload sample still displayed")
 	}
 	push(next)
