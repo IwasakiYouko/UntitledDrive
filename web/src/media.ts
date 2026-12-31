@@ -1013,19 +1013,22 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   :''
  queueMicrotask(()=>{if(d.open)viewerLive.textContent=announceFor(cur,endpointCue)})
  // Keep native scrolling, selection and system zoom outside the preview gestures.
- let picture:{node:HTMLImageElement;scale:()=>number;resize:(value:number)=>void}|undefined
- let swipe:{id:number;x:number;y:number;entry:Entry;horizontalOnly:boolean;axis?:'x'|'y'}|undefined
- let pinch:{distance:number;scale:number}|undefined
- const resetTouch=()=>{swipe=undefined;pinch=undefined}
+ let picture:{node:HTMLImageElement;scale:()=>number;resize:(value:number)=>void;toggle:()=>void}|undefined
+ let lastTap:{time:number;x:number;y:number}|undefined
+ let swipe:{id:number;x:number;y:number;entry:Entry;horizontalOnly:boolean;axis?:'x'|'y';tap?:{time:number;second:boolean}}|undefined
+ let pinch:{distance:number;scale:number;moved?:boolean}|undefined
+ const resetTouch=()=>{swipe=undefined;pinch=undefined;lastTap=undefined}
  const touchOptions={signal:liveViewCtrl.signal,passive:false}
- const touchReady=()=>{
-  if(!d.open||stepping||liveAccessLost||(window.visualViewport?.scale??1)!==1||window.getSelection()?.isCollapsed===false)return false
+ const viewerReady=()=>{
+  if(!d.open||stepping||liveAccessLost||(window.visualViewport?.scale??1)!==1)return false
   const dialogs=document.querySelectorAll('dialog[open]')
   return dialogs[dialogs.length-1]===d
  }
+ const touchReady=()=>viewerReady()&&window.getSelection()?.isCollapsed!==false
  const touchDistance=(points:TouchList)=>Math.hypot(points[0].clientX-points[1].clientX,points[0].clientY-points[1].clientY)
  d.addEventListener('touchstart',ev=>{
   const points=ev.touches
+  const previous=lastTap
   resetTouch()
   if(ev.defaultPrevented||!touchReady())return
   if(points.length===2&&picture&&body.contains(picture.node)&&ev.cancelable){
@@ -1048,6 +1051,10 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   if(target.closest('a,button,input,textarea,select,label,[contenteditable],[role="button"],.codeScroll,.tableScroll,pre'))return
   const {identifier:id,clientX:x,clientY:y}=points[0]
   swipe={id,x,y,entry:cur,horizontalOnly:!!reading||(body.contains(target)&&body.scrollHeight>body.clientHeight)}
+  if(target===picture?.node){
+   const second=!!previous&&ev.timeStamp-previous.time<=300&&Math.hypot(x-previous.x,y-previous.y)<=24
+   swipe.tap={time:ev.timeStamp,second}
+  }
  },touchOptions)
  d.addEventListener('touchmove',ev=>{
   if(!swipe&&!pinch)return
@@ -1055,13 +1062,15 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   const points=ev.touches
   if(pinch&&picture&&points.length===2&&body.contains(picture.node)){
    ev.preventDefault()
+   pinch.moved=true
    picture.resize(pinch.scale*touchDistance(points)/pinch.distance)
    return
   }
-  if(!swipe||points.length!==1||points[0].identifier!==swipe.id||swipe.entry!==cur
-    ||(picture&&picture.scale()>1))return resetTouch()
+  if(!swipe||points.length!==1||points[0].identifier!==swipe.id||swipe.entry!==cur)return resetTouch()
   const dx=Math.abs(points[0].clientX-swipe.x),dy=points[0].clientY-swipe.y
+  if(swipe.tap&&Math.hypot(dx,dy)>=8)swipe.tap=undefined
   if(Math.max(dx,Math.abs(dy))<8)return
+  if(picture&&picture.scale()>1)return resetTouch()
   const axis=dx>1.5*Math.abs(dy)?'x':dy>1.5*dx?'y':null
   if(!axis||(swipe.axis&&axis!==swipe.axis)||(axis==='y'&&swipe.horizontalOnly)
     ||(axis==='x'&&body.scrollWidth>body.clientWidth))return resetTouch()
@@ -1070,14 +1079,27 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  },touchOptions)
  d.addEventListener('touchend',ev=>{
   // Never promote the remaining finger of a pinch to a new swipe.
-  const gesture=swipe
+  const gesture=swipe,finishedPinch=pinch
   resetTouch()
-  if(!gesture?.axis||ev.touches.length||ev.changedTouches.length!==1||!touchReady()
-    ||gesture.entry!==cur||ev.defaultPrevented||(picture&&picture.scale()>1))return
+  if(ev.defaultPrevented||!touchReady())return
+  if(finishedPinch?.moved&&picture&&body.contains(picture.node)){
+   const scale=picture.scale()
+   if(scale>=.97&&scale<=1.03)picture.resize(1)
+   return
+  }
+  if(!gesture||ev.touches.length||ev.changedTouches.length!==1||gesture.entry!==cur)return
   const end=ev.changedTouches[0]
   if(end.identifier!==gesture.id)return
-  if(ev.cancelable)ev.preventDefault()
   const dx=end.clientX-gesture.x,dy=end.clientY-gesture.y
+  if(gesture.tap&&picture&&ev.target===picture.node&&ev.timeStamp-gesture.tap.time<=250&&Math.hypot(dx,dy)<8){
+   if(gesture.tap.second){
+    if(ev.cancelable)ev.preventDefault()
+    picture.toggle()
+   }else lastTap={time:ev.timeStamp,x:end.clientX,y:end.clientY}
+   return
+  }
+  if(!gesture.axis||(picture&&picture.scale()>1))return
+  if(ev.cancelable)ev.preventDefault()
   if(gesture.axis==='y'&&dy>120&&dy>1.5*Math.abs(dx))return d.close()
   if(gesture.axis==='x'&&Math.abs(dx)>=48&&Math.abs(dx)>1.5*Math.abs(dy)){
    const control=dx<0?nextBtn:prevBtn
@@ -1279,13 +1301,63 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   liveViewCtrl.signal.addEventListener('abort',clearImage,{once:true})
   body.append(image)
   let zoom=1,angle=0
-  function update(){image.style.transform='scale('+zoom+') rotate('+angle+'deg)'}
+  function update(rotate=false){
+   // Keep the image point at the centre of the viewport when zooming or rotating.
+   const frame=body.getBoundingClientRect(),before=image.getBoundingClientRect()
+   const x=before.width?(frame.left+body.clientWidth/2-before.left)/before.width:.5
+   const y=before.height?(frame.top+body.clientHeight/2-before.top)/before.height:.5
+   if(rotate)angle+=90
+   image.style.transform='scale('+zoom+') rotate('+angle+'deg)'
+   // Move any negative overflow into the native scroll range after every transform.
+   const full=image.getBoundingClientRect()
+   const left=Math.max(0,frame.left-full.left-body.scrollLeft)
+   const top=Math.max(0,frame.top-full.top-body.scrollTop)
+   if(left||top)image.style.transform='translate('+left+'px,'+top+'px) '+image.style.transform
+   body.scrollLeft=(rotate?1-y:x)*full.width-body.clientWidth/2
+   body.scrollTop=(rotate?x:y)*full.height-body.clientHeight/2
+  }
   const resize=(value:number)=>{zoom=Math.max(.25,value);update()}
-  picture={node:image,scale:()=>zoom,resize}
+  // The fitted CSS box can be much smaller than the source. Its bounds
+  // already include the current scale and quarter-turn rotation.
+  const toggle=()=>{
+   if(!viewerReady()||!body.contains(image)||!image.complete||!image.naturalWidth||!image.naturalHeight)return
+   const sideways=angle%180!==0
+   const width=sideways?image.naturalHeight:image.naturalWidth
+   const height=sideways?image.naturalWidth:image.naturalHeight
+   const box=image.getBoundingClientRect()
+   if(!box.width||!box.height)return
+   const ratio=Math.max(width/box.width,height/box.height)
+   if(Math.abs(ratio-1)<.0001){
+    resize(1)
+    const fit=image.getBoundingClientRect()
+    if(fit.width&&fit.height)resize(Math.min(1,body.clientWidth/fit.width,body.clientHeight/fit.height))
+   }else{
+    resize(zoom*ratio)
+    // New scrollbars may have changed the max-width constraint.
+    const actual=image.getBoundingClientRect()
+    if(!actual.width||!actual.height)return
+    resize(zoom*Math.max(width/actual.width,height/actual.height))
+   }
+  }
+  picture={node:image,scale:()=>zoom,resize,toggle}
+  image.style.userSelect='none'
+  image.style.setProperty('-webkit-user-select','none')
+  image.style.touchAction='manipulation'
+  let touchInput=false
+  image.addEventListener('touchstart',()=>{touchInput=true},{passive:true,signal:liveViewCtrl.signal})
+  image.addEventListener('pointerdown',ev=>{
+   touchInput=ev.pointerType==='touch'
+   if(!touchInput)resetTouch()
+  },touchOptions)
+  image.addEventListener('dblclick',ev=>{
+   if(ev.target!==image||ev.button!==0||touchInput||ev.defaultPrevented)return
+   ev.preventDefault()
+   toggle()
+  },touchOptions)
   tools.append(
    btn('−',()=>resize(zoom-.25),'outline','缩小|Zoom out|縮小'),
    btn('+',()=>resize(zoom+.25),'outline','放大|Zoom in|拡大'),
-   btn('↻',()=>{angle+=90;update()},'outline','顺时针旋转 90°|Rotate 90° clockwise|時計回りに90度回転'),
+   btn('↻',()=>update(true),'outline','顺时针旋转 90°|Rotate 90° clockwise|時計回りに90度回転'),
    btn('1:1',()=>{zoom=1;angle=0;update()},'outline','恢复原始比例|Reset zoom and rotation|元のサイズに戻す')
   )
  }else if(isTS||kind==='video'||kind==='audio'||kind==='pdf'||kind==='office'||kind==='text'||isZip){
