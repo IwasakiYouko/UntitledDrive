@@ -219,6 +219,22 @@ const storageDriverDisplay:Record<string,string>={
  nfs:'NFS 网络共享|NFS network share|NFSネットワーク共有',
  node:'独立存储节点|Standalone storage node|独立ストレージノード'
 }
+// The public disclosure describes this site, never the location of an individual file.
+export function remoteStorageDisclosure(raw:unknown,readLang:PageLang){
+ const L=(s:string)=>pickLang(readLang,s)
+ const categories=new Set<string>()
+ let incomplete=!Array.isArray(raw)
+ if(Array.isArray(raw))for(const value of raw){
+  const key=typeof value==='string'?value.trim().toLowerCase():''
+  if(Object.hasOwn(storageDriverDisplay,key))categories.add(L(storageDriverDisplay[key]))
+  else incomplete=true
+ }
+ const names=[...categories].join(readLang==='en'?', ':'、')
+ const text=names?L('部分文件可能存放在：{categories}|Some files may be stored on {categories}|一部のファイルは{categories}に保存される場合があります').replace('{categories}',names)+
+  L('。这是本站配置的存储类别，不能据此判断您的文件实际存放在哪里。远端存储的管理者在技术上可能读取存放在那里的内容。|. These categories describe the site’s storage configuration and do not indicate where your files are stored. Remote storage operators may be able to read content stored there.|。これはサイトで設定された保存先の種類であり、ご自身のファイルの実際の保存先を示すものではありません。保存先の管理者は、そこに保存された内容を技術的に読み取れる可能性があります。'):''
+ const warning=incomplete?L('暂时无法确认本站的完整远端存储信息。|The site’s remote storage information could not be fully verified.|このサイトのリモートストレージ情報をすべて確認できませんでした。'):''
+ return {text,warning}
+}
 export function formatTermsConsent(u:Data):string{
  const ver=u?.acceptedTermsVersion
  if(typeof ver!=='number'||!Number.isFinite(ver)){
@@ -566,7 +582,7 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
     return e.baseLabel
    })
    const capLabels=dedupById(Array.isArray(sv.captchaChannels)?sv.captchaChannels:[],k=>{const lk=k.toLowerCase();return captchaChannelDisplay[lk]?L(captchaChannelDisplay[lk]):k})
-   const remoteLabels=dedupById(Array.isArray(sv.remoteStorageTypes)?sv.remoteStorageTypes:[],k=>{const lk=k.toLowerCase();return storageDriverDisplay[lk]?L(storageDriverDisplay[lk]):k})
+   const remote=remoteStorageDisclosure(sv.remoteStorageTypes,readLang)
    const svcRows:HTMLElement[]=[]
    if(oauthLabels.length){
     svcRows.push(h('li','',L('第三方登录：|Third-party sign-in: |外部ログイン：')+oauthLabels.join(sep)))
@@ -577,9 +593,8 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
    if(sv.emailEnabled===true){
     svcRows.push(h('li','',L('邮件发送渠道（通用 SMTP）：已启用，用于发送登录、验证、找回或测试邮件。|Email delivery (generic SMTP): enabled for sign-in, verification, reset, or test emails.|メール送信（汎用SMTP）：有効（ログイン・認証・再設定・テストメール送信に使用）。')))
    }
-   if(remoteLabels.length){
-    svcRows.push(h('li','',L('远端存储类别（仅列类别，不含地址与账号）：|Remote storage categories (categories only, no addresses or accounts): |リモートストレージ種別（種別のみ、アドレス・アカウント非表示）：')+remoteLabels.join(sep)))
-   }
+   if(remote.text)svcRows.push(h('li','wrap',remote.text))
+   if(remote.warning)svcRows.push(h('li','wrap',remote.warning))
    if(sv.githubConnection===true){
     svcRows.push(h('li','',L('GitHub 连接：由服务器连接，不发送用户数据。|GitHub connection: server-initiated only; no user data is sent.|GitHub 接続：サーバーから接続し、ユーザーデータは送信しません。')))
    }
@@ -587,6 +602,8 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
     h('h2','',L('当前启用的外部服务（系统按实时设置生成）|Currently enabled external services (live from settings)|現在有効な外部サービス（設定から自動生成）')),
     svcRows.length?h('ul','stack',...svcRows):h('p','muted wrap',L('目前没有启用需要向外部服务发送用户数据的功能。|No features that send user data to external services are currently enabled.|現在、外部サービスへユーザーデータを送信する機能は有効になっていません。'))
    ))
+  }else if(!opts?.historical){
+   container.append(h('p','wrap',remoteStorageDisclosure(undefined,readLang).warning))
   }
 
   if(data.retention&&typeof data.retention==='object'){

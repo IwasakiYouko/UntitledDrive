@@ -2168,6 +2168,23 @@ func TestSitePagesAndIPTruncationBoundary(t *testing.T) {
 		t.Fatalf("LEG-03.1 live services disclosure mismatch: %v", liveSvc)
 	}
 
+	// POOL-16: U7 reads the same public categories, even when several pools share a driver.
+	d.rows("insert into pools(id,name,driver,status,budget,weight,marker,profile,endpoint_id) values('pool-priv-2','SecondPrivatePool','s3','active',1048576,1,'mk2','profile-two','ep-two'),('pool-priv-3','ThirdPrivatePool','sftp','active',1048576,1,'mk3','profile-three','ep-three')")
+	settingsPrivacy := callDrive("GET", "/api/v1/pages/privacy", cookieUser, nil, nil)
+	if settingsPrivacy.Code != 200 {
+		t.Fatalf("U7 privacy disclosure: %d", settingsPrivacy.Code)
+	}
+	services := M(decodeJSON(t, settingsPrivacy)["services"].(map[string]any))
+	types, _ := services["remoteStorageTypes"].([]any)
+	if len(types) != 2 || types[0] != "s3" || types[1] != "sftp" {
+		t.Fatal("expected one public category per remote driver")
+	}
+	for _, secret := range []string{"SecondPrivatePool", "ThirdPrivatePool", "pool-priv-", "profile-two", "ep-two", "profile-three", "ep-three"} {
+		if strings.Contains(settingsPrivacy.Body.String(), secret) {
+			t.Fatal("U7 disclosure exposed private pool details")
+		}
+	}
+
 	// 4. Admin draft isolation, permissions, version conflict, trilingual fallback (THM-09 / D62), and legacy row preservation.
 	if r := callDrive("GET", "/api/v1/admin/pages/privacy", cookieUser, nil, nil); r.Code != 403 {
 		t.Fatalf("regular user /admin/pages expected 403, got %d", r.Code)

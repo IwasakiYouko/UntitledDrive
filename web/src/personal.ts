@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {canResume, isCancelPending, cancelUploadSession, reconcileUploadsWithServer, verifyUploadRecord, getActiveUploadTaskState, focusActiveUploadTask, resumeTransfer, type TaskRowState} from './upload'
-import {attachImageCropPicker, formatTermsConsent, type CropVerifyResult} from './pages'
+import {attachImageCropPicker, formatTermsConsent, normalizeLangCode, remoteStorageDisclosure, type CropVerifyResult} from './pages'
 import {api, post, patch, del, list, response, id, query, base, ApiError, type Data, type User} from './api'
 import {
   h, div, row, card, btn, link, go, topErrorForm, input, field, itemField,
@@ -2374,6 +2374,42 @@ function uploadsView(user:User,signal?:AbortSignal){
  void fetchUploads({showLoading:true})
  return box
 }
+function storageNotice(user:User,nextHeading:HTMLElement,signal?:AbortSignal){
+ // A language change can leave this settings view mounted to protect an unsaved draft.
+ const readLang=normalizeLangCode(lang()),loading=t('加载中…|Loading…|読み込み中…')
+ const summary=h('p','wrap'),status=h('p','error wrap')
+ const retryLabel=t(retry),retryBtn=btn(retryLabel,()=>void read())
+ const section=card(title('存储|Storage|ストレージ'),summary,status,retryBtn)
+ section.lang=readLang
+ section.hidden=true
+ status.role='status'
+ const current=()=>!signal?.aborted&&section.isConnected&&state.user?.id===user.id
+ async function read(){
+  if(!current()||retryBtn.getAttribute('aria-disabled')==='true')return
+  // Keep the retry button mounted and focusable until the result is known.
+  retryBtn.setAttribute('aria-disabled','true')
+  retryBtn.textContent=loading
+  const data=await api('/pages/privacy','GET',undefined,signal).catch(()=>null)
+  if(!current())return
+  const {text,warning}=remoteStorageDisclosure(data?.services?.remoteStorageTypes,readLang)
+  const moveFocus=!warning&&section.contains(document.activeElement)&&!document.querySelector('dialog[open]')
+  section.hidden=!text&&!warning
+  summary.hidden=!text
+  summary.textContent=text
+  status.textContent=warning
+  retryBtn.hidden=!warning
+  retryBtn.removeAttribute('aria-disabled')
+  retryBtn.textContent=retryLabel
+  if(moveFocus){
+   const target=text?summary:nextHeading
+   target.tabIndex=-1
+   target.focus({preventScroll:true})
+  }
+ }
+ requestAnimationFrame(()=>void read())
+ return section
+}
+
 export function account(page:string,signal?:AbortSignal){
  if(page!=='settings')pendingSettingsFocus=null
  if(page==='devices'||page==='connections')return lazyMount(async ()=>(await lazyChunk(()=>import('./access'))).connections(page,signal),signal)
@@ -2778,6 +2814,7 @@ export function account(page:string,signal?:AbortSignal){
  displayNameEl.addEventListener('input',syncDisplayNameDraft)
  displayNameEl.addEventListener('compositionend',syncDisplayNameDraft)
  registerUnsavedGuard(()=>displayNameDirty,signal)
+ const securityHeading=title(security)
  box.append(card(appearance(),customSchemeFallbackNotice(),field('时区（IANA，跨设备同步）|Timezone (IANA, synced across devices)|タイムゾーン（IANA・端末間で同期）',tzSel),avatarBox,topErrorForm(save,async v=>{
   const dn=validateDisplayNameInput(String(v.displayName||''),false)
   if(dn.error)throw Error(dn.error)
@@ -2796,7 +2833,8 @@ export function account(page:string,signal?:AbortSignal){
   pendingSettingsFocus='profile-display-name'
   await refresh()
  },field(labels.displayName,displayNameEl,true)),facts({username:user.username,role:user.role,quota:user.quota}),row(h('small','muted',t('服务条款同意记录|Terms agreement record|利用規約の同意記録')),termsConsentEl,link('查看条款|View terms|規約を見る','terms','outline')),emailRow),
- card(row(title(security),totpStatusBadge),totpPolicyNotice,totpInfo,totpButtons,passwordBlock),
+ storageNotice(user,securityHeading,signal),
+ card(row(securityHeading,totpStatusBadge),totpPolicyNotice,totpInfo,totpButtons,passwordBlock),
  card(...notifCardKids),
  card(title(session),sessionsLive,sessionsGeo,row(sessionsRefreshBtn,kickOthersBtn),sessions))
  if(user.role==='user'){
