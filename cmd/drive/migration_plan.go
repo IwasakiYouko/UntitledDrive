@@ -90,7 +90,28 @@ func migrationTagFor(a M, st os.FileInfo) string {
 		a.s("marker"), a.s("source"), a.s("hash"), a.n("size"), a.s("name"), s.Dev, s.Ino}))
 }
 
+// Only classify the operation's own errno. A wrapped path error may
+// come from opening the directory before the operation was attempted.
+func checkMigrationSupport(err error, operation string) {
+	if err == syscall.EOPNOTSUPP {
+		fail(503, "migration_unsupported", "目标池文件系统不支持限速迁移所需的"+operation+"，源文件已保留。请检查文件系统和挂载选项，确认支持后重试")
+	}
+}
+
+// Reservation and cleanup callers must still treat an unreadable tag as unverified.
 func ownedMigrationPart(a M, f *os.File, name string) (int64, bool) {
+	return inspectMigrationPart(a, f, name, false)
+}
+
+func requireMigrationPartSize(a M, f *os.File, name string) int64 {
+	size, ok := inspectMigrationPart(a, f, name, true)
+	if !ok {
+		partConflict()
+	}
+	return size
+}
+
+func inspectMigrationPart(a M, f *os.File, name string, reportUnsupported bool) (int64, bool) {
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() || st.Sys().(*syscall.Stat_t).Nlink != 1 ||
 		st.Size() < a.n("pos") || st.Size() > a.n("size") || !simple.MatchString(a.s("ticket")) {
@@ -98,6 +119,9 @@ func ownedMigrationPart(a M, f *os.File, name string) (int64, bool) {
 	}
 	var tag [64]byte
 	n, err := syscall.Getxattr(fmt.Sprintf("/proc/self/fd/%d", f.Fd()), migrationTag, tag[:])
+	if reportUnsupported {
+		checkMigrationSupport(err, "用户扩展属性")
+	}
 	if err != nil || n != len(tag) || string(tag[:]) != migrationTagFor(a, st) {
 		return 0, false
 	}
@@ -112,13 +136,18 @@ func createMigrationPart(a M) {
 	must(err)
 	defer dir.Close()
 	f, err := anonymousMigrationFile(dir)
+	checkMigrationSupport(err, "匿名临时文件")
 	must(err)
 	defer f.Close()
 	st, err := f.Stat()
 	must(err)
-	must(syscall.Setxattr(fmt.Sprintf("/proc/self/fd/%d", f.Fd()), migrationTag, []byte(migrationTagFor(a, st)), 1))
+	err = syscall.Setxattr(fmt.Sprintf("/proc/self/fd/%d", f.Fd()), migrationTag, []byte(migrationTagFor(a, st)), 1)
+	checkMigrationSupport(err, "用户扩展属性")
+	must(err)
 	must(f.Sync())
-	must(linkMigrationFile(dir, f, a.s("name")))
+	err = linkMigrationFile(dir, f, a.s("name"))
+	checkMigrationSupport(err, "硬链接")
+	must(err)
 	must(dir.Sync())
 }
 
@@ -163,10 +192,7 @@ func (d *db) migrationPart(j, b M) (M, *os.File) {
 			f.Close()
 		}
 	}()
-	size, ok := ownedMigrationPart(a, f, name)
-	if !ok {
-		partConflict()
-	}
+	size := requireMigrationPartSize(a, f, name)
 	// Only the database offset was committed. Discard a speculative suffix
 	// on this pinned descriptor, never by reopening a path for truncation.
 	if size > a.n("pos") {

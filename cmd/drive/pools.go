@@ -1446,8 +1446,8 @@ func (d *db) runJob() {
 		}
 		must(f.Sync())
 		if part != nil {
-			pos, ok := ownedMigrationPart(part, f, tmpBase)
-			if !ok || pos != part.n("pos")+allow {
+			pos := requireMigrationPartSize(part, f, tmpBase)
+			if pos != part.n("pos")+allow {
 				partConflict()
 			}
 			if allow < left {
@@ -1465,9 +1465,7 @@ func (d *db) runJob() {
 			fail(500, "corrupt", "目标副本校验失败")
 		}
 		if part != nil {
-			if _, ok := ownedMigrationPart(part, f, tmpBase); !ok {
-				partConflict()
-			}
+			requireMigrationPartSize(part, f, tmpBase)
 			require(d.one("delete from migration_parts where job=$1 and object=$2 and ticket=$3 returning job", j.s("id"), blob, part.s("ticket")))
 		}
 		must(f.Close())
@@ -1528,6 +1526,9 @@ func (d *db) runJob() {
 				tmpRemoved = true
 				syncJobPoolFn(dest)
 			} else {
+				if part != nil {
+					checkMigrationSupport(renameErr, "无覆盖重命名")
+				}
 				must(renameErr)
 			}
 		}

@@ -429,6 +429,14 @@ function formatPoolJobError(err:unknown):string{
   return reason+t('源内容已保留。请在旧副本回收后重试此任务。|The source content is intact. Retry this job after cleanup.|元のデータは保持されています。回収後にこのタスクを再試行してください。')
  }
  if(s.includes('迁移缺少有效的远端传输记录'))return t('无法确认远端传输记录，当前对象仍在源池。|Remote transfer record unavailable. The current object remains on the source pool.|リモート転送記録を確認できません。対象は移行元に残っています。')
+ if(s.startsWith('目标池文件系统不支持限速迁移所需的')){
+  const feature=s.includes('匿名临时文件')?t('匿名临时文件|anonymous temporary files|匿名一時ファイル')
+   :s.includes('用户扩展属性')?t('用户扩展属性|user extended attributes|ユーザー拡張属性')
+   :s.includes('硬链接')?t('硬链接|hard links|ハードリンク')
+   :s.includes('无覆盖重命名')?t('无覆盖重命名|renaming without overwriting existing files|既存ファイルを上書きしない名前変更')
+   :t('文件操作|file operations|ファイル操作')
+  return t('目标池的文件系统不支持限速迁移所需的%feature。源文件已保留。请检查文件系统和挂载选项，确认支持后重试。|The target file system does not support %feature required for rate-limited migration. The source file is intact. Check the file system and mount options, then retry once support is available.|移行先のファイルシステムは速度制限付きの移行に必要な%featureに対応していません。元のファイルは保持されています。ファイルシステムとマウント設定を見直し、対応を確認してから再試行してください。').replace('%feature',feature)
+ }
  if(s.includes('迁移临时文件身份无法核实'))return t('无法确认临时文件属于本次迁移。任务已停止，原文件已保留。请检查目标池后重试。|The temporary file could not be verified as part of this migration. The job stopped and the original file was kept. Check the target pool before retrying.|一時ファイルがこの移行のものか確認できないため、タスクを停止しました。元のファイルは保持されています。移行先プールを確認してから再試行してください。')
  if(s.includes('迁移范围已失效'))return t('迁移范围已失效或对象归属已变化，请核对后重试或取消任务。|The migration scope or object ownership changed. Check it before retrying or cancel the job.|移行範囲が無効になったか所有者が変わりました。確認して再試行するかタスクを中止してください。')
  if(s.includes('存储目录不可访问或不可写'))return t('存储目录不可访问或不可写，请检查磁盘挂载与权限后重试。|Storage directory is not accessible or writable. Check disk mounts and permissions before retrying.|ストレージディレクトリにアクセスまたは書き込みできません。マウントと権限を確認してから再試行してください。')
