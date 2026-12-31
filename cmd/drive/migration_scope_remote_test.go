@@ -638,3 +638,158 @@ func TestMountedMigrationExpiryRetry(t *testing.T) {
 		purge(obj, skip, key)
 	}
 }
+
+// Interleave committed file edits with the actual readback of each object.
+// The synthetic endpoint withholds the GET body until the edit has returned.
+func TestWholeRemoteMigrationVersionChanges(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	const src, dst, owner = "edit-src", "edit-remote", "edit-owner"
+	const old, newer = "original", "replacement"
+	const physical = int64(len(old) + len(newer))
+	admin := seedUserSession(d, "edit-admin", "superadmin", 64<<20)
+	user := seedUserSession(d, owner, "user", 64<<20)
+	prevProfiles, prevExec := profiles, remoteExec
+	t.Cleanup(func() { profiles, remoteExec = prevProfiles, prevExec })
+	p := profile{Driver: "s3", URL: "https://127.0.0.1:8495/synthetic", Region: "test", Approved: true}
+	profiles = map[string]profile{"edit": p}
+	d.addPool(src, src, 64<<20, 1)
+	d.addPool(dst, dst, 64<<20, 1)
+	d.rows("update users set pool=$1 where id=$2", src, owner)
+	marker := d.one("update pools set driver='s3',profile='edit',endpoint_id=$1 where id=$2 returning marker", p.identity(), dst).s("marker")
+	stored := map[string][]byte{}
+	var beforeReply func(string)
+	remoteExec = func(got profile, op, name string, file *os.File, out io.Writer) (string, int) {
+		if got != p {
+			t.Fatal("unexpected remote profile")
+		}
+		switch {
+		case op == "GET" && name == "drive-"+dst:
+			_, _ = io.WriteString(out, marker)
+		case op == "PUT" && stored[name] == nil:
+			data, err := io.ReadAll(file)
+			must(err)
+			stored[name] = data
+		case op == "GET" && stored[name] != nil:
+			if edit := beforeReply; edit != nil {
+				beforeReply = nil
+				edit(name)
+			}
+			_, _ = out.Write(stored[name])
+		default:
+			t.Fatalf("unexpected or repeated remote operation: %s", op)
+		}
+		return "200", 0
+	}
+
+	upload := func(data, match string) M {
+		t.Helper()
+		body, ct := multipartBody(t, "", "note.txt", []byte(data))
+		headers := map[string]string{"Content-Type": ct}
+		if match != "" {
+			headers["If-Match"] = `"` + match + `"`
+		}
+		r := callDrive("POST", "/api/v1/files?conflict=overwrite", user, body, headers)
+		if r.Code != 200 {
+			t.Fatalf("upload: HTTP %d", r.Code)
+		}
+		return decodeJSON(t, r)
+	}
+	first := upload(old, "")
+	file, v1 := first.s("id"), first.s("versionId")
+	path := "/api/v1/files/" + file
+	read := func(version, want string) {
+		t.Helper()
+		url := path + "/download"
+		if version != "" {
+			url += "?versionId=" + version
+		}
+		r := callDrive("GET", url, user, nil, nil)
+		if r.Code != 200 || r.Body.String() != want {
+			t.Fatalf("version %q: HTTP %d, wrong content", version, r.Code)
+		}
+	}
+	r := callDrive("POST", "/api/v1/admin/pools/"+src+"/migrate", admin,
+		strings.NewReader(jsonStr(M{"targetId": dst})), map[string]string{"Content-Type": "application/json"})
+	if r.Code != 200 {
+		t.Fatalf("queue: HTTP %d", r.Code)
+	}
+	job := decodeJSON(t, r).s("id")
+	step := func() M {
+		d.rows("begin")
+		d.rows("select pg_advisory_xact_lock(915277)")
+		d.runJob()
+		d.rows("commit")
+		return d.enrichJob(d.one("select * from jobs where id=$1", job))
+	}
+	transfer := func(version, content string, done int64, edit func()) string {
+		t.Helper()
+		j := step()
+		wait := d.one(`select m.object,t.remote_name from migration_pending m
+			join versions v on v.blob=m.object join blobs b on b.id=m.object
+			join transfers t on t.object=m.object and t.pool=$3
+			where m.job=$1 and v.id=$2 and b.pool=$4 and t.status='queued'`, job, version, dst, src)
+		if j.s("status") != "queued" || j.n("done") != done || j.n("remotePending") != 1 || wait == nil {
+			t.Fatalf("expected a separate transfer for version %s: %v", version, j)
+		}
+		beforeReply = func(key string) {
+			if key != wait.s("remote_name") || string(stored[key]) != content {
+				t.Fatal("readback did not match the waiting object")
+			}
+			edit()
+		}
+		d.rows("begin")
+		release := d.push()
+		d.rows("commit")
+		if release != nil {
+			release()
+		}
+		obj := wait.s("object")
+		if beforeReply != nil || d.one("select pool from blobs where id=$1", obj).s("pool") != src ||
+			d.one("select from job_objects where job=$1 and object=$2", job, obj) != nil {
+			t.Fatal("missing readback or premature switch")
+		}
+		j = step()
+		if j.n("done") != done+1 || j.n("remaining") != 1-done || d.one(`select from job_objects jo join blobs b on b.id=jo.object
+			where jo.job=$1 and jo.object=$2 and b.pool=$3`, job, obj, dst) == nil {
+			t.Fatalf("wrong switch for version %s: %v", version, j)
+		}
+		return obj
+	}
+
+	var v2 string
+	a := transfer(v1, old, 0, func() {
+		replacement := upload(newer, v1)
+		v2 = replacement.s("versionId")
+		if replacement.s("id") != file || replacement.b("conflictCopy") || v2 == "" || v2 == v1 {
+			t.Fatal("expected overwrite on the same file")
+		}
+	})
+	if d.one("select pool from tree where id=$1 and version_id=$2", file, v2).s("pool") != src ||
+		d.user(owner).n("used") != physical || d.one(poolSQL+" where id=$1", dst).n("used") != int64(len(old)) {
+		t.Fatal("first receipt moved or charged the replacement")
+	}
+	read("", newer)
+	read(v1, old)
+	b := transfer(v2, newer, 1, func() {
+		if r := callDrive("POST", path+"/versions/"+v1+"/restore", user, nil, nil); r.Code != 204 {
+			t.Fatalf("restore: HTTP %d", r.Code)
+		}
+	})
+	j := step()
+	history := d.rows("select id,blob from versions where file=$1 order by seq", file)
+	if len(history) != 3 || d.one("select version_id from tree where id=$1", file).s("version_id") != history[2].s("id") ||
+		history[0].s("id") != v1 || history[1].s("id") != v2 ||
+		history[2].s("id") == v1 || history[2].s("id") == v2 || a == b ||
+		history[0].s("blob") != a || history[1].s("blob") != b || history[2].s("blob") != a {
+		t.Fatalf("restore did not preserve the three versions: %v", history)
+	}
+	read("", old)
+	read(v1, old)
+	read(v2, newer)
+	if j.s("status") != "done" || j.n("done") != 2 || j.n("trackedObjects") != 2 || len(stored) != 2 ||
+		d.one("select from migration_pending where job=$1", job) != nil ||
+		d.one(poolSQL+" where id=$1", dst).n("used") != physical || d.one(poolSQL+" where id=$1", src).n("used") != physical ||
+		d.user(owner).n("used") != physical+int64(len(old)) || d.reservedQuota(owner) != 0 {
+		t.Fatalf("wrong migration completion or accounting: %v", j)
+	}
+}
