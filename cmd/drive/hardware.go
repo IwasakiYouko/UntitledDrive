@@ -51,7 +51,7 @@ type benchTargetInfo struct {
 	Free         int64
 	Writable     int64
 	HasFS        bool
-	SameFSAsBulk   bool
+	SameFSAsBulk   *bool // nil when either filesystem could not be inspected
 	dir            string // never serialized to JSON
 	expectedDev    uint64
 	expectedMarker string
@@ -74,8 +74,8 @@ func (t benchTargetInfo) toMap() M {
 		m["free"] = t.Free
 		m["writable"] = t.Writable
 	}
-	if t.Target == "fast" && t.Configured && t.HasFS {
-		m["sameFsAsBulk"] = t.SameFSAsBulk
+	if t.Target == "fast" && t.Configured && t.HasFS && t.SameFSAsBulk != nil {
+		m["sameFsAsBulk"] = *t.SameFSAsBulk
 	}
 	return m
 }
@@ -372,7 +372,8 @@ func (c *request) inspectBenchTargets() []benchTargetInfo {
 				fastTarget.Writable = max(int64(0), ffs.rawWritable)
 				fastTarget.Media, fastTarget.MediaReason = detectBlockMedia(resolved)
 				if rerr == nil {
-					fastTarget.SameFSAsBulk = ffs.dev == rfs.dev
+					same := ffs.dev == rfs.dev
+					fastTarget.SameFSAsBulk = &same
 				}
 				if ffs.free < benchMinFree || ffs.rawWritable <= 0 {
 					fastTarget.Status = "low_space"

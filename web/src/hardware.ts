@@ -326,6 +326,7 @@ export function hardwarePanel(opts:HardwarePanelOptions){
    if(item.configured)infoParts.push(t('介质|Media|媒体')+': '+mediaLabel(String(item.media||'unknown'),String(item.mediaReason||'')))
    if(id==='fast'&&item.configured&&item.sameFsAsBulk===true)infoParts.push(t('与 BULK_DIR 同一文件系统（未跨文件系统分离）|Same FS as BULK_DIR (not separated)|BULK_DIR と同一FS（未分離）'))
    else if(id==='fast'&&item.configured&&item.sameFsAsBulk===false)infoParts.push(t('与 BULK_DIR 不同文件系统（物理独立盘须在宿主机核实）|Distinct FS from BULK_DIR (verify physical disk on host)|BULK_DIR と別FS（物理ディスク独立性はホストで確認）'))
+   else if(id==='fast'&&item.configured)infoParts.push(t('无法确认 FAST_DIR 与 BULK_DIR 是否位于同一文件系统|Could not determine whether FAST_DIR and BULK_DIR share a filesystem|FAST_DIR と BULK_DIR が同じファイルシステム上にあるか確認できません'))
    const reasonText=item.reason?targetReasonText(id,String(item.reason)):''
    return h('li','envCheckItem stack '+(item.ready?'pass':item.configured?'warn':'unknown'),
     h('div','row envCheckHead',h('strong','wrap',name),h('div','envCheckBadges',h('span',badgeCls,badgeText))),
