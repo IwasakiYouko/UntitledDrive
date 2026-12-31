@@ -420,7 +420,7 @@ func runHeldTransferReview(t *testing.T, isolate bool) {
 		}
 		return decodeJSON(t, rec)
 	}
-	var key, mode string
+	var key, mode, restoredTicket string
 	var puts, probes, objectReads int
 	var duringRead func()
 	remoteExec = func(got profile, op, name string, src *os.File, dst io.Writer) (string, int) {
@@ -449,7 +449,12 @@ func runHeldTransferReview(t *testing.T, isolate bool) {
 		}
 		if op == "PUT" {
 			puts++
-			if d.one("select from transfer_unissued where remote_name=$1", key) != nil {
+			x := d.one("select ticket from transfer_unissued where remote_name=$1", key)
+			if restoredTicket != "" {
+				if x == nil || x.s("ticket") != restoredTicket {
+					t.Fatal("resend lost the restored key's isolation")
+				}
+			} else if x != nil {
 				t.Fatal("PUT preceded durable ticket consumption")
 			}
 			return "501", 22
@@ -465,6 +470,16 @@ func runHeldTransferReview(t *testing.T, isolate bool) {
 			return "200", 0
 		}
 		return "404", 22
+	}
+	failThree := func(obj string) {
+		for range 3 {
+			d.rows("update transfers set retry_at=now() where object=$1", obj)
+			w := connect()
+			w.rows("begin")
+			w.push()
+			w.rows("commit")
+			w.close()
+		}
 	}
 	var beforeRedirect func()
 	prepare := func(obj, target string, dispatched bool) M {
@@ -489,22 +504,15 @@ func runHeldTransferReview(t *testing.T, isolate bool) {
 				t.Fatal("worker rollback restored a consumed ticket")
 			}
 		}
-		for range 3 {
-			d.rows("update transfers set retry_at=now() where object=$1", obj)
-			w := connect()
-			w.rows("begin")
-			w.push()
-			w.rows("commit")
-			w.close()
+		failThree(obj)
+		if beforeRedirect != nil {
+			beforeRedirect()
 		}
 		ref := func(status string) M {
 			tr := require(d.one("select * from transfers where pool=$1 and object=$2 and status=$3", pid, obj, status))
 			return M{"poolId": pid, "objectId": obj, "transferTag": transferTag(pid, obj, key, tr.s("updated"))}
 		}
 		req := ref("failed")
-		if beforeRedirect != nil {
-			beforeRedirect()
-		}
 		req["targetId"] = target
 		post(super, "redirect", req, 200)
 		return ref("held")
@@ -522,6 +530,9 @@ func runHeldTransferReview(t *testing.T, isolate bool) {
 		// redirected after isolation, updating its transaction identity.
 		oldHold, oldKey := ref, key
 		beforeRedirect = func() {
+			d.retryPoolTransfers(pid)
+			restoredTicket = isolatedTicketPrefix + require(d.one(`select x.ticket from transfer_unissued x
+				join transfers t using(pool,object,remote_name) where x.pool=$1 and x.remote_name=$2 and t.status='queued'`, pid, key)).s("ticket")
 			before := probes
 			console := &request{db: d, uid: "console", role: "superadmin"}
 			for _, want := range []int64{2, 0} {
@@ -536,16 +547,29 @@ func runHeldTransferReview(t *testing.T, isolate bool) {
 			if probes != before || objectReads != 0 || puts != 0 {
 				t.Fatal("isolation triggered remote I/O")
 			}
+			mode = "missing"
+			failThree("review-restored")
+			if puts != 3 {
+				t.Fatal("restored key did not reach three failed sends")
+			}
+			restoredTicket = ""
 		}
 		ref = prepare("review-restored", "default", false)
 		beforeRedirect = nil
+		reads := objectReads
 		mode = "missing"
 		review("held", "unconfirmed")
-		if objectReads != 1 {
+		if objectReads != reads+1 {
 			t.Fatal("post-isolation redirect skipped independent object check")
 		}
-		ref, key = oldHold, oldKey
 		mode = "present"
+		review("held", "isolated_present")
+		ref["confirm"] = true
+		post(super, "reconcile", ref, 409)
+		if d.one(poolSQL+" where id=$1", pid).n("used") != 2*n {
+			t.Fatal("resend changed the restored holds' physical usage")
+		}
+		ref, key = oldHold, oldKey
 		duringRead = func() {
 			d.rows("insert into replicas(blob,pool) values($1,$2)", ref.s("objectId"), pid)
 		}
@@ -554,7 +578,7 @@ func runHeldTransferReview(t *testing.T, isolate bool) {
 		review("held", "isolated_present")
 		ref["confirm"] = true
 		post(super, "reconcile", ref, 409)
-		if objectReads != 3 || puts != 0 || d.one("select from garbage where pool=$1", pid) != nil ||
+		if objectReads != reads+4 || puts != 3 || d.one("select from garbage where pool=$1", pid) != nil ||
 			d.one("select count(*) n from audit where action='dr-isolate-transfer-proofs'").n("n") != 2 {
 			t.Fatal("isolated review skipped readback, scheduled collection or lost audit")
 		}

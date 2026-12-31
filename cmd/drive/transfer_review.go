@@ -56,11 +56,17 @@ func consumeUnissued(pool, obj, key, ticket string) {
 	d := connect()
 	defer d.close()
 	d.rows("begin")
-	if d.one(`delete from transfer_unissued x using transfers t,pools p
+	const match = `
 		where x.pool=$1 and x.object=$2 and x.remote_name=$3 and x.ticket=$4
 		and t.pool=x.pool and t.object=x.object and t.remote_name=x.remote_name and t.status='queued'
-		and p.id=x.pool and p.endpoint_id=x.endpoint and p.marker=x.marker and p.profile=x.profile and p.driver=x.driver
-		returning x.ticket`, pool, obj, key, ticket) == nil {
+		and p.id=x.pool and p.endpoint_id=x.endpoint and p.marker=x.marker and p.profile=x.profile and p.driver=x.driver`
+	query := `delete from transfer_unissued x using transfers t,pools p` + match + ` returning x.ticket`
+	if strings.HasPrefix(ticket, isolatedTicketPrefix) {
+		// A restored marker guards this key across retries and redirects.
+		// Validate it without consuming it. The worker already locks t.
+		query = `select x.ticket from transfer_unissued x,transfers t,pools p` + match + ` for update of x`
+	}
+	if d.one(query, pool, obj, key, ticket) == nil {
 		conflict()
 	}
 	if outcome, _ := d.commitExplicit(); outcome != txCommitConfirmed {
