@@ -5332,7 +5332,7 @@ function records(key:string,signal?:AbortSignal){
      let sourceBlockedMsg=''
      let targetWarnMsg=''
      let refreshErrMsg=''
-     type PoolAttempt={targetId:string; scope:MigrationScope|null; preJobIds:Set<string>; preJobIdsReliable:boolean}
+     type PoolAttempt={targetId:string; targetLabel:string; scope:MigrationScope|null; preJobIds:Set<string>; preJobIdsReliable:boolean}
      let uncertainAttempt:PoolAttempt|null=null
      let uncertainCandidates:Data[]=[]
      let uncertainMsg=''
@@ -5661,7 +5661,7 @@ function records(key:string,signal?:AbortSignal){
        syncSubmitState()
        throw Error(t('该存储池已有同类任务提交正在等待服务器响应，请稍候完成后再操作。|A submission for this pool and operation is already awaiting server response; wait for it to finish.|このプールに対する同種の送信がサーバー応答待ちです。完了までお待ちください。'))
       }
-      const attemptMeta={targetId:chosenId,scope:selectedScope,preJobIds,preJobIdsReliable}
+      const attemptMeta:PoolAttempt={targetId:chosenId,targetLabel:chosenLabel,scope:selectedScope,preJobIds,preJobIdsReliable}
       poolOpInFlightKeys.add(opLockKey)
       const mySubmitSeq=++submitSeq
       const ctrl=new AbortController()
