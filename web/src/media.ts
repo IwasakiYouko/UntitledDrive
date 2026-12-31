@@ -4455,6 +4455,7 @@ export function publicView(token:string,signal?:AbortSignal){
   const currentTarget=()=>(activeReq&&activeReq.parent===parent)?activeReq:(failedReq&&failedReq.parent===parent)?failedReq:committed
   const backBtn=btn(back,()=>{
    if(signal?.aborted||!box.isConnected)return
+   if(committed.query){clearSearch();return}
    const curTrail=committed.trail
    const prevTrail=curTrail.length>1?curTrail.slice(0,-1):[]
    const prevParent=prevTrail.length?prevTrail[prevTrail.length-1].id:''
@@ -4642,14 +4643,19 @@ export function publicView(token:string,signal?:AbortSignal){
   const requestFocus=document.activeElement
   const canFocusResult=()=>canFocusBox()&&(document.activeElement===requestFocus||document.activeElement===document.body)
   try{
-   const params:Record<string,string>={parentId:req.parent,order:req.order}
+   // LNK-10 searches the whole share. Keep the originating folder in
+   // navigation state for Clear, without narrowing the search request.
+   const params:Record<string,string>={order:req.order}
    if(req.query)params.q=req.query
+   else params.parentId=req.parent
    const r=await api(key+query(params),'GET',undefined,ctrl.signal)
    if(seq!==browseSeq||ctrl.signal.aborted||signal?.aborted||!box.isConnected)return
    const rootName=String(r.file?.name||'')
    let nextTrail:PublicCrumb[]
    if(!req.parent){
     nextTrail=[{id:'',name:rootName}]
+   }else if(req.query){
+    nextTrail=reqTrail
    }else if(reqTrail.length){
     nextTrail=reqTrail.map((c,i)=>i===reqTrail.length-1&&!c.viaSearch&&rootName?{...c,name:rootName}:c)
     if(nextTrail[nextTrail.length-1].id!==req.parent){
@@ -4663,6 +4669,7 @@ export function publicView(token:string,signal?:AbortSignal){
    const currentParent=req.parent
    const currentTrail=nextTrail.map(c=>({...c}))
    const currentQuery=req.query
+   const resultTrail=currentQuery?[{id:'',name:rootName}]:currentTrail
    const currentOrder=req.order
    const rawAll:Entry[]=r.file.kind==='file'?[r.file]:(Array.isArray(r.items)?r.items:[])
    const seenIds=new Set<string>()
@@ -4704,7 +4711,7 @@ export function publicView(token:string,signal?:AbortSignal){
       const crumbName=relPath?`${relPath} / ${x.name}`:x.name
       void browse({
        parent:x.id,
-       trail:[...currentTrail,{id:x.id,name:crumbName,viaSearch:Boolean(relPath)}],
+       trail:[...resultTrail,{id:x.id,name:crumbName,viaSearch:Boolean(currentQuery)}],
        query:'',
        order:currentOrder,
        historyMode:'push',
@@ -4772,7 +4779,7 @@ export function publicView(token:string,signal?:AbortSignal){
    })():null
    const previewOnlyHint=r.previewOnly?hint('仅预览（仅隐藏下载入口，无法阻止截图或录屏）|Preview only (hides download controls only; cannot prevent screenshots or recording)|プレビューのみ（ダウンロードボタンを隠すのみで、画面キャプチャは防げません）'):null
    const noteEl=r.note?renderNote(String(r.note)):null
-   const crumbNav=r.file.kind==='folder'?renderCrumbs(currentTrail,currentOrder):null
+   const crumbNav=r.file.kind==='folder'?renderCrumbs(resultTrail,currentOrder):null
    let headingEl:HTMLHeadingElement
    let searchInputEl:HTMLInputElement|null=null
    let sortBtnEl:HTMLButtonElement|null=null
@@ -4915,7 +4922,7 @@ export function publicView(token:string,signal?:AbortSignal){
     if(canFocusResult())box.querySelector<HTMLInputElement>('input[name="password"]')?.focus({preventScroll:true})
     return
    }
-   if(e instanceof ApiError&&(e.status===410||(e.status===404&&!req.parent))){
+   if(e instanceof ApiError&&(e.status===410||(e.status===404&&(!req.parent||req.query)))){
     renderTerminalState(e,Boolean(req.focusKind)&&canFocusResult())
     return
    }
@@ -5059,8 +5066,9 @@ export function publicView(token:string,signal?:AbortSignal){
   const prevParent=activeReq?.parent||failedReq?.parent||committed.parent
   browseSeq++
   document.querySelectorAll<HTMLDialogElement>('dialog[open]').forEach(dlg=>{dlg.dataset.skipExitFocus='1';dlg.close()})
-  const returningToParent=Boolean(prevParent&&prevParent!==st.parent&&(!st.query||
-   (prevParent===committed.parent&&committed.trail[committed.trail.length-2]?.id===st.parent)))
+  const returningToParent=Boolean(prevParent&&(st.query
+   ?!committed.query&&prevParent===committed.parent&&committed.trail[committed.trail.length-1]?.viaSearch
+   :prevParent!==st.parent))
   void browse({
    parent:st.parent,
    trail:st.trail,
