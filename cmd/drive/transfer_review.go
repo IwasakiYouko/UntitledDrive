@@ -67,7 +67,7 @@ func consumeUnissued(pool, obj, key, ticket string) {
 // ticket never means absent. A distinct old generation cannot use this tag.
 func (c *request) reviewSnapshot(pool, obj, tag string) (M, string) {
 	h := c.one(`select h.*,t.updated,p.profile,p.driver,b.pool as current_pool,
-		dest.marker as next_marker,dest.endpoint_id as next_endpoint,
+		dest.id as live_target,dest.marker as next_marker,dest.endpoint_id as next_endpoint,
 		cur.marker as current_marker,cur.endpoint_id as current_endpoint,g.eligible as garbage_at,
 		(b.id is null or (b.size=h.size and b.hash=h.hash)) as intact,
 		(exists(select from live_redirect_claims where object=h.object)
@@ -103,19 +103,33 @@ func (c *request) reviewSnapshot(pool, obj, tag string) (M, string) {
 	if !c.poolWritableHealthy(pool) {
 		return nil, "unavailable"
 	}
-	x := c.one("select * from transfer_unissued where pool=$1 and object=$2 for update", pool, obj)
+	x := c.one(`select x.*,x.xmin=h.xmin as same_handoff from transfer_unissued x
+		join transfer_holds h on h.pool=x.pool and h.object=x.object
+		where x.pool=$1 and x.object=$2 for update of x`, pool, obj)
 	if x != nil {
 		for _, k := range []string{"remote_name", "driver", "profile", "endpoint", "marker", "size", "hash"} {
 			if x[k] != h[k] {
 				return nil, "changed"
 			}
 		}
-		if x.s("next_pool") != h.s("target") || x["next_marker"] != h["next_marker"] ||
-			x["next_endpoint"] != h["next_endpoint"] || (h.s("target") == "" && h.s("current_pool") != "") {
+		target := h.s("target")
+		if x.s("next_pool") != target {
 			return nil, "changed"
 		}
-		// A later redirect or purge can change the live location. The
-		// ticket binds the original handoff, not the current destination.
+		if target != "" && h.s("live_target") == "" {
+			// A remote intermediate pool can retire after the next redirect.
+			// Its generated ID, marker and endpoint were recorded on the
+			// unissued ticket in the same transaction that inserted the hold.
+			// Reject independently rewritten records and incomplete bindings.
+			if !simple.MatchString(target) || target == pool || target == h.s("current_pool") ||
+				!x.b("same_handoff") || !simple.MatchString(x.s("next_marker")) || !hexSHA256Pattern.MatchString(x.s("next_endpoint")) {
+				return nil, "changed"
+			}
+			h["next_marker"], h["next_endpoint"] = x["next_marker"], x["next_endpoint"]
+		} else if x["next_marker"] != h["next_marker"] || x["next_endpoint"] != h["next_endpoint"] ||
+			(target == "" && h.s("current_pool") != "") {
+			return nil, "changed"
+		}
 		h["ticket"] = x.s("ticket")
 	} else if h.s("target") != h.s("current_pool") || h["garbage_at"] != nil {
 		return nil, "changed"

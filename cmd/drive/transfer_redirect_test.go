@@ -552,13 +552,17 @@ func TestHeldTransferReview(t *testing.T) {
 		tr := require(d.one("select * from transfers where pool=$1 and object=$2", mid, obj))
 		return M{"poolId": mid, "objectId": obj, "transferTag": transferTag(mid, obj, tr.s("remote_name"), tr.s("updated"))}
 	}
+	redirectTwice := func(obj string) M {
+		first := prepare(obj, mid, false)
+		d.rows("update transfers set status='failed',attempts=3 where pool=$1 and object=$2", mid, obj)
+		req := middleRef(obj)
+		req["targetId"] = "default"
+		post(super, "redirect", req, 200)
+		mode = "missing"
+		return first
+	}
 	const chain = "review-chain"
-	ref = prepare(chain, mid, false)
-	d.rows("update transfers set status='failed',attempts=3 where pool=$1 and object=$2", mid, chain)
-	req := middleRef(chain)
-	req["targetId"] = "default"
-	post(super, "redirect", req, 200)
-	mode = "missing"
+	ref = redirectTwice(chain)
 	review("released", "never_dispatched")
 	if !d.verifyBlob("default", chain, digest(body), n) || d.user(owner).n("used") != 2*n ||
 		d.one("select count(*) n from versions where blob=$1", chain).n("n") != 1 ||
@@ -578,6 +582,12 @@ func TestHeldTransferReview(t *testing.T) {
 	if d.one("select from garbage where pool=$1 and object=$2", pid, purged) != nil {
 		t.Fatal("purged stage still blocks retirement")
 	}
+	const retired = "review-retired"
+	first := redirectTwice(retired)
+	ref = first
+	d.rows("update pools set marker=$2 where id=$1", mid, id())
+	review("held", "changed")
+	d.rows("update pools set marker=$2 where id=$1", mid, midMarker)
 	ref = middleRef(purged)
 	originalExec := remoteExec
 	remoteExec = func(got profile, op, name string, src *os.File, dst io.Writer) (string, int) {
@@ -588,7 +598,25 @@ func TestHeldTransferReview(t *testing.T) {
 		return "200", 0
 	}
 	review("released", "never_dispatched")
+	for _, obj := range []string{chain, retired} {
+		ref = middleRef(obj)
+		review("released", "never_dispatched")
+	}
 	remoteExec = originalExec
+	if rec := callDrive("DELETE", "/api/v1/admin/pools/"+mid, super, nil, nil); rec.Code != 204 {
+		t.Fatalf("intermediate retirement HTTP %d", rec.Code)
+	}
+	ref = first
+	if d.one(poolSQL+" where id=$1", pid).n("used") != n {
+		t.Fatal("retirement alone settled the source")
+	}
+	review("released", "never_dispatched")
+	review("released", "never_dispatched")
+	if !d.poolRetireCheck(pid).b("ready") || d.one(poolSQL+" where id=$1", pid).n("used") != 0 ||
+		!d.verifyBlob("default", retired, digest(body), n) || d.user(owner).n("used") != 3*n ||
+		d.one("select count(*) n from versions where blob=$1", retired).n("n") != 1 {
+		t.Fatal("retired intermediate blocked settlement or changed destination accounting")
+	}
 	settled := d.one("select count(*) n from transfer_settlements").n("n")
 	ref = prepare("review-dispatched", "default", true)
 	review("held", "unconfirmed")
