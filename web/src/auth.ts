@@ -146,6 +146,108 @@ export function guest(...kids:Child[]){
  }
  return page
 }
+let authCodeSeq=0
+// Keep the code as text. Only the first cell is named; submit one joined code.
+function sixDigitCode(label:string,initial='',onEdit?:(draft:string)=>void){
+ const caption=h('span','',t(label))
+ caption.id='auth-code-'+(++authCodeSeq)
+ const cells=Array.from({length:6},(_,i)=>input(i===0?'code':'','text',initial[i]?.trim()||''))
+ const group=h('div','field authCode',caption,h('div','authDigits',...cells))
+ group.setAttribute('role','group')
+ group.setAttribute('aria-labelledby',caption.id)
+ const focus=(i:number)=>{cells[i].focus();cells[i].select()}
+ const changed=()=>{
+  for(const cell of cells)cell.removeAttribute('aria-invalid')
+  // Preserve gaps during a same-page language change, never in the request.
+  onEdit?.(cells.map(cell=>cell.value||' ').join('').trimEnd())
+ }
+ const distribute=(i:number,raw:string)=>{
+  const digits=raw.trim()
+  const start=digits.length===6?0:i
+  if(!/^[0-9]{1,6}$/.test(digits)||start+digits.length>6){
+   cells[i].value=''
+   changed()
+   return
+  }
+  for(let n=0;n<digits.length;n++)cells[start+n].value=digits[n]
+  changed()
+  focus(Math.min(start+digits.length,5))
+ }
+ cells.forEach((cell,i)=>{
+  cell.inputMode='numeric'
+  cell.pattern='[0-9]'
+  cell.autocomplete=i===0?'one-time-code':'off'
+  cell.required=true
+  const n=i+1
+  cell.setAttribute('aria-label',t('第 '+n+' 位|Digit '+n+' of 6|'+n+' 桁目'))
+  cell.onfocus=()=>cell.select()
+  cell.onpaste=e=>{
+   if(!e.clipboardData)return
+   e.preventDefault()
+   distribute(i,e.clipboardData.getData('text/plain'))
+  }
+  cell.oninput=e=>{
+   if(e instanceof InputEvent&&e.isComposing)return
+   if(!cell.value){changed();return}
+   // A selected digit may be replaced even when the caret was moved by a tap.
+   const inserted=e instanceof InputEvent?e.data:null
+   distribute(i,inserted&&(inserted.length===1||inserted.length===6)?inserted:cell.value)
+  }
+  cell.addEventListener('compositionend',()=>{if(cell.value)distribute(i,cell.value)})
+  const erase=()=>{
+   const at=cell.value?i:Math.max(i-1,0)
+   cells[at].value=''
+   changed()
+   focus(at)
+  }
+  cell.addEventListener('beforeinput',e=>{
+   if(e.inputType==='deleteContentBackward'&&e.cancelable&&!e.isComposing){e.preventDefault();erase()}
+  })
+  cell.onkeydown=e=>{
+   if(e.isComposing||e.keyCode===229||e.altKey||e.ctrlKey||e.metaKey||e.shiftKey)return
+   if(e.key==='Backspace'){
+    e.preventDefault()
+    erase()
+   }else if(e.key==='ArrowLeft'||e.key==='ArrowRight'){
+    e.preventDefault()
+    focus(Math.max(0,Math.min(5,i+(e.key==='ArrowLeft'?-1:1))))
+   }
+  }
+ })
+ return {group,value:()=>cells.map(cell=>cell.value).join('')}
+}
+
+export function secondFactorForm(label:string,submit:(v:Data)=>unknown){
+ const digits=sixDigitCode('验证器 6 位码|6-digit authenticator code|認証アプリの6桁の確認コード')
+ const recovery=input('code')
+ recovery.autocomplete='off'
+ recovery.spellcheck=false
+ const recoveryField=field('一次性恢复码（10 位字母或数字）|One-time recovery code (10 letters or digits)|使い捨て復旧コード（英数字10文字）',recovery,true)
+ recoveryField.classList.add('authCode')
+ const slot=div(digits.group)
+ let useRecovery=false
+ const switchLabel='使用恢复码|Use a recovery code|復旧コードを使う'
+ const toggle=btn(switchLabel,()=>{
+  useRecovery=!useRecovery
+  slot.replaceChildren(useRecovery?recoveryField:digits.group)
+  toggle.textContent=t(useRecovery?'使用验证器|Use authenticator app|認証アプリを使う':switchLabel)
+  const err=form.querySelector('.formErrorTop')
+  if(err)err.textContent=''
+  for(const el of slot.querySelectorAll('[aria-invalid]'))el.removeAttribute('aria-invalid')
+  const first=slot.querySelector('input')
+  first?.focus()
+  first?.select()
+ })
+ const form=topErrorForm(label,async v=>{
+  toggle.disabled=true
+  try{
+   if(!useRecovery)v.code=digits.value()
+   return await submit(v)
+  }finally{toggle.disabled=false}
+ },slot,toggle)
+ return form
+}
+
 export function authScreen(page:string,token:string,success:Action,signal?:AbortSignal,localOnly=false){
  const register=page==='register'||page==='invite',reset=page==='reset'||page==='forgot',code=page==='code'
  const name=register?reg:reset?forgot:code?otp:login
@@ -156,6 +258,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  const saveDraft=(patch:Partial<AuthFormDraft>)=>{Object.assign(ensureAuthDraft(draftKey),{draftUiLang:normalizeLangCode(lang())},patch)}
  const email=input('email','email',savedDraft?.email??state.user?.email),box=div(),user=input('username','text',savedDraft?.username||'')
  user.autocomplete='username'
+ email.autocomplete=register?'email':'username'
  bindDraftInput(user,()=>saveDraft({username:user.value}))
  bindDraftInput(email,()=>saveDraft({email:email.value}))
  const sendLabel='发送验证码|Send code|コード送信'
@@ -182,20 +285,19 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
  const send=btn(sendLabel,async()=>{
  if(Date.now()<sendCooldownEnd)return
  if(!email.value||!email.reportValidity()){email.focus();return}
+ const codeEl=box.querySelector<HTMLInputElement>('input[name="code"]')
  await verified('email','/email/send',{email:email.value,purpose:code?'login':'reset',lang:lang()})
+ if(pageGone()||!codeEl?.isConnected)return
  startSendCooldown()
  toast(t('如果该邮箱已绑定账号并通过验证，您将收到一封验证码邮件。|If this email is verified on an account, a verification code has been sent.|このメールアドレスが認証済みアカウントに登録されている場合、確認コードを送信しました。'))
- const codeEl=box.querySelector<HTMLInputElement>('input[name="code"]')
- if(codeEl?.isConnected)codeEl.focus({preventScroll:true})
+ codeEl.focus()
  })
  // The page can outlive its verification dialog. Only the current page may consume the result.
  const pageGone=()=>signal?.aborted||!box.isConnected
  const finish=async(data:Data)=>{
  if(pageGone())return
  if(data?.challengeId){
-  const codeInput=input('code')
-  codeInput.autocomplete='one-time-code'
-  box.replaceChildren(title('二次验证|Two-step verification|二段階認証'),topErrorForm(login,async v=>{
+  const challengeForm=secondFactorForm(login,async v=>{
    let res:Data
    try{
     res=await post('/login/totp',{...v,challengeId:data.challengeId})
@@ -218,8 +320,9 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
      :`已使用一次性恢复码登录，当前剩余 ${rem} 个。|Signed in with a recovery code. ${rem} remaining.|復旧コードでログインしました（残り ${rem} 個）。`
     queueMicrotask(()=>toast(t(warn),rem<3))
    }
-  },field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',codeInput,true)),btn(back,()=>state.refresh()))
-  codeInput.focus({preventScroll:true})
+  })
+  box.replaceChildren(title('二次验证|Two-step verification|二段階認証'),challengeForm,btn(back,()=>state.refresh()))
+  challengeForm.querySelector('input')?.focus()
  }else{clearAuthFormDraft();await success()}
  }
  if(name===login){
@@ -589,14 +692,16 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   confirmInputEl.autocomplete='new-password'
   bindDraftInput(confirmInputEl,()=>saveDraft({confirmPassword:confirmInputEl.value}))
  }
- const codeInputEl=!register&&!token?input('code','text',savedDraft?.code||''):null
- if(codeInputEl)bindDraftInput(codeInputEl,()=>saveDraft({code:codeInputEl.value}))
+ const emailCode=!register&&!token
+  ?sixDigitCode('邮箱 6 位验证码|6-digit email code|メールの6桁の確認コード',savedDraft?.code,value=>saveDraft({code:value}))
+  :null
  const pwMeterBox=pwInputEl?attachPasswordMeter(pwInputEl,{
   confirmInput:confirmInputEl||undefined,
   getRefs:()=>[user.value,displayNameInput?.value||'',email.value,state.user?.username||'',state.user?.displayName||'',state.user?.email||''],
   watchInputs:[user,email,...(displayNameInput?[displayNameInput]:[])]
  }):null
  const authForm=topErrorForm(reset?'重置密码|Reset password|再設定':name,async v=>{
+ if(emailCode)v.code=emailCode.value()
  if(code)return finish(await post('/login/code',v))
  if(reset||register){
   if(v.password!==v.confirmPassword)throw Error(t('两次输入的密码不一致|Passwords do not match|パスワードが一致しません'))
@@ -666,7 +771,7 @@ export function authScreen(page:string,token:string,success:Action,signal?:Abort
   }
   throw e
  }
- },register&&field(labels.username,user,true),displayNameInput&&field(labels.displayName,displayNameInput),!(reset&&token)&&field(labels.email,email,!register),inviteConstraintHint,codeInputEl&&row(field(labels.code,codeInputEl,true),send),pwField,pwMeterBox,confirmInputEl&&field(reset?'确认新密码|Confirm new password|新しいパスワード（確認）':'确认密码|Confirm password|パスワードの確認',confirmInputEl,true),pubApprovalHint,consentNote,upcomingNote,termsBanner)
+ },register&&field(labels.username,user,true),displayNameInput&&field(labels.displayName,displayNameInput),!(reset&&token)&&field(labels.email,email,!register),inviteConstraintHint,emailCode&&div(row(send),emailCode.group),pwField,pwMeterBox,confirmInputEl&&field(reset?'确认新密码|Confirm new password|新しいパスワード（確認）':'确认密码|Confirm password|パスワードの確認',confirmInputEl,true),pubApprovalHint,consentNote,upcomingNote,termsBanner)
  if(register){
   submitBtn=authForm.querySelector<HTMLButtonElement>('button[type="submit"],button:not([type])')
   syncSubmitDescribedBy()

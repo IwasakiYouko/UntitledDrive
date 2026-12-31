@@ -678,8 +678,9 @@ export function mount(root:HTMLElement){
  history.replaceState(null,'','/')
  const box=div()
  root.replaceChildren(lazyMount(async ()=>{
-  const {guest,providerName}=await lazyChunk(()=>import('./auth'))
-  void load(box,async()=>{
+  const {guest,providerName,secondFactorForm}=await lazyChunk(()=>import('./auth'))
+  // load() requires a connected host. lazyMount attaches guest(box) after this loader returns.
+  requestAnimationFrame(()=>void load(box,async()=>{
   try{
   const rawMetaChallenge=challenge?String(challenge.content||'').trim():''
   challenge?.remove()
@@ -687,6 +688,7 @@ export function mount(root:HTMLElement){
    throw Error(t('二次验证凭证无效或已失效，请返回登录页重试。|Two-step verification challenge is invalid or expired. Return to sign in and try again.|二段階認証のチャレンジが無効または期限切れです。ログイン画面へ戻って再試行してください。'))
   }
   const result:Record<string,any>=challenge?{challengeId:rawMetaChallenge}:await api(path)
+  if(signal.aborted||!box.isConnected)return []
   if(result.testLogin){
    toast(t('快捷登录测试通过（未创建登录会话）|Test sign-in passed (no user session created)|テストログインに成功しました（セッションは作成していません）'))
    location.replace('/#/admin/providers?tested='+encodeURIComponent(String(result.provider||'')))
@@ -698,16 +700,17 @@ export function mount(root:HTMLElement){
    const totpIntro=h('p','envNotice wrap',provLabel
     ?`${t('已通过|Signed in with |確認済み：')}「${provLabel}」${t('身份验证；本账号已开启本站二次验证，请输入验证器 6 位码或一次性恢复码以完成登录（完成后将返回原目标页面）。| — this account requires two-step verification. Enter your 6-digit authenticator code or a one-time recovery code to finish signing in (you will be returned to your destination afterward).| — このアカウントには二段階認証が有効です。6桁の確認コードまたは使い捨て復旧コードを入力してログインを完了してください（完了後に元のページへ戻ります）。')}`
     :t('已完成第一步身份验证；本账号已开启本站二次验证，请输入验证器 6 位码或一次性恢复码以完成登录（完成后将返回原目标页面）。|Step 1 verified — this account requires two-step verification. Enter your 6-digit authenticator code or a one-time recovery code to finish signing in (you will be returned to your destination afterward).|第一段階の認証が完了しました。このアカウントには二段階認証が有効です。6桁の確認コードまたは使い捨て復旧コードを入力してログインを完了してください。'))
-   const codeEl=input('code')
-   codeEl.autocomplete='one-time-code'
    const safeCbRet=result.returnTo?sanitizeInternalReturnRoute(String(result.returnTo)):''
-   queueMicrotask(()=>{if(!signal.aborted&&codeEl.isConnected)codeEl.focus({preventScroll:true})})
+   requestAnimationFrame(()=>{
+    if(!signal.aborted&&box.isConnected&&document.activeElement===document.body)box.querySelector('input')?.focus()
+   })
    return [
     totpHeading,
     totpIntro,
-    topErrorForm('登录|Sign in|ログイン',async v=>{
+    secondFactorForm('登录|Sign in|ログイン',async v=>{
      try{
       const res=await post('/login/totp',{...v,challengeId:result.challengeId})
+      if(signal.aborted||!box.isConnected)return
       const dest=safeCbRet||consumePostLogin()
       if(res?.recoveryUsed){
        const rem=typeof res.recoveryCodesRemaining==='number'&&Number.isFinite(res.recoveryCodesRemaining)?Math.max(0,Math.trunc(res.recoveryCodesRemaining)):0
@@ -718,12 +721,13 @@ export function mount(root:HTMLElement){
       }
       location.replace(dest?'/#/'+dest:'/')
      }catch(e){
+      if(signal.aborted||!box.isConnected)return
       if(e instanceof ApiError&&(e.code==='totp_challenge_invalidated'||e.code==='totp_challenge_expired'||e.status===410||e.status===404)){
        toast(message(e),true);go('login');return
       }
       throw e
      }
-    },field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',codeEl,true)),
+    }),
     row(link(back,'login','outline'))
    ]
   }
@@ -753,7 +757,7 @@ export function mount(root:HTMLElement){
     row(link('返回登录页并选择其他方式|Return to sign in|ログイン画面へ戻る','login','primary'))
    ]
   }
-  })
+  },signal))
   return guest(box)
  },signal))
  return
@@ -1368,11 +1372,9 @@ export function mount(root:HTMLElement){
    }
    const completeRelogin=async(data:Data)=>{
     if(data?.challengeId){
-     const codeInput=input('code')
-     codeInput.autocomplete='one-time-code'
      box.replaceChildren(
       h('p','envNotice wrap',t('请输入二次验证码以完成重新登录。|Enter your two-step verification code to finish signing in.|二段階認証コードを入力して再ログインを完了してください。')),
-      topErrorForm('确认登录|Verify & sign in|認証してログイン',async v=>{
+      authMod.secondFactorForm('确认登录|Verify & sign in|認証してログイン',async v=>{
        try{
         await post('/login/totp',{...v,challengeId:data.challengeId})
        }catch(e){
@@ -1385,9 +1387,9 @@ export function mount(root:HTMLElement){
         throw e
        }
        await completeRelogin({})
-      },field('验证器 6 位码或恢复码|6-digit authenticator or recovery code|認証アプリの6桁コードまたは復旧コード',codeInput,true))
+      })
      )
-     codeInput.focus()
+     box.querySelector('input')?.focus()
      return
     }
     const fresh=await api<User>('/me')

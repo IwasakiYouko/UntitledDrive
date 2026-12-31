@@ -506,10 +506,11 @@ function buildForm(label:string,submit:(v:Data)=>unknown,topError:boolean,kids:C
    if(el instanceof HTMLElement&&el.getAttribute('aria-invalid')==='true'&&el.dataset.liveInvalid!=='1')el.removeAttribute('aria-invalid')
   })
  }
- const shakeErrorFields=(e:unknown)=>{
+ const shakeErrorFields=(e:unknown,codeGroup:HTMLElement|null)=>{
   const allTextInputs=Array.from(f.querySelectorAll<HTMLInputElement|HTMLTextAreaElement>('input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not(:disabled),textarea:not(:disabled)')).filter(el=>el.offsetParent!==null)
   let targets:HTMLElement[]=[]
-  if(e instanceof ApiError){
+  if(codeGroup)targets=allTextInputs.filter(el=>codeGroup.contains(el))
+  else if(e instanceof ApiError){
    if(['password','invalid_password','password_same'].includes(e.code)){
     targets=allTextInputs.filter(el=>['password','confirmPassword','newPassword'].includes(el.name))
    }else if(['email_in_use','invite_email_mismatch','invite_domain_mismatch','email_domain_not_allowed','email_required'].includes(e.code)){
@@ -539,10 +540,20 @@ function buildForm(label:string,submit:(v:Data)=>unknown,topError:boolean,kids:C
  }
  b.disabled=true;err.textContent='';errActions.hidden=true;errActions.replaceChildren()
  try{await submit(v)}catch(e){
-  err.textContent=message(e)
+  const remaining=e instanceof ApiError&&e.code==='forbidden'?e.data?.attemptsRemaining:undefined
+  const entry=topError?f.querySelector<HTMLElement>('.authCode'):null
+  const codeGroup=typeof remaining==='number'||(e instanceof ApiError&&e.code==='otp_invalidated')?entry:null
+  err.textContent=codeGroup&&typeof remaining==='number'
+   ?t('输入有误，还可重试 '+remaining+' 次。|Incorrect code. Attempts remaining: '+remaining+'.|コードが正しくありません。あと '+remaining+' 回試せます。')
+   :message(e)
   if(topError){
-   shakeErrorFields(e)
+   shakeErrorFields(e,codeGroup)
    err.scrollIntoView({block:'nearest'})
+   if(entry?.isConnected&&(document.activeElement===document.body||f.contains(document.activeElement))){
+    const first=codeGroup?.querySelector('input')
+    if(first){first.focus();first.select()}
+    else{err.tabIndex=-1;err.focus()}
+   }
   }
   if(isChunkLoadError(e)||isModuleExecError(e)){
    errActions.replaceChildren(btn(refreshPageLabel,()=>location.reload(),'outline'))
