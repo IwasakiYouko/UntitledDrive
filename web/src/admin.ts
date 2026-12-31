@@ -832,10 +832,62 @@ function poolJobCleanupWait(j:Data):string{
  return t('正在等待回收目标池的到期副本。|Waiting for the expired replica in the target pool to be reclaimed.|移行先プールの期限切れレプリカの回収を待っています。')
 }
 const migrationTimeLabel='预计剩余传输时间|Estimated remaining transfer time|残りの転送時間（目安）'
+// Expire only the estimate, leaving actions, details and focus intact.
+function migrationEstimates(host:HTMLElement,signal?:AbortSignal){
+ let epoch=0,timer=0
+ let check=()=>{}
+ const invalidate=()=>{epoch++;check()}
+ window.addEventListener('offline',invalidate,{signal})
+ window.addEventListener('pagehide',invalidate,{signal})
+ document.addEventListener('visibilitychange',()=>check(),{signal})
+ signal?.addEventListener('abort',()=>window.clearTimeout(timer),{once:true})
+ const begin=()=>{
+  const readEpoch=epoch,start=performance.now(),wallStart=Date.now()
+  return (jobs:Data[])=>{
+   const samples=new Map<Data,number>()
+   for(const j of jobs){
+    if(j.kind!=='migrate')continue
+    const ttl=j.estimateValidForMs
+    delete j.estimateValidForMs // A changing lifetime must not change the job card signature.
+    if(!finiteNonNeg(ttl)||!ttl||!j.id)delete j.estimatedSeconds
+    else if(finiteNonNeg(j.estimatedSeconds)&&j.estimatedSeconds>0)samples.set(j,ttl)
+   }
+   check=()=>{
+    window.clearTimeout(timer)
+    if(signal?.aborted||!samples.size)return
+    // Charge the whole request to the sample. Wall time accounts for sleep;
+    // a backwards clock cannot extend the monotonic deadline.
+    const wall=Date.now()-wallStart
+    const elapsed=Math.max(wall,performance.now()-start)
+    const stale=epoch!==readEpoch||navigator.onLine===false||wall<0
+    const expired=new Map<string,string>()
+    let next=Infinity
+    for(const [j,ttl] of samples){
+     if(!stale&&elapsed<ttl){next=Math.min(next,ttl-elapsed);continue}
+     samples.delete(j)
+     delete j.estimatedSeconds
+     expired.set(j.id,migrationETA(j))
+    }
+    if(expired.size)for(const el of host.querySelectorAll<HTMLElement>('[data-migration-eta]')){
+     const text=expired.get(el.dataset.migrationEta||'')
+     if(text===undefined)continue
+     el.textContent=text
+     el.removeAttribute('data-migration-eta')
+     el.closest('[data-job-id]')?.removeAttribute('data-job-sig')
+    }
+    if(Number.isFinite(next))timer=window.setTimeout(check,Math.ceil(next))
+   }
+   check()
+  }
+ }
+ return {begin,invalidate}
+}
 function poolJobDetailFacts(j:Data):HTMLElement{
  const box=div()
  const addRow=(labelKey:string,val:string)=>{
-  box.append(row(h('small','muted',t(labelKey)),h('span','wrap',val)))
+  const value=h('span','wrap',val)
+  box.append(row(h('small','muted',t(labelKey)),value))
+  return value
  }
  const jid=typeof j.id==='string'&&j.id.trim()?j.id.trim():''
  const kind=typeof j.kind==='string'?j.kind.trim():''
@@ -852,7 +904,10 @@ function poolJobDetailFacts(j:Data):HTMLElement{
  const cleanupWait=poolJobCleanupWait(j)
  if(cleanupWait)addRow('等待原因|Reason for waiting|待機理由',cleanupWait)
  const eta=migrationETA(j)
- if(eta)addRow(migrationTimeLabel,eta)
+ if(eta){
+  const value=addRow(migrationTimeLabel,eta)
+  if(j.estimatedSeconds)value.dataset.migrationEta=jid
+ }
  if(kind==='migrate')addRow(scopeLabel,scopeText(j.migrationScope))
  if(skipped)addRow('未迁移明细|Skipped items|未移行の内訳',skipped)
  addRow(labels.sourceName,formatPoolJobEndpoint(j.sourceName,j.source,'source'))
@@ -999,7 +1054,9 @@ function poolJobProgress(j:Data,compact=false,signal?:AbortSignal,notices?:Map<s
  const cleanupWait=poolJobCleanupWait(j)
  const eta=migrationETA(j)
  if(cleanupWait||eta){
-  const notice=h('p','envNotice wrap',cleanupWait||(t(migrationTimeLabel)+'：'+eta))
+  const value=h('span','',eta)
+  if(eta&&j.estimatedSeconds)value.dataset.migrationEta=jid
+  const notice=h('p','envNotice wrap',cleanupWait||t(migrationTimeLabel)+'：',!cleanupWait&&value)
   announceOnce(notice,'status')
   box.append(notice)
  }else if(st==='queued'&&remCount===0&&remPending!==null&&remPending>0){
@@ -4556,6 +4613,7 @@ function nodeEnrollments(signal?:AbortSignal){
 }
 function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void>)=>void){
  const path='/admin/jobs',box=div(),ops=row()
+ const estimates=migrationEstimates(box,signal)
  const mountHash=location.hash
  const isViewStale=()=>Boolean(signal?.aborted||location.hash!==mountHash)
  if(root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>openTransfers('',{signal})))
@@ -4774,6 +4832,9 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
       ((current.status===job.status&&current.updated===job.updated)||
        Date.parse(receipt.updated)>Date.parse(current.updated))){
     // Use the entire confirmed snapshot. A failed follow-up GET must not retain an old ETA.
+    // Only the following list read has a measured request start for the estimate.
+    delete receipt.estimatedSeconds
+    delete receipt.estimateValidForMs
     rows[i]=receipt
     if(receipt.status!==current.status)jobNotices.delete(String(job.id))
     renderJobs()
@@ -4890,6 +4951,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
  const reloadJobs=async(manual=false,fromRetry=false)=>{
   if(isViewStale())return
   if(typeof navigator!=='undefined'&&navigator.onLine===false&&!manual&&loadedOnce){
+   estimates.invalidate()
    needsOnlineRefresh=true
    return
   }
@@ -4900,14 +4962,16 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
   const mySeq=++reqSeq
   if(!loadedOnce)box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   try{
+   const acceptEstimates=estimates.begin()
    const res:unknown=await api(path,'GET',undefined,ctrl.signal)
    if(isViewStale()||ctrl.signal.aborted||mySeq!==reqSeq)return
    if(!isPlainObj(res)||!Array.isArray(res.items)||(res.items as unknown[]).some(j=>!isPlainObj(j))){
     throw Error(t('后台任务列表返回格式异常，请稍后重试。|Invalid background jobs response. Please retry.|バックグラウンドタスク一覧の応答形式が不正です。再試行してください。'))
    }
-   needsOnlineRefresh=false
+   needsOnlineRefresh=offlineDuringLoad||navigator.onLine===false
    const previousStates=new Map(rows.map(r=>[String(r.id),r.status]))
    rows=res.items as Data[]
+   acceptEstimates(rows)
    for(const r of rows){
     if(previousStates.get(String(r.id))!==r.status)jobNotices.delete(String(r.id))
     const rk=String(r.kind||'')
@@ -4940,6 +5004,7 @@ function jobsRecords(signal?:AbortSignal,onRegisterRefresh?:(fn:()=>Promise<void
    }
   }catch(e){
    if(isViewStale()||ctrl.signal.aborted||mySeq!==reqSeq)return
+   estimates.invalidate()
    if(e instanceof DOMException&&e.name==='AbortError')return
    if(!(e instanceof ApiError&&e.status===401))needsOnlineRefresh=true
    if(!loadedOnce){
@@ -5180,7 +5245,9 @@ function records(key:string,signal?:AbortSignal){
   },'outline'))
  }
  if(key==='jobs'&&root())ops.append(link(adminPages.pools,'admin/pools','outline'),btn(transfersLabel,()=>openTransfers('',{signal})))
+ const estimates=key==='pools'?migrationEstimates(box,signal):null
  loadAfterMount(box,async()=>{
+ const acceptEstimates=estimates?.begin()
  let payload:Data|null=null
  let poolJobs:Data[]=[]
  let poolJobsFailed=false
@@ -5210,7 +5277,8 @@ function records(key:string,signal?:AbortSignal){
  if(key==='pools'){
   // The pool snapshot can already show a lost mount while the job is queued.
   const available=new Set(rows.filter(p=>poolEffectiveStatus(p)==='active').map(p=>p.id))
-  for(const j of poolJobs)if(j.kind==='migrate'&&!available.has(j.target))delete j.estimatedSeconds
+  for(const j of poolJobs)if(j.kind==='migrate'&&(poolJobsFailed||!available.has(j.target)))delete j.estimatedSeconds
+  acceptEstimates?.(poolJobs)
  }
  const jobNotices=new Map<string,string>()
  const activePoolJobs=poolJobs.filter(j=>(j.kind==='migrate'||j.kind==='replicate')&&!['done','cancelled'].includes(String(j.status||'')))

@@ -647,6 +647,7 @@ type remoteTransferStats struct {
 	poolFailed       int64
 	verifiedBytes    int64
 	sampleDuration   time.Duration
+	sampleFinished   time.Time
 }
 
 // jobRemoteTransferStats verifies completion per job using drive.job_objects for tracked jobs
@@ -717,6 +718,7 @@ func (d *db) jobRemoteTransferStats(j M) remoteTransferStats {
 			scope:            "job",
 			verifiedBytes:    scoped.n("verified_bytes"),
 			sampleDuration:   sample.elapsed,
+			sampleFinished:   sample.finished,
 			trackedCount:     tcnt,
 			missingTracked:   missing,
 			scopedQueued:     scoped.n("queued"),
@@ -794,6 +796,7 @@ const migrationAwaitingStatus = `case when t.status='queued' and t.attempts>0 th
 func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 	delete(j, "replicaCleanupWait")
 	delete(j, "estimatedSeconds")
+	delete(j, "estimateValidForMs")
 	kind := j.s("kind")
 	if kind != "migrate" && kind != "replicate" {
 		return
@@ -922,7 +925,12 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 			p := profiles[dp.s("profile")]
 			if p.Approved && p.Driver == dp.s("driver") && bulk != nil && poolSentinelMatches(dstID, dp.s("marker")) {
 				seconds := float64(rem.n("write_bytes")) / float64(st.verifiedBytes) * st.sampleDuration.Seconds()
-				j["estimatedSeconds"] = math.Ceil(seconds)
+				// Include only the time left on the same verified sample, even after a slow query.
+				age := time.Since(st.sampleFinished)
+				if valid := (migrationSampleAge - age).Milliseconds(); age >= 0 && valid > 0 {
+					j["estimatedSeconds"] = math.Ceil(seconds)
+					j["estimateValidForMs"] = valid
+				}
 			}
 		}
 		if st.isRemote {
