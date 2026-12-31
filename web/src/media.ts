@@ -2096,8 +2096,8 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
         return true
        }
        const idx=Math.max(0,all.indexOf(cur))
-       const nextEntry=all[(idx+n+all.length)%all.length]
-       if(category(nextEntry)==='audio'){
+       const nextEntry=all[idx+n]
+       if(nextEntry&&category(nextEntry)==='audio'){
         mountTrack(nextEntry,true)
         return true
        }
