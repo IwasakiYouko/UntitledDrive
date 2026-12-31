@@ -381,6 +381,7 @@ function renderNote(note:string):HTMLElement{
  if(lastIdx<note.length)p.append(document.createTextNode(note.slice(lastIdx)))
  return p
 }
+const shareAccessLimitError='访问次数上限须为 0（不限）或 1 至 100000 之间的整数|The access limit must be 0 (unlimited) or a whole number from 1 to 100000.|アクセス上限は 0（無制限）または 1〜100000 の整数で指定してください。'
 function describeRuleSummary(opts:{hasPassword:boolean;previewOnly:boolean;direct:boolean;cap:number;expiryText:string}){
  const l=lang()
  const access=opts.hasPassword
@@ -392,7 +393,7 @@ function describeRuleSummary(opts:{hasPassword:boolean;previewOnly:boolean;direc
   ?(l==='en'?'can preview, download, and use direct link':l==='ja'?'プレビュー・ダウンロード・直接リンク可':'可预览、下载及直链访问')
   :(l==='en'?'can preview and download':l==='ja'?'プレビュー・ダウンロード可':'可预览和下载')
  const capPart=opts.cap>0
-  ?(l==='en'?`, limit ${opts.cap}`:l==='ja'?`・上限 ${opts.cap} 回`:`，限 ${opts.cap} 次`)
+  ?(l==='en'?`, access limit of ${opts.cap}`:l==='ja'?`・アクセス上限 ${opts.cap} 回`:`，访问次数上限为 ${opts.cap} 次`)
   :''
  return l==='en'?`${access} ${mode}${capPart}; ${opts.expiryText}.`:l==='ja'?`${access}${mode}${capPart}（${opts.expiryText}）`:`${access}${mode}${capPart}，${opts.expiryText}。`
 }
@@ -2996,7 +2997,7 @@ function createLinkCopySession(parentSignal?:AbortSignal):LinkCopySession{
      const text=e.code==='link_unrecoverable'
       ?'无法取回原链接（密文缺失或不可恢复），如需分享请重新创建链接。|Original link cannot be recovered. Create a new share link.|元のリンクを取得できません。新しく共有リンクを作成してください。'
       :e.code==='limit'
-      ?'分享访问次数已用尽，当前不可复制（提高上限后可继续复制）。|Share download limit reached; cannot copy until limit is raised.|アクセス上限に達しているためコピーできません（上限を引き上げると再開できます）。'
+      ?'分享访问次数已用尽，当前不可复制（提高上限后可继续复制）。|Share access limit reached. Raise the limit to copy the link.|アクセス上限に達しているためコピーできません（上限を引き上げると再開できます）。'
       :'链接已失效、已过期或已撤销，无法复制。|Link is expired, revoked, or unavailable and cannot be copied.|リンクは期限切れまたは失効済みのためコピーできません。'
      toast(t(text),true)
      onInvalidated?.()
@@ -3173,10 +3174,10 @@ function linkRuleEditor(r:Data,pol:LinkPolicy,signal:AbortSignal,isCurrent:()=>b
   scheduleNote(0)
  }
  signal.addEventListener('abort',cancelNote,{once:true})
- const saveCap=btn('保存次数上限|Save access limit|アクセス上限を保存',()=>{
+ const saveCap=btn('保存访问次数上限|Save access limit|アクセス上限を保存',()=>{
   const n=cap.valueAsNumber
   if(!Number.isSafeInteger(n)||n<0||n>100000){
-   capRow.set('请输入 1 至 100000 的整数，或输入 0 表示不限。|Enter a whole number from 1 to 100000, or 0 for no limit.|1〜100000の整数を入力してください。0は無制限です。')
+   capRow.set(shareAccessLimitError)
    cap.focus()
    return
   }
@@ -3478,7 +3479,7 @@ function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
    expiry?.apply(payload)
    if(capInput&&capInput.value!==''){
    const n=Number(capInput.value)
-   if(!Number.isSafeInteger(n)||n<0||n>100000)throw Error(t('访问次数上限须为 0（不限）或 1 至 100000 之间的整数|Max downloads must be 0 (unlimited) or an integer between 1 and 100000|ダウンロード上限は 0（無制限）または 1〜100000 の整数で指定してください'))
+   if(!Number.isSafeInteger(n)||n<0||n>100000)throw Error(t(shareAccessLimitError))
    payload.maxDownloads=n
   }else{
    payload.maxDownloads=0
@@ -3498,7 +3499,7 @@ function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
   clearPwCb&&field('清除访问密码（改为无需密码）|Clear password (allow access without password)|パスワードを解除（パスワード不要にする）',clearPwCb),
   field(labels.note,noteInput),
   expiry?.el,
-  capInput&&field('下载次数上限（0 表示不限）|Download limit (0 = unlimited)|ダウンロード上限（0 は無制限）',capInput),
+  capInput&&field('访问次数上限（0 表示不限）|Access limit (0 for unlimited)|アクセス上限（0 は無制限）',capInput),
   excl?.el
  ))
 }
@@ -3791,7 +3792,7 @@ function openLinkQRModal(r:Data,onInvalidated:()=>void,parentSignal?:AbortSignal
     const text=e.code==='link_unrecoverable'
      ?'无法取回原链接（密文缺失或不可恢复），无法生成二维码，请重新创建分享链接。|Original link cannot be recovered; cannot generate QR code. Create a new share link.|元のリンクを取得できないためQRコードを生成できません。新しく共有リンクを作成してください。'
      :e.code==='limit'
-     ?'分享访问次数已用尽，当前不可取回或生成二维码（提高上限后可恢复）。|Share download limit reached; cannot retrieve link or generate QR code until limit is raised.|アクセス上限に達しているため取得・QR表示できません（上限を引き上げると再開できます）。'
+     ?'分享访问次数已用尽，当前不可取回或生成二维码（提高上限后可恢复）。|Share access limit reached. Raise the limit to retrieve the link or generate a QR code.|アクセス上限に達しているため取得・QR表示できません（上限を引き上げると再開できます）。'
      :'链接已失效、已过期或已撤销，不会复用旧地址或生成二维码。|Link is expired, revoked, or unavailable; no stale link or QR code is shown.|リンクは期限切れまたは失効済みのため、旧URLやQRコードは表示しません。'
     const errEl=h('div','error',t(text))
     errEl.role='alert'
@@ -4197,7 +4198,7 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
    }
    if(capInput.value!==''){
     const n=Number(capInput.value)
-    if(!Number.isSafeInteger(n)||n<0||n>100000)throw Error(t('访问次数上限须为 0（不限）或 1 至 100000 之间的整数|Max downloads must be 0 (unlimited) or an integer between 1 and 100000|ダウンロード上限は 0（無制限）または 1〜100000 の整数で指定してください'))
+    if(!Number.isSafeInteger(n)||n<0||n>100000)throw Error(t(shareAccessLimitError))
     payload.maxDownloads=n
    }
    payload.previewOnly=!!excl.previewCb.checked
@@ -4304,7 +4305,7 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
    summaryEl,
    field('访问密码（可选，4–64 位）|Password (optional, 4–64 chars)|パスワード（任意・4〜64文字）',pwInput),
    expiry.el,
-   field('下载次数上限（0 或留空不限）|Download limit (0 or blank = unlimited)|ダウンロード上限（0 または空欄で無制限）',capInput),
+   field('访问次数上限（0 或留空不限）|Access limit (0 or blank for unlimited)|アクセス上限（0 または空欄で無制限）',capInput),
    field(labels.note,noteInput),
    excl.el
   )
