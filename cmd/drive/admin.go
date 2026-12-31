@@ -686,7 +686,19 @@ func (c *request) admin(p []string) any {
 				(select count(*) from audit where action='suspected-credential-abuse' and created>=now()-interval '24 hours') "credentialAbuse24h"`)
 			x["traffic"] = c.one("select coalesce(sum(bytes),0) bytes from traffic where month=date_trunc('month',now())::date")
 			x["jobSummary"] = c.jobQueueSummary()
+			checklist := c.one(`select exists(select 1 from audit where action='invite-create' and result='success') "inviteCreated"`)
+			x["setupChecklist"] = checklist
 			if c.role == "superadmin" {
+				configured, _ := smtpConfiguredStatus()
+				checklist["mailConfigured"] = configured && c.settings("smtp").b("enabled")
+				// An unrelated auth save (including setup) does not confirm the default quota.
+				quota := c.one(`select s.vals->'defaultQuota' bytes, exists(
+					select 1 from history h where h.section=s.section
+					and h.vals->'defaultQuota' <> h.after_vals->'defaultQuota'
+					and h.after_vals->'defaultQuota' = s.vals->'defaultQuota'
+				) changed from settings s where s.section='auth'`)
+				checklist["defaultQuota"] = quota["bytes"]
+				checklist["quotaChanged"] = quota.b("changed")
 				x["legalBuiltinUpdates"] = c.pendingLegalBuiltinSlugs()
 				if rn := c.repoDashboardNotice(); rn != nil {
 					x["repoSyncNotice"] = rn

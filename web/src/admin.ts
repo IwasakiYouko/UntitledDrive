@@ -6947,7 +6947,7 @@ export function admin(key:string,signal?:AbortSignal){
   return card(hint(adminPages.pools),miss)
  }
  const buildMetrics=(data:Data,isDashboard=false)=>{
-  const skipMetric=new Set(['backupStatus','officeStatus','detection','targets','benchmark','profiles','recommended','applied','runtimeEffect','memorySource','benchSkipped','selectedProfile','legalBuiltinUpdates','repoSyncNotice'])
+  const skipMetric=new Set(['backupStatus','officeStatus','detection','targets','benchmark','profiles','recommended','applied','runtimeEffect','memorySource','benchSkipped','selectedProfile','legalBuiltinUpdates','repoSyncNotice','setupChecklist'])
   const out=Object.entries(data).filter(([k])=>!skipMetric.has(k)).map(([k,v])=>{
    if(k==='lastBackup'){
     return lastBackupCard(v,data)
@@ -7049,7 +7049,13 @@ export function admin(key:string,signal?:AbortSignal){
      checklistDismissed=sessionStorage.getItem('drive.admin.checklist.hide')==='1'
      drRiskDismissed=sessionStorage.getItem('drive.admin.drRisk.hide')==='1'
     }catch{}
-    const showChecklist=!checklistDismissed&&Number(data.users||0)<=1&&Number(data.files||0)===0
+    const checklist=isPlainObj(data.setupChecklist)?data.setupChecklist:null
+    const needMail=root()&&checklist?.mailConfigured!==true
+    const needInvite=checklist?.inviteCreated!==true
+    const needQuota=root()&&checklist?.quotaChanged!==true
+    const needFile=(optDashInt(data.files)??0)===0
+    const defaultQuota=needQuota?optDashInt(checklist?.defaultQuota):null
+    const showChecklist=!checklistDismissed&&(needMail||needInvite||needQuota||needFile)
     const jobSum=isPlainObj(data.jobSummary)?data.jobSummary:null
     const riskObj=isPlainObj(data.risk)?data.risk:null
     const riskLocked=riskObj?optDashInt(riskObj.locked):null
@@ -7060,7 +7066,7 @@ export function admin(key:string,signal?:AbortSignal){
      data.backup,drRiskDismissed,bs,data.lastBackup,proxyWarn,root()&&hasSetupOutcomeHint(),
      troubled.map(p=>[p.id,p.name,p.unavailableReason,p.suspendedReason,p.effectiveStatus,p.failed,p.failedOver24h,p.oldestFailedAt||'']),
      failedOver24hTotal,oldestFailedTransferAt,
-     riskLocked,riskAbuse24,jobBacklog,jobOldestSec,legalUpdates,repoNotice,showChecklist
+     riskLocked,riskAbuse24,jobBacklog,jobOldestSec,legalUpdates,repoNotice,showChecklist&&[needMail,needInvite,needQuota,needFile,defaultQuota]
     ])
     if(!dashLoaded||nextAlertsSig!==lastAlertsSig){
      lastAlertsSig=nextAlertsSig
@@ -7364,6 +7370,8 @@ export function admin(key:string,signal?:AbortSignal){
       }
      }
      if(showChecklist){
+      const quotaUnit=pickExactByteUnit(defaultQuota,'B')
+      const quotaLabel=t('核对默认配额|Review default quota|既定の容量を確認')+(defaultQuota===null?'':' · '+formatBytesInUnit(defaultQuota,quotaUnit).text+' '+quotaUnit)
       const nextCard=card(
        row(
         h('strong','',t('接下来可以做什么|Next steps after setup|初期設定の次にできること')),
@@ -7371,10 +7379,10 @@ export function admin(key:string,signal?:AbortSignal){
        ),
        hint('系统已就绪，您可以按需完成以下常用初始化事项：|Your drive is ready. You can continue with these common first steps:|システムは利用可能です。必要に応じて次の初期設定を行ってください。'),
        row(
-        root()&&link('配置邮件渠道|Configure email|メール設定','admin/smtp','outline'),
-        link('邀请用户|Invite users|ユーザーを招待','admin/invites','outline'),
-        root()&&link('设置默认配额|Default quota|既定の容量','admin/auth','outline'),
-        link('上传第一个文件|Upload first file|最初のファイルをアップロード','files','primary')
+        needMail&&link('配置邮件渠道|Configure email|メール設定','admin/smtp','outline'),
+        needInvite&&link('邀请用户|Invite users|ユーザーを招待','admin/invites','outline'),
+        needQuota&&link(quotaLabel,'admin/auth','outline'),
+        needFile&&link('上传第一个文件|Upload first file|最初のファイルをアップロード','files','primary')
        )
       )
       banners.push(nextCard)
