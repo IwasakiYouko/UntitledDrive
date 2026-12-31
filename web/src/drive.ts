@@ -3718,42 +3718,42 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  function createFolderAudioLoader():AudioPlaylistLoader{
   const snapParent=parent,snapSort=sort.value,snapOrder=desc?'desc':'asc',snapFilter=filterText,snapNeedle=filterText.toLowerCase()
   const useFilteredTail=Boolean(snapFilter&&filterChecked&&!filterErr)
-  let snapCursor=useFilteredTail?filterCursor:pageCursor
-  let snapHasMore=useFilteredTail?(filterHasMore&&Boolean(filterCursor)):(pageHasMore&&Boolean(pageCursor))
+  let snapCursor=useFilteredTail?(filterHasMore?filterCursor:''):(pageHasMore?pageCursor:'')
   const snapSeen=new Set<string>(items.map(y=>y.id))
   if(useFilteredTail){for(const y of filterExtra)snapSeen.add(y.id)}
-  let inflight:Promise<{added:Entry[];hasMore:boolean}>|null=null
+  let requestSeq=0
   return {
-   hasMore:()=>snapHasMore&&Boolean(snapCursor),
-   loadNext(reqSignal?:AbortSignal){
-    if(!snapHasMore||!snapCursor)return Promise.resolve({added:[],hasMore:false})
-    if(snapFilter&&filterByteLen(snapFilter)>FOLDER_FILTER_MAX_BYTES){
-     snapHasMore=false;snapCursor=''
-     return Promise.resolve({added:[],hasMore:false})
-    }
-    if(inflight)return inflight
-    const p=(async()=>{
-     const added:Entry[]=[]
-     for(let pages=0;pages<3&&snapHasMore&&snapCursor;pages++){
-      const params:Record<string,string>={sort:snapSort,order:snapOrder,type:'audio',limit:String(FOLDER_PAGE_SIZE),cursor:snapCursor}
-      if(snapFilter)params.filter=snapFilter
-      const r=await files(snapParent,params,reqSignal)
-      if(reqSignal?.aborted)return {added,hasMore:snapHasMore&&Boolean(snapCursor)}
-      snapHasMore=Boolean(r.hasMore&&r.nextCursor)
-      snapCursor=snapHasMore?String(r.nextCursor):''
-      for(const it of (r.items||[])){
-       if(snapSeen.has(it.id))continue
-       snapSeen.add(it.id)
-       if(it.kind==='file'&&!it.unavailable&&category(it)==='audio'&&(!snapNeedle||it.name.toLowerCase().includes(snapNeedle))){
-        added.push(it)
-       }
+   hasMore:()=>Boolean(snapCursor),
+   async loadNext(reqSignal?:AbortSignal){
+    const seq=++requestSeq
+    const current=()=>seq===requestSeq&&!reqSignal?.aborted
+    let cursor=snapCursor
+    if(snapFilter&&filterByteLen(snapFilter)>FOLDER_FILTER_MAX_BYTES)cursor=''
+    const seen=new Set<string>()
+    const added:Entry[]=[]
+    for(let pages=0;pages<3&&cursor;pages++){
+     const params:Record<string,string>={sort:snapSort,order:snapOrder,type:'audio',limit:String(FOLDER_PAGE_SIZE),cursor}
+     if(snapFilter)params.filter=snapFilter
+     const r=await files(snapParent,params,reqSignal)
+     if(!current())break
+     cursor=r.hasMore&&r.nextCursor?String(r.nextCursor):''
+     for(const it of (r.items||[])){
+      if(snapSeen.has(it.id)||seen.has(it.id))continue
+      seen.add(it.id)
+      if(it.kind==='file'&&!it.unavailable&&category(it)==='audio'&&(!snapNeedle||it.name.toLowerCase().includes(snapNeedle))){
+       added.push(it)
       }
-      if(added.length>0)break
      }
-     return {added,hasMore:snapHasMore&&Boolean(snapCursor)}
-    })()
-    inflight=p.finally(()=>{if(inflight===p)inflight=null})
-    return inflight
+     if(added.length>0)break
+    }
+    // A replacement viewer shares this loader. Advance only when it accepts the page.
+    return {added,hasMore:Boolean(cursor),accept(){
+     if(!current())return false
+     requestSeq++
+     snapCursor=cursor
+     for(const id of seen)snapSeen.add(id)
+     return true
+    }}
    }
   }
  }
