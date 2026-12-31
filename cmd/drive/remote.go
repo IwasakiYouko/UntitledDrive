@@ -140,6 +140,10 @@ func (p profile) mounted() *os.Root {
 }
 var remoteExec = execCurlTransfer
 
+func (p profile) supportsStagingRecovery() bool {
+	return p.Driver == "s3" || p.Driver == "node" || p.Driver == "sftp"
+}
+
 func execCurlTransfer(p profile, op, key string, src *os.File, dst io.Writer) (string, int) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
@@ -172,7 +176,12 @@ func execCurlTransfer(p profile, op, key string, src *os.File, dst io.Writer) (s
 			args = append(args, "--request", "DELETE")
 		}
 	}
-	args = append(args, "--write-out", "%{stderr}%{response_code}")
+	writeOut := "%{stderr}%{response_code}"
+	if p.supportsStagingRecovery() {
+		// Private classification input only. Never log or persist curl diagnostics.
+		writeOut += "\n%{errormsg}"
+	}
+	args = append(args, "--write-out", writeOut)
 	cmd := exec.CommandContext(ctx, "curl", append(args, "--url", target)...)
 	cmd.Env = []string{"HOME=/nonexistent", "LC_ALL=C"}
 	if src != nil {
@@ -197,7 +206,7 @@ func execCurlTransfer(p profile, op, key string, src *os.File, dst io.Writer) (s
 	return strings.TrimSpace(status.String()), code
 }
 
-func (p profile) transferStatus(op, key string, src *os.File, dst io.Writer) (string, int) {
+func (p profile) transferStatus(op, key string, src *os.File, dst io.Writer, staging bool) (string, int) {
 	if (op != "GET" && op != "PUT" && op != "DELETE") || !simple.MatchString(key) {
 		bad()
 	}
@@ -227,7 +236,7 @@ func (p profile) transferStatus(op, key string, src *os.File, dst io.Writer) (st
 		}
 		return "200", 0
 	}
-	return p.guardCheck(func() (string, int) {
+	return p.guardCheck(staging && p.supportsStagingRecovery(), func() (string, int) {
 		return remoteExec(p, op, key, src, dst)
 	})
 }
@@ -247,7 +256,7 @@ func remoteDeleteCompleted(driver, status string, code int) bool {
 }
 
 func (p profile) transfer(op, key string, src *os.File, dst io.Writer) {
-	status, code := p.transferStatus(op, key, src, dst)
+	status, code := p.transferStatus(op, key, src, dst, false)
 	if op == "DELETE" {
 		if remoteDeleteAccepted(p.Driver, status, code) {
 			fail(503, "remote_accepted", "远端删除仅异步受理，尚未确认完成，已保留账目待核")
@@ -428,7 +437,15 @@ func (d *db) fetch(pool, obj string) {
 type stagingInterrupted struct{}
 
 func (p profile) stagingRequest(op, key string, src *os.File, dst io.Writer) bool {
-	status, code := p.transferStatus(op, key, src, dst)
+	status, code := p.transferStatus(op, key, src, dst, true)
+	// --fail reports HTTP errors as exit 22. Never override a transport,
+	// certificate or credential failure based on the response code alone.
+	if p.Driver != "sftp" && (code == 0 || code == 22) {
+		switch status {
+		case "429", "500", "502", "503", "504", "522", "524":
+			panic(stagingInterrupted{})
+		}
+	}
 	if status == "" || status == "000" || strings.HasPrefix(status, "2") {
 		switch code {
 		case 6, 7, 18, 28, 55: // resolve, connect, partial response, timeout, send
@@ -485,7 +502,7 @@ func (d *db) push() (release func()) {
 	}()
 	d.checkPool(pool, true)
 	p, _ := d.remote(pool)
-	recoverable := p.Driver == "s3" || p.Driver == "node" || p.Driver == "sftp"
+	recoverable := p.supportsStagingRecovery()
 	if recoverable {
 		marker := require(d.one("select marker from pools where id=$1", pool)).s("marker")
 		if !p.stagedReadback("drive-"+pool, int64(len(marker)), digest(marker)) {
@@ -565,9 +582,30 @@ func (d *db) discardRemote(pool, obj string) {
 	d.rows("delete from transfers where pool=$1 and object=$2", pool, obj)
 }
 
+// Exit 35 also covers TLS negotiation and certificate failures. Accept only
+// specific C-locale socket diagnostics, never a generic SSL error or alert.
+func stagingDisconnect(status string, code int, detail string) bool {
+	if status != "" && status != "000" && (len(status) != 3 || status[0] != '2') {
+		return false
+	}
+	switch code {
+	case 52:
+		return detail == "" || detail == "Empty reply from server"
+	case 35, 56:
+		switch detail {
+		case "Recv failure: Connection reset by peer", "Send failure: Connection reset by peer",
+			"Send failure: Broken pipe", "Recv failure: Connection timed out":
+			return true
+		}
+		return strings.HasPrefix(detail, "OpenSSL SSL_connect: Connection reset by peer in connection to ") ||
+			detail == "OpenSSL SSL_read: Connection reset by peer, errno 104"
+	}
+	return false
+}
+
 // A separate connection records a refusal even when the caller rolls back.
 // One advisory lock serializes authentication to the same endpoint.
-func (p profile) guardCheck(run func() (string, int)) (string, int) {
+func (p profile) guardCheck(staging bool, run func() (string, int)) (string, int) {
 	key := p.identity()
 	d := connect()
 	defer d.close()
@@ -576,6 +614,13 @@ func (p profile) guardCheck(run func() (string, int)) (string, int) {
 		fail(503, "authorization_required", "远端已暂停，请更新授权后手动重试")
 	}
 	status, code := run()
+	var detail string
+	if p.supportsStagingRecovery() {
+		status, detail, _ = strings.Cut(status, "\n")
+	}
+	if staging && stagingDisconnect(status, code, detail) {
+		panic(stagingInterrupted{})
+	}
 	reason := ""
 	switch {
 	case code == 51 || code == 60 || code == 90 || code == 35:

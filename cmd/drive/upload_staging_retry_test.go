@@ -3604,6 +3604,8 @@ func TestRemoteStagingNetworkRecovery(t *testing.T) {
 	}
 	key := state().s("remote_name")
 	offline, lostReply := true, true
+	var curlOutput string
+	var curlExit int
 	var stored []byte
 	var writes, calls int
 	remoteExec = func(got profile, op, name string, src *os.File, dst io.Writer) (string, int) {
@@ -3620,6 +3622,9 @@ func TestRemoteStagingNetworkRecovery(t *testing.T) {
 		}
 		if offline {
 			return "000", 7
+		}
+		if curlOutput != "" {
+			return curlOutput, curlExit
 		}
 		if op == "GET" {
 			if stored == nil {
@@ -3702,8 +3707,45 @@ func TestRemoteStagingNetworkRecovery(t *testing.T) {
 		t.Fatal("outage did not exercise extended backoff")
 	}
 	offline = false
-	advance(110) // next eligible tick after connectivity returns
-	tick()       // remote stored the object but the PUT response timed out
+	// Only the curl process is stubbed. Exercise the real credential guard,
+	// HTTP classification and persisted retries after the old attempt limit.
+	for _, fault := range []struct {
+		output string
+		exit   int
+	}{
+		{"429\nThe requested URL returned error: 429", 22},
+		{"000\nEmpty reply from server", 52},
+		{"000\nRecv failure: Connection reset by peer", 56},
+		{"000\nOpenSSL SSL_connect: Connection reset by peer in connection to synthetic:443", 35},
+		{"500", 22}, {"502", 22}, {"503", 22}, {"504", 22}, {"522", 22}, {"524", 22},
+	} {
+		advance(110)
+		firstFailure := state().s("updated")
+		curlOutput, curlExit = fault.output, fault.exit
+		tick()
+		attempts++
+		s := state()
+		if s.s("status") != "queued" || s.n("attempts") != attempts || s.s("updated") != firstFailure ||
+			s.s("remote_name") != key || writes != 0 || d.one("select from remote_health where endpoint=$1 and halted", p.identity()) != nil {
+			t.Fatalf("mixed interruption changed queue, ownership or alert at attempt %d", attempts)
+		}
+		before := calls
+		tick()
+		check(size)
+		if calls != before {
+			t.Fatal("mixed interruption bypassed backoff")
+		}
+	}
+	advance(110)
+	// A permanent HTTP failure must still stop. Roll back this branch only.
+	curlOutput, curlExit = "501", 22
+	d.rows("begin")
+	if d.push() != nil || state().s("status") != "failed" {
+		t.Fatal("permanent HTTP error did not stop")
+	}
+	d.rows("rollback")
+	curlOutput, curlExit = "", 0
+	tick() // remote stored the object but the PUT response timed out
 	if writes != 1 || state().s("status") != "queued" {
 		t.Fatal("lost response was not retained for verification")
 	}
@@ -3770,5 +3812,40 @@ func TestRemoteStagingNetworkRecovery(t *testing.T) {
 	_, sum, _ = d.snapshotPools()
 	if sum.b("remoteTransferFailed24hAlert") {
 		t.Fatal("alert survived verified completion")
+	}
+}
+
+func TestStagingCredentialAndTLSStops(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	prev := remoteExec
+	t.Cleanup(func() { remoteExec = prev })
+	for i, fault := range []struct {
+		output string
+		exit   int
+	}{
+		{"000", 35},
+		{"000\nOpenSSL SSL_connect: SSL_ERROR_SYSCALL", 35},
+		{"000\nTLS alert handshake failure", 35},
+		{"000\nSSL certificate problem", 60},
+		{"000\nOpenSSL SSL_read: TLS alert certificate required", 56},
+		{"401\nRecv failure: Connection reset by peer", 56},
+		{"403", 22},
+		{"503", 90},
+	} {
+		p := profile{Driver: "s3", URL: fmt.Sprintf("https://127.0.0.1:8495/stop%d", i), Region: "test", Approved: true}
+		calls := 0
+		remoteExec = func(profile, string, string, *os.File, io.Writer) (string, int) {
+			calls++
+			return fault.output, fault.exit
+		}
+		for range 2 {
+			pr, caught := catchProblem(func() { p.stagingRequest("GET", "synthetic", nil, io.Discard) })
+			if !caught || pr.code != "authorization_required" || calls != 1 {
+				t.Fatalf("guard case %d failed to halt or contacted a halted endpoint", i)
+			}
+		}
+		if !d.one("select halted from remote_health where endpoint=$1", p.identity()).b("halted") {
+			t.Fatalf("guard case %d did not persist the pause", i)
+		}
 	}
 }
