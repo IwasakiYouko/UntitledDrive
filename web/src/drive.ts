@@ -780,6 +780,7 @@ function moveUndoFailureReason(f:Data,targetLabel:string):string{
  return fileBatchFailureReason(f)
 }
 let moveOpInFlight=false
+const pendingCopyUsers=new Set<string>()
 let deleteOpInFlight=false
 async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,conflictMode='rename',ctx?:BatchMutationContext):Promise<MoveItemsOutcome>{
  const snapXs=snapshotEntries(xs)
@@ -831,7 +832,7 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   else moveOpInFlight=false
  }
  if(snapUid&&state.user?.id!==snapUid)return {authExpired:true}
- const parsed=parseBatchReceipt(res,snapXs)
+ const parsed=parseBatchReceipt(res,snapXs,true)
  const {validProtocol,okIds,failed,failedIds,unaccounted}=parsed
  if(!validProtocol||(okIds.length===0&&failed.length===0&&snapXs.length>0)){
   if(ctx)ctx.onRefresh(undefined,false)
@@ -840,25 +841,11 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   return {retainedIds:allSnapIds,postClose:()=>toast(uncertainMoveMsg,true)}
  }
  const okIdSet=new Set(okIds)
- const okResults=Array.isArray(res.results)
-  ?res.results.filter(r=>{
-   if(!r||typeof r!=='object')return false
-   const srcId=typeof r.sourceId==='string'?r.sourceId:''
-   if(srcId)return okIdSet.has(srcId)
-   const rid=typeof r.id==='string'?r.id:''
-   return Boolean(rid&&okIdSet.has(rid))
-  })
-  :[]
+ const okResults=parsed.results
  const okCount=okIds.length
  const names=entryNameMap(snapXs)
  const revokedLinks=Number(res.revokedLinks||0)
  const allClean=failed.length===0&&unaccounted.length===0
- const retainedIds=[...failedIds,...unaccounted.map(y=>y.id)]
- if(ctx)ctx.onRefresh(okIds,allClean)
- else state.refresh()
- notifySpaceAndFilesChanged()
- const l=lang()
- const canModal=!ctx?.signal.aborted&&!ctx?.isStaleView?.()
  const skippedResults=okResults.filter(r=>r.skipped===true)
  const overwrittenResults=okResults.filter(r=>r.overwritten===true)
  const seenMovedIds=new Set<string>()
@@ -870,17 +857,21 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   return true
  })
  const inPlaceResults=okResults.filter(r=>r.skipped!==true&&r.overwritten!==true&&typeof r.oldParentId==='string'&&typeof r.parentId==='string'&&r.oldParentId===r.parentId)
- const stayedIds=new Set<string>()
- for(const r of skippedResults){if(typeof r.id==='string'&&r.id)stayedIds.add(r.id)}
- for(const r of inPlaceResults){if(typeof r.id==='string'&&r.id)stayedIds.add(r.id)}
+ const stayedIds=new Set([...skippedResults,...inPlaceResults].map(batchSourceId))
  const removedIds=okIds.filter(oid=>!stayedIds.has(oid))
+ const retainedIds=[...failedIds,...unaccounted.map(y=>y.id),...stayedIds]
+ if(ctx)ctx.onRefresh(removedIds,allClean)
+ else state.refresh()
+ notifySpaceAndFilesChanged()
+ const l=lang()
+ const canModal=!ctx?.signal.aborted&&!ctx?.isStaleView?.()
  const focusAfterMove=()=>{
   if(ctx?.signal.aborted||ctx?.isStaleView?.())return
   if(ctx?.onFocusAfterTrash)ctx.onFocusAfterTrash(retainedIds,removedIds)
   else ctx?.onFocusReturn?.()
  }
  const retainedHint=t('未移动或结果未知的项目仍保留在当前列表中（原选中的未移动项仍保持选中），请核实后再操作。|Items that failed or remain unconfirmed stay in the current list (and stay selected) so you can review them.|移動できなかった項目や結果未確認の項目は一覧に残ります（選択も維持されます）。確認してから再操作してください。')
- const makeFailureModal=(extraNote='')=>()=>showFileBatchFailures(move,okCount,failed,names,focusAfterMove,{
+ const makeFailureModal=(extraNote='')=>()=>showFileBatchFailures(move,removedIds.length,failed,names,focusAfterMove,{
   signal:ctx?.signal,
   unconfirmed:unaccounted,
   note:extraNote?`${extraNote} ${retainedHint}`:retainedHint
@@ -1089,7 +1080,7 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   partialNotes.push(t('未移动或结果未知的项目仍保留在当前列表中（原选中的未移动项仍保持选中）；撤销仅恢复本次常规移动项（5 秒内有效）。|Items that failed or remain unconfirmed stay in the current list (and stay selected); Undo reverts confirmed moved items only (within 5 seconds).|移動できなかった項目や結果未確認の項目は一覧に残ります（選択も維持されます）。取り消しは今回の通常移動分のみ戻します（5秒以内）。'))
   const partialFailureModal=()=>{
    dismissActiveUndoToast()
-   showFileBatchFailures(move,okCount,failed,names,()=>{
+   showFileBatchFailures(move,removedIds.length,failed,names,()=>{
     if(ctx?.signal.aborted)return
     focusAfterMove()
     if(!undoSubmitted)showUndoToast()
@@ -1121,6 +1112,7 @@ interface CopyItemsOutcome{
 async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,conflictMode='rename',targetOwnerId='',ctx?:BatchMutationContext):Promise<CopyItemsOutcome>{
  const snapXs=snapshotEntries(xs)
  if(!snapXs.length)return {}
+ const snapUid=state.user?.id
  if(ctx?.startCopy&&!ctx.startCopy())return {busy:true}
  const allSnapIds=snapXs.map(y=>y.id)
  const uncertainCopyMsg=t('未收到服务器完整响应，无法确认复制请求是否已受理或完成（未自动重试）；已触发刷新，请先核实目标目录及空间用量后再决定是否重新复制。|Did not receive a complete server response; it is uncertain whether the copy request was accepted or completed (nothing will be re-sent automatically). A refresh has been triggered—verify the target folder and quota before copying again.|サーバーから完全な応答を受信できなかったため、コピーが受付または完了したか確認できません（自動再送は行いません）。一覧と容量を更新して保存先フォルダを確認してから再操作をご判断ください。')
@@ -1128,6 +1120,7 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  try{
   res=await post<{succeeded?:string[];failed?:Data[];results?:Data[];copyJobs?:Data[]}>('/files/batch',{action:'copy',partial:true,conflict:conflictMode,ids:allSnapIds,parentId:targetParentId})
  }catch(e){
+  if(state.user?.id!==snapUid)return {authExpired:true}
   if(e instanceof ApiError&&e.status===401)return {authExpired:true}
   if(e instanceof ApiError&&e.status===507&&e.code==='quota'){
    notifySpaceAndFilesChanged()
@@ -1175,7 +1168,8 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  }finally{
   ctx?.endCopy?.()
  }
- const parsed=parseBatchReceipt(res,snapXs)
+ if(state.user?.id!==snapUid)return {authExpired:true}
+ const parsed=parseBatchReceipt(res,snapXs,true)
  const {validProtocol,okIds,failed,failedIds,unaccounted}=parsed
  const rawCopyJobs=res&&typeof res==='object'&&Array.isArray(res.copyJobs)?res.copyJobs:[]
  if(!validProtocol||(okIds.length===0&&failed.length===0&&rawCopyJobs.length===0&&snapXs.length>0)){
@@ -1184,10 +1178,7 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   notifySpaceAndFilesChanged()
   return {retainedIds:allSnapIds,postClose:()=>toast(uncertainCopyMsg,true)}
  }
- const okIdSet=new Set(okIds)
- const okResults=Array.isArray(res.results)
-  ?res.results.filter(r=>r&&typeof r==='object'&&(!r.sourceId||okIdSet.has(String(r.sourceId))))
-  :[]
+ const okResults=parsed.results
  const okCount=okIds.length
  const names=entryNameMap(snapXs)
  const isOtherOwner=Boolean(targetOwnerId&&state.user?.id&&targetOwnerId!==state.user.id)
@@ -1198,8 +1189,13 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   return fileBatchFailureReason(f)
  }
  const allClean=failed.length===0&&unaccounted.length===0
- const retainedIds=[...failedIds,...unaccounted.map(y=>y.id)]
- if(ctx)ctx.onRefresh(okIds,allClean)
+ const isAsyncCopyResult=(r:Data)=>r.async===true||Boolean(r.jobId)||r.status==='queued'||r.status==='copying'
+ const asyncResults=okResults.filter(isAsyncCopyResult)
+ const skippedResults=okResults.filter(r=>r.skipped===true&&!isAsyncCopyResult(r))
+ const skippedIds=new Set(skippedResults.map(batchSourceId))
+ const acceptedIds=okIds.filter(id=>!skippedIds.has(id))
+ const retainedIds=[...failedIds,...unaccounted.map(y=>y.id),...skippedIds]
+ if(ctx)ctx.onRefresh(acceptedIds,allClean)
  else state.refresh()
  notifySpaceAndFilesChanged()
  const l=lang()
@@ -1226,14 +1222,11 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   const reason=f0?copyFailureReason(f0):t('未能复制所选项目|Could not copy selected items|選択項目をコピーできませんでした')
   return {retainedIds,postClose:()=>toast(reason,true)}
  }
- const isAsyncCopyResult=(r:Data)=>r.async===true||Boolean(r.jobId)||r.status==='queued'||r.status==='copying'
- const asyncResults=okResults.filter(isAsyncCopyResult)
- const skippedResults=okResults.filter(r=>r.skipped===true&&!isAsyncCopyResult(r))
  const overwrittenResults=okResults.filter(r=>r.overwritten===true&&!isAsyncCopyResult(r))
  const copiedResults=okResults.filter(r=>r.skipped!==true&&r.overwritten!==true&&!isAsyncCopyResult(r))
  const renamedResults=copiedResults.filter(r=>Boolean(r.renamedFrom))
  const queuedCount=asyncResults.length||(rawCopyJobs.length>0&&!copiedResults.length&&!overwrittenResults.length&&!skippedResults.length?okCount:0)
- const syncOkCount=Math.max(0,okCount-queuedCount)
+ const syncOkCount=Math.max(0,acceptedIds.length-queuedCount)
  const parts:string[]=[]
  if(asyncResults.length>0){
   parts.push(isOtherOwner
@@ -1323,7 +1316,12 @@ function trashGuardSpec(y:Entry){
   expectedVersionId:String(y.versionId||'')
  }
 }
-function parseBatchReceipt(res:unknown,snapXs:Entry[]){
+// Copy and overwrite receipts identify the destination by id. Skips and
+// ordinary moves use the original id. Only reconcile once per source.
+function batchSourceId(r:Data):string{
+ return typeof r.sourceId==='string'&&r.sourceId?r.sourceId:typeof r.id==='string'?r.id:''
+}
+function parseBatchReceipt(res:unknown,snapXs:Entry[],bySource=false){
  const seenIds=new Set(snapXs.map(y=>y.id))
  const validProtocol=Boolean(res&&typeof res==='object'&&Array.isArray((res as Data).succeeded)&&Array.isArray((res as Data).failed))
  if(!validProtocol){
@@ -1369,7 +1367,7 @@ function parseBatchReceipt(res:unknown,snapXs:Entry[]){
  for(const r of rawResults){
   if(r&&typeof r==='object'){
    const rec=r as Data
-   const rid=typeof rec.id==='string'?rec.id:''
+   const rid=bySource?batchSourceId(rec):typeof rec.id==='string'?rec.id:''
    if(rid&&okSet.has(rid)&&!seenResultIds.has(rid)){seenResultIds.add(rid);results.push(rec)}
   }
  }
@@ -3691,7 +3689,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   const sameSelection=expectedSelGen===undefined||expectedSelGen===selGen
   const sameView=expectedViewGen===undefined||expectedViewGen===filterViewGen
-  if(pinnedFocus&&Array.isArray(clearIds)&&clearIds.includes(pinnedFocus.id)){
+  if(sameSelection&&sameView&&pinnedFocus&&Array.isArray(clearIds)&&clearIds.includes(pinnedFocus.id)){
    const droppedId=pinnedFocus.id
    pinnedFocus=null
    if(focus?.id===droppedId){focus=undefined;renderPane()}
@@ -3742,16 +3740,18 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   return true
  }
  const endDeleteOp=()=>{deleteOpInFlight=false}
- let copyOpInFlight=false
+ // A pending POST outlives the folder view that opened the picker.
+ const copyUid=state.user?.id||''
+ const copyOpInFlight=()=>pendingCopyUsers.has(copyUid)
  const startCopyOp=()=>{
-  if(copyOpInFlight){
+  if(copyOpInFlight()){
    toast(t('正在提交复制请求，请等待当前复制完成。|Copy request is already in progress; wait for it to finish.|コピーを実行中です。完了までお待ちください。'),true)
    return false
   }
-  copyOpInFlight=true
+  pendingCopyUsers.add(copyUid)
   return true
  }
- const endCopyOp=()=>{copyOpInFlight=false}
+ const endCopyOp=()=>{pendingCopyUsers.delete(copyUid)}
  const focusAfterTrashBatch=(retainedIds:string[],removedIds:string[],ctx:BatchMutationContext)=>{
   if(signal.aborted||document.querySelector('dialog[open]')||ctx.isStaleView?.())return
   for(const rid of retainedIds){
@@ -3825,7 +3825,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    endMove:endMoveOp,
    startCopy:startCopyOp,
    endCopy:endCopyOp,
-   isCopyBusy:()=>copyOpInFlight,
+   isCopyBusy:copyOpInFlight,
    isCurrentFolder:(targetParentId:string)=>home&&activeParent===targetParentId,
    startDelete:startDeleteOp,
    endDelete:endDeleteOp
@@ -4650,7 +4650,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  if(one&&writable){const renBtn:HTMLButtonElement=btn(rename,()=>{if(guardUnreliableList())return;renameItem(x,more?(menuOpener??null):renBtn,singleMenuCtx())});out.push(renBtn)}
  if(writable&&sameScope){const mvBtn:HTMLButtonElement=btn(move,()=>{if(guardUnreliableList())return;if(moveOpInFlight){startMoveOp();return}destination(xs,'move',move,more?(menuOpener??null):mvBtn,singleMenuCtx())});if(!more)mvBtn.dataset.batchAction='move';out.push(mvBtn)}
- const cpBtn:HTMLButtonElement=btn(duplicate,()=>{if(guardUnreliableList())return;if(copyOpInFlight){startCopyOp();return}destination(xs,'copy',duplicate,more?(menuOpener??null):cpBtn,singleMenuCtx())})
+ const cpBtn:HTMLButtonElement=btn(duplicate,()=>{if(guardUnreliableList())return;if(copyOpInFlight()){startCopyOp();return}destination(xs,'copy',duplicate,more?(menuOpener??null):cpBtn,singleMenuCtx())})
  if(!more)cpBtn.dataset.batchAction='copy'
  out.push(cpBtn,btn(fav?'取消收藏|Unfavorite|解除':views.favorites,()=>act(fav?'unfavorite':'favorite')))
  if(more&&one){
