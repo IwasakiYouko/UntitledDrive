@@ -24,7 +24,8 @@ const next='下一步|Next|次へ'
 const clear='重新开始|Start over|最初から'
 const weakPasswordRe=/^(password[0-9]*|1234567890|qwertyuiop|.{0,1}123456789)$/i
 const usernameRe=/^[\p{L}\p{N}_.-]{1,64}$/u
-const runtime:Data={}
+type BackupNumber='intervalHours'|'retainDays'
+const runtime:Data & {backupInputs?:Partial<Record<BackupNumber,HTMLInputElement>>}={}
 let saveTimer=0
 let saveEpoch=0
 let inflightProgressOp:Promise<void>=Promise.resolve()
@@ -182,7 +183,13 @@ export function forgetInstallation(){
  for(const k of Object.keys(runtime))delete runtime[k]
  try{sessionStorage.removeItem(progressSlot)}catch{}
 }
-function numberField(name:string,label:string,value:number,min:number,max:number){
+function numberField(name:BackupNumber,label:string,value:number,min:number,max:number){
+ // A number input may expose '' for an unfinished edit. Keep the editor, not just its value.
+ const draft=runtime.backupInputs?.[name]
+ if(draft){
+  draft.removeAttribute('aria-describedby')
+  return field(label,draft,true)
+ }
  const e=input(name,'number',value);e.min=String(min);e.max=String(max)
  return field(label,e,true)
 }
@@ -607,6 +614,7 @@ export function setup(token:string,signal?:AbortSignal){
  const checkingInstall='正在提交并核对安装状态…|Submitting and checking installation status…|送信してインストール状態を確認中…'
  const fromUrlToken=!!token&&!completionState&&!installPhase
  if(fromUrlToken){
+  delete runtime.backupInputs
   runtime.token=token
   // Scrub ?token=... from URL and land on '/' so subsequent browser refreshes reload SPA cleanly while /setup stays gated.
   history.replaceState(null,'','/')
@@ -1155,6 +1163,7 @@ export function setup(token:string,signal?:AbortSignal){
   stopStep()
   if(completionState){renderCompletion(moveFocus);return}
   if(i===0&&runtime.envTokenRejected)resetRejectedToken()
+  if(i!==5)delete runtime.backupInputs
   runtime.currentStep=i
   const curStepCtrl=new AbortController()
   stepCtrl=curStepCtrl
@@ -2024,6 +2033,7 @@ export function setup(token:string,signal?:AbortSignal){
   })
   if(i===5){
    const syncBackupDraft=(ev:Event)=>{
+    if(signal?.aborted||runtime.currentStep!==5||!f.isConnected)return
     backupRevision++
     if(ev.target===step6No&&step6No?.checked){
      progress.backup=false
@@ -2032,6 +2042,10 @@ export function setup(token:string,signal?:AbortSignal){
     }
     for(const name of ['intervalHours','retainDays'] as const){
      const el=f.elements.namedItem(name) as HTMLInputElement
+     if(el&&ev.target===el){
+      runtime.backupInputs??={}
+      runtime.backupInputs[name]=el
+     }
      if(el&&el.value&&el.validity.valid&&Number.isInteger(el.valueAsNumber))progress[name]=el.valueAsNumber
     }
     persist()
