@@ -478,6 +478,7 @@ interface BatchMutationContext{
  onRefresh:(clearIds?:string[],exitSelectIfEmpty?:boolean,focusIds?:string[],receipt?:'destination')=>void
  onFocusReturn:()=>void
  onFocusRestored?:(ids:string[])=>void
+ offerUndoDetails?:(label:string,open:()=>void)=>void
  onCancelFocus?:(action:'move'|'copy'|'delete'|'restore'|'purge')=>void
  onFocusAfterTrash?:(retainedIds:string[],removedIds:string[])=>void
  isStaleView?:()=>boolean
@@ -1016,6 +1017,7 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   if(ctx)ctx.onRefresh(undefined,false,canUndoUi()&&undone.length?undone:undefined)
   else state.refresh()
   notifySpaceAndFilesChanged()
+  const resultLabel='撤销移动结果|Undo move results|移動取り消し結果'
   if(!undoFailed.length&&!undoUnconfirmed.length){
    toast(l==='en'?`Undid move for ${undone.length} item(s).`:l==='ja'?`${undone.length} 件の移動を取り消しました。`:`已撤销移动，共恢复 ${undone.length} 项至原位置。`)
    if(source==='modal'||source==='key')restoreFocusIfLost()
@@ -1025,7 +1027,7 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
     :l==='ja'
      ?`元に戻せなかった項目や結果未確認の項目は「${targetLabel}」（または最新の場所）に残っています。状態を確認してから再操作してください。`
      :`未能撤销或结果未知的项目仍保留在「${targetLabel}」（或其最新位置），请核实后再决定是否手动移动。`
-   showFileBatchFailures('撤销移动结果|Undo move results|移動取り消し結果',undone.length,undoFailed,names,()=>{
+   showFileBatchFailures(resultLabel,undone.length,undoFailed,names,()=>{
     if(!canUndoUi())return
     if(undone.length&&ctx?.onFocusRestored)ctx.onFocusRestored(undone)
     else ctx?.onFocusReturn?.()
@@ -1039,6 +1041,9 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
    toast(moveUndoFailureReason(undoFailed[0],targetLabel),true)
    if(source==='modal'||source==='key')restoreFocusIfLost()
   }else{
+   ctx?.offerUndoDetails?.(resultLabel,()=>showFileBatchFailures(resultLabel,undone.length,undoFailed,names,undefined,{
+    signal:ctx?.signal,unconfirmed:undoUnconfirmed,reasonFn:f=>moveUndoFailureReason(f,targetLabel)
+   }))
    toast(l==='en'
     ?`Undo move: ${undone.length} restored, ${undoFailed.length} failed${undoUnconfirmed.length?`, ${undoUnconfirmed.length} unconfirmed`:''}.`
     :l==='ja'
@@ -2776,6 +2781,7 @@ function trashMove(xs:Entry[],ctx?:BatchMutationContext):Promise<TrashMoveOutcom
    if(ctx)ctx.onRefresh(undefined,false,canUndoUi()&&restored.length?restored:undefined)
    else state.refresh()
    notifySpaceAndFilesChanged()
+   const resultLabel='撤销删除结果|Undo delete results|削除取り消し結果'
    if(!undoFailed.length&&!undoUnconfirmed.length){
     const msg=revokedLinks>0
      ?(l==='en'?`Restored ${restored.length} item(s). Previously revoked share links remain inactive.`:l==='ja'?`${restored.length} 件を復元しました。失効した共有リンクは自動復活しません。`:`已撤销删除并恢复 ${restored.length} 项；原分享链接已失效不会自动恢复。`)
@@ -2784,7 +2790,7 @@ function trashMove(xs:Entry[],ctx?:BatchMutationContext):Promise<TrashMoveOutcom
     if(source==='modal'||source==='key')restoreFocusIfLost()
    }else if(canUndoUi()&&!document.querySelector('dialog[open]')){
     const failedTrashIds=[...undoFailed.map(f=>String(f?.id||'')).filter(Boolean),...undoUnconfirmed.map(y=>y.id)]
-    showFileBatchFailures('撤销删除结果|Undo delete results|削除取り消し結果',restored.length,undoFailed,names,()=>{
+    showFileBatchFailures(resultLabel,restored.length,undoFailed,names,()=>{
      if(!canUndoUi())return
      if(restored.length&&ctx?.onFocusRestored)ctx.onFocusRestored(restored)
      else ctx?.onFocusReturn?.()
@@ -2802,6 +2808,9 @@ function trashMove(xs:Entry[],ctx?:BatchMutationContext):Promise<TrashMoveOutcom
     toast(trashUndoFailureReason(undoFailed[0]),true)
     if(source==='modal'||source==='key')restoreFocusIfLost()
    }else{
+    ctx?.offerUndoDetails?.(resultLabel,()=>showFileBatchFailures(resultLabel,restored.length,undoFailed,names,undefined,{
+     signal:ctx?.signal,unconfirmed:undoUnconfirmed,reasonFn:trashUndoFailureReason
+    }))
     toast(l==='en'
      ?`Undo delete: ${restored.length} restored, ${undoFailed.length} failed${undoUnconfirmed.length?`, ${undoUnconfirmed.length} unconfirmed`:''}.`
      :l==='ja'
@@ -3371,6 +3380,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  const staleNoticeBar=h('div','envNotice searchWarn staleNotice')
  staleNoticeBar.setAttribute('role','status')
  staleNoticeBar.hidden=true
+ const undoDetails=div()
+ undoDetails.hidden=true
+ undoDetails.setAttribute('aria-live','polite')
  const locateNoticeBar=h('div','envNotice')
  locateNoticeBar.setAttribute('role','status')
  locateNoticeBar.hidden=true
@@ -3664,18 +3676,24 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(filter.isConnected)filter.focus({preventScroll:true})
   },folderPlaylist,{signal,isStillValid:()=>!isViewStale()&&!document.querySelector('dialog[open]'),reuseExistingQuery:openOpts?.reuseExistingQuery})
  }
+ // A virtual row may already be rendered just outside the viewport.
+ const focusBatchRow=(entry:Entry)=>{
+  focusEntry(entry.id,'name',true)
+  const target=entryRow(entry.id)
+  if(target?.contains(document.activeElement))target.scrollIntoView({block:'nearest',inline:'nearest'})
+ }
  const focusAfterListAction=()=>{
-  if(signal.aborted||document.querySelector('dialog[open]'))return
+  if(isViewStale()||document.querySelector('dialog[open]'))return
   const active=document.activeElement instanceof HTMLElement?document.activeElement:null
-  if(active&&active!==document.body&&area.contains(active))return
-  if(focus&&visible.some(y=>y.id===focus!.id)){focusEntry(focus.id,'name',true);return}
+  if(active&&active!==document.body&&active.isConnected)return
+  if(focus&&visible.some(y=>y.id===focus!.id)){focusBatchRow(focus);return}
   if(selected.size){
    const kept=visible.find(y=>selected.has(y))
-   if(kept){focus=kept;anchor=visible.indexOf(kept);focusEntry(kept.id,'name',true);return}
+   if(kept){focus=kept;anchor=visible.indexOf(kept);focusBatchRow(kept);return}
   }
   if(visible.length){
    const neighbor=visible[Math.max(0,Math.min(visible.length-1,anchor))]
-   if(neighbor){focus=neighbor;anchor=visible.indexOf(neighbor);focusEntry(neighbor.id,'name',true);return}
+   if(neighbor){focus=neighbor;anchor=visible.indexOf(neighbor);focusBatchRow(neighbor);return}
   }
   if(filter.isConnected)filter.focus({preventScroll:true})
  }
@@ -3755,11 +3773,6 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   return true
  }
  const endCopyOp=()=>{pendingCopyUsers.delete(copyUid)}
- // A row in the virtual overscan can already exist outside the viewport.
- const focusBatchRow=(entry:Entry)=>{
-  focusEntry(entry.id,'name',true)
-  entryRow(entry.id)?.scrollIntoView({block:'nearest'})
- }
  const focusAfterTrashBatch=(retainedIds:string[],removedIds:string[],ctx:BatchMutationContext)=>{
   if(signal.aborted||document.querySelector('dialog[open]')||ctx.isStaleView?.())return
   for(const rid of retainedIds){
@@ -3820,6 +3833,25 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    },
    onFocusReturn:focusAfterListAction,
    onFocusRestored:focusRestoredItems,
+   offerUndoDetails:(label,open)=>{
+    // Keep late results in this view. Only explicit activation opens a dialog.
+    const current=()=>Boolean(snapUid&&state.user?.id===snapUid&&!isViewStale())
+    if(!current())return
+    const details=btn(label,()=>{
+     if(current()&&undoDetails.isConnected&&!document.querySelector('dialog[open]'))open()
+    },'outline')
+    const dismiss=btn(closeText,()=>{
+     const next=item.nextElementSibling||item.previousElementSibling
+     item.remove()
+     undoDetails.hidden=!undoDetails.childElementCount
+     if(!current()||document.querySelector('dialog[open]'))return
+     if(next)next.querySelector('button')?.focus({preventScroll:true})
+     else focusAfterListAction()
+    },'outline')
+    const item=row(details,dismiss)
+    undoDetails.hidden=false
+    undoDetails.append(item)
+   },
    onCancelFocus:(act:'move'|'copy'|'delete'|'restore'|'purge')=>{
     if(signal.aborted||document.querySelector('dialog[open]'))return
     if(isSelecting()){
@@ -7239,7 +7271,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const applied=await applyListing(r,false,ctrl.signal,gen)
    if(!applied||isViewStale()||ctrl.signal.aborted||gen!==listGen)return
    mountedOnce=true
-   setAreaAfterToolbar(readonlyBanner,unavailBanner,copyBanner,incompleteBanner,staleNoticeBar,locateNoticeBar,tools,live,table,pagerBar,status,footer())
+   setAreaAfterToolbar(readonlyBanner,unavailBanner,copyBanner,incompleteBanner,staleNoticeBar,locateNoticeBar,undoDetails,tools,live,table,pagerBar,status,footer())
    renderVirtualRows(true)
    renderPager()
    const wantFocus=consumeFocusIntent(page,parent,state.user?.id||'')
@@ -7611,7 +7643,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    const copyFocusBtnKind=focusInCopyBanner?(activeEl?.dataset.copyBtn||''):''
    const focusOnNewFolder=Boolean(newFolderBtn&&activeEl===newFolderBtn)
    const focusInPager=Boolean(activeEl&&pagerBar.contains(activeEl))
-   const focusInLocateBar=Boolean(activeEl&&locateNoticeBar.contains(activeEl))
+   const focusInLocateBar=Boolean(activeEl&&(locateNoticeBar.contains(activeEl)||undoDetails.contains(activeEl)))
    if(focusInPager)pendingPagerFocus=true
    deferPagerFocus=true
    let applied=false
