@@ -61,3 +61,43 @@ func TestJob07DashboardQueueSummaryAndJobsFilter(t *testing.T) {
 		t.Fatalf("expected only j7-p-q1 from ?kind=probe&status=queued, got %v", fItems)
 	}
 }
+
+func TestJob08ScheduledSnapshotOncePerInterval(t *testing.T) {
+	_, a := setupSharedDriveFixture(t)
+	b := connect()
+	defer b.close()
+	a.rows(`update settings set vals=vals || '{"enabled":true,"intervalHours":1}'::jsonb where section='backup'`)
+	check := func(d *db, want int64) {
+		t.Helper()
+		if got := d.one("select count(*) n from snapshots where status='queued'").n("n"); got != want {
+			t.Fatalf("queued snapshots: got %d, want %d", got, want)
+		}
+	}
+
+	const begin = "begin isolation level read committed"
+	a.rows(begin)
+	a.tryQueueScheduledSnapshot()
+	check(a, 1)
+	b.rows(begin)
+	b.tryQueueScheduledSnapshot()
+	check(b, 0) // A holds the lock and its insert is still invisible.
+	b.rows("commit")
+	a.rows("rollback")
+
+	b.rows(begin)
+	b.tryQueueScheduledSnapshot()
+	check(b, 1)
+	a.rows(begin)
+	check(a, 0)
+	b.rows("commit")
+	a.tryQueueScheduledSnapshot() // A started before B committed.
+	check(a, 1)
+	a.rows("commit")
+	check(b, 1)
+
+	a.rows("update snapshots set created=now()-interval '61 minutes'")
+	a.rows(begin)
+	a.tryQueueScheduledSnapshot()
+	a.rows("commit")
+	check(b, 2)
+}

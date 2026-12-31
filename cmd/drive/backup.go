@@ -884,6 +884,18 @@ func backupWorker() {
 		runBackupWorkerStep()
 	}
 }
+
+// The caller holds a short READ COMMITTED transaction. Keep the lock attempt
+// separate so the interval check sees the previous lock holder's commit.
+func (d *db) tryQueueScheduledSnapshot() M {
+	locked := d.one("select pg_try_advisory_xact_lock(915277) ok").b("ok")
+	cfg := d.settings("backup")
+	if locked && cfg.b("enabled") {
+		d.rows("insert into snapshots(id,status) select $1,'queued' where not exists(select from snapshots where created>now()-make_interval(hours=>$2))", id(), cfg.n("intervalHours"))
+	}
+	return cfg
+}
+
 func runBackupWorkerStep() {
 	var key string
 	defer func() {
@@ -913,10 +925,10 @@ func runBackupWorkerStep() {
 	}()
 	d := connect()
 	defer d.close()
-	cfg := d.settings("backup")
-	if cfg.b("enabled") {
-		d.rows("insert into snapshots(id,status) select $1,'queued' where not exists(select from snapshots where created>now()-make_interval(hours=>$2))", id(), cfg.n("intervalHours"))
-	}
+	d.rows("begin isolation level read committed")
+	cfg := d.tryQueueScheduledSnapshot()
+	d.rows("commit")
+
 	d.rows("begin isolation level repeatable read")
 	d.rows("select pg_advisory_xact_lock(915277)")
 	j := d.one("select id from snapshots where status='queued' order by created limit 1 for update skip locked")
