@@ -602,6 +602,10 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   if(stepping||activeMiniOpen()||d.dataset.skipExitFocus==='1'||(!publicPath&&location.hash!==openedHash)||(publicPath&&(location.hash||(location.pathname+location.search))!==openedRouteKey))return
   const openDlgs=document.querySelectorAll<HTMLDialogElement>('dialog[open]')
   const topDlg=openDlgs.length?openDlgs[openDlgs.length-1]:null
+  // Native focus restoration precedes the queued close event. Respect a
+  // newer interaction, but still move from the opener to the last file.
+  const focused=document.activeElement
+  if(publicPath&&focused&&focused!==document.body&&focused!==origOpener&&focused.isConnected&&!d.contains(focused))return
   if(navOpts?.onExit&&!topDlg){
    navOpts.onExit(cur)
   }
@@ -907,6 +911,28 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   }
   d.close()
  }
+ const disposeViewer=()=>{
+  if(managePublicHistory&&liveViewCtrl.signal.aborted)return
+  detachLiveWatch()
+  liveViewCtrl.abort()
+  onDialogExitClose?.()
+ }
+ if(managePublicHistory){
+  // close fires in a later task. Retire the old player before another
+  // ticket response or playback event can run, except during mini playback.
+  const watchClose=new MutationObserver(()=>{
+   if(!d.open&&!activeMiniOpen())disposeViewer()
+  })
+  watchClose.observe(d,{attributes:true,attributeFilter:['open']})
+  liveViewCtrl.signal.addEventListener('abort',()=>watchClose.disconnect(),{once:true})
+  d.addEventListener('close',ev=>{
+   // A fast expand can reopen this same dialog before its minimize event.
+   if(minimizeClosePending>0&&d.open){
+    minimizeClosePending--
+    ev.stopImmediatePropagation()
+   }
+  },true)
+ }
  d.addEventListener('close',()=>{
   if(minimizeClosePending>0){
    minimizeClosePending--
@@ -926,11 +952,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   }else if(managePublicHistory&&!stepping){
    resetPublicHistoryTracking()
   }
-  if(!activeMiniOpen()){
-   detachLiveWatch()
-   liveViewCtrl.abort()
-   onDialogExitClose?.()
-  }
+  if(!activeMiniOpen())disposeViewer()
   restoreExitFocus()
  })
  const boundedStep=!publicPath&&!pureInSiteAudio&&all.length>1
@@ -938,7 +960,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  const atFirst=boundedStep&&curListIdx<=0
  const atLast=boundedStep&&curListIdx>=all.length-1
  const step=(n:number,fromControl?:'prev'|'next'|'key')=>{
-  if(liveAccessLost)return
+  if(liveAccessLost||(managePublicHistory&&!d.open))return
   if(inPlaceAudioStep&&inPlaceAudioStep(n,fromControl))return
   const idx=Math.max(0,all.indexOf(cur))
   let targetIdx=idx+n
@@ -950,6 +972,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   stepping=true
   d.dataset.customFocus='1'
   d.close()
+  if(managePublicHistory)disposeViewer()
   preview(all[targetIdx],all,publicPath,previewOnly,onAuthLost,offInfo,{
    onExit:navOpts?.onExit,
    initialFocus:fromControl,
@@ -4614,6 +4637,9 @@ export function publicView(token:string,signal?:AbortSignal){
    folderShell=null
    box.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
   }
+  // A slow search must not pull focus back from a newer interaction.
+  const requestFocus=document.activeElement
+  const canFocusResult=()=>canFocusBox()&&(document.activeElement===requestFocus||document.activeElement===document.body)
   try{
    const params:Record<string,string>={parentId:req.parent,order:req.order}
    if(req.query)params.q=req.query
@@ -4690,8 +4716,10 @@ export function publicView(token:string,signal?:AbortSignal){
       publicSessionId:viewId,
       onExit:last=>{
        if(signal?.aborted||!box.isConnected||document.querySelector('dialog[open]')||(location.hash||(location.pathname+location.search))!==mountRouteKey)return
-       for(const el of box.querySelectorAll<HTMLButtonElement>('[data-pub-entry-id]')){
-        if(el.dataset.pubEntryId===last.id&&!el.disabled){el.scrollIntoView({block:'nearest'});el.focus({preventScroll:true});return}
+       if(!activeReq&&!failedReq&&committed.parent===currentParent&&committed.query===currentQuery){
+        for(const el of box.querySelectorAll<HTMLButtonElement>('[data-pub-entry-id]')){
+         if(el.dataset.pubEntryId===last.id&&!el.disabled){el.scrollIntoView({block:'nearest'});el.focus({preventScroll:true});return}
+        }
        }
        const pwdEl=box.querySelector<HTMLInputElement>('input[name="password"]:not(:disabled)')
        if(pwdEl?.isConnected){pwdEl.scrollIntoView({block:'nearest'});pwdEl.focus({preventScroll:true});return}
@@ -4785,10 +4813,7 @@ export function publicView(token:string,signal?:AbortSignal){
      return p
     })():null
     shell.listSlot.replaceChildren(...onlyNodes(officeNotice,pubUnavailNotice,searchStatusEl,...(entries.length?entries:[hint(currentQuery?'当前分享内未找到匹配文件。|No matching files in this share.|この共有内に一致するファイルはありません。':empty)])))
-    if(req.syncSearchInput&&!shell.searchIme.active&&document.activeElement!==shell.searchEl&&shell.searchEl.value!==currentQuery){
-     shell.searchEl.value=currentQuery
-     shell.setSearchError('')
-    }
+    // Reused inputs were synced before the request. Keep edits made in flight.
     shell.syncClearBtn()
     searchInputEl=shell.searchEl
     sortBtnEl=shell.sortBtn
@@ -4815,7 +4840,7 @@ export function publicView(token:string,signal?:AbortSignal){
     headingEl.tabIndex=-1
     box.replaceChildren(...onlyNodes(headingEl,metaLine,noteEl,previewOnlyHint,officeNotice,pubUnavailNotice,folderTools,...(entries.length?entries:[hint(empty)]),hint(publicPrivacyNotice)))
    }
-   if(canFocusBox()){
+   if(canFocusResult()){
     const userEditingSearch=Boolean(folderShell&&(document.activeElement===folderShell.searchEl||folderShell.searchIme.active))
     if(req.focusKind==='search'&&searchInputEl?.isConnected){
      if(document.activeElement!==searchInputEl)searchInputEl.focus({preventScroll:true})
@@ -4886,11 +4911,11 @@ export function publicView(token:string,signal?:AbortSignal){
       throw err
      }
     },itemField('password','password','',true)),hint(publicPrivacyNotice))
-    if(canFocusBox())box.querySelector<HTMLInputElement>('input[name="password"]')?.focus({preventScroll:true})
+    if(canFocusResult())box.querySelector<HTMLInputElement>('input[name="password"]')?.focus({preventScroll:true})
     return
    }
    if(e instanceof ApiError&&(e.status===410||(e.status===404&&!req.parent))){
-    renderTerminalState(e,Boolean(req.focusKind))
+    renderTerminalState(e,Boolean(req.focusKind)&&canFocusResult())
     return
    }
    const retryBtn=btn(retry,()=>void browse({...req,trail:reqTrail,syncSearchInput:true,focusKind:'retry'}),'primary')
@@ -4917,7 +4942,7 @@ export function publicView(token:string,signal?:AbortSignal){
     const errEl=h('div','error wrap',message(e));errEl.role='alert'
     folderShell.listSlot.replaceChildren(tempBanner,errEl,row(retryBtn,clearSearchRetryBtn))
     const userEditingSearch=document.activeElement===folderShell.searchEl||folderShell.searchIme.active
-    if(!userEditingSearch&&req.focusKind&&retryBtn.isConnected&&canFocusBox())retryBtn.focus({preventScroll:true})
+    if(!userEditingSearch&&req.focusKind&&retryBtn.isConnected&&canFocusResult())retryBtn.focus({preventScroll:true})
     return
    }
    folderShell=null
@@ -4951,14 +4976,14 @@ export function publicView(token:string,signal?:AbortSignal){
     const ops=row(backParentBtn,backRootBtn,retryBtn)
     box.replaceChildren(...onlyNodes(errCrumbs,errEl,ops,hint(publicPrivacyNotice)))
     const focusEl=backParentBtn||backRootBtn||retryBtn
-    if(req.focusKind&&focusEl.isConnected&&canFocusBox())focusEl.focus({preventScroll:true})
+    if(req.focusKind&&focusEl.isConnected&&canFocusResult())focusEl.focus({preventScroll:true})
     return
    }
    const tempBanner=h('p','envNotice wrap',t('网络暂时断开或服务繁忙，分享链接本身可能仍然有效；请检查网络连接后重试。|Network temporarily disconnected or server busy. The share link itself may still be valid—check your connection and retry.|一時的なネットワーク切断または通信エラーです。共有リンク自体は有効な可能性があります。接続を確認して再試行してください。'))
    const errEl=h('div','error wrap',message(e));errEl.role='alert'
    const ops=row(retryBtn,clearSearchRetryBtn,backParentBtn,backRootBtn)
    box.replaceChildren(...onlyNodes(errCrumbs,tempBanner,errEl,ops,hint(publicPrivacyNotice)))
-   if(req.focusKind&&retryBtn.isConnected&&canFocusBox())retryBtn.focus({preventScroll:true})
+   if(req.focusKind&&retryBtn.isConnected&&canFocusResult())retryBtn.focus({preventScroll:true})
   }finally{
    if(browseCtrl===ctrl){
     browseCtrl=null
@@ -5033,7 +5058,8 @@ export function publicView(token:string,signal?:AbortSignal){
   const prevParent=activeReq?.parent||failedReq?.parent||committed.parent
   browseSeq++
   document.querySelectorAll<HTMLDialogElement>('dialog[open]').forEach(dlg=>{dlg.dataset.skipExitFocus='1';dlg.close()})
-  const returningToParent=Boolean(prevParent&&prevParent!==st.parent&&!st.query)
+  const returningToParent=Boolean(prevParent&&prevParent!==st.parent&&(!st.query||
+   (prevParent===committed.parent&&committed.trail[committed.trail.length-2]?.id===st.parent)))
   void browse({
    parent:st.parent,
    trail:st.trail,
