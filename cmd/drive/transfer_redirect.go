@@ -201,7 +201,7 @@ func (c *request) redirectTransfer() M {
 	}
 	var publish func()
 	if ev.driver == "local" {
-		publish = c.prepareRedirectLocal(stage, to, obj, src)
+		publish = c.prepareRedirectLocal(stage, to, obj, src, token, st)
 	}
 	c.resumeRedirect(obj, token)
 	fresh, dest := c.redirectPlan(from, obj, to, publish != nil)
@@ -247,7 +247,7 @@ var copyRedirect = io.Copy
 
 // Only publish a synced, read-back verified file. A prior interrupted
 // commit may have landed this object. Never replace a different file.
-func (c *request) prepareRedirectLocal(stage, to, obj string, src M) func() {
+func (c *request) prepareRedirectLocal(stage, to, obj string, src M, token string, original os.FileInfo) func() {
 	n, sum := src.n("size"), src.s("hash")
 	st0, statErr := bulk.Lstat(to + "/" + obj)
 	if exists, _, match := inspectLocalPoolBlob(to, obj, sum, n); exists {
@@ -270,7 +270,11 @@ func (c *request) prepareRedirectLocal(stage, to, obj string, src M) func() {
 	defer out.Close()
 	created, err := out.Stat()
 	must(err)
+	published := false
 	c.onExit = append(c.onExit, func() {
+		if published {
+			return
+		}
 		if cur, err := bulk.Lstat(to + "/" + tmp); err == nil && os.SameFile(created, cur) {
 			_ = bulk.Remove(to + "/" + tmp)
 		}
@@ -281,6 +285,16 @@ func (c *request) prepareRedirectLocal(stage, to, obj string, src M) func() {
 	st, err := out.Stat()
 	must(err)
 	must(out.Close())
+	// Pin the verified inode through onExit so a removed file's inode
+	// number cannot be recycled for a replacement at either path.
+	pin, err := bulk.OpenFile(to+"/"+tmp, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	must(err)
+	c.onExit = append(c.onExit, func() { _ = pin.Close() })
+	pinned, err := pin.Stat()
+	must(err)
+	if !sameRedirectFile(st, pinned) {
+		conflict()
+	}
 	if _, _, ok := inspectLocalPoolBlob(to, tmp, sum, n); written != n || !ok {
 		fail(503, "integrity", "目标回读校验失败")
 	}
@@ -294,8 +308,89 @@ func (c *request) prepareRedirectLocal(stage, to, obj string, src M) func() {
 			}
 			must(err)
 		}
+		published = true
+		// Rename updates ctime. Capture the published identity only for the
+		// inode we created, never for a matching file found on entry.
+		landed, err := pin.Stat()
+		must(err)
+		before, _ := redirectIdentity(st)
+		after, _ := redirectIdentity(landed)
+		cur, err := bulk.Lstat(to + "/" + obj)
+		if err != nil || before != after || !sameRedirectFile(landed, cur) {
+			conflict()
+		}
+		committed := false
+		c.onCommit = append(c.onCommit, func() { committed = true })
+		c.onExit = append(c.onExit, func() {
+			if !committed {
+				compensateLocalRedirect(c.data.s("poolId"), to, obj, token, src, original, landed)
+			}
+		})
 		syncPool(to)
 	}
+}
+
+// serve closes the request connection before onExit. Reacquire the writer
+// lock on a fresh connection, including when the COMMIT reply was lost.
+// finishRedirectIO consumes this exact claim in the switching transaction.
+// Only its continued existence proves rollback. Missing evidence is a no-op.
+func compensateLocalRedirect(from, to, obj, token string, src M, original, landed os.FileInfo) {
+	defer func() { _ = recover() }() // If finality cannot be established, retain both files.
+	d := connect()
+	defer d.close()
+	d.rows("begin")
+	d.rows("select pg_advisory_xact_lock(915277)")
+	if d.one(`delete from redirect_claims where object=$1 and token=$2 and target=$3
+		returning object`, obj, token, to) == nil {
+		return
+	}
+	tag := transferTag(from, obj, src.s("remote_name"), src.s("updated"))
+	current := d.redirectSource(from, obj, tag, true)
+	dest := d.one(`select p.marker,p.endpoint_id from pools p
+		where p.id=$1 and p.marker=$2 and p.driver='local' and p.status='active'
+		and not exists(select from blobs where pool=p.id and id=$3)
+		and not exists(select from replicas where pool=p.id and blob=$3)
+		and not exists(select from uploads where pool=p.id and id=$3)
+		and not exists(select from upload_routes where target=p.id and object=$3)
+		and not exists(select from transfers where pool=p.id and object=$3)
+		and not exists(select from transfer_holds where pool=p.id and object=$3)
+		and not exists(select from redirect_staging where (pool=p.id or dest=p.id) and object=$3)
+		and not exists(select from pack_entries where pool=p.id and blob=$3)
+		and not exists(select from packed_staging where pool=p.id and blob=$3)
+		and not exists(select from garbage where pool=p.id and object=$3)
+		and not exists(select from jobs where kind in ('migrate','replicate') and status not in ('done','cancelled')
+			and (source=p.id or target=p.id)) for update of p skip locked`, to, src.s("destMarker"), obj)
+	if dest == nil {
+		return
+	}
+	current["destMarker"], current["destEndpoint"] = dest.s("marker"), dest.s("endpoint_id")
+	if !maps.Equal(current, src) {
+		return
+	}
+	d.checkPool(to, true)
+	stage, err := bulk.Lstat(src.s("stage") + "/" + obj)
+	if err != nil || !sameRedirectFile(original, stage) {
+		return
+	}
+	cur, err := bulk.Lstat(to + "/" + obj)
+	if err != nil || !sameRedirectFile(landed, cur) {
+		return
+	}
+	// Never unlink the public path. A replacement racing the rename must
+	// be restored without overwriting any newer entry.
+	tmp := id()
+	must(renameNoReplaceInPool(to, obj, tmp))
+	moved, err := bulk.Lstat(to + "/" + tmp)
+	if err != nil || !os.SameFile(landed, moved) {
+		_ = renameNoReplaceInPool(to, tmp, obj)
+		return
+	}
+	if err := bulk.Remove(to + "/" + tmp); err != nil {
+		_ = renameNoReplaceInPool(to, tmp, obj)
+		return
+	}
+	d.rows("commit")
+	syncPool(to)
 }
 
 // Save both the inode and its change time to reject inode reuse. The

@@ -3,6 +3,8 @@ package main
 
 import (
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -257,6 +259,69 @@ func TestFailedUploadRedirect(t *testing.T) {
 		d.one("select count(*) n from versions where author=$1", owner).n("n") != 2 {
 		t.Fatal("local release, logical billing or version count incorrect")
 	}
+
+	t.Run("local_publish_commit_failure", func(t *testing.T) {
+		// Exercise the real publish and final COMMIT separately so the
+		// public file is observable before request-exit compensation.
+		attempt := func(ref M, commit bool, beforeExit func()) {
+			t.Helper()
+			req := httptest.NewRequest("POST", path+"/redirect", nil)
+			req.AddCookie(&http.Cookie{Name: "drive", Value: super})
+			c := &request{db: connect(), r: req, method: "POST", path: "/admin/transfers/redirect", data: ref}
+			defer c.close()
+			c.rows("begin")
+			c.rows("select pg_advisory_xact_lock(915277)")
+			c.session()
+			c.route()
+			obj := ref.s("objectId")
+			if !localStagingBlobExists("default", obj) {
+				t.Fatal("expected a real published file before COMMIT")
+			}
+			if !commit {
+				c.rows("create temporary table fail_redirect(id int primary key, parent int references fail_redirect(id) deferrable initially deferred)")
+				c.rows("insert into fail_redirect values(1,2)")
+			}
+			outcome, state := c.commitExplicit()
+			if commit && outcome != txCommitConfirmed || !commit && (outcome != txCommitRolledBack || state != "23503") {
+				t.Fatalf("unexpected COMMIT outcome %v %s", outcome, state)
+			}
+			// Withhold the acknowledgement even on success. onExit has
+			// only the new connection's view of the committed state.
+			c.close()
+			if beforeExit != nil {
+				beforeExit()
+			}
+			for i := len(c.onExit) - 1; i >= 0; i-- {
+				c.onExit[i]()
+			}
+		}
+		const obj = "local-rollback"
+		ref := makeFailed(obj)
+		ref["targetId"] = "default"
+		attempt(ref, false, nil)
+		if _, err := bulk.Lstat("default/" + obj); !os.IsNotExist(err) ||
+			d.one("select pool from blobs where id=$1", obj).s("pool") != old ||
+			d.one("select status from transfers where object=$1", obj).s("status") != "failed" {
+			t.Fatal("failed commit left a publication or changed the old route")
+		}
+		read(old, obj)
+		attempt(ref, false, func() {
+			must(bulk.Rename("default/"+obj, "default/"+obj+"-aside"))
+			must(bulk.WriteFile("default/"+obj, []byte(payload), 0600))
+		})
+		read("default", obj)
+		// The same replacement is now a matching pre-existing file.
+		attempt(ref, false, nil)
+		read("default", obj)
+		read(old, obj)
+		success := makeFailed("local-lost-reply")
+		success["targetId"] = "default"
+		attempt(success, true, nil)
+		read("default", "local-lost-reply")
+		if d.one("select pool from blobs where id='local-lost-reply'").s("pool") != "default" {
+			t.Fatal("committed publication lost its primary binding")
+		}
+	})
 
 	// Purge after PUT but before the readback receipt commits. A stale
 	// success must not resurrect the target, even on a fresh worker.
