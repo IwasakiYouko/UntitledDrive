@@ -107,3 +107,70 @@ func TestLocalMigrateBackRepairFailure(t *testing.T) {
 		t.Fatal("failed repair changed user accounting")
 	}
 }
+
+func TestLocalWholeMigrationRetryAfterPurge(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	const src, dst, owner = "purge-src", "purge-dst", "purge-user"
+	admin := seedUserSession(d, "purge-admin", "superadmin", 64<<20)
+	user := seedUserSession(d, owner, "user", 64<<20)
+	d.addPool(src, src, 1<<20, 1)
+	d.addPool(dst, dst, 1<<20, 1)
+	for obj, body := range map[string]string{"gone": "old", "live": "keep"} {
+		d.rows("insert into blobs values($1,$2,$3,$4)", obj, src, len(body), digest(body))
+		d.rows("insert into files(id,owner,name,kind,author) values($1,$2,$1,'file',$2)", obj, owner)
+		d.rows("insert into versions(id,file,blob,author) values($1,$1,$1,$2)", obj, owner)
+		must(bulk.WriteFile(src+"/"+obj, []byte(body), 0600))
+	}
+	must(bulk.WriteFile(dst+"/gone", []byte("old"), 0600))
+	until := d.one(`insert into replicas(blob,pool,keep_until) values('gone',$1,now()+interval '7 days')
+		returning keep_until`, dst).s("keep_until")
+	r := callDrive("POST", "/api/v1/admin/pools/"+src+"/migrate", admin,
+		strings.NewReader(jsonStr(M{"targetId": dst})), map[string]string{"Content-Type": "application/json"})
+	if r.Code != 200 {
+		t.Fatalf("queue whole migration: HTTP %d", r.Code)
+	}
+	job := decodeJSON(t, r).s("id")
+	step := func() {
+		d.rows("begin")
+		d.rows("select pg_advisory_xact_lock(915277)")
+		d.runStorageMaintenance()
+		d.runJob()
+		d.rows("commit")
+	}
+	state := func() M { return d.enrichJob(d.one("select * from jobs where id=$1", job)) }
+	d.rows("update pools set status='readonly' where id=$1", dst)
+	step()
+	if j := state(); j.s("status") != "failed" || !strings.Contains(j.s("error"), "只读") || j.n("done") != 0 || j.n("remaining") != 2 {
+		t.Fatalf("expected failure before the first switch: %v", j)
+	}
+	d.rows("update pools set status='active' where id=$1", dst)
+	for _, suffix := range []string{"gone", "gone/purge"} {
+		if del := callDrive("DELETE", "/api/v1/files/"+suffix, user, nil, nil); del.Code != 204 {
+			t.Fatalf("%s: HTTP %d", suffix, del.Code)
+		}
+	}
+	// Purge removed the version, but the timed replica still pins the source row.
+	retained := func() bool {
+		return d.one("select id from versions where blob='gone'") == nil &&
+			d.one("select pool from blobs where id='gone'").s("pool") == src &&
+			d.one("select keep_until from replicas where blob='gone' and pool=$1 and keep_until>now()", dst).s("keep_until") == until
+	}
+	if until == "" || !retained() {
+		t.Fatal("expected a retained source without versions before retry")
+	}
+	r = callDrive("POST", "/api/v1/admin/jobs/"+job+"/retry", admin, nil, nil)
+	if r.Code != 200 {
+		t.Fatalf("retry: HTTP %d", r.Code)
+	}
+	if j := decodeJSON(t, r); j.s("id") != job || j.s("status") != "queued" || j.n("done") != 0 || j.n("remaining") != 1 || j.n("remainingBytes") != 4 {
+		t.Fatalf("retry counted a retained object without versions: %v", j)
+	}
+	step()
+	step()
+	j := state()
+	if j.s("status") != "done" || j.n("remaining") != 0 || j.n("remainingBytes") != 0 || j.n("done") != 1 || j.n("trackedObjects") != 1 ||
+		d.one("select object from job_objects where job=$1", job).s("object") != "live" ||
+		d.one("select pool from blobs where id='live'").s("pool") != dst || !d.verifyBlob(dst, "live", digest("keep"), 4) || !retained() {
+		t.Fatalf("retry moved or counted the purged object, or blocked the live one: %v", j)
+	}
+}
