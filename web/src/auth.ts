@@ -1296,7 +1296,7 @@ export async function verified(scene:string,path:string,values:Data){
     throw postErr
    }
   }finally{if(finish)await finish(result!==undefined&&d.open&&!dlgCtrl.signal.aborted)}
-  if(finish&&(!d.open||dlgCtrl.signal.aborted))break
+  // Return the server response even if the user closed the widget during submission or feedback.
   if(result!==undefined)return result
  }catch(extErr){
   if(!d.open||dlgCtrl.signal.aborted)break
