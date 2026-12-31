@@ -6,6 +6,7 @@ import {
 import {
   h, div, row, card, btn, go, topErrorForm, input, select,
   field, itemField, img, title, hint, t, lang, state, toast, fail, message, load, modal, ask,
+  registerUnsavedGuard, syncUnsavedBeforeUnload,
   copyStrict, facts, date, size, pref, prefs, labels, save, retry, back, closeText,
   empty, done, userAvatar, category, downloadText, lazyChunk, isChunkLoadError, refreshPageLabel, stopMiniPlayers, imeEvent, trackIme, type Action
 } from './ui'
@@ -2830,7 +2831,7 @@ function buildExpiryPicker(pol:LinkPolicy,opts?:{mode:'create'|'edit';currentExp
   }
  }
 }
-function bindPreviewDirectExclusion(isFile:boolean,initPreview=false,initDirect=false,otherOnly=false){
+function bindPreviewDirectExclusion(isFile:boolean,initPreview=false,initDirect=false){
  const previewCb=input('previewOnly','checkbox',initPreview)
  const directCb=isFile?input('direct','checkbox',initDirect&&!initPreview):null
  const sync=(changed?:'preview'|'direct')=>{
@@ -2845,7 +2846,7 @@ function bindPreviewDirectExclusion(isFile:boolean,initPreview=false,initDirect=
  if(directCb)directCb.onchange=()=>sync('direct')
  sync()
  const controls=div(
-  !otherOnly&&field('仅预览|Preview only|プレビューのみ',previewCb),
+  field('仅预览|Preview only|プレビューのみ',previewCb),
   directCb&&field('直链|Direct link|直接リンク',directCb),
   hint(isFile?'仅预览仅隐藏下载按钮（无法阻止截图或录屏），且与直链互斥。|Preview-only hides download controls (cannot block screenshots) and cannot be combined with direct links.|プレビューのみはダウンロードを非表示にし（画面撮影は防げません）、直接リンクと併用できません。':'仅预览仅隐藏下载按钮（无法阻止截图或录屏）；文件夹不支持直链。|Preview-only hides download controls (cannot block screenshots); folders do not support direct links.|プレビューのみはダウンロードを非表示にします（画面撮影は防げません）。フォルダは直接リンク非対応です。')
  )
@@ -3006,7 +3007,12 @@ function createLinkCopySession(parentSignal?:AbortSignal):LinkCopySession{
   }
  }
 }
-function linkRuleEditor(r:Data,pol:LinkPolicy,signal:AbortSignal,isCurrent:()=>boolean,more:HTMLButtonElement,onSaved:()=>void){
+type LinkNoteGuard={
+ note:HTMLTextAreaElement
+ state:()=>'clean'|'pending'|'blocked'
+ flush:()=>void
+}
+function linkRuleEditor(r:Data,pol:LinkPolicy,signal:AbortSignal,isCurrent:()=>boolean,revokeBtn:HTMLButtonElement|null,onSaved:()=>void,onUnavailable:(missing:boolean,ruleFocused:boolean,keepDraft:boolean)=>void,changed:()=>void){
  const lid=String(r.id)
  const summaryText=h('span')
  summaryText.setAttribute('aria-live','polite')
@@ -3053,7 +3059,18 @@ function linkRuleEditor(r:Data,pol:LinkPolicy,signal:AbortSignal,isCurrent:()=>b
  const opts={mode:'edit' as const,currentExpiresAt:r.expiresAt||''}
  const expiry=buildExpiryPicker(pol,opts)
  const allow=input('allowDownload','checkbox',!r.previewOnly)
- const directHint=hint('此链接已开启直链。请先在“其他设置”中关闭直链，再关闭下载。|Turn off the direct link in Other settings before disabling downloads.|ダウンロードを禁止するには、先に「その他の設定」で直接リンクをオフにしてください。')
+ const direct=r.kind==='file'?input('direct','checkbox',!!r.direct):null
+ const directHint=hint('请先关闭直链，再关闭下载。|Turn off the direct link before disabling downloads.|ダウンロードを禁止するには、先に直接リンクをオフにしてください。')
+ const downloadHint=direct&&hint('请先允许下载，再开启直链。|Allow downloads before enabling a direct link.|直接リンクを有効にするには、先にダウンロードを許可してください。')
+ const cap=input('maxDownloads','number',r.maxDownloads??0)
+ cap.max='100000'
+ cap.step='1'
+ const note=h('textarea')
+ note.name='note'
+ note.rows=3
+ note.value=r.note||''
+ const noteCount=h('small')
+ const savedNote=()=>String(r.note||'').replace(/\r\n?/g,'\n')
  const previewHint=hint('仅预览只隐藏下载入口，无法阻止截图或录屏。|Preview only hides download controls. It cannot prevent screenshots or screen recording.|プレビューのみでも画面撮影や録画は防げません。')
  const savingLabel='正在保存…|Saving…|保存中…'
  const feedback=()=>{
@@ -3080,6 +3097,93 @@ function linkRuleEditor(r:Data,pol:LinkPolicy,signal:AbortSignal,isCurrent:()=>b
   return {el:row(progress,status,again),status,again,set}
  }
  const passwordRow=feedback(),expiryRow=feedback(),downloadRow=feedback()
+ const noteRow=feedback(),capRow=feedback(),directRow=feedback()
+ let noteTimer=0,composing=false
+ let noteDirty=false,noteDue=false,missingLink=false
+ let failedNote:string|undefined
+ const unconfirmed=new Set<string>()
+ const noteUnconfirmed=()=>note.value===''
+  ?'无法确认备注是否已清空。请重新打开分享核对。|Could not confirm that the note was cleared. Reopen sharing to check.|メモの消去を確認できません。共有を開き直して確認してください。'
+  :'备注是否已保存尚未确认。草稿已保留，可选中复制后重新打开分享核对。|Save not confirmed. Select and copy the draft before reopening sharing to check.|メモの保存結果を確認できません。下書きを選択してコピーし、共有を開き直して確認してください。'
+ const paused=()=>missingLink||failedNote===note.value||unconfirmed.has(note.value)
+ let noteFlight:Promise<void>|undefined
+ let press:Promise<void>|undefined
+ const cancelNote=()=>{
+  clearTimeout(noteTimer)
+  noteDirty=noteDue=false
+ }
+ const countNote=()=>{noteCount.textContent=countUnicodeChars(note.value)+'/500'}
+ const scheduleNote=(delay:number)=>{
+  clearTimeout(noteTimer)
+  noteDue=false
+  if(!noteDirty||composing||paused()||!valid())return
+  if(countUnicodeChars(note.value)>500){
+   noteRow.set('备注不能超过 500 个字符。|Use at most 500 characters for the note.|メモは500文字以内で入力してください。')
+   return
+  }
+  noteTimer=window.setTimeout(()=>{noteDue=true;flushNote()},delay)
+ }
+ const editNote=()=>{
+  if(!valid()||missingLink)return
+  if(failedNote!==note.value)failedNote=undefined
+  noteDirty=true
+  if(unconfirmed.has(note.value))noteRow.set(noteUnconfirmed())
+  else if(failedNote===undefined)noteRow.set('')
+  countNote()
+  scheduleNote(document.activeElement===note?800:0)
+  changed()
+ }
+ note.addEventListener('compositionstart',()=>{
+  composing=true
+  cancelNote()
+  changed()
+ })
+ note.addEventListener('compositionend',()=>{
+  composing=false
+  if(missingLink)countNote()
+  else editNote()
+ })
+ note.addEventListener('input',ev=>{
+  if(missingLink){countNote();return}
+  if((ev as InputEvent).isComposing)composing=true
+  editNote()
+ })
+ // A pointer press blurs the note before click. Keep the target in place through release.
+ const holdForClick=(ev:PointerEvent)=>{
+  if(press||document.activeElement!==note||!ev.isPrimary||ev.button!==0)return
+  if(!(ev.target instanceof Element)||!ev.target.closest('button,label.check'))return
+  press=new Promise<void>(resolve=>{
+   const ctrl=new AbortController()
+   const finish=()=>{
+    ctrl.abort()
+    signal.removeEventListener('abort',finish)
+    window.setTimeout(()=>{press=undefined;resolve();flushNote();changed()},0)
+   }
+   const release=(e:PointerEvent)=>{if(e.pointerId===ev.pointerId)finish()}
+   window.addEventListener('pointerup',release,{capture:true,signal:ctrl.signal})
+   window.addEventListener('pointercancel',release,{capture:true,signal:ctrl.signal})
+   window.addEventListener('pointerdown',finish,{capture:true,signal:ctrl.signal})
+   window.addEventListener('blur',finish,{signal:ctrl.signal})
+   signal.addEventListener('abort',finish,{once:true})
+  })
+ }
+ note.onfocus=()=>note.closest('dialog')?.addEventListener('pointerdown',holdForClick,{capture:true,signal})
+ note.onblur=()=>{
+  note.closest('dialog')?.removeEventListener('pointerdown',holdForClick,true)
+  scheduleNote(0)
+ }
+ signal.addEventListener('abort',cancelNote,{once:true})
+ const saveCap=btn('保存次数上限|Save access limit|アクセス上限を保存',()=>{
+  const n=cap.valueAsNumber
+  if(!Number.isSafeInteger(n)||n<0||n>100000){
+   capRow.set('请输入 1 至 100000 的整数，或输入 0 表示不限。|Enter a whole number from 1 to 100000, or 0 for no limit.|1〜100000の整数を入力してください。0は無制限です。')
+   cap.focus()
+   return
+  }
+  if(n!==Number(r.maxDownloads))void persist(capRow,{maxDownloads:n},cap)
+ },'outline')
+ const syncCap=()=>{saveCap.disabled=cap.valueAsNumber===Number(r.maxDownloads)}
+ cap.oninput=()=>{capRow.set('');syncCap()}
  pw.oninput=()=>passwordRow.set('')
  const submitPassword:HTMLButtonElement=btn(savePassword,()=>{
   if(!clear.checked&&(countUnicodeChars(pw.value)<4||countUnicodeChars(pw.value)>64)){
@@ -3091,11 +3195,33 @@ function linkRuleEditor(r:Data,pol:LinkPolicy,signal:AbortSignal,isCurrent:()=>b
  },'outline')
  const applyTime=btn('确定时间|Apply date and time|日時を確定',()=>saveExpiry(),'outline')
  applyTime.hidden=true
- const editor=div(summary,
+ const rules=div(summary,
   pwState,field('新访问密码（4–64 个字符）|New access password (4–64 characters)|新しいパスワード（4〜64文字）',pw),
   row(show,generate),clearLabel,row(submitPassword,passwordRow.el),
   expiry.el,row(applyTime,expiryRow.el),
-  row(field('允许下载|Allow downloads|ダウンロードを許可',allow),downloadRow.el),directHint,previewHint)
+  row(field('允许下载|Allow downloads|ダウンロードを許可',allow),downloadRow.el),directHint,previewHint,
+  direct&&row(field('直链|Direct link|直接リンク',direct),directRow.el),downloadHint,
+  field('访问次数上限（0 表示不限）|Access limit (0 for unlimited)|アクセス上限（0 は無制限）',cap),row(saveCap,capRow.el))
+ const selectNote=btn('选中备注|Select note|メモを選択',()=>{note.focus();note.select()},'outline')
+ const editor=div(rules,field(labels.note,note),row(noteCount,selectNote,noteRow.el))
+ const unsaved=()=>composing||!!noteFlight||unconfirmed.size>0||failedNote!==undefined||note.value!==savedNote()
+ const retireRules=(missing:boolean)=>{
+  // A 410 for access rules does not prevent a separate note PATCH.
+  const keepDraft=missing&&unsaved()
+  if(missing){
+   missingLink=true
+   cancelNote()
+   note.readOnly=true
+   if(keepDraft){
+    failedNote=note.value
+    noteRow.set(unconfirmed.has(note.value)?noteUnconfirmed():
+     '备注草稿已保留，请复制后核对链接状态。|Draft retained. Copy it and check the link status.|下書きを保持しています。コピーしてリンクの状態を確認してください。')
+   }
+  }
+  resetPassword()
+  onUnavailable(missing,rules.contains(document.activeElement),keepDraft)
+  rules.hidden=true
+ }
  const resetExpiry=()=>{
   opts.currentExpiresAt=r.expiresAt||''
   expiry.preset.options[0].text=t(r.expiresAt?'保持当前到期时间|Keep current expiry|現在の有効期限を維持':'保持永久有效|Keep no expiry|無期限を維持')
@@ -3111,7 +3237,7 @@ function linkRuleEditor(r:Data,pol:LinkPolicy,signal:AbortSignal,isCurrent:()=>b
   saving.hidden=!pending
   const text=describeRuleSummary({
    hasPassword:pending?.clearPassword?false:!!(pending?.password||r.protected),
-   previewOnly,direct:!!r.direct,cap:Number(r.maxDownloads||0),
+   previewOnly,direct:pending?.direct??!!r.direct,cap:Number(pending?.maxDownloads??r.maxDownloads??0),
    expiryText:expires?t(`${date(expires)} 失效|expires ${date(expires)}|${date(expires)} まで`):t('永久有效|no expiry|無期限')
   })
   if(summaryText.textContent!==text)summaryText.textContent=text
@@ -3123,37 +3249,120 @@ function linkRuleEditor(r:Data,pol:LinkPolicy,signal:AbortSignal,isCurrent:()=>b
   allow.checked=!r.previewOnly
   allow.disabled=!!r.direct
   directHint.hidden=!r.direct
+  if(direct&&downloadHint){
+   downloadHint.hidden=!r.previewOnly
+   direct.checked=!!r.direct
+   direct.disabled=!!r.previewOnly
+   if(direct.disabled)directRow.set('')
+  }
+  if(allow.disabled)downloadRow.set('')
+  countNote()
+  syncCap()
   describe()
  }
  let busy=false
  const valid=()=>!signal.aborted&&isCurrent()&&editor.isConnected&&String(r.id)===lid
+ async function patchRule(change:Data){
+  const result=await api('/links/'+id(lid),'PATCH',change,signal)
+  if(result.id!==lid||result.fileId!==r.fileId||result.ownerId!==r.ownerId||
+     typeof result.protected!=='boolean'||typeof result.previewOnly!=='boolean'||typeof result.direct!=='boolean'||
+     typeof result.note!=='string'||!Number.isSafeInteger(result.maxDownloads))throw Error()
+  return result
+ }
+ const unavailable=(e:unknown)=>{
+  if(!(e instanceof ApiError)||!((e.status===404&&e.code==='not_found')||(e.status===410&&e.code==='gone')))return false
+  retireRules(e.status===404)
+  return true
+ }
+ const uncertainSave=(e:unknown)=>!(e instanceof ApiError)||e.status===408||e.status>=500
+ const saveError=(e:unknown)=>uncertainSave(e)
+  ?t('无法确认是否已保存。当前显示上次确认的设置，请重新打开分享核对。|Save not confirmed. Showing the last known settings. Reopen sharing to check.|保存結果を確認できません。前回の設定を表示しています。共有を開き直して確認してください。')
+  :t('未保存。|Not saved. |保存できませんでした。')+message(e)
+ const mergeLink=(updated:Data)=>{
+  // A PATCH returns the entire link. Keep unsaved drafts in other rows.
+  if(!noteDirty&&!unsaved()&&note.value!==updated.note)note.value=updated.note
+  if(updated.maxDownloads!==r.maxDownloads&&cap.valueAsNumber===Number(r.maxDownloads))cap.value=String(updated.maxDownloads)
+  Object.assign(r,updated)
+  r.expiresAt=updated.expiresAt||''
+  // Notes can still be saved after revocation or trashing. Expiry and caps are reversible.
+  if(!rules.hidden&&(r.revokedAt||r.active===false&&!r.expired&&!r.exhausted))retireRules(false)
+  onSaved()
+ }
+ // Serialize full-row responses without disabling the textarea or the next click target.
+ function flushNote(){
+  if(!noteDue||!noteDirty||composing||press||busy||noteFlight||paused()||!valid())return
+  cancelNote()
+  if((note.value===savedNote()&&!unconfirmed.size)||countUnicodeChars(note.value)>500)return
+  noteFlight=saveNote(note.value).finally(()=>{
+   noteFlight=undefined
+   if(!valid())return
+   flushNote()
+   // A rule click queued behind this note still needs the current view.
+   if(!busy||unsaved())changed()
+  })
+ }
+ async function saveNote(value:string){
+  noteRow.set(savingLabel)
+  describe({note:value})
+  let updated:Data
+  try{
+   updated=await patchRule({note:value}).finally(()=>press)
+   if(updated.note!==value)throw Error()
+  }catch(e){
+   if(!valid())return
+   const retired=unavailable(e)
+   if(missingLink)return
+   const unknown=uncertainSave(e)
+   if(unknown)unconfirmed.add(value)
+   if(note.value===value){
+    cancelNote()
+    if(!unknown)failedNote=value
+    noteRow.set(unknown?noteUnconfirmed():saveError(e),unknown||retired?undefined:()=>{
+     if(!valid()||composing||missingLink||failedNote!==value||note.value!==value)return
+     if(document.activeElement===noteRow.again)note.focus()
+     failedNote=undefined
+     noteDirty=noteDue=true
+     flushNote()
+    })
+   }else if(unknown&&countUnicodeChars(note.value)<=500){
+    noteRow.set('上一次备注更改的保存结果未确认。已保留当前输入。|The previous note update is unconfirmed. Your current input was kept.|前回のメモの保存結果を確認できません。現在の入力は保持されています。')
+   }
+   if(!busy)describe()
+   return
+  }
+  if(!valid())return
+  if(!unconfirmed.has(note.value))unconfirmed.clear()
+  failedNote=undefined
+  mergeLink(updated)
+  if(!composing&&note.value===value){
+   cancelNote()
+   noteRow.set('已保存|Saved|保存しました',undefined,true)
+  }
+  if(!busy)sync()
+ }
  async function persist(part:ReturnType<typeof feedback>,change:Data,control:HTMLElement){
-  if(busy||!valid())return
+  if(busy||!valid()||rules.hidden)return
+  if((part===directRow&&direct?.disabled)||(part===downloadRow&&allow.disabled))return
   busy=true
   const changedPassword=part===passwordRow
   const replacing=changedPassword&&r.protected&&!change.clearPassword
   const focused=document.activeElement
   part.set(savingLabel)
-  if(focused===part.again||focused===control||focused===applyTime)part.status.focus({preventScroll:true})
-  const controls=Array.from(editor.querySelectorAll<HTMLInputElement|HTMLButtonElement|HTMLSelectElement>('input:enabled,button:enabled,select:enabled'))
-  controls.push(more)
+  if(focused===part.again||focused===control||focused===applyTime||focused===saveCap)part.status.focus({preventScroll:true})
+  const controls=Array.from(rules.querySelectorAll<HTMLInputElement|HTMLButtonElement|HTMLSelectElement>('input:enabled,button:enabled,select:enabled'))
+  if(revokeBtn)controls.push(revokeBtn)
   for(const el of controls)el.disabled=true
   describe(change)
   if(changedPassword)pw.value=''
   let updated:Data|undefined
   try{
-   const result=await api('/links/'+id(lid),'PATCH',change,signal)
-   if(!valid())return
-   if(result.id!==lid||result.fileId!==r.fileId||result.ownerId!==r.ownerId||
-      typeof result.protected!=='boolean'||typeof result.previewOnly!=='boolean')throw Error()
-   updated=result
+   if(noteFlight)await noteFlight
+   if(!valid()||rules.hidden)return
+   updated=await patchRule(change)
   }catch(e){
-   if(!valid())return
-   const uncertain=!(e instanceof ApiError)||e.status>=500
-   const text=uncertain
-    ?t('无法确认是否已保存。当前显示上次确认的设置，请重新打开分享核对。|Save not confirmed. Showing the last known settings. Reopen sharing to check.|保存結果を確認できません。前回の設定を表示しています。共有を開き直して確認してください。')
-    :t('未保存。|Not saved. |保存できませんでした。')+message(e)
-   if(uncertain)part.set(text)
+   if(!valid()||unavailable(e))return
+   const text=saveError(e)
+   if(uncertainSave(e))part.set(text)
    else if(changedPassword){
     const remove=!!change.clearPassword
     part.set(text+t(remove?' 请重新确认清除密码。| Confirm password removal again.|パスワードの解除を再度確認してください。':' 请重新输入新密码。| Enter the new password again.|新しいパスワードを再入力してください。'),
@@ -3162,16 +3371,16 @@ function linkRuleEditor(r:Data,pol:LinkPolicy,signal:AbortSignal,isCurrent:()=>b
   }finally{
    busy=false
    for(const el of controls)el.disabled=false
+   queueMicrotask(()=>{if(valid()){flushNote();changed()}})
   }
   if(!valid())return
   if(updated){
-   Object.assign(r,updated)
-   r.expiresAt=updated.expiresAt||''
-   onSaved()
+   mergeLink(updated)
    part.set(replacing?'已保存，原密码已失效。|Saved. The old password no longer works.|保存しました。以前のパスワードは無効です。':'已保存|Saved|保存しました',undefined,true)
   }
   if(changedPassword)resetPassword()
   if(part===expiryRow)resetExpiry()
+  if(part===capRow)cap.value=String(r.maxDownloads)
   sync()
   if(document.activeElement===part.status)control.focus({preventScroll:true})
  }
@@ -3191,24 +3400,38 @@ function linkRuleEditor(r:Data,pol:LinkPolicy,signal:AbortSignal,isCurrent:()=>b
   if(applyTime.hidden)saveExpiry()
  })
  allow.onchange=()=>{void persist(downloadRow,{previewOnly:!allow.checked},allow)}
+ if(direct)direct.onchange=()=>{void persist(directRow,{direct:direct.checked},direct)}
  signal.addEventListener('abort',resetPassword,{once:true})
+ const guard:LinkNoteGuard={
+  note,
+  state(){
+   if(!valid()||!unsaved())return 'clean'
+   if(composing||paused()||countUnicodeChars(note.value)>500)return 'blocked'
+   return noteFlight||noteDirty?'pending':'blocked'
+  },
+  flush(){
+   if(!valid()||!noteDirty||composing||paused()||countUnicodeChars(note.value)>500)return
+   clearTimeout(noteTimer)
+   noteDue=true
+   flushNote()
+  }
+ }
  sync()
- return editor
+ return {editor,guard}
 }
-const moreLinkSettings='其他设置|Other settings|その他の設定'
-function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void,otherOnly=false){
+function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void){
  const revoked=!!r.revokedAt
  const noteInput=input('note','text',r.note||'')
  const expiry=revoked?null:buildExpiryPicker(pol,{mode:'edit',currentExpiresAt:r.expiresAt||''})
  const capInput=revoked?null:input('maxDownloads','number',Number(r.maxDownloads||0))
  if(capInput){capInput.min='0';capInput.max='100000';capInput.step='1'}
- const excl=revoked?null:bindPreviewDirectExclusion((r.kind||'file')==='file',!!r.previewOnly,!!r.direct,otherOnly)
- const pwInput=revoked||otherOnly?null:input('newPassword','password')
+ const excl=revoked?null:bindPreviewDirectExclusion((r.kind||'file')==='file',!!r.previewOnly,!!r.direct)
+ const pwInput=revoked?null:input('newPassword','password')
  if(pwInput){
   pwInput.autocomplete='new-password'
   pwInput.placeholder=t(r.protected?'留空保持当前密码（4–64 位）|Leave blank to keep current password (4–64 chars)|空欄で現在のパスワードを維持（4〜64文字）':'留空不设密码（4–64 位）|Leave blank for no password (4–64 chars)|空欄でパスワードなし（4〜64文字）')
  }
- const clearPwCb=!revoked&&!otherOnly&&r.protected?input('clearPassword','checkbox',false):null
+ const clearPwCb=!revoked&&r.protected?input('clearPassword','checkbox',false):null
  const summaryEl=!revoked?h('p','summaryNote'):null
  const updateSummary=()=>{
   if(!summaryEl)return
@@ -3240,7 +3463,7 @@ function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void,otherOnly=false){
   }
  }
  updateSummary()
- const d=modal(otherOnly?moreLinkSettings:editLabel,topErrorForm(save,async v=>{
+ const d=modal(editLabel,topErrorForm(save,async v=>{
   const noteStr=String(v.note||'')
   if(countUnicodeChars(noteStr)>500)throw Error(t('备注不能超过 500 个字符|Note cannot exceed 500 characters|メモは500文字以内で入力してください'))
   const payload:Data={note:noteStr}
@@ -3252,7 +3475,7 @@ function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void,otherOnly=false){
     if(chars<4||chars>64)throw Error(t('分享密码长度需为 4–64 个字符|Share password must be 4–64 characters|共有パスワードは4〜64文字で入力してください'))
     payload.password=pwInput.value
    }
-   if(!otherOnly)expiry?.apply(payload)
+   expiry?.apply(payload)
    if(capInput&&capInput.value!==''){
    const n=Number(capInput.value)
    if(!Number.isSafeInteger(n)||n<0||n>100000)throw Error(t('访问次数上限须为 0（不限）或 1 至 100000 之间的整数|Max downloads must be 0 (unlimited) or an integer between 1 and 100000|ダウンロード上限は 0（無制限）または 1〜100000 の整数で指定してください'))
@@ -3260,25 +3483,21 @@ function editLinkModal(r:Data,pol:LinkPolicy,onSaved:()=>void,otherOnly=false){
   }else{
    payload.maxDownloads=0
   }
-   if(!otherOnly)payload.previewOnly=!!excl?.previewCb.checked
-   if(excl?.directCb&&(!otherOnly||excl.directCb.checked!==!!r.direct))payload.direct=!!excl.directCb.checked
-   if(otherOnly){
-    if(noteStr===(r.note||''))delete payload.note
-    if(payload.maxDownloads===Number(r.maxDownloads||0))delete payload.maxDownloads
-   }
+   payload.previewOnly=!!excl?.previewCb.checked
+   if(excl?.directCb)payload.direct=!!excl.directCb.checked
   }
-  if(Object.keys(payload).length)await patch('/links/'+id(r.id),payload)
+  await patch('/links/'+id(r.id),payload)
   d.close()
   toast(t(done))
   onSaved()
  },
   revoked&&hint('已撤销链接不可恢复或修改规则，仅可修改备注。|Revoked links cannot be re-enabled or changed; only the note can be edited.|失効済みリンクはルール変更できません（メモのみ編集可）。'),
   summaryEl,
-  !revoked&&!otherOnly&&hint(r.protected?'当前已设访问密码；修改或清除密码将立即使已解锁访客重新验证。|Password is currently set; changing or clearing it immediately invalidates existing unlock sessions.|現在パスワード設定済みです。変更・解除すると既存の認証状態は即時無効になります。':'当前未设访问密码；设置新密码后访客须验证密码方可访问。|No password is set; setting one requires visitors to unlock before viewing.|現在パスワード未設定です。設定すると閲覧にパスワードが必要になります。'),
+  !revoked&&hint(r.protected?'当前已设访问密码；修改或清除密码将立即使已解锁访客重新验证。|Password is currently set; changing or clearing it immediately invalidates existing unlock sessions.|現在パスワード設定済みです。変更・解除すると既存の認証状態は即時無効になります。':'当前未设访问密码；设置新密码后访客须验证密码方可访问。|No password is set; setting one requires visitors to unlock before viewing.|現在パスワード未設定です。設定すると閲覧にパスワードが必要になります。'),
   pwInput&&field(r.protected?'修改访问密码（可选）|Change password (optional)|パスワードを変更（任意）':'设置访问密码（可选）|Set password (optional)|パスワードを設定（任意）',pwInput),
   clearPwCb&&field('清除访问密码（改为无需密码）|Clear password (allow access without password)|パスワードを解除（パスワード不要にする）',clearPwCb),
   field(labels.note,noteInput),
-  !otherOnly&&expiry?.el,
+  expiry?.el,
   capInput&&field('下载次数上限（0 表示不限）|Download limit (0 = unlimited)|ダウンロード上限（0 は無制限）',capInput),
   excl?.el
  ))
@@ -3614,8 +3833,19 @@ function linkCopyButtons(r:Data,onInvalidated:()=>void,copySession:LinkCopySessi
  return out
 }
 
+const shareExits=new WeakMap<HTMLDialogElement,(next:()=>void)=>void>()
 export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|null;onClose?:()=>void;signal?:AbortSignal}){
  if(opts?.signal?.aborted)return
+ const previous=document.querySelector<HTMLDialogElement>('dialog.shareDlg[open]')
+ const leavePrevious=previous&&shareExits.get(previous)
+ if(previous&&leavePrevious){
+  leavePrevious(()=>{
+   if(opts?.signal?.aborted)return
+   previous.close()
+   share(x,onChanged,opts)
+  })
+  return
+ }
  document.querySelectorAll<HTMLDialogElement>('dialog.shareDlg[open],dialog.shareQrDlg[open],dialog.manualCopyDlg[open]').forEach(old=>old.close())
  const bindRouteAbort=(d:HTMLDialogElement)=>{
   if(!opts?.signal)return
@@ -3728,15 +3958,89 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
   }
  }
  const purgeCreated=()=>{clearCreated?.();clearCreated=null}
+ const owner=state.user?.id
+ const currentDialog=()=>d.open&&!dlgCtrl.signal.aborted&&!opts?.signal?.aborted&&state.user?.id===owner
+ const notes:LinkNoteGuard[]=[]
+ const pendingNote=()=>notes.find(g=>g.state()!=='clean')
+ let leaving:(()=>void)|undefined
+ const leaveText=h('p','wrap')
+ leaveText.setAttribute('role','status')
+ const stay=()=>{
+  leaving=undefined
+  leaveBar.hidden=true
+ }
+ const leaveBar=div(leaveText,row(
+  btn('继续编辑|Keep editing|編集を続ける',()=>{
+   if(!currentDialog())return
+   stay()
+   pendingNote()?.note.focus()
+  },'outline'),
+  btn('放弃未保存的备注并离开|Discard unsaved notes and leave|未保存のメモを破棄して移動',()=>{
+   if(!currentDialog()||!leaving)return
+   const next=leaving
+   stay()
+   next()
+  },'danger')))
+ leaveBar.hidden=true
+ d.insertBefore(leaveBar,box)
+ const changed=()=>{
+  if(!currentDialog())return
+  syncUnsavedBeforeUnload()
+  if(!leaving)return
+  const blocked=notes.some(g=>g.state()==='blocked')
+  if(!blocked&&!pendingNote()){
+   const next=leaving
+   stay()
+   next()
+   return
+  }
+  const text=t(blocked
+   ?'仍有备注未确认保存。请检查输入或选中复制后再离开。|Some notes are not confirmed saved. Check the drafts or select and copy them before leaving.|保存を確認できないメモがあります。入力を確認するか、選択してコピーしてから移動してください。'
+   :'正在保存备注。现在离开，已发出的更改仍可能生效。|Saving notes. Changes already sent may still take effect if you leave now.|メモを保存中です。今移動しても送信済みの変更が反映される場合があります。')
+  if(leaveText.textContent!==text)leaveText.textContent=text
+  if(leaveBar.hidden){
+   leaveBar.hidden=false
+   leaveBar.scrollIntoView({block:'nearest'})
+  }
+ }
+ const leaveLinks=(next:()=>void)=>{
+  if(!currentDialog()){if(d.open)d.close();return}
+  if(!pendingNote()){stay();next();return}
+  leaving=next
+  for(const guard of notes)guard.flush()
+  changed()
+ }
+ shareExits.set(d,leaveLinks)
+ registerUnsavedGuard(()=>currentDialog()&&!!pendingNote(),dlgCtrl.signal)
+ const close=()=>leaveLinks(()=>d.close())
+ const closeButton=d.firstElementChild?.querySelector('button')
+ if(closeButton)closeButton.onclick=close
+ // Run after the modal's IME guard, before Escape can request a native close.
+ d.addEventListener('keydown',ev=>{
+  if(ev.key!=='Escape'||ev.defaultPrevented||ev.isComposing||!pendingNote())return
+  ev.preventDefault()
+  close()
+ })
+ d.addEventListener('cancel',ev=>{
+  if(ev.defaultPrevented)return
+  ev.preventDefault()
+  close()
+ })
+ // Cancel an earlier exit before a new edit can make the old draft look clean.
+ d.addEventListener('input',stay,true)
+ d.addEventListener('compositionstart',stay,true)
  d.addEventListener('close',()=>{
+  shareExits.delete(d)
+  stay()
+  notes.length=0
   tabSeq++
   tabCtrl?.abort();tabCtrl=null
   dlgCtrl.abort()
   purgeCreated()
   box.replaceChildren()
  },{once:true})
- const showLinks=(refocus:ShareFocusTarget=false)=>{
-  if(!d.open||dlgCtrl.signal.aborted)return
+ const showLinks=(refocus:ShareFocusTarget=false)=>leaveLinks(()=>{
+  notes.length=0
   const mySeq=++tabSeq
   tabCtrl?.abort()
   const ctrl=new AbortController()
@@ -3744,8 +4048,7 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
   syncDialogTabs(false)
   purgeCreated()
   void load(box,async()=>{
-  const owner=state.user?.id
-  const current=()=>d.open&&!dlgCtrl.signal.aborted&&!ctrl.signal.aborted&&mySeq===tabSeq&&state.user?.id===owner
+  const current=()=>currentDialog()&&!ctrl.signal.aborted&&mySeq===tabSeq
   const existingRes=await api('/links'+query({fileId:x.id}),'GET',undefined,ctrl.signal).catch(err=>{
    if(ctrl.signal.aborted||dlgCtrl.signal.aborted||(err instanceof DOMException&&err.name==='AbortError'))throw err
    return {items:[],policy:state.user?.linkPolicy}
@@ -3765,43 +4068,80 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
     const r=existing[idx]
     const lid=String(r.id)
     const linkCtx='#'+(idx+1)
-    const fallbackSlot=h('div','stack')
+    let fallbackSlot=h('div','stack')
     fallbackSlot.hidden=true
     const inline=!!r.active&&r.fileId===x.id&&r.ownerId===owner&&!!owner
-    const editText=inline?moreLinkSettings:editLabel
-    const refresh=()=>{if(current())showLinks({linkId:lid})}
-    const editBtn=btn(editText,()=>{if(current())editLinkModal(r,pol,refresh,inline)},'outline')
-    editBtn.setAttribute('aria-label',`${t(editText)}：${linkCtx}`)
+    const refresh=()=>{if(current()&&!leaving)showLinks({linkId:lid})}
+    const editBtn=inline?null:btn(editLabel,()=>{if(current())editLinkModal(r,pol,refresh)},'outline')
+    editBtn?.setAttribute('aria-label',`${t(editLabel)}：${linkCtx}`)
     const visitsBtn=btn('访问记录|Visits|アクセス履歴',()=>openLinkVisitsModal(lid,{label:`${x.name} · ${linkCtx}`,signal:ctrl.signal}),'outline')
     visitsBtn.setAttribute('aria-label',`${t('访问记录|Visits|アクセス履歴')}：${linkCtx}`)
     const heading=row()
     const ops=row(editBtn,visitsBtn)
+    const notePreview=div()
+    const itemEl=h('div','stack shareItem',heading,notePreview,ops,fallbackSlot)
     let copyButtons:HTMLElement[]=[]
-    let copyMode=''
+    let copyMode='',shownNote='',gone=false
+    const resetCopySlot=()=>{
+     const next=h('div','stack')
+     next.hidden=true
+     fallbackSlot.replaceWith(next)
+     fallbackSlot=next
+    }
+    const unavailable=(missing:boolean,ruleFocused:boolean,keepDraft:boolean)=>{
+     const focused=document.activeElement
+     const restore=missing?itemEl.contains(focused):ruleFocused||ops.contains(focused)||fallbackSlot.contains(focused)
+     gone=true
+     const notice=h('p','error wrap',linkCtx+' · '+t(missing
+      ?'找不到此链接或你已无权访问。|Link not found or no longer accessible.|リンクが見つからないか、アクセス権がありません。'
+      :'此链接已失效，无法修改访问设置。|This link is no longer available. Access settings cannot be changed.|リンクは無効です。アクセス設定は変更できません。'))
+     notice.setAttribute('role','alert')
+     notice.tabIndex=-1
+     if(missing&&!keepDraft)itemEl.replaceChildren(notice)
+     else{
+      heading.replaceChildren(notice)
+      if(missing){
+       ops.replaceChildren()
+       notePreview.replaceChildren()
+      }else ops.replaceChildren(visitsBtn)
+      resetCopySlot()
+     }
+     if(restore)notice.focus({preventScroll:true})
+    }
     const syncLink=()=>{
+     if(shownNote!==r.note){
+      shownNote=r.note||''
+      notePreview.replaceChildren(...(shownNote?[renderNote(shownNote)]:[]))
+     }
+     notePreview.hidden=!shownNote
+     if(gone)return
      const summary=r.expiresAt?`${t(labels.expiresAt)}: ${date(r.expiresAt)}`:t('永久有效|No expiry|無期限')
      heading.replaceChildren(h('strong','wrap',linkCtx+' · '+summary),linkStatusBadge(linkState(r)))
      const mode=!r.copyable?'none':r.direct&&!r.previewOnly?'direct':'web'
      if(mode===copyMode)return
+     const restore=copyButtons.some(b=>b===document.activeElement)||fallbackSlot.contains(document.activeElement)
+     if(copyMode)resetCopySlot()
      copyMode=mode
-     const restore=copyButtons.some(b=>b===document.activeElement)
      for(const b of copyButtons)b.remove()
      copyButtons=linkCopyButtons(r,refresh,linksCopySession,fallbackSlot,linkCtx,undefined,ctrl.signal)
      ops.prepend(...copyButtons)
-     if(restore)(copyButtons[0]||editBtn).focus({preventScroll:true})
+     if(restore)(copyButtons[0]||editBtn||visitsBtn).focus({preventScroll:true})
     }
     syncLink()
-    if(!r.revokedAt){
-     const revBtn=btn(revoke,()=>ask(revoke,x.name,async()=>{await api('/links/'+id(lid),'DELETE',undefined,dlgCtrl.signal)},refresh),'danger')
+    const revBtn=r.revokedAt?null:btn(revoke,()=>ask(revoke,x.name,async()=>{await api('/links/'+id(lid),'DELETE',undefined,dlgCtrl.signal)},refresh),'danger')
+    if(revBtn){
      revBtn.setAttribute('aria-label',`${t(revoke)}：${linkCtx}`)
      ops.append(revBtn)
     }
-    const itemEl=h('div','stack shareItem',heading,r.note&&renderNote(String(r.note)),ops,fallbackSlot)
     itemEl.dataset.linkId=lid
     if(inline){
      itemEl.setAttribute('role','group')
      itemEl.setAttribute('aria-label',t('分享链接|Share link|共有リンク')+' '+linkCtx)
-     itemEl.append(linkRuleEditor(r,pol,rulesCtrl.signal,current,editBtn,syncLink))
+     const {editor,guard}=linkRuleEditor(r,pol,rulesCtrl.signal,current,revBtn,syncLink,unavailable,()=>{
+      if(current()&&!rulesCtrl.signal.aborted)changed()
+     })
+     notes.push(guard)
+     itemEl.append(editor)
     }
     listSection.append(itemEl)
    }
@@ -3842,7 +4182,7 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
   excl.previewCb.addEventListener('change',updateSummary)
   excl.directCb?.addEventListener('change',updateSummary)
   updateSummary()
-  const createForm=topErrorForm('创建分享链接|Create share link|共有リンクを作成',async v=>{
+  const createForm:HTMLFormElement=topErrorForm('创建分享链接|Create share link|共有リンクを作成',async v=>{
    const payload:Data={fileId:x.id}
    if(v.password){
     const pwStr=String(v.password)
@@ -3873,12 +4213,12 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
     if(e instanceof ApiError&&e.code==='link_create_disabled'){
      const scope=typeof e.data?.scope==='string'?e.data.scope:'site'
      toast(linkCreateDisabledMessage(scope),true)
-     showLinks(true)
+     if(!leaving)showLinks(true)
      return
     }
     throw e
    }
-   const isCreatedActive=()=>d.open&&!dlgCtrl.signal.aborted&&!ctrl.signal.aborted&&mySeq===tabSeq
+   const isCreatedActive=current
    if(!isCreatedActive())return
    linksCopySession.cancel()
    const webURL=r.url?localURL(r.url):''
@@ -3921,7 +4261,7 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
     else directField.showCopyFailed()
    },'outline'):null
    const backLinksBtn=btn('返回列表|Back to links|一覧に戻る',()=>showLinks(true),'outline')
-   const closeCreatedBtn=btn(closeText,()=>d.close(),'primary')
+   const closeCreatedBtn=btn(closeText,close,'primary')
    const footerRow=row(backLinksBtn,closeCreatedBtn)
    footerRow.classList.add('qrActions')
    const webOps=webURL&&webField?row(copyWebBtn,webField.selectBtn):null
@@ -3947,10 +4287,16 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
     ),
     footerRow
    )
-   rulesCtrl.abort()
-   box.replaceChildren(linksOut)
+   // Creating a link must not detach another link's draft or interrupt its save.
+   const keepNotes=!!pendingNote()
+   if(keepNotes)createForm.replaceWith(linksOut)
+   else{
+    notes.length=0
+    rulesCtrl.abort()
+    box.replaceChildren(linksOut)
+   }
    const openDialogs=document.querySelectorAll('dialog[open]')
-   if(isCreatedActive()&&openDialogs[openDialogs.length-1]===d)(copyWebBtn||copyDirectBtn||closeCreatedBtn).focus({preventScroll:true})
+   if(!keepNotes&&isCreatedActive()&&openDialogs[openDialogs.length-1]===d)(copyWebBtn||copyDirectBtn||closeCreatedBtn).focus({preventScroll:true})
    if(webURL&&qrMount){
     void mountShareQR(qrMount,webURL,{protectedLink:hasPassword,hasDirect:!!directURL},isCreatedActive,fn=>{qrClear=fn},'status',()=>{const tBtn=copyWebBtn||copyDirectBtn||closeCreatedBtn;if(isCreatedActive()&&tBtn.isConnected&&!tBtn.disabled)tBtn.focus({preventScroll:true})})
    }
@@ -3964,9 +4310,9 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
   )
   return [createForm,listSection]
   },ctrl.signal).then(()=>{if(refocus&&d.open&&!dlgCtrl.signal.aborted&&!ctrl.signal.aborted&&mySeq===tabSeq)focusDialogContent(linksTabBtn,refocus)})
- }
- const showMembers=(refocus:ShareFocusTarget=false)=>{
-  if(!d.open||dlgCtrl.signal.aborted)return
+ })
+ const showMembers=(refocus:ShareFocusTarget=false)=>leaveLinks(()=>{
+  notes.length=0
   const mySeq=++tabSeq
   tabCtrl?.abort()
   const ctrl=new AbortController()
@@ -4090,7 +4436,7 @@ export function share(x:Entry,onChanged?:()=>void,opts?:{opener?:HTMLElement|nul
   }
   return [addForm,listSection]
   },ctrl.signal).then(()=>{if(refocus&&d.open&&!dlgCtrl.signal.aborted&&!ctrl.signal.aborted&&mySeq===tabSeq)focusDialogContent(membersTabBtn,refocus)})
- }
+ })
  if(x.kind==='folder'){
   const internal='站内共享|Share with users|ユーザーと共有'
   linksTabBtn=btn('分享链接|Link|リンク',()=>showLinks(false),'primary')
