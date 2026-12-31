@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
@@ -485,13 +486,25 @@ func (d *db) push() (release func()) {
 		where p.status='active' and not exists(select from remote_health h where h.endpoint=p.endpoint_id and halted)
 		and (p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile
 			and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id))
-		and t.status='queued' and t.retry_at<=now() order by t.retry_at limit 1 for update of t skip locked`)
+		and t.status='queued' and not exists(select from live_redirect_claims where object=t.object)
+		and t.retry_at<=now() order by t.retry_at limit 1 for update of t skip locked`)
 	if t == nil {
 		return
 	}
 	pool, obj := t.s("pool"), t.s("object")
+	stage, token := t.s("stage"), ""
+	var route M
+	if stage != "" {
+		if !d.one("select pg_try_advisory_xact_lock(915277) ok").b("ok") ||
+			d.one("select from live_redirect_claims where object=$1", obj) != nil {
+			return
+		}
+	}
 	defer func() {
 		if v := recover(); v != nil {
+			if token != "" {
+				d.finishRedirectIO(obj, token)
+			}
 			if pr, ok := v.(problem); ok && (pr.code == "readonly" || pr.code == "offline") {
 				return
 			}
@@ -502,12 +515,22 @@ func (d *db) push() (release func()) {
 				status=case when (attempts>=2 and not $3::boolean) or exists(select from pools p join remote_health h on h.endpoint=p.endpoint_id where p.id=$1 and h.halted) then 'failed' else 'queued' end,
 				retry_at=case when $3::boolean then clock_timestamp() else now() end + make_interval(secs=>30*(least(attempts,2)+1)+random()*20),
 				updated=case when $3::boolean and attempts>0 then updated else now() end
-				where pool=$1 and object=$2`, pool, obj, interrupted)
+				where pool=$1 and object=$2 and status='queued' and remote_name=$4`, pool, obj, interrupted, t.s("remote_name"))
 		}
 	}()
 	d.checkPool(pool, true)
 	p, _ := d.remote(pool)
 	recoverable := p.supportsStagingRecovery()
+	if stage != "" {
+		route = d.deliveryRoute(t, p)
+		st, err := bulk.Lstat(stage + "/" + obj)
+		must(err)
+		if !st.Mode().IsRegular() || st.Size() != t.n("size") {
+			conflict()
+		}
+		d.rememberStage(stage, obj, st)
+		token = d.startRedirectIO(obj, "", 0)
+	}
 	if recoverable {
 		marker := require(d.one("select marker from pools where id=$1", pool)).s("marker")
 		if !p.stagedReadback("drive-"+pool, int64(len(marker)), digest(marker)) {
@@ -516,16 +539,9 @@ func (d *db) push() (release func()) {
 	} else {
 		d.marker(p, pool)
 	}
-	stage := t.s("stage")
 	path := pool + "/" + obj
 	if stage != "" {
-		d.checkPool(stage, false)
 		path = stage + "/" + obj
-		if d.one(`select from upload_routes u join blobs b on b.id=u.object and b.pool=u.stage
-			join versions v on v.id=u.version and v.blob=b.id join files f on f.id=v.file
-			where u.stage=$1 and u.target=$2 and u.object=$3 and f.deleted is null`, stage, pool, obj) == nil {
-			conflict()
-		}
 	}
 	var f *os.File
 	var e error
@@ -574,26 +590,27 @@ func (d *db) push() (release func()) {
 		p.read(key, t.n("size"), t.s("hash"), io.Discard)
 	}
 	if stage != "" {
-		// The reservation and the original primary survive every failed attempt.
-		// Switch only while this exact route is still live, after readback.
-		if d.one(`select from upload_routes u join blobs b on b.id=u.object and b.pool=u.stage
-			join versions v on v.id=u.version and v.blob=b.id join files f on f.id=v.file
-			join pools p on p.id=u.target
-			where u.stage=$1 and u.target=$2 and u.object=$3 and f.deleted is null
-			and b.hash=$4 and b.size=$5 and p.status='active' and p.endpoint_id=$6
-			and not exists(select from remote_health where endpoint=p.endpoint_id and halted)
-			for update of u,b,v,f,p skip locked`, stage, pool, obj, t.s("hash"), t.n("size"), p.identity()) == nil {
+		claim := token
+		token = ""
+		d.finishRedirectIO(obj, claim)
+		if !maps.Equal(route, d.deliveryRoute(t, p)) {
 			conflict()
 		}
+		cur, err := bulk.Lstat(path)
+		if err != nil || !sameRedirectFile(staged, cur) {
+			conflict()
+		}
+		d.rememberStage(stage, obj, cur)
 		if _, err := bulk.Lstat(pool + "/" + obj); !errors.Is(err, os.ErrNotExist) {
 			conflict()
 		}
 		d.rows("update blobs set pool=$2 where id=$1", obj, pool)
+		d.sealStage(obj, pool, key)
 		d.rows("delete from upload_routes where object=$1", obj)
 	}
 	d.rows("update transfers set remote_name=$3,status='done',updated=now() where pool=$1 and object=$2", pool, obj, key)
 	if stage != "" {
-		return func() { d.releaseRedirect(stage, pool, obj, key, p.identity(), staged) }
+		return func() { d.releaseStage(obj) }
 	}
 	if !recoverable {
 		return nil
@@ -739,7 +756,7 @@ func transferWorker() {
 			if capacity <= 0 {
 				return
 			}
-			n := d.one("select count(*) n from (select 1 from transfers t join pools p on p.id=t.pool where p.status='active' and not exists(select from remote_health h where h.endpoint=p.endpoint_id and halted) and (p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id)) and t.status='queued' and t.retry_at<=now() limit $1) x", capacity).n("n")
+			n := d.one("select count(*) n from (select 1 from transfers t join pools p on p.id=t.pool where p.status='active' and not exists(select from remote_health h where h.endpoint=p.endpoint_id and halted) and (p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id)) and t.status='queued' and not exists(select from live_redirect_claims where object=t.object) and t.retry_at<=now() limit $1) x", capacity).n("n")
 			for range n {
 				active.Add(1)
 				go func() {

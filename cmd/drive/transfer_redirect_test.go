@@ -110,6 +110,21 @@ func TestFailedUploadRedirect(t *testing.T) {
 	}
 	checkOld := M{"poolId": old, "objectId": obj, "transferTag": transferTag(old, obj, h.s("remote_name"), h.s("updated")), "confirm": true}
 	expect(post(super, "reconcile", checkOld), 409)
+	// The substitute deliberately blocks I/O until an independent writer
+	// commits. A free advisory lock alone would miss idle long transactions.
+	unrelatedWrite := func(object string) {
+		t.Helper()
+		w := connect()
+		defer w.close()
+		w.rows("begin")
+		if !w.one("select pg_try_advisory_xact_lock(915277) ok").b("ok") ||
+			w.one(`select from live_redirect_claims c join pg_stat_activity a on a.pid=c.backend
+				where c.object=$1 and a.xact_start is null`, object) == nil {
+			t.Fatal("slow operation retained the global lock or an open transaction")
+		}
+		require(w.one("update users set display_name='independent' where id='redirect-admin' returning id"))
+		w.rows("commit")
+	}
 	var stored []byte
 	var writes, deletes int
 	good, oldKnown := false, false
@@ -125,6 +140,7 @@ func TestFailedUploadRedirect(t *testing.T) {
 			return "204", 0
 		}
 		if p == profiles[old] && name == h.s("remote_name") && op == "GET" {
+			unrelatedWrite(obj)
 			if !oldKnown {
 				return "404", 22
 			}
@@ -136,6 +152,7 @@ func TestFailedUploadRedirect(t *testing.T) {
 		}
 		switch op {
 		case "PUT":
+			unrelatedWrite(obj)
 			writes++
 			var err error
 			stored, err = io.ReadAll(src)
@@ -184,6 +201,9 @@ func TestFailedUploadRedirect(t *testing.T) {
 		d.one("select pool from blobs where id=$1", obj).s("pool") != target || d.one(poolSQL+" where id=$1", target).n("reserved") != 0 {
 		t.Fatal("retry did not commit exactly once and release staging")
 	}
+	if d.user(owner).n("used") != n || d.one("select count(*) n from versions where blob=$1", obj).n("n") != 1 {
+		t.Fatal("remote redirect changed billing or version count")
+	}
 	expect(post(super, "reconcile", checkOld), 503)
 	if d.poolRetireCheck(old).b("ready") || d.one(poolSQL+" where id=$1", old).n("used") != n || state(old).s("status") != "held" {
 		t.Fatal("unknown old object lost retirement protection or charge")
@@ -195,9 +215,8 @@ func TestFailedUploadRedirect(t *testing.T) {
 		t.Fatal("old object not charged pending collection")
 	}
 	collect := func() {
-		d.rows("begin")
-		d.collectGarbageItemLocked(old, obj)
-		d.rows("commit")
+		d.rows("update garbage set eligible=now() where pool=$1 and object=$2", old, obj)
+		collectRedirectHold(old, obj)
 	}
 	oldKnown = false
 	collect()
@@ -212,10 +231,95 @@ func TestFailedUploadRedirect(t *testing.T) {
 	local := makeFailed("stage-two")
 	local["targetId"] = "default"
 	d.rows(`update pool_rules set pool_ids='["default"]' where scope_id=$1`, owner)
+	originalCopy := copyRedirect
+	t.Cleanup(func() { copyRedirect = originalCopy })
+	reduceBudget := true
+	copyRedirect = func(dst io.Writer, src io.Reader) (int64, error) {
+		unrelatedWrite("stage-two")
+		if d.one(poolSQL+" where id='default'").n("reserved") != n {
+			t.Fatal("copy lacked its local capacity reservation")
+		}
+		if reduceBudget {
+			d.rows("update pools set budget=1 where id='default'")
+		}
+		return io.Copy(dst, src)
+	}
+	expect(post(super, "redirect", local), 507)
+	if localStagingBlobExists("default", "stage-two") || !localStagingBlobExists(old, "stage-two") {
+		t.Fatal("late capacity change published an unreserved object")
+	}
+	reduceBudget = false
+	d.rows("update pools set budget=0 where id='default'")
 	expect(post(super, "redirect", local), 200)
+	copyRedirect = originalCopy
 	read("default", "stage-two")
 	if localStagingBlobExists(old, "stage-two") || d.user(owner).n("used") != 2*n ||
 		d.one("select count(*) n from versions where author=$1", owner).n("n") != 2 {
 		t.Fatal("local release, logical billing or version count incorrect")
+	}
+
+	// Purge after PUT but before the readback receipt commits. A stale
+	// success must not resurrect the target, even on a fresh worker.
+	d.rows("update pools set budget=1048576 where id=$1", target)
+	d.rows(`update pool_rules set pool_ids='["new-pool"]' where scope_id=$1`, owner)
+	for _, object := range []string{"purge-stage", "replace-stage"} {
+		ref := makeFailed(object)
+		expect(post(super, "redirect", ref), 200)
+		name := d.one("select remote_name from transfers where pool=$1 and object=$2", target, object).s("remote_name")
+		remoteExec = func(p profile, op, k string, src *os.File, dst io.Writer) (string, int) {
+			if p != profiles[target] {
+				t.Fatal("unexpected target")
+			}
+			if k == "drive-"+target && op == "GET" {
+				_, _ = io.WriteString(dst, markers[target])
+				return "200", 0
+			}
+			if k != name {
+				t.Fatal("unexpected key")
+			}
+			switch op {
+			case "PUT":
+				return "201", 0
+			case "GET":
+				unrelatedWrite(object)
+				d.rows("begin")
+				d.rows("select pg_advisory_xact_lock(915277)")
+				d.rows("delete from files where id=$1", object)
+				d.rows("delete from blobs where id=$1", object)
+				d.rows("commit")
+				d.releaseStage(object)
+				if !localStagingBlobExists(old, object) {
+					t.Fatal("active worker lost its stage")
+				}
+				_, _ = io.WriteString(dst, payload)
+				return "200", 0
+			default:
+				t.Fatal("unexpected cleanup of an unknown object")
+				return "", 1
+			}
+		}
+		tick()
+		if d.one("select from blobs where id=$1", object) != nil ||
+			d.one("select count(*) n from transfers where object=$1 and status='held'", object).n("n") != 2 {
+			t.Fatal("late success resurrected purged route")
+		}
+		path := old + "/" + object
+		if object == "replace-stage" {
+			must(bulk.Rename(path, path+"-original"))
+			must(bulk.WriteFile(path, []byte(payload), 0600))
+		} else {
+			d.rows("update pools set status='readonly' where id=$1", old)
+			d.releaseStage(object)
+			if !localStagingBlobExists(old, object) {
+				t.Fatal("released from read-only pool")
+			}
+			d.rows("update pools set status='active' where id=$1", old)
+		}
+		d.rows("update garbage set eligible=now() where object=$1", object)
+		d.collectGarbage()
+		if localStagingBlobExists(old, object) != (object == "replace-stage") ||
+			d.one("select count(*) n from transfer_holds where object=$1", object).n("n") != 2 {
+			t.Fatal("stage leaked, replacement removed, or remote hold lost")
+		}
 	}
 }

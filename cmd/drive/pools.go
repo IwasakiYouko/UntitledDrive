@@ -136,7 +136,8 @@ func (c *request) pools(p []string) any {
 			}
 			c.rows(`update transfers t set attempts=0,status='queued',retry_at=now(),
 				remote_name=case when exists(select from upload_routes u where u.object=t.object and u.target=t.pool)
-				then t.remote_name else replace(gen_random_uuid()::text,'-','') end where pool=$1 and status='failed'`, key)
+				then t.remote_name else replace(gen_random_uuid()::text,'-','') end where pool=$1 and status='failed'
+				and not exists(select from live_redirect_claims c where c.object=t.object)`, key)
 			return nil
 		case "probe":
 			writeProbe := c.probePool(key)
@@ -169,6 +170,7 @@ func (c *request) pools(p []string) any {
 			}
 			c.checkPool(target, true)
 			if c.one(`select from upload_routes where target<>stage and (stage in ($1,$2) or target in ($1,$2))
+				union all select from live_redirect_claims where target in ($1,$2)
 				union all select from transfer_holds h join blobs b on b.id=h.object where h.pool=$2 and b.pool=$1`, key, target) != nil {
 				fail(409, "redirect_busy", "改投或旧对象核对尚未完成")
 			}
@@ -313,7 +315,7 @@ func (d *db) poolRetireCheck(pid string) M {
 		(select count(*) from garbage where pool=$1) garbage,
 		(select count(*) from garbage where pool=$1 and eligible<=now()) "garbageReady",
 		(select max(eligible) from garbage where pool=$1 and eligible>now()) "garbageEligibleAt",
-		(select count(*) from transfers where pool=$1) transfers,
+		((select count(*) from transfers where pool=$1) + (select count(*) from live_redirect_claims where target=$1 and bytes>0)) transfers,
 		(select count(*) from transfers where pool=$1 and status='queued') "transfersQueued",
 		(select count(*) from transfers where pool=$1 and status='failed') "transfersFailed",
 		(select count(*) from transfers where pool=$1 and status='done') "transfersDone",

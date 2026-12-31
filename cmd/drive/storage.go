@@ -669,6 +669,9 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 			ev.stagingOK = true
 			ev.stagingFS = sfs
 			stagingUnwritten[sfs.dev] += unwritten + copyReserved
+			if ev.driver == "local" {
+				stagingUnwritten[sfs.dev] += r.n("redirectReserved")
+			}
 		}
 		switch ev.driver {
 		case "local":
@@ -1480,6 +1483,11 @@ func (d *db) preflightGarbagePool(pid string) (ok bool) {
 }
 
 func (d *db) collectGarbage() {
+	d.rows(`delete from redirect_claims c where not exists(select from live_redirect_claims l where l.token=c.token)`)
+	for _, r := range d.rows(`select object from redirect_staging s where not exists
+		(select from upload_routes where object=s.object) order by random() limit 100`) {
+		d.releaseStage(r.s("object"))
+	}
 	pools := d.rows(`select p.id from pools p
 		where p.status='active'
 		and not exists(select from remote_health h where h.endpoint=p.endpoint_id and halted)
@@ -1497,6 +1505,11 @@ func (d *db) collectGarbage() {
 func (d *db) collectPoolGarbage(pid string) {
 	if !d.preflightGarbagePool(pid) {
 		return
+	}
+	for _, h := range d.rows(`select g.object from garbage g join transfer_holds h on h.pool=g.pool and h.object=g.object
+		join transfers t on t.pool=g.pool and t.object=g.object
+		where g.pool=$1 and g.eligible<=now() and t.status='done' order by g.eligible,g.object limit 100`, pid) {
+		collectRedirectHold(pid, h.s("object"))
 	}
 	d.collectPoolGarbageLocked(pid)
 }
@@ -1527,7 +1540,7 @@ func (d *db) collectPoolGarbageLocked(pid string) {
 	d.checkPool(pid, true)
 	failures := 0
 	stopPool := false
-	for _, m := range d.rows("select object from garbage g where pool=$1 and eligible<=now() and not exists(select from transfers t where t.pool=g.pool and t.object=g.object and t.status='held') order by eligible,object limit 100", pid) {
+	for _, m := range d.rows("select object from garbage g where pool=$1 and eligible<=now() and not exists(select from transfer_holds h where h.pool=g.pool and h.object=g.object) order by eligible,object limit 100", pid) {
 		var failed bool
 		stopPool, failed = d.collectGarbageItemLocked(pid, m.s("object"))
 		if failed {
@@ -1561,30 +1574,13 @@ func (d *db) collectGarbageItemLocked(pid, obj string) (stopPool, failed bool) {
 	}()
 	if d.one("select from blobs where pool=$1 and id=$2 union all select from replicas where pool=$1 and blob=$2 union all select from uploads where pool=$1 and id=$2", pid, obj) == nil {
 		d.checkPool(pid, true)
-		hold := d.one(`select h.remote_name,h.hash,h.size,t.status, (h.endpoint=p.endpoint_id and h.marker=p.marker and t.remote_name=h.remote_name
-			and not exists(select from transfers x where x.pool=h.pool and x.remote_name=h.remote_name and x.object<>h.object)) matches
-			from transfer_holds h join pools p on p.id=h.pool left join transfers t on t.pool=h.pool and t.object=h.object
-			where h.pool=$1 and h.object=$2 for update of h`, pid, obj)
-		if hold != nil {
-			// Only an explicitly reconciled remote key is eligible. A file at
-			// the former staging path is never evidence of deletion authority.
-			if !hold.b("matches") || hold.s("status") != "done" {
-				conflict()
-			}
-			p, ok := d.remote(pid)
-			if !ok || !simple.MatchString(hold.s("remote_name")) {
-				conflict()
-			}
-			d.checkRemoteMarker(p, pid)
-			p.read(hold.s("remote_name"), hold.n("size"), hold.s("hash"), io.Discard)
-			d.discardRemote(pid, obj)
-			d.rows("delete from transfer_holds where pool=$1 and object=$2", pid, obj)
-		} else {
-			if e := bulk.Remove(pid + "/" + obj); e != nil && !errors.Is(e, os.ErrNotExist) {
-				must(e)
-			}
-			d.discardRemote(pid, obj)
+		if d.one("select from transfer_holds where pool=$1 and object=$2", pid, obj) != nil {
+			conflict()
 		}
+		if e := bulk.Remove(pid + "/" + obj); e != nil && !errors.Is(e, os.ErrNotExist) {
+			must(e)
+		}
+		d.discardRemote(pid, obj)
 		d.rows("delete from pack_entries where pool=$1 and blob=$2", pid, obj)
 	}
 	d.rows("delete from garbage where pool=$1 and object=$2", pid, obj)
