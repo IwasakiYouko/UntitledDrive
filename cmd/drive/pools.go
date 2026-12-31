@@ -58,6 +58,9 @@ func (c *request) pools(p []string) any {
 		if p[2] == "pause" && job.s("status") != "queued" && job.s("status") != "running" {
 			conflict()
 		}
+		if p[2] == "retry" && job.s("kind") == "migrate" && job.has("migrationScope") {
+			c.retryScopedReplica(job)
+		}
 		if job.s("kind") == "copy" {
 			switch p[2] {
 			case "cancel":
@@ -704,10 +707,16 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 	tracked := j.b("tracked")
 	var pending M
 	if j.has("migrationScope") {
+		if scope, ok := j["migrationScope"].(map[string]any); ok {
+			delete(scope, "awaiting")
+		}
 		// GET /jobs runs at READ COMMITTED. Read the counters and status
 		// together so a worker committing mid-refresh cannot split a step.
 		pending = require(d.one(`select j.status,j.done,j.updated,j.error,
 			(select count(*) from job_objects where job=j.id) tracked,
+			(select coalesce(t.status,'missing') from migration_pending m
+				left join transfers t on t.pool=j.target and t.object=m.object
+				where m.job=j.id and m.object=(j."migrationScope"->>'awaiting') and m.skip_reason is null) awaiting,
 			p.* from jobs j cross join lateral
 			(select count(*) filter(where skip_reason is null) cnt,
 				coalesce(sum(size) filter(where skip_reason is null),0) bytes,
@@ -764,6 +773,17 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 		st := d.jobRemoteTransferStats(j)
 		if tracked {
 			j["trackedObjects"] = st.trackedCount
+		}
+		if isRemote && pending != nil {
+			j["trackedObjects"] = pending.n("tracked")
+			switch pending.s("awaiting") {
+			case "queued":
+				st.scopedQueued++
+			case "failed":
+				st.scopedFailed++
+			case "missing":
+				st.scopedUnverified++
+			}
 		}
 		j["remotePending"] = st.scopedQueued
 		j["remoteFailed"] = st.scopedFailed
@@ -1020,7 +1040,26 @@ func (d *db) runJob() {
 	}
 	hasReplica := d.one("select blob from replicas where blob=$1 and pool=$2", blob, dest) != nil
 	verifiedOnDest := false
-	if hasReplica {
+	scopedRemote := j.has("migrationScope") && scopedRemoteDriver(ev.driver)
+	if scopedRemote {
+		raw, _ := j["migrationScope"].(map[string]any)
+		awaiting := M(raw).s("awaiting")
+		tr := d.one("select status from transfers where pool=$1 and object=$2", dest, blob)
+		if hasReplica != (tr != nil) || awaiting != "" && (awaiting != blob || !hasReplica) {
+			fail(409, "migration_receipt", scopedRemoteMissing)
+		}
+		if hasReplica {
+			if tr.s("status") != "done" {
+				d.waitScopedReplica(j, blob, tr.s("status"))
+				committedStep = true
+				return
+			}
+			// A fresh worker receipt already includes size and SHA-256. Keep
+			// the normal content check for a pre-existing, older replica.
+			verifiedOnDest = awaiting == blob
+		}
+	}
+	if hasReplica && !verifiedOnDest {
 		if r, caught := d.tryOpenFromPool(dest, blob, b.s("hash"), b.n("size"), true); caught == nil {
 			_ = r.Close()
 			verifiedOnDest = true
@@ -1206,6 +1245,27 @@ func (d *db) runJob() {
 			d.rows("delete from packed_staging where pool=$1 and blob=$2", dest, blob)
 		}
 		d.rows("delete from garbage where pool=$1 and object=$2", dest, blob)
+	}
+	if scopedRemote {
+		if !verifiedOnDest {
+			if hasReplica {
+				d.requeueReplica(dest, blob)
+			} else {
+				// The replica both accounts for the bytes and enqueues the transfer.
+				d.rows("insert into replicas(blob,pool) values($1,$2)", blob, dest)
+			}
+			tr := d.one("select status from transfers where pool=$1 and object=$2", dest, blob)
+			if tr.s("status") != "queued" {
+				fail(409, "migration_receipt", scopedRemoteMissing)
+			}
+			d.waitScopedReplica(j, blob, "queued")
+			committedStep = true
+			return
+		}
+		if d.one("select object from transfers where pool=$1 and object=$2 and status='done' for update", dest, blob) == nil {
+			fail(409, "migration_receipt", scopedRemoteMissing)
+		}
+		d.rows(`update jobs set "migrationScope"="migrationScope"-'awaiting' where id=$1`, j.s("id"))
 	}
 	if j.s("kind") == "migrate" {
 		d.rows("delete from replicas where blob=$1 and pool=$2", blob, dest)

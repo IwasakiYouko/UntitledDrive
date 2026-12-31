@@ -73,6 +73,8 @@ const migrationCandidates = `select b.*, refs.owner from blobs b
 		having min(f.owner)=max(f.owner)
 	) refs on true where b.pool=$1 and `
 
+const sameMigrationObject = " and b.id=$3 and refs.owner=$4 and b.size=$5 and b.hash=$6"
+
 func migrationFilter(scope M) (string, string) {
 	switch scope.s("kind") {
 	case "user":
@@ -145,9 +147,8 @@ func (d *db) nextScopedMigration(j M) (M, bool) {
 	if j.n("done") >= scope.n("count") {
 		return stop()
 	}
-	const sameObject = " and b.id=$3 and refs.owner=$4 and b.size=$5 and b.hash=$6"
 	args := []any{j.s("source"), value, item.s("object"), item.s("owner"), item.n("size"), item.s("hash")}
-	if b := d.one(migrationCandidates+filter+sameObject, args...); b != nil {
+	if b := d.one(migrationCandidates+filter+sameMigrationObject, args...); b != nil {
 		return b, true
 	}
 
@@ -158,13 +159,70 @@ func (d *db) nextScopedMigration(j M) (M, bool) {
 		and not exists(select from blobs where id=$1 and (pool<>$2 or size<>$3 or hash<>$4)) as unreferenced`,
 		item.s("object"), j.s("source"), item.n("size"), item.s("hash")).b("unreferenced") {
 		reason = "unreferenced"
-	} else if scope.s("kind") == "before" && d.one(migrationCandidates+"refs.newest>=$2::timestamptz"+sameObject, args...) != nil {
+	} else if scope.s("kind") == "before" && d.one(migrationCandidates+"refs.newest>=$2::timestamptz"+sameMigrationObject, args...) != nil {
 		reason = "date_changed"
 	} else {
 		return stop()
 	}
 	require(d.one("update migration_pending set skip_reason=$3 where job=$1 and object=$2 and skip_reason is null returning object",
 		job, item.s("object"), reason))
-	d.rows("update jobs set updated=now() where id=$1", job)
+	d.rows(`update jobs set "migrationScope"="migrationScope"-'awaiting',updated=now() where id=$1`, job)
 	return nil, false
+}
+
+// Only scoped moves to these drivers use the two-step handoff. The transfer
+// worker verifies the replica outside the migration transaction.
+func scopedRemoteDriver(driver string) bool {
+	switch driver {
+	case "s3", "sftp", "node", "smb", "nfs":
+		return true
+	}
+	return false
+}
+
+const scopedRemoteFailed = "范围迁移的远端传输失败，源位置未切换，请检查目标后重试任务"
+const scopedRemoteMissing = "范围迁移缺少有效的远端传输记录，源位置未切换"
+
+// Keep one in-flight replica on the fixed manifest until the worker has
+// committed its readback. A ready local staging file is not a receipt.
+func (d *db) waitScopedReplica(j M, blob, status string) {
+	state, reason := "queued", ""
+	switch status {
+	case "queued":
+	case "failed":
+		state, reason = "failed", scopedRemoteFailed
+	default:
+		fail(409, "migration_receipt", scopedRemoteMissing)
+	}
+	d.rows(`update jobs set "migrationScope"="migrationScope"||jsonb_build_object('awaiting',$2::text),
+		status=$3,error=$4,updated=now() where id=$1`, j.s("id"), blob, state, reason)
+}
+
+// Retry the failed replica only if it still belongs to this job and still
+// qualifies. Never use pool-wide retry or resume a suspended endpoint here.
+func (d *db) retryScopedReplica(j M) {
+	raw, _ := j["migrationScope"].(map[string]any)
+	scope := M(raw)
+	obj, target := scope.s("awaiting"), j.s("target")
+	if obj == "" {
+		return
+	}
+	item := d.one(`select m.* from migration_pending m join replicas r on r.blob=m.object and r.pool=$3
+		join transfers t on t.pool=r.pool and t.object=r.blob join pools p on p.id=r.pool
+		where m.job=$1 and m.object=$2 and m.skip_reason is null and t.status='failed'
+		and p.status='active' and not exists(select from remote_health where endpoint=p.endpoint_id and halted)
+		for update of t`, j.s("id"), obj, target)
+	if item == nil {
+		return
+	}
+	filter, value := migrationFilter(scope)
+	if filter == "" || value == "" || !d.migrationRefsVisible() ||
+		d.one(migrationCandidates+filter+sameMigrationObject, j.s("source"), value, obj, item.s("owner"), item.n("size"), item.s("hash")) == nil {
+		// Let nextScopedMigration apply its existing skip/stop rules.
+		return
+	}
+	d.checkPool(target, true)
+	if p, ok := d.remote(target); ok && scopedRemoteDriver(p.Driver) {
+		d.requeueReplica(target, obj)
+	}
 }
