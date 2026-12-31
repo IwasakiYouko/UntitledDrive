@@ -1712,7 +1712,7 @@ function spaceView(user:User,signal?:AbortSignal){
     const overlapTag=f.ancestorListed===true
      ?h('span','stateTag unknown',t('含于上级排行目录（不重复累计）|Nested in listed parent (not additive)|上位フォルダに包含（重複計上不可）'))
      :null
-    const openBtn=fid?tagSpace(btn('去清理|Clean up|整理する',()=>go('files/'+id(fid)),'outline'),`folder:${fid}`,`${t('去清理|Clean up|整理する')}：${folderLabel}`):null
+    const openBtn=fid?tagSpace(btn('去清理|Clean up|整理する',()=>go('files/'+id(fid)+'?from=space'),'outline'),`folder:${fid}`,`${t('去清理|Clean up|整理する')}：${folderLabel}`):null
     const li=h('li','spaceGroupRow stack',
      h('div','row spaceGroupMeta',
       h('strong','wrap',folderLabel),

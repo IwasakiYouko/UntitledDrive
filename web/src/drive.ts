@@ -3712,7 +3712,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   searchScope.onchange=()=>{pendingRestoredFocusIds=[];abortFocusLookup();clearLocateNotice();filterViewGen++;selGen++;activeParent=searchScope.value;area.scrollTop=0;void fetchFilesFn?.()}
  }
  let desc=(page==='favorites'||page==='shared'||trash||page==='large')?true:(pref('order',home?'asc':'desc')==='desc'),grid=pref('layout',page==='images'||page==='videos'?'grid':'list')==='grid'
- const savePref=(k:string,v:string)=>prefs({[k]:v}).catch(fail)
+ const spaceCleanup=home&&!!parent&&mountHash==='#/files/'+id(parent)+'?from=space'
+ if(spaceCleanup){sort.value='size';desc=true}
+ const savePref=(k:string,v:string)=>{
+  if(spaceCleanup&&(k==='sort'||k==='order'))return
+  return prefs({[k]:v}).catch(fail)
+ }
  filter.placeholder=t('筛选当前列表|Filter this list|一覧を絞り込む')
  filter.setAttribute('aria-label',t('筛选当前列表|Filter this list|一覧を絞り込む'))
  filter.maxLength=FOLDER_FILTER_MAX_BYTES
