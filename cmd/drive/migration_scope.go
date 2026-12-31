@@ -262,6 +262,39 @@ const remoteMigrationFailed = "迁移的远端传输失败，源位置未切换�
 const remoteMigrationMismatch = "迁移的远端副本回读校验失败，源位置未切换，请检查目标后重试任务"
 const remoteMigrationMissing = "迁移缺少有效的远端传输记录，源位置未切换"
 
+const remoteMigrationCleanup = "任务停止时目标池的旧副本尚未回收，源位置未切换，请待回收后重试任务"
+const remoteMigrationBackup = "任务停止时备份保留期尚未结束，目标池的旧副本尚未回收，源位置未切换，请待回收后重试任务"
+
+// A new job cannot consume a skipped job's expiry. Explain the failure only
+// when that exact transfer is still queued for collection, without adopting it.
+func (d *db) skippedReplicaFailure(j M, blob, key string) string {
+	wait := d.one(`select isfinite(g.eligible) and g.eligible>clock_timestamp() as deferred
+		from migration_expiries e
+		join jobs prior on prior.id=e.job and prior.target=e.pool and prior.source=$4
+		join migration_pending m on m.job=e.job and m.object=e.object and m.skip_reason='date_changed'
+		join blobs b on b.id=m.object and b.pool=prior.source and b.size=m.size and b.hash=m.hash
+		join `+migrationOwners+`
+		join garbage g on g.pool=e.pool and g.object=e.object
+		join transfers t on t.pool=e.pool and t.object=e.object and t.remote_name=e.remote_name
+		where e.pool=$1 and e.object=$2 and e.remote_name=$3 and e.remote_name<>'' and not e.collected
+		and prior.kind='migrate' and prior.status in ('done','cancelled') and prior."migrationScope"->>'kind'='before'
+		and refs.owner=m.owner and t.status in ('queued','failed','done')
+		and not (row_security_active('drive.replicas') or row_security_active('drive.migration_expiries')
+			or row_security_active('drive.transfer_holds') or row_security_active('drive.uploads'))
+		and not exists(select from replicas where pool=e.pool and blob=e.object)
+		and not exists(select from uploads where pool=e.pool and id=e.object)
+		and not exists(select from transfer_holds where pool=e.pool and object=e.object)
+		and not exists(select from migration_expiries x where x.pool=e.pool and x.object=e.object
+			and x.job<>e.job)`, j.s("target"), blob, key, j.s("source"))
+	if wait == nil {
+		return remoteMigrationMissing
+	}
+	if wait.b("deferred") {
+		return remoteMigrationBackup
+	}
+	return remoteMigrationCleanup
+}
+
 func (d *db) wholeRemoteMigration(j M) bool {
 	return j.s("kind") == "migrate" && !j.has("migrationScope") &&
 		remoteMigrationDriver(d.one("select driver from pools where id=$1", j.s("target")).s("driver"))

@@ -418,6 +418,12 @@ function formatPoolJobError(err:unknown):string{
  if(s.includes('校验失败，已保留原数据'))return t('源对象或目标副本校验失败，已保留原数据。|Integrity verification failed for source or target copy; original data is preserved.|移行元または移行先コピーの整合性検証に失敗しました（元データは保持されています）。')
  if(s.includes('迁移的远端副本回读校验失败'))return t('从目标池读回的副本与原内容不一致，当前对象仍在源池。检查目标后重试此任务。|The copy read back from the target pool does not match the original. The object remains on the source pool. Check the target and retry this job.|移行先から読み戻したコピーが元の内容と一致しません。対象は移行元に残っています。移行先を確認してこのタスクを再試行してください。')
  if(s.includes('迁移的远端传输失败'))return t('远端传输失败，当前对象仍在源池。检查目标后重试此任务。|Remote transfer failed. The current object is still on the source pool. Check the target and retry this job.|リモート転送に失敗しました。対象は移行元に残っています。移行先を確認してこのタスクを再試行してください。')
+ if(s.includes('目标池的旧副本尚未回收')){
+  const reason=s.includes('备份保留期尚未结束')
+   ?t('任务停止时，备份保留期尚未结束，目标池的旧副本暂不能回收。|When the job stopped, backup retention was preventing cleanup of the previous replica in the target pool. |タスク停止時はバックアップの保持期間中で、移行先プールの古いレプリカを回収できませんでした。')
+   :t('任务停止时，目标池的旧副本尚未回收。|When the job stopped, the previous replica in the target pool was awaiting cleanup. |タスク停止時に移行先プールの古いレプリカが未回収でした。')
+  return reason+t('源内容已保留。请在旧副本回收后重试此任务。|The source content is intact. Retry this job after cleanup.|元のデータは保持されています。回収後にこのタスクを再試行してください。')
+ }
  if(s.includes('迁移缺少有效的远端传输记录'))return t('无法确认远端传输记录，当前对象仍在源池。|Remote transfer record unavailable. The current object remains on the source pool.|リモート転送記録を確認できません。対象は移行元に残っています。')
  if(s.includes('迁移范围已失效'))return t('迁移范围已失效或对象归属已变化，请核对后重试或取消任务。|The migration scope or object ownership changed. Check it before retrying or cancel the job.|移行範囲が無効になったか所有者が変わりました。確認して再試行するかタスクを中止してください。')
  if(s.includes('存储目录不可访问或不可写'))return t('存储目录不可访问或不可写，请检查磁盘挂载与权限后重试。|Storage directory is not accessible or writable. Check disk mounts and permissions before retrying.|ストレージディレクトリにアクセスまたは書き込みできません。マウントと権限を確認してから再試行してください。')

@@ -541,6 +541,36 @@ func TestMountedMigrationExpiryRetry(t *testing.T) {
 		d.one("select remote_name from migration_expiries where job=$1 and not collected", job).s("remote_name") != other.s("remote_name") {
 		t.Fatal("skip lost its history or dropped the pending GC guard")
 	}
+	// A later job must explain the old queue entry, never claim it as its own.
+	job = post("pools/"+src+"/migrate", M{"targetId": dst}, 200).s("id")
+	checkBlocked := func(reason string) {
+		t.Helper()
+		d.runJob()
+		j := d.enrichJob(d.one("select * from jobs where id=$1", job))
+		if j.s("status") != "failed" || j.s("error") != reason || j.n("done") != 0 || j.has("replicaCleanupWait") ||
+			d.one("select pool from blobs where id='other'").s("pool") != src ||
+			d.one("select remote_name from transfers where pool=$1 and object='other' and status='failed'", dst).s("remote_name") != other.s("remote_name") {
+			t.Fatalf("wrong prior cleanup failure or changed source/transfer: %v", j)
+		}
+	}
+	d.rows("begin")
+	d.rows("select pg_advisory_xact_lock(915277)")
+	d.rows("savepoint wrong_key")
+	d.rows("update migration_expiries set remote_name=$2 where job=$1", skipped, old)
+	checkBlocked(remoteMigrationMissing)
+	d.rows("rollback to savepoint wrong_key")
+	checkBlocked(remoteMigrationCleanup)
+	d.rows("commit")
+	post("jobs/"+job+"/cancel", M{}, 200)
+
+	job = post("pools/"+src+"/migrate", M{"selection": M{"targetId": dst, "kind": "user", "value": owner}}, 200).s("id")
+	d.rows("begin")
+	d.rows("select pg_advisory_xact_lock(915277)")
+	// Simulate the deadline set by protect_garbage without delaying the rest of the fixture.
+	d.rows("update garbage set eligible=now()+interval '1 day' where pool=$1 and object='other'", dst)
+	checkBlocked(remoteMigrationBackup)
+	d.rows("rollback")
+	post("jobs/"+job+"/cancel", M{}, 200)
 	d.collectPoolGarbage(dst)
 	if d.one("select job from migration_expiries where job=$1", skipped) != nil {
 		t.Fatal("collected expiry survived a skipped item")

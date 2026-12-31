@@ -1210,6 +1210,9 @@ func (d *db) runJob() {
 			}
 			awaiting = ""
 		}
+		if awaiting == "" && !hasReplica && tr != nil {
+			fail(409, "migration_receipt", d.skippedReplicaFailure(j, blob, tr.s("remote_name")))
+		}
 		if hasReplica != (tr != nil) || awaiting != "" && (awaiting != blob || !hasReplica) {
 			fail(409, "migration_receipt", remoteMigrationMissing)
 		}
