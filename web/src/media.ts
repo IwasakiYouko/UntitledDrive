@@ -1027,7 +1027,8 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  const canShareEntry=(entry:Entry)=>!publicPath&&(!entry.permission||entry.permission==='owner')&&!entry.shareRootId
  let downloadBtn:HTMLButtonElement|null=null
  if(!previewOnly){
-  downloadBtn=btn(downloadText,()=>download(trackSrc(cur,'download'),cur.name),'outline')
+  const downloadLabel=publicPath&&isZip?'下载完整 ZIP|Download entire ZIP|ZIP 全体をダウンロード':downloadText
+  downloadBtn=btn(downloadLabel,()=>download(trackSrc(cur,'download'),cur.name),'outline')
   tools.append(downloadBtn)
  }
  let shareBtn:HTMLButtonElement|null=null

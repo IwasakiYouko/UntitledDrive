@@ -1617,7 +1617,7 @@ export function archiveView(body:HTMLElement,src:(action:string)=>string,opts?:A
  const noticeText=opts?.previewOnly
   ?'仅预览分享：仅可浏览 ZIP 目录结构，不提供单个条目或压缩包下载（无法阻止截图或录屏）。|Preview-only share: ZIP directory preview only; downloading entries or the archive is disabled (cannot prevent screenshots or recording).|プレビュー専用共有：ZIP内のディレクトリ構成のみ閲覧できます。個別ファイル・アーカイブのダウンロードは無効です（画面キャプチャは防げません）。'
   :opts?.isPublic
-  ?'公开分享仅支持浏览 ZIP 目录结构，不支持提取单个条目；如需获取内容请使用上方下载按钮下载完整压缩包。|Public shares support ZIP directory preview only (single-entry extraction is disabled). Use Download above to get the full archive.|公開共有ではZIPディレクトリ閲覧のみ対応しています（個別抽出は無効）。必要な場合は上のダウンロードから全体を取得してください。'
+  ?'可以浏览 ZIP 目录或下载完整压缩包。无法单独打开或下载包内文件。|You can browse the ZIP directory or download the entire archive. You cannot open or download individual files inside it.|ZIP 内の一覧を確認したり、ZIP 全体をダウンロードしたりできます。中のファイルを個別に開いたりダウンロードしたりすることはできません。'
   :''
  const banner=noticeText?h('p','archiveBanner wrap',t(noticeText)):null
  const area=h('section','reading stack',banner,filter,path,box)
