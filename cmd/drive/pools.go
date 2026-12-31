@@ -28,10 +28,32 @@ func (d *db) jobsSchema() {
 	}
 }
 
+// The release record is per compatibility target. A selectable local profile
+// (including an approved node) is not evidence of interoperability.
+func driverCompatibility() map[string]M {
+	return map[string]M{
+		"xfs":         {"status": "unknown"},
+		"ext4":        {"status": "unknown"},
+		"openssh":     {"status": "pending"},
+		"samba":       {"status": "pending"},
+		"windows":     {"status": "pending"},
+		"nfsv4":       {"status": "pending"},
+		"aws-s3":      {"status": "pending"},
+		"minio":       {"status": "pending"},
+		"r2":          {"status": "pending"},
+		"node":        {"status": "pending"},
+		"rclone-sftp": {"status": "unreleased"},
+		"rclone-s3":   {"status": "unreleased"},
+		"azure":       {"status": "unreleased"},
+		"ftps":        {"status": "unreleased"},
+		"gcs":         {"status": "unreleased"},
+	}
+}
+
 func (c *request) pools(p []string) any {
 	key, m := p[1], c.data
 	if p[0] == "drivers" {
-		return list(c.drivers())
+		return M{"items": c.drivers(), "compatibility": driverCompatibility()}
 	}
 	if p[0] == "jobs" {
 		if c.method == "GET" {

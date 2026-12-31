@@ -254,7 +254,25 @@ func TestNodeRevocationEnforcedInRemoteAccess(t *testing.T) {
 		if rec.Code != 200 {
 			t.Fatalf("drivers: %d %s", rec.Code, rec.Body.String())
 		}
-		items, _ := decodeJSON(t, rec)["items"].([]any)
+		result := decodeJSON(t, rec)
+		records, _ := result["compatibility"].(map[string]any)
+		// Local selection, enrollment and revocation must not change release evidence.
+		for status, targets := range map[string][]string{
+			"unknown":    {"xfs", "ext4"},
+			"pending":    {"openssh", "samba", "windows", "nfsv4", "aws-s3", "minio", "r2", "node"},
+			"unreleased": {"rclone-sftp", "rclone-s3", "azure", "ftps", "gcs"},
+		} {
+			for _, target := range targets {
+				record, _ := records[target].(map[string]any)
+				if record["status"] != status || len(record) != 1 {
+					t.Fatalf("unexpected release record for %s, expected only status %s", target, status)
+				}
+			}
+		}
+		if _, ok := records["profile-node1"]; ok {
+			t.Fatal("local profile leaked into release records")
+		}
+		items, _ := result["items"].([]any)
 		for _, raw := range items {
 			m := M(raw.(map[string]any))
 			if m.s("id") == "profile-node1" {

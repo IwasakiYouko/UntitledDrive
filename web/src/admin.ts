@@ -283,7 +283,7 @@ function createByteControl(opts:ByteControlOpts){
   }
  }
 }
-const edit='编辑|Edit|編集',add='添加|Add|追加',disabled='服务器尚未启用此功能|Unavailable on this server|このサーバーでは利用できません'
+const edit='编辑|Edit|編集',add='添加|Add|追加'
 const unknownCap='未知|Unknown|不明'
 const finiteNonNeg=(n:unknown):n is number=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=0
 const isPlainObj=(v:unknown):v is Data=>Boolean(v)&&typeof v==='object'&&!Array.isArray(v)
@@ -4468,7 +4468,7 @@ async function editPool(p?:Data,signal?:AbortSignal){
  }
  const choices=Object.fromEntries(drivers.filter(x=>x.available===true&&x.id).map(x=>[x.id||x.driver||x.name,x.name||x.driver||x.id]))
  if(!p&&!Object.keys(choices).length){
-  const emptyDlg=modal(adminPages.pools,hint(disabled),...drivers.map(facts))
+  const emptyDlg=modal(adminPages.pools,hint('本机没有可选配置。请在存储池页面查看“驱动”清单。|No local choices. Check Drivers on the storage pools page.|このサーバーに選択できる設定がありません。ストレージプール画面の「ドライバー」をご確認ください。'))
   const onAbort=()=>{if(emptyDlg.open)emptyDlg.close()}
   signal?.addEventListener('abort',onAbort,{once:true})
   emptyDlg.addEventListener('close',()=>{signal?.removeEventListener('abort',onAbort)},{once:true})
@@ -5335,9 +5335,9 @@ function records(key:string,signal?:AbortSignal){
    const mySeq=++driversSeq
    const ctrl=new AbortController()
    driversCtrl=ctrl
-   let rawDrivers:unknown
+   let result
    try{
-    rawDrivers=await list('/admin/drivers',ctrl.signal)
+    result=await Promise.all([api('/admin/drivers','GET',undefined,ctrl.signal),lazyChunk(()=>import('./driver_catalog'))])
    }catch(e){
     if(signal?.aborted||ctrl.signal.aborted||mySeq!==driversSeq||!box.isConnected||document.querySelector('dialog[open]'))return
     throw e
@@ -5345,11 +5345,13 @@ function records(key:string,signal?:AbortSignal){
     if(driversCtrl===ctrl)driversCtrl=null
    }
    if(signal?.aborted||ctrl.signal.aborted||mySeq!==driversSeq||!box.isConnected||document.querySelector('dialog[open]'))return
+   const [payload,catalog]=result
+   const rawDrivers:unknown=payload?.items
    if(!Array.isArray(rawDrivers)||(rawDrivers as unknown[]).some(x=>!isPlainObj(x))){
     throw Error(t('存储驱动列表返回格式异常，请稍后重试。|Invalid storage drivers response. Please retry.|ストレージドライバー一覧の応答形式が不正です。再試行してください。'))
    }
-   const drivers=rawDrivers as Data[]
-   const d=modal(labels.driver,...drivers.map(facts))
+   const records=isPlainObj(payload.compatibility)?payload.compatibility:undefined
+   const d=modal(labels.driver,...catalog.driverCatalog(rawDrivers,records))
    const onAbort=()=>{if(d.open)d.close()}
    signal?.addEventListener('abort',onAbort,{once:true})
    d.addEventListener('close',()=>{signal?.removeEventListener('abort',onAbort)},{once:true})
