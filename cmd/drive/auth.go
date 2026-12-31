@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
@@ -10,6 +11,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/netip"
 	"net/url"
 	"os"
@@ -904,8 +906,36 @@ func setupMountID(fd int) uint64 {
 	return 0
 }
 
+// A blocked filesystem syscall cannot be interrupted by context cancellation.
+// Keep the only slot until the scan actually exits, even after the caller leaves.
+var setupMountSlot = make(chan struct{}, 1)
+
+func setupPoolMounts(parent context.Context) M {
+	unknown := M{"status": "unknown", "items": []string{}}
+	select {
+	case setupMountSlot <- struct{}{}:
+	default:
+		return unknown
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	result := make(chan M, 1)
+	go func() {
+		defer func() { <-setupMountSlot }()
+		result <- scanSetupPoolMounts(ctx)
+	}()
+	select {
+	case mounts := <-result:
+		if ctx.Err() == nil {
+			return mounts
+		}
+	case <-ctx.Done():
+	}
+	return unknown
+}
+
 // INS-06: report direct mounts only. This is neither a readiness check nor a pool probe.
-func setupPoolMounts() M {
+func scanSetupPoolMounts(ctx context.Context) M {
 	report := M{"status": "unknown", "items": []string{}}
 	root := strings.TrimRight(fallback(os.Getenv("POOL_MOUNT_ROOT"), "/pools"), "/")
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root {
@@ -919,11 +949,18 @@ func setupPoolMounts() M {
 			return report
 		}
 	}
+	if ctx.Err() != nil {
+		return report
+	}
 	fd, err := syscall.Open("/", pathDirFlags, 0)
 	if err != nil {
 		return report
 	}
 	for _, part := range strings.Split(root[1:], "/") {
+		if ctx.Err() != nil {
+			syscall.Close(fd)
+			return report
+		}
 		next, err := syscall.Openat(fd, part, pathDirFlags, 0)
 		syscall.Close(fd)
 		if err != nil {
@@ -936,7 +973,7 @@ func setupPoolMounts() M {
 	}
 	defer syscall.Close(fd)
 	parentID := setupMountID(fd)
-	if parentID == 0 {
+	if parentID == 0 || ctx.Err() != nil {
 		return report
 	}
 	listFD, err := syscall.Openat(fd, ".", syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
@@ -944,14 +981,19 @@ func setupPoolMounts() M {
 		return report
 	}
 	dir := os.NewFile(uintptr(listFD), "pool mounts")
-	names, err := dir.Readdirnames(-1)
-	dir.Close()
-	if err != nil {
-		return report
-	}
+	defer dir.Close()
 	items := []string{}
 	status := "ok"
-	for _, name := range names {
+	for ctx.Err() == nil {
+		names, err := dir.Readdirnames(1)
+		if err == io.EOF {
+			sort.Strings(items)
+			return M{"status": status, "items": items}
+		}
+		if err != nil || len(names) != 1 || ctx.Err() != nil {
+			return report
+		}
+		name := names[0]
 		child, err := syscall.Openat(fd, name, pathDirFlags, 0)
 		if err == syscall.ENOTDIR {
 			continue
@@ -972,8 +1014,7 @@ func setupPoolMounts() M {
 		}
 		items = append(items, name)
 	}
-	sort.Strings(items)
-	return M{"status": status, "items": items}
+	return report
 }
 
 func (c *request) setupEnvReport(tok string) M {
@@ -1228,7 +1269,7 @@ func (c *request) setupEnvReport(tok string) M {
 	if sentStatus != "pass" || rerr != nil || perr != nil || mountStatus == "mount_lost" {
 		storageState = "error"
 	}
-	return M{
+	report := M{
 		"ready":           ready,
 		"storage":         storageState,
 		"hardware":        hw,
@@ -1236,10 +1277,14 @@ func (c *request) setupEnvReport(tok string) M {
 		"backupReady":     backupReady,
 		"backupSameDisk":  backupSameDisk,
 		"defaultPool":     defaultPool,
-		"poolMounts":      setupPoolMounts(),
 		"checks":          checks,
 		"progress":        prog,
 	}
+	// Only the advisory listing runs after COMMIT releases the global write lock.
+	c.onCommit = append(c.onCommit, func() {
+		report["poolMounts"] = setupPoolMounts(c.r.Context())
+	})
+	return report
 }
 var allowedReturnTopRoutes = map[string]bool{
 	"files": true, "recent": true, "favorites": true, "shared": true,
