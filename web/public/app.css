@@ -358,7 +358,7 @@ body:has(.player) .tasks{bottom:calc(96px + env(safe-area-inset-bottom));max-hei
 .playerState.playing{border-color:var(--primary);background:var(--selected);color:var(--primary)}
 .playerState.warn{border-color:var(--danger);background:var(--surface-sunken);color:var(--danger)}
 .playerCtrls{flex:0 0 auto;flex-wrap:nowrap;gap:4px;margin-left:auto}
-.playerCover{flex:none;width:40px;height:40px;border-radius:var(--r-ctl);border:var(--line);background:var(--surface-sunken);color:var(--ft-audio);display:inline-flex;align-items:center;justify-content:center;overflow:hidden;font-size:18px;line-height:1}
+.playerCover{flex:0 0 48px;height:48px;padding:0;border-radius:var(--r-ctl);border:var(--line);background:var(--surface-sunken);color:var(--ft-audio);display:inline-flex;align-items:center;justify-content:center;overflow:hidden;font-size:18px;line-height:1}
 .playerCoverImg{width:100%;height:100%;object-fit:cover;display:block}
 .playerMeta{flex:1 1 100px;min-width:0;display:flex;flex-direction:column;gap:1px}
 .playerTitle{flex:1;display:block;min-width:0;font-weight:500;line-height:1.3}

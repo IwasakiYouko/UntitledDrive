@@ -2408,8 +2408,9 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        bar.remove()
        if(hadFocus)restoreExitFocus()
       },'icon miniClose','关闭播放器|Close player|プレーヤーを閉じる')
-      const expandBtn=btn('↗',()=>{
-       if(mediaCleaned)return
+      const expandLabel='展开播放器|Expand player|プレーヤーを拡大'
+      const expandMini=():void=>{
+       if(mediaCleaned||!isMinimized||miniBar!==bar||!bar.isConnected||d.open)return
        closeDialogQuietly(openQueueDlg)
        stepping=false
        isMinimized=false
@@ -2434,7 +2435,8 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        })
        const closeDlgBtn=d.querySelector<HTMLButtonElement>('.row:first-child button')
        ;(closeDlgBtn||player).focus({preventScroll:true})
-      },'icon','展开播放器|Expand player|プレーヤーを拡大')
+      }
+      const expandBtn=btn('↗',expandMini,'icon',expandLabel)
       const queueMini=btn('☰',openQueue,'icon','播放列表|Queue|再生リスト')
       const prevMini=btn('‹',()=>void stepSong(-1,true,false),'icon','上一首|Previous track|前の曲')
       const nextMini=btn('›',()=>void stepSong(1,true,false),'icon','下一首|Next track|次の曲')
@@ -2445,7 +2447,9 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
       const coverImg=h('img','playerCoverImg')
       coverImg.alt=''
       coverImg.hidden=true
-      const coverBox=h('span','playerCover',coverGlyph,coverImg)
+      coverImg.draggable=false
+      const coverBox=btn('',expandMini,'playerCover',expandLabel)
+      coverBox.append(coverGlyph,coverImg)
       const stateEl=h('span','playerState')
       const titleEl=h('span','ellipsis playerTitle',cur.name)
       const subEl=h('small','ellipsis playerSub')
