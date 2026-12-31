@@ -3607,7 +3607,7 @@ func TestRemoteStagingNetworkRecovery(t *testing.T) {
 	var curlOutput string
 	var curlExit int
 	var stored []byte
-	var writes, calls int
+	var writes, calls, fetchCalls int
 	remoteExec = func(got profile, op, name string, src *os.File, dst io.Writer) (string, int) {
 		calls++
 		if got != p {
@@ -3616,6 +3616,10 @@ func TestRemoteStagingNetworkRecovery(t *testing.T) {
 		if op == "GET" && name == "drive-"+pid {
 			_, _ = io.WriteString(dst, marker)
 			return "200", 0
+		}
+		if op == "GET" && name == "fetch-key" {
+			fetchCalls++
+			return "000\nRecv failure: Connection reset by peer", 56
 		}
 		if name != key {
 			t.Fatalf("unexpected object for %s", op)
@@ -3743,8 +3747,22 @@ func TestRemoteStagingNetworkRecovery(t *testing.T) {
 	if d.push() != nil || state().s("status") != "failed" {
 		t.Fatal("permanent HTTP error did not stop")
 	}
+	advance(110)
+	after501 := calls
+	if d.push() != nil || calls != after501 || state().n("attempts") != attempts+1 || state().s("status") != "failed" {
+		t.Fatal("scheduler reclaimed a permanent failure after its deadline")
+	}
 	d.rows("rollback")
 	curlOutput, curlExit = "", 0
+
+	// A GET of another object on the same endpoint fails once. The original
+	// staged object must still be claimable by the next worker.
+	d.rows("insert into blobs values('fetch-blob',$1,$2,$3)", pid, size, digest(string(data)))
+	d.rows("update transfers set status='done',remote_name='fetch-key' where pool=$1 and object='fetch-blob'", pid)
+	pr, caught := catchProblem(func() { d.fetch(pid, "fetch-blob") })
+	if !caught || pr.status != 503 || pr.code != "remote" || fetchCalls != 1 || d.one("select from remote_health where endpoint=$1 and halted", p.identity()) != nil {
+		t.Fatal("fetch reset retried, masked the error or halted the shared endpoint")
+	}
 	tick() // remote stored the object but the PUT response timed out
 	if writes != 1 || state().s("status") != "queued" {
 		t.Fatal("lost response was not retained for verification")

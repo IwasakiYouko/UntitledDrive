@@ -236,7 +236,7 @@ func (p profile) transferStatus(op, key string, src *os.File, dst io.Writer, sta
 		}
 		return "200", 0
 	}
-	return p.guardCheck(staging && p.supportsStagingRecovery(), func() (string, int) {
+	return p.guardCheck(op, staging, func() (string, int) {
 		return remoteExec(p, op, key, src, dst)
 	})
 }
@@ -432,8 +432,7 @@ func (d *db) fetch(pool, obj string) {
 	syncPool(pool)
 }
 
-// Only the staging worker distinguishes interrupted transport from a remote
-// rejection. guardCheck has already handled authorization and certificate stops.
+// Only the staging worker requeues interruptions. The guard handles credential stops.
 type stagingInterrupted struct{}
 
 func (p profile) stagingRequest(op, key string, src *os.File, dst io.Writer) bool {
@@ -584,7 +583,7 @@ func (d *db) discardRemote(pool, obj string) {
 
 // Exit 35 also covers TLS negotiation and certificate failures. Accept only
 // specific C-locale socket diagnostics, never a generic SSL error or alert.
-func stagingDisconnect(status string, code int, detail string) bool {
+func transportDisconnect(status string, code int, detail string) bool {
 	if status != "" && status != "000" && (len(status) != 3 || status[0] != '2') {
 		return false
 	}
@@ -605,7 +604,7 @@ func stagingDisconnect(status string, code int, detail string) bool {
 
 // A separate connection records a refusal even when the caller rolls back.
 // One advisory lock serializes authentication to the same endpoint.
-func (p profile) guardCheck(staging bool, run func() (string, int)) (string, int) {
+func (p profile) guardCheck(op string, staging bool, run func() (string, int)) (string, int) {
 	key := p.identity()
 	d := connect()
 	defer d.close()
@@ -617,9 +616,13 @@ func (p profile) guardCheck(staging bool, run func() (string, int)) (string, int
 	var detail string
 	if p.supportsStagingRecovery() {
 		status, detail, _ = strings.Cut(status, "\n")
-	}
-	if staging && stagingDisconnect(status, code, detail) {
-		panic(stagingInterrupted{})
+		if (staging || op == "GET") && transportDisconnect(status, code, detail) {
+			if staging {
+				panic(stagingInterrupted{})
+			}
+			// Fail this GET once without pausing unrelated work on the endpoint.
+			return status, code
+		}
 	}
 	reason := ""
 	switch {
