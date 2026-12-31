@@ -2339,23 +2339,42 @@ function userIdentityBar(u:Data,extraCls='userModalContext'){
   h('span','stateTag unknown poolTag',statusName(String(u.role||'user')))
  )
 }
-function linkSourceLabel(src?:string){
+function linkSourceLabel(src:unknown){
  if(src==='user')return t('单用户例外|Per-user exception|個別例外')
  if(src==='role')return t('角色例外|Role exception|権限別例外')
- return t('全站规则|Site default|サイト既定')
+ if(src==='site')return t('全站规则|Site default|サイト既定')
+ return t('来源未知|Unknown source|適用元不明')
 }
-function formatEffectiveLinkPolicySummary(eff?:Data){
- if(!eff||typeof eff!=='object')return ''
- const canCreate=eff.allowCreate!==false
- const createText=canCreate
-  ?t('允许新建链接|New links allowed|新規リンク可')
-  :t('禁止新建链接|New links disabled|新規リンク不可')
- const maxD=Number(eff.maxDays||90)
- const perm=eff.allowPermanent===true
-  ?t('允许永久|Permanent allowed|無期限可')
-  :t('禁止永久|No permanent|無期限不可')
- const srcs=(eff.sources&&typeof eff.sources==='object'?eff.sources:{}) as Data
- return `${t('生效分享策略|Effective share policy|共有ポリシー')}：${createText}（${linkSourceLabel(srcs.allowCreate)}）· ${t('最长|max|最大')} ${maxD} ${t('天|d|日')}（${linkSourceLabel(srcs.maxDays)}）· ${perm}（${linkSourceLabel(srcs.allowPermanent)}）`
+function linkPolicyDays(value:unknown){
+ return finiteNonNeg(value)&&value>0?`${value.toLocaleString(lang())} ${t('天|d|日')}`:t(unknownCap)
+}
+function linkPolicyRules(policy:Data,personal=false){
+ const parts:string[]=[]
+ const sources=isPlainObj(policy.sources)?policy.sources:null
+ const addRule=(key:string,text:string)=>{
+  if(personal){
+   if(policy[key]!=null)parts.push(text)
+  }else parts.push(`${text}（${linkSourceLabel(sources?.[key])}）`)
+ }
+ addRule('allowCreate',policy.allowCreate===true?t('允许新建链接|New links allowed|新規リンク可')
+  :policy.allowCreate===false?t('禁止新建链接|New links disabled|新規リンク不可'):t('新建链接权限未知|Link creation permission unknown|リンク作成の可否は不明'))
+ addRule('maxDays',t('最长|max|最大')+' '+linkPolicyDays(policy.maxDays))
+ addRule('allowPermanent',policy.allowPermanent===true?t('允许永久|Permanent allowed|無期限可')
+  :policy.allowPermanent===false?t('禁止永久|No permanent|無期限不可'):t('永久链接权限未知|Permanent link permission unknown|無期限リンクの可否は不明'))
+ return parts.join(' · ')
+}
+function formatEffectiveLinkPolicySummary(eff:Data){
+ return t('生效分享策略|Effective share policy|適用中の共有ルール')+'：'+linkPolicyRules(eff)
+}
+function userLinkPolicyDetails(eff:Data|null,override:unknown){
+ const personal=isPlainObj(override)?linkPolicyRules(override,true):''
+ const inherited=isPlainObj(override)&&Object.keys(override).length===0&&eff?.userException!==true
+ const reminder=eff?.remindDays===0?t('关闭|Off|無効'):linkPolicyDays(eff?.remindDays)
+ return h('div','stack',
+  eff&&h('p','muted wrap',t('默认有效期|Default lifetime|既定の有効期間')+'：'+linkPolicyDays(eff.defaultDays)+' · '+t('到期前提醒|Reminder before expiry|期限前の通知')+'：'+reminder),
+  eff?.roleException===true&&eff.userException===true&&hint('此角色也设有例外。个人设置优先，实际生效规则见上方。|Role exceptions are also configured. Personal overrides take priority. See the effective rules above.|権限別の例外も設定されています。個別設定が優先されます。適用中のルールは上記をご確認ください。'),
+  h('p','wrap',t('个人分享设置|Personal sharing overrides|共有の個別設定')+'：'+(personal||(inherited?t('未单独设置，沿用上级规则|No overrides, inherited rules apply|個別設定なし（上位のルールを継承）'):t(unknownCap))))
+ )
 }
 const poolRuleNewOnlyText='只影响新上传的文件，已有文件需要另建迁移任务。|Applies to new uploads only. Create a move task for existing files.|これからアップロードするファイルにだけ適用されます。既存のファイルは、移動タスクを作成してください。'
 const poolGroupHintText='用户组只用于存储分配，不会带来共享权限。|Groups only decide where files are stored. They don’t grant sharing access.|ユーザーグループは保存先の割り当てだけに使います。共有の権限は付きません。'
@@ -3694,8 +3713,8 @@ function usersPanel(signal?:AbortSignal){
    const lastLoginStr=r.lastLoginAt?`${t(labels.lastLoginAt)} ${date(String(r.lastLoginAt))}`:`${t(labels.lastLoginAt)} ${t('暂无|None|なし')}`
    const quotaSummary=hint(`${t(labels.used)} ${size(usedBytes)} / ${t(labels.quota)} ${size(quotaBytes)}${pctStr} · ${lastLoginStr}${r.email?' · '+String(r.email):''}${st==='pending_delete'&&r.deleteAfter?' · '+t(labels.deleteAfter)+' '+date(String(r.deleteAfter)):''}`)
    quotaSummary.classList.add('wrap')
-   const effLp=(r.effectiveLinkPolicy&&typeof r.effectiveLinkPolicy==='object'?r.effectiveLinkPolicy:null) as Data|null
-   const lpSummary=effLp?hint(formatEffectiveLinkPolicySummary(effLp)):null
+   const effLp=isPlainObj(r.effectiveLinkPolicy)?r.effectiveLinkPolicy:null
+   const lpSummary=h('p','muted wrap',effLp?formatEffectiveLinkPolicySummary(effLp):t('无法确认生效分享策略|Effective share policy unavailable|適用中の共有ルールを確認できません'))
    const userPoolRule=(r.poolRule&&typeof r.poolRule==='object'?r.poolRule:null) as Data|null
    const groupBadge=r.groupName?h('span','stateTag unknown poolTag',`${t('组|Group|グループ')}：${String(r.groupName)}`):null
    const poolRuleSummary=userPoolRule?h('p','muted wrap',formatPoolRuleSummary(userPoolRule,String(r.groupName||''))):null
@@ -3713,6 +3732,7 @@ function usersPanel(signal?:AbortSignal){
    const detailObj:Data={...r,acceptedTermsVersion:typeof r.acceptedTermsVersion==='number'?r.acceptedTermsVersion:t('未记录（历史或管理员创建账号）|Not recorded (legacy or admin-created)|未記録（既存または管理者作成）')}
    delete detailObj.poolRule;delete detailObj.poolUsage;delete detailObj.groupId;delete detailObj.groupName;delete detailObj.poolId
    delete detailObj.verified;delete detailObj.totp
+   delete detailObj.effectiveLinkPolicy;delete detailObj.linkPolicyOverride
    const detailHead=userIdentityBar(r,'userDetailsHead')
    const accountEmail=typeof r.email==='string'?r.email.trim():null
    const emailState=accountEmail===''?t('未设置邮箱|No email address|メールアドレス未設定')
@@ -3849,7 +3869,7 @@ function usersPanel(signal?:AbortSignal){
      sessionsList
     )
    }
-   more.append(summary,detailHead,storageInfoBox,extraBox,...(sessionsBox?[sessionsBox]:[]),facts(detailObj))
+   more.append(summary,detailHead,userLinkPolicyDetails(effLp,r.linkPolicyOverride),storageInfoBox,extraBox,...(sessionsBox?[sessionsBox]:[]),facts(detailObj))
    const headRow=h('div','row userCardHead',userAvatar(r,'userAvatar'),h('strong','wrap',uname),statusTag,roleTag,twoStepTag(),groupBadge,lpBlockedTag,lpExTag,batchTag,curTag)
    const cardEl=card(
     headRow,
