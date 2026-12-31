@@ -22,8 +22,8 @@ function restoreDialogOpener(opener?:HTMLElement|null){
   opener.focus({preventScroll:true})
  }
 }
-export function reauth(opener?:HTMLElement|null){
- if(activeReauth?.open)return
+export function reauth(opener?:HTMLElement|null,signal?:AbortSignal){
+ if(signal?.aborted||activeReauth?.open)return
  const noPwd=state.user?.hasPassword===false
  if(noPwd&&!state.user?.totp){
   const d=modal(reauthLabel,
@@ -34,22 +34,26 @@ export function reauth(opener?:HTMLElement|null){
   d.addEventListener('close',()=>{if(activeReauth===d)activeReauth=null;if(opener)restoreDialogOpener(opener)},{once:true})
   return
  }
- let closed=false
- const uid=state.user?.id||''
+ let closed=false,confirmed=false
+ const actor=state.user,uid=actor?.id||''
  const d=modal(reauthLabel,topErrorForm(reauthLabel,async v=>{
   await post('/reauth',v)
+  if(signal&&(!d.open||signal.aborted||state.user!==actor)){d.close();return}
   if(state.user&&state.user.id===uid){
    try{
     const fresh=await api<User>('/me')
+    if(signal&&(signal.aborted||!d.open||state.user!==actor||fresh.id!==uid||fresh.role!==actor?.role)){d.close();return}
     if(state.user&&fresh.id===uid){
      Object.assign(state.user,fresh)
      if(typeof fresh.unreadNotifications==='number')notifyUnreadChanged(uid,fresh.unreadNotifications)
     }
-   }catch{
+   }catch(e){
+    if(signal)throw e
     if(state.user&&state.user.id===uid)state.user.recentAuth=true
    }
   }
-  if(closed||!state.user||state.user.id!==uid)return
+  if(closed||!d.open||signal?.aborted||!state.user||state.user.id!==uid)return
+  confirmed=true
   d.close()
   window.dispatchEvent(new CustomEvent('reauthdone'))
   toast(t('身份验证已通过（10 分钟内有效），可继续当前操作。|Identity verified (valid for 10 minutes). You can continue your action.|本人確認が完了しました（10分間有効）。操作を続行してください。'))
@@ -57,6 +61,16 @@ export function reauth(opener?:HTMLElement|null){
  activeReauth=d
  if(opener)d.dataset.customFocus='1'
  d.addEventListener('close',()=>{closed=true;if(activeReauth===d)activeReauth=null;if(opener)restoreDialogOpener(opener)},{once:true})
+ if(!signal)return
+ // Only the dialog opened by this caller can complete its pending action.
+ return new Promise<boolean>(resolve=>{
+  const cancel=()=>d.close()
+  signal.addEventListener('abort',cancel,{once:true})
+  d.addEventListener('close',()=>{
+   signal.removeEventListener('abort',cancel)
+   resolve(confirmed&&!signal.aborted)
+  },{once:true})
+ })
 }
 function showRecoveryCodesModal(codes:string[],mode:'enable'|'regenerate',onDone:()=>void){
  const modalCtrl=new AbortController()

@@ -76,7 +76,7 @@ export class ApiError extends Error {
     if(raMs!==undefined&&raMs>0)this.retryAfterUntil=Date.now()+raMs
   }
 }
-export async function response(path:string,method='GET',body?:unknown,headers:Record<string,string>={},signal?:AbortSignal){
+export async function response(path:string,method='GET',body?:unknown,headers:Record<string,string>={},signal?:AbortSignal,reauth:'prompt'|'caller'='prompt'){
   const binary=body instanceof Blob || body instanceof FormData
   const reqHeaders:Record<string,string>={...headers}
   if(body!==undefined&&!binary) reqHeaders['Content-Type']='application/json'
@@ -89,13 +89,13 @@ export async function response(path:string,method='GET',body?:unknown,headers:Re
     if(r.status===401 && !/^\/(login|me$|setup|reauth|public|register|email|reset)/.test(path)){
       window.dispatchEvent(new CustomEvent('expired',{detail:{code:data.code,idleMinutes:typeof data.idleMinutes==='number'?data.idleMinutes:undefined}}))
     }
-    if(data.code==='reauth')window.dispatchEvent(new Event('reauth'))
+    if(data.code==='reauth'&&reauth==='prompt')window.dispatchEvent(new Event('reauth'))
     throw new ApiError(r.status,data,r.headers.get('Retry-After'))
   }
   return r
 }
-export async function api<T=Data>(path:string,method='GET',body?:unknown,signal?:AbortSignal,headers:Record<string,string>={}):Promise<T>{
-  const r=await response(path,method,body,headers,signal)
+export async function api<T=Data>(path:string,method='GET',body?:unknown,signal?:AbortSignal,headers:Record<string,string>={},reauth:'prompt'|'caller'='prompt'):Promise<T>{
+  const r=await response(path,method,body,headers,signal,reauth)
   return r.status===204?{} as T:r.json()
 }
 export function idempotencyKey():string{

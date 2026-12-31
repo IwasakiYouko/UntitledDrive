@@ -2941,9 +2941,11 @@ function openPoolRulesModal(signal?:AbortSignal,onChanged?:()=>unknown){
  d.append(row(btn(closeText,()=>d?.close(),'end outline')))
  return d
 }
-function openIssueResetLinkModal(r:Data,item:string,onDone:()=>unknown,signal?:AbortSignal){
- if(signal?.aborted)return
- const targetUid=String(r.id||'')
+function openIssueResetLinkModal(r:Data,item:string,onDone:()=>unknown,signal?:AbortSignal,source?:HTMLElement){
+ if(signal?.aborted||!state.user)return
+ const {id:actorId,role}=state.user,route=location.hash,targetUid=String(r.id||'')
+ const sameTarget=()=>!signal?.aborted&&location.hash===route&&state.user?.id===actorId&&state.user.role===role
+  &&activeAdminUserId===targetUid&&String(r.id)===targetUid
  if(r.hasPassword===false&&!String(r.email||'').trim()){
   let warnDlg:HTMLDialogElement|null=null
   warnDlg=modal('无法签发重置链接|Cannot issue reset link|リセットリンクを発行できません',
@@ -2965,6 +2967,7 @@ function openIssueResetLinkModal(r:Data,item:string,onDone:()=>unknown,signal?:A
  const sendEmailEl=canEmail?input('sendEmail','checkbox',false):null
  const unbindHost=div()
  let unbindSel:HTMLSelectElement|null=null
+ let expiredActor:typeof state.user|undefined
  let d:HTMLDialogElement|null=null
  d=modal('签发密码重置链接|Issue password reset link|パスワードリセットリンクを発行',
   userIdentityBar(r),
@@ -2976,23 +2979,61 @@ function openIssueResetLinkModal(r:Data,item:string,onDone:()=>unknown,signal?:A
    const payload:Data={reason}
    if(sendEmailEl?.checked)payload.sendEmail=true
    if(unbindSel?.value)payload.unbindProvider=unbindSel.value
-   const res=await post(item+'/reset',payload) as Data
-   d?.close()
-   await onDone()
+   // A fresh click may follow an in-place sign-in. A continuation belongs to this login only.
+   const actor=state.user
+   const current=()=>sameTarget()&&state.user===actor&&actor!==expiredActor&&d?.open&&d.isConnected&&!dlgCtrl.signal.aborted
+   const checkForm=()=>{
+    if(!current()||(source&&!source.isConnected)){
+     throw Error(t('登录状态或用户列表已变化，请关闭此窗口，核对用户后重新打开签发窗口。|Your sign-in or the user list changed. Close this dialog, check the user, and reopen the reset link form.|ログイン状態またはユーザー一覧が変わりました。この画面を閉じ、対象ユーザーを確認して発行画面を開き直してください。'))
+    }
+    if(reasonEl.value.trim()!==reason||!!sendEmailEl?.checked!==!!payload.sendEmail||(unbindSel?.value||'')!==(payload.unbindProvider||'')){
+     throw Error(t('签发选项已变化，请核对后再次点击签发。|The options changed. Review them and click Issue reset link again.|発行内容が変わりました。確認してもう一度発行してください。'))
+    }
+   }
+   checkForm()
+   const issue=()=>api(item+'/reset','POST',payload,dlgCtrl.signal,{},'caller')
+   let res:Data
+   try{res=await issue()}catch(e){
+    // Only this explicit pre-operation refusal permits one continuation.
+    if(!(e instanceof ApiError)||e.status!==403||e.code!=='reauth')throw e
+    checkForm()
+    const {reauth}=await lazyChunk(()=>import('./personal'))
+    checkForm()
+    const verified=await reauth(null,dlgCtrl.signal)
+    checkForm()
+    if(!verified)throw Error(t('未完成身份验证。请核对签发信息后再次点击签发。|Verification was not completed. Review the details and click Issue reset link again.|本人確認が完了していません。内容を確認してもう一度発行してください。'))
+    res=await issue()
+   }
+   if(!d?.open||!d.isConnected||!sameTarget()||dlgCtrl.signal.aborted)return
+   if(state.user!==actor||actor===expiredActor){
+    throw Error(t('重置链接已签发，但登录状态已变化，无法显示链接。请先核实交付情况，避免重复签发。|The reset link was issued, but your sign-in changed. The link cannot be shown. Check delivery before issuing another link.|ログイン状態が変わったため、発行済みのリセットリンクを表示できません。再発行の前に受け渡し状況を確認してください。'))
+   }
+   d.close()
+   if(!sameTarget()||state.user!==actor)return
    if(res?.url){
+    const resultCtrl=new AbortController()
     const linkURL=localURL(res.url)
-    let out:HTMLDialogElement|null=null
-    const copyResetBtn:HTMLButtonElement=btn('复制|Copy|コピー',()=>copyStrict(linkURL,'已复制重置链接|Reset link copied|リセットリンクをコピーしました',false,()=>{if(out?.open&&copyResetBtn.isConnected)copyResetBtn.focus({preventScroll:true})}),'primary')
-    out=modal('密码重置链接已签发|Password reset link issued|パスワードリセットリンクを発行しました',
+    const copyResetBtn:HTMLButtonElement=btn('复制|Copy|コピー',()=>copyStrict(linkURL,'已复制重置链接|Reset link copied|リセットリンクをコピーしました',false,()=>{if(out.open&&copyResetBtn.isConnected)copyResetBtn.focus({preventScroll:true})},
+     {signal:resultCtrl.signal,isActive:()=>out.open&&sameTarget()&&state.user===actor}),'primary')
+    const out:HTMLDialogElement=modal('密码重置链接已签发|Password reset link issued|パスワードリセットリンクを発行しました',
      userIdentityBar(r),
      hint(res.emailed
       ?'该链接已同步发送至用户已验证邮箱，15 分钟内一次性有效；您也可以复制下方链接备用。|This link was sent to the user’s verified email and is valid once for 15 minutes. You can also copy it below.|このリンクは確認済みメールへ送信されました（15分間・1回限り有効）。下からコピーもできます。'
       :'该链接 15 分钟内一次性有效，请通过安全渠道交付给用户。|This link is valid once for 15 minutes. Deliver it to the user via a trusted channel.|このリンクは15分間・1回限り有効です。安全な経路でユーザーにお渡しください。'),
      res.unboundProvider?h('p','envNotice wrap',`${t('已同时解绑第三方身份|Also unlinked third-party identity|同時に解除した外部連携')}：${String(res.unboundProvider)}`):null,
      h('code','wrap qrUrlText',linkURL),
-     row(copyResetBtn,btn(closeText,()=>out?.close(),'outline'))
+     row(copyResetBtn,btn(closeText,()=>out.close(),'outline'))
     )
+    // Keep the one-time result independent of list refresh and full-page redraw.
+    const dismiss=()=>{resultCtrl.abort();out.close()}
+    const untilClosed={once:true,signal:resultCtrl.signal}
+    signal?.addEventListener('abort',dismiss,untilClosed)
+    for(const event of ['expired','accountchanged','pagehide'])window.addEventListener(event,dismiss,untilClosed)
+    await new Promise<void>(resolve=>out.addEventListener('close',()=>resolve(),{once:true}))
+    if(resultCtrl.signal.aborted)return
+    resultCtrl.abort()
    }
+   if(sameTarget()&&state.user===actor)await onDone()
   },
    field('签发原因（必填，≤200 字）|Reason (required, ≤200 chars)|発行理由（必須・200文字以内）',reasonEl,true),
    sendEmailEl&&field('同时发送到用户已验证邮箱|Also send to user’s verified email|確認済みメールへも送信',sendEmailEl),
@@ -3002,6 +3043,8 @@ function openIssueResetLinkModal(r:Data,item:string,onDone:()=>unknown,signal?:A
  const dlgCtrl=new AbortController()
  const onParentAbort=()=>{dlgCtrl.abort();if(d?.open)d.close()}
  signal?.addEventListener('abort',onParentAbort,{once:true})
+ window.addEventListener('expired',()=>{expiredActor=state.user},{signal:dlgCtrl.signal})
+ window.addEventListener('pagehide',onParentAbort,{once:true,signal:dlgCtrl.signal})
  d.addEventListener('close',()=>{signal?.removeEventListener('abort',onParentAbort);dlgCtrl.abort()},{once:true})
  void api(item,'GET',undefined,dlgCtrl.signal).then(detail=>{
   if(dlgCtrl.signal.aborted||signal?.aborted||!d?.open||!unbindHost.isConnected)return
@@ -3613,7 +3656,7 @@ function usersPanel(signal?:AbortSignal){
      openIssueResetLinkModal(r,item,async()=>{
       scheduleRestoreFocus(uid,'reset')
       await fetchPage(false)
-     },signal)
+     },signal,resetLinkBtn)
     }
     const resetLinkBtn=btn('密码重置链接|Reset link|リセットリンク',issueResetLink)
     resetLinkBtn.dataset.userAction='reset'
@@ -5388,7 +5431,7 @@ function records(key:string,signal?:AbortSignal){
  if(key==='users'&&state.user!.id!==r.id&&(root()||r.role==='user')){
  bar.append(btn(edit,()=>{markCurrentUser(uid);editUser(r,undefined,signal)},'outline'),command('解锁|Unlock|ロック解除','unlock'),command('下线|Sign out|ログアウト','revoke'),btn('密码重置链接|Reset link|リセットリンク',()=>{
   markCurrentUser(uid)
-  openIssueResetLinkModal(r,item,()=>refresh())
+  openIssueResetLinkModal(r,item,()=>refresh(),signal)
  }))
  if(r.hasAvatar)bar.append(command('清除头像|Clear avatar|アバターを削除','avatar',()=>del(item+'/avatar')))
  if(root()&&r.totp)bar.append(command('清除二次验证|Reset 2FA|二段階認証を解除','clear-totp'))
