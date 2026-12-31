@@ -1563,6 +1563,8 @@ function loadAfterMount(el:HTMLElement,fn:()=>Promise<Child[]>,signal?:AbortSign
  })
 }
 
+const siteLocaleOptions={'zh-CN':'简体中文',en:'English',ja:'日本語'}
+const siteThemeOptions={system:'自动|Auto|自動',light:'浅色|Light|ライト',dark:'深色|Dark|ダーク',black:'纯黑|Black|黒'}
 function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  const box=div()
  const path='/admin/settings/'+key
@@ -1589,8 +1591,10 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  const authSmtpEnabled=key==='auth'?res.smtpEnabled!==false:true
  const topNotices:Child[]=[]
  if(key==='site'&&!root()){
-  const roLocale=String(values.locale||'zh-CN')
-  const roTheme=String(values.theme||'system')
+  const optionLabel=(options:Record<string,string>,value:unknown)=>
+   t(typeof value==='string'&&Object.hasOwn(options,value)?options[value]:unknownCap)
+  const roLocale=optionLabel(siteLocaleOptions,values.locale||'zh-CN')
+  const roTheme=optionLabel(siteThemeOptions,values.theme||'system')
   topNotices.push(h('div','siteReadOnlyBox stack',
    h('strong','',t('普通管理员权限范围说明|Ordinary admin editing scope|一般管理者の編集範囲')),
    hint('您可编辑、预览并保存本页站点名称、看板娘显示、登录页欢迎语、网站公告、页脚版权信息、登录背景与站点配色；全站备用语言、默认主题、站点标志文件上传、运营者与站点页面发布及反代配置仅超级管理员可修改，本表单不会提交或覆盖这些受保护字段。|You can edit, preview, and save site name, mascot toggle, welcome text, announcement, footer copyright, login background, and site color. Fallback language, default theme, site logo uploads, operator/page publishing, and proxy settings are super-admin only and are never submitted or overwritten here.|サイト名・マスコット表示・歓迎文・お知らせ・著作権・ログイン背景・サイト配色を編集できます。代替言語・既定テーマ・サイトロゴ・運営者／ページ公開は最高管理者専用で、このフォームから上書きされることはありません。'),
@@ -1797,7 +1801,7 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
  if(typeof v==='object'||['announcement','announcementEnabled','announcementLevel','announcementScope','announcementStart','announcementEnd','copyright','welcome','primary','background','defaultQuota','cacheBytes','thumbnailCacheBytes','officeCacheBytes','hlsCacheBytes','tmpCacheBytes','officeMaxBytes','bundleMaxBytes','bytesPerSecond','monthlyBytes','monthlyAction','refererWhitelist','emailDomains'].includes(k))continue
  if(siteEditableSet&&!siteEditableSet.has(k))continue
  const type=typeof v==='boolean'?'checkbox':typeof v==='number'?'number':'text'
- const el=k==='mode'?select(k,{local:'内置计算验证|Local verification|内蔵認証'}):k==='locale'?select(k,{'zh-CN':'简体中文',en:'English',ja:'日本語'},String(v)):k==='theme'?select(k,{system:'自动|Auto|自動',light:'浅色|Light|ライト',dark:'深色|Dark|ダーク',black:'纯黑|Black|黒'},String(v)):input(k,type,v)
+ const el=k==='mode'?select(k,{local:'内置计算验证|Local verification|内蔵認証'}):k==='locale'?select(k,siteLocaleOptions,String(v)):k==='theme'?select(k,siteThemeOptions,String(v)):input(k,type,v)
  if(key==='providers'&&k==='enabled'&&el instanceof HTMLInputElement)providersToggleEl=el
  if(key==='site'&&k==='siteName'&&el instanceof HTMLInputElement){siteNameEl=el}
  if(key==='site'&&k==='mascot'&&el instanceof HTMLInputElement)mascotEl=el
