@@ -6,7 +6,7 @@ import {
   copyStrict, trackIme, facts, date, size, pages, labels, statusName, closeText, save, remove, back, empty,
   retry, done, refresh, userAvatar, adminPages, normalizeLangCode, syncTheme, colors,
   saveProxyWarn, readProxyWarn, clearProxyWarn, hasSetupOutcomeHint, registerUnsavedGuard, syncUnsavedBeforeUnload, confirmLeaveIfUnsaved,
-  validateDisplayNameInput, lazyChunk, lazyMount, type PageLang, type Child, type Action
+  validateDisplayNameInput, lazyChunk, lazyMount, statusStateCard, type PageLang, type Child, type Action
 } from './ui'
 
 import {backupDirHint,backupSameDiskNotice,backupSeparationUnknownNotice,backupSeparateFsNotice} from './backup_notices'
@@ -6849,7 +6849,12 @@ export function admin(key:string,signal?:AbortSignal){
  if(pendingSectionFocus&&pendingSectionFocus!==key)pendingSectionFocus=null
  const main=div()
  if(key==='access'&&!root())return lazyMount(async ()=>(await lazyChunk(()=>import('./access'))).accessOverview(signal),signal)
- if(!root()&&!['dashboard','users','invites','links','media','site','audit','jobs','pages'].includes(key))return hint('需要超级管理员权限|Super admin required|最高管理者権限が必要です')
+ if(!root()&&!['dashboard','users','invites','links','media','site','audit','jobs','pages'].includes(key))return statusStateCard({
+  kind:'403',
+  detail:t('403 · 你的角色不能访问这个页面。|403 · Your role does not allow access to this page.|403 · 現在のロールではこのページにアクセスできません。'),
+  homeLabel:'回到仪表盘|Back to dashboard|ダッシュボードに戻る',
+  onHome:()=>go('admin/dashboard')
+ })
  let refreshView:()=>unknown=state.refresh
  const topRefreshBtn=btn('刷新|Refresh|更新',()=>{if(refreshView===state.refresh&&!confirmLeaveIfUnsaved())return;return refreshView()})
  main.append(row(topRefreshBtn,btn('重新验证|Verify identity|再認証',()=>{void lazyChunk(()=>import('./personal')).then(m=>m.reauth()).catch(fail)})))
