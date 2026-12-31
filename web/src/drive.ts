@@ -20,17 +20,18 @@ const SILENT_REFRESH_FILTER_MAX_PAGES=10
 const BATCH_SELECT_MAX=1000
 const FOLDER_FILTER_MAX_BYTES=255
 let previewOpenSeq=0
-const openPreview=(x:Entry,all:Entry[],onExit?:(lastEntry:Entry)=>void,playlist?:AudioPlaylistLoader,opts?:{signal?:AbortSignal;opener?:HTMLElement|null;isStillValid?:()=>boolean;reuseExistingQuery?:boolean},fromRetry=false)=>{
+const openPreview=(x:Entry,all:Entry[],onExit?:(lastEntry:Entry)=>void,playlist?:AudioPlaylistLoader,opts?:{signal?:AbortSignal;opener?:HTMLElement|null;isStillValid?:()=>boolean;reuseExistingQuery?:boolean;hasKeyFocus?:()=>boolean},fromRetry=false)=>{
  const seq=++previewOpenSeq
  const snapAll=all.slice()
  const canOpen=()=>seq===previewOpenSeq&&!opts?.signal?.aborted&&(!opts?.isStillValid||opts.isStillValid())
+ const stillFocused=()=>fromRetry||!opts?.hasKeyFocus||opts.hasKeyFocus()
  document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
  void lazyChunk(()=>import('./media')).then(m=>{
-  if(!canOpen())return
+  if(!canOpen()||!stillFocused())return
   const nav:(Parameters<typeof m.preview>[6])=(onExit||playlist||opts?.opener!==undefined||opts?.reuseExistingQuery)?{onExit,playlist,opener:opts?.opener,reuseExistingQuery:opts?.reuseExistingQuery}:undefined
   m.preview(x,snapAll,'',false,undefined,undefined,nav)
  }).catch(e=>{
-  if(!canOpen())return
+  if(!canOpen()||!stillFocused())return
   if(isChunkLoadError(e)){
    showChunkLoadNotice(message(e),{
     signal:opts?.signal,
@@ -3758,7 +3759,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }
   }
  }
- function open(x:Entry,openOpts?:{reuseExistingQuery?:boolean}){
+ function open(x:Entry,openOpts?:{reuseExistingQuery?:boolean;hasKeyFocus?:()=>boolean}){
   if(trash){
    focus=x;anchor=Math.max(0,visible.indexOf(x))
    menu(x,document.activeElement instanceof HTMLElement?document.activeElement:null)
@@ -3798,7 +3799,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     }
    }
    if(filter.isConnected)filter.focus({preventScroll:true})
-  },folderPlaylist,{signal,isStillValid:()=>!isViewStale()&&!document.querySelector('dialog[open]'),reuseExistingQuery:openOpts?.reuseExistingQuery})
+  },folderPlaylist,{signal,isStillValid:()=>!isViewStale()&&!document.querySelector('dialog[open]'),reuseExistingQuery:openOpts?.reuseExistingQuery,hasKeyFocus:openOpts?.hasKeyFocus})
  }
  // A virtual row may already be rendered just outside the viewport.
  const focusBatchRow=(entry:Entry)=>{
@@ -5862,6 +5863,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    else if(e.ctrlKey||e.metaKey){selGen++;if(selected.has(x))selected.delete(x);else{if(!selected.size)multiOriginId=x.id;selected.add(x)}}
    else{anchor=i;if(selected.size){selGen++;selected.clear()}multiOriginId=''}
    draw()
+   if(document.activeElement===document.body)entryRow(x.id)?.querySelector<HTMLElement>('.filename')?.focus({preventScroll:true})
   }
   el.ondblclick=e=>{
    if(e.target instanceof Element&&e.target.closest('[data-row-action],.rowCheck,input,button'))return
@@ -8493,16 +8495,20 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  window.addEventListener('keydown',e=>{
  clearSuppressedClick()
  clearSuppressedExitOpen()
- if(winIme.guard(e))return
- if(document.querySelector('dialog'))return
+ if(e.defaultPrevented||isViewStale()||winIme.guard(e)||document.querySelector('dialog'))return
  const elTarget=e.target instanceof Element?e.target:null
- if(elTarget?.closest('input:not([name="selected"]),textarea,select,[contenteditable]'))return
- const rowEl=elTarget?.closest<HTMLElement>('.fileRow')
+ if(!elTarget||elTarget!==document.activeElement||elTarget.closest('input:not([name="selected"]),textarea,select,[contenteditable]'))return
+ const inList=table.contains(elTarget)
+ const inDetails=!pane.hidden&&pane.contains(elTarget)
+ const rowEl=inList?elTarget.closest<HTMLElement>('.fileRow'):null
  const rowIdx=rowEl?.dataset.entryId?visible.findIndex(y=>y.id===rowEl.dataset.entryId):-1
  if(rowIdx>=0&&e.repeat&&(e.key==='Enter'||e.key===' ')&&!elTarget?.closest('[data-row-action],input:not([name="selected"])')){
   e.preventDefault()
   return
  }
+ const plain=!e.ctrlKey&&!e.metaKey&&!e.altKey
+ if(elTarget.matches('input')&&(rowIdx<0||!elTarget.matches('.rowCheck > input[type="checkbox"]')))return
+ if(plain&&(e.key.length===1||e.key==='F2'||e.key==='Delete')&&(e.repeat||(!inList&&!inDetails)))return
  if((e.key==='F10'&&e.shiftKey)||e.key==='ContextMenu'){
   const item=rowIdx>=0?visible[rowIdx]:focus||[...selected][0]
   if(!item)return
@@ -8511,7 +8517,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   menu(item,document.activeElement instanceof HTMLElement?document.activeElement:null)
   return
  }
- if(['ArrowUp','ArrowDown','Home','End'].includes(e.key)&&visible.length){
+ if(inList&&['ArrowUp','ArrowDown','Home','End'].includes(e.key)&&visible.length){
   pendingRestoredFocusIds=[]
   abortFocusLookup()
   clearLocateNotice()
@@ -8531,10 +8537,22 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   focusEntry(visible[next].id)
   return
  }
- if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.repeat&&e.key===' '&&rowIdx>=0&&!elTarget?.closest('[data-row-action],input')){
-  e.preventDefault()
-  toggleSelection(visible[rowIdx],rowIdx,'name')
-  return
+ // Only the row's filename button owns Space. Suppress its native click even for
+ // unsupported modifiers so Shift+Space cannot accidentally open a preview.
+ if(rowIdx>=0&&elTarget.matches('button.filename')){
+  const item=visible[rowIdx]
+  const space=e.key===' '
+  const pick=!e.shiftKey&&!e.altKey&&(space?e.ctrlKey!==e.metaKey:plain&&e.key.toLowerCase()==='x')
+  if(space||pick){
+   e.preventDefault()
+   if(pick)toggleSelection(item,rowIdx,'name')
+   else if(plain&&!e.shiftKey&&!trash&&item.kind==='file'){
+    pendingRestoredFocusIds=[];abortFocusLookup();clearLocateNotice()
+    open(item,{hasKeyFocus:()=>state.user?.id===folderUid&&visible.includes(item)&&
+     document.activeElement===entryRow(item.id)?.querySelector('.filename')})
+   }
+   return
+  }
  }
  if(e.key==='Escape'){
   if(inspect&&!matchMedia('(min-width:1280px)').matches){e.preventDefault();closeInspector();return}
@@ -8553,26 +8571,28 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   if(!multiOriginId)multiOriginId=focus?.id||visible[0].id
   visible.forEach(x=>selected.add(x))
   announce(selected.size+' '+t(hasMoreInCurrentView()?'项已选（仅含当前已加载项）|selected (loaded items only)|件選択中（読込済みのみ）':'项已选|selected|件選択中'))
-  draw()
+  preserveTableFocus(draw)
   return
  }
- if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='?'){
+ if(plain&&e.key==='?'){
   e.preventDefault()
   const prevFocus=document.activeElement instanceof HTMLElement?document.activeElement:null
+  const mod=/^(Mac|iPad|iPhone|iPod)/.test(navigator.platform)?'⌘':'Ctrl'
   const rows:[string,string][]=[
-   ['Ctrl/⌘ + K / /','聚焦全盘搜索|Focus global search|全体検索にフォーカス'],
+   [mod+' + K / /','聚焦全盘搜索|Focus global search|全体検索にフォーカス'],
    ['↑ / ↓ / Home / End','在列表中移动当前焦点|Move focus between items|項目間でフォーカスを移動'],
    ['Enter','打开文件夹或预览当前文件|Open folder or preview file|フォルダを開く／ファイルをプレビュー'],
-   ['Space','勾选或取消勾选当前项（多选）|Toggle selection on focused item|フォーカス中項目の選択切替'],
+   ['Space','预览聚焦的文件（回收站除外）|Preview the focused file outside Trash|フォーカス中のファイルをプレビュー（ゴミ箱を除く）'],
+   ['X / '+mod+' + Space','切换当前项的选中状态|Toggle selection of the focused item|フォーカス中の項目の選択を切り替える'],
    ['Shift + ↑ / ↓ / Home / End','连续范围多选|Extend range selection|連続範囲を複数選択'],
-   ['Ctrl/⌘ + A','全选当前已加载项（批量操作单次上限 1,000 项）|Select all loaded items (up to 1,000 per batch action)|読込済み項目をすべて選択（一括操作の上限は 1,000 件）'],
+   [mod+' + A','全选当前已加载项（批量操作单次上限 1,000 项）|Select all loaded items (up to 1,000 per batch action)|読込済み項目をすべて選択（一括操作の上限は 1,000 件）'],
    ['Esc','关闭详情面板、退出多选或清除焦点|Close details, exit multi-select, or clear focus|詳細を閉じる・選択解除・フォーカス解除'],
    ['Shift + F10 / Menu','打开当前项操作菜单|Open item action menu|項目アクションメニューを開く'],
    ['I','打开或关闭详情面板|Toggle details inspector|詳細パネルの表示切替'],
    ['F2','重命名单个可写项（只读目录、共享根与回收站不可用）|Rename single writable item (unavailable in read-only folders, shared roots, and Trash)|書き込み可能な単一項目の名前変更（閲覧専用・共有ルート・ゴミ箱では不可）'],
    ['S','收藏或取消收藏（支持多选，回收站不可用）|Favorite or unfavorite (supports multi-select; unavailable in Trash)|お気に入り登録・解除（複数選択可・ゴミ箱では不可）'],
    ['Delete','移入回收站（仅可写项；回收站中为彻底删除，需确认）|Move writable items to trash (permanently delete in Trash with confirmation)|書き込み可能項目をゴミ箱へ移動（ゴミ箱では完全削除・確認あり）'],
-   ['Ctrl/⌘ + Z','5 秒内撤销最近一次移动、重命名或移入回收站（按后进先出）|Undo recent move, rename, or move to trash within 5s (LIFO)|直近の移動・名前変更・ゴミ箱移動を5秒以内に取り消し（後入れ先出し）'],
+   [mod+' + Z','5 秒内撤销最近一次移动、重命名或移入回收站（按后进先出）|Undo recent move, rename, or move to trash within 5s (LIFO)|直近の移動・名前変更・ゴミ箱移動を5秒以内に取り消し（後入れ先出し）'],
    ['?','打开本快捷键说明|Show this shortcuts guide|このショートカット一覧を表示']
   ]
   const ctxNotice=isReadOnlyDir()
@@ -8581,7 +8601,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     ?h('p','envNotice wrap',t('当前处于回收站：Delete 将触发彻底删除确认；重命名（F2）与收藏（S）在回收站中不可用。|You are in Trash: Delete prompts for permanent deletion; Rename (F2) and Favorite (S) are unavailable here.|現在はゴミ箱を表示中です。Delete で完全削除の確認が開き、名前変更（F2）とお気に入り（S）は利用できません。'))
     :null
   const helpDlg=modal('键盘快捷键|Keyboard shortcuts|キーボードショートカット',
-   hint('快捷键仅在文件列表内生效，打开任何弹窗、聚焦输入框或使用中文/日文输入法选词时自动暂停；音视频播放器弹窗内按 ? 可查看播放器专属快捷键。|Shortcuts work only in the file list and pause automatically in dialogs, text inputs, or Chinese/Japanese IME composition. Inside the media player dialog, press ? for player-specific shortcuts.|ショートカットはファイル一覧のみで有効となり、ダイアログ表示中・入力中・日本語/中国語変換中は自動停止します。メディアプレーヤー内では ? で専用一覧を開けます。'),
+   hint('单键快捷键仅在文件列表或详情栏获得焦点时生效。预览和切换选择时请聚焦项目名称。输入文字或使用输入法选词时暂停快捷键。播放器内按 ? 查看播放快捷键。|Single-key shortcuts work in the file list or details pane. Focus an item name to preview or toggle selection. Shortcuts pause during text input or IME composition. Press ? in the player for playback shortcuts.|単独キーはファイル一覧または詳細パネルにフォーカスがあるときに使用できます。プレビューや選択の切り替えは項目名にフォーカスしてください。文字入力・変換中は無効です。プレーヤーでは ? で再生用の一覧を表示します。'),
    ctxNotice,
    h('div','stack shortcutList',...rows.map(([k,desc])=>h('div','row shortcutRow',h('kbd','',k),h('span','wrap',t(desc)))))
   )
@@ -8591,13 +8611,13 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  const xs=selected.size?[...selected]:rowIdx>=0?[visible[rowIdx]]:focus?[focus]:[]
  if(!xs.length)return
- if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.repeat&&e.key==='Enter'&&!elTarget?.closest('button,input')){
+ if(plain&&!e.repeat&&e.key==='Enter'&&rowIdx>=0&&!elTarget.closest('button,input,a')){
   e.preventDefault()
   if(selectMode||(isSelecting()&&(isMobile()||touchMode))){
    if(rowIdx>=0)toggleSelection(visible[rowIdx],rowIdx,(isMobile()||touchMode)?'name':'check')
    return
   }
-  open(xs[0])
+  open(visible[rowIdx])
   return
  }
  const favShortcut=!e.ctrlKey&&!e.metaKey&&!e.altKey&&(e.key==='s'||e.key==='S')

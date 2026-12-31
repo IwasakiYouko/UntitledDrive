@@ -355,7 +355,9 @@ function shell(page:string,arg:string,signal:AbortSignal,scope:string){
   if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();search.focus();return}
   if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==='/'){
    const tgt=e.target instanceof Element?e.target:null
-   if(tgt?.closest('input,textarea,select,[contenteditable]'))return
+   if(e.defaultPrevented||e.repeat||!tgt||tgt!==document.activeElement||tgt.closest('textarea,select,[contenteditable]'))return
+   if(tgt.matches('input')&&!tgt.matches('.explorer .table > .fileRow[data-entry-id] > .rowCheck > input[type="checkbox"][name="selected"]'))return
+   if(!tgt.closest('.workspace .explorer .table,.workspace .inspector'))return
    e.preventDefault()
    search.focus()
   }
