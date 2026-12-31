@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"syscall"
@@ -99,10 +100,17 @@ func (c *request) pools(p []string) any {
 	switch c.method {
 	case "GET":
 		items, summary, _ := c.snapshotPools()
+		result := M{"items": items, "summary": summary}
+		preview := c.migrationPreview(items)
 		for _, item := range items {
-			item["retire"] = c.poolRetireCheck(item.s("id"))
+			if preview != nil && item.s("id") == preview.s("source") {
+				item["retire"] = c.poolRetireSnapshot(item.s("id"), preview)
+				result["migrationEstimate"] = preview
+			} else {
+				item["retire"] = c.poolRetireCheck(item.s("id"))
+			}
 		}
-		return M{"items": items, "summary": summary}
+		return result
 	case "POST":
 		if key == "" {
 			weightMode, w := parsePoolWeightInput(m, "auto", 1, true)
@@ -307,13 +315,21 @@ func (c *request) pools(p []string) any {
 }
 
 func (d *db) poolRetireCheck(pid string) M {
+	return d.poolRetireSnapshot(pid, nil)
+}
+
+func (d *db) poolRetireSnapshot(pid string, preview M) M {
+	volume, args := "select count(*) blobs from blobs where pool=$1", []any{pid}
+	if preview != nil {
+		volume, args = previewVolumeSQL(pid, preview)
+	}
 	isDefault := pid == "default"
 	row := d.one(`select
 		(select count(*) from jobs where kind in ('migrate','replicate') and (source=$1 or target=$1) and status not in ('done','cancelled')) "activePoolJobs",
 		(select count(*) from copy_items ci join jobs j on j.id=ci.job
 			where ci.dest_pool=$1 and ci.status='running' and not ci.settled
 			  and j.kind='copy' and j.status not in ('done','cancelled','failed')) "activeCopyWriting",
-		(select count(*) from blobs where pool=$1) blobs,
+		volume.*,
 		(select count(*) from replicas where pool=$1) replicas,
 		(select count(*) from replicas where pool=$1 and keep_until is not null) "timedReplicas",
 		(select count(*) from replicas where pool=$1 and keep_until is null) "permanentReplicas",
@@ -334,7 +350,15 @@ func (d *db) poolRetireCheck(pid string) M {
 		(select count(*) from (select id uid from users where pool=$1 union select scope_id uid from pool_rules where scope='user' and exists(select 1 from jsonb_array_elements_text(pool_ids) x(v) where x.v=$1)) pu) "pinnedUsers",
 		(select count(*) from pool_rules where scope in ('site','group') and exists(select 1 from jsonb_array_elements_text(pool_ids) x(v) where x.v=$1)) "pinnedRules",
 		(select count(*) from pack_entries where pool=$1 or pack in (select id from packs where pool=$1)) "packEntries",
-		(select count(*) from packs pk where pk.pool=$1 and not exists(select 1 from pack_entries e where e.pack=pk.id)) "emptyPacks"`, pid)
+		(select count(*) from packs pk where pk.pool=$1 and not exists(select 1 from pack_entries e where e.pack=pk.id)) "emptyPacks"
+		from (`+volume+`) volume`, args...)
+	if preview != nil {
+		preview["objects"] = row.n("matched")
+		if row.n("matched") > 0 && row.n("uncertain") == 0 {
+			preview["writeBytes"] = row.n("writes")
+			preview["reusableBytes"] = row.n("reusable")
+		}
+	}
 
 	activePoolJobs := row.n("activePoolJobs")
 	activeCopyWriting := row.n("activeCopyWriting")
@@ -582,6 +606,8 @@ type remoteTransferStats struct {
 	scopedUnverified int64
 	poolQueued       int64
 	poolFailed       int64
+	verifiedBytes    int64
+	elapsedMillis    int64
 }
 
 // jobRemoteTransferStats verifies completion per job using drive.job_objects for tracked jobs
@@ -609,15 +635,24 @@ func (d *db) jobRemoteTransferStats(j M) remoteTransferStats {
 		}
 		var scoped M
 		if kind == "migrate" {
+			// Effective progress through the last verified switch, not link speed.
 			scoped = d.one(`select
 				count(*) tracked,
+				case when bool_and(b_dst.id is not null and t.status is not distinct from 'done' and t.updated<=jo.created)
+					and bool_or(t.updated>=nullif($3,'')::timestamptz and b_dst.size>0)
+					and exists(select from pools p where p.id=$2 and p.status='active'
+						and not exists(select from remote_health h where h.endpoint=p.endpoint_id and h.halted)
+						and (p.driver<>'node' or exists(select from node_enrollments ne where ne.profile=p.profile
+							and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id)))
+					then sum(b_dst.size) end verified_bytes,
+				floor(extract(epoch from (max(jo.created)-nullif($3,'')::timestamptz))*1000)::bigint elapsed_ms,
 				count(*) filter(where exists(select 1 from blobs b where b.id=jo.object) and b_dst.id is not null and t.status='queued') queued,
 				count(*) filter(where exists(select 1 from blobs b where b.id=jo.object) and b_dst.id is not null and t.status='failed') failed,
 				count(*) filter(where exists(select 1 from blobs b where b.id=jo.object) and (b_dst.id is null or t.object is null or t.status not in ('done','queued','failed'))) unverified
 				from job_objects jo
 				left join blobs b_dst on b_dst.id=jo.object and b_dst.pool=$2
 				left join transfers t on t.pool=$2 and t.object=jo.object
-				where jo.job=$1`, jid, dstID)
+				where jo.job=$1`, jid, dstID, j.s("created"))
 		} else {
 			scoped = d.one(`select
 				count(*) tracked,
@@ -639,6 +674,8 @@ func (d *db) jobRemoteTransferStats(j M) remoteTransferStats {
 		return remoteTransferStats{
 			isRemote:         true,
 			scope:            "job",
+			verifiedBytes:    scoped.n("verified_bytes"),
+			elapsedMillis:    scoped.n("elapsed_ms"),
 			trackedCount:     tcnt,
 			missingTracked:   missing,
 			scopedQueued:     scoped.n("queued"),
@@ -711,8 +748,11 @@ func (d *db) replicaCleanupWait(job string) M {
 	return wait
 }
 
+const migrationAwaitingStatus = `case when t.status='queued' and t.attempts>0 then 'retrying' else coalesce(t.status,'missing') end`
+
 func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 	delete(j, "replicaCleanupWait")
+	delete(j, "estimatedSeconds")
 	kind := j.s("kind")
 	if kind != "migrate" && kind != "replicate" {
 		return
@@ -738,7 +778,7 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 		// together so a worker committing mid-refresh cannot split a step.
 		pending = require(d.one(`select j.status,j.done,j.updated,j.error,
 			(select count(*) from job_objects where job=j.id) tracked,
-			(select coalesce(t.status,'missing') from migration_pending m
+			(select `+migrationAwaitingStatus+` from migration_pending m
 				left join transfers t on t.pool=j.target and t.object=m.object
 				where m.job=j.id and m.object=(j."migrationScope"->>'awaiting') and m.skip_reason is null) awaiting,
 			p.* from jobs j cross join lateral
@@ -802,13 +842,13 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 		if tracked {
 			j["trackedObjects"] = st.trackedCount
 		}
+		var awaiting string
 		if isRemote && kind == "migrate" {
-			var awaiting string
 			if pending != nil {
 				j["trackedObjects"] = pending.n("tracked")
 				awaiting = pending.s("awaiting")
 			} else if remoteMigrationDriver(j.s("targetDriver")) {
-				awaiting = d.one(`select coalesce(t.status,'missing') as status from migration_pending m
+				awaiting = d.one(`select `+migrationAwaitingStatus+` as status from migration_pending m
 					left join transfers t on t.pool=$2 and t.object=m.object where m.job=$1`, j.s("id"), dstID).s("status")
 			}
 			if j.s("status") == "queued" && remoteMigrationDriver(j.s("targetDriver")) && awaiting != "" && awaiting != "missing" {
@@ -817,7 +857,7 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 				}
 			}
 			switch awaiting {
-			case "queued":
+			case "queued", "retrying":
 				st.scopedQueued++
 			case "failed":
 				st.scopedFailed++
@@ -828,6 +868,13 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 		j["remotePending"] = st.scopedQueued
 		j["remoteFailed"] = st.scopedFailed
 		j["remoteUnverified"] = st.scopedUnverified
+		if kind == "migrate" && remoteMigrationDriver(j.s("targetDriver")) && j.s("status") == "queued" &&
+			j.s("targetStatus") == "active" && !j.has("replicaCleanupWait") && awaiting != "retrying" &&
+			st.scopedFailed == 0 && st.scopedUnverified == 0 &&
+			st.trackedCount == j.n("done") && st.verifiedBytes > 0 && st.elapsedMillis > 0 && rem.n("bytes") > 0 {
+			seconds := float64(rem.n("bytes")) / float64(st.verifiedBytes) * float64(st.elapsedMillis) / 1000
+			j["estimatedSeconds"] = math.Ceil(seconds)
+		}
 		if st.isRemote {
 			j["remoteScope"] = st.scope
 			j["targetPoolPending"] = st.poolQueued

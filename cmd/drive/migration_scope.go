@@ -69,12 +69,13 @@ func migrationSelection(m M) (string, M) {
 
 // One candidate per immutable blob. All live version references (including
 // historical and trash entries) must agree on owner and meet the date bound.
-const migrationCandidates = `select b.*, refs.owner from blobs b
-	join lateral (
+const migrationOwners = `lateral (
 		select min(f.owner) owner, max(v.created) newest
 		from versions v join files f on f.id=v.file where v.blob=b.id
 		having min(f.owner)=max(f.owner)
-	) refs on true where b.pool=$1 and `
+	) refs on true`
+
+const migrationCandidates = `select b.*, refs.owner from blobs b join ` + migrationOwners + ` where b.pool=$1 and `
 
 const sameMigrationObject = " and b.id=$3 and refs.owner=$4 and b.size=$5 and b.hash=$6"
 
@@ -123,6 +124,71 @@ func (d *db) queueScopedMigration(source, target string, scope M, requireReplica
 	}
 	scope["count"] = count
 	return d.enrichJob(d.one(`update jobs set "migrationScope"=$2::jsonb where id=$1 returning *`, job, jsonStr(scope)))
+}
+
+// Estimate only on an explicit target refresh. Use the same selection parser
+// as submission, and never broaden a malformed selection to the whole pool.
+func (c *request) migrationPreview(items []M) M {
+	source, target := c.q("estimateSource"), c.q("estimateTarget")
+	if source == "" || target == "" || source == target {
+		return nil
+	}
+	var remote bool
+	for _, item := range items {
+		if item.s("id") == target {
+			remote = remoteMigrationDriver(item.s("driver"))
+		}
+	}
+	if !remote || !c.migrationRefsVisible() || !c.one(`select not (row_security_active('drive.replicas')
+		or row_security_active('drive.transfers') or row_security_active('drive.user_group_members')) as visible`).b("visible") {
+		return nil
+	}
+	q := c.r.URL.Query()
+	for _, k := range []string{"estimateSource", "estimateTarget", "kind", "value", "timezone"} {
+		if len(q[k]) > 1 {
+			bad()
+		}
+	}
+	preview := M{"source": source, "target": target}
+	if c.q("kind") == "all" {
+		if q.Has("value") || q.Has("timezone") {
+			bad()
+		}
+		return preview
+	}
+	raw := map[string]any{"targetId": target, "kind": c.q("kind"), "value": c.q("value")}
+	if q.Has("timezone") {
+		raw["timezone"] = c.q("timezone")
+	}
+	_, scope := migrationSelection(M{"selection": raw})
+	preview["scope"] = scope
+	return preview
+}
+
+// Fold the preview into the existing primary-object count. LEFT joins retain
+// every primary for the retirement check, even if it is outside the selection.
+func previewVolumeSQL(source string, preview M) (string, []any) {
+	args := []any{source}
+	owners, match := "", "exists(select from versions where blob=b.id)"
+	if scope, ok := preview["scope"].(M); ok {
+		filter, value := migrationFilter(scope)
+		owners, match = " left join "+migrationOwners, "refs.owner is not null and "+filter
+		args = append(args, value)
+	}
+	args = append(args, preview.s("target"))
+	target := "$" + strconv.Itoa(len(args))
+	return `select count(*) blobs, count(*) filter(where selected) matched,
+		coalesce(sum(size) filter(where selected and fresh),0) writes,
+		coalesce(sum(size) filter(where selected and reusable),0) reusable,
+		count(*) filter(where selected and not (fresh or reusable)) uncertain
+		from (select b.size, (` + match + `) selected,
+			r.blob is null and t.object is null as fresh,
+			r.blob is not null and (r.keep_until is null or r.keep_until>now())
+				and t.status is not distinct from 'done' as reusable
+			from blobs b` + owners + `
+			left join replicas r on r.blob=b.id and r.pool=` + target + `
+			left join transfers t on t.object=b.id and t.pool=` + target + `
+			where b.pool=$1) candidates`, args
 }
 
 // Skip history outlives the job. Keep an uncollected key as a GC guard

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {api,query,type Data} from './api'
-import {activeTimezone,btn,div,field,h,hint,imeEvent,input,message,row,select,t} from './ui'
+import {activeTimezone,btn,div,field,h,hint,imeEvent,input,message,row,select,size,t} from './ui'
 
 export const scopeLabel='迁移范围|Migration scope|移行範囲'
 const choices:Record<string,string>={
@@ -22,6 +22,27 @@ export function scopeText(scope:Data|null|undefined){
 export function matchesScope(j:Data,want:MigrationScope|null){
  const s=j.migrationScope
  return want===null?s==null:s?.kind===want.kind&&s.value===want.value&&s.timezone===want.timezone
+}
+
+export function migrationTraffic(estimate:Data|null,source:string,target:string,scope:MigrationScope|null){
+ const unavailable=t('预计流量：副本或传输状态暂无法核实，无法估算。|Traffic estimate unavailable until replica and transfer states can be verified.|レプリカまたは転送状況を確認できないため、通信量を見積もれません。')
+ if(!estimate||estimate.source!==source||estimate.target!==target||!matchesScope({migrationScope:estimate.scope},scope))return unavailable
+ const {objects,writeBytes,reusableBytes}=estimate
+ if(objects===0)return t('当前范围没有匹配内容，无法估算流量。|No matching content to estimate.|対象がないため通信量を見積もれません。')
+ if(![objects,writeBytes,reusableBytes].every(n=>Number.isSafeInteger(n)&&n>=0)||!Number.isSafeInteger(2*writeBytes+reusableBytes))return unavailable
+ const base=size(2*writeBytes)
+ const total=reusableBytes?base+' – '+size(2*writeBytes+reusableBytes):base
+ const traffic=t('预计目标池流量约 %total（新写入 %n，回读校验 %n）。|Estimated target traffic: %total (%n written and %n read back).|移行先の推定通信量は %total（新規書き込み %n、読み戻し %n）です。').replace('%total',total).replace(/%n/g,size(writeBytes))
+ const reuse=reusableBytes?t('已有副本按可复用估算，缓存未命中时可能另读最多 %n。|Assumes existing replicas can be reused. Cache misses may add up to %n of reads.|既存レプリカは再利用を想定し、キャッシュにない場合は最大 %n の追加読み取りを含みます。').replace('%n',size(reusableBytes)):''
+ return [traffic,reuse,t('按当前范围单次成功估算，不含源池读取、修复、重试和协议开销。|Assumes one successful pass over the current selection. Excludes source reads, repairs, retries and protocol overhead.|現在の範囲で一度で成功する場合の概算です。移行元の読み取り、修復、再試行、通信の付加情報は除きます。')].filter(Boolean).join(' ')
+}
+
+export function migrationETA(j:Data){
+ if(j.kind!=='migrate'||j.status!=='queued'||!(j.remaining>0)||j.replicaCleanupWait||!['s3','sftp','node','smb','nfs'].includes(j.targetDriver))return ''
+ const seconds=j.estimatedSeconds
+ if(!Number.isSafeInteger(seconds)||seconds<=0)return t('当前数据不足，暂无法估算。|Not enough reliable data to estimate yet.|現時点では推定に必要な情報が不足しています。')
+ const duration=seconds<60?t('%n 秒|%n s|%n 秒').replace('%n',String(seconds)):t('%n 分钟|%n min|%n 分').replace('%n',String(Math.ceil(seconds/60)))
+ return t('约 %time，按本任务从入队到最近一次确认切换的平均处理速度估算。|About %time at this job’s average processing rate from queueing to the last verified switch.|約 %time。登録から直近の検証済み切り替えまでの平均処理速度で算出しています。').replace('%time',duration)
 }
 
 export const endedWithSkips='已结束，含未迁移项|Finished with skipped objects|処理終了（未移行の項目あり）'

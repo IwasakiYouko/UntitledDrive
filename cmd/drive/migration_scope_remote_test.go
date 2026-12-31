@@ -78,6 +78,40 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	if whole {
 		request = M{"targetId": dst}
 	}
+	preview := func(wantBlobs int64) M {
+		t.Helper()
+		params := "kind=larger&value=1"
+		if whole {
+			params = "kind=all"
+		}
+		r := callDrive("GET", "/api/v1/admin/pools?estimateSource="+src+"&estimateTarget="+dst+"&"+params, admin, nil, nil)
+		if r.Code != 200 {
+			t.Fatalf("migration preview: HTTP %d", r.Code)
+		}
+		result := decodeJSON(t, r)
+		// The estimate filters objects, but the retirement count must not.
+		got := int64(-1)
+		items, _ := result["items"].([]any)
+		for _, raw := range items {
+			item, _ := raw.(map[string]any)
+			if item["id"] == src {
+				retire, _ := item["retire"].(map[string]any)
+				got = M(retire).n("blobs")
+			}
+		}
+		if got != wantBlobs {
+			t.Fatalf("source retirement count: got %d, want %d", got, wantBlobs)
+		}
+		estimate, _ := result["migrationEstimate"].(map[string]any)
+		return M(estimate)
+	}
+	primaries := int64(2)
+	if whole {
+		primaries = 1 // The unrelated object starts in a different pool.
+	}
+	if e := preview(primaries); e.n("objects") != 1 || e.n("writeBytes") != 4 || e.n("reusableBytes") != 0 {
+		t.Fatalf("wrong initial target traffic inputs: %v", e)
+	}
 	rec := callDrive("POST", "/api/v1/admin/pools/"+src+"/migrate", admin,
 		strings.NewReader(jsonStr(request)), map[string]string{"Content-Type": "application/json"})
 	if rec.Code != 200 {
@@ -144,11 +178,15 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 		// A lower ID must not replace the in-flight object. The live scan picks it up later.
 		seed(src, "late", "late")
 	}
-	if j := step(); j.has("migrationScope") == whole || j.s("status") != "queued" || j.n("done") != 0 ||
+	if j := step(); j.has("estimatedSeconds") || j.has("migrationScope") == whole || j.s("status") != "queued" || j.n("done") != 0 ||
 		j.n("remaining") != remaining || j.n("remotePending") != 1 {
 		t.Fatalf("staging counted as completed migration: %v", j)
 	}
 	checkSource()
+
+	if e := preview(3); e.n("objects") != 2 || e.has("writeBytes") || e.has("reusableBytes") {
+		t.Fatalf("pending transfer treated as predictable traffic: %v", e)
+	}
 
 	// Advance just this expiry. The job runs before GC, as in the worker.
 	oldKey := d.one("select remote_name from transfers where pool=$1 and object='move'", dst).s("remote_name")
@@ -163,6 +201,9 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	d.rows(`update settings set vals=vals || '{"enabled":false}'::jsonb where section='backup'`)
 	waitReceipt := func() M {
 		j := d.enrichJob(d.one("select * from jobs where id=$1", job))
+		if j.has("estimatedSeconds") {
+			t.Fatal("cleanup wait must not have a completion estimate")
+		}
 		wait, _ := j["replicaCleanupWait"].(M)
 		return wait
 	}
@@ -222,6 +263,9 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	}
 	reject = false
 	push("move")
+	if e := preview(3); e.n("objects") != 2 || e.n("writeBytes") != 4 || e.n("reusableBytes") != 4 {
+		t.Fatalf("verified replica counted as a new upload: %v", e)
+	}
 	checkSource()
 	step()
 	j := step()
@@ -230,7 +274,7 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	}
 	latePool, used := src, int64(5)
 	if whole {
-		if j.s("status") != "queued" || j.n("done") != 1 || j.n("remaining") != 1 || j.n("remotePending") != 1 {
+		if j.s("status") != "queued" || j.n("done") != 1 || j.n("remaining") != 1 || j.n("remotePending") != 1 || j.n("estimatedSeconds") <= 0 {
 			t.Fatalf("whole-pool job lost its live scan: %v", j)
 		}
 		push("late")

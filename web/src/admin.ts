@@ -10,7 +10,7 @@ import {
 } from './ui'
 
 import {backupDirHint,backupSameDiskNotice,backupSeparationUnknownNotice,backupSeparateFsNotice} from './backup_notices'
-import {migrationPicker,scopeLabel,scopeText,matchesScope,migrationSkips,endedWithSkips,type MigrationScope} from './migration_scope'
+import {migrationPicker,migrationTraffic,migrationETA,scopeLabel,scopeText,matchesScope,migrationSkips,endedWithSkips,type MigrationScope} from './migration_scope'
 export {adminPages}
 const transfersLabel='远端传输|Remote transfers|リモート転送'
 let permOpenSeq=0
@@ -824,6 +824,7 @@ function poolJobCleanupWait(j:Data):string{
  }
  return t('正在等待回收目标池的到期副本。|Waiting for the expired replica in the target pool to be reclaimed.|移行先プールの期限切れレプリカの回収を待っています。')
 }
+const migrationTimeLabel='预计剩余时间|Estimated time remaining|推定残り時間'
 function poolJobDetailFacts(j:Data):HTMLElement{
  const box=div()
  const addRow=(labelKey:string,val:string)=>{
@@ -843,6 +844,8 @@ function poolJobDetailFacts(j:Data):HTMLElement{
  addRow(labels.status,st==='done'&&skipped?t(endedWithSkips):stText)
  const cleanupWait=poolJobCleanupWait(j)
  if(cleanupWait)addRow('等待原因|Reason for waiting|待機理由',cleanupWait)
+ const eta=migrationETA(j)
+ if(eta)addRow(migrationTimeLabel,eta)
  if(kind==='migrate')addRow(scopeLabel,scopeText(j.migrationScope))
  if(skipped)addRow('未迁移明细|Skipped objects|未移行の内訳',skipped)
  addRow(labels.sourceName,formatPoolJobEndpoint(j.sourceName,j.source,'source'))
@@ -981,8 +984,9 @@ function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
   box.append(hint(poolNotice))
  }
  const cleanupWait=poolJobCleanupWait(j)
- if(cleanupWait){
-  const notice=h('p','envNotice wrap',cleanupWait)
+ const eta=migrationETA(j)
+ if(cleanupWait||eta){
+  const notice=h('p','envNotice wrap',cleanupWait||(t(migrationTimeLabel)+'：'+eta))
   notice.setAttribute('role','status')
   box.append(notice)
  }else if(st==='queued'&&remCount===0&&remPending!==null&&remPending>0){
@@ -5372,11 +5376,15 @@ function records(key:string,signal?:AbortSignal){
      const remoteInput=input('confirmRemoteMigration')
      remoteInput.autocomplete='off'
      remoteInput.pattern=remotePhrase
+     let estimate:Data|null|undefined
+     const estimateBox=h('p','envNotice wrap')
+     estimateBox.setAttribute('role','status')
      const remoteNotice=div(
       hint('所选文件内容将发送到目标远端存储，远端回读校验通过后才切换位置。|Selected file contents will be sent to remote storage. The location changes only after readback verification.|選択したファイルの内容をリモートストレージに送信します。読み戻し検証後にのみ保存先が切り替わります。'),
+      estimateBox,
       field('请输入「启用远端存储」确认外传|Type “启用远端存储” to confirm remote transfer|外部転送を確認するには「启用远端存储」と入力してください',remoteInput,true))
      const remoteTarget=(x:Data)=>['s3','sftp','node','smb','nfs'].includes(x.driver)
-     const picker=op==='migrate'?migrationPicker(()=>{remoteInput.value='';renderSummaryAndAlerts()}):null
+     const picker=op==='migrate'?migrationPicker(()=>{estimate=undefined;remoteInput.value='';renderSummaryAndAlerts()}):null
      const fullLocalWrap=div()
      const alertBox=h('p','error snapAlert wrap')
      alertBox.setAttribute('role','alert')
@@ -5471,6 +5479,12 @@ function records(key:string,signal?:AbortSignal){
      const renderSummaryAndAlerts=()=>{
       const selectedObj=selectedTargetId?curTargets.find(x=>String(x.id)===selectedTargetId)||null:null
       remoteNotice.hidden=!(selectedObj&&picker&&remoteTarget(selectedObj))
+      if(refreshTargetsBtn)refreshTargetsBtn.textContent=t(remoteNotice.hidden?'刷新目标列表|Refresh targets|移行先を更新':'刷新目标并估算流量|Refresh targets and estimate traffic|移行先を更新して通信量を見積もる')
+      const traffic=remoteNotice.hidden||!picker?'':!picker.valid()?t('请先选定有效范围。|Select a valid scope first.|有効な範囲を指定してください。'):
+       refreshingTargets?t('正在估算流量…|Estimating traffic…|通信量を見積もり中…'):
+       estimate===undefined?t('选好范围后，点击「刷新目标并估算流量」查看预计流量。|Select a scope, then choose “Refresh targets and estimate traffic”.|範囲を指定して「移行先を更新して通信量を見積もる」を押してください。'):
+       migrationTraffic(estimate,sourceId,selectedTargetId,picker.read())
+      if(estimateBox.textContent!==traffic)estimateBox.textContent=traffic
       const srcSummary=`${t(labels.sourceName)}：${poolDisplayLabel(curSource)}`
       const dstSummary=selectedObj
        ?`${t(labels.targetName)}：${poolDisplayLabel(selectedObj)} · ${statusName(poolEffectiveStatus(selectedObj))} · ${t(labels.writable)} ${formatPoolWritable(selectedObj)}`
@@ -5573,6 +5587,7 @@ function records(key:string,signal?:AbortSignal){
      sel.onchange=()=>{
       if(submitting||submitted||uncertainAttempt||refreshingTargets||verifyingJobs)return
       if(picker){picker.confirmed.checked=false;remoteInput.value=''}
+      estimate=undefined
       const nextId=sel.value
       const matched=curTargets.find(x=>String(x.id)===nextId)||null
       if(matched){
@@ -5595,11 +5610,20 @@ function records(key:string,signal?:AbortSignal){
       refreshCtrl?.abort()
       const ctrl=new AbortController()
       refreshCtrl=ctrl
+      let preview=''
+      if(picker&&!remoteNotice.hidden&&picker.valid()){
+       const scope=picker.read()
+       const params:Record<string,string>={estimateSource:sourceId,estimateTarget:selectedTargetId,kind:scope?.kind??'all'}
+       if(scope)params.value=scope.value
+       if(scope?.timezone)params.timezone=scope.timezone
+       preview=query(params)
+      }
+      estimate=undefined
       refreshingTargets=true
-      syncSubmitState()
+      renderSummaryAndAlerts()
       try{
        const [poolsPayload,jobsRes]=await Promise.all([
-        api('/admin/pools','GET',undefined,ctrl.signal),
+        api('/admin/pools'+preview,'GET',undefined,ctrl.signal),
         list('/admin/jobs',ctrl.signal).catch(()=>null as Data[]|null)
        ])
        if(closed||signal?.aborted||ctrl.signal.aborted||mySeq!==refreshSeq||!dialog?.open)return
@@ -5645,12 +5669,14 @@ function records(key:string,signal?:AbortSignal){
        }else if(!curTargets.length){
         targetWarnMsg=t('当前无符合条件的目标存储池，已阻止提交。|No eligible target pools are currently available; submission is blocked.|条件を満たす移行先プールがないため送信を停止しています。')
        }
+       if(preview&&selectedTargetId===prevId)estimate=isPlainObj(poolsPayload.migrationEstimate)?poolsPayload.migrationEstimate:null
        refreshingTargets=false
        rebuildSelectOptions()
        if(selectedTargetId===''&&curTargets.length&&sel.isConnected)sel.focus({preventScroll:true})
       }catch(e){
        if(closed||signal?.aborted||ctrl.signal.aborted||mySeq!==refreshSeq||!dialog?.open)return
        refreshingTargets=false
+       if(preview)estimate=null
        refreshErrMsg=t('刷新目标列表失败（保留当前选项未自动替换）：|Failed to refresh targets (current selection kept without auto-switching): |移行先一覧の更新に失敗しました（現在の選択は自動切替せず保持）：')+message(e)
        renderSummaryAndAlerts()
       }finally{
