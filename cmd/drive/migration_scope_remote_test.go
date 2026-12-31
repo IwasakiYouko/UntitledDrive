@@ -446,26 +446,53 @@ func TestMountedMigrationExpiryRetry(t *testing.T) {
 	}
 
 	// A copy can rebuild the skipped replica before its first GC pass.
-	seed("rebuilt", "y")
-	d.rows("update versions set created='2000-01-01' where id='rebuilt'")
-	first := require(d.one("update transfers set status='failed' where pool=$1 and object='rebuilt' returning remote_name", dst))
-	waitFailed("rebuilt", M{"targetId": dst, "kind": "before", "value": "2001-01-01", "timezone": "UTC"})
-	skip := job
-	d.rows("insert into versions(id,file,blob,author) values('newer','rebuilt','rebuilt',$1)", owner)
-	post("jobs/"+job+"/retry", M{}, 200)
-	step()
-	post("jobs/"+job+"/cancel", M{}, 200)
-	if d.one(`select e.job from migration_expiries e join garbage g using(pool,object)
-		where e.job=$1 and e.remote_name=$2 and not e.collected`, skip, first.s("remote_name")) == nil {
-		t.Fatal("expected a pending expiry before the copy")
+	rebuild := func(obj string) (string, string) {
+		t.Helper()
+		seed(obj, "y")
+		d.rows("update versions set created='2000-01-01' where id=$1", obj)
+		first := require(d.one("update transfers set status='failed' where pool=$1 and object=$2 returning remote_name", dst, obj))
+		waitFailed(obj, M{"targetId": dst, "kind": "before", "value": "2001-01-01", "timezone": "UTC"})
+		skip := job
+		d.rows("insert into versions(id,file,blob,author) values($1,$2,$2,$3)", "newer-"+obj, obj, owner)
+		post("jobs/"+job+"/retry", M{}, 200)
+		step()
+		post("jobs/"+job+"/cancel", M{}, 200)
+		if d.one(`select e.job from migration_expiries e join garbage g using(pool,object)
+			where e.job=$1 and e.remote_name=$2 and not e.collected`, skip, first.s("remote_name")) == nil {
+			t.Fatal("expected a pending expiry before the copy")
+		}
+		job = post("pools/"+src+"/replicate", M{"targetId": dst}, 200).s("id")
+		step()
+		return skip, first.s("remote_name")
 	}
-	job = post("pools/"+src+"/replicate", M{"targetId": dst}, 200).s("id")
-	step()
+	purge := func(obj, skip, rotated string) {
+		t.Helper()
+		for _, suffix := range []string{"", "/purge"} {
+			if r := callDrive("DELETE", "/api/v1/files/"+obj+suffix, user, nil, nil); r.Code != 204 {
+				t.Fatalf("remove rebuilt file: HTTP %d", r.Code)
+			}
+		}
+		d.rows("begin")
+		d.rows("select pg_advisory_xact_lock(915277)")
+		// Advance only this object's timed source replica after the purge.
+		d.rows("update replicas set keep_until=now() where pool=$1 and blob=$2 and keep_until is not null", src, obj)
+		d.runStorageMaintenance()
+		d.rows("commit")
+		d.collectPoolGarbage(dst)
+		if _, err := os.Stat(p.Mount + "/" + rotated); !os.IsNotExist(err) || localStagingBlobExists(dst, obj) ||
+			d.one("select from garbage where pool=$1 and object=$2 union all select from transfers where pool=$1 and object=$2", dst, obj) != nil ||
+			d.one("select skip_reason from migration_pending where job=$1 and object=$2", skip, obj).s("skip_reason") != "date_changed" ||
+			d.one("select remote_name from transfers where pool=$1 and object='move' and status='done'", dst).s("remote_name") != stable.s("remote_name") ||
+			d.user(owner).n("used") != 6 || d.one(poolSQL+" where id=$1", dst).n("used") != 5 {
+			t.Fatalf("%s: subsequent GC blocked or affected skip history, unrelated transfer or accounting", obj)
+		}
+	}
+	skip, first := rebuild("rebuilt")
 	d.collectPoolGarbage(dst)
 	if d.one("select job from migration_expiries where job=$1", skip) != nil ||
 		d.one("select object from garbage where pool=$1 and object='rebuilt'", dst) != nil ||
 		d.one(`select from replicas r join transfers t on t.pool=r.pool and t.object=r.blob
-			where r.pool=$1 and r.blob='rebuilt' and r.keep_until is null and t.remote_name=$2 and t.status='failed'`, dst, first.s("remote_name")) == nil ||
+			where r.pool=$1 and r.blob='rebuilt' and r.keep_until is null and t.remote_name=$2 and t.status='failed'`, dst, first) == nil ||
 		!d.verifyBlob(dst, "rebuilt", digest("y"), 1) || d.user(owner).n("used") != 8 || d.one(poolSQL+" where id=$1", dst).n("used") != 6 {
 		t.Fatal("cancelled GC left a guard or changed the rebuilt replica or accounting")
 	}
@@ -474,21 +501,56 @@ func TestMountedMigrationExpiryRetry(t *testing.T) {
 	d.push()
 	d.rows("commit")
 	rotated := require(d.one("select remote_name from transfers where pool=$1 and object='rebuilt' and status='done'", dst)).s("remote_name")
-	if j := step(); j.s("status") != "done" || j.n("done") != 1 || rotated == first.s("remote_name") {
+	if j := step(); j.s("status") != "done" || j.n("done") != 1 || rotated == first {
 		t.Fatalf("rebuilt copy did not finish under a new key: %v", j)
 	}
-	for _, suffix := range []string{"", "/purge"} {
-		if r := callDrive("DELETE", "/api/v1/files/rebuilt"+suffix, user, nil, nil); r.Code != 204 {
-			t.Fatalf("remove rebuilt file: HTTP %d", r.Code)
+	purge("rebuilt", skip, rotated)
+
+	// A new migration retries the failed copy before its old GC item runs.
+	for _, obj := range []string{"before-switch", "after-switch"} {
+		skip, first := rebuild(obj)
+		if j := step(); j.s("status") != "failed" {
+			t.Fatalf("%s: expected failed copy, got %v", obj, j)
 		}
-	}
-	step()
-	d.collectPoolGarbage(dst)
-	if _, err := os.Stat(p.Mount + "/" + rotated); !os.IsNotExist(err) || localStagingBlobExists(dst, "rebuilt") ||
-		d.one("select from garbage where pool=$1 and object='rebuilt' union all select from transfers where pool=$1 and object='rebuilt'", dst) != nil ||
-		d.one("select skip_reason from migration_pending where job=$1 and object='rebuilt'", skip).s("skip_reason") != "date_changed" ||
-		d.one("select remote_name from transfers where pool=$1 and object='move' and status='done'", dst).s("remote_name") != stable.s("remote_name") ||
-		d.user(owner).n("used") != 6 || d.one(poolSQL+" where id=$1", dst).n("used") != 5 {
-		t.Fatal("subsequent GC blocked or affected skip history, unrelated transfer or accounting")
+		post("jobs/"+job+"/cancel", M{}, 200)
+		job = post("pools/"+src+"/migrate", M{"targetId": dst}, 200).s("id")
+		if j := step(); j.s("status") != "failed" || j.n("done") != 0 {
+			t.Fatalf("%s: missing migration failure: %v", obj, j)
+		}
+		post("jobs/"+job+"/retry", M{}, 200)
+		key := require(d.one(`select t.remote_name from transfers t join migration_expiries e using(pool,object,remote_name)
+			join garbage g using(pool,object) where t.pool=$1 and t.object=$2 and t.status='queued'
+			and e.job=$3 and not e.collected and t.remote_name<>$4`, dst, obj, skip, first)).s("remote_name")
+		if obj == "before-switch" {
+			d.collectPoolGarbage(dst)
+			if d.one("select job from migration_expiries where job=$1", skip) != nil ||
+				d.one("select from garbage where pool=$1 and object=$2", dst, obj) != nil ||
+				d.one("select pool from blobs where id=$1", obj).s("pool") != src || !d.verifyBlob(dst, obj, digest("y"), 1) {
+				t.Fatal("retry blocked cleanup cancellation or switched before readback")
+			}
+		}
+		d.rows("begin")
+		d.push()
+		d.rows("commit")
+		step()
+		if obj == "after-switch" {
+			if d.one(`select from blobs b join garbage g on g.pool=b.pool and g.object=b.id
+				join migration_expiries e on e.pool=g.pool and e.object=g.object
+				where b.pool=$1 and b.id=$2 and e.job=$3 and e.remote_name=$4 and not e.collected
+				and not exists(select from replicas where pool=$1 and blob=$2)`, dst, obj, skip, key) == nil {
+				t.Fatal("expected the primary alone to protect the pending GC item")
+			}
+			d.collectPoolGarbage(dst)
+		}
+		data, err := os.ReadFile(p.Mount + "/" + key)
+		if j := step(); j.s("status") != "done" || j.n("done") != 1 || err != nil || string(data) != "y" ||
+			d.one("select pool from blobs where id=$1", obj).s("pool") != dst ||
+			d.one("select from garbage where pool=$1 and object=$2", dst, obj) != nil ||
+			d.one("select job from migration_expiries where job=$1", skip) != nil ||
+			d.one("select from replicas where pool=$1 and blob=$2 and keep_until>now()", src, obj) == nil ||
+			d.user(owner).n("used") != 8 || d.one(poolSQL+" where id=$1", dst).n("used") != 6 {
+			t.Fatalf("%s: cancellation lost the verified primary or left an expiry: %v", obj, j)
+		}
+		purge(obj, skip, key)
 	}
 }

@@ -34,6 +34,15 @@ const rotateUnissuedSQL = `
 	update transfer_unissued x set remote_name=r.remote_name,ticket=replace(gen_random_uuid()::text,'-','')
 	from rotated r where x.pool=r.pool and x.object=r.object and x.next_pool=''`
 
+// The previous name comes from the locked transfer. Only an outstanding
+// expiry for that exact key can follow a retry.
+const rebindExpirySQL = `, rebound as (
+		update migration_expiries e set remote_name=r.remote_name from rotated r
+		join garbage g on g.pool=r.pool and g.object=r.object
+		where e.pool=r.pool and e.object=r.object and e.remote_name=r.prior_name
+			and r.remote_name<>r.prior_name and not e.collected
+	)`
+
 func (d *db) retryPoolTransfers(pool string) {
 	// Capture each failed key under lock. Only its own pending GC binding
 	// may follow a manual rotation, never a collected or mismatched receipt.
@@ -48,21 +57,22 @@ func (d *db) retryPoolTransfers(pool string) {
 			then t.remote_name else replace(gen_random_uuid()::text,'-','') end
 		from failed f where t.pool=f.pool and t.object=f.object and t.remote_name=f.remote_name and t.status='failed'
 		returning t.pool,t.object,t.remote_name,f.remote_name as prior_name
-	), rebound as (
-		update migration_expiries e set remote_name=r.remote_name from rotated r
-		join garbage g on g.pool=r.pool and g.object=r.object
-		where e.pool=r.pool and e.object=r.object and e.remote_name=r.prior_name
-			and r.remote_name<>r.prior_name and not e.collected
-	)`+
+	)`+rebindExpirySQL+
 		rotateUnissuedSQL+` and not exists(select from upload_routes where object=r.object and target=r.pool)`, pool)
 }
 
 func (d *db) requeueReplica(pool, obj string) {
-	d.rows(`with rotated as (update transfers t set status='queued',attempts=0,retry_at=now(),
-		remote_name=replace(gen_random_uuid()::text,'-',''),updated=now()
-		where pool=$1 and object=$2 and status<>'held'
+	d.rows(`with prior as (
+		select t.pool,t.object,t.remote_name from transfers t
+		where t.pool=$1 and t.object=$2 and t.status<>'held'
 		and not exists(select from transfer_holds where pool=$1 and object=$2)
-		returning t.pool,t.object,t.remote_name)`+rotateUnissuedSQL, pool, obj)
+		for update of t
+	), rotated as (
+		update transfers t set status='queued',attempts=0,retry_at=now(),
+			remote_name=replace(gen_random_uuid()::text,'-',''),updated=now()
+		from prior p where t.pool=p.pool and t.object=p.object and t.remote_name=p.remote_name and t.status<>'held'
+		returning t.pool,t.object,t.remote_name,p.remote_name as prior_name
+	)`+rebindExpirySQL+rotateUnissuedSQL, pool, obj)
 }
 
 // Use an independent committed transaction, even if the worker later loses
