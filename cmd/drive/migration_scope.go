@@ -295,14 +295,20 @@ func (d *db) skippedReplicaFailure(j M, blob, key string) string {
 	return remoteMigrationCleanup
 }
 
+func (d *db) wholeMigrationDriver(j M) string {
+	if j.s("kind") != "migrate" || j.has("migrationScope") {
+		return ""
+	}
+	return d.one("select driver from pools where id=$1", j.s("target")).s("driver")
+}
+
 func (d *db) wholeRemoteMigration(j M) bool {
-	return j.s("kind") == "migrate" && !j.has("migrationScope") &&
-		remoteMigrationDriver(d.one("select driver from pools where id=$1", j.s("target")).s("driver"))
+	return remoteMigrationDriver(d.wholeMigrationDriver(j))
 }
 
 // A retained replica can keep a purged blob alive. Count all versions,
 // including history and trash, in both the live scan and its remaining work.
-const wholeRemoteLive = " and exists(select from versions v where v.blob=b.id)"
+const wholeMigrationLive = " and exists(select from versions v where v.blob=b.id)"
 
 // Whole-pool jobs have no owner filter or fixed manifest. Pin just the
 // in-flight object across ticks, even if a lower ID arrives on the source.

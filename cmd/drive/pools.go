@@ -873,7 +873,9 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 					rem = d.one(`select count(*) cnt,coalesce(sum(b.size),0) bytes,
 						coalesce(sum(b.size) filter(where t.status is distinct from 'done'),0) write_bytes
 						from blobs b left join transfers t on t.pool=$2 and t.object=b.id
-						where b.pool=$1`+wholeRemoteLive, srcID, dstID)
+						where b.pool=$1`+wholeMigrationLive, srcID, dstID)
+				} else if j.s("targetDriver") == "local" && d.migrationRefsVisible() {
+					rem = d.one("select count(*) cnt,coalesce(sum(size),0) bytes from blobs b where b.pool=$1"+wholeMigrationLive, srcID)
 				} else {
 					rem = d.one("select count(*) cnt,coalesce(sum(size),0) bytes from blobs b where b.pool=$1", srcID)
 				}
@@ -1106,7 +1108,8 @@ func (d *db) runJob() {
 	source := j.s("source")
 	var b M
 	var awaiting string
-	wholeRemote := d.wholeRemoteMigration(j)
+	wholeDriver := d.wholeMigrationDriver(j)
+	wholeRemote := remoteMigrationDriver(wholeDriver)
 	if j.has("migrationScope") {
 		var proceed bool
 		b, proceed = d.nextScopedMigration(j)
@@ -1138,8 +1141,12 @@ func (d *db) runJob() {
 		if j.s("kind") == "replicate" {
 			q += " and not exists(select from replicas where blob=b.id and pool=$2)"
 			args = append(args, dest)
-		} else if wholeRemote {
-			q += wholeRemoteLive
+		} else if wholeRemote || wholeDriver == "local" {
+			if !wholeRemote && !d.migrationRefsVisible() {
+				d.rows("update jobs set status='failed',error=$2,updated=now() where id=$1", j.s("id"), invalidMigrationScope)
+				return
+			}
+			q += wholeMigrationLive
 		}
 		b = d.one(q+" order by b.id limit 1", args...)
 	}
