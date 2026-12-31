@@ -1395,6 +1395,7 @@ export function setup(token:string,signal?:AbortSignal){
   let step6Yes:HTMLInputElement|null=null
   let step6No:HTMLInputElement|null=null
   let step6Checking=false
+  let backupRevision=0
   if(i===5){
    const step6EnvHost=div()
    const step6BackupAlertHost=div()
@@ -1408,6 +1409,7 @@ export function setup(token:string,signal?:AbortSignal){
    const sync=()=>{schedule.hidden=!yes.checked;schedule.querySelectorAll('input').forEach(e=>e.disabled=!yes.checked)}
    yes.onchange=no.onchange=sync
    async function runStep6Recheck(restoreFocus=false){
+    backupRevision++
     try{
      const ok=await recheckFromServer(false,stepSig)
      if(!ok||stepSig.aborted||!main.isConnected||runtime.currentStep!==5)return
@@ -1478,7 +1480,8 @@ export function setup(token:string,signal?:AbortSignal){
      step6BackupAlertHost.replaceChildren()
     }
     yes.disabled=!backupReady
-    yes.checked=backupReady&&progress.backup;no.checked=!yes.checked
+    // A pending or failed directory check is not a decision to skip backups.
+    yes.checked=backupReady&&progress.backup;no.checked=!progress.backup
     sync()
     const infoKids:Child[]=[
      checking
@@ -1693,7 +1696,12 @@ export function setup(token:string,signal?:AbortSignal){
    }
    if(i===4){progress.registration=!!v.registration;progress.approval=!!v.approval}
    if(i===5){
-    if(saveTimer){clearTimeout(saveTimer);saveTimer=0}
+    const submittedRevision=backupRevision
+    const requireCurrentPlan=()=>{
+     if(submittedRevision!==backupRevision||v.plan!==(progress.backup?'on':'off')){
+      throw Error(t('尚未提交安装。请核对备份选项，再点击「完成安装」。|Setup was not submitted. Review your backup settings and select Complete setup again.|セットアップは送信されていません。バックアップ設定を確認し、もう一度「セットアップを完了」を選択してください。'))
+     }
+    }
     if(v.plan==='on'){
      const ihEl=f.elements.namedItem('intervalHours') as HTMLInputElement|null
      const rdEl=f.elements.namedItem('retainDays') as HTMLInputElement|null
@@ -1733,6 +1741,7 @@ export function setup(token:string,signal?:AbortSignal){
       :t('环境核验发现阻断项，已阻止提交安装。请前往第 4 步查看失败原因并修复后重试。|Blocking environment checks failed; installation was halted. Open step 4 to review and fix before retrying.|必須の環境チェックに不合格の項目があるため送信を停止しました。ステップ4で原因を確認・修正して再試行してください。'))
     }
     const backupReady=runtime.checks?.backupReady===true
+    requireCurrentPlan()
     if(v.plan==='on'&&!backupReady){
      progress.backup=true
      persist()
@@ -1748,12 +1757,15 @@ export function setup(token:string,signal?:AbortSignal){
     const detached=()=>stepSig.aborted||!main.isConnected
     const stale=()=>detached()||!!completionState||!!installPhase
     if(stale())return
+    requireCurrentPlan()
     if(!progress.backup&&!(await confirmSkipBackup()))return
     if(stale())return
+    requireCurrentPlan()
     if(saveTimer){clearTimeout(saveTimer);saveTimer=0}
     saveEpoch++
     await inflightProgressOp
     if(stale())return
+    requireCurrentPlan()
     const {username,password,email,displayName,token:setupTok}=runtime
     if(!setupTok||!username||!password){
      const toStep1=btn('返回第 1 步|Back to step 1|ステップ1へ',()=>show(0,true),'outline')
@@ -1919,6 +1931,7 @@ export function setup(token:string,signal?:AbortSignal){
   })
   if(i===5){
    const syncBackupDraft=(ev:Event)=>{
+    backupRevision++
     if(ev.target===step6No&&step6No?.checked){
      progress.backup=false
     }else if(!step6Checking&&runtime.checks?.backupReady===true&&(ev.target===step6Yes||ev.target===step6No)){
