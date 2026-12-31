@@ -780,12 +780,12 @@ export function mount(root:HTMLElement){
  const text=div(),contentSlot=div(),histSlot=div(),shellCard=card(),logoSlot=h('div','row'),bar=row(logoSlot,appearance())
  text.tabIndex=-1
  text.setAttribute('role','region')
- text.setAttribute('aria-label',t(pages[page]||page))
+ const registrationDoc=(page==='terms'||page==='privacy')&&/^(register|invite|oauth-welcome)([/?]|$)/.test(legalReturnRoute)
  let userPickedReadLang=false
  let readLang:PageLang=pendingPageReadLang&&pendingPageReadLang.page===page?pendingPageReadLang.lang:normalizeLangCode(lang())
  if(pendingPageReadLang&&pendingPageReadLang.page===page)userPickedReadLang=true
  pendingPageReadLang=null
- let pageData:Data|null=null,unavailable=false,retrying=false,retryErr=''
+ let pageData:Data|null=null,unavailable=false,retrying=false,retryErr:string|TypeError=''
  let pagesMod:typeof import('./pages')|null=null
  let chunkErr:unknown=null
  let lastChunkAlertMsg=''
@@ -828,6 +828,8 @@ export function mount(root:HTMLElement){
   const parts=s.split('|')
   return parts.length===3?parts[l==='en'?1:l==='ja'?2:0]:s
  }
+ const readingLabel=(s:string)=>registrationDoc?pickPageLang(readLang,s):t(s)
+ const loading=h('div','loading')
  const renderAboutChunkFallback=(execErr=false)=>{
   const L=(s:string)=>pickPageLang(readLang,s)
   const pUrl='https://github.com/IwasakiYouko/UntitledDrive'
@@ -858,15 +860,15 @@ export function mount(root:HTMLElement){
  const renderChunkFailure=(focusRetry=false,announceErr=false)=>{
   syncLangButtons()
   disposeHistory()
-  const errMsg=message(chunkErr)
+  const errMsg=isChunkLoadError(chunkErr)||isModuleExecError(chunkErr)?readingLabel(chunkErr.labels):message(chunkErr)
   const errEl=h('div','error',errMsg)
   if(announceErr&&errMsg!==lastChunkAlertMsg){
    lastChunkAlertMsg=errMsg
    errEl.role='alert'
   }
   const canRetry=!isModuleExecError(chunkErr)
-  const refreshBtn=btn(refreshPageLabel,()=>location.reload(),'primary')
-  const retryBtn=canRetry?btn(retrying?'正在重试…|Retrying…|再試行中…':retry,()=>void loadPage(true),'outline'):null
+  const refreshBtn=btn(readingLabel(refreshPageLabel),()=>location.reload(),'primary')
+  const retryBtn=canRetry?btn(readingLabel(retrying?'正在重试…|Retrying…|再試行中…':retry),()=>void loadPage(true),'outline'):null
   if(retryBtn){
    retryBtn.dataset.pageRetry='1'
    retryBtn.disabled=retrying
@@ -895,8 +897,9 @@ export function mount(root:HTMLElement){
    retryError:retryErr
   })
   if(retryErr){
-   if(announceRetryErr&&retryErr!==lastApiAlertMsg){
-    lastApiAlertMsg=retryErr
+   const alertMsg=typeof retryErr==='string'?retryErr:message(retryErr)
+   if(announceRetryErr&&alertMsg!==lastApiAlertMsg){
+    lastApiAlertMsg=alertMsg
    }else{
     rendered.el.querySelectorAll('[role="alert"]').forEach(el=>el.removeAttribute('role'))
    }
@@ -923,30 +926,38 @@ export function mount(root:HTMLElement){
  const switchRead=(next:PageLang)=>{
   userPickedReadLang=true
   readLang=next
+  syncReading()
   syncLangButtons()
   if(pagesMod&&pageData)renderLoaded(false)
   else if(chunkErr)renderChunkFailure(false)
  }
  syncLangButtons()
- const readLangBar=h('div','row legalLangBar',h('small','muted',t('页内阅读语言（仅影响本页，不改界面语言）：|Reading language (this page only): |このページの表示言語（UI設定は変更しません）：')),langBtns.zh,langBtns.en,langBtns.ja)
+ const readHint=h('small','muted')
+ const readLangBar=h('div','row legalLangBar',readHint,langBtns.zh,langBtns.en,langBtns.ja)
  readLangBar.setAttribute('role','group')
- readLangBar.setAttribute('aria-label',t('页内阅读语言（仅影响本页，不改界面语言）|Reading language (this page only)|このページの表示言語（UI設定は変更しません）'))
  const resolveBack=()=>{
   const target=legalReturnRoute||publicReturn||(state.site?.installed===false?'setup':(state.user?'files':'login'))
   const label=/^s\//.test(target)
    ?'返回分享页|Back to share|共有ページに戻る'
    :target==='setup'
     ?'返回安装向导|Back to setup|セットアップに戻る'
-    :back
+    :registrationDoc?'返回注册页|Back to registration|登録画面に戻る':back
   return {target,label}
  }
- const initBack=resolveBack()
- const backLink=btn(initBack.label,()=>go(resolveBack().target),'outline')
+ const backLink=btn('',()=>go(resolveBack().target),'outline')
  const footerWrap=div()
+ const syncReading=()=>{
+  if(registrationDoc)text.lang=readLangBar.lang=backLink.lang=readLang==='zh'?'zh-CN':readLang
+  const label=readingLabel(pages[page]||page)
+  text.setAttribute('aria-label',label)
+  document.title=`${label} · ${brand()}`
+  readHint.textContent=readingLabel('页内阅读语言（仅影响本页，不改界面语言）：|Reading language (this page only): |このページの表示言語（UI設定は変更しません）：')
+  readLangBar.setAttribute('aria-label',readingLabel('页内阅读语言（仅影响本页，不改界面语言）|Reading language (this page only)|このページの表示言語（UI設定は変更しません）'))
+  backLink.textContent=readingLabel(resolveBack().label)
+  loading.textContent=readingLabel('加载中…|Loading…|読み込み中…')
+ }
  const syncChrome=()=>{
-  const curBack=resolveBack()
-  backLink.textContent=t(curBack.label)
-  document.title=`${t(pages[page]||page)} · ${brand()}`
+  syncReading()
   logoSlot.replaceChildren(logo())
   if(!footerWrap.contains(document.activeElement)||!footerWrap.childElementCount){
    footerWrap.replaceChildren(footer(page==='about'||!state.user,page))
@@ -976,7 +987,7 @@ export function mount(root:HTMLElement){
     chunkErr=null
     retrying=false;retryErr=''
     disposeHistory()
-    text.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+    text.replaceChildren(loading)
    }
    if(!pagesMod){
     try{
@@ -987,7 +998,7 @@ export function mount(root:HTMLElement){
      lastChunkAlertMsg=''
      if(hadChunkErr&&fromRetry){
       retrying=false
-      text.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+      text.replaceChildren(loading)
      }
     }catch(e){
      if(signal.aborted||ctrl.signal.aborted||mySeq!==loadSeq||!text.isConnected)return
@@ -1023,7 +1034,7 @@ export function mount(root:HTMLElement){
    }catch(e){
     if(signal.aborted||ctrl.signal.aborted||mySeq!==loadSeq||!text.isConnected||(e instanceof DOMException&&e.name==='AbortError'))return
     retrying=false
-    retryErr=fromRetry?message(e):''
+    retryErr=fromRetry?(registrationDoc&&e instanceof TypeError?e:message(e)):''
     pageData={slug:page,published:false,operatorConfigured:false};unavailable=true
     renderLoaded(true,true)
     if(fromRetry&&canFocusIn(text)){
@@ -1207,7 +1218,9 @@ export function mount(root:HTMLElement){
    savePostLogin(rawPath)
   }
  }
- const authRouteStr=rawPath.replace(/^\//,'')+(rawHash&&rawHashQuery?'?'+rawHashQuery:'')
+ const authRouteStr=!rawHash&&isInviteEntry
+  ?page+'/'+id(arg)
+  :rawPath.replace(/^\//,'')+(rawHash&&rawHashQuery?'?'+rawHashQuery:'')
  legalReturnRoute=['login','register','forgot','code','reset','invite'].includes(page)?(authRouteStr||page):(localOnly?'login?local=1':'login')
  reconciledUploadUid=''
  notifSync.stop()

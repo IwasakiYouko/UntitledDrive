@@ -262,6 +262,7 @@ const errors:Data={
  storage:'存储暂不可用|Storage unavailable|ストレージを利用できません',
  server:'服务器错误|Server error|サーバーエラー'
 }
+export const connectionErrorLabel='无法连接服务器，请稍后重试|Cannot reach server. Try again.|サーバーに接続できません'
 export function message(e:unknown){
  const reqSuffix=(e instanceof ApiError&&e.status>=500&&typeof e.data?.requestId==='string'&&e.data.requestId)?` (${t('错误编号|Error ID|エラーID')}: ${e.data.requestId})`:''
  if(e instanceof ApiError&&e.code==='locked'){
@@ -284,13 +285,13 @@ export function message(e:unknown){
  }
  if(e instanceof ApiError&&lang()!=='zh'&&Object.hasOwn(errors,e.code))return t(errors[e.code])+reqSuffix
  if(e instanceof ApiError&&e.status===501)return t('此服务尚未启用|Service unavailable|このサービスは無効です')
- return e instanceof Error&&!(e instanceof TypeError)?e.message+reqSuffix:t('无法连接服务器，请稍后重试|Cannot reach server. Try again.|サーバーに接続できません')
+ return e instanceof Error&&!(e instanceof TypeError)?e.message+reqSuffix:t(connectionErrorLabel)
 }
 export class ChunkLoadError extends Error{
- constructor(msg:string){super(msg);this.name='ChunkLoadError'}
+ constructor(readonly labels:string){super(t(labels));this.name='ChunkLoadError'}
 }
 export class ModuleExecError extends Error{
- constructor(msg:string){super(msg);this.name='ModuleExecError'}
+ constructor(readonly labels:string){super(t(labels));this.name='ModuleExecError'}
 }
 export const isChunkLoadError=(e:unknown):e is ChunkLoadError=>e instanceof ChunkLoadError
 export const isModuleExecError=(e:unknown):e is ModuleExecError=>e instanceof ModuleExecError
@@ -421,6 +422,13 @@ export function registerUnsavedGuard(isDirty:()=>boolean,signal?:AbortSignal){
  return dispose
 }
 export const go=(path:string)=>{
+ // Keep direct registration links (including the invite query) in browser history.
+ if((path==='terms'||path==='privacy')&&!location.hash&&/^\/(register|invite|oauth-welcome)(\/|$)/.test(location.pathname)){
+  if(!confirmLeaveIfUnsaved())return
+  history.pushState(null,'','/#/'+path)
+  state.refresh()
+  return
+ }
  if(location.hash==='#/'+path){
   if(!confirmLeaveIfUnsaved())return
   if(location.pathname!=='/'||location.search)history.replaceState(null,'','/'+location.hash)
@@ -1661,11 +1669,11 @@ export function lazyChunk<T>(loader:()=>Promise<T>):Promise<T>{
   if(e instanceof ChunkLoadError||e instanceof ModuleExecError)throw e
   if(isDynamicImportFetchError(e)){
    const offline=typeof navigator!=='undefined'&&navigator.onLine===false
-   throw new ChunkLoadError(t(offline
+   throw new ChunkLoadError(offline
     ?'当前处于离线状态，无法加载页面组件；恢复网络后可重试，或刷新页面。|You appear to be offline and this page component could not load. Reconnect and retry, or refresh the page.|オフラインのためページコンポーネントを読み込めませんでした。ネットワーク回復後に再試行するか、ページを再読み込みしてください。'
-    :'页面组件加载失败（可能因网络波动或站点已更新），请重试；如仍失败请刷新页面。|Failed to load page component (network error or site update). Retry, or refresh the page if it persists.|ページコンポーネントを読み込めませんでした（通信エラーまたはサイト更新の可能性があります）。再試行しても解決しない場合はページを再読み込みしてください。'))
+    :'页面组件加载失败（可能因网络波动或站点已更新），请重试；如仍失败请刷新页面。|Failed to load page component (network error or site update). Retry, or refresh the page if it persists.|ページコンポーネントを読み込めませんでした（通信エラーまたはサイト更新の可能性があります）。再試行しても解決しない場合はページを再読み込みしてください。')
   }
-  throw new ModuleExecError(t('页面组件初始化失败（模块运行错误，非网络问题）；请刷新页面，若问题持续请联系管理员。|Failed to initialize page component (module execution error, not a network issue). Refresh the page, or contact an administrator if it persists.|ページコンポーネントの初期化に失敗しました（通信エラーではなくモジュール実行エラーです）。ページを再読み込みし、解消しない場合は管理者へご連絡ください。'))
+  throw new ModuleExecError('页面组件初始化失败（模块运行错误，非网络问题）；请刷新页面，若问题持续请联系管理员。|Failed to initialize page component (module execution error, not a network issue). Refresh the page, or contact an administrator if it persists.|ページコンポーネントの初期化に失敗しました（通信エラーではなくモジュール実行エラーです）。ページを再読み込みし、解消しない場合は管理者へご連絡ください。')
  })
 }
 export function lazyMount(loader:(signal?:AbortSignal)=>Promise<HTMLElement>,signal?:AbortSignal){

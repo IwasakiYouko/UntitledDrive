@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {h, lang, pref, state, t, img, field, input, div, row, card, title, btn, hint, modal, confirmAssetAction, isUncertainResponse, toast, fail, message, refresh, brand, link, date, pages, defaultBrandLogo, defaultFavicon, safeAssetURL, siteLogoSrc, syncBrandIcons, normalizeLangCode, siteText, colors, type PageLang, type Child} from './ui'
+import {h, lang, pref, state, t, img, field, input, div, row, card, title, btn, hint, modal, closeText, connectionErrorLabel, confirmAssetAction, isUncertainResponse, toast, fail, message, refresh, brand, link, date, pages, defaultBrandLogo, defaultFavicon, safeAssetURL, siteLogoSrc, syncBrandIcons, normalizeLangCode, siteText, colors, type PageLang, type Child} from './ui'
 import {api, response, type Data} from './api'
 import {frontendRuntimeNotices, mitLicenseText} from './notices'
 import {agpl3LicenseText} from './license-agpl3'
@@ -241,7 +241,7 @@ function formatLocalTime(raw:unknown,readLang:PageLang):string{
  if(Number.isNaN(d.getTime()))return String(raw)
  return d.toLocaleString(readLang==='zh'?'zh-CN':readLang,{dateStyle:'medium',timeStyle:'short'})
 }
-export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opts?:{isPreview?:boolean;unavailable?:boolean;historical?:boolean;onRetry?:()=>void;retrying?:boolean;retryError?:string}):{el:HTMLElement;ignoredCount:number}{
+export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opts?:{isPreview?:boolean;unavailable?:boolean;historical?:boolean;onRetry?:()=>void;retrying?:boolean;retryError?:string|TypeError}):{el:HTMLElement;ignoredCount:number}{
  const L=(s:string)=>pickLang(readLang,s)
  const container=div()
  container.lang=toHtmlLang(readLang)
@@ -256,11 +256,12 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
  if(opts?.unavailable){
   const noticeMsg=h('p','wrap',L('站点信息暂时无法读取，当前显示程序内置的通用说明。|Site details are temporarily unavailable; showing built-in generic notices.|サイト情報を一時的に読み込めないため、組み込みの一般的な案内を表示しています。'))
   noticeMsg.role='status'
-  const errNote=opts.retryError?h('p','error wrap',opts.retryError):null
+  const detail=opts.retryError instanceof TypeError?L(connectionErrorLabel):opts.retryError
+  const errNote=detail?h('p','error wrap',detail):null
   if(errNote){
    errNote.role='alert'
    const uiLang=normalizeLangCode(lang())
-   if(uiLang!==readLang)errNote.lang=toHtmlLang(uiLang)
+   if(typeof opts.retryError==='string'&&uiLang!==readLang)errNote.lang=toHtmlLang(uiLang)
   }
   const retryBtn=opts.onRetry?btn(L(opts.retrying?'正在重试…|Retrying…|再試行中…':'重新读取|Retry|再試行'),opts.onRetry,'outline'):null
   if(retryBtn){
@@ -919,12 +920,13 @@ export function openLegalModal(
  if(document.querySelector('dialog.legalModal[open]'))return
  let curSlug:'terms'|'privacy'=slug
  let readLang:PageLang=initialLang
- let pageData:Data|null=null,unavailable=false,retrying=false,retryErr=''
+ let pageData:Data|null=null,unavailable=false,retrying=false,retryErr:string|TypeError=''
  const contentSlot=div(),histSlot=div()
  const body=div(contentSlot,histSlot)
  body.tabIndex=0
  body.setAttribute('role','region')
- body.setAttribute('aria-label',t(pages[curSlug]||curSlug))
+ const L=(s:string)=>pickLang(readLang,s)
+ const loading=h('div','loading')
  body.setAttribute('aria-busy','true')
  const modalCtrl=new AbortController()
  let reqSeq=0
@@ -950,26 +952,36 @@ export function openLegalModal(
    langBtns[l].setAttribute('aria-pressed',String(readLang===l))
   }
  }
- const extLink=h('a','outline legalNewTab',t('在新标签打开 ↗|Open in new tab ↗|新しいタブで開く ↗'))
+ const extLink=h('a','outline legalNewTab')
  extLink.target='_blank'
  extLink.rel='noopener'
  const langGroup=h('div','row',langBtns.zh,langBtns.en,langBtns.ja)
  langGroup.setAttribute('role','group')
- langGroup.setAttribute('aria-label',t('页内阅读语言（仅影响本弹窗，不改界面语言）|Reading language (this dialog only)|この画面の表示言語（UI設定は変更しません）'))
  const langBar=h('div','row legalLangBar',langGroup,extLink)
- const dlg=modal(pages[curSlug]||curSlug,langBar,body)
+ const dlg=modal(L(pages[curSlug]||curSlug),langBar,body)
  dlg.classList.add('legalModal')
  dlg.dataset.customFocus='1'
- dlg.append(row(btn('关闭并返回|Close and return|閉じて戻る',()=>dlg.close(),'end primary')))
+ const returnBtn=btn('',()=>dlg.close(),'end primary')
+ dlg.append(row(returnBtn))
  const dlgHeading=dlg.querySelector<HTMLElement>('h2')
+ const closeBtn=dlg.querySelector<HTMLButtonElement>('button.end.icon')
  const syncModalMeta=()=>{
-  const label=t(pages[curSlug]||curSlug)
+  dlg.lang=toHtmlLang(readLang)
+  const label=L(pages[curSlug]||curSlug)
   if(dlgHeading)dlgHeading.textContent=label
+  if(closeBtn){
+   closeBtn.title=L(closeText)
+   closeBtn.setAttribute('aria-label',closeBtn.title)
+  }
   body.setAttribute('aria-label',label)
+  langGroup.setAttribute('aria-label',L('页内阅读语言（仅影响本弹窗，不改界面语言）|Reading language (this dialog only)|この画面の表示言語（UI設定は変更しません）'))
+  loading.textContent=L('加载中…|Loading…|読み込み中…')
+  returnBtn.textContent=L('关闭并返回|Close and return|閉じて戻る')
   extLink.href='#/'+curSlug
+  extLink.textContent=L('在新标签打开 ↗|Open in new tab ↗|新しいタブで開く ↗')
   extLink.setAttribute('aria-label',curSlug==='terms'
-   ?t('在新标签打开《服务条款》|Open Terms of Service in new tab|利用規約を新しいタブで開く')
-   :t('在新标签打开《隐私政策》|Open Privacy Policy in new tab|プライバシーポリシーを新しいタブで開く'))
+   ?L('在新标签打开《服务条款》|Open Terms of Service in new tab|利用規約を新しいタブで開く')
+   :L('在新标签打开《隐私政策》|Open Privacy Policy in new tab|プライバシーポリシーを新しいタブで開く'))
  }
  syncModalMeta()
  const switchDoc=(next:'terms'|'privacy')=>{
@@ -1024,6 +1036,7 @@ export function openLegalModal(
  }
  function setLang(next:PageLang){
   readLang=next
+  syncModalMeta()
   syncLangButtons()
   if(!pageData)return
   if(!unavailable&&curSlug===slug)opts?.onLangChange?.(readLang)
@@ -1057,7 +1070,7 @@ export function openLegalModal(
    retrying=false;retryErr=''
    disposeHistory()
    body.setAttribute('aria-busy','true')
-   contentSlot.replaceChildren(h('div','loading',t('加载中…|Loading…|読み込み中…')))
+   contentSlot.replaceChildren(loading)
   }
   try{
    const r=await api('/pages/'+reqSlug,'GET',undefined,ctrl.signal)
@@ -1080,7 +1093,7 @@ export function openLegalModal(
   }catch(e){
    if(ctrl.signal.aborted||modalCtrl.signal.aborted||!dlg.open||mySeq!==reqSeq||reqSlug!==curSlug||(e instanceof DOMException&&e.name==='AbortError'))return
    retrying=false
-   retryErr=fromRetry?message(e):''
+   retryErr=fromRetry?(e instanceof TypeError?e:message(e)):''
    pageData={slug:reqSlug,published:false,operatorConfigured:false};unavailable=true
    render(true)
    if(fromRetry&&canFocusWithin(body,dlg)){
