@@ -5886,7 +5886,8 @@ function records(key:string,signal?:AbortSignal){
   el.setAttribute('role','alert')
   return el
  })():null
- const relatedJobs=key==='pools'&&sourceId?activePoolJobs.filter(j=>(typeof j.source==='string'&&j.source===sourceId)||(typeof j.target==='string'&&j.target===sourceId)).map(j=>poolJobProgress(j,true,signal)):[]
+ const rowPoolId=key==='pools'&&typeof r.id==='string'?r.id.trim():''
+ const relatedJobs=rowPoolId?activePoolJobs.filter(j=>(typeof j.source==='string'&&j.source===rowPoolId)||(typeof j.target==='string'&&j.target===rowPoolId)).map(j=>poolJobProgress(j,true,signal)):[]
  const poolRetireEl=key==='pools'&&r.retire&&typeof r.retire==='object'?retireReadinessBox(r,r.retire as Data,false,undefined,undefined,signal):null
  const jobBlock=key==='jobs'?(r.kind==='transcode'?transcodeJobProgress(r):r.kind==='probe'?probeJobProgress(r):r.kind==='copy'?copyJobProgress(r):poolJobProgress(r,false,signal)):null
  const linkHead=key==='links'?(()=>{
