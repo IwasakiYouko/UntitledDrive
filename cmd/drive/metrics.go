@@ -239,12 +239,14 @@ func buildPrometheusMetrics() string {
 	var backupQueued, backupLastReady, backupLastVerified int64
 	var oldestQueuedSec int64
 	var jobRows, poolRows []M
+	var parts map[string]migrationReservation
 
 	func() {
 		defer func() { _ = recover() }()
 		d := connect()
 		defer d.close()
-		d.rows("BEGIN READ ONLY")
+		// Read reservations and pool usage from one snapshot across a migration switch.
+		d.rows("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 		defer func() {
 			defer func() { _ = recover() }()
 			d.rows("ROLLBACK")
@@ -292,6 +294,7 @@ func buildPrometheusMetrics() string {
 			}
 		}
 		jobRows = d.rows("select kind,status,count(*) n from jobs group by kind,status order by kind,status")
+		parts = d.migrationReservations("", "")
 		poolRows = d.rows(poolSQL + " order by (p.id<>'default'),p.id")
 	}()
 
@@ -364,12 +367,14 @@ func buildPrometheusMetrics() string {
 		b.WriteString("# TYPE drive_pool_budget_bytes gauge\n")
 		b.WriteString("# HELP drive_pool_used_bytes Stored blob and replica bytes in the pool.\n")
 		b.WriteString("# TYPE drive_pool_used_bytes gauge\n")
-		b.WriteString("# HELP drive_pool_reserved_bytes Upload and cross-owner copy reserved bytes in the pool.\n")
+		b.WriteString("# HELP drive_pool_reserved_bytes Total pool bytes reserved for uploads, cross-owner copies, redirects and local migrations.\n")
 		b.WriteString("# TYPE drive_pool_reserved_bytes gauge\n")
 		b.WriteString("# HELP drive_pool_upload_reserved_bytes Active upload session reserved bytes in the pool.\n")
 		b.WriteString("# TYPE drive_pool_upload_reserved_bytes gauge\n")
 		b.WriteString("# HELP drive_pool_copy_reserved_bytes Active cross-owner copy write reserved bytes in the pool.\n")
 		b.WriteString("# TYPE drive_pool_copy_reserved_bytes gauge\n")
+		b.WriteString("# HELP drive_pool_migration_reserved_bytes Local migration budget reserved in the pool, including pending cleanup.\n")
+		b.WriteString("# TYPE drive_pool_migration_reserved_bytes gauge\n")
 		b.WriteString("# HELP drive_pool_dead_bytes Uncompacted dead bytes in local pack files.\n")
 		b.WriteString("# TYPE drive_pool_dead_bytes gauge\n")
 		b.WriteString("# HELP drive_pool_transfers_queued Queued remote transfer tasks for the pool.\n")
@@ -381,6 +386,7 @@ func buildPrometheusMetrics() string {
 
 		for _, pr := range poolRows {
 			pid := promEscape(pr.s("id"))
+			migrationReserved := parts[pr.s("id")].budget
 			drv := promEscape(pr.s("driver"))
 			st := promEscape(pr.s("status"))
 			up := 0
@@ -390,9 +396,10 @@ func buildPrometheusMetrics() string {
 			fmt.Fprintf(&b, "drive_pool_up{pool=\"%s\",driver=\"%s\",status=\"%s\"} %d\n", pid, drv, st, up)
 			fmt.Fprintf(&b, "drive_pool_budget_bytes{pool=\"%s\"} %d\n", pid, pr.n("budget"))
 			fmt.Fprintf(&b, "drive_pool_used_bytes{pool=\"%s\"} %d\n", pid, pr.n("used"))
-			fmt.Fprintf(&b, "drive_pool_reserved_bytes{pool=\"%s\"} %d\n", pid, pr.n("reserved"))
+			fmt.Fprintf(&b, "drive_pool_reserved_bytes{pool=\"%s\"} %d\n", pid, pr.n("reserved")+migrationReserved)
 			fmt.Fprintf(&b, "drive_pool_upload_reserved_bytes{pool=\"%s\"} %d\n", pid, pr.n("uploadReserved"))
 			fmt.Fprintf(&b, "drive_pool_copy_reserved_bytes{pool=\"%s\"} %d\n", pid, pr.n("copyReserved"))
+			fmt.Fprintf(&b, "drive_pool_migration_reserved_bytes{pool=\"%s\"} %d\n", pid, migrationReserved)
 			fmt.Fprintf(&b, "drive_pool_dead_bytes{pool=\"%s\"} %d\n", pid, pr.n("deadBytes"))
 			fmt.Fprintf(&b, "drive_pool_transfers_queued{pool=\"%s\"} %d\n", pid, pr.n("pending"))
 			fmt.Fprintf(&b, "drive_pool_transfers_failed{pool=\"%s\"} %d\n", pid, pr.n("failed"))
