@@ -1245,7 +1245,10 @@ func (d *db) runJob() {
 			verifiedOnDest = awaiting == blob
 		}
 	}
-	if hasReplica && !verifiedOnDest {
+	// A loose local replica must pass the no-follow check below. A link
+	// back to the source could otherwise pass both size and hash checks.
+	wholeLocalReplica := wholeDriver == "local" && hasReplica
+	if hasReplica && !verifiedOnDest && !wholeLocalReplica {
 		if r, caught := d.tryOpenFromPool(dest, blob, b.s("hash"), b.n("size"), true); caught == nil {
 			_ = r.Close()
 			verifiedOnDest = true
@@ -1254,13 +1257,15 @@ func (d *db) runJob() {
 	var existingPackEntry M
 	if !verifiedOnDest && ev.driver == "local" {
 		existingPackEntry = d.one("select length from pack_entries where pool=$1 and blob=$2", dest, blob)
-		if !hasReplica && existingPackEntry != nil {
+		if existingPackEntry != nil && (!hasReplica || wholeLocalReplica) {
 			if r, caught := d.tryOpenFromPool(dest, blob, b.s("hash"), b.n("size"), true); caught == nil {
 				_ = r.Close()
-				if ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < b.n("size") {
-					fail(507, "capacity", "目标存储池可用空间或预算不足")
+				if !hasReplica {
+					if ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < b.n("size") {
+						fail(507, "capacity", "目标存储池可用空间或预算不足")
+					}
+					syncPool(dest)
 				}
-				syncPool(dest)
 				verifiedOnDest = true
 			}
 		}
@@ -1271,7 +1276,9 @@ func (d *db) runJob() {
 			if !destRegular {
 				fail(503, "integrity", "目标存储池路径已存在非普通文件，已保留原路径并拒绝覆盖")
 			}
-			if !hasReplica {
+			if wholeLocalReplica && existingPackEntry == nil {
+				verifiedOnDest = destMatch
+			} else if !hasReplica {
 				if !destMatch {
 					fail(503, "integrity", "目标存储池已存在校验不符的同名文件，已保留原文件并拒绝覆盖")
 				}
