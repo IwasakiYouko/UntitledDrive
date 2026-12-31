@@ -1186,7 +1186,11 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  }
  if(!isTS&&kind==='image'){
   const image=img(src('preview'));image.alt=x.name
-  image.onerror=()=>{if(d.open&&!liveAccessLost)error('当前浏览器暂无法直接显示此图片格式，可下载查看。|This browser cannot display this image format directly. Download to view.|このブラウザではこの画像形式を直接表示できません。ダウンロードしてご確認ください。')}
+  image.onerror=()=>{
+   if(d.open&&!liveAccessLost)error(publicPath&&previewOnly
+    ?'图片未能加载，可能是网络异常或浏览器不支持此格式。此分享仅供预览，无法下载。请关闭预览后重新打开图片，或联系分享者。|The image couldn’t load. There may be a network problem, or your browser may not support this format. This share is preview-only, so downloads are disabled. Close the preview and reopen the image, or contact the person who shared it.|画像を読み込めませんでした。通信に問題があるか、ブラウザがこの形式に対応していない可能性があります。この共有はプレビュー専用のため、ダウンロードできません。プレビューを閉じて画像を開き直すか、共有元にお問い合わせください。'
+    :'当前浏览器暂无法直接显示此图片格式，可下载查看。|This browser cannot display this image format directly. Download to view.|このブラウザではこの画像形式を直接表示できません。ダウンロードしてご確認ください。')
+  }
   const clearImage=()=>{image.onerror=null;image.removeAttribute('src')}
   d.addEventListener('close',clearImage,{once:true})
   liveViewCtrl.signal.addEventListener('abort',clearImage,{once:true})
@@ -2529,7 +2533,9 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
    })
   }
   loadReaders(false)
- }else if(kind==='zip')error('暂仅支持在线预览 ZIP 压缩包目录，其他归档格式请下载查看。|Only ZIP directory preview is supported online; please download other archive formats to view.|オンラインでのディレクトリ閲覧は ZIP のみ対応しています。他の圧縮形式はダウンロードしてご確認ください。')
+ }else if(kind==='zip')error(publicPath&&previewOnly
+  ?'此格式的压缩包无法在线预览，此分享也未开放下载。请联系分享者单独分享所需文件。|This archive format can’t be previewed online. Downloads are disabled for this share. Ask the sender for the individual files you need.|この形式の圧縮ファイルはオンラインでプレビューできず、この共有ではダウンロードもできません。必要なファイルを個別に共有するよう、共有元に依頼してください。'
+  :'暂仅支持在线预览 ZIP 压缩包目录，其他归档格式请下载查看。|Only ZIP directory preview is supported online; please download other archive formats to view.|オンラインでのディレクトリ閲覧は ZIP のみ対応しています。他の圧縮形式はダウンロードしてご確認ください。')
  else error()
 }
 
