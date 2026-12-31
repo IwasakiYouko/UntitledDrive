@@ -1117,18 +1117,7 @@ func (c *request) setupEnvReport(tok string) M {
 		defaultPool["fsType"] = bulkFs
 		// INS-06.1: planned user capacity, independent of current free space and reservations.
 		if backup, known := p["backupEnabled"].(bool); sentStatus == "pass" && pfs.total > 0 && known {
-			total, reserve := pfs.total, pfs.reserve
-			if budget := p.n("budget"); budget > 0 && budget < total {
-				total, reserve = budget, budget/10
-			}
-			system := defaultThumbnailCacheBytes + defaultOfficeCacheBytes + defaultHLSCacheBytes + defaultTmpCacheBytes
-			if backup {
-				system += 200_000_000_000 // STO-03: recovery budget, decimal bytes
-			}
-			if p.b("remoteEnabled") {
-				system += remoteStagingBudget
-			}
-			defaultPool["allocatable"] = max(int64(0), total-reserve-system)
+			defaultPool["allocatable"] = defaultPoolAllocatable(pfs, p.n("budget"), backup, p.b("remoteEnabled"))
 		}
 		sf := M{
 			"bulkFs":      bulkFs,

@@ -672,11 +672,25 @@ func (c *request) admin(p []string) any {
 	case "dashboard":
 		if c.method == "GET" {
 			x := c.one("select (select count(*) from users) users,(select count(*) from files where kind='file') files,(select count(*) from sessions where expires>now()) sessions,(select count(*) from jobs where status='queued') jobs,(select coalesce(sum(size),0) from blobs) used")
-			items, summary, _ := c.snapshotPools()
+			items, summary, pools := c.snapshotPools()
+			backup := c.settings("backup")
+			if enabled, known := backup["enabled"].(bool); known {
+				p := pools["default"]
+				if p != nil && p.driver == "local" && p.status == "active" && p.hasStorageFS && p.mountStatus != "unknown" && p.storageFS.total > 0 {
+					remote := false
+					for _, other := range pools {
+						if other.driver != "local" && other.status == "active" {
+							remote = true
+							break
+						}
+					}
+					summary["defaultPoolAllocatable"] = defaultPoolAllocatable(p.storageFS, p.budget, enabled, remote)
+				}
+			}
 			x["pools"] = items
 			x["poolSummary"] = summary
 			x["hardware"] = hardware()
-			x["backup"] = c.settings("backup").b("enabled")
+			x["backup"] = backup.b("enabled")
 			x["lastBackup"] = c.one("select created,size,verified from snapshots where status='ready' order by created desc limit 1")
 			x["backupStatus"] = c.backupStatusSummary()
 			x["risk"] = c.one(`select

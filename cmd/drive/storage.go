@@ -526,6 +526,23 @@ func osStatPoolFS(path string) (fsStats, error) {
 	}, nil
 }
 
+// Planned capacity for the default pool only. Free space, usage and in-flight
+// reservations affect current writability, not this total.
+func defaultPoolAllocatable(fs fsStats, budget int64, backup, remote bool) int64 {
+	total, reserve := fs.total, fs.reserve
+	if budget > 0 && budget < total {
+		total, reserve = budget, budget/10
+	}
+	system := defaultThumbnailCacheBytes + defaultOfficeCacheBytes + defaultHLSCacheBytes + defaultTmpCacheBytes
+	if backup {
+		system += 200_000_000_000 // STO-03: recovery budget, decimal bytes
+	}
+	if remote {
+		system += remoteStagingBudget
+	}
+	return max(int64(0), total-reserve-system)
+}
+
 func mountMagicOK(driver string, fsType int64) bool {
 	switch driver {
 	case "smb":

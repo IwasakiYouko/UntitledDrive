@@ -158,6 +158,52 @@ func TestPoolCapacityGroupsAndUnknownVsZero(t *testing.T) {
 	}
 }
 
+func TestDashboardDefaultPoolAllocatable(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	cookie := seedUserSession(d, "capacity-admin", "admin", 64<<20)
+	d.addPool("sibling", "Same filesystem", 0, 1)
+	const gb int64 = 1_000_000_000
+	fs := fsStats{dev: 202, total: 5000 * gb, reserve: 500 * gb, free: 3200 * gb, rawWritable: 2700 * gb}
+	prev := statPoolFS
+	t.Cleanup(func() {
+		statPoolFS = prev
+		clearObservedSeparateMount("sibling")
+	})
+	statPoolFS = func(path string) (fsStats, error) {
+		if path == bulk.Name() {
+			return fsStats{dev: 101, total: 100 * gb, reserve: 10 * gb}, nil
+		}
+		return fs, nil
+	}
+	summary := func() M {
+		t.Helper()
+		rec := callDrive("GET", "/api/v1/admin/dashboard", cookie, nil, nil)
+		if rec.Code != 200 {
+			t.Fatalf("dashboard: %d %s", rec.Code, rec.Body.String())
+		}
+		return M(decodeJSON(t, rec)["poolSummary"].(map[string]any))
+	}
+	s := summary()
+	if jsonInt64(t, s, "defaultPoolAllocatable") != 4290*gb || jsonInt64(t, s, "knownPhysicalFree") != 3200*gb || jsonInt64(t, s, "knownWritable") != 2700*gb {
+		t.Fatalf("default capacity and shared filesystem totals: %v", s)
+	}
+	if defaultPoolAllocatable(fs, 0, true, false) != 4090*gb || defaultPoolAllocatable(fs, 0, true, true) != 4090*gb-remoteStagingBudget {
+		t.Fatal("backup and remote staging must each reduce default capacity once")
+	}
+	d.rows("update pools set budget=$1 where id='default'", 1000*gb)
+	if got := jsonInt64(t, summary(), "defaultPoolAllocatable"); got != 690*gb {
+		t.Fatalf("expected one reserve on the lower budget, got %d", got)
+	}
+	d.rows("update pools set budget=$1 where id='default'", 200*gb)
+	if got := jsonInt64(t, summary(), "defaultPoolAllocatable"); got != 0 {
+		t.Fatalf("expected explicit zero, got %d", got)
+	}
+	fs.total = 0
+	if summary().has("defaultPoolAllocatable") {
+		t.Fatal("unknown filesystem total must not be reported as zero")
+	}
+}
+
 func TestPoolSelectionBoundaryAndWriteProtection(t *testing.T) {
 	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "sel-sup", "superadmin", 64<<20)

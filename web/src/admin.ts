@@ -1437,7 +1437,7 @@ function badPoolsNoticeEl(){
  el.setAttribute('role','status')
  return el
 }
-function poolSummaryCard(summary:Data){
+function poolSummaryCard(summary:Data,dashboard?:Data){
  const hasGroups=Array.isArray(summary.capacityGroups)
  const rawGroups:unknown[]=hasGroups?summary.capacityGroups:[]
  const groups:Data[]=rawGroups.filter(isPlainObj)
@@ -1459,6 +1459,17 @@ function poolSummaryCard(summary:Data){
    noWritable&&h('span','stateTag bad poolTag','▲ '+t('当前无可写池|No writable pools|書き込み可能プールなし'))
   )
  ]
+ if(dashboard){
+  const pool=Array.isArray(dashboard.pools)?dashboard.pools.find((p:unknown)=>isPlainObj(p)&&p.id==='default'):undefined
+  const capacity=(n:unknown)=>!finiteNonNeg(n)?t(unknownCap):n<10_000_000?formatDecimalSize(n):(n/1_000_000_000).toLocaleString(lang(),{maximumFractionDigits:2})+' GB'
+  kids.push(row(
+   h('strong','wrap',t('默认存储池（十进制）|Default storage pool (decimal units)|既定ストレージプール（10進表記）')),
+   h('span','wrap',t(poolUsedLabel)+' '+capacity(pool?.used)),
+   h('strong','wrap',t('可分配总容量|Total allocatable capacity|割り当て可能な総容量')+' '+capacity(summary.defaultPoolAllocatable)),
+   h('span','wrap',t(labels.physicalFree)+' '+capacity(pool?.physicalFree)),
+   h('span','wrap',t('当前可写|Currently writable|現在書き込み可能な容量')+' '+capacity(pool?.writable))
+  ))
+ }
  if(groups.length){
   const bulkGrp=typeof summary.bulkCapacityGroup==='string'?summary.bulkCapacityGroup:''
   for(const g of groups){
@@ -7029,7 +7040,7 @@ export function admin(key:string,signal?:AbortSignal){
     return lastBackupCard(v,data)
    }
    if(k==='poolSummary'){
-    return isPlainObj(v)?poolSummaryCard(v):poolSummaryUnavailableCard()
+    return isPlainObj(v)?poolSummaryCard(v,isDashboard?data:undefined):poolSummaryUnavailableCard()
    }
    if(k==='jobSummary'){
     return isPlainObj(v)?jobQueueCard(v):jobQueueUnavailableCard()
