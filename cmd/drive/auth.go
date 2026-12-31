@@ -2096,6 +2096,7 @@ func (c *request) resetPassword(uid, p string) {
 	c.queueEvictUser(uid, "auth_changed")
 	c.audit("password-reset", uid)
 	c.notify(uid, "账号密码已重置，所有登录设备均已下线")
+	c.queueAccountSecurityEmail(uid, "password_reset")
 }
 func verifyTotpCode(secret, code string) (int64, bool) {
 	limit("otp", 12)

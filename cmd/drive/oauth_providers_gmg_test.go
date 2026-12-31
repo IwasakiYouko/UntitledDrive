@@ -633,8 +633,22 @@ func TestGoogleMicrosoftGitHubCoexistencePerChannelConfigAndBindFlow(t *testing.
 	}
 
 	// Generic OIDC now works end-to-end alongside Google & Microsoft.
+	smtpAddr, gotMails := startFakeLoopbackSMTP(t)
+	t.Setenv("DRIVE_SMTP", smtpAddr)
+	t.Setenv("DRIVE_FROM", "noreply@example.test")
+	d.rows(`update settings set vals=vals||'{"enabled":true}'::jsonb where section='smtp'`)
+	d.rows(`update users set email='owner@example.test',verified=true,preferences='{"language":"ja"}' where id='gmg-user'`)
 	if bOidc := runUserOAuth("oidc", "oidc-bind-1", cookieUser); bOidc.Code != 200 || decodeJSON(t, bOidc).s("provider") != "oidc" {
 		t.Fatalf("bind generic oidc expected 200, got %d %s", bOidc.Code, bOidc.Body.String())
+	}
+	// OTP-06.1: never use the provider's email or notify twice for the same binding.
+	mails := gotMails()
+	if len(mails) != 1 || mails[0].rcpt != "<owner@example.test>" ||
+		!strings.Contains(extractPlainTextPart(t, mails[0].body), "外部アカウントが新たに連携されました") {
+		t.Fatal("expected one binding notice at the verified account address")
+	}
+	if r := runUserOAuth("oidc", "oidc-bind-2", cookieUser); r.Code != 200 || len(gotMails()) != 1 {
+		t.Fatal("repeating an existing binding must not send another notice")
 	}
 	if lOidc := runUserOAuth("oidc", "oidc-login-1", ""); lOidc.Code != 200 || decodeJSON(t, lOidc).s("id") != "gmg-user" {
 		t.Fatalf("login generic oidc expected gmg-user, got %d %s", lOidc.Code, lOidc.Body.String())
@@ -655,8 +669,15 @@ func TestGoogleMicrosoftGitHubCoexistencePerChannelConfigAndBindFlow(t *testing.
 	if d.one("select count(*) n from notifications where uid=$1 and message=$2", "gmg-user", "已解除快捷登录方式（google）").n("n") != 1 {
 		t.Fatal("expected one security notification for one unlink")
 	}
+	// OTP-06.2: a rejected notification is logged without undoing the new binding.
+	failAddr, closeSMTP := startMockSMTP(t, true)
+	defer closeSMTP()
+	t.Setenv("DRIVE_SMTP", failAddr)
 	if r := runUserOAuth("google", "g-ok", cookieUser); r.Code != 200 {
 		t.Fatalf("relink google: HTTP %d", r.Code)
+	}
+	if d.one("select count(*) n from mail_logs where actor='gmg-user' and purpose='security' and status='failed'").n("n") != 1 {
+		t.Fatal("expected one failed security email log after relinking")
 	}
 	idents = decodeJSON(t, callDrive("GET", "/api/v1/identities", cookieUser, nil, nil))["items"].([]any)
 	var relinked M

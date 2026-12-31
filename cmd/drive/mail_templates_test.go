@@ -109,7 +109,7 @@ func TestMailTemplatesFourKindsThreeLanguagesAndNoExternalResources(t *testing.T
 			t.Fatalf("reset_link (%s) missing URL or 15m validity", lg)
 		}
 
-		for _, ev := range []string{"new_device", "login_lock", "email_changed", "admin_email_updated", "admin_clear_totp", "account_approved"} {
+		for _, ev := range []string{"new_device", "login_lock", "password_reset", "identity_bound", "email_changed", "admin_email_updated", "admin_clear_totp", "account_approved"} {
 			sec := renderMailTemplate(mailKindSecurity, lg, brand, mailTemplateParams{SecurityEvent: ev, DeviceBrowser: "Chrome", DeviceOS: "Linux"}, true)
 			checkRendered(t, "security:"+ev, lg, sec)
 		}

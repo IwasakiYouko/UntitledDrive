@@ -189,6 +189,36 @@ func localizedSecurityEvent(event, browser, osName, customDetail, lang string) (
 				"您的账号因多次密码登录失败已暂时锁定。",
 				"如非本人操作，请在解锁后修改密码并开启二次验证。"
 		}
+	case "password_reset":
+		switch lang {
+		case "en":
+			return "Your password was reset",
+				"Your account password was reset and all devices were signed out.",
+				"If this was not you, contact an administrator immediately."
+		case "ja":
+			return "パスワードの再設定が完了しました",
+				"パスワードが再設定され、すべての端末からログアウトしました。",
+				"お心当たりがない場合は、直ちに管理者へご連絡ください。"
+		default:
+			return "密码重设成功",
+				"您的账号密码已重设，所有设备均已退出登录。",
+				"如非本人操作，请立即联系管理员。"
+		}
+	case "identity_bound":
+		switch lang {
+		case "en":
+			return "New sign-in method linked",
+				"A third-party account was linked to your account for sign-in.",
+				"If this was not you, contact an administrator immediately."
+		case "ja":
+			return "外部アカウントの連携通知",
+				"ログイン用の外部アカウントが新たに連携されました。",
+				"お心当たりがない場合は、直ちに管理者へご連絡ください。"
+		default:
+			return "新增快捷登录方式",
+				"您的账号已绑定新的第三方账号，可用于快捷登录。",
+				"如非本人操作，请立即联系管理员。"
+		}
 	case "email_changed":
 		switch lang {
 		case "en":

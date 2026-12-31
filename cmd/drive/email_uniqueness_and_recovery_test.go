@@ -107,6 +107,9 @@ func TestEmailUniquenessAdminEditAndRecoveryResetLink(t *testing.T) {
 	if r := callDrive("POST", "/api/v1/reset", "", jsonPayload(M{"token": recBody.s("token"), "password": "RecoveredPwd!2026"}), jsonHdr); r.Code != 204 {
 		t.Fatalf("complete recovery reset expected 204, got %d %s", r.Code, r.Body.String())
 	}
+	if len(gotMails()) != len(mails) {
+		t.Fatal("password reset must not email an unverified address")
+	}
 	if r := callDrive("POST", "/api/v1/login", "", jsonPayload(M{"username": "recover-lost@example.test", "password": "RecoveredPwd!2026"}), jsonHdr); r.Code != 200 {
 		t.Fatalf("ACC-12.4 login with admin-set email + recovered password expected 200, got %d %s", r.Code, r.Body.String())
 	}
@@ -121,5 +124,22 @@ func TestEmailUniquenessAdminEditAndRecoveryResetLink(t *testing.T) {
 	mails = gotMails()
 	if len(mails) != 2 || !strings.Contains(mails[1].rcpt, "fresh1@example.test") || !strings.Contains(mails[1].body, mailBody.s("token")) {
 		t.Fatalf("AUTH-09 expected reset link email to fresh1@example.test, got %+v", mails)
+	}
+
+	// OTP-06.1: only a committed reset sends the account owner a separate notice.
+	d.rows(`update users set preferences='{"language":"en"}' where id='u-em-1'`)
+	reset := func(p string) int {
+		return callDrive("POST", "/api/v1/reset", "", jsonPayload(M{"token": mailBody.s("token"), "password": p}), jsonHdr).Code
+	}
+	if reset("") != 400 || len(gotMails()) != len(mails) {
+		t.Fatal("rejected reset must not send a security email")
+	}
+	if reset(id()) != 204 {
+		t.Fatal("verified account password reset failed")
+	}
+	after := gotMails()
+	if len(after) != len(mails)+1 || after[len(mails)].rcpt != "<fresh1@example.test>" ||
+		!strings.Contains(extractPlainTextPart(t, after[len(mails)].body), "Your account password was reset") {
+		t.Fatal("expected one password reset notice at the verified account address")
 	}
 }

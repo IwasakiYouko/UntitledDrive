@@ -598,6 +598,7 @@ func (c *request) identityWithProvider(providerKey, label, sub, bind, inviteTok,
 		c.rows("insert into identities(provider,subject,uid) values($3,$1,$2)", sub, c.uid, label)
 		c.audit("bind", label)
 		c.notify(c.uid, fmt.Sprintf("已绑定快捷登录方式（%s）", label))
+		c.queueAccountSecurityEmail(c.uid, "identity_bound")
 		return M{"provider": label}
 	}
 	x := c.one("select i.uid,u.role,u.status from identities i join users u on u.id=i.uid where i.provider=$2 and i.subject=$1", sub, label)

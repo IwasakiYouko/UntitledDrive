@@ -185,6 +185,23 @@ func sendSecurityNoticeMIMEBestEffort(to string, rm renderedMail, logo *mailInli
 	sendPurposeMIMEBestEffort(to, rm, logo, "security", actor)
 }
 
+func (c *request) queueAccountSecurityEmail(uid, event string) {
+	if configured, _ := smtpConfiguredStatus(); !configured || !c.optionalSettings("smtp").b("enabled") {
+		return
+	}
+	// Only the account's verified address, never an address from the provider or request.
+	u := c.one("select email from users where id=$1 and verified", uid)
+	to := strings.TrimSpace(u.s("email"))
+	if !validEmailFormat(to) {
+		return
+	}
+	brand, logo := c.siteBrandAndLogo()
+	rm := renderMailTemplate(mailKindSecurity, c.mailLangForUser(uid), brand, mailTemplateParams{SecurityEvent: event}, logo != nil)
+	c.onCommit = append(c.onCommit, func() {
+		sendSecurityNoticeMIMEBestEffort(to, rm, logo, uid)
+	})
+}
+
 // queueRegistrationVerifyOTP implements ACC-02: when SMTP is enabled and the newly activated user
 // provided a valid email, issue a 10-minute purpose='verify' OTP challenge and queue best-effort
 // delivery after commit using the "register" OTP template without ever blocking registration.
