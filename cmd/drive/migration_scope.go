@@ -14,6 +14,9 @@ var migrationScopeMigration string
 //go:embed migrations/jobs_003.sql
 var migrationExpiryMigration string
 
+//go:embed migrations/jobs_004.sql
+var migrationReadbackMigration string
+
 const invalidMigrationScope = "迁移范围已失效或对象归属已变化，请核对后重试或取消任务"
 
 // Only the legacy whole-pool request carries a top-level targetId. An old
@@ -256,6 +259,7 @@ func remoteMigrationDriver(driver string) bool {
 }
 
 const remoteMigrationFailed = "迁移的远端传输失败，源位置未切换，请检查目标后重试任务"
+const remoteMigrationMismatch = "迁移的远端副本回读校验失败，源位置未切换，请检查目标后重试任务"
 const remoteMigrationMissing = "迁移缺少有效的远端传输记录，源位置未切换"
 
 func (d *db) wholeRemoteMigration(j M) bool {
@@ -303,13 +307,16 @@ func (d *db) restageExpiredReplica(j M, blob string, tr M) bool {
 }
 
 // A ready local staging file is not a remote receipt.
-func (d *db) waitMigrationReplica(j, b M, status string) {
+func (d *db) waitMigrationReplica(j, b, transfer M) {
 	blob := b.s("id")
 	state, reason := "queued", ""
-	switch status {
+	switch transfer.s("status") {
 	case "queued":
 	case "failed":
 		state, reason = "failed", remoteMigrationFailed
+		if transfer.b("readback_mismatch") {
+			reason = remoteMigrationMismatch
+		}
 	default:
 		fail(409, "migration_receipt", remoteMigrationMissing)
 	}

@@ -2750,8 +2750,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 			t.Fatalf("schemaMigrations[%d].rev=%d want %d", i, step.rev, i+1)
 		}
 	}
-	if expectedStorageRevision() != 34 {
-		t.Fatalf("expectedStorageRevision=%d want 34", expectedStorageRevision())
+	if expectedStorageRevision() != 35 {
+		t.Fatalf("expectedStorageRevision=%d want 35", expectedStorageRevision())
 	}
 	for i, step := range storageMigrations {
 		if step.rev != int64(i+1) {
@@ -2823,8 +2823,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		runStartupBootstrap(emptyState)
 		onStorageMigrationApply = nil
 
-		if len(applied) != 34 {
-			t.Fatalf("fresh DB expected 34 storage migrations applied, got %v", applied)
+		if len(applied) != 35 {
+			t.Fatalf("fresh DB expected 35 storage migrations applied, got %v", applied)
 		}
 		for i, rev := range applied {
 			if rev != int64(i+1) {
@@ -2840,7 +2840,7 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		if v := de.one("select array_agg(v order by v)::text v from schema_version").s("v"); v != "{1,2,3,4}" {
 			t.Fatalf("unexpected fresh schema_version: %s", v)
 		}
-		if v := de.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34}" {
+		if v := de.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35}" {
 			t.Fatalf("unexpected fresh storage_revision: %s", v)
 		}
 		if de.one("select 1 x from information_schema.tables where table_schema='drive' and table_name='known_devices'") == nil ||
@@ -2866,8 +2866,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		facts := M(dbChk["facts"].(map[string]any))
 		if dbChk.s("status") != "pass" || dbChk.s("code") != "ok" ||
 			jsonInt64(t, facts, "schemaVersion") != 4 ||
-			jsonInt64(t, facts, "storageRevision") != 34 ||
-			jsonInt64(t, facts, "expectedStorageRevision") != 34 {
+			jsonInt64(t, facts, "storageRevision") != 35 ||
+			jsonInt64(t, facts, "expectedStorageRevision") != 35 {
 			t.Fatalf("unexpected database setup check: %v", dbChk)
 		}
 		if p, ok := catchProblem(func() {
@@ -3040,8 +3040,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		runStartupBootstrap(v3State)
 		onStorageMigrationApply = nil
 
-		if len(applied) != 31 {
-			t.Fatalf("v3->v34 retry expected 31 applied revisions (4..34), got %v", applied)
+		if len(applied) != 32 {
+			t.Fatalf("v3->v35 retry expected 32 applied revisions (4..35), got %v", applied)
 		}
 		for i, rev := range applied {
 			if rev != int64(i+4) {
@@ -3051,7 +3051,7 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		if token != "" {
 			t.Fatal("populated upgraded instance must not issue a setup token")
 		}
-		if v := d3.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34}" {
+		if v := d3.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35}" {
 			t.Fatalf("unexpected upgraded storage_revision: %s", v)
 		}
 		if d3.one("select 1 x from information_schema.tables where table_schema='drive' and table_name='copy_jobs'") == nil ||
@@ -3404,8 +3404,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		runStartupBootstrap(v17State)
 		onStorageMigrationApply = nil
 
-		if len(applied) != 17 {
-			t.Fatalf("v17->v34 retry expected 17 applied revisions (18..34), got %v", applied)
+		if len(applied) != 18 {
+			t.Fatalf("v17->v35 retry expected 18 applied revisions (18..35), got %v", applied)
 		}
 		for i, rev := range applied {
 			if rev != int64(i+18) {
@@ -3415,7 +3415,7 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 		if token != "" {
 			t.Fatal("populated v17->v29 upgraded instance must not issue a setup token")
 		}
-		if v := d17.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34}" {
+		if v := d17.one("select array_agg(v order by v)::text v from storage_revision").s("v"); v != "{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35}" {
 			t.Fatalf("unexpected v17->v29 upgraded storage_revision: %s", v)
 		}
 		if lnkUp := d17.settings("links"); lnkUp.n("maxDays") != 45 || lnkUp.s("monthlyAction") != "reject" {

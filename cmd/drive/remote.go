@@ -504,6 +504,7 @@ func (d *db) push() (release func()) {
 	pool, obj := t.s("pool"), t.s("object")
 	stage, token := t.s("stage"), ""
 	var route M
+	checkingObject := false
 	if stage != "" {
 		if !d.one("select pg_try_advisory_xact_lock(915277) ok").b("ok") ||
 			d.one("select from live_redirect_claims where object=$1", obj) != nil {
@@ -515,17 +516,19 @@ func (d *db) push() (release func()) {
 			if token != "" {
 				d.finishRedirectIO(obj, token)
 			}
-			if pr, ok := v.(problem); ok && (pr.code == "readonly" || pr.code == "offline") {
+			pr, ok := v.(problem)
+			if ok && (pr.code == "readonly" || pr.code == "offline") {
 				return
 			}
 			_, interrupted := v.(stagingInterrupted)
 			// Cap the existing linear backoff at its third step. Keep the
 			// first failure time across network retries for the 24h alert.
-			d.rows(`update transfers set attempts=attempts+1,
+			d.rows(`update transfers set attempts=attempts+1,readback_mismatch=$5,
 				status=case when (attempts>=2 and not $3::boolean) or exists(select from pools p join remote_health h on h.endpoint=p.endpoint_id where p.id=$1 and h.halted) then 'failed' else 'queued' end,
 				retry_at=case when $3::boolean then clock_timestamp() else now() end + make_interval(secs=>30*(least(attempts,2)+1)+random()*20),
 				updated=case when $3::boolean and attempts>0 then updated else now() end
-				where pool=$1 and object=$2 and status='queued' and remote_name=$4`, pool, obj, interrupted, t.s("remote_name"))
+				where pool=$1 and object=$2 and status='queued' and remote_name=$4`, pool, obj, interrupted, t.s("remote_name"),
+				checkingObject && ok && pr.code == "integrity")
 		}
 	}()
 	d.checkPool(pool, true)
@@ -574,17 +577,30 @@ func (d *db) push() (release func()) {
 	if ticket := t.s("ticket"); ticket != "" {
 		consumeUnissued(pool, obj, key, ticket)
 	}
+	// A marker mismatch or an invalid local staging file is not a bad remote object.
+	readback := func() bool {
+		checkingObject = true
+		var found bool
+		if recoverable {
+			found = p.stagedReadback(key, t.n("size"), t.s("hash"))
+		} else {
+			p.read(key, t.n("size"), t.s("hash"), io.Discard)
+			found = true
+		}
+		checkingObject = false
+		return found
+	}
 	var writeStart time.Time
 	if recoverable {
 		// Reconcile the persisted name before retransmitting after a lost
 		// reply. SFTP has no conditional create, so check even on first use.
-		found := (t.n("attempts") > 0 || p.Driver == "sftp") && p.stagedReadback(key, t.n("size"), t.s("hash"))
+		found := (t.n("attempts") > 0 || p.Driver == "sftp") && readback()
 		if !found {
 			writeStart = time.Now()
 			if !p.stagingRequest("PUT", key, f, io.Discard) {
 				writeStart = time.Time{} // Conditional conflict: readback alone is not a write sample.
 			}
-			if !p.stagedReadback(key, t.n("size"), t.s("hash")) {
+			if !readback() {
 				fail(503, "remote", "远端对象尚未确认")
 			}
 		}
@@ -605,7 +621,7 @@ func (d *db) push() (release func()) {
 			writeStart = time.Now()
 			p.transfer("PUT", key, f, io.Discard)
 		}
-		p.read(key, t.n("size"), t.s("hash"), io.Discard)
+		readback()
 	}
 	verifiedAt := time.Now()
 	if stage != "" {
@@ -631,7 +647,7 @@ func (d *db) push() (release func()) {
 		// Publish the verified retry and move only its outstanding expiry
 		// binding. The worker still holds the original transfer's row lock.
 		require(d.one(`with finished as (
-			update transfers set remote_name=$3,status='done',updated=now()
+			update transfers set remote_name=$3,status='done',readback_mismatch=false,updated=now()
 			where pool=$1 and object=$2 and status='queued' and remote_name=$4
 			returning pool,object,remote_name
 		), rebound as (
@@ -640,7 +656,7 @@ func (d *db) push() (release func()) {
 			where e.pool=f.pool and e.object=f.object and e.remote_name=$4 and not e.collected
 		) select object from finished`, pool, obj, key, t.s("remote_name")))
 	} else {
-		d.rows("update transfers set remote_name=$3,status='done',updated=now() where pool=$1 and object=$2", pool, obj, key)
+		d.rows("update transfers set remote_name=$3,status='done',readback_mismatch=false,updated=now() where pool=$1 and object=$2", pool, obj, key)
 	}
 	if job := t.s("sample_job"); job != "" && remoteMigrationDriver(p.Driver) && !writeStart.IsZero() && t.n("size") > 0 {
 		// The receipt is usable only after the matching transfer and switch commit.

@@ -1202,7 +1202,7 @@ func (d *db) runJob() {
 	verifiedOnDest := false
 	remoteMove := j.s("kind") == "migrate" && remoteMigrationDriver(ev.driver)
 	if remoteMove {
-		tr := d.one("select status,remote_name from transfers where pool=$1 and object=$2", dest, blob)
+		tr := d.one("select status,remote_name,readback_mismatch from transfers where pool=$1 and object=$2", dest, blob)
 		if awaiting == blob && !hasReplica {
 			if !d.restageExpiredReplica(j, blob, tr) {
 				committedStep = true
@@ -1215,7 +1215,7 @@ func (d *db) runJob() {
 		}
 		if hasReplica {
 			if tr.s("status") != "done" {
-				d.waitMigrationReplica(j, b, tr.s("status"))
+				d.waitMigrationReplica(j, b, tr)
 				committedStep = true
 				return
 			}
@@ -1423,7 +1423,7 @@ func (d *db) runJob() {
 			if tr.s("status") != "queued" {
 				fail(409, "migration_receipt", remoteMigrationMissing)
 			}
-			d.waitMigrationReplica(j, b, "queued")
+			d.waitMigrationReplica(j, b, tr)
 			committedStep = true
 			return
 		}

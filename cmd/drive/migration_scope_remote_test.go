@@ -47,7 +47,8 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	d.rows("update transfers set status='failed' where pool=$1 and object='other'", dst)
 	other := d.one("select remote_name from transfers where pool=$1 and object='other'", dst).s("remote_name")
 	var stored []byte
-	var readbacks int
+	var storedKey, corruptKey string
+	var readbacks, mismatches int
 	reject := true
 	remoteExec = func(got profile, op, name string, file *os.File, out io.Writer) (string, int) {
 		if got != p || name == other {
@@ -62,9 +63,15 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 			var err error
 			stored, err = io.ReadAll(file)
 			must(err)
+			storedKey = name
 		} else if op == "GET" {
-			if stored == nil {
+			if stored == nil || name != storedKey {
 				return "404", 22
+			}
+			if name == corruptKey {
+				mismatches++
+				_, _ = io.WriteString(out, "dAta") // Correct length, wrong SHA-256.
+				return "200", 0
 			}
 			readbacks++
 			_, _ = out.Write(stored)
@@ -261,14 +268,33 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	for range 3 {
 		push("move")
 	}
-	if j := step(); j.s("status") != "failed" || j.n("remoteFailed") != 1 || j.n("done") != 0 {
-		t.Fatalf("failed transfer lost attribution: %v", j)
+	retry := func(reason string) {
+		t.Helper()
+		if j := step(); j.s("status") != "failed" || j.s("error") != reason || j.n("remoteFailed") != 1 || j.n("done") != 0 {
+			t.Fatalf("failed transfer lost attribution: %v", j)
+		}
+		checkSource()
+		if r := callDrive("POST", "/api/v1/admin/jobs/"+job+"/retry", admin, nil, nil); r.Code != 200 {
+			t.Fatalf("retry: HTTP %d", r.Code)
+		}
 	}
-	checkSource()
-	if r := callDrive("POST", "/api/v1/admin/jobs/"+job+"/retry", admin, nil, nil); r.Code != 200 {
-		t.Fatalf("retry: HTTP %d", r.Code)
-	}
+	retry(remoteMigrationFailed)
 	reject = false
+	// A successful PUT followed by corrupt readbacks must not switch the source.
+	corruptKey = d.one("select remote_name from transfers where pool=$1 and object='move'", dst).s("remote_name")
+	for range 3 {
+		push("move")
+	}
+	if mismatches != 3 || string(stored) != "data" {
+		t.Fatal("expected a successful upload and three bad readbacks")
+	}
+	if r := callDrive("GET", "/api/v1/files/move/download", user, nil, nil); r.Code != 200 || r.Body.String() != "data" {
+		t.Fatal("source unreadable after corrupt readback")
+	}
+	retry(remoteMigrationMismatch)
+	if d.one("select from transfers where pool=$1 and object='move' and status='queued' and remote_name<>$2 and not readback_mismatch", dst, corruptKey) == nil {
+		t.Fatal("retry did not isolate the failed receipt")
+	}
 	push("move")
 	if e := preview(versions); e.n("objects") != versions-1 || e.n("writeBytes") != total-5 || e.n("reusableBytes") != 4 {
 		t.Fatalf("verified replica counted as a new upload: %v", e)

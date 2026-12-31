@@ -52,7 +52,7 @@ func (d *db) retryPoolTransfers(pool string) {
 		and not exists(select from transfer_holds h where h.pool=t.pool and h.object=t.object)
 		for update of t
 	), rotated as (
-		update transfers t set attempts=0,status='queued',retry_at=now(),
+		update transfers t set attempts=0,status='queued',readback_mismatch=false,retry_at=now(),
 			remote_name=case when exists(select from upload_routes u where u.object=t.object and u.target=t.pool)
 			then t.remote_name else replace(gen_random_uuid()::text,'-','') end
 		from failed f where t.pool=f.pool and t.object=f.object and t.remote_name=f.remote_name and t.status='failed'
@@ -68,7 +68,7 @@ func (d *db) requeueReplica(pool, obj string) {
 		and not exists(select from transfer_holds where pool=$1 and object=$2)
 		for update of t
 	), rotated as (
-		update transfers t set status='queued',attempts=0,retry_at=now(),
+		update transfers t set status='queued',attempts=0,readback_mismatch=false,retry_at=now(),
 			remote_name=replace(gen_random_uuid()::text,'-',''),updated=now()
 		from prior p where t.pool=p.pool and t.object=p.object and t.remote_name=p.remote_name and t.status<>'held'
 		returning t.pool,t.object,t.remote_name,p.remote_name as prior_name
