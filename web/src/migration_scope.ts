@@ -6,9 +6,9 @@ export const scopeLabel='迁移范围|Migration scope|移行範囲'
 const choices:Record<string,string>={
  all:'整池|Whole pool|プール全体',
  user:'文件所有者|File owner|ファイル所有者',
- group:'所有者所属组|Owner group|所有者のグループ',
- before:'所有版本均早于|All versions before|すべての版が次の日付より前',
- larger:'内容大小大于（字节）|Object size greater than (bytes)|次のサイズを超える内容（バイト）'
+ group:'文件所有者所在的用户组|File owner’s group|ファイル所有者の所属グループ',
+ before:'所有版本的创建日期早于|All versions created before|全バージョンの作成日が指定日より前',
+ larger:'文件大小大于（字节）|File size greater than (bytes)|指定サイズを超えるファイル（バイト）'
 }
 const choose='请选择|Choose an option|選択してください'
 export type MigrationScope={kind:string;value:string;timezone?:string}
@@ -16,8 +16,17 @@ export function scopeText(scope:Data|null|undefined){
  if(scope==null)return t(choices.all)
  const {kind,value,timezone,count}=scope
  if(!Object.hasOwn(choices,kind)||kind==='all'||!value)return t('范围待核对|Verify scope|範囲を要確認')
- return t(choices[kind])+'：'+value+(timezone?' 00:00 '+timezone:'')+
-  (typeof count==='number'?' · '+t('入队对象数|Objects queued|登録件数')+' '+count:'')
+ let description:string
+ if(kind==='before'){
+  if(!timezone)return t('范围待核对|Verify scope|範囲を要確認')
+  description=t('使用同一份内容的所有版本均创建于 %time 之前|All versions using the same content were created before %time|同じ内容を使用するすべてのバージョンが %time より前に作成されたもの').replace('%time',value+' 00:00 ('+timezone+')')
+ }else if(kind==='larger'){
+  description=t('文件大小大于 %n 字节|File size in bytes: greater than %n|ファイルサイズが %n バイトを超えるもの').replace('%n',value)
+ }else{
+  description=t(kind==='user'?'文件所有者 ID|File owner ID|ファイル所有者のID':'文件所有者所在的用户组 ID|File owner’s group ID|ファイル所有者の所属グループID')+'：'+value
+ }
+ return description+
+  (typeof count==='number'?' · '+t('创建任务时匹配的内容：%n 份|Items matched when the job was created: %n|タスク作成時の対象：%n 件').replace('%n',String(count)):'')
 }
 export function matchesScope(j:Data,want:MigrationScope|null){
  const s=j.migrationScope
@@ -45,22 +54,23 @@ export function migrationETA(j:Data){
  return t('约 %time。按本任务最近一次上传和回读校验的实测速率估算。不含任务排队、调度等待和暂停时间，也不含等待副本回收或重试的时间。|About %time at the measured rate of this job’s latest upload and readback verification. This excludes queueing and scheduling delays, pauses, and waits for replica cleanup or retries.|約 %time。このタスクの直近のアップロードと読み戻し検証の実測速度から算出しています。キューやスケジュールの待ち時間、一時停止時間、レプリカの回収や再試行の待ち時間は含みません。').replace('%time',duration)
 }
 
-export const endedWithSkips='已结束，含未迁移项|Finished with skipped objects|処理終了（未移行の項目あり）'
+export const endedWithSkips='已结束，含未迁移项|Finished with skipped items|処理終了（未移行の項目あり）'
 export function migrationSkips(j:Data){
  if(j.kind!=='migrate'||!(j.skippedItems>0))return ''
  const reasons=[
   t('跳过（未迁移，重试不再处理）|Skipped (not migrated or retried)|スキップ（未移行、再試行の対象外）')+' '+j.skippedItems,
-  t('已无版本引用|No remaining version references|参照する版なし')+' '+j.skippedUnreferenced,
-  t('版本时间不再符合范围|Version date no longer in scope|版の作成日時が対象外に変更')+' '+j.skippedDateChanged
+  t('已无版本使用：|No versions left using the content: |使用中のバージョンなし：')+j.skippedUnreferenced,
+  t('版本创建时间不再符合条件：|Outside the selected date range: |バージョンの作成日時が対象外：')+j.skippedDateChanged
  ]
  return reasons.join(' · ')
 }
 
+let scopeHintSeq=0
 export function migrationPicker(changed:()=>void){
  const kind=select('scopeKind',choices,'all')
  const zone=activeTimezone()||Intl.DateTimeFormat().resolvedOptions().timeZone
  const detail=div()
- const controls=h('fieldset','stack card',h('legend','',t(scopeLabel)),field('按范围迁移|Move by|対象の指定',kind,true),detail)
+ const controls=h('fieldset','stack card',h('legend','',t(scopeLabel)),field('筛选条件|Filter by|絞り込み条件',kind,true),detail)
  const confirmed=input('confirmScope','checkbox')
  const confirmation=field('已核对来源、目标与迁移范围|I checked the source, target and scope|移行元・移行先・範囲を確認しました',confirmed,true)
  let value:HTMLInputElement|HTMLSelectElement|null=null
@@ -82,9 +92,12 @@ export function migrationPicker(changed:()=>void){
   value=null
   detail.replaceChildren()
   const k=kind.value
-  if(k!=='all')detail.append(hint('仅迁移入队时有版本引用且归属唯一的匹配内容，同一内容只迁一次。失去全部版本引用的内容会跳过。任务结束不代表源池已清空。|Only matching objects with version references and a single owner at queue time move, once each. Objects losing all references are skipped. The source may still contain data.|登録時に版から参照され、所有者が一人の対象だけを一度ずつ移行します。参照がすべてなくなった内容はスキップします。終了しても移行元が空とは限りません。'))
+  if(k!=='all')detail.append(hint('创建任务时确定迁移范围。只迁移符合条件、仍有文件版本使用且仅属于一位用户的内容。多个版本共用的内容只迁一次，已无版本使用的内容会跳过。任务结束不代表源池已清空。|The selection is fixed when the job is created. Only matching content with a single owner and at least one file version is included. Content shared by versions moves once. Content no longer used by any version is skipped. The source pool may still contain data when the job ends.|タスク作成時に条件を満たし、所有者が1人で、少なくとも1つのファイルバージョンが使用するデータが対象です。複数のバージョンで共用するデータは1回だけ移行し、どのバージョンも使用しなくなったデータはスキップします。終了後も移行元プールにデータが残ることがあります。'))
   if(k==='larger'||k==='before'){
    const v=input('scopeValue',k==='before'?'date':'text')
+   const rule=hint('')
+   rule.id='migration-scope-rule-'+(++scopeHintSeq)
+   v.setAttribute('aria-describedby',rule.id)
    if(k==='larger'){
     v.inputMode='numeric'
     v.pattern='0|[1-9][0-9]{0,18}'
@@ -93,14 +106,14 @@ export function migrationPicker(changed:()=>void){
      v.setCustomValidity(tooLarge?t('字节数过大|Byte count too large|バイト数が大きすぎます'):'')
      invalidate()
     }
-    detail.append(hint('请输入非负整数字节数，不含等于该值的内容。|Use a nonnegative byte count. Equal sizes are excluded.|0 以上の整数をバイト単位で入力してください。同じ大きさは対象外です。'))
+    rule.textContent=t('请输入 0 或正整数字节数，不要在数字前补 0。按每份内容的大小筛选，等于此值的不迁移。|Enter zero or a positive whole number of bytes without leading zeros. Each item is checked separately. Items of exactly this size are excluded.|バイト単位で 0 以上の整数を入力してください。先頭に余分な 0 を付けないでください。データごとにサイズを判定し、指定値と同じものは除外します。')
    }else{
     v.min='0001-01-01';v.max='9999-12-31'
     v.oninput=invalidate
-    detail.append(hint(t('所有引用版本（含历史版本和回收站）都须创建于所选日期零点之前。还原等操作产生的新版本超出范围时跳过该内容。|All referencing versions, including history and trash, must predate midnight on the selected date. If a new or restored version falls outside this range, the object is skipped.|履歴・ゴミ箱を含むすべての参照版が指定日の午前 0 時より前に作成された内容に限ります。復元などで対象外の版ができた場合はスキップします。')+' '+zone))
+    rule.textContent=t('按 %zone 时区计算。使用同一份内容的所有版本（含历史版本和回收站中的版本）都须创建于所选日期的 00:00 之前。还原等操作产生的新版本若不符合条件，将跳过该内容。|Time zone: %zone. All versions using the same content, including past versions and those in the trash, must have been created before 00:00 on the selected date. If a new or restored version falls outside this range, the content is skipped.|タイムゾーン：%zone。同じ内容を使用するすべてのバージョン（履歴・ゴミ箱を含む）が指定日の 0 時より前に作成されている必要があります。復元などで条件を満たさないバージョンができた場合、その内容はスキップします。').replace('%zone',zone)
    }
    value=v
-   detail.append(field(choices[k],v,true))
+   detail.append(rule,field(choices[k],v,true))
   }else if(k==='user'||k==='group'){
    const users=k==='user',key=input('scopeSearch','search')
    key.maxLength=100
@@ -129,7 +142,7 @@ export function migrationPicker(changed:()=>void){
      for(const item of response.items){
       if(typeof item?.id!=='string'||!item.id)continue
       const name=users?'@'+item.username:item.name
-      picker.add(new Option(name+' · '+item.id,item.id))
+      picker.add(new Option(name+' · ID: '+item.id,item.id))
      }
      page=n
      prev.disabled=n===1;next.disabled=!response.hasMore

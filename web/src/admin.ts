@@ -854,7 +854,7 @@ function poolJobDetailFacts(j:Data):HTMLElement{
  const eta=migrationETA(j)
  if(eta)addRow(migrationTimeLabel,eta)
  if(kind==='migrate')addRow(scopeLabel,scopeText(j.migrationScope))
- if(skipped)addRow('未迁移明细|Skipped objects|未移行の内訳',skipped)
+ if(skipped)addRow('未迁移明细|Skipped items|未移行の内訳',skipped)
  addRow(labels.sourceName,formatPoolJobEndpoint(j.sourceName,j.source,'source'))
  addRow(labels.targetName,formatPoolJobEndpoint(j.targetName,j.target,'target'))
  if(dstDriver)addRow('目标存储池驱动|Target pool driver|移行先プールドライバ',dstDriver==='local'?t('本地文件系统|Local filesystem|ローカルファイルシステム'):dstDriver)
@@ -5805,7 +5805,7 @@ function records(key:string,signal?:AbortSignal){
        let shownErr:unknown=e
        if(e instanceof ApiError&&e.code==='migration_empty'){
         if(picker){picker.confirmed.checked=false;remoteInput.value=''}
-        shownErr=Error(t('范围内没有符合条件的对象，请核对选择。未创建任务。|No eligible objects in this scope. Check the selection. No job was created.|対象範囲に一致する内容がありません。選択を確認してください。タスクは作成されませんでした。'))
+        shownErr=Error(t('所选范围内没有符合条件的文件内容，请核对选择。未创建任务。|No file content matches the selected scope. Check your selection. No job was created.|対象範囲に一致する内容がありません。選択を確認してください。タスクは作成されませんでした。'))
        }
        if(e instanceof ApiError&&e.status===409&&e.code==='job_exists'&&isPlainObj(e.data?.job)){
         const ej=e.data.job as Data
