@@ -828,13 +828,6 @@ export function setup(token:string,signal?:AbortSignal){
    reconciling=false
    const nextFocusAct=fromRetry&&!out.reconciled?focusActOnFail:''
    renderCompletion(false,nextFocusAct)
-   if(fromRetry){
-    if(out.reconciled){
-     announceStatus(t('已重新核对服务器状态。|Server status re-checked.|サーバー状態を再確認しました。'))
-    }else{
-     announceStatus(t('状态核对未完全成功，已保留此前已确认结果。|Status re-check did not fully succeed; previously confirmed results were kept.|状態の再確認を完了できませんでした。確認済みの結果は保持しています。'))
-    }
-   }
   }finally{
    if(reconcileCtrl===ctrl){
     reconcileCtrl=null
@@ -851,37 +844,48 @@ export function setup(token:string,signal?:AbortSignal){
   const prevAct=focusAct||(prevInBox?(prevActive!.dataset.setupAct||''):'')
   const tagAct=<T extends HTMLElement>(el:T,act:string):T=>{el.dataset.setupAct=act;return el}
   main.classList.add('bookend')
-  const stepLabel='7 / 7 · '+t(stages[6])
+  if(!out.reconciled&&state.user?.role==='superadmin'&&reconcileAutoAttemptedFor!==out){
+   reconcileAutoAttemptedFor=out
+   void runReadOnlyReconcile(out,false)
+  }
+  // The server can close setup before the settings and backup checks finish.
+  const resultTitle=reconciling?'正在核对安装状态…|Checking setup status…|セットアップ状況を確認中…'
+   :reconcileSettingsErr&&reconcileBackupErr?'设置与备份状态核对失败|Could not verify settings or backup status|設定とバックアップの状態を確認できませんでした'
+   :reconcileSettingsErr?'设置核对失败|Could not verify settings|設定を確認できませんでした'
+   :reconcileBackupErr?'备份状态核对失败|Could not verify backup status|バックアップの状態を確認できませんでした'
+   :out.loginFailed?'超级管理员已创建，请登录核对|Administrator created. Sign in to review settings|管理者を作成しました。ログインして設定を確認してください'
+   :out.alreadyInstalled||!out.reconciled?'安装状态待核对|Setup status unverified|セットアップ状況の確認が必要です'
+   :out.failedSettings.length?'部分设置未生效|Some settings were not applied|一部の設定が反映されていません'
+   :out.backupEnabled&&out.firstBackupError?'首份备份需核查|First backup needs review|初回バックアップの確認が必要です'
+   :stages[6]
+  const heading=title(resultTitle)
+  const stepLabel='7 / 7 · '+t(resultTitle)
   count.textContent=stepLabel
   bar.value=7
   bar.setAttribute('aria-valuetext',stepLabel)
   steps.replaceChildren(...stages.map((s,n)=>{
    const li=h('li',n===6?'current':'complete')
-   li.append(h('span','',(n<6?'✓ ':'● ')+t(s)))
-   li.title=t(s)
+   const label=t(n===6?resultTitle:s)
+   li.append(h('span','',(n<6?'✓ ':'● ')+label))
+   li.title=label
    if(n===6)li.setAttribute('aria-current','step')
    return li
   }))
-  const finishCompletionRender=(heading:HTMLElement,nodes:Node[])=>{
+  const finishCompletionRender=(nodes:Node[])=>{
    heading.tabIndex=-1
    box.replaceChildren(...nodes)
-   if(moveFocus){
-    const applyFocus=()=>{
-     if(!main.isConnected||signal?.aborted)return
-     heading.focus({preventScroll:true})
-     announceStatus(t('第 7 / 7 步：|Step 7 of 7: |ステップ 7 / 7：')+(heading.textContent||t(stages[6])))
-    }
-    if(main.isConnected)applyFocus()
-    else queueMicrotask(applyFocus)
-   }else if(focusAct||prevInBox){
+   const announceResult=()=>{
+    if(!heading.isConnected||signal?.aborted||completionState!==out)return
+    if(moveFocus)heading.focus({preventScroll:true})
+    announceStatus(t('第 7 / 7 步：|Step 7 of 7: |ステップ 7 / 7：')+t(resultTitle))
+   }
+   if(main.isConnected)announceResult()
+   else queueMicrotask(announceResult)
+   if(!moveFocus&&(focusAct||prevInBox)){
     const target=prevAct?box.querySelector<HTMLElement>(`[data-setup-act="${prevAct}"]`):null
     if(target&&!(target as HTMLButtonElement).disabled)target.focus({preventScroll:true})
     else heading.focus({preventScroll:true})
    }
-  }
-  if(!out.reconciled&&state.user?.role==='superadmin'&&reconcileAutoAttemptedFor!==out){
-   reconcileAutoAttemptedFor=out
-   void runReadOnlyReconcile(out,false)
   }
   const makeRecheckBtn=(act:'recheck-status'|'recheck-backup',label:string)=>{
    const b=tagAct(btn(reconciling?'正在核对状态…|Checking status…|状態を確認中…':label,()=>{void runReadOnlyReconcile(out,true,act)},'outline'),act)
@@ -904,7 +908,6 @@ export function setup(token:string,signal?:AbortSignal){
    ?hint('正在核对当前服务器设置与备份状态…|Checking current server settings and backup status…|現在のサーバー設定とバックアップ状態を確認中…')
    :null
   if(out.alreadyInstalled){
-   const heading=title('系统已完成安装|Installation already completed|セットアップは完了済みです')
    const items:Child[]=[
     state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),
     heading,
@@ -913,24 +916,22 @@ export function setup(token:string,signal?:AbortSignal){
     settingsReconcileCard,
     tagAct(navBtn(state.user?'进入管理后台核对设置|Open administration to verify|管理画面で設定を確認':'前往登录|Sign in|ログインへ',state.user?'admin/dashboard':'login','primary'),'open-primary')
    ]
-   finishCompletionRender(heading,items.filter((x):x is Node=>x instanceof Node))
+   finishCompletionRender(items.filter((x):x is Node=>x instanceof Node))
    return
   }
   if(out.loginFailed){
-   const heading=title('超级管理员账号已创建|Administrator account created|管理者アカウントを作成しました')
    const items:Child[]=[
     state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),
     heading,
-    hint('安装向导已永久关闭（不会重复创建管理员），但自动登录未完成，安全默认值与备份计划尚未自动应用。请手动登录后进入管理后台，仪表盘将按服务器真实状态提示您重试应用未生效设置。|Setup is complete and the wizard is permanently closed (no duplicate administrator will be created), but automatic sign-in did not finish so security and backup choices were not applied yet. Sign in manually to review and apply them on the Dashboard.|セットアップは完了しました（管理者は重複作成されません）が自動ログインできなかったため、セキュリティとバックアップ設定はまだ適用されていません。手動ログイン後、管理画面から再適用できます。'),
+    hint('安装向导已永久关闭（不会重复创建管理员），但自动登录未完成，安全默认值与备份计划尚未自动应用。请手动登录后进入管理后台，仪表盘将按服务器真实状态提示您重试应用未生效设置。|The setup wizard is permanently closed (no duplicate administrator will be created), but automatic sign-in did not finish so security and backup choices were not applied yet. Sign in manually to review and apply them on the Dashboard.|ウィザードは終了し、管理者は重複作成されません。自動ログインできなかったため、セキュリティとバックアップ設定はまだ適用されていません。手動ログイン後、管理画面から再適用できます。'),
     out.loginError?h('p','error snapAlert',out.loginError):null,
     reconcilingHint,
     settingsReconcileCard,
     tagAct(navBtn('前往登录并进入后台|Sign in to administration|管理画面へログイン','admin/dashboard','primary'),'open-login')
    ]
-   finishCompletionRender(heading,items.filter((x):x is Node=>x instanceof Node))
+   finishCompletionRender(items.filter((x):x is Node=>x instanceof Node))
    return
   }
-  const heading=title(stages[6])
   const kids:Child[]=[
    state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),
    heading,
@@ -938,6 +939,9 @@ export function setup(token:string,signal?:AbortSignal){
    reconcilingHint,
    settingsReconcileCard
   ]
+  if(!out.reconciled&&!reconciling&&!reconcileSettingsErr&&!reconcileBackupErr&&state.user?.role==='superadmin'){
+   kids.push(row(makeRecheckBtn('recheck-status','重新核对状态|Re-check status|状態を再確認')))
+  }
   if(out.failedSettings.length){
    const retryBtn=tagAct(btn('重试应用未生效设置|Retry failed settings|失敗した設定を再適用',async()=>{
     stopReconcile()
@@ -964,7 +968,7 @@ export function setup(token:string,signal?:AbortSignal){
    },'outline'),'retry-settings')
    retryBtn.disabled=reconciling
    kids.push(card(
-    h('strong','error',t('部分设置未应用（安装已完成，无需重复创建管理员）|Some settings could not be applied (setup is complete; no duplicate admin)|一部の設定を適用できませんでした（セットアップ自体は完了済み）')),
+    h('strong','error',t('部分设置未应用，无需重复创建管理员|Some settings were not applied. No need to recreate the administrator.|一部の設定を適用できませんでした。管理者の再作成は不要です')),
     ...out.failedSettings.map(item=>{
      const label=item.section==='auth'?stages[4]:stages[5]
      return row(
@@ -997,7 +1001,7 @@ export function setup(token:string,signal?:AbortSignal){
     row(recheckBackupBtn,tagAct(navBtn('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline'),'open-storage'))
    ))
   }else if(out.firstBackupError){
-   const errNote=h('p','error snapAlert wrap',t('! 定期备份计划已保存生效，但首份快照未能加入队列或执行失败（安装已完成）：|! Backup schedule was saved, but queueing or running the first snapshot failed (setup is complete): |! 定期バックアップ設定は保存されましたが、初回スナップショットのキュー投入または実行に失敗しました：')+out.firstBackupError)
+   const errNote=h('p','error snapAlert wrap',t('! 定期备份计划已保存生效，但首份快照未能加入队列或执行失败：|! Backup schedule was saved, but queueing or running the first snapshot failed: |! 定期バックアップ設定は保存されましたが、初回スナップショットのキュー投入または実行に失敗しました：')+out.firstBackupError)
    errNote.role='alert'
    const retryFirst=tagAct(btn('重试排队首份备份|Retry queueing first backup|初回バックアップを再投入',async()=>{
     stopReconcile()
@@ -1045,7 +1049,7 @@ export function setup(token:string,signal?:AbortSignal){
   const proxyWarn=readProxyWarn()
   if(proxyWarn){
    kids.push(card(
-    h('strong','error',t('! 反向代理诊断存在失败项（不阻止安装完成）|! Reverse-proxy diagnostics reported failures (setup still completed)|! リバースプロキシ診断に失敗項目があります（セットアップ自体は完了）')),
+    h('strong','error',t('! 反向代理诊断存在失败项（不阻止安装）|! Reverse-proxy diagnostics reported non-blocking failures|! リバースプロキシ診断に失敗項目があります（インストールは可能です）')),
     hint(t('失败项：|Failed checks: |失敗項目：')+proxyWarn.failedNames.map(t).join(' · ')),
     tagAct(navBtn('前往站点与代理排查|Review in Site and proxy|サイトとプロキシで確認','admin/site','outline'),'open-site')
    ))
@@ -1065,7 +1069,7 @@ export function setup(token:string,signal?:AbortSignal){
     )
    )
   )
-  finishCompletionRender(heading,kids.filter((x):x is Node=>x instanceof Node))
+  finishCompletionRender(kids.filter((x):x is Node=>x instanceof Node))
  }
  function show(i:number,moveFocus=false){
   stopStep()
