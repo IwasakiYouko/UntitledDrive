@@ -241,7 +241,7 @@ function isEnvReady(checks:Data|undefined):boolean{
 function hasMountLostCheck(checks:Data|undefined):boolean{
  return envCheckList(checks).some(c=>c&&c.id==='storage_separation'&&c.level==='blocking'&&c.status!=='pass'&&c.code==='mount_lost')
 }
-const tokenExpiredMsg='安装令牌已失效（可能因服务器重启），请返回第 1 步输入最新令牌。|Setup token is no longer valid (the server may have restarted). Return to step 1 to enter the latest token.|トークンが無効です（サーバーが再起動した可能性があります）。ステップ1で最新トークンを入力してください。'
+const tokenExpiredMsg='无法验证安装令牌。请返回第 1 步，使用服务器最新启动日志中的令牌重新验证。验证成功后会清空管理员草稿，管理员资料和密码需重新填写。|Could not verify the setup token. Return to step 1 and use the token from the latest server startup log. Successful verification clears your administrator draft. You’ll need to re-enter your administrator details and password.|セットアップトークンを確認できません。ステップ1に戻り、サーバーの最新の起動ログにあるトークンで再確認してください。確認に成功すると管理者情報の下書きが消去されるため、管理者情報とパスワードの再入力が必要です。'
 function setupPoolNames(raw:unknown):string[]{
  if(!Array.isArray(raw))return []
  const out:string[]=[]
@@ -655,12 +655,31 @@ export function setup(token:string,signal?:AbortSignal){
   pendingCompletionFocus=true
   state.refresh()
  }
- async function detectInstalled():Promise<boolean>{
+ function clearAdminDraft(){
+  for(const key of ['username','email','displayName','password','confirm'])delete runtime[key]
+ }
+ function resetRejectedToken(){
+  saveEpoch++
+  delete runtime.token
+  delete runtime.checks
+  delete runtime.envTokenRejected
+  runtime.needsNewToken=true
+ }
+ function requestFreshToken(){
+  clearAdminDraft()
+  resetRejectedToken()
+  show(0,true)
+ }
+ async function detectInstalled(onSaveRejected?:(uninstalled:boolean)=>void):Promise<boolean>{
   const step=stepCtrl
-  const epoch=saveEpoch
+  const epoch=saveEpoch,seq=envCheckSeq
   const st=await api('/setup','GET',undefined,signal).catch(()=>null)
-  if(signal?.aborted||!main.isConnected||step!==stepCtrl||epoch!==saveEpoch||installPhase||completionState)return true
-  if(st?.installed!==true)return false
+  if(signal?.aborted||!main.isConnected||seq!==envCheckSeq||step!==stepCtrl||epoch!==saveEpoch||installPhase||completionState)return true
+  if(st?.installed!==true){
+   if(!onSaveRejected)return false
+   onSaveRejected(st?.installed===false)
+   return true
+  }
   const saved=readStoredOutcome()
   finishInstall(st,saved?{...saved,alreadyInstalled:true}:{
    desiredAuth:{registration:progress.registration,approval:progress.approval},
@@ -673,6 +692,7 @@ export function setup(token:string,signal?:AbortSignal){
  async function putServerProgress(stepToSave:number):Promise<boolean>{
   const tok=String(runtime.token||'')
   if(!tok||completionState)return false
+  const step=stepCtrl,epoch=saveEpoch
   const clampedStep=Math.max(0,Math.min(5,Math.trunc(stepToSave)))
   const version=typeof runtime.progressVersion==='number'&&Number.isInteger(runtime.progressVersion)&&runtime.progressVersion>=0?runtime.progressVersion:0
   try{
@@ -690,12 +710,30 @@ export function setup(token:string,signal?:AbortSignal){
     benchSkipped:!!progress.benchSkipped
    })
    const saved=await r.json().catch(()=>null)
+   if(step===stepCtrl&&epoch===saveEpoch)box.querySelector('[data-save-unknown]')?.remove()
    if(saved&&typeof saved.version==='number'&&Number.isInteger(saved.version)&&saved.version>=0){
     runtime.progressVersion=saved.version
    }
    return true
   }catch(e){
-   if(e instanceof ApiError&&e.status===403&&await detectInstalled())return false
+   // Handle rejected saves only after setup verification. Direct entry errors stay generic.
+   if(e instanceof ApiError&&((e.status===403&&e.code==='forbidden')||(e.status===404&&e.code==='not_found'))){
+    if(step!==stepCtrl||epoch!==saveEpoch||runtime.token!==tok||signal?.aborted||!main.isConnected||installPhase||completionState)return false
+    await detectInstalled(uninstalled=>{
+     if(runtime.token!==tok)return
+     if(!uninstalled){
+      if(!box.querySelector('[data-save-unknown]')){
+       const notice=h('p','error snapAlert wrap',t('进度未保存，暂时无法确认安装状态。请检查连接后重试。|Progress was not saved. Check your connection and retry to verify setup status.|進捗を保存できず、セットアップ状態を確認できませんでした。接続を確認して再試行してください。'))
+       notice.dataset.saveUnknown='1'
+       notice.role='alert'
+       box.prepend(notice)
+      }
+      return
+     }
+     requestFreshToken()
+    })
+    return false
+   }
    throw e
   }
  }
@@ -716,13 +754,16 @@ export function setup(token:string,signal?:AbortSignal){
    saveTimer=0
    if(ep!==saveEpoch||!runtime.token||completionState)return
    void runProgressOp(async()=>{
-    if(ep!==saveEpoch||!runtime.token||completionState)return
+    if(ep!==saveEpoch||runtime.currentStep===0||!runtime.token||completionState)return
     const curStep=Math.max(progress.step,typeof runtime.currentStep==='number'?runtime.currentStep:0)
     await putServerProgress(curStep)
    }).catch(()=>{})
   },250)
  }
  function applyServerProgress(srv:Data|null|undefined){
+  if(runtime.needsNewToken||runtime.envTokenRejected)clearAdminDraft()
+  delete runtime.needsNewToken
+  delete runtime.envTokenRejected
   if(srv&&typeof srv==='object'&&Number.isInteger(srv.step)&&srv.step>=0&&srv.step<=5){
    progress.step=srv.step
    runtime.progressVersion=typeof srv.version==='number'&&Number.isInteger(srv.version)&&srv.version>=0?srv.version:0
@@ -1106,6 +1147,7 @@ export function setup(token:string,signal?:AbortSignal){
  function show(i:number,moveFocus=false){
   stopStep()
   if(completionState){renderCompletion(moveFocus);return}
+  if(i===0&&runtime.envTokenRejected)resetRejectedToken()
   runtime.currentStep=i
   const curStepCtrl=new AbortController()
   stepCtrl=curStepCtrl
@@ -1148,13 +1190,21 @@ export function setup(token:string,signal?:AbortSignal){
   let siteEl:HTMLInputElement|null=null
   if(i===0){
    const e=input('token','password',runtime.token||'');e.autocomplete='off'
+   const renewal=runtime.needsNewToken?h('p','error snapAlert wrap',t('请用服务器最新启动日志中的安装令牌重新验证。重新验证不保留管理员草稿，管理员资料和密码需重新填写。其他选项能否恢复取决于该令牌下保存的进度。|Verify the setup token from the latest server startup log. Your administrator draft won’t carry over. You’ll need to re-enter your administrator details and password. Other settings can be restored only from progress saved for this token.|サーバーの最新の起動ログにあるセットアップトークンで再確認してください。再確認時に管理者情報の下書きは引き継がれないため、管理者情報とパスワードの再入力が必要です。その他の設定は、このトークンで保存された進捗がある場合にのみ復元できます。')):null
+   if(renewal){
+    renewal.role='alert'
+    renewal.id='setup-renew-'+(++setupErrSeq)
+    e.dataset.baseDesc=renewal.id
+    e.setAttribute('aria-describedby',renewal.id)
+    inputs.push(renewal)
+   }
    const syncTok=()=>{runtime.token=e.value}
    e.oninput=syncTok
    e.addEventListener('compositionend',syncTok)
    tokenEl=e
    inputs.push(
     state.site.mascot!==false&&img('/brand/yoko-full.webp','smallMascot'),
-    hint('输入服务器首次启动日志中打印的一次性安装令牌（重启空库服务会生成新令牌并使旧令牌失效）。使用同一有效令牌可从服务器断点恢复已完成步骤。|Enter the one-time setup token from the server startup log (restarting an uninitialized server generates a new token). Using the same valid token resumes your server-saved progress.|サーバーの初回起動ログに表示されたワンタイムトークンを入力してください（再起動すると更新されます）。同じ有効トークンでサーバー保存済みの進捗から再開できます。'),
+    hint('输入服务器最新启动日志中打印的一次性安装令牌（重启空库服务会生成新令牌并使旧令牌失效）。使用同一有效令牌可从服务器断点恢复已完成步骤。|Enter the one-time setup token from the latest server startup log (restarting an uninitialized server generates a new token). Using the same valid token resumes your server-saved progress.|サーバーの最新の起動ログに表示されたワンタイムトークンを入力してください（再起動すると更新されます）。同じ有効トークンでサーバー保存済みの進捗から再開できます。'),
     field(labels.token,secretInputRow(e),true)
    )
    if(loaded.restored&&progress.step>0){
@@ -1300,17 +1350,24 @@ export function setup(token:string,signal?:AbortSignal){
   let recoverRow:HTMLElement|null=null
   let updateStep6Env:((checking?:boolean,checkErr?:string,is403?:boolean)=>void)|null=null
   let renderStep4Error:((errMsg:string,is403?:boolean)=>void)|null=null
+  const verifyAgain=()=>btn('返回第 1 步重新验证令牌|Return to step 1 to verify the token again|ステップ1に戻ってトークンを再確認',()=>{
+   if(stepSig.aborted||!main.isConnected||completionState||installPhase)return
+   runtime.envTokenRejected=true
+   show(0,true)
+  },'outline')
   const recheckFromServer=async(translate403=true,reqSignal?:AbortSignal)=>{
    const seq=++envCheckSeq
    try{
     const res=await api<Data>('/setup/check','POST',{token:runtime.token},reqSignal)
     if(reqSignal?.aborted||seq!==envCheckSeq||!main.isConnected||completionState)return false
+    delete runtime.envTokenRejected
     runtime.checks=res
     return true
    }catch(e){
     if(reqSignal?.aborted||seq!==envCheckSeq||!main.isConnected||completionState)return false
     delete runtime.checks
     if(e instanceof ApiError&&e.status===403){
+     runtime.envTokenRejected=true
      if(await detectInstalled())return false
      if(translate403)throw Error(t(tokenExpiredMsg))
     }
@@ -1362,7 +1419,7 @@ export function setup(token:string,signal?:AbortSignal){
    envHost.replaceChildren(card(
     title('服务器环境检查|Server environment check|サーバー環境チェック'),
     alertBox,
-    h('div','row envActions',retryBtn,is403?btn('返回第 1 步重新验证令牌|Return to step 1 for token|ステップ1へ戻る',()=>show(0,true),'outline'):null)
+    h('div','row envActions',retryBtn,is403?verifyAgain():null)
    ))
   }
   if(i===3){
@@ -1470,7 +1527,7 @@ export function setup(token:string,signal?:AbortSignal){
     }else if(checkErr){
      const errBox=h('p','error snapAlert wrap',t('✕ 无法核验当前服务器环境（不沿用旧检查结果）：|✕ Could not verify the current server environment (previous results are not reused): |✕ 現在のサーバー環境を検証できませんでした（前回の結果は流用しません）：')+checkErr)
      errBox.role='alert'
-     step6EnvHost.replaceChildren(errBox,h('div','row envActions',btn('前往环境检查|Open environment check|環境チェックへ',()=>{runtime.resumeAfterEnv=5;show(3,true)},'outline'),makeStep6RecheckBtn(),is403?btn('返回第 1 步重新验证令牌|Return to step 1 for token|ステップ1へ戻る',()=>show(0,true),'outline'):null))
+     step6EnvHost.replaceChildren(errBox,h('div','row envActions',btn('前往环境检查|Open environment check|環境チェックへ',()=>{runtime.resumeAfterEnv=5;show(3,true)},'outline'),makeStep6RecheckBtn(),is403?verifyAgain():null))
     }else if(!readyNow){
      const alertText=hasMountLostCheck(runtime.checks)
       ?t('✕ 默认存储池挂载设备在运行期发生变化，已阻止完成安装。请恢复原挂载后点击「重新核验环境」，或前往第 4 步查看详情。|✕ The default storage pool mount device changed at runtime, so setup completion is blocked. Restore the original mount and click Re-check environment, or open step 4 for details.|✕ 既定ストレージプールのマウントデバイスが実行中に変化したため、セットアップ完了を遮断しました。元のマウントを復旧して「環境を再確認」するか、ステップ4で詳細を確認してください。')
@@ -1621,7 +1678,7 @@ export function setup(token:string,signal?:AbortSignal){
      if(stepSig.aborted||!main.isConnected||runtime.currentStep!==1)return
      if(e instanceof ApiError&&e.status===403){
       if(await detectInstalled())return
-      recoverRow=row(btn('返回第 1 步重新验证令牌|Return to step 1 for token|ステップ1へ戻る',()=>show(0,true),'outline'))
+      recoverRow=row(verifyAgain())
       f.append(recoverRow)
       focusRecovery(recoverRow)
       throw Error(t(tokenExpiredMsg))
@@ -1646,7 +1703,7 @@ export function setup(token:string,signal?:AbortSignal){
      }catch(e){
       if(stepSig.aborted||!main.isConnected||runtime.currentStep!==1)return
       if(e instanceof ApiError&&e.status===403){
-       recoverRow=row(btn('返回第 1 步重新验证令牌|Return to step 1 for token|ステップ1へ戻る',()=>show(0,true),'outline'))
+       recoverRow=row(verifyAgain())
        f.append(recoverRow)
        focusRecovery(recoverRow)
        throw Error(t(tokenExpiredMsg))
@@ -1696,7 +1753,7 @@ export function setup(token:string,signal?:AbortSignal){
       {preserveBenchmark:(hwPanel?.benchGen()??0)!==startBenchGen}
      )
      if(is403){
-      recoverRow=row(btn('返回第 1 步重新验证令牌|Return to step 1 for token|ステップ1へ戻る',()=>show(0,true),'outline'))
+      recoverRow=row(verifyAgain())
       f.append(recoverRow)
       focusRecovery(recoverRow)
       throw Error(t(tokenExpiredMsg))
@@ -1745,7 +1802,7 @@ export function setup(token:string,signal?:AbortSignal){
      const is403=e instanceof ApiError&&e.status===403
      updateStep6Env?.(false,is403?t(tokenExpiredMsg):message(e),is403)
      if(is403){
-      recoverRow=row(btn('返回第 1 步重新验证令牌|Return to step 1 for token|ステップ1へ戻る',()=>show(0,true),'outline'))
+      recoverRow=row(verifyAgain())
       f.append(recoverRow)
       focusRecovery(recoverRow)
       throw Error(t(tokenExpiredMsg))
@@ -1776,7 +1833,9 @@ export function setup(token:string,signal?:AbortSignal){
     if(progress.backup){progress.intervalHours=Number(v.intervalHours)||24;progress.retainDays=Number(v.retainDays)||14}
     progress.step=5
     persist()
-    await saveServerProgress(5).catch(()=>{})
+    // Preserve best-effort saving for unrelated failures, but stop on a rejected or superseded save.
+    const checkpoint=await saveServerProgress(5).catch(()=>undefined)
+    if(checkpoint===false)return
     const detached=()=>stepSig.aborted||!main.isConnected
     const stale=()=>detached()||!!completionState||!!installPhase
     if(stale())return
@@ -1831,6 +1890,10 @@ export function setup(token:string,signal?:AbortSignal){
      submitting.remove()
      steps.inert=box.inert=false
      const e=failure
+     if(e.status===403&&e.code==='forbidden'){
+      requestFreshToken()
+      return
+     }
      if(e instanceof ApiError&&e.status===400){
       recoverRow=row(btn('返回修改管理员信息|Edit administrator details|管理者情報を修正',()=>show(1,true),'outline'))
       f.append(recoverRow)
@@ -1908,7 +1971,7 @@ export function setup(token:string,signal?:AbortSignal){
     if(stepSig.aborted||!main.isConnected||runtime.currentStep!==i)return
     if(e instanceof ApiError&&e.status===403){
      if(await detectInstalled())return
-     recoverRow=row(btn('返回第 1 步重新验证令牌|Return to step 1 for token|ステップ1へ戻る',()=>show(0,true),'outline'))
+     recoverRow=row(verifyAgain())
      f.append(recoverRow)
      focusRecovery(recoverRow)
      throw Error(t(tokenExpiredMsg))
@@ -2021,7 +2084,8 @@ export function setup(token:string,signal?:AbortSignal){
   return main
  }
  if(fromUrlToken){
-  box.replaceChildren(title(stages[0]),hint('正在验证安装令牌并检查服务器断点进度…|Verifying setup token and checking server progress…|トークンを検証し、サーバーの進捗を確認中…'))
+  const waiting=hint('正在验证安装令牌并检查服务器断点进度…|Verifying setup token and checking server progress…|トークンを検証し、サーバーの進捗を確認中…')
+  box.replaceChildren(title(stages[0]),waiting)
   void (async()=>{
    const seq=++envCheckSeq
    try{
@@ -2030,8 +2094,25 @@ export function setup(token:string,signal?:AbortSignal){
     runtime.checks=res
     applyServerProgress(res.progress)
     if(!res.progress){
-     const synced=await saveServerProgress(1)
-     if(!synced||signal?.aborted||!main.isConnected||completionState)return
+     const pending=saveServerProgress(1)
+     const epoch=saveEpoch
+     const current=()=>!signal?.aborted&&main.isConnected&&seq===envCheckSeq&&epoch===saveEpoch&&!stepCtrl&&!completionState&&!installPhase
+     const synced=await pending
+     if(!current()||waiting.parentNode!==box)return
+     if(!synced){
+      const notice=box.querySelector<HTMLElement>('[data-save-unknown]')
+      if(!notice)return
+      const retry=btn('重新核对安装状态|Check installation status again|インストール状態を再確認',()=>{
+       if(!current()||notice.parentNode!==box)return
+       return detectInstalled(uninstalled=>{
+        if(uninstalled)requestFreshToken()
+        else announceStatus(notice.textContent||'')
+       })
+      },'primary')
+      waiting.replaceWith(retry)
+      if(document.activeElement===document.body)retry.focus({preventScroll:true})
+      return
+     }
      progress.step=1
      persist()
     }
