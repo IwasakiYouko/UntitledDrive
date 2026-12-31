@@ -12,7 +12,7 @@ import {
   nextNotifSyncSeq, canApplyNotifSync, markNotifSyncApplied, type NotifSyncMode, type Child
 } from './ui'
 
-import {password, attachPasswordMeter, oauth, providerName, resolveVisibleProviderLabels, verified} from './auth'
+import {password, attachPasswordMeter, oauth, providerName, resolveVisibleProviderLabels, verified, sixDigitCode} from './auth'
 export {sections, saveVerifyReturn, readVerifyReturn, clearVerifyReturn, savePostLogin, consumePostLogin, notifSync, type NotifSyncMode}
 const session='登录设备|Sessions|セッション',security='二次验证|Two-step verification|二段階認証',reauthLabel='重新验证|Verify identity|再認証'
 let activeReauth:HTMLDialogElement|null=null
@@ -542,19 +542,13 @@ function verifyEmailView(user:User,signal?:AbortSignal){
  const emailEl=input('email','email',user.email||'')
  emailEl.autocomplete='email'
  emailEl.placeholder='name@example.com'
- const codeEl=input('code','text','')
- codeEl.inputMode='numeric'
- codeEl.maxLength=6
- codeEl.autocomplete='one-time-code'
- codeEl.placeholder=t('6 位数字验证码|6-digit verification code|6桁の確認コード')
+ const digits=sixDigitCode('邮箱 6 位验证码|6-digit email code|メールの6桁の確認コード')
  const setVerifyInvalid=(which:'none'|'email'|'code'|'both')=>{
   if(which==='email'||which==='both')emailEl.setAttribute('aria-invalid','true')
   else emailEl.removeAttribute('aria-invalid')
-  if(which==='code'||which==='both')codeEl.setAttribute('aria-invalid','true')
-  else codeEl.removeAttribute('aria-invalid')
+  digits.setInvalid(which==='code'||which==='both')
  }
  emailEl.addEventListener('input',()=>{emailTouched=true;if(emailEl.getAttribute('aria-invalid')==='true')emailEl.removeAttribute('aria-invalid')})
- codeEl.addEventListener('input',()=>{if(codeEl.getAttribute('aria-invalid')==='true')codeEl.removeAttribute('aria-invalid')})
  const statusMsg=h('div','verifyBanner')
  const errBox=h('div','error formErrorTop');errBox.role='alert'
  const infoBox=h('p','envNotice wrap');infoBox.hidden=true;infoBox.role='status';infoBox.setAttribute('aria-live','polite')
@@ -634,6 +628,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
   }
   const sendLabel='发送验证码|Send code|コード送信'
   const syncVerifyCooldown=()=>{
+   if(signal?.aborted||activeSendBtn!==sendBtn)return
    if(!sendBtn.isConnected){if(verifyCooldownTimer){clearInterval(verifyCooldownTimer);verifyCooldownTimer=0};return}
    const rem=Math.ceil((verifyCooldownEnd-Date.now())/1000)
    if(rem>0){
@@ -650,7 +645,8 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    verifyCooldownEnd=Date.now()+60000
    if(verifyCooldownTimer)clearInterval(verifyCooldownTimer)
    verifyCooldownTimer=window.setInterval(syncVerifyCooldown,500)
-   queueMicrotask(syncVerifyCooldown)
+   // btn releases its busy state after the async handler returns.
+   window.setTimeout(syncVerifyCooldown,0)
   }
   const sendBtn:HTMLButtonElement=btn(sendLabel,async()=>{
    if(Date.now()<verifyCooldownEnd)return
@@ -667,11 +663,12 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    try{
     await verified('email','/email/send',{email:target,purpose:'verify',lang:lang()})
     if(signal?.aborted||state.user?.id!==uid)return
+    if(activeSendBtn!==sendBtn)return
     startVerifyCooldown()
     infoBox.hidden=false
     infoBox.textContent=t('验证码已发送（10 分钟内有效），请查收邮件并在下方输入 6 位验证码后手动提交确认。|Verification code sent (valid for 10 minutes). Check your inbox and submit the 6-digit code below.|確認コードを送信しました（10分間有効）。メールを確認し、下の入力欄に6桁コードを入力して確定してください。')
     toast(t('验证码已发送|Code sent|送信しました'))
-    if(!document.querySelector('dialog[open]')&&codeEl.isConnected)codeEl.focus({preventScroll:true})
+    if(!document.querySelector('dialog[open]')&&digits.group.isConnected)digits.focus({preventScroll:true})
    }catch(e){
     if(signal?.aborted)return
     if(e instanceof ApiError&&e.status===401){
@@ -701,10 +698,6 @@ function verifyEmailView(user:User,signal?:AbortSignal){
   },'outline')
   activeSendBtn=sendBtn
   if(smtpOff)sendBtn.disabled=true
-  else if(verifyCooldownEnd>Date.now()){
-   verifyCooldownTimer=window.setInterval(syncVerifyCooldown,500)
-   syncVerifyCooldown()
-  }
 
   const submitBtn=h('button','primary',t('确认验证邮箱|Confirm email|メールアドレスを確認'))
   submitBtn.type='submit'
@@ -714,7 +707,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    errBox,
    infoBox,
    field(labels.email,emailEl,true),
-   h('div','row verifyCodeRow',field(labels.code,codeEl,true),sendBtn),
+   h('div','row verifyCodeRow',digits.group,sendBtn),
    hint('请手动点击「确认验证邮箱」提交，不会在输入满 6 位时自动提交。|Submit manually with Confirm email; entering 6 digits does not auto-submit.|6桁入力しても自動送信されません。「メールアドレスを確認」を押して確定してください。'),
    h('div','row verifyActions',submitBtn,btn(returnRouteLabel(returnTo),goReturn,'outline'))
   )
@@ -722,13 +715,13 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    ev.preventDefault()
    if(submitBtn.disabled)return
    errBox.textContent='';infoBox.hidden=true;setVerifyInvalid('none')
-   const target=emailEl.value.trim(),codeVal=codeEl.value.trim()
-   emailEl.value=target;codeEl.value=codeVal
+   const target=emailEl.value.trim(),codeVal=digits.value()
+   emailEl.value=target
    if(!target||!emailEl.reportValidity()){setVerifyInvalid('email');emailEl.focus();return}
-   if(!codeVal){
+   if(!/^[0-9]{6}$/.test(codeVal)){
     setVerifyInvalid('code')
     errBox.textContent=t('请输入 6 位邮箱验证码。|Enter the 6-digit email verification code.|6桁の確認コードを入力してください。')
-    codeEl.focus()
+    digits.focus()
     return
    }
    if(state.user?.recentAuth===false){
@@ -752,7 +745,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
     }
     if(fresh.verified){
      justVerifiedEmail=fresh.email||target
-     codeEl.value=''
+     digits.clear()
      showForm=false
      toast(t('邮箱已验证并已与服务端状态同步|Email verified and synced with server|メールアドレスを確認しサーバー状態を更新しました'))
      renderBanner()
@@ -778,7 +771,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
     if(e instanceof ApiError&&e.code==='forbidden'){
      setVerifyInvalid('code')
      errBox.textContent=t('验证码错误、已过期或与所填邮箱不匹配，请核对后重试或重新发送。|Verification code is invalid, expired, or does not match this email. Check and retry or send a new code.|確認コードが誤っているか期限切れ、またはメールアドレスと一致しません。確認するか再送信してください。')
-     if(!document.querySelector('dialog[open]')&&codeEl.isConnected)codeEl.focus({preventScroll:true})
+     if(!document.querySelector('dialog[open]')&&digits.group.isConnected)digits.focus({preventScroll:true})
      return
     }
     if(e instanceof ApiError&&(e.code==='conflict'||e.code==='email_in_use')){
@@ -798,6 +791,10 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    }
   }
   formHost.replaceChildren(f)
+  if(!smtpOff&&verifyCooldownEnd>Date.now()){
+   verifyCooldownTimer=window.setInterval(syncVerifyCooldown,500)
+   syncVerifyCooldown()
+  }
   if(focusAfter==='email'&&emailEl.isConnected)emailEl.focus({preventScroll:true})
  }
 
@@ -812,7 +809,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    if(signal?.aborted||document.querySelector('dialog[open]'))return
    const active=document.activeElement
    if(active instanceof HTMLElement&&box.contains(active)&&(active.tagName==='INPUT'||active.tagName==='TEXTAREA'||active.tagName==='SELECT'))return
-   if(want==='submit'&&codeEl.value.trim()&&activeSubmitBtn?.isConnected&&!activeSubmitBtn.disabled){
+   if(want==='submit'&&digits.value().length===6&&activeSubmitBtn?.isConnected&&!activeSubmitBtn.disabled){
     activeSubmitBtn.focus({preventScroll:true});return
    }
    if(want==='send'&&activeSendBtn?.isConnected&&!activeSendBtn.disabled){
@@ -820,7 +817,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
    }
    if(emailEl.isConnected&&!emailEl.value.trim()){emailEl.focus({preventScroll:true});return}
    if(activeSendBtn?.isConnected&&!activeSendBtn.disabled){activeSendBtn.focus({preventScroll:true});return}
-   if(codeEl.isConnected)codeEl.focus({preventScroll:true})
+   if(digits.group.isConnected)digits.focus({preventScroll:true})
   })
  },{signal})
 
@@ -867,7 +864,7 @@ function verifyEmailView(user:User,signal?:AbortSignal){
   Object.assign(state.user,fresh)
   if(typeof fresh.unreadNotifications==='number')notifyUnreadChanged(uid,fresh.unreadNotifications)
   if(!emailTouched&&!emailEl.value&&fresh.email)emailEl.value=fresh.email
-  if(fresh.verified&&fresh.email&&!justVerifiedEmail&&showForm&&!userOpenedForm&&!codeEl.value)showForm=false
+  if(fresh.verified&&fresh.email&&!justVerifiedEmail&&showForm&&!userOpenedForm&&!digits.value())showForm=false
   renderBanner();renderForm()
  }).catch(e=>{
   if(signal?.aborted||initCtrl.signal.aborted||initSeq!==meSeq)return

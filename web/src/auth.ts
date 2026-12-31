@@ -148,7 +148,7 @@ export function guest(...kids:Child[]){
 }
 let authCodeSeq=0
 // Keep the code as text. Only the first cell is named; submit one joined code.
-function sixDigitCode(label:string,initial='',onEdit?:(draft:string)=>void){
+export function sixDigitCode(label:string,initial='',onEdit?:(draft:string)=>void){
  const caption=h('span','',t(label))
  caption.id='auth-code-'+(++authCodeSeq)
  const cells=Array.from({length:6},(_,i)=>input(i===0?'code':'','text',initial[i]?.trim()||''))
@@ -161,9 +161,15 @@ function sixDigitCode(label:string,initial='',onEdit?:(draft:string)=>void){
  // The browser may already have replaced a cell before input fires.
  const accepted=cells.map(cell=>cell.value)
  const put=(i:number,digit:string)=>{cells[i].value=accepted[i]=digit}
+ const setInvalid=(invalid:boolean)=>{
+  for(const cell of cells){
+   if(invalid)cell.setAttribute('aria-invalid','true')
+   else cell.removeAttribute('aria-invalid')
+  }
+ }
  const changed=()=>{
   warning.textContent=''
-  for(const cell of cells)cell.removeAttribute('aria-invalid')
+  setInvalid(false)
   // Preserve gaps during a same-page language change, never in the request.
   onEdit?.(accepted.map(digit=>digit||' ').join('').trimEnd())
  }
@@ -228,7 +234,12 @@ function sixDigitCode(label:string,initial='',onEdit?:(draft:string)=>void){
    }
   }
  })
- return {group,value:()=>cells.map(cell=>cell.value).join('')}
+ return {
+  group,value:()=>cells.map(cell=>cell.value).join(''),
+  focus:(opts?:FocusOptions)=>(cells.find(cell=>!cell.value)||cells[0]).focus(opts),
+  setInvalid,
+  clear:()=>{cells.forEach((_,i)=>put(i,''));changed()}
+ }
 }
 
 export function secondFactorForm(label:string,submit:(v:Data)=>unknown){
