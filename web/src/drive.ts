@@ -945,7 +945,7 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
   :(l==='en'?`Moved ${movedResults.length} items to "${targetLabel}".`:l==='ja'?`${movedResults.length} 件を「${targetLabel}」へ移動しました。`:`已将 ${movedResults.length} 项移动至「${targetLabel}」。`)
  const summary=notes.length?head+' '+notes.join(' '):head
  const undoDeadline=Date.now()+UNDO_WINDOW_MS
- const canUndoUi=()=>!ctx||(ctx.isViewActive?ctx.isViewActive():!ctx.signal.aborted)
+ const canUndoUi=()=>!ctx||(!ctx.isStaleView?.()&&(ctx.isViewActive?ctx.isViewActive():!ctx.signal.aborted))
  let undoSubmitted=false
  let undoEntry!:RecentUndoEntry
  const restoreFocusIfLost=()=>{
@@ -2696,7 +2696,7 @@ function trashMove(xs:Entry[],ctx?:BatchMutationContext):Promise<TrashMoveOutcom
   const trashTargetParent=sharedRoots.size===1&&snapXs.every(y=>Boolean(y.shareRootId))?[...sharedRoots][0]:''
   const trashRoute=trashTargetParent?'trash/'+id(trashTargetParent):'trash'
   const undoDeadline=Date.now()+UNDO_WINDOW_MS
-  const canUndoUi=()=>!ctx||(ctx.isViewActive?ctx.isViewActive():!ctx.signal.aborted)
+  const canUndoUi=()=>!ctx||(!ctx.isStaleView?.()&&(ctx.isViewActive?ctx.isViewActive():!ctx.signal.aborted))
   let undoSubmitted=false
   let undoEntry!:RecentUndoEntry
   const restoreFocusIfLost=()=>{
@@ -3686,11 +3686,12 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    }
    return
   }
-  if(Array.isArray(focusIds)&&focusIds.length){
-   pendingRestoredFocusIds=focusIds.slice()
-  }
   const sameSelection=expectedSelGen===undefined||expectedSelGen===selGen
   const sameView=expectedViewGen===undefined||expectedViewGen===filterViewGen
+  // A late undo must not recreate a focus request cleared by a new filter.
+  if(sameSelection&&sameView&&focusIds?.length){
+   pendingRestoredFocusIds=focusIds.slice()
+  }
   if(sameSelection&&sameView&&pinnedFocus&&Array.isArray(clearIds)&&clearIds.includes(pinnedFocus.id)){
    const droppedId=pinnedFocus.id
    pinnedFocus=null
@@ -3754,6 +3755,11 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   return true
  }
  const endCopyOp=()=>{pendingCopyUsers.delete(copyUid)}
+ // A row in the virtual overscan can already exist outside the viewport.
+ const focusBatchRow=(entry:Entry)=>{
+  focusEntry(entry.id,'name',true)
+  entryRow(entry.id)?.scrollIntoView({block:'nearest'})
+ }
  const focusAfterTrashBatch=(retainedIds:string[],removedIds:string[],ctx:BatchMutationContext)=>{
   if(signal.aborted||document.querySelector('dialog[open]')||ctx.isStaleView?.())return
   for(const rid of retainedIds){
@@ -3761,7 +3767,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(matched){
     focus=matched;anchor=visible.indexOf(matched)
     draw()
-    focusEntry(matched.id,'name',true)
+    focusBatchRow(matched)
     return
    }
   }
@@ -3773,7 +3779,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     if(survivor){
      focus=survivor;anchor=visible.indexOf(survivor)
      draw()
-     focusEntry(survivor.id,'name',true)
+     focusBatchRow(survivor)
      return
     }
     focus=undefined;anchor=0
@@ -3793,8 +3799,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     clearLocateNotice()
     focus=matched;anchor=visible.indexOf(matched)
     draw()
-    focusEntry(matched.id,'name',true)
-    entryRow(matched.id)?.scrollIntoView({block:'nearest'})
+    focusBatchRow(matched)
     return
    }
   }
@@ -3824,7 +3829,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     }
     focusAfterListAction()
    },
-   isStaleView:()=>isViewStale()||!table.isConnected||selGen!==snapSel||filterViewGen!==snapView,
+   isStaleView:()=>isViewStale()||!table.isConnected||state.user?.id!==snapUid||selGen!==snapSel||filterViewGen!==snapView,
    isViewActive:()=>!signal.aborted&&table.isConnected,
    guardUnreliable:guardUnreliableList,
    startMove:startMoveOp,
@@ -4195,7 +4200,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
     const showRestoreToast=()=>{
      if(openRestoredTarget&&toastViewLabel){
       actionToast(summaryMsg,toastViewLabel,openRestoredTarget,6500,!allSucceeded,()=>{
-       if(!signal.aborted&&table.isConnected)focusAfterListAction()
+       if(!ctx.isStaleView?.())focusAfterListAction()
       })
      }else{
       toast(summaryMsg,!allSucceeded)
@@ -7193,7 +7198,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  }
  const fetchFiles=async(fromRetry=false,fromUnavailRefresh=false)=>{
   if(isViewStale())return
-  const gen=++listGen,myFetchSeq=++fetchSeq
+  const gen=++listGen,myFetchSeq=++fetchSeq,focusView=filterViewGen
   abortDetailFetch()
   abortFocusLookup()
   clearLocateNotice()
@@ -7273,7 +7278,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      announce(`${visible.length} ${t('项匹配结果|matching item(s)|件の一致結果')}`)
     }
    }
-   if(wantFocus){
+   if(wantFocus&&focusView===filterViewGen&&!document.querySelector('dialog[open]')){
     const announceLocated=(nameText:string)=>{
      const l=lang()
      announce(l==='en'?`Located "${nameText}".`:l==='ja'?`「${nameText}」を表示しました。`:`已定位到「${nameText}」。`)
@@ -7651,8 +7656,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
        draw()
        area.scrollTop=scrollTop;area.scrollLeft=scrollLeft
        renderVirtualRows(true)
-       focusEntry(restoredMatch.id,'name',true)
-       entryRow(restoredMatch.id)?.scrollIntoView({block:'nearest'})
+       focusBatchRow(restoredMatch)
        appliedRestoredFocus=true
       }
      }else if(!pendingRefresh){
@@ -7743,7 +7747,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
        draw()
        area.scrollTop=scrollTop;area.scrollLeft=scrollLeft
        renderVirtualRows(true)
-       focusEntry(neighbor.id,'name',true)
+       focusBatchRow(neighbor)
       }
      }else if(filter.isConnected){
       filter.focus({preventScroll:true})
