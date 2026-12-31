@@ -752,7 +752,7 @@ export function setup(token:string,signal?:AbortSignal){
   const ctrl=new AbortController()
   reconcileCtrl=ctrl
   reconciling=true
-  if(fromRetry)renderCompletion(false)
+  if(fromRetry)renderCompletion(false,'',focusActOnFail==='recheck-backup'?'backup':'settings')
   try{
    const [authRes,bkRes,snapRes]=await Promise.allSettled([
     api('/admin/settings/auth','GET',undefined,ctrl.signal),
@@ -835,7 +835,7 @@ export function setup(token:string,signal?:AbortSignal){
    }
   }
  }
- function renderCompletion(moveFocus=false,focusAct=''){
+ function renderCompletion(moveFocus=false,focusAct='',checking?:'settings'|'backup'){
   stopStep()
   const out=completionState
   if(!out)return
@@ -888,14 +888,17 @@ export function setup(token:string,signal?:AbortSignal){
    }
   }
   const makeRecheckBtn=(act:'recheck-status'|'recheck-backup',label:string)=>{
-   const b=tagAct(btn(reconciling?'正在核对状态…|Checking status…|状態を確認中…':label,()=>{void runReadOnlyReconcile(out,true,act)},'outline'),act)
+   const b=tagAct(btn(label,()=>{void runReadOnlyReconcile(out,true,act)},'outline'),act)
    if(reconciling)b.disabled=true
    return b
   }
-  const settingsReconcileCard=reconcileSettingsErr&&state.user?.role==='superadmin'
+  // Keep the other error visible without announcing it again when the panel is rebuilt.
+  const showSettingsError=checking!=='settings'&&!!reconcileSettingsErr
+  const showBackupError=checking!=='backup'&&!!reconcileBackupErr
+  const settingsReconcileCard=showSettingsError&&state.user?.role==='superadmin'
    ?(()=>{
     const errEl=h('p','error snapAlert wrap',reconcileSettingsErr)
-    errEl.role='alert'
+    if(!reconciling)errEl.role='alert'
     return card(
      h('strong','error',t('! 暂未能核对当前服务器设置状态（已保留此前已确认的安装结果）|! Could not verify current server settings (previously confirmed setup result preserved)|! 現在のサーバー設定状態を確認できませんでした（確認済みのセットアップ結果は保持）')),
      errEl,
@@ -904,7 +907,7 @@ export function setup(token:string,signal?:AbortSignal){
     )
    })()
    :null
-  const reconcilingHint=reconciling&&!reconcileSettingsErr&&!reconcileBackupErr&&state.user?.role==='superadmin'
+  const reconcilingHint=reconciling&&!showSettingsError&&!showBackupError&&state.user?.role==='superadmin'
    ?hint('正在核对当前服务器设置与备份状态…|Checking current server settings and backup status…|現在のサーバー設定とバックアップ状態を確認中…')
    :null
   if(out.alreadyInstalled){
@@ -979,14 +982,14 @@ export function setup(token:string,signal?:AbortSignal){
     row(retryBtn)
    ))
   }
-  const snapshotRefreshWarn=reconcileBackupErr&&state.user?.role==='superadmin'
+  const snapshotRefreshWarn=showBackupError&&state.user?.role==='superadmin'
    ?(()=>{
     const el=h('p','error snapAlert wrap',t('! 刷新最新备份快照状态失败（已保留此前已确认状态，重新核对仅读取状态且不会触发备份）：|! Could not refresh latest backup snapshot status (previously confirmed state preserved; re-checking is read-only and will not trigger a backup): |! 最新のバックアップスナップショット状態の更新に失敗しました（確認済みの状態は保持され、再確認は読み取り専用でバックアップは実行しません）：')+reconcileBackupErr)
-    el.role='alert'
+    if(!reconciling)el.role='alert'
     return el
    })()
    :null
-  const recheckBackupBtn=reconcileBackupErr&&state.user?.role==='superadmin'
+  const recheckBackupBtn=showBackupError&&state.user?.role==='superadmin'
    ?makeRecheckBtn('recheck-backup','重新核对备份状态|Re-check backup status|バックアップ状態を再確認')
    :null
   if(!out.backupEnabled){
@@ -1025,9 +1028,9 @@ export function setup(token:string,signal?:AbortSignal){
     snapshotRefreshWarn,
     row(recheckBackupBtn,tagAct(navBtn('查看首份备份进展|Track first backup progress|初回バックアップの進捗を見る','admin/storage','outline'),'open-storage'))
    ))
-  }else if(reconcileBackupErr){
+  }else if(showBackupError){
    const unknownNote=h('p','error snapAlert wrap',t('! 暂未能获取备份快照状态，当前无法确认首份快照是否已排队或已可用（不会将其视为无快照）。重新核对仅读取状态，不会触发新的备份：|! Could not load backup snapshot status, so whether the first snapshot is queued or ready cannot be confirmed yet (not treated as an empty list). Re-checking only reads status and will not trigger a new backup: |! バックアップスナップショットの状態を取得できなかったため、初回スナップショットが待機中か利用可能かを確認できません（未作成とはみなしません）。再確認は状態の読み取りのみで新しいバックアップは実行しません：')+reconcileBackupErr)
-   unknownNote.role='alert'
+   if(!reconciling)unknownNote.role='alert'
    kids.push(card(
     h('strong','error',t('定期备份计划已保存生效 · 快照状态暂不可用|Backup schedule saved · Snapshot status unavailable|定期バックアップ設定を保存 · スナップショット状態を取得できません')),
     unknownNote,
