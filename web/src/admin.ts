@@ -951,6 +951,13 @@ function poolJobDetailFacts(j:Data):HTMLElement{
  if(typeof j.error==='string'&&j.error.trim())addRow(labels.error,formatPoolJobError(j.error))
  return box
 }
+function poolReplicaNote(){
+ return h('p','envNotice wrap',t(
+  '跨池副本只保存文件内容，不含数据库、主密钥和设置。整机丢失后，无法仅靠副本恢复服务。跨池复制不是异地灾备，不能替代本机灾备，也不会改变恢复时间和数据丢失目标。|'+
+  'Cross-pool replicas contain only file contents. They exclude the database, master key and settings. If the server is lost, replicas alone cannot restore the service. Replication does not provide off-site disaster recovery, replace local disaster recovery or change recovery time or data loss targets.|'+
+  'プール間の複製にはファイルの内容だけが保存され、データベース、マスターキー、設定は含まれません。サーバーを失った場合、複製だけではサービスを復旧できません。プール間の複製は遠隔地での災害復旧には該当せず、ローカルの災害復旧の代わりにもなりません。復旧時間とデータ損失の目標値は変わりません。'
+ ))
+}
 function poolJobProgress(j:Data,compact=false,signal?:AbortSignal,notices?:Map<string,string>){
  const kind=String(j.kind||'')
  if(kind!=='migrate'&&kind!=='replicate')return null
@@ -1006,6 +1013,7 @@ function poolJobProgress(j:Data,compact=false,signal?:AbortSignal,notices?:Map<s
   :st==='done'&&skipped?h('span','stateTag warn poolTag','! '+t(endedWithSkips)):jobBadge(st)
  const box=h('div',compact?'stack jobBox compact':'stack jobBox',
   row(h('strong','wrap',statusName(kind)+'：'+srcLabel+' → '+dstLabel),badgeEl),
+  kind==='replicate'&&!compact&&poolReplicaNote(),
   h('div','row poolFacts',...parts)
  )
  if(doneHasResidual){
@@ -6104,7 +6112,7 @@ function records(key:string,signal?:AbortSignal){
      },row(refreshTargetsBtn),field('目标存储池|Target pool|移行先プール',sel,true),picker?.controls,summaryBox,remoteNotice,picker?.confirmation,alertBox,waitBox,verifyBox)
      submitBtn=formEl.querySelector<HTMLButtonElement>('button:not([type]),button[type="submit"]')
      rebuildSelectOptions()
-     dialog=modal(label,hint(poolDisplayLabel(r)),hint(guide),fullLocalWrap,formEl)
+     dialog=modal(label,hint(poolDisplayLabel(r)),hint(guide),op==='replicate'&&poolReplicaNote(),fullLocalWrap,formEl)
      headerCloseBtn=dialog.querySelector<HTMLButtonElement>('.end.icon')
      dialog.addEventListener('cancel',ev=>{
       if(submitting){
@@ -6390,7 +6398,7 @@ function records(key:string,signal?:AbortSignal){
  const badPoolsNotice=key==='pools'&&badPoolRowsCount>0?badPoolsNoticeEl():null
  return [poolSummaryEl,badPoolsNotice,poolJobsNotice,key==='links'&&payload?.trafficSummary?linkTrafficCard(payload.trafficSummary):null,filterCtrl,key==='pools'?poolLocateNotice:null,table]
  },signal)
- return div(ops,box)
+ return div(ops,key==='pools'&&poolReplicaNote(),box)
 }
 const settingSectionNames:Data={auth:adminPages.auth,storage:adminPages.storage,links:adminPages.links,media:adminPages.media,backup:'灾备|Recovery|災害復旧',site:adminPages.site,performance:adminPages.performance,providers:adminPages.providers,smtp:adminPages.smtp,access:adminPages.access,captcha:adminPages.captcha,audit:adminPages.audit}
 function formatSettingDiffVal(key:string,val:unknown,present:boolean){
