@@ -2419,6 +2419,7 @@ export function account(page:string,signal?:AbortSignal){
  if(page==='space')return spaceView(user,signal)
  if(page==='uploads')return uploadsView(user,signal)
  if(page==='settings'){
+ const settingsActive=()=>!signal?.aborted&&box.isConnected&&state.user?.id===user.id
  const sessions=div(),sessionsGeo=div()
  const sessionsLive=h('span','srOnly')
  sessionsLive.setAttribute('aria-live','polite')
@@ -2428,14 +2429,15 @@ export function account(page:string,signal?:AbortSignal){
  let sessionsCtrl:AbortController|null=null
  signal?.addEventListener('abort',()=>{sessionsSeq++;sessionsCtrl?.abort();sessionsCtrl=null},{once:true})
  const refreshSessions=(manual=false)=>{
-  if(signal?.aborted)return
+  if(!settingsActive()||!sessions.isConnected)return
   const seq=++sessionsSeq
   sessionsCtrl?.abort()
   const ctrl=new AbortController()
   sessionsCtrl=ctrl
   void load(sessions,async()=>{
+   if(!settingsActive())return []
    const r=await api('/sessions','GET',undefined,ctrl.signal)
-   if(signal?.aborted||ctrl.signal.aborted||seq!==sessionsSeq||state.user?.id!==user.id)return []
+   if(!settingsActive()||!sessions.isConnected||ctrl.signal.aborted||seq!==sessionsSeq)return []
    const geoAvail=Boolean(r?.geoStatus?.available===true)
    sessionsGeo.replaceChildren(
     row(
@@ -2484,7 +2486,8 @@ export function account(page:string,signal?:AbortSignal){
   state.refresh()
   queueMicrotask(()=>toast(t(key==='others'?'已让其他登录设备下线，当前会话保持登录。|All other devices were signed out; your current session remains active.|他の端末をすべてログアウトしました（現在のセッションは維持されています）。':'已结束所选设备会话。|Selected device session ended.|選択した端末のセッションを終了しました。')))
  })
- refreshSessions(false)
+ // lazyMount attaches the settings view after account() returns. An earlier refresh wins.
+ requestAnimationFrame(()=>{if(sessionsSeq===0)refreshSessions()})
  let pendingServerUser:User|null=null
  let avatarBeforeSave={hasAvatar:Boolean(user.hasAvatar),avatarUrl:String(user.avatarUrl||'')}
  const syncMeAvatar=async(reqSignal:AbortSignal)=>{
@@ -2843,9 +2846,11 @@ export function account(page:string,signal?:AbortSignal){
  providersHeading.tabIndex=-1
  providersHeading.dataset.settingsFocus='linked-section'
  box.append(card(providersHeading,providers))
- void load(providers,async()=>{
+ const providersActive=()=>settingsActive()&&providers.isConnected&&state.user?.role==='user'
+ const readProviders=async():Promise<Child[]>=>{
+ if(!providersActive())return []
  const bound=await list('/identities',signal)
- if(signal?.aborted)return []
+ if(!providersActive())return []
  const options=(state.site.providers||[]).filter((p:Data)=>!bound.some(x=>x.provider===p.id||x.provider==='wechat-union'&&p.id.startsWith('wechat')))
  const unbind='解除绑定|Unlink|連携解除'
  const boundNames=bound.map(p=>providerName(p.provider))
@@ -2879,7 +2884,8 @@ export function account(page:string,signal?:AbortSignal){
   if(resolved?.disambiguated)b.title=labelText
   return b
  }),!options.length&&!bound.length&&hint('暂无可用方式|No providers enabled|利用できるサービスはありません')]
- },signal)
+ }
+ requestAnimationFrame(()=>{if(providersActive())void load(providers,readProviders,signal)})
  }
  if(pendingSettingsFocus){
   const want=pendingSettingsFocus
