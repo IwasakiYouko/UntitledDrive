@@ -170,9 +170,9 @@ func (d *db) nextScopedMigration(j M) (M, bool) {
 	return nil, false
 }
 
-// Only scoped moves to these drivers use the two-step handoff. The transfer
+// Moves to these drivers use the two-step handoff. The transfer
 // worker verifies the replica outside the migration transaction.
-func scopedRemoteDriver(driver string) bool {
+func remoteMigrationDriver(driver string) bool {
 	switch driver {
 	case "s3", "sftp", "node", "smb", "nfs":
 		return true
@@ -180,19 +180,37 @@ func scopedRemoteDriver(driver string) bool {
 	return false
 }
 
-const scopedRemoteFailed = "范围迁移的远端传输失败，源位置未切换，请检查目标后重试任务"
-const scopedRemoteMissing = "范围迁移缺少有效的远端传输记录，源位置未切换"
+const remoteMigrationFailed = "迁移的远端传输失败，源位置未切换，请检查目标后重试任务"
+const remoteMigrationMissing = "迁移缺少有效的远端传输记录，源位置未切换"
 
-// Keep one in-flight replica on the fixed manifest until the worker has
-// committed its readback. A ready local staging file is not a receipt.
-func (d *db) waitScopedReplica(j M, blob, status string) {
+func (d *db) wholeRemoteMigration(j M) bool {
+	return j.s("kind") == "migrate" && !j.has("migrationScope") &&
+		remoteMigrationDriver(d.one("select driver from pools where id=$1", j.s("target")).s("driver"))
+}
+
+// Whole-pool jobs have no owner filter or fixed manifest. Pin just the
+// in-flight object across ticks, even if a lower ID arrives on the source.
+func (d *db) wholeMigrationWait(j M) M {
+	return d.one(`select m.object,b.*,b.size=m.size and b.hash=m.hash as matches
+		from migration_pending m left join blobs b on b.id=m.object where m.job=$1`, j.s("id"))
+}
+
+// A ready local staging file is not a remote receipt.
+func (d *db) waitMigrationReplica(j, b M, status string) {
+	blob := b.s("id")
 	state, reason := "queued", ""
 	switch status {
 	case "queued":
 	case "failed":
-		state, reason = "failed", scopedRemoteFailed
+		state, reason = "failed", remoteMigrationFailed
 	default:
-		fail(409, "migration_receipt", scopedRemoteMissing)
+		fail(409, "migration_receipt", remoteMigrationMissing)
+	}
+	if !j.has("migrationScope") {
+		d.rows(`insert into migration_pending(job,object,owner,size,hash) values($1,$2,'',$3,$4)
+			on conflict(job,object) do nothing`, j.s("id"), blob, b.n("size"), b.s("hash"))
+		d.rows("update jobs set status=$2,error=$3,updated=now() where id=$1", j.s("id"), state, reason)
+		return
 	}
 	d.rows(`update jobs set "migrationScope"="migrationScope"||jsonb_build_object('awaiting',$2::text),
 		status=$3,error=$4,updated=now() where id=$1`, j.s("id"), blob, state, reason)
@@ -200,10 +218,21 @@ func (d *db) waitScopedReplica(j M, blob, status string) {
 
 // Retry the failed replica only if it still belongs to this job and still
 // qualifies. Never use pool-wide retry or resume a suspended endpoint here.
-func (d *db) retryScopedReplica(j M) {
+func (d *db) retryMigrationReplica(j M) {
 	raw, _ := j["migrationScope"].(map[string]any)
 	scope := M(raw)
 	obj, target := scope.s("awaiting"), j.s("target")
+	if !j.has("migrationScope") {
+		wait := d.wholeMigrationWait(j)
+		if wait == nil {
+			d.retrySwitchedTransfers(j)
+			return
+		}
+		if wait.s("pool") != j.s("source") || !wait.b("matches") {
+			return
+		}
+		obj = wait.s("object")
+	}
 	if obj == "" {
 		return
 	}
@@ -215,14 +244,43 @@ func (d *db) retryScopedReplica(j M) {
 	if item == nil {
 		return
 	}
-	filter, value := migrationFilter(scope)
-	if filter == "" || value == "" || !d.migrationRefsVisible() ||
-		d.one(migrationCandidates+filter+sameMigrationObject, j.s("source"), value, obj, item.s("owner"), item.n("size"), item.s("hash")) == nil {
-		// Let nextScopedMigration apply its existing skip/stop rules.
+	if j.has("migrationScope") {
+		filter, value := migrationFilter(scope)
+		if filter == "" || value == "" || !d.migrationRefsVisible() ||
+			d.one(migrationCandidates+filter+sameMigrationObject, j.s("source"), value, obj, item.s("owner"), item.n("size"), item.s("hash")) == nil {
+			// Let nextScopedMigration apply its existing skip/stop rules.
+			return
+		}
+	}
+	d.checkPool(target, true)
+	if p, ok := d.remote(target); ok && remoteMigrationDriver(p.Driver) {
+		d.requeueReplica(target, obj)
+	}
+}
+
+// Older workers could switch before upload. Retry only proven members of
+// this job, without redoing the switch or guessing from a legacy pool pair.
+func (d *db) retrySwitchedTransfers(j M) {
+	if !j.b("tracked") || j.n("done") == 0 {
+		return
+	}
+	target := j.s("target")
+	items := d.rows(`select t.object from job_objects jo
+		join blobs b on b.id=jo.object and b.pool=$2
+		join replicas r on r.blob=b.id and r.pool=$3
+		join transfers t on t.pool=b.pool and t.object=b.id
+		join pools p on p.id=t.pool
+		where jo.job=$1 and t.status='failed' and p.status='active'
+		and not exists(select from remote_health where endpoint=p.endpoint_id and halted)
+		and not exists(select from upload_routes where object=t.object)
+		and not exists(select from live_redirect_claims where object=t.object)
+		for update of t`, j.s("id"), target, j.s("source"))
+	if len(items) == 0 {
 		return
 	}
 	d.checkPool(target, true)
-	if p, ok := d.remote(target); ok && scopedRemoteDriver(p.Driver) {
-		d.requeueReplica(target, obj)
+	d.remote(target)
+	for _, item := range items {
+		d.requeueReplica(target, item.s("object"))
 	}
 }

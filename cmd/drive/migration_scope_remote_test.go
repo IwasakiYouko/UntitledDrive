@@ -9,6 +9,15 @@ import (
 )
 
 func TestScopedRemoteMigrationReceipt(t *testing.T) {
+	testRemoteMigrationReceipt(t, false)
+}
+
+func TestWholeRemoteMigrationReceipt(t *testing.T) {
+	testRemoteMigrationReceipt(t, true)
+}
+
+func testRemoteMigrationReceipt(t *testing.T, whole bool) {
+	t.Helper()
 	_, d := setupSharedDriveFixture(t)
 	const src, dst, owner = "scope-src", "scope-remote", "scope-owner"
 	admin := seedUserSession(d, "scope-admin", "superadmin", 64<<20)
@@ -21,14 +30,20 @@ func TestScopedRemoteMigrationReceipt(t *testing.T) {
 	d.addPool(dst, dst, 1<<20, 1)
 	d.rows("update pools set driver='s3',profile='scope',endpoint_id=$1 where id=$2", p.identity(), dst)
 	marker := d.one("select marker from pools where id=$1", dst).s("marker")
-	seed := func(obj, body string) {
-		d.rows("insert into blobs values($1,$2,$3,$4)", obj, src, len(body), digest(body))
+	seed := func(pool, obj, body string) {
+		d.rows("insert into blobs values($1,$2,$3,$4)", obj, pool, len(body), digest(body))
 		d.rows("insert into files(id,owner,name,kind,author) values($1,$2,$1,'file',$2)", obj, owner)
 		d.rows("insert into versions(id,file,blob,author) values($1,$1,$1,$2)", obj, owner)
-		must(bulk.WriteFile(src+"/"+obj, []byte(body), 0600))
+		must(bulk.WriteFile(pool+"/"+obj, []byte(body), 0600))
 	}
-	seed("move", "data")
-	seed("other", "x")
+	seed(src, "move", "data")
+	otherPool := src
+	remaining := int64(1)
+	if whole {
+		otherPool = "default"
+		remaining = 2
+	}
+	seed(otherPool, "other", "x")
 	d.rows("insert into replicas(blob,pool) values('other',$1)", dst)
 	d.rows("update transfers set status='failed' where pool=$1 and object='other'", dst)
 	other := d.one("select remote_name from transfers where pool=$1 and object='other'", dst).s("remote_name")
@@ -60,13 +75,18 @@ func TestScopedRemoteMigrationReceipt(t *testing.T) {
 		return "200", 0
 	}
 	request := M{"selection": M{"targetId": dst, "kind": "larger", "value": "1"}}
+	if whole {
+		request = M{"targetId": dst}
+	}
 	rec := callDrive("POST", "/api/v1/admin/pools/"+src+"/migrate", admin,
 		strings.NewReader(jsonStr(request)), map[string]string{"Content-Type": "application/json"})
 	if rec.Code != 200 {
 		t.Fatalf("queue: HTTP %d", rec.Code)
 	}
 	job := decodeJSON(t, rec).s("id")
-	seed("late", "late") // Eligible by size but absent from the original manifest.
+	if !whole {
+		seed(src, "late", "late") // Eligible by size but absent from the original manifest.
+	}
 	step := func() M {
 		d.rows("begin")
 		d.rows("select pg_advisory_xact_lock(915277)")
@@ -84,13 +104,18 @@ func TestScopedRemoteMigrationReceipt(t *testing.T) {
 		}
 	}
 	step()
-	if j := step(); j.s("status") != "queued" || j.n("done") != 0 || j.n("remaining") != 1 || j.n("remotePending") != 1 {
+	if whole {
+		// A lower ID must not replace the in-flight object. The live scan picks it up later.
+		seed(src, "late", "late")
+	}
+	if j := step(); j.has("migrationScope") == whole || j.s("status") != "queued" || j.n("done") != 0 ||
+		j.n("remaining") != remaining || j.n("remotePending") != 1 {
 		t.Fatalf("staging counted as completed migration: %v", j)
 	}
 	checkSource()
 
-	push := func() {
-		d.rows("update transfers set retry_at=now() where pool=$1 and object='move'", dst)
+	push := func(obj string) {
+		d.rows("update transfers set retry_at=now() where pool=$1 and object=$2", dst, obj)
 		d.rows("begin")
 		release := d.push()
 		d.rows("commit")
@@ -99,7 +124,7 @@ func TestScopedRemoteMigrationReceipt(t *testing.T) {
 		}
 	}
 	for range 3 {
-		push()
+		push("move")
 	}
 	if j := step(); j.s("status") != "failed" || j.n("remoteFailed") != 1 || j.n("done") != 0 {
 		t.Fatalf("failed transfer lost attribution: %v", j)
@@ -109,17 +134,56 @@ func TestScopedRemoteMigrationReceipt(t *testing.T) {
 		t.Fatalf("retry: HTTP %d", r.Code)
 	}
 	reject = false
-	push()
+	push("move")
 	checkSource()
 	step()
 	j := step()
-	if j.s("status") != "done" || j.n("done") != 1 || j.n("trackedObjects") != 1 || string(stored) != "data" || readbacks != 1 ||
+	if string(stored) != "data" || readbacks != 1 {
+		t.Fatal("first object not verified exactly once")
+	}
+	latePool, used := src, int64(5)
+	if whole {
+		if j.s("status") != "queued" || j.n("done") != 1 || j.n("remaining") != 1 || j.n("remotePending") != 1 {
+			t.Fatalf("whole-pool job lost its live scan: %v", j)
+		}
+		push("late")
+		step()
+		j = step()
+		if string(stored) != "late" || readbacks != 2 {
+			t.Fatal("new source object not verified exactly once")
+		}
+		latePool, used = dst, 9
+	}
+	if j.s("status") != "done" || j.n("done") != remaining || j.n("trackedObjects") != remaining ||
+		d.one("select object from migration_pending where job=$1", job) != nil ||
 		d.one("select pool from blobs where id='move'").s("pool") != dst ||
-		d.one("select count(*) n from blobs where id in ('other','late') and pool=$1", src).n("n") != 2 ||
+		d.one("select pool from blobs where id='other'").s("pool") != otherPool ||
+		d.one("select pool from blobs where id='late'").s("pool") != latePool ||
 		d.one("select object from transfers where pool=$1 and object='other' and status='failed' and remote_name=$2", dst, other) == nil ||
 		d.one("select blob from replicas where pool=$1 and blob='move' and keep_until>now()", src) == nil ||
-		d.one(poolSQL+" where id=$1", dst).n("used") != 5 || d.user(owner).n("used") != 9 || d.reservedQuota(owner) != 0 ||
+		d.one(poolSQL+" where id=$1", dst).n("used") != used || d.user(owner).n("used") != 9 || d.reservedQuota(owner) != 0 ||
 		d.one("select count(*) n from versions").n("n") != 3 {
 		t.Fatalf("retry changed scope, receipt or accounting: %v", j)
+	}
+	if !whole {
+		return
+	}
+
+	// An older untracked job can also wait without a scope. A late receipt
+	// after cancellation must never promote its replica.
+	seed(src, "cancel", "stay")
+	job = "legacy-cancel"
+	d.rows("insert into jobs(id,kind,source,target,tracked) values($1,'migrate',$2,$3,false)", job, src, dst)
+	if j := step(); j.has("migrationScope") || j.n("remotePending") != 1 || j.n("done") != 0 {
+		t.Fatalf("legacy migration did not wait: %v", j)
+	}
+	if r := callDrive("POST", "/api/v1/admin/jobs/"+job+"/cancel", admin, nil, nil); r.Code != 200 {
+		t.Fatalf("cancel: HTTP %d", r.Code)
+	}
+	push("cancel")
+	if j := step(); j.s("status") != "cancelled" || j.n("done") != 0 ||
+		d.one("select status from transfers where pool=$1 and object='cancel'", dst).s("status") != "done" ||
+		d.one("select pool from blobs where id='cancel'").s("pool") != src || !d.verifyBlob(src, "cancel", digest("stay"), 4) {
+		t.Fatalf("late receipt switched a cancelled migration: %v", j)
 	}
 }

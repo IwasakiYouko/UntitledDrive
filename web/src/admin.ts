@@ -416,8 +416,8 @@ function formatPoolJobError(err:unknown):string{
  if(s.includes('远端授权或证书校验失败'))return t('远端授权或证书校验失败已暂停，请核对凭据并重试远端传输。|Paused due to remote authorization or certificate failure. Check credentials and retry remote transfers.|リモート認証または証明書検証に失敗し停止しました。認証情報を確認して転送を再試行してください。')
  if(s.includes('远端配置已变更'))return t('远端配置已变更或节点未获批/已撤销，请核对配置或节点审批。|Remote profile changed or node is unapproved/revoked. Verify configuration or node enrollment.|リモート設定変更またはノード未承認・取消済みです。設定またはノード承認を確認してください。')
  if(s.includes('校验失败，已保留原数据'))return t('源对象或目标副本校验失败，已保留原数据。|Integrity verification failed for source or target copy; original data is preserved.|移行元または移行先コピーの整合性検証に失敗しました（元データは保持されています）。')
- if(s.includes('范围迁移的远端传输失败'))return t('远端传输失败，当前对象仍在源池。检查目标后重试此任务。|Remote transfer failed. The current object is still on the source pool. Check the target and retry this job.|リモート転送に失敗しました。対象は移行元に残っています。移行先を確認してこのタスクを再試行してください。')
- if(s.includes('范围迁移缺少有效的远端传输记录'))return t('无法确认远端传输记录，当前对象仍在源池。|Remote transfer record unavailable. The current object remains on the source pool.|リモート転送記録を確認できません。対象は移行元に残っています。')
+ if(s.includes('迁移的远端传输失败'))return t('远端传输失败，当前对象仍在源池。检查目标后重试此任务。|Remote transfer failed. The current object is still on the source pool. Check the target and retry this job.|リモート転送に失敗しました。対象は移行元に残っています。移行先を確認してこのタスクを再試行してください。')
+ if(s.includes('迁移缺少有效的远端传输记录'))return t('无法确认远端传输记录，当前对象仍在源池。|Remote transfer record unavailable. The current object remains on the source pool.|リモート転送記録を確認できません。対象は移行元に残っています。')
  if(s.includes('迁移范围已失效'))return t('迁移范围已失效或对象归属已变化，请核对后重试或取消任务。|The migration scope or object ownership changed. Check it before retrying or cancel the job.|移行範囲が無効になったか所有者が変わりました。確認して再試行するかタスクを中止してください。')
  if(s.includes('存储目录不可访问或不可写'))return t('存储目录不可访问或不可写，请检查磁盘挂载与权限后重试。|Storage directory is not accessible or writable. Check disk mounts and permissions before retrying.|ストレージディレクトリにアクセスまたは書き込みできません。マウントと権限を確認してから再試行してください。')
  return s
@@ -5455,7 +5455,7 @@ function records(key:string,signal?:AbortSignal){
      }
      const renderSummaryAndAlerts=()=>{
       const selectedObj=selectedTargetId?curTargets.find(x=>String(x.id)===selectedTargetId)||null:null
-      remoteNotice.hidden=!(selectedObj&&picker?.read()&&remoteTarget(selectedObj))
+      remoteNotice.hidden=!(selectedObj&&picker&&remoteTarget(selectedObj))
       const srcSummary=`${t(labels.sourceName)}：${poolDisplayLabel(curSource)}`
       const dstSummary=selectedObj
        ?`${t(labels.targetName)}：${poolDisplayLabel(selectedObj)} · ${statusName(poolEffectiveStatus(selectedObj))} · ${t(labels.writable)} ${formatPoolWritable(selectedObj)}`
@@ -5666,7 +5666,7 @@ function records(key:string,signal?:AbortSignal){
        throw Error(t('请核对迁移范围后确认。|Check and confirm the migration scope.|移行範囲を確認してください。'))
       }
       const selectedScope=picker?.read()??null
-      if(selectedScope&&remoteTarget(chosenObj)&&remoteInput.value!==remotePhrase){
+      if(picker&&remoteTarget(chosenObj)&&remoteInput.value!==remotePhrase){
        remoteInput.focus()
        throw Error(t('请输入「启用远端存储」确认外传。|Type “启用远端存储” to confirm remote transfer.|「启用远端存储」と入力して外部転送を確認してください。'))
       }

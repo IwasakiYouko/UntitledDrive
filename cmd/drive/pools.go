@@ -58,8 +58,8 @@ func (c *request) pools(p []string) any {
 		if p[2] == "pause" && job.s("status") != "queued" && job.s("status") != "running" {
 			conflict()
 		}
-		if p[2] == "retry" && job.s("kind") == "migrate" && job.has("migrationScope") {
-			c.retryScopedReplica(job)
+		if p[2] == "retry" && job.s("kind") == "migrate" && (job.has("migrationScope") || c.wholeRemoteMigration(job)) {
+			c.retryMigrationReplica(job)
 		}
 		if job.s("kind") == "copy" {
 			switch p[2] {
@@ -89,7 +89,7 @@ func (c *request) pools(p []string) any {
 			c.validateProbeRetry(job)
 		}
 		updated := require(c.one("update jobs set status=$2,updated=now(),error='' where id=$1 and status not in ('done','cancelled') returning *", key, s))
-		if s == "cancelled" && updated.has("migrationScope") {
+		if s == "cancelled" && (updated.has("migrationScope") || c.wholeRemoteMigration(updated)) {
 			c.rows("delete from migration_pending where job=$1 and skip_reason is null", key)
 		}
 		return c.enrichJob(updated)
@@ -774,9 +774,16 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 		if tracked {
 			j["trackedObjects"] = st.trackedCount
 		}
-		if isRemote && pending != nil {
-			j["trackedObjects"] = pending.n("tracked")
-			switch pending.s("awaiting") {
+		if isRemote && kind == "migrate" {
+			var awaiting string
+			if pending != nil {
+				j["trackedObjects"] = pending.n("tracked")
+				awaiting = pending.s("awaiting")
+			} else if remoteMigrationDriver(j.s("targetDriver")) {
+				awaiting = d.one(`select coalesce(t.status,'missing') as status from migration_pending m
+					left join transfers t on t.pool=$2 and t.object=m.object where m.job=$1`, j.s("id"), dstID).s("status")
+			}
+			switch awaiting {
 			case "queued":
 				st.scopedQueued++
 			case "failed":
@@ -960,13 +967,31 @@ func (d *db) runJob() {
 	dest := j.s("target")
 	source := j.s("source")
 	var b M
+	var awaiting string
 	if j.has("migrationScope") {
 		var proceed bool
 		b, proceed = d.nextScopedMigration(j)
 		if !proceed {
 			return
 		}
-	} else {
+		raw, _ := j["migrationScope"].(map[string]any)
+		awaiting = M(raw).s("awaiting")
+	} else if d.wholeRemoteMigration(j) {
+		b = d.wholeMigrationWait(j)
+		if b != nil {
+			if b.s("pool") != source {
+				// Gone or moved elsewhere: retire only the cursor and rescan.
+				d.rows("delete from migration_pending where job=$1 and object=$2", j.s("id"), b.s("object"))
+				b = nil
+			} else if !b.b("matches") {
+				d.rows("update jobs set status='failed',error=$2,updated=now() where id=$1", j.s("id"), remoteMigrationMissing)
+				return
+			} else {
+				awaiting = b.s("object")
+			}
+		}
+	}
+	if b == nil && !j.has("migrationScope") {
 		q := "select * from blobs b where pool=$1"
 		args := []any{source}
 		if j.s("kind") == "replicate" {
@@ -1040,17 +1065,15 @@ func (d *db) runJob() {
 	}
 	hasReplica := d.one("select blob from replicas where blob=$1 and pool=$2", blob, dest) != nil
 	verifiedOnDest := false
-	scopedRemote := j.has("migrationScope") && scopedRemoteDriver(ev.driver)
-	if scopedRemote {
-		raw, _ := j["migrationScope"].(map[string]any)
-		awaiting := M(raw).s("awaiting")
+	remoteMove := j.s("kind") == "migrate" && remoteMigrationDriver(ev.driver)
+	if remoteMove {
 		tr := d.one("select status from transfers where pool=$1 and object=$2", dest, blob)
 		if hasReplica != (tr != nil) || awaiting != "" && (awaiting != blob || !hasReplica) {
-			fail(409, "migration_receipt", scopedRemoteMissing)
+			fail(409, "migration_receipt", remoteMigrationMissing)
 		}
 		if hasReplica {
 			if tr.s("status") != "done" {
-				d.waitScopedReplica(j, blob, tr.s("status"))
+				d.waitMigrationReplica(j, b, tr.s("status"))
 				committedStep = true
 				return
 			}
@@ -1246,7 +1269,7 @@ func (d *db) runJob() {
 		}
 		d.rows("delete from garbage where pool=$1 and object=$2", dest, blob)
 	}
-	if scopedRemote {
+	if remoteMove {
 		if !verifiedOnDest {
 			if hasReplica {
 				d.requeueReplica(dest, blob)
@@ -1256,16 +1279,20 @@ func (d *db) runJob() {
 			}
 			tr := d.one("select status from transfers where pool=$1 and object=$2", dest, blob)
 			if tr.s("status") != "queued" {
-				fail(409, "migration_receipt", scopedRemoteMissing)
+				fail(409, "migration_receipt", remoteMigrationMissing)
 			}
-			d.waitScopedReplica(j, blob, "queued")
+			d.waitMigrationReplica(j, b, "queued")
 			committedStep = true
 			return
 		}
 		if d.one("select object from transfers where pool=$1 and object=$2 and status='done' for update", dest, blob) == nil {
-			fail(409, "migration_receipt", scopedRemoteMissing)
+			fail(409, "migration_receipt", remoteMigrationMissing)
 		}
-		d.rows(`update jobs set "migrationScope"="migrationScope"-'awaiting' where id=$1`, j.s("id"))
+		if j.has("migrationScope") {
+			d.rows(`update jobs set "migrationScope"="migrationScope"-'awaiting' where id=$1`, j.s("id"))
+		} else {
+			d.rows("delete from migration_pending where job=$1 and object=$2", j.s("id"), blob)
+		}
 	}
 	if j.s("kind") == "migrate" {
 		d.rows("delete from replicas where blob=$1 and pool=$2", blob, dest)
