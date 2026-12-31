@@ -134,7 +134,9 @@ func (c *request) pools(p []string) any {
 				prof.resume(m.b("confirm"))
 				c.probePool(key)
 			}
-			c.rows("update transfers set attempts=0,status='queued',retry_at=now(),remote_name=replace(gen_random_uuid()::text,'-','') where pool=$1 and status='failed'", key)
+			c.rows(`update transfers t set attempts=0,status='queued',retry_at=now(),
+				remote_name=case when exists(select from upload_routes u where u.object=t.object and u.target=t.pool)
+				then t.remote_name else replace(gen_random_uuid()::text,'-','') end where pool=$1 and status='failed'`, key)
 			return nil
 		case "probe":
 			writeProbe := c.probePool(key)
@@ -166,6 +168,10 @@ func (c *request) pools(p []string) any {
 				bad()
 			}
 			c.checkPool(target, true)
+			if c.one(`select from upload_routes where target<>stage and (stage in ($1,$2) or target in ($1,$2))
+				union all select from transfer_holds h join blobs b on b.id=h.object where h.pool=$2 and b.pool=$1`, key, target) != nil {
+				fail(409, "redirect_busy", "改投或旧对象核对尚未完成")
+			}
 			_, _, evals := c.snapshotPools()
 			ev := evals[target]
 			if ev == nil || !ev.healthyForWrite {
@@ -1157,6 +1163,7 @@ func (d *db) runJob() {
 		d.rows("delete from replicas where blob=$1 and pool=$2", blob, dest)
 		d.rows(`insert into replicas(blob,pool,keep_until) values($1,$2,now()+interval '7 days')
 			on conflict(blob,pool) do update set keep_until=greatest(coalesce(replicas.keep_until,excluded.keep_until),excluded.keep_until)`, blob, source)
+		d.rows("delete from upload_routes where object=$1", blob)
 		d.rows("update blobs set pool=$2 where id=$1", blob, dest)
 		if hasReplica && !verifiedOnDest {
 			d.rows("update transfers set status='queued',attempts=0,retry_at=now(),remote_name=replace(gen_random_uuid()::text,'-',''),updated=now() where pool=$1 and object=$2", dest, blob)

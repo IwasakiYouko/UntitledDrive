@@ -59,3 +59,14 @@
 | 官方仓库与关于同步、版本提示 | 独立兼容迁移 `repo_sync_001.sql` 注册于 `storage_revision=16`（`repo_sync_state` 与 `about_snapshots`）。官方仓库随程序固定为 `https://github.com/IwasakiYouko/UntitledDrive`（仓库 ID `1508058249`、所有者 ID `71520150`、公开），任何接口、设置、环境变量或导入回滚均不可改源（带 `repoUrl`/`branch`/`filePath`/`pubkey`/`ignoreSignature` 等覆盖参数直接返回 `400` 且不联网）。默认完全离线（两项定时开关 `aboutCheckSchedule` 与 `updateCheckSchedule` 均默认 `off`，打开 `/about` 或 A8 不联网，开启任一定时开关后隐私页 `services.githubConnection` 同步披露为 `true` 且绝不回传用户数据或 Cookie）。GET /admin/repo 对普通管理员只读、对超级管理员返回固定仓库元数据、身份核对状态、当前构建版本/架构、各语言关于正文来源与回退状态、待预览 `ABOUT.md` 差异及缓存的正式版信息；仅超级管理员可调用 PATCH /admin/repo/schedules、POST /admin/repo/verify、POST /admin/repo/about/refresh（只读已核对默认分支根目录精确大小写 `ABOUT.md` ≤1 MiB，绝不读 `README.md`；支持纯中文与可选 `<!-- lang:en -->`/`<!-- lang:ja -->` 分隔并忽略代码块内分隔行，重复/未知分隔行报行号阻断整份文件，未知 `{var}` 仅阻断对应语言；不自动发布）、POST /admin/repo/about/publish（按所选有效语言原子发布并保留每语言最近 10 份快照）、POST /admin/repo/about/rollback（离线按语言撤回）、POST /admin/repo/about/restore-builtin（离线恢复内置文案，异常期间亦可用且可撤回）与 POST /admin/repo/updates/check（严格按 `v主.次.修订` 数值排序，忽略草稿与预发布）。受限于离线更新签名密钥方案（X-27）尚未由用户决定，按 UPD-05 检查更新仅安全排版展示发行说明（≤256 KB 段落边界截断、不加载图片与原始 HTML）与版本提示，不拉取安装包、不自动下载执行或修改部署。ETag 条件请求、60 秒去重、403/429 冷却且不自动重试；仓库身份不符或返回 404 时同时停用刷新与检查、关闭两项定时开关、清除待预览草稿并通知全体超级管理员，保留已发布页面与当前运行版本。GET /pages/about 按 LEG-06 区分可见范围：访客不返回版本号/构建号/更新状态，登录用户返回运行版本号与构建号，超级管理员另返回基于本地缓存的更新摘要；项目区仅保留唯一 GitHub 项目主页链接，不出现任何下载项目/程序/源码入口。 |
 
 前端并行实现已对照 access.ts、operations.ts、readers.ts、proxy.ts、admin.ts、auth.ts 与 setup.ts。回环 HTTP 实际联调尚未完成。当前页面已支持图形与计算验证、本地已装外部挑战组件对接、Apple 的 202 二次验证、远端确认重试、原生 HLS 票据自动续签与失权即停、以及安装向导与后台站点页的反向代理诊断。真实外部验证渠道、跨代理实测及多角色/可信代理未签署提案项仍待确认与联调。
+
+### A6 失败转存改投（POOL-13）
+
+以下路径相对 `/api/v1`，仅超级管理员可用。一次只操作一条记录，沿用会话及写请求来源检查。同池重试仍用 `POST /admin/pools/{id}/retry`，不会领取已改投的旧任务。
+
+- `GET /admin/transfers?poolId=&status=` 按池和状态筛选后返回最近 500 条。状态为 `queued`、`failed`、`held` 或 `done`。失败主内容满足来源条件时有 `redirectable:true`。可改投或待核记录带不透明的 `transferTag`，旧记录的 `redirectTarget` 指向改投目标。不得用显示名或当前选中的池替代记录中的标识。
+- `GET /admin/transfers/targets?poolId=…&objectId=…&transferTag=…` 返回 `{size,items:[{id,name,driver}]}`。只列所有者生效主规则内的其他合格池，含本地。空列表表示暂无目标。查询不预占，提交时对来源、版本、归属、领取锁、授权、只读、单文件限制和可写容量重新检查。迁移、复制、副本、在途上传和缺少普通上传证明的记录不可改投。旧库只回填能从上传回执匹配版本及内容的记录。
+- `POST /admin/transfers/redirect` 请求 `{poolId,objectId,transferTag,targetId}`，返回 `{poolId,objectId,targetId,status,oldStatus:"held"}`。本地完成为 `done`，远端已预占并入队为 `queued`。池级 `reserved` 包含 `redirectReserved`。沿用原暂存，不重复预占暂存、生成版本或扣用户配额。新位置回读比对长度和 SHA-256、事务提交后才按归属释放暂存。远端失败时原路径继续可读，可按新记录重试或重新选择目标。
+- `POST /admin/transfers/reconcile` 请求旧记录的 `{poolId,objectId,transferTag,confirm:true}`。改投结束后核对旧端点、池标识、对象键和内容，成功返回 `{poolId,objectId,status:"verified"}`，表示已交原回收流程。实际删除前重新验证。结果不明、对象未找到、校验不符或删除仅受理时继续保留跟踪、物理占用与退池阻断。无迁移副本保留期。
+
+常见错误包括 400 无效目标、403 非超管、409 状态变化或重放、目标不合格或核验条件未满足、507 `pool_file_too_large` 或 `pool_no_single_fit`、503 存储不可用或校验失败。响应丢失时刷新记录核对状态，不自动重发写请求。

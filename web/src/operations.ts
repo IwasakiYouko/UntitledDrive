@@ -1844,10 +1844,80 @@ export function transfers(poolId='',opts?:{poolName?:string;signal?:AbortSignal}
   ?`${t('当前范围：单存储池|Scope: single pool|対象範囲：単一プール')} · ${scopedPoolName&&scopedPoolName!==scopedPoolId?`${scopedPoolName} (${scopedPoolId})`:scopedPoolId}`
   :t('当前范围：全部存储池|Scope: all pools|対象範囲：すべてのストレージプール')
  const scopeNote=h('p','muted wrap',scopeText)
- const results=div(),summary=hint(''),filter=select('status',{'':'全部|All|すべて',queued:'等待传输|Queued|待機中',failed:'失败|Failed|失敗',done:'完成|Done|完了'})
+ const results=div(),summary=hint(''),filter=select('status',{'':'全部|All|すべて',queued:'等待传输|Queued|待機中',failed:'失败|Failed|失敗',held:'旧对象待核|Old object on hold|旧オブジェクト保留',done:'完成|Done|完了'})
  summary.setAttribute('role','status')
  summary.setAttribute('aria-live','polite')
  filter.setAttribute('aria-label',t('按传输状态筛选|Filter transfers by status|転送ステータスで絞り込み'))
+ const feedback=hint('')
+ feedback.setAttribute('role','status')
+ feedback.tabIndex=-1
+ const actions=(r:Data,signal:AbortSignal)=>{
+  const held=r.status==='held'
+  if((!held&&(r.status!=='failed'||r.redirectable!==true))||!r.transferTag||!r.poolId||!r.objectId)return null
+  const ref={poolId:String(r.poolId),objectId:String(r.objectId),transferTag:String(r.transferTag)}
+  const identity=ref.poolId+' / '+ref.objectId
+  const box=div(),panel=div()
+  const current=()=>!closed&&!signal.aborted&&!parentSignal?.aborted&&box.isConnected
+  const notice=hint('')
+  notice.setAttribute('role','alert')
+  const label=held?'核对旧对象|Check old object|旧オブジェクトを確認':'改投其他池|Redirect to another pool|別のプールへ転送'
+  const open=btn(label,async()=>{
+   if(!current())return
+   notice.textContent=''
+   panel.replaceChildren()
+   const dest=select('targetId',{'':'请选择目标池|Select destination|転送先を選択'})
+   const submit=btn(held?'确认核验并交回收|Verify and schedule collection|検証して回収を予約':'确认改投|Confirm redirect|転送先変更を確定',async()=>{
+    if(!current()||(!held&&!dest.value))return
+    const targetId=dest.value
+    const description=identity+(held?'':' → '+dest.selectedOptions[0].text)
+    dest.disabled=true
+    open.disabled=true
+    notice.textContent=''
+    try{
+     const result=await api('/admin/transfers/'+(held?'reconcile':'redirect'),'POST',held?{...ref,confirm:true}:{...ref,targetId},signal)
+     if(!current())return
+     if(result?.poolId!==ref.poolId||result.objectId!==ref.objectId||
+       (held?result.status!=='verified':result.targetId!==targetId||result.oldStatus!=='held'||!['queued','done'].includes(result.status)))throw Error()
+     feedback.textContent=description+' · '+t(held?'已核验，等待回收|Verified, awaiting collection|検証済み、回収待ち':result.status==='queued'?'已排队，核验前保留暂存|Queued, staging retained until verified|待機中、検証まで一時データを保持':'已核验并完成|Verified and completed|検証と転送が完了')
+     feedback.focus()
+     update()
+    }catch(e){
+     if(!current())return
+     panel.replaceChildren()
+     notice.textContent=identity+' · '+(e instanceof ApiError?message(e)+' · ':'')+t('未确认完成，请刷新核对后再操作。|Completion unconfirmed. Refresh and check before acting again.|完了未確認。更新して状態を確認してください。')
+     open.disabled=false
+     open.focus()
+    }
+   })
+   if(held){
+    panel.append(hint('仅在新位置已结算后核验旧对象。内容匹配才进入回收，无法确认时继续保留占用。|Once the destination is settled, only a verified old object enters collection. Uncertain objects remain charged.|転送先確定後、一致する旧オブジェクトのみ回収します。不明な場合は容量を保持します。'),submit)
+    submit.focus()
+    return
+   }
+   try{
+    const res=await api('/admin/transfers/targets'+query(ref),'GET',undefined,signal)
+    if(!current())return
+    if(!Array.isArray(res?.items))throw Error()
+    for(const pool of res.items){
+     if(!pool?.id||pool.id===ref.poolId||typeof pool.name!=='string')throw Error()
+     dest.add(new Option(pool.name+' ('+pool.id+') · '+pool.driver,pool.id))
+    }
+    if(!res.items.length){
+     notice.textContent=t('所有者规则内暂无可用目标池。|No eligible destination under the owner’s rule.|所有者のルール内に利用可能な転送先がありません。')
+     return
+    }
+    submit.disabled=true
+    dest.onchange=()=>{submit.disabled=!dest.value}
+    panel.append(field('目标池|Destination|転送先',dest),hint('保留旧对象占用，核验新内容后释放暂存。|The old object stays charged. Staging is released after verification.|旧オブジェクトの容量を保持し、検証後に一時領域を解放します。'),submit)
+    dest.focus()
+   }catch(e){
+    if(current())notice.textContent=message(e)||t('目标加载失败|Could not load destinations|転送先を取得できません')
+   }
+  },'outline')
+  open.setAttribute('aria-label',t(label)+' · '+identity)
+  box.append(open,panel,notice)
+  return box
+ }
  let reqSeq=0
  let reqCtrl:AbortController|null=null
  let closed=false
@@ -1862,7 +1932,7 @@ export function transfers(poolId='',opts?:{poolName?:string;signal?:AbortSignal}
   void load(results,async()=>{
    if(closed||parentSignal?.aborted||ctrl.signal.aborted||seq!==reqSeq)return []
    summary.textContent=''
-   const res=await api('/admin/transfers'+query({poolId:scopedPoolId}),'GET',undefined,ctrl.signal)
+   const res=await api('/admin/transfers'+query({poolId:scopedPoolId,status:wantStatus}),'GET',undefined,ctrl.signal)
    if(closed||parentSignal?.aborted||ctrl.signal.aborted||seq!==reqSeq)return []
    if(!res||typeof res!=='object'||Array.isArray(res)||!Array.isArray(res.items)){
     throw Error(t('传输记录返回格式异常，请稍后重试。|Invalid transfer list response. Please retry.|転送記録の応答形式が不正です。再試行してください。'))
@@ -1880,7 +1950,9 @@ export function transfers(poolId='',opts?:{poolName?:string;signal?:AbortSignal}
    summary.textContent=`${t('已加载传输记录|Loaded transfer records|読み込み済み転送記録')} · ${rows.length}`+(over24>0?` · ${t('失败状态超 24 小时（按最近失败更新）|Failed >24h (last failed update)|失敗状態24時間超（最終失敗更新基準）')} ${over24}`:'')
    return rows.length?rows.map(r=>card(
     r.failedOver24h===true?h('span','stateTag bad','! '+t('失败状态超 24 小时（按最近失败更新，待转存保留未删）|Failed >24h (since last failed update; staged data kept)|失敗状態24時間超（最終失敗更新基準・一時データ保持）')):null,
-    facts(r)
+    facts(Object.fromEntries(Object.entries(r).filter(([k])=>!['transferTag','redirectable','redirectTarget'].includes(k)))),
+    r.status==='held'?h('p','muted wrap',t('旧对象待核，占用保留|Old object on hold, capacity retained|旧オブジェクト保留、容量を保持')+(r.redirectTarget?' → '+r.redirectTarget:'')):null,
+    actions(r,ctrl.signal)
    )):[hint(empty)]
   },ctrl.signal)
  }
@@ -1889,7 +1961,7 @@ export function transfers(poolId='',opts?:{poolName?:string;signal?:AbortSignal}
   prev.dataset.customFocus='1'
   prev.close()
  }
- const d=modal(transfersLabel,scopeNote,hint('按最近更新显示最多 500 条。|Up to 500 latest updates.|最新500件を表示します。'),row(filter,btn('刷新|Refresh|更新',update,'outline')),summary,results)
+ const d=modal(transfersLabel,scopeNote,hint('按最近更新显示最多 500 条。|Up to 500 latest updates.|最新500件を表示します。'),row(filter,btn('刷新|Refresh|更新',update,'outline')),feedback,summary,results)
  d.classList.add('transfersDlg')
  const onParentAbort=()=>{
   closed=true;reqSeq++;reqCtrl?.abort();reqCtrl=null

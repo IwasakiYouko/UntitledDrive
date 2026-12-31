@@ -479,7 +479,13 @@ func (p profile) stagedReadback(key string, size int64, hash string) bool {
 // The returned cleanup is valid only after the worker commits the verified
 // receipt. A rolled-back or uncertain commit must retain the readable file.
 func (d *db) push() (release func()) {
-	t := d.one("select t.*,b.size,b.hash from transfers t join blobs b on b.id=t.object join pools p on p.id=t.pool where p.status='active' and not exists(select from remote_health h where h.endpoint=p.endpoint_id and halted) and (p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id)) and t.status='queued' and retry_at<=now() order by retry_at limit 1 for update of t skip locked")
+	t := d.one(`select t.*,b.size,b.hash,case when u.stage<>u.target then u.stage end as stage,
+		u.object is not null as ordinary from transfers t join blobs b on b.id=t.object
+		left join upload_routes u on u.object=t.object and u.target=t.pool join pools p on p.id=t.pool
+		where p.status='active' and not exists(select from remote_health h where h.endpoint=p.endpoint_id and halted)
+		and (p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile
+			and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id))
+		and t.status='queued' and t.retry_at<=now() order by t.retry_at limit 1 for update of t skip locked`)
 	if t == nil {
 		return
 	}
@@ -510,15 +516,36 @@ func (d *db) push() (release func()) {
 	} else {
 		d.marker(p, pool)
 	}
+	stage := t.s("stage")
 	path := pool + "/" + obj
-	f, e := bulk.Open(path)
+	if stage != "" {
+		d.checkPool(stage, false)
+		path = stage + "/" + obj
+		if d.one(`select from upload_routes u join blobs b on b.id=u.object and b.pool=u.stage
+			join versions v on v.id=u.version and v.blob=b.id join files f on f.id=v.file
+			where u.stage=$1 and u.target=$2 and u.object=$3 and f.deleted is null`, stage, pool, obj) == nil {
+			conflict()
+		}
+	}
+	var f *os.File
+	var e error
+	if stage != "" {
+		f, e = bulk.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	} else {
+		f, e = bulk.Open(path)
+	}
 	must(e)
 	defer f.Close()
 	key := t.s("remote_name")
 	var staged os.FileInfo
-	if recoverable {
+	if recoverable || stage != "" {
 		staged, e = f.Stat()
 		must(e)
+	}
+	if stage != "" && (!staged.Mode().IsRegular() || staged.Size() != t.n("size")) {
+		fail(503, "integrity", "原暂存内容不可用")
+	}
+	if recoverable {
 		// Reconcile the persisted name before retransmitting after a lost
 		// reply. SFTP has no conditional create, so check even on first use.
 		found := (t.n("attempts") > 0 || p.Driver == "sftp") && p.stagedReadback(key, t.n("size"), t.s("hash"))
@@ -529,13 +556,45 @@ func (d *db) push() (release func()) {
 			}
 		}
 	} else {
-		if t.n("attempts") > 0 {
+		found := false
+		if t.b("ordinary") {
+			root := p.mounted()
+			defer root.Close()
+			_, err := root.Lstat(key)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				must(err)
+			}
+			found = err == nil
+		} else if t.n("attempts") > 0 {
 			key = id()
 		}
-		p.transfer("PUT", key, f, io.Discard)
+		if !found {
+			p.transfer("PUT", key, f, io.Discard)
+		}
 		p.read(key, t.n("size"), t.s("hash"), io.Discard)
 	}
+	if stage != "" {
+		// The reservation and the original primary survive every failed attempt.
+		// Switch only while this exact route is still live, after readback.
+		if d.one(`select from upload_routes u join blobs b on b.id=u.object and b.pool=u.stage
+			join versions v on v.id=u.version and v.blob=b.id join files f on f.id=v.file
+			join pools p on p.id=u.target
+			where u.stage=$1 and u.target=$2 and u.object=$3 and f.deleted is null
+			and b.hash=$4 and b.size=$5 and p.status='active' and p.endpoint_id=$6
+			and not exists(select from remote_health where endpoint=p.endpoint_id and halted)
+			for update of u,b,v,f,p skip locked`, stage, pool, obj, t.s("hash"), t.n("size"), p.identity()) == nil {
+			conflict()
+		}
+		if _, err := bulk.Lstat(pool + "/" + obj); !errors.Is(err, os.ErrNotExist) {
+			conflict()
+		}
+		d.rows("update blobs set pool=$2 where id=$1", obj, pool)
+		d.rows("delete from upload_routes where object=$1", obj)
+	}
 	d.rows("update transfers set remote_name=$3,status='done',updated=now() where pool=$1 and object=$2", pool, obj, key)
+	if stage != "" {
+		return func() { d.releaseRedirect(stage, pool, obj, key, p.identity(), staged) }
+	}
 	if !recoverable {
 		return nil
 	}

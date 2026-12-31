@@ -105,15 +105,34 @@ func (c *request) admin(p []string) any {
 		return c.nodes(p)
 	case "transfers":
 		c.super()
+		if c.path == "/admin/transfers/targets" && c.method == "GET" {
+			return c.redirectTargets()
+		}
+		if c.path == "/admin/transfers/redirect" && c.method == "POST" {
+			return c.redirectTransfer()
+		}
+		if c.path == "/admin/transfers/reconcile" && c.method == "POST" {
+			return c.reconcileTransfer()
+		}
+		if key != "" || op != "" {
+			bad()
+		}
 		if c.method != "GET" {
 			bad()
 		}
-		rows := c.rows(`select t.pool "poolId",t.object "objectId",t.status,t.attempts,t.retry_at "retryAt",t.updated "updatedAt",p.marker "_poolMarker",(p.driver<>'local' and p.status='active' and `+transferOverdueSQL+` and exists(select 1 from blobs b where b.id=t.object)) "failedOver24h" from transfers t join pools p on p.id=t.pool where ($1='' or t.pool=$1) order by t.updated desc limit 500`, c.q("poolId"))
+		rows := c.rows(`select t.pool "poolId",t.object "objectId",t.status,t.attempts,t.remote_name "_remoteName",
+			(t.status='failed' and exists(select from (select t.pool,t.object `+redirectSourceSQL+`) eligible where eligible.object=t.object and eligible.pool=t.pool)) "redirectable",
+			(select h.target from transfer_holds h where h.pool=t.pool and h.object=t.object) "redirectTarget",
+			t.retry_at "retryAt",t.updated "updatedAt",p.marker "_poolMarker",(p.driver<>'local' and p.status='active' and `+transferOverdueSQL+` and exists(select 1 from blobs b where b.id=t.object)) "failedOver24h" from transfers t join pools p on p.id=t.pool where ($1='' or t.pool=$1) and ($2='' or t.status=$2) order by t.updated desc limit 500`, c.q("poolId"), c.q("status"))
 		stagingReady := map[string]bool{}
 		for _, r := range rows {
 			pid := r.s("poolId")
 			marker := r.s("_poolMarker")
 			delete(r, "_poolMarker")
+			if r.b("redirectable") || r.s("status") == "held" {
+				r["transferTag"] = transferTag(pid, r.s("objectId"), r.s("_remoteName"), r.s("updatedAt"))
+			}
+			delete(r, "_remoteName")
 			if r.b("failedOver24h") {
 				ok, seen := stagingReady[pid]
 				if !seen {

@@ -480,10 +480,10 @@ func (d *db) checkBundleSubtreeAvailable(rootIDs []string) {
 }
 
 const poolSQL = `select id,name,status,driver,budget,weight,weight_mode "weightMode",(select coalesce(sum(dead),0) from packs where pool=p.id) "deadBytes",coalesce((select reason from remote_health h where h.endpoint=p.endpoint_id and halted),case when p.driver='node' and not exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id) then 'revoked' end) "suspendedReason",(select count(*) from transfers t where t.pool=p.id and t.status='queued') pending,(select count(*) from transfers t where t.pool=p.id and t.status='failed') failed,created "createdAt",
- (select coalesce(sum(size),0) from blobs b where pool=p.id or exists(select from replicas r where r.blob=b.id and r.pool=p.id)) used,
+ ((select coalesce(sum(size),0) from blobs b where pool=p.id or exists(select from replicas r where r.blob=b.id and r.pool=p.id)) + `+redirectHeldSQL+`) used,
  (select coalesce(sum(size),0) from uploads where pool=p.id and expires>now() and deadline>now()) "uploadReserved",
  (select coalesce(sum(ci.reserved_bytes),0) from copy_items ci join jobs j on j.id=ci.job where ci.dest_pool=p.id and ci.status='running' and not ci.settled and j.kind='copy' and j.status not in ('done','cancelled','failed')) "copyReserved",
- ((select coalesce(sum(size),0) from uploads where pool=p.id and expires>now() and deadline>now()) + (select coalesce(sum(ci.reserved_bytes),0) from copy_items ci join jobs j on j.id=ci.job where ci.dest_pool=p.id and ci.status='running' and not ci.settled and j.kind='copy' and j.status not in ('done','cancelled','failed'))) reserved from pools p`
+ ((select coalesce(sum(size),0) from uploads where pool=p.id and expires>now() and deadline>now()) + (select coalesce(sum(ci.reserved_bytes),0) from copy_items ci join jobs j on j.id=ci.job where ci.dest_pool=p.id and ci.status='running' and not ci.settled and j.kind='copy' and j.status not in ('done','cancelled','failed')) + `+redirectReservedSQL+`) reserved from pools p`
 
 type fsStats struct {
 	dev         uint64
@@ -611,9 +611,10 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 		(select count(*) from transfers t join blobs b on b.id=t.object where p.driver<>'local' and p.status='active' and t.pool=p.id and `+transferOverdueSQL+`) "failedOver24h",
 		(select min(t.updated) from transfers t join blobs b on b.id=t.object where p.driver<>'local' and p.status='active' and t.pool=p.id and `+transferOverdueSQL+`) "oldestFailedAt",
 		p.created "createdAt",
-		(select coalesce(sum(size),0) from blobs b where pool=p.id or exists(select from replicas r where r.blob=b.id and r.pool=p.id)) used,
+		((select coalesce(sum(size),0) from blobs b where pool=p.id or exists(select from replicas r where r.blob=b.id and r.pool=p.id)) + `+redirectHeldSQL+`) used,
 		(select coalesce(sum(size),0) from uploads where pool=p.id and expires>now() and deadline>now()) "uploadReserved",
 		(select coalesce(sum(ci.reserved_bytes),0) from copy_items ci join jobs j on j.id=ci.job where ci.dest_pool=p.id and ci.status='running' and not ci.settled and j.kind='copy' and j.status not in ('done','cancelled','failed')) "copyReserved",
+		`+redirectReservedSQL+` "redirectReserved",
 		(select coalesce(sum(size-pos),0) from uploads where pool=p.id and expires>now() and deadline>now()) unwritten,
 		(select coalesce(sum(b.size),0) from transfers t join blobs b on b.id=t.object where t.pool=p.id and t.status in ('queued','failed')) pending_staging_bytes
 		from pools p order by p.created,p.id`)
@@ -630,7 +631,7 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 		marker := r.s("marker")
 		uploadReserved := r.n("uploadReserved")
 		copyReserved := r.n("copyReserved")
-		reserved := uploadReserved + copyReserved
+		reserved := uploadReserved + copyReserved + r.n("redirectReserved")
 		r["uploadReserved"] = uploadReserved
 		r["copyReserved"] = copyReserved
 		r["reserved"] = reserved
@@ -769,7 +770,7 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 			g.copyReserved += ev.copyReserved
 			g.reserved += ev.reserved
 			if ev.driver != "local" && (!ev.stagingOK || ev.stagingFS.dev != ev.storageFS.dev) {
-				g.unwrittenReserved += ev.reserved + ev.pendingStagingBytes
+				g.unwrittenReserved += ev.uploadReserved + ev.copyReserved + ev.pendingStagingBytes
 			}
 			if ev.healthyForWrite {
 				g.activeCount++
@@ -1333,6 +1334,7 @@ func (c *request) complete(u M) M {
 		c.rows("insert into packed_staging(pool,blob) values($1,$2)", pid, blob)
 	}
 	verID := c.version(file, blob)
+	c.recordUploadRoute(pid, blob, verID)
 	c.enqueueMediaProbe(file, verID, finalName, n)
 	origName, origID := "", ""
 	if conflictCopy {
@@ -1525,7 +1527,7 @@ func (d *db) collectPoolGarbageLocked(pid string) {
 	d.checkPool(pid, true)
 	failures := 0
 	stopPool := false
-	for _, m := range d.rows("select object from garbage where pool=$1 and eligible<=now() order by eligible,object limit 100", pid) {
+	for _, m := range d.rows("select object from garbage g where pool=$1 and eligible<=now() and not exists(select from transfers t where t.pool=g.pool and t.object=g.object and t.status='held') order by eligible,object limit 100", pid) {
 		var failed bool
 		stopPool, failed = d.collectGarbageItemLocked(pid, m.s("object"))
 		if failed {
@@ -1559,10 +1561,30 @@ func (d *db) collectGarbageItemLocked(pid, obj string) (stopPool, failed bool) {
 	}()
 	if d.one("select from blobs where pool=$1 and id=$2 union all select from replicas where pool=$1 and blob=$2 union all select from uploads where pool=$1 and id=$2", pid, obj) == nil {
 		d.checkPool(pid, true)
-		if e := bulk.Remove(pid + "/" + obj); e != nil && !errors.Is(e, os.ErrNotExist) {
-			must(e)
+		hold := d.one(`select h.remote_name,h.hash,h.size,t.status, (h.endpoint=p.endpoint_id and h.marker=p.marker and t.remote_name=h.remote_name
+			and not exists(select from transfers x where x.pool=h.pool and x.remote_name=h.remote_name and x.object<>h.object)) matches
+			from transfer_holds h join pools p on p.id=h.pool left join transfers t on t.pool=h.pool and t.object=h.object
+			where h.pool=$1 and h.object=$2 for update of h`, pid, obj)
+		if hold != nil {
+			// Only an explicitly reconciled remote key is eligible. A file at
+			// the former staging path is never evidence of deletion authority.
+			if !hold.b("matches") || hold.s("status") != "done" {
+				conflict()
+			}
+			p, ok := d.remote(pid)
+			if !ok || !simple.MatchString(hold.s("remote_name")) {
+				conflict()
+			}
+			d.checkRemoteMarker(p, pid)
+			p.read(hold.s("remote_name"), hold.n("size"), hold.s("hash"), io.Discard)
+			d.discardRemote(pid, obj)
+			d.rows("delete from transfer_holds where pool=$1 and object=$2", pid, obj)
+		} else {
+			if e := bulk.Remove(pid + "/" + obj); e != nil && !errors.Is(e, os.ErrNotExist) {
+				must(e)
+			}
+			d.discardRemote(pid, obj)
 		}
-		d.discardRemote(pid, obj)
 		d.rows("delete from pack_entries where pool=$1 and blob=$2", pid, obj)
 	}
 	d.rows("delete from garbage where pool=$1 and object=$2", pid, obj)

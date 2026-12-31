@@ -818,6 +818,7 @@ func (c *request) processBatchedItem(d *db, packs map[string]*os.File, it *batch
 		syncPool(pid)
 	}
 	verID := c.version(file, blob)
+	c.recordUploadRoute(pid, blob, verID)
 	c.enqueueMediaProbe(file, verID, finalName, n)
 	c.quota(owner, 0)
 	node := clean(c.node(file, false))
