@@ -422,7 +422,47 @@ func (d *db) fetch(pool, obj string) {
 	must(bulk.Rename(tmp, pool+"/"+obj))
 	syncPool(pool)
 }
-func (d *db) push() {
+
+// Only the staging worker distinguishes interrupted transport from a remote
+// rejection. guardCheck has already handled authorization and certificate stops.
+type stagingInterrupted struct{}
+
+func (p profile) stagingRequest(op, key string, src *os.File, dst io.Writer) bool {
+	status, code := p.transferStatus(op, key, src, dst)
+	if status == "" || status == "000" || strings.HasPrefix(status, "2") {
+		switch code {
+		case 6, 7, 18, 28, 55: // resolve, connect, partial response, timeout, send
+			panic(stagingInterrupted{})
+		}
+	}
+	if op == "GET" && (status == "404" && (code == 0 || code == 22) || p.Driver == "sftp" && code == 78) {
+		return false
+	}
+	if op == "PUT" && status == "412" && (code == 0 || code == 22) {
+		// A conditional create can race a late acknowledgement. Verify below.
+		return false
+	}
+	if code != 0 || p.Driver != "sftp" && !strings.HasPrefix(status, "2") {
+		fail(503, "remote", "远端传输失败")
+	}
+	return true
+}
+
+func (p profile) stagedReadback(key string, size int64, hash string) bool {
+	h := sha256.New()
+	b := &boundedWriter{h, size}
+	if !p.stagingRequest("GET", key, nil, b) {
+		return false
+	}
+	if b.left != 0 || fmt.Sprintf("%x", h.Sum(nil)) != hash {
+		fail(503, "integrity", "远端回读校验失败")
+	}
+	return true
+}
+
+// The returned cleanup is valid only after the worker commits the verified
+// receipt. A rolled-back or uncertain commit must retain the readable file.
+func (d *db) push() (release func()) {
 	t := d.one("select t.*,b.size,b.hash from transfers t join blobs b on b.id=t.object join pools p on p.id=t.pool where p.status='active' and not exists(select from remote_health h where h.endpoint=p.endpoint_id and halted) and (p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id)) and t.status='queued' and retry_at<=now() order by retry_at limit 1 for update of t skip locked")
 	if t == nil {
 		return
@@ -433,22 +473,75 @@ func (d *db) push() {
 			if pr, ok := v.(problem); ok && (pr.code == "readonly" || pr.code == "offline") {
 				return
 			}
-			d.rows("update transfers set attempts=attempts+1,status=case when attempts>=2 or exists(select from pools p join remote_health h on h.endpoint=p.endpoint_id where p.id=$1 and h.halted) then 'failed' else 'queued' end,retry_at=now()+make_interval(secs=>30*(attempts+1)+random()*20),updated=now() where pool=$1 and object=$2", pool, obj)
+			_, interrupted := v.(stagingInterrupted)
+			// Cap the existing linear backoff at its third step. Keep the
+			// first failure time across network retries for the 24h alert.
+			d.rows(`update transfers set attempts=attempts+1,
+				status=case when (attempts>=2 and not $3::boolean) or exists(select from pools p join remote_health h on h.endpoint=p.endpoint_id where p.id=$1 and h.halted) then 'failed' else 'queued' end,
+				retry_at=case when $3::boolean then clock_timestamp() else now() end + make_interval(secs=>30*(least(attempts,2)+1)+random()*20),
+				updated=case when $3::boolean and attempts>0 then updated else now() end
+				where pool=$1 and object=$2`, pool, obj, interrupted)
 		}
 	}()
 	d.checkPool(pool, true)
 	p, _ := d.remote(pool)
-	d.marker(p, pool)
-	f, e := bulk.Open(pool + "/" + obj)
+	recoverable := p.Driver == "s3" || p.Driver == "node" || p.Driver == "sftp"
+	if recoverable {
+		marker := require(d.one("select marker from pools where id=$1", pool)).s("marker")
+		if !p.stagedReadback("drive-"+pool, int64(len(marker)), digest(marker)) {
+			fail(503, "remote", "远端存储池标识不可用")
+		}
+	} else {
+		d.marker(p, pool)
+	}
+	path := pool + "/" + obj
+	f, e := bulk.Open(path)
 	must(e)
 	defer f.Close()
 	key := t.s("remote_name")
-	if t.n("attempts") > 0 {
-		key = id()
+	var staged os.FileInfo
+	if recoverable {
+		staged, e = f.Stat()
+		must(e)
+		// Reconcile the persisted name before retransmitting after a lost
+		// reply. SFTP has no conditional create, so check even on first use.
+		found := (t.n("attempts") > 0 || p.Driver == "sftp") && p.stagedReadback(key, t.n("size"), t.s("hash"))
+		if !found {
+			p.stagingRequest("PUT", key, f, io.Discard)
+			if !p.stagedReadback(key, t.n("size"), t.s("hash")) {
+				fail(503, "remote", "远端对象尚未确认")
+			}
+		}
+	} else {
+		if t.n("attempts") > 0 {
+			key = id()
+		}
+		p.transfer("PUT", key, f, io.Discard)
+		p.read(key, t.n("size"), t.s("hash"), io.Discard)
 	}
-	p.transfer("PUT", key, f, io.Discard)
-	p.read(key, t.n("size"), t.s("hash"), io.Discard)
 	d.rows("update transfers set remote_name=$3,status='done',updated=now() where pool=$1 and object=$2", pool, obj, key)
+	if !recoverable {
+		return nil
+	}
+	return func() {
+		d.rows("begin")
+		defer d.rows("rollback")
+		// Do not unlink a replacement, a requeued object or an inactive pool.
+		if d.one(`select t.object from transfers t join pools p on p.id=t.pool
+			where t.pool=$1 and t.object=$2 and t.remote_name=$3 and t.status='done'
+			and p.status='active' and p.endpoint_id=$4
+			and exists(select from blobs b where b.id=t.object and (b.pool=t.pool
+				or exists(select from replicas r where r.blob=b.id and r.pool=t.pool)))
+			and not exists(select from remote_health where endpoint=p.endpoint_id and halted)
+			for update of t,p`, pool, obj, key, p.identity()) == nil {
+			return
+		}
+		d.checkPool(pool, true)
+		d.remote(pool)
+		if current, err := bulk.Lstat(path); err == nil && os.SameFile(staged, current) {
+			must(bulk.Remove(path))
+		}
+	}
 }
 func (d *db) checkRemoteMarker(p profile, pool string) {
 	defer func() {
@@ -552,8 +645,11 @@ func transferWorker() {
 					task := connect()
 					defer task.close()
 					task.rows("begin")
-					task.push()
+					release := task.push()
 					task.rows("commit")
+					if release != nil {
+						release()
+					}
 				}()
 			}
 		}()

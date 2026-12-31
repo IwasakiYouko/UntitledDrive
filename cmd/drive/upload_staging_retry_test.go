@@ -3567,3 +3567,208 @@ func TestTextPreviewCapZeroByteAndMidStreamInterruption(t *testing.T) {
 		t.Fatalf("non-zero /download with out-of-bounds Range expected 416, got %d", dl416.Code)
 	}
 }
+
+// POOL-13.2: move persisted deadlines instead of sleeping. Separate PostgreSQL
+// connections simulate worker restarts and overlapping claims, not process kills.
+func TestRemoteStagingNetworkRecovery(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	const pid, obj, owner = "net-pool", "net-blob", "net-owner"
+	seedUserSession(d, owner, "user", 64<<20)
+	prevProfiles, prevExec := profiles, remoteExec
+	t.Cleanup(func() { profiles, remoteExec = prevProfiles, prevExec })
+	p := profile{Driver: "s3", URL: "https://127.0.0.1:8495/synthetic", Region: "test", Approved: true}
+	profiles = map[string]profile{"net": p}
+	d.addPool(pid, "Synthetic", 1<<20, 1)
+	d.rows("update pools set driver='s3',profile='net',endpoint_id=$1 where id=$2", p.identity(), pid)
+	marker := d.one("select marker from pools where id=$1", pid).s("marker")
+	data := []byte("durable staged payload")
+	size := int64(len(data))
+	d.rows("insert into blobs values($1,$2,$3,$4)", obj, pid, size, digest(string(data)))
+	d.rows("insert into files(id,owner,name,kind,author) values('net-file',$1,'net.bin','file',$1)", owner)
+	d.rows("insert into versions(id,file,blob,author) values('net-version','net-file',$1,$2)", obj, owner)
+	path := pid + "/" + obj
+	f, err := bulk.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	state := func() M {
+		return d.one("select * from transfers where pool=$1 and object=$2", pid, obj)
+	}
+	key := state().s("remote_name")
+	offline, lostReply := true, true
+	var stored []byte
+	var writes, calls int
+	remoteExec = func(got profile, op, name string, src *os.File, dst io.Writer) (string, int) {
+		calls++
+		if got != p {
+			t.Fatal("transfer changed destination")
+		}
+		if op == "GET" && name == "drive-"+pid {
+			_, _ = io.WriteString(dst, marker)
+			return "200", 0
+		}
+		if name != key {
+			t.Fatalf("unexpected object for %s", op)
+		}
+		if offline {
+			return "000", 7
+		}
+		if op == "GET" {
+			if stored == nil {
+				return "404", 22
+			}
+			_, _ = dst.Write(stored)
+			return "200", 0
+		}
+		if op != "PUT" {
+			t.Fatalf("unexpected operation %s", op)
+		}
+		writes++
+		var err error
+		stored, err = io.ReadAll(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lostReply {
+			lostReply = false
+			return "000", 28
+		}
+		return "201", 0
+	}
+	check := func(staging int64) {
+		t.Helper()
+		_, sum, _ := d.snapshotPools()
+		if sum.n("remoteStagingUsed") != staging || d.user(owner).n("used") != size ||
+			d.one("select count(*) n from versions where file='net-file'").n("n") != 1 ||
+			d.one("select pool from blobs where id=$1", obj).s("pool") != pid {
+			t.Fatal("staging, billing, version count or ownership changed unexpectedly")
+		}
+		if staging != 0 {
+			r := d.open(M{"pool": pid, "blob": obj})
+			got, err := io.ReadAll(r)
+			r.Close()
+			if err != nil || !bytes.Equal(got, data) {
+				t.Fatal("pending file unreadable")
+			}
+		}
+	}
+	tick := func() {
+		t.Helper()
+		w := connect()
+		defer w.close()
+		w.rows("begin")
+		release := w.push()
+		w.rows("commit")
+		if release != nil {
+			release()
+		}
+	}
+	advance := func(seconds int64) {
+		d.rows("update transfers set retry_at=retry_at-make_interval(secs=>$3::int),updated=updated-make_interval(secs=>$3::int) where pool=$1 and object=$2", pid, obj, seconds)
+	}
+	// The simulated clock advances 30 minutes. Use each actual jittered
+	// deadline, and verify that early ticks do not contact the endpoint.
+	var elapsed, attempts int64
+	for elapsed < 1800 {
+		tick()
+		attempts++
+		s := state()
+		if s.s("status") != "queued" || s.n("attempts") != attempts {
+			t.Fatalf("network interruption stopped at attempt %d", attempts)
+		}
+		delay := d.one("select ceil(extract(epoch from retry_at-now()))::bigint n from transfers where pool=$1 and object=$2", pid, obj).n("n")
+		if delay <= 0 || delay > min(attempts, int64(3))*30+20 {
+			t.Fatalf("unexpected retry delay %d", delay)
+		}
+		before := calls
+		tick()
+		check(size)
+		if calls != before {
+			t.Fatal("early retry or remote read while staged")
+		}
+		step := min(delay, 1800-elapsed)
+		advance(step)
+		elapsed += step
+	}
+	if attempts <= 3 || writes != 0 {
+		t.Fatal("outage did not exercise extended backoff")
+	}
+	offline = false
+	advance(110) // next eligible tick after connectivity returns
+	tick()       // remote stored the object but the PUT response timed out
+	if writes != 1 || state().s("status") != "queued" {
+		t.Fatal("lost response was not retained for verification")
+	}
+	check(size)
+	advance(110)
+
+	// A paused pool must remain untouched. Age the same row to verify the
+	// separate continuous-failure alert without a real 24-hour wait.
+	d.rows("update pools set status='readonly' where id=$1", pid)
+	before := calls
+	tick()
+	if calls != before {
+		t.Fatal("worker ignored readonly pool")
+	}
+	d.rows("update pools set status='active' where id=$1", pid)
+	d.rows("begin")
+	advance(24 * 3600)
+	_, sum, _ := d.snapshotPools()
+	d.rows("rollback")
+	if !sum.b("remoteTransferFailed24hAlert") {
+		t.Fatal("continuous network failures lost the 24h alert")
+	}
+
+	// A mismatched readback must never release the staged bytes. Roll back
+	// this isolated fault so the real pending row keeps its original state.
+	stored[0] ^= 1
+	d.rows("begin")
+	release := d.push()
+	failed := state().s("status") == "failed"
+	d.rows("rollback")
+	stored[0] ^= 1
+	if release != nil || !failed {
+		t.Fatal("corrupt readback accepted or retried indefinitely")
+	}
+	check(size)
+
+	// Simulate disconnection after verification but before COMMIT. Another
+	// worker must skip the locked row, then reconcile it after rollback.
+	func() {
+		w := connect()
+		defer w.close()
+		w.rows("begin")
+		if w.push() == nil {
+			t.Fatal("worker did not verify existing remote object")
+		}
+		before := calls
+		tick()
+		if calls != before {
+			t.Fatal("second worker claimed locked transfer")
+		}
+		check(size)
+		w.rows("rollback")
+	}()
+	check(size)
+	tick()
+	tick()
+	if state().s("status") != "done" || writes != 1 || !bytes.Equal(stored, data) {
+		t.Fatal("recovery duplicated or lost the object")
+	}
+	if _, err := bulk.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("verified staging not released: %v", err)
+	}
+	check(0)
+	_, sum, _ = d.snapshotPools()
+	if sum.b("remoteTransferFailed24hAlert") {
+		t.Fatal("alert survived verified completion")
+	}
+}

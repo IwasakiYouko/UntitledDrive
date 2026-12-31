@@ -598,14 +598,18 @@ type capGroupState struct {
 	writable           int64
 }
 
+// A network interruption remains queued. Its first failure timestamp must
+// drive the same alert in the pool summary and the transfer list.
+const transferOverdueSQL = `(t.status='failed' or (t.status='queued' and t.attempts>0 and p.driver in ('s3','node','sftp'))) and t.updated<now()-interval '24 hours'`
+
 func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 	rows := d.rows(`select p.id,p.name,p.status,p.driver,p.budget,p.weight,p.weight_mode "weightMode",p.marker,
 		(select coalesce(sum(dead),0) from packs where pool=p.id) "deadBytes",
 		coalesce((select reason from remote_health h where h.endpoint=p.endpoint_id and halted),case when p.driver='node' and not exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id) then 'revoked' end) "suspendedReason",
 		(select count(*) from transfers t where t.pool=p.id and t.status='queued') pending,
 		(select count(*) from transfers t where t.pool=p.id and t.status='failed') failed,
-		(select count(*) from transfers t join blobs b on b.id=t.object where p.driver<>'local' and p.status='active' and t.pool=p.id and t.status='failed' and t.updated<now()-interval '24 hours') "failedOver24h",
-		(select min(t.updated) from transfers t join blobs b on b.id=t.object where p.driver<>'local' and p.status='active' and t.pool=p.id and t.status='failed' and t.updated<now()-interval '24 hours') "oldestFailedAt",
+		(select count(*) from transfers t join blobs b on b.id=t.object where p.driver<>'local' and p.status='active' and t.pool=p.id and `+transferOverdueSQL+`) "failedOver24h",
+		(select min(t.updated) from transfers t join blobs b on b.id=t.object where p.driver<>'local' and p.status='active' and t.pool=p.id and `+transferOverdueSQL+`) "oldestFailedAt",
 		p.created "createdAt",
 		(select coalesce(sum(size),0) from blobs b where pool=p.id or exists(select from replicas r where r.blob=b.id and r.pool=p.id)) used,
 		(select coalesce(sum(size),0) from uploads where pool=p.id and expires>now() and deadline>now()) "uploadReserved",
