@@ -421,7 +421,7 @@ func runHeldTransferReview(t *testing.T, isolate bool) {
 		return decodeJSON(t, rec)
 	}
 	var key, mode string
-	var puts, probes int
+	var puts, probes, objectReads int
 	var duringRead func()
 	remoteExec = func(got profile, op, name string, src *os.File, dst io.Writer) (string, int) {
 		if got != p || op == "DELETE" {
@@ -454,6 +454,7 @@ func runHeldTransferReview(t *testing.T, isolate bool) {
 			}
 			return "501", 22
 		}
+		objectReads++
 		switch mode {
 		case "timeout":
 			return "000", 28
@@ -519,8 +520,9 @@ func runHeldTransferReview(t *testing.T, isolate bool) {
 	if isolate {
 		// One ticket already belongs to a hold. The second will be
 		// redirected after isolation, updating its transaction identity.
-		oldHold := ref
+		oldHold, oldKey := ref, key
 		beforeRedirect = func() {
+			before := probes
 			console := &request{db: d, uid: "console", role: "superadmin"}
 			for _, want := range []int64{2, 0} {
 				d.rows("begin")
@@ -531,16 +533,30 @@ func runHeldTransferReview(t *testing.T, isolate bool) {
 					t.Fatalf("isolated %d tickets, want %d", got, want)
 				}
 			}
+			if probes != before || objectReads != 0 || puts != 0 {
+				t.Fatal("isolation triggered remote I/O")
+			}
 		}
 		ref = prepare("review-restored", "default", false)
 		beforeRedirect = nil
 		mode = "missing"
-		before := probes
 		review("held", "unconfirmed")
-		ref = oldHold
-		review("held", "unconfirmed")
-		if probes != before || d.one("select count(*) n from audit where action='dr-isolate-transfer-proofs'").n("n") != 2 {
-			t.Fatal("isolation triggered remote I/O or lost audit")
+		if objectReads != 1 {
+			t.Fatal("post-isolation redirect skipped independent object check")
+		}
+		ref, key = oldHold, oldKey
+		mode = "present"
+		duringRead = func() {
+			d.rows("insert into replicas(blob,pool) values($1,$2)", ref.s("objectId"), pid)
+		}
+		review("held", "referenced")
+		d.rows("delete from replicas where blob=$1 and pool=$2", ref.s("objectId"), pid)
+		review("held", "isolated_present")
+		ref["confirm"] = true
+		post(super, "reconcile", ref, 409)
+		if objectReads != 3 || puts != 0 || d.one("select from garbage where pool=$1", pid) != nil ||
+			d.one("select count(*) n from audit where action='dr-isolate-transfer-proofs'").n("n") != 2 {
+			t.Fatal("isolated review skipped readback, scheduled collection or lost audit")
 		}
 		ref = prepare("review-new", "default", false)
 		mode = "missing"

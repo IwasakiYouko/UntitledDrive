@@ -112,9 +112,7 @@ func (c *request) reviewSnapshot(pool, obj, tag string) (M, string) {
 		join transfer_holds h on h.pool=x.pool and h.object=x.object
 		where x.pool=$1 and x.object=$2 for update of x`, pool, obj)
 	if x != nil {
-		if strings.HasPrefix(x.s("ticket"), isolatedTicketPrefix) {
-			return nil, "unconfirmed"
-		}
+		isolated := strings.HasPrefix(x.s("ticket"), isolatedTicketPrefix)
 		for _, k := range []string{"remote_name", "driver", "profile", "endpoint", "marker", "size", "hash"} {
 			if x[k] != h[k] {
 				return nil, "changed"
@@ -128,9 +126,10 @@ func (c *request) reviewSnapshot(pool, obj, tag string) (M, string) {
 			// A remote intermediate pool can retire after the next redirect.
 			// Its generated ID, marker and endpoint were recorded on the
 			// unissued ticket in the same transaction that inserted the hold.
-			// Reject independently rewritten records and incomplete bindings.
+			// Isolation rewrites xmin. Only a read-only check of the source
+			// can proceed without the original transaction match.
 			if !simple.MatchString(target) || target == pool || target == h.s("current_pool") ||
-				!x.b("same_handoff") || !simple.MatchString(x.s("next_marker")) || !hexSHA256Pattern.MatchString(x.s("next_endpoint")) {
+				(!isolated && !x.b("same_handoff")) || !simple.MatchString(x.s("next_marker")) || !hexSHA256Pattern.MatchString(x.s("next_endpoint")) {
 				return nil, "changed"
 			}
 			h["next_marker"], h["next_endpoint"] = x["next_marker"], x["next_endpoint"]
@@ -138,7 +137,13 @@ func (c *request) reviewSnapshot(pool, obj, tag string) (M, string) {
 			(target == "" && h.s("current_pool") != "") {
 			return nil, "changed"
 		}
-		h["ticket"] = x.s("ticket")
+		// Compare the isolated record across the unlocked read, but never
+		// expose it as proof of non-dispatch to the settlement path.
+		if isolated {
+			h["isolated_ticket"] = x.s("ticket")
+		} else {
+			h["ticket"] = x.s("ticket")
+		}
 	} else if h.s("target") != h.s("current_pool") || h["garbage_at"] != nil {
 		return nil, "changed"
 	}
@@ -176,6 +181,9 @@ func (d *db) reviewEvidence(p profile, h M) (reason string) {
 	}
 	reason = "unconfirmed"
 	p.read(h.s("remote_name"), h.n("size"), h.s("hash"), io.Discard)
+	if h.s("isolated_ticket") != "" {
+		return "isolated_present"
+	}
 	return "present"
 }
 

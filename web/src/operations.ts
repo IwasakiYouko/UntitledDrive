@@ -1835,6 +1835,7 @@ export function smtpPanel(signal?:AbortSignal){
 }
 
 const holdReasons:Record<string,string>={
+ isolated_present:'内容匹配。回档前的证明已隔离，无法排除迟到写入，继续保留占用，不安排回收。|Content matches. The pre-restore proof is isolated. Late writes remain possible, so capacity stays reserved and collection is blocked.|内容は一致しました。復元前の証明は隔離され、遅延書き込みを除外できないため、容量を保留し回収しません。',
  present:'内容匹配，仍占用旧池。可另行确认回收。|Content matches. Capacity is still held. Collection requires separate confirmation.|内容が一致しました。容量は保留中です。回収には別途確認が必要です。',
  unconfirmed:'无法排除迟到写入。未找到、权限隐藏或超时均不能证明对象不存在。|Late writes remain possible. Not found, hidden access or a timeout cannot prove absence.|遅延書き込みを除外できません。未検出、権限による非表示、タイムアウトは不在の証明になりません。',
  mismatch:'旧对象长度或哈希不符。|Old object size or hash differs.|旧オブジェクトのサイズまたはハッシュが一致しません。',
