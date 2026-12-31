@@ -902,6 +902,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
  }
  const closeViewerForMinimize=()=>{
   if(!d.open)return
+  resetTouch()
   minimizeClosePending++
   if(managePublicHistory){
    window.removeEventListener('popstate',onPreviewPopState)
@@ -1011,6 +1012,82 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   ?(prevBtn?.disabled?t('已到第一项|First item|先頭の項目'):nextBtn?.disabled?t('已到最后一项|Last item|最後の項目'):'')
   :''
  queueMicrotask(()=>{if(d.open)viewerLive.textContent=announceFor(cur,endpointCue)})
+ // Keep native scrolling, selection and system zoom outside the preview gestures.
+ let picture:{node:HTMLImageElement;scale:()=>number;resize:(value:number)=>void}|undefined
+ let swipe:{id:number;x:number;y:number;entry:Entry;horizontalOnly:boolean;axis?:'x'|'y'}|undefined
+ let pinch:{distance:number;scale:number}|undefined
+ const resetTouch=()=>{swipe=undefined;pinch=undefined}
+ const touchOptions={signal:liveViewCtrl.signal,passive:false}
+ const touchReady=()=>{
+  if(!d.open||stepping||liveAccessLost||(window.visualViewport?.scale??1)!==1||window.getSelection()?.isCollapsed===false)return false
+  const dialogs=document.querySelectorAll('dialog[open]')
+  return dialogs[dialogs.length-1]===d
+ }
+ const touchDistance=(points:TouchList)=>Math.hypot(points[0].clientX-points[1].clientX,points[0].clientY-points[1].clientY)
+ d.addEventListener('touchstart',ev=>{
+  const points=ev.touches
+  resetTouch()
+  if(ev.defaultPrevented||!touchReady())return
+  if(points.length===2&&picture&&body.contains(picture.node)&&ev.cancelable){
+   // Both fingers must start on this picture or its canvas, at least one on the image.
+   const targets=[points[0].target,points[1].target]
+   const image=picture.node
+   if(!targets.includes(image)||!targets.every(el=>el===image||el===body))return
+   const distance=touchDistance(points)
+   if(distance>0){
+    ev.preventDefault()
+    pinch={distance,scale:picture.scale()}
+   }
+   return
+  }
+  if(points.length!==1||!(ev.target instanceof Element))return
+  const target=ev.target
+  const reading=target.closest('.reading')
+  if(target!==d&&target!==h2&&target!==d.firstElementChild&&target!==body&&target!==picture?.node
+    &&!target.closest('.audioStage')&&!reading)return
+  if(target.closest('a,button,input,textarea,select,label,[contenteditable],[role="button"],.codeScroll,.tableScroll,pre'))return
+  const {identifier:id,clientX:x,clientY:y}=points[0]
+  swipe={id,x,y,entry:cur,horizontalOnly:!!reading||(body.contains(target)&&body.scrollHeight>body.clientHeight)}
+ },touchOptions)
+ d.addEventListener('touchmove',ev=>{
+  if(!swipe&&!pinch)return
+  if(!ev.cancelable||ev.defaultPrevented||!touchReady())return resetTouch()
+  const points=ev.touches
+  if(pinch&&picture&&points.length===2&&body.contains(picture.node)){
+   ev.preventDefault()
+   picture.resize(pinch.scale*touchDistance(points)/pinch.distance)
+   return
+  }
+  if(!swipe||points.length!==1||points[0].identifier!==swipe.id||swipe.entry!==cur
+    ||(picture&&picture.scale()>1))return resetTouch()
+  const dx=Math.abs(points[0].clientX-swipe.x),dy=points[0].clientY-swipe.y
+  if(Math.max(dx,Math.abs(dy))<8)return
+  const axis=dx>1.5*Math.abs(dy)?'x':dy>1.5*dx?'y':null
+  if(!axis||(swipe.axis&&axis!==swipe.axis)||(axis==='y'&&swipe.horizontalOnly)
+    ||(axis==='x'&&body.scrollWidth>body.clientWidth))return resetTouch()
+  swipe.axis=axis
+  ev.preventDefault()
+ },touchOptions)
+ d.addEventListener('touchend',ev=>{
+  // Never promote the remaining finger of a pinch to a new swipe.
+  const gesture=swipe
+  resetTouch()
+  if(!gesture?.axis||ev.touches.length||ev.changedTouches.length!==1||!touchReady()
+    ||gesture.entry!==cur||ev.defaultPrevented||(picture&&picture.scale()>1))return
+  const end=ev.changedTouches[0]
+  if(end.identifier!==gesture.id)return
+  if(ev.cancelable)ev.preventDefault()
+  const dx=end.clientX-gesture.x,dy=end.clientY-gesture.y
+  if(gesture.axis==='y'&&dy>120&&dy>1.5*Math.abs(dx))return d.close()
+  if(gesture.axis==='x'&&Math.abs(dx)>=48&&Math.abs(dx)>1.5*Math.abs(dy)){
+   const control=dx<0?nextBtn:prevBtn
+   if(control&&!control.hidden&&!control.disabled)step(dx<0?1:-1,dx<0?'next':'prev')
+  }
+ },touchOptions)
+ d.addEventListener('touchcancel',resetTouch,touchOptions)
+ d.addEventListener('contextmenu',resetTouch,touchOptions)
+ d.addEventListener('close',resetTouch,{capture:true,signal:liveViewCtrl.signal})
+ liveViewCtrl.signal.addEventListener('abort',resetTouch,{once:true})
  const viewerIme=trackIme(d,liveViewCtrl.signal)
  d.onkeydown=e=>{
   if(liveAccessLost||e.repeat||viewerIme.guard(e)||e.isComposing||e.keyCode===229||e.ctrlKey||e.metaKey||e.altKey)return
@@ -1203,9 +1280,11 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   body.append(image)
   let zoom=1,angle=0
   function update(){image.style.transform='scale('+zoom+') rotate('+angle+'deg)'}
+  const resize=(value:number)=>{zoom=Math.max(.25,value);update()}
+  picture={node:image,scale:()=>zoom,resize}
   tools.append(
-   btn('−',()=>{zoom=Math.max(.25,zoom-.25);update()},'outline','缩小|Zoom out|縮小'),
-   btn('+',()=>{zoom+=.25;update()},'outline','放大|Zoom in|拡大'),
+   btn('−',()=>resize(zoom-.25),'outline','缩小|Zoom out|縮小'),
+   btn('+',()=>resize(zoom+.25),'outline','放大|Zoom in|拡大'),
    btn('↻',()=>{angle+=90;update()},'outline','顺时针旋转 90°|Rotate 90° clockwise|時計回りに90度回転'),
    btn('1:1',()=>{zoom=1;angle=0;update()},'outline','恢复原始比例|Reset zoom and rotation|元のサイズに戻す')
   )
@@ -1799,7 +1878,15 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        latestTrackVersions.delete(nextEntry.id)
       }
       const track=nextEntry
+      resetTouch()
       cur=track
+      // Adjacent audio files in a mixed list can change without reopening the viewer.
+      if(boundedStep&&prevBtn&&nextBtn){
+       const focused=document.activeElement
+       syncFileBounds()
+       if(focused===prevBtn&&prevBtn.disabled)nextBtn.focus({preventScroll:true})
+       if(focused===nextBtn&&nextBtn.disabled)prevBtn.focus({preventScroll:true})
+      }
       const knownUnavail=unavailableTracks.get(track.id)
       if(knownUnavail?.permanent){
        mediaTools.replaceChildren()
@@ -2500,6 +2587,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
         disposeMedia()
         body.replaceChildren()
         playbackTools.replaceChildren()
+        resetTouch()
         cur=next
         player.setAttribute('aria-label',cur.name)
         pubMini.titleEl.textContent=pubMini.titleEl.title=cur.name
