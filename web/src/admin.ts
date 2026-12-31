@@ -10,6 +10,7 @@ import {
 } from './ui'
 
 import {backupDirHint,backupSameDiskNotice,backupSeparationUnknownNotice,backupSeparateFsNotice} from './backup_notices'
+import {migrationPicker,scopeLabel,scopeText,matchesScope,migrationSkips,endedWithSkips,type MigrationScope} from './migration_scope'
 export {adminPages}
 const transfersLabel='远端传输|Remote transfers|リモート転送'
 let permOpenSeq=0
@@ -415,6 +416,7 @@ function formatPoolJobError(err:unknown):string{
  if(s.includes('远端授权或证书校验失败'))return t('远端授权或证书校验失败已暂停，请核对凭据并重试远端传输。|Paused due to remote authorization or certificate failure. Check credentials and retry remote transfers.|リモート認証または証明書検証に失敗し停止しました。認証情報を確認して転送を再試行してください。')
  if(s.includes('远端配置已变更'))return t('远端配置已变更或节点未获批/已撤销，请核对配置或节点审批。|Remote profile changed or node is unapproved/revoked. Verify configuration or node enrollment.|リモート設定変更またはノード未承認・取消済みです。設定またはノード承認を確認してください。')
  if(s.includes('校验失败，已保留原数据'))return t('源对象或目标副本校验失败，已保留原数据。|Integrity verification failed for source or target copy; original data is preserved.|移行元または移行先コピーの整合性検証に失敗しました（元データは保持されています）。')
+ if(s.includes('迁移范围已失效'))return t('迁移范围已失效或对象归属已变化，请核对后重试或取消任务。|The migration scope or object ownership changed. Check it before retrying or cancel the job.|移行範囲が無効になったか所有者が変わりました。確認して再試行するかタスクを中止してください。')
  if(s.includes('存储目录不可访问或不可写'))return t('存储目录不可访问或不可写，请检查磁盘挂载与权限后重试。|Storage directory is not accessible or writable. Check disk mounts and permissions before retrying.|ストレージディレクトリにアクセスまたは書き込みできません。マウントと権限を確認してから再試行してください。')
  return s
 }
@@ -505,6 +507,7 @@ function jobActionButtons(j:Data,onUpdated:(closedEarly?:boolean,startToken?:num
  const isTranscode=String(j.kind||'')==='transcode'
  const isProbe=String(j.kind||'')==='probe'
  const isCopy=String(j.kind||'')==='copy'
+ const scopePart=j.kind==='migrate'?' · '+t(scopeLabel)+'：'+scopeText(j.migrationScope):''
  const labelFor=(op:string)=>{
   if(isTranscode){
    const baseLabel=statusName('transcode')+' · '+String(j.fileName||j.source||j.id)+(j.ownerUsername?'（'+String(j.ownerUsername)+'）':'')
@@ -524,7 +527,7 @@ function jobActionButtons(j:Data,onUpdated:(closedEarly?:boolean,startToken?:num
   }
   const jid=typeof j.id==='string'?j.id.trim():''
   const idPart=jid?`（#${jid}）`:''
-  const baseLabel=statusName(String(j.kind||''))+idPart+' · '+formatPoolJobEndpoint(j.sourceName,j.source,'source')+' → '+formatPoolJobEndpoint(j.targetName,j.target,'target')
+  const baseLabel=statusName(String(j.kind||''))+idPart+' · '+formatPoolJobEndpoint(j.sourceName,j.source,'source')+' → '+formatPoolJobEndpoint(j.targetName,j.target,'target')+scopePart
   if(op==='retry'&&isPoolCapacityJobError(j.error)){
    return baseLabel+' — '+t('请确认目标池已有足够实际可写空间或预算剩余（预算同时计入文件与副本已用、打包暂未释放空间与池级写入预占；删除小文件不会立即释放空间）。重试仅继续处理剩余对象，不会重复记账，服务端会在执行前重新核验目标池可写状态与容量。|Confirm the target pool now has enough actual writable space or remaining budget (budget deducts files/copies, unreleased pack space, and pool-level write reservations; deleting small files does not free space immediately). Retrying resumes remaining objects only without double-counting, and the server re-verifies target writability and capacity before running.|移行先プールに十分な実際の書き込み可能容量・予算残量があることを確認してください（予算にはファイル・コピー、パック内未解放容量、プール書き込み予約が含まれ、小ファイル削除では直ちに空きません）。再試行は残件のみ処理し重複計上せず、実行前にサーバーが書き込み可否と容量を再確認します。')
   }
@@ -537,7 +540,7 @@ function jobActionButtons(j:Data,onUpdated:(closedEarly?:boolean,startToken?:num
    ?`${statusName('probe')} · ${String(j.fileName||j.source||j.id)}`
    :isCopy
     ?`${t('跨所有者复制|Cross-owner copy|所有者間コピー')} · ${String(j.actorUsername||j.source)} → ${String(j.destOwnerUsername||j.target)}`
-    :`${statusName(String(j.kind||''))}${poolJobIdPart} · ${formatPoolJobEndpoint(j.sourceName,j.source,'source')} → ${formatPoolJobEndpoint(j.targetName,j.target,'target')}`
+    :`${statusName(String(j.kind||''))}${poolJobIdPart} · ${formatPoolJobEndpoint(j.sourceName,j.source,'source')} → ${formatPoolJobEndpoint(j.targetName,j.target,'target')}${scopePart}`
  const act=(name:string,op:string,cls='')=>{
   const expectedStatus=op==='pause'?'paused':op==='cancel'?'cancelled':'queued'
   const b=btn(name,()=>{
@@ -826,7 +829,10 @@ function poolJobDetailFacts(j:Data):HTMLElement{
  const scope=typeof j.remoteScope==='string'?j.remoteScope.trim():''
  addRow('任务编号|Job ID|タスクID',jid||t(unknownCap))
  addRow(labels.kind,kind?statusName(kind):t(unknownCap))
- addRow(labels.status,stText)
+ const skipped=migrationSkips(j)
+ addRow(labels.status,st==='done'&&skipped?t(endedWithSkips):stText)
+ if(kind==='migrate')addRow(scopeLabel,scopeText(j.migrationScope))
+ if(skipped)addRow('未迁移明细|Skipped objects|未移行の内訳',skipped)
  addRow(labels.sourceName,formatPoolJobEndpoint(j.sourceName,j.source,'source'))
  addRow(labels.targetName,formatPoolJobEndpoint(j.targetName,j.target,'target'))
  if(dstDriver)addRow('目标存储池驱动|Target pool driver|移行先プールドライバ',dstDriver==='local'?t('本地文件系统|Local filesystem|ローカルファイルシステム'):dstDriver)
@@ -878,6 +884,7 @@ function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
  const isRemoteTarget=Boolean(scope)||(Boolean(j.targetDriver)&&j.targetDriver!=='local')
  const parts:Child[]=[
   hint(t('任务编号|Job ID|タスクID')+'：'+(jid||t(unknownCap))),
+  kind==='migrate'&&h('p','muted wrap',t(scopeLabel)+'：'+scopeText(j.migrationScope)),
   hint(t(labels.done)+'：'+(doneCount===null?t(unknownCap):String(doneCount)))
  ]
  if(remCount!==null){
@@ -901,10 +908,12 @@ function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
  const updatedVal=j.updated||j.updatedAt
  if(updatedVal)parts.push(hint(t(labels.updatedAt)+'：'+date(String(updatedVal))))
  const hasUnfinishedCounts=(remCount!==null&&remCount>0)||(remPending!==null&&remPending>0)||(remFailed!==null&&remFailed>0)||(remUnverified!==null&&remUnverified>0)
+ const skipped=migrationSkips(j)
+ if(skipped)parts.push(h('p','wrap',skipped))
  const doneHasResidual=st==='done'&&hasUnfinishedCounts
  const badgeEl=doneHasResidual
   ?h('span','stateTag bad poolTag','! '+t('状态待核实（存在剩余/未校验）|Needs verification (unfinished counts)|要確認（残件・未検証あり）'))
-  :jobBadge(st)
+  :st==='done'&&skipped?h('span','stateTag warn poolTag','! '+t(endedWithSkips)):jobBadge(st)
  const box=h('div',compact?'stack jobBox compact':'stack jobBox',
   row(h('strong','wrap',statusName(kind)+'：'+srcLabel+' → '+dstLabel),badgeEl),
   h('div','row poolFacts',...parts)
@@ -5323,7 +5332,8 @@ function records(key:string,signal?:AbortSignal){
      let sourceBlockedMsg=''
      let targetWarnMsg=''
      let refreshErrMsg=''
-     let uncertainAttempt:{targetId:string; targetLabel:string; preJobIds:Set<string>; preJobIdsReliable:boolean}|null=null
+     type PoolAttempt={targetId:string; scope:MigrationScope|null; preJobIds:Set<string>; preJobIdsReliable:boolean}
+     let uncertainAttempt:PoolAttempt|null=null
      let uncertainCandidates:Data[]=[]
      let uncertainMsg=''
      let verifyingJobs=false
@@ -5338,9 +5348,10 @@ function records(key:string,signal?:AbortSignal){
      let verifyCtrl:AbortController|null=null
      let submitSeq=0
      let submitCtrl:AbortController|null=null
-     let activeSubmitMeta:{targetId:string; targetLabel:string; preJobIds:Set<string>; preJobIdsReliable:boolean}|null=null
+     let activeSubmitMeta:PoolAttempt|null=null
      let dialog:HTMLDialogElement|null=null
      const sel=select('targetId',{})
+     const picker=op==='migrate'?migrationPicker(()=>renderSummaryAndAlerts()):null
      const fullLocalWrap=div()
      const alertBox=h('p','error snapAlert wrap')
      alertBox.setAttribute('role','alert')
@@ -5366,7 +5377,9 @@ function records(key:string,signal?:AbortSignal){
      const syncSubmitState=()=>{
       const validSel=Boolean(selectedTargetId)&&sel.value===selectedTargetId&&curTargets.some(x=>String(x.id)===selectedTargetId)
       const lockedByAttempt=Boolean(uncertainAttempt)||submitted
-      const disabledNow=closed||submitting||lockedByAttempt||refreshingTargets||verifyingJobs||Boolean(sourceBlockedMsg)||!validSel
+      const locked=closed||submitting||lockedByAttempt||refreshingTargets||verifyingJobs
+      picker?.lock(locked)
+      const disabledNow=locked||Boolean(sourceBlockedMsg)||!validSel
       if(submitBtn){
        submitBtn.disabled=disabledNow
        submitBtn.dataset.keepDisabled=disabledNow?'1':''
@@ -5392,7 +5405,7 @@ function records(key:string,signal?:AbortSignal){
       try{
        const latestJobs=await list('/admin/jobs',ctrl.signal)
        if(closed||signal?.aborted||ctrl.signal.aborted||mySeq!==verifySeq||!dialog?.open)return
-       const exactMatches=latestJobs.filter(j=>isPlainObj(j)&&j.kind===op&&j.source===sourceId&&j.target===attempt.targetId)
+       const exactMatches=latestJobs.filter(j=>isPlainObj(j)&&j.kind===op&&j.source===sourceId&&j.target===attempt.targetId&&matchesScope(j,attempt.scope))
        const srcLbl=poolDisplayLabel(curSource)
        if(attempt.preJobIdsReliable){
         const newMatches=exactMatches.filter(j=>typeof j.id==='string'&&j.id.trim()!==''&&!attempt.preJobIds.has(j.id.trim()))
@@ -5435,7 +5448,7 @@ function records(key:string,signal?:AbortSignal){
       const dstSummary=selectedObj
        ?`${t(labels.targetName)}：${poolDisplayLabel(selectedObj)} · ${statusName(poolEffectiveStatus(selectedObj))} · ${t(labels.writable)} ${formatPoolWritable(selectedObj)}`
        :`${t(labels.targetName)}：${t('尚未选择有效目标存储池（已阻止提交）|No valid target pool selected (submission blocked)|有効な移行先プールが未選択です（送信停止）')}`
-      summaryBox.textContent=`${t('确认摘要|Confirmation summary|確認サマリー')}：${srcSummary} → ${dstSummary}`
+      summaryBox.textContent=`${t('确认摘要|Confirmation summary|確認サマリー')}：${srcSummary} → ${dstSummary}${picker?' · '+picker.summary():''}`
       const activeAlert=sourceBlockedMsg||refreshErrMsg||targetWarnMsg
       alertBox.textContent=activeAlert
       alertBox.hidden=!activeAlert
@@ -5447,14 +5460,14 @@ function records(key:string,signal?:AbortSignal){
        const candList=uncertainCandidates.length?h('ul','envCheckList',...uncertainCandidates.map(j=>{
         const jid=typeof j.id==='string'&&j.id.trim()?j.id.trim():t(unknownCap)
         const rawCandSt=typeof j.status==='string'?j.status.trim():''
-        const jst=rawCandSt?(KNOWN_POOL_JOB_STATUSES.has(rawCandSt)?statusName(rawCandSt):`${t(unknownCap)}（${rawCandSt}）`):t(unknownCap)
+        const jst=rawCandSt==='done'&&migrationSkips(j)?t(endedWithSkips):rawCandSt?(KNOWN_POOL_JOB_STATUSES.has(rawCandSt)?statusName(rawCandSt):`${t(unknownCap)}（${rawCandSt}）`):t(unknownCap)
         const pairTxt=`${formatPoolJobEndpoint(j.sourceName,j.source,'source')} → ${formatPoolJobEndpoint(j.targetName,j.target,'target')}`
         const rawCr=j.createdAt||j.created
         const rawUp=j.updatedAt||j.updated
         const crTxt=rawCr?date(String(rawCr)):t(unknownCap)
         const upTxt=rawUp&&String(rawUp)!==String(rawCr)?` · ${t(labels.updatedAt)}：${date(String(rawUp))}`:''
         return h('li','envCheckItem stack unknown',
-         h('small','wrap',`${t('可能相关任务（非本次确认依据）|Possibly related job (not proof of this request)|関連候補タスク（今回確定の根拠ではありません）')} · ${pairTxt} · ${t('任务编号|Job ID|タスクID')}：${jid} · ${t(labels.status)}：${jst} · ${t(labels.createdAt)}：${crTxt}${upTxt}`)
+         h('small','wrap',`${t('可能相关任务（非本次确认依据）|Possibly related job (not proof of this request)|関連候補タスク（今回確定の根拠ではありません）')} · ${pairTxt}${j.kind==='migrate'?' · '+scopeText(j.migrationScope):''} · ${t('任务编号|Job ID|タスクID')}：${jid} · ${t(labels.status)}：${jst} · ${t(labels.createdAt)}：${crTxt}${upTxt}`)
         )
        })):null
        verifyJobsBtn=btn('核实任务列表|Verify in jobs list|タスク一覧で確認',()=>void verifyInJobsList(),'outline')
@@ -5473,13 +5486,13 @@ function records(key:string,signal?:AbortSignal){
        verifyBox.replaceChildren()
       }
       if(op==='migrate'&&curTargets.some(isFullLocalMigrateCandidate)){
-       fullLocalWrap.replaceChildren(hint('已满本地池仅在服务端核实源池全部对象均已有可复用保留副本时才可能接受迁回；若包含需新增空间的对象，提交后服务端会返回空间不足错误。|A full local pool can only accept migration if the server verifies every source object already has a reusable retained copy; if new space is needed, the server rejects the request for insufficient space.|容量上限に達したローカルプールは、移行元の全対象に再利用可能な保持コピーがあるとサーバーが確認した場合のみ受付可能です。追加容量が必要な場合は送信後に容量不足エラーが返されます。'))
+       fullLocalWrap.replaceChildren(hint('已满本地池仅在服务端核实所选范围内全部对象均已有可复用保留副本时才可能接受迁回；若包含需新增空间的对象，提交后服务端会返回空间不足错误。|A full local pool can only accept migration if the server verifies every object in the selected scope already has a reusable retained copy; if new space is needed, the server rejects the request for insufficient space.|容量上限に達したローカルプールは、選択範囲の全対象に再利用可能な保持コピーがあるとサーバーが確認した場合のみ受付可能です。追加容量が必要な場合は送信後に容量不足エラーが返されます。'))
       }else{
        fullLocalWrap.replaceChildren()
       }
       syncSubmitState()
      }
-     const enterUncertainFor=(attempt:{targetId:string; targetLabel:string; preJobIds:Set<string>; preJobIdsReliable:boolean},reasonText:string)=>{
+     const enterUncertainFor=(attempt:PoolAttempt,reasonText:string)=>{
       poolOpInFlightKeys.delete(opLockKey)
       submitCtrl=null
       activeSubmitMeta=null
@@ -5532,6 +5545,7 @@ function records(key:string,signal?:AbortSignal){
      }
      sel.onchange=()=>{
       if(submitting||submitted||uncertainAttempt||refreshingTargets||verifyingJobs)return
+      if(picker)picker.confirmed.checked=false
       const nextId=sel.value
       const matched=curTargets.find(x=>String(x.id)===nextId)||null
       if(matched){
@@ -5549,6 +5563,7 @@ function records(key:string,signal?:AbortSignal){
      }
      const refreshTargets=async()=>{
       if(closed||submitting||submitted||uncertainAttempt||verifyingJobs||signal?.aborted)return
+      if(picker)picker.confirmed.checked=false
       const mySeq=++refreshSeq
       refreshCtrl?.abort()
       const ctrl=new AbortController()
@@ -5635,6 +5650,10 @@ function records(key:string,signal?:AbortSignal){
        syncSubmitState()
        throw Error(t('请先选择一个当前符合条件的目标存储池并核对确认摘要。|Select an eligible target pool and verify the confirmation summary first.|条件を満たす移行先プールを選択し、確認サマリーを確認してください。'))
       }
+      if(picker&&(!picker.valid()||!picker.confirmed.checked)){
+       throw Error(t('请核对迁移范围后确认。|Check and confirm the migration scope.|移行範囲を確認してください。'))
+      }
+      const selectedScope=picker?.read()??null
       const preJobIds=new Set(knownJobIds)
       const preJobIdsReliable=knownJobIdsReliable
       const chosenLabel=poolDisplayLabel(chosenObj)
@@ -5642,7 +5661,7 @@ function records(key:string,signal?:AbortSignal){
        syncSubmitState()
        throw Error(t('该存储池已有同类任务提交正在等待服务器响应，请稍候完成后再操作。|A submission for this pool and operation is already awaiting server response; wait for it to finish.|このプールに対する同種の送信がサーバー応答待ちです。完了までお待ちください。'))
       }
-      const attemptMeta={targetId:chosenId,targetLabel:chosenLabel,preJobIds,preJobIdsReliable}
+      const attemptMeta={targetId:chosenId,scope:selectedScope,preJobIds,preJobIdsReliable}
       poolOpInFlightKeys.add(opLockKey)
       const mySubmitSeq=++submitSeq
       const ctrl=new AbortController()
@@ -5651,10 +5670,11 @@ function records(key:string,signal?:AbortSignal){
       submitting=true
       syncSubmitState()
       try{
-       const res=await api<Data>(item+'/'+op,'POST',{targetId:chosenId},ctrl.signal)
+       const body=selectedScope?{selection:{targetId:chosenId,...selectedScope}}:{targetId:chosenId}
+       const res=await api<Data>(item+'/'+op,'POST',body,ctrl.signal)
        if(mySubmitSeq!==submitSeq||ctrl.signal.aborted)return
        const rawSt=typeof res?.status==='string'?res.status.trim():''
-       const hasBaseReceipt=isPlainObj(res)&&typeof res.id==='string'&&res.id.trim()!==''&&res.kind===op&&res.source===sourceId&&res.target===chosenId
+       const hasBaseReceipt=isPlainObj(res)&&typeof res.id==='string'&&res.id.trim()!==''&&res.kind===op&&res.source===sourceId&&res.target===chosenId&&matchesScope(res,selectedScope)
        const knownStatus=KNOWN_POOL_JOB_STATUSES.has(rawSt)
        if(!hasBaseReceipt||!knownStatus){
         enterUncertainFor(attemptMeta,hasBaseReceipt&&rawSt!==''
@@ -5676,11 +5696,13 @@ function records(key:string,signal?:AbortSignal){
        const recRemFail=finiteNonNeg(res.remoteFailed)?res.remoteFailed:null
        const recRemUnv=finiteNonNeg(res.remoteUnverified)?res.remoteUnverified:null
        const doneContradicted=jst==='done'&&((recRem!==null&&recRem>0)||(recRemPend!==null&&recRemPend>0)||(recRemFail!==null&&recRemFail>0)||(recRemUnv!==null&&recRemUnv>0))
-       const badStatus=jst==='failed'||jst==='cancelled'||doneContradicted
+       const skipped=migrationSkips(res)
+       const badStatus=jst==='failed'||jst==='cancelled'||doneContradicted||Boolean(skipped)
        const errDetail=jst==='failed'&&typeof res.error==='string'&&res.error.trim()?`（${formatPoolJobError(res.error)}）`:''
-       const acceptedMsg=jst==='done'
+       const receiptMsg=jst==='done'
         ?(doneContradicted
          ?t('任务回执状态标为完成，但仍包含未完成或未校验计数（任务编号 %id，来源 %s → 目标 %d），请前往「后台任务」核实，切勿视为已全部完成。|Job receipt reports Done while still showing remaining or unverified counts (Job ID %id, %s → %d); verify in Jobs rather than treating as fully completed.|タスク応答は完了ですが残件・未検証数が残っています（タスクID %id・%s → %d）。完全完了とはみなさず「タスク一覧」で確認してください。').replace('%id',jid).replace('%s',receiptSrc).replace('%d',receiptDst)
+         :skipped?[t(endedWithSkips),jid,receiptSrc+' → '+receiptDst,skipped].join(' · ')
          :t('任务已受理且回执状态为已完成（任务编号 %id，来源 %s → 目标 %d）。|Job accepted and receipt reports Completed (Job ID %id, %s → %d).|タスクは受理され応答上は完了状態です（タスクID %id・%s → %d）。').replace('%id',jid).replace('%s',receiptSrc).replace('%d',receiptDst))
         :(jst==='failed'||jst==='cancelled')
          ?t('任务已创建但当前状态为 %st%err（任务编号 %id，来源 %s → 目标 %d），请前往「后台任务」查看原因。|Job created with status %st%err (Job ID %id, %s → %d); check Jobs for details.|タスクは作成されましたが現在の状態は %st%err です（タスクID %id・%s → %d）。「タスク一覧」で詳細を確認してください。').replace('%st',statusName(jst)).replace('%err',errDetail).replace('%id',jid).replace('%s',receiptSrc).replace('%d',receiptDst)
@@ -5689,6 +5711,7 @@ function records(key:string,signal?:AbortSignal){
           :jst==='running'
            ?t('%k任务已受理并正在进行中（尚未完成，任务编号 %id，来源 %s → 目标 %d），请在「后台任务」查看真实进展。|%k job accepted and running (not finished yet, Job ID %id, %s → %d). Check Jobs for real progress.|%kタスクを受理し実行中です（未完了・タスクID %id・%s → %d）。「タスク一覧」で進捗を確認してください。').replace('%k',statusName(op)).replace('%id',jid).replace('%s',receiptSrc).replace('%d',receiptDst)
            :`${t(queuedToast)}（${t('任务编号|Job ID|タスクID')}：${jid} · ${statusName(jst)} · ${receiptSrc} → ${receiptDst}）`
+       const acceptedMsg=op==='migrate'?receiptMsg+' · '+t(scopeLabel)+'：'+scopeText(res.migrationScope):receiptMsg
        if(closed||signal?.aborted||!dialog?.open){
         syncSubmitState()
         toast(acceptedMsg,badStatus)
@@ -5711,6 +5734,10 @@ function records(key:string,signal?:AbortSignal){
        submitting=false
        syncSubmitState()
        let shownErr:unknown=e
+       if(e instanceof ApiError&&e.code==='migration_empty'){
+        if(picker)picker.confirmed.checked=false
+        shownErr=Error(t('范围内没有符合条件的对象，请核对选择。未创建任务。|No eligible objects in this scope. Check the selection. No job was created.|対象範囲に一致する内容がありません。選択を確認してください。タスクは作成されませんでした。'))
+       }
        if(e instanceof ApiError&&e.status===409&&e.code==='job_exists'&&isPlainObj(e.data?.job)){
         const ej=e.data.job as Data
         const ejId=typeof ej.id==='string'&&ej.id.trim()?ej.id.trim():t(unknownCap)
@@ -5718,7 +5745,7 @@ function records(key:string,signal?:AbortSignal){
         const ejRawSt=typeof ej.status==='string'?ej.status.trim():''
         const ejSt=ejRawSt?(KNOWN_POOL_JOB_STATUSES.has(ejRawSt)?statusName(ejRawSt):`${t(unknownCap)}（${ejRawSt}）`):t(unknownCap)
         const ejPair=`${formatPoolJobEndpoint(ej.sourceName,ej.source,'source')} → ${formatPoolJobEndpoint(ej.targetName,ej.target,'target')}`
-        shownErr=Error(`${message(e)}（${ejKind} · ${ejPair} · ${t('任务编号|Job ID|タスクID')}：${ejId} · ${t(labels.status)}：${ejSt}）`)
+        shownErr=Error(`${message(e)}（${ejKind} · ${ejPair}${ej.kind==='migrate'?' · '+scopeText(ej.migrationScope):''} · ${t('任务编号|Job ID|タスクID')}：${ejId} · ${t(labels.status)}：${ejSt}）`)
        }
        if(closed||signal?.aborted||!dialog?.open){
         toast(`${poolDisplayLabel(curSource)} → ${chosenLabel}：${message(shownErr)}`,true)
@@ -5734,7 +5761,7 @@ function records(key:string,signal?:AbortSignal){
         syncSubmitState()
        }
       }
-     },row(refreshTargetsBtn),field('目标存储池|Target pool|移行先プール',sel,true),summaryBox,alertBox,waitBox,verifyBox)
+     },row(refreshTargetsBtn),field('目标存储池|Target pool|移行先プール',sel,true),picker?.controls,summaryBox,picker?.confirmation,alertBox,waitBox,verifyBox)
      submitBtn=formEl.querySelector<HTMLButtonElement>('button:not([type]),button[type="submit"]')
      rebuildSelectOptions()
      dialog=modal(label,hint(poolDisplayLabel(r)),hint(guide),fullLocalWrap,formEl)
@@ -5758,6 +5785,7 @@ function records(key:string,signal?:AbortSignal){
      }
      const onAbort=()=>{
       closed=true
+      picker?.stop()
       refreshSeq++
       verifySeq++
       refreshCtrl?.abort()
@@ -5773,6 +5801,7 @@ function records(key:string,signal?:AbortSignal){
      signal?.addEventListener('abort',onAbort,{once:true})
      dialog.addEventListener('close',()=>{
       closed=true
+      picker?.stop()
       refreshSeq++
       verifySeq++
       refreshCtrl?.abort()

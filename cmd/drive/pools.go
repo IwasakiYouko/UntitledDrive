@@ -86,6 +86,9 @@ func (c *request) pools(p []string) any {
 			c.validateProbeRetry(job)
 		}
 		updated := require(c.one("update jobs set status=$2,updated=now(),error='' where id=$1 and status not in ('done','cancelled') returning *", key, s))
+		if s == "cancelled" && updated.has("migrationScope") {
+			c.rows("delete from migration_pending where job=$1 and skip_reason is null", key)
+		}
 		return c.enrichJob(updated)
 	}
 	c.super()
@@ -158,10 +161,12 @@ func (c *request) pools(p []string) any {
 			}
 			return res
 		case "replicate", "migrate":
+			target := m.s("targetId")
+			var scope M
 			if p[2] == "migrate" {
 				c.recent()
+				target, scope = migrationSelection(m)
 			}
-			target := m.s("targetId")
 			if target == "" || target == key {
 				bad()
 			}
@@ -176,7 +181,9 @@ func (c *request) pools(p []string) any {
 			if ev == nil || !ev.healthyForWrite {
 				fail(503, "pool_unavailable", "目标存储池不可用")
 			}
-			if !ev.canWrite {
+			// A full local target only needs retained replicas for selected objects.
+			checkSelectedReplicas := scope != nil && !ev.canWrite && ev.driver == "local"
+			if !ev.canWrite && !checkSelectedReplicas {
 				canReuseAll := false
 				if p[2] == "migrate" && ev.driver == "local" {
 					counts := c.one(`select
@@ -203,6 +210,9 @@ func (c *request) pools(p []string) any {
 			}
 			if existing != nil {
 				failExtra(409, "job_exists", "已存在未结束的相关迁移或复制任务，请在后台任务中查看、重试、继续或取消", M{"job": c.enrichJob(existing)})
+			}
+			if scope != nil {
+				return c.queueScopedMigration(key, target, scope, checkSelectedReplicas)
 			}
 			return c.enrichJob(c.one("insert into jobs(id,kind,source,target,tracked) values($1,$2,$3,$4,true) returning *", id(), p[2], key, target))
 		}
@@ -692,6 +702,24 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 		isRemote = dp.s("driver") != "local"
 	}
 	tracked := j.b("tracked")
+	var pending M
+	if j.has("migrationScope") {
+		// GET /jobs runs at READ COMMITTED. Read the counters and status
+		// together so a worker committing mid-refresh cannot split a step.
+		pending = require(d.one(`select j.status,j.done,j.updated,j.error,
+			(select count(*) from job_objects where job=j.id) tracked,
+			p.* from jobs j cross join lateral
+			(select count(*) filter(where skip_reason is null) cnt,
+				coalesce(sum(size) filter(where skip_reason is null),0) bytes,
+				count(*) filter(where skip_reason='unreferenced') "skippedUnreferenced",
+				count(*) filter(where skip_reason='date_changed') "skippedDateChanged"
+			 from migration_pending where job=j.id) p
+			where j.id=$1`, j.s("id")))
+		j["skippedItems"] = pending.n("skippedUnreferenced") + pending.n("skippedDateChanged")
+		for _, k := range []string{"status", "done", "updated", "error", "skippedUnreferenced", "skippedDateChanged"} {
+			j[k] = pending[k]
+		}
+	}
 	switch j.s("status") {
 	case "done":
 		j["remaining"] = int64(0)
@@ -719,14 +747,20 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 			j["remoteScope"] = "legacy_untracked"
 		}
 	default:
-		var rem M
-		if kind == "migrate" {
-			rem = d.one("select count(*) cnt,coalesce(sum(size),0) bytes from blobs where pool=$1", srcID)
-		} else {
-			rem = d.one("select count(*) cnt,coalesce(sum(size),0) bytes from blobs b where b.pool=$1 and not exists(select 1 from replicas r where r.blob=b.id and r.pool=$2)", srcID, dstID)
+		rem := pending
+		if rem == nil {
+			if kind == "migrate" {
+				rem = d.one("select count(*) cnt,coalesce(sum(size),0) bytes from blobs where pool=$1", srcID)
+			} else {
+				rem = d.one("select count(*) cnt,coalesce(sum(size),0) bytes from blobs b where b.pool=$1 and not exists(select 1 from replicas r where r.blob=b.id and r.pool=$2)", srcID, dstID)
+			}
 		}
 		j["remaining"] = rem.n("cnt")
 		j["remainingBytes"] = rem.n("bytes")
+		if pending != nil && !isRemote {
+			j["trackedObjects"] = pending.n("tracked")
+			return
+		}
 		st := d.jobRemoteTransferStats(j)
 		if tracked {
 			j["trackedObjects"] = st.trackedCount
@@ -905,13 +939,22 @@ func (d *db) runJob() {
 	}
 	dest := j.s("target")
 	source := j.s("source")
-	q := "select * from blobs b where pool=$1"
-	args := []any{source}
-	if j.s("kind") == "replicate" {
-		q += " and not exists(select from replicas where blob=b.id and pool=$2)"
-		args = append(args, dest)
+	var b M
+	if j.has("migrationScope") {
+		var proceed bool
+		b, proceed = d.nextScopedMigration(j)
+		if !proceed {
+			return
+		}
+	} else {
+		q := "select * from blobs b where pool=$1"
+		args := []any{source}
+		if j.s("kind") == "replicate" {
+			q += " and not exists(select from replicas where blob=b.id and pool=$2)"
+			args = append(args, dest)
+		}
+		b = d.one(q+" order by b.id limit 1", args...)
 	}
-	b := d.one(q+" order by b.id limit 1", args...)
 	if b == nil {
 		st := d.jobRemoteTransferStats(j)
 		if st.missingTracked > 0 {
@@ -1172,7 +1215,12 @@ func (d *db) runJob() {
 	}
 	if j.b("tracked") {
 		if d.one("insert into job_objects(job,object) values($1,$2) on conflict(job,object) do nothing returning object", j.s("id"), blob) != nil {
+			if j.has("migrationScope") {
+				require(d.one("delete from migration_pending where job=$1 and object=$2 and skip_reason is null returning object", j.s("id"), blob))
+			}
 			d.rows("update jobs set done=done+1,updated=now() where id=$1", j.s("id"))
+		} else if j.has("migrationScope") {
+			fail(409, "migration_scope", invalidMigrationScope)
 		} else {
 			d.rows("update jobs set updated=now() where id=$1", j.s("id"))
 		}
