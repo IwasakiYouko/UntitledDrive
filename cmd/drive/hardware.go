@@ -371,8 +371,9 @@ func (c *request) inspectBenchTargets() []benchTargetInfo {
 				fastTarget.Free = ffs.free
 				fastTarget.Writable = max(int64(0), ffs.rawWritable)
 				fastTarget.Media, fastTarget.MediaReason = detectBlockMedia(resolved)
-				if rerr == nil {
-					same := ffs.dev == rfs.dev
+				// Compare with the verified default pool, which may be a separate mount.
+				if bulkTarget.HasFS && sentinelOK && defaultMountStatus != "mount_lost" {
+					same := ffs.dev == pfs.dev
 					fastTarget.SameFSAsBulk = &same
 				}
 				if ffs.free < benchMinFree || ffs.rawWritable <= 0 {

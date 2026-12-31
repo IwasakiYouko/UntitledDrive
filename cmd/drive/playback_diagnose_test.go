@@ -932,6 +932,41 @@ func TestHardwareDetectionAndOptionalBenchmark(t *testing.T) {
 		}
 	}
 
+	t.Run("fast_vs_default_mount", func(t *testing.T) {
+		fast, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(fast, 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("FAST_DIR", fast)
+		prev := statPoolFS
+		t.Cleanup(func() { statPoolFS = prev })
+		for _, tc := range []struct {
+			fastDev uint64
+			poolErr error
+			want    any
+		}{{1, nil, false}, {2, nil, true}, {1, os.ErrPermission, nil}} {
+			statPoolFS = func(path string) (fsStats, error) {
+				switch path {
+				case bulk.Name():
+					return fsStats{dev: 1}, nil
+				case filepath.Join(bulk.Name(), "default"):
+					return fsStats{dev: 2}, tc.poolErr
+				case fast:
+					return fsStats{dev: tc.fastDev}, nil
+				}
+				return prev(path)
+			}
+			view := decodeJSON(t, callDrive("GET", "/api/v1/setup/benchmark", "", nil, setupHdr))
+			got, present := findTarget(view, "fast")["sameFsAsBulk"]
+			if got != tc.want || present != (tc.want != nil) {
+				t.Fatalf("fast dev=%d default error=%v: sameFsAsBulk=%v present=%v, want %v", tc.fastDev, tc.poolErr, got, present, tc.want)
+			}
+		}
+	})
+
 	// 2. FAST_DIR overlapping DRIVE_STATE is explicitly rejected (overlap_state).
 	t.Setenv("FAST_DIR", stateDir)
 	hwOverlap := decodeJSON(t, callDrive("GET", "/api/v1/setup/benchmark", "", nil, setupHdr))

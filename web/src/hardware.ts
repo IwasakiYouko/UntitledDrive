@@ -315,7 +315,7 @@ export function hardwarePanel(opts:HardwarePanelOptions){
    const id=String(item.target||'')
    const name=id==='fast'
     ?t('FAST_DIR（可选独立测速目录）|FAST_DIR (optional benchmark scratch)|FAST_DIR（任意ベンチマーク用領域）')
-    :t('BULK_DIR（默认用户文件与派生物目录）|BULK_DIR (default user files & derivatives)|BULK_DIR（既定ファイル・派生物領域）')
+    :t('BULK_DIR/default（默认用户文件与派生物目录）|BULK_DIR/default (default user files & derivatives)|BULK_DIR/default（既定ファイル・派生物領域）')
    let badgeCls='stateTag',badgeText='✓ '+t('已核验可测速|Verified for benchmark|計測可能')
    if(!item.configured){badgeCls='stateTag unknown';badgeText='? '+t('未配置|Unconfigured|未設定')}
    else if(!item.ready){badgeCls='stateTag bad';badgeText='! '+t('不可测速|Unavailable|計測不可')}
@@ -324,9 +324,9 @@ export function hardwarePanel(opts:HardwarePanelOptions){
    if(typeof item.free==='number')infoParts.push(t('剩余|Free|空き')+': '+size(item.free))
    if(typeof item.writable==='number')infoParts.push(t('可写|Writable|書込可能')+': '+size(item.writable))
    if(item.configured)infoParts.push(t('介质|Media|媒体')+': '+mediaLabel(String(item.media||'unknown'),String(item.mediaReason||'')))
-   if(id==='fast'&&item.configured&&item.sameFsAsBulk===true)infoParts.push(t('与 BULK_DIR 同一文件系统（未跨文件系统分离）|Same FS as BULK_DIR (not separated)|BULK_DIR と同一FS（未分離）'))
-   else if(id==='fast'&&item.configured&&item.sameFsAsBulk===false)infoParts.push(t('与 BULK_DIR 不同文件系统（物理独立盘须在宿主机核实）|Distinct FS from BULK_DIR (verify physical disk on host)|BULK_DIR と別FS（物理ディスク独立性はホストで確認）'))
-   else if(id==='fast'&&item.configured)infoParts.push(t('无法确认 FAST_DIR 与 BULK_DIR 是否位于同一文件系统|Could not determine whether FAST_DIR and BULK_DIR share a filesystem|FAST_DIR と BULK_DIR が同じファイルシステム上にあるか確認できません'))
+   if(id==='fast'&&item.configured&&item.sameFsAsBulk===true)infoParts.push(t('与 BULK_DIR/default 同一文件系统（未跨文件系统分离）|Same FS as BULK_DIR/default (not separated)|BULK_DIR/default と同一FS（未分離）'))
+   else if(id==='fast'&&item.configured&&item.sameFsAsBulk===false)infoParts.push(t('与 BULK_DIR/default 不同文件系统（物理独立盘须在宿主机核实）|Distinct FS from BULK_DIR/default (verify physical disk on host)|BULK_DIR/default と別FS（物理ディスク独立性はホストで確認）'))
+   else if(id==='fast'&&item.configured)infoParts.push(t('无法确认 FAST_DIR 与 BULK_DIR/default 是否位于同一文件系统|Could not determine whether FAST_DIR and BULK_DIR/default share a filesystem|FAST_DIR と BULK_DIR/default が同じファイルシステム上にあるか確認できません'))
    const reasonText=item.reason?targetReasonText(id,String(item.reason)):''
    return h('li','envCheckItem stack '+(item.ready?'pass':item.configured?'warn':'unknown'),
     h('div','row envCheckHead',h('strong','wrap',name),h('div','envCheckBadges',h('span',badgeCls,badgeText))),
