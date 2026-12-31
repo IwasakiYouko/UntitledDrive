@@ -516,6 +516,7 @@ dialog.viewer>.viewerNotice{flex-shrink:0}
 .bottom .active{box-shadow:inset 0 3px var(--primary)}
 button,input,select,.icon{min-height:44px}
 .icon{width:44px}
+.tasksBar button{min-width:44px;min-height:44px}
 input[type=checkbox]{min-height:18px}
 .toolbar{gap:6px;min-height:52px}
 .toolbar select{max-width:min(140px,46vw);padding:6px 8px}
