@@ -4428,18 +4428,23 @@ async function editPool(p?:Data,signal?:AbortSignal){
  syncWM()
  fields.push(itemField('budget','number',draft.budget,true),hint(remote?'远端预算必须大于 0 字节。|Remote budget must be positive.|リモート容量には正のバイト数を指定してください。':'单位为字节，0 表示不限制（接入第二块硬盘后再按实际容量调整也可）。|Bytes, 0 for no limit (can also be adjusted after mounting a second disk).|バイト、0で制限なし（2台目のディスク接続後に調整も可能です）。'),field(labels.weightMode,wmSel,true),wField,hint(poolWeightFallbackNote))
  }
- if(n===3){
+ if(n===3&&remote){
+ fields.push(hint('此步骤无法确认远端存储的可用空间。你设置的预算是用量上限。|This step cannot determine how much space is available on the remote storage. Your budget sets a usage limit.|この手順ではリモートストレージの空き容量を確認できません。設定した予算は使用量の上限です。'))
+ }else if(n===3){
  const check=div()
  fields.push(check)
- if(!remote){
-  fields.push(hint('此处可用空间仅反映默认存储根（BULK_DIR）当前所在文件系统；若选择只读待接入第二块独立硬盘，实际容量将在挂载并重建 drive 后按该池目录实测。|Free space shown here reflects BULK_DIR only. If creating a read-only pool for a second HDD, its actual capacity will be measured once mounted and drive is recreated.|ここでの空き容量は BULK_DIR のファイルシステムのみを示します。2台目のHDD向けに読み取り専用で作成した場合、実容量はマウントと drive 再作成後に実測されます。'))
+ if(draft.status==='readonly'){
+  fields.push(hint('若要接入独立硬盘，请在挂载硬盘并重建 drive 容器后查看该池的实际容量。|If you plan to use a separate disk, check the pool’s actual capacity after mounting the disk and recreating the drive container.|別のディスクを使う場合は、ディスクをマウントして drive コンテナを再作成した後に、このプールの実際の容量を確認してください。'))
  }
  const ctrl=new AbortController()
  stepCtrl=ctrl
  requestAnimationFrame(()=>{
   if(!d.open||stepCtrl!==ctrl||!check.isConnected)return
   void load(check,async()=>{
-   try{return [facts(await api('/admin/hardware','GET',undefined,ctrl.signal))]}
+   try{
+    const hw=await api('/admin/hardware','GET',undefined,ctrl.signal)
+    return [h('p','wrap',t('默认存储目录（BULK_DIR）所在文件系统的可用空间：%s|Free space on the file system containing the default storage directory (BULK_DIR): %s|既定の保存先（BULK_DIR）があるファイルシステムの空き容量：%s').replace('%s',capSize(hw?.free)))]
+   }
    finally{if(!d.open)ctrl.abort()}
   },ctrl.signal)
  })
