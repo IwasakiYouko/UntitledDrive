@@ -2457,7 +2457,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
          const oldMini=pubMiniBar||player.closest('.player')
          detachPubState();cleanupMedia();liveViewCtrl.abort();oldMini?.remove()
          stepping=true;d.dataset.customFocus='1';d.close()
-         preview(y,songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key',opener:origOpener,openedHash,openedRouteKey,...(publicSessionId?{publicSessionId}:{}),...(trackHistory&&(!managePublicHistory||historyCommitted)?{historyToken:myHistoryToken,historyPushed}:{})})
+         preview(y,all,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key',opener:origOpener,openedHash,openedRouteKey,...(publicSessionId?{publicSessionId}:{}),...(trackHistory&&(!managePublicHistory||historyCommitted)?{historyToken:myHistoryToken,historyPushed}:{})})
         },active?'primary queueItem':'outline queueItem')
         const stateEl=active?h('span','queueItemState'):null
         b.append(h('span','queueItemName',y.name))
@@ -2483,7 +2483,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        if(mediaCleaned||!d.open||!body.contains(player)||!player.ended)return
        const openDialogs=document.querySelectorAll('dialog[open]')
        if(openDialogs[openDialogs.length-1]!==d)return
-       if(songs.length>1){detachPubState();cleanupMedia();liveViewCtrl.abort();stepping=true;d.dataset.customFocus='1';d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],songs,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key',opener:origOpener,openedHash,openedRouteKey,...(publicSessionId?{publicSessionId}:{}),...(trackHistory&&(!managePublicHistory||historyCommitted)?{historyToken:myHistoryToken,historyPushed}:{})})}
+       if(songs.length>1){detachPubState();cleanupMedia();liveViewCtrl.abort();stepping=true;d.dataset.customFocus='1';d.close();preview(songs[(songs.indexOf(x)+1)%songs.length],all,publicPath,previewOnly,onAuthLost,offInfo,{onExit:navOpts?.onExit,initialFocus:'key',opener:origOpener,openedHash,openedRouteKey,...(publicSessionId?{publicSessionId}:{}),...(trackHistory&&(!managePublicHistory||historyCommitted)?{historyToken:myHistoryToken,historyPushed}:{})})}
       }
       onDialogExitClose=()=>{if(body.contains(player)){detachPubState();cleanupMedia();player.pause()}}
      }else{
