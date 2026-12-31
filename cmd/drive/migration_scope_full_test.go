@@ -11,7 +11,7 @@ func TestPoolMigrationScopeFullLocalReuse(t *testing.T) {
 	_, d := setupSharedDriveFixture(t)
 	const src, dst, owner = "full-src", "full-dst", "full-owner"
 	admin := seedUserSession(d, "full-admin", "superadmin", 64<<20)
-	seedUserSession(d, owner, "user", 64<<20)
+	user := seedUserSession(d, owner, "user", 64<<20)
 	d.addPool(src, src, 1<<20, 1)
 	d.addPool(dst, dst, 8, 1)
 	for obj, body := range map[string]string{"a-good": "good", "b-repair": "heal", "c-new": "x"} {
@@ -89,4 +89,52 @@ func TestPoolMigrationScopeFullLocalReuse(t *testing.T) {
 		d.user(owner).n("used") != 9 || d.reservedQuota(owner) != 4 || d.one("select count(*) n from versions").n("n") != 3 {
 		t.Fatalf("repair changed scope, billing or reservation: job=%v pool=%v", st, p)
 	}
+
+	t.Run("whole_after_purge", func(t *testing.T) {
+		// c-new is the only live primary left on src. Its replica fills the target.
+		const target = "full-back"
+		d.addPool(target, target, 1, 1)
+		must(bulk.WriteFile(target+"/c-new", []byte("x"), 0600))
+		d.rows("insert into replicas(blob,pool,keep_until) values('c-new',$1,now()+interval '7 days')", target)
+		d.rows("insert into blobs values('a-gone',$1,3,$2)", src, digest("old"))
+		d.rows("insert into files(id,owner,name,kind,author) values('a-gone',$1,'old','file',$1)", owner)
+		d.rows("insert into versions(id,file,blob,author) values('a-gone','a-gone','a-gone',$1)", owner)
+		must(bulk.WriteFile(src+"/a-gone", []byte("old"), 0600))
+		must(bulk.WriteFile("default/a-gone", []byte("old"), 0600))
+		until := d.one(`insert into replicas(blob,pool,keep_until) values('a-gone','default',now()+interval '7 days')
+			returning keep_until`).s("keep_until")
+		for _, suffix := range []string{"a-gone", "a-gone/purge"} {
+			if r := callDrive("DELETE", "/api/v1/files/"+suffix, user, nil, nil); r.Code != 204 {
+				t.Fatalf("%s: HTTP %d", suffix, r.Code)
+			}
+		}
+		retained := func() bool {
+			return d.one("select pool from blobs where id='a-gone'").s("pool") == src &&
+				d.one("select id from versions where blob='a-gone'") == nil &&
+				d.one("select blob from replicas where blob='a-gone' and pool<>'default'") == nil &&
+				d.one("select keep_until from replicas where blob='a-gone' and pool='default' and keep_until>now()").s("keep_until") == until
+		}
+		_, _, pools := d.snapshotPools()
+		if e := pools[target]; e == nil || !e.healthyForWrite || e.canWrite || e.used != 1 || e.budget != 1 || until == "" || !retained() {
+			t.Fatal("expected a full local target and a purged source pinned only by a third pool")
+		}
+		r := callDrive("POST", "/api/v1/admin/pools/"+src+"/migrate", admin,
+			strings.NewReader(jsonStr(M{"targetId": target})), map[string]string{"Content-Type": "application/json"})
+		if r.Code != 200 {
+			t.Fatalf("queue whole migration to full target: HTTP %d", r.Code)
+		}
+		j := decodeJSON(t, r)
+		if j.s("status") != "queued" || j.has("migrationScope") || j.n("remaining") != 1 || j.n("remainingBytes") != 1 {
+			t.Fatalf("unexpected whole-pool queue receipt: %v", j)
+		}
+		step()
+		step()
+		j = d.enrichJob(d.one("select * from jobs where id=$1", j.s("id")))
+		if j.s("status") != "done" || j.n("done") != 1 || j.n("trackedObjects") != 1 || j.n("remaining") != 0 ||
+			d.one("select object from job_objects where job=$1", j.s("id")).s("object") != "c-new" ||
+			d.one("select pool from blobs where id='c-new'").s("pool") != target || !d.verifyBlob(target, "c-new", digest("x"), 1) ||
+			!retained() || d.one(poolSQL+" where id=$1", target).n("used") != 1 || d.user(owner).n("used") != 9 {
+			t.Fatalf("whole migration changed the retained object or miscounted reuse: %v", j)
+		}
+	})
 }
