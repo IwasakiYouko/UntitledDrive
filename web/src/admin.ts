@@ -3264,6 +3264,7 @@ function usersPanel(signal?:AbortSignal){
   }
  }
 
+ const currentTagText=(viewing:boolean)=>'▸ '+t(viewing?'正在查看|Viewing|閲覧中':'当前项|Current item|現在の項目')
  const syncCurrentUser=()=>{
   for(const el of table.children){
    if(!(el instanceof HTMLElement)||!el.dataset.userId)continue
@@ -3276,7 +3277,7 @@ function usersPanel(signal?:AbortSignal){
    const tag=el.querySelector<HTMLElement>('[data-current-tag]')
    if(tag){
     tag.hidden=!current
-    tag.textContent='▸ '+t(viewing?'正在查看|Viewing|閲覧中':'当前项|Current|選択中')
+    tag.textContent=currentTagText(viewing)
    }
   }
  }
@@ -3318,11 +3319,11 @@ function usersPanel(signal?:AbortSignal){
    if(el instanceof HTMLElement&&el.dataset.userId===uid){matchedCard=el;break}
   }
   if(matchedCard){
-   if(markCurrent){activeAdminUserId=uid;syncCurrentUser()}
+   if(markCurrent)markCurrentUser(uid)
    const targetEl=matchedCard.querySelector<HTMLElement>(`[data-user-action="${action}"]:not(:disabled)`)
     ||matchedCard.querySelector<HTMLElement>('.userDetails > summary')
    targetEl?.focus(preventScroll?{preventScroll:true}:undefined)
-   matchedCard.scrollIntoView({block:'nearest'})
+   targetEl?.scrollIntoView({block:'nearest',inline:'nearest'})
    return
   }
   focusNeutralListControl(preventScroll)
@@ -3556,7 +3557,7 @@ function usersPanel(signal?:AbortSignal){
    const totpTag=h('span','stateTag'+(r.totp?'':' unknown')+' poolTag',r.totp?'✓ '+t('二次验证|2FA on|二段階認証あり'):'○ '+t('未开二次验证|No 2FA|二段階認証なし'))
    const isCurrentUser=activeAdminUserId===uid
    const isViewingUser=isCurrentUser&&openUserId===uid
-   const curTag=h('span','stateTag currentTag','▸ '+t(isViewingUser?'正在查看|Viewing|閲覧中':'当前项|Current|選択中'))
+   const curTag=h('span','stateTag currentTag',currentTagText(isViewingUser))
    curTag.dataset.currentTag='1'
    curTag.hidden=!isCurrentUser
    const usedBytes=Number(r.used||0),quotaBytes=Number(r.quota||0)
@@ -3578,9 +3579,8 @@ function usersPanel(signal?:AbortSignal){
     ?h('span','stateTag bad poolTag','⊘ '+t('禁止新建分享|New links disabled|新規リンク不可'))
     :null
    const more=h('details','userDetails')
-   const summary=h('summary','',t('详情|Details|詳細'))
+   const summary=h('summary','wrap',`${t('详情|Details|詳細')} · ${uname}（${statusName(st)}）`)
    summary.dataset.userAction='summary'
-   summary.setAttribute('aria-label',`${t('详情|Details|詳細')} · ${uname}（${statusName(st)}）`)
    const detailObj:Data={...r,acceptedTermsVersion:typeof r.acceptedTermsVersion==='number'?r.acceptedTermsVersion:t('未记录（历史或管理员创建账号）|Not recorded (legacy or admin-created)|未記録（既存または管理者作成）')}
    delete detailObj.poolRule;delete detailObj.poolUsage;delete detailObj.groupId;delete detailObj.groupName;delete detailObj.poolId
    const groupLabel=typeof r.groupName==='string'&&r.groupName
@@ -3740,6 +3740,7 @@ function usersPanel(signal?:AbortSignal){
    const footLabel=footEmail&&footEmail!==uname?`${uname} · ${footEmail}`:uname
    more.append(h('div','row userDetailsFoot',collapse,h('small','muted wrap',footLabel)))
    more.addEventListener('toggle',()=>{
+    if(signal?.aborted||!cardEl.isConnected)return
     if(more.dataset.restoring==='1'){delete more.dataset.restoring;if(more.open)return}
     if(more.open){
      delete more.dataset.autoClose
@@ -3767,7 +3768,7 @@ function usersPanel(signal?:AbortSignal){
      announce(`${t('已收起用户详情|Collapsed user details|ユーザー詳細を閉じました')}：${uname}`)
      if(cardEl.isConnected&&(document.activeElement===document.body||more.contains(document.activeElement))){
       summary.focus({preventScroll:true})
-      cardEl.scrollIntoView({block:'nearest'})
+      summary.scrollIntoView({block:'nearest',inline:'nearest'})
      }
     }
    })
