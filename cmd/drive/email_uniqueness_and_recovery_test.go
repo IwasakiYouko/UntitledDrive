@@ -73,8 +73,14 @@ func TestEmailUniquenessAdminEditAndRecoveryResetLink(t *testing.T) {
 	if r := callDrive("PATCH", "/api/v1/admin/users/u-em-lost", supTok, jsonPayload(M{"email": "recover-lost@example.test"}), jsonHdr); r.Code != 200 {
 		t.Fatalf("admin set email on lost oauth user expected 200, got %d %s", r.Code, r.Body.String())
 	}
-	if r := callDrive("POST", "/api/v1/admin/users/u-em-lost/reset", supTok, jsonPayload(M{"reason": "send unverified", "sendEmail": true}), jsonHdr); r.Code != 400 || decodeJSON(t, r).s("code") != "email_unverified" {
+	unlinkNotices := func() int64 {
+		return d.one("select count(*) n from notifications where uid=$1 and message=$2", "u-em-lost", "管理员已解除快捷登录方式（oauth2）").n("n")
+	}
+	if r := callDrive("POST", "/api/v1/admin/users/u-em-lost/reset", supTok, jsonPayload(M{"reason": "send unverified", "sendEmail": true, "unbindProvider": "oauth2"}), jsonHdr); r.Code != 400 || decodeJSON(t, r).s("code") != "email_unverified" {
 		t.Fatalf("AUTH-09 sendEmail to unverified email expected 400 email_unverified, got %d %s", r.Code, r.Body.String())
+	}
+	if unlinkNotices() != 0 {
+		t.Fatal("rolled-back recovery sent an unlink notification")
 	}
 	det := decodeJSON(t, callDrive("GET", "/api/v1/admin/users/u-em-lost", supTok, nil, nil))
 	if idents, ok := det["identities"].([]any); !ok || len(idents) != 1 {
@@ -90,6 +96,12 @@ func TestEmailUniquenessAdminEditAndRecoveryResetLink(t *testing.T) {
 	}
 	if r := callDrive("GET", "/api/v1/me", lostOAuthCookie, nil, nil); r.Code != 401 {
 		t.Fatalf("session tied to unbound oauth2 identity must be detached, got %d", r.Code)
+	}
+	if unlinkNotices() != 1 {
+		t.Fatal("expected one unlink notification for the affected user")
+	}
+	if r := callDrive("POST", "/api/v1/admin/users/u-em-lost/reset", supTok, jsonPayload(M{"unbindProvider": "oauth2"}), jsonHdr); r.Code != 404 || unlinkNotices() != 1 {
+		t.Fatal("repeated recovery must not send another unlink notification")
 	}
 	// Complete password setup via the issued 15-min token and sign in with email + password.
 	if r := callDrive("POST", "/api/v1/reset", "", jsonPayload(M{"token": recBody.s("token"), "password": "RecoveredPwd!2026"}), jsonHdr); r.Code != 204 {

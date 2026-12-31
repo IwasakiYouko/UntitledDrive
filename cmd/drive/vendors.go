@@ -913,6 +913,7 @@ func (c *request) vendorIdentity(v vendor, k, code, redirect, verifier, nonce st
 			base.Set("code_verifier", verifier)
 		}
 		m := exchange(req(meta.s("token_endpoint"), base, true, nil))
+		checkOAuthResponseError(m.s("error"))
 		res := c.verifyOIDCClaims(m.s("id_token"), meta.s("issuer"), v.Client, nonce, meta.s("jwks_uri"), false, "")
 		return externalIdentity{
 			Label:         "google",
@@ -928,6 +929,7 @@ func (c *request) vendorIdentity(v vendor, k, code, redirect, verifier, nonce st
 			base.Set("code_verifier", verifier)
 		}
 		m := exchange(req(meta.s("token_endpoint"), base, true, nil))
+		checkOAuthResponseError(m.s("error"))
 		res := c.verifyOIDCClaims(m.s("id_token"), meta.s("issuer"), v.Client, nonce, meta.s("jwks_uri"), true, v.Tenant)
 		return externalIdentity{
 			Label:         "microsoft",
@@ -943,6 +945,7 @@ func (c *request) vendorIdentity(v vendor, k, code, redirect, verifier, nonce st
 			base.Set("code_verifier", verifier)
 		}
 		m := exchange(req("/login/oauth/access_token", base, true, map[string]string{"Accept": "application/json"}))
+		checkOAuthResponseError(m.s("error"))
 		access, ok := m["access_token"].(string)
 		if !ok || access == "" {
 			deny()
@@ -1357,7 +1360,8 @@ func (c *request) vendorOAuth(k, op string, v vendor) any {
 	if k == "alipay" {
 		code = c.q("auth_code")
 	}
-	if state == "" || code == "" || c.cookie("oauth") != state {
+	authError := c.r.FormValue("error")
+	if state == "" || (code == "" && authError == "") || c.cookie("oauth") != state {
 		deny()
 	}
 	x := require(c.one("delete from challenges where digest=$1 and purpose=$2 and expires>now() returning subject,payload", digest(state), scope))
@@ -1384,6 +1388,7 @@ func (c *request) vendorOAuth(k, op string, v vendor) any {
 		if bind != "test:"+c.sid || c.role != "superadmin" {
 			deny()
 		}
+		checkOAuthResponseError(authError)
 		ext := c.vendorIdentity(v, k, code, redirect, verifier, nonce)
 		effScope := scope
 		if ext.Label == "wechat-union" {
@@ -1398,6 +1403,7 @@ func (c *request) vendorOAuth(k, op string, v vendor) any {
 	if bind != "" && (bind != c.sid || c.role != "user") {
 		deny()
 	}
+	checkOAuthResponseError(authError)
 	ext := c.vendorIdentity(v, k, code, redirect, verifier, nonce)
 	if domains := providerEmailDomainWhitelist(k, provCfg); len(domains) > 0 {
 		if !ext.EmailVerified || !emailMatchesProviderDomains(ext.Email, domains) {

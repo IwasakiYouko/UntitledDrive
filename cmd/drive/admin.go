@@ -1514,6 +1514,7 @@ func (c *request) manageUser(key, op, sub string) any {
 			c.auditWith("password-reset-issue", key, "success", summary)
 			out := M{"token": t, "url": resetURL, "expiresIn": 900, "emailed": sendEmail}
 			if unbindProvider != "" {
+				c.notify(key, fmt.Sprintf("管理员已解除快捷登录方式（%s）", unbindProvider))
 				out["unboundProvider"] = unbindProvider
 			}
 			return out

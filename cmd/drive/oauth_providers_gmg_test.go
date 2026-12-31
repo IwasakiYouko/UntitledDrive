@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -143,6 +144,7 @@ func TestGoogleMicrosoftGitHubCoexistencePerChannelConfigAndBindFlow(t *testing.
 
 	// 2. Google OIDC synthetic loopback HTTPS server.
 	var googleBase string
+	var discoveryStatus atomic.Int32
 	googleUsers := map[string]M{
 		"g-ok":    {"sub": "google-sub-1001", "name": "Google Corp", "email": "alice@corp.example", "email_verified": true},
 		"g-bad":   {"sub": "google-sub-1002", "name": "Google External", "email": "bob@other.example", "email_verified": true},
@@ -152,6 +154,10 @@ func TestGoogleMicrosoftGitHubCoexistencePerChannelConfigAndBindFlow(t *testing.
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
+			if status := discoveryStatus.Load(); status != 0 {
+				w.WriteHeader(int(status))
+				return
+			}
 			_, _ = fmt.Fprint(w, jsonStr(M{
 				"issuer":                 googleBase,
 				"authorization_endpoint": googleBase + "/o/oauth2/v2/auth",
@@ -482,6 +488,35 @@ func TestGoogleMicrosoftGitHubCoexistencePerChannelConfigAndBindFlow(t *testing.
 		saveCode(code, au.Query().Get("nonce"), au.Query().Get("code_challenge"))
 		oauthCk := cookieVal(st, "oauth")
 		return callDrive("GET", "/api/v1/auth/"+pid+"/callback?state="+url.QueryEscape(state)+"&code="+url.QueryEscape(code), userCk, nil, map[string]string{"Cookie": "oauth=" + oauthCk})
+	}
+
+	// Only explicit transient responses should disable the affected button.
+	discoveryCache.Delete(googleBase + "/.well-known/openid-configuration")
+	for _, tc := range []struct {
+		upstream, want int
+		code           string
+	}{{503, 503, "provider"}, {429, 503, "provider"}, {403, 403, "forbidden"}, {400, 403, "forbidden"}} {
+		discoveryStatus.Store(int32(tc.upstream))
+		r := callDrive("POST", "/api/v1/auth/google/start", "", strings.NewReader("{}"), jsonHdr)
+		if r.Code != tc.want || decodeJSON(t, r).s("code") != tc.code {
+			t.Fatalf("discovery HTTP %d: unexpected classification HTTP %d", tc.upstream, r.Code)
+		}
+	}
+	discoveryStatus.Store(0)
+	for _, tc := range []struct {
+		reason, code string
+		want         int
+	}{{"access_denied", "oauth_declined", 403}, {"temporarily_unavailable", "provider", 503}, {"invalid_request", "forbidden", 403}} {
+		st := callDrive("POST", "/api/v1/auth/github/start", "", strings.NewReader("{}"), jsonHdr)
+		u, err := url.Parse(decodeJSON(t, st).s("url"))
+		if err != nil || st.Code != 200 {
+			t.Fatal("GitHub start failed")
+		}
+		callback := "/api/v1/auth/github/callback?state=" + url.QueryEscape(u.Query().Get("state")) + "&error=" + tc.reason
+		r := callDrive("GET", callback, "", nil, map[string]string{"Cookie": "oauth=" + cookieVal(st, "oauth")})
+		if r.Code != tc.want || decodeJSON(t, r).s("code") != tc.code {
+			t.Fatalf("callback %s: unexpected classification HTTP %d", tc.reason, r.Code)
+		}
 	}
 
 	// Cross-provider callback confusion attack (IDP-05.2): state from Google sent to GitHub callback -> 404 not_found (challenge scope mismatch).

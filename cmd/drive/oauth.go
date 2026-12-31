@@ -3,6 +3,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -45,6 +46,21 @@ func provider() (base, client string) {
 // Production always uses a fresh standard http.Transport with system TLS verification.
 var oauthTransportFunc func() *http.Transport
 
+// Only classify callback errors after checking the state and provider.
+// access_denied can mean either cancellation or refusal of consent.
+func checkOAuthResponseError(reason string) {
+	switch reason {
+	case "":
+		return
+	case "server_error", "temporarily_unavailable":
+		fail(503, "provider", "授权服务暂时不可用")
+	case "access_denied":
+		fail(403, "oauth_declined", "授权已取消或未获同意")
+	default:
+		deny()
+	}
+}
+
 func exchangeBytes(r *http.Request) []byte {
 	transport := &http.Transport{DisableKeepAlives: true}
 	if oauthTransportFunc != nil {
@@ -56,11 +72,29 @@ func exchangeBytes(r *http.Request) []byte {
 		fail(503, "provider", "授权服务不可用")
 	}
 	defer res.Body.Close()
-	if res.StatusCode != 200 {
+	switch res.StatusCode {
+	case http.StatusOK, http.StatusBadRequest:
+		// OAuth errors can also arrive as a bounded JSON response.
+	case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		fail(503, "provider", "授权服务暂时不可用")
+	default:
 		deny()
 	}
 	b, e := io.ReadAll(io.LimitReader(res.Body, 65537))
-	if e != nil || len(b) > 65536 {
+	if e != nil {
+		fail(503, "provider", "授权服务暂时不可用")
+	}
+	if len(b) > 65536 {
+		deny()
+	}
+	if res.StatusCode == http.StatusBadRequest {
+		var reply struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(b, &reply) == nil {
+			checkOAuthResponseError(reply.Error)
+		}
 		deny()
 	}
 	return b
@@ -125,13 +159,6 @@ func (c *request) oauth(p []string) any {
 	}
 	base, client := provider()
 	callback := publicOrigin() + "/api/v1/auth/" + protocol() + "/callback"
-	authURL, tokenURL := base+"/authorize", base+"/token"
-	var metadata M
-	if protocol() == "oidc" {
-		metadata = c.discovery(base)
-		authURL = metadata.s("authorization_endpoint")
-		tokenURL = metadata.s("token_endpoint")
-	}
 	key := digest(protocol() + "#" + base + "#" + client)
 	if c.method == "POST" && p[2] == "start" {
 		if !isProviderEffectivelyEnabled(protocol(), c.settings("providers")) {
@@ -155,7 +182,9 @@ func (c *request) oauth(p []string) any {
 		c.rows("insert into challenges(digest,purpose,subject,payload,expires) values($1,'oauth2',$2,$3,now()+interval '5 minutes')", digest(state), bind, statePayload)
 		c.set("oauth", state, 300)
 		query := url.Values{"response_type": {"code"}, "client_id": {client}, "redirect_uri": {callback}, "state": {state}, "code_challenge": {codec.EncodeToString(proof[:])}, "code_challenge_method": {"S256"}}
-		if metadata != nil {
+		authURL := base + "/authorize"
+		if protocol() == "oidc" {
+			authURL = c.discovery(base).s("authorization_endpoint")
 			query.Set("scope", "openid profile email")
 			query.Set("nonce", digest(verifier))
 		}
@@ -165,7 +194,7 @@ func (c *request) oauth(p []string) any {
 		bad()
 	}
 	state := c.q("state")
-	if state == "" || state != c.cookie("oauth") || c.q("code") == "" {
+	if state == "" || state != c.cookie("oauth") || (c.q("code") == "" && c.q("error") == "") {
 		deny()
 	}
 	x := require(c.one("delete from challenges where digest=$1 and purpose='oauth2' and expires>now() returning subject,payload", digest(state)))
@@ -202,6 +231,13 @@ func (c *request) oauth(p []string) any {
 			deny()
 		}
 	}
+	checkOAuthResponseError(c.q("error"))
+	tokenURL := base + "/token"
+	var metadata M
+	if protocol() == "oidc" {
+		metadata = c.discovery(base)
+		tokenURL = metadata.s("token_endpoint")
+	}
 	form := url.Values{"grant_type": {"authorization_code"}, "client_id": {client}, "code": {c.q("code")}, "redirect_uri": {callback}, "code_verifier": {verifier}}
 	req, e := http.NewRequestWithContext(c.r.Context(), "POST", tokenURL, strings.NewReader(form.Encode()))
 	must(e)
@@ -210,6 +246,7 @@ func (c *request) oauth(p []string) any {
 		req.SetBasicAuth(client, secret)
 	}
 	result := exchange(req)
+	checkOAuthResponseError(result.s("error"))
 	var ext externalIdentity
 	ext.Label = protocol()
 	if metadata != nil {

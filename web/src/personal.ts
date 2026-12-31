@@ -1079,9 +1079,11 @@ function notificationsView(user:User,signal?:AbortSignal){
    const typeTag=h('span','stateTag unknown notifTypeTag',iconEl,t(cls.label))
    const tag=h('span','stateTag'+(isRead?' unknown':''),t(isRead?'✓ 已读|✓ Read|✓ 既読':'● 未读|● Unread|● 未読'))
    const head=row(typeTag,tag,h('small','muted',whenText))
-   const identityNotice=/^已(绑定|解除)快捷登录方式（([a-z0-9-]+)）$/.exec(msgText)
+   const identityNotice=/^(已绑定|已解除|管理员已解除)快捷登录方式（([a-z0-9-]+)）$/.exec(msgText)
    const noticeText=identityNotice
-    ?t(identityNotice[1]==='绑定'?'已绑定登录方式|Sign-in method linked|ログイン方法を連携しました':'已解除登录方式|Sign-in method unlinked|ログイン方法の連携を解除しました')+' · '+providerName(identityNotice[2])
+    ?t(identityNotice[1]==='管理员已解除'
+     ?'管理员已解除登录方式|An administrator unlinked your sign-in method|管理者がログイン方法の連携を解除しました'
+     :identityNotice[1]==='已绑定'?'已绑定登录方式|Sign-in method linked|ログイン方法を連携しました':'已解除登录方式|Sign-in method unlinked|ログイン方法の連携を解除しました')+' · '+providerName(identityNotice[2])
     :msgText
    const body=h('p','wrap',noticeText)
    const gotoBtn=cls.route&&cls.action?btn(cls.action,()=>go(cls.route!),'outline'):null

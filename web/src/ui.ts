@@ -195,6 +195,7 @@ const errors:Data={
  office_timeout:'文档预览生成超时，请稍后重试或下载查看|Document preview timed out. Try again later or download the file|文書プレビューの生成がタイムアウトしました。後で再試行するかダウンロードしてください',
  office_conversion_failed:'无法生成该文档的在线预览|Unable to generate an online preview for this document|この文書のオンラインプレビューを生成できませんでした',
  office_invalid_output:'未能生成有效的文档预览|Could not generate a valid document preview|有効な文書プレビューを生成できませんでした',
+ oauth_declined:'授权已取消或未获同意|Sign-in authorization was cancelled or declined|認証がキャンセルされたか、許可されませんでした',
  provider:'登录服务不可用|Sign-in service unavailable|ログインサービスを利用できません',
  test_login_required:'启用前请先完成该快捷登录渠道的测试登录|Complete test sign-in for this provider before enabling it|有効化する前に、この外部ログイン方式のテストログインを完了してください',
  quota:'空间不足，可在空间分析中清理|Insufficient space — clean up in Storage space|空き容量が不足しています。「ストレージ分析」から整理できます',
