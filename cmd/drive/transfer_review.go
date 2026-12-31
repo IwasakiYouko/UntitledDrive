@@ -30,16 +30,30 @@ func (d *db) recordUnissued(pool, obj string) {
 
 // Rotate only outstanding tickets, atomically with allocation of a fresh
 // key. Never backfill consumed/unknown writes or repurpose a held ticket.
-const rotateUnissuedSQL = ` returning t.pool,t.object,t.remote_name)
+const rotateUnissuedSQL = `
 	update transfer_unissued x set remote_name=r.remote_name,ticket=replace(gen_random_uuid()::text,'-','')
 	from rotated r where x.pool=r.pool and x.object=r.object and x.next_pool=''`
 
 func (d *db) retryPoolTransfers(pool string) {
-	d.rows(`with rotated as (update transfers t set attempts=0,status='queued',retry_at=now(),
-		remote_name=case when exists(select from upload_routes u where u.object=t.object and u.target=t.pool)
-		then t.remote_name else replace(gen_random_uuid()::text,'-','') end where pool=$1 and status='failed'
+	// Capture each failed key under lock. Only its own pending GC binding
+	// may follow a manual rotation, never a collected or mismatched receipt.
+	d.rows(`with failed as (
+		select t.pool,t.object,t.remote_name from transfers t where pool=$1 and status='failed'
 		and not exists(select from live_redirect_claims c where c.object=t.object)
-		and not exists(select from transfer_holds h where h.pool=t.pool and h.object=t.object)`+
+		and not exists(select from transfer_holds h where h.pool=t.pool and h.object=t.object)
+		for update of t
+	), rotated as (
+		update transfers t set attempts=0,status='queued',retry_at=now(),
+			remote_name=case when exists(select from upload_routes u where u.object=t.object and u.target=t.pool)
+			then t.remote_name else replace(gen_random_uuid()::text,'-','') end
+		from failed f where t.pool=f.pool and t.object=f.object and t.remote_name=f.remote_name and t.status='failed'
+		returning t.pool,t.object,t.remote_name,f.remote_name as prior_name
+	), rebound as (
+		update migration_expiries e set remote_name=r.remote_name from rotated r
+		join garbage g on g.pool=r.pool and g.object=r.object
+		where e.pool=r.pool and e.object=r.object and e.remote_name=r.prior_name
+			and r.remote_name<>r.prior_name and not e.collected
+	)`+
 		rotateUnissuedSQL+` and not exists(select from upload_routes where object=r.object and target=r.pool)`, pool)
 }
 
@@ -47,7 +61,8 @@ func (d *db) requeueReplica(pool, obj string) {
 	d.rows(`with rotated as (update transfers t set status='queued',attempts=0,retry_at=now(),
 		remote_name=replace(gen_random_uuid()::text,'-',''),updated=now()
 		where pool=$1 and object=$2 and status<>'held'
-		and not exists(select from transfer_holds where pool=$1 and object=$2)`+rotateUnissuedSQL, pool, obj)
+		and not exists(select from transfer_holds where pool=$1 and object=$2)
+		returning t.pool,t.object,t.remote_name)`+rotateUnissuedSQL, pool, obj)
 }
 
 // Use an independent committed transaction, even if the worker later loses

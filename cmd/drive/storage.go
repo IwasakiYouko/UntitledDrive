@@ -1427,6 +1427,18 @@ func (d *db) expireReplicas() {
 		delete from replicas r
 		where (
 			r.keep_until<=now()
+			-- A mounted retry can publish a different name. If the worker owns
+			-- the row or has just changed that name, revisit it next sweep.
+			and not exists(
+				select from transfers t join pools p on p.id=t.pool
+				join jobs j on j.target=t.pool and j.kind='migrate'
+				join migration_pending m on m.job=j.id and m.object=t.object
+				where t.pool=r.pool and t.object=r.blob and t.status='queued'
+				and p.driver in ('smb','nfs') and m.skip_reason is null
+				and (j."migrationScope" is null or j."migrationScope"->>'awaiting'=m.object)
+				and not exists(select from transfers cur where cur.pool=t.pool and cur.object=t.object
+					and cur.remote_name=t.remote_name for update of cur skip locked)
+			)
 			and not exists(
 				select 1 from blobs b join pools bp on bp.id=b.pool
 				where b.id=r.blob and bp.driver<>'local'
@@ -1592,13 +1604,24 @@ func (d *db) collectGarbageItemLocked(pid, obj string) (stopPool, failed bool) {
 		if d.one("select from transfer_holds where pool=$1 and object=$2", pid, obj) != nil {
 			conflict()
 		}
+		// Reject a stale expiry before removing either the staging file or
+		// the remote object. A busy transfer can be checked on the next pass.
+		if d.one(`select from migration_expiries e where e.pool=$1 and e.object=$2
+			and not (e.collected and exists(select from migration_pending m
+				where m.job=e.job and m.object=e.object and m.skip_reason is not null))
+			and (e.collected or not exists(select from transfers t
+				where t.pool=e.pool and t.object=e.object and t.remote_name=e.remote_name
+				for update of t skip locked))`, pid, obj) != nil {
+			conflict()
+		}
 		if e := bulk.Remove(pid + "/" + obj); e != nil && !errors.Is(e, os.ErrNotExist) {
 			must(e)
 		}
 		d.discardRemote(pid, obj)
 		d.rows("delete from pack_entries where pool=$1 and blob=$2", pid, obj)
 	}
-	d.rows("delete from garbage where pool=$1 and object=$2", pid, obj)
+	d.rows(`with cleared as (delete from garbage where pool=$1 and object=$2 returning pool,object)`+
+		retireSkippedExpirySQL+` and exists(select from cleared g where g.pool=e.pool and g.object=e.object)`, pid, obj)
 	d.rows("release savepoint gc_item")
 	return false, false
 }

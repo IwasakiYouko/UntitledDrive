@@ -125,6 +125,11 @@ func (d *db) queueScopedMigration(source, target string, scope M, requireReplica
 	return d.enrichJob(d.one(`update jobs set "migrationScope"=$2::jsonb where id=$1 returning *`, job, jsonStr(scope)))
 }
 
+// Skip history outlives the job. Keep an uncollected key as a GC guard
+// until the exact transfer is collected, regardless of which event came first.
+const retireSkippedExpirySQL = `delete from migration_expiries e using migration_pending m
+	where e.job=m.job and e.object=m.object and m.skip_reason is not null and e.collected`
+
 // Each tick either returns a candidate (nil when exhausted), or records a
 // skip/failure and yields. Only successful switches enter job_objects.
 func (d *db) nextScopedMigration(j M) (M, bool) {
@@ -169,6 +174,7 @@ func (d *db) nextScopedMigration(j M) (M, bool) {
 	}
 	require(d.one("update migration_pending set skip_reason=$3 where job=$1 and object=$2 and skip_reason is null returning object",
 		job, item.s("object"), reason))
+	d.rows(retireSkippedExpirySQL+" and e.job=$1 and e.object=$2", job, item.s("object"))
 	d.rows(`update jobs set "migrationScope"="migrationScope"-'awaiting',updated=now() where id=$1`, job)
 	return nil, false
 }
@@ -213,8 +219,8 @@ func (d *db) restageExpiredReplica(j M, blob string, tr M) bool {
 	args := []any{j.s("target"), blob, j.s("id")}
 	if tr != nil && d.one(`select e.job from migration_expiries e
 		join garbage g on g.pool=e.pool and g.object=e.object
-		where e.pool=$1 and e.object=$2 and e.job=$3 and not e.collected and e.remote_name=$4`,
-		append(args, tr.s("remote_name"))...) != nil {
+		join transfers t on t.pool=e.pool and t.object=e.object and t.remote_name=e.remote_name
+		where e.pool=$1 and e.object=$2 and e.job=$3 and not e.collected`, args...) != nil {
 		// Expiration precedes GC. Yield without accepting even a late done receipt.
 		d.rows("update jobs set updated=now() where id=$1", j.s("id"))
 		return false

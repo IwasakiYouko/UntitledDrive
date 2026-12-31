@@ -90,6 +90,7 @@ func (c *request) pools(p []string) any {
 		}
 		updated := require(c.one("update jobs set status=$2,updated=now(),error='' where id=$1 and status not in ('done','cancelled') returning *", key, s))
 		if s == "cancelled" && (updated.has("migrationScope") || c.wholeRemoteMigration(updated)) {
+			c.rows(retireSkippedExpirySQL+" and e.job=$1", key)
 			c.rows("delete from migration_pending where job=$1 and skip_reason is null", key)
 		}
 		return c.enrichJob(updated)

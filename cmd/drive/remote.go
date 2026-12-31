@@ -129,8 +129,8 @@ func (d *db) drivers() []M {
 	return rows
 }
 func (p profile) mounted() *os.Root {
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(p.Mount, &stat); err != nil || !mountMagicOK(p.Driver, int64(stat.Type)) {
+	stat, err := statPoolFS(p.Mount)
+	if err != nil || !mountMagicOK(p.Driver, stat.fsType) {
 		fail(503, "mount", "共享目录未正确挂载")
 	}
 	r, e := os.OpenRoot(p.Mount)
@@ -613,7 +613,21 @@ func (d *db) push() (release func()) {
 		d.sealStage(obj, pool, key)
 		d.rows("delete from upload_routes where object=$1", obj)
 	}
-	d.rows("update transfers set remote_name=$3,status='done',updated=now() where pool=$1 and object=$2", pool, obj, key)
+	if (p.Driver == "smb" || p.Driver == "nfs") && key != t.s("remote_name") {
+		// Publish the verified retry and move only its outstanding expiry
+		// binding. The worker still holds the original transfer's row lock.
+		require(d.one(`with finished as (
+			update transfers set remote_name=$3,status='done',updated=now()
+			where pool=$1 and object=$2 and status='queued' and remote_name=$4
+			returning pool,object,remote_name
+		), rebound as (
+			update migration_expiries e set remote_name=f.remote_name from finished f
+			join garbage g on g.pool=f.pool and g.object=f.object
+			where e.pool=f.pool and e.object=f.object and e.remote_name=$4 and not e.collected
+		) select object from finished`, pool, obj, key, t.s("remote_name")))
+	} else {
+		d.rows("update transfers set remote_name=$3,status='done',updated=now() where pool=$1 and object=$2", pool, obj, key)
+	}
 	if stage != "" {
 		return func() { d.releaseStage(obj) }
 	}

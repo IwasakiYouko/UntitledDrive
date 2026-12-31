@@ -263,3 +263,164 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 		t.Fatalf("late receipt switched a cancelled migration: %v", j)
 	}
 }
+
+// Exercise the shared SMB/NFS retry path with an isolated directory and
+// synthetic filesystem type. Writes, readbacks and unlink use the mount code.
+func TestMountedMigrationExpiryRetry(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	const src, dst, owner = "retry-src", "retry-dst", "retry-owner"
+	seedUserSession(d, owner, "user", 64<<20)
+	prevProfiles, prevStat := profiles, statPoolFS
+	t.Cleanup(func() { profiles, statPoolFS = prevProfiles, prevStat })
+	p := profile{Driver: "smb", Mount: t.TempDir(), Approved: true}
+	profiles = map[string]profile{"mounted": p}
+	statPoolFS = func(path string) (fsStats, error) {
+		if path == p.Mount {
+			return fsStats{dev: 901, fsType: 0xff534d42, free: 64 << 20, rawWritable: 64 << 20}, nil
+		}
+		return prevStat(path)
+	}
+	d.addPool(src, src, 1<<20, 1)
+	d.addPool(dst, dst, 1<<20, 1)
+	marker := d.one("update pools set driver='smb',profile='mounted',endpoint_id=$1 where id=$2 returning marker", p.identity(), dst)
+	must(os.WriteFile(p.Mount+"/drive-"+dst, []byte(marker.s("marker")), 0600))
+	for obj, body := range map[string]string{"move": "data", "other": "x"} {
+		d.rows("insert into blobs values($1,$2,$3,$4)", obj, src, len(body), digest(body))
+		d.rows("insert into files(id,owner,name,kind,author) values($1,$2,$1,'file',$2)", obj, owner)
+		d.rows("insert into versions(id,file,blob,author) values($1,$1,$1,$2)", obj, owner)
+		d.rows("insert into replicas(blob,pool,keep_until) values($1,$2,now()+interval '7 days')", obj, dst)
+		must(bulk.WriteFile(src+"/"+obj, []byte(body), 0600))
+		must(bulk.WriteFile(dst+"/"+obj, []byte(body), 0600))
+	}
+	other := d.one("update transfers set status='failed' where pool=$1 and object='other' returning remote_name", dst)
+	d.rows("begin")
+	d.rows("select pg_advisory_xact_lock(915277)")
+	job := d.queueScopedMigration(src, dst, M{"kind": "larger", "value": "1"}, false).s("id")
+	d.rows("commit")
+	step := func() M {
+		d.rows("begin")
+		d.rows("select pg_advisory_xact_lock(915277)")
+		d.expireReplicas()
+		d.runJob()
+		d.rows("commit")
+		return d.one("select status,done from jobs where id=$1", job)
+	}
+	push := func() M {
+		d.rows("begin")
+		d.rows("update transfers set retry_at=now() where pool=$1 and object='move'", dst)
+		d.push()
+		d.rows("commit")
+		return d.one("select remote_name,status,attempts from transfers where pool=$1 and object='move'", dst)
+	}
+	step()
+	old := d.one("select remote_name from transfers where pool=$1 and object='move'", dst).s("remote_name")
+	must(os.WriteFile(p.Mount+"/"+old, []byte("unrelated"), 0600)) // O_EXCL makes the first upload fail.
+	if tr := push(); tr.s("status") != "queued" || tr.n("attempts") != 1 {
+		t.Fatal("expected a pending retry")
+	}
+	d.rows("update replicas set keep_until=now() where pool=$1 and blob='move'", dst)
+	if j := step(); j.s("status") != "queued" ||
+		d.one("select remote_name from migration_expiries where job=$1 and not collected", job).s("remote_name") != old {
+		t.Fatal("expiry did not capture the original pending key")
+	}
+	tr := push()
+	key := tr.s("remote_name")
+	if tr.s("status") != "done" || key == old ||
+		d.one("select remote_name from migration_expiries where job=$1 and not collected", job).s("remote_name") != key {
+		t.Fatal("verified retry did not move its expiry binding")
+	}
+	if j := step(); j.s("status") != "queued" || j.n("done") != 0 || d.one("select pool from blobs where id='move'").s("pool") != src {
+		t.Fatal("expired receipt promoted or blocked the object")
+	}
+	// A stale expiry must not remove a replacement at either location.
+	d.rows("begin")
+	d.rows("select pg_advisory_xact_lock(915277)")
+	d.rows("update migration_expiries set remote_name=$2 where job=$1", job, old)
+	_, failed := d.collectGarbageItemLocked(dst, "move")
+	d.rows("rollback")
+	data, err := os.ReadFile(p.Mount + "/" + key)
+	if !failed || err != nil || string(data) != "data" || !localStagingBlobExists(dst, "move") {
+		t.Fatal("stale expiry affected the replacement")
+	}
+	d.collectPoolGarbage(dst)
+	if _, err := os.Stat(p.Mount + "/" + key); !os.IsNotExist(err) {
+		t.Fatal("verified expired retry was not collected")
+	}
+	step()
+	if tr := push(); tr.s("status") != "done" || tr.s("remote_name") == key || tr.s("remote_name") == old {
+		t.Fatal("replacement did not get an independent verified receipt")
+	}
+	step()
+	data, err = os.ReadFile(p.Mount + "/" + old)
+	if j := step(); j.s("status") != "done" || j.n("done") != 1 || err != nil || string(data) != "unrelated" ||
+		d.one("select pool from blobs where id='move'").s("pool") != dst ||
+		d.one("select remote_name from transfers where pool=$1 and object='other' and status='failed'", dst).s("remote_name") != other.s("remote_name") ||
+		d.user(owner).n("used") != 5 || d.one(poolSQL+" where id=$1", dst).n("used") != 5 {
+		t.Fatalf("unexpected switch, unrelated transfer or accounting: %v", j)
+	}
+
+	// Skip a waiting item after a new version crosses its date cutoff.
+	// Cancellation keeps the history, and GC still needs the old name.
+	admin := seedUserSession(d, "retry-admin", "superadmin", 64<<20)
+	post := func(path string, body M, want int) M {
+		t.Helper()
+		r := callDrive("POST", "/api/v1/admin/"+path, admin, strings.NewReader(jsonStr(body)), map[string]string{"Content-Type": "application/json"})
+		if r.Code != want {
+			t.Fatalf("%s: HTTP %d", path, r.Code)
+		}
+		if want == 204 {
+			return nil
+		}
+		return decodeJSON(t, r)
+	}
+	waitFailed := func(selection M) {
+		t.Helper()
+		job = post("pools/"+src+"/migrate", M{"selection": selection}, 200).s("id")
+		if j := step(); j.s("status") != "failed" {
+			t.Fatalf("expected failed replica: %v", j)
+		}
+		d.rows("update replicas set keep_until=now() where pool=$1 and blob='other'", dst)
+		step()
+	}
+	d.rows("update versions set created='2000-01-01' where id='other'")
+	waitFailed(M{"targetId": dst, "kind": "before", "value": "2001-01-01", "timezone": "UTC"})
+	skipped := job
+	d.rows("insert into versions(id,file,blob,author,created) values('later','other','other',$1,'2002-01-01')", owner)
+	post("jobs/"+job+"/retry", M{}, 200)
+	step()
+	if j := post("jobs/"+job+"/cancel", M{}, 200); j.n("skippedDateChanged") != 1 || j.n("done") != 0 ||
+		d.one("select remote_name from migration_expiries where job=$1 and not collected", job).s("remote_name") != other.s("remote_name") {
+		t.Fatal("skip lost its history or dropped the pending GC guard")
+	}
+	d.collectPoolGarbage(dst)
+	if d.one("select job from migration_expiries where job=$1", skipped) != nil {
+		t.Fatal("collected expiry survived a skipped item")
+	}
+
+	// A later job on the same pair can rotate its failed key via pool retry.
+	stable := require(d.one("select remote_name from transfers where pool=$1 and object='move' and status='done'", dst))
+	must(bulk.WriteFile(dst+"/other", []byte("x"), 0600))
+	d.rows("insert into replicas(blob,pool,keep_until) values('other',$1,now()+interval '7 days')", dst)
+	prior := require(d.one("update transfers set status='failed' where pool=$1 and object='other' returning remote_name", dst))
+	waitFailed(M{"targetId": dst, "kind": "user", "value": owner})
+	post("pools/"+dst+"/retry", M{}, 204)
+	if d.one(`select e.job from migration_expiries e join transfers t using(pool,object,remote_name)
+		where e.job=$1 and e.object='other' and not e.collected and t.status='queued' and t.remote_name<>$2`, job, prior.s("remote_name")) == nil {
+		t.Fatal("manual rotation did not follow the exact expired transfer")
+	}
+	post("jobs/"+job+"/retry", M{}, 200)
+	step()
+	d.collectPoolGarbage(dst)
+	step()
+	d.rows("begin")
+	d.push()
+	d.rows("commit")
+	step()
+	if j := step(); j.s("status") != "done" || j.n("done") != 1 ||
+		d.one("select pool from blobs where id='other'").s("pool") != dst ||
+		d.one("select remote_name from transfers where pool=$1 and object='move' and status='done'", dst).s("remote_name") != stable.s("remote_name") ||
+		d.one("select skip_reason from migration_pending where job=$1 and object='other'", skipped).s("skip_reason") != "date_changed" ||
+		d.user(owner).n("used") != 6 || d.one(poolSQL+" where id=$1", dst).n("used") != 5 {
+		t.Fatalf("manual retry changed unrelated state or accounting: %v", j)
+	}
+}
