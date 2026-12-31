@@ -689,7 +689,30 @@ func (d *db) jobRemoteTransferStats(j M) remoteTransferStats {
 	}
 }
 
+// Only protect_garbage defers eligibility into the future. Use the exact
+// expiry being awaited, not the current backup switch or a pool-wide maximum.
+func (d *db) replicaCleanupWait(job string) M {
+	wait := d.one(`select case when isfinite(g.eligible) and g.eligible>clock_timestamp() then g.eligible end "eligibleAt"
+		from migration_expiries e join jobs j on j.id=e.job and j.target=e.pool
+		join migration_pending m on m.job=e.job and m.object=e.object and m.skip_reason is null
+		join blobs b on b.id=m.object and b.pool=j.source and b.size=m.size and b.hash=m.hash
+		join garbage g on g.pool=e.pool and g.object=e.object
+		join transfers t on t.pool=e.pool and t.object=e.object and t.remote_name=e.remote_name
+		where e.job=$1 and not e.collected and j.kind='migrate' and j.status='queued'
+		and (j."migrationScope" is null or j."migrationScope"->>'awaiting'=m.object)
+		and exists(select from versions where blob=m.object)
+		and not exists(select from replicas where pool=e.pool and blob=e.object)`, job)
+	if wait != nil {
+		wait["reason"] = "pending"
+		if wait.has("eligibleAt") {
+			wait["reason"] = "backup_retention"
+		}
+	}
+	return wait
+}
+
 func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
+	delete(j, "replicaCleanupWait")
 	kind := j.s("kind")
 	if kind != "migrate" && kind != "replicate" {
 		return
@@ -787,6 +810,11 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 			} else if remoteMigrationDriver(j.s("targetDriver")) {
 				awaiting = d.one(`select coalesce(t.status,'missing') as status from migration_pending m
 					left join transfers t on t.pool=$2 and t.object=m.object where m.job=$1`, j.s("id"), dstID).s("status")
+			}
+			if j.s("status") == "queued" && remoteMigrationDriver(j.s("targetDriver")) && awaiting != "" && awaiting != "missing" {
+				if wait := d.replicaCleanupWait(j.s("id")); wait != nil {
+					j["replicaCleanupWait"] = wait
+				}
 			}
 			switch awaiting {
 			case "queued":

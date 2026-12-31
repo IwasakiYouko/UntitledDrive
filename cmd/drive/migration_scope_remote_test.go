@@ -155,6 +155,22 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	d.rows("begin")
 	d.rows("select pg_advisory_xact_lock(915277)")
 	d.rows("update replicas set keep_until=now() where pool=$1 and blob='move'", dst)
+	// Exercise the real retention trigger, then restore the immediate GC path.
+	d.rows("savepoint held_expiry")
+	d.rows(`update settings set vals=vals || '{"enabled":true,"retainDays":14}'::jsonb where section='backup'`)
+	d.expireReplicas()
+	d.runJob()
+	d.rows(`update settings set vals=vals || '{"enabled":false}'::jsonb where section='backup'`)
+	waitReceipt := func() M {
+		j := d.enrichJob(d.one("select * from jobs where id=$1", job))
+		wait, _ := j["replicaCleanupWait"].(M)
+		return wait
+	}
+	eligible := d.one("select eligible from garbage where pool=$1 and object='move' and eligible>now()", dst)
+	if w := waitReceipt(); w.s("reason") != "backup_retention" || eligible == nil || w.s("eligibleAt") != eligible.s("eligible") {
+		t.Fatalf("missing backup retention deadline for this replica: %v", w)
+	}
+	d.rows("rollback to savepoint held_expiry")
 	d.expireReplicas()
 	d.runJob()
 	d.rows("commit")
@@ -162,6 +178,9 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 		d.one("select blob from replicas where pool=$1 and blob='move'", dst) != nil ||
 		d.one("select remote_name from transfers where pool=$1 and object='move'", dst).s("remote_name") != oldKey {
 		t.Fatal("migration did not wait for the expiring transfer to be collected")
+	}
+	if w := waitReceipt(); w.s("reason") != "pending" || w.has("eligibleAt") {
+		t.Fatalf("ordinary cleanup must not imply backup retention: %v", w)
 	}
 	d.collectPoolGarbage(dst)
 
@@ -175,7 +194,7 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	if blocked.s("status") != "failed" || blocked.s("error") != remoteMigrationMissing || blocked.n("done") != 0 {
 		t.Fatalf("unexplained disappearance accepted: %v", blocked)
 	}
-	if j := step(); j.s("status") != "queued" || j.n("done") != 0 || j.n("remotePending") != 1 ||
+	if j := step(); j.has("replicaCleanupWait") || j.s("status") != "queued" || j.n("done") != 0 || j.n("remotePending") != 1 ||
 		d.one("select object from transfers where pool=$1 and object='move' and remote_name<>$2", dst, oldKey) == nil ||
 		d.one("select object from migration_expiries where job=$1", job) != nil {
 		t.Fatalf("expiry did not produce exactly one replacement: %v", j)

@@ -816,6 +816,14 @@ function poolJobRemoteScopeLabel(scope:string):string{
  if(scope==='legacy_untracked')return t('升级前历史任务（无对象关联）|Pre-upgrade historical (untracked)|アップグレード前履歴（個別追跡なし）')
  return scope
 }
+function poolJobCleanupWait(j:Data):string{
+ const wait=j.replicaCleanupWait
+ if(j.kind!=='migrate'||j.status!=='queued'||!isPlainObj(wait))return ''
+ if(wait.reason==='backup_retention'&&typeof wait.eligibleAt==='string'&&Number.isFinite(Date.parse(wait.eligibleAt))){
+  return t('正在等待回收目标池的到期副本。受备份保留期限制，最早可于 %time 回收。实际完成时间取决于后台处理。|Waiting for cleanup of the expired replica in the target pool. Backup retention prevents cleanup before %time. Completion depends on background processing.|移行先プールの期限切れレプリカの回収を待っています。バックアップの保持期間が終了する %time 以降に回収可能になります。完了時刻はバックグラウンド処理によって異なります。').replace('%time',date(wait.eligibleAt))
+ }
+ return t('正在等待回收目标池的到期副本。|Waiting for the expired replica in the target pool to be reclaimed.|移行先プールの期限切れレプリカの回収を待っています。')
+}
 function poolJobDetailFacts(j:Data):HTMLElement{
  const box=div()
  const addRow=(labelKey:string,val:string)=>{
@@ -833,6 +841,8 @@ function poolJobDetailFacts(j:Data):HTMLElement{
  addRow(labels.kind,kind?statusName(kind):t(unknownCap))
  const skipped=migrationSkips(j)
  addRow(labels.status,st==='done'&&skipped?t(endedWithSkips):stText)
+ const cleanupWait=poolJobCleanupWait(j)
+ if(cleanupWait)addRow('等待原因|Reason for waiting|待機理由',cleanupWait)
  if(kind==='migrate')addRow(scopeLabel,scopeText(j.migrationScope))
  if(skipped)addRow('未迁移明细|Skipped objects|未移行の内訳',skipped)
  addRow(labels.sourceName,formatPoolJobEndpoint(j.sourceName,j.source,'source'))
@@ -970,7 +980,12 @@ function poolJobProgress(j:Data,compact=false,signal?:AbortSignal){
     :`目标池全池提示：该目标池另有 ${otherPending} 项待传 / ${otherFailed} 项失败属于其他上传或历史任务对象（不误判本任务状态）。`
   box.append(hint(poolNotice))
  }
- if(st==='queued'&&remCount===0&&remPending!==null&&remPending>0){
+ const cleanupWait=poolJobCleanupWait(j)
+ if(cleanupWait){
+  const notice=h('p','envNotice wrap',cleanupWait)
+  notice.setAttribute('role','status')
+  box.append(notice)
+ }else if(st==='queued'&&remCount===0&&remPending!==null&&remPending>0){
   box.append(hint('本地阶段已无剩余对象，正在等待目标远端写入与回读校验完成；未验证副本不计为完成，期间即便超过源副本原保留期限仍保留可读源数据。|No local objects remain; waiting for remote write and readback verification. Unverified copies never count as completed, and readable source copies remain protected even past retention expiry.|ローカル残件はありません。リモート書き込みと検証の完了待ちです（未検証コピーは完了扱いにならず、元データも保持期限経過後まで保護されます）。'))
  }
  if(st==='failed'){
