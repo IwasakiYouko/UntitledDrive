@@ -2750,8 +2750,8 @@ func TestStorageRevisionCrossVersionUpgradeAndRetry(t *testing.T) {
 			t.Fatalf("schemaMigrations[%d].rev=%d want %d", i, step.rev, i+1)
 		}
 	}
-	if expectedStorageRevision() != 32 {
-		t.Fatalf("expectedStorageRevision=%d want 32", expectedStorageRevision())
+	if expectedStorageRevision() != 33 {
+		t.Fatalf("expectedStorageRevision=%d want 33", expectedStorageRevision())
 	}
 	for i, step := range storageMigrations {
 		if step.rev != int64(i+1) {
