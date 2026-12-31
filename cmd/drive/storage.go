@@ -1620,8 +1620,23 @@ func (d *db) collectGarbageItemLocked(pid, obj string) (stopPool, failed bool) {
 		d.discardRemote(pid, obj)
 		d.rows("delete from pack_entries where pool=$1 and blob=$2", pid, obj)
 	}
-	d.rows(`with cleared as (delete from garbage where pool=$1 and object=$2 returning pool,object)`+
-		retireSkippedExpirySQL+` and exists(select from cleared g where g.pool=e.pool and g.object=e.object)`, pid, obj)
+	// A rebuilt replica cancels this GC item without collecting the transfer.
+	// Retire only skipped bindings for the queue entry actually removed.
+	cancelled := d.rows(`with cleared as (delete from garbage where pool=$1 and object=$2 returning pool,object),
+		retired as (`+retireSkippedExpirySQL+` and exists(select from cleared g where g.pool=e.pool and g.object=e.object))
+		select e.job,e.remote_name from cleared g
+		join replicas r on r.pool=g.pool and r.blob=g.object
+		join migration_expiries e on e.pool=g.pool and e.object=g.object and not e.collected
+		join migration_pending m on m.job=e.job and m.object=e.object and m.skip_reason is not null`, pid, obj)
+	for _, e := range cancelled {
+		// If a worker owns or changed the key, roll back the cancellation too.
+		if d.one(`delete from migration_expiries e where e.pool=$1 and e.object=$2 and e.job=$3
+			and e.remote_name=$4 and not e.collected and exists(select from transfers t
+				where t.pool=e.pool and t.object=e.object and t.remote_name=e.remote_name
+				for update of t skip locked) returning e.job`, pid, obj, e.s("job"), e.s("remote_name")) == nil {
+			conflict()
+		}
+	}
 	d.rows("release savepoint gc_item")
 	return false, false
 }

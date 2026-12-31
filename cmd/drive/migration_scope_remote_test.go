@@ -288,7 +288,7 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 func TestMountedMigrationExpiryRetry(t *testing.T) {
 	_, d := setupSharedDriveFixture(t)
 	const src, dst, owner = "retry-src", "retry-dst", "retry-owner"
-	seedUserSession(d, owner, "user", 64<<20)
+	user := seedUserSession(d, owner, "user", 64<<20)
 	prevProfiles, prevStat := profiles, statPoolFS
 	t.Cleanup(func() { profiles, statPoolFS = prevProfiles, prevStat })
 	p := profile{Driver: "smb", Mount: t.TempDir(), Approved: true}
@@ -303,7 +303,7 @@ func TestMountedMigrationExpiryRetry(t *testing.T) {
 	d.addPool(dst, dst, 1<<20, 1)
 	marker := d.one("update pools set driver='smb',profile='mounted',endpoint_id=$1 where id=$2 returning marker", p.identity(), dst)
 	must(os.WriteFile(p.Mount+"/drive-"+dst, []byte(marker.s("marker")), 0600))
-	for obj, body := range map[string]string{"move": "data", "other": "x"} {
+	seed := func(obj, body string) {
 		d.rows("insert into blobs values($1,$2,$3,$4)", obj, src, len(body), digest(body))
 		d.rows("insert into files(id,owner,name,kind,author) values($1,$2,$1,'file',$2)", obj, owner)
 		d.rows("insert into versions(id,file,blob,author) values($1,$1,$1,$2)", obj, owner)
@@ -311,6 +311,8 @@ func TestMountedMigrationExpiryRetry(t *testing.T) {
 		must(bulk.WriteFile(src+"/"+obj, []byte(body), 0600))
 		must(bulk.WriteFile(dst+"/"+obj, []byte(body), 0600))
 	}
+	seed("move", "data")
+	seed("other", "x")
 	other := d.one("update transfers set status='failed' where pool=$1 and object='other' returning remote_name", dst)
 	d.rows("begin")
 	d.rows("select pg_advisory_xact_lock(915277)")
@@ -392,17 +394,17 @@ func TestMountedMigrationExpiryRetry(t *testing.T) {
 		}
 		return decodeJSON(t, r)
 	}
-	waitFailed := func(selection M) {
+	waitFailed := func(obj string, selection M) {
 		t.Helper()
 		job = post("pools/"+src+"/migrate", M{"selection": selection}, 200).s("id")
 		if j := step(); j.s("status") != "failed" {
 			t.Fatalf("expected failed replica: %v", j)
 		}
-		d.rows("update replicas set keep_until=now() where pool=$1 and blob='other'", dst)
+		d.rows("update replicas set keep_until=now() where pool=$1 and blob=$2", dst, obj)
 		step()
 	}
 	d.rows("update versions set created='2000-01-01' where id='other'")
-	waitFailed(M{"targetId": dst, "kind": "before", "value": "2001-01-01", "timezone": "UTC"})
+	waitFailed("other", M{"targetId": dst, "kind": "before", "value": "2001-01-01", "timezone": "UTC"})
 	skipped := job
 	d.rows("insert into versions(id,file,blob,author,created) values('later','other','other',$1,'2002-01-01')", owner)
 	post("jobs/"+job+"/retry", M{}, 200)
@@ -421,7 +423,7 @@ func TestMountedMigrationExpiryRetry(t *testing.T) {
 	must(bulk.WriteFile(dst+"/other", []byte("x"), 0600))
 	d.rows("insert into replicas(blob,pool,keep_until) values('other',$1,now()+interval '7 days')", dst)
 	prior := require(d.one("update transfers set status='failed' where pool=$1 and object='other' returning remote_name", dst))
-	waitFailed(M{"targetId": dst, "kind": "user", "value": owner})
+	waitFailed("other", M{"targetId": dst, "kind": "user", "value": owner})
 	post("pools/"+dst+"/retry", M{}, 204)
 	if d.one(`select e.job from migration_expiries e join transfers t using(pool,object,remote_name)
 		where e.job=$1 and e.object='other' and not e.collected and t.status='queued' and t.remote_name<>$2`, job, prior.s("remote_name")) == nil {
@@ -441,5 +443,52 @@ func TestMountedMigrationExpiryRetry(t *testing.T) {
 		d.one("select skip_reason from migration_pending where job=$1 and object='other'", skipped).s("skip_reason") != "date_changed" ||
 		d.user(owner).n("used") != 6 || d.one(poolSQL+" where id=$1", dst).n("used") != 5 {
 		t.Fatalf("manual retry changed unrelated state or accounting: %v", j)
+	}
+
+	// A copy can rebuild the skipped replica before its first GC pass.
+	seed("rebuilt", "y")
+	d.rows("update versions set created='2000-01-01' where id='rebuilt'")
+	first := require(d.one("update transfers set status='failed' where pool=$1 and object='rebuilt' returning remote_name", dst))
+	waitFailed("rebuilt", M{"targetId": dst, "kind": "before", "value": "2001-01-01", "timezone": "UTC"})
+	skip := job
+	d.rows("insert into versions(id,file,blob,author) values('newer','rebuilt','rebuilt',$1)", owner)
+	post("jobs/"+job+"/retry", M{}, 200)
+	step()
+	post("jobs/"+job+"/cancel", M{}, 200)
+	if d.one(`select e.job from migration_expiries e join garbage g using(pool,object)
+		where e.job=$1 and e.remote_name=$2 and not e.collected`, skip, first.s("remote_name")) == nil {
+		t.Fatal("expected a pending expiry before the copy")
+	}
+	job = post("pools/"+src+"/replicate", M{"targetId": dst}, 200).s("id")
+	step()
+	d.collectPoolGarbage(dst)
+	if d.one("select job from migration_expiries where job=$1", skip) != nil ||
+		d.one("select object from garbage where pool=$1 and object='rebuilt'", dst) != nil ||
+		d.one(`select from replicas r join transfers t on t.pool=r.pool and t.object=r.blob
+			where r.pool=$1 and r.blob='rebuilt' and r.keep_until is null and t.remote_name=$2 and t.status='failed'`, dst, first.s("remote_name")) == nil ||
+		!d.verifyBlob(dst, "rebuilt", digest("y"), 1) || d.user(owner).n("used") != 8 || d.one(poolSQL+" where id=$1", dst).n("used") != 6 {
+		t.Fatal("cancelled GC left a guard or changed the rebuilt replica or accounting")
+	}
+	post("pools/"+dst+"/retry", M{}, 204)
+	d.rows("begin")
+	d.push()
+	d.rows("commit")
+	rotated := require(d.one("select remote_name from transfers where pool=$1 and object='rebuilt' and status='done'", dst)).s("remote_name")
+	if j := step(); j.s("status") != "done" || j.n("done") != 1 || rotated == first.s("remote_name") {
+		t.Fatalf("rebuilt copy did not finish under a new key: %v", j)
+	}
+	for _, suffix := range []string{"", "/purge"} {
+		if r := callDrive("DELETE", "/api/v1/files/rebuilt"+suffix, user, nil, nil); r.Code != 204 {
+			t.Fatalf("remove rebuilt file: HTTP %d", r.Code)
+		}
+	}
+	step()
+	d.collectPoolGarbage(dst)
+	if _, err := os.Stat(p.Mount + "/" + rotated); !os.IsNotExist(err) || localStagingBlobExists(dst, "rebuilt") ||
+		d.one("select from garbage where pool=$1 and object='rebuilt' union all select from transfers where pool=$1 and object='rebuilt'", dst) != nil ||
+		d.one("select skip_reason from migration_pending where job=$1 and object='rebuilt'", skip).s("skip_reason") != "date_changed" ||
+		d.one("select remote_name from transfers where pool=$1 and object='move' and status='done'", dst).s("remote_name") != stable.s("remote_name") ||
+		d.user(owner).n("used") != 6 || d.one(poolSQL+" where id=$1", dst).n("used") != 5 {
+		t.Fatal("subsequent GC blocked or affected skip history, unrelated transfer or accounting")
 	}
 }
