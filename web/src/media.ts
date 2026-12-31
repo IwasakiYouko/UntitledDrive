@@ -955,7 +955,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
   if(!activeMiniOpen())disposeViewer()
   restoreExitFocus()
  })
- const boundedStep=!publicPath&&!pureInSiteAudio&&all.length>1
+ const boundedStep=!pureInSiteAudio&&all.length>1
  const curListIdx=Math.max(0,all.indexOf(cur))
  const atFirst=boundedStep&&curListIdx<=0
  const atLast=boundedStep&&curListIdx>=all.length-1
