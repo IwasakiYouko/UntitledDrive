@@ -3,8 +3,10 @@ package main
 
 import (
 	_ "embed"
+	"errors"
 	"io"
 	"maps"
+	"os"
 )
 
 //go:embed migrations/transfer_redirect_003.sql
@@ -19,6 +21,28 @@ func (d *db) recordUnissued(pool, obj string) {
 		join upload_routes u on u.object=t.object and u.target=t.pool and u.xmin=t.xmin
 		where t.pool=$1 and t.object=$2 and t.status='queued' and t.attempts=0
 		and p.profile is not null and p.endpoint_id is not null`, pool, obj, id())
+}
+
+// Rotate only outstanding tickets, atomically with allocation of a fresh
+// key. Never backfill consumed/unknown writes or repurpose a held ticket.
+const rotateUnissuedSQL = ` returning t.pool,t.object,t.remote_name)
+	update transfer_unissued x set remote_name=r.remote_name,ticket=replace(gen_random_uuid()::text,'-','')
+	from rotated r where x.pool=r.pool and x.object=r.object and x.next_pool=''`
+
+func (d *db) retryPoolTransfers(pool string) {
+	d.rows(`with rotated as (update transfers t set attempts=0,status='queued',retry_at=now(),
+		remote_name=case when exists(select from upload_routes u where u.object=t.object and u.target=t.pool)
+		then t.remote_name else replace(gen_random_uuid()::text,'-','') end where pool=$1 and status='failed'
+		and not exists(select from live_redirect_claims c where c.object=t.object)
+		and not exists(select from transfer_holds h where h.pool=t.pool and h.object=t.object)`+
+		rotateUnissuedSQL+` and not exists(select from upload_routes where object=r.object and target=r.pool)`, pool)
+}
+
+func (d *db) requeueReplica(pool, obj string) {
+	d.rows(`with rotated as (update transfers t set status='queued',attempts=0,retry_at=now(),
+		remote_name=replace(gen_random_uuid()::text,'-',''),updated=now()
+		where pool=$1 and object=$2 and status<>'held'
+		and not exists(select from transfer_holds where pool=$1 and object=$2)`+rotateUnissuedSQL, pool, obj)
 }
 
 // Use an independent committed transaction, even if the worker later loses
@@ -43,7 +67,8 @@ func consumeUnissued(pool, obj, key, ticket string) {
 // ticket never means absent. A distinct old generation cannot use this tag.
 func (c *request) reviewSnapshot(pool, obj, tag string) (M, string) {
 	h := c.one(`select h.*,t.updated,p.profile,p.driver,b.pool as current_pool,
-		dest.marker as current_marker,dest.endpoint_id as current_endpoint,
+		dest.marker as next_marker,dest.endpoint_id as next_endpoint,
+		cur.marker as current_marker,cur.endpoint_id as current_endpoint,g.eligible as garbage_at,
 		(b.id is null or (b.size=h.size and b.hash=h.hash)) as intact,
 		(exists(select from live_redirect_claims where object=h.object)
 		 or exists(select from upload_routes where object=h.object)
@@ -51,14 +76,16 @@ func (c *request) reviewSnapshot(pool, obj, tag string) (M, string) {
 		 or exists(select from replicas where blob=h.object and pool=h.pool)
 		 or exists(select from pack_entries where blob=h.object and pool=h.pool)
 		 or exists(select from redirect_staging where pool=h.pool and object=h.object)
-		 or exists(select from garbage where pool=h.pool and object=h.object)
+		 or (g.object is not null and (b.id is not null or g.eligible>now()))
 		 or exists(select from transfers x where x.pool=h.pool and x.remote_name=h.remote_name and x.object<>h.object)
 		 or exists(select from jobs j where j.kind in ('migrate','replicate') and j.status not in ('done','cancelled')
 			and (j.source=h.pool or j.target=h.pool))) as busy,
 		exists(select from remote_health where endpoint=h.endpoint and halted) as halted
 		from transfer_holds h join pools p on p.id=h.pool join transfers t
 		on t.pool=h.pool and t.object=h.object and t.remote_name=h.remote_name
-		left join blobs b on b.id=h.object left join pools dest on dest.id=b.pool
+		left join blobs b on b.id=h.object left join pools cur on cur.id=b.pool
+		left join pools dest on dest.id=h.target
+		left join garbage g on g.pool=h.pool and g.object=h.object
 		where h.pool=$1 and h.object=$2 and t.status='held' and p.status='active'
 		and p.marker=h.marker and p.endpoint_id=h.endpoint
 		and p.driver in ('s3','node','sftp','nfs','smb')
@@ -69,9 +96,6 @@ func (c *request) reviewSnapshot(pool, obj, tag string) (M, string) {
 	}
 	if h.b("busy") || h.s("current_pool") == pool {
 		return nil, "referenced"
-	}
-	if h.s("target") != h.s("current_pool") {
-		return nil, "changed"
 	}
 	if h.b("halted") {
 		return nil, "suspended"
@@ -86,11 +110,22 @@ func (c *request) reviewSnapshot(pool, obj, tag string) (M, string) {
 				return nil, "changed"
 			}
 		}
-		if x.s("next_pool") != h.s("target") || x["next_marker"] != h["current_marker"] ||
-			x["next_endpoint"] != h["current_endpoint"] {
+		if x.s("next_pool") != h.s("target") || x["next_marker"] != h["next_marker"] ||
+			x["next_endpoint"] != h["next_endpoint"] || (h.s("target") == "" && h.s("current_pool") != "") {
 			return nil, "changed"
 		}
+		// A later redirect or purge can change the live location. The
+		// ticket binds the original handoff, not the current destination.
 		h["ticket"] = x.s("ticket")
+	} else if h.s("target") != h.s("current_pool") || h["garbage_at"] != nil {
+		return nil, "changed"
+	}
+	if h["garbage_at"] != nil {
+		// Purge also queued the local stage. Never let ordinary GC unlink
+		// a replacement after settlement removes the hold.
+		if _, err := bulk.Lstat(pool + "/" + obj); !errors.Is(err, os.ErrNotExist) {
+			return nil, "referenced"
+		}
 	}
 	return h, ""
 }
@@ -154,6 +189,10 @@ func (c *request) reviewTransfer() M {
 	}
 	if reason != "never_dispatched" || now.s("ticket") == "" {
 		return result("held", reason)
+	}
+	if now["garbage_at"] != nil {
+		require(c.one(`delete from garbage where pool=$1 and object=$2 and eligible<=now()
+			returning object`, pool, obj))
 	}
 	require(c.one(`delete from transfers t using transfer_unissued x
 		where t.pool=$1 and t.object=$2 and t.status='held' and t.remote_name=$3

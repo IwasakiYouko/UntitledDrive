@@ -457,7 +457,7 @@ func TestHeldTransferReview(t *testing.T) {
 		}
 		return "404", 22
 	}
-	prepare := func(obj string, dispatched bool) M {
+	prepare := func(obj, target string, dispatched bool) M {
 		t.Helper()
 		d.rows("begin")
 		d.rows("insert into blobs values($1,$2,$3,$4)", obj, pid, n, digest(body))
@@ -492,11 +492,11 @@ func TestHeldTransferReview(t *testing.T) {
 			return M{"poolId": pid, "objectId": obj, "transferTag": transferTag(pid, obj, key, tr.s("updated"))}
 		}
 		req := ref("failed")
-		req["targetId"] = "default"
+		req["targetId"] = target
 		post(super, "redirect", req, 200)
 		return ref("held")
 	}
-	ref := prepare("review-unissued", false)
+	ref := prepare("review-unissued", "default", false)
 	review := func(status, why string) {
 		t.Helper()
 		r := post(super, "review", ref, 200)
@@ -541,7 +541,56 @@ func TestHeldTransferReview(t *testing.T) {
 		!d.verifyBlob("default", ref.s("objectId"), digest(body), n) {
 		t.Fatal("incorrect settlement, replay, version, billing or destination")
 	}
-	ref = prepare("review-dispatched", true)
+	const mid = "review-middle"
+	middle := p
+	middle.URL += "/middle"
+	profiles[mid] = middle
+	d.addPool(mid, mid, 1<<20, 1)
+	d.rows("update pools set driver='s3',profile=id,endpoint_id=$1 where id=$2", middle.identity(), mid)
+	midMarker := d.one("select marker from pools where id=$1", mid).s("marker")
+	middleRef := func(obj string) M {
+		tr := require(d.one("select * from transfers where pool=$1 and object=$2", mid, obj))
+		return M{"poolId": mid, "objectId": obj, "transferTag": transferTag(mid, obj, tr.s("remote_name"), tr.s("updated"))}
+	}
+	const chain = "review-chain"
+	ref = prepare(chain, mid, false)
+	d.rows("update transfers set status='failed',attempts=3 where pool=$1 and object=$2", mid, chain)
+	req := middleRef(chain)
+	req["targetId"] = "default"
+	post(super, "redirect", req, 200)
+	mode = "missing"
+	review("released", "never_dispatched")
+	if !d.verifyBlob("default", chain, digest(body), n) || d.user(owner).n("used") != 2*n ||
+		d.one("select count(*) n from versions where blob=$1", chain).n("n") != 1 ||
+		d.one("select from transfer_holds where pool=$1 and object=$2", mid, chain) == nil {
+		t.Fatal("review crossed redirect generations")
+	}
+
+	const purged = "review-purged"
+	ref = prepare(purged, mid, false)
+	d.rows("delete from files where id=$1", purged)
+	d.rows("delete from blobs where id=$1", purged)
+	mode = "missing"
+	review("held", "referenced")
+	d.rows("update garbage set eligible=now() where object=$1", purged)
+	d.releaseStage(purged)
+	review("released", "never_dispatched")
+	if d.one("select from garbage where pool=$1 and object=$2", pid, purged) != nil {
+		t.Fatal("purged stage still blocks retirement")
+	}
+	ref = middleRef(purged)
+	originalExec := remoteExec
+	remoteExec = func(got profile, op, name string, src *os.File, dst io.Writer) (string, int) {
+		if got != middle || op != "GET" || name != "drive-"+mid {
+			t.Fatal("unexpected purge review I/O")
+		}
+		_, _ = io.WriteString(dst, midMarker)
+		return "200", 0
+	}
+	review("released", "never_dispatched")
+	remoteExec = originalExec
+	settled := d.one("select count(*) n from transfer_settlements").n("n")
+	ref = prepare("review-dispatched", "default", true)
 	review("held", "unconfirmed")
 	review("held", "unconfirmed")
 	mode = "timeout"
@@ -551,7 +600,44 @@ func TestHeldTransferReview(t *testing.T) {
 	mode = "hidden"
 	review("held", "suspended")
 	if d.poolRetireCheck(pid).b("ready") || d.one(poolSQL+" where id=$1", pid).n("used") != n ||
-		d.one("select count(*) n from transfer_settlements").n("n") != 1 {
+		d.one("select count(*) n from transfer_settlements").n("n") != settled {
 		t.Fatal("ambiguous response released an attempted write")
+	}
+}
+
+func TestTransferKeyRotation(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	const pool, obj = "rotate-source", "rotate-blob"
+	d.addPool(pool, pool, 1<<20, 1)
+	d.rows("update pools set driver='s3',profile=id,endpoint_id=$1 where id=$2", digest(pool), pool)
+	d.rows("begin")
+	d.rows("insert into blobs values($1,$2,1,$3)", obj, pool, digest("x"))
+	d.recordUploadRoute(pool, obj, obj)
+	d.rows("commit")
+	proof := func() M {
+		return require(d.one(`select x.ticket,x.remote_name from transfer_unissued x
+			join transfers t using(pool,object,remote_name) where x.pool=$1 and x.object=$2`, pool, obj))
+	}
+	first := proof()
+	d.rows("update transfers set status='failed' where pool=$1", pool)
+	d.retryPoolTransfers(pool)
+	if cur := proof(); cur.s("ticket") != first.s("ticket") || cur.s("remote_name") != first.s("remote_name") {
+		t.Fatal("ordinary retry changed its binding")
+	}
+	d.rows("delete from upload_routes where object=$1", obj)
+	d.rows("update transfers set status='failed' where pool=$1", pool)
+	d.retryPoolTransfers(pool)
+	second := proof()
+	d.requeueReplica(pool, obj)
+	third := proof()
+	for _, k := range []string{"ticket", "remote_name"} {
+		if first.s(k) == second.s(k) || second.s(k) == third.s(k) {
+			t.Fatalf("stale %s after rotation", k)
+		}
+	}
+	consumeUnissued(pool, obj, third.s("remote_name"), third.s("ticket"))
+	d.requeueReplica(pool, obj)
+	if d.one("select from transfer_unissued where object=$1", obj) != nil {
+		t.Fatal("rotation recreated proof for an unknown write")
 	}
 }

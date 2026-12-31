@@ -134,10 +134,7 @@ func (c *request) pools(p []string) any {
 				prof.resume(m.b("confirm"))
 				c.probePool(key)
 			}
-			c.rows(`update transfers t set attempts=0,status='queued',retry_at=now(),
-				remote_name=case when exists(select from upload_routes u where u.object=t.object and u.target=t.pool)
-				then t.remote_name else replace(gen_random_uuid()::text,'-','') end where pool=$1 and status='failed'
-				and not exists(select from live_redirect_claims c where c.object=t.object)`, key)
+			c.retryPoolTransfers(key)
 			return nil
 		case "probe":
 			writeProbe := c.probePool(key)
@@ -1168,7 +1165,7 @@ func (d *db) runJob() {
 		d.rows("delete from upload_routes where object=$1", blob)
 		d.rows("update blobs set pool=$2 where id=$1", blob, dest)
 		if hasReplica && !verifiedOnDest {
-			d.rows("update transfers set status='queued',attempts=0,retry_at=now(),remote_name=replace(gen_random_uuid()::text,'-',''),updated=now() where pool=$1 and object=$2", dest, blob)
+			d.requeueReplica(dest, blob)
 		}
 	} else {
 		d.rows("insert into replicas(blob,pool) values($1,$2) on conflict(blob,pool) do nothing", blob, dest)
