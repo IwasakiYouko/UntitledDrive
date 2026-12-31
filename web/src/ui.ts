@@ -263,6 +263,16 @@ const errors:Data={
  server:'服务器错误|Server error|サーバーエラー'
 }
 export const connectionErrorLabel='无法连接服务器，请稍后重试|Cannot reach server. Try again.|サーバーに接続できません'
+export function pageRequestError(e:ApiError,localize:(s:string)=>string){
+ const label=Object.hasOwn(errors,e.code)?errors[e.code]
+  :e.code==='maintenance'?'系统维护中|Scheduled maintenance|システムメンテナンス中'
+  :e.status===501?'此服务尚未启用|Service unavailable|このサービスは無効です'
+  :e.status===503?'服务暂时不可用|Service temporarily unavailable|サービスを一時的に利用できません'
+  :e.status>=500?errors.server:'页面读取失败，请稍后重试|Could not load the page. Try again later.|ページを読み込めませんでした。しばらくしてから再試行してください。'
+ const requestId=e.data.requestId??e.data.request_id
+ const suffix=typeof requestId==='string'&&requestId?` (${localize('错误编号|Error ID|エラーID')}: ${requestId})`:''
+ return localize(label)+suffix
+}
 export function message(e:unknown){
  const reqSuffix=(e instanceof ApiError&&e.status>=500&&typeof e.data?.requestId==='string'&&e.data.requestId)?` (${t('错误编号|Error ID|エラーID')}: ${e.data.requestId})`:''
  if(e instanceof ApiError&&e.code==='locked'){

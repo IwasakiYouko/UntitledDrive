@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import {h, lang, pref, state, t, img, field, input, div, row, card, title, btn, hint, modal, closeText, connectionErrorLabel, confirmAssetAction, isUncertainResponse, toast, fail, message, refresh, brand, link, date, pages, defaultBrandLogo, defaultFavicon, safeAssetURL, siteLogoSrc, syncBrandIcons, normalizeLangCode, siteText, colors, type PageLang, type Child} from './ui'
-import {api, response, type Data} from './api'
+import {h, lang, pref, state, t, img, field, input, div, row, card, title, btn, hint, modal, closeText, connectionErrorLabel, pageRequestError, confirmAssetAction, isUncertainResponse, toast, fail, message, refresh, brand, link, date, pages, defaultBrandLogo, defaultFavicon, safeAssetURL, siteLogoSrc, syncBrandIcons, normalizeLangCode, siteText, colors, type PageLang, type Child} from './ui'
+import {api, response, ApiError, type Data} from './api'
 import {frontendRuntimeNotices, mitLicenseText} from './notices'
 import {agpl3LicenseText} from './license-agpl3'
 
@@ -241,7 +241,7 @@ function formatLocalTime(raw:unknown,readLang:PageLang):string{
  if(Number.isNaN(d.getTime()))return String(raw)
  return d.toLocaleString(readLang==='zh'?'zh-CN':readLang,{dateStyle:'medium',timeStyle:'short'})
 }
-export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opts?:{isPreview?:boolean;unavailable?:boolean;historical?:boolean;onRetry?:()=>void;retrying?:boolean;retryError?:string|TypeError}):{el:HTMLElement;ignoredCount:number}{
+export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opts?:{isPreview?:boolean;unavailable?:boolean;historical?:boolean;onRetry?:()=>void;retrying?:boolean;retryError?:string|TypeError|ApiError}):{el:HTMLElement;ignoredCount:number}{
  const L=(s:string)=>pickLang(readLang,s)
  const container=div()
  container.lang=toHtmlLang(readLang)
@@ -256,7 +256,8 @@ export function renderPublicSitePage(slug:string,data:Data,readLang:PageLang,opt
  if(opts?.unavailable){
   const noticeMsg=h('p','wrap',L('站点信息暂时无法读取，当前显示程序内置的通用说明。|Site details are temporarily unavailable; showing built-in generic notices.|サイト情報を一時的に読み込めないため、組み込みの一般的な案内を表示しています。'))
   noticeMsg.role='status'
-  const detail=opts.retryError instanceof TypeError?L(connectionErrorLabel):opts.retryError
+  const detail=opts.retryError instanceof ApiError?pageRequestError(opts.retryError,L)
+   :opts.retryError instanceof TypeError?L(connectionErrorLabel):opts.retryError
   const errNote=detail?h('p','error wrap',detail):null
   if(errNote){
    errNote.role='alert'

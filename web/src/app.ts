@@ -785,7 +785,7 @@ export function mount(root:HTMLElement){
  let readLang:PageLang=pendingPageReadLang&&pendingPageReadLang.page===page?pendingPageReadLang.lang:normalizeLangCode(lang())
  if(pendingPageReadLang&&pendingPageReadLang.page===page)userPickedReadLang=true
  pendingPageReadLang=null
- let pageData:Data|null=null,unavailable=false,retrying=false,retryErr:string|TypeError=''
+ let pageData:Data|null=null,unavailable=false,retrying=false,retryErr:string|TypeError|ApiError=''
  let pagesMod:typeof import('./pages')|null=null
  let chunkErr:unknown=null
  let lastChunkAlertMsg=''
@@ -897,11 +897,12 @@ export function mount(root:HTMLElement){
    retryError:retryErr
   })
   if(retryErr){
-   const alertMsg=typeof retryErr==='string'?retryErr:message(retryErr)
+   const alert=rendered.el.querySelector('[role="alert"]')
+   const alertMsg=alert?.textContent||''
    if(announceRetryErr&&alertMsg!==lastApiAlertMsg){
     lastApiAlertMsg=alertMsg
    }else{
-    rendered.el.querySelectorAll('[role="alert"]').forEach(el=>el.removeAttribute('role'))
+    alert?.removeAttribute('role')
    }
   }
   contentSlot.replaceChildren(rendered.el)
@@ -1034,7 +1035,7 @@ export function mount(root:HTMLElement){
    }catch(e){
     if(signal.aborted||ctrl.signal.aborted||mySeq!==loadSeq||!text.isConnected||(e instanceof DOMException&&e.name==='AbortError'))return
     retrying=false
-    retryErr=fromRetry?(legalDoc&&e instanceof TypeError?e:message(e)):''
+    retryErr=fromRetry?(legalDoc&&(e instanceof ApiError||e instanceof TypeError)?e:message(e)):''
     pageData={slug:page,published:false,operatorConfigured:false};unavailable=true
     renderLoaded(true,true)
     if(fromRetry&&canFocusIn(text)){
