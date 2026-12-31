@@ -1777,11 +1777,11 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
      orderSelect.onchange=()=>setPlayOrder(orderSelect.value as AudioPlayOrder)
      async function fetchMoreTracks(interactive:boolean):Promise<{added:number;hasMore:boolean;failed:boolean}>{
       if(mediaCleaned||!playlist||!hasMoreTracks())return {added:0,hasMore:false,failed:false}
-      const leftMixedViewer=()=>boundedStep&&(stepping||(!d.open&&!activeMiniOpen()))
-      if(leftMixedViewer())return {added:0,hasMore:false,failed:true}
+      const leftAudioViewer=()=>stepping||(!d.open&&!activeMiniOpen())
+      if(leftAudioViewer())return {added:0,hasMore:false,failed:true}
       if(moreTracksPromise){
        const existing=await moreTracksPromise
-       if(interactive&&existing.failed&&!mediaCleaned&&!leftMixedViewer()&&playlistErr){
+       if(interactive&&existing.failed&&!mediaCleaned&&!leftAudioViewer()&&playlistErr){
         toast(t('无法加载后续目录曲目：|Could not load more folder tracks: |以降のフォルダ曲を読み込めませんでした：')+playlistErr,true)
        }
        return existing
@@ -1794,7 +1794,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
        try{
         const res=await playlist.loadNext(playlistCtrl.signal)
         if(mediaCleaned||playlistCtrl.signal.aborted)return {added:0,hasMore:false,failed:false}
-        if(leftMixedViewer()||!res.accept())return {added:0,hasMore:false,failed:true}
+        if(leftAudioViewer()||!res.accept())return {added:0,hasMore:false,failed:true}
         if(!res.hasMore)playlistExhausted=true
         const songIds=new Set(songs.map(y=>y.id))
         const allIds=new Set(all.map(y=>y.id))
@@ -1833,7 +1833,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
         return {added:addedIndices.length,hasMore:hasMoreTracks(),failed:false}
        }catch(e){
         if(mediaCleaned||playlistCtrl.signal.aborted)return {added:0,hasMore:false,failed:false}
-        if(leftMixedViewer())return {added:0,hasMore:false,failed:true}
+        if(leftAudioViewer())return {added:0,hasMore:false,failed:true}
         if(e instanceof DOMException&&e.name==='AbortError')return {added:0,hasMore:false,failed:false}
         if(e instanceof ApiError&&(e.status===401||e.status===403||e.status===404||e.status===410)){
          playlistExhausted=true
@@ -1849,7 +1849,7 @@ export function preview(x:Entry,all:Entry[],publicPath='',previewOnly=false,onAu
         settled=true
         moreTracksPromise=null
         loadingMoreTracks=false
-        if(!mediaCleaned&&!leftMixedViewer())syncQueueUI?.()
+        if(!mediaCleaned&&!leftAudioViewer())syncQueueUI?.()
        }
       })()
       if(!settled)moreTracksPromise=task
