@@ -5386,7 +5386,7 @@ export function publicView(token:string,signal?:AbortSignal){
   stHeading.tabIndex=-1
   const stBox=h('div','blank stack pubStateBox',visual,stHeading,hint(detailText))
   stBox.setAttribute('role','status')
-  box.replaceChildren(stBox)
+  box.replaceChildren(stBox,hint(publicPrivacyNotice))
   if(focusHeading&&canFocusBox())stHeading.focus({preventScroll:true})
  }
  const browse=async(req:PublicBrowseReq):Promise<void>=>{
