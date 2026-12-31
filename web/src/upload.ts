@@ -1856,7 +1856,69 @@ function ensureTasksHost(){
  syncQueueToggle(false)
  syncQueueSummary()
 }
-export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,targetLabel=''){
+type DroppedFile={file:File;relativePath:string}
+export async function enqueueDroppedEntries(parent:string,entries:(FileSystemEntry|File)[],targetLabel:string,canRead:()=>boolean,blocked:()=>boolean){
+ const batch:DroppedFile[]=[]
+ let skippedEmpty=false
+ const epoch=queueEpoch
+ const valid=()=>epoch===queueEpoch&&canRead()
+ async function collect(entry:FileSystemEntry,prefix:string):Promise<void>{
+  if(!entry.name||entry.name.includes('/'))throw Error()
+  if(entry.isFile){
+   const file=await new Promise<File>((resolve,reject)=>(entry as FileSystemFileEntry).file(resolve,reject))
+   batch.push({file,relativePath:prefix+file.name})
+   return
+  }
+  if(!entry.isDirectory)throw Error()
+  const reader=(entry as FileSystemDirectoryEntry).createReader()
+  let empty=true
+  // The reader is a cursor. Only an empty page ends this directory.
+  while(valid()){
+   const page=await new Promise<FileSystemEntry[]>((resolve,reject)=>reader.readEntries(resolve,reject))
+   if(!page.length){
+    if(empty)skippedEmpty=true
+    return
+   }
+   empty=false
+   for(const child of page){
+    if(!valid())return
+    await collect(child,prefix+entry.name+'/')
+   }
+  }
+ }
+ const hasFolders=entries.some(x=>'isDirectory' in x&&x.isDirectory)
+ if(hasFolders)toast(t('正在读取拖入的文件夹…|Reading dropped folders…|ドロップしたフォルダを読み込んでいます…'))
+ try{
+  for(const entry of entries){
+   if(!valid())return
+   if('isDirectory' in entry){
+    await collect(entry,'')
+   }else{
+    // Reject unreadable placeholders before queueing any item. Read at most one byte.
+    const probe=await (entry.size===0?entry:entry.slice(0,1)).arrayBuffer()
+    if(probe.byteLength!==Math.min(entry.size,1))throw Error()
+    batch.push({file:entry,relativePath:entry.webkitRelativePath||entry.name})
+   }
+  }
+ }catch{
+  if(valid())toast(t('部分项目无法读取，本次未上传。请检查文件和文件夹后重新拖入。|Some items could not be read. Nothing was uploaded. Check the files and folders and drop them again.|一部の項目を読み取れなかったため、アップロードを中止しました。内容を確認してもう一度ドロップしてください。'),true)
+  return
+ }
+ if(!valid())return
+ // Recheck the live destination once per drop, not once per file in a large directory.
+ if(blocked()){
+  toast(t('目标文件夹或权限已变化，本次未上传。请确认位置后重新拖入。|The destination or permissions changed. Nothing was uploaded. Check the folder and drop the items again.|保存先または権限が変更されたため、アップロードを中止しました。保存先を確認してもう一度ドロップしてください。'),true)
+  return
+ }
+ if(!batch.length){
+  toast(t('没有可上传的文件。空文件夹不会自动创建。|No files to upload. Empty folders are not created automatically.|アップロードできるファイルがありません。空のフォルダは自動作成されません。'),true)
+  return
+ }
+ const n=batch.length
+ if(hasFolders)toast(t(`正在准备 ${n} 个文件…|Preparing ${n} files…|${n} 件のファイルを準備しています…`)+(skippedEmpty?t(' 已跳过空文件夹。| Empty folders skipped.|空のフォルダはスキップしました。'):''),skippedEmpty)
+ enqueue(parent,batch,'',true,targetLabel,skippedEmpty)
+}
+export function enqueue(parent:string,batch:(File|DroppedFile)[],resumeId='',resumeTus=true,targetLabel='',skippedEmpty=false){
  if(!batch.length||!state.user)return
  if(resumeId){
   if(pendingCancels.has(resumeId)){
@@ -1912,10 +1974,10 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    return null
   }
  }
- async function resolve(file:File,fromBatch:boolean){
+ async function resolve(subDirs:string[],fromBatch:boolean){
   let current=parent
   const relParts:string[]=[]
-  for(const name of file.webkitRelativePath.split('/').slice(0,-1)){
+  for(const name of subDirs){
    relParts.push(name)
    const relDirPath=relParts.join('/')
    const key=current+'/'+name
@@ -1941,6 +2003,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     }))
    }
    current=(await dirs.get(key))!.id
+   if(epoch!==queueEpoch||state.user!==owner)throw new DOMException('','AbortError')
   }
   return current
  }
@@ -1951,10 +2014,12 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
  }
  const rootDestLabel=resolveTaskDestination(parent,targetLabel)
  const rootDestUpdaters:Array<(nextRoot:string)=>void>=[]
- const queue:BatchQueueItem[]=batch.map((file,batchIdx)=>{
+ const queue:BatchQueueItem[]=batch.map((source,batchIdx)=>{
   const taskNo=++taskSeq
-  const baseName=file.webkitRelativePath||file.name
-  const relSubDirs=file.webkitRelativePath?file.webkitRelativePath.split('/').slice(0,-1).filter(Boolean):[]
+  const file='file' in source?source.file:source
+  const relativePath='file' in source?source.relativePath:source.webkitRelativePath
+  const baseName=relativePath||file.name
+  const relSubDirs=relativePath?relativePath.split('/').slice(0,-1):[]
   const line=div()
   line.classList.add('taskItem')
   line.tabIndex=-1
@@ -2247,7 +2312,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    activeTasks.delete(ctl)
    removeTaskItem(line)
   }
-  const dirPrefix=file.webkitRelativePath.includes('/')?file.webkitRelativePath.slice(0,file.webkitRelativePath.lastIndexOf('/')+1):''
+  const dirPrefix=relSubDirs.length?relSubDirs.join('/')+'/':''
   const completeTaskUI=(info:{
    fileId:string
    fileName:string
@@ -3389,9 +3454,8 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     setTaskRowState(line,'paused')
     replaceOps(resumeBtn,makeCancelBtn())
    })
-   const segs=file.webkitRelativePath?file.webkitRelativePath.split('/').slice(0,-1):[]
    let invalidNameErr=''
-   for(const seg of segs){
+   for(const seg of relSubDirs){
     const segErr=validateEntryName(seg,{preserveWhitespace:true})
     if(segErr){
      const l=lang()
@@ -3427,7 +3491,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    let directSent=false
    let sessionRequested=false
    try{
-    const parentId=await resolve(file,fromBatch)
+    const parentId=await resolve(relSubDirs,fromBatch)
     if(!alive(seq))return
     targetParentId=parentId
     if(fromBatch&&!conflict&&!session&&!resumeId&&batchConflictPolicy){
@@ -3952,7 +4016,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
    if(batchInterrupted||epoch!==queueEpoch||state.user!==owner)break
    await item.run({fromBatch:true})
   }
-  if(batch.length<=1||batchInterrupted||epoch!==queueEpoch||state.user!==owner)return
+  if((batch.length<=1&&!skippedEmpty)||batchInterrupted||epoch!==queueEpoch||state.user!==owner)return
   let doneCnt=0,renamedCnt=0,conflictCopyCnt=0,overwrittenCnt=0,nameUnconfirmedCnt=0,skippedCnt=0,uncertainCnt=0,errCnt=0,pausedCnt=0,waitingCnt=0,cancelPendingCnt=0,cancelledCnt=0,cancellingCnt=0,activeCnt=0
   for(const item of queue){
    const out=item.getOutcome()
@@ -3991,6 +4055,7 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
     else if(l==='ja')parts.push(detail?`保存確認 ${doneCnt} 件（うち${detail}）`:`保存確認 ${doneCnt} 件`)
     else parts.push(detail?`已确认成功 ${doneCnt} 项（其中${detail}）`:`已确认成功 ${doneCnt} 项`)
    }
+   if(skippedEmpty)parts.push(t('已跳过空文件夹|Empty folders skipped|空のフォルダはスキップしました'))
    if(skippedCnt>0){
     parts.push(l==='en'?`${skippedCnt} skipped`:l==='ja'?`スキップ ${skippedCnt} 件`:`已跳过 ${skippedCnt} 项`)
    }
@@ -4023,14 +4088,14 @@ export function enqueue(parent:string,batch:File[],resumeId='',resumeTus=true,ta
   if(uncertainCnt>0||errCnt>0||cancelPendingCnt>0){
    const head=l==='en'?'Batch upload finished: ':l==='ja'?'一括アップロード結果：':'本批上传结束：'
    toast(head+buildParts().join(l==='en'?', ':l==='ja'?'、':'，')+(l==='en'?'.':'。'),true)
-  }else if(doneCnt===batch.length&&skippedCnt===0&&waitingCnt===0&&pausedCnt===0&&cancelledCnt===0&&cancellingCnt===0&&activeCnt===0){
+  }else if(!skippedEmpty&&doneCnt===batch.length&&skippedCnt===0&&waitingCnt===0&&pausedCnt===0&&cancelledCnt===0&&cancellingCnt===0&&activeCnt===0){
    const detail=buildDoneDetail()
    toast(l==='en'
     ?(detail?`Batch upload complete: ${doneCnt} item(s) confirmed saved (${detail}).`:`Batch upload complete: ${doneCnt} item(s) confirmed saved.`)
     :l==='ja'
      ?(detail?`一括アップロード完了：${doneCnt} 件の保存を確認しました（うち${detail}）。`:`一括アップロード完了：${doneCnt} 件の保存を確認しました。`)
      :(detail?`本批上传已完成，已确认保存 ${doneCnt} 项（其中${detail}）。`:`本批上传已完成，已确认保存 ${doneCnt} 项。`))
-  }else if(activeCnt===0&&doneCnt===0&&skippedCnt===batch.length){
+  }else if(!skippedEmpty&&activeCnt===0&&doneCnt===0&&skippedCnt===batch.length){
    toast(l==='en'
     ?`Batch upload finished: skipped all ${skippedCnt} item(s) (same-name items already exist; nothing uploaded).`
     :l==='ja'

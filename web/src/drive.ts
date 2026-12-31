@@ -193,16 +193,71 @@ const pickFiles=(
   }
  })
 }
-const enqueueFiles=(parent:string,batch:File[],targetLabel='',opts?:{signal?:AbortSignal;blocked?:()=>boolean})=>{
- if(!batch.length)return
- const expectedUid=state.user?.id||''
+type UploadTargetGuard={signal:AbortSignal;blocked:()=>boolean}
+type DropBatch=File[]|{entries:(FileSystemEntry|File)[]}
+const enqueueDrop=(parent:string,data:DataTransfer|null,targetLabel:string,opts:UploadTargetGuard)=>{
+ if(!data||opts.signal.aborted)return
+ // Capture one source per item during drop. A dragged image can have a File but no entry.
+ const items=Array.from(data.items||[]).filter(item=>item.kind==='file')
+ const files=Array.from(data.files)
+ const entries:(FileSystemEntry|File)[]=[]
+ const uncertain:string[]=[]
+ try{
+  if(items.length&&files.length>items.length)throw Error()
+  for(const [i,item] of items.entries()){
+   let entry:FileSystemEntry|null=null
+   try{entry=item.webkitGetAsEntry?.()??null}catch{/* Try the actual File below. */}
+   if(entry){entries.push(entry);continue}
+   const file=item.getAsFile?.()??(items.length===files.length?files[i]:null)
+   if(!file)throw Error()
+   if(file.size===0)uncertain.push(file.name)
+   entries.push(file)
+  }
+ }catch{
+  toast(t('无法读取拖入的项目，本次未上传。请重新选择文件或文件夹。|Could not read the dropped items. Nothing was uploaded. Select the files or folders again.|ドロップした項目を読み取れませんでした。アップロードせずに中止しました。ファイルまたはフォルダを選び直してください。'),true)
+  return
+ }
+ const unsupported='此浏览器无法识别拖入的文件夹。若包含文件夹，请改用“上传文件夹”。|This browser cannot identify dropped folders. If you included a folder, use Upload folder instead.|このブラウザではドロップしたフォルダを識別できません。フォルダを含む場合は「フォルダをアップロード」を使ってください。'
+ if(!entries.length){
+  if(!files.length){
+   if(Array.from(data.types).includes('Files'))toast(t(unsupported),true)
+   return
+  }
+  for(const file of files)entries.push(file)
+ }
+ const batch:DropBatch=entries.length===files.length&&entries.every(x=>'isFile' in x&&x.isFile)?files:{entries}
+ if(!items.length||uncertain.length){
+  const owner=state.user
+  const d=modal('确认拖入的文件|Confirm dropped files|ドロップしたファイルの確認',
+   uncertain.length?div(hint('无法确认以下项目是空文件还是文件夹。仅当它们都是空文件时继续，否则请取消并改用“上传文件夹”。|These items may be empty files or folders. Continue only if they are all empty files. Otherwise cancel and use Upload folder.|次の項目が空のファイルかフォルダかを確認できません。すべて空のファイルの場合のみ続行してください。それ以外はキャンセルし、「フォルダをアップロード」を使ってください。'),h('p','wrap',uncertain.join('、'))):hint(unsupported),
+   row(btn('取消|Cancel|キャンセル',()=>d.close(),'outline'),btn('确认并继续|Confirm and continue|確認して続行',()=>{
+    if(!d.open)return
+    d.close()
+    if(owner===state.user&&!opts.signal.aborted)enqueueFiles(parent,batch,targetLabel,opts,true)
+   },'primary')))
+  const close=()=>d.close()
+  opts.signal.addEventListener('abort',close,{once:true})
+  d.addEventListener('close',()=>opts.signal.removeEventListener('abort',close),{once:true})
+  return
+ }
+ enqueueFiles(parent,batch,targetLabel,opts,true)
+}
+const enqueueFiles=(parent:string,batch:DropBatch,targetLabel:string,opts:UploadTargetGuard,fromDrop=false)=>{
+ const owner=state.user
+ if(!owner||(Array.isArray(batch)&&!batch.length))return
+ const expectedUid=owner.id
  const seq=++uploadModuleSeq
- const canEnqueue=()=>!opts?.signal?.aborted&&!opts?.blocked?.()&&(!expectedUid||state.user?.id===expectedUid)
- const canShowErr=()=>seq===uploadModuleSeq&&canEnqueue()
+ const canRead=()=>!opts.signal.aborted&&state.user===owner&&owner.id===expectedUid
+ const canShowErr=()=>seq===uploadModuleSeq&&canRead()&&(fromDrop||!opts.blocked())
  document.querySelectorAll('.chunkUpdateToast').forEach(el=>el.remove())
  void lazyChunk(()=>import('./upload')).then(m=>{
-  if(!canEnqueue())return
-  m.enqueue(parent,batch,'',true,targetLabel)
+  if(!canRead())return
+  if(opts.blocked()){
+   if(fromDrop)toast(t('无法确认原目标文件夹仍可上传，本次未上传。请确认位置和权限后重新拖入。|Could not confirm upload access to the original folder. Nothing was uploaded. Check the destination and permissions, then drop the items again.|元のフォルダにアップロードできるか確認できなかったため中止しました。保存先と権限を確認し、もう一度ドロップしてください。'),true)
+   return
+  }
+  if(Array.isArray(batch))m.enqueue(parent,batch,'',true,targetLabel)
+  else return m.enqueueDroppedEntries(parent,batch.entries,targetLabel,canRead,opts.blocked)
  }).catch(e=>{
   if(!canShowErr())return
   if(isChunkLoadError(e)){
@@ -5853,13 +5908,14 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
      confirmDragMove(liveDragged,liveTarget,dragSnap.openerId)
      return
     }
-    enqueueFiles(liveTarget.id,Array.from(e.dataTransfer?.files||[]),folderDropTargetLabel(liveTarget),{
+    const {id:targetId,parentId,ownerId,shareRootId,shareId,permission}=liveTarget
+    enqueueDrop(targetId,e.dataTransfer,folderDropTargetLabel(liveTarget),{
      signal,
      blocked:()=>{
-      if(isReadOnlyDir())return true
-      const pool=filterExtra.length?[...items,...filterExtra]:items
-      const cur=pool.find(y=>y.id===liveTarget.id)
-      return !cur||cur.kind!=='folder'||cur.permission==='read'
+      if(isViewStale()||isReadOnlyDir()||skewUnreliable)return true
+      const cur=items.find(y=>y.id===targetId)||filterExtra.find(y=>y.id===targetId)
+      return !cur||cur.kind!=='folder'||cur.permission!==permission||cur.parentId!==parentId||cur.ownerId!==ownerId||
+       cur.shareRootId!==shareRootId||cur.shareId!==shareId
      }
     })
    }
@@ -8335,7 +8391,17 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   e.preventDefault();area.classList.remove('drop');setDropRow(null)
   if(e.dataTransfer?.getData('application/x-drive-ids')){activeDrag=null;return}
   if(isReadOnlyDir()){toast(t(readOnlyDirText),true);return}
-  enqueueFiles(parent,Array.from(e.dataTransfer?.files||[]),currentUploadTargetLabel(),{signal,blocked:isReadOnlyDir})
+  let target=currentFolder
+  enqueueDrop(parent,e.dataTransfer,currentUploadTargetLabel(),{signal,blocked:()=>{
+   if(isViewStale()||activeParent!==parent||isReadOnlyDir())return true
+   if(!parent)return !!currentFolder
+   const cur=currentFolder
+   if(!cur||cur.id!==parent||!cur.ownerId||!['owner','write'].includes(cur.permission))return true
+   // The first listing may have arrived while the upload module was loading.
+   target??=cur
+   return cur.id!==target.id||cur.ownerId!==target.ownerId||cur.permission!==target.permission||
+    cur.shareRootId!==target.shareRootId||cur.shareId!==target.shareId
+  }})
  }
  window.addEventListener('paste',e=>{
   if(!e.clipboardData?.files.length||document.querySelector('dialog'))return
