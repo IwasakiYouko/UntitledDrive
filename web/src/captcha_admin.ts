@@ -153,7 +153,8 @@ export async function verification(routes:Data={},signal?:AbortSignal){
   row(
    h('strong','',t(captchaProviderNames.local)),
    h('span','stateTag poolTag','✓ '+t('内置可用（S2 / S1）|Built-in ready (S2 / S1)|内蔵利用可能（S2 / S1）')),
-   h('small','muted wrap',t('无需外网或密钥，全新安装默认兜底渠道。|No external network or keys required; default fallback on fresh installs.|外部通信・鍵不要。新規インストール時の既定チャネルです。'))
+   h('small','muted wrap',t('无需外网或密钥，全新安装默认兜底渠道。|No external network or keys required; default fallback on fresh installs.|外部通信・鍵不要。新規インストール時の既定チャネルです。')),
+   h('small','muted wrap',t('出现图形验证码时，用户可选择「计算验证」，由设备完成计算，无需辨认图片中的字符。|When an image challenge appears, users can select “Use automatic check” to let their device do the calculation. They don’t need to read the characters in the image.|画像認証が表示されたら、利用者は「自動認証」を選べます。端末が計算するため、画像の文字を読み取る必要はありません。'))
   ),
   checksHost
  )
