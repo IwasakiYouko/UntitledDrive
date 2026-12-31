@@ -1830,6 +1830,8 @@ interface SubtitleTrackItem{
 }
 
 export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:HTMLElement,tools:HTMLElement,src:(s:string)=>string,isPublic:boolean,onAuthLost?:()=>void,opts?:MediaControlOptions){
+ const publicPreviewOnly=isPublic&&opts?.previewOnly
+ if(publicPreviewOnly)player.setAttribute('controlslist','nodownload')
  const nativeHLS=kind==='video'&&Boolean(player.canPlayType('application/vnd.apple.mpegurl')||player.canPlayType('application/x-mpegurl'))
  const modeLabels:Record<string,string>={
   '':kind==='video'&&!nativeHLS?'自动（直出 / MP4 转封装）|Auto (Direct / MP4 remux)|自動（直接 / MP4 再多重化）':'自动|Auto|自動',
@@ -2639,9 +2641,13 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
         return
        }
        if(e.jobStatus==='paused'){
-        reason=t('该版本的视频转码任务已被管理员暂停，请等待恢复，或切换仅音频 / 下载查看。|Transcoding for this video version is paused by an administrator. Wait for it to resume, or switch to audio-only / download.|このバージョンの動画再エンコードは管理者により一時停止中です。再開を待つか、音声のみ・ダウンロードをご利用ください。')
+        reason=t(publicPreviewOnly
+         ?'管理员已暂停此视频的转码。请等待恢复，或切换到仅音频模式。|An administrator paused conversion for this video. Wait for it to resume or switch to audio-only playback.|管理者がこの動画の変換を一時停止しました。再開を待つか、音声のみの再生に切り替えてください。'
+         :'该版本的视频转码任务已被管理员暂停，请等待恢复，或切换仅音频 / 下载查看。|Transcoding for this video version is paused by an administrator. Wait for it to resume, or switch to audio-only / download.|このバージョンの動画再エンコードは管理者により一時停止中です。再開を待つか、音声のみ・ダウンロードをご利用ください。')
        }else if(e.jobStatus==='cancelled'){
-        reason=t('该版本的视频转码任务已被取消，可点击重试重新排队，或切换仅音频 / 下载查看。|Transcoding for this video version was cancelled. Click Retry to queue again, or switch to audio-only / download.|このバージョンの動画再エンコードは中止されました。再試行で再登録するか、音声のみ・ダウンロードをご利用ください。')
+        reason=t(publicPreviewOnly
+         ?'此视频的转码已取消。可点击“重试”重新排队，或切换到仅音频模式。|Video conversion was cancelled. Select Retry to queue it again or switch to audio-only playback.|動画の変換がキャンセルされました。「再試行」で再登録するか、音声のみの再生に切り替えてください。'
+         :'该版本的视频转码任务已被取消，可点击重试重新排队，或切换仅音频 / 下载查看。|Transcoding for this video version was cancelled. Click Retry to queue again, or switch to audio-only / download.|このバージョンの動画再エンコードは中止されました。再試行で再登録するか、音声のみ・ダウンロードをご利用ください。')
        }else if(e.jobStatus==='failed'){
         const limitReason=conversionLimitReason(e)
         if(limitReason){
@@ -2649,7 +2655,12 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
          reason=`${msg.headline} ${msg.guide}`
         }else{
          const jobErr=typeof e.data?.jobError==='string'?e.data.jobError.trim():''
-         if(jobErr){
+         if(publicPreviewOnly){
+          const l=lang()
+          reason=l==='en'?`Conversion failed${jobErr?' ('+jobErr+')':''}. Try audio-only playback or ask an administrator to retry conversion.`
+           :l==='ja'?`変換に失敗しました${jobErr?'（'+jobErr+'）':''}。音声のみの再生を試すか、管理者に再試行を依頼してください。`
+           :`转码失败${jobErr?'（'+jobErr+'）':''}。可尝试仅播放音频，或联系管理员重试转码。`
+         }else if(jobErr){
           const l=lang()
           reason=l==='en'?`Conversion failed (${jobErr}). Ask an administrator to check or retry the job, or try audio-only / download.`
            :l==='ja'?`変換に失敗しました（${jobErr}）。管理者に確認・再試行を依頼するか、音声のみ・ダウンロードをご利用ください。`
@@ -2668,7 +2679,9 @@ export function mediaControls(kind:'audio'|'video',player:HTMLMediaElement,body:
        preferred=['audio']
        allowRetry=limitReason==='tmp_limit_exceeded'
       }else if(e instanceof ApiError&&e.code==='transcode_disabled'){
-       reason=t('该视频编码需要完整转码，管理员尚未开启完整转码；可改用仅音频或下载查看。|This video codec requires full transcoding, which is disabled by the administrator. Try audio-only or download the file.|この動画コーデックは再エンコードが必要ですが管理者が無効にしています。音声のみまたはダウンロードをご利用ください。')
+       reason=t(publicPreviewOnly
+        ?'此视频需要完整转码，但管理员尚未开启。可尝试仅播放音频。|This video requires full transcoding, which is disabled. Try audio-only playback.|この動画には再エンコードが必要ですが、現在は無効です。音声のみの再生をお試しください。'
+        :'该视频编码需要完整转码，管理员尚未开启完整转码；可改用仅音频或下载查看。|This video codec requires full transcoding, which is disabled by the administrator. Try audio-only or download the file.|この動画コーデックは再エンコードが必要ですが管理者が無効にしています。音声のみまたはダウンロードをご利用ください。')
        preferred=['audio']
        allowRetry=false
       }else if(mode==='remux'){
