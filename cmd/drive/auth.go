@@ -17,8 +17,10 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -885,6 +887,95 @@ func (c *request) requireSetupEnvReady() {
 	}
 }
 
+// Linux mount IDs distinguish bind mounts even when st_dev is unchanged.
+// Read only our pinned descriptors, never the host's mount table or device names.
+func setupMountID(fd int) uint64 {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", fd))
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if raw, ok := strings.CutPrefix(line, "mnt_id:"); ok {
+			if id, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64); err == nil {
+				return id
+			}
+		}
+	}
+	return 0
+}
+
+// INS-06: report direct mounts only. This is neither a readiness check nor a pool probe.
+func setupPoolMounts() M {
+	report := M{"status": "unknown", "items": []string{}}
+	root := strings.TrimRight(fallback(os.Getenv("POOL_MOUNT_ROOT"), "/pools"), "/")
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root {
+		return report
+	}
+	for _, other := range []string{
+		bulk.Name(), stateDir, os.Getenv("FAST_DIR"), os.Getenv("DRIVE_BACKUP"),
+		fallback(os.Getenv("DR_MOUNT"), "/dr"), os.Getenv("IMPORT_MOUNT"), "/proc", "/sys", "/dev",
+	} {
+		if other != "" && pathOverlaps(root, filepath.Clean(other)) {
+			return report
+		}
+	}
+	fd, err := syscall.Open("/", pathDirFlags, 0)
+	if err != nil {
+		return report
+	}
+	for _, part := range strings.Split(root[1:], "/") {
+		next, err := syscall.Openat(fd, part, pathDirFlags, 0)
+		syscall.Close(fd)
+		if err != nil {
+			if err == syscall.ENOENT {
+				report["status"] = "missing"
+			}
+			return report
+		}
+		fd = next
+	}
+	defer syscall.Close(fd)
+	parentID := setupMountID(fd)
+	if parentID == 0 {
+		return report
+	}
+	listFD, err := syscall.Openat(fd, ".", syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return report
+	}
+	dir := os.NewFile(uintptr(listFD), "pool mounts")
+	names, err := dir.Readdirnames(-1)
+	dir.Close()
+	if err != nil {
+		return report
+	}
+	items := []string{}
+	status := "ok"
+	for _, name := range names {
+		child, err := syscall.Openat(fd, name, pathDirFlags, 0)
+		if err == syscall.ENOTDIR {
+			continue
+		}
+		if err != nil {
+			status = "partial"
+			continue
+		}
+		id := setupMountID(child)
+		syscall.Close(child)
+		if id == parentID {
+			continue
+		}
+		if id == 0 || !validSinglePathElem(name) || !utf8.ValidString(name) || strings.TrimSpace(name) == "" ||
+			strings.IndexFunc(name, func(r rune) bool { return !unicode.IsPrint(r) }) >= 0 {
+			status = "partial"
+			continue
+		}
+		items = append(items, name)
+	}
+	sort.Strings(items)
+	return M{"status": status, "items": items}
+}
+
 func (c *request) setupEnvReport(tok string) M {
 	checks := make([]M, 0, 8)
 
@@ -1145,6 +1236,7 @@ func (c *request) setupEnvReport(tok string) M {
 		"backupReady":     backupReady,
 		"backupSameDisk":  backupSameDisk,
 		"defaultPool":     defaultPool,
+		"poolMounts":      setupPoolMounts(),
 		"checks":          checks,
 		"progress":        prog,
 	}

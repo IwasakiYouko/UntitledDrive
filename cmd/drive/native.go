@@ -226,6 +226,9 @@ func iconvDecodeToUTF8(enc string, raw []byte) (string, int) {
 	return string(dst[:int(outLen)]), 0
 }
 
+// Pin a directory without opening its contents or following a symlink.
+const pathDirFlags = C.O_PATH | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+
 func anonymousMigrationFile(dir *os.File) (*os.File, error) {
 	fd, err := C.new_migration_file(C.int(dir.Fd()))
 	if fd < 0 {

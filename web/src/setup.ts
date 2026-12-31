@@ -464,6 +464,28 @@ function envBadge(level:EnvCheck['level'],status:EnvCheck['status']){
  else if(status==='unknown'){cls='stateTag unknown';txt='? 未知 / 未执行|? Unknown / Not run|? 不明 / 未実行'}
  return h('div','envCheckBadges',levelTag,h('span',cls,t(txt)))
 }
+function otherPoolMounts(raw:Data|undefined){
+ const items:unknown=raw?.items
+ const names=Array.isArray(items)?items.filter((name:unknown):name is string=>
+  typeof name==='string'&&name.trim()!==''&&name!=='.'&&name!=='..'&&!/[\/\\\x00-\x1f\x7f]/.test(name)
+ ):[]
+ const listed=Array.isArray(items)&&names.length===items.length&&(raw?.status==='ok'||raw?.status==='partial')
+ const rows=listed?names.map(name=>h('li','wrap',h('bdi','',name),' · ',t('未使用|Unused|未使用'))):[]
+ const notice=raw?.status==='missing'
+  ?'服务未找到其他存储池的挂载目录。|The service could not find the mount directory for additional pools.|追加プール用のマウントディレクトリが見つかりません。'
+  :!listed
+   ?'无法确认是否有其他挂载。请核对挂载目录和访问权限后重新检查环境。|Could not check for additional mounts. Check the mount directory and permissions, then re-run the environment check.|追加マウントの有無を確認できません。マウントディレクトリと権限を確認し、環境を再チェックしてください。'
+   :raw?.status==='partial'
+    ?'部分目录无法核实，仅显示已确认的挂载。|Some directories could not be checked. Only confirmed mounts are listed.|一部のディレクトリを確認できませんでした。確認済みのマウントのみを表示しています。'
+    :!rows.length?'服务未检测到其他挂载。|The service detected no additional mounts.|追加のマウントは検出されませんでした。':''
+ return card(
+  row(title('其他挂载|Additional mounts|その他のマウント'),listed&&raw?.status==='ok'?null:envBadge('advisory',raw?.status==='missing'?'warn':'unknown')),
+  rows.length?h('ul','stack',...rows):null,
+  notice?hint(notice):null,
+  hint('仅显示挂载根目录下的直接挂载，未检查能否用于存储。此处不能启用存储池或配置远端存储。|Only direct mounts under the pool mount root are listed. Suitability for storage has not been checked. Pools cannot be enabled or remote storage configured here.|マウントルート直下のマウントのみを表示します。保存先として利用できるかは未確認です。ここではプールの有効化やリモートストレージの設定はできません。'),
+  hint('其他磁盘可以在安装完成后，到“存储与灾备 › 存储池”中添加。|You can add other disks later in Storage & recovery › Storage pools.|ほかのディスクは、インストール後に「ストレージと復旧 › ストレージプール」で追加できます。')
+ )
+}
 function storageOverview(checks:Data|undefined,onRecheck:()=>Promise<void>){
  const list=envCheckList(checks)
  const ready=isEnvReady(checks)
@@ -475,7 +497,7 @@ function storageOverview(checks:Data|undefined,onRecheck:()=>Promise<void>){
  }else if(!ready){
   summaryEl=h('p','error snapAlert wrap',t('✕ 存在未通过的阻断性环境检查：请按下方原因与修复步骤处理后点击「重新检查环境」，全部阻断项通过前无法继续安装。|✕ Blocking environment checks failed: follow the remediation steps below and click Re-run environment check before continuing.|✕ 必須の環境チェックに不合格の項目があります。手順に従って修正し「環境を再チェック」に合格してから続行してください。'))
   summaryEl.role='alert'
- }else if(list.some(c=>c.status==='warn'||c.status==='unknown')){
+ }else if(list.some(c=>c.status==='warn'||c.status==='unknown')||checks?.poolMounts?.status!=='ok'){
   summaryEl=h('p','envNotice wrap',t('✓ 全部阻断项已通过；另有提示项或未执行项（标记为「提示」或「未知 / 未执行」）请逐项确认。|✓ All blocking checks passed; review the advisory and unknown/not-run items below.|✓ 必須項目はすべて合格しました。下の注意・未実行項目も確認してください。'))
  }else{
   summaryEl=h('p','envNotice wrap',t('✓ 已核验环境检查项均已通过。|✓ All verified environment checks passed.|✓ 検証済みの環境チェックはすべて合格しました。'))
@@ -518,8 +540,9 @@ function storageOverview(checks:Data|undefined,onRecheck:()=>Promise<void>){
    title('默认存储池|Default storage pool|既定ストレージプール'),
    Object.keys(poolFacts).length?facts(poolFacts):hint('暂无默认存储池数据，请先执行环境检查。|No default pool data yet; run the environment check first.|既定プールの情報がありません。環境チェックを実行してください。'),
    Object.keys(hwFacts).length?facts(hwFacts):null,
-   hint('数据位置约定：程序状态与主密钥位于 DRIVE_STATE、数据库位于独立部署卷（按分盘约定应挂载于 SSD）；用户文件与预览派生物写入默认存储池 BULK_DIR/default（按分盘约定应挂载于 HDD）。容器检测仅核验目录可写、.drive 哨兵及文件系统边界，不展示宿主机路径，也无法单凭容器证明物理硬盘已分离；安装完成后可在「管理后台 -> 存储池」添加更多本地或远端存储池（向导不配置远端存储）。|Data placement: program state and master key reside in DRIVE_STATE and the database in its configured volume (SSD by deployment convention), while user files and preview derivatives go to the default pool BULK_DIR/default (HDD by convention). Container checks verify writability, .drive sentinel, and filesystem boundaries only—they never show host paths or prove physical disk separation on their own. Add more local or remote pools in Admin → Storage pools after setup.|データ配置：プログラム状態とマスターキーは DRIVE_STATE、データベースは個別ボリューム（構成規約では SSD）、ユーザーファイルとプレビュー派生物は既定プール BULK_DIR/default（構成規約では HDD）に保存されます。コンテナの検査は書き込み可否・.drive マーカー・ファイルシステム境界のみを確認し、ホストパス表示や物理ディスク分離の証明は行いません。セットアップ完了後、管理画面の「ストレージプール」から追加できます。')
-  )
+   hint('数据位置约定：程序状态与主密钥位于 DRIVE_STATE、数据库位于独立部署卷（按分盘约定应挂载于 SSD）；用户文件与预览派生物写入默认存储池 BULK_DIR/default（按分盘约定应挂载于 HDD）。容器检测仅核验目录可写、.drive 哨兵及文件系统边界，不展示宿主机路径，也无法单凭容器证明物理硬盘已分离。|Data placement: program state and master key reside in DRIVE_STATE and the database in its configured volume (SSD by deployment convention), while user files and preview derivatives go to the default pool BULK_DIR/default (HDD by convention). Container checks verify writability, .drive sentinel, and filesystem boundaries only—they never show host paths or prove physical disk separation on their own.|データ配置：プログラム状態とマスターキーは DRIVE_STATE、データベースは個別ボリューム（構成規約では SSD）、ユーザーファイルとプレビュー派生物は既定プール BULK_DIR/default（構成規約では HDD）に保存されます。コンテナの検査は書き込み可否・.drive マーカー・ファイルシステム境界のみを確認し、ホストパス表示や物理ディスク分離の証明は行いません。')
+  ),
+  otherPoolMounts(checks?.poolMounts)
  )
 }
 export async function applySettingsBatch(entries:Array<{section:'auth'|'backup'; values:Data}>):Promise<FailedSetting[]>{
