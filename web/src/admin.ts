@@ -3681,7 +3681,9 @@ function usersPanel(signal?:AbortSignal){
    const st=String(r.status||'active')
    const statusTag=userStatusBadge(st)
    const roleTag=h('span','stateTag unknown poolTag',statusName(String(r.role||'user')))
-   const totpTag=h('span','stateTag'+(r.totp?'':' unknown')+' poolTag',r.totp?'✓ '+t('二次验证|2FA on|二段階認証あり'):'○ '+t('未开二次验证|No 2FA|二段階認証なし'))
+   const twoStepTag=()=>h('span','stateTag poolTag wrap'+(r.totp===true?'':' unknown'),r.totp===true
+    ?'✓ '+t('已开启二次验证|2FA on|二段階認証あり')
+    :r.totp===false?'○ '+t('未开二次验证|No 2FA|二段階認証なし'):t('二次验证状态未知|2FA status unknown|二段階認証の状態不明'))
    const isCurrentUser=activeAdminUserId===uid
    const isViewingUser=isCurrentUser&&openUserId===uid
    const curTag=h('span','stateTag currentTag',currentTagText(isViewingUser))
@@ -3710,6 +3712,13 @@ function usersPanel(signal?:AbortSignal){
    summary.dataset.userAction='summary'
    const detailObj:Data={...r,acceptedTermsVersion:typeof r.acceptedTermsVersion==='number'?r.acceptedTermsVersion:t('未记录（历史或管理员创建账号）|Not recorded (legacy or admin-created)|未記録（既存または管理者作成）')}
    delete detailObj.poolRule;delete detailObj.poolUsage;delete detailObj.groupId;delete detailObj.groupName;delete detailObj.poolId
+   delete detailObj.verified;delete detailObj.totp
+   const detailHead=userIdentityBar(r,'userDetailsHead')
+   const accountEmail=typeof r.email==='string'?r.email.trim():null
+   const emailState=accountEmail===''?t('未设置邮箱|No email address|メールアドレス未設定')
+    :accountEmail===null||typeof r.verified!=='boolean'?t('邮箱验证状态未知|Email verification status unknown|メールアドレスの確認状況は不明です')
+    :r.verified?t('邮箱已验证|Email verified|メールアドレス確認済み'):t('邮箱未验证|Email not verified|メールアドレス未確認')
+   detailHead.append(h('span','stateTag poolTag wrap',emailState),twoStepTag())
    const groupLabel=typeof r.groupName==='string'&&r.groupName
     ?r.groupName
     :(typeof r.groupId==='string'&&r.groupId
@@ -3840,8 +3849,8 @@ function usersPanel(signal?:AbortSignal){
      sessionsList
     )
    }
-   more.append(summary,userIdentityBar(r,'userDetailsHead'),storageInfoBox,extraBox,...(sessionsBox?[sessionsBox]:[]),facts(detailObj))
-   const headRow=h('div','row userCardHead',userAvatar(r,'userAvatar'),h('strong','wrap',uname),statusTag,roleTag,totpTag,groupBadge,lpBlockedTag,lpExTag,batchTag,curTag)
+   more.append(summary,detailHead,storageInfoBox,extraBox,...(sessionsBox?[sessionsBox]:[]),facts(detailObj))
+   const headRow=h('div','row userCardHead',userAvatar(r,'userAvatar'),h('strong','wrap',uname),statusTag,roleTag,twoStepTag(),groupBadge,lpBlockedTag,lpExTag,batchTag,curTag)
    const cardEl=card(
     headRow,
     quotaSummary,
