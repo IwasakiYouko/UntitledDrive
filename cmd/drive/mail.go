@@ -572,11 +572,11 @@ func (c *request) mail() any {
 		prev := c.one("select email,verified from users where id=$1", uid)
 		c.rows("update users set email=$2,verified=true where id=$1", uid, email)
 		c.audit("email-verify", uid)
-		if prev != nil && prev.b("verified") {
-			oldEmail := strings.TrimSpace(prev.s("email"))
-			if oldEmail != "" && !strings.EqualFold(oldEmail, email) {
-				c.rows("delete from sessions where uid=$1 and id<>$2", uid, c.sid)
-				c.queueEvictOtherSessions(uid, c.sid, "auth_changed")
+		oldEmail := strings.TrimSpace(prev.s("email"))
+		if oldEmail != "" && !strings.EqualFold(oldEmail, email) {
+			c.rows("delete from sessions where uid=$1 and id<>$2", uid, c.sid)
+			c.queueEvictOtherSessions(uid, c.sid, "auth_changed")
+			if prev.b("verified") {
 				c.notify(uid, "账号绑定邮箱已更换，其他登录设备已全部下线；如非本人操作请联系管理员")
 				brand, logo := c.siteBrandAndLogo()
 				rm := renderMailTemplate(mailKindSecurity, c.mailLangForUser(uid), brand, mailTemplateParams{SecurityEvent: "email_changed"}, logo != nil)

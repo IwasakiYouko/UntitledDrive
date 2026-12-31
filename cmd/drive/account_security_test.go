@@ -141,6 +141,28 @@ func TestAccountEmailChangeAndDisabledOwnerSecurity(t *testing.T) {
 		t.Fatalf("expected in-app security notification after email change")
 	}
 
+	t.Run("unverified_old_email", func(t *testing.T) {
+		const uid, next = "acc-unverified", "changed@example.test"
+		current := seedUserSession(d, uid, "user", 64<<20)
+		d.rows("update users set email='unverified@example.test',verified=false where id=$1", uid)
+		other := id()
+		d.rows("insert into sessions(id,digest,uid,method,agent,expires) values($1,$2,$3,'password','other',now()+interval '1 hour')", id(), digest(other), uid)
+		d.rows("insert into challenges(digest,purpose,subject,expires) values($1,'verify',$2,now()+interval '10 minutes')",
+			digest("verify:"+uid+":"+next+":"+verifyCode), uid)
+		if r := callDrive("POST", "/api/v1/email/verify", current, jsonPayload(M{"email": next, "code": verifyCode}), jsonHdr); r.Code != 204 {
+			t.Fatalf("change from unverified email: expected 204, got %d", r.Code)
+		}
+		if r := callDrive("GET", "/api/v1/me", current, nil, nil); r.Code != 200 || decodeJSON(t, r).s("email") != next {
+			t.Fatal("current session must retain access with the new email")
+		}
+		if r := callDrive("GET", "/api/v1/me", seal(other), nil, nil); r.Code != 401 {
+			t.Fatalf("ACC-06.3 other session must expire even when old email was unverified, got %d", r.Code)
+		}
+		if len(gotMails()) != len(mails) {
+			t.Fatal("unverified old address must not receive a change notice")
+		}
+	})
+
 	// 2. ACC-08.1: Disabling owner makes public share links, direct downloads & folder bundle return 410 gone.
 	d.rows("insert into files(id,owner,name,kind,author) values('acc-fld','u-acc','AccDocs','folder','u-acc')")
 	up := callDrive("POST", "/api/upload/tus", cookie1, nil, map[string]string{
