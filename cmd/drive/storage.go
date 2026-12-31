@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"math/rand/v2"
 	"mime"
 	"os"
@@ -488,6 +489,8 @@ const poolSQL = `select id,name,status,driver,budget,weight,weight_mode "weightM
 type fsStats struct {
 	dev         uint64
 	fsType      int64
+	total       int64
+	reserve     int64
 	free        int64
 	rawWritable int64
 }
@@ -509,9 +512,15 @@ func osStatPoolFS(path string) (fsStats, error) {
 		avail = 0
 	}
 	reserve := int64(sf.Blocks/10) * bsize
+	var total int64
+	if bsize > 0 && sf.Blocks <= math.MaxInt64/uint64(bsize) {
+		total = int64(sf.Blocks) * bsize
+	}
 	return fsStats{
 		dev:         uint64(st.Dev),
 		fsType:      int64(sf.Type),
+		total:       total,
+		reserve:     reserve,
 		free:        avail,
 		rawWritable: avail - reserve,
 	}, nil

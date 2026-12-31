@@ -538,6 +538,26 @@ func TestFirstInstallSetupFlowAndGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("default_allocatable", func(t *testing.T) {
+		defer func() { statPoolFS = origStatPoolFS }()
+		const gb = int64(1_000_000_000)
+		fs := origDefaultFS
+		statPoolFS = func(path string) (fsStats, error) {
+			if filepath.Clean(path) == defaultPoolPath {
+				return fs, nil
+			}
+			return origStatPoolFS(path)
+		}
+		for _, tc := range []struct{ total, free, want int64 }{{5000, 4000, 4290}, {200, 150, 0}} {
+			fs.total, fs.reserve, fs.free = tc.total*gb, tc.total*gb/10, tc.free*gb
+			fs.rawWritable = fs.free - fs.reserve
+			res := decodeJSON(t, callDrive("POST", "/api/v1/setup/check", "", strings.NewReader(fmt.Sprintf(`{"token":%q}`, token)), jsonHdr))
+			pool, ok := res["defaultPool"].(map[string]any)
+			if !ok || pool["allocatable"] != float64(tc.want*gb) || pool["free"] != float64(fs.free) || pool["writable"] != float64(fs.rawWritable) {
+				t.Fatalf("default capacity for %d GB: %v", tc.total, pool)
+			}
+		}
+	})
 	statPoolFS = func(path string) (fsStats, error) {
 		fs, err := origStatPoolFS(path)
 		if err == nil && filepath.Clean(path) == filepath.Clean(defaultPoolPath) {
@@ -558,6 +578,9 @@ func TestFirstInstallSetupFlowAndGuards(t *testing.T) {
 	if dp, ok := mlm["defaultPool"].(map[string]any); !ok || dp["mountStatus"] != "mount_lost" || dp["sentinelOk"] != true {
 		statPoolFS = origStatPoolFS
 		t.Fatalf("expected defaultPool mountStatus=mount_lost with intact sentinel: %v", mlm["defaultPool"])
+	}
+	if _, present := mlm["defaultPool"].(map[string]any)["allocatable"]; present {
+		t.Fatal("mount_lost must omit allocatable capacity")
 	}
 	if c := findCheck(mlm, "storage_separation"); c.s("level") != "blocking" || c.s("status") != "fail" || c.s("code") != "mount_lost" {
 		statPoolFS = origStatPoolFS

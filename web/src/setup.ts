@@ -331,6 +331,11 @@ function backupCheckDetail(code:string,f:Data):string{
    return setupBackupUnknownCopy(f)
  }
 }
+function setupPoolSize(bytes:unknown):string{
+ if(typeof bytes!=='number'||!Number.isFinite(bytes)||bytes<0)return t('无法确认|Unknown|確認できません')
+ if(bytes<10_000_000)return bytes.toLocaleString(lang())+' B'
+ return (bytes/1_000_000_000).toLocaleString(lang(),{maximumFractionDigits:2})+' GB'
+}
 function envCheckCopy(item:EnvCheck):{label:string; factsText:string; detail:string}{
  const f=(item.facts&&typeof item.facts==='object'?item.facts:{}) as Data
  const strList=(v:unknown)=>Array.isArray(v)?v.map(String).filter(Boolean):[]
@@ -373,8 +378,8 @@ function envCheckCopy(item:EnvCheck):{label:string; factsText:string; detail:str
    const parts:string[]=[]
    if(f.bulkFs)parts.push(t('数据盘 FS|Bulk FS|データFS')+': '+String(f.bulkFs))
    if(f.stateFs)parts.push(t('状态盘 FS|State FS|状態FS')+': '+String(f.stateFs))
-   if(typeof f.free==='number')parts.push(t('剩余空间|Free|空き')+': '+size(f.free))
-   if(typeof f.writable==='number')parts.push(t('可写空间|Writable|書込可能')+': '+size(f.writable))
+   if(typeof f.free==='number')parts.push(t('剩余空间|Free|空き')+': '+setupPoolSize(f.free))
+   if(typeof f.writable==='number')parts.push(t('可写空间|Writable|書込可能')+': '+setupPoolSize(f.writable))
    if(f.mountStatus)parts.push(statusName(String(f.mountStatus)))
    let detail=''
    if(item.code==='separate_fs')detail=t('程序状态目录（DRIVE_STATE）与默认文件目录（BULK_DIR/default）位于不同文件系统挂载点，文件系统与可用空间均已读取。注意：容器仅能确认二者属于不同文件系统，无法单独证明已分别挂载在独立的物理 SSD 与 HDD 上（同盘不同分区或 LVM 也会显示为不同文件系统），实际盘位请在宿主机核实。|Program state (DRIVE_STATE) and default file storage (BULK_DIR/default) reside on distinct filesystem mounts, and space stats were read. Note: container checks only prove different filesystems, not separate physical SSD vs HDD drives (separate partitions or LVM on one disk look the same); verify actual host disks.|プログラム状態領域（DRIVE_STATE）と既定ファイル領域（BULK_DIR/default）は別のファイルシステムにマウントされています。注意：コンテナ単体ではファイルシステムの違いのみ確認でき、物理的に独立した SSD と HDD であること（同一ディスクの別パーティションや LVM との区別）は証明できないため、ホスト側で実ディスクを確認してください。')
@@ -520,8 +525,8 @@ function storageOverview(checks:Data|undefined,onRecheck:()=>Promise<void>){
   ...(checks?.storage?{storage:checks.storage}:{}),
   ...(dpId?{poolId:dpId,bulkRelativePath:'BULK_DIR/'+dpId}:{}),
   ...(dp.name?{name:dp.name}:{}),
-  ...(freeBytes!==undefined?{free:freeBytes}:{}),
-  ...(writableBytes!==undefined?{writable:writableBytes}:{}),
+  ...(freeBytes!==undefined?{free:setupPoolSize(freeBytes)}:{}),
+  ...(writableBytes!==undefined?{writable:setupPoolSize(writableBytes)}:{}),
   ...(dp.mountStatus?{mountStatus:dp.mountStatus}:{}),
   ...(typeof dp.sentinelOk==='boolean'?{sentinelOk:dp.sentinelOk}:{})
  }
@@ -539,6 +544,8 @@ function storageOverview(checks:Data|undefined,onRecheck:()=>Promise<void>){
   card(
    title('默认存储池|Default storage pool|既定ストレージプール'),
    Object.keys(poolFacts).length?facts(poolFacts):hint('暂无默认存储池数据，请先执行环境检查。|No default pool data yet; run the environment check first.|既定プールの情報がありません。環境チェックを実行してください。'),
+   dpId==='default'?row(h('small','muted wrap',t('当前配置下可分配给用户的总容量|Total capacity for users with current settings|現在の設定でユーザーに割り当てられる総容量')),
+    h('strong','wrap',setupPoolSize(dpHealthyMount?dp.allocatable:undefined))):null,
    Object.keys(hwFacts).length?facts(hwFacts):null,
    hint('数据位置约定：程序状态与主密钥位于 DRIVE_STATE、数据库位于独立部署卷（按分盘约定应挂载于 SSD）；用户文件与预览派生物写入默认存储池 BULK_DIR/default（按分盘约定应挂载于 HDD）。容器检测仅核验目录可写、.drive 哨兵及文件系统边界，不展示宿主机路径，也无法单凭容器证明物理硬盘已分离。|Data placement: program state and master key reside in DRIVE_STATE and the database in its configured volume (SSD by deployment convention), while user files and preview derivatives go to the default pool BULK_DIR/default (HDD by convention). Container checks verify writability, .drive sentinel, and filesystem boundaries only—they never show host paths or prove physical disk separation on their own.|データ配置：プログラム状態とマスターキーは DRIVE_STATE、データベースは個別ボリューム（構成規約では SSD）、ユーザーファイルとプレビュー派生物は既定プール BULK_DIR/default（構成規約では HDD）に保存されます。コンテナの検査は書き込み可否・.drive マーカー・ファイルシステム境界のみを確認し、ホストパス表示や物理ディスク分離の証明は行いません。')
   ),

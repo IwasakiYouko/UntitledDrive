@@ -1055,7 +1055,10 @@ func (c *request) setupEnvReport(tok string) M {
 	})
 
 	// 3. Default pool record and .drive sentinel (blocking)
-	p := c.one("select id,name,status,marker from pools where id='default'")
+	p := c.one(`select id,name,status,marker,budget,
+		(select vals->'enabled' from settings where section='backup') "backupEnabled",
+		exists(select 1 from pools where driver<>'local' and status='active') "remoteEnabled"
+		from pools where id='default'`)
 	poolName := "默认池"
 	sentinelOK := false
 	sentStatus, sentCode := "fail", "pool_missing"
@@ -1112,6 +1115,21 @@ func (c *request) setupEnvReport(tok string) M {
 		defaultPool["free"] = pfs.free
 		defaultPool["writable"] = writable
 		defaultPool["fsType"] = bulkFs
+		// INS-06.1: planned user capacity, independent of current free space and reservations.
+		if backup, known := p["backupEnabled"].(bool); sentStatus == "pass" && pfs.total > 0 && known {
+			total, reserve := pfs.total, pfs.reserve
+			if budget := p.n("budget"); budget > 0 && budget < total {
+				total, reserve = budget, budget/10
+			}
+			system := defaultThumbnailCacheBytes + defaultOfficeCacheBytes + defaultHLSCacheBytes + defaultTmpCacheBytes
+			if backup {
+				system += 200_000_000_000 // STO-03: recovery budget, decimal bytes
+			}
+			if p.b("remoteEnabled") {
+				system += remoteStagingBudget
+			}
+			defaultPool["allocatable"] = max(int64(0), total-reserve-system)
+		}
 		sf := M{
 			"bulkFs":      bulkFs,
 			"free":        pfs.free,
