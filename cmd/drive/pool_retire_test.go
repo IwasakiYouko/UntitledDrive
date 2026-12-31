@@ -355,6 +355,44 @@ func TestNodeRevocationEnforcedInRemoteAccess(t *testing.T) {
 	}
 }
 
+func TestPoolInterruptedWriteReply(t *testing.T) {
+	_, d := setupSharedDriveFixture(t)
+	prev := remoteExec
+	t.Cleanup(func() { remoteExec = prev })
+	p := profile{Driver: "s3", URL: "https://127.0.0.1:8495/reply", Region: "test", Approved: true}
+	const reset = "\nRecv failure: Connection reset by peer"
+	for _, op := range []string{"PUT", "DELETE"} {
+		calls := 0
+		remoteExec = func(_ profile, method, _ string, _ *os.File, _ io.Writer) (string, int) {
+			calls++
+			if method != op {
+				t.Fatalf("unexpected method %s", method)
+			}
+			return "200" + reset, 56
+		}
+		pr, caught := catchProblem(func() { p.transfer(op, "synthetic", nil, io.Discard) })
+		if !caught || pr.status != 503 || pr.code != "remote" || calls != 1 {
+			t.Fatalf("%s: expected one unconfirmed request, got %d calls and %v", op, calls, pr)
+		}
+		if d.one("select from remote_health where endpoint=$1 and halted", p.identity()) != nil ||
+			d.one("select from remote_denials where endpoint=$1", p.identity()) != nil {
+			t.Fatalf("%s: interrupted reply suspended the endpoint or counted as a denial", op)
+		}
+	}
+	// The same diagnostic without a successful response must still stop new attempts.
+	calls := 0
+	remoteExec = func(profile, string, string, *os.File, io.Writer) (string, int) {
+		calls++
+		return "000" + reset, 56
+	}
+	for range 2 {
+		pr, caught := catchProblem(func() { p.transfer("PUT", "synthetic", nil, io.Discard) })
+		if !caught || pr.code != "authorization_required" || calls != 1 {
+			t.Fatal("unconfirmed authentication did not halt the endpoint")
+		}
+	}
+}
+
 func TestCrossPoolGarbageIsolation(t *testing.T) {
 	root, d := setupSharedDriveFixture(t)
 	superCookie := seedUserSession(d, "gc-sup", "superadmin", 64<<20)

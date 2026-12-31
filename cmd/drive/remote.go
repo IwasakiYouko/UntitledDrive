@@ -783,11 +783,14 @@ func (p profile) guardCheck(op string, staging bool, run func() (string, int)) (
 	var detail string
 	if p.supportsStagingRecovery() {
 		status, detail, _ = strings.Cut(status, "\n")
-		if (staging || op == "GET") && transportDisconnect(status, code, detail) {
+		// A 2xx reply proves HTTP authentication finished. A receive failure
+		// can still leave the write or deletion unconfirmed.
+		interruptedReply := (p.Driver == "s3" || p.Driver == "node") && code == 56 && strings.HasPrefix(status, "2")
+		if (staging || op == "GET" || interruptedReply) && transportDisconnect(status, code, detail) {
 			if staging {
 				panic(stagingInterrupted{})
 			}
-			// Fail this GET once without pausing unrelated work on the endpoint.
+			// Fail once without pausing unrelated work on the endpoint.
 			return status, code
 		}
 	}
