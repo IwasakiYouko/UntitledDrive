@@ -227,14 +227,15 @@ export async function verification(routes:Data={},signal?:AbortSignal){
      forceRetry,
      onStatus:msg=>{statusEl.textContent=msg}
     })
-    let verifyRes:Data|null=null
+    let verifyRes:Data|null=null,delivered=true
     try{
      if(signal?.aborted||dlgCtrl.signal.aborted||!panel.open)return
      statusEl.textContent=t('前端组件已输出令牌，正在调用后端校验接口…|Widget returned a token; verifying with backend…|フロント部品からトークンを取得しました。サーバー検証中…')
      const {answer,...extraFields}=proof
      verifyRes=await submitServerVerify({token:answer,...extraFields})
-    }finally{finish?.(verifyRes?.ok===true&&panel.open&&!signal?.aborted)}
+    }finally{if(finish)delivered=await finish(verifyRes?.ok===true&&panel.open&&!signal?.aborted)}
     if(!verifyRes||!panel.open||signal?.aborted)return
+    if(!delivered)throw Error(t('验证组件已失效，请重新测试。|Verification widget expired. Test again.|認証部品の有効期限が切れました。再テストしてください。'))
     renderChannelList()
     syncSelectOptions()
     if(verifyRes.ok===true){

@@ -54,6 +54,21 @@ func TestConversion(t *testing.T) {
 		}
 	}
 }
+
+func TestAppleCallbackCancellation(t *testing.T) {
+	for provider, want := range map[string]string{"apple": "oauth_declined", "github": "forbidden"} {
+		t.Run(provider, func(t *testing.T) {
+			defer func() {
+				p, ok := recover().(problem)
+				if !ok || p.status != 403 || p.code != want {
+					t.Fatalf("expected 403 %s, got %+v", want, p)
+				}
+			}()
+			checkVendorCallbackError(provider, "user_cancelled_authorize")
+		})
+	}
+}
+
 func TestProviderRequests(t *testing.T) {
 	secret, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if e != nil {

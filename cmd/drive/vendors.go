@@ -1388,7 +1388,7 @@ func (c *request) vendorOAuth(k, op string, v vendor) any {
 		if bind != "test:"+c.sid || c.role != "superadmin" {
 			deny()
 		}
-		checkOAuthResponseError(authError)
+		checkVendorCallbackError(k, authError)
 		ext := c.vendorIdentity(v, k, code, redirect, verifier, nonce)
 		effScope := scope
 		if ext.Label == "wechat-union" {
@@ -1403,7 +1403,7 @@ func (c *request) vendorOAuth(k, op string, v vendor) any {
 	if bind != "" && (bind != c.sid || c.role != "user") {
 		deny()
 	}
-	checkOAuthResponseError(authError)
+	checkVendorCallbackError(k, authError)
 	ext := c.vendorIdentity(v, k, code, redirect, verifier, nonce)
 	if domains := providerEmailDomainWhitelist(k, provCfg); len(domains) > 0 {
 		if !ext.EmailVerified || !emailMatchesProviderDomains(ext.Email, domains) {

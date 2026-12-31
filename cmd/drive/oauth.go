@@ -61,6 +61,13 @@ func checkOAuthResponseError(reason string) {
 	}
 }
 
+func checkVendorCallbackError(provider, reason string) {
+	if provider == "apple" && reason == "user_cancelled_authorize" {
+		fail(403, "oauth_declined", "授权已取消")
+	}
+	checkOAuthResponseError(reason)
+}
+
 func exchangeBytes(r *http.Request) []byte {
 	transport := &http.Transport{DisableKeepAlives: true}
 	if oauthTransportFunc != nil {

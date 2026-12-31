@@ -1284,20 +1284,20 @@ export async function verified(scene:string,path:string,values:Data){
    forceRetry:extRetry,
    onStatus:msg=>{statusEl.textContent=msg}
   })
-  let accepted=false
+  let result:Data|undefined
   try{
    if(!d.open||dlgCtrl.signal.aborted)break
    statusEl.textContent=t('正在提交安全验证…|Submitting verification…|認証を送信中…')
-   const result=await post(path,{...values,...proof,nonce})
-   accepted=d.open&&!dlgCtrl.signal.aborted
-   return result
+   result=await post(path,{...values,...proof,nonce})
   }catch(postErr){
    if(postErr instanceof ApiError&&postErr.code==='challenge_required'){
     retryErr=t('服务端人机验证未通过或已超时（不会自动降级），请同页重试。|Server verification failed or timed out (no automatic downgrade). Please retry on this page.|サーバー検証に失敗またはタイムアウトしました（自動ダウングレードは行いません）。再試行してください。')
    }else{
     throw postErr
    }
-  }finally{finish?.(accepted)}
+  }finally{if(finish)await finish(result!==undefined&&d.open&&!dlgCtrl.signal.aborted)}
+  if(finish&&(!d.open||dlgCtrl.signal.aborted))break
+  if(result!==undefined)return result
  }catch(extErr){
   if(!d.open||dlgCtrl.signal.aborted)break
   if(extErr instanceof ApiError&&extErr.code!=='challenge_required')throw extErr

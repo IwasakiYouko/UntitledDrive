@@ -139,7 +139,7 @@ function currentUiTheme():'light'|'dark'{
 
 interface CaptchaSubmission{
  proof:Data
- finish?:(accepted:boolean)=>void
+ finish?:(accepted:boolean)=>Promise<boolean>
 }
 
 export async function externalChallenge(
@@ -207,14 +207,18 @@ export async function externalChallenge(
   if(!Number.isFinite(remaining)||remaining<=0)return failChallenge('expired')
   dlg?.addEventListener('close',onCancel,{once:true})
   opts?.signal?.addEventListener('abort',onCancel,{once:true})
-  const success=(answer:unknown,fields:Data={},finish?:CaptchaSubmission['finish'])=>{
-   if(ended||cancelled()||Date.now()>=deadline||typeof answer!=='string'||!answer.trim()){
-    finish?.(false)
-    if(!ended)failChallenge(cancelled()?'cancel':Date.now()>=deadline?'expired':'error')
-    return
+  const validAnswer=(answer:unknown):answer is string=>{
+   if(ended)return false
+   if(cancelled()||Date.now()>=deadline||typeof answer!=='string'||!answer.trim()){
+    failChallenge(cancelled()?'cancel':Date.now()>=deadline?'expired':'error')
+    return false
    }
+   return true
+  }
+  const success=(answer:unknown,fields:Data={})=>{
+   if(!validAnswer(answer))return
    stop()
-   resolve({proof:{...fields,answer},finish})
+   resolve({proof:{...fields,answer}})
   }
   try{
    if(provider==='turnstile'){
@@ -295,6 +299,28 @@ export async function externalChallenge(
     triggerBtn.textContent=t('开始验证|Start verification|認証を開始')
     area.append(targetBox,triggerBtn)
     let inst:any=null
+    let submitted=false,delivered=false
+    let report:((accepted:boolean)=>void)|undefined
+    let displayed:(()=>void)|undefined
+    let displayTimer=0
+    setCleanup(()=>{
+     clearTimeout(displayTimer)
+     report?.(false)
+     displayed?.()
+     if(typeof inst?.destroy==='function')inst.destroy();else inst?.reset?.()
+    })
+    const finish=async(ok:boolean)=>{
+     if(!report||ended)return false
+     if(cancelled()||Date.now()>=deadline||!area.isConnected){stop();return false}
+     report(ok)
+     report=undefined
+     // Let the SDK consume the result and briefly show success before closing the dialog.
+     await new Promise<void>(done=>{
+      displayed=done
+      displayTimer=window.setTimeout(stop,ok?600:0)
+     })
+     return delivered
+    }
     w.initAliyunCaptcha({
      SceneId:siteKey,
      ...(opts?.prefix?{prefix:opts.prefix}:{}),
@@ -302,15 +328,25 @@ export async function externalChallenge(
      element:'#'+elemId,
      button:'#'+btnId,
      language:uiLang==='zh'?'cn':uiLang==='ja'?'ja':'en',
-     getInstance:(x:any)=>{if(ended){try{x?.destroy?.()}catch{}}else inst=x},
+     getInstance:(x:any)=>{
+      if(!ended){inst=x;return}
+      try{if(typeof x?.destroy==='function')x.destroy();else x?.reset?.()}catch{}
+     },
      captchaVerifyCallback:async(captchaVerifyParam:string)=>{
-      // The widget supplies an opaque answer. Only the server can accept it.
-      const accepted=await new Promise<boolean>(report=>success(captchaVerifyParam,{},report))
-      return {captchaResult:accepted,bizResult:accepted}
+      if(submitted||!validAnswer(captchaVerifyParam))return {captchaResult:false,bizResult:false}
+      submitted=true
+      triggerBtn.disabled=true
+      // Keep this instance and its expiry/close guards until the server replies.
+      const verdict=new Promise<boolean>(reply=>{report=reply})
+      resolve({proof:{answer:captchaVerifyParam},finish})
+      const accepted=await verdict
+      delivered=!ended&&!cancelled()&&area.isConnected&&Date.now()<deadline
+      const valid=accepted&&delivered
+      if(valid)opts?.onStatus?.(t('验证已通过。|Verification passed.|認証に成功しました。'))
+      return {captchaResult:valid,bizResult:valid}
      },
      onBizResultCallback:()=>{}
     })
-    setCleanup(()=>{if(typeof inst?.destroy==='function')inst.destroy();else inst?.reset?.()})
    }else if(provider==='geetest'){
     w.initGeetest4(
      {captchaId:siteKey,product:'bind',language:uiLang==='ja'?'jpn':uiLang==='en'?'eng':'zho'},
