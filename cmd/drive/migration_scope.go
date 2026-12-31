@@ -126,7 +126,7 @@ func (d *db) queueScopedMigration(source, target string, scope M, requireReplica
 		fail(507, "capacity", "目标存储池可用空间不足")
 	}
 	scope["count"] = count
-	return d.enrichJob(d.one(`update jobs set "migrationScope"=$2::jsonb where id=$1 returning *`, job, jsonStr(scope)))
+	return d.one(`update jobs set "migrationScope"=$2::jsonb where id=$1 returning *`, job, jsonStr(scope))
 }
 
 // Estimate only on an explicit target refresh. Use the same selection parser

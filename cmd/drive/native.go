@@ -3,6 +3,10 @@ package main
 
 /*
 #cgo pkg-config: libpq libsodium
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+#include <fcntl.h>
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE 1
 #endif
@@ -38,6 +42,13 @@ static int iconv_to_utf8(const char* enc, const char* src, size_t srclen, char* 
  if (r == (size_t)-1) return err == E2BIG ? -3 : -1;
  *outlen = dstcap - outleft;
  return 0;
+}
+// Only expose an anonymous file after its ownership tag has been synced.
+static int new_migration_file(int dirfd) {
+ return openat(dirfd, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+}
+static int link_migration_file(int dirfd, const char* fdpath, const char* name) {
+ return linkat(AT_FDCWD, fdpath, dirfd, name, AT_SYMLINK_FOLLOW);
 }
 static int rename_noreplace_at(int dirfd, const char* oldname, const char* newname){
 #ifdef SYS_renameat2
@@ -213,6 +224,28 @@ func iconvDecodeToUTF8(enc string, raw []byte) (string, int) {
 		return "", int(rc)
 	}
 	return string(dst[:int(outLen)]), 0
+}
+
+func anonymousMigrationFile(dir *os.File) (*os.File, error) {
+	fd, err := C.new_migration_file(C.int(dir.Fd()))
+	if fd < 0 {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), "migration"), nil
+}
+
+func linkMigrationFile(dir, f *os.File, name string) error {
+	if !migrationTempName(name) {
+		return syscall.EINVAL
+	}
+	src := C.CString(fmt.Sprintf("/proc/self/fd/%d", f.Fd()))
+	dst := C.CString(name)
+	defer C.free(unsafe.Pointer(src))
+	defer C.free(unsafe.Pointer(dst))
+	if rc, err := C.link_migration_file(C.int(dir.Fd()), src, dst); rc != 0 {
+		return err
+	}
+	return nil
 }
 
 func renameNoReplaceAt(dirfd int, oldName, newName string) error {

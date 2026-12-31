@@ -604,6 +604,13 @@ type capGroupState struct {
 const transferOverdueSQL = `(t.status='failed' or (t.status='queued' and t.attempts>0 and p.driver in ('s3','node','sftp'))) and t.updated<now()-interval '24 hours'`
 
 func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
+	return d.snapshotPoolsExcept("", "")
+}
+
+// The resuming step rechecks its full budget and remaining disk space under
+// the writer lock. All other writers must see the in-flight reservation.
+func (d *db) snapshotPoolsExcept(job, object string) ([]M, M, map[string]*poolEval) {
+	parts := d.migrationReservations(job, object)
 	rows := d.rows(`select p.id,p.name,p.status,p.driver,p.budget,p.weight,p.weight_mode "weightMode",p.marker,
 		(select coalesce(sum(dead),0) from packs where pool=p.id) "deadBytes",
 		coalesce((select reason from remote_health h where h.endpoint=p.endpoint_id and halted),case when p.driver='node' and not exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id) then 'revoked' end) "suspendedReason",
@@ -632,11 +639,12 @@ func (d *db) snapshotPools() ([]M, M, map[string]*poolEval) {
 		marker := r.s("marker")
 		uploadReserved := r.n("uploadReserved")
 		copyReserved := r.n("copyReserved")
-		reserved := uploadReserved + copyReserved + r.n("redirectReserved")
+		r["migrationReserved"] = parts[pid].budget
+		reserved := uploadReserved + copyReserved + r.n("redirectReserved") + parts[pid].budget
 		r["uploadReserved"] = uploadReserved
 		r["copyReserved"] = copyReserved
 		r["reserved"] = reserved
-		unwritten := r.n("unwritten")
+		unwritten := r.n("unwritten") + parts[pid].left
 		pendingStagingBytes := r.n("pending_staging_bytes")
 		delete(r, "marker")
 		delete(r, "unwritten")
@@ -1356,9 +1364,12 @@ func (c *request) complete(u M) M {
 	}
 	return node
 }
+
+const poolJobInterval = 10 * time.Second
+
 func worker() {
 	for {
-		time.Sleep(10 * time.Second)
+		time.Sleep(poolJobInterval)
 		func() {
 			defer func() {
 				if v := recover(); v != nil {
@@ -1415,6 +1426,7 @@ func (d *db) runStorageMaintenance() {
 	d.rows("delete from files where deleted<now()-make_interval(days=>$1)", d.settings("storage").n("trashDays"))
 	d.rows("delete from uploads where expires<=now() or deadline<=now(); delete from upload_receipts where expires<=now()")
 	d.cleanStaging()
+	d.cleanMigrationParts()
 	d.expireReplicas()
 	d.rows("delete from blobs b where not exists(select from versions where blob=b.id) and not exists(select from replicas where blob=b.id)")
 }

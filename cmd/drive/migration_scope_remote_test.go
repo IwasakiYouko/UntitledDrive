@@ -51,7 +51,11 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	var readbacks, mismatches, overflows int
 	reject := true
 	remoteExec = func(got profile, op, name string, file *os.File, out io.Writer) (string, int) {
-		if got != p || name == other {
+		want := p
+		if !whole && op == "PUT" {
+			want.migrationRate = 1024
+		}
+		if got != want || name == other {
 			t.Fatal("unrelated destination or transfer")
 		}
 		if op == "GET" && name == "drive-"+dst {
@@ -90,7 +94,8 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 		}
 		return "200", 0
 	}
-	request := M{"selection": M{"targetId": dst, "kind": "larger", "value": "1"}}
+	request := M{"selection": M{"targetId": dst, "kind": "larger", "value": "1"},
+		"migrationPlan": M{"bytesPerSecond": 1024}}
 	if whole {
 		request = M{"targetId": dst}
 	}
@@ -273,6 +278,20 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 		d.rows("commit")
 		if release != nil {
 			release()
+		}
+	}
+	if !whole {
+		// Window closes after staging but before a remote worker claims it.
+		now := time.Now().UTC()
+		window := M{"timezone": "UTC", "start": now.Add(time.Hour).Format("15:04"), "end": now.Add(2*time.Hour).Format("15:04")}
+		d.rows("begin")
+		d.rows(`update jobs set "migrationPlan"=jsonb_set("migrationPlan",'{window}',$2::jsonb) where id=$1`, job, jsonStr(window))
+		d.rows("update transfers set retry_at=now() where pool=$1 and object='move'", dst)
+		d.push()
+		attempts := d.one("select attempts from transfers where pool=$1 and object='move'", dst).n("attempts")
+		d.rows("rollback")
+		if attempts != 0 {
+			t.Fatal("remote worker claimed a replica outside the migration window")
 		}
 	}
 	for range 3 {

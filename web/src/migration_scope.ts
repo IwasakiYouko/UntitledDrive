@@ -28,6 +28,58 @@ export function scopeText(scope:Data|null|undefined){
  return description+
   (typeof count==='number'?' · '+t('创建任务时匹配的内容：%n 份|Items matched when the job was created: %n|タスク作成時の対象：%n 件').replace('%n',String(count)):'')
 }
+export type MigrationPlan={bytesPerSecond:number;window?:{start:string;end:string;timezone:string}}
+export const planLabel='迁移时段与限速|Migration schedule and speed limit|移行時間帯と速度制限'
+const allDay='全天|All day|終日'
+const unlimited='不限速|No speed limit|速度制限なし'
+const overnight='次日|next day|翌日'
+function planText(plan:Data){
+ const w=plan.window
+ const period=w?w.start+' – '+(w.end<w.start?t(overnight)+' ':'')+w.end+' ('+w.timezone+')':t(allDay)
+ const rate=plan.bytesPerSecond
+ return period+' · '+(rate===0?t(unlimited):rate%1024===0?(rate/1024)+' KiB/s':rate+' B/s')
+}
+export function migrationSummary(j:Data){
+ const plan=j.migrationPlan
+ const waiting=j.status==='queued'&&j.waitingForWindow===true
+ return scopeText(j.migrationScope)+(plan?' · '+planText(plan):'')+
+  (waiting?' · '+t('等待运行时段，届时自动继续|Waiting for the scheduled window. Resumes automatically.|実行時間帯になると自動的に再開します。'):'')
+}
+export function matchesPlan(j:Data,want:MigrationPlan|null){
+ const p=j.migrationPlan
+ if(!want)return p==null
+ return p?.bytesPerSecond===want.bytesPerSecond&&(want.window?
+  p.window?.start===want.window.start&&p.window?.end===want.window.end&&p.window?.timezone===want.window.timezone:p.window==null)
+}
+
+function migrationPlanPicker(zone:string,changed:()=>void){
+ const period=select('period',{daily:'每天指定时段|Daily window|毎日指定した時間帯',all:allDay})
+ const start=input('start','time','02:00'),end=input('end','time','07:00')
+ const rate=input('rate','number','0')
+ rate.step='1'
+ rate.max=String(Math.floor(Number.MAX_SAFE_INTEGER/1024))
+ const times=div(field('开始时间|Start time|開始時刻',start,true),field('结束时间|End time|終了時刻',end,true),
+  hint(t('按 %zone 时区运行。结束早于开始表示跨午夜，结束时刻不再开始新分段。|Times are in %zone. An earlier end means the next day. No new segments start at the end time.|%zone 基準。終了が開始より早い場合は翌日です。終了時刻以降は新しい区間を開始しません。').replace('%zone',zone)))
+ const controls=h('fieldset','stack card',h('legend','',t(planLabel)),field('运行时段|Run during|実行時間帯',period),times,
+  field('复制速度上限（KiB/s）|Copy speed limit (KiB/s)|コピー速度の上限（KiB/s）',rate,true),
+  hint('0 表示不限速。1 KiB = 1024 字节。限制本地分段复制的平均速度或上传至远端的速度，不含回读校验。|0 means unlimited. 1 KiB = 1024 bytes. Limits average local copy speed per segment or remote upload speed, excluding verification reads.|0 は無制限です。1 KiB = 1024 バイト。ローカルは区間ごとの平均コピー速度、リモートはアップロード速度を制限します。読み戻し検証は対象外です。'))
+ const refresh=()=>{
+  times.hidden=start.disabled=end.disabled=period.value==='all'
+  end.setCustomValidity(!times.hidden&&start.value&&start.value===end.value?t('起止时间不能相同。如需全天运行，请选择全天。|Start and end must differ. Choose All day to run at any time.|開始と終了は別の時刻にしてください。常時実行する場合は終日を選んでください。'):'')
+  changed()
+ }
+ period.onchange=refresh
+ start.oninput=end.oninput=rate.oninput=refresh
+ const valid=()=>rate.validity.valid&&Number.isSafeInteger(rate.valueAsNumber*1024)&&
+  (period.value==='all'||(start.validity.valid&&end.validity.valid&&start.value!==end.value))
+ const read=():MigrationPlan=>{
+  const bytesPerSecond=rate.valueAsNumber*1024
+  return period.value==='all'?{bytesPerSecond}:{bytesPerSecond,window:{start:start.value,end:end.value,timezone:zone}}
+ }
+ const summary=()=>valid()?planText(read()):t('请检查时段和限速|Check the schedule and speed limit|時間帯と速度制限を確認してください')
+ return {controls,valid,read,summary}
+}
+
 export function matchesScope(j:Data,want:MigrationScope|null){
  const s=j.migrationScope
  return want===null?s==null:s?.kind===want.kind&&s.value===want.value&&s.timezone===want.timezone
@@ -47,7 +99,7 @@ export function migrationTraffic(estimate:Data|null,source:string,target:string,
 }
 
 export function migrationETA(j:Data){
- if(j.kind!=='migrate'||j.status!=='queued'||!(j.remaining>0)||j.replicaCleanupWait||!['s3','sftp','node','smb','nfs'].includes(j.targetDriver))return ''
+ if(j.kind!=='migrate'||j.status!=='queued'||j.waitingForWindow||!(j.remaining>0)||j.replicaCleanupWait||!['s3','sftp','node','smb','nfs'].includes(j.targetDriver))return ''
  const seconds=j.estimatedSeconds
  if(!Number.isSafeInteger(seconds)||seconds<=0)return t('当前数据不足，暂无法估算。|Not enough reliable data to estimate yet.|現時点では推定に必要な情報が不足しています。')
  const duration=seconds<60?t('%n 秒|%n s|%n 秒').replace('%n',String(seconds)):t('%n 分钟|%n min|%n 分').replace('%n',String(Math.ceil(seconds/60)))
@@ -77,6 +129,8 @@ export function migrationPicker(changed:()=>void){
  let pending:AbortController|null=null
  const stop=()=>{pending?.abort();pending=null}
  const invalidate=()=>{confirmed.checked=false;changed()}
+ const plan=migrationPlanPicker(zone,invalidate)
+ controls.append(plan.controls)
  const read=():MigrationScope|null=>{
   if(kind.value==='all')return null
   const v=value?.value||''
@@ -170,6 +224,6 @@ export function migrationPicker(changed:()=>void){
   }
   invalidate()
  }
- return {controls,confirmation,confirmed,valid,summary,read,stop,
+ return {controls,confirmation,confirmed,valid,summary,read,stop,plan,
   lock:(locked:boolean)=>{controls.disabled=locked;confirmed.disabled=locked}}
 }

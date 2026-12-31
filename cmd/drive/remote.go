@@ -26,6 +26,7 @@ import (
 type profile struct {
 	Driver, URL, User, Secret, Region, Pin, CA, Cert, Key, Mount string
 	Approved                                                     bool
+	migrationRate                                                int64 // bytes/s, only on the claimed replica upload
 }
 
 var profiles = map[string]profile{}
@@ -146,9 +147,19 @@ func (p profile) supportsStagingRecovery() bool {
 }
 
 func execCurlTransfer(p profile, op, key string, src *os.File, dst io.Writer) (string, int) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	var pacedSeconds int64
+	if op == "PUT" && p.migrationRate > 0 {
+		st, err := src.Stat()
+		must(err)
+		// Preserve the normal timeout allowance in addition to pacing.
+		pacedSeconds = min(st.Size()/p.migrationRate, (1<<63-1)/int64(time.Second)-900)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute+time.Duration(pacedSeconds)*time.Second)
 	defer cancel()
-	args := []string{"--disable", "--config", "-", "--silent", "--fail", "--noproxy", "*", "--connect-timeout", "5", "--max-time", "880", "--proto", "=https,sftp"}
+	args := []string{"--disable", "--config", "-", "--silent", "--fail", "--noproxy", "*", "--connect-timeout", "5", "--max-time", fmt.Sprint(880 + pacedSeconds), "--proto", "=https,sftp"}
+	if op == "PUT" && p.migrationRate > 0 {
+		args = append(args, "--limit-rate", fmt.Sprint(p.migrationRate))
+	}
 	target := p.URL + "/" + key
 	switch p.Driver {
 	case "sftp":
@@ -225,7 +236,11 @@ func (p profile) transferStatus(op, key string, src *os.File, dst io.Writer, sta
 			f, e := root.OpenFile(key, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 			must(e)
 			defer f.Close()
-			_, e = io.Copy(f, src)
+			var dst io.Writer = f
+			if p.migrationRate > 0 {
+				dst = pacedMigrationWriter{dst: f, rate: p.migrationRate}
+			}
+			_, e = io.Copy(dst, src)
 			must(e)
 			must(f.Sync())
 		case "DELETE":
@@ -482,27 +497,36 @@ func (p profile) transferReadback(key string, size int64, hash string, b *bounde
 	return true
 }
 
+// Use the same eligibility before LIMIT in both the worker count and claim.
+// Only the exact pending handoff can constrain a transfer on this pool.
+const readyTransfersSQL = `
+		from transfers t join blobs b on b.id=t.object
+		left join upload_routes u on u.object=t.object and u.target=t.pool join pools p on p.id=t.pool
+		left join lateral (
+			select min(j.id) filter(where j.status='queued') as sample_job,
+				max((j."migrationPlan"->>'bytesPerSecond')::bigint) as rate,
+				bool_and(j."migrationPlan" is null or (j.status='queued' and
+					migration_window_open(j."migrationPlan",statement_timestamp()))) as ready
+			from jobs j join migration_pending m on m.job=j.id and m.object=t.object
+			where u.object is null and b.pool<>t.pool and j.kind='migrate' and j.tracked
+				and j.status in ('queued','paused','failed') and j.source=b.pool and j.target=t.pool
+				and m.skip_reason is null and m.size=b.size and m.hash=b.hash
+				and (j."migrationScope" is null or j."migrationScope"->>'awaiting'=m.object)
+			having count(*)=1
+		) plan on true
+		where plan.ready is not false and p.status='active' and not exists(select from remote_health h where h.endpoint=p.endpoint_id and halted)
+		and (p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile
+			and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id))
+		and t.status='queued' and not exists(select from live_redirect_claims where object=t.object)
+		and t.retry_at<=now()`
+
 // The returned cleanup is valid only after the worker commits the verified
 // receipt. A rolled-back or uncertain commit must retain the readable file.
 func (d *db) push() (release func()) {
 	t := d.one(`select t.*,b.size,b.hash,case when u.stage<>u.target then u.stage end as stage,
 		u.object is not null as ordinary,
-		now() as receipt_time,p.endpoint_id,
-		case when u.object is null and b.pool<>t.pool then (
-			select min(j.id) from jobs j join migration_pending m on m.job=j.id and m.object=t.object
-			where j.kind='migrate' and j.tracked and j.status='queued' and j.source=b.pool and j.target=t.pool
-				and m.skip_reason is null and m.size=b.size and m.hash=b.hash
-				and (j."migrationScope" is null or j."migrationScope"->>'awaiting'=m.object)
-			having count(*)=1
-		) end as sample_job,
-		(select ticket from transfer_unissued where pool=t.pool and object=t.object) as ticket
-		from transfers t join blobs b on b.id=t.object
-		left join upload_routes u on u.object=t.object and u.target=t.pool join pools p on p.id=t.pool
-		where p.status='active' and not exists(select from remote_health h where h.endpoint=p.endpoint_id and halted)
-		and (p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile
-			and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id))
-		and t.status='queued' and not exists(select from live_redirect_claims where object=t.object)
-		and t.retry_at<=now() order by t.retry_at limit 1 for update of t skip locked`)
+		now() as receipt_time,p.endpoint_id,plan.sample_job,plan.rate,
+		(select ticket from transfer_unissued where pool=t.pool and object=t.object) as ticket`+readyTransfersSQL+` order by t.retry_at limit 1 for update of t skip locked`)
 	if t == nil {
 		return
 	}
@@ -591,6 +615,12 @@ func (d *db) push() (release func()) {
 		checkingObject = nil
 		return found
 	}
+	// A profile is a per-call copy. Neither the marker, readback nor any
+	// other upload on this endpoint inherits the migration rate.
+	sender := p
+	if t.s("sample_job") != "" && remoteMigrationDriver(p.Driver) {
+		sender.migrationRate = t.n("rate")
+	}
 	var writeStart time.Time
 	if recoverable {
 		// Reconcile the persisted name before retransmitting after a lost
@@ -598,7 +628,7 @@ func (d *db) push() (release func()) {
 		found := (t.n("attempts") > 0 || p.Driver == "sftp") && readback()
 		if !found {
 			writeStart = time.Now()
-			if !p.stagingRequest("PUT", key, f, io.Discard) {
+			if !sender.stagingRequest("PUT", key, f, io.Discard) {
 				writeStart = time.Time{} // Conditional conflict: readback alone is not a write sample.
 			}
 			if !readback() {
@@ -620,7 +650,7 @@ func (d *db) push() (release func()) {
 		}
 		if !found {
 			writeStart = time.Now()
-			p.transfer("PUT", key, f, io.Discard)
+			sender.transfer("PUT", key, f, io.Discard)
 		}
 		readback()
 	}
@@ -817,7 +847,7 @@ func transferWorker() {
 			if capacity <= 0 {
 				return
 			}
-			n := d.one("select count(*) n from (select 1 from transfers t join pools p on p.id=t.pool where p.status='active' and not exists(select from remote_health h where h.endpoint=p.endpoint_id and halted) and (p.driver<>'node' or exists(select 1 from node_enrollments ne where ne.profile=p.profile and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id)) and t.status='queued' and not exists(select from live_redirect_claims where object=t.object) and t.retry_at<=now() limit $1) x", capacity).n("n")
+			n := d.one("select count(*) n from (select 1"+readyTransfersSQL+" limit $1) x", capacity).n("n")
 			for range n {
 				active.Add(1)
 				go func() {

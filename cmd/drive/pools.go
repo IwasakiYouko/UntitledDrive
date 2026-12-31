@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"strings"
@@ -176,9 +177,11 @@ func (c *request) pools(p []string) any {
 			return res
 		case "replicate", "migrate":
 			target := m.s("targetId")
-			var scope M
+			var scope, plan M
 			if p[2] == "migrate" {
 				c.recent()
+				m = maps.Clone(m)
+				plan = c.parseMigrationPlan(m)
 				target, scope = migrationSelection(m)
 			}
 			if target == "" || target == key {
@@ -228,10 +231,16 @@ func (c *request) pools(p []string) any {
 			if existing != nil {
 				failExtra(409, "job_exists", "已存在未结束的相关迁移或复制任务，请在后台任务中查看、重试、继续或取消", M{"job": c.enrichJob(existing)})
 			}
+			var job M
 			if scope != nil {
-				return c.queueScopedMigration(key, target, scope, checkSelectedReplicas)
+				job = c.queueScopedMigration(key, target, scope, checkSelectedReplicas)
+			} else {
+				job = c.one("insert into jobs(id,kind,source,target,tracked) values($1,$2,$3,$4,true) returning *", id(), p[2], key, target)
 			}
-			return c.enrichJob(c.one("insert into jobs(id,kind,source,target,tracked) values($1,$2,$3,$4,true) returning *", id(), p[2], key, target))
+			if plan != nil {
+				job = c.one(`update jobs set "migrationPlan"=$2::jsonb where id=$1 returning *`, job.s("id"), jsonStr(plan))
+			}
+			return c.enrichJob(job)
 		}
 	case "PATCH":
 		x := require(c.one(poolSQL+" where id=$1", key))
@@ -351,6 +360,7 @@ func (d *db) poolRetireSnapshot(pid string, preview M) M {
 		(select count(*) from transfers where pool=$1 and status='queued') "transfersQueued",
 		(select count(*) from transfers where pool=$1 and status='failed') "transfersFailed",
 		(select count(*) from transfers where pool=$1 and status='done') "transfersDone",
+		(select count(*) from migration_parts where pool=$1) "migrationParts",
 		(select count(*) from packed_staging where pool=$1) "packedStaging",
 		(select count(*) from (select id uid from users where pool=$1 union select scope_id uid from pool_rules where scope='user' and exists(select 1 from jsonb_array_elements_text(pool_ids) x(v) where x.v=$1)) pu) "pinnedUsers",
 		(select count(*) from pool_rules where scope in ('site','group') and exists(select 1 from jsonb_array_elements_text(pool_ids) x(v) where x.v=$1)) "pinnedRules",
@@ -396,6 +406,7 @@ func (d *db) poolRetireSnapshot(pid string, preview M) M {
 		{"replicas", "replicas"},
 		{"garbage", "garbage"},
 		{"transfers", "transfers"},
+		{"migrationParts", "migration_parts"},
 		{"packedStaging", "packed_staging"},
 		{"packEntries", "pack_entries"},
 	} {
@@ -426,6 +437,7 @@ func (d *db) poolRetireSnapshot(pid string, preview M) M {
 		"transfersQueued":   row.n("transfersQueued"),
 		"transfersFailed":   row.n("transfersFailed"),
 		"transfersDone":     row.n("transfersDone"),
+		"migrationParts":    row.n("migrationParts"),
 		"packedStaging":     row.n("packedStaging"),
 		"pinnedUsers":       row.n("pinnedUsers"),
 		"pinnedRules":       row.n("pinnedRules"),
@@ -842,6 +854,11 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 			j[k] = pending[k]
 		}
 	}
+	delete(j, "waitingForWindow")
+	if j.has("migrationPlan") && j.s("status") == "queued" &&
+		!d.one("select migration_window_open($1::jsonb,statement_timestamp()) ok", jsonStr(j["migrationPlan"])).b("ok") {
+		j["waitingForWindow"] = true
+	}
 	switch j.s("status") {
 	case "done":
 		j["remaining"] = int64(0)
@@ -923,7 +940,7 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 		j["remoteFailed"] = st.scopedFailed
 		j["remoteUnverified"] = st.scopedUnverified
 		if kind == "migrate" && remoteMigrationDriver(j.s("targetDriver")) && j.s("status") == "queued" &&
-			j.s("targetStatus") == "active" && !j.has("replicaCleanupWait") && awaiting != "retrying" &&
+			j.s("targetStatus") == "active" && !j.b("waitingForWindow") && !j.has("replicaCleanupWait") && awaiting != "retrying" &&
 			st.scopedFailed == 0 && st.scopedUnverified == 0 &&
 			st.trackedCount == j.n("done") && st.verifiedBytes > 0 && st.sampleDuration > 0 && rem.n("write_bytes") > 0 {
 			dp := poolMeta[dstID]
@@ -1103,7 +1120,12 @@ func inspectLocalPoolBlob(pid, blob, expectedHash string, expectedSize int64) (e
 
 // A transaction processes one immutable object. The source survives a migration.
 func (d *db) runJob() {
-	j := d.one("select * from jobs where status='queued' and kind in ('replicate','migrate') order by updated limit 1 for update")
+	// A rolling upgrade may run a final whole-pool step on the old schema.
+	eligible := ""
+	if d.one("select v from storage_revision where v=36") != nil {
+		eligible = ` and migration_window_open("migrationPlan",statement_timestamp())`
+	}
+	j := d.one("select * from jobs where status='queued' and kind in ('replicate','migrate')"+eligible+" order by updated limit 1 for update")
 	if j == nil {
 		return
 	}
@@ -1151,7 +1173,13 @@ func (d *db) runJob() {
 			}
 			q += wholeMigrationLive
 		}
-		b = d.one(q+" order by b.id limit 1", args...)
+		// Finish the reserved fragment before scanning newly arrived lower IDs.
+		if wholeDriver == "local" && j.has("migrationPlan") {
+			b = d.one(q+" and b.id=(select object from migration_parts where job=$2 order by object limit 1)", source, j.s("id"))
+		}
+		if b == nil {
+			b = d.one(q+" order by b.id limit 1", args...)
+		}
 	}
 	if b == nil {
 		st := d.jobRemoteTransferStats(j)
@@ -1193,6 +1221,7 @@ func (d *db) runJob() {
 	d.rows("savepoint run_job_step")
 	blob := b.s("id")
 	installedNew := false
+	var part M
 	committedStep := false
 	defer func() {
 		if v := recover(); v != nil {
@@ -1201,7 +1230,7 @@ func (d *db) runJob() {
 				d.rows("rollback to savepoint run_job_step")
 				d.rows("release savepoint run_job_step")
 			}()
-			if installedNew {
+			if installedNew && part == nil {
 				_ = bulk.Remove(dest + "/" + blob)
 			}
 			d.rows("update jobs set status='failed',error=$2,updated=now() where id=$1", j.s("id"), jobFailureMessage(v))
@@ -1211,7 +1240,7 @@ func (d *db) runJob() {
 	}()
 	d.checkPool("default", false)
 	d.checkPool(dest, true)
-	_, summary, evals := d.snapshotPools()
+	_, summary, evals := d.snapshotPoolsExcept(j.s("id"), blob)
 	ev := evals[dest]
 	if ev == nil || !ev.healthyForWrite {
 		failPoolUnavailableReason(ev)
@@ -1306,14 +1335,34 @@ func (d *db) runJob() {
 		}
 	}
 	if !verifiedOnDest {
+		var fragment *os.File
+		raw, _ := j["migrationPlan"].(map[string]any)
+		rate := M(raw).n("bytesPerSecond")
+		// Local copies have no separate transfer worker. Pace the actual
+		// writes here. Remote limits apply to the outbound PUT instead.
+		if ev.driver == "local" && rate > 0 {
+			part, fragment = d.migrationPart(j, b)
+			if fragment != nil {
+				defer fragment.Close()
+			}
+			if part.b("trimmed") {
+				// A recovered suffix was removed after the first snapshot.
+				_, _, fresh := d.snapshotPoolsExcept(j.s("id"), blob)
+				ev = fresh[dest]
+				if ev == nil || !ev.healthyForWrite {
+					failPoolUnavailableReason(ev)
+				}
+			}
+		}
+		left := b.n("size") - part.n("pos")
 		extraDead := int64(0)
 		if ev.driver == "local" && existingPackEntry != nil {
 			extraDead = existingPackEntry.n("length") + packHeaderSize
 		}
 		if !hasReplica {
 			needBudget := b.n("size") + extraDead
-			if !ev.canFit(b.n("size")) {
-				if ev.remoteStagingBlocked(b.n("size")) {
+			if !ev.canFit(left) {
+				if ev.remoteStagingBlocked(left) {
 					failRetryAfter(503, "pool_staging_full", "服务器正在处理较多文件，请稍后重试", 30)
 				}
 				fail(507, "capacity", "目标存储池可用空间或预算不足")
@@ -1326,12 +1375,12 @@ func (d *db) runJob() {
 			if ev.driver == "local" && ev.budget > 0 && ev.budget-ev.used-ev.deadBytes-ev.reserved < extraDead {
 				fail(507, "capacity", "目标存储池可用空间或预算不足")
 			}
-			// The temporary file still needs the full object size on disk.
+			// A resumed temporary file needs only the outstanding bytes on disk.
 			space := ev.storageFS.rawWritable
 			if ev.driver == "local" && j.s("kind") == "migrate" {
 				space = min(space, ev.fsAfterReservations)
 			}
-			if ev.hasStorageFS && space < b.n("size") {
+			if ev.hasStorageFS && space < left {
 				fail(507, "capacity", "目标存储池可用空间不足")
 			}
 			if ev.driver != "local" && j.s("kind") == "migrate" {
@@ -1345,27 +1394,68 @@ func (d *db) runJob() {
 				}
 			}
 		}
+		allow := left
+		if ev.driver == "local" && rate > 0 {
+			if part == nil && left > 0 {
+				d.reserveMigrationPart(j, b)
+				committedStep = true
+				return
+			}
+			allow = d.migrationAllowance(j.s("id"), rate, left)
+			if allow == 0 && left != 0 {
+				committedStep = true
+				return
+			}
+		}
 		src := d.open(M{"pool": source, "blob": blob, "hash": b.s("hash"), "size": b.n("size")})
 		defer src.Close()
-		tmpBase := id()
+		tmpBase, f := id(), fragment
+		var e error
+		if part != nil {
+			tmpBase = part.s("name")
+		} else {
+			f, e = bulk.OpenFile(dest+"/"+tmpBase, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+			must(e)
+		}
 		tmp := dest + "/" + tmpBase
-		f, e := bulk.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
-		must(e)
 		tmpRemoved := false
-		defer func() {
-			if f != nil {
-				_ = f.Close()
-			}
-			if !tmpRemoved {
-				_ = bulk.Remove(tmp)
-			}
-		}()
-		copied, e := io.Copy(f, src)
+		// Once reserved, the durable record owns cleanup even on I/O failure.
+		if part == nil {
+			defer func() {
+				if f != nil {
+					_ = f.Close()
+				}
+				if !tmpRemoved {
+					_ = bulk.Remove(tmp)
+				}
+			}()
+		} else {
+			_, e = f.Seek(part.n("pos"), io.SeekStart)
+			must(e)
+			_, e = src.Seek(part.n("pos"), io.SeekStart)
+			must(e)
+		}
+		var reader io.Reader = src
+		if allow < left {
+			reader = io.LimitReader(src, allow)
+		}
+		copied, e := io.Copy(f, reader)
 		must(e)
-		if copied != b.n("size") {
+		if copied != allow {
 			fail(500, "corrupt", "复制字节长度不一致")
 		}
 		must(f.Sync())
+		if part != nil {
+			pos, ok := ownedMigrationPart(part, f, tmpBase)
+			if !ok || pos != part.n("pos")+allow {
+				partConflict()
+			}
+			if allow < left {
+				d.saveMigrationPart(part, pos)
+				committedStep = true
+				return
+			}
+		}
 		_, e = f.Seek(0, 0)
 		must(e)
 		h := sha256.New()
@@ -1373,6 +1463,12 @@ func (d *db) runJob() {
 		must(e)
 		if hashed != b.n("size") || fmt.Sprintf("%x", h.Sum(nil)) != b.s("hash") {
 			fail(500, "corrupt", "目标副本校验失败")
+		}
+		if part != nil {
+			if _, ok := ownedMigrationPart(part, f, tmpBase); !ok {
+				partConflict()
+			}
+			require(d.one("delete from migration_parts where job=$1 and object=$2 and ticket=$3 returning job", j.s("id"), blob, part.s("ticket")))
 		}
 		must(f.Close())
 		f = nil
@@ -1401,12 +1497,16 @@ func (d *db) runJob() {
 					fail(503, "integrity", "目标存储池已存在校验不符的同名文件，已保留原文件并拒绝覆盖")
 				}
 				syncJobPoolFn(dest)
-				if rmErr := removeJobTmpFn(tmp); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				if part != nil {
+					if !removeMigrationPart(part) {
+						partConflict()
+					}
+				} else if rmErr := removeJobTmpFn(tmp); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 					must(rmErr)
 				}
 				tmpRemoved = true
 				syncJobPoolFn(dest)
-			} else if isRenameNoReplaceUnsupported(renameErr) {
+			} else if part == nil && isRenameNoReplaceUnsupported(renameErr) {
 				// Compatibility fallback only when the kernel/filesystem explicitly lacks RENAME_NOREPLACE.
 				if linkErr := linkJobBlobFn(tmp, dest+"/"+blob); linkErr == nil {
 					installedNew = true

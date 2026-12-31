@@ -88,6 +88,7 @@ var storageMigrations = []storageMigrationStep{
 	{rev: 33, apply: func(d *db) { d.rows(migrationScopeMigration) }},
 	{rev: 34, apply: func(d *db) { d.rows(migrationExpiryMigration) }},
 	{rev: 35, apply: func(d *db) { d.rows(migrationReadbackMigration) }},
+	{rev: 36, apply: func(d *db) { d.rows(migrationPlanMigration) }},
 }
 
 func expectedStorageRevision() int64 {

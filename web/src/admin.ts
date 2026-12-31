@@ -10,7 +10,7 @@ import {
 } from './ui'
 
 import {backupDirHint,backupSameDiskNotice,backupSeparationUnknownNotice,backupSeparateFsNotice} from './backup_notices'
-import {migrationPicker,migrationTraffic,migrationETA,scopeLabel,scopeText,matchesScope,migrationSkips,endedWithSkips,type MigrationScope} from './migration_scope'
+import {migrationPicker,migrationTraffic,migrationETA,scopeLabel,migrationSummary,matchesScope,matchesPlan,migrationSkips,endedWithSkips,type MigrationPlan,type MigrationScope} from './migration_scope'
 export {adminPages}
 const transfersLabel='远端传输|Remote transfers|リモート転送'
 let permOpenSeq=0
@@ -295,11 +295,15 @@ function formatPoolReservedValue(p:Data):string{
  const total=p.reserved
  const up=finiteNonNeg(p.uploadReserved)?p.uploadReserved:0
  const cp=finiteNonNeg(p.copyReserved)?p.copyReserved:0
- if(cp>0){
-  const effUp=finiteNonNeg(p.uploadReserved)?up:Math.max(0,total-cp)
-  return `${size(total)}（${t('含上传|incl. upload|うちアップロード')} ${size(effUp)} · ${t('正在写入的跨所有者复制|active cross-owner copy|書込中の所有者間コピー')} ${size(cp)}）`
+ const mg=finiteNonNeg(p.migrationReserved)?p.migrationReserved:0
+ const details:string[]=[]
+ if(cp>0||mg>0){
+  const effUp=finiteNonNeg(p.uploadReserved)?up:Math.max(0,total-cp-mg)
+  details.push(t('含上传|incl. upload|うちアップロード')+' '+size(effUp))
+  if(cp>0)details.push(t('正在写入的跨所有者复制|active cross-owner copy|書込中の所有者間コピー')+' '+size(cp))
+  if(mg>0)details.push(t('迁移预占|Migration reservation|移行予約')+' '+size(mg))
  }
- return size(total)
+ return size(total)+(details.length?'（'+details.join(' · ')+'）':'')
 }
 function formatPoolReservedFact(p:Data):string{
  return `${t(poolReservedLabel)}：${formatPoolReservedValue(p)}`
@@ -425,6 +429,7 @@ function formatPoolJobError(err:unknown):string{
   return reason+t('源内容已保留。请在旧副本回收后重试此任务。|The source content is intact. Retry this job after cleanup.|元のデータは保持されています。回収後にこのタスクを再試行してください。')
  }
  if(s.includes('迁移缺少有效的远端传输记录'))return t('无法确认远端传输记录，当前对象仍在源池。|Remote transfer record unavailable. The current object remains on the source pool.|リモート転送記録を確認できません。対象は移行元に残っています。')
+ if(s.includes('迁移临时文件身份无法核实'))return t('无法确认临时文件属于本次迁移。任务已停止，原文件已保留。请检查目标池后重试。|The temporary file could not be verified as part of this migration. The job stopped and the original file was kept. Check the target pool before retrying.|一時ファイルがこの移行のものか確認できないため、タスクを停止しました。元のファイルは保持されています。移行先プールを確認してから再試行してください。')
  if(s.includes('迁移范围已失效'))return t('迁移范围已失效或对象归属已变化，请核对后重试或取消任务。|The migration scope or object ownership changed. Check it before retrying or cancel the job.|移行範囲が無効になったか所有者が変わりました。確認して再試行するかタスクを中止してください。')
  if(s.includes('存储目录不可访问或不可写'))return t('存储目录不可访问或不可写，请检查磁盘挂载与权限后重试。|Storage directory is not accessible or writable. Check disk mounts and permissions before retrying.|ストレージディレクトリにアクセスまたは書き込みできません。マウントと権限を確認してから再試行してください。')
  return s
@@ -516,7 +521,7 @@ function jobActionButtons(j:Data,onUpdated:(closedEarly?:boolean,startToken?:num
  const isTranscode=String(j.kind||'')==='transcode'
  const isProbe=String(j.kind||'')==='probe'
  const isCopy=String(j.kind||'')==='copy'
- const scopePart=j.kind==='migrate'?' · '+t(scopeLabel)+'：'+scopeText(j.migrationScope):''
+ const scopePart=j.kind==='migrate'?' · '+t(scopeLabel)+'：'+migrationSummary(j):''
  const labelFor=(op:string)=>{
   if(isTranscode){
    const baseLabel=statusName('transcode')+' · '+String(j.fileName||j.source||j.id)+(j.ownerUsername?'（'+String(j.ownerUsername)+'）':'')
@@ -908,7 +913,7 @@ function poolJobDetailFacts(j:Data):HTMLElement{
   const value=addRow(migrationTimeLabel,eta)
   if(j.estimatedSeconds)value.dataset.migrationEta=jid
  }
- if(kind==='migrate')addRow(scopeLabel,scopeText(j.migrationScope))
+ if(kind==='migrate')addRow(scopeLabel,migrationSummary(j))
  if(skipped)addRow('未迁移明细|Skipped items|未移行の内訳',skipped)
  addRow(labels.sourceName,formatPoolJobEndpoint(j.sourceName,j.source,'source'))
  addRow(labels.targetName,formatPoolJobEndpoint(j.targetName,j.target,'target'))
@@ -961,7 +966,7 @@ function poolJobProgress(j:Data,compact=false,signal?:AbortSignal,notices?:Map<s
  const isRemoteTarget=Boolean(scope)||(Boolean(j.targetDriver)&&j.targetDriver!=='local')
  const parts:Child[]=[
   hint(t('任务编号|Job ID|タスクID')+'：'+(jid||t(unknownCap))),
-  kind==='migrate'&&h('p','muted wrap',t(scopeLabel)+'：'+scopeText(j.migrationScope)),
+  kind==='migrate'&&h('p','muted wrap',t(scopeLabel)+'：'+migrationSummary(j)),
   hint(t(labels.done)+'：'+(doneCount===null?t(unknownCap):String(doneCount)))
  ]
  if(remCount!==null){
@@ -1258,6 +1263,8 @@ function retireBlockerEntries(pool:Data,retire:Data,onNav?:()=>void,onRefresh?:(
     :l==='ja'?`リモート転送記録が ${total} 件残っています（待機 ${qCnt}・失敗 ${fCnt}・同期済 ${dCnt}）。失敗／待機を解消し、参照解除後の同期削除完了を待ってください（強制消込なし）。`
     :`仍有 ${total} 条远端转存记录（待传 ${qCnt}、失败 ${fCnt}、已同步 ${dCnt}）。请处理失败/在途传输，并待引用解除后经远端同步删除确认清空（无强制清账入口）。`
    listOut.push({text,actions:[btn(transfersLabel,()=>openTransfers(String(pool.id||''),{poolName:String(pool.name||pool.id||''),signal}),'outline')]})
+  }else if(code==='migration_parts'){
+   listOut.push({text:t('迁移临时文件尚未清理完毕。请检查目标池是否可写，待后台清理后再退池。|Migration temporary files are still pending cleanup. Check that the target pool is writable and wait for cleanup before retiring it.|移行用の一時ファイルの整理が完了していません。移行先プールが書き込み可能か確認し、整理が済んでから廃止してください。')})
   }else if(code==='packed_staging'){
    const n=Number(retire.packedStaging||0)
    listOut.push({
@@ -5527,7 +5534,7 @@ function records(key:string,signal?:AbortSignal){
      let sourceBlockedMsg=''
      let targetWarnMsg=''
      let refreshErrMsg=''
-     type PoolAttempt={targetId:string; targetLabel:string; scope:MigrationScope|null; preJobIds:Set<string>; preJobIdsReliable:boolean}
+     type PoolAttempt={targetId:string; targetLabel:string; scope:MigrationScope|null; plan:MigrationPlan|null; preJobIds:Set<string>; preJobIdsReliable:boolean}
      let uncertainAttempt:PoolAttempt|null=null
      let uncertainCandidates:Data[]=[]
      let uncertainMsg=''
@@ -5613,7 +5620,7 @@ function records(key:string,signal?:AbortSignal){
       try{
        const latestJobs=await list('/admin/jobs',ctrl.signal)
        if(closed||signal?.aborted||ctrl.signal.aborted||mySeq!==verifySeq||!dialog?.open)return
-       const exactMatches=latestJobs.filter(j=>isPlainObj(j)&&j.kind===op&&j.source===sourceId&&j.target===attempt.targetId&&matchesScope(j,attempt.scope))
+       const exactMatches=latestJobs.filter(j=>isPlainObj(j)&&j.kind===op&&j.source===sourceId&&j.target===attempt.targetId&&matchesScope(j,attempt.scope)&&matchesPlan(j,attempt.plan))
        const srcLbl=poolDisplayLabel(curSource)
        if(attempt.preJobIdsReliable){
         const newMatches=exactMatches.filter(j=>typeof j.id==='string'&&j.id.trim()!==''&&!attempt.preJobIds.has(j.id.trim()))
@@ -5663,7 +5670,7 @@ function records(key:string,signal?:AbortSignal){
       const dstSummary=selectedObj
        ?`${t(labels.targetName)}：${poolDisplayLabel(selectedObj)} · ${statusName(poolEffectiveStatus(selectedObj))} · ${t(labels.writable)} ${formatPoolWritable(selectedObj)}`
        :`${t(labels.targetName)}：${t('尚未选择有效目标存储池（已阻止提交）|No valid target pool selected (submission blocked)|有効な移行先プールが未選択です（送信停止）')}`
-      summaryBox.textContent=`${t('确认摘要|Confirmation summary|確認サマリー')}：${srcSummary} → ${dstSummary}${picker?' · '+picker.summary():''}`
+      summaryBox.textContent=`${t('确认摘要|Confirmation summary|確認サマリー')}：${srcSummary} → ${dstSummary}${picker?' · '+picker.summary()+' · '+picker.plan.summary():''}`
       const activeAlert=sourceBlockedMsg||refreshErrMsg||targetWarnMsg
       alertBox.textContent=activeAlert
       alertBox.hidden=!activeAlert
@@ -5682,7 +5689,7 @@ function records(key:string,signal?:AbortSignal){
         const crTxt=rawCr?date(String(rawCr)):t(unknownCap)
         const upTxt=rawUp&&String(rawUp)!==String(rawCr)?` · ${t(labels.updatedAt)}：${date(String(rawUp))}`:''
         return h('li','envCheckItem stack unknown',
-         h('small','wrap',`${t('可能相关任务（非本次确认依据）|Possibly related job (not proof of this request)|関連候補タスク（今回確定の根拠ではありません）')} · ${pairTxt}${j.kind==='migrate'?' · '+scopeText(j.migrationScope):''} · ${t('任务编号|Job ID|タスクID')}：${jid} · ${t(labels.status)}：${jst} · ${t(labels.createdAt)}：${crTxt}${upTxt}`)
+         h('small','wrap',`${t('可能相关任务（非本次确认依据）|Possibly related job (not proof of this request)|関連候補タスク（今回確定の根拠ではありません）')} · ${pairTxt}${j.kind==='migrate'?' · '+migrationSummary(j):''} · ${t('任务编号|Job ID|タスクID')}：${jid} · ${t(labels.status)}：${jst} · ${t(labels.createdAt)}：${crTxt}${upTxt}`)
         )
        })):null
        verifyJobsBtn=btn('核实任务列表|Verify in jobs list|タスク一覧で確認',()=>void verifyInJobsList(),'outline')
@@ -5880,7 +5887,11 @@ function records(key:string,signal?:AbortSignal){
       if(picker&&(!picker.valid()||!picker.confirmed.checked)){
        throw Error(t('请核对迁移范围后确认。|Check and confirm the migration scope.|移行範囲を確認してください。'))
       }
+      if(picker&&!picker.plan.valid()){
+       throw Error(t('请检查时段和限速。|Check the schedule and speed limit.|時間帯と速度制限を確認してください。'))
+      }
       const selectedScope=picker?.read()??null
+      const plan=picker?.plan.read()??null
       if(picker&&remoteTarget(chosenObj)&&remoteInput.value!==remotePhrase){
        remoteInput.focus()
        throw Error(t('请输入「启用远端存储」确认外传。|Type “启用远端存储” to confirm remote transfer.|「启用远端存储」と入力して外部転送を確認してください。'))
@@ -5892,7 +5903,7 @@ function records(key:string,signal?:AbortSignal){
        syncSubmitState()
        throw Error(t('该存储池已有同类任务提交正在等待服务器响应，请稍候完成后再操作。|A submission for this pool and operation is already awaiting server response; wait for it to finish.|このプールに対する同種の送信がサーバー応答待ちです。完了までお待ちください。'))
       }
-      const attemptMeta:PoolAttempt={targetId:chosenId,targetLabel:chosenLabel,scope:selectedScope,preJobIds,preJobIdsReliable}
+      const attemptMeta:PoolAttempt={targetId:chosenId,targetLabel:chosenLabel,scope:selectedScope,plan,preJobIds,preJobIdsReliable}
       poolOpInFlightKeys.add(opLockKey)
       const mySubmitSeq=++submitSeq
       const ctrl=new AbortController()
@@ -5901,11 +5912,12 @@ function records(key:string,signal?:AbortSignal){
       submitting=true
       syncSubmitState()
       try{
-       const body=selectedScope?{selection:{targetId:chosenId,...selectedScope}}:{targetId:chosenId}
+       const body:Data=selectedScope?{selection:{targetId:chosenId,...selectedScope}}:{targetId:chosenId}
+       if(plan)body.migrationPlan=plan
        const res=await api<Data>(item+'/'+op,'POST',body,ctrl.signal)
        if(mySubmitSeq!==submitSeq||ctrl.signal.aborted)return
        const rawSt=typeof res?.status==='string'?res.status.trim():''
-       const hasBaseReceipt=isPlainObj(res)&&typeof res.id==='string'&&res.id.trim()!==''&&res.kind===op&&res.source===sourceId&&res.target===chosenId&&matchesScope(res,selectedScope)
+       const hasBaseReceipt=isPlainObj(res)&&typeof res.id==='string'&&res.id.trim()!==''&&res.kind===op&&res.source===sourceId&&res.target===chosenId&&matchesScope(res,selectedScope)&&matchesPlan(res,plan)
        const knownStatus=KNOWN_POOL_JOB_STATUSES.has(rawSt)
        if(!hasBaseReceipt||!knownStatus){
         enterUncertainFor(attemptMeta,hasBaseReceipt&&rawSt!==''
@@ -5942,7 +5954,7 @@ function records(key:string,signal?:AbortSignal){
           :jst==='running'
            ?t('%k任务已受理并正在进行中（尚未完成，任务编号 %id，来源 %s → 目标 %d），请在「后台任务」查看真实进展。|%k job accepted and running (not finished yet, Job ID %id, %s → %d). Check Jobs for real progress.|%kタスクを受理し実行中です（未完了・タスクID %id・%s → %d）。「タスク一覧」で進捗を確認してください。').replace('%k',statusName(op)).replace('%id',jid).replace('%s',receiptSrc).replace('%d',receiptDst)
            :`${t(queuedToast)}（${t('任务编号|Job ID|タスクID')}：${jid} · ${statusName(jst)} · ${receiptSrc} → ${receiptDst}）`
-       const acceptedMsg=op==='migrate'?receiptMsg+' · '+t(scopeLabel)+'：'+scopeText(res.migrationScope):receiptMsg
+       const acceptedMsg=op==='migrate'?receiptMsg+' · '+t(scopeLabel)+'：'+migrationSummary(res):receiptMsg
        if(closed||signal?.aborted||!dialog?.open){
         syncSubmitState()
         toast(acceptedMsg,badStatus)
@@ -5976,7 +5988,7 @@ function records(key:string,signal?:AbortSignal){
         const ejRawSt=typeof ej.status==='string'?ej.status.trim():''
         const ejSt=ejRawSt?(KNOWN_POOL_JOB_STATUSES.has(ejRawSt)?statusName(ejRawSt):`${t(unknownCap)}（${ejRawSt}）`):t(unknownCap)
         const ejPair=`${formatPoolJobEndpoint(ej.sourceName,ej.source,'source')} → ${formatPoolJobEndpoint(ej.targetName,ej.target,'target')}`
-        shownErr=Error(`${message(e)}（${ejKind} · ${ejPair}${ej.kind==='migrate'?' · '+scopeText(ej.migrationScope):''} · ${t('任务编号|Job ID|タスクID')}：${ejId} · ${t(labels.status)}：${ejSt}）`)
+        shownErr=Error(`${message(e)}（${ejKind} · ${ejPair}${ej.kind==='migrate'?' · '+migrationSummary(ej):''} · ${t('任务编号|Job ID|タスクID')}：${ejId} · ${t(labels.status)}：${ejSt}）`)
        }
        if(closed||signal?.aborted||!dialog?.open){
         toast(`${poolDisplayLabel(curSource)} → ${chosenLabel}：${message(shownErr)}`,true)
