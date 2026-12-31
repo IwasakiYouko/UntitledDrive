@@ -10,7 +10,9 @@ import (
 	"math"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -434,7 +436,7 @@ func (d *db) enrichJobs(rows []M) []M {
 		return rows
 	}
 	poolMeta := map[string]M{}
-	for _, p := range d.rows("select id,name,driver,status from pools") {
+	for _, p := range d.rows("select id,name,driver,status,marker,profile from pools") {
 		poolMeta[p.s("id")] = p
 	}
 	hasTranscode := false
@@ -496,7 +498,7 @@ func (d *db) enrichJob(j M) M {
 		return j
 	}
 	poolMeta := map[string]M{}
-	for _, p := range d.rows("select id,name,driver,status from pools where id in ($1,$2)", j.s("source"), j.s("target")) {
+	for _, p := range d.rows("select id,name,driver,status,marker,profile from pools where id in ($1,$2)", j.s("source"), j.s("target")) {
 		poolMeta[p.s("id")] = p
 	}
 	d.fillJobProgress(j, poolMeta)
@@ -596,6 +598,43 @@ func (d *db) fillTranscodeJob(j M, userNames map[string]string, mediaCfg M) {
 	}
 }
 
+// Timing is display-only, local to the worker process. Keep only the most
+// recent actual PUT + readback per job. Expire it after one minute even
+// when maintenance keeps advancing jobs.updated without moving content.
+const migrationSampleAge = time.Minute
+
+type migrationSample struct {
+	object, key, endpoint, receipt string
+	finished                       time.Time
+	elapsed                        time.Duration
+}
+
+var migrationSamples = struct {
+	sync.Mutex
+	byJob map[string]migrationSample
+}{byJob: make(map[string]migrationSample)}
+
+func rememberMigrationSample(job string, sample migrationSample) {
+	migrationSamples.Lock()
+	defer migrationSamples.Unlock()
+	for id, old := range migrationSamples.byJob {
+		if time.Since(old.finished) >= migrationSampleAge {
+			delete(migrationSamples.byJob, id)
+		}
+	}
+	migrationSamples.byJob[job] = sample
+}
+
+func recentMigrationSample(job string) migrationSample {
+	migrationSamples.Lock()
+	defer migrationSamples.Unlock()
+	s := migrationSamples.byJob[job]
+	if age := time.Since(s.finished); age < 0 || age >= migrationSampleAge {
+		return migrationSample{}
+	}
+	return s
+}
+
 type remoteTransferStats struct {
 	isRemote         bool
 	scope            string
@@ -607,7 +646,7 @@ type remoteTransferStats struct {
 	poolQueued       int64
 	poolFailed       int64
 	verifiedBytes    int64
-	elapsedMillis    int64
+	sampleDuration   time.Duration
 }
 
 // jobRemoteTransferStats verifies completion per job using drive.job_objects for tracked jobs
@@ -634,25 +673,27 @@ func (d *db) jobRemoteTransferStats(j M) remoteTransferStats {
 			}
 		}
 		var scoped M
+		var sample migrationSample
 		if kind == "migrate" {
-			// Effective progress through the last verified switch, not link speed.
+			// Both timestamps are transaction starts. Verify the exact receipt
+			// and job membership, not the order of the two transactions.
+			sample = recentMigrationSample(jid)
 			scoped = d.one(`select
 				count(*) tracked,
-				case when bool_and(b_dst.id is not null and t.status is not distinct from 'done' and t.updated<=jo.created)
-					and bool_or(t.updated>=nullif($3,'')::timestamptz and b_dst.size>0)
-					and exists(select from pools p where p.id=$2 and p.status='active'
+				case when bool_and(b_dst.id is not null and t.status is not distinct from 'done')
+					and exists(select from pools p where p.id=$2 and p.status='active' and p.endpoint_id=$6
 						and not exists(select from remote_health h where h.endpoint=p.endpoint_id and h.halted)
 						and (p.driver<>'node' or exists(select from node_enrollments ne where ne.profile=p.profile
 							and ne.status='approved' and encode(sha256(convert_to(ne.endpoint,'UTF8')),'hex')=p.endpoint_id)))
-					then sum(b_dst.size) end verified_bytes,
-				floor(extract(epoch from (max(jo.created)-nullif($3,'')::timestamptz))*1000)::bigint elapsed_ms,
+					then max(b_dst.size) filter(where jo.object=$3 and t.remote_name=$4
+						and t.updated=nullif($5,'')::timestamptz) end verified_bytes,
 				count(*) filter(where exists(select 1 from blobs b where b.id=jo.object) and b_dst.id is not null and t.status='queued') queued,
 				count(*) filter(where exists(select 1 from blobs b where b.id=jo.object) and b_dst.id is not null and t.status='failed') failed,
 				count(*) filter(where exists(select 1 from blobs b where b.id=jo.object) and (b_dst.id is null or t.object is null or t.status not in ('done','queued','failed'))) unverified
 				from job_objects jo
 				left join blobs b_dst on b_dst.id=jo.object and b_dst.pool=$2
 				left join transfers t on t.pool=$2 and t.object=jo.object
-				where jo.job=$1`, jid, dstID, j.s("created"))
+				where jo.job=$1`, jid, dstID, sample.object, sample.key, sample.receipt, sample.endpoint)
 		} else {
 			scoped = d.one(`select
 				count(*) tracked,
@@ -675,7 +716,7 @@ func (d *db) jobRemoteTransferStats(j M) remoteTransferStats {
 			isRemote:         true,
 			scope:            "job",
 			verifiedBytes:    scoped.n("verified_bytes"),
-			elapsedMillis:    scoped.n("elapsed_ms"),
+			sampleDuration:   sample.elapsed,
 			trackedCount:     tcnt,
 			missingTracked:   missing,
 			scopedQueued:     scoped.n("queued"),
@@ -783,11 +824,13 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 				where m.job=j.id and m.object=(j."migrationScope"->>'awaiting') and m.skip_reason is null) awaiting,
 			p.* from jobs j cross join lateral
 			(select count(*) filter(where skip_reason is null) cnt,
-				coalesce(sum(size) filter(where skip_reason is null),0) bytes,
+				coalesce(sum(m.size) filter(where skip_reason is null),0) bytes,
+				coalesce(sum(m.size) filter(where skip_reason is null and sent.object is null),0) write_bytes,
 				count(*) filter(where skip_reason='unreferenced') "skippedUnreferenced",
 				count(*) filter(where skip_reason='date_changed') "skippedDateChanged"
-			 from migration_pending where job=j.id) p
-			where j.id=$1`, j.s("id")))
+			 from migration_pending m left join transfers sent on $2::boolean and sent.pool=j.target
+				and sent.object=m.object and sent.status='done' where m.job=j.id) p
+			where j.id=$1`, j.s("id"), isRemote))
 		j["skippedItems"] = pending.n("skippedUnreferenced") + pending.n("skippedDateChanged")
 		for _, k := range []string{"status", "done", "updated", "error", "skippedUnreferenced", "skippedDateChanged"} {
 			j[k] = pending[k]
@@ -823,11 +866,14 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 		rem := pending
 		if rem == nil {
 			if kind == "migrate" {
-				q := "select count(*) cnt,coalesce(sum(size),0) bytes from blobs b where b.pool=$1"
 				if remoteMigrationDriver(j.s("targetDriver")) && d.migrationRefsVisible() {
-					q += wholeRemoteLive
+					rem = d.one(`select count(*) cnt,coalesce(sum(b.size),0) bytes,
+						coalesce(sum(b.size) filter(where t.status is distinct from 'done'),0) write_bytes
+						from blobs b left join transfers t on t.pool=$2 and t.object=b.id
+						where b.pool=$1`+wholeRemoteLive, srcID, dstID)
+				} else {
+					rem = d.one("select count(*) cnt,coalesce(sum(size),0) bytes from blobs b where b.pool=$1", srcID)
 				}
-				rem = d.one(q, srcID)
 			} else {
 				rem = d.one("select count(*) cnt,coalesce(sum(size),0) bytes from blobs b where b.pool=$1 and not exists(select 1 from replicas r where r.blob=b.id and r.pool=$2)", srcID, dstID)
 			}
@@ -871,9 +917,13 @@ func (d *db) fillJobProgress(j M, poolMeta map[string]M) {
 		if kind == "migrate" && remoteMigrationDriver(j.s("targetDriver")) && j.s("status") == "queued" &&
 			j.s("targetStatus") == "active" && !j.has("replicaCleanupWait") && awaiting != "retrying" &&
 			st.scopedFailed == 0 && st.scopedUnverified == 0 &&
-			st.trackedCount == j.n("done") && st.verifiedBytes > 0 && st.elapsedMillis > 0 && rem.n("bytes") > 0 {
-			seconds := float64(rem.n("bytes")) / float64(st.verifiedBytes) * float64(st.elapsedMillis) / 1000
-			j["estimatedSeconds"] = math.Ceil(seconds)
+			st.trackedCount == j.n("done") && st.verifiedBytes > 0 && st.sampleDuration > 0 && rem.n("write_bytes") > 0 {
+			dp := poolMeta[dstID]
+			p := profiles[dp.s("profile")]
+			if p.Approved && p.Driver == dp.s("driver") && bulk != nil && poolSentinelMatches(dstID, dp.s("marker")) {
+				seconds := float64(rem.n("write_bytes")) / float64(st.verifiedBytes) * st.sampleDuration.Seconds()
+				j["estimatedSeconds"] = math.Ceil(seconds)
+			}
 		}
 		if st.isRemote {
 			j["remoteScope"] = st.scope

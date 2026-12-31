@@ -482,6 +482,14 @@ func (p profile) stagedReadback(key string, size int64, hash string) bool {
 func (d *db) push() (release func()) {
 	t := d.one(`select t.*,b.size,b.hash,case when u.stage<>u.target then u.stage end as stage,
 		u.object is not null as ordinary,
+		now() as receipt_time,p.endpoint_id,
+		case when u.object is null and b.pool<>t.pool then (
+			select min(j.id) from jobs j join migration_pending m on m.job=j.id and m.object=t.object
+			where j.kind='migrate' and j.tracked and j.status='queued' and j.source=b.pool and j.target=t.pool
+				and m.skip_reason is null and m.size=b.size and m.hash=b.hash
+				and (j."migrationScope" is null or j."migrationScope"->>'awaiting'=m.object)
+			having count(*)=1
+		) end as sample_job,
 		(select ticket from transfer_unissued where pool=t.pool and object=t.object) as ticket
 		from transfers t join blobs b on b.id=t.object
 		left join upload_routes u on u.object=t.object and u.target=t.pool join pools p on p.id=t.pool
@@ -566,12 +574,16 @@ func (d *db) push() (release func()) {
 	if ticket := t.s("ticket"); ticket != "" {
 		consumeUnissued(pool, obj, key, ticket)
 	}
+	var writeStart time.Time
 	if recoverable {
 		// Reconcile the persisted name before retransmitting after a lost
 		// reply. SFTP has no conditional create, so check even on first use.
 		found := (t.n("attempts") > 0 || p.Driver == "sftp") && p.stagedReadback(key, t.n("size"), t.s("hash"))
 		if !found {
-			p.stagingRequest("PUT", key, f, io.Discard)
+			writeStart = time.Now()
+			if !p.stagingRequest("PUT", key, f, io.Discard) {
+				writeStart = time.Time{} // Conditional conflict: readback alone is not a write sample.
+			}
 			if !p.stagedReadback(key, t.n("size"), t.s("hash")) {
 				fail(503, "remote", "远端对象尚未确认")
 			}
@@ -590,10 +602,12 @@ func (d *db) push() (release func()) {
 			key = id()
 		}
 		if !found {
+			writeStart = time.Now()
 			p.transfer("PUT", key, f, io.Discard)
 		}
 		p.read(key, t.n("size"), t.s("hash"), io.Discard)
 	}
+	verifiedAt := time.Now()
 	if stage != "" {
 		claim := token
 		token = ""
@@ -627,6 +641,13 @@ func (d *db) push() (release func()) {
 		) select object from finished`, pool, obj, key, t.s("remote_name")))
 	} else {
 		d.rows("update transfers set remote_name=$3,status='done',updated=now() where pool=$1 and object=$2", pool, obj, key)
+	}
+	if job := t.s("sample_job"); job != "" && remoteMigrationDriver(p.Driver) && !writeStart.IsZero() && t.n("size") > 0 {
+		// The receipt is usable only after the matching transfer and switch commit.
+		rememberMigrationSample(job, migrationSample{
+			object: obj, key: key, endpoint: t.s("endpoint_id"), receipt: t.s("receipt_time"),
+			finished: verifiedAt, elapsed: verifiedAt.Sub(writeStart),
+		})
 	}
 	if stage != "" {
 		return func() { d.releaseStage(obj) }

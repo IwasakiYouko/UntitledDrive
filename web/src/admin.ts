@@ -824,7 +824,7 @@ function poolJobCleanupWait(j:Data):string{
  }
  return t('正在等待回收目标池的到期副本。|Waiting for the expired replica in the target pool to be reclaimed.|移行先プールの期限切れレプリカの回収を待っています。')
 }
-const migrationTimeLabel='预计剩余时间|Estimated time remaining|推定残り時間'
+const migrationTimeLabel='预计剩余传输时间|Estimated remaining transfer time|残りの転送時間（目安）'
 function poolJobDetailFacts(j:Data):HTMLElement{
  const box=div()
  const addRow=(labelKey:string,val:string)=>{
@@ -5107,6 +5107,11 @@ function records(key:string,signal?:AbortSignal){
  const rows:Data[]=key==='pools'?rawRows.filter(isPlainObj):(rawRows as Data[])
  const badPoolRowsCount=key==='pools'?rawRows.length-rows.length:0
  if(signal?.aborted)return []
+ if(key==='pools'){
+  // The pool snapshot can already show a lost mount while the job is queued.
+  const available=new Set(rows.filter(p=>poolEffectiveStatus(p)==='active').map(p=>p.id))
+  for(const j of poolJobs)if(j.kind==='migrate'&&!available.has(j.target))delete j.estimatedSeconds
+ }
  const activePoolJobs=poolJobs.filter(j=>(j.kind==='migrate'||j.kind==='replicate')&&!['done','cancelled'].includes(String(j.status||'')))
  const table=div(),filter=input('q','search')
  const poolLocateNotice=div()

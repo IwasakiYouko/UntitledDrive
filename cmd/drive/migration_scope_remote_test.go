@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestScopedRemoteMigrationReceipt(t *testing.T) {
@@ -38,10 +39,8 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	}
 	seed(src, "move", "data")
 	otherPool := src
-	remaining := int64(1)
 	if whole {
 		otherPool = "default"
-		remaining = 2
 	}
 	seed(otherPool, "other", "x")
 	d.rows("insert into replicas(blob,pool) values('other',$1)", dst)
@@ -112,6 +111,14 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	if e := preview(primaries); e.n("objects") != 1 || e.n("writeBytes") != 4 || e.n("reusableBytes") != 0 {
 		t.Fatalf("wrong initial target traffic inputs: %v", e)
 	}
+	next, latePool := "late", dst
+	total, versions := int64(9), int64(3)
+	if !whole {
+		// Leave one selected object after the first verified switch.
+		seed(src, "tail", "tail")
+		next, latePool = "tail", src
+		total, versions = 13, 4
+	}
 	rec := callDrive("POST", "/api/v1/admin/pools/"+src+"/migrate", admin,
 		strings.NewReader(jsonStr(request)), map[string]string{"Content-Type": "application/json"})
 	if rec.Code != 200 {
@@ -131,9 +138,9 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	checkSource := func() {
 		t.Helper()
 		if d.one("select pool from blobs where id='move'").s("pool") != src || !d.verifyBlob(src, "move", digest("data"), 4) ||
-			d.one("select object from migration_pending where job=$1", job).s("object") != "move" ||
+			d.one("select object from migration_pending where job=$1 and object='move'", job) == nil ||
 			d.one("select object from job_objects where job=$1", job) != nil ||
-			d.one(poolSQL+" where id=$1", dst).n("used") != 5 || d.user(owner).n("used") != 9 {
+			d.one(poolSQL+" where id=$1", dst).n("used") != 5 || d.user(owner).n("used") != total {
 			t.Fatal("unconfirmed transfer changed source, manifest or accounting")
 		}
 	}
@@ -179,12 +186,12 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 		seed(src, "late", "late")
 	}
 	if j := step(); j.has("estimatedSeconds") || j.has("migrationScope") == whole || j.s("status") != "queued" || j.n("done") != 0 ||
-		j.n("remaining") != remaining || j.n("remotePending") != 1 {
+		j.n("remaining") != 2 || j.n("remotePending") != 1 {
 		t.Fatalf("staging counted as completed migration: %v", j)
 	}
 	checkSource()
 
-	if e := preview(3); e.n("objects") != 2 || e.has("writeBytes") || e.has("reusableBytes") {
+	if e := preview(versions); e.n("objects") != versions-1 || e.has("writeBytes") || e.has("reusableBytes") {
 		t.Fatalf("pending transfer treated as predictable traffic: %v", e)
 	}
 
@@ -263,7 +270,7 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	}
 	reject = false
 	push("move")
-	if e := preview(3); e.n("objects") != 2 || e.n("writeBytes") != 4 || e.n("reusableBytes") != 4 {
+	if e := preview(versions); e.n("objects") != versions-1 || e.n("writeBytes") != total-5 || e.n("reusableBytes") != 4 {
 		t.Fatalf("verified replica counted as a new upload: %v", e)
 	}
 	checkSource()
@@ -272,28 +279,61 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	if string(stored) != "data" || readbacks != 1 {
 		t.Fatal("first object not verified exactly once")
 	}
-	latePool, used := src, int64(5)
-	if whole {
-		if j.s("status") != "queued" || j.n("done") != 1 || j.n("remaining") != 1 || j.n("remotePending") != 1 || j.n("estimatedSeconds") <= 0 {
-			t.Fatalf("whole-pool job lost its live scan: %v", j)
-		}
-		push("late")
-		step()
-		j = step()
-		if string(stored) != "late" || readbacks != 2 {
-			t.Fatal("new source object not verified exactly once")
-		}
-		latePool, used = dst, 9
+	if j.s("status") != "queued" || j.n("done") != 1 || j.n("remaining") != 1 || j.n("remotePending") != 1 || j.n("estimatedSeconds") <= 0 {
+		t.Fatalf("expected a fresh estimate after the verified switch: %v", j)
 	}
-	if j.s("status") != "done" || j.n("done") != remaining || j.n("trackedObjects") != remaining ||
+	// Model an old enqueue and a switch transaction that began before the
+	// receipt transaction. Neither duration belongs to the actual PUT.
+	readProgress := func() M { return d.enrichJob(d.one("select * from jobs where id=$1", job)) }
+	d.rows("begin")
+	d.rows("update jobs set created=created-interval '1 day' where id=$1", job)
+	d.rows("update job_objects set created=created-interval '1 hour' where job=$1", job)
+	if readProgress().n("estimatedSeconds") != j.n("estimatedSeconds") {
+		t.Fatal("idle time or transaction start order changed the measured rate")
+	}
+	d.rows("update jobs set status='paused' where id=$1", job)
+	if readProgress().has("estimatedSeconds") {
+		t.Fatal("paused migration kept its estimate")
+	}
+	d.rows("update jobs set status='queued' where id=$1", job)
+	if readProgress().n("estimatedSeconds") != j.n("estimatedSeconds") {
+		t.Fatal("resume lost a fresh sample")
+	}
+	d.rows("update pools set marker='offline' where id=$1", dst)
+	if readProgress().has("estimatedSeconds") {
+		t.Fatal("offline target kept its estimate")
+	}
+	d.rows("rollback")
+	d.rows("begin")
+	d.rows("update transfers set remote_name=remote_name||'x' where pool=$1 and object='move'", dst)
+	if readProgress().has("estimatedSeconds") {
+		t.Fatal("a different transfer inherited the sample")
+	}
+	d.rows("rollback")
+	sample := recentMigrationSample(job)
+	sample.finished = time.Now().Add(-migrationSampleAge)
+	rememberMigrationSample(job, sample)
+	if readProgress().has("estimatedSeconds") {
+		t.Fatal("stale upload sample still displayed")
+	}
+	push(next)
+	switched := step()
+	if st := d.jobRemoteTransferStats(switched); st.verifiedBytes != 4 || st.sampleDuration <= 0 {
+		t.Fatal("fresh transfer did not restore timing or included bytes from another receipt")
+	}
+	j = step()
+	if string(stored) != next || readbacks != 2 {
+		t.Fatal("second object not verified exactly once")
+	}
+	if j.s("status") != "done" || j.n("done") != 2 || j.n("trackedObjects") != 2 ||
 		d.one("select object from migration_pending where job=$1", job) != nil ||
 		d.one("select pool from blobs where id='move'").s("pool") != dst ||
 		d.one("select pool from blobs where id='other'").s("pool") != otherPool ||
 		d.one("select pool from blobs where id='late'").s("pool") != latePool ||
 		d.one("select object from transfers where pool=$1 and object='other' and status='failed' and remote_name=$2", dst, other) == nil ||
 		d.one("select blob from replicas where pool=$1 and blob='move' and keep_until>now()", src) == nil ||
-		d.one(poolSQL+" where id=$1", dst).n("used") != used || d.user(owner).n("used") != 9 || d.reservedQuota(owner) != 0 ||
-		d.one("select count(*) n from versions").n("n") != 3 {
+		d.one(poolSQL+" where id=$1", dst).n("used") != 9 || d.user(owner).n("used") != total || d.reservedQuota(owner) != 0 ||
+		d.one("select count(*) n from versions").n("n") != versions {
 		t.Fatalf("retry changed scope, receipt or accounting: %v", j)
 	}
 	if !whole {

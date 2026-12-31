@@ -42,7 +42,7 @@ export function migrationETA(j:Data){
  const seconds=j.estimatedSeconds
  if(!Number.isSafeInteger(seconds)||seconds<=0)return t('当前数据不足，暂无法估算。|Not enough reliable data to estimate yet.|現時点では推定に必要な情報が不足しています。')
  const duration=seconds<60?t('%n 秒|%n s|%n 秒').replace('%n',String(seconds)):t('%n 分钟|%n min|%n 分').replace('%n',String(Math.ceil(seconds/60)))
- return t('约 %time，按本任务从入队到最近一次确认切换的平均处理速度估算。|About %time at this job’s average processing rate from queueing to the last verified switch.|約 %time。登録から直近の検証済み切り替えまでの平均処理速度で算出しています。').replace('%time',duration)
+ return t('约 %time。按本任务最近一次上传和回读校验的实测速率估算。不含任务排队、调度等待和暂停时间，也不含等待副本回收或重试的时间。|About %time at the measured rate of this job’s latest upload and readback verification. This excludes queueing and scheduling delays, pauses, and waits for replica cleanup or retries.|約 %time。このタスクの直近のアップロードと読み戻し検証の実測速度から算出しています。キューやスケジュールの待ち時間、一時停止時間、レプリカの回収や再試行の待ち時間は含みません。').replace('%time',duration)
 }
 
 export const endedWithSkips='已结束，含未迁移项|Finished with skipped objects|処理終了（未移行の項目あり）'
