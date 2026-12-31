@@ -1435,8 +1435,21 @@ func (d *db) expireReplicas() {
 			)
 		)
 		or (r.keep_until is null and not exists(select from versions where blob=r.blob))
-		returning pool,blob
-	) insert into garbage select pool,blob from stale on conflict do nothing`)
+		returning pool,blob,keep_until
+	), enqueued as (
+		insert into garbage select pool,blob from stale on conflict do nothing returning pool,object
+	)
+	insert into migration_expiries(pool,object,job,remote_name)
+	select s.pool,s.blob,j.id,t.remote_name from stale s
+	join enqueued g on g.pool=s.pool and g.object=s.blob
+	join transfers t on t.pool=s.pool and t.object=s.blob
+	join jobs j on j.target=s.pool and j.kind='migrate' and j.status not in ('done','cancelled')
+	join migration_pending m on m.job=j.id and m.object=s.blob and m.skip_reason is null
+	join blobs b on b.id=m.object and b.pool=j.source and b.size=m.size and b.hash=m.hash
+	where s.keep_until<=now() and t.status in ('queued','failed','done')
+	and (j."migrationScope" is null or j."migrationScope"->>'awaiting'=m.object)
+	and exists(select from versions where blob=m.object)
+	on conflict do nothing`)
 }
 
 type poolError struct{ err any }

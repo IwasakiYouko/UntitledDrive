@@ -11,6 +11,9 @@ import (
 //go:embed migrations/jobs_002.sql
 var migrationScopeMigration string
 
+//go:embed migrations/jobs_003.sql
+var migrationExpiryMigration string
+
 const invalidMigrationScope = "迁移范围已失效或对象归属已变化，请核对后重试或取消任务"
 
 // Only the legacy whole-pool request carries a top-level targetId. An old
@@ -201,6 +204,30 @@ func (d *db) wholeMigrationWait(j M) (M, bool) {
 	return d.one(`select m.object,b.*,b.size=m.size and b.hash=m.hash as matches,
 		not exists(select from versions v where v.blob=m.object) as unreferenced
 		from migration_pending m left join blobs b on b.id=m.object where m.job=$1`, j.s("id")), true
+}
+
+// Called inside run_job_step after the live source or original manifest was
+// revalidated. Consume proof in the same savepoint as the replacement write:
+// a capacity or staging failure must leave the next retry possible.
+func (d *db) restageExpiredReplica(j M, blob string, tr M) bool {
+	args := []any{j.s("target"), blob, j.s("id")}
+	if tr != nil && d.one(`select e.job from migration_expiries e
+		join garbage g on g.pool=e.pool and g.object=e.object
+		where e.pool=$1 and e.object=$2 and e.job=$3 and not e.collected and e.remote_name=$4`,
+		append(args, tr.s("remote_name"))...) != nil {
+		// Expiration precedes GC. Yield without accepting even a late done receipt.
+		d.rows("update jobs set updated=now() where id=$1", j.s("id"))
+		return false
+	}
+	if tr != nil || d.one(`delete from migration_expiries e
+		where e.pool=$1 and e.object=$2 and e.job=$3 and e.collected
+		and not (row_security_active('drive.replicas') or row_security_active('drive.transfers')
+			or row_security_active('drive.garbage'))
+		and not exists(select from garbage where pool=$1 and object=$2)
+		returning job`, args...) == nil {
+		fail(409, "migration_receipt", remoteMigrationMissing)
+	}
+	return true
 }
 
 // A ready local staging file is not a remote receipt.

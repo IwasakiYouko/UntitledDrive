@@ -136,6 +136,9 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 			t.Fatal("expected a retained source with no target replica or transfer")
 		}
 	}
+	// The destination still has a timed replica from an earlier migration.
+	must(bulk.WriteFile(dst+"/move", []byte("data"), 0600))
+	d.rows("insert into replicas(blob,pool,keep_until) values('move',$1,now()+interval '7 days')", dst)
 	step()
 	if whole {
 		// A lower ID must not replace the in-flight object. The live scan picks it up later.
@@ -144,6 +147,38 @@ func testRemoteMigrationReceipt(t *testing.T, whole bool) {
 	if j := step(); j.has("migrationScope") == whole || j.s("status") != "queued" || j.n("done") != 0 ||
 		j.n("remaining") != remaining || j.n("remotePending") != 1 {
 		t.Fatalf("staging counted as completed migration: %v", j)
+	}
+	checkSource()
+
+	// Advance just this expiry. The job runs before GC, as in the worker.
+	oldKey := d.one("select remote_name from transfers where pool=$1 and object='move'", dst).s("remote_name")
+	d.rows("begin")
+	d.rows("select pg_advisory_xact_lock(915277)")
+	d.rows("update replicas set keep_until=now() where pool=$1 and blob='move'", dst)
+	d.expireReplicas()
+	d.runJob()
+	d.rows("commit")
+	if d.one("select status from jobs where id=$1", job).s("status") != "queued" ||
+		d.one("select blob from replicas where pool=$1 and blob='move'", dst) != nil ||
+		d.one("select remote_name from transfers where pool=$1 and object='move'", dst).s("remote_name") != oldKey {
+		t.Fatal("migration did not wait for the expiring transfer to be collected")
+	}
+	d.collectPoolGarbage(dst)
+
+	// The same absence without evidence must still stop. Roll back this fault.
+	d.rows("begin")
+	d.rows("select pg_advisory_xact_lock(915277)")
+	require(d.one("delete from migration_expiries where job=$1 and object='move' and collected returning job", job))
+	d.runJob()
+	blocked := d.one("select status,error,done from jobs where id=$1", job)
+	d.rows("rollback")
+	if blocked.s("status") != "failed" || blocked.s("error") != remoteMigrationMissing || blocked.n("done") != 0 {
+		t.Fatalf("unexplained disappearance accepted: %v", blocked)
+	}
+	if j := step(); j.s("status") != "queued" || j.n("done") != 0 || j.n("remotePending") != 1 ||
+		d.one("select object from transfers where pool=$1 and object='move' and remote_name<>$2", dst, oldKey) == nil ||
+		d.one("select object from migration_expiries where job=$1", job) != nil {
+		t.Fatalf("expiry did not produce exactly one replacement: %v", j)
 	}
 	checkSource()
 

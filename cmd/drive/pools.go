@@ -1076,7 +1076,14 @@ func (d *db) runJob() {
 	verifiedOnDest := false
 	remoteMove := j.s("kind") == "migrate" && remoteMigrationDriver(ev.driver)
 	if remoteMove {
-		tr := d.one("select status from transfers where pool=$1 and object=$2", dest, blob)
+		tr := d.one("select status,remote_name from transfers where pool=$1 and object=$2", dest, blob)
+		if awaiting == blob && !hasReplica {
+			if !d.restageExpiredReplica(j, blob, tr) {
+				committedStep = true
+				return
+			}
+			awaiting = ""
+		}
 		if hasReplica != (tr != nil) || awaiting != "" && (awaiting != blob || !hasReplica) {
 			fail(409, "migration_receipt", remoteMigrationMissing)
 		}

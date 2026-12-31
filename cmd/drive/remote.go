@@ -659,7 +659,11 @@ func (d *db) discardRemote(pool, obj string) {
 		d.checkRemoteMarker(p, pool)
 		p.transfer("DELETE", t.s("remote_name"), nil, io.Discard)
 	}
-	d.rows("delete from transfers where pool=$1 and object=$2", pool, obj)
+	// Acknowledge only the exact expired transfer removed by this GC transaction.
+	d.rows(`with removed as (
+		delete from transfers where pool=$1 and object=$2 returning pool,object,remote_name
+	) update migration_expiries e set collected=true from removed r
+	where e.pool=r.pool and e.object=r.object and e.remote_name=r.remote_name`, pool, obj)
 }
 
 // Exit 35 also covers TLS negotiation and certificate failures. Accept only
