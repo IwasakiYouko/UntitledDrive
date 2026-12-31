@@ -475,7 +475,7 @@ function attachEntryNameField(e:HTMLInputElement){
 }
 interface BatchMutationContext{
  signal:AbortSignal
- onRefresh:(clearIds?:string[],exitSelectIfEmpty?:boolean,focusIds?:string[])=>void
+ onRefresh:(clearIds?:string[],exitSelectIfEmpty?:boolean,focusIds?:string[],receipt?:'destination')=>void
  onFocusReturn:()=>void
  onFocusRestored?:(ids:string[])=>void
  onCancelFocus?:(action:'move'|'copy'|'delete'|'restore'|'purge')=>void
@@ -860,7 +860,7 @@ async function moveItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  const stayedIds=new Set([...skippedResults,...inPlaceResults].map(batchSourceId))
  const removedIds=okIds.filter(oid=>!stayedIds.has(oid))
  const retainedIds=[...failedIds,...unaccounted.map(y=>y.id),...stayedIds]
- if(ctx)ctx.onRefresh(removedIds,allClean)
+ if(ctx)ctx.onRefresh(removedIds,allClean,undefined,'destination')
  else state.refresh()
  notifySpaceAndFilesChanged()
  const l=lang()
@@ -1195,7 +1195,7 @@ async function copyItems(xs:Entry[],targetParentId:string,targetLabel:string,con
  const skippedIds=new Set(skippedResults.map(batchSourceId))
  const acceptedIds=okIds.filter(id=>!skippedIds.has(id))
  const retainedIds=[...failedIds,...unaccounted.map(y=>y.id),...skippedIds]
- if(ctx)ctx.onRefresh(acceptedIds,allClean)
+ if(ctx)ctx.onRefresh(acceptedIds,allClean,undefined,'destination')
  else state.refresh()
  notifySpaceAndFilesChanged()
  const l=lang()
@@ -3466,7 +3466,9 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
  let pressPointerId:number|null=null,longPressPointerId:number|null=null,longPressId=''
  let suppressClickId='',suppressClickUntil=0,multiOriginId='',touchMode=false,selectMode=false
  let suppressOpenAfterExitUntil=0,suppressOpenAfterExitAnyTap=false
- let selGen=0,filterViewGen=0
+ let selGen=0,filterViewGen=0,pageAppendGen=0
+ // Appending invalidates focus lookups, but preserves the selected source IDs.
+ const notePageAppend=()=>{filterViewGen++;pageAppendGen++}
  let pendingRestoredFocusIds:string[]=[]
  const isSelecting=()=>selectMode||selected.size>0
  const clearSuppressedClick=()=>{suppressClickId='';suppressClickUntil=0}
@@ -3677,7 +3679,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
   if(filter.isConnected)filter.focus({preventScroll:true})
  }
- const refreshCurrentView=(clearIds?:string[],exitSelectIfEmpty=false,expectedSelGen?:number,expectedViewGen?:number,focusIds?:string[])=>{
+ const refreshCurrentView=(clearIds?:string[],exitSelectIfEmpty=false,expectedSelGen?:number,expectedViewGen?:number,focusIds?:string[],appendOnly=false)=>{
   if(isViewStale()||!table.isConnected){
    if(state.user?.id){
     window.dispatchEvent(new CustomEvent('fileschanged',{detail:{uid:state.user.id,reason:'change'}}))
@@ -3695,7 +3697,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    if(focus?.id===droppedId){focus=undefined;renderPane()}
   }
   let selChanged=false
-  if(sameSelection&&sameView){
+  if(sameSelection&&(sameView||appendOnly)){
    if(Array.isArray(clearIds)&&clearIds.length&&selected.size){
     const drop=new Set(clearIds)
     for(const y of [...selected]){
@@ -3803,10 +3805,14 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
   }
  }
  const makeMutCtx=():BatchMutationContext=>{
-  const snapSel=selGen,snapView=filterViewGen
+  const snapSel=selGen,snapView=filterViewGen,snapAppend=pageAppendGen,snapUid=state.user?.id
   const ctx:BatchMutationContext={
    signal,
-   onRefresh:(clearIds,exitSelectIfEmpty,focusIds)=>refreshCurrentView(clearIds,exitSelectIfEmpty,snapSel,snapView,focusIds),
+   onRefresh:(clearIds,exitSelectIfEmpty,focusIds,receipt)=>{
+    const appendOnly=receipt==='destination'&&home&&snapUid===state.user?.id&&pageAppendGen>snapAppend
+     &&filterViewGen-snapView===pageAppendGen-snapAppend
+    refreshCurrentView(clearIds,exitSelectIfEmpty,snapSel,snapView,focusIds,appendOnly)
+   },
    onFocusReturn:focusAfterListAction,
    onFocusRestored:focusRestoredItems,
    onCancelFocus:(act:'move'|'copy'|'delete'|'restore'|'purge')=>{
@@ -7021,7 +7027,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    filterLoading=false
    offlineDuringFilter=false
    filterErr=''
-   if(append)filterViewGen++
+   if(append)notePageAppend()
    deferPagerFocus=true
    try{
     preserveTableFocus(()=>{
@@ -7122,7 +7128,7 @@ export function drive(page:string,arg:string,signal:AbortSignal,scope=''){
    pageCursor=pageHasMore?rawNextCur:''
    loadingMore=false
    offlineDuringLoadMore=false
-   filterViewGen++
+   notePageAppend()
    deferPagerFocus=true
    try{
     preserveTableFocus(()=>{
