@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Package native and Compose installers
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Append the verified installers to the existing release
+        type: boolean
+        default: false
+        required: true
+permissions: {}
+concurrency:
+  group: untitleddrive-installers
+  cancel-in-progress: false
+
+# Reviewed release pins. The workflow commit supplies only the installer files.
+env:
+  VERSION: v0.1.0
+  RELEASE_ID: '506513325'
+  REVISION: 2e90b094e7bb4a3c221bcdd7d34e76d69505183bae8191b01b9e45a3c32e4b9f
+  BUILD: '53142219544'
+  ATTEMPT: '1'
+  IMAGE: ghcr.io/iwasakiyouko/untitleddrive:v0.1.0@sha256:05b73e4c6ae1adfd4f7c11eaa0ba3c8e9d38a193482db2df338351f43054bfcc
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    if: github.repository == 'IwasakiYouko/UntitledDrive' && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {contents: read, actions: read}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: refs/tags/${{ env.VERSION }}
+          path: tagged
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: tagged/go.mod
+          cache: false
+      - name: Verify the tagged push build and both artifact archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C tagged rev-parse HEAD)" = "$REVISION"
+          api="repos/$GITHUB_REPOSITORY/actions"
+          gh api "$api/runs/$BUILD" | jq -e '
+            .head_sha == env.REVISION and .head_branch == "main" and .event == "push" and
+            .path == ".github/workflows/ci.yml" and .conclusion == "success" and
+            .run_attempt == (env.ATTEMPT|tonumber) and .head_repository.full_name == env.GITHUB_REPOSITORY'
+          cd "$RUNNER_TEMP"
+          gh api "$api/runs/$BUILD/artifacts" > artifacts.json
+          fetch() {
+            local name="$1-$REVISION-$ATTEMPT" id=$2 digest=$3 file=$4
+            jq -e --arg name "$name" --arg digest "sha256:$digest" --argjson id "$id" '
+              any(.artifacts[]; .name==$name and .id==$id and .digest==$digest and
+                .expired==false and .workflow_run.head_sha==env.REVISION)' artifacts.json
+            gh api "$api/artifacts/$id/zip" > "$id.zip"
+            echo "$digest  $id.zip" | sha256sum -c -
+            unzip -p "$id.zip" "$file" > "$file"
+          }
+          fetch web 18403270963 896d276d3c432955fe1971152c63fff94331d2cafb45073acac825fa42a8f23e web.tar.gz
+          fetch drive-linux-amd64 18402114075 6fcaafdc7f2937dded52a6f113ff92b4c84d01e01555042bf2611cd4994311f3 drive.tar.gz
+      - name: Assemble without recompiling the tagged application
+        run: |
+          set -euo pipefail
+          pkg="$RUNNER_TEMP/native"
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$pkg/web" "$out"
+          chmod 700 "$pkg"
+          tar -xzf "$RUNNER_TEMP/drive.tar.gz" -C "$pkg" drive drive-node
+          tar -xzf "$RUNNER_TEMP/web.tar.gz" -C "$pkg/web"
+          [[ -x "$pkg/drive" && -x "$pkg/drive-node" && -s "$pkg/web/index.html" ]]
+          cp tagged/{LICENSE,web/src/notices.ts} deploy/native/{start.sh,nginx.conf} "$pkg/"
+          chmod 755 "$pkg/start.sh"
+          cp "$(go env GOROOT)/LICENSE" "$pkg/Go-LICENSE"
+          # Preserve the tagged proxy routes, including the internal setup redirect.
+          sed -e 's/listen 8088;/listen 127.0.0.1:8088;/' \
+              -e 's|/usr/share/nginx/html|web|g' -e 's|/var/cache/nginx/||g' \
+              -e 's|access_log /dev/stdout drive_redacted;|access_log off;|' \
+              -e 's|error_log  /dev/stderr warn;|error_log stderr warn;|' \
+              tagged/deploy/nginx.conf > "$pkg/site.conf"
+          grep -Fxq '    listen 127.0.0.1:8088;' "$pkg/site.conf"
+          base="https://github.com/$GITHUB_REPOSITORY"
+          printf '%s\n' "$VERSION" "$REVISION" "$base/releases/download/$VERSION/source.tar.gz" \
+            "$base/actions/runs/$BUILD/attempts/$ATTEMPT" "$base/tree/$GITHUB_SHA/deploy/native" \
+            "$base/blob/$GITHUB_SHA/.github/workflows/installers.yml" > "$pkg/SOURCE.txt"
+          printf '# Companion for %s (%s)\n# Source: %s/blob/%s/deploy/image/compose.min.yml\n' \
+            "$VERSION" "$REVISION" "$base" "$GITHUB_SHA" > "$out/compose.min.yml"
+          cat deploy/image/compose.min.yml >> "$out/compose.min.yml"
+          cd "$out"
+          archive="untitleddrive-$VERSION-linux-amd64.tar.gz"
+          tar -czf "$archive" -C "$pkg" .
+          for f in "$archive" compose.min.yml; do sha256sum "$f" > "$f.sha256"; done
+      - name: Exercise both fresh installations and restarts on disposable storage
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-16 libpq5 libsodium23 ffmpeg iproute2
+          bash deploy/native/smoke.sh
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: installers-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  append:
+    if: inputs.publish && github.ref == 'refs/heads/main' && github.repository == 'IwasakiYouko/UntitledDrive'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {contents: write, actions: read}
+    steps:
+      - name: Append only new names to the pinned public release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          gh api "$api" | jq -e '.visibility=="public"'
+          for pair in "heads/main:$GITHUB_SHA" "tags/$VERSION:$REVISION"; do
+            test "$(gh api "$api/git/ref/${pair%:*}" --jq '.object | select(.type=="commit") | .sha')" = "${pair#*:}"
+          done
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "installers-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT" -D out
+          cd out
+          archive="untitleddrive-$VERSION-linux-amd64.tar.gz"
+          files=("$archive" "$archive.sha256" compose.min.yml compose.min.yml.sha256)
+          for f in "$archive" compose.min.yml; do sha256sum "$f" | cmp - "$f.sha256"; done
+          gh api "$api/releases/tags/$VERSION" > ../release.json
+          jq -e '.id==(env.RELEASE_ID|tonumber) and .tag_name==env.VERSION and
+            (.draft or .prerelease or .immutable | not) and (.body | contains(env.REVISION))' ../release.json
+          for f in "${files[@]}"; do
+            jq -e --arg name "$f" 'all(.assets[]; .name != $name)' ../release.json
+          done
+          gh release upload "$VERSION" -R "$GITHUB_REPOSITORY" "${files[@]}"
+          gh api "$api/releases/$RELEASE_ID" > ../published.json
+          for f in "${files[@]}"; do
+            hash=$(sha256sum "$f" | cut -d' ' -f1)
+            jq -e --arg name "$f" --arg digest "sha256:$hash" \
+              'any(.assets[]; .name==$name and .state=="uploaded" and .digest==$digest)' ../published.json
+          done
