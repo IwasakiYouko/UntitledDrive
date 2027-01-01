@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: untitleddrive
+
+x-app: &app
+  image: ghcr.io/iwasakiyouko/untitleddrive:v0.1.0
+  platform: linux/amd64
+  user: "999:999"
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    read_only: true
+    network_mode: none
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_init_password
+      POSTGRES_HOST_AUTH_METHOD: reject
+      POSTGRES_INITDB_ARGS: "--auth-local=peer --auth-host=reject --encoding=UTF8 --locale=C"
+    # The temporary init server uses port 5432. Wait for the final socket.
+    command: ["postgres", "-c", "listen_addresses=", "-c", "unix_socket_directories=/var/run/postgresql",
+              "-c", "unix_socket_permissions=0700", "-p", "5433"]
+    volumes:
+      - type: bind
+        source: ${SSD_PGDATA:?Set SSD_PGDATA}
+        target: /var/lib/postgresql/data
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${SSD_PG_PASSWORD_FILE:?Set SSD_PG_PASSWORD_FILE}
+        target: /run/secrets/pg_init_password
+        read_only: true
+        bind: {create_host_path: false}
+      - pg_socket:/var/run/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "/var/run/postgresql", "-p", "5433", "-U", "postgres", "-d", "postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  proxy:
+    <<: *app
+    entrypoint: ["/usr/sbin/nginx", "-e", "stderr", "-g", "daemon off;"]
+    ports:
+      - "127.0.0.1:${DRIVE_PROXY_PORT:-8088}:8088"
+    volumes:
+      - type: bind
+        source: ${HDD_PROXY_TMP:?Set HDD_PROXY_TMP outside BULK_DIR}
+        target: /var/cache/nginx
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8088/index.html"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  drive:
+    <<: *app
+    network_mode: "service:proxy"
+    depends_on:
+      postgres: {condition: service_healthy}
+      proxy: {condition: service_healthy}
+    environment:
+      DRIVE_STATE: /var/lib/drive/state
+      BULK_DIR: /var/lib/drive/bulk
+      DRIVE_BACKUP: /var/lib/drive/backup
+      DRIVE_PG_SOCKET: /var/run/postgresql
+      DRIVE_PG_PORT: "5433"
+      DRIVE_PG_DATABASE: postgres
+      PGUSER: postgres
+      DRIVE_PORT: "8080"
+      DRIVE_ORIGIN: "http://127.0.0.1:${DRIVE_PROXY_PORT:-8088}"
+      DRIVE_TRUST_LOCAL_PROXY: "1"
+    volumes:
+      - type: bind
+        source: ${SSD_STATE:?Set SSD_STATE}
+        target: /var/lib/drive/state
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HDD_BULK:?Set HDD_BULK}
+        target: /var/lib/drive/bulk
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${HDD_BACKUP:?Set HDD_BACKUP}
+        target: /var/lib/drive/backup
+        bind: {create_host_path: false}
+      - pg_socket:/var/run/postgresql
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+      start_period: 15s
+
+volumes:
+  pg_socket:

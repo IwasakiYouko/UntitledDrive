@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Release Alpine image
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the existing v0.1.0 tag at the tip of main
+        type: boolean
+        default: false
+        required: true
+
+permissions: {}
+concurrency:
+  group: untitleddrive-image-v0.1.0
+  cancel-in-progress: false
+
+env:
+  VERSION: v0.1.0
+  IMAGE: ghcr.io/iwasakiyouko/untitleddrive:v0.1.0
+
+jobs:
+  verify:
+    if: github.repository == 'IwasakiYouko/UntitledDrive' && github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require successful Production builds on this exact main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse --show-object-format)" = sha256
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&status=success" \
+            | jq -er --arg sha "$GITHUB_SHA" '.workflow_runs[0] | select(.head_sha==$sha and .conclusion=="success") | .id')
+          [[ "$run" =~ ^[0-9]+$ ]]
+          web=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" \
+            | jq -er --arg prefix "web-$GITHUB_SHA-" '[.artifacts[] | select(.expired==false and (.name | startswith($prefix)))] | max_by(.id).name')
+          [[ "$web" =~ ^web-$GITHUB_SHA-[0-9]+$ ]]
+          gh run download "$run" -n "$web" -D "$RUNNER_TEMP/web"
+      - name: Build from a committed allowlist and the matching static bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          context="$RUNNER_TEMP/context"
+          out="$RUNNER_TEMP/release"
+          mkdir -p "$context/dist" "$out"
+          git archive "$GITHUB_SHA" go.mod cmd/drive cmd/drive-node LICENSE deploy/nginx.conf \
+            deploy/image/{Dockerfile,sources.py,nice.c,nginx.conf} web/src/notices.ts | tar -x -C "$context"
+          tar --no-same-owner -xzf "$RUNNER_TEMP/web/web.tar.gz" -C "$context/dist"
+          test -s "$context/dist/index.html"
+          test -z "$(find "$context" -type l -print -quit)"
+          docker build --platform linux/amd64 --provenance=false --build-arg VERSION="$VERSION" \
+            --build-arg REVISION="$GITHUB_SHA" -t "$IMAGE" -f "$context/deploy/image/Dockerfile" "$context"
+          test "$(docker image inspect -f '{{.Config.User}}' "$IMAGE")" = 999:999
+          git archive --prefix="UntitledDrive-$VERSION/" --format=tar.gz "$GITHUB_SHA" > "$out/source.tar.gz"
+          cp deploy/image/compose.yml "$out/"
+          cp deploy/image/.env.example "$out/env.example"
+          printf '%s\n' "$GITHUB_SHA" > "$out/REVISION"
+      - name: Check Compose, local-only startup, migrations, UI, probes and node entry point
+        run: bash deploy/image/smoke.sh
+      - name: Save the tested image for the release job and offline installs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release"
+          docker image inspect -f '{{.Id}}' "$IMAGE" > IMAGE_ID
+          docker image save "$IMAGE" | gzip -1 > image-linux-amd64.tar.gz
+          sha256sum compose.yml env.example source.tar.gz runtime-sources.tar.gz image-linux-amd64.tar.gz REVISION IMAGE_ID > SHA256SUMS
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    if: inputs.publish && github.ref == 'refs/heads/main' && github.repository == 'IwasakiYouko/UntitledDrive' && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+      packages: write
+    steps:
+      - name: Require the reviewed main commit, a matching lightweight tag and a new release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo" --jq .visibility)" = public
+          for ref in heads/main "tags/$VERSION"; do
+            test "$(gh api "$repo/git/ref/$ref" --jq '.object | select(.type=="commit") | .sha')" = "$GITHUB_SHA"
+          done
+          gh api --paginate "$repo/releases" --jq '.[].tag_name' > versions
+          if grep -Fxq "$VERSION" versions; then exit 1; fi
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "release-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT" -D release
+          cd release
+          sha256sum -c SHA256SUMS
+          test "$(cat REVISION)" = "$GITHUB_SHA"
+          docker image load -i image-linux-amd64.tar.gz
+          test "$(docker image inspect -f '{{.Id}}' "$IMAGE")" = "$(cat IMAGE_ID)"
+          test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")" = "$GITHUB_SHA"
+      - name: Push only a new version, verify its digest and publish the identical archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          if docker manifest inspect "$IMAGE" > /dev/null 2> ../lookup; then
+            echo "::error::Existing version will not be overwritten"
+            exit 1
+          fi
+          grep -Eiq 'manifest unknown|name unknown|no such manifest' ../lookup || { cat ../lookup; exit 1; }
+          if grep -Eiq 'denied|unauthorized|forbidden' ../lookup; then exit 1; fi
+          docker push "$IMAGE" | tee ../push
+          digest=$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' ../push)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          pinned="${IMAGE%:*}@$digest"
+          docker pull "$pinned"
+          test "$(docker image inspect -f '{{.Id}}' "$pinned")" = "$(cat IMAGE_ID)"
+          printf '%s\n' "$pinned" > IMAGE_DIGEST
+          sha256sum IMAGE_DIGEST >> SHA256SUMS
+          printf 'Linux amd64 · Alpine Linux 3.25\n\nCommit %s\n\n%s\n\n%s\n\n[Compose instructions](https://github.com/%s/blob/%s/README.md)\n\nThe image archive is also available for docker load. Verify downloads against SHA256SUMS.\n' \
+            "$GITHUB_SHA" "$IMAGE" "$pinned" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > ../notes
+          gh release create "$VERSION" -R "$GITHUB_REPOSITORY" --verify-tag --title "UntitledDrive $VERSION" \
+            --notes-file ../notes compose.yml env.example source.tar.gz runtime-sources.tar.gz \
+            image-linux-amd64.tar.gz IMAGE_ID IMAGE_DIGEST REVISION SHA256SUMS
