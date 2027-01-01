@@ -5497,7 +5497,12 @@ function records(key:string,signal?:AbortSignal){
  erase()
  }
  if(key==='invites')erase()
- if(key==='links'&&!r.revokedAt)bar.append(command('撤销|Revoke|取り消す','',()=>del(item)))
+ if(key==='links'&&!r.revokedAt){
+  const revoke='撤销|Revoke|取り消す'
+  bar.append(btn(revoke,()=>ask(revoke,
+   `${r.name||r.id} — `+t('撤销后，此链接将不再接受新的访问请求。正在进行的下载或播放可能不会立即停止。已传到设备或已被浏览器、播放器缓冲的内容无法收回。|Revoking this link blocks new requests. Downloads or playback in progress may not stop immediately. Content already delivered to a device or buffered by a browser or player cannot be recalled.|取り消すと、このリンクからの新たなアクセスは拒否されます。進行中のダウンロードや再生はすぐには停止しない場合があります。端末に届いた内容や、ブラウザーやプレーヤーがすでに読み込んだ内容は回収できません。'),
+   ()=>run(()=>del(item)))))
+ }
  if(key==='history')bar.append(command('还原|Restore|復元','restore'))
  if(key==='jobs'&&root()&&!['done','cancelled'].includes(r.status)){
   const recRouteHash=location.hash
