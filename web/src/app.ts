@@ -7,7 +7,7 @@ import {
   appearance, abortPendingLangPref, customSchemeFallbackNotice, logo, brand, footer, pages, back, userAvatar, syncBrandIcons, syncTheme,
   announcementBanner, verifyEmailBanner, colors, normalizeLangCode, views, sections, adminPages,
   clearVerifyReturn, savePostLogin, clearPostLogin, consumePostLogin, clearFocusIntent, sanitizeInternalReturnRoute, notifSync, confirmLeaveIfUnsaved, clearUnsavedGuards, syncUnsavedBeforeUnload,
-  hasSetupOutcomeHint, clearSetupDraftStorage, lazyChunk, isChunkLoadError, isModuleExecError, showChunkLoadNotice, lazyMount, retry, refreshPageLabel,
+  hasSetupOutcomeHint, setDrRiskDismissed, clearSetupDraftStorage, lazyChunk, isChunkLoadError, isModuleExecError, showChunkLoadNotice, lazyMount, retry, refreshPageLabel,
   imeEvent, trackIme, entryLocation, stopMiniPlayers, classifyErrorPage, statusStateCard,
   nextSpaceSyncSeq, canApplySpaceSync, markSpaceSyncApplied,
   nextNotifSyncSeq, canApplyNotifSync, markNotifSyncApplied, type PageLang, type Child
@@ -1395,11 +1395,14 @@ export function mount(root:HTMLElement){
      return
     }
     const fresh=await api<User>('/me')
+    const currentLogin=dlg?.open&&state.user===prevUser
     resumed=true
     state.user=fresh
+    if(currentLogin)setDrRiskDismissed(false)
     notifSync.ensure(fresh.id,fresh.role||'user')
     dlg?.close()
     if(fresh.id===prevUid){
+     if(currentLogin&&(fresh.role==='admin'||fresh.role==='superadmin'))window.dispatchEvent(new Event('adminrelogin'))
      toast(t('已重新登录，当前页面未保存的内容已保留；请继续操作或再次点击保存。|Signed back in. Unsaved edits on this page were preserved; continue or click Save again.|再ログインしました。未保存の入力は保持されています。操作または保存を再実行してください。'))
     }else{
      spaceSyncDirty.clear()

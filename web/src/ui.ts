@@ -1650,6 +1650,21 @@ export function hasSetupOutcomeHint(){
 export function clearSetupDraftStorage(){
  try{sessionStorage.removeItem(setupDraftSlot)}catch{}
 }
+// The user object is replaced on login. Keep dismissals local to that login if storage is unavailable.
+const drRiskKey='drive.admin.drRisk.hide'
+const drRiskByLogin=new WeakMap<User,boolean>()
+export function isDrRiskDismissed(){
+ const local=state.user&&drRiskByLogin.get(state.user)
+ if(local!==undefined)return local
+ try{return sessionStorage.getItem(drRiskKey)==='1'}catch{return false}
+}
+export function setDrRiskDismissed(hidden:boolean){
+ if(state.user)drRiskByLogin.set(state.user,hidden)
+ try{
+  if(hidden)sessionStorage.setItem(drRiskKey,'1')
+  else sessionStorage.removeItem(drRiskKey)
+ }catch{}
+}
 export function saveProxyWarn(summary:ProxyDiagSummary){
  try{
   if(summary.failCount>0)sessionStorage.setItem(setupProxyWarnSlot,JSON.stringify({failCount:summary.failCount,failedNames:summary.failedNames.slice(0,12),ts:Date.now()}))

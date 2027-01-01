@@ -5,7 +5,7 @@ import {
   itemField, title, hint, t, lang, state, toast, fail, load, modal, ask, confirmAssetAction, isUncertainResponse, message,
   copyStrict, trackIme, facts, date, size, pages, labels, statusName, closeText, save, remove, back, empty,
   retry, done, refresh, userAvatar, adminPages, normalizeLangCode, syncTheme, colors,
-  saveProxyWarn, readProxyWarn, clearProxyWarn, hasSetupOutcomeHint, registerUnsavedGuard, syncUnsavedBeforeUnload, confirmLeaveIfUnsaved,
+  saveProxyWarn, readProxyWarn, clearProxyWarn, isDrRiskDismissed, setDrRiskDismissed, hasSetupOutcomeHint, registerUnsavedGuard, syncUnsavedBeforeUnload, confirmLeaveIfUnsaved,
   validateDisplayNameInput, lazyChunk, lazyMount, statusStateCard, type PageLang, type Child, type Action
 } from './ui'
 
@@ -1641,15 +1641,13 @@ function settings(key:string,onSaved?:()=>void,signal?:AbortSignal){
   if(!values||typeof values!=='object'||typeof values.enabled!=='boolean'){
    throw Error(t('灾备设置响应缺少开启状态字段，已禁用保存以防误关闭灾备；请重试加载。|Backup settings response is missing the enabled state; saving is blocked to prevent turning off backups. Please retry.|災害復旧設定の有効状態フィールドが不足しているため保存を停止しました。再試行してください。'))
   }
-  let drRiskDismissed=false
-  try{drRiskDismissed=sessionStorage.getItem('drive.admin.drRisk.hide')==='1'}catch{}
-  if(values.enabled===false&&!drRiskDismissed){
+  if(values.enabled===false&&!isDrRiskDismissed()){
    const risk=h('p','error snapAlert wrap',t('! 灾备备份未开启：误删或数据库损坏可能无法恢复。请配置独立的 0700 备份目录并开启定期备份。|! Disaster recovery backups are disabled: accidental deletion or database loss may be unrecoverable. Configure an isolated 0700 backup directory and enable scheduled backups.|! 災害復旧バックアップが無効です。誤削除や障害時に復旧できない可能性があります。独立した0700の保存先を設定して定期バックアップを有効にしてください。'))
    risk.role='alert'
    const riskBox=card(
     risk,
     row(btn('收起|Dismiss|閉じる',()=>{
-     try{sessionStorage.setItem('drive.admin.drRisk.hide','1')}catch{}
+     setDrRiskDismissed(true)
      const hadFocus=riskBox.contains(document.activeElement)
      riskBox.remove()
      if(hadFocus&&!document.querySelector('dialog[open]')){
@@ -7148,10 +7146,9 @@ export function admin(key:string,signal?:AbortSignal){
     const legalUpdates:string[]=root()&&Array.isArray(data.legalBuiltinUpdates)?data.legalBuiltinUpdates.map(String):[]
     const repoNotice=(root()&&data.repoSyncNotice&&typeof data.repoSyncNotice==='object'?data.repoSyncNotice:null) as Data|null
     let checklistDismissed=false
-    let drRiskDismissed=false
+    const drRiskDismissed=isDrRiskDismissed()
     try{
      checklistDismissed=sessionStorage.getItem('drive.admin.checklist.hide')==='1'
-     drRiskDismissed=sessionStorage.getItem('drive.admin.drRisk.hide')==='1'
     }catch{}
     const checklist=isPlainObj(data.setupChecklist)?data.setupChecklist:null
     const needMail=root()&&checklist?.mailConfigured!==true
@@ -7167,7 +7164,7 @@ export function admin(key:string,signal?:AbortSignal){
     const jobOldestSec=jobSum?optDashInt(jobSum.oldestQueuedSeconds):null
     const jobBacklog=jobSum?.backlogAlert===true||(jobOldestSec!==null&&jobOldestSec>1800)
     const nextAlertsSig=JSON.stringify([
-     data.backup,drRiskDismissed,bs,data.lastBackup,proxyWarn,root()&&hasSetupOutcomeHint(),
+     data.backup,drRiskDismissed,root(),bs,data.lastBackup,proxyWarn,root()&&hasSetupOutcomeHint(),
      troubled.map(p=>[p.id,p.name,p.unavailableReason,p.suspendedReason,p.effectiveStatus,p.failed,p.failedOver24h,p.oldestFailedAt||'']),
      failedOver24hTotal,oldestFailedTransferAt,
      riskLocked,riskAbuse24,jobBacklog,jobOldestSec,legalUpdates,repoNotice,showChecklist&&[needMail,needInvite,needQuota,needFile,defaultQuota]
@@ -7183,7 +7180,7 @@ export function admin(key:string,signal?:AbortSignal){
        risk,
        row(
         root()&&link('前往存储与灾备|Open storage and recovery|ストレージと復旧へ','admin/storage','outline'),
-        btn('收起|Dismiss|閉じる',()=>{try{sessionStorage.setItem('drive.admin.drRisk.hide','1')}catch{};lastAlertsSig='';dismissAlertCard(riskCard)},'outline')
+        btn('收起|Dismiss|閉じる',()=>{setDrRiskDismissed(true);lastAlertsSig='';dismissAlertCard(riskCard)},'outline')
        )
       )
       banners.push(riskCard)
@@ -7522,6 +7519,10 @@ export function admin(key:string,signal?:AbortSignal){
     if(dashCtrl===ctrl)dashCtrl=null
    }
   }
+  const dashboardUid=state.user?.id
+  window.addEventListener('adminrelogin',()=>{
+   if(main.isConnected&&dashboardUid&&state.user?.id===dashboardUid)void loadDashboard(false)
+  },{signal})
   refreshView=()=>loadDashboard(true)
   void loadDashboard(false)
  }
