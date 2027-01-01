@@ -639,6 +639,7 @@ export function ask(label:string,details:string,action:Action,afterConfirm?:()=>
  if(afterConfirm){
   d.addEventListener('close',()=>{if(confirmed&&!document.querySelector('dialog[open]'))afterConfirm()},{once:true})
  }
+ return d
 }
 export function isUncertainResponse(e:unknown){
  return !(e instanceof ApiError)||e.status===502||e.status===504

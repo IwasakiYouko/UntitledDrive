@@ -3080,6 +3080,39 @@ function openIssueResetLinkModal(r:Data,item:string,onDone:()=>unknown,signal?:A
   unbindHost.replaceChildren(field('同时解绑已丢失的第三方身份（可选）|Also unlink a lost third-party identity (optional)|紛失した外部連携を同時に解除（任意）',unbindSel))
  }).catch(()=>{})
 }
+// Only resume a confirmed unlock or disable after an explicit pre-operation refusal.
+async function unlockOrDisable(uid:string,dialog:HTMLDialogElement,page:AbortSignal|undefined,disable?:Data){
+ const actor=state.user,role=actor?.role,route=location.hash
+ const ctrl=new AbortController()
+ const cancel=()=>ctrl.abort()
+ const check=()=>{
+  if(!actor||state.user!==actor||actor.role!==role||location.hash!==route||activeAdminUserId!==uid||
+     page?.aborted||ctrl.signal.aborted||!dialog.open||!dialog.isConnected){
+   throw Error(t('操作已中止，请重新核对账号和修改内容。|Action stopped. Review the account and changes again.|操作を中止しました。アカウントと変更内容を再確認してください。'))
+  }
+ }
+ const path='/admin/users/'+id(uid)
+ // A changed draft cancels the continuation, not a write already sent to the server.
+ const send=()=>disable?api(path,'PATCH',disable,undefined,{},'caller'):api(path+'/unlock','POST',{},undefined,{},'caller')
+ check()
+ page?.addEventListener('abort',cancel,{signal:ctrl.signal})
+ window.addEventListener('expired',cancel,{signal:ctrl.signal})
+ dialog.addEventListener('close',cancel,{signal:ctrl.signal})
+ dialog.addEventListener('input',cancel,{signal:ctrl.signal})
+ dialog.addEventListener('change',cancel,{signal:ctrl.signal})
+ try{
+  try{return await send()}catch(e){
+   if(!(e instanceof ApiError)||e.status!==403||e.code!=='reauth')throw e
+  }
+  check()
+  const {reauth}=await lazyChunk(()=>import('./personal'))
+  check()
+  const verified=await reauth(null,ctrl.signal)
+  check()
+  if(!verified)throw Error(t('未完成身份验证，未执行操作。|Verification was not completed. No action was taken.|本人確認が完了しなかったため、操作は実行されませんでした。'))
+  return await send()
+ }finally{ctrl.abort()}
+}
 function editUser(u?:Data,onDone?:(createdId?:string)=>unknown,signal?:AbortSignal){
  if(signal?.aborted)return
  const targetUid=u?String(u.id||''):''
@@ -3116,7 +3149,8 @@ function editUser(u?:Data,onDone?:(createdId?:string)=>unknown,signal?:AbortSign
    if(!nextEmail||nextEmail===prevEmail)delete v.email
    else v.email=nextEmail
    if(!Object.keys(v).length){d.close();return}
-   await patch(path,v)
+   if(v.status==='disabled')await unlockOrDisable(targetUid,d,dlgCtrl.signal,v)
+   else await patch(path,v)
    d.close();await doneAction()
   }else{
    if(q.value!==null)v.quota=q.value
@@ -3622,7 +3656,11 @@ function usersPanel(signal?:AbortSignal){
     }
    }
    const command=(name:string,op:string,fn:Action=()=>post(item+'/'+op),cls='',actionKey=op||'delete')=>{
-    const b=btn(name,()=>{markCurrentUser(uid);ask(name,r.username||r.id,()=>runOp(fn,actionKey))},cls)
+    const b=btn(name,()=>{
+     markCurrentUser(uid)
+     const dialog:HTMLDialogElement=ask(name,r.username||r.id,()=>runOp(
+      op==='unlock'?()=>unlockOrDisable(uid,dialog,signal):fn,actionKey))
+    },cls)
     b.dataset.userAction=actionKey
     b.setAttribute('aria-label',`${t(name)}：${String(r.username||r.id)}`)
     return b

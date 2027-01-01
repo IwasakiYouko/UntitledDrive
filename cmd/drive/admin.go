@@ -1279,6 +1279,9 @@ func (c *request) manageUser(key, op, sub string) any {
 			if m.s("status") != "active" {
 				c.guardLastActiveSuperadmin(u)
 			}
+			if m.s("status") == "disabled" && prevStatus != "disabled" {
+				c.recent()
+			}
 			if m.has("expectedStatus") {
 				if c.one("update users set status=$2,status_changed_at=now() where id=$1 and status=$3 returning id", key, m.s("status"), m.s("expectedStatus")) == nil {
 					failExtra(409, "conflict", "用户状态已变更，请刷新后重试", M{"status": prevStatus})
@@ -1497,6 +1500,7 @@ func (c *request) manageUser(key, op, sub string) any {
 			c.notify(key, "管理员已撤销您账号的删除计划，账号、原有文件及未过期的分享设置已恢复正常")
 			return c.user(key)
 		case "unlock":
+			c.recent()
 			c.rows("delete from login_attempts where subject=$1", key)
 			return nil
 		case "reset":
