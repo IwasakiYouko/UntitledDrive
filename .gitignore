@@ -109,6 +109,7 @@ id_ed25519
 /.p0-run.*
 /.p0-check.*
 /.p0-sample-*
+/p0/ffmpeg-tmp/.probe.*/
 .cache/
 .gocache/
 .gopath/

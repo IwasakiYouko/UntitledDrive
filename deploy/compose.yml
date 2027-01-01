@@ -41,7 +41,7 @@ services:
       # directories (or turning a missing secret file into a directory). Note: create_host_path: false
       # ONLY catches a missing host path; it CANNOT detect an unmounted disk if an empty directory
       # already exists at that path—keep source paths at least one level below mountpoints and run
-      # read-only host mountpoint checks before starting (see deploy/README.md).
+      # read-only host mountpoint checks before starting (see ../README.md).
       - type: bind
         source: ${SSD_PGDATA:?Set SSD_PGDATA on SSD}
         target: /var/lib/postgresql/data
@@ -115,7 +115,7 @@ services:
       postgres:
         condition: service_healthy
     # Keep ALL capabilities dropped and no-new-privileges enforced. Never relax container
-    # privileges, seccomp, or non-root execution to run Office conversion; see deploy/README.md.
+    # privileges, seccomp, or non-root execution to run Office conversion; see ../README.md.
     cap_drop:
       - ALL
     security_opt:

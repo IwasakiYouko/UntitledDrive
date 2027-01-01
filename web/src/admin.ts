@@ -4614,7 +4614,7 @@ async function editPool(p?:Data,signal?:AbortSignal){
      active:'立即启用读写（同盘多池，不中断在途上传）|Active immediately (same-disk pool, keeps in-flight uploads running)|即時有効化（同一ディスク・進行中アップロード中断なし）',
      readonly:'先创建为只读（等待宿主机挂载第二块硬盘并核验后再启用）|Create as read-only (mount second disk on host & verify before enabling)|読み取り専用で作成（2台目のHDDマウントと検証後に有効化）'
     },String(draft.status||'active'))),
-    hint('路径仅由服务器分配在 BULK_DIR/<池编号>（不接受宿主机路径）。若立即启用，将作为同盘逻辑池与默认存储根共用容量组，无需重启且不中断在途上传；若计划接入第二块独立 HDD，建议先创建为「只读」，记下池编号后按 deploy/README.md 挂载独立卷、移动 .drive 并重建 drive 容器，核对独立文件系统挂载点与检测通过后再切为读写。|Paths are server-assigned under BULK_DIR/<pool-id> (host paths are never accepted). Active creates a same-disk pool sharing BULK_DIR immediately without restart or interrupting uploads. For a second HDD, create as read-only first, note the pool ID, mount the disk and move .drive per deploy/README.md, recreate drive, then verify mount identity and Probe before enabling writes.|パスはサーバーが BULK_DIR/<プールID> に自動割り当てします（ホストパスは指定不可）。即時有効化は再起動不要で進行中アップロードを中断せず同一ディスク上に作成します。2台目のHDDを接続する場合は読み取り専用で作成し、deploy/README.md に沿ってマウント・.drive 移動・drive 再作成後にマウント種別と確認を行ってから有効化してください。')
+    hint('路径仅由服务器分配在 BULK_DIR/<池编号>（不接受宿主机路径）。若立即启用，将作为同盘逻辑池与默认存储根共用容量组，无需重启且不中断在途上传；若计划接入第二块独立 HDD，建议先创建为「只读」，记下池编号后按 README.md 挂载独立卷、移动 .drive 并重建 drive 容器，核对独立文件系统挂载点与检测通过后再切为读写。|Paths are server-assigned under BULK_DIR/<pool-id> (host paths are never accepted). Active creates a same-disk pool sharing BULK_DIR immediately without restart or interrupting uploads. For a second HDD, create as read-only first, note the pool ID, mount the disk and move .drive per README.md, recreate drive, then verify mount identity and Probe before enabling writes.|パスはサーバーが BULK_DIR/<プールID> に自動割り当てします（ホストパスは指定不可）。即時有効化は再起動不要で進行中アップロードを中断せず同一ディスク上に作成します。2台目のHDDを接続する場合は読み取り専用で作成し、README.md に沿ってマウント・.drive 移動・drive 再作成後にマウント種別と確認を行ってから有効化してください。')
    )
   }
  }
@@ -4658,7 +4658,7 @@ async function editPool(p?:Data,signal?:AbortSignal){
   const summaryDraft:Data={...draft}
   if(remote)delete summaryDraft.status
   if(summaryDraft.weightMode!=='manual')delete summaryDraft.weight
-  fields.push(facts(summaryDraft),remote?hint('数据将发送到此远端位置。请确认站点有权使用该存储。|Data will be sent to this remote storage. Confirm authorization before enabling it.|データは接続先に送信されます。利用権限を確認してください。'):draft.status==='readonly'?hint('将以只读模式创建（不承接新上传）。创建后请复制服务端分配的池编号，按 deploy/README.md 接入独立卷并验证通过后再改为读写。|Will be created read-only (no new uploads). Copy the server-assigned pool ID afterwards, attach the volume per deploy/README.md, and verify before switching to Active.|読み取り専用で作成されます（新規アップロード対象外）。作成後に割り当てられたプールIDをコピーし、deploy/README.md に沿って接続・検証してから有効化してください。'):hint('将立即作为活跃本地池启用，不影响当前在途上传。|Will be enabled immediately as an active local pool without interrupting in-flight uploads.|アクティブなローカルプールとして即時有効化され、進行中のアップロードは中断されません。'))
+  fields.push(facts(summaryDraft),remote?hint('数据将发送到此远端位置。请确认站点有权使用该存储。|Data will be sent to this remote storage. Confirm authorization before enabling it.|データは接続先に送信されます。利用権限を確認してください。'):draft.status==='readonly'?hint('将以只读模式创建（不承接新上传）。创建后请复制服务端分配的池编号，按 README.md 接入独立卷并验证通过后再改为读写。|Will be created read-only (no new uploads). Copy the server-assigned pool ID afterwards, attach the volume per README.md, and verify before switching to Active.|読み取り専用で作成されます（新規アップロード対象外）。作成後に割り当てられたプールIDをコピーし、README.md に沿って接続・検証してから有効化してください。'):hint('将立即作为活跃本地池启用，不影响当前在途上传。|Will be enabled immediately as an active local pool without interrupting in-flight uploads.|アクティブなローカルプールとして即時有効化され、進行中のアップロードは中断されません。'))
  }
  const stepTitle=title(steps[n])
  stepTitle.tabIndex=-1
@@ -4700,7 +4700,7 @@ async function editPool(p?:Data,signal?:AbortSignal){
     {signal:doneCtrl.signal,isActive:()=>doneDlg.open&&copyPoolIdBtn.isConnected}
    ),'primary')
    doneDlg=modal('已创建只读本地池（待接入独立卷）|Read-only local pool created|読み取り専用ローカルプール作成完了',
-    hint('服务端已分配池编号，且当前为只读（不承接新写入）。请按 deploy/README.md 将该池 .drive 移至第二块硬盘并在 compose.override.yml 中绑定挂载至容器内对应路径后重建 drive，再核对挂载身份与执行「检测」。|Pool ID assigned in read-only mode (no new writes). Follow deploy/README.md to move .drive onto the second disk, bind-mount the container path in compose.override.yml, recreate drive, then verify mount identity and run Probe.|プールIDが読み取り専用で割り当てられました。deploy/README.md に沿って .drive を2台目のディスクへ移動し compose.override.yml でバインドマウント、drive 再作成後にマウント種別と「確認」を検証してください。'),
+    hint('服务端已分配池编号，且当前为只读（不承接新写入）。请按 README.md 将该池 .drive 移至第二块硬盘并在 compose.override.yml 中绑定挂载至容器内对应路径后重建 drive，再核对挂载身份与执行「检测」。|Pool ID assigned in read-only mode (no new writes). Follow README.md to move .drive onto the second disk, bind-mount the container path in compose.override.yml, recreate drive, then verify mount identity and run Probe.|プールIDが読み取り専用で割り当てられました。README.md に沿って .drive を2台目のディスクへ移動し compose.override.yml でバインドマウント、drive 再作成後にマウント種別と「確認」を検証してください。'),
     h('code','wrap qrUrlText','BULK_DIR/'+newId),
     row(copyPoolIdBtn,btn(closeText,()=>doneDlg.close(),'end outline'))
    )
